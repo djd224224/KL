@@ -214,9 +214,71 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
   - The chart's +$249 spike at 11:53Z: that read caught T16150 just before its first trade and marked our 825 at 48.5c, the mid of a 17 x 80 book (+$259.87).
   - Whole wave after the fix: -$120.05 = -$12.80 realized + -$107.25 open. T16150 stays at its 4c last trade (Kalshi's valuation) on a 7 x 15 book: at the bot's 11c mark it would be -$49.50. Asked last trade or the bot's mid, Jack: "Keep last trade". The :8782 history was restated to match (891 rows; backup `history.json.bak-20261119-pl`). :8774 also booked 2 settled markets (KXGOPFAVSEN AL13 -$8.00, KXTHUNEELECT +$16.66).
 
+## 11/23: relights start where they ended (the relight carry)
+
+- **What asked for it:** the pass-11 notice of the 11/24 FX relight (KXAUDUSDEVENT-21DEC262030 + KXGBPUSDEVENT-16DEC260300, 42 strikes, $17.95/day each, programs 11/24 18:01Z to 11/29 05:00Z). Both events are new to the list, so neither had a multiple. Jack: "also on relights -- size based on where those events ended. update market-wave skill according to that".
+- **What a relight did until then:** a new event's strike started at x1 (200 / 300 a side x the cheap tier) and climbed through the scan's size-up to the bar (up to 2x), the bank step and the floor check. On 11/18 that took hours: 211 denied "under bar" at first, then the first-hour holds. A relit strike kept its own multiple at the tune, but the scan judged its listing at 1-2x.
+- **Where the series had ended** (the multiples file at each series' last period end, offs and pins left out): GBP 11/22 median x5 of 252 on (6-15c sides x2.25, 1-2c x4.5); JPY 11/22 x5 of 211; MXN 11/22 x4.5 of 159; AUD 11/15 x5 of 72 on (182 of 254 had been turned off on 11/14); EUR 11/15 x5; CAD 11/15 x4.75; the metals x1 (5-7 markets).
+- **Built:** `pvd_scan.py` CARRY + `pvd_waves.py set NAME relight_carry on|off` + the read-only `pvd_waves.py carry NAME`. On by default wherever a wave has a multiples file. Dry run for 11/24: AUD 21 at x5; GBP 14 at x5, 3 at x2.25, 2 at x3.75, 2 at x4.5.
+
+## 11/23: the weekday FX anchor (USD/CAD dark all week)
+
+- **Found while checking the 11/24 relight's fair:** `fx_event_fair.json` read "no close kept for the 11/20 22:00Z close yet" for KXUSDCADEVENT, three days after the close.
+  - Kraken's USD/CAD book had fallen apart as FX shut. Hourly lows: 1.4236 (19Z), 1.3799 (20Z), 1.2700 (21Z), 1.2451 (22Z), 1.0433 (23Z), against ~1.431 all afternoon.
+  - Its median of the four bars to the close was 1.39166, against Yahoo's 1.4339 (+3.04%), so the close was refused.
+  - Right for the weekend, but the Friday close was the only anchor all week, so the bot priced 3,547 of 3,843 strikes (none of USD/CAD's 296).
+  - AUD/USD wicked too (0.6439 at 22Z). Its kept venue close sat 0.146% under Yahoo's, so its weekday spot read +0.08% over Yahoo (~1c at the money a month out).
+- **Jack: "Yes, build it"** -> `wave_fair.fx_anchors`: the median venue / Yahoo ratio over each FX pair's last 6 complete 5-min bars, kept as the week's close / venue_ref; no bot change.
+  - First version: 3 bars. Its 22:16Z dry run took the 22:00-22:10Z bars, the 5 PM ET roll, where single bars ran 0.05-0.1% off (AUD -0.127% vs ~-0.065% all hour; MXN +0.104% vs ~-0.03%). Hyperliquid's GBP perp had 1 of the 3 bars (it skips untraded bars) and its basis stepped -0.10% -> +0.035% at 21:35Z.
+  - So: 6 bars, at least 3 matched, the roll left out.
+- **Live 22:19Z:** the bot's 22:20:02Z line read 3843/3843 strikes priced, USDCAD 1.4361 (AUDUSD 0.66341 -> 0.66286).
+
+## 11/19-11/24: the S&P wave, the 40% off-usual line, alerts that misled
+
+- **The S&P 500 wave (w1119-inx).** Jack 11/19 on the pre-trip vet: KXINXEVENT "Build a fair, then list" (a type B wave on the FX rules: 12 h stand-aside, 0c edge, turned on unwatched); KXEIACRUDEW "dont quote, realtime pickoff risk?". Then "use the FX size-ups on INX too, if necessary" -> `scan_max_mult 2`, cheap tiers `2:10,5:5,15:5`.
+  - Built in 2d23c19 (bot restart 02:18Z 11/19: 3,276 of 3,276 event strikes priced, INX included): `xyz:SP500` on trade.xyz, vol 1.25% a day, `greater_or_equal` strikes, and the session anchor (the latest complete regular-hours ^GSPC 5-min bar and the perp's bar at the same start, within 0.5%). The perp's gap to the index at 4 PM: 11/13 -0.048%, 11/16 -0.083%, 11/17 -0.149%, 11/18 +0.056%.
+  - 19:04Z 11/19: 228 listed of 238 (10 with no book; they listed at 19:18Z). Books 1x99: nobody else there. The relight text read "~$385/day" (the scan's model).
+  - Pace (the floor check's reads, modelled): 19:18Z 197 of 202 judged at $1+, $116/day; 19:33Z 197 of 197, $195/day; 11/20 15:48Z $145/day, $164 banked, 225 at $1.30+, 2 raised to 1.25x; 11/21 15:48Z $123/day, $308 banked, 4 at the cap; 11/22 04:47Z $267/day, $456 banked, 179 of 179 judged at $1+ (37 held under their size by the bot that last evening).
+  - 0 fills on KXINXEVENT 11/19-11/22.
+- **The pump round trip, KXDPRESPRIMARY-28NH-MKEL, 11/21** (from `orders_2026-11-21.jsonl`, `fills_2026-11-21.jsonl` and the public tape):
+
+| Z | Book | What happened |
+|---|---|---|
+| 06:45:03 | 3x4 | our bid 8,544 @ 3c |
+| 06:46:43 | -> | a buyer took ~8k of asks at 3.3c across makers; the tape trigger pulled our orders |
+| 06:47:04 | | 0.01-lot prints at 6.5, 6.6, 3.8, 3.7, 5.0c |
+| 06:49:31 | 7x8 | our bid 8,037 @ 4c, ask 300 @ 8c |
+| 06:52:51 | 7x8 | our bid 7,692 @ 5c (1.7c over the 3.3c usual: under the 3c line, so full size, the <=5c tier x15) |
+| 06:55:40 | | a seller took 143 @ 7.5, 156 @ 5.2, 49 @ 5.1 and 6,652.05 of ours @ 5c |
+| 06:57:30 | 3x4 | our unwind: 6,652 to sell, at the outside price |
+| 06:58:14 | | a buyer took exactly 6,652 @ 3.5c: -$99.78 |
+| 07:07:49 | | a seller across makers @ 5.7c: 1,912 of ours |
+
+  - Kelly's national nominee market sat at 3c throughout. The 07:03Z round-trip alert (3c3c139) caught it. Jack "Yes build it" -> f748498 (bot relaunch ~12:56Z 11/21): the off-usual line is the smaller of 3c and 40% of one contract's cost at the usual price, outside the live-fair ladders. Replay on the 23 adding fills 11/18-11/21: it cuts exactly the two NH buys; at 12:51Z it cut no side on any of the 2,191 listed non-ladder markets.
+- **Every primary round trip lost** (24 h, LIFO at our fill prices, before fees):
+
+| Opened (Z) | Market | Leg | Closed | Net |
+|---|---|---|---|---|
+| 11/19 03:27 | AZ-MKEL | sold 300 @ 8.0 | 04:20 @ 11.0 | -$9.00 |
+| 11/19 03:54 | PA-JSHA | sold 300 @ 9.1 | 04:08 @ 13.0 | -$11.70 |
+| 11/19 05:13 | AZ-MKEL | bought 750 @ 12.0 | 05:32 @ 5.2 | -$51.00 |
+| 11/20 20:01 | AZ-MKEL | sold 200 @ 5.9 | 20:43 @ 11.0 | -$10.20 |
+| 11/21 04:13 | VA-WMOO | sold 300 @ 2.8 | 05:09 @ 6.2 | -$10.20 |
+| 11/21 06:55 | NH-MKEL | bought 6,652 @ 5.0 | 06:58 @ 3.5 | -$99.78 |
+| 11/21 16:50 | AZ-MKEL | sold 300 @ 6.3 | 11/22 03:30 @ 11.0 | -$14.10 |
+| 11/22 07:11 | VA-MKEL | bought 300 @ 6.9 | 07:55 @ 3.9 | -$9.00 |
+| 11/24 06:31 | NM-MKEL | sold 300 @ 3.4 | 06:45 @ 6.3 | -$8.70 |
+
+  - 9 of 9 lost, -$223.68; 6 before f748498 (-$191.88), 3 after (-$31.80), all at 300 lots. Most come 03:00-08:00Z, when the bait watch also logs the primaries' 2x / 3x sweep trips (PA, AZ, VA, NH, NV, NM).
+- **Kalshi's Thursday pause and the dark check.** `exchange_pauses_2026-11-12.jsonl`: shard 0 `trading_is_paused` 08:04:54-10:00:28Z; `exchange_pauses_2026-11-19.jsonl`: 08:00:12-10:00:48Z. The dark check texted "DARK, WAVE-WIDE" at 11/12 08:46Z (1,676 of 1,739 checked dark) and 11/19 08:47Z (1,204 of 1,346; "1203 dark with no reason on record"), then 11/19 10:02Z (21 USD/JPY 11/25 strikes on the bot's sweep hold while the book re-placed). The 11/16 20:32Z wave-wide text (409 KXDPRESPRIMARY markets) is not this; it was not traced.
+- **Flash noise.** The bait watch emailed 36 times 11/21 17:18Z - 11/22 05:02Z, 95 FLASH lines on KXINXEVENT asks ("a better price shown and pulled 3x ... the join wait kept us out each time"), none texted, 0 fills. 11/14: 25 bait emails on the FX / metals strikes. Across all bait emails to 11/24: KXINXEVENT 95 flashes, USD/CAD 14, gold 13, MXN 10, silver 9, EUR 9, GBP 8.
+- **The relight text's double count.** 11/19 19:27Z (texted): "RELIGHT: 238 markets listed (~$10/day) ... (new 10, relit 0, extended 0, split unknown 228)", ending "(+228 mkts no longer on the list)". The 19:17:41Z pass took 10; the 19:32Z pass read "238 listed for this period". Same shape 11/18 21:48Z ("split unknown 12") and 11/22 05:28Z ("split unknown 3").
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).
+- 11/19: KXINXEVENT "Build a fair, then list" (w1119-inx) and "use the FX size-ups on INX too, if necessary"; KXEIACRUDEW "dont quote, realtime pickoff risk?".
+- 11/21: the off-usual cut's 40% line, "Yes build it" (f748498), after the NH-MKEL round trip.
 - 11/18-19 on w1113-fxmetals:
   - "1.5-3x the size": `scan_max_mult 2`.
   - Cheap tiers to 15c ("yes, extend to 10c", "Yes, extend to 15c").
