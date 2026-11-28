@@ -1,0 +1,305 @@
+"""Tests for imm_ideas.py -- the floor screen, the tape's block scores, the bar,
+BH, and a run on a synthetic STATUS_DIR (dashboard caches, kept tapes) with
+the tape reads faked. No network, no incentive_mm."""
+import json
+import os
+import pickle
+import random
+import tempfile
+import unittest
+from datetime import date, datetime, timezone
+from unittest import mock
+
+import imm_ideas as ii
+
+UTC = timezone.utc
+
+
+def ts(*a):
+    return datetime(*a, tzinfo=UTC).timestamp()
+
+
+NOW = ts(2026, 11, 27, 19, 49)            # Fri 14:49 ET
+SUN = ts(2026, 11, 29, 5)                 # Sun 00:00 ET
+
+
+def tape_rows(series, events, night_mark, day_mark, ct=200.0):
+    """Synthetic tape: per event, one row per ET hour 0-23 of mid-price trades;
+    the maker's +24h and end marks are night_mark c/ct in 00-06 ET and
+    day_mark otherwise."""
+    rows = []
+    for ev in events:
+        for h in range(24):
+            m = night_mark if h < 7 else day_mark
+            vals = [ct, 10, ct, 0.0, ct, 0.0, ct, 0.0, ct, m * ct, 0.0, 0.0, ct, m * ct]
+            rows.append([series, ev, h, "wd", "24+", "m", "o"] + vals)
+    return rows
+
+
+def jump_rows(series, night_jumps, day_jumps, pairs=1000.0):
+    return [[series, "EV", h, pairs, night_jumps if h < 7 else day_jumps, 0.0, 0.0] for h in range(24)]
+
+
+class TestFloorScreen(unittest.TestCase):
+    def test_windows_left_counts_only_the_hours_before_the_period_ends(self):
+        n, hours, first = ii.windows_left(ii.BLOCKS[0], NOW, SUN)
+        self.assertEqual((n, hours), (1, 7.0))                    # Sat 00-07 ET only
+        self.assertEqual(first, ts(2026, 11, 28, 5))
+        n, hours, _ = ii.windows_left(ii.BLOCKS[3], NOW, SUN)       # 17-24: Fri 12:00-19:00Z... from now
+        self.assertEqual(n, 2)                                      # Fri and Sat evenings
+        self.assertAlmostEqual(hours, 7.0 + 7.0, places=6)
+        # inside a window: only what is left of it
+        n, hours, _ = ii.windows_left(ii.BLOCKS[0], ts(2026, 11, 28, 9), SUN)
+        self.assertEqual((n, hours), (1, 3.0))
+        # an unknown end looks a week ahead
+        self.assertEqual(ii.windows_left(ii.BLOCKS[0], NOW, None)[0], 7)
+
+    def test_the_11_27_night_series(self):
+        # the average bar market must reach $1.10 in the windows left:
+        # USACOMPANYSTAKE ($39.7/day over 19 bar markets, one night) cannot,
+        # AIMILLENNIUM ($32.1 over 4) can -- the bot's own picks that night
+        usa = ii.window_prize({"x3": 39.7, "x3_bar": 19, "n": 23, "end": SUN}, ii.BLOCKS[0], NOW)
+        self.assertFalse(usa["clears"])
+        self.assertEqual(usa["prize"], 0.0)
+        ai = ii.window_prize({"x3": 32.1, "x3_bar": 4, "n": 5, "end": SUN}, ii.BLOCKS[0], NOW)
+        self.assertTrue(ai["clears"])
+        self.assertAlmostEqual(ai["prize"], 32.1 * 7 / 24, places=2)
+        self.assertEqual(ai["total"], ai["prize"])                  # one window left
+        # no market clears even all day: nothing, whatever the average says
+        self.assertFalse(ii.window_prize({"x3": 99.0, "x3_bar": 0, "n": 5, "end": SUN}, ii.BLOCKS[0], NOW)["clears"])
+        # a gap row (no bar count) averages over every market
+        g = ii.window_prize({"x3": 20.0, "x3_bar": None, "n": 2, "end": SUN}, ii.BLOCKS[0], NOW)
+        self.assertAlmostEqual(g["window_accrual"], 10.0 * 7 / 24, places=3)
+
+
+class TestBlockScore(unittest.TestCase):
+    def setUp(self):
+        self.rng = random.Random(7)
+        self.row = {"x3": 48.0, "x3_bar": 4, "n": 4, "end": ts(2026, 12, 3, 5), "pool": 480.0}
+
+    def test_a_quiet_paying_night_passes(self):
+        tape = {"days": 45, "rows": tape_rows("KXA", ["E1", "E2", "E3", "E4"], night_mark=-1.0, day_mark=-12.0),
+                "jrows": jump_rows("KXA", night_jumps=0.0, day_jumps=6.0)}
+        sc = ii.score_block(self.row, tape, ii.BLOCKS[0], NOW, self.rng)
+        self.assertTrue(sc["zero_code"])
+        self.assertAlmostEqual(sc["prize"], 48.0 * 7 / 24, places=2)
+        # trading: 0.3 x (48/480) x (4 events x 7 h x 200 ct / 45 d) x (-1 - 2)c
+        ct_day = 4 * 7 * 200.0 / 45
+        self.assertAlmostEqual(sc["trading"], 0.3 * 0.1 * ct_day * (-3.0) / 100.0, places=2)
+        self.assertEqual(sc["markout"]["worst"], -1.0)
+        self.assertEqual(sc["jumps"]["in"], 0.0)
+        self.assertTrue(sc["bar"]["quiet"] and sc["bar"]["live"] and sc["bar"]["data"] and sc["bar"]["rewards"])
+        self.assertTrue(sc["passes"])
+        self.assertIsNotNone(sc["p"])
+        self.assertEqual(sc["windows_left"], 5)
+        # the day blocks lose more than they earn and are not quiet
+        day = ii.score_block(self.row, tape, ii.BLOCKS[1], NOW, self.rng)
+        self.assertFalse(day["bar"]["quiet"])
+
+    def test_noisy_or_thin_or_unfloored_nights_fail(self):
+        noisy = {"days": 45, "rows": tape_rows("KXA", ["E1", "E2", "E3"], -1.0, -1.0),
+                 "jrows": jump_rows("KXA", night_jumps=5.0, day_jumps=5.0)}
+        self.assertFalse(ii.score_block(self.row, noisy, ii.BLOCKS[0], NOW, self.rng)["bar"]["quiet"])
+        thin = {"days": 45, "rows": tape_rows("KXA", ["E1", "E2"], -1.0, -12.0),
+                "jrows": jump_rows("KXA", 0.0, 6.0)}
+        sc = ii.score_block(self.row, thin, ii.BLOCKS[0], NOW, self.rng)
+        self.assertTrue(sc["thin"])
+        self.assertIsNone(sc["p"])                                  # under 3 events: no test
+        weak = dict(self.row, x3_bar=40)                            # the average market cannot reach $1.10
+        self.assertFalse(ii.score_block(weak, noisy, ii.BLOCKS[0], ts(2026, 12, 2, 20), self.rng)["bar"]["rewards"])
+
+    def test_the_settled_mark_counts_in_the_worst(self):
+        # open markets marked to their last mid look fine; the settled ones lost
+        rows = tape_rows("KXA", ["E1", "E2", "E3"], night_mark=-1.0, day_mark=-1.0)
+        for ev in ("S1", "S2", "S3"):
+            for h in range(7):
+                vals = [100.0, 5, 100.0, 0.0, 100.0, 0.0, 100.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0, -1500.0]
+                rows.append(["KXA", ev, h, "wd", "24+", "m", "s"] + vals)
+        st = ii.block_stats(rows, set(range(7)))
+        self.assertAlmostEqual(st["mk"]["settled"], -15.0, places=6)
+        self.assertEqual(st["settled_events"], 3)
+        tape = {"days": 45, "rows": rows, "jrows": jump_rows("KXA", 0.0, 6.0)}
+        sc = ii.score_block(self.row, tape, ii.BLOCKS[0], NOW, self.rng)
+        self.assertEqual(sc["markout"]["worst"], -15.0)
+        self.assertEqual(sc["markout"]["settled"], -15.0)
+
+    def test_bh(self):
+        q = ii.bh([0.01, None, 0.04, 0.03, 0.5])
+        self.assertIsNone(q[1])
+        self.assertAlmostEqual(q[0], 0.04, places=6)                # 0.01 x 4 / 1
+        self.assertAlmostEqual(q[3], 0.0533, places=4)              # min(0.03 x 4/2, 0.04 x 4/3)
+        self.assertAlmostEqual(q[2], 0.0533, places=4)
+        self.assertAlmostEqual(q[4], 0.5, places=6)
+
+
+class TestRun(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ideas_")
+        cache = os.path.join(self.tmp, "dashboard", "cache")
+        os.makedirs(cache)
+        for p in (mock.patch.object(ii, "STATUS_DIR", self.tmp),
+                  mock.patch.object(ii, "CACHE_DIR", cache),
+                  mock.patch.object(ii, "REVIEW_DIR", os.path.join(self.tmp, "daily_review")),
+                  mock.patch.object(ii, "TAPE_DIR", os.path.join(self.tmp, "daily_review", "moat", "ideas", "tape"))):
+            p.start()
+            self.addCleanup(p.stop)
+        end = ts(2026, 12, 3, 5)
+        rows = [{"series": "KXGOOD", "pool": 480.0, "x1": 16.0, "x3": 48.0, "x3_bar": 4, "n": 4, "end": end,
+                 "reason": "not in allowlist", "call": "WATCH", "why": "news by day", "title": "Good",
+                 "fam": "Other"},
+                {"series": "KXNOISY", "pool": 400.0, "x1": 14.0, "x3": 40.0, "x3_bar": 4, "n": 4, "end": end,
+                 "reason": "not in allowlist", "call": "PASS", "why": "", "title": "Noisy", "fam": "Other"},
+                {"series": "KXTINY", "pool": 10.0, "x1": 0.1, "x3": 0.3, "x3_bar": 1, "n": 1, "end": end,
+                 "reason": "not in allowlist", "call": "", "why": "", "title": "Tiny", "fam": "Other"},
+                {"series": "KXMEMBER", "pool": 900.0, "x1": 30.0, "x3": 90.0, "x3_bar": 9, "n": 9, "end": end,
+                 "reason": "not in allowlist", "call": "", "why": "", "title": "Member", "fam": "Other"}]
+        with open(os.path.join(cache, "api_unquoted.pkl"), "wb") as fh:
+            pickle.dump({"at": NOW - 1800, "val": {"rows": rows}}, fh)
+        gaps = [{"series": "KXBLOCKED", "reason": "blocklisted (ENDORSE)", "pool": 300.0, "est": 8.0, "n": 3,
+                 "end": end}]
+        with open(os.path.join(cache, "api_gaps.pkl"), "wb") as fh:
+            pickle.dump({"at": NOW - 900, "val": {"rows": gaps}}, fh)
+        self.tapes = {
+            "KXGOOD": {"series": "KXGOOD", "at": NOW, "days": 45, "meta": {"markets": 4},
+                       "rows": tape_rows("KXGOOD", ["E1", "E2", "E3", "E4"], -1.0, -12.0),
+                       "jrows": jump_rows("KXGOOD", 0.0, 6.0)},
+            "KXNOISY": {"series": "KXNOISY", "at": NOW, "days": 45, "meta": {"markets": 4},
+                        "rows": tape_rows("KXNOISY", ["E1", "E2", "E3"], -1.0, -1.0),
+                        "jrows": jump_rows("KXNOISY", 5.0, 5.0)},
+            "KXBLOCKED": {"series": "KXBLOCKED", "at": NOW, "days": 45, "meta": {"markets": 3},
+                          "rows": tape_rows("KXBLOCKED", ["E1", "E2", "E3"], 0.0, 0.0),
+                          "jrows": jump_rows("KXBLOCKED", 0.0, 0.0)}}
+        self.calls = []
+
+    def fake_fetch(self, series, now_ts):
+        self.calls.append(series)
+        return dict(self.tapes[series], at=now_ts), 100
+
+    def test_a_run_finds_the_quiet_night_and_writes_the_file(self):
+        now = datetime.fromtimestamp(NOW, UTC)
+        res = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"})
+        # the member is quoted already; the tiny pool never earns $2 a window
+        self.assertNotIn("KXMEMBER", self.calls)
+        self.assertNotIn("KXTINY", self.calls)
+        self.assertEqual(sorted(self.calls), ["KXBLOCKED", "KXGOOD", "KXNOISY"])
+        self.assertEqual(res["reads"]["used"], 300)
+        names = [(sc["series"], sc["block"]) for sc in res["ideas"]]
+        self.assertIn(("KXGOOD", "00-07"), names)
+        self.assertNotIn(("KXNOISY", "00-07"), names)               # its nights jump like its days
+        good = next(sc for sc in res["ideas"] if sc["series"] == "KXGOOD" and sc["block"] == "00-07")
+        self.assertTrue(good["zero_code"])
+        self.assertEqual(good["why_not_quoted"], "not in allowlist")
+        self.assertIsNotNone(good["q"])
+        blocked = [sc for sc in res["ideas"] if sc["series"] == "KXBLOCKED"]
+        self.assertTrue(all(sc["source"] == "gap scan, blocklisted" for sc in blocked))
+        self.assertTrue(all(sc["why_not_quoted"] == "blocklisted (ENDORSE)" for sc in blocked))
+        p = os.path.join(ii.REVIEW_DIR, "2026-11-27", "ideas.json")
+        with open(p, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["blocks_tested"], res["blocks_tested"])
+        self.assertTrue(any("PASS KXGOOD 00-07" in ln for ln in ii.summary_lines(res)))
+        # the tapes are kept: the next run reads none
+        self.calls.clear()
+        again = ii.run(date(2026, 11, 28), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"})
+        self.assertEqual(self.calls, [])
+        self.assertEqual(again["series_scored"], 3)
+
+    def test_the_read_budget_and_a_failed_read(self):
+        now = datetime.fromtimestamp(NOW, UTC)
+        res = ii.run(date(2026, 11, 27), budget=150, now=now, fetch=self.fake_fetch, members={"KXMEMBER"})
+        self.assertEqual(len(self.calls), 2)                         # 100 + 100 > 150: then stop
+        self.assertEqual(len(res["untested"]), res["inputs"]["with_prize"] - 2)
+
+        def boom(series, now_ts):
+            raise RuntimeError("429")
+        tmp_tape = ii.TAPE_DIR
+        for f in os.listdir(tmp_tape):
+            os.remove(os.path.join(tmp_tape, f))
+        res = ii.run(date(2026, 11, 27), budget=150, now=now, fetch=boom, members=set(), write=False)
+        self.assertTrue(res["reads"]["failed"])
+        self.assertEqual(res["ideas"], [])
+
+    def test_vetoes_and_enrolment(self):
+        # KXGOOD was quoted 3 days and lost; a live-feed PASS and an ADD pass too
+        adir = os.path.join(ii.CACHE_DIR, "day_archive")
+        os.makedirs(adir)
+        f = ["rew", "pnl", "real", "fills"]
+        for i, d in enumerate(("2026-10-01", "2026-10-02", "2026-10-03")):
+            with open(os.path.join(adir, d + ".json"), "w", encoding="utf-8") as fh:
+                json.dump({"f": f, "m": {"KXGOOD-E1-T1": [2.0, -9.0, 0.0, 3], "KXOTHER-E-T": [1.0, 1.0, 0.0, 1]}}, fh)
+        own = ii.own_history({"KXGOOD"})
+        self.assertEqual(own["KXGOOD"]["days"], 3)
+        self.assertAlmostEqual(own["KXGOOD"]["net"], 3 * (2.0 - 9.0), places=6)
+        self.assertEqual((own["KXGOOD"]["first"], own["KXGOOD"]["last"]), ("2026-10-01", "2026-10-03"))
+        u = os.path.join(ii.CACHE_DIR, "api_unquoted.pkl")
+        with open(u, "rb") as fh:
+            blob = pickle.load(fh)
+        for r in blob["val"]["rows"]:
+            if r["series"] == "KXNOISY":          # now quiet, but settled by a live feed
+                r.update(call="PASS", why="a live feed settles it (YouTube Charts): whoever watches it prices first")
+        blob["val"]["rows"].append({"series": "KXADDME", "pool": 480.0, "x1": 16.0, "x3": 48.0, "x3_bar": 4, "n": 4,
+                                    "end": ts(2026, 12, 3, 5), "reason": "not in allowlist", "call": "ADD",
+                                    "why": "weekly public data", "title": "Add me", "fam": "Other"})
+        with open(u, "wb") as fh:
+            pickle.dump(blob, fh)
+        self.tapes["KXNOISY"]["jrows"] = jump_rows("KXNOISY", 0.0, 6.0)
+        self.tapes["KXNOISY"]["rows"] = tape_rows("KXNOISY", ["E1", "E2", "E3"], -1.0, -12.0)
+        self.tapes["KXADDME"] = dict(self.tapes["KXGOOD"], series="KXADDME",
+                                     rows=tape_rows("KXADDME", ["E1", "E2", "E3"], -1.0, -12.0))
+        now = datetime.fromtimestamp(NOW, UTC)
+        res = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"},
+                     write=False)
+        idea_series = {sc["series"] for sc in res["ideas"]}
+        self.assertNotIn("KXGOOD", idea_series)
+        self.assertNotIn("KXNOISY", idea_series)
+        self.assertNotIn("KXADDME", idea_series)
+        vet = {sc["series"]: sc["veto"] for sc in res["vetoed"]}
+        self.assertIn("we quoted it 3 days (2026-10-01 to 2026-10-03): net -21.00", vet["KXGOOD"])
+        self.assertIn("live feed", vet["KXNOISY"])
+        self.assertEqual({sc["series"] for sc in res["enroll"]}, {"KXADDME"})
+        lines = "\n".join(ii.summary_lines(res))
+        self.assertIn("VETOED KXGOOD", lines)
+        self.assertIn("ENROLL KXADDME", lines)
+
+    def test_no_tape_reads_nothing(self):
+        now = datetime.fromtimestamp(NOW, UTC)
+        res = ii.run(date(2026, 11, 27), now=now, tape=False, fetch=self.fake_fetch, members=set(), write=False)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(res["series_scored"], 0)
+
+
+class TestFetchTape(unittest.TestCase):
+    def test_marks_each_trades_maker(self):
+        # one market: hourly candles at a 40c mid through the one ending
+        # 03:00Z, then 60c; one trade at 01:30Z where the taker bought YES at
+        # 40c (the maker sold)
+        t0 = ts(2026, 11, 20, 0)
+        mk = {"ticker": "KXA-1", "event_ticker": "KXA-E", "volume": 500, "open_time": "2026-11-19T00:00:00Z",
+              "close_time": "2026-11-30T00:00:00Z", "result": ""}
+        candles = []
+        for h in range(1, 60):
+            mid = 0.40 if h <= 3 else 0.60
+            candles.append({"end_period_ts": int(t0 + h * 3600),
+                            "yes_bid": {"close_dollars": str(mid - 0.01)}, "yes_ask": {"close_dollars": str(mid + 0.01)}})
+        trade = {"created_time": "2026-11-20T01:30:00.123456789Z", "yes_price_dollars": "0.40", "count_fp": "10",
+                 "taker_side": "yes"}
+
+        def get_all(path, params, items_key="markets", max_pages=1, pace=0.0):
+            return [mk] if path == "/markets" else [trade]
+
+        def get(path, params):
+            return {"markets": [{"market_ticker": "KXA-1", "candlesticks": candles}]}
+
+        tape = ii.fetch_tape("KXA", ts(2026, 11, 22, 12), get=get, get_all=get_all, days=10)
+        self.assertEqual(tape["meta"]["trades"], 1)
+        (row,) = tape["rows"]
+        vals = dict(zip(ii.VAL_COLS, row[7:]))
+        self.assertEqual(row[2], 20)                                 # 01:30Z = 20:30 ET the day before
+        # the maker sold 10 at 40c; by +24h the mid is 60c: -20c x 10
+        self.assertAlmostEqual(vals["p24"] / vals["c24"], -20.0, places=6)
+        self.assertAlmostEqual(vals["p1"] / vals["c1"], 0.0, places=6)   # +1h (02:30Z): still 40c
+        # one 20c move between hourly mids, landing in the 22:00 ET hour
+        self.assertTrue(any(r[2] == 22 and r[4] == 1 for r in tape["jrows"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -40,6 +40,12 @@ class Base(unittest.TestCase):
         self.review = os.path.join(self.status, "daily_review")
         os.makedirs(os.path.join(self.status, "dashboard", "cache", "day_archive"))
         rv.configure(status_dir=self.status, review_dir=self.review, repo=self.root)
+        # the ideas section reads the public tape: never from a test (11/27, a
+        # collect here once fetched 14 live tapes before the dirs were passed in)
+        import imm_ideas
+        p = mock.patch.object(imm_ideas, "fetch_tape", side_effect=AssertionError("no tape reads in tests"))
+        p.start()
+        self.addCleanup(p.stop)
         self._fam = (rv._FAM_FN, dict(rv._FAM_CACHE), rv._META)
         rv._FAM_CACHE.clear()
         rv._FAM_FN = lambda s: (("Fam " + s[:4]), s)
@@ -1957,6 +1963,92 @@ class SinceLiveTests(Base):
         L = []
         rv.render_since_live({}, L.append)
         self.assertEqual(L, [])
+
+
+def _tape(series, events, night_mark, day_mark, night_jumps, day_jumps, ct=200.0):
+    """A kept imm_ideas tape: per event, mid-price trades in every ET hour
+    marked night_mark c/ct in 00-06 ET and day_mark otherwise."""
+    rows, jrows = [], []
+    for ev in events:
+        for h in range(24):
+            m = night_mark if h < 7 else day_mark
+            rows.append([series, ev, h, "wd", "24+", "m", "o",
+                         ct, 10, ct, 0.0, ct, 0.0, ct, 0.0, ct, m * ct, 0.0, 0.0, ct, m * ct])
+    for h in range(24):
+        jrows.append([series, "EV", h, 1000.0, night_jumps if h < 7 else day_jumps, 0.0, 0.0])
+    return {"series": series, "at": datetime.now(timezone.utc).timestamp(), "days": 45,
+            "meta": {"markets": 4}, "rows": rows, "jrows": jrows}
+
+
+class IdeasTests(Base):
+    """Trading ideas from the data (Jack 2026-11-27: "IMM review should
+    investigate and bring trading ideas like the 'mlb overnight' one based on
+    looking at the data")."""
+
+    def _seed(self):
+        end = datetime.now(timezone.utc).timestamp() + 6 * 86400
+        with open(os.path.join(rv.CACHE_DIR, "api_unquoted.pkl"), "wb") as fh:
+            pickle.dump({"at": datetime.now(timezone.utc).timestamp(), "val": {"rows": [
+                {"series": "KXGOOD", "pool": 480.0, "x1": 16.0, "x3": 48.0, "x3_bar": 4, "n": 4, "end": end,
+                 "reason": "not in allowlist", "call": "PASS",
+                 "why": "a one-off with no sign the answer comes out slowly in public", "title": "Good",
+                 "fam": "Other"}]}}, fh)
+        tdir = os.path.join(self.review, "moat", "ideas", "tape")
+        os.makedirs(tdir)
+        with open(os.path.join(tdir, "KXGOOD.json"), "w", encoding="utf-8") as fh:
+            json.dump(_tape("KXGOOD", ["E1", "E2", "E3", "E4"], -1.0, -12.0, 0.0, 6.0), fh)
+
+    def test_section_15_scores_the_pool_inside_the_review_dirs(self):
+        import imm_ideas
+        live = (imm_ideas.CACHE_DIR, imm_ideas.REVIEW_DIR, imm_ideas.TAPE_DIR)
+        self._seed()
+        ev = rv.collect(DAY, bootstrap_days=0, only=["ideas"])
+        idx = ev["ideas"]
+        self.assertNotIn("error", idx)
+        self.assertIn(("KXGOOD", "00-07"), [(sc["series"], sc["block"]) for sc in idx["ideas"]])
+        self.assertEqual((idx["reads"]["refreshed"], idx["reads"]["failed"]), ([], {}))   # the kept tape: no reads
+        self.assertTrue(os.path.exists(os.path.join(self.review, DAY.isoformat(), "ideas.json")))
+        self.assertEqual((imm_ideas.CACHE_DIR, imm_ideas.REVIEW_DIR, imm_ideas.TAPE_DIR), live)   # restored
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## 15. Trading ideas", md)
+        self.assertIn("| KXGOOD | 00-07 |", md)
+        # off by switch
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_IDEAS": "0"}):
+            self.assertNotIn("ideas", rv.collect(DAY, bootstrap_days=0, only=["ideas"]))
+
+    def test_ideas_are_filed_and_get_their_own_email_block(self):
+        self.archive(DAY, {"KXAAA-1-T1": _row(rew=50, pnl=-10)})
+        self.write("status_incentive_mm.json", json.dumps({"updated_at": "2026-11-25T09:00:00Z"}))
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            rv.collect(DAY, bootstrap_days=0)
+        d = os.path.join(self.review, DAY.isoformat())
+        with open(os.path.join(d, "review.md"), "w", encoding="utf-8") as fh:
+            fh.write("# V\n\n## Trading ideas\n- one idea\n")
+        with open(os.path.join(d, "findings.json"), "w") as fh:
+            json.dump({"verdict": "ok", "findings": [
+                {"fingerprint": "ops:a", "kind": "ops", "severity": "P1", "title": "a", "decision_needed": True,
+                 "email": {"headline": "The sync is stuck"}}],
+                "ideas": [{"fingerprint": "idea:kxgood-nights", "title": "quote KXGOOD 00-07 ET", "severity": "P2",
+                           "email": {"headline": "Quote the Good series at night", "why": "news lands by day",
+                                     "fix": "join the night family to 12/03", "value": "+$13/night (modelled)"},
+                           "plan": {"change": "IMM_ASTEST_MLB_SERIES += KXGOOD"}}]}, fh)
+        rv.ledger_ingest(DAY)
+        it = next(x for x in rv.ledger_state().values() if x["fingerprint"] == "idea-kxgood-nights")
+        self.assertEqual((it["kind"], it["idea"], it["status"]), ("idea", True, "proposed"))
+        subject, page, text, _ = sr.build(DAY)
+        self.assertIn("1 needs your OK", subject)                        # the idea is not one of the cards
+        self.assertIn("Trading ideas", page)
+        self.assertIn("Quote the Good series at night", page)
+        self.assertIn("Run the pilot: text", page)
+        self.assertIn("TRADING IDEAS (1)", text)
+        self.assertLess(page.index("The sync is stuck"), page.index("Quote the Good series at night"))
+        # a day with none says so
+        with open(os.path.join(d, "findings.json"), "w") as fh:
+            json.dump({"verdict": "ok", "findings": [], "ideas": []}, fh)
+        _, page, text, _ = sr.build(DAY)
+        self.assertIn("No trading idea worth a pilot today.", page)
+        self.assertIn("Earlier ideas still waiting", page)               # the 11/24 one, still proposed
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 ---
 name: imm-daily-review
 description: >-
-  Daily holistic review of the IMM (incentive_mm.py, Jack's Kalshi liquidity-rewards market maker): the prior ET day's risk-adjusted performance, losses and adverse selection, paying markets it should have quoted, bugs and errors anywhere in the system, data and logging gaps, and whether past fixes worked. It writes one morning email with at most three decisions for Jack and keeps a ledger that remembers every finding and re-measures every shipped fix. Runs unattended at 04:30 ET (Task Scheduler "KL imm daily-review" -> run_imm_daily_review.ps1). Use when Jack asks for the daily or morning review, "review yesterday", "how did the IMM do", "what did the review find", to re-run it for a day, about the ledger ("what's open", "status of R-..."), or to carry out an approved finding ("do R-261125-02", "/imm-daily-review apply R-...").
+  Daily holistic review of the IMM (incentive_mm.py, Jack's Kalshi liquidity-rewards market maker): the prior ET day's risk-adjusted performance, losses and adverse selection, paying markets it should have quoted, trading ideas from the data (like the MLB nights pilot: a pool the bot skips, quoted only in the window its news avoids), bugs and errors anywhere in the system, data and logging gaps, and whether past fixes worked. It writes one morning email with at most three decisions for Jack and keeps a ledger that remembers every finding and re-measures every shipped fix. Runs unattended at 04:30 ET (Task Scheduler "KL imm daily-review" -> run_imm_daily_review.ps1). Use when Jack asks for the daily or morning review, "review yesterday", "how did the IMM do", "what did the review find", to re-run it for a day, about the ledger ("what's open", "status of R-..."), or to carry out an approved finding ("do R-261125-02", "/imm-daily-review apply R-...").
 ---
 
 # IMM daily review
@@ -132,6 +132,30 @@ Day D is the prior ET day, 00:00 to 24:00 America/New_York. Its folder is `run-l
   - Sizing up is rarely the fix; check `size_needed` and the pick-offs first.
   - Book the $0.90-1.00 band as uncertain (paid/est is about 1.1).
 - Don't propose chasing tail share with size (11/17 competitor study: tails are a size race). Mid-price books are where reward per dollar at risk is.
+
+**Step 5b. Trading ideas** (Jack 2026-11-27: "IMM review should investigate and bring trading ideas like the 'mlb overnight' one based on looking at the data"). Every run brings ideas, or says plainly that none cleared the bar.
+- **The pattern** is the MLB nights pilot (d032033, 11/26): a paying pool the bot skips on purpose, whose tape shows its news landing outside one window of the day, quoted in that window only, at x3, under tight stops. Night 1 made +$16.58 (rewards modelled, trading measured).
+- **Start from evidence section 15** (imm_ideas.py). It lists four things: the blocks that pass Jack's permissive bar; the vetoed ones; the series the scan says to enroll all day (step 5's job, not a window); and the near misses.
+  - Every number there is MODELLED except "our own record" (the day archive, MEASURED).
+  - Its rewards are an upper bound. The floor check takes the average market, while the bot decides market by market.
+- **Check each candidate before offering it.** These are the 11/27 lessons, when the night test overstated 17 series about 4x:
+  1. **The floor, by the bot itself.** If today's selection_snapshot has rows for the series (the bot weighs it), read their decisions and projected_total. "payout_floor" on most markets kills the idea. With no rows, say that the floor is the model's and that the pilot's first night is the check.
+  2. **Why it is not quoted.** Read the scan's call and why, the reason, the "Standing decisions" in history.md, and `git log --grep <series>`. A deliberate block (Jack's stop, an ended pilot, a code blocklist) is re-opened only with what changed, in one line.
+  3. **The tape.** Give the events (THIN under 3), the worst mark-out and its settled part, the window's jumps against the rest of the day, and q.
+     - A THIN idea is only a pilot to learn. Say so, and give the loss that ends it.
+     - A live feed that settles the market is vetoed: its watchers price it first.
+  4. **Our own record.** If we quoted the series before, that record outranks the tape: it is a measurement.
+- **Look past section 15 too,** wherever the data carries an idea:
+  - a live pilot's readout that argues for extending, widening or ending it (the nights email, the change registry);
+  - a family section 14 says earns well at the margin, in hours its fills are quiet;
+  - an upcoming program in a family where our measured margin is good (enroll first: the moat).
+  Each idea cites its numbers.
+- **Write at most 2 ideas a day,** in findings.json "ideas" (section 4), best first by floor-checked net over what is left of the program.
+  - Each plan is a pilot that a fresh Claude can run: the window and size, the stops, the readout that judges it, the kill switch and the revert.
+  - A 00-07 ET pass joins the night family: IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1, then restart_imm.ps1 -Task (Jack's call). It takes the family's shared $100/day halt, its stop file and its end date.
+  - Any other window needs a quote-window family in incentive_mm.py: say so, and size the work.
+- **None worth it?** Say so in "Trading ideas", with the best near miss and what would make it pass. Never pad.
+- **Never offer an idea twice.** Section 15 lists the open ideas in the ledger. Re-raise one only with new facts (reuse its fingerprint), and a "no R-..." stands.
 
 **Step 6. System scan** (bugs and errors anywhere):
 - **(a)** Each NEW signature and SPIKE: Grep the message text in incentive_mm.py or the emitting script, read the code, then decide: bug, expected, or external. Root-cause it and write the fix. Sweep the class: ask what else the same mechanism breaks (Jack 7/19: "be more diligent").
@@ -313,7 +337,7 @@ Give each the finding or lesson it guards (`why`). A FIRING watch is evidence li
 
 **Step 9. Prioritise.**
 - Score = expected $/day (risk-adjusted, after the realisation factor) x confidence. P0/P1 ops go first.
-- **Decisions for Jack: 3 at most.** Only what needs him: code or config changes, pushes, policy, money. Step 8's `compound` answers sit outside the 3, in their own block.
+- **Decisions for Jack: 3 at most.** Only what needs him: code or config changes, pushes, policy, money. Step 8's `compound` answers and step 5b's `ideas` sit outside the 3, each in its own block (ideas: 2 a day at most).
 - A finding already in the ledger does not get repeated in the body. It reappears only if its severity rose, or as one line in "Still waiting on you" once it has waited 3+ days.
 - Everything else goes in the ledger only.
 
@@ -401,6 +425,24 @@ Give each the finding or lesson it guards (`why`). A FIRING watch is evidence li
       "email": {"headline": "The review now watches for state-save failures itself", "why": "...", "fix": "...", "value": "regressions seen next day"}
     }
   ],
+  "ideas": [
+    {
+      "fingerprint": "idea:kxhuangsworn-evenings",
+      "title": "Quote KXHUANGSWORN 17-24 ET to its 11/29 end",
+      "severity": "P3",
+      "summary": "what the data shows, why the bot skips it, why the window avoids the risk",
+      "evidence": ["evidence.md 15: 17-24 ET net +4.67/window, 2 left; worst +1.74c on 1 event THIN; jumps 0/0",
+                   "selection_snapshot: no rows (the bot does not weigh it): the floor is the model's"],
+      "impact": {"usd_day": 4.7, "basis": "modelled", "confidence": "low"},
+      "ask": "Pilot it for its last two evenings?",
+      "plan": {"change": "a quote-window family for 17-24 ET (incentive_mm.py), or none: say which",
+               "files": ["incentive_mm.py", "test_incentive_mm.py"], "tests": "python -m unittest test_incentive_mm (rc 0)",
+               "kill_switch": "...", "revert": "...", "rollout": "..."},
+      "metric": {"name": "the pilot's net per window", "recipe": "the readout that judges it", "baseline": "+4.67 modelled",
+                 "eval_after_days": 2, "success": "net >= 0 measured"},
+      "email": {"headline": "...", "why": "...", "fix": "...", "value": "+$9 over 2 evenings (modelled)"}
+    }
+  ],
   "watches": [
     {"type": "log", "title": "bot state saves failing", "contains": "state save failed", "max": 3, "severity": "P2",
      "why": "R-261124-06: the os.replace retry shipped 11/25; more than 3 a day means it regressed"}
@@ -419,6 +461,8 @@ Give each the finding or lesson it guards (`why`). A FIRING watch is evidence li
 ```
 
 Finding-level extras: `"recheck_on": "2026-12-02"` on any finding that promises to look again (step 7); `"compound": true` is set for you on `compound` entries.
+
+**`ideas`** (step 5b) take the same fields as a finding. Ingest makes each a ledger item of kind `idea` that waits on Jack's yes (`decision_needed` defaults to true). Their block in the email, "Trading ideas", sits under the decision cards and is never one of the 3. Write `email.fix` as the pilot in one sentence and `email.value` as the floor-checked modelled net over what is left of the program.
 
 **Watch types** (all read-only; paths are relative to `run-logs`; bounds are `min` and/or `max`; one watch looks at one ET day):
 
@@ -441,7 +485,7 @@ At most 5 new watches a run and 60 active. A missing input fires (the file is go
 
 Ingest rejects an unknown key or a bad verdict and says why. The same entry ingested twice is written once. By hand: `python imm_review.py changes list | show KEY | readout KEY | scope KEY --series A,B --metric pnl | verdict KEY worked --note "..." | skip KEY --note "..." | add SHA`.
 
-**The top of the email comes from this file:** your `verdict` under the big number, up to 3 "Needs your OK" cards from the decision_needed findings (most severe first), the "Changes measured at 7 days" block (evidence section 12's readouts with your `changes` verdicts and notes, so write each note for a phone: at most 220 characters), the "Making the review better" block from `compound` (with the review's score from evidence section 11), and the "Everything found today" table of all findings. A day with no `compound` entry shows an amber "did not answer its daily question" card. The rest of the body is review.md (section 5); the numbers, edge watch and health checks come from evidence.json.
+**The top of the email comes from this file:** your `verdict` under the big number, up to 3 "Needs your OK" cards from the decision_needed findings (most severe first), the "Changes measured at 7 days" block (evidence section 12's readouts with your `changes` verdicts and notes, so write each note for a phone: at most 220 characters), the "Trading ideas" block from `ideas` (with section 15's one-line count of what was tested), the "Making the review better" block from `compound` (with the review's score from evidence section 11), and the "Everything found today" table of all findings. A day with no `compound` entry shows an amber "did not answer its daily question" card. The rest of the body is review.md (section 5); the numbers, edge watch and health checks come from evidence.json.
 
 So write the short fields for a phone:
 - **`verdict`:** one or two plain sentences, at most 240 characters. How the day went in risk-adjusted terms, and the one thing that matters.
@@ -503,6 +547,9 @@ Two or three sentences: the risk-adjusted result against the 7d/30d norm, and th
 
 ## Missed markets
 A small table: market, why not quoted, net $/day (modelled). Then one bullet on the pool nothing reads (`counterfactual.unmeasured`: the part not blocked on purpose).
+
+## Trading ideas
+One bullet per idea offered, with the full reasoning: the pool, why the bot skips it, the tape, the floor (the bot's or the model's), the pilot and what ends it. Then one bullet on what section 15 tested and why the rest failed or were vetoed. With no idea today, say so, name the best near miss and what would make it pass.
 
 ## Did past changes work?
 One bullet per due ledger item: verdict, before -> after, $/day. Then the registry's readouts that matter, worse first: one bullet each with the verdict and why (the email shows the readout list itself, so don't repeat every row).

@@ -1,0 +1,783 @@
+#!/usr/bin/env python3
+"""Trading ideas from the data, for the IMM daily review (deterministic,
+read-only on the bot; nothing here imports incentive_mm).
+
+Jack 2026-11-27: "IMM review should investigate and bring trading ideas like
+the 'mlb overnight' one based on looking at the data".
+
+The MLB nights pilot (d032033, 11/26) is the pattern: a paying pool the bot
+skips on purpose (news moves it), whose public tape shows the news landing
+outside one window of the day, quoted in that window only, at x3, under tight
+stops. Night 1 made +$16.58 (rewards modelled, trading measured). This module
+looks for the same move every day and scores each candidate honestly:
+
+  POOL     paying series the bot does not quote: the dashboard's unquoted
+           scan (api_unquoted.pkl: x1 / x3 $/day, the markets clearing the
+           $1.10 bar all day, the program end) and the gap scan's
+           blocklisted rows (api_gaps.pkl: x1 only; x3 taken as 2.5x, the
+           scan's usual ratio). The night family's members are quoted
+           already (the bot's run config): left out.
+  FLOOR    Kalshi pays a market's period only once it accrues $1 (the bar is
+           $1.10). A window counts only the hours of it left before the
+           program ends, and only for markets that reach the bar in them --
+           the 11/27 lesson: the night test checked the floor for all-day
+           quoting, overstated 17 series about 4x, and the bot itself sat 9
+           of them out. Per-market rates are not kept, so the average bar
+           market stands for them (x3 / x3_bar a day). On the 17 night series
+           of 11/27 that matched the bot's own decision 16 times; skew can
+           still fool it either way, and the bot's floor check decides at
+           quote time.
+  TAPE     Kalshi's public trades and hourly candles over TAPE_DAYS: every
+           trade's maker marked at +1h / +24h / settlement (else the last
+           mid), and a jump clock (15c+ moves between hourly mids) by ET hour
+           -- tape_open.py's method (report_tools/night_tape_2026-11-27). A
+           few series a run within READ_BUDGET reads, the best prize first,
+           kept in daily_review/moat/ideas/tape/<series>.json for
+           TAPE_MAX_AGE_DAYS: the tape library grows every day.
+  THE BAR  Jack 2026-11-27, "be more permissive when evaluating. ok for night
+           makers to still lose as long as rewards are better, books are
+           quiet". Per ET block (BLOCKS):
+             rewards  floor-checked rewards >= MIN_REWARD a window, and the
+                      net > 0 with the trading at the WORSE of the +24h and
+                      settlement marks less the bot's BOT_WORSE_C handicap, at
+                      FILL_SHARE of its modelled share of the fills (the 11/26
+                      bot-vs-tape measurement);
+             quiet    the window's 15c+ jumps <= QUIET_ABS per 1,000
+                      market-hours, or <= QUIET_REL of the rest of the day's;
+             live     a window left before the program ends;
+             data     >= MIN_CONTRACTS window contracts in the tape.
+           The trading uses the WORST of the +24h mark, the end mark and the
+           settled markets' own settlement mark: an open market's end mark is
+           its latest mid, which misses what the settlement brings.
+  STATS    p = the bootstrap share (resampling events) of nets <= 0; q =
+           Benjamini-Hochberg over every block tested in the run. Fewer than
+           3 events: no p (THIN), offered only as a pilot to learn.
+  VETOES   a pass is not offered when we quoted the series OWN_VETO_DAYS+
+           days and it lost (the day archive: MEASURED beats the model), or
+           when the unquoted scan passes it because a live feed settles it
+           (the feed's watchers price it first; the tape's average maker
+           does not show that). The scan's ADD calls go to "enroll" (all day,
+           the review's missed-markets step), not to a window.
+A pass in the 00-07 ET block needs no code: the series joins the night family
+(IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1). Another block needs a new
+quote-window family in incentive_mm.py.
+
+  python imm_ideas.py --day 2026-11-27            # writes daily_review/D/ideas.json
+  python imm_ideas.py --day 2026-11-27 --no-tape  # score from the kept tapes only
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import json
+import math
+import os
+import pickle
+import random
+import re
+import sys
+import time
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+from typing import Callable, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+ET = ZoneInfo("America/New_York")
+STATUS_DIR = os.environ.get("IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")
+CACHE_DIR = os.path.join(STATUS_DIR, "dashboard", "cache")
+REVIEW_DIR = os.path.join(STATUS_DIR, "daily_review")
+TAPE_DIR = os.path.join(REVIEW_DIR, "moat", "ideas", "tape")
+
+BLOCKS = (("00-07", 0, 7), ("07-12", 7, 12), ("12-17", 12, 17), ("17-24", 17, 24))
+NIGHT_BLOCK = "00-07"          # the night family's window: a pass here needs no code
+BAR_USD = 1.10                 # the payout bar the scans use ($1 floor + margin)
+X3_FROM_X1 = 2.5               # blocklisted gap rows carry x1 only; the scan's x3/x1 runs 2.3-2.7
+FILL_SHARE = 0.3               # bot_vs_tape 11/26: ~0.3x its modelled reward share of the fills
+BOT_WORSE_C = 2.0              # ... and ~2c a contract worse than the tape's average maker
+MIN_REWARD = 2.0               # $ a window, floor-checked
+MIN_CONTRACTS = 500            # window contracts in the tape
+QUIET_ABS = 1.0                # 15c+ jumps per 1,000 market-hours
+QUIET_REL = 0.5                # ... or this share of the rest of the day's
+Q_MAX = 0.10                   # an idea at q above this is a pilot to learn, said so
+UNKNOWN_END_DAYS = 7           # a program with no end date: the next week's windows
+TAPE_DAYS = 45
+TAPE_MIN_VOL = 100             # lifetime contracts for a market to be read
+TAPE_MAX_MARKETS = 60          # the most-traded markets of a series, to bound the reads
+TAPE_MAX_AGE_DAYS = 14
+READ_BUDGET = int(os.environ.get("IMM_IDEAS_READ_BUDGET", "600"))
+BOOT_N = 2000
+MAX_IDEAS = 10
+MAX_NEAR = 6
+
+# tape rows (tape_open.py's): the key, then 14 sums
+KEY_COLS = ("series", "event", "et_hour", "wk", "hb", "pc", "st")
+VAL_COLS = ("ct", "n_trades", "c0", "p0", "c1", "p1", "c9", "p9", "c24", "p24", "c7", "p7", "ce", "pe")
+JCOLS = ("series", "event", "et_hour", "n_pairs", "n_jump15", "abs_jump15", "n_jump30")
+
+
+def _load_pickle(path: str):
+    try:
+        with open(path, "rb") as fh:
+            return pickle.load(fh)
+    except Exception:  # noqa: BLE001 -- a missing or half-written cache is just absent
+        return None
+
+
+def _f(v, d: float = 0.0) -> float:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return d
+    return x if math.isfinite(x) else d
+
+
+def ts_of(s) -> Optional[float]:
+    if s is None:
+        return None
+    if isinstance(s, (int, float)):
+        return float(s)
+    s = str(s).replace("Z", "+00:00")
+    if "." in s:                                   # Kalshi's nanosecond stamps
+        head, rest = s.split(".", 1)
+        digits = ""
+        for ch in rest:
+            if not ch.isdigit():
+                break
+            digits += ch
+        s = head + "." + digits[:6].ljust(6, "0") + rest[len(digits):]
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+# ---- the pool ------------------------------------------------------------
+
+def night_members(status_dir: Optional[str] = None) -> set:
+    """The night family's members in the bot's latest run config (they are
+    quoted already): the last row of the newest config_history file in
+    `status_dir` (code:ASTEST_MLB_SERIES, a frozenset repr, while
+    code:ASTEST_MLB_ENABLE is True)."""
+    status_dir = status_dir or STATUS_DIR
+    try:
+        names = sorted(n for n in os.listdir(status_dir)
+                       if n.startswith("config_history_") and n.endswith(".jsonl"))
+    except OSError:
+        return set()
+    for n in reversed(names[-3:]):
+        try:
+            with open(os.path.join(status_dir, n), encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            try:
+                c = json.loads(line).get("config") or {}
+            except (ValueError, AttributeError):
+                continue
+            v = c.get("code:ASTEST_MLB_SERIES")
+            if v is None or str(c.get("code:ASTEST_MLB_ENABLE")) != "True":
+                return set()
+            s = str(v)
+            return set(re.findall(r"'([^']+)'", s)) if "'" in s else {x.strip() for x in s.split(",") if x.strip()}
+    return set()
+
+
+def pool_rows() -> Tuple[Dict[str, dict], dict]:
+    """({series: row}, {cache: age in hours}) for the series the bot does not
+    quote, from the dashboard's scans (MODELLED)."""
+    out: Dict[str, dict] = {}
+    ages = {}
+    g = _load_pickle(os.path.join(CACHE_DIR, "api_gaps.pkl")) or {}
+    ages["gaps"] = round((time.time() - _f(g.get("at"))) / 3600.0, 1) if g.get("at") else None
+    agg: Dict[str, dict] = {}
+    for r in ((g.get("val") or {}).get("rows") or []):
+        if not isinstance(r, dict) or "blocklisted" not in str(r.get("reason") or ""):
+            continue
+        s = r.get("series")
+        if not s:
+            continue
+        a = agg.setdefault(s, {"pool": 0.0, "x1": 0.0, "n": 0, "end": None, "reason": str(r.get("reason") or "")})
+        a["pool"] += _f(r.get("pool"))
+        a["x1"] += _f(r.get("est"))
+        a["n"] += int(_f(r.get("n")))
+        if isinstance(r.get("end"), (int, float)):
+            a["end"] = max(a["end"] or 0.0, float(r["end"]))
+    for s, a in agg.items():
+        out[s] = dict(a, x3=X3_FROM_X1 * a["x1"], x3_bar=None, source="gap scan, blocklisted",
+                      call="", why="", title="", fam="")
+    u = _load_pickle(os.path.join(CACHE_DIR, "api_unquoted.pkl")) or {}
+    ages["unquoted"] = round((time.time() - _f(u.get("at"))) / 3600.0, 1) if u.get("at") else None
+    for r in ((u.get("val") or {}).get("rows") or []):
+        if not isinstance(r, dict) or not r.get("series"):
+            continue
+        x1 = _f(r.get("x1"))
+        out[r["series"]] = {
+            "pool": _f(r.get("pool")), "x1": x1,
+            "x3": _f(r.get("x3")) if r.get("x3") is not None else X3_FROM_X1 * x1,
+            "x3_bar": r.get("x3_bar"), "n": int(_f(r.get("n"))),
+            "end": float(r["end"]) if isinstance(r.get("end"), (int, float)) else None,
+            "source": "unquoted scan", "reason": str(r.get("reason") or ""),
+            "call": str(r.get("call") or ""), "why": str(r.get("why") or ""),
+            "title": str(r.get("title") or ""), "fam": str(r.get("fam") or "")}
+    return out, ages
+
+
+# ---- the floor -------------------------------------------------------------
+
+def _block_bounds(day: date, h0: int, h1: int) -> Tuple[float, float]:
+    """[start, end) epoch of an ET block on `day` (24 = the next local midnight)."""
+    ws = datetime(day.year, day.month, day.day, h0, tzinfo=ET).timestamp()
+    if h1 == 24:
+        nd = day + timedelta(days=1)
+        we = datetime(nd.year, nd.month, nd.day, tzinfo=ET).timestamp()
+    else:
+        we = datetime(day.year, day.month, day.day, h1, tzinfo=ET).timestamp()
+    return ws, we
+
+
+def windows_left(block: tuple, now_ts: float, end_ts: Optional[float]) -> Tuple[int, float, Optional[float]]:
+    """(windows, hours, the next one's start) of an ET block in [now, the
+    program end); an unknown end looks UNKNOWN_END_DAYS ahead."""
+    _name, h0, h1 = block
+    stop = end_ts if end_ts is not None else now_ts + UNKNOWN_END_DAYS * 86400
+    n, hours, first = 0, 0.0, None
+    d = datetime.fromtimestamp(now_ts, ET).date()
+    for i in range(400):
+        ws, we = _block_bounds(d + timedelta(days=i), h0, h1)
+        if ws >= stop:
+            break
+        lo, hi = max(ws, now_ts), min(we, stop)
+        if hi > lo:
+            n += 1
+            hours += (hi - lo) / 3600.0
+            first = lo if first is None else first
+    return n, hours, first
+
+
+def window_prize(row: dict, block: tuple, now_ts: float) -> dict:
+    """The block's floor-checked reward a window (MODELLED). The average bar
+    market's accrual in the block's hours left before the program ends must
+    reach BAR_USD; then a window pays x3 x (block hours / 24)."""
+    _name, h0, h1 = block
+    n_left, hours_left, first = windows_left(block, now_ts, row.get("end"))
+    x3, bar_n, n = _f(row.get("x3")), row.get("x3_bar"), int(_f(row.get("n")))
+    per = x3 / bar_n if bar_n else (x3 / n if n else 0.0)
+    acc = per * hours_left / 24.0
+    clears = acc >= BAR_USD and bar_n != 0
+    prize = x3 * (h1 - h0) / 24.0 if clears else 0.0
+    return {"windows_left": n_left, "hours_left": round(hours_left, 1), "next": first,
+            "per_market_day": round(per, 3), "window_accrual": round(acc, 3), "clears": clears,
+            "prize": round(prize, 2), "total": round(prize * n_left, 2)}
+
+
+# ---- the tape ----------------------------------------------------------------
+
+def _bid_ask(c: dict) -> Optional[Tuple[float, float]]:
+    try:
+        b = float((c.get("yes_bid") or {}).get("close_dollars") or 0) * 100
+        a = float((c.get("yes_ask") or {}).get("close_dollars") or 0) * 100
+    except (TypeError, ValueError):
+        return None
+    if a <= 0 or a < b or a - b > 50:
+        return None
+    return b, a
+
+
+def _mid_at(cp, th: float) -> Optional[float]:
+    ends, mids = cp[0], cp[1]
+    if not ends:
+        return None
+    i = bisect.bisect_left(ends, th)
+    if i < len(ends) and ends[i] - th <= 7200:
+        return mids[i]
+    return mids[i - 1] if i > 0 else None
+
+
+def _mid_before(cp, t: float) -> Optional[float]:
+    i = bisect.bisect_right(cp[0], t)
+    return cp[1][i - 1] if i > 0 else None
+
+
+def _next_9am(t: float) -> float:
+    d = datetime.fromtimestamp(t, ET)
+    nine = d.replace(hour=9, minute=0, second=0, microsecond=0)
+    return (nine + timedelta(days=1) if nine <= d else nine).timestamp()
+
+
+def fetch_tape(series: str, now_ts: float, get: Optional[Callable] = None,
+               get_all: Optional[Callable] = None, days: float = TAPE_DAYS) -> dict:
+    """One series' tape: its markets closing after now - days with
+    TAPE_MIN_VOL lifetime contracts (the TAPE_MAX_MARKETS most traded),
+    their trades over the window and hourly candles; every trade's maker
+    marked at its mid before the trade, +1h, the next 9am, +24h, +7d and the
+    end (the settlement, else the last mid), and the jump clock. Returns
+    {"series", "at", "days", "meta", "rows", "jrows"}."""
+    if get is None or get_all is None:
+        from kalshi_reads import kalshi_get, kalshi_get_all
+        get, get_all = get or kalshi_get, get_all or kalshi_get_all
+    t0 = time.time()
+    lo = now_ts - days * 86400
+    ms = get_all("/markets", {"series_ticker": series, "limit": 1000, "min_close_ts": int(lo)},
+                 items_key="markets", max_pages=20)
+    vol = lambda m: _f(m.get("volume_fp") or m.get("volume"))
+    ms = sorted((m for m in ms if vol(m) >= TAPE_MIN_VOL), key=vol, reverse=True)[:TAPE_MAX_MARKETS]
+    meta = {"markets": len(ms), "settled": sum(1 for m in ms if m.get("result") in ("yes", "no")),
+            "trades": 0, "contracts": 0.0, "no_candles": 0, "errors": 0}
+    agg: Dict[tuple, List[float]] = defaultdict(lambda: [0.0] * 14)
+    jagg: Dict[tuple, List[float]] = defaultdict(lambda: [0.0] * 4)
+    tr_by = {}
+    for m in ms:
+        try:
+            trs = get_all("/markets/trades", {"ticker": m["ticker"], "limit": 1000, "min_ts": int(lo)},
+                          items_key="trades", max_pages=400, pace=0.0)
+        except Exception:  # noqa: BLE001
+            meta["errors"] += 1
+            continue
+        if trs:
+            tr_by[m["ticker"]] = trs
+    live = [m for m in ms if m["ticker"] in tr_by]
+
+    def span(m):
+        o = max(ts_of(m.get("open_time")) or lo, lo) - 3600
+        c = min((ts_of(m.get("close_time")) or now_ts) + 8 * 86400, now_ts)
+        return o, max(c, o + 3600)
+
+    def candles(tickers, start, end):
+        js = get("/markets/candlesticks", {"market_tickers": ",".join(tickers), "start_ts": int(start),
+                                           "end_ts": int(end), "period_interval": 60}) or {}
+        out = {}
+        for mk in js.get("markets") or []:
+            pts = sorted((int(c["end_period_ts"]), (ba[0] + ba[1]) / 2.0, ba[1] - ba[0])
+                         for c in mk.get("candlesticks") or [] for ba in [_bid_ask(c)] if ba is not None)
+            out[mk.get("market_ticker")] = ([p[0] for p in pts], [p[1] for p in pts], [p[2] for p in pts])
+        return out
+
+    pts: Dict[str, tuple] = {}
+    i = 0
+    while i < len(live):                       # batches under ~3,600 candles (a 400 above ~4,000)
+        o, c = span(live[i])
+        cap = max(1, min(10, int(3600 // max(1.0, (c - o) / 3600.0))))
+        chunk = [live[i]]
+        while i + len(chunk) < len(live) and len(chunk) < cap:
+            o2, c2 = span(live[i + len(chunk)])
+            if (max(c, c2) - min(o, o2)) / 3600.0 * (len(chunk) + 1) > 3600:
+                break
+            o, c = min(o, o2), max(c, c2)
+            chunk.append(live[i + len(chunk)])
+        try:
+            pts.update(candles([m["ticker"] for m in chunk], o, c))
+        except Exception:  # noqa: BLE001
+            for m in chunk:                    # one by one
+                try:
+                    pts.update(candles([m["ticker"]], *span(m)))
+                except Exception:  # noqa: BLE001
+                    meta["errors"] += 1
+        i += len(chunk)
+    for m in live:
+        tk, ev = m["ticker"], m.get("event_ticker") or ""
+        res = m.get("result")
+        settle = 100.0 if res == "yes" else (0.0 if res == "no" else None)
+        close = ts_of(m.get("close_time")) or (now_ts + 365 * 86400)
+        cp = pts.get(tk) or ([], [], [])
+        if not cp[0]:
+            meta["no_candles"] += 1
+        ends, mids, sprs = cp
+        for k in range(1, len(ends)):
+            if ends[k] < lo or ends[k] - ends[k - 1] > 7200:
+                continue
+            j = jagg[(series, ev, datetime.fromtimestamp(ends[k] - 1, ET).hour)]
+            j[0] += 1
+            if sprs[k] <= 20 and sprs[k - 1] <= 20:
+                dm = abs(mids[k] - mids[k - 1])
+                if dm >= 15:
+                    j[1] += 1
+                    j[2] += dm
+                if dm >= 30:
+                    j[3] += 1
+        end_mark = settle if settle is not None else (mids[-1] if mids else None)
+        pre_close = _mid_before(cp, close) if ends else None
+
+        def mark(th):
+            if th > now_ts:
+                return None
+            if th >= close:
+                return settle if settle is not None else pre_close
+            return _mid_at(cp, th)
+
+        for tr in tr_by[tk]:
+            t = ts_of(tr.get("created_time"))
+            if t is None or t > close or t < lo:
+                continue
+            yp = _f(tr.get("yes_price_dollars")) * 100.0
+            n = _f(tr.get("count_fp") or tr.get("count"))
+            if n <= 0:
+                continue
+            s = 1.0 if tr.get("taker_side") == "no" else -1.0   # the maker is long YES when the taker bought NO
+            d = datetime.fromtimestamp(t, ET)
+            hb = (close - t) / 3600.0
+            key = (series, ev, d.hour, "we" if d.weekday() >= 5 else "wd",
+                   "0-6" if hb < 6 else ("6-24" if hb < 24 else "24+"),
+                   "m" if 5 <= yp <= 95 else "t", "s" if settle is not None else "o")
+            a = agg[key]
+            a[0] += n
+            a[1] += 1
+            for idx, mk in ((2, _mid_before(cp, t)), (4, mark(t + 3600)), (6, mark(_next_9am(t))),
+                            (8, mark(t + 86400)), (10, mark(t + 7 * 86400)), (12, end_mark)):
+                if mk is not None:
+                    a[idx] += n
+                    a[idx + 1] += s * (mk - yp) * n
+            meta["trades"] += 1
+            meta["contracts"] += n
+    meta["secs"] = round(time.time() - t0, 1)
+    return {"series": series, "at": now_ts, "days": days, "meta": meta,
+            "rows": [list(k) + [round(v, 4) for v in vals] for k, vals in agg.items()],
+            "jrows": [list(k) + [round(v, 4) for v in vals] for k, vals in jagg.items()]}
+
+
+def _tape_path(series: str) -> str:
+    return os.path.join(TAPE_DIR, f"{series}.json")
+
+
+def load_tape(series: str) -> Optional[dict]:
+    try:
+        with open(_tape_path(series), encoding="utf-8") as fh:
+            t = json.load(fh)
+        return t if isinstance(t, dict) and t.get("rows") is not None else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_tape(tape: dict) -> None:
+    os.makedirs(TAPE_DIR, exist_ok=True)
+    p = _tape_path(tape["series"])
+    with open(p + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(tape, fh)
+    os.replace(p + ".tmp", p)
+
+
+# ---- scoring a block -----------------------------------------------------------
+
+def block_stats(rows: List[list], hours: set) -> dict:
+    """Contract-weighted maker mark-outs (c/ct, + = good for the maker) of the
+    trades in `hours` (ET), per event too (the bootstrap's unit). "settled"
+    is the end mark of settled markets alone: an open market's end mark is
+    its latest mid, which misses what the settlement brings (11/27: the
+    YouTube monthly read about -1c to its last mids against the -9c its
+    settled markets gave makers on 11/25). Each per-event entry carries its
+    settled sums at [14], [15]."""
+    per_ev: Dict[str, List[float]] = defaultdict(lambda: [0.0] * 16)
+    for r in rows:
+        if int(r[2]) in hours:
+            v = per_ev[r[1]]
+            for i in range(14):
+                v[i] += _f(r[7 + i])
+            if r[6] == "s":
+                v[14] += _f(r[19])
+                v[15] += _f(r[20])
+    tot = [sum(v[i] for v in per_ev.values()) for i in range(16)]
+    mk = {name: (tot[ip] / tot[ic] if tot[ic] else None)
+          for name, ic, ip in (("edge", 2, 3), ("1h", 4, 5), ("9am", 6, 7), ("24h", 8, 9), ("end", 12, 13),
+                               ("settled", 14, 15))}
+    return {"ct": tot[0], "events": sum(1 for v in per_ev.values() if v[0] > 0), "mk": mk,
+            "settled_events": sum(1 for v in per_ev.values() if v[14] > 0),
+            "per_ev": [v for v in per_ev.values() if v[0] > 0]}
+
+
+def jump_rates(jrows: List[list], hours: set) -> Tuple[Optional[float], Optional[float]]:
+    """15c+ jumps per 1,000 market-hours inside `hours` and outside them."""
+    a, b = [0.0, 0.0], [0.0, 0.0]
+    for r in jrows:
+        x = a if int(r[2]) in hours else b
+        x[0] += _f(r[3])
+        x[1] += _f(r[4])
+    rate = lambda x: 1000.0 * x[1] / x[0] if x[0] else None
+    return rate(a), rate(b)
+
+
+def _worst(*pairs: float) -> Optional[float]:
+    """The worst (lowest) of the contract-weighted marks given as (c, p) pairs."""
+    xs = [pairs[i + 1] / pairs[i] for i in range(0, len(pairs), 2) if pairs[i]]
+    return min(xs) if xs else None
+
+
+def score_block(row: dict, tape: dict, block: tuple, now_ts: float, rng: random.Random) -> dict:
+    """One series x block against the bar."""
+    name, h0, h1 = block
+    hours = set(range(h0, h1))
+    pz = window_prize(row, block, now_ts)
+    st = block_stats(tape.get("rows") or [], hours)
+    jr_in, jr_out = jump_rates(tape.get("jrows") or [], hours)
+    days = _f(tape.get("days"), TAPE_DAYS) or TAPE_DAYS
+    pool, x3 = _f(row.get("pool")), _f(row.get("x3"))
+    share = x3 / pool if pool else 0.0                   # the bot's modelled share of the pool at x3
+    ct_day = st["ct"] / days
+    marks = [m for m in (st["mk"]["24h"], st["mk"]["end"], st["mk"]["settled"]) if m is not None]
+    worst = min(marks) if marks else None
+    fills_day = FILL_SHARE * share * ct_day
+    trading = fills_day * ((worst if worst is not None else 0.0) - BOT_WORSE_C) / 100.0
+    net = pz["prize"] + trading
+    p, ci = None, None
+    evs = st["per_ev"]
+    if len(evs) >= 3 and worst is not None:
+        nets, wv = [], []
+        for _ in range(BOOT_N):
+            smp = [rng.choice(evs) for _ in evs]
+            w = _worst(sum(v[8] for v in smp), sum(v[9] for v in smp), sum(v[12] for v in smp),
+                       sum(v[13] for v in smp), sum(v[14] for v in smp), sum(v[15] for v in smp))
+            if w is None:
+                continue
+            wv.append(w)
+            nets.append(pz["prize"] + fills_day * (w - BOT_WORSE_C) / 100.0)
+        if nets:
+            p = sum(1 for x in nets if x <= 0) / len(nets)
+            wv.sort()
+            ci = [round(wv[int(0.05 * len(wv))], 2), round(wv[min(len(wv) - 1, int(0.95 * len(wv)))], 2)]
+    quiet = jr_in is not None and (jr_in <= QUIET_ABS or (jr_out not in (None, 0) and jr_in <= QUIET_REL * jr_out))
+    bar = {"rewards": pz["prize"] >= MIN_REWARD and net > 0, "quiet": bool(quiet),
+           "live": pz["windows_left"] >= 1, "data": st["ct"] >= MIN_CONTRACTS}
+    return {"block": name, "zero_code": name == NIGHT_BLOCK, **pz,
+            "trading": round(trading, 2), "net": round(net, 2), "net_total": round(net * pz["windows_left"], 2),
+            "contracts_day": round(ct_day, 1), "fills_day": round(fills_day, 1),
+            "markout": {"edge": _r(st["mk"]["edge"]), "1h": _r(st["mk"]["1h"]), "24h": _r(st["mk"]["24h"]),
+                        "end": _r(st["mk"]["end"]), "settled": _r(st["mk"]["settled"]),
+                        "worst": _r(worst), "ci90": ci},
+            "events": st["events"], "settled_events": st["settled_events"], "thin": st["events"] < 3,
+            "jumps": {"in": _r(jr_in), "rest": _r(jr_out)}, "p": None if p is None else round(p, 4),
+            "bar": bar, "passes": all(bar.values())}
+
+
+def _r(x, n: int = 2):
+    return None if x is None else round(x, n)
+
+
+def bh(ps: List[Optional[float]]) -> List[Optional[float]]:
+    """Benjamini-Hochberg q-values (None stays None)."""
+    idx = sorted((i for i, p in enumerate(ps) if p is not None), key=lambda i: ps[i])
+    m = len(idx)
+    q: List[Optional[float]] = [None] * len(ps)
+    run = 1.0
+    for rank in range(m, 0, -1):
+        i = idx[rank - 1]
+        run = min(run, ps[i] * m / rank)
+        q[i] = round(run, 4)
+    return q
+
+
+# ---- our own record, and the vetoes ------------------------------------------------
+
+OWN_VETO_DAYS = 3              # quoted at least this many days and lost: vetoed
+
+
+def own_history(series: set) -> Dict[str, dict]:
+    """Our own record on each series from the dashboard's day archive (every
+    ET day since 7/12): the days we quoted it (rewards or fills), modelled
+    rewards, trading marked at the last trade -- carry included, so a
+    position held after the quoting stopped still counts -- and the net."""
+    adir = os.path.join(CACHE_DIR, "day_archive")
+    out: Dict[str, dict] = {}
+    try:
+        names = sorted(n for n in os.listdir(adir) if n.endswith(".json"))
+    except OSError:
+        return out
+    for n in names:
+        try:
+            with open(os.path.join(adir, n), encoding="utf-8") as fh:
+                b = json.load(fh)
+            f = list(b.get("f") or [])
+            ir, ip, ifl = f.index("rew"), f.index("pnl"), f.index("fills")
+        except (OSError, ValueError, AttributeError):
+            continue
+        hit: Dict[str, List[float]] = {}
+        for t, row in (b.get("m") or {}).items():
+            s = t.split("-")[0]
+            if s in series and isinstance(row, list) and len(row) > max(ir, ip, ifl):
+                h = hit.setdefault(s, [0.0, 0.0, 0.0])
+                h[0] += _f(row[ir])
+                h[1] += _f(row[ip])
+                h[2] += _f(row[ifl])
+        for s, (rew, pnl, fl) in hit.items():
+            o = out.setdefault(s, {"days": 0, "first": None, "last": None, "rew": 0.0, "pnl": 0.0, "fills": 0})
+            if rew > 0 or fl > 0:
+                o["days"] += 1
+                o["first"] = o["first"] or n[:10]
+                o["last"] = n[:10]
+            o["rew"] += rew
+            o["pnl"] += pnl
+            o["fills"] += int(fl)
+    for o in out.values():
+        o["net"] = round(o["rew"] + o["pnl"], 2)
+        o["rew"], o["pnl"] = round(o["rew"], 2), round(o["pnl"], 2)
+    return out
+
+
+def veto(row: dict, own: Optional[dict]) -> Optional[str]:
+    """Why a passing block must not be offered, or None:
+      - we quoted the series OWN_VETO_DAYS+ days and it lost (MEASURED beats
+        the tape's model);
+      - the unquoted scan passes it because a live feed settles it: whoever
+        watches the feed prices the market first, which the tape's average
+        maker does not show."""
+    if own and own.get("days", 0) >= OWN_VETO_DAYS and own.get("net", 0.0) < 0:
+        return (f"we quoted it {own['days']} days ({own['first']} to {own['last']}): net {own['net']:+.2f} "
+                f"(rewards {own['rew']:+.2f} modelled, trading {own['pnl']:+.2f} at last trade)")
+    if row.get("call") == "PASS" and str(row.get("why") or "").startswith("a live feed"):
+        return f"the unquoted scan passes it: {row['why']}"
+    return None
+
+
+# ---- the run ---------------------------------------------------------------------
+
+def _reads_used() -> int:
+    try:
+        from kalshi_reads import STATS
+        return int(STATS.get("signed", 0)) + int(STATS.get("public", 0))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def run(day: date, budget: Optional[int] = None, now: Optional[datetime] = None, tape: bool = True,
+        fetch: Optional[Callable] = None, members: Optional[set] = None, write: bool = True,
+        status_dir: Optional[str] = None, cache_dir: Optional[str] = None,
+        review_dir: Optional[str] = None) -> dict:
+    """Score the pool, refresh the best prizes' tapes within the read budget,
+    and write daily_review/D/ideas.json. The dirs default to this module's;
+    the review passes its own (so its tests stay inside their temp dirs).
+    `fetch(series, now_ts)` replaces fetch_tape (tests); it may return
+    (tape, reads)."""
+    global CACHE_DIR, REVIEW_DIR, TAPE_DIR
+    saved = (CACHE_DIR, REVIEW_DIR, TAPE_DIR)
+    if cache_dir:
+        CACHE_DIR = cache_dir
+    if review_dir:
+        REVIEW_DIR = review_dir
+        TAPE_DIR = os.path.join(review_dir, "moat", "ideas", "tape")
+    try:
+        if members is None:
+            members = night_members(status_dir)
+        return _run(day, budget, now, tape, fetch, members, write)
+    finally:
+        CACHE_DIR, REVIEW_DIR, TAPE_DIR = saved
+
+
+def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
+         fetch: Optional[Callable], members: set, write: bool) -> dict:
+    now = now or datetime.now(timezone.utc)
+    now_ts = now.timestamp()
+    budget = READ_BUDGET if budget is None else budget
+    rng = random.Random(7)
+    rows, ages = pool_rows()
+    for s in list(rows):
+        if s in members:
+            del rows[s]
+    # the best floor-checked prize of each series, before any tape: (block, prize)
+    best = {s: max(((b[0], window_prize(r, b, now_ts)) for b in BLOCKS), key=lambda z: z[1]["total"])
+            for s, r in rows.items()}
+    cand = sorted((s for s in rows if best[s][1]["prize"] >= MIN_REWARD), key=lambda s: -best[s][1]["total"])
+    reads = {"budget": budget, "used": 0, "refreshed": [], "failed": {}}
+    start = _reads_used()
+    fetch = fetch or fetch_tape
+    tapes: Dict[str, dict] = {}
+    for s in cand:
+        t = load_tape(s)
+        fresh = t is not None and now_ts - _f(t.get("at")) < TAPE_MAX_AGE_DAYS * 86400
+        if not fresh and tape and reads["used"] < budget:
+            try:
+                got = fetch(s, now_ts)
+                n_reads = None
+                if isinstance(got, tuple):
+                    got, n_reads = got
+                t = got
+                save_tape(t)
+                reads["refreshed"].append(s)
+            except Exception as e:  # noqa: BLE001
+                reads["failed"][s] = f"{type(e).__name__}: {str(e)[:120]}"
+                n_reads = None
+            reads["used"] = (reads["used"] + n_reads) if n_reads is not None else (_reads_used() - start)
+        if t is not None:
+            tapes[s] = t
+    scored = []
+    for s in cand:
+        if s not in tapes:
+            continue
+        for b in BLOCKS:
+            sc = score_block(rows[s], tapes[s], b, now_ts, rng)
+            sc.update({"series": s, "title": rows[s]["title"], "fam": rows[s]["fam"], "source": rows[s]["source"],
+                       "why_not_quoted": rows[s]["reason"], "call": rows[s]["call"], "call_why": rows[s]["why"],
+                       "pool": round(_f(rows[s]["pool"]), 2), "x3": round(_f(rows[s]["x3"]), 2),
+                       "x3_bar": rows[s]["x3_bar"], "n": rows[s]["n"],
+                       "period_end": (datetime.fromtimestamp(rows[s]["end"], timezone.utc).isoformat()
+                                      if rows[s].get("end") else None),
+                       "tape_at": datetime.fromtimestamp(_f(tapes[s].get("at")), timezone.utc).isoformat(),
+                       "tape_markets": (tapes[s].get("meta") or {}).get("markets")})
+            scored.append(sc)
+    for sc, q in zip(scored, bh([sc["p"] for sc in scored])):
+        sc["q"] = q
+        sc["confident"] = q is not None and q <= Q_MAX
+    own = own_history({sc["series"] for sc in scored})
+    for sc in scored:
+        sc["own"] = own.get(sc["series"])
+        sc["veto"] = veto(rows[sc["series"]], sc["own"])
+        sc["enroll_instead"] = sc["call"] in ("ADD", "ADD WITH CARE")
+    by_total = lambda sc: (-sc["net_total"], -sc["net"])
+    passing = [sc for sc in scored if sc["passes"]]
+    ideas = sorted((sc for sc in passing if not sc["veto"] and not sc["enroll_instead"]), key=by_total)[:MAX_IDEAS]
+    vetoed = sorted((sc for sc in passing if sc["veto"]), key=by_total)[:MAX_NEAR]
+    enroll = sorted((sc for sc in passing if sc["enroll_instead"] and not sc["veto"]), key=by_total)[:MAX_NEAR]
+    near = sorted((sc for sc in scored if not sc["passes"] and not sc["veto"] and sum(sc["bar"].values()) == 3
+                   and sc["prize"] > 0), key=lambda sc: -sc["net_total"])[:MAX_NEAR]
+    untested = [{"series": s, "best_block": best[s][0], "prize": best[s][1]["prize"],
+                 "total": best[s][1]["total"]} for s in cand if s not in tapes][:10]
+    out = {"day": day.isoformat(), "generated": now.isoformat(), "inputs": {"cache_age_h": ages,
+           "pool_series": len(rows), "night_family": sorted(members), "with_prize": len(cand)},
+           "reads": reads, "series_scored": len(tapes), "blocks_tested": len(scored),
+           "with_p": sum(1 for sc in scored if sc["p"] is not None),
+           "ideas": ideas, "vetoed": vetoed, "enroll": enroll, "near": near, "untested": untested,
+           "bar": {"bar_usd": BAR_USD, "fill_share": FILL_SHARE, "bot_worse_c": BOT_WORSE_C,
+                   "min_reward": MIN_REWARD, "min_contracts": MIN_CONTRACTS, "quiet_abs": QUIET_ABS,
+                   "quiet_rel": QUIET_REL, "q_max": Q_MAX, "tape_days": TAPE_DAYS, "blocks": [b[0] for b in BLOCKS]}}
+    if write:
+        d = os.path.join(REVIEW_DIR, day.isoformat())
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "ideas.json.tmp"), "w", encoding="utf-8") as fh:
+            json.dump(out, fh, indent=1)
+        os.replace(os.path.join(d, "ideas.json.tmp"), os.path.join(d, "ideas.json"))
+    return out
+
+
+def summary_lines(res: dict) -> List[str]:
+    """The run in a few plain lines (the CLI's and the evidence pack's)."""
+    rd = res.get("reads") or {}
+    L = [f"{res.get('series_scored', 0)} series scored from the tape ({len(rd.get('refreshed') or [])} refreshed, "
+         f"{rd.get('used', 0)} of {rd.get('budget', 0)} reads), {res.get('blocks_tested', 0)} blocks tested, "
+         f"{len(res.get('ideas') or [])} pass the bar"]
+    for sc in res.get("ideas") or []:
+        L.append(f"  PASS {sc['series']} {sc['block']} ET: net {sc['net']:+.2f}/window x {sc['windows_left']} left "
+                 f"(rewards {sc['prize']:.2f} floor-checked, trading {sc['trading']:+.2f}); worst mark-out "
+                 f"{sc['markout']['worst']}c on {sc['events']} events{' THIN' if sc['thin'] else ''}; q {sc['q']}")
+    for sc in res.get("vetoed") or []:
+        L.append(f"  VETOED {sc['series']} {sc['block']} ET (net {sc['net']:+.2f}/window): {sc['veto']}")
+    for sc in res.get("enroll") or []:
+        L.append(f"  ENROLL {sc['series']}: the unquoted scan says {sc['call']} all day ({sc['call_why'][:80]})")
+    for sc in res.get("near") or []:
+        miss = "/".join(k for k, v in sc["bar"].items() if not v)
+        L.append(f"  near {sc['series']} {sc['block']} ET: misses {miss}; net {sc['net']:+.2f}/window")
+    return L
+
+
+def main(argv: Optional[list] = None) -> int:
+    ap = argparse.ArgumentParser(description="Trading ideas from the data for the IMM daily review.")
+    ap.add_argument("--day", help="the review day (default: yesterday in ET)")
+    ap.add_argument("--no-tape", action="store_true", help="score from the kept tapes only (no reads)")
+    ap.add_argument("--budget", type=int, default=None, help=f"read budget (default {READ_BUDGET})")
+    a = ap.parse_args(argv)
+    day = date.fromisoformat(a.day) if a.day else datetime.now(ET).date() - timedelta(days=1)
+    res = run(day, budget=a.budget, tape=not a.no_tape)
+    print("\n".join(summary_lines(res)).encode("ascii", "replace").decode("ascii"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

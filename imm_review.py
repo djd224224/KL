@@ -219,7 +219,7 @@ STATUSES = ("open", "proposed", "approved", "rejected", "deferred", "shipped", "
 TERMINAL = {"rejected", "verified", "closed", "fixed-elsewhere", "wontfix", "reverted", "false-positive"}
 # "allocation" (11/26): a size move from evidence section 14, so its realised /
 # predicted ratio is calibrated apart (review_calibration groups by kind)
-KINDS = ("bug", "ops", "data", "missed", "loss", "strategy", "experiment", "review", "allocation")
+KINDS = ("bug", "ops", "data", "missed", "loss", "strategy", "experiment", "review", "allocation", "idea")
 
 
 # ---------------------------------------------------------------------------
@@ -2402,7 +2402,7 @@ def ledger_state() -> Dict[str, dict]:
                 it["seen_days"].append(d)
             it["last_seen"] = d
             for k in ("severity", "title", "summary", "impact", "evidence", "ask", "plan", "metric", "email",
-                      "recheck_on", "compound", "self_apply"):
+                      "recheck_on", "compound", "self_apply", "idea"):
                 if ev.get(k):
                     it[k] = ev[k]
             if ev.get("status"):
@@ -2476,6 +2476,7 @@ def _clean_finding(f: dict) -> dict:
             "recheck_on": _iso_day(f.get("recheck_on") or (
                 f["metric"].get("recheck_on") if isinstance(f.get("metric"), dict) else None)),
             "compound": bool(f.get("compound")),
+            "idea": bool(f.get("idea")),
             "self_apply": f.get("self_apply") if f.get("self_apply") in SELF_APPLY else None,
             "ledger_id": f.get("ledger_id")}
 
@@ -2500,6 +2501,21 @@ def _clean_compound(c: dict) -> dict:
     return c
 
 
+def _clean_idea(c: dict) -> dict:
+    """findings.json "ideas": the day's trading ideas from the data (Jack
+    2026-11-27: "IMM review should investigate and bring trading ideas like
+    the 'mlb overnight' one based on looking at the data"). Each becomes a
+    ledger item of kind idea that waits on Jack's yes (a pilot is a change)."""
+    c = dict(c)
+    c["kind"] = "idea"
+    c["idea"] = True
+    if not str(c.get("fingerprint") or ""):
+        c["fingerprint"] = "idea-" + str(c.get("title") or "untitled")
+    if "decision_needed" not in c:
+        c["decision_needed"] = True
+    return c
+
+
 def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     iso = day.isoformat()
     path = path or os.path.join(REVIEW_DIR, iso, "findings.json")
@@ -2518,13 +2534,14 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     ids, created, seen = {}, [], []
     raws = [r for r in data.get("findings") or [] if isinstance(r, dict)]
     raws += [_clean_compound(c) for c in data.get("compound") or [] if isinstance(c, dict)]
+    raws += [_clean_idea(c) for c in data.get("ideas") or [] if isinstance(c, dict)]
     for raw in raws:
         f = _clean_finding(raw)
         iid = f["ledger_id"] if f["ledger_id"] in items else by_fp.get(f["fingerprint"])
         body = {k: f[k] for k in ("kind", "severity", "fingerprint", "title", "summary",
                                   "evidence", "impact", "ask", "plan", "metric", "email",
-                                  "recheck_on", "compound", "self_apply")
-                if f[k] not in (None, False) or k not in ("recheck_on", "compound", "self_apply")}
+                                  "recheck_on", "compound", "self_apply", "idea")
+                if f[k] not in (None, False) or k not in ("recheck_on", "compound", "self_apply", "idea")}
         if iid:
             it = items[iid]
             if iso not in (it.get("seen_days") or []):
@@ -5093,6 +5110,11 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # 2026-11-26); IMM_REVIEW_ALLOCATION=0 turns it off
     if want("allocation") and os.environ.get("IMM_REVIEW_ALLOCATION", "1") != "0":
         ev["allocation"] = _section("allocation", sec_allocation, day)
+    # trading ideas from the data (imm_ideas.py, Jack 2026-11-27: "IMM review
+    # should investigate and bring trading ideas like the 'mlb overnight' one");
+    # IMM_REVIEW_IDEAS=0 turns it off
+    if want("ideas") and os.environ.get("IMM_REVIEW_IDEAS", "1") != "0":
+        ev["ideas"] = _section("ideas", sec_ideas, day)
     if want("self"):          # last: it reads the other sections' times and the ledger
         ev["self"] = _section("self", sec_self, day, ev)
     ev["secs"] = round(time.time() - t0, 1)
@@ -5568,8 +5590,93 @@ def render_evidence(ev: dict) -> str:
     render_registry(ev.get("registry") or {}, a)
     render_models(ev.get("models") or {}, a)
     render_allocation(ev.get("allocation") or {}, a)
+    render_ideas(ev.get("ideas") or {}, a)
     a("")
     return "\n".join(L)
+
+
+IDEA_KEEP = ("block", "series", "title", "fam", "source", "why_not_quoted", "call", "call_why", "prize",
+             "windows_left", "hours_left", "per_market_day", "window_accrual", "trading", "net", "net_total",
+             "contracts_day", "fills_day", "markout", "events", "settled_events", "thin", "jumps", "p", "q",
+             "confident", "zero_code", "period_end", "tape_at", "own", "veto", "pool", "x3", "x3_bar", "n", "bar")
+
+
+def sec_ideas(day: date) -> dict:
+    """15. Trading ideas from the data: imm_ideas.run -- the paying pools the
+    bot skips, each ET block floor-checked on its hours left before the
+    program ends, scored on the public tape kept in moat/ideas/tape/ against
+    Jack's permissive bar, BH across every block tested, vetoed by our own
+    losing record or a live feed. It writes DIR/ideas.json; this keeps what
+    the skill reads, plus the open ideas in the ledger (never offer one
+    twice)."""
+    import imm_ideas
+    # the review's own dirs, so a configured run (the tests) stays inside them
+    res = imm_ideas.run(day, status_dir=STATUS_DIR, cache_dir=CACHE_DIR, review_dir=REVIEW_DIR)
+    slim = lambda xs: [{k: sc.get(k) for k in IDEA_KEEP} for sc in xs or []]
+    open_ideas = []
+    try:
+        for iid, it in sorted(ledger_state().items()):
+            if it.get("kind") == "idea" and it.get("status") not in TERMINAL:
+                open_ideas.append({"id": iid, "status": it.get("status"), "title": it.get("title"),
+                                   "first_seen": it.get("first_seen")})
+    except Exception:  # noqa: BLE001 -- the ledger section reports a bad ledger itself
+        pass
+    return {"ideas": slim(res.get("ideas")), "vetoed": slim(res.get("vetoed")), "enroll": slim(res.get("enroll")),
+            "near": slim(res.get("near")), "untested": res.get("untested") or [], "reads": res.get("reads") or {},
+            "series_scored": res.get("series_scored"), "blocks_tested": res.get("blocks_tested"),
+            "with_p": res.get("with_p"), "inputs": res.get("inputs") or {}, "bar": res.get("bar") or {},
+            "lines": imm_ideas.summary_lines(res), "open_ideas": open_ideas}
+
+
+def render_ideas(idx: dict, a) -> None:
+    a("\n## 15. Trading ideas (imm_ideas.py; the skill's step 5b)")
+    if idx.get("error"):
+        a(f"FAILED: {idx['error']}")
+        return
+    if not idx:
+        a("(not collected: IMM_REVIEW_IDEAS=0)")
+        return
+    b = idx.get("bar") or {}
+    a("Jack 11/27: \"bring trading ideas like the 'mlb overnight' one based on looking at the data\". The pools "
+      f"the bot skips, each ET block ({', '.join(b.get('blocks') or [])}) scored on the public tape. Rewards "
+      f"MODELLED and floor-checked (the average bar market must reach ${_f(b.get('bar_usd')):.2f} in the block's "
+      f"hours left before the program ends: an upper bound, the bot's floor check decides per market); trading "
+      f"MODELLED from the tape's makers at the worst of +24h / end / settled less {_f(b.get('bot_worse_c')):g}c, "
+      f"at {_f(b.get('fill_share')):g}x the modelled share; quiet = 15c+ jumps <= {_f(b.get('quiet_abs')):g} per "
+      f"1k market-hours or <= {_f(b.get('quiet_rel')):g}x the rest of the day; >= "
+      f"{int(_f(b.get('min_contracts')))} window contracts; q = BH across every block tested.")
+    for ln in idx.get("lines") or []:
+        a(ln)
+
+    def tbl(title, xs, last):
+        if not xs:
+            return
+        a(f"\n{title}:")
+        a(f"| series | block ET | net/window | windows left | rewards | trading | worst c/ct | settled c/ct | "
+          f"events | jumps in/rest | q | {last} |")
+        a("|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|")
+        for sc in xs:
+            mk = sc.get("markout") or {}
+            j = sc.get("jumps") or {}
+            own = sc.get("own") or {}
+            tail = sc.get("veto") or "" if last == "veto" else (
+                f"{own.get('days')}d, net {_f(own.get('net')):+.2f}" if own else "never quoted")
+            a(f"| {sc.get('series')} | {sc.get('block')} | {_f(sc.get('net')):+.2f} | {sc.get('windows_left')} | "
+              f"{_f(sc.get('prize')):.2f} | {_f(sc.get('trading')):+.2f} | {mk.get('worst')} | {mk.get('settled')} | "
+              f"{sc.get('events')}{' THIN' if sc.get('thin') else ''} | {j.get('in')}/{j.get('rest')} | "
+              f"{sc.get('q')} | {tail} |")
+
+    tbl("Passing, not vetoed", idx.get("ideas"), "our own record")
+    tbl("Vetoed (they pass the bar, but)", idx.get("vetoed"), "veto")
+    tbl("The scan says ADD all day: enrolment (step 5), not a window", idx.get("enroll"), "our own record")
+    tbl("Near misses (one of the four checks)", idx.get("near"), "our own record")
+    if idx.get("untested"):
+        a("Not on the tape yet (the read budget ran out): " + ", ".join(
+            f"{u.get('series')} ({u.get('best_block')}, ${_f(u.get('total')):.0f} over the period)"
+            for u in idx["untested"]))
+    if idx.get("open_ideas"):
+        a("Open ideas in the ledger (never offer one twice): " + "; ".join(
+            f"{x['id']} {x['status']}: {x['title']}" for x in idx["open_ideas"][:10]))
 
 
 def sec_models(day: date) -> dict:

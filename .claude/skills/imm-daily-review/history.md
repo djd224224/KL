@@ -11,6 +11,13 @@ Standing decisions, then dated lessons, newest last. Sessions promote durable li
 - **The moat (11/25):** "the skill's daily iterative process should lead to compounding and building a moat on data, analysis, and process that allows it to continually get better even as the markets get more competitive".
   - Built the same day: moat/family_daily.csv (with pool share from the cycle log), priors.json, the edge watch, missed markets netted by family tax, the review's self-calibration, and the playbook.
   - The durable backup (R-261124-20) was a decision for Jack. The wedged sync was fixed the same morning, then the review landed on main and the 04:30 task was registered.
+- **Trading ideas (11/27, evidence section 15, step 5b).** Jack: "IMM review should investigate and bring trading ideas like the 'mlb overnight' one based on looking at the data".
+  - **Built the same evening:** imm_ideas.py runs inside collect. It takes the pools the bot skips (the dashboard's unquoted and gap scans), checks each ET block's floor over its hours left before the program ends, and scores it on the public tape. The tapes are kept in moat/ideas/tape/ for 14 days and refreshed within a 600-read budget, best prize first. The bar is Jack's permissive one, with BH across every block tested. findings.json gains "ideas" (kind idea, 2 a day at most), and the email gains its own block.
+  - **Why the vetoes exist (the first live dry run, 11/27 ~20:00 ET):** the top "idea" was the YouTube monthly, at +$71 a window. The scan passes on it because a live feed settles it, and the 11/25 study had its makers losing about 9c to settlement at every hour. The tape had marked open markets to their last mid.
+    - The settled markets' own settlement mark now enters the worst mark-out.
+    - A live-feed PASS is vetoed, and so is a series we quoted 3+ days and lost on (the day archive: a measurement beats the model).
+  - **Why the floor screen exists (the same day):** the 17 night-family adds were sold on a test that checked the floor for all-day quoting. 14 of their periods ended after one night, and the bot sat 9 of the 17 out. The average-market screen matches the bot's own decision on 16 of those 17 (the miss, album streams, erred toward caution). It is still an upper bound: the bot decides per market.
+  - **The first unattended run with it is 11/28 04:30.**
 - **Capital allocation (11/26, evidence section 14).** Asked "what else", the review showed the numbers below, and to "Build the capital-allocation proposal next?" Jack said "Yes, build it".
   - **The evidence:** 60% of resting capital sat in Elections at $1.22 net per $1k a day, while Rotten Tomatoes made $29.31 on 1.3% (t 3.9).
   - **The finding that shaped the design:** an average is not a margin.

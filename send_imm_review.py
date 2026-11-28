@@ -373,6 +373,9 @@ def load_ctx(day: date) -> dict:
     # their own block under the decision cards, never one of the 3 cards
     raws = [(f, False) for f in findings.get("findings") or [] if isinstance(f, dict)]
     raws += [(rv._clean_compound(c), True) for c in findings.get("compound") or [] if isinstance(c, dict)]
+    # the day's trading ideas (findings.json "ideas", Jack 2026-11-27): their
+    # own block too, under the decision cards
+    raws += [(rv._clean_idea(c), False) for c in findings.get("ideas") or [] if isinstance(c, dict)]
     for f, comp in raws:
         fp = rv._slug(f.get("fingerprint") or "")
         iid = ids.get(fp) or (f.get("ledger_id") if f.get("ledger_id") in ledger else None) or ""
@@ -383,19 +386,21 @@ def load_ctx(day: date) -> dict:
                      "seen": len(it.get("seen_days") or []), "status": it.get("status") or "",
                      "usd": abs(rv._f((f.get("impact") or {}).get("usd_day")))
                      if isinstance(f.get("impact"), dict) else 0.0,
-                     "compound": comp, "self_apply": f.get("self_apply") if comp else None,
+                     "compound": comp, "idea": bool(f.get("idea")),
+                     "self_apply": f.get("self_apply") if comp else None,
                      "applied": _short(f.get("applied") or "", 160) if comp else "",
                      **email_fields(f)})
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     rows.sort(key=lambda r: (order[r["sev"]], -r["usd"]))
-    decisions = [r for r in rows if r["decision"] and not r["compound"]
+    decisions = [r for r in rows if r["decision"] and not r["compound"] and not r["idea"]
                  and r["status"] not in rv.TERMINAL][:MAX_DECISIONS]
     compound = [r for r in rows if r["compound"]]
+    ideas = [r for r in rows if r["idea"]]
     today_ids = {r["id"] for r in rows}
     waiting = []
     for iid, it in sorted(ledger.items()):
-        if it.get("compound"):
-            continue          # the compound block lists its own backlog
+        if it.get("compound") or it.get("kind") == "idea":
+            continue          # the compound and ideas blocks list their own backlogs
         if it.get("status") == "proposed" and iid not in today_ids and (it.get("first_seen") or "") < day.isoformat():
             age = (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0
             head = (it.get("email") or {}).get("headline") if isinstance(it.get("email"), dict) else None
@@ -410,8 +415,14 @@ def load_ctx(day: date) -> dict:
                 "age": (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0}
                for iid, it in sorted(ledger.items())
                if it.get("compound") and it.get("status") == "proposed" and iid not in today_ids]
+    idea_backlog = [{"id": iid, "headline": _short(((it.get("email") or {}).get("headline") if isinstance(
+                        it.get("email"), dict) else None) or it.get("title"), 80),
+                     "age": (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0}
+                    for iid, it in sorted(ledger.items())
+                    if it.get("kind") == "idea" and it.get("status") == "proposed" and iid not in today_ids]
     return {"day": day, "ev": ev, "findings": findings, "rows": rows, "decisions": decisions,
             "compound": compound, "compound_backlog": backlog[:6], "change_rows": change_rows(day, ev),
+            "ideas": ideas, "idea_backlog": idea_backlog[:6],
             "waiting": waiting[:8], "review": review_md, "title": title, "intro": intro,
             "sections": sections,
             "open": sum(1 for it in ledger.values() if it.get("status") not in rv.TERMINAL),
@@ -714,6 +725,50 @@ def render_compound(ctx: dict) -> str:
     return "".join(P)
 
 
+def ideas_line(ev: dict) -> str:
+    """What the ideas engine looked at today (evidence section 15), one line."""
+    idx = (ev or {}).get("ideas") or {}
+    if idx.get("error"):
+        return "The ideas scan failed today: " + _short(str(idx["error"]), 120)
+    if not idx:
+        return ""
+    rd = idx.get("reads") or {}
+    return (f"{idx.get('series_scored') or 0} paying series the bot skips scored on the public tape "
+            f"({len(rd.get('refreshed') or [])} refreshed today), {idx.get('blocks_tested') or 0} quote windows "
+            f"tested, {len(idx.get('ideas') or [])} clear the bar, {len(idx.get('vetoed') or [])} vetoed.")
+
+
+def render_ideas(ctx: dict) -> str:
+    """The block under the decision cards: trading ideas from the data, like
+    the MLB nights pilot (Jack 2026-11-27). Each needs a yes: it is a pilot."""
+    ideas = ctx.get("ideas") or []
+    P = [_h2("Trading ideas", len(ideas))]
+    line = ideas_line(ctx.get("ev") or {})
+    if line:
+        P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">{esc(line)}</div>')
+    if not ideas:
+        P.append(_card(f'<span style="color:{MUTED}">No trading idea worth a pilot today.</span>', LINE))
+    for r in ideas:
+        idt = r["id"] or "(not filed)"
+        inner = [f'<div style="font-size:15px;font-weight:700;margin-bottom:6px">{esc(r["headline"])}</div>']
+        if r["why"]:
+            inner.append(f'<div style="margin-bottom:6px">{inline(r["why"])}</div>')
+        if r["fix"]:
+            inner.append(f'<div style="margin-bottom:6px"><b>The pilot:</b> {inline(r["fix"])}</div>')
+        if r["value"]:
+            inner.append(f'<div style="margin-bottom:8px"><b>Worth:</b> {esc(r["value"])}</div>')
+        inner.append(f'<div style="font-size:14px;color:{BLUE}">Run the pilot: text '
+                     f'<b style="white-space:nowrap">do {esc(idt)}</b></div>'
+                     f'<div style="font-size:12px;color:{MUTED}">or text '
+                     f'<span style="white-space:nowrap">no {esc(idt)}</span> to drop it</div>')
+        P.append(_card("".join(inner), BLUE))
+    if ctx.get("idea_backlog"):
+        P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">Earlier ideas still waiting: '
+                 + "; ".join(f'{esc(b["headline"])} ({esc(b["id"])}, {b["age"]}d)' for b in ctx["idea_backlog"])
+                 + '</div>')
+    return "".join(P)
+
+
 CHANGE_SHOW = 8
 CHANGE_SHOW_WORSE = 5        # on a day with more readouts than fit: 5 that look worse, then 3 better
 _CALL_COLOUR = {"better": GREEN, "new, better": GREEN, "worse": RED, "new, worse": RED}
@@ -899,6 +954,8 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
                          f'<span style="white-space:nowrap">no {esc(idt)}</span> to drop it '
                          f'&middot; details below</div>')
             a(_card("".join(inner), SEV_STYLE[r["sev"]][1]))
+        # 2a. trading ideas from the data (evidence section 15, the skill's step 5b)
+        a(render_ideas(ctx))
         # 2b. every bot change, read out at 7 days (evidence section 12)
         a(render_changes(ctx))
         # 2c. the review's answer to its own daily question
@@ -1034,6 +1091,18 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
                 L.append(f"- {r['title']} (live {_short_day(r['split'])}): net {money(r['before'])} -> "
                          f"{money(r['after'])}/day ({money(d.get('net'))}) [{r['call']}]"
                          + (f" review: {r['verdict']}" + (f" - {r['note']}" if r["note"] else "") if r["verdict"] else ""))
+        ideas = ctx.get("ideas") or []
+        L += ["", f"TRADING IDEAS ({len(ideas)})"]
+        if ideas_line(ctx["ev"]):
+            L.append(ideas_line(ctx["ev"]))
+        for r in ideas:
+            L.append(f"- {r['headline']}")
+            for k, lab in (("why", ""), ("fix", "The pilot: "), ("value", "Worth: ")):
+                if r[k]:
+                    L.append(f"   {lab}{r[k]}")
+            L.append(f"   Run the pilot: text \"do {r['id']}\"")
+        if not ideas:
+            L.append("No trading idea worth a pilot today.")
         comp = ctx.get("compound") or []
         L += ["", f"MAKING THE REVIEW BETTER ({len(comp)})"]
         if self_line(ctx["ev"]):

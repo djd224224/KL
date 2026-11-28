@@ -244,6 +244,7 @@ then run: python imm_review.py ledger ingest --day $Day
 then write review.md the same way: python imm_review.py put review.md --day $Day <<'EOF' ... EOF
 Every run answers one question for itself (SKILL.md step 8, Jack 2026-11-26), in findings.json "compound": What else should this review be doing, daily, to compound and improve itself? Evidence section 11 is its input. At least one answer, every day.
 Every IMM change is measured at 7 days (evidence section 12, SKILL.md step 7, Jack 2026-11-26): in findings.json "changes", scope what went live on the day and judge every readout listed today.
+Every run brings trading ideas from the data (SKILL.md step 5b, Jack 2026-11-27: "bring trading ideas like the 'mlb overnight' one based on looking at the data"): in findings.json "ideas", at most 2, from evidence section 15 and the sinks, each checked against the bot's own floor decisions and our own record; on a day with none, say so.
 Do not send anything and do not run any send_*.py: this launcher sends the email when you finish.
 Finish with at most 5 lines: the verdict, the decisions, and anything that blocked you.
 "@
