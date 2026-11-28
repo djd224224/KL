@@ -145,6 +145,23 @@ Day D is the prior ET day, 00:00 to 24:00 America/New_York. Its folder is `run-l
      - A THIN idea is only a pilot to learn. Say so, and give the loss that ends it.
      - A live feed that settles the market is vetoed: its watchers price it first.
   4. **Our own record.** If we quoted the series before, that record outranks the tape: it is a measurement.
+- **The quoted windows** (section 15's second half, imm_quoted_windows.py) look the other way: the groups the bot already quotes, block by block over 28 days, our own fills marked to date (MEASURED at the last trade) against the hours' rewards (MODELLED). This is how the RCP weekly's 08-12 ET stand-down (d4d28c2) was found by hand on 11/26.
+  - **What it calls:**
+    - STAND DOWN: a block that loses and clears either test (the daily net against zero, or the block per $ resting against the group's other hours).
+    - LEAN IN: a block that beats the group's other hours per $ resting, with quiet fills and its 4h mark-out no worse.
+    - Every call is worth $2+ a day and survives BH across every test of the run.
+  - **The losers list** holds big losing blocks that clear neither test. Treat each as a question, not a call:
+    - Look at its events and ONE EVENT flag, its pick-off against its carry, and its weekday/weekend split.
+    - The rewards a stand-down gives up are often small next to the loss. If so, a stand-down can be offered as a pilot to learn, saying how weak the evidence is (q, mde).
+    - On 11/26 the RCP mornings sat there: -$356 over 20 days, the group's only losing block, q 0.62. Four events carried the loss.
+  - **Check each one before offering it:**
+    1. `git log --grep <series>` and the memory notes: is it already standing down? The scan flags a block whose quoting fell away over the last 2 days.
+    2. The hours: "net by hour" names the exact window, which can be narrower than the block (RCP: 08-12 inside 07-12).
+    3. Pick-off (by 4h) vs carry (after). Carry is held inventory meeting the news. A stand-down stops building it, while an exit rule would close what is held.
+    4. The tie-out: a MISMATCH line means the hours disagree with the day archive. Fix that first: a data finding, not an idea.
+  - **The knobs:**
+    - A lean-in or a size cut is `IMM_SERIES_HOUR_MULT` in run_incentive_mm.ps1: 'PREFIX:LO-HI:MULT', hours inclusive, MULT above 0, then restart_imm.ps1 -Task. This is Jack's call.
+    - A full stand-down has no generic knob. It is a SeriesOverride `blackout_et` (+ `blackout_weekdays_only`) for the series in incentive_mm.py, the RCP weekly's way (d4d28c2), with tests Jack runs. Or it is a new env knob read by series_in_blackout, about 50 lines plus tests. Size it in the plan.
 - **Look past section 15 too,** wherever the data carries an idea:
   - a live pilot's readout that argues for extending, widening or ending it (the nights email, the change registry);
   - a family section 14 says earns well at the margin, in hours its fills are quiet;
@@ -549,7 +566,11 @@ Two or three sentences: the risk-adjusted result against the 7d/30d norm, and th
 A small table: market, why not quoted, net $/day (modelled). Then one bullet on the pool nothing reads (`counterfactual.unmeasured`: the part not blocked on purpose).
 
 ## Trading ideas
-One bullet per idea offered, with the full reasoning: the pool, why the bot skips it, the tape, the floor (the bot's or the model's), the pilot and what ends it. Then one bullet on what section 15 tested and why the rest failed or were vetoed. With no idea today, say so, name the best near miss and what would make it pass.
+One bullet per idea offered, with the full reasoning:
+- **An unquoted pool:** the pool, why the bot skips it, the tape, the floor (the bot's or the model's), the pilot and what ends it.
+- **A quoted window:** the group and its hours, rewards against trading, pick-off against carry, both q's, the knob, and what ends it.
+
+Then one bullet on what section 15 tested (both halves) and why the rest failed or were vetoed, with the largest loser it could not call. With no idea today, say so, name the best near miss and what would make it pass.
 
 ## Did past changes work?
 One bullet per due ledger item: verdict, before -> after, $/day. Then the registry's readouts that matter, worse first: one bullet each with the verdict and why (the email shows the readout list itself, so don't repeat every row).

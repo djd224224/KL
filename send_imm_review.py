@@ -733,9 +733,21 @@ def ideas_line(ev: dict) -> str:
     if not idx:
         return ""
     rd = idx.get("reads") or {}
-    return (f"{idx.get('series_scored') or 0} paying series the bot skips scored on the public tape "
+    line = (f"{idx.get('series_scored') or 0} paying series the bot skips scored on the public tape "
             f"({len(rd.get('refreshed') or [])} refreshed today), {idx.get('blocks_tested') or 0} quote windows "
             f"tested, {len(idx.get('ideas') or [])} clear the bar, {len(idx.get('vetoed') or [])} vetoed.")
+    # the second generator: the hours of the groups the bot already quotes
+    qw = idx.get("quoted") or {}
+    if qw.get("error"):
+        line += " The quoted-windows scan failed: " + _short(str(qw["error"]), 100)
+    elif qw.get("window"):
+        w = qw["window"]
+        n = qw.get("counts") or {}
+        line += (f" On the groups it quotes: {qw.get('tested') or 0} hour blocks tested over {w.get('with_hours')} "
+                 f"days, {n.get('stand_down', len(qw.get('stand_down') or []))} to stand down, "
+                 f"{n.get('lean_in', len(qw.get('lean_in') or []))} to lean in, "
+                 f"{n.get('losers', len(qw.get('losers') or []))} large losers within the noise.")
+    return line
 
 
 def render_ideas(ctx: dict) -> str:

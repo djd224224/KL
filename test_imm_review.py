@@ -2051,5 +2051,146 @@ class IdeasTests(Base):
         self.assertIn("Earlier ideas still waiting", page)               # the 11/24 one, still proposed
 
 
+
+CYCLE_HEADER = ("ts,ticker,ext_bid,ext_ask,yes_depth,no_depth,target,est_frac,qual_sides,acct_pos,own_pos,"
+                "pool_per_day,quoted,own_bid_ct,own_ask_ct,own_bid_top,own_ask_top,own_pad_bid_ct,own_pad_ask_ct,"
+                "want_bid_ct,want_ask_ct,want_pad_ct,hour_mult,rung_lo,room_buy,room_sell,vol24h,discount,"
+                "is_scan,is_sticky,reduce_only,fast,run_id,config_hash")
+
+
+def _cycle_row(t: float, ticker: str, frac: float, pool: float, bid_ct: float, ask_ct: float,
+               bid_top, ask_top, pad_b=0.0, pad_a=0.0, mult=1.0) -> str:
+    z = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    bt = "" if bid_top is None else str(bid_top)
+    at = "" if ask_top is None else str(ask_top)
+    return (f"{z},{ticker},40,42,1000,1000,1000,{frac},2,0,0,{pool},{bid_ct + ask_ct},{bid_ct},{ask_ct},{bt},{at},"
+            f"{pad_b},{pad_a},0,0,0,{mult},2,0,0,0,0.5,0,0,0,0,run1,cfg1")
+
+
+class HourlyMoatTests(Base):
+    """The hourly moat (Jack 2026-11-27, the quoted-windows ideas): the review's
+    cycle-log pass keeps rewards and resting per series and ET hour, by the
+    dashboard's own rule, so the hours of a day sum to the day archive."""
+
+    def _logs(self):
+        s, e = rv.et_bounds(DAY)
+        u1, u2 = rv.utc_dates(DAY)
+        split = datetime.fromisoformat(u2 + "T00:00:00+00:00").timestamp()
+        f1, f2 = [], []
+        # file 1: cycles before the ET day (they set the first gap), 09:00 ET on
+        # at 30 s, a 40-minute silence (capped at 900 s), a pad and a one-sided book
+        ts1 = [s - 60, s - 30] + [_ts(DAY, 9, 0) + 30 * i for i in range(5)] + [_ts(DAY, 9, 42), _ts(DAY, 9, 43)]
+        for t in ts1:
+            f1.append(_cycle_row(t, "KXAAA-1-T1", 0.10, 100.0, 50, 30, 40, 42, mult=2.0))
+            f1.append(_cycle_row(t, "KXAAA-2-T1", 0.05, 0.0, 10, 0, 12, None, pad_b=10, mult=2.0))
+            f1.append(_cycle_row(t, "KXBBB-1-T1", 0.20, 50.0, 0, 0, None, None))
+        # file 2 (the next UTC day): its first cycle earns nothing, by the dashboard's rule
+        ts2 = [split + 30, split + 60, split + 90, e - 30, e + 30]
+        for t in ts2:
+            f2.append(_cycle_row(t, "KXAAA-1-T1", 0.10, 100.0, 50, 30, 40, 42))
+            f2.append(_cycle_row(t, "KXBBB-1-T1", 0.20, 50.0, 5, 5, 30, 35, mult=1.5))
+        p1 = self.write(f"cycle_log_{u1}.csv", CYCLE_HEADER + "\n" + "\n".join(f1) + "\n")
+        p2 = self.write(f"cycle_log_{u2}.csv", CYCLE_HEADER + "\n" + "\n".join(f2) + "\n")
+        return p1, p2
+
+    def test_the_hours_are_the_dashboards_hours(self):
+        import imm_dashboard
+        paths = self._logs()
+        rows = rv.hourly_rows(DAY)
+        mine = {(r["series"], r["hour"]): r for r in rows}
+        # the dashboard's own parse of the same files, per series and ET hour of the day
+        s, e = rv.et_bounds(DAY)
+        want_rew, want_rest = defaultdict(float), defaultdict(float)
+        for p in paths:
+            v = imm_dashboard.parse_cycle_file(p)
+            for src, dst in ((v["hourly"], want_rew), (v["rest"], want_rest)):
+                for t, hs in src.items():
+                    for h, x in hs.items():
+                        if s <= h * 3600 < e:
+                            dst[(t.split("-")[0], datetime.fromtimestamp(h * 3600, rv.ET).hour)] += x
+        self.assertTrue(want_rew and want_rest)
+        for k, x in want_rew.items():
+            self.assertAlmostEqual(mine[k]["rew"], x, places=5, msg=k)
+        for k, x in want_rest.items():
+            self.assertAlmostEqual(mine[k]["rest_h"], x / 3600.0, places=3, msg=k)
+        self.assertEqual({k for k, r in mine.items() if r["rew"] > 0}, {k for k, x in want_rew.items() if x > 0})
+        # 09:00 ET: 4 gaps of 30 s after the 09:00 cycle, whose own gap is capped at 900 s
+        a9 = mine[("KXAAA", 9)]
+        self.assertAlmostEqual(a9["rew"], 0.10 * 100.0 * (900 + 4 * 30 + 900 + 60) / 86400.0, places=6)
+        self.assertEqual(a9["hour_mult"], 2.0)                    # what was resting rested at x2
+        # the pad (10 x 1c) and the one-sided book rest too: the 12c bid on the other 0 contracts
+        self.assertGreater(mine[("KXAAA", 9)]["rest_h"], 0)
+        self.assertNotIn(("KXBBB", 9), {k for k, r in mine.items() if r["rest_h"] > 0})   # nothing rested
+        self.assertEqual(mine[("KXBBB", 19)]["hour_mult"], 1.5)
+
+    def test_save_and_fill_the_window_within_the_budget(self):
+        self._logs()
+        self.assertEqual(rv.save_hourly(DAY), len(rv.hourly_rows(DAY)))
+        with open(rv.hourly_path(DAY.isoformat()), encoding="utf-8") as fh:
+            self.assertEqual(fh.readline().strip(), ",".join(rv.HOURLY_COLS))
+        # the budget caps the passes over days with no file; a day with no cycle log writes nothing
+        os.remove(rv.hourly_path(DAY.isoformat()))
+        res = rv.ensure_hourly(DAY, days=5, budget=2)
+        older = [(DAY - timedelta(days=i)).isoformat() for i in range(1, 5)]
+        self.assertEqual(res["written"], [DAY.isoformat(), older[0]])   # the day before sits in this UTC file too
+        self.assertEqual((res["no_log"], res["missing"]), ([older[1]], older[2:]))
+        self.assertIs(rv.ensure_hourly(DAY, days=5, budget=2), res)   # one fill per collect
+        again = rv.ensure_hourly(DAY, days=5, budget=4)            # a bigger budget runs again
+        self.assertEqual((again["no_log"], again["missing"]), (older[1:], []))
+        mo = rv.sec_moat(DAY)
+        self.assertEqual(mo["assets"]["hourly_days"], 2)
+
+
+class QuotedWindowsTests(Base):
+    """Section 15's second half: the groups the bot already quotes, block by
+    block (imm_quoted_windows.py)."""
+
+    def test_section_15_shows_a_losing_block(self):
+        import csv as _csv
+        hd = os.path.join(rv.MOAT_DIR, "hourly")
+        os.makedirs(hd, exist_ok=True)
+        fills, settles = [], []
+        for i in range(10):
+            d = DAY - timedelta(days=9 - i)
+            with open(os.path.join(hd, d.isoformat() + ".csv"), "w", newline="", encoding="utf-8") as fh:
+                w = _csv.DictWriter(fh, fieldnames=rv.HOURLY_COLS)
+                w.writeheader()
+                w.writerow({"series": "KXLOSE", "hour": 8, "rew": 1.0, "pool": 10.0, "rest_h": 500.0, "mkt_h": 1.0,
+                            "hour_mult": 1.0})
+                w.writerow({"series": "KXLOSE", "hour": 14, "rew": 1.0, "pool": 10.0, "rest_h": 500.0, "mkt_h": 1.0,
+                            "hour_mult": 1.0})
+            t = _ts(d, 8, 30)
+            fills.append({"ts": t, "fill_id": f"x{i}", "ticker": f"KXLOSE-D{i}-T1", "series": "KXLOSE",
+                          "our_book_side": "bid", "yes_price_cents": 50.0, "count": 20.0})
+            settles.append({"ts": datetime.fromtimestamp(t + 60, timezone.utc).isoformat(),
+                            "ticker": f"KXLOSE-D{i}-T1", "result": "no"})
+        by_u = defaultdict(list)
+        for f in fills:
+            by_u[datetime.fromtimestamp(f["ts"], timezone.utc).date().isoformat()].append(f)
+        for u, rows in by_u.items():
+            self.jsonl(f"fills_{u}.jsonl", rows)
+        by_u = defaultdict(list)
+        for x in settles:
+            by_u[x["ts"][:10]].append(x)
+        for u, rows in by_u.items():
+            self.jsonl(f"settlements_{u}.jsonl", rows)
+        ev = rv.collect(DAY, bootstrap_days=0, only=["ideas"])
+        q = ev["ideas"]["quoted"]
+        self.assertNotIn("error", q)
+        self.assertEqual([(r["group"], r["block"]) for r in q["stand_down"]], [("KXLOSE", "07-12")])
+        self.assertEqual(q["stand_down"][0]["net"], 10 * (1.0 - 10.0))
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("### Quoted windows", md)
+        self.assertIn("STAND DOWN: the block's fills lose more than it earns", md)
+        self.assertIn("| KXLOSE (Fam KXLO) | 07-12 |", md)
+        self.assertIn("net by hour 08:-90", md)
+        md.encode("cp1252", errors="strict")
+        # off by switch: the pool's ideas still run
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_QUOTED": "0"}):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["ideas"])
+        self.assertEqual(ev["ideas"]["quoted"], {"off": True})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -109,6 +109,7 @@ MEMORY_DIR = ""
 # the change registry's per-process caches (section 12): per-day event sums of
 # the day archive, program supply per day, the bot's module closure
 _REG_DAYS: dict = {}
+_HOURLY_RUNS: dict = {}       # ensure_hourly: one fill per collect (the moat and ideas sections share it)
 _SUPPLY_CACHE: dict = {}
 _BOT_MODULES = None
 
@@ -118,6 +119,7 @@ def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None
     global LIVE_REPO, STATUS_DIR, REVIEW_DIR, DASH_DIR, CACHE_DIR, ARCHIVE_DIR, RUN_LOGS, MOAT_DIR, MEMORY_DIR
     global _BOT_MODULES
     _REG_DAYS.clear()
+    _HOURLY_RUNS.clear()
     _SUPPLY_CACHE.clear()
     _BOT_MODULES = None
     LIVE_REPO = repo or os.environ.get("IMM_REVIEW_REPO") or r"C:\Users\jackd\Documents\KL"
@@ -1265,8 +1267,9 @@ def _fb(b: bytes) -> float:
     return x if math.isfinite(x) else 0.0
 
 
-# One pass over an ET day's cycle logs feeds both the coverage section (the
-# distinct cycle timestamps) and the moat's pool share. The 11/26 04:30 run
+# One pass over an ET day's cycle logs feeds the coverage section (the
+# distinct cycle timestamps), the moat's pool share and the hourly moat (the
+# rewards and resting per series and ET hour; section 10). The 11/26 04:30 run
 # spent 1,050 of its collect's 1,181 s in the old text-mode share scan (it
 # decoded and split all 34 columns of every row, at BelowNormal priority beside
 # the bot), with the launcher's limit at 1,500 s. Now: bytes, timestamps
@@ -1277,7 +1280,27 @@ def _fb(b: bytes) -> float:
 # and the live UTC file growing between the moat and coverage sections does
 # not force a second read; a file still inside the window keys by size and
 # mtime, and a .gz (a re-run for an old day) is another path.
+#
+# The hourly accrual is the dashboard's (imm_dashboard.parse_cycle_file, which
+# reproduces imm_reward_recon): each cycle earns est_frac x pool_per_day over
+# the gap since the previous cycle OF THE SAME FILE, capped at CYCLE_MAX_DT, in
+# the hour of its own timestamp, and a file's first cycle earns nothing -- so
+# an ET day's hours sum to the day archive's rew. Resting is what the book
+# costs if it all fills (imm_dashboard._row_resting_cents) over the same gap.
 _CYCLE_PASS: Dict[tuple, dict] = {}
+CYCLE_MAX_DT = 900.0                # imm_dashboard.MAX_DT, the reward estimator's cycle-gap cap
+PAD_BID_C, PAD_ASK_C = 1.0, 99.0    # incentive_mm PAD_BID_CENTS / PAD_ASK_CENTS (imm_dashboard)
+_REST_COLS = (b"own_bid_ct", b"own_ask_ct", b"own_bid_top", b"own_ask_top", b"own_pad_bid_ct",
+              b"own_pad_ask_ct")
+
+
+def _fbn(b: bytes) -> Optional[float]:
+    """A float, or None for an empty or bad field (imm_dashboard's _f(v, None))."""
+    try:
+        x = float(b)
+    except ValueError:
+        return None
+    return x if math.isfinite(x) else None
 
 
 def _cycle_pass(day: date) -> dict:
@@ -1302,55 +1325,96 @@ def _cycle_pass(day: date) -> dict:
     den: Dict[str, float] = defaultdict(float)
     cycles: Dict[str, set] = defaultdict(set)
     fam_of: Dict[bytes, str] = {}
+    # (series, ET hour) -> [est_frac x pool x s, pool x s, resting $ x s,
+    #                       size multiple x resting $ x s, market-seconds with something resting]
+    hourly: Dict[Tuple[bytes, int], List[float]] = {}
     for path in present:
         try:
             fh = imm_logfiles.open_bin(path)
         except OSError:
             continue
-        idx, need = None, 0
+        idx, need, need_core, rix, hix = None, 0, 0, None, None
         last_head, last_in = b"", False
+        prev_t = cur_t = None       # the accrual's gaps start over in each file (the dashboard's rule)
+        dt, hour = 0.0, 0
         with fh:
             for line in fh:
                 if line.startswith(b"ts,"):
                     cols = line.rstrip(b"\r\n").split(b",")
                     try:
                         idx = (cols.index(b"ticker"), cols.index(b"est_frac"), cols.index(b"pool_per_day"))
-                        need = max(idx)
                     except ValueError:
                         idx = None
+                        continue
+                    rix = tuple(cols.index(c) for c in _REST_COLS) if all(c in cols for c in _REST_COLS) else None
+                    hix = cols.index(b"hour_mult") if b"hour_mult" in cols else None
+                    need_core = max(idx)
+                    need = max(idx + (rix or ()) + ((hix,) if hix is not None else ()))
                     continue
                 head = line[:20]
                 if head != last_head:
                     if not head[:2].isdigit():
                         continue
                     last_head = head
+                    try:
+                        t = datetime.strptime(head.decode("ascii"), "%Y-%m-%dT%H:%M:%SZ").replace(
+                            tzinfo=timezone.utc).timestamp()
+                    except ValueError:
+                        last_in = False
+                        continue
+                    prev_t, cur_t = cur_t, t
+                    dt = min(t - prev_t, CYCLE_MAX_DT) if prev_t is not None else 0.0
                     last_in = lo <= head < hi
                     if last_in:
-                        try:
-                            times.add(datetime.strptime(head.decode("ascii"), "%Y-%m-%dT%H:%M:%SZ")
-                                      .replace(tzinfo=timezone.utc).timestamp())
-                        except ValueError:
-                            last_in = False
+                        times.add(t)
+                        hour = datetime.fromtimestamp(t, ET).hour
                     elif head >= stop:
                         break       # rows are written in cycle order: the rest is a later day
                 if not last_in or idx is None:
                     continue
                 parts = line.split(b",", need + 1)
-                if len(parts) <= need:
+                if len(parts) <= need_core:
                     continue
                 pool = _fb(parts[idx[2]])
-                if pool <= 0:
-                    continue
                 ser = parts[idx[0]].split(b"-", 1)[0]
-                fam = fam_of.get(ser)
-                if fam is None:
-                    fam = fam_of[ser] = family_of(ser.decode("ascii", "replace"))[0]
-                num[fam] += _fb(parts[idx[1]]) * pool
-                den[fam] += pool
-                cycles[fam].add(head)
+                frac = 0.0
+                if pool > 0:
+                    frac = _fb(parts[idx[1]])
+                    fam = fam_of.get(ser)
+                    if fam is None:
+                        fam = fam_of[ser] = family_of(ser.decode("ascii", "replace"))[0]
+                    num[fam] += frac * pool
+                    den[fam] += pool
+                    cycles[fam].add(head)
+                if dt <= 0:
+                    continue
+                rc = 0.0
+                if rix is not None and len(parts) > need:
+                    bct, act = _fbn(parts[rix[0]]), _fbn(parts[rix[1]])
+                    if bct is not None and act is not None and (bct > 0 or act > 0):
+                        pb, pa = _fb(parts[rix[4]]), _fb(parts[rix[5]])
+                        btop, atop = _fbn(parts[rix[2]]), _fbn(parts[rix[3]])
+                        rc = (pb * PAD_BID_C + pa * (100.0 - PAD_ASK_C)
+                              + (max(bct - pb, 0.0) * btop if btop is not None else 0.0)
+                              + (max(act - pa, 0.0) * (100.0 - atop) if atop is not None else 0.0))
+                if pool <= 0 and rc <= 0:
+                    continue
+                a = hourly.get((ser, hour))
+                if a is None:
+                    a = hourly[(ser, hour)] = [0.0, 0.0, 0.0, 0.0, 0.0]
+                if pool > 0:
+                    a[0] += frac * pool * dt
+                    a[1] += pool * dt
+                if rc > 0:
+                    r = rc * dt / 100.0
+                    a[2] += r
+                    a[3] += (_fb(parts[hix]) if hix is not None and len(parts) > hix else 1.0) * r
+                    a[4] += dt
     out = {"times": sorted(times),
            "share": {f: {"share": round(num[f] / den[f], 5), "pool_cov": round(den[f] / max(1, len(cycles[f])), 2)}
-                     for f in den if den[f] > 0}}
+                     for f in den if den[f] > 0},
+           "files": len(present),
+           "hourly": {(ser.decode("ascii", "replace"), h): a for (ser, h), a in hourly.items()}}
     if len(_CYCLE_PASS) > 16:
         _CYCLE_PASS.clear()
     _CYCLE_PASS[key] = out
@@ -2776,6 +2840,85 @@ def cycle_share(day: date) -> Dict[str, dict]:
     return {f: dict(v) for f, v in _cycle_pass(day)["share"].items()}
 
 
+# THE HOURLY MOAT (Jack 2026-11-27: "IMM review should investigate and bring
+# trading ideas like the 'mlb overnight' one based on looking at the data"):
+# per series and ET hour of every ET day, from the same cycle-log pass, the
+# modelled rewards, the pool under management, resting $-hours, the
+# market-hours with something resting and the size multiple in force. One
+# file a day (moat/hourly/D.csv), rewritten only by a re-run of its own day,
+# kept forever; per series, not per family, because a family's definition can
+# change and a series' hours cannot. The hours of a day sum to the day
+# archive's rew (11/26: $1,631.5444 against $1,631.5430). Resting runs ~12%
+# over the archive's "rest": the archive drops a market with no rewards, P&L
+# or fills that day, the hours keep what it rested (a close on a market with
+# no program). imm_quoted_windows.py reads the last HOURLY_DAYS days.
+HOURLY_COLS = ["series", "hour", "rew", "pool", "rest_h", "mkt_h", "hour_mult"]
+HOURLY_DAYS = 28             # imm_quoted_windows.WINDOW_DAYS
+HOURLY_BACKFILL_PER_RUN = int(os.environ.get("IMM_REVIEW_HOURLY_BACKFILL", "3"))   # ~45 s a day
+
+
+def hourly_path(iso: str) -> str:
+    return os.path.join(MOAT_DIR, "hourly", iso + ".csv")
+
+
+def hourly_rows(day: date) -> List[dict]:
+    """The ET day's (series, ET hour) rows: rew and pool in $, rest_h in
+    resting $-hours, mkt_h in market-hours with something resting, hour_mult
+    the resting-weighted size multiple."""
+    rows = []
+    for (ser, h), a in sorted(_cycle_pass(day).get("hourly", {}).items()):
+        rows.append({"series": ser, "hour": h, "rew": round(a[0] / 86400.0, 6),
+                     "pool": round(a[1] / 86400.0, 4), "rest_h": round(a[2] / 3600.0, 4),
+                     "mkt_h": round(a[4] / 3600.0, 4),
+                     "hour_mult": round(a[3] / a[2], 3) if a[2] > 0 else ""})
+    return rows
+
+
+def save_hourly(day: date) -> Optional[int]:
+    """Write moat/hourly/D.csv; None (nothing written) while the day's logs
+    are still being written or when the day has no cycle log."""
+    if time.time() < et_bounds(day)[1] + 3600 + 600:
+        return None
+    p = _cycle_pass(day)
+    if not p.get("files"):
+        return None
+    rows = hourly_rows(day)
+    _write_rows(hourly_path(day.isoformat()), rows, HOURLY_COLS)
+    return len(rows)
+
+
+def ensure_hourly(day: date, days: int = HOURLY_DAYS, budget: Optional[int] = None) -> dict:
+    """The review day's hourly file (its pass is the one the share and the
+    coverage sections share), then up to `budget` days of the window before
+    it that have none, newest first: each costs a cycle-log pass (~45 s a
+    day), so a first run fills the window over a few mornings, or
+    `python imm_review.py hourly --day D` fills it at once."""
+    budget = HOURLY_BACKFILL_PER_RUN if budget is None else budget
+    memo = (day.isoformat(), days, MOAT_DIR)
+    if memo in _HOURLY_RUNS and budget <= _HOURLY_RUNS[memo][0]:
+        return _HOURLY_RUNS[memo][1]
+    t0 = time.time()
+    written, missing, empty = [], [], []
+    spent = 0
+    for i in range(days):
+        d = day - timedelta(days=i)
+        iso = d.isoformat()
+        if i > 0:
+            if os.path.exists(hourly_path(iso)):
+                continue
+            if spent >= budget:
+                missing.append(iso)
+                continue
+            spent += 1
+        n = save_hourly(d)
+        (written if n is not None else empty).append(iso)
+    have = sum(1 for i in range(days) if os.path.exists(hourly_path((day - timedelta(days=i)).isoformat())))
+    out = {"days": days, "have": have, "written": written, "missing": missing, "no_log": empty,
+           "secs": round(time.time() - t0, 1)}
+    _HOURLY_RUNS[memo] = (budget, out)
+    return out
+
+
 def _read_rows(path: str) -> List[dict]:
     try:
         with open(path, encoding="utf-8", newline="") as fh:
@@ -2927,6 +3070,9 @@ def sec_moat(day: date) -> dict:
     priors = compute_priors(ordered, day)
     _write_json(os.path.join(MOAT_DIR, "priors.json"), priors)
     edge = edge_watch(ordered, day)
+    # the hourly moat: the review day's hours (this pass is shared) and a few
+    # missing days of the quoted-windows scan's window
+    hourly = ensure_hourly(day)
     playbook = os.path.join(MOAT_DIR, "playbook.md")
     try:
         with open(playbook, encoding="utf-8") as fh:
@@ -2934,9 +3080,14 @@ def sec_moat(day: date) -> dict:
     except OSError:
         n_rules = 0
     days = sorted({r["day"] for r in ordered})
+    try:
+        hourly_files = sorted(n for n in os.listdir(os.path.join(MOAT_DIR, "hourly")) if n.endswith(".csv"))
+    except OSError:
+        hourly_files = []
     assets = {
         "family_days": len(ordered), "days": len(days), "first_day": days[0] if days else None,
         "share_days": len({r["day"] for r in ordered if r.get("share") not in (None, "")}),
+        "hourly_days": len(hourly_files), "hourly_first": hourly_files[0][:10] if hourly_files else None,
         "predictions": sum(1 for _ in _iter_jsonl(os.path.join(REVIEW_DIR, "counterfactual.jsonl"))),
         "findings": len(ledger_state()), "playbook_rules": n_rules,
         "signatures": len(_load_json(os.path.join(REVIEW_DIR, "error_signatures.json"), {}) or {}),
@@ -2952,10 +3103,11 @@ def sec_moat(day: date) -> dict:
                                  key=lambda x: -_f(x.get("net_per_1k")))[:20],
             "share_today": {r["family"]: r.get("share") for r in today if r.get("share") not in (None, "")},
             "review_calibration": review_calibration(),
+            "hourly": hourly,
             "backup": backup_status()}
 
 
-BACKUP_STALE_H = 36                  # the backup runs daily after the email: older than this is late
+BACKUP_STALE_H = 36                 # the backup runs daily after the email: older than this is late
 
 
 def backup_status(now: Optional[float] = None) -> dict:
@@ -5552,7 +5704,14 @@ def render_evidence(ev: dict) -> str:
         a(f"Assets: {s.get('family_days')} family-days over {s.get('days')} days since {s.get('first_day')} "
           f"({s.get('share_days')} days with pool share); {s.get('predictions')} logged predictions; "
           f"{s.get('findings')} findings; {s.get('playbook_rules')} playbook rules; {s.get('signatures')} log "
-          f"signatures; {s.get('config_versions')} config snapshots.")
+          f"signatures; {s.get('config_versions')} config snapshots; {s.get('hourly_days')} days of hourly "
+          f"rewards and resting per series (moat/hourly/, since {s.get('hourly_first')}).")
+        hr = mo.get("hourly") or {}
+        if hr.get("missing") or hr.get("no_log"):
+            a(f"Hourly moat: {hr.get('have')} of the last {hr.get('days')} days kept"
+              + (f"; {len(hr['missing'])} still to fill ({HOURLY_BACKFILL_PER_RUN} a run, or `python imm_review.py "
+                 f"hourly --day {ev.get('day')}`)" if hr.get("missing") else "")
+              + (f"; no complete cycle log for {', '.join(hr['no_log'])}" if hr.get("no_log") else "") + ".")
         b = mo.get("priors_book") or {}
         a(f"Book, last 30 days: rewards {usd(b.get('rew_per_1k'), False)} and net {usd(b.get('net_per_1k'))} per $1k "
           f"resting/day; trading tax {_fmt(b.get('tax'), 3)}; mark-out to date {_c(b.get('mt_c'))}.")
@@ -5610,8 +5769,12 @@ def sec_ideas(day: date) -> dict:
     the skill reads, plus the open ideas in the ledger (never offer one
     twice)."""
     import imm_ideas
-    # the review's own dirs, so a configured run (the tests) stays inside them
-    res = imm_ideas.run(day, status_dir=STATUS_DIR, cache_dir=CACHE_DIR, review_dir=REVIEW_DIR)
+    # the quoted-windows scan reads the hourly moat: the review day's file and a
+    # few missing days (the moat section did the same when it ran: a no-op then)
+    hourly = ensure_hourly(day)
+    # the review's own dirs and grouping, so a configured run (the tests) stays inside them
+    res = imm_ideas.run(day, status_dir=STATUS_DIR, cache_dir=CACHE_DIR, review_dir=REVIEW_DIR,
+                        family_fn=family_of)
     slim = lambda xs: [{k: sc.get(k) for k in IDEA_KEEP} for sc in xs or []]
     open_ideas = []
     try:
@@ -5625,7 +5788,8 @@ def sec_ideas(day: date) -> dict:
             "near": slim(res.get("near")), "untested": res.get("untested") or [], "reads": res.get("reads") or {},
             "series_scored": res.get("series_scored"), "blocks_tested": res.get("blocks_tested"),
             "with_p": res.get("with_p"), "inputs": res.get("inputs") or {}, "bar": res.get("bar") or {},
-            "lines": imm_ideas.summary_lines(res), "open_ideas": open_ideas}
+            "lines": imm_ideas.summary_lines(res), "open_ideas": open_ideas,
+            "quoted": res.get("quoted") or {}, "hourly": hourly}
 
 
 def render_ideas(idx: dict, a) -> None:
@@ -5677,6 +5841,93 @@ def render_ideas(idx: dict, a) -> None:
     if idx.get("open_ideas"):
         a("Open ideas in the ledger (never offer one twice): " + "; ".join(
             f"{x['id']} {x['status']}: {x['title']}" for x in idx["open_ideas"][:10]))
+    render_quoted(idx.get("quoted") or {}, a)
+
+
+def _na(v) -> str:
+    return "n/a" if v is None else str(v)
+
+
+def _qw_hours(r: dict, block: str) -> str:
+    """The cell's own hours, net by ET hour (whole dollars), to pick the window."""
+    h0, h1 = (int(x) for x in block.split("-"))
+    hs = {x["h"]: x["net"] for x in r.get("hours") or []}
+    return " ".join(f"{h:02d}:{_f(hs.get(h)):+.0f}" for h in range(h0, h1) if h in hs)
+
+
+def render_quoted(qw: dict, a) -> None:
+    """Section 15's second half: the quoted windows (imm_quoted_windows.py)."""
+    a("\n### Quoted windows (imm_quoted_windows.py: the groups the bot already quotes, block by block)")
+    if qw.get("error"):
+        a(f"FAILED: {qw['error']}")
+        return
+    if qw.get("off"):
+        a("(off: IMM_IDEAS_QUOTED=0)")
+        return
+    if not qw:
+        a("(not run)")
+        return
+    b = qw.get("bar") or {}
+    a(f"Per (family, group) and ET block over the last {b.get('window_days')} ET days: rewards MODELLED (the hourly "
+      "moat, the cycle-log accrual), trading MEASURED at the last trade (every fill of ours in the block marked to "
+      "date: the settlement, else the bot's own mark while held, else the market's value now). Two sign-flip tests "
+      "on the daily figures, one BH across both for every cell tested: q, the daily net against zero; q_rel, the "
+      "block's net per $1k-day resting against the group's other hours. mde = the smallest daily effect the first "
+      f"can see (80% power). No call before {b.get('min_days')} days, or {b.get('min_events')} events when the "
+      f"trading decides it, or under ${_f(b.get('min_prize_day')):g} a day. STAND DOWN: the block loses and clears "
+      f"either test at q <= {b.get('q_max')}. LEAN IN: it beats the group's other hours at q_rel <= {b.get('q_max')}, "
+      f"net per $1k-day >= {b.get('lean_ratio')}x theirs, fills per $ resting <= {b.get('quiet_ratio')}x theirs, 4h "
+      f"mark-out within {b.get('lean_markout_c')}c. LOSERS: down ${_f(b.get('loser_usd')):.0f}+ and "
+      f"${_f(b.get('loser_day')):g}+ a day but within the noise: questions, not calls. Pick-off = the 4h mark-out, "
+      "carry = after it.")
+    import imm_quoted_windows
+    for ln in (imm_quoted_windows.summary_lines(qw) if qw.get("window") else []):
+        a(ln)
+    inp = qw.get("inputs") or {}
+    if inp:
+        src = inp.get("by_source") or {}
+        a(f"Inputs: {inp.get('fills')} fills, {inp.get('contracts')} contracts valued {_fmt(inp.get('valued_share'), 3)} "
+          f"({', '.join(f'{k} {v:,.0f}' for k, v in src.items())}); the bot's position snapshot at "
+          f"{inp.get('held_snapshot_at')}; market values a median {inp.get('market_value_age_h_p50')}h old; "
+          f"{inp.get('groups')} groups.")
+
+    def tbl(title, xs, tail):
+        if not xs:
+            return
+        a(f"\n{title}:")
+        a("| group (family) | block ET | days | net | /day | mde | rewards | trading | c/ct to date | 4h c/ct | "
+          "pick-off / carry | weekday / weekend | events | x size | q / q_rel | " + tail + " |")
+        a("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---|")
+        for r in xs:
+            wk = r.get("weekday") or {}
+            last = (r.get("prize_basis") or "") if tail == "worth" else (r.get("why_not") or "")
+            if tail == "worth" and r.get("prize_day") is not None:
+                last = f"{_f(r['prize_day']):+.2f}/day. " + last
+            a(f"| {r.get('group')} ({r.get('family')}) | {r.get('block')} | {r.get('days')} | {_f(r.get('net')):+.2f} | "
+              f"{_f(r.get('net_day')):+.2f} | {r.get('mde_day')} | {_f(r.get('rew')):.2f} | {_f(r.get('trading')):+.2f} | "
+              f"{_na(r.get('mt_c'))} | {_na(r.get('m4_c'))} | {_f(r.get('pick')):+.2f} / {_f(r.get('carry')):+.2f} | "
+              f"{_f(wk.get('net')):+.2f} ({wk.get('days')}d) / {_f(wk.get('weekend_net')):+.2f} ({wk.get('weekend_days')}d) | "
+              f"{r.get('events')}{' ONE EVENT' if r.get('one_event') else ''} | {_na(r.get('hour_mult'))} | "
+              f"{_na(r.get('q'))} / {_na(r.get('q_rel'))} | "
+              f"{last} |")
+        for r in xs:
+            hrs = _qw_hours(r, r.get("block") or "0-24")
+            if hrs:
+                a(f"- {r.get('group')} {r.get('block')}: net by hour {hrs}; series {', '.join(r.get('series') or [])}"
+                  + (f" (+{r['n_series'] - len(r['series'])} more)" if _f(r.get("n_series")) > len(r.get("series") or []) else ""))
+
+    tbl("STAND DOWN: the block's fills lose more than it earns", qw.get("stand_down"), "worth")
+    tbl("LEAN IN: a quiet block that earns well per $ resting", qw.get("lean_in"), "worth")
+    tbl("LOSERS within the noise: questions for the review, not calls", qw.get("losers"), "why not")
+    tbl("Near (q <= 0.30, or a check stops it)", qw.get("near"), "why not")
+    if not (qw.get("stand_down") or qw.get("lean_in") or qw.get("losers") or qw.get("near")):
+        tbl("Largest tested cells", (qw.get("top") or [])[:6], "why not")
+    tie = qw.get("tie_out") or {}
+    if tie.get("days") and not tie.get("ok"):
+        w = tie.get("worst") or {}
+        a(f"TIE-OUT MISMATCH vs the day archive (a data finding): worst {w.get('day')}: rewards {w.get('rew')} vs "
+          f"{w.get('rew_archive')}, 4h mark-outs {w.get('m4')} vs {w.get('m4_archive')}, fills {w.get('fills')} vs "
+          f"{w.get('fills_archive')}.")
 
 
 def sec_models(day: date) -> dict:
@@ -6221,6 +6472,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     pp = sub.add_parser("put", help="write findings.json or review.md from stdin into the day's folder")
     pp.add_argument("name", choices=PUT_NAMES)
     pp.add_argument("--day")
+    hp = sub.add_parser("hourly", help="fill moat/hourly/ (rewards and resting per series and ET hour) for "
+                                       "the day and the days before it (one cycle-log pass, ~45 s, a day)")
+    hp.add_argument("--day")
+    hp.add_argument("--days", type=int, default=HOURLY_DAYS)
     m = sub.add_parser("measure")
     m.add_argument("--pattern")
     m.add_argument("--family")
@@ -6244,6 +6499,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "put":
         data = sys.stdin.buffer.read().decode("utf-8", "replace")
         print("wrote " + put(_day_arg(a.day), a.name, data))
+        return 0
+    if a.cmd == "hourly":
+        print(json.dumps(ensure_hourly(_day_arg(a.day), days=a.days, budget=a.days)))
         return 0
     if a.cmd == "measure":
         if not a.pattern and not a.family:

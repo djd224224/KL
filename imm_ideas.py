@@ -62,6 +62,13 @@ A pass in the 00-07 ET block needs no code: the series joins the night family
 (IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1). Another block needs a new
 quote-window family in incentive_mm.py.
 
+THE SECOND GENERATOR, imm_quoted_windows.py, looks the other way: the groups
+the bot already quotes, block by block over 28 days, its own fills marked to
+date against the hours' modelled rewards -- a STAND DOWN where the fills lose
+more than the block earns (the RCP weekly's mornings, found by hand on
+11/26), a LEAN IN where a quiet block earns well per $ resting. Its result is
+ideas.json "quoted"; IMM_IDEAS_QUOTED=0 turns it off.
+
   python imm_ideas.py --day 2026-11-27            # writes daily_review/D/ideas.json
   python imm_ideas.py --day 2026-11-27 --no-tape  # score from the kept tapes only
 """
@@ -641,12 +648,12 @@ def _reads_used() -> int:
 def run(day: date, budget: Optional[int] = None, now: Optional[datetime] = None, tape: bool = True,
         fetch: Optional[Callable] = None, members: Optional[set] = None, write: bool = True,
         status_dir: Optional[str] = None, cache_dir: Optional[str] = None,
-        review_dir: Optional[str] = None) -> dict:
+        review_dir: Optional[str] = None, family_fn: Optional[Callable] = None) -> dict:
     """Score the pool, refresh the best prizes' tapes within the read budget,
-    and write daily_review/D/ideas.json. The dirs default to this module's;
-    the review passes its own (so its tests stay inside their temp dirs).
-    `fetch(series, now_ts)` replaces fetch_tape (tests); it may return
-    (tape, reads)."""
+    run the quoted-windows scan, and write daily_review/D/ideas.json. The
+    dirs default to this module's; the review passes its own (so its tests
+    stay inside their temp dirs), and its family_of. `fetch(series, now_ts)`
+    replaces fetch_tape (tests); it may return (tape, reads)."""
     global CACHE_DIR, REVIEW_DIR, TAPE_DIR
     saved = (CACHE_DIR, REVIEW_DIR, TAPE_DIR)
     if cache_dir:
@@ -657,13 +664,27 @@ def run(day: date, budget: Optional[int] = None, now: Optional[datetime] = None,
     try:
         if members is None:
             members = night_members(status_dir)
-        return _run(day, budget, now, tape, fetch, members, write)
+        return _run(day, budget, now, tape, fetch, members, write, status_dir or STATUS_DIR, family_fn)
     finally:
         CACHE_DIR, REVIEW_DIR, TAPE_DIR = saved
 
 
+def quoted_windows(day: date, now: datetime, status_dir: str, family_fn: Optional[Callable]) -> dict:
+    """imm_quoted_windows.scan on this run's dirs; a failure is reported, never
+    raised (the pool's ideas stand on their own)."""
+    if os.environ.get("IMM_IDEAS_QUOTED", "1") == "0":
+        return {"off": True}
+    try:
+        import imm_quoted_windows
+        return imm_quoted_windows.scan(day, now=now, status_dir=status_dir, cache_dir=CACHE_DIR,
+                                       review_dir=REVIEW_DIR, family_fn=family_fn)
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {str(e)[:300]}"}
+
+
 def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
-         fetch: Optional[Callable], members: set, write: bool) -> dict:
+         fetch: Optional[Callable], members: set, write: bool, status_dir: Optional[str] = None,
+         family_fn: Optional[Callable] = None) -> dict:
     now = now or datetime.now(timezone.utc)
     now_ts = now.timestamp()
     budget = READ_BUDGET if budget is None else budget
@@ -738,6 +759,8 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
            "bar": {"bar_usd": BAR_USD, "fill_share": FILL_SHARE, "bot_worse_c": BOT_WORSE_C,
                    "min_reward": MIN_REWARD, "min_contracts": MIN_CONTRACTS, "quiet_abs": QUIET_ABS,
                    "quiet_rel": QUIET_REL, "q_max": Q_MAX, "tape_days": TAPE_DAYS, "blocks": [b[0] for b in BLOCKS]}}
+    # the second generator: windows on the groups the bot already quotes
+    out["quoted"] = quoted_windows(day, now, status_dir or STATUS_DIR, family_fn)
     if write:
         d = os.path.join(REVIEW_DIR, day.isoformat())
         os.makedirs(d, exist_ok=True)
@@ -764,6 +787,12 @@ def summary_lines(res: dict) -> List[str]:
     for sc in res.get("near") or []:
         miss = "/".join(k for k, v in sc["bar"].items() if not v)
         L.append(f"  near {sc['series']} {sc['block']} ET: misses {miss}; net {sc['net']:+.2f}/window")
+    qw = res.get("quoted") or {}
+    if qw.get("error"):
+        L.append(f"quoted windows FAILED: {qw['error']}")
+    elif qw and not qw.get("off"):
+        import imm_quoted_windows
+        L.extend(imm_quoted_windows.summary_lines(qw))
     return L
 
 
