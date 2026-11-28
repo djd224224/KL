@@ -7764,12 +7764,18 @@ class TestTempSeriesTuning(unittest.TestCase):
         # Jack 2026-07-26: rain (daily + monthly city series) uses the same
         # 5..90c band as KXTEMP — caught the bot at 2cx3c on a dead
         # KXRAINHOUM strike under the 1..95 global band.
-        for s in ("KXRAIN", "KXRAINHOUM", "KXRAINSTPM"):
-            self.assertEqual(imm.series_price_min(s), 5, s)
-            self.assertEqual(imm.series_price_max(s), 90, s)
-        # band trims the ladder exactly like temp
-        bids = imm.build_side_ladder("KXRAINHOUM-26JUL-6", "bid", 6, 10, 100)
+        # The daily keeps 5..90c; the monthlies quote 1..97c since 2026-11-27
+        # (Jack: "yes 15x and increase range from 3-97", RAIN_MONTHLY_PRICE_*)
+        self.assertEqual((imm.series_price_min("KXRAIN"),
+                          imm.series_price_max("KXRAIN")), (5, 90))
+        for s in ("KXRAINHOUM", "KXRAINSTPM"):
+            self.assertEqual((imm.series_price_min(s), imm.series_price_max(s)),
+                             (1, 97), s)
+        # band trims the ladder exactly like temp, at each family's floor
+        bids = imm.build_side_ladder("KXRAIN-26JUL21-T0", "bid", 6, 10, 100)
         self.assertEqual([q.price_cents for q in bids], [6, 5])
+        bids = imm.build_side_ladder("KXRAINHOUM-26JUL-6", "bid", 4, 10, 100)
+        self.assertEqual([q.price_cents for q in bids], [4, 3, 2])      # 1c floor
         # the ladder stays global (band override); the daily keeps the
         # ticker-date cutoff, and since 2026-10-01 the monthlies carry the
         # monthly rain gate's 22:00 ET day-before-the-last-day cutoff
@@ -14427,6 +14433,12 @@ class TestRainMonthlyGate(unittest.TestCase):
     def setUp(self):
         _clean_persist()
         imm._rain_monthly_state.update(mtime=0.0, markets={}, events={})
+        # the mechanism tests below were written at the 10c tolerance;
+        # test_the_20c_tolerance checks the live default (Jack 2026-11-27)
+        self._live_tol = imm.RAIN_MONTHLY_TOL_CENTS
+        _tol = mock.patch.object(imm, "RAIN_MONTHLY_TOL_CENTS", 10)
+        _tol.start()
+        self.addCleanup(_tol.stop)
         self._saved_hour_mults = imm.SERIES_HOUR_MULTS
         imm.SERIES_HOUR_MULTS = []
         try:
@@ -14489,14 +14501,17 @@ class TestRainMonthlyGate(unittest.TestCase):
         # live. make sure ALL the rain month cities would be picked up" -- a
         # monthly rain strike pads under a best bid below 10c / a best ask
         # above 90c and may join a 1c / 99c touch; every other series keeps
-        # the touch band and the 2-tick distance; the 5-90 mid band stays
+        # the touch band and the 2-tick distance; the mid band is the
+        # monthlies' 1-97 since 2026-11-27 (RAIN_MONTHLY_PRICE_MIN / _MAX)
         self.assertTrue(imm.rain_monthly_series("KXRAINDENM"))
         self.assertTrue(imm.pad_band_ok("KXRAINDENM", 1, 10))      # Denver DEC-2..7
         self.assertTrue(imm.pad_band_ok("KXRAINDENM", 8, 28))      # Denver DEC-1
         self.assertTrue(imm.pad_band_ok("KXRAINLVM", 1, 11))       # a city by name
         self.assertFalse(imm.pad_band_ok("KXGOOD", 1, 10))
         self.assertFalse(imm.pad_band_ok("KXGOOD", 8, 28))
-        self.assertFalse(imm.pad_band_ok("KXRAINDENM", 90, 99))    # mid 94.5: band stays
+        self.assertTrue(imm.pad_band_ok("KXRAINDENM", 90, 99))     # mid 94.5: inside 1-97
+        self.assertFalse(imm.pad_band_ok("KXRAINDENM", 97, 99))    # mid 98: past 97
+        self.assertFalse(imm.pad_band_ok("KXGOOD", 90, 99))
         self.assertFalse(imm.pad_band_ok("KXRAINDENM", None, 10))  # one-sided stays out
         self.assertEqual(imm.pad_min_behind("KXRAINDENM"), 0)
         self.assertEqual(imm.pad_min_behind("KXGOOD"), imm.PAD_MIN_TICKS_BEHIND)
@@ -14540,7 +14555,9 @@ class TestRainMonthlyGate(unittest.TestCase):
     def test_a_9c_bid_strike_pads_both_sides(self):
         # KXRAINDENM-26DEC-1 on 11/26: 140 YES bids (90 at 8c), 838 NO bids
         # (YES ask 28c), fair 6.5c -- both sides under the target, the bid
-        # touch under 10c: a 1c bid pad and a 99c ask pad
+        # touch under 10c: a 1c bid pad. At x15 (2026-11-27) the ask's own
+        # rungs lift the 838 NO contracts past 1,000, so no 99c pad is needed;
+        # at the old x2 the ask side pads at 99c
         yes = [["0.01", "50"], ["0.08", "90"]]
         no = [["0.01", "51"], ["0.03", "500"], ["0.12", "125"], ["0.13", "52"],
               ["0.71", "50"], ["0.72", "60"]]
@@ -14549,15 +14566,154 @@ class TestRainMonthlyGate(unittest.TestCase):
         bot.run_cycle()
         q = self._quotes(bot)
         self.assertIn(("bid", imm.PAD_BID_CENTS), q)
-        self.assertIn(("ask", imm.PAD_ASK_CENTS), q)
+        self.assertNotIn(("ask", imm.PAD_ASK_CENTS), q)
         bid_n, ask_n = self._side_totals(bot, yes, no)
         self.assertGreaterEqual(bid_n, 1000.0, q)
         self.assertGreaterEqual(ask_n, 1000.0, q)
+        _clean_persist()
+        x2 = imm.replace(imm.SERIES_OVERRIDES["KXRAINCHIM"], size_mult=2.0)
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {"KXRAINCHIM": x2}):
+            bot2 = self._bot(yes_lv=yes, no_lv=no, listing=("0.0800", "0.2800"))
+            bot2.run_cycle()
+            q2 = self._quotes(bot2)
+            self.assertIn(("bid", imm.PAD_BID_CENTS), q2)
+            self.assertIn(("ask", imm.PAD_ASK_CENTS), q2)
+            bid_n, ask_n = self._side_totals(bot2, yes, no)
+        self.assertGreaterEqual(bid_n, 1000.0, q2)
+        self.assertGreaterEqual(ask_n, 1000.0, q2)
+
+    def test_x15_and_the_3_97_band(self):
+        # Jack 2026-11-27: "yes 15x and increase range from 3-97" -- the
+        # December walls (1.7k-266k at the touch) left 40 a side under the
+        # $1 floor on 155 of 238 strikes, and 66 sat outside the 5-90 mid
+        self.assertEqual(imm.RAIN_MONTHLY_SIZE_MULT, 15.0)
+        self.assertEqual((imm.RAIN_MONTHLY_PRICE_MIN, imm.RAIN_MONTHLY_PRICE_MAX), (1, 97))
+        for k in ("RAIN_MONTHLY_SIZE_MULT", "RAIN_MONTHLY_PRICE_MIN",
+                  "RAIN_MONTHLY_PRICE_MAX"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        for s in ("KXRAINAUSM", "KXRAINCHIM", "KXRAINDENM"):
+            self.assertEqual((imm.series_price_min(s), imm.series_price_max(s)), (1, 97), s)
+            self.assertEqual(imm.member_price_band(s, True), (1, 97), s)
+            self.assertEqual(imm.member_price_band(s, False), (1, 97), s)
+        # the other rain families keep 5-90
+        for s in ("KXRAIN", "KXRAINWKND", imm.RAIN_PERIOD_ARCHETYPE):
+            self.assertEqual((imm.series_price_min(s), imm.series_price_max(s)), (5, 90), s)
+        # x15 rides the family wire: rungs, the per-market cap and the event
+        # cap scale together (no hand-tuned rain ladder in this run)
+        if imm.SERIES_OVERRIDES["KXRAINCHIM"].levels is None:
+            self.assertAlmostEqual(imm.applied_mention_mult("KXRAINCHIM"), 15.0)
+            base = sum(n for _t, n in imm.series_levels("KXRAINCHIM"))
+            self.assertEqual(sum(n for _t, n in imm.base_scaled_levels("KXRAINCHIM")),
+                             int(base * 15 + 0.5))
+            self.assertAlmostEqual(imm.series_max_position("KXRAINCHIM"),
+                                   imm.default_max_position() * 15.0)
+
+    def test_an_auto_city_clones_x15_and_3_97(self):
+        # KXRAINOKCM / KXRAINDTWM are beyond the named list: they inherit the
+        # archetype's override, band and size included
+        for s in ("KXRAINOKCM", "KXRAINDTWM"):
+            had = s in imm.SERIES_OVERRIDES
+            try:
+                self.assertTrue(imm.rain_monthly_auto(s), s)
+                imm.ensure_family_override(s)
+                ov = imm.SERIES_OVERRIDES[s]
+                self.assertEqual((ov.price_min_cents, ov.price_max_cents), (1, 97), s)
+                self.assertEqual(ov.size_mult, 15.0, s)
+                self.assertEqual((imm.series_price_min(s), imm.series_price_max(s)), (1, 97), s)
+            finally:
+                if not had:
+                    imm.SERIES_OVERRIDES.pop(s, None)
+
+    def _95c_book(self):
+        yes = [["0.93", "800"], ["0.94", "700"]]
+        no = [["0.03", "800"], ["0.04", "700"]]                   # YES ask 96c
+        return yes, no
+
+    def test_a_95c_strike_quotes_inside_3_97(self):
+        # mid 95, fair 95: the 5-90 screen dropped it as extreme_mid; the
+        # monthlies' 1-97 quotes both sides at the touch
+        yes, no = self._95c_book()
+        bot = self._bot(yes_lv=yes, no_lv=no, listing=("0.9400", "0.9600"))
+        self._write(p=0.95)
+        bot.run_cycle()
+        q = self._quotes(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertTrue(any(s == "bid" and 90 <= p <= 94 for s, p in q), q)
+        self.assertTrue(any(s == "ask" and 96 <= p <= 97 for s, p in q), q)
+
+    def test_the_old_band_screens_the_95c_strike_out(self):
+        yes, no = self._95c_book()
+        old = imm.replace(imm.SERIES_OVERRIDES["KXRAINCHIM"],
+                          price_min_cents=5, price_max_cents=90)
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {"KXRAINCHIM": old}):
+            bot = self._bot(yes_lv=yes, no_lv=no, listing=("0.9400", "0.9600"))
+            self._write(p=0.95)
+            bot.run_cycle()
+            self.assertNotIn(self.T, bot.state.selected)
+            self.assertEqual(self._quotes(bot), [])
+
+    def test_a_98c_strike_stays_out(self):
+        # a 97x98 book, mid 97.5, is past 97: still extreme_mid
+        yes = [["0.96", "800"], ["0.97", "700"]]
+        no = [["0.01", "800"], ["0.02", "700"]]                   # YES ask 98c
+        bot = self._bot(yes_lv=yes, no_lv=no, listing=("0.9700", "0.9800"))
+        self._write(p=0.98)
+        bot.run_cycle()
+        self.assertNotIn(self.T, bot.state.selected)
+        self.assertEqual(self._quotes(bot), [])
+
+    def test_a_2c_tail_quotes_inside_1_97(self):
+        # Jack 2026-11-27: "adjust range to 1-97c" -- a 1x4 tail (mid 2.5,
+        # fair 2c: OKC / DTW 26DEC-6 and -7 sit 1x5-1x8 behind 100k+ YES at
+        # 1c) quotes its ask; under the 3-97 band it read extreme_mid
+        yes = [["0.01", "100000"]]
+        no = [["0.95", "800"], ["0.96", "700"]]                   # YES ask 4c
+        bot = self._bot(yes_lv=yes, no_lv=no, listing=("0.0100", "0.0400"))
+        self._write(p=0.02)
+        bot.run_cycle()
+        q = self._quotes(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertTrue(any(s == "ask" and 4 <= p <= 5 for s, p in q), q)
+        old = imm.replace(imm.SERIES_OVERRIDES["KXRAINCHIM"], price_min_cents=3)
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {"KXRAINCHIM": old}):
+            _clean_persist()
+            bot2 = self._bot(yes_lv=yes, no_lv=no, listing=("0.0100", "0.0400"))
+            bot2.run_cycle()
+            self.assertNotIn(self.T, bot2.state.selected)
+            self.assertEqual(self._quotes(bot2), [])
 
     def _quotes(self, bot):
         return sorted((o["book_side"], o["yes_price"])
                       for o in bot.state.sim_orders.values()
                       if o["ticker"] == self.T)
+
+    def test_the_20c_tolerance(self):
+        # Jack 2026-11-27: "widen the fair tolerance to 20c for rain monthly".
+        # Atlanta's 11/27 books: 4 inches bid 68 on a 50c fair (18c over)
+        # quotes both sides now; 3 inches bid 84 on 63c (21c over) still
+        # sells only; an offer more than 20c under the fair parks both
+        self.assertEqual(self._live_tol, 20)
+        self.assertEqual(imm.RAIN_PERIOD_TOL_CENTS, 10)          # period markets keep 10c
+        g = imm.rain_monthly_gate
+        with mock.patch.object(imm, "RAIN_MONTHLY_TOL_CENTS", self._live_tol):
+            self._write(p=0.50)
+            self.assertEqual(g(self.T, time.time(), 68, 69), ("", {}, None))
+            self.assertIsNone(imm.rain_monthly_side_out(
+                "KXRAINCHIM", self.T, time.time(), 68, 69))
+            self._write(p=0.48)                                   # exactly 20c over
+            self.assertEqual(g(self.T, time.time(), 68, 69), ("", {}, None))
+            self._write(p=0.63)                                   # 21c over
+            why, inp, caps = g(self.T, time.time(), 84, 85)
+            self.assertEqual((why, inp["side_out"], inp["tol"], caps),
+                             ("", "bid", 20, (83, 43)))
+            self.assertEqual(imm.rain_monthly_side_out(
+                "KXRAINCHIM", self.T, time.time(), 84, 85), "bid")
+            self._write(p=0.70)                                   # ask 19c under
+            self.assertEqual(g(self.T, time.time(), 49, 51), ("", {}, None))
+            self._write(p=0.75)                                   # ask 24c under
+            why, inp, caps = g(self.T, time.time(), 49, 51)
+            self.assertTrue(why)
+            self.assertEqual((inp["reason"], inp["ask_bad"], caps), ("band", True, None))
 
     def test_a_band_breach_quotes_the_other_side_alone(self):
         # Jack 2026-10-29: "Yes sell only, as long as it is above payout
@@ -14698,7 +14854,8 @@ class TestRainMonthlyGate(unittest.TestCase):
             self.assertTrue(imm.rain_monthly_series(s), s)
             ov = imm.SERIES_OVERRIDES[s]
             self.assertEqual(ov.cutoff_from_close_min, 1560, s)
-            self.assertEqual((ov.price_min_cents, ov.price_max_cents), (5, 90), s)
+            self.assertEqual((ov.price_min_cents, ov.price_max_cents), (1, 97), s)
+            self.assertEqual(ov.size_mult, 15.0, s)
             self.assertEqual(imm.event_top_n_for(s), 0, s)
         # the daily KXRAIN is not a monthly (its own NWS gate)
         self.assertFalse(imm.rain_monthly_series("KXRAIN"))
@@ -16357,6 +16514,146 @@ class TestRtFloorBoost(unittest.TestCase):
         self.assertEqual(bot._rt_floor_boost, {self.T: 2.5})
         self.assertNotIn(self.T, bot.state.hopeless_since)
         self.assertEqual(self._sizes(bot), sorted(int(c * 2.5 + 0.5) for c in plain))
+
+
+class TestRainMonthlyFloorBoost(unittest.TestCase):
+    """Jack 2026-11-27: "go up to 20x if necessary to get past $1 threshold",
+    then "go up to 30x if necessary to be above payout floor".
+    MONTHLY RAIN FLOOR BOOST: a monthly rain strike short of the bar at the
+    family's x15 rests the smallest of x16 ... x30 that clears it -- the RT
+    FLOOR BOOST's machinery on steps of one family multiple. Fixture
+    KXRAINCHIM-68DEC-3 (49x51, fair 50c, 30 days out); its plain projection
+    is read off a first run and the bar is set against it."""
+
+    T = "KXRAINCHIM-68DEC-3"
+    EV = "KXRAINCHIM-68DEC"
+    _bump = 1
+
+    def setUp(self):
+        _clean_persist()
+        imm._rain_monthly_state.update(mtime=0.0, markets={}, events={})
+        try:
+            os.remove(imm.RAIN_MONTHLY_FILE)
+        except FileNotFoundError:
+            pass
+        self._saved_hour_mults = imm.SERIES_HOUR_MULTS
+        imm.SERIES_HOUR_MULTS = []
+        for p in (mock.patch.object(imm, "series_in_blackout", return_value=False),
+                  mock.patch.object(imm, "ADMIT_SUSTAIN_SECS", 0),
+                  mock.patch.object(imm, "LEVELS", [(0, 20)])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        imm.SERIES_HOUR_MULTS = self._saved_hour_mults
+
+    def _write(self):
+        now = datetime.now(timezone.utc).isoformat()
+        with open(imm.RAIN_MONTHLY_FILE, "w", encoding="utf-8") as f:
+            json.dump({"markets": {self.T: {"event": self.EV, "p": 0.5, "boundary": False,
+                                            "fetched_at": now}},
+                       "event_state": {self.EV: {"wet": False, "last_wet_at": None,
+                                                 "stale_cli": False, "mtd": 2.2,
+                                                 "obs_time": now}}}, f)
+        os.utime(imm.RAIN_MONTHLY_FILE, (time.time(), time.time() + self._bump))
+        TestRainMonthlyFloorBoost._bump += 1
+        imm.load_rain_monthly()
+
+    def _bot(self):
+        _clean_persist()
+        self._write()
+        client = FakeClient()
+        close = (datetime.now(timezone.utc) + timedelta(days=30)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+        client.programs.append(
+            {"market_ticker": self.T, "incentive_type": "liquidity",
+             "period_reward": 7000000, "target_size_fp": "1000.00",
+             "discount_factor_bps": 5000, "paid_out": False,
+             "start_date": client.programs[0]["start_date"],
+             "end_date": client.programs[0]["end_date"]})
+        client.markets[self.T] = {
+            "ticker": self.T, "event_ticker": self.EV, "status": "active",
+            "close_time": close, "yes_bid_dollars": "0.4900",
+            "yes_ask_dollars": "0.5100", "volume_fp": "500.00"}
+        lv = [["0.45", "400"], ["0.46", "400"], ["0.47", "400"],
+              ["0.48", "400"], ["0.49", "300"]]
+        client.books[self.T] = {"orderbook_fp": {"yes_dollars": lv, "no_dollars": lv}}
+        return IncentiveMarketMaker(client=client, live=False)
+
+    def _sizes(self, bot):
+        return sorted(int(o["remaining_count"]) for o in bot.state.sim_orders.values()
+                      if o["ticker"] == self.T and 1 < o["yes_price"] < 99)
+
+    def _plain(self):
+        bot = self._bot()
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 0.0):
+            bot.run_cycle()
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(bot._rt_floor_boost, {})
+        return bot._est_peak[self.T][0], self._sizes(bot)
+
+    def test_the_steps(self):
+        self.assertEqual(imm.RAIN_MONTHLY_FLOOR_BOOST_MAX, 30.0)
+        self.assertIn("RAIN_MONTHLY_FLOOR_BOOST_MAX", imm._CONFIG_CODE_KNOBS)
+        steps = imm.rain_monthly_boost_steps()
+        self.assertEqual([round(m * 15, 6) for m in steps], list(range(16, 31)))
+        self.assertEqual(imm.floor_boost_steps("KXRAINCHIM"), steps)
+        self.assertEqual(imm.floor_boost_steps("KXRAINOKCM"), steps)     # an auto city
+        self.assertEqual(imm.floor_boost_steps("KXRT"), [1.5, 2.0, 2.5])
+        for s in ("KXGOOD", "KXRAIN", "KXRAINWKND", imm.RAIN_PERIOD_ARCHETYPE):
+            self.assertEqual(imm.floor_boost_steps(s), [], s)
+        f = imm.rt_floor_boost_mult
+        self.assertAlmostEqual(f(0.0, 0.9, 1.0, steps=steps), 17 / 15)    # 0.96, 1.02
+        self.assertAlmostEqual(f(0.0, 0.9, 1.0, aim=1.2, steps=steps), 20 / 15)
+        self.assertAlmostEqual(f(0.3, 0.6, 1.0, steps=steps), 18 / 15)    # banked counts
+        self.assertAlmostEqual(f(0.0, 0.7, 1.0, steps=steps), 22 / 15)    # 1.03 at x22
+        self.assertIsNone(f(0.0, 0.45, 1.0, steps=steps))                 # 0.90 at x30
+        self.assertEqual(f(0.0, 0.9, 1.3), 1.5)                           # RT unchanged
+        with mock.patch.object(imm, "RAIN_MONTHLY_FLOOR_BOOST_MAX", 15.0):
+            self.assertEqual(imm.rain_monthly_boost_steps(), [])
+            self.assertEqual(imm.floor_boost_steps("KXRAINCHIM"), [])
+
+    def test_a_strike_under_the_bar_rests_the_step_that_clears_it(self):
+        P, plain = self._plain()
+        self.assertEqual(plain, [300, 300])                  # x15 of 20, each side
+        # the bar at 1.25x its x15 projection: x18 falls short, x19 clears
+        bot = self._bot()
+        lines = []
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 1.25 * P), \
+                mock.patch.object(imm, "log", lines.append):
+            bot.run_cycle()
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(list(bot._rt_floor_boost), [self.T])
+        self.assertAlmostEqual(bot._rt_floor_boost[self.T], 19 / 15)
+        self.assertEqual(self._sizes(bot), [380, 380])
+        self.assertTrue(any(f"rain-monthly floor boost: {self.T} projects" in x
+                            and "quoting at x19" in x for x in lines), lines)
+
+    def test_out_of_reach_or_off_it_stays_out(self):
+        P, _plain = self._plain()
+        bot = self._bot()
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 2.1 * P):
+            bot.run_cycle()                                  # x30 is 2x: short
+        self.assertNotIn(self.T, bot.state.selected)
+        self.assertEqual(bot._rt_floor_boost, {})
+        bot = self._bot()
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 1.25 * P), \
+                mock.patch.object(imm, "RAIN_MONTHLY_FLOOR_BOOST_MAX", 15.0):
+            bot.run_cycle()
+        self.assertNotIn(self.T, bot.state.selected)
+        self.assertEqual(bot._rt_floor_boost, {})
+
+    def test_it_ends_at_the_secure_line(self):
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot._rt_floor_boost = {self.T: 20 / 15}
+        bot.state.selected = {self.T: None}
+        bot.state.accrued_est[self.T] = 1.12
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            bot._prune_near_cliff_boost()
+        self.assertEqual(bot._rt_floor_boost, {})
+        self.assertTrue(any(f"rain-monthly floor boost: {self.T} banked $1.12" in x
+                            for x in lines), lines)
 
 
 class TestRtLockedSize(unittest.TestCase):
@@ -18815,8 +19112,14 @@ class TestDailyRainSizeMult(unittest.TestCase):
                              [(t, max(1, int(z * 1.0 + 0.5))) for t, z in base])
 
     def test_every_other_rain_shape_is_x2(self):
-        for s in ("KXRAINNYCM", "KXRAINAUSM",
-                  imm.RAINSTORM_ARCHETYPE, "KXRAINNAPAM"):
+        # the monthlies are x15 since 2026-11-27 (Jack: "yes 15x and
+        # increase range from 3-97"): rungs and caps scale with it
+        for s in ("KXRAINNYCM", "KXRAINAUSM"):
+            self.assertEqual(imm.SERIES_OVERRIDES[s].size_mult, 15.0, s)
+            self.assertEqual(imm.applied_mention_mult(s), 15.0, s)
+            self.assertEqual(imm.series_max_position(s),
+                             15.0 * imm.MAX_POSITION_CONTRACTS, s)
+        for s in (imm.RAINSTORM_ARCHETYPE, "KXRAINNAPAM"):
             self.assertIn(s, imm.SERIES_OVERRIDES, s)
             self.assertEqual(imm.SERIES_OVERRIDES[s].size_mult, 2.0, s)
             self.assertEqual(imm.applied_mention_mult(s), 2.0, s)

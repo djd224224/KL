@@ -135,6 +135,39 @@ class TestFair(unittest.TestCase):
         self.assertEqual(f["boundary"], ["KXRAINCHIM-26OCT-1"])   # 0.97 vs 1.0
         self.assertEqual((f["mtd"], f["stale_cli"], f["horizon_days"]), (0.97, False, 3))
 
+    def test_a_month_not_started_has_no_to_date_reads(self):
+        # Jack 2026-11-27: "fix the 4 cities with no fair" -- IEM's December
+        # daily read 502'd for CLL / CMH / DFW / DEN at 12:37Z 11/27. Before
+        # the month's 1st (the station's date) the to-date is 0 with no reads
+        info = {"series": "KXRAINCHIM", "code": "ORD",
+                "strikes": {"KXRAINCHIM-26DEC-1": 1.0, "KXRAINCHIM-26DEC-3": 3.0}}
+        totals = sorted([0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0])
+        sim = lambda key, y, m, now, n_samples=None, rng=None: {
+            "totals": totals, "horizon_days": 4, "n_segments": 46}
+        thanks = datetime(2026, 11, 27, 12, 37, tzinfo=timezone.utc)
+        boom = mock.Mock(side_effect=RuntimeError("502 Server Error: Bad Gateway"))
+        with mock.patch.object(rm, "effective_mtd", boom),                 mock.patch.object(rm, "simulate_remaining", side_effect=sim):
+            f = rmf.event_fair("KXRAINCHIM-26DEC", info, thanks, n_samples=500)
+            boom.assert_not_called()
+            want = rm.price_rungs(0.0, totals, [1.0, 3.0])
+            self.assertEqual(f["p"], {"KXRAINCHIM-26DEC-1": round(want[1.0], 4),
+                                      "KXRAINCHIM-26DEC-3": round(want[3.0], 4)})
+            self.assertEqual((f["mtd"], f["stale_cli"], f["boundary"]), (0.0, False, []))
+            # 23:30 CST Nov 30 is still November in Chicago: no reads
+            rmf.event_fair("KXRAINCHIM-26DEC", info,
+                           datetime(2026, 12, 1, 5, 30, tzinfo=timezone.utc))
+            boom.assert_not_called()
+            # 00:30 CST Dec 1: the month's to-date is read (and here fails)
+            with self.assertRaises(RuntimeError):
+                rmf.event_fair("KXRAINCHIM-26DEC", info,
+                               datetime(2026, 12, 1, 6, 30, tzinfo=timezone.utc))
+            self.assertEqual(boom.call_count, 1)
+            # the kill switch reads before the month too
+            with mock.patch.object(rmf, "MONTHLY_BEFORE_NO_READ", False):
+                with self.assertRaises(RuntimeError):
+                    rmf.event_fair("KXRAINCHIM-26DEC", info, thanks)
+            self.assertEqual(boom.call_count, 2)
+
     def test_unknown_station_or_month_is_no_fair(self):
         info = {"series": "KXRAINCHIM", "code": "XYZ", "strikes": {"KXRAINCHIM-26OCT-3": 3.0}}
         self.assertIsNone(rmf.event_fair("KXRAINCHIM-26OCT", info, NOW))
@@ -233,6 +266,40 @@ class TestWriter(unittest.TestCase):
         self.assertEqual(n, (0, 2))
         self.assertEqual(self._read()["markets"], {})
 
+    def test_a_failed_read_keeps_the_last_fair_for_30_minutes(self):
+        # the 11/27 12:37Z 502s: an event whose fair fails keeps the last
+        # file's markets, fetched_at unchanged, inside CARRY_MAX_MIN (the
+        # IMM's 30-minute staleness line); past it they are dropped
+        obs = lambda s, n: {"wet": False, "obs_time": None, "phour": 0, "wx": ""}
+
+        def boom(ev, info, now):
+            raise RuntimeError("502 Server Error: Bad Gateway")
+        rmf.write_fair_file(self.path, now=NOW, events=self.events, fair_fn=self.fair,
+                            obs_fn=obs)
+        later = NOW + timedelta(minutes=16)
+        self.assertEqual(rmf.write_fair_file(self.path, now=later, events=self.events,
+                                             fair_fn=boom, obs_fn=obs), (0, 2))
+        d = self._read()
+        self.assertEqual(sorted(d["markets"]), ["KXRAINCHIM-26OCT-3", "KXRAINCHIM-26OCT-4"])
+        m = d["markets"]["KXRAINCHIM-26OCT-3"]
+        self.assertEqual((m["p"], m["boundary"], m["fetched_at"]), (0.5, True, NOW.isoformat()))
+        st = d["event_state"]["KXRAINCHIM-26OCT"]
+        self.assertEqual((st["error"], st["carried"], st["mtd"], st["stale_cli"]),
+                         ("no fair", 2, 2.97, False))
+        self.assertEqual(d["missing"], ["KXRAINAUSM-26OCT", "KXRAINCHIM-26OCT"])
+        self.assertNotIn("carried", d["event_state"]["KXRAINAUSM-26OCT"])   # no station
+        # 31 minutes after the fetch: past the line, dropped
+        rmf.write_fair_file(self.path, now=NOW + timedelta(minutes=31), events=self.events,
+                            fair_fn=boom, obs_fn=obs)
+        self.assertEqual(self._read()["markets"], {})
+        # the kill switch drops them at once
+        rmf.write_fair_file(self.path, now=NOW, events=self.events, fair_fn=self.fair,
+                            obs_fn=obs)
+        with mock.patch.object(rmf, "CARRY_MAX_MIN", 0):
+            rmf.write_fair_file(self.path, now=later, events=self.events, fair_fn=boom,
+                                obs_fn=obs)
+        self.assertEqual(self._read()["markets"], {})
+
     def test_events_cached_for_an_hour(self):
         calls = []
 
@@ -259,6 +326,44 @@ class TestWriter(unittest.TestCase):
             rmf.write_fair_file(self.path, now=NOW + timedelta(minutes=63),
                                 get_json=reader, period_series=["KXRAINNAPAM"], **kw)
             self.assertEqual(len(calls), 4)
+
+    def test_a_restart_never_drops_a_series(self):
+        # 11/27 13:58Z: the restarted bot's first pass passed no extra cities
+        # (its programs feed had not refreshed yet) past the events hour, and
+        # the 14 auto-enrolled cities fell out of the file for ten minutes.
+        # Every series the last file carried is read along with this write's
+        calls = []
+
+        def reader(path, params):
+            calls.append(params["series_ticker"])
+            s = params["series_ticker"]
+            return {"markets": [market("KXRAINCHIM-26OCT", 3)] if s == "KXRAINCHIM"
+                    else [market("KXRAINPHXM-26OCT", 1, code="PHX")] if s == "KXRAINPHXM"
+                    else []}
+        kw = dict(fair_fn=self.fair, obs_fn=lambda s, n: {"wet": False, "obs_time": None,
+                                                          "phour": 0, "wx": ""})
+        with mock.patch.object(rmf, "SERIES", ("KXRAINCHIM",)), \
+                mock.patch.object(rmf, "PERIOD_SERIES", ()):
+            rmf.write_fair_file(self.path, now=NOW, get_json=reader,
+                                monthly_series=["KXRAINPHXM"], **kw)
+            self.assertEqual(calls, ["KXRAINCHIM", "KXRAINPHXM"])
+            # the restart, past the hour, with no extras passed
+            later = NOW + timedelta(minutes=61)
+            rmf.write_fair_file(self.path, now=later, get_json=reader, **kw)
+            self.assertEqual(calls[2:], ["KXRAINCHIM", "KXRAINPHXM"])
+            d = self._read()
+            self.assertIn("KXRAINPHXM-26OCT", d["events"])
+            self.assertEqual(d["events_series"], ["KXRAINCHIM", "KXRAINPHXM"])
+            # inside the hour the cache serves both, as before
+            rmf.write_fair_file(self.path, now=later + timedelta(minutes=5),
+                                get_json=reader, **kw)
+            self.assertEqual(len(calls), 4)
+            # the kill switch reads only what is passed
+            with mock.patch.object(rmf, "SERIES_CARRY", False):
+                rmf.write_fair_file(self.path, now=later + timedelta(minutes=70),
+                                    get_json=reader, **kw)
+            self.assertEqual(calls[4:], ["KXRAINCHIM"])
+            self.assertNotIn("KXRAINPHXM-26OCT", self._read()["events"])
 
     def test_a_file_from_before_the_period_families_is_reread(self):
         # no events_series: the cache predates the period families, so the

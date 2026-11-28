@@ -1582,8 +1582,9 @@ def series_pad_to_target(series: str) -> bool:
 # 17:30Z books. A monthly rain strike now pads at any touch: its 1c bid / 99c
 # ask pad rests under a best bid below 10c or a best ask above 90c, and may
 # join a 1c / 99c touch, so a side under the target reaches it (207 of 238 on
-# those books). The 5-90 mid band stays: the other 31 are near-certain strikes
-# (mid over 90) the bot does not quote at all. A filled pad costs at most ~$10
+# those books). The 5-90 mid band stayed then (the other 31 were near-certain
+# strikes, mid over 90); since 2026-11-27 the monthlies' band is 1-97
+# (RAIN_MONTHLY_PRICE_MIN / _MAX), the pads' with it. A filled pad costs at most ~$10
 # a side. Everything else about a pad stays: it rests only while one of the
 # market's rungs earns (EARN ONLY), only where the quote loop pads (a quoted
 # side, or the other side of a selected market), at pad_quantity's size.
@@ -15768,6 +15769,9 @@ _CONFIG_CODE_KNOBS = (
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
     "RAIN_MONTHLY_ONE_SIDE", "RAIN_MONTHLY_BUY_ONLY",
     "RAIN_MONTHLY_PAD_ANY_TOUCH",                # 1k a side (2026-11-26)
+    "RAIN_MONTHLY_SIZE_MULT", "RAIN_MONTHLY_PRICE_MIN",
+    "RAIN_MONTHLY_PRICE_MAX",                    # x15, 1-97c (2026-11-27)
+    "RAIN_MONTHLY_FLOOR_BOOST_MAX",              # up to x30 to clear $1 (2026-11-27)
     # period rain totals (2026-10-04) on the same file and gate
     "RAIN_PERIOD_ENABLE", "RAIN_PERIOD_TOL_CENTS", "RAIN_PERIOD_CAP",
     "RAIN_PERIOD_CUTOFF_FROM_CLOSE_MIN", "RAIN_PERIOD_SIZE_MULT",
@@ -18559,7 +18563,13 @@ def share_gate_reason(ticker: str, now_ts: float,
 RAIN_MONTHLY_ENABLE = _RAIN_MONTHLY_LIVE
 RAIN_MONTHLY_SERIES = frozenset(s.strip() for s in os.environ.get(
     "IMM_RAIN_MONTHLY_SERIES", _DEFAULT_RAIN_MONTHLY_SERIES).split(",") if s.strip())
-RAIN_MONTHLY_TOL_CENTS = _env_int("IMM_RAIN_MONTHLY_TOL_CENTS", 10)
+# 20c since 2026-11-27 (Jack: "widen the fair tolerance to 20c for rain
+# monthly"), 10c before. On the 11/27 17:40Z December books 35 of 245
+# strikes sold only at 10c (book bids 10-25c over fair; Atlanta's 4-7 inch
+# strikes bid 13-18c over a fair that tracks its 46 Decembers), 5 at 20c.
+# Both sides widen: an offer under fair - 20 parks both. The period
+# markets keep RAIN_PERIOD_TOL_CENTS. Back out: IMM_RAIN_MONTHLY_TOL_CENTS=10.
+RAIN_MONTHLY_TOL_CENTS = _env_int("IMM_RAIN_MONTHLY_TOL_CENTS", 20)
 RAIN_MONTHLY_TTL_MIN = _env_int("IMM_RAIN_MONTHLY_TTL_MIN", 30)
 RAIN_MONTHLY_REFRESH_SECS = _env_int("IMM_RAIN_MONTHLY_REFRESH_SECS", 600)
 RAIN_MONTHLY_DRY_MIN = _env_float("IMM_RAIN_MONTHLY_DRY_MIN", 60)
@@ -18571,13 +18581,44 @@ RAIN_MONTHLY_FILE = os.environ.get(
 # market -> entry; event -> state (both from the last reload)
 _rain_monthly_state: dict = {"mtime": 0.0, "markets": {}, "events": {}}
 
-# x2 (Jack 2026-10-07, "Bring all rain to x2"; see RAIN_DAILY_SIZE_MULT)
-RAIN_MONTHLY_SIZE_MULT = _env_float("IMM_RAIN_MONTHLY_SIZE_MULT", 2.0)
+# x2 (Jack 2026-10-07, "Bring all rain to x2"; see RAIN_DAILY_SIZE_MULT).
+# MONTHLY RAIN x15, 3-97c (Jack 2026-11-27: "yes 15x and increase range from
+# 3-97", to "Raise monthly rain from x2 to x15 (300 a side)?"). The December
+# programs started 11/27 06:01Z ($55 a strike, target 1,000 a side) and the
+# pads lifted the books: 123 of 238 strikes were selected at 06:02Z, 51 more
+# admit_pending. Other makers then rested 1.7k-266k contracts at the touch
+# (100k+ at 1c on the tails) within 40 minutes, and at x2 -- 40 contracts a
+# side -- the strikes projected $0.1-0.7 for the period: by 12:15Z 16 were
+# selected, 155 sat at payout_floor and 66 at extreme_mid (mid outside 5-90).
+# Modelled on the 12:15Z books, at the reference inside the fair +- 10c gate,
+# for the 172 strikes inside 5-90: 13 clear the $1 floor at 40 a side, 143 at
+# 300 a side (~$281/day, ~$42k collateral). x15 scales the rungs (20 -> 300),
+# the per-market cap (150 -> 2,250) and the event cap with them
+# (applied_mention_mult); the 19-01 ET rain halving still composes on top.
+# The band: these strikes quote 3-97c, screened on a 3-97 mid (series_price_
+# min / _max widen the selection screen, the placement band and the pad
+# band); the fair gate, the wet stand-aside and the boundary check are
+# unchanged. Every auto-enrolled city clones RAIN_MONTHLY_ARCHETYPE's
+# override, so it takes both. IMM_RAIN_MONTHLY_SIZE_MULT=2 and
+# IMM_RAIN_MONTHLY_PRICE_MIN=5 / _MAX=90 put the old ones back.
+# 1-97c (Jack 2026-11-27, same day: "adjust range to 1-97c"). At 12:50Z the 20
+# strikes still out read extreme_mid, most of them 1-2c x 4-9c tails; a 1c
+# floor lets their mid through and their 1c YES bid side quote (it joins
+# 100k+ walls, so the earning is the ask side). A 1c rung is pad-priced: it
+# cancels and re-places rather than amends. The 97c top stays.
+# MONTHLY RAIN FLOOR BOOST (Jack 2026-11-27: "go up to 20x if necessary to get
+# past $1 threshold"): see RAIN_MONTHLY_FLOOR_BOOST_MAX, beside the RT FLOOR
+# BOOST it rides.
+RAIN_MONTHLY_SIZE_MULT = _env_float("IMM_RAIN_MONTHLY_SIZE_MULT", 15.0)
+RAIN_MONTHLY_PRICE_MIN = _env_int("IMM_RAIN_MONTHLY_PRICE_MIN", 1)
+RAIN_MONTHLY_PRICE_MAX = _env_int("IMM_RAIN_MONTHLY_PRICE_MAX", 97)
 for _s in RAIN_MONTHLY_SERIES:
     SERIES_OVERRIDES[_s] = replace(
         SERIES_OVERRIDES.get(_s) or SeriesOverride(),
         cutoff_from_close_min=RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN,
-        size_mult=RAIN_MONTHLY_SIZE_MULT)
+        size_mult=RAIN_MONTHLY_SIZE_MULT,
+        price_min_cents=RAIN_MONTHLY_PRICE_MIN,
+        price_max_cents=RAIN_MONTHLY_PRICE_MAX)
 
 
 # NEW MONTHLY CITIES ENROLL THEMSELVES (Jack 2026-10-26: "Enroll and prevent
@@ -18587,7 +18628,7 @@ for _s in RAIN_MONTHLY_SERIES:
 # scan's KXRAIN exclusion). Any KXRAIN<CITY>M (RAIN_MONTHLY_SERIES_RE) is a
 # member like the named ones -- allowed (its month-shaped tickers; a period
 # or span ticker keeps its own family), the named members' guard set cloned
-# from RAIN_MONTHLY_ARCHETYPE (band, x2, out 22:00 ET the day before the
+# from RAIN_MONTHLY_ARCHETYPE (band 1-97, x15 since 2026-11-27, out 22:00 ET the day before the
 # month's last day), quoted only through this fail-closed gate -- and the
 # programs feed and the upcoming list hand it to the writer (refresh_universe's
 # _rain_monthly_extra), which auto-maps the station its rules name with the
@@ -19709,19 +19750,72 @@ def rt_floor_boost_series(series: str) -> bool:
     return RT_FLOOR_BOOST_MAX > 1.0 and rt_fair_series(series)
 
 
-def rt_floor_boost_mult(accrued: float, plain: float, bar: float,
-                        aim: float = 0.0) -> Optional[float]:
-    """The smallest step -- x1.5, x2 ... RT_FLOOR_BOOST_MAX -- at which the
-    period's `accrued` plus `plain` (the projection at the market's own
-    size) times the step reaches max(`aim`, `bar`) (SIZE AIM), else the
-    smallest that clears `bar`; None when even the largest does not."""
-    if RT_FLOOR_BOOST_MAX <= 1.0 or plain <= 0:
-        return None
+# MONTHLY RAIN FLOOR BOOST (Jack 2026-11-27: "go up to 20x if necessary to
+# get past $1 threshold"). A monthly rain strike short of the payout bar at
+# the family's x15 (RAIN_MONTHLY_SIZE_MULT) rests at the smallest of x16, x17
+# ... RAIN_MONTHLY_FLOOR_BOOST_MAX (x30) whose projection clears it -- the RT
+# FLOOR BOOST above on steps of one family multiple: the projection taken as
+# linear in size (300 -> 600 a side on the 100k+ walls is), the larger of it
+# and the near-cliff mode, sticky until the period banks the secure line or
+# the strike leaves the selection; caps unscaled (x15's 2,250 a market covers
+# 600 a side). A strike no step lifts stays out. At 12:50Z 11/27, 36 strikes
+# sat at payout_floor under x15. x20 -> x30 the same day (Jack: "go up to 30x
+# if necessary to be above payout floor"): at 13:45Z another maker tripled
+# the ask-side walls on KXRAINWPBM-26DEC-2/3/4/7 (8.3k -> 34.8k contracts at
+# DEC-2's reference) and x20 asks projected $0.21-0.51 there.
+# IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX <= the family multiple turns it off.
+RAIN_MONTHLY_FLOOR_BOOST_MAX = _env_float("IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX", 30.0)
+
+
+def rain_monthly_boost_steps() -> List[float]:
+    """The MONTHLY RAIN FLOOR BOOST's steps over the family's own size: x16/15,
+    x17/15 ... RAIN_MONTHLY_FLOOR_BOOST_MAX/15 (empty when off)."""
+    base = RAIN_MONTHLY_SIZE_MULT
+    if base <= 0 or RAIN_MONTHLY_FLOOR_BOOST_MAX <= base + 1e-9:
+        return []
+    steps, k = [], math.floor(base + 1e-9) + 1.0
+    while k < RAIN_MONTHLY_FLOOR_BOOST_MAX - 1e-9:
+        steps.append(k / base)
+        k += 1.0
+    steps.append(RAIN_MONTHLY_FLOOR_BOOST_MAX / base)
+    return steps
+
+
+def floor_boost_steps(series: str) -> List[float]:
+    """The floor-boost steps a series may take: KXRT's (x1.5 ...
+    RT_FLOOR_BOOST_MAX) or the monthly rain's (MONTHLY RAIN FLOOR BOOST);
+    empty for every other series."""
+    if rt_floor_boost_series(series):
+        return rt_boost_steps()
+    if rain_monthly_series(series):
+        return rain_monthly_boost_steps()
+    return []
+
+
+def rt_boost_steps() -> List[float]:
+    """x1.5, x2 ... RT_FLOOR_BOOST_MAX (empty when off)."""
+    if RT_FLOOR_BOOST_MAX <= 1.0:
+        return []
     steps, m = [], 1.5
     while m < RT_FLOOR_BOOST_MAX - 1e-9:
         steps.append(m)
         m += 0.5
     steps.append(RT_FLOOR_BOOST_MAX)
+    return steps
+
+
+def rt_floor_boost_mult(accrued: float, plain: float, bar: float,
+                        aim: float = 0.0,
+                        steps: Optional[List[float]] = None) -> Optional[float]:
+    """The smallest step -- x1.5, x2 ... RT_FLOOR_BOOST_MAX, or `steps` (a
+    series' floor_boost_steps) -- at which the period's `accrued` plus
+    `plain` (the projection at the market's own size) times the step reaches
+    max(`aim`, `bar`) (SIZE AIM), else the smallest that clears `bar`; None
+    when even the largest does not."""
+    if steps is None:
+        steps = rt_boost_steps()
+    if not steps or plain <= 0:
+        return None
     target = max(aim, bar)
     hit = next((m for m in steps if accrued + m * plain >= target), None)
     if hit is not None:
@@ -38300,7 +38394,8 @@ class IncentiveMarketMaker:
             if banked >= line or t not in self.state.selected:
                 del self._rt_floor_boost[t]
                 if banked >= line:
-                    log(f"{self.tag} rt floor boost: {t} banked ${banked:.2f}, past the "
+                    _which = "rain-monthly" if rain_monthly_series(series_of(t)) else "rt"
+                    log(f"{self.tag} {_which} floor boost: {t} banked ${banked:.2f}, past the "
                         f"${line:.2f} line; ladder back to its own size")
 
     def _paid_basis_delta(self, ticker: str, prev_acc: float,
@@ -39297,20 +39392,33 @@ class IncentiveMarketMaker:
             # its own size takes the smallest step up to RT_FLOOR_BOOST_MAX
             # whose projection clears it (the estimate ran at the current
             # size mode, so its plain-size projection is that over the mode)
-            if not reaches_min and rt_floor_boost_series(meta.series):
+            # ...and a monthly rain strike short of it at x15 the smallest of
+            # x16 ... x30 (MONTHLY RAIN FLOOR BOOST), the same machinery
+            _fb_steps = floor_boost_steps(meta.series) if not reaches_min else []
+            if not reaches_min and _fb_steps:
                 _cur = self._market_size_mult(meta.ticker)
                 _plain = max(est_total, proj_peak) / _cur if _cur > 0 else 0.0
                 # (SIZE AIM: the step that projects SIZE_AIM_DOLLARS if one does)
-                _m = rt_floor_boost_mult(accrued, _plain, floor_bar, aim=SIZE_AIM_DOLLARS)
+                _m = rt_floor_boost_mult(accrued, _plain, floor_bar, aim=SIZE_AIM_DOLLARS,
+                                         steps=_fb_steps)
                 if _m is not None and _m > self._rt_floor_boost.get(meta.ticker, 1.0):
                     self._rt_floor_boost[meta.ticker] = _m
                     reaches_min = True
                     projected_total = accrued + _m * _plain
-                    log(f"{self.tag} rt floor boost: {meta.ticker} projects "
-                        f"${accrued + _plain:.2f} at its own size, under the "
-                        f"${floor_bar:.2f} bar; x{_m:g} size projects "
-                        f"${projected_total:.2f} -- quoting at x{_m:g} until it banks "
-                        f"${max(NEAR_CLIFF_SECURE_DOLLARS, PAYOUT_FLOOR_DOLLARS):.2f}")
+                    _line = max(NEAR_CLIFF_SECURE_DOLLARS, PAYOUT_FLOOR_DOLLARS)
+                    if rain_monthly_series(meta.series):
+                        _x = _m * RAIN_MONTHLY_SIZE_MULT
+                        log(f"{self.tag} rain-monthly floor boost: {meta.ticker} "
+                            f"projects ${accrued + _plain:.2f} at the family "
+                            f"x{RAIN_MONTHLY_SIZE_MULT:g}, under the ${floor_bar:.2f} "
+                            f"bar; x{_x:.0f} projects ${projected_total:.2f} -- "
+                            f"quoting at x{_x:.0f} until it banks ${_line:.2f}")
+                    else:
+                        log(f"{self.tag} rt floor boost: {meta.ticker} projects "
+                            f"${accrued + _plain:.2f} at its own size, under the "
+                            f"${floor_bar:.2f} bar; x{_m:g} size projects "
+                            f"${projected_total:.2f} -- quoting at x{_m:g} until it banks "
+                            f"${_line:.2f}")
             meta.near_cliff_boost = meta.ticker in self._near_cliff_boost
             # DIP GUARD (Jack 2026-08-05). Track how long the projection has
             # been continuously under the bar; the exit below refuses to fire
@@ -49706,6 +49814,11 @@ class IncentiveMarketMaker:
             # The period totals (2026-10-04) ride the same file: the writer
             # prices its own PERIOD_SERIES plus every period series the
             # programs feed shows (refresh_universe's _rain_period_series).
+            # Both extra lists are empty until this process's first universe
+            # refresh, and the first pass runs before it: the writer reads
+            # every series its last file carried as well (rain_monthly_fair
+            # SERIES_CARRY, 2026-11-27 -- the 13:58Z restart's first pass
+            # dropped the 14 auto-enrolled monthly cities for ten minutes).
             def _rain_monthly_refresh():
                 try:
                     import rain_monthly_fair

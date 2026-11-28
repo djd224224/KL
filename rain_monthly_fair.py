@@ -124,6 +124,66 @@ HTTP_TIMEOUT = 30
 # IMM_RAIN_MONTHLY_BEFORE_DRY=0 reads the weather before the month again.
 MONTHLY_BEFORE_DRY = os.environ.get("IMM_RAIN_MONTHLY_BEFORE_DRY", "1") == "1"
 
+# A MONTH THAT HAS NOT STARTED HAS NO TO-DATE READS (Jack 2026-11-27: "fix the
+# 4 cities with no fair"). At the 12:37Z 11/27 write, IEM's daily read for
+# December (api/1/daily.json?...&month=12) answered 502 for CLL, CMH, DFW and
+# DEN, so the four cities' December events had no fair and their 28 strikes
+# stood aside until the 12:53Z write. Before the month's first day (the
+# station's date) its to-date is 0 by definition -- effective_mtd built 0 from
+# empty reads -- so the CLI, IEM daily and currents reads are skipped, as
+# period_to_date does before a period. The model's history and forecast are
+# still read. IMM_RAIN_MONTHLY_BEFORE_NO_READ=0 reads them again.
+MONTHLY_BEFORE_NO_READ = os.environ.get("IMM_RAIN_MONTHLY_BEFORE_NO_READ", "1") == "1"
+
+# A FAILED READ KEEPS THE LAST FAIR (2026-11-27, the same 502s). An event whose
+# fair fails this write keeps the previous file's markets as they were, their
+# fetched_at unchanged, for up to CARRY_MAX_MIN after that fetch -- the IMM's
+# own staleness line (RAIN_MONTHLY_TTL_MIN, 30) -- so the gate keeps quoting
+# through a one-write outage and still fails closed on a longer one, as it
+# already did when a whole refresh failed ("A failed refresh keeps the old
+# file"). The event stays in `missing`; its state says how many markets it
+# carried and keeps the last stale-report flag. The fresh observation still
+# decides wet / dry. IMM_RAIN_MONTHLY_CARRY_MAX_MIN=0 drops them at once.
+CARRY_MAX_MIN = _env_float("IMM_RAIN_MONTHLY_CARRY_MAX_MIN", 30.0)
+
+# A RESTART NEVER DROPS A SERIES (2026-11-27). The IMM's refresher passes the
+# cities beyond the named list (monthly_series) from its programs feed, which
+# is empty until the restarted bot's first universe refresh -- and the
+# writer's first pass runs before that. At the 13:58Z 11/27 restart the event
+# cache was past its hour, so that pass re-read Kalshi for the named series
+# alone and wrote 44 of 72 events: the 14 auto-enrolled cities (ABQ DTW EWR LV
+# OKC PHIL PHX PIT SATX SGF STL TPA TTN WPB) stood aside "no monthly rain fair"
+# from 14:01 to 14:11Z. Every series the last file carried (events_series) is
+# now read along with the ones passed; one with no open events adds nothing.
+# IMM_RAIN_MONTHLY_SERIES_CARRY=0 reads only what is passed.
+SERIES_CARRY = os.environ.get("IMM_RAIN_MONTHLY_SERIES_CARRY", "1") == "1"
+
+
+def month_not_started(spec: dict, year: int, month: int, now: datetime) -> bool:
+    """Is `now`, at the station's own date, before the 1st of (year, month)?"""
+    try:
+        return now.astimezone(pytz.timezone(spec["tz"])).date() < date(year, month, 1)
+    except Exception:
+        return False
+
+
+def carried_markets(old: dict, event: str, now_ts: float) -> Dict[str, dict]:
+    """The previous file's markets of `event` still inside CARRY_MAX_MIN of
+    their fetch (A FAILED READ KEEPS THE LAST FAIR), as they were."""
+    if CARRY_MAX_MIN <= 0:
+        return {}
+    out: Dict[str, dict] = {}
+    for t, m in (old.get("markets") or {}).items():
+        if not isinstance(m, dict) or m.get("event") != event:
+            continue
+        try:
+            fetched = datetime.fromisoformat(str(m["fetched_at"])).timestamp()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if now_ts - fetched <= CARRY_MAX_MIN * 60:
+            out[t] = dict(m)
+    return out
+
 # CLI code (the rules' "at CLIxxx") -> station spec in rain_monthly.STATIONS'
 # shape. Seeded from rain_monthly's verified stations, plus O'Hare (CLIORD,
 # KXRAINCHIM from Oct 2026). A code missing here leaves its event without a
@@ -646,7 +706,12 @@ def event_fair(event: str, info: dict, now: datetime,
     key = f"CLI{code}"
     rm.STATIONS[key] = dict(spec, series=info.get("series", ""))
     year, month = ym
-    mtd = rm.effective_mtd(key, year, month, now)
+    if MONTHLY_BEFORE_NO_READ and month_not_started(spec, year, month, now):
+        # A MONTH THAT HAS NOT STARTED HAS NO TO-DATE READS
+        mtd = {"mtd": 0.0, "cli_mtd": None, "cli_date": None, "stale": False,
+               "pday": None, "notes": ["month not started: to-date 0, no reads"]}
+    else:
+        mtd = rm.effective_mtd(key, year, month, now)
     if mtd.get("mtd") is None:
         return None
     sim = rm.simulate_remaining(key, year, month, now, n_samples=n_samples,
@@ -695,6 +760,13 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
     events_at = old.get("events_at")
     want = all_series(period_series, monthly_series)
     have = old.get("events_series")
+    # A RESTART NEVER DROPS A SERIES (see SERIES_CARRY): the last file's
+    # series are read with this write's
+    if SERIES_CARRY and have:
+        carry = tuple(s for s in have if s not in want)
+        if carry:
+            monthly_series = tuple(monthly_series or ()) + carry
+            want = all_series(period_series, monthly_series)
     if events is None:
         # a file from before the period families (no events_series) is
         # re-read at once
@@ -776,6 +848,15 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
         if f is None:
             missing.append(ev)
             st["error"] = "no station" if spec is None else "no fair"
+            # A FAILED READ KEEPS THE LAST FAIR (see CARRY_MAX_MIN)
+            kept = carried_markets(old, ev, ts) if spec is not None else {}
+            if kept:
+                markets.update(kept)
+                st["carried"] = len(kept)
+                prev = old_ev.get(ev) or {}
+                for k in ("stale_cli", "stale_why", "mtd"):
+                    if k in prev:
+                        st[k] = prev[k]
             state[ev] = st
             continue
         st.update({k: f[k] for k in ("mtd", "cli_mtd", "cli_date", "stale_cli",
