@@ -73,10 +73,39 @@ CLOSE_1113 = {"KXUSDJPYEVENT": 159.686, "KXEURUSDEVENT": 1.1028, "KXAUDUSDEVENT"
               "KXGOLDEVENT": 3884.10, "KXSILVEREVENT": 48.75, "KXCOPPEREVENT": 6.15}
 # the series this fair covers: the 11/13 values, and None for a SESSION_ANCHOR series
 CLOSE = dict(CLOSE_1113, KXINXEVENT=None)
-VOL_D = {"KXUSDJPYEVENT": .0057, "KXEURUSDEVENT": .0044, "KXAUDUSDEVENT": .0063,
-         "KXUSDMXNEVENT": .0076, "KXUSDCADEVENT": .0038, "KXGBPUSDEVENT": .0050,
-         "KXGOLDEVENT": .0113, "KXSILVEREVENT": .019, "KXCOPPEREVENT": .0139,
-         "KXINXEVENT": .0125}
+# the vol table as set 11/13-11/19 (what the jump hold keeps, and IMM_FX_VOL=1113 restores)
+VOL_D_1113 = {"KXUSDJPYEVENT": .0057, "KXEURUSDEVENT": .0044, "KXAUDUSDEVENT": .0063,
+              "KXUSDMXNEVENT": .0076, "KXUSDCADEVENT": .0038, "KXGBPUSDEVENT": .0050,
+              "KXGOLDEVENT": .0113, "KXSILVEREVENT": .019, "KXCOPPEREVENT": .0139,
+              "KXINXEVENT": .0125}
+# THE FX VOL, MEASURED (Jack 2026-11-28: "fix vol on FX", after KXEURUSDEVENT-03DEC260930-T11075
+# bought 6,508 @11c at an 11.2c fair while the book's whole ladder priced ~6% a year against the
+# fair's ~9%; a seller took 10,457 in one second and the book went to 3x4 with spot flat).
+# Measured 11/28 (scratchpad fxvol/, read-only):
+#  - THE DIFFUSION: log moves on Yahoo 1h bars over 6 months ran 52-74% of the 11/13 vol (1, 3
+#    and 5 open-day windows: 121 / 41 / 26 a pair; pooled 0.59 / 0.59 / 0.67, so the longer
+#    horizons most strikes sit at run higher). VOL_D = the 11/13 vol x the LARGEST of a pair's
+#    ratios (1 day over 6 months, the last 30 days, 3 days, 5 days): EUR/USD x0.618, GBP x0.603,
+#    JPY x0.731, AUD x0.645, CAD x0.741 (rounded), the high side on purpose.
+#  - THE RELEASE: every strike settles one minute after a data release, so its move is the
+#    diffusion plus the release's own jump. RELEASE_SD adds that jump once, whatever the horizon:
+#    sigma = sqrt(VOL_D^2 x trading days + RELEASE_SD^2): 0.348 x the 11/13 vol (0.15% on
+#    EUR/USD), fitted on settled events at 12-120 h out against the 1-day diffusion and kept
+#    with the higher one above. The 12 h-out moves then score RMS z 1.03; a plain cut to x0.6
+#    left them 1.32x its sigma (the tails underpriced where the release is closest).
+#  - USD/MXN UNCHANGED: its settled moves ran past even the 11/13 vol (RMS z 1.43-1.90, a trend)
+#    and the old vol beat the book there. Gold, silver, copper and the S&P: unchanged, not measured.
+# Scored on 365 settled strike-snapshots in 26 events, 24 h and 48 h out: Brier 0.1138 -> 0.1075
+# (the book's mid 0.1006); the strikes the old fair put at 3-25c averaged 16.3c -> 10.7c (the
+# book 8.3c; 4.1% settled YES), its 75-97c ones 87.7c -> 92.5c (the book 94.3c; 93.7% YES).
+# On the 449 live two-sided books of 11/28 the fair sits 3.8c from the mid on average (the old
+# vol 3.9c; the 1-day ratios alone 4.4c), and 150 have both sides at the touch inside it (116).
+VOL_D = dict(VOL_D_1113, KXUSDJPYEVENT=.0042, KXEURUSDEVENT=.0027, KXAUDUSDEVENT=.0041,
+             KXUSDCADEVENT=.0028, KXGBPUSDEVENT=.0030)
+RELEASE_SD = {"KXUSDJPYEVENT": .0020, "KXEURUSDEVENT": .0015, "KXAUDUSDEVENT": .0022,
+              "KXUSDCADEVENT": .0013, "KXGBPUSDEVENT": .0017}
+if os.environ.get("IMM_FX_VOL", "").strip() == "1113":
+    VOL_D, RELEASE_SD = dict(VOL_D_1113), {}
 PROXY = {"KXGOLDEVENT": ("hl", "xyz:GOLD"), "KXSILVEREVENT": ("hl", "xyz:SILVER"),
          "KXCOPPEREVENT": ("hl", "xyz:COPPER"), "KXUSDJPYEVENT": ("hl", "xyz:JPY"),
          "KXEURUSDEVENT": ("hl", "xyz:EUR"), "KXGBPUSDEVENT": ("hl", "xyz:GBP"),
@@ -572,6 +601,12 @@ def next_reopen(a: datetime) -> datetime:
     return r if r > a else _next_after(a)[1]
 
 
+def sigma(series: str, t_days: float) -> float:
+    """The log sd of a strike's move to its measurement: the diffusion over `t_days` (VOL_D)
+    and the release's jump once (RELEASE_SD, 0 where unmeasured)."""
+    return math.sqrt(VOL_D[series] ** 2 * t_days + RELEASE_SD.get(series, 0.0) ** 2)
+
+
 def trading_days(t: datetime, t0: datetime = None, weekday_from: datetime = None) -> float:
     """Open-market days from the close t0 to t (Sun 5 PM - Fri 5 PM ET), + the Sunday-open gap.
     weekday_from (a moment while FX trades): from it instead, with the gap only if a reopen
@@ -656,7 +691,7 @@ def main(out_path: str, live_on: bool, now: datetime = None, list_markets=None) 
             if weekday and T - now < timedelta(hours=WEEKDAY_CUTOFF_H):
                 cut += 1                 # too close to its measurement: no fair, nothing rests
                 continue
-            sig = VOL_D[s] * math.sqrt(trading_days(T, t0, weekday_from=now if weekday else None))
+            sig = sigma(s, trading_days(T, t0, weekday_from=now if weekday else None))
             zz = math.log(spot[s] / K) / sig
             fair[m["ticker"]] = round(100 * N(zz), 2)
             if weekday:
@@ -670,7 +705,7 @@ def main(out_path: str, live_on: bool, now: datetime = None, list_markets=None) 
     doc = {"at": z(now), "mode": "weekday" if weekday else "weekend",
            "close_at": t0.strftime("%Y-%m-%dT%H:%MZ"), "reopen": z(reopen),
            "close": close, "close_src": csrc, "spot": {k: round(v, 6) for k, v in spot.items()}, "live": live,
-           "failed": failed, "vol_d": VOL_D, "weekend_gap_days": WEEKEND_GAP_DAYS, "margin": MARGIN,
+           "failed": failed, "vol_d": VOL_D, "release_sd": RELEASE_SD, "weekend_gap_days": WEEKEND_GAP_DAYS, "margin": MARGIN,
            "margin_extra": extra, "floor": WEEKDAY_FLOOR if weekday else WEEKEND_FLOOR,
            "cutoff_h": WEEKDAY_CUTOFF_H if weekday else None,
            "valid_until": z(valid), "fair": fair}

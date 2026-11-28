@@ -32,6 +32,10 @@ class Constants(unittest.TestCase):
         wf = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(wf)
         self.assertEqual(wf.VOL_D, fx.VOL_D)
+        self.assertEqual(wf.VOL_D_1113, fx.VOL_D_1113)
+        self.assertEqual(wf.RELEASE_SD, fx.RELEASE_SD)
+        for s_, td in (("KXEURUSDEVENT", 5.66), ("KXUSDMXNEVENT", 1.4), ("KXGOLDEVENT", 0.7)):
+            self.assertAlmostEqual(wf.sigma(s_, td), fx.sigma(s_, td), places=12)
         self.assertEqual(wf.PROXY, fx.PROXY)
         self.assertEqual(set(wf.MARGIN), set(fx.MARGIN))
         self.assertEqual(set(wf.CLOSE), set(fx.SERIES))
@@ -42,6 +46,58 @@ class Constants(unittest.TestCase):
                 self.assertEqual(getattr(wf, k), v, k)
         if hasattr(wf, "WEEKDAY_CUTOFF_H"):      # that version carries copper's 2c too (11/14 evening)
             self.assertEqual(wf.MARGIN, fx.MARGIN)
+
+
+class MeasuredVol(unittest.TestCase):
+    """Jack 2026-11-28: "fix vol on FX" -- the five pairs' diffusion cut to what they realized
+    (the largest of the 1 / 3 / 5-day ratios), the release's jump added once, USD/MXN, metals
+    and the S&P unchanged; the jump hold keeps the 11/13 vol; IMM_FX_VOL=1113 restores it all."""
+
+    def test_the_table(self):
+        self.assertEqual({s: fx.VOL_D[s] for s in fx.RELEASE_SD},
+                         {"KXUSDJPYEVENT": .0042, "KXEURUSDEVENT": .0027, "KXAUDUSDEVENT": .0041,
+                          "KXUSDCADEVENT": .0028, "KXGBPUSDEVENT": .0030})
+        for s in ("KXUSDMXNEVENT", "KXGOLDEVENT", "KXSILVEREVENT", "KXCOPPEREVENT", "KXINXEVENT"):
+            self.assertEqual(fx.VOL_D[s], fx.VOL_D_1113[s], s)
+            self.assertNotIn(s, fx.RELEASE_SD)
+        self.assertEqual(set(fx.VOL_D), set(fx.VOL_D_1113))
+        for s, v in fx.RELEASE_SD.items():                    # 0.348 x the 11/13 vol
+            self.assertAlmostEqual(v / fx.VOL_D_1113[s], 0.348, delta=0.01)
+
+    def test_sigma_adds_the_release_once(self):
+        self.assertAlmostEqual(fx.sigma("KXEURUSDEVENT", 4.0), math.sqrt(.0027 ** 2 * 4 + .0015 ** 2))
+        self.assertAlmostEqual(fx.sigma("KXEURUSDEVENT", 0.0), .0015)
+        self.assertAlmostEqual(fx.sigma("KXUSDMXNEVENT", 4.0), .0076 * 2)        # no release term
+        self.assertAlmostEqual(fx.sigma("KXGOLDEVENT", 1.0), .0113)
+
+    def test_the_t11075_bid(self):
+        # KXEURUSDEVENT-03DEC260930-T11075 at 13:45Z 11/28: spot 1.0936-ish, 5.66 days -> 11.0c on
+        # the 11/13 vol (our 6,508 bid sat at 11c), ~2.6c now against a 2x3 book
+        S, K, td = 1.09355, 1.1075, 5.66
+        old = fx._N(math.log(S / K) / (fx.VOL_D_1113["KXEURUSDEVENT"] * math.sqrt(td)))
+        p, m, b, a = fx.strike_fair("KXEURUSDEVENT", S, K, td, False)
+        self.assertAlmostEqual(100 * old, 11.0, delta=0.6)
+        self.assertAlmostEqual(100 * p, 2.6, delta=0.4)
+        self.assertEqual(b, fx.WEEKEND_FLOOR)                  # no bid over the 2c floor
+        self.assertEqual(a, 3)
+
+    def test_the_jump_hold_keeps_the_11_13_vol(self):
+        s = "KXEURUSDEVENT"
+        w = fx.FxEventWatch(None)
+        w._jump(s, 0.0, 1.0)
+        w._jump(s, 10.0, 1.0 + 0.30 * fx.VOL_D_1113[s])        # over 0.35 x the new vol, under the old
+        self.assertNotIn(s, w.hold_until)
+        w._jump(s, 20.0, 1.0 + 0.36 * fx.VOL_D_1113[s])
+        self.assertIn(s, w.hold_until)
+
+    def test_the_kill_switch(self):
+        with mock.patch.dict(os.environ, {"IMM_FX_VOL": "1113"}):
+            spec = importlib.util.spec_from_file_location("fx_1113", os.path.join(HERE, "fx_event_fair.py"))
+            old = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(old)
+        self.assertEqual(old.VOL_D, fx.VOL_D_1113)
+        self.assertEqual(old.RELEASE_SD, {})
+        self.assertAlmostEqual(old.sigma("KXEURUSDEVENT", 4.0), .0044 * 2)
 
 
 class Calendar(unittest.TestCase):

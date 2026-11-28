@@ -8,8 +8,8 @@ events can quote anytime not just when markets are shut, but need a fair value",
 build it" to a 15-second live fair in the bot like the crypto strikes' (crypto_event_fair.py).
 
 THE MODEL is wave_fair.py's (the w1113-fxmetals fair since 11/13), refreshed every 15 s
-instead of every 15-min pass: "above K at T" = N(ln(S/K) / (vol_d x sqrt(trading days to T +
-the Sunday-open gap))), S = the weekend's Friday 5 PM ET close x (the 24/7 source's price now /
+instead of every 15-min pass: "above K at T" = N(ln(S/K) / sqrt(vol_d^2 x (trading days to T +
+the Sunday-open gap) + release_sd^2)) (the release term since 2026-11-28), S = the weekend's Friday 5 PM ET close x (the 24/7 source's price now /
 its price at that close). The close and the source's own close come from
 run-logs/pvd-scan/wave_fair_closes.json, which wave_fair.py (the wave's pass-7 fair_cmd) fills
 once a weekend (Kalshi's weekly metals settlements, Yahoo's last FX bar, each checked within
@@ -67,10 +67,39 @@ CLOSES_FILE = os.environ.get("IMM_FX_EVENT_CLOSES_FILE",
 # = VIX 24.6 on 11/18 (/ sqrt(390) of this model's units a year; 20-day realized 22.3%).
 SERIES = ("KXUSDJPYEVENT", "KXEURUSDEVENT", "KXAUDUSDEVENT", "KXUSDMXNEVENT", "KXUSDCADEVENT",
           "KXGBPUSDEVENT", "KXGOLDEVENT", "KXSILVEREVENT", "KXCOPPEREVENT", "KXINXEVENT")
-VOL_D = {"KXUSDJPYEVENT": .0057, "KXEURUSDEVENT": .0044, "KXAUDUSDEVENT": .0063,
-         "KXUSDMXNEVENT": .0076, "KXUSDCADEVENT": .0038, "KXGBPUSDEVENT": .0050,
-         "KXGOLDEVENT": .0113, "KXSILVEREVENT": .019, "KXCOPPEREVENT": .0139,
-         "KXINXEVENT": .0125}
+# the vol table as set 11/13-11/19 (what the jump hold keeps, and IMM_FX_VOL=1113 restores)
+VOL_D_1113 = {"KXUSDJPYEVENT": .0057, "KXEURUSDEVENT": .0044, "KXAUDUSDEVENT": .0063,
+              "KXUSDMXNEVENT": .0076, "KXUSDCADEVENT": .0038, "KXGBPUSDEVENT": .0050,
+              "KXGOLDEVENT": .0113, "KXSILVEREVENT": .019, "KXCOPPEREVENT": .0139,
+              "KXINXEVENT": .0125}
+# THE FX VOL, MEASURED (Jack 2026-11-28: "fix vol on FX", after KXEURUSDEVENT-03DEC260930-T11075
+# bought 6,508 @11c at an 11.2c fair while the book's whole ladder priced ~6% a year against the
+# fair's ~9%; a seller took 10,457 in one second and the book went to 3x4 with spot flat).
+# Measured 11/28 (scratchpad fxvol/, read-only):
+#  - THE DIFFUSION: log moves on Yahoo 1h bars over 6 months ran 52-74% of the 11/13 vol (1, 3
+#    and 5 open-day windows: 121 / 41 / 26 a pair; pooled 0.59 / 0.59 / 0.67, so the longer
+#    horizons most strikes sit at run higher). VOL_D = the 11/13 vol x the LARGEST of a pair's
+#    ratios (1 day over 6 months, the last 30 days, 3 days, 5 days): EUR/USD x0.618, GBP x0.603,
+#    JPY x0.731, AUD x0.645, CAD x0.741 (rounded), the high side on purpose.
+#  - THE RELEASE: every strike settles one minute after a data release, so its move is the
+#    diffusion plus the release's own jump. RELEASE_SD adds that jump once, whatever the horizon:
+#    sigma = sqrt(VOL_D^2 x trading days + RELEASE_SD^2): 0.348 x the 11/13 vol (0.15% on
+#    EUR/USD), fitted on settled events at 12-120 h out against the 1-day diffusion and kept
+#    with the higher one above. The 12 h-out moves then score RMS z 1.03; a plain cut to x0.6
+#    left them 1.32x its sigma (the tails underpriced where the release is closest).
+#  - USD/MXN UNCHANGED: its settled moves ran past even the 11/13 vol (RMS z 1.43-1.90, a trend)
+#    and the old vol beat the book there. Gold, silver, copper and the S&P: unchanged, not measured.
+# Scored on 365 settled strike-snapshots in 26 events, 24 h and 48 h out: Brier 0.1138 -> 0.1075
+# (the book's mid 0.1006); the strikes the old fair put at 3-25c averaged 16.3c -> 10.7c (the
+# book 8.3c; 4.1% settled YES), its 75-97c ones 87.7c -> 92.5c (the book 94.3c; 93.7% YES).
+# On the 449 live two-sided books of 11/28 the fair sits 3.8c from the mid on average (the old
+# vol 3.9c; the 1-day ratios alone 4.4c), and 150 have both sides at the touch inside it (116).
+VOL_D = dict(VOL_D_1113, KXUSDJPYEVENT=.0042, KXEURUSDEVENT=.0027, KXAUDUSDEVENT=.0041,
+             KXUSDCADEVENT=.0028, KXGBPUSDEVENT=.0030)
+RELEASE_SD = {"KXUSDJPYEVENT": .0020, "KXEURUSDEVENT": .0015, "KXAUDUSDEVENT": .0022,
+              "KXUSDCADEVENT": .0013, "KXGBPUSDEVENT": .0017}
+if os.environ.get("IMM_FX_VOL", "").strip() == "1113":
+    VOL_D, RELEASE_SD = dict(VOL_D_1113), {}
 PROXY = {"KXGOLDEVENT": ("hl", "xyz:GOLD"), "KXSILVEREVENT": ("hl", "xyz:SILVER"),
          "KXCOPPEREVENT": ("hl", "xyz:COPPER"), "KXUSDJPYEVENT": ("hl", "xyz:JPY"),
          "KXEURUSDEVENT": ("hl", "xyz:EUR"), "KXGBPUSDEVENT": ("hl", "xyz:GBP"),
@@ -222,6 +251,12 @@ def trading_days(t: datetime, t0: datetime, weekday_from: Optional[datetime] = N
     return max(d * 7 / 5, 0.02) + gap
 
 
+def sigma(series: str, t_days: float) -> float:
+    """The log sd of a strike's move to its measurement: the diffusion over `t_days` (VOL_D)
+    and the release's jump once (RELEASE_SD, 0 where unmeasured)."""
+    return math.sqrt(VOL_D[series] ** 2 * t_days + RELEASE_SD.get(series, 0.0) ** 2)
+
+
 def _phi(z: float) -> float:
     return math.exp(-0.5 * z * z) / math.sqrt(2 * math.pi)
 
@@ -233,7 +268,7 @@ def _N(z: float) -> float:
 def strike_fair(series: str, spot: float, strike: float, t_days: float, weekday: bool
                 ) -> Tuple[float, float, int, int]:
     """(p 0-1, margin c, bid_max, ask_min) for one "above strike" market."""
-    sig = VOL_D[series] * math.sqrt(t_days)
+    sig = sigma(series, t_days)
     z = math.log(spot / strike) / sig
     p = _N(z)
     if EDGE_C is not None:
@@ -322,7 +357,7 @@ class FxEventWatch:
         while h and now_ts - h[0][0] > JUMP_WINDOW_SECS:
             h.popleft()
         lo, hi = min(x for _t, x in h), max(x for _t, x in h)
-        thr = JUMP_SD * VOL_D[s]
+        thr = JUMP_SD * VOL_D_1113[s]          # the 11/13 vol: the hold as tuned (2026-11-28)
         if lo > 0 and (px / lo - 1.0 > thr or 1.0 - px / hi > thr):
             self.hold_until[s] = now_ts + JUMP_HOLD_SECS
 
@@ -401,7 +436,7 @@ class FxEventWatch:
             "close_at": t0.strftime("%Y-%m-%dT%H:%MZ"), "reopen": reopen.strftime("%Y-%m-%dT%H:%MZ"),
             "series": ser, "markets": mk, "errors": errors,
             "model": {"edge_c": EDGE_C, "vol_err": VOL_ERR, "requote_min": REQUOTE_MIN, "requote_sd": REQUOTE_SD,
-                      "max_spread": MAX_SPREAD,
+                      "max_spread": MAX_SPREAD, "vol_d": VOL_D, "release_sd": RELEASE_SD,
                       "jump_sd": JUMP_SD, "jump_window_s": JUMP_WINDOW_SECS, "jump_hold_s": JUMP_HOLD_SECS,
                       "cutoff_h": CUTOFF_H, "floor": WEEKDAY_FLOOR if weekday else WEEKEND_FLOOR},
         }
