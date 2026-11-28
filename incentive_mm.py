@@ -25696,10 +25696,19 @@ def auction_event_date(event_ticker: str) -> Optional[datetime]:
 #                       PROD, SCORE, VIS) were first narrowed by the
 #                       below-the-line shortlists: Mon Nov 24 2025 for the
 #                       31st, 11 days before its Dec 5 nominations
-#                       (Awards Radar), not announced ahead. The 32nd's is
-#                       unannounced, so their row is a CONSERVATIVE Nov 16
-#                       2026 -- a week before last year's spacing -> out
-#                       Oct 16. Move it when the CCA posts the date.
+#                       (Awards Radar), not announced ahead. The 32nd's
+#                       came Mon Nov 23 2026 (the CCA's release on
+#                       criticschoice.com: 12 below-the-line categories,
+#                       all seven crafts among them), so since 2026-11-27
+#                       the crafts' row is that shortlist THEN the Dec 4
+#                       nominations, 2026-11-23+2026-12-04. Until then it
+#                       was a CONSERVATIVE Nov 16 guess ("move it when the
+#                       CCA posts the date") that nothing moved: once it
+#                       passed, the seven craft nominee events stood down
+#                       past their last reveal, the blanket nominations
+#                       exemption kept them off the gap log and research
+#                       (awards_next_reveal_missing), and their Nov 29
+#                       programs would have started dark.
 #   NOMINATION SERIES (2026-10-07, Jack: "its nominations but should still
 #   be allowed"). Their markets ARE the first narrowing, so they take the
 #   same day as their category's winner series:
@@ -25708,7 +25717,8 @@ def auction_event_date(event_ticker: str) -> Optional[datetime]:
 #                       COM*/LIM*, not COMEDY*/LSERIES*); it rode in on the
 #                       KXCRITICS prefix but no -27 row matched, so all 33
 #                       stood down on "no usable date" from 16:10Z. Crafts
-#                       Nov 16, the rest Dec 4, exact rows like the winners.
+#                       Nov 23 + Dec 4 (Nov 16 alone until 2026-11-27), the
+#                       rest Dec 4, exact rows like the winners.
 #     KXGRAMMYNOM*        69th Grammy nominations Mon Nov 16 2026 (the
 #                       Recording Academy's May 12 2026 release, grammy.com)
 #                       for every category -> out Oct 16. Kalshi's
@@ -25778,8 +25788,11 @@ _OSCAR_SHORTLIST_SERIES_27 = (
     "KXOSCARMAH", "KXOSCARNOMMAKEUP", "KXOSCARVIS",
     "KXOSCARSOUND", "KXOSCARNOMVISUAL",
     "KXOSCARCASTING", "KXOSCARNOMBCASTING")
+# ...and their row goes on to the Jan 21 2027 nominations (2026-11-27, the
+# Critics Choice crafts' lesson: a shortlist-only row stands a category down
+# for good once the shortlist is out, while its nominations are still to come)
 # 32nd Critics Choice categories by first narrowing: the crafts' shortlist
-# (conservative Nov 16 2026, see above) or the Dec 4 2026 nominations.
+# (Nov 23 2026, then the nominations; see above) or the Dec 4 2026 nominations.
 # Exact rows, no family glob: a category Kalshi adds later stands down until
 # someone gives it a date. 2026-10-07 (Jack: "why is KXCRITICSCOMEDYACTR-27,
 # KXCRITICSCOMEDYSUPACTR-27 not quoted"): 8 TV categories listed after the
@@ -25812,13 +25825,13 @@ _AWARDS_DATES_DEFAULT = (
     # the 60th CMA Awards themselves (see "60th CMA Awards" above)
     "KXCMA-*26=2026-11-18,"
     "KXNATBOOKAWARDS-*26=2026-10-06,"
-    + "".join(f"KXCRITICS{_c}-27=2026-11-16," for _c in _CRITICS_CRAFTS_27)
+    + "".join(f"KXCRITICS{_c}-27=2026-11-23+2026-12-04," for _c in _CRITICS_CRAFTS_27)
     + "".join(f"KXCRITICS{_c}-27=2026-12-04," for _c in _CRITICS_OTHER_27)
-    + "".join(f"KXCRITICSCHOICENOM-{_c}27=2026-11-16,"
+    + "".join(f"KXCRITICSCHOICENOM-{_c}27=2026-11-23+2026-12-04,"
               for _c in _CRITICS_CRAFTS_27)
     + "".join(f"KXCRITICSCHOICENOM-{_c}27=2026-12-04,"
               for _c in _CRITICS_NOM_OTHER_27)
-    + ",".join(f"{_s}-27=2026-12-15" for _s in _OSCAR_SHORTLIST_SERIES_27)
+    + ",".join(f"{_s}-27=2026-12-15+2027-01-21" for _s in _OSCAR_SHORTLIST_SERIES_27)
     + ",KXOSCAR*-27=2027-01-21")
 
 
@@ -26024,13 +26037,28 @@ def awards_next_reveal_missing(event_ticker: str, series: str,
                                market: Optional[dict] = None,
                                now_ts: Optional[float] = None) -> Optional[datetime]:
     """The last reveal on file when the event is past it AND a later narrowing
-    should exist, else None. A nominations series (NOM in its name:
-    KXGRAMMYNOM, KXCRITICSCHOICENOM, KXOSCARNOM*, KXGGNOM) is decided by its
-    nominations, and a market Kalshi expires within AWARDS_DECIDED_WITHIN_DAYS
-    of that reveal by the reveal itself (awards_reveal_decides): neither is
-    missing anything."""
+    should exist, else None. A market Kalshi expires within
+    AWARDS_DECIDED_WITHIN_DAYS of that reveal was decided by the reveal itself
+    (awards_reveal_decides): nothing is missing.
+
+    A NOMINATIONS series (NOM in its name: KXGRAMMYNOM, KXCRITICSCHOICENOM,
+    KXOSCARNOM*, KXGGNOM) is decided by its nominations, but its rows cannot
+    say which reveal those are, and Kalshi dates its markets by the ceremony.
+    Until 2026-11-27 any NOM event past its last reveal was taken as decided.
+    The seven Critics Choice craft nominee events had only a conservative Nov 16
+    guess at their shortlist on file. Once it passed they stood down for good,
+    off the gap log and off research, though their nominations were Dec 4 and
+    Kalshi had programs on them from Nov 29 (Jack: "fix root issue"). So a NOM
+    event is decided by its last reveal only while Kalshi settles it, within
+    AWARDS_DECIDED_WITHIN_DAYS of the end of that reveal's ET day. Still listed
+    and paid on after that, the reveal did not decide it, so it is missing its
+    next reveal like any other award market."""
+    now_ts = time.time() if now_ts is None else now_ts
     last = awards_past_last_reveal(event_ticker, now_ts)
-    if last is None or "NOM" in series or awards_reveal_decides(market, last):
+    if last is None or awards_reveal_decides(market, last):
+        return None
+    if "NOM" in series and now_ts <= (_awards_reveal_day_end(last) + timedelta(
+            days=AWARDS_DECIDED_WITHIN_DAYS)).timestamp():
         return None
     return last
 

@@ -2228,6 +2228,33 @@ class TestUpcomingAlerts(unittest.TestCase):
         self.assertEqual(sorted(seen), ["KXRAINBOS-26NOV21-T1", "KXRAINNYC-26NOV20-T1"])
         self.assertEqual(seen["KXRAINNYC-26NOV20-T1"], {"a": 1})    # the paying program wins
 
+    def test_an_upcoming_nominations_event_past_its_rows_is_researched(self):
+        # Jack 2026-11-27 ("fix root issue"): the seven Critics Choice craft
+        # nominee events' only row, a Nov 16 placeholder, had passed; the
+        # watch alerted "FIX, THEN QUOTE" but research never had a target,
+        # because a nominations series past its last reveal was skipped
+        ev = "KXCRITICSCHOICENOM-CINE27"
+        rows = [{"event_ticker": ev, "series_ticker": "KXCRITICSCHOICENOM",
+                 "market_ticker": ev + "-ODY", "start_date": "2026-11-29T02:25:00Z",
+                 "end_date": "2026-12-06T05:00:00Z", "period_reward": 500000}]
+        with mock.patch.object(imm, "AWARDS_EVENT_DATES",
+                               imm._parse_awards_dates(f"{ev}=2026-11-16")), \
+                mock.patch.object(imm, "AWARDS_DATES_EXTRA", []), \
+                mock.patch.object(imm, "load_awards_dates_extra", lambda: 0):
+            gaps = fw.upcoming_dating_gaps(rows)
+            self.assertEqual(gaps[ev]["kind"], "award")
+            self.assertIn("past its last reveal on file (2026-11-16)", gaps[ev]["msg"])
+            self.assertEqual(fw.gap_kind(gaps[ev]["msg"]), "award")
+            self.assertFalse(fw.target_fixed({"kind": "award", "event": ev}))
+        # the live table (the Nov 23 shortlist, then the Dec 4 nominations)
+        self.assertNotIn(ev, fw.upcoming_dating_gaps(rows))
+        # research is told a nominations market ends at its nominations
+        p = fw.research_prompt([(f"gap:{ev}", {"kind": "award", "event": ev,
+                                               "series": "KXCRITICSCHOICENOM",
+                                               "msg": "m"}, "")])
+        self.assertIn("never the ceremony", p)
+        self.assertIn("NOMINATIONS market", p)
+
     def test_an_upcoming_marathon_is_researched_for_its_start(self):
         ev = "KXMARATHONNYC-26NOV29"
         rows = [{"event_ticker": ev, "series_ticker": "KXMARATHONNYC",

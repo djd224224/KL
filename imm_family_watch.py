@@ -1427,8 +1427,9 @@ def upcoming_dating_gaps(rows: list) -> Dict[str, dict]:
         if ov is None or ov.pre_event_days is None or not ov.pre_event_dates_only:
             continue
         if imm.awards_reveals(ev):
-            # past its last reveal as of the start, and not a nominations
-            # series (those are decided by their nominations)
+            # past its last reveal as of the start; a nominations series
+            # too once that reveal's settling days are over (2026-11-27: the
+            # Critics Choice crafts' passed Nov 16 placeholder had hidden them)
             last = imm.awards_next_reveal_missing(ev, series, None, start.timestamp())
             if last is None:
                 continue
@@ -1735,7 +1736,12 @@ _HOW = {
               "happened), the ceremony or winner announcement itself. Give every "
               "reveal still to come, earliest first, joined by '+' (the "
               "nominations and then the ceremony: 2026-12-07+2027-01-10). If the "
-              "event already has its own row (its reveals are past), add --replace",
+              "event already has its own row (its reveals are past), add --replace. "
+              "A NOMINATIONS market ('on the list of nominees'; NOM in its series) "
+              "is decided by the nominations announcement: give only the "
+              "shortlist and nominations days still to come, never the ceremony, "
+              "and if its nominations are already out write nothing (status "
+              "judgment: decided)",
               "python imm_rows.py award add {ev} YYYY-MM-DD[+YYYY-MM-DD] "
               "--source \"...\" --source \"...\" --by family-watch-research"),
     "start": ("when the SPEAKER the market is about starts speaking -- for a rally or "
