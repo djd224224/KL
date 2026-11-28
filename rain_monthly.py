@@ -50,7 +50,7 @@ import random
 import sys
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 import pytz
@@ -106,6 +106,107 @@ GAMMA_SHAPE = _env_float("RMM_GAMMA_SHAPE", 0.8)     # daily wet-amount shape
 REGIME_SIGMA = _env_float("RMM_REGIME_SIGMA", 0.35)  # lognormal on forecast
 #   amounts, shared across a scenario's horizon days (synoptic correlation)
 EPS = 1e-6
+# MODEL GUIDANCE PAST THE NWS HORIZON (Jack 2026-11-28: "Yes, build it", after
+# the 11/28 overnight sweeps: Phoenix, Tampa, New Orleans, College Station and
+# Las Vegas each bought 2-3 December strikes within a second, -$384 at the mid).
+# The NWS grid gives a month that has not started ~5 forecast days (Dec 1-5 on
+# 11/28); every later day came from history, so the fair ran dry of the book on
+# 137 of 323 monthly strikes while the ECMWF / GFS runs, out to Dec 13, carried a
+# wet first fortnight (Phoenix >1": our 62 vs the book 80x81). A day a model run
+# covers now comes, w.p. model_guide_weight(lead), from that run's daily total x
+# the scenario's model error x MODEL_GUIDE_SCALE x the station's scale, else from
+# the historical segment as before. One model is picked per scenario so its storm
+# days stay together; a day the picked model does not cover takes the other's.
+# The runs come from Open-Meteo's forecast API (one call a station, cached
+# MODEL_GUIDE_TTL_SECS); a failed read leaves the NWS + history fair.
+# RMM_MODEL_GUIDE=0 turns it off.
+# MEASURED (Brier on strikes at each station-month's 10-90% climatological
+# quantiles, as-of month start -3/+4/+11/+18 days; a model is not a fair until
+# scored). RE-SCORE ANY CHANGE HERE WITH rain_monthly_backtest.py, which runs
+# this module's own functions on archived runs and observations (only the
+# fetchers swapped), never with a copy of the model (2026-11-28: a scratch copy
+# read every calendar month as history and overstated the skill ~2x):
+#   - rain_monthly_backtest.py on this code, May-Oct 2026 (35 stations, 786
+#     cases, 3,253 strikes, Open-Meteo single runs): guidance off 0.1442 -> on
+#     0.1253, 13.1% better (95% CI 10.3-15.7%, month-block bootstrap); by as-of
+#     -3/+4/+11/+18 d: +7/+13/+12/+25%. The knobs were picked leave-one-month-out
+#     on a grid over the same months (12.8% better on the held-out month).
+#   - Out of sample, Nov-Mar 2024-25 and 2025-26 (1,380 cases, 6,214 strikes;
+#     previous-runs API, leads 0-6 only, each from a run a day older than the
+#     as-of date): 0.1392 -> 0.1307, 6.1% better (95% CI 3.1-8.8%); Phoenix
+#     +17%, Las Vegas +6%. Three days before a winter month starts it was even
+#     (-1.3%); 11 and 18 days in, +11% and +17%.
+#   - GFS as Open-Meteo serves it is unbiased to forecast hour ~120 and ~40% dry
+#     after (model/observed 0.59 at leads 5-8, 0.64 at 9-15; ECMWF 0.91-1.09), so
+#     GFS hours past MODEL_GUIDE_MAX_HOURS are dropped and ECMWF covers those days.
+#   - ECMWF ran 1.5-2.0x the station's rain in the desert (LAS / PHX / ABQ) in
+#     summer and 2.5x in the two winters: MODEL_GUIDE_STATION_SCALE 0.65, set from
+#     the summer ratio and checked on the winters.
+#   - A run's total missed the station's by a median |log| of 0.67, so the model
+#     days take their own mean-one lognormal error (MODEL_GUIDE_SIGMA 0.5, shared
+#     over a scenario's model days), not the NWS regime; this calibrated the fair
+#     (May-Oct: 8 of 10 probability bins within 3 points of their hit rate; the
+#     30-40% bin 7 points high, the 50-60% bin 5 low).
+MODEL_GUIDE = os.environ.get("RMM_MODEL_GUIDE", "1") != "0"
+MODEL_GUIDE_MODELS = tuple(m.strip() for m in os.environ.get(
+    "RMM_MODEL_GUIDE_MODELS", "gfs_seamless,ecmwf_ifs025").split(",") if m.strip())
+MODEL_GUIDE_URL = os.environ.get("RMM_MODEL_GUIDE_URL", "https://api.open-meteo.com/v1/forecast")
+MODEL_GUIDE_TTL_SECS = _env_int("RMM_MODEL_GUIDE_TTL_SECS", 3600)
+
+
+def _parse_lead_weights(spec: str) -> List[Tuple[int, float]]:
+    """"8:1.0,15:0.4" -> [(8, 1.0), (15, 0.4)]: a day `lead` days after today
+    takes the first weight whose bound reaches it; past the last, 0."""
+    out = []
+    for part in (spec or "").split(","):
+        if ":" in part:
+            hi, w = part.split(":", 1)
+            out.append((int(hi), max(0.0, min(1.0, float(w)))))
+    return sorted(out)
+
+
+def _parse_key_floats(spec: str) -> Dict[str, float]:
+    """"gfs_seamless:114,X:2" -> {"gfs_seamless": 114.0, "X": 2.0}."""
+    out = {}
+    for part in (spec or "").split(","):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            if k.strip():
+                out[k.strip()] = float(v)
+    return out
+
+
+# Leads 0-4 1.0, 5-8 0.75, 9-15 0.25: the leave-one-month-out picks on May-Oct
+# (5 of 6 months picked 0.75 at 5-8 and 0.25 or 0.5 at 9-15).
+MODEL_GUIDE_WEIGHTS = _parse_lead_weights(os.environ.get("RMM_MODEL_GUIDE_WEIGHTS", "4:1.0,8:0.75,15:0.25"))
+MODEL_GUIDE_SCALE = _env_float("RMM_MODEL_GUIDE_SCALE", 1.0)
+MODEL_GUIDE_SIGMA = _env_float("RMM_MODEL_GUIDE_SIGMA", 0.5)
+# a model's hours past this many from the series start are dropped (the day is
+# then incomplete, and the other model covers it): GFS's dry bias past ~120 h,
+# less 6 h for a run that started the evening before
+MODEL_GUIDE_MAX_HOURS = _parse_key_floats(os.environ.get("RMM_MODEL_GUIDE_MAX_HOURS", "gfs_seamless:114"))
+# per-station multiplier on the runs' totals (station code, the CLI prefix off)
+MODEL_GUIDE_STATION_SCALE = _parse_key_floats(os.environ.get(
+    "RMM_MODEL_GUIDE_STATION_SCALE", "LAS:0.65,PHX:0.65,ABQ:0.65"))
+# ...AND THE NWS DAYS' HISTORY SHARE: an NWS-horizon day that does not take its
+# NWS draw (1 - FORECAST_WEIGHT of scenarios) takes the model run w.p.
+# model_guide_weight(lead) before falling back to history -- at leads 0-4 a run
+# beat a history draw in the backtest. RMM_MODEL_GUIDE_IN_NWS=0: history there.
+MODEL_GUIDE_IN_NWS = os.environ.get("RMM_MODEL_GUIDE_IN_NWS", "1") != "0"
+
+
+def model_guide_weight(lead: int) -> float:
+    """P(a day `lead` days after today uses a model run's total, not history)."""
+    for hi, w in MODEL_GUIDE_WEIGHTS:
+        if lead <= hi:
+            return w
+    return 0.0
+
+
+def model_guide_station_scale(city: str) -> float:
+    """MODEL_GUIDE_STATION_SCALE for a station key ("CLIPHX" or "PHX"); else 1."""
+    code = city[3:] if city.startswith("CLI") else city
+    return MODEL_GUIDE_STATION_SCALE.get(code, 1.0)
 
 # Trading knobs (all conservative; Jack tunes)
 MIN_EDGE_YES = _env_float("RMM_MIN_EDGE_YES", 6.0)   # cents net of fee
@@ -256,10 +357,21 @@ def fetch_history(city: str, month: int) -> Dict[int, List[Optional[float]]]:
             "sdate": f"{start_year}-{month:02d}-01",
             "edate": f"{end_year}-{month:02d}-{ndays}",
             "elems": [{"name": "pcpn"}]}))
+    return history_from_acis(data, month, start_year, end_year)
+
+
+def history_from_acis(data: dict, month: int, start_year: Optional[int] = None,
+                      end_year: Optional[int] = None) -> Dict[int, List[Optional[float]]]:
+    """An ACIS StnData daily pcpn reply -> {year: [day1..dayN]} for `month`
+    only (an ACIS date range returns EVERY day between its ends, so other
+    months must be dropped here), years within [start_year, end_year].
+    The live fair and rain_monthly_backtest.py both read history through it."""
     hist: Dict[int, List[Optional[float]]] = {}
     for date_s, val in data.get("data") or []:
         y, m, d = int(date_s[:4]), int(date_s[5:7]), int(date_s[8:10])
         if m != month:
+            continue
+        if (start_year is not None and y < start_year) or (end_year is not None and y > end_year):
             continue
         days_in = calendar.monthrange(y, month)[1]
         hist.setdefault(y, [None] * days_in)
@@ -320,6 +432,52 @@ def fetch_forecast_days(city: str, now_utc: datetime,
             v["pop"] = 0.2
         v["complete"] = v["hours"] >= 18.0 or d == _local_date_iso(now_utc, tz)
     return days
+
+
+def model_days_from_hourly(times: List[str], values: List[Optional[float]],
+                           tz_name: str, max_hours: Optional[float] = None) -> Dict[str, float]:
+    """Hourly totals (GMT stamps, each the hour ENDING there) -> {local
+    YYYY-MM-DD: inches}, only days with 23+ hours and no gap (a DST day has
+    23 or 25). An hour more than `max_hours` after the first stamp counts as a
+    gap, so its day is left out."""
+    tz = pytz.timezone(tz_name)
+    agg: Dict[str, List[Optional[float]]] = {}
+    t0 = None
+    for t, v in zip(times or [], values or []):
+        try:
+            ts = datetime.fromisoformat(str(t)).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        t0 = t0 or ts
+        if max_hours is not None and (ts - t0).total_seconds() > max_hours * 3600:
+            v = None
+        d = (ts - timedelta(minutes=30)).astimezone(tz).date().isoformat()
+        agg.setdefault(d, []).append(v)
+    return {d: round(sum(vs), 4) for d, vs in agg.items()
+            if len(vs) >= 23 and all(x is not None for x in vs)}
+
+
+def fetch_model_days(city: str, now_utc: datetime) -> Dict[str, Dict[str, float]]:
+    """{model: {local YYYY-MM-DD: inches}} from the latest GFS / ECMWF runs at
+    the station (MODEL_GUIDE_MODELS, one Open-Meteo call, cached
+    MODEL_GUIDE_TTL_SECS), each model only to its MODEL_GUIDE_MAX_HOURS; a
+    model with no complete day is left out."""
+    st = STATIONS[city]
+    url = (f"{MODEL_GUIDE_URL}?latitude={st['lat']:.4f}&longitude={st['lon']:.4f}"
+           f"&hourly=precipitation&models={','.join(MODEL_GUIDE_MODELS)}"
+           f"&forecast_days=16&precipitation_unit=inch&timezone=GMT")
+    data = cached_get_json(f"model_{city}", MODEL_GUIDE_TTL_SECS, lambda: http_json(url))
+    h = data.get("hourly") or {}
+    out: Dict[str, Dict[str, float]] = {}
+    for m in MODEL_GUIDE_MODELS:
+        vals = h.get(f"precipitation_{m}")
+        if vals is None and len(MODEL_GUIDE_MODELS) == 1:
+            vals = h.get("precipitation")
+        days = model_days_from_hourly(h.get("time") or [], vals or [], st["tz"],
+                                      MODEL_GUIDE_MAX_HOURS.get(m))
+        if days:
+            out[m] = days
+    return out
 
 
 def _iso_duration_hours(dur: str) -> float:
@@ -472,6 +630,30 @@ def simulate_remaining(city: str, year: int, month: int, now_utc: datetime,
     day_isos = [f"{year}-{month:02d}-{d:02d}" for d in range(first_hist_day, ndays + 1)]
     day_fc = [fc_for(di) for di in day_isos]
 
+    # MODEL GUIDANCE: the days past the NWS horizon a model run covers
+    md: Dict[str, Dict[str, float]] = {}
+    if MODEL_GUIDE and MODEL_GUIDE_WEIGHTS:
+        try:
+            md = fetch_model_days(city, now_utc)
+        except Exception as e:            # noqa: BLE001 -- the NWS + history fair
+            log(f"model guidance {city}: {e} -- NWS + history only")
+            md = {}
+    models = sorted(md)
+    guide: Dict[int, Tuple[float, List[Optional[float]]]] = {}
+    for i, di in enumerate(day_isos):
+        if day_fc[i] is not None and not MODEL_GUIDE_IN_NWS:
+            continue
+        w = model_guide_weight((date.fromisoformat(di) - today).days)
+        amts = [md[m].get(di) for m in models]
+        if w > 0 and any(a is not None for a in amts):
+            guide[i] = (w, amts)
+    have = [k for k in range(len(models)) if any(g[1][k] is not None for g in guide.values())]
+    for i, (w, amts) in guide.items():     # a day the picked model lacks: another's
+        fill = next(a for a in amts if a is not None)
+        guide[i] = (w, [fill if a is None else a for a in amts])
+    m_scale = MODEL_GUIDE_SCALE * model_guide_station_scale(city)
+    m_sig = max(0.0, MODEL_GUIDE_SIGMA)
+
     totals = []
     for _ in range(n_samples):
         total = 0.0
@@ -479,17 +661,26 @@ def simulate_remaining(city: str, year: int, month: int, now_utc: datetime,
         if fc_today is not None:
             total += _draw_day(fc_today, regime, rng)
         seg = segs[rng.randrange(len(segs))]
+        mi = m_err = None
+        if have:                           # the scenario's model and its error
+            mi = have[rng.randrange(len(have))]
+            m_err = math.exp(rng.gauss(-m_sig * m_sig / 2, m_sig)) * m_scale
         for i, base_val in enumerate(seg):
             f = day_fc[i] if i < len(day_fc) else None
+            g = guide.get(i) if mi is not None else None
             if f is not None and rng.random() < FORECAST_WEIGHT:
                 total += _draw_day(f, regime, rng)
+            elif g is not None and rng.random() < g[0]:
+                total += g[1][mi] * m_err
             else:
                 total += base_val
         totals.append(total)
     totals.sort()
     return {"totals": totals, "n_segments": len([s for s in segs if s]),
             "horizon_days": sum(1 for f in day_fc if f is not None),
-            "fc_today": fc_today}
+            "fc_today": fc_today, "model_days": len(guide),
+            "models": [models[k] for k in have],
+            "model_scale": round(m_scale, 4) if have else None}
 
 
 def _draw_day(f: dict, regime: float, rng: random.Random) -> float:

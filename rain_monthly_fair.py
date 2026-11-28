@@ -15,7 +15,9 @@ monthly version, on rain_monthly.py's calibrated model:
     (rain_monthly.effective_mtd); the rest by Monte Carlo over 28-46 years
     of the station's history with the NWS gridpoint forecast injected over
     its horizon (rain_monthly.simulate_remaining) -- Brier skill 62% over
-    43,080 walk-forward predictions on the climatology backbone;
+    43,080 walk-forward predictions on the climatology backbone; since
+    2026-11-28 the GFS / ECMWF runs price the days past the NWS horizon
+    and the NWS days' history share (rain_monthly MODEL GUIDANCE);
   - the station is read from each event's own rules ("at CLIORD"), never a
     fixed map: October's KXRAINCHIM settles at O'Hare (CLIORD), not the
     Midway rain_monthly.py was verified on in July;
@@ -725,7 +727,10 @@ def event_fair(event: str, info: dict, now: datetime,
             "cli_date": mtd.get("cli_date"), "stale_cli": bool(mtd.get("stale")),
             "pday": mtd.get("pday"), "notes": mtd.get("notes") or [],
             "horizon_days": sim.get("horizon_days"),
-            "n_segments": sim.get("n_segments")}
+            "n_segments": sim.get("n_segments"),
+            # MODEL GUIDANCE (2026-11-28): days past the NWS horizon a model run priced
+            "model_days": sim.get("model_days", 0), "models": sim.get("models") or [],
+            "model_scale": sim.get("model_scale")}
 
 
 def _read_json(path: str) -> dict:
@@ -861,7 +866,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
             continue
         st.update({k: f[k] for k in ("mtd", "cli_mtd", "cli_date", "stale_cli",
                                      "pday", "notes", "horizon_days", "n_segments")})
-        st.update({k: f[k] for k in ("in_period", "missing_days") if k in f})
+        st.update({k: f[k] for k in ("in_period", "missing_days", "model_days", "models", "model_scale") if k in f})
         state[ev] = st
         for t, p in f["p"].items():
             markets[t] = {"event": ev, "p": p, "boundary": t in f["boundary"],
@@ -878,7 +883,15 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                              "forecast_weight": rm.FORECAST_WEIGHT,
                              "stale_cli_hours": rm.STALE_CLI_HOURS,
                              "period_kernel_sigma": PERIOD_KERNEL_SIGMA,
-                             "period_max_missing_days": PERIOD_MAX_MISSING_DAYS}},
+                             "period_max_missing_days": PERIOD_MAX_MISSING_DAYS,
+                             "model_guide": rm.MODEL_GUIDE,
+                             "model_guide_models": list(rm.MODEL_GUIDE_MODELS),
+                             "model_guide_weights": rm.MODEL_GUIDE_WEIGHTS,
+                             "model_guide_scale": rm.MODEL_GUIDE_SCALE,
+                             "model_guide_sigma": rm.MODEL_GUIDE_SIGMA,
+                             "model_guide_max_hours": rm.MODEL_GUIDE_MAX_HOURS,
+                             "model_guide_station_scale": rm.MODEL_GUIDE_STATION_SCALE,
+                             "model_guide_in_nws": rm.MODEL_GUIDE_IN_NWS}},
                   fh, indent=1, sort_keys=True)
     os.replace(tmp, path)
     return len(events) - len(missing), len(missing)

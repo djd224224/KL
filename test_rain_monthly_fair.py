@@ -12,6 +12,17 @@ from unittest import mock
 import rain_monthly as rm
 import rain_monthly_fair as rmf
 
+# MODEL GUIDANCE (2026-11-28) reads Open-Meteo: no test here touches it unless it says so
+_NO_MODEL = mock.patch.object(rm, "fetch_model_days", lambda c, n: {})
+
+
+def setUpModule():
+    _NO_MODEL.start()
+
+
+def tearDownModule():
+    _NO_MODEL.stop()
+
 NOW = datetime(2026, 10, 1, 22, 0, tzinfo=timezone.utc)
 RULES = ("If the total precipitation at CLIORD in Chicago in Oct 2026 is strictly "
          "greater than {k} inches, then the market resolves to Yes.")
@@ -133,6 +144,7 @@ class TestFair(unittest.TestCase):
                                   "KXRAINCHIM-26OCT-3": round(want[3.0], 4),
                                   "KXRAINCHIM-26OCT-5": round(want[5.0], 4)})
         self.assertEqual(f["boundary"], ["KXRAINCHIM-26OCT-1"])   # 0.97 vs 1.0
+        self.assertEqual((f["model_days"], f["models"]), (0, []))   # a run that priced no day
         self.assertEqual((f["mtd"], f["stale_cli"], f["horizon_days"]), (0.97, False, 3))
 
     def test_a_month_not_started_has_no_to_date_reads(self):
@@ -220,6 +232,29 @@ class TestWriter(unittest.TestCase):
         st = self._read()["event_state"]["KXRAINCHIM-26OCT"]
         self.assertEqual((st["wet"], st["last_wet_at"]), (False, NOW.isoformat()))
         self.assertEqual(self._read()["model"]["boundary_in"], rmf.BOUNDARY_IN)
+
+    def test_the_model_guidance_rides_into_the_file(self):
+        # Jack 2026-11-28: "Yes, build it" -- the event's state says how many days past
+        # the NWS horizon a model run priced, and which runs; the model block its knobs
+        base = self.fair
+
+        def fair(ev, info, now):
+            return dict(base(ev, info, now), model_days=8, models=["ecmwf_ifs025", "gfs_seamless"],
+                        model_scale=0.65)
+        rmf.write_fair_file(self.path, now=NOW, events=self.events, fair_fn=fair,
+                            obs_fn=lambda spec, n: {"wet": False, "obs_time": NOW.isoformat(),
+                                                    "phour": 0.0, "wx": ""})
+        d = self._read()
+        st = d["event_state"]["KXRAINCHIM-26OCT"]
+        self.assertEqual((st["model_days"], st["models"], st["model_scale"]),
+                         (8, ["ecmwf_ifs025", "gfs_seamless"], 0.65))
+        self.assertEqual(d["model"]["model_guide"], rm.MODEL_GUIDE)
+        self.assertEqual(d["model"]["model_guide_models"], list(rm.MODEL_GUIDE_MODELS))
+        self.assertEqual(d["model"]["model_guide_weights"], [list(x) for x in rm.MODEL_GUIDE_WEIGHTS])
+        self.assertEqual(d["model"]["model_guide_sigma"], rm.MODEL_GUIDE_SIGMA)
+        self.assertEqual(d["model"]["model_guide_max_hours"], rm.MODEL_GUIDE_MAX_HOURS)
+        self.assertEqual(d["model"]["model_guide_station_scale"], rm.MODEL_GUIDE_STATION_SCALE)
+        self.assertEqual(d["model"]["model_guide_in_nws"], rm.MODEL_GUIDE_IN_NWS)
 
     def test_a_month_that_has_not_started_reads_dry(self):
         # Jack 2026-11-26 ("make sure ALL the rain month cities would be
