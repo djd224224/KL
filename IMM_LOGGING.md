@@ -49,6 +49,25 @@ Every row carries `run_id` and `config_hash`.
 | `fair_marks_*.jsonl` | 15 min, outside the bot | each fair model's view beside the market's book: does the model beat the price (2026-11-26) |
 | `fair_results_*.jsonl` | per settled market a model priced | the outcome those marks are scored on (2026-11-26) |
 | `fair_raw_*.jsonl.gz` | hourly, when a file changed | the fair files of other shapes, kept whole for a later extractor (2026-11-26) |
+| `toxic_halts_*.jsonl` | per pick-off and per halt | which maker fills were picked off, and what each side / event halt took out (2026-09-29) |
+| `datacenter_counts_*.jsonl` | every Data Center Map read (~3 min a state) | each state's listed count over time, for the year-end fair (2026-10-01) |
+| `openrouter_share_chart_*.jsonl` | per new chart snapshot (~15 min) | OpenRouter's share chart over time, past the fair file's 48h (2026-10-06) |
+| `ca_shadow_*.jsonl` | per Carbon Arc candidate book, hourly or on change | what the empty-book rule (C) and the 1-99 band (D) would quote (2026-10-16; none since 11/26) |
+| `back_of_line_*.jsonl` | per re-queue move | which rungs went to the back of their price's line, and how much size was behind them (2026-10-17) |
+| `risk_dry_*.jsonl` | per side state change, plus a 5-min summary | would dollar worst-case limits block or skew a side (dry, 2026-10-17) |
+| `ca_settled_dry_*.jsonl` | per settled strike, every 30 min (family watch) | what a Carbon Arc settled-strike mode would rest and earn (dry, 2026-11-01) |
+| `ws_tape_*.jsonl` | per taker burst, trip and held fill | other traders' sweeps on the public tape, and the pauses they set off (2026-11-01) |
+| `twin_check_*.jsonl` | when a market's re-price changes | which rungs the twin check moved against their siblings' books (2026-11-11) |
+| `heightened_*.jsonl` | per pull, trip, clear, fill, strike, actor | better prices shown and pulled around us: bait, measured dry (2026-11-14) |
+| `alone_front_*.jsonl` | per trip | sides left holding the reference alone after the other offers left (2026-11-15) |
+| `fair_hold_*.jsonl` | per pull | the orders pulled at once when a live-fair underlying stood aside whole (2026-11-15) |
+| `ws_cand_*.jsonl` | per candidate-breaker trip or held fill | one name's big fill pulling that name's side in every state (2026-11-15) |
+| `natnom_floor_*.jsonl` | when a market's re-price changes | state-primary rungs moved to the national nominee price (2026-11-16) |
+| `ws_group_*.jsonl` | per cross-event group-breaker trip or held fill | the group breaker's trips across events (2026-10-19) |
+| `name_bid_cap_*.jsonl` | when a name's kept / trimmed / off counts change | which names the name bid cap trimmed or turned off (2026-11-16) |
+| `comp_hedge_*.jsonl` | per lock job and its orders | the complement hedge's locks (2026-10-29) |
+| `exchange_pauses_*.jsonl` | per exchange pause episode | when the exchange paused trading, and for how long (2026-10-29) |
+| `bait_stops_*.jsonl` | per bait-fingerprint stop | the bait-fingerprint stop's firings (2026-11-06) |
 
 ### fills
 
@@ -364,6 +383,430 @@ ws_stale_score.py scores the dry trips: our fills in the event inside
 (trip + 2s, trip + hold], marked out, against the event's modelled reward
 for the hold. `IMM_SWEEP_BREAKER=off` writes nothing.
 
+### toxic_halts (2026-09-29)
+
+Written by the toxic-flow halt (`incentive_mm._toxic_confirm`, TOXIC_HALT). A
+non-pad maker fill is judged TOXIC_CONFIRM_SECS (300s) after it against the
+market's mark from that cycle; 5c or more against the fill is a pick-off.
+`kind` is one of:
+
+- `pickoff`: `ticker`, `event`, `side`, `fill_px`, `fill_ts` (Kalshi's),
+  `mark` (cents, at the check) and `exempt` (a mention, election-night or
+  no-halts series: written, never halts). `ts` is the check, not the fill.
+- `side_halt`: the 2nd pick-off on one side inside 24h halts that side for
+  30 min: `until`, `pickoffs`, `window_secs`, and `est_per_day` (half the
+  market's estimated reward: what the halt gives up).
+- `event_halt`: pick-offs on 2+ markets of one event inside 60 min halt the
+  whole event for 30 min: `markets_picked`, `pickoffs`, `window_secs`,
+  `markets_halted`, `est_per_day` (the event's selected markets). The monthly
+  TRUMPSAY quick halt writes this kind too, with `rule: "twk_say"` and `why`.
+
+**Size:** 3-11 KB a day (11/21-11/27). 11/27: 25 rows (20 pick-offs, 4 side
+halts, 1 event halt).
+
+**Readers:** `send_imm_toxic_halts.py` (the 7:15 ET email, task "KL imm
+toxic-halts"; it keeps each day's profit in `toxic_halts_profit.json`, which
+is not a sink), `imm_risk_controls.py` (the 7:00 email's risk block),
+`imm_dashboard.py`, and the review (`sec_adverse`, and watch W-261126-03,
+which counts every row, pick-offs included). `IMM_TOXIC_HALT=0` stops the rule
+and its rows.
+
+### datacenter_counts (2026-10-01)
+
+Written by `datacenter_fair.write_fair_file`, which the bot's `dc-count`
+refresher thread runs every IMM_DC_REFRESH_SECS (180s) for DC_STATES (AZ, CA,
+FL, GA, NY, OH, PA, TX, VA) plus any state with a live program (Jack
+2026-10-01: "start the logger so we can hone the fair value"). It is NOT
+written through `_sink`: no `run_id` / `config_hash`, `ts` is an ISO string,
+and `IMM_ANALYTICS=0` does not stop it. `kind` is one of:
+
+- `read`: `state`, `count` (the page's "We currently have N data centers
+  listed" line, which settles), `title_count`, `operators`, `markets` (the
+  page's market count) and `ms`;
+- `error`: `state`, `err`. The gate's entry then ages out of DC_TTL_SECS and
+  the state stands aside;
+- `detail`: `state`, `count`, `geo_sum`, `geos` ({market slug: count}; it does
+  not always add up to `count`) and `stats` (Data Center Map's operator and MW
+  figures). Written on a state's first read of the UTC day and whenever its
+  count or breakdown changes.
+
+It is the growth history the year-end fair is to be fitted from. The gate has
+no fair yet: it only stands aside on a stale read, after a count change, and
+on a decided strike.
+
+**Size:** 0.56-0.57 MB a day (11/21-11/27). 11/27: 4,050 `read` rows (9
+states) and 21 `detail`.
+
+**Readers:** none (only tests). No switch stops the log alone: the refresher
+runs while `IMM_DC_GATE_ENABLE` and `IMM_DATACENTER_ALLOW` are on, and the gate
+off quotes the family blind.
+
+### openrouter_share_chart (2026-10-06)
+
+Written by `openrouter_share_fair.write_fair_file`, which the bot's
+`share-fair` refresher thread runs every IMM_SHARE_FAIR_REFRESH_SECS (300s;
+120s while a feed has stalled). One row each time OpenRouter's market-share
+chart shows a new `cachedAt`. It is NOT written through `_sink` (no `run_id` /
+`config_hash`; `IMM_ANALYTICS=0` does not stop it), and the file's day is the
+snapshot's `cachedAt` in UTC, not the write time. A row: `t` (the chart's
+`cachedAt`, epoch s), `x` (the first day of the week the chart is counting)
+and `ys` (each author's week-to-date requests, as the chart gives them).
+
+The fair file keeps only the last 48h of snapshots (`chart_hist`), too little
+to fit the run rate or to score the fair; this keeps every one.
+
+**Size:** 27-44 KB a day (11/21-11/27); 94 snapshots on 11/27.
+
+**Readers:** none (only the writer's test). `IMM_SHARE_ARCHIVE_DIR=` (empty)
+turns it off; the default is STATUS_DIR.
+
+### ca_shadow (2026-10-16)
+
+Written by the bot's `_ca_shadow_note`, from `_estimate_candidate_yield`
+(Jack 2026-10-16: "build B2, C and D in shadow mode"). Every Carbon Arc book
+the universe refresh reads goes to `ca_shadow_proposals`, which says what two
+rules WOULD quote; nothing is placed. A market is logged once per
+CA_SHADOW_LOG_SECS (1h), or sooner when its proposal changes. It is NOT
+written through `_sink`: no `run_id` / `config_hash`, `ts` is an ISO string,
+the keys are sorted, and `IMM_ANALYTICS=0` does not stop it. A row:
+
+- `ticker`, `src` (the fair: `live`, else the array's shadow read
+  `array_shadow`), `fair_lo` / `fair_hi` (the fair band, YES cents), `bid` /
+  `ask` (the external touch), `band` (the member price band), `depth` ([YES,
+  NO] contracts), `target`, `pool_day` ($/day);
+- `C`, the empty-book rule (a placeholder-only book; one tick inside each
+  touch the fair clears by IMM_CA_SHADOW_TOL_CENTS, 3c): `sides` and `by_size`
+  ({"200", "1000": `share`, `usd_day`});
+- `D`, the 1-99 band (a touch outside the member band but inside 1-99, joined
+  at the series' size on the side the fair clears): `sides`, `size`, `share`,
+  `usd_day` and `eligible` (the program started on or after 2026-11-01).
+
+It answers whether either rule would have paid, before either goes live.
+
+**Size:** 1-45 KB a day (11/21-11/26; `D` rows only). No row since 04:46Z
+11/26, and no failure line in the bot logs since; the cause is not checked.
+No files 10/28-11/01.
+
+**Readers:** `imm_ca_shadow_report.py` (on demand). `IMM_CA_SHADOW=0` turns it
+off.
+
+### back_of_line (2026-10-17)
+
+Written by the bot's back-of-the-line pass (`_back_of_line_move`,
+BACK_OF_LINE; Jack 2026-10-17: "Build 7, back of the line."). Kalshi fills a
+price level oldest order first, so a rung at the front of a level with other
+makers' size behind it is the first thing a small taker hits. Every 60s the
+cycle plans; between cycles the bot reads the queue positions and, for each
+whole-cent, non-pad rung with at least 20 external contracts (and 25% of the
+level) behind it, amends +1 contract (Kalshi re-queues it at the back) and at
+once -1. One row per move:
+
+- `ts`, `mode` (`on`, the default, or `dry`: logged only), `ticker`,
+  `order_id`, `side`, `px` (YES cents), `rem` (its size);
+- `ahead` (Kalshi's contracts ahead of it), `ext` (the external contracts at
+  its price: the WS book less our own), `behind` (`ext` - `ahead`);
+- `bumps` (the order's earlier moves this run), `plan_age_s`, and with `on`,
+  `ok` (the +1 went) and `restored` (the -1 went).
+
+It answers how many fills our place in the line costs us; Kalshi's queue
+reads are the only record of where our orders stood.
+
+**Size:** 9.6-29.1 MB a day (11/21-11/27, median 20.8 MB; 26-29 MB since
+11/25). 11/27: 79,781 moves, all `on`.
+
+**Readers:** `send_bol_report.py` (the 6:45 ET email, task "KL imm
+back-of-line"; it joins these rows to the orders and fills and keeps
+`bol_report.json`, which the review reads) and the review's data-health
+table. Gzipped after 35 days (see "Retention"). `IMM_BACK_OF_LINE=off` stops
+the moves and the rows.
+
+### risk_dry (2026-10-17)
+
+Written by the bot's dollar worst-case limits and inventory skew (#4/#5 of
+the 10/17 review), dry only: `IMM_RISK_LIMITS=dry` is the default and no `on`
+is built. Between cycles, a pass every 60s asks of each side where our orders
+rest: if that whole side filled, would its event's worst P&L to settlement get
+worse, and past what? A side that adds is `block` (it would put the event or
+its risk group past its limit: max($150, 30 days of its reward) an event,
+max($750, 30 days) a group) or `skew` (the event or group already uses half
+its limit); a side that reduces is `ok`. `ev` is one of:
+
+- `start`: once a run: the limits, `exempt`, `directional`, `events`,
+  `prime_s`;
+- `state`: a side's state changed: `ticker`, `event`, `group`, `side`,
+  `state` (`ok` / `skew` / `block`, or `none` once its orders are gone),
+  `prev`, `by` (`event` or `group`), `px` (its best rung), `rest`, `pos`,
+  `mark`, `w0` / `w1` (the event's worst case now / if the side filled),
+  `lim_e`, `u0e` / `u1e` (its use of the event limit), `side_day` (half the
+  market's reward a day) and `ev_day`. A grouped side adds `g_w0`, `lim_g`,
+  `g_day`, `gdir`, `directional`, `with_dir`, `u0g` / `u1g`; a `block` adds
+  `fit` (the share of the side that would still fit); a change from a held
+  state adds `secs`;
+- `pass`: every 5 min: the counts, `block_day` / `skew_day` (the reward the
+  blocked / skewed sides earn a day), `worst_total`, `exempt_worst`, `groups`
+  (each group's worst, limit, reward a day, long, short, events) and
+  `top_events` (the 15 most over the skew line: [use, event, worst, limit]).
+
+It answers what dollar limits would cost in reward and save in risk, before
+they go live.
+
+**Size:** 4.1-13.4 MB a day (11/21-11/27, median 9.1 MB, up most days).
+Nearly all of it is `state` rows (27,845 of 28,065 on 11/27), and most of
+those are re-entries after a restart: the side states live in memory, so
+each run re-emits every held side as `block` or `skew` from `ok`. 16,664 of
+11/27's 23,322 such rows came within 5 minutes of one of that day's 10 run
+starts. No file for 11/14 (no rows 22:43Z 11/13 - 05:08Z 11/15).
+
+**Readers:** `imm_risk_dry_report.py`, run once on 10/20 by the one-shot task
+"KL risk-dry-report", which unregistered itself after it emailed; nothing
+scheduled has read it since. The review's data-health table sizes it.
+Gzipped after 35 days (see "Retention"). `IMM_RISK_LIMITS=off` stops it.
+
+### ca_settled_dry (2026-11-01)
+
+Written OUTSIDE the bot by `ca_settled_dry.run_pass`: the family watch's
+pass 8 (`imm_family_watch.py`, task "KL imm family-watch", every 30 min; Jack
+2026-11-01: "Yes, both"). For every Carbon Arc brand market with a running
+program whose strike our read already settles (|read - strike| at least a
+per-category margin, the market agreeing), it reads the book from Kalshi's
+public API and prices what a settled-strike mode would rest: a bid joining
+the settled side's best bid, and on the other side a bid at its best only at
+3c or under, else 1c. Nothing is placed, and no `run_id` / `config_hash` is
+written. One row per strike per pass:
+
+- `ts` (epoch s), `t` (ticker), `cat`, `month` (the measurement month), `mu`
+  (the read, with the Cyber Monday factor for November's online card names),
+  `thru` (the read's data-through day), `k` (strike), `need` (the margin it
+  cleared), `side` (the settled side, `yes` / `no`);
+- `mid` (the settled side's mid), `rpx` (the settled side's best bid, joined),
+  `wpx` (the other side's price), `usd` (the program's $/day) and `est` (the
+  bot's reward share at each size pair, settled/other: `20/20`, `20/1000`,
+  `150/1000`).
+
+It answers how much of the late-month Carbon Arc pool, which pays mostly
+while the bot is out, a settled-strike mode would earn.
+
+**Size:** 4.2-6.4 MB a day (11/21-11/27), rising through the month as more
+strikes settle: 48 passes a day, ~340 strikes a pass on 11/21, ~520 on 11/27.
+
+**Readers:** `python ca_settled_dry.py --report` (on demand; it adds the fills
+the public tape would have given). `imm_family_watch.py --no-ca-settled` skips
+the pass.
+
+### ws_tape (2026-11-01)
+
+Written by the bot's tape trigger (`_tape_close`, `_tape_trip`,
+`_tape_note_fill`; TAPE_TRIGGER; Jack 2026-11-01: "build this"). A second
+WebSocket carries Kalshi's public trade channel for the markets the book feed
+watches; prints by one taker side on one market no more than 1s apart are one
+burst. Live it runs as `IMM_TAPE_TRIGGER=ab` with `IMM_TAPE_AB_FRAC=1` (every
+window pauses since 11/06): a burst of 100+ contracts (200+ on a wave's
+series) in an event we rest in pulls our orders there and holds them 60s.
+`ev` is one of:
+
+- `burst`: every burst of 10+ contracts, once it goes quiet: `ticker`,
+  `event`, `group`, `taker_side`, `hits` (the side of ours it takes: `ask`
+  for a YES taker), `count`, `levels`, `px_first` / `px_last` / `px_lo` /
+  `px_hi`, `t0` / `t1` (first / last print), `prints`, `own_ct` (our fills in
+  it) and `trip` (null; `none` = it crossed the line with nothing of ours
+  there; else the trip's `mode`);
+- `trip`: the burst crossed the line, mid-sweep: `mode` (`on`, `dry`, `held` =
+  already dark, `inside` = an open window, `group_only`, `exempt` = a mention
+  series), the burst's fields, `lag_s` (from its first print), `cross_lag_s`
+  (from the crossing print), `hold_s`, `group_orders`, `markets`, `event_day`
+  (the event's modelled reward a day) and `pull` ([ticker, order_id, side,
+  px, remaining]); in the A/B also `ab` (`pause` / `control`), `ab_frac`,
+  `window_at`, `until`, `cross_tid`, and `ab_u` (a new window) or `extend`;
+- `held_fill`: a fill of ours inside a trip's window: `scope` (`event`, or
+  `group` for the risk group's other events), `order_id`, `side`, `px`,
+  `count`, `fill_ts`, `trade_id`, `trip_ts`, `since_trip_s` (negative = the
+  same sweep, which no pull beats), `trip_ticker`, `trip_event`, `ab`.
+
+It answers whether pulling on other traders' sweeps saves more than the
+reward it gives up.
+
+**Size:** 1.6-2.9 MB a day (11/21-11/27). 11/27: 1,946 bursts, 686 trips (488
+`on`), 16 held fills.
+
+**Readers:** `imm_tape_ab_report.py` through `send_tape_ab_report.py` (task
+"KL imm tape-ab", disabled; it last ran 11/08), `imm_tape_report.py` (on
+demand) and the review's data-health table. `IMM_TAPE_TRIGGER=off` drops the tape feed and
+the rows.
+
+### twin_check (2026-11-11)
+
+Written by the bot's twin check (`_twin_note`, TWIN_CHECK_MODE; Jack
+2026-11-11: "make sure the quotes on each side make sense relative to each
+other"). In a mutually exclusive event our YES bid rests at most 100 - the
+siblings' summed YES-bid references + 2c, and in a two-market election pair
+our YES ask at least the twin's NO-bid reference - 2c (each sibling's external
+book walked to target/5). It runs after every path that adds a rung; a rung
+past its bound is re-priced at it. One row when what it re-prices on a market changes,
+not every cycle:
+
+- `ts`, `mode` (`on` / `dry`), `ticker`, `side`;
+- `from` / `to` (the side's best rung before / after, YES cents; `to` null =
+  the bound is outside 1-99c and the side rests nothing);
+- `cap` (the bid cap), `floor` (the ask floor), `sibs` (siblings in the group)
+  and `books` (those with a WS book).
+
+It answers which rungs a sibling's book moved, and how far.
+
+**Size:** 10-45 KB a day (11/21-11/27); 173 rows on 11/27 (137 bids, 36
+asks).
+
+**Readers:** none (only tests). `IMM_TWIN_CHECK=off` stops the check and its
+rows; `dry` logs without re-pricing.
+
+### heightened (2026-11-14)
+
+Written by the bot's heightened bait mode, dry (`_hz_emit`; the detector is
+`imm_heightened.HeightenedWatch`; Jack 2026-11-13: "Build it dry"). Every
+second the WS books of markets in events we rest in are read with our own
+orders netted out. A side's external reference (target/5) that improves and
+reverts inside 120s with no print at the better price is a pull. A pull
+COUNTS only at 10c+ over its base, having stood 10s+, outside the exempt
+series (mentions, crypto, *EVENT strikes), and followed by our rung. Three
+counted pulls in 30 min on a market (or across an event) open a window 60 min
+past the last pull (a second trip the same ET day: to ET midnight). No quote
+changes; every row has `mode: "dry"`. `ev` is one of:
+
+- `pull` (counted ones only): `ticker`, `event`, `side`, `base` / `px` /
+  `after` (YES cents: before, the better price, after), `gain_c`, `life_s`,
+  `size`, `added`, `joined`, `followed`, `n_market` / `n_event` (pulls in the
+  window), `exempt`;
+- `trip`: `key` (`m|<ticker>` or `e|<event>`), `scope`, `ticker`, `event`,
+  `until`, `trips_today`, `to_midnight`, `exempt`, `markets` and `pulls` (the
+  pulls that tripped it);
+- `clear`: a window ends: `key`, `scope`, `since`, `until`, `dur_min`,
+  `pulls`, `fills`, `fill_ct`;
+- `fill`: our maker fill inside a window: `px`, `count`, `order_id`, `scope`,
+  `key`, `trip_ts`, `since_trip_s`, `side_pulled`;
+- `strike`: our fill within 120s after a counted pull on its side, better than
+  the pull's base: `pull_ts`, `since_pull_s`, `pull_px`, `pull_base`;
+- `actor`: a level in the event grew by exactly a pulled size (bait lots
+  repeat): `ticker`, `event`, `side`, `px`, `size`, `first_seen_ts`.
+
+It answers whether our fills inside the windows lose more than the reward the
+windows hold: the go / no-go pre-registered in `imm_heightened.py`.
+
+**Size:** 0.05-12.7 MB a day (11/21-11/27). The swing is the `actor` rows:
+15,896 of 16,111 rows on 11/26, 121 of 177 on 11/27. 11/27: 43 pulls, 6
+trips.
+
+**Readers:** `imm_heightened_report.py` (on demand), the review's watch
+W-261127-02 (at least one `trip` a day) and its data-health table.
+`IMM_HEIGHTENED=off` stops it.
+
+### alone_front (2026-11-15)
+
+Written by the bot's alone-front guard (`_alone_front_note`; Jack 2026-11-14:
+"Yes, build it"). The at-reference price is read off the full book, our own
+orders in it, so a rung that rested beside other offers stays put when they
+leave, and its own size then makes the reference. A side trips when the full
+book's reference sits 10c+ ahead of the reference the book sets without our
+orders, and inside the last 60 min that outside reference stood within 1c of
+our price: the others were with us and left. `on` rests the side at the
+outside reference (or stands it aside when there is none); `dry` logs. Live:
+`on` on wave-listed markets (IMM_ALONE_FRONT_PVD), `dry` on every other market
+(IMM_ALONE_FRONT). One row per trip, once per episode:
+
+- `ts`, `mode`, `ticker`, `event`, `side`;
+- `rest` (YES cents, where the side rests), `ext_ref` (YES cents, the outside
+  reference; null = the outside book no longer reaches target/5), `gap`
+  (cents);
+- `own_n` (our contracts at `rest` or better) and `target`.
+
+It answers how often our own size holds a deserted front, and where the
+outside book would put it.
+
+**Size:** 3-50 KB a day (11/21-11/27); 200 rows on 11/27, all `dry`. `on` rows
+are rare: 362 on 11/19, 0-8 a day since.
+
+**Readers:** none (only tests). `IMM_ALONE_FRONT=off` and
+`IMM_ALONE_FRONT_PVD=off` stop it.
+
+### fair_hold (2026-11-15)
+
+Written by the bot's fair hold pull (`_fair_hold_pull`, FAIR_HOLD_PULL; Jack
+2026-11-15: "build these to generalize into the market-wave skill"). A
+live-fair underlying -- a coin of the crypto event fair, an FX / metals series
+of the FX event fair, a listed combo event -- in its jump hold, or priced off
+a read older than its gate's TTL, has every order on it pulled at the feed's
+next look, in batches, instead of strike by strike. One row per pull:
+
+- `ev`: `pull` when the episode starts, `repull` when orders rest there again
+  while it lasts (none written yet);
+- `ts`, `underlying` ("fx KXUSDCADEVENT", "crypto BTC", "lcombo <event>"),
+  `why` ("KXUSDCADEVENT source price is 180s old"), `since_s` (since the
+  episode began);
+- `orders`, `cancelled`, `markets`, `secs` (how long the pull took).
+
+It answers how often a whole underlying goes dark, why, and how fast its
+orders came off.
+
+**Size:** 0.2-9 KB a day (11/21-11/27); no file on a day with no pull (11/19,
+11/23). 5 pulls on 11/27.
+
+**Readers:** none (only tests); the same counts are in the status file's
+`fair_hold_pull` block. `IMM_FAIR_HOLD_PULL=off` stops the pulls and the rows
+(the gates still stand strikes aside one by one).
+
+### ws_cand (2026-11-15)
+
+Written by the bot's candidate breaker (`_cand_note_fill`, CAND_BREAKER,
+default `on`; Jack 2026-11-15: "build both", after the Mark Kelly run). A maker
+fill of 200+ on a candidate market of a per-state series
+(KXDPRESPRIMARY-28AK-MKEL: series + name code) holds that name's same side in
+every state for 10 min and pulls those orders at once. `ev` is one of:
+
+- `trip`: `mode` (`on` / `dry`), `series`, `name`, `side`, `ticker`, `event`,
+  `order_id`, `px`, `count`, `fill_ts`, `trade_id` (the fill that tripped it),
+  `hold_s`, `states` (how many other states' events the pull covers) and
+  `pull` ([ticker, order_id, px, remaining]);
+- `held_fill`: a fill of ours on that name and side inside the hold:
+  `series`, `name`, `side`, `ticker`, `order_id`, `px`, `count`, `fill_ts`,
+  `trade_id`.
+
+It answers whether a name's first big fill is the start of a cross-state
+sweep (11/15: a taker bought Kelly YES at 2c state by state, 1,600 of our
+contracts).
+
+**Size:** 2-37 KB a day (11/21-11/27); a day with no trip writes no file
+(11/26). 7 trips on 11/27.
+
+**Readers:** none of its rows. The review's data-health table checks a missing
+day against the bot log's "candidate breaker (on|dry):" lines (R-261126-06).
+`IMM_CAND_BREAKER=off` stops it; `dry` logs without pulling.
+
+### natnom_floor (2026-11-16)
+
+Written by the bot's national nominee floor and bid ceiling (`_natnom_note`,
+`_natnom_bid_note`; Jack 2026-11-16: "Yes, build it"; the ceiling 2026-11-19:
+"build it, with a 6c buffer"). On a state-primary market (IMM_NATNOM_EVENTS:
+KXRPRESPRIMARY -> KXPRESNOMR-28, KXDPRESPRIMARY -> KXPRESNOMD-28) our YES ask
+rests at least the national nominee market's YES bid + IMM_NATNOM_FLOOR_ADJ_C
+(-1.5c live), and our YES bid at most its YES ask + 6c (its bid when it has no
+ask; not on a market where we are short YES). A rung past it is re-priced at
+it. One row when what it re-prices on a market changes:
+
+- `ts`, `mode` (`on` / `dry`), `ticker`, `side`, `from` / `to` (the side's
+  best rung before / after, YES cents; `to` null = not resting), `national`
+  (the national market);
+- ask rows: `floor`, `national_bid`;
+- bid rows: `ceiling`, `national_ref` (the national price it is built on) and
+  `ref` (`ask`, or `bid` when the national market had no ask).
+
+It answers which state rungs the national price moved, and by how much (11/16:
+a taker bought DeSantis YES at 13c in 30 states, 9,000 of our contracts, while
+the national market traded 15/16c).
+
+**Size:** 39-153 KB a day (11/21-11/27); 583 rows on 11/27 (576 asks, 7
+bids).
+
+**Readers:** none (only tests). `IMM_NATNOM_FLOOR=off` and
+`IMM_NATNOM_BID_CEIL=off` stop it; `dry` logs without re-pricing.
+
 ### The `risk:` log line (2026-10-03)
 
 Not a sink: one bot-log line per FULL cycle, right after the cycle summary,
@@ -503,6 +946,12 @@ bot: `IMM_LOG_RETENTION=0` (in the task's environment) or a
 task's environment) stops it.
 
 ## Still open
+
+- Four writers bypass `_sink`, so their rows carry no `run_id` / `config_hash` and
+  `IMM_ANALYTICS=0` does not stop them (the Guarantees above hold for `_sink` rows only):
+  `ca_shadow` (a direct write in the bot), `datacenter_counts` (datacenter_fair.py, a bot
+  thread), `openrouter_share_chart` (openrouter_share_fair.py, a bot thread) and
+  `ca_settled_dry` (ca_settled_dry.py, the family watch). Found 2026-11-28 (R-261124-16).
 
 - **Storage.** The book log roughly doubles IMM's disk growth (~385 MB/day
   before it; ESTIMATED 100-200 MB/day more for `book_depth`, possibly higher),
