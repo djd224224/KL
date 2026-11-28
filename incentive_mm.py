@@ -11225,14 +11225,28 @@ def pvd_path() -> str:
 
 def pvd_entry(ticker: str, now_utc: Optional[datetime] = None) -> Optional[dict]:
     """The market's post-vote dead-book entry while its stop is ahead, else
-    None (and always None under IMM_PVD=0)."""
+    None (and always None under IMM_PVD=0, or for a wave entry of a
+    news-driven out series)."""
     if not PVD_ENABLE or not ticker:
         return None
     e = PVD_MARKETS.get(ticker)
     if e is None:
         return None
     now_utc = now_utc or datetime.now(timezone.utc)
-    return e if now_utc < e["stop"] else None
+    if now_utc >= e["stop"]:
+        return None
+    # ...AND OFF EVERY WAVE WHEN NEWS-DRIVEN (Jack 2026-11-28: "Waves should also
+    # not include these", of the Politics family's news-driven out series, after
+    # two wave-listed markets of them still quoted both sides): a wave entry of a
+    # series on the out-list (politics_news_out) reads as off the list, as if its
+    # stop had passed. It quotes nothing; a held one is closed by the waves'
+    # unwind (_wave_unwind_manage, under UNWIND_ONLY_WAVES) as any ended wave
+    # market is. Read live, so a series that goes out mid-period leaves its wave
+    # at once. A cheap-side book is no wave: it stays.
+    if POLITICS_NEWS_OUT and not e.get("cheap") \
+            and politics_news_out(series_of(ticker)) is not None:
+        return None
+    return e
 
 
 # CHEAP-SIDE BOOKS (Jack 2026-11-08: "scan incentive rewards markets, with far
@@ -13053,7 +13067,11 @@ def politics_auto_series(series: str) -> bool:
 # of the family's $253 of modelled accrual that period. An out series quotes
 # nothing and its positions ride (as under IMM_POLITICS_AUTO=0). The
 # enrollment pass never takes it back, and the family watch calls it DON'T
-# QUOTE. IMM_POLITICS_NEWS_KEEP=S1,S2 keeps a series in whatever its evidence
+# QUOTE. No wave quotes it either (pvd_entry; Jack 2026-11-28: "Waves should
+# also not include these"): pvd_scan lists none of its markets, wave_detect
+# calls it CHECK, and a held wave market of it is only closed by the waves'
+# unwind. The first live run (14:53Z 11/28) took 37 of the 70 members out.
+# IMM_POLITICS_NEWS_KEEP=S1,S2 keeps a series in whatever its evidence
 # (Jack's word); IMM_POLITICS_NEWS_GUARD=0 turns the rule off (the files stay
 # on disk, unread).
 POLITICS_NEWS_GUARD = os.environ.get("IMM_POLITICS_NEWS_GUARD", "1") != "0"
@@ -13109,8 +13127,11 @@ def load_politics_news_out() -> int:
     POLITICS_NEWS_OUT.clear()
     POLITICS_NEWS_OUT.update(fresh)
     if changed:
+        off = politics_news_wave_markets()
         log(f"[IMM] politics news-driven out: {len(fresh)} series "
-            f"({changed} changed)")
+            f"({changed} changed)"
+            + (f"; {len(off)} live wave-list market(s) of them off their wave: "
+               f"{', '.join(off[:8])}{' ...' if len(off) > 8 else ''}" if off else ""))
     return changed
 
 
@@ -13121,6 +13142,63 @@ def politics_news_out(series: str) -> Optional[dict]:
     if not POLITICS_NEWS_GUARD or series in POLITICS_NEWS_KEEP:
         return None
     return POLITICS_NEWS_OUT.get(series)
+
+
+def politics_news_wave_markets(now_utc: Optional[datetime] = None) -> List[str]:
+    """The live wave entries (not cheap-side books) of news-driven out series:
+    what pvd_entry reads as off their wave."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    return sorted(t for t, e in PVD_MARKETS.items()
+                  if not e.get("cheap") and now_utc < e["stop"]
+                  and politics_news_out(series_of(t)) is not None)
+
+
+# THE WAVE TOOLS READ THE SAME LIST (Jack 2026-11-28: "Waves should also not
+# include these"): pvd_scan lists no market of an out series (no relight, no
+# new listing), wave_detect calls the series CHECK ("news-driven"), and the
+# dark check names its listed markets as off on purpose. Those tools import
+# this module WITHOUT the launcher's env, so politics_news_wave_out first takes
+# IMM_POLITICS_NEWS_KEEP / IMM_POLITICS_NEWS_GUARD from run_incentive_mm.ps1's
+# $ProbeEnv for whichever of the two this process does not set itself (as
+# imm_quote_gaps mirrors every launcher var): a series Jack keeps in stays in
+# for the tools too.
+POLITICS_NEWS_LAUNCHER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                      "run_incentive_mm.ps1")
+
+
+def politics_news_switches_from_launcher(path: Optional[str] = None) -> Dict[str, str]:
+    """Apply the launcher's IMM_POLITICS_NEWS_KEEP / IMM_POLITICS_NEWS_GUARD to
+    this process where its own env does not set them; what it applied."""
+    global POLITICS_NEWS_KEEP, POLITICS_NEWS_GUARD
+    applied: Dict[str, str] = {}
+    try:
+        with open(path or POLITICS_NEWS_LAUNCHER, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return applied
+    pairs: Dict[str, str] = {}
+    for chunk in re.findall(r'\$ProbeEnv\s*=\s*"(set .*?)"', text, re.S):
+        for name, val in re.findall(r"set ([A-Za-z_][A-Za-z0-9_]*)=([^&]*)&&", chunk):
+            pairs[name] = val
+    for name in ("IMM_POLITICS_NEWS_KEEP", "IMM_POLITICS_NEWS_GUARD"):
+        if name not in os.environ and name in pairs:
+            applied[name] = pairs[name]
+    if "IMM_POLITICS_NEWS_GUARD" in applied:
+        POLITICS_NEWS_GUARD = applied["IMM_POLITICS_NEWS_GUARD"].strip() != "0"
+    if "IMM_POLITICS_NEWS_KEEP" in applied:
+        POLITICS_NEWS_KEEP = frozenset(
+            s.strip() for s in applied["IMM_POLITICS_NEWS_KEEP"].split(",") if s.strip())
+    return applied
+
+
+def politics_news_wave_out(series: str) -> Optional[dict]:
+    """For the wave tools: politics_news_out on the current files, with the
+    launcher's switches read once a process."""
+    if not _politics_news_state.get("launcher"):
+        _politics_news_state["launcher"] = True
+        politics_news_switches_from_launcher()
+    load_politics_news_out()
+    return politics_news_out(series)
 
 
 def politics_news_fill_out(count: float, left, rem, pos_before: float,

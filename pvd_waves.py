@@ -2467,8 +2467,45 @@ def _ts_of(s) -> "float | None":
         tzinfo=timezone.utc).timestamp()
 
 
+_NEWS_OUT: dict = {}
+
+
+def news_out_since(series: str) -> "str | None":
+    """POLITICS: NEWS-DRIVEN OUT (Jack 2026-11-28: "Waves should also not include these"):
+    the day `series` went out of the Politics family as news-driven -- the bot reads its
+    wave entries as off their wave -- else None. The two out-lists are read once a
+    process; the bot's own rule (incentive_mm.politics_news_wave_out: Jack's keep list,
+    the switch) decides only for a series on them, so nothing else imports the bot."""
+    if "names" not in _NEWS_OUT:
+        names = set()
+        for f in ("politics_news_out.json", "politics_news_fills.json"):
+            try:
+                with open(os.path.join(INC, f), encoding="utf-8") as fh:
+                    names |= set(((json.load(fh) or {}).get("series") or {}))
+            except (OSError, ValueError, AttributeError):
+                pass
+        _NEWS_OUT["names"] = names
+    if series not in _NEWS_OUT["names"]:
+        return None
+    if series not in _NEWS_OUT:
+        try:
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):
+                import incentive_mm as imm          # noqa: E402  (reads only)
+            ev = imm.politics_news_wave_out(series)
+        except Exception:                           # noqa: BLE001  (a label only)
+            ev = None
+        _NEWS_OUT[series] = str((ev or {}).get("at") or "?")[:10] if ev is not None else None
+    return _NEWS_OUT[series]
+
+
 def dark_off_reason(e: dict, wave: "str | None", reg: dict) -> "str | None":
     """Why a listed market rests nothing ON PURPOSE (not a dark alert), else None."""
+    since = news_out_since(str(e.get("event") or "").split("-")[0])
+    if since:
+        return (f"news-driven: out of the Politics family since {since}, off every wave "
+                f"(Jack 11/28; a held one rests only the waves' close)")
     tp = e.get("tpause") if isinstance(e.get("tpause"), dict) else None
     if tp and tp.get("mode") == "off":
         return f"paused on purpose (--pause-at {e.get('tpause', {}).get('pc', '?')}c)"

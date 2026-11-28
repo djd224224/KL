@@ -35661,6 +35661,145 @@ class TestPoliticsNewsOut(unittest.TestCase):
         self.assertEqual(word, "")
 
 
+class TestPoliticsNewsOffWaves(unittest.TestCase):
+    """Jack 2026-11-28: "Waves should also not include these" -- the Politics
+    family's news-driven out series quote nothing on a wave either. After the
+    family rule went live, KXDCSTATEHOODHOUSE-26NOV and
+    KXPRSTATEHOUSE-26NOV-27JUL01 (w1111-pol) still quoted both sides."""
+    T, T2 = "KXGOOD-99DEC31-A", "KXGOOD-99DEC31-B"
+
+    def setUp(self):
+        _ens_1103_on(self)     # the list skips a session's series (11/04 build)
+        p = mock.patch.object(imm, "PVD_OFF_USUAL_COLD", False)
+        p.start()
+        self.addCleanup(p.stop)
+
+        def reset():
+            imm.POLITICS_NEWS_OUT.clear()
+            imm._politics_news_state["mtimes"] = (None, None)
+            for path in imm.politics_news_paths():
+                if os.path.exists(path):
+                    os.remove(path)
+        reset()
+        self.addCleanup(reset)
+
+    def tearDown(self):
+        try:
+            os.remove(imm.pvd_path())
+        except FileNotFoundError:
+            pass
+        imm._pvd_state["mtime"] = 0.0
+        imm.load_pvd_markets()
+        imm.PVD_REMOVED.clear()
+        _clean_persist()
+
+    def _write(self, markets, stop=None):
+        stop = stop or (datetime.now(timezone.utc) + timedelta(hours=6))
+        with open(imm.pvd_path(), "w", encoding="utf-8") as f:
+            json.dump({"stop": stop.strftime("%Y-%m-%dT%H:%M:%SZ"), "markets": markets}, f)
+        imm._pvd_state["mtime"] = 0.0
+        imm.load_pvd_markets()
+
+    def _out(self, series):
+        with open(imm.politics_news_paths()[0], "w", encoding="utf-8") as f:
+            json.dump({"series": {s: {"at": "2026-11-28T14:53:00+00:00", "source": "tape",
+                                      "why": f"{s}: a news move"} for s in series}}, f)
+        imm._politics_news_state["mtimes"] = (None, None)
+        return imm.load_politics_news_out()
+
+    def test_a_wave_entry_of_an_out_series_is_off_its_wave(self):
+        self._write({self.T: {"bid_max": 49, "ask_min": 51, "size": 200}})
+        self.assertIsNotNone(imm.pvd_entry(self.T))
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            self.assertEqual(self._out(["KXGOOD"]), 1)
+        self.assertTrue(any("1 live wave-list market(s) of them off their wave: KXGOOD-99DEC31-A"
+                            in x for x in lines), lines)
+        self.assertIsNone(imm.pvd_entry(self.T))
+        self.assertIsNone(imm.wave_entry(self.T))
+        self.assertEqual(imm.politics_news_wave_markets(), [self.T])
+        self.assertIn(self.T, imm.PVD_MARKETS)          # still listed: a held one still closes
+        # Jack's keep list and the switch put it back on its wave
+        with mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset({"KXGOOD"})):
+            self.assertIsNotNone(imm.pvd_entry(self.T))
+        with mock.patch.object(imm, "POLITICS_NEWS_GUARD", False):
+            self.assertIsNotNone(imm.pvd_entry(self.T))
+        # a cheap-side book is no wave: it stays
+        imm.PVD_MARKETS[self.T2] = dict(imm.PVD_MARKETS[self.T], cheap=True)
+        self.assertIsNotNone(imm.cheap_entry(self.T2))
+        self.assertEqual(imm.politics_news_wave_markets(), [self.T])
+        # another series' entry is untouched, and the list gone takes nothing off
+        self._out(["KXOTHER"])
+        self.assertIsNotNone(imm.pvd_entry(self.T))
+        self.assertEqual(imm.politics_news_wave_markets(), [])
+
+    def test_flat_it_quotes_nothing_held_it_only_closes(self):
+        def run(pos, avg, out=True, flag=False):
+            _clean_persist()
+            self._write({self.T: {"bid_max": 49, "ask_min": 51, "size": 200}})
+            for path in imm.politics_news_paths():
+                if os.path.exists(path):
+                    os.remove(path)
+            imm.POLITICS_NEWS_OUT.clear()
+            imm._politics_news_state["mtimes"] = (None, None)
+            if out:
+                self._out(["KXGOOD"])
+            c = FakeClient()
+            bot = IncentiveMarketMaker(client=c, live=False)
+            if pos:
+                bot.pnl.pos[self.T], bot.pnl.avg[self.T] = pos, avg
+                c.positions[self.T] = pos
+            if flag:
+                open(imm.UNWIND_WAVES_ONLY_FILE, "w").close()
+            try:
+                # the box's allowlist: off its wave, no family admits it (11/28: none of the 37)
+                with mock.patch.object(imm, "log", lambda *a, **k: None),                         mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+                    bot.run_cycle()
+            finally:
+                if os.path.exists(imm.UNWIND_WAVES_ONLY_FILE):
+                    os.remove(imm.UNWIND_WAVES_ONLY_FILE)
+            return bot, sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                               for o in bot.state.sim_orders.values() if o["ticker"] == self.T)
+        # in: the listed market quotes both sides
+        _b, orders = run(0.0, None, out=False)
+        self.assertEqual({s for s, _p, _n in orders}, {"bid", "ask"}, orders)
+        # out, flat: nothing (the 11/28 KXDCSTATEHOODHOUSE-26NOV case)
+        bot, orders = run(0.0, None)
+        self.assertEqual(orders, [])
+        self.assertNotIn(self.T, bot.state.selected)
+        # out, held, the waves' switch on (as on the box): the close alone, at cost
+        bot, orders = run(-80.0, 45.0, flag=True)
+        self.assertIn(self.T, bot._wave_unwind)
+        self.assertEqual(orders, [("bid", 45, 80.0)])
+        # ...and without the switch it rides, like any ended wave market
+        self.assertEqual(run(-80.0, 45.0)[1], [])
+
+    def test_the_tools_take_the_launchers_switches(self):
+        td = tempfile.TemporaryDirectory(prefix="imm_launch_")
+        self.addCleanup(td.cleanup)
+        path = os.path.join(td.name, "run_incentive_mm.ps1")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('$ProbeEnv = ""\nif ($Probe) {\n    $ProbeEnv = "set IMM_LEVELS=0:20&& '
+                    'set IMM_POLITICS_NEWS_KEEP=KXA, KXB&& set IMM_POLITICS_NEWS_GUARD=0&&"\n}\n')
+        env = {k: v for k, v in os.environ.items() if not k.startswith("IMM_POLITICS_NEWS_")}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset()), \
+                mock.patch.object(imm, "POLITICS_NEWS_GUARD", True):
+            self.assertEqual(imm.politics_news_switches_from_launcher(path),
+                             {"IMM_POLITICS_NEWS_KEEP": "KXA, KXB", "IMM_POLITICS_NEWS_GUARD": "0"})
+            self.assertEqual(imm.POLITICS_NEWS_KEEP, frozenset({"KXA", "KXB"}))
+            self.assertFalse(imm.POLITICS_NEWS_GUARD)
+        # this process's own env wins: nothing taken
+        with mock.patch.dict(os.environ, {"IMM_POLITICS_NEWS_KEEP": "", "IMM_POLITICS_NEWS_GUARD": "1"}), \
+                mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset()), \
+                mock.patch.object(imm, "POLITICS_NEWS_GUARD", True):
+            self.assertEqual(imm.politics_news_switches_from_launcher(path), {})
+            self.assertEqual(imm.POLITICS_NEWS_KEEP, frozenset())
+            self.assertTrue(imm.POLITICS_NEWS_GUARD)
+        self.assertEqual(imm.politics_news_switches_from_launcher(
+            os.path.join(td.name, "missing.ps1")), {})
+
+
 class TestElectionTermEnd(unittest.TestCase):
     """Jack 2026-10-28, of KXJAPANHOUSE-30FEB07 ("Next Japanese general
     election winner?", dark because no vote was called): "date it to term

@@ -336,6 +336,8 @@ def start_windows(markets: dict, minutes: float = WINDOW_MIN) -> list:
 def quick_verdict(s: str, tick: list, ctx: dict, min_events: int, at: datetime) -> str:
     """The verdicts judge() reaches without a Kalshi read ('' = read the markets first)."""
     n = len(tick)
+    if imm.politics_news_wave_out(s) is not None:
+        return "CHECK"     # news-driven, out of the Politics family: off every wave (judge says why)
     if sum(1 for t in tick if t in ctx["listed"]) >= 0.5 * n or registry_wave(ctx, s, at):
         return "LISTED"
     if sum(1 for t in tick if t in ctx["quoted"]) >= 0.5 * n:
@@ -421,7 +423,15 @@ def judge(s: str, g: dict, ms: dict, meta: dict, ctx: dict, a, now: datetime) ->
     why = []
     reg_w = registry_wave(ctx, s, now)
     dated = ""
-    if n_list >= 0.5 * len(tick) or reg_w:
+    nout = imm.politics_news_wave_out(s)
+    if nout is not None:
+        # POLITICS: NEWS-DRIVEN OUT (Jack 2026-11-28: "Waves should also not include
+        # these"): pvd_scan never lists it, the bot reads its entries as off their wave
+        verdict = "CHECK"
+        reg_w = ""                  # no relight: pass 7 lists none of it
+        why.append(f"news-driven: out of the Politics family since "
+                   f"{str(nout.get('at') or '?')[:10]}, off every wave")
+    elif n_list >= 0.5 * len(tick) or reg_w:
         verdict = "LISTED"
         if reg_w and n_list < 0.5 * len(tick):
             # not on the list now: a new period after a gap, which pass 7 lists at the start

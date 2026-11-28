@@ -153,6 +153,15 @@ import send_imm_new_programs as snp             # noqa: E402
 _loc = threading.local()
 
 
+def news_driven_out(s: str) -> bool:
+    """POLITICS: NEWS-DRIVEN OUT reaches the waves (Jack 2026-11-28: "Waves should also
+    not include these"): a series out of the Politics family as news-driven or easily
+    picked off (incentive_mm.politics_news_wave_out) is never listed -- not relit, not
+    newly listed. Entries it has now stay on the list: the bot reads them as off their
+    wave, so a held one is still closed by the waves' unwind."""
+    return imm.politics_news_wave_out(s) is not None
+
+
 def log(msg: str) -> None:
     line = f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ')} {msg}"
     print(line, flush=True)
@@ -252,6 +261,7 @@ def scan(write: bool) -> int:
     L = cur.setdefault("markets", {})
     cands, series_ok = {}, {}
     n_listed_cur = n_old_wave = n_stopped = 0
+    news_out = []                   # series out of the Politics family as news-driven
     # markets Jack stopped by hand ("stopped": {ticker: {"at", "reason", "entry"}},
     # which the bot never reads): left alone until a program period starting
     # after the stop relights them
@@ -262,6 +272,9 @@ def scan(write: bool) -> int:
             member = (any(s.startswith(x) for x in SERIES_PREFIXES) if SERIES_PREFIXES
                       else imm.election_series(s))
             series_ok[s] = member and not imm.series_blocklisted(s)
+            if series_ok[s] and news_driven_out(s):
+                series_ok[s] = False
+                news_out.append(s)
         if not series_ok[s]:
             continue
         e = L.get(t)
@@ -285,6 +298,9 @@ def scan(write: bool) -> int:
         if hrs < 1 or pr["pd"] * hrs / 24 < BAR:
             continue                        # can't reach the bar even with the whole pool
         cands[t] = pr
+    if news_out:
+        log(f"news-driven, out of the Politics family: {len(news_out)} series not listed "
+            f"({', '.join(sorted(news_out)[:10])}{' ...' if len(news_out) > 10 else ''})")
     n_ext = sum(1 for t in cands if cands[t].get("extend"))
     n_relit = sum(1 for t in cands if t in L) - n_ext
     summary.update(programs=len(progs), listed_current=n_listed_cur, old_wave_skipped=n_old_wave,
