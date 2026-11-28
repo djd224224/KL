@@ -733,6 +733,78 @@ def sec_attribution(day: date) -> dict:
     }
 
 
+EXIT_TOP = 25          # the exit book's rows in the pack, the largest losses first
+
+
+def sec_exits(day: date) -> dict:
+    """The exit book (R-261125-07): every market the bot still holds whose
+    series had no paying pool on the day -- its position, average cost, mark,
+    the contracts the day's fills closed, and the days to flat at that rate --
+    so the pack says whether an exit is working. MEASURED: the bot's newest
+    position snapshot (marks sink) and the day's fills; "no paying pool" is the
+    hourly moat's pool at 0 in every hour the series appears, or the series
+    absent from it (nothing rests: riding to settlement). 11/27: two House
+    races shed exactly 175 contracts each, at a loss, and nothing said whether
+    the exit was working."""
+    import imm_quoted_windows as qw
+    ensure_hourly(day)             # the day's hourly moat (memoised: the moat section reuses it)
+    snap, snap_at = qw.latest_snapshot(STATUS_DIR, time.time())
+    paid, seen = set(), set()
+    p = hourly_path(day.isoformat())
+    try:
+        with open(p, encoding="utf-8", newline="") as fh:
+            for r in csv.DictReader(fh):
+                s = r.get("series") or ""
+                seen.add(s)
+                if _f(r.get("pool")) > 0:
+                    paid.add(s)
+        have_hours = True
+    except OSError:
+        have_hours = False
+    if not have_hours:
+        return {"note": f"no hourly moat for {day.isoformat()} yet, so no paying-pool test", "rows": []}
+    pos_of = {t: _f(r.get("pos")) for t, r in snap.items()}
+    t0, t1 = et_bounds(day)
+    closed: Dict[str, float] = defaultdict(float)
+    for f in qw.load_fills(STATUS_DIR, t0, t1):
+        pos = pos_of.get(f["t"], 0.0)
+        if (pos < 0 and f["side"] == "bid") or (pos > 0 and f["side"] == "ask"):
+            closed[f["t"]] += f["n"]                    # a fill on the reducing side
+    rows = []
+    for t, r in snap.items():
+        pos = _f(r.get("pos"))
+        s = r.get("series") or series_of(t)
+        if not pos or s in paid:
+            continue
+        avg, mark = qw._fn(r.get("avg_cents")), qw._fn(r.get("mark_cents"))
+        c = closed.get(t, 0.0)
+        rows.append({"ticker": t, "series": s, "family": family_of(s)[0], "pos": pos, "avg_c": avg,
+                     "mark_c": mark, "last_c": qw._fn(r.get("last_cents")),
+                     "unrealized": round((mark - avg) * pos / 100.0, 2) if avg is not None and mark is not None else None,
+                     "closed_day": round(c, 1), "days_to_flat": round(abs(pos) / c, 1) if c > 0 else None,
+                     "managed": s in seen})
+    rows.sort(key=lambda x: (_f(x["unrealized"]), -abs(x["pos"])))
+    fam: Dict[str, dict] = {}
+    for x in rows:
+        a = fam.setdefault(x["family"], {"markets": 0, "contracts": 0.0, "unrealized": 0.0, "closed_day": 0.0,
+                                         "riding": 0})
+        a["markets"] += 1
+        a["contracts"] += abs(x["pos"])
+        a["unrealized"] += _f(x["unrealized"])
+        a["closed_day"] += x["closed_day"]
+        a["riding"] += 0 if x["closed_day"] else 1
+    for a in fam.values():
+        a["contracts"], a["unrealized"], a["closed_day"] = (round(a["contracts"]), round(a["unrealized"], 2),
+                                                            round(a["closed_day"], 1))
+    return {"snapshot_at": et_str(snap_at) if snap_at else None, "markets": len(rows),
+            "contracts": round(sum(abs(x["pos"]) for x in rows)),
+            "unrealized": round(sum(_f(x["unrealized"]) for x in rows), 2),
+            "closed_day": round(sum(x["closed_day"] for x in rows), 1),
+            "riding": sum(1 for x in rows if not x["closed_day"]),
+            "by_family": dict(sorted(fam.items(), key=lambda kv: kv[1]["unrealized"])),
+            "rows": rows[:EXIT_TOP]}
+
+
 def sec_adverse(day: date) -> dict:
     s, e = et_bounds(day)
     kinds: Counter = Counter()
@@ -1472,6 +1544,11 @@ def sec_coverage(day: date) -> dict:
 # 6. System health
 # ---------------------------------------------------------------------------
 
+# A parenthesised, comma-separated list of 1-5 character upper-case codes: the
+# toxic-halt alert's market suffixes, which minted a fresh signature per event --
+# "(DSM, ORD)", "(TN, TN)", "(N, N)" once digits fold -- so one alert class read
+# NEW or Gone nearly every day (R-261125-05). Folded to "(...)", after the digits.
+_FP_CODE_LIST = re.compile(r"\(\s*[A-Z][A-Z0-9]{0,4}(?:\s*,\s*[A-Z][A-Z0-9]{0,4})+\s*\)")
 _FP_SUBS = (
     (re.compile(r"https?://\S+"), "<URL>"),
     (re.compile(r"'[A-Za-z]:\\[^']*'"), "<PATH>"),
@@ -1481,6 +1558,7 @@ _FP_SUBS = (
     (re.compile(r"\b[0-9a-f]{8}\b"), "<ID>"),
     (re.compile(r"\d+(?:\.\d+)?"), "N"),
     (re.compile(r"(?:<T>|<S>)(?:\s*,\s*(?:<T>|<S>|N))+"), "<T>"),     # a list of any length
+    (_FP_CODE_LIST, "(...)"),
     (re.compile(r"\s+"), " "),
 )
 
@@ -1601,9 +1679,34 @@ def scan_bot_logs(days: List[date]) -> Dict[str, dict]:
     return res
 
 
+def fold_signature_keys(db: dict) -> dict:
+    """The stored history re-keyed by today's template, merging what now shares
+    a key (per-day counts summed, first/last widened), so a template change
+    does not mint one NEW and several Gone signatures for one class. Only the
+    rules a stored key can still meet are re-run: the rest already did."""
+    out: dict = {}
+    for fp, rec in db.items():
+        k = _FP_CODE_LIST.sub("(...)", fp)
+        cur = out.get(k)
+        if cur is None:
+            out[k] = rec
+            continue
+        days = dict(cur.get("days") or {})
+        for d, n in (rec.get("days") or {}).items():
+            days[d] = int(days.get(d, 0)) + int(n)
+        cur["days"] = days
+        firsts = [x for x in (cur.get("first"), rec.get("first")) if x]
+        lasts = [x for x in (cur.get("last"), rec.get("last")) if x]
+        cur["first"] = min(firsts) if firsts else None
+        cur["last"] = max(lasts) if lasts else None
+        cur.setdefault("sev", rec.get("sev"))
+        cur.setdefault("example", rec.get("example"))
+    return out
+
+
 def update_signatures(scanned: Dict[str, dict]) -> dict:
     path = os.path.join(REVIEW_DIR, "error_signatures.json")
-    db = _load_json(path, {}) or {}
+    db = fold_signature_keys(_load_json(path, {}) or {})
     for iso, r in scanned.items():
         for fp, n in r["fp"].items():
             rec = db.setdefault(fp, {"days": {}, "first": iso, "sev": r["sev"].get(fp),
@@ -2143,6 +2246,96 @@ EVENT_SINK_MARKERS = {
                  "sweep-breaker trips"),
 }
 
+# ACTIVITY SINKS (R-261127-04): sinks whose size follows the day's activity, not
+# their health. On 11/27 three read as broken and all three were quiet:
+# ca_shadow wrote no file because no Carbon Arc market was managed all day,
+# heightened fell 99% because 15,896 of 11/26's 16,111 rows were one rain
+# event's resting orders (its trips, the thing it exists for, read 6), and
+# ws_stale's bytes follow how long orders rest. When the byte rule calls one of
+# these LOW or MISSING, its own activity decides instead: "quiet", with the
+# count, when there was nothing to write (or it wrote what there was); the
+# flag stays when the activity says it should have written and did not.
+ACTIVITY_SINKS = {
+    "ca_shadow": "Carbon Arc markets selected",     # the selection snapshot's 'selected' rows
+    "heightened": "trips",                          # its own ev == 'trip' rows
+    "ws_stale": "rows",                             # its own rows
+    "ws_tape": "rows",
+}
+_TRIP_ROW = re.compile(rb'"ev":\s*"trip"')
+_SELECTED_ROW = re.compile(rb'"decision":\s*"selected"')
+
+
+def _sink_day_paths(sink: str, u: str) -> List[str]:
+    out = []
+    try:
+        names = os.listdir(STATUS_DIR)
+    except OSError:
+        return out
+    for n in names:
+        m = _SINK_FILE.match(n)
+        if m and m.group(1) == sink and m.group(2) == u:
+            out.append(os.path.join(STATUS_DIR, n))
+    return out
+
+
+def _count_lines(paths: List[str], rx=None) -> int:
+    n = 0
+    for p in paths:
+        try:
+            with imm_logfiles.open_bin(imm_logfiles.resolve(p)) as fh:
+                for line in fh:
+                    if line.strip() and (rx is None or rx.search(line)):
+                        n += 1
+        except OSError:
+            continue
+    return n
+
+
+def ca_selected_count(u: str) -> int:
+    """Distinct Carbon Arc tickers the bot selected on UTC day `u` (its selection
+    snapshot; the dashboard's family names). Only 'selected' rows are parsed."""
+    seen = set()
+    try:
+        fh = imm_logfiles.open_bin(imm_logfiles.resolve(os.path.join(STATUS_DIR, f"selection_snapshot_{u}.jsonl")))
+    except OSError:
+        return 0
+    with fh:
+        for line in fh:
+            if not _SELECTED_ROW.search(line):
+                continue
+            try:
+                t = str(json.loads(line).get("ticker") or "")
+            except ValueError:
+                continue
+            if t and t not in seen and str(family_of(t.split("-")[0])[0] or "").startswith("Carbon Arc"):
+                seen.add(t)
+    return len(seen)
+
+
+def activity_sink_status(sink: str, u: str, status: str, note: Optional[str]) -> Tuple[str, Optional[str], Optional[int]]:
+    """(status, note, activity count) for an ACTIVITY_SINKS sink the byte rule
+    called LOW or MISSING."""
+    what = ACTIVITY_SINKS[sink]
+    if sink == "ca_shadow":
+        n = ca_selected_count(u)
+        if n == 0:
+            return "quiet", "no Carbon Arc market was selected that day, so the shadow had nothing to write", 0
+        if status == "MISSING":
+            return status, f"{n} Carbon Arc markets were selected that day, but no shadow rows written", n
+        return "quiet", f"{n} {what}; its size follows them", n
+    paths = _sink_day_paths(sink, u)
+    if not paths:
+        return status, note, None              # no file at all: the byte rule's MISSING stands
+    if sink == "heightened":
+        n = _count_lines(paths, _TRIP_ROW)
+        if n == 0:
+            return "LOW", "no trips recorded on a day its file was written", 0
+        return "quiet", f"{n} trips recorded (what it is for); its bytes follow the orders resting in them", n
+    n = _count_lines(paths)
+    if n == 0:
+        return status, f"its file holds no rows", 0
+    return "quiet", f"{n} rows; activity-driven, so its bytes are not its health", n
+
 
 _LOG_CHUNK = 1 << 24
 
@@ -2255,12 +2448,20 @@ def sec_data(day: date) -> dict:
             status = "LOW" if ratio < 0.3 else "HIGH"
         elif cur == 0 and not present:
             continue
+        activity = None
+        if p in ACTIVITY_SINKS and status in ("LOW", "MISSING"):
+            try:
+                status, note, activity = activity_sink_status(p, u, status, note)
+            except Exception as e:  # noqa: BLE001 -- the byte rule's verdict stands, said so
+                note = f"activity check failed ({type(e).__name__}: {e}); the byte rule's verdict stands"
         row = {"sink": p, "mb": round(cur / 1e6, 1), "median_mb": round(med / 1e6, 1),
                "ratio": ratio, "days_present_14": len(present), "status": status}
         if note:
             row["note"] = note
         if p in ev_counts:
             row["events_logged"] = ev_counts[p]
+        if activity is not None:
+            row["activity"] = activity
         rows.append(row)
         if status not in ("ok", "quiet"):
             alerts.append(p + " " + status)
@@ -2270,8 +2471,13 @@ def sec_data(day: date) -> dict:
             doc = fh.read()
     except OSError:
         pass
-    undocumented = sorted(p for p in hist[u] if doc and p not in doc and p not in (
-        "incentive", "imm_review"))
+    # every sink the 15 days wrote, not only the review day's (one that wrote no
+    # file that day was never checked: five were missed, R-261124-16), named as a
+    # stream of its own (`name_*`, `name.`, `name/`), not anywhere in the text
+    # (back_of_line and risk_dry passed on a mention under retention)
+    seen = set().union(*hist.values())
+    undocumented = sorted(p for p in seen if doc and p not in ("incentive", "imm_review")
+                          and not any(f"`{p}{c}" in doc for c in ("_", ".", "/")))
     return {"utc_day": u, "sinks": rows, "alerts": alerts, "undocumented": undocumented}
 
 
@@ -3117,9 +3323,11 @@ def sec_moat(day: date) -> dict:
             "edge": [e for e in edge if e["verdict"] != "steady"][:10],
             "edge_steady": sum(1 for e in edge if e["verdict"] == "steady"),
             "priors_book": priors["book"],
+            # every family, best net first: a cut drops the worst, the ones a
+            # reader needs (R-261125-04: 12 of 15 printed, the 3 losers cut)
             "priors_top": sorted(({"family": f, **v["prior"], "days": v["days"]}
                                   for f, v in priors["families"].items()),
-                                 key=lambda x: -_f(x.get("net_per_1k")))[:20],
+                                 key=lambda x: -_f(x.get("net_per_1k"))),
             "share_today": {r["family"]: r.get("share") for r in today if r.get("share") not in (None, "")},
             "review_calibration": review_calibration(),
             "hourly": hourly,
@@ -5255,6 +5463,8 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
         ev["adverse"] = _section("adverse", sec_adverse, day)
     if want("monitors"):
         ev["monitors"] = _section("monitors", sec_monitors, day)
+    if want("exits"):         # the exit book (R-261125-07)
+        ev["exits"] = _section("exits", sec_exits, day)
     if want("moat"):          # before the counterfactual: it nets estimates with the priors
         ev["moat"] = _section("moat", sec_moat, day)
     if want("counterfactual"):
@@ -5451,6 +5661,37 @@ def _ev_attribution(ev: dict, a) -> None:
                   f"{usd(r['pnl30'])}), 7d {usd(r['net7'])}, mark-out {_c(r.get('mt_c30'))}")
         if at.get("top_series_30d"):
             a("\nTop series 30d: " + ", ".join(f"{r['series']} {usd0(r['net30'])}" for r in at["top_series_30d"]))
+    ex = ev.get("exits") or {}
+    if ex.get("error"):
+        a(f"\nThe exit book: ERROR {ex['error']}")
+    elif ex.get("note"):
+        a(f"\nThe exit book: {ex['note']}")
+    elif ex:
+        # R-261125-07: whether exits from programs that ended are working
+        a(f"\n**The exit book** (R-261125-07; MEASURED: the bot's position snapshot at {ex.get('snapshot_at')} "
+          f"ET and the day's fills): {ex.get('markets')} held markets whose series had no paying pool on the "
+          f"day, {_f(ex.get('contracts')):,.0f} contracts, {usd(ex.get('unrealized'))} unrealized at the bot's "
+          f"marks. The day's fills closed {_f(ex.get('closed_day')):,.0f} contracts; {ex.get('riding')} closed "
+          "nothing. Days to flat is the position over the day's closing pace.")
+        if ex.get("by_family"):
+            a("| Family | Markets | Contracts | Unrealized | Closed in the day | Closed nothing |")
+            a("|---|---:|---:|---:|---:|---:|")
+            for f, v in ex["by_family"].items():
+                a(f"| {f} | {v['markets']} | {_f(v['contracts']):,.0f} | {usd(v['unrealized'])} | "
+                  f"{_f(v['closed_day']):,.0f} | {v['riding']} |")
+        if ex.get("rows"):
+            a("Largest losses first:")
+            a("| Market | Position | Avg cost | Mark | Unrealized | Closed in the day | Days to flat |")
+            a("|---|---:|---:|---:|---:|---:|---:|")
+            for x in ex["rows"]:
+                flat = (f"{x['days_to_flat']:g}" if x.get("days_to_flat") is not None
+                        else ("none closed" if x.get("managed") else "riding (no orders)"))
+                a(f"| {x['ticker']} | {_f(x['pos']):+,.0f} | {_cents(x.get('avg_c'))} | {_cents(x.get('mark_c'))} | "
+                  f"{usd(x.get('unrealized'))} | {_f(x.get('closed_day')):,.0f} | {flat} |")
+
+
+def _cents(v) -> str:
+    return "n/a" if v is None else f"{_f(v):.1f}c"
 
 
 def _ev_adverse(ev: dict, a) -> None:
@@ -5793,9 +6034,11 @@ def _ev_moat(ev: dict, a) -> None:
                   f"{_fmt(r.get('rew_per_1k'))} / {_fmt(bb.get('rew_per_1k'))} | "
                   f"{_fmt(r.get('net_per_1k'))} / {_fmt(bb.get('net_per_1k'))} |")
         if mo.get("priors_top"):
-            a("Family priors (30 days, shrunk to the book), best net per $1k resting first:")
-            a("; ".join(f"{p['family']} net {_fmt(p.get('net_per_1k'))}/rew {_fmt(p.get('rew_per_1k'))} per $1k, "
-                        f"tax {_fmt(p.get('tax'), 2)}, {p['days']}d" for p in mo["priors_top"][:12]))
+            a(f"Family priors (30 days, shrunk to the book), all {len(mo['priors_top'])} families, best net per "
+              "$1k resting first:")
+            for p in mo["priors_top"]:
+                a(f"- {p['family']}: net {_fmt(p.get('net_per_1k'))} / rew {_fmt(p.get('rew_per_1k'))} per $1k, "
+                  f"tax {_fmt(p.get('tax'), 2)}, {p['days']}d")
         if mo.get("review_calibration"):
             a(f"The review's own calibration (realised / predicted $/day, by kind): {mo['review_calibration']}")
         bk = mo.get("backup") or {}

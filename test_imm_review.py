@@ -214,6 +214,28 @@ class FingerprintAndLogTests(Base):
         self.assertIn("<PATH>", p)
         self.assertIn("<URL>", rv.fingerprint("read failed for url: https://x.y/z?q=1"))
 
+    def test_the_toxic_halts_market_codes_fold_into_one_signature(self):
+        # R-261125-05: one alert class read NEW or Gone nearly every day, one signature per
+        # event's market suffixes
+        msg = "KXHIGHTDSM-26NOV28 picked off on {n} markets in 4min ({c}) -- halting the whole event 30min"
+        fps = {rv.fingerprint(msg.format(n=3, c=c)) for c in ("DSM, ORD", "TN, TN", "2, 7")}
+        self.assertEqual(len(fps), 1, fps)
+        self.assertIn("(...)", next(iter(fps)))
+        # a single code in parentheses and lower-case text are left alone
+        self.assertIn("(YES)", rv.fingerprint("side (YES) refused"))
+        self.assertIn("(dry)", rv.fingerprint("candidate breaker (dry): tripped"))
+        # the stored history folds too, so the change mints no NEW and no Gone
+        db = {"ALERT [toxic_halt] <T> picked off on N markets in Nmin (DSM, ORD) -- x":
+              {"days": {"2026-11-20": 2, "2026-11-21": 1}, "first": "2026-11-20", "last": "2026-11-21", "sev": "ALERT"},
+              "ALERT [toxic_halt] <T> picked off on N markets in Nmin (TN, TN) -- x":
+              {"days": {"2026-11-21": 4, "2026-11-23": 1}, "first": "2026-11-21", "last": "2026-11-23", "sev": "ALERT"},
+              "other": {"days": {"2026-11-22": 1}, "first": "2026-11-22", "last": "2026-11-22"}}
+        out = rv.fold_signature_keys(db)
+        k = "ALERT [toxic_halt] <T> picked off on N markets in Nmin (...) -- x"
+        self.assertEqual(sorted(out), sorted([k, "other"]))
+        self.assertEqual(out[k]["days"], {"2026-11-20": 2, "2026-11-21": 5, "2026-11-23": 1})
+        self.assertEqual((out[k]["first"], out[k]["last"]), ("2026-11-20", "2026-11-23"))
+
     def _log(self, day, lines):
         name = f"incentive-mm-{day.isoformat()}.log"
         p = self.write(name, "\n".join(lines) + "\n")
@@ -543,6 +565,84 @@ class CoverageDataConfigTests(Base):
         self.assertEqual(st2["orders"], "ok")
         self.assertEqual(st2["marks"], "MISSING")          # missing is still missing
 
+    def test_undocumented_sinks_over_the_window(self):
+        # R-261124-16: a sink that wrote nothing on the review day was never checked, and
+        # a mention anywhere in the doc counted as documented
+        self.write(f"quietsink_{(DAY - timedelta(days=3)).isoformat()}.jsonl", "x")
+        self.write(f"docsink_{DAY.isoformat()}.jsonl", "x")
+        self.write(f"mentioned_{DAY.isoformat()}.jsonl", "x")
+        with open(os.path.join(self.root, "IMM_LOGGING.md"), "w", encoding="utf-8") as fh:
+            fh.write("| `docsink_*.jsonl` | per x | y |\nRetention keeps mentioned files for 35 days.\n")
+        self.assertEqual(rv.sec_data(DAY)["undocumented"], ["mentioned", "quietsink"])
+
+    def test_activity_sinks_are_judged_by_their_own_activity(self):
+        # R-261127-04: on 11/27 ca_shadow, heightened and ws_stale read as broken; all were quiet
+        u = DAY.isoformat()
+        for i in range(1, 15):
+            d = (DAY - timedelta(days=i)).isoformat()
+            self.write(f"ca_shadow_{d}.jsonl", "x" * 1000)
+            self.write(f"heightened_{d}.jsonl", "x" * 900_000)
+            self.write(f"ws_stale_{d}.jsonl", "x" * 900_000)
+        trip = json.dumps({"ev": "trip", "ts": "t", "ticker": "KXA-1"})
+        actor = json.dumps({"ev": "actor", "ts": "t", "ticker": "KXA-1"})
+        self.write(f"heightened_{u}.jsonl", "\n".join([actor] * 5 + [trip] * 2) + "\n")
+        self.write(f"ws_stale_{u}.jsonl", "\n".join([actor] * 3) + "\n")
+        sel = [{"ts": "t", "ticker": "KXZYNPOS-26NOV-T1", "decision": "cutoff"},
+               {"ts": "t", "ticker": "KXOTHER-1", "decision": "selected"}]
+        self.jsonl(f"selection_snapshot_{u}.jsonl", sel)
+        rv._FAM_FN = lambda s: (("Carbon Arc consumer", "*POS") if s.endswith("POS") else ("Other", s))
+        rows = {r["sink"]: r for r in rv.sec_data(DAY)["sinks"]}
+        self.assertEqual((rows["ca_shadow"]["status"], rows["ca_shadow"]["activity"]), ("quiet", 0))
+        self.assertIn("no Carbon Arc market was selected", rows["ca_shadow"]["note"])
+        self.assertEqual((rows["heightened"]["status"], rows["heightened"]["activity"]), ("quiet", 2))
+        self.assertEqual((rows["ws_stale"]["status"], rows["ws_stale"]["activity"]), ("quiet", 3))
+        # ... and flagged still when the activity says it should have written
+        sel.append({"ts": "t", "ticker": "KXZYNPOS-26NOV-T2", "decision": "selected"})
+        self.jsonl(f"selection_snapshot_{u}.jsonl", sel)
+        self.write(f"heightened_{u}.jsonl", actor + "\n")          # no trips at all
+        rows = {r["sink"]: r for r in rv.sec_data(DAY)["sinks"]}
+        self.assertEqual((rows["ca_shadow"]["status"], rows["ca_shadow"]["activity"]), ("MISSING", 1))
+        self.assertEqual((rows["heightened"]["status"], rows["heightened"]["activity"]), ("LOW", 0))
+
+    def test_the_exit_book(self):
+        # R-261125-07: what we still hold where the program ended, and whether the exit works
+        u = DAY.isoformat()
+        snap = [{"ts": "2026-11-25T09:00:00+00:00", "ticker": t, "series": t.split("-")[0], "pos": pos,
+                 "avg_cents": avg, "mark_cents": mark, "last_cents": mark}
+                for t, pos, avg, mark in (("KXHOUSERACE-AZ09-28-R", -2113.0, 84.0, 95.0),
+                                          ("KXHOUSERACE-IN04-28-D", 951.0, 40.0, 6.5),
+                                          ("KXPAID-1-T1", 10.0, 50.0, 55.0),
+                                          ("KXFLAT-1-T1", 0.0, 50.0, 50.0))]
+        self.jsonl("marks_2026-11-25.jsonl", snap)
+        os.makedirs(os.path.dirname(rv.hourly_path(u)), exist_ok=True)
+        with open(rv.hourly_path(u), "w", encoding="utf-8", newline="") as fh:
+            fh.write("series,hour,rew,pool,rest_h,mkt_h,hour_mult\n"
+                     "KXHOUSERACE,9,0,0,5000,1,1\nKXPAID,9,1.2,40,100,1,1\n")
+        fills = [{"ts": _ts(DAY, 10), "fill_id": f"f{i}", "ticker": t, "series": t.split("-")[0],
+                  "event_ticker": t.rsplit("-", 1)[0], "our_book_side": side, "yes_price_cents": 90.0,
+                  "count": n, "is_taker": False, "is_pad": False}
+                 for i, (t, side, n) in enumerate((("KXHOUSERACE-AZ09-28-R", "bid", 175.0),
+                                                   ("KXHOUSERACE-AZ09-28-R", "ask", 5.0)))]
+        for u2 in rv.utc_dates(DAY):
+            self.jsonl(f"fills_{u2}.jsonl", [f for f in fills
+                                             if datetime.fromtimestamp(f["ts"], timezone.utc).date().isoformat() == u2])
+        with mock.patch.object(rv, "ensure_hourly", return_value={}), \
+                mock.patch.object(rv.time, "time", return_value=datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc).timestamp()):
+            ex = rv.sec_exits(DAY)
+        rows = {x["ticker"]: x for x in ex["rows"]}
+        self.assertEqual(sorted(rows), ["KXHOUSERACE-AZ09-28-R", "KXHOUSERACE-IN04-28-D"])   # paid and flat left out
+        az = rows["KXHOUSERACE-AZ09-28-R"]
+        self.assertEqual((az["closed_day"], az["days_to_flat"]), (175.0, round(2113 / 175, 1)))   # the adding fill not counted
+        self.assertAlmostEqual(az["unrealized"], -232.43)
+        self.assertEqual(rows["KXHOUSERACE-IN04-28-D"]["days_to_flat"], None)
+        self.assertEqual((ex["markets"], ex["riding"], ex["closed_day"]), (2, 1, 175.0))
+        L = []
+        rv._ev_attribution({"attribution": {}, "exits": ex}, L.append)
+        md = "\n".join(L)
+        self.assertIn("**The exit book**", md)
+        self.assertIn("| KXHOUSERACE-AZ09-28-R | -2,113 | 84.0c | 95.0c | -$232.43 | 175 | 12.1 |", md)
+        self.assertIn("none closed", md)
+
     def test_config_versioning(self):
         self.write("extra_allow_series.json", json.dumps({"a": 1}))
         self.write("UNWIND_ONLY_WAVES", "")
@@ -784,6 +884,20 @@ class MoatTests(Base):
                                  "share_ratio": None}]}}
         self.assertEqual(sr.edge_line(ev), "Elections pool share -35% (eroding); "
                                            "Rotten Tomatoes rewards per $1k resting +40% (strengthening)")
+
+
+class PriorsLineTests(unittest.TestCase):
+    def test_every_family_prior_prints(self):
+        # R-261125-04: a 12-entry cut dropped exactly the three worst families
+        tops = [{"family": f"F{i:02d}", "net_per_1k": 10 - i, "rew_per_1k": 1.0, "tax": 0.5, "days": 30}
+                for i in range(15)]
+        L = []
+        rv._ev_moat({"moat": {"assets": {}, "priors_book": {}, "priors_top": tops}}, L.append)
+        md = "\n".join(L)
+        self.assertIn("all 15 families", md)
+        for i in range(15):
+            self.assertIn(f"- F{i:02d}: net", md)
+        self.assertLess(md.index("- F00:"), md.index("- F14:"))       # best net first
 
 
 class RetentionStatusTests(Base):

@@ -306,13 +306,30 @@ def latest_held_marks(status_dir: str, now_ts: float) -> Tuple[Dict[str, float],
     """The bot's own value of every market it holds, from the newest position
     snapshot (marks_<utc>.jsonl): Kalshi's last trade, else the bot's mark.
     The newest snapshot may still be half-written: then the one before."""
+    rows, at = latest_snapshot(status_dir, now_ts)
+    out = {}
+    for t, r in rows.items():
+        v = _fn(r.get("last_cents"))
+        if v is None:
+            v = _fn(r.get("mark_cents"))
+        if v is not None:
+            out[t] = v
+    return out, at
+
+
+def latest_snapshot(status_dir: str, now_ts: float) -> Tuple[Dict[str, dict], Optional[float]]:
+    """{ticker: row} of the newest whole position snapshot in the marks sink
+    (pos, avg_cents, mark_cents, last_cents, series, ...), and its time. A row
+    counts toward a snapshot's size only with a value (last or mark), as the
+    held marks always have; the newest may still be half-written: then the one
+    before."""
     for u in reversed(_utc_days(now_ts - 2 * 86400, now_ts)):
         p = imm_logfiles.resolve(os.path.join(status_dir, f"marks_{u}.jsonl"))
         try:
             size = imm_logfiles.orig_size(p)
         except OSError:
             continue
-        snaps: Dict[str, Dict[str, float]] = defaultdict(dict)
+        snaps: Dict[str, Dict[str, dict]] = defaultdict(dict)
         try:
             if imm_logfiles.is_gz(p):
                 with imm_logfiles.open_bin(p) as fh:
@@ -337,11 +354,8 @@ def latest_held_marks(status_dir: str, now_ts: float) -> Tuple[Dict[str, float],
             t, ts = r.get("ticker"), r.get("ts")
             if not t or not ts:
                 continue
-            v = _fn(r.get("last_cents"))
-            if v is None:
-                v = _fn(r.get("mark_cents"))
-            if v is not None:
-                snaps[ts][t] = v
+            if _fn(r.get("last_cents")) is not None or _fn(r.get("mark_cents")) is not None:
+                snaps[ts][t] = r
         if not snaps:
             continue
         order = sorted(snaps, key=lambda s: ts_of(s) or 0.0)

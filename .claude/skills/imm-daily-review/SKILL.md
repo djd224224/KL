@@ -102,6 +102,7 @@ Day D is the prior ET day, 00:00 to 24:00 America/New_York. Its folder is `run-l
 
 **Step 4. Losses and adverse selection.** Take the 3 largest losers by |net| (events or series), plus any persistent loser not yet in the ledger.
 - **Split the loss:** carry re-marked (cr), carry settled (cs) or new fills. Old inventory moving is a sizing or exit question; new fills losing is a quoting question.
+- **The exit book** (section 2, since 11/28, R-261125-07) answers the exit question: every held market whose program no longer pays, with its position, cost, mark, the contracts the day closed and the days to flat at that pace. "None closed" means the bot's exit orders rest but nothing filled; "riding" means no orders at all. On 11/27 it held 1,029 such markets (140,970 contracts, -$10,394 at the bot's marks) and closed 569 contracts. A position that will take months to flat at today's pace is a finding: the exit price or size, or a choice to ride to settlement, is Jack's call.
 - **Find the pattern:**
   - pick-off: a maker fill marked 5c+ against within 5 min (toxic_halts sink);
   - sweep, or a whole-level take;
