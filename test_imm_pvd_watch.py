@@ -113,5 +113,48 @@ class TestTradingPL(unittest.TestCase):
         self.assertEqual(w.latest_periods({"x": {"period": "wave-1104", "active": True}}), set())
 
 
+class TestPriceBands(unittest.TestCase):
+    """The 'Quotes, rewards, fills and cash by price' table's arithmetic, shared by the whole
+    wave and the latest relight (Jack 2026-11-25: "need to see 'Quotes, rewards, fills and
+    cash by price' section for just the relight")."""
+
+    def band(self, bands, name):
+        return next(b for b in bands if b["band"] == name)
+
+    def test_a_fill_lands_in_the_band_of_what_it_ties_up(self):
+        bs = w.new_bands()
+        w.bands_fill(bs, 100, 3)          # a bid filled at 3c
+        w.bands_fill(bs, 50, 100 - 96)     # an ask filled at 96c: 4c a contract
+        b = self.band(bs, "2-5c")
+        self.assertEqual((b["fills"], b["ct"], round(b["used"], 2)), (2, 150.0, 5.0))
+
+    def test_open_lots_yes_at_its_price_no_at_100_minus_it(self):
+        bs = w.new_bands()
+        w.bands_lots(bs, [(200, 40.0), (-100, 95.0)], 50.0)
+        y, n = self.band(bs, "30-50c"), self.band(bs, "2-5c")
+        self.assertEqual((y["open_ct"], round(y["held"], 2), round(y["open_pl"], 2)), (200, 80.0, 20.0))
+        self.assertEqual((n["open_ct"], round(n["held"], 2), round(n["open_pl"], 2)), (100, 5.0, 45.0))
+
+    def test_rewards_split_by_each_sides_share_of_its_book(self):
+        bs = w.new_bands()
+        own = [("bid", 3, 300.0), ("ask", 60, 100.0)]
+        # our bid is 300 of 600 on its side (50%), our ask 100 of 400 (25%): 2/3 and 1/3
+        w.bands_quotes(bs, own, {"yd": 300.0, "nd": 300.0}, 1.5, 0.3)
+        lo, hi = self.band(bs, "2-5c"), self.band(bs, "30-50c")
+        self.assertEqual((lo["q_ct"], lo["q_n"], round(lo["rew"], 2), round(lo["rate"], 2)), (300.0, 1, 1.0, 0.2))
+        self.assertEqual((hi["q_ct"], hi["q_n"], round(hi["rew"], 2), round(hi["q_usd"], 2)), (100.0, 1, 0.5, 40.0))
+
+    def test_no_cycle_log_splits_evenly(self):
+        bs = w.new_bands()
+        w.bands_quotes(bs, [("bid", 10, 100.0), ("ask", 90, 100.0)], {}, 2.0, 0.0)
+        self.assertEqual(round(self.band(bs, "5-15c")["rew"], 2), 2.0)   # both sides cost 10c
+
+    def test_out_rounds_floats_only(self):
+        bs = w.new_bands()
+        w.bands_fill(bs, 1, 1.23456)
+        b = self.band(w.bands_out(bs), "2c or under")
+        self.assertEqual((b["fills"], b["used"]), (1, 0.01))
+
+
 if __name__ == "__main__":
     unittest.main()

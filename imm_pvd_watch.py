@@ -60,6 +60,70 @@ PACE_BAR = float(os.environ.get("PVD_WATCH_PACE_BAR") or 1.30)
 # the fills / cash-by-price table's bands: cost per contract (c), upper bound inclusive
 PRICE_BANDS = [(2, "2c or under"), (5, "2-5c"), (15, "5-15c"), (30, "15-30c"),
                (50, "30-50c"), (70, "50-70c"), (90, "70-90c"), (100, "over 90c")]
+
+
+# THE TABLE'S ARITHMETIC, shared by the whole wave and the LATEST RELIGHT (Jack 2026-11-25 on
+# the w1111-elec2028 page: "need to see 'Quotes, rewards, fills and cash by price' section for
+# just the relight"): the relight's version counts its markets only, each from its own
+# period's start as the Latest relight block does -- quotes now, rewards banked this period,
+# fills since, the position those fills left.
+def new_bands() -> list:
+    return [{"band": lbl, "hi": hi, "fills": 0, "ct": 0.0, "used": 0.0, "open_ct": 0.0, "held": 0.0,
+             "open_pl": 0.0, "q_ct": 0.0, "q_n": 0, "q_usd": 0.0, "rew": 0.0, "rate": 0.0} for hi, lbl in PRICE_BANDS]
+
+
+def band_of(bands: list, cost_c: float) -> dict:
+    for b in bands:
+        if cost_c <= b["hi"]:
+            return b
+    return bands[-1]
+
+
+def bands_fill(bands: list, n: float, cost_c: float) -> None:
+    """A fill of n contracts that tied up cost_c a contract (a bid its price, an ask 100 - it)."""
+    b = band_of(bands, cost_c)
+    b["fills"] += 1
+    b["ct"] += n
+    b["used"] += n * cost_c / 100.0
+
+
+def bands_lots(bands: list, lots, mark) -> None:
+    """Open lots [(signed contracts, price)]: + = YES held (cost its price), - = NO (100 - it)."""
+    for q, px in lots:
+        cost_c = px if q > 0 else 100 - px
+        b = band_of(bands, cost_c)
+        b["open_ct"] += abs(q)
+        b["held"] += abs(q) * cost_c / 100.0
+        b["open_pl"] += q * ((mark if mark is not None else px) - px) / 100.0
+
+
+def bands_quotes(bands: list, own_t, cyc: dict, rew: float, rate: float) -> None:
+    """A market's resting orders [(side, price, contracts)] by the band of each side's best
+    price, and its rewards / rate split between its sides by each side's share of its own
+    book (ours / ours + the rest of that side, from the bot's cycle log; even without it)."""
+    sd = {"bid": [(px, q) for s_, px, q in own_t if s_ == "bid"],
+          "ask": [(px, q) for s_, px, q in own_t if s_ != "bid"]}
+    q_b, q_a = sum(q for _p, q in sd["bid"]), sum(q for _p, q in sd["ask"])
+    cyc = cyc or {}
+    sh_b = q_b / (q_b + cyc.get("yd", 0.0)) if q_b and (q_b + cyc.get("yd", 0.0)) > 0 else 0.0
+    sh_a = q_a / (q_a + cyc.get("nd", 0.0)) if q_a and (q_a + cyc.get("nd", 0.0)) > 0 else 0.0
+    if sh_b + sh_a <= 0:
+        sh_b, sh_a = (1.0 if q_b else 0.0), (1.0 if q_a else 0.0)
+    tot_sh = (sh_b + sh_a) or 1.0
+    for side, lv, w in (("bid", sd["bid"], sh_b / tot_sh), ("ask", sd["ask"], sh_a / tot_sh)):
+        if not lv:
+            continue
+        best = max(p for p, _q in lv) if side == "bid" else min(p for p, _q in lv)
+        b = band_of(bands, best if side == "bid" else 100 - best)
+        b["q_ct"] += sum(q for _p, q in lv)
+        b["q_n"] += 1           # quoted sides: avg quote size = q_ct / q_n (Jack 2026-11-07)
+        b["q_usd"] += sum(q * (p if side == "bid" else 100 - p) for p, q in lv) / 100.0
+        b["rew"] += (rew or 0.0) * w
+        b["rate"] += (rate or 0.0) * w
+
+
+def bands_out(bands: list) -> list:
+    return [{k: (round(v, 2) if isinstance(v, float) else v) for k, v in b.items()} for b in bands]
 PACE_SPARE_H = float(os.environ.get("PVD_WATCH_PACE_SPARE_H") or 6.0)
 # the latest relight's pacing target (Jack 2026-11-18: "check again that 336 are pacing
 # above $1.2 target" -- the $1-floor protocol's aim)
@@ -510,21 +574,10 @@ def poll(client, hist: dict) -> dict:
     # FILLS AND CASH BY PRICE (Jack 2026-11-07: "add to dash, fills (and cash held)
     # segmented by price"): by what a fill ties up a contract -- a bid its price, an
     # ask 100 - its price -- the cheap-side tiers' bands, then 30-50 / 50-70 / 70-90 / 90+
-    bands = [{"band": lbl, "hi": hi, "fills": 0, "ct": 0.0, "used": 0.0, "open_ct": 0.0, "held": 0.0,
-              "open_pl": 0.0, "q_ct": 0.0, "q_n": 0, "q_usd": 0.0, "rew": 0.0, "rate": 0.0} for hi, lbl in PRICE_BANDS]
-
-    def band_of(cost_c: float) -> dict:
-        for b in bands:
-            if cost_c <= b["hi"]:
-                return b
-        return bands[-1]
+    bands = new_bands()
     for f in fills:
-        n = _f(f.get("count")); px = _f(f.get("yes_price_cents"))
-        cost_c = px if f.get("our_book_side") == "bid" else 100 - px
-        b = band_of(cost_c)
-        b["fills"] += 1
-        b["ct"] += n
-        b["used"] += n * cost_c / 100.0
+        px = _f(f.get("yes_price_cents"))
+        bands_fill(bands, _f(f.get("count")), px if f.get("our_book_side") == "bid" else 100 - px)
     # fills over time: contracts per 5-min bucket since go-live, YES bought
     # (our bids filled) and YES sold (our asks filled)
     b0 = GO_LIVE.timestamp(); step = 300.0
@@ -552,12 +605,7 @@ def poll(client, hist: dict) -> dict:
         tot["real"] += fx["real"]
         tot["open"] += fx["open"]
         tot["cost"] += fx["cost"]
-        for q, px in fx["lots"]:
-            cost_c = px if q > 0 else 100 - px
-            b = band_of(cost_c)
-            b["open_ct"] += abs(q)
-            b["held"] += abs(q) * cost_c / 100.0
-            b["open_pl"] += q * ((mark if mark is not None else px) - px) / 100.0
+        bands_lots(bands, fx["lots"], mark)
     # ...and what each band QUOTES (resting contracts and what they'd tie up) and
     # EARNS: a market's rewards split between its two sides by each side's share
     # of its own book (our contracts / ours + the rest of that side, from the bot's
@@ -566,25 +614,8 @@ def poll(client, hist: dict) -> dict:
         r = rows.get(t)
         if r is None:
             continue
-        sd = {"bid": [(px, q) for s_, px, q in own[t] if s_ == "bid"],
-              "ask": [(px, q) for s_, px, q in own[t] if s_ != "bid"]}
-        q_b, q_a = sum(q for _p, q in sd["bid"]), sum(q for _p, q in sd["ask"])
-        cyc = (bot_est.get(t) or (None, None, None, {}))[3] or {}
-        sh_b = q_b / (q_b + cyc.get("yd", 0.0)) if q_b and (q_b + cyc.get("yd", 0.0)) > 0 else 0.0
-        sh_a = q_a / (q_a + cyc.get("nd", 0.0)) if q_a and (q_a + cyc.get("nd", 0.0)) > 0 else 0.0
-        if sh_b + sh_a <= 0:
-            sh_b, sh_a = (1.0 if q_b else 0.0), (1.0 if q_a else 0.0)
-        tot_sh = (sh_b + sh_a) or 1.0
-        for side, lv, w in (("bid", sd["bid"], sh_b / tot_sh), ("ask", sd["ask"], sh_a / tot_sh)):
-            if not lv:
-                continue
-            best = max(p for p, _q in lv) if side == "bid" else min(p for p, _q in lv)
-            b = band_of(best if side == "bid" else 100 - best)
-            b["q_ct"] += sum(q for _p, q in lv)
-            b["q_n"] += 1           # quoted sides: avg quote size = q_ct / q_n (Jack 2026-11-07)
-            b["q_usd"] += sum(q * (p if side == "bid" else 100 - p) for p, q in lv) / 100.0
-            b["rew"] += r.get("est", 0.0) * w
-            b["rate"] += r.get("rate", 0.0) * w
+        bands_quotes(bands, own[t], (bot_est.get(t) or (None, None, None, {}))[3] or {},
+                     r.get("est", 0.0), r.get("rate", 0.0))
     # LATEST RELIGHT (Jack 2026-11-18, the w1113-fxmetals relight: "clearly show this data for
     # the latest relit wave"): the header's numbers over the markets on the program periods
     # RUNNING NOW -- every period with a market still before its stop -- or, once all have
@@ -640,14 +671,22 @@ def poll(client, hist: dict) -> dict:
                   "fills": sum(len(v) for v in lfills.values()),
                   "fill_ct": sum(abs(q) for v in lfills.values() for q, _p in v),
                   "real": 0.0, "open": 0.0, "cost": 0.0}
+        lbands = new_bands()
         for t in lts:
             fx = fifo(lfills[t], mark_fn(mk.get(t) or {}), rows[t]["settle"])
             latest["real"] += fx["real"]
             latest["open"] += fx["open"]
             latest["cost"] += fx["cost"]
+            for q, px in lfills[t]:
+                bands_fill(lbands, abs(q), px if q > 0 else 100 - px)
+            bands_lots(lbands, fx["lots"], fx["mark"])
+            if own.get(t):
+                bands_quotes(lbands, own[t], (bot_est.get(t) or (None, None, None, {}))[3] or {},
+                             rows[t]["period_est"], rows[t]["rate"])
         latest["trade"] = latest["real"] + latest["open"]
         latest["net"] = latest["trade"] + latest["est"]
         latest = {k: (round(v, 2) if isinstance(v, float) else v) for k, v in latest.items()}
+        latest["by_price"] = bands_out(lbands)
     tot["trade"] = tot["real"] + tot["open"]
     tot["est"] = sum(cum.get(t, 0.0) for t in tickers)
     tot["net"] = tot["trade"] + tot["est"]
@@ -787,7 +826,7 @@ def poll(client, hist: dict) -> dict:
                  "rows": [{k: (round(v, 2) if isinstance(v, float) else v) for k, v in g.items()}
                           for g in sides_g.values()]}
     return {"now": now.isoformat(), "go_live": GO_LIVE.isoformat(), "stale": dict(_stale), "pace": pace,
-            "by_price": [{k: (round(v, 2) if isinstance(v, float) else v) for k, v in b.items()} for b in bands],
+            "by_price": bands_out(bands),
             "end": end.isoformat() if end else None, "hrs_left": round(hrs_left, 2),
             "totals": {k: (round(v, 2) if isinstance(v, float) else v) for k, v in tot.items()},
             "latest": latest, "sides": sides_tab,
@@ -838,6 +877,7 @@ tr.pos td{background:var(--hi)}tr.off td{opacity:.5}
 .err{color:var(--dn);margin:8px 0}.key{font-size:12px}
 .tag{display:inline-block;padding:1px 6px;border-radius:9px;font-size:11px;font-weight:600;color:#fff}.tag.dead{background:var(--dead)}.tag.live{background:var(--live)}
 .tag.unw{background:var(--trade)}.tag.hq{background:var(--est)}tr.unwrow td{font-style:italic}
+.scope{margin:18px 0 0;font-size:13px}.scope button{font:inherit;padding:4px 10px;margin-left:6px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}.scope button.on{background:var(--fg);color:var(--card);border-color:var(--fg)}
 </style></head><body>
 <h1>Post-vote dead books</h1><div class="mut" id="sub">loading...</div>
 <div class="mut" id="scan" style="font-size:12px;margin-top:2px"></div>
@@ -850,7 +890,8 @@ tr.pos td{background:var(--hi)}tr.off td{opacity:.5}
 <div class="wrap" style="margin-bottom:8px"><table><thead><tr><th>Pacing to</th><th>Markets</th><th>Share</th><th>Est $/day now</th><th>Proj. this period</th><th>Earning $0 now</th></tr></thead><tbody id="pace"></tbody></table></div>
 <h2>One side or both <span class="mut" style="font-weight:400;font-size:12px">(active markets by the sides we rest -- our bid, our ask -- and where each paces this period: banked + the rate now x the hours to its stop)</span></h2>
 <div class="wrap" style="margin-bottom:8px"><table><thead><tr><th>We quote</th><th>Markets</th><th id="sdt">target+</th><th id="sd1">$1.00 to target</th><th>Under $1</th><th>Est $/day now</th><th>Proj. this period</th></tr></thead><tbody id="sides"></tbody></table></div>
-<h2>Quotes, rewards, fills and cash by price <span class="mut" style="font-weight:400;font-size:12px">(by what a fill ties up a contract: a bid its price, an ask 100 - its price; quotes now, the rest since go-live; a market's rewards split between its sides by each side's share of its book, an estimate)</span></h2>
+<div class="scope" id="scopebar2" style="display:none"><span class="mut">This table shows:</span><button id="sc_l2" onclick="setScope('latest')"></button><button id="sc_w2" onclick="setScope('all')"></button></div>
+<h2>Quotes, rewards, fills and cash by price <span class="mut" id="bpsub" style="font-weight:400;font-size:12px">(by what a fill ties up a contract: a bid its price, an ask 100 - its price; quotes now, the rest since go-live; a market's rewards split between its sides by each side's share of its book, an estimate)</span></h2>
 <div class="wrap" style="margin-bottom:8px"><table><thead><tr><th>Cost per contract</th><th>Quoted contracts</th><th>Avg quote size</th><th>Quoted $</th><th>Rewards so far</th><th>Rewards / contract</th><th>Est $/day now</th><th>Fills</th><th>Contracts filled</th><th>Cash used</th><th>Open contracts</th><th>Cash held now</th><th>Open P&amp;L (at last)</th></tr></thead><tbody id="byprice"></tbody></table></div>
 <div class="wrap" style="padding:8px 12px"><div class="mut key">Cumulative since go-live, a point every 5 min:
 <b style="color:var(--est)">&#9644; est rewards</b> &nbsp;<b style="color:var(--trade)">&#9644; trading P&amp;L</b> &nbsp;<b>&#9644; net</b></div>
@@ -868,11 +909,12 @@ tr.pos td{background:var(--hi)}tr.off td{opacity:.5}
 <svg id="kchart" viewBox="0 0 800 180" style="width:100%;height:180px;display:block"></svg></div>
 <h2>By source <span class="mut" style="font-weight:400;font-size:12px">(11/04 list = the hand-built list; scan = added by pvd_scan.py every 15 min: new programs, relit periods, extended stops)</span></h2>
 <div class="wrap"><table><thead><tr><th>Source</th><th>Entries</th><th>Active</th><th>Quoting</th><th>Est rewards</th><th>Trading P&amp;L</th><th>Net</th><th>Est $/day now</th><th>Fills</th></tr></thead><tbody id="src"></tbody></table></div>
-<h2>By series</h2>
+<div class="scope" id="scopebar" style="display:none"><span class="mut">By series, Markets and Recent fills show:</span><button id="sc_l" onclick="setScope('latest')"></button><button id="sc_w" onclick="setScope('all')"></button></div>
+<h2>By series <span class="mut" id="sersub" style="font-weight:400;font-size:12px"></span></h2>
 <div class="wrap"><table><thead><tr><th>Series</th><th>Listed</th><th>Quoting</th><th>Est rewards</th><th>Trading P&amp;L</th><th>Net</th><th>Est $/day now</th><th>Fills</th></tr></thead><tbody id="ser"></tbody></table></div>
-<h2>Markets <span class="mut" style="font-weight:400;font-size:12px">(click a header to sort; highlighted = holding a position from these quotes -- Status <b>unwinding</b> = only the order that closes it rests, <b>holding + quoting</b> = the adding side rests too; faded = no order resting or past its stop. Banked = est rewards this program period, vs Kalshi's $1 floor)</span></h2>
+<h2>Markets <span id="msub" style="font-weight:400;font-size:13px"></span> <span class="mut" style="font-weight:400;font-size:12px">(click a header to sort; highlighted = holding a position from these quotes -- Status <b>unwinding</b> = only the order that closes it rests, <b>holding + quoting</b> = the adding side rests too; faded = no order resting or past its stop. Banked = est rewards this program period, vs Kalshi's $1 floor)</span></h2>
 <div class="wrap"><table><thead><tr id="mh"></tr></thead><tbody id="rows"></tbody></table></div>
-<h2>Recent fills</h2>
+<h2>Recent fills <span class="mut" id="fsub" style="font-weight:400;font-size:12px"></span></h2>
 <div class="wrap"><table><thead><tr><th>Time (UTC)</th><th>Market</th><th>Side</th><th>Qty</th><th>Price</th></tr></thead><tbody id="fills"></tbody></table></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -883,6 +925,13 @@ const COLS=[['ticker','Market'],['kind','Kind'],['src','Source'],['stop','Stop (
 const etS=s=>s?new Date(s).toLocaleString('en-US',{timeZone:'America/New_York',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'}):'-';
 const bar=v=>v>=1.3?'up':v>=1.0?'':'dn';
 let sortK='trade',sortDir=1,D=null;
+// Jack 2026-11-24, on the FX relight: "Yes, filter it" -- By series, Markets and Recent fills show the
+// LATEST RELIGHT's markets (the periods in its block up top) by default; "Whole wave" shows every period.
+let scope=(()=>{try{return localStorage.getItem('pvdScope')||'latest'}catch(e){return 'latest'}})();
+function setScope(s){scope=s;try{localStorage.setItem('pvdScope',s)}catch(e){}render()}
+function serRows(rs){const by={};for(const r of rs){const b=by[r.series]??={series:r.series,n:0,quoted:0,est:0,trade:0,rate:0,fills:0};
+  b.n+=r.active?1:0;b.quoted+=r.rest_ct?1:0;b.est+=r.est||0;b.trade+=r.trade||0;b.rate+=r.rate||0;b.fills+=r.n_fills||0}
+  return Object.values(by).map(b=>({...b,net:b.est+b.trade})).sort((a,b)=>a.net-b.net)}
 function sortBy(k){if(sortK===k)sortDir=-sortDir;else{sortK=k;sortDir=(k==='ticker'?1:(k==='trade'?1:-1))}render()}
 $('mh').innerHTML=COLS.map(([k,n])=>`<th onclick="sortBy('${k}')">${n}</th>`).join('');
 async function tick(){
@@ -896,7 +945,21 @@ function render(){
   $('sub').textContent='updated '+new Date(d.now).toLocaleTimeString('en-US',{timeZone:'America/New_York'})+' ET'+
     (nxt!=null?' | next read in '+Math.ceil(nxt/60)+' min':'')+' | live since '+new Date(d.go_live).toLocaleTimeString('en-US',{timeZone:'America/New_York',hour:'numeric',minute:'2-digit'})+' ET | '+
     (d.end?'next stop '+etS(d.end)+' ET (in '+d.hrs_left.toFixed(1)+'h): '+(d.stop_mix||[]).map(([s,n])=>n+' to '+etS(s)).join(', '):'no listed market is active');
-  const bp=d.by_price||[];
+  // the relight's own table when the toggle says "This relight" (Jack 2026-11-25: "need to see 'Quotes,
+  // rewards, fills and cash by price' section for just the relight")
+  const bLPs=new Set(d.latest?(d.latest.periods||[[d.latest.period]]).map(p=>p[0]):[]);
+  const bpHas=bLPs.size>0&&!!(d.latest&&d.latest.by_price),bpL=scope==='latest'&&bpHas;
+  const bp=(bpL?d.latest.by_price:d.by_price)||[];
+  $('scopebar2').style.display=bpHas?'':'none';
+  if(bpHas){const nL=(d.rows||[]).filter(r=>bLPs.has(r.period)).length;
+    $('sc_l2').textContent=`This relight (${nL.toLocaleString()} markets)`;$('sc_w2').textContent=`Whole wave (${(d.rows||[]).length.toLocaleString()})`;
+    $('sc_l2').className=bpL?'on':'';$('sc_w2').className=bpL?'':'on'}
+  $('bpsub').textContent=bpL?'(this relight\'s markets only, each from its own period\'s start: quotes now, rewards banked this period, '+
+    'fills since then and the position those fills left -- a position carried in from an earlier period is under Whole wave; '+
+    'by what a fill ties up a contract: a bid its price, an ask 100 - its price; '+
+    'a market\'s rewards split between its sides by each side\'s share of its book, an estimate)'
+    :'(by what a fill ties up a contract: a bid its price, an ask 100 - its price; quotes now, the rest since go-live; '+
+    'a market\'s rewards split between its sides by each side\'s share of its book, an estimate)';
   if(bp.length){
     const S=k=>bp.reduce((a,b)=>a+(b[k]||0),0);
     const rpc=(r,c)=>c?'$'+(r/c).toFixed(4):'';
@@ -975,10 +1038,20 @@ function render(){
   $('src').innerHTML=(d.by_src||[]).map(b=>`<tr><td>${b.src}</td><td>${b.n}</td><td>${b.active}</td><td>${b.quoted}</td>
     <td style="color:var(--est)">${money(b.est)}</td><td class="${cls(b.trade)}">${money(b.trade)}</td><td class="${cls(b.net)}"><b>${money(b.net)}</b></td>
     <td>${money(b.rate)}</td><td>${b.fills}</td></tr>`).join('');
-  $('ser').innerHTML=d.by_series.map(b=>`<tr><td>${b.series}</td><td>${b.n}</td><td>${b.quoted}</td>
+  const LPs=new Set(d.latest?(d.latest.periods||[[d.latest.period]]).map(p=>p[0]):[]);
+  const inL=r=>LPs.has(r.period),useL=scope==='latest'&&LPs.size>0;
+  const RW=useL?d.rows.filter(inL):d.rows,tks=new Set(RW.map(r=>r.ticker));
+  $('scopebar').style.display=LPs.size?'':'none';
+  if(LPs.size){$('sc_l').textContent=`This relight (${d.rows.filter(inL).length.toLocaleString()} markets)`;
+    $('sc_w').textContent=`Whole wave (${d.rows.length.toLocaleString()})`;$('sc_l').className=useL?'on':'';$('sc_w').className=useL?'':'on'}
+  const scopeTxt=useL?'this relight: the markets on the program period'+(LPs.size>1?'s':'')+' from '+[...LPs].sort().map(p=>etS(p)+' ET').join(' and '):'';
+  $('sersub').textContent=useL?`(${scopeTxt}; trading and rewards are each market's since go-live)`:'(every period since go-live)';
+  $('msub').innerHTML=useL?`<b>${RW.length.toLocaleString()} in this relight</b>`:`<b>whole wave, ${RW.length.toLocaleString()}</b>`;
+  $('fsub').textContent=useL?'(this relight\'s markets, from the wave\'s last 40 fills)':'(the wave\'s last 40)';
+  $('ser').innerHTML=(useL?serRows(RW):d.by_series).map(b=>`<tr><td>${b.series}</td><td>${b.n}</td><td>${b.quoted}</td>
     <td style="color:var(--est)">${money(b.est)}</td><td class="${cls(b.trade)}">${money(b.trade)}</td><td class="${cls(b.net)}"><b>${money(b.net)}</b></td>
     <td>${money(b.rate)}</td><td>${b.fills}</td></tr>`).join('');
-  const rows=[...d.rows].sort((a,b)=>{const x=a[sortK],y=b[sortK];
+  const rows=[...RW].sort((a,b)=>{const x=a[sortK],y=b[sortK];
     const ax=Array.isArray(x)?x[0]:x,by=Array.isArray(y)?y[0]:y;
     if(ax==null)return 1;if(by==null)return -1;return (ax>by?1:ax<by?-1:0)*sortDir});
   const v=x=>x??'<span class="mut">-</span>';
@@ -991,7 +1064,7 @@ function render(){
     <td class="${cls(r.trade)}">${money(r.trade)}</td><td style="color:var(--est)">${money(r.est)}</td><td class="${cls(r.net)}"><b>${money(r.net)}</b></td>
     <td class="${bar(r.period_est)}">${money(r.period_est)}</td><td class="${r.active?bar(r.proj_period):'mut'}">${money(r.proj_period)}</td>
     <td>${money(r.rate)}</td><td>${(r.share*100).toFixed(1)}%</td><td>${r.n_fills||''}</td></tr>`).join('');
-  $('fills').innerHTML=d.recent.map(f=>`<tr><td>${f.ts}</td><td>${f.ticker}</td><td class="${f.side==='BUY YES'?'up':'dn'}">${f.side}</td><td>${f.n}</td><td>${f.px}c</td></tr>`).join('')||'<tr><td colspan="5" class="mut">none yet</td></tr>';
+  $('fills').innerHTML=(useL?d.recent.filter(f=>tks.has(f.ticker)):d.recent).map(f=>`<tr><td>${f.ts}</td><td>${f.ticker}</td><td class="${f.side==='BUY YES'?'up':'dn'}">${f.side}</td><td>${f.n}</td><td>${f.px}c</td></tr>`).join('')||`<tr><td colspan="5" class="mut">none yet${useL?' in this relight':''}</td></tr>`;
   chart(d.series);
   fillCharts(d.fill_series);
 }
