@@ -502,7 +502,22 @@ if ($Probe) {
     # rewards beat the trading at the bot's measured fill share, quiet night books, a program
     # live tonight (run-logs\incentive-mm\report_tools\night_tape_2026-11-27).
     # BACK OUT: drop the IMM_ASTEST_MLB_SERIES entry here, then restart_imm.ps1 -Task.
-    $ProbeEnv = "set IMM_SCAN_TOP_N=0&& set IMM_ASTEST_MLB_SERIES=KXMLBNEXTTEAM,KXUSACOMPANYSTAKE,KXAIMILLENNIUM,KXHORMUZMAX,KXVOICERANK,KXGTA6UNITS,KXUSHOME,KXNFCI,KXPCEHEAD,KXNVDABOARDTESTIFY,KXMULLINANNOUNCEOUT,KXAGICO,KXHOUSECONTEMPTANY,KXCBDECISIONKOREA,KXDUFFYANNOUNCEOUT,KXNVDACHARGE,KXFAOFPI,KXALBUMSTREAMS&& set IMM_FORCE_EVENTS=&&set IMM_BLOCKLIST=KXCRYPTOSTRUCTURE,KXAAAGASW,KXDIESELW&& set IMM_LEVELS=0:20&& set IMM_TEMP_LEVELS=0:20&& set IMM_MAX_POSITION=150&& set IMM_MAX_TOTAL_RESTING=12000&& set IMM_MAX_EVENT=1000&& set IMM_LADDER_MODE=atref&& set IMM_MAX_MARKETS=1000&& set IMM_COLLATERAL_BUDGET=3000000&& set IMM_ORDER_TTL_SECS=1800&& set IMM_ORDER_REFRESH_SECS=1500&& set KALSHI_RATE_LIMIT_MS=25&& set IMM_MAX_PLACEMENTS_PER_CYCLE=1500&& set IMM_HOUR_SIZE_MULT=0-9:2.0&& set IMM_HOUR_SIZE_MULT_NEXT=0-8:3.0&& set IMM_HOUR_SIZE_MULT_FROM=2026-10-05&& set IMM_EARNINGS_SIZE_MULT_NEXT=3.0&& set IMM_EARNINGS_SIZE_MULT_FROM=2026-10-11&& set IMM_SAT_SIZE_MULT=1.5&& set IMM_BENCH_COOLDOWN=3600&& set IMM_MAX_CANDIDATE_BOOKS=10000&& set IMM_DAILY_LOSS_LIMIT=8000&& set IMM_NET_LOSS_LIMIT=0&& set IMM_WS=on&& set IMM_SWEEP_BREAKER=on&& set IMM_SWEEP_HOLD_SECS=600&& set IMM_SWEEP_HOLDOUT=0&& set IMM_TAPE_TRIGGER=ab&& set IMM_TAPE_AB_FRAC=1&& set IMM_WS_CANDIDATES=on&& set IMM_WS_FAST_MIN_GAP_C=10&& set IMM_CA_UNWIND=0&& set IMM_CA_FAMILY_UNWIND=0&&"
+    # KXTRUMPADMINLEAVE NIGHTS (Jack 2026-11-28: "do 3,4,5", the review's idea R-261127-09):
+    # the administration-departure market joins the same nights family. Its $600/day pool is
+    # passed on all day (its makers lose 5.4c/ct over 308.5k contracts), but its 00-07 ET
+    # block is quiet on the 45-day tape: worst mark-out +0.28c over 3 events, 15c+ jumps 0.13
+    # per 1k market-hours against 1.49 the rest of the day. Same x3, halt, pause, stop file
+    # and 12/03 05:00Z end as the family (its program runs to 12/05).
+    # BACK OUT: drop KXTRUMPADMINLEAVE from IMM_ASTEST_MLB_SERIES, then restart_imm.ps1 -Task.
+    # CORE CPI RE-OPENED (Jack 2026-11-28: "do 3,4,5", the review's idea R-261127-08; he had
+    # stopped it 2026-11-11, 4a2d4eb): IMM_CPI_PILOT_UNTIL moves the pilot's end from 11/11 to
+    # 2099, so KXCPICOREYOY (CPI_PILOT_FAMILIES) quotes again under the pilot's own guards: the
+    # weekday 08:25-11:05 ET blackout, out 7 days before each release, normal size. Headline
+    # CPI stays blocked by .*CPI.*. The pilot's 52 days netted +$157 measured (about $3/day).
+    # A far date rather than the code's "" (= no end): cmd's 'set NAME=' with nothing after
+    # it removes the variable, so "" never reaches Python and the 11/11 default would stand.
+    # BACK OUT: drop the IMM_CPI_PILOT_UNTIL entry here, then restart_imm.ps1 -Task.
+    $ProbeEnv = "set IMM_SCAN_TOP_N=0&& set IMM_ASTEST_MLB_SERIES=KXMLBNEXTTEAM,KXUSACOMPANYSTAKE,KXAIMILLENNIUM,KXHORMUZMAX,KXVOICERANK,KXGTA6UNITS,KXUSHOME,KXNFCI,KXPCEHEAD,KXNVDABOARDTESTIFY,KXMULLINANNOUNCEOUT,KXAGICO,KXHOUSECONTEMPTANY,KXCBDECISIONKOREA,KXDUFFYANNOUNCEOUT,KXNVDACHARGE,KXFAOFPI,KXALBUMSTREAMS,KXTRUMPADMINLEAVE&& set IMM_FORCE_EVENTS=&&set IMM_BLOCKLIST=KXCRYPTOSTRUCTURE,KXAAAGASW,KXDIESELW&& set IMM_LEVELS=0:20&& set IMM_TEMP_LEVELS=0:20&& set IMM_MAX_POSITION=150&& set IMM_MAX_TOTAL_RESTING=12000&& set IMM_MAX_EVENT=1000&& set IMM_LADDER_MODE=atref&& set IMM_MAX_MARKETS=1000&& set IMM_COLLATERAL_BUDGET=3000000&& set IMM_ORDER_TTL_SECS=1800&& set IMM_ORDER_REFRESH_SECS=1500&& set KALSHI_RATE_LIMIT_MS=25&& set IMM_MAX_PLACEMENTS_PER_CYCLE=1500&& set IMM_HOUR_SIZE_MULT=0-9:2.0&& set IMM_HOUR_SIZE_MULT_NEXT=0-8:3.0&& set IMM_HOUR_SIZE_MULT_FROM=2026-10-05&& set IMM_EARNINGS_SIZE_MULT_NEXT=3.0&& set IMM_EARNINGS_SIZE_MULT_FROM=2026-10-11&& set IMM_SAT_SIZE_MULT=1.5&& set IMM_BENCH_COOLDOWN=3600&& set IMM_MAX_CANDIDATE_BOOKS=10000&& set IMM_DAILY_LOSS_LIMIT=8000&& set IMM_NET_LOSS_LIMIT=0&& set IMM_WS=on&& set IMM_SWEEP_BREAKER=on&& set IMM_SWEEP_HOLD_SECS=600&& set IMM_SWEEP_HOLDOUT=0&& set IMM_TAPE_TRIGGER=ab&& set IMM_TAPE_AB_FRAC=1&& set IMM_WS_CANDIDATES=on&& set IMM_WS_FAST_MIN_GAP_C=10&& set IMM_CA_UNWIND=0&& set IMM_CA_FAMILY_UNWIND=0&& set IMM_CPI_PILOT_UNTIL=2099-01-01T00:00:00+00:00&&"
 }
 
 # SIZE OVERRIDES BY TEXT (Jack 2026-11-08: "allow sizing adjustments too", for
