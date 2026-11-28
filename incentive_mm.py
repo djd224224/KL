@@ -7540,11 +7540,12 @@ def grammy_size_mult(series: str) -> float:
 # *_SIZE_MULT name, so env_overrides.txt can carry it);
 # IMM_GOODREADS_EVENT_TOP_N=5 back to the awards' 5 (launcher env).
 GOODREADS_SERIES = "KXGOODREADS"
-# x5 since 2026-11-26 (Jack: "5x on goodreads instead of 3x (so 100 base
-# contract)"): a day rung 20 -> 100, the per-market cap 150 -> 750; the COST
-# TIERS still multiply on top (a 1-2c bid 500, a 90-97c ask 300).
-# IMM_GOODREADS_SIZE_MULT=3 goes back to x3.
-GOODREADS_SIZE_MULT = _env_float("IMM_GOODREADS_SIZE_MULT", 5.0)
+# x5 from 2026-11-26 (Jack: "5x on goodreads instead of 3x (so 100 base
+# contract)"), back to x3 on 2026-11-27 (Jack: "set goodreads to 3x"): a
+# day rung 20 -> 60, the per-market cap 150 -> 450; the COST TIERS still
+# multiply on top (a 1-2c bid 300, a 90-97c ask 180).
+# IMM_GOODREADS_SIZE_MULT=5 goes back to x5.
+GOODREADS_SIZE_MULT = _env_float("IMM_GOODREADS_SIZE_MULT", 3.0)
 GOODREADS_EVENT_TOP_N = _env_int("IMM_GOODREADS_EVENT_TOP_N", 0)
 
 
