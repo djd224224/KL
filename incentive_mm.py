@@ -15765,6 +15765,8 @@ _CONFIG_CODE_KNOBS = (
     "SHARE_FAIR_SIGMA_LO_FRAC", "SHARE_FAIR_REFRESH_HOLD_MIN",
     "SHARE_CUTOFF_FROM_CLOSE_MIN", "SHARE_EVENT_TOP_N", "SHARE_EVENT_CAP",
     # monthly rain gate (2026-10-01); model knobs ride in its file's "model"
+    "SNOW_DAY_FAIR_SERIES", "SNOW_DAY_FAIR_PRICE_MIN",       # KXSNOWNYE (2026-11-27)
+    "SNOW_DAY_FAIR_PRICE_MAX", "SNOW_DAY_LEAD",            # every snow day (2026-11-27)
     "RAIN_MONTHLY_ENABLE", "RAIN_MONTHLY_TOL_CENTS", "RAIN_MONTHLY_TTL_MIN",
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
     "RAIN_MONTHLY_ONE_SIDE", "RAIN_MONTHLY_BUY_ONLY",
@@ -19349,13 +19351,43 @@ _rain_wknd_state: dict = {"mtime": 0.0, "markets": {}, "events": {},
 # and the station's trace-or-more base rate). The writer's side switch is
 # IMM_SNOW_DAY_AUTO=0 (no snow series read; a joined one leaves the file at
 # its next discovery pass); the bot's skip keeps its own snow families out.
-# NO FAIR LEAD (SNOW_DAY_LEAD off): the snow model was scored on three winters
-# of station outcomes, never against a Kalshi book (the series' first year),
-# and a trace is a noisier outcome than 0.01 in of rain, so a snow day joins
-# the touch with the 10c band through its fair capping that side, and leads
-# nothing (no FAIR CLOSE either) until IMM_SNOW_DAY_LEAD=1.
+# FAIR LEAD, AS THE RAIN DAYS (SNOW_DAY_LEAD; Jack 2026-11-27: "Yes, all snow
+# days", "do same thing that rain does", after KXSNOWNYE / KXSNOWCHRISTMAS
+# led off their snow fair below). From 2026-11-20 to then a snow day led
+# nothing (no FAIR CLOSE either; Jack 11/20 "Not yet, watch fills"): the
+# snow model was scored on three winters of station outcomes, never against
+# a Kalshi book, and a trace is a noisier outcome than 0.01 in of rain. Now
+# every snow day takes the rain days' kit whole: the 10c band through its
+# fair, FAIR LEAD (FAIR_LEAD_MARGIN_C inside it at most, the disagreement
+# guard) and FAIR CLOSE, in the kit's 5-90c. IMM_SNOW_DAY_LEAD=0 takes the
+# lead back off every snow day not named in SNOW_DAY_FAIR_SERIES.
 RAIN_DAY_AUTO = os.environ.get("IMM_RAIN_DAY_AUTO", "1") == "1"
-SNOW_DAY_LEAD = os.environ.get("IMM_SNOW_DAY_LEAD", "0") == "1"
+SNOW_DAY_LEAD = os.environ.get("IMM_SNOW_DAY_LEAD", "1") == "1"
+# SNOW FAIR BY SERIES (Jack 2026-11-27: "use snow fair, increase range
+# 1-99c", on KXSNOWNYE-31DEC26). At its 17:02Z listing 13 of the 23 NYE
+# cities sat on 2c bids under 99c offers (5-7k contracts a side), both
+# outside the weekend kit's 5-90c, so they quoted nothing until the book
+# lead had four samples of the book (18:01Z), then led off the book's own
+# usual middle, not the model: SEA bid 11c on an 8.9c fair. A snow-day
+# series named here leads off the writer's snow fair as SNOW_DAY_LEAD
+# would for every snow day -- FAIR LEAD (no closer than FAIR_LEAD_MARGIN_C
+# inside the fair), its disagreement guard, FAIR CLOSE -- and quotes in
+# SNOW_DAY_FAIR_PRICE_MIN..MAX (1-99c) instead of the weekend kit's band.
+# KXSNOWCHRISTMAS the same (Jack, the same day: "do the same for
+# KXSNOWCHRISTMAS. why would it not use the fair when its available").
+# Every other snow day keeps the kit's band (and leads off its fair with
+# SNOW_DAY_LEAD, the rain days' way, since the same day). IMM_SNOW_DAY_FAIR_SERIES=""
+# takes both back to the kit's band at the bot's next start.
+SNOW_DAY_FAIR_SERIES = frozenset(s.strip() for s in os.environ.get(
+    "IMM_SNOW_DAY_FAIR_SERIES", "KXSNOWNYE,KXSNOWCHRISTMAS").split(",") if s.strip())
+SNOW_DAY_FAIR_PRICE_MIN = _env_int("IMM_SNOW_DAY_FAIR_PRICE_MIN", 1)
+SNOW_DAY_FAIR_PRICE_MAX = _env_int("IMM_SNOW_DAY_FAIR_PRICE_MAX", 99)
+
+
+def snow_day_leads(series: str) -> bool:
+    """May this snow-day series lead off its snow fair (SNOW_DAY_LEAD, or
+    named in SNOW_DAY_FAIR_SERIES)?"""
+    return SNOW_DAY_LEAD or series in SNOW_DAY_FAIR_SERIES
 
 
 def rain_day_series(series: str) -> bool:
@@ -19400,6 +19432,14 @@ def _load_rain_day_meta() -> None:
             SERIES_OVERRIDES[s] = SERIES_OVERRIDES["KXRAINWKND"]
         log(f"[IMM] {'snow' if auto[s].get('kind') == 'snow' else 'rain'} day {s}: "
             f"joins the weekend family on its contract (e.g. {auto[s].get('sample')})")
+        # (SNOW FAIR BY SERIES: its own band over the kit's)
+        if s in SNOW_DAY_FAIR_SERIES and auto[s].get("kind") == "snow":
+            SERIES_OVERRIDES[s] = replace(
+                SERIES_OVERRIDES.get(s) or SeriesOverride(),
+                price_min_cents=SNOW_DAY_FAIR_PRICE_MIN,
+                price_max_cents=SNOW_DAY_FAIR_PRICE_MAX)
+            log(f"[IMM] snow day {s}: leads off its snow fair, "
+                f"{SNOW_DAY_FAIR_PRICE_MIN}-{SNOW_DAY_FAIR_PRICE_MAX}c (SNOW FAIR BY SERIES)")
     _rain_wknd_state["day_series"] = auto
     _rain_wknd_state["open_events"] = {
         str(ev): {"sat": e.get("sat"), "days": e.get("days")}
@@ -30067,7 +30107,7 @@ def in_fair_lead_series(series: str) -> bool:
     event strikes (CRYPTO_EVENT_LEAD)."""
     return series in FAIR_LEAD_SERIES or (
         "KXRAINWKND" in FAIR_LEAD_SERIES and rain_day_series(series)
-        and (SNOW_DAY_LEAD or not snow_day_series(series))) \
+        and (snow_day_leads(series) or not snow_day_series(series))) \
         or ca_array_lead_series(series) \
         or (HOME_AUTO_LEAD and home_auto_allowed(series)) \
         or (vercel_series(series) and any(s in FAIR_LEAD_SERIES for s in VERCEL_BASE_SERIES)) \

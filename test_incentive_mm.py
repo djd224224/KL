@@ -38527,14 +38527,84 @@ class TestRainDayFamily(unittest.TestCase):
             self.assertEqual((why, caps), ("no snow-day fair for this market", None))
             imm._rain_wknd_state["markets"][t] = {"p": 0.25, "ts": time.time()}
             self.assertEqual(imm.rain_wknd_gate(t, time.time(), 20, 30), ("", {}, None))
-            # no fair lead (nor FAIR CLOSE) until IMM_SNOW_DAY_LEAD=1; the
-            # rain days keep theirs
-            self.assertFalse(imm.in_fair_lead_series(s))
-            self.assertFalse(imm.fair_close_series(s))
-            self.assertIsNone(imm.fair_model_c(t, s, time.time()))
-            with mock.patch.object(imm, "SNOW_DAY_LEAD", True):
+            # the fair lead and FAIR CLOSE, as the rain days (Jack 2026-11-27:
+            # "Yes, all snow days", "do same thing that rain does")
+            self.assertTrue(imm.SNOW_DAY_LEAD)
+            self.assertTrue(imm.snow_day_leads(s) and imm.in_fair_lead_series(s))
+            self.assertTrue(imm.fair_close_series(s))
+            self.assertEqual(imm.fair_model_c(t, s, time.time()), 25.0)
+            self.assertIn("SNOW_DAY_LEAD", imm._CONFIG_CODE_KNOBS)
+            # ...in the rain kit's band: no SNOW FAIR BY SERIES series
+            self.assertEqual((imm.series_price_min(s), imm.series_price_max(s)), (5, 90))
+            # the switch off: no lead, no FAIR CLOSE, no fair to lead off
+            with mock.patch.object(imm, "SNOW_DAY_LEAD", False):
+                self.assertFalse(imm.in_fair_lead_series(s))
+                self.assertFalse(imm.fair_close_series(s))
+                self.assertIsNone(imm.fair_model_c(t, s, time.time()))
+
+    def test_kxsnownye_leads_off_its_snow_fair_in_1_99(self):
+        # Jack 2026-11-27: "use snow fair, increase range 1-99c" (KXSNOWNYE-31DEC26:
+        # 2c bids under 99c offers, out of the kit's 5-90c)
+        s = "KXSNOWNYE"
+        self.assertIn(s, imm.SNOW_DAY_FAIR_SERIES)
+        # and "do the same for KXSNOWCHRISTMAS" (Jack, the same day)
+        self.assertIn("KXSNOWCHRISTMAS", imm.SNOW_DAY_FAIR_SERIES)
+        self.assertTrue(imm.snow_day_leads("KXSNOWCHRISTMAS"))
+        self.assertEqual((imm.SNOW_DAY_FAIR_PRICE_MIN, imm.SNOW_DAY_FAIR_PRICE_MAX), (1, 99))
+        self.assertTrue(imm.SNOW_DAY_LEAD)                    # every snow day leads (11/27)
+        for k in ("SNOW_DAY_FAIR_SERIES", "SNOW_DAY_FAIR_PRICE_MIN", "SNOW_DAY_FAIR_PRICE_MAX"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "rain_wknd_fair.json")
+        t = f"{s}-31DEC26-SEA"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"markets": {}, "day_series": {
+                           s: {"sample": t, "kind": "snow"},
+                           "KXSNOWTHANKSGIVING": {"sample": "KXSNOWTHANKSGIVING-26NOV26-SEA",
+                                               "kind": "snow"}},
+                       "open_events": {f"{s}-31DEC26": {"sat": "2026-12-31", "days": 1,
+                                                        "kind": "snow"}}}, f)
+        self.addCleanup(imm.SERIES_OVERRIDES.pop, s, None)
+        self.addCleanup(imm.SERIES_OVERRIDES.pop, "KXSNOWTHANKSGIVING", None)
+        with mock.patch.object(imm, "RAIN_WKND_FILE", path), \
+                mock.patch.dict(imm._rain_wknd_state, {"mtime": 0.0, "day_series": {},
+                                                       "open_events": {}, "markets": {}}):
+            lines = []
+            with mock.patch.object(imm, "log", lines.append):
+                imm.load_rain_wknd()
+            self.assertTrue(any(f"snow day {s}: leads off its snow fair, 1-99c" in x
+                                for x in lines), lines)
+            # its band, the kit's size and cutoff; Thanksgiving keeps the kit
+            ov, kit = imm.SERIES_OVERRIDES[s], imm.SERIES_OVERRIDES["KXRAINWKND"]
+            self.assertEqual((ov.price_min_cents, ov.price_max_cents), (1, 99))
+            self.assertEqual((ov.size_mult, ov.cutoff_before_event_min),
+                             (kit.size_mult, kit.cutoff_before_event_min))
+            self.assertEqual(imm.member_price_band(s, False), (1, 99))
+            self.assertIs(imm.SERIES_OVERRIDES["KXSNOWTHANKSGIVING"], kit)
+            self.assertEqual(imm.series_price_max("KXSNOWTHANKSGIVING"), 90)
+            # leads off the snow fair, with FAIR CLOSE; so does Thanksgiving (SNOW_DAY_LEAD)
+            imm._rain_wknd_state["markets"][t] = {"p": 0.089, "ts": time.time()}
+            self.assertTrue(imm.snow_day_leads(s) and imm.in_fair_lead_series(s))
+            self.assertTrue(imm.fair_close_series(s))
+            self.assertAlmostEqual(imm.fair_model_c(t, s, time.time()), 8.9)
+            self.assertTrue(imm.in_fair_lead_series("KXSNOWTHANKSGIVING"))
+            with mock.patch.object(imm, "SNOW_DAY_LEAD", False):  # named or not
                 self.assertTrue(imm.in_fair_lead_series(s))
-                self.assertEqual(imm.fair_model_c(t, s, time.time()), 25.0)
+                self.assertFalse(imm.in_fair_lead_series("KXSNOWTHANKSGIVING"))
+            # the lead rests no closer than the margin inside the fair: SEA's
+            # 8.9c fair over a 2c bid wall bids at most 3c, offers at least 14c
+            yes = [[1.0, 1050.0], [2.0, 5940.0]]                     # cents, ascending
+            no = [[1.0, 8140.0]]                                      # a 99c offer
+            lb, la = imm.fair_lead_group(yes, no, 8.9, 1000.0, 0.5)
+            if lb is not None:
+                self.assertLessEqual(lb[0], 8 - imm.FAIR_LEAD_MARGIN_C)
+            self.assertIsNotNone(la)
+            self.assertGreaterEqual(la[0], 9 + imm.FAIR_LEAD_MARGIN_C)
+            # both knobs off: no lead (the band waits for the next start)
+            with mock.patch.object(imm, "SNOW_DAY_FAIR_SERIES", frozenset()), \
+                    mock.patch.object(imm, "SNOW_DAY_LEAD", False):
+                self.assertFalse(imm.in_fair_lead_series(s))
+                self.assertIsNone(imm.fair_model_c(t, s, time.time()))
 
 
 class TestOpenRouterFairLead(unittest.TestCase):
