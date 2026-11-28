@@ -6084,6 +6084,20 @@ _CUT_LOSERS_1101_SERIES = ("KXNETFLIXTOPVIEWSTV", "KXLOLTEEMO")
 # cancelled, the ~10-contract position rides to settlement; the blocklist wins
 # over the Elections and Politics families.
 _CUT_1108_SERIES = ("KXNEXTSPEAKER",)
+# KXUTHOMEPRICE CUT (Jack 2026-11-28: "why does KXUTHOMEPRICE-27FEB28 quote",
+# then "Block it"). Utah's FHFA purchase-only house price index for Q4 2026
+# (one strike, T722.63; FHFA posts the state number 2/23/2027) quoted only
+# because the 10/03 open-scan cut graduated it to the allowlist (de59604). Its
+# rules cite FHFA, not a Zillow index, so the home family's refresher refuses
+# it and it quoted off the book with no fair. It sat on the $1-a-period floor
+# (in and out of the selection five times on 11/28; $0.39 of the 11/25-12/02
+# period accrued by the estimator at ~21:35Z). Five fills since 10/14 come to
+# about -$13 at the 74c mid against $9.15 of modelled reward. Blocklisted as
+# an exact series: no new orders, resting quotes cancelled next cycle, the
+# 35-contract short rides to settlement. Nevada and Rhode Island
+# (KXNVHOMEPRICE, KXRIHOMEPRICE) keep quoting. The scan-graduate entry is
+# kept so an un-block is one line: remove this entry.
+_CUT_1128_SERIES = ("KXUTHOMEPRICE",)
 # OREGON TIMBER: SELL BACK ONLY (Jack 2026-11-01: "Oregon only", choosing
 # between stopping KXORBOFHARVEST alone and also dropping the overnight x3 on
 # the other seven SMALL_BOOKS_X2_SERIES; then, after 320cc3b blocked it, "continue
@@ -6182,6 +6196,7 @@ SERIES_BLOCKLIST_PREFIXES = tuple(
     # Netflix top-10 TV + LoL Worlds Teemo (2026-11-01, above)
     + [f"{_s}-" for _s in _CUT_LOSERS_1101_SERIES]
     + [f"{_s}-" for _s in _CUT_1108_SERIES]
+    + [f"{_s}-" for _s in _CUT_1128_SERIES]
     + [p for p in os.environ.get("IMM_BLOCKLIST", "").split(",") if p]
 )
 
