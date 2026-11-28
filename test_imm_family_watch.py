@@ -19,6 +19,95 @@ US = {"category": "Elections", "tags": ["Other US Elections"]}
 
 _token_patch = None
 
+# THE BOT'S LIVE STATE IS NOT A FIXTURE (2026-11-28). Importing incentive_mm
+# loads the trading box's hot-reloaded files from its status dir
+# (run-logs/incentive-mm), and the watch's own reload calls re-read them in
+# the middle of a test: the date rows (election_dates_extra.json, its
+# term-end rows included, and awards_dates_extra.json),
+# event_start_overrides.json, the high-temperature fair's members, the
+# weather writers' files. Five tests passed only while those files said what
+# they said when the tests were written, and failed once the box moved on:
+# three research tests met re-check targets for the box's term-end rows once
+# those were 5+ days unchecked (recheck:KXBCNDPLEAD-28JAN01:2026-10-28 and 27
+# more), the marathon test met KXMARATHON-NYC26's start, hand-set on
+# 10/30, and the email test met KXHIGHTSDF in the IMM's own high-temperature
+# family (hight_fair.json), so not the high bot's. So for this module
+# every path under the live status dir points into a temp dir, and what was
+# loaded from those files is forgotten (both put back after the module);
+# TestNoLiveStateUnderTest holds it. A module run before this one in the same
+# process may have left imm.STATUS_DIR on its own temp dir (test_imm_upcoming
+# and test_incentive_mm do, and never put it back): the paths under THAT dir
+# move too, so no test here reads what another module's tests wrote.
+_LIVE_STATUS_DIR = imm.STATUS_DIR
+# the hot-reloaded files' memory: a container is emptied in place, a state
+# dict's values reset by type (an mtime to 0.0, so the next load reads the
+# temp dir's file, or none)
+_LIVE_MEMORY = (imm.ELECTION_DATES_EXTRA, imm.ELECTION_TERM_ENDS, imm.AWARDS_DATES_EXTRA,
+                imm._rows_extra_state, imm.ELECTION_EXTRA_SERIES)
+_LIVE_STATES = (imm._election_extra_state, imm._file_override_state, imm._hight_state,
+                imm._lowt_state, imm._rain_wknd_state, imm._snow_days_state)
+_sandbox: dict = {"tmp": None, "attrs": [], "memory": [], "states": [], "overrides": {}}
+
+
+def _sandbox_modules():
+    return (imm, fw, imm_rows, fw.ieo, fw.ifa, fw.imm_upcoming, fw.dash, fw.imm_quote_gaps)
+
+
+def _under(v, root) -> bool:
+    """A path at or under `root`."""
+    if not isinstance(v, str) or not v or not os.path.isabs(v) or not root:
+        return False
+    r = os.path.normcase(os.path.abspath(root))
+    p = os.path.normcase(os.path.abspath(v))
+    return p == r or p.startswith(r + os.sep)
+
+
+def _live_path(v) -> bool:
+    """A path at or under the trading box's status dir."""
+    return _under(v, _LIVE_STATUS_DIR)
+
+
+def _reset(v):
+    return (0.0 if isinstance(v, (int, float)) else type(v)()
+            if isinstance(v, (dict, set, frozenset, list, tuple)) else v)
+
+
+def _start_sandbox():
+    tmp = tempfile.mkdtemp(prefix="fw_status_")
+    _sandbox["tmp"] = tmp
+    roots = (_LIVE_STATUS_DIR, imm.STATUS_DIR)    # the box's; an earlier module's
+    for mod in _sandbox_modules():
+        for name, v in list(vars(mod).items()):
+            root = next((r for r in roots if _under(v, r)), None)
+            if root:
+                rel = os.path.relpath(os.path.abspath(v), root)
+                _sandbox["attrs"].append((mod, name, v))
+                setattr(mod, name, os.path.normpath(os.path.join(tmp, rel)))
+    _sandbox["overrides"] = dict(imm.EVENT_START_OVERRIDES)
+    for ev in imm._file_override_state["keys"]:      # the overrides file's entries
+        imm.EVENT_START_OVERRIDES.pop(ev, None)
+    for m in _LIVE_MEMORY:
+        _sandbox["memory"].append((m, type(m)(m)))
+        m.clear()
+    for st in _LIVE_STATES:
+        _sandbox["states"].append((st, dict(st)))
+        st.update({k: _reset(v) for k, v in st.items()})
+
+
+def _stop_sandbox():
+    for mod, name, v in reversed(_sandbox["attrs"]):
+        setattr(mod, name, v)
+    for m, saved in _sandbox["memory"]:
+        m.clear()
+        m.extend(saved) if isinstance(m, list) else m.update(saved)
+    for st, saved in _sandbox["states"]:
+        st.clear()
+        st.update(saved)
+    imm.EVENT_START_OVERRIDES.clear()
+    imm.EVENT_START_OVERRIDES.update(_sandbox["overrides"])
+    shutil.rmtree(_sandbox["tmp"] or "", ignore_errors=True)
+    _sandbox.update(tmp=None, attrs=[], memory=[], states=[], overrides={})
+
 
 def setUpModule():
     # no test may read the real research token (~/.claude/imm-research-token.txt)
@@ -27,10 +116,40 @@ def setUpModule():
     _token_patch = mock.patch.object(
         fw, "RESEARCH_TOKEN_FILE", os.path.join(tempfile.mkdtemp(prefix="notok_"), "none.txt"))
     _token_patch.start()
+    _start_sandbox()
 
 
 def tearDownModule():
+    _stop_sandbox()
     _token_patch.stop()
+
+
+class TestNoLiveStateUnderTest(unittest.TestCase):
+    """The sandbox above: nothing the watch reads comes from the box's run-logs."""
+
+    def test_no_path_points_at_the_live_status_dir(self):
+        self.assertTrue(_sandbox["tmp"])
+        self.assertEqual(os.path.normcase(imm.STATUS_DIR), os.path.normcase(_sandbox["tmp"]))
+        live = [f"{mod.__name__}.{name}" for mod in _sandbox_modules()
+                for name, v in vars(mod).items() if _live_path(v)]
+        self.assertEqual(live, [])
+        self.assertFalse(_live_path(fw.STATE_FILE))
+        self.assertFalse(_live_path(imm.election_dates_extra_path()))
+        self.assertFalse(_live_path(imm.EVENT_OVERRIDES_FILE))
+        self.assertFalse(_live_path(imm.HIGHT_FAIR_FILE))
+
+    def test_the_reloads_read_nothing_live(self):
+        for load in (imm.load_election_dates_extra, imm.load_awards_dates_extra,
+                     imm.load_file_event_overrides, imm.load_election_extra_series,
+                     imm.load_hight_fair, imm.load_rain_wknd, imm.load_snow_days):
+            load()
+        self.assertEqual((imm.ELECTION_DATES_EXTRA, imm.ELECTION_TERM_ENDS,
+                          imm.AWARDS_DATES_EXTRA), ([], [], []))
+        self.assertEqual(imm.ELECTION_EXTRA_SERIES, set())
+        self.assertEqual(imm._file_override_state["keys"], set())
+        self.assertEqual(imm._hight_state["series"], set())
+        self.assertEqual(imm._rain_wknd_state["day_series"], {})
+        self.assertEqual(imm._snow_days_state["auto"], frozenset())
 
 
 def mk(rules, event="KXSTATELEG-TXSENA26", exp="2026-11-03T15:00:00Z", title=""):
