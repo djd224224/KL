@@ -46,6 +46,15 @@ and ET block (BLOCKS), over the WINDOW_DAYS ET days to the review day:
             until the market settles, which a line written once cannot do.
             Reading here also covers the history the day it lands, and needs
             no bot change (no restart, no bot test run).
+  PAID HOURS ONLY: a cell holds the hours whose series had a paying pool
+            (the hourly moat's pool above 0). At a $0 pool the bot is closing
+            inventory -- unwind orders, or what still rests after a program
+            ended -- which is no quoting decision, so that resting and those
+            fills stay out of every test and are reported apart (inputs.unpaid,
+            and per cell unpaid_fills / unpaid_trading); "live" is resting on a
+            paying pool in the last 2 days. 11/27: the dry run called a STAND
+            DOWN on Carbon Arc *POS, whose pool was $0 from 11/12 while the
+            bot rested ~$48k-hours a day of breakeven unwinds until 11/25.
   STATS     per cell, the daily nets over the window's days with something
             resting in the block or a fill in it; a two-sided sign-flip
             permutation p (exact to EXACT_MAX days); BH q over every cell
@@ -448,6 +457,9 @@ def _acc() -> Dict[str, float]:
     return dict.fromkeys(_ACC, 0.0)
 
 
+_UNPAID = ("rest_h", "fills", "cts", "trading")     # what rests and fills at a $0 pool
+
+
 def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = None,
          cache_dir: Optional[str] = None, review_dir: Optional[str] = None,
          family_fn: Optional[Callable[[str], Tuple[str, str]]] = None) -> dict:
@@ -482,12 +494,25 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
     events: Dict[tuple, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
     mkts: Dict[tuple, set] = defaultdict(set)
     day_rew: Dict[str, float] = defaultdict(float)
+    # Only the hours with a paying pool are quoting decisions. An hour at a $0
+    # pool is the bot closing inventory -- unwind orders, or what rests after a
+    # program ended -- and stays out of every cell, its resting and its fills
+    # reported apart (11/27: Carbon Arc *POS paid nothing from 11/12 while the
+    # bot rested ~$48k-hours a day of breakeven unwinds until 11/25 08:05, and
+    # the dry run called a STAND DOWN on it).
+    paid: set = set()                                       # (series, ET day, hour)
+    unpaid: Dict[tuple, Dict[str, float]] = defaultdict(lambda: dict.fromkeys(_UNPAID, 0.0))
     for iso, rows in hourly.items():
         for r in rows:
             s, h = r.get("series") or "", int(_f(r.get("hour")))
             g = fam(s)
-            a = cells[(g[0], g[1], block_of(h))][iso]
             rew, rest = _f(r.get("rew")), _f(r.get("rest_h"))
+            day_rew[iso] += rew                             # the tie-out sums every hour
+            if _f(r.get("pool")) <= 0:
+                unpaid[(g[0], g[1], block_of(h))]["rest_h"] += rest
+                continue
+            paid.add((s, iso, h))
+            a = cells[(g[0], g[1], block_of(h))][iso]
             a["rew"] += rew
             a["pool"] += _f(r.get("pool"))
             a["rest_h"] += rest
@@ -495,7 +520,6 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
             a["hm_rest"] += _f(r.get("hour_mult"), 1.0) * rest
             prof[g][h][0] += rew
             members[g][s] += rew
-            day_rew[iso] += rew
     # the fills, marked to date
     t0, t1 = et_bounds(days[0])[0], et_bounds(day)[1]
     fills = load_fills(status_dir, t0, t1)
@@ -516,46 +540,49 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
             continue
         n_in += 1
         g = fam(f["s"])
-        a = cells[(g[0], g[1], block_of(et.hour))][iso]
+        key = (g[0], g[1], block_of(et.hour))
         d = 1.0 if f["side"] == "bid" else -1.0
+        nv = nowv.get(f["t"])
+        mt = d * (nv[0] - f["px"]) * f["n"] / 100.0 if nv is not None else None
+        srcs[nv[1] if nv is not None else "unvalued"] += f["n"]
+        # the dashboard marks out maker fills only (its fx); the tie-out takes every fill
+        h = {} if (f["pad"] or f["taker"]) else (mkh.get(f["id"]) or {})
+        day_fills[iso] += 1
+        if h.get("m4"):
+            day_m4[iso] += d * (_f(h["m4"][0]) - f["px"]) * f["n"] / 100.0
+        if (f["s"], iso, et.hour) not in paid:
+            u = unpaid[key]                                 # closing inventory: reported, not tested
+            u["fills"] += 1
+            u["cts"] += f["n"]
+            u["trading"] += mt or 0.0
+            continue
+        a = cells[key][iso]
         a["fills"] += 1
         a["cts"] += f["n"]
         a["usd"] += f["n"] * (f["px"] if d > 0 else 100.0 - f["px"]) / 100.0
-        day_fills[iso] += 1
         if f["pad"]:
             a["pad_cts"] += f["n"]
         if f["taker"]:
             a["taker_cts"] += f["n"]
-        nv = nowv.get(f["t"])
-        mt = None
-        if nv is not None:
-            mt = d * (nv[0] - f["px"]) * f["n"] / 100.0
+        if mt is not None:
             a["mt"] += mt
             a["mt_cts"] += f["n"]
-            srcs[nv[1]] += f["n"]
             if nv[1] == "settled":
                 a["settled_cts"] += f["n"]
             prof[g][et.hour][1] += mt
             members[g][f["s"]] += abs(mt)
-            events[(g[0], g[1], block_of(et.hour))][f["ev"]] += mt
-            mkts[(g[0], g[1], block_of(et.hour))].add(f["t"])
-        else:
-            srcs["unvalued"] += f["n"]
-        if f["pad"] or f["taker"]:
-            continue              # the dashboard marks out maker fills only (its fx)
-        h = mkh.get(f["id"]) or {}
+            events[key][f["ev"]] += mt
+            mkts[key].add(f["t"])
         for hk in ("m5", "m4"):
             mo = h.get(hk)
             if mo:
                 v = d * (_f(mo[0]) - f["px"]) * f["n"] / 100.0
                 a[hk] += v
                 a[hk + "_cts"] += f["n"]
-                if hk == "m4":
-                    day_m4[iso] += v
-                    if mt is not None:
-                        a["pick"] += v
-                        a["carry"] += mt - v
-                        a["split_cts"] += f["n"]
+                if hk == "m4" and mt is not None:
+                    a["pick"] += v
+                    a["carry"] += mt - v
+                    a["split_cts"] += f["n"]
     meta_ages = sorted(now_ts - _f(meta[t].get("at")) for t, v in nowv.items()
                        if v[1] == "market" and isinstance(meta.get(t), dict) and meta[t].get("at"))
     tot_cts = sum(srcs.values())
@@ -566,6 +593,19 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
                                           if held_at else None),
                      "market_value_age_h_p50": _r(meta_ages[len(meta_ages) // 2] / 3600.0, 1) if meta_ages else None,
                      "markouts_cache": len(mkh), "groups": len({(k[0], k[1]) for k in cells})}
+    ug: Dict[tuple, Dict[str, float]] = defaultdict(lambda: dict.fromkeys(_UNPAID, 0.0))
+    for (fa, gr, _b), u in unpaid.items():
+        for k in _UNPAID:
+            ug[(fa, gr)][k] += u[k]
+    paid_rest = sum(a["rest_h"] for by_day in cells.values() for a in by_day.values())
+    un_rest = sum(u["rest_h"] for u in ug.values())
+    out["inputs"]["unpaid"] = {
+        "fills": int(sum(u["fills"] for u in ug.values())), "contracts": round(sum(u["cts"] for u in ug.values()), 1),
+        "trading": round(sum(u["trading"] for u in ug.values()), 2),
+        "rest_share": _r(un_rest / (un_rest + paid_rest), 3) if un_rest + paid_rest > 0 else None,
+        "top": [{"family": fa, "group": gr, "fills": int(u["fills"]), "trading": round(u["trading"], 2),
+                 "rest_k_days": round(u["rest_h"] / 24.0 / 1000.0, 1)}
+                for (fa, gr), u in sorted(ug.items(), key=lambda kv: (-kv[1]["rest_h"], kv[1]["trading"]))[:8]]}
     out["tie_out"] = tie_out(cache_dir, sorted(used_iso), day_rew, day_m4, day_fills)
     # the cells
     used_isos = [d.isoformat() for d in used]
@@ -654,7 +694,10 @@ def scan(day: date, now: Optional[datetime] = None, status_dir: Optional[str] = 
                         "weekend_net": round(sum(wke), 2)},
             "recent_ratio": _r(rest_recent / rest_before) if rest_before > 0 else None,
             "group_recent_ratio": _r(g_recent / g_before) if g_before > 0 else None,
+            # resting on a paying pool in the last 2 days (the cells hold paid hours only)
             "live": any(group_rest[(fa, gr)].get(i, 0.0) > 0 for i in live_days),
+            "unpaid_fills": int(unpaid[key]["fills"]) if key in unpaid else 0,
+            "unpaid_trading": round(unpaid[key]["trading"], 2) if key in unpaid else 0.0,
         })
     # one BH over both tests of every cell tested
     qs = bh([r["p"] for r in recs] + [r["p_rel"] for r in recs])
@@ -827,6 +870,13 @@ def summary_lines(res: dict) -> List[str]:
         L.append(f"  tie-out vs the day archive over {tie['days']} days: rewards within ${tie['rew_max_diff']}, "
                  f"4h mark-outs within ${tie['m4_max_diff']}, fills within {tie['fills_max_diff']}"
                  + ("" if tie.get("ok") else "  MISMATCH: check before using"))
+    un = (res.get("inputs") or {}).get("unpaid") or {}
+    if un.get("fills") or un.get("rest_share"):
+        top = ", ".join(f"{x['group']} {x['rest_k_days']}k" for x in (un.get("top") or [])[:3])
+        L.append(f"  left out, no paying pool in the hour (closing orders: unwinds, or what rests after a program "
+                 f"ended): {un.get('fills')} fills, {un.get('contracts')} contracts, trading "
+                 f"{_f(un.get('trading')):+.2f} to date; {_f(un.get('rest_share')):.0%} of the resting $-days, "
+                 f"most in {top or 'none'}")
     for r in res.get("stand_down") or []:
         L.append("  STAND DOWN " + _cell_line(r) + f"; saves {r['prize_day']}/day modelled")
     for r in res.get("lean_in") or []:

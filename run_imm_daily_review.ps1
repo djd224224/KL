@@ -217,9 +217,19 @@ $c = Invoke-Proc $Python "imm_review.py collect --day $Day" $CollectTimeoutMin
 Log "collect exit=$($c.ExitCode) timedout=$($c.TimedOut): $(($c.Out + $c.Err).Trim() -replace '\s+', ' ')"
 $Evidence = Join-Path $Dir "evidence.md"
 $Reason = ""
-if (-not (Test-Path $Evidence)) {
+# A pack under 8 KB is not a pack: whole ones run 35-110 KB. On 11/27 collect
+# exited 1 on one missing key and left evidence.md at 0 bytes; the old check
+# (does the file exist?) passed it and nothing alerted (R-261127-05). A
+# non-zero exit alerts even when the pack is whole.
+$MinPackBytes = 8192
+$PackBytes = 0
+if (Test-Path $Evidence) { $PackBytes = (Get-Item $Evidence).Length }
+$CollectOut = ($c.Out + $c.Err).Trim()
+if ($PackBytes -lt $MinPackBytes) {
     $Reason = "the evidence pack failed to build"
-    Send-Alert "IMM review $Day FAILED: no evidence pack" "imm_review.py collect exit=$($c.ExitCode) timedout=$($c.TimedOut)`n`n$(($c.Out + $c.Err).Trim())`n`nLog: $LogPath"
+    Send-Alert "IMM review $Day FAILED: no evidence pack" "imm_review.py collect exit=$($c.ExitCode) timedout=$($c.TimedOut); evidence.md is $PackBytes bytes (a whole pack is 35 KB or more)`n`n$CollectOut`n`nLog: $LogPath"
+} elseif ($c.ExitCode -ne 0 -or $c.TimedOut) {
+    Send-Alert "IMM review ${Day}: collect exit=$($c.ExitCode)" "imm_review.py collect exit=$($c.ExitCode) timedout=$($c.TimedOut), but evidence.md was built ($PackBytes bytes), so the analysis goes ahead and the email follows.`n`n$CollectOut`n`nLog: $LogPath"
 }
 
 # 2. the analysis

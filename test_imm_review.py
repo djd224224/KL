@@ -43,9 +43,12 @@ class Base(unittest.TestCase):
         # the ideas section reads the public tape: never from a test (11/27, a
         # collect here once fetched 14 live tapes before the dirs were passed in)
         import imm_ideas
-        p = mock.patch.object(imm_ideas, "fetch_tape", side_effect=AssertionError("no tape reads in tests"))
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (mock.patch.object(imm_ideas, "fetch_tape", side_effect=AssertionError("no tape reads in tests")),
+                  # ... nor the stop labels' git log and bot source (R-261127-06)
+                  mock.patch.object(imm_ideas, "git_subjects", return_value=([], None)),
+                  mock.patch.object(imm_ideas, "BOT_SRC", os.path.join(self.root, "no_bot_here.py"))):
+            p.start()
+            self.addCleanup(p.stop)
         self._fam = (rv._FAM_FN, dict(rv._FAM_CACHE), rv._META)
         rv._FAM_CACHE.clear()
         rv._FAM_FN = lambda s: (("Fam " + s[:4]), s)
@@ -873,6 +876,55 @@ class CollectAndSendTests(Base):
                 mock.patch.object(rv, "_run", return_value=(0, "")):
             ev2 = rv.collect(DAY, bootstrap_days=0)
         self.assertIn("boom", ev2["errors"]["attribution"])
+
+    def test_a_due_recheck_renders_and_a_failing_section_keeps_the_pack(self):
+        # R-261127-05: on 11/27 the first recheck row that came due had no "shipped" key; the
+        # renderer's KeyError left evidence.md at 0 bytes, collect exited 1, nothing alerted
+        d = os.path.join(self.review, DAY.isoformat())
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "findings.json"), "w") as fh:
+            json.dump({"findings": [{"fingerprint": "loss:rain", "kind": "loss", "title": "rain books",
+                                     "recheck_on": DAY.isoformat()}], "compound": [], "watches": []}, fh)
+        rv.ledger_ingest(DAY)
+        due = rv.ledger_due(DAY)
+        self.assertEqual([x["why"] for x in due], ["recheck"])
+        self.assertEqual(set(due[0]), {"id", "title", "why", "due", "shipped", "status", "metric"})
+        ev = self._collect()
+        with open(os.path.join(d, "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn(f"recheck due {DAY.isoformat()}", md)
+        self.assertNotIn("FAILED TO RENDER", md)
+        self.assertNotIn("render", ev["errors"])
+        # a section that raises: the rest of the pack renders, the failure is named under the head
+        # and in evidence.json, and collect returns
+        boom = lambda ev, a: a("partial line") or {}["missing"]  # noqa: E731
+        sections = tuple((n, boom if n.startswith("9.") else f) for n, f in rv.EV_SECTIONS)
+        with mock.patch.object(rv, "EV_SECTIONS", sections):
+            ev2 = self._collect()
+        with open(os.path.join(d, "evidence.md"), encoding="utf-8") as fh:
+            md2 = fh.read()
+        self.assertIn("**Section 9. Ledger FAILED TO RENDER** (KeyError: 'missing'", md2)
+        self.assertIn("**Sections that failed to render", md2)
+        self.assertLess(md2.index("Sections that failed to render"), md2.index("## 1. Scorecard"))
+        self.assertIn("partial line", md2)
+        self.assertIn("## 10. The moat", md2)
+        self.assertIn("## 15. Trading ideas", md2)
+        self.assertIn("9. Ledger: KeyError", ev2["errors"]["render"])
+        with open(os.path.join(d, "evidence.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["render_failed"][0]["section"], "9. Ledger")
+        self.assertFalse(os.path.exists(os.path.join(d, "evidence.md.tmp")))
+
+    def test_a_head_that_fails_leaves_a_stub_and_raises(self):
+        d = os.path.join(self.review, DAY.isoformat())
+        with mock.patch.object(rv, "_ev_head", side_effect=KeyError("day")):
+            with self.assertRaises(RuntimeError):
+                self._collect()
+        with open(os.path.join(d, "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("The pack failed to render", md)
+        self.assertLess(len(md.encode("utf-8")), 8192)     # under the launcher's floor, so it alerts
+        with open(os.path.join(d, "evidence.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["errors"]["render"], "the whole pack failed to render")
 
     def _write_review(self):
         d = os.path.join(self.review, DAY.isoformat())

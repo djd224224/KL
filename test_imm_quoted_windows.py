@@ -271,6 +271,32 @@ class TestScan(unittest.TestCase):
         self.assertEqual((r["days"], r["fills"]), (10, 10))
         self.assertEqual(res["inputs"]["fills"], 10)
 
+    def test_a_group_resting_at_a_zero_pool_is_not_quoted(self):
+        # 11/27: Carbon Arc *POS paid nothing from 11/12 while the bot rested breakeven unwinds
+        # there until 11/25, and the dry run called its mornings a STAND DOWN
+        w = self.w
+        for i, d in enumerate(self.ten_days()):
+            if i < 6:                                       # the program pays ...
+                w.hour(d, "KXPOS", 8, 1.0)
+                w.fill(d, 8, f"KXPOS-D{i}-T1", "bid", 50.0, 10.0, settle=0)      # -$5 a morning
+            else:                                           # ... then ends: unwinds rest at a $0 pool
+                w.hour(d, "KXPOS", 8, 0.0, rest=5000.0, pool=0.0)
+                w.fill(d, 8, f"KXPOS-D{i}-T1", "ask", 40.0, 10.0, settle=100)    # an unwind, -$6
+        w.write()
+        res = w.scan()
+        self.assertEqual(res["stand_down"], [])
+        cell = next(r for r in res["near"] + res["losers"] + res["top"] if r["group"] == "KXPOS")
+        self.assertFalse(cell["live"])
+        self.assertEqual(cell["why_not"], "the group is not quoted now")
+        self.assertEqual((cell["days"], cell["fills"], cell["trading"], cell["rew"]), (6, 6, -30.0, 6.0))
+        self.assertEqual((cell["unpaid_fills"], cell["unpaid_trading"]), (4, -24.0))
+        un = res["inputs"]["unpaid"]
+        self.assertEqual((un["fills"], un["contracts"], un["trading"]), (4, 40.0, -24.0))
+        self.assertEqual(un["top"][0]["group"], "KXPOS")
+        self.assertGreater(un["rest_share"], 0.9)
+        self.assertEqual(res["inputs"]["fills"], 10)                     # inputs and the tie-out see every fill
+        self.assertIn("left out, no paying pool in the hour", "\n".join(qw.summary_lines(res)))
+
     def test_no_hours_yet(self):
         self.w.write()
         res = self.w.scan()

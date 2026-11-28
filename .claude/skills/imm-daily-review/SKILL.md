@@ -85,7 +85,7 @@ Day D is the prior ET day, 00:00 to 24:00 America/New_York. Its folder is `run-l
 
 ## 2. Runbook
 
-**Step 1. Evidence.** In interactive mode, if DIR/evidence.md is missing, run `python imm_review.py collect --day D` (1-6 minutes; the first run ever back-fills 14 days of log signatures). Read DIR/evidence.md in full. A failed section ("Sections that failed") is itself a data-health finding.
+**Step 1. Evidence.** In interactive mode, if DIR/evidence.md is missing, run `python imm_review.py collect --day D` (1-6 minutes; the first run ever back-fills 14 days of log signatures). Read DIR/evidence.md in full. A failed section ("Sections that failed") is itself a data-health finding. So is a section that FAILED TO RENDER ("Sections that failed to render", right under the head): the rest of the pack is whole, that section's data is in evidence.json under its key, and the bug is a finding of kind `review` with its line. Since R-261127-05 (11/28) a render error can no longer blank the pack: on 11/27 one missing key left evidence.md at 0 bytes, and the run rebuilt it by hand.
 
 **Step 2. Memory.**
 - Run `python imm_review.py ledger list` and `python imm_review.py ledger due --day D`.
@@ -141,11 +141,15 @@ Day D is the prior ET day, 00:00 to 24:00 America/New_York. Its folder is `run-l
 - **Check each candidate before offering it.** These are the 11/27 lessons, when the night test overstated 17 series about 4x:
   1. **The floor, by the bot itself.** If today's selection_snapshot has rows for the series (the bot weighs it), read their decisions and projected_total. "payout_floor" on most markets kills the idea. With no rows, say that the floor is the model's and that the pilot's first night is the check.
   2. **Why it is not quoted.** Read the scan's call and why, the reason, the "Standing decisions" in history.md, and `git log --grep <series>`. A deliberate block (Jack's stop, an ended pilot, a code blocklist) is re-opened only with what changed, in one line.
+     - **The "stopped" column** (R-261127-06, 11/28) gives the facts on every block: blocked in the bot (the gap scan's verdict), the bot's default block pattern when one takes the name, and Jack's newest dated stop from git (the commit that names the series, else the pattern's word, quoting him with a stop word). Stopped blocks sort after the clean ones.
+     - A stopped block is a **re-open question**, never news. Its ask names the stop, its date and Jack's words, and says what changed since. On 11/27, six of the ten passes were CPI, which Jack stopped on 11/11 ("stop quoting CPI", 4a2d4eb).
+     - "No dated decision" does not mean nobody decided: the bot has block rules the column cannot name (prefixes, company KPIs, Carbon Arc families). Check git log by hand before calling it an oversight.
   3. **The tape.** Give the events (THIN under 3), the worst mark-out and its settled part, the window's jumps against the rest of the day, and q.
      - A THIN idea is only a pilot to learn. Say so, and give the loss that ends it.
      - A live feed that settles the market is vetoed: its watchers price it first.
   4. **Our own record.** If we quoted the series before, that record outranks the tape: it is a measurement.
 - **The quoted windows** (section 15's second half, imm_quoted_windows.py) look the other way: the groups the bot already quotes, block by block over 28 days, our own fills marked to date (MEASURED at the last trade) against the hours' rewards (MODELLED). This is how the RCP weekly's 08-12 ET stand-down (d4d28c2) was found by hand on 11/26.
+  - **Only paying hours count** (11/28). At a $0 pool the bot is closing inventory: unwinds, or what rests after a program ended. That resting and those fills are left out of the tests and reported on the "left out" line, and a group is quoted now only when it rested on a paying pool in the last 2 days. On the 11/26 dry run the one STAND DOWN, Carbon Arc *POS mornings, was a family that had paid $0 since 11/12, while the bot rested breakeven unwinds there until 11/25. Before offering any call, read the group's pool history in moat/hourly/.
   - **What it calls:**
     - STAND DOWN: a block that loses and clears either test (the daily net against zero, or the block per $ resting against the group's other hours).
     - LEAN IN: a block that beats the group's other hours per $ resting, with quiet fills and its 4h mark-out no worse.

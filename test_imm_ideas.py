@@ -140,7 +140,10 @@ class TestRun(unittest.TestCase):
         for p in (mock.patch.object(ii, "STATUS_DIR", self.tmp),
                   mock.patch.object(ii, "CACHE_DIR", cache),
                   mock.patch.object(ii, "REVIEW_DIR", os.path.join(self.tmp, "daily_review")),
-                  mock.patch.object(ii, "TAPE_DIR", os.path.join(self.tmp, "daily_review", "moat", "ideas", "tape"))):
+                  mock.patch.object(ii, "TAPE_DIR", os.path.join(self.tmp, "daily_review", "moat", "ideas", "tape")),
+                  # the stop labels read git and the bot's source: never the real ones from a test
+                  mock.patch.object(ii, "git_subjects", return_value=([], None)),
+                  mock.patch.object(ii, "BOT_SRC", os.path.join(self.tmp, "no_bot_here.py"))):
             p.start()
             self.addCleanup(p.stop)
         end = ts(2026, 12, 3, 5)
@@ -260,11 +263,109 @@ class TestRun(unittest.TestCase):
         self.assertIn("VETOED KXGOOD", lines)
         self.assertIn("ENROLL KXADDME", lines)
 
+    def test_a_stopped_series_is_labelled_and_sorted_after_the_clean_ones(self):
+        # R-261127-06: on 11/27 six of the ten passes were CPI blocks Jack had stopped on 11/11
+        g = os.path.join(ii.CACHE_DIR, "api_gaps.pkl")
+        with open(g, "rb") as fh:
+            blob = pickle.load(fh)
+        blob["val"]["rows"][0]["est"] = 80.0          # out-earns KXGOOD: the old order put it first
+        with open(g, "wb") as fh:
+            pickle.dump(blob, fh)
+        commits = [("abc1234", "2026-11-20", 'imm: KXBLOCKED off (Jack 2026-11-20: "stop quoting KXBLOCKED")')]
+        now = datetime.fromtimestamp(NOW, UTC)
+        with mock.patch.object(ii, "git_subjects", return_value=(commits, None)):
+            res = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"},
+                         write=False)
+        ser = [sc["series"] for sc in res["ideas"]]
+        self.assertIn("KXGOOD", ser)
+        self.assertIn("KXBLOCKED", ser)
+        best = {s: max(sc["net_total"] for sc in res["ideas"] if sc["series"] == s) for s in ("KXGOOD", "KXBLOCKED")}
+        self.assertGreater(best["KXBLOCKED"], best["KXGOOD"])
+        self.assertLess(max(i for i, s in enumerate(ser) if s == "KXGOOD"),
+                        min(i for i, s in enumerate(ser) if s == "KXBLOCKED"))
+        b = next(sc for sc in res["ideas"] if sc["series"] == "KXBLOCKED")
+        self.assertEqual(b["stop"], 'blocked in the bot; Jack 2026-11-20: "stop quoting KXBLOCKED" (abc1234, 2026-11-20)')
+        self.assertEqual(b["stopped"]["decision"]["sha"], "abc1234")
+        self.assertIsNone(next(sc for sc in res["ideas"] if sc["series"] == "KXGOOD")["stop"])
+        self.assertEqual(res["stops"]["stopped"], 1)
+        self.assertEqual(res["stops"]["commits"], 1)
+        self.assertTrue(res["stops"]["errors"])                      # no bot source in the temp dir: said so
+        self.assertIn("STOPPED: blocked in the bot", "\n".join(ii.summary_lines(res)))
+
     def test_no_tape_reads_nothing(self):
         now = datetime.fromtimestamp(NOW, UTC)
         res = ii.run(date(2026, 11, 27), now=now, tape=False, fetch=self.fake_fetch, members=set(), write=False)
         self.assertEqual(self.calls, [])
         self.assertEqual(res["series_scored"], 0)
+
+
+FAKE_BOT = '''import os
+
+
+def _series_block_default(gb):
+    """The default IMM_BLOCK_SERIES_PATTERNS. Comma-separated, so no regex
+    here may contain a comma ("{3,}" is spelled [A-Z][A-Z][A-Z]+)."""
+    return (("KXGASD[A-Z][A-Z]+," if gb else "KXGASD[A-Z]+,")
+            # a comment inside the function
+            + "(?!.*PARTYCOMBO$).*CPI.*,KXCOREUND,"
+            "KX[A-Z0-9]+HEADCOUNT")
+
+
+SERIES_BLOCK_PATTERNS = ()
+'''
+
+COMMITS = [
+    ("1c07a68", "2026-11-16", "test: the CPI fair gate tests run with the pilot open; the ended pilot rests nothing"),
+    ("6a1eb4f", "2026-11-12", 'imm: party combos out of the CPI name block (Jack 2026-11-13: "be open to quoting '
+                              'these type of upcoming combo markets KXLEPENEURCOMBO-27JUN, KXCPIPARTYCOMBO-30MAR")'),
+    ("4a2d4eb", "2026-11-10", 'imm: CPI pilot ended -- the block closes over KXCPICORE and KXCPICOREYOY again '
+                              '(Jack 2026-11-11: "stop quoting CPI")'),
+    ("c40a00b", "2026-09-28", 'imm: CPI core pilot (Jack 2026-09-28: "try the least bad version")')]
+
+
+class TestStops(unittest.TestCase):
+    def test_the_bots_default_block_patterns_read_as_text(self):
+        tmp = tempfile.mkdtemp(prefix="bot_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, True))
+        p = os.path.join(tmp, "incentive_mm.py")
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(FAKE_BOT)
+        pats, err = ii.bot_block_patterns(p)
+        self.assertIsNone(err)
+        # both branches, the docstring left out
+        self.assertEqual(pats, ["KXGASD[A-Z][A-Z]+", "KXGASD[A-Z]+", "(?!.*PARTYCOMBO$).*CPI.*", "KXCOREUND",
+                                "KX[A-Z0-9]+HEADCOUNT"])
+        self.assertEqual(ii.bot_block_patterns(os.path.join(tmp, "nope.py"))[0], [])
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write("X = 1\n")
+        self.assertIn("no _series_block_default", ii.bot_block_patterns(p)[1])
+
+    def test_the_decision_is_jacks_dated_stop(self):
+        # the series' own name first, else its block pattern's word; a test fix that says
+        # "ended" and a re-open that says "block" are not stops
+        d = ii.stop_decision("KXCPICOREYOY", "CPI", COMMITS)
+        self.assertEqual((d["sha"], d["said"], d["quote"], d["how"]), ("4a2d4eb", "2026-11-11", "stop quoting CPI",
+                                                                       "names it"))
+        d = ii.stop_decision("KXCPIYOY", "CPI", COMMITS)
+        self.assertEqual((d["sha"], d["how"]), ("4a2d4eb", "its block's word CPI"))
+        self.assertIsNone(ii.stop_decision("KXCPIYOY", None, COMMITS))
+        self.assertIsNone(ii.stop_decision("KXCPICOR", None, COMMITS))      # not inside KXCPICORE
+        self.assertEqual(ii._stop_keyword("(?!.*PARTYCOMBO$).*CPI.*", "KXCPIYOY"), "CPI")
+        self.assertEqual(ii._stop_keyword("KX[A-Z0-9]+HEADCOUNT", "KXMETAHEADCOUNT"), "HEADCOUNT")
+
+    def test_stop_facts(self):
+        with mock.patch.object(ii, "bot_block_patterns", return_value=(["(?!.*PARTYCOMBO$).*CPI.*"], None)), \
+                mock.patch.object(ii, "git_subjects", return_value=(COMMITS, None)):
+            facts, meta = ii.stop_facts({"KXCPIYOY": "blocklisted", "KXCPIPARTYCOMBO": "blocklisted",
+                                         "KXFREE": "not in allowlist", "KXFROZE": "frozen"})
+        self.assertEqual(facts["KXCPIYOY"]["line"], 'blocked in the bot (pattern (?!.*PARTYCOMBO$).*CPI.*); '
+                                                    'Jack 2026-11-11: "stop quoting CPI" (4a2d4eb, 2026-11-10)')
+        # named only in a re-open, and no default pattern takes it: blocked, with no decision
+        self.assertEqual(facts["KXCPIPARTYCOMBO"]["line"],
+                         f"blocked in the bot; no dated decision in {ii.STOP_LOOKBACK_DAYS} days of git log")
+        self.assertIsNone(facts["KXFREE"]["line"])
+        self.assertTrue(facts["KXFROZE"]["line"].startswith("frozen in the bot"))
+        self.assertEqual(meta, {"patterns": 1, "commits": 4, "errors": [], "stopped": 3})
 
 
 class TestFetchTape(unittest.TestCase):

@@ -58,6 +58,13 @@ looks for the same move every day and scores each candidate honestly:
            (the feed's watchers price it first; the tape's average maker
            does not show that). The scan's ADD calls go to "enroll" (all day,
            the review's missed-markets step), not to a window.
+  STOPS    every block says what stopped its series, if anything (R-261127-06:
+           on 11/27 six of ten passes were CPI, stopped by Jack on 11/11):
+           blocked or frozen in the bot (the gap scan's verdict), the bot's
+           default block pattern that takes the name (incentive_mm.py read as
+           text), and the newest commit that names it -- else that pattern's
+           word -- quoting Jack with a stop word. A stopped block is still
+           offered, after the clean ones: a re-open question, never news.
 A pass in the 00-07 ET block needs no code: the series joins the night family
 (IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1). Another block needs a new
 quote-window family in incentive_mm.py.
@@ -635,6 +642,143 @@ def veto(row: dict, own: Optional[dict]) -> Optional[str]:
     return None
 
 
+# ---- stops: the bot's own block, and Jack's dated word --------------------------
+#
+# 11/27 (R-261127-06): six of the ten blocks that passed were CPI markets, which
+# Jack stopped on 11/11 (4a2d4eb, "stop quoting CPI"); the scan showed their old
+# record as if they were live. A stop can be re-opened, so a stopped block is
+# still offered, but every block says what stopped it and when, and the clean
+# ones come first. The facts, each one certain or left out:
+#   blocked   the gap scan's verdict (blocklisted / frozen), which comes from
+#             the bot's own rules (imm_quote_gaps runs them);
+#   pattern   the bot's default series block pattern that takes the name, read
+#             from incentive_mm.py as text (_series_block_default is cut out and
+#             parsed, never imported); the bot has other block rules too
+#             (prefixes, company KPIs, Carbon Arc families), so no pattern does
+#             not mean not blocked;
+#   decision  the newest commit subject that names the series -- else its
+#             block pattern's word -- and quotes Jack with a stop word inside
+#             his quote ("(Jack 2026-11-11: "stop quoting CPI")"): a test fix
+#             that says "ended", or a re-open that says "block", is not one.
+
+BOT_SRC = os.environ.get("IMM_IDEAS_BOT_SRC",
+                         os.path.join(os.path.dirname(os.path.abspath(__file__)), "incentive_mm.py"))
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+STOP_LOOKBACK_DAYS = 180
+_JACK_QUOTE = re.compile(r'Jack (\d{4}-\d{2}-\d{2}):\s*"([^"]+)"')
+_STOP_WORDS = re.compile(
+    r"\b(stop|stops|stopped|stopping|don'?t quote|do not quote|not quote|no longer|block|blocks|blocked|"
+    r"blocklist|turn \w+ off|turn off|off|pause|paused|pull|pulled|kill|halt|halted|ended|retire|retired|"
+    r"remove|removed|unwind|exit)\b", re.IGNORECASE)
+
+
+def bot_block_patterns(path: Optional[str] = None) -> Tuple[List[str], Optional[str]]:
+    """The bot's default series block patterns (the default of
+    IMM_BLOCK_SERIES_PATTERNS: every string in _series_block_default, both
+    branches, split on commas; its docstring and anything that is not a regex
+    left out). ([], why) when the file or the function is not there."""
+    import ast
+    path = path or BOT_SRC
+    try:
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
+        m = re.search(r"^def _series_block_default\(.*?(?=^\S)", src, re.M | re.S)
+        if not m:
+            return [], "no _series_block_default in the bot's source"
+        fn = ast.parse(m.group(0)).body[0]
+    except (OSError, SyntaxError, ValueError, IndexError) as e:
+        return [], f"{type(e).__name__}: {str(e)[:120]}"
+    body = fn.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant):
+        body = body[1:]                                 # the docstring
+    consts = sorted(((n.lineno, n.col_offset, n.value) for st in body for n in ast.walk(st)
+                     if isinstance(n, ast.Constant) and isinstance(n.value, str)), key=lambda c: c[:2])
+    out: List[str] = []
+    for _, _, v in consts:                              # in source order
+        for p in v.split(","):
+            p = p.strip()
+            try:
+                if p and p not in out:
+                    re.compile(p)
+                    out.append(p)
+            except re.error:
+                continue
+    return out, None
+
+
+def git_subjects(repo: Optional[str] = None, days: int = STOP_LOOKBACK_DAYS) -> Tuple[List[Tuple[str, str, str]], Optional[str]]:
+    """(sha, date, subject) newest first over the last `days`, from one git log."""
+    import subprocess
+    try:
+        r = subprocess.run(["git", "-C", repo or REPO_DIR, "log", f"--since={days} days ago",
+                            "--format=%h%x09%ad%x09%s", "--date=short"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return [], f"{type(e).__name__}: {str(e)[:120]}"
+    if r.returncode != 0:
+        return [], f"git log exit {r.returncode}: {(r.stderr or '').strip()[:120]}"
+    rows = [tuple(ln.split("\t", 2)) for ln in r.stdout.splitlines() if ln.count("\t") >= 2]
+    return rows, None
+
+
+def _stop_keyword(pattern: Optional[str], series: str) -> Optional[str]:
+    """The longest capital run (3+) of a block pattern found in the series
+    name: "(?!.*PARTYCOMBO$).*CPI.*" -> "CPI" for KXCPIYOY."""
+    if not pattern:
+        return None
+    runs = sorted(set(re.findall(r"[A-Z0-9]{3,}", pattern)), key=len, reverse=True)
+    return next((r for r in runs if r in series), None)
+
+
+def stop_decision(series: str, keyword: Optional[str], commits: List[Tuple[str, str, str]]) -> Optional[dict]:
+    """The newest commit subject that names the series (else carries its block
+    pattern's word) and quotes Jack with a stop word in the quote."""
+    tok = re.compile(rf"(?<![A-Z0-9]){re.escape(series)}(?![A-Z0-9])")
+    tries = [("names it", tok.search)]
+    if keyword:
+        tries.append((f"its block's word {keyword}", lambda s: keyword in s))
+    for how, hit in tries:
+        for sha, d, subj in commits:
+            if not hit(subj):
+                continue
+            for m in _JACK_QUOTE.finditer(subj):
+                if _STOP_WORDS.search(m.group(2)):
+                    return {"sha": sha, "date": d, "said": m.group(1), "quote": m.group(2)[:160], "how": how}
+    return None
+
+
+def stop_facts(reasons: Dict[str, str]) -> Tuple[Dict[str, dict], dict]:
+    """{series: {"blocked", "pattern", "decision", "line"}} for the series given
+    (series -> why_not_quoted), and what the lookups read. "line" is None for
+    a clean series."""
+    pats, perr = bot_block_patterns()
+    commits, gerr = git_subjects()
+    comp = []
+    for p in pats:
+        try:
+            comp.append((p, re.compile(p)))
+        except re.error:
+            continue
+    facts: Dict[str, dict] = {}
+    for s, why in reasons.items():
+        w = str(why or "")
+        blocked = "frozen" if w.startswith("frozen") else ("blocked" if "blocklisted" in w else None)
+        pat = next((p for p, rx in comp if rx.fullmatch(s)), None)
+        dec = stop_decision(s, _stop_keyword(pat, s), commits)
+        parts = []
+        if blocked:
+            parts.append(("frozen in the bot" if blocked == "frozen" else "blocked in the bot")
+                         + (f" (pattern {pat})" if pat else ""))
+        if dec:
+            parts.append(f"Jack {dec['said']}: \"{dec['quote']}\" ({dec['sha']}, {dec['date']})")
+        elif blocked:
+            parts.append(f"no dated decision in {STOP_LOOKBACK_DAYS} days of git log")
+        facts[s] = {"blocked": blocked, "pattern": pat, "decision": dec, "line": "; ".join(parts) or None}
+    return facts, {"patterns": len(pats), "commits": len(commits),
+                   "errors": [e for e in (perr, gerr) if e],
+                   "stopped": sum(1 for f in facts.values() if f["line"])}
+
+
 # ---- the run ---------------------------------------------------------------------
 
 def _reads_used() -> int:
@@ -742,7 +886,16 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
         sc["own"] = own.get(sc["series"])
         sc["veto"] = veto(rows[sc["series"]], sc["own"])
         sc["enroll_instead"] = sc["call"] in ("ADD", "ADD WITH CARE")
-    by_total = lambda sc: (-sc["net_total"], -sc["net"])
+    # what stopped each series, if anything (R-261127-06): only when there is a
+    # block to show, so a run with nothing scored reads no git and no bot source
+    facts, stops = (stop_facts({sc["series"]: sc["why_not_quoted"] for sc in scored}) if scored
+                    else ({}, {"patterns": 0, "commits": 0, "errors": [], "stopped": 0}))
+    for sc in scored:
+        f = facts.get(sc["series"]) or {}
+        sc["stop"] = f.get("line")
+        sc["stopped"] = {k: f.get(k) for k in ("blocked", "pattern", "decision")} if f.get("line") else None
+    # the clean blocks first, then the stopped ones (a re-open question each)
+    by_total = lambda sc: (bool(sc.get("stop")), -sc["net_total"], -sc["net"])
     passing = [sc for sc in scored if sc["passes"]]
     ideas = sorted((sc for sc in passing if not sc["veto"] and not sc["enroll_instead"]), key=by_total)[:MAX_IDEAS]
     vetoed = sorted((sc for sc in passing if sc["veto"]), key=by_total)[:MAX_NEAR]
@@ -753,7 +906,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
                  "total": best[s][1]["total"]} for s in cand if s not in tapes][:10]
     out = {"day": day.isoformat(), "generated": now.isoformat(), "inputs": {"cache_age_h": ages,
            "pool_series": len(rows), "night_family": sorted(members), "with_prize": len(cand)},
-           "reads": reads, "series_scored": len(tapes), "blocks_tested": len(scored),
+           "reads": reads, "stops": stops, "series_scored": len(tapes), "blocks_tested": len(scored),
            "with_p": sum(1 for sc in scored if sc["p"] is not None),
            "ideas": ideas, "vetoed": vetoed, "enroll": enroll, "near": near, "untested": untested,
            "bar": {"bar_usd": BAR_USD, "fill_share": FILL_SHARE, "bot_worse_c": BOT_WORSE_C,
@@ -779,9 +932,11 @@ def summary_lines(res: dict) -> List[str]:
     for sc in res.get("ideas") or []:
         L.append(f"  PASS {sc['series']} {sc['block']} ET: net {sc['net']:+.2f}/window x {sc['windows_left']} left "
                  f"(rewards {sc['prize']:.2f} floor-checked, trading {sc['trading']:+.2f}); worst mark-out "
-                 f"{sc['markout']['worst']}c on {sc['events']} events{' THIN' if sc['thin'] else ''}; q {sc['q']}")
+                 f"{sc['markout']['worst']}c on {sc['events']} events{' THIN' if sc['thin'] else ''}; q {sc['q']}"
+                 + (f"; STOPPED: {sc['stop']}" if sc.get("stop") else ""))
     for sc in res.get("vetoed") or []:
-        L.append(f"  VETOED {sc['series']} {sc['block']} ET (net {sc['net']:+.2f}/window): {sc['veto']}")
+        L.append(f"  VETOED {sc['series']} {sc['block']} ET (net {sc['net']:+.2f}/window): {sc['veto']}"
+                 + (f"; STOPPED: {sc['stop']}" if sc.get("stop") else ""))
     for sc in res.get("enroll") or []:
         L.append(f"  ENROLL {sc['series']}: the unquoted scan says {sc['call']} all day ({sc['call_why'][:80]})")
     for sc in res.get("near") or []:

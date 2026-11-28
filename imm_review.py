@@ -268,6 +268,23 @@ def _iter_jsonl(path: str) -> Iterable[dict]:
         return
 
 
+def _write_text(path: str, text: str) -> None:
+    """Whole-file replace, like _write_json: a reader never meets a half-written
+    or empty file (11/27: evidence.md was opened, then the render raised, and
+    the file stayed at 0 bytes)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    for i in range(5):                 # Windows: a reader can hold the target open
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.5 * (i + 1))
+    os.replace(tmp, path)
+
+
 def _write_json(path: str, obj) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
@@ -2705,7 +2722,9 @@ def ledger_due(day: date) -> List[dict]:
         rc = it.get("recheck_on")
         if rc and it.get("status") not in TERMINAL and it.get("status") != "shipped" \
                 and rc <= day.isoformat() and last_eval < rc:
-            out.append({"id": iid, "title": it.get("title"), "why": "recheck", "due": rc,
+            # the same keys as a shipped row: 11/27's first recheck row had no
+            # "shipped" and took the whole evidence pack down (R-261127-05)
+            out.append({"id": iid, "title": it.get("title"), "why": "recheck", "due": rc, "shipped": None,
                         "status": it.get("status"), "metric": it.get("metric")})
             continue
         if it.get("status") != "shipped" or not it.get("ship"):
@@ -2717,7 +2736,7 @@ def ledger_due(day: date) -> List[dict]:
         due_day = datetime.fromtimestamp(at, ET).date() + timedelta(days=int(wait))
         if due_day <= day and last_eval < due_day.isoformat():
             out.append({"id": iid, "title": it.get("title"), "why": "shipped", "shipped": et_str(at),
-                        "due": due_day.isoformat(), "metric": it.get("metric")})
+                        "due": due_day.isoformat(), "status": it.get("status"), "metric": it.get("metric")})
     return out
 
 
@@ -5274,9 +5293,27 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     if want("scorecard"):
         append_scorecard(day, ev.get("scorecard") or {})
     d = os.path.join(REVIEW_DIR, day.isoformat())
+    # Render before writing anything. A section that raises is reported in the
+    # pack and in evidence.json, and both files are replaced whole (11/27: a
+    # KeyError in section 9 left evidence.md at 0 bytes, R-261127-05). If even
+    # the head fails, a stub says so -- under the launcher's 8 KB floor, so it
+    # alerts and sends the fallback -- and collect still exits 1.
+    stub = None
+    try:
+        text, failed = render_evidence_parts(ev)
+    except Exception:                   # noqa: BLE001 -- reported in the stub and the exit code
+        text, failed = None, []
+        stub = (f"# IMM evidence pack: ET day {day.isoformat()}\n\n**The pack failed to render.** evidence.json "
+                f"beside this file is whole: read it there.\n\n```\n{traceback.format_exc()}```\n")
+        ev.setdefault("errors", {})["render"] = "the whole pack failed to render"
+    if failed:
+        ev["render_failed"] = failed
+        ev.setdefault("errors", {})["render"] = "; ".join(
+            f"{x['section']}: {x['error']}" for x in failed)[:500]
     _write_json(os.path.join(d, "evidence.json"), ev)
-    with open(os.path.join(d, "evidence.md"), "w", encoding="utf-8") as fh:
-        fh.write(render_evidence(ev))
+    _write_text(os.path.join(d, "evidence.md"), text if text is not None else stub)
+    if text is None:
+        raise RuntimeError("the evidence pack failed to render: a stub and a whole evidence.json were written")
     return ev
 
 
@@ -5316,9 +5353,7 @@ def _c(v) -> str:
     return "n/a" if v is None else f"{v:+.1f}c"
 
 
-def render_evidence(ev: dict) -> str:
-    L: List[str] = []
-    a = L.append
+def _ev_head(ev: dict, a) -> None:
     day = ev["day"]
     a(f"# IMM evidence pack: ET day {day}")
     a(f"Window {ev['window_et'][0]} -> {ev['window_et'][1]} ET. Built {et_str(ev['generated'], '%Y-%m-%d %H:%M')} "
@@ -5327,6 +5362,9 @@ def render_evidence(ev: dict) -> str:
         a("")
         a("**Sections that failed (treat as data-health findings):** " + "; ".join(
             f"{k}: {v}" for k, v in ev["errors"].items()))
+
+
+def _ev_scorecard(ev: dict, a) -> None:
     # 1 scorecard
     sc = ev.get("scorecard") or {}
     a("\n## 1. Scorecard")
@@ -5378,6 +5416,9 @@ def render_evidence(ev: dict) -> str:
         fam = ", ".join(f"{k} {v}" for k, v in (cal.get("by_family") or {}).items())
         a(f"Credits [M]: ledger through {cr.get('through')} ({cr.get('age_days')} days old); last 7 credited days "
           f"{usd(cr.get('last7_credited'), False)}. Paid/est {cal.get('realization_factor')} (by family: {fam}).")
+
+
+def _ev_attribution(ev: dict, a) -> None:
     # 2 attribution
     at = ev.get("attribution") or {}
     a("\n## 2. Attribution")
@@ -5410,7 +5451,11 @@ def render_evidence(ev: dict) -> str:
                   f"{usd(r['pnl30'])}), 7d {usd(r['net7'])}, mark-out {_c(r.get('mt_c30'))}")
         if at.get("top_series_30d"):
             a("\nTop series 30d: " + ", ".join(f"{r['series']} {usd0(r['net30'])}" for r in at["top_series_30d"]))
+
+
+def _ev_adverse(ev: dict, a) -> None:
     # 3 adverse
+    at = ev.get("attribution") or {}   # its table reads section 2's families
     ad = ev.get("adverse") or {}
     a("\n## 3. Adverse selection")
     if at.get("families"):
@@ -5430,6 +5475,9 @@ def render_evidence(ev: dict) -> str:
         for m in mon:
             a(f"- {m['monitor']}: {m.get('day', m.get('status'))} "
               f"{json.dumps(m.get('fields') or {}, sort_keys=True)[:300]}")
+
+
+def _ev_counterfactual(ev: dict, a) -> None:
     # 4 counterfactual
     cf = ev.get("counterfactual") or {}
     a("\n## 4. Counterfactual: paying markets we did not quote [MOD]")
@@ -5537,6 +5585,9 @@ def render_evidence(ev: dict) -> str:
             a(f"Floor-miss cost: ERROR {fm['cost_error']}")
     cal = cf.get("calibration") or {}
     a(f"Prediction calibration: {cal}")
+
+
+def _ev_coverage(ev: dict, a) -> None:
     # 5 coverage
     cv = ev.get("coverage") or {}
     a("\n## 5. Coverage and uptime")
@@ -5544,6 +5595,9 @@ def render_evidence(ev: dict) -> str:
       f"at {cv.get('gap_max_at')}; dark minutes (gaps > 10 min) {cv.get('dark_minutes')}; head/tail gaps "
       f"{cv.get('head_gap_min')}/{cv.get('tail_gap_min')} min")
     a(f"- Guard enters: {cv.get('guard_enters')}")
+
+
+def _ev_system(ev: dict, a) -> None:
     # 6 system
     sy = ev.get("system") or {}
     a("\n## 6. System health")
@@ -5656,6 +5710,9 @@ def render_evidence(ev: dict) -> str:
               + "; ".join(f"{x.get('file')}: {x.get('reason')}" for x in bad[:10]))
     elif "retention" in sy:
         a("Log retention: no run yet (Task Scheduler 'KL imm log-retention', 02:40 ET)")
+
+
+def _ev_data(ev: dict, a) -> None:
     # 7 data
     dh = ev.get("data") or {}
     a("\n## 7. Data health (sizes of the UTC day's sink files)")
@@ -5669,6 +5726,9 @@ def render_evidence(ev: dict) -> str:
           "a day without its file is 'quiet' when the log has none of its events, MISSING when it has some.")
     if dh.get("undocumented"):
         a(f"Sinks on disk not mentioned in IMM_LOGGING.md: {', '.join(dh['undocumented'])}")
+
+
+def _ev_changes(ev: dict, a) -> None:
     # 8 changes
     ch = ev.get("changes") or {}
     a("\n## 8. Changes")
@@ -5678,6 +5738,9 @@ def render_evidence(ev: dict) -> str:
     cfg = ch.get("config_files") or {}
     a(f"Reloadable config files tracked: {cfg.get('tracked_files')} (vs {cfg.get('compared_with') or cfg.get('note')}): "
       + ("; ".join(f"{x['file']} {x['change']}" for x in cfg.get("changes") or []) or "no changes"))
+
+
+def _ev_ledger(ev: dict, a) -> None:
     # 9 ledger
     lg2 = ev.get("ledger") or {}
     a("\n## 9. Ledger")
@@ -5685,15 +5748,20 @@ def render_evidence(ev: dict) -> str:
     if lg2.get("shipped_detected"):
         a(f"Marked shipped from commit subjects: {lg2['shipped_detected']}")
     if lg2.get("due"):
-        a("DUE for re-measurement:")
+        a("DUE for re-measurement, or a promised recheck:")
         for x in lg2["due"]:
-            a(f"- {x['id']} {x['title']} (shipped {x['shipped']}, due {x['due']}): metric {json.dumps(x.get('metric'))[:300]}")
+            when = (f"shipped {x.get('shipped')}, due {x.get('due')}" if x.get("why") == "shipped"
+                    else f"recheck due {x.get('due')}, status {x.get('status')}")
+            a(f"- {x.get('id')} {x.get('title')} ({when}): metric {json.dumps(x.get('metric'))[:300]}")
     if lg2.get("awaiting_decision"):
         a("Awaiting Jack's decision: " + "; ".join(f"{x['id']} {x['severity']} {x['title']} (since {x['since']})"
                                                      for x in lg2["awaiting_decision"]))
     if lg2.get("open_list"):
         a("Open: " + "; ".join(f"{x['id']} [{x['status']}/{x['severity']}/{x['kind']}] {x['title']} (fp {x['fingerprint']}, seen {x['seen']}d)"
                                for x in lg2["open_list"]))
+
+
+def _ev_moat(ev: dict, a) -> None:
     # 10 moat
     mo = ev.get("moat") or {}
     a("\n## 10. The moat (what compounds)")
@@ -5745,19 +5813,76 @@ def render_evidence(ev: dict) -> str:
                 a(f"- backup problem: {x}")
             if bk.get("state") in ("FAILED", "stale"):
                 a("- A failed or late backup leaves the moat on one unbacked disk: raise it as P1 (kind ops).")
-    render_self(ev.get("self") or {}, a)
-    render_registry(ev.get("registry") or {}, a)
-    render_models(ev.get("models") or {}, a)
-    render_allocation(ev.get("allocation") or {}, a)
-    render_ideas(ev.get("ideas") or {}, a)
+
+
+# The pack's sections in order. render_evidence_parts runs each on its own,
+# so a section that raises leaves a FAILED TO RENDER line under its name and
+# the rest of the pack renders (11/27: one missing key in section 9 left
+# evidence.md at 0 bytes and collect exited 1, R-261127-05).
+EV_SECTIONS = (
+    ("1. Scorecard", _ev_scorecard),
+    ("2. Attribution", _ev_attribution),
+    ("3. Adverse selection", _ev_adverse),
+    ("4. Counterfactual", _ev_counterfactual),
+    ("5. Coverage and uptime", _ev_coverage),
+    ("6. System health", _ev_system),
+    ("7. Data health", _ev_data),
+    ("8. Changes", _ev_changes),
+    ("9. Ledger", _ev_ledger),
+    ("10. The moat", _ev_moat),
+    ("11. The review itself", lambda ev, a: render_self(ev.get("self") or {}, a)),
+    ("12. Change registry", lambda ev, a: render_registry(ev.get("registry") or {}, a)),
+    ("13. Model scorecard", lambda ev, a: render_models(ev.get("models") or {}, a)),
+    ("14. Capital allocation", lambda ev, a: render_allocation(ev.get("allocation") or {}, a)),
+    ("15. Trading ideas", lambda ev, a: render_ideas(ev.get("ideas") or {}, a)),
+)
+
+
+def _render_error_line(e: BaseException) -> Optional[int]:
+    """The innermost line of this file in the exception's traceback."""
+    me = os.path.basename(__file__)
+    for fr in reversed(traceback.extract_tb(e.__traceback__)):
+        if os.path.basename(fr.filename) == me:
+            return fr.lineno
+    return None
+
+
+def render_evidence_parts(ev: dict) -> Tuple[str, List[dict]]:
+    """The pack, and the sections that failed to render. The head must render
+    (it names the day); every section after it is guarded, and a failure
+    leaves its partial lines, a FAILED TO RENDER line, and a summary under
+    the head beside the sections that failed to collect."""
+    L: List[str] = []
+    a = L.append
+    _ev_head(ev, a)
+    head = len(L)
+    failed: List[dict] = []
+    for name, fn in EV_SECTIONS:
+        try:
+            fn(ev, a)
+        except Exception as e:          # noqa: BLE001 -- any section bug, reported in the pack
+            line = _render_error_line(e)
+            err = f"{type(e).__name__}: {e}"[:300]
+            failed.append({"section": name, "error": err, "line": line})
+            a(f"\n**Section {name} FAILED TO RENDER** ({err}; imm_review.py line {line}). Its data is whole in "
+              "evidence.json: read it there, and raise the bug as a finding of kind review.")
+    if failed:
+        L.insert(head, "\n**Sections that failed to render (their data is in evidence.json; each one is a finding "
+                       "of kind review):** " + "; ".join(f"{x['section']}: {x['error']} (line {x['line']})"
+                                                        for x in failed))
     a("")
-    return "\n".join(L)
+    return "\n".join(L), failed
+
+
+def render_evidence(ev: dict) -> str:
+    return render_evidence_parts(ev)[0]
 
 
 IDEA_KEEP = ("block", "series", "title", "fam", "source", "why_not_quoted", "call", "call_why", "prize",
              "windows_left", "hours_left", "per_market_day", "window_accrual", "trading", "net", "net_total",
              "contracts_day", "fills_day", "markout", "events", "settled_events", "thin", "jumps", "p", "q",
-             "confident", "zero_code", "period_end", "tape_at", "own", "veto", "pool", "x3", "x3_bar", "n", "bar")
+             "confident", "zero_code", "period_end", "tape_at", "own", "veto", "pool", "x3", "x3_bar", "n", "bar",
+             "stop", "stopped")
 
 
 def sec_ideas(day: date) -> dict:
@@ -5786,6 +5911,7 @@ def sec_ideas(day: date) -> dict:
         pass
     return {"ideas": slim(res.get("ideas")), "vetoed": slim(res.get("vetoed")), "enroll": slim(res.get("enroll")),
             "near": slim(res.get("near")), "untested": res.get("untested") or [], "reads": res.get("reads") or {},
+            "stops": res.get("stops") or {},
             "series_scored": res.get("series_scored"), "blocks_tested": res.get("blocks_tested"),
             "with_p": res.get("with_p"), "inputs": res.get("inputs") or {}, "bar": res.get("bar") or {},
             "lines": imm_ideas.summary_lines(res), "open_ideas": open_ideas,
@@ -5811,14 +5937,20 @@ def render_ideas(idx: dict, a) -> None:
       f"{int(_f(b.get('min_contracts')))} window contracts; q = BH across every block tested.")
     for ln in idx.get("lines") or []:
         a(ln)
+    st = idx.get("stops") or {}
+    if st.get("stopped") or st.get("errors") or st.get("commits"):     # the lookups ran (something was scored)
+        a(f"Stops (R-261127-06): {st.get('stopped')} of the series scored are blocked in the bot or carry a dated "
+          f"stop of Jack's (from {st.get('patterns')} default block patterns and {st.get('commits')} commit subjects"
+          + (f"; lookups failed: {'; '.join(st.get('errors') or [])}" if st.get("errors") else "")
+          + "). A stopped block is a re-open question: name the stop and its date in the ask.")
 
     def tbl(title, xs, last):
         if not xs:
             return
         a(f"\n{title}:")
         a(f"| series | block ET | net/window | windows left | rewards | trading | worst c/ct | settled c/ct | "
-          f"events | jumps in/rest | q | {last} |")
-        a("|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|")
+          f"events | jumps in/rest | q | stopped | {last} |")
+        a("|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---|")
         for sc in xs:
             mk = sc.get("markout") or {}
             j = sc.get("jumps") or {}
@@ -5828,7 +5960,7 @@ def render_ideas(idx: dict, a) -> None:
             a(f"| {sc.get('series')} | {sc.get('block')} | {_f(sc.get('net')):+.2f} | {sc.get('windows_left')} | "
               f"{_f(sc.get('prize')):.2f} | {_f(sc.get('trading')):+.2f} | {mk.get('worst')} | {mk.get('settled')} | "
               f"{sc.get('events')}{' THIN' if sc.get('thin') else ''} | {j.get('in')}/{j.get('rest')} | "
-              f"{sc.get('q')} | {tail} |")
+              f"{sc.get('q')} | {_cell(sc.get('stop') or '', 160)} | {tail} |")
 
     tbl("Passing, not vetoed", idx.get("ideas"), "our own record")
     tbl("Vetoed (they pass the bar, but)", idx.get("vetoed"), "veto")
@@ -5870,7 +6002,10 @@ def render_quoted(qw: dict, a) -> None:
     b = qw.get("bar") or {}
     a(f"Per (family, group) and ET block over the last {b.get('window_days')} ET days: rewards MODELLED (the hourly "
       "moat, the cycle-log accrual), trading MEASURED at the last trade (every fill of ours in the block marked to "
-      "date: the settlement, else the bot's own mark while held, else the market's value now). Two sign-flip tests "
+      "date: the settlement, else the bot's own mark while held, else the market's value now). Only the hours with "
+      "a paying pool count: at a $0 pool the bot is closing inventory (unwinds, or what rests after a program "
+      "ended), so that resting and those fills are left out of the tests and listed apart, and a group is quoted "
+      "now only when it rested on a paying pool in the last 2 days. Two sign-flip tests "
       "on the daily figures, one BH across both for every cell tested: q, the daily net against zero; q_rel, the "
       "block's net per $1k-day resting against the group's other hours. mde = the smallest daily effect the first "
       f"can see (80% power). No call before {b.get('min_days')} days, or {b.get('min_events')} events when the "
@@ -5914,7 +6049,9 @@ def render_quoted(qw: dict, a) -> None:
             hrs = _qw_hours(r, r.get("block") or "0-24")
             if hrs:
                 a(f"- {r.get('group')} {r.get('block')}: net by hour {hrs}; series {', '.join(r.get('series') or [])}"
-                  + (f" (+{r['n_series'] - len(r['series'])} more)" if _f(r.get("n_series")) > len(r.get("series") or []) else ""))
+                  + (f" (+{r['n_series'] - len(r['series'])} more)" if _f(r.get("n_series")) > len(r.get("series") or []) else "")
+                  + (f"; left out at a $0 pool: {r.get('unpaid_fills')} fills, trading {_f(r.get('unpaid_trading')):+.2f}"
+                     if r.get("unpaid_fills") else ""))
 
     tbl("STAND DOWN: the block's fills lose more than it earns", qw.get("stand_down"), "worth")
     tbl("LEAN IN: a quiet block that earns well per $ resting", qw.get("lean_in"), "worth")
