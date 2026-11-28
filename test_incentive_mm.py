@@ -46502,6 +46502,67 @@ class TestOffUsualRelativeLine(unittest.TestCase):
             self.assertEqual(imm.pvd_off_usual_frac(self.T), 0.0)
 
 
+class TestCloseClampRelativeLine(unittest.TestCase):
+    """Jack 2026-11-28: "40% line" (after "why didnt 40% of price rule apply?") -- the
+    close clamp's reach is the smaller of 5c and 40% of one contract's cost at the usual
+    price (a bid: the usual bid; an ask: 100 - the usual ask), or the position's cost
+    where that reaches further. KXDPRESPRIMARY-28VA-ABES on 11/28: short 300 @3.1, usual
+    bid 3c, the close followed a 9c bait bid to 8c (3 + 5) and was filled there."""
+    T = "KXDPRESPRIMARY-28VA-ABES"
+
+    def test_default_and_knob(self):
+        self.assertEqual(imm.PVD_CLOSE_FRAC, 0.40)
+        self.assertEqual(imm.pvd_close_frac(self.T), 0.40)
+        self.assertEqual(imm.pvd_close_frac(None), 0.0)
+        with mock.patch.object(imm, "PVD_CLOSE_FRAC", 0.0):
+            self.assertEqual(imm.pvd_close_frac(self.T), 0.0)
+
+    def test_the_fx_metals_and_crypto_ladders_keep_5c(self):
+        with mock.patch.object(imm, "fx_event_series", lambda s: s == "KXEURUSDEVENT"):
+            self.assertEqual(imm.pvd_close_frac("KXEURUSDEVENT-03DEC260930-T11075"), 0.0)
+            self.assertEqual(imm.pvd_close_frac(self.T), 0.40)
+        with mock.patch.object(imm, "crypto_event_series", lambda s: s == "KXBTCEVENT"):
+            self.assertEqual(imm.pvd_close_frac("KXBTCEVENT-25NOV2117-T95999.99"), 0.0)
+
+    def test_the_bound(self):
+        b = imm.pvd_close_bound
+        self.assertAlmostEqual(b("bid", 3.0, 3.1, 5.0, 0.4), 4.2)       # Abes: 3 + 1.2
+        self.assertEqual(b("bid", 3.0, 3.1, 5.0), 8.0)                   # the flat 5c, as before
+        self.assertEqual(b("bid", 3.0, 6.0, 5.0, 0.4), 6.0)              # cost reaches further
+        self.assertAlmostEqual(b("bid", 5.0, None, 5.0, 0.4), 7.0)       # 2c on 5c
+        self.assertAlmostEqual(b("bid", 12.5, None, 5.0, 0.4), 17.5)     # 5c from 12.5c up
+        self.assertEqual(b("bid", 40.0, None, 5.0, 0.4), 45.0)
+        # an ask on its NO cost: 1.2c under a 97c usual; a mid ask keeps 5c
+        self.assertAlmostEqual(b("ask", 97.0, None, 5.0, 0.4), 95.8)
+        self.assertEqual(b("ask", 60.0, None, 5.0, 0.4), 55.0)
+        self.assertEqual(b("ask", 97.0, 90.0, 5.0, 0.4), 90.0)           # long @90: down to cost
+        self.assertIsNone(b("bid", None, 3.1, 5.0, 0.4))
+
+    def test_abes_close_rests_at_4p2_not_8(self):
+        Q = imm.Quote
+        e = {"bid_max": 1, "ask_min": 99, "follow_book": True}
+
+        def g(qs, ticker=self.T, **k):
+            return [(q.book_side, q.price_cents, q.price_exact, q.count) for q in imm.pvd_guard_quotes(
+                qs, e, None, "bid", 300.0, close_usual=3.0, close_clamp="on", close_cost=3.1,
+                ticker=ticker, **k)]
+        # the close that followed the 9c bait to 8c: 4.2c on the 0.1c grid, 4c on a whole-cent one
+        self.assertEqual(g([Q(self.T, "bid", 7, 300, price_exact=7.9)]), [("bid", 4, 4.2, 300)])
+        self.assertEqual(g([Q(self.T, "bid", 8, 300)]), [("bid", 4, None, 300)])
+        # inside the line it rests where it is
+        self.assertEqual(g([Q(self.T, "bid", 4, 300, price_exact=4.1)]), [("bid", 4, 4.1, 300)])
+        # the flat 5c: the knob off, or an explicit 0
+        self.assertEqual(g([Q(self.T, "bid", 8, 300)], close_frac=0.0), [("bid", 8, None, 300)])
+        with mock.patch.object(imm, "PVD_CLOSE_FRAC", 0.0):
+            self.assertEqual(g([Q(self.T, "bid", 8, 300)]), [("bid", 8, None, 300)])
+        # an FX strike keeps 5c (its live fair bounds it)
+        fx = "KXEURUSDEVENT-03DEC260930-T11075"
+        with mock.patch.object(imm, "fx_event_series", lambda s: s == "KXEURUSDEVENT"):
+            self.assertEqual(g([Q(fx, "bid", 8, 300)], ticker=fx), [("bid", 8, None, 300)])
+        # no ticker (an old caller): the flat 5c
+        self.assertEqual(g([Q(self.T, "bid", 9, 300)], ticker=None), [("bid", 8, None, 300)])
+
+
 class TestOffUsualBigSides(unittest.TestCase):
     """Jack 2026-11-08: "Port for big sides" -- off the wave list, a side
     planning 1,000+ contracts that rests more than 3c nearer the taker than its
@@ -46916,6 +46977,45 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual([(q.price_cents, q.count) for q in imm.pvd_guard_quotes(
             [Q(self.T, "ask", 40, 300)], e, None, "ask", 100.0, close_usual=70.0, close_clamp="dry",
             close_cost=50.0)], [(40, 100)])
+
+    def test_close_clamp_40pct_line_in_a_cycle(self):
+        """Jack 2026-11-28: "40% line" -- end to end on a 3c book with a 9c bait bid:
+        short 40 sold at 3.1c, usual bid 3c, the close buys back at no more than
+        3 + 1.2c (4c on this whole-cent book), not 3 + 5c; the flat 5c with the knob
+        off; and the waves' unwind of the same position takes the same bound"""
+        self._write({self.T: {"bid_max": 2, "ask_min": 12, "cushion": 0}})
+
+        def cycle(frac=None, waves_only=False):
+            _clean_persist()
+            c = FakeClient()
+            c.markets[self.T] = dict(c.markets[self.T], yes_bid_dollars="0.0900",
+                                     yes_ask_dollars="0.1000")
+            c.books[self.T] = {"orderbook_fp": {
+                "yes_dollars": [["0.03", "5000"], ["0.09", "200"]],   # the 9c bait over 3c
+                "no_dollars": [["0.90", "1000"]]}}                    # ext ask = 10
+            bot = IncentiveMarketMaker(client=c, live=False)
+            now = time.time()
+            bot.state.pvd_usual[self.T] = [[now - 900 * (i + 1), 3.0, 10.0] for i in range(8)]
+            bot.pnl.pos[self.T], bot.pnl.avg[self.T] = -40.0, 3.1
+            bot.client.positions[self.T] = -40.0
+            flags = [imm.UNWIND_WAVES_ONLY_FILE] if waves_only else []
+            for f in flags:
+                open(f, "w").close()
+            try:
+                with mock.patch.object(imm, "PVD_CLOSE_FRAC",
+                                       imm.PVD_CLOSE_FRAC if frac is None else frac), \
+                        mock.patch.object(imm, "log", lambda *a: None):
+                    bot.run_cycle()
+            finally:
+                for f in flags:
+                    if os.path.exists(f):
+                        os.remove(f)
+            return sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                          for o in bot.state.sim_orders.values() if o["ticker"] == self.T)
+        self.assertEqual(cycle(), [("bid", 4, 40.0)])
+        self.assertEqual(cycle(frac=0.0), [("bid", 8, 40.0)])
+        self.assertEqual(cycle(waves_only=True), [("bid", 4, 40.0)])
+        self.assertEqual(cycle(frac=0.0, waves_only=True), [("bid", 8, 40.0)])
 
     def test_the_waves_switch_spares_a_wave_added_after_it(self):
         """Jack 2026-11-08, on UNWIND_ONLY_WAVES: "yes for existing waves, but

@@ -12237,6 +12237,24 @@ if PVD_CLOSE_CLAMP_MODE not in ("on", "dry", "off"):
 # price, past the limits only at breakeven or better (pvd_close_bound).
 # PVD_OFF_USUAL_C (3c) still sets the off-usual size cut.
 PVD_CLOSE_CLAMP_C = _env_float("IMM_PVD_CLOSE_CLAMP_C", 5.0)
+# ...OR 40% OF A CHEAP CLOSE'S PRICE (Jack 2026-11-28: "40% line", after "why didnt 40% of
+# price rule apply?"). The 11/21 line (PVD_OFF_USUAL_FRAC, f748498) only sizes a side, and a
+# closing side keeps base + the position, so it never touched a close's price.
+# KXDPRESPRIMARY-28VA-ABES on 11/28: a taker lifted our 300 YES ask at 3.1c (short 300), a
+# 9c bid showed at 05:14Z, our close followed it to this clamp's 8c (usual 3 + 5), a seller
+# hit it 300 @8 and the book went back to 3x10 (-$14.70). The reducing side now rests no
+# more than the SMALLER of PVD_CLOSE_CLAMP_C and PVD_CLOSE_FRAC x what one contract ties up
+# at its usual price (a bid: the usual bid; an ask: 100 - the usual ask) past that usual
+# price toward the taker -- or at cost where that reaches further, as before: 1.2c on a 3c
+# bid (4.2c, not 8c), 2c on 5c, 5c from 12.5c up. Not on the FX / metals / S&P / crypto
+# event ladders (pvd_close_frac): their live fair bounds every price, so they keep 5c. The
+# listed close (pvd_guard_quotes), the waves' unwind of held markets and the clamp's log line
+# all take it. Replay on the long-dated waves' closes 11/12-11/28 (modelled: a capped close
+# fills in full at the first later print at its price, else it is held at today's mid): 12
+# closes change, all KXDPRESPRIMARY shorts; 6 fill later, 6 are still held; +$60 against the
+# flat 5c over 16 days (no reach at all: +$179 with 15 held). IMM_PVD_CLOSE_FRAC=0 = the
+# flat 5c again.
+PVD_CLOSE_FRAC = max(0.0, _env_float("IMM_PVD_CLOSE_FRAC", 0.40))
 # OFF-USUAL SIZE FOR BIG SIDES OFF THE LIST (Jack 2026-11-08: "Port for big
 # sides"). A 24-day replay of the rule on the book outside the waves (10/16-
 # 11/08, 8,096 fills): fills 10c+ off their usual price marked -4.0c a contract
@@ -12381,6 +12399,21 @@ def pvd_off_usual_frac(ticker: str) -> float:
     return PVD_OFF_USUAL_FRAC
 
 
+def pvd_close_frac(ticker: Optional[str]) -> float:
+    """PVD_CLOSE_FRAC for a listed market's close outside the live-fair ladders; 0 (the
+    flat PVD_CLOSE_CLAMP_C) on an FX / metals / S&P / crypto event strike, whose live fair
+    (live_wave_fair_c) bounds its prices, or with no ticker."""
+    if PVD_CLOSE_FRAC <= 0 or not ticker:
+        return 0.0
+    s = series_of(ticker)
+    try:
+        if fx_event_series(s) or crypto_event_series(s):
+            return 0.0
+    except Exception:  # noqa: BLE001 -- the relative line, as for any book
+        pass
+    return PVD_CLOSE_FRAC
+
+
 def pvd_off_usual_cut(quotes: List["Quote"], usual_bid: Optional[float],
                       usual_ask: Optional[float], base: int,
                       off_c: Optional[float] = None,
@@ -12507,16 +12540,20 @@ def pvd_decided_side(last: Optional[float]) -> Optional[str]:
 
 
 def pvd_close_bound(side: str, usual: Optional[float], cost: Optional[float],
-                    off_c: float) -> Optional[float]:
+                    off_c: float, frac: float = 0.0) -> Optional[float]:
     """THE CLOSE CLAMP's bound for the side that reduces a position: no more
     than `off_c` past its usual price toward the taker, or breakeven (`cost`,
     the position's average YES price) where that reaches further -- a bid at
     most max(usual + off_c, cost), an ask at least min(usual - off_c, cost)
     (Jack 2026-11-08: "change to 5c instead of 3c. or if it's breakeven or
-    better, it can rest there."). None with no usual price."""
+    better, it can rest there."). With `frac` > 0 (PVD_CLOSE_FRAC, Jack
+    2026-11-28: "40% line") the reach is the smaller of `off_c` and `frac` x
+    one contract's cost at the usual price (pvd_off_usual_line: a bid's usual
+    bid, 100 - an ask's usual ask). None with no usual price."""
     if usual is None:
         return None
-    b = float(usual) + float(off_c) if side == "bid" else float(usual) - float(off_c)
+    reach = pvd_off_usual_line(side, float(usual), float(off_c), frac)
+    b = float(usual) + reach if side == "bid" else float(usual) - reach
     if cost is not None and cost > 0:
         b = max(b, float(cost)) if side == "bid" else min(b, float(cost))
     return b
@@ -12569,7 +12606,8 @@ def pvd_guard_quotes(quotes: List["Quote"], entry: dict,
                      close_clamp: str = "off",
                      off_c: Optional[float] = None,
                      close_cost: Optional[float] = None,
-                     ticker: Optional[str] = None) -> List["Quote"]:
+                     ticker: Optional[str] = None,
+                     close_frac: Optional[float] = None) -> List["Quote"]:
     """A post-vote dead book's side guard: no pads; nothing outside
     PVD_PRICE_MIN..PVD_PRICE_MAX (3-97c); a bid rests only at or under
     bid_max, an ask only at or over ask_min (YES cents), each tightened to
@@ -12586,8 +12624,10 @@ def pvd_guard_quotes(quotes: List["Quote"], entry: dict,
     usual price, toward the taker -- or at `close_cost` (breakeven) or better
     where that reaches further -- re-priced at the bound (pvd_close_bound,
     pvd_clamp_at); with no usual price a closing rung rests past the limits
-    only at breakeven or better. "dry" changes nothing here (the caller logs
-    what it would do)."""
+    only at breakeven or better. The reach is also no more than `close_frac`
+    (default pvd_close_frac(ticker): PVD_CLOSE_FRAC, 40%) of one contract's
+    cost at the usual price (Jack 2026-11-28: "40% line"). "dry" changes
+    nothing here (the caller logs what it would do)."""
     bmax, amin = pvd_limits(entry, last, ticker)
     lo, hi = entry.get("pmin", PVD_PRICE_MIN), entry.get("pmax", PVD_PRICE_MAX)
     decided = pvd_decided_side(last)
@@ -12599,7 +12639,8 @@ def pvd_guard_quotes(quotes: List["Quote"], entry: dict,
             exempt = "breakeven" if close_cost is not None and close_cost > 0 else False
         else:
             oc = PVD_CLOSE_CLAMP_C if off_c is None else float(off_c)
-            bound = pvd_close_bound(close_side, close_usual, close_cost, oc)
+            fr = pvd_close_frac(ticker) if close_frac is None else float(close_frac)
+            bound = pvd_close_bound(close_side, close_usual, close_cost, oc, fr)
             clamped: List["Quote"] = []
             for q in quotes:
                 if q.book_side == close_side and not q.is_pad:
@@ -16068,6 +16109,7 @@ _CONFIG_CODE_KNOBS = (
     "JOIN_WAIT_REST_MEMORY_H",
     # off-usual size on listed markets (2026-11-08)
     "PVD_OFF_USUAL_MODE", "PVD_OFF_USUAL_C", "PVD_OFF_USUAL_FRAC", "PVD_OFF_USUAL_HOURS", "PVD_CLOSE_CLAMP_MODE", "PVD_ZERO_OFF", "PVD_CLOSE_CLAMP_C", "UNWIND_WAVES_EXEMPT_NEW",
+    "PVD_CLOSE_FRAC",             # the close's reach <= 40% of its cost at the usual price (2026-11-28)
     "UNWIND_WAVES_HELD",          # a newer wave's held markets unwind (2026-11-11)
     "UNWIND_WAVES_AT_COST",       # the waves' unwind at the close clamp's bound, not cost (2026-11-12)
     # the twin check in mutually exclusive events (2026-11-11)
@@ -42855,7 +42897,7 @@ class IncentiveMarketMaker:
                        f"({cost:g}c)" if cost else
                        "no usual price yet: no closing exemption past the limits")
             else:
-                bound = pvd_close_bound(side, usual, cost, PVD_CLOSE_CLAMP_C)
+                bound = pvd_close_bound(side, usual, cost, PVD_CLOSE_CLAMP_C, pvd_close_frac(t))
                 c = pvd_clamp_at(best, bound)
                 if c is not None and c is best:
                     self._pvd_clamp.pop(t, None)
@@ -44187,7 +44229,7 @@ class IncentiveMarketMaker:
         if n != self._wave_unwind_noted:
             self._wave_unwind_noted = n
             log(f"{self.tag} wave unwind: {n} held wave market(s) outside the selection "
-                f"unwind within {PVD_CLOSE_CLAMP_C:g}c of their usual price or at cost, never "
+                f"unwind within {PVD_CLOSE_CLAMP_C:g}c of their usual price (or {PVD_CLOSE_FRAC:.0%} of a cheap close's cost, if less) or at cost, never "
                 f"leading (at cost until a usual price exists) ({len(want)} held)"
                 if not UNWIND_WAVES_AT_COST else
                 f"{self.tag} wave unwind: {n} held wave market(s) outside the selection "
@@ -47660,7 +47702,8 @@ class IncentiveMarketMaker:
                     _u_be = float(_u_cost)
                     if (not UNWIND_WAVES_AT_COST and t not in self._ca_family_unwind
                             and _u_usual is not None):
-                        _u_be = pvd_close_bound(_u_side, _u_usual, _u_cost, PVD_CLOSE_CLAMP_C)
+                        _u_be = pvd_close_bound(_u_side, _u_usual, _u_cost, PVD_CLOSE_CLAMP_C,
+                                                pvd_close_frac(t))
                     _u_be = breakeven_whole_cent(_u_be, _u_side)
                 # UNWIND AT MARKET (UNWIND_AT_MARKET_FILE, Jack 2026-11-19: "ok to unwind at
                 # worse than breakeven"): a named market joins the best external price with
@@ -47711,10 +47754,12 @@ class IncentiveMarketMaker:
                         _u_ck = (mq[0].book_side, round(_u_p, 2), int(mq[0].count)) if _u_past else None
                         if _u_ck != self._unwind_past_cost_noted.get(t):
                             if _u_ck is not None:
+                                _u_rch = (PVD_CLOSE_CLAMP_C if _u_usual is None else pvd_off_usual_line(
+                                    _u_side, float(_u_usual), PVD_CLOSE_CLAMP_C, pvd_close_frac(t)))
                                 log(f"{self.tag} wave unwind {t}: {_u_ck[0]} {_u_ck[2]} @ {_u_ck[1]:g}c "
                                     f"past cost {float(_u_cost):.1f}c -- bound {_u_be}c (usual "
                                     f"{'?' if _u_usual is None else f'{_u_usual:g}'}c "
-                                    f"{'-' if own_pos > 0 else '+'} {PVD_CLOSE_CLAMP_C:g}c, "
+                                    f"{'-' if own_pos > 0 else '+'} {round(_u_rch, 2):g}c, "
                                     f"or cost), no lead {_u_nolead}c")
                             self._unwind_past_cost_noted[t] = _u_ck
             # LISTED COMBO GATE again, after every path that adds or replaces a rung since the
@@ -52102,6 +52147,9 @@ class IncentiveMarketMaker:
                f"max(usual + {PVD_CLOSE_CLAMP_C:g}, cost), an ask >= min(usual - {PVD_CLOSE_CLAMP_C:g}, "
                f"cost), re-priced at that bound); no usual price: past the limits only at breakeven "
                f"or better"
+               + (f"; the reach is also at most {PVD_CLOSE_FRAC:.0%} of one contract's cost at the "
+                  f"usual price (2026-11-28: 1.2c on a 3c bid; not the FX / crypto event ladders)"
+                  if PVD_CLOSE_FRAC > 0 else "")
                + ("" if PVD_CLOSE_CLAMP_MODE == "on" else " (dry: logged, nothing re-priced)")
                if PVD_CLOSE_CLAMP_MODE in ("on", "dry") else " (the 11/04 closing exemption as was)"))
         log(f"twin check (2026-11-11): {TWIN_CHECK_MODE}"
@@ -52147,7 +52195,7 @@ class IncentiveMarketMaker:
                   ", positions included (IMM_UNWIND_WAVES_HELD=0)")
                if UNWIND_WAVES_EXEMPT_NEW else
                "every listed wave (IMM_UNWIND_WAVES_EXEMPT_NEW=0)")
-            + (f"; unwind price (2026-11-12): within {PVD_CLOSE_CLAMP_C:g}c of the side's "
+            + (f"; unwind price (2026-11-12): within {PVD_CLOSE_CLAMP_C:g}c (or {PVD_CLOSE_FRAC:.0%} of a cheap close's cost, if less) of the side's "
                f"{PVD_OFF_USUAL_HOURS:g}h usual external price or at cost, never leading the "
                f"best outside {UNWIND_NO_LEAD_MIN:.0f}+ lot; at cost until a usual price exists"
                if not UNWIND_WAVES_AT_COST else
