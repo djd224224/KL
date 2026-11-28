@@ -101,6 +101,31 @@ class TapeCardTests(unittest.TestCase):
         ctx["daily"][-1].update(pause=0, control=0, impact_4h=None)
         self.assertEqual(tape(ctx)["facts"][0]["value"], "none")
 
+    def test_no_card_is_decided_before_the_expensive_scoring(self):
+        # R-261124-14: the full score read 6.56M order placements every morning for a
+        # test long over, and the portfolio email's IMM section timed out from 11/24
+        def run(wins, now=NOW):
+            build = mock.Mock(return_value=tape_ctx())
+            with mock.patch.object(lt.tape_ab, "load_tape", return_value={"trip": ["t"]}), \
+                    mock.patch.object(lt.tape_ab, "windows_of", return_value=wins), \
+                    mock.patch.object(lt.tape_ab, "build", build), \
+                    mock.patch.dict(sys.modules, {"incentive_mm": FAKE_BOT}):
+                return lt.tape_card("unused", now), build
+        old = (NOW - timedelta(days=9)).timestamp()
+        for wins in ([], [{"at": old}]):                         # nothing in TAPE_QUIET_DAYS
+            card, build = run(wins)
+            self.assertIsNone(card)
+            build.assert_not_called()
+        # past its 21 days plus the 3 mornings of its verdict: no card, no scoring
+        later = NOW + timedelta(days=30)
+        card, build = run([{"at": T_1104}, {"at": (later - timedelta(days=2)).timestamp()}], now=later)
+        self.assertIsNone(card)
+        build.assert_not_called()
+        # a test running now is scored as before
+        card, build = run([{"at": T_1104}])
+        build.assert_called_once()
+        self.assertEqual(card["status"], "RUNNING")
+
 
 class SizeCardTests(unittest.TestCase):
     def test_reads_the_split_test(self):

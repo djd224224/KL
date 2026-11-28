@@ -93,12 +93,34 @@ def _error_card(name: str, e: Exception) -> dict:
 
 # ---- the tests ------------------------------------------------------------
 
+def _tape_shows(wins, until) -> bool:
+    """tape_card's rules on the windows alone: one in the last TAPE_QUIET_DAYS,
+    and no more days since the first than the A/B's MIN_DAYS plus
+    SHOW_AFTER_END_DAYS (build's n_days counts the first day through until)."""
+    if not wins:
+        return False
+    if not any(tape_ab._day(w["at"]) > until - timedelta(days=TAPE_QUIET_DAYS) for w in wins):
+        return False
+    first = tape_ab._day(min(w["at"] for w in wins))
+    return (until - first).days + 1 <= tape_ab.MIN_DAYS + SHOW_AFTER_END_DAYS
+
+
 def tape_card(status_dir: str, now_utc: datetime, ctx=None):
     """The tape trigger A/B's card, scored through yesterday (UTC), or None
     when the A/B has no window in TAPE_QUIET_DAYS or ended over
     SHOW_AFTER_END_DAYS ago. `ctx` (tests): imm_tape_ab_report.build's."""
     until = now_utc.date() - timedelta(days=1)
     if ctx is None:
+        # The card's own two rules first, from the tape's windows alone (its
+        # trips, seconds to read): scoring them reads every fill and order
+        # placement since the A/B began (6.56 million rows by 11/28) and
+        # bootstraps them, and a test with no recent window, or past its days
+        # plus SHOW_AFTER_END_DAYS, shows nothing. It ran every morning anyway,
+        # 10+ minutes for no card, and the portfolio email's IMM section timed
+        # out at 900 s every day from 11/24 (review R-261124-14).
+        wins = tape_ab.windows_of(tape_ab.load_tape(status_dir, TAPE_SINCE, until)["trip"])
+        if not _tape_shows(wins, until):
+            return None
         ctx = tape_ab.build(status_dir, TAPE_SINCE, until)
     wins = ctx.get("wins") or []
     if not wins or not ctx.get("daily"):
