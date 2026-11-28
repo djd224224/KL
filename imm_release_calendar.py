@@ -142,9 +142,55 @@ NASS_REPORTS = (
 NASS_SOURCES = tuple(s for s, _ in NASS_REPORTS)
 
 
+# NASS's month GRID (found 2026-11-28, R-261124-18: the old reports_by_date.php
+# address now redirects to /publications/calendar/reports-by-date, month and
+# year kept): one <time class="nass-release-month-calendar__date"
+# datetime="YYYY-MM-DD"> cell a day, then <li><span>3:00 PM ET</span><a ...>Milk
+# Production</a></li> a report. The list parser below read nothing from it, so
+# cattle, catfish, milk and poultry had no dates and their pauses could not fire.
+# Only the calendar's own <time> cells count (the page carries another, a 2022
+# date); the grid's leading and trailing days repeat on the neighbouring
+# months' pages, so the caller drops repeats.
+_NASS_TIME_TAG = re.compile(r"<time\b[^>]*>", re.I)
+_NASS_DAY_CLASS = "nass-release-month-calendar__date"
+_NASS_DATETIME = re.compile(r'\bdatetime="(\d{4})-(\d{2})-(\d{2})"')
+_NASS_ITEM = re.compile(r"<span[^>]*>\s*(\d{1,2}:\d\d\s*[ap]\.?m\.?)\s*ET\s*</span>\s*<a\b[^>]*>(.*?)</a>",
+                        re.I | re.S)
+
+
+def _nass_days(page: str) -> list:
+    """The grid's day cells: <time> tags with the calendar's class and a date."""
+    return [m for m in _NASS_TIME_TAG.finditer(page)
+            if _NASS_DAY_CLASS in m.group(0) and _NASS_DATETIME.search(m.group(0))]
+
+
+def parse_nass_grid(page: str) -> Dict[str, List[str]]:
+    """NASS's month grid (see _NASS_TIME_TAG): {source: ["YYYY-MM-DD HH:MM", ...]}.
+    A day's reports are the items of its own cell, up to the cell's </td>."""
+    out: Dict[str, List[str]] = {}
+    days = _nass_days(page)
+    for i, m in enumerate(days):
+        y, mo, d = (int(x) for x in _NASS_DATETIME.search(m.group(0)).groups())
+        nxt = days[i + 1].start() if i + 1 < len(days) else len(page)
+        td = page.find("</td>", m.end())
+        seg = page[m.end(): td if 0 <= td < nxt else nxt]
+        for it in _NASS_ITEM.finditer(seg):
+            hm = _clock(it.group(1))
+            name = re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", "", it.group(2)))).strip()
+            if not hm:
+                continue
+            for src, rx in NASS_REPORTS:
+                if rx.match(name):
+                    out.setdefault(src, []).append(f"{date(y, mo, d):%Y-%m-%d} {hm}")
+    return out
+
+
 def parse_nass(page: str) -> Dict[str, List[str]]:
-    """One month of NASS's Reports by Date list: "Tue, 11/10/26", "12:00 pm
-    ET", then the reports at that time."""
+    """One month of NASS's calendar: the month grid since 11/2026
+    (parse_nass_grid), else the old Reports by Date list: "Tue, 11/10/26",
+    "12:00 pm ET", then the reports at that time."""
+    if _nass_days(page):
+        return parse_nass_grid(page)
     out: Dict[str, List[str]] = {}
     day = hm = None
     for x in _lines(page):
@@ -284,8 +330,9 @@ def lookup(sources, now: datetime, fetcher: Optional[Callable[[str], str]] = Non
                     errs.append(f"{y}-{m:02d} {type(p).__name__}")
                 else:
                     got += parse_nass(p).get(src, [])
+            # the grid repeats its edge days on the neighbouring months' pages
             read(src, f"nass.usda.gov Reports by Date ({months[0][1]}/{months[0][0]}-"
-                      f"{months[-1][1]}/{months[-1][0]})", got,
+                      f"{months[-1][1]}/{months[-1][0]})", sorted(set(got)),
                  f" ({len(errs)} month page(s) failed: {errs[0]})" if errs else "")
         elif src in LOOKUPS:
             url, parser = LOOKUPS[src]

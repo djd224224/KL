@@ -31,6 +31,22 @@ NASS = """<div>View: As Calendar Previous Next Date Time Release Status</div>
 <div>Crop Production Annual Summary</div><div>3:00 pm ET</div><div>Poultry Slaughter</div>
 <div>Fri, 04/30/27</div><div>3:00 pm ET</div><div>Milk Production, Disposition, and Income</div>
 <div>Poultry - Production and Value</div>"""
+# NASS's month grid since 11/2026 (R-261124-18: the list parser read nothing from
+# it): a <time> day cell, then one <li><span>time</span><a>report</a></li> a report.
+# The leading 11/30 cell is December's neighbour; the 2022 <time> sits outside the
+# grid, and so does the sidebar item after it (it must not land on the last day).
+NASS_GRID = """<table class="nass-release-month-calendar"><tr>
+<td class><time class="nass-release-month-calendar__date" datetime="2026-11-30">30</time>
+<ul><li><span>3:00 PM ET</span><a href="/r/1">Cattle</a></li></ul> </td>
+<td class><time class="nass-release-month-calendar__date" datetime="2026-12-18">18</time>
+<ul><li><span>3:00 PM ET</span><a href="/r/2">Cattle on Feed</a></li></ul> </td>
+<td class><time class="nass-release-month-calendar__date" datetime="2026-12-22">22</time>
+<ul><li><span>12:00 PM ET</span><a href="/r/3">Cotton Ginnings</a></li>
+<li><span>3:00 PM ET</span><a href="/r/4">Milk Production</a></li></ul> </td>
+<td class><time class="nass-release-month-calendar__date" datetime="2026-12-23">23</time> <ul></ul> </td>
+</tr></table>
+<footer>Updated <time datetime="2022-01-14">Jan 14, 2022</time>
+<ul><li><span>3:00 PM ET</span><a href="/r/9">Catfish Production</a></li></ul></footer>"""
 EPM = "<p>Release Date:</p><p>October 23, 2026</p><p>Next Release Date:</p><p>November 24, 2026 Go</p>"
 NGM = "<span>Release Date: October 30, 2026 | Next Release: November 30, 2026 | full report</span>"
 QCR = "<p>Release Date:</p><p>October 1, 2026</p><p>Next Release Date:</p><p>TBD</p>"
@@ -64,6 +80,14 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(irc.parse_census_popest(POP.replace("December 17, 2026",
                                                              "December 2026")), [])
         self.assertEqual(irc.parse_fhfa(FHFA), ["2027-01-26 09:00", "2027-02-23 09:00"])
+
+    def test_nass_month_grid(self):
+        # R-261124-18: since 11/2026 the old address serves this grid, and the list
+        # parser read nothing from it
+        self.assertEqual(irc.parse_nass(NASS_GRID), {
+            "nass_cattle": ["2026-11-30 15:00"], "nass_cof": ["2026-12-18 15:00"],
+            "nass_milk": ["2026-12-22 15:00"]})           # no catfish: the footer is outside the grid
+        self.assertEqual(irc.parse_nass("<html>no calendar</html>"), {})
 
 
 class FakeClient:
@@ -143,6 +167,17 @@ class TestRun(unittest.TestCase):
                              ["2027-01-29 15:00"])
         cal = imm.load_release_calendar(force=True)
         self.assertEqual(len(cal["nass_cattle"][1]), 1)                    # the bot merges it
+
+    def test_the_grid_is_read_and_its_repeated_edge_days_land_once(self):
+        # the same grid served for two months (its 11/30 cell repeats on November's page)
+        grid = NASS_GRID.replace("2026-11-30", "2027-01-29").replace("2026-12-18", "2027-02-01")
+        self.pages[irc.NASS_URL.format(y=2027, m=1)] = grid
+        self.pages[irc.NASS_URL.format(y=2027, m=2)] = grid
+        st = {}
+        line, mail = self.run_once(st)
+        self.assertIsNone(mail)
+        with open(imm.release_calendar_found_path(), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["sources"]["nass_cattle"]["times_et"], ["2027-01-29 15:00"])
 
     def test_dry_writes_nothing(self):
         self.pages[irc.NASS_URL.format(y=2027, m=1)] = (

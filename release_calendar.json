@@ -79,7 +79,7 @@
       "name": "EIA Electric Power Monthly",
       "url": "https://www.eia.gov/electricity/monthly/",
       "note": "the last week of the month; EIA posts only the next date",
-      "times_et": ["2026-09-24 10:00", "2026-10-23 10:00", "2026-11-24 10:00"]
+      "times_et": ["2026-09-24 10:00", "2026-10-23 10:00", "2026-11-24 10:00", "2026-12-23 10:00"]
     },
     "eia_psm": {
       "name": "EIA Petroleum Supply Monthly",
@@ -131,8 +131,8 @@
     "census_popest": {
       "name": "Census Vintage state population estimates",
       "url": "https://www.census.gov/programs-surveys/popest/about/schedule.html",
-      "note": "Vintage 2026 national and state totals: 'December 2026', day not posted yet (still so when checked 2026-11-24)",
-      "times_et": []
+      "note": "Vintage 2026 national and state totals: Dec. 17 per Census Tip Sheet 24 of 2026-11-25 (census.gov/newsroom/tip-sheets/2026/tp26-24.html: 'Scheduled for release Dec. 17'); the schedule page still says 'December 2026'. No hour posted: 00:01 as parse_census_popest uses, so any hour that day is inside the pause (R-261124-18, 2026-11-28)",
+      "times_et": ["2026-12-17 00:01"]
     },
     "fhfa_hpi": {
       "name": "FHFA House Price Index",
