@@ -830,6 +830,12 @@ def politics_auto_why_not(client, series: str, tickers, se: dict,
     now = now or datetime.now(timezone.utc)
     if series in imm.POLITICS_AUTO_EXCLUDE:
         return "carved out (incentive_mm.POLITICS_AUTO_EXCLUDE)", ""
+    # out as news-driven (POLITICS: NEWS-DRIVEN OUT, 2026-11-28): never taken back
+    imm.load_politics_news_out()
+    ev = imm.politics_news_out(series)
+    if ev:
+        return (f"news-driven, out of the Politics family since "
+                f"{str(ev.get('at') or '?')[:10]} ({ev.get('why') or ev.get('source')})", "")
     if "MENTION" in series or imm.series_pattern_blocked(series) \
             or any(series.startswith(p) for p in imm.SERIES_BLOCKLIST_PREFIXES):
         return "blocklisted", ""

@@ -98,6 +98,7 @@ import imm_earnings_overrides as ieo
 import imm_feed_audit as ifa
 import imm_rows
 import imm_upcoming  # fetch_upcoming_raw: the UPCOMING PROGRAMS research targets
+import politics_news  # POLITICS: NEWS-DRIVEN OUT, the tape half (2026-11-28)
 import imm_dashboard as dash  # family_of: the dashboard's families (stdlib-only)
 from incentive_mm import log
 
@@ -772,6 +773,15 @@ def owner_of(series: str) -> Tuple[str, bool]:
         imm.load_rain_wknd()            # its auto members are the fair file's
         if imm.rain_day_series(s):
             return "", False
+    # a Politics member out as news-driven (POLITICS: NEWS-DRIVEN OUT,
+    # 2026-11-28: Jack "remove easily adversely selectable markets /
+    # news-driven from autoquoting in politics") is out on purpose
+    if getattr(imm, "politics_news_out", None):
+        imm.load_politics_news_out()
+        ev = imm.politics_news_out(s)
+        if ev:
+            return (f"out of the Politics family as news-driven "
+                    f"({ev.get('why') or ev.get('source')})", False)
     named = next((why for p, why in OWNER_PREFIXES if s.startswith(p)), "")
     # exact-series cuts ("KXLOLTEEMO-") too, via series_blocklisted (2026-11-01)
     blocked = getattr(imm, "series_blocklisted", None)
@@ -2410,6 +2420,15 @@ def main(argv=None) -> int:
             summary.append(f"enrolled {len(enrolled)}")
         except Exception as e:
             log(f"[WATCH] ! enroll pass failed: {e!r}")
+        # POLITICS: NEWS-DRIVEN OUT (2026-11-28): the members' tapes and fills
+        try:
+            pn_out = politics_news.review(client, dry=args.dry)
+            if pn_out:
+                for s_, e_ in sorted(pn_out.items()):
+                    log(f"[WATCH] politics news-driven out: {s_} -- {e_.get('why')}")
+                summary.append(f"politics out {len(pn_out)}")
+        except Exception as e:
+            log(f"[WATCH] ! politics news review failed: {e!r}")
     progs = ifa.fetch_active_programs(client)
     # the upcoming programs, read once for research, the alert and model
     # coverage (UPCOMING ALERTS, 2026-11-18)

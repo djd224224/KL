@@ -1,0 +1,318 @@
+"""POLITICS: NEWS-DRIVEN OUT -- the tape half (Jack 2026-11-28: "remove easily
+adversely selectable markets / news-driven from autoquoting in politics").
+incentive_mm documents the rule (search POLITICS: NEWS-DRIVEN OUT) and owns
+its knobs. Each family-watch run calls review(): every Politics auto member
+not yet out is read for
+
+  - a NEWS MOVE in its own trade tape (news_move), within
+    POLITICS_NEWS_LOOKBACK_DAYS, in any of its open markets; and
+  - an ADDING FILL-OUT in the bot's fills sink (adding_fill_out): a taker took
+    all of an order of ours that grew the position.
+
+The bot's own fill-outs (POLITICS_NEWS_FILLS_FILE, written at the fill) are
+folded in as well. New ones go into POLITICS_NEWS_OUT_FILE (the bot reloads it
+at every universe refresh), and one IMM-POLITICS email lists them.
+
+The tape is cached in STATUS_DIR/politics_news_tape.json: each market's
+trades over the lookback, plus where the last read ended, so a run reads
+only the trades since. A series' market list is re-read every 6 hours.
+
+    python politics_news.py            # one review now (writes, emails)
+    python politics_news.py --dry      # what it would take out; writes nothing
+"""
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional
+
+import imm_quote_gaps  # noqa: F401  (the launcher env, then incentive_mm)
+import incentive_mm as imm
+
+TAPE_FILE = "politics_news_tape.json"     # in imm.STATUS_DIR
+MARKETS_TTL_S = 6 * 3600
+MAX_PAGES = 20
+
+
+def log(msg: str) -> None:
+    imm.log(f"[POLNEWS] {msg}")
+
+
+def _ts(s) -> float:
+    if isinstance(s, (int, float)):
+        return float(s)
+    return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+
+
+def news_move(trades, now_ts: Optional[float] = None) -> Optional[dict]:
+    """The largest NEWS MOVE in one market's tape, or None. `trades` is a list
+    of (time, yes price in cents, contracts, taker side[, trade id]). From the
+    last trade before a window opens, the price moves POLITICS_NEWS_MOVE_C or
+    more inside POLITICS_NEWS_WINDOW_MIN on POLITICS_NEWS_MIN_CT or more
+    contracts, takers on the move's side ("yes" up, "no" down) at least
+    POLITICS_NEWS_TAKER_SHARE of them, and it holds: the first trade an hour
+    after the move (else the last trade) keeps at least POLITICS_NEWS_HOLD_FRAC
+    of it. Only windows opening within POLITICS_NEWS_LOOKBACK_DAYS count."""
+    now_ts = time.time() if now_ts is None else now_ts
+    since = now_ts - imm.POLITICS_NEWS_LOOKBACK_DAYS * 86400
+    win = imm.POLITICS_NEWS_WINDOW_MIN * 60
+    pts = sorted((_ts(t), float(p), float(n), str(s or "")) for t, p, n, s, *_ in trades)
+    best = None
+    for i in range(1, len(pts)):
+        if pts[i][0] < since:
+            continue
+        p0 = pts[i - 1][1]
+        vol = 0.0
+        side_vol = {"yes": 0.0, "no": 0.0}
+        for j in range(i, len(pts)):
+            if pts[j][0] - pts[i][0] > win:
+                break
+            vol += pts[j][2]
+            if pts[j][3] in side_vol:
+                side_vol[pts[j][3]] += pts[j][2]
+            mv = pts[j][1] - p0
+            if abs(mv) + 1e-9 < imm.POLITICS_NEWS_MOVE_C or vol < imm.POLITICS_NEWS_MIN_CT:
+                continue
+            side = "yes" if mv > 0 else "no"
+            if side_vol[side] + 1e-9 < imm.POLITICS_NEWS_TAKER_SHARE * vol:
+                continue
+            later = next((q for q in pts[j + 1:] if q[0] >= pts[j][0] + win), None)
+            after = later[1] if later else pts[-1][1]
+            if (after - p0) * (1 if mv > 0 else -1) + 1e-9 < imm.POLITICS_NEWS_HOLD_FRAC * abs(mv):
+                continue
+            if best is None or abs(mv) > abs(best["move_c"]):
+                best = {"move_c": round(mv, 1), "from_c": round(p0, 1),
+                        "to_c": round(pts[j][1], 1), "contracts": round(vol),
+                        "takers": side, "after_c": round(after, 1),
+                        "at": datetime.fromtimestamp(pts[i][0], timezone.utc)
+                        .strftime("%Y-%m-%d %H:%MZ")}
+    return best
+
+
+def adding_fill_out(row: dict) -> bool:
+    """A fills-sink row (incentive_mm._log_fill) the bot's fill-time test
+    would have taken: a maker fill that took all that was left of an adding
+    order (imm.politics_news_fill_out)."""
+    if row.get("is_taker"):
+        return False
+    try:
+        return imm.politics_news_fill_out(
+            float(row.get("count") or 0), row.get("our_left_before"),
+            row.get("our_remaining_before"), float(row.get("pos_before") or 0),
+            float(row.get("pos_after") or 0))
+    except (TypeError, ValueError):
+        return False
+
+
+def _read_json(path: str, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json(path: str, data) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def _pages(client, path: str, params: dict, key: str) -> List[dict]:
+    out: List[dict] = []
+    cursor = None
+    for _ in range(MAX_PAGES):
+        p = dict(params)
+        if cursor:
+            p["cursor"] = cursor
+        js = client.get(path, params=p) or {}
+        items = js.get(key) or []
+        out += items
+        cursor = js.get("cursor")
+        if not cursor or not items:
+            break
+    return out
+
+
+def _fills_rows(now_ts: float):
+    """The fills sink's rows over the lookback (STATUS_DIR/fills_<day>.jsonl)."""
+    since = now_ts - imm.POLITICS_NEWS_LOOKBACK_DAYS * 86400
+    first = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%d")
+    for path in sorted(glob.glob(os.path.join(imm.STATUS_DIR, "fills_20*.jsonl"))):
+        day = os.path.basename(path)[6:16]
+        if day < first:
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if float(row.get("ts") or 0) >= since:
+                        yield row
+        except OSError:
+            continue
+
+
+def _fill_entry(row: dict, source: str) -> dict:
+    at = datetime.fromtimestamp(float(row.get("ts") or 0), timezone.utc)
+    px = row.get("our_price_cents")
+    px = row.get("yes_price_cents") if px is None else px
+    pb, pa = float(row.get("pos_before") or 0), float(row.get("pos_after") or 0)
+    return {"at": at.isoformat(timespec="seconds"), "source": source,
+            "ticker": row.get("ticker"), "book_side": row.get("our_book_side"),
+            "price_c": px, "count": row.get("count"), "pos_before": pb, "pos_after": pa,
+            "fill_id": row.get("fill_id"),
+            "why": (f"{row.get('ticker')}: a taker filled out our adding "
+                    f"{row.get('our_book_side')} ({float(row.get('count') or 0):g} @ "
+                    f"{float(px or 0):g}c, position {pb:+g} -> {pa:+g}) at "
+                    f"{at:%Y-%m-%d %H:%M}Z")}
+
+
+def _tape_entry(ticker: str, mv: dict) -> dict:
+    return {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "source": "tape", "ticker": ticker, "move": mv,
+            "why": (f"{ticker}: {mv['from_c']:g}c -> {mv['to_c']:g}c on "
+                    f"{mv['contracts']:,} contracts within the hour from {mv['at']} "
+                    f"({mv['takers'].upper()} takers), {mv['after_c']:g}c an hour on")}
+
+
+def _member_markets(client, series: str, cache: dict, now_ts: float) -> List[str]:
+    ent = (cache.setdefault("markets", {})).get(series) or {}
+    if ent and now_ts - float(ent.get("read_at") or 0) < MARKETS_TTL_S:
+        return list(ent.get("tickers") or [])
+    ms = _pages(client, "/markets", {"series_ticker": series, "status": "open",
+                                     "limit": 200}, "markets")
+    tickers = sorted(m["ticker"] for m in ms if m.get("ticker"))
+    cache["markets"][series] = {"read_at": now_ts, "tickers": tickers}
+    return tickers
+
+
+def _market_tape(client, ticker: str, cache: dict, now_ts: float) -> list:
+    """The market's cached trades plus every trade since the last read, cut to
+    the lookback (and a window before it, for the first move's prior trade)."""
+    tapes = cache.setdefault("tapes", {})
+    ent = tapes.get(ticker) or {"read_to": 0.0, "trades": []}
+    keep_from = now_ts - (imm.POLITICS_NEWS_LOOKBACK_DAYS + 2) * 86400
+    min_ts = max(float(ent.get("read_to") or 0) - 300, keep_from)
+    rows = _pages(client, "/markets/trades", {"ticker": ticker, "limit": 1000,
+                                              "min_ts": int(min_ts)}, "trades")
+    trades = [tuple(t) for t in ent.get("trades") or []]
+    ids = {t[4] for t in trades if len(t) > 4 and t[4]}
+    for r in rows:
+        tid = r.get("trade_id")
+        if tid and tid in ids:
+            continue
+        ids.add(tid)
+        px = r.get("yes_price_dollars")
+        px = float(px) * 100 if px not in (None, "") else float(r.get("yes_price") or 0)
+        n = r.get("count_fp")
+        n = float(n) if n not in (None, "") else float(r.get("count") or 0)
+        trades.append((_ts(r["created_time"]), px, n, r.get("taker_side"), tid))
+    trades = sorted((t for t in trades if t[0] >= keep_from), key=lambda t: t[0])
+    tapes[ticker] = {"read_to": now_ts, "trades": [list(t) for t in trades]}
+    return trades
+
+
+def review(client, now_ts: Optional[float] = None, dry: bool = False,
+           notify: bool = True) -> Dict[str, dict]:
+    """Take the news-driven members out (see the module docstring); the new
+    {series: evidence}. Writes nothing when `dry`, or when the rule is off."""
+    if not imm.POLITICS_NEWS_GUARD:
+        return {}
+    now_ts = time.time() if now_ts is None else now_ts
+    imm.load_politics_auto_series()
+    out_path, fills_path = imm.politics_news_paths()
+    have = _read_json(out_path, {}).get("series") or {}
+    members = sorted(s for s in imm.POLITICS_AUTO_SERIES
+                     if s not in have and s not in imm.POLITICS_NEWS_KEEP)
+    new: Dict[str, dict] = {}
+    # 1. the bot's own fill-outs, taken at the fill
+    for s, e in (_read_json(fills_path, {}).get("series") or {}).items():
+        if s in members:
+            new[s] = dict(e, source="fill")
+    # 2. the fills sink's history: adding fill-outs over the lookback
+    for row in _fills_rows(now_ts):
+        s = str(row.get("series") or "")
+        if s in members and s not in new and adding_fill_out(row):
+            new[s] = _fill_entry(row, "fill (sink)")
+    # 3. the tape
+    tape_path = os.path.join(imm.STATUS_DIR, TAPE_FILE)
+    cache = _read_json(tape_path, {}) or {}
+    errors = 0
+    for s in members:
+        if s in new:
+            continue
+        try:
+            for t in _member_markets(client, s, cache, now_ts):
+                mv = news_move(_market_tape(client, t, cache, now_ts), now_ts)
+                if mv:
+                    new[s] = _tape_entry(t, mv)
+                    break
+        except Exception as e:                       # noqa: BLE001
+            errors += 1
+            log(f"! {s}: tape unread ({type(e).__name__}: {e})"[:300])
+    live = set(imm.POLITICS_AUTO_SERIES)
+    still = set(members) - set(new)               # the series reviewed next run
+    cache["tapes"] = {t: v for t, v in (cache.get("tapes") or {}).items()
+                      if imm.series_of(t) in still}
+    cache["markets"] = {k: v for k, v in (cache.get("markets") or {}).items() if k in still}
+    if dry:
+        return new
+    _write_json(tape_path, cache)
+    if new:
+        merged = dict(have)
+        merged.update(new)
+        _write_json(out_path, {"series": merged})
+        imm.load_politics_news_out()
+        log(f"{len(new)} Politics series out, news-driven: "
+            + "; ".join(f"{s} ({e['why']})" for s, e in sorted(new.items())))
+        if notify:
+            try:
+                _notify(new, len(live))
+            except Exception as e:                   # noqa: BLE001
+                log(f"! the out email failed: {e!r}")
+    if errors:
+        log(f"! {errors} series' tapes unread this run (read again next run)")
+    return new
+
+
+def _notify(new: Dict[str, dict], n_members: int) -> None:
+    subject = (f"IMM: {len(new)} Politics series out, news-driven -- "
+               f"{', '.join(sorted(new))}")
+    subject = subject if len(subject) <= 180 else subject[:177] + "..."
+    lines = [subject, ""]
+    for s, e in sorted(new.items()):
+        lines.append(f"- {s}: {e.get('why')}")
+    lines += ["",
+              "The rule (Jack 2026-11-28: \"remove easily adversely selectable markets / "
+              "news-driven from autoquoting in politics\"): a Politics auto member leaves "
+              f"for good on a news move in its tape (>= {imm.POLITICS_NEWS_MOVE_C:g}c "
+              f"within {imm.POLITICS_NEWS_WINDOW_MIN:g} min on >= "
+              f"{imm.POLITICS_NEWS_MIN_CT:g} contracts, held an hour on) or when a taker "
+              "fills out an order of ours that adds to the position. Its positions ride.",
+              f"{n_members} series were in the family before this run.",
+              "To keep one in: IMM_POLITICS_NEWS_KEEP=<series> in the launcher (a restart), "
+              "or ask Claude."]
+    imm.Alerter("IMM-POLITICS", live=True).send_message("\n".join(lines), subject)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--dry", action="store_true", help="write nothing, email nothing")
+    args = ap.parse_args(argv)
+    client = imm.build_client()
+    new = review(client, dry=args.dry)
+    for s, e in sorted(new.items()):
+        print(f"{s}: {e['why']}")
+    print(f"{len(new)} series {'would go' if args.dry else 'out'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

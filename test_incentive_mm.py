@@ -321,6 +321,10 @@ def setUpModule():
     # ...and the single-event mentions by Kalshi category (mention_auto_series.json)
     imm.MENTION_AUTO_SERIES.clear()
     imm._mention_auto_state["mtime"] = 0.0
+    # ...and the Politics family's news-driven out-lists (politics_news_out.json /
+    # politics_news_fills.json, 2026-11-28): the import read the box's
+    imm.POLITICS_NEWS_OUT.clear()
+    imm._politics_news_state["mtimes"] = (None, None)
     # the data center count file (2026-10-01) is reloaded by every run_cycle
     imm.DC_FAIR_FILE = os.path.join(tmp, "datacenter_fair.json")
     imm._dc_state.update(mtime=0.0, entries={})
@@ -35544,6 +35548,117 @@ class TestPoliticsAutoFamily(unittest.TestCase):
         self.assertIn('"Impeachment"', why)
         self.assertEqual(word, "")
         self.assertIsNone(ieo._POLITICS_PROCESS_RE.search("impeached by Jan 1"))
+
+
+class TestPoliticsNewsOut(unittest.TestCase):
+    """Jack 2026-11-28: "remove easily adversely selectable markets / news-driven
+    from autoquoting in politics", after KXMEDICAREAGELAW-26NOV: one seller swept
+    the 19c bid (our 60 in it) to 11c, then a buyer took 976 at 7c (our 200 ask
+    in it)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="imm_polnews_")
+        p = mock.patch.object(imm, "STATUS_DIR", self.tmp)
+        p.start()
+        self.addCleanup(p.stop)
+
+        def reset():
+            imm.POLITICS_AUTO_SERIES.clear()
+            imm._politics_auto_state["mtime"] = 0.0
+            imm.POLITICS_NEWS_OUT.clear()
+            imm._politics_news_state["mtimes"] = (None, None)
+        reset()
+        self.addCleanup(reset)
+        with open(imm.politics_auto_path(), "w", encoding="utf-8") as f:
+            json.dump({"series": ["KXMEDICAREAGELAW", "KXFBUSTER"]}, f)
+        imm.load_politics_auto_series()
+
+    def _out(self, which, series):
+        path = imm.politics_news_paths()[which]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"series": {s: {"at": "2026-11-28T14:00:07+00:00", "source": "tape",
+                                      "why": f"{s}: a news move"} for s in series}}, f)
+        imm._politics_news_state["mtimes"] = (None, None)
+        return imm.load_politics_news_out()
+
+    def test_an_out_series_leaves_the_family(self):
+        a = IncentiveMarketMaker._allowed
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertTrue(a("KXMEDICAREAGELAW-26NOV"))
+            self.assertEqual(self._out(0, ["KXMEDICAREAGELAW"]), 1)
+            self.assertFalse(imm.politics_auto_series("KXMEDICAREAGELAW"))
+            self.assertFalse(a("KXMEDICAREAGELAW-26NOV"))
+            self.assertTrue(a("KXFBUSTER-26JAN01-27"))         # not listed: still in
+            self.assertIn("news move", imm.politics_news_out("KXMEDICAREAGELAW")["why"])
+            # Jack's keep list wins; the switch off reads nothing
+            with mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset({"KXMEDICAREAGELAW"})):
+                self.assertTrue(a("KXMEDICAREAGELAW-26NOV"))
+            with mock.patch.object(imm, "POLITICS_NEWS_GUARD", False):
+                self.assertTrue(a("KXMEDICAREAGELAW-26NOV"))
+                self.assertIsNone(imm.politics_news_out("KXMEDICAREAGELAW"))
+        # the bot's own file counts the same; the members' loader reloads both
+        self._out(1, ["KXFBUSTER"])
+        self.assertFalse(imm.politics_auto_series("KXFBUSTER"))
+        os.remove(imm.politics_news_paths()[0])
+        imm.load_politics_auto_series()
+        self.assertTrue(imm.politics_auto_series("KXMEDICAREAGELAW"))
+        self.assertFalse(imm.politics_auto_series("KXFBUSTER"))
+
+    def test_only_an_adding_fill_out_counts(self):
+        f = imm.politics_news_fill_out
+        # the 11/28 KXMEDICAREAGELAW fills: our 60-lot bid taken whole (long 34 -> 94),
+        # then our 200-lot ask taken whole (long 94 -> short 106: it crossed zero)
+        self.assertTrue(f(60, 60, 60, 34, 94))
+        self.assertTrue(f(200, 200, 200, 94, -106))
+        self.assertFalse(f(94, 94, 94, 94, 0))           # a close taken whole: no evidence
+        self.assertFalse(f(40, 60, 60, 34, 74))          # partial
+        self.assertFalse(f(5, 5, 5, 0, 5))               # under POLITICS_NEWS_FILL_MIN_CT
+        self.assertFalse(f(60, None, None, 0, 60))       # no record of the order
+        self.assertTrue(f(60, None, 60, 0, 60))          # the rung's size when "left" is unknown
+
+    def test_a_fill_out_takes_the_series_out_at_the_fill(self):
+        bot = types.SimpleNamespace(tag="[IMM]", pnl=types.SimpleNamespace(
+            pos={"KXMEDICAREAGELAW-26NOV": -106.0}), _fill_ts=lambda f: 1795874407.0)
+        note = IncentiveMarketMaker._politics_news_note_fill
+        logs = []
+        with mock.patch.object(imm, "log", logs.append):
+            note(bot, {"trade_id": "t1"}, "KXMEDICAREAGELAW-26NOV", 200.0, 7.0, 94.0,
+                 ("ask", 7, 200.0, 200.0))
+        self.assertFalse(imm.politics_auto_series("KXMEDICAREAGELAW"))
+        with open(imm.politics_news_paths()[1], encoding="utf-8") as fh:
+            e = json.load(fh)["series"]["KXMEDICAREAGELAW"]
+        self.assertEqual((e["source"], e["ticker"], e["pos_before"], e["pos_after"]),
+                         ("fill", "KXMEDICAREAGELAW-26NOV", 94.0, -106.0))
+        self.assertIn("filled out our adding ask (200 @ 7c, position +94 -> -106)", e["why"])
+        self.assertTrue(any("out of the Politics family" in m for m in logs))
+        # a close taken whole, or no join, never writes
+        bot.pnl.pos["KXFBUSTER-26JAN01-27"] = 0.0
+        note(bot, {}, "KXFBUSTER-26JAN01-27", 50.0, 40.0, 50.0, ("ask", 40, 50.0, 50.0))
+        note(bot, {}, "KXFBUSTER-26JAN01-27", 50.0, 40.0, 0.0, None)
+        self.assertTrue(imm.politics_auto_series("KXFBUSTER"))
+
+    def test_the_knobs(self):
+        self.assertTrue(imm.POLITICS_NEWS_GUARD)
+        self.assertEqual((imm.POLITICS_NEWS_MOVE_C, imm.POLITICS_NEWS_MIN_CT,
+                          imm.POLITICS_NEWS_WINDOW_MIN, imm.POLITICS_NEWS_TAKER_SHARE,
+                          imm.POLITICS_NEWS_HOLD_FRAC, imm.POLITICS_NEWS_LOOKBACK_DAYS,
+                          imm.POLITICS_NEWS_FILL_MIN_CT), (5.0, 200.0, 60.0, 0.6, 0.5, 30.0, 10.0))
+        for k in ("POLITICS_NEWS_GUARD", "POLITICS_NEWS_KEEP", "POLITICS_NEWS_MOVE_C",
+                  "POLITICS_NEWS_MIN_CT", "POLITICS_NEWS_FILL_MIN_CT"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
+    def test_the_enrollment_pass_never_takes_one_back(self):
+        import imm_earnings_overrides as ieo
+
+        class _NoReads:
+            def get(self, path, params=None):
+                raise AssertionError(path)
+        self._out(0, ["KXMEDICAREAGELAW"])
+        why, word = ieo.politics_auto_why_not(_NoReads(), "KXMEDICAREAGELAW",
+                                              ["KXMEDICAREAGELAW-26NOV"],
+                                              {"category": "Politics", "title": "Medicare age"})
+        self.assertIn("news-driven, out of the Politics family since 2026-11-28", why)
+        self.assertEqual(word, "")
 
 
 class TestElectionTermEnd(unittest.TestCase):

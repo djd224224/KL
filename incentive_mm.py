@@ -12986,7 +12986,8 @@ def politics_auto_path() -> str:
 def load_politics_auto_series() -> int:
     """Re-read POLITICS_AUTO_FILE when it changed; members changed, else 0.
     Refuses blocklisted series, POLITICS_AUTO_EXCLUDE and a MENTION-named
-    series."""
+    series. Reloads the news-driven out-lists too (load_politics_news_out)."""
+    load_politics_news_out()
     try:
         mtime = os.path.getmtime(politics_auto_path())
     except OSError:
@@ -13020,8 +13021,136 @@ def load_politics_auto_series() -> int:
 
 def politics_auto_series(series: str) -> bool:
     """A Politics-category member decided by a public legislative process
-    (POLITICS_AUTO_FILE); nothing while IMM_POLITICS_AUTO=0."""
-    return POLITICS_AUTO and series in POLITICS_AUTO_SERIES
+    (POLITICS_AUTO_FILE), not out as news-driven (politics_news_out);
+    nothing while IMM_POLITICS_AUTO=0."""
+    return (POLITICS_AUTO and series in POLITICS_AUTO_SERIES
+            and politics_news_out(series) is None)
+
+
+# POLITICS: NEWS-DRIVEN OUT (Jack 2026-11-28: "remove easily adversely
+# selectable markets / news-driven from autoquoting in politics"). The family's
+# rule reads a process word in a series' terms and never tests how fast news
+# moves its price. KXMEDICAREAGELAW-26NOV ("a lower Medicare age become law
+# before 2028") showed the cost: at 13:43:48Z 11/28 one seller swept the whole
+# 19c bid (3,666 contracts, our 60 in it), then 350 at 15c and 600 at 11c; at 14:00:07Z
+# a buyer took 976 at 7c, our 200-lot ask in it (about -$17.60 at mid). A
+# member leaves the family FOR GOOD on either evidence:
+#   - ITS TAPE (politics_news.review, each family-watch run, into
+#     POLITICS_NEWS_OUT_FILE): a NEWS MOVE in one of its markets within
+#     POLITICS_NEWS_LOOKBACK_DAYS. Starting from the last trade before a
+#     window, the price moves POLITICS_NEWS_MOVE_C or more inside
+#     POLITICS_NEWS_WINDOW_MIN on POLITICS_NEWS_MIN_CT or more contracts, with
+#     takers on the move's side at least POLITICS_NEWS_TAKER_SHARE of them, and
+#     an hour later it has kept at least POLITICS_NEWS_HOLD_FRAC of the move.
+#     On 11/28's 30 days that took 32 of the 70 members.
+#   - OUR OWN FILLS (here, at the fill, into POLITICS_NEWS_FILLS_FILE; the
+#     review folds the fills sink's history in too): a taker fills out an
+#     order of ours that ADDS to the position (|pos| grows), of at least
+#     POLITICS_NEWS_FILL_MIN_CT. From 11/06 to 11/28 those were 43 fills, 38
+#     losing, -$1,507 at marks. Filled-out closes netted +$58, so a close
+#     never counts.
+# The two lists together took 35 of the 70 members out on 11/28, holding $221
+# of the family's $253 of modelled accrual that period. An out series quotes
+# nothing and its positions ride (as under IMM_POLITICS_AUTO=0). The
+# enrollment pass never takes it back, and the family watch calls it DON'T
+# QUOTE. IMM_POLITICS_NEWS_KEEP=S1,S2 keeps a series in whatever its evidence
+# (Jack's word); IMM_POLITICS_NEWS_GUARD=0 turns the rule off (the files stay
+# on disk, unread).
+POLITICS_NEWS_GUARD = os.environ.get("IMM_POLITICS_NEWS_GUARD", "1") != "0"
+POLITICS_NEWS_KEEP = frozenset(
+    s.strip() for s in os.environ.get("IMM_POLITICS_NEWS_KEEP", "").split(",") if s.strip())
+POLITICS_NEWS_MOVE_C = _env_float("IMM_POLITICS_NEWS_MOVE_C", 5.0)
+POLITICS_NEWS_MIN_CT = _env_float("IMM_POLITICS_NEWS_MIN_CT", 200.0)
+POLITICS_NEWS_WINDOW_MIN = _env_float("IMM_POLITICS_NEWS_WINDOW_MIN", 60.0)
+POLITICS_NEWS_TAKER_SHARE = _env_float("IMM_POLITICS_NEWS_TAKER_SHARE", 0.6)
+POLITICS_NEWS_HOLD_FRAC = _env_float("IMM_POLITICS_NEWS_HOLD_FRAC", 0.5)
+POLITICS_NEWS_LOOKBACK_DAYS = _env_float("IMM_POLITICS_NEWS_LOOKBACK_DAYS", 30.0)
+POLITICS_NEWS_FILL_MIN_CT = _env_float("IMM_POLITICS_NEWS_FILL_MIN_CT", 10.0)
+POLITICS_NEWS_OUT_FILE = "politics_news_out.json"       # in STATUS_DIR: the watch writes it
+POLITICS_NEWS_FILLS_FILE = "politics_news_fills.json"   # in STATUS_DIR: the bot writes it
+POLITICS_NEWS_OUT: Dict[str, dict] = {}
+_politics_news_state = {"mtimes": (None, None)}
+
+
+def politics_news_paths() -> Tuple[str, str]:
+    """(the family watch's out-list, the bot's own fill-out list), in STATUS_DIR."""
+    return (os.path.join(STATUS_DIR, POLITICS_NEWS_OUT_FILE),
+            os.path.join(STATUS_DIR, POLITICS_NEWS_FILLS_FILE))
+
+
+def _politics_news_read(path: str) -> Dict[str, dict]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except (OSError, ValueError):
+        return {}
+    ser = data.get("series") if isinstance(data, dict) else None
+    return {str(k): (v if isinstance(v, dict) else {}) for k, v in (ser or {}).items()}
+
+
+def load_politics_news_out() -> int:
+    """Re-read both out-lists when either changed; the series whose standing
+    changed, else 0. A file that is missing or unreadable lists nothing."""
+    paths = politics_news_paths()
+    mt = []
+    for path in paths:
+        try:
+            mt.append(os.path.getmtime(path))
+        except OSError:
+            mt.append(None)
+    mt = tuple(mt)
+    if mt == _politics_news_state["mtimes"]:
+        return 0
+    _politics_news_state["mtimes"] = mt
+    fresh: Dict[str, dict] = {}
+    for path in reversed(paths):          # the watch's entry wins a tie
+        fresh.update(_politics_news_read(path))
+    changed = len(set(fresh) ^ set(POLITICS_NEWS_OUT))
+    POLITICS_NEWS_OUT.clear()
+    POLITICS_NEWS_OUT.update(fresh)
+    if changed:
+        log(f"[IMM] politics news-driven out: {len(fresh)} series "
+            f"({changed} changed)")
+    return changed
+
+
+def politics_news_out(series: str) -> Optional[dict]:
+    """The evidence a politics series is out of the family for (news-driven or
+    easily adversely selected), or None: not listed, kept by
+    IMM_POLITICS_NEWS_KEEP, or the rule is off."""
+    if not POLITICS_NEWS_GUARD or series in POLITICS_NEWS_KEEP:
+        return None
+    return POLITICS_NEWS_OUT.get(series)
+
+
+def politics_news_fill_out(count: float, left, rem, pos_before: float,
+                           pos_after: float) -> bool:
+    """A maker fill that takes ALL that was left of an order of ours (`left`,
+    else `rem`; neither known = no) of POLITICS_NEWS_FILL_MIN_CT or more, and
+    ADDS to the position: |pos| grows (crossing zero counts). A close that
+    fills out is no evidence."""
+    lim = left if left is not None else rem
+    if lim is None or count < POLITICS_NEWS_FILL_MIN_CT:
+        return False
+    if count + 1e-6 < float(lim):
+        return False
+    return abs(float(pos_after)) > abs(float(pos_before)) + 1e-9
+
+
+def record_politics_news_out(path: str, series: str, entry: dict) -> bool:
+    """Add `series` to one out-list file (written whole through a temp name)
+    and to POLITICS_NEWS_OUT; False when the file already lists it."""
+    have = _politics_news_read(path)
+    if series in have:
+        POLITICS_NEWS_OUT.setdefault(series, have[series])
+        return False
+    have[series] = entry
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"series": have}, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+    POLITICS_NEWS_OUT[series] = entry
+    return True
 
 
 def politics_window_start(event_ticker: str, td: datetime,
@@ -15714,6 +15843,10 @@ _CONFIG_CODE_KNOBS = (
     "MENTION_AUTO", "MENTION_AUTO_EXCLUDE", "MENTION_AUTO_GATE",
     # the politics family by Kalshi category (2026-11-06)
     "POLITICS_AUTO", "POLITICS_AUTO_EXCLUDE", "POLITICS_WINDOW_START_GAP_DAYS",
+    # ...less the news-driven series (2026-11-28)
+    "POLITICS_NEWS_GUARD", "POLITICS_NEWS_KEEP", "POLITICS_NEWS_MOVE_C",
+    "POLITICS_NEWS_MIN_CT", "POLITICS_NEWS_WINDOW_MIN", "POLITICS_NEWS_TAKER_SHARE",
+    "POLITICS_NEWS_HOLD_FRAC", "POLITICS_NEWS_LOOKBACK_DAYS", "POLITICS_NEWS_FILL_MIN_CT",
     "SCAN_LIVE_SOURCE_KEYWORDS", "SCAN_LIVE_OVERLAP_MIN", "SCAN_LIVE_TAIL_HOURS",
     "PAD_TOUCH_MIN_CENTS", "PAD_TOUCH_MAX_CENTS",
     "PAD_STICKY", "PAD_STICKY_RELEASE_MULT",   # sticky pads (2026-10-22)
@@ -32790,6 +32923,11 @@ class IncentiveMarketMaker:
                                              "fill", count=count)
             join = self._log_fill(f, tkr, side, action, count, px_cents,
                                   now_ts, pos_before, avg_before)
+            if not f.get("is_taker") and not leg and POLITICS_NEWS_GUARD \
+                    and politics_auto_series(series_of(tkr)):
+                # a taker filled out an adding order of ours in a politics
+                # member: the series leaves the family (POLITICS: NEWS-DRIVEN OUT)
+                self._politics_news_note_fill(f, tkr, count, px_cents, pos_before, join)
             if toxic and not leg:
                 self._toxic_note_fill(f, tkr, side, action, px_cents)
                 self._bait_note_fill(f, tkr, join, count, now_ts)
@@ -32799,6 +32937,37 @@ class IncentiveMarketMaker:
             self._comp_hedge_on_fill(f, tkr, side, action, count, px_cents, now_ts,
                                      pos_before=pos_before,
                                      pos_after=self.pnl.pos.get(tkr, 0.0))
+
+    def _politics_news_note_fill(self, f: dict, tkr: str, count: float,
+                                 px_cents: float, pos_before: float, join) -> None:
+        """POLITICS: NEWS-DRIVEN OUT at the fill: an adding order of ours that a
+        taker filled out takes its series out of the Politics family (into
+        POLITICS_NEWS_FILLS_FILE) before the next cycle quotes it. Never raises."""
+        try:
+            if not join:
+                return
+            book_side, our_px, rem, left = join
+            pos_after = self.pnl.pos.get(tkr, 0.0)
+            if not politics_news_fill_out(count, left, rem, pos_before, pos_after):
+                return
+            s = series_of(tkr)
+            at = datetime.fromtimestamp(float(self._fill_ts(f) or time.time()),
+                                        timezone.utc)
+            px = our_px if our_px is not None else px_cents
+            entry = {
+                "at": at.isoformat(timespec="seconds"), "source": "fill",
+                "ticker": tkr, "book_side": book_side, "price_c": px,
+                "count": count, "pos_before": pos_before, "pos_after": pos_after,
+                "fill_id": f.get("trade_id") or f.get("fill_id"),
+                "why": (f"{tkr}: a taker filled out our adding {book_side} "
+                        f"({count:g} @ {float(px):g}c, position {pos_before:+g} -> "
+                        f"{pos_after:+g}) at {at:%Y-%m-%d %H:%M}Z")}
+            if record_politics_news_out(politics_news_paths()[1], s, entry):
+                log(f"{self.tag} politics news-driven: {s} out of the Politics family "
+                    f"-- {entry['why']}; its positions ride "
+                    f"(IMM_POLITICS_NEWS_KEEP={s} keeps it in)")
+        except Exception as e:                       # noqa: BLE001
+            log(f"{self.tag} ! politics news note failed for {tkr}: {e!r}")
 
     def _log_fill(self, f: dict, tkr: str, side: str, action: str,
                   count: float, px_cents: float, now_ts: float,

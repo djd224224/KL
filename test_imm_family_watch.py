@@ -43,9 +43,10 @@ _LIVE_STATUS_DIR = imm.STATUS_DIR
 # dict's values reset by type (an mtime to 0.0, so the next load reads the
 # temp dir's file, or none)
 _LIVE_MEMORY = (imm.ELECTION_DATES_EXTRA, imm.ELECTION_TERM_ENDS, imm.AWARDS_DATES_EXTRA,
-                imm._rows_extra_state, imm.ELECTION_EXTRA_SERIES)
+                imm._rows_extra_state, imm.ELECTION_EXTRA_SERIES, imm.POLITICS_NEWS_OUT)
 _LIVE_STATES = (imm._election_extra_state, imm._file_override_state, imm._hight_state,
-                imm._lowt_state, imm._rain_wknd_state, imm._snow_days_state)
+                imm._lowt_state, imm._rain_wknd_state, imm._snow_days_state,
+                imm._politics_news_state)
 _sandbox: dict = {"tmp": None, "attrs": [], "memory": [], "states": [], "overrides": {}}
 
 
@@ -122,6 +123,30 @@ def setUpModule():
 def tearDownModule():
     _stop_sandbox()
     _token_patch.stop()
+
+
+class TestPoliticsNewsOutIsOnPurpose(unittest.TestCase):
+    """POLITICS: NEWS-DRIVEN OUT (Jack 2026-11-28): a Politics member out as
+    news-driven is kept out on purpose -- DON'T QUOTE, never a fix."""
+
+    def test_an_out_series_is_dont_quote(self):
+        path = imm.politics_news_paths()[0]
+        self.assertTrue(path.startswith(_sandbox["tmp"]))
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"series": {"KXMEDICAREAGELAW": {
+                "at": "2026-11-28T14:13:00+00:00", "source": "tape",
+                "why": "KXMEDICAREAGELAW-26NOV: 20c -> 7c on 4,771 contracts"}}}, f)
+        self.addCleanup(os.remove, path)
+        self.addCleanup(imm.POLITICS_NEWS_OUT.clear)
+        imm._politics_news_state["mtimes"] = (None, None)
+        why, other = fw.owner_of("KXMEDICAREAGELAW")
+        self.assertIn("out of the Politics family as news-driven (KXMEDICAREAGELAW-26NOV: "
+                      "20c -> 7c", why)
+        self.assertFalse(other)
+        call, _ = fw.quote_call("new:KXMEDICAREAGELAW", {"category": "Politics",
+                                                          "est_total": 500.0}, {})
+        self.assertEqual(call, "DON'T QUOTE")
+        self.assertEqual(fw.owner_of("KXFBUSTER"), ("", False))
 
 
 class TestNoLiveStateUnderTest(unittest.TestCase):
