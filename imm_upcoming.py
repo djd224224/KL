@@ -27,8 +27,9 @@ quotable days.
          one-sided / thin today (books fill when a program starts), the
          market is not open yet, a Carbon Arc check at start, the open-scan
          tier's screens, or the book budget did not reach it
-  no     blocked, not allowlisted, a cutoff at or before the start, an
-         extreme mid, under the payout or rate floor, the no-new gate
+  no     blocked, not allowlisted, a cutoff at or before the start, out
+         by a deliberate stop rule (DELIBERATE STOPS), an extreme mid,
+         under the payout or rate floor, the no-new gate
 The gates that live in the quote loop (the fair gates, sweep holds, slots and
 the collateral budget) are not modelled: "yes" is admission, not a promise.
 
@@ -57,7 +58,7 @@ import json
 import os
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import imm_quote_gaps as gaps          # applies the launcher env first
 import incentive_mm as imm
@@ -80,6 +81,60 @@ DEAD_AT_START = {"cutoff": "cutoff at or before the start",
                  "no_event_window": "no event date (config gap)",
                  "closing": "closes too soon after the start",
                  "program_over": "program over", "no_target": "no target"}
+
+
+# DELIBERATE STOPS (2026-11-28, Jack: "fix this root issue"). "Cutoff at or
+# before the start" reads as a fault: the family watch's FIX, THEN QUOTE (a
+# missing date row, or a rule that reads the wrong date). But some cutoffs are
+# rules that take a market out ON PURPOSE, for its information risk, and a
+# program that starts inside one is meant to stay dark. 11/28 the watch
+# alerted "KXHORMUZWEEKLY ... FIX, THEN QUOTE" on $3,500 of programs from Sun
+# 11/29 03:26 AM ET to the Tuesday close of the Nov 23-29 week: the strait
+# weeklies' last-two-days stop (Jack 2026-11-08) had it out from Fri 7 PM ET,
+# as meant. The same day's list held 30 more such series: every Carbon Arc
+# November market (out 11/26 00:00 ET, the measurement month's last 5 days),
+# three KXRT films (out 7 days before the close) and the other strait
+# weeklies. A market a deliberate stop (rule_stop) has out at or before its
+# start is now "no" with why "out by rule: <the rule>", which no fix item
+# takes; a cutoff no rule here explains still reads "cutoff at or before the
+# start". A new rule of the kind belongs in rule_stop beside these three.
+RULE_STOP_WHY = "out by rule"
+
+
+def _span(mins: float) -> str:
+    if mins >= 1440 and mins % 1440 == 0:
+        return f"{mins / 1440:g}d"
+    if mins >= 60 and mins % 60 == 0:
+        return f"{mins / 60:g}h"
+    return f"{mins:g} min"
+
+
+def rule_stop(series: str, event_ticker: str, market: Optional[dict],
+              close_time: Optional[datetime]) -> Optional[Tuple[datetime, str]]:
+    """(when, rule) for the earliest DELIBERATE stop on this market, computed
+    as the bot's own cutoff tighteners compute it, or None when none applies:
+      the strait weeklies' last days (incentive_mm.strait_weekly_stop_utc; an
+        unreadable week is a fail-closed gap, not a rule),
+      Carbon Arc's last days of the measurement month (ca_stop_utc),
+      a close-anchored series stop (cutoff_from_close_min: the KXRT release
+        week, the hourly temps' last minutes)."""
+    out = []
+    member = getattr(imm, "strait_weekly_member", None)
+    if imm.STRAIT_WEEKLY_STOP_DAYS > 0 and (
+            member(series, market) if member else series in imm.STRAIT_WEEKLY_STOP_SERIES):
+        stop = imm.strait_weekly_stop_utc(event_ticker, market)
+        if stop != imm.RELEASE_GUARD_UNKNOWN:
+            out.append((stop, f"strait weekly's last {imm.STRAIT_WEEKLY_STOP_DAYS} days"))
+    if imm.carbon_arc_settled(series):
+        stop = imm.ca_stop_utc(event_ticker)
+        if stop is not None:
+            out.append((stop, f"Carbon Arc month's last {imm.CA_LATE_STOP_DAYS:g} days"))
+    ov = imm.series_override(series)
+    if ov is not None and ov.cutoff_from_close_min is not None and close_time is not None:
+        mins = imm.rt_settled_close_min(series, ov.cutoff_from_close_min, market)
+        out.append((close_time - timedelta(minutes=mins),
+                    f"its series' stop {_span(mins)} before the close"))
+    return min(out, key=lambda x: x[0]) if out else None
 
 
 def fetch_upcoming_raw(client) -> list:
@@ -310,7 +365,14 @@ def _assess(client, bot, programs: dict, active_markets: set,
         r["dead"] = sr in DEAD_AT_START or sr in STRUCTURAL
         if r["kind"] is not None:
             continue                          # known from config; estimated below
-        if sr in DEAD_AT_START:
+        rs = (rule_stop(r["series"], m.get("event_ticker") or r["event"], m,
+                        imm.parse_iso_utc(m.get("close_time", "")))
+              if sr == "cutoff" else None)
+        if rs is not None and rs[0] <= at:
+            # a deliberate stop has it out by the start (DELIBERATE STOPS)
+            r["kind"], r["why"] = "no", f"{RULE_STOP_WHY}: {rs[1]}"
+            r["rule_stop"] = rs[0]
+        elif sr in DEAD_AT_START:
             r["kind"], r["why"] = "no", DEAD_AT_START[sr]
         elif sr in BOOK_NOW:
             r["kind"], r["why"] = "maybe", f"book {sr.replace('_', '-')} today"

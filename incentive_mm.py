@@ -26519,9 +26519,73 @@ STRAIT_WEEKLY_STOP_SERIES: Tuple[str, ...] = tuple(sorted({
     s.strip() for s in os.environ.get(
         "IMM_STRAIT_WEEKLY_STOP_SERIES",
         "KXSUEZWEEKLY,KXBABELMANDEBWEEKLY,KXHORMUZWEEKLY,KXPANAMAWEEKLY,"
-        "KXHORMUZPEAK").split(",")
+        "KXHORMUZPEAK,KXHORMUZMAX,KXGOODHOPEWEEKLY,KXBOSPORUSWEEKLY,"
+        "KXTAIWANSTRAITWEEKLY,KXMALACCAWEEKLY").split(",")
     if s.strip()}))
 _STRAIT_WEEK_END_RE = re.compile(r"\bto ([A-Z][a-z]{2})[a-z]*\.? (\d{1,2}), (\d{4})")
+# ...EVERY PORTWATCH WEEK, BY NAME AND BY ITS TEXT (2026-11-28, Jack: "fix
+# this root issue", on the family watch's KXHORMUZWEEKLY item). The list
+# named five series exactly, so a PortWatch week enrolled some other way took
+# no stop: KXHORMUZMAX (WHICH day of the Nov 23-29 week Hormuz traffic
+# peaks, "(11/23 - 11/29)" ... "in the listed week"; the graduates' PortWatch
+# family left it in review, the Politics family enrolled it) was quoting
+# KXHORMUZMAX-26NOV29 on Saturday 11/28, the window this rule takes its
+# siblings out of. Kalshi lists ten PortWatch weeklies; the five missing are
+# named now (KXHORMUZMAX, and KXGOODHOPEWEEKLY, KXBOSPORUSWEEKLY,
+# KXTAIWANSTRAITWEEKLY, KXMALACCAWEEKLY, which paid nothing that day), and a
+# market whose text settles on IMF PortWatch over one seven-day window ("from
+# Nov 23, 2026 to Nov 29, 2026", or "(11/23 - 11/29)") takes the stop whatever
+# its series (strait_weekly_member), so the next strait is covered the day it
+# lists. A PortWatch market with no week -- KXHORMUZNORM's 7-day average
+# "before December 1, 2027" -- keeps its own cutoff. A producer with no market
+# object (the orphan restore) goes by the names. IMM_STRAIT_WEEKLY_STOP_SHAPE=0
+# goes back to the names alone.
+STRAIT_WEEKLY_STOP_SHAPE = os.environ.get("IMM_STRAIT_WEEKLY_STOP_SHAPE", "1") != "0"
+_PORTWATCH_RE = re.compile(r"\bPortWatch\b", re.I)
+_PORTWATCH_SPAN_RE = re.compile(
+    r"\bfrom ([A-Z][a-z]{2})[a-z]*\.? (\d{1,2}), (\d{4}) "
+    r"to ([A-Z][a-z]{2})[a-z]*\.? (\d{1,2}), (\d{4})")
+_PORTWATCH_SLASH_RE = re.compile(r"\((\d{1,2})/(\d{1,2}) ?- ?(\d{1,2})/(\d{1,2})\)")
+
+
+def portwatch_week_market(market: Optional[dict]) -> bool:
+    """The market's title or rules settle on IMF PortWatch over one
+    seven-day window: "from Nov 23, 2026 to Nov 29, 2026", or a year-less
+    "(11/23 - 11/29)" (a year end included)."""
+    if not isinstance(market, dict):
+        return False
+    text = " ".join(str(market.get(k) or "") for k in (
+        "title", "subtitle", "rules_primary", "rules_secondary"))
+    if not _PORTWATCH_RE.search(text):
+        return False
+    for m in _PORTWATCH_SPAN_RE.finditer(text):
+        a_mon, b_mon = _MONTHS.get(m.group(1).upper()), _MONTHS.get(m.group(4).upper())
+        if a_mon is None or b_mon is None:
+            continue
+        try:
+            a = date(int(m.group(3)), a_mon, int(m.group(2)))
+            b = date(int(m.group(6)), b_mon, int(m.group(5)))
+        except ValueError:
+            continue
+        if (b - a).days == 6:
+            return True
+    for m in _PORTWATCH_SLASH_RE.finditer(text):
+        try:                    # no year: a common year, the span mod 365
+            a = date(2001, int(m.group(1)), int(m.group(2)))
+            b = date(2001, int(m.group(3)), int(m.group(4)))
+        except ValueError:
+            continue
+        if (b - a).days % 365 == 6:
+            return True
+    return False
+
+
+def strait_weekly_member(series: str, market: Optional[dict] = None) -> bool:
+    """The strait-weekly stop takes this market out: its series is named in
+    STRAIT_WEEKLY_STOP_SERIES, or (STRAIT_WEEKLY_STOP_SHAPE) its text reads as
+    a PortWatch week (portwatch_week_market)."""
+    return series in STRAIT_WEEKLY_STOP_SERIES or (
+        STRAIT_WEEKLY_STOP_SHAPE and portwatch_week_market(market))
 
 
 def strait_weekly_last_day(event_ticker: str,
@@ -27205,11 +27269,12 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"{event_ticker}'s rules or ticker -- standing it down "
                         f"(fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
-    if series in STRAIT_WEEKLY_STOP_SERIES and STRAIT_WEEKLY_STOP_DAYS > 0:
+    if STRAIT_WEEKLY_STOP_DAYS > 0 and strait_weekly_member(series, market):
         # STRAIT WEEKLIES (2026-11-08, see STRAIT_WEEKLY_STOP_DAYS): out at
         # 00:00 UTC two days before the week ends (Friday 7 PM ET) through
         # the close; the week's end unreadable -> stood down (fail closed),
-        # logged once
+        # logged once. Every PortWatch week since 2026-11-28, by name or by
+        # its text (strait_weekly_member)
         stop = strait_weekly_stop_utc(event_ticker, market)
         if stop == RELEASE_GUARD_UNKNOWN:
             _config_gap(series, event_ticker,
@@ -52093,6 +52158,9 @@ class IncentiveMarketMaker:
                f"(PortWatch's day) {STRAIT_WEEKLY_STOP_DAYS} days before the week ends"
                + (" (Saturday 00:00 UTC, Friday 7 PM ET)" if STRAIT_WEEKLY_STOP_DAYS == 2 else "")
                + " and stay out through the Tuesday close"
+               + ("; so does any market whose text settles on IMF PortWatch over one "
+                  "seven-day window (2026-11-28; IMM_STRAIT_WEEKLY_STOP_SHAPE=0: the names "
+                  "alone)" if STRAIT_WEEKLY_STOP_SHAPE else "")
                if STRAIT_WEEKLY_STOP_DAYS > 0 and STRAIT_WEEKLY_STOP_SERIES else
                "off -- the ticker day's midnight-ET exit alone (IMM_STRAIT_WEEKLY_STOP_DAYS=0)"))
         log(f"zero-size sides (2026-11-08): {'off' if PVD_ZERO_OFF else 'the old 1-lot'} -- a listed "

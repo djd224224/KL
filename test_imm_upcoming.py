@@ -297,6 +297,86 @@ class WaveRelight(unittest.TestCase):
         self.assertEqual(up.wave_relists(f.name + ".missing"), {})
 
 
+class RuleStops(unittest.TestCase):
+    """2026-11-28 (Jack: "fix this root issue"): the family watch called
+    KXHORMUZWEEKLY "FIX, THEN QUOTE" when the strait weeklies' last-two-days
+    stop had it out on purpose. A cutoff a deliberate stop explains reads "out
+    by rule: ...", which no fix item takes; any other cutoff at or before the
+    start still reads "cutoff at or before the start"."""
+
+    # NOW is Fri 2026-11-13: the Nov 9-15 week's stop is Sat 11/14 00:00 UTC
+    WEEK = {"title": "Will there be more than 50 transit calls through the Strait of "
+                     "Hormuz from Nov 9, 2026 to Nov 15, 2026?",
+            "rules_primary": "If the number of transit calls through the Strait of "
+                             "Hormuz as reported by the IMF PortWatch is above 50 from "
+                             "Nov 9, 2026 to Nov 15, 2026, then the market resolves to "
+                             "Yes."}
+    SAT = datetime(2026, 11, 14, tzinfo=timezone.utc)
+
+    class CutoffBot(FakeBot):
+        def __init__(self, cutoffs, **kw):
+            super().__init__(**kw)
+            self.cutoffs = cutoffs
+
+        def _screen(self, meta, at):
+            c = self.cutoffs.get(meta.ticker)
+            return "cutoff" if c is not None and at >= c else None
+
+    def _run(self, t, start, cutoff, market=None):
+        bot = self.CutoffBot({t: cutoff}, allowed={imm.series_of(t)})
+        mk = dict({"ticker": t, "status": "active", "event_ticker": t.rsplit("-", 1)[0]},
+                  **(market or {}))
+        res = run([prog(t, start=start, end=start + timedelta(days=2))], bot,
+                  max_books=0, markets={t: mk})
+        r = res["markets"][t]
+        return r["kind"], r["why"], r.get("rule_stop")
+
+    def test_a_strait_weekly_inside_its_stop_is_out_by_rule(self):
+        got = self._run("KXHORMUZWEEKLY-26NOV15-T50", self.SAT + timedelta(hours=8, minutes=26),
+                        self.SAT, self.WEEK)
+        self.assertEqual(got, ("no", "out by rule: strait weekly's last 2 days", self.SAT))
+        # ...which the family watch takes no fix item from
+        import imm_family_watch as fw
+        self.assertNotIn(got[1], fw.UPCOMING_DARK_WHYS)
+
+    def test_a_portwatch_week_no_list_names_is_out_by_rule_too(self):
+        got = self._run("KXFOOSTRAITWEEKLY-26NOV15-T50", self.SAT + timedelta(hours=8),
+                        self.SAT, self.WEEK)
+        self.assertEqual(got[:2], ("no", "out by rule: strait weekly's last 2 days"))
+
+    def test_a_cutoff_no_rule_explains_is_still_a_fix(self):
+        # the Nov 16-22 week's stop is 11/21: a cutoff on 11/14 is something else
+        got = self._run("KXHORMUZWEEKLY-26NOV22-T50", self.SAT + timedelta(hours=8),
+                        self.SAT, dict(self.WEEK, title="... from Nov 16, 2026 to Nov 22, 2026?"))
+        self.assertEqual(got, ("no", "cutoff at or before the start", None))
+        got = self._run("KXFOO-26NOV20", self.SAT + timedelta(hours=8), self.SAT)
+        self.assertEqual(got[:2], ("no", "cutoff at or before the start"))
+
+    def test_carbon_arcs_last_days_of_the_month_are_a_rule(self):
+        t = "KXFAKECC-26DEC05-T100"                       # measures November
+        stop = datetime(2026, 11, 26, 5, tzinfo=timezone.utc)   # 00:00 ET 11/26
+        with mock.patch.object(imm, "carbon_arc_settled", lambda s: s == "KXFAKECC"):
+            got = self._run(t, stop + timedelta(hours=7), stop)
+        self.assertEqual(got, ("no", "out by rule: Carbon Arc month's last 5 days", stop))
+
+    def test_a_close_anchored_series_stop_is_a_rule(self):
+        ov = SimpleNamespace(cutoff_from_close_min=7 * 1440)
+        close = datetime(2026, 11, 20, 14, tzinfo=timezone.utc)
+        with mock.patch.object(imm, "series_override",
+                               lambda s: ov if s == "KXFAKERT" else None):
+            got = self._run("KXFAKERT-FILM-45", self.SAT, close - timedelta(days=7),
+                            {"close_time": "2026-11-20T14:00:00Z"})
+        self.assertEqual(got, ("no", "out by rule: its series' stop 7d before the close",
+                               close - timedelta(days=7)))
+
+    def test_rule_stop_leaves_a_fail_closed_gap_alone(self):
+        # an unreadable week is a config gap (stood down), not a rule
+        self.assertIsNone(up.rule_stop("KXSUEZWEEKLY", "KXSUEZWEEKLY-NOV", None, None))
+        self.assertIsNone(up.rule_stop("KXFOO", "KXFOO-26NOV20", None, None))
+        self.assertEqual(up._span(10), "10 min")
+        self.assertEqual(up._span(120), "2h")
+
+
 class EmailSection(unittest.TestCase):
     def _ctx(self, upcoming):
         return {"upcoming": upcoming}

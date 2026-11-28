@@ -48926,6 +48926,70 @@ class TestStraitWeeklyStop(unittest.TestCase):
         self.assertEqual(bot._screen(m, stop + timedelta(minutes=1)), "cutoff")
         self.assertIsNone(bot._screen(m, stop - timedelta(hours=1)))
 
+    # 2026-11-28 (Jack: "fix this root issue"): KXHORMUZMAX, a PortWatch week
+    # the list did not name, was quoting KXHORMUZMAX-26NOV29 on Saturday 11/28
+    MAX = {"title": "Will November 23 be the day with the most transit calls through "
+                    "the Strait of Hormuz (11/23 - 11/29)?",
+           "rules_primary": "If Nov 23, 2026 is the date with the highest number of "
+                            "transit calls through the Strait of Hormuz as reported by "
+                            "the IMF PortWatch in the listed week, then the market "
+                            "resolves to Yes."}
+    FOO = {"title": "Will there be more than 90 transit calls through the Strait of "
+                    "Foo from Nov 2, 2026 to Nov 8, 2026?",
+           "rules_primary": "If the number of transit calls through the Strait of Foo "
+                            "as reported by the IMF PortWatch is above 90 from Nov 2, "
+                            "2026 to Nov 8, 2026, then the market resolves to Yes."}
+
+    def test_every_portwatch_weekly_is_named(self):
+        for s in ("KXHORMUZMAX", "KXGOODHOPEWEEKLY", "KXBOSPORUSWEEKLY",
+                  "KXTAIWANSTRAITWEEKLY", "KXMALACCAWEEKLY"):
+            self.assertIn(s, imm.STRAIT_WEEKLY_STOP_SERIES)
+            self.assertTrue(imm.strait_weekly_member(s))   # no market object: by name
+        self.assertTrue(imm.STRAIT_WEEKLY_STOP_SHAPE)
+
+    def test_hormuz_max_of_nov_29_is_out_from_friday_evening(self):
+        ev = "KXHORMUZMAX-26NOV29"
+        raw = parse_event_date(ev)                                   # Sunday 00:00 ET
+        got = imm.apply_series_cutoff_adjustments(
+            "KXHORMUZMAX", ev, raw, close_time=utc(2026, 12, 1, 14), market=self.MAX)
+        self.assertEqual(got, utc(2026, 11, 28))                    # Fri 7 PM ET
+
+    def test_a_portwatch_week_is_known_by_its_text(self):
+        self.assertTrue(imm.portwatch_week_market(self.FOO))
+        self.assertTrue(imm.portwatch_week_market(self.MAX))
+        self.assertTrue(imm.portwatch_week_market(
+            {"title": "Which day ... (12/28 - 1/3)?",              # over a year end
+             "rules_primary": "as reported by the IMF PortWatch in the listed week"}))
+        self.assertTrue(imm.strait_weekly_member("KXFOOSTRAITWEEKLY", self.FOO))
+        self.assertFalse(imm.strait_weekly_member("KXFOOSTRAITWEEKLY"))
+        ev = "KXFOOSTRAITWEEKLY-26NOV08"
+        self.assertEqual(imm.apply_series_cutoff_adjustments(
+            "KXFOOSTRAITWEEKLY", ev, parse_event_date(ev), market=self.FOO),
+            utc(2026, 11, 7))
+
+    def test_no_week_or_no_portwatch_keeps_its_cutoff(self):
+        norm = {"title": "Will the 7-day moving average of transit calls through the "
+                         "Strait of Hormuz as reported by the IMF PortWatch be above "
+                         "60 before December 1, 2027?",
+                "rules_primary": "If the 7-day moving average of transit calls is "
+                                 "above 60 after Issuance and before December 1, 2027 "
+                                 "(ET), then the market resolves to Yes."}
+        month = {"rules_primary": "as reported by the IMF PortWatch from Nov 1, 2026 "
+                                  "to Nov 30, 2026"}
+        other = {"rules_primary": "as reported by the Port of Foo from Nov 2, 2026 to "
+                                  "Nov 8, 2026"}
+        for m in (norm, month, other, None, {}):
+            self.assertFalse(imm.portwatch_week_market(m), m)
+        ev = "KXFOOSTRAITWEEKLY-26NOV08"
+        self.assertEqual(imm.apply_series_cutoff_adjustments(
+            "KXFOOSTRAITWEEKLY", ev, parse_event_date(ev), market=other),
+            parse_event_date(ev))
+
+    def test_shape_switch_keeps_the_names(self):
+        with mock.patch.object(imm, "STRAIT_WEEKLY_STOP_SHAPE", False):
+            self.assertFalse(imm.strait_weekly_member("KXFOOSTRAITWEEKLY", self.FOO))
+            self.assertTrue(imm.strait_weekly_member("KXHORMUZMAX", self.MAX))
+
 
 class TestTwinCheck(unittest.TestCase):
     """Jack 2026-11-11: "when quoting 2 sided markets, e.g. Democrat or
