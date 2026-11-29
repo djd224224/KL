@@ -3759,10 +3759,12 @@ if CORR_GROUPS_MODE not in ("on", "dry", "off"):
 # 11/29 and cuts 4,433 (-$183, ~$42). At $3,000 a person, two bind on the
 # 11/29 book: RDES (-$7.3k on a sweep; $13/day of reward 11/15-28) and PBUT
 # (-$4.4k; $12/day). The party book (-$3.9k on a 20c move toward R) does not.
+# PERSON $5,000 since 2026-11-29 21:00Z (Jack: "raise to 5k"; it was $3,000):
+# RDES (-$7.3k) still binds, PBUT (-$4.4k) quotes again with ~$600 of room.
 CORR_KINDS: Dict[str, Tuple[float, float]] = {
     k: (_env_float(f"IMM_CORR_{k.upper()}_SHOCK_C", s), _env_float(f"IMM_CORR_{k.upper()}_CAP", c))
     for k, (s, c) in (("rain", (20.0, 1000.0)), ("snow", (20.0, 1000.0)),
-                      ("party", (20.0, 5000.0)), ("person", (100.0, 3000.0)))}
+                      ("party", (20.0, 5000.0)), ("person", (100.0, 5000.0)))}
 
 
 def _parse_corr_group_caps(spec: str) -> Dict[str, float]:

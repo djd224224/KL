@@ -25507,14 +25507,14 @@ class TestCorrGroups(unittest.TestCase):
         with mock.patch.object(imm, "CORR_GROUPS_MODE", "on"):
             d = imm.corr_groups_desc()
         self.assertIn("ON", d)
-        self.assertIn("person 100c $3,000", d)
+        self.assertIn("person 100c $5,000", d)
         with mock.patch.object(imm, "CORR_GROUPS_MODE", "off"):
             self.assertIn("OFF", imm.corr_groups_desc())
 
     def test_the_shipped_defaults(self):
         self.assertEqual(imm.CORR_GROUPS_MODE, "on")
         self.assertEqual(imm.CORR_KINDS, {"rain": (20.0, 1000.0), "snow": (20.0, 1000.0),
-                                          "party": (20.0, 5000.0), "person": (100.0, 3000.0)})
+                                          "party": (20.0, 5000.0), "person": (100.0, 5000.0)})
 
 
 class TestVercelOssStop(unittest.TestCase):
