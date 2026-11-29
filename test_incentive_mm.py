@@ -14780,6 +14780,43 @@ class TestRainMonthlyGate(unittest.TestCase):
                       for o in bot.state.sim_orders.values()
                       if o["ticker"] == self.T)
 
+    def test_the_event_cap_stops_the_adding_side_at_2000_filled(self):
+        # review R-261128-01 (Jack 2026-11-29: "do 2", on "Cap monthly rain at
+        # 2,000 net contracts an event (1.25x today's largest), leaving the
+        # x15 quote size alone?"): the FILLED net is capped; the resting cap,
+        # which counts the event's resting orders too, stays 1,000 x the x15
+        self.assertEqual(imm.RAIN_MONTHLY_EVENT_CAP, 2000.0)
+        self.assertIn("RAIN_MONTHLY_EVENT_CAP", imm._CONFIG_CODE_KNOBS)
+        f = imm.rain_monthly_cap_side
+        self.assertEqual(f(self.EV, -2000.0), -1)
+        self.assertEqual(f(self.EV, -1999.0), 0)
+        self.assertEqual(f(self.EV, 2000.0), 1)
+        self.assertEqual(f(self.EV, 0.0), 0)
+        # monthly rain only: weekend rain, a rain daily and Rotten Tomatoes keep theirs
+        for ev in ("KXRAINWKND-26DEC05", "KXRAINNYC-26DEC01", "KXRT-26DEC"):
+            self.assertEqual(f(ev, -5000.0), 0, ev)
+        self.assertEqual(imm.event_cap_contracts(self.EV),
+                         imm.MAX_EVENT_CONTRACTS * imm.applied_mention_mult("KXRAINCHIM"))
+        with mock.patch.object(imm, "RAIN_MONTHLY_EVENT_CAP", 0.0):
+            self.assertEqual(f(self.EV, -5000.0), 0)
+        with mock.patch.object(imm, "RAIN_MONTHLY_ENABLE", False):
+            self.assertEqual(f(self.EV, -5000.0), 0)
+        # through a cycle: short at the cap, no ask rests and the bid (the
+        # close) still does; one under it, or the cap off, the ask rests; long
+        # at the cap, the bid is the side that stops
+        pads = (imm.PAD_BID_CENTS, imm.PAD_ASK_CENTS)
+        for cap, pos, ask, bid in ((300.0, -300.0, False, True), (300.0, -299.0, True, True),
+                                   (0.0, -300.0, True, True), (300.0, 300.0, True, False)):
+            with mock.patch.object(imm, "RAIN_MONTHLY_EVENT_CAP", cap):
+                _clean_persist()
+                bot = self._bot()
+                self._write(p=0.5)
+                bot.pnl.pos[self.T], bot.pnl.avg[self.T] = pos, 50.0
+                bot.client.positions[self.T] = pos
+                bot.run_cycle()
+                sides = {s for s, px in self._quotes(bot) if px not in pads}
+                self.assertEqual(("ask" in sides, "bid" in sides), (ask, bid), (cap, pos, sides))
+
     def test_the_20c_tolerance(self):
         # Jack 2026-11-27: "widen the fair tolerance to 20c for rain monthly".
         # Atlanta's 11/27 books: 4 inches bid 68 on a 50c fair (18c over)

@@ -16084,6 +16084,7 @@ _CONFIG_CODE_KNOBS = (
     "RAIN_MONTHLY_SIZE_MULT", "RAIN_MONTHLY_PRICE_MIN",
     "RAIN_MONTHLY_PRICE_MAX",                    # x15, 1-97c (2026-11-27)
     "RAIN_MONTHLY_FLOOR_BOOST_MAX",              # up to x30 to clear $1 (2026-11-27)
+    "RAIN_MONTHLY_EVENT_CAP",                    # filled net 2,000 an event (2026-11-29)
     # period rain totals (2026-10-04) on the same file and gate
     "RAIN_PERIOD_ENABLE", "RAIN_PERIOD_TOL_CENTS", "RAIN_PERIOD_CAP",
     "RAIN_PERIOD_CUTOFF_FROM_CLOSE_MIN", "RAIN_PERIOD_SIZE_MULT",
@@ -18876,7 +18877,8 @@ def share_gate_reason(ticker: str, now_ts: float,
 #     bids: the asks quote alone while they clear the payout floor
 #     (RAIN_MONTHLY_ONE_SIDE).
 # Size and band stay the rain family's (5-90c, global ladder, the KXRAIN
-# evening halving); no per-event cap. Kill switch IMM_RAIN_MONTHLY_ENABLE=0.
+# evening halving); no per-event cap of its own until 2026-11-29
+# (RAIN_MONTHLY_EVENT_CAP). Kill switch IMM_RAIN_MONTHLY_ENABLE=0.
 RAIN_MONTHLY_ENABLE = _RAIN_MONTHLY_LIVE
 RAIN_MONTHLY_SERIES = frozenset(s.strip() for s in os.environ.get(
     "IMM_RAIN_MONTHLY_SERIES", _DEFAULT_RAIN_MONTHLY_SERIES).split(",") if s.strip())
@@ -18911,7 +18913,9 @@ _rain_monthly_state: dict = {"mtime": 0.0, "markets": {}, "events": {}}
 # for the 172 strikes inside 5-90: 13 clear the $1 floor at 40 a side, 143 at
 # 300 a side (~$281/day, ~$42k collateral). x15 scales the rungs (20 -> 300),
 # the per-market cap (150 -> 2,250) and the event cap with them
-# (applied_mention_mult); the 19-01 ET rain halving still composes on top.
+# (applied_mention_mult; the FILLED net is capped at 2,000 an event since
+# 2026-11-29, RAIN_MONTHLY_EVENT_CAP); the 19-01 ET rain halving still
+# composes on top.
 # The band: these strikes quote 3-97c, screened on a 3-97 mid (series_price_
 # min / _max widen the selection screen, the placement band and the pad
 # band); the fair gate, the wet stand-aside and the boundary check are
@@ -18967,6 +18971,40 @@ def rain_monthly_auto(series: str) -> bool:
 def rain_monthly_series(series: str) -> bool:
     return RAIN_MONTHLY_ENABLE and (series in RAIN_MONTHLY_SERIES
                                     or rain_monthly_auto(series))
+
+
+# MONTHLY RAIN EVENT CAP (review R-261128-01; Jack 2026-11-29: "do 2", on "Cap
+# monthly rain at 2,000 net contracts an event (1.25x today's largest),
+# leaving the x15 quote size alone?"). The x15 multiplies the family's event
+# cap along with its rungs (applied_mention_mult): 1,000 x 15 = 15,000 net
+# contracts a city-month. The December period (11/27-29) ended 12,400
+# contracts net short across 25 events, the largest KXRAINLAXM-26DEC at
+# -1,611, and nothing would have bound until nine times that. This caps the
+# FILLED net, the way the TRUMPSAY group's fill cap does: once an event's
+# own-book net reaches RAIN_MONTHLY_EVENT_CAP on a side, that side rests
+# nothing more anywhere in the event until the net is back under it. The
+# reducing side, the rungs, the pads and the floor boost are unchanged.
+# Not event_cap_contracts: that cap also counts the adding orders resting
+# across the event's strikes, and a city rested a median 1,650-1,950
+# contracts a side while flat (2,000-2,500 at the 90th percentile), so 2,000
+# there would have cut 7-8% of the family's resting on 11/27-28 from the
+# first cycle (cycle log replay): the quote size Jack kept. A sweep that
+# crosses the cap can still fill what rests on that side at that moment (up
+# to ~3,900 contracts of asks in one city on 11/28).
+# IMM_RAIN_MONTHLY_EVENT_CAP=0 turns it off.
+RAIN_MONTHLY_EVENT_CAP = _env_float("IMM_RAIN_MONTHLY_EVENT_CAP", 2000.0)
+# event -> the side held off when last logged (+1 the bids, -1 the asks)
+_rain_monthly_cap_on: Dict[str, int] = {}
+
+
+def rain_monthly_cap_side(event_ticker: str, net: float) -> int:
+    """+1 when a monthly rain event's filled net is RAIN_MONTHLY_EVENT_CAP or
+    more long (no bid rests anywhere in the event), -1 when it is that short
+    (no ask rests), else 0."""
+    cap = RAIN_MONTHLY_EVENT_CAP
+    if cap <= 0 or not rain_monthly_series(series_of(event_ticker)):
+        return 0
+    return 1 if net >= cap else -1 if net <= -cap else 0
 
 
 def load_rain_monthly() -> int:
@@ -45369,6 +45407,26 @@ class IncentiveMarketMaker:
                     event_room_buy[e] = 0.0
                 if n <= -fill_cap:
                     event_room_sell[e] = 0.0
+        # MONTHLY RAIN EVENT CAP (rain_monthly_cap_side, review R-261128-01):
+        # an event whose filled net reached RAIN_MONTHLY_EVENT_CAP rests
+        # nothing more on that side anywhere in the event; the resting cap
+        # above stays 1,000 x the family's x15
+        for e, n in event_net.items():
+            _rc = rain_monthly_cap_side(e, n)
+            if _rc > 0:
+                event_room_buy[e] = 0.0
+            elif _rc < 0:
+                event_room_sell[e] = 0.0
+            if _rc != _rain_monthly_cap_on.get(e, 0):
+                if _rc:
+                    _rain_monthly_cap_on[e] = _rc
+                    log(f"{self.tag} rain-monthly event cap: {e} net {n:+,.0f} is at the "
+                        f"{RAIN_MONTHLY_EVENT_CAP:,.0f} cap -- no "
+                        f"{'bid' if _rc > 0 else 'ask'} rests in the event until it is back under")
+                else:
+                    _rain_monthly_cap_on.pop(e, None)
+                    log(f"{self.tag} rain-monthly event cap: {e} net {n:+,.0f}, back under "
+                        f"{RAIN_MONTHLY_EVENT_CAP:,.0f} -- both sides rest again")
         # A series' own side cut (SIDE_MULT_SERIES under 1) cuts that side's
         # event room by the same factor, as the quote loop cuts its position
         # room (side_cut_room): on a wide event the per-market share binds
@@ -51621,7 +51679,9 @@ class IncentiveMarketMaker:
                 f"it rains at the station + {RAIN_MONTHLY_DRY_MIN:g}m, cutoff "
                 f"close-{RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN}m, ttl "
                 f"{RAIN_MONTHLY_TTL_MIN}m, refresh {RAIN_MONTHLY_REFRESH_SECS}s, "
-                f"file {RAIN_MONTHLY_FILE}")
+                + (f"filled net capped at {RAIN_MONTHLY_EVENT_CAP:,.0f} an event, "
+                   if RAIN_MONTHLY_EVENT_CAP > 0 else "no filled-net event cap, ")
+                + f"file {RAIN_MONTHLY_FILE}")
         else:
             log("rain-monthly gate: OFF -- monthly rain not enrolled")
         if GB_FAIR_ENABLE:
