@@ -16,6 +16,12 @@
   --s-net: #2a78d6;
   --s-trade: #eb6834;
   --s-rew: #1baf7a;
+  --cf-buy: #eb6834;
+  --cf-sell: #2a78d6;
+  --cf-settle: #eda100;
+  --cf-cred: #4a3aa7;
+  --cf-transfer: #008300;
+  --cf-coll: #e87ba4;
   --up: #006300;
   --down: #c0302f;
   --warn-ink: #8a5a00;
@@ -40,6 +46,12 @@
     --s-net: #3987e5;
     --s-trade: #d95926;
     --s-rew: #199e70;
+    --cf-buy: #d95926;
+    --cf-sell: #3987e5;
+    --cf-settle: #c98500;
+    --cf-cred: #9085e9;
+    --cf-transfer: #008300;
+    --cf-coll: #d55181;
     --up: #2fbf4a;
     --down: #f07575;
     --warn-ink: #f2c25a;
@@ -63,6 +75,12 @@
   --s-net: #3987e5;
   --s-trade: #d95926;
   --s-rew: #199e70;
+  --cf-buy: #d95926;
+  --cf-sell: #3987e5;
+  --cf-settle: #c98500;
+  --cf-cred: #9085e9;
+  --cf-transfer: #008300;
+  --cf-coll: #d55181;
   --up: #2fbf4a;
   --down: #f07575;
   --warn-ink: #f2c25a;
@@ -169,6 +187,20 @@ tr.det .evt tr.evmore td { color: var(--ink-2); border-bottom: 0; }
 .tag { font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 6px; }
 .tag.crit { background: var(--chip-crit); color: var(--down); }
 .tag.warn { background: var(--chip-warn); color: var(--warn-ink); }
+/* cash (Jack 2026-11-28: "Make sure IMM pocket has cash section too"), as the dashboard's Cash section */
+.cashcard h3 { font-size: 14px; font-weight: 600; margin: 18px 0 0; }
+.cashcard .legend { margin-top: 8px; }
+.csum { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; margin-top: 6px; font-size: 13px; color: var(--ink-2); }
+.csum .cbig { font-size: 22px; font-weight: 600; color: var(--ink); letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+.csum .cdelta { font-size: 14px; font-variant-numeric: tabular-nums; }
+.cparts { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 2px 14px; font-variant-numeric: tabular-nums; }
+#cashChart { margin-top: 8px; }
+#cashChart svg { display: block; width: 100%; cursor: pointer; }
+#cashChart text { fill: var(--muted); font: 11px var(--sans); }
+#cashChart text.pl { fill: var(--ink-2); }
+.ctip { font-size: 12px; color: var(--ink-2); min-height: 1.45em; margin: 4px 0 0; font-variant-numeric: tabular-nums; }
+.gtag { font-size: 11px; color: var(--muted); white-space: nowrap; }
+tr.more td { color: var(--ink-2); }
 footer { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 6px; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
@@ -189,6 +221,22 @@ footer { font-size: 12px; color: var(--muted); display: flex; flex-direction: co
   </section>
 
   <section class="tiles" id="tiles"></section>
+
+  <section class="card cashcard" id="cash" aria-labelledby="cashTitle" hidden>
+    <div class="fhead"><h2 id="cashTitle">Cash</h2></div>
+    <div class="csum" id="cashSum"></div>
+    <div class="legend" id="cashLegend"></div>
+    <div id="cashChart"></div>
+    <p class="ctip" id="cashTip" aria-live="polite"></p>
+    <p class="note" id="cashNote"></p>
+    <h3>Cash by source</h3>
+    <p class="note">What each family, bot and account move paid out and took in over the window, biggest first. Net = bought + sold + settled for a trading source.</p>
+    <div class="tw"><table id="cashSrc"></table></div>
+    <h3>Where the cash is tied up</h3>
+    <p class="note" id="tiedNote"></p>
+    <div class="csum" id="tiedSum"></div>
+    <div class="tw"><table class="evt" id="tiedTbl"></table></div>
+  </section>
 
   <section class="card" aria-labelledby="famTitle">
     <div class="fhead">
@@ -501,15 +549,205 @@ function renderFams() {
   $("fams").innerHTML = h;
 }
 
+/* ======================= cash ======================= */
+// The dashboard's Cash section (Jack 2026-11-28: "Make sure IMM pocket has
+// cash section too"). M.cash (imm_pocket.cash, summed as the dashboard sums
+// D.cash): per window the main account's cash from the window's start to its
+// end and what moved it, by kind and by source, in hour bins (6 h over 7
+// days); then, whatever the window, where the cash is tied up now.
+const CF = [["buy", "Bought", "--cf-buy", "t"], ["sell", "Sold", "--cf-sell", "t"], ["settle", "Settled", "--cf-settle", "t"],
+  ["reward", "Reward credits", "--cf-cred", "a"], ["transfer", "Deposits & transfers", "--cf-transfer", "a"], ["collateral", "Collateral (Kalshi)", "--cf-coll", "a"]];
+const CF_GRP = { imm: "IMM", bot: "other bot", acct: "account" };
+let CASH_BIN = null;          // the bin tapped on the chart, cleared on a window change
+let CASH_GEO = null;          // the chart's geometry, for a tap
+function cashWin() { return M.cash && M.cash.wins ? M.cash.wins[W] : null; }
+function xTicks(x0, x1) {
+  const span = x1 - x0, out = [];
+  const HH = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", hourCycle: "h23" });
+  const stepH = span <= 13 * 3600 ? 2 : span <= 26 * 3600 ? 4 : 6;
+  for (let t = Math.ceil(x0 / 3600) * 3600; t <= x1; t += 3600) {
+    const h = +HH.format(new Date(t * 1000));
+    if (span <= 36 * 3600 ? h % stepH === 0 : h === 0) out.push([t, span <= 36 * 3600 ? ET_H.format(new Date(t * 1000)) : ET_D.format(new Date(t * 1000))]);
+  }
+  return out;
+}
+function kUSD(v) {
+  const a = Math.abs(v);
+  return (v < 0 ? MINUS : "") + "$" + (a >= 1000 ? (Math.round(a / 100) / 10).toLocaleString("en-US") + "k" : Math.round(a).toLocaleString("en-US"));
+}
+function renderCash() {
+  const el = $("cash"), C = M.cash;
+  if (!C || !C.wins) { el.hidden = true; return; }
+  el.hidden = false;
+  const w = cashWin(), wd = M.windows[W];
+  $("cashTitle").textContent = "Cash · " + (wd ? wd.desc : WL[W]);
+  $("cashLegend").innerHTML = CF.map((c) => '<span><i class="key" style="background:var(' + c[2] + ')"></i>' + esc(c[1]) + "</span>").join("") +
+    '<span><i class="keyline" style="background:var(--ink)"></i>Cash</span>';
+  if (!w || w.c1 == null) {
+    $("cashSum").innerHTML = '<span class="part">No cash reading covers this window yet.</span>';
+    $("cashChart").innerHTML = ""; $("cashTip").textContent = ""; $("cashNote").textContent = "";
+  } else {
+    const parts = CF.map((c, j) => [c[1], num(w.tot[j])]).filter((p) => Math.abs(p[1]) >= 0.5);
+    $("cashSum").innerHTML = (w.c0 != null ? "<span>" + fmtUSD(w.c0) + " →</span>" : "") +
+      '<span class="cbig">' + fmtUSD(w.c1) + "</span>" +
+      (w.c0 != null ? '<span class="cdelta">' + money(w.c1 - w.c0) + "</span>" : "") +
+      "<span>" + (w.live ? "now" : "at the window's end") + "</span>" +
+      '<div class="cparts">' + parts.map((p) => "<span>" + esc(p[0]) + " " + money(p[1]) + "</span>").join("") + "</div>";
+    renderCashChart();
+    const sh = C.shards && w.live ? Object.keys(C.shards).sort().map((k) => k + " " + fmtUSD(C.shards[k])).join(" · ") : "";
+    $("cashNote").textContent = "The main account's cash, every shard together (subaccounts not counted): Kalshi's reading at each 7am snapshot (dots)" +
+      (C.live_from ? " and every dashboard build since " + ET_DT.format(new Date(C.live_from * 1000)) : "") +
+      ", and every fill and settlement between readings, replayed. Reward credits and collateral land on the reading that shows them." +
+      (w.gaps ? " A gap in the line is a day not replayed yet." : "") + (sh ? " Cash by shard now: " + sh + "." : "");
+  }
+  renderCashSrc(w);
+  renderTied();
+}
+function renderCashChart() {
+  const w = cashWin(), host = $("cashChart");
+  CASH_GEO = null;
+  if (!w || w.c1 == null || !w.line || !w.line.some((p) => p[1] != null)) { host.innerHTML = ""; return; }
+  // the captions sit above each panel (T and G), clear of the line, the bars and the y labels
+  const W0 = Math.max(260, host.clientWidth || 320), H1 = 136, G = 34, H2 = 96, XB = 20, L = 50, R = 8, T = 22;
+  const H = H1 + G + H2 + XB, s = w.s, e = w.e;
+  const X = (t) => L + (t - s) / Math.max(e - s, 1) * (W0 - L - R);
+  // the cash line's scale
+  let lo = Infinity, hi = -Infinity;
+  for (const p of w.line) if (p[1] != null) { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
+  const pad = Math.max((hi - lo) * 0.08, 50), st = niceStep(hi - lo + 2 * pad, 3);
+  const l1 = Math.floor((lo - pad) / st) * st, h1 = Math.ceil((hi + pad) / st) * st;
+  const Y1 = (v) => T + (h1 - v) / Math.max(h1 - l1, 1) * (H1 - T);
+  // the bars' scale: each bin's trading bar (t) and account bar (a), stacked out from zero
+  let bup = 0, bdn = 0;
+  for (const b of w.bins) for (const bar of ["t", "a"]) {
+    let up = 0, dn = 0;
+    CF.forEach((c, j) => { if (c[3] !== bar) return; const v = num(b[3 + j]); if (v > 0) up += v; else dn += v; });
+    bup = Math.max(bup, up); bdn = Math.min(bdn, dn);
+  }
+  if (bup === 0 && bdn === 0) bup = 1;
+  const st2 = niceStep(bup - bdn, 3), l2 = Math.floor(bdn / st2) * st2, h2 = Math.ceil(bup / st2) * st2;
+  const top2 = H1 + G, Y2 = (v) => top2 + (h2 - v) / Math.max(h2 - l2, 1) * H2;
+  const grid = css("--grid"), surf = css("--surface"), ink = css("--ink");
+  let g = "";
+  if (CASH_BIN != null && w.bins[CASH_BIN]) {
+    const b = w.bins[CASH_BIN], xa = X(b[0]), xb = X(b[1]);
+    g += '<rect x="' + xa.toFixed(1) + '" y="' + T + '" width="' + Math.max(1, xb - xa).toFixed(1) + '" height="' + (top2 + H2 - T) + '" fill="' + css("--surface-2") + '"/>';
+  }
+  for (let v = l1; v <= h1 + st / 2; v += st) {
+    const y = Y1(v).toFixed(1);
+    g += '<line x1="' + L + '" x2="' + (W0 - R) + '" y1="' + y + '" y2="' + y + '" stroke="' + grid + '"/><text x="' + (L - 6) + '" y="' + (+y + 4) + '" text-anchor="end">' + kUSD(v) + "</text>";
+  }
+  for (let v = l2; v <= h2 + st2 / 2; v += st2) {
+    const z = Math.abs(v) < st2 / 2, y = Y2(v).toFixed(1);
+    g += '<line x1="' + L + '" x2="' + (W0 - R) + '" y1="' + y + '" y2="' + y + '" stroke="' + css(z ? "--muted" : "--grid") + '"' + (z ? ' stroke-dasharray="3 3"' : "") +
+      '/><text x="' + (L - 6) + '" y="' + (+y + 4) + '" text-anchor="end">' + (v > 0 ? "+" : "") + kUSD(v) + "</text>";
+  }
+  g += '<text class="pl" x="' + L + '" y="' + (T - 9) + '">Cash</text>' +
+    '<text class="pl" x="' + L + '" y="' + (top2 - 10) + '">In (+) and out (' + MINUS + ") per " + (w.bin === 3600 ? "hour" : "6 hours") + ": trading, then account</text>";
+  let lastX = -1e9;
+  for (const [t, lab] of xTicks(s, e)) {
+    const x = X(t);
+    if (x - lastX < 46 || x > W0 - R - 14) continue;
+    lastX = x;
+    g += '<text x="' + x.toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle">' + esc(lab) + "</text>";
+  }
+  const band = (W0 - L - R) * w.bin / Math.max(e - s, 1), bw = Math.max(1.5, Math.min(9, band * 0.36));
+  for (const b of w.bins) {
+    const cx = X((b[0] + Math.min(b[0] + w.bin, e)) / 2);
+    for (const [bar, x] of [["t", cx - bw - 0.5], ["a", cx + 0.5]]) for (const side of [1, -1]) {
+      let acc = 0;
+      CF.forEach((c, j) => {
+        if (c[3] !== bar) return;
+        const v = num(b[3 + j]);
+        if (v * side <= 0.005) return;
+        const ya = Y2(acc), yb = Y2(acc + v), y0 = Math.min(ya, yb), hg = Math.max(1, Math.abs(yb - ya));
+        g += '<rect x="' + x.toFixed(1) + '" y="' + y0.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + hg.toFixed(1) + '" fill="' + css(c[2]) + '"' + (acc ? ' stroke="' + surf + '" stroke-width="1"' : "") + "/>";
+        acc += v;
+      });
+    }
+  }
+  let d = "", pen = false;
+  for (const p of w.line) { if (p[1] == null) { pen = false; continue; } d += (pen ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y1(p[1]).toFixed(1); pen = true; }
+  g += '<path d="' + d + '" fill="none" stroke="' + ink + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+  const dot = (t, v) => '<circle cx="' + X(t).toFixed(1) + '" cy="' + Y1(v).toFixed(1) + '" r="3.5" fill="' + ink + '" stroke="' + surf + '" stroke-width="2"/>';
+  for (const r of w.reads || []) if (r[1] != null) g += dot(r[0], r[1]);
+  const lp = w.line.slice().reverse().find((p) => p[1] != null);
+  if (lp) g += dot(lp[0], lp[1]);
+  host.innerHTML = '<svg viewBox="0 0 ' + W0 + " " + H + '" height="' + H + '" role="img" aria-label="Cash balance through the window, and the cash in and out per ' +
+    (w.bin === 3600 ? "hour" : "6 hours") + ' by kind">' + g + "</svg>";
+  CASH_GEO = { W0, L, R };
+  let tip = "Tap the chart for one " + (w.bin === 3600 ? "hour" : "6-hour block") + "'s cash moves.";
+  if (CASH_BIN != null && w.bins[CASH_BIN]) {
+    const b = w.bins[CASH_BIN];
+    const parts = CF.map((c, j) => [c[1], num(b[3 + j])]).filter((p) => Math.abs(p[1]) >= 0.5);
+    const net = parts.reduce((a, p) => a + p[1], 0);
+    tip = (w.bin === 3600 ? ET_T.format(new Date(b[0] * 1000)) : ET_DT.format(new Date(b[0] * 1000))) + " – " + ET_T.format(new Date(b[1] * 1000)) +
+      (b[2] != null ? " · cash " + fmtUSD(b[2]) + " at the end" : "") + " · " +
+      (parts.length ? parts.map((p) => p[0] + " " + fmtUSD(p[1], true)).join(", ") + " · net " + fmtUSD(net, true) : "no cash moved");
+  }
+  $("cashTip").textContent = tip;
+}
+function cashTap(ev, svg) {
+  const w = cashWin(), g = CASH_GEO;
+  if (!w || !g || !w.bins.length) return;
+  const rc = svg.getBoundingClientRect();
+  const xv = (ev.clientX - rc.left) / Math.max(rc.width, 1) * g.W0;
+  const t = w.s + (xv - g.L) / Math.max(g.W0 - g.L - g.R, 1) * (w.e - w.s);
+  const i = Math.max(0, Math.min(w.bins.length - 1, Math.floor((t - w.s) / w.bin)));
+  CASH_BIN = CASH_BIN === i ? null : i;
+  renderCashChart();
+}
+function renderCashSrc(w) {
+  const host = $("cashSrc");
+  if (!w) { host.innerHTML = ""; return; }
+  const amt = (grp, v) => grp === "acct" || Math.abs(num(v)) < 0.5 ? '<span class="muted">—</span>' : money(v);
+  let h = '<thead><tr><th scope="col">Source</th><th scope="col">Net</th><th scope="col">Bought</th><th scope="col">Sold</th><th scope="col">Settled</th></tr></thead><tbody>';
+  for (const r of w.src || []) {
+    h += "<tr><td>" + esc(r[0]) + ' <span class="gtag">' + esc(CF_GRP[r[1]] || r[1]) + '</span></td><td class="net">' + money(r[2]) + "</td><td>" +
+      amt(r[1], r[3]) + "</td><td>" + amt(r[1], r[4]) + "</td><td>" + amt(r[1], r[5]) + "</td></tr>";
+  }
+  const x = w.src_rest;
+  if (x) h += '<tr class="more"><td>' + fmtN(x[0]) + " other source" + (x[0] === 1 ? "" : "s") + '</td><td class="net">' + money(x[1]) + "</td><td>" +
+    amt("", x[2]) + "</td><td>" + amt("", x[3]) + "</td><td>" + amt("", x[4]) + "</td></tr>";
+  const t = w.tot || [];
+  h += '<tr class="tot"><td>All</td><td class="net">' + money(t.reduce((a, v) => a + num(v), 0)) + "</td><td>" + money(num(t[0])) + "</td><td>" +
+    money(num(t[1])) + "</td><td>" + money(num(t[2])) + "</td></tr></tbody>";
+  host.innerHTML = h;
+}
+function renderTied() {
+  const T = M.cash && M.cash.tied, host = $("tiedTbl");
+  if (!T) {
+    $("tiedNote").textContent = "";
+    $("tiedSum").innerHTML = "<span>No account read in this build.</span>";
+    host.innerHTML = "";
+    return;
+  }
+  const gap = num(T.freed) - num(T.tied), back = num(T.cost) - num(T.tied), TT = M.titles || {};
+  $("tiedNote").textContent = "Open positions across the whole account at " + ET_DT.format(new Date(T.at * 1000)) + " ET, whatever the window. Freed now: every market sold at today's touch (top of book only).";
+  $("tiedSum").innerHTML = '<span>Tied up</span><span class="cbig">' + fmtUSD(T.tied) + "</span><span>in " + fmtN(T.n_ev) + " events · " + fmtN(T.n_mk) + " markets</span>" +
+    '<div class="cparts"><span>Freed now ' + fmtUSD(T.freed) + " (" + money(gap) + " vs tied)</span>" +
+    (back >= 1 ? "<span>Kalshi has handed back " + fmtUSD(back) + " of the " + fmtUSD(T.cost) + " paid</span>" : "") + "</div>";
+  let h = '<thead><tr><th scope="col">Event</th><th scope="col">Cash tied</th><th scope="col">Freed now</th><th scope="col">vs tied</th></tr></thead><tbody>';
+  for (const r of T.ev || []) {
+    const title = r.title || TT[r.ev];
+    h += '<tr><td><div class="en">' + esc(title || r.ev) + '</div><div class="et">' + (title ? esc(r.ev) + " · " : "") + esc(r.src) + " · " +
+      fmtN(r.n) + (r.n === 1 ? " mkt" : " mkts") + '</div></td><td class="net">' + fmtUSD(r.tied) + "</td><td>" + fmtUSD(r.freed) + "</td><td>" +
+      money(num(r.freed) - num(r.tied)) + "</td></tr>";
+  }
+  host.innerHTML = h + "</tbody>";
+}
+
 function renderAll() {
-  renderHead(); renderAcct(); renderHero(); renderCurve(); renderTiles(); renderFams();
+  renderHead(); renderAcct(); renderHero(); renderCurve(); renderTiles(); renderCash(); renderFams();
   $("foot").textContent = "From the IMM dashboard build of " + ET_DT.format(new Date(M.generated * 1000)) + " ET (" +
     (SRC === "live" ? "live data, refreshed on request" : "the copy built into this page") + "). Windows are ET days.";
 }
 
 document.addEventListener("click", (e) => {
   const b = e.target.closest("#seg button");
-  if (b) { W = b.dataset.w; store("pocket.win", W); try { history.replaceState(null, "", "#" + W); } catch (x) { /* sandboxed */ } renderAll(); return; }
+  if (b) { W = b.dataset.w; CASH_BIN = null; store("pocket.win", W); try { history.replaceState(null, "", "#" + W); } catch (x) { /* sandboxed */ } renderAll(); return; }
+  const cs = e.target.closest("#cashChart svg");
+  if (cs) { cashTap(e, cs); return; }
   const s = e.target.closest("#sortseg button");
   if (s) { SORT = s.dataset.s; store("pocket.sort", SORT); renderFams(); return; }
   const r = e.target.closest("tr.frow");
@@ -527,7 +765,7 @@ document.addEventListener("keydown", (e) => {
   }
 });
 let rz = 0;
-window.addEventListener("resize", () => { cancelAnimationFrame(rz); rz = requestAnimationFrame(renderCurve); });
+window.addEventListener("resize", () => { cancelAnimationFrame(rz); rz = requestAnimationFrame(() => { renderCurve(); if (M && M.cash) renderCashChart(); }); });
 if (window.matchMedia) {
   const mq = window.matchMedia("(prefers-color-scheme: dark)");
   if (mq.addEventListener) mq.addEventListener("change", renderAll);

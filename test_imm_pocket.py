@@ -68,5 +68,98 @@ class TestAccount(unittest.TestCase):
         self.assertIsNone(ip.account_line(None))
 
 
+
+class TestCash(unittest.TestCase):
+    """Jack 2026-11-28: "Make sure IMM pocket has cash section too" -- the
+    dashboard's Cash section, summed per window as its cashModel sums D.cash."""
+
+    S = 1795000200                     # the window's start, a multiple of the 600 s bucket (as ET midnight is)
+
+    def model(self):
+        s, k = self.S, ["buy", "sell", "settle", "reward", "transfer", "collateral"]
+        b = 600
+        cells = [
+            [s // b + 0, 0, 0, -100.0],          # Elections bought, first hour
+            [s // b + 1, 1, 0, -40.0],           # Weather bought, first hour
+            [s // b + 6, 0, 1, 30.0],            # Elections sold, second hour
+            [s // b + 7, 2, 4, 500.0],           # a deposit, second hour
+            [s // b + 13, 1, 2, 25.0],           # Weather settled, third hour
+            [s // b - 1, 0, 0, -999.0],          # before the window: left out
+        ]
+        path = [[s - 300, 1000.0], [s + 900, 860.0], [s + 4000, 1390.0], [s + 7300, None],
+                [s + 8000, 1415.0], [s + 9000, 1415.0]]
+        tied_ev = [["KXA-1", "Event A", "Elections", "imm", 0, 3, 10.0, 200.0, 180.0, 190.0, 250.0],
+                   ["KXB-1", "", "Weather bots", "bot", 0, 1, 5.0, 900.0, 950.0, 940.0, 900.0]]
+        return {"generated": s + 9000,
+                "windows": {"today": {"start": s, "end": s + 9000},
+                            "7d": {"start": s - 6 * 86400, "end": s + 9000}},
+                "cash": {"b": b, "k": k, "src": ["Elections", "Weather & quakes", "Deposits & transfers"],
+                         "grp": ["imm", "imm", "acct"], "cells": cells, "path": path,
+                         "reads": [[s + 900, 860.0, "7am"], [s + 8000, 1415.0, "live"]],
+                         "shards": {"0": 1400.0, "2": 15.0}, "shards_at": s + 9000, "live_from": s - 86400,
+                         "until": s + 9500,
+                         "tied": {"at": s + 9000, "tied": 1100.0, "freed": 1130.0, "cost": 1150.0,
+                                  "n_ev": 2, "n_mk": 4, "ev": tied_ev, "mk": []}}}
+
+    def test_a_window_is_summed_as_the_dashboard_sums_it(self):
+        c = ip.cash(self.model())
+        w = c["wins"]["today"]
+        self.assertTrue(w["live"])
+        self.assertEqual((w["s"], w["e"], w["bin"]), (self.S, self.S + 9500, 3600))  # a live window runs to the newest read
+        self.assertEqual(len(w["bins"]), 3)
+        self.assertEqual(w["tot"], [-140.0, 30.0, 25.0, 0.0, 500.0, 0.0])          # in CASH_KINDS order
+        self.assertEqual((w["c0"], w["c1"], w["gaps"]), (1000.0, 1415.0, 1))
+        # each bin: its start, end, the cash at its end, then the kinds
+        self.assertEqual(w["bins"][0], [self.S, self.S + 3600, 860.0, -140.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        self.assertEqual(w["bins"][1][2:], [1390.0, 0.0, 30.0, 0.0, 0.0, 500.0, 0.0])
+        self.assertEqual(w["bins"][2][2:], [1415.0, 0.0, 0.0, 25.0, 0.0, 0.0, 0.0])
+        # the line opens at the window's start and keeps the gap marker
+        self.assertEqual(w["line"][0], [self.S, 1000.0])
+        self.assertIn([self.S + 7300, None], w["line"])
+        self.assertEqual(w["reads"], [[self.S + 900, 860.0]])                    # 7am readings only
+        # sources, biggest |net| first
+        self.assertEqual([r[0] for r in w["src"]], ["Deposits & transfers", "Elections", "Weather & quakes"])
+        self.assertEqual(w["src"][1], ["Elections", "imm", -70.0, -100.0, 30.0, 0.0, 0.0, 0.0, 0.0])
+        self.assertIsNone(w["src_rest"])
+        # 7 days: 6-hour bins
+        self.assertEqual(c["wins"]["7d"]["bin"], 6 * 3600)
+
+    def test_the_cash_tied_up_and_the_reply_line(self):
+        c = ip.cash(self.model())
+        t = c["tied"]
+        self.assertEqual([e["ev"] for e in t["ev"]], ["KXB-1", "KXA-1"])          # biggest tied first
+        self.assertEqual((t["tied"], t["freed"], t["n_ev"]), (1100.0, 1130.0, 2))
+        self.assertEqual(t["ev"][1], {"ev": "KXA-1", "title": "Event A", "src": "Elections", "grp": "imm", "n": 3,
+                                      "tied": 200.0, "freed": 180.0, "val": 190.0, "paid": 250.0})
+        self.assertEqual(ip.cash_line(c), "cash $1,415 now, +$415 over the window (from $1,000): bought -$140, "
+                                          "sold +$30, settled +$25, deposits & transfers +$500; most: "
+                                          "Deposits & transfers +$500, Elections -$70; tied up $1,100 in 2 events "
+                                          "(freed at the touch now $1,130)")
+
+    def test_more_sources_than_listed_are_summed_and_no_data_is_none(self):
+        D = self.model()
+        C = D["cash"]
+        C["src"] += [f"Bot {i}" for i in range(14)]
+        C["grp"] += ["bot"] * 14
+        C["cells"] += [[self.S // 600 + 2, 3 + i, 0, -(i + 1.0)] for i in range(14)]
+        w = ip.cash(D)["wins"]["today"]
+        self.assertEqual(len(w["src"]), ip.CASH_SRC_TOP)
+        n_rest = 3 + 14 - ip.CASH_SRC_TOP
+        self.assertEqual(w["src_rest"][0], n_rest)
+        listed = sum(r[2] for r in w["src"])
+        self.assertAlmostEqual(listed + w["src_rest"][1], sum(w["tot"]), places=6)  # the rest row ties the total
+        self.assertIsNone(ip.cash({"generated": 1, "windows": {}}))
+        self.assertIsNone(ip.cash({"generated": 1, "windows": {}, "cash": {"path": []}}))
+        self.assertIsNone(ip.cash_line(None))
+
+    def test_the_line_is_thinned_but_keeps_its_gaps_and_end(self):
+        pts = [[i, float(i)] for i in range(1000)]
+        pts[500][1] = None
+        out = ip._thin_line(pts, 50)
+        self.assertIn([500, None], out)
+        self.assertEqual(out[-1], [999, 999.0])
+        self.assertLessEqual(len(out), 52)
+
+
 if __name__ == "__main__":
     unittest.main()

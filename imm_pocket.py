@@ -5,8 +5,9 @@ enough to publish to claude.ai and read on a phone.
 Reads the model the 10-minute build embeds in imm_dashboard.html (const D)
 and adds it up exactly as the page does (aggregate / addM / derive /
 baseline in imm_dashboard_template.html): per window, the hero, the tiles,
-the cumulative curve and one row per family; and, as the dashboard's header
-box, the whole account (account()). Writes imm_pocket.json and
+the cumulative curve and one row per family; as the dashboard's header box,
+the whole account (account()); and the dashboard's Cash section, per window
+(cash()). Writes imm_pocket.json and
 imm_pocket.html (imm_pocket_template.html with the data embedded) beside the
 dashboard.
 
@@ -22,6 +23,7 @@ one embedded at publish. imm_pocket_publish.py republishes the page itself
 """
 import argparse
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -55,6 +57,14 @@ DASH_TITLES = os.path.join(DASH_DIR, "cache", "event_titles.json")
 TITLE_CACHE = os.path.join(DASH_DIR, "cache", "pocket_event_titles.json")
 TITLE_FETCH_BUDGET = 60
 KALSHI_PUBLIC = "https://api.elections.kalshi.com/trade-api/v2"
+# The Cash section (Jack 2026-11-28: "Make sure IMM pocket has cash section
+# too"), summed here as the dashboard's page sums D.cash (imm_cash.build) in
+# cashModel / renderCash / renderCashTable / renderTied, so the page carries a
+# few KB per window instead of the dashboard's ~430 KB of 10-minute cells.
+CASH_KINDS = ["buy", "sell", "settle", "reward", "transfer", "collateral"]   # the page's CF order
+CASH_LINE_MAX = 160          # cash-line points per window (gap markers always kept)
+CASH_SRC_TOP = 12            # sources listed per window, the rest summed in one row
+CASH_TIED_TOP = 10           # events under "where the cash is tied up", biggest first
 
 
 def num(v):
@@ -276,6 +286,145 @@ def account_line(ac):
     return out
 
 
+def _thin_line(points, n=CASH_LINE_MAX):
+    """thin() for the cash line: keeps every gap marker (cash None, a day not
+    replayed yet) and the last point, so the line still breaks and ends where
+    the dashboard's does."""
+    if len(points) <= n:
+        return points
+    step = (len(points) - 1) / (n - 1)
+    keep = {round(i * step) for i in range(n)} | {i for i, p in enumerate(points) if p[1] is None}
+    keep.add(len(points) - 1)
+    return [points[i] for i in sorted(keep)]
+
+
+def _r(v):
+    return None if v is None else round(num(v), 2)
+
+
+def cash(D):
+    """The dashboard's Cash section per window (its cashModel): the main
+    account's cash at the window's start (c0) and end (c1), what moved it by
+    kind (tot, in CASH_KINDS order) and by source (src, biggest |net| first,
+    the rest in src_rest), hour bins (6 h over a window past 26 h) with the
+    cash at each bin's end and its in/out by kind, the cash line (thinned) and
+    the 7am readings; then, whatever the window, where the cash is tied up
+    now (D.cash.tied) and the cash by shard. A live window runs to the newest
+    account read, as on the dashboard. None when the build has no cash data."""
+    C = D.get("cash")
+    if not C or not C.get("path"):
+        return None
+    gen = D["generated"]
+    kidx = {k: i for i, k in enumerate(C.get("k") or [])}
+    order = [kidx.get(k) for k in CASH_KINDS]
+    nk = len(kidx)
+    b = num(C.get("b")) or 600
+    src, grp = C.get("src") or [], C.get("grp") or []
+
+    def ordered(v):
+        return [round(v[i], 2) if i is not None else 0.0 for i in order]
+
+    out = {"kinds": CASH_KINDS, "wins": {}, "live_from": C.get("live_from"), "until": C.get("until"),
+           "shards": {k: _r(v) for k, v in (C.get("shards") or {}).items()},
+           "shards_at": C.get("shards_at"), "tied": None}
+    for wkey in WINS:
+        w = D["windows"].get(wkey)
+        if not w:
+            continue
+        live = w["end"] >= gen - 1
+        s = w["start"]
+        e = max(w["end"], num(C.get("until"))) if live else w["end"]
+        span = max(e - s, 600)
+        binw = 3600 if span <= 26 * 3600 else 6 * 3600
+        nb = max(1, math.ceil(span / binw))
+        bins = [{"t0": s + i * binw, "t1": min(s + (i + 1) * binw, e), "k": [0.0] * nk, "cash": None}
+                for i in range(nb)]
+        rows, tot = {}, [0.0] * nk
+        for c in C.get("cells") or []:
+            ts = c[0] * b
+            if ts < s or ts >= e:
+                continue
+            r = rows.get(c[1])
+            if r is None:
+                r = rows[c[1]] = {"name": src[c[1]], "grp": grp[c[1]], "v": [0.0] * nk, "net": 0.0}
+            r["v"][c[2]] += c[3]
+            r["net"] += c[3]
+            tot[c[2]] += c[3]
+            bins[min(nb - 1, int((ts - s) // binw))]["k"][c[2]] += c[3]
+        # the line: the value at the window's start, then every point inside it
+        c0, pts = None, []
+        for p in C["path"]:
+            if p[0] <= s:
+                c0 = p[1]
+                continue
+            if p[0] > e:
+                break
+            pts.append(p)
+        if c0 is not None:
+            pts.insert(0, [s, c0])
+        c1 = next((p[1] for p in reversed(pts) if p[1] is not None), None)
+        # cash at each bin's end (the last point at or before it)
+        pi, last = 0, c0
+        for bn in bins:
+            while pi < len(pts) and pts[pi][0] <= bn["t1"]:
+                if pts[pi][1] is not None:
+                    last = pts[pi][1]
+                pi += 1
+            bn["cash"] = last
+        srcs = sorted(rows.values(), key=lambda r: -abs(r["net"]))
+        top, rest = srcs[:CASH_SRC_TOP], srcs[CASH_SRC_TOP:]
+        out["wins"][wkey] = {
+            "s": s, "e": e, "bin": binw, "live": live, "c0": _r(c0), "c1": _r(c1),
+            "gaps": sum(1 for p in pts if p[1] is None), "tot": ordered(tot),
+            "bins": [[int(bn["t0"]), int(bn["t1"]), _r(bn["cash"])] + ordered(bn["k"]) for bn in bins],
+            "line": [[int(p[0]), _r(p[1])] for p in _thin_line(pts)],
+            "reads": [[int(r[0]), _r(r[1])] for r in (C.get("reads") or [])
+                      if s <= r[0] <= e and len(r) > 2 and r[2] == "7am"],
+            "src": [[r["name"], r["grp"], round(r["net"], 2)] + ordered(r["v"]) for r in top],
+            "src_rest": ([len(rest), round(sum(r["net"] for r in rest), 2)]
+                         + ordered([sum(r["v"][i] for r in rest) for i in range(nk)])) if rest else None,
+        }
+    T = C.get("tied")
+    if T:
+        evs = sorted(T.get("ev") or [], key=lambda r: -num(r[7]))[:CASH_TIED_TOP]
+        out["tied"] = {"at": T.get("at"), "tied": _r(T.get("tied")), "freed": _r(T.get("freed")),
+                       "cost": _r(T.get("cost")), "n_ev": T.get("n_ev"), "n_mk": T.get("n_mk"),
+                       "ev": [{"ev": r[0], "title": r[1] or "", "src": r[2], "grp": r[3], "n": r[5],
+                               "tied": _r(r[7]), "freed": _r(r[8]), "val": _r(r[9]), "paid": _r(r[10])}
+                              for r in evs]}
+    return out
+
+
+CASH_LBL = {"buy": "bought", "sell": "sold", "settle": "settled", "reward": "reward credits",
+            "transfer": "deposits & transfers", "collateral": "collateral"}
+
+
+def cash_line(cs, wkey="today"):
+    """The cash for the refresh reply: cash now and its move over the window
+    by kind, the two sources that moved it most, then the cash tied up now."""
+    if not cs:
+        return None
+    w = (cs.get("wins") or {}).get(wkey)
+    if not w or w.get("c1") is None:
+        out = "cash n/a (no cash reading covers the window)"
+    else:
+        out = f"cash ${num(w['c1']):,.0f}" + (" now" if w.get("live") else " at the window's end")
+        if w.get("c0") is not None:
+            out += f", {_usd(num(w['c1']) - num(w['c0']))} over the window (from ${num(w['c0']):,.0f})"
+        parts = [f"{CASH_LBL[k]} {_usd(v)}" for k, v in zip(cs.get("kinds") or CASH_KINDS, w.get("tot") or [])
+                 if abs(v) >= 0.5]
+        if parts:
+            out += ": " + ", ".join(parts)
+        top = [r for r in (w.get("src") or []) if abs(r[2]) >= 0.5][:2]
+        if top:
+            out += "; most: " + ", ".join(f"{r[0]} {_usd(r[2])}" for r in top)
+    t = cs.get("tied")
+    if t and t.get("tied") is not None:
+        out += (f"; tied up ${num(t['tied']):,.0f} in {t.get('n_ev') or 0:,} events "
+                f"(freed at the touch now ${num(t.get('freed')):,.0f})")
+    return out
+
+
 def build(D, fetch_titles=True):
     gen = D["generated"]
     FD = fam_daily(D)
@@ -375,7 +524,11 @@ def build(D, fetch_titles=True):
                 best = q
         if best:
             out["ystd"] = {"rew": round(num(best[1]), 2), "pnl": round(num(best[2]), 2)}
-    out["titles"] = event_titles(shown, fetch=fetch_titles)
+    out["cash"] = cash(D)
+    # the tied-up events' titles come from the same caches (the dashboard's tied
+    # list carries a title only for events it has one for)
+    tied_ev = [r["ev"] for r in ((out["cash"] or {}).get("tied") or {}).get("ev") or [] if not r["title"]]
+    out["titles"] = event_titles(shown | set(tied_ev), fetch=fetch_titles)
     out["acct"] = account(D)
     return out
 
@@ -454,6 +607,7 @@ def main(argv=None):
     if a.summary:
         print(f"build {data.get('generated_et')}")
         print(f"  {account_line(data.get('acct')) or 'account n/a (no account read in this build)'}")
+        print(f"  {cash_line(data.get('cash')) or 'cash n/a (no cash data in this build)'}")
         for k, w in data["windows"].items():
             t = w["tot"]
             # trading = the window's new fills + the inventory carried into it
