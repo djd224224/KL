@@ -9,7 +9,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import incentive_mm as imm
@@ -96,6 +96,285 @@ class TestSideBook(unittest.TestCase):
         sb = rep.side_book([{"side": "no", "px": 1.0, "n": 500.0}])
         self.assertEqual(sb["side"], "no")
         self.assertIsNone(sb["worth"])
+
+
+# ---- the HTML email (Jack 2026-11-29: "improve cheap side email to make it
+# clearer and easier to read", "use the 'Nights pilot' email as an example")
+
+GATT, CDEL, E45, D44, OLD = ("KXFRENCHPRES-27-GATT", "KXFRENCHPRES-27-CDEL", "KXDSENATESEATS-29-E45",
+                             "KXSENATESEATSD-29-44", "KXOLD-26-X")
+EVENTS = {GATT: "KXFRENCHPRES-27", CDEL: "KXFRENCHPRES-27", E45: "KXDSENATESEATS-29",
+          D44: "KXSENATESEATSD-29", OLD: "KXOLD-26"}
+NAMES = {GATT: "Gabriel Attal", CDEL: "Carole Delga", E45: "45", D44: "At least 44", OLD: "Old & <odd>"}
+YES = {GATT: 0.0025, CDEL: 0.0025, E45: 0.015, D44: 0.975, OLD: 0.01}
+TITLES = {"KXFRENCHPRES-27": "Next French presidential election winner?",
+          "KXDSENATESEATS-29": "Democratic Senate seats after 2028? (Bracketed)",
+          "KXSENATESEATSD-29": "Seats & <more>"}                # KXOLD-26 unread: its ticker shows
+
+
+def _epoch(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+
+
+def _fill(at, t, side, book_side, yes_c, n):
+    return {"ts": _epoch(at), "ticker": t, "side": side, "action": "buy", "count": float(n),
+            "yes_price_cents": yes_c, "our_book_side": book_side}
+
+
+class _Live(unittest.TestCase):
+    """One day, 2026-11-28 ET, in a temp STATUS_DIR: four listed markets and
+    one delisted that still holds -- GATT full (5,000 of 5,000, nothing
+    resting), CDEL standing aside, E45 full with its sell-back resting, the
+    NO rung on D44 resting and filled 100 NO at 2c in the day, OLD (off the
+    list 11/25) holding 100 YES. Kalshi's reads are mocked."""
+    DAY = datetime(2026, 11, 28).date()
+    NOW = datetime(2026, 11, 29, 13, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="cheapreport_html_")
+        d = self.dir
+        books = {GATT: {"side": "yes", "px": 0.2, "size": 5000, "stop": "2026-11-30T05:00:00Z"},
+                 CDEL: {"side": "yes", "px": 0.1, "size": 37500, "stop": "2026-12-02T05:00:00Z"},
+                 E45: {"side": "yes", "px": 1, "size": 7500, "stop": "2026-12-04T05:00:00Z"},
+                 D44: {"side": "no", "px": 2, "size": 4000, "stop": "2026-12-06T05:00:00Z"}}
+        with open(os.path.join(d, "cheap_side_books.json"), "w", encoding="utf-8") as fh:
+            json.dump({"markets": books}, fh)
+        hist = os.path.join(d, "list_history.jsonl")
+        with open(hist, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": "2026-11-20T05:00:00Z", "markets": dict(
+                books, **{OLD: {"side": "yes", "px": 2, "size": 100, "stop": "2026-11-25T05:00:00Z"}})}) + "\n")
+            fh.write(json.dumps({"at": "2026-11-25T00:00:00Z", "markets": books}) + "\n")
+        with open(os.path.join(d, "cycle_log_2026-11-28.csv"), "w", encoding="utf-8") as fh:
+            fh.write("ts,ticker,ext_bid,ext_ask,yes_depth,no_depth,target,est_frac,qual_sides,acct_pos,"
+                     "own_pos,pool_per_day,quoted,own_bid_ct,own_ask_ct,own_bid_top\n")
+            for hhmm in ("12:00", "12:10", "12:20"):
+                fh.write(f"2026-11-28T{hhmm}:00Z,{D44},97,98,0,0,0,0.5,1,0,0,86.4,1,0,4000,0\n")
+                fh.write(f"2026-11-28T{hhmm}:00Z,{E45},1,2,0,0,0,0.2,1,0,0,86.4,1,0,7500,0\n")
+        for day, rows in (("2026-11-21", [_fill("2026-11-21T15:00:00Z", GATT, "yes", "bid", 0.2, 5000)]),
+                          ("2026-11-22", [_fill("2026-11-22T15:00:00Z", E45, "yes", "bid", 1, 7500)]),
+                          ("2026-11-23", [_fill("2026-11-23T15:00:00Z", OLD, "yes", "bid", 2, 100)]),
+                          ("2026-11-28", [_fill("2026-11-28T15:00:00Z", D44, "no", "ask", 98, 100)])):
+            with open(os.path.join(d, f"fills_{day}.jsonl"), "w", encoding="utf-8") as fh:
+                for r in rows:
+                    fh.write(json.dumps(r) + "\n")
+        store = {"launch": "2026-11-20T05:00:00Z", "tickers": sorted(set(books) | {OLD}),
+                 "days": {f"2026-11-{k}": {"rewards": 1.5, "fill_cost": 0.0, "markets": 4,
+                                           "by_ticker": {GATT: 1.0, D44: 0.5}} for k in range(21, 28)}}
+        with open(os.path.join(d, "cheap_report.json"), "w", encoding="utf-8") as fh:
+            json.dump(store, fh)
+        self.disc = os.path.join(d, "discover.json")
+        with open(self.disc, "w", encoding="utf-8") as fh:
+            json.dump({"at": "2026-11-29T12:30:00Z", "books": 144, "watching": ["KXFRENCHPRES"],
+                       "candidates": []}, fh)
+        self.resting = {E45: {"n": 7500.0, "rung": 0.0, "unwind": 7500.0, "other": 0.0},
+                        D44: {"n": 4000.0, "rung": 4000.0, "unwind": 0.0, "other": 0.0}}
+        self.patches = [
+            mock.patch.object(imm, "STATUS_DIR", d),
+            mock.patch.object(rep, "STORE", os.path.join(d, "cheap_report.json")),
+            mock.patch.object(rep, "HISTORY", hist),
+            mock.patch.object(rep.cs, "DISCOVER_OUT", self.disc),
+            mock.patch.object(rep, "market_values", lambda ts: {
+                t: {"yes": YES[t], "status": "active", "book": "1x2", "name": NAMES[t], "event": EVENTS[t]}
+                for t in ts if t in YES}),
+            mock.patch.object(rep, "event_titles", lambda evs: {e: TITLES[e] for e in evs if e in TITLES}),
+            mock.patch.object(rep, "resting_now", lambda ts, sides=None: dict(self.resting)),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class TestHtmlEmail(_Live):
+    def test_the_numbers(self):
+        c = rep.build(self.DAY, self.NOW)
+        self.assertAlmostEqual(c["day_rew"], 0.84)               # D44 0.3 x 2 gaps, E45 0.12 x 2
+        self.assertAlmostEqual(c["day_fill_cost"], 2.0)          # 100 NO at 2c
+        self.assertAlmostEqual(c["day_fill_worth"], 2.5)         # at 2.5c (YES 97.5c)
+        self.assertAlmostEqual(c["tot_rew"], 7 * 1.5 + 0.84)
+        self.assertAlmostEqual(c["tot_cost"], 10.0 + 75.0 + 2.0 + 2.0)
+        self.assertAlmostEqual(c["tot_worth"], 12.5 + 112.5 + 1.0 + 2.5)
+        self.assertAlmostEqual(c["net_all"], 11.34 + 39.5)
+        self.assertEqual(c["statuses"], {GATT: "full", CDEL: "aside", E45: "unwinding", D44: "resting",
+                                         OLD: "delisted"})
+        self.assertAlmostEqual(c["since_rew"][GATT], 7.0)
+        self.assertAlmostEqual(c["since_rew"][D44], 4.1)
+        self.assertAlmostEqual(c["prior7"][GATT], 7.0)
+        self.assertEqual(c["prior7_days"], 7)
+        self.assertEqual([k for k, _ in c["trend"]], [f"2026-11-{k}" for k in range(22, 29)])
+        self.assertEqual((c["n_fills_day"], c["n_fills_all"]), (1, 4))
+
+    def test_a_full_market_resting_its_sell_back_is_working_not_idle(self):
+        # Jack 2026-11-29: 11/28's email had E45 (7,500 of 7,500, its ask
+        # resting, $0.70 earned) under "filled to their cap and rest nothing"
+        c = rep.build(self.DAY, self.NOW)
+        self.assertEqual(c["verdict"], "WATCH")
+        kinds = {w["kind"]: w for w in c["why_items"]}
+        self.assertEqual(kinds["full"]["tickers"], [GATT])
+        self.assertEqual(kinds["idle"]["tickers"], [CDEL])
+        self.assertEqual(kinds["filled"]["bought_n"], 100.0)
+        self.assertNotIn(E45, "; ".join(c["why"]))
+
+    def test_the_page(self):
+        c = rep.build(self.DAY, self.NOW)
+        page = rep.render_html(c, self.NOW)
+        self.assertIn("Cheap-side books: Sat Nov 28 (ET)", page)
+        self.assertIn(">WATCH</b>", page)
+        # Kalshi's names, escaped; the event titles without their "?"
+        for s in ("Gabriel Attal", "Carole Delga", "At least 44", "Old &amp; &lt;odd&gt;",
+                  "Next French presidential election winner<", "Democratic Senate seats after 2028 (Bracketed)",
+                  "Seats &amp; &lt;more&gt;", "KXOLD-26"):
+            self.assertIn(s, page)
+        self.assertNotIn("<odd>", page)
+        self.assertNotIn("<more>", page)
+        # each market's status, in words
+        for s in ("full: holds its cap, nothing rests", "standing aside: would not earn now",
+                  "unwinding: a sell-back rests", "off the list", "NO 2c x 4,000", "YES 0.2c x 5,000"):
+            self.assertIn(s, page)
+        self.assertIn("4 markets listed (1 resting, 1 unwinding, 1 full, 1 standing aside)", page)
+        # what to watch, by event, and the day's fill in the rung's own terms
+        self.assertIn("1 market is full", page)
+        self.assertIn("(Next French presidential election winner 1)", page)
+        self.assertIn("1 market stands aside", page)
+        self.assertIn("A rung filled yesterday: 100 contracts bought", page)
+        self.assertIn("bought NO", page)
+        self.assertIn("Fills yesterday", page)
+        # the totals: the top table and By event's All row are the same numbers
+        self.assertEqual(page.count("+$50.84"), 2)
+        self.assertIn("+$1.34", page)                            # yesterday's net
+        self.assertIn("$1.50", page)                             # a day over the 7 before
+        self.assertIn("Sat 28 $0.84</b>", page)
+        self.assertIn("New far-dated series for you to approve", page)
+        self.assertIn("None: no other series", page)
+
+    def test_subject_and_text(self):
+        c = rep.build(self.DAY, self.NOW)
+        self.assertEqual(rep.subject(c), "Cheap-side books, Sat Nov 28: +$1.34 net (rewards $0.84 modelled, "
+                                         "trading +$0.50 on 1 fill) -- WATCH; since launch +$50.84")
+        text = rep.render(c)
+        text.encode("ascii")                                     # the task log is cp1252
+        rep.subject(c).encode("ascii")
+        self.assertIn("1 market(s) filled to their cap and rest nothing: KXFRENCHPRES-27-GATT", text)
+
+    def test_main_writes_the_page_and_sends_it_as_html(self):
+        page_path = os.path.join(self.dir, "page.html")
+        sent = []
+
+        class FakeAlerter:
+            enabled = True
+
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject="", html=None):
+                sent.append((body, subject, html))
+                return True
+
+        with mock.patch.object(rep.slr, "low_priority", lambda: None), \
+                mock.patch.object(imm, "Alerter", FakeAlerter):
+            self.assertEqual(rep.main(["--dry", "--day", "2026-11-28", "--html", page_path]), 0)
+            self.assertEqual(sent, [])
+            with open(page_path, encoding="utf-8") as fh:
+                self.assertIn("Cheap-side books: Sat Nov 28 (ET)", fh.read())
+            self.assertEqual(rep.main(["--test", "--day", "2026-11-28"]), 0)
+        self.assertEqual(len(sent), 1)
+        body, subj, html = sent[0]
+        self.assertTrue(subj.startswith("[TEST] Cheap-side books, Sat Nov 28"))
+        self.assertIn("<h2", html)
+        self.assertIn("By market, yesterday", body)
+
+    def test_a_broken_page_still_sends_the_text(self):
+        sent = []
+
+        class FakeAlerter:
+            enabled = True
+
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject="", html=None):
+                sent.append(html)
+                return True
+
+        with mock.patch.object(rep.slr, "low_priority", lambda: None), \
+                mock.patch.object(rep, "render_html", side_effect=KeyError("x")), \
+                mock.patch.object(imm, "Alerter", FakeAlerter):
+            self.assertEqual(rep.main(["--test", "--day", "2026-11-28"]), 0)
+        self.assertEqual(sent, [None])
+
+
+class TestRestingSplit(unittest.TestCase):
+    def test_rung_and_unwind_by_the_listed_contract(self):
+        pre = imm.CLIENT_ORDER_PREFIX + "-r1-"
+        orders = [
+            {"ticker": "Y", "client_order_id": pre + "a", "side": "yes", "action": "buy",
+             "remaining_count": 100, "yes_price_dollars": "0.0100"},           # a YES rung's bid
+            {"ticker": "Y", "client_order_id": pre + "b", "side": "yes", "action": "sell",
+             "remaining_count": 40, "yes_price_dollars": "0.0200"},            # its sell-back
+            {"ticker": "N", "client_order_id": pre + "c", "side": "no", "action": "buy",
+             "remaining_count": 500, "no_price_dollars": "0.0200"},            # a NO rung (YES ask)
+            {"ticker": "N", "client_order_id": pre + "d", "side": "no", "action": "sell",
+             "remaining_count": 7, "no_price_dollars": "0.0300"},              # the NO sold back
+            {"ticker": "Y", "client_order_id": "hand-1", "side": "yes", "action": "buy",
+             "remaining_count": 999, "yes_price_dollars": "0.0100"},           # not the bot's
+            {"ticker": "Z", "client_order_id": pre + "e", "side": "yes", "action": "buy",
+             "remaining_count": 5, "yes_price_dollars": "0.0100"},             # not asked for
+        ]
+        client = mock.Mock()
+        client.get.return_value = {"orders": orders, "cursor": ""}
+        with mock.patch.object(imm, "_fair_reader_client", return_value=client):
+            out = rep.resting_now({"Y", "N"}, {"Y": "yes", "N": "no"})
+        self.assertEqual(out["Y"], {"n": 140.0, "rung": 100.0, "unwind": 40.0, "other": 0.0})
+        self.assertEqual(out["N"], {"n": 507.0, "rung": 500.0, "unwind": 7.0, "other": 0.0})
+        self.assertNotIn("Z", out)
+
+    def test_a_failed_read_is_none_and_every_market_reads_unread(self):
+        with mock.patch.object(imm, "_fair_reader_client", side_effect=RuntimeError("down")):
+            self.assertIsNone(rep.resting_now({"Y"}))
+        self.assertEqual(rep.status_of("Y", {"Y": {"size": 10}}, None, {}), "unread")
+        self.assertEqual(rep.rest_n(None, "Y"), 0.0)
+
+
+class TestDiscoverHtml(unittest.TestCase):
+    NOW = datetime(2026, 11, 9, 13, 40, tzinfo=timezone.utc)
+
+    def _c(self, s, new, timing="scheduled"):
+        return {"series": s, "title": f"{s} & co", "category": "Politics", "first_seen": "2026-11-09T13:30:00Z",
+                "timing": timing, "timing_why": f"{s} why", "new": new, "n_list": 2, "yours": 1, "bot_more": 0,
+                "usd_day": 3.0, "risk": 100.0, "proj": 9.0, "horizon_min": "2028-11-07T15:00:00Z",
+                "horizon_max": "2028-11-07T15:00:00Z", "program_end": "2026-11-15T05:00:00Z",
+                "early": "This market will close early if the event occurs.",
+                "top": [{"ticker": f"{s}-28-A", "sub": "A", "side": "yes", "px": 1, "size": 5000,
+                         "share": 0.25, "usd_day": 2.0}]}
+
+    def test_missing_unreadable_none_and_stale(self):
+        self.assertIn("did not run", rep.discover_html(None, self.NOW))
+        self.assertIn("could not be read", rep.discover_html(None, self.NOW, "ValueError('x')"))
+        d = {"at": "2026-11-09T13:30:00Z", "books": 300, "watching": ["A", "B"], "candidates": []}
+        self.assertIn("None: no other series", rep.discover_html(d, self.NOW))
+        self.assertNotIn("STALE", rep.discover_html(d, self.NOW))
+        self.assertIn("STALE, 48h old", rep.discover_html(d, self.NOW + timedelta(days=2)))
+
+    def test_new_waiting_and_left_out(self):
+        d = {"at": "2026-11-09T13:30:00Z", "books": 300, "watching": ["A"],
+             "candidates": [self._c("KXNEW", True), self._c("KXOLD", False),
+                            self._c("KXPROOF", True, timing="sudden"), self._c("KXOLDSUD", False, timing="soon")]}
+        h = rep.discover_html(d, self.NOW)
+        self.assertIn("1 new, 1 waiting, 1 left out as able to settle soon", h)
+        self.assertIn('NEW</b> KXNEW', h)
+        self.assertIn("KXNEW &amp; co", h)
+        self.assertIn("KXNEW-28-A (A): YES bid 1c x 5,000, 25% of its side, $2.00 a day", h)
+        self.assertIn("1 more with your orders there", h)
+        self.assertIn("waiting since Nov 9", h)
+        self.assertIn("Nov 7, 2028", h)
+        self.assertIn("SCHEDULED", h)
+        self.assertIn("Left out by the timing check", h)
+        self.assertIn("KXPROOF", h)
+        self.assertNotIn("KXOLDSUD", h)                          # named once, already emailed
+        self.assertIn("approve &lt;series&gt; for the cheap-side books", h)
 
 
 if __name__ == "__main__":

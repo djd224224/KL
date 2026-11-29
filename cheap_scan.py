@@ -1080,19 +1080,26 @@ def decide(a) -> int:
     return 0
 
 
+def discover_split(d):
+    """(cands, new, old, out_new) from a discover.json dict: the series to show
+    (those the timing check passed or did not check), the new and the waiting
+    ones among them, and the timing check's new left-outs (sudden / soon),
+    named once, in the email that first has them. The text section below and
+    the HTML email (send_cheap_report.discover_html) both use it."""
+    allc = (d or {}).get("candidates") or []
+    out = [c for c in allc if c.get("timing") in TIMING_LABELS and c["timing"] not in TIMING_PASS]
+    cands = [c for c in allc if c not in out]
+    return (cands, [c for c in cands if c.get("new")], [c for c in cands if not c.get("new")],
+            [c for c in out if c.get("new")])
+
+
 def render_discover(d, now):
     """(lines, n_new): the daily email's new-series section from a
     discover.json dict (None: the check did not run)."""
     if not d:
         return (["", "NEW FAR-DATED SERIES: the daily check did not run "
                      "(run-logs/cheap-scan/discover.json missing)."], 0)
-    allc = d.get("candidates") or []
-    # the timing check's left-outs (sudden / soon): named once, in the email that first has them
-    out = [c for c in allc if c.get("timing") in TIMING_LABELS and c["timing"] not in TIMING_PASS]
-    cands = [c for c in allc if c not in out]
-    out_new = [c for c in out if c.get("new")]
-    new = [c for c in cands if c.get("new")]
-    old = [c for c in cands if not c.get("new")]
+    cands, new, old, out_new = discover_split(d)
     age_h = (now - ts(d["at"])).total_seconds() / 3600
     head = (f"NEW FAR-DATED SERIES FOR YOU TO APPROVE: {len(new)} new, {len(old)} still waiting"
             + (f", {len(out_new)} left out as able to settle soon" if out_new else "")

@@ -28,16 +28,29 @@ series outside the list where a 1-2c rung would pay, from the morning's
 cheap_scan.py --discover (run-logs/cheap-scan/discover.json); NEW until one
 email has shown it (the subject counts them). Approving is Jack's call.
 
+THE EMAIL IS HTML, laid out like the nights pilot's (send_mlb_nights_report.py;
+Jack 2026-11-29: "improve cheap side email to make it clearer and easier to
+read", "use the 'Nights pilot' email as an example"): a Yesterday / Since
+launch table, rewards a day over the last week, what each listed market is
+doing now (resting, unwinding, full, standing aside), what to watch, a By
+event table (rewards yesterday, a day over the 7 before, since launch; what is
+held, its trading and the net since launch), the day's fills, every market by
+Kalshi's own names (the outcome, under its event's title; the ticker small),
+the new series, then the notes. The text part (the same numbers, tickers) is
+what the task log prints.
+
 SOURCES, read-only: cheap_side_books.json, run-logs/cheap-scan/list_history.
 jsonl (every listing cheap_scan wrote), cycle_log_<UTC date>.csv, fills_<UTC
-date>.jsonl, Kalshi /markets (signed-first reads) and the bot key's resting
-orders. Writes only the sent-marker and cheap_report.json (each day's result,
-for the running totals). Imports imm_quote_gaps first, like the other morning
-emails, so the launcher env and the alert credentials apply. Idle priority.
+date>.jsonl, Kalshi /markets and /events (signed-first reads) and the bot
+key's resting orders. Writes only the sent-marker and cheap_report.json (each
+day's result, for the running totals). Imports imm_quote_gaps first, like the
+other morning emails, so the launcher env and the alert credentials apply.
+Idle priority.
 
 USAGE:
   python send_cheap_report.py                   # the scheduled daily run
   python send_cheap_report.py --dry             # build + print, send nothing
+  python send_cheap_report.py --dry --html F    # ... and write the HTML page to F
   python send_cheap_report.py --test            # send now, ignore the marker
   python send_cheap_report.py --day 2026-11-08  # a specific ET day
 Scheduled daily as "KL imm cheap-report" (register_cheap_tasks.ps1), 08:30 local.
@@ -45,11 +58,12 @@ All console output is ASCII (the task console is cp1252).
 """
 import argparse
 import glob
+import html as _html
 import json
 import os
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -281,8 +295,10 @@ def side_book(fl, side=None, v_yes=None):
 
 
 def market_values(tickers):
-    """{ticker: {"yes": value of 1 YES in $, "status"}} from Kalshi now: the
-    settlement if settled, else the mid."""
+    """{ticker: {"yes": value of 1 YES in $, "status", "book", "name", "event"}}
+    from Kalshi now: the settlement if settled, else the mid; `name` is the
+    market's own outcome (yes_sub_title, e.g. "Gabriel Attal"), `event` its
+    event ticker."""
     out, tick = {}, sorted(tickers)
     for i in range(0, len(tick), 100):
         try:
@@ -300,12 +316,37 @@ def market_values(tickers):
                 v = (b + a) / 2 if b > 0 and a > 0 else (b or a)
             out[m["ticker"]] = {"yes": v, "status": m.get("status"),
                                 "book": f"{float(m.get('yes_bid_dollars') or 0) * 100:g}x"
-                                        f"{float(m.get('yes_ask_dollars') or 0) * 100:g}"}
+                                        f"{float(m.get('yes_ask_dollars') or 0) * 100:g}",
+                                "name": (m.get("yes_sub_title") or "").strip(),
+                                "event": m.get("event_ticker") or ""}
     return out
 
 
-def resting_now(tickers):
-    out = defaultdict(float)
+def event_titles(events):
+    """{event ticker: Kalshi's title for it}; an event that fails to read is
+    left out, and the email shows its ticker instead."""
+    out = {}
+    for e in sorted(x for x in events if x):
+        try:
+            j = kalshi_reads.read(f"/events/{e}") or {}
+        except Exception as ex:  # noqa: BLE001
+            log(f"! /events/{e} read failed ({ex!r})")
+            continue
+        title = str((j.get("event") or {}).get("title") or "").strip()
+        if title:
+            out[e] = title
+    return out
+
+
+def resting_now(tickers, sides=None):
+    """{ticker: {"n", "rung", "unwind", "other"}}: contracts the bot's own
+    orders rest now, split by what they do to the listed contract (`sides`:
+    {ticker: "yes" / "no"}, default "yes"): "rung" buys it (a YES bid on a YES
+    rung, a YES ask on a NO rung), "unwind" sells it back (the at-cap and
+    near-cap unwinds), "other" an order whose side does not read. None when
+    the read fails."""
+    out = {}
+    sides = sides or {}
     try:
         client = imm._fair_reader_client()
         cursor = None
@@ -315,16 +356,48 @@ def resting_now(tickers):
                 q["cursor"] = cursor
             r = client.get("/portfolio/orders", params=q) or {}
             for o in r.get("orders") or []:
-                if o.get("ticker") in tickers and str(o.get("client_order_id", "")).startswith(
+                t = o.get("ticker")
+                if t in tickers and str(o.get("client_order_id", "")).startswith(
                         imm.CLIENT_ORDER_PREFIX + "-"):
-                    out[o["ticker"]] += imm.order_remaining(o)
+                    n = imm.order_remaining(o)
+                    bc = imm.order_yes_book_cents(o)        # ("bid" | "ask", YES cents) or None
+                    e = out.setdefault(t, {"n": 0.0, "rung": 0.0, "unwind": 0.0, "other": 0.0})
+                    e["n"] += n
+                    if bc is None:
+                        e["other"] += n
+                    else:
+                        e["rung" if (bc[0] == "bid") == (sides.get(t, "yes") == "yes") else "unwind"] += n
             cursor = r.get("cursor")
             if not cursor or not r.get("orders"):
                 break
     except Exception as e:  # noqa: BLE001
         log(f"! resting orders read failed ({e!r})")
         return None
-    return dict(out)
+    return out
+
+
+def rest_n(rest, t):
+    """Contracts resting on `t` (0 when unread or none)."""
+    return ((rest or {}).get(t) or {}).get("n", 0.0)
+
+
+def status_of(t, cur, rest, pos):
+    """What a market is doing now: resting (its rung rests), unwinding (only a
+    sell-back rests), full (it holds its cap and nothing rests), aside (the
+    rung stands aside: nothing rests, not full), delisted (off the list), or
+    unread (the order read failed)."""
+    if t not in cur:
+        return "delisted"
+    if rest is None:
+        return "unread"
+    r = rest.get(t) or {}
+    if r.get("rung", 0) > 0 or r.get("other", 0) > 0:
+        return "resting"
+    if r.get("unwind", 0) > 0:
+        return "unwinding"
+    if (pos.get(t) or {}).get("n", 0) >= (cur[t].get("size") or 1e18):
+        return "full"
+    return "aside"
 
 
 def load_store():
@@ -350,12 +423,13 @@ def build(day, now):
     all_t = set(listed) | set(cur) | set(store.get("tickers") or [])
     fills_all = fills_in(all_t, lo_all, now, spans)
     vals = market_values(all_t | set(fills_all))
-    rest = resting_now(set(cur))
 
     def side_of(t):
         # the listed contract, else the market's first fill since launch (its opening one)
         e = listed.get(t) or cur.get(t) or {}
         return e.get("side") or ((fills_all.get(t) or fills.get(t) or [{}])[0].get("side"))
+
+    rest = resting_now(set(cur), {t: side_of(t) or "yes" for t in cur})
 
     per = []
     day_fill_cost = day_fill_worth = 0.0
@@ -389,44 +463,78 @@ def build(day, now):
     day_bought_n = sum(x["fill_n"] for x in per)
     day_sold_n = sum(x["sold_n"] for x in per)
     risk = sum((e.get("size") or 0) * (e.get("px") or 0) / 100 for e in cur.values())
-    n_rest = None if rest is None else sum(1 for t in cur if rest.get(t, 0) > 0)
-    full = [t for t, e in cur.items() if (pos.get(t) or {}).get("n", 0) >= (e.get("size") or 1e18)]
+    n_rest = None if rest is None else sum(1 for t in cur if rest_n(rest, t) > 0)
+    # full = holds its cap AND rests nothing: one whose unwind rests a sell-back
+    # is working, not idle (KXDSENATESEATS-29-E45 at 7,500 of 7,500 rested its
+    # ask and earned $0.70 on 11/28, while the email read "rest nothing")
+    full = [t for t, e in cur.items()
+            if (pos.get(t) or {}).get("n", 0) >= (e.get("size") or 1e18) and rest_n(rest, t) <= 0]
+    idle = [t for t in cur if rest_n(rest, t) <= 0 and t not in full] if rest is not None else []
     net_all = tot_rew + tot_worth - tot_cost
-    why = []
+
+    def few(ts):
+        return ", ".join(ts[:5]) + (f" (+{len(ts) - 5} more)" if len(ts) > 5 else "")
+
+    why, why_items = [], []
     if tot_cost - tot_worth > max(tot_rew, 0) and tot_cost - tot_worth > STOP_LOSS_USD:
         verdict = "STOP"
         why.append(f"fills since launch are down ${tot_cost - tot_worth:,.2f}, more than the "
                    f"${tot_rew:,.2f} of rewards")
+        why_items.append({"kind": "stop", "loss": tot_cost - tot_worth, "rew": tot_rew})
     else:
         verdict = "KEEP"
         if day_bought_n > 0:
             why.append(f"a rung filled yesterday ({day_bought_n:,.0f} contracts"
                        + (f"; {day_sold_n:,.0f} sold back" if day_sold_n else "") + ")")
+            why_items.append({"kind": "filled", "bought_n": day_bought_n, "sold_n": day_sold_n})
         elif day_sold_n > 0:
             why.append(f"{day_sold_n:,.0f} contracts were sold back yesterday")
+            why_items.append({"kind": "sold", "sold_n": day_sold_n})
         if full:
-            why.append(f"{len(full)} market(s) filled to their cap and rest nothing: {', '.join(full[:5])}")
+            why.append(f"{len(full)} market(s) filled to their cap and rest nothing: {few(full)}")
+            why_items.append({"kind": "full", "tickers": full})
         if not cur:
             why.append("nothing is listed")
-        elif n_rest is not None and n_rest < len(cur):
-            idle = [t for t in cur if rest.get(t, 0) <= 0 and t not in full]
-            if idle:
-                why.append(f"{len(idle)} listed market(s) rest nothing now (the rung stands aside "
-                           f"while it would not earn): {', '.join(idle[:5])}")
+            why_items.append({"kind": "empty"})
+        elif idle:
+            why.append(f"{len(idle)} listed market(s) rest nothing now (the rung stands aside "
+                       f"while it would not earn): {few(idle)}")
+            why_items.append({"kind": "idle", "tickers": idle})
         if why:
             verdict = "WATCH"
     ends = sorted({str(e.get("stop"))[:10] for e in cur.values() if e.get("stop")})
+    # for the HTML email: each market's status, rewards since launch and over
+    # the 7 days before, the week's daily totals, and Kalshi's names
+    shown = sorted(set(cur) | {x["t"] for x in per} | {t for t, p in pos.items() if p.get("n", 0) > 0})
+    statuses = {t: status_of(t, cur, rest, pos) for t in shown}
+    d7 = {str(day - timedelta(days=i)) for i in range(1, 8)}
+    since_rew, prior7 = defaultdict(float), defaultdict(float)
+    for k, v in days.items():
+        if k > str(day):
+            continue
+        for t, u in (v.get("by_ticker") or {}).items():
+            since_rew[t] += u
+            if k in d7:
+                prior7[t] += u
+    prior7_days = sum(1 for k in d7 if k in days)
+    trend = [(k, days[k].get("rewards", 0.0)) for k in sorted(days)
+             if str(day - timedelta(days=6)) <= k <= str(day)]
+    events = {t: (vals.get(t) or {}).get("event") or t.rsplit("-", 1)[0]
+              for t in set(since_rew) | set(pos) | set(shown)}
+    ev_titles = event_titles({events[t] for t in shown})
     disc = None
     try:
         with open(cs.DISCOVER_OUT, encoding="utf-8") as fh:
             disc = json.load(fh)
     except (OSError, ValueError):
         pass
+    disc_err = None
     try:
         disc_lines, n_new = cs.render_discover(disc, now)
     except Exception as e:  # noqa: BLE001  (the money part still goes out)
         disc_lines, n_new, disc = ["", f"NEW FAR-DATED SERIES: discover.json unreadable ({e!r})."], 0, None
-    return {"disc_lines": disc_lines, "n_new": n_new,
+        disc_err = repr(e)
+    return {"disc_lines": disc_lines, "n_new": n_new, "disc_err": disc_err,
             "disc_series": [x["series"] for x in (disc or {}).get("candidates") or []],
             "day": str(day), "lo": lo, "hi": hi_eff, "per": per, "pos": pos, "vals": vals,
             "day_rew": day_rew, "day_fill_cost": day_fill_cost, "day_fill_worth": day_fill_worth,
@@ -435,7 +543,13 @@ def build(day, now):
             "tot_rew": tot_rew, "tot_cost": tot_cost, "tot_worth": tot_worth, "net_all": net_all,
             "tot_sold": tot_sold,
             "listed_now": len(cur), "resting_now": n_rest, "risk": risk, "ends": ends,
-            "verdict": verdict, "why": why, "store": store, "launch": launch}
+            "verdict": verdict, "why": why, "store": store, "launch": launch,
+            "disc": disc, "why_items": why_items, "cur": cur, "statuses": statuses,
+            "since_rew": dict(since_rew), "prior7": dict(prior7), "prior7_days": prior7_days,
+            "trend": trend, "events": events, "ev_titles": ev_titles, "fills_day": fills,
+            "n_fills_day": sum(len(v) for v in fills.values()),
+            "n_fills_all": sum(len(v) for v in fills_all.values()),
+            "listed_ever": len(all_t)}
 
 
 def render(c):
@@ -479,12 +593,371 @@ def render(c):
     return "\n".join(lines)
 
 
+# ---- the HTML email, laid out like the nights pilot's (send_mlb_nights_report.py)
+
+INK, MUTED, LINE, GOOD, BAD, AMBER, BAND = ("#1f2328", "#59636e", "#d1d9e0", "#1a7f37", "#cf222e",
+                                            "#9a6700", "#f6f8fa")
+S_TD = f"padding:5px 8px;border-top:1px solid {LINE};font-size:13px;vertical-align:top"
+S_TH = (f"padding:5px 8px;border-bottom:2px solid {LINE};font-size:12px;color:{MUTED};font-weight:600;"
+        f"text-align:left")
+S_BAND = f"padding:7px 8px 4px 8px;border-top:1px solid {LINE};font-size:13px;font-weight:600;background:{BAND}"
+S_SMALL = f"color:{MUTED};font-size:11px"
+S_P = "margin:0 0 10px 0;font-size:13px"
+S_H3 = "margin:12px 0 2px 0;font-size:15px"
+MAX_MARKET_ROWS = 60
+STATUS_ORDER = ("resting", "unwinding", "full", "aside", "unread", "delisted")
+STATUS_SHORT = {"resting": "resting", "unwinding": "unwinding", "full": "full", "aside": "standing aside",
+                "unread": "orders unread", "delisted": "off the list"}
+STATUS_WORDS = {"resting": "resting", "unwinding": "unwinding: a sell-back rests",
+                "full": "full: holds its cap, nothing rests", "aside": "standing aside: would not earn now",
+                "unread": "orders unread", "delisted": "off the list"}
+
+
+def usd(x, signed=True):
+    x = round(float(x), 2) + 0.0
+    return f"{'+' if x >= 0 else '-'}${abs(x):,.2f}" if signed else f"${x:,.2f}"
+
+
+def _esc(s):
+    return _html.escape(str(s), quote=False)
+
+
+def _col(x, bold=False):
+    x = round(float(x), 2) + 0.0
+    s = f'<span style="color:{INK if x == 0 else GOOD if x > 0 else BAD}">{usd(x)}</span>'
+    return f"<b>{s}</b>" if bold else s
+
+
+def _small(s):
+    return f'<br><span style="{S_SMALL}">{s}</span>' if s else ""
+
+
+def _tbl(head, rows):
+    """A table like the nights pilot's; a row that is a string is a band
+    across the table (an event's name)."""
+    th = "".join(f'<th style="{S_TH}">{_esc(h)}</th>' for h in head)
+    out = []
+    for r in rows:
+        if isinstance(r, str):
+            out.append(f'<tr><td colspan="{len(head)}" style="{S_BAND}">{r}</td></tr>')
+        else:
+            out.append("<tr>" + "".join(f'<td style="{S_TD}">{x}</td>' for x in r) + "</tr>")
+    return f'<table style="border-collapse:collapse;margin:6px 0 14px 0"><tr>{th}</tr>{"".join(out)}</table>'
+
+
+def _cents(px):
+    return f"{round(float(px), 2):g}c"
+
+
+def _md(iso):
+    d = datetime.strptime(str(iso)[:10], "%Y-%m-%d")
+    return f"{d:%b} {d.day}"
+
+
+def _ev_name(c, e):
+    t = (c.get("ev_titles") or {}).get(e) or e
+    return t.replace("? (", " (").rstrip("?")    # "Democratic Senate seats after 2028? (Bracketed)"
+
+
+def _mk_name(c, t):
+    e = (c.get("events") or {}).get(t) or ""
+    name = ((c.get("vals") or {}).get(t) or {}).get("name")
+    return name or (t[len(e) + 1:] if e and t.startswith(e + "-") else t)
+
+
+def _by_event(c, tickers):
+    """'French presidency 7, Supreme Court 2': how many of `tickers` each event has."""
+    n = Counter((c.get("events") or {}).get(t) or t for t in tickers)
+    return ", ".join(f"{_esc(_ev_name(c, e))} {k}" for e, k in n.most_common())
+
+
+def discover_html(d, now, err=None):
+    """The new-series section of the HTML email (cheap_scan.discover_split:
+    the same series as the text's section)."""
+    if err:
+        return f'<p style="{S_P}">The daily check could not be read ({_esc(err)}).</p>'
+    if not d:
+        return (f'<p style="{S_P}">The daily check did not run (run-logs/cheap-scan/discover.json '
+                f'missing).</p>')
+    cands, new, old, out_new = cs.discover_split(d)
+    at = cs.ts(d["at"])
+    at_et = at.astimezone(imm.ET)
+    age_h = (now - at).total_seconds() / 3600
+    h = [f'<p style="{S_P}">{len(new)} new, {len(old)} waiting'
+         + (f", {len(out_new)} left out as able to settle soon" if out_new else "")
+         + f' (checked {at_et:%a %b} {at_et.day} {at_et:%H:%M} ET: {d.get("books", 0):,} far books outside '
+           f'the list\'s {len(d.get("watching") or [])} series)'
+         + (f' <b style="color:{BAD}">STALE, {age_h:.0f}h old</b>' if age_h > 26 else "") + ".</p>"]
+    if not cands:
+        h.append(f'<p style="{S_P}">None: no other series has a far-dated market where a 1-2c rung projects '
+                 f'{usd(d.get("bar", 1.1), False)} by its program end at {usd(d.get("max_usd", 50), False)} '
+                 f'a market' + (", and that the timing check passes" if out_new else "") + ".</p>")
+    rows = []
+    for x in new + old[:10]:
+        is_new = x in new
+        top = ""
+        if is_new:
+            top = "<br>".join(
+                f'{_esc(m["ticker"])} ({_esc(m["sub"])}): {m["side"].upper()} bid {_cents(m["px"])} x '
+                f'{m["size"]:,}, {m["share"] * 100:.0f}% of its side, {usd(m["usd_day"], False)} a day'
+                for m in (x.get("top") or [])[:3])
+            more = "; ".join(s for s in (
+                f'{x["yours"]} more with your orders there' if x.get("yours") else "",
+                f'{x["bot_more"]} more the bot already earns on' if x.get("bot_more") else "") if s)
+            top = "<br>".join(s for s in (top, _esc(more)) if s)
+        hz = _md(x["horizon_min"]) + f', {x["horizon_min"][:4]}'
+        if x["horizon_max"][:10] != x["horizon_min"][:10]:
+            hz += f' to {_md(x["horizon_max"])}, {x["horizon_max"][:4]}'
+        timing = (f'{_esc(x["timing"].upper())}' + _small(_esc(x.get("timing_why") or "-")) if x.get("timing")
+                  else "NOT CHECKED" + _small(_esc(x.get("timing_err") or "no call") + "; judge it yourself"))
+        rows.append([
+            (f'<b style="color:{GOOD}">NEW</b> ' if is_new else "") + _esc(x["series"])
+            + _small(_esc(x["title"]) + (f' [{_esc(x["category"])}]' if x.get("category") else "")
+                     + (f"<br>{top}" if top else "")),
+            f'{usd(x["usd_day"], False)} a day on {x["n_list"]} market{"s" if x["n_list"] != 1 else ""}'
+            + _small(f'{usd(x["proj"], False)} by the program end {_md(x["program_end"])}'),
+            usd(x["risk"], False),
+            hz + _small(_esc(f'Kalshi on an early close: "{x["early"]}"') if x.get("early") else ""),
+            timing,
+            ("new" if is_new else f'waiting since {_md(x["first_seen"])}')])
+    if rows:
+        h.append(_tbl(["series", "pays (modelled)", "if every rung fills", "decided (Kalshi's date)",
+                       "timing check", "seen"], rows))
+    if len(old) > 10:
+        h.append(f'<p style="{S_SMALL}">{len(old) - 10} more waiting: run-logs/cheap-scan/discover.json.</p>')
+    if out_new:
+        h.append(f'<p style="{S_P}">Left out by the timing check (it can settle before 6 months; say "approve '
+                 f'&lt;series&gt;" to overrule): ' + "; ".join(
+                     f'{_esc(x["series"])}, {_esc(x["title"][:60])} ({_esc(x["timing"])}: '
+                     f'{_esc(x.get("timing_why") or "-")}; {usd(x["usd_day"], False)} a day)' for x in out_new)
+                 + ".</p>")
+    if cands or out_new:
+        h.append(f'<p style="margin:0 0 10px 0;color:{MUTED};font-size:12px">Could it settle tomorrow: a proof, '
+                 f'an announcement, a signing, a transfer? Then it is not truly far (your 11/08 call on KXPNP, '
+                 f'P vs NP before 2028). A headless Claude makes that call first (scheduled and slow pass; '
+                 f'sudden and soon are left out); Kalshi\'s dates and its early-close flag cannot. To quote one, '
+                 f'tell Claude "approve &lt;series&gt; for the cheap-side books"; to stop seeing it, "reject '
+                 f'&lt;series&gt;" (cheap_scan.py --approve / --reject).</p>')
+    return "\n".join(h)
+
+
+def render_html(c, now=None):
+    """The email's HTML page: the same numbers as render(), laid out like the
+    nights pilot's email, with Kalshi's names for the markets and events."""
+    now = now or datetime.now(timezone.utc)
+    d = datetime.strptime(c["day"], "%Y-%m-%d")
+    wd = f"{d:%a %b} {d.day}"
+    per = {x["t"]: x for x in c["per"]}
+    pos, vals, cur = c["pos"], c["vals"], c.get("cur") or {}
+    st, events = c.get("statuses") or {}, c.get("events") or {}
+    since, prior7 = c.get("since_rew") or {}, c.get("prior7") or {}
+    p7 = c.get("prior7_days") or 0
+    day_trading = c["day_fill_worth"] - c["day_fill_cost"]
+    day_net = c["day_rew"] + day_trading
+    launch = datetime.strptime(c["launch"][:10], "%Y-%m-%d")
+    vcol = {"KEEP": GOOD, "WATCH": AMBER, "STOP": BAD}.get(c["verdict"], INK)
+    h = [f'<div style="font-family:Segoe UI,Arial,sans-serif;color:{INK};max-width:1000px">',
+         f'<h2 style="margin:0 0 4px 0;font-size:18px">Cheap-side books: {wd} (ET)</h2>',
+         f'<p style="margin:0 0 10px 0;color:{MUTED};font-size:13px">One rung on the cheap side of far-dated '
+         f'markets (decided 6+ months out), for the liquidity rewards: a YES bid at 0.1-2c on a long shot, or a '
+         f'NO bid at 0.1-2c on a near-certainty, each capped at its size. Status: '
+         f'<b style="color:{vcol}">{c["verdict"]}</b>. Day {(d - launch).days + 1} since the '
+         f'{launch:%b} {launch.day} launch.</p>']
+
+    def block(label, earned, listed, n_fills, b_usd, s_usd, b_n, s_n, rew, trading, net):
+        return [label, f"{earned} / {listed}", f"{n_fills:,}",
+                (f"{usd(b_usd, False)} / {usd(s_usd, False)}" + _small(f"{b_n:,.0f} / {s_n:,.0f} contracts"))
+                if (b_n or s_n) else "-",
+                usd(rew, False), _col(trading), _col(net, True)]
+
+    pv = list(pos.values())
+    h.append(_tbl(["", "markets earning / listed", "fills", "bought / sold back", "rewards (modelled)",
+                   "trading (at today's marks)", "net"],
+                  [block("Yesterday", sum(1 for x in c["per"] if x["usd"] >= 0.005), len(c["per"]),
+                         c.get("n_fills_day") or 0, c.get("day_bought_usd", 0.0), c.get("day_sold_usd", 0.0),
+                         sum(x["fill_n"] for x in c["per"]), sum(x["sold_n"] for x in c["per"]),
+                         c["day_rew"], day_trading, day_net),
+                   block(f"Since launch ({launch:%b} {launch.day})", sum(1 for v in since.values() if v >= 0.005),
+                         c.get("listed_ever") or len(set(since) | set(pos)), c.get("n_fills_all") or 0,
+                         sum(p["bought_usd"] for p in pv), sum(p["sold_usd"] for p in pv),
+                         sum(p["bought_n"] for p in pv), sum(p["sold_n"] for p in pv),
+                         c["tot_rew"], c["tot_worth"] - c["tot_cost"], c["net_all"])]))
+    if c.get("trend"):
+        bits = []
+        for k, v in c["trend"]:
+            kd = datetime.strptime(k, "%Y-%m-%d")
+            s = f"{kd:%a} {kd.day} {usd(v, False)}"
+            bits.append(f"<b>{s}</b>" if k == c["day"] else s)
+        avg = sum(prior7.values()) / p7 if p7 else None
+        h.append(f'<p style="{S_P}">Rewards a day (modelled): ' + " &middot; ".join(bits) + "."
+                 + (f' Yesterday {usd(c["day_rew"], False)}, against {usd(avg, False)} a day over the '
+                    f'{p7} day{"s" if p7 != 1 else ""} before.' if avg is not None else "") + "</p>")
+    cnt = Counter(st.get(t, "unread") for t in cur)
+    parts = [f"{cnt[k]} {STATUS_SHORT[k]}" for k in STATUS_ORDER if cnt.get(k)]
+    ends = c.get("ends") or []
+    ends_txt = (_md(ends[0]) if len(ends) == 1 else f"{_md(ends[0])} to {_md(ends[-1])}") if ends else "-"
+    h.append(f'<p style="{S_P}"><b>Now:</b> {c["listed_now"]} markets listed'
+             + (f' ({", ".join(parts)})' if parts else "")
+             + f'; at most {usd(c["risk"], False)} if every listed rung filled to its size. Their reward '
+               f'periods end {ends_txt}; the hourly re-scan lists each market\'s next period.</p>')
+
+    items = []
+    for w in c.get("why_items") or []:
+        k = w["kind"]
+        if k == "stop":
+            items.append(f'<b style="color:{BAD}">Fills since launch are down {usd(w["loss"], False)}, more than '
+                         f'the {usd(w["rew"], False)} of rewards.</b>')
+        elif k == "filled":
+            items.append(f'A rung filled yesterday: {w["bought_n"]:,.0f} contracts bought'
+                         + (f', {w["sold_n"]:,.0f} sold back' if w.get("sold_n") else "") + " (Fills, below).")
+        elif k == "sold":
+            items.append(f'{w["sold_n"]:,.0f} contracts were sold back yesterday (Fills, below).')
+        elif k == "full":
+            n = len(w["tickers"])
+            items.append(f'{n} market{"s are" if n != 1 else " is"} full: {"they hold" if n != 1 else "it holds"} '
+                         f'the cap and nothing rests, so {"they earn" if n != 1 else "it earns"} nothing '
+                         f'({_by_event(c, w["tickers"])}).')
+        elif k == "idle":
+            n = len(w["tickers"])
+            items.append(f'{n} market{"s stand" if n != 1 else " stands"} aside: the rung rests only while it '
+                         f'would earn ({_by_event(c, w["tickers"])}).')
+        elif k == "empty":
+            items.append("Nothing is listed.")
+    h.append(f'<h3 style="{S_H3}">What to watch</h3>')
+    h.append('<ul style="margin:4px 0 12px 0;padding-left:20px;font-size:13px">'
+             + "".join(f'<li style="margin:2px 0">{i}</li>' for i in items) + "</ul>" if items else
+             f'<p style="{S_P}">Nothing: every listed market rests its rung, and nothing filled.</p>')
+
+    # by event: every market since launch, folded into its event
+    ev = defaultdict(lambda: {"listed": Counter(), "day": 0.0, "prior7": 0.0, "since": 0.0, "cost": 0.0,
+                              "worth": 0.0, "held": 0, "traded": False})
+    for t in set(since) | set(pos) | set(per) | set(cur):
+        r = ev[events.get(t) or t.rsplit("-", 1)[0]]
+        if t in cur:
+            r["listed"][st.get(t, "unread")] += 1
+        r["day"] += (per.get(t) or {}).get("usd", 0.0)
+        r["prior7"] += prior7.get(t, 0.0)
+        r["since"] += since.get(t, 0.0)
+        p = pos.get(t)
+        if p:
+            r["cost"] += p["cost"]
+            r["worth"] += p["worth"] or 0.0
+            r["held"] += 1 if p.get("n", 0) > 0 else 0
+            r["traded"] = True
+    active = sorted((e for e, r in ev.items() if r["listed"] or r["held"] or r["day"] >= 0.005),
+                    key=lambda e: (-ev[e]["since"], e))
+    earlier = [e for e in ev if e not in active]
+
+    def ev_cells(name, r, n_listed=None):
+        lst = sum(r["listed"].values()) if n_listed is None else n_listed
+        trading = r["worth"] - r["cost"]
+        how = ", ".join(f"{r['listed'][k]} {STATUS_SHORT[k]}" for k in STATUS_ORDER if r["listed"].get(k))
+        return [name,
+                (f"{lst}" + _small(how)) if lst else "-" + _small("off the list"),
+                usd(r["day"], False), usd(r["prior7"] / p7, False) if p7 else "-", usd(r["since"], False),
+                (usd(r["cost"], False) + _small(f'worth {usd(r["worth"], False)} now, in {r["held"]} '
+                                                f'market{"s" if r["held"] != 1 else ""}')) if r["held"] else "-",
+                _col(trading) if r["traded"] else "-", _col(r["since"] + trading, True)]
+
+    rows = [ev_cells(_esc(_ev_name(c, e)) + _small(_esc(e)), ev[e]) for e in active]
+    if earlier:
+        agg = {"listed": Counter(), "held": 0, "traded": any(ev[e]["traded"] for e in earlier)}
+        for k in ("day", "prior7", "since", "cost", "worth"):
+            agg[k] = sum(ev[e][k] for e in earlier)
+        rows.append(ev_cells(f'{len(earlier)} earlier event{"s" if len(earlier) != 1 else ""}'
+                             + _small("off the list, nothing held"), agg))
+    # All = the top table's own totals (the events split the store's per-market
+    # rewards, each rounded to 4 places, so their sum can differ by a cent)
+    tot = {"listed": Counter(), "held": sum(ev[e]["held"] for e in ev), "traded": bool(pos),
+           "day": c["day_rew"], "prior7": sum(ev[e]["prior7"] for e in ev), "since": c["tot_rew"],
+           "cost": c["tot_cost"], "worth": c["tot_worth"]}
+    for e in ev:
+        tot["listed"].update(ev[e]["listed"])
+    rows.append(ev_cells("<b>All</b>", tot))
+    h.append(f'<h3 style="{S_H3}">By event</h3>')
+    h.append(_tbl(["event", "markets listed", "rewards yesterday", "a day, the 7 days before",
+                   "rewards since launch", "held: cost", "trading (at today's marks)", "net since launch"], rows))
+
+    # the day's fills, in the listed contract's terms
+    frows = []
+    for t, fl in (c.get("fills_day") or {}).items():
+        side = (pos.get(t) or {}).get("side") or (fl[0]["side"] if fl else "yes")
+        v = (vals.get(t) or {}).get("yes")
+        mark = None if v is None else (v if side == "yes" else 1.0 - v) * 100.0
+        for x in fl:
+            bought = x["side"] == side
+            px = x["px"] if bought else 100.0 - x["px"]
+            frows.append((float(x.get("ts") or 0), t, bought, side, px, x["n"], mark))
+    if frows:
+        h.append(f'<h3 style="{S_H3}">Fills yesterday</h3>')
+        h.append(_tbl(["ET", "market", "", "price", "contracts", "$", "now"], [
+            [datetime.fromtimestamp(ts_, imm.ET).strftime("%H:%M"),
+             _esc(_mk_name(c, t)) + _small(_esc(_ev_name(c, events.get(t) or "")) + " &middot; " + _esc(t)),
+             f'{"bought" if bought else "sold back"} {side.upper()}', _cents(px), f"{n:,.0f}",
+             usd(n * px / 100.0, False), _cents(mark) if mark is not None else "-"]
+            for ts_, t, bought, side, px, n, mark in sorted(frows)]))
+    else:
+        h.append(f'<p style="{S_P}">No fills yesterday.</p>')
+
+    # every market: listed now, listed yesterday, or holding a position
+    order = {e: i for i, e in enumerate(active)}
+    mk = sorted(set(cur) | set(per) | {t for t, p in pos.items() if p.get("n", 0) > 0},
+                key=lambda t: (order.get(events.get(t), len(order)), events.get(t) or "",
+                               STATUS_ORDER.index(st.get(t, "delisted")), -(per.get(t) or {}).get("usd", 0.0),
+                               -since.get(t, 0.0), t))
+    mrows, last_e = [], None
+    for t in mk[:MAX_MARKET_ROWS]:
+        e = events.get(t) or ""
+        if e != last_e:
+            n_e = sum(1 for u in mk if (events.get(u) or "") == e)
+            mrows.append(f'{_esc(_ev_name(c, e))} <span style="{S_SMALL};font-weight:400">{n_e} '
+                         f'market{"s" if n_e != 1 else ""}</span>')
+            last_e = e
+        x, lst, s = per.get(t) or {}, cur.get(t) or {}, st.get(t, "delisted")
+        side, px, size = lst.get("side") or x.get("side"), lst.get("px", x.get("px")), lst.get("size", x.get("size"))
+        rung = (f"{side.upper()} {_cents(px)} x {float(size or 0):,.0f}" if side and px is not None and s != "delisted"
+                else "-") + _small(STATUS_WORDS.get(s, s))
+        q = f"quoted {x['quoted'] / x['cycles'] * 100:.0f}% of the day" if x.get("cycles") else "not quoted"
+        p = pos.get(t) or {}
+        worth = p.get("worth")
+        if p.get("n", 0) > 0:
+            held = (f'{p["n"]:,.0f} {p["held_side"].upper()}'
+                    + _small(f'cost {usd(p["cost"], False)}, '
+                             + (f'worth {usd(worth, False)}' if worth is not None else "unpriced")))
+        else:
+            held = "flat" if p else "-"
+        trading = None if (not p or (worth is None and p.get("n", 0) > 0)) else (worth or 0.0) - p["cost"]
+        book = (vals.get(t) or {}).get("book")
+        mrows.append([_esc(_mk_name(c, t)) + _small(_esc(t) + (f" &middot; book {_esc(book)}" if book else "")),
+                      rung, (usd(x.get("usd", 0.0), False) + _small(q)) if x else "-",
+                      usd(since.get(t, 0.0), False), held, _col(trading) if trading is not None else "-",
+                      _col(since.get(t, 0.0) + (trading or 0.0))])
+    h.append(f'<h3 style="{S_H3}">Markets</h3>')
+    h.append(_tbl(["market", "rung now", "rewards yesterday", "since launch", "held",
+                   "trading (at today's marks)", "net since launch"], mrows))
+    if len(mk) > MAX_MARKET_ROWS:
+        h.append(f'<p style="{S_SMALL}">{len(mk) - MAX_MARKET_ROWS} more markets not shown.</p>')
+
+    h.append(f'<h3 style="{S_H3}">New far-dated series for you to approve</h3>')
+    h.append(discover_html(c.get("disc"), now, c.get("disc_err")))
+    h.append(f'<p style="margin:12px 0 0 0;color:{MUTED};font-size:12px">Rewards are the bot\'s own share model '
+             f'over the day (cycle log est_frac x pool, gaps capped at 15 min), not Kalshi\'s credit: Kalshi pays '
+             f'a market only once it banks $1 in its program period, and it has paid ~1.15x the model. Fills are '
+             f'marked at Kalshi\'s mid now, or the settlement; trading is what is held now less what it cost, net '
+             f'of what was sold back, and net since launch adds the rewards since launch. The list: '
+             f'run-logs\\incentive-mm\\cheap_side_books.json, rewritten hourly by cheap_scan.py (task KL '
+             f'cheap-scan); IMM_CHEAP_SIDE=off or an empty list stops it.</p></div>')
+    return "\n".join(h)
+
+
 def subject(c):
     d = datetime.strptime(c["day"], "%Y-%m-%d")
-    net = c["day_rew"] + c["day_fill_worth"] - c["day_fill_cost"]
-    return (f"Cheap-side books {d:%m/%d}: {net:+.2f} (rewards ${c['day_rew']:.2f}, fills "
-            f"${c.get('day_bought_usd', c['day_fill_cost']):.2f}) -- {c['verdict']}"
-            + (f" | {c['n_new']} new series to review" if c.get("n_new") else ""))
+    trading = c["day_fill_worth"] - c["day_fill_cost"]
+    nf = c.get("n_fills_day") or 0
+    fills = f"trading {usd(trading)} on {nf} fill{'s' if nf != 1 else ''}" if nf else "no fills"
+    return (f"Cheap-side books, {d:%a %b} {d.day}: {usd(c['day_rew'] + trading)} net (rewards "
+            f"{usd(c['day_rew'], False)} modelled, {fills}) -- {c['verdict']}; since launch {usd(c['net_all'])}"
+            + (f" | {c['n_new']} new series to approve" if c.get("n_new") else ""))
 
 
 def main(argv=None) -> int:
@@ -492,6 +965,7 @@ def main(argv=None) -> int:
     ap.add_argument("--test", action="store_true", help="send now regardless of the sent-marker; no marker")
     ap.add_argument("--dry", action="store_true", help="build and print only; no email, marker or store")
     ap.add_argument("--day", help="ET day to report (YYYY-MM-DD); default yesterday")
+    ap.add_argument("--html", metavar="FILE", help="also write the email's HTML page to FILE")
     args = ap.parse_args(argv)
     slr.low_priority()
     now = datetime.now(timezone.utc)
@@ -503,7 +977,16 @@ def main(argv=None) -> int:
         return 0
     c = build(day, now)
     text, subj = render(c), subject(c)
+    try:
+        page = render_html(c, now)
+    except Exception as e:  # noqa: BLE001  (the text email still goes out)
+        log(f"! HTML email not built ({e!r}); the text part goes alone")
+        page = None
     log("cheap-side email: " + subj + "\n" + text)
+    if args.html and page:
+        with open(args.html, "w", encoding="utf-8") as fh:
+            fh.write(page)
+        log(f"cheap-side email HTML: {args.html}")
     if args.dry:
         return 0
     try:
@@ -520,7 +1003,7 @@ def main(argv=None) -> int:
     attempts = 1 if args.test else 8
     ok = False
     for attempt in range(1, attempts + 1):
-        ok = alerter.send_message(text, subject=("[TEST] " if args.test else "") + subj)
+        ok = alerter.send_message(text, subject=("[TEST] " if args.test else "") + subj, html=page)
         if ok:
             break
         log(f"cheap-side send attempt {attempt}/{attempts} failed; retry 5min")
