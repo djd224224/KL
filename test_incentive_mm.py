@@ -17288,8 +17288,11 @@ class TestOpenRouterShareFairGate(unittest.TestCase):
                   "KXSTEALTHSHARE-26OCT12-5"):
             self.assertTrue(IncentiveMarketMaker._blocked(t), t)
             self.assertFalse(IncentiveMarketMaker._allowed(t), t)
-        for t in ("KXOPENSOURCESHARE-26OCT10-T70", "KXTOKENUSE-26OCT12-T170"):
-            self.assertFalse(IncentiveMarketMaker._blocked(t), t)
+        self.assertFalse(IncentiveMarketMaker._blocked("KXTOKENUSE-26OCT12-T170"))
+        # Vercel's open-source share is no part of this cut: since 2026-11-29
+        # it is out by its own stop (VERCEL_OSS_STOP), a series pattern block
+        self.assertNotIn("KXOPENSOURCESHARE-", self._saved_block)
+        self.assertTrue(imm.series_pattern_blocked("KXOPENSOURCESHARE"))
 
     def _write(self, mu=2.75, sigma=0.2, p_ident=1.0, complete=False, lag=False,
                version="v1", age_secs=0.0):
@@ -24863,6 +24866,13 @@ class TestVercelTailBids(unittest.TestCase):
         p = mock.patch.object(imm, "VERCEL_TAIL_BID_SERIES", ("KXOPENSOURCESHARE",))
         p.start()
         self.addCleanup(p.stop)
+        # the fixture series is STOPPED since 2026-11-29 (VERCEL_OSS_STOP); the
+        # tail-bid machinery it exercises still covers the *VREQ series
+        q = mock.patch.object(imm, "SERIES_BLOCK_PATTERNS", tuple(
+            p_ for p_ in imm.SERIES_BLOCK_PATTERNS
+            if p_.pattern != imm.VERCEL_OSS_STOP_SERIES))
+        q.start()
+        self.addCleanup(q.stop)
 
     def tearDown(self):
         imm.SERIES_HOUR_MULTS = self._saved_hour_mults
@@ -25226,6 +25236,39 @@ class TestVercelBidEdge(unittest.TestCase):
             bot._estimate_candidate_yield(meta, [])
             self.assertAlmostEqual(meta.est_frac, both / 2, places=6)
             self.assertAlmostEqual(meta.floor_dollars_per_day, floor_both / 2, places=6)
+
+
+class TestVercelOssStop(unittest.TestCase):
+    """KXOPENSOURCESHARE STOPPED (Jack 2026-11-29: "Yes, stop it"): the
+    open-weights token share is pattern-blocked -- a full freeze, positions
+    ride to settlement -- while the rest of the Vercel family quotes on and
+    the fair keeps computing for the scorecard. IMM_VERCEL_OSS_STOP=0 lifts it."""
+
+    T = "KXOPENSOURCESHARE-26DEC03-T66.2"
+
+    def test_the_open_weights_share_is_blocked(self):
+        self.assertTrue(imm.VERCEL_OSS_STOP)
+        self.assertTrue(imm.series_pattern_blocked("KXOPENSOURCESHARE"))
+        self.assertTrue(IncentiveMarketMaker._blocked(self.T))
+        self.assertTrue(IncentiveMarketMaker._blocked("KXOPENSOURCESHARE-26DEC03"))
+        self.assertFalse(IncentiveMarketMaker._allowed(self.T))
+
+    def test_the_rest_of_the_family_is_not(self):
+        # full match: the spend share and the lab series are untouched
+        for s in ("KXOSSPEND", "KXOPENVSPEND", "KXDEEPVREQ", "KXANTHVREQ",
+                  "KXGOOGVREQ", "KXOPENSOURCESHARE2"):
+            self.assertFalse(imm.series_pattern_blocked(s), s)
+            self.assertFalse(IncentiveMarketMaker._blocked(f"{s}-26DEC03-T5P5"), s)
+
+    def test_the_fair_still_knows_the_series(self):
+        self.assertTrue(imm.vercel_series("KXOPENSOURCESHARE"))
+
+    def test_the_switch_lifts_it(self):
+        pats = tuple(p for p in imm.SERIES_BLOCK_PATTERNS
+                     if p.pattern != imm.VERCEL_OSS_STOP_SERIES)
+        with mock.patch.object(imm, "SERIES_BLOCK_PATTERNS", pats):
+            self.assertFalse(imm.series_pattern_blocked("KXOPENSOURCESHARE"))
+            self.assertFalse(IncentiveMarketMaker._blocked(self.T))
 
 
 class TestVercelBlend(unittest.TestCase):

@@ -11257,3 +11257,33 @@ Register-ScheduledTask -TaskName 'KL vercel-blend-fit' -Force `
   - On DEEPVREQ, 2c needs the model 5.8c over a 1c book's mid.
   - Scripts and output: `KL-data\vercel-logger\analysis-2026-11-26-blend-edge\` (`vb_rule_blend.py`).
   - `IMM_VERCEL_BID_EDGE_C` still overrides it.
+
+## 2026-11-29 — KXOPENSOURCESHARE STOPPED: the open-weights token share is pattern-blocked (Jack: "Yes, stop it")
+
+Jack asked "should i stop quoting Open vs. Closed Token Volume (open weights share)" and answered "Yes, stop it".
+`VERCEL_OSS_STOP` (default on) adds `KXOPENSOURCESHARE` to `SERIES_BLOCK_PATTERNS` (full match).
+- **The record** (the dashboard's day archive, rewards + mark-to-market trading):
+
+  | Window | Rewards | Trading | Net |
+  |---|---|---|---|
+  | 9/14-11/28 (lifetime) | $936 | -$870 | +$67 |
+  | 10/05-11/09 | | | +$594 |
+  | 11/10-11/28 (19 days) | $368 | -$921 | -$554 |
+  | 11/24-11/28 (after the 1-min fair) | $104 | -$364 | -$261 |
+
+- **Both sides lost.** Fills since 11/10, valued to settlement or the 11/29 mid: adding bids 18 fills -$598
+  (-28c/ct, at 45-84c mids, which the tail-bid rule does not reach), adding asks 30 fills -$323 (-13c/ct), closes
+  +$160. 16 of 17 events lost on fills. So the asks-only switch (`VERCEL_ASKS_ONLY_SERIES`, the planned 12/01
+  review) would not have fixed it; that review task is disabled.
+- **Why the fixes missed it:** the bid-edge rule and the fair/mid blend skip the open-weights shares. The model
+  scored worse than the book on the one settled event the fair scorecard had logged (26NOV29: Brier 0.155 vs
+  0.122, 313 marks; thin). On 11/28 00:11Z it put 26NOV30-T72.6 at 67% (book 58x67); the strike traded ~1.5c on
+  11/29 with the running share at 65.8.
+- **What a block does:** a full freeze. Resting orders are cancelled, no wind-down orders rest, held positions
+  ride to settlement (all OSS events settle by 12/02 15:00Z). The fair keeps computing, so the fair-marks
+  scorecard and the 12/08 open-weights grade still measure it. KXOSSPEND (share of spend) still quotes.
+- **Cost:** ~$19/day of rewards (the 19-day mean; $36 on 11/28) against ~$48/day of trading losses at the recent rate.
+- **Switch:** `IMM_VERCEL_OSS_STOP=0` quotes it again (env => task-level restart). The startup "vercel gate:"
+  line says "KXOPENSOURCESHARE STOPPED".
+- Tests: TestVercelOssStop; TestVercelTailBids lifts the stop for its OSS fixture; TestOpenRouterShareFairGate
+  checks the stop is a pattern block, not the share cut.

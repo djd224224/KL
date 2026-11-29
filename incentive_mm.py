@@ -6552,6 +6552,27 @@ _TREASURY_TOUCH_LIVE = os.environ.get("IMM_TREASURY_GATE_ENABLE", "1") == "1"
 _TREASURY_TOUCH_RE = re.compile(r"KX(2|5|7|10|30)YRDIR[HL][MW]")
 if not _TREASURY_TOUCH_LIVE:
     SERIES_BLOCK_PATTERNS = SERIES_BLOCK_PATTERNS + (_TREASURY_TOUCH_RE,)
+# KXOPENSOURCESHARE STOPPED (Jack 2026-11-29: "Yes, stop it", on "should i
+# stop quoting Open vs. Closed Token Volume (open weights share)"). Vercel's
+# open-weights token share made ~$0 over its life (9/14-11/28: rewards $936,
+# trading -$870, net +$67, the dashboard's day archive) and lost $554 over
+# 11/10-11/28 (rewards $368, trading -$921). Both sides lost on its fills
+# valued to settlement or the 11/29 mid: 18 adding bids -$598 (-28c/ct, at
+# 45-84c mids the tail-bid rule does not reach), 30 adding asks -$323
+# (-13c/ct) -- so the asks-only switch would not have fixed it -- and 16 of
+# 17 events lost on fills. The bid-edge rule and the fair/mid blend skip the
+# open-weights shares, and the model scored worse than the book on the one
+# settled event the fair scorecard had logged (26NOV29: Brier 0.155 vs
+# 0.122 over 313 marks). A series block is a full freeze: resting orders are
+# cancelled, no wind-down orders rest, held positions ride to settlement.
+# The fair keeps computing, so the scorecard and the 12/08 open-weights
+# grade still measure it. KXOSSPEND (share of spend) is not touched.
+# IMM_VERCEL_OSS_STOP=0 quotes it again.
+VERCEL_OSS_STOP = os.environ.get("IMM_VERCEL_OSS_STOP", "1") == "1"
+VERCEL_OSS_STOP_SERIES = "KXOPENSOURCESHARE"
+if VERCEL_OSS_STOP:
+    SERIES_BLOCK_PATTERNS = SERIES_BLOCK_PATTERNS + (
+        re.compile(VERCEL_OSS_STOP_SERIES),)
 # ENDORSEMENTS (Jack 2026-11-26: "going forward, endorsements like
 # KXMACRONENDORSE27-27APR18 should not quote as part of politics since they
 # can be picked off easily"). An endorsement is one announcement -- a post, a
@@ -16193,6 +16214,8 @@ _CONFIG_CODE_KNOBS = (
     "MORT_FAIR_REFRESH_SECS", "MORT_CUTOFF_BUFFER_DAYS", "MORT_SIZE_MULT",
     # hand-named events (2026-11-26)
     "NAMED_EVENTS_ENABLE", "NAMED_EVENTS",
+    # KXOPENSOURCESHARE stopped (2026-11-29)
+    "VERCEL_OSS_STOP",
     # endorsements blocked (2026-11-26)
     "ENDORSE_BLOCK", "ENDORSE_TITLE_SERIES",
     # elections x3 for a week (2026-11-26; any vote date, not on a wave, 2026-11-27)
@@ -51637,6 +51660,8 @@ class IncentiveMarketMaker:
                    else "; bids over the fair's edge allowed (IMM_VERCEL_BID_EDGE=0)")
                 + (f"; asks only on {','.join(VERCEL_ASKS_ONLY_SERIES)}"
                    if VERCEL_ASKS_ONLY_SERIES else "")
+                + (f"; {VERCEL_OSS_STOP_SERIES} STOPPED (blocked, positions ride to settlement; IMM_VERCEL_OSS_STOP=0 quotes it)"
+                   if VERCEL_OSS_STOP else "")
                 + ("; the band, the fair's edge, leads and closes read the model "
                    "blended with the book's mid, w: " + vercel_blend_desc()
                    + f" (file {VERCEL_BLEND_FILE}; decided reads the model)"
