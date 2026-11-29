@@ -11287,3 +11287,49 @@ Jack asked "should i stop quoting Open vs. Closed Token Volume (open weights sha
   line says "KXOPENSOURCESHARE STOPPED".
 - Tests: TestVercelOssStop; TestVercelTailBids lifts the stop for its OSS fixture; TestOpenRouterShareFairGate
   checks the stop is a pattern block, not the share cut.
+
+## 2026-11-29 — Correlated exposure groups (rain / snow by month, party by cycle, one candidate across states)
+
+Jack: "yes build a mechanism more generally on families with correlated exposures e.g. weather like rain, snow, politics like a blue wave, or a specific person winning many states".
+
+- **Why:** the caps were per market and per event, and nothing saw risk spread across events.
+  - December's monthly rain (11/27-29) sold 13,258 YES across 50 strikes in 18 cities, and no cap came near binding. The fills were -$923 at the 11/29 19:45Z books, against ~$1,031 of modelled reward.
+  - The guided fair (22:00Z 11/28) halved the loss per contract (-7.7c to -4.1c), but all 42 fills after it were asks.
+- **Groups (`corr_groups`)**, each market signed by which way its YES moves with the group's factor:
+
+  | Group | Members | Sign |
+  |---|---|---|
+  | `rain:<YYYY-MM>` | every US KXRAIN market dated that month | +1 |
+  | `snow:<YYYY-MM>` | snow monthly and the snow-day holidays (KXSNOWDAYS ranges are out) | +1 |
+  | `party:<YYYY>` | KXHOUSERACE / KXPRESSTATE / KXSENATERACE / KXGOVRACE `-D`/`-R` | +1 / -1 |
+  | | CONTROLH / CONTROLS / KXPRESPARTY | +1 / -1 |
+  | | "at least N seats" counts (D / R) | +1 / -1 |
+  | | KXDSENATESEATS above / below ("exactly" is out) | +1 / -1 |
+  | | KX*PARTYCOMBO DEM / REP | +1 / -1 |
+  | `person:<YYYY>:<CODE>` | primaries, delegate counts, nomination, presidency | +1 |
+
+- **Stress:** the bot's own book (pnl.pos) when every member moves the kind's shock each way, clipped at 0 / 100.
+
+  | Kind | Shock | Cap |
+  |---|---|---|
+  | rain | 20c | $1,000 |
+  | snow | 20c | $1,000 |
+  | party | 20c | $5,000 |
+  | person | 100c (full move) | $3,000 |
+
+- **Gate:** after the skew, the side that adds to a group's loss rests no more than the room left at its own move per contract. At the cap it rests nothing anywhere in the group.
+  - A close of the market's own position always passes.
+  - Fills alone count, so one cycle's sweep can overshoot.
+  - Pads stay out.
+- **Watch:**
+  - The log line "corr group <key>: <move> by <shock>c would lose $X, at or over its $Y cap".
+  - `run-logs/incentive-mm/corr_groups.json`: each group's pnl_up / pnl_down, cap, blocked sides, and the markets cut last cycle.
+  - The startup line "corr groups: ON -- ...".
+- **Switches:**
+  - `IMM_CORR_GROUPS=dry` logs only; `=off` skips it.
+  - `IMM_CORR_<KIND>_SHOCK_C` / `_CAP` set a kind; a cap <= 0 turns it off.
+  - `IMM_CORR_GROUP_CAPS="person:2028:RDES=5000"` sets one group; 0 = no cap.
+- **Caps chosen:**
+  - Rain $1,000, replayed on the December fills (scratch replay_gate.py): it binds 11/28 08:46Z and cuts 7,180 contracts, worth -$489 at the 11/29 books, against ~$217 of modelled ask-side reward. $1,500 would bind 01:09Z 11/29, cut 4,433 (-$183) and give up ~$42.
+  - On the 11/29 book, RDES (-$7.3k on a sweep, $13/day of reward) and PBUT (-$4.4k, $12/day) bind. The party book (-$3.9k on a 20c move toward R) does not.
+- **Tests:** TestCorrGroups (15).

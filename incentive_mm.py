@@ -3705,6 +3705,283 @@ def event_cap_contracts(event_ticker: str) -> float:
     # (a Zillow far month's x5 too: THE FAR MONTHS, home_far_mult)
     return (MAX_EVENT_CONTRACTS * applied_mention_mult(series)
             * globals().get("home_far_mult", lambda t: 1.0)(event_ticker))
+
+
+# CORRELATED EXPOSURE GROUPS (Jack 2026-11-29: "build a mechanism more generally
+# on families with correlated exposures e.g. weather like rain, snow, politics
+# like a blue wave, or a specific person winning many states"). The caps above are
+# per market and per event; nothing saw risk spread across events. December's
+# monthly rain (11/27-29) sold 13,258 YES and bought 984 across 50 strikes in 18
+# cities -- one bet that December is drier than the book -- and no per-strike
+# (2,250) or per-city cap came near binding; the fills were -$923 at the 11/29
+# 19:45Z books against ~$1,031 of modelled reward. The same 11/29 book held
+# 8,750 short YES on one candidate across 32 state primaries (-$7.3k if he
+# sweeps) and 36k blue-signed contracts on the 2028 races.
+#
+# A GROUP is markets whose YES moves together with one factor, each with the
+# sign its YES takes (corr_groups):
+#   rain:<YYYY-MM>   every US KXRAIN market dated that month (monthly, daily,
+#                    holiday, period: YES = wetter, +1)
+#   snow:<YYYY-MM>   monthly snowfall and the snow-day holiday series (+1); the
+#                    KXSNOWDAYS day-count ranges are left out (a range is not one
+#                    direction)
+#   party:<YYYY>     that cycle's party book: race / state / control markets by
+#                    their -D (+1) / -R (-1) segment, the "at least N seats"
+#                    counts (D +1, R -1), KXDSENATESEATS' above / below (the
+#                    "exactly N" brackets left out), the party x CPI / S&P combos
+#   person:<YYYY>:<CODE>  one candidate's primaries, delegate counts, nomination
+#                    and presidency markets (+1)
+# Its STRESS is the bot's own book (self.pnl.pos, as the event cap counts it)
+# under the factor moving each way: every member moves the kind's shock
+# (CORR_KINDS, cents, clipped at 0 / 100 from its mark) in its sign's direction,
+# and the stress is the summed P&L. Once a direction's loss reaches the kind's
+# cap (dollars), the side that adds to it rests nothing anywhere in the group;
+# below the cap, each market's adding side rests no more than the room left at
+# its own move per contract. The other side is untouched, and a market's close
+# of its OWN position is never held back (as with the event cap, 2026-11-26).
+# Fills alone count -- resting size does not -- so a sweep inside one cycle can
+# overshoot by what it fills; the gate stops the next. Pads stay out (a 1c / 99c
+# pad's worst case is ~1c a contract, as the event cap counts them).
+# Status: STATUS_DIR/corr_groups.json (each group's stress, cap, blocked sides,
+# the markets cut). IMM_CORR_GROUPS=dry computes and logs without cutting, =off
+# skips it; IMM_CORR_<KIND>_SHOCK_C / _CAP set a kind (a cap <= 0 turns the kind
+# off); IMM_CORR_GROUP_CAPS="person:2028:RDES=5000,rain:2026-12=0" sets one group
+# (0 = no cap for it).
+CORR_GROUPS_MODE = os.environ.get("IMM_CORR_GROUPS", "on").strip().lower()
+if CORR_GROUPS_MODE not in ("on", "dry", "off"):
+    CORR_GROUPS_MODE = "on"
+# kind -> (shock cents, cap dollars). A person's group takes the full move: the
+# candidate who wins the nomination wins most of the states. Rain at $1,000: the
+# gate replayed on the December fills (scratch replay_gate.py, marks from
+# fair_marks) first binds 11/28 08:46Z and cuts 7,180 of the 13,258 sold, which
+# were worth -$489 at the 11/29 19:45Z books, against ~$217 of ask-side reward
+# for the 20 h left (modelled: half of $515/day); at $1,500 it binds 01:09Z
+# 11/29 and cuts 4,433 (-$183, ~$42). At $3,000 a person, two bind on the
+# 11/29 book: RDES (-$7.3k on a sweep; $13/day of reward 11/15-28) and PBUT
+# (-$4.4k; $12/day). The party book (-$3.9k on a 20c move toward R) does not.
+CORR_KINDS: Dict[str, Tuple[float, float]] = {
+    k: (_env_float(f"IMM_CORR_{k.upper()}_SHOCK_C", s), _env_float(f"IMM_CORR_{k.upper()}_CAP", c))
+    for k, (s, c) in (("rain", (20.0, 1000.0)), ("snow", (20.0, 1000.0)),
+                      ("party", (20.0, 5000.0)), ("person", (100.0, 3000.0)))}
+
+
+def _parse_corr_group_caps(spec: str) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    for part in (spec or "").split(","):
+        k, _, v = part.strip().partition("=")
+        try:
+            if k.strip() and v.strip():
+                out[k.strip()] = float(v)
+        except ValueError:
+            continue
+    return out
+
+
+CORR_GROUP_CAPS = _parse_corr_group_caps(os.environ.get("IMM_CORR_GROUP_CAPS", ""))
+CORR_STATUS_FILE = "corr_groups.json"
+CORR_STATUS_SECS = 300.0
+_CORR_PARTY_RACE = frozenset({"KXHOUSERACE", "KXPRESSTATE", "KXSENATERACE", "KXGOVRACE"})
+_CORR_PARTY_CONTROL = frozenset({"CONTROLH", "CONTROLS", "KXPRESPARTY"})
+_CORR_SEATS_AT_LEAST = {"KXSENATESEATSD": 1, "KXSENATESEATSR": -1,
+                        "KXHOUSESEATSD": 1, "KXHOUSESEATSR": -1}
+_CORR_SEATS_ABOVE_BELOW = {"KXDSENATESEATS": 1, "KXRSENATESEATS": -1,
+                           "KXDHOUSESEATS": 1, "KXRHOUSESEATS": -1}
+_CORR_PARTY_COMBO_RE = re.compile(r"KX[A-Z]+PARTYCOMBO")
+_CORR_PERSON = frozenset({"KXDPRESPRIMARY", "KXRPRESPRIMARY", "KXDPRESDELEGATE",
+                          "KXRPRESDELEGATE", "KXPRESNOMD", "KXPRESNOMR", "KXPRESPERSON"})
+_CORR_SNOW_DAY_NAMED = frozenset({"KXSNOWNYE", "KXSNOWCHRISTMAS", "KXSNOWTHANKSGIVING"})
+_CORR_PARTY_SEG = {"D": 1, "DEM": 1, "R": -1, "REP": -1}
+_CORR_MONTHS = {m: i for i, m in enumerate(
+    ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"), 1)}
+_CORR_YYMON_RE = re.compile(r"(\d{2})([A-Z]{3})")
+_CORR_DDMONYY_RE = re.compile(r"(\d{2})([A-Z]{3})(\d{2})")
+_CORR_YYMMDD_RE = re.compile(r"(\d{2})(\d{2})(\d{2})")
+_CORR_YY_RE = re.compile(r"(\d{2})")
+
+
+def _corr_wx_month(seg: str) -> Optional[str]:
+    """YYYY-MM of a weather ticker's date segment: 26DEC (a month), 25DEC26 (a
+    day, written day first as the rain / snow tickers are), 261031 (a daily);
+    None off those shapes."""
+    m = _CORR_YYMON_RE.fullmatch(seg)
+    if m and m.group(2) in _CORR_MONTHS:
+        return f"20{m.group(1)}-{_CORR_MONTHS[m.group(2)]:02d}"
+    m = _CORR_DDMONYY_RE.fullmatch(seg)
+    if m and m.group(2) in _CORR_MONTHS:
+        return f"20{m.group(3)}-{_CORR_MONTHS[m.group(2)]:02d}"
+    m = _CORR_YYMMDD_RE.fullmatch(seg)
+    if m and 1 <= int(m.group(2)) <= 12:
+        return f"20{m.group(1)}-{m.group(2)}"
+    return None
+
+
+def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
+    """The correlated-exposure groups a market belongs to, each with the sign of
+    its YES against the group's factor (+1 moves with it, -1 against); () for
+    a market in none. See CORRELATED EXPOSURE GROUPS."""
+    p = (ticker or "").split("-")
+    s = p[0]
+    if len(p) < 2:
+        return ()
+    if s in _CORR_PARTY_RACE:            # KXHOUSERACE-AZ06-28-D
+        if len(p) == 4 and p[2].isdigit() and len(p[2]) == 2 and p[3] in _CORR_PARTY_SEG:
+            return ((f"party:20{p[2]}", _CORR_PARTY_SEG[p[3]]),)
+        return ()
+    if s in _CORR_PARTY_CONTROL:         # CONTROLH-2028-R
+        if len(p) == 3 and p[1].isdigit() and len(p[1]) == 4 and p[2] in _CORR_PARTY_SEG:
+            return ((f"party:{p[1]}", _CORR_PARTY_SEG[p[2]]),)
+        return ()
+    if s in _CORR_SEATS_AT_LEAST:        # KXSENATESEATSD-29-51: at least 51 after the 2028 vote
+        if len(p) == 3 and p[1].isdigit() and len(p[1]) == 2 and p[2].isdigit():
+            return ((f"party:{2000 + int(p[1]) - 1}", _CORR_SEATS_AT_LEAST[s]),)
+        return ()
+    if s in _CORR_SEATS_ABOVE_BELOW:     # KXDSENATESEATS-29-A56 / -B45 (-E45 exactly: out)
+        if len(p) == 3 and p[1].isdigit() and len(p[1]) == 2 and p[2][:1] in ("A", "B") \
+                and p[2][1:].isdigit():
+            return ((f"party:{2000 + int(p[1]) - 1}",
+                     _CORR_SEATS_ABOVE_BELOW[s] * (1 if p[2][0] == "A" else -1)),)
+        return ()
+    if _CORR_PARTY_COMBO_RE.fullmatch(s):  # KXCPIPARTYCOMBO-30MAR-DEM-GE4.0: "a Democrat wins in 2028 AND ..."
+        m = _CORR_YY_RE.match(p[1])
+        if len(p) >= 3 and m and p[2] in _CORR_PARTY_SEG:
+            y = 2000 + int(m.group(1))
+            y = y - (y % 4) if y % 4 else y - 4      # the presidential vote before the data date
+            return ((f"party:{y}", _CORR_PARTY_SEG[p[2]]),)
+        return ()
+    if s in _CORR_PERSON:                # KXDPRESPRIMARY-28AL-WMOO, KXPRESNOMD-28-WMOO
+        m = _CORR_YY_RE.match(p[1])
+        if len(p) == 3 and m and p[2].isalnum():
+            return ((f"person:20{m.group(1)}:{p[2]}", 1),)
+        return ()
+    if s.startswith("KXRAIN"):
+        if rain_daily_intl_series(s):    # a non-US station: another sky
+            return ()
+        mo = _corr_wx_month(p[1])
+        return ((f"rain:{mo}", 1),) if mo else ()
+    if s in _CORR_SNOW_DAY_NAMED or globals().get("snow_monthly_series", lambda x: False)(s) \
+            or globals().get("snow_day_series", lambda x: False)(s):
+        if globals().get("snow_days_series", lambda x: False)(s):
+            return ()                    # day-count ranges: no one direction
+        mo = _corr_wx_month(p[1])
+        return ((f"snow:{mo}", 1),) if mo else ()
+    return ()
+
+
+def corr_kind(key: str) -> str:
+    return key.split(":", 1)[0]
+
+
+def _corr_kind_on(key: str) -> bool:
+    s, c = CORR_KINDS.get(corr_kind(key), (0.0, 0.0))
+    return s > 0 and c > 0
+
+
+def corr_shock_c(key: str) -> float:
+    return CORR_KINDS.get(corr_kind(key), (0.0, 0.0))[0]
+
+
+def corr_cap(key: str) -> float:
+    """A group's cap in dollars (CORR_GROUP_CAPS, else its kind's); <= 0 = none."""
+    if key in CORR_GROUP_CAPS:
+        return CORR_GROUP_CAPS[key]
+    return CORR_KINDS.get(corr_kind(key), (0.0, 0.0))[1]
+
+
+def corr_move_c(sign: int, direction: int, mark_c: float, shock_c: float) -> float:
+    """How many cents a member moves when its group's factor moves `direction`
+    (+1 / -1): the shock toward 100 when its YES rides with that move, toward 0
+    when against, clipped by how far its mark sits from that end."""
+    m = min(100.0, max(0.0, float(mark_c)))
+    room = (100.0 - m) if sign * direction > 0 else m
+    return max(0.0, min(float(shock_c), room))
+
+
+def corr_group_stress(pos: Dict[str, float], mark) -> Dict[str, dict]:
+    """{group: {"up": $, "down": $, "net": signed contracts, "n": markets}} for a
+    YES position book: up / down = the book's P&L when the factor moves each
+    way (each member by corr_move_c from mark(ticker)). Groups whose kind is off
+    (shock or cap <= 0) are left out."""
+    out: Dict[str, dict] = {}
+    for t, q in pos.items():
+        if abs(q) < 1.0:
+            continue
+        gs = corr_groups(t)
+        if not gs:
+            continue
+        mk = mark(t)
+        for key, s in gs:
+            if not _corr_kind_on(key):
+                continue
+            shock = corr_shock_c(key)
+            g = out.setdefault(key, {"up": 0.0, "down": 0.0, "net": 0.0, "n": 0})
+            g["up"] += q * s * corr_move_c(s, 1, mk, shock) / 100.0
+            g["down"] -= q * s * corr_move_c(s, -1, mk, shock) / 100.0
+            g["net"] += q * s
+            g["n"] += 1
+    return out
+
+
+def corr_blocked_dirs(key: str, g: Optional[dict]) -> Tuple[int, ...]:
+    """The directions (+1 / -1) in which a group's loss has reached its cap."""
+    cap = corr_cap(key)
+    if cap <= 0 or not g or not _corr_kind_on(key):
+        return ()
+    return tuple(d for d in (1, -1) if cap + g["up" if d > 0 else "down"] <= 0)
+
+
+def corr_side_rooms(ticker: str, mark_c: float, stress: Dict[str, dict]
+                    ) -> Tuple[float, float]:
+    """(buy, sell) contracts this market may still add to its groups' stress:
+    for each group and direction, the cap less the loss so far, at this
+    market's move per contract; inf where no group binds. A sale adds loss in
+    the direction its YES rises with, a buy in the other."""
+    buy = sell = math.inf
+    for key, s in corr_groups(ticker):
+        cap, shock = corr_cap(key), corr_shock_c(key)
+        if cap <= 0 or not _corr_kind_on(key):
+            continue
+        g = stress.get(key) or {}
+        for d in (1, -1):
+            mv = corr_move_c(s, d, mark_c, shock)
+            if mv <= 0:
+                continue
+            n = max(0.0, cap + g.get("up" if d > 0 else "down", 0.0)) / (mv / 100.0)
+            if s * d > 0:
+                sell = min(sell, n)
+            else:
+                buy = min(buy, n)
+    return buy, sell
+
+
+def corr_dir_label(key: str, direction: int) -> str:
+    """The factor move a direction names, for the logs."""
+    k = corr_kind(key)
+    if k == "rain":
+        return "wetter" if direction > 0 else "drier"
+    if k == "snow":
+        return "snowier" if direction > 0 else "less snow"
+    if k == "party":
+        return "toward D" if direction > 0 else "toward R"
+    if k == "person":
+        code = key.rsplit(":", 1)[-1]
+        return f"{code} rises" if direction > 0 else f"{code} fades"
+    return "up" if direction > 0 else "down"
+
+
+def corr_groups_desc() -> str:
+    """The startup line's account of the groups in force."""
+    if CORR_GROUPS_MODE == "off":
+        return "OFF (IMM_CORR_GROUPS=off)"
+    kinds = "; ".join(
+        f"{k} {s:g}c ${c:,.0f}" if c > 0 and s > 0 else f"{k} off"
+        for k, (s, c) in CORR_KINDS.items())
+    extra = (", groups " + ",".join(f"{k}=${v:,.0f}" for k, v in sorted(CORR_GROUP_CAPS.items()))
+             if CORR_GROUP_CAPS else "")
+    return (f"{CORR_GROUPS_MODE.upper()} -- {kinds}{extra} (shock, cap on the loss "
+            f"if the whole group moves against the book; at the cap the adding "
+            f"side rests nothing in the group, closes pass; {CORR_STATUS_FILE})")
+
+
 COLLATERAL_BUDGET = _env_float("IMM_COLLATERAL_BUDGET", 1000.0)  # $ resting + inventory
 # Selection reserves worst-case (full two-sided ladder at the touch) collateral
 # per market, but skew / one-sided books / churn / partial fills mean only a
@@ -16239,6 +16516,8 @@ _CONFIG_CODE_KNOBS = (
     "NAMED_EVENTS_ENABLE", "NAMED_EVENTS",
     # KXOPENSOURCESHARE stopped (2026-11-29)
     "VERCEL_OSS_STOP",
+    # correlated exposure groups (2026-11-29)
+    "CORR_GROUPS_MODE", "CORR_KINDS", "CORR_GROUP_CAPS",
     # endorsements blocked (2026-11-26)
     "ENDORSE_BLOCK", "ENDORSE_TITLE_SERIES",
     # elections x3 for a week (2026-11-26; any vote date, not on a wave, 2026-11-27)
@@ -32442,6 +32721,12 @@ class IncentiveMarketMaker:
         self._ladders: Dict[str, Tuple[str, ...]] = {}
         self._comp_own: Dict[str, List[Tuple[str, int, float]]] = {}
         self._comp_lead_px: Dict[str, Tuple[Optional[int], Optional[int], int]] = {}
+        # CORRELATED EXPOSURE GROUPS: the (group, direction) pairs at their cap
+        # as last logged, the sides the last full cycle cut (ticker -> (bid,
+        # ask) contracts held back), and when the status file was last written
+        self._corr_blocked: Set[Tuple[str, int]] = set()
+        self._corr_cut: Dict[str, Tuple[float, float]] = {}
+        self._corr_status_at = 0.0
         self._comp_lead_noted: Dict[Tuple[str, str], Optional[int]] = {}
         # BOOK LEAD PULL: (ticker, side) -> (its book lead's price, where the
         # rest of the side reached the lead's size when it took that price --
@@ -32980,6 +33265,70 @@ class IncentiveMarketMaker:
                 self._sink_muted.add("book_depth")
                 self._book_buf = []
                 log(f"{self.tag} ! book-depth log muted for the rest of this run")
+
+    def _corr_mark(self, t: str, meta: Optional["MarketMeta"] = None) -> float:
+        """A market's YES mark for the group stress (CORRELATED EXPOSURE
+        GROUPS): the last cycle's mid, else its meta's, else its held mark,
+        else the bot's own cost, else 50."""
+        m = self.state.prev_mid.get(t)
+        if m is None and meta is not None:
+            m = meta.mid_cents
+        if m is None:
+            m = getattr(self.state, "last_mark", {}).get(t)
+        if m is None:
+            m = self.pnl.avg.get(t)
+        return 50.0 if m is None else float(m)
+
+    def _corr_note(self, stress: Dict[str, dict], now_ts: float) -> None:
+        """Log each group direction reaching or leaving its cap, and write the
+        status file (CORR_STATUS_FILE) on a change or every CORR_STATUS_SECS."""
+        blocked = {(k, d) for k, g in stress.items() for d in corr_blocked_dirs(k, g)}
+        for k, d in sorted(blocked - self._corr_blocked):
+            g = stress[k]
+            loss = -g["up" if d > 0 else "down"]
+            log(f"{self.tag} corr group {k}: {corr_dir_label(k, d)} by "
+                f"{corr_shock_c(k):g}c would lose ${loss:,.0f}, at or over its "
+                f"${corr_cap(k):,.0f} cap ({g['n']} markets held, net "
+                f"{g['net']:+,.0f} signed) -- the side that adds to it "
+                + ("rests nothing in the group" if CORR_GROUPS_MODE == "on"
+                   else "WOULD rest nothing (IMM_CORR_GROUPS=dry)"))
+        for k, d in sorted(self._corr_blocked - blocked):
+            log(f"{self.tag} corr group {k}: {corr_dir_label(k, d)} back under "
+                f"its cap -- that side quotes again")
+        changed = blocked != self._corr_blocked
+        self._corr_blocked = blocked
+        if changed or now_ts - self._corr_status_at >= CORR_STATUS_SECS:
+            self._corr_status_at = now_ts
+            self._write_corr_status(stress, now_ts)
+
+    def _write_corr_status(self, stress: Dict[str, dict], now_ts: float) -> None:
+        """STATUS_DIR/CORR_STATUS_FILE: every group's stress, cap and blocked
+        directions, and the sides the last full cycle cut."""
+        groups = {}
+        for k, g in sorted(stress.items()):
+            groups[k] = {
+                "markets": g["n"], "net_signed": round(g["net"], 1),
+                "pnl_up": round(g["up"], 2), "pnl_down": round(g["down"], 2),
+                "up_is": corr_dir_label(k, 1), "down_is": corr_dir_label(k, -1),
+                "shock_c": corr_shock_c(k), "cap": corr_cap(k),
+                "blocked": [corr_dir_label(k, d) for d in corr_blocked_dirs(k, g)]}
+        cut = {t: {"bid_cut": round(b, 1), "ask_cut": round(a, 1),
+                   "groups": [k for k, _ in corr_groups(t)]}
+               for t, (b, a) in sorted(self._corr_cut.items())}
+        payload = {
+            "generated_at": datetime.fromtimestamp(now_ts, timezone.utc).isoformat(),
+            "mode": CORR_GROUPS_MODE,
+            "kinds": {k: {"shock_c": sc, "cap": c} for k, (sc, c) in CORR_KINDS.items()},
+            "group_caps": dict(CORR_GROUP_CAPS), "groups": groups, "cut": cut}
+        path = os.path.join(STATUS_DIR, CORR_STATUS_FILE)
+        try:
+            os.makedirs(STATUS_DIR, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=1)
+            os.replace(tmp, path)
+        except OSError as e:
+            log(f"{self.tag} ! corr groups status write failed: {e!r}")
 
     def _gskip(self, t: str, guard: str, inputs=None, book=None) -> None:
         """Record that the managed loop leaves `t` at `guard` this cycle -- a
@@ -45461,6 +45810,23 @@ class IncentiveMarketMaker:
         for t, meta in managed.items():
             event_markets_left[meta.event_ticker] = \
                 event_markets_left.get(meta.event_ticker, 0) + 1
+        # CORRELATED EXPOSURE GROUPS (corr_group_stress): each group's stress on
+        # the bot's own book at the last marks; the quote loop holds back the
+        # side that adds to a group at its cap (corr_side_rooms)
+        corr_stress: Optional[Dict[str, dict]] = None
+        if CORR_GROUPS_MODE in ("on", "dry"):
+            try:
+                corr_stress = corr_group_stress(
+                    self.pnl.pos, lambda _t: self._corr_mark(_t, managed.get(_t)))
+                self._corr_note(corr_stress, now_ts)
+            except Exception as e:      # never costs the cycle: no group gate
+                corr_stress = None
+                if not getattr(self, "_corr_err_logged", False):
+                    self._corr_err_logged = True
+                    log(f"{self.tag} ! corr groups failed ({e!r}); no group gate "
+                        f"this cycle (logged once)")
+            if not fast_only:
+                self._corr_cut = {}
 
         desired: List[Quote] = []
         blind: Set[str] = set()
@@ -47335,6 +47701,20 @@ class IncentiveMarketMaker:
             room_sell = skewed_side_room(room_sell, skew_a, accumulating=skew_a < 0,
                                          side_max=side_max_ask,
                                          soft=sk_soft, hard=sk_hard)
+            # CORRELATED EXPOSURE GROUPS: the side that adds to a group's stress
+            # rests no more than the room the group has left at this market's
+            # move per contract -- nothing at the cap. A close of this market's
+            # OWN position is never held back (reduce-only rests closes alone).
+            if corr_stress is not None and not reduce_only:
+                _cb, _cs = corr_side_rooms(t, self._corr_mark(t, meta), corr_stress)
+                if own_pos <= -1:
+                    _cb = max(_cb, -own_pos)
+                elif own_pos >= 1:
+                    _cs = max(_cs, own_pos)
+                if _cb < room_buy or _cs < room_sell:
+                    self._corr_cut[t] = (max(0.0, room_buy - _cb), max(0.0, room_sell - _cs))
+                    if CORR_GROUPS_MODE == "on":
+                        room_buy, room_sell = min(room_buy, _cb), min(room_sell, _cs)
             if reduce_only:
                 # Only the reducing side, and never more than would flatten our
                 # OWN book (a +5 position must not sell 35 and flip short 30).
@@ -51771,6 +52151,7 @@ class IncentiveMarketMaker:
                 + f", file {VERCEL_FAIR_FILE}")
         else:
             log("vercel gate: OFF -- the Vercel series are not enrolled")
+        log(f"corr groups: {corr_groups_desc()}")
         if YT2_ENABLE and YT2_ENDED:
             log(f"yt2 pilot: ENDED 2026-10-22 -- {','.join(sorted(YT2_SERIES))} "
                 f"blocked, positions ride (IMM_YT2_ENDED=0 brings it back)")

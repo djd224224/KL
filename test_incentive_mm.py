@@ -25280,6 +25280,222 @@ class TestVercelBidEdge(unittest.TestCase):
             self.assertAlmostEqual(meta.floor_dollars_per_day, floor_both / 2, places=6)
 
 
+class TestCorrGroups(unittest.TestCase):
+    """CORRELATED EXPOSURE GROUPS (Jack 2026-11-29: "build a mechanism more
+    generally on families with correlated exposures e.g. weather like rain,
+    snow, politics like a blue wave, or a specific person winning many
+    states"): December's rain sold 13,258 YES across 50 strikes in 18 cities
+    with no per-strike or per-city cap near binding."""
+
+    G = "KXGOOD-99DEC31-A"          # the fake client's 49 x 51 market
+    HELD = "KXHELDG-99DEC31-B"       # a held member on ANOTHER event
+
+    def test_weather_membership(self):
+        g = imm.corr_groups
+        self.assertEqual(g("KXRAINLAXM-26DEC-4"), (("rain:2026-12", 1),))
+        self.assertEqual(g("KXRAINCHRISTMAS-25DEC26-ABQ"), (("rain:2026-12", 1),))
+        self.assertEqual(g("KXRAINDNYC-261031-0"), (("rain:2026-10", 1),))
+        self.assertEqual(g("KXRAINSNYC-03OCT26-04OCT26-T1"), (("rain:2026-10", 1),))
+        self.assertEqual(g("KXSNOWNYE-31DEC26-SEA"), (("snow:2026-12", 1),))
+        self.assertEqual(g("KXSNOWCHRISTMAS-25DEC26-DEN"), (("snow:2026-12", 1),))
+        with mock.patch.object(imm, "snow_monthly_series", lambda s: s == "KXDENSNOWM"):
+            self.assertEqual(g("KXDENSNOWM-26DEC-T5"), (("snow:2026-12", 1),))
+        # day-count ranges have no one direction
+        with mock.patch.object(imm, "snow_days_series", lambda s: s == "KXSNOWDAYS"), \
+                mock.patch.object(imm, "snow_day_series", lambda s: s == "KXSNOWDAYS"):
+            self.assertEqual(g("KXSNOWDAYS-01DEC26-01APR27-DEN"), ())
+        # a non-US station is another sky
+        with mock.patch.object(imm, "rain_daily_intl_series", lambda s: s == "KXRAINDPARIS"):
+            self.assertEqual(g("KXRAINDPARIS-261225-0"), ())
+            self.assertEqual(g("KXRAINDNYC-261225-0"), (("rain:2026-12", 1),))
+
+    def test_party_membership_and_signs(self):
+        g = imm.corr_groups
+        self.assertEqual(g("KXHOUSERACE-AR02-28-D"), (("party:2028", 1),))
+        self.assertEqual(g("KXHOUSERACE-AZ09-28-R"), (("party:2028", -1),))
+        self.assertEqual(g("KXPRESSTATE-AK-28-D"), (("party:2028", 1),))
+        self.assertEqual(g("KXSENATERACE-TX-30-R"), (("party:2030", -1),))
+        self.assertEqual(g("KXGOVRACE-VA-29-D"), (("party:2029", 1),))
+        self.assertEqual(g("CONTROLH-2028-R"), (("party:2028", -1),))
+        self.assertEqual(g("CONTROLS-2028-D"), (("party:2028", 1),))
+        self.assertEqual(g("KXPRESPARTY-2032-D"), (("party:2032", 1),))
+        # "at least N seats after the vote": the Congress's first year less one
+        self.assertEqual(g("KXSENATESEATSD-29-51"), (("party:2028", 1),))
+        self.assertEqual(g("KXSENATESEATSD-27-51"), (("party:2026", 1),))
+        self.assertEqual(g("KXHOUSESEATSR-29-175"), (("party:2028", -1),))
+        self.assertEqual(g("KXDSENATESEATS-29-A56"), (("party:2028", 1),))
+        self.assertEqual(g("KXDSENATESEATS-29-B45"), (("party:2028", -1),))
+        self.assertEqual(g("KXDSENATESEATS-29-E45"), ())        # exactly 45: a bracket
+        self.assertEqual(g("KXCPIPARTYCOMBO-30MAR-DEM-GE4.0"), (("party:2028", 1),))
+        self.assertEqual(g("KXINXPARTYCOMBO-30JAN-REP-GE20"), (("party:2028", -1),))
+
+    def test_person_membership(self):
+        g = imm.corr_groups
+        self.assertEqual(g("KXDPRESPRIMARY-28AL-WMOO"), (("person:2028:WMOO", 1),))
+        self.assertEqual(g("KXDPRESPRIMARY-28AZ-WMOO"), (("person:2028:WMOO", 1),))
+        self.assertEqual(g("KXRPRESPRIMARY-28AL-RDES"), (("person:2028:RDES", 1),))
+        self.assertEqual(g("KXDPRESDELEGATE-28US100-WMOO"), (("person:2028:WMOO", 1),))
+        self.assertEqual(g("KXPRESNOMD-28-WMOO"), (("person:2028:WMOO", 1),))
+        self.assertEqual(g("KXPRESNOMR-28-RDES"), (("person:2028:RDES", 1),))
+        self.assertEqual(g("KXPRESPERSON-28-CHOL"), (("person:2028:CHOL", 1),))
+
+    def test_markets_in_no_group(self):
+        for t in ("KXHOUSEWINSTATE-MND-E5", "POPVOTEMOV-28NOV07-DEM100T199",
+                  "KXSENATENOM-ALR-28-KBRI", "KXSNOWCRABCATCH-26-T5", self.G,
+                  "KXHIGHNY-26JUL10-B90", "KXOPENSOURCESHARE-26NOV30-T63.5",
+                  "KXHOUSERACE-AR02", "CONTROLH-28-D", "KXRAINLAXM", ""):
+            self.assertEqual(imm.corr_groups(t), (), t)
+
+    def test_stress_moves_each_member_its_shock_clipped_at_the_ends(self):
+        pos = {"KXRAINLAXM-26DEC-4": -1000.0, "KXRAINPHXM-26DEC-1": -500.0,
+               "KXRAINATLM-26DEC-1": 200.0, "KXRAINBOSM-26DEC-2": 0.4}
+        marks = {"KXRAINLAXM-26DEC-4": 50.0, "KXRAINPHXM-26DEC-1": 90.0,
+                 "KXRAINATLM-26DEC-1": 95.0}
+        with mock.patch.dict(imm.CORR_KINDS, {"rain": (20.0, 1500.0)}):
+            g = imm.corr_group_stress(pos, lambda t: marks.get(t, 50.0))["rain:2026-12"]
+        # wetter: LAX -1000 x 20c, PHX -500 x 10c (90 -> 100), ATL +200 x 5c
+        self.assertAlmostEqual(g["up"], -200.0 - 50.0 + 10.0)
+        # drier: LAX +1000 x 20c, PHX +500 x 20c, ATL -200 x 20c
+        self.assertAlmostEqual(g["down"], 200.0 + 100.0 - 40.0)
+        self.assertEqual(g["n"], 3)                  # under a contract: out
+        self.assertAlmostEqual(g["net"], -1300.0)
+
+    def test_a_minus_one_member_moves_against_its_factor(self):
+        pos = {"KXHOUSERACE-AR02-28-D": 1000.0, "KXHOUSERACE-AR02-28-R": -500.0}
+        marks = {"KXHOUSERACE-AR02-28-D": 20.0, "KXHOUSERACE-AR02-28-R": 80.0}
+        with mock.patch.dict(imm.CORR_KINDS, {"party": (20.0, 5000.0)}):
+            g = imm.corr_group_stress(pos, marks.get)["party:2028"]
+        # long D and short R are both long blue: +$300 toward D, -$300 toward R
+        self.assertAlmostEqual(g["up"], 300.0)
+        self.assertAlmostEqual(g["down"], -300.0)
+        self.assertAlmostEqual(g["net"], 1500.0)
+
+    def test_side_rooms(self):
+        st = {"rain:2026-12": {"up": -1400.0, "down": 900.0, "net": -7000.0, "n": 30}}
+        with mock.patch.dict(imm.CORR_KINDS, {"rain": (20.0, 1500.0)}), \
+                mock.patch.object(imm, "CORR_GROUP_CAPS", {}):
+            b, s = imm.corr_side_rooms("KXRAINLAXM-26DEC-4", 50.0, st)
+            self.assertAlmostEqual(s, 500.0)          # $100 left wetter at 20c a contract
+            self.assertAlmostEqual(b, 12000.0)        # $2,400 left drier
+            self.assertAlmostEqual(imm.corr_side_rooms("KXRAINLAXM-26DEC-1", 95.0, st)[1],
+                                   2000.0)            # a 95c strike moves 5c
+            self.assertEqual(imm.corr_blocked_dirs("rain:2026-12", st["rain:2026-12"]), ())
+            st["rain:2026-12"]["up"] = -1600.0
+            self.assertEqual(imm.corr_side_rooms("KXRAINLAXM-26DEC-4", 50.0, st)[1], 0.0)
+            self.assertEqual(imm.corr_blocked_dirs("rain:2026-12", st["rain:2026-12"]), (1,))
+            self.assertEqual(imm.corr_side_rooms(self.G, 50.0, st), (float("inf"), float("inf")))
+            # a group of its own: no cap
+            with mock.patch.object(imm, "CORR_GROUP_CAPS", {"rain:2026-12": 0.0}):
+                self.assertEqual(imm.corr_side_rooms("KXRAINLAXM-26DEC-4", 50.0, st),
+                                 (float("inf"), float("inf")))
+                self.assertEqual(imm.corr_blocked_dirs("rain:2026-12", st["rain:2026-12"]), ())
+        # a kind turned off is out of the stress and the rooms
+        with mock.patch.dict(imm.CORR_KINDS, {"rain": (20.0, 0.0)}):
+            self.assertEqual(imm.corr_group_stress({"KXRAINLAXM-26DEC-4": -900000.0},
+                                                   lambda t: 50.0), {})
+            self.assertEqual(imm.corr_side_rooms("KXRAINLAXM-26DEC-4", 50.0, st),
+                             (float("inf"), float("inf")))
+
+    def test_at_a_red_cap_the_blue_adding_sides_stop(self):
+        # long blue to the red cap: no D bid, no R ask; the D ask and R bid quote
+        st = {"party:2028": {"up": 300.0, "down": -5000.0, "net": 30000.0, "n": 80}}
+        with mock.patch.dict(imm.CORR_KINDS, {"party": (20.0, 5000.0)}), \
+                mock.patch.object(imm, "CORR_GROUP_CAPS", {}):
+            bd, sd = imm.corr_side_rooms("KXHOUSERACE-AR02-28-D", 20.0, st)
+            br, sr = imm.corr_side_rooms("KXHOUSERACE-AR02-28-R", 80.0, st)
+        self.assertEqual(bd, 0.0)
+        self.assertEqual(sr, 0.0)
+        self.assertGreater(sd, 0.0)
+        self.assertGreater(br, 0.0)
+
+    # -- the quote loop ------------------------------------------------------
+    def _bot(self, held_pos):
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        if held_pos:
+            bot.pnl.pos[self.HELD], bot.pnl.avg[self.HELD] = held_pos, 50.0
+            bot.client.positions[self.HELD] = held_pos
+        return bot
+
+    def _run(self, mode, cap, held_pos, own=None):
+        real = imm.corr_groups
+
+        def fake(t):
+            if t.startswith(("KXGOOD-99DEC31-", "KXHELDG-99DEC31-")):
+                return (("rain:2099-12", 1),)
+            return real(t)
+        with mock.patch.object(imm, "corr_groups", fake), \
+                mock.patch.dict(imm.CORR_KINDS, {"rain": (20.0, cap)}), \
+                mock.patch.object(imm, "CORR_GROUP_CAPS", {}), \
+                mock.patch.object(imm, "CORR_GROUPS_MODE", mode):
+            bot = self._bot(held_pos)
+            if own:
+                bot.pnl.pos[self.G], bot.pnl.avg[self.G] = own, 50.0
+                bot.client.positions[self.G] = own
+            bot.run_cycle()
+        return bot
+
+    def _size(self, bot, side):
+        return sum(o["remaining_count"] for o in bot.state.sim_orders.values()
+                   if o.get("ticker") == self.G and o["book_side"] == side
+                   and 2 <= o["yes_price"] <= 98)
+
+    def test_the_test_market_quotes_both_sides_unheld(self):
+        bot = self._run("on", 100.0, 0.0)
+        self.assertGreater(self._size(bot, "bid"), 0)
+        self.assertGreater(self._size(bot, "ask"), 0)
+
+    def test_at_the_cap_the_adding_side_rests_nothing_in_the_group(self):
+        # a short of 600 on another event, wetter by 20c = -$120 over a $100 cap
+        bot = self._run("on", 100.0, -600.0)
+        self.assertEqual(self._size(bot, "ask"), 0)
+        self.assertGreater(self._size(bot, "bid"), 0)
+        self.assertEqual(bot._corr_blocked, {("rain:2099-12", 1)})
+        with open(os.path.join(imm.STATUS_DIR, imm.CORR_STATUS_FILE), encoding="utf-8") as f:
+            js = json.load(f)
+        self.assertEqual(js["groups"]["rain:2099-12"]["blocked"], ["wetter"])
+        self.assertAlmostEqual(js["groups"]["rain:2099-12"]["pnl_up"], -120.0)
+
+    def test_off_and_dry_cut_nothing(self):
+        for mode in ("off", "dry"):
+            bot = self._run(mode, 100.0, -600.0)
+            self.assertGreater(self._size(bot, "ask"), 0, mode)
+        # dry still finds the group at its cap and notes the cut
+        self.assertEqual(bot._corr_blocked, {("rain:2099-12", 1)})
+        self.assertIn(self.G, bot._corr_cut)
+        self.assertGreater(bot._corr_cut[self.G][1], 0)
+
+    def test_below_the_cap_the_adding_side_rests_the_room_left(self):
+        # -$120 on a $125 cap: $5 left at 20c a contract = 25 to sell, under
+        # the 35 the ladder rests unheld
+        self.assertEqual(self._size(self._run("on", 125.0, 0.0), "ask"), 35)
+        bot = self._run("on", 125.0, -600.0)
+        self.assertGreater(self._size(bot, "ask"), 0)
+        self.assertLessEqual(self._size(bot, "ask"), 25)
+        self.assertEqual(self._size(bot, "bid"), 35)
+
+    def test_a_close_of_the_markets_own_position_is_never_held_back(self):
+        # the group is over its cap wetter, but this market is LONG 10: its
+        # asks only flatten it -- they rest, up to the 10
+        bot = self._run("on", 100.0, -1500.0, own=10.0)
+        self.assertEqual(bot._corr_blocked, {("rain:2099-12", 1)})
+        self.assertGreater(self._size(bot, "ask"), 0)
+        self.assertLessEqual(self._size(bot, "ask"), 10)
+
+    def test_the_startup_line(self):
+        with mock.patch.object(imm, "CORR_GROUPS_MODE", "on"):
+            d = imm.corr_groups_desc()
+        self.assertIn("ON", d)
+        self.assertIn("person 100c $3,000", d)
+        with mock.patch.object(imm, "CORR_GROUPS_MODE", "off"):
+            self.assertIn("OFF", imm.corr_groups_desc())
+
+    def test_the_shipped_defaults(self):
+        self.assertEqual(imm.CORR_GROUPS_MODE, "on")
+        self.assertEqual(imm.CORR_KINDS, {"rain": (20.0, 1000.0), "snow": (20.0, 1000.0),
+                                          "party": (20.0, 5000.0), "person": (100.0, 3000.0)})
+
+
 class TestVercelOssStop(unittest.TestCase):
     """KXOPENSOURCESHARE STOPPED (Jack 2026-11-29: "Yes, stop it"): the
     open-weights token share is pattern-blocked -- a full freeze, positions
