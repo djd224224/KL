@@ -146,6 +146,10 @@ Standing decisions, then dated lessons, newest last. Sessions promote durable li
   - **The five self-applied watches (R-261126-08)** were checked against the bot's own log text (incentive_mm.py's "state save failed" and "floor check skipped" lines), the family names in family_daily.csv and the toxic_halts sink.
     - All five evaluate cleanly on 11/26, none firing: 0 state-save failures, 3 floor skips, 24 toxic halts, Sports & awards +$67 over 3 days, Weather & quakes -$209 over 7.
     - The Sports & awards one is diluted: the Grammys and the sports series share the family, so its 3-day net read +$67 with Goodreads' -$236 inside it. Goodreads itself is covered by "since it went live".
+- **11/29, three findings closed (Jack: "close 1/3/4, do 2", on the 11/28 email's asks).** The review does not raise these again unless the facts change, and says what changed when it does:
+  - **Phone access (R-261127-01):** the dead claude login is closed at his word. Section 6's Remote Control line and the email's chip still show it, as status only: not a finding, not a decision. It is his to fix (`claude auth login` on the PC) whenever he wants phone access.
+  - **The ended-program election book (R-261128-02):** it rides to settlement, with no exit test. That is the finding's own alternative. Report it as riding (99,628 contracts and $29.6k of collateral at cost on 11/28; the House races settle in Nov 2028), not as a book that cannot exit. Re-open it only if a program relists, collateral starts to bind, or the closes rest again.
+  - **The name bid cap A/B (R-261124-02):** not run. The cap stays where Jack set it ($50k, 1632661, 11/27).
 
 ## 2026-11-25: what the survey found before the first run (the baseline)
 
