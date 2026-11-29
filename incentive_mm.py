@@ -32727,6 +32727,11 @@ class IncentiveMarketMaker:
         self._corr_blocked: Set[Tuple[str, int]] = set()
         self._corr_cut: Dict[str, Tuple[float, float]] = {}
         self._corr_status_at = 0.0
+        # ...armed only after this run's first mark refresh (_refresh_marks):
+        # before it a held market the bot does not quote has no mark, and its
+        # cost misstates the stress (20:32Z 11/29: the 2028 party book read
+        # -$5,500 toward R on costs, -$4.4k on the marks a cycle later)
+        self._corr_marks_ready = False
         self._comp_lead_noted: Dict[Tuple[str, str], Optional[int]] = {}
         # BOOK LEAD PULL: (ticker, side) -> (its book lead's price, where the
         # rest of the side reached the lead's size when it took that price --
@@ -44710,6 +44715,9 @@ class IncentiveMarketMaker:
                 self.state.halt_mark[t] = halt_mark_cents(
                     touch[0], touch[1], last, self.pnl.pos.get(t, 0.0),
                     self.pnl.avg.get(t, 0.0))
+        # every held position has had its bulk read: the group stress may
+        # trust its marks from here (CORRELATED EXPOSURE GROUPS)
+        self._corr_marks_ready = True
         if MARK_EXTERNAL and not self._halt_marks_primed:
             self._halt_marks_primed = True
             u_last = self.pnl.unrealized(self.state.last_mark)
@@ -45814,7 +45822,13 @@ class IncentiveMarketMaker:
         # the bot's own book at the last marks; the quote loop holds back the
         # side that adds to a group at its cap (corr_side_rooms)
         corr_stress: Optional[Dict[str, dict]] = None
-        if CORR_GROUPS_MODE in ("on", "dry"):
+        if CORR_GROUPS_MODE in ("on", "dry") and not self._corr_marks_ready:
+            if not getattr(self, "_corr_wait_logged", False):
+                self._corr_wait_logged = True
+                log(f"{self.tag} corr groups: armed after this run's first mark "
+                    f"refresh (until then a held market off the quote list has "
+                    f"only its cost for a mark)")
+        elif CORR_GROUPS_MODE in ("on", "dry"):
             try:
                 corr_stress = corr_group_stress(
                     self.pnl.pos, lambda _t: self._corr_mark(_t, managed.get(_t)))

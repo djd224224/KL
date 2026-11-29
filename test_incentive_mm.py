@@ -25429,6 +25429,7 @@ class TestCorrGroups(unittest.TestCase):
                 mock.patch.object(imm, "CORR_GROUP_CAPS", {}), \
                 mock.patch.object(imm, "CORR_GROUPS_MODE", mode):
             bot = self._bot(held_pos)
+            bot._corr_marks_ready = True      # as after the run's first mark refresh
             if own:
                 bot.pnl.pos[self.G], bot.pnl.avg[self.G] = own, 50.0
                 bot.client.positions[self.G] = own
@@ -25481,6 +25482,26 @@ class TestCorrGroups(unittest.TestCase):
         self.assertEqual(bot._corr_blocked, {("rain:2099-12", 1)})
         self.assertGreater(self._size(bot, "ask"), 0)
         self.assertLessEqual(self._size(bot, "ask"), 10)
+
+    def test_a_fresh_run_arms_after_its_first_mark_refresh(self):
+        # cycle 1 of a run has no marks for held markets it does not quote, so
+        # it cuts nothing; its mark refresh arms the gate for cycle 2
+        real = imm.corr_groups
+
+        def fake(t):
+            if t.startswith(("KXGOOD-99DEC31-", "KXHELDG-99DEC31-")):
+                return (("rain:2099-12", 1),)
+            return real(t)
+        with mock.patch.object(imm, "corr_groups", fake),                 mock.patch.dict(imm.CORR_KINDS, {"rain": (20.0, 100.0)}),                 mock.patch.object(imm, "CORR_GROUP_CAPS", {}),                 mock.patch.object(imm, "CORR_GROUPS_MODE", "on"):
+            bot = self._bot(-600.0)
+            self.assertFalse(bot._corr_marks_ready)
+            bot.run_cycle()
+            self.assertGreater(self._size(bot, "ask"), 0)
+            self.assertEqual(bot._corr_blocked, set())
+            self.assertTrue(bot._corr_marks_ready)
+            bot.run_cycle()
+            self.assertEqual(self._size(bot, "ask"), 0)
+            self.assertEqual(bot._corr_blocked, {("rain:2099-12", 1)})
 
     def test_the_startup_line(self):
         with mock.patch.object(imm, "CORR_GROUPS_MODE", "on"):

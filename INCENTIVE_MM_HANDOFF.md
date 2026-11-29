@@ -11332,4 +11332,5 @@ Jack: "yes build a mechanism more generally on families with correlated exposure
 - **Caps chosen:**
   - Rain $1,000, replayed on the December fills (scratch replay_gate.py): it binds 11/28 08:46Z and cuts 7,180 contracts, worth -$489 at the 11/29 books, against ~$217 of modelled ask-side reward. $1,500 would bind 01:09Z 11/29, cut 4,433 (-$183) and give up ~$42.
   - On the 11/29 book, RDES (-$7.3k on a sweep, $13/day of reward) and PBUT (-$4.4k, $12/day) bind. The party book (-$3.9k on a 20c move toward R) does not.
-- **Tests:** TestCorrGroups (15).
+- **Arming:** the gate arms after the run's first mark refresh. Before it, a held market off the quote list has only its cost for a mark: the 5f04a8a relaunch's first cycle read the 2028 party book at -$5,500 on costs.
+- **Tests:** TestCorrGroups (16).
