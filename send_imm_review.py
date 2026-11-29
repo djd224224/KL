@@ -381,7 +381,7 @@ def load_ctx(day: date) -> dict:
         iid = ids.get(fp) or (f.get("ledger_id") if f.get("ledger_id") in ledger else None) or ""
         sev = str(f.get("severity") or "P3").upper()
         it = ledger.get(iid) or {}
-        rows.append({"id": iid, "sev": sev if sev in SEV_STYLE else "P3",
+        rows.append({"id": iid, "fp": fp, "sev": sev if sev in SEV_STYLE else "P3",
                      "decision": bool(f.get("decision_needed")), "new": iid in created or not iid,
                      "seen": len(it.get("seen_days") or []), "status": it.get("status") or "",
                      "usd": abs(rv._f((f.get("impact") or {}).get("usd_day")))
@@ -482,6 +482,78 @@ def change_rows(day: date, ev: dict) -> List[dict]:
 
 
 # ---------------------------------------------------------------------------
+# the collector's flags (evidence section 0)
+# ---------------------------------------------------------------------------
+# Jack 2026-11-29: "these should be flagged, fix the root issue of why they
+# werent flagged" -- the 11/28 email left out a test that deleted the live wave
+# list and 37 files of uncommitted live code, though the pack held both. The
+# flags are found by rule; this card shows every one, whatever findings.json
+# says, and marks each the review did not raise.
+
+def flag_rows(ctx: dict) -> List[dict]:
+    """Each flag with the id the review filed it under today, else the open
+    ledger item that already holds it, else none (not raised)."""
+    flags = ((ctx["ev"].get("flags") or {}).get("flags")) or []
+    today = {r.get("fp"): r for r in ctx.get("rows") or [] if r.get("fp")}
+    try:
+        ledger = rv.ledger_state()
+    except Exception:              # noqa: BLE001 -- the card still lists the flags
+        ledger = {}
+    held = {rv._slug(it.get("fingerprint") or ""): iid for iid, it in sorted(ledger.items())
+            if it.get("status") not in rv.TERMINAL}
+    out = []
+    for f in flags:
+        fp = rv._slug(f.get("fingerprint") or "")
+        r = today.get(fp)
+        sev = str(f.get("severity") or "P3").upper()
+        out.append({"fp": fp, "title": f.get("title") or "", "sev": sev if sev in SEV_STYLE else "P3",
+                    "kind": f.get("kind") or "", "id": (r or {}).get("id") or "", "today": r is not None,
+                    "held": "" if r is not None else held.get(fp, "")})
+    return out
+
+
+def render_flags(ctx: dict, fallback: bool = False) -> str:
+    rows = flag_rows(ctx)
+    if not rows:
+        return ""
+    missed = [r for r in rows if not r["today"]]
+    lines = []
+    for r in rows:
+        if r["today"]:
+            st = id_chip(r["id"]) if r["id"] else f'<span style="color:{MUTED}">raised</span>'
+        elif fallback:
+            st = f'<span style="color:{MUTED}">(the analysis did not run)</span>'
+        elif r["held"]:
+            st = (f'{id_chip(r["held"])} <b style="color:{AMBER}">open, not re-raised today</b>')
+        else:
+            st = f'<b style="color:{RED}">NOT RAISED by the review</b>'
+        lines.append(f'<div style="padding:4px 0">{_sev(r["sev"])} {esc(r["title"])} {st}</div>')
+    hot = any(r["sev"] in ("P0", "P1") for r in missed)
+    head = (f'<div style="font-size:13px;color:{MUTED};margin-bottom:4px">Found by rule in the evidence, '
+            f'whatever the analysis chose: switch flips, the HALT file, the wave list collapsing, test rows in the '
+            f'live sinks, incidents a session recorded, uncommitted code the box runs.</div>')
+    tail = ""
+    if missed and not fallback:
+        tail = (f'<div style="margin-top:6px;font-size:13px;color:{RED if hot else AMBER}">'
+                f'{len(missed)} of {len(rows)} not raised today: each is a miss of the review itself.</div>')
+    a = RED if (hot and not fallback) else AMBER
+    return _h2("Flagged by rule", len(rows)) + _card(head + "".join(lines) + tail, a)
+
+
+def flag_text(ctx: dict, fallback: bool = False) -> List[str]:
+    rows = flag_rows(ctx)
+    if not rows:
+        return []
+    L = ["", f"FLAGGED BY RULE ({len(rows)})"]
+    for r in rows:
+        st = (r["id"] or "raised") if r["today"] else ("analysis did not run" if fallback else
+                                                        (f"{r['held']} open, not re-raised" if r["held"]
+                                                         else "NOT RAISED by the review"))
+        L.append(f"- [{r['sev']}] {r['title']} ({st})")
+    return L
+
+
+# ---------------------------------------------------------------------------
 # health checks and the edge line
 # ---------------------------------------------------------------------------
 
@@ -519,6 +591,17 @@ def health_checks(ev: dict) -> List[Tuple[str, str]]:
                      else "Phone access down (claude login)"), "red" if rc.get("p1") else "amber"))
     elif rc.get("present") and rc.get("login") == "ok":
         out.append(("Phone access OK", "green"))
+    fl = ((ev.get("flags") or {}).get("flags")) or []
+    inc = [f for f in fl if f.get("kind") == "incident"]
+    if ev.get("flags") is not None and not (ev.get("flags") or {}).get("error"):
+        out.append(("No incidents flagged" if not inc else f"{len(inc)} incident(s) flagged",
+                    "green" if not inc else ("red" if any(f.get("severity") in ("P0", "P1") for f in inc)
+                                             else "amber")))
+    uc = (sy.get("git") or {}).get("uncommitted_code") or {}
+    if uc.get("n"):
+        nb = len(uc.get("bot") or [])
+        out.append((f"{uc['n']} code file(s) uncommitted" + (f", {nb} in the bot" if nb else ""),
+                    "red" if nb and rv._f(uc.get("bot_oldest_h")) >= rv.UNCOMMITTED_BOT_P1_H else "amber"))
     sn = sy.get("sync") or {}
     g = sy.get("git") or {}
     if sn or g:
@@ -906,9 +989,8 @@ def render_since_live(sl: dict) -> str:
         if r.get("mt_c") is not None:
             detail += f" &middot; fills marked {esc('%+.1fc' % rv._f(r['mt_c']))} a contract to date"
         big = r.get("largest") or {}
-        if big:
-            detail += (f" &middot; biggest position {esc(big.get('ticker'))} "
-                       f"{esc('%+.0f' % rv._f(big.get('pos')))} @ {esc('%.0fc' % rv._f(big.get('mark_c')))}")
+        if big:   # cost, mark, unrealized, at risk: never a bare "@ mark" (R-261128-05)
+            detail += f" &middot; biggest position {esc(rv._pos_str(big))}"
         flags = esc(", ".join(r.get("flags") or []))
         lines.append(f'<div style="padding:4px 0"><b>{title}</b>{chips}'
                      f'<div style="font-size:14px">{detail} &middot; <b style="color:{AMBER}">{flags}</b>'
@@ -940,12 +1022,15 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
     if fallback_reason:
         a(_card(f'<b style="color:{RED}">The analysis did not run</b> ({esc(fallback_reason)}). Below are the '
                 'numbers and the evidence pack exactly as the collector built them; nothing was judged.', RED))
+        a(render_flags(ctx, fallback=True))   # deterministic: found by rule
         a(render_changes(ctx))        # deterministic: the readouts stand without the analysis
     else:
         if ctx["verdict"]:
             a(f'<div style="margin:12px 0 0;font-size:17px;font-weight:600;line-height:1.4">{inline(ctx["verdict"])}</div>')
         if ctx["intro"]:
             a(f'<div style="margin:10px 0 0">{md_html(ctx["intro"])}</div>')
+        # 1b. what the collector flagged by rule, raised or not (Jack 2026-11-29)
+        a(render_flags(ctx))
         # 2. decisions
         dec = ctx["decisions"]
         a(_h2("Needs your OK", len(dec)))
@@ -1083,9 +1168,11 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
                  f"7-day avg {money(w7.get('mean'))}/day.")
     if fallback_reason:
         L.append(f"The analysis did not run ({fallback_reason}). Numbers only; evidence attached.")
+        L += flag_text(ctx, fallback=True)
     else:
         if ctx["verdict"]:
             L.append(ctx["verdict"])
+        L += flag_text(ctx)
         L += ["", f"NEEDS YOUR OK ({len(ctx['decisions'])})"]
         for i, r in enumerate(ctx["decisions"], 1):
             L.append(f"{i}. {r['headline']} [{r['sev']}]")
@@ -1151,6 +1238,9 @@ def subject_for(ctx: dict, fallback_reason: str = "") -> str:
         return f"IMM review {_dow(day)}: {net} | numbers only, analysis did not run"
     n = len(ctx["decisions"])
     s = f"IMM review {_dow(day)}: {net} | " + (f"{n} need{'s' if n == 1 else ''} your OK" if n else "nothing needs you")
+    missed = [r for r in flag_rows(ctx) if not r["today"] and not r["held"]]
+    if missed:
+        s += f" | {len(missed)} flag{'s' if len(missed) != 1 else ''} not raised"
     if ctx["decisions"]:
         top = ctx["decisions"][0]["headline"]
         if len(s) + len(top) + 3 <= 110:

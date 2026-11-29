@@ -2130,6 +2130,21 @@ class SinceLiveTests(Base):
         rv.render_since_live({}, L.append)
         self.assertEqual(L, [])
 
+    def test_largest_position_reads_cost_mark_and_unrealized(self):
+        # R-261128-05: "@ 3c ($195 at risk)" read as the price paid
+        with mock.patch.object(rv, "_snapshot_avgs", return_value={"KXGR-26X-A": 70.0}):
+            sl = self.run_it()
+        big = sl["rows"][0]["largest"]
+        self.assertAlmostEqual(big["unrealized"], -47.6)              # short 595 sold at 70c, marked 78c
+        self.assertEqual(rv._pos_str(big), "KXGR-26X-A short 595 YES sold at 70.0c, mark 78c, -$47.60 "
+                                           "unrealized; $130.90 still at risk")
+        self.assertIn("long 10 YES bought at 11.0c, mark 3c, -$0.80 unrealized",
+                      rv._pos_str({"ticker": "T", "pos": 10, "mark_c": 3, "at_risk": 0.3, "avg_c": 11.0,
+                                   "unrealized": -0.8}))
+        self.assertIn("short 595 YES cost n/a, mark 78c; $130.90 still at risk",
+                      rv._pos_str(dict(big, avg_c=None, unrealized=None)))
+        self.assertIn("short 595 YES sold at 70.0c", sr.render_since_live(sl))
+
 
 def _tape(series, events, night_mark, day_mark, night_jumps, day_jumps, ct=200.0):
     """A kept imm_ideas tape: per event, mid-price trades in every ET hour
@@ -2356,6 +2371,174 @@ class QuotedWindowsTests(Base):
         with mock.patch.dict(os.environ, {"IMM_IDEAS_QUOTED": "0"}):
             ev = rv.collect(DAY, bootstrap_days=0, only=["ideas"])
         self.assertEqual(ev["ideas"]["quoted"], {"off": True})
+
+
+class FlagsTests(Base):
+    """Jack 2026-11-29: "these should be flagged, fix the root issue of why they
+    werent flagged" -- the 11/28 review left out the 02:08Z test that deleted
+    the live wave list and UNWIND_ONLY_WAVES, and 37 files of uncommitted live
+    code, though its own pack held both. Now they are found by rule."""
+
+    @staticmethod
+    def lines():
+        t = lambda hh, mm: _ts(DAY, hh, mm)   # noqa: E731
+        return [(t(21, 4), "[IMM] post-vote dead books: 7804 market(s) in 1500 event(s) listed (0 changed)"),
+                (t(21, 8), "[IMM] WAVES UNWIND ONLY OFF: the listed wave markets quote both sides again"),
+                (t(21, 8), "[IMM] post-vote dead books: 24 market(s) in 0 event(s) listed (7780 changed)"),
+                (t(21, 33), "[IMM] WAVES UNWIND ONLY ON (C:\\x\\UNWIND_ONLY_WAVES): every listed wave market"),
+                (t(22, 14), "[IMM] post-vote dead books: 7804 market(s) in 1500 event(s) listed (7780 changed)")]
+
+    def test_the_0208_incident_is_flagged_by_rule(self):
+        fl = rv.switch_flags(DAY, self.lines(), starts=[])
+        self.assertEqual(len(fl), 1)
+        self.assertEqual((fl[0]["severity"], fl[0]["fingerprint"]),
+                         ("P1", "incident:switch-waves-unwind-only-2026-11-24"))
+        self.assertIn("went OFF at 21:08 ET and back ON 25 min later", fl[0]["title"])
+        lf = rv.list_flags(DAY, self.lines())
+        self.assertEqual(len(lf), 1)
+        self.assertEqual((lf[0]["severity"], lf[0]["fingerprint"]), ("P1", "incident:wave-list-collapse-2026-11-24"))
+        self.assertIn("fell from 7,804 to 24 markets at 21:08 ET; back to 7,804 at 22:14 ET (66 min later)",
+                      lf[0]["title"])
+
+    def test_what_is_not_an_incident(self):
+        # a bot start reads a switch that was already there: ON, not a flip
+        self.assertEqual(rv.switch_flags(DAY, [(_ts(DAY, 9, 1), "[IMM] WAVES UNWIND ONLY ON (x): every")],
+                                         starts=[_ts(DAY, 9, 0)]), [])
+        # one change with no flip back: a P2 line for the review to explain
+        one = rv.switch_flags(DAY, [(_ts(DAY, 9, 1), "[IMM] UNWIND ONLY OFF: both sides quote again")], starts=[])
+        self.assertEqual(one[0]["severity"], "P2")
+        # a small list shrinking is nothing; a big one that stays down is P2 (a wave may have ended)
+        self.assertEqual(rv.list_flags(DAY, [(_ts(DAY, 9), "post-vote dead books: 150 market(s) in 3 event(s)"),
+                                             (_ts(DAY, 10), "post-vote dead books: 10 market(s) in 1 event(s)")]), [])
+        lf = rv.list_flags(DAY, [(_ts(DAY, 9), "post-vote dead books: 900 market(s) in 3 event(s)"),
+                                 (_ts(DAY, 10), "post-vote dead books: 300 market(s) in 1 event(s)")])
+        self.assertEqual(lf[0]["severity"], "P2")
+        self.assertIn("still 300", lf[0]["title"])
+
+    def test_halt_file(self):
+        hf = rv.halt_flags(DAY, [(_ts(DAY, 9, m), "[IMM] HALT file present (x); cancelled 0; idle") for m in range(3)])
+        self.assertEqual((hf[0]["severity"], hf[0]["fingerprint"]), ("P1", "incident:halt-file-2026-11-24"))
+        self.assertIn("(3 cycles)", hf[0]["title"])
+        self.assertEqual(rv.halt_flags(DAY, []), [])
+
+    def test_fixture_rows_in_a_live_sink(self):
+        u = rv.utc_dates(DAY)[-1]
+        self.jsonl(f"marks_{u}.jsonl", [{"ts": "x", "ticker": "KXGOOD-99DEC31-A", "pos": 1},
+                                        {"ts": "x", "ticker": "KXHIGHNY-26NOV29-B99", "pos": 1},
+                                        {"ts": "x", "ticker": "KXRT-99X", "pnl": -99.5}])
+        hits = rv.fixture_rows(DAY)
+        self.assertEqual(hits, {f"marks_{u}.jsonl": {"KXGOOD-99DEC31-A": 1}})
+        ff = rv.fixture_flags(DAY, hits)
+        self.assertEqual((ff[0]["severity"], ff[0]["fingerprint"]), ("P1", "incident:test-rows-in-live-sinks-2026-11-24"))
+        self.assertEqual(rv.fixture_flags(DAY, {}), [])
+
+    def test_an_incident_note(self):
+        notes = [{"file": "a.md", "name": "a", "at": "11-24 21:36", "description": "a test deleted the live wave list"},
+                 {"file": "b.md", "name": "b", "at": "11-24 10:00", "description": "monthly rain asks one-way"}]
+        self.assertEqual([f["fingerprint"] for f in rv.memory_incident_flags(DAY, notes)], ["incident:note-a"])
+
+    def test_uncommitted_code_is_reported_whatever_its_age(self):
+        for name, text in (("incentive_mm.py", "import helper_mod\nimport os\n"), ("helper_mod.py", "x = 1\n"),
+                           ("tool.py", "import newmod\n"), ("test_tool.py", "import newmod\nimport tool\n"),
+                           ("newmod.py", ""), ("notes.csv", "a,b\n")):
+            with open(os.path.join(self.root, name), "w") as fh:
+                fh.write(text)
+        dirty = [("M", "incentive_mm.py", 0.5), ("M", "helper_mod.py", 30.0), ("M", "tool.py", 2.0),
+                 ("M", "test_tool.py", 1.0), ("M", "notes.csv", 50.0)]
+        uc = rv.uncommitted_code(dirty, ["newmod.py", "scratch.txt"], {"incentive_mm.py": (80, 10)})
+        self.assertEqual(uc["by_kind"], {"bot": 2, "code": 1, "test": 1})          # the .csv is not code
+        self.assertEqual([r["path"] for r in uc["bot"]], ["incentive_mm.py", "helper_mod.py"])
+        self.assertEqual(uc["bot_oldest_h"], 30.0)
+        self.assertEqual([(x["path"], x["imported_by"]) for x in uc["untracked_imported"]], [("newmod.py", 2)])
+        cf = rv.code_flags({"uncommitted_code": uc})
+        self.assertEqual((cf[0]["fingerprint"], cf[0]["severity"]), ("ops:uncommitted-live-code", "P1"))
+        self.assertIn("4 code files are uncommitted (2 in the bot, 1 other scripts, 1 tests; 90 lines)", cf[0]["title"])
+        # a fresh edit in the bot is still reported: P2, its commit left to the session at work
+        fresh = rv.uncommitted_code([("M", "incentive_mm.py", 0.5)], [], {})
+        self.assertEqual(rv.code_flags({"uncommitted_code": fresh})[0]["severity"], "P2")
+        self.assertEqual(rv.code_flags({"uncommitted_code": rv.uncommitted_code([], [], {})}), [])
+
+    def test_section_0_and_the_email_card(self):
+        flags = rv.switch_flags(DAY, self.lines(), []) + rv.list_flags(DAY, self.lines())
+        ev = {"day": DAY.isoformat(), "flags": {"flags": flags, "uncommitted": {}}}
+        L = []
+        rv._ev_flags(ev, L.append)
+        md = "\n".join(L)
+        self.assertIn("## 0. Flags the review must raise", md)
+        self.assertIn("`incident:switch-waves-unwind-only-2026-11-24`", md)
+        ctx = {"ev": ev, "day": DAY, "decisions": [],
+               "rows": [{"fp": rv._slug("incident:switch-waves-unwind-only-2026-11-24"), "id": "R-261124-01"}]}
+        html = sr.render_flags(ctx)
+        self.assertIn("R-261124-01", html)
+        self.assertIn("NOT RAISED by the review", html)          # the list collapse: no finding under it
+        self.assertIn("1 of 2 not raised today", html)
+        self.assertIn("1 flag not raised", sr.subject_for(ctx))
+        self.assertIn(("2 incident(s) flagged", "red"), sr.health_checks(ev))
+        self.assertIn("(the analysis did not run)", sr.render_flags(ctx, fallback=True))
+        self.assertIn("NOT RAISED by the review", "\n".join(sr.flag_text(ctx)))
+        self.assertEqual(sr.render_flags({"ev": {"flags": {"flags": []}}, "rows": []}), "")
+        self.assertIn(("No incidents flagged", "green"), sr.health_checks({"flags": {"flags": []}}))
+
+    def test_collect_finds_them_in_the_bot_log(self):
+        z = lambda ts: datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")   # noqa: E731
+        self.write(f"incentive-mm-{DAY.isoformat()}.log", "".join(f"{z(t)} {m}\n" for t, m in self.lines()))
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system", "flags"])
+        fps = [f["fingerprint"] for f in ev["flags"]["flags"]]
+        self.assertIn("incident:switch-waves-unwind-only-2026-11-24", fps)
+        self.assertIn("incident:wave-list-collapse-2026-11-24", fps)
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertLess(md.index("## 0. Flags"), md.index("## 6."))
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_FLAGS": "0"}), \
+                mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            self.assertNotIn("flags", rv.collect(DAY, bootstrap_days=0, only=["system", "flags"]))
+
+
+class ConcentrationTests(Base):
+    """R-261128-06: nothing showed a one-way book building inside a program
+    that still paid (monthly rain at x15, 11/28: LA -1,611 net, 100% sold)."""
+
+    def test_a_one_way_build_past_the_base_cap(self):
+        u = DAY.isoformat()
+        snap = [{"ts": "2026-11-25T09:00:00+00:00", "ticker": t, "series": t.split("-")[0], "pos": pos,
+                 "avg_cents": avg, "mark_cents": mark, "last_cents": mark}
+                for t, pos, avg, mark in (("KXRAINLAXM-26DEC-3", -1200.0, 20.0, 25.0),
+                                          ("KXRAINLAXM-26DEC-4", -411.0, 10.0, 12.0),
+                                          ("KXRAINBOSM-26DEC-2", -300.0, 30.0, 30.0),
+                                          ("KXSLOW-1-T1", 50.0, 50.0, 50.0))]
+        self.jsonl("marks_2026-11-25.jsonl", snap)
+        os.makedirs(os.path.dirname(rv.hourly_path(u)), exist_ok=True)
+        with open(rv.hourly_path(u), "w", encoding="utf-8", newline="") as fh:
+            fh.write("series,hour,rew,pool,rest_h,mkt_h,hour_mult\n"
+                     "KXRAINLAXM,9,1,40,100,1,1\nKXRAINBOSM,9,1,40,100,1,1\n")
+        fills = [{"ts": _ts(DAY, 10), "fill_id": f"f{i}", "ticker": t, "series": t.split("-")[0],
+                  "event_ticker": t.rsplit("-", 1)[0], "our_book_side": side, "yes_price_cents": 20.0,
+                  "count": n, "is_taker": False, "is_pad": False}
+                 for i, (t, side, n) in enumerate((("KXRAINLAXM-26DEC-3", "ask", 900.0),
+                                                   ("KXRAINLAXM-26DEC-4", "ask", 711.0),
+                                                   ("KXRAINBOSM-26DEC-2", "ask", 200.0),
+                                                   ("KXRAINBOSM-26DEC-2", "bid", 200.0)))]
+        for u2 in rv.utc_dates(DAY):
+            self.jsonl(f"fills_{u2}.jsonl", [f for f in fills
+                                             if datetime.fromtimestamp(f["ts"], timezone.utc).date().isoformat() == u2])
+        with mock.patch.object(rv, "ensure_hourly", return_value={}), \
+                mock.patch.object(rv.time, "time", return_value=datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc).timestamp()):
+            cc = rv.sec_concentration(DAY)
+        self.assertEqual((cc["past_base"], cc["past_base_paying"], cc["one_way"], cc["flagged"]), (1, 1, 1, 1))
+        la = cc["rows"][0]
+        self.assertEqual((la["event"], la["net"], la["paying"]), ("KXRAINLAXM-26DEC", -1611.0, True))
+        self.assertEqual(la["flag"], ["past 1,000 net", "100% sold"])
+        self.assertAlmostEqual(la["cost"], 1329.9)                # 1,200 x 80c + 411 x 90c, short YES
+        self.assertAlmostEqual(la["unrealized"], -68.22)
+        L = []
+        rv._ev_concentration({"concentration": cc}, L.append)
+        md = "\n".join(L)
+        self.assertIn("## 2b. Concentration", md)
+        self.assertIn("| KXRAINLAXM-26DEC | yes | -1,611 | 1,611 | 2 | $1,330 | -$68.22 | 0 / 1,611 | past 1,000 net, 100% sold |", md)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_CONCENTRATION": "0"}), \
+                mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            self.assertNotIn("concentration", rv.collect(DAY, bootstrap_days=0, only=["concentration"]))
 
 
 if __name__ == "__main__":

@@ -805,6 +805,137 @@ def sec_exits(day: date) -> dict:
             "rows": rows[:EXIT_TOP]}
 
 
+# ---------------------------------------------------------------------------
+# 2b. Concentration: one-way books building per event (R-261128-06)
+# ---------------------------------------------------------------------------
+# On 11/28 monthly rain at x15 sold 12,508 of its 13,147 contracts one way and
+# four city events passed 1,000 net short (LA -1,611); nothing in the pack
+# showed a book building inside a program that still paid, because the exit
+# book reads only ended programs. The launcher's per-event net cap is 1,000
+# (IMM_MAX_EVENT), and a family's size multiplier scales it (x15 -> 15,000), so
+# an event past 1,000 is one only a multiplier allowed. IMM_REVIEW_CONCENTRATION=0
+# turns it off.
+CONC_EVENT_BASE = 1000.0          # the launcher's IMM_MAX_EVENT, before any family multiplier
+CONC_ONE_WAY = 0.8                # the day's fills on one side ...
+CONC_MIN_CTS = 500.0              # ... on at least this many contracts
+CONC_SHOW = 15
+
+
+def sec_concentration(day: date) -> dict:
+    """Per event, from the bot's newest position snapshot (marks sink) and the
+    day's fills: net YES contracts, gross, collateral at cost, unrealized at
+    the mark, the day's bought / sold contracts and their one-way share, and
+    whether its series paid on the day (the hourly moat). Flagged: net past
+    CONC_EVENT_BASE, or one-way CONC_ONE_WAY+ on CONC_MIN_CTS+ contracts.
+    MEASURED (positions, fills, marks at the last trade)."""
+    import imm_quoted_windows as qw
+    ensure_hourly(day)
+    snap, snap_at = qw.latest_snapshot(STATUS_DIR, time.time())
+    paid = set()
+    try:
+        with open(hourly_path(day.isoformat()), encoding="utf-8", newline="") as fh:
+            for r in csv.DictReader(fh):
+                if _f(r.get("pool")) > 0:
+                    paid.add(r.get("series") or "")
+    except OSError:
+        pass
+    ev: Dict[str, dict] = {}
+
+    def slot(e: str, s: str) -> dict:
+        return ev.setdefault(e, {"event": e, "series": s, "net": 0.0, "gross": 0.0, "cost": 0.0,
+                                 "unrealized": 0.0, "unmarked": 0, "strikes": 0, "bought": 0.0, "sold": 0.0})
+
+    for t, r in snap.items():
+        pos = _f(r.get("pos"))
+        if not pos:
+            continue
+        s = r.get("series") or series_of(t)
+        x = slot(event_of(t), s)
+        avg, mark = qw._fn(r.get("avg_cents")), qw._fn(r.get("mark_cents"))
+        x["net"] += pos
+        x["gross"] += abs(pos)
+        x["strikes"] += 1
+        if avg is not None:
+            x["cost"] += (pos * avg if pos > 0 else -pos * (100.0 - avg)) / 100.0
+            if mark is not None:
+                x["unrealized"] += (mark - avg) * pos / 100.0
+            else:
+                x["unmarked"] += 1
+    t0, t1 = et_bounds(day)
+    for f in qw.load_fills(STATUS_DIR, t0, t1):
+        x = slot(event_of(f["t"]), series_of(f["t"]))
+        if f["side"] == "bid":
+            x["bought"] += f["n"]
+        else:
+            x["sold"] += f["n"]
+    rows = []
+    for x in ev.values():
+        traded = x["bought"] + x["sold"]
+        x["one_way"] = round(max(x["bought"], x["sold"]) / traded, 3) if traded else None
+        x["way"] = ("sold" if x["sold"] > x["bought"] else "bought") if traded else ""
+        x["paying"] = x["series"] in paid
+        x["family"] = family_of(x["series"])[0]
+        why = []
+        if abs(x["net"]) > CONC_EVENT_BASE:
+            why.append(f"past {CONC_EVENT_BASE:,.0f} net")
+        if traded >= CONC_MIN_CTS and (x["one_way"] or 0) >= CONC_ONE_WAY:
+            why.append(f"{x['one_way']:.0%} {x['way']}")
+        x["flag"] = why
+        for k in ("net", "gross", "bought", "sold"):
+            x[k] = round(x[k], 1)
+        x["cost"], x["unrealized"] = round(x["cost"], 2), round(x["unrealized"], 2)
+        if x["net"] or traded:
+            rows.append(x)
+    flagged = [x for x in rows if x["flag"]]
+    # a one-way build inside a paying program first, then by money at cost
+    flagged.sort(key=lambda x: (not x["paying"], not any("%" in w for w in x["flag"]), -x["cost"]))
+    fam: Dict[str, dict] = {}
+    for x in flagged:
+        a = fam.setdefault(x["family"], {"events": 0, "net": 0.0, "cost": 0.0, "unrealized": 0.0})
+        a["events"] += 1
+        a["net"] += x["net"]
+        a["cost"] += x["cost"]
+        a["unrealized"] += x["unrealized"]
+    for a in fam.values():
+        a["net"], a["cost"], a["unrealized"] = round(a["net"]), round(a["cost"], 2), round(a["unrealized"], 2)
+    return {"snapshot_at": et_str(snap_at) if snap_at else None, "events": len(rows),
+            "past_base": sum(1 for x in rows if abs(x["net"]) > CONC_EVENT_BASE),
+            "past_base_paying": sum(1 for x in rows if abs(x["net"]) > CONC_EVENT_BASE and x["paying"]),
+            "one_way": sum(1 for x in rows if any("%" in w for w in x["flag"])),
+            "flagged": len(flagged), "by_family": dict(sorted(fam.items(), key=lambda kv: kv[1]["unrealized"])),
+            "rows": flagged[:CONC_SHOW]}
+
+
+def _ev_concentration(ev: dict, a) -> None:
+    cc = ev.get("concentration")
+    if cc is None:
+        return
+    a("\n## 2b. Concentration (per event: net position, cost and one-way flow; R-261128-06)")
+    if cc.get("error"):
+        a(f"FAILED: {cc['error']}")
+        return
+    a(f"Positions as of {cc.get('snapshot_at')} ET [M]; fills of the day [M]; marks at the last trade [M]. "
+      f"{cc.get('events')} events held or traded; {cc.get('past_base')} past {CONC_EVENT_BASE:,.0f} net "
+      f"({cc.get('past_base_paying')} in a program that paid on the day; the launcher's per-event cap, so only a "
+      f"family multiplier or a wave list's own cap lets an event past it); {cc.get('one_way')} with {CONC_ONE_WAY:.0%}+ of {CONC_MIN_CTS:,.0f}+ "
+      "contracts on one side. A paying event past the base or one-way is a book building while it still earns: "
+      "say whether that size is chosen (Jack) or came along with a size knob.")
+    rows = cc.get("rows") or []
+    if not rows:
+        a("- none flagged")
+        return
+    fam = cc.get("by_family") or {}
+    if fam:
+        a("By family: " + "; ".join(f"{k} {v['events']} events, net {v['net']:+,} ct, {usd0(v['cost'], False)} at "
+                                     f"cost, {usd(v['unrealized'])} unrealized" for k, v in fam.items()))
+    a("| Event | Pays | Net | Gross | Strikes | At cost | Unrealized | Day bought / sold | Flag |")
+    a("|---|---|---:|---:|---:|---:|---:|---:|---|")
+    for x in rows:
+        a(f"| {x['event']} | {'yes' if x['paying'] else 'no'} | {x['net']:+,.0f} | {x['gross']:,.0f} | "
+          f"{x['strikes']} | {usd0(x['cost'], False)} | {usd(x['unrealized'])} | "
+          f"{x['bought']:,.0f} / {x['sold']:,.0f} | {', '.join(x['flag'])} |")
+
+
 def sec_adverse(day: date) -> dict:
     s, e = et_bounds(day)
     kinds: Counter = Counter()
@@ -1595,7 +1726,7 @@ def scan_bot_logs(days: List[date]) -> Dict[str, dict]:
     days = sorted(set(days))
     bounds = {d.isoformat(): et_bounds(d) for d in days}
     res = {iso: {"fp": Counter(), "sev": {}, "ex": {}, "starts": 0, "start_ts": [],
-                 "exits": Counter()}
+                 "exits": Counter(), "incident": []}
            for iso in bounds}
     files = sorted(set(p for d in days for p in _bot_log_files(d)))
     lo = min(b[0] for b in bounds.values())
@@ -1658,6 +1789,10 @@ def scan_bot_logs(days: List[date]) -> Dict[str, dict]:
                 if b"kalshi account: key" in body:
                     r["starts"] += 1
                     r["start_ts"].append(cur_ts)
+                # the lines the incident flags read (section 0): switch flips, the
+                # HALT file, the wave list's size; capped, the HALT line repeats
+                if len(r["incident"]) < INCIDENT_LINES_MAX and any(k in body for k in INCIDENT_MARKERS):
+                    r["incident"].append((cur_ts, body.decode("utf-8", "replace").strip()[:300]))
                 if b"clean exit" in body:
                     r["exits"]["clean exit (code change)"] += 1
                 elif b"hard-exiting" in body:
@@ -1773,6 +1908,8 @@ def sec_system(day: date, bootstrap_days: int = 14) -> dict:
     out["health_alert"] = health_alert(day, r.get("start_ts") or [])
     out["sync"] = sync_status(day)
     out["git"] = git_state()
+    # the switch / HALT / wave-list lines and the bot's starts, for the flags (section 0)
+    out["incidents_raw"] = {"lines": r.get("incident") or [], "starts": r.get("start_ts") or []}
     out["machine"] = machine_state(day)
     out["retention"] = retention_status()
     try:
@@ -2129,6 +2266,74 @@ def sync_status(day: date) -> dict:
             "runs_in_day": len(in_day), "fails_in_day": sum(1 for k in in_day if runs[k]["fail"])}
 
 
+# Uncommitted code the box runs (Jack 2026-11-29: "these should be flagged,
+# fix the root issue of why they werent flagged"). The 11/28 pack listed 37
+# modified files, ~1,050 lines, and raised 3: the rule hid any edit under 24h
+# old as "a session at work". But incentive_mm.py redeploys itself on every
+# save, so a dirty copy IS the running bot: code no commit holds, which the
+# change registry (it reads commits) cannot measure, a revert cannot undo, and
+# the ff-only sync or another session's checkout can lose. Age decides who
+# commits it, never whether it is reported.
+BOT_ENTRY = ("incentive_mm.py", "run_incentive_mm.ps1")
+CODE_EXT = (".py", ".ps1", ".cmd", ".bat", ".js")
+_CODE_IMPORT_RX = re.compile(r"^[ \t]*(?:from[ \t]+([A-Za-z_]\w*)[\w.]*[ \t]+import\b|import[ \t]+([A-Za-z_]\w*))"
+                        r"|import_module\(\s*['\"]([A-Za-z_]\w*)", re.M)
+UNCOMMITTED_BOT_P1_H = 6.0       # the running bot's code differs from git this long: P1
+
+
+def _local_imports(path: str) -> set:
+    """Top-level module names a Python file imports (statements and
+    importlib.import_module strings); empty when unreadable."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
+    except OSError:
+        return set()
+    return {next(g for g in m if g) for m in _CODE_IMPORT_RX.findall(txt)}
+
+
+def uncommitted_code(dirty: List[Tuple[str, str, Optional[float]]], untracked: List[str],
+                     numstat: Dict[str, Tuple[int, int]]) -> dict:
+    """Every modified code file in the live tree, whatever its age: "bot" (the
+    bot's source, its launcher, or a local module the bot imports), "code"
+    (any other script a task runs) or "test"; with its age and +/- lines. Plus
+    the untracked modules that this code imports: a commit of the changed
+    files alone would not run."""
+    try:
+        bmods = set(bot_modules())      # transitive, as the change registry reads them
+    except Exception:                   # noqa: BLE001 -- the entry files still count
+        bmods = set()
+    bot = set(BOT_ENTRY) | bmods
+    rows = []
+    for st, p, age in dirty:
+        if not p.endswith(CODE_EXT) or " -> " in p:
+            continue
+        base = os.path.basename(p)
+        kind = "bot" if p in bot else ("test" if base.startswith("test_") else "code")
+        add, dele = numstat.get(p, (0, 0))
+        rows.append({"path": p, "status": st, "kind": kind, "age_h": None if age is None else round(age, 1),
+                     "add": add, "del": dele})
+    order = {"bot": 0, "code": 1, "test": 2}
+    rows.sort(key=lambda r: (order[r["kind"]], -(r["add"] + r["del"])))
+    mods = {os.path.splitext(p)[0]: p for p in untracked if p.endswith(".py") and "/" not in p}
+    users: Dict[str, List[str]] = defaultdict(list)
+    if mods:
+        for m, p in mods.items():
+            if p in bmods:
+                users[m].append("incentive_mm.py")
+        for r in rows:
+            if r["path"].endswith(".py") and r["path"] != "incentive_mm.py":
+                for m in _local_imports(os.path.join(LIVE_REPO, r["path"])) & set(mods):
+                    users[m].append(r["path"])
+    imported = [{"path": mods[m], "by_bot": "incentive_mm.py" in v, "imported_by": len(v),
+                 "examples": sorted(v)[:3]} for m, v in sorted(users.items())]
+    bot_rows = [r for r in rows if r["kind"] == "bot"]
+    return {"files": rows[:60], "n": len(rows), "lines": sum(r["add"] + r["del"] for r in rows),
+            "by_kind": dict(Counter(r["kind"] for r in rows)), "bot": bot_rows,
+            "bot_oldest_h": max((r["age_h"] for r in bot_rows if r["age_h"] is not None), default=None),
+            "untracked_imported": imported}
+
+
 def git_state() -> dict:
     out: dict = {}
     code, br = _git("rev-parse", "--abbrev-ref", "HEAD")
@@ -2156,13 +2361,23 @@ def git_state() -> dict:
                     age_h = (time.time() - os.path.getmtime(os.path.join(LIVE_REPO, path))) / 3600.0
                 except OSError:
                     age_h = None
-                dirty.append((l[:2].strip() + " " + path, age_h))
-    # an edit hours old is most likely a session at work (leave it to them); one
-    # untouched for a day is a forgotten commit the sync can clobber
-    out["dirty_tracked"] = [f"{p} ({'?' if a is None else f'{a:.0f}h'} old)" for p, a in dirty[:40]]
-    out["dirty_stale_24h"] = [p for p, a in dirty if a is not None and a >= 24]
+                dirty.append((l[:2].strip(), path, age_h))
+    # an edit hours old is most likely a session at work (leave the COMMIT to
+    # them); one untouched for a day is a forgotten commit the sync can clobber.
+    # Either way it is REPORTED: uncommitted_code below, a collector flag.
+    out["dirty_tracked"] = [f"{s} {p} ({'?' if a is None else f'{a:.0f}h'} old)" for s, p, a in dirty[:40]]
+    out["dirty_stale_24h"] = [f"{s} {p}" for s, p, a in dirty if a is not None and a >= 24]
     out["dirty_count"] = len(dirty)
     out["untracked_count"] = len(untracked)
+    numstat: Dict[str, Tuple[int, int]] = {}
+    code, ns = _git("diff", "--numstat")
+    if code == 0:
+        for l in ns.splitlines():
+            parts = l.split("\t")
+            if len(parts) == 3:
+                numstat[parts[2].strip()] = (int(parts[0]) if parts[0].isdigit() else 0,
+                                             int(parts[1]) if parts[1].isdigit() else 0)
+    out["uncommitted_code"] = uncommitted_code(dirty, untracked, numstat)
     code, wt = _git("worktree", "list", "--porcelain")
     paths = [l[9:].strip() for l in wt.splitlines() if l.startswith("worktree ")] if code == 0 else []
     out["worktrees"] = len(paths)
@@ -4798,6 +5013,25 @@ def _at_risk(pos: float, mark_c: float) -> float:
     return abs(pos) * ((mark_c if pos > 0 else 100.0 - mark_c) / 100.0)
 
 
+def _snapshot_avgs() -> Dict[str, float]:
+    """{ticker: average cost in cents} from the bot's newest position snapshot
+    (the marks sink); {} when there is none."""
+    try:
+        import imm_quoted_windows as qw
+        snap, _at = qw.latest_snapshot(STATUS_DIR, time.time())
+    except Exception:              # noqa: BLE001 -- a missing cost renders as n/a
+        return {}
+    out = {}
+    for t, r in snap.items():
+        try:
+            a = r.get("avg_cents")
+            if a is not None:
+                out[t] = float(a)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: set,
                wave_events: Optional[dict] = None) -> dict:
     """Every change live in the last SINCE_LIVE_DAYS ET days (to `day`), read
@@ -4848,13 +5082,20 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
         if end_rows is None:        # the last day's positions, read once
             blob = load_archive(day.isoformat())
             end_rows = list(market_rows(blob)) if blob else []
+            # the day archive holds no cost: the bot's newest position snapshot does
+            # (R-261128-05: "@ 3c ($195 at risk)" read as bought at 3c, for a long
+            # bought at 11c that had lost $520)
+            avg_of = _snapshot_avgs()
         for t, v in end_rows:
             pos, mk = v.get("pos1"), v.get("mk1")
             if pos in (None, 0) or mk is None or not match(series_of(t), event_of(t)):
                 continue
             risk = _at_risk(_f(pos), _f(mk))
             if big is None or risk > big["at_risk"]:
-                big = {"ticker": t, "pos": _f(pos), "mark_c": _f(mk), "at_risk": round(risk, 2)}
+                avg = avg_of.get(t)
+                big = {"ticker": t, "pos": _f(pos), "mark_c": _f(mk), "at_risk": round(risk, 2),
+                       "avg_c": avg, "unrealized": (round((_f(mk) - avg) * _f(pos) / 100.0, 2)
+                                                    if avg is not None else None)}
         live_at = min(st[k]["live_at"] for k in g["keys"])
         s0, e0 = et_bounds(sp)
         flags = []
@@ -5445,6 +5686,279 @@ def measure(pattern: Optional[str], family: Optional[str], split: str,
 # collect + evidence.md
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 0. Flags: what the collector finds by rule, which the review must raise
+# ---------------------------------------------------------------------------
+# Jack 2026-11-29: "these should be flagged, fix the root issue of why they
+# werent flagged". The 11/28 review left out two things its own pack held: a
+# test that deleted the live wave list and the UNWIND_ONLY_WAVES switch at
+# 02:08Z (only a memory note and a config-diff line in section 11 showed it),
+# and 37 files of uncommitted live code (3 raised, by the 24h rule). The root:
+# what reached Jack was wholly the model's choice, and nothing in the pack
+# called either one an incident. Now the collector detects them by rule,
+# section 0 lists them first with the fingerprint to file each under, and the
+# email shows every flag in its own card with whether the review raised it, so
+# an omission shows on Jack's phone instead of passing in silence.
+# IMM_REVIEW_FLAGS=0 turns it off.
+INCIDENT_MARKERS = (b"UNWIND ONLY", b"HALT file present", b"post-vote dead books: ")
+INCIDENT_LINES_MAX = 4000
+_SWITCH_RX = re.compile(r"\b((?:WAVES )?UNWIND ONLY(?: EXCEPT THE WAVES)?) (ON|OFF)\b")
+_PVD_COUNT_RX = re.compile(r"post-vote dead books: (\d+) market\(s\) in (\d+) event")
+START_GRACE_SECS = 600            # a switch logs ON on a bot start: not a flip
+LIST_DROP_FRAC = 0.5              # the wave list fell to under half of what it was ...
+LIST_DROP_MIN = 200               # ... from at least this many markets
+LIST_BACK_FRAC = 0.9              # and was back once it held 90% of that again
+FLIP_P1_SECS = 6 * 3600           # a switch off and back on inside this: an accident until shown otherwise
+FIXTURE_SINKS = ("marks", "selection_snapshot", "fills", "orders")
+_FIXTURE_TICKER = re.compile(rb"KX[A-Z0-9]+-99(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{2}[A-Z0-9.-]*")
+FIXTURE_FINDS_MAX = 200000        # "-99" finds read per file before giving up
+INCIDENT_WORDS = re.compile(r"\b(incident|deleted|wiped|outage|restor(?:e|ed|ing)|clobber\w*|corrupt\w*|"
+                            r"by mistake|accident\w*|lost the)\b", re.I)
+
+
+def _flag(fp: str, kind: str, sev: str, title: str, detail: str, evidence: List[str]) -> dict:
+    return {"fingerprint": fp, "kind": kind, "severity": sev, "title": title, "detail": detail,
+            "evidence": evidence[:6]}
+
+
+def switch_flags(day: date, lines: List[Tuple[float, str]], starts: List[float]) -> List[dict]:
+    """Every switch-file transition the bot logged on the day. An ON within
+    START_GRACE_SECS of a bot start is the start reading a file that was
+    already there, not a flip. An OFF and back ON inside FLIP_P1_SECS is P1."""
+    ev: Dict[str, List[Tuple[float, str]]] = defaultdict(list)
+    for ts, msg in lines:
+        m = _SWITCH_RX.search(msg)
+        if not m:
+            continue
+        name, state = m.group(1), m.group(2)
+        if state == "ON" and any(0 <= ts - s <= START_GRACE_SECS for s in starts):
+            continue
+        ev[name].append((ts, state))
+    out = []
+    for name, seq in sorted(ev.items()):
+        seq.sort()
+        steps = ", ".join(f"{s} {et_str(t, '%H:%M')}" for t, s in seq[:8])
+        flip = None
+        for (t0, s0), (t1, s1) in zip(seq, seq[1:]):
+            if s0 != s1 and t1 - t0 <= FLIP_P1_SECS:
+                flip = (t0, s0, t1, s1)
+                break
+        if flip:
+            mins = (flip[2] - flip[0]) / 60.0
+            title = (f"The {name} switch went {flip[1]} at {et_str(flip[0], '%H:%M')} ET and back {flip[3]} "
+                     f"{mins:.0f} min later")
+            sev = "P1"
+        else:
+            title = f"The {name} switch changed on the day: {steps} ET"
+            sev = "P2"
+        out.append(_flag(f"incident:switch-{_slug(name)}-{day.isoformat()}", "incident", sev, title,
+                         "A switch file the bot reads every cycle changed state. Say who changed it and why; a "
+                         "flip nobody chose (a test, a script, a sweep of run-logs) is an incident: what quoted "
+                         "while it was off, and what stops it happening again.",
+                         [f"bot log: {name} {s} at {et_str(t)} ET" for t, s in seq]))
+    return out
+
+
+def list_flags(day: date, lines: List[Tuple[float, str]]) -> List[dict]:
+    """The wave list (post_vote_dead_books.json) falling to under half its size
+    in one reload, from LIST_DROP_MIN+ markets: on 11/29 02:08Z a test deleted
+    it and the bot went from 7,804 listed markets to 24."""
+    pts = []
+    for ts, msg in lines:
+        m = _PVD_COUNT_RX.search(msg)
+        if m:
+            pts.append((ts, int(m.group(1))))
+    pts.sort()
+    out = []
+    i = 1
+    while i < len(pts):
+        (t0, n0), (t1, n1) = pts[i - 1], pts[i]
+        if n0 >= LIST_DROP_MIN and n1 < LIST_DROP_FRAC * n0:
+            low, back = n1, None
+            j = i
+            while j < len(pts):
+                low = min(low, pts[j][1])
+                if pts[j][1] >= LIST_BACK_FRAC * n0:
+                    back = pts[j]
+                    break
+                j += 1
+            if back:
+                tail = (f"back to {back[1]:,} at {et_str(back[0], '%H:%M')} ET "
+                        f"({(back[0] - t1) / 60:.0f} min later)")
+            else:
+                tail = f"still {pts[-1][1]:,} at its last reload of the day"
+            out.append(_flag(f"incident:wave-list-collapse-{day.isoformat()}", "incident",
+                             "P1" if back else "P2",
+                             f"The wave list fell from {n0:,} to {n1:,} markets at {et_str(t1, '%H:%M')} ET; {tail}",
+                             "The bot quotes only what the wave list holds, so a collapse takes those markets dark "
+                             "(and a restore that misses entries leaves them dark). A wave ending on purpose is "
+                             "fine: say which. Otherwise find what wrote the file, and what stops it.",
+                             [f"bot log {et_str(t0)} ET: {n0:,} markets listed", f"bot log {et_str(t1)} ET: {n1:,}",
+                              f"lowest {low:,}"]))
+            i = j + 1 if back else len(pts)
+            continue
+        i += 1
+    return out[:3]
+
+
+def halt_flags(day: date, lines: List[Tuple[float, str]]) -> List[dict]:
+    """The HALT file present on any cycle: the bot cancelled everything and sat idle."""
+    ts = [t for t, msg in lines if "HALT file present" in msg]
+    if not ts:
+        return []
+    return [_flag(f"incident:halt-file-{day.isoformat()}", "incident", "P1",
+                  f"The HALT file stopped the bot from {et_str(min(ts), '%H:%M')} to {et_str(max(ts), '%H:%M')} ET "
+                  f"({len(ts)} cycles)",
+                  "Every order was cancelled and nothing quoted while it was there. Say who created it and why.",
+                  [f"bot log: 'HALT file present' x{len(ts)}"])]
+
+
+def fixture_rows(day: date) -> Dict[str, Dict[str, int]]:
+    """{sink file: {fixture ticker: rows}}: test-fixture tickers (a 99 year,
+    KXGOOD-99DEC31-A) in the day's live sinks. Only a test writes them; one in
+    a live sink means a test ran against the live run-logs (11/29 02:08Z)."""
+    import mmap
+    out: Dict[str, Dict[str, int]] = {}
+    for u in utc_dates(day):
+        for sink in FIXTURE_SINKS:
+            p = os.path.join(STATUS_DIR, f"{sink}_{u}.jsonl")
+            try:
+                if os.path.getsize(p) == 0:
+                    continue
+                fh = open(p, "rb")
+            except OSError:
+                continue
+            found: Counter = Counter()
+            with fh:
+                try:
+                    mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+                except (OSError, ValueError):
+                    continue
+                with mm:
+                    i, n = mm.find(b"-99"), 0
+                    while i != -1 and n < FIXTURE_FINDS_MAX:
+                        n += 1
+                        a = mm.rfind(b'"', max(0, i - 40), i)
+                        b = mm.find(b'"', i, i + 60)
+                        if a != -1 and b != -1:
+                            tok = mm[a + 1:b]
+                            if _FIXTURE_TICKER.fullmatch(tok):
+                                found[tok.decode("ascii", "replace")] += 1
+                        i = mm.find(b"-99", i + 3)
+            if found:
+                out[os.path.basename(p)] = dict(found.most_common(5))
+    return out
+
+
+def fixture_flags(day: date, hits: Dict[str, Dict[str, int]]) -> List[dict]:
+    if not hits:
+        return []
+    n = sum(sum(v.values()) for v in hits.values())
+    tick = sorted({t for v in hits.values() for t in v})
+    return [_flag(f"incident:test-rows-in-live-sinks-{day.isoformat()}", "incident", "P1",
+                  f"A test wrote into the live sinks: {n:,} rows of fixture tickers ({', '.join(tick[:3])})",
+                  "Fixture tickers (a 99 year) come only from a test module, so a test ran against the live "
+                  "run-logs: check the live switch files, the wave list and imm_state.json for what else it "
+                  "wrote or deleted (11/29 02:08Z: all three). Tests run only as python -m unittest, which "
+                  "installs the sandbox.",
+                  [f"{f}: " + ", ".join(f"{t} x{c}" for t, c in v.items()) for f, v in sorted(hits.items())])]
+
+
+def memory_incident_flags(day: date, notes: List[dict]) -> List[dict]:
+    """A memory note another session wrote on the day that describes an
+    incident (deleted, wiped, restored, outage ...): the 11/28 pack listed the
+    02:08Z note and the review never raised it."""
+    out = []
+    for n in notes:
+        text = f"{n.get('name') or ''} {n.get('description') or ''}"
+        m = INCIDENT_WORDS.search(text)
+        if not m:
+            continue
+        out.append(_flag(f"incident:note-{_slug(n.get('name') or n.get('file') or '')}", "incident", "P2",
+                         f"A session recorded an incident: {_one_line(n.get('description'), 150)}",
+                         f"Memory note {n.get('file')} ({n.get('at')} ET) says \"{m.group(0)}\". Raise what "
+                         "happened, what it cost, whether it is fully restored and whether its root fix is "
+                         "committed; or close this as not an incident, saying why.",
+                         [f"memory note {n.get('file')} at {n.get('at')} ET"]))
+    return out[:4]
+
+
+def code_flags(git: dict) -> List[dict]:
+    """Uncommitted code the box runs: one flag, the files listed. P1 when the
+    running bot's own files have differed from git for UNCOMMITTED_BOT_P1_H+."""
+    uc = (git or {}).get("uncommitted_code") or {}
+    if not uc.get("n") and not uc.get("untracked_imported"):
+        return []
+    bot = uc.get("bot") or []
+    oldest = uc.get("bot_oldest_h")
+    sev = "P1" if bot and oldest is not None and oldest >= UNCOMMITTED_BOT_P1_H else "P2"
+    kinds = uc.get("by_kind") or {}
+    parts = [f"{kinds.get(k, 0)} {lab}" for k, lab in (("bot", "in the bot"), ("code", "other scripts"),
+                                                       ("test", "tests")) if kinds.get(k)]
+    title = (f"{uc.get('n', 0)} code files are uncommitted ({', '.join(parts)}; {uc.get('lines', 0):,} lines)"
+             + (f", {len(uc['untracked_imported'])} untracked module(s) they import" if uc.get("untracked_imported")
+                else ""))
+    ev = [f"{r['path']} +{r['add']}/-{r['del']}, last saved {r['age_h']}h ago" for r in bot]
+    ev += [f"untracked {x['path']}, imported by {x['imported_by']} changed file(s)" for x in
+           uc.get("untracked_imported") or []][:2]
+    return [_flag("ops:uncommitted-live-code", "ops", sev, title,
+                  "incentive_mm.py redeploys on every save, so a dirty copy IS the running bot: code no commit "
+                  "holds, which the change registry cannot measure and no revert can undo, and which the sync or "
+                  "another session's checkout can lose. Name each file's owner (the session or memory note), "
+                  "and plan the commit: an edit under 24h old goes back to the session at work, an older one is "
+                  "committed after its tests pass. Never sweep it into an unrelated commit.", ev)]
+
+
+def sec_flags(day: date, ev: dict) -> dict:
+    sy = ev.get("system") or {}
+    raw = sy.get("incidents_raw") or {}
+    lines = [tuple(x) for x in raw.get("lines") or []]
+    starts = raw.get("starts") or []
+    flags: List[dict] = []
+    flags += halt_flags(day, lines)
+    flags += switch_flags(day, lines, starts)
+    flags += list_flags(day, lines)
+    hits = fixture_rows(day)
+    flags += fixture_flags(day, hits)
+    flags += memory_incident_flags(day, memory_notes(day))
+    flags += code_flags(sy.get("git") or {})
+    order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    flags.sort(key=lambda f: (order.get(f["severity"], 9), f["kind"] != "incident"))
+    return {"flags": flags, "fixture_hits": hits, "incident_lines": len(lines),
+            "uncommitted": (sy.get("git") or {}).get("uncommitted_code") or {}}
+
+
+def _ev_flags(ev: dict, a) -> None:
+    fl = ev.get("flags")
+    if fl is None:
+        return
+    a("\n## 0. Flags the review must raise (found by rule, not by judgment)")
+    if fl.get("error"):
+        a(f"FAILED: {fl['error']} -- a finding of kind review.")
+        return
+    flags = fl.get("flags") or []
+    if not flags:
+        a("None: no switch flip, HALT file, wave-list collapse, test rows in the live sinks, incident note or "
+          "uncommitted code.")
+        return
+    a("Every flag below gets a finding in findings.json under EXACTLY its fingerprint (an FYI, a decision, or a "
+      "closure saying why it is not one). The email lists every flag and marks the ones the review did not raise.")
+    for f in flags:
+        a(f"- **{f['severity']} {f['title']}** (fingerprint `{f['fingerprint']}`). {f['detail']}")
+        for e in f.get("evidence") or []:
+            a(f"  - {e}")
+    uc = fl.get("uncommitted") or {}
+    if uc.get("files"):
+        a("")
+        a("| Uncommitted file | Kind | +/- | Last saved |")
+        a("|---|---|---:|---:|")
+        for r in uc["files"][:40]:
+            age = "?" if r.get("age_h") is None else f"{r['age_h']:.0f}h ago"
+            a(f"| {r['path']} | {r['kind']} | +{r['add']}/-{r['del']} | {age} |")
+        if uc.get("n", 0) > 40:
+            a(f"| and {uc['n'] - 40} more | | | |")
+
+
 def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = None) -> dict:
     t0 = time.time()
     os.makedirs(os.path.join(REVIEW_DIR, day.isoformat()), exist_ok=True)
@@ -5465,6 +5979,9 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
         ev["monitors"] = _section("monitors", sec_monitors, day)
     if want("exits"):         # the exit book (R-261125-07)
         ev["exits"] = _section("exits", sec_exits, day)
+    # every event's net, cost and one-way flow, paying or not (R-261128-06)
+    if want("concentration") and os.environ.get("IMM_REVIEW_CONCENTRATION", "1") != "0":
+        ev["concentration"] = _section("concentration", sec_concentration, day)
     if want("moat"):          # before the counterfactual: it nets estimates with the priors
         ev["moat"] = _section("moat", sec_moat, day)
     if want("counterfactual"):
@@ -5496,6 +6013,10 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # IMM_REVIEW_IDEAS=0 turns it off
     if want("ideas") and os.environ.get("IMM_REVIEW_IDEAS", "1") != "0":
         ev["ideas"] = _section("ideas", sec_ideas, day)
+    # 0. the flags the review must raise, found by rule (Jack 2026-11-29); after
+    # the system section, whose bot-log pass and git state they read
+    if want("flags") and os.environ.get("IMM_REVIEW_FLAGS", "1") != "0":
+        ev["flags"] = _section("flags", sec_flags, day, ev)
     if want("self"):          # last: it reads the other sections' times and the ledger
         ev["self"] = _section("self", sec_self, day, ev)
     ev["secs"] = round(time.time() - t0, 1)
@@ -6063,8 +6584,10 @@ def _ev_moat(ev: dict, a) -> None:
 # the rest of the pack renders (11/27: one missing key in section 9 left
 # evidence.md at 0 bytes and collect exited 1, R-261127-05).
 EV_SECTIONS = (
+    ("0. Flags", _ev_flags),
     ("1. Scorecard", _ev_scorecard),
     ("2. Attribution", _ev_attribution),
+    ("2b. Concentration", _ev_concentration),
     ("3. Adverse selection", _ev_adverse),
     ("4. Counterfactual", _ev_counterfactual),
     ("5. Coverage and uptime", _ev_coverage),
@@ -6545,9 +7068,18 @@ def _cell(s, n: int = 100) -> str:
 
 
 def _pos_str(big: Optional[dict]) -> str:
+    """The position as cost, mark, unrealized and still at risk -- never a bare
+    '@ mark', which reads as the price paid (R-261128-05)."""
     if not big:
         return "none"
-    return f"{big['ticker']} {big['pos']:+,.0f} @ {big['mark_c']:.0f}c ({usd(big['at_risk'], False)} at risk)"
+    pos = _f(big.get("pos"))
+    side = f"long {pos:,.0f}" if pos > 0 else f"short {abs(pos):,.0f}"
+    avg = big.get("avg_c")
+    cost = ((f"bought at {avg:.1f}c" if pos > 0 else f"sold at {avg:.1f}c") if avg is not None
+            else "cost n/a")
+    unr = f", {usd(big['unrealized'])} unrealized" if big.get("unrealized") is not None else ""
+    return (f"{big['ticker']} {side} YES {cost}, mark {_f(big.get('mark_c')):.0f}c{unr}; "
+            f"{usd(big.get('at_risk'), False)} still at risk")
 
 
 def render_since_live(sl: dict, a) -> None:
