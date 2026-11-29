@@ -7863,24 +7863,26 @@ GOODREADS_SERIES = "KXGOODREADS"
 # IMM_GOODREADS_SIZE_MULT=5 goes back to x5.
 GOODREADS_SIZE_MULT = _env_float("IMM_GOODREADS_SIZE_MULT", 3.0)
 GOODREADS_EVENT_TOP_N = _env_int("IMM_GOODREADS_EVENT_TOP_N", 0)
-# GOLDEN GLOBES x3 (Jack 2026-11-29: "increase golden globes and critics
+# GOLDEN GLOBES x2 (Jack 2026-11-29: "increase golden globes and critics
 # choice to 3x and 4x, from it's 2x and 3x" -- they were x1 and x2 then: the
-# Golden Globes had no family size, the Critics Choice CRITICS_SIZE_MULT's x2).
-# Both Golden Globes series: the nominations (KXGGNOM, a code awards series,
-# on its own override beside the AWARDS_SERIES loop; programs 11/29 02:25Z -
-# 12/05 05:00Z) and the winners (KXGGWINNER, a tag member: award_size_mult,
-# so ensure_family_override gives it the awards rule set at this size; no
-# program since 11/01). The size_mult wire as the Grammy families': the
+# Golden Globes had no family size, the Critics Choice CRITICS_SIZE_MULT's x2.
+# Live at x3 / x4 from 20:13Z, then the same afternoon "adjust to 2x and 3x.
+# golden globe winners at 2x"). Both Golden Globes series: the nominations
+# (KXGGNOM, a code awards series, on its own override beside the
+# AWARDS_SERIES loop; programs 11/29 02:25Z - 12/05 05:00Z) and the winners
+# (KXGGWINNER, a tag member: award_size_mult, so ensure_family_override gives
+# it the awards rule set at this size; no program since 11/01), the winners
+# at x2 with the family. The size_mult wire as the Grammy families': the
 # rungs, the per-market and per-event caps, the skew knees and the floor
 # projection together, the hour windows composing on top -- a day rung
-# 20 -> 60, overnight 60 -> 180, the per-market cap 150 -> 450. Safe-join,
+# 20 -> 40, overnight 60 -> 120, the per-market cap 150 -> 300. Safe-join,
 # the 5/event cap and the stand-downs are unchanged. IMM_GG_SIZE_MULT=1
 # goes back to x1 for both, IMM_GG_WIN_SIZE_MULT sets the winners alone
 # (default: the family's); *_SIZE_MULT names, so env_overrides.txt can
 # carry them (env => task-level restart).
 GG_NOM_SERIES = "KXGGNOM"
 GG_WIN_SERIES = "KXGGWINNER"
-GG_SIZE_MULT = _env_float("IMM_GG_SIZE_MULT", 3.0)
+GG_SIZE_MULT = _env_float("IMM_GG_SIZE_MULT", 2.0)
 GG_WIN_SIZE_MULT = _env_float("IMM_GG_WIN_SIZE_MULT", GG_SIZE_MULT)
 
 
@@ -16584,8 +16586,8 @@ _CONFIG_CODE_KNOBS = (
     "GRAMMY_WIN_SIZE_MULT",       # the Grammy winner families x3 (2026-11-25)
     "GRAMMY_COUNT_SIZE_MULT",     # KXGRAMMYCOUNT x3 (2026-11-25)
     "GOODREADS_SIZE_MULT", "GOODREADS_EVENT_TOP_N",   # KXGOODREADS x3, all 10 (2026-11-26)
-    "CRITICS_SIZE_MULT",          # the Critics Choice family x4 (2026-11-29; x2 from 10/07)
-    "GG_SIZE_MULT", "GG_WIN_SIZE_MULT",   # the Golden Globes x3 (2026-11-29)
+    "CRITICS_SIZE_MULT",          # the Critics Choice family x3 (2026-11-29; x2 from 10/07)
+    "GG_SIZE_MULT", "GG_WIN_SIZE_MULT",   # the Golden Globes x2 (2026-11-29)
     "GOPSIX_SIZE_MULT",           # KXGOPSIXSENATE x4, forced (2026-11-02)
     "SPRLVLDATE_SIZE_MULT",       # KXSPRLVLDATE x2 (2026-11-10)
     "GTEMP_SIZE_MULT",            # KXGTEMP x3 (2026-11-24)
@@ -26779,15 +26781,16 @@ SERIES_OVERRIDES[AWARDS_AUTO_PARENT] = SeriesOverride(
 # the family parent, so every KXCRITICS* member clones it (caps scale with
 # it); the hour windows still compose. IMM_CRITICS_SIZE_MULT=1 reverts
 # (env => task-level restart).
-# x4 from 2026-11-29 (Jack: "increase golden globes and critics choice to 3x
-# and 4x, from it's 2x and 3x"; the Golden Globes' x3 is GG_SIZE_MULT): the
-# nominations (KXCRITICSCHOICENOM, programs to 12/05 05:00Z) and the winners
-# alike -- a day rung 40 -> 80, overnight 120 -> 240, the per-market cap
-# 300 -> 600. IMM_CRITICS_SIZE_MULT=2 goes back to x2.
-CRITICS_SIZE_MULT = _env_float("IMM_CRITICS_SIZE_MULT", 4.0)
+# x4 from 2026-11-29 20:13Z (Jack: "increase golden globes and critics choice
+# to 3x and 4x, from it's 2x and 3x"), x3 the same afternoon ("adjust to 2x
+# and 3x"; the Golden Globes' x2 is GG_SIZE_MULT): the nominations
+# (KXCRITICSCHOICENOM, programs to 12/05 05:00Z) and the winners alike -- a
+# day rung 40 -> 60, overnight 120 -> 180, the per-market cap 300 -> 450.
+# IMM_CRITICS_SIZE_MULT=2 goes back to x2.
+CRITICS_SIZE_MULT = _env_float("IMM_CRITICS_SIZE_MULT", 3.0)
 SERIES_OVERRIDES["KXCRITICS"] = replace(SERIES_OVERRIDES["KXCRITICS"],
                                         size_mult=CRITICS_SIZE_MULT)
-# GOLDEN GLOBE NOMINATIONS x3 (2026-11-29, see GG_SIZE_MULT): KXGGNOM's own
+# GOLDEN GLOBE NOMINATIONS x2 (2026-11-29, see GG_SIZE_MULT): KXGGNOM's own
 # override here; the winners (KXGGWINNER, a tag member) in
 # ensure_family_override
 if GG_SIZE_MULT != 1.0:
