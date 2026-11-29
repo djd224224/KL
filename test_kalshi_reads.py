@@ -129,6 +129,30 @@ class TestPaging(_Base):
         self.assertEqual(kr.kalshi_get_all("/events", items_key="events"), [1])
         self.client.get.assert_called_once()
 
+    def test_follows_next_cursor_too(self):
+        # /incentive_programs names its cursor next_cursor; the helper used to stop
+        # after page one there, so 7,514 active programs read as 1,000 (2026-11-29)
+        self.client.get.side_effect = [
+            {"incentive_programs": [1, 2], "next_cursor": "n1"},
+            {"incentive_programs": [3], "next_cursor": "n2"},
+            {"incentive_programs": [4], "next_cursor": ""}]
+        self.assertEqual(kr.kalshi_get_all("/incentive_programs", {"status": "active"},
+                                           items_key="incentive_programs"), [1, 2, 3, 4])
+        sent = [c[0][1] for c in self.client.get.call_args_list]
+        self.assertEqual([p.get("cursor") for p in sent], [None, "n1", "n2"])
+        self.assertTrue(all(p["status"] == "active" for p in sent))
+
+    def test_cli_all_reads_every_page_of_incentive_programs(self):
+        self.client.get.side_effect = [
+            {"incentive_programs": [{"id": "a"}], "next_cursor": "n1"},
+            {"incentive_programs": [{"id": "b"}], "next_cursor": None}]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = kr.main(["incentive_programs", "status=active", "limit=1000",
+                          "--all", "incentive_programs"])
+        self.assertEqual(rc, 0)
+        self.assertEqual([p["id"] for p in json.loads(buf.getvalue())], ["a", "b"])
+
 
 class TestClientAndKey(unittest.TestCase):
     def test_the_client_is_built_once_on_first_use(self):

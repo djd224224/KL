@@ -209,8 +209,11 @@ def read(path: str, params: Optional[dict] = None, timeout: float = TIMEOUT) -> 
 def kalshi_get_all(path: str, params: Optional[dict] = None,
                    items_key: str = "markets", prefer: str = "signed",
                    max_pages: int = 100, pace: float = 0.2) -> List[Any]:
-    """Every page of a cursor-paged list (markets, events, series, trades):
-    the pages' `items_key` lists, concatenated. Raises on a failed page."""
+    """Every page of a cursor-paged list (markets, events, series, trades,
+    incentive_programs): the pages' `items_key` lists, concatenated. Raises on
+    a failed page. Most lists name the next page's cursor `cursor`;
+    /incentive_programs names it `next_cursor`, and before 2026-11-29 this
+    stopped after that list's first page (7,514 active programs read as 1,000)."""
     out: List[Any] = []
     cursor = None
     for _ in range(max_pages):
@@ -220,7 +223,7 @@ def kalshi_get_all(path: str, params: Optional[dict] = None,
         js = kalshi_get(path, p, prefer=prefer)
         items = js.get(items_key) or []
         out += items
-        cursor = js.get("cursor")
+        cursor = js.get("cursor") or js.get("next_cursor")
         if not cursor or not items:
             break
         time.sleep(pace)
