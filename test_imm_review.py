@@ -2541,5 +2541,199 @@ class ConcentrationTests(Base):
             self.assertNotIn("concentration", rv.collect(DAY, bootstrap_days=0, only=["concentration"]))
 
 
+class BooksTests(Base):
+    """Section 1b (Jack 2026-11-29: "does the review email summarize perf of
+    overnight quotes, cheap sides, etc? it should ideally capture the entire
+    IMM bot"): the day split by the bot's own strategies, then by family."""
+
+    CFG = {
+        "code:ASTEST_ENABLE": True, "code:ASTEST_MLB_ENABLE": True,
+        "code:ASTEST_MLB_SERIES": "frozenset({'KXNIGHT'})",
+        "code:ASTEST_MLB_UNTIL": "2099-01-01 00:00:00+00:00",
+        "code:ASTEST_MLB_WINDOW_ET": "('00:00', '07:00')", "code:ASTEST_MLB_SIZE_MULT": 3.0,
+        "code:NAMED_EVENTS_ENABLE": True,
+        "code:NAMED_EVENTS": "{'KXNAMED-26DEC01': (3.0, datetime.datetime(2099, 1, 1, 0, 0, "
+                             "tzinfo=datetime.timezone.utc), 1, 99)}",
+        "code:SCAN_TOP_N": 0, "code:SCAN_DAILY_OPENINGS": 0,
+        "code:NEAR_ELECTION_UNTIL": "2026-12-04 05:00:00+00:00",     # mapped: not a strategy of its own
+        "code:SOME_SIZE_MULT": 2.0}                                    # not strategy-shaped
+
+    def setUp(self):
+        super().setUp()
+        self.config(self.CFG)
+        self.write(os.path.join("..", "pvd-scan", "waves.json"), json.dumps({"waves": {
+            "w1": {"series": ["KXWAVE"], "go_live": "2026-11-20T00:00:00Z", "enabled": True, "note": "t"}}}))
+        self.write("post_vote_dead_books.json", json.dumps({"markets": {
+            # relit after the day (its own stamps start 11/27), in the wave since its go-live 11/20
+            "KXWAVE-26X-A": {"event": "KXWAVE-26X", "added": "scan 2026-11-27T05:15Z (relit)",
+                             "period_start": "2026-11-27T05:11:09Z", "stop": "2026-12-04T05:00:00Z",
+                             "pinned": "300 a side (wave w1)"},
+            # a night-family market also on the wave list: the nights pilot claims it first
+            "KXNIGHT-26X-B": {"event": "KXNIGHT-26X", "added": "scan 2026-11-20T01:00Z (wave w1)",
+                              "stop": "2026-12-04T05:00:00Z"},
+            # its last period stopped before the day: its family's
+            "KXOLD-1-A": {"event": "KXOLD-1", "added": "scan 2026-11-01T01:00Z (wave w1)",
+                          "stop": "2026-11-10T05:00:00Z"},
+            # no wave stamp: the 11/04 post-vote list's
+            "KXPV-1-A": {"event": "KXPV-1", "added": "scan 2026-11-05T03:18Z", "stop": "2026-12-01T05:00:00Z"}}}))
+        self.write("cheap_report.json", json.dumps({"launch": "2026-11-08T05:00:00Z", "days": {
+            DAY.isoformat(): {"by_ticker": {"KXCHEAP-29-A": 0.4}, "rewards": 0.4, "fill_cost": 0.0, "markets": 1}}}))
+        self.write("cheap_side_books.json", json.dumps({"markets": {"KXCHEAP-29-A": {
+            "added": "cheap_scan 2026-11-20T05:25Z", "stop": "2026-12-02T05:00:00Z"}}}))
+        self.write("graduate_auto_series.json", json.dumps({"series": {"KXGRAD": {"since": "2026-10-13T00:00:00Z"}}}))
+        self.rows = {"KXNIGHT-26X-A": _row(rew=2, pnl=-1, cr=-0.5), "KXNIGHT-26X-B": _row(rew=1),
+                     "KXNAMED-26DEC01-T1": _row(rew=3, pnl=0.5), "KXCHEAP-29-A": _row(rew=0.4, pnl=1),
+                     "KXWAVE-26X-A": _row(rew=4, pnl=-2), "KXOLD-1-A": _row(pnl=-0.25, pos1=10),
+                     "KXPV-1-A": _row(rew=0.6), "KXGRAD-26-T1": _row(rew=1.5, pnl=0.5),
+                     "KXOTHER-1-T1": _row(rew=5, pnl=1)}
+        self.archive(DAY, self.rows)
+        self.archive(DAY - timedelta(days=1), {"KXNIGHT-26X-A": _row(rew=1)})
+
+    def config(self, cfg, day=None):
+        d = day or DAY - timedelta(days=1)
+        self.jsonl(f"config_history_{d.isoformat()}.jsonl",
+                   [{"ts": datetime(d.year, d.month, d.day, 17, 0, tzinfo=timezone.utc).isoformat(),
+                     "run_id": "r1", "config": cfg}])
+        rv._BOOK_MEMO.clear()
+
+    def books(self):
+        with mock.patch.object(rv, "ensure_hourly", return_value={}):
+            return rv.sec_books(DAY)
+
+    def test_partition_precedence_and_tie_out(self):
+        bk = self.books()
+        by = {r["key"]: r for r in bk["strategies"]}
+        n = by["nights"]
+        self.assertEqual((n["status"], n["day"]["markets"], n["day"]["rew"], n["day"]["pnl"]), ("live", 2, 3.0, -1.0))
+        self.assertEqual(n["also_later"], 1)                     # KXNIGHT-26X-B is on the wave list too
+        self.assertEqual((n["d7"]["net"], n["d7"]["days"], n["since"]["net"], n["since_from"]),
+                         (3.0, 2, 3.0, (DAY - timedelta(days=1)).isoformat()))
+        self.assertIn("00:00-07:00 ET only, x3", n["how"])
+        self.assertEqual((by["named"]["day"]["rew"], by["named"]["day"]["pnl"]), (3.0, 0.5))
+        self.assertEqual((by["cheap"]["status"], by["cheap"]["day"]["markets"], by["cheap"]["day"]["net"]),
+                         ("live", 1, 1.4))
+        w = by["wave:w1"]
+        self.assertEqual((w["label"], w["status"], w["day"]["markets"], w["day"]["net"]), ("Wave w1", "live", 1, 2.0))
+        self.assertEqual((by[rv.WAVE_UNTAGGED]["day"]["markets"], by[rv.WAVE_UNTAGGED]["day"]["rew"]), (1, 0.6))
+        self.assertEqual((by["graduates"]["day"]["markets"], by["graduates"]["day"]["net"]), (1, 2.0))
+        fams = {f["family"]: f["day"] for f in bk["families"]}
+        self.assertEqual((fams["Fam KXOT"]["rew"], fams["Fam KXOT"]["pnl"]), (5.0, 1.0))
+        self.assertEqual((fams["Fam KXOL"]["markets"], fams["Fam KXOL"]["pnl"]), (1, -0.25))   # stopped before the day
+        self.assertEqual(bk["tie"], {"rew": 17.5, "pnl": -0.25, "net": 17.25, "day_rew": 17.5, "day_pnl": -0.25,
+                                     "day_net": 17.25, "diff": 0.0, "ok": True})
+        quiet = {r["key"]: r["status"] for r in bk["quiet"]}
+        self.assertEqual(quiet.get("as-vh"), "off")
+        self.assertEqual(quiet.get("scan"), "off")
+        self.assertEqual((bk["dark"], bk["unmapped"]), ([], []))
+        self.assertEqual(bk["cheap_report"], {"rewards": 0.4, "fill_cost": 0.0, "markets": 1})
+        self.assertEqual(rv.book_flags(DAY, {"books": bk}), [])
+        L = []
+        rv._ev_books({"books": bk}, L.append)
+        md = "\n".join(L)
+        self.assertIn("## 1b. Every strategy", md)
+        self.assertIn("net +$17.25: the day's total exactly.", md)
+        self.assertIn("| Nights pilot | live |", md)
+        self.assertIn("+$3.00 since 11-23", md)
+
+    def test_a_series_past_its_end_falls_to_its_family(self):
+        self.config(dict(self.CFG, **{"code:ASTEST_MLB_UNTIL": "2026-11-24 05:00:00+00:00"}))   # ends at the day's start
+        bk = self.books()
+        n = {r["key"]: r for r in bk["strategies"]}["nights"]       # it held markets the day before
+        self.assertEqual((n["status"], n["day"]["markets"], n["d7"]["net"]), ("ended", 0, 1.0))
+        fams = {f["family"]: f["day"] for f in bk["families"]}
+        self.assertEqual((fams["Fam KXNI"]["markets"], fams["Fam KXNI"]["net"]), (1, 1.0))
+        w = {r["key"]: r for r in bk["strategies"]}["wave:w1"]   # KXNIGHT-26X-B: on the wave list too
+        self.assertEqual((w["day"]["markets"], w["day"]["net"]), (2, 3.0))
+        self.assertTrue(bk["tie"]["ok"])
+
+    def test_flags_unmapped_keys_dark_strategies_and_a_broken_tie(self):
+        self.config(dict(self.CFG, **{"code:ASTEST_ZZ_ENABLE": True, "code:FOO_PILOT_UNTIL": "2099-01-01"}))
+        rows = dict(self.rows)
+        rows.pop("KXNAMED-26DEC01-T1")                            # the named event rests nothing all day
+        self.archive(DAY, rows)
+        bk = self.books()
+        self.assertEqual(sorted(u["key"] for u in bk["unmapped"]), ["ASTEST_ZZ_ENABLE", "FOO_PILOT_UNTIL"])
+        self.assertEqual(bk["dark"], ["named"])
+        fps = {f["fingerprint"]: f for f in rv.book_flags(DAY, {"books": bk})}
+        self.assertEqual(sorted(fps), ["book:dark-named", "book:unmapped-astest-zz-enable",
+                                       "book:unmapped-foo-pilot-until"])
+        self.assertEqual(fps["book:dark-named"]["severity"], "P2")
+        bad = dict(bk, tie=dict(bk["tie"], ok=False, net=1.0))
+        tie = [f for f in rv.book_flags(DAY, {"books": bad}) if f["fingerprint"] == "book:tie-out"]
+        self.assertEqual((len(tie), tie[0]["severity"], tie[0]["kind"]), (1, "P1", "data"))
+        with mock.patch.object(rv, "ensure_hourly", return_value={}):
+            fl = rv.sec_flags(DAY, {"books": bk, "system": {}})
+        self.assertIn("book:dark-named", {f["fingerprint"] for f in fl["flags"]})
+
+    def test_time_of_day_rewards_fills_and_carry(self):
+        os.makedirs(os.path.dirname(rv.hourly_path(DAY.isoformat())), exist_ok=True)
+        with open(rv.hourly_path(DAY.isoformat()), "w", encoding="utf-8", newline="") as fh:
+            fh.write("series,hour,rew,pool,rest_h,mkt_h,hour_mult\n"
+                     "KXOTHER,2,1.5,10,700,7,3\nKXOTHER,13,3.5,10,500,5,1\n")
+        fills = [{"ts": _ts(DAY, 2), "fill_id": "a", "ticker": "KXOTHER-1-T1", "our_book_side": "bid",
+                  "yes_price_cents": 40.0, "count": 10.0},
+                 {"ts": _ts(DAY, 13), "fill_id": "b", "ticker": "KXOTHER-1-T1", "our_book_side": "ask",
+                  "yes_price_cents": 50.0, "count": 4.0}]
+        for u in rv.utc_dates(DAY):
+            self.jsonl(f"fills_{u}.jsonl", [f for f in fills if
+                                            datetime.fromtimestamp(f["ts"], timezone.utc).date().isoformat() == u])
+        rows = {"KXOTHER-1-T1": dict(zip(rv.DAY_FIELDS, _row(rew=5, pnl=1.0, cr=0.3, mk1=45)))}
+        with mock.patch.object(rv, "ensure_hourly", return_value={}):
+            td = rv.time_of_day(DAY, rows)
+        b = {x["block"]: x for x in td["blocks"]}
+        self.assertEqual((b["00-07"]["rew"], b["00-07"]["trading"], b["00-07"]["fills"], b["00-07"]["size"]),
+                         (1.5, 0.5, 1, 3.0))                      # bought 10 at 40c, marked 45c
+        self.assertEqual((b["12-17"]["rew"], b["12-17"]["trading"], b["12-17"]["cts"]), (3.5, 0.2, 4))  # sold 4 at 50c
+        self.assertEqual((b["07-12"]["fills"], b["17-24"]["rew"]), (0, 0.0))
+        self.assertEqual((td["carry"], td["unplaced"], td["rew_hours"], td["rew_archive"]), (0.3, 0.0, 5.0, 5.0))
+
+    def test_the_email_card_and_its_compact_form(self):
+        bk = self.books()
+        ctx = {"day": DAY, "ev": {"books": bk}}
+        card = sr.render_books(ctx)
+        self.assertIn("Every strategy", card)
+        self.assertIn("<b>Nights pilot</b>", card)
+        self.assertIn("since 11/23", card)
+        self.assertIn("Everything else, by family", card)
+        self.assertIn("All of it: +$17, the day's net to the cent.", card)
+        self.assertIn("Not running:", card)
+        ctx["books_compact"] = True
+        small = sr.render_books(ctx)
+        self.assertNotIn("Everything else, by family", small)
+        self.assertIn("attached evidence pack (section 1b)", small)
+        self.assertLess(len(small), len(card))
+        txt = "\n".join(sr.books_text(ctx))
+        self.assertIn("- Nights pilot: +$2 / +$3 / +$3 since 11/23 (2 markets; rewards +$3, trading -$1)", txt)
+        self.assertIn("All of it: +$17, the day's net.", txt)
+        bad = dict(bk, tie=dict(bk["tie"], ok=False, net=1.0))
+        self.assertIn("not the day", sr.render_books({"day": DAY, "ev": {"books": bad}}))
+        self.assertEqual(sr.render_books({"day": DAY, "ev": {}}), "")
+        self.assertIn("did not build", sr.render_books({"day": DAY, "ev": {"books": {"error": "x"}}}))
+
+    def test_collect_wires_it_and_the_switch_turns_it_off(self):
+        with mock.patch.object(rv, "ensure_hourly", return_value={}), \
+                mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["books"])
+            self.assertTrue(ev["books"]["tie"]["ok"])
+            md = open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8").read()
+            self.assertIn("## 1b. Every strategy", md)
+            self.assertNotIn("Section 1b. Every strategy FAILED TO RENDER", md)
+            with mock.patch.dict(os.environ, {"IMM_REVIEW_BOOKS": "0"}):
+                self.assertNotIn("books", rv.collect(DAY, bootstrap_days=0, only=["books"]))
+
+    def test_a_period_stopping_at_the_day_start_is_not_in_it(self):
+        s, e = rv.et_bounds(DAY)
+        self.assertFalse(rv._covers((s - 86400, s), DAY))          # periods stop at 05:00Z, 00:00 ET
+        self.assertTrue(rv._covers((s - 86400, s + 1), DAY))
+        self.assertTrue(rv._covers((None, None), DAY))
+        self.assertFalse(rv._covers((e, None), DAY))                # starts as the day ends
+
+    def test_the_cheap_report_fields_reach_the_monitor_line(self):
+        self.write("cheap_report.json", json.dumps({"days": {DAY.isoformat(): {
+            "rewards": 3.79, "fill_cost": 1.5, "markets": 28, "by_ticker": {"X": 1.0}}}}))
+        mons = {m["monitor"]: m for m in rv.sec_monitors(DAY)["monitors"]}
+        self.assertEqual(mons["cheap-side books"]["fields"], {"rewards": 3.79, "fill_cost": 1.5, "markets": 28})
+
+
 if __name__ == "__main__":
     unittest.main()

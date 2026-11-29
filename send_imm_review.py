@@ -554,6 +554,184 @@ def flag_text(ctx: dict, fallback: bool = False) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# every strategy, then every family, then the hours (evidence section 1b)
+# ---------------------------------------------------------------------------
+# Jack 2026-11-29: "does the review email summarize perf of overnight quotes,
+# cheap sides, etc? it should ideally capture the entire IMM bot". A card the
+# code fills from the collector's partition, like the flags card, so no
+# strategy depends on the analysis choosing to write about it; its rows sum to
+# the day's net, and the card says whether they do. Kept small (short inline
+# styles, no zebra): Gmail clips a message past ~100 KB, the 11/27 email was
+# 92 KB without it, and build() drops the card's family and hour tables when a
+# page would pass the clip anyway (ctx "books_compact").
+BOOK_FAMILY_SHOW = 6          # families in the card; the rest fold into one row
+GMAIL_CLIP = 100_000          # bytes of HTML past which Gmail clips the message
+_BK_TABLE = '<table style="width:100%;border-collapse:collapse;font-size:13px">'
+_BK_TD = f"padding:3px 5px;border-top:1px solid {LINE}"
+_BK_SUB = f"font-size:11px;color:{MUTED}"
+
+
+def _bk_num(x, bold: bool = False) -> str:
+    """A signed whole-dollar amount, green or red, in as few bytes as the card can."""
+    v = rv._f(x)
+    txt = esc(money(x))
+    if bold:
+        txt = f"<b>{txt}</b>"
+    return txt if abs(v) < 0.5 else f'<span style="color:{GREEN if v > 0 else RED}">{txt}</span>'
+
+
+def _bk_cells(label_html: str, *nums: str) -> str:
+    return (f'<tr><td style="{_BK_TD}">{label_html}</td>'
+            + "".join(f'<td style="{_BK_TD}" align="right">{n}</td>' for n in nums) + "</tr>")
+
+
+def _bk_md(iso: Optional[str]) -> str:
+    """'2026-11-27' -> '11/27'."""
+    try:
+        d = date.fromisoformat(str(iso))
+        return f"{d.month}/{d.day}"
+    except ValueError:
+        return str(iso or "")
+
+
+def book_rows(ev: dict) -> Tuple[List[dict], List[dict], List[dict]]:
+    """(strategies with markets yesterday or live, those between periods or
+    stopped that held or traded in the last 7 days, the quiet ones)."""
+    bk = ev.get("books") or {}
+    rows = bk.get("strategies") or []
+    now = [r for r in rows if (r.get("day") or {}).get("markets") or r.get("status") == "live"]
+    resting = [r for r in rows if r not in now]
+    return now, resting, bk.get("quiet") or []
+
+
+def _bk_head(*cols: str) -> str:
+    return (f'<tr style="{_BK_SUB}">' + "".join(f'<td style="padding:2px 5px"{"" if i == 0 else " align=right"}>'
+                                                 f'{esc(c)}</td>' for i, c in enumerate(cols)) + "</tr>")
+
+
+def render_books(ctx: dict) -> str:
+    ev = ctx["ev"]
+    bk = ev.get("books")
+    if not bk:
+        return ""
+    if bk.get("error"):
+        return _h2("Every strategy") + _card(f'<span style="color:{RED}">The strategy table did not build: '
+                                             f'{esc(bk["error"])}</span>', RED)
+    compact = bool(ctx.get("books_compact"))
+    dow = _dow(ctx["day"])
+    tie = bk.get("tie") or {}
+    now, resting, quiet = book_rows(ev)
+    t = [f'<div style="{_BK_SUB};margin-bottom:4px">Yesterday split the way the bot runs: each market under the '
+         f'first strategy that claims it, the rest by family. Rewards modelled, trading at the last trade.</div>',
+         _BK_TABLE, _bk_head("Strategy", dow, "7 days", "Since launch")]
+    for r in now:
+        d, w, s = r.get("day") or {}, r.get("d7") or {}, r.get("since") or {}
+        st = r.get("status") or "?"
+        sub = f'{int(d.get("markets") or 0)} mkts'
+        if d.get("markets"):
+            sub += f' &middot; rew {esc(money(d.get("rew")))} &middot; trd {esc(money(d.get("pnl")))}'
+        if r.get("since_from"):
+            sub += f' &middot; since {esc(_bk_md(r["since_from"]))}'
+        label = (f'<b>{esc(r["label"])}</b>' + ("" if st == "live" else f' <span style="{_BK_SUB}">({esc(st)})</span>')
+                 + f'<div style="{_BK_SUB}">{sub}</div>')
+        t.append(_bk_cells(label, _bk_num(d.get("net"), True), _bk_num(w.get("net")),
+                           _bk_num(s.get("net")) if r.get("since_from") else "n/a"))
+    t.append("</table>")
+    if resting:
+        t.append(f'<div style="margin-top:6px;font-size:12px"><b>Nothing yesterday</b> (between periods or '
+                 f'stopped): ' + "; ".join(
+                     f'{esc(r["label"])} {esc(money((r.get("since") or {}).get("net")))} since '
+                     f'{esc(_bk_md(r.get("since_from")))}' for r in resting) + '</div>')
+    if quiet:
+        t.append(f'<div style="{_BK_SUB};margin-top:2px">Not running: '
+                 + ", ".join(f'{esc(r["label"])} ({esc(r.get("status") or "?")})' for r in quiet) + '</div>')
+    fams = bk.get("families") or []
+    td = bk.get("time_of_day") or {}
+    if compact:
+        t.append(f'<div style="{_BK_SUB};margin-top:8px">The families and the hours of the day are in the '
+                 f'attached evidence pack (section 1b): with them this email would pass Gmail\'s size clip.</div>')
+    else:
+        if fams:
+            t.append(f'<div style="margin:12px 0 2px;font-size:13px;font-weight:700">Everything else, by family</div>'
+                     + _BK_TABLE + _bk_head("Family", dow, "7 days", "30 days"))
+            for f in fams[:BOOK_FAMILY_SHOW]:
+                t.append(_bk_cells(esc(f["family"]), _bk_num((f.get("day") or {}).get("net"), True),
+                                   _bk_num((f.get("d7") or {}).get("net")), _bk_num((f.get("d30") or {}).get("net"))))
+            rest = fams[BOOK_FAMILY_SHOW:]
+            if rest:
+                t.append(_bk_cells(f'<span style="color:{MUTED}">{len(rest)} more families</span>',
+                                   *[_bk_num(sum(rv._f((f.get(k) or {}).get("net")) for f in rest))
+                                     for k in ("day", "d7", "d30")]))
+            t.append("</table>")
+        if td.get("blocks"):
+            t.append(f'<div style="margin:12px 0 2px;font-size:13px;font-weight:700">By time of day, the whole bot'
+                     f'</div>' + _BK_TABLE + _bk_head("ET hours", "Rewards", "Trading", "Net"))
+            for b in td["blocks"]:
+                size = f' <span style="{_BK_SUB}">x{rv._f(b.get("size")):.1f}</span>' if b.get("size") else ""
+                t.append(_bk_cells(esc(b["block"]) + size, _bk_num(b.get("rew")), _bk_num(b.get("trading")),
+                                   _bk_num(b.get("net"), True)))
+            for lab, x in (("Positions carried in", td.get("carry")),
+                           ("Not placed by hour (fees, closed-out marks)", td.get("unplaced"))):
+                if lab.startswith("Not") and abs(rv._f(x)) < 1:
+                    continue
+                t.append(_bk_cells(esc(lab), "", _bk_num(x), _bk_num(x, True)))
+            t.append("</table>")
+            t.append(f'<div style="{_BK_SUB}">x = the size multiple in force. Trading by hour is the day\'s own '
+                     f'fills, each marked to its market\'s mark at the day\'s end.'
+                     + ("" if td.get("have_hours") else " No hourly file for the day: rewards by hour read 0.")
+                     + '</div>')
+    ok = bool(tie.get("ok"))
+    t.append(f'<div style="margin-top:8px;font-size:13px;color:{GREEN if ok else RED}">'
+             + (f'All of it: {esc(money(tie.get("net")))}, the day\'s net to the cent.' if ok else
+                f'<b>These rows sum to {esc(money(tie.get("net")))}, not the day\'s {esc(money(tie.get("day_net")))}'
+                f'</b>: a bug in the table (flagged).') + '</div>')
+    return _h2("Every strategy", len(now)) + _card("".join(t), LINE if ok else RED)
+
+
+def books_text(ctx: dict) -> List[str]:
+    bk = ctx["ev"].get("books") or {}
+    if not bk:
+        return []
+    if bk.get("error"):
+        return ["", f"EVERY STRATEGY: the table did not build ({bk['error']})"]
+    now, resting, quiet = book_rows(ctx["ev"])
+    L = ["", "EVERY STRATEGY (yesterday / 7 days / since launch)"]
+    for r in now:
+        d, w, s = r.get("day") or {}, r.get("d7") or {}, r.get("since") or {}
+        L.append(f"- {r['label']}" + ("" if r.get("status") == "live" else f" ({r.get('status')})")
+                 + f": {money(d.get('net'))} / {money(w.get('net'))} / "
+                 + (f"{money(s.get('net'))} since {_bk_md(r['since_from'])}" if r.get("since_from") else "n/a")
+                 + f" ({int(d.get('markets') or 0)} markets; rewards {money(d.get('rew'))}, "
+                   f"trading {money(d.get('pnl'))})")
+    if resting:
+        L.append("  Nothing yesterday (between periods or stopped): " + "; ".join(
+            f"{r['label']} {money((r.get('since') or {}).get('net'))} since {_bk_md(r.get('since_from'))}"
+            for r in resting))
+    if quiet:
+        L.append("  Not running: " + ", ".join(f"{r['label']} ({r.get('status')})" for r in quiet))
+    fams = bk.get("families") or []
+    if fams:
+        L.append("BY FAMILY (yesterday / 7 days / 30 days)")
+        for f in fams[:BOOK_FAMILY_SHOW]:
+            L.append(f"- {f['family']}: {money((f.get('day') or {}).get('net'))} / "
+                     f"{money((f.get('d7') or {}).get('net'))} / {money((f.get('d30') or {}).get('net'))}")
+        if len(fams) > BOOK_FAMILY_SHOW:
+            L.append(f"- {len(fams) - BOOK_FAMILY_SHOW} more families: "
+                     f"{money(sum(rv._f((f.get('day') or {}).get('net')) for f in fams[BOOK_FAMILY_SHOW:]))}")
+    td = bk.get("time_of_day") or {}
+    if td.get("blocks"):
+        L.append("BY TIME OF DAY: " + ", ".join(
+            f"{b['block']} {money(b.get('net'))}" + (f" (x{rv._f(b.get('size')):.1f})" if b.get("size") else "")
+            for b in td["blocks"])
+            + f"; positions carried in {money(td.get('carry'))}"
+            + (f"; not placed by hour {money(td.get('unplaced'))}" if abs(rv._f(td.get("unplaced"))) >= 1 else ""))
+    tie = bk.get("tie") or {}
+    L.append(f"All of it: {money(tie.get('net'))}"
+             + (", the day's net." if tie.get("ok") else f", NOT the day's {money(tie.get('day_net'))} (flagged)."))
+    return L
+
+
+# ---------------------------------------------------------------------------
 # health checks and the edge line
 # ---------------------------------------------------------------------------
 
@@ -1023,6 +1201,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         a(_card(f'<b style="color:{RED}">The analysis did not run</b> ({esc(fallback_reason)}). Below are the '
                 'numbers and the evidence pack exactly as the collector built them; nothing was judged.', RED))
         a(render_flags(ctx, fallback=True))   # deterministic: found by rule
+        a(render_books(ctx))          # deterministic: the collector's partition of the day
         a(render_changes(ctx))        # deterministic: the readouts stand without the analysis
     else:
         if ctx["verdict"]:
@@ -1051,6 +1230,9 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
                          f'<span style="white-space:nowrap">no {esc(idt)}</span> to drop it '
                          f'&middot; details below</div>')
             a(_card("".join(inner), SEV_STYLE[r["sev"]][1]))
+        # 2. every strategy, then every family, then the hours (evidence section 1b; Jack
+        # 2026-11-29: "it should ideally capture the entire IMM bot")
+        a(render_books(ctx))
         # 2a. trading ideas from the data (evidence section 15, the skill's step 5b)
         a(render_ideas(ctx))
         # 2b. every bot change, read out at 7 days (evidence section 12)
@@ -1169,6 +1351,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
     if fallback_reason:
         L.append(f"The analysis did not run ({fallback_reason}). Numbers only; evidence attached.")
         L += flag_text(ctx, fallback=True)
+        L += books_text(ctx)
     else:
         if ctx["verdict"]:
             L.append(ctx["verdict"])
@@ -1182,6 +1365,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
             L.append(f"   Approve: text \"do {r['id']}\"")
         if not ctx["decisions"]:
             L.append("Nothing today.")
+        L += books_text(ctx)
         crs = ctx.get("change_rows") or []
         if crs:
             L += ["", f"CHANGES MEASURED AT {rv.REGISTRY_DAYS} DAYS ({len(crs)})"]
@@ -1262,6 +1446,9 @@ def build(day: date, fallback: bool = False, reason: str = "") -> Tuple[str, str
     if fallback or not has_review:
         why = reason or ("no review was written" if not has_review else "fallback requested")
     page = render_html(ctx, why)
+    if len(page) > GMAIL_CLIP and ctx["ev"].get("books"):
+        ctx["books_compact"] = True     # Gmail clips past ~100 KB: the strategy card drops its
+        page = render_html(ctx, why)    # family and hour tables (the evidence pack keeps them)
     text = render_text(ctx, why)
     subject = subject_for(ctx, why)
     with open(os.path.join(dd, "email.html"), "w", encoding="utf-8") as fh:

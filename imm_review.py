@@ -112,6 +112,7 @@ _REG_DAYS: dict = {}
 _HOURLY_RUNS: dict = {}       # ensure_hourly: one fill per collect (the moat and ideas sections share it)
 _SUPPLY_CACHE: dict = {}
 _BOT_MODULES = None
+_BOOK_MEMO: dict = {}          # sec_books: the config timeline, the wave lists, each day's partition
 
 
 def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None,
@@ -121,8 +122,9 @@ def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None
     _REG_DAYS.clear()
     _HOURLY_RUNS.clear()
     _SUPPLY_CACHE.clear()
+    _BOOK_MEMO.clear()
     _BOT_MODULES = None
-    LIVE_REPO = repo or os.environ.get("IMM_REVIEW_REPO") or r"C:\Users\jackd\Documents\KL"
+    LIVE_REPO =repo or os.environ.get("IMM_REVIEW_REPO") or r"C:\Users\jackd\Documents\KL"
     # Claude Code's project memory for the repo: the notes other sessions write
     # (section 11 lists the ones written on the review day)
     MEMORY_DIR = memory_dir or os.environ.get("IMM_REVIEW_MEMORY_DIR") or os.path.join(
@@ -186,8 +188,10 @@ MONITORS = (
      ("level", "net", "better", "cost", "kept", "joined", "gone")),
     ("back of line", "bol_report.json",
      ("level", "saved", "saved_4h", "avoided_ct", "cost", "bol_amends")),
+    # the cheap report keeps rewards, fill_cost and markets a day (11/29: the old
+    # whitelist matched rewards alone, so the pack showed no cost and no count)
     ("cheap-side books", "cheap_report.json",
-     ("level", "verdict", "net", "rewards", "fills", "pnl")),
+     ("level", "verdict", "net", "rewards", "fill_cost", "markets", "fills", "pnl")),
     ("RT settled strikes", "rt_settled_report.json",
      ("level", "verdict", "net", "rewards", "pnl", "swing")),
     ("risk controls", "risk_controls_history.json", ()),
@@ -634,6 +638,877 @@ def credit_ledger(day: date) -> dict:
         lo = (date.fromisoformat(last) - timedelta(days=6)).isoformat()
         out["last7_credited"] = round(sum(v for k, v in by_day.items() if lo <= k <= last), 2)
     return out
+
+
+# ---------------------------------------------------------------------------
+# 1b. Every strategy: the whole day split by the bot's own strategies, then by
+# family (Jack 2026-11-29)
+# ---------------------------------------------------------------------------
+# Jack 2026-11-29: "does the review email summarize perf of overnight quotes,
+# cheap sides, etc? it should ideally capture the entire IMM bot". It did not.
+# The pack split the day only by series family (the dashboard's family_of),
+# and the bot's strategies -- the nights pilot, the cheap-side books, the
+# registry waves, the named events, the CPI pilot, the open-scan tier -- cut
+# across the families with no tag, so each reached the email only when the
+# model chose to write about it: neither the 11/27 nor the 11/28 review gave a
+# night's result, and the cheap-side line carried its rewards alone (the
+# report had renamed its other fields).
+#
+# This section PARTITIONS the day archive's market rows: each market goes to
+# the first strategy in the order below that claims it on that day, the rest
+# to its family, so the rows sum to the day's total exactly (a mismatch is a
+# flag). Membership is the bot's own record of each day:
+#   - the config every bot run logged at its start (config_history, kept
+#     since 2026-09-06): the AS families' series, windows and end dates (the
+#     nights pilot is the AS family MLB), the CPI pilot's series and events,
+#     the named events, the open-scan switches;
+#   - the wave lists the bot reads (post_vote_dead_books.json): an entry is
+#     its wave's from the day it was added to its last period's stop;
+#   - the cheap-side book: the cheap report's own markets for the day
+#     (cheap_report.json), else cheap_side_books.json by its dates;
+#   - the series the open scan graduated (graduate_auto_series.json, from
+#     each one's "since"), and the open-scan tier's own markets (is_scan in the
+#     day's selection snapshot, read only on a day the config had it on).
+# Nothing the bot runs can sit out of the table unseen: every market is in a
+# row, and book_flags raises a strategy-shaped config key (an AS family
+# switch, a pilot's key, an end date, a quote window) the registry does not
+# map, a live strategy that rested nothing all day, and a partition that does
+# not tie. IMM_REVIEW_BOOKS=0 turns the section off.
+BOOK_AS = (("MLB", "nights", "Nights pilot"), ("VH", "as-vh", "VoteHub nights"),
+           ("BB", "as-bb", "Billboard"), ("PICK", "as-pick", "Daily picks"), ("GAS", "as-gas", "Gas test"))
+WAVE_LABELS = {
+    "w1107-mixed": "Auto wave 11/07 (mixed)", "w1108-mixed": "Auto wave 11/08 (mixed)",
+    "w1109-control": "Chamber control", "w1111-elec2028": "2028 primaries",
+    "w1111-w28": "2028 races", "w1111-pol": "Politics", "w1111-statenom": "Senate and governor nominees",
+    "w1113-fxmetals": "FX and metals after events", "w1114-cryptoev": "Crypto after events",
+    "w1119-inx": "S&P 500 after events"}
+WAVE_UNTAGGED = "wave:post-vote"          # the 11/04 post-vote list's entries (no registry name)
+# a config key shaped like a strategy of its own; each is mapped below to the
+# strategy that reports it, or to why it is not one
+BOOK_KEY_RX = re.compile(r"^code:(ASTEST_[A-Z0-9]+_ENABLE|[A-Z0-9_]+_PILOT_[A-Z0-9_]+|[A-Z0-9_]+_UNTIL|"
+                         r"[A-Z0-9_]+_WINDOW_ET)$")
+BOOK_KEYS_KNOWN = {
+    "ASTEST_MLB_ENABLE": "nights", "ASTEST_MLB_UNTIL": "nights", "ASTEST_MLB_WINDOW_ET": "nights",
+    "ASTEST_VH_ENABLE": "as-vh", "ASTEST_VH_WINDOW_ET": "as-vh",
+    "ASTEST_BB_ENABLE": "as-bb", "ASTEST_PICK_ENABLE": "as-pick", "ASTEST_GAS_WINDOW_ET": "as-gas",
+    "CPI_PILOT_BLACKOUT_ET": "cpi-pilot", "CPI_PILOT_CUTOFF_BEFORE_CLOSE_DAYS": "cpi-pilot",
+    "CPI_PILOT_EVENTS": "cpi-pilot", "CPI_PILOT_FAMILIES": "cpi-pilot", "CPI_PILOT_UNTIL": "cpi-pilot",
+    "NEAR_ELECTION_UNTIL": "not a strategy: the Elections family's x3 sizing until its end date (its family row)",
+}
+_BOOK_CFG_EXTRA = frozenset((
+    "code:ASTEST_ENABLE", "code:ASTEST_MLB_SERIES", "code:ASTEST_VH_SERIES", "code:ASTEST_BB_SERIES",
+    "code:ASTEST_GAS_STATES", "code:ASTEST_MLB_SIZE_MULT", "code:ASTEST_VH_SIZE_MULT", "code:ASTEST_BB_SIZE_MULT",
+    "code:NAMED_EVENTS", "code:NAMED_EVENTS_ENABLE", "code:SCAN_TOP_N", "code:SCAN_DAILY_OPENINGS",
+    "code:GRADUATE_AUTO", "IMM_SCAN_TOP_N"))
+BOOK_SINCE_MAX_DAYS = 120         # the furthest back "since launch" partitions the archive
+BOOK_FAMILY_DAYS = 30             # the families' long window
+BOOK_SCAN_DAYS = 7                # the open-scan tier's markets are read for this many days back
+TOD_BLOCKS = (("00-07", 0, 7), ("07-12", 7, 12), ("12-17", 12, 17), ("17-24", 17, 24))   # imm_ideas.BLOCKS
+
+
+def _cfg_items(v) -> List[str]:
+    """The items of a logged set / tuple / list value or a comma list, sorted."""
+    if v is None:
+        return []
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return sorted(str(x) for x in v)
+    it = _set_items(v)
+    if it is not None:
+        return it
+    s = str(v).strip()
+    if not s or s in ("None", "()", "[]", "{}", "set()", "frozenset()"):
+        return []
+    return sorted(x.strip() for x in s.split(",") if x.strip())
+
+
+def _cfg_tuple(v) -> Tuple[str, ...]:
+    """A logged tuple of strings in its own order: "('20:00', '05:00')"."""
+    if isinstance(v, (list, tuple)):
+        return tuple(str(x) for x in v)
+    return tuple(a or b for a, b in _QUOTED.findall(str(v or "")))
+
+
+def _cfg_bool(v, default: bool) -> bool:
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    s = str(v).strip().lower()
+    return default if not s else s in ("true", "1", "yes", "on")
+
+
+def _cfg_num(v) -> Optional[float]:
+    try:
+        x = float(v)
+        return x if math.isfinite(x) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _cfg_ts(v) -> Optional[float]:
+    """A logged datetime ("2026-12-03 05:00:00+00:00") as epoch seconds."""
+    s = str(v or "").strip()
+    if not s or s == "None":
+        return None
+    try:
+        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
+    except ValueError:
+        return _ts_of(s)
+
+
+_NAMED_KEY_RX = re.compile(r"'([A-Z0-9][A-Z0-9.\-]+)':\s*\(")
+_NAMED_DT_RX = re.compile(r"datetime\.datetime\(([0-9, ]+)")
+
+
+def _named_events(v) -> Dict[str, dict]:
+    """{event: {"mult", "until"}} from the logged NAMED_EVENTS table:
+    "{'KX30YMORTW-26DEC03': (3.0, datetime.datetime(2026, 12, 1, 16, 59, tzinfo=...), 1, 99), ...}"."""
+    s = str(v or "")
+    keys = list(_NAMED_KEY_RX.finditer(s))
+    out = {}
+    for i, m in enumerate(keys):
+        seg = s[m.end(): keys[i + 1].start() if i + 1 < len(keys) else len(s)]
+        mult = _cfg_num((seg.split(",", 1)[0] or "").strip())
+        until = None
+        dm = _NAMED_DT_RX.search(seg)
+        if dm:
+            try:
+                parts = [int(x) for x in dm.group(1).replace(" ", "").split(",") if x]
+                until = datetime(*parts[:6], tzinfo=timezone.utc).timestamp()
+            except (TypeError, ValueError):
+                until = None
+        out[m.group(1)] = {"mult": mult, "until": until}
+    return out
+
+
+def config_timeline() -> List[Tuple[float, dict]]:
+    """Every bot run's start, oldest first: (ts, the strategy keys of the
+    config it logged) from config_history (STATUS_DIR, kept since 2026-09-06).
+    Memoised on the files' names and sizes."""
+    try:
+        names = sorted(n for n in os.listdir(STATUS_DIR)
+                       if re.fullmatch(r"config_history_\d{4}-\d{2}-\d{2}\.jsonl(\.gz)?", n))
+    except OSError:
+        names = []
+    sig = []
+    for n in names:
+        try:
+            sig.append((n, os.path.getsize(os.path.join(STATUS_DIR, n))))
+        except OSError:
+            continue
+    sig = tuple(sig)
+    memo = _BOOK_MEMO.get("timeline")
+    if memo and memo[0] == (STATUS_DIR, sig):
+        return memo[1]
+    rows: List[Tuple[float, dict]] = []
+    seen = set()
+    for n, _sz in sig:
+        base = n[:-3] if n.endswith(".gz") else n
+        if base in seen:
+            continue
+        seen.add(base)
+        for r in _iter_jsonl(os.path.join(STATUS_DIR, base)):
+            ts = _ts_of(r.get("ts"))
+            cfg = r.get("config")
+            if ts is None or not isinstance(cfg, dict):
+                continue
+            rows.append((ts, {k: v for k, v in cfg.items() if k in _BOOK_CFG_EXTRA or BOOK_KEY_RX.match(k)}))
+    rows.sort(key=lambda x: x[0])
+    _BOOK_MEMO["timeline"] = ((STATUS_DIR, sig), rows)
+    return rows
+
+
+def _first_cfg_ts(key: str, test) -> Optional[float]:
+    """The first bot start whose config passes `test` (a strategy's launch),
+    memoised under `key` for the run."""
+    memo = _BOOK_MEMO.setdefault("launch", {})
+    if key in memo:
+        return memo[key]
+    out = None
+    for ts, c in config_timeline():
+        try:
+            if test(c):
+                out = ts
+                break
+        except Exception:                # noqa: BLE001 -- a malformed row is not a launch
+            continue
+    memo[key] = out
+    return out
+
+
+def day_configs(day: date) -> List[dict]:
+    """The strategy keys of every bot run in force during the ET day: the
+    last start before it and each start inside it."""
+    s, e = et_bounds(day)
+    tl = config_timeline()
+    before = [c for ts, c in tl if ts < s]
+    inside = [c for ts, c in tl if s <= ts < e]
+    return ([before[-1]] if before else []) + inside
+
+
+def _span_of(v: dict) -> Tuple[Optional[float], Optional[float]]:
+    """A list entry's (first day, last stop): from its "added" stamp (or its
+    period's start) to the latest stop of its period and the one before it."""
+    starts, stops = [], []
+    for k in ("added", "period_start"):
+        x = v.get(k)
+        if isinstance(x, str):
+            m = re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z?", x)
+            t = _ts_of(m.group(0) if m and m.group(0).endswith("Z") else (m.group(0) + "Z" if m else None))
+            if t is not None:
+                starts.append(t)
+    pp = v.get("prev_period")
+    if isinstance(pp, dict):
+        for k, acc in (("start", starts), ("period_start", starts), ("stop", stops)):
+            t = _ts_of(pp.get(k))
+            if t is not None:
+                acc.append(t)
+    t = _ts_of(v.get("stop"))
+    if t is not None:
+        stops.append(t)
+    return (min(starts) if starts else None), (max(stops) if stops else None)
+
+
+def _covers(span: Tuple[Optional[float], Optional[float]], day: date) -> bool:
+    """An entry is in force on the ET day if its span reaches into it (an
+    open end runs on; an entry with no start counts from the beginning). A
+    stop AT the day's first instant is not in it: periods stop at 05:00Z,
+    00:00 ET (11/29: three post-vote entries stopping 11/27 05:00Z read as
+    in force all of 11/27 and flagged the list dark)."""
+    s, e = et_bounds(day)
+    a, b = span
+    return (a is None or a < e) and (b is None or b > s)
+
+
+def wave_entries() -> Dict[str, Tuple[str, Tuple[Optional[float], Optional[float]]]]:
+    """{ticker: (wave key, span)} from the bot's wave lists
+    (post_vote_dead_books.json): the registry wave its "(wave wNNN)" stamps
+    name, else the 11/04 post-vote list's (WAVE_UNTAGGED). Memoised on the
+    file's size and time."""
+    p = os.path.join(STATUS_DIR, "post_vote_dead_books.json")
+    try:
+        st = os.stat(p)
+        sig = (p, st.st_size, int(st.st_mtime))
+    except OSError:
+        return {}
+    memo = _BOOK_MEMO.get("waves")
+    if memo and memo[0] == sig:
+        return memo[1]
+    d = _load_json(p, {}) or {}
+    out = {}
+    for t, v in ((d.get("markets") or {}) if isinstance(d, dict) else {}).items():
+        if not isinstance(v, dict):
+            continue
+        tags = set()
+        for x in v.values():
+            if isinstance(x, str):
+                tags.update(_WAVE_RE.findall(x))
+        key = ("wave:" + sorted(tags)[0]) if tags else WAVE_UNTAGGED
+        out[t] = (key, _span_of(v))
+    _BOOK_MEMO["waves"] = (sig, out)
+    return out
+
+
+def wave_registry() -> Dict[str, dict]:
+    """The registry waves (run-logs/pvd-scan/waves.json): {name: {series,
+    go_live, enabled, note}}."""
+    w = _load_json(os.path.join(RUN_LOGS, "pvd-scan", "waves.json"), {}) or {}
+    w = w.get("waves") if isinstance(w, dict) else None
+    out = {}
+    for name, x in (w.items() if isinstance(w, dict) else []):
+        if isinstance(x, dict):
+            out[name] = {"series": _cfg_items(x.get("series")), "go_live": _ts_of(x.get("go_live")),
+                         "enabled": _cfg_bool(x.get("enabled"), False), "note": str(x.get("note") or "")}
+    return out
+
+
+def cheap_book() -> Tuple[Dict[str, set], Dict[str, Tuple[Optional[float], Optional[float]]], Optional[float], dict]:
+    """The cheap-side book: ({day: markets} from the cheap report's own days,
+    {ticker: span} from cheap_side_books.json, its launch, the report's day
+    rows for the cross-check)."""
+    rep = _load_json(os.path.join(STATUS_DIR, "cheap_report.json"), {}) or {}
+    days = rep.get("days") if isinstance(rep.get("days"), dict) else {}
+    by_day = {k: set((v.get("by_ticker") or {}).keys()) for k, v in days.items()
+              if isinstance(v, dict) and isinstance(v.get("by_ticker"), dict)}
+    books = _load_json(os.path.join(STATUS_DIR, "cheap_side_books.json"), {}) or {}
+    spans = {t: _span_of(v) for t, v in ((books.get("markets") or {}) if isinstance(books, dict) else {}).items()
+             if isinstance(v, dict)}
+    return by_day, spans, _ts_of(rep.get("launch")), days
+
+
+def graduate_series() -> Dict[str, float]:
+    """{series: since} the open scan graduated (graduate_auto_series.json)."""
+    g = _load_json(os.path.join(STATUS_DIR, "graduate_auto_series.json"), {}) or {}
+    out = {}
+    for s, v in ((g.get("series") or {}) if isinstance(g, dict) else {}).items():
+        t = _ts_of((v or {}).get("since")) if isinstance(v, dict) else None
+        if t is None and isinstance(v, dict) and v.get("since"):
+            t = _ts_of(str(v["since"])[:10] + "T00:00:00Z")
+        out[s] = t if t is not None else 0.0
+    return out
+
+
+def scan_markets(day: date) -> set:
+    """The open-scan tier's markets on the ET day: tickers the selection
+    snapshot shows selected with is_scan true (a byte search, then a parse of
+    only the matching lines)."""
+    s, e = et_bounds(day)
+    out = set()
+    pat = b'"is_scan": true'
+    for u in utc_dates(day):
+        p = imm_logfiles.resolve(os.path.join(STATUS_DIR, f"selection_snapshot_{u}.jsonl"))
+        try:
+            fh = imm_logfiles.open_bin(p)
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if pat not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                ts = _ts_of(r.get("ts"))
+                if r.get("decision") == "selected" and ts is not None and s <= ts < e and r.get("ticker"):
+                    out.add(r["ticker"])
+    return out
+
+
+def _stop_files(day: date) -> set:
+    """The switch files present for the day: the review's config snapshot of
+    that day (config_manifest.jsonl) when there is one, else now."""
+    files = None
+    for r in _iter_jsonl(os.path.join(REVIEW_DIR, "config_manifest.jsonl")):
+        if r.get("day") == day.isoformat():
+            files = set((r.get("files") or {}).keys())
+    if files is None:
+        try:
+            files = set(os.listdir(STATUS_DIR))
+        except OSError:
+            files = set()
+    return {n for n in files if n.endswith("_stop.txt") or n == "astest_stop.txt"}
+
+
+def book_specs(day: date, status: bool = False) -> List[dict]:
+    """The strategies of the ET day in partition order, each with the series /
+    events / markets that are its own that day. With `status`, also each
+    one's live / stopped / ended / off and what its config says."""
+    s, e = et_bounds(day)
+    cfgs = day_configs(day)
+    last = cfgs[-1] if cfgs else {}
+
+    def union(key):
+        out = set()
+        for c in cfgs:
+            out.update(_cfg_items(c.get(key)))
+        return out
+
+    def on(key, default=True):
+        vals = [c.get(key) for c in cfgs if key in c]
+        return any(_cfg_bool(v, default) for v in vals) if vals else default
+
+    stops = _stop_files(day) if status else set()
+    as_on = on("code:ASTEST_ENABLE")
+    specs: List[dict] = []
+    for fam, key, label in BOOK_AS:
+        if fam == "GAS":
+            series = {f"KXAAAGASD{x}" for x in union("code:ASTEST_GAS_STATES")}
+            enabled, stop_file = as_on, "astest_stop.txt"
+        elif fam == "PICK":
+            picks = (_load_json(os.path.join(STATUS_DIR, "astest_picks.json"), {}) or {}).get("picks") or []
+            series = {str(p.get("series") or series_of(str(p.get("event") or ""))) for p in picks
+                      if isinstance(p, dict)} - {""}
+            enabled, stop_file = as_on and on("code:ASTEST_PICK_ENABLE"), "astest_pick_stop.txt"
+        else:
+            series = union(f"code:ASTEST_{fam}_SERIES")
+            enabled, stop_file = as_on and on(f"code:ASTEST_{fam}_ENABLE"), f"astest_{fam.lower()}_stop.txt"
+        until = None
+        if fam == "MLB":
+            us = [x for x in (_cfg_ts(c.get("code:ASTEST_MLB_UNTIL")) for c in cfgs) if x is not None]
+            until = max(us) if us else None
+            if until is not None and until <= s:
+                series = set()            # past its end: no member (positions fall to their family)
+        skey = "code:ASTEST_GAS_STATES" if fam == "GAS" else f"code:ASTEST_{fam}_SERIES"
+        sp = {"key": key, "kind": "pilot", "label": label, "series": series if enabled else set(),
+              "events": set(), "markets": set(),
+              "launch": _first_cfg_ts(skey, lambda c, k=skey: bool(_cfg_items(c.get(k)))) if fam != "PICK" else None}
+        if status:
+            win = _cfg_tuple(last.get(f"code:ASTEST_{fam}_WINDOW_ET"))
+            mult = _cfg_num(last.get(f"code:ASTEST_{fam}_SIZE_MULT"))
+            bits = []
+            if len(win) == 2:
+                bits.append(f"{win[0]}-{win[1]} ET only")
+            if mult and mult != 1:
+                bits.append(f"x{mult:g}")
+            if until is not None:
+                bits.append("to " + datetime.fromtimestamp(until, timezone.utc).strftime("%b %d %H:%MZ").replace(" 0", " "))
+            bits.append(f"{len(series)} series" if fam != "PICK" else f"{len(series)} picked series")
+            sp["how"] = ", ".join(bits)
+            sp["status"] = ("off" if not enabled else "ended" if until is not None and until <= s
+                            else "off" if not series else "stopped" if stop_file in stops else "live")
+            sp["stop_file"] = stop_file
+        specs.append(sp)
+    # the core CPI pilot (CPI_PILOT_*): its series and events until its end
+    until = max([x for x in (_cfg_ts(c.get("code:CPI_PILOT_UNTIL")) for c in cfgs) if x is not None], default=None)
+    cpi_on = until is None or until > s
+    cpi_s, cpi_e = union("code:CPI_PILOT_FAMILIES"), union("code:CPI_PILOT_EVENTS")
+    sp = {"key": "cpi-pilot", "kind": "pilot", "label": "Core CPI pilot",
+          "series": cpi_s if cpi_on else set(), "events": cpi_e if cpi_on else set(), "markets": set(),
+          "launch": _first_cfg_ts("cpi", lambda c: bool(_cfg_items(c.get("code:CPI_PILOT_FAMILIES"))))}
+    if status:
+        win = _cfg_tuple(last.get("code:CPI_PILOT_BLACKOUT_ET"))
+        sp["how"] = (f"{', '.join(sorted(cpi_s)) or 'no series'}"
+                     + (f" and {len(cpi_e)} events" if cpi_e else "")
+                     + (f", out {win[0]}-{win[1]} ET on release days" if len(win) == 2 else "")
+                     + (f", to {datetime.fromtimestamp(until, timezone.utc):%Y-%m-%d}"
+                        if until is not None and until < 4.0e9 else ""))
+        sp["status"] = "off" if not (cpi_s or cpi_e) else ("live" if cpi_on else "ended")
+    specs.append(sp)
+    # the named events (NAMED_EVENTS): each event to its stop
+    named: Dict[str, dict] = {}
+    if on("code:NAMED_EVENTS_ENABLE"):
+        for c in cfgs:
+            named.update(_named_events(c.get("code:NAMED_EVENTS")))
+    evs = {k for k, v in named.items() if v.get("until") is None or v["until"] > s}
+    sp = {"key": "named", "kind": "overlay", "label": "Named events", "series": set(), "events": evs,
+          "markets": set(), "launch": _first_cfg_ts("named", lambda c: bool(_named_events(c.get("code:NAMED_EVENTS"))))}
+    if status:
+        sp["how"] = ", ".join(f"{k} x{(v.get('mult') or 1):g}" for k, v in sorted(named.items()) if k in evs) or "none"
+        sp["status"] = "live" if evs else "off"
+    specs.append(sp)
+    # the cheap-side book: the report's own markets for the day, else the file's dates
+    by_day, spans, launch, _days = cheap_book()
+    mk = by_day.get(day.isoformat())
+    if mk is None:
+        mk = {t for t, sp_ in spans.items() if _covers(sp_, day)}
+    sp = {"key": "cheap", "kind": "book", "label": "Cheap-side books", "series": set(), "events": set(),
+          "markets": set(mk), "launch": launch}
+    if status:
+        live_now = {t for t, sp_ in spans.items() if _covers(sp_, day)}
+        sp["how"] = f"{len(live_now)} markets in cheap_side_books.json"
+        sp["status"] = "live" if live_now else "off"
+    specs.append(sp)
+    # the wave lists: each registry wave, then the post-vote list's own entries
+    # A listed market is its wave's from the wave's go-live (or its own
+    # earliest stamp, if earlier) to its last period's stop: a relight
+    # rewrites an entry's "added" and period_start, so its own stamps keep
+    # only the newest period (11/29: the 2028 primaries' 977 markets read as
+    # starting 11/27, and 11/11-11/24 fell to the Elections family).
+    reg = wave_registry()
+    ents = wave_entries()
+    by_wave: Dict[str, set] = defaultdict(set)
+    for t, (wk, span) in ents.items():
+        g = (reg.get(wk.split(":", 1)[1]) or {}).get("go_live")
+        if g is not None:
+            span = (min(g, span[0]) if span[0] is not None else g, span[1])
+        if _covers(span, day):
+            by_wave[wk].add(t)
+    first_in: Dict[str, float] = {}
+    for t, (wk, span) in ents.items():
+        if span[0] is not None:
+            first_in[wk] = min(first_in.get(wk, span[0]), span[0])
+    for wk in [f"wave:{n}" for n in sorted(reg, key=lambda n: (reg[n].get("go_live") or 0))] + [WAVE_UNTAGGED]:
+        name = wk.split(":", 1)[1]
+        r = reg.get(name) or {}
+        sp = {"key": wk, "kind": "wave", "series": set(), "events": set(), "markets": by_wave.get(wk, set()),
+              "label": (f"Wave: {WAVE_LABELS[name]}" if name in WAVE_LABELS else
+                        "Post-vote list (11/04 election wave)" if wk == WAVE_UNTAGGED else f"Wave {name}"),
+              "launch": r.get("go_live") or first_in.get(wk)}
+        if status:
+            sp["how"] = (f"{name}, {len(sp['markets'])} listed markets in force"
+                         + (f"; series {', '.join(r['series'][:3])}{' ...' if len(r.get('series') or []) > 3 else ''}"
+                            if r.get("series") else ""))
+            sp["status"] = ("live" if (r.get("enabled", wk == WAVE_UNTAGGED) and sp["markets"]) else
+                            "off" if not r.get("enabled", wk == WAVE_UNTAGGED) else "between periods")
+        specs.append(sp)
+    for wk in sorted(set(by_wave) - {x["key"] for x in specs}):     # a tag the registry does not name
+        specs.append({"key": wk, "kind": "wave", "label": f"Wave {wk.split(':', 1)[1]} (not in waves.json)",
+                      "series": set(), "events": set(), "markets": by_wave[wk],
+                      **({"how": f"{len(by_wave[wk])} listed markets", "status": "live"} if status else {})})
+    # the open-scan tier: its own markets, read only when the config had it on
+    # and only for the last BOOK_SCAN_DAYS days (each read is a pass over the
+    # day's ~180 MB selection snapshot); older days' scan markets fall to
+    # their family. Then the series it graduated.
+    scan_on = any((_cfg_num(c.get(k)) or 0) > 0 for c in cfgs
+                  for k in ("code:SCAN_TOP_N", "code:SCAN_DAILY_OPENINGS"))
+    ref = _BOOK_MEMO.get("review_day") or prior_et_day()
+    recent = 0 <= (ref - day).days < BOOK_SCAN_DAYS
+    sp = {"key": "scan", "kind": "overlay", "label": "Open-scan tier", "series": set(), "events": set(),
+          "markets": scan_markets(day) if scan_on and recent else set()}
+    if status:
+        sp["how"] = ("on (SCAN_TOP_N / SCAN_DAILY_OPENINGS); its markets read for the last "
+                     f"{BOOK_SCAN_DAYS} days only" if scan_on else "off (SCAN_TOP_N and SCAN_DAILY_OPENINGS 0)")
+        sp["status"] = "live" if scan_on else "off"
+    specs.append(sp)
+    grads = graduate_series()
+    gs = {x for x, t in grads.items() if t < e}
+    sp = {"key": "graduates", "kind": "overlay", "label": "Open-scan graduates", "series": gs, "events": set(),
+          "markets": set(), "launch": min(grads.values()) if grads else None}
+    if status:
+        sp["how"] = f"{len(gs)} series the open scan enrolled (graduate_auto_series.json)"
+        sp["status"] = "live" if gs and on("code:GRADUATE_AUTO") else ("off" if not gs else "frozen")
+    specs.append(sp)
+    return specs
+
+
+def book_of(t: str, specs: List[dict]) -> Optional[str]:
+    """The first strategy in `specs` that claims the market, else None (its family)."""
+    s = series_of(t)
+    ev = None
+    for sp in specs:
+        if t in sp["markets"] or s in sp["series"]:
+            return sp["key"]
+        if sp["events"]:
+            ev = ev if ev is not None else event_of(t)
+            if ev in sp["events"]:
+                return sp["key"]
+    return None
+
+
+_BOOK_SUMS = ("rew", "pnl", "fills", "cts", "rest", "cr", "cs")
+
+
+def _book_add(acc: dict, v: dict) -> None:
+    for k in _BOOK_SUMS:
+        acc[k] = acc.get(k, 0.0) + _f(v.get(k))
+    acc["markets"] = acc.get("markets", 0) + 1
+    if _f(v.get("rew")) > 0:
+        acc["markets_rew"] = acc.get("markets_rew", 0) + 1
+    if _f(v.get("fills")) > 0:
+        acc["markets_filled"] = acc.get("markets_filled", 0) + 1
+
+
+def _book_round(a: Optional[dict]) -> dict:
+    a = a or {}
+    out = {k: round(_f(a.get(k)), 2) for k in ("rew", "pnl", "fills", "cts", "rest", "cr", "cs")}
+    out["net"] = round(_f(a.get("rew")) + _f(a.get("pnl")), 2)
+    out["new_fills"] = round(_f(a.get("pnl")) - _f(a.get("cr")) - _f(a.get("cs")), 2)
+    for k in ("markets", "markets_rew", "markets_filled"):
+        out[k] = int(a.get(k, 0))
+    return out
+
+
+def partition_day(iso: str) -> Optional[Tuple[Dict[str, dict], Dict[str, dict], Dict[str, int]]]:
+    """One archived ET day split: ({strategy: sums}, {family: sums of the
+    rest}, {strategy: markets a later strategy also claimed}). None without
+    an archive. Memoised per run."""
+    memo = _BOOK_MEMO.setdefault("days", {})
+    key = (ARCHIVE_DIR, iso)
+    if key in memo:
+        return memo[key]
+    blob = load_archive(iso)
+    if not blob:
+        memo[key] = None
+        return None
+    specs = book_specs(date.fromisoformat(iso))
+    books: Dict[str, dict] = {}
+    fams: Dict[str, dict] = {}
+    also: Dict[str, int] = defaultdict(int)
+    for t, v in market_rows(blob):
+        k = book_of(t, specs)
+        if k is None:
+            _book_add(fams.setdefault(_fam_key(t), {}), v)
+            continue
+        _book_add(books.setdefault(k, {}), v)
+        i = next(n for n, sp in enumerate(specs) if sp["key"] == k)
+        if book_of(t, specs[i + 1:]) is not None:
+            also[k] += 1
+    memo[key] = (books, fams, dict(also))
+    return memo[key]
+
+
+def _sum_days(days: List[str], pick) -> dict:
+    acc: dict = {}
+    n = 0
+    for iso in days:
+        p = partition_day(iso)
+        if not p:
+            continue
+        a = pick(p)
+        if a:
+            for k in _BOOK_SUMS + ("markets",):
+                acc[k] = acc.get(k, 0.0) + _f(a.get(k))
+            n += 1
+    out = _book_round(acc)
+    out["days"] = n
+    return out
+
+
+def time_of_day(day: date, rows: Dict[str, dict]) -> dict:
+    """The whole bot by ET block (TOD_BLOCKS): rewards and resting $ from the
+    hourly moat (MODELLED; its hours sum to the day archive's rew), the size
+    multiple in force (resting-weighted), and the day's own fills marked to
+    the market's mark at the day's end, else its settlement or its last fill
+    (MEASURED). The carried positions (cr + cs) are not hourly: a line of their
+    own. Whatever the fills do not explain (fees, a market opened and settled
+    in the day) is the "not placed by hour" remainder."""
+    import imm_quoted_windows as qw
+    ensure_hourly(day)             # the day's hourly moat (memoised: the exits and moat sections reuse it)
+    s, e = et_bounds(day)
+    blocks = [{"block": b, "lo": lo, "hi": hi, "rew": 0.0, "rest_h": 0.0, "mult_rest_h": 0.0, "fills": 0,
+               "cts": 0.0, "trading": 0.0} for b, lo, hi in TOD_BLOCKS]
+
+    def blk(h):
+        return next(x for x in blocks if x["lo"] <= h < x["hi"])
+
+    have_hours = False
+    try:
+        with open(hourly_path(day.isoformat()), encoding="utf-8", newline="") as fh:
+            for r in csv.DictReader(fh):
+                h = int(_f(r.get("hour"), -1))
+                if not 0 <= h < 24:
+                    continue
+                have_hours = True
+                b = blk(h)
+                b["rew"] += _f(r.get("rew"))
+                rh = _f(r.get("rest_h"))
+                b["rest_h"] += rh
+                b["mult_rest_h"] += rh * (_f(r.get("hour_mult")) or 1.0)
+    except OSError:
+        pass
+    settle = qw.load_settlements(STATUS_DIR, s, e)
+    fills = qw.load_fills(STATUS_DIR, s, e)
+    last_px: Dict[str, float] = {}
+    for f in fills:
+        last_px[f["t"]] = f["px"]
+    for f in fills:
+        v = rows.get(f["t"]) or {}
+        end = settle.get(f["t"])
+        if end is None:
+            end = _cfg_num(v.get("mk1"))
+        if end is None:
+            end = last_px.get(f["t"], f["px"])
+        d = 1.0 if f["side"] == "bid" else -1.0
+        b = blk(datetime.fromtimestamp(f["ts"], ET).hour)
+        b["fills"] += 1
+        b["cts"] += f["n"]
+        b["trading"] += d * f["n"] * (end - f["px"]) / 100.0
+    carry = sum(_f(v.get("cr")) + _f(v.get("cs")) for v in rows.values())
+    new_fills = sum(_f(v.get("pnl")) - _f(v.get("cr")) - _f(v.get("cs")) for v in rows.values())
+    out = []
+    for b in blocks:
+        hrs = b["hi"] - b["lo"]
+        out.append({"block": b["block"], "rew": round(b["rew"], 2), "trading": round(b["trading"], 2),
+                    "net": round(b["rew"] + b["trading"], 2), "fills": b["fills"], "cts": round(b["cts"]),
+                    "rest_avg": round(b["rest_h"] / hrs, 0) if hrs else None,
+                    "size": round(b["mult_rest_h"] / b["rest_h"], 2) if b["rest_h"] > 0 else None})
+    placed = sum(b["trading"] for b in blocks)
+    return {"blocks": out, "have_hours": have_hours, "carry": round(carry, 2),
+            "unplaced": round(new_fills - placed, 2),
+            "rew_hours": round(sum(b["rew"] for b in blocks), 2),
+            "rew_archive": round(sum(_f(v.get("rew")) for v in rows.values()), 2),
+            "fills": len(fills)}
+
+
+def unmapped_book_keys(day: date) -> List[dict]:
+    """Strategy-shaped config keys (BOOK_KEY_RX) in the day's bot runs that
+    BOOK_KEYS_KNOWN does not map: a strategy the table may not name."""
+    out, seen = [], set()
+    for c in day_configs(day):
+        for k, v in c.items():
+            if not BOOK_KEY_RX.match(k):
+                continue
+            name = k.split(":", 1)[1]
+            if name in BOOK_KEYS_KNOWN or name in seen:
+                continue
+            seen.add(name)
+            out.append({"key": name, "value": str(v)[:120]})
+    return out
+
+
+def sec_books(day: date) -> dict:
+    """Every strategy the bot ran or held on the day, then every family for the
+    rest: the day, 7 days and since launch (families: 30 days), each from the
+    same day-archive rows the scorecard sums. Rewards MODELLED (the bot's
+    estimator), trading MEASURED (marked to the last trade)."""
+    iso = day.isoformat()
+    _BOOK_MEMO.pop("days", None)              # a fresh run reads today's files
+    _BOOK_MEMO["review_day"] = day
+    part = partition_day(iso)
+    if not part:
+        return {"error": f"no day archive for {iso}"}
+    books, fams, also = part
+    specs = book_specs(day, status=True)
+    days = [d for d in archive_days() if d <= iso]
+    d7 = days[-7:]
+    d30 = days[-BOOK_FAMILY_DAYS:]
+    rows = []
+    for sp in specs:
+        k = sp["key"]
+        today = books.get(k)
+        wk = _sum_days(d7, lambda p, k=k: p[0].get(k))
+        active = bool(today) or wk["days"] > 0
+        if sp.get("status") not in ("live", "between periods", "frozen") and not active:
+            rows.append({"key": k, "label": sp["label"], "kind": sp["kind"], "status": sp.get("status"),
+                         "how": sp.get("how"), "quiet": True})
+            continue
+        # since launch: from its launch (or the first archive day it holds a market), up to BOOK_SINCE_MAX_DAYS
+        lo = sp.get("launch")
+        lo_iso = (datetime.fromtimestamp(lo, ET).date().isoformat() if lo else None)
+        window = days[-BOOK_SINCE_MAX_DAYS:]
+        span = [d for d in window if lo_iso is None or d >= lo_iso]
+        first = next((d for d in span if (partition_day(d) or ({}, {}, {}))[0].get(k)), None)
+        since = _sum_days([d for d in span if first and d >= first], lambda p, k=k: p[0].get(k))
+        # cut by the window rather than begun at its launch: active on the window's first day,
+        # with a launch before it (or none known) while the archive reaches further back
+        capped = (first is not None and len(days) > BOOK_SINCE_MAX_DAYS and first == window[0]
+                  and (lo_iso is None or lo_iso < window[0]))
+        rows.append({"key": k, "label": sp["label"], "kind": sp["kind"], "status": sp.get("status"),
+                     "how": sp.get("how"), "day": _book_round(today), "d7": wk, "since": since,
+                     "since_from": first, "also_later": also.get(k, 0), "capped": capped})
+    frows = []
+    names = set(fams)
+    for d in d30:
+        p = partition_day(d)
+        if p:
+            names |= set(p[1])
+    for f in names:
+        frows.append({"family": f, "day": _book_round(fams.get(f)),
+                      "d7": _sum_days(d7, lambda p, f=f: p[1].get(f)),
+                      "d30": _sum_days(d30, lambda p, f=f: p[1].get(f))})
+    frows.sort(key=lambda r: (-abs(r["day"]["net"]), -abs(r["d7"]["net"])))
+    tot = defaultdict(float)
+    for part_ in (books, fams):
+        for a in part_.values():
+            for k in ("rew", "pnl"):
+                tot[k] += _f(a.get(k))
+    blob = load_archive(iso)
+    dt = day_totals(blob) if blob else {}
+    tie = {"rew": round(tot["rew"], 2), "pnl": round(tot["pnl"], 2), "net": round(tot["rew"] + tot["pnl"], 2),
+           "day_rew": round(_f(dt.get("rew")), 2), "day_pnl": round(_f(dt.get("pnl")), 2),
+           "day_net": round(_f(dt.get("net")), 2)}
+    tie["diff"] = round(tie["net"] - tie["day_net"], 2)
+    tie["ok"] = abs(tot["rew"] - _f(dt.get("rew"))) < 0.05 and abs(tot["pnl"] - _f(dt.get("pnl"))) < 0.05
+    mrows = {t: v for t, v in market_rows(blob)} if blob else {}
+    try:
+        tod = time_of_day(day, mrows)
+    except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
+        tod = {"error": f"{type(ex).__name__}: {ex}"}
+    _by_day, _spans, _launch, cdays = cheap_book()
+    crow = cdays.get(iso) if isinstance(cdays.get(iso), dict) else None
+    cheap_check = ({"rewards": round(_f(crow.get("rewards")), 2), "fill_cost": round(_f(crow.get("fill_cost")), 2),
+                    "markets": crow.get("markets")} if crow else None)
+    live = [r for r in rows if not r.get("quiet")]
+    dark = [r["key"] for r in live if r.get("status") == "live" and not (r.get("day") or {}).get("markets")]
+    return {"day": iso, "strategies": live, "quiet": [r for r in rows if r.get("quiet")], "families": frows,
+            "tie": tie, "time_of_day": tod, "cheap_report": cheap_check, "dark": dark,
+            "unmapped": unmapped_book_keys(day), "windows": {"d7_from": d7[0] if d7 else None,
+                                                             "d30_from": d30[0] if d30 else None},
+            "basis": {"rew": "MODELLED (bot estimator, pre-floor)", "pnl": "MEASURED (MTM at last trade)"}}
+
+
+def book_flags(day: date, ev: dict) -> List[dict]:
+    """Section 0's rules on section 1b: the partition does not tie to the
+    day's total (P1, data); a strategy-shaped config key the table does not
+    map (P2, review: a strategy the email may not name); a live strategy that
+    rested nothing all day (P2, ops)."""
+    bk = ev.get("books") or {}
+    if not bk or bk.get("error"):
+        return []
+    out = []
+    tie = bk.get("tie") or {}
+    if tie and not tie.get("ok"):
+        out.append(_flag("book:tie-out", "data", "P1",
+                         f"The strategy table does not sum to the day: {usd(tie.get('net'))} against the day's "
+                         f"{usd(tie.get('day_net'))}",
+                         "Section 1b splits the same day-archive rows the scorecard sums, so a gap means a row was "
+                         "dropped or counted twice: a bug in imm_review.py (sec_books / partition_day).",
+                         [f"rewards {usd(tie.get('rew'))} vs {usd(tie.get('day_rew'))}; trading "
+                          f"{usd(tie.get('pnl'))} vs {usd(tie.get('day_pnl'))}"]))
+    for u in bk.get("unmapped") or []:
+        out.append(_flag(f"book:unmapped-{_slug(u['key'])}", "review", "P2",
+                         f"Config key {u['key']} looks like a strategy of its own, and the strategy table does not "
+                         f"map it",
+                         "Section 1b names every strategy it knows (BOOK_KEYS_KNOWN in imm_review.py); a key shaped "
+                         "like an AS family switch, a pilot's key, an end date or a quote window that it does not "
+                         "know may be a strategy the email folds into its family unseen. Map it there: to a "
+                         "strategy row, or to why it is not one.", [f"{u['key']} = {u.get('value')}"]))
+    labels = {r["key"]: r for r in bk.get("strategies") or []}
+    for k in bk.get("dark") or []:
+        r = labels.get(k) or {}
+        out.append(_flag(f"book:dark-{_slug(k)}", "ops", "P2",
+                         f"{r.get('label') or k} is live by its config but rested nothing all day",
+                         "No market of it has a row in the day archive (a row needs only an order resting at "
+                         "some point). Say why: its window, its floor or admission rules, a stop, or a fault.",
+                         [f"{r.get('label') or k}: {r.get('how') or ''}"]))
+    return out
+
+
+def _ev_books(ev: dict, a) -> None:
+    bk = ev.get("books")
+    if bk is None:
+        return
+    a("\n## 1b. Every strategy (the whole bot: its strategies, then the families)")
+    if bk.get("error"):
+        a(f"FAILED: {bk['error']} -- a finding of kind review.")
+        return
+    tie = bk.get("tie") or {}
+    a("Every market of the day goes to the first strategy below that claims it that day (the bot's own records: "
+      "the config each bot run logged, the wave lists, the cheap-side book, the graduates file), the rest to its "
+      f"family. Rewards MODELLED, trading MEASURED (marked to the last trade). The rows sum to rewards "
+      f"{usd(tie.get('rew'))} and trading {usd(tie.get('pnl'))}, net {usd(tie.get('net'))}: "
+      + ("the day's total exactly." if tie.get("ok") else
+         f"**NOT the day's {usd(tie.get('day_net'))}** (a P1 flag in section 0)."))
+    a("A pilot is judged against its own stop rule; a wave or a family against its 7 days and its history. A "
+      "series that joins a strategy counts as the strategy's for the whole day it joins.")
+    a("")
+    a("| Strategy | Status | How it runs | Markets | Rewards | Trading | Net | 7 days | Since launch |")
+    a("|---|---|---|---:|---:|---:|---:|---:|---:|")
+    for r in bk.get("strategies") or []:
+        d, w, s = r.get("day") or {}, r.get("d7") or {}, r.get("since") or {}
+        since = (f"{usd(s.get('net'))} since {r['since_from'][5:]}" if r.get("since_from") else "n/a")
+        if r.get("capped"):
+            since += f" (the last {BOOK_SINCE_MAX_DAYS} days)"
+        a(f"| {r['label']} | {r.get('status') or '?'} | {_cell(r.get('how') or '', 70)} | {d.get('markets', 0)} | "
+          f"{usd(d.get('rew'))} | {usd(d.get('pnl'))} | **{usd(d.get('net'))}** | {usd(w.get('net'))} "
+          f"({w.get('days', 0)}d) | {since} |")
+    q = bk.get("quiet") or []
+    if q:
+        a("\nNot running and holding nothing in 7 days: "
+          + "; ".join(f"{r['label']} ({r.get('status')})" for r in q) + ".")
+    a("")
+    a(f"| Family (everything no strategy claims) | Markets | Rewards | Trading | Net | 7 days | "
+      f"{BOOK_FAMILY_DAYS} days |")
+    a("|---|---:|---:|---:|---:|---:|---:|")
+    for f in bk.get("families") or []:
+        d, w, m = f.get("day") or {}, f.get("d7") or {}, f.get("d30") or {}
+        a(f"| {f['family']} | {d.get('markets', 0)} | {usd(d.get('rew'))} | {usd(d.get('pnl'))} | "
+          f"**{usd(d.get('net'))}** | {usd(w.get('net'))} | {usd(m.get('net'))} |")
+    td = bk.get("time_of_day") or {}
+    a("\n### By time of day (the whole bot)")
+    if td.get("error"):
+        a(f"FAILED: {td['error']}")
+    else:
+        a("Rewards MODELLED, from the hourly moat (its hours sum to "
+          f"{usd(td.get('rew_hours'))} against the archive's {usd(td.get('rew_archive'))}"
+          + ("" if td.get("have_hours") else "; NO hourly file for the day, so rewards read 0 here") + "). "
+          "Trading MEASURED: the day's own fills, each marked to its market's mark at the day's end (else its "
+          "settlement in the day, else its last fill). Size is the resting-weighted size multiple in force.")
+        a("")
+        a("| ET hours | Rewards | Trading (the day's fills) | Net | Fills / contracts | Resting $ (avg) | Size |")
+        a("|---|---:|---:|---:|---:|---:|---:|")
+        for b in td.get("blocks") or []:
+            a(f"| {b['block']} | {usd(b['rew'])} | {usd(b['trading'])} | **{usd(b['net'])}** | {b['fills']} / "
+              f"{b['cts']:,} | {usd0(b.get('rest_avg'), False)} | "
+              f"{'x' + format(b['size'], '.2f') if b.get('size') else 'n/a'} |")
+        a(f"| Carried positions (the day's start inventory, re-marked or settled) | | {usd(td.get('carry'))} "
+          f"| | | | |")
+        a(f"| Not placed by hour (fees, and the end mark of a market closed out in the day) | | "
+          f"{usd(td.get('unplaced'))} | | | | |")
+    cr = bk.get("cheap_report")
+    if cr:
+        row = next((r for r in bk.get("strategies") or [] if r["key"] == "cheap"), None)
+        rd = (row or {}).get("day") or {}
+        a(f"\nCross-check: the cheap-side report's own day reads rewards {usd(cr.get('rewards'))} over "
+          f"{cr.get('markets')} markets, fill cost {usd(cr.get('fill_cost'), False)}"
+          + (f"; the row above holds {usd(rd.get('rew'))} over {rd.get('markets', 0)} markets with a row (the "
+             "archive counts all of a market's quoting, the report the book's own orders)." if row else "."))
+    um = bk.get("unmapped") or []
+    a("\nStrategy-shaped config keys the table does not map: "
+      + ("none." if not um else "; ".join(f"`{u['key']}` = {u.get('value')}" for u in um)
+         + " (each a flag in section 0)."))
 
 
 # ---------------------------------------------------------------------------
@@ -5922,6 +6797,7 @@ def sec_flags(day: date, ev: dict) -> dict:
     flags += fixture_flags(day, hits)
     flags += memory_incident_flags(day, memory_notes(day))
     flags += code_flags(sy.get("git") or {})
+    flags += book_flags(day, ev)           # section 1b: the tie-out, unmapped strategy keys, dark strategies
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     flags.sort(key=lambda f: (order.get(f["severity"], 9), f["kind"] != "incident"))
     return {"flags": flags, "fixture_hits": hits, "incident_lines": len(lines),
@@ -5982,6 +6858,11 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # every event's net, cost and one-way flow, paying or not (R-261128-06)
     if want("concentration") and os.environ.get("IMM_REVIEW_CONCENTRATION", "1") != "0":
         ev["concentration"] = _section("concentration", sec_concentration, day)
+    # 1b. the whole day by the bot's own strategies, then by family (Jack 2026-11-29: "it
+    # should ideally capture the entire IMM bot"); after the exit book, whose call builds the day's
+    # hourly moat (its time is not this section's); IMM_REVIEW_BOOKS=0 turns it off
+    if want("books") and os.environ.get("IMM_REVIEW_BOOKS", "1") != "0":
+        ev["books"] = _section("books", sec_books, day)
     if want("moat"):          # before the counterfactual: it nets estimates with the priors
         ev["moat"] = _section("moat", sec_moat, day)
     if want("counterfactual"):
@@ -6586,6 +7467,7 @@ def _ev_moat(ev: dict, a) -> None:
 EV_SECTIONS = (
     ("0. Flags", _ev_flags),
     ("1. Scorecard", _ev_scorecard),
+    ("1b. Every strategy", _ev_books),
     ("2. Attribution", _ev_attribution),
     ("2b. Concentration", _ev_concentration),
     ("3. Adverse selection", _ev_adverse),

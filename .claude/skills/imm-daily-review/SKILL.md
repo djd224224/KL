@@ -104,6 +104,12 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 - A dashboard tie-out MISMATCH is a P1 data finding.
 - Today-so-far and the live status line are context only, never the verdict.
 - Read evidence section 10 (the moat). An eroding family in the edge watch gets the competition-lens treatment above. A strengthening one is a candidate for more capital.
+- **Every strategy (section 1b, since 11/29; Jack: "it should ideally capture the entire IMM bot").** The pack splits the day by the bot's own strategies, then by family for the rest, tied to the day's net to the cent. The strategies are the nights pilot and the other AS families, the CPI pilot, the named events, the cheap-side book, each registry wave, and the open-scan tier and its graduates. The email prints that table as it is, so don't copy its numbers into review.md; use them.
+  - A strategy whose day or 7 days moved the book belongs in "What happened".
+  - A pilot is judged against its own stop rule every day: the nights family's $100/day halt, and a member's own bar (P vs NP: end it on any night worse than -$15).
+  - A strategy past its end that still holds positions is an exit question.
+  - The time-of-day block is the whole bot's overnight: compare 00-07 ET (quoted at the hour size multiple, x2-x3) with the rest of the day.
+  - A flag on 1b (a tie-out gap, an unmapped strategy key, a live strategy that rested nothing) gets its finding like any section 0 flag.
 
 **Step 4. Losses and adverse selection.** Take the 3 largest losers by |net| (events or series), plus any persistent loser not yet in the ledger.
 - **Split the loss:** carry re-marked (cr), carry settled (cs) or new fills. Old inventory moving is a sizing or exit question; new fills losing is a quoting question.
