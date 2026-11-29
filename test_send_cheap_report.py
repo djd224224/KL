@@ -306,6 +306,192 @@ class TestHtmlEmail(_Live):
         self.assertEqual(sent, [None])
 
 
+class TestWatchOnChanges(_Live):
+    """Jack 2026-11-29: "Yes, only on changes" -- WATCH fires on what changed
+    since the last email (a fill; a market that rested then and rests nothing
+    now; the list going empty; an unread order read), not on markets that
+    already rested nothing (11/26-28 read WATCH every morning on the same full
+    French presidency markets)."""
+    AT = "2026-11-28T13:31:00Z"                                  # the last email: Sat 08:31 ET
+
+    def _store(self, fn):
+        p = os.path.join(self.dir, "cheap_report.json")
+        with open(p, encoding="utf-8") as fh:
+            s = json.load(fh)
+        fn(s)
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(s, fh)
+
+    def _base(self, statuses, day="2026-11-27", at=None):
+        def put(s):
+            s["days"].setdefault(day, {"rewards": 0.0, "fill_cost": 0.0, "markets": 0, "by_ticker": {}})
+            s["days"][day].update(statuses=statuses, statuses_at=at or self.AT)
+        self._store(put)
+
+    def _no_fills(self):
+        open(os.path.join(self.dir, "fills_2026-11-28.jsonl"), "w").close()
+
+    def _kinds(self, c):
+        return {w["kind"]: w for w in c["why_items"]}
+
+    def test_markets_resting_nothing_at_the_last_email_too_are_a_note_not_watch(self):
+        self._base({GATT: "full", CDEL: "aside", E45: "unwinding", D44: "resting", OLD: "delisted"})
+        self._no_fills()
+        c = rep.build(self.DAY, self.NOW)
+        self.assertEqual((c["verdict"], c["why"], c["stopped"], c["base_day"]), ("KEEP", [], [], "2026-11-27"))
+        k = self._kinds(c)
+        self.assertEqual((k["before"]["full"], k["before"]["idle"], k["before"]["watch"]), ([GATT], [CDEL], False))
+        self.assertNotIn("full", k)
+        self.assertNotIn("idle", k)
+        text = rep.render(c)
+        text.encode("ascii")
+        self.assertIn("Nothing new since the last email (Sat 11/28 08:31 ET): no fills, and no listed market "
+                      "stopped resting.", text)
+        self.assertIn("Not a reason to watch: 2 market(s) rested nothing at the last email (Sat 11/28 08:31 ET) "
+                      "and still rest nothing: 1 full: KXFRENCHPRES-27-GATT; 1 standing aside: "
+                      "KXFRENCHPRES-27-CDEL.", text)
+        self.assertTrue(rep.subject(c).endswith(" -- KEEP; since launch " + rep.usd(c["net_all"])))
+        page = rep.render_html(c, self.NOW)
+        self.assertIn(">KEEP</b>", page)
+        self.assertIn("Nothing new since the last email (Sat Nov 28, 08:31 ET): no fills, and no listed market "
+                      "stopped resting.", page)
+        self.assertIn("Not a reason to watch: 2 markets rested nothing at the last email and still rest nothing: "
+                      "1 full (Next French presidential election winner 1), 1 standing aside (Next French "
+                      "presidential election winner 1).", page)
+        self.assertNotIn("since the last email</b>", page)
+        # the page still shows each market's status
+        self.assertIn("full: holds its cap, nothing rests", page)
+        self.assertIn("standing aside: would not earn now", page)
+
+    def test_a_market_that_rested_at_the_last_email_and_rests_nothing_now_is_watch(self):
+        # GATT rested its rung and went full; CDEL's unwind rested and now nothing does
+        self._base({GATT: "resting", CDEL: "unwinding", E45: "unwinding", D44: "resting"})
+        self._no_fills()
+        c = rep.build(self.DAY, self.NOW)
+        self.assertEqual((c["verdict"], c["stopped"]), ("WATCH", sorted([GATT, CDEL])))
+        k = self._kinds(c)
+        self.assertEqual((k["full"]["tickers"], k["full"]["new"]), ([GATT], True))
+        self.assertEqual((k["idle"]["tickers"], k["idle"]["new"]), ([CDEL], True))
+        for absent in ("before", "fresh", "nobase", "filled"):
+            self.assertNotIn(absent, k)
+        text = rep.render(c)
+        self.assertIn("Why WATCH: 1 market(s) that rested at the last email (Sat 11/28 08:31 ET) rest nothing now, "
+                      "full at their cap: KXFRENCHPRES-27-GATT; 1 market(s) that rested at the last email (Sat "
+                      "11/28 08:31 ET) stand aside now", text)
+        self.assertNotIn("Not a reason to watch", text)
+        page = rep.render_html(c, self.NOW)
+        self.assertIn("1 market that rested at the last email (Sat Nov 28, 08:31 ET) rests nothing now and is "
+                      "full: it holds the cap, so it earns nothing (Next French presidential election winner 1).",
+                      page)
+        self.assertIn("1 market that rested at the last email (Sat Nov 28, 08:31 ET) stands aside now: the rung "
+                      "rests only while it would earn (Next French presidential election winner 1).", page)
+        self.assertEqual(page.count("since the last email</b>"), 2)       # both marked in the Markets table
+
+    def test_a_fill_is_watch_and_the_markets_that_stood_are_still_a_note(self):
+        self._base({GATT: "full", CDEL: "aside", E45: "unwinding", D44: "resting"})
+        c = rep.build(self.DAY, self.NOW)                        # D44 filled 100 NO in the day
+        self.assertEqual(c["verdict"], "WATCH")
+        k = self._kinds(c)
+        self.assertEqual(k["filled"]["bought_n"], 100.0)
+        self.assertEqual((k["before"]["full"], k["before"]["idle"]), ([GATT], [CDEL]))
+        self.assertEqual(c["why"], ["a rung filled yesterday (100 contracts)"])
+        page = rep.render_html(c, self.NOW)
+        self.assertIn("A rung filled yesterday: 100 contracts bought", page)
+        self.assertIn("Not a reason to watch: 2 markets rested nothing at the last email", page)
+
+    def test_listed_since_the_last_email_and_resting_nothing_is_a_note(self):
+        self._base({GATT: "full", E45: "unwinding", D44: "resting", CDEL: "delisted"})
+        self._no_fills()
+        c = rep.build(self.DAY, self.NOW)
+        self.assertEqual(c["verdict"], "KEEP")
+        k = self._kinds(c)
+        self.assertEqual((k["fresh"]["tickers"], k["fresh"]["watch"]), ([CDEL], False))
+        self.assertEqual(k["before"]["full"], [GATT])
+        self.assertIn("1 market(s) listed since the last email rest nothing yet: KXFRENCHPRES-27-CDEL",
+                      rep.render(c))
+        self.assertIn("1 market listed since the last email rests nothing yet (Next French presidential election "
+                      "winner 1)", rep.render_html(c, self.NOW))
+
+    def test_no_record_counts_every_market_resting_nothing_as_new(self):
+        self._no_fills()                                         # the fixture's days have no statuses
+        c = rep.build(self.DAY, self.NOW)
+        self.assertEqual((c["verdict"], c["base_day"], c["stopped"]), ("WATCH", None, []))
+        k = self._kinds(c)
+        self.assertEqual((k["full"]["tickers"], k["full"]["new"]), ([GATT], False))
+        self.assertEqual(k["idle"]["tickers"], [CDEL])
+        self.assertFalse(k["nobase"]["watch"])
+        self.assertIn("there is no record of what rested at the last email, so these count as new", rep.render(c))
+        page = rep.render_html(c, self.NOW)
+        self.assertIn("1 market is full", page)
+        self.assertIn("There is no record of what rested at the last email, so these count as new", page)
+
+    def test_the_base_is_the_newest_earlier_record_and_the_run_records_its_own(self):
+        self._base({GATT: "resting", CDEL: "resting"}, day="2026-11-25", at="2026-11-25T13:31:00Z")
+        self._base({GATT: "full", CDEL: "aside"}, day="2026-11-27")
+        self._base({GATT: "resting", CDEL: "resting"}, day="2026-11-28", at="2026-11-29T10:00:00Z")  # today's own
+        self._no_fills()
+        c = rep.build(self.DAY, self.NOW)
+        self.assertEqual((c["base_day"], c["base_at"], c["verdict"]), ("2026-11-27", self.AT, "KEEP"))
+        rec = c["store"]["days"]["2026-11-28"]
+        self.assertEqual((rec["statuses"], rec["statuses_at"]), (c["statuses"], "2026-11-29T13:00:00Z"))
+        # a sent run writes it to the store; a dry run writes nothing
+        sent = []
+
+        class FakeAlerter:
+            enabled = True
+
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject="", html=None):
+                sent.append(subject)
+                return True
+
+        def on_disk():
+            with open(os.path.join(self.dir, "cheap_report.json"), encoding="utf-8") as fh:
+                return json.load(fh)["days"]["2026-11-28"]
+
+        with mock.patch.object(rep.slr, "low_priority", lambda: None), \
+                mock.patch.object(imm, "Alerter", FakeAlerter):
+            self.assertEqual(rep.main(["--dry", "--day", "2026-11-28"]), 0)
+            self.assertEqual(on_disk()["statuses_at"], "2026-11-29T10:00:00Z")
+            self.assertEqual(rep.main(["--test", "--day", "2026-11-28"]), 0)
+        rec = on_disk()
+        self.assertEqual(rec["statuses"], {GATT: "full", CDEL: "aside", E45: "unwinding", D44: "resting",
+                                           OLD: "delisted"})
+        self.assertNotEqual(rec["statuses_at"], "2026-11-29T10:00:00Z")
+        self.assertEqual(len(sent), 1)
+
+    def test_an_unread_order_read_is_watch_and_keeps_the_days_record(self):
+        self._base({GATT: "full", CDEL: "aside", E45: "unwinding", D44: "resting"})
+        self._base({GATT: "full"}, day="2026-11-28", at="2026-11-29T13:31:00Z")
+        self._no_fills()
+        with mock.patch.object(rep, "resting_now", lambda ts, sides=None: None):
+            c = rep.build(self.DAY, self.NOW)
+        self.assertEqual(c["verdict"], "WATCH")
+        k = self._kinds(c)
+        self.assertIn("unread", k)
+        for absent in ("full", "idle", "before"):
+            self.assertNotIn(absent, k)
+        rec = c["store"]["days"]["2026-11-28"]
+        self.assertEqual((rec["statuses"], rec["statuses_at"]), ({GATT: "full"}, "2026-11-29T13:31:00Z"))
+        self.assertIn("The bot's resting orders could not be read", rep.render_html(c, self.NOW))
+
+    def test_the_list_going_empty_is_watch_once(self):
+        with open(os.path.join(self.dir, "cheap_side_books.json"), "w", encoding="utf-8") as fh:
+            json.dump({"markets": {}}, fh)
+        self._no_fills()
+        self._base({GATT: "full", CDEL: "aside", D44: "resting"})
+        c = rep.build(self.DAY, self.NOW)
+        self.assertEqual(c["verdict"], "WATCH")
+        self.assertIn("nothing is listed", c["why"])
+        self._base({GATT: "delisted", OLD: "delisted"})          # nothing listed at the last email either
+        c = rep.build(self.DAY, self.NOW)
+        self.assertEqual((c["verdict"], c["why"]), ("KEEP", []))
+        self.assertIn("nothing is listed, as at the last email", c["notes"])
+        self.assertIn("Nothing is listed, as at the last email.", rep.render_html(c, self.NOW))
+
+
 class TestRestingSplit(unittest.TestCase):
     def test_rung_and_unwind_by_the_listed_contract(self):
         pre = imm.CLIENT_ORDER_PREFIX + "-r1-"

@@ -21,8 +21,15 @@ ONE EMAIL per ET day, money first, ending in KEEP / WATCH / STOP:
   now       markets listed, rungs resting on Kalshi, $ at risk if every rung
             fills, the programs' end dates
 Verdict: STOP when fills since launch have cost more than the rewards earned
-and more than $25; WATCH when a rung filled yesterday, a listed market rests
-nothing, or nothing is listed; KEEP otherwise.
+and more than $25; WATCH on what changed since the last email (Jack
+2026-11-29: "Yes, only on changes"): a rung filled yesterday or was sold back,
+a market that rested at the last email rests nothing now (full at its cap, or
+standing aside), the list went empty, or the resting orders could not be
+read; KEEP otherwise. A market that rested nothing at the last email too, or
+was listed since, is shown as a note, no reason to watch. Each run records
+the statuses it read under its day in cheap_report.json; the next email
+compares with the newest earlier day's record, and with none, every market
+resting nothing counts as new.
 Then NEW FAR-DATED SERIES FOR YOU TO APPROVE (Jack 2026-11-08: "Add it"): the
 series outside the list where a 1-2c rung would pay, from the morning's
 cheap_scan.py --discover (run-logs/cheap-scan/discover.json); NEW until one
@@ -43,7 +50,8 @@ SOURCES, read-only: cheap_side_books.json, run-logs/cheap-scan/list_history.
 jsonl (every listing cheap_scan wrote), cycle_log_<UTC date>.csv, fills_<UTC
 date>.jsonl, Kalshi /markets and /events (signed-first reads) and the bot
 key's resting orders. Writes only the sent-marker and cheap_report.json (each
-day's result, for the running totals). Imports imm_quote_gaps first, like the
+day's result, for the running totals, and the statuses it read, for the next
+email's changes). Imports imm_quote_gaps first, like the
 other morning emails, so the launcher env and the alert credentials apply.
 Idle priority.
 
@@ -79,6 +87,7 @@ STORE = os.path.join(imm.STATUS_DIR, "cheap_report.json")
 HISTORY = os.path.join(HERE, "run-logs", "cheap-scan", "list_history.jsonl")
 MAX_DT = 900.0
 STOP_LOSS_USD = 25.0
+RESTING = ("resting", "unwinding")         # statuses where an order of the bot's rests
 
 
 def zs(d):
@@ -400,6 +409,16 @@ def status_of(t, cur, rest, pos):
     return "aside"
 
 
+def since_words(at, day=None):
+    """'Sun 11/29 08:31 ET': when the last email read what rests (ASCII, for
+    the text part)."""
+    try:
+        d = datetime.fromisoformat(str(at).replace("Z", "+00:00")).astimezone(imm.ET)
+    except (TypeError, ValueError):
+        return f"the {day} email" if day else "the last email"
+    return f"{d:%a %m/%d %H:%M} ET"
+
+
 def load_store():
     try:
         with open(STORE, encoding="utf-8") as fh:
@@ -452,6 +471,7 @@ def build(day, now):
     for t, fl in fills_all.items():
         pos[t] = side_book(fl, side_of(t), (vals.get(t) or {}).get("yes"))
     day_rew = sum(x["usd"] for x in per)
+    prev_rec = days.get(str(day)) or {}
     days[str(day)] = {"rewards": round(day_rew, 4), "fill_cost": round(day_fill_cost, 4),
                       "markets": len(per), "by_ticker": {x["t"]: round(x["usd"], 4) for x in per}}
     store["launch"] = launch
@@ -464,18 +484,42 @@ def build(day, now):
     day_sold_n = sum(x["sold_n"] for x in per)
     risk = sum((e.get("size") or 0) * (e.get("px") or 0) / 100 for e in cur.values())
     n_rest = None if rest is None else sum(1 for t in cur if rest_n(rest, t) > 0)
-    # full = holds its cap AND rests nothing: one whose unwind rests a sell-back
-    # is working, not idle (KXDSENATESEATS-29-E45 at 7,500 of 7,500 rested its
-    # ask and earned $0.70 on 11/28, while the email read "rest nothing")
-    full = [t for t, e in cur.items()
-            if (pos.get(t) or {}).get("n", 0) >= (e.get("size") or 1e18) and rest_n(rest, t) <= 0]
-    idle = [t for t in cur if rest_n(rest, t) <= 0 and t not in full] if rest is not None else []
     net_all = tot_rew + tot_worth - tot_cost
+    # Each market's status now (listed now, listed yesterday, or holding), and
+    # what the last email read: the newest earlier day's record (this run
+    # records its own, for the next email). WATCH fires on what changed since
+    # the last email, not on what already stood (Jack 2026-11-29: "Yes, only on
+    # changes"; 11/26-28 read WATCH every morning on the same full markets).
+    # Full = holds its cap AND rests nothing: a market whose unwind rests a
+    # sell-back is working (KXDSENATESEATS-29-E45 at 7,500 of 7,500 rested its
+    # ask and earned $0.70 on 11/28 while the email read "rest nothing").
+    shown = sorted(set(cur) | {x["t"] for x in per} | {t for t, p in pos.items() if p.get("n", 0) > 0})
+    statuses = {t: status_of(t, cur, rest, pos) for t in shown}
+    if rest is not None:
+        days[str(day)].update(statuses=statuses, statuses_at=zs(now))
+    elif prev_rec.get("statuses"):                       # an unread read keeps the day's record
+        days[str(day)].update(statuses=prev_rec["statuses"], statuses_at=prev_rec.get("statuses_at"))
+    base_day = max((k for k, v in days.items() if k < str(day) and v.get("statuses")), default=None)
+    base = days[base_day]["statuses"] if base_day else None
+    base_at = days[base_day].get("statuses_at") if base_day else None
+    when = since_words(base_at, base_day)
+    full = [t for t in cur if statuses[t] == "full"]
+    idle = [t for t in cur if statuses[t] == "aside"]
+    if base is None:                                     # no record: every one counts as new
+        new_full, new_idle, before, fresh = full, idle, [], []
+    else:
+        new_full = [t for t in full if base.get(t) in RESTING]
+        new_idle = [t for t in idle if base.get(t) in RESTING]
+        old = [t for t in full + idle if base.get(t) not in RESTING]
+        before = [t for t in old if base.get(t, "delisted") != "delisted"]   # rested nothing then either
+        fresh = [t for t in old if base.get(t, "delisted") == "delisted"]    # listed since
 
     def few(ts):
         return ", ".join(ts[:5]) + (f" (+{len(ts) - 5} more)" if len(ts) > 5 else "")
 
-    why, why_items = [], []
+    # why: what makes the verdict (the text's "Why" line); notes: what stands
+    # as it did at the last email, shown but no reason to watch
+    why, why_items, notes = [], [], []
     if tot_cost - tot_worth > max(tot_rew, 0) and tot_cost - tot_worth > STOP_LOSS_USD:
         verdict = "STOP"
         why.append(f"fills since launch are down ${tot_cost - tot_worth:,.2f}, more than the "
@@ -490,23 +534,47 @@ def build(day, now):
         elif day_sold_n > 0:
             why.append(f"{day_sold_n:,.0f} contracts were sold back yesterday")
             why_items.append({"kind": "sold", "sold_n": day_sold_n})
-        if full:
-            why.append(f"{len(full)} market(s) filled to their cap and rest nothing: {few(full)}")
-            why_items.append({"kind": "full", "tickers": full})
+        if new_full:
+            why.append(f"{len(new_full)} market(s) filled to their cap and rest nothing: {few(new_full)}"
+                       if base is None else
+                       f"{len(new_full)} market(s) that rested at the last email ({when}) rest nothing now, "
+                       f"full at their cap: {few(new_full)}")
+            why_items.append({"kind": "full", "tickers": new_full, "new": base is not None})
         if not cur:
-            why.append("nothing is listed")
-            why_items.append({"kind": "empty"})
-        elif idle:
-            why.append(f"{len(idle)} listed market(s) rest nothing now (the rung stands aside "
-                       f"while it would not earn): {few(idle)}")
-            why_items.append({"kind": "idle", "tickers": idle})
-        if why:
+            if base is None or any(s != "delisted" for s in base.values()):
+                why.append("nothing is listed")
+                why_items.append({"kind": "empty"})
+            else:
+                notes.append("nothing is listed, as at the last email")
+                why_items.append({"kind": "empty", "watch": False})
+        elif rest is None:
+            why.append("the bot's resting orders could not be read, so what rests now is unknown")
+            why_items.append({"kind": "unread"})
+        if new_idle:
+            why.append(f"{len(new_idle)} listed market(s) rest nothing now (the rung stands aside "
+                       f"while it would not earn): {few(new_idle)}"
+                       if base is None else
+                       f"{len(new_idle)} market(s) that rested at the last email ({when}) stand aside now "
+                       f"(the rung rests only while it would earn): {few(new_idle)}")
+            why_items.append({"kind": "idle", "tickers": new_idle, "new": base is not None})
+        if base is None and (new_full or new_idle):
+            why.append("there is no record of what rested at the last email, so these count as new")
+            why_items.append({"kind": "nobase", "watch": False})
+        if before:
+            bf, bi = [t for t in before if t in full], [t for t in before if t in idle]
+            notes.append(f"{len(before)} market(s) rested nothing at the last email ({when}) and still rest "
+                         f"nothing: " + "; ".join(s for s in (f"{len(bf)} full: {few(bf)}" if bf else "",
+                                                              f"{len(bi)} standing aside: {few(bi)}" if bi else "")
+                                                  if s))
+            why_items.append({"kind": "before", "full": bf, "idle": bi, "watch": False})
+        if fresh:
+            notes.append(f"{len(fresh)} market(s) listed since the last email rest nothing yet: {few(fresh)}")
+            why_items.append({"kind": "fresh", "tickers": fresh, "watch": False})
+        if any(w.get("watch", True) for w in why_items):
             verdict = "WATCH"
     ends = sorted({str(e.get("stop"))[:10] for e in cur.values() if e.get("stop")})
-    # for the HTML email: each market's status, rewards since launch and over
-    # the 7 days before, the week's daily totals, and Kalshi's names
-    shown = sorted(set(cur) | {x["t"] for x in per} | {t for t, p in pos.items() if p.get("n", 0) > 0})
-    statuses = {t: status_of(t, cur, rest, pos) for t in shown}
+    # for the HTML email: rewards since launch and over the 7 days before, the
+    # week's daily totals, and Kalshi's names
     d7 = {str(day - timedelta(days=i)) for i in range(1, 8)}
     since_rew, prior7 = defaultdict(float), defaultdict(float)
     for k, v in days.items():
@@ -544,7 +612,9 @@ def build(day, now):
             "tot_sold": tot_sold,
             "listed_now": len(cur), "resting_now": n_rest, "risk": risk, "ends": ends,
             "verdict": verdict, "why": why, "store": store, "launch": launch,
-            "disc": disc, "why_items": why_items, "cur": cur, "statuses": statuses,
+            "disc": disc, "why_items": why_items, "cur": cur, "statuses": statuses, "notes": notes,
+            "base_day": base_day, "base_at": base_at, "when": when,
+            "stopped": sorted(new_full + new_idle) if base is not None else [],
             "since_rew": dict(since_rew), "prior7": dict(prior7), "prior7_days": prior7_days,
             "trend": trend, "events": events, "ev_titles": ev_titles, "fills_day": fills,
             "n_fills_day": sum(len(v) for v in fills.values()),
@@ -572,6 +642,11 @@ def render(c):
     ]
     if c["why"]:
         lines.append("Why " + c["verdict"] + ": " + "; ".join(c["why"]) + ".")
+    elif c["verdict"] == "KEEP" and c.get("base_day"):
+        lines.append(f"Nothing new since the last email ({c['when']}): no fills, and no listed market "
+                     f"stopped resting.")
+    if c.get("notes"):
+        lines.append("Not a reason to watch: " + "; ".join(c["notes"]) + ".")
     lines += c.get("disc_lines") or []
     lines += ["", "By market, yesterday (rewards, share of the day quoted, rung, fills; position since launch):"]
     for x in sorted(c["per"], key=lambda x: -x["usd"]):
@@ -652,6 +727,15 @@ def _cents(px):
 def _md(iso):
     d = datetime.strptime(str(iso)[:10], "%Y-%m-%d")
     return f"{d:%b} {d.day}"
+
+
+def _when_html(c):
+    """'Sun Nov 29, 08:31 ET': when the last email read what rests."""
+    try:
+        d = datetime.fromisoformat(str(c.get("base_at")).replace("Z", "+00:00")).astimezone(imm.ET)
+    except (TypeError, ValueError):
+        return _esc(c.get("when") or "the last email")
+    return f"{d:%a %b} {d.day}, {d:%H:%M} ET"
 
 
 def _ev_name(c, e):
@@ -801,9 +885,14 @@ def render_html(c, now=None):
              + f'; at most {usd(c["risk"], False)} if every listed rung filled to its size. Their reward '
                f'periods end {ends_txt}; the hourly re-scan lists each market\'s next period.</p>')
 
-    items = []
+    # what to watch: what changed since the last email; what stands as it did
+    # then is a note below it, no reason to watch (Jack 2026-11-29: "Yes, only
+    # on changes")
+    when = _when_html(c)
+    items, notes = [], []
     for w in c.get("why_items") or []:
-        k = w["kind"]
+        k, n = w["kind"], len(w.get("tickers") or [])
+        s_, v_ = ("s", "") if n != 1 else ("", "s")              # markets rest / market rests
         if k == "stop":
             items.append(f'<b style="color:{BAD}">Fills since launch are down {usd(w["loss"], False)}, more than '
                          f'the {usd(w["rew"], False)} of rewards.</b>')
@@ -812,21 +901,50 @@ def render_html(c, now=None):
                          + (f', {w["sold_n"]:,.0f} sold back' if w.get("sold_n") else "") + " (Fills, below).")
         elif k == "sold":
             items.append(f'{w["sold_n"]:,.0f} contracts were sold back yesterday (Fills, below).')
+        elif k == "full" and w.get("new"):
+            items.append(f'{n} market{s_} that rested at the last email ({when}) rest{v_} nothing now and '
+                         f'{"are" if n != 1 else "is"} full: {"they hold" if n != 1 else "it holds"} the cap, so '
+                         f'{"they earn" if n != 1 else "it earns"} nothing ({_by_event(c, w["tickers"])}).')
         elif k == "full":
-            n = len(w["tickers"])
             items.append(f'{n} market{"s are" if n != 1 else " is"} full: {"they hold" if n != 1 else "it holds"} '
                          f'the cap and nothing rests, so {"they earn" if n != 1 else "it earns"} nothing '
                          f'({_by_event(c, w["tickers"])}).')
+        elif k == "idle" and w.get("new"):
+            items.append(f'{n} market{s_} that rested at the last email ({when}) stand{v_} aside now: the rung '
+                         f'rests only while it would earn ({_by_event(c, w["tickers"])}).')
         elif k == "idle":
-            n = len(w["tickers"])
             items.append(f'{n} market{"s stand" if n != 1 else " stands"} aside: the rung rests only while it '
                          f'would earn ({_by_event(c, w["tickers"])}).')
         elif k == "empty":
-            items.append("Nothing is listed.")
+            (items if w.get("watch", True) else notes).append(
+                "Nothing is listed." if w.get("watch", True) else "Nothing is listed, as at the last email.")
+        elif k == "unread":
+            items.append("The bot's resting orders could not be read, so what rests now is unknown.")
+        elif k == "nobase":
+            items.append("There is no record of what rested at the last email, so these count as new; from the "
+                         "next email, only what changes does.")
+        elif k == "before":
+            m = len(w["full"]) + len(w["idle"])
+            notes.append(f'{m} market{"s" if m != 1 else ""} rested nothing at the last email and still '
+                         f'rest{"" if m != 1 else "s"} nothing: ' + ", ".join(
+                             s for s in (f'{len(w["full"])} full ({_by_event(c, w["full"])})' if w["full"] else "",
+                                         f'{len(w["idle"])} standing aside ({_by_event(c, w["idle"])})'
+                                         if w["idle"] else "") if s))
+        elif k == "fresh":
+            notes.append(f'{n} market{s_} listed since the last email rest{v_} nothing yet '
+                         f'({_by_event(c, w["tickers"])})')
     h.append(f'<h3 style="{S_H3}">What to watch</h3>')
-    h.append('<ul style="margin:4px 0 12px 0;padding-left:20px;font-size:13px">'
-             + "".join(f'<li style="margin:2px 0">{i}</li>' for i in items) + "</ul>" if items else
-             f'<p style="{S_P}">Nothing: every listed market rests its rung, and nothing filled.</p>')
+    if items:
+        h.append('<ul style="margin:4px 0 12px 0;padding-left:20px;font-size:13px">'
+                 + "".join(f'<li style="margin:2px 0">{i}</li>' for i in items) + "</ul>")
+    elif c.get("base_day") and c["verdict"] == "KEEP":
+        h.append(f'<p style="{S_P}">Nothing new since the last email ({when}): no fills, and no listed market '
+                 f'stopped resting.</p>')
+    else:
+        h.append(f'<p style="{S_P}">Nothing: every listed market rests its rung, and nothing filled.</p>')
+    if notes:
+        h.append(f'<p style="margin:0 0 10px 0;color:{MUTED};font-size:12px">Not a reason to watch: '
+                 + "; ".join(notes) + ".</p>")
 
     # by event: every market since launch, folded into its event
     ev = defaultdict(lambda: {"listed": Counter(), "day": 0.0, "prior7": 0.0, "since": 0.0, "cost": 0.0,
@@ -906,6 +1024,7 @@ def render_html(c, now=None):
                                STATUS_ORDER.index(st.get(t, "delisted")), -(per.get(t) or {}).get("usd", 0.0),
                                -since.get(t, 0.0), t))
     mrows, last_e = [], None
+    stopped = set(c.get("stopped") or [])                 # rested at the last email, rest nothing now
     for t in mk[:MAX_MARKET_ROWS]:
         e = events.get(t) or ""
         if e != last_e:
@@ -916,7 +1035,8 @@ def render_html(c, now=None):
         x, lst, s = per.get(t) or {}, cur.get(t) or {}, st.get(t, "delisted")
         side, px, size = lst.get("side") or x.get("side"), lst.get("px", x.get("px")), lst.get("size", x.get("size"))
         rung = (f"{side.upper()} {_cents(px)} x {float(size or 0):,.0f}" if side and px is not None and s != "delisted"
-                else "-") + _small(STATUS_WORDS.get(s, s))
+                else "-") + _small(STATUS_WORDS.get(s, s)
+                                   + (f' <b style="color:{AMBER}">since the last email</b>' if t in stopped else ""))
         q = f"quoted {x['quoted'] / x['cycles'] * 100:.0f}% of the day" if x.get("cycles") else "not quoted"
         p = pos.get(t) or {}
         worth = p.get("worth")
