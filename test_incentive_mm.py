@@ -25514,6 +25514,7 @@ class TestCorrGroups(unittest.TestCase):
     def test_the_shipped_defaults(self):
         self.assertEqual(imm.CORR_GROUPS_MODE, "on")
         self.assertEqual(imm.CORR_KINDS, {"rain": (20.0, 1000.0), "snow": (20.0, 1000.0),
+                                          "precip": (20.0, 1000.0),
                                           "party": (20.0, 5000.0), "person": (100.0, 5000.0)})
 
 
@@ -30353,7 +30354,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # + the FX event gate (2026-11-14)
         # + the snow-day gate (2026-11-14)
         # + the listed combo gate (2026-11-17)
-        self.assertEqual(len(conts), 61)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # + the weekday-precipitation gate (2026-11-29)
+        self.assertEqual(len(conts), 62)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 
@@ -32692,8 +32694,9 @@ class TestSignedFairReads(unittest.TestCase):
         write_fair_file (the threads live inside run(), so read its source)."""
         import inspect
         src = inspect.getsource(imm.IncentiveMarketMaker.run)
-        # ... and the period lows (2026-11-13), the snow-day counts (2026-11-14)
-        self.assertEqual(src.count("kalshi_get = fair_reader()"), 19)
+        # ... and the period lows (2026-11-13), the snow-day counts (2026-11-14),
+        # the weekday-precipitation counts (2026-11-29)
+        self.assertEqual(src.count("kalshi_get = fair_reader()"), 20)
         for mod, path in (("rain_fair", "RAIN_FAIR_FILE"),
                           ("carbon_arc_fair", "CA_FAIR_FILE"),
                           ("openrouter_fair", "OR_FAIR_FILE"),
@@ -32704,6 +32707,7 @@ class TestSignedFairReads(unittest.TestCase):
                           ("cpi_fair", "CPI_FAIR_FILE"),
                           ("rain_wknd_fair", "RAIN_WKND_FILE"),
                           ("snow_days_fair", "SNOW_DAYS_FILE"),
+                          ("precip_days_fair", "PRECIP_DAYS_FILE"),
                           ("rt_fair", "RT_FAIR_FILE"),
                           ("resort_snow_fair", "RESORT_SNOW_FILE"),
                           ("lowt_fair", "LOWT_FAIR_FILE"),
@@ -52111,6 +52115,215 @@ class TestRestingReadPages(unittest.TestCase):
     def test_read_capacity_clears_the_resting_cap(self):
         # pages x limit stays above the launcher's IMM_MAX_TOTAL_RESTING (12,000)
         self.assertGreaterEqual(imm.RESTING_READ_PAGES * imm.RESTING_READ_LIMIT, 3 * 12000)
+
+
+class TestPrecipDaysGate(unittest.TestCase):
+    """Jack 2026-11-29: "Build it, be rigorous so we don't underperform like
+    monthly rain markets". precip_days_fair's file -> load_precip_days ->
+    precip_days_gate: fail closed, a touch fighting the fair stands aside,
+    every rung PRECIP_DAYS_RUNG_TOL_CENTS clear of it, and each season
+    weekday stands aside from 08:45 local until the writer has counted it."""
+
+    T = "KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27-NYC"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "precip_days_fair.json")
+        self._saved = (imm.PRECIP_DAYS_FILE, dict(imm._precip_days_state))
+        imm.PRECIP_DAYS_FILE = self.path
+        imm._precip_days_state.update(mtime=0.0, markets={})
+
+    def tearDown(self):
+        imm.PRECIP_DAYS_FILE = self._saved[0]
+        imm._precip_days_state.clear()
+        imm._precip_days_state.update(self._saved[1])
+
+    def _write(self, p=0.44, age=0.0, nxt="2026-12-02", window=("2026-12-01", "2027-06-01"),
+               tz="America/New_York", t=None):
+        at = datetime.now(timezone.utc) - timedelta(seconds=age)
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"markets": {t or self.T: {
+                "p": p, "event": (t or self.T).rsplit("-", 1)[0], "fetched_at": at.isoformat(),
+                "tz": tz, "h0": 9, "h1": 17, "window": list(window), "next": nxt}}}, f)
+        imm._precip_days_state["mtime"] = 0.0
+        return imm.load_precip_days()
+
+    @staticmethod
+    def _et(y, mo, d, h, mi=0):
+        return imm.ET.localize(datetime(y, mo, d, h, mi)).timestamp()
+
+    def test_enrolled_allowed_and_led(self):
+        self.assertTrue(imm.precip_days_series("KXPRECIPDAYSWEEKDAYS"))
+        self.assertFalse(imm.precip_days_series("KXSNOWDAYS"))
+        self.assertTrue(imm.in_fair_lead_series("KXPRECIPDAYSWEEKDAYS"))
+        ov = imm.SERIES_OVERRIDES["KXPRECIPDAYSWEEKDAYS"]
+        self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.size_mult),
+                         (1, 99, imm.PRECIP_DAYS_SIZE_MULT))
+        self.assertEqual(imm.fair_lead_margin("KXPRECIPDAYSWEEKDAYS"),
+                         max(imm.FAIR_LEAD_MARGIN_C, imm.PRECIP_DAYS_RUNG_TOL_CENTS))
+        self.assertEqual(imm.fair_model_label("KXPRECIPDAYSWEEKDAYS"), "the weekday-precipitation fair")
+        with mock.patch.object(imm, "PRECIP_DAYS_ENABLE", False):
+            self.assertFalse(imm.precip_days_series("KXPRECIPDAYSWEEKDAYS"))
+
+    def test_the_event_date_is_the_windows_last_day(self):
+        self.assertEqual(imm.parse_event_date("KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27"),
+                         datetime(2027, 6, 1, 4, tzinfo=timezone.utc))      # 00:00 EDT
+        exp = datetime(2027, 6, 2, 14, tzinfo=timezone.utc)
+        self.assertEqual(imm.trade_cutoff_utc("KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27", exp, exp),
+                         datetime(2027, 6, 1, 4, tzinfo=timezone.utc))
+        self.assertIsNone(imm.parse_event_date("KXPRECIPDAYSWEEKDAYS-01JUN27-01DEC26"))
+
+    def test_fails_closed_then_caps_every_rung_clear_of_the_fair(self):
+        now = self._et(2026, 11, 30, 18)          # Monday, the day before the season
+        why, inp, caps = imm.precip_days_gate(self.T, now, 40.0, 50.0)
+        self.assertIn("no precip-days fair", why)
+        self.assertIsNone(caps)
+        self.assertEqual(self._write(age=3600), 1)
+        why, inp, caps = imm.precip_days_gate(self.T, time.time(), 40.0, 50.0)
+        self.assertIn("old", why)                                # 30m TTL
+        self._write(p=0.453)
+        with mock.patch.object(imm, "PRECIP_DAYS_TTL_MIN", 10 ** 9):
+            self.assertEqual(imm.precip_days_gate(self.T, now, 40.0, 50.0), (
+                "", {"fair": 45.3, "tol": 10, "margin": 2, "bid_cap": 43, "ask_floor": 48},
+                (43, 48)))
+            # a touch fighting the fair by more than the tolerance stands aside
+            why, inp, caps = imm.precip_days_gate(self.T, now, 56.0, 60.0)
+            self.assertIn("vs fair 45c", why)
+            self.assertEqual((inp["reason"], caps), ("band", None))
+            self.assertEqual(imm.precip_days_fair_c(self.T, now), 45.3)
+            self.assertEqual(imm.fair_model_c(self.T, "KXPRECIPDAYSWEEKDAYS", now), 45.3)
+            # a fair near 1: the bid alone
+            self._write(p=0.985)
+            self.assertEqual(imm.precip_days_gate(self.T, now, 90.0, 99.0)[2], (96, None))
+
+    def test_each_weekday_stands_aside_until_it_is_counted(self):
+        self._write(nxt="2026-12-02")              # Dec 1 counted, Wed Dec 2 next
+        e = imm._precip_days_state["markets"][self.T]
+        aside = imm.precip_days_aside
+        self.assertEqual(aside(e, self._et(2026, 12, 2, 8, 30)), "")        # before 08:45
+        self.assertIn("window", aside(e, self._et(2026, 12, 2, 8, 45)))
+        self.assertIn("window", aside(e, self._et(2026, 12, 2, 13)))
+        self.assertIn("window", aside(e, self._et(2026, 12, 2, 19)))       # closed, not counted
+        self.assertIn("not counted", aside(e, self._et(2026, 12, 3, 7)))  # a day behind
+        self._write(nxt="2026-12-03")                                      # Dec 2 counted
+        e = imm._precip_days_state["markets"][self.T]
+        self.assertEqual(aside(e, self._et(2026, 12, 2, 19)), "")
+        self.assertEqual(aside(e, self._et(2026, 12, 3, 8, 44)), "")
+        self._write(nxt="2026-12-07")                                      # the week counted
+        e = imm._precip_days_state["markets"][self.T]
+        self.assertEqual(aside(e, self._et(2026, 12, 5, 12)), "")          # Saturday
+        self.assertEqual(aside(e, self._et(2026, 12, 6, 23)), "")          # Sunday
+        self.assertIn("window", aside(e, self._et(2026, 12, 7, 9)))
+        # before the season and after it: no window
+        self._write(nxt="2026-12-01")
+        e = imm._precip_days_state["markets"][self.T]
+        self.assertEqual(aside(e, self._et(2026, 11, 30, 12)), "")
+        self.assertIn("window", aside(e, self._et(2026, 12, 1, 9)))
+        # the zone is the market's: 09:00 Pacific is 12:00 Eastern
+        self._write(nxt="2026-12-02", tz="America/Los_Angeles")
+        e = imm._precip_days_state["markets"][self.T]
+        self.assertEqual(aside(e, self._et(2026, 12, 2, 11)), "")          # 08:00 PT
+        self.assertIn("window", aside(e, self._et(2026, 12, 2, 12)))      # 09:00 PT
+        # the gate stands aside for the window ahead of the book test
+        self._write(nxt="2026-12-02")
+        with mock.patch.object(imm, "PRECIP_DAYS_TTL_MIN", 10 ** 9):
+            why, inp, caps = imm.precip_days_gate(self.T, self._et(2026, 12, 2, 10), 40.0, 50.0)
+        self.assertEqual((inp["reason"], caps), ("window", None))
+
+    def test_a_bad_row_is_dropped(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump({"markets": {self.T: {"p": 0.4, "event": "E", "fetched_at":
+                                            datetime.now(timezone.utc).isoformat(),
+                                            "tz": "Mars/Olympus", "h0": 9, "window":
+                                            ["2026-12-01", "2027-06-01"], "next": None}}}, f)
+        imm._precip_days_state["mtime"] = 0.0
+        self.assertEqual(imm.load_precip_days(), 0)
+
+    def test_the_cities_share_one_correlated_group(self):
+        self.assertEqual(imm.corr_groups("KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27-NYC"),
+                         (("precip:2026-12", 1),))
+        self.assertEqual(imm.corr_dir_label("precip:2026-12", 1), "more rainy weekdays")
+
+
+class TestPrecipDaysLoop(TestPrecipDaysGate):
+    """The gate through the quote loop: a 1c x 99c placeholder book on a 44c
+    fair rests bids at most 42c and asks at least 46c (the 2c margin), with
+    FAIR LEAD off the weekday-precipitation fair; a weekday not yet counted
+    stands it aside. Fixture KXPRECIPDAYSWEEKDAYS-01DEC67-01JUN68-SEA."""
+
+    T = "KXPRECIPDAYSWEEKDAYS-01DEC67-01JUN68-SEA"
+
+    def setUp(self):
+        super().setUp()
+        _clean_persist()
+        p = mock.patch.object(imm, "EARN_ONLY_MODE", _EARN_ONLY_CODE_DEFAULT)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _cycle(self, p=0.44, **kw):
+        self._write(p=p, window=("2067-12-01", "2068-06-01"), nxt="2067-12-01",
+                    tz="America/Los_Angeles", **kw)
+        client = FakeClient()
+        close = "2068-06-01T23:50:00Z"
+        client.programs.append(
+            {"market_ticker": self.T, "incentive_type": "liquidity",
+             "period_reward": 2250000, "target_size_fp": "1000.00",
+             "discount_factor_bps": 5000, "paid_out": False,
+             "start_date": client.programs[0]["start_date"],
+             "end_date": client.programs[0]["end_date"]})
+        client.markets[self.T] = {
+            "ticker": self.T, "event_ticker": self.T.rsplit("-", 1)[0], "status": "active",
+            "close_time": close, "expected_expiration_time": close,
+            "yes_bid_dollars": "0.0100", "yes_ask_dollars": "0.9900", "volume_fp": "0.00"}
+        client.books[self.T] = {"orderbook_fp": {"yes_dollars": [["0.01", "5000"]],
+                                                 "no_dollars": [["0.01", "5000"]]}}
+        for p_ in (mock.patch.object(imm, "series_in_blackout", return_value=False),
+                   mock.patch.object(imm, "LADDER_MODE", "atref"),
+                   mock.patch.object(imm, "FAIR_LEAD_MODE", "on"),
+                   mock.patch.object(imm, "MAX_JOIN_SPREAD_CENTS", 99),
+                   mock.patch.object(imm, "JOIN_AHEAD_MODE", "off"),
+                   mock.patch.object(imm, "SERIES_HOUR_MULTS", [])):
+            p_.start()
+            self.addCleanup(p_.stop)
+        bot = IncentiveMarketMaker(client=client, live=False)
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            bot.run_cycle()
+            self._write(p=p, window=("2067-12-01", "2068-06-01"), nxt="2067-12-01",
+                        tz="America/Los_Angeles", **kw)
+            bot.state.universe_at = time.time()
+            bot.run_cycle()
+            bot.run_cycle()
+        rest = sorted((o["book_side"], o["yes_price"], int(o["remaining_count"]))
+                      for o in bot.state.sim_orders.values() if o["ticker"] == self.T
+                      and imm.PAD_BID_CENTS < o["yes_price"] < imm.PAD_ASK_CENTS)
+        return bot, rest, lines
+
+    def test_both_sides_rest_clear_of_the_fair_and_lead(self):
+        bot, rest, lines = self._cycle()
+        self.assertIn(self.T, bot.state.selected,
+                      [s_ for s_ in lines if "universe:" in s_ or self.T in s_][-6:])
+        self.assertEqual({side for side, _px, _n in rest}, {"bid", "ask"}, rest)
+        self.assertTrue(all(px <= 42 for side, px, _n in rest if side == "bid"), rest)
+        self.assertTrue(all(px >= 46 for side, px, _n in rest if side == "ask"), rest)
+        self.assertTrue(any(f"fair lead {self.T}" in s_ and "the weekday-precipitation fair" in s_
+                            for s_ in lines), [s_ for s_ in lines if "fair lead" in s_])
+
+    def test_an_uncounted_weekday_stands_aside(self):
+        bot, rest, lines = self._cycle()
+        self.assertTrue(rest)
+        # the season is under way and yesterday's window is not counted yet
+        today = datetime.now(timezone.utc).date()
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            self._write(window=((today - timedelta(days=30)).isoformat(),
+                                (today + timedelta(days=30)).isoformat()),
+                        nxt=(today - timedelta(days=1)).isoformat(), tz="America/Los_Angeles")
+            bot.run_cycle()
+        self.assertTrue(any(f"precip-days stand-aside {self.T}: weekday" in s_ for s_ in lines),
+                        [s_ for s_ in lines if self.T in s_][-8:])
+        self.assertEqual([o for o in bot.state.sim_orders.values() if o["ticker"] == self.T
+                          and imm.PAD_BID_CENTS < o["yes_price"] < imm.PAD_ASK_CENTS], [])
 
 
 class TestSnowDaysGate(unittest.TestCase):

@@ -11334,3 +11334,41 @@ Jack: "yes build a mechanism more generally on families with correlated exposure
   - On the 11/29 book, RDES (-$7.3k on a sweep, $13/day of reward) and PBUT (-$4.4k, $12/day) bind. The party book (-$3.9k on a 20c move toward R) does not.
 - **Arming:** the gate arms after the run's first mark refresh. Before it, a held market off the quote list has only its cost for a mark: the 5f04a8a relaunch's first cycle read the 2028 party book at -$5,500 on costs.
 - **Tests:** TestCorrGroups (16).
+
+## 2026-11-29 — KXPRECIPDAYSWEEKDAYS (weekdays with precipitation) quoted off an in-season fair
+
+Jack: "Build it, be rigorous so we don't underperform like monthly rain markets".
+
+- **Contract:**
+  - KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27-<CITY>, 33 cities.
+  - YES pays linearly from the range's floor to its cap (Phoenix 0-9, Seattle 28-50) on the count of weekdays, Dec 1 - Jun 1, whose station's hourly readings from 9 AM to 5 PM local sum past 0.01 in.
+  - Programs: $225 a market a week from 11/30 21:11Z, target 1,000.
+- **Fair** (`precip_days_fair.py`): counted so far + the NBE forecast weekdays + the climatology of the rest, with two adjustments:
+  - the El Nino tilt (half strength, this season only);
+  - the prior (50c at the start, fading out by a third of the window).
+- **Counted measure:**
+  - IEM routine hourly p01i: one reading per clock hour, its hour ending 30 min before its stamp. All stations report at :51-:56.
+  - A dry-so-far weekday missing readings is settled by the ACIS daily total ("DAILY RESOLVE").
+  - The climatology reads 2012 on: the IEM's pre-2012 record is not this measure.
+- **Backtest** (`precip_days_backtest.py`, the shipped functions): payout RMSE on 2017-2025 by as-of date:
+
+  | Dec 1 | Jan 1 | Feb 1 | Mar 1 | Apr 1 | May 1 |
+  |---|---|---|---|---|---|
+  | 28.8c | 27.2c | 24.3c | 21.2c | 17.6c | 12.3c |
+
+  - A flat 50c scores 28.8c on Dec 1. The error is a year effect common to the cities, which is why they form one corr group.
+  - `--enso`: 24.5c -> 23.4c leaving each El Nino season out.
+  - `--calibrate`: the NBE recalibration fit (FORECAST_RECAL).
+- **Gate** (`precip_days_gate`), fails closed:
+  - no fair, or one older than 30 min;
+  - a touch more than 10c through the fair;
+  - from 08:45 local on a season weekday until the writer has counted it (its row's `next`).
+
+  Otherwise rungs stay 2c clear of the fair. FAIR LEAD on, x2, 1-99c, out 00:00 ET Jun 1.
+- **Watch:**
+  - the startup line "weekday-precipitation counts";
+  - "precip-days refresh: N markets with a fair";
+  - "precip-days stand-aside <t>: today's 9:00 window ..." each weekday morning;
+  - `run-logs/incentive-mm/precip_days_fair.json`: rows `p`, `p_model`, `prior_w`, `enso_factor`, `counted`, `next`, `forecast`;
+  - cache in `run-logs/precip-days/{hist,nbe}`.
+- **Switches:** `IMM_PRECIP_DAYS_ENABLE=0`, `IMM_PRECIP_DAYS_ENSO_ON=` (tilt off), `IMM_PRECIP_DAYS_PRIOR_W0=1` (prior off), `IMM_PRECIP_DAYS_RUNG_TOL_CENTS`, `IMM_PRECIP_DAYS_TOL_CENTS`, `IMM_PRECIP_DAYS_SIZE_MULT`.

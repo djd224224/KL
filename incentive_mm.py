@@ -3764,6 +3764,7 @@ if CORR_GROUPS_MODE not in ("on", "dry", "off"):
 CORR_KINDS: Dict[str, Tuple[float, float]] = {
     k: (_env_float(f"IMM_CORR_{k.upper()}_SHOCK_C", s), _env_float(f"IMM_CORR_{k.upper()}_CAP", c))
     for k, (s, c) in (("rain", (20.0, 1000.0)), ("snow", (20.0, 1000.0)),
+                      ("precip", (20.0, 1000.0)),
                       ("party", (20.0, 5000.0)), ("person", (100.0, 5000.0)))}
 
 
@@ -3792,6 +3793,7 @@ _CORR_PARTY_COMBO_RE = re.compile(r"KX[A-Z]+PARTYCOMBO")
 _CORR_PERSON = frozenset({"KXDPRESPRIMARY", "KXRPRESPRIMARY", "KXDPRESDELEGATE",
                           "KXRPRESDELEGATE", "KXPRESNOMD", "KXPRESNOMR", "KXPRESPERSON"})
 _CORR_SNOW_DAY_NAMED = frozenset({"KXSNOWNYE", "KXSNOWCHRISTMAS", "KXSNOWTHANKSGIVING"})
+_CORR_PRECIP_DAYS = frozenset({"KXPRECIPDAYSWEEKDAYS"})
 _CORR_PARTY_SEG = {"D": 1, "DEM": 1, "R": -1, "REP": -1}
 _CORR_MONTHS = {m: i for i, m in enumerate(
     ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"), 1)}
@@ -3855,6 +3857,9 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
         if len(p) == 3 and m and p[2].isalnum():
             return ((f"person:20{m.group(1)}:{p[2]}", 1),)
         return ()
+    if s in _CORR_PRECIP_DAYS:           # KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27-SEA: the season's count
+        mo = _corr_wx_month(p[1])
+        return ((f"precip:{mo}", 1),) if mo else ()
     if s.startswith("KXRAIN"):
         if rain_daily_intl_series(s):    # a non-US station: another sky
             return ()
@@ -3962,6 +3967,8 @@ def corr_dir_label(key: str, direction: int) -> str:
         return "wetter" if direction > 0 else "drier"
     if k == "snow":
         return "snowier" if direction > 0 else "less snow"
+    if k == "precip":
+        return "more rainy weekdays" if direction > 0 else "fewer rainy weekdays"
     if k == "party":
         return "toward D" if direction > 0 else "toward R"
     if k == "person":
@@ -16377,6 +16384,9 @@ _CONFIG_CODE_KNOBS = (
     "SNOW_DAYS_ENABLE", "SNOW_DAYS_SERIES", "SNOW_DAYS_AUTO", "SNOW_DAYS_LEAD",
     "SNOW_DAYS_TOL_CENTS", "SNOW_DAYS_RUNG_TOL_CENTS", "SNOW_DAYS_TTL_MIN",
     "SNOW_DAYS_SIZE_MULT",
+    # ...the weekday-precipitation counts (2026-11-29); model knobs in precip_days_fair.py
+    "PRECIP_DAYS_ENABLE", "PRECIP_DAYS_SERIES", "PRECIP_DAYS_LEAD", "PRECIP_DAYS_TOL_CENTS",
+    "PRECIP_DAYS_RUNG_TOL_CENTS", "PRECIP_DAYS_TTL_MIN", "PRECIP_DAYS_SIZE_MULT",
     # the CPI pilot's fair gate (2026-10-11); model knobs in cpi_fair.py
     "CPI_FAIR_ENABLE", "CPI_FAIR_TOL_CENTS", "CPI_FAIR_TTL_MIN", "CPI_FAIR_CAP",
     # the weekend rain gate (2026-10-11); model knobs in rain_wknd_fair.py
@@ -19710,6 +19720,180 @@ def snow_days_event_date(event_ticker: str) -> Optional[date]:
         except ValueError:
             return None
     return days[0] if days[0] < days[1] else None
+
+
+# ----------------------------------------------------------------------------
+# WEEKDAY PRECIPITATION COUNTS (Jack 2026-11-29: "Build it, be rigorous so we
+# don't underperform like monthly rain markets"). KXPRECIPDAYSWEEKDAYS-01DEC26-
+# 01JUN27-<CITY> is a SCALAR: YES pays linearly from $0 at the city's floor
+# count to $1 at its cap (Phoenix 0-9, Seattle 28-50) of the weekdays Dec 1 -
+# Jun 1 whose station's hourly readings from 9 AM to 5 PM local sum past
+# 0.01 in; 33 cities, $225 a market a week from 11/30 21:11Z (target 1,000),
+# books 0x99 at listing.
+#   - FAIR: precip_days_fair.py (refresher thread "precip-days", every
+#     PRECIP_DAYS_REFRESH_SECS): the weekdays counted so far (the IEM's
+#     routine hourly readings, the measure the rules name) + the next
+#     weekdays from the National Blend (recalibrated on archived runs against
+#     that measure) + the rest of the window from the station's last 15
+#     seasons -- each layer scored by precip_days_backtest.py, the shipped
+#     functions on archived data.
+#   - GATE (precip_days_gate), the snow-day gate's shape, fails CLOSED: no
+#     fair or one older than PRECIP_DAYS_TTL_MIN, a touch fighting it by more
+#     than PRECIP_DAYS_TOL_CENTS, OR A WEEKDAY'S WINDOW: from
+#     PRECIP_DAYS_ASIDE_FROM (08:45) local until the writer has counted that
+#     weekday (its row's "next" past it), and while an earlier weekday is
+#     still uncounted -- the only hours the count can move. Otherwise every
+#     rung stays PRECIP_DAYS_RUNG_TOL_CENTS clear of the fair (bids <= fair
+#     - m, asks >= fair + m): never the monthly rain's +/-20c band around a
+#     touch the bot joins.
+#   - LEADS (PRECIP_DAYS_LEAD): FAIR LEAD off the same fair, never closer than
+#     the rung margin, so an empty book gets a bid and an ask from the model.
+#   - HOURS: in season, out 00:00 ET of the window's LAST day
+#     (parse_event_date reads the window's end for this family). Band 1-99c,
+#     x PRECIP_DAYS_SIZE_MULT.
+#   - CORRELATED EXPOSURE: the cities share one group, precip:<window start
+#     YYYY-MM> (corr_groups), at CORR_KINDS["precip"].
+# Kill switch IMM_PRECIP_DAYS_ENABLE=0 (an env change: restart_imm.ps1 -Task).
+PRECIP_DAYS_ENABLE = os.environ.get("IMM_PRECIP_DAYS_ENABLE", "1") == "1"
+PRECIP_DAYS_SERIES = frozenset(s.strip() for s in os.environ.get(
+    "IMM_PRECIP_DAYS_SERIES", "KXPRECIPDAYSWEEKDAYS").split(",") if s.strip())
+PRECIP_DAYS_LEAD = os.environ.get("IMM_PRECIP_DAYS_LEAD", "1") == "1"
+PRECIP_DAYS_TOL_CENTS = _env_int("IMM_PRECIP_DAYS_TOL_CENTS", 10)      # the stand-aside band
+PRECIP_DAYS_RUNG_TOL_CENTS = max(0, _env_int("IMM_PRECIP_DAYS_RUNG_TOL_CENTS", 2))
+PRECIP_DAYS_TTL_MIN = _env_int("IMM_PRECIP_DAYS_TTL_MIN", 30)
+PRECIP_DAYS_REFRESH_SECS = _env_int("IMM_PRECIP_DAYS_REFRESH_SECS", 300)
+PRECIP_DAYS_SIZE_MULT = _env_float("IMM_PRECIP_DAYS_SIZE_MULT", 2.0)
+PRECIP_DAYS_ASIDE_FROM = (8, 45)        # local, a season weekday
+PRECIP_DAYS_FILE = os.environ.get(
+    "IMM_PRECIP_DAYS_FILE", os.path.join(STATUS_DIR, "precip_days_fair.json"))
+PRECIP_DAYS_ARCHETYPE = "KXPRECIPDAYSWEEKDAYS"
+_precip_days_state: dict = {"mtime": 0.0, "markets": {}}
+SERIES_OVERRIDES[PRECIP_DAYS_ARCHETYPE] = SeriesOverride(
+    price_min_cents=1, price_max_cents=99, size_mult=PRECIP_DAYS_SIZE_MULT)
+for _s in PRECIP_DAYS_SERIES:
+    SERIES_OVERRIDES[_s] = SERIES_OVERRIDES[PRECIP_DAYS_ARCHETYPE]
+SIZE_TEST_EXCLUDE = SIZE_TEST_EXCLUDE | PRECIP_DAYS_SERIES | {PRECIP_DAYS_ARCHETYPE}
+
+
+def precip_days_series(series: str) -> bool:
+    """A weekday-precipitation count series (PRECIP_DAYS_SERIES)."""
+    return PRECIP_DAYS_ENABLE and series in PRECIP_DAYS_SERIES
+
+
+def load_precip_days() -> int:
+    """Hot-reload PRECIP_DAYS_FILE by mtime: each market's p, fetched_at,
+    event, zone, window hours, season window and first uncounted weekday.
+    The market count on a reload, else -1."""
+    try:
+        mtime = os.path.getmtime(PRECIP_DAYS_FILE)
+    except OSError:
+        return -1
+    if mtime == _precip_days_state["mtime"]:
+        return -1
+    _precip_days_state["mtime"] = mtime
+    try:
+        with open(PRECIP_DAYS_FILE, encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except (OSError, ValueError) as e:
+        log(f"[IMM] ! precip-days fair file unreadable: {e}")
+        return -1
+    markets: Dict[str, dict] = {}
+    for t, e in (data.get("markets") or {}).items():
+        try:
+            ts = parse_iso_utc(str(e["fetched_at"]))
+            p = float(e["p"])
+            win = [date.fromisoformat(str(x)) for x in e["window"]]
+            pytz.timezone(str(e["tz"]))
+            row = {"p": p, "event": str(e["event"]), "ts": ts.timestamp(),
+                   "tz": str(e["tz"]), "h0": int(e["h0"]), "win": win,
+                   "next": date.fromisoformat(e["next"]) if e.get("next") else None}
+        except (KeyError, TypeError, ValueError, AttributeError, pytz.UnknownTimeZoneError):
+            continue
+        if ts is None or not 0.0 <= p <= 1.0:
+            continue
+        markets[str(t)] = row
+    _precip_days_state["markets"] = markets
+    return len(markets)
+
+
+def precip_days_aside(e: dict, now_ts: float) -> str:
+    """Why a weekday-precipitation market stands aside for the count this
+    instant ('' when it need not): a season weekday from PRECIP_DAYS_ASIDE_FROM
+    local until the writer has counted it, or an earlier weekday still
+    uncounted."""
+    z = pytz.timezone(e["tz"])
+    now_l = datetime.fromtimestamp(now_ts, timezone.utc).astimezone(z)
+    today = now_l.date()
+    w0, w1 = e["win"]
+    if not w0 <= today <= w1:
+        return ""
+    nxt = e.get("next")
+    if nxt is not None and nxt < today:
+        return f"weekday {nxt:%m-%d} not counted yet"
+    if today.weekday() < 5 and nxt is not None and nxt <= today \
+            and (now_l.hour, now_l.minute) >= PRECIP_DAYS_ASIDE_FROM:
+        return f"today's {e['h0']}:00 window ({e['tz']}) until it is counted"
+    return ""
+
+
+def precip_days_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
+                     ext_ask: Optional[float]
+                     ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
+    """('', inputs, (bid_cap, ask_floor)) when a weekday-precipitation market
+    may quote -- bids at most bid_cap, asks at least ask_floor, None = that
+    side not at all -- else (why, guard-skip inputs, None). Fails CLOSED."""
+    e = _precip_days_state["markets"].get(ticker)
+    if e is None:
+        return "no precip-days fair for this market", {"reason": "no_fair"}, None
+    age = now_ts - float(e["ts"])
+    if age > PRECIP_DAYS_TTL_MIN * 60:
+        return (f"precip-days fair is {age / 60:.0f}m old",
+                {"reason": "stale", "age_s": round(age)}, None)
+    why = precip_days_aside(e, now_ts)
+    if why:
+        return why, {"reason": "window"}, None
+    fair = float(e["p"]) * 100.0
+    inputs = {"fair": round(fair, 2), "tol": PRECIP_DAYS_TOL_CENTS,
+              "margin": PRECIP_DAYS_RUNG_TOL_CENTS}
+    bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, fair, PRECIP_DAYS_TOL_CENTS)
+    if bid_bad or ask_bad:
+        return (f"book {ext_bid}x{ext_ask} vs fair {fair:.0f}c (tol "
+                f"{PRECIP_DAYS_TOL_CENTS}c, {'bid' if bid_bad else 'ask'} side)",
+                dict(inputs, reason="band", bid_bad=bid_bad, ask_bad=ask_bad), None)
+    bid_cap = int(math.floor(fair - PRECIP_DAYS_RUNG_TOL_CENTS + 1e-9))
+    ask_floor = int(math.ceil(fair + PRECIP_DAYS_RUNG_TOL_CENTS - 1e-9))
+    caps = (bid_cap if bid_cap >= 1 else None, ask_floor if ask_floor <= 99 else None)
+    if caps == (None, None):
+        return (f"no side {PRECIP_DAYS_RUNG_TOL_CENTS}c clear of fair {fair:.0f}c",
+                dict(inputs, reason="decided"), None)
+    return "", dict(inputs, bid_cap=caps[0], ask_floor=caps[1]), caps
+
+
+def precip_days_fair_c(ticker: str, now_ts: float) -> Optional[float]:
+    """`ticker`'s weekday-precipitation fair (YES cents) while the gate reads
+    it (the book test apart), else None: FAIR LEAD's view of the family."""
+    why, inputs, _caps = precip_days_gate(ticker, now_ts, None, None)
+    return None if why else float(inputs["fair"])
+
+
+def precip_days_event_end(event_ticker: str) -> Optional[date]:
+    """The window's LAST day of a weekday-precipitation event ticker, two
+    DDMONYY segments, day first: KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27 ->
+    2027-06-01; else None."""
+    parts = (event_ticker or "").split("-")
+    if len(parts) < 3:
+        return None
+    days = []
+    for seg in parts[1:3]:
+        m = _RAIN_PERIOD_SEG_RE.fullmatch(seg)
+        month = _MONTHS.get(m.group(2)) if m else None
+        if month is None:
+            return None
+        try:
+            days.append(date(2000 + int(m.group(3)), month, int(m.group(1))))
+        except ValueError:
+            return None
+    return days[1] if days[0] < days[1] else None
 
 
 # ----------------------------------------------------------------------------
@@ -25682,6 +25866,13 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
     if per is not None:
         return ET.localize(datetime(per[0].year, per[0].month, per[0].day)) \
             .astimezone(timezone.utc)
+    # a weekday-precipitation count (2026-11-29) reads its window's LAST day:
+    # it quotes in season, the gate standing it aside in each weekday's window
+    if precip_days_series(event_ticker.split("-")[0]):
+        pe = precip_days_event_end(event_ticker)
+        if pe is None:
+            return None
+        return ET.localize(datetime(pe.year, pe.month, pe.day)).astimezone(timezone.utc)
     # a snow-day count (2026-11-14) reads its window's FIRST day too:
     # KXSNOWDAYS-01DEC26-01APR27 -> Dec 1, 2026 (YYMONDD: 2001-12-26)
     if snow_days_series(event_ticker.split("-")[0]):
@@ -28924,6 +29115,7 @@ def fair_gate_of(series: str) -> str:
         ("rain period", lambda: rain_period_gated(t)),
         ("snow monthly", lambda: snow_monthly_series(series)),
         ("snow days", lambda: snow_days_series(series)),
+        ("precip days", lambda: precip_days_series(series)),
         ("resort snow", lambda: resort_snow_series(series)),
         ("broadway", lambda: bway_fair_series(series)),
         ("rcp approval", lambda: approve_fair_series(series)),
@@ -30720,6 +30912,8 @@ def fair_lead_margin(series: str) -> int:
         return max(FAIR_LEAD_MARGIN_C, CRYPTO_EVENT_TOL_CENTS)
     if snow_days_series(series):
         return max(FAIR_LEAD_MARGIN_C, SNOW_DAYS_RUNG_TOL_CENTS)
+    if precip_days_series(series):
+        return max(FAIR_LEAD_MARGIN_C, PRECIP_DAYS_RUNG_TOL_CENTS)
     if listed_combo_series(series):
         return max(FAIR_LEAD_MARGIN_C, LISTED_COMBO_TOL_CENTS)
     return FAIR_LEAD_MARGIN_C
@@ -30854,6 +31048,7 @@ def in_fair_lead_series(series: str) -> bool:
         or (vercel_series(series) and any(s in FAIR_LEAD_SERIES for s in VERCEL_BASE_SERIES)) \
         or (CRYPTO_EVENT_LEAD and crypto_event_series(series)) \
         or (SNOW_DAYS_LEAD and snow_days_series(series)) \
+        or (PRECIP_DAYS_LEAD and precip_days_series(series)) \
         or (LISTED_COMBO_LEAD and listed_combo_series(series))
 
 
@@ -30902,6 +31097,8 @@ def fair_model_c(ticker: str, series: str, now_ts: float,
         return crypto_event_fair_c(ticker, now_ts)
     if snow_days_series(series):
         return snow_days_fair_c(ticker, now_ts)
+    if precip_days_series(series):
+        return precip_days_fair_c(ticker, now_ts)
     if listed_combo_series(series):
         return listed_combo_fair_c(ticker, now_ts)
     return None
@@ -30933,6 +31130,8 @@ def fair_model_label(series: str) -> str:
         return "the crypto spot fair"
     if snow_days_series(series):
         return "the snow-day fair"
+    if precip_days_series(series):
+        return "the weekday-precipitation fair"
     if listed_combo_series(series):
         return "the listed combo fair"
     return "its model fair"
@@ -32614,6 +32813,7 @@ class IncentiveMarketMaker:
         self._lcv_stood: Set[str] = set()         # listed combo gate stand-asides
         self._lcombo_seen: Set[str] = set()       # listed combo markets with a live program
         self._sd_stood: Set[str] = set()          # snow-day gate stand-asides
+        self._pd_stood: Set[str] = set()          # weekday-precipitation gate stand-asides
         # EARN ONLY (EARN_ONLY_MODE): each market's last-logged dropped set,
         # this cycle's totals, and the once-only failure note
         self._earn_only_noted: Dict[str, tuple] = {}
@@ -39108,6 +39308,7 @@ class IncentiveMarketMaker:
             twk_event_ticker(ticker) or \
             snow_monthly_series(series) or \
             snow_days_series(series) or \
+            precip_days_series(series) or \
             bigsky_series(series) or \
             temp_threshold_series(series) or \
             rain_daily_city_ticker(ticker) or \
@@ -39444,6 +39645,7 @@ class IncentiveMarketMaker:
         load_cpi_fair()
         load_rain_wknd()
         load_snow_days()              # snow-day counts (2026-11-14)
+        load_precip_days()            # weekday-precipitation counts (2026-11-29)
         load_resort_snow()
         load_bway_fair()              # Broadway weekly attendance (2026-10-25)
         load_approve_fair()           # RCP approval (2026-10-26)
@@ -44126,6 +44328,10 @@ class IncentiveMarketMaker:
                 # snow-day gate: the same, SNOW_DAYS_RUNG_TOL_CENTS clear (0: up to the fair)
                 _sw, _si, _sc = snow_days_gate(meta.ticker, _now.timestamp(), eb, ea)
                 out = [] if (_sw or _sc is None) else mort_cap_quotes(out, *_sc)
+            if precip_days_series(meta.series):
+                # weekday-precipitation gate: the same, PRECIP_DAYS_RUNG_TOL_CENTS clear
+                _pw, _pi, _pc = precip_days_gate(meta.ticker, _now.timestamp(), eb, ea)
+                out = [] if (_pw or _pc is None) else mort_cap_quotes(out, *_pc)
             if poke_series(meta.series):
                 # Pokemon gate: the same, POKE_FAIR_TOL_CENTS clear
                 _pw, _pi, _pc = poke_gate(meta.ticker, _now.timestamp(), eb, ea)
@@ -47221,6 +47427,23 @@ class IncentiveMarketMaker:
             if t in self._sd_stood:
                 self._sd_stood.discard(t)
                 log(f"{self.tag} snow-days resume {t}")
+            # WEEKDAY-PRECIPITATION GATE (Jack 2026-11-29, see PRECIP_DAYS_ENABLE):
+            # stand aside (cancel) without a fresh fair, in a weekday's window
+            # until it is counted, or when the touch fights the fair; otherwise
+            # every rung stays PRECIP_DAYS_RUNG_TOL_CENTS clear of it.
+            pd_caps: Optional[Tuple[Optional[int], Optional[int]]] = None
+            if precip_days_series(meta.series):
+                pd_why, pd_in, pd_caps = precip_days_gate(t, now_ts, ext_bid, ext_ask)
+                if pd_why or pd_caps is None:
+                    if t not in self._pd_stood:
+                        self._pd_stood.add(t)
+                        log(f"{self.tag} precip-days stand-aside {t}: {pd_why}")
+                    self.cancel_market_orders(t, resting)
+                    self._gskip(t, "precip_days_fair", lambda: pd_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
+                    continue
+            if t in self._pd_stood:
+                self._pd_stood.discard(t)
+                log(f"{self.tag} precip-days resume {t}")
 
             # POKEMON GATE (Jack 2026-10-03, see POKE_ENABLE): stand aside
             # (cancel) without a fresh TCGplayer fair, on an unmapped event
@@ -48060,6 +48283,9 @@ class IncentiveMarketMaker:
             # snow-day gate: likewise last, SNOW_DAYS_RUNG_TOL_CENTS clear
             if sd_caps is not None:
                 mq = mort_cap_quotes(mq, *sd_caps)
+            # weekday-precipitation gate: likewise last, PRECIP_DAYS_RUNG_TOL_CENTS clear
+            if pd_caps is not None:
+                mq = mort_cap_quotes(mq, *pd_caps)
             # Pokemon gate: likewise last, POKE_FAIR_TOL_CENTS clear
             if poke_caps is not None:
                 mq = mort_cap_quotes(mq, *poke_caps)
@@ -50918,6 +51144,39 @@ class IncentiveMarketMaker:
                     time.sleep(delay)
             threading.Thread(target=_rain_wknd_refresh, daemon=True,
                              name="rain-wknd").start()
+        if PRECIP_DAYS_ENABLE and not once:
+            # weekday-precipitation refresher (2026-11-29): the snow-day
+            # refresher's contract on precip_days_fair.py and PRECIP_DAYS_FILE --
+            # Kalshi's open markets hourly, this season's readings every 10
+            # minutes, each station's NBE hourly, past seasons cached for good.
+            def _precip_days_refresh():
+                try:
+                    import precip_days_fair
+                except Exception as e:
+                    log(f"{self.tag} ! precip-days refresher disabled: {e}")
+                    return
+                kalshi_get = fair_reader()
+                last = None
+                while True:
+                    delay = max(60, PRECIP_DAYS_REFRESH_SECS)
+                    try:
+                        ok, miss = precip_days_fair.write_fair_file(
+                            PRECIP_DAYS_FILE, get_json=kalshi_get)
+                        if last != (ok, miss):
+                            log(f"{self.tag} precip-days refresh: {ok} markets "
+                                f"with a fair"
+                                + (f", {miss} without one" if miss else ""))
+                        last = (ok, miss)
+                    except Exception as e:
+                        err = f"err:{type(e).__name__}:{str(e)[:80]}"
+                        if last != err:
+                            log(f"{self.tag} ! precip-days refresh failed: "
+                                f"{type(e).__name__}: {str(e)[:120]}")
+                        last = err
+                        delay = min(delay, 120)
+                    time.sleep(delay)
+            threading.Thread(target=_precip_days_refresh, daemon=True,
+                             name="precip-days").start()
         if SNOW_DAYS_ENABLE and not once:
             # snow-day count refresher (2026-11-14): the rain-wknd
             # refresher's contract on snow_days_fair.py and SNOW_DAYS_FILE --
@@ -52402,6 +52661,16 @@ class IncentiveMarketMaker:
                 f"fair (never through it), leads "
                 f"{'on' if SNOW_DAYS_LEAD else 'off'}, x{SNOW_DAYS_SIZE_MULT:g}, 1-99c, "
                 f"out 00:00 ET of the window's first day, ttl {SNOW_DAYS_TTL_MIN}m")
+        if PRECIP_DAYS_ENABLE:
+            log(f"weekday-precipitation counts (2026-11-29): "
+                f"{','.join(sorted(PRECIP_DAYS_SERIES))} on precip_days_fair (counted "
+                f"so far + NBE weekdays + the last seasons' rest, every "
+                f"{PRECIP_DAYS_REFRESH_SECS // 60}m), fail-closed (aside past a "
+                f"{PRECIP_DAYS_TOL_CENTS}c band, and from {PRECIP_DAYS_ASIDE_FROM[0]}:"
+                f"{PRECIP_DAYS_ASIDE_FROM[1]:02d} local each season weekday until it is "
+                f"counted), rungs {PRECIP_DAYS_RUNG_TOL_CENTS}c clear of the fair, leads "
+                f"{'on' if PRECIP_DAYS_LEAD else 'off'}, x{PRECIP_DAYS_SIZE_MULT:g}, 1-99c, "
+                f"out 00:00 ET of the window's last day, ttl {PRECIP_DAYS_TTL_MIN}m")
         if HOME_ENABLE and (HOME_SERIES or HOME_AUTO):
             log(f"zillow home gate: {','.join(sorted(HOME_SERIES))}"
                 + (f" + auto {','.join(sorted(home_auto_series())) or '-'} "

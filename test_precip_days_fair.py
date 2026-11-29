@@ -1,0 +1,501 @@
+"""precip_days_fair: the weekday-precipitation count writer (2026-11-29)."""
+import json
+import os
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from unittest import mock
+
+import precip_days_fair as pdf
+
+# never the live run-logs (the 2026-11-29 rule, imm_test_sandbox's for the bot's
+# modules): this module's cache and fair file point at a scratch folder at import
+_TMP = tempfile.mkdtemp(prefix="precip_days_test_")
+pdf.HIST_DIR = os.path.join(_TMP, "hist")
+pdf.PRECIP_DAYS_FILE = os.path.join(_TMP, "precip_days_fair.json")
+
+RULES = ("If Each Yes contract pays according to a Directional linear payout from $0.00 at 7 "
+         "qualifying days to $1.00 at 22 days, capped at $0.00–$1.00 and rounded down once "
+         "to $0.01 based on the number of qualifying weekdays (between December 1, 2026 and "
+         "June 1, 2027, inclusive). A date qualifies when the precipitation recorded at the "
+         "designated station for West Palm Beach (President Donald J. Trump International "
+         "Airport, KDJT) from 9 AM to 5 PM local time is above 0.01 inches. Each No contract "
+         "pays $1.00 minus the Yes payout. Then the market resolves to Yes.")
+T = "KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27-WPB"
+
+
+def market(ticker=T, rules=RULES, floor="7", cap="22"):
+    return {"ticker": ticker, "event_ticker": ticker.rsplit("-", 1)[0], "rules_primary": rules,
+            "custom_strike": {"scalar_floor": floor, "scalar_cap": cap}}
+
+
+def spec(**kw):
+    s, why = pdf.parse_market(market())
+    assert s is not None, why
+    s.update(kw)
+    return s
+
+
+class TestParse(unittest.TestCase):
+    def test_the_contract(self):
+        s, why = pdf.parse_market(market())
+        self.assertEqual(why, "")
+        self.assertEqual((s["floor"], s["cap"], s["y0"], s["y1"]), (7.0, 22.0, 0.0, 1.0))
+        self.assertEqual((s["start"], s["end"]), ("2026-12-01", "2027-06-01"))
+        self.assertEqual((s["station"], s["iem"], s["tz"]), ("KDJT", "DJT", "America/New_York"))
+        self.assertEqual((s["h0"], s["h1"], s["thr"]), (9, 17, 0.01))
+
+    def test_rejections(self):
+        self.assertIn("custom strike", pdf.parse_market(market(cap="23"))[1])
+        self.assertIn("no IEM id", pdf.parse_market(market(rules=RULES.replace("KDJT", "KXYZ")))[1])
+        self.assertIn("not a", pdf.parse_market(market(rules="Will it rain?"))[1])
+
+    def test_every_station_has_a_zone(self):
+        import pytz
+        for icao, (iem, tz) in pdf.STATIONS.items():
+            pytz.timezone(tz)
+            self.assertEqual(len(iem), 3, icao)
+
+    def test_payout_is_linear_capped_and_rounded_down(self):
+        s = spec()
+        self.assertEqual(pdf.payout(s, 7), 0.0)
+        self.assertEqual(pdf.payout(s, 3), 0.0)
+        self.assertEqual(pdf.payout(s, 22), 1.0)
+        self.assertEqual(pdf.payout(s, 30), 1.0)
+        self.assertEqual(pdf.payout(s, 14.5), 0.5)
+        self.assertEqual(pdf.payout(s, 8), 0.06)        # 1/15 = 0.0667, down to the cent
+        self.assertEqual(pdf.payout(s, 10), 0.2)
+
+
+def rows_text(rows):
+    return "station,valid,p01i\n" + "".join(f"DJT,{t:%Y-%m-%d %H:%M},{v}\n" for t, v in rows)
+
+
+class TestMeasure(unittest.TestCase):
+    def test_the_window_takes_the_readings_after_9_through_5(self):
+        d = datetime(2026, 12, 2)
+        rows = [(d.replace(hour=8, minute=53), "0.50"), (d.replace(hour=9, minute=0), "0.50"),
+                (d.replace(hour=17, minute=53), "0.50")]
+        rows += [(d.replace(hour=h, minute=53), "0.00") for h in range(9, 17)]
+        sums = pdf.day_sums(pdf.parse_hourly(rows_text(rows)), 9, 17)
+        self.assertEqual(sums[d.date()], (0.0, 8, 0))
+        rows.append((d.replace(hour=12, minute=53), "T"))           # a trace: 0
+        rows.append((d.replace(hour=14, minute=53), "0.01"))
+        sums = pdf.day_sums(pdf.parse_hourly(rows_text(rows)), 9, 17)
+        self.assertEqual(sums[d.date()][0], 0.01)
+        self.assertEqual(pdf.day_state(sums[d.date()]), 0)          # 0.01 is not above 0.01
+        rows.append((d.replace(hour=15, minute=53), "0.01"))
+        sums = pdf.day_sums(pdf.parse_hourly(rows_text(rows)), 9, 17)
+        self.assertEqual(pdf.day_state(sums[d.date()]), 1)          # 0.02
+
+    def test_a_top_of_the_hour_reporter_and_missing_hours(self):
+        d = datetime(2026, 12, 2)
+        rows = [(d.replace(hour=h), "0.00") for h in range(10, 18)]    # 10:00 .. 17:00
+        sums = pdf.day_sums(pdf.parse_hourly(rows_text(rows)), 9, 17)
+        self.assertEqual(sums[d.date()], (0.0, 8, 0))
+        rows = [(d.replace(hour=h, minute=53), "0.00") for h in range(9, 16)]    # 16:53 missing
+        sums = pdf.day_sums(pdf.parse_hourly(rows_text(rows)), 9, 17)
+        self.assertEqual(sums[d.date()], (0.0, 7, 1))
+        self.assertIsNone(pdf.day_state(sums[d.date()]))             # dry so far: uncertain
+        rows.append((d.replace(hour=11, minute=53), "0.05"))         # a later correction wins
+        sums = pdf.day_sums(pdf.parse_hourly(rows_text(rows)), 9, 17)
+        self.assertEqual(pdf.day_state(sums[d.date()]), 1)           # wet whatever is missing
+        self.assertIsNone(pdf.day_state(None))
+
+    def test_observed_counts_the_closed_windows(self):
+        s = spec()
+        sums = {date(2026, 12, 1): (0.05, 8, 0), date(2026, 12, 2): (0.0, 8, 0),
+                date(2026, 12, 3): (0.03, 5, 0)}
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 3, 13, 53))
+        self.assertEqual((o["counted"], o["through"], o["next"], o["today_hit"]),
+                         (1, "2026-12-02", "2026-12-03", True))
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 3, 16, 53))
+        self.assertEqual((o["counted"], o["through"], o["next"]), (2, "2026-12-03", "2026-12-04"))
+        # the weekend is skipped: Friday Dec 4 counted -> Monday Dec 7 next
+        sums[date(2026, 12, 4)] = (0.0, 8, 0)
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 6, 12, 53))
+        self.assertEqual((o["counted"], o["next"]), (2, "2026-12-07"))
+        # an uncertain weekday is counted apart
+        sums[date(2026, 12, 2)] = (0.0, 6, 2)
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 6, 12, 53))
+        self.assertEqual((o["counted"], o["uncertain"]), (2, 1))
+        self.assertEqual(o["uncertain_days"], ["2026-12-02"])
+        # DAILY RESOLVE: a dry official day settles it; a wet or missing one does not
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 6, 12, 53), {"2026-12-02": 0.01})
+        self.assertEqual((o["counted"], o["uncertain"], o["resolved"]), (2, 0, 1))
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 6, 12, 53), {"2026-12-02": 0.25})
+        self.assertEqual((o["uncertain"], o["resolved"]), (1, 0))
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 6, 12, 53), {"2026-12-02": None})
+        self.assertEqual(o["uncertain"], 1)
+        # a weekday already wet stays wet whatever its daily says
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 6, 12, 53), {"2026-12-01": 0.0})
+        self.assertEqual(o["counted"], 2)
+
+    def test_parse_pcpn(self):
+        self.assertEqual([pdf.parse_pcpn(v) for v in ("T", "0.00", "0.25", "M", "S", "0.10A", None)],
+                         [0.0, 0.0, 0.25, None, None, None, None])
+
+
+def hist_of(seasons, wet_weekday=1, uncertain=0):
+    """{season: states}: every `wet_weekday` (0 Monday) wet, the first
+    `uncertain` weekdays of a season uncertain."""
+    out = {}
+    for season in seasons:
+        a, b = pdf.season_bounds(date(2026, 12, 1), date(2027, 6, 1), season)
+        st = {}
+        for k, d in enumerate(pdf.weekdays(a, b)):
+            st[d.isoformat()] = None if k < uncertain else int(d.weekday() == wet_weekday)
+        out[season] = st
+    return out
+
+
+class TestClimatology(unittest.TestCase):
+    def test_rest_counts_scale_and_drop(self):
+        s = spec()
+        h = hist_of(range(2010, 2026))
+        rc = pdf.rest_counts(s, h, date(2026, 12, 1), seasons=15)
+        self.assertEqual([y for y, _ in rc], list(range(2025, 2010, -1)))
+        n_now = len(pdf.weekdays(date(2026, 12, 1), date(2027, 6, 1)))
+        for y, c in rc:
+            a, b = pdf.season_bounds(date(2026, 12, 1), date(2027, 6, 1), y)
+            q = sum(1 for d in pdf.weekdays(a, b) if d.weekday() == 1)
+            self.assertAlmostEqual(c, q * n_now / len(pdf.weekdays(a, b)))
+        # the rest from March on
+        rc = pdf.rest_counts(s, h, date(2027, 3, 1), seasons=3)
+        self.assertEqual(len(rc), 3)
+        self.assertTrue(all(10 <= c <= 15 for _, c in rc), rc)
+        # a season past MAX_UNCERTAIN_DAYS is dropped, not replaced
+        h[2025] = hist_of([2025], uncertain=pdf.MAX_UNCERTAIN_DAYS + 1)[2025]
+        rc = pdf.rest_counts(s, h, date(2026, 12, 1), seasons=3)
+        self.assertEqual([y for y, _ in rc], [2024, 2023])
+        # past the window: nothing left
+        self.assertEqual({c for _, c in pdf.rest_counts(s, h, date(2027, 6, 2), seasons=3)}, {0.0})
+
+
+class TestDailyResolve(unittest.TestCase):
+    def test_a_dry_official_day_settles_an_uncertain_weekday(self):
+        st = {"2010-12-01": None, "2010-12-02": None, "2010-12-03": 1, "2010-12-06": None, "2010-12-07": 0}
+        daily = {"2010-12-01": 0.0, "2010-12-02": 0.4, "2010-12-03": 0.0, "2010-12-07": 0.9}
+        out = pdf.resolve_states(st, daily)
+        self.assertEqual(out, {"2010-12-01": 0, "2010-12-02": None, "2010-12-03": 1,
+                               "2010-12-06": None, "2010-12-07": 0})
+        self.assertEqual(st["2010-12-01"], None)                 # the input is left alone
+
+    def test_station_daily_is_read_once_and_kept(self):
+        d = tempfile.mkdtemp()
+        calls = []
+
+        def daily(icao, d0, d1):
+            calls.append((icao, d0, d1))
+            return {"2025-12-01": 0.1}
+        with mock.patch.object(pdf, "HIST_DIR", d):
+            got = pdf.station_daily("KSEA", date(2026, 6, 1), daily=daily, now_ts=1000.0)
+            self.assertEqual(got, {"2025-12-01": 0.1})
+            pdf.station_daily("KSEA", date(2026, 6, 1), daily=daily, now_ts=2000.0)
+            self.assertEqual(len(calls), 1)
+            # a later season end, or past the TTL, reads again
+            pdf.station_daily("KSEA", date(2027, 6, 1), daily=daily, now_ts=3000.0)
+            pdf.station_daily("KSEA", date(2027, 6, 1), daily=daily,
+                              now_ts=3000.0 + pdf.DAILY_HIST_TTL_DAYS * 86400 + 1)
+            self.assertEqual(len(calls), 3)
+            # a failed read: {} and nothing cached over the good file
+            def bad(*a):
+                raise RuntimeError("down")
+            self.assertEqual(pdf.station_daily("KBOS", date(2027, 6, 1), daily=bad, now_ts=1.0), {})
+
+
+class TestForecast(unittest.TestCase):
+    def test_window_p_raw_needs_the_whole_window(self):
+        ws = datetime(2026, 12, 2, 14, tzinfo=timezone.utc)
+        we = datetime(2026, 12, 2, 22, tzinfo=timezone.utc)
+        per = [(datetime(2026, 12, 3, 0, tzinfo=timezone.utc), 0.5)]
+        self.assertAlmostEqual(pdf.window_p_raw(per, ws, we), 1 - 0.5 ** (8 / 12))
+        self.assertIsNone(pdf.window_p_raw(per, ws - timedelta(hours=4), we))
+        per.append((datetime(2026, 12, 2, 12, tzinfo=timezone.utc), 0.2))
+        p = pdf.window_p_raw(per, ws - timedelta(hours=4), we)
+        self.assertAlmostEqual(p, 1 - (0.8 ** (2 / 12)) * (0.5 ** (10 / 12)))   # 10-12Z, 12-22Z
+
+    def test_recalibrate_and_the_horizon(self):
+        table = [(24.0, 0.0, 1.0), (72.0, -0.5, 0.8)]
+        self.assertAlmostEqual(pdf.recalibrate(0.3, 10.0, table), 0.3, places=6)
+        self.assertLess(pdf.recalibrate(0.3, 30.0, table), 0.3)
+        self.assertIsNone(pdf.recalibrate(0.3, 80.0, table))
+        self.assertIsNone(pdf.recalibrate(0.3, 1.0, []))
+
+    def test_forecast_days_stop_at_the_runs_reach(self):
+        s = spec()
+        rt = datetime(2026, 12, 1, 1, tzinfo=timezone.utc)
+        per = [(datetime(2026, 12, d, h, tzinfo=timezone.utc), 0.4)
+               for d in range(1, 5) for h in (0, 12)]
+        table = [(200.0, 0.0, 1.0)]
+        fc = pdf.forecast_days(s, date(2026, 12, 1), rt, per, rt, table)
+        # Dec 1-3 covered (their 14-22Z windows end by the Dec 4 00Z period); Dec 4 not
+        self.assertEqual([d.isoformat() for d, _p, _l in fc], ["2026-12-01", "2026-12-02", "2026-12-03"])
+        self.assertAlmostEqual(fc[0][2], 13.0)            # 14Z - 01Z
+        self.assertEqual(pdf.forecast_days(s, date(2026, 12, 1), None, per, rt, table), [])
+
+    def test_poisson_binomial_and_the_expected_payout(self):
+        d = pdf.poisson_binomial([0.5, 0.5])
+        self.assertEqual(d, [0.25, 0.5, 0.25])
+        s = spec(floor=0.0, cap=10.0)
+        f = pdf.fair_payout(s, 2, [], [5.0, 5.0])
+        self.assertEqual((f["p"], f["mean_n"]), (0.7, 7.0))
+        f = pdf.fair_payout(s, 2, [1.0], [5.0, 7.0])
+        self.assertEqual(f["p"], 0.9)                     # 8 and 10 days
+
+
+class TestMarketFair(unittest.TestCase):
+    NOW = datetime(2026, 12, 2, 3, tzinfo=timezone.utc)
+
+    def _per(self, rt, p=0.3):
+        return [(rt + timedelta(hours=12 * k), p) for k in range(1, 15)]
+
+    def test_fails_closed(self):
+        s = spec()
+        h = hist_of(range(2010, 2026))
+        obs = {"counted": 1, "uncertain": 0, "next": "2026-12-02", "through": "2026-12-01"}
+        rt = self.NOW - timedelta(hours=2)
+        table = [(132.0, 0.0, 1.0)]
+        row, why = pdf.market_fair(s, h, obs, rt, self._per(rt), self.NOW, table=table)
+        self.assertEqual(why, "")
+        self.assertEqual(row["counted"], 1)
+        self.assertGreaterEqual(len(row["forecast"]), 3)
+        self.assertEqual(row["clim_seasons"], min(pdf.CLIM_SEASONS, 16))
+        self.assertIn("no NBE run", pdf.market_fair(s, h, obs, None, [], self.NOW)[1])
+        old = self.NOW - timedelta(hours=pdf.NBE_MAX_AGE_HOURS + 1)
+        self.assertIn("old", pdf.market_fair(s, h, obs, old, self._per(old), self.NOW, table=table)[1])
+        self.assertIn("uncertain", pdf.market_fair(
+            s, h, dict(obs, uncertain=pdf.MAX_OPEN_UNCERTAIN + 1), rt, self._per(rt), self.NOW,
+            table=table)[1])
+        self.assertIn("seasons of history", pdf.market_fair(
+            s, hist_of(range(2020, 2026)), obs, rt, self._per(rt), self.NOW, table=table)[1])
+
+    def test_the_forecast_moves_the_fair_and_an_already_wet_day_counts(self):
+        s = spec(floor=20.0, cap=40.0)          # ~26 expected: inside the range
+        h = hist_of(range(2010, 2026))
+        obs = {"counted": 1, "uncertain": 0, "next": "2026-12-02", "through": "2026-12-01"}
+        rt = self.NOW - timedelta(hours=2)
+        table = [(132.0, 0.0, 1.0)]
+        dry = pdf.market_fair(s, h, obs, rt, self._per(rt, 0.01), self.NOW, table=table)[0]
+        wet = pdf.market_fair(s, h, obs, rt, self._per(rt, 0.99), self.NOW, table=table)[0]
+        self.assertGreater(wet["mean_n"], dry["mean_n"] + 2)
+        self.assertGreater(wet["p"], dry["p"])
+        hit = pdf.market_fair(s, h, dict(obs, today_hit=True), rt, self._per(rt, 0.01),
+                              self.NOW, table=table)[0]
+        self.assertEqual(hit["forecast"][0][1], 1.0)
+        # the climatology alone when the run reaches no weekday
+        none = pdf.market_fair(s, h, obs, rt, self._per(rt), self.NOW, table=[])[0]
+        self.assertEqual((none["forecast"], none["rest_from"]), ([], "2026-12-02"))
+
+
+def daily_record(en_rate=0.3, rate=0.2, first=1980, last=2025):
+    """{ISO: inches}: every season's weekdays wet (0.10 in) at `rate`, a strong
+    El Nino season's at `en_rate` -- the k-th weekday of a season wet when
+    k mod 10 < 10 x the rate."""
+    out = {}
+    for season in range(first, last + 1):
+        a, b = pdf.season_bounds(date(2026, 12, 1), date(2027, 6, 1), season)
+        r = en_rate if season in pdf.ENSO_SEASONS else rate
+        for k, d in enumerate(pdf.weekdays(a, b)):
+            out[d.isoformat()] = 0.10 if (k % 10) < round(10 * r) else 0.0
+    return out
+
+
+class TestElNinoTilt(unittest.TestCase):
+    def test_the_factor_its_half_strength_and_the_held_out_season(self):
+        s = spec()
+        dl = daily_record()
+        t = pdf.enso_factor(s, dl, date(2026, 12, 1))
+        self.assertAlmostEqual(t["raw"], 0.3 / (0.2 * 40 / 46 + 0.3 * 6 / 46), places=2)
+        self.assertAlmostEqual(t["factor"], 1 + pdf.ENSO_SHRINK * (t["raw"] - 1), places=3)   # each rounded
+        self.assertEqual((t["en"], t["seasons"]), (6, 46))
+        # the backtest's held-out season leaves the record
+        self.assertEqual(pdf.enso_factor(s, dl, date(2026, 12, 1), exclude=(2015,))["en"], 5)
+        # too few El Nino seasons on record: none
+        short = daily_record(first=2010)                  # 2015, 2023 only
+        self.assertIsNone(pdf.enso_factor(s, short, date(2026, 12, 1)))
+        # past the window: none
+        self.assertIsNone(pdf.enso_factor(s, dl, date(2027, 6, 2)))
+        # a season with too many missing days drops out
+        holey = dict(dl)
+        a, b = pdf.season_bounds(date(2026, 12, 1), date(2027, 6, 1), 1990)
+        for d in pdf.weekdays(a, b)[:pdf.ENSO_MAX_MISSING + 1]:
+            holey[d.isoformat()] = None
+        self.assertEqual(pdf.enso_factor(s, holey, date(2026, 12, 1))["seasons"], 45)
+
+    def test_the_fair_takes_the_tilt_in_a_named_season_only(self):
+        s = spec(floor=20.0, cap=40.0)
+        h = hist_of(range(2012, 2026))
+        obs = {"counted": 0, "uncertain": 0, "next": "2026-12-01", "through": None}
+        now = datetime(2026, 11, 30, tzinfo=timezone.utc)
+        base = pdf.market_fair(s, h, obs, None, [], now, require_nbe=False)[0]
+        wet = pdf.market_fair(s, h, obs, None, [], now, require_nbe=False,
+                              daily_long=daily_record())[0]
+        self.assertGreater(wet["enso_factor"], 1.0)
+        self.assertGreater(wet["mean_n"], base["mean_n"])
+        self.assertGreater(wet["p"], base["p"])
+        self.assertIsNone(base["enso_factor"])
+        with mock.patch.object(pdf, "ENSO_ON_SEASONS", ()):
+            off = pdf.market_fair(s, h, obs, None, [], now, require_nbe=False,
+                                  daily_long=daily_record())[0]
+        self.assertEqual((off["enso_factor"], off["p"]), (None, base["p"]))
+
+
+class TestPrior(unittest.TestCase):
+    def test_the_weight_rises_to_the_model_by_a_third_of_the_season(self):
+        self.assertEqual(pdf.prior_weight(0.0), pdf.PRIOR_W0)
+        self.assertAlmostEqual(pdf.prior_weight(pdf.PRIOR_FULL_AT / 2), (1 + pdf.PRIOR_W0) / 2)
+        self.assertEqual(pdf.prior_weight(pdf.PRIOR_FULL_AT), 1.0)
+        self.assertEqual(pdf.prior_weight(0.9), 1.0)
+
+    def test_the_fair_blends_the_model_with_the_middle(self):
+        s = spec(floor=20.0, cap=40.0)
+        h = hist_of(range(2012, 2026))                       # ~26 rainy weekdays: 30c
+        obs0 = {"counted": 0, "uncertain": 0, "next": "2026-12-01", "through": None}
+        row, why = pdf.market_fair(s, h, obs0, None, [], datetime(2026, 11, 30, tzinfo=timezone.utc),
+                                   require_nbe=False)
+        self.assertEqual(why, "")
+        self.assertEqual(row["prior_w"], pdf.PRIOR_W0)
+        self.assertAlmostEqual(row["p"], pdf.PRIOR_W0 * row["p_model"] + (1 - pdf.PRIOR_W0) * 0.5, places=4)
+        # a third of the way in: the model alone
+        obs = {"counted": 9, "uncertain": 0, "next": "2027-02-15", "through": "2027-02-12"}
+        row, why = pdf.market_fair(s, h, obs, None, [], datetime(2027, 2, 13, tzinfo=timezone.utc),
+                                   require_nbe=False)
+        self.assertEqual((row["prior_w"], row["p"]), (1.0, row["p_model"]))
+        self.assertGreater(row["elapsed"], pdf.PRIOR_FULL_AT)
+
+
+class TestWriteFile(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        for p in (mock.patch.object(pdf, "HIST_DIR", os.path.join(self.dir, "hist")),
+                  mock.patch.object(pdf, "IEM_GAP_SECS", 0.0),
+                  mock.patch.object(pdf, "FORECAST_RECAL", [(132.0, 0.0, 1.0)])):
+            p.start()
+            self.addCleanup(p.stop)
+        self.calls = []
+        self.drop = set()             # (date, hour) readings the station lost
+        self.daily_calls = []
+        self.daily_vals = {}
+
+    def daily(self, icao, d0, d1):
+        self.daily_calls.append((icao, d0, d1))
+        return {k: v for k, v in self.daily_vals.items() if d0.isoformat() <= k <= d1.isoformat()}
+
+    def fetch(self, iem, tz, d0, d1):
+        """Every Tuesday 0.05 in at 10:53, else dry, hourly at :53."""
+        self.calls.append((iem, d0, d1))
+        rows = []
+        d = datetime(d0.year, d0.month, d0.day)
+        stop = datetime(d1.year, d1.month, d1.day, 23)
+        while d <= stop:
+            for h in range(24):
+                t = d.replace(hour=h, minute=53)
+                if t > self.last:
+                    break
+                if (t.date(), h) in self.drop:
+                    continue
+                rows.append((t, "0.05" if (t.weekday() == 1 and h == 10) else "0.00"))
+            d += timedelta(days=1)
+        return rows_text(rows)
+
+    def nbe(self, icao):
+        rt = self.now - timedelta(hours=3)
+        return rt, [(rt + timedelta(hours=12 * k), 0.2) for k in range(1, 14)]
+
+    def test_end_to_end(self):
+        self.now = datetime(2026, 12, 3, 23, 30, tzinfo=timezone.utc)     # Thu 18:30 ET
+        self.last = datetime(2026, 12, 3, 17, 53)
+        path = os.path.join(self.dir, "precip_days_fair.json")
+        bad = market(ticker=T.replace("WPB", "XXX"), rules="Will it rain?")
+        ok, miss = pdf.write_fair_file(path, now=self.now, markets_in={"KXPRECIPDAYSWEEKDAYS": [market(), bad]},
+                                       fetch=self.fetch, nbe=self.nbe, daily=self.daily)
+        self.assertEqual((ok, miss), (1, 1))
+        with open(path, encoding="utf-8") as f:
+            js = json.load(f)
+        row = js["markets"][T]
+        # Tue Dec 1 wet, Wed Dec 2 / Thu Dec 3 dry: 1 counted through Dec 3, Fri next
+        self.assertEqual((row["counted"], row["through"], row["next"]), (1, "2026-12-03", "2026-12-04"))
+        self.assertEqual((row["tz"], row["h0"], row["window"]), ("America/New_York", 9, ["2026-12-01", "2027-06-01"]))
+        self.assertTrue(row["forecast"])
+        self.assertEqual(row["clim_seasons"], min(pdf.CLIM_SEASONS, 2026 - pdf.FIRST_SEASON))
+        # one Tuesday in five: ~26 of ~130 weekdays
+        self.assertAlmostEqual(row["mean_n"], 26.2, delta=1.5)
+        self.assertIn("not a", js["missing"][bad["ticker"]])
+        # the past seasons are cached: a second pass reads only this season
+        n = len(self.calls)
+        self.now += timedelta(minutes=20)
+        pdf.write_fair_file(path, now=self.now, fetch=self.fetch, nbe=self.nbe,
+                            markets_in={"KXPRECIPDAYSWEEKDAYS": [market()]})
+        self.assertEqual(len(self.calls), n + 1)
+        # ...and that read is incremental: from OBS_REREAD_DAYS before the next weekday
+        self.assertEqual(self.calls[-1][1], max(date(2026, 12, 1),
+                                                date(2026, 12, 4) - timedelta(days=pdf.OBS_REREAD_DAYS)))
+        with open(path, encoding="utf-8") as f:
+            row2 = json.load(f)["markets"][T]
+        self.assertEqual((row2["counted"], row2["next"]), (1, "2026-12-04"))
+
+    def test_an_uncertain_weekday_is_settled_by_its_daily_total(self):
+        self.now = datetime(2026, 12, 3, 23, 30, tzinfo=timezone.utc)
+        self.last = datetime(2026, 12, 3, 17, 53)
+        self.drop = {(date(2026, 12, 2), 13)}                   # Wed 13:53 lost on a dry day
+        self.daily_vals = {"2026-12-02": 0.0}
+        path = os.path.join(self.dir, "precip_days_fair.json")
+        kw = dict(markets_in={"KXPRECIPDAYSWEEKDAYS": [market()]}, fetch=self.fetch,
+                  nbe=self.nbe, daily=self.daily)
+        self.assertEqual(pdf.write_fair_file(path, now=self.now, **kw), (1, 0))
+        with open(path, encoding="utf-8") as f:
+            row = json.load(f)["markets"][T]
+        self.assertEqual((row["counted"], row["uncertain"], row["resolved"]), (1, 0, 1))
+        # one read of the station's daily history (DAILY RESOLVE in the past
+        # seasons), one for this season's uncertain weekday
+        self.assertEqual(self.daily_calls, [("KDJT", date(pdf.DAILY_FIRST_SEASON, 12, 1), date(2026, 6, 1)),
+                                            ("KDJT", date(2026, 12, 2), date(2026, 12, 2))])
+        # read once: the next pass reuses it
+        self.now += timedelta(minutes=20)
+        pdf.write_fair_file(path, now=self.now, **kw)
+        self.assertEqual(len(self.daily_calls), 2)
+
+    def test_genuinely_uncertain_weekdays_past_the_limit_fail_closed(self):
+        self.now = datetime(2026, 12, 4, 23, 30, tzinfo=timezone.utc)      # Fri 18:30 ET
+        self.last = datetime(2026, 12, 4, 17, 53)
+        # three dry-so-far weekdays each lose a reading on days the station
+        # did see rain (outside the window, or in the lost hour)
+        self.drop = {(date(2026, 12, d), 13) for d in (2, 3, 4)}
+        self.daily_vals = {f"2026-12-0{d}": 0.3 for d in (2, 3, 4)}
+        path = os.path.join(self.dir, "precip_days_fair.json")
+        kw = dict(markets_in={"KXPRECIPDAYSWEEKDAYS": [market()]}, fetch=self.fetch,
+                  nbe=self.nbe, daily=self.daily)
+        self.assertEqual(pdf.write_fair_file(path, now=self.now, **kw), (0, 1))
+        with open(path, encoding="utf-8") as f:
+            self.assertIn("uncertain", json.load(f)["missing"][T])
+        # one such day is within the limit: priced, counted at the climatology's rate
+        self.drop = {(date(2026, 12, 2), 13)}
+        self.now += timedelta(hours=25)                       # past the obs TTL and a full re-read
+        self.last = datetime(2026, 12, 5, 17, 53)
+        self.assertEqual(pdf.write_fair_file(path, now=self.now, **kw), (1, 0))
+
+    def test_a_stale_reading_fails_closed(self):
+        self.now = datetime(2026, 12, 3, 23, 30, tzinfo=timezone.utc)
+        self.last = datetime(2026, 12, 3, 12, 53)                            # 5.6h old
+        path = os.path.join(self.dir, "precip_days_fair.json")
+        ok, miss = pdf.write_fair_file(path, now=self.now, markets_in={"KXPRECIPDAYSWEEKDAYS": [market()]},
+                                       fetch=self.fetch, nbe=self.nbe, daily=self.daily)
+        self.assertEqual((ok, miss), (0, 1))
+        with open(path, encoding="utf-8") as f:
+            self.assertIn("old", json.load(f)["missing"][T])
+
+    def test_before_the_season_no_reading_is_needed(self):
+        self.now = datetime(2026, 11, 30, 22, 0, tzinfo=timezone.utc)
+        self.last = datetime(2026, 11, 30, 16, 53)
+        path = os.path.join(self.dir, "precip_days_fair.json")
+        ok, miss = pdf.write_fair_file(path, now=self.now, markets_in={"KXPRECIPDAYSWEEKDAYS": [market()]},
+                                       fetch=self.fetch, nbe=self.nbe, daily=self.daily)
+        self.assertEqual((ok, miss), (1, 0))
+        with open(path, encoding="utf-8") as f:
+            row = json.load(f)["markets"][T]
+        self.assertEqual((row["counted"], row["next"]), (0, "2026-12-01"))
+
+
+if __name__ == "__main__":
+    unittest.main()
