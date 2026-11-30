@@ -125,8 +125,7 @@ def _api(ticker, settled, result, yes_n, yes_cost, no_n="0", no_cost="0"):
 
 
 class _SweepClient:
-    """One page each of the two sweeps cumulative_family_realized makes, and
-    a fully settled answer to recent_settlement_rows' get_event probe."""
+    """One page each of the two sweeps cumulative_family_realized makes."""
 
     def __init__(self, settlements, unsettled=()):
         self.settlements, self.unsettled = list(settlements), list(unsettled)
@@ -198,16 +197,24 @@ class ArchiveTests(_DigestTest):
                           (date(2026, 9, 1), "monthly", "BTC-MAX", "KXBTCMAXMON-BTC-26AUG31", -40.20),
                           (date(2026, 10, 2), "weekly", "BTC", "KXBTCD-26OCT0217", 4.00)])
 
-    def test_recent_rows_sum_an_event_across_the_api_and_the_archive(self):
+    def test_a_weeks_settles_sum_an_event_across_the_api_and_the_archive(self):
         # HYPE-MIN July: its 7/31 early touch has aged out, the 8/1 settle hasn't
         self._write([_arow("KXHYPEMINMON-HYPE-26JUL31-5250", "2026-07-31T20:20:51.035Z", "yes",
                            114, "0.39", 0, "0.00", "114.00")])           # +69.54
         client = _SweepClient([_api("KXHYPEMINMON-HYPE-26JUL31-5000",
-                                    "2026-08-01T15:10:20.951Z", "no", "20", "4.00")])
+                                    "2026-08-01T15:10:20.951Z", "no", "20", "4.00"),
+                               _api(WEEKLY, "2026-10-02T21:00:05Z", "yes", "10", "6.00")])
         _fams, recs, _toks, _arch = self.dd.cumulative_family_realized(client, self.path)
-        rows = self.dd.recent_settlement_rows(client, recs)
-        self.assertEqual([(label, fam, day, round(pnl, 2)) for label, fam, day, pnl in rows],
-                         [("HYPE-MIN", "monthly", date(2026, 8, 1), 65.54)])
+        got = self.dd.settled_in(recs, datetime(2026, 7, 25, tzinfo=timezone.utc))
+        self.assertEqual({k: [(ev, n, round(p, 2)) for ev, _dt, p, n in v] for k, v in got.items()},
+                         {"HYPE|low": [("KXHYPEMINMON-HYPE-26JUL31", 2, 65.54)],
+                          "BTC|weekly": [("KXBTCD-26OCT0217", 1, 4.00)]})
+        self.assertEqual(self.dd._settle_note("HYPE|low", got["HYPE|low"]), "2 strikes settled +65.54")
+        self.assertEqual(self.dd._settle_note("BTC|weekly", got["BTC|weekly"]),
+                         "Fri Oct 2 close settled +4.00")
+        # only what settled at or after the window's start
+        self.assertEqual(list(self.dd.settled_in(recs, datetime(2026, 9, 1, tzinfo=timezone.utc))),
+                         ["BTC|weekly"])
 
     def test_a_missing_or_unreadable_archive_leaves_the_api_window_and_says_so(self):
         client = _SweepClient([_api(AUG_MAX, "2026-09-01T04:00:10Z", "no", "100.50", "40.20"),
@@ -293,6 +300,192 @@ class CapAlertTests(_DigestTest):
         self.assertIn("$-at-risk cap, long side", html)
         self.assertEqual(self.dd.caps_text(_cap_rep()), [])
         self.assertEqual(self.dd.caps_html(None), [])
+
+
+def _cells(**kw):
+    """{'BTC|low': v} from BTC_low=v."""
+    return {k.replace("_", "|"): v for k, v in kw.items()}
+
+
+_LOG_BODY = """{ts}Z digest body:
+Kalshi crypto MM - {day}
+
+CUMULATIVE P&L (all-time): {cum:+,.2f} (d/d +1.00)
+Open fleet P&L: +1.00
+
+== CUMULATIVE P&L by token (all-time) ==
+TOKEN       P&L$    DAILY   WEEKLY  MONTHLY   ANNUAL     HIGH      LOW
+BTC      {btc:+.2f}    +0.00   -10.00  +{bm:.2f}    +5.00  +{bh:.2f}  +{bl:.2f}
+TOTAL    {cum:+.2f}    +0.00   -10.00  +{bm:.2f}    +5.00  +{bh:.2f}  +{bl:.2f}
+(cells = ...)
+{ts}Z digest send: ok
+"""
+
+
+class DriversTests(_DigestTest):
+    """Jack 2026-11-30: "in crypto email, add time-series PnL chart. remove
+    'Recent settlements (last 20 events)'. at top add daily summary of what
+    drove PnL in the past day and past week"."""
+
+    def test_cells_are_the_by_token_tables_and_sum_to_its_total(self):
+        cum_tok = {("BTC", "high"): 100.0, ("BTC", "low"): -20.0, ("BTC", "hourly"): 0.001,
+                   ("ETH", "weekly"): 5.0, ("ETH", "hourly"): -3.0}
+        unreal_tok = {("BTC", "high"): 10.0, ("ETH", "annual"): 2.0}
+        cells = self.dd.token_cells(cum_tok, unreal_tok)
+        self.assertEqual(cells["BTC|high"], 110.0)
+        self.assertNotIn("BTC|hourly", cells)                 # ~0 scraps stay out
+        self.assertEqual(cells["ETH|hourly"], -3.0)
+        grand = sum(t for _a, t, _c in self.dd._token_matrix(cum_tok, unreal_tok))
+        self.assertAlmostEqual(sum(cells.values()), grand, places=2)
+        self.assertEqual(self.dd.cell_label("BTC|low"), "BTC-MIN monthly")
+        self.assertEqual(self.dd.cell_label("BTC|high"), "BTC-MAX monthly")
+        self.assertEqual(self.dd.cell_label("ETH|weekly"), "ETH weekly")
+
+    def test_the_day_and_week_measure_from_the_right_digests(self):
+        hist = {d: {"at": f"{d}T12:00:00+00:00", "cells": _cells(BTC_low=v)}
+                for d, v in (("2026-11-20", 1.0), ("2026-11-23", 10.0), ("2026-11-24", 20.0),
+                             ("2026-11-29", 50.0), ("2026-11-30", 99.0))}
+        today = date(2026, 11, 30)
+        self.assertEqual(self.dd.cells_base(hist, today, 1)[0], "2026-11-29")   # never today's own
+        self.assertEqual(self.dd.cells_base(hist, today, 7)[0], "2026-11-23")   # on or before 11/23
+        del hist["2026-11-23"]
+        self.assertEqual(self.dd.cells_base(hist, today, 7)[0], "2026-11-20")   # a skipped morning
+        self.assertEqual(self.dd.cells_base({}, today, 1), (None, None))
+
+    def test_all_is_the_headlines_change_and_the_rest_takes_the_remainder(self):
+        hist = {"2026-11-29": {"cells": _cells(BTC_low=100.0, XRP_low=50.0, ETH_annual=10.0,
+                                                SOL_daily=0.0)},
+                "2026-11-23": {"cells": _cells(BTC_low=60.0, XRP_low=40.0, ETH_annual=30.0)}}
+        pnl = {"2026-11-29": {"cumulative": 160.05}, "2026-11-23": {"cumulative": 130.0}}
+        now = _cells(BTC_low=130.0, XRP_low=45.0, ETH_annual=9.5, SOL_daily=0.4, DOGE_weekly=3.0)
+        drv = self.dd.drivers(now, hist, date(2026, 11, 30), pnl, 187.9)
+        self.assertAlmostEqual(drv["day"]["total"], 187.9 - 160.05)         # the headline's d/d
+        self.assertAlmostEqual(drv["week"]["total"], 187.9 - 130.0)
+        self.assertEqual(drv["day"]["moves"]["DOGE|weekly"], 3.0)          # a new cell: from $0
+        rows = self.dd.driver_rows(drv)
+        self.assertEqual(rows, ["BTC|low", "XRP|low", "DOGE|weekly", "ETH|annual"])  # SOL under $1
+        self.assertAlmostEqual(self.dd.rest_total(drv["day"], rows),
+                               drv["day"]["total"] - (30.0 - 5.0 + 3.0 - 0.5))
+        self.assertEqual(self.dd.driver_sentence(drv["day"]),
+                         "BTC-MIN monthly +$30.00 and DOGE weekly +$3.00 led; "
+                         "XRP-MIN monthly -$5.00 the biggest drag.")
+        flat = {"base": "2026-11-29", "total": 0.2, "moves": {"BTC|low": 0.2}}
+        self.assertEqual(self.dd.driver_sentence(flat), "nothing moved more than $1.")
+        # no digest a week back: the week column says so, nothing breaks
+        drv = self.dd.drivers(now, {"2026-11-29": hist["2026-11-29"]}, date(2026, 11, 30))
+        self.assertIsNone(drv["week"]["base"])
+        html = "".join(self.dd.drivers_html(drv, date(2026, 11, 30), {}, {}, {}))
+        self.assertIn("What drove P&amp;L", html)
+        self.assertIn("<b>Past week:</b> no earlier digest kept", html)
+        text = "\n".join(self.dd.drivers_text(drv, date(2026, 11, 30), {}, {}, {}))
+        self.assertIn("Past week: no earlier digest kept", text)
+
+    def test_the_backfill_takes_each_sent_mornings_logged_table(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        log_path, path = os.path.join(tmp.name, "digest-task.log"), os.path.join(tmp.name, "cells.json")
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write("2026-11-28 11:00:00Z exchange status: {}\n")
+            for ts, day, cum, bh, bl in (
+                    ("2026-11-28 12:00:10", "2026-11-28", 95.0, 60.0, 40.0),
+                    ("2026-11-29 11:59:00", "2026-11-29", 111.0, 70.0, 46.0),    # a --test, unsent
+                    ("2026-11-29 12:00:10", "2026-11-29", 115.0, 70.0, 50.0)):
+                f.write(_LOG_BODY.format(ts=ts, day=day, cum=cum, btc=cum, bm=bh + bl, bh=bh, bl=bl))
+        pnl = {"2026-11-28": {"cumulative": 95.0}, "2026-11-29": {"cumulative": 115.0},
+               "2026-11-30": {"cumulative": 120.0}}                           # no body logged
+        added = self.dd.backfill_cells_history(log_path, path, pnl)
+        self.assertEqual(added, ["2026-11-28", "2026-11-29"])
+        got = self.dd.load_cells_history(path)
+        self.assertEqual(got["2026-11-29"]["cells"],
+                         {"BTC|daily": 0.0, "BTC|weekly": -10.0, "BTC|annual": 5.0,
+                          "BTC|high": 70.0, "BTC|low": 50.0})
+        self.assertEqual(got["2026-11-29"]["at"], "2026-11-29T12:00:10+00:00")
+        # a day already kept is never overwritten
+        self.dd.record_cells_history(date(2026, 11, 29), {"BTC|low": 1.0},
+                                     datetime(2026, 11, 29, 12, tzinfo=timezone.utc), path)
+        self.assertEqual(self.dd.backfill_cells_history(log_path, path, pnl), [])
+        self.assertEqual(self.dd.load_cells_history(path)["2026-11-29"]["cells"], {"BTC|low": 1.0})
+
+    def test_the_chart_runs_from_the_archive_morning_with_todays_number(self):
+        hist = {"2026-10-07": {"cumulative": -1229.33}, "2026-10-08": {"cumulative": -1202.17},
+                "2026-10-09": {"cumulative": -1129.27}, "2026-10-10": {"fleet": 1.0},
+                "2026-10-11": {"cumulative": 5.0}}
+        s = self.dd.chart_series(hist, date(2026, 10, 11), 7.5)
+        self.assertEqual(s, [(date(2026, 10, 8), -1202.17), (date(2026, 10, 9), -1129.27),
+                             (date(2026, 10, 11), 7.5)])
+        png = self.dd.pnl_chart_png(s)
+        self.assertTrue(png.startswith(b"\x89PNG"))
+        self.assertIsNone(self.dd.pnl_chart_png(s[:1]))
+        self.assertIn(f'src="cid:{self.dd.CHART_CID}"', "".join(self.dd.chart_html(s, png)))
+        self.assertEqual(self.dd.chart_html(s, None), [])
+
+    def test_spot_moves_read_the_fleets_hourly_cache(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        now = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+        end = int(now.timestamp()) - 1800
+        with open(os.path.join(tmp.name, "cache_ohlc60_XBTUSD.json"), "w") as f:
+            import json
+            json.dump([[end - 7 * 86400, 100.0, 0, 0], [end - 86400, 90.0, 0, 0],
+                       [end, 99.0, 0, 0]], f)
+        from unittest import mock
+        with mock.patch.object(self.dd, "_cache_path",
+                               lambda kind, pair: os.path.join(tmp.name, f"cache_{kind}_{pair}.json")):
+            got = self.dd.spot_moves(now)
+            stale = self.dd.spot_moves(datetime(2026, 12, 1, tzinfo=timezone.utc))
+        price, day, week = got["BTC"]
+        self.assertEqual(price, 99.0)
+        self.assertAlmostEqual(day, 10.0)
+        self.assertAlmostEqual(week, -1.0)
+        self.assertEqual(set(got), {"BTC"})          # no cache: left out
+        self.assertEqual(stale, {})                  # newest candle over 3h old
+
+    def test_the_chart_goes_inline_by_content_id(self):
+        from unittest import mock
+        import crypto_touch_mm as ctm
+        sent = []
+
+        class _SMTP:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def login(self, *a):
+                pass
+
+            def sendmail(self, frm, to, raw):
+                sent.append((to, raw))
+
+        class _Alerter:
+            calls = []
+
+            @staticmethod
+            def _is_sms_gateway(r):
+                return r.endswith("@tmomail.net")
+
+            def send_message(self, body, subject="", html=None):
+                self.calls.append((body, subject, html))
+                return True
+
+        with mock.patch.object(ctm, "ALERT_RECIPIENTS", ["me@example.com", "555@tmomail.net"]), \
+                mock.patch("smtplib.SMTP_SSL", _SMTP):
+            ok = self.dd.send_digest(_Alerter(), "body", "subj", "<p>x</p>", b"\x89PNGfake")
+        self.assertTrue(ok)
+        email = next(raw for to, raw in sent if to == ["me@example.com"])
+        self.assertIn("multipart/related", email)
+        self.assertIn(f"Content-ID: <{self.dd.CHART_CID}>", email)
+        self.assertIn("Subject: subj", email)
+        sms = next(raw for to, raw in sent if to == ["555@tmomail.net"])
+        self.assertNotIn("multipart", sms)               # a phone gets the text alone
+        # no chart: send_message itself, as before
+        a = _Alerter()
+        self.assertTrue(self.dd.send_digest(a, "body", "subj", "<p>x</p>", None))
+        self.assertEqual(a.calls[-1], ("body", "subj", "<p>x</p>"))
 
 
 if __name__ == "__main__":

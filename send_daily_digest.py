@@ -2,10 +2,15 @@
 r"""
 send_daily_digest.py — one clear morning email for the crypto MM fleet.
 
-Layout: fleet P&L (realized / unrealized / fees), then one row per market
-(bot-event) with realized$, unrealized$, net position, and $ exposure —
-markets with nothing going on are omitted. Bot health is one line, listing
-only problems (stale heartbeats, error counts).
+Layout: the cumulative P&L and its d/d; what drove it over the past day and
+the past week, by token x tenor (Jack 2026-11-30, drivers_html); the
+cumulative P&L each morning as a chart (an inline PNG); the caps and
+warnings; then per fleet one row per market (bot-event) with realized$,
+unrealized$, net position, and $ exposure -- markets with nothing going on
+are omitted. Bot health is one line, listing only problems (stale
+heartbeats, error counts). The last-20 settlements table was removed the
+same day (Jack: "remove 'Recent settlements (last 20 events)'"); a week's
+settles show beside the drivers they belong to.
 
 Realized P&L, exposure, and positions come from Kalshi's positions endpoint
 (event rollups include early-settled strikes). Unrealized marks each open
@@ -52,8 +57,8 @@ for _v in ("ALERT_EMAIL_FROM", "ALERT_EMAIL_PASSWORD"):
             os.environ[_v] = _val
 
 # Import AFTER the env fixup so the module-level cred constants pick them up.
-from crypto_touch_mm import (CT, MARKETS, STATUS_DIR, Alerter, build_client,  # noqa: E402
-                             event_ticker_for, log)
+from crypto_touch_mm import (CT, MARKETS, STATUS_DIR, Alerter, _cache_path,  # noqa: E402
+                             build_client, event_ticker_for, log)
 import crypto_caps  # noqa: E402
 
 STALE_AFTER_MINUTES = 30
@@ -536,53 +541,10 @@ def archive_settlements(path: str) -> dict:
     return out
 
 
-def _event_fully_settled(client, event_ticker: str) -> bool:
-    """True iff every market in the event has a result — the whole event is
-    done, not just early-touched strikes (verified 2026-08-21: a settled
-    monthly shows all markets finalized+result, a live one a mix of active
-    and finalized). A failed probe counts as NOT settled: the row appears a
-    day late rather than a live event slipping in."""
-    try:
-        e = client.get_event(event_ticker)
-        mkts = e.get("markets") or (e.get("event") or {}).get("markets") or []
-        return bool(mkts) and all(m.get("result") for m in mkts)
-    except Exception as ex:
-        log(f"! settled-probe for {event_ticker} failed: {ex}")
-        return False
-
-
-def recent_settlement_rows(client, recs: list, n: int = 20) -> list:
-    """Newest-first [(label, family, settle_date_ct, pnl$)], one row per
-    fully settled EVENT (Jack 2026-08-21: early-settled strikes inside a
-    still-live monthly/annual one-touch event must NOT make rows). KX*D
-    events settle all strikes at one close, so any record there means the
-    event is done; monthly/annual events are probed via _event_fully_settled.
-    A row carries the WHOLE event's P&L (early touches included) dated by
-    its final settle — summed over the API's records plus the archive's for
-    tickers that have aged out of the API's ~66 days
-    (cumulative_family_realized), so a far-back early touch (annual events
-    especially) stays in the sum unless the archive can't be read. recs
-    items are (dt, family, label, event, pnl)."""
-    groups = {}
-    for dt, fam, label, event, pnl in recs:
-        g = groups.setdefault(event, [label, fam, dt, 0.0])
-        g[3] += pnl
-        if dt > g[2]:
-            g[2] = dt
-    rows = []
-    for event, (label, fam, dt, pnl) in sorted(
-            groups.items(), key=lambda kv: kv[1][2], reverse=True):
-        if fam in ("monthly", "annual") and not _event_fully_settled(client, event):
-            continue
-        rows.append((label, fam, dt.astimezone(CT).date(), pnl))
-        if len(rows) >= n:
-            break
-    return rows
-
-
 def cumulative_family_realized(client, archive_path: str = None) -> tuple:
-    """(family -> all-time realized $, settlement record tuples for
-    recent_settlement_rows, (asset, family6) -> all-time realized $,
+    """(family -> all-time realized $, settlement record tuples
+    (dt, family, label, event, pnl) for settled_in, (asset, family6) ->
+    all-time realized $,
     archive info) for the crypto fleets — family6 keeps high/low separate
     for the by-token table; archive info is {"n", "pnl", "error"}: how many
     aged-out tickers the archive filled in and their P&L, or why it could
@@ -866,35 +828,530 @@ def cumulative_html(cum, unreal_by, cum_tok, unreal_tok, arch=None) -> list:
     return h
 
 
-RECENT_FOOTNOTE = ("one row = one fully settled event, whole-event P&L; "
-                   "still-live monthlies/annuals appear once they finish")
+# ---- what drove P&L: the past day and the past week (Jack 2026-11-30) -----
+# The by-token table's cells (all-time realized + current unrealized, one per
+# token x family) are kept per SENT digest in digest_cells_history.json, next
+# to digest_pnl_history.json. A cell's change since an earlier digest is what
+# that token's family made or lost in between, marked to market; the cells
+# sum to the cumulative headline, so the changes sum to its d/d. The history
+# was backfilled 2026-11-30 from the bodies in digest-task.log
+# (backfill_cells_history), so the week view works from the first email.
+CELLS_HISTORY_PATH = os.path.join(STATUS_DIR, "digest_cells_history.json")
+DIGEST_LOG_PATH = os.path.join(STATUS_DIR, "digest-task.log")
+CELL_FAMS = TOKEN_FAMS + ("hourly",)
+CELL_WORDS = {"daily": "daily", "weekly": "weekly", "annual": "annual", "hourly": "hourly"}
+DRIVERS_TOP = 6           # each window's biggest movers; the rest fold into one row
+DRIVER_MIN = 1.0          # a move under $1 is never named as a driver
+WEEK_DAYS = 7
 
 
-def recent_settlements_text(recent) -> list:
-    lines = ["== RECENT SETTLEMENTS (last 20 events) ==",
-             f"{'MARKET':9s} {'TENOR':8s} {'SETTLED':10s} {'P&L$':>9s}"]
-    for label, fam, day, pnl in recent:
-        lines.append(f"{label:9s} {fam:8s} {day} {pnl:>+9.2f}")
-    lines.append(f"({RECENT_FOOTNOTE})")
+def cell_key(asset: str, fam: str) -> str:
+    return f"{asset}|{fam}"
+
+
+def cell_label(key: str) -> str:
+    """'BTC|low' -> 'BTC-MIN monthly' (the monthly section's own row name),
+    'BTC|weekly' -> 'BTC weekly'."""
+    asset, fam = key.split("|", 1)
+    if fam in ("high", "low"):
+        return f"{asset}-{'MAX' if fam == 'high' else 'MIN'} monthly"
+    return f"{asset} {CELL_WORDS.get(fam, fam)}"
+
+
+def token_cells(cum_tok, unreal_tok) -> dict:
+    """{'BTC|high': realized + unrealized $} over every token and family the
+    by-token table shows, plus each token's hourly scraps when not ~0: the
+    same numbers as that table, so they sum to its TOTAL (the headline)."""
+    out = {}
+    for asset in sorted({a for a, _f in set(cum_tok) | set(unreal_tok)}):
+        for fam in CELL_FAMS:
+            v = cum_tok.get((asset, fam), 0.0) + unreal_tok.get((asset, fam), 0.0)
+            if fam != "hourly" or abs(v) > 0.005:
+                out[cell_key(asset, fam)] = v
+    return out
+
+
+def load_cells_history(path: str = None) -> dict:
+    try:
+        with open(path or CELLS_HISTORY_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def record_cells_history(today_ct, cells: dict, at: datetime, path: str = None) -> None:
+    path = path or CELLS_HISTORY_PATH
+    hist = load_cells_history(path)
+    hist[str(today_ct)] = {"at": at.astimezone(timezone.utc).isoformat(timespec="seconds"),
+                           "cells": {k: round(v, 2) for k, v in cells.items()}}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(hist, f, indent=0, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def cells_base(hist: dict, today_ct, days: int):
+    """(day, entry) of the digest a window measures from: the newest one
+    before today for the past day, the newest on or before today - 7 days
+    for the past week; (None, None) when the history has none."""
+    edge = str(today_ct) if days <= 1 else str(today_ct - timedelta(days=days - 1))
+    prior = [d for d in hist if d < edge and (hist[d] or {}).get("cells")]
+    if not prior:
+        return None, None
+    d = max(prior)
+    return d, hist[d]
+
+
+def cell_changes(now: dict, base: dict) -> dict:
+    """{key: now - base} over every cell in either (a cell missing on one
+    side counts as $0 there: a family that started or stopped)."""
+    return {k: now.get(k, 0.0) - base.get(k, 0.0) for k in set(now) | set(base)}
+
+
+def _parse_token_table(lines) -> dict:
+    """Cells from one logged body's 'CUMULATIVE P&L by token' table rows
+    ('BTC +621.65 -525.53 -5.14 +1144.50 +7.82 +689.80 +454.70'):
+    daily / weekly / annual / high / low, and hourly = the row's P&L$ less
+    those five (the scraps with no column)."""
+    cols = ("daily", "weekly", "monthly", "annual", "high", "low")
+    out = {}
+    for ln in lines:
+        parts = ln.split()
+        if len(parts) != 8 or parts[0] == "TOTAL":
+            continue
+        try:
+            vals = [float(x.replace(",", "")) for x in parts[1:]]
+        except ValueError:
+            continue
+        total, cells = vals[0], dict(zip(cols, vals[1:]))
+        asset = parts[0]
+        for fam in TOKEN_FAMS:
+            out[cell_key(asset, fam)] = cells[fam]
+        hourly = total - sum(cells[f] for f in TOKEN_FAMS)
+        if abs(hourly) > 0.005:
+            out[cell_key(asset, "hourly")] = round(hourly, 2)
+    return out
+
+
+def backfill_cells_history(log_path: str = None, path: str = None,
+                           pnl_hist: dict = None) -> list:
+    """Fill digest_cells_history.json from the bodies digest-task.log keeps
+    (every built digest logs its full text): for each day in
+    digest_pnl_history.json (the SENT digests), the last logged body of that
+    day whose CUMULATIVE line equals the recorded headline and whose token
+    cells sum to it, to the cent. Days already in the history are left as
+    they are. Returns the days added."""
+    pnl_hist = load_pnl_history() if pnl_hist is None else pnl_hist
+    hist = load_cells_history(path)
+    found = {}
+    with open(log_path or DIGEST_LOG_PATH, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    for block in re.split(r"\n(?=\S+ \S+Z digest body:\n)", text):
+        m = re.match(r"(\S+ \S+)Z digest body:\nKalshi crypto MM \S+ (\d{4}-\d{2}-\d{2})", block)
+        cm = re.search(r"^CUMULATIVE P&L \(all-time\): ([+-][\d,]+\.\d\d)", block, re.M)
+        tm = re.search(r"^== CUMULATIVE P&L by token \(all-time\) ==\n.*\n((?:.+\n)+?)TOTAL",
+                       block, re.M)
+        if not (m and cm and tm):
+            continue
+        day, cum = m.group(2), float(cm.group(1).replace(",", ""))
+        rec = pnl_hist.get(day) or {}
+        cells = _parse_token_table(tm.group(1).splitlines())
+        if (rec.get("cumulative") is None or abs(rec["cumulative"] - cum) > 0.005
+                or abs(sum(cells.values()) - cum) > 0.05):
+            continue
+        at = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        found[day] = (at, cells)
+    added = []
+    for day, (at, cells) in sorted(found.items()):
+        if day not in hist:
+            hist[day] = {"at": at.isoformat(timespec="seconds"), "cells": cells,
+                         "source": "digest-task.log"}
+            added.append(day)
+    if added:
+        tmp = (path or CELLS_HISTORY_PATH) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(hist, f, indent=0, sort_keys=True)
+        os.replace(tmp, path or CELLS_HISTORY_PATH)
+    return added
+
+
+def spot_moves(now_utc: datetime) -> dict:
+    """{asset: (price, % over 24h, % over 7 days)} from the fleet's shared
+    Kraken hourly-candle cache (the bots refresh it every few minutes; no
+    network read here). An asset whose cache is missing, or whose newest
+    candle is over 3h old, is left out."""
+    out = {}
+    seen = set()
+    for cfg in MARKETS.values():
+        if cfg.asset in seen:
+            continue
+        seen.add(cfg.asset)
+        try:
+            with open(_cache_path("ohlc60", cfg.kraken_pair), encoding="utf-8") as f:
+                rows = sorted((int(r[0]), float(r[1])) for r in json.load(f))
+        except (OSError, ValueError, TypeError, IndexError):
+            continue
+        now_ts = now_utc.timestamp()
+        if not rows or now_ts - rows[-1][0] > 3 * 3600:
+            continue
+        last = rows[-1][1]
+
+        def at(ts):
+            older = [c for t, c in rows if t <= ts]
+            return older[-1] if older else None
+        day, week = at(rows[-1][0] - 86400), at(rows[-1][0] - 7 * 86400)
+        out[cfg.asset] = (last, (last / day - 1) * 100 if day else None,
+                          (last / week - 1) * 100 if week else None)
+    return out
+
+
+def settled_in(recs, since: datetime) -> dict:
+    """{cell key: [(event, last settle dt, P&L $, strikes)]} for the settle
+    records (cumulative_family_realized's) at or after `since`: one entry per
+    event, its strikes summed -- a weekly or daily close settles every strike
+    at once, a monthly or annual strike settles when it is touched."""
+    out = {}
+    for dt, _fam, _label, event, pnl in recs or ():
+        if dt < since:
+            continue
+        hit = _crypto_token_family(event)
+        if hit is None:
+            continue
+        evs = out.setdefault(cell_key(*hit), {})
+        e = evs.setdefault(event, [dt, 0.0, 0])
+        e[0], e[1], e[2] = max(e[0], dt), e[1] + pnl, e[2] + 1
+    return {k: sorted(((ev, v[0], v[1], v[2]) for ev, v in evs.items()), key=lambda x: x[1])
+            for k, evs in out.items()}
+
+
+def _settle_note(key: str, items) -> str:
+    """'settled: Fri Nov 27 close -25.22' / '2 strikes touched +40.00'."""
+    fam = key.split("|", 1)[1]
+    if fam in ("daily", "weekly", "hourly"):
+        return "; ".join(f"{dt.astimezone(CT):%a %b} {dt.astimezone(CT).day} close settled "
+                         f"{pnl:+,.2f}" for _ev, dt, pnl, _n in items)
+    n = sum(x[3] for x in items)
+    return f"{n} strike{'s' if n != 1 else ''} settled {sum(x[2] for x in items):+,.2f}"
+
+
+def drivers(cells: dict, hist: dict, today_ct, pnl_hist: dict = None, cum_now=None) -> dict:
+    """The two windows: {"day"|"week": {"base": day or None, "at": iso,
+    "total": $, "moves": {key: $}}} against cells_base's digests. The total
+    is the headline's own change when both ends are known (so "All" equals
+    the d/d to the cent; the cells are stored rounded), else the cells' sum."""
+    out = {}
+    for name, days in (("day", 1), ("week", WEEK_DAYS)):
+        base_day, entry = cells_base(hist, today_ct, days)
+        if base_day is None:
+            out[name] = {"base": None, "at": None, "total": None, "moves": {}}
+            continue
+        moves = cell_changes(cells, entry["cells"])
+        base_cum = ((pnl_hist or {}).get(base_day) or {}).get("cumulative")
+        total = (cum_now - base_cum if cum_now is not None and base_cum is not None
+                 else sum(moves.values()))
+        out[name] = {"base": base_day, "at": entry.get("at"), "total": total, "moves": moves}
+    return out
+
+
+def driver_rows(drv: dict) -> list:
+    """The cells that drove either window: each window's DRIVERS_TOP biggest
+    moves of DRIVER_MIN or more, ordered by the past day's size, then the
+    week's."""
+    keep = set()
+    for name in ("day", "week"):
+        mv = drv[name]["moves"]
+        keep |= {k for k in sorted(mv, key=lambda k: -abs(mv[k]))[:DRIVERS_TOP]
+                 if abs(mv[k]) >= DRIVER_MIN}
+    d, w = drv["day"]["moves"], drv["week"]["moves"]
+    return sorted(keep, key=lambda k: (-abs(d.get(k, 0.0)), -abs(w.get(k, 0.0)), k))
+
+
+def rest_total(win: dict, shown) -> float:
+    """The window's total less the rows shown: every other cell, plus the
+    cents the stored cells' rounding leaves against the headline."""
+    if win["base"] is None:
+        return None
+    return win["total"] - sum(win["moves"].get(k, 0.0) for k in shown)
+
+
+def _money(v: float) -> str:
+    return f"{'+' if v >= 0 else '-'}${abs(v):,.2f}"
+
+
+def driver_sentence(win: dict, name=cell_label, money=_money) -> str:
+    """'BTC-MIN monthly +$40.10 and XRP-MIN monthly +$20.00 led; ETH-MAX
+    monthly -$15.00 the biggest drag.' The two biggest gains and losses of
+    DRIVER_MIN or more; the HTML passes its own escaping and coloring."""
+    mv = win["moves"]
+    ups = sorted((k for k in mv if mv[k] >= DRIVER_MIN), key=lambda k: -mv[k])[:2]
+    downs = sorted((k for k in mv if mv[k] <= -DRIVER_MIN), key=lambda k: mv[k])[:2]
+    bits = []
+    if ups:
+        bits.append(" and ".join(f"{name(k)} {money(mv[k])}" for k in ups)
+                    + (" led" if win["total"] >= 0 else " gained"))
+    if downs:
+        bits.append(" and ".join(f"{name(k)} {money(mv[k])}" for k in downs)
+                    + (" the biggest drag" if len(downs) == 1 else " the biggest drags"))
+    return "; ".join(bits) + "." if bits else f"nothing moved more than ${DRIVER_MIN:,.0f}."
+
+
+def _window_label(win: dict, today_ct, days: int) -> str:
+    if win["base"] is None:
+        return "no earlier digest kept"
+    b = datetime.strptime(win["base"], "%Y-%m-%d").date()
+    gap = (today_ct - b).days
+    tag = f"{b:%a %b} {b.day}"
+    return f"since the {tag} digest" + ("" if gap == days else f" ({gap} days)")
+
+
+def drivers_text(drv: dict, today_ct, spot: dict, pos: dict, settles: dict) -> list:
+    lines = ["== WHAT DROVE P&L =="]
+    for name, days, word in (("day", 1, "Past day"), ("week", WEEK_DAYS, "Past week")):
+        win = drv[name]
+        if win["base"] is None:
+            lines.append(f"{word}: no earlier digest kept to compare with.")
+            continue
+        lines.append(f"{word} ({_window_label(win, today_ct, days)}): {win['total']:+,.2f} -- "
+                     f"{driver_sentence(win)}")
+    rows = driver_rows(drv)
+    if rows:
+        lines.append(f"{'DRIVER':16s} {'DAY$':>9s} {'WEEK$':>9s}  NOW / SPOT / SETTLED")
+        for k in rows:
+            d, w = drv["day"]["moves"].get(k), drv["week"]["moves"].get(k)
+            asset = k.split("|", 1)[0]
+            notes = []
+            p = pos.get(k)
+            if p:
+                notes.append(f"net {p[0]:+,.0f}, unreal {p[1]:+,.2f}")
+            s = spot.get(asset)
+            if s and s[1] is not None:
+                notes.append(f"{asset} {s[1]:+.1f}% 24h" + (f" / {s[2]:+.1f}% 7d" if s[2] is not None else ""))
+            if settles.get(k):
+                notes.append(_settle_note(k, settles[k]))
+            lines.append(f"{cell_label(k):16s} {(d or 0.0):>+9.2f} {(w or 0.0):>+9.2f}  "
+                         + "; ".join(notes))
+
+        def cell(v):
+            return f"{v:>+9.2f}" if v is not None else f"{'-':>9s}"
+        lines.append(f"{'everything else':16s} {cell(rest_total(drv['day'], rows))} "
+                     f"{cell(rest_total(drv['week'], rows))}")
+        lines.append(f"{'ALL':16s} {cell(drv['day']['total'])} {cell(drv['week']['total'])}")
     return lines
 
 
-def recent_settlements_html(recent) -> list:
-    h = ['<div style="font-size:15px;font-weight:600;margin:14px 0 2px">'
-         'Recent settlements (last 20 events)</div>',
-         '<table style="border-collapse:collapse">',
-         f'<tr style="background:#f0f0f0;font-weight:600">'
-         f'<td style="{TDL}">MARKET</td><td style="{TDL}">TENOR</td>'
-         f'<td style="{TDL}">SETTLED</td><td style="{TD}">P&amp;L$</td></tr>']
-    for i, (label, fam, day, pnl) in enumerate(recent):
-        bg = "#fafafa" if i % 2 else "#fff"
-        h.append(f'<tr style="background:{bg}"><td style="{TDL}">{label}</td>'
-                 f'<td style="{TDL}">{fam}</td><td style="{TDL}">{day}</td>'
-                 f'<td style="{TD};font-weight:600">{_pnl_span(pnl)}</td></tr>')
-    h.append('</table>')
-    h.append(f'<div style="color:#888;font-size:12px;margin-top:6px">'
-             f'{RECENT_FOOTNOTE.replace("&", "&amp;")}</div>')
+# Inline-styled like the IMM's morning emails (send_mlb_nights_report /
+# send_cheap_report): ink, muted, hairline rules, green / red money.
+D_INK, D_MUTED, D_LINE, D_GOOD, D_BAD = "#1f2328", "#59636e", "#d1d9e0", "#1a7f37", "#cf222e"
+D_TD = f"padding:5px 8px;border-top:1px solid {D_LINE};font-size:13px;vertical-align:top"
+D_TDR = D_TD + ";text-align:right;white-space:nowrap"
+D_TH = (f"padding:5px 8px;border-bottom:2px solid {D_LINE};font-size:12px;color:{D_MUTED};"
+        f"font-weight:600;text-align:left")
+D_SMALL = f"color:{D_MUTED};font-size:11px"
+
+
+def _dcol(v, bold=False) -> str:
+    if v is None:
+        return "-"
+    v = round(float(v), 2) + 0.0
+    s = (f'<span style="color:{D_INK if v == 0 else D_GOOD if v > 0 else D_BAD}">'
+         f'{_money(v)}</span>')
+    return f"<b>{s}</b>" if bold else s
+
+
+def _sentence_html(win: dict) -> str:
+    return driver_sentence(win, lambda k: html_escape(cell_label(k)), _dcol)
+
+
+def drivers_html(drv: dict, today_ct, spot: dict, pos: dict, settles: dict) -> list:
+    h = ['<div style="font-size:15px;font-weight:600;margin:14px 0 4px">What drove P&amp;L</div>']
+    for name, days, word in (("day", 1, "Past day"), ("week", WEEK_DAYS, "Past week")):
+        win = drv[name]
+        if win["base"] is None:
+            h.append(f'<p style="margin:0 0 6px 0;font-size:13px"><b>{word}:</b> no earlier '
+                     f'digest kept to compare with.</p>')
+            continue
+        h.append(f'<p style="margin:0 0 6px 0;font-size:13px"><b>{word}</b> '
+                 f'<span style="{D_SMALL}">({html_escape(_window_label(win, today_ct, days))})'
+                 f'</span>: {_dcol(win["total"], True)}. {_sentence_html(win)}</p>')
+    rows = driver_rows(drv)
+    if rows:
+        d_all, w_all = drv["day"]["moves"], drv["week"]["moves"]
+        th = "".join(f'<th style="{D_TH}{";text-align:right" if i in (1, 2) else ""}">{x}</th>'
+                     for i, x in enumerate(("driver", "past day", "past week",
+                                            "position now", "settled in the week")))
+        body = []
+        for k in rows:
+            asset = k.split("|", 1)[0]
+            s = spot.get(asset)
+            sp = ""
+            if s and s[1] is not None:
+                sp = (f"{asset} {s[0]:,.{2 if s[0] >= 1 else 4}f}: {s[1]:+.1f}% 24h"
+                      + (f", {s[2]:+.1f}% 7d" if s[2] is not None else ""))
+            p = pos.get(k)
+            now = (("0" if abs(p[0]) < 0.5 else f"{p[0]:+,.0f}") + " contracts"
+                   + f'<br><span style="{D_SMALL}">unrealized '
+                   f'{p[1]:+,.2f}</span>') if p and (abs(p[0]) > 0.5 or abs(p[1]) > 0.005) else "flat"
+            body.append(
+                f'<tr><td style="{D_TD}">{html_escape(cell_label(k))}'
+                + (f'<br><span style="{D_SMALL}">{html_escape(sp)}</span>' if sp else "")
+                + f'</td><td style="{D_TDR}">{_dcol(d_all.get(k) if drv["day"]["base"] else None)}</td>'
+                f'<td style="{D_TDR}">{_dcol(w_all.get(k) if drv["week"]["base"] else None)}</td>'
+                f'<td style="{D_TD}">{now}</td>'
+                f'<td style="{D_TD}">{html_escape(_settle_note(k, settles[k])) if settles.get(k) else "-"}'
+                f'</td></tr>')
+        rest_d = rest_total(drv["day"], rows)
+        rest_w = rest_total(drv["week"], rows)
+        n_rest = len((set(d_all) | set(w_all)) - set(rows))
+        if n_rest:
+            body.append(f'<tr><td style="{D_TD}">Everything else'
+                        f'<br><span style="{D_SMALL}">{n_rest} token x tenor cells</span></td>'
+                        f'<td style="{D_TDR}">{_dcol(rest_d)}</td><td style="{D_TDR}">{_dcol(rest_w)}</td>'
+                        f'<td style="{D_TD}"></td><td style="{D_TD}"></td></tr>')
+        body.append(f'<tr><td style="{D_TD}"><b>All</b><br><span style="{D_SMALL}">the cumulative '
+                    f'P&amp;L\'s change</span></td>'
+                    f'<td style="{D_TDR}">{_dcol(drv["day"]["total"], True)}</td>'
+                    f'<td style="{D_TDR}">{_dcol(drv["week"]["total"], True)}</td>'
+                    f'<td style="{D_TD}"></td><td style="{D_TD}"></td></tr>')
+        h.append(f'<table style="border-collapse:collapse;margin:4px 0 6px 0"><tr>{th}</tr>'
+                 + "".join(body) + '</table>')
+    h.append(f'<div style="{D_SMALL};font-size:12px;margin:0 0 10px 0">A row is one token\'s '
+             f'family in the by-token table below (all-time realized + current unrealized), and its '
+             f'change since that digest, marked to market. "Settled" is the whole event\'s P&amp;L at '
+             f'settle; it moved the row only by the gap from its last mark. Spot: the bots\' Kraken '
+             f'hourly closes. A settle aging out of Kalshi\'s API into the archive (floored counts) can '
+             f'move a row up to ~$15 that day.</div>')
     return h
+
+
+# ---- the time-series chart (Jack 2026-11-30) --------------------------------
+# The headline each morning, from digest_pnl_history.json. It starts at
+# 2026-10-08, the first morning the archive kept aged-out settles in the
+# total: before that the headline counted only Kalshi's ~66-day window, a
+# lower base that would draw as a false climb.
+CHART_SINCE = "2026-10-08"
+CHART_CID = "pnl_chart"
+
+
+def chart_series(hist: dict, today_ct, cum_today) -> list:
+    """[(date, cumulative $)] from CHART_SINCE, oldest first, with this
+    morning's number in place of any stored for today."""
+    pts = {d: v["cumulative"] for d, v in hist.items()
+           if d >= CHART_SINCE and d < str(today_ct) and v.get("cumulative") is not None}
+    if cum_today is not None:
+        pts[str(today_ct)] = cum_today
+    return [(datetime.strptime(d, "%Y-%m-%d").date(), float(v)) for d, v in sorted(pts.items())]
+
+
+def pnl_chart_png(series) -> bytes:
+    """Two charts on one date axis, as a PNG: the cumulative P&L each
+    morning (a 2px line, its last value labelled) over each morning's
+    change (green / red columns from $0). None when matplotlib is missing
+    or there are under two points."""
+    if len(series) < 2:
+        return None
+    try:
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.dates as mdates
+        import matplotlib.pyplot as plt
+        from matplotlib.ticker import FuncFormatter
+    except Exception as e:
+        log(f"! chart not drawn (matplotlib): {e!r}")
+        return None
+    days = [d for d, _v in series]
+    vals = [v for _d, v in series]
+    chg_days, chg = days[1:], [b - a for a, b in zip(vals, vals[1:])]
+    money = FuncFormatter(lambda v, _p: f"{'-' if v < 0 else ''}${abs(v):,.0f}")
+    plt.rcParams.update({"font.family": ["Segoe UI", "Arial", "DejaVu Sans"], "font.size": 9})
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(7.2, 4.0), dpi=150, sharex=True,
+                                   gridspec_kw={"height_ratios": [2.1, 1], "hspace": 0.28})
+    fig.patch.set_facecolor("white")
+    for ax in (ax1, ax2):
+        ax.set_facecolor("white")
+        for s in ("top", "right", "left"):
+            ax.spines[s].set_visible(False)
+        ax.spines["bottom"].set_color(D_LINE)
+        ax.grid(axis="y", color="#e8ebef", linewidth=0.8)
+        ax.set_axisbelow(True)
+        ax.tick_params(colors=D_MUTED, length=0)
+        ax.yaxis.set_major_formatter(money)
+        ax.axhline(0, color="#8c959f", linewidth=0.8, zorder=1)
+    ax1.plot(days, vals, color="#2a78d6", linewidth=2, solid_capstyle="round",
+             solid_joinstyle="round", zorder=3)
+    ax1.fill_between(days, vals, 0, color="#2a78d6", alpha=0.08, linewidth=0, zorder=2)
+    ax1.scatter([days[-1]], [vals[-1]], s=30, color="#2a78d6", edgecolor="white",
+                linewidth=1.5, zorder=4)
+    ax1.annotate(f"{'-' if vals[-1] < 0 else '+'}${abs(vals[-1]):,.0f}", (days[-1], vals[-1]),
+                 xytext=(6, 0), textcoords="offset points", va="center", color=D_INK,
+                 fontsize=9, fontweight="bold")
+    ax1.set_title("Cumulative P&L, each morning", loc="left", color=D_INK, fontsize=10,
+                  fontweight="bold", pad=6)
+    width = 0.7 if len(chg_days) > 1 else 0.5
+    ax2.bar(chg_days, chg, width=width, color=[D_GOOD if c >= 0 else D_BAD for c in chg],
+            zorder=3)
+    ax2.set_title("Change since the morning before", loc="left", color=D_INK, fontsize=10,
+                  fontweight="bold", pad=6)
+    ax2.xaxis.set_major_locator(mdates.WeekdayLocator(byweekday=mdates.MO))
+    ax2.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
+    ax1.set_xlim(days[0] - timedelta(days=1), days[-1] + timedelta(days=4))
+    fig.subplots_adjust(left=0.09, right=0.98, top=0.93, bottom=0.08)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", facecolor="white")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def chart_html(series, png) -> list:
+    if not png:
+        return []
+    d0 = series[0][0]
+    return [f'<div style="margin:10px 0 4px"><img src="cid:{CHART_CID}" width="720" '
+            f'style="max-width:100%;height:auto;display:block" alt="Cumulative P&amp;L each '
+            f'morning since {d0:%b} {d0.day}, and each morning\'s change"></div>',
+            f'<div style="{D_SMALL};font-size:12px;margin:0 0 10px 0">The headline each morning '
+            f'(digest_pnl_history.json), from {d0:%b} {d0.day}: the first morning the archive kept '
+            f'aged-out settles in the total (before it, the total counted only Kalshi\'s ~66-day '
+            f'window). A gap is a morning the digest did not send; its column is the change over '
+            f'the days missed.</div>']
+
+
+def send_digest(alerter, body: str, subject: str, html: str, png) -> bool:
+    """Alerter.send_message's delivery with the chart inline: email
+    recipients get multipart/related (text + HTML, the PNG by Content-ID);
+    without a chart, or for an SMS gateway, it is send_message itself."""
+    if not png:
+        return alerter.send_message(body, subject=subject, html=html)
+    import smtplib
+    from email.mime.image import MIMEImage
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+    import crypto_touch_mm as ctm
+    ok = False
+    for recipient in ctm.ALERT_RECIPIENTS:
+        try:
+            if alerter._is_sms_gateway(recipient):     # as send_message: truncated text, no subject
+                msg = MIMEText(body[:ctm.SMS_MAX_CHARS])
+                subj = ""
+            else:
+                msg = MIMEMultipart("related")
+                alt = MIMEMultipart("alternative")
+                alt.attach(MIMEText(body))
+                alt.attach(MIMEText(html, "html"))
+                msg.attach(alt)
+                img = MIMEImage(png, "png")
+                img.add_header("Content-ID", f"<{CHART_CID}>")
+                img.add_header("Content-Disposition", "inline", filename="pnl_chart.png")
+                msg.attach(img)
+                subj = subject
+            msg["Subject"], msg["From"], msg["To"] = subj, ctm.ALERT_EMAIL_FROM, recipient
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
+                server.login(ctm.ALERT_EMAIL_FROM, ctm.ALERT_EMAIL_PASSWORD)
+                server.sendmail(ctm.ALERT_EMAIL_FROM, [recipient], msg.as_string())
+            ok = True
+        except Exception as e:
+            log(f"! digest to {recipient} failed: {e}")
+    return ok
 
 
 def _event_exists(client, event_ticker: str) -> bool:
@@ -1052,12 +1509,13 @@ def html_section(title, rows, tot, quiet, failed, health, dd=None):
 
 
 def build_digest(now_utc: datetime):
-    """Returns (plain_text, html, pnl_snapshot): monthly one-touch section +
-    weekly above/below section in the identical format (Jack 2026-08-12),
-    plus the annual section (2026-08-13) and, under the cumulative table,
-    the last-20 settlements table (2026-08-21). Fleet and section P&L lines
-    carry day-over-day deltas vs the last SENT digest (2026-08-22); the
-    snapshot is what main() records to make tomorrow's deltas."""
+    """Returns (plain_text, html, pnl_snapshot, token cells or None, chart
+    PNG bytes or None): monthly one-touch section + weekly above/below
+    section in the identical format (Jack 2026-08-12), plus the annual
+    section (2026-08-13), and up top what drove P&L and the chart
+    (2026-11-30). Fleet and section P&L lines carry day-over-day deltas vs
+    the last SENT digest (2026-08-22); the snapshot and the cells are what
+    main() records to make tomorrow's deltas and drivers."""
     today_ct = now_utc.astimezone(CT).date()
     client = build_client()
 
@@ -1090,10 +1548,9 @@ def build_digest(now_utc: datetime):
     # unrealized. A failed sweep degrades to a note — never kills the digest.
     try:
         cum, settle_recs, cum_tok, arch = cumulative_family_realized(client)
-        recent = recent_settlement_rows(client, settle_recs)
     except Exception as e:
         log(f"! cumulative-by-tenor sweep failed: {e}")
-        cum, recent, cum_tok, arch = None, [], {}, None
+        cum, settle_recs, cum_tok, arch = None, [], {}, None
     if arch and arch["error"]:
         warnings.append(f"Settlements archive unreadable ({arch['error']}): the "
                         f"cumulative P&L counts only the ~66 days Kalshi's "
@@ -1136,6 +1593,34 @@ def build_digest(now_utc: datetime):
     d_health = "(same bots as the weekly section)"
     a_health = fleet_health(ANNUAL_STATUS_DIR, "Annual bots")
 
+    # What drove P&L (Jack 2026-11-30): the by-token cells against the digest
+    # a day and a week back. Only on a morning whose total is comparable --
+    # the same rule as the cumulative history (cumulative_snap): an API-only
+    # total would read every aged-out dollar as a move.
+    cells = token_cells(cum_tok, unreal_tok) if "cumulative" in snap else None
+    if cells is not None and abs(sum(cells.values()) - cum_total) > 0.05:
+        log(f"! token cells sum {sum(cells.values()):+,.2f} != cumulative {cum_total:+,.2f}")
+    drv = (drivers(cells, load_cells_history(), today_ct, load_pnl_history(), snap["cumulative"])
+           if cells is not None else None)
+    pos = {}
+    for label, agg in m_by.items():
+        asset, direction = label.rsplit("-", 1)
+        pos[cell_key(asset, "high" if direction == "MAX" else "low")] = (agg["net_pos"], agg["unrealized"])
+    for src, fam in ((w_by, "weekly"), (d_by, "daily"), (a_by, "annual")):
+        for label, agg in src.items():
+            p = pos.get(cell_key(label, fam), (0.0, 0.0))
+            pos[cell_key(label, fam)] = (p[0] + agg["net_pos"], p[1] + agg["unrealized"])
+    spot = spot_moves(now_utc)
+    week_at = None
+    if drv and drv["week"]["at"]:
+        try:
+            week_at = datetime.fromisoformat(drv["week"]["at"])
+        except ValueError:
+            week_at = None
+    settles = settled_in(settle_recs, week_at or now_utc - timedelta(days=WEEK_DAYS))
+    series = chart_series(load_pnl_history(), today_ct, snap.get("cumulative"))
+    png = pnl_chart_png(series)
+
     # ---- plain text (fallback part) ----------------------------------------
     fleet_dd = f" ({dd_label} {deltas['fleet']:+,.2f})" if dd("fleet") else ""
     cum_dd = (f" ({dd_label} {deltas['cumulative']:+,.2f})"
@@ -1155,6 +1640,15 @@ def build_digest(now_utc: datetime):
                      f"fees {grand['fees']:,.2f})")
     lines.append(f"Net position {grand['net_pos']:+,.0f} contracts | "
                  f"$ exposure ${grand['exposure']:,.2f} | balance {bal_str}")
+    lines.append("")
+    if drv is not None:
+        lines += drivers_text(drv, today_ct, spot, pos, settles)
+    else:
+        lines.append("== WHAT DROVE P&L == unavailable this morning: the cumulative total "
+                     "is not comparable (settlements sweep failed or archive unreadable)")
+    if png:
+        lines.append("(the HTML part has the cumulative P&L chart)")
+    lines.append("")
     lines.append(crypto_caps.summary_text(caps))
     lines += [f"!! {w}" for w in warnings]
     lines.append("")
@@ -1178,9 +1672,6 @@ def build_digest(now_utc: datetime):
     else:
         lines.append("(cumulative tables unavailable this morning: "
                      "settlements sweep failed)")
-    if recent:
-        lines.append("")
-        lines += recent_settlements_text(recent)
     text = "\n".join(lines)
 
     # ---- html ---------------------------------------------------------------
@@ -1209,6 +1700,16 @@ def build_digest(now_utc: datetime):
              f'net position <b>{grand["net_pos"]:+,.0f}</b> contracts &nbsp;&middot;&nbsp; '
              f'exposure <b>${grand["exposure"]:,.2f}</b> &nbsp;&middot;&nbsp; '
              f'balance <b>{bal_str}</b></div>')
+    if warnings:
+        h.append(f'<div style="color:#c0392b;font-weight:600;margin:2px 0 4px">&#9888; '
+                 f'{len(warnings)} warning{"s" if len(warnings) != 1 else ""} below</div>')
+    if drv is not None:
+        h += drivers_html(drv, today_ct, spot, pos, settles)
+    else:
+        h.append('<div style="font-size:15px;font-weight:600;margin:14px 0 4px">What drove '
+                 'P&amp;L</div><div style="color:#c0392b">Unavailable this morning: the cumulative '
+                 'total is not comparable (settlements sweep failed or archive unreadable).</div>')
+    h += chart_html(series, png)
     caps_ok = caps is not None and not caps["hits"] and not caps["blind"]
     h.append(f'<div style="margin:2px 0 4px;color:{"#0a7a2f" if caps_ok else "#c0392b"};'
              f'font-weight:{400 if caps_ok else 700}">'
@@ -1231,23 +1732,33 @@ def build_digest(now_utc: datetime):
     else:
         h.append('<div style="color:#c0392b;margin-top:8px">cumulative '
                  'tables unavailable this morning: settlements sweep failed</div>')
-    if recent:
-        h += recent_settlements_html(recent)
     h.append('</div>')
-    return text, "".join(h), snap
+    return text, "".join(h), snap, cells, png
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--test", action="store_true",
                     help="send now regardless of the sent-marker; do not write it")
+    ap.add_argument("--dry", action="store_true",
+                    help="build and print only: no email, marker or history")
+    ap.add_argument("--html", metavar="FILE",
+                    help="also write the email's HTML page to FILE (the chart beside it)")
+    ap.add_argument("--backfill-cells", action="store_true",
+                    help="fill digest_cells_history.json from digest-task.log, then exit")
     args = ap.parse_args(argv)
+
+    if args.backfill_cells:
+        added = backfill_cells_history()
+        log(f"cells history: {len(added)} day(s) added from {DIGEST_LOG_PATH}"
+            + (f" ({added[0]} .. {added[-1]})" if added else ""))
+        return 0
 
     now_utc = datetime.now(timezone.utc)
     today_ct = now_utc.astimezone(CT).date()
     marker = os.path.join(STATUS_DIR, f"digest_sent_{today_ct}.marker")
 
-    if not args.test and os.path.exists(marker):
+    if not (args.test or args.dry) and os.path.exists(marker):
         log(f"digest already sent for {today_ct}; exiting")
         return 0
 
@@ -1255,18 +1766,30 @@ def main(argv=None) -> int:
     # network radio off (observed 2026-07-12: task ran at 7:00:01 mid-standby,
     # exit 1, no email). Retry for up to ~40 minutes so the digest goes out
     # shortly after the machine wakes.
-    body = html = snap = None
+    body = html = snap = cells = png = None
     for attempt in range(1, 9):
         try:
-            body, html, snap = build_digest(now_utc)
+            body, html, snap, cells, png = build_digest(now_utc)
             break
         except Exception as e:
             log(f"digest build attempt {attempt}/8 failed: {e!r}; retrying in 5min")
-            if attempt == 8:
+            if attempt == 8 or args.dry:
                 log("giving up for today")
                 return 1
             time.sleep(300)
     log("digest body:\n" + body)
+    if args.html:
+        page = html
+        if png:
+            png_path = os.path.splitext(args.html)[0] + ".png"
+            with open(png_path, "wb") as f:
+                f.write(png)
+            page = html.replace(f"cid:{CHART_CID}", os.path.basename(png_path))
+        with open(args.html, "w", encoding="utf-8") as f:
+            f.write(page)
+        log(f"digest HTML: {args.html}")
+    if args.dry:
+        return 0
 
     alerter = Alerter("FLEET", live=True)
     if not alerter.enabled:
@@ -1274,8 +1797,7 @@ def main(argv=None) -> int:
         return 1
     ok = False
     for attempt in range(1, 9):
-        ok = alerter.send_message(body, subject=f"Kalshi crypto MM digest {today_ct}",
-                                  html=html)
+        ok = send_digest(alerter, body, f"Kalshi crypto MM digest {today_ct}", html, png)
         if ok:
             break
         log(f"digest send attempt {attempt}/8 failed; retrying in 5min")
@@ -1285,6 +1807,11 @@ def main(argv=None) -> int:
         with open(marker, "w") as f:
             f.write(now_utc.isoformat())
         record_pnl_history(today_ct, snap)
+        if cells is not None:
+            try:
+                record_cells_history(today_ct, cells, now_utc)
+            except OSError as e:
+                log(f"! digest_cells_history.json not written ({e!r})")
         cutoff = today_ct - timedelta(days=7)
         for old in glob.glob(os.path.join(STATUS_DIR, "digest_sent_*.marker")):
             name = os.path.basename(old)[len("digest_sent_"):-len(".marker")]
