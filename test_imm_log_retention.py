@@ -305,5 +305,100 @@ class RetentionTests(unittest.TestCase):
             ret.main(["--cutoff-days", str(ret.CUTOFF_DAYS - 1), "--status-dir", self.dir])
 
 
+class FleetRetentionTests(unittest.TestCase):
+    """The crypto fleet's console logs (2026-11-30): <stream>-<launch date>.log
+    in run-logs/crypto-touch, crypto-updown and crypto-annual, appended until
+    the bot restarts, so judged by their LAST write (FLEET_IDLE_DAYS), never by
+    the date in the name; after the IMM's own files, under the same cap."""
+
+    setUp, tearDown, archive, put = (RetentionTests.setUp, RetentionTests.tearDown, RetentionTests.archive,
+                                     RetentionTests.put)
+    run_job, last_run, manifest = RetentionTests.run_job, RetentionTests.last_run, RetentionTests.manifest
+    IDLE = NOW - 10 * 86400
+
+    def fleet(self, d, name, text="2026-10-01 00:00:00Z quote BTC 0.42 x 300\n" * 400, mtime=None):
+        folder = os.path.join(self.tmp.name, d)          # beside run-logs/incentive-mm
+        os.makedirs(folder, exist_ok=True)
+        p = os.path.join(folder, name)
+        with open(p, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        mtime = self.IDLE if mtime is None else mtime
+        os.utime(p, (mtime, mtime))
+        return p
+
+    def test_they_go_by_last_write_never_by_name(self):
+        self.fleet("crypto-touch", "zec-max-2026-10-01.log")                          # idle 10 days
+        self.fleet("crypto-touch", "zec-max-2026-11-01.log", mtime=NOW - 3600)        # old name, still appended
+        self.fleet("crypto-updown", "btc-daily+weekly-2026-11-19.log", mtime=NOW - 7.5 * 86400)
+        self.fleet("crypto-annual", "sol-2026-11-15.log", mtime=NOW - 6.9 * 86400)    # not yet 7 days
+        self.fleet("crypto-annual", "launcher-guard.log")                             # no launch date
+        self.fleet("crypto-annual", "status_SOL.json")
+        self.fleet("crypto-event-watch", "watch-2026-10-01.log")                      # not a fleet folder
+        got = ret.scan_fleet(self.dir, now=NOW)
+        self.assertEqual([(r["dir"], r["name"]) for r in got],
+                         [("crypto-touch", "zec-max-2026-10-01.log"),
+                          ("crypto-updown", "btc-daily+weekly-2026-11-19.log")])     # oldest last write first
+        self.assertEqual({r["kind"] for r in got}, {"fleet_log"})
+        self.assertEqual(ret.FLEET_IDLE_DAYS, 7)
+        self.assertEqual(ret.FLEET_DIRS, ("crypto-touch", "crypto-updown", "crypto-annual"))
+
+    def test_apply_compresses_them_after_the_imms_own_files(self):
+        self.put("cycle_log_2026-10-02.csv")
+        raw = "2026-10-01 00:00:00Z quote ZEC 0.31 x 150\n" * 2000
+        p = self.fleet("crypto-touch", "zec-max-2026-10-01.log", raw)
+        self.assertEqual(self.run_job(apply=True), 0)
+        self.assertFalse(os.path.exists(p))
+        with gzip.open(p + ".gz", "rt", encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), raw)
+        self.assertEqual(os.stat(p + ".gz").st_mtime, self.IDLE)
+        rows = self.manifest()
+        self.assertEqual([(r["file"], r.get("dir"), r["kind"]) for r in rows],
+                         [("cycle_log_2026-10-02.csv", None, "cycle_log"),
+                          ("zec-max-2026-10-01.log", "crypto-touch", "fleet_log")])
+        lr = self.last_run()
+        self.assertEqual((lr["compressed"], lr["fleet_candidates"], lr["fleet_idle_days"]), (2, 1, 7))
+        self.assertIn("fleet_freed_gb", lr)
+
+    def test_a_dry_run_names_them_with_their_folder_and_changes_nothing(self):
+        p = self.fleet("crypto-annual", "btc-2026-10-01.log")
+        self.assertEqual(self.run_job(), 0)
+        self.assertTrue(os.path.exists(p) and not os.path.exists(p + ".gz"))
+        with open(os.path.join(self.out, "dry_run.txt"), encoding="ascii") as f:
+            self.assertIn("compress crypto-annual/btc-2026-10-01.log", f.read())
+
+    def test_the_kill_switch_leaves_them_alone(self):
+        p = self.fleet("crypto-touch", "zec-max-2026-10-01.log")
+        with mock.patch.object(ret, "FLEET_DIRS", ()):
+            self.assertEqual(ret.scan_fleet(self.dir, now=NOW), [])
+            self.assertEqual(self.run_job(apply=True), 0)
+        self.assertTrue(os.path.exists(p) and not os.path.exists(p + ".gz"))
+        self.assertEqual(self.last_run()["fleet_candidates"], 0)
+
+    def test_restore_puts_one_back_in_its_own_folder(self):
+        raw = "2026-10-01 00:00:00Z fill DOGE 40 @ 0.12\n" * 1500
+        p = self.fleet("crypto-updown", "doge-daily+weekly-2026-10-01.log", raw)
+        mtime_ns = os.stat(p).st_mtime_ns
+        self.run_job(apply=True)
+        with mock.patch("builtins.print"):
+            self.assertEqual(ret.restore([], all_=True, status_dir=self.dir), 0)
+        with open(p, encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), raw)
+        self.assertEqual(os.stat(p).st_mtime_ns, mtime_ns)
+        self.assertFalse(os.path.exists(p + ".gz"))
+        last = self.manifest()[-1]
+        self.assertEqual((last["action"], last["dir"], last["file"]),
+                         ("restored", "crypto-updown", "doge-daily+weekly-2026-10-01.log"))
+        # and by its path, checked against the manifest
+        self.run_job(apply=True)
+        with mock.patch("builtins.print"):
+            self.assertEqual(ret.restore([p + ".gz"], status_dir=self.dir), 0)
+        self.assertTrue(os.path.exists(p) and not os.path.exists(p + ".gz"))
+
+    def test_a_leftover_tmp_in_a_fleet_folder_is_removed(self):
+        t = self.fleet("crypto-updown", "btc-daily+weekly-2026-10-01.log.gz.tmp", mtime=NOW)
+        self.run_job(apply=True)
+        self.assertFalse(os.path.exists(t))
+
+
 if __name__ == "__main__":
     unittest.main()

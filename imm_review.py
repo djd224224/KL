@@ -2817,8 +2817,11 @@ def retention_status(now: float = None) -> dict:
     out["failed"] = lr.get("failed") or []
     out["conflicts"] = lr.get("conflicts") or []
     files = restored = 0
-    freed = 0
-    gz_in = gz_out = 0          # the compressed files' bytes before and after: what a .gz keeps
+    freed = fleet_freed = 0
+    # what a .gz keeps, from the IMM's own files only: the runway model applies it to this
+    # folder's day files, and the crypto fleet's logs (kind fleet_log, since 2026-11-30)
+    # compress far better (gzip keeps 7-10% of them against ~15%)
+    gz_in = gz_out = 0
     try:
         with open(os.path.join(rdir, "manifest.jsonl"), encoding="utf-8") as fh:
             for line in fh:
@@ -2827,20 +2830,30 @@ def retention_status(now: float = None) -> dict:
                 except ValueError:
                     continue
                 act = r.get("action")
+                fleet = r.get("kind") == "fleet_log"
                 if act == "compressed":
                     files += 1
-                    freed += (r.get("size") or 0) - (r.get("gz_size") or 0)
-                    gz_in += r.get("size") or 0
-                    gz_out += r.get("gz_size") or 0
+                    f = (r.get("size") or 0) - (r.get("gz_size") or 0)
+                    freed += f
+                    if fleet:
+                        fleet_freed += f
+                    else:
+                        gz_in += r.get("size") or 0
+                        gz_out += r.get("gz_size") or 0
                 elif act == "removed_plain":
                     files += 1
                     freed += r.get("size") or 0
+                    if fleet:
+                        fleet_freed += r.get("size") or 0
                 elif act == "restored":
                     restored += 1
     except OSError:
         pass
     out.update(lifetime_files=files, lifetime_freed_gb=round(freed / 1e9, 1), lifetime_restored=restored,
-               lifetime_gz_ratio=round(gz_out / gz_in, 4) if gz_in > 0 else None)
+               lifetime_gz_ratio=round(gz_out / gz_in, 4) if gz_in > 0 else None,
+               lifetime_fleet_freed_gb=round(fleet_freed / 1e9, 1))
+    for k in ("fleet_candidates", "fleet_candidates_gb", "fleet_freed_gb", "fleet_idle_days"):
+        out[k] = lr.get(k)
     return out
 
 
@@ -7746,11 +7759,16 @@ def _ev_system(ev: dict, a) -> None:
                     f"takes {rt.get('next_run')} ({rt.get('next_run_gb')} GB)")
         else:
             what = "nothing done"
+        if rt.get("fleet_candidates") is not None:      # the crypto fleet's logs (2026-11-30)
+            what += (f" (of those, the crypto fleet's logs idle {rt.get('fleet_idle_days')}+ days: "
+                     f"{rt.get('fleet_candidates')} files, {rt.get('fleet_candidates_gb')} GB"
+                     + (f", {rt['fleet_freed_gb']} GB freed" if rt.get("fleet_freed_gb") else "") + ")")
         a(f"Log retention (imm_log_retention, R-261124-03): last run {rt.get('ts')} ({rt.get('age_h')} h ago){stale}, "
           f"mode {rt.get('mode')}{why}: {what}; {rt.get('held')} old files held {rt.get('held_reasons') or {}}; "
           f"skipped {rt.get('skipped') or {}}; failed {len(rt['failed'])}, conflicts {len(rt['conflicts'])}; "
-          f"lifetime {rt.get('lifetime_files')} files, {rt.get('lifetime_freed_gb')} GB freed, "
-          f"{rt.get('lifetime_restored')} restored")
+          f"lifetime {rt.get('lifetime_files')} files, {rt.get('lifetime_freed_gb')} GB freed"
+          + (f" ({rt['lifetime_fleet_freed_gb']} GB of it crypto fleet logs)" if rt.get("lifetime_fleet_freed_gb") else "")
+          + f", {rt.get('lifetime_restored')} restored")
         bad = rt["failed"] + rt["conflicts"]
         if bad:
             a("Log retention FAILURES (the original is kept; read run-logs/incentive-mm/retention/run.log): "

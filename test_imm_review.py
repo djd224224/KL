@@ -934,6 +934,34 @@ class RetentionStatusTests(Base):
                                   "system": {"retention": {"present": False}}})
         self.assertIn("Log retention: no run yet", md0)
 
+    def test_the_crypto_fleets_logs_stay_out_of_the_ratio_the_runway_uses(self):
+        # 2026-11-30: the job also gzips the crypto fleet's console logs (kind fleet_log); gzip
+        # keeps 7-10% of them against ~15% of the IMM's day files, which the runway model
+        # applies the ratio to
+        import time
+        rdir = os.path.join(self.status, "retention")
+        os.makedirs(rdir)
+        now = time.time()
+        with open(os.path.join(rdir, "last_run.json"), "w") as fh:
+            json.dump({"ts": datetime.fromtimestamp(now - 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       "mode": "apply", "compressed": 2, "in_gb": 2.0, "freed_gb": 1.8, "remaining": 0,
+                       "remaining_gb": 0.0, "held": 0, "failed": [], "conflicts": [],
+                       "fleet_candidates": 1, "fleet_candidates_gb": 1.0, "fleet_freed_gb": 0.92,
+                       "fleet_idle_days": 7}, fh)
+        with open(os.path.join(rdir, "manifest.jsonl"), "w") as fh:
+            for r in ({"action": "compressed", "kind": "cycle_log", "size": 1000, "gz_size": 150},
+                      {"action": "compressed", "kind": "fleet_log", "dir": "crypto-touch",
+                       "size": 1_000_000_000, "gz_size": 80_000_000}):
+                fh.write(json.dumps(r) + "\n")
+        rt = rv.retention_status(now=now)
+        self.assertEqual(rt["lifetime_gz_ratio"], 0.15)              # the IMM's file alone
+        self.assertEqual(rt["lifetime_fleet_freed_gb"], 0.9)
+        self.assertEqual(rt["lifetime_files"], 2)
+        md = rv.render_evidence({"day": DAY.isoformat(), "window_et": ["a", "b"], "generated": now,
+                                 "system": {"retention": rt}})
+        self.assertIn("the crypto fleet's logs idle 7+ days: 1 files, 1.0 GB, 0.92 GB freed", md)
+        self.assertIn("(0.9 GB of it crypto fleet logs)", md)
+
 
 class MeasureTests(Base):
     def test_before_after(self):

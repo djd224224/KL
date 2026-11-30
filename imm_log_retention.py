@@ -15,7 +15,8 @@ WHAT (an allowlist; nothing else is touched)
   NEVER: fills (the bot itself reads the last 30 days of fills for its
   marks), settlements, realized, book_depth (already gzip), state files,
   caches, anything not in ALLOW.
-
+  THE CRYPTO FLEET'S LOGS (2026-11-30): run-logs/crypto-touch, crypto-updown
+  and crypto-annual (FLEET_DIRS), <stream>-<launch date>.log only.
 WHEN
   * A UTC-day file once its day is more than CUTOFF_DAYS old. CUTOFF_DAYS is
     the dashboard's IMM_DASH_HISTORY_DAYS (30) + 5: the dashboard's
@@ -28,6 +29,11 @@ WHEN
     midnight.
   * Never a file written in the last 2 days, or one another program holds
     open.
+  * A crypto fleet log goes by its LAST write too, once FLEET_IDLE_DAYS (7)
+    old: each bot appends to the log named for its launch until it restarts
+    (10/01's ran to 11/01). Its readers only open files written within ~2
+    days, so it needs no day-archive check. After the IMM's own files, under
+    the same --max-gb cap.
 
 HOW (one file at a time, at below-normal priority)
   X -> X.gz.tmp, at gzip level 6, with X's name and mtime in the header.
@@ -48,6 +54,7 @@ CONTROLS
   --max-gb N           input cap per run (default 10)
   --max-minutes N      starts no new file after N minutes (default 90)
   IMM_LOG_RETENTION=0, or a file named STOP in the retention folder: off
+  IMM_RETENTION_FLEET_DIRS= (empty): leaves the crypto fleet's logs alone
   --apply refuses unless every tool in READERS imports imm_logfiles
   restore PATH.gz ...  |  restore --all
                        undo: the originals back, checked against the manifest.
@@ -107,6 +114,24 @@ READERS = ("imm_reward_recon.py", "imm_saturday_tracker.py", "imm_dashboard.py",
 
 _DAY_RX = re.compile(r"^([a-z][a-z_]*?)_(\d{4}-\d{2}-\d{2})\.(jsonl|csv)$")
 _BOT_RX = re.compile(r"^incentive-mm-(\d{4}-\d{2}-\d{2})\.log$")
+
+# THE CRYPTO FLEET'S LOGS (2026-11-30, Jack: "Do this task here: Retention for
+# the crypto bots' logs"). Three folders beside this one hold one console log
+# per bot (a coin; for the touch bots a coin and a side) per launch:
+# <stream>-<launch date>.log, appended until that bot restarts -- the 10/01
+# files ran to 11/01, the 11/01 ones to 11/30. On 11/30: 29.6 GB, none ever
+# compressed (oldest 07/03), ~0.17 GB written a day; gzip keeps 7-10% of
+# them. A file is judged by its LAST write, never its name, like the IMM's own
+# console log. Their readers only open files written within ~2 days: the IMM's
+# rate-limit scan (*.log touched in the last 2 days, RATE_LIMIT_SCAN_DIRS) and
+# crypto_caps.py's cap check for the daily digest (files written in its
+# window; it globs *.log, so a .gz is simply not one of them). FLEET_IDLE_DAYS
+# leaves them every file they read. The folders sit under STATUS_DIR's parent
+# (run-logs); IMM_RETENTION_FLEET_DIRS= (empty) turns this off.
+FLEET_DIRS = tuple(d.strip() for d in os.environ.get(
+    "IMM_RETENTION_FLEET_DIRS", "crypto-touch,crypto-updown,crypto-annual").split(",") if d.strip())
+FLEET_IDLE_DAYS = max(2, int(os.environ.get("IMM_RETENTION_FLEET_IDLE_DAYS", "7")))
+_FLEET_RX = re.compile(r"^[a-z0-9][a-z0-9+._-]*-(\d{4}-\d{2}-\d{2})\.log$")
 _LOG_FH = None
 
 
@@ -268,6 +293,48 @@ def scan(status_dir: str, archive_dir: str, now: float = None, cutoff_days: int 
     return todo, held
 
 
+def fleet_root(status_dir: str) -> str:
+    """run-logs: the folder the fleet's log folders sit in, beside this one."""
+    return os.path.dirname(os.path.abspath(status_dir))
+
+
+def scan_fleet(status_dir: str, now: float = None, idle_days: int = None, dirs=None) -> list:
+    """The crypto fleet's console logs a run would compress, oldest last write
+    first: <stream>-<date>.log in FLEET_DIRS whose LAST write is idle_days or
+    more ago. Each {path, name, dir, kind "fleet_log", day (the launch date in
+    the name), size, mtime}."""
+    now = time.time() if now is None else now
+    idle_days = FLEET_IDLE_DAYS if idle_days is None else idle_days
+    root = fleet_root(status_dir)
+    out = []
+    for d in (FLEET_DIRS if dirs is None else dirs):
+        folder = os.path.join(root, d)
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for name in names:
+            m = _FLEET_RX.match(name)
+            if not m:
+                continue
+            path = os.path.join(folder, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if now - st.st_mtime < max(idle_days * 86400, RECENT_SECS):
+                continue                                # by LAST write, never by name
+            out.append({"path": path, "name": name, "dir": d, "kind": "fleet_log", "day": m.group(1),
+                        "size": st.st_size, "mtime": st.st_mtime})
+    out.sort(key=lambda r: (r["mtime"], r["dir"], r["name"]))
+    return out
+
+
+def _label(item: dict) -> str:
+    """How a file is named in the logs and dry_run.txt: the fleet's with its folder."""
+    return f"{item['dir']}/{item['name']}" if item.get("dir") else item["name"]
+
+
 # ---- one file -----------------------------------------------------------------
 
 def compress_file(path: str, level: int = LEVEL) -> dict:
@@ -369,6 +436,8 @@ def _manifest(out_dir: str, item: dict, res: dict, mode: str) -> None:
            "kind": item.get("kind"), "day": item.get("day"), "size": res.get("size", item.get("size")),
            "gz_size": res.get("gz_size"), "sha1": res.get("sha1"),
            "mtime": _iso(item["mtime"]) if item.get("mtime") else None, "reason": res.get("reason")}
+    if item.get("dir"):              # a fleet log: its folder under run-logs (restore puts it back there)
+        row["dir"] = item["dir"]
     with open(os.path.join(out_dir, "manifest.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps(row, sort_keys=True) + "\n")
 
@@ -434,19 +503,30 @@ def run(apply: bool = False, status_dir: str = None, archive_dir: str = None, ou
                 return 4
             lock_taken = True
             _below_normal()
-            for name in os.listdir(status_dir):
-                if name.endswith((".gz.tmp", ".restore.tmp")):
-                    _rm(os.path.join(status_dir, name))
-                    log(f"removed a leftover {name}")
+            for folder in [status_dir] + [os.path.join(fleet_root(status_dir), d) for d in FLEET_DIRS]:
+                try:
+                    names = os.listdir(folder)
+                except OSError:
+                    continue
+                for name in names:
+                    if name.endswith((".gz.tmp", ".restore.tmp")):
+                        _rm(os.path.join(folder, name))
+                        log(f"removed a leftover {name}")
         todo, held = scan(status_dir, archive_dir, now=now, cutoff_days=cutoff_days)
+        # the crypto fleet's idle logs, after the IMM's own files, under the same cap
+        fleet = scan_fleet(status_dir, now=now)
+        summary.update(fleet_dirs=list(FLEET_DIRS), fleet_idle_days=FLEET_IDLE_DAYS, fleet_candidates=len(fleet),
+                       fleet_candidates_gb=_gb(sum(r["size"] for r in fleet)))
+        todo = todo + fleet
         classes = {}
         for r in held:
             k = _held_class(r["reason"])
             classes[k] = classes.get(k, 0) + 1
         summary.update(candidates=len(todo), candidates_gb=_gb(sum(r["size"] for r in todo)),
                        held=len(held), held_gb=_gb(sum(r["size"] for r in held)), held_reasons=classes)
-        log(f"{mode}: {len(todo)} files ({summary['candidates_gb']:.2f} GB) older than {cutoff_days} days; "
-            f"{len(held)} old files held ({summary['held_gb']:.2f} GB)"
+        log(f"{mode}: {len(todo)} files ({summary['candidates_gb']:.2f} GB): the IMM's older than {cutoff_days} "
+            f"days and {len(fleet)} crypto fleet logs ({summary['fleet_candidates_gb']:.2f} GB) idle "
+            f"{FLEET_IDLE_DAYS}+ days; {len(held)} old files held ({summary['held_gb']:.2f} GB)"
             + (f"; {summary['reason']}" if summary["reason"] else ""))
         cap = max_gb * GB
         if mode == "dry-run":
@@ -462,11 +542,11 @@ def run(apply: bool = False, status_dir: str = None, archive_dir: str = None, ou
                         f"would compress; an --apply run takes the first {first} ({tot / GB:.2f} GB, the "
                         f"{max_gb:g} GB cap); {len(held)} old files are held\n")
                 for r in todo:
-                    f.write(f"compress {r['name']} {r['size'] / 1e6:.1f} MB\n")
+                    f.write(f"compress {_label(r)} {r['size'] / 1e6:.1f} MB\n")
                 for r in held:
                     f.write(f"hold {r['name']} {r['size'] / 1e6:.1f} MB: {r['reason']}\n")
             return 0
-        done_in = out_bytes = freed = 0
+        done_in = out_bytes = freed = fleet_freed = 0
         rc = 0
         for item in todo:
             if done_in and done_in + item["size"] > cap:
@@ -484,7 +564,7 @@ def run(apply: bool = False, status_dir: str = None, archive_dir: str = None, ou
                 break
             if held_open(item["path"]):
                 summary["skipped"]["held open"] = summary["skipped"].get("held open", 0) + 1
-                log(f"skipped {item['name']}: held open")
+                log(f"skipped {_label(item)}: held open")
                 continue
             try:
                 res = compress_file(item["path"])
@@ -506,18 +586,22 @@ def run(apply: bool = False, status_dir: str = None, archive_dir: str = None, ou
                     out_bytes += gz_size
                 summary.update(in_gb=_gb(done_in), out_gb=_gb(out_bytes), freed_gb=_gb(freed),
                                in_bytes=done_in, freed_bytes=freed)
-                log(f"{act} {item['name']} {item['size'] / 1e6:.1f} MB -> {gz_size / 1e6:.1f} MB")
+                if item.get("dir"):
+                    fleet_freed += (item["size"] - gz_size) if act == "compressed" else (
+                        item["size"] if act == "removed_plain" else 0)
+                    summary["fleet_freed_gb"] = _gb(fleet_freed)
+                log(f"{act} {_label(item)} {item['size'] / 1e6:.1f} MB -> {gz_size / 1e6:.1f} MB")
             elif act == "skipped":
                 summary["skipped"][res["reason"]] = summary["skipped"].get(res["reason"], 0) + 1
-                log(f"skipped {item['name']}: {res['reason']}")
+                log(f"skipped {_label(item)}: {res['reason']}")
             elif act == "failed":
-                summary["failed"].append({"file": item["name"], "reason": res.get("reason")})
-                log(f"FAILED {item['name']}: {res.get('reason')}")
+                summary["failed"].append({"file": _label(item), "reason": res.get("reason")})
+                log(f"FAILED {_label(item)}: {res.get('reason')}")
                 rc = max(rc, 1)
             elif act == "conflict":
-                summary["conflicts"].append({"file": item["name"], "reason": res.get("reason")})
+                summary["conflicts"].append({"file": _label(item), "reason": res.get("reason")})
                 summary["stopped"] = "a .gz conflict"
-                log(f"CONFLICT {item['name']}: {res.get('reason')}; stopping")
+                log(f"CONFLICT {_label(item)}: {res.get('reason')}; stopping")
                 rc = 2
                 break
         left = [r for r in todo if os.path.exists(r["path"])]
@@ -549,7 +633,8 @@ def restore(paths, all_: bool = False, status_dir: str = None, out_dir: str = No
     status_dir = status_dir or STATUS_DIR
     out_dir = out_dir or os.path.join(status_dir, "retention")
     os.makedirs(out_dir, exist_ok=True)
-    index = {}
+    root = fleet_root(status_dir)
+    index = {}                       # "file" for the IMM's own, "dir/file" for a fleet log
     try:
         with open(os.path.join(out_dir, "manifest.jsonl"), encoding="utf-8") as f:
             for line in f:
@@ -558,24 +643,38 @@ def restore(paths, all_: bool = False, status_dir: str = None, out_dir: str = No
                 except ValueError:
                     continue
                 if r.get("action") in ("compressed", "removed_plain", "plain_held") and r.get("file"):
-                    index[r["file"]] = r
+                    index[f"{r['dir']}/{r['file']}" if r.get("dir") else r["file"]] = r
     except OSError:
         pass
+
+    def plain_of(key):
+        d, _, name = key.rpartition("/")
+        return os.path.join(root, d, name) if d else os.path.join(status_dir, name)
+
+    def key_of(gz):
+        folder = os.path.dirname(os.path.abspath(gz))
+        name = os.path.basename(gz)[:-3]
+        if os.path.normcase(folder) == os.path.normcase(os.path.abspath(status_dir)):
+            return name
+        if os.path.normcase(os.path.dirname(folder)) == os.path.normcase(root):
+            return f"{os.path.basename(folder)}/{name}"
+        return name
     if all_:
-        paths = [os.path.join(status_dir, f + ".gz") for f in sorted(index)
-                 if os.path.exists(os.path.join(status_dir, f + ".gz"))]
+        paths = [plain_of(k) + ".gz" for k in sorted(index) if os.path.exists(plain_of(k) + ".gz")]
     rc = 0
     for gz in paths:
         if not gz.endswith(".gz") or not os.path.exists(gz):
             log(f"not a .gz on disk: {gz}")
             rc = 1
             continue
+        key = key_of(gz)
         try:
-            res = restore_file(gz, index.get(os.path.basename(gz)[:-3]))
+            res = restore_file(gz, index.get(key))
         except OSError as e:
             res = {"action": "failed", "reason": repr(e)}
-        _manifest(out_dir, {"name": os.path.basename(gz)[:-3]}, res, "restore")
-        log(f"{res['action']} {os.path.basename(gz)}" + (f": {res['reason']}" if res.get("reason") else ""))
+        d, _, name = key.rpartition("/")
+        _manifest(out_dir, {"name": name, "dir": d or None}, res, "restore")
+        log(f"{res['action']} {key}.gz" + (f": {res['reason']}" if res.get("reason") else ""))
         if res["action"] != "restored":
             rc = 1
     return rc

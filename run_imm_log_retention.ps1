@@ -4,7 +4,10 @@
 # action carries the job's arguments (register_imm_log_retention.ps1 sets
 # them): --apply --not-before 2026-11-27 --max-gb 10.
 #
-# imm_log_retention.py gzips the bot's text logs older than 35 days in place.
+# imm_log_retention.py gzips the bot's text logs older than 35 days in place,
+# and (from 2026-11-30) the crypto fleet's console logs in run-logs\crypto-touch,
+# crypto-updown and crypto-annual once 7 days pass with no write to them
+# (IMM_RETENTION_FLEET_DIRS= turns that part off; restore puts them back).
 # Each copy is verified byte for byte before the plain file goes, and each
 # file gets one manifest line. Nothing is deleted outright. Its own lines go
 # to run-logs\incentive-mm\retention\run.log; this launcher's lines and any
