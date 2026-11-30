@@ -15712,6 +15712,19 @@ UNWIND_WAVES_EXEMPT_NEW = os.environ.get("IMM_UNWIND_WAVES_EXEMPT_NEW", "1") != 
 # Without the switch file none of this applies. IMM_UNWIND_WAVES_HELD=0 = a
 # newer wave rides as before (both sides, positions included).
 UNWIND_WAVES_HELD = os.environ.get("IMM_UNWIND_WAVES_HELD", "1") != "0"
+# ...FROM 100 CONTRACTS (Jack 2026-11-28: "if <100 contracts, can quote normally
+# dont need to go into unwind mode", on the 2028 relight's dashboard): a newer
+# wave's market goes into that unwind only once the bot holds
+# WAVE_UNWIND_MIN_CONTRACTS (100) or more there. Under that it quotes both sides
+# like a flat one; the close clamp still bounds its reducing side, and a fill
+# that takes the position to 100+ puts it on the unwind from the next cycle. On
+# 11/29 ~01:30Z that put 15 live markets back on both sides (7 Democratic
+# primary, 4 president-by-state, 3 FX after-events strikes, Jeffries' 0.89 lot).
+# Unchanged at any size: a held market the selection left out
+# (_wave_unwind_manage closes it), a market past its stop or off its wave
+# (pvd_entry None), and the waves listed before the switch.
+# IMM_WAVE_UNWIND_MIN_CONTRACTS=1 = the 11/11 rule (any position unwinds).
+WAVE_UNWIND_MIN_CONTRACTS = max(1.0, _env_float("IMM_WAVE_UNWIND_MIN_CONTRACTS", 100.0))
 # ...NOT AT BREAKEVEN, NEVER BAITED (Jack 2026-11-12: "unwind, doesnt have to
 # be at breakeven but dont lead", then "and make sure unwind positions also dont
 # get baited"): a wave's closing order is no longer held at the bot's average
@@ -15767,18 +15780,38 @@ def unwind_only_quotes(quotes: List["Quote"], pos: float,
                        usual: Optional[float] = None,
                        off_c: Optional[float] = None,
                        breakeven: Optional[float] = None,
-                       no_lead: Optional[float] = None) -> List["Quote"]:
+                       no_lead: Optional[float] = None,
+                       price_step: Optional[float] = None) -> List["Quote"]:
     """The UNWIND ONLY filter on one market's quotes: no pads; only the side
     that reduces `pos` (asks while long, bids while short), as ONE order of
     |pos| at its nearest-the-touch rung -- moved to `touch` (the best external
     price on that side, YES cents) when that is better, but with a `usual`
-    price never more than `off_c` past it toward the taker, and never
-    crossing; nothing while flat or when the side was not built. With a
-    `breakeven` (the bot's average cost, YES cents) the order is never priced
-    worse than it: an ask at or over it, a bid at or under it. With `no_lead`
-    (NO LEAD: the best external price on that side with real size) it is never
-    priced better than that: it joins it or rests behind, then the breakeven
-    floor still holds."""
+    price never more than `off_c` past it toward the taker -- or as far as
+    `breakeven` where that reaches further -- and never crossing; nothing
+    while flat or when the side was not built. With a `breakeven` (the bot's
+    average cost, or the wave unwind's close-clamp bound: YES cents) the
+    order is never priced worse than it: an ask at or over it, a bid at or
+    under it. With `no_lead` (NO LEAD: the best external price on that side
+    with real size) it is never priced better than that: it joins it or rests
+    behind, then the breakeven floor still holds. With the market's
+    `price_step` (dollars, MarketMeta.price_step) a fractional price the grid
+    has no tick for -- a whole-cent book, or the 10-90c middle of a tapered
+    one -- goes to the whole cent the safe way, a bid down and an ask up;
+    None keeps the exact price (as before).
+
+    THE BOUND, NOT 3c (Jack 2026-11-26: "Fix both", on "the close follows the
+    best outside price up to your rule: usual + 5c, or our cost where that
+    reaches further"): the usual + off_c step came in 11/07 (17c8e74) and ran
+    BEFORE the close clamp's bound (Jack 2026-11-08: "change to 5c instead of
+    3c. or if it's breakeven or better, it can rest there", wired into the
+    wave unwind 11/12 as `breakeven`), so that bound never bound:
+    KXEURUSDEVENT-03DEC260930-T10800, 323 YES sold at 93c, sat at 91c and then
+    91.5c (usual 88.5 + 3) with the book's bid at 92-93c. THE HALF CENT (the
+    same "Fix both"): that 91.5c went out as-is on its whole-cent book and was
+    refused invalid_price every cycle from 21:59Z 11/25, the old order already
+    pulled, so nothing rested (also KXUSDMXNEVENT-01DEC261130-T200000 bid
+    16.5c, 10 rejects 11/25; KXHOUSETURNOUTD-26NOV03-119300000 ask 67.5c,
+    11/20)."""
     if abs(pos) < 1:
         return []
     off_c = PVD_OFF_USUAL_C if off_c is None else off_c
@@ -15794,9 +15827,15 @@ def unwind_only_quotes(quotes: List["Quote"], pos: float,
     new = px(near)
     if touch is not None and touch > 0 and usual is not None:
         if side == "ask":
-            new = min(new, max(float(touch), float(usual) - off_c))
+            reach = float(usual) - off_c
+            if breakeven is not None:
+                reach = min(reach, float(breakeven))
+            new = min(new, max(float(touch), reach))
         else:
-            new = max(new, min(float(touch), float(usual) + off_c))
+            reach = float(usual) + off_c
+            if breakeven is not None:
+                reach = max(reach, float(breakeven))
+            new = max(new, min(float(touch), reach))
     if no_lead is not None and no_lead > 0:
         new = max(new, float(no_lead)) if side == "ask" else min(new, float(no_lead))
     if breakeven is not None:
@@ -15804,6 +15843,11 @@ def unwind_only_quotes(quotes: List["Quote"], pos: float,
     new = round(new, 2)
     if not 0 < new < 100:
         return []
+    if (price_step is not None and abs(new - round(new)) >= 0.005
+            and not (float(price_step) < 0.01 and (new < 10 or new > 90))):
+        new = float(math.floor(new + 1e-6) if side == "bid" else math.ceil(new - 1e-6))
+        if not 0 < new < 100:
+            return []
     if abs(new - round(new)) < 0.005:
         q = replace(near, count=int(abs(pos)), price_cents=int(round(new)), price_exact=None)
     else:
@@ -16872,12 +16916,13 @@ _CONFIG_CODE_KNOBS = (
     "PVD_OFF_USUAL_MODE", "PVD_OFF_USUAL_C", "PVD_OFF_USUAL_FRAC", "PVD_OFF_USUAL_HOURS", "PVD_CLOSE_CLAMP_MODE", "PVD_ZERO_OFF", "PVD_CLOSE_CLAMP_C", "UNWIND_WAVES_EXEMPT_NEW",
     "PVD_CLOSE_FRAC",             # the close's reach <= 40% of its cost at the usual price (2026-11-28)
     "UNWIND_WAVES_HELD",          # a newer wave's held markets unwind (2026-11-11)
+    "WAVE_UNWIND_MIN_CONTRACTS",  # ...from 100 contracts held (2026-11-28)
     "UNWIND_WAVES_AT_COST",       # the waves' unwind at the close clamp's bound, not cost (2026-11-12)
     # the twin check in mutually exclusive events (2026-11-11)
     "TWIN_CHECK_MODE", "TWIN_CHECK_TOL_C",
     # the national nominee floor on state-primary asks (2026-11-16)
     "NATNOM_FLOOR_MODE", "NATNOM_EVENTS", "NATNOM_FLOOR_ADJ_C", "NATNOM_TTL_SECS",
-    "NATNOM_NAMES_TTL_SECS",
+    "NATNOM_NAMES_TTL_SECS", "NATNOM_FLOOR_SLACK_FRAC",
     # ...and its bid ceiling on state-primary bids (2026-11-19)
     "NATNOM_BID_CEIL_MODE", "NATNOM_BID_CEIL_C",
     # the name bid cap across a per-state series' states (2026-11-16)
@@ -30656,6 +30701,25 @@ for _nn in os.environ.get(
         if _nn_s and _nn_e:
             NATNOM_EVENTS[_nn_s] = _nn_e
 NATNOM_FLOOR_ADJ_C = _env_float("IMM_NATNOM_FLOOR_ADJ_C", 0.0)
+# THE SLACK CAP (Jack 2026-11-29: "Yes, cap it", to "Cap the nominee-floor slack at
+# 10% of the national bid?"). The launcher's 1.5c slack under the national bid
+# (IMM_NATNOM_FLOOR_ADJ_C=-1.5, Jack 11/25) was sized on the 20c+ Republican
+# names: 1.5c is 7% of Rubio's 23c. On a long shot it is a quarter of the price.
+#   * 11/29 03:45-09:19Z: national Buttigieg (KXPRESNOMD-28-PB) bid 5.5c, so our
+#     state asks were floored at 4c. A buyer took them one state at a time:
+#     3,525 contracts at 4.0-4.4c in 7 states (MN, ID, PA, OH, TN, FL, MS), plus
+#     Harris (national 4.9c) at 3.4c in AK / WY and Shapiro (4.7c) at 3.2c in
+#     NE: about -$115 at the pick-off watch's marks over 17 h. The candidate
+#     breaker tripped on every fill, but it holds 10 min and the buyer came back
+#     13-140 min apart.
+# The rule: a NEGATIVE slack is at most NATNOM_FLOOR_SLACK_FRAC of the national
+# bid (and never more than IMM_NATNOM_FLOOR_ADJ_C itself). A 5.5c bid floors the
+# ask at 4.95c (5.0c on the 0.1c grid, 5c on whole cents); a 23c bid keeps the
+# full 1.5c (21.5c); the cap binds under a 15c bid. A positive or zero
+# adjustment is left as it is.
+# BACK OUT: IMM_NATNOM_FLOOR_SLACK_FRAC=0 (the flat slack again), then
+# restart_imm.ps1 -Task.
+NATNOM_FLOOR_SLACK_FRAC = max(0.0, _env_float("IMM_NATNOM_FLOOR_SLACK_FRAC", 0.10))
 NATNOM_TTL_SECS = max(15.0, _env_float("IMM_NATNOM_TTL_S", 60.0))
 NATNOM_NAMES_TTL_SECS = max(600.0, _env_float("IMM_NATNOM_NAMES_TTL_H", 6.0) * 3600.0)
 
@@ -30809,12 +30873,15 @@ def natnom_bid_ceiling(ticker: str, names: Dict[str, str],
 
 def natnom_ask_floor(ticker: str, names: Dict[str, str],
                      prices: Dict[str, Tuple[str, float]],
-                     adj: Optional[float] = None
+                     adj: Optional[float] = None,
+                     slack_frac: Optional[float] = None
                      ) -> Optional[Tuple[float, str, float]]:
     """THE NATIONAL NOMINEE FLOOR for one state-primary market: (the floor in
     YES cents, the national ticker, its YES bid), or None when its name code
     is unknown (`names`: code -> key, its series') or the name has no
-    national bid (`prices`: key -> (national ticker, bid))."""
+    national bid (`prices`: key -> (national ticker, bid)). A negative `adj`
+    (NATNOM_FLOOR_ADJ_C) is at most `slack_frac` (NATNOM_FLOOR_SLACK_FRAC) of
+    the bid: THE SLACK CAP (2026-11-29); 0 leaves the slack flat."""
     code = str(ticker or "").rsplit("-", 1)[-1].upper()
     k = names.get(code)
     if not k:
@@ -30823,7 +30890,11 @@ def natnom_ask_floor(ticker: str, names: Dict[str, str],
     if not p or p[1] is None or p[1] <= 0:
         return None
     adj = NATNOM_FLOOR_ADJ_C if adj is None else float(adj)
-    return float(p[1]) + adj, p[0], float(p[1])
+    frac = NATNOM_FLOOR_SLACK_FRAC if slack_frac is None else max(0.0, float(slack_frac))
+    bid = float(p[1])
+    if adj < 0 and frac > 0:
+        adj = max(adj, -frac * bid)
+    return round(bid + adj, 4), p[0], bid
 
 
 # NAME BID CAP (Jack 2026-11-16: "Bids-only $1.5k cap", after a what-if on the
@@ -42532,7 +42603,7 @@ class IncentiveMarketMaker:
         to = "out of 1-99c, not resting" if b is None else f"{b:g}c"
         log(f"{self.tag} national nominee floor{tag} {t} ask: {a:g}c -> {to} -- "
             f"{fl[1]} (the same name as the nominee) is bid {fl[2]:g}c"
-            + (f" ({NATNOM_FLOOR_ADJ_C:+g}c)" if NATNOM_FLOOR_ADJ_C else ""))
+            + (f" ({round(fl[0] - fl[2], 2):+g}c)" if abs(fl[0] - fl[2]) > 1e-9 else ""))
         self._sink("natnom_floor", {
             "ts": round(time.time(), 3), "mode": NATNOM_FLOOR_MODE, "ticker": t,
             "side": "ask", "from": a, "to": b, "floor": round(fl[0], 2),
@@ -43937,7 +44008,8 @@ class IncentiveMarketMaker:
         """Is `t` one of the waves UNWIND_WAVES_ONLY_FILE covers: a listed wave
         market (or a held one off the list, _wave_unwind) whose wave existed
         when the switch appeared -- or, since 2026-11-11 (UNWIND_WAVES_HELD),
-        a newer wave's market while the bot holds its own position there?"""
+        a newer wave's market while the bot holds its own position there, of
+        WAVE_UNWIND_MIN_CONTRACTS+ since 2026-11-28?"""
         if t in self._wave_unwind:
             return True
         e = wave_entry(t)
@@ -43945,8 +44017,10 @@ class IncentiveMarketMaker:
             return False
         if not self._wave_after_switch(e):
             return True
-        # HELD MARKETS ONLY: a newer wave's market unwinds while held, quotes while flat
-        return UNWIND_WAVES_HELD and abs(self.pnl.pos.get(t, 0.0)) >= 1
+        # HELD MARKETS ONLY: a newer wave's market unwinds while it holds 100+
+        # (WAVE_UNWIND_MIN_CONTRACTS), quotes while flat or under that
+        return UNWIND_WAVES_HELD and \
+            abs(self.pnl.pos.get(t, 0.0)) >= WAVE_UNWIND_MIN_CONTRACTS
 
     def _unwinds(self, t: str) -> bool:
         """Does market `t` only unwind this cycle (UNWIND ONLY, and not a
@@ -48949,11 +49023,15 @@ class IncentiveMarketMaker:
                     mq = []
                 else:
                     _u_in = mq
+                    # on the market's own grid (2026-11-26): a half cent on a
+                    # whole-cent book was refused invalid_price, nothing resting
                     mq = unwind_only_quotes(_u_in, own_pos, touch=_u_touch, usual=_u_usual,
-                                            breakeven=_u_be, no_lead=_u_nolead)
+                                            breakeven=_u_be, no_lead=_u_nolead,
+                                            price_step=meta.price_step)
                     if _u_nolead is not None and mq:
                         _u_old = unwind_only_quotes(_u_in, own_pos, touch=_u_touch,
-                                                    usual=_u_usual, breakeven=_u_be)
+                                                    usual=_u_usual, breakeven=_u_be,
+                                                    price_step=meta.price_step)
                         _u_px = lambda q: q.price_exact if q.price_exact is not None else q.price_cents
                         _u_key = ((mq[0].book_side, _u_px(_u_old[0]), _u_px(mq[0]))
                                   if _u_old and _u_px(_u_old[0]) != _u_px(mq[0]) else None)
@@ -53435,6 +53513,8 @@ class IncentiveMarketMaker:
                 f"{s} rests at least {e}'s YES bid for the same name"
                 for s, e in sorted(NATNOM_EVENTS.items()))
                + (f" {NATNOM_FLOOR_ADJ_C:+g}c" if NATNOM_FLOOR_ADJ_C else "")
+               + (f" (at most {NATNOM_FLOOR_SLACK_FRAC * 100:g}% of that bid, 2026-11-29)"
+                  if NATNOM_FLOOR_ADJ_C < 0 and NATNOM_FLOOR_SLACK_FRAC > 0 else "")
                + f" (read every {NATNOM_TTL_SECS:g}s); bids: the bid ceiling below; a rung "
                f"under it is re-priced at the floor"
                + ("" if NATNOM_FLOOR_MODE == "on" else " (dry: logged, nothing re-priced)")
@@ -53461,7 +53541,8 @@ class IncentiveMarketMaker:
             + ("existing waves -- UNWIND_ONLY_WAVES covers the waves listed before the switch "
                "file appeared; a wave added after it quotes as usual"
                + ("; held markets only (2026-11-11): a newer wave's market unwinds "
-                  "while the bot holds a position there, and quotes both sides while flat"
+                  f"while the bot holds {WAVE_UNWIND_MIN_CONTRACTS:g}+ contracts there "
+                  "(2026-11-28), and quotes both sides while flat or under that"
                   if UNWIND_WAVES_HELD else
                   ", positions included (IMM_UNWIND_WAVES_HELD=0)")
                if UNWIND_WAVES_EXEMPT_NEW else

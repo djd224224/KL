@@ -16,6 +16,8 @@ from unittest import mock
 
 import imm_account
 import incentive_mm as imm
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install(imm)
 
 # The Saturday step-up verdict is a LIVE runtime file (run-logs/incentive-mm/
 # sat_mult_gate.json, written by imm_saturday_tracker.py and read at import).
@@ -388,7 +390,7 @@ def _clean_persist():
     for p in (imm.IncentiveMarketMaker.PERSIST_PATH,
               imm.IncentiveMarketMaker.ORDER_JOURNAL_PATH):
         try:
-            os.remove(p)
+            os.remove(imm_test_sandbox.refuse_live(p))
         except FileNotFoundError:
             pass
 from incentive_mm import (
@@ -30250,7 +30252,7 @@ class TestGuardSkipSink(unittest.TestCase):
         self._book(bot, 1200, 1200, yes_px="0.02", no_px="0.97")   # 2 x 3
         def listed(pmin, pmax):
             stop = datetime.now(timezone.utc) + timedelta(hours=6)
-            with open(imm.pvd_path(), "w", encoding="utf-8") as f:
+            with open(imm_test_sandbox.refuse_live(imm.pvd_path()), "w", encoding="utf-8") as f:
                 json.dump({"stop": stop.strftime("%Y-%m-%dT%H:%M:%SZ"), "markets": {self.T: {
                     "bid_max": 2, "ask_min": 3, "size": 200, "follow_book": True,
                     "price_min": pmin, "price_max": pmax}}}, f)
@@ -30259,7 +30261,7 @@ class TestGuardSkipSink(unittest.TestCase):
 
         def unlist():           # the list tests' own tearDown (TestPostVoteDeadBooks)
             try:
-                os.remove(imm.pvd_path())
+                os.remove(imm_test_sandbox.refuse_live(imm.pvd_path()))
             except FileNotFoundError:
                 pass
             imm._pvd_state["mtime"] = 0.0
@@ -36230,7 +36232,7 @@ class TestPoliticsNewsOffWaves(unittest.TestCase):
 
     def tearDown(self):
         try:
-            os.remove(imm.pvd_path())
+            os.remove(imm_test_sandbox.refuse_live(imm.pvd_path()))
         except FileNotFoundError:
             pass
         imm._pvd_state["mtime"] = 0.0
@@ -36240,7 +36242,7 @@ class TestPoliticsNewsOffWaves(unittest.TestCase):
 
     def _write(self, markets, stop=None):
         stop = stop or (datetime.now(timezone.utc) + timedelta(hours=6))
-        with open(imm.pvd_path(), "w", encoding="utf-8") as f:
+        with open(imm_test_sandbox.refuse_live(imm.pvd_path()), "w", encoding="utf-8") as f:
             json.dump({"stop": stop.strftime("%Y-%m-%dT%H:%M:%SZ"), "markets": markets}, f)
         imm._pvd_state["mtime"] = 0.0
         imm.load_pvd_markets()
@@ -47469,7 +47471,7 @@ class TestPostVoteDeadBooks(unittest.TestCase):
 
     def _write(self, markets, stop=None):
         stop = stop or (datetime.now(timezone.utc) + timedelta(hours=6))
-        with open(imm.pvd_path(), "w", encoding="utf-8") as f:
+        with open(imm_test_sandbox.refuse_live(imm.pvd_path()), "w", encoding="utf-8") as f:
             json.dump({"stop": stop.strftime("%Y-%m-%dT%H:%M:%SZ"),
                        "markets": markets}, f)
         imm._pvd_state["mtime"] = 0.0
@@ -47477,7 +47479,7 @@ class TestPostVoteDeadBooks(unittest.TestCase):
 
     def tearDown(self):
         try:
-            os.remove(imm.pvd_path())
+            os.remove(imm_test_sandbox.refuse_live(imm.pvd_path()))
         except FileNotFoundError:
             pass
         imm._pvd_state["mtime"] = 0.0
@@ -47499,7 +47501,7 @@ class TestPostVoteDeadBooks(unittest.TestCase):
                     stop=datetime.now(timezone.utc) - timedelta(minutes=1))
         self.assertIsNone(imm.pvd_entry(self.T))
         # the file gone: nothing listed, the force set back as it was
-        os.remove(imm.pvd_path())
+        os.remove(imm_test_sandbox.refuse_live(imm.pvd_path()))
         imm.load_pvd_markets()
         self.assertEqual(imm.PVD_MARKETS, {})
         self.assertEqual(imm.FORCE_EVENTS, base)
@@ -47875,7 +47877,10 @@ class TestPostVoteDeadBooks(unittest.TestCase):
             if pos:
                 bot.pnl.pos[self.T], bot.pnl.avg[self.T] = pos, 44.0
                 bot.client.positions[self.T] = pos
+            # the 1-contract rule this test was written for (the 100-contract
+            # default since 2026-11-28: the next test)
             with mock.patch.object(imm, "UNWIND_WAVES_HELD", held_rule), \
+                    mock.patch.object(imm, "WAVE_UNWIND_MIN_CONTRACTS", 1.0), \
                     mock.patch.object(imm, "log", lambda *a: None):
                 bot.run_cycle()
                 unwinds = (bot._unwinds(self.T), bot._unwinds_at_breakeven(self.T))
@@ -47924,6 +47929,70 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         _b, unwinds, rungs = cycle(new, 40.0)
         self.assertEqual(unwinds, (False, False))
         self.assertEqual({r[0] for r in rungs}, {"bid", "ask"})
+
+    def test_a_newer_waves_market_unwinds_only_from_100_contracts(self):
+        """Jack 2026-11-28: "if <100 contracts, can quote normally dont need to
+        go into unwind mode" -- under UNWIND_ONLY_WAVES a newer wave's market
+        holding under WAVE_UNWIND_MIN_CONTRACTS quotes exactly as it would with
+        no switch at all (the usual caps included); from 100 it rests only the
+        close for the whole position; a wave listed before the switch and a held
+        market outside the selection still close at any size"""
+        self.assertEqual(imm.WAVE_UNWIND_MIN_CONTRACTS, 100.0)
+        self.assertIn("WAVE_UNWIND_MIN_CONTRACTS", imm._CONFIG_CODE_KNOBS)
+        sw = imm.UNWIND_WAVES_ONLY_FILE
+        self.addCleanup(lambda: os.path.exists(sw) and os.remove(sw))
+        added = {"at": None}
+
+        def quotes(held, newer=True, min_ct=None):
+            _clean_persist()
+            entry = {"bid_max": 49, "ask_min": 51, "size": 200}
+            if newer and added["at"]:
+                entry["wave_added"] = added["at"]
+            self._write({self.T: entry})
+            b = IncentiveMarketMaker(client=FakeClient(), live=False)
+            if held:
+                b.pnl.pos[self.T], b.pnl.avg[self.T] = held, 44.0
+                b.client.positions[self.T] = held
+            knob = imm.WAVE_UNWIND_MIN_CONTRACTS if min_ct is None else min_ct
+            with mock.patch.object(imm, "WAVE_UNWIND_MIN_CONTRACTS", knob), \
+                    mock.patch.object(imm, "log", lambda *a: None):
+                b.run_cycle()
+                u = b._unwinds(self.T)
+            return b, u, sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                                for o in b.state.sim_orders.values() if o["ticker"] == self.T)
+
+        sizes = (40.0, -40.0, 99.0)
+        # no switch file: the usual quotes, the position caps included
+        normal = {h: quotes(h)[2] for h in sizes}
+        self.assertEqual({s for s, _p, _n in normal[40.0]}, {"bid", "ask"})
+        open(sw, "w").close()
+        added["at"] = datetime.fromtimestamp(os.path.getmtime(sw) + 3600,
+                                             timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for h in sizes:
+            _b, u, rest = quotes(h)
+            self.assertFalse(u, h)
+            self.assertEqual(rest, normal[h], h)
+        _b, u, rest = quotes(100.0)
+        self.assertTrue(u)
+        self.assertEqual([(s, n) for s, _p, n in rest], [("ask", 100.0)])
+        _b, u, rest = quotes(-150.0)
+        self.assertTrue(u)
+        self.assertEqual([(s, n) for s, _p, n in rest], [("bid", 150.0)])
+        # the knob at 1: the 11/11 rule, any position unwinds
+        _b, u, rest = quotes(40.0, min_ct=1.0)
+        self.assertTrue(u)
+        self.assertEqual([(s, n) for s, _p, n in rest], [("ask", 40.0)])
+        # a wave listed before the switch: still only the close at 40
+        _b, u, rest = quotes(40.0, newer=False)
+        self.assertEqual([(s, n) for s, _p, n in rest], [("ask", 40.0)])
+        # a held 40 the selection left out is still managed for its close
+        b, _u, _r = quotes(40.0)
+        b._wave_unwind.clear()
+        managed = {}
+        with mock.patch.object(imm, "log", lambda *a: None):
+            b._wave_unwind_manage(managed, {self.T: 40.0})
+        self.assertIn(self.T, managed)
+        self.assertTrue(b._unwinds(self.T))
 
     def test_lone_ref_guard_on_for_the_wave_list(self):
         """Jack 2026-11-08: "turn on lone ref guard for market-wave" -- a listed
@@ -48326,6 +48395,65 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         listed, rest, _l = orders(150.0, avg=70.0, unwind=True)
         self.assertEqual(listed, [("ask", 70, 150.0)])
         self.assertEqual(rest, [])
+
+    def test_wave_unwind_follows_the_touch_to_its_bound_on_the_grid(self):
+        """Jack 2026-11-26: "Fix both" -- the close follows the best outside price
+        up to the close clamp's bound (usual + 5c, or cost where that reaches
+        further), not usual + 3c; and a fractional price the grid has no tick
+        for goes to the whole cent the safe way (a bid down, an ask up)"""
+        Q = imm.Quote
+
+        def uq(qs, *a, **k):
+            return [(q.book_side, q.price_cents, q.price_exact, q.count)
+                    for q in imm.unwind_only_quotes(qs, *a, **k)]
+        lo = [Q(self.T, "bid", 10, 500), Q(self.T, "ask", 98, 200)]
+        # T10800 at 21:59Z 11/25: 323 YES sold at 93c, usual 88.5, the bid 92;
+        # the bound max(88.5 + 5, 93) floored = 93
+        be = imm.breakeven_whole_cent(imm.pvd_close_bound("bid", 88.5, 93.0, 5.0), "bid")
+        self.assertEqual(be, 93)
+        self.assertEqual(uq(lo, -323.0, touch=92, usual=88.5, breakeven=be, no_lead=92,
+                            price_step=0.01), [("bid", 92, None, 323)])
+        # ...and at 04:00Z 11/26, the bid 93: breakeven
+        self.assertEqual(uq(lo, -323.0, touch=93, usual=90.0, breakeven=93, no_lead=93,
+                            price_step=0.01), [("bid", 93, None, 323)])
+        # before: usual + 3c, the half cent sent as-is
+        self.assertEqual(uq(lo, -323.0, touch=92, usual=88.5, no_lead=92),
+                         [("bid", 91, 91.5, 323)])
+        # never past the bound, never leading
+        self.assertEqual(uq(lo, -323.0, touch=97, usual=88.5, breakeven=be, no_lead=97,
+                            price_step=0.01), [("bid", 93, None, 323)])
+        self.assertEqual(uq(lo, -323.0, touch=92, usual=88.5, breakeven=be, no_lead=90,
+                            price_step=0.01), [("bid", 90, None, 323)])
+        # an ask the same way: long 300 bought at 40, usual 47 -> bound min(42, 40) = 40
+        self.assertEqual(uq(lo, 300.0, touch=41, usual=47.0, breakeven=40, price_step=0.01),
+                         [("ask", 41, None, 300)])
+        self.assertEqual(uq(lo, 300.0, touch=41, usual=47.0), [("ask", 44, None, 300)])  # 3c alone
+        # with no breakeven the 3c step is unchanged
+        self.assertEqual(uq(lo, -300.0, touch=60, usual=44.0, price_step=0.01),
+                         [("bid", 47, None, 300)])
+        # THE HALF CENT: a whole-cent book, the 1c middle of a tapered one
+        self.assertEqual(uq(lo, -300.0, touch=20, usual=13.5, price_step=0.01),
+                         [("bid", 16, None, 300)])                 # USDMXN's 16.5c bid
+        self.assertEqual(uq(lo, -300.0, touch=20, usual=13.5, price_step=0.001),
+                         [("bid", 16, None, 300)])
+        self.assertEqual(uq(lo, 300.0, touch=60, usual=67.5, price_step=0.01),
+                         [("ask", 65, None, 300)])                 # the House-turnout 67.5c ask
+        # ...but a tapered book's 0.1c tails keep the exact price
+        tails = [Q(self.T, "bid", 2, 500), Q(self.T, "ask", 99, 200)]
+        self.assertEqual(uq(tails, -300.0, touch=8, usual=4.5, price_step=0.001),
+                         [("bid", 7, 7.5, 300)])
+        self.assertEqual(uq(tails, 300.0, touch=93, usual=96.5, price_step=0.001),
+                         [("ask", 94, 93.5, 300)])
+        # ...which a whole-cent book cannot rest: down / up
+        self.assertEqual(uq(tails, -300.0, touch=8, usual=4.5, price_step=0.01),
+                         [("bid", 7, None, 300)])
+        self.assertEqual(uq(tails, 300.0, touch=93, usual=96.5, price_step=0.01),
+                         [("ask", 94, None, 300)])
+        # a bid that floors to 0 rests nothing
+        half = [imm.replace(Q(self.T, "bid", 1, 500), price_cents=0, price_exact=0.5)]
+        self.assertEqual(uq(half, -300.0, touch=0.5, usual=0.5, price_step=0.01), [])
+        self.assertEqual(uq(half, -300.0, touch=0.5, usual=0.5, price_step=0.001),
+                         [("bid", 0, 0.5, 300)])
 
     def test_unwind_at_market_joins_the_book_past_cost(self):
         """Jack 2026-11-19 on KXUSDJPYEVENT-25NOV261500-T16150 (825 YES at 17c held at
@@ -48875,7 +49003,7 @@ class TestCheapSideBooks(unittest.TestCase):
 
     def test_load_bounds_and_the_wave_list_wins(self):
         base = imm.FORCE_EVENTS
-        with open(imm.pvd_path(), "w", encoding="utf-8") as f:
+        with open(imm_test_sandbox.refuse_live(imm.pvd_path()), "w", encoding="utf-8") as f:
             json.dump({"stop": (datetime.now(timezone.utc) + timedelta(hours=6)).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"), "markets": {self.T2: {"bid_max": 30, "ask_min": 70}}}, f)
         lines = []
@@ -48911,7 +49039,7 @@ class TestCheapSideBooks(unittest.TestCase):
         with mock.patch.object(imm, "CHEAP_MODE", "off"):
             self._write({self.T: {"side": "yes", "px": 2, "size": 1000}})
             self.assertIsNone(imm.cheap_entry(self.T))
-        os.remove(imm.pvd_path())
+        os.remove(imm_test_sandbox.refuse_live(imm.pvd_path()))
         os.remove(imm.cheap_path())
         imm.load_pvd_markets()
         self.assertEqual(imm.PVD_MARKETS, {})
@@ -48934,7 +49062,7 @@ class TestCheapSideBooks(unittest.TestCase):
         later = datetime.now(timezone.utc) + timedelta(hours=7)
         self.assertFalse(imm.forced_market(self.T, ev, later))
         # a WAVE entry in the event still forces the whole event...
-        with open(imm.pvd_path(), "w", encoding="utf-8") as f:
+        with open(imm_test_sandbox.refuse_live(imm.pvd_path()), "w", encoding="utf-8") as f:
             json.dump({"stop": (datetime.now(timezone.utc) + timedelta(hours=6)).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"), "markets": {self.T2: {"bid_max": 30, "ask_min": 70}}}, f)
         imm._pvd_state["mtime"] = 0.0
@@ -48942,7 +49070,7 @@ class TestCheapSideBooks(unittest.TestCase):
         self.assertIn(ev, imm.FORCE_EVENTS)
         self.assertTrue(imm.forced_market(sib, ev))
         # ...and once it is off the list, only the tail again
-        os.remove(imm.pvd_path())
+        os.remove(imm_test_sandbox.refuse_live(imm.pvd_path()))
         imm.load_pvd_markets()
         self.assertEqual(imm.FORCE_EVENTS, base)
         self.assertFalse(imm.forced_market(sib, ev))
@@ -50115,7 +50243,8 @@ class TestNationalNomineeFloor(unittest.TestCase):
         out, _m = imm.twin_check_quotes([q(self.T, "ask", 2, 200)], None, 2.2)
         self.assertEqual((out[0].price_cents, out[0].price_exact), (3, None))
 
-    def _cycle(self, mode, nat_bid="0.1500", fail=False, ceil="off", nat_ask=None):
+    def _cycle(self, mode, nat_bid="0.1500", fail=False, ceil="off", nat_ask=None,
+               adj=0.0, slack_frac=0.10):
         _clean_persist()
         test = self
         reads = []
@@ -50163,7 +50292,8 @@ class TestNationalNomineeFloor(unittest.TestCase):
                 mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", ceil), \
                 mock.patch.object(imm, "NATNOM_BID_CEIL_C", 6.0), \
                 mock.patch.object(imm, "NATNOM_EVENTS", {self.SER: self.NAT}), \
-                mock.patch.object(imm, "NATNOM_FLOOR_ADJ_C", 0.0), \
+                mock.patch.object(imm, "NATNOM_FLOOR_ADJ_C", adj), \
+                mock.patch.object(imm, "NATNOM_FLOOR_SLACK_FRAC", slack_frac), \
                 mock.patch.object(imm, "LONE_REF_GUARD_MODE", "off"), \
                 mock.patch.object(imm, "LEVELS", [(0, 20)]), \
                 mock.patch.object(imm, "MAX_JOIN_SPREAD_CENTS", 99), \
@@ -50197,6 +50327,52 @@ class TestNationalNomineeFloor(unittest.TestCase):
         self.assertEqual(bot._natnom_names.get(self.SER), {"RDES": "rondesantis"})
         # the national bids are read once a TTL, not every cycle
         self.assertLessEqual(reads.count(f"/events/{self.NAT}"), 2, reads)
+
+    def test_the_slack_is_at_most_a_tenth_of_the_national_bid(self):
+        """THE SLACK CAP (Jack 2026-11-29: "Yes, cap it"). 11/29 03:45-09:19Z a
+        buyer took our Buttigieg state asks at 4c, the 1.5c slack under his 5.5c
+        national bid, one state at a time: 3,525 contracts in 7 states."""
+        names = {"PBUT": "petebuttigieg", "MRUB": "marcorubio", "RDES": "rondesantis"}
+        px = {"petebuttigieg": ("KXPRESNOMD-28-PB", 5.5), "marcorubio": ("KXPRESNOMR-28-MR", 23.0),
+              "rondesantis": ("KXPRESNOMR-28-RDS", 15.0)}
+        f = imm.natnom_ask_floor
+        # a long shot: 10% of 5.5c is 0.55c, not 1.5c
+        self.assertEqual(f("KXDPRESPRIMARY-28FL-PBUT", names, px, adj=-1.5, slack_frac=0.10),
+                         (4.95, "KXPRESNOMD-28-PB", 5.5))
+        # the names the 1.5c was set for keep it (Rubio 23c), and 15c is the line
+        self.assertEqual(f("KXRPRESPRIMARY-28SC-MRUB", names, px, adj=-1.5, slack_frac=0.10)[0], 21.5)
+        self.assertEqual(f("KXRPRESPRIMARY-28AL-RDES", names, px, adj=-1.5, slack_frac=0.10)[0], 13.5)
+        # 0: the flat slack (the back-out); a positive or zero adjustment is left alone
+        self.assertEqual(f("KXDPRESPRIMARY-28FL-PBUT", names, px, adj=-1.5, slack_frac=0)[0], 4.0)
+        self.assertEqual(f("KXRPRESPRIMARY-28AL-RDES", names, px, adj=1, slack_frac=0.10)[0], 16.0)
+        self.assertEqual(f("KXRPRESPRIMARY-28AL-RDES", names, px, adj=0, slack_frac=0.10)[0], 15.0)
+        # the module's own default is the cap, read with the launcher's -1.5c
+        self.assertEqual(imm.NATNOM_FLOOR_SLACK_FRAC, 0.10)
+        with mock.patch.object(imm, "NATNOM_FLOOR_ADJ_C", -1.5):
+            self.assertEqual(f("KXDPRESPRIMARY-28FL-PBUT", names, px)[0], 4.95)
+        # the 4c ask that filled rests at 5c: a sub-penny rung on the 0.1c grid,
+        # a whole-cent rung the next cent up
+        q = imm.Quote
+        fl = f("KXDPRESPRIMARY-28FL-PBUT", names, px, adj=-1.5, slack_frac=0.10)[0]
+        out, moved = imm.twin_check_quotes(
+            [q("KXDPRESPRIMARY-28FL-PBUT", "ask", 5, 750, price_exact=4.3)], None, fl)
+        self.assertEqual((out[0].price_cents, out[0].price_exact), (5, None))
+        self.assertEqual(moved, {"ask": (4.3, 5.0)})
+        out, _m = imm.twin_check_quotes([q("KXDPRESPRIMARY-28FL-PBUT", "ask", 4, 750)], None, fl)
+        self.assertEqual((out[0].price_cents, out[0].price_exact), (5, None))
+
+    def test_the_cycle_rests_the_capped_floor_and_logs_the_slack_it_used(self):
+        # a 14.5c national bid: the flat 1.5c floors at 13c, where the 13c state
+        # ask already rests; capped at 1.45c the floor is 13.05c, so it goes to 14c
+        bot, rungs, lines, reads = self._cycle("on", nat_bid="0.1450", adj=-1.5, slack_frac=0.10)
+        self.assertEqual(rungs.get((self.T, "ask")), 14, (rungs, [s for s in lines if "nominee" in s]))
+        self.assertTrue(any(
+            "national nominee floor KXFOOPRIM-28AL-RDES ask: 13c -> 14c -- KXFOONOM-28-RDS "
+            "(the same name as the nominee) is bid 14.5c (-1.45c)" in s for s in lines),
+            [s for s in lines if "nominee" in s])
+        bot, rungs, lines, reads = self._cycle("on", nat_bid="0.1450", adj=-1.5, slack_frac=0.0)
+        self.assertEqual(rungs.get((self.T, "ask")), 13, rungs)
+        self.assertFalse(any("nominee floor KXFOOPRIM" in s for s in lines))
 
     def test_a_national_bid_under_the_state_book_moves_nothing(self):
         bot, rungs, lines, reads = self._cycle("on", nat_bid="0.1000")
@@ -51908,14 +52084,14 @@ class TestFxEventFair(unittest.TestCase):
 
     def _write(self, markets):
         stop = datetime.now(timezone.utc) + timedelta(hours=6)
-        with open(imm.pvd_path(), "w", encoding="utf-8") as f:
+        with open(imm_test_sandbox.refuse_live(imm.pvd_path()), "w", encoding="utf-8") as f:
             json.dump({"stop": stop.strftime("%Y-%m-%dT%H:%M:%SZ"), "markets": markets}, f)
         imm._pvd_state["mtime"] = 0.0
         imm.load_pvd_markets()
 
         def clean():
             try:
-                os.remove(imm.pvd_path())
+                os.remove(imm_test_sandbox.refuse_live(imm.pvd_path()))
             except FileNotFoundError:
                 pass
             imm._pvd_state["mtime"] = 0.0
@@ -53184,14 +53360,14 @@ class TestListedComboFair(unittest.TestCase):
             "markets": {t: {"event": ev, "outcome": "Republican", "bin": "0% to 10%",
                             "p": 0.076, "p_lo": 0.064, "p_hi": 0.092, "ts": now,
                             "hold_until": None, "cut": False}}}
-        with open(imm.pvd_path(), "w", encoding="utf-8") as f:
+        with open(imm_test_sandbox.refuse_live(imm.pvd_path()), "w", encoding="utf-8") as f:
             json.dump({"stop": (datetime.now(timezone.utc) + timedelta(hours=6)).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"),
                        "markets": {t: {"bid_max": 8, "ask_min": 9, "size": 200}}}, f)
 
         def unlist():
             try:
-                os.remove(imm.pvd_path())
+                os.remove(imm_test_sandbox.refuse_live(imm.pvd_path()))
             except FileNotFoundError:
                 pass
             imm._pvd_state["mtime"] = 0.0
