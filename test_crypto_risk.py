@@ -136,12 +136,14 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(v2["unreadable"], ["status_ETH.json"])
         self.assertEqual(v2["all"]["all-10"], v["all"]["all-10"])
 
-    def test_the_gate_splits_the_room_and_cuts_only_what_adds_loss(self):
+    def test_the_gate_gives_each_bot_the_whole_room_and_cuts_only_what_adds_loss(self):
         view = {"coin": {"BTC": self._pnl(coinm10=-440.0)}, "all": self._pnl(allm10=-1100.0),
                 "live": {"BTC": 4}, "live_total": 20, "stale": [], "missing": []}
         g = cr.Gate("BTC", view, 1.0, gate_mode="on")
-        self.assertAlmostEqual(g.rem["coin-10"], (500.0 - 440.0) / 4)
-        self.assertAlmostEqual(g.rem["all-10"], (1200.0 - 1100.0) / 20)
+        # no split across the 4 BTC bots or the 20 live ones (Jack 2026-11-30:
+        # "Yes, match backtest")
+        self.assertAlmostEqual(g.rem["coin-10"], 500.0 - 440.0)
+        self.assertAlmostEqual(g.rem["all-10"], 1200.0 - 1100.0)
         fn = _fn()
         pc = cr.per_contract(fn, 60000.0, 1.0)
         # selling YES on "how low" loses in a crash: cut to the room left

@@ -29,12 +29,18 @@ HOW IT RUNS. No new process and no API calls. Each bot prices its own legs
 every cycle (exposure) and writes the result into the status file it
 already writes ("risk" block, publish_block). Before quoting, it reads every
 crypto bot's status file (fleet_view, its own entry replaced by this
-cycle's numbers) and builds a Gate: the room left under each limit, split
-evenly across the live bots that can add to it (4 a coin; all live bots for
-the all-coins limits) so 31 bots reading one snapshot cannot all spend the
-same dollars. Gate.room(side) caps a market's buy or sell room to what the
-remaining loss allows if the whole ladder fills, the way the per-event
-$-at-risk cap already does; an order that shrinks a position is never cut.
+cycle's numbers) and builds a Gate: the room left under each limit, the
+whole of it for every bot (Jack 2026-11-30: "Yes, match backtest"). The
+first live version split it across the live bots (4 a coin, all 31 for the
+all-coins limits) so bots reading one snapshot could not spend the same
+dollars; at 59% of the all-coins limit that left ~$16 a bot a cycle and cut
+54% of the weekly / annual quoting room, where the backtest, which had no
+split, bound on 11 of 151 days. Without it, the worst overshoot is one
+cycle's fills (30-60 s) before every bot recomputes from actual positions.
+Gate.room(side) caps a market's buy or sell room to what the remaining loss
+allows if its whole ladder fills, and Gate.commit spends that room so the
+bot's later markets see less, the way the per-event $-at-risk cap already
+works; an order that shrinks a position is never cut.
 A bot whose status is stale still counts at its last numbers (its positions
 still exist) and is listed in view["stale"].
 
@@ -255,8 +261,7 @@ def fleet_view(dirs: Optional[List[str]] = None, now_utc: Optional[datetime] = N
     "stale": [(status file, age s)], "missing": [status files with no risk
     block]}. `replace` = (this bot's status path, this cycle's block) puts
     the caller's fresh numbers in place of what it wrote last cycle. A stale
-    bot still counts at its last numbers; only fresh ones count as live for
-    the room split."""
+    bot still counts at its last numbers; "live" counts the fresh ones."""
     now_utc = now_utc or datetime.now(timezone.utc)
     coin: Dict[str, Dict[str, float]] = {}
     allv = {s: 0.0 for s in SCENARIOS}
@@ -344,9 +349,9 @@ def usage(view: dict) -> List[dict]:
 
 class Gate:
     """One bot's room under the fleet limits for one cycle. rem[scen] is the
-    $ of further loss this bot may add in that scenario: (limit - the
-    scope's current loss) split across the live bots of the scope (this one
-    counted at least once)."""
+    $ of further loss this bot may add in that scenario: the limit less the
+    scope's current loss (the coin's, or all coins'), not split across bots
+    (Jack 2026-11-30: "Yes, match backtest")."""
 
     def __init__(self, asset: str, view: dict, beta: float, gate_mode: Optional[str] = None):
         self.asset, self.beta = asset, beta
@@ -354,11 +359,9 @@ class Gate:
         self.rem: Dict[str, float] = {}
         self.cuts: List[str] = []
         c = view["coin"].get(asset) or {s: 0.0 for s in SCENARIOS}
-        n_coin = max(1, view["live"].get(asset, 0))
-        n_all = max(1, view["live_total"])
         for s, (scope, _m, limit) in SCENARIOS.items():
             pnl = c[s] if scope == "coin" else view["all"][s]
-            self.rem[s] = (limit + pnl) / (n_coin if scope == "coin" else n_all)
+            self.rem[s] = limit + pnl
 
     def room(self, fn: PriceFn, spot: float, pos: float, side: str) -> Tuple[float, Optional[str]]:
         """(contracts this side may add, the binding scenario or None) for one
