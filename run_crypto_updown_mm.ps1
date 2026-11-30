@@ -31,16 +31,17 @@ New-Item -ItemType Directory -Force (Join-Path $Repo "run-logs\crypto-touch") | 
 $env:CUD_POLL_SECS = $PollSecs
 $env:PYTHONIOENCODING = "utf-8"
 # The fleet-wide risk gate (crypto_risk.py, Jack 2026-11-30: "$300 per coin,
-# $800 on 10%, $2000 on 20%"): CRYPTO_RISK_GATE off | dry | on, and its limits
+# $800 on 10%, $2000 on 20%", raised the same day: "raise to $500 per coin, $1.2k for all
+# coins. then go live"): CRYPTO_RISK_GATE off | dry | on (on), and its limits
 # -- the $ the whole crypto book may lose on a +-10% move in one coin, and on
 # BTC +-10% / +-20% with every coin scaled by its 90-day beta. Dry logs what
-# on would cut and quotes as before. Same values in all three crypto launchers.
-$RiskGate = "dry"
+# on would cut and quotes as before; on cuts. Same values in all three crypto launchers.
+$RiskGate = "on"
 $env:CRYPTO_RISK_GATE = $RiskGate
-$env:CRYPTO_RISK_COIN_10 = "300"
-$env:CRYPTO_RISK_ALL_10 = "800"
+$env:CRYPTO_RISK_COIN_10 = "500"
+$env:CRYPTO_RISK_ALL_10 = "1200"
 $env:CRYPTO_RISK_ALL_20 = "2000"
-$RiskEnv = "set CRYPTO_RISK_GATE=$RiskGate&& set CRYPTO_RISK_COIN_10=300&& set CRYPTO_RISK_ALL_10=800&& set CRYPTO_RISK_ALL_20=2000&& "
+$RiskEnv = "set CRYPTO_RISK_GATE=$RiskGate&& set CRYPTO_RISK_COIN_10=500&& set CRYPTO_RISK_ALL_10=1200&& set CRYPTO_RISK_ALL_20=2000&& "
 # Task Scheduler sessions can lack APPDATA, which hides pip --user installs.
 # Set PYTHONPATH inside the cmd line below — env set here has not reliably
 # reached python under the task context.

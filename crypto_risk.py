@@ -12,9 +12,10 @@ strikes pay out in a crash, which only a scenario loss sees.
 
 THE SCENARIOS (Jack 2026-11-30: "$300 per coin, $800 on 10%, $2000 on 20%",
 and to "scaling each coin by its 90-day move relative to BTC": "yes do
-this"):
-  coin-10 / coin+10   that coin alone moves -10% / +10%      limit $300 a coin
-  all-10  / all+10    BTC -10% / +10%, each coin x its beta  limit $800
+this"; then "raise to $500 per coin, $1.2k for all coins. then go live" --
+the all-coins +-10% limit; +-20% stays $2,000):
+  coin-10 / coin+10   that coin alone moves -10% / +10%      limit $500 a coin
+  all-10  / all+10    BTC -10% / +10%, each coin x its beta  limit $1,200
   all-20  / all+20    BTC -20% / +20%, each coin x its beta  limit $2,000
 A coin's beta is its 90-day daily log-return beta to BTC, from the fleet's
 own Kraken daily candle cache (BTC = 1). Every held market is repriced
@@ -50,8 +51,8 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 MODE = (os.environ.get("CRYPTO_RISK_GATE") or "dry").strip().lower()
-LIMIT_COIN_10 = float(os.environ.get("CRYPTO_RISK_COIN_10") or 300.0)
-LIMIT_ALL_10 = float(os.environ.get("CRYPTO_RISK_ALL_10") or 800.0)
+LIMIT_COIN_10 = float(os.environ.get("CRYPTO_RISK_COIN_10") or 500.0)
+LIMIT_ALL_10 = float(os.environ.get("CRYPTO_RISK_ALL_10") or 1200.0)
 LIMIT_ALL_20 = float(os.environ.get("CRYPTO_RISK_ALL_20") or 2000.0)
 BETA_DAYS = 90
 BETA_MIN_POINTS = 30

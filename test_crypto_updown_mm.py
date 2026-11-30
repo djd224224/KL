@@ -1508,7 +1508,7 @@ class TestRiskGateUpdown(unittest.TestCase):
         return b, sides
 
     def test_publishes_and_on_cuts_the_long_side(self):
-        blown = {"coin-10": -400.0}
+        blown = {"coin-10": -600.0}
         _b, off = self._run("off", blown)
         b, on = self._run("on", blown)
         self.assertGreater(off.get("bid", 0), 0)

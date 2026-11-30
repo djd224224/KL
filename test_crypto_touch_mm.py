@@ -1976,7 +1976,7 @@ class TestRiskGateMonthly(unittest.TestCase):
         self.assertLess(r["pnl"]["coin+10"], 0)
 
     def test_on_cuts_the_long_side_when_sol_minus_10_is_blown(self):
-        blown = {"coin-10": -400.0}                      # SOL already loses $400 on -10%
+        blown = {"coin-10": -600.0}                      # SOL already loses $600 on -10%
         _b, off, _ = self._run("off", other=blown)
         _b, on, _ = self._run("on", other=blown)
         _b, dry, lines = self._run("dry", other=blown)

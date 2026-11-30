@@ -723,7 +723,7 @@ class TestRiskGateAnnual(unittest.TestCase):
         self.assertGreater(r["pnl"]["coin+10"], 0)
 
     def test_on_cuts_the_side_that_adds_to_a_blown_limit_and_dry_only_says_so(self):
-        blown = {"coin-10": -400.0}                      # BTC already loses $400 on -10%
+        blown = {"coin-10": -600.0}                      # BTC already loses $600 on -10%
         off = self._sides(self._run({}, "off", blown)[0])
         on = self._sides(self._run({}, "on", blown)[0])
         b_dry, lines = self._run({}, "dry", blown)
@@ -736,12 +736,12 @@ class TestRiskGateAnnual(unittest.TestCase):
             self.assertEqual(on.get(k, 0), off.get(k, 0), k)
         self.assertEqual(self._sides(b_dry), off)        # dry quotes as off...
         self.assertTrue(any("risk gate (dry)" in ln for ln in lines))      # ...says what on cuts
-        self.assertTrue(any("BTC coin-10 loses $400 of $300" in ln for ln in lines))
+        self.assertTrue(any("BTC coin-10 loses $600 of $500" in ln for ln in lines))
 
     def test_a_shrinking_order_is_never_cut(self):
         # BTC already loses $400 if it RISES 10%: a "how high" YES sale adds
         # to that loss, but selling a held long only shrinks the position
-        blown = {"coin+10": -400.0}
+        blown = {"coin+10": -600.0}
         flat = self._sides(self._run({}, "on", blown)[0])
         held = self._sides(self._run({EV_MAXY: {self.T_MAX: 30.0}}, "on", blown)[0])
         self.assertEqual(flat.get((EV_MAXY, "ask"), 0), 0)
@@ -749,7 +749,7 @@ class TestRiskGateAnnual(unittest.TestCase):
         self.assertLessEqual(held[(EV_MAXY, "ask")], 30)
 
     def test_a_gate_failure_quotes_as_if_off(self):
-        blown = {"coin-10": -400.0}
+        blown = {"coin-10": -600.0}
         off = self._sides(self._run({}, "off", blown)[0])
         with mock.patch.object(crypto_risk.Gate, "apply", side_effect=RuntimeError("boom")):
             b, lines = self._run({}, "on", blown)

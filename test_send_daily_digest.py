@@ -576,21 +576,21 @@ class DirectionTests(_DigestTest):
         self.assertEqual(self.dd.direction_word(-0.6), "SHORT")
         self.assertIn("No open positions", "".join(self.dd.direction_html({})))
         scen = {k: 0.0 for k in self.dd._risk.SCENARIOS}
-        scen.update({"coin-10": -412.0, "coin+10": 38.0, "all-10": -450.0, "all-20": -2100.0})
+        scen.update({"coin-10": -612.0, "coin+10": 38.0, "all-10": -480.0, "all-20": -2100.0})
         one = {"BTC": {"tenor": {"annual": -3.0}, "cells": {"annual": -3.0}, "total": -3.0,
                        "scen": scen, "spot": 60000.0, "beta": 1.0, "unpriced": []}}
         text = "\n".join(self.dd.direction_text(one))
         self.assertIn("All coins together: SHORT -3.00 per 1%", text)
         self.assertIn("BTC    SHORT", text)
-        # Jack 2026-11-30: "$300 per coin, $800 on 10%, $2000 on 20%"
+        # Jack 2026-11-30: "raise to $500 per coin, $1.2k for all coins" ($2,000 at 20%)
         self.assertEqual(self.dd.limit_breaches(one),
-                         ["BTC loses $412 if BTC falls 10% (limit $300)",
+                         ["BTC loses $612 if BTC falls 10% (limit $500)",
                           "all coins lose $2,100 if BTC falls 20% and the rest move their beta (limit $2,000)"])
-        self.assertIn("OVER: BTC loses $412", text)
+        self.assertIn("OVER: BTC loses $612", text)
         html = "".join(self.dd.direction_html(one))
-        self.assertIn("over $300", html)
+        self.assertIn("over $500", html)
         self.assertIn("over $2,000", html)
-        self.assertIn("56% of $800", html)                           # all coins -10%: 450 of 800
+        self.assertIn("40% of $1,200", html)                         # all coins -10%: 480 of 1,200
 
 
 if __name__ == "__main__":

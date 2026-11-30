@@ -1,5 +1,6 @@
 """Tests for crypto_risk, the crypto fleet's shared risk gate (Jack
-2026-11-30: "$300 per coin, $800 on 10%, $2000 on 20%", each coin scaled by
+2026-11-30: "$300 per coin, $800 on 10%, $2000 on 20%", raised to "$500 per
+coin, $1.2k for all coins" the same day, each coin scaled by
 its 90-day beta to BTC). Every file this writes is in a temp dir."""
 import json
 import math
@@ -33,8 +34,8 @@ def _fn(market=MIN50, kind="touch_min", spot=60000.0, sigma=0.03, extreme=None):
 class ScenarioTests(unittest.TestCase):
     def test_the_limits_and_moves_are_jacks(self):
         self.assertEqual({s: (sc, m, lim) for s, (sc, m, lim) in cr.SCENARIOS.items()},
-                         {"coin-10": ("coin", -0.10, 300.0), "coin+10": ("coin", 0.10, 300.0),
-                          "all-10": ("all", -0.10, 800.0), "all+10": ("all", 0.10, 800.0),
+                         {"coin-10": ("coin", -0.10, 500.0), "coin+10": ("coin", 0.10, 500.0),
+                          "all-10": ("all", -0.10, 1200.0), "all+10": ("all", 0.10, 1200.0),
                           "all-20": ("all", -0.20, 2000.0), "all+20": ("all", 0.20, 2000.0)})
         self.assertEqual(cr.coin_move("coin-10", 2.0), -0.10)       # a coin's own move: no beta
         self.assertAlmostEqual(cr.coin_move("all-20", 1.5), -0.30)  # all coins: BTC's move x beta
@@ -136,11 +137,11 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(v2["all"]["all-10"], v["all"]["all-10"])
 
     def test_the_gate_splits_the_room_and_cuts_only_what_adds_loss(self):
-        view = {"coin": {"BTC": self._pnl(coinm10=-240.0)}, "all": self._pnl(allm10=-400.0),
+        view = {"coin": {"BTC": self._pnl(coinm10=-440.0)}, "all": self._pnl(allm10=-1100.0),
                 "live": {"BTC": 4}, "live_total": 20, "stale": [], "missing": []}
         g = cr.Gate("BTC", view, 1.0, gate_mode="on")
-        self.assertAlmostEqual(g.rem["coin-10"], (300.0 - 240.0) / 4)
-        self.assertAlmostEqual(g.rem["all-10"], (800.0 - 400.0) / 20)
+        self.assertAlmostEqual(g.rem["coin-10"], (500.0 - 440.0) / 4)
+        self.assertAlmostEqual(g.rem["all-10"], (1200.0 - 1100.0) / 20)
         fn = _fn()
         pc = cr.per_contract(fn, 60000.0, 1.0)
         # selling YES on "how low" loses in a crash: cut to the room left
@@ -156,14 +157,15 @@ class FleetTests(unittest.TestCase):
         # a short of 500 may always buy back; a long of 40 may always sell
         self.assertEqual(g.room(fn, 60000.0, 40.0, "sell")[0], max(want, 40.0))
         b, s, notes = g.apply(fn, 60000.0, 0.0, 300.0, 300.0, "T")
-        self.assertEqual((round(b, 6), round(s, 6)), (round(r_buy, 6), round(want, 6)))
-        self.assertEqual([n.split(" room")[0] for n in notes], ["risk gate buy", "risk gate sell"])
+        self.assertEqual((round(b, 6), round(s, 6)), (round(min(300.0, r_buy), 6), round(want, 6)))
+        self.assertEqual([n.split(" room")[0] for n in notes],
+                         (["risk gate buy"] if r_buy < 300.0 else []) + ["risk gate sell"])
         self.assertEqual(g.apply(fn, 60000.0, 0.0, 10.0, 10.0, "T")[:2], (10.0, 10.0))  # under the room
         g.commit(fn, 60000.0, "sell", want)               # spends the room
         self.assertLess(g.room(fn, 60000.0, 0.0, "sell")[0], 1e-6)
 
     def test_dry_and_off_leave_the_rooms(self):
-        view = {"coin": {"BTC": self._pnl(coinm10=-400.0)}, "all": self._pnl(), "live": {"BTC": 1},
+        view = {"coin": {"BTC": self._pnl(coinm10=-600.0)}, "all": self._pnl(), "live": {"BTC": 1},
                 "live_total": 1, "stale": [], "missing": []}
         fn = _fn()
         b, s, notes = cr.Gate("BTC", view, 1.0, gate_mode="dry").apply(fn, 60000.0, 0.0, 50.0, 50.0, "T")
@@ -172,7 +174,7 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(cr.Gate("BTC", view, 1.0, gate_mode="off").apply(fn, 60000.0, 0.0, 50.0, 50.0),
                          (50.0, 50.0, []))
         line = cr.Gate("BTC", view, 1.0, gate_mode="dry").summary(view)
-        self.assertIn("BTC coin-10 loses $400 of $300", line)
+        self.assertIn("BTC coin-10 loses $600 of $500", line)
 
     def test_the_publish_block_and_mode(self):
         fn = _fn()
