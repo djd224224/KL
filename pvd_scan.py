@@ -44,6 +44,10 @@ import collections
 import json
 import math
 import os
+
+# A reader (the bot, a wave dashboard) holding the target makes os.replace fail on Windows;
+# 40 wave passes lost their list write that way by 11/25 (Jack 2026-11-25: "Yes, add the retry").
+from replace_retry import replace_retry  # noqa: E402
 import sys
 import threading
 import time
@@ -110,6 +114,32 @@ CUSH = {"dead": 2, "live": 5}
 CHEAP_TIERS = sorted((float(c), float(x)) for c, x in (
     p.split(":") for p in os.environ.get("PVD_SCAN_CHEAP_TIERS", "").split(",") if ":" in p))
 TIER_SKIP = {s.strip() for s in os.environ.get("PVD_SCAN_TIER_SKIP", "").split(",") if s.strip()}
+# ...AND A SERIES' OWN TIERS (Jack 2026-11-28 on KXPRESSTATE's relight: "30x <=5c, 20x 5-15c,
+# 10x 15-30c, x1 30+", the rest of w1111-elec2028 on the wave's tiers). The tune rests a side of a
+# series with its own --series-tier SERIES:SIDE:C:X list at the first of THOSE tiers that fits, then
+# the wave's --cheap-tiers; the scan judged it at the wave's tiers alone, so it would list a
+# KXPRESSTATE market on a 5-7.5c bid at x60 that rests x20. PVD_SCAN_SERIES_TIERS (scan_cmd passes
+# the group's --series-tier values, comma-joined): {(series, "bid" / "ask"): [(C, X), ...]}.
+SERIES_TIERS = {}
+for _p in os.environ.get("PVD_SCAN_SERIES_TIERS", "").split(","):
+    if _p.count(":") == 3:
+        _s, _sd, _c, _x = (q.strip() for q in _p.split(":"))
+        SERIES_TIERS.setdefault((_s, _sd), []).append((float(_c), float(_x)))
+for _v in SERIES_TIERS.values():
+    _v.sort()
+# ...AND THE SIZES AS THE TUNE RESTS THEM (Jack 2026-11-25: "yes fix the scan"). The tune rests a
+# side whose touch ties up >= C c a contract at N (its --side-cap SERIES:C:N: elec2028 ALL:90.01:300,
+# its Jeffries and w1111-w28's KXTRUMPNOMNUM at 0), whatever the size or multiple, and picks a
+# side's cheap tier by its /markets touch to 0.1c. The scan judged every side at the bank max x
+# tier x multiple, tiered off a book floored to the cent: on 11/25 the 28 elec2028 strikes it sized
+# up to x1.25-x2.5 were modelled at $1.11-1.30 each with their 92-99c YES asks at 375-750 (the tune
+# rests 300) and two 5.1-5.4c bids at the <= 5c tier (x15; the tune: x6.75); an hour after the
+# bank step, 14 of the 26 judged projected under $1 ($0.64-0.97). Now every size the scan judges
+# is capped as the tune caps it (cap_for), its tiers read the touch's own price (touch_costs), and
+# a side capped at 0 earns nothing in the model. PVD_SCAN_SIDE_CAPS: scan_cmd passes the group's
+# --side-cap values, in order (the first that matches a side holds it, as in the tune).
+SIDE_CAPS = [(s.strip(), float(c), int(float(n))) for s, c, n in (
+    p.split(":") for p in os.environ.get("PVD_SCAN_SIDE_CAPS", "").split(",") if p.count(":") == 2)]
 # ...JUDGED AT THE WAVE'S OWN PRICES TOO: a side was "quotable" only at 3-97c and its
 # kind's cushion (dead 2c / live 5c) off the last trade, so a 1-2c long-shot side --
 # the cheap side the tiers size up -- never counted (11/11: 195 "no quotable side" on
@@ -137,14 +167,162 @@ MULT_FILE = os.environ.get("PVD_SCAN_MULT_FILE", "").strip() or None
 MAX_MULT = float(os.environ.get("PVD_SCAN_MAX_MULT", "1") or 1) if MULT_FILE else 1.0
 MULT_BASE = int(float(os.environ.get("PVD_SCAN_MULT_BASE", "0") or 0))
 MULT_STEP = 0.25
+# RELIGHT CARRY (Jack 2026-11-23, ahead of the w1113-fxmetals relight of two new December
+# events: "also on relights -- size based on where those events ended. update market-wave
+# skill according to that"). Before it, every new period started over: a relit market kept
+# its multiple in the multiples file but was JUDGED for listing at 1-2x (so a strike that had
+# ended at x5 could be denied "under bar"), and a market new to the wave -- a new event of a
+# listed series -- started at x1 and climbed back through the floor check for hours, while
+# the last period's strikes of the same series had ended at a median x4.5-5 (GBP / JPY / MXN
+# 11/22, AUD 11/15). Now, with PVD_SCAN_CARRY=1 (pvd_waves.py scan_cmd: on wherever the wave
+# has a multiples file, `set NAME relight_carry off` to stop it, PVD_SCAN_CARRY=0 everywhere):
+#   * a market the multiples file holds (above 1) starts at its own multiple: where it ended;
+#   * a market new to the list starts where its SERIES' markets ended: the median multiple of
+#     the series' last ended period on this list (markets on at its end; offs and pinned
+#     markets don't count), matched on the cost of the market's cheaper quotable side by the
+#     wave's cheap-tier edges and the 25c tier reach -- so bank max x tier x multiple carries
+#     the size a side of that cost ended at -- or the series' median where that bucket has
+#     fewer than CARRY_MIN_N markets; never above CARRY_MAX (the floor check's cap);
+#   * a market that ended at x1, or OFF (a 0: Jack's "Keep them off"), starts as it ended.
+# The scan judges the bar AT the carried size (bank max x tier x carry; up to scan_max_mult
+# above it if still under) and writes the multiple into the multiples file (never lowering
+# one, never lifting an off); the bank step, the floor check and the tier reach go on from
+# there. The bot's own first hour on a market (base size within 10c of its fair) is unchanged.
+CARRY = os.environ.get("PVD_SCAN_CARRY", "") == "1"
+CARRY_MIN_N = 5
+CARRY_MAX = 5.0
+CARRY_PERIOD_H = 12.0        # one "period": entries ending within this of the series' last ended stop
+CARRY_REACH_C = 25.0         # the floor check's tier reach edge (pvd_wave_pace.TIER_REACH_MAX)
 
 
-def tier_mult(cost: float) -> float:
-    """The wave's cheap-tier multiple for a side whose fill ties up `cost` c a contract."""
-    for c, x in CHEAP_TIERS:
+def tier_mult(cost: float, series: str = "", side: str = "") -> float:
+    """The cheap-tier multiple for a side whose fill ties up `cost` c a contract: the series'
+    own tiers for that side first (SERIES_TIERS), then the wave's -- the tune's order."""
+    for c, x in SERIES_TIERS.get((series, side), []) + CHEAP_TIERS:
         if cost <= c:
             return x
     return 1.0
+
+
+def cheap_cost(bid, ask):
+    """What a contract of the cheaper side ties up (c): a bid its price, an ask 100 - its
+    price; None with neither side."""
+    xs = [float(c) for c in ((bid if bid else None), (100 - ask if ask else None)) if c is not None and c > 0]
+    return min(xs) if xs else None
+
+
+def carry_bucket(cost: float) -> float:
+    """The cost bucket the relight carry matches on (its upper edge, c): the wave's cheap-tier
+    edges, then the tier reach, then the rest (100)."""
+    for e in sorted({c for c, _x in CHEAP_TIERS} | {CARRY_REACH_C}):
+        if cost <= e:
+            return e
+    return 100.0
+
+
+def _entry_cost(e: dict):
+    """The cheaper side's cost on an entry's last touch the tune anchored on (else its book)."""
+    tb = e.get("anchor_touch")
+    if isinstance(tb, (list, tuple)) and len(tb) == 2:
+        return cheap_cost(tb[0], tb[1])
+    try:
+        b, a = (float(x) for x in str(e.get("book") or "").split("x"))
+        return cheap_cost(b, a)
+    except ValueError:
+        return None
+
+
+def relight_carry(L: dict, now, mults: dict) -> dict:
+    """RELIGHT CARRY: {series: {"stop", "all": (median, n), "b": {bucket: (median, n)}}} --
+    where each series' markets on the list ended its last ended period (entries stopping
+    within CARRY_PERIOD_H of the series' latest stop before now), at their multiples-file
+    multiple (none = x1); offs (0) and pinned markets are left out."""
+    import statistics
+    ended = collections.defaultdict(list)
+    for t, e in L.items():
+        try:
+            st = ts(e["stop"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if st <= now:
+            ended[t.split("-")[0]].append((st, t, e))
+    out = {}
+    for s, rows in ended.items():
+        last = max(st for st, _t, _e in rows)
+        xs, by = [], collections.defaultdict(list)
+        for st, t, e in rows:
+            if (last - st).total_seconds() > CARRY_PERIOD_H * 3600 or e.get("pinned"):
+                continue
+            m = float(mults.get(t, 1.0))
+            if m <= 0:
+                continue
+            xs.append(m)
+            c = _entry_cost(e)
+            if c is not None:
+                by[carry_bucket(c)].append(m)
+        if xs:
+            out[s] = {"stop": zs(last), "all": (statistics.median(xs), len(xs)),
+                      "b": {k: (statistics.median(v), len(v)) for k, v in by.items()}}
+    return out
+
+
+def carry_for(t: str, L: dict, mults: dict, table: dict, cost) -> tuple:
+    """(multiple, why) the relight carry starts market t at: its own multiple when the
+    multiples file holds one above 1, its series' ended period when it is new to the list,
+    else (1.0, None). An off (0) is never carried (the tune keeps it off)."""
+    own = mults.get(t)
+    if own is not None:
+        own = float(own)
+        return (own, f"its own x{own:g} where it ended") if own > 1.0 else (1.0, None)
+    if t in L:
+        return 1.0, None                        # ended at x1: starts at x1
+    row = table.get(t.split("-")[0])
+    if not row:
+        return 1.0, None
+    m, n, how = row["all"][0], row["all"][1], "every cost"
+    if cost is not None:
+        b = carry_bucket(cost)
+        bm = row["b"].get(b)
+        if bm and bm[1] >= CARRY_MIN_N:
+            m, n, how = bm[0], bm[1], (f"a cheap side <= {b:g}c" if b < 100 else f"a cheap side over {CARRY_REACH_C:g}c")
+    m = min(float(m), CARRY_MAX)
+    if m <= 1.0:
+        return 1.0, None
+    return m, (f"{t.split('-')[0]}'s markets ended {row['stop'][:16]}Z at a median x{m:g} "
+               f"({n} with {how})")
+
+
+def cap_for(t: str, cost):
+    """N where the wave's --side-cap SERIES:C:N holds a side whose touch ties up `cost` c a
+    contract (the first cap that matches, as the tune takes them); None = not capped."""
+    if cost is None:
+        return None
+    for s, c, n in SIDE_CAPS:
+        if (s in ("ALL", "*") or t.split("-")[0] == s) and cost >= c:
+            return n
+    return None
+
+
+def touch_costs(ob: dict, yb: int, nb: int) -> tuple:
+    """(bid cost, ask cost) in c at the external touch, to 0.1c -- what the tune prices its
+    cheap tiers and side caps on (its /markets touch: the best YES bid; 100 - the best YES ask
+    = the best NO bid). incentive_mm.orderbook_levels floors a sub-penny book to the cent, so a
+    5.4c bid read 5 here (the <= 5c tier) while the tune saw 5.4 (the <= 15c tier). Takes the
+    best raw level inside the touch's own cent (yb / nb: the external best YES / NO bid, whole
+    cents); the cent itself on a whole-cent book or a book without raw levels."""
+    fp = (ob or {}).get("orderbook_fp") or {}
+
+    def best(levels, cent):
+        xs = []
+        for p, q in levels or []:
+            try:
+                c, qq = round(float(p) * 100, 4), float(q)
+            except (TypeError, ValueError):
+                continue
+            if qq > 0 and math.floor(c) == cent:
+                xs.append(c)
+        return max(xs) if xs else float(cent)
+    return best(fp.get("yes_dollars"), yb), best(fp.get("no_dollars"), nb)
 
 import incentive_mm as imm                      # noqa: E402  (reads only: membership, voting days, scoring)
 import kalshi_reads                              # noqa: E402
@@ -347,7 +525,10 @@ def scan(write: bool) -> int:
                 e["bid_size"] = x["bs"]
             if x["as_"] != x["size"]:
                 e["ask_size"] = x["as_"]
-            if x.get("sized"):
+            if x.get("carried"):
+                e["relight_carry"] = (f"scan {stamp}: x{x['mult']:g} of the bank max {MULT_BASE} -> "
+                                      f"{x['sized'][0]}/{x['sized'][1]}: {x['carried']} (the multiples file holds it)")
+            elif x.get("sized"):
                 e["scan_mult"] = (f"x{x['mult']:g} of the bank max {MULT_BASE} -> {x['sized'][0]}/"
                                   f"{x['sized'][1]} clears ${BAR:.2f} (the multiples file holds it)")
             if old.get("no_losing_side"):
@@ -370,7 +551,7 @@ def scan(write: bool) -> int:
         tmp = LIST + ".scan.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(cur, fh, indent=1, sort_keys=True)
-        os.replace(tmp, LIST)
+        replace_retry(tmp, LIST)
         log(f"WROTE {len(taken)} entries -> {LIST} (now {len(L)} listed)")
         write_multiples(taken)
     elif not write:
@@ -379,7 +560,7 @@ def scan(write: bool) -> int:
     if write:
         with open(LAST + ".tmp", "w", encoding="utf-8") as fh:
             json.dump(summary, fh, indent=1)
-        os.replace(LAST + ".tmp", LAST)
+        replace_retry(LAST + ".tmp", LAST)
     return 0
 
 
@@ -404,7 +585,7 @@ def write_multiples(taken: list) -> int:
         tmp = MULT_FILE + ".scan.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(cur, fh, indent=0, sort_keys=True)
-        os.replace(tmp, MULT_FILE)
+        replace_retry(tmp, MULT_FILE)
     log(f"WROTE {n} multiple(s) -> {MULT_FILE} ("
         + ", ".join(f"x{m:g} {c}" for m, c in sorted(collections.Counter(ups.values()).items()))
         + f"; {len(ups) - n} already at or above it, or off)")
@@ -513,6 +694,17 @@ def score_and_pick(client, cands, L, now, summary):
         books = dict(ex.map(book, sorted(past)))
 
     scored, why = [], {"no book": 0, "no quotable side": 0, "under bar": 0}
+    mults, carry_tab = {}, {}
+    if CARRY and MULT_FILE:
+        try:
+            with open(MULT_FILE, encoding="utf-8") as fh:
+                mults = {str(k): float(v) for k, v in (json.load(fh) or {}).items()}
+        except (OSError, ValueError):
+            mults = {}
+        carry_tab = relight_carry(L, now, mults)
+        summary["relight_carry"] = {s: {"stop": r["stop"], "all": r["all"],
+                                        "b": {f"{k:g}": v for k, v in sorted(r["b"].items())}}
+                                    for s, r in sorted(carry_tab.items())}
     for t, m in past.items():
         ob = books.get(t)
         if not ob:
@@ -530,6 +722,8 @@ def score_and_pick(client, cands, L, now, summary):
         kind = "dead" if ba - bb >= 30 else "live"
         qb = ref_px(y) or min(y)
         qa = 100 - (ref_px(n) or min(n))
+        tb_c, ta_c = touch_costs(ob, bb, 100 - ba)      # the tune's tier / cap prices
+        cap_b, cap_a = cap_for(t, tb_c), cap_for(t, ta_c)
         last = float(m.get("last_price_dollars") or 0) * 100 or None
         dec = imm.pvd_decided_side(last)
         c = CUSH[kind] if WAVE_CUSHION is None else WAVE_CUSHION
@@ -548,7 +742,9 @@ def score_and_pick(client, cands, L, now, summary):
         hrs = SIM_HOURS or (pr["end"] - t_from).total_seconds() / 3600
 
         def rate(bs, as_):
-            oo = ([("bid", qb, bs)] if ok_b else []) + ([("ask", qa, as_)] if ok_a else [])
+            oo = ([("bid", qb, bs)] if ok_b and bs > 0 else []) + ([("ask", qa, as_)] if ok_a and as_ > 0 else [])
+            if not oo:
+                return 0.0                  # both sides capped off
             f, _ = imm.estimate_reward_share([[p, q] for p, q in y.items()], [[p, q] for p, q in n.items()],
                                              oo, pr["target"], pr["df"], own_in_book=False)
             return f * pr["pd"]
@@ -558,26 +754,49 @@ def score_and_pick(client, cands, L, now, summary):
         s = DEAD_SIZE if kind == "dead" else LIVE_SIZE
         bs = DECIDED_SIZE if dec == "bid" else s
         as_ = DECIDED_SIZE if dec == "ask" else s
-        r = rate(bs, as_)
+
+        def capped(sb, sa):
+            """the sizes after the wave's side caps: a capped side rests its N, as in the tune"""
+            return (cap_b if cap_b is not None else sb), (cap_a if cap_a is not None else sa)
+        r = rate(*capped(bs, as_))
         tiered = None
-        tiers_on = bool(CHEAP_TIERS) and t not in TIER_SKIP and t.split("-")[0] not in TIER_SKIP
-        if r * hrs / 24 < BAR and tiers_on:
+        ser = t.split("-")[0]
+        tiers_on = ((bool(CHEAP_TIERS) or any(k[0] == ser for k in SERIES_TIERS))
+                    and t not in TIER_SKIP and ser not in TIER_SKIP)
+        mb_b, mb_a = max(bs, MULT_BASE), max(as_, MULT_BASE)
+
+        def size_at(x_):
+            """Both sides at the bank max x the cheap tier x the multiple x_."""
+            sb = int(round(mb_b * (tier_mult(tb_c, ser, "bid") if tiers_on else 1.0) * x_)) if ok_b else bs
+            sa = int(round(mb_a * (tier_mult(ta_c, ser, "ask") if tiers_on else 1.0) * x_)) if ok_a else as_
+            return capped(sb, sa)
+        sized, mult, carried = None, 1.0, None
+        if carry_tab or mults:
+            cx, cwhy = carry_for(t, L, mults, carry_tab,
+                                 cheap_cost(qb if ok_b else None, qa if ok_a else None))
+            if cx > 1.0:
+                # RELIGHT CARRY: start (and judge the bar) where it ended, whether or not a
+                # smaller size would clear it (Jack 2026-11-23: "size based on where those
+                # events ended")
+                sized = size_at(cx)
+                r, mult, carried = rate(*sized), cx, cwhy
+        if r * hrs / 24 < BAR and tiers_on and not carried:
             # CHEAP SIDES AT THE WAVE'S SIZE: judged again with each cheap side at the
             # tier size the wave's tune will rest it at (the entry keeps the flat size)
-            tb = int(round(bs * tier_mult(qb))) if ok_b else bs
-            ta = int(round(as_ * tier_mult(100 - qa))) if ok_a else as_
-            if (tb, ta) != (bs, as_):
+            tb = int(round(bs * tier_mult(tb_c, ser, "bid"))) if ok_b else bs
+            ta = int(round(as_ * tier_mult(ta_c, ser, "ask"))) if ok_a else as_
+            tb, ta = capped(tb, ta)
+            if (tb, ta) != capped(bs, as_):
                 r2 = rate(tb, ta)
                 if r2 * hrs / 24 >= BAR:
                     r, tiered = r2, (tb, ta)
-        sized, mult = None, 1.0
-        if r * hrs / 24 < BAR and MAX_MULT > 1.0:
+        if r * hrs / 24 < BAR and MAX_MULT > mult:
             # SIZE-UP TO THE BAR: at the bank max, then quarter steps of it up to MAX_MULT
-            mb_b, mb_a = max(bs, MULT_BASE), max(as_, MULT_BASE)
-            for k in range(int(round(1.0 / MULT_STEP)), int(round(MAX_MULT / MULT_STEP + 1e-9)) + 1):
+            # (a carried market: the steps above its carry)
+            k0 = int(round(mult / MULT_STEP)) + 1 if carried else int(round(1.0 / MULT_STEP))
+            for k in range(k0, int(round(MAX_MULT / MULT_STEP + 1e-9)) + 1):
                 x_ = k * MULT_STEP
-                sb = int(round(mb_b * (tier_mult(qb) if tiers_on else 1.0) * x_)) if ok_b else bs
-                sa = int(round(mb_a * (tier_mult(100 - qa) if tiers_on else 1.0) * x_)) if ok_a else as_
+                sb, sa = size_at(x_)
                 r3 = rate(sb, sa)
                 if r3 * hrs / 24 >= BAR:
                     r, sized, mult = r3, (sb, sa), x_
@@ -587,7 +806,7 @@ def score_and_pick(client, cands, L, now, summary):
             continue
         cb, ca = sized or tiered or (bs, as_)
         coll = (cb * qb / 100 if ok_b else 0) + (ca * (100 - qa) / 100 if ok_a else 0)
-        scored.append(dict(tiered=tiered, sized=sized, mult=mult,
+        scored.append(dict(tiered=tiered, sized=sized, mult=mult, carried=carried,
                            t=t, ev=m.get("event_ticker"), kind=kind, dec=dec, last=last, size=s, bs=bs, as_=as_,
                            rate=r, proj=r * hrs / 24, coll=coll, roi=r / coll if coll else 0.0, pd=pr["pd"],
                            start=pr["start"], end=pr["end"], ext=bool(pr.get("extend")),
@@ -621,17 +840,33 @@ def score_and_pick(client, cands, L, now, summary):
         f"new at risk if filled ${sum(x['coll'] for x in taken if not x['ext']):,.0f} (budget ${BUDGET:,.0f}), "
         f"~${sum(x['rate'] for x in taken):,.0f}/day; {len(scored) - len(taken)} over budget"
         + (f"; {sum(1 for x in taken if x.get('tiered'))} clear the bar only at the cheap-side tier size "
-           f"(tiers {','.join(f'{c:g}:{x:g}' for c, x in CHEAP_TIERS)})" if CHEAP_TIERS else "")
-        + (f"; {sum(1 for x in taken if x.get('sized'))} only at the bank max {MULT_BASE} x up to "
-           f"{MAX_MULT:g} (" + ", ".join(f"x{m:g} {n}" for m, n in sorted(collections.Counter(
-               x['mult'] for x in taken if x.get('sized')).items())) + ")" if MAX_MULT > 1.0 else ""))
+           f"(tiers {','.join(f'{c:g}:{x:g}' for c, x in CHEAP_TIERS)}"
+           + "".join(f"; {s} {sd} {','.join(f'{c:g}:{x:g}' for c, x in v)}"
+                     for (s, sd), v in sorted(SERIES_TIERS.items())) + ")"
+           if CHEAP_TIERS or SERIES_TIERS else "")
+        + (f"; {sum(1 for x in taken if x.get('sized') and not x.get('carried'))} only at the bank max "
+           f"{MULT_BASE} x up to {MAX_MULT:g} (" + ", ".join(f"x{m:g} {n}" for m, n in sorted(collections.Counter(
+               x['mult'] for x in taken if x.get('sized') and not x.get('carried')).items())) + ")"
+           if MAX_MULT > 1.0 else ""))
     summary["tiered_taken"] = sum(1 for x in taken if x.get("tiered"))
-    summary["sized_taken"] = sum(1 for x in taken if x.get("sized"))
+    summary["sized_taken"] = sum(1 for x in taken if x.get("sized") and not x.get("carried"))
+    summary["carried_taken"] = sum(1 for x in taken if x.get("carried"))
+    if CARRY and MULT_FILE:
+        _c = [x for x in taken if x.get("carried")]
+        log(f"relight carry: {len(_c)} of {len(taken)} taken start where their events ended ("
+            + (", ".join(f"x{m:g} {n}" for m, n in sorted(collections.Counter(x['mult'] for x in _c).items()))
+               or "none") + "; own multiple "
+            + f"{sum(1 for x in _c if str(x['carried']).startswith('its own'))}, series' ended period "
+            + f"{sum(1 for x in _c if not str(x['carried']).startswith('its own'))})"
+            + "".join(f" | {s} ended {r['stop'][5:16]}Z: x{r['all'][0]:g} median of {r['all'][1]}"
+                      for s, r in sorted(carry_tab.items())))
     for x in taken[:20]:
         log(f"  {'EXTEND' if x['ext'] else 'RELIT ' if x['relit'] else 'NEW   '} {x['t']} {x['kind']} last {x['last']} book {x['book']} "
             f"size {x['bs']}/{x['as_']}"
             + (f" (cheap side at the tier size: {x['tiered'][0]}/{x['tiered'][1]})" if x.get("tiered") else "")
-            + (f" (sized up to the bar: x{x['mult']:g} of the bank max -> {x['sized'][0]}/{x['sized'][1]})"
+            + (f" (relight carry x{x['mult']:g}: {x['carried']} -> {x['sized'][0]}/{x['sized'][1]})"
+               if x.get("carried") else
+               f" (sized up to the bar: x{x['mult']:g} of the bank max -> {x['sized'][0]}/{x['sized'][1]})"
                if x.get("sized") else "")
             + f" ${x['rate']:.2f}/day proj ${x['proj']:.2f} "
             f"ROI {x['roi'] * 100:.1f}%/day {zs(x['start'])[5:16]}->{zs(x['end'])[5:16]}")

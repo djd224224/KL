@@ -1,0 +1,100 @@
+"""THE TEST SANDBOX AT IMPORT (2026-11-29, imm_test_sandbox.py): no test process may read
+or write the live run-logs, however its tests are run. At 02:08Z 11/29 a TestCase of
+test_incentive_mm run from a debug script's own TestSuite skipped setUpModule and deleted
+the live wave list and the UNWIND_ONLY_WAVES switch."""
+import glob
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import imm_test_sandbox  # noqa: E402
+import incentive_mm as imm  # noqa: E402
+imm_test_sandbox.install(imm)
+sb = imm_test_sandbox
+
+
+class TestSandbox(unittest.TestCase):
+
+    def test_incentive_mm_keeps_no_live_path(self):
+        self.assertFalse(sb.is_live(imm.STATUS_DIR), imm.STATUS_DIR)
+        self.assertEqual(sb.live_paths(imm), [])
+        for p in (imm.UNWIND_WAVES_ONLY_FILE, imm.HALT_FILE, imm.pvd_path(),
+                  imm.IncentiveMarketMaker.PERSIST_PATH, imm.IncentiveMarketMaker.ORDER_JOURNAL_PATH):
+            self.assertFalse(sb.is_live(p), p)
+
+    def test_install_is_idempotent(self):
+        self.assertEqual(sb.install(imm), sb.install(imm))
+
+    def test_refuse_live(self):
+        for p in (r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm\post_vote_dead_books.json",
+                  os.path.join(sb.LIVE_RUNLOGS, "incentive-mm", "UNWIND_ONLY_WAVES"),
+                  r"c:\users\jackd\documents\kl\RUN-LOGS"):
+            with self.assertRaises(RuntimeError, msg=p):
+                sb.refuse_live(p)
+        ok = os.path.join(tempfile.gettempdir(), "x.json")
+        self.assertEqual(sb.refuse_live(ok), ok)
+        self.assertFalse(sb.is_live(r"C:\Users\jackd\Documents\KL\run-logs-elsewhere\x"))
+
+    def test_every_test_module_installs_it_at_import(self):
+        """A test module that imports incentive_mm installs the sandbox on the next line,
+        so no runner -- a custom suite, a subclass in another file -- can skip it."""
+        missing = []
+        for f in sorted(glob.glob(os.path.join(HERE, "test_*.py"))):
+            lines = open(f, encoding="utf-8").read().splitlines()
+            idx = [i for i, l in enumerate(lines) if l.startswith("import incentive_mm as imm")]
+            if not idx:
+                continue
+            nxt = lines[idx[0] + 1: idx[0] + 3]
+            if not any(l.startswith("imm_test_sandbox.install(imm)") for l in nxt):
+                missing.append(os.path.basename(f))
+        self.assertEqual(missing, [])
+
+    def test_the_0208_run_now_touches_nothing_live(self):
+        """The 02:08Z run again, in a child process: a subclass of TestPostVoteDeadBooks in
+        __main__, run by a hand-built TestSuite, writing and deleting the wave list. A
+        tripwire turns any write, delete or rename of a live path into an error first."""
+        code = textwrap.dedent('''
+            import builtins, os, sys, unittest
+            sys.path.insert(0, HERE)
+            import imm_test_sandbox as sb
+            _open, _rm, _unl, _rep, _ren = builtins.open, os.remove, os.unlink, os.replace, os.rename
+            def trip(p):
+                if sb.is_live(str(p)):
+                    raise SystemExit("TRIPWIRE-LIVE-TOUCH " + str(p))
+            def g_open(p, mode="r", *a, **k):
+                if any(c in mode for c in "wax+"):
+                    trip(p)
+                return _open(p, mode, *a, **k)
+            builtins.open = g_open
+            os.remove = lambda p, *a, **k: (trip(p), _rm(p, *a, **k))[1]
+            os.unlink = lambda p, *a, **k: (trip(p), _unl(p, *a, **k))[1]
+            os.replace = lambda s, d, *a, **k: (trip(s), trip(d), _rep(s, d, *a, **k))[2]
+            os.rename = lambda s, d, *a, **k: (trip(s), trip(d), _ren(s, d, *a, **k))[2]
+            import test_incentive_mm as T
+            class D(T.TestPostVoteDeadBooks):
+                def test_x(self):
+                    self._write({"KXGOOD-99DEC31-A": {"bid_max": 49, "ask_min": 51, "size": 200}})
+                    open(T.imm.UNWIND_WAVES_ONLY_FILE, "w").close()
+                    self.addCleanup(lambda: os.path.exists(T.imm.UNWIND_WAVES_ONLY_FILE)
+                                    and os.remove(T.imm.UNWIND_WAVES_ONLY_FILE))
+                    T._clean_persist()
+                    assert not sb.is_live(T.imm.pvd_path()), T.imm.pvd_path()
+            r = unittest.TextTestRunner(verbosity=0).run(unittest.TestSuite([D("test_x")]))
+            print("RESULT", r.wasSuccessful(), len(r.errors), len(r.failures))
+        ''').replace("HERE", repr(HERE))
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        out = subprocess.run([sys.executable, "-W", "ignore", "-c", code], cwd=HERE, env=env,
+                             capture_output=True, text=True, timeout=600)
+        txt = (out.stdout or "") + (out.stderr or "")
+        self.assertNotIn("TRIPWIRE-LIVE-TOUCH", txt, txt[-2000:])
+        self.assertIn("RESULT True 0 0", txt, txt[-2000:])
+
+
+if __name__ == "__main__":
+    unittest.main()

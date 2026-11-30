@@ -97,6 +97,10 @@ import collections
 import json
 import math
 import os
+
+# A reader (the bot, a wave dashboard) holding the target makes os.replace fail on Windows;
+# 40 wave passes lost their list write that way by 11/25 (Jack 2026-11-25: "Yes, add the retry").
+from replace_retry import replace_retry  # noqa: E402
 import re
 import subprocess
 import sys
@@ -706,7 +710,7 @@ def apply_trims(name: str, res: dict, plan: dict, cur: dict, trim_on: bool) -> t
     os.makedirs(os.path.dirname(tp), exist_ok=True)
     with open(tp + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(rec, fh, indent=0, sort_keys=True)
-    os.replace(tp + ".tmp", tp)
+    replace_retry(tp + ".tmp", tp)
     return n_down, n_back
 
 
@@ -750,7 +754,7 @@ def apply_reach(name: str, res: dict, plan: dict, cur: dict, reach_to: float, re
     os.makedirs(os.path.dirname(tp), exist_ok=True)
     with open(tp + ".tmp", "w", encoding="utf-8") as fh:
         json.dump({"to": reach_to, "markets": rec}, fh, indent=0, sort_keys=True)
-    os.replace(tp + ".tmp", tp)
+    replace_retry(tp + ".tmp", tp)
     return n_give, n_rest, n_drop
 
 
@@ -793,7 +797,7 @@ def cmd_resize(a) -> int:
         with open(sp + ".tmp", "w", encoding="utf-8") as fh:
             json.dump({"at": res["at"], "off_candidates": plan["candidates"],
                        "trim_candidates": plan["trim_candidates"], "applied": bool(a.apply)}, fh, indent=1)
-        os.replace(sp + ".tmp", sp)
+        replace_retry(sp + ".tmp", sp)
     if not a.apply:
         print("dry run: nothing written (--apply writes the multiples file and runs the wave: pre-approved on a "
               "type B wave with a live fair, else Jack's word)")
@@ -823,7 +827,7 @@ def cmd_resize(a) -> int:
     os.makedirs(os.path.dirname(mp), exist_ok=True)
     with open(mp + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(cur, fh, indent=0, sort_keys=True)
-    os.replace(mp + ".tmp", mp)
+    replace_retry(mp + ".tmp", mp)
     print(f"WROTE {mp}: {n_up} up, {n_off} off, {n_down} trimmed, {n_back} trim(s) given back "
           f"({sum(1 for v in cur.values() if v > 0)} sized, {sum(1 for v in cur.values() if v == 0)} off in the file)"
           + (f"; tier reach: {n_reach} given, {n_rest} back from off, {n_rdrop} dropped"

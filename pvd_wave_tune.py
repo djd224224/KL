@@ -137,6 +137,10 @@ import argparse
 import json
 import math
 import os
+
+# A reader (the bot, a wave dashboard) holding the target makes os.replace fail on Windows;
+# 40 wave passes lost their list write that way by 11/25 (Jack 2026-11-25: "Yes, add the retry").
+from replace_retry import replace_retry  # noqa: E402
 import sys
 import time
 import urllib.parse
@@ -1003,7 +1007,7 @@ def main() -> int:
             tmp = LIST + ".tune.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(cur, fh, indent=1, sort_keys=True)
-            os.replace(tmp, LIST)
+            replace_retry(tmp, LIST)
             print("WROTE", msg)
         else:
             print(("nothing to change: " if a.write else "dry run: ") + msg)

@@ -12,6 +12,8 @@ from unittest import mock
 _stubs = {m: sys.modules.pop(m) for m in ("incentive_mm", "kalshi_reads")
           if m in sys.modules and not getattr(sys.modules[m], "__file__", None)}
 import incentive_mm as imm  # noqa: E402
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install(imm)
 import pvd_scan as ps  # noqa: E402
 sys.modules.update(_stubs)
 
@@ -44,7 +46,7 @@ class CheapSideTiers(unittest.TestCase):
                 return {"markets": [mk]}
             return book(self.YES, self.NO)
         knobs = dict(VOTE_CHECK=False, LIVE_SIZE=200, DEAD_SIZE=200, BAR=1.10, SIM_HOURS=0, REPORT=None,
-                     BUDGET=1e9, CHEAP_TIERS=[], TIER_SKIP=set(), BAND_LO=3, BAND_HI=97,
+                     BUDGET=1e9, CHEAP_TIERS=[], SERIES_TIERS={}, TIER_SKIP=set(), BAND_LO=3, BAND_HI=97,
                      WAVE_CUSHION=None, WAVE_FOLLOW_BOOK=False)
         knobs.update(env)
         summary = {}
@@ -138,6 +140,190 @@ class SizeUpToTheBar(CheapSideTiers):
             self.assertEqual(ps.write_multiples(taken), 1)
         with open(p, encoding="utf-8") as fh:
             self.assertEqual(json.load(fh), {"KXA-1": 0, "KXA-2": 3.0, "KXA-3": 1.25})
+
+
+class TheTunesSizes(SizeUpToTheBar):
+    """Jack 2026-11-25: "yes fix the scan" -- the scan judges each side at the size the tune
+    rests it: the wave's --side-cap holds a side whose touch ties up C+ c at N, and the cheap
+    tiers read the touch to 0.1c (the 28 elec2028 size-ups were modelled with 375-750-lot
+    92-99c asks the tune rests at 300, and two 5.1-5.4c bids at the <= 5c tier)."""
+
+    def test_the_touch_to_a_tenth(self):
+        ob = {"orderbook_fp": {"yes_dollars": [["0.0300", "50"], ["0.0540", "100"]],
+                               "no_dollars": [["0.9310", "20"], ["0.2900", "5"]]}}
+        self.assertEqual(ps.touch_costs(ob, 5, 93), (5.4, 93.1))
+        # a whole-cent level (0.29 x 100 = 28.999...: still 29); a cent with no raw level
+        self.assertEqual(ps.touch_costs(ob, 3, 29), (3.0, 29.0))
+        self.assertEqual(ps.touch_costs({}, 7, 92), (7.0, 92.0))
+        with mock.patch.object(ps, "CHEAP_TIERS", [(5.0, 15.0), (15.0, 6.75)]):
+            self.assertEqual((ps.tier_mult(5), ps.tier_mult(5.4)), (15.0, 6.75))
+
+    def test_a_series_own_tiers_come_first(self):
+        # Jack 2026-11-28: KXPRESSTATE "30x <=5c, 20x 5-15c, 10x 15-30c, x1 30+" on top of the
+        # wave's 2:15,5:15,7.5:60,15:27,30:6.75 -- the tune's order: the series' list, then the wave's
+        st = {("KXPRESSTATE", "bid"): [(5.0, 30.0), (15.0, 20.0), (30.0, 10.0)],
+              ("KXPRESSTATE", "ask"): [(5.0, 30.0), (15.0, 20.0), (30.0, 10.0)]}
+        wt = [(2.0, 15.0), (5.0, 15.0), (7.5, 60.0), (15.0, 27.0), (30.0, 6.75)]
+        with mock.patch.object(ps, "CHEAP_TIERS", wt), mock.patch.object(ps, "SERIES_TIERS", st):
+            f = lambda c, s="KXPRESSTATE", sd="bid": ps.tier_mult(c, s, sd)
+            self.assertEqual((f(1), f(5), f(5.4), f(7.5), f(15), f(15.1), f(30), f(30.1), f(95)),
+                             (30.0, 30.0, 20.0, 20.0, 20.0, 10.0, 10.0, 1.0, 1.0))
+            self.assertEqual(f(6, sd="ask"), 20.0)
+            # another series, and no series at all: the wave's tiers
+            self.assertEqual((f(1, "KXDPRESPRIMARY"), f(6, "KXDPRESPRIMARY"), ps.tier_mult(6)), (15.0, 60.0, 60.0))
+
+    def test_a_series_tier_alone_turns_the_tiers_on(self):
+        # no wave tiers, only the series': the 1c bid is judged at x10 and clears, as with
+        # CHEAP_TIERS 2:10 (test_a_cheap_side_is_judged_at_the_wave_size)
+        flat, tier = self.rates()
+        pd = 1.10 / ((flat + tier) / 2)
+        wave = dict(BAND_LO=1, BAND_HI=99, WAVE_CUSHION=0, WAVE_FOLLOW_BOOK=True)
+        taken, _s = self.score(pd, SERIES_TIERS={("KXFOOPRIMARY", "bid"): [(2.0, 10.0)]}, **wave)
+        self.assertEqual((len(taken), taken[0]["tiered"]), (1, (2000, 200)))
+        # another series' tier: under the bar
+        taken, s = self.score(pd, SERIES_TIERS={("KXBAR", "bid"): [(2.0, 10.0)]}, **wave)
+        self.assertEqual((taken, s["skipped"]["under bar"]), ([], 1))
+        # the series' ask tier does not size its bid
+        taken, s = self.score(pd, SERIES_TIERS={("KXFOOPRIMARY", "ask"): [(2.0, 10.0)]}, **wave)
+        self.assertEqual((taken, s["skipped"]["under bar"]), ([], 1))
+        # a pinned series takes none
+        taken, _s = self.score(pd, SERIES_TIERS={("KXFOOPRIMARY", "bid"): [(2.0, 10.0)]},
+                               TIER_SKIP={"KXFOOPRIMARY"}, **wave)
+        self.assertEqual(taken, [])
+
+    def test_cap_for_takes_the_first_cap_that_matches(self):
+        with mock.patch.object(ps, "SIDE_CAPS", [("KXJEFF", 0.0, 0), ("ALL", 90.01, 300)]):
+            self.assertEqual((ps.cap_for("KXJEFF-27-A", 5), ps.cap_for("KXJEFF-27-A", 95),
+                              ps.cap_for("KXR-28-B", 95), ps.cap_for("KXR-28-B", 90),
+                              ps.cap_for("KXR-28-B", None)), (0, 0, 300, None, None))
+
+    def test_the_capped_ask_rests_its_cap_at_every_multiple(self):
+        # uncapped, x1.5 clears with the 98c ask at 450 (test_the_smallest_quarter_step...);
+        # capped at 300 the 1c bid has to carry it, so it takes a bigger multiple
+        pd = 1.10 / self.f(4500, 450) * 1.0001
+        taken, _s = self.score(pd, SIDE_CAPS=[("ALL", 90.01, 300)], MAX_MULT=5.0, MULT_BASE=300, **self.WAVE)
+        want = next(k / 4 for k in range(4, 21) if self.f(int(round(3000 * k / 4)), 300) * pd >= 1.10)
+        x = taken[0]
+        self.assertEqual((x["mult"], x["sized"]), (want, (int(round(3000 * want)), 300)))
+        self.assertGreater(x["mult"], 1.5)
+        self.assertAlmostEqual(x["coll"], x["sized"][0] * 1 / 100 + 300 * 98 / 100)
+
+    def test_a_capped_ask_past_the_scan_max_is_left_out(self):
+        pd = 1.10 / self.f(4500, 450) * 1.0001
+        taken, s = self.score(pd, SIDE_CAPS=[("ALL", 90.01, 300)], MAX_MULT=1.5, MULT_BASE=300, **self.WAVE)
+        self.assertEqual((taken, s["skipped"]["under bar"]), ([], 1))
+
+    def test_a_side_capped_at_0_earns_nothing(self):
+        pd = 1.10 / self.f(2000, 200) * 2            # clears at the tier size, uncapped
+        taken, _s = self.score(pd, **self.WAVE)
+        self.assertEqual(len(taken), 1)
+        taken, s = self.score(pd, SIDE_CAPS=[("KXFOOPRIMARY", 0.0, 0)], MAX_MULT=5.0, MULT_BASE=300, **self.WAVE)
+        self.assertEqual((taken, s["skipped"]["under bar"]), ([], 1))
+
+
+class RelightCarry(unittest.TestCase):
+    """Jack 2026-11-23, ahead of the FX relight of two new December events: "also on relights
+    -- size based on where those events ended". A relit market starts at its own multiple; a
+    market new to the list at where its series' markets ended last period, by side cost."""
+    TIERS = [(2.0, 10.0), (5.0, 5.0)]
+    YES, NO = CheapSideTiers.YES, CheapSideTiers.NO
+    WAVE = SizeUpToTheBar.WAVE
+    f = SizeUpToTheBar.f
+
+    def ended(self, now):
+        """KXFOOPRIMARY's last period (ended an hour ago): 1c-side markets at x4 (one pinned,
+        one off), 40c-side ones at x2, and an older period at x1 that doesn't count."""
+        stop = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old = (now - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        L, mults = {}, {}
+        for i in range(7):
+            L[f"KXFOOPRIMARY-28E1-C{i}"] = {"stop": stop, "anchor_touch": [1.0, 97.0]}
+            mults[f"KXFOOPRIMARY-28E1-C{i}"] = 4.0
+        L["KXFOOPRIMARY-28E1-C5"]["pinned"] = "stand-down: 200 a side"
+        mults["KXFOOPRIMARY-28E1-C6"] = 0.0
+        for i in range(3):
+            L[f"KXFOOPRIMARY-28E1-M{i}"] = {"stop": stop, "book": "40x45"}
+            mults[f"KXFOOPRIMARY-28E1-M{i}"] = 2.0
+        for i in range(9):
+            L[f"KXFOOPRIMARY-28E0-O{i}"] = {"stop": old, "anchor_touch": [1.0, 97.0]}
+        L["KXFOOPRIMARY-28E9-LIVE"] = {"stop": (now + timedelta(hours=9)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                       "anchor_touch": [1.0, 97.0]}
+        mults["KXFOOPRIMARY-28E9-LIVE"] = 5.0
+        return L, mults
+
+    def test_the_table_is_the_series_last_ended_period(self):
+        now = datetime.now(timezone.utc)
+        L, mults = self.ended(now)
+        with mock.patch.object(ps, "CHEAP_TIERS", self.TIERS):
+            tab = ps.relight_carry(L, now, mults)
+        row = tab["KXFOOPRIMARY"]
+        # 5 at x4 (the pinned one and the off one left out) + 3 at x2; the older period and
+        # the still-live entry don't count
+        self.assertEqual(row["all"], (4.0, 8))
+        self.assertEqual(row["b"], {2.0: (4.0, 5), 100.0: (2.0, 3)})
+
+    def test_where_each_market_starts(self):
+        now = datetime.now(timezone.utc)
+        L, mults = self.ended(now)
+        with mock.patch.object(ps, "CHEAP_TIERS", self.TIERS):
+            tab = ps.relight_carry(L, now, mults)
+            f = lambda t, cost: ps.carry_for(t, L, mults, tab, cost)[0]
+            self.assertEqual(f("KXFOOPRIMARY-28E1-C0", 1), 4.0)         # its own multiple
+            self.assertEqual(f("KXFOOPRIMARY-28E1-C6", 1), 1.0)         # off: never carried (stays off)
+            self.assertEqual(f("KXFOOPRIMARY-28E0-O0", 1), 1.0)         # relit, ended at x1: x1
+            self.assertEqual(f("KXFOOPRIMARY-28E2-NEW", 1.5), 4.0)      # new, a 1c side: its bucket
+            self.assertEqual(f("KXFOOPRIMARY-28E2-NEW", 42), 4.0)       # 40c+ bucket has 3 (< 5): series
+            self.assertEqual(f("KXBARPRIMARY-28E2-NEW", 1), 1.0)        # no ended period: x1
+            tab["KXFOOPRIMARY"]["all"] = (7.5, 8)
+            self.assertEqual(f("KXFOOPRIMARY-28E2-NEW", 42), ps.CARRY_MAX)   # never above x5
+
+    def carry_score(self, pd, L, mults, **env):
+        import json
+        import os
+        import tempfile
+        p = os.path.join(tempfile.mkdtemp(prefix="pvdscan_carry_"), "size_mult_w.json")
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(mults, fh)
+        now = datetime.now(timezone.utc)
+        cands = {T: {"start": now - timedelta(hours=1), "end": now + timedelta(hours=24), "pd": pd,
+                     "target": 1000.0, "df": 0.5, "extend": False}}
+        mk = {"ticker": T, "event_ticker": "KXFOOPRIMARY-28XX", "status": "active", "last_price_dollars": None}
+        knobs = dict(VOTE_CHECK=False, LIVE_SIZE=200, DEAD_SIZE=200, BAR=1.10, SIM_HOURS=0, REPORT=None,
+                     BUDGET=1e9, TIER_SKIP=set(), CARRY=True, MULT_FILE=p, MULT_BASE=300, MAX_MULT=1.0)
+        knobs.update(self.WAVE)
+        knobs.update(env)
+        summary = {}
+        with mock.patch.multiple(ps, pget=lambda path, params=None: ({"markets": [mk]} if path == "/markets"
+                                                                     else book(self.YES, self.NO)), **knobs), \
+                mock.patch.object(ps.time, "sleep", lambda s: None), mock.patch.object(ps, "log", lambda *a, **k: None):
+            taken = ps.score_and_pick(_Client(), cands, L, now, summary)
+        return taken, summary
+
+    def test_a_new_market_lists_at_its_series_carry_even_when_x1_clears(self):
+        now = datetime.now(timezone.utc)
+        L, mults = self.ended(now)
+        pd = 1.10 / self.f(200, 200) * 1.5          # clears the bar at the flat 200 a side
+        taken, s = self.carry_score(pd, L, mults)
+        x = taken[0]
+        # the 1c bid at 300 x10 x4, the 2c ask (98c a contract, no tier) at 300 x4
+        self.assertEqual((x["mult"], x["sized"]), (4.0, (12000, 1200)))
+        self.assertIn("ended", x["carried"])
+        self.assertAlmostEqual(x["coll"], 12000 * 1 / 100 + 1200 * 98 / 100)
+        self.assertEqual((s["carried_taken"], s["sized_taken"]), (1, 0))
+        # ...and off: the flat size, no multiple
+        taken, s = self.carry_score(pd, L, mults, CARRY=False)
+        self.assertEqual((taken[0]["mult"], taken[0]["sized"], taken[0]["carried"]), (1.0, None, None))
+
+    def test_under_the_bar_at_its_carry_steps_up_to_scan_max_mult(self):
+        now = datetime.now(timezone.utc)
+        L, mults = self.ended(now)
+        tab = {"KXFOOPRIMARY": {"stop": "x", "all": (1.5, 8), "b": {}}}
+        pd = 1.10 / self.f(int(3000 * 1.75), int(300 * 1.75)) * 1.0001      # clears at x1.75, not x1.5
+        with mock.patch.object(ps, "relight_carry", lambda *_a: tab):
+            taken, _s = self.carry_score(pd, L, mults, MAX_MULT=2.0)
+            self.assertEqual((taken[0]["mult"], taken[0]["sized"]), (1.75, (5250, 525)))
+            taken, s = self.carry_score(pd, L, mults, MAX_MULT=1.0)              # no scan size-up: out
+            self.assertEqual((taken, s["skipped"]["under bar"]), ([], 1))
 
 
 if __name__ == "__main__":

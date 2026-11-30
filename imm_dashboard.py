@@ -293,6 +293,28 @@ def iso_ts(s) -> float:
 LOAD_TRIES = 5
 LOAD_RETRY_SECS = 0.2
 
+# The page's own tmp -> os.replace swap fails on Windows ([WinError 5]) while
+# any reader holds imm_dashboard.html: a browser on the file:// page,
+# imm_pocket.py, the tailnet server imm_dashboard_serve.py (Jack 2026-11-28:
+# "set up the Tailscale route"). Each holds it for well under a second, so the
+# swap retries before the build is lost.
+SWAP_TRIES = 10
+SWAP_RETRY_SECS = 0.3
+
+
+def replace_retry(tmp: str, dst: str, tries: int = SWAP_TRIES, wait: float = SWAP_RETRY_SECS) -> int:
+    """os.replace(tmp, dst), retried while a reader holds dst; returns the
+    number of retries it took (0 = first try)."""
+    for attempt in range(tries):
+        try:
+            os.replace(tmp, dst)
+            return attempt
+        except PermissionError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(wait)
+    return tries
+
 
 def load_json(path: str, default=None):
     for attempt in range(LOAD_TRIES):
@@ -5040,7 +5062,9 @@ def main(argv=None) -> int:
     tmp = args.out + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(page)
-    os.replace(tmp, args.out)
+    retries = replace_retry(tmp, args.out)
+    if retries:
+        log(f"page swap took {retries} retries (a reader held the page)")
     try:                                      # the morning email reads this
         write_summary(model, os.path.join(os.path.dirname(os.path.abspath(args.out)), SUMMARY_NAME))
     except Exception as e:

@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from unittest import mock
 
 import incentive_mm as imm
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install(imm)
 import pvd_scan
 import pvd_waves
 import wave_alert

@@ -17,6 +17,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import imm_release_calendar as irc                                   # noqa: E402
 import incentive_mm as imm                                           # noqa: E402
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install(imm)
 
 BLS = """<table class="release-list"><thead><tr><th>Reference Month</th><th>Release Date</th>
 <th>Release Time</th></tr></thead><tbody><tr class="release-list-even-row"><td>December 2026</td>

@@ -21,6 +21,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import send_lone_ref_monitor as lm                                    # noqa: E402
 import incentive_mm as imm                                           # noqa: E402
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install(imm)
 
 
 def setUpModule():

@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -777,6 +778,55 @@ class FillsDedupeTests(unittest.TestCase):
         finally:
             dash.STATUS_DIR = old
             shutil.rmtree(d, ignore_errors=True)
+
+
+class PageSwapTests(unittest.TestCase):
+    """Jack 2026-11-28 (the Tailscale route): the page's tmp -> os.replace swap
+    is retried while a reader holds imm_dashboard.html, instead of losing the
+    build."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.page = os.path.join(self.dir, "imm_dashboard.html")
+        with open(self.page, "w", encoding="utf-8") as f:
+            f.write("old")
+        with open(self.page + ".tmp", "w", encoding="utf-8") as f:
+            f.write("new")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def test_first_try(self):
+        self.assertEqual(dash.replace_retry(self.page + ".tmp", self.page), 0)
+        with open(self.page, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "new")
+
+    def test_waits_out_a_reader(self):
+        calls = []
+        real = os.replace
+
+        def flaky(a, b):
+            calls.append(1)
+            if len(calls) < 3:
+                raise PermissionError(5, "Access is denied")
+            return real(a, b)
+        with mock.patch.object(dash.os, "replace", flaky), mock.patch.object(dash.time, "sleep"):
+            self.assertEqual(dash.replace_retry(self.page + ".tmp", self.page), 2)
+        with open(self.page, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "new")
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing rule")
+    def test_a_real_reader_on_windows(self):
+        f = open(self.page, "rb")
+        threading.Timer(0.5, f.close).start()
+        self.assertGreater(dash.replace_retry(self.page + ".tmp", self.page, wait=0.2), 0)
+        with open(self.page, encoding="utf-8") as g:
+            self.assertEqual(g.read(), "new")
+
+    def test_gives_up_after_the_tries(self):
+        def always(a, b):
+            raise PermissionError(5, "Access is denied")
+        with mock.patch.object(dash.os, "replace", always), mock.patch.object(dash.time, "sleep"):
+            with self.assertRaises(PermissionError):
+                dash.replace_retry(self.page + ".tmp", self.page, tries=3)
 
 
 class LoadJsonTests(unittest.TestCase):

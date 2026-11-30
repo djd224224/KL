@@ -9,6 +9,8 @@ import unittest
 from datetime import datetime, timezone
 
 import incentive_mm as imm
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install(imm)
 import ws_stale_score as wss
 
 T = datetime(2026, 10, 4, 12, 0, 0, tzinfo=timezone.utc).timestamp()

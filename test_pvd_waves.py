@@ -795,6 +795,38 @@ class ScanEnvTests(unittest.TestCase):
         self.assertNotIn("PVD_SCAN_FOLLOW_BOOK", env)
         self.assertEqual(env["PVD_SCAN_LIVE_SIZE"], "80")
 
+    def test_the_side_caps_reach_the_scan(self):
+        """Jack 2026-11-25: "yes fix the scan" -- the scan judges a capped side at its cap."""
+        w = {"series": ["KXA"], "near": ["KXN"], "since": "2026-11-11T00:00:00Z", "scan_size": 200,
+             "budget": 1000, "tune": list(pw.PRESETS["default"]) + ["--side-cap", "KXJ:0:0",
+                                                                     "--side-cap", "ALL:90.01:300"],
+             "near_tune": list(pw.PRESETS["near"])}
+        _cmd, env = pw.scan_cmd(w, False)
+        self.assertEqual(env.get("PVD_SCAN_SIDE_CAPS"), "KXJ:0:0,ALL:90.01:300")
+        os.environ["PVD_SCAN_SIDE_CAPS"] = "ALL:1:1"          # never inherited
+        try:
+            _cmd, env = pw.scan_cmd(w, False, group="near")
+        finally:
+            del os.environ["PVD_SCAN_SIDE_CAPS"]
+        self.assertNotIn("PVD_SCAN_SIDE_CAPS", env)
+
+    def test_the_series_tiers_reach_the_scan(self):
+        """Jack 2026-11-28: KXPRESSTATE's own tiers -- the scan judges them as the tune rests them."""
+        st = ["KXS:bid:5:30", "KXS:bid:15:20", "KXS:ask:5:30"]
+        w = {"series": ["KXS"], "near": ["KXN"], "since": "2026-11-11T00:00:00Z", "scan_size": 200,
+             "budget": 1000, "tune": [x for s in st for x in ("--series-tier", s)] + ["--pin", "KXS-1-A:200"],
+             "near_tune": list(pw.PRESETS["near"])}
+        _cmd, env = pw.scan_cmd(w, False)
+        self.assertEqual((env.get("PVD_SCAN_SERIES_TIERS"), env.get("PVD_SCAN_TIER_SKIP")),
+                         (",".join(st), "KXS-1-A"))
+        self.assertNotIn("PVD_SCAN_CHEAP_TIERS", env)            # series tiers only: no wave tiers
+        os.environ["PVD_SCAN_SERIES_TIERS"] = "KXS:bid:99:99"     # never inherited
+        try:
+            _cmd, env = pw.scan_cmd(w, False, group="near")
+        finally:
+            del os.environ["PVD_SCAN_SERIES_TIERS"]
+        self.assertNotIn("PVD_SCAN_SERIES_TIERS", env)
+
 
 class WindowTests(unittest.TestCase):
     """2026-11-14 (Jack: "default to running the wave for elections, after economic events, and

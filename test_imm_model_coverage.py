@@ -17,6 +17,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import imm_model_coverage as mc                                      # noqa: E402
 import incentive_mm as imm                                           # noqa: E402
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install(imm)
 
 # a Carbon Arc event date whose late-month stop is still ahead: a market past
 # its stop is no gap (Jack 2026-11-01), so a fixed date ages out of the tests

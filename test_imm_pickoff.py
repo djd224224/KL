@@ -24,6 +24,8 @@ from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import incentive_mm as imm                                          # noqa: E402
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install(imm)
 import imm_pickoff as ip                                            # noqa: E402
 
 ET = imm.ET

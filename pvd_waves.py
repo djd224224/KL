@@ -82,6 +82,10 @@ import argparse
 import glob
 import json
 import os
+
+# A reader (the bot, a wave dashboard) holding the target makes os.replace fail on Windows;
+# 40 wave passes lost their list write that way by 11/25 (Jack 2026-11-25: "Yes, add the retry").
+from replace_retry import replace_retry  # noqa: E402
 import re
 import shlex
 import socket
@@ -243,7 +247,7 @@ def save(reg: dict) -> None:
     tmp = REGISTRY + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(reg, fh, indent=1)
-    os.replace(tmp, REGISTRY)
+    replace_retry(tmp, REGISTRY)
 
 
 def port_free(p: int) -> bool:
@@ -331,7 +335,7 @@ def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
     # sizes its tune rests them at); pinned series / tickers take no tiers. The NEAR group
     # has none.
     for k in ("PVD_SCAN_CHEAP_TIERS", "PVD_SCAN_TIER_SKIP", "PVD_SCAN_PRICE_MIN", "PVD_SCAN_PRICE_MAX",
-              "PVD_SCAN_CUSHION", "PVD_SCAN_FOLLOW_BOOK"):
+              "PVD_SCAN_CUSHION", "PVD_SCAN_FOLLOW_BOOK", "PVD_SCAN_SIDE_CAPS", "PVD_SCAN_SERIES_TIERS"):
         env.pop(k, None)
     tune = (w.get("near_tune") or PRESETS["near"]) if group == "near" else (w.get("tune") or [])
     # ...and its quotable sides at the group's own band, cushion and follow-the-book
@@ -343,26 +347,99 @@ def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
     if "--follow-book" in tune:
         env["PVD_SCAN_FOLLOW_BOOK"] = "1"
     tiers = _vals(tune, "--cheap-tiers")
-    if tiers:
-        env["PVD_SCAN_CHEAP_TIERS"] = tiers[-1]
+    # ...and each series' own tiers (--series-tier, ahead of the wave's in the tune: Jack
+    # 2026-11-28, KXPRESSTATE "30x <=5c, 20x 5-15c, 10x 15-30c, x1 30+"; pvd_scan.py SERIES_TIERS)
+    stiers = _vals(tune, "--series-tier")
+    if stiers:
+        env["PVD_SCAN_SERIES_TIERS"] = ",".join(stiers)
+    if tiers or stiers:
+        if tiers:
+            env["PVD_SCAN_CHEAP_TIERS"] = tiers[-1]
         skip = [v.split(":")[0] for v in _vals(tune, "--pin") + _vals(tune, "--pin-series")]
         if skip:
             env["PVD_SCAN_TIER_SKIP"] = ",".join(skip)
+    # ...and its side caps, so the scan judges a capped side at the size the tune rests it
+    # (Jack 2026-11-25: "yes fix the scan"; pvd_scan.py SIDE_CAPS)
+    caps = _vals(tune, "--side-cap")
+    if caps:
+        env["PVD_SCAN_SIDE_CAPS"] = ",".join(caps)
     # SIZE-UP TO THE BAR (the wave's "scan_max_mult", Jack 2026-11-18 "1.5-3x the size"): a
     # market under the bar is judged again at the size the tune's bank step rests it (its
     # --bank-max x --size-mult), then up to scan_max_mult x that; the multiple goes into the
     # tune's --size-mult-file. The main group only; none without a multiples file.
-    for k in ("PVD_SCAN_MAX_MULT", "PVD_SCAN_MULT_BASE", "PVD_SCAN_MULT_FILE"):
+    # RELIGHT CARRY (Jack 2026-11-23: "also on relights -- size based on where those events
+    # ended"): a relit market starts at its own multiple, a market new to the list at where its
+    # series' markets ended last period (pvd_scan.py CARRY). On wherever the main group has a
+    # multiples file; `set NAME relight_carry off` stops it for a wave, PVD_SCAN_CARRY=0 for all.
+    for k in ("PVD_SCAN_MAX_MULT", "PVD_SCAN_MULT_BASE", "PVD_SCAN_MULT_FILE", "PVD_SCAN_CARRY"):
         env.pop(k, None)
     mx = float(w.get("scan_max_mult") or 1.0)
     mfile = _vals(tune, "--size-mult-file")
-    if group != "near" and mx > 1.0 and mfile:
-        env["PVD_SCAN_MAX_MULT"] = f"{mx:g}"
+    carry = (group != "near" and bool(mfile) and relight_carry_on(w)
+             and os.environ.get("PVD_SCAN_CARRY", "") != "0")
+    if group != "near" and mfile and (mx > 1.0 or carry):
+        if mx > 1.0:
+            env["PVD_SCAN_MAX_MULT"] = f"{mx:g}"
+        if carry:
+            env["PVD_SCAN_CARRY"] = "1"
         env["PVD_SCAN_MULT_FILE"] = mfile[-1]
         bm, sm = _vals(tune, "--bank-max"), _vals(tune, "--size-mult")
         if bm:
             env["PVD_SCAN_MULT_BASE"] = str(int(round(float(bm[-1]) * (float(sm[-1]) if sm else 1.0))))
     return cmd, env
+
+
+def relight_carry_on(w: dict) -> bool:
+    """The wave's relight carry (on unless `set NAME relight_carry off`)."""
+    return w.get("relight_carry", True) is not False
+
+
+def cmd_carry(a) -> int:
+    """Read-only: where each of a wave's series ended its last period (the multiple a market
+    new to the list starts at, by the cost of its cheaper side), and how many of its listed
+    markets carry their own multiple -- what the next relight starts at (pvd_scan.py CARRY)."""
+    w = load()["waves"].get(a.name)
+    if not w:
+        raise SystemExit(f"no wave {a.name}")
+    tune = w.get("tune") or []
+    mfile = _vals(tune, "--size-mult-file")
+    on = bool(mfile) and relight_carry_on(w) and os.environ.get("PVD_SCAN_CARRY", "") != "0"
+    print(f"{a.name}: relight carry {'ON' if on else 'OFF'}"
+          + ("" if mfile else " (no multiples file: its relights carry only its args)"))
+    if not mfile:
+        return 0
+    tiers = _vals(tune, "--cheap-tiers")
+    os.environ["PVD_SCAN_CHEAP_TIERS"] = tiers[-1] if tiers else ""
+    import pvd_scan                                  # noqa: E402  (its carry functions; reads only)
+    try:
+        with open(mfile[-1], encoding="utf-8") as fh:
+            mults = {str(k): float(v) for k, v in (json.load(fh) or {}).items()}
+    except (OSError, ValueError):
+        mults = {}
+    try:
+        with open(LIST, encoding="utf-8") as fh:
+            L = (json.load(fh) or {}).get("markets") or {}
+    except (OSError, ValueError):
+        L = {}
+    ser = set(all_series(w))
+    L = {t: e for t, e in L.items() if t.split("-")[0] in ser}
+    now = datetime.now(timezone.utc)
+    tab = pvd_scan.relight_carry(L, now, mults)
+    print(f"buckets = the cheaper side's cost, by the wave's cheap-tier edges and the {pvd_scan.CARRY_REACH_C:g}c "
+          f"reach; a bucket under {pvd_scan.CARRY_MIN_N} markets uses the series median; x{pvd_scan.CARRY_MAX:g} at most")
+    for s in sorted(ser):
+        r = tab.get(s)
+        live = [t for t, e in L.items() if t.split("-")[0] == s and pvd_scan.ts(e["stop"]) > now]
+        if not r:
+            print(f"  {s}: no ended period on the list: new markets start at x1 ({len(live)} listed live)")
+            continue
+        b = ", ".join(f"{'<=' + format(k, 'g') + 'c' if k < 100 else 'over ' + format(pvd_scan.CARRY_REACH_C, 'g') + 'c'}"
+                      f" x{m:g} ({n})" for k, (m, n) in sorted(r["b"].items()))
+        print(f"  {s}: ended {r['stop'][:16]}Z at a median x{r['all'][0]:g} of {r['all'][1]} on | {b}")
+    own = [t for t, m in mults.items() if t.split("-")[0] in ser and m > 1.0]
+    offs = [t for t, m in mults.items() if t.split("-")[0] in ser and m <= 0]
+    print(f"  relit markets: {len(own)} start at their own multiple (above x1), {len(offs)} stay off (a 0)")
+    return 0
 
 
 class PassLockBusy(Exception):
@@ -794,6 +871,11 @@ def param_table(name: str, w: dict) -> list:
       f"`set {name} scan_size N` | you |")
     r("| scan bar | $1.10 by the stop | a market lists only if it projects $1.10+ by the stop at the listing size | "
       "env PVD_SCAN_BAR | you |")
+    _mf = bool(_vals(w.get("tune") or [], "--size-mult-file"))
+    r(f"| relight carry | {'on' if (_mf and relight_carry_on(w)) else 'off' if _mf else 'n/a: no multiples file'} | "
+      f"a new period starts where the last one ended: a relit market at its own multiple, a new event's market at "
+      f"its series' ended median by side cost (x5 at most), judged for the bar at that size (Jack 2026-11-23) | "
+      f"`set {name} relight_carry on|off` | you |")
     _room = scan_budget_room(w)
     r(f"| budget | ${float(w.get('budget') or 0):,.0f} of its own listings (now ${_room['live_own']:,.0f}), or the "
       f"shared ${GLOBAL_BUDGET:,.0f} + it across every wave (now ${_room['live_all']:,.0f}); room "
@@ -1182,7 +1264,7 @@ def _set(a) -> int:
         v = int(v)
     elif a.key == "budget":
         v = float(v)
-    elif a.key in ("enabled", "floor_auto"):
+    elif a.key in ("enabled", "floor_auto", "relight_carry"):
         v = v.lower() in ("1", "true", "yes", "on")
     elif a.key in ("series", "near"):
         v = [s.strip() for s in v.split(",") if s.strip()]
@@ -1313,7 +1395,7 @@ def _stop(a) -> int:
         if moved and not a.dry_run:
             with open(LIST + ".tmp", "w", encoding="utf-8") as fh:
                 json.dump(d, fh, indent=1)
-            os.replace(LIST + ".tmp", LIST)
+            replace_retry(LIST + ".tmp", LIST)
     finally:
         os.remove(lock)
     if not a.dry_run:
@@ -2382,7 +2464,7 @@ def cmd_pickoffs(a) -> int:
         os.makedirs(os.path.dirname(PICK_STATE), exist_ok=True)
         with open(PICK_STATE + ".tmp", "w", encoding="utf-8") as fh:
             json.dump(st, fh, indent=1)
-        os.replace(PICK_STATE + ".tmp", PICK_STATE)
+        replace_retry(PICK_STATE + ".tmp", PICK_STATE)
     if a.json:
         with open(a.json, "w", encoding="utf-8") as fh:
             json.dump(res, fh, indent=1)
@@ -2929,7 +3011,7 @@ def cmd_darkcheck(a) -> int:
         os.makedirs(os.path.dirname(DARK_STATE), exist_ok=True)
         with open(DARK_STATE + ".tmp", "w", encoding="utf-8") as fh:
             json.dump(st, fh, indent=1)
-        os.replace(DARK_STATE + ".tmp", DARK_STATE)
+        replace_retry(DARK_STATE + ".tmp", DARK_STATE)
     return 3 if alert else 0
 
 
@@ -3028,6 +3110,10 @@ def main() -> int:
     x.add_argument("name", nargs="?", default="all")
     x.add_argument("--json")
     x.set_defaults(fn=_pace_mod("cmd_whydark"))
+    x = sub.add_parser("carry", help="where each series ended its last period: the size the next relight starts "
+                                     "at (the relight carry, Jack 2026-11-23; read-only)")
+    x.add_argument("name")
+    x.set_defaults(fn=cmd_carry)
 
     x = sub.add_parser("datefix", help="event-start overrides for listed events the bot misreads (DDMONYY tickers)")
     x.add_argument("name", nargs="?", default="all")
