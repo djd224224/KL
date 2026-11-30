@@ -41,10 +41,11 @@ import re
 import smtplib
 import sys
 import time
+from collections import defaultdict
 from datetime import date, datetime
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -376,6 +377,15 @@ def load_ctx(day: date) -> dict:
     # the day's trading ideas (findings.json "ideas", Jack 2026-11-27): their
     # own block too, under the decision cards
     raws += [(rv._clean_idea(c), False) for c in findings.get("ideas") or [] if isinstance(c, dict)]
+    # each plan against the code (imm_review.plan_checks, 11/30): a check the
+    # run left unanswered shows on its card, so a plan that would not work as
+    # written never reaches Jack looking ready to approve
+    checks: Dict[str, List[str]] = defaultdict(list)
+    try:
+        for c in rv.plan_checks(findings):
+            checks[c["fingerprint"]].append(c["msg"])
+    except Exception as e:      # noqa: BLE001 -- never fail the email over it
+        print(f"plan checks failed: {type(e).__name__}: {e}")
     for f, comp in raws:
         fp = rv._slug(f.get("fingerprint") or "")
         iid = ids.get(fp) or (f.get("ledger_id") if f.get("ledger_id") in ledger else None) or ""
@@ -389,6 +399,7 @@ def load_ctx(day: date) -> dict:
                      "compound": comp, "idea": bool(f.get("idea")),
                      "self_apply": f.get("self_apply") if comp else None,
                      "applied": _short(f.get("applied") or "", 160) if comp else "",
+                     "checks": checks.get(fp, []),
                      **email_fields(f)})
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     rows.sort(key=lambda r: (order[r["sev"]], -r["usd"]))
@@ -1011,6 +1022,23 @@ def ideas_line(ev: dict) -> str:
     return line
 
 
+PLAN_CHECKS_SHOWN = 2
+
+
+def plan_check_html(r: dict) -> str:
+    """The card's unanswered plan checks, in amber: what the plan would get
+    wrong against the code as written (imm_review.plan_checks)."""
+    msgs = r.get("checks") or []
+    if not msgs:
+        return ""
+    out = [f'<div style="margin-bottom:6px;color:{AMBER}"><b>Plan check:</b> {inline(_short(m, 240))}</div>'
+           for m in msgs[:PLAN_CHECKS_SHOWN]]
+    if len(msgs) > PLAN_CHECKS_SHOWN:
+        out.append(f'<div style="margin-bottom:6px;font-size:12px;color:{MUTED}">and {len(msgs) - PLAN_CHECKS_SHOWN} '
+                   f'more (plan_checks.json)</div>')
+    return "".join(out)
+
+
 def render_ideas(ctx: dict) -> str:
     """The block under the decision cards: trading ideas from the data, like
     the MLB nights pilot (Jack 2026-11-27). Each needs a yes: it is a pilot."""
@@ -1030,6 +1058,7 @@ def render_ideas(ctx: dict) -> str:
             inner.append(f'<div style="margin-bottom:6px"><b>The pilot:</b> {inline(r["fix"])}</div>')
         if r["value"]:
             inner.append(f'<div style="margin-bottom:8px"><b>Worth:</b> {esc(r["value"])}</div>')
+        inner.append(plan_check_html(r))
         inner.append(f'<div style="font-size:14px;color:{BLUE}">Run the pilot: text '
                      f'<b style="white-space:nowrap">do {esc(idt)}</b></div>'
                      f'<div style="font-size:12px;color:{MUTED}">or text '
@@ -1224,6 +1253,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
                 inner.append(f'<div style="margin-bottom:6px"><b>Fix:</b> {inline(r["fix"])}</div>')
             if r["value"]:
                 inner.append(f'<div style="margin-bottom:8px"><b>Worth:</b> {esc(r["value"])}</div>')
+            inner.append(plan_check_html(r))
             inner.append(f'<div style="font-size:14px;color:{BLUE}">Approve: text '
                          f'<b style="white-space:nowrap">do {esc(idt)}</b></div>'
                          f'<div style="font-size:12px;color:{MUTED}">or text '

@@ -226,8 +226,8 @@ Calibrate: each day's top predictions are logged, and when those events get quot
 | Bot liveness | cycle gaps beyond 10 min (dark minutes); health-alert DOWN outside restarts |
 | Persistence | `state save failed` lines; stale `.tmp` files; muted sinks |
 | Data sinks | each daily sink present and within 0.3-3x its 14-day median |
-| Repo | sync streak; unpushed commits; dirty tracked files in the live tree; prunable worktrees |
-| Machine | disk days-to-full; research-token age; memory; log retention's last run (mode, GB freed, failures, conflicts, STALE) |
+| Repo | sync streak; unpushed commits; dirty tracked files in the live tree, aged by their hunks (first seen by a collect, `daily_review/uncommitted_hunks.json`), not their mtime; untracked modules the dirty code imports, and their tests; untracked scripts a scheduled task runs; prunable worktrees |
+| Machine | disk days-to-full, MODELLED night by night: the folder's gross writes minus what retention gives back as each day passes its cutoff (`disk_runway`), plus the rest of C: as a least-squares slope over the last 8 days of collects (counted only when it grows). The gross rate alone ("53 days" on 11/29) ignores retention. Also: research-token age; memory; log retention's last run (mode, GB freed, failures, conflicts, STALE) |
 | Ops | failing scheduled tasks (new vs chronic); task-log errors |
 | Selection | config gaps (fail-closed); floor misses |
 | The review itself | collect time against its limit; the last runs' errors, denials and minutes; promised rechecks due; the review's own watches |

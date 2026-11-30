@@ -379,6 +379,7 @@ Give each the finding or lesson it guards (`why`). A FIRING watch is evidence li
 
 **Step 10. Write and ingest.**
 1. Write findings.json (section 4) with `python imm_review.py put findings.json --day D` (a heredoc on stdin; it refuses anything that is not a JSON object). Every finding you raised or re-confirmed today goes in, decisions and FYIs alike, and so do the step 8 answers (`compound`) and any watches.
+   - `put` then prints a `PLAN CHECK <fingerprint> [<check id>]: ...` line for each way a plan would go wrong against the code (section 4, "Check the plan against the code"). Answer every one before you ingest: fix the plan and put again, or add `"checks_ok": {"<check id>": "why it does not apply"}` to that plan. One left unanswered shows in amber on its card in the email.
 2. Run `python imm_review.py ledger ingest --day D`. It prints `ids: {fingerprint: id}` and the watches it added, updated, retired or rejected. A rejected watch says why: fix it and ingest again (ingest is idempotent per fingerprint and per watch spec).
 3. Write review.md (section 5) with `python imm_review.py put review.md --day D`. Put `[[fp:<fingerprint>]]` wherever an id belongs; the sender substitutes it.
 4. Scheduled mode stops here, with a final message of 5 lines at most: verdict, decisions, files.
@@ -544,6 +545,14 @@ The `plan` must be executable by a fresh Claude with no other context:
 - revert;
 - rollout (env changes need `restart_imm.ps1 -Task`, code deploys by sync).
 
+**Check the plan against the code before you write it** (11/30). Two of the three plans in the 11/29 email were wrong as written, and 4 of the 8 Jack approved on 11/28 had been. Each one read well and would have done nothing, or broken something:
+- **Env lines.** Grep the name in the code. The bot reads `IMM_<NAME>`, so a bare `RAIN_MONTHLY_SIZE_MULT=2` sets nothing. `env_overrides.txt` takes only `IMM_<NAME>_SIZE_MULT=<number>` lines (run_incentive_mm.ps1 skips anything else without a word). Every other name goes in the launcher's `$ProbeEnv`.
+- **Size changes.** List every multiplier that can resize the family, and say what each does at the new size. Check floor boosts (`*_FLOOR_BOOST_MAX`), hour and day multipliers, event top-N and series overrides. On 11/29, "hold monthly rain at x2" left `IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX` at x30. That boost lifts every strike under the $1 floor back up, and at x2 nearly every strike is under it.
+- **Retention, compression or file-format changes.** List every reader of the sink and whether it reads `.gz` (through imm_logfiles). Check whether the sink is already gzipped when written. On 11/29, book_depth was already .gz, and eight scripts open `orders_` / `selection_` files by their plain names.
+- **Any number the plan quotes from the code.** Read it in the code: a default, a cap, a cutoff.
+
+`put findings.json` runs the cheap versions of these checks itself (env names against the code and the launcher's filter, floor boosts on a size cut, sinks already gzipped, plain-name readers) and prints what it finds. `python imm_review.py plancheck --day D` runs them again. A passing check does not make a plan right. It means the review found none of the mistakes it already knows.
+
 The `metric.recipe` must be a command or a precise evidence-pack reading.
 
 ## 5. review.md (the body of the email)
@@ -652,6 +661,8 @@ The email's numbers card comes from evidence.json, so don't paste the scorecard.
 ## 8. Apply mode (Jack approved a finding)
 
 1. Read the item: `python imm_review.py ledger show <ID>`. Record the approval: `python imm_review.py ledger decide <ID> approved --note "<Jack's words>"`.
+   - Before building anything, check the plan against the code: run `python imm_review.py plancheck --day <the day it was filed>`, then do section 4's checks by hand.
+   - If the plan is wrong as written, tell Jack what changes and why before you act. Build what he approved, not a variant of it.
 2. Build in a worktree, never in the live tree:
    - `git fetch origin`
    - `git worktree add -b claude/review-<id-lower> ../KL-wt-<id-lower> origin/main`

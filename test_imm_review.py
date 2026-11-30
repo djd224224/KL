@@ -2735,5 +2735,301 @@ class BooksTests(Base):
         self.assertEqual(mons["cheap-side books"]["fields"], {"rewards": 3.79, "fill_cost": 1.5, "markets": 28})
 
 
+class DiskRunwayTests(Base):
+    """The machine line's days to full (11/30): the 11/29 pack divided free space by
+    the folder's GROSS writes and said 53 days, leaving out what retention gives
+    back each night and what the rest of the disk does."""
+
+    TODAY = date(2026, 11, 30)
+
+    def _machine(self, free=100.0, gross=2.0, comp=1.5, days_back=36):
+        plain = {(self.TODAY - timedelta(days=i)).isoformat(): comp for i in range(days_back)}
+        return {"disk_free_gb": free, "disk_total_gb": 500.0, "status_dir_gb": 90.0, "growth_gb_day": gross,
+                "compressible_gb_day": comp, "compressible_gb_by_day": plain}
+
+    def _hist(self, other_per_day=0.0, n=4):
+        """n collects a day apart: (ts, free, total, folder), the rest of the disk
+        (total - free - folder) moving other_per_day a day."""
+        t0 = _ts(self.TODAY) - n * 86400
+        return [(t0 + i * 86400, 500.0 - 90.0 - (300.0 + other_per_day * i), 500.0, 90.0) for i in range(n)]
+
+    def test_retention_is_counted_and_the_gross_rate_is_not_the_runway(self):
+        m = self._machine()
+        rt = {"cutoff_days": 35, "lifetime_gz_ratio": 0.15}
+        r = rv.disk_runway(m, rt, self._hist(0.0), today_utc=self.TODAY)
+        # each night gives back 85% of a 1.5 GB day: the folder nets 2.0 - 1.275 = 0.725 GB a day
+        self.assertAlmostEqual(r["folder_net_gb_day_7d"], 0.725, delta=0.006)
+        self.assertAlmostEqual(r["folder_net_gb_day_steady"], 0.725, delta=0.006)
+        self.assertEqual(r["days_to_full"], 138)                 # 100 / 0.725, not 100 / 2.0 = 50
+        self.assertEqual(r["other_gb_day"], 0.0)
+        self.assertEqual(r["runway_basis"], "modelled")
+        line = rv._runway_text(dict(m, **r))
+        self.assertIn("~138 days to full (MODELLED", line)
+        self.assertIn("gives back 85% of each day once it is 35 days old", line)
+
+    def test_the_rest_of_the_disk_counts_only_when_it_grows(self):
+        m = self._machine()
+        rt = {"cutoff_days": 35, "lifetime_gz_ratio": 0.15}
+        grow = rv.disk_runway(m, rt, self._hist(1.0), today_utc=self.TODAY)
+        self.assertAlmostEqual(grow["other_gb_day"], 1.0, places=2)
+        self.assertEqual(grow["days_to_full"], 58)               # 100 / 1.725
+        shrink = rv.disk_runway(m, rt, self._hist(-1.0), today_utc=self.TODAY)
+        self.assertAlmostEqual(shrink["other_gb_day"], -1.0, places=2)
+        self.assertEqual(shrink["days_to_full"], 138)            # a shrinking rest never lengthens it
+        few = rv.disk_runway(m, rt, self._hist(1.0, n=2), today_utc=self.TODAY)
+        self.assertIsNone(few["other_gb_day"])
+        self.assertIn("not known yet (2 collects", rv._runway_text(dict(m, **few)))
+
+    def test_night_one_takes_the_backlog_and_bigger_days_age_out_later(self):
+        rt = {"cutoff_days": 35, "lifetime_gz_ratio": 0.15}
+        m = self._machine(free=10.0, gross=2.0, comp=1.5)
+        base = rv.disk_runway(m, rt, [], today_utc=self.TODAY)
+        m2 = self._machine(free=10.0, gross=2.0, comp=1.5)
+        m2["compressible_gb_by_day"]["2026-09-01"] = 8.0         # long past the cutoff, still plain
+        backlog = rv.disk_runway(m2, rt, [], today_utc=self.TODAY)
+        self.assertGreater(backlog["days_to_full"], base["days_to_full"])
+        # small days aging out first: the next week nets more than the steady state
+        m3 = self._machine(free=100.0, gross=2.0, comp=1.5)
+        for i in range(30, 40):
+            m3["compressible_gb_by_day"][(self.TODAY - timedelta(days=i)).isoformat()] = 0.5
+        r3 = rv.disk_runway(m3, rt, [], today_utc=self.TODAY)
+        self.assertGreater(r3["folder_net_gb_day_7d"], r3["folder_net_gb_day_steady"])
+
+    def test_a_folder_that_gives_back_more_than_it_writes_is_over_a_year(self):
+        r = rv.disk_runway(self._machine(gross=1.0, comp=1.5), {"cutoff_days": 35, "lifetime_gz_ratio": 0.15},
+                           [], today_utc=self.TODAY)
+        self.assertIsNone(r["days_to_full"])
+        self.assertIn("over a year to full", rv._runway_text(dict(self._machine(), **r)))
+        self.assertEqual(rv.disk_runway({"disk_free_gb": None}, {}, []), {})
+        self.assertIn("runway model FAILED (KeyError: 'x')",
+                      rv._runway_text({"runway_error": "KeyError: 'x'", "growth_gb_day": 2.0}))
+
+    def test_machine_state_counts_what_retention_compresses_and_the_history_reads_old_packs(self):
+        self.write("orders_2026-11-23.jsonl", "x" * 3000)              # an ALLOW sink, plain
+        self.write("orders_2026-10-01.jsonl.gz", "x" * 100)            # already compressed
+        self.write("book_depth/book_depth_2026-11-23_ab.jsonl.gz", "x" * 5000)   # gzipped when written
+        self.write("notes_2026-11-23.jsonl", "x" * 700)               # not retention's
+        du = mock.Mock(total=500e9, used=400e9, free=100e9)
+        with mock.patch.object(rv.shutil, "disk_usage", return_value=du):
+            m = rv.machine_state(DAY)
+        self.assertEqual(m["compressible_gb_by_day"], {"2026-11-23": 0.0})     # 3,000 bytes, rounded
+        self.assertEqual((m["disk_free_gb"], m["growth_gb_day"], m["compressible_gb_day"]), (100.0, 0.0, 0.0))
+        self.assertIn("days_to_full_gross", m)                     # the old rule, kept as an input only
+        self.assertNotIn("days_to_full", m)                        # disk_runway sets it, in the system section
+        now = _ts(DAY + timedelta(days=1), 4, 30)
+        for i, free in enumerate((104.0, 103.0, 102.0)):
+            d = DAY - timedelta(days=3 - i)
+            p = os.path.join(self.review, d.isoformat(), "evidence.json")
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as fh:
+                json.dump({"generated": now - (3 - i) * 86400,
+                           "system": {"machine": {"disk_free_gb": free, "disk_total_gb": 500.0,
+                                                  "status_dir_gb": 50.0}}}, fh)
+        old = os.path.join(self.review, "2026-10-01", "evidence.json")
+        os.makedirs(os.path.dirname(old), exist_ok=True)
+        with open(old, "w") as fh:                                     # outside the 8 days: left out
+            json.dump({"generated": now - 60 * 86400, "system": {"machine": {
+                "disk_free_gb": 1.0, "disk_total_gb": 500.0, "status_dir_gb": 1.0}}}, fh)
+        hist = rv.disk_history({"disk_free_gb": 101.0, "disk_total_gb": 500.0, "status_dir_gb": 50.0}, now=now)
+        self.assertEqual([h[1] for h in hist], [104.0, 103.0, 102.0, 101.0])
+        r = rv.disk_runway(dict(m, disk_free_gb=101.0), {"cutoff_days": 35}, hist, today_utc=DAY)
+        self.assertAlmostEqual(r["other_gb_day"], 1.0, places=2)
+        self.assertEqual(r["gz_ratio"], 0.15)                          # no manifest yet: the default
+
+
+class HunkAgeTests(Base):
+    """Uncommitted code aged by its hunks (11/30): a commit landed past the dirty tree
+    rewrites the file, so the 11/29 pack called incentive_mm.py's 11/26-11/29
+    changes 6 hours old and the review left them out of its commit plan."""
+
+    DIFF = ("diff --git a/incentive_mm.py b/incentive_mm.py\n"
+            "index 1..2 100644\n--- a/incentive_mm.py\n+++ b/incentive_mm.py\n"
+            "@@ -100,0 +101,2 @@ def f():\n+# WAVE UNWIND FROM 100 CONTRACTS (Jack 2026-11-28)\n"
+            "+WAVE_UNWIND_MIN_CONTRACTS = 100.0\n"
+            "@@ -200 +202 @@ def g():\n--- an old comment line that starts with two dashes\n"
+            "+-- its replacement\n\\ No newline at end of file\n"
+            "diff --git a/new_tool.py b/new_tool.py\nnew file mode 100644\n--- /dev/null\n+++ b/new_tool.py\n"
+            "@@ -0,0 +1 @@\n+x = 1\n")
+
+    def test_hunks_keep_their_fingerprint_when_lines_shift(self):
+        h = rv.diff_hunks(self.DIFF)
+        self.assertEqual(sorted(h), ["incentive_mm.py", "new_tool.py"])
+        fps = [x[0] for x in h["incentive_mm.py"]]
+        self.assertEqual(len(fps), 2)
+        self.assertEqual(h["incentive_mm.py"][1][1], ["-- an old comment line that starts with two dashes"])
+        self.assertEqual(h["incentive_mm.py"][1][2], ["-- its replacement"])
+        shifted = rv.diff_hunks(self.DIFF.replace("@@ -100,0 +101,2 @@", "@@ -140,0 +141,2 @@"))
+        self.assertEqual([x[0] for x in shifted["incentive_mm.py"]], fps)
+
+    def test_first_seen_survives_and_the_mtime_is_only_a_floor(self):
+        h = rv.diff_hunks(self.DIFF)
+        now = 1_000_000.0
+        per, state = rv.hunk_ages(h, {}, now, {"incentive_mm.py": now - 3600, "new_tool.py": now - 7200})
+        self.assertEqual(per["incentive_mm.py"], {"oldest_h": 1.0, "newest_h": 1.0, "hunks": 2})
+        later = now + 3 * 86400
+        # a landing rewrote the file a minute ago; the hunks keep their first sighting
+        per2, state2 = rv.hunk_ages(h, state, later, {"incentive_mm.py": later - 60})
+        self.assertEqual(per2["incentive_mm.py"]["oldest_h"], 73.0)
+        self.assertEqual(state2, state)
+        # a new edit is a new hunk: newest resets, oldest stands; a committed hunk drops out
+        h3 = rv.diff_hunks(self.DIFF.replace("+-- its replacement", "+-- edited again"))
+        per3, state3 = rv.hunk_ages(h3, state2, later, {"incentive_mm.py": later - 60, "new_tool.py": later})
+        self.assertEqual((per3["incentive_mm.py"]["oldest_h"], per3["incentive_mm.py"]["newest_h"]), (73.0, 0.0))
+        self.assertEqual(len(state3), 3)
+
+    def test_a_backup_dates_a_hunk_it_already_held(self):
+        bdir = os.path.join(self.review, "uncommitted_backups", "2026-11-28")
+        os.makedirs(bdir)
+        with open(os.path.join(bdir, "incentive_mm.py.diff"), "w") as fh:     # -U3, other line numbers
+            fh.write("diff --git a/incentive_mm.py b/incentive_mm.py\n--- a/incentive_mm.py\n+++ b/incentive_mm.py\n"
+                     "@@ -95,6 +95,8 @@\n ctx\n ctx\n+# WAVE UNWIND FROM 100 CONTRACTS (Jack 2026-11-28)\n"
+                     "+WAVE_UNWIND_MIN_CONTRACTS = 100.0\n ctx\n")
+        now = os.path.getmtime(os.path.join(bdir, "incentive_mm.py.diff")) + 47 * 3600
+        backups = rv.hunk_backups()
+        self.assertEqual(len(backups), 1)
+        per, _ = rv.hunk_ages(rv.diff_hunks(self.DIFF), {}, now, {"incentive_mm.py": now - 600}, backups)
+        self.assertEqual(per["incentive_mm.py"]["oldest_h"], 47.0)      # the backup's time, not the mtime
+        self.assertEqual(per["incentive_mm.py"]["newest_h"], 0.2)       # the other hunk: not in the backup
+
+    def test_uncommitted_code_and_its_flag_read_the_hunk_ages(self):
+        with open(os.path.join(self.root, "incentive_mm.py"), "w") as fh:
+            fh.write("import os\n")
+        uc = rv.uncommitted_code([("M", "incentive_mm.py", 0.2)], [], {"incentive_mm.py": (102, 21)},
+                                 hunks={"incentive_mm.py": {"oldest_h": 101.0, "newest_h": 20.0, "hunks": 20}})
+        self.assertEqual(uc["bot_oldest_h"], 101.0)
+        self.assertEqual((uc["bot"][0]["age_h"], uc["bot"][0]["oldest_h"]), (20.0, 101.0))
+        cf = rv.code_flags({"uncommitted_code": uc})[0]
+        self.assertEqual(cf["severity"], "P1")
+        self.assertIn("incentive_mm.py +102/-21, uncommitted for 101h (newest change 20h ago)", cf["evidence"])
+        self.assertEqual(rv._age_note("incentive_mm.py", 0.2, {"incentive_mm.py": {
+            "oldest_h": 101.0, "newest_h": 20.0, "hunks": 20}}), "oldest change 101h, newest 20h, 20 hunks")
+        self.assertEqual(rv._age_note("tool.py", 30.0, {}), "30h old by mtime")
+
+
+class TaskScriptTests(Base):
+    """Untracked scripts that scheduled tasks run (11/30: imm_dashboard_serve.py and
+    pvd_relight_lift.py ran from tasks, neither in git, and no check named them)."""
+
+    def test_task_scripts_follow_one_wrapper_and_stay_in_the_repo(self):
+        for name, text in (("pvd_relight_lift.py", "import replace_retry\n"), ("inner.py", "x = 1\n"),
+                           ("run_wrapper.ps1", '& $Python "$Repo\\inner.py" --live\n# not.a.py.file\n')):
+            with open(os.path.join(self.root, name), "w") as fh:
+                fh.write(text)
+        lift = os.path.join(self.root, "pvd_relight_lift.py")
+        wrap = os.path.join(self.root, "run_wrapper.ps1")
+        tasks = [{"n": "KL pvd relight-lift", "a": f'cmd.exe /c "set X=1&& "C:\\py\\python.exe" "{lift}" w1111"'},
+                 {"n": "KL wrapped", "a": f"powershell.exe -File {wrap}"},
+                 {"n": "KL elsewhere", "a": "C:\\elsewhere\\x.py"}]
+        rows = rv.task_scripts(tasks)
+        self.assertEqual([(r["task"], r["script"], r["via"]) for r in rows],
+                         [("KL pvd relight-lift", "pvd_relight_lift.py", None),
+                          ("KL wrapped", "run_wrapper.ps1", None),
+                          ("KL wrapped", "inner.py", "run_wrapper.ps1")])
+        uc = rv.uncommitted_code([], ["pvd_relight_lift.py", "inner.py"], {}, task_scripts=rows)
+        self.assertEqual([(s["path"], s["tasks"]) for s in uc["untracked_task_scripts"]],
+                         [("inner.py", ["KL wrapped"]), ("pvd_relight_lift.py", ["KL pvd relight-lift"])])
+        cf = rv.code_flags({"uncommitted_code": uc})
+        self.assertEqual(len(cf), 1)                         # no dirty file at all, still raised
+        self.assertIn("2 untracked script(s) scheduled tasks run", cf[0]["title"])
+
+    def test_an_untracked_module_brings_its_untracked_test(self):
+        for name, text in (("tool.py", "import newmod\n"), ("newmod.py", ""), ("test_newmod.py", "")):
+            with open(os.path.join(self.root, name), "w") as fh:
+                fh.write(text)
+        uc = rv.uncommitted_code([("M", "tool.py", 30.0)], ["newmod.py", "test_newmod.py"], {})
+        self.assertEqual(uc["untracked_imported"][0]["tests"], ["test_newmod.py"])
+        self.assertIn("its test test_newmod.py is untracked too", " ".join(rv.code_flags(
+            {"uncommitted_code": uc})[0]["evidence"]))
+
+
+class PlanCheckTests(Base):
+    """The mechanism checks on a plan (11/30): two of the 11/29 email's three plans
+    would not have worked as written."""
+
+    def setUp(self):
+        super().setUp()
+        self.archive(DAY, {"KXAAA-1-T1": _row(rew=50, pnl=-10)})
+        with open(os.path.join(self.root, "incentive_mm.py"), "w") as fh:
+            fh.write('RAIN_MONTHLY_SIZE_MULT = _env_float("IMM_RAIN_MONTHLY_SIZE_MULT", 15.0)\n'
+                     'RAIN_MONTHLY_FLOOR_BOOST_MAX = _env_float("IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX", 30.0)\n'
+                     'UNTIL = os.environ.get("IMM_ASTEST_MLB_UNTIL", "2026-12-03T05:00:00+00:00")\n')
+
+    def _ids(self, plan, **extra):
+        return [c["id"] for c in rv.plan_checks({"findings": [dict({"fingerprint": "loss:rain", "plan": plan},
+                                                                    **extra)]})]
+
+    def test_the_11_29_rain_plan_fails_twice(self):
+        ids = self._ids({"change": "Add RAIN_MONTHLY_SIZE_MULT=2 to env_overrides.txt (it takes *_SIZE_MULT lines "
+                                   "only, so this one qualifies); then restart_imm.ps1 -Task",
+                         "kill_switch": "IMM_RAIN_MONTHLY_SIZE_MULT=15 restores today's size"})
+        self.assertEqual(ids, ["env-prefix:RAIN_MONTHLY_SIZE_MULT", "boost:IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX"])
+
+    def test_the_corrected_plan_passes_and_checks_ok_answers_a_check(self):
+        good = {"change": "Add IMM_RAIN_MONTHLY_SIZE_MULT=2 to env_overrides.txt, and set "
+                          "IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX=2 in run_incentive_mm.ps1's ProbeEnv"}
+        self.assertEqual(self._ids(good), [])
+        answered = {"change": "Add IMM_RAIN_MONTHLY_SIZE_MULT=2 to env_overrides.txt",
+                    "checks_ok": {"boost:IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX": "Jack wants the boost kept"}}
+        self.assertEqual(self._ids(answered), [])
+        self.assertEqual(self._ids({"change": "IMM_RAIN_MONTHLY_SIZE_MULT=20"}), [])     # a size-up
+        self.assertEqual(self._ids({"change": "IMM_RAIN_MONTHLY_SIZE_MULT=40"}), [])     # past the boost
+
+    def test_env_overrides_takes_only_size_lines(self):
+        ids = self._ids({"change": "add IMM_ASTEST_MLB_UNTIL=2026-12-31T05:00:00+00:00 to env_overrides.txt"})
+        self.assertEqual(ids, ["env-overrides:IMM_ASTEST_MLB_UNTIL"])
+        self.assertEqual(self._ids({"change": "set IMM_ASTEST_MLB_UNTIL=2026-12-31T05:00:00+00:00&& in the "
+                                              "launcher's ProbeEnv"}), [])
+
+    def test_the_11_29_disk_plan_fails_on_a_gzipped_sink_and_plain_readers(self):
+        self.write("book_depth/book_depth_2026-11-28_ab.jsonl.gz", "x")
+        self.write("book_depth/book_depth_2026-11-29_ab.jsonl.gz", "x")
+        self.write("orders_2026-11-29.jsonl", "x")
+        for name, text in (
+                ("reader_plain.py", 'p = os.path.join(d, f"orders_{day}.jsonl")\nopen(p)\n'),
+                ("reader_gz.py", 'import imm_logfiles\nfh = imm_logfiles.open_text(imm_logfiles.resolve(\n'
+                                 '    os.path.join(d, f"orders_{day}.jsonl")))\n'),
+                ("reader_wrapped.py", 'import imm_logfiles\n\ndef _load(p):\n    return imm_logfiles.open_text(p)\n\n'
+                                      '\ndef go(d):\n    return _load(f"orders_{d}.jsonl")\n'),
+                ("reader_pair.py", 'files = _day_files(d, "orders", ".jsonl")\n'),
+                ("test_reader.py", 'open(f"orders_{d}.jsonl")\n')):
+            with open(os.path.join(self.root, name), "w") as fh:
+                fh.write(text)
+        checks = rv.plan_checks({"findings": [{"fingerprint": "ops:disk", "plan": {
+            "change": "imm_log_retention.py: compress book_depth and orders at 3 days instead of 35",
+            "files": ["imm_log_retention.py"]}}]})
+        self.assertEqual([c["id"] for c in checks], ["sink-gz:book_depth", "readers:orders"])
+        self.assertIn("2 of 2 files are .gz", checks[0]["msg"])
+        self.assertIn("2 script(s) open orders day files by their plain names, not through imm_logfiles "
+                      "(reader_pair.py, reader_plain.py)", checks[1]["msg"])
+        # a plan that does not compress anything is not read for sinks
+        self.assertEqual(rv.plan_checks({"findings": [{"fingerprint": "x", "plan": {
+            "change": "count orders and book_depth rows"}}]}), [])
+
+    def test_put_prints_the_checks_and_the_email_shows_them(self):
+        obj = {"verdict": "v", "findings": [{"fingerprint": "loss:rain", "kind": "loss", "severity": "P1",
+                                             "title": "rain", "decision_needed": True,
+                                             "email": {"headline": "Hold rain at x2", "why": "w", "fix": "f",
+                                                       "value": "v"},
+                                             "plan": {"change": "Add RAIN_MONTHLY_SIZE_MULT=2 to env_overrides.txt"}}]}
+        rv.put(DAY, "findings.json", json.dumps(obj))
+        lines = rv.plan_check_lines(DAY, "findings.json")
+        self.assertEqual(lines[0], "PLAN CHECK loss-rain [env-prefix:RAIN_MONTHLY_SIZE_MULT]: `RAIN_MONTHLY_SIZE_MULT=2` "
+                                   "sets nothing: the bot reads IMM_RAIN_MONTHLY_SIZE_MULT, and env_overrides.txt "
+                                   "takes only IMM_<NAME>_SIZE_MULT=<number> lines")
+        self.assertTrue(lines[-1].startswith("2 plan check(s) to answer"))
+        saved = rv._load_json(os.path.join(self.review, DAY.isoformat(), "plan_checks.json"))
+        self.assertEqual(len(saved["checks"]), 2)
+        rv.put(DAY, "review.md", "Fix: add `RAIN_MONTHLY_SIZE_MULT=2` to env_overrides.txt\n")
+        self.assertEqual(rv.plan_check_lines(DAY, "review.md")[0][:59],
+                         "PLAN CHECK review.md [env-prefix:RAIN_MONTHLY_SIZE_MULT]: `")
+        rv.ledger_ingest(DAY)
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            rv.collect(DAY, bootstrap_days=0)
+        _, page, _, _ = sr.build(DAY)
+        self.assertIn("Plan check:", page)
+        self.assertIn("sets nothing: the bot reads IMM_RAIN_MONTHLY_SIZE_MULT", page)
+        self.assertIn("and env_overrides.txt", page)
+
+
 if __name__ == "__main__":
     unittest.main()

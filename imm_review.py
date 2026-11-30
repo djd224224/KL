@@ -2782,11 +2782,16 @@ def sec_system(day: date, bootstrap_days: int = 14) -> dict:
     out["task_logs"] = task_log_errors(day)
     out["health_alert"] = health_alert(day, r.get("start_ts") or [])
     out["sync"] = sync_status(day)
-    out["git"] = git_state()
+    out["git"] = git_state(task_scripts=(out["tasks"] or {}).get("scripts"))
     # the switch / HALT / wave-list lines and the bot's starts, for the flags (section 0)
     out["incidents_raw"] = {"lines": r.get("incident") or [], "starts": r.get("start_ts") or []}
     out["machine"] = machine_state(day)
     out["retention"] = retention_status()
+    try:            # the runway needs both: what the folder writes and what retention gives back
+        m = out["machine"]
+        m.update(disk_runway(m, out["retention"], disk_history(m)))
+    except Exception as e:      # never fail the system section over it
+        out["machine"]["runway_error"] = f"{type(e).__name__}: {e}"
     try:
         out["remote_control"] = remote_control_status()
     except Exception as e:      # never fail the system section over it
@@ -2813,6 +2818,7 @@ def retention_status(now: float = None) -> dict:
     out["conflicts"] = lr.get("conflicts") or []
     files = restored = 0
     freed = 0
+    gz_in = gz_out = 0          # the compressed files' bytes before and after: what a .gz keeps
     try:
         with open(os.path.join(rdir, "manifest.jsonl"), encoding="utf-8") as fh:
             for line in fh:
@@ -2824,6 +2830,8 @@ def retention_status(now: float = None) -> dict:
                 if act == "compressed":
                     files += 1
                     freed += (r.get("size") or 0) - (r.get("gz_size") or 0)
+                    gz_in += r.get("size") or 0
+                    gz_out += r.get("gz_size") or 0
                 elif act == "removed_plain":
                     files += 1
                     freed += r.get("size") or 0
@@ -2831,7 +2839,8 @@ def retention_status(now: float = None) -> dict:
                     restored += 1
     except OSError:
         pass
-    out.update(lifetime_files=files, lifetime_freed_gb=round(freed / 1e9, 1), lifetime_restored=restored)
+    out.update(lifetime_files=files, lifetime_freed_gb=round(freed / 1e9, 1), lifetime_restored=restored,
+               lifetime_gz_ratio=round(gz_out / gz_in, 4) if gz_in > 0 else None)
     return out
 
 
@@ -3040,8 +3049,54 @@ def scheduled_tasks(today: Optional[str] = None) -> dict:
                             "why": _task_why(log_path)})
     _write_json(os.path.join(REVIEW_DIR, "task_state.json"), now_state)
     imm = [n for n in now_state if re.search(r"imm|incentive|portfolio|sync|sms|remote|pvd|cheap", n, re.I)]
-    return {"count": len(tasks), "failing": failing, "disabled": sorted(disabled),
-            "running": len(running), "imm_related": len(imm)}
+    out = {"count": len(tasks), "failing": failing, "disabled": sorted(disabled),
+           "running": len(running), "imm_related": len(imm)}
+    try:
+        out["scripts"] = task_scripts([t for t in tasks if t.get("s") != "Disabled"])
+    except Exception as e:      # noqa: BLE001 -- the task results above still stand
+        out["scripts_error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+# The scripts the scheduled tasks run, so the uncommitted-code check can name
+# the untracked ones (11/30: "KL imm dashboard serve" ran imm_dashboard_serve.py
+# and "KL pvd relight-lift w1111-elec2028" pvd_relight_lift.py, neither in git;
+# the check only looked for untracked modules that changed files import).
+_TASK_SCRIPT_RX = re.compile(r'([A-Za-z]:\\[^"<>|*?\r\n]+?\.(?:py|ps1|cmd|bat))(?=["\s]|$)', re.I)
+_WRAPPED_PY_RX = re.compile(r"(?<![\w.-])([A-Za-z0-9_][A-Za-z0-9_.-]*\.py)\b")    # "$Repo\x.py" counts
+
+
+def task_scripts(tasks: List[dict], repo: Optional[str] = None) -> List[dict]:
+    """Each repo script a task runs: named in its action (an absolute path in
+    the repo), or one level down, a .py named by a .ps1 / .cmd / .bat wrapper
+    of the repo. [{"task", "script" (repo-relative, /), "via" (the wrapper or
+    None)}], one row per task and script."""
+    repo = repo or LIVE_REPO
+    root = os.path.normcase(os.path.normpath(repo))
+    out, seen = [], set()
+
+    def add(task, rel, via):
+        if (task, rel) not in seen:
+            seen.add((task, rel))
+            out.append({"task": task, "script": rel, "via": via})
+    for t in tasks or []:
+        name = t.get("n") or "?"
+        for m in _TASK_SCRIPT_RX.finditer(t.get("a") or ""):
+            p = os.path.normpath(m.group(1))
+            if not os.path.normcase(p).startswith(root + os.sep):
+                continue
+            rel = os.path.relpath(p, repo).replace(os.sep, "/")
+            add(name, rel, None)
+            if rel.lower().endswith((".ps1", ".cmd", ".bat")):
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        txt = fh.read(400_000)
+                except OSError:
+                    continue
+                for py in sorted(set(_WRAPPED_PY_RX.findall(txt))):
+                    if os.path.isfile(os.path.join(repo, py)):
+                        add(name, py, rel)
+    return out
 
 
 _DATE_IN_LINE = re.compile(r"(\d{4}-\d{2}-\d{2})")
@@ -3168,12 +3223,20 @@ def _local_imports(path: str) -> set:
 
 
 def uncommitted_code(dirty: List[Tuple[str, str, Optional[float]]], untracked: List[str],
-                     numstat: Dict[str, Tuple[int, int]]) -> dict:
+                     numstat: Dict[str, Tuple[int, int]], hunks: Optional[Dict[str, dict]] = None,
+                     task_scripts: Optional[List[dict]] = None) -> dict:
     """Every modified code file in the live tree, whatever its age: "bot" (the
     bot's source, its launcher, or a local module the bot imports), "code"
     (any other script a task runs) or "test"; with its age and +/- lines. Plus
-    the untracked modules that this code imports: a commit of the changed
-    files alone would not run."""
+    the untracked modules that this code imports, with their untracked tests:
+    a commit of the changed files alone would not run. Plus the untracked
+    scripts the scheduled tasks run (`task_scripts`, from scheduled_tasks).
+
+    A file's age comes from its hunks when `hunks` has it (hunk_ages):
+    `oldest_h` is how long its oldest uncommitted change has run, `age_h`
+    the time since its newest. Without them, the file's mtime -- which a
+    commit landed past the dirty tree rewrites: on 11/30 it called
+    incentive_mm.py's 11/26-11/29 changes 6 hours old."""
     try:
         bmods = set(bot_modules())      # transitive, as the change registry reads them
     except Exception:                   # noqa: BLE001 -- the entry files still count
@@ -3186,10 +3249,14 @@ def uncommitted_code(dirty: List[Tuple[str, str, Optional[float]]], untracked: L
         base = os.path.basename(p)
         kind = "bot" if p in bot else ("test" if base.startswith("test_") else "code")
         add, dele = numstat.get(p, (0, 0))
-        rows.append({"path": p, "status": st, "kind": kind, "age_h": None if age is None else round(age, 1),
+        h = (hunks or {}).get(p) or {}
+        newest, oldest = h.get("newest_h", age), h.get("oldest_h", age)
+        rows.append({"path": p, "status": st, "kind": kind, "age_h": None if newest is None else round(newest, 1),
+                     "oldest_h": None if oldest is None else round(oldest, 1), "hunks": h.get("hunks"),
                      "add": add, "del": dele})
     order = {"bot": 0, "code": 1, "test": 2}
     rows.sort(key=lambda r: (order[r["kind"]], -(r["add"] + r["del"])))
+    unt = set(untracked)
     mods = {os.path.splitext(p)[0]: p for p in untracked if p.endswith(".py") and "/" not in p}
     users: Dict[str, List[str]] = defaultdict(list)
     if mods:
@@ -3201,15 +3268,137 @@ def uncommitted_code(dirty: List[Tuple[str, str, Optional[float]]], untracked: L
                 for m in _local_imports(os.path.join(LIVE_REPO, r["path"])) & set(mods):
                     users[m].append(r["path"])
     imported = [{"path": mods[m], "by_bot": "incentive_mm.py" in v, "imported_by": len(v),
-                 "examples": sorted(v)[:3]} for m, v in sorted(users.items())]
+                 "examples": sorted(v)[:3], "tests": [t for t in (f"test_{m}.py",) if t in unt]}
+                for m, v in sorted(users.items())]
+    scripts: Dict[str, dict] = {}
+    for s in task_scripts or []:
+        if s.get("script") in unt:
+            e = scripts.setdefault(s["script"], {"path": s["script"], "tasks": [], "via": s.get("via")})
+            if s.get("task") not in e["tasks"]:
+                e["tasks"].append(s.get("task"))
     bot_rows = [r for r in rows if r["kind"] == "bot"]
     return {"files": rows[:60], "n": len(rows), "lines": sum(r["add"] + r["del"] for r in rows),
             "by_kind": dict(Counter(r["kind"] for r in rows)), "bot": bot_rows,
-            "bot_oldest_h": max((r["age_h"] for r in bot_rows if r["age_h"] is not None), default=None),
-            "untracked_imported": imported}
+            "bot_oldest_h": max((r["oldest_h"] for r in bot_rows if r["oldest_h"] is not None), default=None),
+            "untracked_imported": imported,
+            "untracked_task_scripts": [scripts[k] for k in sorted(scripts)]}
 
 
-def git_state() -> dict:
+# Hunk ages (11/30). A file's mtime is the wrong clock for uncommitted code: a
+# commit landed past the dirty tree (git apply --cached, then git apply)
+# rewrites the file, so its mtime is the landing's, not the edit's. Each
+# collect fingerprints the uncommitted hunks of `git diff -U0` -- their
+# removed and added lines, not their line numbers, so a hunk keeps its
+# fingerprint when an edit above it shifts it -- and keeps the first time it
+# saw each in REVIEW_DIR/uncommitted_hunks.json.
+HUNKS_STATE = "uncommitted_hunks.json"
+_HUNK_MIN_CHARS = 20        # a backup dates a hunk only with this much text: a blank line matches anywhere
+
+
+def diff_hunks(diff_text: str) -> Dict[str, List[Tuple[str, List[str], List[str]]]]:
+    """path -> [(fingerprint, removed lines, added lines)] for each hunk of a
+    unified diff, at any context (context lines are left out)."""
+    out: Dict[str, List[Tuple[str, List[str], List[str]]]] = defaultdict(list)
+    path: Optional[str] = None
+    cur: Optional[Tuple[List[str], List[str]]] = None
+
+    def close():
+        if path and cur is not None and (cur[0] or cur[1]):
+            key = path + "\x00" + "\n".join(cur[0]) + "\x00" + "\n".join(cur[1])
+            out[path].append((hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:16], cur[0], cur[1]))
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            close()
+            path, cur = None, None
+        elif cur is None:                   # a file's header, before its first hunk
+            if line.startswith("+++ "):
+                p = line[4:].strip().strip('"')
+                path = p[2:] if p.startswith("b/") else (None if p == "/dev/null" else p)
+            elif line.startswith("@@") and path:
+                cur = ([], [])
+        elif line.startswith("@@"):
+            close()
+            cur = ([], [])
+        elif line.startswith("-"):
+            cur[0].append(line[1:].rstrip())
+        elif line.startswith("+"):
+            cur[1].append(line[1:].rstrip())
+    close()
+    return dict(out)
+
+
+def hunk_backups(base: Optional[str] = None) -> List[Tuple[float, Dict[str, Tuple[str, str]]]]:
+    """The diffs saved under REVIEW_DIR/uncommitted_backups (*.diff, *.patch;
+    the 11/25 and 11/28 commit passes wrote them), oldest first, each as (its
+    mtime, path -> (removed text, added text)): a hunk one of them already
+    held was live at least since then."""
+    base = base or os.path.join(REVIEW_DIR, "uncommitted_backups")
+    out = []
+    for p in glob.glob(os.path.join(base, "**", "*"), recursive=True):
+        if not p.endswith((".diff", ".patch")) or not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                txt = fh.read()
+            mt = os.path.getmtime(p)
+        except OSError:
+            continue
+        idx = {path: ("\n" + "\n".join(l for h in hs for l in h[1]) + "\n",
+                      "\n" + "\n".join(l for h in hs for l in h[2]) + "\n")
+               for path, hs in diff_hunks(txt).items()}
+        out.append((mt, idx))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def hunk_ages(hunks: Dict[str, List[Tuple[str, List[str], List[str]]]], state: Dict[str, dict], now: float,
+              mtimes: Dict[str, float], backups: Iterable[Tuple[float, Dict[str, Tuple[str, str]]]] = ()
+              ) -> Tuple[Dict[str, dict], Dict[str, dict]]:
+    """(per file {oldest_h, newest_h, hunks}, the state to save). A hunk keeps
+    the first time a collect saw it (`state`: fingerprint -> {path,
+    first_seen}). One seen for the first time is dated by the oldest backup
+    that already held it, else by its file's mtime: the latest it can have
+    been made, so a first sighting never makes code look older than it is.
+    The saved state holds only today's hunks: a committed or reverted one
+    drops out."""
+    backups = list(backups)
+    per: Dict[str, dict] = {}
+    new_state: Dict[str, dict] = {}
+    for path, hs in hunks.items():
+        firsts = []
+        for fp, rem, add in hs:
+            old = (state.get(fp) or {}).get("first_seen")
+            if old is not None:
+                first = _f(old)
+            else:
+                first = mtimes.get(path, now)
+                blk = add if add else rem
+                if sum(len(x.strip()) for x in blk) >= _HUNK_MIN_CHARS:
+                    text = "\n" + "\n".join(blk) + "\n"
+                    for mt, idx in backups:                 # oldest first
+                        pair = idx.get(path)
+                        if pair and text in (pair[1] if add else pair[0]):
+                            first = min(first, mt)
+                            break
+            first = min(first, now)
+            new_state[fp] = {"path": path, "first_seen": round(first, 1)}
+            firsts.append(first)
+        if firsts:
+            per[path] = {"oldest_h": round((now - min(firsts)) / 3600.0, 1),
+                         "newest_h": round((now - max(firsts)) / 3600.0, 1), "hunks": len(firsts)}
+    return per, new_state
+
+
+def _age_note(p: str, a: Optional[float], hunks: Dict[str, dict]) -> str:
+    h = hunks.get(p)
+    if h:
+        if h["hunks"] == 1 or abs(h["oldest_h"] - h["newest_h"]) < 1:
+            return f"changed {h['newest_h']:.0f}h ago"
+        return f"oldest change {h['oldest_h']:.0f}h, newest {h['newest_h']:.0f}h, {h['hunks']} hunks"
+    return f"{'?' if a is None else f'{a:.0f}h'} old by mtime"
+
+
+def git_state(task_scripts: Optional[List[dict]] = None) -> dict:
     out: dict = {}
     code, br = _git("rev-parse", "--abbrev-ref", "HEAD")
     out["branch"] = br.strip() if code == 0 else None
@@ -3237,11 +3426,32 @@ def git_state() -> dict:
                 except OSError:
                     age_h = None
                 dirty.append((l[:2].strip(), path, age_h))
+    # each code file's age from its hunks, not its mtime (hunk_ages above)
+    hunks: Dict[str, dict] = {}
+    code, d0 = _git("diff", "-U0", "--no-color", "--no-ext-diff")
+    if code == 0:
+        try:
+            hk = {p: v for p, v in diff_hunks(d0).items() if p.endswith(CODE_EXT)}
+            mt = {}
+            for p in hk:
+                try:
+                    mt[p] = os.path.getmtime(os.path.join(LIVE_REPO, p))
+                except OSError:
+                    pass
+            spath = os.path.join(REVIEW_DIR, HUNKS_STATE)
+            prev = _load_json(spath, {}) or {}
+            hunks, new_state = hunk_ages(hk, prev.get("hunks") or {}, time.time(), mt, hunk_backups())
+            _write_json(spath, {"updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                "hunks": new_state})
+        except Exception as e:          # noqa: BLE001 -- the mtime ages still stand
+            out["hunks_error"] = f"{type(e).__name__}: {e}"
     # an edit hours old is most likely a session at work (leave the COMMIT to
     # them); one untouched for a day is a forgotten commit the sync can clobber.
     # Either way it is REPORTED: uncommitted_code below, a collector flag.
-    out["dirty_tracked"] = [f"{s} {p} ({'?' if a is None else f'{a:.0f}h'} old)" for s, p, a in dirty[:40]]
-    out["dirty_stale_24h"] = [f"{s} {p}" for s, p, a in dirty if a is not None and a >= 24]
+    out["dirty_tracked"] = [f"{s} {p} ({_age_note(p, a, hunks)})" for s, p, a in dirty[:40]]
+    out["dirty_stale_24h"] = [f"{s} {p}" for s, p, a in dirty
+                              if (hunks[p]["newest_h"] if p in hunks else a) is not None
+                              and (hunks[p]["newest_h"] if p in hunks else a) >= 24]
     out["dirty_count"] = len(dirty)
     out["untracked_count"] = len(untracked)
     numstat: Dict[str, Tuple[int, int]] = {}
@@ -3252,12 +3462,34 @@ def git_state() -> dict:
             if len(parts) == 3:
                 numstat[parts[2].strip()] = (int(parts[0]) if parts[0].isdigit() else 0,
                                              int(parts[1]) if parts[1].isdigit() else 0)
-    out["uncommitted_code"] = uncommitted_code(dirty, untracked, numstat)
+    out["uncommitted_code"] = uncommitted_code(dirty, untracked, numstat, hunks=hunks, task_scripts=task_scripts)
     code, wt = _git("worktree", "list", "--porcelain")
     paths = [l[9:].strip() for l in wt.splitlines() if l.startswith("worktree ")] if code == 0 else []
     out["worktrees"] = len(paths)
     out["worktrees_missing"] = sum(1 for p in paths if not os.path.isdir(p))
     return out
+
+
+_ILR = None
+
+
+def _retention_day(name: str) -> Optional[str]:
+    """The day in a top-level file's name when imm_log_retention compresses
+    that file (an ALLOW sink, still plain, or a bot log), else None."""
+    global _ILR
+    if _ILR is None:
+        try:
+            import imm_log_retention
+            _ILR = imm_log_retention
+        except Exception:                   # noqa: BLE001 -- no runway model then
+            _ILR = False
+    if not _ILR:
+        return None
+    m = _ILR._DAY_RX.match(name)
+    if m and _ILR.ALLOW.get(m.group(1)) == m.group(3):
+        return m.group(2)
+    b = _ILR._BOT_RX.match(name)
+    return b.group(1) if b else None
 
 
 def machine_state(day: date) -> dict:
@@ -3270,11 +3502,13 @@ def machine_state(day: date) -> dict:
         pass
     total = 0
     per_day = defaultdict(int)
+    plain_by_day = defaultdict(int)     # what retention will compress, by the day in the name (disk_runway)
     recent = {(day - timedelta(days=i)).isoformat() for i in range(7)}
     tmp_files = []
     for root, _dirs, files in os.walk(STATUS_DIR):
         if os.path.normpath(root).startswith(os.path.normpath(REVIEW_DIR)):
             continue
+        top = os.path.normpath(root) == os.path.normpath(STATUS_DIR)
         for n in files:
             p = os.path.join(root, n)
             try:
@@ -3285,6 +3519,10 @@ def machine_state(day: date) -> dict:
             m = re.search(r"(\d{4}-\d{2}-\d{2})", n)
             if m and m.group(1) in recent:
                 per_day[m.group(1)] += st.st_size
+            if top:
+                rd = _retention_day(n)
+                if rd:
+                    plain_by_day[rd] += st.st_size
             if n.endswith(".tmp") and root == STATUS_DIR or n.endswith(".html.tmp"):
                 if time.time() - st.st_mtime > 900:
                     tmp_files.append(n)
@@ -3292,9 +3530,15 @@ def machine_state(day: date) -> dict:
     growth = sorted(per_day.values())
     if growth:
         med = growth[len(growth) // 2]
+        # GROSS: what the folder writes a day, before retention gives any back.
+        # Free space over this was the runway until 11/30 ("53 days"); now
+        # disk_runway models it, and this stays as its input
         out["growth_gb_day"] = round(med / 1e9, 2)
         if med > 0 and "disk_free_gb" in out:
-            out["days_to_full"] = round(out["disk_free_gb"] / (med / 1e9), 0)
+            out["days_to_full_gross"] = round(out["disk_free_gb"] / (med / 1e9), 0)
+    comp = sorted(plain_by_day.get(d, 0) for d in recent)
+    out["compressible_gb_day"] = round(comp[len(comp) // 2] / 1e9, 3) if comp else 0.0
+    out["compressible_gb_by_day"] = {d: round(v / 1e9, 3) for d, v in sorted(plain_by_day.items())}
     out["stale_tmp"] = tmp_files[:10]
     tok = os.path.join(os.path.expanduser("~"), ".claude", "imm-research-token.txt")
     try:
@@ -3311,6 +3555,139 @@ def machine_state(day: date) -> dict:
     if mem:
         out["memory"] = mem
     return out
+
+
+# The disk runway (11/30). Until then the machine line divided free space by
+# what run-logs/incentive-mm WRITES a day (the median size of the files dated
+# in the last 7 days) and called it "53 days to full", P1. It left out two
+# things. What retention gives back each night: about 85% of the day that
+# passes its 35-day cutoff, 1.1-1.4 GB a night as late-October days aged out.
+# And the rest of the disk: from 11/24 to 11/29 C: outside the folder grew
+# ~4 GB, with single days moving -6 to +4 GB. Disk free measured each morning
+# (evidence.json): 110.9 108.7 111.5 123.8 128.3 129.2 GB.
+RUNWAY_HISTORY_DAYS = 8
+RUNWAY_HORIZON_DAYS = 365
+
+
+def disk_history(machine: dict, now: Optional[float] = None,
+                 days: int = RUNWAY_HISTORY_DAYS) -> List[Tuple[float, float, float, float]]:
+    """(ts, disk free, disk total, run-logs/incentive-mm) in GB at each
+    collect of the last `days` days -- every evidence.json's "generated" and
+    system.machine, wherever its day folder -- plus this collect's `machine`,
+    oldest first."""
+    now = time.time() if now is None else now
+    keys = ("disk_free_gb", "disk_total_gb", "status_dir_gb")
+    pts: Dict[int, Tuple[float, float, float, float]] = {}
+    try:
+        names = sorted(n for n in os.listdir(REVIEW_DIR) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", n))
+    except OSError:
+        names = []
+    for n in names[-(days + 3):]:
+        ev = _load_json(os.path.join(REVIEW_DIR, n, "evidence.json"), None)
+        if not isinstance(ev, dict):
+            continue
+        m = (ev.get("system") or {}).get("machine") or {}
+        ts = _f(ev.get("generated"))
+        if ts and 0 <= now - ts <= days * 86400 and all(m.get(k) is not None for k in keys):
+            pts[int(ts)] = (ts, _f(m["disk_free_gb"]), _f(m["disk_total_gb"]), _f(m["status_dir_gb"]))
+    if all(machine.get(k) is not None for k in keys):
+        pts[int(now)] = (now, _f(machine["disk_free_gb"]), _f(machine["disk_total_gb"]),
+                         _f(machine["status_dir_gb"]))
+    return [pts[k] for k in sorted(pts)]
+
+
+def _slope_per_day(pts: List[Tuple[float, float]]) -> Optional[float]:
+    """Least-squares slope per day of (epoch seconds, value) points; None
+    with fewer than 3 points or under 2 days between the first and last."""
+    if len(pts) < 3:
+        return None
+    xs = [p[0] / 86400.0 for p in pts]
+    ys = [p[1] for p in pts]
+    if max(xs) - min(xs) < 2.0:
+        return None
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx <= 0:
+        return None
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+
+
+def disk_runway(machine: dict, retention: dict, history: List[Tuple[float, float, float, float]],
+                today_utc: Optional[date] = None) -> dict:
+    """Days until the disk is full, MODELLED forward one night at a time. Night
+    k's retention run takes the files dated up to today + k - cutoff - 1 (its
+    rule: older than `cutoff_days` by name). So each day:
+      the folder nets   the gross writes (machine growth_gb_day, today's rate)
+                        - (1 - the gz ratio) x the plain bytes of the day its
+                        run takes: on disk now for the next `cutoff` nights,
+                        then the recent compressible median; night 1 also
+                        takes any backlog already past the cutoff
+      the rest of C:    the least-squares slope of total - free - folder over
+                        the history, counted only when it grows
+    Returns the fields the machine line shows; days_to_full None means more
+    than a year. Writes are held at today's rate: a wave that doubles them
+    shortens this, and the next morning's collect says so."""
+    free, gross = machine.get("disk_free_gb"), machine.get("growth_gb_day")
+    if free is None or gross is None:
+        return {}
+    today_utc = today_utc or datetime.now(timezone.utc).date()
+    retention = retention or {}
+    cutoff = int(_f(retention.get("cutoff_days")) or 35)
+    ratio = _f(retention.get("lifetime_gz_ratio"), 0.15)
+    if not 0.0 < ratio < 1.0:
+        ratio = 0.15
+    plain = {}
+    for d, v in (machine.get("compressible_gb_by_day") or {}).items():
+        try:
+            plain[date.fromisoformat(d)] = _f(v)
+        except ValueError:
+            continue
+    comp = _f(machine.get("compressible_gb_day"))
+    other = _slope_per_day([(ts, tot - fr - dr) for ts, fr, tot, dr in history])
+    left = _f(free)
+    nets: List[float] = []
+    days = None
+    for k in range(1, RUNWAY_HORIZON_DAYS + 1):
+        last = today_utc + timedelta(days=k - cutoff - 1)       # the newest day night k's run takes
+        if k == 1:
+            aging = sum(v for d, v in plain.items() if d <= last)
+        elif last <= today_utc:
+            aging = plain.get(last, 0.0)
+        else:
+            aging = comp
+        net = _f(gross) - (1.0 - ratio) * aging
+        nets.append(net)
+        left -= net + max(other or 0.0, 0.0)
+        if left <= 0:
+            days = k
+            break
+    span = (history[-1][0] - history[0][0]) / 86400.0 if len(history) > 1 else 0.0
+    return {"days_to_full": days, "runway_basis": "modelled", "cutoff_days": cutoff, "gz_ratio": round(ratio, 3),
+            "folder_net_gb_day_7d": round(sum(nets[:7]) / len(nets[:7]), 2),
+            "folder_net_gb_day_steady": round(_f(gross) - (1.0 - ratio) * comp, 2),
+            "other_gb_day": None if other is None else round(other, 2),
+            "other_points": len(history), "other_span_days": round(span, 1)}
+
+
+def _runway_text(m: dict) -> str:
+    """The machine line's runway clause."""
+    if m.get("runway_error"):
+        return (f"runway model FAILED ({m['runway_error']}); the folder writes {m.get('growth_gb_day')} GB/day "
+                f"gross, before retention")
+    if m.get("folder_net_gb_day_7d") is None:
+        return (f"run-logs/incentive-mm writes {m.get('growth_gb_day')} GB/day gross (no runway model: "
+                f"~{m.get('days_to_full_gross')} days at that rate, with nothing given back)")
+    days = m.get("days_to_full")
+    head = "over a year to full" if days is None else f"~{days:.0f} days to full"
+    other = m.get("other_gb_day")
+    rest = (f"the rest of C: {other:+.2f} GB/day over {m.get('other_points')} collects in "
+            f"{m.get('other_span_days')} days (least squares, noisy; counted only when it grows)"
+            if other is not None else
+            f"the rest of C: not known yet ({m.get('other_points', 0)} collects; it needs 3 over 2+ days)")
+    return (f"{head} (MODELLED: run-logs/incentive-mm writes {m.get('growth_gb_day')} GB/day; retention gives "
+            f"back {1 - _f(m.get('gz_ratio'), 0.15):.0%} of each day once it is {m.get('cutoff_days')} days old, so "
+            f"the folder nets {m['folder_net_gb_day_7d']:+.2f} GB/day over the next week and "
+            f"{m['folder_net_gb_day_steady']:+.2f} once today's volumes reach the cutoff; {rest})")
 
 
 # ---------------------------------------------------------------------------
@@ -6762,7 +7139,7 @@ def code_flags(git: dict) -> List[dict]:
     """Uncommitted code the box runs: one flag, the files listed. P1 when the
     running bot's own files have differed from git for UNCOMMITTED_BOT_P1_H+."""
     uc = (git or {}).get("uncommitted_code") or {}
-    if not uc.get("n") and not uc.get("untracked_imported"):
+    if not uc.get("n") and not uc.get("untracked_imported") and not uc.get("untracked_task_scripts"):
         return []
     bot = uc.get("bot") or []
     oldest = uc.get("bot_oldest_h")
@@ -6770,18 +7147,35 @@ def code_flags(git: dict) -> List[dict]:
     kinds = uc.get("by_kind") or {}
     parts = [f"{kinds.get(k, 0)} {lab}" for k, lab in (("bot", "in the bot"), ("code", "other scripts"),
                                                        ("test", "tests")) if kinds.get(k)]
-    title = (f"{uc.get('n', 0)} code files are uncommitted ({', '.join(parts)}; {uc.get('lines', 0):,} lines)"
-             + (f", {len(uc['untracked_imported'])} untracked module(s) they import" if uc.get("untracked_imported")
-                else ""))
-    ev = [f"{r['path']} +{r['add']}/-{r['del']}, last saved {r['age_h']}h ago" for r in bot]
-    ev += [f"untracked {x['path']}, imported by {x['imported_by']} changed file(s)" for x in
-           uc.get("untracked_imported") or []][:2]
+    heads = []
+    if uc.get("n"):
+        heads.append(f"{uc.get('n', 0)} code files are uncommitted ({', '.join(parts)}; {uc.get('lines', 0):,} lines)")
+    if uc.get("untracked_imported"):
+        heads.append(f"{len(uc['untracked_imported'])} untracked module(s) they import")
+    if uc.get("untracked_task_scripts"):
+        heads.append(f"{len(uc['untracked_task_scripts'])} untracked script(s) scheduled tasks run")
+    title = ", ".join(heads)
+
+    def _age(r):
+        o, n = r.get("oldest_h", r.get("age_h")), r.get("age_h")
+        if o is not None and n is not None and o - n >= 1:
+            return f"uncommitted for {o:.0f}h (newest change {n:.0f}h ago)"
+        return f"last changed {n}h ago"
+    ev = [f"{r['path']} +{r['add']}/-{r['del']}, {_age(r)}" for r in bot]
+    ev += [f"untracked {x['path']}, imported by {x['imported_by']} changed file(s)"
+           + (f"; its test {', '.join(x['tests'])} is untracked too" if x.get("tests") else "")
+           for x in uc.get("untracked_imported") or []][:2]
+    ev += [f"untracked {s['path']}, run by task {s['tasks'][0]}" + (f" (via {s['via']})" if s.get("via") else "")
+           for s in uc.get("untracked_task_scripts") or []][:3]
     return [_flag("ops:uncommitted-live-code", "ops", sev, title,
                   "incentive_mm.py redeploys on every save, so a dirty copy IS the running bot: code no commit "
                   "holds, which the change registry cannot measure and no revert can undo, and which the sync or "
                   "another session's checkout can lose. Name each file's owner (the session or memory note), "
-                  "and plan the commit: an edit under 24h old goes back to the session at work, an older one is "
-                  "committed after its tests pass. Never sweep it into an unrelated commit.", ev)]
+                  "and plan the commit: a file whose NEWEST change is under 24h old goes back to the session at "
+                  "work, an older one is committed after its tests pass. Judge age by the hunks (section 6), "
+                  "never the file date: a commit landed past the dirty tree rewrites the file. Include the "
+                  "untracked modules, their tests and the scripts tasks run. Never sweep it into an unrelated "
+                  "commit.", ev)]
 
 
 def sec_flags(day: date, ev: dict) -> dict:
@@ -7320,13 +7714,23 @@ def _ev_system(ev: dict, a) -> None:
         if g.get("unpushed"):
             a("Unpushed commits: " + "; ".join(g["unpushed"][:10]))
         if g.get("dirty_tracked"):
-            a("Uncommitted (age = since the file last changed): " + ", ".join(g["dirty_tracked"][:25]))
+            a("Uncommitted (ages from the hunks, first seen by a collect: a landing rewrites the file, so its "
+              "mtime is not the edit's): " + ", ".join(g["dirty_tracked"][:25]))
+        if g.get("hunks_error"):
+            a(f"Hunk ages FAILED ({g['hunks_error']}): the ages above are mtimes -- a finding of kind review.")
         if g.get("dirty_stale_24h"):
-            a(f"Untouched for 24h+ (forgotten commits, not a session at work): {', '.join(g['dirty_stale_24h'])}")
+            a(f"No new change for 24h+ (forgotten commits, not a session at work): {', '.join(g['dirty_stale_24h'])}")
+        uc = g.get("uncommitted_code") or {}
+        for s in uc.get("untracked_task_scripts") or []:
+            a(f"Untracked script a scheduled task runs: {s['path']} (task {', '.join(s['tasks'][:3])}"
+              + (f", via {s['via']}" if s.get("via") else "") + ")")
+        for x in uc.get("untracked_imported") or []:
+            if x.get("tests"):
+                a(f"Untracked test of an untracked module: {', '.join(x['tests'])} (for {x['path']})")
     m = sy.get("machine") or {}
     if m:
-        a(f"Machine: disk free {m.get('disk_free_gb')} of {m.get('disk_total_gb')} GB; run-logs/incentive-mm "
-          f"{m.get('status_dir_gb')} GB growing {m.get('growth_gb_day')} GB/day -> ~{m.get('days_to_full')} days to full; "
+        a(f"Machine: disk free {m.get('disk_free_gb')} of {m.get('disk_total_gb')} GB, {_runway_text(m)}; "
+          f"run-logs/incentive-mm {m.get('status_dir_gb')} GB; "
           f"stale .tmp {m.get('stale_tmp')}; research token {m.get('token_age_days')} days old (1-year life); "
           f"dashboard {m.get('dashboard_age_min')} min old; status {m.get('status_age_min')} min old; memory {m.get('memory')}")
     rt = sy.get("retention") or {}
@@ -8150,6 +8554,265 @@ def put(day: date, name: str, content: str) -> str:
     return path
 
 
+# ---------------------------------------------------------------------------
+# Plan checks (11/30). Two of the three plans the 11/29 email put to Jack were
+# wrong against the code -- 4 of the 8 he approved on 11/28 had been too:
+#   - "add RAIN_MONTHLY_SIZE_MULT=2 to env_overrides.txt": the launcher takes
+#     only IMM_<NAME>_SIZE_MULT=<number> lines, so it would have been skipped
+#     without a word; and the family's floor boost (IMM_RAIN_MONTHLY_FLOOR_
+#     BOOST_MAX, x30) lifts every strike under the $1 floor back up, so x2
+#     alone would not have held;
+#   - "compress book_depth, orders and the selection sinks at 3 days; every
+#     reader goes through imm_logfiles": book_depth is gzipped when written,
+#     and eight scripts open orders_ / selection_ files by their plain names.
+# `put findings.json` prints what these find; the email shows any left on a
+# decision card. A plan answers a check it has weighed in plan.checks_ok:
+# {check id: why it does not apply}.
+# ---------------------------------------------------------------------------
+PLAN_FIELDS = ("change", "files", "tests", "kill_switch", "revert", "rollout")
+_ASSIGN_RX = re.compile(r"(?<![A-Za-z0-9_$:])([A-Z][A-Z0-9_]{2,})=([^\s,;)`'\"&|]*)")
+_ENV_OVERRIDE_NAME = re.compile(r"^IMM_[A-Z0-9_]+_SIZE_MULT$")     # run_incentive_mm.ps1's filter on the file
+_PLAIN_NUM = re.compile(r"^[0-9]+(\.[0-9]+)?$")
+_ENV_NAME_RX = re.compile(r"[\"'](IMM_[A-Z0-9_]+)[\"']")
+_ENV_DEFAULT_RX = re.compile(r"_env_(?:float|int)\(\s*[\"'](IMM_[A-Z0-9_]+)[\"']\s*,\s*(-?[0-9.]+)")
+_SINK_WORDS = re.compile(r"compress|gzip|\.gz\b|retention|cutoff", re.I)
+_SINK_FILE_RX = re.compile(r"^([a-z][a-z_]*?)_\d{4}-\d{2}-\d{2}")
+_READER_SKIP = ("incentive_mm.py", "imm_log_retention.py", "imm_logfiles.py")
+_GZ_AWARE = re.compile(r"imm_logfiles\.|(?<![\w.])(?:open_text|resolve|day_files)\(")
+
+
+def _bot_knobs() -> Tuple[set, Dict[str, float]]:
+    """The IMM_* names the bot, its modules and its launcher read, and their
+    numeric defaults (`_env_float` / `_env_int`)."""
+    paths = [BOT_FILE if os.path.isabs(BOT_FILE) else os.path.join(LIVE_REPO, BOT_FILE),
+             os.path.join(LIVE_REPO, "run_incentive_mm.ps1")]
+    try:
+        paths += [os.path.join(LIVE_REPO, m) for m in sorted(bot_modules())]
+    except Exception:                       # noqa: BLE001 -- the bot file still counts
+        pass
+    names: set = set()
+    defaults: Dict[str, float] = {}
+    for p in dict.fromkeys(paths):
+        try:
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                txt = fh.read()
+        except OSError:
+            continue
+        names |= set(_ENV_NAME_RX.findall(txt))
+        for k, v in _ENV_DEFAULT_RX.findall(txt):
+            try:
+                defaults.setdefault(k, float(v))
+            except ValueError:
+                pass
+    return names, defaults
+
+
+def env_checks(text: str, knobs: Optional[set] = None, defaults: Optional[Dict[str, float]] = None
+               ) -> List[dict]:
+    """Env lines in a plan, against the code: [{"id", "msg"}].
+    env-prefix:X    `X=v` where the bot reads IMM_X (X= sets nothing);
+    env-overrides:X a line env_overrides.txt would skip (only IMM_*_SIZE_MULT=<number>);
+    boost:B         a size cut on a family whose floor boost B can lift it back."""
+    if knobs is None or defaults is None:
+        knobs, defaults = _bot_knobs()
+    out: List[dict] = []
+    seen: set = set()
+
+    def add(cid, msg):
+        if cid not in seen:
+            seen.add(cid)
+            out.append({"id": cid, "msg": msg})
+    for name, val in _ASSIGN_RX.findall(text):
+        full = name
+        if not name.startswith("IMM_") and "IMM_" + name in knobs:
+            add(f"env-prefix:{name}", f"`{name}={val}` sets nothing: the bot reads IMM_{name}, and "
+                f"env_overrides.txt takes only IMM_<NAME>_SIZE_MULT=<number> lines")
+            full = "IMM_" + name
+        m = re.match(r"^IMM_(.+)_SIZE_MULT$", full)
+        if m and _PLAIN_NUM.match(val or ""):
+            v, cur = float(val), defaults.get(full)
+            if cur is not None and v >= cur:
+                continue                    # a size-up: a boost cannot undo it
+            for b in sorted(k for k in knobs if k.startswith(f"IMM_{m.group(1)}_") and "BOOST" in k
+                            and k.endswith("_MAX")):
+                bd = defaults.get(b)
+                if b[4:] in text or (bd is not None and bd <= v):
+                    continue                # the plan names it, or it cannot reach past x{v}
+                add(f"boost:{b}", f"{b}" + (f" (default x{bd:g})" if bd is not None else "")
+                    + f" lifts markets under the $1 floor back up past x{v:g}, so the size alone does not "
+                    f"hold: set {b} at or under x{v:g} too, or say why not")
+    # one clause at a time: "add A=2 to env_overrides.txt, and set B=2 in the launcher" names B for the launcher
+    for clause in re.split(r"(?<=[.;,])\s+|\s+(?:and|or|then|plus)\s+|\n", text):
+        if "env_overrides" not in clause:
+            continue
+        for name, val in _ASSIGN_RX.findall(clause):
+            if f"env-prefix:{name}" in seen:
+                continue
+            full = name if name.startswith("IMM_") or "IMM_" + name not in knobs else "IMM_" + name
+            if not (_ENV_OVERRIDE_NAME.match(full) and _PLAIN_NUM.match(val or "")):
+                add(f"env-overrides:{full}", f"env_overrides.txt skips `{name}={val}`: the launcher takes only "
+                    f"IMM_<NAME>_SIZE_MULT=<number> lines from it; set {full} in run_incentive_mm.ps1's ProbeEnv")
+    return out
+
+
+def _sink_files() -> Dict[str, List[str]]:
+    """sink prefix -> its day files: STATUS_DIR's top level, and a folder of
+    the sink's own name (book_depth/book_depth_<day>_<run>.jsonl.gz)."""
+    out: Dict[str, List[str]] = defaultdict(list)
+    try:
+        names = os.listdir(STATUS_DIR)
+    except OSError:
+        return out
+    for n in names:
+        p = os.path.join(STATUS_DIR, n)
+        m = _SINK_FILE_RX.match(n)
+        if m:
+            out[m.group(1)].append(n)
+        elif os.path.isdir(p) and re.fullmatch(r"[a-z][a-z_]*", n):
+            try:
+                kids = os.listdir(p)
+            except OSError:
+                continue
+            for c in kids:
+                mc = _SINK_FILE_RX.match(c)
+                if mc and mc.group(1) == n:
+                    out[n].append(c)
+    return out
+
+
+_TOP_DEF_RX = re.compile(r"^def (\w+)\(.*?(?=^def |^class |\Z)", re.S | re.M)
+
+
+def plain_readers(sink: str) -> List[str]:
+    """The repo's scripts (not tests, the bot or retention itself) that open
+    `<sink>_<day>.jsonl|csv` by its plain name and not through imm_logfiles:
+    an f-string, a glob or a (prefix, ext) pair with no gz-aware call within 3
+    lines. A gz-aware call is imm_logfiles', or one of the file's own
+    top-level functions that calls imm_logfiles (imm_review's _iter_jsonl).
+    Whether a reader looks back past a new cutoff is for the plan to say: one
+    that reads only today's file loses nothing."""
+    pats = [re.compile(re.escape(sink) + r"_\{[^}\n]*\}\.(?:jsonl|csv)\b"),
+            re.compile(r"[\"']" + re.escape(sink) + r"_\*\.(?:jsonl|csv)[\"']"),
+            re.compile(r"[\"']" + re.escape(sink) + r"[\"']\s*,\s*[\"']\.(?:jsonl|csv)[\"']")]
+    out = []
+    try:
+        names = sorted(os.listdir(LIVE_REPO))
+    except OSError:
+        return out
+    for n in names:
+        if not n.endswith(".py") or n.startswith("test_") or n in _READER_SKIP:
+            continue
+        try:
+            with open(os.path.join(LIVE_REPO, n), encoding="utf-8", errors="replace") as fh:
+                txt = fh.read()
+        except OSError:
+            continue
+        if not any(p.search(txt) for p in pats):
+            continue
+        aware_rx = None
+        if "imm_logfiles" in txt:
+            wrappers = sorted({m.group(1) for m in _TOP_DEF_RX.finditer(txt) if "imm_logfiles" in m.group(0)})
+            aware_rx = re.compile(r"imm_logfiles\.|(?<![\w.])(?:" + "|".join(
+                ["open_text", "resolve", "day_files"] + [re.escape(w) for w in wrappers]) + r")\(")
+        lines = txt.splitlines()
+        for i, l in enumerate(lines):
+            if any(p.search(l) for p in pats):
+                win = "\n".join(lines[max(0, i - 3):i + 4])
+                if not (aware_rx and aware_rx.search(win)):
+                    out.append(n)
+                    break
+    return out
+
+
+def sink_checks(text: str, cache: Optional[dict] = None) -> List[dict]:
+    """A plan that compresses, gzips or moves a retention cutoff, against the
+    sinks it names: [{"id", "msg"}].
+    sink-gz:S   S is gzipped when written: compressing it frees nothing;
+    readers:S   scripts open S's day files by their plain names."""
+    if not _SINK_WORDS.search(text):
+        return []
+    cache = {} if cache is None else cache
+    if "sinks" not in cache:
+        cache["sinks"] = _sink_files()
+    out = []
+    for s in sorted(cache["sinks"]):
+        if not re.search(r"(?<![A-Za-z0-9_])" + re.escape(s) + r"(?![A-Za-z0-9])", text):
+            continue
+        files = cache["sinks"][s]
+        if files and all(n.endswith(".gz") for n in files):
+            out.append({"id": f"sink-gz:{s}", "msg": f"{s} is gzipped when it is written ({len(files)} of "
+                        f"{len(files)} files are .gz): compressing it frees nothing"})
+            continue
+        key = "readers:" + s
+        if key not in cache:
+            cache[key] = plain_readers(s)
+        rd = cache[key]
+        if rd:
+            out.append({"id": f"readers:{s}", "msg": f"{len(rd)} script(s) open {s} day files by their plain "
+                        f"names, not through imm_logfiles ({', '.join(rd[:5])}{', ...' if len(rd) > 5 else ''}): "
+                        "any that looks back past the new cutoff loses those days; say which do, or route them "
+                        "through imm_logfiles first"})
+    return out
+
+
+def _plan_text(f: dict) -> str:
+    p = f.get("plan") if isinstance(f.get("plan"), dict) else {}
+    parts = []
+    for k in PLAN_FIELDS:
+        v = p.get(k)
+        if isinstance(v, (list, tuple)):
+            parts.append(" ".join(str(x) for x in v))
+        elif v:
+            parts.append(str(v))
+    e = f.get("email") if isinstance(f.get("email"), dict) else {}
+    parts += [str(v) for v in (e.get("fix"), f.get("ask")) if v]
+    return "\n".join(parts)
+
+
+def plan_checks(obj: dict) -> List[dict]:
+    """Every plan in a findings.json object (findings, ideas, compound)
+    against the code: [{"fingerprint", "section", "id", "msg"}], less the ids
+    a plan answers in plan.checks_ok."""
+    knobs, defaults = _bot_knobs()
+    cache: dict = {}
+    out = []
+    for sec in ("findings", "ideas", "compound"):
+        for f in (obj or {}).get(sec) or []:
+            if not isinstance(f, dict) or not isinstance(f.get("plan"), dict):
+                continue
+            ok = f["plan"].get("checks_ok") or f.get("checks_ok") or {}
+            ok_ids = set(ok) if isinstance(ok, (dict, list, tuple)) else set()
+            text = _plan_text(f)
+            for c in env_checks(text, knobs, defaults) + sink_checks(text, cache):
+                if c["id"] not in ok_ids:
+                    out.append({"fingerprint": _slug(f.get("fingerprint") or ""), "section": sec, **c})
+    return out
+
+
+def plan_check_lines(day: date, name: str) -> List[str]:
+    """What `put` prints after writing `name`, and `plancheck` for the day:
+    one line a check. findings.json's are also kept in DIR/plan_checks.json,
+    which the sender reads back."""
+    d = os.path.join(REVIEW_DIR, day.isoformat())
+    lines = []
+    if name == "findings.json":
+        obj = _load_json(os.path.join(d, "findings.json"), {}) or {}
+        checks = plan_checks(obj)
+        _write_json(os.path.join(d, "plan_checks.json"), {"checks": checks})
+        lines = [f"PLAN CHECK {c['fingerprint']} [{c['id']}]: {c['msg']}" for c in checks]
+    elif name == "review.md":
+        try:
+            with open(os.path.join(d, "review.md"), encoding="utf-8") as fh:
+                txt = fh.read()
+        except OSError:
+            txt = ""
+        lines = [f"PLAN CHECK review.md [{c['id']}]: {c['msg']}" for c in env_checks(txt)]
+    if lines:
+        lines.append(f"{len(lines)} plan check(s) to answer: fix the plan and put it again, or give the check id "
+                     "and why it does not apply in that plan's checks_ok")
+    return lines
+
+
 def _print_item(it: dict) -> None:
     print(json.dumps(it, indent=1, sort_keys=True, default=str))
 
@@ -8263,9 +8926,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         ch.add_argument("--" + f)
     ch.add_argument("--book", action="store_true")
     ch.add_argument("--metric", choices=CHANGE_METRICS)
-    pp = sub.add_parser("put", help="write findings.json or review.md from stdin into the day's folder")
+    pp = sub.add_parser("put", help="write findings.json or review.md from stdin into the day's folder; "
+                                    "prints the plan checks on what it wrote")
     pp.add_argument("name", choices=PUT_NAMES)
     pp.add_argument("--day")
+    pc = sub.add_parser("plancheck", help="check the day's plans against the code (env lines, floor boosts, "
+                                          "sinks and their readers); apply mode runs it before acting")
+    pc.add_argument("--day")
     hp = sub.add_parser("hourly", help="fill moat/hourly/ (rewards and resting per series and ET hour) for "
                                        "the day and the days before it (one cycle-log pass, ~45 s, a day)")
     hp.add_argument("--day")
@@ -8292,7 +8959,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if a.cmd == "put":
         data = sys.stdin.buffer.read().decode("utf-8", "replace")
-        print("wrote " + put(_day_arg(a.day), a.name, data))
+        day = _day_arg(a.day)
+        print("wrote " + put(day, a.name, data))
+        try:
+            for line in plan_check_lines(day, a.name):
+                print(line)
+        except Exception as e:      # noqa: BLE001 -- the write stands; say the checks did not run
+            print(f"PLAN CHECKS FAILED ({type(e).__name__}: {e}): check the plans by hand")
+        return 0
+    if a.cmd == "plancheck":
+        day = _day_arg(a.day)
+        lines = plan_check_lines(day, "findings.json") + plan_check_lines(day, "review.md")
+        print("\n".join(lines) if lines else "no plan checks fired")
         return 0
     if a.cmd == "hourly":
         print(json.dumps(ensure_hourly(_day_arg(a.day), days=a.days, budget=a.days)))
