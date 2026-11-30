@@ -1991,5 +1991,26 @@ class TestRiskGateMonthly(unittest.TestCase):
         self.assertEqual(mm.MonthlyTouchMarketMaker.risk_fleet, "monthly")
 
 
+class TestStatusReplaceRetry(unittest.TestCase):
+    """Since the risk gate every crypto bot reads every status file, so a
+    writer's os.replace can land on a reader (WinError 5): retried briefly."""
+
+    def test_a_refused_replace_is_retried_then_raises(self):
+        calls = []
+
+        def flaky(tmp, path):
+            calls.append(path)
+            if len(calls) < 3:
+                raise PermissionError(13, "Access is denied")
+
+        with mock.patch.object(mm.os, "replace", flaky), mock.patch.object(mm.time, "sleep") as sl:
+            mm.replace_retry("a.tmp", "a.json")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sl.call_count, 2)
+        with mock.patch.object(mm.os, "replace", side_effect=PermissionError(13, "denied")),                 mock.patch.object(mm.time, "sleep"):
+            with self.assertRaises(PermissionError):
+                mm.replace_retry("a.tmp", "a.json", tries=3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

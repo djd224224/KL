@@ -411,6 +411,27 @@ def cache_get(kind: str, pair: str, max_age_secs: float):
     return None
 
 
+STATUS_REPLACE_TRIES = 6
+STATUS_REPLACE_WAIT_SECS = 0.05
+
+
+def replace_retry(tmp: str, path: str, tries: int = STATUS_REPLACE_TRIES,
+                  wait: float = STATUS_REPLACE_WAIT_SECS) -> None:
+    """os.replace, retried while Windows refuses it (PermissionError, "Access
+    is denied") because another process has `path` open for reading. Since
+    the risk gate (2026-11-30) every crypto bot reads every bot's status file
+    each cycle, so a writer can land on a reader: 2 failed writes in the first
+    8 minutes, none in the 3 days before. Raises after the last try."""
+    for i in range(tries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i + 1 == tries:
+                raise
+            time.sleep(wait)
+
+
 def cache_put(kind: str, pair: str, data) -> None:
     try:
         os.makedirs(STATUS_DIR, exist_ok=True)
@@ -1861,7 +1882,7 @@ class TouchMarketMaker:
             os.makedirs(self.status_dir, exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(status, f)
-            os.replace(tmp, path)
+            replace_retry(tmp, path)
         except Exception as e:
             log(f"{self.tag} ! status write failed: {e}")
 
