@@ -34,7 +34,7 @@ THE FAIR = the expected payout of
     N = counted so far + the forecast weekdays + the rest of the window
   - COUNTED: the season's weekdays through the last one whose window has
     closed and been read (counted_through).
-  - FORECAST: the next weekdays the National Blend reaches (NBE 12-hour PoPs
+  - FORECAST: the next weekdays the National Blend reaches, to ~11 days (NBE 12-hour PoPs
     over the 9-5 window, recalibrated by lead: FORECAST_RECAL, fit on archived
     runs against this measure -- precip_days_backtest.py), each its own
     Bernoulli.
@@ -126,7 +126,7 @@ OBS_REREAD_DAYS = 4              # the incremental read starts this far before t
 EVENTS_TTL_SECS = 3600
 NBE_TTL_SECS = 3600
 NBE_MAX_AGE_HOURS = 30.0
-FORECAST_MAX_LEAD_H = 132.0      # the NBE days the forecast layer takes (to 5.5 days)
+FORECAST_MAX_LEAD_H = 270.0      # the NBE days the forecast layer takes (to ~11 days; FORECAST_RECAL's last row)
 STAND_ASIDE_FROM = (8, 45)       # local: the bot's stand-aside on a weekday starts
 
 # ICAO -> (IEM ASOS id, IANA zone). The 33 cities' stations, each zone checked
@@ -422,9 +422,18 @@ def rest_counts(spec: dict, hist: Dict[int, Dict[str, Optional[int]]], r0: date,
 #        < 96h  0.066 / 0.040  vs 0.100 / 0.068
 #        < 132h 0.073 / 0.061  vs 0.095 / 0.076
 # every bucket beating the climatology in both folds (the rule for a row).
+# Extended 2026-11-30 (Jack: "Yes extend it to 11"): the same runs read 11
+# days ahead (precip_days_backtest CALIB_DAYS_AHEAD), 14,796 station-weekdays;
+# the five rows above refit unchanged, and the NBE's days 6-11 beat it too:
+#        < 168h 0.085 / 0.072  vs 0.111 / 0.080
+#        < 216h 0.089 / 0.065  vs 0.101 / 0.075
+#        < 270h 0.097 / 0.065  vs 0.103 / 0.071
+# On the 11/30 00Z run (4 forecast weekdays -> 7-8) the fairs moved 0.6c on
+# average, at most 1.5c (IND -1.5c, ATL -1.4c, MSP -1.3c), THE PRIOR at half.
 FORECAST_RECAL: List[Tuple[float, float, float]] = [
     (24.0, -0.2811, 1.2752), (48.0, -0.7383, 1.2323), (72.0, -0.2195, 1.2407),
-    (96.0, -0.6498, 1.1107), (132.0, -0.3422, 1.0782)]
+    (96.0, -0.6498, 1.1107), (132.0, -0.3422, 1.0782),
+    (168.0, -0.0463, 1.1112), (216.0, -0.1486, 1.084), (270.0, -0.1658, 1.0652)]
 
 
 def _logit(p: float) -> float:

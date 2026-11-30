@@ -11372,3 +11372,15 @@ Jack: "Build it, be rigorous so we don't underperform like monthly rain markets"
   - `run-logs/incentive-mm/precip_days_fair.json`: rows `p`, `p_model`, `prior_w`, `enso_factor`, `counted`, `next`, `forecast`;
   - cache in `run-logs/precip-days/{hist,nbe}`.
 - **Switches:** `IMM_PRECIP_DAYS_ENABLE=0`, `IMM_PRECIP_DAYS_ENSO_ON=` (tilt off), `IMM_PRECIP_DAYS_PRIOR_W0=1` (prior off), `IMM_PRECIP_DAYS_RUNG_TOL_CENTS`, `IMM_PRECIP_DAYS_TOL_CENTS`, `IMM_PRECIP_DAYS_SIZE_MULT`.
+
+### 2026-11-30 — forecast to 11 days, x3, 500 a city / 5,000 the event, $2,000 group
+
+Jack: "Yes extend it to 11. Increase base to 3x instead of 2x. 500 contracts per city and 5000 net across all 33 cities, since they are one event. 2000 correlated-group cap".
+
+- **Forecast:** FORECAST_RECAL gains three NBE rows past 132h (< 168h, < 216h, < 270h). `precip_days_backtest.py --calibrate` now reads 11 days ahead (CALIB_DAYS_AHEAD); each new bucket beats the monthly climatology out of sample in both folds, and the five 11/29 rows refit unchanged.
+  - On the 11/30 00Z run the writer prices 7-8 forecast weekdays (was 4); the fairs moved 0.6c on average, at most 1.5c (IND).
+- **Size:** `PRECIP_DAYS_SIZE_MULT` 3 (was 2): 60 a side by day, 90 evenings, 180 in the 3-7 ET hours, 120 Saturdays.
+  - `PRECIP_DAYS_MAX_POSITION` 500 a city (`series_max_position`, flat: no x3, no Saturday step; was 300).
+  - `PRECIP_DAYS_EVENT_CAP` 5,000 net across the 33 cities (`event_cap_contracts`; was 2,000). The quote loop splits the event's room across its markets, about 150 a city when all 33 rest, which trims the 180 overnight.
+  - `CORR_KINDS["precip"]` $2,000 at 20c (was $1,000). The event holds the whole group, so the event's 5,000 net (= $1,000 at 20c) binds first.
+- **Switches:** `IMM_PRECIP_DAYS_SIZE_MULT`, `IMM_PRECIP_DAYS_MAX_POSITION`, `IMM_PRECIP_DAYS_EVENT_CAP`, `IMM_CORR_PRECIP_CAP`.

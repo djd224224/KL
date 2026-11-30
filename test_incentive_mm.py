@@ -25514,7 +25514,7 @@ class TestCorrGroups(unittest.TestCase):
     def test_the_shipped_defaults(self):
         self.assertEqual(imm.CORR_GROUPS_MODE, "on")
         self.assertEqual(imm.CORR_KINDS, {"rain": (20.0, 1000.0), "snow": (20.0, 1000.0),
-                                          "precip": (20.0, 1000.0),
+                                          "precip": (20.0, 2000.0),
                                           "party": (20.0, 5000.0), "person": (100.0, 5000.0)})
 
 
@@ -52245,6 +52245,43 @@ class TestPrecipDaysGate(unittest.TestCase):
         self.assertEqual(imm.corr_dir_label("precip:2026-12", 1), "more rainy weekdays")
 
 
+class TestPrecipDaysSize(unittest.TestCase):
+    """Jack 2026-11-30: "Increase base to 3x instead of 2x. 500 contracts per
+    city and 5000 net across all 33 cities, since they are one event. 2000
+    correlated-group cap"."""
+
+    S = "KXPRECIPDAYSWEEKDAYS"
+    EV = "KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27"
+
+    def test_the_family_rests_x3(self):
+        self.assertEqual(imm.PRECIP_DAYS_SIZE_MULT, 3.0)
+        self.assertEqual(imm.SERIES_OVERRIDES[self.S].size_mult, 3.0)
+        self.assertEqual(imm.applied_mention_mult(self.S), 3.0)
+        noon = datetime(2026, 12, 1, 17, tzinfo=timezone.utc)          # a Tuesday, noon ET
+        hm = imm.hour_size_mult(self.S, noon)
+        self.assertEqual(imm.hour_scaled_levels(self.S, noon),
+                         [(t, max(1, int(s * 3.0 * hm + 0.5))) for t, s in imm.series_levels(self.S)])
+
+    def test_a_city_and_the_event_have_flat_caps(self):
+        sat = datetime(2026, 12, 5, 17, tzinfo=timezone.utc)           # a Saturday
+        for now in (None, sat):
+            self.assertEqual(imm.series_max_position(self.S, now), 500.0)
+            self.assertEqual(imm.market_max_position(self.EV + "-NYC", now), 500.0)
+        self.assertEqual(imm.market_max_position(self.EV + "-NYC", peak=True), 500.0)
+        self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
+        with mock.patch.object(imm, "PRECIP_DAYS_MAX_POSITION", 450.0), \
+                mock.patch.object(imm, "PRECIP_DAYS_EVENT_CAP", 4000.0):
+            self.assertEqual(imm.market_max_position(self.EV + "-NYC"), 450.0)
+            self.assertEqual(imm.event_cap_contracts(self.EV), 4000.0)
+        # the family off: the old geometry, the default cap x the family's x3
+        with mock.patch.object(imm, "PRECIP_DAYS_ENABLE", False):
+            self.assertEqual(imm.series_max_position(self.S), imm.default_max_position() * 3.0)
+
+    def test_the_cities_group_cap(self):
+        self.assertEqual(imm.CORR_KINDS["precip"], (20.0, 2000.0))
+        self.assertEqual(imm.corr_groups(self.EV + "-NYC"), (("precip:2026-12", 1),))
+
+
 class TestPrecipDaysLoop(TestPrecipDaysGate):
     """The gate through the quote loop: a 1c x 99c placeholder book on a 44c
     fair rests bids at most 42c and asks at least 46c (the 2c margin), with
@@ -52312,8 +52349,10 @@ class TestPrecipDaysLoop(TestPrecipDaysGate):
     def test_an_uncounted_weekday_stands_aside(self):
         bot, rest, lines = self._cycle()
         self.assertTrue(rest)
-        # the season is under way and yesterday's window is not counted yet
-        today = datetime.now(timezone.utc).date()
+        # the season is under way and yesterday's window is not counted yet --
+        # the MARKET's yesterday: the UTC date ran a day ahead of Los Angeles
+        # 00-08Z, when this failed on HEAD (2026-11-30 03Z, a Sunday there)
+        today = datetime.now(imm.pytz.timezone("America/Los_Angeles")).date()
         lines = []
         with mock.patch.object(imm, "log", lines.append):
             self._write(window=((today - timedelta(days=30)).isoformat(),

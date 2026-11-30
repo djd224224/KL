@@ -35,7 +35,13 @@ the 33 cities; `--targets 2017-2025 --variants 5,99`):
 FORECAST CALIBRATION (--calibrate, 2026-11-29: 1,980 archived runs, 7,126
 station-weekdays): every lead bucket to 132h beat the monthly climatology out
 of sample in both folds (Brier 0.036-0.073 vs 0.068-0.128); the fit is
-precip_days_fair.FORECAST_RECAL.
+precip_days_fair.FORECAST_RECAL. 2026-11-30 (Jack: "Yes extend it to 11"),
+the same runs read 11 days ahead (CALIB_DAYS_AHEAD; 14,796 station-weekdays):
+the three longer buckets beat it too, by less --
+    < 168h  0.085 / 0.072  vs 0.111 / 0.080
+    < 216h  0.089 / 0.065  vs 0.101 / 0.075
+    < 270h  0.097 / 0.065  vs 0.103 / 0.071
+and the five shorter rows refit to the same coefficients.
 
 THE EL NINO TILT (--enso; strong El Nino seasons left out one at a time,
 before the season): every season since 1980 24.5c -> 23.4c tilted at half
@@ -57,7 +63,8 @@ from typing import Dict, List, Optional, Tuple
 import precip_days_fair as pdf
 
 NBE_DIR = os.path.join(os.path.dirname(pdf.HIST_DIR), "nbe")
-LEAD_BUCKETS = (24.0, 48.0, 72.0, 96.0, 132.0)
+LEAD_BUCKETS = (24.0, 48.0, 72.0, 96.0, 132.0, 168.0, 216.0, 270.0)
+CALIB_DAYS_AHEAD = 12      # weekdays 0 .. 11 days past a run: the NBE reaches ~11 days
 FOLD_SPLIT = datetime(2026, 2, 1, tzinfo=timezone.utc)
 
 
@@ -283,7 +290,7 @@ def calib_samples(specs: Dict[str, dict]) -> List[dict]:
             rt, periods = pdf.parse_nbe(js)
             if rt is None:
                 continue
-            for k in range(0, 7):
+            for k in range(0, CALIB_DAYS_AHEAD):
                 d = (rt + timedelta(days=k)).date()
                 if d.weekday() >= 5:
                     continue

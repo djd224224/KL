@@ -222,6 +222,29 @@ class TestForecast(unittest.TestCase):
         self.assertIsNone(pdf.recalibrate(0.3, 80.0, table))
         self.assertIsNone(pdf.recalibrate(0.3, 1.0, []))
 
+    def test_the_shipped_table_reaches_eleven_days(self):
+        # Jack 2026-11-30: "Yes extend it to 11" -- the NBE's days 6-11 beat the
+        # climatology in both folds (precip_days_backtest --calibrate)
+        his = [hi for hi, _a, _b in pdf.FORECAST_RECAL]
+        self.assertEqual(his, sorted(his))
+        self.assertEqual(his[-1], 270.0)
+        self.assertEqual(pdf.FORECAST_MAX_LEAD_H, his[-1])
+        self.assertEqual(pdf.FORECAST_RECAL[:5], [
+            (24.0, -0.2811, 1.2752), (48.0, -0.7383, 1.2323), (72.0, -0.2195, 1.2407),
+            (96.0, -0.6498, 1.1107), (132.0, -0.3422, 1.0782)])       # the 11/29 rows, unchanged
+        for lead in (140.0, 200.0, 255.0):
+            self.assertIsNotNone(pdf.recalibrate(0.3, lead))
+        self.assertIsNone(pdf.recalibrate(0.3, 270.0))
+        # a 01Z run whose periods reach Dec 12 prices the weekdays to Dec 11
+        s = spec()
+        rt = datetime(2026, 12, 1, 1, tzinfo=timezone.utc)
+        per = [(datetime(2026, 12, 1, 12, tzinfo=timezone.utc) + timedelta(hours=12 * k), 0.4)
+               for k in range(22)]
+        fc = pdf.forecast_days(s, date(2026, 12, 1), rt, per, rt)
+        self.assertEqual(fc[-1][0], date(2026, 12, 11))
+        self.assertEqual(len(fc), 9)                       # Dec 1-4, 7-11
+        self.assertGreater(fc[-1][2], 132.0)
+
     def test_forecast_days_stop_at_the_runs_reach(self):
         s = spec()
         rt = datetime(2026, 12, 1, 1, tzinfo=timezone.utc)

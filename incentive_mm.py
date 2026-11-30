@@ -2971,6 +2971,10 @@ def size_mult_profile(series: str, start_utc: datetime,
 
 def series_max_position(series: str, now_utc: Optional[datetime] = None,
                         peak: bool = False) -> float:
+    # a weekday-precipitation city (2026-11-30): PRECIP_DAYS_MAX_POSITION flat --
+    # not via the override's max_position, which would turn its x3 off
+    if globals().get("precip_days_series", lambda s: False)(series):
+        return globals()["PRECIP_DAYS_MAX_POSITION"]
     ov = SERIES_OVERRIDES.get(series)
     base = ov.max_position if (ov and ov.max_position is not None) \
         else default_max_position(now_utc, peak)
@@ -3690,6 +3694,11 @@ def event_cap_contracts(event_ticker: str) -> float:
     # RT_EVENT_CAP net per film event, in place of 1,000 x the family's x3
     if series == "KXRT" and globals().get("RT_EVENT_CAP", 0) > 0:
         return globals()["RT_EVENT_CAP"]
+    # the weekday-precipitation counts (Jack 2026-11-30: "5000 net across all
+    # 33 cities, since they are one event"): PRECIP_DAYS_EVENT_CAP, ahead of
+    # FAIR LEAD's room
+    if globals().get("precip_days_series", lambda s: False)(series):
+        return globals()["PRECIP_DAYS_EVENT_CAP"]
     # a family that leads off its fair (2026-10-29, FAIR LEAD): room for the
     # leads, which take first call on it, beside the other markets' rungs --
     # FAIR_LEAD_EVENT_PER_MARKET for each of the event's programmed markets
@@ -3764,7 +3773,7 @@ if CORR_GROUPS_MODE not in ("on", "dry", "off"):
 CORR_KINDS: Dict[str, Tuple[float, float]] = {
     k: (_env_float(f"IMM_CORR_{k.upper()}_SHOCK_C", s), _env_float(f"IMM_CORR_{k.upper()}_CAP", c))
     for k, (s, c) in (("rain", (20.0, 1000.0)), ("snow", (20.0, 1000.0)),
-                      ("precip", (20.0, 1000.0)),
+                      ("precip", (20.0, 2000.0)),     # $1,000 until 2026-11-30 (Jack: "2000 correlated-group cap")
                       ("party", (20.0, 5000.0)), ("person", (100.0, 5000.0)))}
 
 
@@ -16387,6 +16396,7 @@ _CONFIG_CODE_KNOBS = (
     # ...the weekday-precipitation counts (2026-11-29); model knobs in precip_days_fair.py
     "PRECIP_DAYS_ENABLE", "PRECIP_DAYS_SERIES", "PRECIP_DAYS_LEAD", "PRECIP_DAYS_TOL_CENTS",
     "PRECIP_DAYS_RUNG_TOL_CENTS", "PRECIP_DAYS_TTL_MIN", "PRECIP_DAYS_SIZE_MULT",
+    "PRECIP_DAYS_MAX_POSITION", "PRECIP_DAYS_EVENT_CAP",
     # the CPI pilot's fair gate (2026-10-11); model knobs in cpi_fair.py
     "CPI_FAIR_ENABLE", "CPI_FAIR_TOL_CENTS", "CPI_FAIR_TTL_MIN", "CPI_FAIR_CAP",
     # the weekend rain gate (2026-10-11); model knobs in rain_wknd_fair.py
@@ -19751,8 +19761,16 @@ def snow_days_event_date(event_ticker: str) -> Optional[date]:
 #   - HOURS: in season, out 00:00 ET of the window's LAST day
 #     (parse_event_date reads the window's end for this family). Band 1-99c,
 #     x PRECIP_DAYS_SIZE_MULT.
+#   - SIZE (Jack 2026-11-30: "Increase base to 3x instead of 2x. 500
+#     contracts per city and 5000 net across all 33 cities"): the family's x3
+#     on the ladder (60 a side by day, the hour multipliers on top), each
+#     city PRECIP_DAYS_MAX_POSITION (series_max_position) and the 33-city
+#     event PRECIP_DAYS_EVENT_CAP (event_cap_contracts), both flat: not
+#     scaled by the x3 or the Saturday cap.
 #   - CORRELATED EXPOSURE: the cities share one group, precip:<window start
-#     YYYY-MM> (corr_groups), at CORR_KINDS["precip"].
+#     YYYY-MM> (corr_groups), at CORR_KINDS["precip"] ($2,000 at 20c, Jack
+#     2026-11-30). One event holds the whole group, so its 5,000 net binds
+#     first (5,000 x 20c = $1,000 of stress).
 # Kill switch IMM_PRECIP_DAYS_ENABLE=0 (an env change: restart_imm.ps1 -Task).
 PRECIP_DAYS_ENABLE = os.environ.get("IMM_PRECIP_DAYS_ENABLE", "1") == "1"
 PRECIP_DAYS_SERIES = frozenset(s.strip() for s in os.environ.get(
@@ -19762,7 +19780,9 @@ PRECIP_DAYS_TOL_CENTS = _env_int("IMM_PRECIP_DAYS_TOL_CENTS", 10)      # the sta
 PRECIP_DAYS_RUNG_TOL_CENTS = max(0, _env_int("IMM_PRECIP_DAYS_RUNG_TOL_CENTS", 2))
 PRECIP_DAYS_TTL_MIN = _env_int("IMM_PRECIP_DAYS_TTL_MIN", 30)
 PRECIP_DAYS_REFRESH_SECS = _env_int("IMM_PRECIP_DAYS_REFRESH_SECS", 300)
-PRECIP_DAYS_SIZE_MULT = _env_float("IMM_PRECIP_DAYS_SIZE_MULT", 2.0)
+PRECIP_DAYS_SIZE_MULT = _env_float("IMM_PRECIP_DAYS_SIZE_MULT", 3.0)   # x2 until 2026-11-30
+PRECIP_DAYS_MAX_POSITION = _env_float("IMM_PRECIP_DAYS_MAX_POSITION", 500.0)   # a city (was 300)
+PRECIP_DAYS_EVENT_CAP = _env_float("IMM_PRECIP_DAYS_EVENT_CAP", 5000.0)        # net, the 33 cities (was 2,000)
 PRECIP_DAYS_ASIDE_FROM = (8, 45)        # local, a season weekday
 PRECIP_DAYS_FILE = os.environ.get(
     "IMM_PRECIP_DAYS_FILE", os.path.join(STATUS_DIR, "precip_days_fair.json"))
@@ -52669,7 +52689,8 @@ class IncentiveMarketMaker:
                 f"{PRECIP_DAYS_TOL_CENTS}c band, and from {PRECIP_DAYS_ASIDE_FROM[0]}:"
                 f"{PRECIP_DAYS_ASIDE_FROM[1]:02d} local each season weekday until it is "
                 f"counted), rungs {PRECIP_DAYS_RUNG_TOL_CENTS}c clear of the fair, leads "
-                f"{'on' if PRECIP_DAYS_LEAD else 'off'}, x{PRECIP_DAYS_SIZE_MULT:g}, 1-99c, "
+                f"{'on' if PRECIP_DAYS_LEAD else 'off'}, x{PRECIP_DAYS_SIZE_MULT:g} (city "
+                f"{PRECIP_DAYS_MAX_POSITION:g}, event {PRECIP_DAYS_EVENT_CAP:g}), 1-99c, "
                 f"out 00:00 ET of the window's last day, ttl {PRECIP_DAYS_TTL_MIN}m")
         if HOME_ENABLE and (HOME_SERIES or HOME_AUTO):
             log(f"zillow home gate: {','.join(sorted(HOME_SERIES))}"
