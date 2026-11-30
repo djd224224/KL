@@ -68,6 +68,10 @@ looks for the same move every day and scores each candidate honestly:
 A pass in the 00-07 ET block needs no code: the series joins the night family
 (IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1). Another block needs a new
 quote-window family in incentive_mm.py.
+EVERY 00-07 block scored, pass or fail, is also kept whole in ideas.json
+"night_blocks" (with "night_pool": the pool behind it), for the nights
+pilot's morning email, which shows each series considered and not added
+(2026-11-30).
 
 THE SECOND GENERATOR, imm_quoted_windows.py, looks the other way: the groups
 the bot already quotes, block by block over 28 days, its own fills marked to
@@ -789,6 +793,21 @@ def _reads_used() -> int:
         return 0
 
 
+NIGHT_ROW_KEYS = ("series", "title", "fam", "why_not_quoted", "call", "call_why", "passes", "bar", "veto",
+                  "stop", "enroll_instead", "prize", "trading", "net", "net_total", "windows_left", "period_end",
+                  "p", "q", "thin", "events", "jumps", "contracts_day", "fills_day", "own", "n", "pool", "x3")
+
+
+def night_row(sc: dict, offered: bool) -> dict:
+    """One scored 00-07 block, kept whole for the nights email: what it would
+    have made a night (rewards MODELLED, floor-checked; trading the tape's
+    makers' marks at our fill share), every test of the bar, and what stopped
+    it -- plus whether the review offered it (the top MAX_IDEAS passes)."""
+    out = {k: sc.get(k) for k in NIGHT_ROW_KEYS}
+    out["offered"] = bool(offered)
+    return out
+
+
 def run(day: date, budget: Optional[int] = None, now: Optional[datetime] = None, tape: bool = True,
         fetch: Optional[Callable] = None, members: Optional[set] = None, write: bool = True,
         status_dir: Optional[str] = None, cache_dir: Optional[str] = None,
@@ -904,11 +923,26 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
                    and sc["prize"] > 0), key=lambda sc: -sc["net_total"])[:MAX_NEAR]
     untested = [{"series": s, "best_block": best[s][0], "prize": best[s][1]["prize"],
                  "total": best[s][1]["total"]} for s in cand if s not in tapes][:10]
+    # EVERY night block, whatever it scored, for the nights pilot's morning email (Jack
+    # 2026-11-30: "Nights pilot email should also share any events that were considered but not
+    # added, why they werent added, and their performance if they had been added"). The lists
+    # above keep only the top of each; this is the whole 00-07 ET table, and the pool behind it.
+    offered = {sc["series"] for sc in ideas if sc["block"] == NIGHT_BLOCK}
+    night_blocks = sorted((night_row(sc, sc["series"] in offered) for sc in scored if sc["block"] == NIGHT_BLOCK),
+                          key=lambda r: (not r["passes"], bool(r["stop"]), bool(r["veto"]), -r["net"]))
+    night = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
+    night_prize = {s: window_prize(r, night, now_ts)["prize"] for s, r in rows.items()}
+    night_pool = {"pool_series": len(rows),
+                  "night_prize_ok": sum(1 for v in night_prize.values() if v >= MIN_REWARD),
+                  "tested": len(night_blocks),
+                  "untested": sorted((s for s in cand if s not in tapes and night_prize[s] >= MIN_REWARD),
+                                     key=lambda s: -night_prize[s])[:20]}
     out = {"day": day.isoformat(), "generated": now.isoformat(), "inputs": {"cache_age_h": ages,
            "pool_series": len(rows), "night_family": sorted(members), "with_prize": len(cand)},
            "reads": reads, "stops": stops, "series_scored": len(tapes), "blocks_tested": len(scored),
            "with_p": sum(1 for sc in scored if sc["p"] is not None),
            "ideas": ideas, "vetoed": vetoed, "enroll": enroll, "near": near, "untested": untested,
+           "night_blocks": night_blocks, "night_pool": night_pool,
            "bar": {"bar_usd": BAR_USD, "fill_share": FILL_SHARE, "bot_worse_c": BOT_WORSE_C,
                    "min_reward": MIN_REWARD, "min_contracts": MIN_CONTRACTS, "quiet_abs": QUIET_ABS,
                    "quiet_rel": QUIET_REL, "q_max": Q_MAX, "tape_days": TAPE_DAYS, "blocks": [b[0] for b in BLOCKS]}}

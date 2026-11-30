@@ -379,5 +379,84 @@ class TestNightFamily(_Base):
         self.assertNotIn("KXMLBNEXTTEAM", sel)
 
 
+class TestConsidered(_Base):
+    """Considered for the family, not added (Jack 2026-11-30: "Nights pilot email should also
+    share any events that were considered but not added, why they werent added, and their
+    performance if they had been added"): the morning review's ideas scan, every night block."""
+    DAY = date(2026, 11, 28)
+    NOW = utc(2026, 11, 28, 12, 15)
+    BAR = {"min_reward": 2.0, "min_contracts": 500, "fill_share": 0.3, "bot_worse_c": 2.0, "tape_days": 45}
+
+    def block(self, series, passes=True, offered=False, **kw):
+        b = {"series": series, "title": series.title(), "why_not_quoted": "not in allowlist", "passes": passes,
+             "offered": offered, "bar": {"rewards": True, "quiet": True, "live": True, "data": True},
+             "veto": None, "stop": None, "enroll_instead": False, "prize": 3.9, "trading": -0.1, "net": 3.8,
+             "net_total": 11.4, "windows_left": 3, "jumps": {"in": 0.0, "rest": 6.0}, "contracts_day": 900.0,
+             "own": None, "call": "WATCH"}
+        b.update(kw)
+        return b
+
+    def scan(self, day="2026-11-27", generated="2026-11-28T09:35:00+00:00", **kw):
+        d = os.path.join(self.tmp, "daily_review", day)
+        os.makedirs(d, exist_ok=True)
+        obj = {"day": day, "generated": generated, "bar": self.BAR}
+        obj.update(kw)
+        with open(os.path.join(d, "ideas.json"), "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+
+    def test_every_series_with_why_and_a_modelled_night(self):
+        rows = [self.block("KXGOOD", offered=True),
+                self.block("KXNOISY", passes=False, bar={"rewards": True, "quiet": False, "live": True, "data": True},
+                           jumps={"in": 5.0, "rest": 5.0}, prize=4.0, trading=-1.0, net=3.0, net_total=9.0),
+                self.block("KXCPICOREYOY", stop='Jack 2026-11-11: "stop quoting CPI" (4a2d4eb)'),
+                self.block("KXLUV", veto="we quoted it 15 days (2026-07-28 to 2026-10-03): net -12.00",
+                           own={"days": 15, "first": "2026-07-28", "last": "2026-10-03", "rew": 58.56,
+                                "pnl": -70.56, "net": -12.0}),
+                self.block("KXTINYNIGHT", passes=False, prize=0.8, net=0.7,
+                           bar={"rewards": False, "quiet": True, "live": True, "data": False}, contracts_day=40.0),
+                self.block("KXMLBNEXTTEAM")]                       # in the family tonight: left out
+        self.scan(night_blocks=rows, night_pool={"pool_series": 158, "night_prize_ok": 10, "tested": 6,
+                                                 "untested": ["KXWAITING"]})
+        subject, page, text, ctx = mr.build(self.DAY, self.NOW, marks={})
+        self.assertIn("Considered for the family, not added", page)
+        self.assertIn("158 paying series the bot does not quote, outside the family; 10 could earn $2+ a night", page)
+        self.assertIn("1 waiting for a tape read (KXWAITING)", page)
+        got = {r["series"]: mr.why_not_added(r, self.BAR) for r in ctx["considered"]["rows"]}
+        self.assertNotIn("KXMLBNEXTTEAM", got)
+        self.assertEqual(got["KXGOOD"], "passes the bar: offered in the morning review, waiting on your yes")
+        self.assertEqual(got["KXNOISY"], "fails: news lands at night: 5.0 jumps of 15c+ per 1,000 market-hours, "
+                                         "5.0 the rest of the day")
+        self.assertEqual(got["KXCPICOREYOY"], 'stopped: Jack 2026-11-11: "stop quoting CPI" (4a2d4eb)')
+        self.assertTrue(got["KXLUV"].startswith("vetoed: we quoted it 15 days"))
+        self.assertEqual(got["KXTINYNIGHT"], "fails: rewards under $2 a night; too little tape: 40 contracts a "
+                                             "day in the night")
+        self.assertIn("$3.90 / ", page)                          # a night's modelled rewards
+        self.assertIn("quoted 15 days (2026-07-28 to 2026-10-03): -$12.00", page)
+        self.assertIn("KXGOOD: passes the bar: offered in the morning review, waiting on your yes; a night if "
+                      "added: rewards $3.90, trading -$0.10, net +$3.80 (modelled)", text)
+        self.assertTrue(ctx["considered"]["whole"])
+
+    def test_an_older_scan_shows_its_top_blocks_and_says_so(self):
+        self.scan(ideas=[dict(self.block("KXGOOD"), block="00-07"), dict(self.block("KXDAY"), block="12-17")],
+                  near=[dict(self.block("KXNEAR", passes=False,
+                                        bar={"rewards": True, "quiet": True, "live": False, "data": True}),
+                             block="00-07")])
+        _, page, text, ctx = mr.build(self.DAY, self.NOW, marks={})
+        rows = ctx["considered"]["rows"]
+        self.assertEqual([r["series"] for r in rows], ["KXGOOD", "KXNEAR"])    # night blocks only
+        self.assertFalse(ctx["considered"]["whole"])
+        self.assertIn("this scan kept only its top blocks", page)
+        self.assertEqual(mr.why_not_added(rows[1], self.BAR), "fails: no night left before its program ends")
+        self.assertIn("its top blocks only", text)
+
+    def test_no_scan_or_a_stale_one_says_so(self):
+        _, page, text, ctx = mr.build(self.DAY, self.NOW, marks={})
+        self.assertIn("No ideas scan in the last 36 hours", page)
+        self.assertIsNone(ctx["considered"]["scan_day"])
+        self.scan(day="2026-11-25", generated="2026-11-25T09:35:00+00:00", night_blocks=[self.block("KXOLD")])
+        _, page, _, ctx = mr.build(self.DAY, self.NOW, marks={})
+        self.assertIn("No ideas scan in the last 36 hours", page)
+
+
 if __name__ == "__main__":
     unittest.main()

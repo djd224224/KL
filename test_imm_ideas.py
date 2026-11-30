@@ -206,6 +206,24 @@ class TestRun(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(again["series_scored"], 3)
 
+    def test_every_night_block_is_kept_for_the_nights_email(self):
+        # Jack 2026-11-30: the nights email shows every series considered and not added; the
+        # ideas / near lists keep only their top, so the whole 00-07 table is written too
+        now = datetime.fromtimestamp(NOW, UTC)
+        res = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"})
+        rows = res["night_blocks"]
+        self.assertEqual(sorted(r["series"] for r in rows), ["KXBLOCKED", "KXGOOD", "KXNOISY"])
+        self.assertEqual((rows[0]["series"], rows[0]["passes"], rows[0]["offered"]), ("KXGOOD", True, True))
+        noisy = next(r for r in rows if r["series"] == "KXNOISY")
+        self.assertEqual((noisy["passes"], noisy["bar"]["quiet"], noisy["offered"]), (False, False, False))
+        for r in rows:
+            self.assertEqual(set(r), set(ii.NIGHT_ROW_KEYS) | {"offered"})
+        self.assertEqual(res["night_pool"]["pool_series"], 4)         # the member is left out
+        self.assertEqual(res["night_pool"]["tested"], 3)
+        self.assertEqual(res["night_pool"]["untested"], [])
+        with open(os.path.join(ii.REVIEW_DIR, "2026-11-27", "ideas.json"), encoding="utf-8") as fh:
+            self.assertEqual(len(json.load(fh)["night_blocks"]), 3)
+
     def test_the_read_budget_and_a_failed_read(self):
         now = datetime.fromtimestamp(NOW, UTC)
         res = ii.run(date(2026, 11, 27), budget=150, now=now, fetch=self.fake_fetch, members={"KXMEMBER"})

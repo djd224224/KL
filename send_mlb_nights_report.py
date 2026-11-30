@@ -35,6 +35,12 @@ prices and the active reward programs; nothing here imports incentive_mm.
   - STOPS: the guard sink's entries (fill pauses, halts), sweep-breaker trips
     (ws_sweep_*.jsonl), the family's loss-halt day (imm_state.json) and the
     stop file.
+  - CONSIDERED, NOT ADDED (2026-11-30): every series outside the family whose
+    00-07 ET block the morning review's ideas scan scored (imm_ideas.py,
+    daily_review/<D>/ideas.json "night_blocks"), with what kept it out (your
+    stop, a veto, a failed test of the bar, or waiting on your yes) and what a
+    night would have made, MODELLED: floor-checked rewards, and trading from
+    the public tape's makers at our fill share.
 The "night" of day D is D 00:00-07:00 ET; "since start" runs from a series'
 first night to the run. A sent-marker per day keeps it to one email; --force
 resends, --dry builds and prints without sending, --test prefixes the
@@ -889,6 +895,89 @@ def _floor_cell(fv: dict) -> str:
     return "<br>".join(parts) if parts else "-"
 
 
+# CONSIDERED, NOT ADDED (Jack 2026-11-30: "Nights pilot email should also share any events
+# that were considered but not added, why they werent added, and their performance if they
+# had been added"). The family adds series only on Jack's word; what it considers is the
+# morning review's ideas scan (imm_ideas.py, daily_review/<D>/ideas.json): every paying series
+# the bot does not quote, its 00-07 ET block scored against the bar on Kalshi's public tape.
+# Each row says what kept it out and what a night would have made, MODELLED.
+IDEAS_MAX_AGE_H = 36          # the newest scan, the morning review's at ~04:35 ET
+
+
+def latest_scan(now: datetime) -> Tuple[Optional[dict], Optional[str]]:
+    """(ideas.json, its day) of the newest ideas scan no older than IDEAS_MAX_AGE_H."""
+    rdir = os.path.join(STATUS_DIR, "daily_review")
+    try:
+        days = sorted((n for n in os.listdir(rdir) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", n)), reverse=True)
+    except OSError:
+        return None, None
+    for n in days[:5]:
+        d = _load_json(os.path.join(rdir, n, "ideas.json"), None)
+        g = _ts(d.get("generated")) if isinstance(d, dict) else None
+        if g is not None and now.timestamp() - g <= IDEAS_MAX_AGE_H * 3600:
+            return d, n
+    return None, None
+
+
+def considered_rows(scan: dict, members: Set[str]) -> Tuple[List[dict], bool]:
+    """(rows, whole): every series whose 00-07 ET block the scan scored and
+    that is not in the family. A scan from before 2026-11-30 kept only its top
+    blocks (ideas, vetoed, enroll, near): whole is then False."""
+    if isinstance(scan.get("night_blocks"), list):
+        rows, whole = list(scan["night_blocks"]), True
+    else:
+        rows, whole, seen = [], False, set()
+        for sec in ("ideas", "vetoed", "enroll", "near"):
+            for b in scan.get(sec) or []:
+                if b.get("block") == "00-07" and b.get("series") not in seen:
+                    seen.add(b["series"])
+                    rows.append(dict(b, offered=(sec == "ideas")))
+    return [r for r in rows if r.get("series") not in members], whole
+
+
+def _num(x, default: float = 0.0) -> float:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return default
+
+
+def why_not_added(b: dict, bar: dict) -> str:
+    """What kept a scored night block out of the family, in words."""
+    if b.get("stop"):
+        return f"stopped: {b['stop']}"
+    if b.get("veto"):
+        return f"vetoed: {b['veto']}"
+    if b.get("passes"):
+        if b.get("enroll_instead"):
+            return (f"passes, but the unquoted scan says quote it all day ({b.get('call')}): an "
+                    f"enrolment question, not a night")
+        return ("passes the bar: offered in the morning review, waiting on your yes" if b.get("offered")
+                else "passes the bar, below the review's top ideas")
+    tests = b.get("bar") or {}
+    min_rew = _num(bar.get("min_reward"), 2.0)
+    fails = []
+    if tests.get("live") is False:
+        fails.append("no night left before its program ends")
+    if tests.get("rewards") is False:
+        fails.append(f"rewards under ${min_rew:.0f} a night" if _num(b.get("prize")) < min_rew else
+                     "its night trading costs more than its rewards")
+    if tests.get("quiet") is False:
+        j = b.get("jumps") or {}
+        fails.append(f"news lands at night: {_num(j.get('in')):.1f} jumps of 15c+ per 1,000 market-hours, "
+                     f"{_num(j.get('rest')):.1f} the rest of the day")
+    if tests.get("data") is False:
+        fails.append(f"too little tape: {_num(b.get('contracts_day')):,.0f} contracts a day in the night")
+    return "fails: " + "; ".join(fails) if fails else "fails the bar"
+
+
+def _own_cell(own) -> str:
+    if not isinstance(own, dict) or not own.get("days"):
+        return "never quoted"
+    return (f"quoted {own['days']} days ({own.get('first')} to {own.get('last')}): {usd(_num(own.get('net')))}"
+            + _small(f"rewards {usd(_num(own.get('rew')), False)}, trading {usd(_num(own.get('pnl')))}"))
+
+
 def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, dict]] = None,
           series: Optional[Iterable[str]] = None, window: Optional[Tuple[str, str]] = None,
           programs: Optional[Dict[str, Tuple[float, float]]] = None) -> Tuple[str, str, str, dict]:
@@ -1047,6 +1136,58 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
     h.append('<h3 style="margin:8px 0 2px 0;font-size:15px">By series</h3>')
     h.append(_tbl(["series", "markets quoted", "fills", "rewards (modelled)", "trading", "net",
                    "since start", "expected a night (go-live model)", "payout floor"], srows))
+    # considered for the family, not added (Jack 2026-11-30)
+    scan, scan_day = latest_scan(now)
+    cons: dict = {"scan_day": scan_day, "rows": [], "whole": None, "pool": None}
+    h.append('<h3 style="margin:8px 0 2px 0;font-size:15px">Considered for the family, not added</h3>')
+    if scan is None:
+        h.append(f'<p style="font-size:13px">No ideas scan in the last {IDEAS_MAX_AGE_H} hours (the morning '
+                 f'review writes one, daily_review/&lt;day&gt;/ideas.json).</p>')
+    else:
+        crow, whole = considered_rows(scan, set(tonight))
+        sbar, pool = scan.get("bar") or {}, scan.get("night_pool") or {}
+        cons.update(rows=crow, whole=whole, pool=pool)
+        gen = _ts(scan.get("generated"))
+        at = f", at {_et(gen, '%H:%M')} ET" if gen else ""
+        if whole and pool:
+            unt = pool.get("untested") or []
+            intro = (f'{pool.get("pool_series")} paying series the bot does not quote, outside the family; '
+                     f'{pool.get("night_prize_ok")} could earn ${_num(sbar.get("min_reward"), 2.0):.0f}+ a night '
+                     f'(modelled, floor-checked). It tests on Kalshi\'s public trades every series worth that in '
+                     f'any block of the day: {pool.get("tested")} night blocks scored, '
+                     f'{len(unt)} waiting for a tape read' + (f' ({", ".join(unt[:5])})' if unt else '') + '.')
+        else:
+            intro = (f'this scan kept only its top blocks, so {len(crow)} '
+                     f'series show; the full table starts with the next morning\'s scan.')
+        h.append(f'<p style="margin:0 0 4px 0;font-size:13px">From the morning review\'s ideas scan '
+                 f'({scan_day}{at}): {intro}</p>')
+        if crow:
+            crows = [[_html.escape(r.get("series") or "")
+                      + _small("; ".join(x for x in (_html.escape(str(r.get("title") or ""))[:60],
+                                                     (f"the bot: {_html.escape(str(r['why_not_quoted']))}"
+                                                      if r.get("why_not_quoted") else "")) if x)),
+                      _html.escape(why_not_added(r, sbar)),
+                      f'{usd(_num(r.get("prize")), False)} / {_col(_num(r.get("trading")))} / '
+                      f'<b>{_col(_num(r.get("net")))}</b>',
+                      (f'{_col(_num(r.get("net_total")))}' + _small(f'{int(_num(r.get("windows_left")))} nights left'))
+                      if r.get("windows_left") is not None else "-",
+                      _own_cell(r.get("own"))]
+                     for r in crow[:MAX_ROWS]]
+            h.append(_tbl(["series", "why not added", "a night if added: rewards / trading / net (modelled)",
+                           "over the nights left", "our record (measured)"], crows))
+            if len(crow) > MAX_ROWS:
+                h.append(f'<p style="{S_SMALL}">{len(crow) - MAX_ROWS} more in the scan.</p>')
+            h.append(f'<p style="{S_SMALL}">A night here is 00:00-07:00 ET at x3, like the family. Rewards '
+                     f'are modelled and floor-checked: only markets that reach $1 in a period\'s night hours count. '
+                     f'Trading is modelled from measured trades: the public tape\'s makers in that window over '
+                     f'{int(_num(sbar.get("tape_days"), 45))} days, marked at the worse of +24h, the end and '
+                     f'settlement, less {_num(sbar.get("bot_worse_c"), 2.0):.0f}c, at '
+                     f'{_num(sbar.get("fill_share"), 0.3):.0%} of our modelled share of the fills. A series '
+                     f'joins only on your word: IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1, then '
+                     f'restart_imm.ps1 -Task.</p>')
+        else:
+            h.append('<p style="font-size:13px">The scan scored no night block outside the family.</p>')
+    ctx["considered"] = cons
     if night["fills"]:
         h.append('<h3 style="margin:8px 0 2px 0;font-size:15px">Fills this night</h3>')
         h.append(_tbl(["ET", "series", "market", "", "price", "contracts", "now", "P&L now"],
@@ -1102,6 +1243,16 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
             f"{len(n['quoted'])} of {r['candidates']} markets, {len(n['fills'])} fills, rewards "
             f"{usd(n['rew'], False)}, trading {usd(n['pnl'])}, net {usd(n['net'])}" if r["member"] else
             "not in the family tonight") + f"; since start {usd(r['since']['net'])}")
+    if cons["scan_day"] is None:
+        lines.append(f"Considered, not added: no ideas scan in the last {IDEAS_MAX_AGE_H} hours.")
+    else:
+        lines.append(f"Considered, not added (ideas scan {cons['scan_day']}"
+                     + ("" if cons["whole"] else ", its top blocks only") + "):")
+        sbar = (scan or {}).get("bar") or {}
+        for r in cons["rows"][:MAX_ROWS]:
+            lines.append(f"  {r.get('series')}: {why_not_added(r, sbar)}; a night if added: rewards "
+                         f"{usd(_num(r.get('prize')), False)}, trading {usd(_num(r.get('trading')))}, net "
+                         f"{usd(_num(r.get('net')))} (modelled)")
     return subject, page, "\n".join(lines) + "\n", ctx
 
 
