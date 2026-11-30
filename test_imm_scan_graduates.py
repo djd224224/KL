@@ -24,8 +24,11 @@ def setUpModule():
 class ScanGraduateTests(unittest.TestCase):
 
     def test_graduates_are_allowed_and_not_blocked(self):
-        # the 83 of 10/03, and KXSOFTWAREUNEMP (Jack 2026-10-25: "Enroll this too")
-        self.assertEqual(len(imm.SCAN_GRADUATE_SERIES), 84)
+        # the 83 of 10/03, and KXSOFTWAREUNEMP (Jack 2026-10-25: "Enroll this too"),
+        # less KXEIACRUDEW, taken out of the list (2d23c19, Jack 2026-11-19: "dont
+        # quote, realtime pickoff risk?")
+        self.assertEqual(len(imm.SCAN_GRADUATE_SERIES), 83)
+        self.assertNotIn("KXEIACRUDEW", imm.SCAN_GRADUATE_SERIES)
         # ...less Netflix TV, cut BY NAME on 2026-11-01 (Jack: "Just the clear
         # two"): the blocklist beats its graduate entry, which stays so an
         # un-block is one line. (Oregon timber is sell-back only, not cut:
@@ -40,6 +43,16 @@ class ScanGraduateTests(unittest.TestCase):
         self.assertEqual(sorted(fuel), ["KXAAAGASEOYNJ", "KXAAAGASMTX", "KXDIESELYE",
                                         "KXMARCELLUSGAS", "KXPAGAS"])
         cut |= fuel
+        # ...and two cut since, the same way (their graduate entries stay):
+        # - the endorsement markets, by name (c87834c, Jack 2026-11-26: "going
+        #   forward, endorsements like KXMACRONENDORSE27-27APR18 should not quote
+        #   as part of politics since they can be picked off easily");
+        # - Utah's FHFA home price index, by its blocklist entry (323af33, Jack
+        #   2026-11-28: "Block it").
+        later = {"KXTRUMPENDORSEMENTS", "KXUTHOMEPRICE"}
+        self.assertEqual(imm.SCAN_GRADUATE_SERIES & later, later)
+        self.assertIn("KXUTHOMEPRICE", imm._CUT_1128_SERIES)
+        cut |= later
         for s in sorted(imm.SCAN_GRADUATE_SERIES - cut):
             self.assertTrue(M._allowed(f"{s}-X"), s)
             self.assertFalse(M._blocked(f"{s}-X"), s)
@@ -129,13 +142,23 @@ class CutSeriesTests(unittest.TestCase):
                   "KXBA-X", "KXBA-26OCTDELIV"):
             self.assertTrue(M._blocked(t), t)
 
-    def test_the_four_unblocked_kpi_series_quote_again(self):
+    def test_the_four_unblocked_kpi_series_wait_on_the_kpi_freeze(self):
         # Jack 2026-10-03: "unblock those four" -- Robinhood x2, First Solar,
-        # Coinbase (positive over their whole history); the annual FSLRA stays
-        for s in ("KXHOOD", "KXHOODA", "KXFSLR", "KXCOINBASE"):
+        # Coinbase (positive over their whole history); the annual FSLRA stays.
+        # Since 2026-11-08 the company-KPI freeze holds them again (0853106,
+        # Jack: "turn off company KPIs from quoting in IMM"; it names these
+        # four). They are still out of the 10/03 cut list, frozen by
+        # COMPANY_KPI_BLOCK alone, and quote again once IMM_COMPANY_KPI_BLOCK=0
+        # lifts it.
+        four = ("KXHOOD", "KXHOODA", "KXFSLR", "KXCOINBASE")
+        for s in four:
             self.assertNotIn(s, imm._CUT_KPI_SERIES, s)
-            self.assertFalse(M._blocked(f"{s}-26OCTFUNDED-T27"), s)
-            self.assertTrue(M._allowed(f"{s}-X"), s)
+            self.assertTrue(imm.company_kpi_series(s), s)
+            self.assertTrue(M._blocked(f"{s}-26OCTFUNDED-T27"), s)
+        with mock.patch.object(imm, "COMPANY_KPI_BLOCK", False):
+            for s in four:
+                self.assertFalse(M._blocked(f"{s}-26OCTFUNDED-T27"), s)
+                self.assertTrue(M._allowed(f"{s}-X"), s)
 
     def test_one_series_per_entry_never_a_neighbour(self):
         # the trailing dash: a KPI name that prefixes another series. The

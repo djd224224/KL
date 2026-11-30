@@ -19,7 +19,9 @@ class EventTopNMultTests(unittest.TestCase):
             self.assertEqual(imm.event_top_n_for("KXAAAGASD"), 6)       # prefix entry
             self.assertEqual(imm.event_top_n_for("KXDIESELW"), 6)
             self.assertEqual(imm.event_top_n_for("KXPADATACENTERS"), 6)  # suffix entry
-            self.assertEqual(imm.event_top_n_for("KXART"), 6)            # exact entry
+            # exact entry: "=KXART:5" since 0bd14a1 (Jack 2026-11-11: "allow quoting
+            # on up to 5 markets on the event"; it was 3), so x2 is 10
+            self.assertEqual(imm.event_top_n_for("KXART"), 10)
             self.assertEqual(imm.event_top_n_for("KXDIESELMONAK"), 0)    # =...:0 uncapped
             self.assertEqual(imm.event_top_n_for("KXTOKENUSE"), 0)
             self.assertEqual(imm.event_top_n_for("KXRT"), 0)              # no entry at all

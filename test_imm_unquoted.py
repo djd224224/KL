@@ -86,16 +86,21 @@ class RealEstimatorTests(unittest.TestCase):
     """The bot's own estimator, offline, on a synthetic book: x3 must reach it."""
 
     def test_x3_earns_more_than_x1_on_the_real_estimator(self):
-        t = "KXZZUNQREAL-26NOV20-T50"
+        # The ticker's date sits 20 days ahead of the clock, beside the close.
+        # Written 11/01 as a fixed "26NOV20": the bot reads a ticker's date as
+        # its resolution, so from 11/20 the market screened out as "cutoff"
+        # and this test failed on the calendar alone.
+        now = datetime.now(timezone.utc)
+        ev = "KXZZUNQREAL-" + (now + timedelta(days=20)).strftime("%y%b%d").upper()
+        t = ev + "-T50"
         book = {"orderbook_fp": {"yes_dollars": [["0.40", "300"], ["0.38", "300"]],
                                  "no_dollars": [["0.55", "300"], ["0.53", "300"]]}}
         reads = []
         client = iu.PublicBooks(None, lambda tk: reads.append(tk) or book, pace=0)
         bot = iu.offline_bot(imm, client)
-        now = datetime.now(timezone.utc)
         info = {"dollars_per_day": 50.0, "start": now - timedelta(days=1),
                 "end": now + timedelta(days=6), "target": 100.0, "df": 0.5}
-        m = {"ticker": t, "event_ticker": "KXZZUNQREAL-26NOV20", "status": "active",
+        m = {"ticker": t, "event_ticker": ev, "status": "active",
              "close_time": _iso(now + timedelta(days=20)),
              "expected_expiration_time": _iso(now + timedelta(days=20)),
              "yes_bid_dollars": "0.40", "yes_ask_dollars": "0.45",
