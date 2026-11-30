@@ -107,6 +107,9 @@ class TestMlbNightsReport(_Base):
                       B: {"bid": 40.0, "ask": 50.0, "last": 44.0, "status": "active", "result": ""}}
         self.now = utc(2026, 11, 27, 12, 15)                         # 07:15 ET
 
+    def test_with_no_run_config_the_end_is_the_codes_default(self):
+        self.assertEqual(mr.pilot_end(utc(2026, 12, 1, 12, 15)), (mr.PILOT_END, "the code's default"))
+
     def test_the_night_is_00_to_07_et(self):
         self.assertEqual(mr.night_bounds(self.DAY), (utc(2026, 11, 27, 5, 0), utc(2026, 11, 27, 12, 0)))
         self.assertEqual(mr.night_bounds(self.DAY, ("00:00", "24:00")),
@@ -260,6 +263,32 @@ class TestNightFamily(_Base):
                          A2: (utc(2026, 11, 25, 5).timestamp(), utc(2026, 12, 3, 4, 59).timestamp()),
                          N1: (utc(2026, 11, 26, 17).timestamp(), utc(2026, 11, 29, 5).timestamp())}
         self.now = utc(2026, 11, 28, 12, 15)
+
+    def test_the_emails_run_to_the_run_configs_end(self):
+        # Jack 2026-11-30: "Yes, fix it here". The launcher moved the end to 12/31 (7ec0168), but the
+        # send check read the code's 12/03 and the task ended 12/03 23:59: no email from 12/04
+        sent = []
+        with mock.patch.object(mr, "send", lambda s, p, t: sent.append(s) or True):
+            # these runs end 12/03 05:00Z (00:00 ET): the 12/03 morning is the last report
+            self.assertEqual(mr.main([], now=utc(2026, 12, 3, 12, 15)), 0)
+            self.assertEqual(mr.main([], now=utc(2026, 12, 4, 12, 15)), 0)
+            self.assertEqual(len(sent), 1)
+            # the 11/30 run, with the launcher's 12/31
+            self.write("config_history_2026-11-30.jsonl", [
+                cfg_row("2026-11-30T14:48:00+00:00", "r4", ["KXMLBNEXTTEAM", NEW],
+                        until="2026-12-31 05:00:00+00:00")])
+            self.assertEqual(mr.pilot_end(utc(2026, 12, 5, 12, 15)),
+                             (utc(2026, 12, 31, 5), "the bot's run config"))
+            self.assertEqual(mr.main([], now=utc(2026, 12, 5, 12, 15)), 0)
+            self.assertEqual(mr.main([], now=utc(2026, 12, 31, 12, 15)), 0)  # 07:15 ET the day it ends: the last
+            self.assertEqual(mr.main([], now=utc(2027, 1, 1, 12, 15)), 0)    # the day after: nothing
+            self.assertEqual(len(sent), 3)
+        self.assertTrue(os.path.exists(os.path.join(mr.OUT_DIR, "sent_2026-12-05.marker")))
+        self.assertTrue(os.path.exists(os.path.join(mr.OUT_DIR, "sent_2026-12-31.marker")))
+        self.assertFalse(os.path.exists(os.path.join(mr.OUT_DIR, "sent_2027-01-01.marker")))
+        # the email's body reads the same end
+        self.assertEqual(mr.family(date(2026, 12, 5), utc(2026, 12, 5, 12, 15))["until"],
+                         utc(2026, 12, 31, 5).timestamp())
 
     def test_members_come_from_the_run_config(self):
         fam = mr.family(date(2026, 11, 29), utc(2026, 11, 29, 12, 15))

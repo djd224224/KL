@@ -3,13 +3,17 @@
 
 The family is the AS-test family "MLB" in incentive_mm.py -- the series in
 IMM_ASTEST_MLB_SERIES, quoted 00:00-07:00 ET only, at x3, under one $100/day
-loss halt and one stop file, to ASTEST_MLB_UNTIL (2026-12-03 05:00Z).
+loss halt and one stop file, to ASTEST_MLB_UNTIL (2026-12-31 05:00Z since 11/30).
   - Jack 2026-11-26, "give email daily report": KXMLBNEXTTEAM alone (d032033).
   - Jack 2026-11-27, "Yes, extend it": every series in the family, the day 17
     more joined it (f236dbf).
+  - Jack 2026-11-30, "Yes, fix it here": the emails run to the end in the
+    bot's run config, not the code's 12/03, and the task has no end date.
 
 Task Scheduler job "KL imm mlb-nights" runs it at 07:15 ET, after each night's
-window closes (run_mlb_nights_report.ps1, hidden). Every number comes from the
+window closes (run_mlb_nights_report.ps1, hidden). It has no end date: the
+script sends through the morning of the end in the bot's run config
+(pilot_end), and nothing after. Every number comes from the
 bot's own sinks in STATUS_DIR, read-only, plus public reads of the current
 prices and the active reward programs; nothing here imports incentive_mm.
   - MEMBERS: the bot's run config (config_history_<utc>.jsonl: each run's
@@ -79,7 +83,8 @@ OUT_DIR = os.environ.get("IMM_NIGHTS_OUT_DIR") or os.path.join(STATUS_DIR, "mlb_
 SERIES = "KXMLBNEXTTEAM"           # the family's first member; the fallback
 LABEL = "Nights pilot"
 FIRST_NIGHT = date(2026, 11, 27)
-# fallbacks for a bot run whose config lacks them (the run's own values win)
+# fallbacks for a bot run whose config lacks them (the run's own values win);
+# PILOT_END is the code's own default (IMM_ASTEST_MLB_UNTIL unset)
 PILOT_END = datetime(2026, 12, 3, 5, 0, tzinfo=timezone.utc)
 WINDOW_ET = ("00:00", "07:00")
 CFG = "code:ASTEST_MLB_"
@@ -293,6 +298,25 @@ def family_runs(lo: datetime, hi: datetime) -> List[dict]:
     return before[-1:] + [r for r in rows if lo.timestamp() < r["ts"] < hi.timestamp()]
 
 
+def run_until(runs: List[dict]) -> float:
+    """The family's end: ASTEST_MLB_UNTIL in the newest run that names one
+    (the launcher's IMM_ASTEST_MLB_UNTIL), else PILOT_END, the code's
+    default. One source for the email's body (family) and its send check
+    (pilot_end)."""
+    return next((r["until"] for r in reversed(runs) if r["until"]), PILOT_END.timestamp())
+
+
+def pilot_end(now: datetime) -> Tuple[datetime, str]:
+    """(the family's end as of `now`, where it came from). main() sends
+    through the morning of its ET date, and nothing after. Until 11/30 the
+    check read PILOT_END and the task ended 12/03 23:59, so extending the
+    pilot to 12/31 (7ec0168, the launcher's IMM_ASTEST_MLB_UNTIL) left
+    12/04-12/31 with no email (Jack 2026-11-30: "Yes, fix it here")."""
+    runs = family_runs(night_bounds(FIRST_NIGHT, WINDOW_ET)[0], now)
+    src = "the bot's run config" if any(r["until"] for r in runs) else "the code's default"
+    return datetime.fromtimestamp(run_until(runs), timezone.utc), src
+
+
 def night_members(runs: List[dict], day: date, window: Tuple[str, str]) -> Set[str]:
     """The series any bot run live in day D's window had in the family (a run
     is live from its start to the next run's), before its UNTIL."""
@@ -313,7 +337,7 @@ def family(day: date, now: datetime, series: Optional[Iterable[str]] = None,
     lo = night_bounds(FIRST_NIGHT, window or WINDOW_ET)[0]
     runs = family_runs(lo, max(now, night_bounds(day, window or WINDOW_ET)[1]))
     window = window or next((r["window"] for r in reversed(runs) if r["window"]), WINDOW_ET)
-    until = next((r["until"] for r in reversed(runs) if r["until"]), PILOT_END.timestamp())
+    until = run_until(runs)
     if series:
         source = "named on the command line"
         members = {d: set(series) for d in nights}
@@ -1332,7 +1356,7 @@ def send(subject: str, page: str, text: str) -> bool:
     return False
 
 
-def main(argv: Optional[list] = None) -> int:
+def main(argv: Optional[list] = None, now: Optional[datetime] = None) -> int:
     ap = argparse.ArgumentParser(description="Email the nights pilot's morning report (every series in the night family).")
     ap.add_argument("--day", help="the night's ET date (default: today in ET)")
     ap.add_argument("--dry", action="store_true", help="build and print, no email")
@@ -1341,11 +1365,17 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--series", default="", help="(checks) these series only, comma-separated; no marker")
     ap.add_argument("--window", default="", help="(checks) HH:MM-HH:MM ET instead of the family's window")
     a = ap.parse_args(argv)
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     day = date.fromisoformat(a.day) if a.day else now.astimezone(ET).date()
-    if not a.day and (day < FIRST_NIGHT or now > PILOT_END + timedelta(days=1, hours=12)):
-        print(f"outside the pilot ({FIRST_NIGHT} to {PILOT_END:%Y-%m-%d}): nothing to send")
-        return 0
+    if not a.day:
+        # through the morning the pilot ends, by the end in the bot's run config, not the
+        # code's 12/03 (Jack 2026-11-30: "Yes, fix it here"); the task has no end date
+        end, src = pilot_end(now)
+        last = end.astimezone(ET).date()
+        if day < FIRST_NIGHT or day > last:
+            print(f"outside the pilot ({FIRST_NIGHT} to {last}; the end {end:%Y-%m-%d %H:%M}Z from {src}): "
+                  f"nothing to send")
+            return 0
     os.makedirs(OUT_DIR, exist_ok=True)
     series = [s.strip() for s in a.series.split(",") if s.strip()] or None
     marker = os.path.join(OUT_DIR, f"sent_{day.isoformat()}.marker")
