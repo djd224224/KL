@@ -126,7 +126,9 @@ TAPE_MAX_MARKETS = 60          # the most-traded markets of a series, to bound t
 TAPE_MAX_AGE_DAYS = 14
 READ_BUDGET = int(os.environ.get("IMM_IDEAS_READ_BUDGET", "600"))
 BOOT_N = 2000
-MAX_IDEAS = 10
+# every passing block is an idea: no cap (Jack 2026-11-30: "yes the review email should allow
+# unlimited ideas"; it was 10 here, and the review wrote 2 a day of them)
+MAX_IDEAS = None
 MAX_NEAR = 6
 
 # tape rows (tape_open.py's): the key, then 14 sums
@@ -802,7 +804,9 @@ def night_row(sc: dict, offered: bool) -> dict:
     """One scored 00-07 block, kept whole for the nights email: what it would
     have made a night (rewards MODELLED, floor-checked; trading the tape's
     makers' marks at our fill share), every test of the bar, and what stopped
-    it -- plus whether the review offered it (the top MAX_IDEAS passes)."""
+    it -- plus whether it is on the scan's list of ideas (every pass that is
+    not vetoed or an all-day enrolment, since 2026-11-30). Whether the review
+    then offered it is the ledger's to say (the nights email reads it)."""
     out = {k: sc.get(k) for k in NIGHT_ROW_KEYS}
     out["offered"] = bool(offered)
     return out
@@ -916,7 +920,9 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     # the clean blocks first, then the stopped ones (a re-open question each)
     by_total = lambda sc: (bool(sc.get("stop")), -sc["net_total"], -sc["net"])
     passing = [sc for sc in scored if sc["passes"]]
-    ideas = sorted((sc for sc in passing if not sc["veto"] and not sc["enroll_instead"]), key=by_total)[:MAX_IDEAS]
+    ideas = sorted((sc for sc in passing if not sc["veto"] and not sc["enroll_instead"]), key=by_total)
+    if MAX_IDEAS is not None:
+        ideas = ideas[:MAX_IDEAS]
     vetoed = sorted((sc for sc in passing if sc["veto"]), key=by_total)[:MAX_NEAR]
     enroll = sorted((sc for sc in passing if sc["enroll_instead"] and not sc["veto"]), key=by_total)[:MAX_NEAR]
     near = sorted((sc for sc in scored if not sc["passes"] and not sc["veto"] and sum(sc["bar"].values()) == 3

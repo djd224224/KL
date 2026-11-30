@@ -433,7 +433,9 @@ def load_ctx(day: date) -> dict:
                     if it.get("kind") == "idea" and it.get("status") == "proposed" and iid not in today_ids]
     return {"day": day, "ev": ev, "findings": findings, "rows": rows, "decisions": decisions,
             "compound": compound, "compound_backlog": backlog[:6], "change_rows": change_rows(day, ev),
-            "ideas": ideas, "idea_backlog": idea_backlog[:6],
+            # every idea, today's and the ones still waiting: no cap since 2026-11-30 (Jack:
+            # "yes the review email should allow unlimited ideas")
+            "ideas": ideas, "idea_backlog": idea_backlog,
             "waiting": waiting[:8], "review": review_md, "title": title, "intro": intro,
             "sections": sections,
             "open": sum(1 for it in ledger.values() if it.get("status") not in rv.TERMINAL),

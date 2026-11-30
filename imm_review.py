@@ -8040,9 +8040,9 @@ def render_ideas(idx: dict, a) -> None:
         a("Not on the tape yet (the read budget ran out): " + ", ".join(
             f"{u.get('series')} ({u.get('best_block')}, ${_f(u.get('total')):.0f} over the period)"
             for u in idx["untested"]))
-    if idx.get("open_ideas"):
+    if idx.get("open_ideas"):            # all of them: ideas have no cap since 2026-11-30
         a("Open ideas in the ledger (never offer one twice): " + "; ".join(
-            f"{x['id']} {x['status']}: {x['title']}" for x in idx["open_ideas"][:10]))
+            f"{x['id']} {x['status']}: {x['title']}" for x in idx["open_ideas"]))
     render_quoted(idx.get("quoted") or {}, a)
 
 

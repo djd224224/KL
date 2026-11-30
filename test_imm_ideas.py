@@ -224,6 +224,31 @@ class TestRun(unittest.TestCase):
         with open(os.path.join(ii.REVIEW_DIR, "2026-11-27", "ideas.json"), encoding="utf-8") as fh:
             self.assertEqual(len(json.load(fh)["night_blocks"]), 3)
 
+    def test_every_pass_is_an_idea_with_no_cap(self):
+        # Jack 2026-11-30: "yes the review email should allow unlimited ideas" -- the scan kept its
+        # top 10, and on 11/28 its list was cut at exactly 10
+        end = ts(2026, 12, 3, 5)
+        names = [f"KXQUIET{i:02d}" for i in range(12)]
+        rows = [{"series": s, "pool": 480.0, "x1": 16.0, "x3": 48.0, "x3_bar": 4, "n": 4, "end": end,
+                 "reason": "not in allowlist", "call": "WATCH", "why": "news by day", "title": s, "fam": "Other"}
+                for s in names]
+        with open(os.path.join(ii.CACHE_DIR, "api_unquoted.pkl"), "wb") as fh:
+            pickle.dump({"at": NOW - 1800, "val": {"rows": rows}}, fh)
+        with open(os.path.join(ii.CACHE_DIR, "api_gaps.pkl"), "wb") as fh:
+            pickle.dump({"at": NOW - 900, "val": {"rows": []}}, fh)
+        for s in names:
+            self.tapes[s] = {"series": s, "at": NOW, "days": 45, "meta": {"markets": 4},
+                             "rows": tape_rows(s, ["E1", "E2", "E3", "E4"], -1.0, -12.0),
+                             "jrows": jump_rows(s, 0.0, 6.0)}
+        now = datetime.fromtimestamp(NOW, UTC)
+        res = ii.run(date(2026, 11, 27), budget=10000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"})
+        self.assertEqual(sorted(self.calls), names)
+        self.assertEqual(sorted(sc["series"] for sc in res["ideas"] if sc["block"] == "00-07"), names)
+        self.assertGreater(len(res["ideas"]), 10)
+        passing = [r for r in res["night_blocks"] if r["passes"]]
+        self.assertEqual(len(passing), 12)
+        self.assertTrue(all(r["offered"] for r in passing))           # on the list, every one
+
     def test_the_read_budget_and_a_failed_read(self):
         now = datetime.fromtimestamp(NOW, UTC)
         res = ii.run(date(2026, 11, 27), budget=150, now=now, fetch=self.fake_fetch, members={"KXMEMBER"})

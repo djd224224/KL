@@ -184,7 +184,9 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - a family section 14 says earns well at the margin, in hours its fills are quiet;
   - an upcoming program in a family where our measured margin is good (enroll first: the moat).
   Each idea cites its numbers.
-- **Write at most 2 ideas a day,** in findings.json "ideas" (section 4), best first by floor-checked net over what is left of the program.
+- **Write every idea that clears the bar and your checks: there is no cap** (Jack 2026-11-30: "yes the review email should allow unlimited ideas"). Each goes in findings.json "ideas" (section 4), best first by floor-checked net over what is left of the program.
+  - Until 11/30 the cap was 2 a day, and the scan kept 10. On 11/28 its 10 (cut at the cap) held four night blocks. The review offered core CPI and KXTRUMPADMINLEAVE; KXCPIYOY (+$24 over its nights) and KXLUTNICKOUT (+$12) were never put to Jack.
+  - An idea you drop after the checks still shows. The nights email lists every scored night block with the ledger's status: offered, answered, or not offered. So say in "Trading ideas" why you dropped it.
   - Each plan is a pilot that a fresh Claude can run: the window and size, the stops, the readout that judges it, the kill switch and the revert.
   - A 00-07 ET pass joins the night family: IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1, then restart_imm.ps1 -Task (Jack's call). It takes the family's shared $100/day halt, its stop file and its end date.
   - Any other window needs a quote-window family in incentive_mm.py: say so, and size the work.
@@ -373,7 +375,7 @@ Give each the finding or lesson it guards (`why`). A FIRING watch is evidence li
 
 **Step 9. Prioritise.**
 - Score = expected $/day (risk-adjusted, after the realisation factor) x confidence. P0/P1 ops go first.
-- **Decisions for Jack: 3 at most.** Only what needs him: code or config changes, pushes, policy, money. Step 8's `compound` answers and step 5b's `ideas` sit outside the 3, each in its own block (ideas: 2 a day at most).
+- **Decisions for Jack: 3 at most.** Only what needs him: code or config changes, pushes, policy, money. Step 8's `compound` answers and step 5b's `ideas` sit outside the 3, each in its own block (ideas: no cap since 2026-11-30, Jack: "yes the review email should allow unlimited ideas").
 - A finding already in the ledger does not get repeated in the body. It reappears only if its severity rose, or as one line in "Still waiting on you" once it has waited 3+ days.
 - Everything else goes in the ledger only.
 

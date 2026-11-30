@@ -942,8 +942,47 @@ def _num(x, default: float = 0.0) -> float:
         return default
 
 
-def why_not_added(b: dict, bar: dict) -> str:
-    """What kept a scored night block out of the family, in words."""
+_KX_NAME = re.compile(r"\bKX[A-Z0-9]+\b")
+
+
+def idea_status(series: Iterable[str]) -> Tuple[Dict[str, dict], bool]:
+    """({series: the newest idea the review filed for it: id, status,
+    first_seen}, the ledger was read). The review's ledger
+    (daily_review/ledger.jsonl, replayed by imm_review.ledger_state) holds
+    every idea it offered. An idea names its series in its title; one whose
+    title names no KX series is matched by its fingerprint's words instead
+    ("idea-trumpadminleave-nights")."""
+    want = {s for s in series if s}
+    if not want:
+        return {}, True
+    try:
+        import imm_review as rv
+        prev = (rv.STATUS_DIR, rv.REVIEW_DIR, rv.LIVE_REPO, rv.MEMORY_DIR)
+        rv.configure(status_dir=STATUS_DIR, review_dir=os.path.join(STATUS_DIR, "daily_review"))
+        try:
+            items = rv.ledger_state()
+        finally:                            # leave imm_review where it was (it configures itself on import)
+            rv.configure(status_dir=prev[0], review_dir=prev[1], repo=prev[2], memory_dir=prev[3])
+    except Exception:                       # noqa: BLE001 -- the section still shows; it says so
+        return {}, False
+    out: Dict[str, dict] = {}
+    for iid, it in items.items():
+        if it.get("kind") != "idea":
+            continue
+        title = str(it.get("title") or "").upper()
+        named = set(_KX_NAME.findall(title))
+        words = set(re.split(r"[-:_\s]+", str(it.get("fingerprint") or "").lower()))
+        for s in want:
+            hit = s.upper() in named if named else (s.lower()[2:] if s.upper().startswith("KX") else s.lower()) in words
+            if hit and (it.get("first_seen") or "") >= ((out.get(s) or {}).get("first_seen") or ""):
+                out[s] = {"id": iid, "status": it.get("status"), "first_seen": it.get("first_seen")}
+    return out, True
+
+
+def why_not_added(b: dict, bar: dict, idea: Optional[dict] = None, ledger_read: bool = True) -> str:
+    """What kept a scored night block out of the family, in words. A passing
+    one says what the review did with it (the ledger, `idea`): offered and
+    waiting on your yes, answered, or not offered."""
     if b.get("stop"):
         return f"stopped: {b['stop']}"
     if b.get("veto"):
@@ -952,8 +991,16 @@ def why_not_added(b: dict, bar: dict) -> str:
         if b.get("enroll_instead"):
             return (f"passes, but the unquoted scan says quote it all day ({b.get('call')}): an "
                     f"enrolment question, not a night")
-        return ("passes the bar: offered in the morning review, waiting on your yes" if b.get("offered")
-                else "passes the bar, below the review's top ideas")
+        if idea:
+            st = idea.get("status")
+            if st in ("proposed", "open"):
+                return f"passes the bar: offered as {idea['id']} ({idea.get('first_seen')}), waiting on your yes"
+            if st == "rejected":                # your "no" (a closure by the review or a session reads as its status)
+                return f"passes the bar; you answered {idea['id']} no"
+            return f"passes the bar; {idea['id']} is {st}"
+        if not ledger_read:
+            return "passes the bar (the review's ledger could not be read to say whether it was offered)"
+        return "passes the bar, but the review has not offered it"
     tests = b.get("bar") or {}
     min_rew = _num(bar.get("min_reward"), 2.0)
     fails = []
@@ -1146,7 +1193,9 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
     else:
         crow, whole = considered_rows(scan, set(tonight))
         sbar, pool = scan.get("bar") or {}, scan.get("night_pool") or {}
-        cons.update(rows=crow, whole=whole, pool=pool)
+        # what the review did with each passing block: the ledger's ideas (2026-11-30)
+        ideas_map, ledger_ok = idea_status(r.get("series") for r in crow if r.get("passes"))
+        cons.update(rows=crow, whole=whole, pool=pool, ideas=ideas_map, ledger_read=ledger_ok)
         gen = _ts(scan.get("generated"))
         at = f", at {_et(gen, '%H:%M')} ET" if gen else ""
         if whole and pool:
@@ -1166,7 +1215,7 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
                       + _small("; ".join(x for x in (_html.escape(str(r.get("title") or ""))[:60],
                                                      (f"the bot: {_html.escape(str(r['why_not_quoted']))}"
                                                       if r.get("why_not_quoted") else "")) if x)),
-                      _html.escape(why_not_added(r, sbar)),
+                      _html.escape(why_not_added(r, sbar, ideas_map.get(r.get("series")), ledger_ok)),
                       f'{usd(_num(r.get("prize")), False)} / {_col(_num(r.get("trading")))} / '
                       f'<b>{_col(_num(r.get("net")))}</b>',
                       (f'{_col(_num(r.get("net_total")))}' + _small(f'{int(_num(r.get("windows_left")))} nights left'))
@@ -1250,7 +1299,8 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
                      + ("" if cons["whole"] else ", its top blocks only") + "):")
         sbar = (scan or {}).get("bar") or {}
         for r in cons["rows"][:MAX_ROWS]:
-            lines.append(f"  {r.get('series')}: {why_not_added(r, sbar)}; a night if added: rewards "
+            why = why_not_added(r, sbar, (cons.get("ideas") or {}).get(r.get("series")), cons.get("ledger_read", True))
+            lines.append(f"  {r.get('series')}: {why}; a night if added: rewards "
                          f"{usd(_num(r.get('prize')), False)}, trading {usd(_num(r.get('trading')))}, net "
                          f"{usd(_num(r.get('net')))} (modelled)")
     return subject, page, "\n".join(lines) + "\n", ctx

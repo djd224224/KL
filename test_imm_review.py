@@ -2259,6 +2259,52 @@ class IdeasTests(Base):
         self.assertIn("No trading idea worth a pilot today.", page)
         self.assertIn("Earlier ideas still waiting", page)               # the 11/24 one, still proposed
 
+    def test_every_idea_and_every_waiting_one_reaches_the_email(self):
+        # Jack 2026-11-30: "yes the review email should allow unlimited ideas" -- the review wrote 2
+        # a day and the email showed 6 of the waiting ones
+        self.archive(DAY, {"KXAAA-1-T1": _row(rew=50, pnl=-10)})
+        self.write("status_incentive_mm.json", json.dumps({"updated_at": "2026-11-25T09:00:00Z"}))
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            rv.collect(DAY, bootstrap_days=0)
+
+        def ideas(lo, hi):
+            return [{"fingerprint": f"idea:kxs{i:02d}-nights", "title": f"quote KXS{i:02d} 00-07 ET",
+                     "severity": "P2", "email": {"headline": f"Quote series {i:02d} at night",
+                                                 "why": "news lands by day", "fix": "join the night family",
+                                                 "value": "+$5/night (modelled)"}} for i in range(lo, hi)]
+
+        def file_day(day, xs):
+            d = os.path.join(self.review, day.isoformat())
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "findings.json"), "w") as fh:
+                json.dump({"verdict": "ok", "findings": [], "ideas": xs}, fh)
+            rv.ledger_ingest(day)
+            return d
+
+        file_day(DAY - timedelta(days=1), ideas(0, 9))          # the day before: 9, still waiting on Jack
+        d = file_day(DAY, ideas(9, 14))                          # today: 5
+        with open(os.path.join(d, "review.md"), "w", encoding="utf-8") as fh:
+            fh.write("# V\n\n## Trading ideas\n- every one\n")
+        _, page, text, _ = sr.build(DAY)
+        self.assertIn("TRADING IDEAS (5)", text)
+        for i in range(9, 14):
+            self.assertIn(f"Quote series {i:02d} at night", page)
+            self.assertIn(f"Quote series {i:02d} at night", text)
+        w0 = page.index("Earlier ideas still waiting")
+        waiting = page[w0:page.index("</div>", w0)]                # the backlog line alone
+        for i in range(9):
+            self.assertIn(f"Quote series {i:02d} at night", waiting)
+        self.assertNotIn("Quote series 09 at night", waiting)    # today's are cards, not the backlog
+
+    def test_the_pack_lists_every_open_idea(self):
+        # no cap since 2026-11-30: the pack showed 10, so an 11th open idea could be offered twice
+        out = []
+        rv.render_ideas({"open_ideas": [{"id": f"R-261129-{i:02d}", "status": "proposed", "title": f"idea {i}"}
+                                        for i in range(1, 15)]}, out.append)
+        line = next(ln for ln in out if ln.startswith("Open ideas in the ledger"))
+        for i in range(1, 15):
+            self.assertIn(f"R-261129-{i:02d} proposed: idea {i}", line)
+
 
 
 CYCLE_HEADER = ("ts,ticker,ext_bid,ext_ask,yes_depth,no_depth,target,est_frac,qual_sides,acct_pos,own_pos,"

@@ -406,6 +406,8 @@ class TestConsidered(_Base):
 
     def test_every_series_with_why_and_a_modelled_night(self):
         rows = [self.block("KXGOOD", offered=True),
+                self.block("KXTRUMPADMINLEAVE", offered=True),
+                self.block("KXSOLO", offered=True),
                 self.block("KXNOISY", passes=False, bar={"rewards": True, "quiet": False, "live": True, "data": True},
                            jumps={"in": 5.0, "rest": 5.0}, prize=4.0, trading=-1.0, net=3.0, net_total=9.0),
                 self.block("KXCPICOREYOY", stop='Jack 2026-11-11: "stop quoting CPI" (4a2d4eb)'),
@@ -417,13 +419,33 @@ class TestConsidered(_Base):
                 self.block("KXMLBNEXTTEAM")]                       # in the family tonight: left out
         self.scan(night_blocks=rows, night_pool={"pool_series": 158, "night_prize_ok": 10, "tested": 6,
                                                  "untested": ["KXWAITING"]})
+        # the review's ledger: an idea offered for KXGOOD (its title names it), one answered no for the
+        # admin-departure market (its title names no series: matched by its fingerprint), none for KXSOLO
+        led = [{"op": "create", "id": "R-261127-09", "kind": "idea", "fingerprint": "idea-good-nights",
+                "status": "proposed", "title": "Add KXGOOD to the overnight family", "day": "2026-11-27",
+                "first_seen": "2026-11-27"},
+               {"op": "create", "id": "R-261126-04", "kind": "idea", "fingerprint": "idea-trumpadminleave-nights",
+                "status": "proposed", "title": "Add the administration-departure market to the nights",
+                "day": "2026-11-26", "first_seen": "2026-11-26"},
+               {"op": "decide", "id": "R-261126-04", "status": "rejected", "by": "jack", "note": "no"}]
+        with open(os.path.join(self.tmp, "daily_review", "ledger.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps(x) + "\n" for x in led))
         subject, page, text, ctx = mr.build(self.DAY, self.NOW, marks={})
         self.assertIn("Considered for the family, not added", page)
         self.assertIn("158 paying series the bot does not quote, outside the family; 10 could earn $2+ a night", page)
         self.assertIn("1 waiting for a tape read (KXWAITING)", page)
-        got = {r["series"]: mr.why_not_added(r, self.BAR) for r in ctx["considered"]["rows"]}
+        cons = ctx["considered"]
+        self.assertTrue(cons["ledger_read"])
+        got = {r["series"]: mr.why_not_added(r, self.BAR, cons["ideas"].get(r["series"]), cons["ledger_read"])
+               for r in cons["rows"]}
         self.assertNotIn("KXMLBNEXTTEAM", got)
-        self.assertEqual(got["KXGOOD"], "passes the bar: offered in the morning review, waiting on your yes")
+        self.assertEqual(got["KXGOOD"], "passes the bar: offered as R-261127-09 (2026-11-27), waiting on your yes")
+        self.assertEqual(got["KXTRUMPADMINLEAVE"], "passes the bar; you answered R-261126-04 no")
+        self.assertEqual(got["KXSOLO"], "passes the bar, but the review has not offered it")
+        closed = {"id": "R-261125-03", "status": "closed", "first_seen": "2026-11-25"}       # not your answer
+        self.assertEqual(mr.why_not_added(rows[0], self.BAR, closed, True), "passes the bar; R-261125-03 is closed")
+        self.assertEqual(mr.why_not_added(rows[0], self.BAR, None, False),
+                         "passes the bar (the review's ledger could not be read to say whether it was offered)")
         self.assertEqual(got["KXNOISY"], "fails: news lands at night: 5.0 jumps of 15c+ per 1,000 market-hours, "
                                          "5.0 the rest of the day")
         self.assertEqual(got["KXCPICOREYOY"], 'stopped: Jack 2026-11-11: "stop quoting CPI" (4a2d4eb)')
@@ -432,8 +454,9 @@ class TestConsidered(_Base):
                                              "day in the night")
         self.assertIn("$3.90 / ", page)                          # a night's modelled rewards
         self.assertIn("quoted 15 days (2026-07-28 to 2026-10-03): -$12.00", page)
-        self.assertIn("KXGOOD: passes the bar: offered in the morning review, waiting on your yes; a night if "
-                      "added: rewards $3.90, trading -$0.10, net +$3.80 (modelled)", text)
+        self.assertIn("KXGOOD: passes the bar: offered as R-261127-09 (2026-11-27), waiting on your yes; a night "
+                      "if added: rewards $3.90, trading -$0.10, net +$3.80 (modelled)", text)
+        self.assertIn("passes the bar, but the review has not offered it", page)
         self.assertTrue(ctx["considered"]["whole"])
 
     def test_an_older_scan_shows_its_top_blocks_and_says_so(self):
