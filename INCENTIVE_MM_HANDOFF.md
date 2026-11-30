@@ -11405,3 +11405,14 @@ Jack: "Do this task here: Guard the precip fair against partial NBE runs".
 - `precip_days_fair.nbe_partial`: every archived run (1,980) is 21 twelve-hour periods, the first ending 23-24h after the run and the last 263-264h. A read whose first period ends past `NBE_FIRST_MAX_H` (30h), whose last ends before `NBE_MIN_REACH_H` (240h), or that has a gap is not kept. The cached run stands, the next pass (5 min) reads again, and each partial run is logged once (`NBE <station> <run> run is partly loaded ...`).
 - With no cached run (a fresh file), a partial read leaves the market without a fair until a whole run is read, as with a failed read.
 - The bot imports `precip_days_fair` once, in its refresher thread, so the guard takes effect at the bot's next relaunch.
+
+### 2026-11-30 (4) — the precip fair's 50c prior is OFF
+
+Jack: "yes check it" (The Weather Company vs IEM), then "Yes, turn it off".
+
+- `precip_days_fair.PRIOR_W0` defaults to 1.0 (was 0.5): the fair is the model's own (counted + NBE + climatology x El Nino), `p == p_model`. `prior_k` is still reported. `IMM_PRECIP_DAYS_PRIOR_W0=0.5` brings the 11/30 level blend back (the bot imports the writer once: a relaunch or a -Task restart for an env change).
+- **Why:**
+  - The contract settles on The Weather Company's routine hourly readings in the window (specials not added, a missing reading 0.00): the writer's own measure.
+  - Weather Underground's KPDX hourly matched IEM's hour for hour on 7 of 7 near-threshold weekdays (Dec 2025 - Feb 2026).
+  - Kalshi set the ranges from 30 years of hourly records. Portland's 30-61 reaches the 2008-2010 seasons (56-64), inflated by 0.01-0.02 hourly readings on officially dry days that Weather Underground shows too; since 2012 Portland ran 28-49.
+- **Effect:** the fairs move to the model's (on 11/30 Portland ~39c -> ~25c; a dozen cities 4-7c). More cities sit more than 10c from 50c, so if the books open near the range middles the gate stands more of them aside.

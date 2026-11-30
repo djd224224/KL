@@ -364,7 +364,30 @@ class TestElNinoTilt(unittest.TestCase):
         self.assertEqual((off["enso_factor"], off["p"]), (None, base["p"]))
 
 
+class TestPriorOff(unittest.TestCase):
+    def test_the_shipped_prior_is_off(self):
+        """Jack 2026-11-30: "Yes, turn it off" -- The Weather Company's hourly
+        readings are this measure, and Portland's range rests on bad 2008-10
+        readings."""
+        self.assertEqual(pdf.PRIOR_W0, 1.0)
+        self.assertEqual(pdf.prior_weight(0.0), 1.0)
+        h = hist_of(range(2012, 2026))
+        s = spec(floor=20.0, cap=40.0)                       # middle 30, ~26 rainy
+        obs0 = {"counted": 0, "uncertain": 0, "next": "2026-12-01", "through": None}
+        row = pdf.market_fair(s, h, obs0, None, [], datetime(2026, 11, 30, tzinfo=timezone.utc),
+                              require_nbe=False)[0]
+        self.assertGreater(row["prior_k"], 1.0)              # still reported
+        self.assertEqual((row["prior_w"], row["p"]), (1.0, row["p_model"]))
+
+
 class TestPrior(unittest.TestCase):
+    """THE PRIOR's mechanism, switched on as it was 11/30 (PRIOR_W0 0.5)."""
+
+    def setUp(self):
+        p = mock.patch.object(pdf, "PRIOR_W0", 0.5)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_the_weight_rises_to_the_model_by_a_third_of_the_season(self):
         self.assertEqual(pdf.prior_weight(0.0), pdf.PRIOR_W0)
         self.assertAlmostEqual(pdf.prior_weight(pdf.PRIOR_FULL_AT / 2), (1 + pdf.PRIOR_W0) / 2)
@@ -492,11 +515,10 @@ class TestWriteFile(unittest.TestCase):
         self.assertTrue(row["forecast"])
         self.assertEqual(row["clim_seasons"], min(pdf.CLIM_SEASONS, 2026 - pdf.FIRST_SEASON))
         # one Tuesday in five: ~26 of ~130 weekdays; the range's middle (14.5)
-        # clamps THE PRIOR's k, and the rest's level moves halfway to it
+        # clamps THE PRIOR's k, reported, and the prior is off (11/30)
         self.assertEqual(row["prior_k"], pdf.PRIOR_K_BOUNDS[0])
-        level = pdf.PRIOR_W0 + (1 - pdf.PRIOR_W0) * pdf.PRIOR_K_BOUNDS[0]
-        self.assertAlmostEqual(row["mean_n"], 26.2 * level, delta=1.5)
-        self.assertGreater(row["p_model"], row["p"])
+        self.assertAlmostEqual(row["mean_n"], 26.2, delta=1.5)
+        self.assertEqual(row["p"], row["p_model"])
         self.assertIn("not a", js["missing"][bad["ticker"]])
         # the past seasons are cached: a second pass reads only this season
         n = len(self.calls)

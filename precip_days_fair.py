@@ -46,9 +46,10 @@ The payout is linear between the range's ends, so the fair is close to the
 payout of N's mean except near an end; the expectation is taken over the
 seasons' rest counts and the forecast days' Poisson-binomial, exactly. In a
 strong El Nino season THE EL NINO TILT (below) scales the rest by the
-station's El Nino factor at half strength. THE PRIOR (below) moves the rest's
-level halfway to the count at the range's middle before the season, fading out
-by a third of the window; the counted weekdays, the forecast days and the El
+station's El Nino factor at half strength. THE PRIOR (below) is OFF since
+2026-11-30 (PRIOR_W0 1); switched on it moves the rest's level toward the
+count at the range's middle before the season, fading out by a third of the
+window; the counted weekdays, the forecast days and the El
 Nino tilt are not blended.
 
 WHAT IT KNOWS (precip_days_backtest.py --prior, the shipped market_fair on
@@ -796,10 +797,21 @@ def enso_factor(spec: dict, daily: Dict[str, Optional[float]], r0: date,
 # on Dec 1 scored 23.7c against 23.4c at half (proxy truth, 6 seasons).
 # PRIOR_W0 is a judgment, not a fit: without look-ahead the range's middle IS
 # the climatology (k = 1), so no backtest can weigh it, and on this measure
-# the middles carried no extra skill. Its case is the settlement source; if
-# The Weather Company's hourly readings match IEM's, PRIOR_W0 = 1 (env
-# IMM_PRECIP_DAYS_PRIOR_W0) turns it off.
-PRIOR_W0 = float(os.environ.get("IMM_PRECIP_DAYS_PRIOR_W0", "0.5"))
+# the middles carried no extra skill. Its case was the settlement source.
+# OFF 2026-11-30 (Jack: "Yes, turn it off"), PRIOR_W0 1 (it was 0.5; the env
+# IMM_PRECIP_DAYS_PRIOR_W0=0.5 brings it back), on the check of that case:
+# - The contract settles on The Weather Company's routine hourly readings
+#   stamped after the window opens and at or before it closes (specials not
+#   added; a missing reading 0.00): this file's measure.
+# - Weather Underground's (The Weather Company's) KPDX hourly readings matched
+#   IEM's hour for hour on 7 of 7 near-threshold weekdays, Dec 2025 - Feb 2026.
+# - Kalshi set the ranges from 30 years of hourly records. Portland's 30-61
+#   reaches the 2008-2010 seasons (56-64 qualifying weekdays), inflated by
+#   0.01-0.02 hourly readings on officially dry days that Weather Underground
+#   shows too (2009-12-01: 0.02 at 12:53, the daily total 0.00); since 2012
+#   Portland ran 28-49 (mean 36.6). Most other ranges sit on their since-2012
+#   minimum and maximum (Austin 7-21, Boston 18-29, San Diego 4-16 exactly).
+PRIOR_W0 = float(os.environ.get("IMM_PRECIP_DAYS_PRIOR_W0", "1.0"))
 PRIOR_FULL_AT = 0.35
 PRIOR_K_BOUNDS = (0.67, 1.5)
 
