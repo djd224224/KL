@@ -25551,6 +25551,43 @@ class TestVercelOssStop(unittest.TestCase):
             self.assertFalse(IncentiveMarketMaker._blocked(self.T))
 
 
+class TestLeaderVotesStop(unittest.TestCase):
+    """The Senate Democratic leader vote counts STOPPED (Jack 2026-11-30: "Yes,
+    block now"): KXSCHUMERVOTES and KXVANHOLLENVOTES are pattern-blocked -- a
+    full freeze, positions ride to settlement -- the day before the caucus's
+    Dec 1 secret ballot. Full match: the other Schumer / Van Hollen / leadership
+    series are untouched. IMM_LEADER_VOTES_STOP=0 lifts it."""
+
+    MARKETS = ("KXSCHUMERVOTES-27JAN03-AL36", "KXVANHOLLENVOTES-27JAN03-AL16")
+
+    def test_both_count_ladders_are_blocked(self):
+        self.assertTrue(imm.LEADER_VOTES_STOP)
+        self.assertEqual(imm.LEADER_VOTES_STOP_SERIES, ("KXSCHUMERVOTES", "KXVANHOLLENVOTES"))
+        self.assertIn("LEADER_VOTES_STOP", imm._CONFIG_CODE_KNOBS)
+        self.assertIn("LEADER_VOTES_STOP_SERIES", imm._CONFIG_CODE_KNOBS)
+        for s in imm.LEADER_VOTES_STOP_SERIES:
+            self.assertTrue(imm.series_pattern_blocked(s), s)
+        for t in self.MARKETS:
+            self.assertTrue(IncentiveMarketMaker._blocked(t), t)
+            self.assertTrue(IncentiveMarketMaker._blocked(t.rsplit("-", 1)[0]), t)
+            self.assertFalse(IncentiveMarketMaker._allowed(t), t)
+
+    def test_the_neighbours_are_not(self):
+        for s in ("KXSCHUMERVOICE", "KXSCHUMERBACKERS", "KXVANHOLLENRUN",
+                  "KXJEFFRIESVOTES", "KXSENATEDEMVOTES", "KXSCHUMERVOTES2"):
+            self.assertFalse(imm.series_pattern_blocked(s), s)
+            self.assertFalse(IncentiveMarketMaker._blocked(f"{s}-27JAN03-AL36"), s)
+
+    def test_the_switch_lifts_it(self):
+        pats = tuple(p for p in imm.SERIES_BLOCK_PATTERNS
+                     if p.pattern not in imm.LEADER_VOTES_STOP_SERIES)
+        with mock.patch.object(imm, "SERIES_BLOCK_PATTERNS", pats):
+            for s in imm.LEADER_VOTES_STOP_SERIES:
+                self.assertFalse(imm.series_pattern_blocked(s), s)
+            for t in self.MARKETS:
+                self.assertFalse(IncentiveMarketMaker._blocked(t), t)
+
+
 class TestVercelBlend(unittest.TestCase):
     """VERCEL FAIR BLEND (Jack 2026-11-25: "Yes, build the blend"): the Vercel
     gate's band, the fair's edge, a FAIR LEAD and a FAIR CLOSE read

@@ -6868,6 +6868,25 @@ VERCEL_OSS_STOP_SERIES = "KXOPENSOURCESHARE"
 if VERCEL_OSS_STOP:
     SERIES_BLOCK_PATTERNS = SERIES_BLOCK_PATTERNS + (
         re.compile(VERCEL_OSS_STOP_SERIES),)
+# SENATE DEMOCRATIC LEADER VOTE COUNTS STOPPED (Jack 2026-11-30: "Yes, block
+# now", on "should i block KXVANHOLLENVOTES and KXSCHUMERVOTES"). The caucus
+# elects its leader by secret ballot on Dec 1 (Schumer against Van Hollen),
+# and the bot quoted both count ladders up to its election cutoff, 00:00 ET
+# that day, at x3 overnight. The whip-count news landed first: in the day to
+# 13:00Z 11/30 Van Hollen >=16 went 55c -> 94c and >=12 79c -> 98c (303k
+# contracts traded), and Schumer >=40 30c -> 6c. Our 25 fills since 11/28
+# (3,218 contracts) were -$257 at the 11/30 mids, -$205 of it one 00:46 ET
+# 11/28 fill (461 Van Hollen >=16 sold at 50c). Over 11/14-11/29 the two made
+# $255 of modelled rewards and -$142 trading (the day archive), and under $10
+# of rewards was left before the cutoff. Standard block semantics: resting
+# quotes cancelled, no wind-down orders, the 16 held positions ride to
+# settlement; a later event of either series stays out too.
+# IMM_LEADER_VOTES_STOP=0 quotes them again.
+LEADER_VOTES_STOP = os.environ.get("IMM_LEADER_VOTES_STOP", "1") == "1"
+LEADER_VOTES_STOP_SERIES: Tuple[str, ...] = ("KXSCHUMERVOTES", "KXVANHOLLENVOTES")
+if LEADER_VOTES_STOP:
+    SERIES_BLOCK_PATTERNS = SERIES_BLOCK_PATTERNS + tuple(
+        re.compile(s) for s in LEADER_VOTES_STOP_SERIES)
 # ENDORSEMENTS (Jack 2026-11-26: "going forward, endorsements like
 # KXMACRONENDORSE27-27APR18 should not quote as part of politics since they
 # can be picked off easily"). An endorsement is one announcement -- a post, a
@@ -16540,6 +16559,8 @@ _CONFIG_CODE_KNOBS = (
     "NAMED_EVENTS_ENABLE", "NAMED_EVENTS",
     # KXOPENSOURCESHARE stopped (2026-11-29)
     "VERCEL_OSS_STOP",
+    # the Senate Democratic leader vote counts stopped (2026-11-30)
+    "LEADER_VOTES_STOP", "LEADER_VOTES_STOP_SERIES",
     # correlated exposure groups (2026-11-29)
     "CORR_GROUPS_MODE", "CORR_KINDS", "CORR_GROUP_CAPS",
     # endorsements blocked (2026-11-26)
