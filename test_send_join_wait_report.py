@@ -340,5 +340,104 @@ class TestReport(unittest.TestCase):
         self.assertFalse(os.path.exists(jw.store_path()))
 
 
+class TestHtml(unittest.TestCase):
+    """The HTML part (Jack 2026-11-30: "fix the join wait email ... to be more
+    like the night quotes and cheap books email so its clear and easy to
+    read")."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="imm_join_wait_report_html_")
+        p = mock.patch.object(imm, "STATUS_DIR", self.dir)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _paris(self):
+        with open(os.path.join(self.dir, "join_wait_2026-11-03.jsonl"), "w", encoding="utf-8") as f:
+            for r in (_row(_ts(14, 40, 16)), _row(_ts(14, 41, 5), ev="gone", want=42, rest=42, held=49.0)):
+                f.write(json.dumps(r) + "\n")
+        rows = [(_ts(14, 40, 30), BOOK), (_ts(14, 40, 47), BOOK)]
+        trades = [_tr(_ts(14, 40, 50), 55, "no", 4456)]
+        with mock.patch.object(jw.slr, "day_log_lines",
+                               side_effect=lambda a, b: iter([MODE_LINE, HOLD_LINE])), \
+                mock.patch.object(jw, "_trades", return_value=trades), \
+                mock.patch.object(jw.slr, "mid_now", return_value=45.0):
+            return jw.build_report(date(2026, 11, 3), with_tape=True,
+                                   now=datetime(2026, 11, 4, 13, 0, tzinfo=timezone.utc), rows=rows)
+
+    def test_the_sections_and_the_numbers(self):
+        ctx = self._paris()
+        page = jw.render_html(ctx)
+        for s in ("Join wait: Tue Nov 3 (ET)", ">OK</b>", "Yesterday", "Last 7 days", "Since launch",
+                  "What to watch", "Trades it kept us out of", "The biggest waits", "IMM_JOIN_WAIT=dry"):
+            self.assertIn(s, page)
+        # the day's net, the kept-out $ and the wait's row, as the text part has them
+        self.assertIn("+$400.00", page)
+        self.assertIn("4,000", page)
+        self.assertIn("55c / 43c", page)
+        self.assertIn("$520", page)
+        self.assertIn("must stand 16 min", page)
+        self.assertIn("went away", page)
+        self.assertEqual(ctx["kept_all"], [(400.0, T, "bid", 55, 4000.0)])
+
+    def test_kept_out_rows_merge_by_market_side_and_price(self):
+        kept = [(-54.0, "KXA-1", "bid", 39, 300.0), (-25.0, "KXA-1", "bid", 39, 138.0),
+                (0.56, "KXB-2", "bid", 6, 222.0), (-0.9, "KXA-1", "bid", 39, 5.0),
+                (2.0, "KXA-1", "ask", 39, 10.0)]
+        got = jw.merged_kept(kept)
+        self.assertEqual([(t, s, w, n, k) for t, s, w, n, _v, k in got],
+                         [("KXA-1", "bid", 39, 443.0, 3), ("KXA-1", "ask", 39, 10.0, 1),
+                          ("KXB-2", "bid", 6, 222.0, 1)])
+        self.assertAlmostEqual(got[0][4], -79.9)
+        ctx = self._paris()
+        ctx["kept_all"] = kept
+        page = jw.render_html(ctx)
+        self.assertIn("443", page)
+        self.assertIn("over 3 trades", page)
+        self.assertIn("-$79.90", page)
+
+    def test_a_ticker_is_escaped(self):
+        ctx = self._paris()
+        ctx["top"][0]["ticker"] = "KX<b>BAD"
+        ctx["reasons"] = ["KX<i>X ask waited 3.0 h behind a better price"]
+        page = jw.render_html(ctx)
+        self.assertIn("KX&lt;b&gt;BAD", page)
+        self.assertIn("KX&lt;i&gt;X ask", page)
+        self.assertNotIn("<b>BAD", page)
+        self.assertIn("<li", page)
+
+    def test_a_quiet_day_and_a_dry_mode(self):
+        with mock.patch.object(jw.slr, "day_log_lines", side_effect=lambda a, b: iter([MODE_LINE])):
+            ctx = jw.build_report(date(2026, 11, 3), with_tape=False,
+                                  now=datetime(2026, 11, 4, 13, 0, tzinfo=timezone.utc))
+        page = jw.render_html(ctx)
+        self.assertIn("No waits: no at-ref rung had more than the free $50", page)
+        self.assertIn("None (no waits).", page)
+        self.assertIn("Nothing: none of the WATCH or PROBLEM bars", page)
+        self.assertNotIn("The biggest waits", page)
+        ctx["d"]["mode"] = "dry"
+        self.assertIn("DRY: nothing was held", jw.render_html(ctx))
+
+    def test_main_sends_the_html_part(self):
+        out = os.path.join(self.dir, "page.html")
+        with mock.patch.object(jw.slr, "day_log_lines", side_effect=lambda a, b: iter([MODE_LINE])), \
+                mock.patch.object(jw.slr, "low_priority"), \
+                mock.patch.object(imm, "Alerter") as al:
+            al.return_value.send_message.return_value = True
+            self.assertEqual(jw.main(["--test", "--day", "2026-11-03", "--no-tape", "--html", out]), 0)
+        kw = al.return_value.send_message.call_args.kwargs
+        self.assertTrue(kw["subject"].startswith("[TEST] IMM join wait 11/03"))
+        self.assertIn("Join wait: Tue Nov 3 (ET)", kw["html"])
+        with open(out, encoding="utf-8") as f:
+            self.assertEqual(f.read(), kw["html"])
+        # an HTML that fails to build never costs the email: the text goes alone
+        with mock.patch.object(jw.slr, "day_log_lines", side_effect=lambda a, b: iter([MODE_LINE])), \
+                mock.patch.object(jw.slr, "low_priority"), \
+                mock.patch.object(jw, "render_html", side_effect=ValueError("boom")), \
+                mock.patch.object(imm, "Alerter") as al:
+            al.return_value.send_message.return_value = True
+            self.assertEqual(jw.main(["--test", "--day", "2026-11-03", "--no-tape"]), 0)
+        self.assertIsNone(al.return_value.send_message.call_args.kwargs["html"])
+
+
 if __name__ == "__main__":
     unittest.main()
