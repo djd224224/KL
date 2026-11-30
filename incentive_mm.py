@@ -2581,6 +2581,9 @@ def hour_size_mult(series: str, now_utc: datetime) -> float:
         return 1.0
     if globals().get("home_x1", lambda s, t: False)(series, now_utc.timestamp()):
         return 1.0
+    # a named event in its weekday 1x hours (NAMED_EVENT_DAY_SIZE, 2026-11-30)
+    if globals().get("named_event_day_mult", lambda s, n=None: None)(series, now_utc) is not None:
+        return 1.0
     m = _hour_window_mult(series, now_utc) * saturday_size_mult(series, now_utc)
     # a TRUMPSAY-group event's dated size (TWK_SAY_EVENT_SIZE: the GTA VI album
     # x3 to its program's end, 2026-11-01)
@@ -2892,6 +2895,12 @@ def applied_mention_mult(series: str) -> float:
         # ...x3 in place of the family x2 on an election no wave lists (to 12/04)
         if series in _near_election["series"] and near_election_on():
             m *= NEAR_ELECTION_SIZE_MULT / ov.size_mult
+        # ...a named event's day multiple in place of its named one, in its
+        # weekday hours (NAMED_EVENT_DAY_SIZE: KX30YMORTW-26DEC03 x1 08-20 ET,
+        # 2026-11-30)
+        _dm = globals().get("named_event_day_mult", lambda s, n=None: None)(series)
+        if _dm is not None and ov.size_mult > 0:
+            m *= _dm / ov.size_mult
     # ...an international rain daily's base (RAIN_DAILY_INTL_BASE, 2026-10-31)
     m *= rain_daily_intl_base_mult(series)
     # ...and the base size split test's half (SIZE_TEST_MULT, 2026-10-26)
@@ -10943,6 +10952,45 @@ def named_event_stop(event_ticker: str) -> Optional[datetime]:
     ev = named_event_of(event_ticker)
     return None if ev is None else NAMED_EVENTS[ev][1]
 
+
+# ...AT 1x IN WEEKDAY HOURS (Jack 2026-11-30: "KX30YMORTW-26DEC03 should
+# cutdown size to 1x during weekday hours 8am - 8pm"). A named event listed
+# here rests at its day multiple, Monday-Friday ET, from the first ET hour
+# (inclusive) to the second (exclusive): 08:00-19:59 ET. The multiple is the
+# event's WHOLE size, as in a Carbon Arc landing window or Zillow's
+# pre-release x1: in place of its named multiple (applied_mention_mult: the
+# rungs, the per-market and per-event caps and the skew knees step down
+# together and back up at 20:00), with no hour-of-day / Saturday multiplier
+# (hour_size_mult) and no per-market boost -- near-cliff, yield, RT / Vercel /
+# Art floor boosts (_market_size_mult). Outside the window the event keeps
+# its named multiple and the hour window, as before. On 11/30 13:34Z (08:34
+# ET, the global window's x3 hour on top of the named x3) the weekly rested
+# 135-147-lot rungs and a buyer took T7.11's 146-lot ask at 71c. The window
+# is per SERIES like the multiple (the weekly's other events stay blocked).
+# A position held over the 1x cap quotes only its reducing side until 20:00.
+# IMM_NAMED_EVENT_DAY_SIZE=0 (or IMM_NAMED_EVENTS=0) turns it off.
+NAMED_EVENT_DAY_SIZE_ENABLE = os.environ.get("IMM_NAMED_EVENT_DAY_SIZE", "1") == "1"
+NAMED_EVENT_DAY_SIZE: Dict[str, Tuple[float, int, int]] = {
+    # event ticker: (size multiple, from ET hour incl., to ET hour excl.), Mon-Fri ET
+    "KX30YMORTW-26DEC03": (1.0, 8, 20),
+}
+
+
+def named_event_day_mult(series: str, now_utc: Optional[datetime] = None) -> Optional[float]:
+    """The day multiple of a NAMED EVENT of `series` while inside its
+    NAMED_EVENT_DAY_SIZE window (an ET weekday, from-hour <= hour < to-hour),
+    else None (and None with either switch off)."""
+    if not (NAMED_EVENTS_ENABLE and NAMED_EVENT_DAY_SIZE_ENABLE and NAMED_EVENT_DAY_SIZE):
+        return None
+    now = now_utc if now_utc is not None else datetime.fromtimestamp(time.time(), timezone.utc)
+    et = now.astimezone(ET)
+    if et.weekday() >= 5:
+        return None
+    for ev, (mult, lo, hi) in NAMED_EVENT_DAY_SIZE.items():
+        if ev in NAMED_EVENTS and ev.split("-")[0] == series and lo <= et.hour < hi:
+            return float(mult)
+    return None
+
 # FULL FREEZE by EXACT series (Jack 2026-07-29 am: "stop quoting COMPANY
 # events" — escalates the 7/28 run-off to zero orders; positions ride to
 # settlement per the standing freeze rule). EXACT matching, not prefix:
@@ -16557,6 +16605,8 @@ _CONFIG_CODE_KNOBS = (
     "MORT_FAIR_REFRESH_SECS", "MORT_CUTOFF_BUFFER_DAYS", "MORT_SIZE_MULT",
     # hand-named events (2026-11-26)
     "NAMED_EVENTS_ENABLE", "NAMED_EVENTS",
+    # ...at 1x in weekday hours (2026-11-30)
+    "NAMED_EVENT_DAY_SIZE_ENABLE", "NAMED_EVENT_DAY_SIZE",
     # KXOPENSOURCESHARE stopped (2026-11-29)
     "VERCEL_OSS_STOP",
     # the Senate Democratic leader vote counts stopped (2026-11-30)
@@ -39482,6 +39532,8 @@ class IncentiveMarketMaker:
             return 1.0
         if home_x1(series_of(ticker)):          # (Zillow's PRE-RELEASE WINDOW: x1)
             return 1.0
+        if named_event_day_mult(series_of(ticker)) is not None:   # (NAMED_EVENT_DAY_SIZE: x1)
+            return 1.0
         return (max(self._near_cliff_size_mult(ticker), self._rt_floor_boost.get(ticker, 1.0),
                     self._vercel_boost_mult(ticker), self._art_boost_mult(ticker))
                 * self._yield_size_mult(ticker)
@@ -52683,7 +52735,11 @@ class IncentiveMarketMaker:
             log("named events (2026-11-26): " + "; ".join(
                 f"{ev} x{m:g} {lo}-{hi}c to {stop:%m/%d %H:%M}Z"
                 for ev, (m, stop, lo, hi) in sorted(NAMED_EVENTS.items()))
-                + " -- past the pattern block and the allowlist, no leads")
+                + " -- past the pattern block and the allowlist, no leads"
+                + "".join(f"; {ev} x{dm:g} (whole size: no hour / boost) Mon-Fri "
+                          f"{h0:02d}:00-{h1:02d}:00 ET (2026-11-30)"
+                          for ev, (dm, h0, h1) in sorted(NAMED_EVENT_DAY_SIZE.items())
+                          if NAMED_EVENT_DAY_SIZE_ENABLE and ev in NAMED_EVENTS))
         if ENDORSE_BLOCK:
             log("endorsements blocked (2026-11-26): every series named *ENDORSE* and "
                 f"{len(ENDORSE_TITLE_SERIES)} named 'Will X endorse Y?' series "

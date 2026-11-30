@@ -53319,6 +53319,64 @@ class TestNamedEvents(unittest.TestCase):
         with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
             self.assertEqual(f("KX30YMORTW", self.EV, tdate, close_time=close), tdate)
 
+    def test_the_weekly_is_1x_in_weekday_hours_8_to_20_et(self):
+        """Jack 2026-11-30: "KX30YMORTW-26DEC03 should cutdown size to 1x
+        during weekday hours 8am - 8pm" -- the whole size, Mon-Fri 08:00-19:59
+        ET; the named x3 and the hour window outside it."""
+        utc = timezone.utc
+        S = "KX30YMORTW"
+
+        def at(t):
+            with mock.patch.object(imm.time, "time", lambda: t.timestamp()), \
+                    mock.patch.object(imm, "series_levels", lambda s: [(0, 20)]):
+                return (imm.named_event_day_mult(S, t), imm.hour_size_mult(S, t),
+                        imm.applied_mention_mult(S), imm.hour_scaled_levels(S, t),
+                        imm.named_event_day_mult(S))
+        inside = (datetime(2026, 11, 30, 13, 0, tzinfo=utc),     # Mon 08:00 ET
+                  datetime(2026, 11, 30, 15, 0, tzinfo=utc),     # Mon 10:00 ET
+                  datetime(2026, 12, 1, 0, 59, tzinfo=utc),      # Mon 19:59 ET
+                  datetime(2026, 12, 1, 13, 30, tzinfo=utc))     # Tue 08:30 ET
+        for t in inside:
+            day, hour, fam, lv, day_clock = at(t)
+            self.assertEqual((day, day_clock), (1.0, 1.0), t)
+            self.assertEqual((hour, fam), (1.0, 1.0), t)
+            self.assertEqual(lv, [(0, 20)], t)
+        outside = (datetime(2026, 11, 30, 12, 59, tzinfo=utc),   # Mon 07:59 ET
+                   datetime(2026, 12, 1, 1, 0, tzinfo=utc),      # Mon 20:00 ET
+                   datetime(2026, 12, 5, 15, 0, tzinfo=utc),     # Sat 10:00 ET
+                   datetime(2026, 12, 6, 15, 0, tzinfo=utc))     # Sun 10:00 ET
+        for t in outside:
+            day, hour, fam, lv, day_clock = at(t)
+            self.assertIsNone(day, t)
+            self.assertIsNone(day_clock, t)
+            self.assertEqual(fam, 3.0, t)
+            self.assertEqual(lv, [(0, max(1, int(20 * 3.0 * hour + 0.5)))], t)
+        # the per-market cap steps down with the rungs (x3 -> x1)
+        mon10 = datetime(2026, 11, 30, 15, 0, tzinfo=utc)
+        mon21 = datetime(2026, 12, 1, 2, 0, tzinfo=utc)
+        with mock.patch.object(imm.time, "time", lambda: mon10.timestamp()):
+            cap_in = imm.series_max_position(S, mon10)
+        with mock.patch.object(imm.time, "time", lambda: mon21.timestamp()):
+            cap_out = imm.series_max_position(S, mon21)
+        self.assertAlmostEqual(cap_out, 3.0 * cap_in)
+        # ...and no per-market boost (near-cliff, yield, floor boosts) in the window
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot._rt_floor_boost[self.T] = 2.0
+        with mock.patch.object(imm.time, "time", lambda: mon10.timestamp()):
+            self.assertEqual(bot._market_size_mult(self.T), 1.0)
+        with mock.patch.object(imm.time, "time", lambda: mon21.timestamp()):
+            self.assertEqual(bot._market_size_mult(self.T), 2.0)
+        # the franchise event is not in the window table: x3 at 10:00 ET Monday
+        with mock.patch.object(imm.time, "time", lambda: mon10.timestamp()):
+            self.assertIsNone(imm.named_event_day_mult("KXNBAFRANCHISECOST", mon10))
+            self.assertEqual(imm.applied_mention_mult("KXNBAFRANCHISECOST"), 3.0)
+        # either switch off: the named x3 at every hour
+        for k in ("NAMED_EVENT_DAY_SIZE_ENABLE", "NAMED_EVENTS_ENABLE"):
+            with mock.patch.object(imm, k, False):
+                self.assertIsNone(imm.named_event_day_mult(S, mon10), k)
+        for k in ("NAMED_EVENT_DAY_SIZE_ENABLE", "NAMED_EVENT_DAY_SIZE"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
     def test_they_lead_of_neither_kind(self):
         bot = IncentiveMarketMaker(client=FakeClient(), live=False)
         for ev, t, series, sibs in (
