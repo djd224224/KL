@@ -9606,9 +9606,13 @@ class TestRtLadderLean(unittest.TestCase):
 
     def test_the_defaults_and_the_split(self):
         self.assertTrue(imm.RT_LADDER_LEAN)
-        self.assertEqual(imm.RT_LADDER_LOW_MULTS, (1.0, 1.0))
-        self.assertEqual(imm.RT_LADDER_UPPER_MULTS, (0.75, 2.25))
-        for k in ("RT_LADDER_LEAN", "RT_LADDER_LOW_MULTS", "RT_LADDER_UPPER_MULTS"):
+        # Jack 2026-11-30: "Bottom bids: from 1x to 1.5x. Middle and top asks:
+        # from 2.25x to 3x"
+        self.assertEqual(imm.RT_LADDER_LOW_MULTS, (1.5, 1.0))
+        self.assertEqual(imm.RT_LADDER_UPPER_MULTS, (0.75, 3.0))
+        self.assertTrue(imm.RT_WINNER_KNEE)
+        for k in ("RT_LADDER_LEAN", "RT_LADDER_LOW_MULTS", "RT_LADDER_UPPER_MULTS",
+                  "RT_WINNER_KNEE"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         f = imm.rt_ladder_third_of
         self.assertEqual([f(i, 9) for i in range(9)], [0, 0, 0, 1, 1, 1, 2, 2, 2])
@@ -9646,9 +9650,9 @@ class TestRtLadderLean(unittest.TestCase):
         self._write()
         m = imm.market_side_mults
         for k in (45, 50, 55):
-            self.assertEqual(m(f"{self.EV}-{k}"), (1.0, 1.0), k)
+            self.assertEqual(m(f"{self.EV}-{k}"), (1.5, 1.0), k)
         for k in (60, 65, 70, 75, 80, 85):
-            self.assertEqual(m(f"{self.EV}-{k}"), (0.75, 2.25), k)
+            self.assertEqual(m(f"{self.EV}-{k}"), (0.75, 3.0), k)
         # a film or strike the feed does not list: the family lean
         self.assertEqual(m("KXRT-ZZQ-80"), (0.75, 1.5))
         self.assertEqual(m(f"{self.EV}-99"), (0.75, 1.5))
@@ -9657,8 +9661,8 @@ class TestRtLadderLean(unittest.TestCase):
         self.assertEqual(m("KXHIGHNY-26NOV24-T50"), (1.0, 1.0))
         # side_size_mults carries it (the estimator, the floor projection)
         now = utc(2026, 11, 23, 15, 0)
-        self.assertEqual(imm.side_size_mults(f"{self.EV}-80", now), (0.75, 2.25))
-        self.assertEqual(imm.side_size_mults(f"{self.EV}-45", now), (1.0, 1.0))
+        self.assertEqual(imm.side_size_mults(f"{self.EV}-80", now), (0.75, 3.0))
+        self.assertEqual(imm.side_size_mults(f"{self.EV}-45", now), (1.5, 1.0))
 
     def test_the_switches(self):
         self._write()
@@ -9692,9 +9696,13 @@ class TestRtLadderLean(unittest.TestCase):
         client.books[t] = {"orderbook_fp": {"yes_dollars": lv, "no_dollars": lv}}
         return IncentiveMarketMaker(client=client, live=False)
 
-    def _rest(self, t, lean=True):
+    def _rest(self, t, lean=True, pos=0.0, knee=True):
         bot = self._bot(t)
+        if pos:
+            bot.client.positions[t] = pos
+            bot.pnl.pos[t] = pos                     # ours, not a manual trade
         with mock.patch.object(imm, "RT_LADDER_LEAN", lean), \
+                mock.patch.object(imm, "RT_WINNER_KNEE", knee), \
                 mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 0.0):
             bot.run_cycle()
         self.assertIn(t, bot.state.selected)
@@ -9710,11 +9718,55 @@ class TestRtLadderLean(unittest.TestCase):
         before = self._rest(top, lean=False)          # the family lean: 0.75 / 1.5
         self.assertGreater(before["ask"], before["bid"])
         b, a = before["bid"] / 0.75, before["ask"] / 1.5     # the plain sides
-        # a top-third strike: bids as before, asks x1.5 -> x2.25 --
-        # and the placement guard lets the x2.25 ask rest
-        self.assertEqual(self._rest(top), {"bid": before["bid"], "ask": round(2.25 * a)})
-        # a bottom-third strike rests flat
-        self.assertEqual(self._rest(low), {"bid": round(b), "ask": round(a)})
+        # a top-third strike: bids as before, asks x1.5 -> x3 --
+        # and the placement guard lets the x3 ask rest
+        self.assertEqual(self._rest(top), {"bid": before["bid"], "ask": round(3.0 * a)})
+        # a bottom-third strike: bids x1.5, asks flat
+        self.assertEqual(self._rest(low), {"bid": round(1.5 * b), "ask": round(a)})
+
+    def test_the_winner_sides(self):
+        """Jack 2026-11-30: "let the winning sides grow past 180 ... up to the
+        existing 450-per-strike cap": bottom-third bids, middle/top asks."""
+        self._write()
+        w = imm.rt_winner_side
+        for k in (45, 50, 55):
+            self.assertEqual((w(f"{self.EV}-{k}", "bid"), w(f"{self.EV}-{k}", "ask")),
+                             (True, False), k)
+        for k in (60, 65, 70, 75, 80, 85):
+            self.assertEqual((w(f"{self.EV}-{k}", "bid"), w(f"{self.EV}-{k}", "ask")),
+                             (False, True), k)
+        # unranked, another series, or switched off: no winner
+        self.assertFalse(w("KXRT-ZZQ-80", "ask"))
+        self.assertFalse(w("KXHIGHNY-26NOV24-T50", "bid"))
+        for name in ("RT_WINNER_KNEE", "RT_LADDER_LEAN"):
+            with mock.patch.object(imm, name, False):
+                self.assertFalse(w(f"{self.EV}-80", "ask"), name)
+        with mock.patch.dict(imm.SIDE_MULT_SERIES, {"KXRT": (0.25, 0.5)}):
+            self.assertFalse(w(f"{self.EV}-80", "ask"))
+        # the knee itself: halved past the soft knee, not pulled at the hard
+        self.assertEqual(imm.skewed_side_room(300, -200, True, side_max=300,
+                                              soft=90.0, hard=float("inf")), 150)
+        self.assertEqual(imm.skewed_side_room(300, -200, True, side_max=300,
+                                              soft=90.0, hard=180.0), 0.0)
+
+    def test_the_quote_loop_lets_winners_past_the_hard_knee(self):
+        self._write()
+        top, mid, low = f"{self.EV}-80", f"{self.EV}-65", f"{self.EV}-50"
+        soft, hard = imm.skew_knees("KXRT", imm.applied_mention_mult("KXRT"))
+        cap = imm.series_max_position("KXRT")
+        p = hard + 20                            # past the hard knee, inside the cap
+        self.assertLess(p, cap)
+        # a top-third strike SHORT past the knee: its asks (a winner) still rest
+        self.assertGreater(self._rest(top, pos=-p)["ask"], 0)
+        self.assertEqual(self._rest(top, pos=-p, knee=False)["ask"], 0)
+        # a bottom-third strike LONG past the knee: its bids (a winner) still rest
+        self.assertGreater(self._rest(low, pos=p)["bid"], 0)
+        self.assertEqual(self._rest(low, pos=p, knee=False)["bid"], 0)
+        # the losing sides keep the knee: a middle strike's bids long, a bottom ask short
+        self.assertEqual(self._rest(mid, pos=p)["bid"], 0)
+        self.assertEqual(self._rest(low, pos=-p)["ask"], 0)
+        # the strike cap still stops a winner
+        self.assertEqual(self._rest(top, pos=-cap)["ask"], 0)
 
 
 class TestEventLongshotCut(unittest.TestCase):

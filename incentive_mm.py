@@ -16639,7 +16639,7 @@ _CONFIG_CODE_KNOBS = (
     "SIDE_MULT_SERIES",                          # Trump mentions side sizes (2026-10-22/27/29)
     "FAMILY_SIDE_LEANS",                         # family 1.5x / 0.75x side leans (2026-10-22)
     "RT_LADDER_LEAN", "RT_LADDER_LOW_MULTS",     # the RT ladder lean (2026-11-23)
-    "RT_LADDER_UPPER_MULTS",
+    "RT_LADDER_UPPER_MULTS", "RT_WINNER_KNEE",   # ...and its winner knee (2026-11-30)
     "LONGSHOT_MULT", "LONGSHOT_BID_BELOW",       # the event long-shot cut (2026-10-22)
     "LONGSHOT_ASK_FROM", "LONGSHOT_FAMILIES",
     "SIZE_TEST_MULT", "SIZE_TEST_FROM", "SIZE_TEST_DAYS",   # base size split test (2026-10-26)
@@ -22181,6 +22181,14 @@ def series_side_mults(series: str) -> Tuple[float, float]:
 # short-YES position cap still bounds each ask. IMM_RT_LADDER_LEAN=0 turns it
 # off (the family lean everywhere again); IMM_RT_LADDER_LOW / _UPPER = "bid:ask"
 # set the multipliers.
+# 2026-11-30 (Jack: "Bottom bids: from 1x to 1.5x. Middle and top asks: from
+# 2.25x to 3x"), on the scale-up read: since the 11/23 lean, per day, the
+# bot's daytime reward estimate against the fills at marks ran top asks
+# $29.5 / -$2.0, middle asks $15.4 / -$4.4, bottom bids $7.2 / -$6.3 (and to
+# settlement the 37-film study: bottom bids +23.8c, middle+top asks +7.4c).
+# Bottom-third bids x1 -> x1.5, middle and top asks x2.25 -> x3; the other two
+# sides unchanged. THE WINNER KNEE (below) lets those same two sides grow past
+# the hard skew knee.
 def _side_pair_env(name: str, default: Tuple[float, float]) -> Tuple[float, float]:
     """A "bid:ask" pair of non-negative multipliers from the environment."""
     try:
@@ -22191,9 +22199,23 @@ def _side_pair_env(name: str, default: Tuple[float, float]) -> Tuple[float, floa
 
 
 RT_LADDER_LEAN = os.environ.get("IMM_RT_LADDER_LEAN", "1") == "1"
-RT_LADDER_LOW_MULTS = _side_pair_env("IMM_RT_LADDER_LOW", (1.0, 1.0))
-RT_LADDER_UPPER_MULTS = _side_pair_env("IMM_RT_LADDER_UPPER", (0.75, 2.25))
+RT_LADDER_LOW_MULTS = _side_pair_env("IMM_RT_LADDER_LOW", (1.5, 1.0))      # (1, 1) until 11/30
+RT_LADDER_UPPER_MULTS = _side_pair_env("IMM_RT_LADDER_UPPER", (0.75, 3.0))  # (0.75, 2.25) until 11/30
 RT_LADDER_MIN_STRIKES = 3
+# THE WINNER KNEE (Jack 2026-11-30: "let the winning sides grow past 180 ...
+# up to the existing 450-per-strike cap"). The hard skew knee (SKEW_HARD x the
+# family's x3 = 180 for KXRT) pulls the side that adds to a position; on 11/30
+# 18 of 43 quoted KXRT strikes were one-sided there, 8 of them on the sides
+# the ladder study says win: bottom-third bids (ANG-45, AVE-60, JUM-45,
+# ZER-45) and middle/top asks (JUM-75, ZER-65, ZER-75; DUNE-90 at the 450
+# cap). Those two sides (rt_winner_side) are no longer pulled at the hard
+# knee: past the soft knee (90) they stay halved, as before, until the
+# strike's position cap (series_max_position: 450) stops them. The losing
+# sides -- bottom asks, middle/top bids -- keep both knees. The depth study
+# (rt_study/rt_depth.py, 11/23) is the risk: middle+top asks adding at 180+
+# ran -5.4c a contract (I Play Rocky, a runaway film, -$944 of it; +21.5c
+# without it), bottom bids +32.4c. IMM_RT_WINNER_KNEE=0 turns it off.
+RT_WINNER_KNEE = os.environ.get("IMM_RT_WINNER_KNEE", "1") == "1"
 
 
 def rt_ladder_third_of(rank: int, n: int) -> int:
@@ -22218,6 +22240,23 @@ def market_side_mults(ticker: str) -> Tuple[float, float]:
         if third is not None:
             return RT_LADDER_LOW_MULTS if third == 0 else RT_LADDER_UPPER_MULTS
     return series_side_mults(series)
+
+
+def rt_winner_side(ticker: str, side: str) -> bool:
+    """THE WINNER KNEE: whether `side` ("bid" / "ask") of this KXRT strike is
+    one the ladder study says wins -- a bottom-third bid or a middle/top-third
+    ask -- and so is not pulled at the hard skew knee. False for any other
+    series, a strike the RT feed does not rank, or with the lean or the knee
+    switched off."""
+    if not (RT_WINNER_KNEE and RT_LADDER_LEAN):
+        return False
+    series = series_of(ticker)
+    if series not in RT_FAIR_SERIES or series in SIDE_MULT_SERIES:
+        return False
+    third = rt_ladder_third(ticker)
+    if third is None:
+        return False
+    return side == ("bid" if third == 0 else "ask")
 
 
 # EVENT LONG-SHOT CUT (Jack 2026-10-22: "1, and give me email report", after
@@ -48373,12 +48412,15 @@ class IncentiveMarketMaker:
             room_sell = min(pos_room_sell, share_sell, side_max_ask)
             fam_m = applied_mention_mult(meta.series) * home_far_mult(t)
             sk_soft, sk_hard = skew_knees(meta.series, fam_m)
+            # THE WINNER KNEE: a KXRT side the ladder study says wins is not
+            # pulled at the hard knee (halved past the soft one; the strike's
+            # position cap in pos_room_* stops it)
             room_buy = skewed_side_room(room_buy, skew_b, accumulating=skew_b > 0,
-                                        side_max=side_max_bid,
-                                        soft=sk_soft, hard=sk_hard)
+                                        side_max=side_max_bid, soft=sk_soft,
+                                        hard=math.inf if rt_winner_side(t, "bid") else sk_hard)
             room_sell = skewed_side_room(room_sell, skew_a, accumulating=skew_a < 0,
-                                         side_max=side_max_ask,
-                                         soft=sk_soft, hard=sk_hard)
+                                         side_max=side_max_ask, soft=sk_soft,
+                                         hard=math.inf if rt_winner_side(t, "ask") else sk_hard)
             # CORRELATED EXPOSURE GROUPS: the side that adds to a group's stress
             # rests no more than the room the group has left at this market's
             # move per contract -- nothing at the cap. A close of this market's
@@ -53888,7 +53930,10 @@ class IncentiveMarketMaker:
             log(f"RT ladder lean (2026-11-23): KXRT bottom-third strikes bids x{_rlb:g} / "
                 f"asks x{_rla:g}, middle and top thirds bids x{_rub:g} / asks x{_rua:g} "
                 f"(thirds of each film's ladder in rt_fair.json; a strike it does not "
-                f"list keeps the family lean); caps unchanged")
+                f"list keeps the family lean); caps unchanged; winner knee "
+                + ("ON (bottom bids and middle/top asks not pulled at the hard skew knee, "
+                   "halved past the soft one, to the strike cap; 2026-11-30)"
+                   if RT_WINNER_KNEE else "off"))
         if LONGSHOT_MULT != 1.0 and LONGSHOT_FAMILIES:
             log(f"event long-shot cut (2026-10-22): {', '.join(sorted(LONGSHOT_FAMILIES))} -- "
                 f"bids x{LONGSHOT_MULT:g} while the YES mid is under {LONGSHOT_BID_BELOW:g}c, "

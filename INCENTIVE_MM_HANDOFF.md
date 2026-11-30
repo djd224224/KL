@@ -11416,3 +11416,20 @@ Jack: "yes check it" (The Weather Company vs IEM), then "Yes, turn it off".
   - Weather Underground's KPDX hourly matched IEM's hour for hour on 7 of 7 near-threshold weekdays (Dec 2025 - Feb 2026).
   - Kalshi set the ranges from 30 years of hourly records. Portland's 30-61 reaches the 2008-2010 seasons (56-64), inflated by 0.01-0.02 hourly readings on officially dry days that Weather Underground shows too; since 2012 Portland ran 28-49.
 - **Effect:** the fairs move to the model's (on 11/30 Portland ~39c -> ~25c; a dozen cities 4-7c). More cities sit more than 10c from 50c, so if the books open near the range middles the gate stands more of them aside.
+
+### 2026-11-30 — KXRT: bottom bids x1.5, middle/top asks x3, winner knee
+
+Jack: "Bottom bids: from 1x to 1.5x. Middle and top asks: from 2.25x to 3x. let the winning sides grow past 180 ... up to the existing 450-per-strike cap ^implement these".
+
+- **Sizes:** `RT_LADDER_LOW_MULTS` (1, 1) -> (1.5, 1); `RT_LADDER_UPPER_MULTS` (0.75, 2.25) -> (0.75, 3). Middle/top bids (0.75) and bottom asks (1) are unchanged: Jack took those two sizes and not the cuts to the losing sides.
+- **Winner knee** (`rt_winner_side`, `RT_WINNER_KNEE`, env `IMM_RT_WINNER_KNEE=0` turns it off with a -Task restart):
+  - a bottom-third bid or a middle/top-third ask is no longer pulled at the hard skew knee (SKEW_HARD x3 = 180 for KXRT);
+  - past the soft knee (90) it stays halved, as before, until the strike's position cap (`series_max_position`, 450) stops it;
+  - the losing sides keep both knees.
+- **Why** (the 11/30 scale-up read):
+  - Per day since the 11/23 lean, the daytime reward estimate against fills at marks ran top asks $29.5 / -$2.0, middle asks $15.4 / -$4.4, bottom bids $7.2 / -$6.3, and middle bids $5.2 / -$29.4.
+  - 18 of 43 quoted strikes were one-sided at the hard knee, 8 of them on winning sides.
+- **Risk:**
+  - The depth study (11/23): middle+top asks adding at 180+ -5.4c a contract (I Play Rocky's runaway -$944; +21.5c without it), bottom bids +32.4c.
+  - A runaway film can now take short YES on its middle/top strikes to 450 each. The film cap (5,000 net) still holds.
+- **To judge it:** fills by side x third since this commit, to settlement (`run-logs/incentive-mm/report_tools/rt_study/`), against the 11/23-11/30 week.
