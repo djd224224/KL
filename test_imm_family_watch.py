@@ -132,6 +132,11 @@ class TestPoliticsNewsOutIsOnPurpose(unittest.TestCase):
     news-driven is kept out on purpose -- DON'T QUOTE, never a fix."""
 
     def test_an_out_series_is_dont_quote(self):
+        # the out-for-good kind (no "until"): IMM_POLITICS_NEWS_PAUSE_H=0, the
+        # mode before 2026-11-30; a pause reads as paused (test below)
+        p = mock.patch.object(imm, "POLITICS_NEWS_PAUSE_H", 0.0)
+        p.start()
+        self.addCleanup(p.stop)
         path = imm.politics_news_paths()[0]
         self.assertTrue(path.startswith(_sandbox["tmp"]))
         with open(path, "w", encoding="utf-8") as f:

@@ -101,13 +101,17 @@ class _Client:
 
 
 class TestReview(unittest.TestCase):
+    PAUSE_H = 0.0          # out for good, the rule as built on 11/28
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="polnews_")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         for p in (mock.patch.object(imm, "STATUS_DIR", self.tmp),
                   mock.patch.object(imm, "POLITICS_AUTO", True),
-                  mock.patch.object(imm, "POLITICS_NEWS_GUARD", True)):
+                  mock.patch.object(imm, "POLITICS_NEWS_GUARD", True),
+                  # the review as built on 11/28: out for good
+                  # (IMM_POLITICS_NEWS_PAUSE_H=0); TestReviewPause has the pause
+                  mock.patch.object(imm, "POLITICS_NEWS_PAUSE_H", self.PAUSE_H)):
             p.start()
             self.addCleanup(p.stop)
 
@@ -228,6 +232,48 @@ class TestReview(unittest.TestCase):
         down = _Down(self.client.markets, self.client.tapes)
         self.assertEqual(sorted(pn.review(down, NOW)), ["KXC", "KXD"])
         self.assertEqual(sorted(pn.review(self.client, NOW + 60)), ["KXA"])
+
+
+class TestReviewPause(unittest.TestCase):
+    """POLITICS: A 3-HOUR PAUSE, NOT OUT FOR GOOD (Jack 2026-11-30: "yes" to
+    "Switch the Politics rule from out-for-good to a 3-hour pause?"): fresh
+    evidence pauses a member 3h from the run; evidence older than 3h, a close
+    and the bot's old out-for-good entry do not; a pause sends no email and
+    leaves the file once it has run out. TestReview's fixture."""
+    PAUSE_H = 3.0
+    setUp = TestReview.setUp
+
+    def test_fresh_evidence_pauses_a_member_3h(self):
+        # KXC: an adding fill-out an hour ago (the fixture's other one is a day old)
+        with open(os.path.join(self.tmp, "fills_2026-11-28.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": NOW - 3600, "ticker": "KXC-26NOV", "series": "KXC",
+                                "count": 60.0, "our_left_before": 60.0, "our_book_side": "bid",
+                                "our_price_cents": 18, "pos_before": 60.0, "pos_after": 120.0,
+                                "is_taker": False}) + "\n")
+        got = pn.review(self.client, NOW)
+        self.assertEqual(sorted(got), ["KXA", "KXC"])
+        self.assertEqual((got["KXA"]["source"], got["KXA"]["until"]),
+                         ("tape (pause)", "2026-11-28T17:15:00+00:00"))
+        self.assertEqual((got["KXC"]["source"], got["KXC"]["until"], got["KXC"]["qualify_ts"]),
+                         ("fill (sink, pause)", "2026-11-28T17:15:00+00:00", NOW - 3600))
+        self.assertIn("paused 3h to 2026-11-28 17:15Z", got["KXC"]["why"])
+        self.assertEqual(self.sent, [])                         # a pause sends no email
+        # KXD's entry in the bot's file is the old out-for-good kind (no
+        # "until", 10:00Z): over 3h after its "at", so KXD quotes
+        for s, out in (("KXA", True), ("KXB", False), ("KXC", True), ("KXD", False)):
+            self.assertEqual(imm.politics_news_out(s, now_ts=NOW) is not None, out, s)
+        self.assertIsNone(imm.politics_news_out("KXA", now_ts=NOW + 3 * 3600 + 1))
+        # the same evidence half an hour on: no fresh pause
+        self.assertEqual(pn.review(self.client, NOW + 1800), {})
+        # past the pauses: nothing new, and both leave the file
+        self.assertEqual(pn.review(self.client, NOW + 4 * 3600), {})
+        with open(imm.politics_news_paths()[0], encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["series"], {})
+        self.assertEqual(self.sent, [])
+
+    def test_the_switch_back_is_out_for_good(self):
+        with mock.patch.object(imm, "POLITICS_NEWS_PAUSE_H", 0.0):
+            self.assertEqual(sorted(pn.review(self.client, NOW, dry=True)), ["KXA", "KXC", "KXD"])
 
 
 if __name__ == "__main__":

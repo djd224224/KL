@@ -30,6 +30,9 @@ class _OutList(unittest.TestCase):
         for p in (mock.patch.object(imm, "STATUS_DIR", self.tmp),
                   mock.patch.object(imm, "POLITICS_NEWS_GUARD", True),
                   mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset()),
+                  # these fixtures are the out-for-good list (no "until"):
+                  # IMM_POLITICS_NEWS_PAUSE_H=0, the mode before 2026-11-30
+                  mock.patch.object(imm, "POLITICS_NEWS_PAUSE_H", 0.0),
                   # the launcher's switches are read once a process: not the box's here
                   mock.patch.dict(imm._politics_news_state, {"launcher": True, "mtimes": (None, None)}),
                   mock.patch.dict(imm.POLITICS_NEWS_OUT, {}, clear=True),

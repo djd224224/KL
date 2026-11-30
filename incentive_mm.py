@@ -13506,6 +13506,21 @@ POLITICS_NEWS_TAKER_SHARE = _env_float("IMM_POLITICS_NEWS_TAKER_SHARE", 0.6)
 POLITICS_NEWS_HOLD_FRAC = _env_float("IMM_POLITICS_NEWS_HOLD_FRAC", 0.5)
 POLITICS_NEWS_LOOKBACK_DAYS = _env_float("IMM_POLITICS_NEWS_LOOKBACK_DAYS", 30.0)
 POLITICS_NEWS_FILL_MIN_CT = _env_float("IMM_POLITICS_NEWS_FILL_MIN_CT", 10.0)
+# A 3-HOUR PAUSE, NOT OUT FOR GOOD (Jack 2026-11-30: "yes" to "Switch the
+# Politics rule from out-for-good to a 3-hour pause?"). Either evidence above
+# now pauses the series for POLITICS_NEWS_PAUSE_H hours -- an out-list entry
+# with an "until" (the bot's at the fill, the watch's from its run) -- and a
+# later piece of evidence starts a fresh pause. Replayed on the family's own
+# 10/01-11/27 (70 series; both triggers; rewards modelled, fills marked to the
+# 11/30 mid or result): out for good -$98 against doing nothing [95%: -477,
+# +408]; a 3h pause +$195 [-31, +630], +$293 over out for good [+109, +526]
+# paired by series, and +$277 still without its top two series: out for
+# good gave up rewards in many series for losses that mostly came AT the
+# trigger, which no after-the-fact rule avoids. An entry written before the
+# switch (no "until": the 37 series out since 11/28) ends POLITICS_NEWS_PAUSE_H
+# after its "at" -- long over -- so those series quote again.
+# IMM_POLITICS_NEWS_PAUSE_H=0 is out for good again, the old entries with it.
+POLITICS_NEWS_PAUSE_H = _env_float("IMM_POLITICS_NEWS_PAUSE_H", 3.0)
 POLITICS_NEWS_OUT_FILE = "politics_news_out.json"       # in STATUS_DIR: the watch writes it
 POLITICS_NEWS_FILLS_FILE = "politics_news_fills.json"   # in STATUS_DIR: the bot writes it
 POLITICS_NEWS_OUT: Dict[str, dict] = {}
@@ -13543,15 +13558,19 @@ def load_politics_news_out() -> int:
         return 0
     _politics_news_state["mtimes"] = mt
     fresh: Dict[str, dict] = {}
-    for path in reversed(paths):          # the watch's entry wins a tie
-        fresh.update(_politics_news_read(path))
-    changed = len(set(fresh) ^ set(POLITICS_NEWS_OUT))
+    for path in reversed(paths):          # the entry that ends later wins; the watch's a tie
+        for s, e in _politics_news_read(path).items():
+            if s not in fresh or _news_entry_end(e) >= _news_entry_end(fresh[s]):
+                fresh[s] = e
+    changed = len(set(fresh) ^ set(POLITICS_NEWS_OUT)) + sum(
+        1 for s in set(fresh) & set(POLITICS_NEWS_OUT) if fresh[s] != POLITICS_NEWS_OUT[s])
     POLITICS_NEWS_OUT.clear()
     POLITICS_NEWS_OUT.update(fresh)
     if changed:
         off = politics_news_wave_markets()
+        now_live = sum(1 for s in fresh if politics_news_out(s) is not None)
         log(f"[IMM] politics news-driven out: {len(fresh)} series "
-            f"({changed} changed)"
+            f"({changed} changed; {now_live} out or paused now)"
             + (f"; {len(off)} live wave-list market(s) of them off their wave: "
                f"{', '.join(off[:8])}{' ...' if len(off) > 8 else ''}" if off else ""))
     return changed
@@ -13560,20 +13579,38 @@ def load_politics_news_out() -> int:
 _NEWS_UNTIL_TS: Dict[str, Optional[float]] = {}
 
 
-def news_entry_until_ts(entry: dict) -> Optional[float]:
-    """An out-list entry's "until" as a timestamp -- a PAUSE (the election
-    headcount votes, 2026-11-30) -- else None: out for good. An "until" that
-    does not parse reads as out for good (fail closed)."""
-    u = entry.get("until") if isinstance(entry, dict) else None
-    if not u:
-        return None
-    if u not in _NEWS_UNTIL_TS:
+def _news_iso_ts(s) -> Optional[float]:
+    """An ISO time as a timestamp (cached), else None."""
+    key = str(s)
+    if key not in _NEWS_UNTIL_TS:
         try:
-            _NEWS_UNTIL_TS[u] = datetime.fromisoformat(
-                str(u).replace("Z", "+00:00")).timestamp()
+            _NEWS_UNTIL_TS[key] = datetime.fromisoformat(key.replace("Z", "+00:00")).timestamp()
         except ValueError:
-            _NEWS_UNTIL_TS[u] = None
-    return _NEWS_UNTIL_TS[u]
+            _NEWS_UNTIL_TS[key] = None
+    return _NEWS_UNTIL_TS[key]
+
+
+def news_entry_until_ts(entry: dict) -> Optional[float]:
+    """When an out-list entry ends, as a timestamp, else None: out for good.
+    A PAUSE carries its "until" (the election headcount votes; the Politics
+    family since 2026-11-30). With POLITICS_NEWS_PAUSE_H on, an entry written
+    before the switch (no "until") ends POLITICS_NEWS_PAUSE_H after its "at".
+    A time that does not parse reads as out for good (fail closed)."""
+    if not isinstance(entry, dict):
+        return None
+    u = entry.get("until")
+    if u:
+        return _news_iso_ts(u)
+    if POLITICS_NEWS_PAUSE_H > 0 and entry.get("at"):
+        a = _news_iso_ts(entry["at"])
+        return None if a is None else a + POLITICS_NEWS_PAUSE_H * 3600
+    return None
+
+
+def _news_entry_end(entry: dict) -> float:
+    """news_entry_until_ts with out for good as +inf: the later-ending entry wins."""
+    u = news_entry_until_ts(entry)
+    return float("inf") if u is None else u
 
 
 def politics_news_out(series: str, now_ts: Optional[float] = None) -> Optional[dict]:
@@ -13664,9 +13701,11 @@ def politics_news_fill_out(count: float, left, rem, pos_before: float,
 
 def record_politics_news_out(path: str, series: str, entry: dict) -> bool:
     """Add `series` to one out-list file (written whole through a temp name)
-    and to POLITICS_NEWS_OUT; False when the file already lists it."""
+    and to POLITICS_NEWS_OUT; False when the file already lists it with an
+    entry that ends no earlier (a fresh pause replaces a shorter one,
+    2026-11-30)."""
     have = _politics_news_read(path)
-    if series in have:
+    if series in have and _news_entry_end(entry) <= _news_entry_end(have[series]):
         POLITICS_NEWS_OUT.setdefault(series, have[series])
         return False
     have[series] = entry
@@ -13674,7 +13713,9 @@ def record_politics_news_out(path: str, series: str, entry: dict) -> bool:
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"series": have}, f, indent=1, sort_keys=True)
     os.replace(tmp, path)
-    POLITICS_NEWS_OUT[series] = entry
+    cur = POLITICS_NEWS_OUT.get(series)
+    if cur is None or _news_entry_end(entry) >= _news_entry_end(cur):
+        POLITICS_NEWS_OUT[series] = entry
     return True
 
 
@@ -16501,6 +16542,7 @@ _CONFIG_CODE_KNOBS = (
     "POLITICS_NEWS_GUARD", "POLITICS_NEWS_KEEP", "POLITICS_NEWS_MOVE_C",
     "POLITICS_NEWS_MIN_CT", "POLITICS_NEWS_WINDOW_MIN", "POLITICS_NEWS_TAKER_SHARE",
     "POLITICS_NEWS_HOLD_FRAC", "POLITICS_NEWS_LOOKBACK_DAYS", "POLITICS_NEWS_FILL_MIN_CT",
+    "POLITICS_NEWS_PAUSE_H",                      # a 3h pause, not out for good (2026-11-30)
     # ...and its election headcount votes' pause (2026-11-30)
     "ELECTION_HEADCOUNT_NEWS", "ELECTION_HEADCOUNT_PAUSE_H",
     "ELECTION_HEADCOUNT_SERIES", "ELECTION_HEADCOUNT_PATTERNS",
@@ -33979,8 +34021,8 @@ class IncentiveMarketMaker:
             if not politics_news_fill_out(count, left, rem, pos_before, pos_after):
                 return
             s = series_of(tkr)
-            at = datetime.fromtimestamp(float(self._fill_ts(f) or time.time()),
-                                        timezone.utc)
+            fill_ts = float(self._fill_ts(f) or time.time())
+            at = datetime.fromtimestamp(fill_ts, timezone.utc)
             px = our_px if our_px is not None else px_cents
             entry = {
                 "at": at.isoformat(timespec="seconds"), "source": "fill",
@@ -33990,8 +34032,14 @@ class IncentiveMarketMaker:
                 "why": (f"{tkr}: a taker filled out our adding {book_side} "
                         f"({count:g} @ {float(px):g}c, position {pos_before:+g} -> "
                         f"{pos_after:+g}) at {at:%Y-%m-%d %H:%M}Z")}
+            if POLITICS_NEWS_PAUSE_H > 0:
+                # a PAUSE from the fill (2026-11-30), not out for good
+                until = at + timedelta(hours=POLITICS_NEWS_PAUSE_H)
+                entry.update(until=until.isoformat(timespec="seconds"), qualify_ts=fill_ts)
             if record_politics_news_out(politics_news_paths()[1], s, entry):
-                log(f"{self.tag} politics news-driven: {s} out of the Politics family "
+                what = (f"paused {POLITICS_NEWS_PAUSE_H:g}h to {entry['until']}"
+                        if entry.get("until") else "out of the Politics family")
+                log(f"{self.tag} politics news-driven: {s} {what} "
                     f"-- {entry['why']}; its positions ride "
                     f"(IMM_POLITICS_NEWS_KEEP={s} keeps it in)")
         except Exception as e:                       # noqa: BLE001

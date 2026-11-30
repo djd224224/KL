@@ -2430,8 +2430,10 @@ def main(argv=None) -> int:
             pn_out = politics_news.review(client, dry=args.dry)
             if pn_out:
                 for s_, e_ in sorted(pn_out.items()):
-                    log(f"[WATCH] politics news-driven out: {s_} -- {e_.get('why')}")
-                summary.append(f"politics out {len(pn_out)}")
+                    # a 3h PAUSE since 2026-11-30 (an "until"), else out for good
+                    word = f"paused to {e_['until']}" if e_.get("until") else "out"
+                    log(f"[WATCH] politics news-driven {word}: {s_} -- {e_.get('why')}")
+                summary.append(f"politics out/paused {len(pn_out)}")
         except Exception as e:
             log(f"[WATCH] ! politics news review failed: {e!r}")
     progs = ifa.fetch_active_programs(client)

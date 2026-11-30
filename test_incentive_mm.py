@@ -35995,9 +35995,12 @@ class TestPoliticsNewsOut(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="imm_polnews_")
-        p = mock.patch.object(imm, "STATUS_DIR", self.tmp)
-        p.start()
-        self.addCleanup(p.stop)
+        # out for good: IMM_POLITICS_NEWS_PAUSE_H=0, the rule as built on 11/28
+        # (TestPoliticsNewsPause covers the 3h pause it became on 11/30)
+        for p in (mock.patch.object(imm, "STATUS_DIR", self.tmp),
+                  mock.patch.object(imm, "POLITICS_NEWS_PAUSE_H", 0.0)):
+            p.start()
+            self.addCleanup(p.stop)
 
         def reset():
             imm.POLITICS_AUTO_SERIES.clear()
@@ -36096,6 +36099,94 @@ class TestPoliticsNewsOut(unittest.TestCase):
                                               {"category": "Politics", "title": "Medicare age"})
         self.assertIn("news-driven, out of the Politics family since 2026-11-28", why)
         self.assertEqual(word, "")
+
+
+class TestPoliticsNewsPause(unittest.TestCase):
+    """POLITICS: A 3-HOUR PAUSE, NOT OUT FOR GOOD (Jack 2026-11-30: "yes" to
+    "Switch the Politics rule from out-for-good to a 3-hour pause?"): a
+    member's evidence pauses it 3h; an entry written out for good before the
+    switch (no "until": the 37 series out since 11/28) ends 3h after its "at",
+    so those series quote again; IMM_POLITICS_NEWS_PAUSE_H=0 puts them back."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="imm_polpause_")
+        for p in (mock.patch.object(imm, "STATUS_DIR", self.tmp),
+                  mock.patch.object(imm, "POLITICS_NEWS_GUARD", True),
+                  mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset())):
+            p.start()
+            self.addCleanup(p.stop)
+
+        def reset():
+            imm.POLITICS_AUTO_SERIES.clear()
+            imm._politics_auto_state["mtime"] = 0.0
+            imm.POLITICS_NEWS_OUT.clear()
+            imm._politics_news_state["mtimes"] = (None, None)
+        reset()
+        self.addCleanup(reset)
+        with open(imm.politics_auto_path(), "w", encoding="utf-8") as f:
+            json.dump({"series": ["KXMEDICAREAGELAW", "KXFBUSTER"]}, f)
+        imm.load_politics_auto_series()
+
+    def _write(self, which, entries):
+        with open(imm.politics_news_paths()[which], "w", encoding="utf-8") as f:
+            json.dump({"series": entries}, f)
+        imm._politics_news_state["mtimes"] = (None, None)
+        return imm.load_politics_news_out()
+
+    @staticmethod
+    def _iso(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
+
+    def test_the_old_out_list_quotes_again(self):
+        self._write(0, {"KXMEDICAREAGELAW": {"at": "2026-11-28T14:53:00+00:00",
+                                             "source": "tape", "why": "out"}})
+        self.assertTrue(imm.politics_auto_series("KXMEDICAREAGELAW"))      # over 17:53Z 11/28
+        with mock.patch.object(imm, "POLITICS_NEWS_PAUSE_H", 0.0):
+            self.assertFalse(imm.politics_auto_series("KXMEDICAREAGELAW"))  # the switch back
+        # a bare "at" an hour ago is a pause with 2h to run
+        now = time.time()
+        self._write(0, {"KXMEDICAREAGELAW": {"at": self._iso(now - 3600), "source": "tape",
+                                             "why": "news"}})
+        self.assertFalse(imm.politics_auto_series("KXMEDICAREAGELAW"))
+        self.assertIsNotNone(imm.politics_news_out("KXMEDICAREAGELAW", now_ts=now + 7000))
+        self.assertIsNone(imm.politics_news_out("KXMEDICAREAGELAW", now_ts=now + 7300))
+        self.assertTrue(imm.politics_auto_series("KXFBUSTER"))
+
+    def test_a_fill_out_pauses_at_the_fill(self):
+        fill_ts = float(int(time.time()) - 60)
+        bot = types.SimpleNamespace(tag="[IMM]", pnl=types.SimpleNamespace(
+            pos={"KXMEDICAREAGELAW-26NOV": -106.0}), _fill_ts=lambda f: fill_ts)
+        logs = []
+        with mock.patch.object(imm, "log", logs.append):
+            IncentiveMarketMaker._politics_news_note_fill(
+                bot, {"trade_id": "t1"}, "KXMEDICAREAGELAW-26NOV", 200.0, 7.0, 94.0,
+                ("ask", 7, 200.0, 200.0))
+        path = imm.politics_news_paths()[1]
+        with open(path, encoding="utf-8") as fh:
+            e = json.load(fh)["series"]["KXMEDICAREAGELAW"]
+        self.assertEqual((e["qualify_ts"], e["until"]), (fill_ts, self._iso(fill_ts + 3 * 3600)))
+        self.assertFalse(imm.politics_auto_series("KXMEDICAREAGELAW"))     # paused now
+        self.assertIsNone(imm.politics_news_out("KXMEDICAREAGELAW", now_ts=fill_ts + 3 * 3600 + 1))
+        self.assertTrue(any("paused 3h to" in m for m in logs), logs)
+        # a later fill-out starts a fresh pause; one ending sooner changes nothing
+        later = dict(e, qualify_ts=fill_ts + 600, until=self._iso(fill_ts + 600 + 3 * 3600))
+        self.assertTrue(imm.record_politics_news_out(path, "KXMEDICAREAGELAW", later))
+        sooner = dict(e, until=self._iso(fill_ts + 60))
+        self.assertFalse(imm.record_politics_news_out(path, "KXMEDICAREAGELAW", sooner))
+        self.assertEqual(imm.POLITICS_NEWS_OUT["KXMEDICAREAGELAW"]["until"], later["until"])
+
+    def test_the_later_ending_entry_wins_across_the_two_lists(self):
+        now = time.time()
+        with open(imm.politics_news_paths()[1], "w", encoding="utf-8") as f:
+            json.dump({"series": {"KXFBUSTER": {"at": self._iso(now), "until": self._iso(now + 7200),
+                                                "why": "bot"}}}, f)
+        self._write(0, {"KXFBUSTER": {"at": self._iso(now), "until": self._iso(now + 3600),
+                                      "why": "watch"}})
+        self.assertEqual(imm.POLITICS_NEWS_OUT["KXFBUSTER"]["why"], "bot")
+
+    def test_the_knob(self):
+        self.assertEqual(imm.POLITICS_NEWS_PAUSE_H, 3.0)
+        self.assertIn("POLITICS_NEWS_PAUSE_H", imm._CONFIG_CODE_KNOBS)
 
 
 class TestElectionHeadcountPause(unittest.TestCase):
@@ -36217,9 +36308,12 @@ class TestPoliticsNewsOffWaves(unittest.TestCase):
 
     def setUp(self):
         _ens_1103_on(self)     # the list skips a session's series (11/04 build)
-        p = mock.patch.object(imm, "PVD_OFF_USUAL_COLD", False)
-        p.start()
-        self.addCleanup(p.stop)
+        # the out-for-good list (no "until"): IMM_POLITICS_NEWS_PAUSE_H=0, the
+        # mode before 2026-11-30 (TestPoliticsNewsPause covers the pause)
+        for p in (mock.patch.object(imm, "PVD_OFF_USUAL_COLD", False),
+                  mock.patch.object(imm, "POLITICS_NEWS_PAUSE_H", 0.0)):
+            p.start()
+            self.addCleanup(p.stop)
 
         def reset():
             imm.POLITICS_NEWS_OUT.clear()
