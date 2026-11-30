@@ -6402,6 +6402,21 @@ _CUT_1108_SERIES = ("KXNEXTSPEAKER",)
 # (KXNVHOMEPRICE, KXRIHOMEPRICE) keep quoting. The scan-graduate entry is
 # kept so an un-block is one line: remove this entry.
 _CUT_1128_SERIES = ("KXUTHOMEPRICE",)
+# KXNERIVISITS CUT (Jack 2026-11-30: "why is 'river new gorge recreation visits
+# in 2026' quoting? and how's it been doing overall and recently?", then
+# "Block it"). New River Gorge NP&P recreation visits in 2026 (KXNERIVISITS-
+# 27MAR31, strikes 1.7M-2.4M) quoted only because the 10/03 open-scan cut
+# graduated it to the allowlist (de59604): off the book, no fair, no release
+# guard, while the answer leaks out as the Park Service's visitation numbers
+# land. Since its first fill (9/23): $25.54 credited against -$45 of trading at
+# the 11/30 mids, about -$20 net, nearly all of it two sweeps -- 10/31 09:26Z
+# one taker took 486 of T2.0 at 72c (our 160; 92c on 11/20, 97c by 11/25), and
+# 11/30 19:29Z one bought ~6,000 of T2.1 from 17c to 41c, our 122 long sold at
+# 18c / 25c on the way. Credits fell from ~$5 a week in October to $1-2.
+# Blocklisted as an exact series: no new orders, resting quotes cancelled next
+# cycle, the positions (-156 T2.0, -65 T2.2, +40 T2.3) ride to settlement. The
+# scan-graduate entry is kept so an un-block is one line: remove this entry.
+_CUT_1130_SERIES = ("KXNERIVISITS",)
 # OREGON TIMBER: SELL BACK ONLY (Jack 2026-11-01: "Oregon only", choosing
 # between stopping KXORBOFHARVEST alone and also dropping the overnight x3 on
 # the other seven SMALL_BOOKS_X2_SERIES; then, after 320cc3b blocked it, "continue
@@ -6501,6 +6516,7 @@ SERIES_BLOCKLIST_PREFIXES = tuple(
     + [f"{_s}-" for _s in _CUT_LOSERS_1101_SERIES]
     + [f"{_s}-" for _s in _CUT_1108_SERIES]
     + [f"{_s}-" for _s in _CUT_1128_SERIES]
+    + [f"{_s}-" for _s in _CUT_1130_SERIES]
     + [p for p in os.environ.get("IMM_BLOCKLIST", "").split(",") if p]
 )
 

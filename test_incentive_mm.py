@@ -2732,6 +2732,20 @@ class TestBlocklist(unittest.TestCase):
             self.assertFalse(b(t), t)
             self.assertTrue(IncentiveMarketMaker._allowed(t), t)
 
+    def test_new_river_gorge_visits_cut_by_name(self):
+        # Jack 2026-11-30 "Block it" on KXNERIVISITS-27MAR31: the exact
+        # series is frozen, the blocklist beats its scan-graduate allowlist
+        # entry, and the other visit-count graduates keep quoting
+        b = IncentiveMarketMaker._blocked
+        t = "KXNERIVISITS-27MAR31-T2.1"
+        self.assertTrue(b(t))
+        self.assertFalse(IncentiveMarketMaker._allowed(t))
+        self.assertTrue(imm.series_blocklisted("KXNERIVISITS"))
+        self.assertIn("KXNERIVISITS", imm.SCAN_GRADUATE_SERIES)
+        for t in ("KXNVVISIT-27FEB15-T3.5", "KXNHASKIVISITS-27JUN01-T2.0"):
+            self.assertFalse(b(t), t)
+            self.assertTrue(IncentiveMarketMaker._allowed(t), t)
+
     def test_oregon_timber_sells_back_only(self):
         # Jack 2026-11-01 "Oregon only", then "continue the sellback offers
         # when they're earning rewards": KXORBOFHARVEST is NOT blocked (a
