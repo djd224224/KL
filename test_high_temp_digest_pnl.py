@@ -163,6 +163,31 @@ class TestBuild(unittest.TestCase):
         self.assertEqual((row["result"], row["status"]), ("NO", "settled"))
         self.assertEqual(s["status"], "settled")
 
+    def test_a_scalar_settlement_pays_its_value(self):
+        # 2026-11-30: KXHIGHTSAN-26NOV17-B70.5 settled SCALAR at $0.99 (Kalshi's
+        # last fair price): 60 NO at 46c got 1c each, -$27.00 -- not the CLI
+        # estimate's -$27.60, and not "est." in a settled day
+        t = "KXHIGHTSAN-26OCT27-B70.5"
+        fills = self.fills + [fill("b3", t, "no", 60, 0.54, coid="c3")]
+        sett = self.settlements + [settlement(t, "SCALAR", 0.6, 0, 27.6)]
+        self.actuals["TSAN"] = ("San Diego", 70)
+        meta = {t: {"strike_type": "between", "result": "scalar", "settlement_value": "0.9900"}}
+        s = self.build(fills=fills, settlements=sett, meta=meta)
+        row = next(m for m in s["markets"] if m["ticker"] == t)
+        self.assertEqual((row["result"], row["status"]), ("SCALAR 0.99", "settled"))
+        self.assertAlmostEqual(row["pnl"], -27.0)
+        self.assertEqual(s["status"], "settled")
+        self.assertTrue(s["check"]["ok"])
+        # without Kalshi's value it is still the CLI estimate, and the check says so
+        s = self.build(fills=fills, settlements=sett,
+                       meta={t: {"strike_type": "between", "result": "scalar"}})
+        row = next(m for m in s["markets"] if m["ticker"] == t)
+        self.assertEqual((row["result"], row["status"]), ("YES", "est."))
+        self.assertFalse(s["check"]["ok"])
+        self.assertAlmostEqual(P.fill_value("yes", "buy", 10, 0.5, 0.5, 0, 0.99)[0], 4.9)
+        self.assertIsNone(P.scalar_payout({"result": "scalar", "settlement_value": "1.5"}))
+        self.assertIsNone(P.scalar_payout({"result": "yes", "settlement_value": "1"}))
+
     def test_no_actual_leaves_it_pending_and_out_of_the_pnl(self):
         fills = self.fills + [fill("b3", "KXHIGHTLV-26OCT27-B79.5", "no", 50, 0.3, coid="c3")]
         s = self.build(fills=fills)

@@ -1,0 +1,45 @@
+# Launcher for the weather bot's daily P&L email (Jack 2026-11-30: "also
+# create a version of daily Jane PnL email, for my weather bot"). Task
+# Scheduler job "KL weather-pnl-email", daily 10:15 ET, through
+# run_weather_pnl_email_hidden.vbs (no console window). 10:15 because Kalshi
+# settles the Pacific cities' KXHIGH markets at about 10:07 ET; the script
+# waits up to 45 more minutes for any of yesterday's markets still open.
+#
+# send_weather_pnl_email.py reads BigQuery (KXHIGH_fills_clean, the
+# settlements, the CLI readings) and Kalshi (market records, the account's
+# fills, read-only), values the bot's own fills through
+# high_temp_digest_pnl.build() and emails the trailing 30 market days. One
+# email per market day (a sent-marker in run-logs\weather-pnl\); its lines
+# and any traceback go to task.log there. The exit code passes through to
+# Task Scheduler's Last Run Result: 0 sent / already sent, 1 the send failed.
+#
+#   run_weather_pnl_email.ps1                       # yesterday's email, once
+#   run_weather_pnl_email.ps1 --dry                 # build and print, no email
+#   run_weather_pnl_email.ps1 --test --no-wait      # send now, [TEST] in the subject
+
+$Repo = "C:\Users\jackd\Documents\KL"
+$Python = "C:\Users\jackd\AppData\Local\Programs\Python\Python312\python.exe"
+$UserSite = "C:\Users\jackd\AppData\Roaming\Python\Python312\site-packages"
+$OutDir = Join-Path $Repo "run-logs\weather-pnl"
+New-Item -ItemType Directory -Force $OutDir | Out-Null
+$TaskLog = Join-Path $OutDir "task.log"
+
+function Log([string]$Line) {
+    "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') launcher: $Line" | Add-Content -Path $TaskLog -Encoding ascii
+}
+
+# BigQuery's client runs under gcloud's Python (CLAUDE.md: CLOUDSDK_PYTHON is
+# set at user level; a task session may not inherit it)
+if (-not $env:CLOUDSDK_PYTHON) { $env:CLOUDSDK_PYTHON = $Python }
+
+# the arguments are flags and a date: no quoting needed
+$argline = ($args | ForEach-Object { [string]$_ }) -join ' '
+Log "start: send_weather_pnl_email.py $argline"
+Set-Location $Repo
+# cmd-level redirection appends the raw bytes (PowerShell 5.1's *>> would
+# write UTF-16 into the same file); utf-8 output, since the task's console
+# is cp1252
+& cmd.exe /c "set PYTHONPATH=$UserSite&& set PYTHONIOENCODING=utf-8&& `"$Python`" `"$Repo\send_weather_pnl_email.py`" $argline >> `"$TaskLog`" 2>&1"
+$rc = $LASTEXITCODE
+Log "exit $rc"
+exit $rc

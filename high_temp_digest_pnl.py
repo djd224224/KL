@@ -91,13 +91,30 @@ def estimate_yes(kind: str, strike: float, direction: str, actual):
 
 
 def fill_value(side: str, action: str, count: float, yes_price: float,
-               no_price: float, fee: float, result_yes: bool):
-    """(P&L, cost) of one fill when its market settles result_yes."""
+               no_price: float, fee: float, result_yes):
+    """(P&L, cost) of one fill when its market settles result_yes: True / False,
+    or a SCALAR settlement's YES payout in dollars (0.99 -> a NO gets 0.01)."""
     price = yes_price if side == "yes" else no_price
-    wins = result_yes if side == "yes" else not result_yes
+    yes_pays = float(result_yes)
+    payout = yes_pays if side == "yes" else 1.0 - yes_pays
     sign = 1.0 if action == "buy" else -1.0
-    pnl = sign * count * ((1.0 if wins else 0.0) - price) - fee
+    pnl = sign * count * (payout - price) - fee
     return pnl, (count * price if action == "buy" else 0.0)
+
+
+def scalar_payout(m: dict):
+    """A SCALAR settlement's YES payout (dollars) from Kalshi's market record,
+    else None. Kalshi settles a market "scalar" at its last fair price when the
+    weather data is held (rules_secondary): KXHIGHTSAN-26NOV17-B70.5 settled
+    scalar at $0.99 on 11/24, and until 2026-11-30 the digest took it for
+    unsettled and estimated it from the CLI reading."""
+    if str(m.get("result") or "").lower() != "scalar":
+        return None
+    try:
+        v = float(m.get("settlement_value"))
+    except (TypeError, ValueError):
+        return None
+    return v if 0.0 <= v <= 1.0 else None
 
 
 def owner_of(fill: dict, imm_fill_ids) -> str:
@@ -137,15 +154,20 @@ def build(day: dt.date, fills, settlements, actuals, meta, imm_fill_ids, imm_log
     fills: KXHIGH_fills_clean rows; settlements: KXHIGH_settlements_clean rows;
     actuals: {city_abv: (city, high_temp_f)}; meta: {ticker: {strike_type, result}}
     from Kalshi's market records."""
+    # ticker -> (YES payout in dollars: 1.0 yes, 0.0 no, a scalar's value; status)
     results = {}
     for s in settlements:
         r = str(s.get("result") or "").lower()
         if r in ("yes", "no"):
-            results[s["market_ticker"]] = (r == "yes", "settled")
+            results[s["market_ticker"]] = (1.0 if r == "yes" else 0.0, "settled")
     for t, m in meta.items():
+        if t in results:
+            continue
         r = str(m.get("result") or "").lower()
-        if t not in results and r in ("yes", "no"):
-            results[t] = (r == "yes", "settled")
+        if r in ("yes", "no"):
+            results[t] = (1.0 if r == "yes" else 0.0, "settled")
+        elif scalar_payout(m) is not None:
+            results[t] = (scalar_payout(m), "settled")
 
     seen, rows = set(), {}
     for f in sorted(fills, key=lambda f: (f["market_ticker"], str(f.get("fill_ts") or ""))):
@@ -160,15 +182,22 @@ def build(day: dt.date, fills, settlements, actuals, meta, imm_fill_ids, imm_log
             direction = str(meta.get(t, {}).get("strike_type") or "")
             city, actual = actuals.get(city_abv, (city_abv, None))
             if t in results:
-                result_yes, status = results[t]
+                yes_pays, status = results[t]
             else:
-                result_yes = estimate_yes(kind, strike, direction, actual)
-                status = "est." if result_yes is not None else "pending"
+                est = estimate_yes(kind, strike, direction, actual)
+                yes_pays = None if est is None else (1.0 if est else 0.0)
+                status = "est." if est is not None else "pending"
+            if yes_pays is None:
+                label = None
+            elif yes_pays in (0.0, 1.0):
+                label = "YES" if yes_pays else "NO"
+            else:
+                label = f"SCALAR {yes_pays:.2f}"
             rows[key] = {"ticker": t, "owner": owner, "city_abv": city_abv, "city": city,
                          "band": band_label(kind, strike, direction), "actual": actual,
-                         "result": (None if result_yes is None else ("YES" if result_yes else "NO")),
+                         "result": label, "yes_payout": yes_pays,
                          "status": status, "yes_ct": 0.0, "no_ct": 0.0, "cost": 0.0,
-                         "pnl": (None if result_yes is None else 0.0), "fills": 0}
+                         "pnl": (None if yes_pays is None else 0.0), "fills": 0}
         row = rows[key]
         n = float(f["filled_count"])
         row["yes_ct" if f["side"] == "yes" else "no_ct"] += n
@@ -178,7 +207,7 @@ def build(day: dt.date, fills, settlements, actuals, meta, imm_fill_ids, imm_log
         if row["result"] is not None:
             pnl, _ = fill_value(f["side"], f.get("action", "buy"), n,
                                 float(f["raw_yes_price_dollars"]), float(f["raw_no_price_dollars"]),
-                                float(f.get("fee_cost_dollars") or 0), row["result"] == "YES")
+                                float(f.get("fee_cost_dollars") or 0), row["yes_payout"])
             row["pnl"] += pnl
 
     totals = {}
@@ -338,7 +367,8 @@ def fetch(day: dt.date):
         try:
             with urllib.request.urlopen(KALSHI_MARKET_URL + t, timeout=15) as r:
                 m = json.load(r)["market"]
-            meta[t] = {"strike_type": m.get("strike_type") or "", "result": m.get("result") or ""}
+            meta[t] = {"strike_type": m.get("strike_type") or "", "result": m.get("result") or "",
+                       "settlement_value": m.get("settlement_value_dollars")}
         except Exception:
             pass
     return fills, settlements, actuals, meta
