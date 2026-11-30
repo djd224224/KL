@@ -52305,7 +52305,7 @@ class TestPrecipDaysSize(unittest.TestCase):
             self.assertEqual(imm.series_max_position(self.S, now), 500.0)
             self.assertEqual(imm.market_max_position(self.EV + "-NYC", now), 500.0)
         self.assertEqual(imm.market_max_position(self.EV + "-NYC", peak=True), 500.0)
-        self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
+        self.assertEqual(imm.event_cap_contracts(self.EV), 7000.0)
         with mock.patch.object(imm, "PRECIP_DAYS_MAX_POSITION", 450.0), \
                 mock.patch.object(imm, "PRECIP_DAYS_EVENT_CAP", 4000.0):
             self.assertEqual(imm.market_max_position(self.EV + "-NYC"), 450.0)
@@ -52313,6 +52313,19 @@ class TestPrecipDaysSize(unittest.TestCase):
         # the family off: the old geometry, the default cap x the family's x3
         with mock.patch.object(imm, "PRECIP_DAYS_ENABLE", False):
             self.assertEqual(imm.series_max_position(self.S), imm.default_max_position() * 3.0)
+
+    def test_the_overnight_180_fits_every_city_under_the_event_cap(self):
+        """Jack 2026-11-30: "increase 5000 to 7000 so the 180 can sit
+        overnight". The quote loop splits the event's room by the cities left
+        and each city's resting bids spend it, so the 33 overnight ladders need
+        33 x 180 = 5,940 of it (the live ladder 0:20, x3, the 3-7 ET x3)."""
+        four_am = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
+        with mock.patch.object(imm, "series_levels", lambda s: [(0, 20)]), \
+                mock.patch.object(imm, "hour_size_mult", lambda s, now=None: 3.0):
+            side = sum(n for _t, n in imm.hour_scaled_levels(self.S, four_am))
+        self.assertEqual(side, 180)
+        self.assertLessEqual(33 * side, imm.event_cap_contracts(self.EV))
+        self.assertGreater(33 * side, 5000.0)                 # what the 11/30 5,000 trimmed
 
     def test_the_cities_group_cap(self):
         self.assertEqual(imm.CORR_KINDS["precip"], (20.0, 2000.0))

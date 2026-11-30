@@ -3695,8 +3695,8 @@ def event_cap_contracts(event_ticker: str) -> float:
     if series == "KXRT" and globals().get("RT_EVENT_CAP", 0) > 0:
         return globals()["RT_EVENT_CAP"]
     # the weekday-precipitation counts (Jack 2026-11-30: "5000 net across all
-    # 33 cities, since they are one event"): PRECIP_DAYS_EVENT_CAP, ahead of
-    # FAIR LEAD's room
+    # 33 cities, since they are one event", then "increase 5000 to 7000 so the
+    # 180 can sit overnight"): PRECIP_DAYS_EVENT_CAP, ahead of FAIR LEAD's room
     if globals().get("precip_days_series", lambda s: False)(series):
         return globals()["PRECIP_DAYS_EVENT_CAP"]
     # a family that leads off its fair (2026-10-29, FAIR LEAD): room for the
@@ -19787,11 +19787,16 @@ def snow_days_event_date(event_ticker: str) -> Optional[date]:
 #     on the ladder (60 a side by day, the hour multipliers on top), each
 #     city PRECIP_DAYS_MAX_POSITION (series_max_position) and the 33-city
 #     event PRECIP_DAYS_EVENT_CAP (event_cap_contracts), both flat: not
-#     scaled by the x3 or the Saturday cap.
+#     scaled by the x3 or the Saturday cap. The event cap is 7,000 (Jack
+#     2026-11-30: "increase 5000 to 7000 so the 180 can sit overnight"): the
+#     quote loop splits the event's room by the cities left and resting bids
+#     spend it, so 33 overnight ladders of 180 take 5,940, leaving ~1,060 of
+#     net position before the overnight rungs shrink (5,000 trimmed them to
+#     ~150).
 #   - CORRELATED EXPOSURE: the cities share one group, precip:<window start
 #     YYYY-MM> (corr_groups), at CORR_KINDS["precip"] ($2,000 at 20c, Jack
-#     2026-11-30). One event holds the whole group, so its 5,000 net binds
-#     first (5,000 x 20c = $1,000 of stress).
+#     2026-11-30). One event holds the whole group, so its 7,000 net binds
+#     first (7,000 x 20c = $1,400 of stress).
 # Kill switch IMM_PRECIP_DAYS_ENABLE=0 (an env change: restart_imm.ps1 -Task).
 PRECIP_DAYS_ENABLE = os.environ.get("IMM_PRECIP_DAYS_ENABLE", "1") == "1"
 PRECIP_DAYS_SERIES = frozenset(s.strip() for s in os.environ.get(
@@ -19803,7 +19808,7 @@ PRECIP_DAYS_TTL_MIN = _env_int("IMM_PRECIP_DAYS_TTL_MIN", 30)
 PRECIP_DAYS_REFRESH_SECS = _env_int("IMM_PRECIP_DAYS_REFRESH_SECS", 300)
 PRECIP_DAYS_SIZE_MULT = _env_float("IMM_PRECIP_DAYS_SIZE_MULT", 3.0)   # x2 until 2026-11-30
 PRECIP_DAYS_MAX_POSITION = _env_float("IMM_PRECIP_DAYS_MAX_POSITION", 500.0)   # a city (was 300)
-PRECIP_DAYS_EVENT_CAP = _env_float("IMM_PRECIP_DAYS_EVENT_CAP", 5000.0)        # net, the 33 cities (was 2,000)
+PRECIP_DAYS_EVENT_CAP = _env_float("IMM_PRECIP_DAYS_EVENT_CAP", 7000.0)        # net, the 33 cities (5,000 until 2026-11-30, 2,000 before)
 PRECIP_DAYS_ASIDE_FROM = (8, 45)        # local, a season weekday
 PRECIP_DAYS_FILE = os.environ.get(
     "IMM_PRECIP_DAYS_FILE", os.path.join(STATUS_DIR, "precip_days_fair.json"))

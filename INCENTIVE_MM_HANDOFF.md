@@ -11384,3 +11384,15 @@ Jack: "Yes extend it to 11. Increase base to 3x instead of 2x. 500 contracts per
   - `PRECIP_DAYS_EVENT_CAP` 5,000 net across the 33 cities (`event_cap_contracts`; was 2,000). The quote loop splits the event's room across its markets, about 150 a city when all 33 rest, which trims the 180 overnight.
   - `CORR_KINDS["precip"]` $2,000 at 20c (was $1,000). The event holds the whole group, so the event's 5,000 net (= $1,000 at 20c) binds first.
 - **Switches:** `IMM_PRECIP_DAYS_SIZE_MULT`, `IMM_PRECIP_DAYS_MAX_POSITION`, `IMM_PRECIP_DAYS_EVENT_CAP`, `IMM_CORR_PRECIP_CAP`.
+
+### 2026-11-30 (2) — THE PRIOR on the rest's level only; event cap 7,000
+
+Jack: "yes rebuild it. and increase 5000 to 7000 so the 180 can sit overnight".
+
+- **The prior (precip_days_fair.py):** the 11/29 fair blended the WHOLE payout toward 50c (w 0.5 on Dec 1, 1 by 35% of the window). Now it scales only the climatology's rest counts by w + (1 - w) x k, k = the range's middle / the climatology's whole-window mean (`prior_k`, clamped 0.67-1.5). The counted weekdays, the NBE forecast days and the El Nino tilt are not blended. `p_model` in the fair file is still the fair without the prior; `prior_k` is new.
+- **Why:** the 11/29 backtest's flat 50c had look-ahead (this season's ranges sit on the 2012-2025 climatology, scored on 2017-2025). `precip_days_backtest.py --prior` re-scores on ranges centred on the seasons before each target:
+  - Dec 1: model 28.9c, flat 50c 29.0c, old blend 29.0c. Jan 1: 26.9c / 29.0c / 27.0c. The old blend never helped.
+  - The old blend also halved the parts that know this season: forecast days moved halfway to the climatology scored worse out of sample in 15 of 16 lead x fold cells, and the El Nino tilt at quarter strength scored 23.7c against 23.4c at half.
+  - PRIOR_W0 0.5 is a judgment, not a fit. Without look-ahead k = 1, and this season's middles predicted 2017-2025 counts no better than the trailing climatology (4.7 vs 4.6 weekdays). Its case is the settlement source: The Weather Company, not the IEM archive the climatology reads. `IMM_PRECIP_DAYS_PRIOR_W0=1` turns it off.
+- **Effect on the 11/30 12Z fairs** (same run, new vs old blend): 3.0c on average. Up: SAN +11.0c, PHX +8.7, LAX +8.5, LV +6.5, DFW +5.5. Down: PIT -5.9, NYC -4.4, BOS -4.3, EWR -4.2. PDX stays ~38c (k 1.24: Kalshi's middle 45.5 vs our 36.9). 9 cities now sit more than 10c from 50c (2 with the old blend, 12 with the model alone).
+- **Event cap:** `PRECIP_DAYS_EVENT_CAP` 7,000 (was 5,000). The quote loop splits the event's room by the cities left and resting bids spend it. 33 overnight ladders of 180 take 5,940, leaving ~1,060 of net position before the overnight rungs shrink (5,000 trimmed them to ~150). At 20c that is $1,400 of stress, still under the $2,000 group cap, so the event cap binds first.

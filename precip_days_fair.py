@@ -46,16 +46,19 @@ The payout is linear between the range's ends, so the fair is close to the
 payout of N's mean except near an end; the expectation is taken over the
 seasons' rest counts and the forecast days' Poisson-binomial, exactly. In a
 strong El Nino season THE EL NINO TILT (below) scales the rest by the
-station's El Nino factor at half strength. Then THE PRIOR (below): before the
-season the history alone does not beat the range's middle, so 50c is blended
-in, fading out by a third of the window.
+station's El Nino factor at half strength. THE PRIOR (below) moves the rest's
+level halfway to the count at the range's middle before the season, fading out
+by a third of the window; the counted weekdays, the forecast days and the El
+Nino tilt are not blended.
 
-WHAT IT KNOWS (precip_days_backtest.py, the shipped market_fair on the
-2017-2025 seasons, 33 cities): the payout's RMSE is 28.8c on Dec 1 (a flat 50c
-28.8c), 27.2c on Jan 1, 24.3c on Feb 1, 21.2c on Mar 1, 17.6c on Apr 1, 12.3c
-on May 1. The error is a YEAR effect common to the cities (mean error by
-season -10.8c .. +27.3c: 2020 and 2025 dry everywhere, 2018-19 wet), which is
-why the cities share one correlated-exposure group in the bot.
+WHAT IT KNOWS (precip_days_backtest.py --prior, the shipped market_fair on
+the 2017-2025 seasons, 33 cities, each season's range centred on the seasons
+before it): the payout's RMSE is 28.9c on Dec 1 (a flat 50c 29.0c), 26.9c on
+Jan 1, 23.6c on Feb 1, 20.8c on Mar 1, 17.4c on Apr 1, 12.0c on May 1. Before
+the season it is no better than the range's middle. The error is a YEAR
+effect common to the cities (11/29 run, mean error by season -10.8c ..
++27.3c: 2020 and 2025 dry everywhere, 2018-19 wet), which is why the cities
+share one correlated-exposure group in the bot.
 
 FAILS CLOSED (no row; the bot's gate stands the market aside): a station with
 no time zone on file, fewer than CLIM_MIN_SEASONS complete seasons, a season
@@ -734,26 +737,64 @@ def enso_factor(spec: dict, daily: Dict[str, Optional[float]], r0: date,
             "en": len(en), "seasons": len(counts)}
 
 
-# THE PRIOR. Before the season the history alone does not beat the range's
-# middle: on the 2017-2025 seasons (33 cities, every season before each from
-# 2012, precip_days_backtest.py) the payout's RMSE was 29.7c on Dec 1 against
-# 28.8c for a flat 50c -- the season-to-season swing is wide against each
-# range, it is common to the cities (the mean error by season ran -10.8c ..
-# +27.3c), and Kalshi centred the ranges on the climatology. So PRIOR_P is
-# blended in at 1 - w, w rising from PRIOR_W0 at the start to 1 once
-# PRIOR_FULL_AT of the window's weekdays have been counted: 28.8c on Dec 1
-# and 27.2c on Jan 1 (27.7c without), unchanged from February (the best fixed
-# weights by month ran 0.3-0.4, 0.7, 0.9, then 1). It beat the model alone on
-# Dec 1 in 7 of the 9 held-out seasons.
-PRIOR_P = 0.5
+# THE PRIOR (rebuilt 2026-11-30, Jack: "yes rebuild it"): the LEVEL of the
+# history part only. The rest of the window's season counts are scaled by
+# w + (1 - w) x k: k = the range's middle / the climatology's mean count over
+# the whole window (prior_k, clamped to PRIOR_K_BOUNDS), w rising from
+# PRIOR_W0 at the start to 1 once PRIOR_FULL_AT of the window's weekdays are
+# counted. The counted weekdays, the forecast days and the El Nino tilt are
+# not blended.
+# Why the level: Kalshi set the ranges on this measure's history -- the
+# middles sit within 1.2 weekdays of the 2012-2025 means on average -- but
+# not everywhere (Portland 45.5 against 36.9, Seattle 39.0 / 35.8, Detroit
+# 24.0 / 21.7; Minneapolis 17.0 / 19.3, New Orleans 17.0 / 19.2), and the
+# contract settles on The Weather Company's readings, not the IEM archive
+# this climatology is read from. Where the two levels part, the prior splits
+# the difference; it knows nothing about this season, so it leaves alone
+# what does (the weekdays counted, the forecast, the El Nino tilt).
+# The 11/29 version blended the whole payout toward 50c on a backtest whose
+# 50c had look-ahead (this season's ranges, centred on 2012-2025, scored on
+# 2017-2025: 28.8c against the model's 29.7c on Dec 1). Re-scored without
+# it (precip_days_backtest.py --prior: each target season's range centred on
+# the seasons before it), the model alone and a flat 50c tie on Dec 1 (28.9c
+# / 29.0c, the model better in 5 of 9 seasons) and the model wins from Jan 1
+# (26.9c / 29.0c); the 11/29 blend never helped (29.0c on Dec 1, 27.0c on
+# Jan 1). Even with the look-ahead, this season's middles predicted the
+# 2017-2025 counts no better than the trailing climatology (RMSE 4.7 / 4.6
+# weekdays). And the blend cut the parts that know this season: the forecast
+# days moved halfway to the climatology scored worse out of sample in 15 of
+# 16 lead x fold cells, and the El Nino tilt at the quarter strength it left
+# on Dec 1 scored 23.7c against 23.4c at half (proxy truth, 6 seasons).
+# PRIOR_W0 is a judgment, not a fit: without look-ahead the range's middle IS
+# the climatology (k = 1), so no backtest can weigh it, and on this measure
+# the middles carried no extra skill. Its case is the settlement source; if
+# The Weather Company's hourly readings match IEM's, PRIOR_W0 = 1 (env
+# IMM_PRECIP_DAYS_PRIOR_W0) turns it off.
 PRIOR_W0 = float(os.environ.get("IMM_PRECIP_DAYS_PRIOR_W0", "0.5"))
 PRIOR_FULL_AT = 0.35
+PRIOR_K_BOUNDS = (0.67, 1.5)
 
 
 def prior_weight(elapsed: float) -> float:
-    """The model's weight against PRIOR_P with `elapsed` of the window's
-    weekdays counted (THE PRIOR)."""
+    """The climatology level's own weight against the range's middle with
+    `elapsed` of the window's weekdays counted (THE PRIOR)."""
     return min(1.0, PRIOR_W0 + (1.0 - PRIOR_W0) * max(elapsed, 0.0) / PRIOR_FULL_AT)
+
+
+def prior_k(spec: dict, hist: Dict[int, Dict[str, Optional[int]]],
+            seasons: Optional[int] = None) -> Optional[float]:
+    """THE PRIOR's target level: the count at the range's middle over the
+    climatology's mean count for the whole window (rest_counts from the
+    window's first day, no El Nino tilt), clamped to PRIOR_K_BOUNDS; None
+    without a usable season."""
+    full = rest_counts(spec, hist, date.fromisoformat(spec["start"]), seasons)
+    if not full:
+        return None
+    c = sum(r for _s, r in full) / len(full)
+    if c <= 0:
+        return None
+    lo, hi = PRIOR_K_BOUNDS
+    return min(max((spec["floor"] + spec["cap"]) / 2.0 / c, lo), hi)
 
 
 def market_fair(spec: dict, hist: Dict[int, Dict[str, Optional[int]]], obs: dict,
@@ -766,8 +807,8 @@ def market_fair(spec: dict, hist: Dict[int, Dict[str, Optional[int]]], obs: dict
     """(row, '') for one market from its station's past seasons (`hist`), this
     season's observation (`obs`, observed_from_sums) and the newest NBE run,
     else (None, why). The forecast weekdays run from the first uncounted one;
-    the climatology takes the rest of the window after the last of them; the
-    payout is then blended with THE PRIOR (prior_weight). `require_nbe`=False
+    the climatology takes the rest of the window after the last of them, its
+    level blended by THE PRIOR (prior_weight, prior_k). `require_nbe`=False
     and `min_seasons` are the backtest's (no archived run for a past season;
     its own history floor)."""
     end = date.fromisoformat(spec["end"])
@@ -811,16 +852,20 @@ def market_fair(spec: dict, hist: Dict[int, Dict[str, Optional[int]]], obs: dict
             q, n = q + qq, n + nn - uu
         unc_rate = q / max(n, 1)
     counted = obs.get("counted", 0) + obs.get("uncertain", 0) * unc_rate
-    f = fair_payout(spec, counted, [p for _d, p, _l in fc], [r for _s, r in rc])
-    # THE PRIOR: the share of the window's weekdays already counted
+    fps = [p for _d, p, _l in fc]
+    # THE PRIOR: the rest's level, by the share of the window's weekdays
+    # already counted; p_model is the fair without it
     s0 = date.fromisoformat(spec["start"])
     n_all = max(len(weekdays(s0, end)), 1)
     frac = len(weekdays(s0, date.fromisoformat(obs["through"]))) / n_all \
         if obs.get("through") else 0.0
     w = prior_weight(frac)
-    p_model = f["p"]
-    f = dict(f, p=round(min(max(w * p_model + (1.0 - w) * PRIOR_P, 0.0), 1.0), 4),
-             p_model=p_model, prior_w=round(w, 3), elapsed=round(frac, 3))
+    k = prior_k(spec, hist, seasons)
+    level = w + (1.0 - w) * (k if k is not None else 1.0)
+    p_model = fair_payout(spec, counted, fps, [r for _s, r in rc])["p"]
+    f = fair_payout(spec, counted, fps, [r * level for _s, r in rc])
+    f = dict(f, p_model=p_model, prior_w=round(w, 3),
+             prior_k=round(k, 4) if k is not None else None, elapsed=round(frac, 3))
     return dict(f, counted=obs.get("counted", 0), uncertain=obs.get("uncertain", 0),
                 resolved=obs.get("resolved", 0),
                 through=obs.get("through"), next=obs.get("next"),
@@ -1095,6 +1140,7 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
                "specs": specs, "specs_at": specs_at, "obs": obs_cache, "nbe": nbe_cache,
                "model": {"clim_seasons": CLIM_SEASONS, "clim_min": CLIM_MIN_SEASONS,
                          "prior_w0": PRIOR_W0, "prior_full_at": PRIOR_FULL_AT,
+                         "prior_k_bounds": list(PRIOR_K_BOUNDS),
                          "enso_on": list(ENSO_ON_SEASONS), "enso_shrink": ENSO_SHRINK,
                          "enso_seasons": list(ENSO_SEASONS), "enso_proxy_in": ENSO_PROXY_IN,
                          "threshold_in": THRESHOLD_IN, "max_missing_hours": MAX_MISSING_HOURS,

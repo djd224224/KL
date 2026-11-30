@@ -31,6 +31,31 @@ the 33 cities; `--targets 2017-2025 --variants 5,99`):
   without THE PRIOR all seasons ran 29.7c / 27.7c on Dec 1 / Jan 1. Bias by
   target season (Dec 1, fair - realized): 2017 +8.5c, 2018 -9.0c, 2019 -10.8c,
   2020 +21.1c, 2021 +11.1c, 2022 +0.2c, 2023 -4.1c, 2024 +14.6c, 2025 +27.3c.
+  THAT 50c HAD LOOK-AHEAD: this season's ranges are centred on the 2012-2025
+  climatology, so scoring them on 2017-2025 lets the benchmark see the target.
+
+THE PRIOR WITHOUT LOOK-AHEAD (--prior, 2026-11-30; Jack: "yes rebuild it").
+Each target season is replayed on a range of the city's width centred on the
+mean count of the seasons before it ("trail"), and on this season's range
+("kalshi", the 11/29 benchmark); model = no prior, ship = THE PRIOR on the
+rest's level (k = 1 on trail by construction), old = the 11/29 payout blend:
+    as-of           Dec 1  Jan 1  Feb 1  Mar 1  Apr 1  May 1
+    trail  50c      29.0c  29.0c  29.0c  29.0c  29.0c  29.1c
+    trail  model    28.9c  26.9c  23.6c  20.8c  17.4c  12.0c   (= ship)
+    trail  old      29.0c  27.0c  23.6c  20.8c  17.4c  12.0c
+    kalshi 50c      28.9c  28.9c  28.9c  28.9c  28.9c  28.9c
+    kalshi model    29.7c  27.7c  24.3c  21.2c  17.6c  12.3c
+    kalshi ship     28.7c  27.2c  24.3c  21.2c  17.6c  12.3c
+    kalshi old      28.8c  27.2c  24.3c  21.2c  17.6c  12.3c
+  On Dec 1 the trail model beat the trail 50c in 5 of 9 seasons. The season
+  count's RMSE: trailing climatology 4.6 weekdays, this season's middles
+  (look-ahead) 4.7, the model 4.6 on Dec 1 -> 1.9 on May 1.
+  What the 11/29 blend (w 0.5 on Dec 1) did to the parts that know this
+  season: the forecast days moved halfway to the monthly climatology scored
+  worse out of sample in 15 of 16 lead x fold cells (e.g. < 24h 0.050 ->
+  0.070, < 132h 0.073 -> 0.079; the exception < 168h fold B 0.072 -> 0.071);
+  the El Nino tilt at quarter strength 24.5c -> 23.7c against 23.4c at half
+  (hourly truth 2015 27.0c vs 26.9c, 2023 20.2c vs 20.4c).
 
 FORECAST CALIBRATION (--calibrate, 2026-11-29: 1,980 archived runs, 7,126
 station-weekdays): every lead bucket to 132h beat the monthly climatology out
@@ -48,7 +73,7 @@ before the season): every season since 1980 24.5c -> 23.4c tilted at half
 strength (never worse by season), 23.9c at full (worse in 1991 and 2023); on
 the hourly truth 2015 27.4 -> 26.9c, 2023 20.5 -> 20.4c at half.
 
-Standalone:  python precip_days_backtest.py [--calibrate | --enso] [--targets 2017-2025] [--variants 5,99]
+Standalone:  python precip_days_backtest.py [--calibrate | --enso | --prior] [--targets 2017-2025] [--variants 5,99]
 """
 
 import argparse
@@ -172,22 +197,122 @@ def climatology(specs: Dict[str, dict], variants=(3, 5, 8, 10, 99),
     return res
 
 
-def summarize(res: dict) -> str:
+def summarize(res: dict, order: Optional[List[str]] = None, scale: float = 100.0,
+              unit: str = "c") -> str:
     lines = []
-    keys = sorted(res, key=lambda s: (s != "half", int(s[1:]) if s != "half" else 0))
+    keys = order or sorted(res, key=lambda s: (s != "half", int(s[1:]) if s != "half" else 0))
     asofs = sorted({k for v in res.values() for k in v})
-    lines.append("variant  " + "  ".join(f"asof{k}:RMSE/bias(n)" for k in asofs))
+    width = max(7, max(len(v) for v in keys))
+    lines.append(f"{'variant':{width}s}  " + "  ".join(f"asof{k}:RMSE/bias(n)" for k in asofs))
     for v in keys:
         cells = []
         for k in asofs:
-            xs = res[v].get(k, [])
+            xs = res.get(v, {}).get(k, [])
             if not xs:
                 cells.append("        -        ")
                 continue
-            rmse = math.sqrt(sum((p - y) ** 2 for p, y, *_ in xs) / len(xs)) * 100
-            bias = sum(p - y for p, y, *_ in xs) / len(xs) * 100
-            cells.append(f"{rmse:5.1f}c/{bias:+5.1f}c({len(xs)})")
-        lines.append(f"{v:7s}  " + "  ".join(cells))
+            rmse = math.sqrt(sum((p - y) ** 2 for p, y, *_ in xs) / len(xs)) * scale
+            bias = sum(p - y for p, y, *_ in xs) / len(xs) * scale
+            cells.append(f"{rmse:5.1f}{unit}/{bias:+5.1f}{unit}({len(xs)})")
+        lines.append(f"{v:{width}s}  " + "  ".join(cells))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# THE PRIOR without look-ahead (--prior)
+PRIOR_ORDER = ["trail:half", "trail:model", "trail:ship", "trail:old",
+               "kalshi:half", "kalshi:model", "kalshi:ship", "kalshi:old"]
+COUNT_ORDER = ["n:trail", "n:kalshi", "n:model"]
+
+
+def prior_scores(specs: Dict[str, dict], targets=range(2017, 2026),
+                 min_all: int = 5) -> Tuple[dict, dict]:
+    """(payout rows, count rows). Each target season T is replayed on two
+    ranges of the city's width:
+      trail  -- centred on the mean whole-window count of every season before
+                T (what a range-setter knew then: no look-ahead);
+      kalshi -- this season's range (centred on 2012-2025, so its middle knows
+                T: the 11/29 benchmark).
+    On each, at every as-of date: 'model' (market_fair's p_model, no prior),
+    'ship' (market_fair's p: THE PRIOR on the rest's level), 'old' (the 11/29
+    blend, w x model + (1 - w) x 50c) and 'half' (a flat 50c), against T's
+    payout on that range. The count rows score weekdays: the trail centre,
+    this season's middle, and the model's mean on the trail range (its
+    prior_k is 1 there by construction)."""
+    res: Dict[str, Dict[int, list]] = {}
+    cnt: Dict[str, Dict[int, list]] = {}
+    for t, spec in sorted(specs.items()):
+        hist = load_hist(spec)
+        width = spec["cap"] - spec["floor"]
+        for T in targets:
+            if T not in hist:
+                continue
+            s0, s1 = pdf.season_bounds(date.fromisoformat(spec["start"]),
+                                       date.fromisoformat(spec["end"]), T)
+            spec_t = dict(spec, start=s0.isoformat(), end=s1.isoformat())
+            truth_n = season_truth(spec_t, hist[T])
+            if truth_n is None:
+                continue
+            prior = {s: v for s, v in hist.items() if s < T}
+            full = pdf.rest_counts(spec_t, prior, s0, 99)
+            if len(full) < min_all:
+                continue
+            centre = sum(r for _s, r in full) / len(full)
+            ranges = (("trail", dict(spec_t, floor=centre - width / 2.0, cap=centre + width / 2.0)),
+                      ("kalshi", spec_t))
+            for k, asof in enumerate(as_of_dates(s0, s1)):
+                obs = observed_to(spec_t, hist[T], asof)
+                now = datetime(asof.year, asof.month, asof.day, tzinfo=timezone.utc)
+                for lab, sp in ranges:
+                    row, why = pdf.market_fair(sp, prior, obs, None, [], now, seasons=99,
+                                               require_nbe=False, min_seasons=min_all)
+                    if row is None:
+                        continue
+                    y = pdf.payout(sp, truth_n)
+                    w = row["prior_w"]
+                    for v, p in (("model", row["p_model"]), ("ship", row["p"]),
+                                 ("old", w * row["p_model"] + (1.0 - w) * 0.5), ("half", 0.5)):
+                        res.setdefault(f"{lab}:{v}", {}).setdefault(k, []).append((p, y, t, T))
+                    if lab == "trail":
+                        for v, n in (("n:trail", centre), ("n:kalshi", (spec["floor"] + spec["cap"]) / 2.0),
+                                     ("n:model", row["mean_n"])):
+                            cnt.setdefault(v, {}).setdefault(k, []).append((n, truth_n, t, T))
+    return res, cnt
+
+
+def by_season(res: dict, a: str, b: str, k: int = 0) -> str:
+    """Per target season at as-of `k`: RMSE of `a` and `b` over the cities."""
+    seasons = sorted({x[3] for x in res.get(a, {}).get(k, [])})
+    out, wins = [], 0
+    for T in seasons:
+        ra = [(p - y) ** 2 for p, y, _t, s in res[a][k] if s == T]
+        rb = [(p - y) ** 2 for p, y, _t, s in res[b][k] if s == T]
+        ea, eb = math.sqrt(sum(ra) / len(ra)) * 100, math.sqrt(sum(rb) / len(rb)) * 100
+        wins += ea < eb
+        out.append(f"{T} {ea:4.1f}/{eb:4.1f}")
+    return f"{a} vs {b}, as-of {k}: " + ", ".join(out) + f"  ({a} better in {wins} of {len(seasons)})"
+
+
+def forecast_halved(samples: List[dict]) -> str:
+    """What the 11/29 blend did to the forecast days on Dec 1 (w 0.5): each
+    day's recalibrated probability moved halfway to the station's monthly
+    climatological rate. Out of sample (the two folds), per shipped bucket."""
+    lines = ["lead<h  n      Brier recal / halfway / clim   (fold A test, fold B test)"]
+    lo = 0.0
+    for hi, _a, _b in pdf.FORECAST_RECAL:
+        s = [x for x in samples if lo <= x["lead"] < hi]
+        cells = []
+        for train, test in ((lambda x: x["run"] < FOLD_SPLIT, lambda x: x["run"] >= FOLD_SPLIT),
+                            (lambda x: x["run"] >= FOLD_SPLIT, lambda x: x["run"] < FOLD_SPLIT)):
+            tr = [x for x in s if train(x)]
+            te = [x for x in s if test(x)]
+            a, b = fit_logistic([pdf._logit(x["p_raw"]) for x in tr], [x["y"] for x in tr])
+            pr = [1 / (1 + math.exp(-(a + b * pdf._logit(x["p_raw"])))) for x in te]
+            ys = [x["y"] for x in te]
+            ph = [0.5 * p + 0.5 * x["clim"] for p, x in zip(pr, te)]
+            cells.append(f"{brier(pr, ys):.4f}/{brier(ph, ys):.4f}/{brier([x['clim'] for x in te], ys):.4f}")
+        lines.append(f"{hi:5.0f}  {len(s):5d}  {cells[0]}  {cells[1]}")
+        lo = hi
     return "\n".join(lines)
 
 
@@ -376,6 +501,8 @@ def main(argv=None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--calibrate", action="store_true")
     ap.add_argument("--enso", action="store_true", help="score THE EL NINO TILT")
+    ap.add_argument("--prior", action="store_true",
+                    help="score THE PRIOR without look-ahead (and what the 11/29 blend did to the forecast and the tilt)")
     ap.add_argument("--targets", default="2017-2025", help="first-last target season")
     ap.add_argument("--variants", default="3,5,8,10,99")
     a = ap.parse_args(argv)
@@ -383,6 +510,30 @@ def main(argv=None) -> int:
     print(f"{len(specs)} markets")
     if a.enso:
         print(enso(specs))
+        return 0
+    if a.prior:
+        t0, t1 = (int(x) for x in a.targets.split("-"))
+        res, cnt = prior_scores(specs, range(t0, t1 + 1))
+        print("PAYOUT (cents) -- trail: ranges centred on the seasons before each target; "
+              "kalshi: this season's ranges (their 50c knows the target)")
+        print(summarize(res, PRIOR_ORDER))
+        print(by_season(res, "trail:model", "trail:half"))
+        print(by_season(res, "kalshi:model", "kalshi:half"))
+        print("COUNT (weekdays)")
+        print(summarize(cnt, COUNT_ORDER, scale=1.0, unit="d"))
+        shrink = pdf.ENSO_SHRINK
+        try:
+            pdf.ENSO_SHRINK = shrink / 2.0
+            print(f"THE EL NINO TILT at {pdf.ENSO_SHRINK:g} (what the 11/29 blend left of it on Dec 1):")
+            print(enso(specs))
+        finally:
+            pdf.ENSO_SHRINK = shrink
+        print(f"THE EL NINO TILT as shipped ({shrink:g}):")
+        print(enso(specs))
+        samples = calib_samples(specs)
+        print(f"FORECAST DAYS halfway to the climatology (what the 11/29 blend did on Dec 1), "
+              f"{len(samples)} station-weekdays:")
+        print(forecast_halved(samples))
         return 0
     if a.calibrate:
         samples = calib_samples(specs)

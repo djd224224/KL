@@ -371,21 +371,69 @@ class TestPrior(unittest.TestCase):
         self.assertEqual(pdf.prior_weight(pdf.PRIOR_FULL_AT), 1.0)
         self.assertEqual(pdf.prior_weight(0.9), 1.0)
 
-    def test_the_fair_blends_the_model_with_the_middle(self):
-        s = spec(floor=20.0, cap=40.0)
-        h = hist_of(range(2012, 2026))                       # ~26 rainy weekdays: 30c
+    def _clim(self, s, h):
+        full = pdf.rest_counts(s, h, date.fromisoformat(s["start"]))
+        return sum(r for _s, r in full) / len(full)
+
+    def test_the_prior_moves_the_rests_level_only(self):
+        s = spec(floor=20.0, cap=40.0)                       # middle 30
+        h = hist_of(range(2012, 2026))                       # ~26 rainy weekdays a season
+        c = self._clim(s, h)
+        self.assertAlmostEqual(pdf.prior_k(s, h), 30.0 / c, places=6)
         obs0 = {"counted": 0, "uncertain": 0, "next": "2026-12-01", "through": None}
         row, why = pdf.market_fair(s, h, obs0, None, [], datetime(2026, 11, 30, tzinfo=timezone.utc),
                                    require_nbe=False)
         self.assertEqual(why, "")
         self.assertEqual(row["prior_w"], pdf.PRIOR_W0)
-        self.assertAlmostEqual(row["p"], pdf.PRIOR_W0 * row["p_model"] + (1 - pdf.PRIOR_W0) * 0.5, places=4)
+        level = pdf.PRIOR_W0 + (1 - pdf.PRIOR_W0) * 30.0 / c
+        rest = [r for _s, r in pdf.rest_counts(s, h, date(2026, 12, 1))]
+        self.assertEqual(row["p"], pdf.fair_payout(s, 0, [], [r * level for r in rest])["p"])
+        self.assertEqual(row["p_model"], pdf.fair_payout(s, 0, [], rest)["p"])
+        self.assertGreater(row["p"], row["p_model"])         # pulled toward the middle
+        self.assertAlmostEqual(row["mean_n"], c * level, places=1)
+        # the counted weekdays are not blended: 5 wet in the first week
+        obs = {"counted": 5, "uncertain": 0, "next": "2026-12-08", "through": "2026-12-07"}
+        row, why = pdf.market_fair(s, h, obs, None, [], datetime(2026, 12, 8, tzinfo=timezone.utc),
+                                   require_nbe=False)
+        w = pdf.prior_weight(5 / 131)
+        rest = [r for _s, r in pdf.rest_counts(s, h, date(2026, 12, 8))]
+        self.assertEqual(row["p"], pdf.fair_payout(
+            s, 5, [], [r * (w + (1 - w) * 30.0 / c) for r in rest])["p"])
+        old_blend = w * row["p_model"] + (1 - w) * 0.5
+        self.assertGreater(abs(row["p"] - old_blend), 0.01)
         # a third of the way in: the model alone
         obs = {"counted": 9, "uncertain": 0, "next": "2027-02-15", "through": "2027-02-12"}
         row, why = pdf.market_fair(s, h, obs, None, [], datetime(2027, 2, 13, tzinfo=timezone.utc),
                                    require_nbe=False)
         self.assertEqual((row["prior_w"], row["p"]), (1.0, row["p_model"]))
         self.assertGreater(row["elapsed"], pdf.PRIOR_FULL_AT)
+
+    def test_a_range_on_the_climatology_leaves_the_fair_and_the_tilt_whole(self):
+        h = hist_of(range(2012, 2026))
+        c = self._clim(spec(), h)
+        s = spec(floor=c - 10.0, cap=c + 10.0)
+        self.assertAlmostEqual(pdf.prior_k(s, h), 1.0, places=9)
+        obs0 = {"counted": 0, "uncertain": 0, "next": "2026-12-01", "through": None}
+        now = datetime(2026, 11, 30, tzinfo=timezone.utc)
+        row = pdf.market_fair(s, h, obs0, None, [], now, require_nbe=False)[0]
+        self.assertEqual(row["p"], row["p_model"])
+        wet = pdf.market_fair(s, h, obs0, None, [], now, require_nbe=False,
+                              daily_long=daily_record())[0]
+        self.assertGreater(wet["enso_factor"], 1.0)
+        self.assertEqual(wet["p"], wet["p_model"])           # the tilt is not shrunk
+        self.assertAlmostEqual(wet["mean_n"], c * wet["enso_factor"], places=1)
+
+    def test_k_is_clamped_and_needs_history(self):
+        h = hist_of(range(2012, 2026))
+        self.assertEqual(pdf.prior_k(spec(floor=60.0, cap=80.0), h), pdf.PRIOR_K_BOUNDS[1])
+        self.assertEqual(pdf.prior_k(spec(floor=0.0, cap=4.0), h), pdf.PRIOR_K_BOUNDS[0])
+        self.assertIsNone(pdf.prior_k(spec(), {}))
+        dry = hist_of(range(2012, 2026), wet_weekday=9)       # never wet
+        self.assertIsNone(pdf.prior_k(spec(), dry))
+        obs0 = {"counted": 0, "uncertain": 0, "next": "2026-12-01", "through": None}
+        row = pdf.market_fair(spec(floor=0.0, cap=4.0), dry, obs0, None, [],
+                              datetime(2026, 11, 30, tzinfo=timezone.utc), require_nbe=False)[0]
+        self.assertEqual((row["prior_k"], row["p"]), (None, row["p_model"]))
 
 
 class TestWriteFile(unittest.TestCase):
@@ -442,8 +490,12 @@ class TestWriteFile(unittest.TestCase):
         self.assertEqual((row["tz"], row["h0"], row["window"]), ("America/New_York", 9, ["2026-12-01", "2027-06-01"]))
         self.assertTrue(row["forecast"])
         self.assertEqual(row["clim_seasons"], min(pdf.CLIM_SEASONS, 2026 - pdf.FIRST_SEASON))
-        # one Tuesday in five: ~26 of ~130 weekdays
-        self.assertAlmostEqual(row["mean_n"], 26.2, delta=1.5)
+        # one Tuesday in five: ~26 of ~130 weekdays; the range's middle (14.5)
+        # clamps THE PRIOR's k, and the rest's level moves halfway to it
+        self.assertEqual(row["prior_k"], pdf.PRIOR_K_BOUNDS[0])
+        level = pdf.PRIOR_W0 + (1 - pdf.PRIOR_W0) * pdf.PRIOR_K_BOUNDS[0]
+        self.assertAlmostEqual(row["mean_n"], 26.2 * level, delta=1.5)
+        self.assertGreater(row["p_model"], row["p"])
         self.assertIn("not a", js["missing"][bad["ticker"]])
         # the past seasons are cached: a second pass reads only this season
         n = len(self.calls)
