@@ -471,8 +471,9 @@ class TestWriteFile(unittest.TestCase):
         return rows_text(rows)
 
     def nbe(self, icao):
+        """A whole run (A WHOLE RUN): 21 periods, 12 hours apart."""
         rt = self.now - timedelta(hours=3)
-        return rt, [(rt + timedelta(hours=12 * k), 0.2) for k in range(1, 14)]
+        return rt, [(rt + timedelta(hours=12 * k), 0.2) for k in range(1, 22)]
 
     def test_end_to_end(self):
         self.now = datetime(2026, 12, 3, 23, 30, tzinfo=timezone.utc)     # Thu 18:30 ET
@@ -570,6 +571,79 @@ class TestWriteFile(unittest.TestCase):
         with open(path, encoding="utf-8") as f:
             row = json.load(f)["markets"][T]
         self.assertEqual((row["counted"], row["next"]), (0, "2026-12-01"))
+
+    def test_a_partly_loaded_run_is_not_kept(self):
+        """2026-11-30 ~13:30Z: IEM served the 12Z run's last 6 periods at KSPG
+        and KCLE while it was still loading the rest."""
+        self.now = datetime(2026, 12, 3, 23, 30, tzinfo=timezone.utc)
+        self.last = datetime(2026, 12, 3, 17, 53)
+        path = os.path.join(self.dir, "precip_days_fair.json")
+        rt1 = self.now - timedelta(hours=3)
+        rt2 = rt1 + timedelta(hours=12)
+        whole1 = [(rt1 + timedelta(hours=12 * k), 0.2) for k in range(1, 22)]
+        whole2 = [(rt2 + timedelta(hours=12 * k), 0.6) for k in range(1, 22)]
+        read = {}
+        kw = dict(markets_in={"KXPRECIPDAYSWEEKDAYS": [market()]}, fetch=self.fetch,
+                  nbe=lambda icao: read["run"], daily=self.daily)
+        logs = []
+
+        def write(minutes):
+            self.now += timedelta(minutes=minutes)
+            self.last += timedelta(minutes=minutes)
+            res = pdf.write_fair_file(path, now=self.now, **kw)
+            with open(path, encoding="utf-8") as f:
+                return res, json.load(f)
+
+        def partial_logs():
+            return [m for m in logs if "partly loaded" in m]
+
+        with mock.patch.object(pdf, "_log", logs.append):
+            # the first read is partial: no run kept, so no fair in season
+            read["run"] = (rt1, whole1[-6:])
+            (ok, miss), js = write(0)
+            self.assertEqual((ok, miss), (0, 1))
+            self.assertIn("no NBE run", js["missing"][T])
+            self.assertNotIn("runtime", js["nbe"]["KDJT"])
+            self.assertIn("first period ends", partial_logs()[0])
+            # the next pass reads again and gets the whole run
+            read["run"] = (rt1, whole1)
+            (ok, miss), js = write(5)
+            self.assertEqual((ok, miss), (1, 0))
+            row = js["markets"][T]
+            self.assertEqual(row["nbe_run"], rt1.isoformat())
+            self.assertTrue(row["forecast"])
+            self.assertNotIn("partial", js["nbe"]["KDJT"])
+            # an hour on the next run reads partial: the whole one stands, logged once
+            read["run"] = (rt2, whole2[-6:])
+            for minutes in (61, 5):
+                (ok, miss), js = write(minutes)
+                row = js["markets"][T]
+                self.assertEqual((ok, row["nbe_run"]), (1, rt1.isoformat()))
+                self.assertTrue(row["forecast"])
+                self.assertTrue(js["nbe"]["KDJT"]["partial"].startswith(rt2.isoformat()))
+            self.assertEqual(len(partial_logs()), 2)
+            self.assertIn("keeping the 12-03T20:30 run", partial_logs()[1])
+            # once IEM has all of it, it is read and kept
+            read["run"] = (rt2, whole2)
+            (ok, miss), js = write(5)
+            self.assertEqual(js["markets"][T]["nbe_run"], rt2.isoformat())
+            self.assertNotIn("partial", js["nbe"]["KDJT"])
+            self.assertEqual(len(partial_logs()), 2)
+
+
+class TestWholeRun(unittest.TestCase):
+    RT = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
+
+    def run_(self, ks, first_h=24):
+        return [(self.RT + timedelta(hours=first_h + 12 * k), 0.2) for k in ks]
+
+    def test_what_a_whole_run_looks_like(self):
+        self.assertIsNone(pdf.nbe_partial(self.RT, self.run_(range(21))))             # live: +24h .. +264h
+        self.assertIsNone(pdf.nbe_partial(self.RT, self.run_(range(21), first_h=23)))  # the archive's
+        self.assertIn("first period ends 204h", pdf.nbe_partial(self.RT, self.run_(range(15, 21))))
+        self.assertIn("last period ends 132h", pdf.nbe_partial(self.RT, self.run_(range(10))))
+        self.assertIn("24h gap", pdf.nbe_partial(self.RT, self.run_([k for k in range(21) if k != 8])))
+        self.assertEqual(pdf.nbe_partial(self.RT, []), "no periods")
 
 
 if __name__ == "__main__":

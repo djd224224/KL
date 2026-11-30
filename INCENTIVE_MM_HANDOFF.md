@@ -11396,3 +11396,12 @@ Jack: "yes rebuild it. and increase 5000 to 7000 so the 180 can sit overnight".
   - PRIOR_W0 0.5 is a judgment, not a fit. Without look-ahead k = 1, and this season's middles predicted 2017-2025 counts no better than the trailing climatology (4.7 vs 4.6 weekdays). Its case is the settlement source: The Weather Company, not the IEM archive the climatology reads. `IMM_PRECIP_DAYS_PRIOR_W0=1` turns it off.
 - **Effect on the 11/30 12Z fairs** (same run, new vs old blend): 3.0c on average. Up: SAN +11.0c, PHX +8.7, LAX +8.5, LV +6.5, DFW +5.5. Down: PIT -5.9, NYC -4.4, BOS -4.3, EWR -4.2. PDX stays ~38c (k 1.24: Kalshi's middle 45.5 vs our 36.9). 9 cities now sit more than 10c from 50c (2 with the old blend, 12 with the model alone).
 - **Event cap:** `PRECIP_DAYS_EVENT_CAP` 7,000 (was 5,000). The quote loop splits the event's room by the cities left and resting bids spend it. 33 overnight ladders of 180 take 5,940, leaving ~1,060 of net position before the overnight rungs shrink (5,000 trimmed them to ~150). At 20c that is $1,400 of stress, still under the $2,000 group cap, so the event cap binds first.
+
+### 2026-11-30 (3) — the precip fair keeps out a partly loaded NBE run
+
+Jack: "Do this task here: Guard the precip fair against partial NBE runs".
+
+- IEM loads a run's rows over some minutes after ~01:20Z / 13:20Z, and its newest-run read returns whatever rows are in. At ~13:30Z on 11/30 the 12Z run read as its last 6 periods (from 12-09) at KSPG and KCLE. No forecast weekday could be priced, so those fairs fell back to the climatology (St. Petersburg ~3c), and the writer would have kept that read for its hour.
+- `precip_days_fair.nbe_partial`: every archived run (1,980) is 21 twelve-hour periods, the first ending 23-24h after the run and the last 263-264h. A read whose first period ends past `NBE_FIRST_MAX_H` (30h), whose last ends before `NBE_MIN_REACH_H` (240h), or that has a gap is not kept. The cached run stands, the next pass (5 min) reads again, and each partial run is logged once (`NBE <station> <run> run is partly loaded ...`).
+- With no cached run (a fresh file), a partial read leaves the market without a fair until a whole run is read, as with a failed read.
+- The bot imports `precip_days_fair` once, in its refresher thread, so the guard takes effect at the bot's next relaunch.

@@ -129,6 +129,18 @@ OBS_REREAD_DAYS = 4              # the incremental read starts this far before t
 EVENTS_TTL_SECS = 3600
 NBE_TTL_SECS = 3600
 NBE_MAX_AGE_HOURS = 30.0
+# A WHOLE RUN (2026-11-30). IEM loads a run's rows over some minutes after
+# ~01:20Z / 13:20Z, and the newest-run read returns whatever rows are in: at
+# ~13:30Z on 11/30 the 12Z run read as its last 6 periods (from 12-09) at
+# KSPG and KCLE, so no forecast weekday could be priced and those fairs fell
+# back to the climatology (St. Petersburg ~3c) for the hour a read is kept.
+# Every archived run (1,980, Dec 2025 - Mar 2026) is 21 twelve-hour periods,
+# the first ending 23-24h after the run and the last 263-264h. A read whose
+# first period ends past NBE_FIRST_MAX_H, whose last ends before
+# NBE_MIN_REACH_H, or with a gap between periods is not kept (nbe_partial):
+# the cached run stands and the next pass reads again.
+NBE_FIRST_MAX_H = 30.0
+NBE_MIN_REACH_H = 240.0
 FORECAST_MAX_LEAD_H = 270.0      # the NBE days the forecast layer takes (to ~11 days; FORECAST_RECAL's last row)
 STAND_ASIDE_FROM = (8, 45)       # local: the bot's stand-aside on a weekday starts
 
@@ -514,6 +526,23 @@ def fetch_nbe(icao: str, http=requests) -> Tuple[Optional[datetime], List[Tuple[
         _iem_last[0] = time.monotonic()
     r.raise_for_status()
     return parse_nbe(r.json())
+
+
+def nbe_partial(runtime: datetime, periods: List[Tuple[datetime, float]]) -> Optional[str]:
+    """Why a read run looks partly loaded at IEM (A WHOLE RUN), else None."""
+    if not periods:
+        return "no periods"
+    first = (periods[0][0] - runtime).total_seconds() / 3600.0
+    last = (periods[-1][0] - runtime).total_seconds() / 3600.0
+    if first > NBE_FIRST_MAX_H:
+        return f"its first period ends {first:.0f}h out"
+    if last < NBE_MIN_REACH_H:
+        return f"its last period ends {last:.0f}h out"
+    gap = max(((b[0] - a[0]).total_seconds() / 3600.0 for a, b in zip(periods, periods[1:])),
+              default=12.0)
+    if gap > 12.0 + 1e-6:
+        return f"a {gap:.0f}h gap between periods"
+    return None
 
 
 def forecast_days(spec: dict, first: date, runtime: Optional[datetime],
@@ -1011,7 +1040,9 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
     EVENTS_TTL_SECS (`markets_in`: {series: [market]} for tests), this
     season's readings every OBS_TTL_SECS and each station's NBE every
     NBE_TTL_SECS; a failed read reuses the file's (an observation older than
-    OBS_MAX_AGE_MIN, a run older than NBE_MAX_AGE_HOURS: no fair)."""
+    OBS_MAX_AGE_MIN, a run older than NBE_MAX_AGE_HOURS: no fair), and so
+    does a run read before IEM has all of it (nbe_partial), read again the
+    next pass."""
     now = now or datetime.now(timezone.utc)
     ts = now.timestamp()
     old = _read_json(path)
@@ -1119,7 +1150,17 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
         if ts - float(nc.get("at") or 0) >= NBE_TTL_SECS:
             try:
                 rt, per = nbe(spec["station"])
-                if rt is not None:
+                why = nbe_partial(rt, per) if rt is not None else None
+                if why:
+                    # A WHOLE RUN: keep the cached run ("at" unchanged, so the
+                    # next pass reads again); log each partial run once
+                    seen = f"{rt.isoformat()} {len(per)} {why}"
+                    if nc.get("partial") != seen:
+                        kept = f"the {nc['runtime'][5:16]} run" if nc.get("runtime") else "no run"
+                        _log(f"NBE {spec['station']} {rt:%m-%d %H}Z run is partly loaded "
+                             f"({len(per)} periods, {why}): keeping {kept}, reading again next pass")
+                    nc = nbe_cache[spec["station"]] = dict(nc, partial=seen)
+                elif rt is not None:
                     nc = nbe_cache[spec["station"]] = {
                         "at": ts, "runtime": rt.isoformat(),
                         "periods": [[f.isoformat(), p] for f, p in per]}
@@ -1148,6 +1189,7 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
                          "max_open_uncertain": MAX_OPEN_UNCERTAIN,
                          "forecast_recal": FORECAST_RECAL,
                          "nbe_max_age_h": NBE_MAX_AGE_HOURS,
+                         "nbe_first_max_h": NBE_FIRST_MAX_H, "nbe_min_reach_h": NBE_MIN_REACH_H,
                          "obs_max_age_min": OBS_MAX_AGE_MIN}}
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"
