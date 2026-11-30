@@ -799,5 +799,117 @@ class TestOrdersAhead(unittest.TestCase):
                           "\"Yes, hold always\")\n", cm.render_text(ctx))
 
 
+class TestHtml(unittest.TestCase):
+    """The HTML part (Jack 2026-11-30: "fix the join wait email and leads
+    email, to be more like the night quotes and cheap books email so its
+    clear and easy to read"): the text's numbers, laid out as tables."""
+
+    def _ctx(self, fills=None, rows=None, leads=None):
+        leads = leads if leads is not None else {
+            ("T1", "bid"): {"spans": [[_ts(6), _ts(9)]], "kind": "comp", "px": 40, "best": 35,
+                            "implied": 50, "who": "T2's book", "leading_at_end": False},
+            ("W1", "ask"): {"spans": [[_ts(6), _ts(7)]], "kind": "fair", "px": 62, "best": 59,
+                            "implied": 57, "leading_at_end": True}}
+        fills = fills if fills is not None else [
+            dict(ticker="T1", side="bid", count=100.0, px=40.0, kind="comp", ts=_ts(7),
+                 mark=45.0, usd=5.0),
+            dict(ticker="W1", side="ask", count=150.0, px=62.0, kind="fair", ts=_ts(8),
+                 mark=42.0, usd=30.0),
+            dict(ticker="W1", side="ask", count=50.0, px=62.0, kind="fair", ts=_ts(8, 2),
+                 mark=42.0, usd=10.0)]
+        h = cm.hedge_summary(rows if rows is not None else [
+            {"kind": "open", "job": "j1"},
+            {"kind": "done", "job": "j1", "ticker": "T1", "side": "bid", "edge_c": 3.0,
+             "count": 100}], [], _ts(12))
+        ctx = dict(day="2026-10-29", leads=leads, groups=(125, 78), fills=fills, hedges=h,
+                   est={}, rewards={"T1": 1.25, "W1": 0.25}, now="2026-10-30T12:00:00+00:00")
+        ctx["level"], ctx["reasons"] = cm.verdict(ctx)
+        return ctx
+
+    def test_the_sections_and_the_money_match_the_text(self):
+        ctx = self._ctx()
+        page = cm.render_html(ctx)
+        for s in ("Leads: Thu Oct 29 (ET)", "Status: <b style=", ">OK</b>", "What needs a look",
+                  "Fills on leads", "Top earners while leading", "Hedges on other fills",
+                  "Complement leads by event", "Fair leads by event", "Counts: complement 1 sides",
+                  "IMM_FAIR_LEAD=dry|off the fair leads."):
+            self.assertIn(s, page)
+        T = cm.totals(ctx)
+        self.assertAlmostEqual(T["net"], 44.5)
+        # the All row ends on the subject's net, bold; the hedges only there
+        all_row = page[page.index("<b>All</b>"):]
+        all_row = all_row[:all_row.index("</tr>")]
+        self.assertIn(f"<b><span style=\"color:{cm.GOOD}\">{cm.usd(T['net'])}</span></b>", all_row)
+        self.assertIn(cm.usd(T["locks"]), all_row)
+        self.assertIn("NET +$44.50", cm.render_text(ctx))
+        # partial fills at one price are one row: W1's 150 + 50 at 62c
+        fl = page[page.index("Fills on leads"):page.index("Top earners while leading")]
+        self.assertIn("<td style=\"" + cm.S_TD + "\">200</td>", fl)
+        self.assertEqual(fl.count(">W1</td>"), 1)
+        self.assertLess(fl.index(">W1</td>"), fl.index(">T1</td>"))      # biggest first
+        self.assertIn("04:00-04:02", page)
+        self.assertIn("hedged, counted in the hedges", page)
+        self.assertTrue(page.isascii())
+
+    def test_escaping_an_empty_day_and_a_failed_scan(self):
+        bad = "KX<B>-1"
+        ctx = self._ctx(fills=[dict(ticker=bad, side="ask", count=5.0, px=10.0, kind="fair",
+                                    ts=_ts(7), mark=None, usd=None)],
+                        leads={(bad, "ask"): {"spans": [[_ts(6), _ts(9)]], "kind": "fair",
+                                              "px": 10, "best": 12, "implied": 30,
+                                              "leading_at_end": True}})
+        ctx["ahead"] = {"events": [], "files": 0, "rows": 0, "error": "OSError('<x>')"}
+        page = cm.render_html(ctx)
+        self.assertNotIn(bad, page)
+        self.assertIn("KX&lt;B&gt;-1", page)
+        self.assertIn("Not read: OSError('&lt;x&gt;').", page)
+        self.assertIn("no price", page)
+        empty = self._ctx(fills=[], rows=[], leads={})
+        empty["rewards"] = {}
+        page = cm.render_html(empty)
+        self.assertIn("No fills on leads.", page)
+        self.assertIn("<p style=\"" + cm.S_P + "\">Nothing.</p>", page)
+        self.assertNotIn("Orders in front", page)
+        self.assertNotIn("leads by event", page)
+
+    def test_main_sends_the_page_and_writes_it_with_html(self):
+        ctx = self._ctx()
+        sent = {}
+
+        class FakeAlerter:
+            enabled = True
+
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject="", html=None):
+                sent.update(body=body, subject=subject, html=html)
+                return True
+
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(imm, "STATUS_DIR", d), \
+                mock.patch.object(cm, "build_report", return_value=ctx), \
+                mock.patch.object(cm, "low_priority"), \
+                mock.patch.object(imm, "Alerter", FakeAlerter):
+            out = os.path.join(d, "page.html")
+            self.assertEqual(cm.main(["--test", "--day", "2026-10-29", "--html", out]), 0)
+            with open(out, encoding="utf-8") as f:
+                self.assertEqual(f.read(), sent["html"])
+        self.assertEqual(sent["body"], cm.render_text(ctx))
+        self.assertEqual(sent["subject"], cm.subject_for(ctx))
+        self.assertIn("Fills on leads", sent["html"])
+        # a page that cannot be built leaves the text to go alone
+        sent.clear()
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(imm, "STATUS_DIR", d), \
+                mock.patch.object(cm, "build_report", return_value=ctx), \
+                mock.patch.object(cm, "low_priority"), \
+                mock.patch.object(cm, "render_html", side_effect=KeyError("x")), \
+                mock.patch.object(imm, "Alerter", FakeAlerter):
+            self.assertEqual(cm.main(["--test", "--day", "2026-10-29"]), 0)
+        self.assertIsNone(sent["html"])
+        self.assertEqual(sent["body"], cm.render_text(ctx))
+
+
 if __name__ == "__main__":
     unittest.main()

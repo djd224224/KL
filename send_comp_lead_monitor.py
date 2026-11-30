@@ -119,6 +119,7 @@ import argparse
 import ctypes
 import glob
 import gzip
+import html as _html
 import json
 import os
 import re
@@ -1508,6 +1509,361 @@ def render_text(ctx) -> str:
     return "\n".join(out)
 
 
+# ---- the HTML email, laid out like the cheap-side and nights emails (Jack
+# 2026-11-30: "fix the join wait email and leads email, to be more like the
+# night quotes and cheap books email so its clear and easy to read"). The
+# same numbers as render_text, which stays the plain-text part.
+
+INK, MUTED, LINE, GOOD, BAD, AMBER, BAND = ("#1f2328", "#59636e", "#d1d9e0", "#1a7f37", "#cf222e",
+                                            "#9a6700", "#f6f8fa")
+S_TD = f"padding:5px 8px;border-top:1px solid {LINE};font-size:13px;vertical-align:top"
+S_TH = (f"padding:5px 8px;border-bottom:2px solid {LINE};font-size:12px;color:{MUTED};font-weight:600;"
+        f"text-align:left")
+S_BAND = f"padding:7px 8px 4px 8px;border-top:1px solid {LINE};font-size:13px;font-weight:600;background:{BAND}"
+S_SMALL = f"color:{MUTED};font-size:11px"
+S_P = "margin:0 0 10px 0;font-size:13px"
+S_H3 = "margin:12px 0 2px 0;font-size:15px"
+S_NOTE = f"margin:0 0 10px 0;color:{MUTED};font-size:12px"
+S_UL = "margin:4px 0 12px 0;padding-left:20px;font-size:13px"
+HTML_FILL_ROWS = 25             # the fills table shows this many; the rest as one line
+LEVEL_COLOR = {"OK": GOOD, "WATCH": AMBER, "PROBLEM": BAD}
+
+
+def _esc(s) -> str:
+    return _html.escape(str(s), quote=False)
+
+
+def _col(x: float, bold: bool = False) -> str:
+    x = round(float(x), 2) + 0.0
+    s = f'<span style="color:{INK if x == 0 else GOOD if x > 0 else BAD}">{usd(x)}</span>'
+    return f"<b>{s}</b>" if bold else s
+
+
+def _small(s) -> str:
+    return f'<br><span style="{S_SMALL}">{s}</span>' if s else ""
+
+
+def _tbl(head, rows) -> str:
+    """A table like the cheap-side email's; a row that is a string is a band
+    across the table."""
+    th = "".join(f'<th style="{S_TH}">{_esc(h)}</th>' for h in head)
+    out = []
+    for r in rows:
+        if isinstance(r, str):
+            out.append(f'<tr><td colspan="{len(head)}" style="{S_BAND}">{r}</td></tr>')
+        else:
+            out.append("<tr>" + "".join(f'<td style="{S_TD}">{x}</td>' for x in r) + "</tr>")
+    return f'<table style="border-collapse:collapse;margin:6px 0 14px 0"><tr>{th}</tr>{"".join(out)}</table>'
+
+
+def _ul(items, style: str = S_UL) -> str:
+    return (f'<ul style="{style}">' + "".join(f'<li style="margin:2px 0">{i}</li>' for i in items)
+            + "</ul>")
+
+
+def _hhmm(ts: float) -> str:
+    return f"{datetime.fromtimestamp(ts, timezone.utc).astimezone(imm.ET):%H:%M}"
+
+
+def _ahead_html(ctx) -> list:
+    """ORDERS IN FRONT OF A LEAD as tables: the same spells, rule and medians
+    as _ahead_lines."""
+    ah = ctx.get("ahead")
+    if ah is None or not ctx["leads"]:
+        return []
+    h = [f'<h3 style="{S_H3}">Orders in front of a lead</h3>']
+    if ah.get("error"):
+        return h + [f'<p style="{S_P}">Not read: {_esc(ah["error"])}.</p>']
+    bar = hold_bar()
+    gone = len(ah.get("events") or []) - len(_decided(ah.get("events") or []))
+    ev = _decided(ah.get("events") or [])
+    if not ev:
+        return h + [f'<p style="{S_P}">None ({ah.get("rows", 0):,} books of leading markets in '
+                    f'{ah.get("files", 0)} book_depth file(s)'
+                    + (f"; {gone} spell(s) ended with the lead off" if gone else "") + ").</p>"]
+    S = ahead_summary(ev)                   # each spell against the bar of its time
+    sides = {(e["t"], e["side"]) for e in ev}
+    went = datetime.fromtimestamp(HOLD_ALWAYS_SINCE, timezone.utc).astimezone(imm.ET)
+    since = f"{went:%H:%M} ET {went:%m/%d}"
+    if bar > 1.0:
+        rule = "Every order in front is fought (IMM_COMP_LEAD_HOLD_SMALL=0)."
+    elif bar <= 0:
+        rule = ("The rule: a lead stays put whatever rests in front of it (Jack 11/01: \"Yes, hold "
+                "always\")"
+                + (f"; until {since} it held while it kept {HALF_BAR:.0%} of its side and moved "
+                   f"up below that" if any(e["last"] < HOLD_ALWAYS_SINCE for e in ev) else "") + ".")
+    else:
+        rule = (f"The rule: a lead stays put while it keeps {bar:.0%} of its side, and moves up "
+                f"toward the model below that (Jack 10/30: \"Hold at one half\").")
+    h.append(f'<p style="{S_P}">{len(ev)} time{"s" if len(ev) != 1 else ""} an order rested ahead '
+             f'of a lead, on {len(sides)} lead side{"s" if len(sides) != 1 else ""} (one spell at one '
+             f'lead price, however the orders in front came and went). {_esc(rule)}</p>')
+    rows = []
+    if S["held"]:
+        kept = [e["kept"] for e in S["held"]]
+        rows.append(["held", f"{len(S['held']):,}",
+                     f"stayed put, kept a median {_med(kept):.0%} of its side (lowest {min(kept):.0%}), "
+                     f"a median {_med([e['ahead'] for e in S['held']]):,.0f} lots in front"])
+    fbar = bar if 0 < bar <= 1.0 else HALF_BAR
+    for k in ("fought", "chased"):
+        g = S[k]
+        if not g:
+            if k == "chased":
+                rows.append(["chased", "0", "no lead moved up for an order in front" if bar <= 0
+                             else f"none moved up while it kept {bar:.0%} of its side"])
+            continue
+        walked = [e["moved"] for e in g]
+        if k == "fought":
+            what = "moved up" if bar > 1.0 else f"kept under {fbar:.0%}, moved up"
+            note = (f"; all of them before the hold-always rule went live ({since})"
+                    if bar <= 0 else "")
+        else:
+            what = ("moved up though the rule held it," if bar <= 0
+                    else f"moved up though it kept {bar:.0%} or more,")
+            before = sum(1 for e in g if e["ts"] < HOLD_HALF_SINCE)
+            note = (f"; {'all' if before == len(g) else before} of them before the rule went "
+                    f"live ({_et(HOLD_HALF_SINCE)[4:]} 10/30)" if before else "")
+        rows.append([k, f"{len(g):,}",
+                     f"{_esc(what)} a median {_med(walked):.0f}c toward the model "
+                     + _small(f"{sum(walked)}c in all; a median {_med([e['ahead'] for e in g]):,.0f} "
+                              f"lots in front{_esc(note)}")])
+    if S["under"]:
+        rows.append([f"under {fbar:.0%}", f"{len(S['under']):,}",
+                     "stayed put: the order in front sat at or past the lead's cap, or left within "
+                     "a cycle"])
+    if S["down"]:
+        rows.append(["moved down", f"{len(S['down']):,}", "moved its price down"])
+    if gone:
+        rows.append(["lead off", f"{gone:,}", "ended with the lead off (a gate hold, an off, a cap "
+                                               "below its own rungs): not counted above"])
+    h.append(_tbl(["what the bot did", "times", ""], rows))
+    by_side: dict = defaultdict(list)
+    for e in ev:
+        by_side[(e["t"], e["side"])].append(e)
+    top = sorted(by_side.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:AHEAD_LIST]
+    srows = []
+    for (t, side), g in top:
+        s = ahead_summary(g)
+        held = [e["kept"] for e in s["held"]]
+        parts = [f"held {len(held)}" + (f" ({min(held):.0%}-{max(held):.0%})" if held else "")]
+        parts += [f"{k} {len(s[k])}" for k in ("fought", "chased", "under", "down") if s[k]]
+        srows.append([_esc(t) + _small(side), "fair" if g[0]["kind"] == "fair" else "complement",
+                      f"{len(g):,}", _esc(", ".join(parts))])
+    h.append(f'<p style="{S_P}">Most often ({len(top)} of {len(by_side)} sides):</p>')
+    h.append(_tbl(["lead side", "source", "times", "what the bot did"], srows))
+    return h
+
+
+def render_html(ctx) -> str:
+    """The email's HTML page: the same numbers as render_text, laid out like
+    the cheap-side email -- the money as a table, what needs a look, then
+    each fill, the top earners, the orders in front, the hedges and the
+    leads by event."""
+    day = datetime.strptime(ctx["day"], "%Y-%m-%d")
+    T = totals(ctx)
+    rew = ctx.get("rewards") or {}
+    comp, fair, _cf, _ff = _split(ctx)
+    hd = ctx["hedges"]
+    lk = hd["locks"]
+    locked = _locked_sides(ctx)
+    open_t = {j.get("ticker") for j in hd["open_now"]}
+    fills = _merged_fills(ctx["fills"])
+    level = ctx["level"]
+    h = [f'<div style="font-family:Segoe UI,Arial,sans-serif;color:{INK};max-width:1000px">',
+         f'<h2 style="margin:0 0 4px 0;font-size:18px">Leads: {day:%a %b} {day.day} (ET)</h2>',
+         f'<p style="margin:0 0 10px 0;color:{MUTED};font-size:13px">A lead is a 200-lot order the bot '
+         f'puts at the front of a market\'s line, priced off our model ("fair": '
+         f'{_esc(_fair_names(fair))}) or off the other markets in its event ("complement"). Being '
+         f'first in line earns most of that side\'s reward; the risk is getting filled. Status: '
+         f'<b style="color:{LEVEL_COLOR.get(level, INK)}">{_esc(level)}</b>.</p>']
+
+    # the money: one row a source, then All (= the subject's net)
+    a_ts = day_window(datetime.strptime(ctx["day"], "%Y-%m-%d").date())[0]
+    rows = []
+    for kind, label in (("comp", "Complement"), ("fair", "Fair")):
+        k = T[kind]
+        since = ""
+        if k["first"] is not None and k["first"] > a_ts + 3600:
+            since = f"from {_hhmm(k['first'])} ET"
+        n = k["fills"]
+        rows.append([label + _small(since),
+                     f"{k['sides']:,}" + _small(f"{k['markets']:,} market{'s' if k['markets'] != 1 else ''}"),
+                     f"{k['at_end']:,}", usd(k["reward"]),
+                     (f"{n:,}" + _small(f"{k['contracts']:,.0f} contracts")) if n else "0",
+                     (_col(k["fills_usd"]) + _small(f"{k['unmarked']} with no price yet"
+                                                    if k["unmarked"] else "")) if n else "-",
+                     "-", _col(k["reward"] + k["fills_usd"], True)])
+    nf = T["comp"]["fills"] + T["fair"]["fills"]
+    hedged = any((f["ticker"], f["side"]) in locked for f in fills)
+    rows.append(["<b>All</b>", f"{T['comp']['sides'] + T['fair']['sides']:,}",
+                 f"{T['comp']['at_end'] + T['fair']['at_end']:,}",
+                 usd(T["comp"]["reward"] + T["fair"]["reward"]),
+                 f"{nf:,}" + _small(f"{T['comp']['contracts'] + T['fair']['contracts']:,.0f} contracts"
+                                    if nf else ""),
+                 _col(T["comp"]["fills_usd"] + T["fair"]["fills_usd"])
+                 + _small("a hedged one counts in the hedges" if hedged else ""),
+                 _col(T["locks"]) if T["locks"] else "-", _col(T["net"], True)])
+    h.append(_tbl(["", "sides led", "leading at the day's end", "rewards while leading (modelled)",
+                   "fills", "fills at the latest marks", "hedges completed", "net"], rows))
+    bits = []
+    priced = [f for f in fills if f.get("usd") is not None]
+    if len(fills) > 1 and priced:
+        b = max(priced, key=lambda f: abs(f["usd"]))
+        bits.append(f"The biggest fill: {_esc(_fill_what(b))}, {_col(b['usd'])}.")
+    cov = ctx.get("covered_until")
+    if cov is not None and cov < float(ctx.get("window_end") or 0):
+        bits.append(f'<b style="color:{AMBER}">Rewards counted through {_esc(_et(cov)[4:])} only</b>, '
+                    f'where the bot\'s hourly cache stops.')
+    if bits:
+        h.append(f'<p style="{S_P}">' + " ".join(bits) + "</p>")
+
+    # what needs a look, then what is only worth knowing
+    h.append(f'<h3 style="{S_H3}">What needs a look</h3>')
+    if ctx["reasons"]:
+        h.append(_ul([_esc(r) for r in ctx["reasons"]]))
+        if _gave_up(hd) or _stuck(hd):
+            h.append(f'<p style="{S_NOTE}">A half-done hedge is a PROBLEM when it can lose '
+                     f'${LOCK_PROBLEM_USD:,.0f} or more as it stands, a WATCH under that.</p>')
+    else:
+        h.append(f'<p style="{S_P}">Nothing.</p>')
+    fyi = notes(ctx)
+    if fyi:
+        h.append(f'<p style="{S_NOTE}">FYI, not a reason to look:</p>')
+        h.append(_ul([_esc(n) for n in fyi], f"margin:0 0 12px 0;padding-left:20px;font-size:12px;"
+                                            f"color:{MUTED}"))
+
+    # each fill at a lead, biggest first
+    h.append(f'<h3 style="{S_H3}">Fills on leads</h3>')
+    if fills:
+        order = sorted(fills, key=lambda x: (x.get("usd") is None, -abs(x.get("usd") or 0.0), x["ts"]))
+        frows = []
+        for f in order[:HTML_FILL_ROWS]:
+            a, b = _hhmm(f["ts"]), _hhmm(f.get("last", f["ts"]))
+            what = _fill_hedge(f, locked, open_t)
+            src, _sep, became = what.partition(": ")
+            frows.append([a + ("" if b == a else "-" + b), _esc(f["ticker"]),
+                          "sold" if f["side"] == "ask" else "bought",
+                          f"{f['count']:,.0f}" if float(f["count"]).is_integer() else f"{f['count']:g}",
+                          f"{f['px']:g}c", "-" if f.get("mark") is None else f"{f['mark']:g}c",
+                          "no price" if f.get("usd") is None else _col(f["usd"]),
+                          _esc(became) + _small(src)])
+        h.append(_tbl(["ET", "market", "", "contracts", "price", "now", "at the latest mark",
+                       "what became of it"], frows))
+        rest = order[HTML_FILL_ROWS:]
+        if rest:
+            h.append(f'<p style="{S_SMALL}">{len(rest)} more, '
+                     f'{usd(sum(f["usd"] for f in rest if f.get("usd") is not None))}.</p>')
+        h.append(f'<p style="{S_NOTE}">Partial fills at one price count as one; a fill is valued '
+                 f'at the bot\'s latest mark, or the settlement.</p>')
+    else:
+        h.append(f'<p style="{S_P}">No fills on leads.</p>')
+
+    # the markets that earned most while leading
+    earners = sorted(((v, t) for t, v in rew.items() if v > 0), reverse=True)
+    if earners:
+        sides_of: dict = defaultdict(list)
+        for (t, side), v in ctx["leads"].items():
+            sides_of[t].append((side, v))
+        erows = []
+        for v, t in earners[:TOP_EARNERS]:
+            sv = sides_of.get(t) or []
+            kind = "fair" if any(x.get("kind") == "fair" for _s, x in sv) else "complement"
+            what = " + ".join(f"{s} {x['px']}c" for s, x in sorted(sv, key=lambda p: p[0]))
+            hrs = sum(e - s for s, e in _union([sp for _s, x in sv for sp in x["spans"]])) / 3600
+            erows.append([_esc(t), _esc(what), kind, f"{hrs:.1f}h", f"${v:,.2f}"])
+        h.append(f'<h3 style="{S_H3}">Top earners while leading</h3>')
+        h.append(_tbl(["market", "lead (side, price)", "source", "led", "rewards while leading"], erows)
+                 + f'<p style="{S_SMALL};margin:-8px 0 10px 0">{min(TOP_EARNERS, len(earners))} of '
+                   f'{len(rew)} markets.</p>')
+
+    # the orders that stood in front of a lead, and what the bot did about each
+    h += _ahead_html(ctx)
+
+    # the hedges on the other fills
+    h.append(f'<h3 style="{S_H3}">Hedges on other fills</h3>')
+    h.append(f'<p style="{S_P}">{len(lk["opened"])} checked, {len(lk["done"])} hedged '
+             f'({_col(lk["locked"])}), {len(lk["unwound"])} unwound first, {len(lk["none"])} left as '
+             f'inventory. A hedge needs {imm.COMP_HEDGE_EDGE_C:g}c a contract after fees.'
+             + (" By kind: " + _esc(", ".join(f"{kind} {n_done} of {n_open}" for kind, (
+                 n_open, n_done) in sorted(lk["by_kind"].items()))) + "." if lk["by_kind"] else "")
+             + "</p>")
+    hrows = []
+    for r in lk["done"]:
+        legs = ", ".join(f"{s} {float(q):g}" for s, q in (r.get("legs") or {}).items())
+        hrows.append([_esc(r.get("ticker")), f"{float(r.get('count') or 0):g}",
+                      f"{float(r.get('edge_c') or 0):+.1f}c",
+                      _esc(r.get("lock")) + _small(_esc(legs))])
+    for r in hd["done"]:
+        hrows.append([_esc(r.get("job")) + _small("a lead's hedge"), f"{float(r.get('count') or 0):g}",
+                      f"{float(r.get('edge_c') or 0):+.1f}c", "lead"])
+    if hrows:
+        h.append(_tbl(["hedged", "contracts", "a contract", "lock (legs)"], hrows))
+
+    # the top leads by event, for reference: of those that led a while or earned
+    for label, note, group in (("Complement leads by event", "", comp),
+                               ("Fair leads by event", f", at least {imm.FAIR_LEAD_MARGIN_C}c inside "
+                                                       f"the fair", fair)):
+        keep = {k: v for k, v in group.items()
+                if sum(e - s for s, e in v["spans"]) / 3600.0 >= LIST_MIN_HOURS
+                or rew.get(k[0], 0.0) >= LIST_MIN_USD}
+        by_ev: dict = defaultdict(list)
+        for (t, side), v in keep.items():
+            by_ev["-".join(t.split("-")[:-1]) or t].append((t, side, v))
+        evs = sorted(by_ev.items(), key=lambda kv: -sum(rew.get(t, 0.0) for t in
+                                                       {x[0] for x in kv[1]}))
+        if not evs:
+            continue
+        erows = []
+        for ev, items in evs[:LIST_TOP]:
+            ts_ = {t for t, _s, _v in items}
+            sides = defaultdict(int)
+            for _t, side, _v in items:
+                sides[side] += 1
+            hrs = [sum(e - s for s, e in v["spans"]) / 3600.0 for _t, _s, v in items]
+            end = sum(1 for _t, _s, v in items if v["leading_at_end"])
+            if len(items) == 1:
+                t, side, v = items[0]
+                pxs = v.get("pxs") or []
+                moved = f", moved {min(pxs)}-{max(pxs)}c" if pxs and min(pxs) != max(pxs) else ""
+                who = v.get("who") or ""
+                by = ("fair" if v.get("kind") == "fair" else
+                      "easier strikes imply" if "easier strikes" in who else
+                      "harder strikes imply" if "harder strikes" in who else "siblings imply")
+                name = _esc(t) + _small(_esc(f"{side} {v.get('size', 200)} @ {v['px']}c, own best "
+                                             f"{v['best']}c, {by} {v['implied']}c{moved}"
+                                             + (" (dry)" if v.get("dry") else "")))
+            else:
+                name = _esc(ev)
+            erows.append([name,
+                          ", ".join(f"{n} {s}" + ("s" if n != 1 else "")
+                                    for s, n in sorted(sides.items())),
+                          f"{len(ts_)}",
+                          f"{min(hrs):.1f}h" if len(items) == 1 else f"{min(hrs):.1f}-{max(hrs):.1f}h",
+                          f"${sum(rew.get(t, 0.0) for t in ts_):,.2f}",
+                          (f"{end} of {len(items)} sides" if len(items) > 1 else "yes") if end else
+                          ("all ended" if len(items) > 1 else "ended")])
+        h.append(f'<h3 style="{S_H3}">{label}</h3>')
+        h.append(_tbl(["event", "sides", "markets", "led", "rewards while leading", "still leading"],
+                      erows)
+                 + f'<p style="{S_SMALL};margin:-8px 0 10px 0">Top {min(LIST_TOP, len(evs))} of '
+                   f'{len(evs)} by reward{_esc(note)}; those that led {LIST_MIN_HOURS * 60:.0f} min+ or '
+                   f'earned ${LIST_MIN_USD:.2f}+.</p>')
+
+    g = ctx["groups"]
+    h.append(f'<p style="margin:12px 0 0 0;color:{MUTED};font-size:12px">Counts: complement '
+             f'{T["comp"]["sides"]} sides led ({T["comp"]["at_end"]} at the day\'s end)'
+             + (f", {g[0]} mutually exclusive events read ({g[1]} two-market)" if g else "")
+             + f'; fair {T["fair"]["sides"]} sides ({T["fair"]["at_end"]} at the end); lead hedge jobs '
+               f'{len(hd["opened"])} opened, {len(hd["sends"])} maker legs rested, '
+               f'{len(hd["leg_fills"])} leg fill(s), {len(hd["refused"])} refused.</p>')
+    h.append(f'<p style="margin:8px 0 0 0;color:{MUTED};font-size:12px">Rewards are the bot\'s own '
+             f'estimate over the lead hours (Kalshi pays ~1.15x it). Switches (run_incentive_mm.ps1, '
+             f'then restart_imm.ps1 -Task): IMM_COMP_LEAD=dry|off stops placing leads; '
+             f'IMM_COMP_HEDGE=dry|off stops the lead fills\' hedge orders; IMM_LOCK=dry|off the other '
+             f'fills\' locks; IMM_FAIR_LEAD=dry|off the fair leads.</p></div>')
+    return "\n".join(h)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1516,6 +1872,7 @@ def main(argv=None) -> int:
     ap.add_argument("--dry", action="store_true",
                     help="build and print only; no email, no marker")
     ap.add_argument("--day", help="ET day to report (YYYY-MM-DD); default yesterday")
+    ap.add_argument("--html", metavar="FILE", help="also write the email's HTML page to FILE")
     args = ap.parse_args(argv)
     low_priority()
 
@@ -1529,7 +1886,17 @@ def main(argv=None) -> int:
         return 0
     ctx = build_report(day, now=now_utc)
     text, subject = render_text(ctx), subject_for(ctx)
+    try:
+        page = render_html(ctx)
+    except Exception as e:  # noqa: BLE001  (the text email still goes out)
+        log(f"! HTML email not built ({e!r}); the text part goes alone"
+            .encode("ascii", "replace").decode("ascii"))
+        page = None
     log("complement lead email: " + subject + "\n" + text)
+    if args.html and page:
+        with open(args.html, "w", encoding="utf-8") as fh:
+            fh.write(page)
+        log(f"complement lead email HTML: {args.html}".encode("ascii", "replace").decode("ascii"))
     if args.dry:
         return 0
     attempts = 1 if args.test else 8
@@ -1539,7 +1906,7 @@ def main(argv=None) -> int:
         return 1
     ok = False
     for attempt in range(1, attempts + 1):
-        ok = alerter.send_message(text, subject=subject)
+        ok = alerter.send_message(text, subject=subject, html=page)
         if ok:
             break
         log(f"complement lead send attempt {attempt}/{attempts} failed; retry 5min")
