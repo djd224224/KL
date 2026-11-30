@@ -10921,9 +10921,9 @@ FORCE_EVENTS = frozenset(
 #   - out at its stop, positions riding to settlement: the cutoff
 #     (apply_series_cutoff_adjustments, the earlier one winning).
 #     KX30YMORTW-26DEC03 closes 12/03 16:59Z on Freddie's print, the end of
-#     its reward period too: its stop is that end, with weekday market hours
-#     dark over the last 48 (NAMED_EVENT_FINAL_WINDOW, 2026-11-30; it was
-#     out 12/01 16:59Z, two days before). KXNBAFRANCHISECOST-31DEC26LV counts a sale
+#     its reward period too: its stop is that end, with 07-19 ET dark on
+#     every bond market day (NAMED_EVENT_DARK_HOURS, 2026-11-30; it was out
+#     12/01 16:59Z, two days before). KXNBAFRANCHISECOST-31DEC26LV counts a sale
 #     announced by 12/31 (the market closes 01/07): out 00:00 ET 12/30, two
 #     days before that window ends. (Its "31DEC26" reads as 2031-12-26 by
 #     the ticker-date rule; the stop makes that moot.)
@@ -10966,16 +10966,16 @@ def named_event_of(ticker: str) -> Optional[str]:
 
 
 def named_event_stop(event_ticker: str) -> Optional[datetime]:
-    """A NAMED EVENT's stop (UTC), else None. An event with a final window
-    (NAMED_EVENT_FINAL_WINDOW) whose switch is off is out at the window's
-    start instead: its last N hours are not quoted at all."""
+    """A NAMED EVENT's stop (UTC), else None. An event with dark hours
+    (NAMED_EVENT_DARK_HOURS) whose switch is off is out its fallback hours
+    before its end instead (the weekly: 48, the 11/26 stop)."""
     ev = named_event_of(event_ticker)
     if ev is None:
         return None
     stop = NAMED_EVENTS[ev][1]
-    fw = NAMED_EVENT_FINAL_WINDOW.get(ev)
-    if fw is not None and not NAMED_EVENT_FINAL_WINDOW_ENABLE:
-        stop -= timedelta(hours=fw[0])
+    dh = NAMED_EVENT_DARK_HOURS.get(ev)
+    if dh is not None and not NAMED_EVENT_DARK_HOURS_ENABLE:
+        stop -= timedelta(hours=dh[2])
     return stop
 
 
@@ -11018,36 +11018,41 @@ def named_event_day_mult(series: str, now_utc: Optional[datetime] = None) -> Opt
     return None
 
 
-# ...DARK IN MARKET HOURS OVER ITS LAST 48 (Jack 2026-11-30: "actually no 48
-# hour exclusion, but rather stop quoting during market hours 7am - 7pm EST
-# during the last 48 hours of the period (so if the last 48 hours are a
-# weekend, it can keep quoting)"). A named event listed here quotes to the
-# END of its period -- its NAMED_EVENTS stop is that end -- and over the
-# last N hours before it stands aside Monday-Friday ET from the first ET
-# hour (inclusive) to the second (exclusive): 07:00-18:59 ET. Standing aside
-# is the blackout path's, as in the RCP weekly's 08-12 ET stand-down: every
-# resting order of the market cancelled, closes included, the market and
-# its positions kept, quoting again at 19:00. Weekend hours and the
-# weekday's other hours inside the last N quote as before (the named
-# multiple, the 08-20 ET 1x, the hour window). KX30YMORTW-26DEC03's market
-# and reward period both end 12/03 16:59Z (11:59 ET, before Freddie's noon
-# print), so it is dark Tue 12/01 11:59-19:00 ET, Wed 07:00-19:00 and Thu
-# 07:00 to the end, and quotes Tue 19:00 - Wed 07:00 and Wed 19:00 - Thu
-# 07:00. For Thursday's 00:00-07:00 ET the weekly's ticker-date stop
-# (00:00 ET on 12/03, the default for a market whose number drops that day)
-# moves to its period end's clock on the series' override
-# (event_day_cutoff_et, the Treasuries' extender; the series' other weeks
-# stay pattern-blocked). IMM_NAMED_EVENT_FINAL_WINDOW=0 puts the event out
-# at the window's start instead (named_event_stop: 12/01 16:59Z, the 11/26
-# stop).
-NAMED_EVENT_FINAL_WINDOW_ENABLE = os.environ.get("IMM_NAMED_EVENT_FINAL_WINDOW", "1") == "1"
-NAMED_EVENT_FINAL_WINDOW: Dict[str, Tuple[float, int, int]] = {
-    # event ticker: (last hours of its period, dark from ET hour incl., to ET
-    # hour excl.), Mon-Fri ET
-    "KX30YMORTW-26DEC03": (48.0, 7, 19),
+# ...DARK 07:00-19:00 ET ON EVERY MARKET DAY (Jack 2026-11-30: first "stop
+# quoting during market hours 7am - 7pm EST during the last 48 hours of the
+# period (so if the last 48 hours are a weekend, it can keep quoting)", in
+# place of the stop two days out, then "actually dont quote during 7-7 on any
+# days markets are open (holidays are ok)"). A named event listed here quotes
+# to the END of its period -- its NAMED_EVENTS stop is that end -- and on
+# every day the US bond market is open stands aside from the first ET hour
+# (inclusive) to the second (exclusive): 07:00-18:59 ET, over its whole
+# life. A market day is Monday-Friday less the SIFMA full closes
+# (treasury_fair.HOLIDAYS, the Treasury gate's calendar: mortgage rates price
+# off the bond market; it has Columbus and Veterans Day, which the NYSE
+# trades); weekends and those holidays quote all day. Standing aside is the
+# blackout path's, as in the RCP weekly's 08-12 ET stand-down: every resting
+# order of the market cancelled, closes included, the market and its
+# positions kept, quoting again at 19:00 (the 08-20 ET 1x then covers 19:00-
+# 20:00; the nights rest at the named x3 with the hour window).
+# KX30YMORTW-26DEC03's market and reward period both end 12/03 16:59Z (11:59
+# ET, before Freddie's noon print): it quotes 19:00-07:00 ET Mon-Wed nights
+# and is dark the weekday days, Thursday from 07:00 to the end. For
+# Thursday's 00:00-07:00 ET the weekly's ticker-date stop (00:00 ET on 12/03,
+# the default for a market whose number drops that day) moves to its period
+# end's clock on the series' override (event_day_cutoff_et, the Treasuries'
+# extender; the series' other weeks stay pattern-blocked). A calendar that
+# cannot be read counts every weekday as a market day (darker, not
+# brighter). IMM_NAMED_EVENT_DARK_HOURS=0 puts the event back on the 11/26
+# rule: every hour quoted, out the third number of hours before its end
+# (named_event_stop: the weekly 48, 12/01 16:59Z).
+NAMED_EVENT_DARK_HOURS_ENABLE = os.environ.get("IMM_NAMED_EVENT_DARK_HOURS", "1") == "1"
+NAMED_EVENT_DARK_HOURS: Dict[str, Tuple[int, int, float]] = {
+    # event ticker: (dark from ET hour incl., to ET hour excl., on market
+    # days; hours before its end it is out at with the switch off)
+    "KX30YMORTW-26DEC03": (7, 19, 48.0),
 }
-if NAMED_EVENTS_ENABLE and NAMED_EVENT_FINAL_WINDOW_ENABLE:
-    for _fev in NAMED_EVENT_FINAL_WINDOW:
+if NAMED_EVENTS_ENABLE and NAMED_EVENT_DARK_HOURS_ENABLE:
+    for _fev in NAMED_EVENT_DARK_HOURS:
         if _fev in NAMED_EVENTS:
             _fend = NAMED_EVENTS[_fev][1].astimezone(ET)
             _fser = _fev.split("-")[0]
@@ -11056,23 +11061,35 @@ if NAMED_EVENTS_ENABLE and NAMED_EVENT_FINAL_WINDOW_ENABLE:
                 event_day_cutoff_et=(_fend.hour, _fend.minute))
 
 
-def named_event_final_window(ticker: str, now_utc: Optional[datetime] = None) -> Optional[datetime]:
+def bond_market_day(d) -> bool:
+    """True on a US bond market day: Monday-Friday, not a SIFMA full close
+    (treasury_fair.HOLIDAYS). An unreadable calendar counts every weekday."""
+    if d.weekday() >= 5:
+        return False
+    try:
+        import treasury_fair as _tf
+        return d not in _tf.HOLIDAYS
+    except Exception:
+        return True
+
+
+def named_event_dark_hours(ticker: str, now_utc: Optional[datetime] = None) -> Optional[datetime]:
     """The period end of the NAMED EVENT a market or event ticker belongs to
-    while it stands aside in its final window (NAMED_EVENT_FINAL_WINDOW: an
-    ET weekday, from-hour <= hour < to-hour, within the last N hours before
-    that end), else None (and None with either switch off)."""
-    if not (NAMED_EVENT_FINAL_WINDOW_ENABLE and NAMED_EVENT_FINAL_WINDOW):
+    while it stands aside in its dark hours (NAMED_EVENT_DARK_HOURS: a bond
+    market day, from-hour <= ET hour < to-hour, before that end), else None
+    (and None with either switch off)."""
+    if not (NAMED_EVENT_DARK_HOURS_ENABLE and NAMED_EVENT_DARK_HOURS):
         return None
     ev = named_event_of(ticker)
-    if ev is None or ev not in NAMED_EVENT_FINAL_WINDOW:
+    if ev is None or ev not in NAMED_EVENT_DARK_HOURS:
         return None
-    hours, lo, hi = NAMED_EVENT_FINAL_WINDOW[ev]
+    lo, hi, _off = NAMED_EVENT_DARK_HOURS[ev]
     end = NAMED_EVENTS[ev][1]
     now = now_utc if now_utc is not None else datetime.fromtimestamp(time.time(), timezone.utc)
-    if not (end - timedelta(hours=hours) <= now < end):
+    if now >= end:
         return None
     et = now.astimezone(ET)
-    if et.weekday() >= 5 or not (lo <= et.hour < hi):
+    if not (lo <= et.hour < hi) or not bond_market_day(et.date()):
         return None
     return end
 
@@ -16892,8 +16909,8 @@ _CONFIG_CODE_KNOBS = (
     "NAMED_EVENTS_ENABLE", "NAMED_EVENTS",
     # ...at 1x in weekday hours (2026-11-30)
     "NAMED_EVENT_DAY_SIZE_ENABLE", "NAMED_EVENT_DAY_SIZE",
-    # ...dark 07-19 ET on weekdays over its last 48 hours (2026-11-30)
-    "NAMED_EVENT_FINAL_WINDOW_ENABLE", "NAMED_EVENT_FINAL_WINDOW",
+    # ...dark 07-19 ET on every bond market day (2026-11-30)
+    "NAMED_EVENT_DARK_HOURS_ENABLE", "NAMED_EVENT_DARK_HOURS",
     # KXOPENSOURCESHARE stopped (2026-11-29)
     "VERCEL_OSS_STOP",
     # the Senate Democratic leader vote counts stopped (2026-11-30)
@@ -46711,16 +46728,16 @@ class IncentiveMarketMaker:
                              "aprpotus_blackout" if apr else "aaa_blackout")
                 self._gskip(t, _bo_guard, lambda: dict(n_cx=n))
                 continue
-            # A NAMED EVENT's final window (NAMED_EVENT_FINAL_WINDOW,
-            # 2026-11-30: KX30YMORTW-26DEC03 dark 07-19 ET on weekdays over
-            # its last 48 hours): the same stand-aside, the market kept
-            _fw_end = named_event_final_window(t, now_utc)
-            if _fw_end is not None:
+            # A NAMED EVENT's dark hours (NAMED_EVENT_DARK_HOURS, 2026-11-30:
+            # KX30YMORTW-26DEC03 dark 07-19 ET on every bond market day): the
+            # same stand-aside, the market kept
+            _dh_end = named_event_dark_hours(t, now_utc)
+            if _dh_end is not None:
                 n = self.cancel_market_orders(t, resting)
                 if n:
-                    log(f"{self.tag} {t}: named event final window, market hours "
-                        f"(period ends {_fw_end.astimezone(ET):%m-%d %H:%M} ET); cancelled {n}")
-                self._gskip(t, "named_final_window", lambda: dict(n_cx=n, period_end=_fw_end.isoformat()))
+                    log(f"{self.tag} {t}: named event dark hours, a market day "
+                        f"(period ends {_dh_end.astimezone(ET):%m-%d %H:%M} ET); cancelled {n}")
+                self._gskip(t, "named_dark_hours", lambda: dict(n_cx=n, period_end=_dh_end.isoformat()))
                 continue
             # STATE STATISTICS RELEASE PAUSE (2026-10-22): the same stand-aside
             # around each release of the agency the market's rules cite
@@ -53124,11 +53141,10 @@ class IncentiveMarketMaker:
                           f"{h0:02d}:00-{h1:02d}:00 ET (2026-11-30)"
                           for ev, (dm, h0, h1) in sorted(NAMED_EVENT_DAY_SIZE.items())
                           if NAMED_EVENT_DAY_SIZE_ENABLE and ev in NAMED_EVENTS)
-                + "".join(f"; {ev} dark Mon-Fri {h0:02d}:00-{h1:02d}:00 ET over its "
-                          f"last {hrs:g}h (from {NAMED_EVENTS[ev][1] - timedelta(hours=hrs):%m/%d %H:%M}Z)"
-                          f" (2026-11-30)"
-                          for ev, (hrs, h0, h1) in sorted(NAMED_EVENT_FINAL_WINDOW.items())
-                          if NAMED_EVENT_FINAL_WINDOW_ENABLE and ev in NAMED_EVENTS))
+                + "".join(f"; {ev} dark {h0:02d}:00-{h1:02d}:00 ET on every bond "
+                          f"market day (Mon-Fri less SIFMA closes) (2026-11-30)"
+                          for ev, (h0, h1, _off) in sorted(NAMED_EVENT_DARK_HOURS.items())
+                          if NAMED_EVENT_DARK_HOURS_ENABLE and ev in NAMED_EVENTS))
         if ENDORSE_BLOCK:
             log("endorsements blocked (2026-11-26): every series named *ENDORSE* and "
                 f"{len(ENDORSE_TITLE_SERIES)} named 'Will X endorse Y?' series "

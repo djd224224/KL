@@ -30309,8 +30309,8 @@ class TestGuardSkipSink(unittest.TestCase):
         self.assertIn("hi", enter["inputs"])
         self.assertEqual((enter["ext_bid"], enter["ext_ask"]), (2, 3))
 
-    def test_a_named_event_final_window_stands_aside_and_keeps_the_market(self):
-        # 2026-11-30 (NAMED_EVENT_FINAL_WINDOW): in the window the market's
+    def test_a_named_event_dark_hour_stands_aside_and_keeps_the_market(self):
+        # 2026-11-30 (NAMED_EVENT_DARK_HOURS): in its dark hours the market's
         # orders are cancelled and it stays selected; out of it, it quotes
         bot = self._bot()
         bot.run_cycle()
@@ -30324,17 +30324,17 @@ class TestGuardSkipSink(unittest.TestCase):
             cancelled.append(t)
             return real_cancel(t, resting)
         bot.cancel_market_orders = spy
-        with mock.patch.object(imm, "named_event_final_window",
+        with mock.patch.object(imm, "named_event_dark_hours",
                                lambda t, now=None: end if t == self.T else None):
             self._held_cycle(bot)
         (enter,) = self._rows("enter")
-        self.assertEqual(enter["guard"], "named_final_window")
+        self.assertEqual(enter["guard"], "named_dark_hours")
         self.assertEqual(enter["inputs"]["period_end"], end.isoformat())
         self.assertIn(self.T, cancelled)
         self.assertIn(self.T, bot.state.selected)        # kept, not deselected
-        self._held_cycle(bot)                              # out of the window
+        self._held_cycle(bot)                              # out of its dark hours
         (clear,) = self._rows("clear")
-        self.assertEqual(clear["prev"], "named_final_window")
+        self.assertEqual(clear["prev"], "named_dark_hours")
 
     def test_listed_wave_market_quotes_on_its_list_band(self):
         # Jack 2026-11-13: "can quote 1-99c, like prior waves" -- the same 2 x 3 book
@@ -30487,7 +30487,7 @@ class TestGuardSkipSink(unittest.TestCase):
         # + the snow-day gate (2026-11-14)
         # + the listed combo gate (2026-11-17)
         # + the weekday-precipitation gate (2026-11-29)
-        # + a named event's final window (2026-11-30)
+        # + a named event's dark hours (2026-11-30)
         self.assertEqual(len(conts), 63)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
@@ -53771,9 +53771,9 @@ class TestNamedEvents(unittest.TestCase):
         self.assertEqual((imm.PRICE_MIN_CENTS, imm.PRICE_MAX_CENTS), (5, 90))
         utc = timezone.utc
         # the weekly: to its 12/03 16:59Z close, the end of its reward
-        # period (2026-11-30, NAMED_EVENT_FINAL_WINDOW: dark in weekday
-        # market hours over the last 48 instead of out two days before);
-        # the ticker date's 00:00 ET 12/03 moves to 11:59 ET that day
+        # period (2026-11-30, NAMED_EVENT_DARK_HOURS: dark 07-19 ET on
+        # market days instead of out two days before); the ticker date's
+        # 00:00 ET 12/03 moves to 11:59 ET that day
         close = datetime(2026, 12, 3, 16, 59, tzinfo=utc)
         tdate = datetime(2026, 12, 3, 5, 0, tzinfo=utc)
         base = imm.trade_cutoff_utc(self.EV, None, datetime(2026, 12, 10, 17, 0, tzinfo=utc))
@@ -53781,9 +53781,9 @@ class TestNamedEvents(unittest.TestCase):
         f = imm.apply_series_cutoff_adjustments
         self.assertEqual(f("KX30YMORTW", self.EV, base, close_time=close), close)
         self.assertEqual(f("KX30YMORTW", self.EV, None, close_time=close), close)
-        # the final window's switch off: out at the window's start, 12/01
+        # the dark hours' switch off: out 48 hours before the end, 12/01
         # 16:59Z (the 11/26 stop)
-        with mock.patch.object(imm, "NAMED_EVENT_FINAL_WINDOW_ENABLE", False):
+        with mock.patch.object(imm, "NAMED_EVENT_DARK_HOURS_ENABLE", False):
             self.assertEqual(f("KX30YMORTW", self.EV, base, close_time=close),
                              datetime(2026, 12, 1, 16, 59, tzinfo=utc))
         # the franchise: 00:00 ET 12/30, two days before its window's 12/31
@@ -53858,58 +53858,67 @@ class TestNamedEvents(unittest.TestCase):
         for k in ("NAMED_EVENT_DAY_SIZE_ENABLE", "NAMED_EVENT_DAY_SIZE"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
 
-    def test_the_weekly_is_dark_in_weekday_market_hours_over_its_last_48h(self):
-        """Jack 2026-11-30: "actually no 48 hour exclusion, but rather stop
-        quoting during market hours 7am - 7pm EST during the last 48 hours of
-        the period (so if the last 48 hours are a weekend, it can keep
-        quoting)" -- the period ends 12/03 16:59Z (11:59 ET Thu)."""
+    def test_the_weekly_is_dark_7_to_19_et_on_every_market_day(self):
+        """Jack 2026-11-30: "stop quoting during market hours 7am - 7pm EST
+        during the last 48 hours of the period (so if the last 48 hours are a
+        weekend, it can keep quoting)", then "actually dont quote during 7-7
+        on any days markets are open (holidays are ok)" -- every bond market
+        day of its life, to its period end 12/03 16:59Z (11:59 ET Thu)."""
         utc = timezone.utc
         end = datetime(2026, 12, 3, 16, 59, tzinfo=utc)
-        w = imm.named_event_final_window
+        w = imm.named_event_dark_hours
 
-        def et(d, h, mi=0):      # December: EST, UTC-5
-            return datetime(2026, 12, d, h, mi, tzinfo=utc) + timedelta(hours=5)
-        dark = (et(1, 11, 59),   # Tue: the last 48 hours start
-                et(1, 18, 59), et(2, 7, 0), et(2, 12, 0), et(2, 18, 59),
-                et(3, 7, 0), et(3, 11, 58))
-        quoting = (datetime(2026, 11, 30, 15, 0, tzinfo=utc),   # Mon 10:00 ET
-                   et(1, 11, 58),            # Tue, before the last 48 hours
-                   et(1, 19, 0), et(1, 23, 30), et(2, 6, 59),   # Tue-Wed night
-                   et(2, 19, 0), et(3, 0, 0), et(3, 6, 59),     # Wed-Thu night
-                   et(3, 11, 59))            # the period's end (the cutoff's)
+        def et(mo, d, h, mi=0):      # Nov-Dec: EST, UTC-5
+            return datetime(2026, mo, d, h, mi, tzinfo=utc) + timedelta(hours=5)
+        dark = (et(11, 30, 7, 0), et(11, 30, 14, 50), et(11, 30, 18, 59),   # Mon
+                et(12, 1, 7, 0), et(12, 1, 11, 59), et(12, 1, 18, 59),      # Tue
+                et(12, 2, 7, 0), et(12, 2, 12, 0), et(12, 2, 18, 59),       # Wed
+                et(12, 3, 7, 0), et(12, 3, 11, 58))                         # Thu
+        quoting = (et(11, 30, 6, 59), et(11, 30, 19, 0),                    # Mon
+                   et(12, 1, 0, 0), et(12, 1, 6, 59), et(12, 1, 19, 0),     # Tue
+                   et(12, 2, 19, 0), et(12, 2, 23, 30),                     # Wed
+                   et(12, 3, 0, 0), et(12, 3, 6, 59),                       # Thu night
+                   et(12, 3, 11, 59),            # the period's end (the cutoff's)
+                   et(11, 28, 10, 0), et(11, 29, 10, 0),                    # Sat, Sun
+                   et(11, 26, 10, 0), et(11, 26, 15, 0))                    # Thanksgiving
         for t in dark:
             for tk in (self.T, self.EV):
                 self.assertEqual(w(tk, t), end, (tk, t))
         for t in quoting:
             self.assertIsNone(w(self.T, t), t)
+        # the calendar: Mon-Fri less SIFMA's full closes (Thanksgiving, Veterans
+        # Day; the day after Thanksgiving is a market day)
+        self.assertFalse(imm.bond_market_day(date(2026, 11, 26)))
+        self.assertFalse(imm.bond_market_day(date(2026, 11, 11)))
+        self.assertTrue(imm.bond_market_day(date(2026, 11, 27)))
+        self.assertFalse(imm.bond_market_day(date(2026, 11, 28)))
+        self.assertEqual(w(self.T, et(11, 27, 10, 0)), end)
+        # a calendar that cannot be read counts every weekday (darker)
+        import sys
+        with mock.patch.dict(sys.modules, {"treasury_fair": None}):
+            self.assertTrue(imm.bond_market_day(date(2026, 11, 26)))
+            self.assertEqual(w(self.T, et(11, 26, 10, 0)), end)
+            self.assertFalse(imm.bond_market_day(date(2026, 11, 28)))
         # the clock reading when no time is passed
-        with mock.patch.object(imm.time, "time", lambda: et(2, 10, 0).timestamp()):
+        with mock.patch.object(imm.time, "time", lambda: et(12, 2, 10, 0).timestamp()):
             self.assertEqual(w(self.T), end)
         # no other event: the next week, the franchise
         for tk in ("KX30YMORTW-26DEC10-T7.10", self.T2):
-            self.assertIsNone(w(tk, et(2, 10, 0)), tk)
-        # a last 48 hours over a weekend quotes until Monday 07:00 ET
-        ev = "KX30YMORTW-26DEC07"
-        mon = datetime(2026, 12, 7, 16, 59, tzinfo=utc)          # Mon 11:59 ET
-        with mock.patch.dict(imm.NAMED_EVENTS, {ev: (3.0, mon, 1, 99)}), \
-                mock.patch.dict(imm.NAMED_EVENT_FINAL_WINDOW, {ev: (48.0, 7, 19)}):
-            for t in (et(5, 12, 0), et(6, 10, 0), et(7, 6, 59)):   # Sat noon, Sun, Mon pre-7
-                self.assertIsNone(w(f"{ev}-T7.10", t), t)
-            self.assertEqual(w(f"{ev}-T7.10", et(7, 7, 0)), mon)
+            self.assertIsNone(w(tk, et(12, 2, 10, 0)), tk)
         # Thursday 00:00-07:00 ET is inside the cutoff: the ticker date's
         # midnight moved to the period end's 11:59 ET
         self.assertEqual(imm.SERIES_OVERRIDES["KX30YMORTW"].event_day_cutoff_et, (11, 59))
         self.assertEqual(imm.trade_cutoff_utc(self.EV, None, datetime(2026, 12, 10, 17, 0, tzinfo=utc)), end)
-        # either switch off: no window (the final window's switch puts the
-        # event out at the window's start instead: test_x3_to_each_stop)
-        for k in ("NAMED_EVENT_FINAL_WINDOW_ENABLE", "NAMED_EVENTS_ENABLE"):
+        # either switch off: no dark hours (the dark hours' switch puts the
+        # event out 48 hours before its end instead: test_x3_to_each_stop)
+        for k in ("NAMED_EVENT_DARK_HOURS_ENABLE", "NAMED_EVENTS_ENABLE"):
             with mock.patch.object(imm, k, False):
-                self.assertIsNone(w(self.T, et(2, 10, 0)), k)
-        for k in ("NAMED_EVENT_FINAL_WINDOW_ENABLE", "NAMED_EVENT_FINAL_WINDOW"):
+                self.assertIsNone(w(self.T, et(12, 2, 10, 0)), k)
+        for k in ("NAMED_EVENT_DARK_HOURS_ENABLE", "NAMED_EVENT_DARK_HOURS"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         import imm_risk_controls as irc
-        self.assertIn("named_final_window", irc.BLACKOUT_GUARDS)
-        self.assertIn("named_final_window", irc.GUARD_LABELS)
+        self.assertIn("named_dark_hours", irc.BLACKOUT_GUARDS)
+        self.assertIn("named_dark_hours", irc.GUARD_LABELS)
 
     def test_they_lead_of_neither_kind(self):
         bot = IncentiveMarketMaker(client=FakeClient(), live=False)

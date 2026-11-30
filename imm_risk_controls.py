@@ -128,9 +128,9 @@ BLACKOUT_GUARDS = ("cpi_blackout", "aaa_blackout", "ust_blackout", "release_paus
                    "astest_window",
                    # the RCP weekly's weekday 08-12 ET stand-down (2026-11-26)
                    "aprpotus_blackout",
-                   # a named event's weekday 07-19 ET over its last 48 hours
+                   # a named event's 07-19 ET on every bond market day
                    # (KX30YMORTW-26DEC03, 2026-11-30)
-                   "named_final_window")
+                   "named_dark_hours")
 LIVE_GUARDS = ("league_live", "nfl_live", "mlb_mvp", "league_team_news", "nfl_team_news",
                "announce_halt", "announce_hold")
 DEPTH_GUARDS = ("event_depth_trip", "event_depth_hold")
@@ -158,7 +158,7 @@ GUARD_LABELS = {
     "cpi_blackout": "CPI", "aaa_blackout": "AAA gas", "ust_blackout": "Treasury 6-7am",
     "release_pause": "state stats", "astest_window": "AS quote windows",
     "aprpotus_blackout": "RCP weekly 8am-noon",
-    "named_final_window": "named event last 48h 7am-7pm",
+    "named_dark_hours": "named event 7am-7pm market days",
     "league_live": "leagues live", "nfl_live": "NFL live", "mlb_mvp": "MLB MVP games",
     "league_team_news": "team news", "nfl_team_news": "NFL team news",
     "announce_halt": "announcement jump", "announce_hold": "announcement hold",
