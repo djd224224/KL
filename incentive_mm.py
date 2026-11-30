@@ -10904,8 +10904,10 @@ FORCE_EVENTS = frozenset(
 #     series that the open scan admits would rest at it too.
 #   - out at its stop, positions riding to settlement: the cutoff
 #     (apply_series_cutoff_adjustments, the earlier one winning).
-#     KX30YMORTW-26DEC03 closes 12/03 16:59Z on Freddie's print: out 12/01
-#     16:59Z, two days before. KXNBAFRANCHISECOST-31DEC26LV counts a sale
+#     KX30YMORTW-26DEC03 closes 12/03 16:59Z on Freddie's print, the end of
+#     its reward period too: its stop is that end, with weekday market hours
+#     dark over the last 48 (NAMED_EVENT_FINAL_WINDOW, 2026-11-30; it was
+#     out 12/01 16:59Z, two days before). KXNBAFRANCHISECOST-31DEC26LV counts a sale
 #     announced by 12/31 (the market closes 01/07): out 00:00 ET 12/30, two
 #     days before that window ends. (Its "31DEC26" reads as 2031-12-26 by
 #     the ticker-date rule; the stop makes that moot.)
@@ -10923,7 +10925,7 @@ NAMED_EVENTS_ENABLE = os.environ.get("IMM_NAMED_EVENTS", "1") == "1"
 NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
     # event ticker: (size multiple, stop UTC, price min c, price max c)
     "KX30YMORTW-26DEC03": (
-        3.0, datetime(2026, 12, 1, 16, 59, tzinfo=timezone.utc), 1, 99),
+        3.0, datetime(2026, 12, 3, 16, 59, tzinfo=timezone.utc), 1, 99),
     "KXNBAFRANCHISECOST-31DEC26LV": (
         3.0, datetime(2026, 12, 30, 5, 0, tzinfo=timezone.utc), 1, 99),
 }
@@ -10948,9 +10950,17 @@ def named_event_of(ticker: str) -> Optional[str]:
 
 
 def named_event_stop(event_ticker: str) -> Optional[datetime]:
-    """A NAMED EVENT's stop (UTC), else None."""
+    """A NAMED EVENT's stop (UTC), else None. An event with a final window
+    (NAMED_EVENT_FINAL_WINDOW) whose switch is off is out at the window's
+    start instead: its last N hours are not quoted at all."""
     ev = named_event_of(event_ticker)
-    return None if ev is None else NAMED_EVENTS[ev][1]
+    if ev is None:
+        return None
+    stop = NAMED_EVENTS[ev][1]
+    fw = NAMED_EVENT_FINAL_WINDOW.get(ev)
+    if fw is not None and not NAMED_EVENT_FINAL_WINDOW_ENABLE:
+        stop -= timedelta(hours=fw[0])
+    return stop
 
 
 # ...AT 1x IN WEEKDAY HOURS (Jack 2026-11-30: "KX30YMORTW-26DEC03 should
@@ -10990,6 +11000,66 @@ def named_event_day_mult(series: str, now_utc: Optional[datetime] = None) -> Opt
         if ev in NAMED_EVENTS and ev.split("-")[0] == series and lo <= et.hour < hi:
             return float(mult)
     return None
+
+
+# ...DARK IN MARKET HOURS OVER ITS LAST 48 (Jack 2026-11-30: "actually no 48
+# hour exclusion, but rather stop quoting during market hours 7am - 7pm EST
+# during the last 48 hours of the period (so if the last 48 hours are a
+# weekend, it can keep quoting)"). A named event listed here quotes to the
+# END of its period -- its NAMED_EVENTS stop is that end -- and over the
+# last N hours before it stands aside Monday-Friday ET from the first ET
+# hour (inclusive) to the second (exclusive): 07:00-18:59 ET. Standing aside
+# is the blackout path's, as in the RCP weekly's 08-12 ET stand-down: every
+# resting order of the market cancelled, closes included, the market and
+# its positions kept, quoting again at 19:00. Weekend hours and the
+# weekday's other hours inside the last N quote as before (the named
+# multiple, the 08-20 ET 1x, the hour window). KX30YMORTW-26DEC03's market
+# and reward period both end 12/03 16:59Z (11:59 ET, before Freddie's noon
+# print), so it is dark Tue 12/01 11:59-19:00 ET, Wed 07:00-19:00 and Thu
+# 07:00 to the end, and quotes Tue 19:00 - Wed 07:00 and Wed 19:00 - Thu
+# 07:00. For Thursday's 00:00-07:00 ET the weekly's ticker-date stop
+# (00:00 ET on 12/03, the default for a market whose number drops that day)
+# moves to its period end's clock on the series' override
+# (event_day_cutoff_et, the Treasuries' extender; the series' other weeks
+# stay pattern-blocked). IMM_NAMED_EVENT_FINAL_WINDOW=0 puts the event out
+# at the window's start instead (named_event_stop: 12/01 16:59Z, the 11/26
+# stop).
+NAMED_EVENT_FINAL_WINDOW_ENABLE = os.environ.get("IMM_NAMED_EVENT_FINAL_WINDOW", "1") == "1"
+NAMED_EVENT_FINAL_WINDOW: Dict[str, Tuple[float, int, int]] = {
+    # event ticker: (last hours of its period, dark from ET hour incl., to ET
+    # hour excl.), Mon-Fri ET
+    "KX30YMORTW-26DEC03": (48.0, 7, 19),
+}
+if NAMED_EVENTS_ENABLE and NAMED_EVENT_FINAL_WINDOW_ENABLE:
+    for _fev in NAMED_EVENT_FINAL_WINDOW:
+        if _fev in NAMED_EVENTS:
+            _fend = NAMED_EVENTS[_fev][1].astimezone(ET)
+            _fser = _fev.split("-")[0]
+            SERIES_OVERRIDES[_fser] = replace(
+                SERIES_OVERRIDES.get(_fser) or SeriesOverride(),
+                event_day_cutoff_et=(_fend.hour, _fend.minute))
+
+
+def named_event_final_window(ticker: str, now_utc: Optional[datetime] = None) -> Optional[datetime]:
+    """The period end of the NAMED EVENT a market or event ticker belongs to
+    while it stands aside in its final window (NAMED_EVENT_FINAL_WINDOW: an
+    ET weekday, from-hour <= hour < to-hour, within the last N hours before
+    that end), else None (and None with either switch off)."""
+    if not (NAMED_EVENT_FINAL_WINDOW_ENABLE and NAMED_EVENT_FINAL_WINDOW):
+        return None
+    ev = named_event_of(ticker)
+    if ev is None or ev not in NAMED_EVENT_FINAL_WINDOW:
+        return None
+    hours, lo, hi = NAMED_EVENT_FINAL_WINDOW[ev]
+    end = NAMED_EVENTS[ev][1]
+    now = now_utc if now_utc is not None else datetime.fromtimestamp(time.time(), timezone.utc)
+    if not (end - timedelta(hours=hours) <= now < end):
+        return None
+    et = now.astimezone(ET)
+    if et.weekday() >= 5 or not (lo <= et.hour < hi):
+        return None
+    return end
+
 
 # FULL FREEZE by EXACT series (Jack 2026-07-29 am: "stop quoting COMPANY
 # events" — escalates the 7/28 run-off to zero orders; positions ride to
@@ -16806,6 +16876,8 @@ _CONFIG_CODE_KNOBS = (
     "NAMED_EVENTS_ENABLE", "NAMED_EVENTS",
     # ...at 1x in weekday hours (2026-11-30)
     "NAMED_EVENT_DAY_SIZE_ENABLE", "NAMED_EVENT_DAY_SIZE",
+    # ...dark 07-19 ET on weekdays over its last 48 hours (2026-11-30)
+    "NAMED_EVENT_FINAL_WINDOW_ENABLE", "NAMED_EVENT_FINAL_WINDOW",
     # KXOPENSOURCESHARE stopped (2026-11-29)
     "VERCEL_OSS_STOP",
     # the Senate Democratic leader vote counts stopped (2026-11-30)
@@ -46584,6 +46656,17 @@ class IncentiveMarketMaker:
                              "aprpotus_blackout" if apr else "aaa_blackout")
                 self._gskip(t, _bo_guard, lambda: dict(n_cx=n))
                 continue
+            # A NAMED EVENT's final window (NAMED_EVENT_FINAL_WINDOW,
+            # 2026-11-30: KX30YMORTW-26DEC03 dark 07-19 ET on weekdays over
+            # its last 48 hours): the same stand-aside, the market kept
+            _fw_end = named_event_final_window(t, now_utc)
+            if _fw_end is not None:
+                n = self.cancel_market_orders(t, resting)
+                if n:
+                    log(f"{self.tag} {t}: named event final window, market hours "
+                        f"(period ends {_fw_end.astimezone(ET):%m-%d %H:%M} ET); cancelled {n}")
+                self._gskip(t, "named_final_window", lambda: dict(n_cx=n, period_end=_fw_end.isoformat()))
+                continue
             # STATE STATISTICS RELEASE PAUSE (2026-10-22): the same stand-aside
             # around each release of the agency the market's rules cite
             rel = series_release_window(meta.series, now_utc)
@@ -52976,13 +53059,18 @@ class IncentiveMarketMaker:
                 f"{MORT_FAIR_REFRESH_SECS}s, status {MORT_STATUS_FILE}")
         if NAMED_EVENTS_ENABLE and NAMED_EVENTS:
             log("named events (2026-11-26): " + "; ".join(
-                f"{ev} x{m:g} {lo}-{hi}c to {stop:%m/%d %H:%M}Z"
+                f"{ev} x{m:g} {lo}-{hi}c to {named_event_stop(ev):%m/%d %H:%M}Z"
                 for ev, (m, stop, lo, hi) in sorted(NAMED_EVENTS.items()))
                 + " -- past the pattern block and the allowlist, no leads"
                 + "".join(f"; {ev} x{dm:g} (whole size: no hour / boost) Mon-Fri "
                           f"{h0:02d}:00-{h1:02d}:00 ET (2026-11-30)"
                           for ev, (dm, h0, h1) in sorted(NAMED_EVENT_DAY_SIZE.items())
-                          if NAMED_EVENT_DAY_SIZE_ENABLE and ev in NAMED_EVENTS))
+                          if NAMED_EVENT_DAY_SIZE_ENABLE and ev in NAMED_EVENTS)
+                + "".join(f"; {ev} dark Mon-Fri {h0:02d}:00-{h1:02d}:00 ET over its "
+                          f"last {hrs:g}h (from {NAMED_EVENTS[ev][1] - timedelta(hours=hrs):%m/%d %H:%M}Z)"
+                          f" (2026-11-30)"
+                          for ev, (hrs, h0, h1) in sorted(NAMED_EVENT_FINAL_WINDOW.items())
+                          if NAMED_EVENT_FINAL_WINDOW_ENABLE and ev in NAMED_EVENTS))
         if ENDORSE_BLOCK:
             log("endorsements blocked (2026-11-26): every series named *ENDORSE* and "
                 f"{len(ENDORSE_TITLE_SERIES)} named 'Will X endorse Y?' series "
