@@ -1890,5 +1890,106 @@ class TestDigestCashFlags(unittest.TestCase):
                       self.sdd.cash_warnings({2: 2000.0}, guards)[0])
 
 
+# ---------------------------------------------------------------------------
+# The fleet-wide risk gate (crypto_risk, Jack 2026-11-30)
+# ---------------------------------------------------------------------------
+import json as _rjson                              # noqa: E402
+import os as _ros                                  # noqa: E402
+import tempfile as _rtemp                          # noqa: E402
+
+import crypto_risk                                 # noqa: E402
+
+_RISK_SANDBOX = {}
+
+
+def setUpModule():
+    """Every bot here reads the gate's status files from an empty temp
+    folder and gets beta 1.0, never the live run-logs or candle cache (each
+    gate test points its own bot at its own folder and picks the mode)."""
+    _RISK_SANDBOX["dir"] = _rtemp.TemporaryDirectory(prefix="crypto_risk_test_")
+    _RISK_SANDBOX["old"] = mm.TouchMarketMaker.risk_status_dirs
+    mm.TouchMarketMaker.risk_status_dirs = [_RISK_SANDBOX["dir"].name]
+    _RISK_SANDBOX["beta"] = mock.patch.object(crypto_risk, "coin_beta", return_value=1.0)
+    _RISK_SANDBOX["beta"].start()
+
+
+def tearDownModule():
+    _RISK_SANDBOX["beta"].stop()
+    mm.TouchMarketMaker.risk_status_dirs = _RISK_SANDBOX["old"]
+    _RISK_SANDBOX["dir"].cleanup()
+
+
+def _other_bot(folder, asset, pnl, at, name):
+    """Another crypto bot's published risk, fresh, in the gate's folder."""
+    block = {"asset": asset, "fleet": "other", "at": at.isoformat(timespec="seconds"),
+             "pnl": {s: float(pnl.get(s, 0.0)) for s in crypto_risk.SCENARIOS}}
+    with open(_ros.path.join(folder, name), "w", encoding="utf-8") as f:
+        _rjson.dump({"market": name, "risk": block}, f)
+
+
+class TestRiskGateMonthly(unittest.TestCase):
+    """The monthly bot publishes its legs and runs the gate in its quoting step."""
+
+    def _run(self, mode, positions=None, other=None):
+        import time as _t
+        from datetime import timedelta
+        folder = self.tmp.name
+        now = datetime.now(timezone.utc)
+        if other is not None:
+            _other_bot(folder, "SOL", other, now, "status_SOL.json")
+        mk = {"ticker": "KXSOLMAXMON-SOL-26SEP30-108", "status": "active",
+              "strike_type": "greater", "floor_strike": 108.0,
+              "expected_expiration_time": (now + timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+        client = RulesFakeClient([mk], positions or {}, {mk["ticker"]: (35, 45)})
+        bot = mm.MonthlyTouchMarketMaker(SOL_MAX, client, live=True)
+        bot.status_dir = folder
+        bot.risk_status_dirs = [folder]
+        bot.state.sigma_daily = 0.03
+        bot.state.vol_fetched_at = _t.time()
+        bot.state.mtd_hourly_at = _t.time()
+        lines = []
+        with mock.patch.object(bot.alerter, "alert"), \
+             mock.patch.object(mm, "fetch_live_price", return_value=100.0), \
+             mock.patch.object(mm, "fair_value_cents", return_value=40), \
+             mock.patch.object(bot, "window_end_utc", return_value=now + timedelta(days=10)), \
+             mock.patch.object(crypto_risk, "coin_beta", return_value=1.0), \
+             mock.patch.object(mm, "log", side_effect=lines.append), \
+             mock.patch.dict(_ros.environ, {"CRYPTO_RISK_GATE": mode}):
+            bot.run_cycle()
+        bot.write_status(now)
+        sides = {}
+        for o in client.created:
+            k = "bid" if o["side"] == "yes" else "ask"
+            sides[k] = sides.get(k, 0) + o["count"]
+        return bot, sides, lines
+
+    def setUp(self):
+        self.tmp = _rtemp.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_the_risk_block_lands_in_the_status_file(self):
+        self._run("off", positions={"KXSOLMAXMON-SOL-26SEP30-108": -20.0})
+        with open(_ros.path.join(self.tmp.name, "status_SOL-MAX.json"), encoding="utf-8") as f:
+            r = _rjson.load(f)["risk"]
+        self.assertEqual((r["asset"], r["fleet"], r["legs"]), ("SOL", "monthly", 1))
+        self.assertLess(r["delta_1pct"], 0)             # short "how high" = short SOL
+        self.assertLess(r["pnl"]["coin+10"], 0)
+
+    def test_on_cuts_the_long_side_when_sol_minus_10_is_blown(self):
+        blown = {"coin-10": -400.0}                      # SOL already loses $400 on -10%
+        _b, off, _ = self._run("off", other=blown)
+        _b, on, _ = self._run("on", other=blown)
+        _b, dry, lines = self._run("dry", other=blown)
+        self.assertGreater(off.get("bid", 0), 0)
+        self.assertEqual(on.get("bid", 0), 0)            # a "how high" YES buy is long SOL
+        self.assertEqual(on.get("ask", 0), off.get("ask", 0))
+        self.assertEqual(dry, off)
+        self.assertTrue(any("risk gate (dry) buy room" in ln for ln in lines))
+
+    def test_the_weekly_touch_variant_has_no_gate(self):
+        self.assertIsNone(mm.TouchMarketMaker.risk_fleet)
+        self.assertEqual(mm.MonthlyTouchMarketMaker.risk_fleet, "monthly")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

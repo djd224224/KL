@@ -1447,5 +1447,83 @@ class TestCashGuardWiring(unittest.TestCase):
         self.assertEqual(len(b.state.sim_orders),
                          int(b.state.last_markets_line.split("(")[1].split(" ")[0]))
 
+# ---------------------------------------------------------------------------
+# The fleet-wide risk gate (crypto_risk, Jack 2026-11-30)
+# ---------------------------------------------------------------------------
+import json as _rjson                              # noqa: E402
+import os as _ros                                  # noqa: E402
+import tempfile as _rtemp                          # noqa: E402
+
+import crypto_risk                                 # noqa: E402
+
+_RISK_SANDBOX = {}
+
+
+def setUpModule():
+    """Every bot here reads the gate's status files from an empty temp
+    folder and gets beta 1.0, never the live run-logs or candle cache (each
+    gate test points its own bot at its own folder and picks the mode)."""
+    _RISK_SANDBOX["dir"] = _rtemp.TemporaryDirectory(prefix="crypto_risk_test_")
+    _RISK_SANDBOX["old"] = mm.TouchMarketMaker.risk_status_dirs
+    mm.TouchMarketMaker.risk_status_dirs = [_RISK_SANDBOX["dir"].name]
+    _RISK_SANDBOX["beta"] = mock.patch.object(crypto_risk, "coin_beta", return_value=1.0)
+    _RISK_SANDBOX["beta"].start()
+
+
+def tearDownModule():
+    _RISK_SANDBOX["beta"].stop()
+    mm.TouchMarketMaker.risk_status_dirs = _RISK_SANDBOX["old"]
+    _RISK_SANDBOX["dir"].cleanup()
+
+
+def _other_bot(folder, asset, pnl, at, name):
+    """Another crypto bot's published risk, fresh, in the gate's folder."""
+    block = {"asset": asset, "fleet": "other", "at": at.isoformat(timespec="seconds"),
+             "pnl": {s: float(pnl.get(s, 0.0)) for s in crypto_risk.SCENARIOS}}
+    with open(_ros.path.join(folder, name), "w", encoding="utf-8") as f:
+        _rjson.dump({"market": name, "risk": block}, f)
+
+
+class TestRiskGateUpdown(unittest.TestCase):
+    """The above/below bot publishes its legs and runs the gate; its coin net
+    is unchanged (every KX*D rung is long the coin)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _run(self, mode, other=None, positions=None):
+        if other is not None:
+            _other_bot(self.tmp.name, "BTC", other, NOW, "status_BTC-MIN.json")
+        c = FakeClient(markets=daily_event(), positions=positions or {})
+        b = bot(c)
+        b.status_dir = self.tmp.name
+        b.risk_status_dirs = [self.tmp.name]
+        with priced(), mock.patch.object(crypto_risk, "coin_beta", return_value=1.0), \
+                mock.patch.dict(os.environ, {"CRYPTO_RISK_GATE": mode}):
+            b.run_cycle()
+        sides = {}
+        for o in b.state.sim_orders.values():
+            sides[o["book_side"]] = sides.get(o["book_side"], 0) + o["remaining_count"]
+        return b, sides
+
+    def test_publishes_and_on_cuts_the_long_side(self):
+        blown = {"coin-10": -400.0}
+        _b, off = self._run("off", blown)
+        b, on = self._run("on", blown)
+        self.assertGreater(off.get("bid", 0), 0)
+        self.assertEqual(on.get("bid", 0), 0)            # a KX*D YES buy is long BTC
+        self.assertEqual(on.get("ask", 0), off.get("ask", 0))
+        b.write_status(NOW)
+        with open(os.path.join(self.tmp.name, "status_BTC.json"), encoding="utf-8") as f:
+            r = json.load(f)["risk"]
+        self.assertEqual((r["asset"], r["fleet"]), ("BTC", "updown"))
+
+    def test_the_coin_net_is_the_plain_sum(self):
+        t = daily_event()[2]["ticker"]
+        b, _ = self._run("off", positions={EV_D: {t: -30.0}})
+        self.assertEqual(b.state.last_event_net, -30.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -84,6 +84,7 @@ for _cay, _cmm in _PASSTHROUGH.items():
 
 import crypto_touch_mm as mm            # noqa: E402
 import crypto_updown_mm as ud           # noqa: E402
+import crypto_risk                      # noqa: E402  the fleet-wide risk gate
 from crypto_touch_mm import DataError, log   # noqa: E402
 
 MODEL_VERSION = "crypto_annual_mm_v1.1"
@@ -288,6 +289,7 @@ class AnnualMarketMaker(ud.UpDownMarketMaker):
     quote_offset_by_cadence = {}
     quote_offset_by_asset_cadence = {}
     momo_cadences = ()
+    risk_fleet = "annual"          # crypto_risk: the fleet name in the published exposure
     # v1.1 risk rules — this fleet's own values, never the updown tables.
     vol_shrink_w = VOL_SHRINK_W
     ask_min_fair_by_cadence = {"annual": ASK_MIN_FAIR_CENTS}
@@ -437,6 +439,44 @@ class AnnualMarketMaker(ud.UpDownMarketMaker):
             priced.append((abs(fair - 50), ticker, shown, fair))
         priced.sort()
         return priced[:self.max_markets_per_event]
+
+    # ---- the fleet-wide risk gate and the coin direction (Jack 2026-11-30) --
+
+    def risk_leg_fn(self, m: dict, v: ud.EventView, spot: float, now_utc: datetime,
+                    now_ts: float):
+        """(spot -> P(YES), why) with this bot's own models: the series'
+        kind (touch for MAXY / MINY, terminal for Y), its daily sigma, and
+        for a touch the window's extreme since the market opened (the breach
+        guard's, window_extremes)."""
+        kind = kind_for_event(v.ticker, self.kind_by_series)
+        if kind is None:
+            return None, "unpriced shape"
+        extreme = None
+        if kind in ("touch_max", "touch_min"):
+            m_open = mm.parse_iso_utc(m.get("open_time", "")) or v.start
+            hi, lo = self.window_extremes(m_open.timestamp(), spot)
+            extreme = hi if kind == "touch_max" else lo
+        return crypto_risk.leg_fn(m, kind, spot, self.state.sigma_daily, now_utc, extreme)
+
+    def market_dir(self, m: Optional[dict], v: ud.EventView, fn_thunk, spot: float) -> int:
+        """+1 when a YES here is long the coin: "how high" (MAXY) +1, "how
+        low" (MINY) -1, a KX*Y rung by its shape (above +1, below -1, a
+        range bucket by how its price moves with the coin; +1 when that
+        cannot be priced)."""
+        kind = kind_for_event(v.ticker, self.kind_by_series)
+        if kind == "touch_max":
+            return 1
+        if kind == "touch_min":
+            return -1
+        if kind == "terminal" and m is not None:
+            st = m.get("strike_type")
+            if st == "less":
+                return -1
+            if st == "between":
+                fn = fn_thunk()
+                d_ = crypto_risk.direction(fn, spot) if fn is not None else 0
+                return d_ or 1
+        return 1
 
     def status_extra(self) -> Dict[str, object]:
         extra = super().status_extra()

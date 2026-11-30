@@ -636,5 +636,156 @@ class TestAnnualRiskRules(unittest.TestCase):
         self.assertEqual(short_a[mid], [57, 59, 61])  # asks back off 4c
         self.assertEqual(short_b[mid], [47, 45, 43])  # bids unchanged
 
+# ---------------------------------------------------------------------------
+# The fleet-wide risk gate (crypto_risk, Jack 2026-11-30)
+# ---------------------------------------------------------------------------
+import json as _rjson                              # noqa: E402
+import os as _ros                                  # noqa: E402
+import tempfile as _rtemp                          # noqa: E402
+
+import crypto_risk                                 # noqa: E402
+
+_RISK_SANDBOX = {}
+
+
+def setUpModule():
+    """Every bot here reads the gate's status files from an empty temp
+    folder and gets beta 1.0, never the live run-logs or candle cache (each
+    gate test points its own bot at its own folder and picks the mode)."""
+    _RISK_SANDBOX["dir"] = _rtemp.TemporaryDirectory(prefix="crypto_risk_test_")
+    _RISK_SANDBOX["old"] = mm.TouchMarketMaker.risk_status_dirs
+    mm.TouchMarketMaker.risk_status_dirs = [_RISK_SANDBOX["dir"].name]
+    _RISK_SANDBOX["beta"] = mock.patch.object(crypto_risk, "coin_beta", return_value=1.0)
+    _RISK_SANDBOX["beta"].start()
+
+
+def tearDownModule():
+    _RISK_SANDBOX["beta"].stop()
+    mm.TouchMarketMaker.risk_status_dirs = _RISK_SANDBOX["old"]
+    _RISK_SANDBOX["dir"].cleanup()
+
+
+def _other_bot(folder, asset, pnl, at, name):
+    """Another crypto bot's published risk, fresh, in the gate's folder."""
+    block = {"asset": asset, "fleet": "other", "at": at.isoformat(timespec="seconds"),
+             "pnl": {s: float(pnl.get(s, 0.0)) for s in crypto_risk.SCENARIOS}}
+    with open(_ros.path.join(folder, name), "w", encoding="utf-8") as f:
+        _rjson.dump({"market": name, "risk": block}, f)
+
+
+class TestRiskGateAnnual(unittest.TestCase):
+    """The fleet-wide risk gate in the annual bot, and its coin net counted
+    by direction (Jack 2026-11-30)."""
+
+    T_MAX = f"{EV_MAXY}-120000"
+    T_MIN = f"{EV_MINY}-80000"
+    LADDER = ann.NUM_LEVELS * ann.CONTRACTS_PER_LEVEL
+
+    def setUp(self):
+        self.tmp = _rtemp.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(crypto_risk, "coin_beta", return_value=1.0)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _run(self, positions, mode, other=None, setup=None):
+        if other is not None:
+            _other_bot(self.tmp.name, "BTC", other, NOW, "status_BTC-MIN.json")
+        c = FakeClient(markets_by_series=three_series_markets(), positions=positions)
+        b = bot(c)
+        b.status_dir = self.tmp.name
+        b.risk_status_dirs = [self.tmp.name]
+        if setup:
+            setup(b)
+        lines = []
+        with priced(), mock.patch.dict(_ros.environ, {"CRYPTO_RISK_GATE": mode}), \
+                mock.patch.object(ud, "log", side_effect=lines.append), \
+                mock.patch.object(mm, "log", side_effect=lines.append):
+            b.run_cycle()
+        return b, lines
+
+    @staticmethod
+    def _sides(b):
+        out = {}
+        for o in b.state.sim_orders.values():
+            k = (o["ticker"].rsplit("-", 1)[0], o["book_side"])
+            out[k] = out.get(k, 0) + o["remaining_count"]
+        return out
+
+    def test_the_risk_block_lands_in_the_status_file(self):
+        b, _ = self._run({EV_MINY: {self.T_MIN: -50.0}}, "off")
+        b.write_status(NOW)
+        with open(_ros.path.join(self.tmp.name, "status_BTC.json"), encoding="utf-8") as f:
+            r = _rjson.load(f)["risk"]
+        self.assertEqual((r["asset"], r["fleet"], r["legs"]), ("BTC", "annual", 1))
+        self.assertGreater(r["delta_1pct"], 0)          # short "how low" = long BTC
+        self.assertLess(r["pnl"]["coin-10"], 0)
+        self.assertGreater(r["pnl"]["coin+10"], 0)
+
+    def test_on_cuts_the_side_that_adds_to_a_blown_limit_and_dry_only_says_so(self):
+        blown = {"coin-10": -400.0}                      # BTC already loses $400 on -10%
+        off = self._sides(self._run({}, "off", blown)[0])
+        on = self._sides(self._run({}, "on", blown)[0])
+        b_dry, lines = self._run({}, "dry", blown)
+        # long BTC adds to the -10% loss: "how high" YES buys, "how low" YES
+        # sells, an above-strike YES buy
+        for k in ((EV_MAXY, "bid"), (EV_MINY, "ask"), (EV_Y, "bid")):
+            self.assertGreater(off.get(k, 0), 0, k)
+            self.assertEqual(on.get(k, 0), 0, k)
+        for k in ((EV_MAXY, "ask"), (EV_MINY, "bid"), (EV_Y, "ask")):
+            self.assertEqual(on.get(k, 0), off.get(k, 0), k)
+        self.assertEqual(self._sides(b_dry), off)        # dry quotes as off...
+        self.assertTrue(any("risk gate (dry)" in ln for ln in lines))      # ...says what on cuts
+        self.assertTrue(any("BTC coin-10 loses $400 of $300" in ln for ln in lines))
+
+    def test_a_shrinking_order_is_never_cut(self):
+        # BTC already loses $400 if it RISES 10%: a "how high" YES sale adds
+        # to that loss, but selling a held long only shrinks the position
+        blown = {"coin+10": -400.0}
+        flat = self._sides(self._run({}, "on", blown)[0])
+        held = self._sides(self._run({EV_MAXY: {self.T_MAX: 30.0}}, "on", blown)[0])
+        self.assertEqual(flat.get((EV_MAXY, "ask"), 0), 0)
+        self.assertGreater(held.get((EV_MAXY, "ask"), 0), 0)
+        self.assertLessEqual(held[(EV_MAXY, "ask")], 30)
+
+    def test_a_gate_failure_quotes_as_if_off(self):
+        blown = {"coin-10": -400.0}
+        off = self._sides(self._run({}, "off", blown)[0])
+        with mock.patch.object(crypto_risk.Gate, "apply", side_effect=RuntimeError("boom")):
+            b, lines = self._run({}, "on", blown)
+        self.assertEqual(self._sides(b), off)
+        self.assertTrue(any("risk gate apply failed (RuntimeError: boom)" in ln for ln in lines))
+        with mock.patch.object(crypto_risk, "fleet_view", side_effect=OSError("disk")):
+            b, lines = self._run({}, "on", blown)
+        self.assertEqual(self._sides(b), off)
+        self.assertTrue(any("risk gate view failed" in ln for ln in lines))
+        with mock.patch.object(crypto_risk, "exposure", side_effect=ValueError("bad")):
+            b, lines = self._run({}, "on", blown)
+        self.assertEqual(self._sides(b), off)
+        self.assertTrue(any("risk gate publish failed" in ln for ln in lines))
+
+    def test_a_how_high_long_and_a_how_low_short_add_up_as_one_long_bet(self):
+        pos = {EV_MAXY: {self.T_MAX: 50.0}, EV_MINY: {self.T_MIN: -50.0}}
+        b, _ = self._run(pos, "off")
+        self.assertEqual(b.state.last_event_net, 100.0)         # the plain sum read 0
+        # a 120-contract coin cap: 20 of long room left, 220 of short room
+        b, _ = self._run(pos, "off", setup=lambda b: setattr(b, "max_asset", 120.0))
+        s = self._sides(b)
+        self.assertEqual(s[(EV_MINY, "bid")], self.LADDER)      # a "how low" YES buy is short BTC
+        self.assertEqual(s[(EV_MAXY, "ask")], self.LADDER)
+        self.assertLess(s.get((EV_MAXY, "bid"), 0), self.LADDER)   # long BTC: the 20 left
+        self.assertLess(s.get((EV_MINY, "ask"), 0), self.LADDER)
+        self.assertLessEqual(s.get((EV_MAXY, "bid"), 0) + s.get((EV_MINY, "ask"), 0)
+                             + s.get((EV_Y, "bid"), 0), 20)
+
+    def test_a_range_bucket_takes_the_sign_of_its_price_move(self):
+        b = bot(FakeClient())
+        view = ud.build_event_views([term_mkt("between", floor=60000, cap=70000)], NOW)[0]
+        below = term_mkt("between", floor=60000, cap=70000)
+        fn = crypto_risk.leg_fn(below, "terminal", 100000.0, 0.02, NOW)[0]
+        self.assertEqual(b.market_dir(below, view, lambda: fn, 100000.0), -1)
+        self.assertEqual(b.market_dir(below, view, lambda: None, 100000.0), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

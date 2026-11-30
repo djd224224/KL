@@ -367,6 +367,15 @@ def limits_text(specs=None):
         if ro:
             bits.append(f"reduce-only at {ro:,.0f}")
         parts.append(f"{fleet} " + ", ".join(bits))
+    if specs is None:
+        # the fleet-wide risk gate's limits (crypto_risk, Jack 2026-11-30)
+        try:
+            import crypto_risk
+            parts.append(f"risk gate ${crypto_risk.LIMIT_COIN_10:,.0f} a coin on +-10%, all coins "
+                         f"${crypto_risk.LIMIT_ALL_10:,.0f} on +-10% and "
+                         f"${crypto_risk.LIMIT_ALL_20:,.0f} on +-20% (beta-scaled)")
+        except Exception:
+            pass
     return "Limits: " + " | ".join(parts)
 
 

@@ -29,6 +29,17 @@ New-Item -ItemType Directory -Force (Join-Path $Repo "run-logs\crypto-touch") | 
 # retuned by (or retune) the live sibling fleets.
 $env:CAY_POLL_SECS = $PollSecs
 $env:PYTHONIOENCODING = "utf-8"
+# The fleet-wide risk gate (crypto_risk.py, Jack 2026-11-30: "$300 per coin,
+# $800 on 10%, $2000 on 20%"): CRYPTO_RISK_GATE off | dry | on, and its limits
+# -- the $ the whole crypto book may lose on a +-10% move in one coin, and on
+# BTC +-10% / +-20% with every coin scaled by its 90-day beta. Dry logs what
+# on would cut and quotes as before. Same values in all three crypto launchers.
+$RiskGate = "dry"
+$env:CRYPTO_RISK_GATE = $RiskGate
+$env:CRYPTO_RISK_COIN_10 = "300"
+$env:CRYPTO_RISK_ALL_10 = "800"
+$env:CRYPTO_RISK_ALL_20 = "2000"
+$RiskEnv = "set CRYPTO_RISK_GATE=$RiskGate&& set CRYPTO_RISK_COIN_10=300&& set CRYPTO_RISK_ALL_10=800&& set CRYPTO_RISK_ALL_20=2000&& "
 # Task Scheduler sessions can lack APPDATA, which hides pip --user installs.
 # Set PYTHONPATH inside the cmd line below — env set here has not reliably
 # reached python under the task context.
@@ -67,8 +78,8 @@ while ($true) {
     Add-Content $log "$(Get-Date -Format u) launcher: starting annual $Asset live"
     # cmd-level redirection appends raw utf-8 bytes; PowerShell's *>> would
     # write UTF-16 and wrap stderr lines in NativeCommandError noise.
-    Add-Content $log "launcher env: PYTHONPATH=$UserSite CAY_POLL_SECS=$env:CAY_POLL_SECS"
-    $code = Invoke-GuardedBot "set PYTHONPATH=$UserSite&& set CAY_POLL_SECS=$PollSecs&& `"$Python`" `"$Repo\crypto_annual_mm.py`" --asset $Asset --live >> `"$log`" 2>&1" $Repo
+    Add-Content $log "launcher env: PYTHONPATH=$UserSite CAY_POLL_SECS=$env:CAY_POLL_SECS CRYPTO_RISK_GATE=$env:CRYPTO_RISK_GATE"
+    $code = Invoke-GuardedBot "set PYTHONPATH=$UserSite&& ${RiskEnv}set CAY_POLL_SECS=$PollSecs&& `"$Python`" `"$Repo\crypto_annual_mm.py`" --asset $Asset --live >> `"$log`" 2>&1" $Repo
     if ($null -eq $code) {
         Write-GuardLog "task ended ($GuardParentDesc gone); exiting, bot left running for the next task run to adopt"
         exit 0

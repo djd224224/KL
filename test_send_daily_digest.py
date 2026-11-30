@@ -517,7 +517,8 @@ class DirectionTests(_DigestTest):
         self.assertGreater(d["cells"]["high"], 0)         # long "how high" = long BTC
         self.assertAlmostEqual(d["tenor"]["monthly"], d["cells"]["low"] + d["cells"]["high"])
         self.assertEqual(self.dd.direction_word(d["total"]), "LONG")
-        self.assertLess(d["down"], 0)                     # a 5% drop costs the MIN short
+        self.assertLess(d["scen"]["coin-10"], 0)          # a 10% drop costs the MIN short
+        self.assertGreater(d["scen"]["coin+10"], 0)
         # the number is position x the model's price change, at spot +-1%
         t = (datetime(2026, 12, 31, 4, 59, 59, tzinfo=timezone.utc) - self.NOW).total_seconds() / 86400
         tp = self.dd._mm.touch_prob
@@ -574,11 +575,22 @@ class DirectionTests(_DigestTest):
         self.assertEqual(self.dd.direction_word(0.4), "flat")
         self.assertEqual(self.dd.direction_word(-0.6), "SHORT")
         self.assertIn("No open positions", "".join(self.dd.direction_html({})))
-        one = {"BTC": {"tenor": {"annual": -3.0}, "cells": {"annual": -3.0}, "total": -3.0, "down": 9.0,
-                       "up": -8.0, "spot": 60000.0, "unpriced": []}}
+        scen = {k: 0.0 for k in self.dd._risk.SCENARIOS}
+        scen.update({"coin-10": -412.0, "coin+10": 38.0, "all-10": -450.0, "all-20": -2100.0})
+        one = {"BTC": {"tenor": {"annual": -3.0}, "cells": {"annual": -3.0}, "total": -3.0,
+                       "scen": scen, "spot": 60000.0, "beta": 1.0, "unpriced": []}}
         text = "\n".join(self.dd.direction_text(one))
         self.assertIn("All coins together: SHORT -3.00 per 1%", text)
         self.assertIn("BTC    SHORT", text)
+        # Jack 2026-11-30: "$300 per coin, $800 on 10%, $2000 on 20%"
+        self.assertEqual(self.dd.limit_breaches(one),
+                         ["BTC loses $412 if BTC falls 10% (limit $300)",
+                          "all coins lose $2,100 if BTC falls 20% and the rest move their beta (limit $2,000)"])
+        self.assertIn("OVER: BTC loses $412", text)
+        html = "".join(self.dd.direction_html(one))
+        self.assertIn("over $300", html)
+        self.assertIn("over $2,000", html)
+        self.assertIn("56% of $800", html)                           # all coins -10%: 450 of 800
 
 
 if __name__ == "__main__":

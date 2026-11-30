@@ -404,6 +404,7 @@ def fleet_entries(status_dir: str) -> list:
 # ---------------------------------------------------------------------------
 from crypto_annual_mm import annual_series_for as _annual_series_for  # noqa: E402
 import crypto_annual_mm as _ca  # noqa: E402  (the bots' own pricing, for book_direction)
+import crypto_risk as _risk  # noqa: E402  (the fleet risk gate's scenarios, limits and pricing)
 import crypto_touch_mm as _mm  # noqa: E402
 import crypto_updown_mm as _ud  # noqa: E402
 
@@ -1262,7 +1263,6 @@ def drivers_html(drv: dict, today_ct, spot: dict, pos: dict, settles: dict) -> l
 # move makes or loses (a touch book is not linear: a drop can trip the MIN
 # strikes it is short). A MODEL, labelled as one, not a measurement.
 DELTA_PCT = 0.01
-SHOCK_PCT = 0.05
 FLAT_USD = 0.50           # under $0.50 per 1% either way reads "flat"
 DIR_TENORS = ("monthly", "weekly", "daily", "annual")
 LIVE_STATUSES = ("active", "open", "initialized", "unopened")
@@ -1315,6 +1315,8 @@ def asset_inputs() -> dict:
         if rows and rows[-1][0] + 3600 > a["spot_ts"] + 300:      # the candle is newer
             a["spot"], a["spot_ts"] = float(rows[-1][1]), float(rows[-1][0]) + 3600
         a["daily"] = [tuple(r) for r in (_read_json(_cache_path("ohlc1440", a["pair"])) or [])]
+    for asset, a in out.items():
+        a["beta"] = _risk.coin_beta(asset)
     return out
 
 
@@ -1344,58 +1346,36 @@ def leg_kind(ticker: str):
 
 
 def leg_pricer(market: dict, fam: str, kind: str, a: dict, now_utc: datetime):
-    """spot -> P(YES) for one held market with the bots' own models, or
-    (None, why) when it does not move with spot: settled, already touched
-    (a touch strike the window's extreme has crossed is money in settlement
-    lag), expired, or a shape no bot prices."""
-    if market.get("result") in ("yes", "no") or \
-            (market.get("status") and market.get("status") not in LIVE_STATUSES):
-        return None, "settled"
+    """spot -> P(YES) for one held market, or (None, why): crypto_risk.leg_fn
+    (the pricing the bots' risk gate uses) with this coin's fleet sigma and
+    touch window extreme -- the monthly bots' own month-to-date extreme; for
+    an annual touch, the daily candles since the market opened and the
+    annual bot's session range."""
     sigma = (a["sigma"].get("monthly" if fam in ("high", "low") else
                             "weekly" if fam in ("weekly", "daily") else "annual")
              or next(iter(a["sigma"].values()), None))
-    if not sigma:
-        return None, "no sigma"
+    ext = None
     if kind in ("touch_max", "touch_min"):
         d = "max" if kind == "touch_max" else "min"
-        strike = _mm.market_strike(market, d)
-        if strike is None:
-            return None, "unpriced shape"
-        end = _parse_ts(market.get("expected_expiration_time")) or _parse_ts(market.get("close_time"))
         if fam in ("high", "low"):
-            ext = a["mtd"].get(d)                     # the bot's own month-to-date extreme
+            ext = a["mtd"].get(d)
         else:
             opened = _parse_ts(market.get("open_time"))
             ext = _ca.combine_extreme(
                 d, _mm.candles_extreme(a["daily"], opened.timestamp(), 86400, d) if opened else None,
                 a["session"][0] if d == "max" else a["session"][1])
-        if _mm.breached(strike, ext, d) or _mm.breached(strike, a["spot"], d):
-            return None, "touched"
-        if end is None:
-            return None, "no expiry"
-        t = max(0.0, (end - now_utc).total_seconds() / 86400.0)
-        return (lambda s: _mm.touch_prob(s, strike, sigma, t, d)), None
-    end = _ud.market_end_utc(market)
-    if end is None:
-        return None, "no expiry"
-    t = max(0.0, (end - now_utc).total_seconds() / 86400.0)
-    if kind == "updown":
-        strike = _ud.updown_strike(market)
-        if strike is None:
-            return None, "unpriced shape"
-        return (lambda s: _ud.terminal_prob(s, strike, sigma, t)), None
-    if _ca.terminal_fair_prob(market, a["spot"], sigma, t) is None:
-        return None, "unpriced shape"
-    return (lambda s: _ca.terminal_fair_prob(market, s, sigma, t)[0]), None
+    return _risk.leg_fn(market, kind, a["spot"], sigma, now_utc, ext)
 
 
 def book_direction(legs, inputs: dict, now_utc: datetime) -> dict:
     """{asset: {"tenor": {monthly/weekly/daily/annual: $ per +1%}, "cells":
-    {family6: $ per +1%}, "total": $ per +1%, "down": $ if -5%, "up": $ if
-    +5%, "spot", "unpriced": [(ticker, why, contracts)]}} over every held
-    leg [(market, position)]: position x the YES price's change, so a NO
-    holding (position < 0) gains when the price falls. +1% is the central
-    difference of a +-1% reprice; -5% / +5% an instant full reprice."""
+    {family6: $ per +1%}, "total": $ per +1%, "scen": {crypto_risk scenario:
+    $}, "spot", "beta", "unpriced": [(ticker, why, contracts)]}} over every
+    held leg [(market, position)]: position x the YES price's change, so a
+    NO holding (position < 0) gains when the price falls. +1% is the central
+    difference of a +-1% reprice; the scenarios are the risk gate's own
+    (crypto_risk.per_contract: the coin alone +-10%, and BTC +-10% / +-20%
+    with the coin moving its 90-day beta times that), instant full reprices."""
     out = {}
     for market, pos in legs:
         ticker = market.get("ticker") or ""
@@ -1404,8 +1384,10 @@ def book_direction(legs, inputs: dict, now_utc: datetime) -> dict:
             continue
         asset, fam, kind = k
         a = inputs.get(asset)
-        r = out.setdefault(asset, {"tenor": {}, "cells": {}, "total": 0.0, "down": 0.0, "up": 0.0,
-                                   "spot": (a or {}).get("spot"), "unpriced": []})
+        r = out.setdefault(asset, {"tenor": {}, "cells": {}, "total": 0.0,
+                                   "scen": {k: 0.0 for k in _risk.SCENARIOS},
+                                   "spot": (a or {}).get("spot"), "beta": (a or {}).get("beta", 1.0),
+                                   "unpriced": []})
         if not a or not a.get("spot"):
             r["unpriced"].append((ticker, "no spot", pos))
             continue
@@ -1416,10 +1398,8 @@ def book_direction(legs, inputs: dict, now_utc: datetime) -> dict:
             continue
         s = a["spot"]
         try:
-            p0 = f(s)
             d1 = pos * (f(s * (1 + DELTA_PCT)) - f(s * (1 - DELTA_PCT))) / 2.0
-            dn = pos * (f(s * (1 - SHOCK_PCT)) - p0)
-            up = pos * (f(s * (1 + SHOCK_PCT)) - p0)
+            pc = _risk.per_contract(f, s, a.get("beta", 1.0))
         except Exception as e:                       # one bad leg never costs the email
             r["unpriced"].append((ticker, type(e).__name__, pos))
             continue
@@ -1427,8 +1407,8 @@ def book_direction(legs, inputs: dict, now_utc: datetime) -> dict:
         r["tenor"][tenor] = r["tenor"].get(tenor, 0.0) + d1
         r["cells"][fam] = r["cells"].get(fam, 0.0) + d1
         r["total"] += d1
-        r["down"] += dn
-        r["up"] += up
+        for k, v in pc.items():
+            r["scen"][k] += pos * v
     return out
 
 
@@ -1437,9 +1417,35 @@ def direction_word(d1: float) -> str:
 
 
 def direction_totals(direc: dict) -> dict:
-    return {"total": sum(r["total"] for r in direc.values()),
-            "down": sum(r["down"] for r in direc.values()),
-            "up": sum(r["up"] for r in direc.values())}
+    """{"total": $ per 1% with every coin rising together, scenario: $
+    summed over the coins} -- the all-* scenarios are the risk gate's
+    all-coins limits."""
+    out = {"total": sum(r["total"] for r in direc.values())}
+    for k in _risk.SCENARIOS:
+        out[k] = sum(r["scen"][k] for r in direc.values())
+    return out
+
+
+def _loss(v: float) -> float:
+    return max(0.0, -v)
+
+
+def limit_breaches(direc: dict) -> list:
+    """['BTC loses $412 if BTC falls 10% (limit $300)', ...]: every gate
+    limit today's book is over, worst first."""
+    tot = direction_totals(direc)
+    out = []
+    for k, (scope, move, limit) in _risk.SCENARIOS.items():
+        word = f"{'falls' if move < 0 else 'rises'} {abs(move) * 100:.0f}%"
+        if scope == "coin":
+            for a, r in direc.items():
+                if _loss(r["scen"][k]) > limit:
+                    out.append((_loss(r["scen"][k]) / limit,
+                                f"{a} loses ${_loss(r['scen'][k]):,.0f} if {a} {word} (limit ${limit:,.0f})"))
+        elif _loss(tot[k]) > limit:
+            out.append((_loss(tot[k]) / limit, f"all coins lose ${_loss(tot[k]):,.0f} if BTC {word} "
+                                                f"and the rest move their beta (limit ${limit:,.0f})"))
+    return [t for _r, t in sorted(out, key=lambda x: -x[0])]
 
 
 def _coin_order(direc: dict) -> list:
@@ -1451,36 +1457,57 @@ def direction_text(direc: dict) -> list:
         return ["== LONG OR SHORT EACH COIN == no open positions"]
     tot = direction_totals(direc)
     tenors = [t for t in DIR_TENORS if any(abs(r["tenor"].get(t, 0.0)) >= 0.005 for r in direc.values())]
-    lines = ["== LONG OR SHORT EACH COIN (modelled: $ the book makes if the coin rises 1%) ==",
-             f"All coins together: {direction_word(tot['total'])} {tot['total']:+,.2f} per 1%; "
-             f"every coin -5% at once {tot['down']:+,.2f}, +5% {tot['up']:+,.2f}",
+    lines = ["== LONG OR SHORT EACH COIN, AND THE RISK LIMITS (modelled) ==",
+             f"All coins together: {direction_word(tot['total'])} {tot['total']:+,.2f} per 1%. "
+             f"BTC -10% with each coin its beta: {tot['all-10']:+,.2f} (limit -{_risk.LIMIT_ALL_10:,.0f}); "
+             f"+10%: {tot['all+10']:+,.2f}; -20%: {tot['all-20']:+,.2f} (limit -{_risk.LIMIT_ALL_20:,.0f}); "
+             f"+20%: {tot['all+20']:+,.2f}",
              f"{'COIN':6s} {'':5s} {'PER 1%':>9s} " + " ".join(f"{t.upper():>8s}" for t in tenors)
-             + f" {'IF -5%':>9s} {'IF +5%':>9s}"]
+             + f" {'COIN -10%':>10s} {'COIN +10%':>10s} {'BETA':>5s}"]
     for a in _coin_order(direc):
         r = direc[a]
         lines.append(f"{a:6s} {direction_word(r['total']):5s} {r['total']:>+9.2f} "
                      + " ".join(f"{r['tenor'].get(t, 0.0):>+8.2f}" for t in tenors)
-                     + f" {r['down']:>+9.2f} {r['up']:>+9.2f}")
+                     + f" {r['scen']['coin-10']:>+10.2f} {r['scen']['coin+10']:>+10.2f} {r.get('beta', 1.0):>5.2f}")
+    br = limit_breaches(direc)
+    lines.append(f"Limits (risk gate, {_risk.mode()}): a coin's own +-10% move ${_risk.LIMIT_COIN_10:,.0f}; "
+                 f"all coins +-10% ${_risk.LIMIT_ALL_10:,.0f}, +-20% ${_risk.LIMIT_ALL_20:,.0f}. "
+                 + ("OVER: " + "; ".join(br) if br else "None is over."))
     un = [(a, x) for a, r in direc.items() for x in r["unpriced"]]
     if un:
         lines.append(f"(not priced: {len(un)} leg(s), e.g. {un[0][1][0]} ({un[0][1][1]}))")
     return lines
 
 
+def _limit_cell(v: float, limit: float) -> str:
+    """A scenario's P&L: bold, with "over $X" in red when the loss is over
+    the limit, its share of the limit underneath otherwise."""
+    loss = _loss(v)
+    if loss > limit:
+        return (f'<b>{_dcol(v)}</b><br><span style="color:{D_BAD};font-size:11px;font-weight:600">'
+                f'over ${limit:,.0f}</span>')
+    return _dcol(v) + (f'<br><span style="{D_SMALL}">{loss / limit:.0%} of ${limit:,.0f}</span>'
+                       if loss >= 0.005 else "")
+
+
 def direction_html(direc: dict) -> list:
-    h = ['<div style="font-size:15px;font-weight:600;margin:14px 0 4px">Long or short each coin</div>']
+    h = ['<div style="font-size:15px;font-weight:600;margin:14px 0 4px">Long or short each coin, '
+         'and the risk limits</div>']
     if not direc:
         return h + ['<p style="margin:0 0 6px 0;font-size:13px">No open positions.</p>']
     tot = direction_totals(direc)
     w = direction_word(tot["total"])
+    br = limit_breaches(direc)
     h.append(f'<p style="margin:0 0 6px 0;font-size:13px"><b>All coins together: {w}</b>, '
-             f'{_dcol(tot["total"])} for each 1% they all rise. If every coin fell 5% at once: '
-             f'{_dcol(tot["down"])}; rose 5%: {_dcol(tot["up"])}.</p>')
+             f'{_dcol(tot["total"])} for each 1% they all rise. '
+             + (f'<b style="color:{D_BAD}">Over a limit:</b> ' + "; ".join(html_escape(b) for b in br) + "."
+                if br else "Every limit has room.") + '</p>')
     tenors = [t for t in DIR_TENORS if any(abs(r["tenor"].get(t, 0.0)) >= 0.005 for r in direc.values())]
-    head = ["coin", "direction", "$ per 1% up"] + [t for t in tenors] + ["if the coin -5%", "if +5%"]
+    head = ["coin", "direction", "$ per 1% up"] + [t for t in tenors] + ["coin -10%", "coin +10%"]
     th = "".join(f'<th style="{D_TH}{";text-align:right" if i >= 2 else ""}">{x}</th>'
                  for i, x in enumerate(head))
     body = []
+    lim = _risk.LIMIT_COIN_10
     for a in _coin_order(direc):
         r = direc[a]
         word = direction_word(r["total"])
@@ -1488,29 +1515,40 @@ def direction_html(direc: dict) -> list:
         sp = r.get("spot")
         body.append(
             f'<tr><td style="{D_TD}">{html_escape(a)}'
-            + (f'<br><span style="{D_SMALL}">{sp:,.{2 if sp >= 1 else 4}f}</span>' if sp else "")
+            + (f'<br><span style="{D_SMALL}">{sp:,.{2 if sp >= 1 else 4}f}'
+               + (f' &middot; beta {r.get("beta", 1.0):.2f}' if a != "BTC" else "") + '</span>' if sp else "")
             + f'</td><td style="{D_TD}"><b style="color:{wc}">{word}</b></td>'
             f'<td style="{D_TDR}">{_dcol(r["total"], True)}</td>'
             + "".join(f'<td style="{D_TDR}">{_dcol(r["tenor"][t]) if t in r["tenor"] else "-"}</td>'
                       for t in tenors)
-            + f'<td style="{D_TDR}">{_dcol(r["down"])}</td><td style="{D_TDR}">{_dcol(r["up"])}</td></tr>')
+            + f'<td style="{D_TDR}">{_limit_cell(r["scen"]["coin-10"], lim)}</td>'
+            f'<td style="{D_TDR}">{_limit_cell(r["scen"]["coin+10"], lim)}</td></tr>')
     body.append(f'<tr><td style="{D_TD}"><b>All</b><br><span style="{D_SMALL}">every coin at once'
                 f'</span></td><td style="{D_TD}"><b>{w}</b></td>'
                 f'<td style="{D_TDR}">{_dcol(tot["total"], True)}</td>'
                 + "".join(f'<td style="{D_TDR}">{_dcol(sum(r["tenor"].get(t, 0.0) for r in direc.values()))}</td>'
                           for t in tenors)
-                + f'<td style="{D_TDR}">{_dcol(tot["down"])}</td><td style="{D_TDR}">{_dcol(tot["up"])}</td></tr>')
+                + f'<td style="{D_TD}"></td><td style="{D_TD}"></td></tr>')
     h.append(f'<table style="border-collapse:collapse;margin:4px 0 6px 0"><tr>{th}</tr>'
              + "".join(body) + '</table>')
+    # the all-coins limits: BTC's move, each coin moving its beta times it
+    cells = "".join(
+        f'<td style="{D_TDR}">{_limit_cell(tot[k], _risk.SCENARIOS[k][2])}</td>'
+        for k in ("all-10", "all+10", "all-20", "all+20"))
+    h.append(f'<table style="border-collapse:collapse;margin:4px 0 6px 0"><tr>'
+             f'<th style="{D_TH}">all coins together</th>'
+             + "".join(f'<th style="{D_TH};text-align:right">BTC {x}</th>' for x in ("-10%", "+10%", "-20%", "+20%"))
+             + f'</tr><tr><td style="{D_TD}">each coin moves its 90-day beta x BTC&#39;s move</td>{cells}</tr></table>')
     un = [(a, x) for a, r in direc.items() for x in r["unpriced"]]
     note = (f' Not priced: {len(un)} leg{"s" if len(un) != 1 else ""} '
             f'({html_escape(", ".join(f"{t} ({why})" for _a, (t, why, _p) in un[:3]))}).' if un else "")
     h.append(f'<div style="{D_SMALL};font-size:12px;margin:0 0 10px 0">Modelled, not measured: every '
-             f'held market repriced with the bots\' own models and sigmas at the coin\'s spot +-1% (the '
-             f'$ the book makes per 1% rise; + = long the coin, whatever the contract), and at an instant '
-             f'-5% / +5% (a touch book is not linear: a drop can trip the "how low" strikes it is short). '
-             f'Already touched or settled strikes count flat. "All" assumes every coin moves together.'
-             f'{note}</div>')
+             f'held market repriced with the bots&#39; own models and sigmas at the coin&#39;s spot +-1% (the '
+             f'$ the book makes per 1% rise; + = long the coin, whatever the contract) and at the risk '
+             f'gate&#39;s instant moves: the coin alone +-10% (limit ${_risk.LIMIT_COIN_10:,.0f} a coin), and BTC '
+             f'+-10% / +-20% with every coin moving its 90-day beta to BTC (limits ${_risk.LIMIT_ALL_10:,.0f} / '
+             f'${_risk.LIMIT_ALL_20:,.0f}). The gate (CRYPTO_RISK_GATE={html_escape(_risk.mode())}) stops a bot '
+             f'adding to a loss past a limit; already touched or settled strikes count flat.{note}</div>')
     return h
 
 
@@ -1982,8 +2020,10 @@ def build_digest(now_utc: datetime):
     if direc is not None:
         dt = direction_totals(direc)
         lines.append(f"Direction: {direction_word(dt['total'])} crypto, {dt['total']:+,.2f} per 1% "
-                     f"rise of every coin; every coin -5% {dt['down']:+,.2f}, +5% {dt['up']:+,.2f} "
-                     f"(modelled) | $ exposure ${grand['exposure']:,.2f} | balance {bal_str}")
+                     f"rise of every coin; BTC -10% with each coin its beta {dt['all-10']:+,.2f} "
+                     f"(limit -{_risk.LIMIT_ALL_10:,.0f}), -20% {dt['all-20']:+,.2f} "
+                     f"(limit -{_risk.LIMIT_ALL_20:,.0f}) (modelled) | $ exposure "
+                     f"${grand['exposure']:,.2f} | balance {bal_str}")
     else:
         lines.append(f"Direction: not priced this morning | $ exposure ${grand['exposure']:,.2f} | "
                      f"balance {bal_str}")
@@ -2048,8 +2088,9 @@ def build_digest(now_utc: datetime):
              f'unrealized {_pnl_span(grand["unrealized"])} &nbsp;&middot;&nbsp; '
              f'fees {grand["fees"]:,.2f}<br>'
              + (f'direction {_dir_html(direction_totals(direc)["total"], True)} per 1% rise of every '
-                f'coin; all -5%: {_pnl_span(direction_totals(direc)["down"])}, +5%: '
-                f'{_pnl_span(direction_totals(direc)["up"])} (modelled)<br>' if direc is not None else
+                f'coin; all coins -10%: {_pnl_span(direction_totals(direc)["all-10"])} of a '
+                f'${_risk.LIMIT_ALL_10:,.0f} limit, -20%: {_pnl_span(direction_totals(direc)["all-20"])} '
+                f'of ${_risk.LIMIT_ALL_20:,.0f} (modelled)<br>' if direc is not None else
                 'direction not priced this morning &nbsp;&middot;&nbsp; ')
              + f'exposure <b>${grand["exposure"]:,.2f}</b> &nbsp;&middot;&nbsp; '
              f'balance <b>{bal_str}</b></div>')

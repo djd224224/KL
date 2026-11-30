@@ -91,6 +91,7 @@ for _cud, _cmm in _PASSTHROUGH.items():
         os.environ[_cmm] = os.environ[_cud]
 
 import crypto_touch_mm as mm            # noqa: E402
+import crypto_risk                      # noqa: E402  the fleet-wide risk gate
 from crypto_touch_mm import DataError, log   # noqa: E402
 
 MODEL_VERSION = "crypto_updown_mm_v1.1"
@@ -714,6 +715,9 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
     max_event_risk_by_cadence = MAX_EVENT_RISK_BY_CADENCE
     reduce_only_by_cadence = REDUCE_ONLY_BY_CADENCE
     skew_backoff_cadences = SKEW_BACKOFF_CADENCES
+    # The fleet-wide risk gate (crypto_risk): this fleet's name in the
+    # published exposure (crypto_annual_mm overrides it).
+    risk_fleet = "updown"
 
     def __init__(self, cfg: mm.MarketConfig, client, live: bool,
                  cadences: Sequence[str] = ("hourly", "daily")):
@@ -1021,6 +1025,25 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
         priced.sort()
         return priced[:self.max_markets_per_event]
 
+    # ---- the fleet-wide risk gate and the coin direction (Jack 2026-11-30) --
+
+    def risk_leg_fn(self, m: dict, v: EventView, spot: float, now_utc: datetime,
+                    now_ts: float):
+        """(spot -> P(YES), why) for one listed market with this bot's own
+        model and its horizon-matched sigma (crypto_risk.leg_fn)."""
+        end = market_end_utc(m) or v.end
+        t_days = (end - now_utc).total_seconds() / 86400.0
+        if t_days <= 0:
+            return None, "expired"
+        return crypto_risk.leg_fn(m, "updown", spot, self.sigma_for_horizon(t_days, now_ts),
+                                  now_utc)
+
+    def market_dir(self, m: Optional[dict], v: EventView, fn_thunk, spot: float) -> int:
+        """+1 when this market's YES is long the coin, -1 when short. Every
+        KX*D rung here is an above-strike: +1 (crypto_annual_mm overrides).
+        fn_thunk() gives the market's price fn when a sign needs it."""
+        return 1
+
     def run_cycle(self) -> None:
         now_utc = datetime.now(timezone.utc)
         now_ts = now_utc.timestamp()
@@ -1068,15 +1091,63 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
                 own_by_ticker.setdefault(o.get("ticker", ""), []).append(
                     (parsed[0], parsed[1], mm.order_remaining(o)))
 
-        asset_net = 0.0
         per_event_positions = {}
         for v in selected:
-            pos = self.positions_for(v.ticker)   # DataError -> fail-safe
-            per_event_positions[v.ticker] = pos
-            asset_net += sum(pos.values())
+            per_event_positions[v.ticker] = self.positions_for(v.ticker)   # DataError -> fail-safe
+        # The fleet-wide risk gate (crypto_risk, Jack 2026-11-30): every held
+        # leg priced with this bot's own model and published as its exposure,
+        # and this cycle's gate (None: off, or a failure quoting as if off).
+        risk_fns: Dict[str, object] = {}
+        mkt_by_ticker = {m.get("ticker"): (m, v) for v in selected for m in v.markets}
+        legs, unpriced = [], []
+        try:
+            for v in selected:
+                for t, p in per_event_positions[v.ticker].items():
+                    hit = mkt_by_ticker.get(t)
+                    if hit is None or abs(p) < 0.01:
+                        continue        # not listed open: settled or touched, a fixed value
+                    fn, why = self.risk_leg_fn(hit[0], v, spot, now_utc, now_ts)
+                    risk_fns[t] = fn
+                    if fn is not None:
+                        legs.append((fn, p))
+                    elif why not in ("settled", "touched", "expired"):
+                        unpriced.append(f"{t} ({why})")
+        except Exception as e:
+            self._risk_fail("pricing", e)
+            risk_fns, legs = {}, None
+        gate = self.risk_prepare(legs, unpriced, spot, now_utc) if legs is not None else None
+
+        def risk_fn(t: str):
+            """A listed market's price fn (priced on first use; None if not)."""
+            if t not in risk_fns:
+                hit = mkt_by_ticker.get(t)
+                try:
+                    risk_fns[t] = (self.risk_leg_fn(hit[0], hit[1], spot, now_utc, now_ts)[0]
+                                   if hit else None)
+                except Exception as e:
+                    self._risk_fail("pricing", e)
+                    risk_fns[t] = None
+            return risk_fns[t]
+
+        def mkt_dir(t: str, v: EventView) -> int:
+            """+1 / -1: whether a YES on this market is long or short the coin."""
+            hit = mkt_by_ticker.get(t)
+            try:
+                d_ = self.market_dir(hit[0] if hit else None, v, lambda: risk_fn(t), spot)
+            except Exception:
+                d_ = 1
+            return -1 if d_ < 0 else 1
+
+        # The coin net counts every contract by the way it bets on the coin
+        # (Jack 2026-11-30): an annual "how high" long and a "how low" short
+        # add up as the long bet they are instead of netting out. Every KX*D
+        # rung is +1, so the weekly fleet's net is the old plain sum.
+        asset_net = 0.0
+        for v in selected:
+            asset_net += sum(p * mkt_dir(t, v) for t, p in per_event_positions[v.ticker].items())
         self.state.last_event_net = asset_net
-        asset_room_buy = self.max_asset - asset_net
-        asset_room_sell = self.max_asset + asset_net
+        asset_room_buy = self.max_asset - asset_net     # long-coin room
+        asset_room_sell = self.max_asset + asset_net    # short-coin room
         self.state.risk_short = self.state.risk_long = 0.0   # v1.1: summed over events
 
         summary = [f"{self.tag} {self.cfg.asset}=${spot:,.2f} "
@@ -1097,11 +1168,17 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
             # contracts and left the weekly with room_sell=0 — it was priced
             # every cycle and quoted on neither side. Unused share rolls
             # forward, so a starved-out tenor still gets what the others skip.
-            event_share_buy = asset_room_buy / events_left if events_left else 0.0
-            event_share_sell = asset_room_sell / events_left if events_left else 0.0
+            # The asset budget is in coin direction (long / short room); the
+            # event's own cap stays in YES contracts. A market draws on the
+            # asset room its direction says (a YES buy on a "how low" market
+            # spends SHORT-coin room). For the weekly fleet, all +1, a market's
+            # room is exactly the old min(event cap, asset share).
+            ev_long = asset_room_buy / events_left if events_left else 0.0
+            ev_short = asset_room_sell / events_left if events_left else 0.0
             events_left -= 1
-            event_room_buy = min(self.max_event - event_net, event_share_buy)
-            event_room_sell = min(self.max_event + event_net, event_share_sell)
+            event_room_buy = self.max_event - event_net
+            event_room_sell = self.max_event + event_net
+            ro_buy = ro_sell = False
             cpl = self.contracts_per_level_by_asset_cadence.get(
                 (self.cfg.asset, v.cadence))
             if cpl is None:
@@ -1147,10 +1224,10 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
             self.state.risk_long += risk_long
             ev_notes: List[str] = []
             if event_net >= reduce_at:
-                event_room_buy = 0.0
+                ro_buy = True
                 ev_notes.append("reduce-only (long)")
             elif event_net <= -reduce_at:
-                event_room_sell = 0.0
+                ro_sell = True
                 ev_notes.append("reduce-only (short)")
             summary.append(
                 f"  {v.ticker} [{v.cadence}] {v.secs_left(now_utc) / 3600:.2f}h left, "
@@ -1166,8 +1243,11 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
                 continue
             remaining = len(band)
             for _moneyness, ticker, strike, fair in band:
-                share_buy = event_room_buy / remaining if remaining > 0 else 0.0
-                share_sell = event_room_sell / remaining if remaining > 0 else 0.0
+                mdir = mkt_dir(ticker, v)
+                cap_buy = 0.0 if ro_buy else min(event_room_buy, ev_long if mdir > 0 else ev_short)
+                cap_sell = 0.0 if ro_sell else min(event_room_sell, ev_short if mdir > 0 else ev_long)
+                share_buy = cap_buy / remaining if remaining > 0 else 0.0
+                share_sell = cap_sell / remaining if remaining > 0 else 0.0
                 remaining -= 1
                 try:
                     yes_levels, no_levels = mm.orderbook_levels(
@@ -1220,6 +1300,10 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
                 if fair < ask_floor:
                     room_sell = 0.0
                     notes.append(f"ask floor (fair<{ask_floor}c)")
+                # The fleet-wide risk gate: never past the fleet's loss limits.
+                room_buy, room_sell = self.risk_apply(
+                    gate, risk_fn(ticker) if gate is not None else None, spot, pos,
+                    room_buy, room_sell, ticker, notes)
                 # Inventory skew moves only the QUOTING fair — band selection
                 # and the divergence guard above judged the model fair. On the
                 # back-off cadences the discouraged side uses the full skew.
@@ -1247,8 +1331,18 @@ class UpDownMarketMaker(mm.TouchMarketMaker):
                 sold = sum(q.count for q in quotes if q.book_side == "ask")
                 event_room_buy -= bought
                 event_room_sell -= sold
-                asset_room_buy -= bought
-                asset_room_sell -= sold
+                if mdir > 0:
+                    ev_long -= bought
+                    ev_short -= sold
+                    asset_room_buy -= bought
+                    asset_room_sell -= sold
+                else:
+                    ev_short -= bought
+                    ev_long -= sold
+                    asset_room_sell -= bought
+                    asset_room_buy -= sold
+                self.risk_commit(gate, risk_fn(ticker) if gate is not None else None, spot,
+                                 bought, sold)
                 risk_long += bought * long_unit
                 risk_short += sold * short_unit
 

@@ -78,6 +78,7 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 
 from KalshiClientsBaseV2ApiKey_FIXED import ExchangeClient, HttpError
+import crypto_risk  # the fleet-wide risk gate (Jack 2026-11-30)
 
 MODEL_VERSION = "crypto_touch_mm_v2.6"
 RUN_ID = uuid.uuid4().hex[:8]
@@ -1072,6 +1073,7 @@ class BotState:
     sigma_median: Optional[float] = None       # v2.6: long-run median it shrinks toward
     risk_short: float = 0.0                    # v2.6: $ lost if every short strike touches
     risk_long: float = 0.0                     # v2.6: $ lost if no long strike touches
+    risk_block: Optional[dict] = None          # crypto_risk: this cycle's published exposure
     vol_fetched_at: float = 0.0
     daily_candles: List[Tuple[int, float, float, float]] = field(default_factory=list)
     session_extreme: Optional[float] = None    # session high (max) / low (min)
@@ -1146,6 +1148,12 @@ class TouchMarketMaker:
     # Shard-cash guard: ON for every fleet (the updown and annual bots place
     # through this class's place_with_side_cap); CMM_CASH_GUARD=0 disables.
     cash_guard_enabled = CASH_GUARD_ENABLED
+    # The fleet-wide risk gate (crypto_risk, Jack 2026-11-30): the fleet this
+    # bot publishes its exposure as (None = no publish and no gate: the weekly
+    # touch variant and a bare TouchMarketMaker), and the status directories
+    # the gate reads (None = the three live crypto fleets).
+    risk_fleet: Optional[str] = None
+    risk_status_dirs: Optional[List[str]] = None
 
     def status_extra(self) -> Dict[str, object]:
         """Extra fields merged into the heartbeat by variants."""
@@ -1472,6 +1480,112 @@ class TouchMarketMaker:
         markets = event.get("markets") or resp.get("markets") or []
         return [m for m in markets if m.get("status") in ("active", "open")]
 
+    # ---- the fleet-wide risk gate (crypto_risk, Jack 2026-11-30) -------------
+
+    def status_path(self) -> str:
+        return os.path.join(self.status_dir, f"status_{self.cfg.key}.json")
+
+    def _risk_fail(self, where: str, e: Exception) -> None:
+        """A gate or publish bug never stops quoting: log it (ASCII), alert
+        quietly, and quote this cycle as if the gate were off."""
+        msg = f"{type(e).__name__}: {e}".encode("ascii", "replace").decode("ascii")
+        log(f"{self.tag} ! risk gate {where} failed ({msg}); quoting as if the gate were off")
+        try:
+            self.alerter.alert("risk_gate", f"risk gate {where} failed: {msg}", key=where,
+                               urgent=False)
+        except Exception:
+            pass
+
+    def risk_prepare(self, legs, unpriced: List[str], spot: float, now_utc: datetime):
+        """Publish this cycle's exposure (state.risk_block, written into the
+        status file) and build the gate from every crypto bot's published
+        numbers, this bot's own replaced by this cycle's. None when the gate
+        is off, or on any failure (logged; quoting goes on as if off)."""
+        if not self.risk_fleet:
+            return None
+        try:
+            beta = crypto_risk.coin_beta(self.cfg.asset)
+            expo = crypto_risk.exposure(legs, spot, beta)
+            block = crypto_risk.publish_block(self.cfg.asset, self.risk_fleet, spot, beta, expo,
+                                              len(legs), unpriced, now_utc)
+            self.state.risk_block = block
+        except Exception as e:
+            self._risk_fail("publish", e)
+            return None
+        if crypto_risk.mode() == "off":
+            return None
+        try:
+            view = crypto_risk.fleet_view(self.risk_status_dirs, now_utc,
+                                          replace=(self.status_path(), block))
+            gate = crypto_risk.Gate(self.cfg.asset, view, beta)
+            line = gate.summary(view)
+            if line:
+                log(f"{self.tag} {line}")
+            if view["stale"]:
+                self.alerter.alert(
+                    "risk_stale", "risk gate: stale crypto bot status "
+                    + ", ".join(f"{n} {a / 60:.0f} min" for n, a in view["stale"][:5]),
+                    key="stale", urgent=False)
+            return gate
+        except Exception as e:
+            self._risk_fail("view", e)
+            return None
+
+    def risk_apply(self, gate, fn, spot: float, pos: float, room_buy: float, room_sell: float,
+                   ticker: str, notes: List[str]) -> Tuple[float, float]:
+        """One market's buy / sell room after the gate (unchanged with no
+        gate, an unpriceable market, or in dry mode, where notes say what on
+        would have cut)."""
+        if gate is None or fn is None:
+            return room_buy, room_sell
+        try:
+            rb, rs, more = gate.apply(fn, spot, pos, room_buy, room_sell, ticker)
+            notes.extend(more)
+            return rb, rs
+        except Exception as e:
+            self._risk_fail("apply", e)
+            return room_buy, room_sell
+
+    def risk_commit(self, gate, fn, spot: float, bought: float, sold: float) -> None:
+        """Spend the gate's room on what this market quoted (every mode), so
+        later markets see less."""
+        if gate is None or fn is None:
+            return
+        try:
+            gate.commit(fn, spot, "buy", bought)
+            gate.commit(fn, spot, "sell", sold)
+        except Exception as e:
+            self._risk_fail("commit", e)
+
+    def monthly_risk(self, markets: List[dict], positions: Dict[str, float], spot: float,
+                     sigma: float, extreme: Optional[float], now_utc: datetime):
+        """(ticker -> price fn, gate) for the one-touch event: every listed
+        market priced with this bot's model and its month-to-date extreme,
+        the held ones published as this bot's exposure. ({}, None) for a bot
+        with no risk_fleet (the weekly touch variant)."""
+        if not self.risk_fleet:
+            return {}, None
+        kind = "touch_max" if self.cfg.direction == "max" else "touch_min"
+        fns: Dict[str, object] = {}
+        legs, unpriced = [], []
+        try:
+            for m in markets:
+                t = m.get("ticker")
+                if not t:
+                    continue
+                fn, why = crypto_risk.leg_fn(m, kind, spot, sigma, now_utc, extreme)
+                fns[t] = fn
+                pos = positions.get(t, 0.0)
+                if abs(pos) >= 0.01:
+                    if fn is not None:
+                        legs.append((fn, pos))
+                    elif why not in ("settled", "touched", "expired"):
+                        unpriced.append(f"{t} ({why})")
+        except Exception as e:
+            self._risk_fail("pricing", e)
+            return {}, None
+        return fns, self.risk_prepare(legs, unpriced, spot, now_utc)
+
     # ---- one polling cycle --------------------------------------------------
 
     def run_cycle(self) -> None:
@@ -1559,6 +1673,9 @@ class TouchMarketMaker:
                 continue
             priced.append((abs(fair - 50), ticker, strike, fair))
 
+        # The fleet-wide risk gate (crypto_risk): this bot's exposure
+        # published, and this cycle's room under the fleet's loss limits.
+        risk_fns, gate = self.monthly_risk(markets, positions, price, sigma, mtd, now_utc)
         desired: List[Quote] = []
         blind: Set[str] = set()
         remaining_markets = len(priced)
@@ -1645,6 +1762,9 @@ class TouchMarketMaker:
             if fair < self.ask_min_fair_cents:
                 room_sell = 0.0
                 notes.append(f"ask floor (fair<{self.ask_min_fair_cents}c)")
+            # The fleet-wide risk gate: never past the fleet's loss limits.
+            room_buy, room_sell = self.risk_apply(gate, risk_fns.get(ticker), price, pos,
+                                                  room_buy, room_sell, ticker, notes)
             quotes = ([q for q in build_quotes(ticker, fair_bid, best_bid, best_ask, room_buy, 0.0,
                                                self.num_levels, self.contracts_per_level,
                                                self.quote_offset_cents, self.level_spacing_cents)
@@ -1656,6 +1776,7 @@ class TouchMarketMaker:
             desired.extend(quotes)
             n_bid = sum(q.count for q in quotes if q.book_side == "bid")
             n_ask = sum(q.count for q in quotes if q.book_side == "ask")
+            self.risk_commit(gate, risk_fns.get(ticker), price, n_bid, n_ask)
             event_room_buy -= n_bid
             event_room_sell -= n_ask
             risk_long += n_bid * long_unit      # later strikes see this ladder's risk
@@ -1732,6 +1853,8 @@ class TouchMarketMaker:
             "summary_body": self.alerter.last_summary_body or "",
         }
         status.update(self.status_extra())
+        if s.risk_block is not None:
+            status["risk"] = s.risk_block
         try:
             path = os.path.join(self.status_dir, f"status_{self.cfg.key}.json")
             tmp = path + ".tmp"
@@ -2127,6 +2250,7 @@ class MonthlyTouchMarketMaker(TouchMarketMaker):
     skew_full_at = SKEW_FULL_AT_CONTRACTS
     skew_edge_floor_cents = SKEW_EDGE_FLOOR_CENTS
     reduce_only_at = REDUCE_ONLY_AT_CONTRACTS
+    risk_fleet = "monthly"                    # publishes exposure + runs the risk gate
 
 
 def acquire_singleton(market_key: str, status_dir: Optional[str] = None,
