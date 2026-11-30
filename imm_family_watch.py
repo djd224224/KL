@@ -779,6 +779,11 @@ def owner_of(series: str) -> Tuple[str, bool]:
     if getattr(imm, "politics_news_out", None):
         imm.load_politics_news_out()
         ev = imm.politics_news_out(s)
+        if ev and ev.get("until"):
+            # an election headcount vote PAUSED on a news move (2026-11-30,
+            # Jack: "build 3 hour pause"): back on its own at "until"
+            return (f"paused as news-driven until {ev['until']} "
+                    f"({ev.get('why') or ev.get('source')})", False)
         if ev:
             return (f"out of the Politics family as news-driven "
                     f"({ev.get('why') or ev.get('source')})", False)

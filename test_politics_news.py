@@ -56,6 +56,19 @@ class TestNewsMove(unittest.TestCase):
                 (at(11, 30), 36.0, 20, "no")]
         self.assertEqual(pn.news_move(held, NOW)["move_c"], 10.0)   # kept 6 of the 10c
 
+    def test_the_latest_news_move(self):
+        # the election headcount pause (2026-11-30) reads the move that qualified
+        # LAST: on the Medicare tape the window from the 15c trade completes at
+        # 14:00:07 (to 7c), after the 13:43:48 and 13:46:22 ones
+        mv = pn.latest_news_move(MEDICARE, NOW)
+        self.assertEqual(mv["qualify_ts"], pn._ts(at(14, 0, 7)))
+        self.assertEqual((mv["from_c"], mv["to_c"], mv["takers"]), (15.0, 7.0, "no"))
+        later = pn.latest_news_move(MEDICARE, NOW, since_ts=pn._ts(at(13, 44)))
+        self.assertEqual(later["qualify_ts"], pn._ts(at(13, 46, 22)))
+        self.assertIsNone(pn.latest_news_move(MEDICARE, NOW, since_ts=pn._ts(at(13, 47))))
+        self.assertIsNone(pn.latest_news_move([(at(9, 0), 30.0, 10, "yes"),
+                                               (at(10, 0), 34.0, 900, "yes")], NOW))
+
     def test_an_adding_fill_out_row(self):
         row = {"count": 200.0, "our_left_before": 200.0, "our_remaining_before": 200.0,
                "pos_before": 94.0, "pos_after": -106.0, "is_taker": False}
@@ -96,12 +109,18 @@ class TestReview(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+        saved_extra = set(imm.ELECTION_EXTRA_SERIES)
+
         def reset():
             imm.POLITICS_AUTO_SERIES.clear()
             imm._politics_auto_state["mtime"] = 0.0
             imm.POLITICS_NEWS_OUT.clear()
             imm._politics_news_state["mtimes"] = (None, None)
+            # no election headcount vote unless a test enrolls one (2026-11-30)
+            imm.ELECTION_EXTRA_SERIES.clear()
+            imm._election_extra_state["mtime"] = 0.0
         reset()
+        self.addCleanup(lambda: imm.ELECTION_EXTRA_SERIES.update(saved_extra))
         self.addCleanup(reset)
         with open(imm.politics_auto_path(), "w", encoding="utf-8") as f:
             json.dump({"series": ["KXA", "KXB", "KXC", "KXD"]}, f)
@@ -153,6 +172,50 @@ class TestReview(unittest.TestCase):
         with mock.patch.object(imm, "POLITICS_NEWS_GUARD", False):
             self.assertEqual(pn.review(self.client, NOW), {})
         self.assertEqual(self.sent, [])
+
+    def test_election_headcount_votes_pause(self):
+        # Jack 2026-11-30 ("build 3 hour pause"): a Speaker-vote ladder with the
+        # Medicare tape pauses 3h from this run; the same move never pauses it
+        # again; the pause leaves the file once run out; a popular-vote series
+        # with the same tape is never read; a pause sends no email
+        with open(imm.election_extra_path(), "w", encoding="utf-8") as f:
+            json.dump({"series": ["KXJEFFRIESVOTES", "KXGOVOHTEST"]}, f)
+        self.client.markets.update({"KXJEFFRIESVOTES": ["KXJEFFRIESVOTES-27FEB01-AL200"],
+                                    "KXGOVOHTEST": ["KXGOVOHTEST-26NOV03-X"]})
+        self.client.tapes.update({"KXJEFFRIESVOTES-27FEB01-AL200": MEDICARE,
+                                  "KXGOVOHTEST-26NOV03-X": MEDICARE})
+        hc = "KXJEFFRIESVOTES"
+        with mock.patch.object(imm, "ELECTION_ALLOW", True):
+            with mock.patch.object(imm, "ELECTION_HEADCOUNT_NEWS", False):
+                self.assertNotIn(hc, pn.review(self.client, NOW, dry=True))
+            with mock.patch.object(imm, "ELECTION_HEADCOUNT_NEWS", True):
+                got = pn.review(self.client, NOW)
+                self.assertEqual(sorted(got), ["KXA", "KXC", "KXD", hc])
+                e = got[hc]
+                self.assertEqual((e["source"], e["until"], e["qualify_ts"]),
+                                 ("tape (pause)", "2026-11-28T17:15:00+00:00",
+                                  pn._ts(at(14, 0, 7))))
+                self.assertIn("15c -> 7c on", e["why"])
+                self.assertIn("paused 3h to 2026-11-28 17:15Z", e["why"])
+                self.assertIsNotNone(imm.election_headcount_out(hc, now_ts=NOW))
+                self.assertIsNone(imm.election_headcount_out(hc, now_ts=NOW + 3 * 3600 + 1))
+                self.assertIsNone(imm.election_headcount_out("KXGOVOHTEST", now_ts=NOW))
+                self.assertEqual(self.sent, [["KXA", "KXC", "KXD"]])
+                # the same move half an hour on: no fresh pause, the entry stays
+                self.assertEqual(pn.review(self.client, NOW + 1800), {})
+                with open(imm.politics_news_paths()[0], encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["series"][hc]["until"],
+                                     "2026-11-28T17:15:00+00:00")
+                # past the pause: nothing new, and the run-out entry leaves the file
+                self.assertEqual(pn.review(self.client, NOW + 4 * 3600), {})
+                with open(imm.politics_news_paths()[0], encoding="utf-8") as f:
+                    left = json.load(f)["series"]
+                self.assertNotIn(hc, left)
+                self.assertEqual(sorted(left), ["KXA", "KXC", "KXD"])
+        read = {c[1].get("series_ticker") or imm.series_of(c[1].get("ticker") or "")
+                for c in self.client.calls}
+        self.assertNotIn("KXGOVOHTEST", read)
+        self.assertIn(hc, read)
 
     def test_an_unread_tape_is_read_again_next_run(self):
         class _Down(_Client):

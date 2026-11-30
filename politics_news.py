@@ -17,10 +17,19 @@ The tape is cached in STATUS_DIR/politics_news_tape.json: each market's
 trades over the lookback, plus where the last read ended, so a run reads
 only the trades since. A series' market list is re-read every 6 hours.
 
+ELECTION HEADCOUNT VOTES PAUSE (2026-11-30; Jack: "build 3 hour pause"): each
+run also reads every election headcount vote's tape
+(incentive_mm.election_headcount_members). A news move that qualified within
+the last ELECTION_HEADCOUNT_PAUSE_H hours, and later than the one the series
+last paused on, pauses the series for ELECTION_HEADCOUNT_PAUSE_H hours from
+this run: an out-list entry with an "until", which the bot honours. There
+is no email for a pause; the log names each one.
+
     python politics_news.py            # one review now (writes, emails)
     python politics_news.py --dry      # what it would take out; writes nothing
 """
 import argparse
+import bisect
 import glob
 import json
 import os
@@ -89,6 +98,54 @@ def news_move(trades, now_ts: Optional[float] = None) -> Optional[dict]:
                         "takers": side, "after_c": round(after, 1),
                         "at": datetime.fromtimestamp(pts[i][0], timezone.utc)
                         .strftime("%Y-%m-%d %H:%MZ")}
+    return best
+
+
+def latest_news_move(trades, now_ts: Optional[float] = None,
+                     since_ts: Optional[float] = None) -> Optional[dict]:
+    """The most recently QUALIFIED news move in one market's tape, or None:
+    news_move's test (keep the two in sync), taken at the trade that
+    completes the move ("qualify_ts"), for windows opening at or after
+    `since_ts` (else the lookback). For a window that has not had its hour
+    yet, the hold reads the last trade, as news_move's does."""
+    now_ts = time.time() if now_ts is None else now_ts
+    since = now_ts - imm.POLITICS_NEWS_LOOKBACK_DAYS * 86400
+    if since_ts is not None:
+        since = max(since, float(since_ts))
+    win = imm.POLITICS_NEWS_WINDOW_MIN * 60
+    pts = sorted((_ts(t), float(p), float(n), str(s or "")) for t, p, n, s, *_ in trades)
+    times = [q[0] for q in pts]
+    best = None
+    for i in range(1, len(pts)):
+        if pts[i][0] < since:
+            continue
+        p0 = pts[i - 1][1]
+        vol = 0.0
+        side_vol = {"yes": 0.0, "no": 0.0}
+        for j in range(i, len(pts)):
+            if pts[j][0] - pts[i][0] > win:
+                break
+            vol += pts[j][2]
+            if pts[j][3] in side_vol:
+                side_vol[pts[j][3]] += pts[j][2]
+            mv = pts[j][1] - p0
+            if abs(mv) + 1e-9 < imm.POLITICS_NEWS_MOVE_C or vol < imm.POLITICS_NEWS_MIN_CT:
+                continue
+            side = "yes" if mv > 0 else "no"
+            if side_vol[side] + 1e-9 < imm.POLITICS_NEWS_TAKER_SHARE * vol:
+                continue
+            k = bisect.bisect_left(times, pts[j][0] + win, lo=j + 1)
+            after = pts[k][1] if k < len(pts) else pts[-1][1]
+            if (after - p0) * (1 if mv > 0 else -1) + 1e-9 < imm.POLITICS_NEWS_HOLD_FRAC * abs(mv):
+                continue
+            if best is None or pts[j][0] > best["qualify_ts"]:
+                best = {"move_c": round(mv, 1), "from_c": round(p0, 1),
+                        "to_c": round(pts[j][1], 1), "contracts": round(vol),
+                        "takers": side, "after_c": round(after, 1),
+                        "qualify_ts": pts[j][0],
+                        "at": datetime.fromtimestamp(pts[i][0], timezone.utc)
+                        .strftime("%Y-%m-%d %H:%MZ")}
+            break                                   # this window's first qualifying trade
     return best
 
 
@@ -258,18 +315,26 @@ def review(client, now_ts: Optional[float] = None, dry: bool = False,
             errors += 1
             log(f"! {s}: tape unread ({type(e).__name__}: {e})"[:300])
     live = set(imm.POLITICS_AUTO_SERIES)
-    still = set(members) - set(new)               # the series reviewed next run
+    # 4. the election headcount votes: a pause on a fresh news move (2026-11-30)
+    paused, hc_errors, hc_members = _headcount_pauses(client, cache, now_ts, have)
+    errors += hc_errors
+    still = (set(members) - set(new)) | set(hc_members)   # the series reviewed next run
     cache["tapes"] = {t: v for t, v in (cache.get("tapes") or {}).items()
                       if imm.series_of(t) in still}
     cache["markets"] = {k: v for k, v in (cache.get("markets") or {}).items() if k in still}
     if dry:
-        return new
+        return dict(new, **paused)
     _write_json(tape_path, cache)
-    if new:
-        merged = dict(have)
+    # a pause that has run out leaves the file (the bot reads it as over already)
+    expired = sorted(s for s, e in have.items()
+                     if (imm.news_entry_until_ts(e) or float("inf")) <= now_ts)
+    if new or paused or expired:
+        merged = {s: e for s, e in have.items() if s not in expired}
         merged.update(new)
+        merged.update(paused)
         _write_json(out_path, {"series": merged})
         imm.load_politics_news_out()
+    if new:
         log(f"{len(new)} Politics series out, news-driven: "
             + "; ".join(f"{s} ({e['why']})" for s, e in sorted(new.items())))
         if notify:
@@ -277,9 +342,61 @@ def review(client, now_ts: Optional[float] = None, dry: bool = False,
                 _notify(new, len(live))
             except Exception as e:                   # noqa: BLE001
                 log(f"! the out email failed: {e!r}")
+    if paused:
+        log(f"{len(paused)} election headcount series paused, news-driven: "
+            + "; ".join(f"{s} ({e['why']})" for s, e in sorted(paused.items())))
     if errors:
         log(f"! {errors} series' tapes unread this run (read again next run)")
-    return new
+    return dict(new, **paused)
+
+
+def _pause_entry(ticker: str, mv: dict, now_ts: float, until_ts: float) -> dict:
+    until = datetime.fromtimestamp(until_ts, timezone.utc)
+    q = datetime.fromtimestamp(mv["qualify_ts"], timezone.utc)
+    return {"at": datetime.fromtimestamp(now_ts, timezone.utc).isoformat(timespec="seconds"),
+            "source": "tape (pause)", "ticker": ticker, "move": mv,
+            "qualify_ts": mv["qualify_ts"], "until": until.isoformat(timespec="seconds"),
+            "why": (f"{ticker}: {mv['from_c']:g}c -> {mv['to_c']:g}c on "
+                    f"{mv['contracts']:,} contracts within the hour from {mv['at']} "
+                    f"({mv['takers'].upper()} takers, there by {q:%H:%M}Z); paused "
+                    f"{imm.ELECTION_HEADCOUNT_PAUSE_H:g}h to {until:%Y-%m-%d %H:%M}Z")}
+
+
+def _headcount_pauses(client, cache: dict, now_ts: float, have: Dict[str, dict]):
+    """ELECTION HEADCOUNT VOTES PAUSE (module docstring): ({series: pause
+    entry} for each series whose latest news move qualified within the last
+    ELECTION_HEADCOUNT_PAUSE_H hours and after the one it last paused on,
+    the number of series whose tape went unread, the series read)."""
+    if not imm.ELECTION_HEADCOUNT_NEWS:
+        return {}, 0, []
+    imm.load_election_extra_series()
+    hold = imm.ELECTION_HEADCOUNT_PAUSE_H * 3600
+    win = imm.POLITICS_NEWS_WINDOW_MIN * 60
+    members = sorted(s for s in imm.election_headcount_members()
+                     if s not in imm.POLITICS_NEWS_KEEP)
+    out: Dict[str, dict] = {}
+    errors = 0
+    for s in members:
+        prev = have.get(s)
+        if prev is not None and imm.news_entry_until_ts(prev) is None:
+            continue                       # out for good by hand: leave it
+        last = float((prev or {}).get("qualify_ts") or 0)
+        best = None
+        try:
+            for t in _member_markets(client, s, cache, now_ts):
+                mv = latest_news_move(_market_tape(client, t, cache, now_ts), now_ts,
+                                      since_ts=now_ts - hold - win)
+                if mv and mv["qualify_ts"] >= now_ts - hold \
+                        and mv["qualify_ts"] > last + 1e-6 \
+                        and (best is None or mv["qualify_ts"] > best[1]["qualify_ts"]):
+                    best = (t, mv)
+        except Exception as e:                       # noqa: BLE001
+            errors += 1
+            log(f"! {s}: tape unread ({type(e).__name__}: {e})"[:300])
+            continue
+        if best:
+            out[s] = _pause_entry(best[0], best[1], now_ts, now_ts + hold)
+    return out, errors, members
 
 
 def _notify(new: Dict[str, dict], n_members: int) -> None:
@@ -310,7 +427,7 @@ def main(argv=None) -> int:
     new = review(client, dry=args.dry)
     for s, e in sorted(new.items()):
         print(f"{s}: {e['why']}")
-    print(f"{len(new)} series {'would go' if args.dry else 'out'}")
+    print(f"{len(new)} series {'would go out or pause' if args.dry else 'out or paused'}")
     return 0
 
 

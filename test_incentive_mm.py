@@ -36096,6 +36096,116 @@ class TestPoliticsNewsOut(unittest.TestCase):
         self.assertEqual(word, "")
 
 
+class TestElectionHeadcountPause(unittest.TestCase):
+    """ELECTION HEADCOUNT VOTES: A 3-HOUR PAUSE AFTER A NEWS MOVE (Jack
+    2026-11-30: "Yes, extend it", then "build 3 hour pause"): an election
+    series a caucus, Speaker, whip or chamber vote decides quotes nothing
+    while its pause entry's "until" runs, then comes back by itself; a popular
+    vote never reads the list. Fixture: the Jan 3 Speaker vote's
+    KXJEFFRIESVOTES, a popular-vote series, a "will X run" series and two the
+    patterns judge."""
+
+    HC, POP = "KXJEFFRIESVOTES", "KXGOVOHTEST"
+    T, P = "KXJEFFRIESVOTES-27FEB01-AL200", "KXGOVOHTEST-26NOV03-X"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="imm_hcpause_")
+        for p in (mock.patch.object(imm, "STATUS_DIR", self.tmp),
+                  mock.patch.object(imm, "ELECTION_ALLOW", True),
+                  mock.patch.object(imm, "ELECTION_HEADCOUNT_NEWS", True),
+                  mock.patch.object(imm, "POLITICS_NEWS_GUARD", True),
+                  mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset())):
+            p.start()
+            self.addCleanup(p.stop)
+        saved = set(imm.ELECTION_EXTRA_SERIES)
+
+        def reset():
+            imm.ELECTION_EXTRA_SERIES.clear()
+            imm.ELECTION_EXTRA_SERIES.update(saved)
+            imm.POLITICS_NEWS_OUT.clear()
+            imm._politics_news_state["mtimes"] = (None, None)
+        self.addCleanup(reset)
+        imm.ELECTION_EXTRA_SERIES.clear()
+        imm.ELECTION_EXTRA_SERIES.update({self.HC, self.POP, "KXHOUSEDEMLEADRUN",
+                                          "KXNEWSPEAKER44", "KXTRUMPPOPVOTES"})
+        imm.POLITICS_NEWS_OUT.clear()
+        imm._politics_news_state["mtimes"] = (None, None)
+
+    def _write(self, entries):
+        with open(imm.politics_news_paths()[0], "w", encoding="utf-8") as f:
+            json.dump({"series": entries}, f)
+        imm._politics_news_state["mtimes"] = (None, None)
+        return imm.load_politics_news_out()
+
+    @staticmethod
+    def _pause(until):
+        return {"at": "2026-11-30T14:00:00+00:00", "source": "tape (pause)",
+                "qualify_ts": 1.0, "until": until, "why": "a news move"}
+
+    def test_the_class(self):
+        hc = imm.election_headcount_series
+        self.assertTrue(hc(self.HC))                    # named
+        self.assertTrue(hc("KXNEWSPEAKER44"))           # a name the patterns take
+        for s in (self.POP, "KXHOUSEDEMLEADRUN", "KXTRUMPPOPVOTES"):
+            self.assertFalse(hc(s), s)                  # a popular vote, a will-X-run
+        self.assertFalse(hc("KXSPEAKER120"))            # named, but not in the election family here
+        self.assertEqual(imm.election_headcount_members(), {self.HC, "KXNEWSPEAKER44"})
+        with mock.patch.object(imm, "ELECTION_HEADCOUNT_NEWS", False):
+            self.assertFalse(hc(self.HC))
+            self.assertEqual(imm.election_headcount_members(), set())
+        with mock.patch.object(imm, "ELECTION_ALLOW", False):
+            self.assertFalse(hc(self.HC))
+
+    def test_a_paused_vote_quotes_nothing_until_its_pause_ends(self):
+        a = IncentiveMarketMaker._allowed
+        far, past = "2099-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00"
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertTrue(a(self.T))
+            self.assertTrue(a(self.P))
+            self.assertEqual(self._write({self.HC: self._pause(far), self.POP: self._pause(far)}), 2)
+            self.assertFalse(a(self.T))                 # paused
+            self.assertTrue(a(self.P))                  # a popular vote never reads the list
+            self.assertIsNone(imm.election_headcount_out(self.POP))
+            # the pause runs out by itself
+            self._write({self.HC: self._pause(past)})
+            self.assertTrue(a(self.T))
+            self.assertIsNone(imm.politics_news_out(self.HC))
+            # "until" is read against the clock given
+            self._write({self.HC: self._pause("2026-11-30T17:00:00+00:00")})
+            t = datetime(2026, 11, 30, 16, 59, tzinfo=timezone.utc).timestamp()
+            self.assertIsNotNone(imm.election_headcount_out(self.HC, now_ts=t))
+            self.assertIsNone(imm.election_headcount_out(self.HC, now_ts=t + 120))
+            # Jack's keep list and both switches lift a live pause
+            self._write({self.HC: self._pause(far)})
+            for p in (mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset({self.HC})),
+                      mock.patch.object(imm, "ELECTION_HEADCOUNT_NEWS", False),
+                      mock.patch.object(imm, "POLITICS_NEWS_GUARD", False)):
+                with p:
+                    self.assertTrue(a(self.T))
+            self.assertFalse(a(self.T))
+
+    def test_an_entry_without_a_good_until_is_out_for_good(self):
+        # the Politics family's entries carry no "until"; a broken one fails closed
+        self._write({self.HC: {"source": "tape", "why": "out"},
+                     "KXNEWSPEAKER44": self._pause("not a time")})
+        self.assertIsNotNone(imm.politics_news_out(self.HC))
+        self.assertIsNotNone(imm.politics_news_out("KXNEWSPEAKER44"))
+        self.assertIsNone(imm.news_entry_until_ts({"until": "not a time"}))
+        self.assertIsNone(imm.news_entry_until_ts({"source": "tape"}))
+
+    def test_the_knobs(self):
+        self.assertTrue(imm.ELECTION_HEADCOUNT_NEWS)
+        self.assertEqual(imm.ELECTION_HEADCOUNT_PAUSE_H, 3.0)
+        self.assertEqual(len(imm.ELECTION_HEADCOUNT_SERIES), 24)
+        for s in ("KXSCHUMERVOTES", "KXVANHOLLENVOTES", "KXSPEAKER120", "KXGOPWHIP120",
+                  "KXTXSPEAKER90", "KXBRCHAMBERPRES", "KXINDONESIAVP"):
+            self.assertIn(s, imm.ELECTION_HEADCOUNT_SERIES)
+        self.assertEqual(len(imm.ELECTION_HEADCOUNT_PATTERNS), 3)
+        for k in ("ELECTION_HEADCOUNT_NEWS", "ELECTION_HEADCOUNT_PAUSE_H",
+                  "ELECTION_HEADCOUNT_SERIES", "ELECTION_HEADCOUNT_PATTERNS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
+
 class TestPoliticsNewsOffWaves(unittest.TestCase):
     """Jack 2026-11-28: "Waves should also not include these" -- the Politics
     family's news-driven out series quote nothing on a wave either. After the

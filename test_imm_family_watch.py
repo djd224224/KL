@@ -148,6 +148,28 @@ class TestPoliticsNewsOutIsOnPurpose(unittest.TestCase):
         self.assertEqual(call, "DON'T QUOTE")
         self.assertEqual(fw.owner_of("KXFBUSTER"), ("", False))
 
+    def test_a_paused_headcount_vote_reads_as_paused(self):
+        # an election headcount vote paused on a news move (2026-11-30, Jack:
+        # "build 3 hour pause") says until when; a run-out pause says nothing
+        path = imm.politics_news_paths()[0]
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        self.addCleanup(imm.POLITICS_NEWS_OUT.clear)
+        for until, paused in (("2099-01-01T00:00:00+00:00", True),
+                              ("2000-01-01T00:00:00+00:00", False)):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"series": {"KXJEFFRIESVOTES": {
+                    "at": "2026-11-30T14:00:00+00:00", "source": "tape (pause)",
+                    "until": until, "qualify_ts": 1.0,
+                    "why": "KXJEFFRIESVOTES-27FEB01-AL240: 89c -> 96c"}}}, f)
+            imm._politics_news_state["mtimes"] = (None, None)
+            why, other = fw.owner_of("KXJEFFRIESVOTES")
+            if paused:
+                self.assertIn(f"paused as news-driven until {until} "
+                              "(KXJEFFRIESVOTES-27FEB01-AL240: 89c -> 96c)", why)
+                self.assertFalse(other)
+            else:
+                self.assertNotIn("news-driven", why)
+
 
 class TestNoLiveStateUnderTest(unittest.TestCase):
     """The sandbox above: nothing the watch reads comes from the box's run-logs."""

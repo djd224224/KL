@@ -13557,13 +13557,38 @@ def load_politics_news_out() -> int:
     return changed
 
 
-def politics_news_out(series: str) -> Optional[dict]:
+_NEWS_UNTIL_TS: Dict[str, Optional[float]] = {}
+
+
+def news_entry_until_ts(entry: dict) -> Optional[float]:
+    """An out-list entry's "until" as a timestamp -- a PAUSE (the election
+    headcount votes, 2026-11-30) -- else None: out for good. An "until" that
+    does not parse reads as out for good (fail closed)."""
+    u = entry.get("until") if isinstance(entry, dict) else None
+    if not u:
+        return None
+    if u not in _NEWS_UNTIL_TS:
+        try:
+            _NEWS_UNTIL_TS[u] = datetime.fromisoformat(
+                str(u).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            _NEWS_UNTIL_TS[u] = None
+    return _NEWS_UNTIL_TS[u]
+
+
+def politics_news_out(series: str, now_ts: Optional[float] = None) -> Optional[dict]:
     """The evidence a politics series is out of the family for (news-driven or
     easily adversely selected), or None: not listed, kept by
-    IMM_POLITICS_NEWS_KEEP, or the rule is off."""
+    IMM_POLITICS_NEWS_KEEP, the rule is off, or the entry is a PAUSE whose
+    "until" has passed (an election headcount vote, 2026-11-30)."""
     if not POLITICS_NEWS_GUARD or series in POLITICS_NEWS_KEEP:
         return None
-    return POLITICS_NEWS_OUT.get(series)
+    e = POLITICS_NEWS_OUT.get(series)
+    if e is not None:
+        u = news_entry_until_ts(e)
+        if u is not None and u <= (time.time() if now_ts is None else now_ts):
+            return None
+    return e
 
 
 def politics_news_wave_markets(now_utc: Optional[datetime] = None) -> List[str]:
@@ -13651,6 +13676,91 @@ def record_politics_news_out(path: str, series: str, entry: dict) -> bool:
     os.replace(tmp, path)
     POLITICS_NEWS_OUT[series] = entry
     return True
+
+
+# ELECTION HEADCOUNT VOTES: A 3-HOUR PAUSE AFTER A NEWS MOVE (Jack 2026-11-30:
+# "Yes, extend it", then "build 3 hour pause"). A HEADCOUNT VOTE is decided by
+# a vote of a legislature, caucus or party conference -- a caucus leader, a
+# Speaker, a whip, a chamber president, a VP the parliament elects -- not by
+# a popular vote. Whip counts and declarations leak before the ballot, and
+# the election cutoff (00:00 ET on the vote day) guards only the result: the
+# Senate Democrats' Dec 1 leader ladders moved 20-40c in the day to 13:00Z
+# 11/30 and our 25 fills since 11/28 were -$257 at the 11/30 mids (blocked
+# since cfd2d2a). Across every archived vote the bot quoted (9/09-11/29,
+# 1,153 events) the last days before a vote are NOT reliably worse, so the
+# general cutoff stays; this class alone pauses on its own tape.
+#   THE RULE: a NEWS MOVE in any market of the series (politics_news's tape
+#   test, the Politics family's thresholds: POLITICS_NEWS_MOVE_C in
+#   POLITICS_NEWS_WINDOW_MIN on POLITICS_NEWS_MIN_CT, mostly one-sided, held)
+#   pauses the whole series for ELECTION_HEADCOUNT_PAUSE_H hours from when
+#   the review (each family-watch run, every 30 min) sees it; a later move
+#   starts a fresh pause. The pause is an out-list entry with an "until"
+#   (politics_news_out honours it everywhere it is read: _allowed, the wave
+#   entries, the family watch). It quotes nothing meanwhile; its positions
+#   ride. A rung of ours taken whole is NOT evidence here: since 10/25 the
+#   class's adding fill-outs were -2.3c a contract marked to 11/30 (257
+#   fills) against -1.9c for its other maker fills (242).
+#   WHY A PAUSE: replayed on Oct-Nov (166 markets, 94,798 trades; rewards
+#   modelled, fills marked to the 11/30 mid or result), out for good gave up
+#   88% of the class's rewards for -$209 against doing nothing [95%: -705,
+#   +250]; a 3h pause gave up 11% for +$139 [-104, +464]; 6-24h pauses beat
+#   out for good by +$259 to +$371, paired by series; a 1h pause was worse
+#   than nothing (-$121 [-224, -38]). Jack chose 3h.
+# The class: ELECTION_HEADCOUNT_SERIES by name (the 24 enrolled on 11/30),
+# plus any election-family series whose name fits ELECTION_HEADCOUNT_PATTERNS
+# (a *VOTES count, never *POPVOTE*; a Speaker, a whip, a chamber's majority or
+# minority leader; a chamber president; never a "will X run" *RUN series).
+# IMM_POLITICS_NEWS_KEEP=S exempts one series (Jack's word);
+# IMM_ELECTION_HEADCOUNT_NEWS=0 turns the pauses off; IMM_POLITICS_NEWS_GUARD=0
+# turns the whole rule off; IMM_ELECTION_HEADCOUNT_PAUSE_H sets the length.
+ELECTION_HEADCOUNT_NEWS = os.environ.get("IMM_ELECTION_HEADCOUNT_NEWS", "1") != "0"
+ELECTION_HEADCOUNT_PAUSE_H = _env_float("IMM_ELECTION_HEADCOUNT_PAUSE_H", 3.0)
+ELECTION_HEADCOUNT_SERIES = frozenset(
+    s.strip() for s in os.environ.get(
+        "IMM_ELECTION_HEADCOUNT_SERIES",
+        # the Senate Democrats' Dec 1 caucus vote
+        "KXSCHUMERVOTES,KXVANHOLLENVOTES,KXSCHUMERVOICE,KXSENATEDEMLEAD,"
+        "KXSENDEMLEADVOTE,KXSENDEMNEITHER,KXSENDEMNO3,KXSENDEMWHIP,KXSENMAJ,"
+        "KXLEADERSALL,"
+        # the House: the Democrats' caucus vote and the Jan 3 Speaker floor vote
+        "KXJEFFRIESCAUCUSVOTES,KXJEFFRIESCAUCUSAGAINST,KXJEFFRIESDEFECT,"
+        "KXJEFFRIESFIRST,KXJEFFRIESVOTES,KXVOTEJEFFRIES,KXNEXTSPEAKER,KXSPEAKER120,"
+        # the House GOP conference, Texas's Speaker, Brazil's chambers, and
+        # Indonesia's VP (the MPR elects Gibran's replacement)
+        "KXGOPWHIP120,KXMINLEAD120,KXTXSPEAKER90,KXBRCHAMBERPRES,KXBRSENATEPRES,"
+        "KXINDONESIAVP").split(",") if s.strip())
+ELECTION_HEADCOUNT_PATTERNS = tuple(
+    re.compile(p.strip()) for p in os.environ.get(
+        "IMM_ELECTION_HEADCOUNT_PATTERNS",
+        r"(?!.*POPVOTE)(?!.*RUN$)KX[A-Z0-9]*VOTES,"
+        r"(?!.*RUN$)KX[A-Z0-9]*(SPEAKER|WHIP|MAJLEAD|MINLEAD)[0-9]*,"
+        r"KX[A-Z]*(CHAMBERPRES|SENATEPRES)").split(",") if p.strip())
+
+
+def election_headcount_series(series: str) -> bool:
+    """An election-family series decided by a headcount vote of a legislature,
+    caucus or party conference (ELECTION_HEADCOUNT_SERIES by name, or
+    ELECTION_HEADCOUNT_PATTERNS); nothing while IMM_ELECTION_HEADCOUNT_NEWS=0."""
+    return (ELECTION_HEADCOUNT_NEWS and election_series(series)
+            and (series in ELECTION_HEADCOUNT_SERIES
+                 or any(p.fullmatch(series) for p in ELECTION_HEADCOUNT_PATTERNS)))
+
+
+def election_headcount_members() -> Set[str]:
+    """The headcount series the tape review reads: the named ones and every
+    enrolled election series (ELECTION_SERIES, ELECTION_EXTRA_SERIES) that
+    election_headcount_series takes, less the Politics family's own members."""
+    return {s for s in set(ELECTION_HEADCOUNT_SERIES) | set(ELECTION_SERIES)
+            | set(ELECTION_EXTRA_SERIES)
+            if election_headcount_series(s) and s not in POLITICS_AUTO_SERIES}
+
+
+def election_headcount_out(series: str, now_ts: Optional[float] = None) -> Optional[dict]:
+    """The news move an election headcount series is paused on while its
+    pause runs (politics_news_out), else None."""
+    if not election_headcount_series(series):
+        return None
+    return politics_news_out(series, now_ts)
 
 
 def politics_window_start(event_ticker: str, td: datetime,
@@ -16347,6 +16457,9 @@ _CONFIG_CODE_KNOBS = (
     "POLITICS_NEWS_GUARD", "POLITICS_NEWS_KEEP", "POLITICS_NEWS_MOVE_C",
     "POLITICS_NEWS_MIN_CT", "POLITICS_NEWS_WINDOW_MIN", "POLITICS_NEWS_TAKER_SHARE",
     "POLITICS_NEWS_HOLD_FRAC", "POLITICS_NEWS_LOOKBACK_DAYS", "POLITICS_NEWS_FILL_MIN_CT",
+    # ...and its election headcount votes' pause (2026-11-30)
+    "ELECTION_HEADCOUNT_NEWS", "ELECTION_HEADCOUNT_PAUSE_H",
+    "ELECTION_HEADCOUNT_SERIES", "ELECTION_HEADCOUNT_PATTERNS",
     "SCAN_LIVE_SOURCE_KEYWORDS", "SCAN_LIVE_OVERLAP_MIN", "SCAN_LIVE_TAIL_HOURS",
     "PAD_TOUCH_MIN_CENTS", "PAD_TOUCH_MAX_CENTS",
     "PAD_STICKY", "PAD_STICKY_RELEASE_MULT",   # sticky pads (2026-10-22)
@@ -39386,6 +39499,10 @@ class IncentiveMarketMaker:
         if pvd_entry(ticker) is not None:
             return True
         series = ticker.split("-")[0]
+        if election_headcount_out(series) is not None:
+            # ELECTION HEADCOUNT VOTES (2026-11-30): paused on a news move,
+            # whichever list would admit it; its positions ride
+            return False
         # FINECON_SERIES checked live (not just via the import-time
         # ALLOW_SERIES merge): task-appended Carbon Arc extensions must
         # be allowed the same refresh they join the group.
