@@ -224,27 +224,40 @@ def yes_mark(bid: float, ask: float, last: float):
     return last
 
 
+def event_markets(client, event_ticker: str) -> dict:
+    """ticker -> the market as GET /markets returns it, for one event ({}
+    when the read fails)."""
+    try:
+        resp = client.get_markets(event_ticker=event_ticker, limit=200)
+    except Exception as e:
+        log(f"! quotes for {event_ticker} failed: {e}")
+        return {}
+    return {m["ticker"]: m for m in resp.get("markets") or [] if m.get("ticker")}
+
+
+def mids_of(markets: dict) -> dict:
+    out = {}
+    for t, m in markets.items():
+        mk = yes_mark(_f(m.get("yes_bid_dollars")), _f(m.get("yes_ask_dollars")),
+                      _f(m.get("last_price_dollars")))
+        if mk is not None:
+            out[t] = mk
+    return out
+
+
 def market_mids(client, event_ticker: str) -> dict:
     """ticker -> YES mark in dollars (yes_mark: the bid/ask mid of a
     two-sided book, else the last trade clamped inside a 50c+ book or to
     the live side of a one-sided one)."""
-    mids = {}
-    try:
-        resp = client.get_markets(event_ticker=event_ticker, limit=200)
-        for m in resp.get("markets") or []:
-            mk = yes_mark(_f(m.get("yes_bid_dollars")), _f(m.get("yes_ask_dollars")),
-                          _f(m.get("last_price_dollars")))
-            if mk is not None:
-                mids[m["ticker"]] = mk
-    except Exception as e:
-        log(f"! quotes for {event_ticker} failed: {e}")
-    return mids
+    return mids_of(event_markets(client, event_ticker))
 
 
 def event_pnl(client, event_ticker: str) -> dict:
-    """Realized/unrealized P&L, net position, and $ exposure for one event."""
+    """Realized/unrealized P&L, net position, and $ exposure for one event,
+    and its legs: [(market, position)] for every market held (position > 0
+    YES, < 0 NO), which book_direction reprices."""
     out = {"realized": 0.0, "fees": 0.0, "unrealized": 0.0,
-           "net_pos": 0.0, "exposure": 0.0, "ok": True}
+           "net_pos": 0.0, "exposure": 0.0, "ok": True, "legs": []}
     try:
         resp = client.get_positions(event_ticker=event_ticker, limit=200)
     except Exception as e:
@@ -258,10 +271,12 @@ def event_pnl(client, event_ticker: str) -> dict:
             out["exposure"] = _f(ev.get("event_exposure_dollars"))
     mps = [p for p in (resp.get("market_positions") or []) if abs(_f(p.get("position"))) > 0.01]
     if mps:
-        mids = market_mids(client, event_ticker)
+        markets = event_markets(client, event_ticker)
+        mids = mids_of(markets)
         for p in mps:
             pos = _f(p.get("position"))
             out["net_pos"] += pos
+            out["legs"].append((markets.get(p.get("ticker")) or {"ticker": p.get("ticker")}, pos))
             mid = mids.get(p.get("ticker"))
             if mid is None:
                 continue   # no quote (e.g. settling): leave that leg unmarked
@@ -388,6 +403,9 @@ def fleet_entries(status_dir: str) -> list:
 # Cumulative-by-tenor classification (the bottom table, Jack 2026-08-14)
 # ---------------------------------------------------------------------------
 from crypto_annual_mm import annual_series_for as _annual_series_for  # noqa: E402
+import crypto_annual_mm as _ca  # noqa: E402  (the bots' own pricing, for book_direction)
+import crypto_touch_mm as _mm  # noqa: E402
+import crypto_updown_mm as _ud  # noqa: E402
 
 MONTHLY_SERIES = {cfg.series for cfg in MARKETS.values()}          # KX*MAXMON/MINMON
 UPDOWN_SERIES = {f"KX{cfg.asset}D" for cfg in MARKETS.values()}    # KX*D
@@ -1122,7 +1140,8 @@ def drivers_text(drv: dict, today_ct, spot: dict, pos: dict, settles: dict) -> l
             notes = []
             p = pos.get(k)
             if p:
-                notes.append(f"net {p[0]:+,.0f}, unreal {p[1]:+,.2f}")
+                notes.append((f"{direction_word(p[2])} {p[2]:+,.2f} per 1%, " if len(p) > 2 and p[2] is not None
+                              else "") + f"{p[0]:+,.0f} contracts, unreal {p[1]:+,.2f}")
             s = spot.get(asset)
             if s and s[1] is not None:
                 notes.append(f"{asset} {s[1]:+.1f}% 24h" + (f" / {s[2]:+.1f}% 7d" if s[2] is not None else ""))
@@ -1188,9 +1207,16 @@ def drivers_html(drv: dict, today_ct, spot: dict, pos: dict, settles: dict) -> l
                 sp = (f"{asset} {s[0]:,.{2 if s[0] >= 1 else 4}f}: {s[1]:+.1f}% 24h"
                       + (f", {s[2]:+.1f}% 7d" if s[2] is not None else ""))
             p = pos.get(k)
-            now = (("0" if abs(p[0]) < 0.5 else f"{p[0]:+,.0f}") + " contracts"
-                   + f'<br><span style="{D_SMALL}">unrealized '
-                   f'{p[1]:+,.2f}</span>') if p and (abs(p[0]) > 0.5 or abs(p[1]) > 0.005) else "flat"
+            now = "flat"
+            if p and (abs(p[0]) > 0.5 or abs(p[1]) > 0.005):
+                d1 = p[2] if len(p) > 2 else None
+                word = direction_word(d1) if d1 is not None else ""
+                wc = D_GOOD if word == "LONG" else D_BAD if word == "SHORT" else D_MUTED
+                now = ((f'<b style="color:{wc}">{word}</b> {_money(d1)} per 1%<br>'
+                        if d1 is not None else "")
+                       + f'<span style="{D_SMALL}">'
+                       + ("0" if abs(p[0]) < 0.5 else f"{p[0]:+,.0f}") + " contracts, unrealized "
+                       f'{p[1]:+,.2f}</span>')
             body.append(
                 f'<tr><td style="{D_TD}">{html_escape(cell_label(k))}'
                 + (f'<br><span style="{D_SMALL}">{html_escape(sp)}</span>' if sp else "")
@@ -1220,6 +1246,271 @@ def drivers_html(drv: dict, today_ct, spot: dict, pos: dict, settles: dict) -> l
              f'settle; it moved the row only by the gap from its last mark. Spot: the bots\' Kraken '
              f'hourly closes. A settle aging out of Kalshi\'s API into the archive (floored counts) can '
              f'move a row up to ~$15 that day.</div>')
+    return h
+
+
+# ---- long or short each coin (Jack 2026-11-30) ------------------------------
+# "does the crypto email show which direction e.g. long or short on each coin
+# and in total? not just max/min since that doesnt tell you if im long or
+# short". A NET of -300 on BTC-MIN (short YES on "how low") is LONG BTC; +325
+# on ETH-MAX (long YES on "how high") is long ETH too; and a contract count
+# weighs a 1c long shot like an at-the-money strike. So every held market is
+# repriced with the bots' own models (crypto_touch_mm.touch_prob for the
+# monthly and annual touches, crypto_updown_mm.terminal_prob for KX*D,
+# crypto_annual_mm.terminal_fair_prob for KX*Y) at spot +-1%: the $ the book
+# makes when the coin rises 1% (+ = long), and the $ an instant -5% / +5%
+# move makes or loses (a touch book is not linear: a drop can trip the MIN
+# strikes it is short). A MODEL, labelled as one, not a measurement.
+DELTA_PCT = 0.01
+SHOCK_PCT = 0.05
+FLAT_USD = 0.50           # under $0.50 per 1% either way reads "flat"
+DIR_TENORS = ("monthly", "weekly", "daily", "annual")
+LIVE_STATUSES = ("active", "open", "initialized", "unopened")
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _status_ts(st: dict) -> float:
+    try:
+        return datetime.strptime(st.get("updated_at", ""), "%Y-%m-%dT%H:%M:%SZ") \
+            .replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def asset_inputs() -> dict:
+    """{asset: {"spot", "spot_ts", "sigma": {fleet: daily sigma}, "mtd":
+    {"max": month high, "min": month low}, "session": (hi, lo), "daily":
+    candles}} from the bots' own heartbeats (monthly MAX / MIN, updown,
+    annual) and the fleet's Kraken candle caches: what each bot priced with.
+    Spot is the newest of those reads."""
+    out = {}
+    for cfg in MARKETS.values():
+        a = out.setdefault(cfg.asset, {"spot": None, "spot_ts": 0.0, "sigma": {}, "mtd": {},
+                                       "session": (None, None), "daily": [], "pair": cfg.kraken_pair})
+        st = _read_json(os.path.join(STATUS_DIR, f"status_{cfg.key}.json")) or {}
+        if st.get("sigma_daily"):
+            a["sigma"]["monthly"] = float(st["sigma_daily"])
+        if st.get("mtd_extreme") is not None:
+            a["mtd"][cfg.direction] = float(st["mtd_extreme"])
+        if st.get("price") and _status_ts(st) > a["spot_ts"]:
+            a["spot"], a["spot_ts"] = float(st["price"]), _status_ts(st)
+    for fleet, d in (("weekly", WEEKLY_STATUS_DIR), ("annual", ANNUAL_STATUS_DIR)):
+        for asset, a in out.items():
+            st = _read_json(os.path.join(d, f"status_{asset}.json")) or {}
+            if st.get("sigma_daily"):
+                a["sigma"][fleet] = float(st["sigma_daily"])
+            if fleet == "annual":
+                a["session"] = (st.get("session_hi"), st.get("session_lo"))
+            if st.get("price") and _status_ts(st) > a["spot_ts"]:
+                a["spot"], a["spot_ts"] = float(st["price"]), _status_ts(st)
+    for a in out.values():
+        rows = _read_json(_cache_path("ohlc60", a["pair"])) or []
+        if rows and rows[-1][0] + 3600 > a["spot_ts"] + 300:      # the candle is newer
+            a["spot"], a["spot_ts"] = float(rows[-1][1]), float(rows[-1][0]) + 3600
+        a["daily"] = [tuple(r) for r in (_read_json(_cache_path("ohlc1440", a["pair"])) or [])]
+    return out
+
+
+def _parse_ts(s) -> datetime:
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).astimezone(timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def leg_kind(ticker: str):
+    """(asset, family6, model kind) for a fleet market: high/low -> touch
+    max/min, weekly/daily -> updown (KX*D above-strike), annual -> its
+    series' kind (touch_max / touch_min / terminal); None when not ours."""
+    hit = _crypto_token_family(ticker)
+    if hit is None:
+        return None
+    asset, fam = hit
+    if fam in ("high", "low"):
+        return asset, fam, "touch_max" if fam == "high" else "touch_min"
+    if fam in ("weekly", "daily"):
+        return asset, fam, "updown"
+    if fam == "annual":
+        kind = _annual_series_for(asset).get(ticker.split("-", 1)[0])
+        return (asset, fam, kind) if kind else None
+    return None
+
+
+def leg_pricer(market: dict, fam: str, kind: str, a: dict, now_utc: datetime):
+    """spot -> P(YES) for one held market with the bots' own models, or
+    (None, why) when it does not move with spot: settled, already touched
+    (a touch strike the window's extreme has crossed is money in settlement
+    lag), expired, or a shape no bot prices."""
+    if market.get("result") in ("yes", "no") or \
+            (market.get("status") and market.get("status") not in LIVE_STATUSES):
+        return None, "settled"
+    sigma = (a["sigma"].get("monthly" if fam in ("high", "low") else
+                            "weekly" if fam in ("weekly", "daily") else "annual")
+             or next(iter(a["sigma"].values()), None))
+    if not sigma:
+        return None, "no sigma"
+    if kind in ("touch_max", "touch_min"):
+        d = "max" if kind == "touch_max" else "min"
+        strike = _mm.market_strike(market, d)
+        if strike is None:
+            return None, "unpriced shape"
+        end = _parse_ts(market.get("expected_expiration_time")) or _parse_ts(market.get("close_time"))
+        if fam in ("high", "low"):
+            ext = a["mtd"].get(d)                     # the bot's own month-to-date extreme
+        else:
+            opened = _parse_ts(market.get("open_time"))
+            ext = _ca.combine_extreme(
+                d, _mm.candles_extreme(a["daily"], opened.timestamp(), 86400, d) if opened else None,
+                a["session"][0] if d == "max" else a["session"][1])
+        if _mm.breached(strike, ext, d) or _mm.breached(strike, a["spot"], d):
+            return None, "touched"
+        if end is None:
+            return None, "no expiry"
+        t = max(0.0, (end - now_utc).total_seconds() / 86400.0)
+        return (lambda s: _mm.touch_prob(s, strike, sigma, t, d)), None
+    end = _ud.market_end_utc(market)
+    if end is None:
+        return None, "no expiry"
+    t = max(0.0, (end - now_utc).total_seconds() / 86400.0)
+    if kind == "updown":
+        strike = _ud.updown_strike(market)
+        if strike is None:
+            return None, "unpriced shape"
+        return (lambda s: _ud.terminal_prob(s, strike, sigma, t)), None
+    if _ca.terminal_fair_prob(market, a["spot"], sigma, t) is None:
+        return None, "unpriced shape"
+    return (lambda s: _ca.terminal_fair_prob(market, s, sigma, t)[0]), None
+
+
+def book_direction(legs, inputs: dict, now_utc: datetime) -> dict:
+    """{asset: {"tenor": {monthly/weekly/daily/annual: $ per +1%}, "cells":
+    {family6: $ per +1%}, "total": $ per +1%, "down": $ if -5%, "up": $ if
+    +5%, "spot", "unpriced": [(ticker, why, contracts)]}} over every held
+    leg [(market, position)]: position x the YES price's change, so a NO
+    holding (position < 0) gains when the price falls. +1% is the central
+    difference of a +-1% reprice; -5% / +5% an instant full reprice."""
+    out = {}
+    for market, pos in legs:
+        ticker = market.get("ticker") or ""
+        k = leg_kind(ticker)
+        if k is None or abs(pos) < 0.01:
+            continue
+        asset, fam, kind = k
+        a = inputs.get(asset)
+        r = out.setdefault(asset, {"tenor": {}, "cells": {}, "total": 0.0, "down": 0.0, "up": 0.0,
+                                   "spot": (a or {}).get("spot"), "unpriced": []})
+        if not a or not a.get("spot"):
+            r["unpriced"].append((ticker, "no spot", pos))
+            continue
+        f, why = leg_pricer(market, fam, kind, a, now_utc)
+        if f is None:
+            if why not in ("settled", "touched"):
+                r["unpriced"].append((ticker, why, pos))
+            continue
+        s = a["spot"]
+        try:
+            p0 = f(s)
+            d1 = pos * (f(s * (1 + DELTA_PCT)) - f(s * (1 - DELTA_PCT))) / 2.0
+            dn = pos * (f(s * (1 - SHOCK_PCT)) - p0)
+            up = pos * (f(s * (1 + SHOCK_PCT)) - p0)
+        except Exception as e:                       # one bad leg never costs the email
+            r["unpriced"].append((ticker, type(e).__name__, pos))
+            continue
+        tenor = "monthly" if fam in ("high", "low") else fam
+        r["tenor"][tenor] = r["tenor"].get(tenor, 0.0) + d1
+        r["cells"][fam] = r["cells"].get(fam, 0.0) + d1
+        r["total"] += d1
+        r["down"] += dn
+        r["up"] += up
+    return out
+
+
+def direction_word(d1: float) -> str:
+    return "flat" if abs(d1) < FLAT_USD else ("LONG" if d1 > 0 else "SHORT")
+
+
+def direction_totals(direc: dict) -> dict:
+    return {"total": sum(r["total"] for r in direc.values()),
+            "down": sum(r["down"] for r in direc.values()),
+            "up": sum(r["up"] for r in direc.values())}
+
+
+def _coin_order(direc: dict) -> list:
+    return sorted(direc, key=lambda a: (-abs(direc[a]["total"]), a))
+
+
+def direction_text(direc: dict) -> list:
+    if not direc:
+        return ["== LONG OR SHORT EACH COIN == no open positions"]
+    tot = direction_totals(direc)
+    tenors = [t for t in DIR_TENORS if any(abs(r["tenor"].get(t, 0.0)) >= 0.005 for r in direc.values())]
+    lines = ["== LONG OR SHORT EACH COIN (modelled: $ the book makes if the coin rises 1%) ==",
+             f"All coins together: {direction_word(tot['total'])} {tot['total']:+,.2f} per 1%; "
+             f"every coin -5% at once {tot['down']:+,.2f}, +5% {tot['up']:+,.2f}",
+             f"{'COIN':6s} {'':5s} {'PER 1%':>9s} " + " ".join(f"{t.upper():>8s}" for t in tenors)
+             + f" {'IF -5%':>9s} {'IF +5%':>9s}"]
+    for a in _coin_order(direc):
+        r = direc[a]
+        lines.append(f"{a:6s} {direction_word(r['total']):5s} {r['total']:>+9.2f} "
+                     + " ".join(f"{r['tenor'].get(t, 0.0):>+8.2f}" for t in tenors)
+                     + f" {r['down']:>+9.2f} {r['up']:>+9.2f}")
+    un = [(a, x) for a, r in direc.items() for x in r["unpriced"]]
+    if un:
+        lines.append(f"(not priced: {len(un)} leg(s), e.g. {un[0][1][0]} ({un[0][1][1]}))")
+    return lines
+
+
+def direction_html(direc: dict) -> list:
+    h = ['<div style="font-size:15px;font-weight:600;margin:14px 0 4px">Long or short each coin</div>']
+    if not direc:
+        return h + ['<p style="margin:0 0 6px 0;font-size:13px">No open positions.</p>']
+    tot = direction_totals(direc)
+    w = direction_word(tot["total"])
+    h.append(f'<p style="margin:0 0 6px 0;font-size:13px"><b>All coins together: {w}</b>, '
+             f'{_dcol(tot["total"])} for each 1% they all rise. If every coin fell 5% at once: '
+             f'{_dcol(tot["down"])}; rose 5%: {_dcol(tot["up"])}.</p>')
+    tenors = [t for t in DIR_TENORS if any(abs(r["tenor"].get(t, 0.0)) >= 0.005 for r in direc.values())]
+    head = ["coin", "direction", "$ per 1% up"] + [t for t in tenors] + ["if the coin -5%", "if +5%"]
+    th = "".join(f'<th style="{D_TH}{";text-align:right" if i >= 2 else ""}">{x}</th>'
+                 for i, x in enumerate(head))
+    body = []
+    for a in _coin_order(direc):
+        r = direc[a]
+        word = direction_word(r["total"])
+        wc = D_GOOD if word == "LONG" else D_BAD if word == "SHORT" else D_MUTED
+        sp = r.get("spot")
+        body.append(
+            f'<tr><td style="{D_TD}">{html_escape(a)}'
+            + (f'<br><span style="{D_SMALL}">{sp:,.{2 if sp >= 1 else 4}f}</span>' if sp else "")
+            + f'</td><td style="{D_TD}"><b style="color:{wc}">{word}</b></td>'
+            f'<td style="{D_TDR}">{_dcol(r["total"], True)}</td>'
+            + "".join(f'<td style="{D_TDR}">{_dcol(r["tenor"][t]) if t in r["tenor"] else "-"}</td>'
+                      for t in tenors)
+            + f'<td style="{D_TDR}">{_dcol(r["down"])}</td><td style="{D_TDR}">{_dcol(r["up"])}</td></tr>')
+    body.append(f'<tr><td style="{D_TD}"><b>All</b><br><span style="{D_SMALL}">every coin at once'
+                f'</span></td><td style="{D_TD}"><b>{w}</b></td>'
+                f'<td style="{D_TDR}">{_dcol(tot["total"], True)}</td>'
+                + "".join(f'<td style="{D_TDR}">{_dcol(sum(r["tenor"].get(t, 0.0) for r in direc.values()))}</td>'
+                          for t in tenors)
+                + f'<td style="{D_TDR}">{_dcol(tot["down"])}</td><td style="{D_TDR}">{_dcol(tot["up"])}</td></tr>')
+    h.append(f'<table style="border-collapse:collapse;margin:4px 0 6px 0"><tr>{th}</tr>'
+             + "".join(body) + '</table>')
+    un = [(a, x) for a, r in direc.items() for x in r["unpriced"]]
+    note = (f' Not priced: {len(un)} leg{"s" if len(un) != 1 else ""} '
+            f'({html_escape(", ".join(f"{t} ({why})" for _a, (t, why, _p) in un[:3]))}).' if un else "")
+    h.append(f'<div style="{D_SMALL};font-size:12px;margin:0 0 10px 0">Modelled, not measured: every '
+             f'held market repriced with the bots\' own models and sigmas at the coin\'s spot +-1% (the '
+             f'$ the book makes per 1% rise; + = long the coin, whatever the contract), and at an instant '
+             f'-5% / +5% (a touch book is not linear: a drop can trip the "how low" strikes it is short). '
+             f'Already touched or settled strikes count flat. "All" assumes every coin moves together.'
+             f'{note}</div>')
     return h
 
 
@@ -1411,7 +1702,8 @@ def collect_rows(client, entries):
     quiet = 0
     by_label = {}
     for label, evs in entries:
-        agg = {"realized": 0.0, "fees": 0.0, "unrealized": 0.0, "net_pos": 0.0, "exposure": 0.0}
+        agg = {"realized": 0.0, "fees": 0.0, "unrealized": 0.0, "net_pos": 0.0, "exposure": 0.0,
+               "legs": []}
         ok = True
         for ev in evs:
             pnl = event_pnl(client, ev)
@@ -1436,20 +1728,29 @@ def collect_rows(client, entries):
     return rows, tot, failed, quiet, by_label
 
 
-def text_section(title, rows, tot, quiet, failed, health, dd=None):
+def _dir_txt(v) -> str:
+    return "-" if v is None else f"{direction_word(v)} {v:+,.2f}"
+
+
+def text_section(title, rows, tot, quiet, failed, health, dd=None, dir_of=None, dir_tot=None):
+    """One fleet's section. dir_of(label) -> $ per 1% rise of the coin
+    (book_direction), shown as LONG / SHORT beside each market's contract
+    NET; the section line and the TOTAL row show the direction, never the
+    sum of the NETs (a MIN short and a MAX long are the same direction)."""
     total_pnl = tot["realized"] + tot["unrealized"]
     dd_str = f" ({dd[0]} {dd[1]:+,.2f})" if dd else ""
     lines = [f"== {title} ==",
              f"P&L: {total_pnl:+,.2f}{dd_str}  (realized {tot['realized']:+,.2f}, "
              f"unrealized {tot['unrealized']:+,.2f}, fees {tot['fees']:,.2f}) | "
-             f"net {tot['net_pos']:+,.0f} | expo ${tot['exposure']:,.2f}"]
+             + (f"direction {_dir_txt(dir_tot)} per 1%" if dir_of else f"net {tot['net_pos']:+,.0f}")
+             + f" | expo ${tot['exposure']:,.2f}"]
     if rows:
         lines.append(f"{'MARKET':9s} {'P&L$':>8s} {'REAL$':>8s} {'UNREAL$':>8s} "
-                     f"{'NET':>6s} {'EXPO$':>9s}")
+                     f"{'NET':>6s} {'EXPO$':>9s}" + (f" {'PER 1% UP':>15s}" if dir_of else ""))
         for key, p in rows:
             lines.append(f"{key:9s} {p['pnl']:>+8.2f} {p['realized']:>+8.2f} "
                          f"{p['unrealized']:>+8.2f} {p['net_pos']:>+6.0f} "
-                         f"{p['exposure']:>9.2f}")
+                         f"{p['exposure']:>9.2f}" + (f" {_dir_txt(dir_of(key)):>15s}" if dir_of else ""))
         if quiet:
             lines.append(f"({quiet} market{'s' if quiet != 1 else ''} flat)")
     else:
@@ -1460,7 +1761,16 @@ def text_section(title, rows, tot, quiet, failed, health, dd=None):
     return lines
 
 
-def html_section(title, rows, tot, quiet, failed, health, dd=None):
+def _dir_html(v, bold=False) -> str:
+    if v is None:
+        return "-"
+    word = direction_word(v)
+    wc = D_GOOD if word == "LONG" else D_BAD if word == "SHORT" else D_MUTED
+    s = f'<span style="color:{wc};font-weight:600">{word}</span> {_money(v)}'
+    return f"<b>{s}</b>" if bold else s
+
+
+def html_section(title, rows, tot, quiet, failed, health, dd=None, dir_of=None, dir_tot=None):
     total_pnl = tot["realized"] + tot["unrealized"]
     dd_str = f' ({dd[0]} {_pnl_span(dd[1])})' if dd else ""
     h = [f'<div style="font-size:15px;font-weight:600;margin:14px 0 2px">{title}</div>']
@@ -1469,14 +1779,16 @@ def html_section(title, rows, tot, quiet, failed, health, dd=None):
              f'realized {_pnl_span(tot["realized"])} &nbsp;&middot;&nbsp; '
              f'unrealized {_pnl_span(tot["unrealized"])} &nbsp;&middot;&nbsp; '
              f'fees {tot["fees"]:,.2f} &nbsp;&middot;&nbsp; '
-             f'net <b>{tot["net_pos"]:+,.0f}</b> &nbsp;&middot;&nbsp; '
-             f'exposure <b>${tot["exposure"]:,.2f}</b></div>')
+             + (f'direction {_dir_html(dir_tot, True)} per 1% &nbsp;&middot;&nbsp; ' if dir_of else
+                f'net <b>{tot["net_pos"]:+,.0f}</b> &nbsp;&middot;&nbsp; ')
+             + f'exposure <b>${tot["exposure"]:,.2f}</b></div>')
     if rows:
         h.append('<table style="border-collapse:collapse">')
         h.append(f'<tr style="background:#f0f0f0;font-weight:600">'
                  f'<td style="{TDL}">MARKET</td><td style="{TD}">P&amp;L$</td>'
                  f'<td style="{TD}">REAL$</td><td style="{TD}">UNREAL$</td>'
-                 f'<td style="{TD}">NET</td><td style="{TD}">EXPO$</td></tr>')
+                 f'<td style="{TD}">NET</td><td style="{TD}">EXPO$</td>'
+                 + (f'<td style="{TD}">PER 1% UP</td>' if dir_of else "") + '</tr>')
         for i, (key, p) in enumerate(rows):
             bg = "#fafafa" if i % 2 else "#fff"
             h.append(f'<tr style="background:{bg}">'
@@ -1485,14 +1797,16 @@ def html_section(title, rows, tot, quiet, failed, health, dd=None):
                      f'<td style="{TD}">{_pnl_span(p["realized"])}</td>'
                      f'<td style="{TD}">{_pnl_span(p["unrealized"])}</td>'
                      f'<td style="{TD}">{p["net_pos"]:+,.0f}</td>'
-                     f'<td style="{TD}">{p["exposure"]:,.2f}</td></tr>')
+                     f'<td style="{TD}">{p["exposure"]:,.2f}</td>'
+                     + (f'<td style="{TD}">{_dir_html(dir_of(key))}</td>' if dir_of else "") + '</tr>')
         h.append(f'<tr style="background:#f0f0f0;font-weight:700">'
                  f'<td style="{TDL}">TOTAL</td>'
                  f'<td style="{TD}">{_pnl_span(total_pnl)}</td>'
                  f'<td style="{TD}">{_pnl_span(tot["realized"])}</td>'
                  f'<td style="{TD}">{_pnl_span(tot["unrealized"])}</td>'
-                 f'<td style="{TD}">{tot["net_pos"]:+,.0f}</td>'
-                 f'<td style="{TD}">{tot["exposure"]:,.2f}</td></tr>')
+                 + (f'<td style="{TD}"></td>' if dir_of else f'<td style="{TD}">{tot["net_pos"]:+,.0f}</td>')
+                 + f'<td style="{TD}">{tot["exposure"]:,.2f}</td>'
+                 + (f'<td style="{TD}">{_dir_html(dir_tot)}</td>' if dir_of else "") + '</tr>')
         h.append('</table>')
         if quiet:
             h.append(f'<div style="color:#888;font-size:12px;margin-top:6px">'
@@ -1602,14 +1916,41 @@ def build_digest(now_utc: datetime):
         log(f"! token cells sum {sum(cells.values()):+,.2f} != cumulative {cum_total:+,.2f}")
     drv = (drivers(cells, load_cells_history(), today_ct, load_pnl_history(), snap["cumulative"])
            if cells is not None else None)
+    # Long or short each coin (Jack 2026-11-30): every held leg repriced with
+    # the bots' own models; a failure here never costs the email.
+    try:
+        direc = book_direction([leg for src in (m_by, w_by, d_by, a_by) for agg in src.values()
+                                for leg in agg.get("legs") or ()], asset_inputs(), now_utc)
+    except Exception as e:
+        log(f"! long/short repricing failed: {e!r}")
+        direc = None
+
+    def cell_dir(asset, fam):
+        if direc is None:
+            return None
+        return (direc.get(asset) or {}).get("cells", {}).get(fam, 0.0)
+
+    def tenor_dir(tenor):
+        return None if direc is None else sum(r["tenor"].get(tenor, 0.0) for r in direc.values())
+
     pos = {}
     for label, agg in m_by.items():
         asset, direction = label.rsplit("-", 1)
-        pos[cell_key(asset, "high" if direction == "MAX" else "low")] = (agg["net_pos"], agg["unrealized"])
+        fam = "high" if direction == "MAX" else "low"
+        pos[cell_key(asset, fam)] = (agg["net_pos"], agg["unrealized"], cell_dir(asset, fam))
     for src, fam in ((w_by, "weekly"), (d_by, "daily"), (a_by, "annual")):
         for label, agg in src.items():
-            p = pos.get(cell_key(label, fam), (0.0, 0.0))
-            pos[cell_key(label, fam)] = (p[0] + agg["net_pos"], p[1] + agg["unrealized"])
+            p = pos.get(cell_key(label, fam), (0.0, 0.0, None))
+            pos[cell_key(label, fam)] = (p[0] + agg["net_pos"], p[1] + agg["unrealized"],
+                                         cell_dir(label, fam))
+
+    def m_dir(label):
+        asset, direction = label.rsplit("-", 1)
+        return cell_dir(asset, "high" if direction == "MAX" else "low")
+    sec_dir = {"monthly": (m_dir if direc is not None else None, tenor_dir("monthly"))}
+    for fam in ("weekly", "daily", "annual"):
+        sec_dir[fam] = ((lambda label, f=fam: cell_dir(label, f)) if direc is not None else None,
+                        tenor_dir(fam))
     spot = spot_moves(now_utc)
     week_at = None
     if drv and drv["week"]["at"]:
@@ -1638,14 +1979,23 @@ def build_digest(now_utc: datetime):
         lines.append(f"FLEET P&L: {grand_pnl:+,.2f}{fleet_dd}  "
                      f"(realized {grand['realized']:+,.2f}, unrealized {grand['unrealized']:+,.2f}, "
                      f"fees {grand['fees']:,.2f})")
-    lines.append(f"Net position {grand['net_pos']:+,.0f} contracts | "
-                 f"$ exposure ${grand['exposure']:,.2f} | balance {bal_str}")
+    if direc is not None:
+        dt = direction_totals(direc)
+        lines.append(f"Direction: {direction_word(dt['total'])} crypto, {dt['total']:+,.2f} per 1% "
+                     f"rise of every coin; every coin -5% {dt['down']:+,.2f}, +5% {dt['up']:+,.2f} "
+                     f"(modelled) | $ exposure ${grand['exposure']:,.2f} | balance {bal_str}")
+    else:
+        lines.append(f"Direction: not priced this morning | $ exposure ${grand['exposure']:,.2f} | "
+                     f"balance {bal_str}")
     lines.append("")
     if drv is not None:
         lines += drivers_text(drv, today_ct, spot, pos, settles)
     else:
         lines.append("== WHAT DROVE P&L == unavailable this morning: the cumulative total "
                      "is not comparable (settlements sweep failed or archive unreadable)")
+    lines.append("")
+    lines += (direction_text(direc) if direc is not None else
+              ["== LONG OR SHORT EACH COIN == not priced this morning (see the task log)"])
     if png:
         lines.append("(the HTML part has the cumulative P&L chart)")
     lines.append("")
@@ -1654,16 +2004,16 @@ def build_digest(now_utc: datetime):
     lines.append("")
     lines += caps_text(caps)
     lines += text_section("MONTHLY one-touch (KX*MAXMON/*MINMON)",
-                          m_rows, m_tot, m_quiet, m_failed, m_health, dd("monthly"))
+                          m_rows, m_tot, m_quiet, m_failed, m_health, dd("monthly"), *sec_dir["monthly"])
     lines.append("")
     lines += text_section("WEEKLY above/below (KX*D)",
-                          w_rows, w_tot, w_quiet, w_failed, w_health, dd("weekly"))
+                          w_rows, w_tot, w_quiet, w_failed, w_health, dd("weekly"), *sec_dir["weekly"])
     lines.append("")
     lines += text_section("DAILY above/below (KX*D, incl. yesterday's settle)",
-                          d_rows, d_tot, d_quiet, d_failed, d_health, dd("daily"))
+                          d_rows, d_tot, d_quiet, d_failed, d_health, dd("daily"), *sec_dir["daily"])
     lines.append("")
     lines += text_section("ANNUAL touch+terminal (KX*MAXY/*MINY/*Y)",
-                          a_rows, a_tot, a_quiet, a_failed, a_health, dd("annual"))
+                          a_rows, a_tot, a_quiet, a_failed, a_health, dd("annual"), *sec_dir["annual"])
     lines.append("")
     if cum is not None:
         lines += cumulative_text(cum, unreal_by, cum_tok, unreal_tok, arch)
@@ -1697,8 +2047,11 @@ def build_digest(now_utc: datetime):
              f'realized {_pnl_span(grand["realized"])} &nbsp;&middot;&nbsp; '
              f'unrealized {_pnl_span(grand["unrealized"])} &nbsp;&middot;&nbsp; '
              f'fees {grand["fees"]:,.2f}<br>'
-             f'net position <b>{grand["net_pos"]:+,.0f}</b> contracts &nbsp;&middot;&nbsp; '
-             f'exposure <b>${grand["exposure"]:,.2f}</b> &nbsp;&middot;&nbsp; '
+             + (f'direction {_dir_html(direction_totals(direc)["total"], True)} per 1% rise of every '
+                f'coin; all -5%: {_pnl_span(direction_totals(direc)["down"])}, +5%: '
+                f'{_pnl_span(direction_totals(direc)["up"])} (modelled)<br>' if direc is not None else
+                'direction not priced this morning &nbsp;&middot;&nbsp; ')
+             + f'exposure <b>${grand["exposure"]:,.2f}</b> &nbsp;&middot;&nbsp; '
              f'balance <b>{bal_str}</b></div>')
     if warnings:
         h.append(f'<div style="color:#c0392b;font-weight:600;margin:2px 0 4px">&#9888; '
@@ -1709,6 +2062,9 @@ def build_digest(now_utc: datetime):
         h.append('<div style="font-size:15px;font-weight:600;margin:14px 0 4px">What drove '
                  'P&amp;L</div><div style="color:#c0392b">Unavailable this morning: the cumulative '
                  'total is not comparable (settlements sweep failed or archive unreadable).</div>')
+    h += (direction_html(direc) if direc is not None else
+          ['<div style="font-size:15px;font-weight:600;margin:14px 0 4px">Long or short each coin'
+           '</div><div style="color:#c0392b">Not priced this morning (see the task log).</div>'])
     h += chart_html(series, png)
     caps_ok = caps is not None and not caps["hits"] and not caps["blind"]
     h.append(f'<div style="margin:2px 0 4px;color:{"#0a7a2f" if caps_ok else "#c0392b"};'
@@ -1719,13 +2075,13 @@ def build_digest(now_utc: datetime):
                  f'&#9888; {html_escape(w)}</div>')
     h += caps_html(caps)
     h += html_section("Monthly one-touch (KX*MAXMON / *MINMON)",
-                      m_rows, m_tot, m_quiet, m_failed, m_health, dd("monthly"))
+                      m_rows, m_tot, m_quiet, m_failed, m_health, dd("monthly"), *sec_dir["monthly"])
     h += html_section("Weekly above/below (KX*D)",
-                      w_rows, w_tot, w_quiet, w_failed, w_health, dd("weekly"))
+                      w_rows, w_tot, w_quiet, w_failed, w_health, dd("weekly"), *sec_dir["weekly"])
     h += html_section("Daily above/below (KX*D, incl. yesterday's settle)",
-                      d_rows, d_tot, d_quiet, d_failed, d_health, dd("daily"))
+                      d_rows, d_tot, d_quiet, d_failed, d_health, dd("daily"), *sec_dir["daily"])
     h += html_section("Annual touch+terminal (KX*MAXY / *MINY / *Y)",
-                      a_rows, a_tot, a_quiet, a_failed, a_health, dd("annual"))
+                      a_rows, a_tot, a_quiet, a_failed, a_health, dd("annual"), *sec_dir["annual"])
     if cum is not None:
         h += cumulative_html(cum, unreal_by, cum_tok, unreal_tok, arch)
         h += cumulative_token_html(cum_tok, unreal_tok)

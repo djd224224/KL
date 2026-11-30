@@ -488,5 +488,98 @@ class DriversTests(_DigestTest):
         self.assertEqual(a.calls[-1], ("body", "subj", "<p>x</p>"))
 
 
+class DirectionTests(_DigestTest):
+    """Jack 2026-11-30: "does the crypto email show which direction e.g. long
+    or short on each coin and in total ? not just max/min since that doesnt
+    tell you if im long or short"."""
+
+    NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
+
+    def _in(self, **kw):
+        a = {"spot": 60000.0, "spot_ts": 0.0, "sigma": {"monthly": 0.03, "weekly": 0.03, "annual": 0.03},
+             "mtd": {"max": 61000.0, "min": 59000.0}, "session": (None, None), "daily": [],
+             "pair": "XBTUSD"}
+        a.update(kw)
+        return {"BTC": a}
+
+    @staticmethod
+    def _m(ticker, **kw):
+        m = {"ticker": ticker, "status": "active", "expected_expiration_time": "2026-12-31T04:59:59Z",
+             "close_time": "2026-12-31T04:59:59Z", "open_time": "2026-11-30T05:00:00Z"}
+        m.update(kw)
+        return m
+
+    def test_a_min_short_and_a_max_long_are_both_long_the_coin(self):
+        mn = self._m("KXBTCMINMON-BTC-26DEC31-5000000", strike_type="less", cap_strike=50000)
+        mx = self._m("KXBTCMAXMON-BTC-26DEC31-7000000", strike_type="greater", floor_strike=70000)
+        d = self.dd.book_direction([(mn, -100.0), (mx, 100.0)], self._in(), self.NOW)["BTC"]
+        self.assertGreater(d["cells"]["low"], 0)          # short "how low" = long BTC
+        self.assertGreater(d["cells"]["high"], 0)         # long "how high" = long BTC
+        self.assertAlmostEqual(d["tenor"]["monthly"], d["cells"]["low"] + d["cells"]["high"])
+        self.assertEqual(self.dd.direction_word(d["total"]), "LONG")
+        self.assertLess(d["down"], 0)                     # a 5% drop costs the MIN short
+        # the number is position x the model's price change, at spot +-1%
+        t = (datetime(2026, 12, 31, 4, 59, 59, tzinfo=timezone.utc) - self.NOW).total_seconds() / 86400
+        tp = self.dd._mm.touch_prob
+        want = -100.0 * (tp(60600.0, 50000, 0.03, t, "min") - tp(59400.0, 50000, 0.03, t, "min")) / 2
+        self.assertAlmostEqual(d["cells"]["low"], want, places=9)
+
+    def test_an_above_strike_and_a_range_bucket_below_spot(self):
+        wk = self._m("KXBTCD-26DEC0417-T62000", strike_type="greater", floor_strike=62000,
+                     close_time="2026-12-04T22:00:00Z")
+        bk = self._m("KXBTCY-27JAN0100-B52500", strike_type="between", floor_strike=50000,
+                     cap_strike=55000, close_time="2027-01-01T05:00:00Z")
+        d = self.dd.book_direction([(wk, 50.0), (bk, 50.0)], self._in(), self.NOW)["BTC"]
+        self.assertGreater(d["tenor"]["weekly"], 0)       # long YES above 62k: long BTC
+        self.assertLess(d["tenor"]["annual"], 0)          # long a bucket below spot: short BTC
+        self.assertEqual(self.dd.leg_kind("KXBTCY-27JAN0100-B52500"), ("BTC", "annual", "terminal"))
+        self.assertEqual(self.dd.leg_kind("KXBTCMINY-27JAN01-50000.00"), ("BTC", "annual", "touch_min"))
+        self.assertIsNone(self.dd.leg_kind("KXHIGHNY-26DEC01-B40.5"))
+
+    def test_settled_and_touched_legs_count_flat_and_unpriced_ones_are_named(self):
+        legs = [(self._m("KXBTCMINMON-BTC-26DEC31-4000000", strike_type="less", cap_strike=40000,
+                         status="finalized", result="yes"), -50.0),               # settled
+                (self._m("KXBTCMINMON-BTC-26DEC31-5950000", strike_type="less", cap_strike=59500),
+                 -50.0),                                                          # month low 59,000
+                (self._m("KXBTCMAXMON-BTC-26DEC31-6500000", strike_type="between", floor_strike=65000),
+                 10.0)]                                                           # not a touch shape
+        d = self.dd.book_direction(legs, self._in(), self.NOW)["BTC"]
+        self.assertEqual(d["total"], 0.0)
+        self.assertEqual([(t, why) for t, why, _p in d["unpriced"]],
+                         [("KXBTCMAXMON-BTC-26DEC31-6500000", "unpriced shape")])
+        # an annual touch: the extreme since the market opened, from the daily candles
+        mny = self._m("KXBTCMINY-27JAN01-58000.00", strike_type="less", cap_strike=58000,
+                      open_time="2026-11-01T00:00:00Z")
+        candles = [(int(datetime(2026, 11, 20, tzinfo=timezone.utc).timestamp()), 59000.0, 61000.0, 57900.0)]
+        self.assertEqual(self.dd.book_direction([(mny, -10.0)], self._in(daily=candles), self.NOW)["BTC"]["total"],
+                         0.0)
+        self.assertNotEqual(self.dd.book_direction([(mny, -10.0)], self._in(), self.NOW)["BTC"]["total"], 0.0)
+        # no spot for the coin: named, never guessed
+        d = self.dd.book_direction(legs[1:2], self._in(spot=None), self.NOW)["BTC"]
+        self.assertEqual(d["unpriced"][0][1], "no spot")
+
+    def test_the_sections_show_the_direction_not_the_sum_of_the_nets(self):
+        tot = {"realized": 1.0, "unrealized": 2.0, "fees": 0.0, "net_pos": 0.0, "exposure": 10.0}
+        rows = [("BTC-MIN", dict(tot, pnl=3.0, net_pos=-300.0)), ("BTC-MAX", dict(tot, pnl=0.0, net_pos=300.0))]
+        dirs = {"BTC-MIN": 4.0, "BTC-MAX": 2.5}
+        text = "\n".join(self.dd.text_section("MONTHLY", rows, tot, 0, [], "ok", None, dirs.get, 6.5))
+        self.assertIn("direction LONG +6.50 per 1%", text)
+        self.assertNotIn("net +0", text)
+        self.assertIn("LONG +4.00", text)
+        html = "".join(self.dd.html_section("Monthly", rows, tot, 0, [], "ok", None, dirs.get, 6.5))
+        self.assertIn("PER 1% UP", html)
+        self.assertIn(">LONG</span> +$6.50", html)
+        # without a direction (the repricing failed) the old NET line stays
+        self.assertIn("net +0", "\n".join(self.dd.text_section("M", rows, tot, 0, [], "ok")))
+        self.assertEqual(self.dd.direction_word(0.4), "flat")
+        self.assertEqual(self.dd.direction_word(-0.6), "SHORT")
+        self.assertIn("No open positions", "".join(self.dd.direction_html({})))
+        one = {"BTC": {"tenor": {"annual": -3.0}, "cells": {"annual": -3.0}, "total": -3.0, "down": 9.0,
+                       "up": -8.0, "spot": 60000.0, "unpriced": []}}
+        text = "\n".join(self.dd.direction_text(one))
+        self.assertIn("All coins together: SHORT -3.00 per 1%", text)
+        self.assertIn("BTC    SHORT", text)
+
+
 if __name__ == "__main__":
     unittest.main()
