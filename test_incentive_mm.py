@@ -25397,9 +25397,18 @@ class TestCorrGroups(unittest.TestCase):
     def test_weather_membership(self):
         g = imm.corr_groups
         self.assertEqual(g("KXRAINLAXM-26DEC-4"), (("rain:2026-12", 1),))
-        self.assertEqual(g("KXRAINCHRISTMAS-25DEC26-ABQ"), (("rain:2026-12", 1),))
-        self.assertEqual(g("KXRAINDNYC-261031-0"), (("rain:2026-10", 1),))
-        self.assertEqual(g("KXRAINSNYC-03OCT26-04OCT26-T1"), (("rain:2026-10", 1),))
+        # RAIN ON A SPECIFIC DAY IS NO MONTH'S (Jack 2026-12-01: "rain on a
+        # specific day markets, shouldnt be capped by the overall december
+        # cap. dont group them together"): a day, a weekend, a storm's span
+        for t in ("KXRAINCHRISTMAS-25DEC26-ABQ", "KXRAINNYE-31DEC26-SEA",
+                  "KXRAINDNYC-261031-0", "KXRAIN-26OCT01-AUS", "KXRAINWKND-26DEC05-NYC",
+                  "KXRAINSNYC-03OCT26-04OCT26-T1", "KXRAINONT-27FEB27-27FEB27-T0",
+                  "KXRAINELECTION-03NOV26-DEN"):
+            self.assertEqual(g(t), (), t)
+        # ...the month totals and a month or season span keep the month's
+        self.assertEqual(g("KXRAINNYCM-26DEC-3"), (("rain:2026-12", 1),))
+        self.assertEqual(g("KXRAINNAPAM-01DEC26-31DEC26-T10"), (("rain:2026-12", 1),))
+        self.assertEqual(g("KXRAINNAPAM-01NOV26-31MAR27-T20"), (("rain:2026-11", 1),))
         self.assertEqual(g("KXSNOWNYE-31DEC26-SEA"), (("snow:2026-12", 1),))
         self.assertEqual(g("KXSNOWCHRISTMAS-25DEC26-DEN"), (("snow:2026-12", 1),))
         with mock.patch.object(imm, "snow_monthly_series", lambda s: s == "KXDENSNOWM"):
@@ -25411,7 +25420,8 @@ class TestCorrGroups(unittest.TestCase):
         # a non-US station is another sky
         with mock.patch.object(imm, "rain_daily_intl_series", lambda s: s == "KXRAINDPARIS"):
             self.assertEqual(g("KXRAINDPARIS-261225-0"), ())
-            self.assertEqual(g("KXRAINDNYC-261225-0"), (("rain:2026-12", 1),))
+            self.assertEqual(g("KXRAINDNYC-261225-0"), ())    # (a day: no month's either)
+            self.assertEqual(g("KXRAINNYCM-26DEC-3"), (("rain:2026-12", 1),))
 
     def test_party_membership_and_signs(self):
         g = imm.corr_groups
@@ -39784,7 +39794,9 @@ class TestRainDayFamily(unittest.TestCase):
                 imm.load_rain_wknd()
             self.assertTrue(any(f"rain day {s}: joins" in x for x in lines), lines)
             self.assertTrue(imm.rain_day_series(s))
-            self.assertIs(imm.SERIES_OVERRIDES[s], imm.SERIES_OVERRIDES["KXRAINWKND"])
+            # the weekend kit at DAY SERIES x2 (Jack 2026-12-01)
+            self.assertEqual(imm.SERIES_OVERRIDES[s], imm.replace(
+                imm.SERIES_OVERRIDES["KXRAINWKND"], size_mult=imm.WX_DAY_SIZE_MULT))
             self.assertTrue(imm.IncentiveMarketMaker._allowed(f"{s}-26NOV26-NYC"))
             self.assertTrue(imm.rain_wknd_series(s))
             self.assertTrue(imm.in_fair_lead_series(s))
@@ -39822,7 +39834,8 @@ class TestRainDayFamily(unittest.TestCase):
             self.assertTrue(any(f"snow day {s}: joins" in x for x in lines), lines)
             self.assertTrue(imm.snow_day_series(s) and imm.rain_day_series(s))
             self.assertFalse(imm.snow_day_series("KXRAINWKND"))
-            self.assertIs(imm.SERIES_OVERRIDES[s], imm.SERIES_OVERRIDES["KXRAINWKND"])
+            self.assertEqual(imm.SERIES_OVERRIDES[s], imm.replace(
+                imm.SERIES_OVERRIDES["KXRAINWKND"], size_mult=imm.WX_DAY_SIZE_MULT))
             self.assertTrue(imm.IncentiveMarketMaker._allowed(t))
             self.assertTrue(imm.move_breaker_on(s))
             self.assertIsNone(imm.size_test_arm(s))
@@ -39882,19 +39895,23 @@ class TestRainDayFamily(unittest.TestCase):
                 imm.load_rain_wknd()
             self.assertTrue(any(f"snow day {s}: leads off its snow fair, 1-99c" in x
                                 for x in lines), lines)
-            # its band, the kit's size and cutoff; Thanksgiving keeps the kit
+            # its band, DAY SERIES x2 and the kit's cutoff; Thanksgiving keeps
+            # the kit's band, at x2
             ov, kit = imm.SERIES_OVERRIDES[s], imm.SERIES_OVERRIDES["KXRAINWKND"]
             self.assertEqual((ov.price_min_cents, ov.price_max_cents), (1, 99))
             self.assertEqual((ov.size_mult, ov.cutoff_before_event_min),
-                             (kit.size_mult, kit.cutoff_before_event_min))
+                             (imm.WX_DAY_SIZE_MULT, kit.cutoff_before_event_min))
             self.assertEqual(imm.member_price_band(s, False), (1, 99))
-            self.assertIs(imm.SERIES_OVERRIDES["KXSNOWTHANKSGIVING"], kit)
+            self.assertEqual(imm.SERIES_OVERRIDES["KXSNOWTHANKSGIVING"],
+                             imm.replace(kit, size_mult=imm.WX_DAY_SIZE_MULT))
             self.assertEqual(imm.series_price_max("KXSNOWTHANKSGIVING"), 90)
-            # leads off the snow fair, with FAIR CLOSE; so does Thanksgiving (SNOW_DAY_LEAD)
-            imm._rain_wknd_state["markets"][t] = {"p": 0.089, "ts": time.time()}
+            # leads off the snow fair, with FAIR CLOSE; so does Thanksgiving
+            # (SNOW_DAY_LEAD) -- inside 14 days of 12/31 (THE FAIR FROM 14 DAYS)
+            near = utc(2026, 12, 24, 15).timestamp()
+            imm._rain_wknd_state["markets"][t] = {"p": 0.089, "ts": near}
             self.assertTrue(imm.snow_day_leads(s) and imm.in_fair_lead_series(s))
             self.assertTrue(imm.fair_close_series(s))
-            self.assertAlmostEqual(imm.fair_model_c(t, s, time.time()), 8.9)
+            self.assertAlmostEqual(imm.fair_model_c(t, s, near), 8.9)
             self.assertTrue(imm.in_fair_lead_series("KXSNOWTHANKSGIVING"))
             with mock.patch.object(imm, "SNOW_DAY_LEAD", False):  # named or not
                 self.assertTrue(imm.in_fair_lead_series(s))
@@ -39912,7 +39929,207 @@ class TestRainDayFamily(unittest.TestCase):
             with mock.patch.object(imm, "SNOW_DAY_FAIR_SERIES", frozenset()), \
                     mock.patch.object(imm, "SNOW_DAY_LEAD", False):
                 self.assertFalse(imm.in_fair_lead_series(s))
-                self.assertIsNone(imm.fair_model_c(t, s, time.time()))
+                self.assertIsNone(imm.fair_model_c(t, s, near))
+
+
+class TestWxDayRules1201(unittest.TestCase):
+    """Jack 2026-12-01, on KXRAINCHRISTMAS-25DEC26 / KXRAINNYE-31DEC26 (20 a
+    side, bids only) and KXSNOWCHRISTMAS-25DEC26 / KXSNOWNYE-31DEC26 (asks off
+    six cities): "rain on a specific day markets, shouldnt be capped by the
+    overall december cap. dont group them together"; the rain days' daily
+    rule: "remove this rule for days further out than 1 day"; "increase base
+    size to 2x for snow and rain"; "when 14 or more days, dont use fair just
+    rest on book. when less than 14 days out, use fair as gate"."""
+
+    R, S = "KXRAINCHRISTMAS", "KXSNOWCHRISTMAS"
+
+    def setUp(self):
+        p = mock.patch.dict(imm._rain_wknd_state, {
+            "mtime": 0.0, "markets": {}, "events": {},
+            "day_series": {self.R: {"sample": f"{self.R}-25DEC26-ATL"},
+                           self.S: {"sample": f"{self.S}-25DEC26-MSP", "kind": "snow"}},
+            "open_events": {f"{self.R}-25DEC26": {"sat": "2026-12-25", "days": 1},
+                            f"{self.S}-25DEC26": {"sat": "2026-12-25", "days": 1}}})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_rain_day_ask_is_not_cut_by_the_december_monthlies(self):
+        # the 12/01 book: December's monthlies short ~12,000 YES, -$2,400 at
+        # a 20c wetter move against the $1,000 cap
+        book = {f"KXRAINNYCM-26DEC-{k}": -1500.0 for k in range(1, 9)}
+        stress = imm.corr_group_stress(book, lambda t: 50.0)
+        self.assertLess(stress["rain:2026-12"]["up"], -imm.corr_cap("rain:2026-12"))
+        self.assertEqual(imm.corr_side_rooms("KXRAINNYCM-26DEC-9", 50.0, stress)[1], 0.0)
+        for t, mk in (("KXRAINCHRISTMAS-25DEC26-ATL", 39.5), ("KXRAINNYE-31DEC26-PIT", 51.5)):
+            self.assertEqual(imm.corr_side_rooms(t, mk, stress), (float("inf"), float("inf")), t)
+        # ...and a day's own book adds to no month's stress
+        self.assertNotIn("rain:2026-12", imm.corr_group_stress(
+            {"KXRAINCHRISTMAS-25DEC26-ATL": -5000.0}, lambda t: 40.0))
+        # the snow days are unchanged (still in snow:<month>)
+        self.assertEqual(imm.corr_groups("KXSNOWCHRISTMAS-25DEC26-DEN"), (("snow:2026-12", 1),))
+
+    def test_a_rain_day_more_than_a_day_out_takes_the_long_dated_windows(self):
+        w = imm._hour_window_mult
+        with mock.patch.object(imm, "SERIES_HOUR_MULTS",
+                               imm._parse_series_hour_mults("KXRAIN:19-1:0.5")), \
+                mock.patch.object(imm, "global_hour_mults", lambda d: {h: 3.0 for h in range(9)}), \
+                mock.patch.object(imm, "evening_hour_mults",
+                                  lambda d: {h: 1.5 for h in range(19, 24)}):
+            # 12/01, 24 days out: the quiet hours x3 and the evening x1.5 (it
+            # rested x1 and x0.5 as a daily)
+            self.assertTrue(imm.rain_day_far(self.R, utc(2026, 12, 1, 12)))
+            self.assertEqual(w(self.R, utc(2026, 12, 1, 12)), 3.0)        # 07:00 ET
+            self.assertEqual(w(self.R, utc(2026, 12, 2, 0, 30)), 1.5)     # 19:30 ET
+            self.assertEqual(w(self.R, utc(2026, 12, 1, 17)), 1.0)        # 12:00 ET
+            self.assertEqual(w(self.R, utc(2026, 12, 23, 12)), 3.0)       # two days out
+            # 12/24 ET, the day before its day: a daily again
+            self.assertFalse(imm.rain_day_far(self.R, utc(2026, 12, 24, 12)))
+            self.assertEqual(w(self.R, utc(2026, 12, 24, 12)), 1.0)
+            self.assertEqual(w(self.R, utc(2026, 12, 25, 0, 30)), 0.5)    # 19:30 ET 12/24
+            # IMM_RAIN_DAY_DAILY_DAYS=-1: a daily at every horizon, as before
+            with mock.patch.object(imm, "RAIN_DAY_DAILY_DAYS", -1):
+                self.assertEqual(w(self.R, utc(2026, 12, 1, 12)), 1.0)
+                self.assertEqual(w(self.R, utc(2026, 12, 2, 0, 30)), 0.5)
+            # the monthlies and the next-day dailies keep the daily rule; the
+            # snow days were never dailies
+            for s in ("KXRAINNYCM", "KXRAIN", self.S):
+                self.assertFalse(imm.rain_day_far(s, utc(2026, 12, 1, 12)), s)
+            self.assertEqual(w("KXRAINNYCM", utc(2026, 12, 2, 0, 30)), 0.5)
+            # a rain day the writer gave no day stays a daily
+            with mock.patch.dict(imm._rain_wknd_state, {"open_events": {}}):
+                self.assertFalse(imm.rain_day_far(self.R, utc(2026, 12, 1, 12)))
+                self.assertEqual(w(self.R, utc(2026, 12, 1, 12)), 1.0)
+        self.assertIn("RAIN_DAY_DAILY_DAYS", imm._CONFIG_CODE_KNOBS)
+
+    def test_the_day_series_join_at_x2(self):
+        self.assertEqual(imm.WX_DAY_SIZE_MULT, 2.0)
+        self.assertIn("WX_DAY_SIZE_MULT", imm._CONFIG_CODE_KNOBS)
+        r, s = "KXRAINHANUKKAH", "KXSNOWHANUKKAH"
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "rain_wknd_fair.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"markets": {}, "open_events": {}, "day_series": {
+                r: {"sample": f"{r}-04DEC26-NYC"},
+                s: {"sample": f"{s}-04DEC26-NYC", "kind": "snow"}}}, f)
+        for x in (r, s):
+            self.addCleanup(imm.SERIES_OVERRIDES.pop, x, None)
+        with mock.patch.object(imm, "RAIN_WKND_FILE", path), \
+                mock.patch.dict(imm._rain_wknd_state, {"mtime": 0.0, "day_series": {},
+                                                       "open_events": {}, "markets": {}}), \
+                mock.patch.object(imm, "log", lambda *a, **k: None):
+            imm.load_rain_wknd()
+            for x in (r, s):
+                self.assertEqual(imm.SERIES_OVERRIDES[x].size_mult, 2.0, x)
+                # on the family wire: rungs, caps and skew knees together
+                self.assertEqual(imm.applied_mention_mult(x), 2.0 * imm.size_test_mult(x), x)
+                self.assertEqual(imm.scaled_levels_at(x, 1.0),
+                                 [(k, max(1, int(n * 2.0 * imm.size_test_mult(x) + 0.5)))
+                                  for k, n in imm.series_levels(x)], x)
+            # the weekend family keeps its own size
+            self.assertEqual(imm.SERIES_OVERRIDES["KXRAINWKND"].size_mult,
+                             imm.RAINWKND_SIZE_MULT)
+
+    def test_the_fair_from_14_days(self):
+        self.assertEqual(imm.WX_DAY_FAIR_FROM_DAYS, 14)
+        self.assertIn("WX_DAY_FAIR_FROM_DAYS", imm._CONFIG_CODE_KNOBS)
+        t = f"{self.S}-25DEC26-MSP"
+        mk = imm._rain_wknd_state["markets"]
+        # 24 and 14 days out: no band (MSP's 36x37 book 15c under its 52c
+        # fair rests both sides), no fair to lead or close off
+        for now in (utc(2026, 12, 1, 15).timestamp(), utc(2026, 12, 11, 15).timestamp()):
+            mk[t] = {"p": 0.52, "ts": now}
+            self.assertTrue(imm.wx_day_fair_off(t, now))
+            self.assertIsNone(imm.fair_file_gate(self.S, t, now, 36, 37))
+            self.assertIsNone(imm.fair_model_c(t, self.S, now))
+        # ...nor a fail-closed stand-aside on a missing read
+        mk.pop(t)
+        self.assertIsNone(imm.fair_file_gate(self.S, t, utc(2026, 12, 1, 15).timestamp(), 36, 37))
+        # 13 days out (12/12 ET): the fair gates again -- the ask capped
+        now = utc(2026, 12, 12, 15).timestamp()
+        mk[t] = {"p": 0.52, "ts": now}
+        self.assertFalse(imm.wx_day_fair_off(t, now))
+        lab, why, inp, caps = imm.fair_file_gate(self.S, t, now, 36, 37)
+        self.assertEqual((lab, why), ("rain-wknd", ""))
+        self.assertTrue(inp["ask_bad"])
+        self.assertAlmostEqual(imm.fair_model_c(t, self.S, now), 52.0)
+        # the rain days the same; a market the writer gave no day reads its fair
+        r, now = f"{self.R}-25DEC26-ATL", utc(2026, 12, 1, 15).timestamp()
+        mk[r] = {"p": 0.40, "ts": now}
+        self.assertIsNone(imm.fair_file_gate(self.R, r, now, 37, 42))
+        with mock.patch.dict(imm._rain_wknd_state, {"open_events": {}}):
+            self.assertFalse(imm.wx_day_fair_off(r, now))
+            self.assertAlmostEqual(imm.fair_model_c(r, self.R, now), 40.0)
+        # IMM_WX_DAY_FAIR_FROM_DAYS=0: the fair at every horizon
+        with mock.patch.object(imm, "WX_DAY_FAIR_FROM_DAYS", 0):
+            self.assertFalse(imm.wx_day_fair_off(t, now))
+            self.assertEqual(imm.fair_file_gate(self.S, t, now, 36, 37)[0], "rain-wknd")
+        # a market off the weekend family never reads the switch
+        self.assertFalse(imm.wx_day_fair_off("KXRAINNYCM-26DEC-3", now))
+
+
+class TestWxDayFairFrom14DaysQuotes(unittest.TestCase):
+    """THE FAIR FROM 14 DAYS through the quote loop, on TestRainWkndGate's
+    weekend fixture with its writer's day set (open_events) relative to
+    today: a 30c fair under the 49x51 book."""
+
+    T = "KXRAINWKND-68OCT13-NYC"
+    EV = "KXRAINWKND-68OCT13"
+    _bump = 1
+    _bot, _quotes = TestCpiFairGate._bot, TestCpiFairGate._quotes
+
+    def setUp(self):
+        TestCpiFairGate.setUp(self)
+        imm._rain_wknd_state.update(mtime=0.0, markets={}, events={}, open_events={})
+        self.addCleanup(imm._rain_wknd_state.update, open_events={}, markets={})
+        try:
+            os.remove(imm.RAIN_WKND_FILE)
+        except FileNotFoundError:
+            pass
+        self.days = 30
+
+    def tearDown(self):
+        TestCpiFairGate.tearDown(self)
+
+    def _write(self, p=0.5, age_secs=0):
+        at = datetime.now(timezone.utc) - timedelta(seconds=age_secs)
+        day = (datetime.now(timezone.utc).astimezone(imm.ET).date()
+               + timedelta(days=self.days)).isoformat()
+        with open(imm.RAIN_WKND_FILE, "w", encoding="utf-8") as f:
+            json.dump({"markets": {self.T: {"event": self.EV, "p": p,
+                                            "fetched_at": at.isoformat()}},
+                       "open_events": {self.EV: {"sat": day, "days": 2}}}, f)
+        os.utime(imm.RAIN_WKND_FILE, (time.time(), time.time() + TestCpiFairGate._bump))
+        TestCpiFairGate._bump += 1
+        return imm.load_rain_wknd()
+
+    def test_the_book_from_14_days_the_gate_inside(self):
+        bot = self._bot()
+        stale = imm.RAIN_WKND_TTL_MIN * 60 + 5
+        # 30 days out: the bid 19c over the fair rests at the touch with the ask
+        self._write(p=0.30)
+        bot.run_cycle()
+        self.assertIn(("bid", 49), self._quotes(bot))
+        self.assertIn(("ask", 51), self._quotes(bot))
+        self.assertNotIn(self.T, bot._rain_monthly_stood)
+        # ...and a stale read changes nothing there
+        self._write(p=0.30, age_secs=stale)
+        bot.run_cycle()
+        self.assertEqual({s for s, _ in self._quotes(bot)}, {"bid", "ask"})
+        # 14 days out: still the book
+        self.days = 14
+        self._write(p=0.30)
+        bot.run_cycle()
+        self.assertEqual({s for s, _ in self._quotes(bot)}, {"bid", "ask"})
+        # 13 days out: the gate -- the bid capped at 40 sits behind the book
+        self.days = 13
+        self._write(p=0.30)
+        bot.run_cycle()
+        self.assertEqual({s for s, _ in self._quotes(bot)}, {"ask"})
+        # ...and a stale read stands it aside (fails closed, as before)
+        self._write(p=0.30, age_secs=stale)
+        bot.run_cycle()
+        self.assertEqual(self._quotes(bot), [])
+        self.assertIn(self.T, bot._rain_monthly_stood)
 
 
 class TestOpenRouterFairLead(unittest.TestCase):

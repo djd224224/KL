@@ -2022,9 +2022,12 @@ def _hour_window_mult(series: str, now_utc: datetime) -> float:
     # 19-1 ET halving matched it by prefix and rested the season at x1 every
     # evening. That window is the rain DAILIES' (the evening before the rain
     # day is informed by it); a November-March total has no such evening.
+    # Nor has a RAIN DAY more than a day out (rain_day_far, Jack 2026-12-01):
+    # it takes no daily rule at all -- no halving, the global windows below.
+    far_day = globals().get("rain_day_far", lambda s, n: False)(series, now_utc)
     for prefix, hours in SERIES_HOUR_MULTS:
         if series.startswith(prefix) and hour in hours \
-                and not rain_period_member(series):
+                and not rain_period_member(series) and not far_day:
             return hours[hour]
     # sports ladders / escalators: one flat value at every hour (2026-10-06)
     # -- and the NFL head-to-head family, sized as the ladders (2026-10-12)
@@ -2038,7 +2041,7 @@ def _hour_window_mult(series: str, now_utc: datetime) -> float:
     # (gas dailies at 8-9am ET fill at 0.093/contract-hour, 3.2c lost per
     # fill; rain 11.8c). Their per-series windows above still apply, and the
     # QUIET_DAILY members take the global window's quiet hours (2026-10-06).
-    if is_daily_series(series):
+    if is_daily_series(series) and not far_day:
         if quiet_daily_member(series):
             return global_hour_mults(et.date()).get(hour, 1.0)
         return 1.0
@@ -3837,6 +3840,46 @@ def _corr_wx_month(seg: str) -> Optional[str]:
     return None
 
 
+# RAIN ON A SPECIFIC DAY IS NO MONTH'S (Jack 2026-12-01: "rain on a specific
+# day markets, shouldnt be capped by the overall december cap. dont group
+# them together"). On 12/01 the December monthlies' net short of 12,274 YES
+# (-$2,097 on a 20c wetter move, over the $1,000 cap) took every ask off
+# KXRAINCHRISTMAS-25DEC26 and KXRAINNYE-31DEC26 (79 markets) though those
+# books held no position. A rain market on one day or a short span -- a
+# daily (KXRAIN-26OCT01, KXRAINDNYC-261031), a weekend (KXRAINWKND-26DEC05),
+# a holiday or election day (KXRAINCHRISTMAS-25DEC26), a storm's two days
+# (KXRAINSNYC-03OCT26-04OCT26, KXRAINONT-27FEB27-27FEB27) -- joins no group;
+# the month totals (KXRAINLAXM-26DEC) and a season or month span (KXRAINNAPAM-
+# 01DEC26-31DEC26) keep rain:<month>. A span is read day first (03OCT26);
+# one that does not parse so stays grouped.
+CORR_RAIN_DAY_SPAN_DAYS = 7
+
+
+def _corr_ddmonyy(seg: str) -> Optional[date]:
+    m = _CORR_DDMONYY_RE.fullmatch(seg)
+    if not (m and m.group(2) in _CORR_MONTHS):
+        return None
+    try:
+        return date(2000 + int(m.group(3)), _CORR_MONTHS[m.group(2)], int(m.group(1)))
+    except ValueError:
+        return None
+
+
+def corr_rain_on_days(p: List[str]) -> bool:
+    """Is this KXRAIN ticker (split on "-") rain on a specific day or a
+    span of at most CORR_RAIN_DAY_SPAN_DAYS days, not a month or season total?"""
+    seg = p[1] if len(p) > 1 else ""
+    if _CORR_YYMMDD_RE.fullmatch(seg):
+        return True                      # a daily: 261031
+    m = _CORR_DDMONYY_RE.fullmatch(seg)
+    if not (m and m.group(2) in _CORR_MONTHS):
+        return False                     # a month (26DEC) or another shape
+    if len(p) > 2 and _CORR_DDMONYY_RE.fullmatch(p[2]):
+        a, b = _corr_ddmonyy(seg), _corr_ddmonyy(p[2])
+        return a is not None and b is not None and 0 <= (b - a).days <= CORR_RAIN_DAY_SPAN_DAYS
+    return True                          # one day: 25DEC26 / 26OCT01
+
+
 def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
     """The correlated-exposure groups a market belongs to, each with the sign of
     its YES against the group's factor (+1 moves with it, -1 against); () for
@@ -3880,6 +3923,8 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
         return ((f"precip:{mo}", 1),) if mo else ()
     if s.startswith("KXRAIN"):
         if rain_daily_intl_series(s):    # a non-US station: another sky
+            return ()
+        if corr_rain_on_days(p):         # a day's rain is no month's
             return ()
         mo = _corr_wx_month(p[1])
         return ((f"rain:{mo}", 1),) if mo else ()
@@ -17014,6 +17059,8 @@ _CONFIG_CODE_KNOBS = (
     # monthly rain gate (2026-10-01); model knobs ride in its file's "model"
     "SNOW_DAY_FAIR_SERIES", "SNOW_DAY_FAIR_PRICE_MIN",       # KXSNOWNYE (2026-11-27)
     "SNOW_DAY_FAIR_PRICE_MAX", "SNOW_DAY_LEAD",            # every snow day (2026-11-27)
+    "WX_DAY_SIZE_MULT", "WX_DAY_FAIR_FROM_DAYS",           # rain + snow days (2026-12-01)
+    "RAIN_DAY_DAILY_DAYS",
     "RAIN_MONTHLY_ENABLE", "RAIN_MONTHLY_TOL_CENTS", "RAIN_MONTHLY_TTL_MIN",
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
     "RAIN_MONTHLY_ONE_SIDE", "RAIN_MONTHLY_BUY_ONLY",
@@ -20902,6 +20949,79 @@ def rain_wknd_series(series: str) -> bool:
     return RAIN_WKND_ENABLE and (series in RAIN_WKND_SERIES or rain_day_series(series))
 
 
+# DAY SERIES x2 (Jack 2026-12-01: "increase base size to 2x for snow and
+# rain", on KXRAINCHRISTMAS / KXRAINNYE / KXSNOWCHRISTMAS / KXSNOWNYE at 20
+# contracts a side): every day series the writer finds, rain or snow, joins
+# the weekend family's override at this size_mult on the family wire --
+# rungs, per-market and per-event caps and the skew knees together. The
+# weekend family itself (RAINWKND_SIZE_MULT) and the named election-day rain
+# keep theirs. IMM_WX_DAY_SIZE_MULT=1 reverts at the bot's next start.
+WX_DAY_SIZE_MULT = _env_float("IMM_WX_DAY_SIZE_MULT", 2.0)
+# THE FAIR FROM 14 DAYS (Jack 2026-12-01: "when 14 or more days, dont use
+# fair just rest on book. when less than 14 days out, use fair as gate"). On
+# 12/01, 24 and 30 days out, the snow fair was the station's climatology
+# alone (no model weight that far out) and kept the asks off 6 snow-day
+# cities whose books sat 10-15c under it (KXSNOWCHRISTMAS-25DEC26-MSP 36x37
+# on a 52c fair). A weekend-family market (weekend, rain day, snow day)
+# whose first day is WX_DAY_FAIR_FROM_DAYS or more ET calendar days away
+# reads no fair: no band, no FAIR LEAD, no FAIR CLOSE, no fail-closed stand-
+# aside on a missing read -- it rests on the book like any plain market.
+# Inside that it takes the fair as before. A market whose day the writer
+# has not given reads its fair. IMM_WX_DAY_FAIR_FROM_DAYS=0: the fair at
+# every horizon.
+WX_DAY_FAIR_FROM_DAYS = _env_int("IMM_WX_DAY_FAIR_FROM_DAYS", 14)
+# RAIN DAYS ARE DAILIES FOR THEIR LAST DAY ONLY (Jack 2026-12-01: "remove
+# this rule for days further out than 1 day"). The KXRAIN prefix made a
+# rain-day series a daily: never the global quiet-hours window (0-8 ET x3),
+# and the KXRAIN 19-1 ET halving, built for the next-day dailies whose
+# evening fills read tomorrow's forecast. KXRAINCHRISTMAS rested 20 a side
+# 24 days out and 10 every evening, and 20 of KXRAINNYE's 51 cities sat
+# under the $1 payout floor. A rain-day series (rain_day_series, not a snow
+# one: those were never dailies) whose nearest open event is more than
+# RAIN_DAY_DAILY_DAYS ET calendar days out takes the long-dated windows
+# instead; from the day before its day, the daily rule again. The other
+# daily uses (Saturday x2, yield size, join-ahead) are unchanged.
+# IMM_RAIN_DAY_DAILY_DAYS=-1: a daily at every horizon, as before.
+RAIN_DAY_DAILY_DAYS = _env_int("IMM_RAIN_DAY_DAILY_DAYS", 1)
+
+
+def wx_day_event_first_day(event: str) -> Optional[date]:
+    """The first day of a weekend-family event as its writer reads it from the
+    market's rules (open_events "sat"), or None."""
+    e = _rain_wknd_state.get("open_events", {}).get(event) or {}
+    try:
+        return date.fromisoformat(str(e.get("sat")))
+    except (TypeError, ValueError):
+        return None
+
+
+def wx_day_days_out(event: str, now_utc: datetime) -> Optional[int]:
+    """ET calendar days from today to the event's first day (0 on the day)."""
+    d = wx_day_event_first_day(event)
+    return None if d is None else (d - now_utc.astimezone(ET).date()).days
+
+
+def wx_day_fair_off(ticker: str, now_ts: float) -> bool:
+    """THE FAIR FROM 14 DAYS: a weekend-family market at least
+    WX_DAY_FAIR_FROM_DAYS days from its first day, which reads no fair."""
+    if WX_DAY_FAIR_FROM_DAYS <= 0 or not rain_wknd_series(series_of(ticker)):
+        return False
+    n = wx_day_days_out("-".join(ticker.split("-")[:2]),
+                        datetime.fromtimestamp(now_ts, timezone.utc))
+    return n is not None and n >= WX_DAY_FAIR_FROM_DAYS
+
+
+def rain_day_far(series: str, now_utc: datetime) -> bool:
+    """RAIN DAYS ARE DAILIES FOR THEIR LAST DAY ONLY: a rain-day series whose
+    nearest open event is more than RAIN_DAY_DAILY_DAYS days out."""
+    if RAIN_DAY_DAILY_DAYS < 0 or not rain_day_series(series) or snow_day_series(series):
+        return False
+    outs = [wx_day_days_out(ev, now_utc) for ev in _rain_wknd_state.get("open_events", {})
+            if ev.split("-")[0] == series]
+    outs = [n for n in outs if n is not None]
+    return bool(outs) and min(outs) > RAIN_DAY_DAILY_DAYS
+
+
 def load_rain_wknd() -> int:
     """Hot-reload RAIN_WKND_FILE by mtime (the rain loader), with its auto day
     series and its open events' windows (AUTO DAY SERIES)."""
@@ -20923,7 +21043,9 @@ def _load_rain_day_meta() -> None:
             if isinstance(v, dict)} if RAIN_DAY_AUTO else {}
     for s in sorted(set(auto) - set(_rain_wknd_state["day_series"])):
         if s not in SERIES_OVERRIDES and "KXRAINWKND" in SERIES_OVERRIDES:
-            SERIES_OVERRIDES[s] = SERIES_OVERRIDES["KXRAINWKND"]
+            # (DAY SERIES x2: its own copy at WX_DAY_SIZE_MULT)
+            SERIES_OVERRIDES[s] = replace(SERIES_OVERRIDES["KXRAINWKND"],
+                                          size_mult=WX_DAY_SIZE_MULT)
         log(f"[IMM] {'snow' if auto[s].get('kind') == 'snow' else 'rain'} day {s}: "
             f"joins the weekend family on its contract (e.g. {auto[s].get('sample')})")
         # (SNOW FAIR BY SERIES: its own band over the kit's)
@@ -21774,6 +21896,8 @@ def fair_file_gate(series: str, ticker: str, now_ts: float,
     if cpi_fair_series(series):
         return ("cpi-fair",) + cpi_fair_gate(ticker, now_ts, ext_bid, ext_ask)
     if rain_wknd_series(series):
+        if wx_day_fair_off(ticker, now_ts):      # (THE FAIR FROM 14 DAYS: the book)
+            return None
         return ("rain-wknd",) + rain_wknd_gate(ticker, now_ts, ext_bid, ext_ask)
     if rt_fair_series(series):
         return ("rt-fair",) + rt_fair_gate(ticker, now_ts, ext_bid, ext_ask)
@@ -31846,6 +31970,8 @@ def fair_model_c(ticker: str, series: str, now_ts: float,
         r = ca_array_lead_p(ticker, now_ts)
         return None if r is None else r[2] * 100.0
     if rain_wknd_series(series):
+        if wx_day_fair_off(ticker, now_ts):      # (THE FAIR FROM 14 DAYS: no lead, no close)
+            return None
         e = _rain_wknd_state["markets"].get(ticker)
         if e is None or now_ts - e["ts"] > RAIN_WKND_TTL_MIN * 60:
             return None
@@ -48608,8 +48734,10 @@ class IncentiveMarketMaker:
             # (a listed wave market runs LONE_REF_PVD_MODE, "on": Jack 2026-11-08)
             lr_mode = (LONE_REF_PVD_MODE if pvd is not None and LONE_REF_PVD_MODE
                        in ("on", "dry", "off") else LONE_REF_GUARD_MODE)
+            # (a weather day market resting on the book, THE FAIR FROM 14
+            # DAYS, has no fair to leave it out for)
             lr_guard = (lr_mode in ("on", "dry")
-                        and lone_ref_series(meta.series))
+                        and (lone_ref_series(meta.series) or wx_day_fair_off(t, now_ts)))
             lr_bait = bait_series(meta.series)
             if LADDER_MODE == "atref" and (lr_guard or lr_bait):
                 lr_on = (lr_guard and lr_mode == "on") or (
@@ -48632,7 +48760,7 @@ class IncentiveMarketMaker:
             af_mode = (ALONE_FRONT_PVD_MODE if pvd is not None and ALONE_FRONT_PVD_MODE
                        in ("on", "dry", "off") else ALONE_FRONT_MODE)
             if (af_mode in ("on", "dry") and LADDER_MODE == "atref"
-                    and lone_ref_series(meta.series)):
+                    and (lone_ref_series(meta.series) or wx_day_fair_off(t, now_ts))):
                 _af_pos = own_pos if coexist else pos
                 af_b, af_a = self._alone_front_check(
                     t, meta, yes_levels, no_levels, own_in_book, now_ts,
@@ -48744,7 +48872,8 @@ class IncentiveMarketMaker:
             # not there -- the series' own cap and skew judge the excess only
             skew_b = skew_a = cap_pos
             if FAIR_LEAD_INV_QUOTE and in_fair_lead_series(meta.series) \
-                    and not home_lead_off(meta.series):
+                    and not home_lead_off(meta.series) \
+                    and not wx_day_fair_off(t, now_ts):     # (no lead: the plain skew)
                 _xs = cap_pos - max(-FAIR_LEAD_MAX_POSITION,
                                     min(FAIR_LEAD_MAX_POSITION, cap_pos))
                 _base = series_max_position(meta.series, now_utc)
