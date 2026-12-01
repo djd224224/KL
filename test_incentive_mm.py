@@ -9809,12 +9809,29 @@ class TestEventLongshotCut(unittest.TestCase):
     def test_defaults(self):
         self.assertEqual(imm.LONGSHOT_FAMILIES, frozenset((
             "Sports & awards", "Politics & approval", "Elections", "Weather & quakes")))
-        self.assertEqual((imm.LONGSHOT_BID_BELOW, imm.LONGSHOT_ASK_FROM), (30.0, 70.0))
+        # the bid half off since 2026-11-30 (Jack: "Undo the bid"): 0 = no mid under it
+        self.assertEqual((imm.LONGSHOT_BID_BELOW, imm.LONGSHOT_ASK_FROM), (0.0, 70.0))
         for k in ("LONGSHOT_MULT", "LONGSHOT_BID_BELOW", "LONGSHOT_ASK_FROM",
                   "LONGSHOT_FAMILIES"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
 
+    def test_bids_uncut_asks_still_cut_by_default(self):
+        """Jack 2026-11-30 "Undo the bid": cheap-YES bids rest whole, the
+        cheap-NO asks keep the cut"""
+        f = imm.longshot_side_mults
+        for mid in (0.5, 1.0, 12.0, 29.5, 30.0, 50.0, 69.5):
+            self.assertEqual(f("KXNBAGAME", mid), (1.0, 1.0), mid)
+        self.assertEqual(f("KXSENATE", 70.0), (1.0, 0.75))
+        self.assertEqual(f("KXRAIN", 95.0), (1.0, 0.75))
+        now = utc(2026, 12, 1, 15, 0)
+        self.assertEqual(imm.side_size_mults("KXNBAGAME-26OCT23LALGSW-LAL", now, 20.0),
+                         (1.0, 1.0))
+        self.assertEqual(imm.side_size_mults("KXNBAGAME-26OCT23LALGSW-LAL", now, 80.0),
+                         (1.0, 0.75))
+
     def test_the_side_buying_the_cheap_contract_shrinks(self):
+        # the mechanism, with the bid half put back (IMM_LONGSHOT_BID_BELOW=30)
+        self.enterContext(mock.patch.object(imm, "LONGSHOT_BID_BELOW", 30.0))
         f = imm.longshot_side_mults
         self.assertEqual(f("KXNBAGAME", 12.0), (0.75, 1.0))     # cheap YES: bids
         self.assertEqual(f("KXNBAGAME", 29.5), (0.75, 1.0))
@@ -9829,6 +9846,7 @@ class TestEventLongshotCut(unittest.TestCase):
             self.assertEqual(f("KXNBAGAME", 12.0), (1.0, 1.0))
 
     def test_rides_side_size_mults_with_a_mid(self):
+        self.enterContext(mock.patch.object(imm, "LONGSHOT_BID_BELOW", 30.0))
         now = utc(2026, 10, 23, 15, 0)
         self.assertEqual(imm.side_size_mults("KXNBAGAME-26OCT23LALGSW-LAL", now, 20.0),
                          (0.75, 1.0))
@@ -26530,6 +26548,7 @@ class TestTrumpWeeklyPilot(unittest.TestCase):
         self.enterContext(mock.patch.object(
             imm, "FAMILY_SIDE_LEANS", imm._family_lean_spec(imm._DEFAULT_FAMILY_SIDE_LEANS)))
         self.enterContext(mock.patch.object(imm, "LONGSHOT_MULT", 0.75))
+        self.enterContext(mock.patch.object(imm, "LONGSHOT_BID_BELOW", 30.0))
         self.enterContext(mock.patch.object(
             imm, "LONGSHOT_FAMILIES", frozenset({"Sports & awards"})))
         with mock.patch.object(imm, "series_family", lambda s: "Other mentions"):

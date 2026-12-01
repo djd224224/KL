@@ -22562,8 +22562,20 @@ def rt_winner_side(ticker: str, side: str) -> bool:
 # series_family (the dashboard's, as the side leans); the mid is the
 # external touches' in the quote loop, the selection's mid in the estimates.
 # IMM_LONGSHOT_MULT=1 turns it off. The 11/05 side-leans email reports it.
+# THE BID HALF IS OFF since 2026-11-30 (Jack: "Undo the bid", on that day's
+# re-score of every side lean): over 10/31-11/30 (the dashboard's 6,296 maker
+# fills, to settlement or the mark) the cut fills lost LESS than the rest,
+# -1.4c a contract against -5.3c (event-clustered 90% CI of the gap
+# +1.5..+5.1c, both halves of the month), and the bids under 30c were the
+# event families' best fills: -0.6c a contract on 322k contracts (90% CI
+# -2.6..+0.1c; Elections 297k at -0.4c) against -3.6c for bids at other
+# prices. Undoing it was modelled at ~$22/day more trading cost (linear in
+# size) for a third more size on those bids' rewards, not measured. The ask
+# half stays: asks at 70c+ lost -7.0c (-8.5..-5.0c), Elections -7.4c against
+# -3.7c for its other asks. LONGSHOT_BID_BELOW 0 = no YES mid is under it;
+# IMM_LONGSHOT_BID_BELOW=30 puts the bid half back.
 LONGSHOT_MULT = _env_float("IMM_LONGSHOT_MULT", 0.75)
-LONGSHOT_BID_BELOW = _env_float("IMM_LONGSHOT_BID_BELOW", 30.0)
+LONGSHOT_BID_BELOW = _env_float("IMM_LONGSHOT_BID_BELOW", 0.0)    # 30 until 2026-11-30
 LONGSHOT_ASK_FROM = _env_float("IMM_LONGSHOT_ASK_FROM", 70.0)
 LONGSHOT_FAMILIES = frozenset(f.strip() for f in os.environ.get(
     "IMM_LONGSHOT_FAMILIES",
@@ -54317,7 +54329,9 @@ class IncentiveMarketMaker:
                    if RT_WINNER_KNEE else "off"))
         if LONGSHOT_MULT != 1.0 and LONGSHOT_FAMILIES:
             log(f"event long-shot cut (2026-10-22): {', '.join(sorted(LONGSHOT_FAMILIES))} -- "
-                f"bids x{LONGSHOT_MULT:g} while the YES mid is under {LONGSHOT_BID_BELOW:g}c, "
+                + (f"bids x{LONGSHOT_MULT:g} while the YES mid is under {LONGSHOT_BID_BELOW:g}c, "
+                   if LONGSHOT_BID_BELOW > 0 else
+                   "bids uncut (the bid half off since 2026-11-30), ") +
                 f"asks x{LONGSHOT_MULT:g} while it is {LONGSHOT_ASK_FROM:g}c or more; "
                 f"report email 2026-11-05")
         _st0, _st1 = size_test_window()
