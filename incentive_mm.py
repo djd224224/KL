@@ -11875,6 +11875,27 @@ CHEAP_CAP_UNWIND = os.environ.get("IMM_CHEAP_CAP_UNWIND", "on").strip().lower() 
 # on a rung hovering at the 1% bar never latches an unwind). From then on it is
 # the at-cap unwind, latched until flat. IMM_CHEAP_NEAR_CAP_FRAC=0 turns it off.
 CHEAP_NEAR_CAP_FRAC = _env_float("IMM_CHEAP_NEAR_CAP_FRAC", 0.5)
+# THE CHEAP UNWIND AT THE MARKET (Jack 2026-11-30: "KXFRENCHPRES-27 for cheap
+# books unwinding, doesnt need to be breakeven allow it to sit at the market if
+# earning rewards"). The French presidency's 12 cheap books in their at-cap
+# unwind held 0.3-1.1c YES against books at 0.1x0.2-0.3x0.4 on 11/30 (about
+# $820 at cost, $330 at the mid): the breakeven ask sat over the market, so it
+# neither filled nor earned. For an EVENT named here the unwind joins the best
+# external price on its reducing side with UNWIND_NO_LEAD_MIN+ contracts --
+# past the average cost; never leading, never crossing -- WHILE that order
+# earns: a program (a target), the other side reaching target, and the whole
+# position there scoring CHEAP_MIN_SHARE of its side (the rung's own test,
+# cheap_side_quote). Otherwise it rests at breakeven or better, as before.
+# IMM_CHEAP_UNWIND_AT_MARKET="" turns it off; a comma list of events replaces it.
+CHEAP_UNWIND_AT_MARKET = frozenset(
+    e.strip() for e in os.environ.get("IMM_CHEAP_UNWIND_AT_MARKET", "KXFRENCHPRES-27").split(",")
+    if e.strip())
+
+
+def cheap_unwind_at_market(ticker: str) -> bool:
+    """A cheap market whose unwind may sit at the market (CHEAP_UNWIND_AT_MARKET,
+    by its event)."""
+    return ticker.rsplit("-", 1)[0] in CHEAP_UNWIND_AT_MARKET
 
 
 def cheap_path() -> str:
@@ -12074,7 +12095,9 @@ def cheap_unwind_quote(ticker: str, side: str, pos: float, avg: Optional[float],
                        yes_exact: List[List[float]], no_exact: List[List[float]],
                        own_exact: List[Tuple[str, float, float]],
                        ext_bid: Optional[float], ext_ask: Optional[float],
-                       step: Optional[float] = None) -> Tuple[Optional["Quote"], dict]:
+                       step: Optional[float] = None, at_market: bool = False,
+                       target: float = 0.0, df: float = 0.0
+                       ) -> Tuple[Optional["Quote"], dict]:
     """THE $100 STOP's unwind for a cheap market the bot holds on its own side
     (`pos`, the bot's own YES position; `avg` its average cost, YES cents): ONE
     order of the whole position on the reducing side -- a YES ask while long
@@ -12083,7 +12106,13 @@ def cheap_unwind_quote(ticker: str, side: str, pos: float, avg: Optional[float],
     its side holding UNWIND_NO_LEAD_MIN+ contracts (it joins that price when it
     beats breakeven), never crossing the other side's best; on the 0.1c grid
     of a sub-penny market, else whole cents. None (and why) when flat on that
-    side or with no average."""
+    side or with no average.
+
+    `at_market` (CHEAP_UNWIND_AT_MARKET, 2026-11-30): when that external price
+    is worse than breakeven, the order joins it instead WHILE it earns there --
+    `target` (the program's, 0 = none) is set, the other side reaches it, and
+    the whole position scores CHEAP_MIN_SHARE of its side (`df` the program's
+    discount factor), on the market's exact book; else breakeven as above."""
     held = pos if side == "yes" else -pos
     rside = "ask" if side == "yes" else "bid"
     info: dict = {"side": side, "unwind": rside, "held": held, "avg": avg}
@@ -12114,6 +12143,9 @@ def cheap_unwind_quote(ticker: str, side: str, pos: float, avg: Optional[float],
             p = (math.ceil(round(float(ea) / g, 6) - 1e-6) - 1) * g
     p = round(p, 2)
     info.update(px=p, best_bid=eb, best_ask=ea, join=na if rside == "ask" else nb)
+    if at_market:
+        p = _cheap_unwind_market_px(p, rside, be, n, info, yes_exact, no_exact,
+                                    own_exact, eb, ea, g, target, df)
     if not 0 < p < 100:
         info["why"] = f"no price inside 0-100c ({p:g}c)"
         return None, info
@@ -12121,6 +12153,76 @@ def cheap_unwind_quote(ticker: str, side: str, pos: float, avg: Optional[float],
         return Quote(ticker, rside, int(round(p)), n), info
     bucket = math.ceil(p) if rside == "ask" else math.floor(p)
     return Quote(ticker, rside, int(bucket), n, price_exact=p), info
+
+
+def _cheap_unwind_market_px(p: float, rside: str, be: float, n: int, info: dict,
+                            yes_exact: List[List[float]], no_exact: List[List[float]],
+                            own_exact: List[Tuple[str, float, float]],
+                            eb: Optional[float], ea: Optional[float], g: float,
+                            target: float, df: float) -> float:
+    """THE CHEAP UNWIND AT THE MARKET (CHEAP_UNWIND_AT_MARKET): the unwind's
+    price -- `p`, its breakeven-or-better price, unless the best external price
+    on its side with real size (info["join"]) is worse than breakeven `be` and
+    the whole position (`n`) there earns: a program `target`, the other side
+    reaching it, and CHEAP_MIN_SHARE of its own side scored on the exact book
+    (one tick = 0.1c on a sub-penny market, 1c otherwise). Notes why in
+    info["at_market_why"] when it stays at `p`."""
+    info["breakeven"] = be
+    join = info.get("join")
+    if join is None:
+        info["at_market_why"] = "no external price with real size to join"
+        return p
+    join = float(join)
+    if (rside == "ask" and join >= be - 1e-9) or (rside == "bid" and join <= be + 1e-9):
+        info["at_market_why"] = "the market is at breakeven or better"
+        return p
+    if not (yes_exact or no_exact):
+        info["at_market_why"] = "no exact book to score it on"
+        return p
+    if not target or float(target) <= 0:
+        info["at_market_why"] = "no program (nothing to earn)"
+        return p
+    if rside == "ask":
+        pm = math.ceil(round(join / g, 6) - 1e-6) * g
+        if eb is not None and pm <= float(eb) + 1e-9:           # never crosses the bid
+            pm = (math.floor(round(float(eb) / g, 6) + 1e-6) + 1) * g
+    else:
+        pm = math.floor(round(join / g, 6) + 1e-6) * g
+        if ea is not None and pm >= float(ea) - 1e-9:           # never crosses the ask
+            pm = (math.ceil(round(float(ea) / g, 6) - 1e-6) - 1) * g
+    pm = round(pm, 2)
+    if not 0 < pm < 100:
+        info["at_market_why"] = f"no price inside 0-100c ({pm:g}c)"
+        return p
+    # scored the rung's way: a YES ask rests as a NO bid at 100 - price
+    mine_x, other_x = _cheap_exact_sides(yes_exact, no_exact, own_exact,
+                                         "no" if rside == "ask" else "yes")
+    unit = 10.0 if g < 1.0 else 1.0
+
+    def _walk(levels: Dict[float, float]) -> Dict[int, float]:
+        w: Dict[int, float] = {}
+        for pr, q in levels.items():
+            k = int(round(float(pr) * unit))
+            w[k] = w.get(k, 0.0) + float(q)
+        return w
+    k0 = int(round(((100.0 - pm) if rside == "ask" else pm) * unit))
+    walk = _walk(mine_x)
+    walk[k0] = walk.get(k0, 0.0) + n
+    share, ok_mine = _side_share(sorted(walk.items(), key=lambda kv: -kv[0]),
+                                 {k0: float(n)}, float(target), float(df))
+    _, ok_other = _side_share(sorted(_walk(other_x).items(), key=lambda kv: -kv[0]),
+                              {}, float(target), float(df))
+    info["at_market_share"] = round(share, 4)
+    if not ok_other:
+        info["at_market_why"] = "the other side is under target (the snapshot pays nobody)"
+        return p
+    if not ok_mine or share <= 0 or share < CHEAP_MIN_SHARE:
+        info["at_market_why"] = (f"it would score {share * 100:.1f}% of its side (under "
+                                 f"{CHEAP_MIN_SHARE * 100:g}%)" if ok_mine and share > 0
+                                 else "it would be out of the scored walk")
+        return p
+    info.update(px=pm, at_market=True)
+    return pm
 
 
 def inventory_reserve_usd(ticker: str, pos: float, avg: Optional[float]) -> float:
@@ -16660,6 +16762,7 @@ _CONFIG_CODE_KNOBS = (
     "POLITICS_NEWS_MIN_CT", "POLITICS_NEWS_WINDOW_MIN", "POLITICS_NEWS_TAKER_SHARE",
     "POLITICS_NEWS_HOLD_FRAC", "POLITICS_NEWS_LOOKBACK_DAYS", "POLITICS_NEWS_FILL_MIN_CT",
     "POLITICS_NEWS_PAUSE_H",                      # a 3h pause, not out for good (2026-11-30)
+    "CHEAP_UNWIND_AT_MARKET",                     # cheap unwinds at the market while earning (2026-11-30)
     # ...and its election headcount votes' pause (2026-11-30)
     "ELECTION_HEADCOUNT_NEWS", "ELECTION_HEADCOUNT_PAUSE_H",
     "ELECTION_HEADCOUNT_SERIES", "ELECTION_HEADCOUNT_PATTERNS",
@@ -44266,7 +44369,13 @@ class IncentiveMarketMaker:
             log(f"{head}; no unwind ({info.get('why')})")
             return
         px = q.price_exact if q.price_exact is not None else q.price_cents
-        log(f"{head}; unwinding {q.book_side.upper()} {q.count} @ {px:g}c at breakeven or better"
+        where = ("at the market (it scores "
+                 f"{float(info.get('at_market_share') or 0) * 100:.1f}% of its side; breakeven "
+                 f"{float(info.get('breakeven') or 0):.2f}c)" if info.get("at_market")
+                 else "at breakeven or better"
+                 + (f" (not at the market: {info['at_market_why']})"
+                    if info.get("at_market_why") and "breakeven" in info else ""))
+        log(f"{head}; unwinding {q.book_side.upper()} {q.count} @ {px:g}c {where}"
             f"{' (dry: not placed)' if CHEAP_MODE != 'on' else ''} (book "
             f"{info.get('best_bid')}x{info.get('best_ask')}c)")
 
@@ -49102,7 +49211,10 @@ class IncentiveMarketMaker:
                         _cq, _ci = cheap_unwind_quote(
                             t, _cs, own_pos, _cavg, *orderbook_exact_levels(ob),
                             own_exact_by_ticker.get(t, []) if self.live else [],
-                            ext_bid, ext_ask, step=meta.price_step)
+                            ext_bid, ext_ask, step=meta.price_step,
+                            # AT THE MARKET while it earns (CHEAP_UNWIND_AT_MARKET)
+                            at_market=cheap_unwind_at_market(t),
+                            target=meta.target_size or 0.0, df=meta.discount_factor or 0.0)
                     except Exception as e:  # never costs the cycle: nothing rests
                         _cq, _ci = None, {"why": f"unwind failed ({e!r})"}
                     _ci["exposure"] = _cexp

@@ -49530,6 +49530,54 @@ class TestCheapSideBooks(unittest.TestCase):
             self.assertIsNone(q)
             self.assertIn(why, info["why"])
 
+    def test_the_unwind_at_the_market_while_it_earns(self):
+        """Jack 2026-11-30: "KXFRENCHPRES-27 for cheap books unwinding, doesnt need
+        to be breakeven allow it to sit at the market if earning rewards" -- GATT
+        long 10,000 YES at 1c, the book 0.5x0.7: the breakeven ask sat at 1c"""
+        X = lambda q: None if q is None else (q.book_side, q.price_cents, q.price_exact, q.count)
+
+        def u(pos, avg, ye, ne, side="yes", am=True, target=1000.0, df=0.5):
+            return imm.cheap_unwind_quote(self.T, side, pos, avg, [list(x) for x in ye],
+                                          [list(x) for x in ne], [], None, None, step=0.001,
+                                          at_market=am, target=target, df=df)
+        gatt_y = [(0.5, 4400.0), (0.4, 44198.0)]
+        gatt_n = [(99.3, 10583.0), (99.2, 6705.0), (99.1, 400.0)]      # YES asks 0.7 / 0.8 / 0.9
+        q, info = u(10000, 1.0, gatt_y, gatt_n)
+        self.assertEqual(X(q), ("ask", 1, 0.7, 10000))                # joins the 0.7 ask, under cost
+        self.assertTrue(info["at_market"])
+        self.assertEqual(info["breakeven"], 1.0)
+        self.assertGreater(info["at_market_share"], 0.4)              # 10,000 beside 10,583 at the best
+        # not named: at cost, as before
+        self.assertEqual(X(u(10000, 1.0, gatt_y, gatt_n, am=False)[0]), ("ask", 1, None, 10000))
+        # it stays at cost when it would not earn there
+        for kw, ne, ye, why in (
+                ({"target": 0.0}, gatt_n, gatt_y, "no program"),
+                ({}, [(99.3, 5000000.0)], gatt_y, "under 1%"),      # 0.2% of a 5M pile
+                ({}, gatt_n, [(0.5, 100.0)], "other side is under target")):
+            q, info = u(10000, 1.0, ye, ne, **kw)
+            self.assertEqual(X(q), ("ask", 1, None, 10000), why)
+            self.assertIn(why, info["at_market_why"])
+            self.assertNotIn("at_market", info)
+        # the market over cost: it joins it, as before (better than breakeven)
+        q, info = u(10000, 1.0, [(1.5, 3000.0)], [(98.4, 5000.0)])
+        self.assertEqual(X(q), ("ask", 2, 1.6, 10000))
+        self.assertIn("breakeven or better", info["at_market_why"])
+        # holding NO (short YES at 99c), the best bid 99.5c over cost: it joins it
+        q, info = u(-5000, 99.0, [(99.5, 3000.0)], [(0.4, 5000.0)], side="no")
+        self.assertEqual(X(q), ("bid", 99, 99.5, 5000))
+        self.assertTrue(info["at_market"])
+        self.assertEqual(X(u(-5000, 99.0, [(99.5, 3000.0)], [(0.4, 5000.0)], side="no",
+                             am=False)[0]), ("bid", 99, None, 5000))
+
+    def test_which_events_unwind_at_the_market(self):
+        self.assertEqual(imm.CHEAP_UNWIND_AT_MARKET, frozenset({"KXFRENCHPRES-27"}))
+        self.assertIn("CHEAP_UNWIND_AT_MARKET", imm._CONFIG_CODE_KNOBS)
+        self.assertTrue(imm.cheap_unwind_at_market("KXFRENCHPRES-27-GATT"))
+        self.assertFalse(imm.cheap_unwind_at_market("KXFRENCHPRES-27"))      # an event, no market
+        self.assertFalse(imm.cheap_unwind_at_market("KXDSENATESEATS-29-E45"))
+        with mock.patch.object(imm, "CHEAP_UNWIND_AT_MARKET", frozenset()):
+            self.assertFalse(imm.cheap_unwind_at_market("KXFRENCHPRES-27-GATT"))
+
     def test_a_cheap_position_reserves_its_cost(self):
         """The selection's inventory reserve: 50c a contract, but a cheap-side
         position reserves its cost (50,000 at 0.2c is $100, not $25,000)"""
@@ -49589,6 +49637,31 @@ class TestCheapSideBooks(unittest.TestCase):
             with mock.patch.object(imm, "log", lambda *a: None):
                 bot.run_cycle()
             self.assertEqual([o for o in bot.state.sim_orders.values() if o["ticker"] == self.T], [])
+
+    def test_dry_cycle_unwinds_at_the_market_for_a_named_event(self):
+        """THE CHEAP UNWIND AT THE MARKET (Jack 2026-11-30): the same GATT book with
+        its event named -- the whole 10,000 joins the 0.7c ask, under the 1c cost,
+        and the log says it sits at the market"""
+        c = self._long_shot(FakeClient(), yes=(("0.0050", "4400"), ("0.0040", "44198")),
+                            no=(("0.9930", "10583"), ("0.9920", "6705")))
+        c.markets[self.T].update(yes_bid_dollars="0.0050", yes_ask_dollars="0.0070",
+                                 price_ranges=[{"start": "0.0000", "end": "1.0000",
+                                                "step": "0.0010"}])
+        self._write({self.T: {"side": "yes", "px": 0.6, "size": 1667}})
+        bot = IncentiveMarketMaker(client=c, live=False)
+        bot.pnl.pos[self.T], bot.pnl.avg[self.T] = 10000.0, 1.0
+        c.positions[self.T] = 10000.0
+        lines = []
+        with mock.patch.object(imm, "CHEAP_UNWIND_AT_MARKET",
+                               frozenset({self.T.rsplit("-", 1)[0]})), \
+                mock.patch.object(imm, "log", lines.append):
+            bot.run_cycle()
+        got = sorted((o["book_side"], o["yes_price"], o.get("yes_price_exact"),
+                      o["remaining_count"]) for o in bot.state.sim_orders.values()
+                     if o["ticker"] == self.T)
+        self.assertEqual(got, [("ask", 1, 0.7, 10000.0)], [x for x in lines if "cheap" in x])
+        self.assertTrue(any("unwinding ASK 10000 @ 0.7c at the market" in x and "breakeven 1.00c" in x
+                            for x in lines), [x for x in lines if "cheap" in x])
 
     def test_the_at_cap_unwind_keeps_unwinding_until_flat(self):
         """Jack 2026-11-15: "Yes, build it", to "Should cheap books that fill to
