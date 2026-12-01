@@ -14136,14 +14136,53 @@ def election_headcount_out(series: str, now_ts: Optional[float] = None) -> Optio
     return politics_news_out(series, now_ts)
 
 
+# PAUSES REST THEIR CLOSE (Jack 2026-12-01: "On pauses, should it only pause the
+# accumulating side but allow the other side to still quote?", then "Implement
+# it"). A pause -- the Politics news rule's (POLITICS_NEWS_PAUSE_H) or an
+# election headcount vote's -- used to stand the whole series aside: a held
+# market rested nothing (its positions rode) unless the waves' unwind closed it.
+# Now, while the pause runs, every market of the series that the bot holds its
+# OWN position in is managed reduce-only (_pause_close_manage): it rests its
+# closing side only, never past flat, priced as the quote loop prices any
+# reduce-only side. The adding side stays off and a flat market rests nothing,
+# as before. A pause is an out-list entry with an end ahead (news_entry_until_ts);
+# out for good (IMM_POLITICS_NEWS_PAUSE_H=0) keeps the old ride.
+# Replayed before building (scratchpad sidepause/replay_side.py, the live
+# triggers, closes kept on held markets): Politics 10/01-11/27 at 3h +$9 over
+# the full pause [+5, +13] (the closing side kept $9 of modelled reward, no
+# fills); the election family at 3h -$6 [-677, +776] (it kept $213 of reward
+# and 275 fills that lost $219 marked) -- a wash either way, built on Jack's
+# call. A wave market keeps its own bounded unwind close (_wave_unwind_manage
+# runs first). IMM_PAUSE_CLOSE_SIDE=0 turns it off.
+PAUSE_CLOSE_SIDE = os.environ.get("IMM_PAUSE_CLOSE_SIDE", "1") != "0"
+
+
+def paused_close_series(series: str, now_ts: Optional[float] = None) -> Optional[dict]:
+    """The running PAUSE of a Politics auto member or an election headcount
+    series (PAUSES REST THEIR CLOSE): its out-list entry while the end is
+    ahead, else None -- not paused, out for good, kept in, the rule off, or
+    IMM_PAUSE_CLOSE_SIDE=0."""
+    if not PAUSE_CLOSE_SIDE:
+        return None
+    if series not in POLITICS_AUTO_SERIES and not election_headcount_series(series):
+        return None
+    e = politics_news_out(series, now_ts)
+    if e is None or news_entry_until_ts(e) is None:
+        return None
+    return e
+
+
 def politics_window_start(event_ticker: str, td: datetime,
                           expected_expiration: Optional[datetime]) -> bool:
     """True when a politics member's ticker date opens its window rather than
     ending it: more than POLITICS_WINDOW_START_GAP_DAYS before the market's
     expiration (KXFBUSTER-26JAN01-27 expires 2027-01-02). A deadline-dated
     ticker (KXGOPIMPEACHVOTES-29JAN20, expiring the day after) keeps its
-    midnight cutoff. No expiration = no proof: the date stands."""
-    return (politics_auto_series(series_of(event_ticker))
+    midnight cutoff. No expiration = no proof: the date stands. Membership,
+    not the pause (2026-12-01: a paused member's held markets rest their
+    close, PAUSES REST THEIR CLOSE, and their ticker date is no deadline
+    either)."""
+    return (POLITICS_AUTO and series_of(event_ticker) in POLITICS_AUTO_SERIES
             and expected_expiration is not None
             and expected_expiration - td
             > timedelta(days=POLITICS_WINDOW_START_GAP_DAYS))
@@ -16876,6 +16915,7 @@ _CONFIG_CODE_KNOBS = (
     "POLITICS_NEWS_HOLD_FRAC", "POLITICS_NEWS_LOOKBACK_DAYS", "POLITICS_NEWS_FILL_MIN_CT",
     "POLITICS_NEWS_PAUSE_H",                      # a 3h pause, not out for good (2026-11-30)
     "POLITICS_WAVES_OFF",                         # ...and off every wave for good (2026-11-30)
+    "PAUSE_CLOSE_SIDE",                           # a paused series' held markets rest their close (2026-12-01)
     "CHEAP_UNWIND_AT_MARKET",                     # cheap unwinds at the market while earning (2026-11-30)
     # ...and its election headcount votes' pause (2026-11-30)
     "ELECTION_HEADCOUNT_NEWS", "ELECTION_HEADCOUNT_PAUSE_H",
@@ -33575,6 +33615,8 @@ class IncentiveMarketMaker:
         self._unwind_nolead_noted: Dict[str, Any] = {}   # NO LEAD: last logged move per market
         self._unwind_past_cost_noted: Dict[str, Any] = {}  # a wave unwind resting past cost (2026-11-12)
         self._wave_unwind: Dict[str, "MarketMeta"] = {}   # ...held wave markets outside the selection
+        self._pause_close: Dict[str, "MarketMeta"] = {}   # PAUSES REST THEIR CLOSE: held markets of paused series
+        self._pause_close_noted: Optional[int] = None
         self._unwind_at_market: Dict[str, dict] = {}      # UNWIND AT MARKET: UNWIND_AT_MARKET_FILE's markets
         self._unwind_at_market_mtime = 0.0                # ...its mtime when last read
         self._unwind_at_market_noted: Dict[str, Any] = {}  # ...last logged order per market
@@ -45812,6 +45854,49 @@ class IncentiveMarketMaker:
             close_time=parse_iso_utc(m.get("close_time", "")),
             price_step=market_price_step(m))
 
+    def _pause_close_manage(self, managed: Dict[str, "MarketMeta"],
+                            positions: Dict[str, float]) -> None:
+        """PAUSES REST THEIR CLOSE: add to `managed`, reduce-only, every market
+        of a paused series (paused_close_series) the bot holds its own position
+        in (and no manual one) that the selection and the waves left out --
+        not blocked, still programmed, not in a call window -- reading the
+        metas it lacks (an inactive or unreadable market stays out and is read
+        again later). The quote loop then rests its closing side only."""
+        want = sorted(
+            t for t, p in self.pnl.pos.items()
+            if t not in managed and abs(p) >= REDUCE_ONLY_MIN_CONTRACTS
+            and abs(positions.get(t, 0.0) - p) < MANUAL_STANDOFF_CONTRACTS
+            and not self._blocked(t)
+            and (not self.state.programmed or t in self.state.programmed)
+            and not self._call_window_started(self._event_of(t))
+            and paused_close_series(series_of(t)) is not None)
+        keep = set(want)
+        for t in [t for t in self._pause_close if t not in keep]:
+            del self._pause_close[t]
+        missing = [t for t in want if t not in self._pause_close]
+        for i in range(0, len(missing), 50):
+            chunk = missing[i:i + 50]
+            try:
+                resp = self.client.get_markets(tickers=",".join(chunk), limit=len(chunk))
+            except Exception as e:
+                log(f"{self.tag} ! pause close: market read failed ({e}); retried next cycle")
+                break
+            for m in (resp.get("markets") or []):
+                if str(m.get("status") or "active") not in ("active", "open"):
+                    continue
+                self._pause_close[m.get("ticker", "")] = self._held_meta(m)
+        n = 0
+        for t in want:
+            meta = self._pause_close.get(t)
+            if meta is not None:
+                managed[t] = meta
+                n += 1
+        if n != self._pause_close_noted:
+            self._pause_close_noted = n
+            log(f"{self.tag} pause close: {n} held market(s) of paused series rest their "
+                f"closing side only ({', '.join(want[:6])}{' ...' if len(want) > 6 else ''})"
+                if n else f"{self.tag} pause close: no held market of a paused series")
+
     def _ca_family_unwind_manage(self, managed: Dict[str, "MarketMeta"],
                           positions: Dict[str, float]) -> None:
         """CA_FAMILY_UNWIND: add to `managed` every market of a Carbon Arc
@@ -46582,6 +46667,13 @@ class IncentiveMarketMaker:
         elif self._ca_family_unwind:
             self._ca_family_unwind.clear()
             self._ca_family_unwind_noted = None
+        # ...and PAUSES REST THEIR CLOSE (2026-12-01): a paused series' held
+        # markets, after the waves' own unwind has taken its markets
+        if PAUSE_CLOSE_SIDE:
+            self._pause_close_manage(managed, positions)
+        elif self._pause_close:
+            self._pause_close.clear()
+            self._pause_close_noted = None
         self.state.known_tickers |= set(managed)
         # Prune dead entries (unmanaged, flat) so the set stays bounded.
         self.state.known_tickers &= (set(managed) | set(positions))

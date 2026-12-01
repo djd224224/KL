@@ -36333,6 +36333,135 @@ class TestPoliticsNewsPause(unittest.TestCase):
         self.assertIn("POLITICS_NEWS_PAUSE_H", imm._CONFIG_CODE_KNOBS)
 
 
+class TestPausesRestTheirClose(unittest.TestCase):
+    """PAUSES REST THEIR CLOSE (Jack 2026-12-01: "On pauses, should it only
+    pause the accumulating side but allow the other side to still quote?",
+    then "Implement it"): while a Politics member's or an election headcount
+    vote's pause runs, a market the bot holds rests its closing side only; a
+    flat one rests nothing."""
+
+    S, T = "KXPOLTEST", "KXPOLTEST-99DEC31"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="imm_pclose_")
+        for p in (mock.patch.object(imm, "STATUS_DIR", self.tmp),
+                  mock.patch.object(imm, "POLITICS_NEWS_GUARD", True),
+                  mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset()),
+                  mock.patch.object(imm, "POLITICS_NEWS_PAUSE_H", 3.0),
+                  mock.patch.object(imm, "PAUSE_CLOSE_SIDE", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+        def reset():
+            imm.POLITICS_AUTO_SERIES.clear()
+            imm._politics_auto_state["mtime"] = 0.0
+            imm.POLITICS_NEWS_OUT.clear()
+            imm._politics_news_state["mtimes"] = (None, None)
+        reset()
+        self.addCleanup(reset)
+        with open(imm.politics_auto_path(), "w", encoding="utf-8") as f:
+            json.dump({"series": [self.S, "KXFBUSTER"]}, f)
+        imm.load_politics_auto_series()
+
+    @staticmethod
+    def _iso(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
+
+    def _pause(self, entries):
+        with open(imm.politics_news_paths()[0], "w", encoding="utf-8") as f:
+            json.dump({"series": entries}, f)
+        imm._politics_news_state["mtimes"] = (None, None)
+        imm.load_politics_news_out()
+
+    def test_which_pauses_rest_a_close(self):
+        now = time.time()
+        live = {"at": self._iso(now - 600), "until": self._iso(now + 3600), "why": "a news move"}
+        self._pause({self.S: live, "KXFBUSTER": dict(live, until=self._iso(now - 60)),
+                     "KXSCHUMERVOTES": live, "KXNOTPOL": live})
+        self.assertIsNotNone(imm.paused_close_series(self.S))
+        self.assertIsNone(imm.paused_close_series("KXFBUSTER"))      # its pause is over
+        self.assertIsNone(imm.paused_close_series("KXNOTPOL"))       # neither rule's series
+        with mock.patch.object(imm, "election_headcount_series", lambda s: s == "KXSCHUMERVOTES"):
+            self.assertIsNotNone(imm.paused_close_series("KXSCHUMERVOTES"))
+        for name, val in (("PAUSE_CLOSE_SIDE", False), ("POLITICS_NEWS_GUARD", False),
+                          ("POLITICS_NEWS_KEEP", frozenset({self.S}))):
+            with mock.patch.object(imm, name, val):
+                self.assertIsNone(imm.paused_close_series(self.S), name)
+        # out for good (IMM_POLITICS_NEWS_PAUSE_H=0, no "until") keeps the old ride
+        self._pause({self.S: {"at": self._iso(now - 600), "why": "out"}})
+        with mock.patch.object(imm, "POLITICS_NEWS_PAUSE_H", 0.0):
+            self.assertIsNotNone(imm.politics_news_out(self.S))
+            self.assertIsNone(imm.paused_close_series(self.S))
+        self.assertIn("PAUSE_CLOSE_SIDE", imm._CONFIG_CODE_KNOBS)
+
+    def test_a_paused_members_ticker_date_still_opens_its_window(self):
+        now = time.time()
+        self._pause({"KXFBUSTER": {"at": self._iso(now), "until": self._iso(now + 3600), "why": "x"}})
+        self.assertFalse(imm.politics_auto_series("KXFBUSTER"))     # paused
+        self.assertTrue(imm.politics_window_start(
+            "KXFBUSTER-26JAN01", datetime(2026, 1, 1, tzinfo=timezone.utc),
+            datetime(2027, 1, 2, tzinfo=timezone.utc)))
+
+    def _run(self, pos, paused=True, on=True):
+        _clean_persist()
+        client = FakeClient()
+        close = (datetime.now(timezone.utc) + timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        client.programs.append(
+            {"market_ticker": self.T, "incentive_type": "liquidity",
+             "period_reward": 5000000, "target_size_fp": "1000.00",
+             "discount_factor_bps": 5000, "paid_out": False,
+             "start_date": client.programs[0]["start_date"],
+             "end_date": client.programs[0]["end_date"]})
+        client.markets[self.T] = {
+            "ticker": self.T, "event_ticker": self.T, "status": "active",
+            "close_time": close, "expected_expiration_time": close,
+            "yes_bid_dollars": "0.4900", "yes_ask_dollars": "0.5100", "volume_fp": "500.00"}
+        lv = [["0.45", "400"], ["0.46", "400"], ["0.47", "400"], ["0.48", "400"], ["0.49", "300"]]
+        client.books[self.T] = {"orderbook_fp": {"yes_dollars": lv, "no_dollars": lv}}
+        bot = IncentiveMarketMaker(client=client, live=False)
+        if pos:
+            client.positions[self.T] = pos
+            bot.pnl.pos[self.T] = pos                    # ours, not a manual trade
+        now = time.time()
+        self._pause({self.S: {"at": self._iso(now - 600), "why": "a news move",
+                              "until": self._iso(now + (3600 if paused else -60))}})
+        # the live allowlist admits a Politics member only while it is not
+        # paused (politics_auto_series); this module admits every fixture
+        real = IncentiveMarketMaker._allowed
+
+        def allowed(t):
+            if imm.series_of(t) == self.S:
+                return imm.politics_auto_series(self.S)
+            return real(t)
+        with mock.patch.object(imm, "PAUSE_CLOSE_SIDE", on), \
+                mock.patch.object(IncentiveMarketMaker, "_allowed", staticmethod(allowed)), \
+                mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 0.0):
+            bot.run_cycle()
+        out = {"bid": 0, "ask": 0}
+        for o in bot.state.sim_orders.values():
+            if o["ticker"] == self.T:
+                out[o["book_side"]] += int(o["remaining_count"])
+        return out, bot
+
+    def test_a_held_market_rests_only_its_close(self):
+        out, bot = self._run(100.0)
+        self.assertNotIn(self.T, bot.state.selected)             # paused: out of the family
+        self.assertEqual(out["bid"], 0)                          # the adding side stays off
+        self.assertGreater(out["ask"], 0)                        # the close rests...
+        self.assertLessEqual(out["ask"], 100)                    # ...never past flat
+        out, _ = self._run(-80.0)
+        self.assertEqual(out["ask"], 0)
+        self.assertGreater(out["bid"], 0)
+        self.assertLessEqual(out["bid"], 80)
+
+    def test_flat_rests_nothing_and_the_switch_restores_the_ride(self):
+        self.assertEqual(self._run(0.0)[0], {"bid": 0, "ask": 0})
+        out, bot = self._run(0.0, paused=False)                 # the pause over: both sides
+        self.assertIn(self.T, bot.state.selected)
+        self.assertTrue(out["bid"] > 0 and out["ask"] > 0)
+        self.assertEqual(self._run(100.0, on=False)[0], {"bid": 0, "ask": 0})
+
+
 class TestElectionHeadcountPause(unittest.TestCase):
     """ELECTION HEADCOUNT VOTES: A 3-HOUR PAUSE AFTER A NEWS MOVE (Jack
     2026-11-30: "Yes, extend it", then "build 3 hour pause"): an election

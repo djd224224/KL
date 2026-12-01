@@ -11443,3 +11443,17 @@ Jack 2026-11-30 (~01:00Z 12/01), after KXPRSTATEHOUSE-26NOV-YES came back with t
 - On 12/01 that took 4 live wave markets off: KXPRSTATEHOUSE-26NOV-YES / -27JUL01, KXDCSTATEHOODHOUSE-26NOV / -27JUL01.
 - Election headcount votes' pauses (a65b4e8) keep the 11/28 reading: off their wave only while paused.
 - Switches: `IMM_POLITICS_WAVES_OFF=0` (back to off-only-while-paused), `IMM_POLITICS_NEWS_KEEP`, `IMM_POLITICS_NEWS_GUARD=0`.
+
+### 2026-12-01 — pauses rest their close (only the adding side stops)
+
+Jack 2026-12-01: "On pauses, should it only pause the accumulating side but allow the other side to still quote?", then "Implement it".
+
+- `PAUSE_CLOSE_SIDE` (`IMM_PAUSE_CLOSE_SIDE=0` turns it off). While a pause runs, every market the bot holds its OWN position in is managed reduce-only (`_pause_close_manage`, after the waves' unwind and the Carbon Arc unwind): it rests its closing side only, never past flat.
+  - The pauses covered: the Politics news rule's (`POLITICS_NEWS_PAUSE_H`) and an election headcount vote's.
+  - `paused_close_series`: a pause is an out-list entry whose end is ahead. Out for good (`IMM_POLITICS_NEWS_PAUSE_H=0`) keeps the old ride.
+  - A flat market rests nothing, as before. Each market must be programmed, not blocked, outside any call window, and hold no manual position.
+- `politics_window_start` now reads membership, not the pause, so a paused member's window-start ticker date (KXFBUSTER-26JAN01-...) is no deadline for its close.
+- Replayed before building (scratchpad sidepause/replay_side.py), against the full pause:
+  - Politics at 3h: +$9 over 10/01-11/27 [+5, +13].
+  - The election family at 3h: -$6 [-677, +776]. Its closing side kept $213 of reward and 275 fills that lost $219 marked.
+  - A wash either way; built on Jack's call.
