@@ -16515,6 +16515,103 @@ def quote_cost_dollars(q) -> float:
     return float(q.count) * (px if q.book_side == "bid" else 100.0 - px) / 100.0
 
 
+# SHARD CASH FIT (Jack 2026-11-30: "Yes, build it"). Kalshi refuses a create
+# that costs more than its shard's free cash (resting orders reserve nothing,
+# so it is a limit on ONE order), and the shard cash pause only held the order
+# and retried the SAME size every 5 min: KXDPRESPRIMARY-28OR-PBUT's bid
+# (64-91k contracts at 5.1c, $3.3-4.6k against shard 0's ~$3.0k) was refused
+# from 08:33Z to 14:13Z 11/30 and rested nothing for 5.7 h. Now, before the
+# diff, a desired order costing more than SHARD_CASH_FIT of its shard's free
+# cash (the balance breakdown, read every cycle by the account-value check) is
+# sized down to fit -- never below what of ours already rests at that price and
+# is not due for its renewal (an order placed when the cash was higher keeps
+# resting: it needs no cash now), and while a cash pause runs, under the cost
+# Kalshi refused too. A side where not one contract fits is left to the pause,
+# as before (never cancelled for cash). A cash read older than
+# SHARD_CASH_FIT_MAX_AGE_SECS fits nothing. IMM_SHARD_CASH_FIT=0 turns it off.
+# A CLOSE NEEDS NO CASH (Jack 2026-11-30: "Yes, fix it"): an ask while the bot
+# is long YES, or a bid while it holds NO, closes up to its position and asks
+# Kalshi for no cash there, so only the part past the position is fitted. The
+# fit had read every ask as a NO buy: the French presidency cheap unwinds were
+# cut to ~3,481 lots (SLEC's 18,749-lot close at 0.2c as "$18,712" against 90%
+# of shard 0's $3,860), though FBAY rested a whole 18,750-lot close on 11/16
+# with far less cash than that in the account. The bot's own position counts
+# (pos_of), never a hand position Jack holds beside it.
+SHARD_CASH_FIT = max(0.0, min(1.0, _env_float("IMM_SHARD_CASH_FIT", 0.9)))
+SHARD_CASH_FIT_MAX_AGE_SECS = max(0.0, _env_float("IMM_SHARD_CASH_FIT_MAX_AGE_SECS", 900.0))
+
+
+def shard_cash_by_index(b: dict) -> Dict[int, float]:
+    """{exchange_index: free cash $} from a /portfolio/balance read's
+    balance_breakdown; {} when it carries none (no fit on a guess)."""
+    out: Dict[int, float] = {}
+    for row in (b or {}).get("balance_breakdown") or []:
+        try:
+            out[int(row.get("exchange_index"))] = float(row.get("balance"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return out
+
+
+def quote_unit_cost_dollars(q) -> float:
+    """What one contract of a new order needs in cash (quote_cost_dollars / count)."""
+    px = q.price_exact if q.price_exact is not None else float(q.price_cents)
+    return (px if q.book_side == "bid" else 100.0 - px) / 100.0
+
+
+def cash_fit_desired(desired: list, resting: List[dict], order_ages: Dict[str, float],
+                     now_ts: float, cap_for, pos_of=None) -> Tuple[list, list]:
+    """SHARD CASH FIT: (desired with each order costing more than cap_for(q)
+    dollars sized down to fit, [(before, after, cap)] for each one sized).
+    cap_for(q) -> None fits nothing for q. Never below our live size at q's
+    price (resting, not yet due for its TTL renewal), never above q's own count,
+    and a q with not one fundable contract is left as it is. pos_of(ticker) ->
+    our YES position: the contracts an order closes (an ask up to a long, a bid
+    up to a short) cost no cash, so only the part past the position is fitted
+    (2026-11-30)."""
+    live: Dict[Tuple[str, str, int], List[Tuple[Optional[float], float]]] = {}
+    for o in resting or []:
+        parsed = order_yes_book_cents(o)
+        if parsed is None:
+            continue
+        oid = o.get("order_id", "")
+        if now_ts - order_ages.get(oid, now_ts) > order_refresh_secs(oid):
+            continue          # due for its renewal: the fresh create needs the cash
+        live.setdefault((o.get("ticker", ""), parsed[0], parsed[1]), []).append(
+            (order_yes_exact_cents(o), float(order_remaining(o))))
+    out, fitted = [], []
+    for q in desired:
+        cap = cap_for(q)
+        unit = quote_unit_cost_dollars(q)
+        free = 0                           # A CLOSE NEEDS NO CASH (2026-11-30)
+        if pos_of is not None:
+            held_pos = float(pos_of(q.ticker) or 0.0)
+            if q.book_side == "ask" and held_pos >= 1:
+                free = int(min(q.count, math.floor(held_pos + 1e-9)))
+            elif q.book_side == "bid" and held_pos <= -1:
+                free = int(min(q.count, math.floor(-held_pos + 1e-9)))
+        if cap is None or unit <= 0 or (q.count - free) * unit <= cap + 1e-9:
+            out.append(q)
+            continue
+        n = free + int(math.floor(cap / unit + 1e-9))
+        if n < 1:
+            out.append(q)     # nothing fundable: the shard cash pause holds it
+            continue
+        here = live.get((q.ticker, q.book_side, q.price_cents)) or []
+        if q.price_exact is not None:
+            held = sum(r for ox, r in here if ox is not None and abs(ox - q.price_exact) < 0.005)
+        else:
+            held = sum(r for _ox, r in here)
+        new = min(int(q.count), max(n, int(held)))
+        if new < q.count:
+            q2 = replace(q, count=new)
+            out.append(q2)
+            fitted.append((q, q2, cap))
+        else:
+            out.append(q)
+    return out, fitted
+
+
 def exchange_status_paused(js) -> Optional[Set[int]]:
     """What GET /exchange/status shows not trading: {-1} for the whole
     exchange (trading_active or exchange_active false overall), else the
@@ -17445,6 +17542,8 @@ _CONFIG_CODE_KNOBS = (
     "RATE_LIMIT_ALERT", "RATE_LIMIT_CHECK_SECS", "RATE_LIMIT_SCAN_DIRS",
     # shard cash pause: a cash refusal holds that shard's costlier creates (2026-10-27)
     "SHARD_CASH_PAUSE_SECS",
+    # ...and the fit: a new order sized to its shard's free cash (2026-11-30)
+    "SHARD_CASH_FIT", "SHARD_CASH_FIT_MAX_AGE_SECS",
     # exchange pause: Kalshi's own answers hold the writes (2026-10-22)
     "EXCH_PAUSE_MODE", "EXCH_PAUSE_CODES", "EXCH_PAUSE_POLL_SECS",
     "EXCH_PAUSE_PROBE_SECS", "EXCH_PAUSE_EVENTS", "EXCH_PAUSE_ALERT_MIN",
@@ -34055,6 +34154,13 @@ class IncentiveMarketMaker:
         # shard is unknown) -> {until, ceiling $, held, refused, label}
         self._cash_pause: Dict[object, dict] = {}
         self._cash_stats = {"pauses": 0, "refused": 0, "held": 0}
+        # SHARD CASH FIT (2026-11-30): exchange_index -> free cash $ at the
+        # last balance read, its time, and the last fitted count per (ticker,
+        # side) (a fit is logged when it starts or moves 20%+)
+        self._shard_cash: Dict[int, float] = {}
+        self._shard_cash_ts = 0.0
+        self._cash_fit_last: Dict[Tuple[str, str], int] = {}
+        self._cash_fit_stats = {"fitted": 0, "cycles": 0}
         # cross-event breaker (2026-10-17, SWEEP_GROUP): (group, side) -> the
         # fills inside the window that could start a trip (oldest first); ->
         # the trip's window {"at", "until", "mode"} (dry: the hold `on` would
@@ -38806,6 +38912,58 @@ class IncentiveMarketMaker:
             return False
         except Exception:
             return False
+
+    def _cash_fit_cap(self, ticker: str, now_ts: float) -> Optional[float]:
+        """SHARD CASH FIT: the dollars one new order on `ticker` may cost --
+        SHARD_CASH_FIT of its shard's free cash at the last balance read
+        (shard 0 when its shard is unknown), and while a cash pause runs on
+        it, of the cost Kalshi refused too. None: no fit (off, or no fresh
+        read of that shard)."""
+        if SHARD_CASH_FIT <= 0 or not self._shard_cash:
+            return None
+        if now_ts - self._shard_cash_ts > SHARD_CASH_FIT_MAX_AGE_SECS:
+            return None
+        cash = self._shard_cash.get(self._ticker_shard.get(ticker, 0))
+        if cash is None:
+            return None
+        cap = cash * SHARD_CASH_FIT
+        p = self._cash_pause.get(self._cash_key(ticker))
+        if p is not None and now_ts < p["until"]:
+            cap = min(cap, p["ceiling"] * SHARD_CASH_FIT)
+        return max(0.0, cap)
+
+    def _shard_cash_fit(self, desired: list, resting: List[dict], now_ts: float) -> list:
+        """SHARD CASH FIT: `desired` with each order its shard could not fund
+        sized down (cash_fit_desired). Logs a fit when it starts or moves 20%+.
+        Never raises: on an error the desired orders go as they were."""
+        try:
+            out, fitted = cash_fit_desired(desired, resting, self.state.order_ages, now_ts,
+                                           lambda q: self._cash_fit_cap(q.ticker, now_ts),
+                                           pos_of=lambda t: self.pnl.pos.get(t, 0.0))
+        except Exception as e:  # noqa: BLE001
+            log(f"{self.tag} ! shard cash fit failed ({e}); orders as built")
+            return desired
+        self._cash_fit_stats["cycles"] += 1
+        self._cash_fit_stats["fitted"] = len(fitted)
+        seen = set()
+        for q0, q1, cap in fitted:
+            k = (q1.ticker, q1.book_side)
+            seen.add(k)
+            last = self._cash_fit_last.get(k)
+            if last is None or abs(q1.count - last) > 0.2 * max(last, 1):
+                s = self._ticker_shard.get(q1.ticker, 0)
+                full = self._shard_cash.get(s, 0.0) * SHARD_CASH_FIT
+                px = f"{q1.price_exact:.2f}c" if q1.price_exact is not None else f"{q1.price_cents}c"
+                log(f"{self.tag} shard cash fit: {q1.ticker} {q1.book_side.upper()} "
+                    f"{q0.count}x -> {q1.count}x @ {px} (${quote_cost_dollars(q0):,.0f} -> "
+                    f"${quote_cost_dollars(q1):,.0f}; one order may cost ${cap:,.0f}: "
+                    f"{SHARD_CASH_FIT:.0%} of shard {s}'s ${self._shard_cash.get(s, 0.0):,.0f} free"
+                    + (", under a refused order's cost" if cap < full - 0.005 else "") + ")")
+            self._cash_fit_last[k] = q1.count
+        quoted = {(q.ticker, q.book_side) for q in desired}
+        for k in [k for k in self._cash_fit_last if k in quoted and k not in seen]:
+            del self._cash_fit_last[k]      # quoted again at a size the cash funds
+        return out
 
     def _cash_refused(self, q, e, now_ts: float) -> bool:
         """SHARD CASH PAUSE: a create Kalshi refused for cash starts its
@@ -46508,6 +46666,9 @@ class IncentiveMarketMaker:
         if getattr(self, "_balance_fail_streak", 0) >= 2:
             log(f"{self.tag} balance read back after {self._balance_fail_streak} failed cycles")
         self._balance_fail_streak = 0
+        sc = shard_cash_by_index(b)            # SHARD CASH FIT (2026-11-30)
+        if sc:
+            self._shard_cash, self._shard_cash_ts = sc, time.time()
         lc = ladder_cash(b)
         self._ladder_asks_latch(cash if lc is None else lc, now_utc)
         if value is None:
@@ -50329,6 +50490,10 @@ class IncentiveMarketMaker:
         # across a per-state series' states cost at most NAME_BID_CAP_USD
         if NAME_BID_CAP_MODE in ("on", "dry"):
             desired = self._name_bid_cap(desired, managed, now_ts)
+        # SHARD CASH FIT (2026-11-30): a new order Kalshi could not fund is
+        # sized to its shard's free cash instead of refused every 5 min
+        if SHARD_CASH_FIT > 0 and self._shard_cash:
+            desired = self._shard_cash_fit(desired, resting, now_ts)
 
         # Fast tick: non-fast managed markets built no `desired` this tick —
         # preserve their resting orders through the diff or it would cancel
@@ -53991,6 +54156,12 @@ class IncentiveMarketMaker:
                f"{SHARD_CASH_PAUSE_SECS / 60:g} min, cheaper ones still sent; "
                f"amends and cancels as before" if SHARD_CASH_PAUSE_SECS > 0
                else "off -- every create sent as before"))
+        log("shard cash fit (2026-11-30): "
+            + (f"on -- a new order costing more than {SHARD_CASH_FIT:.0%} of its shard's free "
+               f"cash (the balance read each cycle; under a refused order's cost while a "
+               f"cash pause runs) is sized down to fit, never below what of ours already "
+               f"rests there; a read over {SHARD_CASH_FIT_MAX_AGE_SECS / 60:g} min old fits nothing"
+               if SHARD_CASH_FIT > 0 else "off (IMM_SHARD_CASH_FIT=0) -- orders sized as built"))
         log(f"earn only (2026-11-15): {EARN_ONLY_MODE}"
             + (" -- the quote loop's last step: a rung the program's walk would not "
                "pay (the depth in front of it at the target, or a book side short of "
