@@ -199,11 +199,17 @@ REDUCE_ONLY_AT_CONTRACTS = float(os.environ.get("CMM_REDUCE_ONLY_AT", 900))
 # resting size: Sep, at 5x12 = 60/side for most of its window, 0.35%; Jul + Oct
 # at 15-24/side 0.13%. Our fills inside program windows: +7.9c/ct on 6,871 ct
 # (event bootstrap 95% -8..+19c). A market whose LIQUIDITY program is live now
-# quotes ceil(contracts_per_level x PROGRAM_SIZE_MULT) a level (8 -> 20). The
-# prices, the per-market and event caps, the $ risk cap and the fleet risk gate
-# are unchanged, so they shave the bigger ladder exactly as they shave the
-# normal one. Monthly class only (program_size_mult); CMM_PROGRAM_SIZE_MULT=1
-# turns it off.
+# quotes ceil(contracts_per_level x PROGRAM_SIZE_MULT) a level (8 -> 20) at
+# the same prices. THE CAPS FOLLOW, x PROGRAM_SIZE_MULT too (Jack 2026-12-01:
+# "raise these commensurately by 2.5x"): the per-market cap on that market
+# (300 -> 750), and while any of the event's programs is live the event cap
+# (1500 -> 3750), the $-at-risk cap ($450 -> $1,125 a direction) and this
+# bot's fleet risk gate limits ($500 / $1,200 / $2,000 -> $1,250 / $3,000 /
+# $5,000; the updown and annual bots keep 1x, so past it they only reduce).
+# NOT scaled: inventory skew (full at 450 net) and reduce-only (900 net).
+# When a program ends the 1x caps return and anything over them quotes
+# reduce-only until it shrinks under them. Monthly class only
+# (program_size_mult); CMM_PROGRAM_SIZE_MULT=1 turns all of it off.
 PROGRAM_SIZE_MULT = float(os.environ.get("CMM_PROGRAM_SIZE_MULT", 2.5))
 PROGRAM_REFRESH_SECS = 900       # re-read the event's programs this often
 PROGRAM_RETRY_SECS = 120         # ... and this soon after a failed read
@@ -1613,6 +1619,24 @@ class TouchMarketMaker:
         w = self.state.program_windows
         return sum(1 for t in w if in_program(w, t, now_ts))
 
+    # The caps follow the ladder (Jack 2026-12-01: "raise these commensurately
+    # by 2.5x"): the per-market cap on a market while its program is live, and
+    # the event cap, the $-at-risk cap and the fleet risk gate's limits (this
+    # bot's gate only) while any of the event's programs is live. Positions
+    # past the 1x caps when the program ends quote reduce-only until they
+    # shrink back under them, like any market over its cap.
+
+    def market_cap_mult(self, ticker: str, now_ts: float) -> float:
+        if (self.program_size_mult != 1.0
+                and in_program(self.state.program_windows, ticker, now_ts)):
+            return self.program_size_mult
+        return 1.0
+
+    def event_cap_mult(self, now_ts: float) -> float:
+        if self.program_size_mult != 1.0 and self.program_markets_live(now_ts) > 0:
+            return self.program_size_mult
+        return 1.0
+
     def active_markets(self) -> List[dict]:
         resp = self.client.get_event(self.state.event_ticker)
         event = resp.get("event") or resp
@@ -1635,7 +1659,8 @@ class TouchMarketMaker:
         except Exception:
             pass
 
-    def risk_prepare(self, legs, unpriced: List[str], spot: float, now_utc: datetime):
+    def risk_prepare(self, legs, unpriced: List[str], spot: float, now_utc: datetime,
+                     limit_mult: float = 1.0):
         """Publish this cycle's exposure (state.risk_block, written into the
         status file) and build the gate from every crypto bot's published
         numbers, this bot's own replaced by this cycle's. None when the gate
@@ -1656,7 +1681,7 @@ class TouchMarketMaker:
         try:
             view = crypto_risk.fleet_view(self.risk_status_dirs, now_utc,
                                           replace=(self.status_path(), block))
-            gate = crypto_risk.Gate(self.cfg.asset, view, beta)
+            gate = crypto_risk.Gate(self.cfg.asset, view, beta, limit_mult=limit_mult)
             line = gate.summary(view)
             if line:
                 log(f"{self.tag} {line}")
@@ -1697,7 +1722,8 @@ class TouchMarketMaker:
             self._risk_fail("commit", e)
 
     def monthly_risk(self, markets: List[dict], positions: Dict[str, float], spot: float,
-                     sigma: float, extreme: Optional[float], now_utc: datetime):
+                     sigma: float, extreme: Optional[float], now_utc: datetime,
+                     limit_mult: float = 1.0):
         """(ticker -> price fn, gate) for the one-touch event: every listed
         market priced with this bot's model and its month-to-date extreme,
         the held ones published as this bot's exposure. ({}, None) for a bot
@@ -1723,7 +1749,7 @@ class TouchMarketMaker:
         except Exception as e:
             self._risk_fail("pricing", e)
             return {}, None
-        return fns, self.risk_prepare(legs, unpriced, spot, now_utc)
+        return fns, self.risk_prepare(legs, unpriced, spot, now_utc, limit_mult)
 
     # ---- one polling cycle --------------------------------------------------
 
@@ -1769,9 +1795,13 @@ class TouchMarketMaker:
         positions = self.fetch_positions()   # raises DataError on failure (fail safe)
         event_net = sum(positions.values())
         self.state.last_event_net = event_net
+        # x program_size_mult while the event's reward program is live.
+        ev_mult = self.event_cap_mult(now_ts)
+        max_event = self.max_event * ev_mult
+        max_event_risk = self.max_event_risk_dollars * ev_mult
         # Room left before the aggregate event cap, assuming every ladder fills.
-        event_room_buy = self.max_event - event_net
-        event_room_sell = self.max_event + event_net
+        event_room_buy = max_event - event_net
+        event_room_sell = max_event + event_net
 
         # Our resting orders, fetched up front so each market's book can be
         # netted of our own size (join-don't-lead needs the EXTERNAL best).
@@ -1815,7 +1845,8 @@ class TouchMarketMaker:
 
         # The fleet-wide risk gate (crypto_risk): this bot's exposure
         # published, and this cycle's room under the fleet's loss limits.
-        risk_fns, gate = self.monthly_risk(markets, positions, price, sigma, mtd, now_utc)
+        risk_fns, gate = self.monthly_risk(markets, positions, price, sigma, mtd, now_utc,
+                                           limit_mult=ev_mult)
         desired: List[Quote] = []
         blind: Set[str] = set()
         remaining_markets = len(priced)
@@ -1826,6 +1857,9 @@ class TouchMarketMaker:
         summary[0] += (f" risk short/long ${risk_short:.0f}/${risk_long:.0f}"
                        + (f" sigma_raw={self.state.sigma_raw:.4f} sigma_med={self.state.sigma_median:.4f}"
                           if self.state.sigma_median is not None else ""))
+        if ev_mult != 1.0:
+            summary[0] += (f" [program caps x{ev_mult:g}: event {max_event:g}, "
+                           f"risk ${max_event_risk:g}/direction, gate limits x{ev_mult:g}]")
         for _moneyness, ticker, strike, fair in sorted(priced):
             # Even split of the event budget over the markets not yet quoted
             # (near-money first); shares a skipped market doesn't use roll
@@ -1871,15 +1905,16 @@ class TouchMarketMaker:
                     continue
 
             pos = positions.get(ticker, 0.0)
-            room_buy = min(self.max_position - pos, share_buy)
-            room_sell = min(self.max_position + pos, share_sell)
+            max_position = self.max_position * self.market_cap_mult(ticker, now_ts)
+            room_buy = min(max_position - pos, share_buy)
+            room_sell = min(max_position + pos, share_sell)
             notes: List[str] = []
             # v2.6 rule 3: dollars-at-risk cap per event and direction (valued
             # at fair; a whole ladder is assumed to fill, like the contract caps).
             short_unit = (100 - fair) / 100.0
             long_unit = fair / 100.0
-            risk_sell = risk_room_contracts(risk_short, self.max_event_risk_dollars, short_unit)
-            risk_buy = risk_room_contracts(risk_long, self.max_event_risk_dollars, long_unit)
+            risk_sell = risk_room_contracts(risk_short, max_event_risk, short_unit)
+            risk_buy = risk_room_contracts(risk_long, max_event_risk, long_unit)
             if risk_sell < room_sell:
                 room_sell = risk_sell
                 notes.append(f"risk cap sell room {risk_sell:.0f}")
@@ -2000,6 +2035,7 @@ class TouchMarketMaker:
             status["program_size_mult"] = self.program_size_mult
             status["program_markets_live"] = self.program_markets_live(now_utc.timestamp())
             status["program_markets_listed"] = len(s.program_windows)
+            status["program_caps_mult"] = self.event_cap_mult(now_utc.timestamp())
             status["programs_read_at"] = (datetime.fromtimestamp(s.programs_read_at, timezone.utc)
                                           .strftime("%Y-%m-%dT%H:%M:%SZ")
                                           if s.programs_read_at else None)
@@ -2300,10 +2336,13 @@ class TouchMarketMaker:
             f"event cap {self.max_event:g}")
         log(self.risk_rules_line())
         if self.program_size_mult != 1.0:
-            log(f"reward programs: ladder x{self.program_size_mult:g} "
-                f"({math.ceil(self.contracts_per_level * self.program_size_mult - 1e-9)} contracts/level) "
-                f"on a market while its liquidity program is live, same prices and caps; "
-                f"programs re-read every {PROGRAM_REFRESH_SECS // 60} min "
+            k = self.program_size_mult
+            log(f"reward programs: ladder x{k:g} "
+                f"({math.ceil(self.contracts_per_level * k - 1e-9)} contracts/level) "
+                f"on a market while its liquidity program is live, same prices; caps x{k:g} with it: "
+                f"per-market {self.max_position * k:g}, and while the event's program is live "
+                f"event {self.max_event * k:g}, risk ${self.max_event_risk_dollars * k:g}/direction, "
+                f"risk gate limits x{k:g}; programs re-read every {PROGRAM_REFRESH_SECS // 60} min "
                 f"(CMM_PROGRAM_SIZE_MULT=1 turns it off)")
         log(f"cash guard {'ON' if self.cash_guard_enabled else 'OFF'}: new-risk orders held "
             f"while their shard's cash can't fund them, and for {CASH_GUARD_PAUSE_SECS}s after "

@@ -2042,14 +2042,14 @@ class TestRewardProgramSize(unittest.TestCase):
         self.now = datetime.now(timezone.utc)
         self.t_cheap, self.t_mid = _mk(self.CHEAP)["ticker"], _mk(self.MID)["ticker"]
 
-    def _client(self, programs):
+    def _client(self, programs, positions=None):
         markets = [_mk(self.CHEAP), _mk(self.MID)]
-        return RulesFakeClient(markets, {}, {m["ticker"]: self.BOOKS[m["floor_strike"]]
-                                             for m in markets}, programs)
+        return RulesFakeClient(markets, positions or {}, {m["ticker"]: self.BOOKS[m["floor_strike"]]
+                                                          for m in markets}, programs)
 
-    def _run(self, cls=None, programs=(), client=None, bot=None):
+    def _run(self, cls=None, programs=(), client=None, bot=None, positions=None, gate="off"):
         client = client or self._client(list(programs) if not isinstance(programs, Exception)
-                                        else programs)
+                                        else programs, positions)
         if bot is None:
             bot = (cls or mm.MonthlyTouchMarketMaker)(SOL_MAX, client, live=True)
             bot.status_dir = self.tmp.name
@@ -2065,7 +2065,7 @@ class TestRewardProgramSize(unittest.TestCase):
              mock.patch.object(bot, "window_end_utc", return_value=self.now + timedelta(days=10)), \
              mock.patch.object(crypto_risk, "coin_beta", return_value=1.0), \
              mock.patch.object(mm, "log", side_effect=lines.append), \
-             mock.patch.dict(_ros.environ, {"CRYPTO_RISK_GATE": "off"}):
+             mock.patch.dict(_ros.environ, {"CRYPTO_RISK_GATE": gate}):
             bot.run_cycle()
         sizes = {}
         for o in client.created:
@@ -2158,6 +2158,78 @@ class TestRewardProgramSize(unittest.TestCase):
         self.assertEqual(bot.place_with_side_cap([mm.Quote("T1", "bid", 41, 20)], [], set(),
                                                  2e9 + 1), 0)
 
+    # ---- the caps follow the ladder (Jack 2026-12-01: "raise these
+    # commensurately by 2.5x") -------------------------------------------------
+
+    def _live(self, *tickers):
+        return [_prog(t, self.now - timedelta(hours=1), self.now + timedelta(days=1))
+                for t in tickers]
+
+    def _ended(self, *tickers):
+        return [_prog(t, self.now - timedelta(days=2), self.now - timedelta(hours=1))
+                for t in tickers]
+
+    def test_cap_multipliers(self):
+        bot = mm.MonthlyTouchMarketMaker(SOL_MAX, FakeClient(), live=True)
+        bot.state.program_windows = {"T1": [(0.0, 2e9)]}
+        self.assertEqual((bot.market_cap_mult("T1", 1.0), bot.market_cap_mult("T2", 1.0)), (2.5, 1.0))
+        self.assertEqual(bot.event_cap_mult(1.0), 2.5)          # any market of the event live
+        self.assertEqual(bot.event_cap_mult(2e9 + 1), 1.0)      # program over
+        base = mm.TouchMarketMaker(SOL_MAX, FakeClient(), live=True)
+        base.state.program_windows = {"T1": [(0.0, 2e9)]}
+        self.assertEqual((base.market_cap_mult("T1", 1.0), base.event_cap_mult(1.0)), (1.0, 1.0))
+
+    def test_per_market_cap_x2_5_while_the_program_is_live(self):
+        pos = {self.t_mid: 290.0}                  # 10 under the 1x cap of 300
+        _b, _c, plain, _ = self._run(programs=self._ended(self.t_mid), positions=pos)
+        _b, _c, prog, _ = self._run(programs=self._live(self.t_mid), positions=pos)
+        self.assertEqual(sum(plain[self.t_mid].get("bid", [])), 10)
+        self.assertEqual(prog[self.t_mid]["bid"], [20, 20, 20])   # 750 - 290 leaves room
+
+    def test_event_cap_x2_5_while_the_program_is_live(self):
+        class NoRules(mm.MonthlyTouchMarketMaker):     # isolate the event cap
+            max_position = 1e9
+            max_event_risk_dollars = float("inf")
+            reduce_only_at = float("inf")
+            skew_max_cents = 0
+        pos = {self.t_cheap: 1490.0}               # 10 under the 1x event cap of 1500
+        _b, _c, plain, _ = self._run(cls=NoRules, programs=[], positions=pos)
+        _b, _c, prog, lines = self._run(cls=NoRules, positions=pos,
+                                        programs=self._live(self.t_cheap, self.t_mid))
+        self.assertEqual(sum(sum(v.get("bid", [])) for v in plain.values()), 10)
+        self.assertEqual(sum(sum(v.get("bid", [])) for v in prog.values()), 120)
+        self.assertTrue(any("program caps x2.5: event 3750" in ln for ln in lines))
+
+    def test_dollar_risk_cap_x2_5_while_the_program_is_live(self):
+        # -680 at fair 32 is $462 short risk: over the $450 cap, under $1,125;
+        # net -680 is short of reduce-only (900)
+        pos = {self.t_cheap: -680.0}
+        _b, _c, plain, _ = self._run(programs=[], positions=pos)
+        self.assertFalse(any(v.get("ask") for v in plain.values()))   # 1x: no asks anywhere
+        _b, _c, prog, _ = self._run(programs=self._live(self.t_cheap, self.t_mid), positions=pos)
+        self.assertEqual(prog[self.t_mid]["ask"], [20, 20, 20])
+        self.assertTrue(prog[self.t_cheap].get("ask"))            # 750 - 680 = 70 of room
+
+    def test_the_gate_limits_x2_5_for_this_bot_only_while_the_program_is_live(self):
+        seen = []
+        real = crypto_risk.Gate
+
+        def spy(*a, **kw):
+            seen.append(kw.get("limit_mult", 1.0))
+            return real(*a, **kw)
+        with mock.patch.object(crypto_risk, "Gate", side_effect=spy):
+            self._run(programs=self._live(self.t_mid), gate="on")
+            self._run(programs=self._ended(self.t_mid), gate="on")
+        self.assertEqual(seen, [2.5, 1.0])
+
+    def test_over_the_1x_caps_after_the_program_quotes_reduce_only(self):
+        pos = {self.t_mid: 500.0}                   # fine at 750, over 300 once it ends
+        _b, _c, live, _ = self._run(programs=self._live(self.t_mid), positions=pos)
+        self.assertTrue(live[self.t_mid].get("bid"))
+        _b, _c, ended, _ = self._run(programs=self._ended(self.t_mid), positions=pos)
+        self.assertFalse(ended[self.t_mid].get("bid"))           # no adding
+        self.assertTrue(ended[self.t_mid].get("ask"))            # selling it down still quotes
+
     def test_status_reports_the_programs(self):
         live = [_prog(self.t_mid, self.now - timedelta(hours=1), self.now + timedelta(days=1))]
         bot, _c, _s, _ = self._run(programs=live)
@@ -2167,6 +2239,7 @@ class TestRewardProgramSize(unittest.TestCase):
         self.assertEqual((st["program_size_mult"], st["program_markets_live"],
                           st["program_markets_listed"]), (2.5, 1, 1))
         self.assertIsNotNone(st["programs_read_at"])
+        self.assertEqual(st["program_caps_mult"], 2.5)
         base, _c, _s, _ = self._run(cls=mm.TouchMarketMaker, programs=live)
         base.write_status(self.now)
         with open(_ros.path.join(self.tmp.name, "status_SOL-MAX.json"), encoding="utf-8") as f:

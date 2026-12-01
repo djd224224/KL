@@ -17,6 +17,10 @@ the all-coins +-10% limit; +-20% stays $2,000):
   coin-10 / coin+10   that coin alone moves -10% / +10%      limit $500 a coin
   all-10  / all+10    BTC -10% / +10%, each coin x its beta  limit $1,200
   all-20  / all+20    BTC -20% / +20%, each coin x its beta  limit $2,000
+A monthly touch bot whose event has a live liquidity reward program gates
+against these limits x2.5 (Gate limit_mult; Jack 2026-12-01: "raise these
+commensurately by 2.5x", with its x2.5 program ladder); every other bot
+keeps the 1x limits.
 A coin's beta is its 90-day daily log-return beta to BTC, from the fleet's
 own Kraken daily candle cache (BTC = 1). Every held market is repriced
 INSTANTLY with the bots' own models (crypto_touch_mm.touch_prob,
@@ -353,15 +357,21 @@ class Gate:
     scope's current loss (the coin's, or all coins'), not split across bots
     (Jack 2026-11-30: "Yes, match backtest")."""
 
-    def __init__(self, asset: str, view: dict, beta: float, gate_mode: Optional[str] = None):
+    def __init__(self, asset: str, view: dict, beta: float, gate_mode: Optional[str] = None,
+                 limit_mult: float = 1.0):
+        """limit_mult scales every limit for THIS bot's gate only: the monthly
+        touch bot x2.5 while its event's reward program is live (Jack
+        2026-12-01: "raise these commensurately by 2.5x"). The other bots
+        keep the 1x limits, so once the book is past them they only reduce."""
         self.asset, self.beta = asset, beta
         self.mode = gate_mode or mode()
+        self.limit_mult = limit_mult
         self.rem: Dict[str, float] = {}
         self.cuts: List[str] = []
         c = view["coin"].get(asset) or {s: 0.0 for s in SCENARIOS}
         for s, (scope, _m, limit) in SCENARIOS.items():
             pnl = c[s] if scope == "coin" else view["all"][s]
-            self.rem[s] = limit + pnl
+            self.rem[s] = limit * limit_mult + pnl
 
     def room(self, fn: PriceFn, spot: float, pos: float, side: str) -> Tuple[float, Optional[str]]:
         """(contracts this side may add, the binding scenario or None) for one
@@ -413,11 +423,12 @@ class Gate:
     def summary(self, view: dict) -> Optional[str]:
         """One log line when any of this coin's or the fleet's limits is at
         WATCH_RATIO or more, else None."""
-        hot = [u for u in usage(view) if u["ratio"] >= WATCH_RATIO
+        k = self.limit_mult
+        hot = [u for u in usage(view) if u["ratio"] >= WATCH_RATIO * k
                and (u["scope"] == "all" or u["asset"] == self.asset)]
         if not hot:
             return None
-        return (f"risk gate ({self.mode}): " + "; ".join(
+        return (f"risk gate ({self.mode}{f', limits x{k:g}' if k != 1.0 else ''}): " + "; ".join(
             f"{u['asset'] + ' ' if u['asset'] else 'all coins '}{u['scen']} loses ${u['loss']:,.0f} "
-            f"of ${u['limit']:,.0f}" for u in hot)
+            f"of ${u['limit'] * k:,.0f}" for u in hot)
             + (f"; stale bots {len(view['stale'])}" if view["stale"] else ""))

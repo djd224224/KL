@@ -178,6 +178,25 @@ class FleetTests(unittest.TestCase):
         line = cr.Gate("BTC", view, 1.0, gate_mode="dry").summary(view)
         self.assertIn("BTC coin-10 loses $600 of $500", line)
 
+    def test_limit_mult_scales_this_gate_only(self):
+        # Jack 2026-12-01 "raise these commensurately by 2.5x": a monthly touch
+        # bot in a reward program gates against 2.5x the limits
+        view = {"coin": {"BTC": self._pnl(coinm10=-600.0)}, "all": self._pnl(), "live": {"BTC": 1},
+                "live_total": 1, "stale": [], "missing": []}
+        one = cr.Gate("BTC", view, 1.0, gate_mode="on")
+        k = cr.Gate("BTC", view, 1.0, gate_mode="on", limit_mult=2.5)
+        self.assertAlmostEqual(one.rem["coin-10"], 500.0 - 600.0)
+        self.assertAlmostEqual(k.rem["coin-10"], 1250.0 - 600.0)
+        self.assertAlmostEqual(k.rem["all-20"], 2.5 * cr.LIMIT_ALL_20)
+        fn = _fn()
+        self.assertEqual(one.room(fn, 60000.0, 0.0, "sell")[0], 0.0)    # 1x: over the coin limit
+        self.assertGreater(k.room(fn, 60000.0, 0.0, "sell")[0], 0.0)    # 2.5x: $650 left
+        self.assertIsNone(k.summary(view))                              # 600 of 1,250 < 80%
+        self.assertIn("BTC coin-10 loses $600 of $500", one.summary(view))
+        view["coin"]["BTC"] = self._pnl(coinm10=-1100.0)
+        self.assertIn("limits x2.5): BTC coin-10 loses $1,100 of $1,250",
+                      cr.Gate("BTC", view, 1.0, gate_mode="on", limit_mult=2.5).summary(view))
+
     def test_the_publish_block_and_mode(self):
         fn = _fn()
         ex = cr.exposure([(fn, -10.0)], 60000.0, 1.3)
