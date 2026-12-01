@@ -40145,6 +40145,83 @@ class TestWxDayFairFrom14DaysQuotes(unittest.TestCase):
         self.assertIn(self.T, bot._rain_monthly_stood)
 
 
+class TestWxDayFillCap(unittest.TestCase):
+    """DAY SERIES DIRECTIONAL CAP (Jack 2026-12-01: "per-event directional cap
+    at 2500", on the rain / snow day events at x3): an event's filled net at
+    WX_DAY_FILL_CAP one way rests nothing more on that side anywhere in the
+    event. Fixture: an auto day series 30 days out (it rests on the book, THE
+    FAIR FROM 14 DAYS) on TestCpiFairGate's 49x51 book."""
+
+    S = "KXRAINHANUKKAH"
+    _bump = 1
+    _bot, _quotes = TestCpiFairGate._bot, TestCpiFairGate._quotes
+
+    def setUp(self):
+        TestCpiFairGate.setUp(self)
+        d = datetime.now(timezone.utc).astimezone(imm.ET).date() + timedelta(days=30)
+        self.day = d
+        self.EV = f"{self.S}-{d.day:02d}{d.strftime('%b').upper()}{d.strftime('%y')}"
+        self.T = f"{self.EV}-NYC"
+        imm._rain_wknd_state.update(mtime=0.0, markets={}, events={}, open_events={},
+                                    day_series={})
+        self.addCleanup(imm._rain_wknd_state.update, open_events={}, markets={},
+                        day_series={})
+        self.addCleanup(imm.SERIES_OVERRIDES.pop, self.S, None)
+        self.addCleanup(imm._wx_day_cap_on.clear)
+        try:
+            os.remove(imm.RAIN_WKND_FILE)
+        except FileNotFoundError:
+            pass
+
+    def tearDown(self):
+        TestCpiFairGate.tearDown(self)
+
+    def _write(self, p=0.5):
+        at = datetime.now(timezone.utc)
+        with open(imm.RAIN_WKND_FILE, "w", encoding="utf-8") as f:
+            json.dump({"markets": {self.T: {"event": self.EV, "p": p,
+                                            "fetched_at": at.isoformat()}},
+                       "day_series": {self.S: {"sample": self.T}},
+                       "open_events": {self.EV: {"sat": self.day.isoformat(), "days": 1}}}, f)
+        os.utime(imm.RAIN_WKND_FILE, (time.time(), time.time() + TestCpiFairGate._bump))
+        TestCpiFairGate._bump += 1
+        return imm.load_rain_wknd()
+
+    def test_the_adding_side_stops_at_2500_filled(self):
+        self.assertEqual(imm.WX_DAY_FILL_CAP, 2500.0)
+        self.assertIn("WX_DAY_FILL_CAP", imm._CONFIG_CODE_KNOBS)
+        with mock.patch.object(imm, "log", lambda *a, **k: None):
+            self._write()
+        f = imm.wx_day_cap_side
+        self.assertTrue(imm.wx_day_auto_series(self.S))
+        self.assertEqual(f(self.EV, -2500.0), -1)
+        self.assertEqual(f(self.EV, -2499.0), 0)
+        self.assertEqual(f(self.EV, 2500.0), 1)
+        self.assertEqual(f(self.EV, 0.0), 0)
+        # the day series only: the weekend family, the named election-day
+        # rain and the monthlies keep theirs
+        for ev in ("KXRAINWKND-26DEC05", "KXRAINELECTION-03NOV26", "KXRAINNYCM-26DEC"):
+            self.assertEqual(f(ev, -5000.0), 0, ev)
+        with mock.patch.object(imm, "WX_DAY_FILL_CAP", 0.0):
+            self.assertEqual(f(self.EV, -5000.0), 0)
+        # through a cycle: short at the cap, no ask rests and the bid (the
+        # close) still does; one under it, or the cap off, the ask rests; long
+        # at the cap, the bid is the side that stops
+        pads = (imm.PAD_BID_CENTS, imm.PAD_ASK_CENTS)
+        for cap, pos, ask, bid in ((100.0, -100.0, False, True), (100.0, -99.0, True, True),
+                                   (0.0, -100.0, True, True), (100.0, 100.0, True, False)):
+            with mock.patch.object(imm, "WX_DAY_FILL_CAP", cap):
+                _clean_persist()
+                bot = self._bot()
+                self._write()
+                bot.pnl.pos[self.T], bot.pnl.avg[self.T] = pos, 50.0
+                bot.client.positions[self.T] = pos
+                bot.run_cycle()
+                sides = {s for s, px in self._quotes(bot) if px not in pads}
+                self.assertEqual(("ask" in sides, "bid" in sides), (ask, bid),
+                                 (cap, pos, sides))
+
+
 class TestOpenRouterFairLead(unittest.TestCase):
     """Jack 2026-10-30: "Yes, add it", on "Add the OpenRouter weekly ladder to
     the fair lead, standing down around the 00:00Z publish?". Fixture: the

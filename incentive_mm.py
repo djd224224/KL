@@ -17164,6 +17164,7 @@ _CONFIG_CODE_KNOBS = (
     "SNOW_DAY_FAIR_SERIES", "SNOW_DAY_FAIR_PRICE_MIN",       # KXSNOWNYE (2026-11-27)
     "SNOW_DAY_FAIR_PRICE_MAX", "SNOW_DAY_LEAD",            # every snow day (2026-11-27)
     "WX_DAY_SIZE_MULT", "WX_DAY_FAIR_FROM_DAYS",           # rain + snow days (2026-12-01)
+    "WX_DAY_FILL_CAP",                                     # their filled net 2,500 an event
     "RAIN_DAY_DAILY_DAYS",
     "RAIN_MONTHLY_ENABLE", "RAIN_MONTHLY_TOL_CENTS", "RAIN_MONTHLY_TTL_MIN",
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
@@ -21189,6 +21190,35 @@ WX_DAY_FAIR_FROM_DAYS = _env_int("IMM_WX_DAY_FAIR_FROM_DAYS", 14)
 # daily uses (Saturday x2, yield size, join-ahead) are unchanged.
 # IMM_RAIN_DAY_DAILY_DAYS=-1: a daily at every horizon, as before.
 RAIN_DAY_DAILY_DAYS = _env_int("IMM_RAIN_DAY_DAILY_DAYS", 1)
+# DAY SERIES DIRECTIONAL CAP (Jack 2026-12-01: "per-event directional cap at
+# 2500", on the rain / snow day events at x3). Once an event's FILLED own-book
+# net reaches WX_DAY_FILL_CAP one way -- long or short YES summed over its
+# cities -- that side rests nothing more anywhere in the event until the net is
+# back under it: the monthly rain cap's mechanism (RAIN_MONTHLY_EVENT_CAP). The
+# reducing side is untouched, and so is the resting cap (event_cap_contracts:
+# 200 a programmed market under FAIR LEAD -- 10,200 a 51-city rain event,
+# 4,600 a 23-city snow one; Jack's 5,000 for it was withdrawn the same day). A
+# sweep that crosses the cap can still fill what rests at that moment.
+# IMM_WX_DAY_FILL_CAP=0 turns it off.
+WX_DAY_FILL_CAP = _env_float("IMM_WX_DAY_FILL_CAP", 2500.0)
+# event -> the side held off when last logged (+1 the bids, -1 the asks)
+_wx_day_cap_on: Dict[str, int] = {}
+
+
+def wx_day_auto_series(series: str) -> bool:
+    """A rain or snow day series the weekend writer found (AUTO DAY SERIES),
+    which joins at WX_DAY_SIZE_MULT: KXRAINCHRISTMAS, KXSNOWNYE, ..."""
+    return RAIN_DAY_AUTO and series in _rain_wknd_state.get("day_series", {})
+
+
+def wx_day_cap_side(event_ticker: str, net: float) -> int:
+    """+1 when a day series event's filled net is WX_DAY_FILL_CAP or more long
+    (no bid rests anywhere in the event), -1 when it is that short (no ask
+    rests), else 0."""
+    cap = WX_DAY_FILL_CAP
+    if cap <= 0 or not wx_day_auto_series(series_of(event_ticker)):
+        return 0
+    return 1 if net >= cap else -1 if net <= -cap else 0
 
 
 def wx_day_event_first_day(event: str) -> Optional[date]:
@@ -47231,6 +47261,24 @@ class IncentiveMarketMaker:
                     _rain_monthly_cap_on.pop(e, None)
                     log(f"{self.tag} rain-monthly event cap: {e} net {n:+,.0f}, back under "
                         f"{RAIN_MONTHLY_EVENT_CAP:,.0f} -- both sides rest again")
+        # DAY SERIES DIRECTIONAL CAP (wx_day_cap_side): the same on a rain /
+        # snow day event's filled net at WX_DAY_FILL_CAP
+        for e, n in event_net.items():
+            _wc = wx_day_cap_side(e, n)
+            if _wc > 0:
+                event_room_buy[e] = 0.0
+            elif _wc < 0:
+                event_room_sell[e] = 0.0
+            if _wc != _wx_day_cap_on.get(e, 0):
+                if _wc:
+                    _wx_day_cap_on[e] = _wc
+                    log(f"{self.tag} day-series directional cap: {e} net {n:+,.0f} is at the "
+                        f"{WX_DAY_FILL_CAP:,.0f} cap -- no "
+                        f"{'bid' if _wc > 0 else 'ask'} rests in the event until it is back under")
+                else:
+                    _wx_day_cap_on.pop(e, None)
+                    log(f"{self.tag} day-series directional cap: {e} net {n:+,.0f}, back under "
+                        f"{WX_DAY_FILL_CAP:,.0f} -- both sides rest again")
         # A series' own side cut (SIDE_MULT_SERIES under 1) cuts that side's
         # event room by the same factor, as the quote loop cuts its position
         # room (side_cut_room): on a wide event the per-market share binds
