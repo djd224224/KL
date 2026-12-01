@@ -1940,15 +1940,25 @@ def _losers(g) -> list:
             if v <= -SERIES_NAME_MIN_USD]
 
 
-def pull_switch(rec) -> str:
-    """The IMM_LEAD_OFF_SERIES value with the pulls' series added (prefix
-    matches: a series a listed prefix already covers is not repeated)."""
+def pull_new(rec) -> list:
+    """The pulls' series that no IMM_LEAD_OFF_SERIES prefix covers yet."""
     have = list(imm.LEAD_OFF_SERIES)
+    out = []
     for p in rec["pulls"]:
         for s in p["series"]:
             if not s.startswith(tuple(have)):
                 have.append(s)
-    return ",".join(have)
+                out.append(s)
+    return out
+
+
+def pull_switch(rec) -> str:
+    """The IMM_LEAD_OFF_SERIES value with the pulls' series added (prefix
+    matches: a series a listed prefix already covers is not repeated). The
+    quick switch only: the variable replaces the whole list, so a copy in the
+    launcher misses what the code adds later -- the lasting way is
+    LEAD_OFF_PULLED in incentive_mm.py (pull_new's series; 12/01 KXMOONVSPEND)."""
+    return ",".join(list(imm.LEAD_OFF_SERIES) + pull_new(rec))
 
 
 def chart_png(rec):
@@ -2258,10 +2268,12 @@ def record_text(rec, day_iso: str) -> list:
     for p in rec["pulls"]:
         out.append(f"  - {_pull_line(rec, p)}")
     if rec["pulls"]:
-        out.append(f"  To pull them: IMM_LEAD_OFF_SERIES={pull_switch(rec)} in run_incentive_mm.ps1, "
-                   f"then restart_imm.ps1 -Task (no leads there; the markets still quote). The "
-                   f"rewards above are a ceiling on what the lead added, so each loss is the least "
-                   f"pulling would have saved.")
+        out.append(f"  To pull them: add {', '.join(pull_new(rec))} to LEAD_OFF_PULLED in "
+                   f"incentive_mm.py (the bot relaunches on the save; no leads there, the markets "
+                   f"still quote). The quick switch instead: IMM_LEAD_OFF_SERIES={pull_switch(rec)} "
+                   f"in run_incentive_mm.ps1, then restart_imm.ps1 -Task -- it replaces the whole "
+                   f"list. The rewards above are a ceiling on what the lead added, so each loss is "
+                   f"the least pulling would have saved.")
     if rec["watch"]:
         out.append("WATCH (still leading, down lately, under the pull bar):")
         out += [f"  - {_watch_line(w)}" for w in rec["watch"]]
@@ -2328,9 +2340,11 @@ def record_html(rec, day_iso: str, png) -> list:
     if rec["pulls"]:
         h.append(_ul([f'<b style="color:{BAD}">{_esc(p["name"])}</b>: '
                       + _esc(_pull_line(rec, p).split(": ", 1)[1]) for p in rec["pulls"]]))
-        h.append(f'<p style="{S_P}">To pull them: <code>IMM_LEAD_OFF_SERIES='
-                 f'{_esc(pull_switch(rec))}</code> in run_incentive_mm.ps1, then restart_imm.ps1 '
-                 f'-Task. No leads of any kind there; the markets still quote.</p>')
+        h.append(f'<p style="{S_P}">To pull them: add <code>{_esc(", ".join(pull_new(rec)))}'
+                 f'</code> to <code>LEAD_OFF_PULLED</code> in incentive_mm.py (the bot relaunches on '
+                 f'the save). No leads of any kind there; the markets still quote. The quick switch '
+                 f'instead: <code>IMM_LEAD_OFF_SERIES={_esc(pull_switch(rec))}</code> in '
+                 f'run_incentive_mm.ps1, then restart_imm.ps1 -Task; it replaces the whole list.</p>')
         h.append(f'<p style="{S_NOTE}">A pull: lost ${PULL_MIN_USD:,.0f} or more in the last '
                  f'{RECENT_DAYS} days, down over its life too, and led in the last {ACTIVE_DAYS} '
                  f'(series already in IMM_LEAD_OFF_SERIES left out). Since the rewards are a '

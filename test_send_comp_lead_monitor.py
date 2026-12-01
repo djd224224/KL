@@ -1082,6 +1082,7 @@ class TestRecord(unittest.TestCase):
             self.assertEqual([(w["name"], w["why"]) for w in rec["watch"]],
                              [("KXONE", "one day: Nov 10 -$50 of the -$48")])
             self.assertEqual(cm.pull_switch(rec), "KXTOKENUSE,KXSHARE,KXBAD")
+            self.assertEqual(cm.pull_new(rec), ["KXBAD"])
             self.assertEqual(cm._flag(rec, "F1"), "pull a series")
             self.assertEqual(cm._flag(rec, "F2"), "watch")
             self.assertEqual(cm._flag(rec, "F3"), "")
@@ -1107,6 +1108,7 @@ class TestRecord(unittest.TestCase):
         for s in ("THE RECORD: every day since Oct 31", "PULL (lost $25+ in the last 14 days",
                   "  - KXBAD (series, F1): -$60 in the last 14 days",
                   "IMM_LEAD_OFF_SERIES=KXTOKENUSE,KXBAD in run_incentive_mm.ps1",
+                  "To pull them: add KXBAD to LEAD_OFF_PULLED in incentive_mm.py",
                   "WATCH (still leading", "BY FAMILY (lifetime, worst first)",
                   "-$500 of it in series now off", "EVENTS THAT LOST MOST", "LEADING NOW",
                   "BY SOURCE (lifetime): model fair", "THE DAY: Thu 10/29", "NET +$44.50"):
