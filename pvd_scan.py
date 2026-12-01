@@ -335,7 +335,10 @@ def news_driven_out(s: str) -> bool:
     """POLITICS: NEWS-DRIVEN OUT reaches the waves (Jack 2026-11-28: "Waves should also
     not include these"): a series out of the Politics family as news-driven or easily
     picked off (incentive_mm.politics_news_wave_out) is never listed -- not relit, not
-    newly listed. Entries it has now stay on the list: the bot reads them as off their
+    newly listed. Since 2026-11-30 (Jack: "the applicable markets shouldnt be part of
+    waves anymore ... given the news risk") that is every series the Politics news
+    rule covers -- a Politics auto member, or one with its evidence on file, its pause
+    over or not. Entries it has now stay on the list: the bot reads them as off their
     wave, so a held one is still closed by the waves' unwind."""
     return imm.politics_news_wave_out(s) is not None
 
@@ -477,7 +480,7 @@ def scan(write: bool) -> int:
             continue                        # can't reach the bar even with the whole pool
         cands[t] = pr
     if news_out:
-        log(f"news-driven, out of the Politics family: {len(news_out)} series not listed "
+        log(f"news-driven, the Politics news rule (off every wave): {len(news_out)} series not listed "
             f"({', '.join(sorted(news_out)[:10])}{' ...' if len(news_out) > 10 else ''})")
     n_ext = sum(1 for t in cands if cands[t].get("extend"))
     n_relit = sum(1 for t in cands if t in L) - n_ext

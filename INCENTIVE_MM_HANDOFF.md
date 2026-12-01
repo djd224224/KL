@@ -11433,3 +11433,13 @@ Jack: "Bottom bids: from 1x to 1.5x. Middle and top asks: from 2.25x to 3x. let 
   - The depth study (11/23): middle+top asks adding at 180+ -5.4c a contract (I Play Rocky's runaway -$944; +21.5c without it), bottom bids +32.4c.
   - A runaway film can now take short YES on its middle/top strikes to 450 each. The film cap (5,000 net) still holds.
 - **To judge it:** fills by side x third since this commit, to settlement (`run-logs/incentive-mm/report_tools/rt_study/`), against the 11/23-11/30 week.
+
+### 2026-12-01 — Politics: off every wave for good (not only while paused)
+
+Jack 2026-11-30 (~01:00Z 12/01), after KXPRSTATEHOUSE-26NOV-YES came back with the 3-hour pause (52548af) at its wave's bank-stepped 300 a side and a taker took the whole 322 bid at 38c (+300, about -$30 at the mid): "with Today's change ... turned 'out for good' into a 3-hour pause, the applicable markets shouldnt be part of waves anymore and so shouldnt be quoting at 200 given the news risk".
+
+- `politics_wave_barred(series)`: a wave entry (not a cheap-side book) of any series the Politics news rule covers is off its wave for good. That means a Politics auto member, or a series with Politics news-rule evidence on file, its pause over or not. `pvd_entry` reads it as off its wave; `politics_news_wave_out` hands the same to pvd_scan (never lists or relights), wave_detect (CHECK) and pvd_waves' dark check (off on purpose).
+- Between pauses such a market quotes only as a Politics family member, at the family's own size. A held one the family leaves out is closed by the waves' unwind.
+- On 12/01 that took 4 live wave markets off: KXPRSTATEHOUSE-26NOV-YES / -27JUL01, KXDCSTATEHOODHOUSE-26NOV / -27JUL01.
+- Election headcount votes' pauses (a65b4e8) keep the 11/28 reading: off their wave only while paused.
+- Switches: `IMM_POLITICS_WAVES_OFF=0` (back to off-only-while-paused), `IMM_POLITICS_NEWS_KEEP`, `IMM_POLITICS_NEWS_GUARD=0`.

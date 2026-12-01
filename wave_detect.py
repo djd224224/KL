@@ -426,11 +426,13 @@ def judge(s: str, g: dict, ms: dict, meta: dict, ctx: dict, a, now: datetime) ->
     nout = imm.politics_news_wave_out(s)
     if nout is not None:
         # POLITICS: NEWS-DRIVEN OUT (Jack 2026-11-28: "Waves should also not include
-        # these"): pvd_scan never lists it, the bot reads its entries as off their wave
+        # these"; since 11/30 every series the rule covers, its pause over or not):
+        # pvd_scan never lists it, the bot reads its entries as off their wave
         verdict = "CHECK"
         reg_w = ""                  # no relight: pass 7 lists none of it
-        why.append(f"news-driven: out of the Politics family since "
-                   f"{str(nout.get('at') or '?')[:10]}, off every wave")
+        why.append(f"news-driven: Politics news-rule evidence since "
+                   f"{str(nout.get('at'))[:10]}, off every wave" if nout.get("at") else
+                   "news-driven: a Politics auto member, off every wave for its news risk")
     elif n_list >= 0.5 * len(tick) or reg_w:
         verdict = "LISTED"
         if reg_w and n_list < 0.5 * len(tick):

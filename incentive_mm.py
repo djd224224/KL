@@ -11843,8 +11843,9 @@ def pvd_entry(ticker: str, now_utc: Optional[datetime] = None) -> Optional[dict]
     # unwind (_wave_unwind_manage, under UNWIND_ONLY_WAVES) as any ended wave
     # market is. Read live, so a series that goes out mid-period leaves its wave
     # at once. A cheap-side book is no wave: it stays.
-    if POLITICS_NEWS_OUT and not e.get("cheap") \
-            and politics_news_out(series_of(ticker)) is not None:
+    # Since 2026-11-30 (OFF EVERY WAVE FOR GOOD) a series the rule covers stays
+    # off its wave between pauses too: politics_wave_barred.
+    if not e.get("cheap") and politics_wave_barred(series_of(ticker)) is not None:
         return None
     return e
 
@@ -13801,6 +13802,26 @@ POLITICS_NEWS_FILL_MIN_CT = _env_float("IMM_POLITICS_NEWS_FILL_MIN_CT", 10.0)
 # after its "at" -- long over -- so those series quote again.
 # IMM_POLITICS_NEWS_PAUSE_H=0 is out for good again, the old entries with it.
 POLITICS_NEWS_PAUSE_H = _env_float("IMM_POLITICS_NEWS_PAUSE_H", 3.0)
+# OFF EVERY WAVE FOR GOOD (Jack 2026-11-30, after KXPRSTATEHOUSE-26NOV-YES came
+# back with the pause at its wave's 300 a side and a taker took the whole 322
+# bid at 38c: "with Today's change ... turned 'out for good' into a 3-hour
+# pause, the applicable markets shouldnt be part of waves anymore and so
+# shouldnt be quoting at 200 given the news risk"). A pause ends a series'
+# time out of the FAMILY; it no longer puts the series back on a wave. A wave
+# entry (not a cheap-side book) of any series this rule covers -- a Politics
+# auto member, or a series with Politics news-rule evidence on file, its pause
+# over or not (politics_wave_barred) -- reads as off its wave (pvd_entry), and
+# the wave tools never list or relight it (politics_news_wave_out). Between
+# pauses such a market quotes only as a Politics family member, at the family's
+# own size, never at a wave's 200 a side or its bank step; a held one the family
+# leaves out is closed by the waves' unwind. On 11/30 that took four live wave
+# markets off: KXPRSTATEHOUSE-26NOV-YES / -27JUL01, KXDCSTATEHOODHOUSE-26NOV /
+# -27JUL01. The election headcount votes' pauses are their own rule and keep
+# the 11/28 reading. Jack's keep list (IMM_POLITICS_NEWS_KEEP) and the rule's
+# switch (IMM_POLITICS_NEWS_GUARD=0) still put a series back;
+# IMM_POLITICS_WAVES_OFF=0 returns to the 11/28 reading (off its wave only while
+# out or paused).
+POLITICS_WAVES_OFF = os.environ.get("IMM_POLITICS_WAVES_OFF", "1") != "0"
 POLITICS_NEWS_OUT_FILE = "politics_news_out.json"       # in STATUS_DIR: the watch writes it
 POLITICS_NEWS_FILLS_FILE = "politics_news_fills.json"   # in STATUS_DIR: the bot writes it
 POLITICS_NEWS_OUT: Dict[str, dict] = {}
@@ -13851,7 +13872,7 @@ def load_politics_news_out() -> int:
         now_live = sum(1 for s in fresh if politics_news_out(s) is not None)
         log(f"[IMM] politics news-driven out: {len(fresh)} series "
             f"({changed} changed; {now_live} out or paused now)"
-            + (f"; {len(off)} live wave-list market(s) of them off their wave: "
+            + (f"; {len(off)} live wave-list market(s) of Politics news-rule series off their wave: "
                f"{', '.join(off[:8])}{' ...' if len(off) > 8 else ''}" if off else ""))
     return changed
 
@@ -13908,13 +13929,34 @@ def politics_news_out(series: str, now_ts: Optional[float] = None) -> Optional[d
     return e
 
 
+def politics_wave_barred(series: str, now_ts: Optional[float] = None) -> Optional[dict]:
+    """Why a wave entry of `series` reads as off its wave (OFF EVERY WAVE FOR
+    GOOD): its Politics news-rule evidence (an out-list entry, its pause over
+    or not), or {"at": None, "wave_why": ...} for a Politics auto member with
+    none; None for any other series, one Jack keeps in, with the rule off
+    (IMM_POLITICS_NEWS_GUARD=0), or under IMM_POLITICS_WAVES_OFF=0 -- then the
+    11/28 reading: politics_news_out, off only while out or paused."""
+    if not POLITICS_WAVES_OFF:
+        return politics_news_out(series, now_ts)
+    if not POLITICS_NEWS_GUARD or series in POLITICS_NEWS_KEEP:
+        return None
+    e = POLITICS_NEWS_OUT.get(series)
+    if e is not None and not election_headcount_series(series):
+        return e
+    if series in POLITICS_AUTO_SERIES:
+        return {"at": None, "wave_why": "a Politics auto member, off every wave for its news risk"}
+    # an election headcount vote's own pause: off its wave while it runs only
+    return politics_news_out(series, now_ts) if e is not None else None
+
+
 def politics_news_wave_markets(now_utc: Optional[datetime] = None) -> List[str]:
-    """The live wave entries (not cheap-side books) of news-driven out series:
-    what pvd_entry reads as off their wave."""
+    """The live wave entries (not cheap-side books) of the series the Politics
+    news rule covers (politics_wave_barred): what pvd_entry reads as off their
+    wave."""
     now_utc = now_utc or datetime.now(timezone.utc)
     return sorted(t for t, e in PVD_MARKETS.items()
                   if not e.get("cheap") and now_utc < e["stop"]
-                  and politics_news_out(series_of(t)) is not None)
+                  and politics_wave_barred(series_of(t)) is not None)
 
 
 # THE WAVE TOOLS READ THE SAME LIST (Jack 2026-11-28: "Waves should also not
@@ -13956,13 +13998,14 @@ def politics_news_switches_from_launcher(path: Optional[str] = None) -> Dict[str
 
 
 def politics_news_wave_out(series: str) -> Optional[dict]:
-    """For the wave tools: politics_news_out on the current files, with the
-    launcher's switches read once a process."""
+    """For the wave tools: politics_wave_barred on the current files (the
+    out-lists and the Politics auto members), with the launcher's switches read
+    once a process."""
     if not _politics_news_state.get("launcher"):
         _politics_news_state["launcher"] = True
         politics_news_switches_from_launcher()
-    load_politics_news_out()
-    return politics_news_out(series)
+    load_politics_auto_series()          # reloads the out-lists too
+    return politics_wave_barred(series)
 
 
 def politics_news_fill_out(count: float, left, rem, pos_before: float,
@@ -16823,6 +16866,7 @@ _CONFIG_CODE_KNOBS = (
     "POLITICS_NEWS_MIN_CT", "POLITICS_NEWS_WINDOW_MIN", "POLITICS_NEWS_TAKER_SHARE",
     "POLITICS_NEWS_HOLD_FRAC", "POLITICS_NEWS_LOOKBACK_DAYS", "POLITICS_NEWS_FILL_MIN_CT",
     "POLITICS_NEWS_PAUSE_H",                      # a 3h pause, not out for good (2026-11-30)
+    "POLITICS_WAVES_OFF",                         # ...and off every wave for good (2026-11-30)
     "CHEAP_UNWIND_AT_MARKET",                     # cheap unwinds at the market while earning (2026-11-30)
     # ...and its election headcount votes' pause (2026-11-30)
     "ELECTION_HEADCOUNT_NEWS", "ELECTION_HEADCOUNT_PAUSE_H",

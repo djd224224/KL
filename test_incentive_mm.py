@@ -36493,7 +36493,7 @@ class TestPoliticsNewsOffWaves(unittest.TestCase):
         lines = []
         with mock.patch.object(imm, "log", lines.append):
             self.assertEqual(self._out(["KXGOOD"]), 1)
-        self.assertTrue(any("1 live wave-list market(s) of them off their wave: KXGOOD-99DEC31-A"
+        self.assertTrue(any("1 live wave-list market(s) of Politics news-rule series off their wave: KXGOOD-99DEC31-A"
                             in x for x in lines), lines)
         self.assertIsNone(imm.pvd_entry(self.T))
         self.assertIsNone(imm.wave_entry(self.T))
@@ -36512,6 +36512,51 @@ class TestPoliticsNewsOffWaves(unittest.TestCase):
         self._out(["KXOTHER"])
         self.assertIsNotNone(imm.pvd_entry(self.T))
         self.assertEqual(imm.politics_news_wave_markets(), [])
+
+    def test_off_its_wave_for_good_after_the_pause(self):
+        """Jack 2026-11-30: "with Today's change ... turned 'out for good' into a
+        3-hour pause, the applicable markets shouldnt be part of waves anymore and
+        so shouldnt be quoting at 200 given the news risk" (KXPRSTATEHOUSE-26NOV-YES
+        came back at its wave's 300 a side and a taker took the 322 bid)."""
+        hc = "KXSCHUMERVOTES-27JAN03-AL36"            # an election headcount vote
+        mem = "KXMEMB-99DEC31-A"                      # a Politics auto member, no evidence
+        self._write({self.T: {"bid_max": 49, "ask_min": 51, "size": 200},
+                     mem: {"bid_max": 49, "ask_min": 51, "size": 200},
+                     hc: {"bid_max": 49, "ask_min": 51, "size": 200}})
+        # (the headcount class itself rests on the election list, not loaded here)
+        p = mock.patch.object(imm, "election_headcount_series", lambda s: s == "KXSCHUMERVOTES")
+        p.start()
+        self.addCleanup(p.stop)
+        old = (datetime.now(timezone.utc) - timedelta(hours=4)).isoformat()
+        with open(imm.politics_news_paths()[0], "w", encoding="utf-8") as f:
+            json.dump({"series": {s: {"at": old, "source": "tape", "why": f"{s}: a news move"}
+                                  for s in ("KXGOOD", "KXSCHUMERVOTES")}}, f)
+        imm._politics_news_state["mtimes"] = (None, None)
+        imm.load_politics_news_out()
+        with mock.patch.object(imm, "POLITICS_NEWS_PAUSE_H", 3.0), \
+                mock.patch.object(imm, "POLITICS_AUTO_SERIES", {"KXGOOD", "KXMEMB"}):
+            # the pause is over: back in the family, but off its wave for good
+            self.assertIsNone(imm.politics_news_out("KXGOOD"))
+            self.assertIsNone(imm.pvd_entry(self.T))
+            self.assertIsNone(imm.pvd_entry(mem))
+            self.assertEqual(imm.politics_wave_barred("KXMEMB")["at"], None)
+            # a headcount vote's pause keeps the 11/28 reading: back on its wave
+            self.assertIsNotNone(imm.pvd_entry(hc))
+            self.assertEqual(imm.politics_news_wave_markets(), sorted([self.T, mem]))
+            self.assertIn(self.T, imm.PVD_MARKETS)    # still listed: a held one still closes
+            # the switches put them back
+            with mock.patch.object(imm, "POLITICS_WAVES_OFF", False):
+                self.assertIsNotNone(imm.pvd_entry(self.T))
+                self.assertIsNotNone(imm.pvd_entry(mem))
+            with mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset({"KXGOOD"})):
+                self.assertIsNotNone(imm.pvd_entry(self.T))
+            with mock.patch.object(imm, "POLITICS_NEWS_GUARD", False):
+                self.assertIsNotNone(imm.pvd_entry(mem))
+            # a cheap-side book is no wave: it stays
+            imm.PVD_MARKETS[self.T2] = dict(imm.PVD_MARKETS[self.T], cheap=True)
+            self.assertIsNotNone(imm.cheap_entry(self.T2))
+        self.assertTrue(imm.POLITICS_WAVES_OFF)
+        self.assertIn("POLITICS_WAVES_OFF", imm._CONFIG_CODE_KNOBS)
 
     def test_flat_it_quotes_nothing_held_it_only_closes(self):
         def run(pos, avg, out=True, flag=False):

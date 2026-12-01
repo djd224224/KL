@@ -36,6 +36,9 @@ class _OutList(unittest.TestCase):
                   # the launcher's switches are read once a process: not the box's here
                   mock.patch.dict(imm._politics_news_state, {"launcher": True, "mtimes": (None, None)}),
                   mock.patch.dict(imm.POLITICS_NEWS_OUT, {}, clear=True),
+                  # the Politics auto members: this temp dir's file (none unless a test writes one)
+                  mock.patch.object(imm, "POLITICS_AUTO_SERIES", set()),
+                  mock.patch.dict(imm._politics_auto_state, {"mtime": 0.0}),
                   mock.patch.object(pvd_waves, "INC", self.tmp),
                   mock.patch.dict(pvd_waves._NEWS_OUT, {}, clear=True)):
             p.start()
@@ -86,7 +89,7 @@ class TestTheDetectorCallsItCheck(_OutList):
         self.assertEqual(r["verdict"], "CHECK")
         self.assertFalse(r["relight"])
         self.assertEqual(r["registry_wave"], "")
-        self.assertIn("news-driven: out of the Politics family since 2026-11-28, off every wave",
+        self.assertIn("news-driven: Politics news-rule evidence since 2026-11-28, off every wave",
                       r["why"])
         # the alert names it as such among the denied
         self.assertIn("news-driven", wave_alert.deny_reason(r))
@@ -98,13 +101,51 @@ class TestTheDarkCheckNamesIt(_OutList):
 
     def test_off_on_purpose(self):
         why = pvd_waves.dark_off_reason({"event": "KXOUT-26NOV"}, "w1111-pol", {"waves": {}})
-        self.assertIn("news-driven: out of the Politics family since 2026-11-28, off every wave", why)
+        self.assertIn("news-driven: Politics news-rule evidence since 2026-11-28, off every wave", why)
         self.assertIn("2026-11-28", pvd_waves.dark_off_reason({"event": "KXFILL-26NOV"}, None, {"waves": {}}))
         self.assertIsNone(pvd_waves.dark_off_reason({"event": "KXIN-26NOV"}, None, {"waves": {}}))
         self.assertIsNone(pvd_waves.dark_off_reason({}, None, {"waves": {}}))      # no event: as before
         pvd_waves._NEWS_OUT.clear()
         with mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset({"KXOUT"})):
             self.assertIsNone(pvd_waves.dark_off_reason({"event": "KXOUT-26NOV"}, None, {"waves": {}}))
+
+
+class TestEveryPoliticsMemberOffWaves(_OutList):
+    """Jack 2026-11-30: "with Today's change ... turned 'out for good' into a
+    3-hour pause, the applicable markets shouldnt be part of waves anymore" --
+    a Politics auto member with no evidence, and a series whose pause is over,
+    stay off every wave."""
+
+    def setUp(self):
+        super().setUp()
+        with open(imm.politics_auto_path(), "w", encoding="utf-8") as f:
+            json.dump({"series": ["KXMEMBER", "KXOUT"]}, f)
+        p = mock.patch.object(imm, "POLITICS_NEWS_PAUSE_H", 3.0)    # the pause, as live
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_members_and_paused_out_series_stay_off(self):
+        # KXOUT's 11/28 entry has no "until": its pause ended 3h after -- back in the family
+        self.assertIsNone(imm.politics_news_out("KXOUT"))
+        self.assertTrue(pvd_scan.news_driven_out("KXOUT"))          # ...but off every wave
+        self.assertTrue(pvd_scan.news_driven_out("KXMEMBER"))       # a member, no evidence
+        self.assertFalse(pvd_scan.news_driven_out("KXOTHERSERIES"))
+        with mock.patch.object(imm, "POLITICS_WAVES_OFF", False):   # the 11/28 reading
+            self.assertFalse(pvd_scan.news_driven_out("KXOUT"))
+            self.assertFalse(pvd_scan.news_driven_out("KXMEMBER"))
+        with mock.patch.object(imm, "POLITICS_NEWS_KEEP", frozenset({"KXMEMBER"})):
+            self.assertFalse(pvd_scan.news_driven_out("KXMEMBER"))
+
+    def test_the_detector_and_the_dark_check_say_why(self):
+        ctx = {"listed": set(), "quoted": set(), "reg_series": {}}
+        a = argparse.Namespace(min_events=5, min_days_out=14, min_soon_days=1)
+        g = {"markets": {"KXMEMBER-26NOV": {"pool": 300.0, "start": NOW, "end": NOW, "target": 1000.0}},
+             "pool": 300.0, "start": NOW, "end": NOW}
+        r = wave_detect.judge("KXMEMBER", g, {}, {}, ctx, a, NOW)
+        self.assertEqual((r["verdict"], r["relight"]), ("CHECK", False))
+        self.assertIn("news-driven: a Politics auto member, off every wave for its news risk", r["why"])
+        why = pvd_waves.dark_off_reason({"event": "KXMEMBER-26NOV"}, "w1111-pol", {"waves": {}})
+        self.assertIn("a Politics auto member, for its news risk, off every wave", why)
 
 
 if __name__ == "__main__":

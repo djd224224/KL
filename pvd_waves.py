@@ -2560,11 +2560,12 @@ def news_out_since(series: str) -> "str | None":
     the switch) decides only for a series on them, so nothing else imports the bot."""
     if "names" not in _NEWS_OUT:
         names = set()
-        for f in ("politics_news_out.json", "politics_news_fills.json"):
+        # ...and the Politics auto members (2026-11-30: off every wave for good)
+        for f in ("politics_news_out.json", "politics_news_fills.json", "politics_auto_series.json"):
             try:
                 with open(os.path.join(INC, f), encoding="utf-8") as fh:
                     names |= set(((json.load(fh) or {}).get("series") or {}))
-            except (OSError, ValueError, AttributeError):
+            except (OSError, ValueError, AttributeError, TypeError):
                 pass
         _NEWS_OUT["names"] = names
     if series not in _NEWS_OUT["names"]:
@@ -2578,7 +2579,8 @@ def news_out_since(series: str) -> "str | None":
             ev = imm.politics_news_wave_out(series)
         except Exception:                           # noqa: BLE001  (a label only)
             ev = None
-        _NEWS_OUT[series] = str((ev or {}).get("at") or "?")[:10] if ev is not None else None
+        _NEWS_OUT[series] = ((str(ev.get("at"))[:10] if ev.get("at") else "member")
+                             if ev is not None else None)
     return _NEWS_OUT[series]
 
 
@@ -2586,8 +2588,10 @@ def dark_off_reason(e: dict, wave: "str | None", reg: dict) -> "str | None":
     """Why a listed market rests nothing ON PURPOSE (not a dark alert), else None."""
     since = news_out_since(str(e.get("event") or "").split("-")[0])
     if since:
-        return (f"news-driven: out of the Politics family since {since}, off every wave "
-                f"(Jack 11/28; a held one rests only the waves' close)")
+        what = (f"Politics news-rule evidence since {since}" if since != "member"
+                else "a Politics auto member, for its news risk")
+        return (f"news-driven: {what}, off every wave (Jack 11/28 + 11/30; a held one "
+                f"rests only the waves' close)")
     tp = e.get("tpause") if isinstance(e.get("tpause"), dict) else None
     if tp and tp.get("mode") == "off":
         return f"paused on purpose (--pause-at {e.get('tpause', {}).get('pc', '?')}c)"
