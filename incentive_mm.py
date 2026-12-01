@@ -21160,7 +21160,9 @@ def rain_wknd_series(series: str) -> bool:
 # rungs, per-market and per-event caps and the skew knees together. The
 # weekend family itself (RAINWKND_SIZE_MULT) and the named election-day rain
 # keep theirs. IMM_WX_DAY_SIZE_MULT=1 reverts at the bot's next start.
-WX_DAY_SIZE_MULT = _env_float("IMM_WX_DAY_SIZE_MULT", 2.0)
+# x3 since the same day (Jack: "3x instead of 2x base size on these
+# snow/rain events"; x2 ran 13:04-13:5xZ 12/01, 6073855).
+WX_DAY_SIZE_MULT = _env_float("IMM_WX_DAY_SIZE_MULT", 3.0)
 # THE FAIR FROM 14 DAYS (Jack 2026-12-01: "when 14 or more days, dont use
 # fair just rest on book. when less than 14 days out, use fair as gate"). On
 # 12/01, 24 and 30 days out, the snow fair was the station's climatology
