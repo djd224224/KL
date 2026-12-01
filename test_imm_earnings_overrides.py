@@ -17,6 +17,8 @@ from datetime import date
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import imm_earnings_overrides as ieo                               # noqa: E402
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 
 def _e(day, time, details, location):

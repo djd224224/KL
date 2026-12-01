@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 _stubs = {m: sys.modules.pop(m) for m in ("incentive_mm", "kalshi_reads")
           if m in sys.modules and not getattr(sys.modules[m], "__file__", None)}
 import pvd_scan as ps  # noqa: E402
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 sys.modules.update(_stubs)
 
 

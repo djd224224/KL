@@ -11,6 +11,8 @@ from unittest import mock
 
 import imm_review as rv
 import imm_review_backup as bk
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 
 class FakeBQ:

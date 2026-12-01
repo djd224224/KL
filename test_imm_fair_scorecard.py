@@ -17,6 +17,8 @@ import imm_fair_marks as fm
 import imm_fair_scorecard as fs
 import imm_review as rv
 import send_imm_review as sr
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 DAY = date(2026, 11, 24)
 

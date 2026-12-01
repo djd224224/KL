@@ -10,6 +10,8 @@ import send_imm_toxic_halts as th
 import send_lone_ref_monitor as lm
 import imm_pvd_watch as pw
 import pvd_scan as ps
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 # test_send_imm_toxic_halts swaps th._get for a fake in its setUpModule (never put
 # back): keep the real readers as imported

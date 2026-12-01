@@ -11,6 +11,8 @@ from datetime import date, datetime, timezone
 from unittest import mock
 
 import send_mlb_nights_report as mr
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 HEAD = ("ts,ticker,ext_bid,ext_ask,yes_depth,no_depth,target,est_frac,qual_sides,acct_pos,"
         "own_pos,pool_per_day,quoted,own_bid_ct,own_ask_ct,own_bid_top,own_ask_top,own_pad_bid_ct,"

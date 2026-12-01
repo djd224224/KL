@@ -9,6 +9,8 @@ import unittest
 from datetime import datetime, timezone
 
 import imm_heightened_report as R
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 DAY0 = datetime(2026, 11, 14, tzinfo=timezone.utc).timestamp()
 A, B = "KXEVT-26NOV14-A", "KXEVT-26NOV14-B"

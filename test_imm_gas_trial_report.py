@@ -7,6 +7,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 import imm_gas_trial_report as g
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 START = datetime(2026, 10, 1, 17, 30, tzinfo=timezone.utc)      # 13:30 ET
 

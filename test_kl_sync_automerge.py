@@ -18,6 +18,8 @@ from datetime import date
 from unittest import mock
 
 import kl_sync_automerge as am
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIVE = os.path.normcase(r"C:\Users\jackd\Documents\KL")

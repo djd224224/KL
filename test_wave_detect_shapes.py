@@ -15,6 +15,8 @@ if "kalshi_reads" not in sys.modules:
     _m.kalshi_get_all = lambda *a, **k: []
     sys.modules["kalshi_reads"] = _m
 import wave_detect as wd  # noqa: E402
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 NOW = datetime(2026, 11, 14, 18, 0, tzinfo=timezone.utc)
 YT = [{"name": "YouTube", "url": "https://charts.youtube.com/US"}]

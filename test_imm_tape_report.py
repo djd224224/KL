@@ -7,6 +7,8 @@ import unittest
 from unittest import mock
 
 import imm_tape_report as rep
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 T0 = 1793577600.0                 # 2026-11-02 00:00:00Z
 E = "KXEVT-26NOV05"

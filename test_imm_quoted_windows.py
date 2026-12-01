@@ -13,6 +13,8 @@ import unittest
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
 import imm_quoted_windows as qw
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 ET = qw.ET
 DAY = date(2026, 11, 20)          # a Friday: the window's last day

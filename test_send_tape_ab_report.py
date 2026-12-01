@@ -7,6 +7,8 @@ from unittest import mock
 
 import send_tape_ab_report as em
 from test_imm_tape_ab_report import make_fixture
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 
 class _FakeAlerter:

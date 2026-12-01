@@ -7,6 +7,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 import imm_astest_picks as P
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 
 def utc(y, mo, d, h=0, mi=0):

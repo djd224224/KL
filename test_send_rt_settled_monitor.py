@@ -11,6 +11,8 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 
 import send_rt_settled_monitor as rs
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 imm = rs.imm
 T = "KXRT-GOD-80"

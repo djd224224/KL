@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 
 import combo_maker as cm
 import combo_scorecard as sc
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 T0 = 1793925000.0               # 2026-11-06 ~00:30Z
 DAY = "2026-11-06"

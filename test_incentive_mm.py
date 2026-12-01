@@ -14491,15 +14491,14 @@ class TestNoLivePathUnderTest(unittest.TestCase):
     live dir fails here, whichever gate adds it next."""
 
     def test_every_baked_path_is_redirected(self):
-        live = os.path.normcase(os.path.abspath(os.environ.get(
-            "IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")))
-        self.assertNotEqual(os.path.normcase(os.path.abspath(imm.STATUS_DIR)), live)
+        # the live folders are imm_test_sandbox's: since 2026-12-01 install() points
+        # IMM_STATUS_DIR at the sandbox, so the env no longer names the live one
+        self.assertFalse(imm_test_sandbox.is_live(imm.STATUS_DIR), imm.STATUS_DIR)
         bad = [f"{owner}.{name}"
                for owner, ns in (("imm", vars(imm)),
                                  ("IncentiveMarketMaker", vars(imm.IncentiveMarketMaker)))
                for name, v in ns.items()
-               if name.isupper() and isinstance(v, str) and v
-               and os.path.normcase(os.path.abspath(v)).startswith(live)]
+               if name.isupper() and isinstance(v, str) and v and imm_test_sandbox.is_live(v)]
         self.assertEqual(bad, [])
 
 

@@ -15,7 +15,23 @@ module global or a class attribute, a str -- is pointed at the same spot under o
 temporary folder for the process, and so is any already-imported KL module's global
 of that kind (ws_stale_score's DEFAULT_DIR copy, say). It is idempotent. refuse_live(path)
 raises before a test helper deletes or writes a live path. LIVE_RUNLOGS is where the
-live box keeps them."""
+live box keeps them.
+
+INDIRECT IMPORTERS (2026-12-01). At ~14:10Z 12/01 `python -m unittest
+test_send_rt_settled_monitor` -- a module that reaches incentive_mm only through
+send_rt_settled_monitor -> send_comp_lead_monitor, so the 11/29 static check (a module
+that imports incentive_mm DIRECTLY installs this) never asked it to -- wrote its test
+day into the live run-logs and its tearDown deleted the files: the hourly reward cache,
+the 10/30 day log, fills and selection snapshot, and rt_settled_report.json. 40 test
+modules reached incentive_mm that way without install(). Now install() also
+- sets IMM_STATUS_DIR to the sandbox's incentive-mm folder (unless already a non-live
+  folder), so a module imported later that defaults its folder from it starts there,
+  and so do the child processes a test starts;
+- puts a meta-path hook first: every KL module imported AFTER install() is swept as
+  soon as it has run (a test's own lazy `import imm_quoted_windows`, say), and
+test_imm_test_sandbox checks that every test module whose imports reach incentive_mm,
+directly or not, calls install() at import."""
+import importlib.abc
 import os
 import sys
 import tempfile
@@ -76,29 +92,87 @@ def _rewrite(owner, name: str, value, tmp: str) -> None:
             pass
 
 
+def _live_abs(value) -> bool:
+    """A sweep rewrites ABSOLUTE live paths only. A relative "run-logs/..." string is a
+    repo-relative pattern -- kl_sync_automerge's git path prefix ALLOW_PREFIX and its
+    OFF_FILE, joined to a box folder -- which an absolute sandbox path would break (12/01:
+    9 of its tests, once the indirect importers installed the sandbox)."""
+    return isinstance(value, str) and os.path.isabs(value) and is_live(value)
+
+
 def _sweep(mod, tmp: str) -> None:
     for name, value in list(vars(mod).items()):
-        if isinstance(value, str) and is_live(value):
+        if _live_abs(value):
             _rewrite(mod, name, value, tmp)
         elif isinstance(value, type) and getattr(value, "__module__", None) == mod.__name__:
             for cname, cval in list(vars(value).items()):
-                if isinstance(cval, str) and is_live(cval):
+                if _live_abs(cval):
                     _rewrite(value, cname, cval, tmp)
+
+
+def _is_kl_file(f) -> bool:
+    return bool(f) and os.path.normcase(os.path.dirname(os.path.abspath(f))) in _KL_DIRS
+
+
+class _SweepLoader(importlib.abc.Loader):
+    """A KL module's own loader, then the sweep, once the module has run."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def create_module(self, spec):
+        return self._inner.create_module(spec)
+
+    def exec_module(self, module):
+        self._inner.exec_module(module)
+        if _state["tmp"] is not None:
+            _sweep(module, _state["tmp"])
+
+    def __getattr__(self, name):            # get_source, get_code, ... as the inner loader
+        return getattr(self._inner, name)
+
+
+class _SweepFinder(importlib.abc.MetaPathFinder):
+    """First on sys.meta_path after install(): finds a module with the finders after it,
+    and wraps a KL module's loader so its paths are swept as soon as it has run."""
+
+    def find_spec(self, name, path=None, target=None):
+        for finder in sys.meta_path:
+            if finder is self or not hasattr(finder, "find_spec"):
+                continue
+            spec = finder.find_spec(name, path, target)
+            if spec is None:
+                continue
+            if _is_kl_file(spec.origin) and hasattr(spec.loader, "exec_module") \
+                    and not isinstance(spec.loader, _SweepLoader):
+                spec.loader = _SweepLoader(spec.loader)
+            return spec
+        return None
 
 
 def install(imm=None) -> str:
     """Point every live run-logs path of incentive_mm (and of the KL modules already
-    imported) at one temporary folder for this process. Idempotent; returns the folder."""
+    imported, and of every KL module imported after this) at one temporary folder for
+    this process, and IMM_STATUS_DIR at its incentive-mm folder. Idempotent; returns
+    the folder."""
     tmp = _state["tmp"]
     if tmp is None:
         tmp = tempfile.mkdtemp(prefix="imm_sandbox_")
         _state["tmp"] = tmp
+    if not any(isinstance(f, _SweepFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _SweepFinder())
+    env = os.environ.get("IMM_STATUS_DIR")
+    if not env or is_live(env):
+        os.environ["IMM_STATUS_DIR"] = _mapped(os.path.join(_LIVE_DEFAULT, "incentive-mm"), tmp)
+        try:
+            os.makedirs(os.environ["IMM_STATUS_DIR"], exist_ok=True)
+        except OSError:
+            pass
     imm = imm or sys.modules.get("incentive_mm")
     mods = [imm] if imm is not None else []
     for m in list(sys.modules.values()):
         f = getattr(m, "__file__", None) or ""
-        if m is not imm and m is not sys.modules.get(__name__) and f \
-                and os.path.normcase(os.path.dirname(os.path.abspath(f))) in _KL_DIRS:
+        if m is not imm and m is not sys.modules.get(__name__) and _is_kl_file(f):
             mods.append(m)
     for m in mods:
         _sweep(m, tmp)

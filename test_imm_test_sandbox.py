@@ -2,7 +2,9 @@
 or write the live run-logs, however its tests are run. At 02:08Z 11/29 a TestCase of
 test_incentive_mm run from a debug script's own TestSuite skipped setUpModule and deleted
 the live wave list and the UNWIND_ONLY_WAVES switch."""
+import ast
 import glob
+import importlib
 import json
 import os
 import subprocess
@@ -54,6 +56,82 @@ class TestSandbox(unittest.TestCase):
             if not any(l.startswith("imm_test_sandbox.install(imm)") for l in nxt):
                 missing.append(os.path.basename(f))
         self.assertEqual(missing, [])
+
+    def test_every_test_module_reaching_incentive_mm_installs_it(self):
+        """12/01 ~14:10Z: test_send_rt_settled_monitor reached incentive_mm through
+        send_rt_settled_monitor -> send_comp_lead_monitor, never installed the sandbox, and
+        its tearDown deleted five live files. Every test module whose imports reach
+        incentive_mm -- at any depth, an import inside a function included -- calls
+        imm_test_sandbox.install() at module level."""
+        mods = {os.path.splitext(os.path.basename(f))[0]: f
+                for f in glob.glob(os.path.join(HERE, "*.py"))}
+        src, deps = {}, {}
+        for m, f in mods.items():
+            src[m] = open(f, encoding="utf-8", errors="replace").read()
+            try:
+                tree = ast.parse(src[m])
+            except SyntaxError:
+                deps[m] = set()
+                continue
+            names = set()
+            for n in ast.walk(tree):
+                if isinstance(n, ast.Import):
+                    names |= {a.name.split(".")[0] for a in n.names}
+                elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+                    names.add(n.module.split(".")[0])
+            deps[m] = {x for x in names if x in mods}
+
+        def reaches(m):
+            seen, todo = set(), [m]
+            while todo:
+                for d in deps.get(todo.pop(), ()):
+                    if d not in seen:
+                        seen.add(d)
+                        todo.append(d)
+            return "incentive_mm" in seen
+
+        def installs(m):
+            for node in ast.parse(src[m]).body:
+                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+                    fn = node.value.func
+                    if isinstance(fn, ast.Attribute) and fn.attr == "install" \
+                            and isinstance(fn.value, ast.Name) and fn.value.id == "imm_test_sandbox":
+                        return True
+            return False
+
+        missing = sorted(m for m in mods if m.startswith("test_") and reaches(m) and not installs(m))
+        self.assertEqual(missing, [])
+        self.assertTrue(reaches("test_send_rt_settled_monitor"))
+
+    def test_a_module_imported_after_install_is_swept_and_the_env_points_home(self):
+        """A KL module imported AFTER install() -- a test's own lazy import -- has its live
+        paths swept as soon as it runs, and a folder it takes from IMM_STATUS_DIR is the
+        sandbox's."""
+        self.assertFalse(sb.is_live(os.environ["IMM_STATUS_DIR"]), os.environ["IMM_STATUS_DIR"])
+        self.assertTrue(os.environ["IMM_STATUS_DIR"].startswith(sb.install(imm)))
+        d = tempfile.mkdtemp(prefix="imm_sandbox_late_")
+        name = "late_kl_module_for_sandbox_test"
+        with open(os.path.join(d, name + ".py"), "w", encoding="utf-8") as fh:
+            fh.write("import os\n"
+                     "LIVE = r'C:\\Users\\jackd\\Documents\\KL\\run-logs\\incentive-mm\\x.json'\n"
+                     "DIR = os.environ.get('IMM_STATUS_DIR', r'C:\\Users\\jackd\\Documents\\KL"
+                     "\\run-logs\\incentive-mm')\n"
+                     "class K:\n"
+                     "    P = r'C:\\Users\\jackd\\Documents\\KL\\run-logs\\gas-bot\\y.json'\n")
+        old_dirs = set(sb._KL_DIRS)
+        sb._KL_DIRS.add(os.path.normcase(d))
+        sys.path.insert(0, d)
+        try:
+            mod = importlib.import_module(name)
+            self.assertFalse(sb.is_live(mod.LIVE), mod.LIVE)
+            self.assertFalse(sb.is_live(mod.DIR), mod.DIR)
+            self.assertFalse(sb.is_live(mod.K.P), mod.K.P)
+            self.assertTrue(mod.LIVE.endswith(os.path.join("incentive-mm", "x.json")), mod.LIVE)
+        finally:
+            sys.path.remove(d)
+            sys.modules.pop(name, None)
+            sb._KL_DIRS.clear()
+            sb._KL_DIRS.update(old_dirs)
 
     def test_the_0208_run_now_touches_nothing_live(self):
         """The 02:08Z run again, in a child process: a subclass of TestPostVoteDeadBooks in

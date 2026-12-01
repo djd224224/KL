@@ -9,6 +9,8 @@ from unittest import mock
 
 import imm_dashboard as dash
 import imm_dashboard_verify as verify
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()
 
 
 class TestBotOrderIds(unittest.TestCase):
