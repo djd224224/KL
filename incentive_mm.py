@@ -17214,7 +17214,7 @@ _CONFIG_CODE_KNOBS = (
     "GRAMMY_WIN_SIZE_MULT",       # the Grammy winner families x3 (2026-11-25)
     "GRAMMY_COUNT_SIZE_MULT",     # KXGRAMMYCOUNT x3 (2026-11-25)
     "GOODREADS_SIZE_MULT", "GOODREADS_EVENT_TOP_N",   # KXGOODREADS x3, all 10 (2026-11-26)
-    "CRITICS_SIZE_MULT",          # the Critics Choice family x2 (x2 10/07, x3 11/29, x2 11/30)
+    "CRITICS_SIZE_MULT",          # the Critics Choice family x1 (x2 10/07, x3 11/29, x2 then x1 11/30)
     "GG_SIZE_MULT", "GG_WIN_SIZE_MULT",   # the Golden Globes x1 (x2 11/29, x1 11/30)
     "GOPSIX_SIZE_MULT",           # KXGOPSIXSENATE x4, forced (2026-11-02)
     "SPRLVLDATE_SIZE_MULT",       # KXSPRLVLDATE x2 (2026-11-10)
@@ -27657,7 +27657,13 @@ SERIES_OVERRIDES[AWARDS_AUTO_PARENT] = SeriesOverride(
 # film nominations (12/04) -- the pattern that cost the Grammy nominee books
 # $512 of fills against $251 of rewards in their last 9 days before a reveal.
 # IMM_CRITICS_SIZE_MULT=3 goes back to x3.
-CRITICS_SIZE_MULT = _env_float("IMM_CRITICS_SIZE_MULT", 2.0)
+# x1 the same evening (Jack 2026-11-30: "Actually both to 1x", after the x2,
+# the Golden Globes already at x1): no family size, as before 10/07. The 10/07
+# x2 was for the late TV categories' in-band nominees, under the $1.50 entry
+# bar at the plain ladder's ~2.5% share: at x1 such a market may fall under
+# its payout floor again and leave (positions ride). The programs end 12/05
+# 05:00Z. IMM_CRITICS_SIZE_MULT=2 goes back to x2.
+CRITICS_SIZE_MULT = _env_float("IMM_CRITICS_SIZE_MULT", 1.0)
 SERIES_OVERRIDES["KXCRITICS"] = replace(SERIES_OVERRIDES["KXCRITICS"],
                                         size_mult=CRITICS_SIZE_MULT)
 # GOLDEN GLOBE NOMINATIONS x2 (2026-11-29, see GG_SIZE_MULT): KXGGNOM's own

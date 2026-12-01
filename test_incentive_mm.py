@@ -2069,11 +2069,11 @@ class TestScreen(unittest.TestCase):
                                  (1.0, True, True), s)
                 # x2 on the family (Jack 2026-10-07: "2x"), x3 from
                 # 2026-11-29 ("adjust to 2x and 3x", after a few hours at
-                # x4), x2 again from 2026-11-30, caps with it
-                self.assertEqual(ov.size_mult, 2.0, s)
-                self.assertEqual(imm.applied_mention_mult(s), 2.0, s)
+                # x4), x2 then x1 on 2026-11-30, caps with it
+                self.assertEqual(ov.size_mult, 1.0, s)
+                self.assertEqual(imm.applied_mention_mult(s), 1.0, s)
                 self.assertEqual(imm.series_max_position(s),
-                                 2.0 * imm.MAX_POSITION_CONTRACTS, s)
+                                 1.0 * imm.MAX_POSITION_CONTRACTS, s)
                 # every category out Dec 3: the crafts' Nov 23 shortlist is
                 # past (wall clock: this runs after 2026-11-24), so they sit on
                 # their Dec 4 nominations with the rest (2026-11-27)
@@ -2110,8 +2110,8 @@ class TestScreen(unittest.TestCase):
             # outside the table-only families there is no default
             self.assertIsNone(imm.awards_family_default("KXRT-ABC"))
             # x2 from 2026-10-07, x3 from 2026-11-29 (Jack: "adjust to 2x and
-            # 3x", after x4 that afternoon), x2 again from 2026-11-30
-            self.assertEqual(imm.CRITICS_SIZE_MULT, 2.0)
+            # 3x", after x4 that afternoon), x2 then x1 on 2026-11-30
+            self.assertEqual(imm.CRITICS_SIZE_MULT, 1.0)
             # a mention book under the prefix keeps the mention rules: no
             # prefix cap, no awards override
             self.assertEqual(imm.event_top_n_for("KXCRITICSMENTION"), 0)
@@ -2169,9 +2169,9 @@ class TestScreen(unittest.TestCase):
                 ov = imm.series_override(s)
                 self.assertEqual((ov.pre_event_days, ov.pre_event_dates_only, ov.safe_join),
                                  (1.0, True, True), s)
-            # the Critics family's size rides along on its parent (x2 again
-            # since 2026-11-30; x3 11/29, x2 before)
-            self.assertEqual(imm.series_override("KXCRITICSCHOICENOM").size_mult, 2.0)
+            # the Critics family's size rides along on its parent (x1 since
+            # 2026-11-30; x3 11/29, x2 from 10/07)
+            self.assertEqual(imm.series_override("KXCRITICSCHOICENOM").size_mult, 1.0)
             for c in crafts + rest:
                 ev = f"KXCRITICSCHOICENOM-{c}27"
                 # the crafts' Nov 23 shortlist is past (wall clock): Dec 4
@@ -35171,19 +35171,20 @@ class TestAwardsByKalshiTag(unittest.TestCase):
         imm.SERIES_OVERRIDES.pop("KXGOODREADS", None)
         self.assertFalse(imm.awards_auto_rules("KXGOODREADS"))
 
-    def test_golden_globes_x1_and_critics_choice_x2(self):
+    def test_golden_globes_and_critics_choice_x1(self):
         # Jack 2026-11-29: "increase golden globes and critics choice to 3x
         # and 4x, from it's 2x and 3x" -- they were x1 and x2 -- then the
         # same afternoon "adjust to 2x and 3x. golden globe winners at 2x";
         # 2026-11-30 back to x1 and x2 ("First one", to "Cut Critics Choice to
-        # x2 and Golden Globes to x1, or Critics Choice to x2 only?"). The
+        # x2 and Golden Globes to x1, or Critics Choice to x2 only?"), then
+        # "Actually both to 1x" the same evening. The
         # Golden Globe nominations (KXGGNOM) take no family size at x1; the
         # winners (KXGGWINNER) the awards rule set by tag at the family's x1;
         # every KXCRITICS* member (the nominations KXCRITICSCHOICENOM, the
-        # winners' categories) x2 through the family parent. The 5/event cap,
+        # winners' categories) x1 through the family parent. The 5/event cap,
         # safe-join and the stand-down stay as they were.
         self.assertEqual((imm.GG_SIZE_MULT, imm.GG_WIN_SIZE_MULT,
-                          imm.CRITICS_SIZE_MULT), (1.0, 1.0, 2.0))
+                          imm.CRITICS_SIZE_MULT), (1.0, 1.0, 1.0))
         for k in ("GG_SIZE_MULT", "GG_WIN_SIZE_MULT", "CRITICS_SIZE_MULT"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         nom = imm.SERIES_OVERRIDES["KXGGNOM"]          # no family size of its own at x1
@@ -35202,11 +35203,11 @@ class TestAwardsByKalshiTag(unittest.TestCase):
         crit = imm.SERIES_OVERRIDES["KXCRITICS"]
         for s in ("KXCRITICSCHOICENOM", "KXCRITICSPIC"):
             self.assertEqual(imm.SERIES_OVERRIDES[s], crit, s)
-            self.assertEqual(imm.SERIES_OVERRIDES[s].size_mult, 2.0, s)
+            self.assertEqual(imm.SERIES_OVERRIDES[s].size_mult, 1.0, s)
             self.assertEqual(imm.event_top_n_for(s), 5, s)
         with mock.patch.object(imm, "size_test_mult", return_value=1.0):
             for s, m in (("KXGGNOM", 1.0), ("KXGGWINNER", 1.0),
-                         ("KXCRITICSCHOICENOM", 2.0), ("KXCRITICSPIC", 2.0),
+                         ("KXCRITICSCHOICENOM", 1.0), ("KXCRITICSPIC", 1.0),
                          ("KXGAMEAWARDS", 1.0)):
                 self.assertEqual(imm.applied_mention_mult(s), m, s)
                 self.assertEqual(imm.series_max_position(s),
@@ -35215,7 +35216,7 @@ class TestAwardsByKalshiTag(unittest.TestCase):
             with mock.patch.object(imm, "series_levels", return_value=[(0, 20)]):
                 self.assertEqual(imm.base_scaled_levels("KXGGNOM"), [(0, 20)])
                 self.assertEqual(imm.base_scaled_levels("KXCRITICSCHOICENOM"),
-                                 [(0, 40)])
+                                 [(0, 20)])
         # another show keeps x1 on the parent's clone; the Grammy and
         # Goodreads sizes are unchanged through the shared helper
         self.assertEqual(imm.SERIES_OVERRIDES["KXGAMEAWARDS"], parent)
