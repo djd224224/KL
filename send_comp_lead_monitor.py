@@ -39,10 +39,26 @@ email names the families the bot leads now and any that led on the day.
 
 ONE EMAIL per ET day (the day before), the money first, in plain words
 (Jack 2026-10-30: "clean up this email and make it clear the takeaway";
-2026-10-31: "make it succinct and clearer"):
+2026-10-31: "make it succinct and clearer"; 2026-12-01: "make this email
+more clear. what's the lifetime PnL of leads? how has it trended, maybe a
+chart? how does it perform by family? which events / families need to be
+pulled, etc"):
   subject     "IMM leads MM/DD: net +$N (rewards +$R, K fills +$F[, hedges
-              +$H]) | VERDICT[: the reason in a few words]", whole dollars
+              +$H]) | lifetime +$L since MM/DD[ | pull X, Y] | VERDICT[: the
+              reason in a few words]", whole dollars
   a lead      what it is, in one sentence
+  THE RECORD  every day since 10/28 from a ledger (STATUS_DIR/lead_ledger/
+              <ET day>.json, one a day: this run writes its day, and rebuilds
+              up to LEDGER_FILL_MAX missing ones from the bot's files), each
+              day valued again this morning -- fills at the settlement, else
+              the dashboard's to-date mark: the day / 7 days / 30 days /
+              lifetime, a chart of the running totals over each day's net
+              (inline PNG), what to PULL (a family or series still leading
+              that lost $25+ in the last 14 days on 2+ days, no one day 75%+
+              of it, and is down for life; the IMM_LEAD_OFF_SERIES value that
+              does it) and WATCH, every family, the events that lost most,
+              and the lead sources (complement / book / model fair)
+  THE DAY     the sections below, for the report's day
   NET         one sum: the reward the led markets accrued during their lead
               hours (the bot's own hourly estimate over the lead spans,
               imm_reward_recon's cache; Kalshi pays ~1.15x it) + the fills
@@ -101,8 +117,11 @@ comp_hedge_ / selection_snapshot_ / settlements_ / orders_<UTC date>.jsonl
 (the led markets' orders rows only, from a day before the window),
 comp_hedge_jobs.json, reward_est_hourly_cache.json, the newest
 marks_<date>.jsonl's tail and book_depth/book_depth_<UTC date>_<run>.jsonl.gz
-(a day's is ~0.5 GB, scanned as bytes in ~1-2 min). No Kalshi reads, no
-orders. Imports
+(a day's is ~0.5 GB, scanned as bytes in ~1-2 min); for THE RECORD its
+lead_ledger, the settlements since 10/28, the newest position snapshot and the
+dashboard's markets_meta.json (imm_quoted_windows.now_values). Day files are
+read plain or .gz (imm_logfiles). No Kalshi reads, no orders; the one file it
+writes is its ledger day (not with --dry). Imports
 imm_quote_gaps first, like the other morning emails, so the launcher env and
 the alert credentials apply.
 
@@ -128,10 +147,11 @@ import sys
 import time
 import zlib
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import imm_quote_gaps as _gaps  # noqa: F401,E402  (import side effects)
+import imm_logfiles  # noqa: E402  (plain or .gz day files: retention compresses at 35 days)
 import incentive_mm as imm  # noqa: E402
 from incentive_mm import log  # noqa: E402
 
@@ -221,8 +241,8 @@ def jsonl_rows(prefix: str, a_ts: float, b_ts: float):
     """Rows of STATUS_DIR/<prefix>_<UTC date>.jsonl covering the window."""
     for d in utc_dates(a_ts, b_ts):
         try:
-            with open(os.path.join(imm.STATUS_DIR, f"{prefix}_{d}.jsonl"),
-                      encoding="utf-8") as fh:
+            with imm_logfiles.open_text(imm_logfiles.resolve(
+                    os.path.join(imm.STATUS_DIR, f"{prefix}_{d}.jsonl"))) as fh:
                 for line in fh:
                     try:
                         yield json.loads(line)
@@ -327,7 +347,8 @@ def order_rows(tickers: set, a_ts: float, b_ts: float) -> list:
     out = []
     for d in utc_dates(a_ts - ORDERS_LOOKBACK_SECS, b_ts):
         try:
-            fh = open(os.path.join(imm.STATUS_DIR, f"orders_{d}.jsonl"), encoding="utf-8")
+            fh = imm_logfiles.open_text(imm_logfiles.resolve(
+                os.path.join(imm.STATUS_DIR, f"orders_{d}.jsonl")))
         except OSError:
             continue
         with fh:
@@ -597,15 +618,15 @@ def load_jobs() -> list:
         return []
 
 
-def load_hourly(a_ts: float, b_ts: float) -> tuple:
+def load_hourly(a_ts: float, b_ts: float, cache=None) -> tuple:
     """({ticker: {UTC hour index: est $}}, covered-until ts) from
     imm_reward_recon's hourly cache -- the bot's own reward estimate, cycle
     by cycle, bucketed by hour -- for the day files holding the window.
-    ({}, None) without the cache."""
-    try:
-        with open(os.path.join(imm.STATUS_DIR, HOURLY_CACHE_FILE), encoding="utf-8") as f:
-            cache = json.load(f)
-    except (OSError, ValueError):
+    ({}, None) without the cache. `cache`: the file already read (the
+    record reads it once for every day)."""
+    if cache is None:
+        cache = read_hourly_cache()
+    if not cache:
         return {}, None
     out: dict = {}
     last = None
@@ -617,6 +638,14 @@ def load_hourly(a_ts: float, b_ts: float) -> tuple:
                 dd[h] = dd.get(h, 0.0) + float(v)
                 last = h if last is None else max(last, h)
     return out, (None if last is None else (last + 1) * 3600.0)
+
+
+def read_hourly_cache() -> dict:
+    try:
+        with open(os.path.join(imm.STATUS_DIR, HOURLY_CACHE_FILE), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
 
 
 def _union(spans, gap: float = 0.0) -> list:
@@ -1104,6 +1133,9 @@ def build_report(day, now=None) -> dict:
     # filled out, so the replay knows what rested ahead of a lead's order
     fills = lead_fills(list(jsonl_rows("fills", a_ts - ORDERS_LOOKBACK_SECS, b_ts)), leads,
                        order_rows({t for t, _s in leads}, a_ts, b_ts))
+    # the window's own: a day file runs past the window's end, and a fill
+    # a few minutes past midnight would count again in the next day's report
+    fills = [f for f in fills if a_ts <= f["ts"] < b_ts]
     rows = [r for r in jsonl_rows("comp_hedge", a_ts, b_ts) if a_ts <= row_ts(r) < b_ts]
     hedges = hedge_summary(rows, load_jobs(), now.timestamp())
     # a half-done lock whose markets have all settled is final: its dollars,
@@ -1125,7 +1157,9 @@ def build_report(day, now=None) -> dict:
                                       results))
     est = latest_estimates({t for t, _s in leads}, a_ts, b_ts)
     hourly, covered = load_hourly(a_ts, b_ts)
-    value_fills(fills, load_marks(a_ts, now.timestamp()))
+    # each fill at its to-date value, as THE RECORD values every day's
+    vals = value_now({f["ticker"] for f in fills}, a_ts, now.timestamp())
+    value_fills(fills, {t: v[0] for t, v in vals.items()})
     ctx = dict(day=day.isoformat(), leads=leads, groups=parsed["groups"], fills=fills,
                hedges=hedges, est=est, now=now.isoformat(),
                rewards=lead_rewards(leads, hourly), covered_until=covered, window_end=b_ts)
@@ -1218,7 +1252,16 @@ def subject_for(ctx) -> str:
     if T["locks"]:
         parts.append(f"hedges {usd0(T['locks'])}")
     short = _short(ctx) if ctx["level"] != "OK" else ""
-    return (f"IMM leads {day:%m/%d}: net {usd0(T['net'])} ({', '.join(parts)}) | "
+    rec = ctx.get("record")
+    life = ""
+    if rec:
+        life = (f" | lifetime {usd0(rec['windows'][-1][1]['net'])} since "
+                f"{date.fromisoformat(rec['first']):%m/%d}")
+        if rec["pulls"]:
+            more = len(rec["pulls"]) - 3
+            life += (" | pull " + ", ".join(p["name"] for p in rec["pulls"][:3])
+                     + (f" +{more}" if more > 0 else ""))
+    return (f"IMM leads {day:%m/%d}: net {usd0(T['net'])} ({', '.join(parts)}){life} | "
             f"{ctx['level']}" + (f": {short}" if short else ""))
 
 
@@ -1381,6 +1424,11 @@ def render_text(ctx) -> str:
            f"our model (\"fair\": {_fair_names(fair)}) or off the other "
            "markets in its event (\"complement\"). Being first in line earns most of that "
            "side's reward; the risk is getting filled.", ""]
+    out += record_text(ctx.get("record"), ctx["day"])
+    if ctx.get("record_error"):
+        out += [f"THE RECORD: not built this morning ({ctx['record_error']}).", ""]
+    if ctx.get("record"):
+        out += [f"THE DAY: {day:%a %m/%d}"]
     # THE MONEY, as one sum
     hedged = any((f["ticker"], f["side"]) in locked for f in fills)
     out += [f"NET {usd(T['net'])}",
@@ -1399,6 +1447,8 @@ def render_text(ctx) -> str:
     if cov is not None and cov < float(ctx.get("window_end") or 0):
         out.append(f"  (rewards counted through {_et(cov)[4:]} only, where the bot's hourly "
                    f"cache stops)")
+    elif cov is None and ctx["leads"] and "covered_until" in ctx:
+        out.append("  (rewards NOT counted: the bot's hourly reward cache could not be read)")
     # what needs a look, then what is only worth knowing
     out += ["", f"NEEDS A LOOK ({ctx['level']}):" if ctx["reasons"]
             else "NEEDS A LOOK: nothing."]
@@ -1507,6 +1557,469 @@ def render_text(ctx) -> str:
                 "the lead fills' hedge orders; IMM_LOCK=dry|off the other fills' locks; "
                 "IMM_FAIR_LEAD=dry|off the fair leads."]
     return "\n".join(out)
+
+
+# ---- THE RECORD (Jack 2026-12-01: "make this email more clear. what's the
+# lifetime PnL of leads? how has it trended, maybe a chart? how does it
+# perform by family? which events / families need to be pulled, etc").
+# Every morning's day goes into a ledger, STATUS_DIR/lead_ledger/<ET day>.json
+# (the sides led with their spans, source and price; the lead fills; the
+# hedges' dollars), and every day in it is valued again each morning: the
+# rewards from the bot's hourly estimate over the lead spans (the cache fills
+# in hours an early run had not seen), each fill at its to-date value --
+# Kalshi's settlement once the market settled, else the bot's last-trade mark
+# while it holds the market, else the market's value now
+# (imm_quoted_windows.now_values: the dashboard's to-date mark), else the
+# bot's marks tail -- so a day's number moves until its markets settle, as a
+# mark-to-market P&L should. A day missing from the ledger (the task did not
+# run, or the ledger began after it) is rebuilt from the bot's own files,
+# plain or .gz, with this email's readers.
+#
+# PULL: a family (the dashboard's grouping) that lost PULL_MIN_USD or more
+# over the last RECENT_DAYS, is down over its life too, and led in the last
+# ACTIVE_DAYS -- then a series outside those families on the same terms. A
+# series already in IMM_LEAD_OFF_SERIES is history, not a reason: the family
+# is judged without it (10/31-11/01's OpenRouter sweep, -$594, would read
+# "pull AI & tech" for ever). Rewards are the market's whole estimate in the
+# lead hours, a CEILING on what the lead added (the bot quotes those markets
+# anyway), so a loss is a FLOOR on what pulling would have saved on the
+# record. A pull also needs the loss to repeat: lost on PULL_MIN_DOWN_DAYS+
+# of the recent days, the worst carrying at most PULL_ONE_DAY_SHARE of the
+# recent loss -- one bad day is thin evidence (on 11/30's ledger two of the
+# three that passed the money bar were one day: KXNDKOIL 11/19, 103% of its
+# loss; KXMOONVSPEND 11/30, 112%), so it reads WATCH and names the day. The
+# lever is IMM_LEAD_OFF_SERIES (series prefixes: no lead of any kind there;
+# the markets still quote). WATCH: still leading and down WATCH_MIN_USD+
+# lately, under the pull bar.
+
+LEDGER_SUBDIR = "lead_ledger"           # in STATUS_DIR: one <ET day>.json a day
+LEDGER_SINCE = date(2026, 10, 28)       # the first ET day with a lead (16 sides; none on 10/27)
+LEDGER_FILL_MAX = 7                     # a run rebuilds at most this many missing days (~30 s each)
+RECENT_DAYS = 14                        # "lately": the report's day and the 13 before it
+PULL_MIN_USD = 25.0                     # PULL: lost this much or more lately, down over its life...
+ACTIVE_DAYS = 3                         # ...and led in the last this many days
+PULL_MIN_DOWN_DAYS = 2                  # ...on this many losing days or more lately...
+PULL_ONE_DAY_SHARE = 0.75               # ...the worst of them at most this share of the loss
+WATCH_MIN_USD = 10.0                    # WATCH: still leading, down this much or more lately
+SERIES_NAME_MIN_USD = 5.0               # a pull names its series that lost this much or more
+FAMILY_ROWS = 10                        # the family table shows this many; the rest as one row
+WORST_EVENTS = 8                        # the record lists this many events that lost most
+CHART_CID = "leads_chart"
+SOURCE_LABEL = {"complement": "complement", "book": "book (usual price)", "model": "model fair"}
+
+
+def lead_source(kind, who) -> str:
+    """complement (its siblings' or strikes' books price it), book (BOOK
+    LEAD: a wide quiet book's 6h usual price) or model (a model fair: rain,
+    Vercel, arrays, ...)."""
+    if (kind or "comp") == "comp":
+        return "complement"
+    return "book" if "usual price" in (who or "") else "model"
+
+
+def ledger_row(ctx) -> dict:
+    """The day's facts the record needs, from a built report: values are
+    left out (they are taken again each morning)."""
+    locked = _locked_sides(ctx)
+    h = ctx["hedges"]
+    return dict(
+        day=ctx["day"], built=ctx.get("now"),
+        sides={f"{t}|{side}": dict(kind=v.get("kind", "comp"), who=v.get("who") or "",
+                                   spans=[[float(a), float(b)] for a, b in v["spans"]],
+                                   px=v.get("px"), at_end=bool(v.get("leading_at_end")))
+               for (t, side), v in ctx["leads"].items()},
+        fills=[dict(ticker=f["ticker"], side=f["side"], ts=float(f["ts"]),
+                    count=float(f["count"]), px=float(f["px"]), kind=f.get("kind", "comp"),
+                    locked=(f["ticker"], f["side"]) in locked) for f in ctx["fills"]],
+        lead_locks=float(h.get("locked") or 0.0),
+        other_locks=float((h.get("locks") or {}).get("locked") or 0.0))
+
+
+def _log_lines_near(day):
+    """parse_leads' lines (lead lines and restart banners) of the day logs
+    named for the day before and the day itself, plain or .gz -- a day log
+    runs from the bot's ~08:00 ET restart to the next, so those two hold the
+    ET day and the leads open at its start. None with neither on disk."""
+    paths = [imm_logfiles.resolve(os.path.join(imm.STATUS_DIR,
+                                               f"incentive-mm-{day + timedelta(days=k)}.log"))
+             for k in (-1, 0)]
+    paths = [p for p in paths if os.path.exists(p)]
+    if not paths:
+        return None
+
+    def lines():
+        for p in paths:
+            with imm_logfiles.open_text(p, errors="replace") as fh:
+                for line in fh:
+                    if " lead" in line or "=== incentive_mm" in line:
+                        yield line
+    return lines()
+
+
+def rebuild_row(day, now):
+    """A ledger day rebuilt from the bot's files with the report's own
+    readers (no hedge jobs: those are today's); None without its day logs."""
+    a_ts, b_ts = day_window(day)
+    lines = _log_lines_near(day)
+    if lines is None:
+        return None
+    leads = parse_leads(lines, a_ts, b_ts)["leads"]
+    fills = []
+    if leads:
+        fills = lead_fills(list(jsonl_rows("fills", a_ts - ORDERS_LOOKBACK_SECS, b_ts)), leads,
+                           order_rows({t for t, _s in leads}, a_ts, b_ts))
+        fills = [f for f in fills if a_ts <= f["ts"] < b_ts]
+    rows = [r for r in jsonl_rows("comp_hedge", a_ts, b_ts) if a_ts <= row_ts(r) < b_ts]
+    return ledger_row(dict(day=day.isoformat(), leads=leads, fills=fills,
+                           hedges=hedge_summary(rows, [], b_ts), now=now.isoformat()))
+
+
+def ledger_path(day_iso: str) -> str:
+    return os.path.join(imm.STATUS_DIR, LEDGER_SUBDIR, f"{day_iso}.json")
+
+
+def save_row(row: dict) -> None:
+    p = ledger_path(row["day"])
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".tmp", "w", encoding="utf-8") as fh:
+        json.dump(row, fh)
+    os.replace(p + ".tmp", p)
+
+
+def load_ledger(last_day) -> list:
+    """The ledger's days up to `last_day`, oldest first."""
+    out = []
+    for fn in sorted(glob.glob(os.path.join(imm.STATUS_DIR, LEDGER_SUBDIR, "*.json"))):
+        try:
+            with open(fn, encoding="utf-8") as fh:
+                r = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(r, dict) and str(r.get("day") or "") <= last_day.isoformat() \
+                and isinstance(r.get("sides"), dict) and isinstance(r.get("fills"), list):
+            out.append(r)
+    return sorted(out, key=lambda r: r["day"])
+
+
+def update_ledger(ctx, now, write: bool = True, fill_max: int = LEDGER_FILL_MAX) -> list:
+    """The ledger through the report's day: its day from this report, and up
+    to `fill_max` missing days rebuilt, newest first (older ones are left for
+    later runs, and the log says how many). write=False (--dry) keeps it all
+    in memory."""
+    day = date.fromisoformat(ctx["day"])
+    rows = {r["day"]: r for r in load_ledger(day)}
+    rows[ctx["day"]] = ledger_row(ctx)
+    if write:
+        try:
+            save_row(rows[ctx["day"]])
+        except OSError as e:
+            log(f"! lead ledger: {ctx['day']} not written ({e!r})")
+    missing, d = [], LEDGER_SINCE
+    while d < day:
+        if d.isoformat() not in rows:
+            missing.append(d)
+        d += timedelta(days=1)
+    for d in list(reversed(missing))[:fill_max]:
+        try:
+            row = rebuild_row(d, now)
+        except Exception as e:  # noqa: BLE001  (a bad old day must not stop the email)
+            log(f"! lead ledger: {d} not rebuilt ({e!r})".encode("ascii", "replace").decode("ascii"))
+            continue
+        if row is None:
+            continue
+        rows[row["day"]] = row
+        if write:
+            try:
+                save_row(row)
+            except OSError as e:
+                log(f"! lead ledger: {d} not written ({e!r})")
+    if len(missing) > fill_max:
+        log(f"lead ledger: {len(missing) - fill_max} older missing day(s) left for later runs")
+    return [rows[k] for k in sorted(rows)]
+
+
+def value_now(tickers, a_ts: float, now_ts: float) -> dict:
+    """{ticker: (YES cents now, source)}: the dashboard's to-date value
+    (imm_quoted_windows.now_values: "settled", "held" at the bot's last-trade
+    mark, or "market" at the market's value now), else the bot's marks tail
+    ("mark", load_marks) for any it cannot value."""
+    out: dict = {}
+    try:
+        import imm_quoted_windows as qw
+        cache = os.path.join(imm.STATUS_DIR, "dashboard", "cache")
+        held, _at = qw.latest_held_marks(imm.STATUS_DIR, now_ts)
+        out = qw.now_values(set(tickers), qw.load_settlements(imm.STATUS_DIR, a_ts, now_ts), held,
+                            qw._load_json(os.path.join(cache, "markets_meta.json"), {}) or {})
+    except Exception as e:  # noqa: BLE001  (the marks tail still values the held ones)
+        log(f"! to-date values not read ({e!r}); the marks tail alone"
+            .encode("ascii", "replace").decode("ascii"))
+    rest = set(tickers) - set(out)
+    if rest:
+        m = load_marks(a_ts, now_ts)
+        out.update({t: (m[t], "mark") for t in rest if t in m})
+    return out
+
+
+_FAMILY_FN = None
+
+
+def family_of(series: str) -> str:
+    """The dashboard's family for a series (imm_dashboard.family_of, through
+    imm_quoted_windows), else the series."""
+    global _FAMILY_FN
+    if _FAMILY_FN is None:
+        try:
+            import imm_quoted_windows as qw
+            _FAMILY_FN = qw.default_family_fn(os.path.join(imm.STATUS_DIR, "dashboard", "cache"))
+        except Exception:  # noqa: BLE001
+            _FAMILY_FN = lambda s: (s, s)   # noqa: E731
+    try:
+        return _FAMILY_FN(series)[0] or series
+    except Exception:  # noqa: BLE001
+        return series
+
+
+def _losing_p(daily: list):
+    """One-sided sign-flip p that the mean day loses (None under 5 days)."""
+    if len(daily) < 5:
+        return None
+    try:
+        import imm_quoted_windows as qw
+        return qw.sign_flip_p([-x for x in daily], greater=True)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def record(rows: list, now, cache=None):
+    """Every ledger day valued now: {"days": [per day: rew, fills_usd, n,
+    ct, unpriced, locks, net, sides], "groups": {"family" / "source" /
+    "series" / "event": {key: totals}}, "pulls", "watch", "windows",
+    "first", "last", "sources"} -- None for an empty ledger."""
+    if not rows:
+        return None
+    now_ts = now.timestamp()
+    first, last = date.fromisoformat(rows[0]["day"]), date.fromisoformat(rows[-1]["day"])
+    cache = read_hourly_cache() if cache is None else cache
+    if not cache:
+        # without the bot's hourly estimate every day reads $0 of reward: a
+        # lifetime of fills alone, and pulls on families that earn (12/01
+        # 14:12Z: the cache deleted, a dry run read "lifetime -$2,351 | pull
+        # Sports & awards" against +$512 with it)
+        raise RuntimeError(f"the hourly reward cache ({HOURLY_CACHE_FILE}) could not be read")
+    vals = value_now({f["ticker"] for r in rows for f in r["fills"]}, day_window(first)[0], now_ts)
+    groups: dict = {k: {} for k in ("family", "live", "source", "series", "event")}
+    off = tuple(imm.LEAD_OFF_SERIES)
+    days = []
+
+    def bump(t, d, src, rew=0.0, usd=None, n=0, ct=0.0):
+        ser = t.split("-")[0]
+        fam = family_of(ser)
+        keys = [("family", fam), ("source", src), ("series", ser),
+                ("event", "-".join(t.split("-")[:-1]) or t)]
+        if not (off and ser.startswith(off)):     # the family as it leads today
+            keys.append(("live", fam))
+        for kind, key in keys:
+            g = groups[kind].setdefault(key, dict(rew=0.0, fills_usd=0.0, n=0, ct=0.0,
+                                                  unpriced=0, daily=defaultdict(float),
+                                                  last=d, family=fam, sources=set(),
+                                                  members=defaultdict(float), markets=set(),
+                                                  mdaily=defaultdict(lambda: defaultdict(float))))
+            g["rew"] += rew
+            g["n"] += n
+            g["ct"] += ct
+            g["daily"][d] += rew + (usd or 0.0)
+            if usd is None:
+                g["unpriced"] += n
+            else:
+                g["fills_usd"] += usd
+            g["last"] = max(g["last"], d)
+            g["sources"].add(src)
+            g["markets"].add(t)
+            if kind != "series":
+                g["members"][ser] += rew + (usd or 0.0)
+                g["mdaily"][ser][d] += rew + (usd or 0.0)
+
+    srcs: dict = defaultdict(int)
+    for r in rows:
+        d = r["day"]
+        a_ts, b_ts = day_window(date.fromisoformat(d))
+        leads, src_of = {}, {}
+        for k, v in r["sides"].items():
+            t, side = k.rsplit("|", 1)
+            leads[(t, side)] = {"spans": v.get("spans") or []}
+            src_of.setdefault(t, lead_source(v.get("kind"), v.get("who")))
+        rew = lead_rewards(leads, load_hourly(a_ts, b_ts, cache)[0]) if leads else {}
+        D = dict(day=d, rew=sum(rew.values()), fills_usd=0.0, n=0, ct=0.0, unpriced=0,
+                 locks=float(r.get("lead_locks") or 0.0) + float(r.get("other_locks") or 0.0),
+                 sides=len(r["sides"]))
+        for t, v in rew.items():
+            bump(t, d, src_of[t], rew=v)
+        for f in r["fills"]:
+            t = f["ticker"]
+            v = vals.get(t)
+            usd = (0.0 if f.get("locked") else None if v is None else
+                   (v[0] - f["px"]) * f["count"] / 100.0 * (1 if f["side"] == "bid" else -1))
+            if not f.get("locked"):
+                srcs[v[1] if v else "none"] += 1
+            bump(t, d, src_of.get(t, lead_source(f.get("kind"), "")), usd=usd, n=1, ct=f["count"])
+            D["n"] += 1
+            D["ct"] += f["count"]
+            if usd is None:
+                D["unpriced"] += 1
+            else:
+                D["fills_usd"] += usd
+        D["net"] = D["rew"] + D["fills_usd"] + D["locks"]
+        days.append(D)
+    recent_from = (last - timedelta(days=RECENT_DAYS - 1)).isoformat()
+    active_from = (last - timedelta(days=ACTIVE_DAYS - 1)).isoformat()
+    for kind, gs in groups.items():
+        for key, g in gs.items():
+            g["net"] = g["rew"] + g["fills_usd"]
+            rd = {dd: v for dd, v in g["daily"].items() if dd >= recent_from}
+            g["recent"] = sum(rd.values())
+            g["recent_down"] = sum(1 for v in rd.values() if v < 0)
+            g["recent_worst"] = min(rd.items(), key=lambda kv: kv[1]) if rd else None
+            g["members_recent"] = {m: sum(v for dd, v in md.items() if dd >= recent_from)
+                                   for m, md in g.pop("mdaily").items()}
+            g["days"] = len(g["daily"])
+            g["down"] = sum(1 for v in g["daily"].values() if v < 0)
+            g["active"] = g["last"] >= active_from
+            g["worst"] = min(g["daily"].items(), key=lambda kv: kv[1]) if g["daily"] else None
+            g["off"] = bool(kind == "series" and off and key.startswith(off))
+            g["p"] = (_losing_p([g["daily"][dd] for dd in sorted(g["daily"])])
+                      if kind in ("live", "series") else None)
+
+    def money(g):                  # the money bar: still leading, losing lately and for life
+        return g["active"] and g["recent"] <= -PULL_MIN_USD and g["net"] < 0 and not g["off"]
+
+    def repeats(g):                # ...and not one bad day
+        wv = g["recent_worst"][1] if g["recent_worst"] else 0.0
+        return g["recent_down"] >= PULL_MIN_DOWN_DAYS and wv >= PULL_ONE_DAY_SHARE * g["recent"]
+
+    pulls, watch = [], []
+    for key, g in sorted(groups["live"].items(), key=lambda kv: kv[1]["recent"]):
+        if money(g) and repeats(g):
+            pulls.append(dict(level="family", name=key, g=g, series=_losers(g)))
+    pulled = {p["name"] for p in pulls}
+    for key, g in sorted(groups["series"].items(), key=lambda kv: kv[1]["recent"]):
+        if g["family"] in pulled or not money(g):
+            continue
+        if repeats(g):
+            pulls.append(dict(level="series", name=key, g=g, series=[key]))
+        else:
+            wd, wv = g["recent_worst"]
+            watch.append(dict(level="series", name=key, g=g,
+                              why=f"one day: {_md(wd)} {usd0(wv)} of the {usd0(g['recent'])}"))
+    named = pulled | {p["g"]["family"] for p in pulls} | {w["g"]["family"] for w in watch}
+    for key, g in sorted(groups["live"].items(), key=lambda kv: kv[1]["recent"]):
+        if key not in named and g["active"] and g["recent"] <= -WATCH_MIN_USD:
+            watch.append(dict(level="family", name=key, g=g, why=""))
+
+    def window(n):
+        lo = (last - timedelta(days=n - 1)).isoformat() if n else ""
+        ds = [D for D in days if D["day"] >= lo]
+        return dict(days=len(ds), rew=sum(D["rew"] for D in ds),
+                    fills_usd=sum(D["fills_usd"] for D in ds), n=sum(D["n"] for D in ds),
+                    ct=sum(D["ct"] for D in ds), unpriced=sum(D["unpriced"] for D in ds),
+                    locks=sum(D["locks"] for D in ds), net=sum(D["net"] for D in ds))
+    return dict(days=days, groups=groups, pulls=pulls, watch=watch, first=first.isoformat(),
+                last=last.isoformat(), sources=dict(srcs),
+                windows=[("The day", window(1)), ("Last 7 days", window(7)),
+                         ("Last 30 days", window(30)), ("Since " + _md(first), window(0))])
+
+
+def _md(d) -> str:
+    d = date.fromisoformat(d) if isinstance(d, str) else d
+    return f"{d:%b} {d.day}"
+
+
+def _losers(g) -> list:
+    """The series of a pulled family that lost SERIES_NAME_MIN_USD or more
+    over the last RECENT_DAYS, worst first (the ones the switch should name)."""
+    return [s for s, v in sorted(g["members_recent"].items(), key=lambda kv: kv[1])
+            if v <= -SERIES_NAME_MIN_USD]
+
+
+def pull_switch(rec) -> str:
+    """The IMM_LEAD_OFF_SERIES value with the pulls' series added (prefix
+    matches: a series a listed prefix already covers is not repeated)."""
+    have = list(imm.LEAD_OFF_SERIES)
+    for p in rec["pulls"]:
+        for s in p["series"]:
+            if not s.startswith(tuple(have)):
+                have.append(s)
+    return ",".join(have)
+
+
+def chart_png(rec):
+    """Two charts on one date axis, as a PNG: the running totals since the
+    first day -- net (blue, the thick line), the rewards while leading (aqua)
+    and the fills at today's values with the hedges (orange), each labelled
+    at its end -- over each day's net (green / red columns from $0). None
+    when matplotlib is missing or there are under two days."""
+    days = rec["days"] if rec else []
+    if len(days) < 2:
+        return None
+    try:
+        import io
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.dates as mdates
+        import matplotlib.pyplot as plt
+        from matplotlib.ticker import FuncFormatter
+    except Exception as e:  # noqa: BLE001
+        log(f"! leads chart not drawn (matplotlib): {e!r}")
+        return None
+    xs = [datetime.strptime(D["day"], "%Y-%m-%d") for D in days]
+    run = {"net": [], "rew": [], "fills": []}
+    a = {"net": 0.0, "rew": 0.0, "fills": 0.0}
+    for D in days:
+        a["net"] += D["net"]
+        a["rew"] += D["rew"]
+        a["fills"] += D["fills_usd"] + D["locks"]
+        for k in run:
+            run[k].append(a[k])
+    money = FuncFormatter(lambda v, _p: f"{'-' if v < 0 else ''}${abs(v):,.0f}")
+    plt.rcParams.update({"font.family": ["Segoe UI", "Arial", "DejaVu Sans"], "font.size": 9})
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(7.2, 4.4), dpi=150, sharex=True,
+                                   gridspec_kw={"height_ratios": [2.2, 1], "hspace": 0.3})
+    fig.patch.set_facecolor("white")
+    for ax in (ax1, ax2):
+        ax.set_facecolor("white")
+        for s in ("top", "right", "left"):
+            ax.spines[s].set_visible(False)
+        ax.spines["bottom"].set_color(LINE)
+        ax.grid(axis="y", color="#e8ebef", linewidth=0.8)
+        ax.set_axisbelow(True)
+        ax.tick_params(colors=MUTED, length=0)
+        ax.yaxis.set_major_formatter(money)
+        ax.axhline(0, color="#8c959f", linewidth=0.8, zorder=1)
+    for k, label, color, w in (("rew", "Rewards while leading (modelled)", "#1baf7a", 1.6),
+                               ("fills", "Fills at today's values", "#eb6834", 1.6),
+                               ("net", "Net", "#2a78d6", 2.4)):
+        ax1.plot(xs, run[k], color=color, linewidth=w, label=label, solid_capstyle="round",
+                 solid_joinstyle="round", zorder=3 if k == "net" else 2)
+        ax1.annotate(f"{'-' if run[k][-1] < 0 else '+'}${abs(run[k][-1]):,.0f}",
+                     (xs[-1], run[k][-1]), xytext=(6, 0), textcoords="offset points",
+                     va="center", color=INK, fontsize=8.5,
+                     fontweight="bold" if k == "net" else "normal")
+    ax1.scatter([xs[-1]], [run["net"][-1]], s=28, color="#2a78d6", edgecolor="white",
+                linewidth=1.5, zorder=4)
+    ax1.legend(loc="upper left", frameon=False, fontsize=8, ncol=3, handlelength=1.6,
+               labelcolor=INK, bbox_to_anchor=(0, 1.02))
+    ax1.set_title("Running total since " + _md(rec["first"]), loc="left", color=INK,
+                  fontsize=10, fontweight="bold", pad=16)
+    nets = [D["net"] for D in days]
+    ax2.bar(xs, nets, width=0.7, color=[GOOD if v >= 0 else BAD for v in nets], zorder=3)
+    ax2.set_title("Each day's net", loc="left", color=INK, fontsize=10, fontweight="bold", pad=6)
+    ax2.xaxis.set_major_locator(mdates.WeekdayLocator(byweekday=mdates.MO))
+    ax2.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
+    ax1.set_xlim(xs[0] - timedelta(days=1), xs[-1] + timedelta(days=5))
+    fig.subplots_adjust(left=0.1, right=0.98, top=0.88, bottom=0.08)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", facecolor="white")
+    plt.close(fig)
+    return buf.getvalue()
 
 
 # ---- the HTML email, laid out like the cheap-side and nights emails (Jack
@@ -1654,6 +2167,235 @@ def _ahead_html(ctx) -> list:
     return h
 
 
+def _fams_rows(rec):
+    """(shown, rest): the family rows, worst net first, FAMILY_ROWS of them
+    -- every flagged family among them -- and the others folded into one."""
+    fams = sorted(rec["groups"]["family"].items(), key=lambda kv: kv[1]["net"])
+    flagged = {p["g"]["family"] for p in rec["pulls"]} | {w["g"]["family"] for w in rec["watch"]}
+    shown = [kv for kv in fams if kv[0] in flagged]
+    for kv in sorted(fams, key=lambda kv: -abs(kv[1]["net"])):
+        if len(shown) >= FAMILY_ROWS:
+            break
+        if kv not in shown:
+            shown.append(kv)
+    shown.sort(key=lambda kv: kv[1]["net"])
+    rest = [kv for kv in fams if kv not in shown]
+    return shown, rest
+
+
+def _flag(rec, name) -> str:
+    if any(p["name"] == name and p["level"] == "family" for p in rec["pulls"]):
+        return "PULL"
+    if any(p["g"]["family"] == name for p in rec["pulls"] if p["level"] == "series"):
+        return "pull a series"
+    if any(w["name"] == name or w["g"]["family"] == name for w in rec["watch"]):
+        return "watch"
+    return ""
+
+
+def _pull_line(rec, p) -> str:
+    g = p["g"]
+    what = "family" if p["level"] == "family" else f"series, {g['family']}"
+    named = (", ".join(f"{s} {usd0(g['members_recent'].get(s, 0.0))}" for s in p["series"][:6])
+             if p["level"] == "family" else "")
+    more = len(p["series"]) - 6
+    wd, wv = g["worst"] or (None, 0.0)
+    share = (f"; the worst day, {_md(wd)}, {usd0(wv)}"
+             + (f" ({wv / g['recent'] * 100:.0f}% of the {RECENT_DAYS}-day loss)"
+                if wd and wd >= (date.fromisoformat(rec["last"]) - timedelta(
+                    days=RECENT_DAYS - 1)).isoformat() and g["recent"] < 0 else "")
+             if wd and wv < 0 else "")
+    return (f"{p['name']} ({what}): {usd0(g['recent'])} in the last {RECENT_DAYS} days, "
+            f"{usd0(g['net'])} over its {g['days']} day{'s' if g['days'] != 1 else ''} led "
+            f"(rewards {usd0(g['rew'])}, {g['n']} fill{'s' if g['n'] != 1 else ''} "
+            f"{usd0(g['fills_usd'])}); lost on {g['down']} of those days{share}"
+            + (f"; sign-flip p {g['p']:.2f} over its days ("
+               + ("could be chance" if g["p"] > 0.10 else "unlikely to be chance") + ")"
+               if g.get("p") is not None else "")
+            + f"; last led {_md(g['last'])}"
+            + (f". Series: {named}" + (f" and {more} more" if more > 0 else "")
+               if p["level"] == "family" and named else ""))
+
+
+def _off_part(g) -> float:
+    """What a family's series now in IMM_LEAD_OFF_SERIES made (history)."""
+    off = tuple(imm.LEAD_OFF_SERIES)
+    return sum(v for s, v in g["members"].items() if off and s.startswith(off))
+
+
+def _watch_line(w) -> str:
+    g = w["g"]
+    what = "family" if w["level"] == "family" else f"series, {g['family']}"
+    return (f"{w['name']} ({what}): {usd0(g['recent'])} in the last {RECENT_DAYS} days, "
+            f"{usd0(g['net'])} over its life; "
+            + (w.get("why") or f"lost on {g['recent_down']} of the recent days")
+            + f"; last led {_md(g['last'])}")
+
+
+def _event_rows(rec) -> list:
+    evs = sorted(rec["groups"]["event"].items(), key=lambda kv: kv[1]["net"])
+    return [(k, g) for k, g in evs if g["net"] < 0][:WORST_EVENTS]
+
+
+def record_text(rec, day_iso: str) -> list:
+    """THE RECORD for the plain-text part."""
+    if not rec:
+        return []
+    out = [f"THE RECORD: every day since {_md(rec['first'])}, valued this morning (rewards = the "
+           f"bot's estimate while leading; fills at the settlement, else today's mark)"]
+    for label, w in rec["windows"]:
+        out.append(f"  {label:<14s} net {usd(w['net']):>10s}  rewards {usd(w['rew']):>10s}  "
+                   f"{w['n']:,} fills ({w['ct']:,.0f} ct) {usd(w['fills_usd']):>10s}"
+                   + (f"  hedges {usd(w['locks'])}" if w["locks"] else "")
+                   + (f"  ({w['unpriced']} fills with no value yet)" if w["unpriced"] else ""))
+    life = rec["windows"][-1][1]
+    if life["days"]:
+        out.append(f"  {'':14s} {usd(life['net'] / life['days'])} a day on average")
+    out += ["", f"PULL (lost ${PULL_MIN_USD:,.0f}+ in the last {RECENT_DAYS} days, down over its "
+                f"life, led in the last {ACTIVE_DAYS}):" if rec["pulls"] else
+            f"PULL: nothing (no family or series still leading lost ${PULL_MIN_USD:,.0f}+ in the "
+            f"last {RECENT_DAYS} days and over its life)."]
+    for p in rec["pulls"]:
+        out.append(f"  - {_pull_line(rec, p)}")
+    if rec["pulls"]:
+        out.append(f"  To pull them: IMM_LEAD_OFF_SERIES={pull_switch(rec)} in run_incentive_mm.ps1, "
+                   f"then restart_imm.ps1 -Task (no leads there; the markets still quote). The "
+                   f"rewards above are a ceiling on what the lead added, so each loss is the least "
+                   f"pulling would have saved.")
+    if rec["watch"]:
+        out.append("WATCH (still leading, down lately, under the pull bar):")
+        out += [f"  - {_watch_line(w)}" for w in rec["watch"]]
+    shown, rest = _fams_rows(rec)
+    out += ["", "BY FAMILY (lifetime, worst first): net = rewards + fills"]
+    for k, g in shown:
+        fl = _flag(rec, k)
+        offp = _off_part(g)
+        out.append(f"  {usd0(g['net']):>8s}  {k}: rewards {usd0(g['rew'])}, {g['n']} fills "
+                   f"{usd0(g['fills_usd'])}; last {RECENT_DAYS} days {usd0(g['recent'])}; "
+                   f"{g['days']} days led, last {_md(g['last'])}; "
+                   + "/".join(sorted(g["sources"]))
+                   + (f"; {usd0(offp)} of it in series now off" if abs(offp) >= 0.5 else "")
+                   + (f"  [{fl}]" if fl else ""))
+    if rest:
+        out.append(f"  {usd0(sum(g['net'] for _k, g in rest)):>8s}  {len(rest)} more families")
+    ev = _event_rows(rec)
+    if ev:
+        out += ["", "EVENTS THAT LOST MOST (lifetime)"]
+        for k, g in ev:
+            now_ = " LEADING NOW" if g["last"] == rec["last"] else f" last led {_md(g['last'])}"
+            out.append(f"  {usd0(g['net']):>8s}  {k} ({g['family']}): rewards {usd0(g['rew'])}, "
+                       f"{g['n']} fills {usd0(g['fills_usd'])};{now_}")
+    src = sorted(rec["groups"]["source"].items(), key=lambda kv: kv[1]["net"])
+    if src:
+        out += ["", "BY SOURCE (lifetime): " + "; ".join(
+            f"{SOURCE_LABEL.get(k, k)} {usd0(g['net'])} (rewards {usd0(g['rew'])}, {g['n']} fills "
+            f"{usd0(g['fills_usd'])})" for k, g in src)]
+    return out + [""]
+
+
+def record_html(rec, day_iso: str, png) -> list:
+    """THE RECORD for the HTML part: the windows, the chart, what to pull,
+    the families, the events that lost most, the sources."""
+    if not rec:
+        return []
+    h = [f'<h3 style="{S_H3}">The record since {_esc(_md(rec["first"]))}</h3>']
+    rows = []
+    for label, w in rec["windows"]:
+        bold = label.startswith("Since")
+        rows.append([f"<b>{_esc(label)}</b>" if bold else _esc(label),
+                     _col(w["net"], True),
+                     _col(w["net"] / w["days"]) if w["days"] else "-",
+                     usd(w["rew"]),
+                     (f"{w['n']:,}" + _small(f"{w['ct']:,.0f} contracts")) if w["n"] else "0",
+                     (_col(w["fills_usd"]) + _small(f"{w['unpriced']} with no value yet"
+                                                    if w["unpriced"] else "")) if w["n"] else "-",
+                     _col(w["locks"]) if w["locks"] else "-"])
+    h.append(_tbl(["", "net", "a day", "rewards while leading (modelled)", "fills",
+                   "fills at today's values", "hedges"], rows))
+    if png:
+        h.append(f'<div style="margin:4px 0 4px"><img src="cid:{CHART_CID}" width="720" '
+                 f'style="max-width:100%;height:auto;display:block" alt="Running totals of the '
+                 f'leads since {_esc(_md(rec["first"]))}: net, rewards while leading and fills, '
+                 f'over each day\'s net"></div>')
+    h.append(f'<p style="{S_NOTE}">Every day is valued again each morning: a fill at Kalshi\'s '
+             f'settlement once its market settles, else today\'s mark, so past days move until '
+             f'their markets settle. Rewards are the bot\'s own estimate for the led markets in '
+             f'their lead hours (Kalshi pays ~1.15x it), and the whole market\'s: a ceiling on '
+             f'what the lead itself added.</p>')
+
+    # what to pull
+    h.append(f'<h3 style="{S_H3}">Pull</h3>')
+    if rec["pulls"]:
+        h.append(_ul([f'<b style="color:{BAD}">{_esc(p["name"])}</b>: '
+                      + _esc(_pull_line(rec, p).split(": ", 1)[1]) for p in rec["pulls"]]))
+        h.append(f'<p style="{S_P}">To pull them: <code>IMM_LEAD_OFF_SERIES='
+                 f'{_esc(pull_switch(rec))}</code> in run_incentive_mm.ps1, then restart_imm.ps1 '
+                 f'-Task. No leads of any kind there; the markets still quote.</p>')
+        h.append(f'<p style="{S_NOTE}">A pull: lost ${PULL_MIN_USD:,.0f} or more in the last '
+                 f'{RECENT_DAYS} days, down over its life too, and led in the last {ACTIVE_DAYS} '
+                 f'(series already in IMM_LEAD_OFF_SERIES left out). Since the rewards are a '
+                 f'ceiling on what the lead added, each loss is the least pulling would have saved '
+                 f'on this record; one bad day is thin evidence.</p>')
+    else:
+        h.append(f'<p style="{S_P}">Nothing: no family or series still leading lost '
+                 f'${PULL_MIN_USD:,.0f}+ in the last {RECENT_DAYS} days and over its life.</p>')
+    if rec["watch"]:
+        h.append(f'<p style="{S_P};margin-bottom:2px"><b style="color:{AMBER}">Watch</b> (still '
+                 f'leading, down lately, under the pull bar):</p>')
+        h.append(_ul([f'<b>{_esc(w["name"])}</b>: ' + _esc(_watch_line(w).split(": ", 1)[1])
+                      for w in rec["watch"]]))
+
+    # by family
+    shown, rest = _fams_rows(rec)
+    frows = []
+    for k, g in shown:
+        fl = _flag(rec, k)
+        color = BAD if fl.lower().startswith("pull") else AMBER if fl == "watch" else MUTED
+        frows.append([_esc(k) + _small(_esc(", ".join(SOURCE_LABEL.get(s, s)
+                                                     for s in sorted(g["sources"])))),
+                      f"{g['days']}" + _small(f"last {_md(g['last'])}"),
+                      usd(g["rew"]),
+                      (f"{g['n']:,}" + _small(f"{g['ct']:,.0f} contracts")) if g["n"] else "0",
+                      _col(g["fills_usd"]) if g["n"] else "-",
+                      _col(g["net"], True) + (_small(f"{usd0(_off_part(g))} in series now off")
+                                              if abs(_off_part(g)) >= 0.5 else ""),
+                      _col(g["recent"]),
+                      f'<b style="color:{color}">{_esc(fl)}</b>' if fl else ""])
+    if rest:
+        frows.append([f"{len(rest)} more", "", usd(sum(g["rew"] for _k, g in rest)),
+                      f"{sum(g['n'] for _k, g in rest):,}",
+                      _col(sum(g["fills_usd"] for _k, g in rest)),
+                      _col(sum(g["net"] for _k, g in rest), True),
+                      _col(sum(g["recent"] for _k, g in rest)), ""])
+    h.append(f'<h3 style="{S_H3}">By family, since {_esc(_md(rec["first"]))}</h3>')
+    h.append(_tbl(["family (lead sources)", "days led", "rewards while leading", "fills",
+                   "fills at today's values", "net", f"last {RECENT_DAYS} days", ""], frows))
+
+    # the events that lost most
+    ev = _event_rows(rec)
+    if ev:
+        erows = [[_esc(k) + _small(_esc(g["family"])), usd(g["rew"]),
+                  (f"{g['n']:,}" + _small(f"{g['ct']:,.0f} contracts")) if g["n"] else "0",
+                  _col(g["fills_usd"]) if g["n"] else "-", _col(g["net"], True),
+                  f'<b style="color:{BAD}">leading now</b>' if g["last"] == rec["last"]
+                  else f"last {_md(g['last'])}"] for k, g in ev]
+        h.append(f'<h3 style="{S_H3}">Events that lost most</h3>')
+        h.append(_tbl(["event", "rewards while leading", "fills", "fills at today's values", "net",
+                       "led"], erows))
+
+    # by source
+    src = sorted(rec["groups"]["source"].items(), key=lambda kv: kv[1]["net"])
+    if src:
+        h.append(f'<h3 style="{S_H3}">By lead source</h3>')
+        h.append(_tbl(["source", "markets", "rewards while leading", "fills", "fills at today's values",
+                       "net", f"last {RECENT_DAYS} days"],
+                      [[_esc(SOURCE_LABEL.get(k, k)), f"{len(g['markets']):,}", usd(g["rew"]),
+                        (f"{g['n']:,}" + _small(f"{g['ct']:,.0f} contracts")) if g["n"] else "0",
+                        _col(g["fills_usd"]) if g["n"] else "-", _col(g["net"], True),
+                        _col(g["recent"])] for k, g in src]))
+    return h
+
+
 def render_html(ctx) -> str:
     """The email's HTML page: the same numbers as render_text, laid out like
     the cheap-side email -- the money as a table, what needs a look, then
@@ -1676,6 +2418,13 @@ def render_html(ctx) -> str:
          f'{_esc(_fair_names(fair))}) or off the other markets in its event ("complement"). Being '
          f'first in line earns most of that side\'s reward; the risk is getting filled. Status: '
          f'<b style="color:{LEVEL_COLOR.get(level, INK)}">{_esc(level)}</b>.</p>']
+
+    h += record_html(ctx.get("record"), ctx["day"], ctx.get("chart"))
+    if ctx.get("record_error"):
+        h.append(f'<p style="{S_P}"><b style="color:{AMBER}">The record was not built this '
+                 f'morning</b>: {_esc(ctx["record_error"])}.</p>')
+    if ctx.get("record"):
+        h.append(f'<h3 style="{S_H3}">The day: {day:%a %b} {day.day}</h3>')
 
     # the money: one row a source, then All (= the subject's net)
     a_ts = day_window(datetime.strptime(ctx["day"], "%Y-%m-%d").date())[0]
@@ -1714,6 +2463,9 @@ def render_html(ctx) -> str:
     if cov is not None and cov < float(ctx.get("window_end") or 0):
         bits.append(f'<b style="color:{AMBER}">Rewards counted through {_esc(_et(cov)[4:])} only</b>, '
                     f'where the bot\'s hourly cache stops.')
+    elif cov is None and ctx["leads"] and "covered_until" in ctx:
+        bits.append(f'<b style="color:{AMBER}">Rewards not counted</b>: the bot\'s hourly reward '
+                    f'cache could not be read.')
     if bits:
         h.append(f'<p style="{S_P}">' + " ".join(bits) + "</p>")
 
@@ -1864,6 +2616,42 @@ def render_html(ctx) -> str:
     return "\n".join(h)
 
 
+def send_with_chart(alerter, body: str, subject: str, html: str, png: bytes) -> bool:
+    """Alerter.send_message's delivery with the chart inline (as the daily
+    digest sends its chart): an email recipient gets multipart/related --
+    the text and HTML, the PNG by Content-ID; an SMS gateway the truncated
+    text, as send_message sends it."""
+    import smtplib
+    from email.mime.image import MIMEImage
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+    ok = False
+    for recipient in imm.ALERT_RECIPIENTS:
+        try:
+            if alerter._is_sms_gateway(recipient):
+                msg, subj = MIMEText(body[:imm.SMS_MAX_CHARS]), ""
+            else:
+                msg = MIMEMultipart("related")
+                alt = MIMEMultipart("alternative")
+                alt.attach(MIMEText(body))
+                alt.attach(MIMEText(html, "html"))
+                msg.attach(alt)
+                img = MIMEImage(png, "png")
+                img.add_header("Content-ID", f"<{CHART_CID}>")
+                img.add_header("Content-Disposition", "inline", filename="leads_chart.png")
+                msg.attach(img)
+                subj = subject
+            msg["Subject"], msg["From"], msg["To"] = subj, imm.ALERT_EMAIL_FROM, recipient
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as server:
+                server.login(imm.ALERT_EMAIL_FROM, imm.ALERT_EMAIL_PASSWORD)
+                server.sendmail(imm.ALERT_EMAIL_FROM, [recipient], msg.as_string())
+            ok = True
+        except Exception as e:  # noqa: BLE001
+            log(f"! leads email to a recipient failed: {e!r}".encode("ascii", "replace")
+                .decode("ascii"))
+    return ok
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1885,6 +2673,19 @@ def main(argv=None) -> int:
         log(f"complement lead email already sent for {today_et}; exiting")
         return 0
     ctx = build_report(day, now=now_utc)
+    # THE RECORD: the ledger through the day, every day valued now, and its chart
+    try:
+        ctx["record"] = record(update_ledger(ctx, now_utc, write=not args.dry), now_utc)
+    except Exception as e:  # noqa: BLE001  (the day's email still goes out, saying so)
+        log(f"! the leads record not built ({e!r}); the day goes alone"
+            .encode("ascii", "replace").decode("ascii"))
+        ctx["record"] = None
+        ctx["record_error"] = str(e)
+    try:
+        ctx["chart"] = chart_png(ctx["record"]) if ctx["record"] else None
+    except Exception as e:  # noqa: BLE001
+        log(f"! leads chart not drawn ({e!r})".encode("ascii", "replace").decode("ascii"))
+        ctx["chart"] = None
     text, subject = render_text(ctx), subject_for(ctx)
     try:
         page = render_html(ctx)
@@ -1894,8 +2695,14 @@ def main(argv=None) -> int:
         page = None
     log("complement lead email: " + subject + "\n" + text)
     if args.html and page:
+        local = page
+        if ctx.get("chart"):            # the chart beside the page, where a browser finds it
+            png_path = os.path.splitext(args.html)[0] + ".png"
+            with open(png_path, "wb") as fh:
+                fh.write(ctx["chart"])
+            local = page.replace(f"cid:{CHART_CID}", os.path.basename(png_path))
         with open(args.html, "w", encoding="utf-8") as fh:
-            fh.write(page)
+            fh.write(local)
         log(f"complement lead email HTML: {args.html}".encode("ascii", "replace").decode("ascii"))
     if args.dry:
         return 0
@@ -1906,7 +2713,9 @@ def main(argv=None) -> int:
         return 1
     ok = False
     for attempt in range(1, attempts + 1):
-        ok = alerter.send_message(text, subject=subject, html=page)
+        ok = (send_with_chart(alerter, text, subject, page, ctx["chart"])
+              if page and ctx.get("chart") else
+              alerter.send_message(text, subject=subject, html=page))
         if ok:
             break
         log(f"complement lead send attempt {attempt}/{attempts} failed; retry 5min")

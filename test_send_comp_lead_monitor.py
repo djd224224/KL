@@ -18,7 +18,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -912,6 +912,310 @@ class TestHtml(unittest.TestCase):
         self.assertIsNone(sent["html"])
         self.assertEqual(sent["body"], cm.render_text(ctx))
 
+
+class TestRecord(unittest.TestCase):
+    """THE RECORD (Jack 2026-12-01: "make this email more clear. what's the
+    lifetime PnL of leads? how has it trended, maybe a chart? how does it
+    perform by family? which events / families need to be pulled, etc"):
+    every day's leads in a ledger, every day valued again each morning, by
+    family / source / series / event, what to pull, and a chart."""
+
+    NOW = datetime(2026, 11, 13, 12, 55, tzinfo=timezone.utc)
+    NO_HOURS = {"cycle_log_2026-01-01.csv": {"markets": {}}}    # a cache read, no hours led
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="imm_lead_record_test_")
+        for target, attr, value in ((imm, "STATUS_DIR", self.d),
+                                    (cm, "family_of", lambda s: {"KXBAD": "F1", "KXGOOD": "F1",
+                                                                 "KXONE": "F2", "KXOLD": "F3",
+                                                                 "KXTOKENUSE": "F1"}.get(s, s))):
+            p = mock.patch.object(target, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def row(day, sides=(), fills=(), locks=0.0):
+        """sides: (ticker, side, kind, who, from hour, to hour of the ET day);
+        fills: (ticker, side, count, YES cents, locked)."""
+        a, _b = cm.day_window(date.fromisoformat(day))
+        return dict(day=day, sides={f"{t}|{s}": dict(kind=k, who=w, px=50, at_end=False,
+                                                     spans=[[a + h0 * 3600, a + h1 * 3600]])
+                                    for t, s, k, w, h0, h1 in sides},
+                    fills=[dict(ticker=t, side=s, ts=a + 3600, count=c, px=px, kind="fair",
+                                locked=lk) for t, s, c, px, lk in fills],
+                    lead_locks=locks, other_locks=0.0)
+
+    def test_a_day_is_rebuilt_from_its_files_plain_or_gz(self):
+        with gzip.open(os.path.join(self.d, "incentive-mm-2026-10-29.log.gz"), "wt",
+                       encoding="utf-8") as f:
+            f.write("2026-10-29 05:00:00Z === incentive_mm (run x) ===\n")
+            f.write("2026-10-29 05:00:01Z [IMM] something else entirely\n")
+            f.write(lead("06:00:00"))
+        with gzip.open(os.path.join(self.d, "fills_2026-10-29.jsonl.gz"), "wt",
+                       encoding="utf-8") as f:
+            f.write(json.dumps({"ticker": "KXK-30-JDON", "side": "no", "action": "buy",
+                                "count": 200.0, "is_taker": False, "yes_price_cents": 60,
+                                "ts": _ts(7)}) + "\n")
+            f.write(json.dumps({"ticker": "KXK-30-JDON", "side": "no", "action": "buy",
+                                "count": 9.0, "is_taker": False, "yes_price_cents": 60,
+                                "ts": _ts(4, 10, d=30)}) + "\n")      # past the window
+        with open(os.path.join(self.d, "comp_hedge_2026-10-29.jsonl"), "w") as f:
+            f.write(json.dumps({"kind": "done", "job": "j1", "edge_c": 2.0, "count": 50,
+                                "ts": "2026-10-29T07:01:00+00:00"}) + "\n")
+        r = cm.rebuild_row(date(2026, 10, 29), self.NOW)
+        self.assertEqual(list(r["sides"]), ["KXK-30-JDON|ask"])
+        sd = r["sides"]["KXK-30-JDON|ask"]
+        self.assertEqual((sd["kind"], sd["who"], sd["px"], sd["at_end"]),
+                         ("comp", "its 11 siblings' books", 60, True))
+        self.assertEqual([(f["count"], f["px"], f["locked"]) for f in r["fills"]],
+                         [(200.0, 60.0, False)])
+        self.assertEqual((r["lead_locks"], r["other_locks"]), (1.0, 0.0))
+        self.assertIsNone(cm.rebuild_row(date(2026, 10, 27), self.NOW))   # no day logs
+        cm.save_row(r)
+        self.assertEqual(cm.load_ledger(date(2026, 10, 29)), [json.loads(json.dumps(r))])
+        self.assertEqual(cm.load_ledger(date(2026, 10, 28)), [])
+
+    def test_the_ledger_keeps_the_report_day_and_fills_in_missing_days(self):
+        ctx = TestHtml._ctx(TestHtml())
+        with open(os.path.join(self.d, "incentive-mm-2026-10-28.log"), "w",
+                  encoding="utf-8") as f:
+            f.write(lead("06:00:00", d=28))
+        with mock.patch.object(cm, "LEDGER_SINCE", date(2026, 10, 26)):
+            rows = cm.update_ledger(ctx, self.NOW, write=False)
+            self.assertEqual([r["day"] for r in rows], ["2026-10-28", "2026-10-29"])
+            self.assertFalse(os.path.exists(os.path.join(self.d, cm.LEDGER_SUBDIR)))
+            # the report's day: a hedged fill is marked, its hedge's dollars kept
+            day = rows[-1]
+            self.assertEqual(sorted(day["sides"]), ["T1|bid", "W1|ask"])
+            self.assertEqual([(f["ticker"], f["locked"]) for f in day["fills"]],
+                             [("T1", True), ("W1", False), ("W1", False)])
+            self.assertEqual(day["lead_locks"], 3.0)
+            # written: both days; a run with no room rebuilds nothing
+            cm.update_ledger(ctx, self.NOW)
+            self.assertEqual([r["day"] for r in cm.load_ledger(date(2026, 10, 29))],
+                             ["2026-10-28", "2026-10-29"])
+            os.remove(cm.ledger_path("2026-10-28"))
+            rows = cm.update_ledger(ctx, self.NOW, fill_max=0)
+            self.assertEqual([r["day"] for r in rows], ["2026-10-29"])
+
+    def test_every_day_is_valued_now_and_summed_by_family_source_and_event(self):
+        a, _b = cm.day_window(date(2026, 11, 12))
+        h0 = int(a // 3600)
+        cache = {"cycle_log_2026-11-12.csv": {"markets": {
+            "KXGOOD-26NOV-A": {str(h0): 1.0, str(h0 + 1): 1.0, str(h0 + 5): 7.0}}}}
+        rows = [self.row("2026-11-12",
+                         sides=[("KXGOOD-26NOV-A", "bid", "fair", "the Vercel fair", 0, 2),
+                                ("KXGOOD-26NOV-A", "ask", "fair", "the book's 6h usual price",
+                                 1, 2),
+                                ("KXONE-26NOV-B", "ask", "comp", "its siblings' books", 0, 1)],
+                         fills=[("KXGOOD-26NOV-A", "bid", 100.0, 40.0, False),
+                                ("KXONE-26NOV-B", "ask", 10.0, 60.0, False),
+                                ("KXONE-26NOV-B", "ask", 10.0, 60.0, True),
+                                ("KXONE-26NOV-C", "ask", 5.0, 50.0, False)],
+                         locks=4.0)]
+        vals = {"KXGOOD-26NOV-A": (30.0, "held"), "KXONE-26NOV-B": (100.0, "settled")}
+        with mock.patch.object(cm, "value_now", return_value=vals):
+            rec = cm.record(rows, self.NOW, cache=cache)
+        D = rec["days"][0]
+        # 2h of KXGOOD at $1 an hour (the 7.0 hour was not led); bought 100 @ 40,
+        # now 30: -$10; sold 10 @ 60, settled yes: -$4; the locked one counts in
+        # the $4 hedge; KXONE-26NOV-C has no value
+        self.assertEqual((D["rew"], D["fills_usd"], D["n"], D["unpriced"], D["locks"]),
+                         (2.0, -14.0, 4, 1, 4.0))
+        self.assertAlmostEqual(D["net"], -8.0)
+        life = rec["windows"][-1][1]
+        self.assertEqual((rec["windows"][-1][0], life["net"], life["days"]),
+                         ("Since Nov 12", -8.0, 1))
+        F = rec["groups"]["family"]
+        self.assertEqual((F["F1"]["rew"], F["F1"]["fills_usd"], F["F1"]["net"]), (2.0, -10.0, -8.0))
+        self.assertEqual((F["F2"]["net"], F["F2"]["unpriced"], F["F2"]["n"]), (-4.0, 1, 3))
+        self.assertEqual(rec["groups"]["source"]["complement"]["markets"], {"KXONE-26NOV-B"})
+        self.assertEqual(sorted(rec["groups"]["event"]), ["KXGOOD-26NOV", "KXONE-26NOV"])
+        self.assertEqual(cm.lead_source("comp", ""), "complement")
+        self.assertEqual(cm.lead_source("fair", "the book's 6h usual price"), "book")
+        self.assertEqual(cm.lead_source("fair", "the rain fair"), "model")
+        self.assertEqual(rec["sources"], {"held": 1, "settled": 1, "none": 1})
+        self.assertIsNone(cm.record([], self.NOW, cache=self.NO_HOURS))
+
+    def _days(self):
+        """14 days to 11/13: KXBAD loses $20 on three days, KXGOOD (the same
+        family) makes $100 once, KXONE loses $50 on one day, KXTOKENUSE (in
+        IMM_LEAD_OFF_SERIES) loses $500, KXOLD lost $100 but last led 11/03."""
+        rows, vals = [], {}
+        for i in range(14):
+            day = (date(2026, 10, 31) + timedelta(days=i)).isoformat()
+            sides, fills = [], []
+
+            def lose(ser, usd, t=None):
+                t = t or f"{ser}-D{i}-X"
+                sides.append((t, "bid", "fair", "the model", 0, 1))
+                fills.append((t, "bid", 100.0, 50.0, False))
+                vals[t] = (50.0 + usd, "settled")
+            if i in (9, 11, 13):
+                lose("KXBAD", -20.0)
+            if i == 12:
+                lose("KXGOOD", 100.0)
+            if i == 10:
+                lose("KXONE", -50.0)
+            if i in (11, 12):
+                lose("KXONE", 1.0)
+            if i in (8, 9, 10):
+                lose("KXTOKENUSE", -500.0 / 3)
+            if i in (1, 2, 3):
+                lose("KXOLD", -100.0 / 3)
+            rows.append(self.row(day, sides=sides, fills=fills))
+        return rows, vals
+
+    def test_a_pull_needs_a_repeated_loss_on_a_series_still_leading(self):
+        rows, vals = self._days()
+        with mock.patch.object(cm, "value_now", return_value=vals), \
+                mock.patch.object(imm, "LEAD_OFF_SERIES", ("KXTOKENUSE", "KXSHARE")):
+            rec = cm.record(rows, self.NOW, cache=self.NO_HOURS)
+            # F1 lost $560 for life, but $500 of it in KXTOKENUSE, already off:
+            # as it leads today (KXBAD + KXGOOD) it made $40, so the series alone
+            self.assertAlmostEqual(rec["groups"]["family"]["F1"]["net"], -460.0)
+            self.assertAlmostEqual(rec["groups"]["live"]["F1"]["net"], 40.0)
+            self.assertEqual([(p["level"], p["name"], p["series"]) for p in rec["pulls"]],
+                             [("series", "KXBAD", ["KXBAD"])])
+            self.assertEqual(rec["pulls"][0]["g"]["recent_down"], 3)
+            # KXONE: -$48 lately, but one day carries it; KXOLD: not leading now
+            self.assertEqual([(w["name"], w["why"]) for w in rec["watch"]],
+                             [("KXONE", "one day: Nov 10 -$50 of the -$48")])
+            self.assertEqual(cm.pull_switch(rec), "KXTOKENUSE,KXSHARE,KXBAD")
+            self.assertEqual(cm._flag(rec, "F1"), "pull a series")
+            self.assertEqual(cm._flag(rec, "F2"), "watch")
+            self.assertEqual(cm._flag(rec, "F3"), "")
+            # with the off list empty, F1 as a whole is down lately and for life,
+            # on more than one day: the family is pulled, naming its losers
+            with mock.patch.object(imm, "LEAD_OFF_SERIES", ()):
+                rec = cm.record(rows, self.NOW, cache=self.NO_HOURS)
+            self.assertEqual([(p["level"], p["name"], p["series"]) for p in rec["pulls"]],
+                             [("family", "F1", ["KXTOKENUSE", "KXBAD"])])
+
+    def test_the_subject_text_and_page_lead_with_the_record(self):
+        rows, vals = self._days()
+        ctx = TestHtml._ctx(TestHtml())
+        with mock.patch.object(cm, "value_now", return_value=vals), \
+                mock.patch.object(cm, "WORST_EVENTS", 20), \
+                mock.patch.object(imm, "LEAD_OFF_SERIES", ("KXTOKENUSE",)):
+            ctx["record"] = cm.record(rows, self.NOW, cache=self.NO_HOURS)
+            ctx["chart"] = b"png"
+            subject, text, page = cm.subject_for(ctx), cm.render_text(ctx), cm.render_html(ctx)
+        life = ctx["record"]["windows"][-1][1]["net"]
+        self.assertEqual(subject, f"IMM leads 10/29: net +$45 (rewards +$2, 3 fills +$40, hedges "
+                                  f"+$3) | lifetime {cm.usd0(life)} since 10/31 | pull KXBAD | OK")
+        for s in ("THE RECORD: every day since Oct 31", "PULL (lost $25+ in the last 14 days",
+                  "  - KXBAD (series, F1): -$60 in the last 14 days",
+                  "IMM_LEAD_OFF_SERIES=KXTOKENUSE,KXBAD in run_incentive_mm.ps1",
+                  "WATCH (still leading", "BY FAMILY (lifetime, worst first)",
+                  "-$500 of it in series now off", "EVENTS THAT LOST MOST", "LEADING NOW",
+                  "BY SOURCE (lifetime): model fair", "THE DAY: Thu 10/29", "NET +$44.50"):
+            self.assertIn(s, text)
+        self.assertLess(text.index("THE RECORD"), text.index("NET +$44.50"))
+        for s in ("The record since Oct 31", f'src="cid:{cm.CHART_CID}"', ">Pull</h3>",
+                  "<code>IMM_LEAD_OFF_SERIES=KXTOKENUSE,KXBAD</code>", ">Watch</b>",
+                  "By family, since Oct 31", "Events that lost most", "By lead source",
+                  "The day: Thu Oct 29", "Fills on leads", ">pull a series</b>"):
+            self.assertIn(s, page)
+        self.assertLess(page.index("By family"), page.index("The day: Thu Oct 29"))
+        self.assertTrue(text.isascii() and page.isascii())
+        # no chart, no image; no record, the day alone as before
+        ctx["chart"] = None
+        self.assertNotIn("cid:", cm.render_html(ctx))
+        ctx["record"] = None
+        self.assertNotIn("lifetime", cm.subject_for(ctx))
+        self.assertNotIn("THE RECORD", cm.render_text(ctx))
+        self.assertNotIn("The record since", cm.render_html(ctx))
+        # nothing to pull reads as such
+        rows2 = [self.row("2026-11-12", sides=[("KXGOOD-1-A", "bid", "fair", "x", 0, 1)])]
+        with mock.patch.object(cm, "value_now", return_value={}):
+            rec = cm.record(rows2, self.NOW, cache=self.NO_HOURS)
+        self.assertIn("PULL: nothing", "\n".join(cm.record_text(rec, "2026-11-12")))
+
+    def test_no_reward_cache_no_record_and_the_email_says_so(self):
+        # 12/01 14:12Z: with the hourly cache deleted the record read every
+        # day's reward as $0 -- "lifetime -$2,351 | pull Sports & awards"
+        rows, vals = self._days()
+        with mock.patch.object(cm, "value_now", return_value=vals), \
+                self.assertRaises(RuntimeError):
+            cm.record(rows, self.NOW)                 # no cache file in the sandbox
+        ctx = TestHtml._ctx(TestHtml())
+        ctx.update(record=None, record_error="the hourly reward cache could not be read",
+                   covered_until=None)
+        self.assertIn("THE RECORD: not built this morning (the hourly reward cache could not "
+                      "be read).", cm.render_text(ctx))
+        self.assertIn("rewards NOT counted", cm.render_text(ctx))
+        page = cm.render_html(ctx)
+        self.assertIn("The record was not built this morning</b>", page)
+        self.assertIn("Rewards not counted</b>", page)
+
+    def test_the_chart_is_a_png_from_two_days(self):
+        rows, vals = self._days()
+        with mock.patch.object(cm, "value_now", return_value=vals):
+            rec = cm.record(rows, self.NOW, cache=self.NO_HOURS)
+        png = cm.chart_png(rec)
+        if png is None:
+            self.skipTest("matplotlib is not installed")
+        self.assertTrue(png.startswith(b"\x89PNG"))
+        rec["days"] = rec["days"][:1]
+        self.assertIsNone(cm.chart_png(rec))
+
+    def test_main_sends_the_chart_inline_and_writes_it_beside_the_page(self):
+        ctx = TestHtml._ctx(TestHtml())
+        rows, vals = self._days()
+        with mock.patch.object(cm, "value_now", return_value=vals):
+            rec = cm.record(rows, self.NOW, cache=self.NO_HOURS)
+        sent = []
+
+        class FakeSMTP:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def login(self, *a):
+                pass
+
+            def sendmail(self, frm, to, msg):
+                sent.append((to, msg))
+
+        class FakeAlerter:
+            enabled = True
+            _is_sms_gateway = staticmethod(lambda r: False)
+
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, *a, **k):
+                raise AssertionError("the chart goes by send_with_chart")
+
+        with mock.patch.object(cm, "build_report", return_value=ctx), \
+                mock.patch.object(cm, "update_ledger", return_value=rows), \
+                mock.patch.object(cm, "record", return_value=rec), \
+                mock.patch.object(cm, "chart_png", return_value=b"\x89PNGfake"), \
+                mock.patch.object(cm, "low_priority"), \
+                mock.patch.object(imm, "Alerter", FakeAlerter), \
+                mock.patch.object(imm, "ALERT_RECIPIENTS", ["r1"]), \
+                mock.patch("smtplib.SMTP_SSL", FakeSMTP):
+            out = os.path.join(self.d, "page.html")
+            self.assertEqual(cm.main(["--test", "--day", "2026-10-29", "--html", out]), 0)
+            with open(out, encoding="utf-8") as f:
+                local = f.read()
+            with open(os.path.join(self.d, "page.png"), "rb") as f:
+                self.assertEqual(f.read(), b"\x89PNGfake")
+        self.assertIn('src="page.png"', local)
+        self.assertEqual(len(sent), 1)
+        to, msg = sent[0]
+        self.assertEqual(to, ["r1"])
+        self.assertIn("multipart/related", msg)
+        self.assertIn("Content-ID: <leads_chart>", msg)
+        import email
+        self.assertIn("| pull KXBAD | OK",
+                      " ".join(str(email.message_from_string(msg)["Subject"]).split()))
 
 if __name__ == "__main__":
     unittest.main()
