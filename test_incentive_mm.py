@@ -39407,6 +39407,30 @@ class TestVercelFairLead(unittest.TestCase):
         with mock.patch.object(imm, "FAIR_LEAD_SERIES", ("KXRAINWKND",)):
             self.assertEqual(bot._lead_source(meta), "comp")
 
+    def test_moonshot_spend_quotes_but_never_leads(self):
+        # Jack 2026-12-01: "Yes, pull the lead" -- KXMOONVSPEND's leads lost $237
+        # over 10/28-11/30 while its plain quoting made $29: it leads of neither
+        # kind, still quoted in the family; its siblings keep leading
+        self.assertEqual(imm.LEAD_OFF_PULLED, ("KXMOONVSPEND",))
+        self.assertIn("KXMOONVSPEND", imm.LEAD_OFF_SERIES)
+        self.assertTrue(set(imm.LEAD_OFF_SERIES) >= {"KXTOKENUSE", "KXANTHSHARE"})
+        self.assertIn("KXMOONVSPEND", imm.VERCEL_SERIES)
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        self._write()
+        meta = imm.MarketMeta(ticker=self.T, event_ticker=self.EV, series="KXOPENVREQ",
+                              dollars_per_day=11.42, program_end=None, target_size=1000.0,
+                              discount_factor=0.5, cutoff=None, close_time=self.CLOSE,
+                              mid_cents=47.0, spread_cents=80, volume=0.0)
+        lad = [f"{self.EV}-T19", self.T, f"{self.EV}-T21"]
+        bot._ladders = {t: lad for t in lad}
+        self.assertEqual(bot._lead_source(meta), "fair")          # a sibling still leads
+        mev = "KXMOONVSPEND-05DEC68"
+        moon = dataclasses.replace(meta, ticker=f"{mev}-T4P7", event_ticker=mev,
+                                   series="KXMOONVSPEND")
+        mlad = [f"{mev}-T4P7", f"{mev}-T5P8"]
+        bot._ladders.update({t: mlad for t in mlad})
+        self.assertIsNone(bot._lead_source(moon))                 # neither fair nor ladder
+
     def test_t19_8s_walls_lead_both_sides(self):
         # 200 at 17c takes 96.8% of the bid side over the 6,837 at 7c (16c
         # would take 93.7%); the 40.7c fair caps the bid at 35c. The ask: 200

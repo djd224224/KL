@@ -31098,9 +31098,24 @@ COMP_LEAD_SKIP: Tuple[str, ...] = tuple(
 # strikes and the 10/31 lead fills' lock jobs keep their legs. The
 # OpenRouter market-share series (_share_x1, quoted at x1) are named too.
 # Empty restores.
+# LEADS PULLED ON THE RECORD (Jack 2026-12-01: "Yes, pull the lead", on the leads
+# email's first lifetime record): a series whose leads lose on repeated days while
+# its plain quoting pays keeps quoting and stops leading. KXMOONVSPEND (Vercel
+# Moonshot spend), 10/28-11/30, valued 12/01:
+#   leading: +$137 of reward (the bot's estimate; the whole market's, a ceiling on
+#     what the lead added) and 24 fills, 1,333 contracts, -$374 = -$237. Over the
+#     last 14 days -$270, on 6 losing days; 11/30 alone -$174, bids at 14-54c
+#     now 3-18c.
+#   quoting outside its leads: +$84 of reward, 11 fills -$55 = +$29.
+# Keeping it ran about -$208 net. Dropping the series makes $0. No lead makes about
+# +$27 (MODELLED: the lead hours at the non-lead $0.025/h and fill rate). The other
+# Vercel series' leads pay (KXDEEPVREQ +$419, KXOPENVSPEND +$144 ...), so they stay.
+# IMM_LEAD_OFF_SERIES, when set, replaces the whole list (this one included).
+LEAD_OFF_PULLED: Tuple[str, ...] = ("KXMOONVSPEND",)
 LEAD_OFF_SERIES: Tuple[str, ...] = tuple(
     p.strip() for p in os.environ.get(
-        "IMM_LEAD_OFF_SERIES", ",".join(["KXTOKENUSE", _DEFAULT_OR_SHARE_SERIES])).split(",")
+        "IMM_LEAD_OFF_SERIES", ",".join(["KXTOKENUSE", _DEFAULT_OR_SHARE_SERIES,
+                                         *LEAD_OFF_PULLED])).split(",")
     if p.strip())
 # LEAD STOP (Jack 2026-11-01: "stop Vercel leading 24 hours before the
 # measured day. Rain leads stop leading 24 hours before the measured day.
