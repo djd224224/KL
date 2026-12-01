@@ -940,6 +940,101 @@ class BoostedBookTests(unittest.TestCase):
         self.assertNotIn("nan", text)
 
 
+def _preview_window():
+    """A window shaped like the 2026-11-29 preview: every ET day 9/12-11/29 in
+    both groups, the x1.5 Saturdays 9/19 + 9/26 and the x2 ones 10/03-11/28
+    (four of them losing to x1.5, so the verdict text is long), books with
+    the x1 shares, twelve families and the drivers. Returns render_html's and
+    render's inputs."""
+    days = pd.date_range("2026-09-12", "2026-11-29").strftime("%Y-%m-%d")
+    g = pd.DataFrame([_row(d, grp, sat.day_type(d), False, 50_000 + i, 500.0 + i, 5_000 + i, settled_cts=900,
+                           settle_pnl=-30.0 - i, mo24_per_ct=-2.5, mult=1.5 if grp == "long-dated" else 1.0)
+                      for i, d in enumerate(days) for grp in sat.GROUPS])
+    sats = pd.date_range("2026-09-19", "2026-11-28", freq="7D").strftime("%Y-%m-%d")
+    bad = dict(sat_quiet=dict(ct_h=800_000, rent_usd=387, fills=2_400, mark=0.7),
+               sat_day=dict(ct_h=787_000, rent_usd=100, fills=5_300, mark=-3.2, hm=1.98))
+    frames = []
+    for i, s in enumerate(sats):
+        d = datetime.strptime(s, "%Y-%m-%d")
+        wk = [(d - timedelta(days=k)).strftime("%Y-%m-%d") for k in (5, 4, 3, 2)]
+        kw = ({} if s < "2026-10-03" else (bad if i % 3 == 0 else X2_PRO_RATA))
+        frames.append(_week(sat_date=s, weekdays=wk, **kw))
+    blocks = pd.concat(frames, ignore_index=True)
+    x1 = [dict(series=f"KXWAVE{k}PRIMARY", m=1.0, ct_share=10.0, rent_share=3.0) for k in range(6)]
+    books = {s: dict(level=sat.configured_sat_level(s), series=["KXA"], n_boosted=250, n_series=330, ran=1.98, flag="",
+                     ct_share=5.0, row_share=50.0, rent_share=60.0, x1_rent=100.0, x1_top=x1, measurable=True, why="")
+             for s in sats}
+    now = _utc(2026, 11, 30, 12, 40)
+    gate = sat.evaluate_gate(blocks, now, "2026-11-29", 1.5, books=books)
+    fam = lambda k: dict(saturday="2026-11-28", fam=f"KXFAMILY{k}", share=5.0, sat={}, wk={}, rent=150.0, mo=-120.0,
+                         net=30.0, w_rent=50.0, w_mo=-20.0, w_net=30.0, diff=0.0)
+    gate["families"] = [fam(k) for k in range(12)]
+    st = sat.evaluate_stepup(blocks, now, "2026-11-29", 1.5, 2.0, books=books)
+    st["drivers"] = {s: [fam(k) for k in range(3)] for s in sats[-3:]}
+    prev = sat.evaluate_stepup(blocks, now - timedelta(days=7), "2026-11-22", 1.5, 2.0, books=books)
+    rep = sat.build_report(blocks, books, gate, st, now, "2026-11-29", prev,
+                           ("2026-11-23", "IMM Saturday x1.5 tracker - through 2026-11-22 - x2 DEGRADED: consider x1.5"))
+    return g, gate, st, rep
+
+
+class HtmlSizeTests(unittest.TestCase):
+    """Coordinator 2026-11-30: "Get the HTML body under 100 KB without
+    dropping anything above 'Details'" -- Gmail clips at ~102 KB; it was
+    ~480 KB. The text part keeps every row."""
+
+    def setUp(self):
+        live_levels(self)
+        self.g, self.gate, self.st, self.rep = _preview_window()
+
+    def test_the_preview_window_stays_under_100_kb_at_the_spec_limits(self):
+        html = sat.render_html(self.g, "2026-11-29", self.gate, False, self.st, self.rep)
+        self.assertLess(len(html.encode("utf-8")), sat.HTML_MAX_BYTES)
+        self.assertEqual(sat.HTML_MAX_BYTES, 100_000)
+        # the spec tier: per day the last 4 weeks (11/02 on), said so
+        self.assertIn("2026-11-02", html)
+        self.assertNotIn("2026-10-30", html)                       # a Friday: per-day rows only
+        self.assertIn("The last 4 weeks (11/02–11/29); every day since 09/12 is in the text part", html)
+        # every Saturday in the each-Saturday table (no trim at this tier)
+        self.assertNotIn("Each Saturday, boosted book</h4><p", html)
+        self.assertIn("2026-09-19", html)
+        # per-block rates and checks: the last 4 judged Saturdays, not repeated by the step-up
+        self.assertIn("Per-block rates and checks: the last 4 judged Saturdays (11/07-11/28)", html)
+        self.assertEqual(html.count("G2 net positive"), 4)
+        self.assertIn("the rates and checks the 2× gate re-check above shows for them are not repeated", html)
+        # the family table: the top 8 of 12
+        self.assertEqual(sum(html.count(f"<td>KXFAMILY{k}</td>") for k in range(12)), 8)
+        self.assertNotIn("<td>KXFAMILY8</td>", html)
+        # the gate's D1 rows point to the step-up's (the same rows), shown once
+        self.assertIn("the step-up watch above shows the same per-Saturday rows", html)
+        # nothing above Details is dropped: the verdict, the summary, every D1 row, the drivers
+        top = html[:html.find(">Details<")]
+        self.assertIn(sat._esc(self.rep["takeaway"][0]), top)
+        for r in self.st["dollars"]:
+            self.assertIn(f">{r['saturday']}<", top)
+        self.assertEqual(top.count("KXFAMILY0"), 3)                 # the drivers, three Saturdays
+
+    def test_the_text_part_keeps_everything(self):
+        text = sat.render(self.g, "2026-11-29", self.gate, False, self.st, self.rep)
+        text.encode("cp1252")
+        for d in ("2026-09-12", "2026-09-14", "2026-10-30", "2026-11-29"):
+            self.assertIn(d, text)
+        self.assertEqual(text.count("G2 net positive"), 2 * 11 - 2)  # the gate's 11 + the step-up's 9
+        self.assertIn("KXFAMILY11", text)
+
+    def test_a_bigger_window_steps_down_a_tier_and_says_so(self):
+        spec = sat._render_html(self.g, "2026-11-29", self.gate, False, self.st, self.rep, *sat.HTML_TIERS[0])
+        with mock.patch.object(sat, "HTML_MAX_BYTES", len(spec.encode("utf-8"))):   # the spec no longer fits
+            html = sat.render_html(self.g, "2026-11-29", self.gate, False, self.st, self.rep)
+        self.assertLess(len(html.encode("utf-8")), len(spec.encode("utf-8")))
+        self.assertIn("The last 2 weeks (11/16–11/29); every day since 09/12 is in the text part", html)
+        self.assertNotIn("2026-11-15", html)                       # a Sunday: per-day rows only
+        self.assertNotIn("Each Saturday, boosted book</h4><p", html)  # 11 Saturdays fit the tier's 12
+        # the tightest tier trims the each-Saturday rows too, and says so
+        last = sat._render_html(self.g, "2026-11-29", self.gate, False, self.st, self.rep, *sat.HTML_TIERS[-1])
+        self.assertIn("The last 8 Saturdays; every Saturday since 09/19 is in the text part", last)
+        self.assertIn("The last 7 days (11/23–11/29)", last)
+
+
 def _whole_file_parse(path):
     """The parse as it was before 2026-12-01 (all 34 columns, one frame): the
     v1 cache entries on disk came from it, so the streamed parse must match."""

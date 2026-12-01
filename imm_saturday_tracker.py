@@ -1538,13 +1538,26 @@ S_NOTE = f"margin:0 0 10px 0;color:{MUTED};font-size:12px"
 S_UL = "margin:4px 0 12px 0;padding-left:20px;font-size:13px"
 STATUS_COLOR = {"PASS": GOOD, "RAISE": GOOD, "HOLD": INK, "WATCHING": AMBER, "PENDING": AMBER,
                 "UNMEASURED": AMBER, "DEGRADED": BAD, "FAIL": BAD, "ERROR": BAD}
-# the detail tables (numbers right-aligned)
-_TD = f"padding:4px 8px;border-top:1px solid {LINE};font-size:12px;text-align:right;white-space:nowrap"
-_TDL = f"padding:4px 8px;border-top:1px solid {LINE};font-size:12px;text-align:left;white-space:nowrap"
-_TH = (f"padding:4px 8px;border-bottom:2px solid {LINE};font-size:11px;color:{MUTED};font-weight:600;"
-       f"text-align:right;white-space:nowrap")
-_THL = (f"padding:4px 8px;border-bottom:2px solid {LINE};font-size:11px;color:{MUTED};font-weight:600;"
-        f"text-align:left;white-space:nowrap")
+# The Details tables (numbers right-aligned). Padding, size, alignment and
+# no-wrap are set once on the table and the hairline once on the row, so a
+# plain cell is a bare <td>: the per-cell style strings made the email ~480 KB
+# and Gmail clips at ~102 KB (coordinator 2026-11-30: "Get the HTML body
+# under 100 KB"). HTML_DAYS / HTML_DETAIL_SATURDAYS / HTML_FAMILIES bound the
+# HTML's detail tables; the text part keeps every row.
+_D_TABLE = ('cellpadding="4" style="border-collapse:collapse;margin:4px 0 14px;font-size:12px;'
+            'text-align:right;white-space:nowrap"')
+_D_ROW = f"border-top:1px solid {LINE}"
+_TD = ""
+_TDL = "text-align:left"
+_TH = f"border-bottom:2px solid {LINE};font-size:11px;color:{MUTED};text-align:right"
+_THL = f"border-bottom:2px solid {LINE};font-size:11px;color:{MUTED};text-align:left"
+HTML_DAYS = 28                  # per-day tables: the last 4 weeks
+HTML_DETAIL_SATURDAYS = 4       # per-block rates and checks: the last 4 judged Saturdays
+HTML_FAMILIES = 8               # family tables: the top 8
+HTML_MAX_BYTES = 100_000        # the HTML stays under this (Gmail clips at ~102 KB)
+# (per-day days, each-Saturday rows) tried in order until the HTML fits: the
+# first is the spec; the later ones only as the Saturday tables grow
+HTML_TIERS = ((HTML_DAYS, None), (14, 12), (7, 8))
 _SAT_BG = "#eef6ff"          # Saturday rows: the multiplier's own day
 _MUTED = MUTED
 
@@ -2031,19 +2044,25 @@ def _colour(col: str, v, text: str, delta: bool = False) -> str:
     return f'<span style="color:{GOOD if good else (BAD if bad else MUTED)}">{text}</span>'
 
 
+def _td(x, style: str = "") -> str:
+    """A Details table cell: alignment, size and padding come from the table
+    (_D_TABLE), so a plain cell carries no style at all."""
+    return f'<td style="{style}">{x}</td>' if style else f"<td>{x}</td>"
+
+
 def _cell(col: str, v, style: str = _TD, signed: bool = False) -> str:
     """`signed` marks a delta cell: explicit +/- and the delta colour set."""
-    return f'<td style="{style}">{_colour(col, v, _fmt(col, v, signed), delta=signed)}</td>'
+    return _td(_colour(col, v, _fmt(col, v, signed), delta=signed), style)
 
 
 def _html_table(head, rows) -> str:
-    """head: [(label, left_aligned)], rows: [(row_style, [cell_html, ...])]."""
-    h = ['<table style="border-collapse:collapse;margin:4px 0 14px">', "<tr>"]
-    for label, left in head:
-        h.append(f'<th style="{_THL if left else _TH}">{label}</th>')
-    h.append("</tr>")
+    """A Details table. head: [(label, left_aligned)], rows: [(row_style,
+    [cell_html, ...])]; the hairline sits on the row."""
+    h = [f"<table {_D_TABLE}>"]
+    if head:
+        h.append("<tr>" + "".join(f'<th style="{_THL if left else _TH}">{label}</th>' for label, left in head) + "</tr>")
     for style, cells in rows:
-        h.append(f'<tr style="{style}">' + "".join(cells) + "</tr>")
+        h.append(f'<tr style="{_D_ROW}{";" + style if style else ""}">' + "".join(cells) + "</tr>")
     h.append("</table>")
     return "".join(h)
 
@@ -2059,14 +2078,26 @@ def _col(x, bold: bool = False) -> str:
     return f"<b>{s}</b>" if bold else s
 
 
-def _tbl(head, rows, right=()) -> str:
-    """A table like the newer IMM emails'; `right`: column indexes set right."""
+def _tbl(head, rows, right=(), compact: bool = False) -> str:
+    """A table like the newer IMM emails'; `right`: column indexes set right.
+    `compact` (the Details): the same look with the padding, size and
+    hairline set once per table / row instead of on every cell."""
+    if compact:
+        th = "".join(f'<th style="{_TH if i in right else _THL}">{h}</th>' for i, h in enumerate(head))
+        out = ["<tr valign=\"top\" style=\"" + _D_ROW + "\">"
+               + "".join(f'<td align="right" nowrap>{x}</td>' if i in right else f"<td>{x}</td>"
+                         for i, x in enumerate(r)) + "</tr>" for r in rows]
+        return (f'<table cellpadding="4" style="border-collapse:collapse;margin:6px 0 10px 0;font-size:12px">'
+                f'<tr>{th}</tr>{"".join(out)}</table>')
+    # S_TD's look (5px 8px, 13px, top-aligned, a hairline over each row) with
+    # the size and the hairline set once on the table and the row
     th = "".join(f'<th style="{S_TH}{";text-align:right" if i in right else ""}">{h}</th>' for i, h in enumerate(head))
-    out = []
-    for r in rows:
-        out.append("<tr>" + "".join(f'<td style="{S_TD}{";text-align:right;white-space:nowrap" if i in right else ""}">'
-                                    f'{x}</td>' for i, x in enumerate(r)) + "</tr>")
-    return f'<table style="border-collapse:collapse;margin:6px 0 10px 0"><tr>{th}</tr>{"".join(out)}</table>'
+    pad = "padding:5px 8px"
+    out = ['<tr valign="top" style="' + _D_ROW + '">'
+           + "".join(f'<td align="right" nowrap style="{pad}">{x}</td>' if i in right else f'<td style="{pad}">{x}</td>'
+                     for i, x in enumerate(r)) + "</tr>" for r in rows]
+    return (f'<table style="border-collapse:collapse;margin:6px 0 10px 0;font-size:13px"><tr>{th}</tr>'
+            f'{"".join(out)}</table>')
 
 
 def _headline_table(pooled_m: pd.DataFrame, base: pd.DataFrame, grp: str) -> str:
@@ -2079,42 +2110,41 @@ def _headline_table(pooled_m: pd.DataFrame, base: pd.DataFrame, grp: str) -> str
         b = base.loc[(grp, dt)] if (grp, dt) in base.index else None
         bg = f"background:{_SAT_BG}" if dt == "Saturday" else ""
         if now is not None:
-            cells = [f'<td style="{_TDL};font-weight:600">{dt}</td>', f'<td style="{_TDL}">since {SINCE}</td>',
-                     _cell("days", float(now["days"]))]
+            cells = [_td(dt, f"{_TDL};font-weight:600"), _td(f"since {SINCE}", _TDL), _cell("days", float(now["days"]))]
             cells += [_cell(c, now[c]) for c in METRICS]
             rows.append((bg, cells))
         else:
-            rows.append((bg, [f'<td style="{_TDL};font-weight:600">{dt}</td>',
-                              f'<td style="{_TDL};color:{_MUTED}">since {SINCE}: no full day yet</td>',
-                              f'<td style="{_TD}" colspan="{len(METRICS) + 1}"></td>']))
-        if b is not None:
-            cells = [f'<td style="{_TDL}"></td>', f'<td style="{_TDL};color:{_MUTED}">{BASELINE_LABEL}</td>',
-                     f'<td style="{_TD};color:{_MUTED}">–</td>']
-            cells += [_cell(c, b[c] if c in BASELINE_METRICS else float("nan"), style=f"{_TD};color:{_MUTED}")
-                      for c in METRICS]
-            rows.append((bg, cells))
+            rows.append((bg, [_td(dt, f"{_TDL};font-weight:600"), _td(f"since {SINCE}: no full day yet", _TDL),
+                              f'<td colspan="{len(METRICS) + 1}"></td>']))
+        if b is not None:      # the baseline row, muted on the row
+            cells = [_td(""), _td(BASELINE_LABEL, _TDL), _td("–")]
+            cells += [_cell(c, b[c] if c in BASELINE_METRICS else float("nan")) for c in METRICS]
+            rows.append(((bg + ";" if bg else "") + f"color:{_MUTED}", cells))
         if now is not None and b is not None:
-            cells = [f'<td style="{_TDL}"></td>', f'<td style="{_TDL}">Δ vs baseline</td>', f'<td style="{_TD}"></td>']
+            cells = [_td(""), _td("Δ vs baseline", _TDL), _td("")]
             for c in METRICS:
                 if c in BASELINE_METRICS and not _isnan(now[c]) and not _isnan(b[c]):
                     cells.append(_cell(c, float(now[c]) - float(b[c]), signed=True))
                 else:
-                    cells.append(f'<td style="{_TD}"></td>')
-            rows.append((bg + ";font-style:italic", cells))
+                    cells.append(_td(""))
+            rows.append(((bg + ";" if bg else "") + "font-style:italic", cells))
     return _html_table(head, rows)
 
 
-def _per_day_table(per_day: pd.DataFrame, grp: str) -> str:
+def _per_day_table(per_day: pd.DataFrame, grp: str, first: str = None) -> str:
+    """Per day for `grp`, from ET day `first` on (every day when None); a
+    partial day is starred and muted on its row."""
     head = [("Date", True), ("Day", True)] + [(LABELS[c], False) for c in METRICS]
     rows = []
     d = per_day[per_day["group"] == grp].sort_values("et_date")
+    if first:
+        d = d[d["et_date"] >= first]
     for idx, r in d.iterrows():
         partial = bool(r["partial"])
-        muted = f";color:{_MUTED}" if partial else ""
-        style = (f"background:{_SAT_BG}" if r["day_type"] == "Saturday" else "") + muted
-        cells = [f'<td style="{_TDL}">{r["et_date"]}{"*" if partial else ""}</td>',
-                 f'<td style="{_TDL}">{r["day_type"]}</td>']
-        cells += [_cell(c, r[c], style=_TD + muted) for c in METRICS]
+        style = ";".join(s for s in ((f"background:{_SAT_BG}" if r["day_type"] == "Saturday" else ""),
+                                     (f"color:{_MUTED}" if partial else "")) if s)
+        cells = [_td(f'{r["et_date"]}{"*" if partial else ""}', _TDL), _td(r["day_type"], _TDL)]
+        cells += [_cell(c, r[c]) for c in METRICS]
         rows.append((style, cells))
     return _html_table(head, rows)
 
@@ -2127,9 +2157,9 @@ def _checks_html(checks: list) -> str:
     rows = []
     for c in checks:
         res, col = (("ok", GOOD) if c["ok"] is True else (("FAIL", BAD) if c["ok"] is False else ("not judged", MUTED)))
-        rows.append(("", [f'<td style="{_TDL}">{_esc(c["check"])}</td>', f'<td style="{_TDL}">{_esc(c["saturday"])}</td>',
-                          f'<td style="{_TDL};color:{col};font-weight:600">{res}</td>',
-                          f'<td style="{_TDL};white-space:normal">{_esc(c["detail"])}</td>']))
+        rows.append(("", [_td(_esc(c["check"]), _TDL), _td(_esc(c["saturday"]), _TDL),
+                          _td(res, f"{_TDL};color:{col};font-weight:600"),
+                          _td(_esc(c["detail"]), f"{_TDL};white-space:normal")]))
     return _html_table([("Check", True), ("Saturday", True), ("Result", True), ("Detail", True)], rows)
 
 
@@ -2144,23 +2174,32 @@ def _block_rows_html(rows: list, fills: bool = True) -> str:
     num = lambda v, f="{:.1f}": _esc("–" if _isnan(v) else f.format(v))
     for r in rows:
         s, w = r["sat"], r["wk"]
-        cells = [f'<td style="{_TDL}">{r["saturday"]}</td>',
-                 f'<td style="{_TDL}">{block_label(r["block"], r["saturday"])}</td>',
-                 f'<td style="{_TD}">{r["hours"]}</td>',
-                 f'<td style="{_TD};font-weight:600">{num(s["net_k"])}</td>', f'<td style="{_TD}">{num(w["net_k"])}</td>',
-                 f'<td style="{_TD}">{num(s["rent_k"])}</td>', f'<td style="{_TD}">{num(w["rent_k"])}</td>']
+        cells = [_td(r["saturday"], _TDL), _td(block_label(r["block"], r["saturday"]), _TDL), _td(r["hours"]),
+                 _td(f"<b>{num(s['net_k'])}</b>"), _td(num(w["net_k"])), _td(num(s["rent_k"])), _td(num(w["rent_k"]))]
         if fills:
-            cells += [f'<td style="{_TD}">{num(s["fills_k"], "{:.2f}")}</td>',
-                      f'<td style="{_TD}">{num(w["fills_k"], "{:.2f}")}</td>']
-        cells += [f'<td style="{_TD}">{num(s["mark"], "{:+.2f}")}</td>', f'<td style="{_TD}">{num(w["mark"], "{:+.2f}")}</td>',
-                  f'<td style="{_TDL};color:{_MUTED}">{_esc(r["anchor"])}</td>']
+            cells += [_td(num(s["fills_k"], "{:.2f}")), _td(num(w["fills_k"], "{:.2f}"))]
+        cells += [_td(num(s["mark"], "{:+.2f}")), _td(num(w["mark"], "{:+.2f}")),
+                  _td(_esc(r["anchor"]), f"{_TDL};color:{_MUTED}")]
         out.append((f"background:{_SAT_BG}", cells))
     return _html_table(head, out)
 
 
-def _gate_html(gate: dict, written: bool) -> str:
+def _last_saturdays(sats, n: int = None) -> list:
+    """The newest `n` (HTML_DETAIL_SATURDAYS) of `sats`, oldest first."""
+    return sorted(set(sats))[-(n or HTML_DETAIL_SATURDAYS):]
+
+
+def _recent(items: list, keep: list) -> list:
+    """Rows / checks of the Saturdays in `keep`, plus the pooled ones."""
+    return [x for x in items if x["saturday"] in keep or x["saturday"] == "pooled"]
+
+
+def _gate_html(gate: dict, written: bool, d1_above: bool = False) -> str:
     """The x2 gate re-check: status line, per-(Saturday, block) rates against
-    the weekday anchor, D1, every check, and who moved the newest Saturday."""
+    the weekday anchor and the checks for the last HTML_DETAIL_SATURDAYS
+    judged Saturdays (every one in the text part), D1 (a pointer instead
+    when `d1_above`: the step-up section shows the same rows), and who moved
+    the newest Saturday."""
     h = [f'<h4 style="{S_H4}">2× gate re-check</h4>',
          f'<p style="{S_NOTE}">{_esc(GATE_RULE)}. Judged in dollars (D1, since 2026-10-26): each Saturday against '
          f'what the level below would have made that day (modelled), plus G2 (net positive), G3 (mark-out within '
@@ -2171,14 +2210,21 @@ def _gate_html(gate: dict, written: bool) -> str:
          + (" — verdict written this run" if written else "")
          + (f' <span style="color:{_MUTED}">— {_esc(gate["reason"])}</span>' if gate.get("reason") else "")
          + "</p>"]
+    keep = _last_saturdays(gate.get("saturdays") or [])
+    if keep and len(set(gate.get("saturdays") or [])) > len(keep):
+        h.append(f'<p style="{S_NOTE}">Per-block rates and checks: the last {len(keep)} judged Saturdays '
+                 f'({_span(keep)}); every Saturday\'s are in the text part of this email.</p>')
     if gate.get("rows"):
-        h.append(_block_rows_html(gate["rows"]))
-    if gate.get("dollars"):
+        h.append(_block_rows_html(_recent(gate["rows"], keep)))
+    if gate.get("dollars") and d1_above:
+        h.append(f'<p style="{S_NOTE}">In dollars (D1, modelled): the step-up watch above shows the same '
+                 f'per-Saturday rows.</p>')
+    elif gate.get("dollars"):
         h.append(f'<p style="{S_NOTE}">In dollars (D1, modelled):</p>')
-        h.append(_dollars_html(gate["dollars"]))
+        h.append(_dollars_html(gate["dollars"], compact=True))
     if gate.get("checks"):
-        h.append(_checks_html(gate["checks"]))
-    fams = gate.get("families") or []
+        h.append(_checks_html(_recent(gate["checks"], keep)))
+    fams = (gate.get("families") or [])[:HTML_FAMILIES]
     if fams:
         h.append(f'<h4 style="{S_H4}">Who moved it — {fams[0]["saturday"]} boosted hours by family</h4>'
                  f'<p style="{S_NOTE}">Informational: the checks judge the whole boosted book. Weekday = the mean of '
@@ -2186,11 +2232,11 @@ def _gate_html(gate: dict, written: bool) -> str:
         rows = [[_esc(r["fam"]), f'{r["share"]:.1f}%', f'${r["rent"]:,.0f}', _col(r["mo"]), _col(r["net"], True),
                  f'${r["w_rent"]:,.0f}', _col(r["w_mo"]), _col(r["w_net"]), _col(r["diff"], True)] for r in fams]
         h.append(_tbl(["family", "share of ct-h", "Sat rent", "Sat 24h mark-out", "Sat net", "weekday rent",
-                       "weekday mark-out", "weekday net", "Sat − weekday"], rows, right=set(range(1, 9))))
+                       "weekday mark-out", "weekday net", "Sat − weekday"], rows, right=set(range(1, 9)), compact=True))
     return "".join(h)
 
 
-def _dollars_html(rows: list, total=None) -> str:
+def _dollars_html(rows: list, total=None, compact: bool = False) -> str:
     """D1's per-Saturday dollars as a table (modelled)."""
     head = ["Saturday", "level", "made over the level below", "rent", "rent at the level below", "24h mark-out",
             "mark-out at the level below"]
@@ -2200,7 +2246,7 @@ def _dollars_html(rows: list, total=None) -> str:
                     f'${r["rent"]:,.0f}', f'${r["cf_rent"]:,.0f}', _col(r["mo"]), _col(r["cf_mo"])])
     if total is not None:
         out.append(["<b>Together</b>", "", _col(total, True), "", "", "", ""])
-    return _tbl(head, out, right={2, 3, 4, 5, 6})
+    return _tbl(head, out, right={2, 3, 4, 5, 6}, compact=compact)
 
 
 def _stepup_html(st: dict) -> str:
@@ -2311,13 +2357,31 @@ def _saturdays_html(rows: list) -> str:
                     (_col(r["d1"]["d_net"]) + _small(f'vs ×{r["d1"]["ref_mult"]:g}')) if r.get("d1") else "–",
                     status])
     return _tbl(["Saturday", "configured", "ran (check)", "series that carried it", "Saturday net",
-                 "weekday net", "Saturday − weekday", "D1 (modelled)", ""], out, right={4, 5, 6, 7})
+                 "weekday net", "Saturday − weekday", "D1 (modelled)", ""], out, right={4, 5, 6, 7}, compact=True)
 
 
 def render_html(g: pd.DataFrame, through_et: str, gate: dict = None, written: bool = False,
                 stepup: dict = None, report: dict = None) -> str:
     """The email's HTML: verdict, the summary table, the step-up watch, what
-    it cannot see, then the details and the column legend."""
+    it cannot see, then the details and the column legend -- at the first of
+    HTML_TIERS that keeps it under HTML_MAX_BYTES (Gmail clips at ~102 KB).
+    The tiers trim only the Details' history (per-day days, each-Saturday
+    rows), each with a pointer to the text part, which keeps everything; the
+    tables above Details grow a row a Saturday, so the email holds itself
+    under the limit instead of a one-off trim."""
+    html = ""
+    for days, sat_rows in HTML_TIERS:
+        html = _render_html(g, through_et, gate, written, stepup, report, days, sat_rows)
+        if len(html.encode("utf-8")) < HTML_MAX_BYTES:
+            return html
+    log(f"[SAT] ! html {len(html.encode('utf-8')):,} bytes even at the tightest tier: Gmail will clip its Details")
+    return html
+
+
+def _render_html(g: pd.DataFrame, through_et: str, gate: dict, written: bool, stepup: dict, report: dict,
+                 days: int, sat_rows: int = None) -> str:
+    """render_html at one tier: the per-day tables over the last `days` ET
+    days, the each-Saturday table over the last `sat_rows` (all when None)."""
     per_day, pooled_m, base = _tables(g)
     level = report["level_last"] if report else configured_sat_level(last_saturday(through_et))
     d = datetime.strptime(through_et, "%Y-%m-%d")
@@ -2340,45 +2404,72 @@ def render_html(g: pd.DataFrame, through_et: str, gate: dict = None, written: bo
     if report:
         h.append(_cant_see_html(report))
     h.append(f'<h3 style="{S_H3};border-top:1px solid {LINE};padding-top:10px">Details</h3>')
-    h.append('<table style="border-collapse:collapse;margin:4px 0 10px">')
-    for label, value in _knob_lines(through_et, html=True):
-        h.append(f'<tr><td style="{_TDL};color:{_MUTED}">{_esc(label)}</td>'
-                 f'<td style="{_TDL};white-space:normal">{_esc(value)}</td></tr>')
-    h.append("</table>")
+    h.append(_html_table([], [("", [_td(_esc(label), f"{_TDL};color:{_MUTED}"),
+                                    _td(_esc(value), f"{_TDL};white-space:normal")])
+                              for label, value in _knob_lines(through_et, html=True)]))
     if report and report["rows"]:
+        sat_list = report["rows"][-sat_rows:] if sat_rows else report["rows"]
         h.append(f'<h4 style="{S_H4}">Each Saturday, boosted book</h4>')
-        h.append(_saturdays_html(report["rows"]))
+        if len(sat_list) < len(report["rows"]):
+            h.append(f'<p style="{S_NOTE}">The last {len(sat_list)} Saturdays; every Saturday since '
+                     f'{_md(report["rows"][0]["saturday"])} is in the text part of this email.</p>')
+        h.append(_saturdays_html(sat_list))
+    on = bool(stepup and stepup.get("status") != "OFF")
+    shown_rows, shown_checks = set(), set()
     if gate:
-        h.append(_gate_html(gate, written))
-    if stepup and stepup.get("status") != "OFF" and (stepup.get("rows") or stepup.get("checks")):
+        g_keep = _last_saturdays(gate.get("saturdays") or [])
+        shown_rows = {(r["saturday"], r["block"]) for r in _recent(gate.get("rows") or [], g_keep)}
+        shown_checks = {(c["saturday"], c["check"], c["detail"]) for c in _recent(gate.get("checks") or [], g_keep)}
+        d1_above = (on and bool(stepup.get("dollars")) and {r["saturday"] for r in gate.get("dollars") or []}
+                    <= {r["saturday"] for r in stepup["dollars"]})
+        h.append(_gate_html(gate, written, d1_above))
+    if on and (stepup.get("rows") or stepup.get("checks")):
+        # the step-up's Saturdays are units the gate re-check also judged:
+        # what that table already shows is not repeated
+        keep = _last_saturdays(stepup.get("saturdays") or [])
+        rows = [r for r in _recent(stepup.get("rows") or [], keep) if (r["saturday"], r["block"]) not in shown_rows]
+        checks = [c for c in _recent(stepup.get("checks") or [], keep)
+                  if (c["saturday"], c["check"], c["detail"]) not in shown_checks]
         h.append(f'<h4 style="{S_H4}">Step-up watch checks (×{stepup["cur_mult"]:g} Saturdays)</h4>')
-        if stepup.get("rows"):
-            h.append(_block_rows_html(stepup["rows"], fills=False))
-        if stepup.get("checks"):
-            h.append(_checks_html(stepup["checks"]))
+        h.append(f'<p style="{S_NOTE}">The last {len(keep)} judged Saturdays ({_span(keep)})'
+                 + ("; the rates and checks the 2× gate re-check above shows for them are not repeated"
+                    if len(rows) < len(_recent(stepup.get("rows") or [], keep))
+                    or len(checks) < len(_recent(stepup.get("checks") or [], keep)) else "")
+                 + '; every Saturday\'s are in the text part of this email.</p>')
+        if rows:
+            h.append(_block_rows_html(rows, fills=False))
+        if checks:
+            h.append(_checks_html(checks))
     if per_day.empty:
         h.append(f'<p style="{S_NOTE}">(no cycle-log rows in the window yet)</p></div>')
         return "".join(h)
+    first = (d - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    span = f"{days // 7} weeks" if days % 7 == 0 and days >= 14 else f"{days} days"
+    days_note = (f'The last {span} ({_md(first)}–{_md(through_et)}); every day since '
+                 f'{_md(SINCE)} is in the text part of this email.' if str(per_day["et_date"].min()) < first else "")
     h.append(f'<h4 style="{S_H4}">Long-dated families, the whole group (×1 books included)</h4>')
     h.append(f'<p style="{S_NOTE}">Pooled by day type over full days since {SINCE}, with the pre-change baseline '
              f'under each row. Since November the ×1 books hold most of the group\'s contracts, so its per-contract '
              f'columns and Mult read diluted; the boosted book above is the Saturday read.</p>')
     h.append(_headline_table(pooled_m, base, "long-dated"))
     h.append(f'<h4 style="{S_H4}">Per day — long-dated</h4>')
-    h.append(_per_day_table(per_day, "long-dated"))
+    if days_note:
+        h.append(f'<p style="{S_NOTE}">{days_note}</p>')
+    h.append(_per_day_table(per_day, "long-dated", first))
     h.append(f'<h4 style="{S_H4}">Excluded daily families — no multiplier (control)</h4>')
     h.append(_headline_table(pooled_m, base, "excluded"))
     h.append(f'<h4 style="{S_H4}">Per day — excluded</h4>')
-    h.append(_per_day_table(per_day, "excluded"))
+    if days_note:
+        h.append(f'<p style="{S_NOTE}">{days_note}</p>')
+    h.append(_per_day_table(per_day, "excluded", first))
     h.append(f'<p style="{S_NOTE}">* partial day: fewer than 20 hours logged; kept out of the pooled rows. Cents per '
              f'contract unless noted. Loss/fill only means something once Settled % is high; Mark-out 24h is the '
              f'early read.</p>')
     h.append(f'<h4 style="{S_H4}">Column legend</h4>')
-    h.append('<table style="border-collapse:collapse;margin:4px 0">')
-    for label, desc in LEGEND:
-        h.append(f'<tr><td style="{_TDL};font-weight:600">{_esc(label)}</td>'
-                 f'<td style="{_TDL};white-space:normal;color:{MUTED}">{_esc(desc)}</td></tr>')
-    h.append("</table></div>")
+    h.append(_html_table([], [("", [_td(_esc(label), f"{_TDL};font-weight:600"),
+                                    _td(_esc(desc), f"{_TDL};white-space:normal;color:{MUTED}")])
+                              for label, desc in LEGEND]))
+    h.append("</div>")
     return "".join(h)
 
 
