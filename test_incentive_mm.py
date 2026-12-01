@@ -2715,7 +2715,9 @@ class TestBlocklist(unittest.TestCase):
             self.assertTrue(b(t), t)
             self.assertFalse(IncentiveMarketMaker._allowed(t), t)
         self.assertIn("KXNETFLIXTOPVIEWSTV", imm.SCAN_GRADUATE_SERIES)
-        for t in ("KXNETFLIXTOPVIEWSMOVIE-26NOV02-9", "KXLOLREGION-WORLDS26-LCK"):
+        # (the movie twin kept here on 11/01 was cut too on 2026-11-30:
+        # test_three_graduates_cut_by_name)
+        for t in ("KXLOLREGION-WORLDS26-LCK",):
             self.assertFalse(b(t), t)
 
     def test_utah_fhfa_home_price_cut_by_name(self):
@@ -2743,6 +2745,22 @@ class TestBlocklist(unittest.TestCase):
         self.assertTrue(imm.series_blocklisted("KXNERIVISITS"))
         self.assertIn("KXNERIVISITS", imm.SCAN_GRADUATE_SERIES)
         for t in ("KXNVVISIT-27FEB15-T3.5", "KXNHASKIVISITS-27JUN01-T2.0"):
+            self.assertFalse(b(t), t)
+            self.assertTrue(IncentiveMarketMaker._allowed(t), t)
+
+    def test_three_graduates_cut_by_name(self):
+        # Jack 2026-11-30 "Turn off 9/10/11": Mamdani executive orders,
+        # Wyoming coal and Netflix top-10 films frozen; their neighbours
+        # (Kentucky coal, the other graduates) keep quoting
+        b = IncentiveMarketMaker._blocked
+        for t in ("KXMAMDANIEO-26DEC31-T10", "KXWYCOAL-27MAR31-T250",
+                  "KXNETFLIXTOPVIEWSMOVIE-26DEC07-T50"):
+            self.assertTrue(b(t), t)
+            self.assertFalse(IncentiveMarketMaker._allowed(t), t)
+        for s in ("KXMAMDANIEO", "KXWYCOAL", "KXNETFLIXTOPVIEWSMOVIE"):
+            self.assertTrue(imm.series_blocklisted(s), s)
+            self.assertIn(s, imm.SCAN_GRADUATE_SERIES)
+        for t in ("KXKYCOAL-27MAR31-T25", "KXWEEKSNUM1-26DEC31-T5"):
             self.assertFalse(b(t), t)
             self.assertTrue(IncentiveMarketMaker._allowed(t), t)
 
@@ -2776,7 +2794,7 @@ class TestBlocklist(unittest.TestCase):
             self.assertTrue(sb(s), s)
         # neighbours of an exact cut, and an event-ticker entry's series
         # (KXMLBPLAYOFFS-26 leaves KXMLBPLAYOFFS live for a 2027 listing)
-        for s in ("KXLOLTEEMOX", "KXLOLREGION", "KXNETFLIXTOPVIEWSMOVIE",
+        for s in ("KXLOLTEEMOX", "KXLOLREGION", "KXNETFLIXTOPVIEWSTVX",
                   "KXMLBPLAYOFFS"):
             self.assertFalse(sb(s), s)
         # KXAAAGASMTX, KXAAAGASM's neighbour, is taken by the 2026-11-16 gas

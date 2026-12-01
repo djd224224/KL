@@ -6416,7 +6416,21 @@ _CUT_1128_SERIES = ("KXUTHOMEPRICE",)
 # Blocklisted as an exact series: no new orders, resting quotes cancelled next
 # cycle, the positions (-156 T2.0, -65 T2.2, +40 T2.3) ride to settlement. The
 # scan-graduate entry is kept so an un-block is one line: remove this entry.
-_CUT_1130_SERIES = ("KXNERIVISITS",)
+# THREE MORE GRADUATES CUT (Jack 2026-11-30: "Turn off 9/10/11", from the
+# review of all 83 open-scan graduates that followed the KXNERIVISITS block:
+# lifetime +$1,776, but -$566 over the last 4 weeks; none has a fair, and
+# the worst losses are one-taker sweeps). Credits through 11/28, trading at
+# the 11/30 mids:
+#   KXMAMDANIEO  NYC mayoral executive orders   -$18 ($83 credited, -$101
+#                trading); last 4 weeks -$46 (-$80 trading)
+#   KXWYCOAL     Wyoming coal production        -$18 ($38, -$57); last 4
+#                weeks -$53 (-$72 trading)
+#   KXNETFLIXTOPVIEWSMOVIE  Netflix top-10 films -$12 ($119, -$131); last 4
+#                weeks -$49 (-$79 trading); the 11/01 cut kept it (+$32 then)
+#                while its TV twin went
+# Same as the others here: no new orders, resting quotes cancelled next
+# cycle, positions ride to settlement, the scan-graduate entries kept.
+_CUT_1130_SERIES = ("KXNERIVISITS", "KXMAMDANIEO", "KXWYCOAL", "KXNETFLIXTOPVIEWSMOVIE")
 # OREGON TIMBER: SELL BACK ONLY (Jack 2026-11-01: "Oregon only", choosing
 # between stopping KXORBOFHARVEST alone and also dropping the overnight x3 on
 # the other seven SMALL_BOOKS_X2_SERIES; then, after 320cc3b blocked it, "continue
