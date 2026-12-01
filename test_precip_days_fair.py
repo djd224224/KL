@@ -469,6 +469,7 @@ class TestWriteFile(unittest.TestCase):
             self.addCleanup(p.stop)
         self.calls = []
         self.drop = set()             # (date, hour) readings the station lost
+        self.wet = {(1, 10)}          # (weekday, hour) readings of 0.05 in: Tuesday 10:53
         self.daily_calls = []
         self.daily_vals = {}
 
@@ -477,7 +478,7 @@ class TestWriteFile(unittest.TestCase):
         return {k: v for k, v in self.daily_vals.items() if d0.isoformat() <= k <= d1.isoformat()}
 
     def fetch(self, iem, tz, d0, d1):
-        """Every Tuesday 0.05 in at 10:53, else dry, hourly at :53."""
+        """Every Tuesday 0.05 in at 10:53 (self.wet), else dry, hourly at :53."""
         self.calls.append((iem, d0, d1))
         rows = []
         d = datetime(d0.year, d0.month, d0.day)
@@ -489,7 +490,7 @@ class TestWriteFile(unittest.TestCase):
                     break
                 if (t.date(), h) in self.drop:
                     continue
-                rows.append((t, "0.05" if (t.weekday() == 1 and h == 10) else "0.00"))
+                rows.append((t, "0.05" if (t.weekday(), h) in self.wet else "0.00"))
             d += timedelta(days=1)
         return rows_text(rows)
 
@@ -653,6 +654,94 @@ class TestWriteFile(unittest.TestCase):
             self.assertEqual(len(partial_logs()), 2)
 
 
+    def test_the_nights_series_end_to_end(self):
+        """THE DAY SET (2026-12-01): a weekend-nights market priced from its own
+        Fri-Sun 5-10 PM counts and history, no NBE read; the same station's
+        weekday market beside it keeps its forecast and its cache names."""
+        self.now = datetime(2026, 12, 6, 4, 0, tzinfo=timezone.utc)      # Sat Dec 5 23:00 ET
+        self.last = datetime(2026, 12, 5, 22, 53)
+        self.wet = {(1, 10), (5, 19)}                                     # + Saturdays 19:53
+        nbe_calls = []
+
+        def nbe(icao):
+            nbe_calls.append(icao)
+            return self.nbe(icao)
+        path = os.path.join(self.dir, "precip_days_fair.json")
+        kw = dict(fetch=self.fetch, nbe=nbe, daily=self.daily)
+        ok, miss = pdf.write_fair_file(path, now=self.now,
+                                       markets_in={"KXPRECIPNIGHTSWEEKENDS": [nights_market()]}, **kw)
+        self.assertEqual((ok, miss), (1, 0))
+        with open(path, encoding="utf-8") as f:
+            row = json.load(f)["markets"][NT]
+        # Fri Dec 4 dry, Sat Dec 5 wet at 19:53 (the Tuesday's 10:53 is no night): 1 counted, Sunday next
+        self.assertEqual((row["counted"], row["through"], row["next"]), (1, "2026-12-05", "2026-12-06"))
+        self.assertEqual((row["days"], row["h0"], row["h1"], row["tz"]), ([4, 5, 6], 17, 22, "America/New_York"))
+        self.assertEqual(row["window"], ["2026-12-01", "2027-06-01"])
+        self.assertEqual((row["forecast"], row["nbe_run"], nbe_calls), ([], None, []))
+        self.assertIn("uncalibrated window", row["forecast_off"])
+        self.assertEqual(row["clim_seasons"], min(pdf.CLIM_SEASONS, 2026 - pdf.FIRST_SEASON))
+        # one Saturday in each Fri-Sun: 1 + a third of the ~77 nights left
+        rest = len(pdf.eligible_days(date(2026, 12, 6), date(2027, 6, 1), FRI_SUN))
+        self.assertAlmostEqual(row["mean_n"], 1 + rest / 3, delta=1.0)
+        a, b = date(2026, 12, 1), date(2027, 6, 1)
+        self.assertTrue(os.path.exists(pdf.hist_path("DJT", 2025, 17, 22, a, b, FRI_SUN)))
+        self.assertFalse(os.path.exists(pdf.hist_path("DJT", 2025, 9, 17, a, b)))
+        # the weekday market beside it: the forecast layer, the old cache names
+        ok, miss = pdf.write_fair_file(
+            path, now=self.now + timedelta(minutes=1),
+            markets_in={"KXPRECIPDAYSWEEKDAYS": [market()], "KXPRECIPNIGHTSWEEKENDS": [nights_market()]}, **kw)
+        self.assertEqual((ok, miss, nbe_calls), (2, 0, ["KDJT"]))
+        with open(path, encoding="utf-8") as f:
+            js = json.load(f)
+        wk = js["markets"][T]
+        self.assertEqual((wk["days"], wk["counted"], wk["next"]), ([0, 1, 2, 3, 4], 1, "2026-12-07"))
+        self.assertIsNone(wk["forecast_off"])
+        self.assertTrue(wk["forecast"])
+        self.assertTrue(os.path.exists(pdf.hist_path("DJT", 2025, 9, 17, a, b)))
+        self.assertEqual(js["markets"][NT]["p"], row["p"])
+        self.assertEqual(sorted(js["obs"]), ["DJT|2026-12-01|2027-06-01|17-22|d456",
+                                             "DJT|2026-12-01|2027-06-01|9-17"])
+
+    def test_a_joined_series_is_priced_like_a_named_one(self):
+        """AUTO-ENROLL end to end: the weather listing -> the nights series
+        joins -> its markets priced beside the named series; the kill switch
+        takes them out at the next pass."""
+        self.now = datetime(2026, 12, 6, 4, 0, tzinfo=timezone.utc)
+        self.last = datetime(2026, 12, 5, 22, 53)
+        self.wet = {(1, 10), (5, 19)}
+        listing = {"series": [
+            {"ticker": "KXPRECIPDAYSWEEKDAYS", "contract_url": "https://a/PRECIPDAYSSCALAR.pdf"},
+            {"ticker": "KXPRECIPNIGHTSWEEKENDS", "contract_url": "https://a/PRECIPDAYSSCALAR.pdf"},
+            {"ticker": "KXHIGHNY", "contract_url": "https://a/LOCALTEMPERATURE.pdf"}]}
+        mk = {"KXPRECIPDAYSWEEKDAYS": [market()], "KXPRECIPNIGHTSWEEKENDS": [nights_market()]}
+        reads = []
+
+        def get_json(p, params):
+            reads.append((p, params.get("series_ticker")))
+            return listing if p == "/series" else {"markets": mk.get(params.get("series_ticker"), [])}
+        path = os.path.join(self.dir, "precip_days_fair.json")
+        kw = dict(get_json=get_json, fetch=self.fetch, nbe=self.nbe, daily=self.daily)
+        self.assertEqual(pdf.write_fair_file(path, now=self.now, **kw), (2, 0))
+        with open(path, encoding="utf-8") as f:
+            js = json.load(f)
+        self.assertEqual(sorted(js["series"]), ["KXPRECIPNIGHTSWEEKENDS"])
+        self.assertEqual(js["series"]["KXPRECIPNIGHTSWEEKENDS"]["sample"], NT)
+        self.assertEqual(js["discovered_at"], self.now.timestamp())
+        self.assertEqual((js["markets"][NT]["series"], js["markets"][NT]["days"]),
+                         ("KXPRECIPNIGHTSWEEKENDS", [4, 5, 6]))
+        self.assertEqual((js["markets"][T]["series"], js["markets"][T]["days"]),
+                         ("KXPRECIPDAYSWEEKDAYS", [0, 1, 2, 3, 4]))
+        self.assertNotIn(("/markets", "KXHIGHNY"), reads)
+        # IMM_PRECIP_DAYS_AUTO=0: the joined series leaves at the next pass
+        self.now += timedelta(minutes=5)
+        self.last += timedelta(minutes=5)
+        with mock.patch.object(pdf, "AUTO_ENABLE", False):
+            self.assertEqual(pdf.write_fair_file(path, now=self.now, **kw), (1, 0))
+        with open(path, encoding="utf-8") as f:
+            js = json.load(f)
+        self.assertEqual((js["series"], sorted(js["markets"])), ({}, [T]))
+
+
 class TestWholeRun(unittest.TestCase):
     RT = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
 
@@ -666,6 +755,270 @@ class TestWholeRun(unittest.TestCase):
         self.assertIn("last period ends 132h", pdf.nbe_partial(self.RT, self.run_(range(10))))
         self.assertIn("24h gap", pdf.nbe_partial(self.RT, self.run_([k for k in range(21) if k != 8])))
         self.assertEqual(pdf.nbe_partial(self.RT, []), "no periods")
+
+
+# ---------------------------------------------------------------------------
+# THE DAY SET (2026-12-01): KXPRECIPNIGHTSWEEKENDS, the template's weekend nights
+NIGHTS_RULES = ("If Each Yes contract pays according to a Directional linear payout from $0.00 at 3 "
+                "qualifying days to $1.00 at 14 days, capped at $0.00–$1.00 and rounded down once "
+                "to $0.01 based on the number of qualifying weekend nights (Fridays, Saturdays and "
+                "Sundays from December 1, 2026 through June 1, 2027, inclusive). A date qualifies "
+                "when the precipitation recorded at the designated station for West Palm Beach "
+                "(President Donald J. Trump International Airport, KDJT) from 5 PM to 10 PM local "
+                "time is above 0.01 inches. Each No contract pays $1.00 minus the Yes payout. Then "
+                "the market resolves to Yes.")
+NT = "KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-WPB"
+FRI_SUN = (4, 5, 6)
+
+
+def nights_market(ticker=NT, rules=NIGHTS_RULES, floor="3", cap="14"):
+    return market(ticker=ticker, rules=rules, floor=floor, cap=cap)
+
+
+def nights_spec(**kw):
+    s, why = pdf.parse_market(nights_market())
+    assert s is not None, why
+    s.update(kw)
+    return s
+
+
+def hist_days(seasons, days, wet=(5,)):
+    """{season: states} over the eligible days `days` of each season's
+    window: a day wet when its weekday is in `wet` (Saturdays)."""
+    out = {}
+    for season in seasons:
+        a, b = pdf.season_bounds(date(2026, 12, 1), date(2027, 6, 1), season)
+        out[season] = {d.isoformat(): int(d.weekday() in wet) for d in pdf.eligible_days(a, b, days)}
+    return out
+
+
+class TestDaySet(unittest.TestCase):
+    def test_the_nights_contract(self):
+        s, why = pdf.parse_market(nights_market())
+        self.assertEqual(why, "")
+        self.assertEqual(s["days"], [4, 5, 6])
+        self.assertEqual((s["h0"], s["h1"], s["thr"]), (17, 22, 0.01))
+        self.assertEqual((s["start"], s["end"]), ("2026-12-01", "2027-06-01"))
+        self.assertEqual((s["floor"], s["cap"], s["y0"], s["y1"]), (3.0, 14.0, 0.0, 1.0))
+        self.assertEqual((s["station"], s["iem"], s["tz"]), ("KDJT", "DJT", "America/New_York"))
+
+    def test_the_weekday_contract_is_mon_fri(self):
+        s, why = pdf.parse_market(market())
+        self.assertEqual((why, s["days"]), ("", [0, 1, 2, 3, 4]))
+
+    def test_other_lists_of_days(self):
+        rules = NIGHTS_RULES.replace("weekend nights (Fridays, Saturdays and Sundays from",
+                                     "weekend days (Saturdays, Sundays, and Mondays from")
+        self.assertEqual(pdf.parse_market(nights_market(rules=rules))[0]["days"], [0, 5, 6])
+        rules = NIGHTS_RULES.replace("Fridays, Saturdays and Sundays from", "Saturdays or Sundays between") \
+            .replace("2026 through", "2026 and")
+        self.assertEqual(pdf.parse_market(nights_market(rules=rules))[0]["days"], [5, 6])
+
+    def test_a_day_set_it_cannot_read_whole_is_no_market(self):
+        def parse(rules):
+            return pdf.parse_market(nights_market(rules=rules))
+        # a range of days, not a list
+        s, why = parse(NIGHTS_RULES.replace("Fridays, Saturdays and Sundays", "Mondays through Fridays"))
+        self.assertIsNone(s)
+        self.assertIn("day set", why)
+        # no days named under a noun other than "weekdays"
+        s, why = parse(NIGHTS_RULES.replace("Fridays, Saturdays and Sundays from", "from"))
+        self.assertIsNone(s)
+        self.assertIn("day set", why)
+        # a word that is not a day
+        s, why = parse(NIGHTS_RULES.replace("Sundays from", "holidays from"))
+        self.assertIsNone(s)
+        self.assertIn("day set", why)
+        # a weekend day under "weekdays"
+        s, why = pdf.parse_market(market(rules=RULES.replace("weekdays (between", "weekdays (Saturdays between")))
+        self.assertIsNone(s)
+        self.assertIn("day set", why)
+        # no dates
+        s, why = parse(NIGHTS_RULES.replace("from December 1, 2026 through June 1, 2027, inclusive", "this winter"))
+        self.assertIsNone(s)
+        self.assertIn("inclusive", why)
+
+    def test_the_day_set_filter_over_a_fortnight(self):
+        a, b = date(2026, 12, 1), date(2026, 12, 14)          # Tue .. Mon
+        self.assertEqual([d.day for d in pdf.eligible_days(a, b, FRI_SUN)], [4, 5, 6, 11, 12, 13])
+        self.assertEqual([d.day for d in pdf.weekdays(a, b)], [1, 2, 3, 4, 7, 8, 9, 10, 11, 14])
+        self.assertEqual(pdf.eligible_days(a, b, pdf.WEEKDAYS), pdf.weekdays(a, b))
+        states = {d.isoformat(): int(d.weekday() == 5) for d in pdf.eligible_days(a, b, FRI_SUN)}
+        states["2026-12-11"] = None
+        self.assertEqual(pdf.count_window(states, a, b, FRI_SUN), (2, 6, 1))
+        # the weekday default reads the same states as missing weekdays
+        self.assertEqual(pdf.count_window(states, a, b), (0, 10, 9))
+
+    def test_rest_counts_honor_the_day_set(self):
+        s = nights_spec()
+        h = hist_days(range(2012, 2026), FRI_SUN)             # every Saturday wet
+        rc = pdf.rest_counts(s, h, date(2026, 12, 1), seasons=14)
+        self.assertEqual([y for y, _ in rc], list(range(2025, 2011, -1)))
+        n_now = len(pdf.eligible_days(date(2026, 12, 1), date(2027, 6, 1), FRI_SUN))
+        for y, c in rc:
+            a, b = pdf.season_bounds(date(2026, 12, 1), date(2027, 6, 1), y)
+            ds = pdf.eligible_days(a, b, FRI_SUN)
+            q = sum(1 for d in ds if d.weekday() == 5)
+            self.assertAlmostEqual(c, q * n_now / len(ds))
+            self.assertTrue(24 <= c <= 28, (y, c))
+        rc = pdf.rest_counts(s, h, date(2027, 3, 1), seasons=3)
+        self.assertTrue(all(12 <= c <= 14 for _, c in rc), rc)
+        # the weekday series' days over the same history: every season too
+        # uncertain (its Mondays-Thursdays missing), none kept
+        self.assertEqual(pdf.rest_counts(spec(), h, date(2026, 12, 1), seasons=14), [])
+
+    def test_season_states_keep_the_day_sets_days(self):
+        d = tempfile.mkdtemp()
+
+        def fetch(iem, tz, d0, d1):
+            rows, day = [], d0
+            while day <= d1:
+                for hr in range(17, 22):
+                    v = "0.05" if (day.weekday() == 5 and hr == 19) else "0.00"
+                    rows.append((datetime(day.year, day.month, day.day, hr, 53), v))
+                day += timedelta(days=1)
+            return rows_text(rows)
+        a, b = date(2026, 12, 1), date(2027, 6, 1)
+        with mock.patch.object(pdf, "HIST_DIR", d):
+            st = pdf.season_states("DJT", "America/New_York", 17, 22, a, b, 2025, fetch=fetch, days=FRI_SUN)
+            self.assertEqual({date.fromisoformat(k).weekday() for k in st}, set(FRI_SUN))
+            self.assertEqual(sum(st.values()), sum(1 for k in st if date.fromisoformat(k).weekday() == 5))
+            with open(pdf.hist_path("DJT", 2025, 17, 22, a, b, FRI_SUN), encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["days"], [4, 5, 6])
+
+    def test_the_weekday_cache_names_are_unchanged(self):
+        a, b = date(2026, 12, 1), date(2027, 6, 1)
+        self.assertEqual(os.path.basename(pdf.hist_path("DJT", 2025, 9, 17, a, b)),
+                         "DJT_2025_1201-0601_09-17.json")
+        self.assertEqual(pdf.hist_path("DJT", 2025, 9, 17, a, b, [4, 3, 2, 1, 0]),
+                         pdf.hist_path("DJT", 2025, 9, 17, a, b))
+        self.assertEqual(os.path.basename(pdf.hist_path("DJT", 2025, 17, 22, a, b, FRI_SUN)),
+                         "DJT_2025_1201-0601_17-22_d456.json")
+        # a Fri-Sun 9-5 series would not read the weekday series' file
+        self.assertNotEqual(pdf.hist_path("DJT", 2025, 9, 17, a, b, FRI_SUN),
+                            pdf.hist_path("DJT", 2025, 9, 17, a, b))
+        # the writer's cache key: the weekday series' as before
+        self.assertEqual(pdf.market_key(spec()), "DJT|2026-12-01|2027-06-01|9-17")
+        self.assertEqual(pdf.market_key(nights_spec()), "DJT|2026-12-01|2027-06-01|17-22|d456")
+        # a spec cached before the day set was parsed is the weekday series'
+        old = spec()
+        del old["days"]
+        self.assertEqual(pdf.spec_days(old), pdf.WEEKDAYS)
+
+    def test_observed_counts_the_nights(self):
+        s = nights_spec()
+        sums = {date(2026, 12, 1): (0.5, 5, 0),               # a wet Tuesday: no night
+                date(2026, 12, 4): (0.05, 5, 0), date(2026, 12, 5): (0.0, 5, 0)}
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 3, 21, 53))
+        self.assertEqual((o["counted"], o["through"], o["next"]), (0, None, "2026-12-04"))
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 4, 19, 53))      # Friday mid-window
+        self.assertEqual((o["counted"], o["next"], o["today_hit"]), (0, "2026-12-04", True))
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 5, 21, 53))      # Saturday's last reading
+        self.assertEqual((o["counted"], o["through"], o["next"]), (1, "2026-12-05", "2026-12-06"))
+        # Sunday read with no readings: uncertain; Friday Dec 11 next
+        o = pdf.observed_from_sums(s, sums, datetime(2026, 12, 7, 12, 53))
+        self.assertEqual((o["next"], o["uncertain_days"]), ("2026-12-11", ["2026-12-06"]))
+
+    def test_the_forecast_layer_is_off_for_the_nights(self):
+        s = nights_spec()
+        self.assertTrue(pdf.forecast_off_why(s).startswith("off: uncalibrated window"))
+        self.assertIsNone(pdf.forecast_off_why(spec()))
+        self.assertIsNotNone(pdf.forecast_off_why(spec(days=[4, 5, 6])))    # 9-5 on other days
+        self.assertIsNotNone(pdf.forecast_off_why(spec(h1=18)))
+        self.assertIsNotNone(pdf.forecast_off_why(spec(thr=0.1)))
+        h = hist_days(range(2012, 2026), FRI_SUN)
+        obs = {"counted": 2, "uncertain": 0, "next": "2026-12-06", "through": "2026-12-05"}
+        now = datetime(2026, 12, 6, 3, tzinfo=timezone.utc)
+        rt = now - timedelta(hours=2)
+        per = [(rt + timedelta(hours=12 * k), 0.9) for k in range(1, 22)]
+        table = [(270.0, 0.0, 1.0)]
+        # no run, an old one, a fresh wet one: the same fair, from the counted nights + the climatology
+        rows = [pdf.market_fair(s, h, obs, r, p, now, table=table)
+                for r, p in ((None, []), (now - timedelta(days=5), per), (rt, per))]
+        for row, why in rows:
+            self.assertEqual(why, "")
+            self.assertEqual((row["forecast"], row["nbe_run"], row["rest_from"]), ([], None, "2026-12-06"))
+            self.assertTrue(row["forecast_off"].startswith("off: uncalibrated window"))
+            self.assertEqual(row["p"], rows[0][0]["p"])
+        rest = [r for _y, r in pdf.rest_counts(s, h, date(2026, 12, 6))]
+        self.assertEqual(rows[0][0]["p"], pdf.fair_payout(s, 2, [], rest)["p"])
+        self.assertAlmostEqual(rows[0][0]["mean_n"], 2 + sum(rest) / len(rest), places=1)
+        # the weekday series keeps its forecast layer
+        wobs = {"counted": 1, "uncertain": 0, "next": "2026-12-07", "through": "2026-12-04"}
+        wk, why = pdf.market_fair(spec(), hist_of(range(2010, 2026)), wobs, rt, per, now, table=table)
+        self.assertEqual(why, "")
+        self.assertTrue(wk["forecast"])
+        self.assertIsNone(wk["forecast_off"])
+        self.assertEqual(wk["nbe_run"], rt.isoformat())
+
+
+class TestDiscover(unittest.TestCase):
+    """AUTO-ENROLL (2026-12-01, snow_days_fair's): the template's other series
+    join on their contract; a fake weather listing, no network."""
+    T0 = 1.8e9
+
+    def setUp(self):
+        self.listing = {"series": [
+            {"ticker": "KXPRECIPDAYSWEEKDAYS", "contract_url": "https://a/PRECIPDAYSSCALAR.pdf"},
+            {"ticker": "KXPRECIPNIGHTSWEEKENDS", "contract_url": "https://a/PRECIPDAYSSCALAR.pdf"},
+            {"ticker": "KXPRECIPSEAM", "contract_url": "https://a/RAINM.pdf"},                   # a monthly total
+            {"ticker": "KXNEWWETCOUNT", "contract_terms_url": "https://a/PRECIPDAYSSCALAR.pdf"},  # nothing open yet
+            {"ticker": "KXHIGHNY", "contract_url": "https://a/LOCALTEMPERATURE.pdf"}]}          # not a candidate
+        sea = NIGHTS_RULES.replace("West Palm Beach (President Donald J. Trump International Airport, KDJT)",
+                                   "Seattle (Seattle-Tacoma International Airport, KSEA)").replace(
+            "at 3 qualifying days to $1.00 at 14 days", "at 13 qualifying days to $1.00 at 27 days")
+        self.markets = {
+            "KXPRECIPNIGHTSWEEKENDS": [nights_market(),
+                                       nights_market(ticker=NT.replace("WPB", "SEA"), rules=sea,
+                                                     floor="13", cap="27")],
+            "KXPRECIPDAYSWEEKDAYS": [market()],
+            "KXPRECIPSEAM": [market(ticker="KXPRECIPSEAM-26DEC-T3",
+                                    rules="Will Seattle get more than 3 inches of precipitation in December 2026?")],
+            "KXNEWWETCOUNT": []}
+        self.reads = []
+
+    def get_json(self, path, params):
+        self.reads.append((path, params.get("series_ticker") or params.get("category")))
+        if path == "/series":
+            return self.listing
+        return {"markets": self.markets.get(params.get("series_ticker"), [])}
+
+    def market_reads(self):
+        return {s for p, s in self.reads if p == "/markets"}
+
+    def test_a_nights_series_joins_a_non_scalar_one_is_rejected(self):
+        joined, rejected, at = pdf.discover({}, self.T0, self.get_json)
+        self.assertEqual(joined, {"KXPRECIPNIGHTSWEEKENDS": {"sample": NT, "at": self.T0}})
+        self.assertIn("not a", rejected["KXPRECIPSEAM"]["why"])
+        self.assertEqual(rejected["KXNEWWETCOUNT"]["why"], pdf.NO_OPEN_MARKET)
+        self.assertEqual(at, self.T0)
+        self.assertIn(("/series", "Climate and Weather"), self.reads)
+        # the named series and a non-candidate are never read
+        self.assertEqual(self.market_reads(), {"KXPRECIPNIGHTSWEEKENDS", "KXPRECIPSEAM", "KXNEWWETCOUNT"})
+        old = {"series": joined, "rejected": rejected, "discovered_at": at}
+        # within DISCOVER_SECS: the file's verdicts, no read
+        self.reads.clear()
+        self.assertEqual(pdf.discover(old, self.T0 + 60, self.get_json), (joined, rejected, at))
+        self.assertEqual(self.reads, [])
+        # the next listing: verdicts wait RETRY_SECS, a series with nothing open is read again
+        j2, _r2, at2 = pdf.discover(old, self.T0 + pdf.DISCOVER_SECS, self.get_json)
+        self.assertEqual((j2, at2), (joined, self.T0 + pdf.DISCOVER_SECS))
+        self.assertEqual(self.market_reads(), {"KXNEWWETCOUNT"})
+        # one market that does not parse rejects the series whole
+        self.markets["KXPRECIPNIGHTSWEEKENDS"].append(
+            nights_market(ticker=NT.replace("WPB", "XXX"), rules="Will it rain?"))
+        j3, r3, _ = pdf.discover(old, self.T0 + pdf.RETRY_SECS, self.get_json)
+        self.assertNotIn("KXPRECIPNIGHTSWEEKENDS", j3)
+        self.assertIn("-XXX", r3["KXPRECIPNIGHTSWEEKENDS"]["why"])
+
+    def test_the_kill_switch_and_an_empty_listing(self):
+        joined, rejected, at = pdf.discover({}, self.T0, self.get_json)
+        old = {"series": joined, "rejected": rejected, "discovered_at": at}
+        with mock.patch.object(pdf, "AUTO_ENABLE", False):
+            self.assertEqual(pdf.discover(old, self.T0 + 1e6, self.get_json)[0], {})
+        self.listing = {"series": []}
+        with self.assertRaises(RuntimeError):
+            pdf.discover(old, self.T0 + 1e6, self.get_json)
 
 
 if __name__ == "__main__":

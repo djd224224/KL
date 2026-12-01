@@ -3921,7 +3921,9 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
         if len(p) == 3 and m and p[2].isalnum():
             return ((f"person:20{m.group(1)}:{p[2]}", 1),)
         return ()
-    if s in _CORR_PRECIP_DAYS:           # KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27-SEA: the season's count
+    if s in _CORR_PRECIP_DAYS or globals().get("precip_days_series", lambda x: False)(s):
+        # KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27-SEA: the season's count (and every
+        # series the family auto-enrolls: one season's wetness, one group)
         mo = _corr_wx_month(p[1])
         return ((f"precip:{mo}", 1),) if mo else ()
     if s.startswith("KXRAIN"):
@@ -17186,6 +17188,9 @@ _CONFIG_CODE_KNOBS = (
     "PRECIP_DAYS_ENABLE", "PRECIP_DAYS_SERIES", "PRECIP_DAYS_LEAD", "PRECIP_DAYS_TOL_CENTS",
     "PRECIP_DAYS_RUNG_TOL_CENTS", "PRECIP_DAYS_TTL_MIN", "PRECIP_DAYS_SIZE_MULT",
     "PRECIP_DAYS_MAX_POSITION", "PRECIP_DAYS_EVENT_CAP",
+    "PRECIP_DAYS_TOUCH_MIN_CT", "PRECIP_DAYS_EDGE_SIDE",   # sized touch + edge side (2026-11-30)
+    "PRECIP_DAYS_FAIR_DAYS",                               # book mode until 14 days out (2026-12-01)
+    "PRECIP_DAYS_AUTO", "PRECIP_DAYS_ASIDE_LEAD_MIN",      # auto-enroll + each contract's window (2026-12-01)
     # the CPI pilot's fair gate (2026-10-11); model knobs in cpi_fair.py
     "CPI_FAIR_ENABLE", "CPI_FAIR_TOL_CENTS", "CPI_FAIR_TTL_MIN", "CPI_FAIR_CAP",
     # the weekend rain gate (2026-10-11); model knobs in rain_wknd_fair.py
@@ -20562,16 +20567,20 @@ def snow_days_event_date(event_ticker: str) -> Optional[date]:
 #     (parse_event_date reads the window's end for this family). Band 1-99c,
 #     x PRECIP_DAYS_SIZE_MULT.
 #   - SIZE (Jack 2026-11-30: "Increase base to 3x instead of 2x. 500
-#     contracts per city and 5000 net across all 33 cities"): the family's x3
-#     on the ladder (60 a side by day, the hour multipliers on top), each
+#     contracts per city and 5000 net across all 33 cities"; then "Increase
+#     Rain weekdays Dec 26-jun27 from 3x to 4x"): the family's x4 on the
+#     ladder (80 a side by day, 120 evenings, 240 at 3-7 ET, 160 Saturdays:
+#     the hour multipliers on top), each
 #     city PRECIP_DAYS_MAX_POSITION (series_max_position) and the 33-city
 #     event PRECIP_DAYS_EVENT_CAP (event_cap_contracts), both flat: not
 #     scaled by the x3 or the Saturday cap. The event cap is 7,000 (Jack
 #     2026-11-30: "increase 5000 to 7000 so the 180 can sit overnight"): the
 #     quote loop splits the event's room by the cities left and resting bids
-#     spend it, so 33 overnight ladders of 180 take 5,940, leaving ~1,060 of
+#     spend it, so 33 overnight ladders of 180 took 5,940, leaving ~1,060 of
 #     net position before the overnight rungs shrink (5,000 trimmed them to
-#     ~150).
+#     ~150). At x4 (11/30 ~15:35Z) the 33 overnight 240s want 7,920: the cap
+#     splits 7,000 to ~212 a city from 3 to 7 ET (by day 2,640, evenings
+#     3,960, Saturdays 5,280 fit whole).
 #   - CORRELATED EXPOSURE: the cities share one group, precip:<window start
 #     YYYY-MM> (corr_groups), at CORR_KINDS["precip"] ($2,000 at 20c, Jack
 #     2026-11-30). One event holds the whole group, so its 7,000 net binds
@@ -20582,17 +20591,60 @@ PRECIP_DAYS_SERIES = frozenset(s.strip() for s in os.environ.get(
     "IMM_PRECIP_DAYS_SERIES", "KXPRECIPDAYSWEEKDAYS").split(",") if s.strip())
 PRECIP_DAYS_LEAD = os.environ.get("IMM_PRECIP_DAYS_LEAD", "1") == "1"
 PRECIP_DAYS_TOL_CENTS = _env_int("IMM_PRECIP_DAYS_TOL_CENTS", 10)      # the stand-aside band
-PRECIP_DAYS_RUNG_TOL_CENTS = max(0, _env_int("IMM_PRECIP_DAYS_RUNG_TOL_CENTS", 2))
+# the rungs' margin: 0 since 2026-12-01 (Jack: "Yes, 0c", to "Lower the weekday-rain
+# rung margin from 2c to 0c, like snow days?"): up to the fair, never through it --
+# bids <= floor(fair), asks >= ceil(fair). On the 12:29Z books (0.1c wide, 1,000+ on
+# each touch) the 2c margin left no city two-sided and 8 dark: those whose book sat
+# within 2c of the fair. FAIR LEAD keeps its own FAIR_LEAD_MARGIN_C (5c). Was 2.
+PRECIP_DAYS_RUNG_TOL_CENTS = max(0, _env_int("IMM_PRECIP_DAYS_RUNG_TOL_CENTS", 0))
 PRECIP_DAYS_TTL_MIN = _env_int("IMM_PRECIP_DAYS_TTL_MIN", 30)
 PRECIP_DAYS_REFRESH_SECS = _env_int("IMM_PRECIP_DAYS_REFRESH_SECS", 300)
-PRECIP_DAYS_SIZE_MULT = _env_float("IMM_PRECIP_DAYS_SIZE_MULT", 3.0)   # x2 until 2026-11-30
+PRECIP_DAYS_SIZE_MULT = _env_float("IMM_PRECIP_DAYS_SIZE_MULT", 4.0)   # x3 until 2026-11-30 ~15:35Z, x2 before
 PRECIP_DAYS_MAX_POSITION = _env_float("IMM_PRECIP_DAYS_MAX_POSITION", 500.0)   # a city (was 300)
 PRECIP_DAYS_EVENT_CAP = _env_float("IMM_PRECIP_DAYS_EVENT_CAP", 7000.0)        # net, the 33 cities (5,000 until 2026-11-30, 2,000 before)
 PRECIP_DAYS_ASIDE_FROM = (8, 45)        # local, a season weekday
+# SIZED TOUCH + EDGE SIDE (Jack 2026-11-30: "Yes" to the band check ignoring tiny
+# orders, then "Also when diverging from fair, still allow quoting on the side with
+# edge"). KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27-MIA sat dark from its listing behind
+# ONE 1-contract YES bid at 60c over a 48c fair (988 at 46c behind it): the band
+# check read the raw touch, the estimate scored 0 and the market was never
+# selected; PIT stood aside behind 665 at 39c over a 29c fair.
+#   - SIZED TOUCH: the band check reads the best level holding at least
+#     PRECIP_DAYS_TOUCH_MIN_CT external contracts (external_best min_qty), not a
+#     1-lot. The rungs still join the real touch. 0 = the raw touch.
+#   - EDGE SIDE: a breach takes out only the side that fights the fair -- a bid
+#     over fair + tol: our bids off, asks at fair + margin or more; an ask under
+#     fair - tol: the reverse -- instead of standing the whole market aside (the
+#     monthly rain's one-side rule). IMM_PRECIP_DAYS_EDGE_SIDE=0 = the old stand-aside.
+PRECIP_DAYS_TOUCH_MIN_CT = max(0.0, _env_float("IMM_PRECIP_DAYS_TOUCH_MIN_CT", 20.0))
+PRECIP_DAYS_EDGE_SIDE = os.environ.get("IMM_PRECIP_DAYS_EDGE_SIDE", "1") == "1"
+# BOOK MODE (Jack 2026-12-01: "when 14 or more days from the last day, dont use fair just rest on book. when less than 14 days out, use fair as gate"). Until PRECIP_DAYS_FAIR_DAYS days before the window's
+# last day (the event ticker's second date: KXPRECIPDAYSWEEKDAYS-01DEC26-01JUN27 ->
+# 2027-06-01, so through 2027-05-18 ET) the family quotes like any book: no fair
+# band, no fair caps, no fair lead or fair close (precip_days_fair_c is None), the
+# rungs at the book's reference, a missing or stale fair no reason to stand aside.
+# The weekday window (from PRECIP_DAYS_ASIDE_FROM local until the writer has counted
+# that day) still stands a city aside: it reads the writer's count, not the fair.
+# Inside the last PRECIP_DAYS_FAIR_DAYS days the fair gate as built. 0 = book mode to
+# the end; a large number = the fair gate always (the 11/29-12/01 behavior).
+PRECIP_DAYS_FAIR_DAYS = max(0, _env_int("IMM_PRECIP_DAYS_FAIR_DAYS", 14))
+# AUTO-ENROLL (Jack 2026-12-01: "this should be governed by the same rules. why wouldnt it be autoincluded", on KXPRECIPNIGHTSWEEKENDS: the same PRECIPDAYSSCALAR contract
+# on Friday-Sunday evenings, 5-10 PM local -- a fixed series list had no place for it).
+# precip_days_fair.py discovers every Climate and Weather series whose open markets all
+# parse as the template and lists it under the file's "series"; a listed series joins
+# the family at its next load with every rule above: the archetype's override (x4,
+# 1-99c), PRECIP_DAYS_MAX_POSITION a city, its own PRECIP_DAYS_EVENT_CAP, the precip
+# correlated group, book mode / the fair gate -- and its OWN WINDOW: the stand-aside
+# from PRECIP_DAYS_ASIDE_LEAD_MIN before the window's first hour (the row's h0) on each
+# of its eligible days (the row's "days", Mon-Fri when absent; 08:45 for the weekdays'
+# 9 AM) until the writer has counted that day. IMM_PRECIP_DAYS_AUTO=0: the configured
+# series only.
+PRECIP_DAYS_AUTO = os.environ.get("IMM_PRECIP_DAYS_AUTO", "1") == "1"
+PRECIP_DAYS_ASIDE_LEAD_MIN = max(0, _env_int("IMM_PRECIP_DAYS_ASIDE_LEAD_MIN", 15))
 PRECIP_DAYS_FILE = os.environ.get(
     "IMM_PRECIP_DAYS_FILE", os.path.join(STATUS_DIR, "precip_days_fair.json"))
 PRECIP_DAYS_ARCHETYPE = "KXPRECIPDAYSWEEKDAYS"
-_precip_days_state: dict = {"mtime": 0.0, "markets": {}}
+_precip_days_state: dict = {"mtime": 0.0, "markets": {}, "auto": frozenset()}
 SERIES_OVERRIDES[PRECIP_DAYS_ARCHETYPE] = SeriesOverride(
     price_min_cents=1, price_max_cents=99, size_mult=PRECIP_DAYS_SIZE_MULT)
 for _s in PRECIP_DAYS_SERIES:
@@ -20601,8 +20653,10 @@ SIZE_TEST_EXCLUDE = SIZE_TEST_EXCLUDE | PRECIP_DAYS_SERIES | {PRECIP_DAYS_ARCHET
 
 
 def precip_days_series(series: str) -> bool:
-    """A weekday-precipitation count series (PRECIP_DAYS_SERIES)."""
-    return PRECIP_DAYS_ENABLE and series in PRECIP_DAYS_SERIES
+    """A precipitation-count series: PRECIP_DAYS_SERIES, or one the writer
+    discovered on the same contract (AUTO-ENROLL)."""
+    return PRECIP_DAYS_ENABLE and (series in PRECIP_DAYS_SERIES or (
+        PRECIP_DAYS_AUTO and series in _precip_days_state["auto"]))
 
 
 def load_precip_days() -> int:
@@ -20629,8 +20683,12 @@ def load_precip_days() -> int:
             p = float(e["p"])
             win = [date.fromisoformat(str(x)) for x in e["window"]]
             pytz.timezone(str(e["tz"]))
+            days = (frozenset(int(x) for x in e["days"]) if e.get("days") is not None
+                    else frozenset(range(5)))           # (AUTO-ENROLL: the row's eligible days)
+            if not days or not days <= frozenset(range(7)):
+                continue
             row = {"p": p, "event": str(e["event"]), "ts": ts.timestamp(),
-                   "tz": str(e["tz"]), "h0": int(e["h0"]), "win": win,
+                   "tz": str(e["tz"]), "h0": int(e["h0"]), "win": win, "days": days,
                    "next": date.fromisoformat(e["next"]) if e.get("next") else None}
         except (KeyError, TypeError, ValueError, AttributeError, pytz.UnknownTimeZoneError):
             continue
@@ -20638,14 +20696,24 @@ def load_precip_days() -> int:
             continue
         markets[str(t)] = row
     _precip_days_state["markets"] = markets
+    # AUTO-ENROLL: the writer's discovered series join on the archetype's override
+    global SIZE_TEST_EXCLUDE
+    auto = frozenset(str(s) for s in (data.get("series") or {})) if PRECIP_DAYS_AUTO else frozenset()
+    for s in sorted(auto - _precip_days_state["auto"] - PRECIP_DAYS_SERIES):
+        if s not in SERIES_OVERRIDES:
+            SERIES_OVERRIDES[s] = SERIES_OVERRIDES[PRECIP_DAYS_ARCHETYPE]
+        log(f"[IMM] precip days {s}: joins the family on its contract")
+    SIZE_TEST_EXCLUDE = SIZE_TEST_EXCLUDE | auto
+    _precip_days_state["auto"] = auto
     return len(markets)
 
 
 def precip_days_aside(e: dict, now_ts: float) -> str:
     """Why a weekday-precipitation market stands aside for the count this
-    instant ('' when it need not): a season weekday from PRECIP_DAYS_ASIDE_FROM
-    local until the writer has counted it, or an earlier weekday still
-    uncounted."""
+    instant ('' when it need not): an eligible day (the row's days, Mon-Fri
+    when absent) from PRECIP_DAYS_ASIDE_LEAD_MIN before its window's first hour
+    (08:45 for 9 AM) local until the writer has counted it, or an earlier
+    eligible day still uncounted."""
     z = pytz.timezone(e["tz"])
     now_l = datetime.fromtimestamp(now_ts, timezone.utc).astimezone(z)
     today = now_l.date()
@@ -20655,8 +20723,9 @@ def precip_days_aside(e: dict, now_ts: float) -> str:
     nxt = e.get("next")
     if nxt is not None and nxt < today:
         return f"weekday {nxt:%m-%d} not counted yet"
-    if today.weekday() < 5 and nxt is not None and nxt <= today \
-            and (now_l.hour, now_l.minute) >= PRECIP_DAYS_ASIDE_FROM:
+    if today.weekday() in (e.get("days") or frozenset(range(5))) and nxt is not None \
+            and nxt <= today and now_l.hour * 60 + now_l.minute >= \
+            int(e["h0"]) * 60 - PRECIP_DAYS_ASIDE_LEAD_MIN:
         return f"today's {e['h0']}:00 window ({e['tz']}) until it is counted"
     return ""
 
@@ -20668,6 +20737,12 @@ def precip_days_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     may quote -- bids at most bid_cap, asks at least ask_floor, None = that
     side not at all -- else (why, guard-skip inputs, None). Fails CLOSED."""
     e = _precip_days_state["markets"].get(ticker)
+    if precip_days_book_mode(ticker, now_ts):
+        # BOOK MODE: no fair -- only the weekday window, read off the writer's count
+        why = precip_days_aside(e, now_ts) if e is not None else ""
+        if why:
+            return why, {"reason": "window", "mode": "book"}, None
+        return "", {"mode": "book", "days_left": precip_days_days_left(ticker, now_ts)}, (99, 1)
     if e is None:
         return "no precip-days fair for this market", {"reason": "no_fair"}, None
     age = now_ts - float(e["ts"])
@@ -20681,24 +20756,49 @@ def precip_days_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     inputs = {"fair": round(fair, 2), "tol": PRECIP_DAYS_TOL_CENTS,
               "margin": PRECIP_DAYS_RUNG_TOL_CENTS}
     bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, fair, PRECIP_DAYS_TOL_CENTS)
-    if bid_bad or ask_bad:
+    if (bid_bad or ask_bad) and not (PRECIP_DAYS_EDGE_SIDE and not (bid_bad and ask_bad)):
         return (f"book {ext_bid}x{ext_ask} vs fair {fair:.0f}c (tol "
                 f"{PRECIP_DAYS_TOL_CENTS}c, {'bid' if bid_bad else 'ask'} side)",
                 dict(inputs, reason="band", bid_bad=bid_bad, ask_bad=ask_bad), None)
     bid_cap = int(math.floor(fair - PRECIP_DAYS_RUNG_TOL_CENTS + 1e-9))
     ask_floor = int(math.ceil(fair + PRECIP_DAYS_RUNG_TOL_CENTS - 1e-9))
-    caps = (bid_cap if bid_cap >= 1 else None, ask_floor if ask_floor <= 99 else None)
+    # (EDGE SIDE: a breach takes out only the side that fights the fair)
+    caps = (bid_cap if bid_cap >= 1 and not bid_bad else None,
+            ask_floor if ask_floor <= 99 and not ask_bad else None)
     if caps == (None, None):
-        return (f"no side {PRECIP_DAYS_RUNG_TOL_CENTS}c clear of fair {fair:.0f}c",
+        return (f"no side {PRECIP_DAYS_RUNG_TOL_CENTS}c clear of fair {fair:.0f}c"
+                + (f" (book {ext_bid}x{ext_ask})" if bid_bad or ask_bad else ""),
                 dict(inputs, reason="decided"), None)
-    return "", dict(inputs, bid_cap=caps[0], ask_floor=caps[1]), caps
+    out = dict(inputs, bid_cap=caps[0], ask_floor=caps[1])
+    if bid_bad or ask_bad:
+        out.update(side_out="bid" if bid_bad else "ask", touch=[ext_bid, ext_ask])
+    return "", out, caps
 
 
 def precip_days_fair_c(ticker: str, now_ts: float) -> Optional[float]:
     """`ticker`'s weekday-precipitation fair (YES cents) while the gate reads
-    it (the book test apart), else None: FAIR LEAD's view of the family."""
+    it (the book test apart), else None: FAIR LEAD's view of the family. None
+    in BOOK MODE: no fair lead, no fair close."""
+    if precip_days_book_mode(ticker, now_ts):
+        return None
     why, inputs, _caps = precip_days_gate(ticker, now_ts, None, None)
     return None if why else float(inputs["fair"])
+
+
+def precip_days_days_left(ticker: str, now_ts: float) -> Optional[int]:
+    """Days from today (ET) to the window's last day of `ticker`'s event
+    (precip_days_event_end), else None."""
+    end = precip_days_event_end(ticker.rsplit("-", 1)[0])
+    if end is None:
+        return None
+    return (end - datetime.fromtimestamp(now_ts, timezone.utc).astimezone(ET).date()).days
+
+
+def precip_days_book_mode(ticker: str, now_ts: float) -> bool:
+    """BOOK MODE (PRECIP_DAYS_FAIR_DAYS): PRECIP_DAYS_FAIR_DAYS or more days to
+    the window's last day -- quote on the book, no fair."""
+    dl = precip_days_days_left(ticker, now_ts)
+    return dl is not None and dl >= PRECIP_DAYS_FAIR_DAYS
 
 
 def precip_days_event_end(event_ticker: str) -> Optional[date]:
@@ -33807,6 +33907,7 @@ class IncentiveMarketMaker:
         self._lcombo_seen: Set[str] = set()       # listed combo markets with a live program
         self._sd_stood: Set[str] = set()          # snow-day gate stand-asides
         self._pd_stood: Set[str] = set()          # weekday-precipitation gate stand-asides
+        self._pd_side: Dict[str, str] = {}        # ...and its one-side markets (EDGE SIDE): side out
         # EARN ONLY (EARN_ONLY_MODE): each market's last-logged dropped set,
         # this cycle's totals, and the once-only failure note
         self._earn_only_noted: Dict[str, tuple] = {}
@@ -45405,7 +45506,12 @@ class IncentiveMarketMaker:
                 out = [] if (_sw or _sc is None) else mort_cap_quotes(out, *_sc)
             if precip_days_series(meta.series):
                 # weekday-precipitation gate: the same, PRECIP_DAYS_RUNG_TOL_CENTS clear
-                _pw, _pi, _pc = precip_days_gate(meta.ticker, _now.timestamp(), eb, ea)
+                # (SIZED TOUCH, as the quote loop reads it)
+                _peb, _pea = (external_best(yes_levels, no_levels,
+                                            own_live if (self.live and own_live) else [],
+                                            min_qty=PRECIP_DAYS_TOUCH_MIN_CT)
+                              if PRECIP_DAYS_TOUCH_MIN_CT > 0 else (eb, ea))
+                _pw, _pi, _pc = precip_days_gate(meta.ticker, _now.timestamp(), _peb, _pea)
                 out = [] if (_pw or _pc is None) else mort_cap_quotes(out, *_pc)
             if poke_series(meta.series):
                 # Pokemon gate: the same, POKE_FAIR_TOL_CENTS clear
@@ -48582,7 +48688,11 @@ class IncentiveMarketMaker:
             # every rung stays PRECIP_DAYS_RUNG_TOL_CENTS clear of it.
             pd_caps: Optional[Tuple[Optional[int], Optional[int]]] = None
             if precip_days_series(meta.series):
-                pd_why, pd_in, pd_caps = precip_days_gate(t, now_ts, ext_bid, ext_ask)
+                # (SIZED TOUCH: the band check skips levels under PRECIP_DAYS_TOUCH_MIN_CT)
+                pd_eb, pd_ea = (external_best(yes_levels, no_levels, own_in_book,
+                                              min_qty=PRECIP_DAYS_TOUCH_MIN_CT)
+                                if PRECIP_DAYS_TOUCH_MIN_CT > 0 else (ext_bid, ext_ask))
+                pd_why, pd_in, pd_caps = precip_days_gate(t, now_ts, pd_eb, pd_ea)
                 if pd_why or pd_caps is None:
                     if t not in self._pd_stood:
                         self._pd_stood.add(t)
@@ -48593,6 +48703,19 @@ class IncentiveMarketMaker:
             if t in self._pd_stood:
                 self._pd_stood.discard(t)
                 log(f"{self.tag} precip-days resume {t}")
+            if pd_caps is not None:
+                # EDGE SIDE: logged when a market goes to one side, and back
+                _pd_out = pd_in.get("side_out")
+                if _pd_out and self._pd_side.get(t) != _pd_out:
+                    self._pd_side[t] = _pd_out
+                    log(f"{self.tag} precip-days one side {t}: book {pd_eb}x{pd_ea} vs fair "
+                        f"{pd_in['fair']:.1f}c (tol {PRECIP_DAYS_TOL_CENTS}c): {_pd_out}s off, "
+                        + ("asks quote at " + str(pd_caps[1]) + "c+" if _pd_out == "bid"
+                           else "bids quote at " + str(pd_caps[0]) + "c or under"))
+                elif not _pd_out and t in self._pd_side:
+                    self._pd_side.pop(t, None)
+                    log(f"{self.tag} precip-days both sides {t}: book {pd_eb}x{pd_ea} back "
+                        f"inside {PRECIP_DAYS_TOL_CENTS}c of the {pd_in['fair']:.1f}c fair")
 
             # POKEMON GATE (Jack 2026-10-03, see POKE_ENABLE): stand aside
             # (cancel) without a fresh TCGplayer fair, on an unmapped event
@@ -53846,15 +53969,23 @@ class IncentiveMarketMaker:
                 f"out 00:00 ET of the window's first day, ttl {SNOW_DAYS_TTL_MIN}m")
         if PRECIP_DAYS_ENABLE:
             log(f"weekday-precipitation counts (2026-11-29): "
-                f"{','.join(sorted(PRECIP_DAYS_SERIES))} on precip_days_fair (counted "
+                f"{','.join(sorted(PRECIP_DAYS_SERIES))}"
+                + (" + the writer's discovered series on the contract" if PRECIP_DAYS_AUTO else "")
+                + f" on precip_days_fair (counted "
                 f"so far + NBE weekdays + the last seasons' rest, every "
-                f"{PRECIP_DAYS_REFRESH_SECS // 60}m), fail-closed (aside past a "
-                f"{PRECIP_DAYS_TOL_CENTS}c band, and from {PRECIP_DAYS_ASIDE_FROM[0]}:"
-                f"{PRECIP_DAYS_ASIDE_FROM[1]:02d} local each season weekday until it is "
+                f"{PRECIP_DAYS_REFRESH_SECS // 60}m), fail-closed ("
+                + (f"past a {PRECIP_DAYS_TOL_CENTS}c band only the side with edge quotes"
+                   if PRECIP_DAYS_EDGE_SIDE else f"aside past a {PRECIP_DAYS_TOL_CENTS}c band")
+                + (f", the band read at the best level of {PRECIP_DAYS_TOUCH_MIN_CT:g}+ contracts"
+                   if PRECIP_DAYS_TOUCH_MIN_CT > 0 else ", the band read at the raw touch")
+                + f"; and from {PRECIP_DAYS_ASIDE_LEAD_MIN} min before each window's first hour "
+                f"local on its eligible days until that day is "
                 f"counted), rungs {PRECIP_DAYS_RUNG_TOL_CENTS}c clear of the fair, leads "
                 f"{'on' if PRECIP_DAYS_LEAD else 'off'}, x{PRECIP_DAYS_SIZE_MULT:g} (city "
                 f"{PRECIP_DAYS_MAX_POSITION:g}, event {PRECIP_DAYS_EVENT_CAP:g}), 1-99c, "
-                f"out 00:00 ET of the window's last day, ttl {PRECIP_DAYS_TTL_MIN}m")
+                f"out 00:00 ET of the window's last day, ttl {PRECIP_DAYS_TTL_MIN}m; BOOK MODE "
+                f"(no fair, the rungs on the book; the weekday window still stands aside) until "
+                f"{PRECIP_DAYS_FAIR_DAYS} days before the window's last day")
         if HOME_ENABLE and (HOME_SERIES or HOME_AUTO):
             log(f"zillow home gate: {','.join(sorted(HOME_SERIES))}"
                 + (f" + auto {','.join(sorted(home_auto_series())) or '-'} "

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Weekday-precipitation count fair values for incentive_mm's PRECIP DAYS gate.
+"""Precipitation-count fair values (weekdays, weekend nights) for incentive_mm's
+PRECIP DAYS gate.
 
 Jack 2026-11-29: "Build it, be rigorous so we don't underperform like monthly
 rain markets", on KXPRECIPDAYSWEEKDAYS ("Weekdays with precipitation").
@@ -16,12 +17,39 @@ station's hourly precipitation readings from 9 AM to 5 PM local time. A total
 above 0.01 inches counts as one day. Trace counts as zero." The range differs
 by city (custom_strike scalar_floor / scalar_cap: Phoenix 0-9, Seattle 28-50).
 
+THE DAY SET (2026-12-01). The template carries other variants: KXPRECIPNIGHTS-
+WEEKENDS ("Weekend evenings with precipitation", the same 33 cities and
+stations) counts "qualifying weekend nights (Fridays, Saturdays and Sundays
+from December 1, 2026 through June 1, 2027, inclusive)" whose readings "from
+5 PM to 10 PM local time" sum above 0.01 in (ranges Phoenix 0-5 .. Portland
+14-28). parse_market reads the eligible days from the rules (spec "days",
+Mon=0: the day names listed, or none with the noun "weekdays" = Mon-Fri; a
+wording it cannot read whole is no market) and the hours from the station
+sentence; every count here -- the season so far, the climatology, the
+uncertain-day rate, the counted share, the El Nino proxy -- runs over that day
+set (the weekday series' Mon-Fri, unchanged), and each day set keeps its own
+history cache (hist_path; the weekday series' names unchanged). THE FORECAST
+layer is the 9-5 weekday window's only (FORECAST_FIT): FORECAST_RECAL was fit
+on it, so any other window has none -- its days fall to the climatology, as a
+lead past the table's last row does -- and no NBE run is read for it or needed
+(the row's "forecast_off" says why).
+
+AUTO-ENROLL (2026-12-01; snow_days_fair's AUTO-ENROLL). Every DISCOVER_SECS
+Kalshi's weather category is listed and each series not in SERIES that may be
+this template's (PRECIP in its ticker, or TEMPLATE_TAG in its contract's file
+name: PRECIPDAYSSCALAR.pdf) is read on its open markets: one whose every
+market parses (parse_market) joins ("series" in the file) and is priced like
+the named ones; one that does not waits RETRY_SECS ("rejected", with why), one
+with no open market yet only until the next pass. IMM_PRECIP_DAYS_AUTO=0 turns
+it off (a joined series' markets leave the file at the next pass).
+
 THE MEASURE. The station's ROUTINE hourly METARs (the Iowa Environmental
 Mesonet's ASOS archive, asos.py report_type=3, p01i: the hour's precipitation,
 a trace 0), local clock time (daylight time included), one reading for each
 clock hour 9 .. 16, the one whose hour ends 30 minutes before its stamp lies in
 it (day_sums) -- every station here reports at :51-:54, so the eight readings
-09:5x .. 16:5x, which cover 08:5x-16:5x. A weekday qualifies when they sum to
+09:5x .. 16:5x, which cover 08:5x-16:5x (the weekend nights' 5-10 PM: the five
+readings 17:5x .. 21:5x). A weekday qualifies when they sum to
 more than THRESHOLD_IN (0.01 in: 0.02 or more in hundredths). A weekday whose
 known readings already sum past the threshold qualifies however many are
 missing; one under it with more than MAX_MISSING_HOURS missing is UNCERTAIN --
@@ -65,14 +93,17 @@ FAILS CLOSED (no row; the bot's gate stands the market aside): a station with
 no time zone on file, fewer than CLIM_MIN_SEASONS complete seasons, a season
 read that failed, more than MAX_OPEN_UNCERTAIN weekdays this season still uncertain
 after the daily resolve, a current-season read older than OBS_MAX_AGE_MIN, or no
-NBE run (or one older than NBE_MAX_AGE_HOURS) once the season is open. The bot itself
-stands each market aside from STAND_ASIDE_FROM (08:45) local on a weekday
-until the writer has counted that day (counted_through), so no quote rests
-while the day's count can still change.
+NBE run (or one older than NBE_MAX_AGE_HOURS) once the season is open (a market
+with the forecast layer only: THE DAY SET). The bot itself stands each market
+aside from 15 minutes before its window opens (h0 - 15 min local: 08:45 for
+the weekday series, 16:45 for the weekend nights) on each eligible day until
+the writer has counted that day ("next" past it), so no quote rests while the
+day's count can still change.
 
 Writes PRECIP_DAYS_FILE for incentive_mm in the weather loaders' shape:
-markets {ticker: {p, event, fetched_at, tz, counted_through, ...}}, missing
-{ticker: why}.
+markets {ticker: {p, event, fetched_at, tz, h0, h1, window, days, next,
+through, forecast_off, ...}}, missing {ticker: why}, series {joined series:
+{sample, at}}, rejected {series: {at, why}}, discovered_at.
 
 Standalone:  python precip_days_fair.py [--out path]
 """
@@ -99,6 +130,13 @@ HIST_DIR = os.environ.get(
     "IMM_PRECIP_DAYS_HIST_DIR", r"C:\Users\jackd\Documents\KL\run-logs\precip-days\hist")
 SERIES = tuple(s.strip() for s in os.environ.get(
     "IMM_PRECIP_DAYS_SERIES", "KXPRECIPDAYSWEEKDAYS").split(",") if s.strip())
+# AUTO-ENROLL: the template's other series found on Kalshi's weather category
+AUTO_ENABLE = os.environ.get("IMM_PRECIP_DAYS_AUTO", "1") == "1"
+SERIES_CATEGORY = "Climate and Weather"
+TEMPLATE_TAG = "PRECIPDAYS"          # the contract's file: PRECIPDAYSSCALAR.pdf
+DISCOVER_SECS = 3600
+RETRY_SECS = 6 * 3600
+NO_OPEN_MARKET = "no open market"     # read again at every pass, not after RETRY_SECS
 KALSHI_API = os.environ.get("IMM_PRECIP_DAYS_KALSHI_URL",
                             "https://api.elections.kalshi.com/trade-api/v2")
 IEM_ASOS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
@@ -143,7 +181,16 @@ NBE_MAX_AGE_HOURS = 30.0
 NBE_FIRST_MAX_H = 30.0
 NBE_MIN_REACH_H = 240.0
 FORECAST_MAX_LEAD_H = 270.0      # the NBE days the forecast layer takes (to ~11 days; FORECAST_RECAL's last row)
-STAND_ASIDE_FROM = (8, 45)       # local: the bot's stand-aside on a weekday starts
+# the bot stands a market aside from its window's start less 15 minutes (h0 -
+# 15 min local) on each eligible day until it is counted: the weekday series'
+# 08:45 (documentation; the writer's logic does not use it)
+STAND_ASIDE_FROM = (8, 45)
+# THE DAY SET: the eligible weekdays (Mon=0)
+WEEKDAYS: Tuple[int, ...] = (0, 1, 2, 3, 4)      # Mon-Fri: KXPRECIPDAYSWEEKDAYS's
+DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+# the window FORECAST_RECAL was fit on: (h0, h1, days, threshold in); any other
+# has no forecast layer
+FORECAST_FIT: Tuple[int, int, Tuple[int, ...], float] = (9, 17, WEEKDAYS, 0.01)
 
 # ICAO -> (IEM ASOS id, IANA zone). The 33 cities' stations, each zone checked
 # against the market's close (4:50 PM local on June 1: 20:50Z Eastern, 21:50Z
@@ -172,8 +219,13 @@ STATIONS: Dict[str, Tuple[str, str]] = {
 
 _PAY_RE = re.compile(r"from \$(\d+(?:\.\d+)?) at (\d+(?:\.\d+)?) qualifying days? to "
                      r"\$(\d+(?:\.\d+)?) at (\d+(?:\.\d+)?) days?")
-_PERIOD_RE = re.compile(r"number of qualifying weekdays \(between ([A-Z][a-z]+ \d{1,2}, \d{4}) "
-                        r"and ([A-Z][a-z]+ \d{1,2}, \d{4}), inclusive\)")
+# "number of qualifying weekdays (between X and Y, inclusive)", "number of
+# qualifying weekend nights (Fridays, Saturdays and Sundays from X through Y,
+# inclusive)": the noun, then the parenthetical (THE DAY SET)
+_PERIOD_RE = re.compile(r"number of qualifying ([A-Za-z][A-Za-z ]*?) \(([^()]*)\)")
+_DATES_RE = re.compile(r"(?:^|\s)(?:between|from) ([A-Z][a-z]+ \d{1,2}, \d{4}) (?:and|through|to) "
+                       r"([A-Z][a-z]+ \d{1,2}, \d{4}), inclusive$")
+_DAY_NAME_RE = re.compile(r"(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)s?")
 _STATION_RE = re.compile(
     r"precipitation recorded at the designated station for ([^(]+?) \(([^()]*)\) from "
     r"(\d{1,2}) (AM|PM) to (\d{1,2}) (AM|PM) local time is above (\d+(?:\.\d+)?) inch")
@@ -196,15 +248,40 @@ def _hour24(h: str, ampm: str) -> int:
     return h + (12 if ampm == "PM" else 0)
 
 
+def parse_day_set(noun: str, names: str) -> Optional[Tuple[int, ...]]:
+    """THE DAY SET of "qualifying <noun> (<names> from X through Y,
+    inclusive)": the eligible weekdays (Mon=0) -- the day names listed
+    ("Fridays, Saturdays and Sundays"), or none with the noun "weekdays"
+    (Mon-Fri); None for anything else (a range such as "Mondays through
+    Fridays", a word that is not a day, no names with another noun, a weekend
+    day under the noun "weekdays")."""
+    noun = " ".join(noun.lower().split())
+    if not names:
+        return WEEKDAYS if noun == "weekdays" else None
+    out = set()
+    for part in re.split(r"\s*,\s*(?:and\s+|or\s+)?|\s+(?:and|or)\s+", names.strip()):
+        m = _DAY_NAME_RE.fullmatch(part)
+        if not m:
+            return None
+        out.add(DAY_NAMES.index(m.group(1)))
+    days = tuple(sorted(out))
+    if noun == "weekdays" and not set(days) <= set(WEEKDAYS):
+        return None
+    return days
+
+
 def parse_market(m: dict) -> Tuple[Optional[dict], str]:
-    """(spec, '') for a weekday-precipitation scalar market, else (None, why).
+    """(spec, '') for a precipitation-count scalar market (the weekdays, the
+    weekend nights: any day set parse_day_set reads), else (None, why).
     spec: {floor, cap, y0, y1, start, end (ISO), station (ICAO), iem, tz,
-    h0, h1 (local window hours), thr, city}."""
+    h0, h1 (local window hours), thr, city, days (eligible weekdays, Mon=0,
+    sorted)}."""
     t = str(m.get("ticker") or "")
     rules = str(m.get("rules_primary") or "")
     pay, per, st = _PAY_RE.search(rules), _PERIOD_RE.search(rules), _STATION_RE.search(rules)
     if not pay or not per or not st:
-        return None, f"{t}: not a 'linear payout ... qualifying weekdays ... 9 AM to 5 PM' scalar"
+        return None, (f"{t}: not a 'linear payout ... qualifying <days> (...) ... from <h> to <h> "
+                      f"local time' scalar")
     y0, n0, y1, n1 = (float(x) for x in pay.groups())
     cs = m.get("custom_strike") or {}
     try:
@@ -213,9 +290,17 @@ def parse_market(m: dict) -> Tuple[Optional[dict], str]:
         floor, cap = n0, n1
     if (floor, cap) != (n0, n1) or not cap > floor or (y0, y1) != (0.0, 1.0):
         return None, f"{t}: payout range {n0:g}-{n1:g} vs custom strike {floor:g}-{cap:g}"
-    start, end = _day(per.group(1)), _day(per.group(2))
+    inner = per.group(2).strip()
+    dm = _DATES_RE.search(inner)
+    if not dm:
+        return None, f"{t}: no '<from|between> <date> <through|and> <date>, inclusive' in '({inner})'"
+    names = inner[:dm.start()].strip()
+    days = parse_day_set(per.group(1), names)
+    if days is None:
+        return None, f"{t}: day set '{per.group(1)}' ({names or 'no days named'})"
+    start, end = _day(dm.group(1)), _day(dm.group(2))
     if start is None or end is None or not start < end or (end - start).days > 220:
-        return None, f"{t}: window {per.group(1)} .. {per.group(2)}"
+        return None, f"{t}: window {dm.group(1)} .. {dm.group(2)}"
     icao = _ICAO_RE.findall(st.group(2))
     if not icao:
         return None, f"{t}: no K-station in '({st.group(2)})'"
@@ -228,7 +313,8 @@ def parse_market(m: dict) -> Tuple[Optional[dict], str]:
     iem, tz = STATIONS[icao]
     return {"floor": floor, "cap": cap, "y0": y0, "y1": y1, "start": start.isoformat(),
             "end": end.isoformat(), "station": icao, "iem": iem, "tz": tz,
-            "h0": h0, "h1": h1, "thr": float(st.group(7)), "city": st.group(1).strip()}, ""
+            "h0": h0, "h1": h1, "thr": float(st.group(7)), "city": st.group(1).strip(),
+            "days": list(days)}, ""
 
 
 def payout(spec: dict, n: float) -> float:
@@ -334,9 +420,22 @@ def day_state(s: Optional[Tuple[float, int, int]], thr: float = THRESHOLD_IN) ->
     return 0 if missing <= MAX_MISSING_HOURS else None
 
 
-def weekdays(d0: date, d1: date) -> List[date]:
+def eligible_days(d0: date, d1: date, days=WEEKDAYS) -> List[date]:
+    """The dates d0..d1 whose weekday (Mon=0) is in `days` (THE DAY SET)."""
+    ds = frozenset(days)
     return [d0 + timedelta(days=k) for k in range((d1 - d0).days + 1)
-            if (d0 + timedelta(days=k)).weekday() < 5]
+            if (d0 + timedelta(days=k)).weekday() in ds]
+
+
+def weekdays(d0: date, d1: date) -> List[date]:
+    """Mon-Fri d0..d1: the weekday series' eligible days."""
+    return eligible_days(d0, d1, WEEKDAYS)
+
+
+def spec_days(spec: dict) -> Tuple[int, ...]:
+    """A market's eligible weekdays (THE DAY SET); a spec cached before the
+    day set was parsed (2026-12-01) is the weekday series' Mon-Fri."""
+    return tuple(sorted(spec.get("days") or WEEKDAYS))
 
 
 def season_bounds(start: date, end: date, season: int) -> Tuple[date, date]:
@@ -350,15 +449,22 @@ def season_bounds(start: date, end: date, season: int) -> Tuple[date, date]:
     return mv(start), mv(end)
 
 
-def hist_path(iem: str, season: int, h0: int, h1: int, start: date, end: date) -> str:
-    return os.path.join(HIST_DIR, f"{iem}_{season}_{start:%m%d}-{end:%m%d}_{h0:02d}-{h1:02d}.json")
+def hist_path(iem: str, season: int, h0: int, h1: int, start: date, end: date,
+              days=WEEKDAYS) -> str:
+    """A past season's cached states: the weekday series' file names as
+    before, any other day set its own ("_d456": Fri-Sun), since a file holds
+    the states of its days only."""
+    ds = tuple(sorted(days))
+    tag = "" if ds == WEEKDAYS else "_d" + "".join(str(d) for d in ds)
+    return os.path.join(HIST_DIR, f"{iem}_{season}_{start:%m%d}-{end:%m%d}_{h0:02d}-{h1:02d}{tag}.json")
 
 
 def season_states(iem: str, tz: str, h0: int, h1: int, start: date, end: date, season: int,
-                  fetch: Callable = fetch_hourly_csv, cache: bool = True) -> Dict[str, Optional[int]]:
-    """{ISO date: state} for every weekday of the window moved to `season`
-    (a COMPLETE past season: cached on disk for good)."""
-    path = hist_path(iem, season, h0, h1, start, end)
+                  fetch: Callable = fetch_hourly_csv, cache: bool = True,
+                  days=WEEKDAYS) -> Dict[str, Optional[int]]:
+    """{ISO date: state} for every eligible day (`days`) of the window moved
+    to `season` (a COMPLETE past season: cached on disk for good)."""
+    path = hist_path(iem, season, h0, h1, start, end, days)
     if cache:
         try:
             with open(path, encoding="utf-8") as f:
@@ -367,21 +473,23 @@ def season_states(iem: str, tz: str, h0: int, h1: int, start: date, end: date, s
             pass
     s0, s1 = season_bounds(start, end, season)
     sums = day_sums(parse_hourly(fetch(iem, tz, s0, s1)), h0, h1)
-    states = {d.isoformat(): day_state(sums.get(d)) for d in weekdays(s0, s1)}
+    states = {d.isoformat(): day_state(sums.get(d)) for d in eligible_days(s0, s1, days)}
     if cache:
         os.makedirs(HIST_DIR, exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"iem": iem, "season": season, "window": [s0.isoformat(), s1.isoformat()],
-                       "hours": [h0, h1], "states": states}, f)
+                       "hours": [h0, h1], "days": sorted(days), "states": states}, f)
         os.replace(tmp, path)
     return states
 
 
-def count_window(states: Dict[str, Optional[int]], d0: date, d1: date) -> Tuple[int, int, int]:
-    """(qualifying, weekdays, uncertain) over the weekdays d0..d1 in `states`."""
+def count_window(states: Dict[str, Optional[int]], d0: date, d1: date,
+                 days=WEEKDAYS) -> Tuple[int, int, int]:
+    """(qualifying, eligible days, uncertain) over the eligible days (`days`)
+    d0..d1 in `states`."""
     q = n = u = 0
-    for d in weekdays(d0, d1):
+    for d in eligible_days(d0, d1, days):
         v = states.get(d.isoformat(), None)
         n += 1
         if v is None:
@@ -395,18 +503,19 @@ def count_window(states: Dict[str, Optional[int]], d0: date, d1: date) -> Tuple[
 # the rest of the window: climatology
 def rest_counts(spec: dict, hist: Dict[int, Dict[str, Optional[int]]], r0: date,
                 seasons: Optional[int] = None) -> List[Tuple[int, float]]:
-    """[(season, qualifying weekdays)] over the contract's window from `r0` to
+    """[(season, qualifying days)] over the contract's window from `r0` to
     its end, in each of the last `seasons` (CLIM_SEASONS) seasons in `hist`
     (complete past seasons, {season: states}), each scaled to this season's
-    weekday count over the same span; a season with more than
-    MAX_UNCERTAIN_DAYS uncertain weekdays there is dropped (not replaced by an
-    older one), its other uncertain weekdays counted at its own rate."""
+    eligible-day count (THE DAY SET) over the same span; a season with more
+    than MAX_UNCERTAIN_DAYS uncertain days there is dropped (not replaced by
+    an older one), its other uncertain days counted at its own rate."""
     seasons = CLIM_SEASONS if seasons is None else seasons
     start, end = date.fromisoformat(spec["start"]), date.fromisoformat(spec["end"])
+    days = spec_days(spec)
     picked = sorted(hist, reverse=True)[:seasons]
     if r0 > end:
         return [(s, 0.0) for s in picked]
-    w_now = len(weekdays(r0, end))
+    w_now = len(eligible_days(r0, end, days))
     out = []
     for season in picked:
         off = season - start.year
@@ -415,7 +524,7 @@ def rest_counts(spec: dict, hist: Dict[int, Dict[str, Optional[int]]], r0: date,
             p0 = r0.replace(year=r0.year + off)
         except ValueError:
             p0 = date(r0.year + off, 2, 28)
-        q, n, u = count_window(hist[season], max(p0, a), b)
+        q, n, u = count_window(hist[season], max(p0, a), b, days)
         if u > MAX_UNCERTAIN_DAYS or n == 0:
             continue
         rate = q / max(n - u, 1)
@@ -450,6 +559,19 @@ FORECAST_RECAL: List[Tuple[float, float, float]] = [
     (24.0, -0.2811, 1.2752), (48.0, -0.7383, 1.2323), (72.0, -0.2195, 1.2407),
     (96.0, -0.6498, 1.1107), (132.0, -0.3422, 1.0782),
     (168.0, -0.0463, 1.1112), (216.0, -0.1486, 1.084), (270.0, -0.1658, 1.0652)]
+
+
+def forecast_off_why(spec: dict) -> Optional[str]:
+    """None when FORECAST_RECAL was fit on this market's window (FORECAST_FIT:
+    9-5 local, Mon-Fri, above 0.01 in), else why it has no forecast layer
+    (THE DAY SET): its days fall to the climatology."""
+    h0, h1, days, thr = FORECAST_FIT
+    ds = spec_days(spec)
+    if (spec["h0"], spec["h1"], ds) == (h0, h1, days) and abs(float(spec["thr"]) - thr) < 1e-9:
+        return None
+    return (f"off: uncalibrated window ({spec['h0']:02d}-{spec['h1']:02d} local "
+            f"{','.join(DAY_NAMES[d][:3] for d in ds)}, above {float(spec['thr']):g} in; "
+            f"FORECAST_RECAL was fit on {h0:02d}-{h1:02d} Mon-Fri, above {thr:g} in)")
 
 
 def _logit(p: float) -> float:
@@ -550,15 +672,15 @@ def forecast_days(spec: dict, first: date, runtime: Optional[datetime],
                   periods: List[Tuple[datetime, float]], now: datetime,
                   table: Optional[List[Tuple[float, float, float]]] = None
                   ) -> List[Tuple[date, float, float]]:
-    """[(weekday, p, lead hours)] for the uncounted weekdays from `first` on
+    """[(day, p, lead hours)] for the uncounted eligible days from `first` on
     whose window the run covers within the recalibration's reach (the lead is
-    the run to the window's start), in order; it stops at the first weekday
-    it cannot price. A window already open is priced from now on."""
+    the run to the window's start), in order; it stops at the first day it
+    cannot price. A window already open is priced from now on."""
     if runtime is None:
         return []
     end = date.fromisoformat(spec["end"])
     out = []
-    for d in weekdays(first, end):
+    for d in eligible_days(first, end, spec_days(spec)):
         ws, we = window_utc(d, spec["tz"], spec["h0"], spec["h1"])
         if we <= now:
             continue
@@ -619,24 +741,26 @@ def observed(spec: dict, rows: List[Tuple[datetime, Optional[float]]], now: date
 def observed_from_sums(spec: dict, sums: Dict[date, Tuple[float, int, int]],
                        last: Optional[datetime],
                        daily: Optional[Dict[str, Optional[float]]] = None) -> dict:
-    """The season's weekdays whose window's last reading is in (`last`: the
-    newest reading, local naive): {'counted', 'through' (ISO, the last such
-    weekday), 'uncertain', 'uncertain_days' (ISO), 'resolved' (uncertain
-    weekdays the station's daily total settled), 'next' (ISO, the first
-    weekday not yet counted), 'today_hit' (that weekday already over the
-    threshold), 'last_reading'}.
-    DAILY RESOLVE: a weekday dry in the readings it has but missing some is
+    """The season's eligible days (THE DAY SET: weekdays for the weekday
+    series) whose window's last reading is in (`last`: the newest reading,
+    local naive): {'counted', 'through' (ISO, the last such day),
+    'uncertain', 'uncertain_days' (ISO), 'resolved' (uncertain days the
+    station's daily total settled), 'next' (ISO, the first eligible day not
+    yet counted), 'today_hit' (that day already over the threshold),
+    'last_reading'}.
+    DAILY RESOLVE: a day dry in the readings it has but missing some is
     NOT a qualifying day when the station's official daily total (`daily`,
     {ISO: inches}, fetch_daily_acis) is at most the threshold -- the window
     lies inside the climate day (local standard time: 9-5 standard, 8-4
-    during daylight time), so the window's total cannot exceed the day's.
-    One whose daily is over it, or missing, stays uncertain."""
+    during daylight time; the nights' 5-10 PM 5-10 / 4-9), so the window's
+    total cannot exceed the day's. One whose daily is over it, or missing,
+    stays uncertain."""
     start, end = date.fromisoformat(spec["start"]), date.fromisoformat(spec["end"])
     counted = unc = resolved = 0
     unc_days: List[str] = []
     through = nxt = None
     today_hit = False
-    for d in weekdays(start, end):
+    for d in eligible_days(start, end, spec_days(spec)):
         close = datetime(d.year, d.month, d.day, spec["h1"] - 1, 45)   # the window's last reading
         if last is None or last < close:
             s = sums.get(d)
@@ -722,10 +846,12 @@ ENSO_MIN_EN = 3
 ENSO_MAX_MISSING = 5
 
 
-def _wet_weekdays(daily: Dict[str, Optional[float]], a: date, b: date) -> Optional[float]:
-    """Weekdays a..b with a daily total >= ENSO_PROXY_IN, scaled over the
-    missing ones; None past ENSO_MAX_MISSING missing."""
-    wk = weekdays(a, b)
+def _wet_weekdays(daily: Dict[str, Optional[float]], a: date, b: date,
+                  days=WEEKDAYS) -> Optional[float]:
+    """Eligible days (`days`, THE DAY SET: weekdays by default) a..b with a
+    daily total >= ENSO_PROXY_IN, scaled over the missing ones; None past
+    ENSO_MAX_MISSING missing."""
+    wk = eligible_days(a, b, days)
     if not wk:
         return 0.0
     vals = [daily.get(d.isoformat()) for d in wk]
@@ -753,7 +879,7 @@ def enso_factor(spec: dict, daily: Dict[str, Optional[float]], r0: date,
             p0 = r0.replace(year=r0.year + off)
         except ValueError:
             p0 = date(r0.year + off, 2, 28)
-        c = _wet_weekdays(daily, max(a, p0), b)
+        c = _wet_weekdays(daily, max(a, p0), b, spec_days(spec))
         if c is not None:
             counts[season] = c
     en = [counts[s_] for s_ in ENSO_SEASONS if s_ in counts]
@@ -851,13 +977,17 @@ def market_fair(spec: dict, hist: Dict[int, Dict[str, Optional[int]]], obs: dict
     the climatology takes the rest of the window after the last of them, its
     level blended by THE PRIOR (prior_weight, prior_k). `require_nbe`=False
     and `min_seasons` are the backtest's (no archived run for a past season;
-    its own history floor)."""
+    its own history floor). A window FORECAST_RECAL was not fit on
+    (forecast_off_why) has no forecast layer and needs no run: the
+    climatology takes its days from the first uncounted one (THE DAY SET)."""
     end = date.fromisoformat(spec["end"])
+    days = spec_days(spec)
     if obs.get("uncertain", 0) > MAX_OPEN_UNCERTAIN:
         return None, f"{obs['uncertain']} uncertain weekdays so far (missing readings)"
     first = date.fromisoformat(obs["next"]) if obs.get("next") else None
     fc: List[Tuple[date, float, float]] = []
-    if first is not None:
+    fc_off = forecast_off_why(spec)
+    if first is not None and fc_off is None:
         stale = runtime is None or (now - runtime).total_seconds() > NBE_MAX_AGE_HOURS * 3600
         if stale and require_nbe:
             return None, "no NBE run" if runtime is None else \
@@ -889,7 +1019,7 @@ def market_fair(spec: dict, hist: Dict[int, Dict[str, Optional[int]]], obs: dict
         s0 = date.fromisoformat(spec["start"])
         for season in sorted(hist, reverse=True)[:seasons or CLIM_SEASONS]:
             a, b = season_bounds(s0, end, season)
-            qq, nn, uu = count_window(hist[season], a, b)
+            qq, nn, uu = count_window(hist[season], a, b, days)
             q, n = q + qq, n + nn - uu
         unc_rate = q / max(n, 1)
     counted = obs.get("counted", 0) + obs.get("uncertain", 0) * unc_rate
@@ -897,8 +1027,8 @@ def market_fair(spec: dict, hist: Dict[int, Dict[str, Optional[int]]], obs: dict
     # THE PRIOR: the rest's level, by the share of the window's weekdays
     # already counted; p_model is the fair without it
     s0 = date.fromisoformat(spec["start"])
-    n_all = max(len(weekdays(s0, end)), 1)
-    frac = len(weekdays(s0, date.fromisoformat(obs["through"]))) / n_all \
+    n_all = max(len(eligible_days(s0, end, days)), 1)
+    frac = len(eligible_days(s0, date.fromisoformat(obs["through"]), days)) / n_all \
         if obs.get("through") else 0.0
     w = prior_weight(frac)
     k = prior_k(spec, hist, seasons)
@@ -912,11 +1042,12 @@ def market_fair(spec: dict, hist: Dict[int, Dict[str, Optional[int]]], obs: dict
                 through=obs.get("through"), next=obs.get("next"),
                 today_hit=bool(obs.get("today_hit")),
                 forecast=[[d.isoformat(), round(p, 3), round(l, 1)] for d, p, l in fc],
+                forecast_off=fc_off,
                 rest_from=r0.isoformat(), clim_seasons=len(rc),
                 clim_mean=round(sum(r for _s, r in rc) / len(rc), 2),
                 enso_factor=tilt["factor"] if tilt else None,
                 enso_raw=tilt["raw"] if tilt else None,
-                nbe_run=runtime.isoformat() if runtime else None), ""
+                nbe_run=runtime.isoformat() if runtime and fc_off is None else None), ""
 
 
 def _get(get_json: Optional[Callable], path: str, params: dict) -> dict:
@@ -950,6 +1081,72 @@ def _open_markets(get_json: Optional[Callable], series: str) -> List[dict]:
         if not cursor:
             break
     return out
+
+
+def _template_candidate(s: dict) -> bool:
+    """A weather series that may be this template's (AUTO-ENROLL): PRECIP in
+    its ticker, or TEMPLATE_TAG in its contract's file name."""
+    urls = " ".join(str(s.get(k) or "") for k in ("contract_url", "contract_terms_url"))
+    return "PRECIP" in str(s.get("ticker") or "") or TEMPLATE_TAG in urls
+
+
+def classify(markets: List[dict]) -> Tuple[Optional[dict], str]:
+    """({'sample'}, '') when every open market is this scalar template
+    (parse_market), else (None, why)."""
+    if not markets:
+        return None, NO_OPEN_MARKET
+    for m in markets:
+        spec, why = parse_market(m)
+        if spec is None:
+            return None, why
+    return {"sample": str(markets[0].get("ticker") or "")}, ""
+
+
+def discover(old: dict, now_ts: float, get_json: Optional[Callable] = None
+             ) -> Tuple[Dict[str, dict], Dict[str, dict], float]:
+    """(joined {series: {sample, at}}, rejected {series: {at, why}}, listed
+    at): the file's until DISCOVER_SECS has passed, then the weather category
+    re-listed and each candidate not in SERIES (_template_candidate) re-read
+    once its verdict is RETRY_SECS old (AUTO-ENROLL), one with no open market
+    at every pass. A series whose read fails keeps its verdict; a listing with
+    no series at all raises (the caller keeps the file's)."""
+    found = dict(old.get("series") or {})
+    rejected = dict(old.get("rejected") or {})
+    at = float(old.get("discovered_at") or 0.0)
+    if not AUTO_ENABLE:
+        return {}, rejected, at
+    if now_ts - at < DISCOVER_SECS:
+        return found, rejected, at
+    js = _get(get_json, "/series", {"category": SERIES_CATEGORY})
+    listed = [s for s in js.get("series") or [] if isinstance(s, dict)]
+    if not listed:
+        raise RuntimeError("the weather category listed no series")
+    names = sorted({str(s.get("ticker") or "") for s in listed if _template_candidate(s)})
+    out: Dict[str, dict] = {}
+    for s in names:
+        if not s or s in SERIES:
+            continue
+        last = found.get(s) or rejected.get(s) or {}
+        if last and last.get("why") != NO_OPEN_MARKET \
+                and now_ts - float(last.get("at") or 0.0) < RETRY_SECS:
+            if s in found:
+                out[s] = found[s]
+            continue
+        try:
+            got, why = classify(_open_markets(get_json, s))
+        except Exception:
+            if s in found:
+                out[s] = found[s]
+            continue
+        if got is None:
+            rejected[s] = {"at": now_ts, "why": why}
+            out.pop(s, None)
+            continue
+        rejected.pop(s, None)
+        out[s] = dict(got, at=now_ts)
+        if s not in found:
+            _log(f"series {s} joins the family: e.g. {got['sample']}")
+    return out, rejected, now_ts
 
 
 def _read_json(path: str) -> dict:
@@ -1026,19 +1223,29 @@ def station_history(iem: str, tz: str, spec: dict, budget: List[int],
     season's uncertain weekdays settled by the station's daily history
     (resolve_states) when it is given."""
     start, end = date.fromisoformat(spec["start"]), date.fromisoformat(spec["end"])
+    days = spec_days(spec)
     out = {}
     for season in range(start.year - 1, max(FIRST_SEASON, start.year - CLIM_SEASONS) - 1, -1):
-        path = hist_path(iem, season, spec["h0"], spec["h1"], start, end)
+        path = hist_path(iem, season, spec["h0"], spec["h1"], start, end, days)
         if not os.path.exists(path):
             if budget[0] <= 0:
                 continue
             budget[0] -= 1
         try:
-            st = season_states(iem, tz, spec["h0"], spec["h1"], start, end, season, fetch=fetch)
+            st = season_states(iem, tz, spec["h0"], spec["h1"], start, end, season, fetch=fetch,
+                               days=days)
             out[season] = resolve_states(st, daily_hist, spec["thr"]) if daily_hist else st
         except Exception as ex:
             _log(f"! history {iem} {season} failed: {type(ex).__name__}: {str(ex)[:120]}")
     return out
+
+
+def market_key(spec: dict) -> str:
+    """The cache key of a market's station x window x hours (x its day set,
+    any but the weekday series': their key unchanged)."""
+    k = f"{spec['iem']}|{spec['start']}|{spec['end']}|{spec['h0']}-{spec['h1']}"
+    ds = spec_days(spec)
+    return k if ds == WEEKDAYS else k + "|d" + "".join(str(d) for d in ds)
 
 
 def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None,
@@ -1048,8 +1255,10 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
                     daily: Callable = fetch_daily_acis
                     ) -> Tuple[int, int]:
     """Build and atomically write the fair file; returns (markets with a fair,
-    open markets without one). Kalshi's open markets are re-read every
-    EVENTS_TTL_SECS (`markets_in`: {series: [market]} for tests), this
+    open markets without one). Kalshi's weather category is listed every
+    DISCOVER_SECS (AUTO-ENROLL: discover; not with `markets_in`), the named
+    and joined series' open markets re-read every EVENTS_TTL_SECS and after
+    each listing (`markets_in`: {series: [market]} for tests), this
     season's readings every OBS_TTL_SECS and each station's NBE every
     NBE_TTL_SECS; a failed read reuses the file's (an observation older than
     OBS_MAX_AGE_MIN, a run older than NBE_MAX_AGE_HOURS: no fair), and so
@@ -1061,13 +1270,24 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
     specs: Dict[str, dict] = {k: v for k, v in (old.get("specs") or {}).items()
                               if isinstance(v, dict)}
     specs_at = float(old.get("specs_at") or 0.0)
+    joined, rejected, disc_at = dict(old.get("series") or {}), dict(old.get("rejected") or {}), \
+        float(old.get("discovered_at") or 0.0)
     missing: Dict[str, str] = {}
-    if markets_in is None and (ts - specs_at >= EVENTS_TTL_SECS or not specs):
+    if markets_in is None:
         try:
-            markets_in = {s: _open_markets(get_json, s) for s in SERIES}
+            joined, rejected, disc_at = discover(old, ts, get_json)
         except Exception as ex:
-            _log(f"markets read failed ({type(ex).__name__}: {str(ex)[:120]}); "
-                 f"the file's markets stand")
+            _log(f"weather category read failed ({type(ex).__name__}: {str(ex)[:120]}); "
+                 f"the file's series stand")
+        names = set(SERIES) | set(joined)
+        # a series no longer named or joined (IMM_PRECIP_DAYS_AUTO=0) leaves at once
+        specs = {t: s_ for t, s_ in specs.items() if s_.get("series") in names}
+        if ts - specs_at >= EVENTS_TTL_SECS or not specs or disc_at == ts:
+            try:
+                markets_in = {s: _open_markets(get_json, s) for s in sorted(names)}
+            except Exception as ex:
+                _log(f"markets read failed ({type(ex).__name__}: {str(ex)[:120]}); "
+                     f"the file's markets stand")
     if markets_in is not None:
         specs = {}
         for s, ms in markets_in.items():
@@ -1087,7 +1307,7 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
     out: Dict[str, dict] = {}
     stamp = now.isoformat()
     for t, spec in sorted(specs.items()):
-        key = f"{spec['iem']}|{spec['start']}|{spec['end']}|{spec['h0']}-{spec['h1']}"
+        key = market_key(spec)
         if key not in hists:
             _s0, _s1 = date.fromisoformat(spec["start"]), date.fromisoformat(spec["end"])
             dh = station_daily(spec["station"], season_bounds(_s0, _s1, _s0.year - 1)[1],
@@ -1155,31 +1375,33 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
                     _log(f"! daily {spec['station']} failed: {type(ex).__name__}: {str(ex)[:120]}")
         else:
             obs = {"counted": 0, "through": None, "uncertain": 0,
-                   "next": weekdays(start, end)[0].isoformat(), "today_hit": False,
-                   "last_reading": None}
-        # the newest NBE run
-        nc = nbe_cache.get(spec["station"]) or {}
-        if ts - float(nc.get("at") or 0) >= NBE_TTL_SECS:
-            try:
-                rt, per = nbe(spec["station"])
-                why = nbe_partial(rt, per) if rt is not None else None
-                if why:
-                    # A WHOLE RUN: keep the cached run ("at" unchanged, so the
-                    # next pass reads again); log each partial run once
-                    seen = f"{rt.isoformat()} {len(per)} {why}"
-                    if nc.get("partial") != seen:
-                        kept = f"the {nc['runtime'][5:16]} run" if nc.get("runtime") else "no run"
-                        _log(f"NBE {spec['station']} {rt:%m-%d %H}Z run is partly loaded "
-                             f"({len(per)} periods, {why}): keeping {kept}, reading again next pass")
-                    nc = nbe_cache[spec["station"]] = dict(nc, partial=seen)
-                elif rt is not None:
-                    nc = nbe_cache[spec["station"]] = {
-                        "at": ts, "runtime": rt.isoformat(),
-                        "periods": [[f.isoformat(), p] for f, p in per]}
-            except Exception as ex:
-                _log(f"! NBE {spec['station']} failed: {type(ex).__name__}: {str(ex)[:120]}")
-        rt = datetime.fromisoformat(nc["runtime"]) if nc.get("runtime") else None
-        per = [(datetime.fromisoformat(f), float(p)) for f, p in nc.get("periods") or []]
+                   "next": eligible_days(start, end, spec_days(spec))[0].isoformat(),
+                   "today_hit": False, "last_reading": None}
+        # the newest NBE run (a market with the forecast layer only: THE DAY SET)
+        rt, per = None, []
+        if forecast_off_why(spec) is None:
+            nc = nbe_cache.get(spec["station"]) or {}
+            if ts - float(nc.get("at") or 0) >= NBE_TTL_SECS:
+                try:
+                    rt, per = nbe(spec["station"])
+                    why = nbe_partial(rt, per) if rt is not None else None
+                    if why:
+                        # A WHOLE RUN: keep the cached run ("at" unchanged, so the
+                        # next pass reads again); log each partial run once
+                        seen = f"{rt.isoformat()} {len(per)} {why}"
+                        if nc.get("partial") != seen:
+                            kept = f"the {nc['runtime'][5:16]} run" if nc.get("runtime") else "no run"
+                            _log(f"NBE {spec['station']} {rt:%m-%d %H}Z run is partly loaded "
+                                 f"({len(per)} periods, {why}): keeping {kept}, reading again next pass")
+                        nc = nbe_cache[spec["station"]] = dict(nc, partial=seen)
+                    elif rt is not None:
+                        nc = nbe_cache[spec["station"]] = {
+                            "at": ts, "runtime": rt.isoformat(),
+                            "periods": [[f.isoformat(), p] for f, p in per]}
+                except Exception as ex:
+                    _log(f"! NBE {spec['station']} failed: {type(ex).__name__}: {str(ex)[:120]}")
+            rt = datetime.fromisoformat(nc["runtime"]) if nc.get("runtime") else None
+            per = [(datetime.fromisoformat(f), float(p)) for f, p in nc.get("periods") or []]
         row, why = market_fair(spec, hists[key], obs, rt, per, now,
                                daily_long=dailies.get(spec["station"]))
         if row is None:
@@ -1188,8 +1410,10 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
         out[t] = dict(row, event=spec["event"], fetched_at=stamp, station=spec["station"],
                       iem=spec["iem"], tz=spec["tz"], h0=spec["h0"], h1=spec["h1"],
                       floor=spec["floor"], cap=spec["cap"],
-                      window=[spec["start"], spec["end"]], thr=spec["thr"])
+                      window=[spec["start"], spec["end"]], thr=spec["thr"],
+                      days=list(spec_days(spec)), series=spec.get("series"))
     payload = {"generated_at": stamp, "markets": out, "missing": missing,
+               "series": joined, "rejected": rejected, "discovered_at": disc_at,
                "specs": specs, "specs_at": specs_at, "obs": obs_cache, "nbe": nbe_cache,
                "model": {"clim_seasons": CLIM_SEASONS, "clim_min": CLIM_MIN_SEASONS,
                          "prior_w0": PRIOR_W0, "prior_full_at": PRIOR_FULL_AT,
@@ -1200,6 +1424,9 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
                          "max_uncertain_days": MAX_UNCERTAIN_DAYS,
                          "max_open_uncertain": MAX_OPEN_UNCERTAIN,
                          "forecast_recal": FORECAST_RECAL,
+                         "forecast_fit": [FORECAST_FIT[0], FORECAST_FIT[1],
+                                          list(FORECAST_FIT[2]), FORECAST_FIT[3]],
+                         "auto": AUTO_ENABLE,
                          "nbe_max_age_h": NBE_MAX_AGE_HOURS,
                          "nbe_first_max_h": NBE_FIRST_MAX_H, "nbe_min_reach_h": NBE_MIN_REACH_H,
                          "obs_max_age_min": OBS_MAX_AGE_MIN}}
