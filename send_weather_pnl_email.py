@@ -32,6 +32,17 @@ Checks before it sends:
 
 One email per market day (a sent-marker in run-logs/weather-pnl/).
 
+"What drove it" opens the email (weather_pnl_drivers.py; Jack 2026-12-01:
+"email should summarize what happened the past day/week/month that drove the
+performance e.g. any specific region missed? did overall actuals come in high
+or low vs forecast? are we getting filled more expensively or cheaper? is any
+city doing poorly and should be adjusted? anything in our trading strategy
+need to be adjusted?"): yesterday's biggest markets, the regions, the highs
+against the forecast, the prices paid and where the market went after, which
+bands fill against the ones that don't, and the cities and splits of the book
+tested day by day. If it cannot be built, one line says so and the P&L email
+still goes.
+
     python send_weather_pnl_email.py              # yesterday's email, once
     python send_weather_pnl_email.py --dry        # print the subject and text, no email
     python send_weather_pnl_email.py --day 2026-11-29 --test   # send now, [TEST] in the subject
@@ -50,9 +61,11 @@ import time
 from collections import defaultdict
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from html import escape
 from typing import Dict, List, Optional, Tuple
 
 import high_temp_digest_pnl as hp
+import weather_pnl_drivers as drivers
 
 try:
     from zoneinfo import ZoneInfo
@@ -234,7 +247,7 @@ def footnotes(s: dict, missing: Optional[List[str]]) -> List[str]:
     return notes
 
 
-def render_html(s: dict, missing: Optional[List[str]] = None) -> str:
+def render_html(s: dict, missing: Optional[List[str]] = None, drivers_html: str = "") -> str:
     days, y = s["days"], s["yesterday"]
     total = s["total"] or {"pnl": 0.0}
     # by day
@@ -294,6 +307,7 @@ def render_html(s: dict, missing: Optional[List[str]] = None) -> str:
     return f"""<div style="font-family:-apple-system,Segoe UI,Arial,sans-serif;font-size:13px;color:#222">
 <p style="font-size:15px;margin:0 0 4px"><b>Weather bot KXHIGH P&amp;L</b> &mdash; {days[-1]:%b %d} to {days[0]:%b %d}</p>
 <p style="margin:0 0 12px;color:#555">30-day total: <b>{money(total["pnl"])}</b>; last 7 days: <b>{money((s["total_7"] or {"pnl": 0.0})["pnl"])}</b>. By market day, settled markets only, this bot's own fills (the IMM's KXHIGH quoting on the same account is not counted). Under each P&amp;L: markets traded &middot; contracts @ average price paid ("pending" = a market not settled yet, outside the P&amp;L). W&ndash;L = markets won&ndash;lost.</p>
+{drivers_html}
 {day_table}
 {city_table}
 {detail}
@@ -301,7 +315,7 @@ def render_html(s: dict, missing: Optional[List[str]] = None) -> str:
 </div>"""
 
 
-def render_text(s: dict, missing: Optional[List[str]] = None) -> str:
+def render_text(s: dict, missing: Optional[List[str]] = None, drivers_text: str = "") -> str:
     def fmt(a, pending=0):
         if a is None:
             return "pending" if pending else "-"
@@ -325,7 +339,7 @@ def render_text(s: dict, missing: Optional[List[str]] = None) -> str:
     for c in s["cities"]:
         crow.append([c["name"], fmt(c["d30"]), fmt(c["d7"]),
                      fmt(c["d1"], c["pending"] if c["d1"] is None else 0)])
-    out = [table(rows)]
+    out = ([drivers_text.rstrip("\n"), ""] if drivers_text else []) + [table(rows)]
     if s["cities"]:
         out += ["", table(crow)]
     out += [""] + footnotes(s, missing)
@@ -413,6 +427,20 @@ def build_all(days, fills, setts, acts, meta) -> Dict[dt.date, dict]:
         imm_ids, seen = hp.load_imm_fill_ids(d)
         built[d] = hp.build(d, fills[d], setts.get(d, []), acts.get(d, {}), meta, imm_ids, seen)
     return built
+
+
+def build_drivers(days, per_day, built, fills, query=None) -> Tuple[str, str]:
+    """The "What drove it" section (weather_pnl_drivers.py) as (html, text).
+    It reads more than the P&L does (orders, forecasts, the order book), so a
+    failure there leaves one line in its place and the email still goes."""
+    try:
+        a = drivers.analyze(days, per_day, built,
+                            drivers.fetch_inputs(days, fills, query or bq_range))
+        return drivers.render_html(a), drivers.render_text(a)
+    except Exception as e:  # noqa: BLE001
+        msg = f"What drove it: not built today ({type(e).__name__}: {e})"
+        print(msg)
+        return f'<p style="margin:0 0 12px;color:#cf222e">{escape(msg)}</p>', msg + "\n"
 
 
 def unsettled_bot_tickers(built: Dict[dt.date, dict], day: dt.date) -> List[str]:
@@ -513,10 +541,12 @@ def main(argv=None) -> int:
     if missing:
         print(f"fills check: {len(missing)} KXHIGH fill(s) for {y} on Kalshi, not in BigQuery")
 
-    s = summarize(days, split_days(days, built))
+    per_day = split_days(days, built)
+    s = summarize(days, per_day)
     subject = ("[TEST] " if a.test else "") + subject_line(s, missing)
-    text = render_text(s, missing)
-    html = render_html(s, missing)
+    drivers_html, drivers_text = build_drivers(days, per_day, built, fills)
+    text = render_text(s, missing, drivers_text)
+    html = render_html(s, missing, drivers_html)
     if a.html:
         with open(a.html, "w", encoding="utf-8") as f:
             f.write(html)
