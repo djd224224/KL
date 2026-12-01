@@ -25409,8 +25409,10 @@ class TestCorrGroups(unittest.TestCase):
         self.assertEqual(g("KXRAINNYCM-26DEC-3"), (("rain:2026-12", 1),))
         self.assertEqual(g("KXRAINNAPAM-01DEC26-31DEC26-T10"), (("rain:2026-12", 1),))
         self.assertEqual(g("KXRAINNAPAM-01NOV26-31MAR27-T20"), (("rain:2026-11", 1),))
-        self.assertEqual(g("KXSNOWNYE-31DEC26-SEA"), (("snow:2026-12", 1),))
-        self.assertEqual(g("KXSNOWCHRISTMAS-25DEC26-DEN"), (("snow:2026-12", 1),))
+        # ...and the snow days the same (Jack 2026-12-01: "do the same rule")
+        for t in ("KXSNOWNYE-31DEC26-SEA", "KXSNOWCHRISTMAS-25DEC26-DEN",
+                  "KXSNOWTHANKSGIVING-26NOV26-DTW"):
+            self.assertEqual(g(t), (), t)
         with mock.patch.object(imm, "snow_monthly_series", lambda s: s == "KXDENSNOWM"):
             self.assertEqual(g("KXDENSNOWM-26DEC-T5"), (("snow:2026-12", 1),))
         # day-count ranges have no one direction
@@ -39965,8 +39967,17 @@ class TestWxDayRules1201(unittest.TestCase):
         # ...and a day's own book adds to no month's stress
         self.assertNotIn("rain:2026-12", imm.corr_group_stress(
             {"KXRAINCHRISTMAS-25DEC26-ATL": -5000.0}, lambda t: 40.0))
-        # the snow days are unchanged (still in snow:<month>)
-        self.assertEqual(imm.corr_groups("KXSNOWCHRISTMAS-25DEC26-DEN"), (("snow:2026-12", 1),))
+        # the snow days the same (Jack, the same day: "do the same rule"):
+        # December's snow monthlies at their cap leave a snow day's ask alone
+        snow = {f"KXDENSNOWM-26DEC-T{k}": -2000.0 for k in range(1, 5)}
+        with mock.patch.object(imm, "snow_monthly_series", lambda s: s.endswith("SNOWM")):
+            sst = imm.corr_group_stress(snow, lambda t: 50.0)
+            self.assertLess(sst["snow:2026-12"]["up"], -imm.corr_cap("snow:2026-12"))
+            self.assertEqual(imm.corr_side_rooms("KXDENSNOWM-26DEC-T9", 50.0, sst)[1], 0.0)
+            self.assertEqual(imm.corr_side_rooms("KXSNOWCHRISTMAS-25DEC26-MSP", 36.5, sst),
+                             (float("inf"), float("inf")))
+            self.assertNotIn("snow:2026-12", imm.corr_group_stress(
+                {"KXSNOWNYE-31DEC26-CLE": -5000.0}, lambda t: 42.0))
 
     def test_a_rain_day_more_than_a_day_out_takes_the_long_dated_windows(self):
         w = imm._hour_window_mult

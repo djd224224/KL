@@ -3851,7 +3851,10 @@ def _corr_wx_month(seg: str) -> Optional[str]:
 # (KXRAINSNYC-03OCT26-04OCT26, KXRAINONT-27FEB27-27FEB27) -- joins no group;
 # the month totals (KXRAINLAXM-26DEC) and a season or month span (KXRAINNAPAM-
 # 01DEC26-31DEC26) keep rain:<month>. A span is read day first (03OCT26);
-# one that does not parse so stays grouped.
+# one that does not parse so stays grouped. SNOW THE SAME (Jack, the same day:
+# "do the same rule"): a snow day (KXSNOWCHRISTMAS-25DEC26, KXSNOWNYE-31DEC26,
+# KXSNOWTHANKSGIVING-26NOV26) joins no group; the snow monthlies
+# (KXDENSNOWM-26DEC) keep snow:<month>.
 CORR_RAIN_DAY_SPAN_DAYS = 7
 
 
@@ -3865,8 +3868,8 @@ def _corr_ddmonyy(seg: str) -> Optional[date]:
         return None
 
 
-def corr_rain_on_days(p: List[str]) -> bool:
-    """Is this KXRAIN ticker (split on "-") rain on a specific day or a
+def corr_wx_on_days(p: List[str]) -> bool:
+    """Is this rain or snow ticker (split on "-") on a specific day or a
     span of at most CORR_RAIN_DAY_SPAN_DAYS days, not a month or season total?"""
     seg = p[1] if len(p) > 1 else ""
     if _CORR_YYMMDD_RE.fullmatch(seg):
@@ -3924,7 +3927,7 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
     if s.startswith("KXRAIN"):
         if rain_daily_intl_series(s):    # a non-US station: another sky
             return ()
-        if corr_rain_on_days(p):         # a day's rain is no month's
+        if corr_wx_on_days(p):           # a day's rain is no month's
             return ()
         mo = _corr_wx_month(p[1])
         return ((f"rain:{mo}", 1),) if mo else ()
@@ -3932,6 +3935,8 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
             or globals().get("snow_day_series", lambda x: False)(s):
         if globals().get("snow_days_series", lambda x: False)(s):
             return ()                    # day-count ranges: no one direction
+        if corr_wx_on_days(p):           # ...nor a day's snow (SNOW THE SAME)
+            return ()
         mo = _corr_wx_month(p[1])
         return ((f"snow:{mo}", 1),) if mo else ()
     return ()
