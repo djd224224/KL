@@ -10,17 +10,31 @@ import os
 import re
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
 import numpy as np
 import pandas as pd
 
 import imm_saturday_tracker as sat
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install(sat.imm)
 
 # never read the box's live Saturday-gate verdict (see test_incentive_mm)
 sat.imm.SAT_GATE_FILE = "sat_mult_gate.absent-under-test.json"
 sat.imm.SAT_GATE_STATE.update(mtime=0.0, verdict="", mult=0.0, effective_from=None)
+# the live config, for the tests that need the bot's own Saturday levels:
+# x1.5 from 2026-09-12 (IMM_SAT_SIZE_MULT), x2 from 2026-10-03 (the gate file)
+LIVE_GATE = dict(mtime=1.0, verdict="PASS", mult=2.0, effective_from=date(2026, 10, 3))
+
+
+def live_levels(case: unittest.TestCase) -> None:
+    """Configure the Saturday levels like the box: x1.5 base, x2 PASS from 10/03."""
+    for p in (mock.patch.dict(sat.imm.SAT_GATE_STATE, LIVE_GATE),
+              mock.patch.object(sat.imm, "SAT_SIZE_MULT", 1.5),
+              mock.patch.object(sat.imm, "SAT_SIZE_MULT_GATED", 2.0)):
+        p.start()
+        case.addCleanup(p.stop)
 
 
 def _row(et_date, group, day_type, partial, resting, rent, fills, settled_cts=0.0, settle_pnl=0.0,
@@ -75,19 +89,27 @@ class RenderHtmlTests(unittest.TestCase):
         self.assertIn(sat.BASELINE_LABEL, self.html)
         self.assertIn("Δ vs baseline", self.html)
         # long-dated Saturday rent $/day: 568.0 now vs 137.6 baseline, green in the delta row
-        self.assertIn('color:#0a7a2f">+430.4', self.html)
+        self.assertIn(f'color:{sat.GOOD}">+430.4', self.html)
         # ...but rent per FILL fell: 9.79 vs 13.48 -> -3.69, red (the decision metric)
-        self.assertIn('color:#c0392b">-3.69', self.html)
+        self.assertIn(f'color:{sat.BAD}">-3.69', self.html)
         # a lower loss than baseline is GOOD: excluded Saturday -0.51 vs 2.63 -> -3.14, green
-        self.assertIn('color:#0a7a2f">-3.14', self.html)
+        self.assertIn(f'color:{sat.GOOD}">-3.14', self.html)
         # level rows leave rent plain: no coloured 9.79 anywhere
         self.assertNotIn('">9.79</span>', self.html)
 
     def test_negative_net_is_red_positive_green(self):
         # long-dated Sunday: rent/fill 6.28 - loss/fill 13.68 = -7.40
-        self.assertIn('color:#c0392b">-7.40', self.html)
+        self.assertIn(f'color:{sat.BAD}">-7.40', self.html)
         # excluded Saturday: 2.62 - (-0.51) = +3.13 net/fill, green
-        self.assertIn('color:#0a7a2f">3.13', self.html)
+        self.assertIn(f'color:{sat.GOOD}">3.13', self.html)
+
+    def test_the_newer_emails_palette(self):
+        # Jack 2026-11-30 "Restyle": the cheap-side / nights / join-wait palette
+        self.assertEqual((sat.INK, sat.MUTED, sat.LINE, sat.GOOD, sat.BAD),
+                         ("#1f2328", "#59636e", "#d1d9e0", "#1a7f37", "#cf222e"))
+        self.assertIn("<h2", self.html)
+        for old in ("#0a7a2f", "#c0392b", "#f0f0f0"):
+            self.assertNotIn(old, self.html)
 
     def test_knobs_block_states_the_live_config(self):
         self.assertIn("Saturday multiplier", self.html)
@@ -133,10 +155,10 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(sat._fmt("rent/fill", float("nan")), "–")
         self.assertEqual(sat._fmt("net/fill", 1.5, signed=True), "+1.50")
         self.assertNotIn("<span", sat._colour("resting", 5.0, "5"))         # unsigned column: no colour
-        self.assertIn("#c0392b", sat._colour("loss/fill", 2.0, "2.00"))     # a loss is red
-        self.assertIn("#0a7a2f", sat._colour("net/ct-day", 0.5, "0.50"))
+        self.assertIn(sat.BAD, sat._colour("loss/fill", 2.0, "2.00"))       # a loss is red
+        self.assertIn(sat.GOOD, sat._colour("net/ct-day", 0.5, "0.50"))
         self.assertNotIn("<span", sat._colour("rent/fill", -1.0, "-1.00"))          # level row: plain
-        self.assertIn("#c0392b", sat._colour("rent/fill", -1.0, "-1.00", delta=True))  # delta row: red
+        self.assertIn(sat.BAD, sat._colour("rent/fill", -1.0, "-1.00", delta=True))  # delta row: red
 
 
 def _utc(y, mo, d, h=0, mi=0):
@@ -172,6 +194,9 @@ def _week(sat_quiet=None, sat_day=None, sat_date="2026-09-19", weekdays=WEEKDAYS
 class GateEvaluateTests(unittest.TestCase):
     """The x2 gate (Jack 2026-09-26: "2x next saturday if today + prior
     saturdays show no sign of edge degradation") over gate_blocks-shaped frames."""
+
+    def setUp(self):
+        live_levels(self)
 
     def _failed(self, g):
         return {(c["saturday"], c["check"], c["block"]) for c in g["checks"] if c["ok"] is False}
@@ -255,10 +280,14 @@ class GateEvaluateTests(unittest.TestCase):
         g = sat.evaluate_gate(rows, _utc(2026, 9, 21, 12), "2026-09-20", 1.5)
         self.assertEqual([(r["saturday"], r["block"]) for r in g["rows"]], [("2026-09-12", "day")])
         self.assertEqual({r["anchor"] for r in g["rows"]}, {"all weekdays"})   # its own week predates the window
-        # a Saturday whose day block shows no multiplier (knob off) is skipped
+        # a Saturday whose day block shows no multiplier (knob off) is not
+        # judged -- and says so: configured x1.5, it ran x1
         off = _week(sat_day=dict(ct_h=590_000, rent_usd=260, fills=4_000, mark=-3.2, hm=1.0))
         g = sat.evaluate_gate(off, DONE, "2026-09-20", 1.5)
         self.assertEqual((g["status"], g["saturdays"]), ("PENDING", []))
+        self.assertEqual(g["unmeasured"], [dict(saturday="2026-09-19", level=1.5,
+                                                why="ran at x1, configured x1.5")])
+        self.assertIn("no Saturday could be measured (09/19 ran at x1, configured x1.5)", g["reason"])
 
     def test_every_boosted_saturday_must_pass(self):
         bad = dict(sat_quiet=dict(ct_h=800_000, rent_usd=387, fills=2_400, mark=0.7),
@@ -299,6 +328,9 @@ class StepUpWatchTests(unittest.TestCase):
     """Jack 2026-09-28: "keep an eye on if i should increase it even further,
     after a few saturdays at 2x" -- report only, never the bot's knob."""
 
+    def setUp(self):
+        live_levels(self)
+
     def test_off_without_a_step_up_in_force(self):
         st = sat.evaluate_stepup(_x2(), AFTER_X2, "2026-10-18", 1.5, 0.0)
         self.assertEqual(st["status"], "OFF")
@@ -327,6 +359,13 @@ class StepUpWatchTests(unittest.TestCase):
         self.assertIn("x2.5 is worth trying", st["reason"])
         self.assertIn("IMM_SAT_SIZE_MULT_GATED=2.5", sat.stepup_how(st))
         self.assertEqual(sat.stepup_subject(st), " - step-up: x2.5 worth trying")
+        # D1's sensitivity to its mark-out reference (x1.5 fills at 0.52x
+        # their weekdays'): at 1x each x2 Saturday is 184 + (-152.8 + 220)
+        self.assertAlmostEqual(st["d_net_mo1"], 3 * 251.2, delta=0.6)
+        self.assertEqual(sat.d1_sensitivity(st),
+                         "D1 rests on its reference: on the 1 x1.5 Saturdays with weekdays to compare, the fills cost "
+                         "0.52x their weekdays' and the rent ran 1.57x. With the x1.5 fills costing what their "
+                         "weekdays' did (1x), the same 3 Saturdays made +$754 against x1.5 instead of +$440.")
 
     def test_hold_when_the_extra_size_earns_nothing(self):
         st = sat.evaluate_stepup(_x2(**X2_DILUTED), AFTER_X2, "2026-10-18", 1.5, 2.0)
@@ -345,22 +384,52 @@ class StepUpWatchTests(unittest.TestCase):
         self.assertIn("-$100 against x1.5", st["reason"])
         self.assertIn('"verdict": "FAIL"', sat.stepup_how(st))
         self.assertEqual(sat.stepup_subject(st), " - x2 DEGRADED: consider x1.5")
+        # the verdict says what failed, and that D1 is modelled
+        self.assertEqual(sat._verdict_head(dict(stepup=st, gate={}, level_last=2.0)),
+                         "By the step-up watch's rules x2 is DEGRADED: 1 of 1 judged x2 Saturdays failed a check "
+                         "(D1 on 1), and together they made -$100 against x1.5 (modelled); consider x1.5 back.")
 
     def test_levels_and_mixed_saturdays(self):
-        # a Saturday that ran part x1.5, part x2 (1.75) is neither level
+        # a Saturday configured x2 that ran part x1.5, part x2 (1.75) is
+        # FLAGGED and not judged -- never re-levelled to x1.75 -- and as the
+        # newest x2 Saturday it leaves the watch UNMEASURED
         mixed = dict(sat_quiet=X2_PRO_RATA["sat_quiet"], sat_day=dict(X2_PRO_RATA["sat_day"], hm=1.75))
         rows = pd.concat([_x2(2), _week(sat_date="2026-10-17", weekdays=X2_WEEKS[2][1], **mixed)],
                          ignore_index=True)
         st = sat.evaluate_stepup(rows, AFTER_X2, "2026-10-18", 1.5, 2.0)
         self.assertEqual(st["saturdays"], ["2026-10-03", "2026-10-10"])
+        self.assertEqual(st["at_level"], ["2026-10-03", "2026-10-10", "2026-10-17"])
+        self.assertEqual(st["unmeasured"], [dict(saturday="2026-10-17", level=2.0,
+                                                 why="ran at x1.75, configured x2")])
+        self.assertEqual((st["status"], st["since"]), ("UNMEASURED", "2026-10-17"))
+        self.assertIn("10/17: ran at x1.75, configured x2", st["reason"])
+        self.assertIn("the 2 judged before (10/03-10/10) made +$293 together against x1.5", st["reason"])
+        self.assertEqual(sat.stepup_subject(st), " - step-up: not measured since 10/17")
+        # within LEVEL_TOL of its level it is judged (x2 logs ~1.98)
+        ok = dict(sat_quiet=X2_PRO_RATA["sat_quiet"], sat_day=dict(X2_PRO_RATA["sat_day"], hm=2.14))
+        rows = pd.concat([_x2(2), _week(sat_date="2026-10-17", weekdays=X2_WEEKS[2][1], **ok)],
+                         ignore_index=True)
+        self.assertEqual(sat.evaluate_stepup(rows, AFTER_X2, "2026-10-18", 1.5, 2.0)["status"], "RAISE")
         # at x2.5 the comparison is the x2 Saturdays, and going back means x2
+        # (levels as configured: the bot's rules, here handed in)
         x25 = dict(sat_quiet=dict(ct_h=1_000_000, rent_usd=480, fills=3_000, mark=0.7),
                    sat_day=dict(ct_h=985_000, rent_usd=434, fills=6_600, mark=-3.2, hm=2.47))
         rows = pd.concat([_x2(2), _week(sat_date="2026-10-17", weekdays=X2_WEEKS[2][1], **x25)],
                          ignore_index=True)
-        st = sat.evaluate_stepup(rows, AFTER_X2, "2026-10-18", 1.5, 2.5)
+        levels = {"2026-09-19": 1.5, "2026-10-03": 2.0, "2026-10-10": 2.0, "2026-10-17": 2.5}
+        st = sat.evaluate_stepup(rows, AFTER_X2, "2026-10-18", 1.5, 2.5, levels=levels)
         self.assertEqual((st["saturdays"], st["prev_mult"], st["next_mult"]), (["2026-10-17"], 2.0, 3.0))
         self.assertEqual(st["prev_saturdays"], ["2026-10-03", "2026-10-10"])
+
+    def test_levels_are_the_configured_ones(self):
+        # the bot's rules: x1 before 9/12, x1.5 from it, the gate's x2 from 10/03
+        self.assertEqual([sat.configured_sat_level(d) for d in ("2026-09-05", "2026-09-12", "2026-09-26",
+                                                                "2026-10-03", "2026-11-28")],
+                         [1.0, 1.5, 1.5, 2.0, 2.0])
+        with mock.patch.dict(sat.imm.SAT_GATE_STATE, dict(verdict="FAIL")):
+            self.assertEqual(sat.configured_sat_level("2026-11-28"), 1.5)      # a FAIL keeps the base
+        with mock.patch.object(sat.imm, "SAT_SIZE_MULT_GATED", 0.0):
+            self.assertEqual(sat.configured_sat_level("2026-11-28"), 1.5)      # the restart-level kill
 
     def test_the_section_renders_in_text_html_and_subject(self):
         st = sat.evaluate_stepup(_x2(), AFTER_X2, "2026-10-18", 1.5, 2.0)
@@ -493,6 +562,10 @@ class DatedQuietWindowTests(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertAlmostEqual(out[0]["sat"]["ct_h"], 1_000.0)          # 8am only: 9am is day from 10/5
         self.assertAlmostEqual(out[0]["wk"]["ct_h"], 1_000.0)
+        # in dollars too (2026-11-30): the Saturday and a weekday, same hours
+        self.assertAlmostEqual(out[0]["rent"], 240.0 / 50 / 24)
+        self.assertAlmostEqual(out[0]["w_rent"], 240.0 / 50 / 24)
+        self.assertAlmostEqual(out[0]["diff"], 0.0)
 
     def test_evening_hours_sit_out_of_the_saturday_level_read(self):
         # 2026-10-05: ET 18-21 x1.5 on the long-dated book. Its hours would
@@ -511,7 +584,6 @@ class DatedQuietWindowTests(unittest.TestCase):
             self.assertAlmostEqual(b.loc[("2026-10-03", "day"), "hm"], 2.0)    # before 10/5: both hours count
             self.assertAlmostEqual(b.loc[("2026-10-10", "day"), "hm"], 2.0)    # 19:00 (x3) sits out
             self.assertAlmostEqual(b.loc[("2026-10-07", "day"), "hm"], 1.0)    # a weekday reads x1
-            self.assertEqual(sat._level(b.loc[("2026-10-10", "day"), "hm"]), 2.0)
             self.assertAlmostEqual(b.loc[("2026-10-10", "day"), "ct_h"], 2_000.0)   # contract-hours kept
 
     def test_ladder_rows_sit_out_of_the_saturday_level_read(self):
@@ -684,6 +756,7 @@ class CycleCacheTests(unittest.TestCase):
 
 class GateRenderTests(unittest.TestCase):
     def setUp(self):
+        live_levels(self)
         self.gate = sat.evaluate_gate(_week(), DONE, "2026-09-20", 1.5)
 
     def test_text_section_is_ascii_and_has_no_nan(self):
@@ -702,7 +775,7 @@ class GateRenderTests(unittest.TestCase):
         self.assertIn(">PASS<", html)
         # a level with one below it gets the dollars table
         html = sat.render_html(_frame(), "2026-10-18", sat.evaluate_gate(_x2(1), AFTER_X2, "2026-10-18", 1.5))
-        self.assertIn("In dollars (D1)", html)
+        self.assertIn("In dollars (D1, modelled)", html)
         self.assertIn("×2 vs ×1.5", html)
         self.assertIn("+$147", html)
 
@@ -714,6 +787,245 @@ class GateRenderTests(unittest.TestCase):
         text = "\n".join(sat.gate_text(g, False))
         self.assertIn("PENDING", text)
         self.assertNotIn("nan", text)
+
+
+SAT_1128 = "2026-11-28"
+WEEK_1128 = ("2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27")
+AFTER_1128 = _utc(2026, 11, 30, 12, 40)          # the Monday 07:40 ET run
+
+
+def _book_frames(sat_hm=None, boosted=("KXBOOSTA", "KXBOOSTB")):
+    """Parser-shaped (ser, cyc) for Sat 11/28 and its week, one 12:00 ET hour
+    a day, 50 cycles. The x2 series hold 3% of the Saturday's contracts and 47%
+    of its 10-23 ET rows; KXDPRESPRIMARY (a wave that runs x1 on Saturdays)
+    holds the other 97% / 53% -- the 11/28 noon shape. `sat_hm`: override the
+    boosted series' Saturday hour_mult (default x2)."""
+    # weekday (quoted rows, contracts, $ rent) per series; on the Saturday the
+    # boosted series rest twice the contracts for twice the rent
+    spec = {"KXBOOSTA": (50, 1_000.0, 240.0), "KXBOOSTB": (3, 250.0, 60.0), "KXDPRESPRIMARY": (60, 82_000.0, 120.0)}
+    rows = []
+    for d in (SAT_1128,) + WEEK_1128:
+        for s, (q, ct, est) in spec.items():
+            up = d == SAT_1128 and s in boosted
+            m = (2.0 if sat_hm is None else sat_hm) if up else 1.0
+            rows.append(dict(et_date=d, et_hour=12, series=s, sum_est_usd=est * (2 if up else 1),
+                             sum_quoted=ct * (2 if up else 1), n_rows=q, q_rows=float(q), hm_sum=q * m))
+    cyc = pd.DataFrame([dict(et_date=d, et_hour=12, n_cycles=50) for d in (SAT_1128,) + WEEK_1128])
+    return pd.DataFrame(rows), cyc
+
+
+class BoostedBookTests(unittest.TestCase):
+    """Jack 2026-11-30 ("Restyle + fix it"): a Saturday is judged on the
+    series that carried its configured size, against the same series on its
+    weekdays; its level comes from the bot's rules, not the diluted mean."""
+
+    def setUp(self):
+        live_levels(self)
+        p = mock.patch.object(sat, "MIN_BOOSTED_SERIES", 2)
+        p.start()
+        self.addCleanup(p.stop)
+        self.ser, self.cyc = _book_frames()
+
+    def test_configured_level_holds_against_a_diluted_mean(self):
+        # the old read: the whole group's mean hour_mult, 53% of rows at x1
+        legacy = sat.gate_blocks(self.ser, self.cyc, None, "2026-11-29").set_index(["et_date", "block"])
+        self.assertAlmostEqual(legacy.loc[(SAT_1128, "day"), "hm"], (100 + 6 + 60) / 113, places=6)   # 1.47: "x1.5"
+        books = sat.boosted_books(self.ser, "2026-11-29")
+        bk = books[SAT_1128]
+        self.assertEqual((bk["level"], bk["series"], bk["measurable"], bk["flag"]),
+                         (2.0, ["KXBOOSTA", "KXBOOSTB"], True, ""))
+        self.assertAlmostEqual(bk["ran"], 2.0)
+        self.assertAlmostEqual(bk["ct_share"], 100 * 2_500 / 84_500, places=6)      # 3%: 97% of contracts ran x1
+        self.assertAlmostEqual(bk["row_share"], 100 * 53 / 113, places=6)            # 47%: 53% of rows ran x1
+        self.assertEqual(bk["x1_top"][0]["series"], "KXDPRESPRIMARY")
+        # its unit: the boosted series alone, on the Saturday and its weekdays
+        blocks = sat.gate_blocks(self.ser, self.cyc, None, "2026-11-29", books)
+        self.assertEqual(set(blocks["sat"]), {SAT_1128})
+        u = blocks.set_index(["et_date", "block"])
+        self.assertAlmostEqual(u.loc[(SAT_1128, "day"), "hm"], 2.0)
+        self.assertAlmostEqual(u.loc[(SAT_1128, "day"), "ct_h"], 2_500 / 50)          # no x1 contracts
+        self.assertAlmostEqual(u.loc[("2026-11-25", "day"), "ct_h"], 1_250 / 50)      # the same series, weekday
+        usd = sat.saturday_usd(blocks, SAT_1128)
+        self.assertAlmostEqual(usd["rent"], 2 * 300 / 50 / 24)                        # the wave's $120 is out
+        self.assertAlmostEqual(usd["w_rent"], 300 / 50 / 24)
+        self.assertEqual(usd["n_wk"], 5)
+        g = sat.evaluate_gate(blocks, AFTER_1128, "2026-11-29", 1.5, books=books)
+        self.assertEqual((g["saturdays"], g["levels"], g["unmeasured"]), ([SAT_1128], {SAT_1128: 2.0}, []))
+
+    def test_x1_fills_leave_both_sides(self):
+        books = sat.boosted_books(self.ser, "2026-11-29")
+        scored = pd.DataFrame([dict(et_date=d, et_hour=12, group="long-dated", series=s, cnt=10.0, mk_w=-50.0,
+                                    mk_n=10.0, settled_cts=0.0, settle_pnl=np.nan)
+                               for d in (SAT_1128, "2026-11-25") for s in ("KXBOOSTA", "KXDPRESPRIMARY")])
+        u = sat.gate_blocks(self.ser, self.cyc, scored, "2026-11-29", books).set_index(["et_date", "block"])
+        self.assertEqual(u.loc[(SAT_1128, "day"), "fills"], 10.0)                    # KXBOOSTA's only
+        self.assertEqual(u.loc[("2026-11-25", "day"), "fills"], 10.0)
+
+    def test_not_measured_when_nothing_carried_the_level(self):
+        ser, cyc = _book_frames(sat_hm=1.5)                    # configured x2, the bot ran x1.5
+        books = sat.boosted_books(ser, "2026-11-29")
+        bk = books[SAT_1128]
+        self.assertEqual((bk["n_boosted"], bk["measurable"]), (0, False))
+        self.assertEqual(bk["why"], "no series carried x2 (ran at x1.5, configured x2)")
+        blocks = sat.gate_blocks(ser, cyc, None, "2026-11-29", books)
+        self.assertTrue(blocks.empty)
+        g = sat.evaluate_gate(blocks, AFTER_1128, "2026-11-29", 1.5, books=books)
+        self.assertEqual((g["status"], g["saturdays"]), ("PENDING", []))
+        self.assertEqual([u["saturday"] for u in g["unmeasured"]], [SAT_1128])
+        st = sat.evaluate_stepup(blocks, AFTER_1128, "2026-11-29", 1.5, 2.0, books=books)
+        self.assertEqual((st["status"], st["since"], st["saturdays"]), ("UNMEASURED", SAT_1128, []))
+        self.assertIn("1 Saturday at x2 not measured since 11/28", st["reason"])
+        self.assertEqual(sat.verdict_words(st, g, 2.0), "step-up: not measured since 11/28")
+        # a thin book is not measured either
+        with mock.patch.object(sat, "MIN_BOOSTED_SERIES", 10):
+            bk = sat.boosted_books(self.ser, "2026-11-29")[SAT_1128]
+        self.assertEqual((bk["measurable"], bk["why"]), (False, "only 2 series carried x2 (fewer than 10)"))
+        # the report says so instead of a verdict
+        rep = sat.build_report(blocks, books, g, st, AFTER_1128, "2026-11-29")
+        self.assertEqual(rep["pools"]["last"]["n"], 0)
+        self.assertIn("not measured since 11/28", rep["takeaway"][0])
+
+    def test_subject_names_the_configured_level_and_the_verdict(self):
+        books = sat.boosted_books(self.ser, "2026-11-29")
+        blocks = sat.gate_blocks(self.ser, self.cyc, None, "2026-11-29", books)
+        g = sat.evaluate_gate(blocks, AFTER_1128, "2026-11-29", 1.5, books=books)
+        st = sat.evaluate_stepup(blocks, AFTER_1128, "2026-11-29", 1.5, 2.0, books=books)
+        rep = sat.build_report(blocks, books, g, st, AFTER_1128, "2026-11-29")
+        self.assertEqual(rep["level_last"], 2.0)                # not SAT_SIZE_MULT's 1.5
+        subj = sat.email_subject("2026-11-29", rep["level_last"], g, False, st)
+        self.assertTrue(subj.startswith("IMM Saturday x2 tracker - through 2026-11-29 - "), subj)
+        self.assertEqual(subj, "IMM Saturday x2 tracker - through 2026-11-29 - x2 watch 1/3")
+        self.assertEqual(sat.email_subject("2026-11-29", 2.0, dict(status="PASS"), False, dict(status="OFF")),
+                         "IMM Saturday x2 tracker - through 2026-11-29 - x2 holds")
+        self.assertEqual(sat.email_subject("2026-11-29", 2.0, dict(status="ERROR"), False, st),
+                         "IMM Saturday x2 tracker - through 2026-11-29 - 2x gate ERROR")
+        hold = dict(st, status="HOLD")
+        self.assertEqual(sat.verdict_words(hold, g, 2.0), "x2 holds, no further step")
+        with mock.patch.dict(sat.imm.SAT_GATE_STATE, dict(verdict="")):         # no step-up on file
+            self.assertEqual(sat.build_report(blocks, books, g, None, AFTER_1128, "2026-11-29")["level_last"], 1.5)
+
+    def test_html_puts_the_verdict_before_the_details(self):
+        books = sat.boosted_books(self.ser, "2026-11-29")
+        blocks = sat.gate_blocks(self.ser, self.cyc, None, "2026-11-29", books)
+        g = sat.evaluate_gate(blocks, AFTER_1128, "2026-11-29", 1.5, books=books)
+        st = sat.evaluate_stepup(blocks, AFTER_1128, "2026-11-29", 1.5, 2.0, books=books)
+        prev = sat.evaluate_stepup(blocks, AFTER_1128 - timedelta(days=7), "2026-11-22", 1.5, 2.0, books=books)
+        rep = sat.build_report(blocks, books, g, st, AFTER_1128, "2026-11-29", prev,
+                               ("2026-11-23", "IMM Saturday x1.5 tracker - through 2026-11-22 - x2 DEGRADED: consider x1.5"))
+        tk = rep["takeaway"]
+        self.assertTrue(tk[0].startswith("Saturdays stay x2"), tk[0])
+        self.assertIn("On the series that carried x2 (3% of last Saturday's long-dated contracts", tk[0])
+        self.assertIn("11/28 added", tk[1])
+        self.assertIn('last week\'s email said "x2 DEGRADED: consider x1.5" on the old whole-group read', tk[1])
+        html = sat.render_html(_frame(), "2026-11-29", g, False, st, rep)
+        order = [sat._esc(tk[0]), "The boosted book in dollars", "Step-up watch: ×2 → ×2.5?", "What this can",
+                 ">Details<", "Each Saturday, boosted book", "2× gate re-check", "Per day — long-dated",
+                 "Column legend"]
+        at = [html.find(s) for s in order]
+        self.assertNotIn(-1, at, dict(zip(order, at)))
+        self.assertEqual(at, sorted(at), dict(zip(order, at)))
+        self.assertIsNone(re.search(r"\bnan\b", html, re.I))
+        # the summary: last Saturday, Saturday vs its weekdays, the share that carried it
+        summary = html[html.find("The boosted book in dollars"):html.find("Step-up watch")]
+        self.assertIn("Last Saturday", summary)
+        self.assertIn("3% of contracts", summary)
+        # the text part: the same order, ASCII
+        text = sat.render(_frame(), "2026-11-29", g, False, st, rep)
+        text.encode("cp1252")
+        t_at = [text.find(s) for s in ("VERDICT: Saturdays stay x2", "== the boosted book in dollars",
+                                       "== step-up watch", "== what this can't see", "DETAILS",
+                                       "== each Saturday, boosted book", "== 2x gate", "== per day: LONG-DATED")]
+        self.assertNotIn(-1, t_at)
+        self.assertEqual(t_at, sorted(t_at))
+        self.assertNotIn("nan", text)
+
+
+def _whole_file_parse(path):
+    """The parse as it was before 2026-12-01 (all 34 columns, one frame): the
+    v1 cache entries on disk came from it, so the streamed parse must match."""
+    df = pd.read_csv(path, names=sat.COLS, header=None, dtype=str, engine="c", on_bad_lines="skip")
+    df = df[df["ts"] != "ts"]
+    ts = pd.to_datetime(df["ts"], utc=True, errors="coerce")
+    df = df[ts.notna()].copy()
+    ts = ts[ts.notna()]
+    for c in ("ext_bid", "ext_ask", "est_frac", "pool_per_day", "quoted", "hour_mult"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    et = ts.dt.tz_convert("America/New_York")
+    df["et_date"] = et.dt.strftime("%Y-%m-%d")
+    df["et_hour"] = et.dt.hour
+    df["series"] = df["ticker"].str.split("-").str[0]
+    df["quoted"] = df["quoted"].fillna(0.0)
+    df["est_usd"] = df["est_frac"].fillna(0.0) * df["pool_per_day"].fillna(0.0)
+    q = df[df["quoted"] > 0]
+    ser = df.groupby(["et_date", "et_hour", "series"]).agg(
+        sum_est_usd=("est_usd", "sum"), sum_quoted=("quoted", "sum"), n_rows=("ts", "size")).reset_index()
+    qd = q[~q["et_hour"].between(0, 9)]
+    hm = qd.groupby(["et_date", "et_hour", "series"]).agg(
+        q_rows=("ts", "size"), hm_sum=("hour_mult", "sum")).reset_index()
+    ser = ser.merge(hm, on=["et_date", "et_hour", "series"], how="left").fillna({"q_rows": 0, "hm_sum": 0.0})
+    cyc = df.groupby(["et_date", "et_hour"])["ts"].nunique().reset_index(name="n_cycles")
+    df["b10"] = (ts.astype("int64") // 10**9 // 600 * 600).values
+    df["mid"] = (df["ext_bid"] + df["ext_ask"]) / 2.0
+    mids = df.dropna(subset=["mid"]).groupby(["ticker", "b10"])["mid"].mean().reset_index()
+    return ser, cyc, mids
+
+
+class StreamedParseTests(unittest.TestCase):
+    """2026-12-01: the parse streams PARSE_COLS in chunks (a 0.9 GB day read
+    as one 34-column string frame took ~10 GB on a 16 GB box shared with the
+    live bot). Same output as the whole-file parse, so the cache stays v1."""
+
+    def test_chunked_parse_matches_the_whole_file_parse(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "cycle_log_2026-11-28.csv")
+        rng = np.random.default_rng(7)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(",".join(sat.COLS) + "\n")
+            for i in range(400):
+                r = dict.fromkeys(sat.COLS, "")
+                h, mi = divmod(i * 7, 60)
+                r.update(ts=f"2026-11-28T{h % 24:02d}:{mi:02d}:{i % 3 * 10:02d}Z",
+                         ticker=["KXDPRESPRIMARY-28-X", "KXBOOSTA-26DEC-Y", "KXEURUSDEVENT-26-Z"][i % 3],
+                         ext_bid=str(int(rng.integers(1, 50))), ext_ask=str(int(rng.integers(50, 99))) if i % 11 else "",
+                         est_frac=f"{rng.random():.4f}", pool_per_day="240", quoted=str(int(rng.integers(0, 3)) * 50),
+                         hour_mult=["1.00", "2.00", ""][i % 3])
+                f.write(",".join(r[c] for c in sat.COLS) + "\n")
+                if i == 150:
+                    f.write(",".join(sat.COLS) + "\n")              # an inline header (schema change)
+                if i == 200:
+                    f.write("not,a,timestamp\n")                     # a torn row
+                if i == 250:                                         # two rows run together: too many fields
+                    f.write(",".join(r[c] for c in sat.COLS) + "," + ",".join(r[c] for c in sat.COLS) + "\n")
+                if i == 300:                                         # an old 13-column row
+                    f.write(",".join(r[c] for c in sat.COLS[:13]) + "\n")
+        old = _whole_file_parse(path)
+        for chunk in (7, 64, 10**6):
+            new = sat._parse_cycle_file(path, chunk_rows=chunk)
+            for a, b in zip(old, new):
+                pd.testing.assert_frame_equal(a.reset_index(drop=True), b.reset_index(drop=True),
+                                              check_dtype=False, check_exact=False, rtol=1e-9)
+
+    def test_only_the_filled_tickers_mids_are_kept(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name, val in (("STATUS_DIR", tmp.name), ("CACHE_DIR", os.path.join(tmp.name, "sat_tracker_cache")),
+                          ("log", lambda msg: None)):
+            p = mock.patch.object(sat, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        with open(os.path.join(tmp.name, "cycle_log_2026-09-29.csv"), "w", encoding="utf-8") as f:
+            f.write(",".join(sat.COLS) + "\n")
+            for tk in ("KXA-1", "KXB-1"):
+                r = dict.fromkeys(sat.COLS, "0")
+                r.update(ts="2026-09-29T12:00:00Z", ticker=tk, ext_bid="40", ext_ask="42", quoted="5")
+                f.write(",".join(r[c] for c in sat.COLS) + "\n")
+        now = _utc(2026, 10, 5).timestamp()
+        ser, cyc, mids = sat.load_cycle_data("2026-09-29", now=now, tickers={"KXA-1"})
+        self.assertEqual(set(mids), {"KXA-1"})
+        self.assertEqual(set(ser["series"]), {"KXA", "KXB"})            # the series sums keep every ticker
+        _s, _c, every = sat.load_cycle_data("2026-09-29", now=now)       # from the cache: every mid kept there
+        self.assertEqual(set(every), {"KXA-1", "KXB-1"})
 
 
 if __name__ == "__main__":

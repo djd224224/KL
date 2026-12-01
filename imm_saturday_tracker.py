@@ -38,10 +38,12 @@ SINCE, and set against the pre-change baseline (2026-08-08..09-11, measured
 
 The bot's OWN sinks are the source (IMM_LOGGING.md): fills_*.jsonl is exactly
 the bot's fills (no account-sharing ambiguity), settlements_*.jsonl carries
-the result of every market it held at settle. Cycle-log parsing (~100 MB/day)
-is cached per file day under STATUS_DIR/sat_tracker_cache/, for complete logs
-only and keyed on the log's size + mtime (load_cycle_data); the live UTC day
-is parsed every run.
+the result of every market it held at settle. Cycle-log parsing (0.8-0.9 GB a
+day since November) streams PARSE_COLS in CHUNK_ROWS chunks, one day at a
+time, and is cached per file day under STATUS_DIR/sat_tracker_cache/, for
+complete logs only and keyed on the log's size + mtime (load_cycle_data); the
+live UTC day is parsed every run. Only the mids of filled tickers are kept in
+memory (the mark-outs need nothing else).
 
 Scheduled "KL imm saturday-tracker" WEEKLY Monday 07:40 ET (after the 07:10
 digest / 07:20 gaps / 07:25 opportunistic). --print builds and prints only;
@@ -60,8 +62,29 @@ Step-up watch (Jack 2026-09-28, after the 2x PASS: "keep an eye on if i
 should increase it even further, after a few saturdays at 2x"): REPORT ONLY.
 While a step-up is in force, the Saturdays that ran at it get the same
 checks, D1 against the level below in dollars, and the email says WATCHING
-/ RAISE / HOLD / DEGRADED (evaluate_stepup; the verdict rides in the
-subject).
+/ RAISE / HOLD / DEGRADED / UNMEASURED (evaluate_stepup; the verdict rides
+in the subject).
+
+THE BOOSTED BOOK (Jack 2026-11-30: "help make 'IMM Saturday x1.5 tracker -
+through 2026-11-29 - step-up: x2.5 worth trying' email clearer and easier to
+read, and tell me the takeaway", then "Restyle + fix it"). Since November the
+long-dated group carries huge books that run x1 on Saturdays -- the
+presidential-primary waves, the FX / metals / S&P "after economic events"
+ladders, monthly rain: at noon ET Sat 11/28 they were 53% of the quoted rows
+and 97% of the quoted contracts. The old read took a Saturday's level from
+the whole group's mean hour_mult, so the November x2 Saturdays were filed as
+x1.25 / x1.5 and compared with each other, and every per-contract rate of the
+group read ~0. Every Saturday is now judged on the series that carried its
+Saturday size that day (boosted_books: the series' day-block mean hour_mult
+>= BOOST_FRAC x the level) against THE SAME SERIES on its anchor weekdays
+(gate_blocks' per-Saturday units); the rest leave both sides, and the email
+says how much of the book that was. A Saturday's level is the one the bot's
+own rules configured (configured_sat_level: SAT_SIZE_MULT x1.5 from
+2026-09-12, the gate file's step-up from its effective_from); the boosted
+book's mean hour_mult only checks it, and a Saturday more than LEVEL_TOL off
+is flagged ("ran at x1.7, configured x2") and not judged, never re-levelled.
+The email leads with the verdict and one dollar table (render_html), the
+detail tables follow under "Details".
 Credentials: ALERT_EMAIL_FROM /
 ALERT_EMAIL_PASSWORD from the
 environment, falling back to HKCU\\Environment like the other IMM reports.
@@ -153,12 +176,50 @@ def day_type(d: str) -> str:
 # cycle logs -> per (et_date, et_hour, series) sums, cycles per hour, mids
 # ---------------------------------------------------------------------------
 
-def _parse_cycle_file(path: str):
-    df = pd.read_csv(path, names=COLS, header=None, dtype=str, engine="c", on_bad_lines="skip")
-    df = df[df["ts"] != "ts"]
-    ts = pd.to_datetime(df["ts"], utc=True, errors="coerce")
+# The parse reads PARSE_COLS only, CHUNK_ROWS rows at a time, and keeps every
+# aggregate additive across chunks (sums, row counts, distinct cycle stamps,
+# mid sum + count), so its output is the whole-file parse's. Until 2026-12-01
+# it read all 34 columns of a day as one dtype=str frame: ~10 GB for a 0.9 GB
+# November log, on a 16 GB box shared with the live bot (the 11/30 run spent
+# 4,408 s on one day, 3 h in all).
+PARSE_COLS = ("ts", "ticker", "ext_bid", "ext_ask", "est_frac", "pool_per_day", "quoted", "hour_mult")
+CHUNK_ROWS = 400_000
+_SER_KEYS = ["et_date", "et_hour", "series"]
+
+
+class _NoOverlongLines:
+    """A text file filtered to the lines with at most len(COLS) fields. A row
+    with more (two writes run together) was a bad line the whole-file read
+    skipped; with usecols the reader keeps it. The bot writes no quoted field,
+    so a comma count is the field count."""
+
+    def __init__(self, f, max_commas: int):
+        self._it, self._max, self._buf, self._n = iter(f), max_commas, [], 0
+
+    def read(self, size: int = -1) -> str:
+        while size < 0 or self._n < size:
+            line = next(self._it, None)
+            if line is None:
+                break
+            if line.count(",") <= self._max:
+                self._buf.append(line)
+                self._n += len(line)
+        data = "".join(self._buf)
+        out, rest = (data, "") if size < 0 else (data[:size], data[size:])
+        self._buf, self._n = ([rest], len(rest)) if rest else ([], 0)
+        return out
+
+
+def _parse_chunk(df: pd.DataFrame, sers: list, hms: list, cycs: list, mids: list) -> None:
+    """One chunk's additive aggregates, appended to the four lists."""
+    df = df[df["ts"] != "ts"]                       # an inline header: a schema change re-emits it
+    # ISO8601, not inferred: a chunk that starts on a torn row would
+    # otherwise parse its 400k stamps one by one through dateutil
+    ts = pd.to_datetime(df["ts"], utc=True, errors="coerce", format="ISO8601")
     df = df[ts.notna()].copy()
     ts = ts[ts.notna()]
+    if df.empty:
+        return
     for c in ("ext_bid", "ext_ask", "est_frac", "pool_per_day", "quoted", "hour_mult"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
     et = ts.dt.tz_convert("America/New_York")
@@ -167,20 +228,36 @@ def _parse_cycle_file(path: str):
     df["series"] = df["ticker"].str.split("-").str[0]
     df["quoted"] = df["quoted"].fillna(0.0)
     df["est_usd"] = df["est_frac"].fillna(0.0) * df["pool_per_day"].fillna(0.0)
-    q = df[df["quoted"] > 0]
-    ser = df.groupby(["et_date", "et_hour", "series"]).agg(
-        sum_est_usd=("est_usd", "sum"), sum_quoted=("quoted", "sum"), n_rows=("ts", "size")).reset_index()
+    sers.append(df.groupby(_SER_KEYS).agg(sum_est_usd=("est_usd", "sum"), sum_quoted=("quoted", "sum"),
+                                          n_rows=("ts", "size")))
     # hour_mult outside the 0-9am ET quiet window (its x2 would otherwise
     # dominate a partial morning): Saturday long-dated rows should read the
     # Saturday knob exactly, everything else 1.0.
-    qd = q[~q["et_hour"].between(0, 9)]
-    hm = qd.groupby(["et_date", "et_hour", "series"]).agg(
-        q_rows=("ts", "size"), hm_sum=("hour_mult", "sum")).reset_index()
-    ser = ser.merge(hm, on=["et_date", "et_hour", "series"], how="left").fillna({"q_rows": 0, "hm_sum": 0.0})
-    cyc = df.groupby(["et_date", "et_hour"])["ts"].nunique().reset_index(name="n_cycles")
-    df["b10"] = (ts.astype("int64") // 10**9 // 600 * 600).values
-    df["mid"] = (df["ext_bid"] + df["ext_ask"]) / 2.0
-    mids = df.dropna(subset=["mid"]).groupby(["ticker", "b10"])["mid"].mean().reset_index()
+    qd = df[(df["quoted"] > 0) & ~df["et_hour"].between(0, 9)]
+    hms.append(qd.groupby(_SER_KEYS).agg(q_rows=("ts", "size"), hm_sum=("hour_mult", "sum")))
+    cycs.append(df[["et_date", "et_hour", "ts"]].drop_duplicates())
+    m = pd.DataFrame({"ticker": df["ticker"].to_numpy(), "b10": (ts.astype("int64") // 10**9 // 600 * 600).to_numpy(),
+                      "mid": ((df["ext_bid"] + df["ext_ask"]) / 2.0).to_numpy()}).dropna(subset=["mid"])
+    mids.append(m.groupby(["ticker", "b10"])["mid"].agg(["sum", "count"]))
+
+
+def _parse_cycle_file(path: str, chunk_rows: int = None):
+    sers, hms, cycs, mids = [], [], [], []
+    with imm_logfiles.open_text(path) as fh:
+        reader = pd.read_csv(_NoOverlongLines(fh, len(COLS) - 1), names=COLS, header=None, usecols=list(PARSE_COLS),
+                             dtype=str, engine="c", on_bad_lines="skip", chunksize=chunk_rows or CHUNK_ROWS)
+        for df in reader:                           # one chunk in memory at a time
+            _parse_chunk(df, sers, hms, cycs, mids)
+    if not sers:
+        return (pd.DataFrame(columns=_SER_KEYS + ["sum_est_usd", "sum_quoted", "n_rows", "q_rows", "hm_sum"]),
+                pd.DataFrame(columns=["et_date", "et_hour", "n_cycles"]), pd.DataFrame(columns=["ticker", "b10", "mid"]))
+    ser = pd.concat(sers).groupby(level=_SER_KEYS).sum()
+    hm = pd.concat(hms).groupby(level=_SER_KEYS).sum()
+    ser = ser.join(hm, how="left").fillna({"q_rows": 0, "hm_sum": 0.0}).reset_index()
+    cyc = (pd.concat(cycs, ignore_index=True).drop_duplicates().groupby(["et_date", "et_hour"])["ts"].size()
+           .reset_index(name="n_cycles"))
+    mm = pd.concat(mids).groupby(level=["ticker", "b10"]).sum()
+    mids = (mm["sum"] / mm["count"]).rename("mid").reset_index()
     return ser, cyc, mids
 
 
@@ -246,7 +323,12 @@ def _write_cache(day: str, sig: dict, frames) -> None:
     os.replace(tmp, sig_path)
 
 
-def load_cycle_data(first_file_day: str, now: float = None):
+def load_cycle_data(first_file_day: str, now: float = None, tickers=None):
+    """(series-hours, cycles per hour, mid table) over every cycle log from
+    first_file_day, one day at a time. `tickers`: keep only these tickers'
+    mids (the mark-outs read the filled tickers' mids, nothing else; all of
+    them run to GBs in memory since November). The cache keeps every mid."""
+    keep = None if tickers is None else set(tickers)
     os.makedirs(CACHE_DIR, exist_ok=True)
     now = time.time() if now is None else now
     today_utc = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
@@ -278,7 +360,8 @@ def load_cycle_data(first_file_day: str, now: float = None):
         s, c, m = frames
         sers.append(s)
         cycs.append(c)
-        mids.append(m)
+        mids.append(m if keep is None else m[m["ticker"].isin(keep)])
+        del frames, m
     if not sers:
         return pd.DataFrame(), pd.DataFrame(), {}
     ser = pd.concat(sers, ignore_index=True)
@@ -487,7 +570,10 @@ def _derive(a: pd.DataFrame) -> pd.DataFrame:
 # 2026-10-04, 0-8 ET x3 from 10-05 -- Saturday multiplies on top; day = the
 # rest of the day) against the weekdays of its own Mon-Fri
 # (that week's regime: listing waves, blocklists), or every weekday in the
-# window when its own week has fewer than two. Signs of degradation, any
+# window when its own week has fewer than two -- since 2026-12-01 on its
+# boosted book only (the series that carried its configured level, the same
+# series on those weekdays: gate_blocks' per-Saturday units), at the level the
+# bot's rules configured (configured_sat_level). Signs of degradation, any
 # one of which fails the gate:
 #   D1 dollars          (since 2026-10-26, in place of G1's net per resting
 #                       contract-hour against the weekdays, a rate that falls
@@ -598,13 +684,138 @@ def drop_ladder_hm(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def gate_blocks(ser: pd.DataFrame, cyc: pd.DataFrame, scored: pd.DataFrame, through_et: str) -> pd.DataFrame:
+# ---------------------------------------------------------------------------
+# THE BOOSTED BOOK (Jack 2026-11-30, see the module docstring). A Saturday is
+# judged on the series that carried its configured Saturday size, against the
+# same series on its anchor weekdays; everything else sits out of both sides.
+# ---------------------------------------------------------------------------
+
+SAT_KNOB_FROM = "2026-09-12"    # x1.5 live from ~09:10 ET that day (GATE_KNOB_LIVE); x1 before
+BOOST_FRAC = 0.9                # a series carried the level when its day-block mean hour_mult >= this x it
+LEVEL_TOL = 0.15                # the boosted book's mean hour_mult this far off the level: flagged, not judged
+MIN_BOOSTED_SERIES = 10         # fewer series carrying the level: the Saturday is not measured
+METHOD_FROM = "2026-12-01"      # first run on the boosted book (an email before it read the whole group)
+X1_TOP = 6                      # x1 books named per Saturday
+
+
+def configured_sat_level(sat: str, base_mult: float = None) -> float:
+    """The Saturday size the bot's own rules configured for ET Saturday `sat`
+    (imm.saturday_size_mult's rule, by date): x1 before the knob went live
+    (SAT_KNOB_FROM), the gate file's step-up from its effective_from
+    (imm.gated_sat_mult), else the ungated knob (`base_mult`, default
+    imm.SAT_SIZE_MULT, x1.5 from the launcher)."""
+    base = imm.SAT_SIZE_MULT if base_mult is None else float(base_mult)
+    if sat < SAT_KNOB_FROM or base <= 0 or base == 1.0:
+        return 1.0
+    return float(imm.gated_sat_mult(datetime.strptime(sat, "%Y-%m-%d").date()) or base)
+
+
+def _x(v) -> str:
+    """A multiplier for a sentence: 2.0 -> '2', 1.75 -> '1.75', 1.7 -> '1.7'."""
+    return f"{float(v):.2f}".rstrip("0").rstrip(".")
+
+
+def boosted_books(ser: pd.DataFrame, through_et: str, levels: dict = None, base_mult: float = None) -> dict:
+    """ET Saturday -> its boosted book, for every Saturday SINCE..through_et
+    whose configured level (`levels`, else configured_sat_level) is above x1:
+      series      the long-dated series that carried the level: day-block mean
+                  hour_mult (quoted rows, evening hours out) >= BOOST_FRAC x it.
+                  Sports ladders count (x3 or x4 flat, times the Saturday).
+      ran         the boosted series' mean hour_mult, ladders out -- the check
+                  on the level; with no series boosted, the mean over the
+                  series that carried any Saturday size (> x1.05), if any
+      flag        "ran at x1.7, configured x2" when `ran` is more than
+                  LEVEL_TOL off the level
+      ct_share / row_share / rent_share
+                  the boosted series' % of the Saturday's long-dated quoted
+                  contracts (all hours), quoted rows (10-23 ET) and modelled
+                  rent (all hours)
+      x1_top      the biggest books that did not carry it, by contracts
+      measurable  MIN_BOOSTED_SERIES or more boosted series and no flag;
+                  `why` says otherwise."""
+    out = {}
+    if ser is None or ser.empty:
+        return out
+    s = ser[(ser["et_date"] >= SINCE) & (ser["et_date"] <= through_et)]
+    sats = sorted(d for d in set(s["et_date"]) if day_type(d) == "Saturday")
+    s = s[s["et_date"].isin(sats)]
+    s = s[s["series"].map(group_of) == "long-dated"]
+    if s.empty:
+        return out
+    ev = drop_evening_hm(s)
+    ev = ev[np.array([b == "day" for b in block_of(ev["et_date"], ev["et_hour"])], dtype=bool)]
+    for sat in sats:
+        lv = float((levels or {}).get(sat) or configured_sat_level(sat, base_mult))
+        if lv <= 1.0:
+            continue
+        r = s[s["et_date"] == sat].groupby("series").agg(ct=("sum_quoted", "sum"), rent=("sum_est_usd", "sum"),
+                                                         rows=("q_rows", "sum"))
+        d = ev[ev["et_date"] == sat].groupby("series").agg(q=("q_rows", "sum"), hm=("hm_sum", "sum"))
+        r = r.join(d, how="left").fillna({"q": 0.0, "hm": 0.0})
+        r = r[(r["ct"] > 0) | (r["q"] > 0)]                    # quoted that Saturday
+        r["m"] = r["hm"] / r["q"].replace(0, np.nan)
+        boosted = (r["m"] >= BOOST_FRAC * lv).to_numpy(dtype=bool)
+        ladder = np.array([imm.sports_ladder_league(x) is not None for x in r.index], dtype=bool)
+        chk = r[boosted & ~ladder]
+        if not boosted.any():                                  # what ran instead, if anything carried a size
+            chk = r[~ladder & (r["m"] > 1.05).to_numpy(dtype=bool)]
+        ran = float(chk["hm"].sum() / chk["q"].sum()) if float(chk["q"].sum()) > 0 else float("nan")
+        flag = (f"ran at x{_x(ran)}, configured x{lv:g}" if not _isnan(ran) and abs(ran - lv) > LEVEL_TOL else "")
+        tot = {k: float(r[k].sum()) for k in ("ct", "rent", "rows")}
+        pct = lambda k, mask: 100.0 * float(r.loc[mask, k].sum()) / tot[k] if tot[k] > 0 else float("nan")
+        n = int(boosted.sum())
+        x1 = r[~boosted].sort_values("ct", ascending=False).head(X1_TOP)
+        why = ""
+        if n == 0:
+            why = f"no series carried x{lv:g}" + (f" ({flag})" if flag else "")
+        elif n < MIN_BOOSTED_SERIES:
+            why = f"only {n} series carried x{lv:g} (fewer than {MIN_BOOSTED_SERIES})"
+        elif flag:
+            why = flag
+        out[sat] = dict(saturday=sat, level=lv, series=sorted(r.index[boosted]), n_boosted=n, n_series=len(r),
+                        ran=ran, flag=flag, ct_share=pct("ct", boosted), row_share=pct("rows", boosted),
+                        rent_share=pct("rent", boosted), x1_rent=float(r.loc[~boosted, "rent"].sum()),
+                        x1_top=[dict(series=k, m=float(v["m"]), ct_share=100.0 * float(v["ct"]) / tot["ct"] if tot["ct"] else 0.0,
+                                     rent_share=100.0 * float(v["rent"]) / tot["rent"] if tot["rent"] else 0.0)
+                                for k, v in x1.iterrows()],
+                        measurable=not why, why=why)
+    return out
+
+
+def anchor_weekdays(sat: str, weekdays) -> list:
+    """The weekdays a Saturday is set against: those of its own Mon-Fri week
+    (that week's regime: listing waves, blocklists), or every weekday in the
+    window when its own week has fewer than two."""
+    d = datetime.strptime(sat, "%Y-%m-%d")
+    week = {(d - timedelta(days=k)).strftime("%Y-%m-%d") for k in range(1, 6)}
+    own = sorted(set(weekdays) & week)
+    return own if len(own) >= 2 else sorted(set(weekdays))
+
+
+def _unit(blocks: pd.DataFrame, sat: str) -> pd.DataFrame:
+    """The gate_blocks rows Saturday `sat` is judged on: its own unit (its
+    boosted series, on it and on its anchor weekdays) when the frame carries
+    a `sat` column, else every row (one book for every Saturday)."""
+    if "sat" in blocks.columns:
+        return blocks[blocks["sat"] == sat]
+    return blocks
+
+
+def gate_blocks(ser: pd.DataFrame, cyc: pd.DataFrame, scored: pd.DataFrame, through_et: str,
+                books: dict = None) -> pd.DataFrame:
     """Long-dated sums per (et_date, block) from the tracker's own loaders:
     resting contract-hours, modelled $ accrued, fills, mark-out and
     settlement sums, hours logged, and the day block's mean cycle-log
     hour_mult (the parser records it outside 0-9 only). Fills count in
-    LOGGED hours only, so a logging gap cannot inflate turnover."""
+    LOGGED hours only, so a logging gap cannot inflate turnover.
+
+    With `books` (boosted_books), one UNIT per Saturday instead, tagged by a
+    leading `sat` column: the Saturday and its anchor weekdays
+    (anchor_weekdays), over that Saturday's boosted series only -- each
+    Saturday against the same series on its weekdays."""
     cols = ["et_date", "block", "day_type", "hours", *_SUMS, "hm"]
+    if books is not None:
+        cols = ["sat"] + cols
     if ser.empty or cyc.empty:
         return pd.DataFrame(columns=cols)
     c = cyc[(cyc["et_date"] >= SINCE) & (cyc["et_date"] <= through_et)].copy()
@@ -614,24 +825,46 @@ def gate_blocks(ser: pd.DataFrame, cyc: pd.DataFrame, scored: pd.DataFrame, thro
     s = drop_ladder_hm(drop_evening_hm(s))
     s["ct_h"] = s["sum_quoted"] / s["n_cycles"]
     s["rent_usd"] = s["sum_est_usd"] / s["n_cycles"] / 24.0
-    a = s.groupby(["et_date", "block"]).agg(ct_h=("ct_h", "sum"), rent_usd=("rent_usd", "sum"),
-                                            q_rows=("q_rows", "sum"), hm_sum=("hm_sum", "sum"))
-    a["hm"] = a["hm_sum"] / a["q_rows"].replace(0, np.nan)
-    a = a.join(c.groupby(["et_date", "block"])["et_hour"].nunique().rename("hours"))
+    hours = c.groupby(["et_date", "block"])["et_hour"].nunique().rename("hours")
+    f = None
     if scored is not None and not scored.empty:
         f = scored[(scored["group"] == "long-dated") & (scored["et_date"] >= SINCE) & (scored["et_date"] <= through_et)]
         logged = set(zip(c["et_date"], c["et_hour"]))
         f = f[[k in logged for k in zip(f["et_date"], f["et_hour"])]].copy()
         f["block"] = block_of(f["et_date"], f["et_hour"])
-        fa = f.groupby(["et_date", "block"]).agg(fills=("cnt", "sum"), mk_w=("mk_w", "sum"),
-                                                 mk_n=("mk_n", "sum"), settled_cts=("settled_cts", "sum"),
-                                                 settle_pnl=("settle_pnl", "sum"))
-        a = a.join(fa)
-    for col in _SUMS:
-        a[col] = a[col].fillna(0.0) if col in a.columns else 0.0
-    a = a.reset_index()
-    a["day_type"] = a["et_date"].map(day_type)
-    return a[cols]
+
+    def agg(sv, fv):
+        a = sv.groupby(["et_date", "block"]).agg(ct_h=("ct_h", "sum"), rent_usd=("rent_usd", "sum"),
+                                                 q_rows=("q_rows", "sum"), hm_sum=("hm_sum", "sum"))
+        a["hm"] = a["hm_sum"] / a["q_rows"].replace(0, np.nan)
+        a = a.join(hours)
+        if fv is not None and not fv.empty:
+            a = a.join(fv.groupby(["et_date", "block"]).agg(fills=("cnt", "sum"), mk_w=("mk_w", "sum"),
+                                                            mk_n=("mk_n", "sum"), settled_cts=("settled_cts", "sum"),
+                                                            settle_pnl=("settle_pnl", "sum")))
+        for col in _SUMS:
+            a[col] = a[col].fillna(0.0) if col in a.columns else 0.0
+        a = a.reset_index()
+        a["day_type"] = a["et_date"].map(day_type)
+        return a
+
+    if books is None:
+        return agg(s, f)[cols]
+    weekdays = sorted(d for d in set(c["et_date"]) if day_type(d) == "Weekday")
+    parts = []
+    for sat, bk in sorted(books.items()):
+        if sat > through_et or not bk.get("series"):
+            continue
+        dates = [sat] + anchor_weekdays(sat, weekdays)
+        keep = set(bk["series"])
+        sv = s[s["et_date"].isin(dates) & s["series"].isin(keep)]
+        if sv.empty:
+            continue
+        fv = f[f["et_date"].isin(dates) & f["series"].isin(keep)] if f is not None else None
+        a = agg(sv, fv)
+        a.insert(0, "sat", sat)
+        parts.append(a)
+    return pd.concat(parts, ignore_index=True)[cols] if parts else pd.DataFrame(columns=cols)
 
 
 def block_metrics(r) -> dict:
@@ -699,24 +932,26 @@ def _usd(v: float) -> str:
 
 def saturday_usd(blocks: pd.DataFrame, sat: str):
     """One Saturday's boosted blocks in dollars -- modelled rent and the 24h
-    mark-out of its fills -- and the same blocks per weekday of its own week:
-    {"rent", "mo", "w_rent", "w_mo"}; None without a boosted block or two
-    same-week weekdays to stand against."""
-    sb = blocks[blocks["et_date"] == sat]
+    mark-out of its fills -- and the same blocks per weekday of its own week
+    (in its unit: the same series): {"rent", "mo", "w_rent", "w_mo", "n_wk"};
+    None without a boosted block or two same-week weekdays to stand against."""
+    if blocks is None or blocks.empty:
+        return None
+    u = _unit(blocks, sat)
+    sb = u[u["et_date"] == sat]
     bl = [r for _, r in sb.iterrows()
           if (sat, BLOCK_START[r["block"]]) >= GATE_KNOB_LIVE and float(r["ct_h"]) > 0]
     if not bl:
         return None
     d = datetime.strptime(sat, "%Y-%m-%d")
     week = {(d - timedelta(days=k)).strftime("%Y-%m-%d") for k in range(1, 6)}
-    wk = blocks[(blocks["day_type"] == "Weekday") & blocks["et_date"].isin(week)
-                & blocks["block"].isin([r["block"] for r in bl])]
+    wk = u[(u["day_type"] == "Weekday") & u["et_date"].isin(week) & u["block"].isin([r["block"] for r in bl])]
     n = wk["et_date"].nunique()
     if n < 2:
         return None
     return dict(rent=sum(float(r["rent_usd"]) for r in bl), mo=sum(_mo_usd(r) for r in bl),
                 w_rent=float(wk["rent_usd"].sum()) / n,
-                w_mo=sum(_mo_usd(r) for _, r in wk.iterrows()) / n)
+                w_mo=sum(_mo_usd(r) for _, r in wk.iterrows()) / n, n_wk=int(n))
 
 
 def dollar_checks(blocks: pd.DataFrame, sats: list, ref_sats: list, ref_mult: float, mult: float):
@@ -749,7 +984,8 @@ def dollar_checks(blocks: pd.DataFrame, sats: list, ref_sats: list, ref_mult: fl
         for k, v in (("d_rent", d_r), ("d_mo", d_m), ("d_net", d)):
             pooled[k] += v
         rows.append(dict(saturday=s, mult=mult, ref_mult=ref_mult, rent=u["rent"], mo=u["mo"],
-                         cf_rent=cf_r, cf_mo=cf_m, d_rent=d_r, d_mo=d_m, d_net=d, ratio_rent=rr, ratio_mo=rm))
+                         cf_rent=cf_r, cf_mo=cf_m, d_rent=d_r, d_mo=d_m, d_net=d, ratio_rent=rr, ratio_mo=rm,
+                         w_rent=u["w_rent"], w_mo=u["w_mo"], n_refs=len(refs)))
         checks.append(dict(saturday=s, check=name, block="boosted", ok=d >= -D1_TOL_USD, value=round(d, 2),
                            threshold=0.0,
                            detail=(f"x{mult:g} made {_usd(d)} against x{ref_mult:g}: rent ${u['rent']:,.0f} vs "
@@ -758,30 +994,75 @@ def dollar_checks(blocks: pd.DataFrame, sats: list, ref_sats: list, ref_mult: fl
     return rows, checks, (pooled if rows else None)
 
 
-def evaluate_gate(blocks: pd.DataFrame, now_utc: datetime, through_et: str, base_mult: float) -> dict:
-    """Score every boosted Saturday in `blocks` (gate_blocks output). Returns
-    {"status": PASS|FAIL|PENDING, "reason", "saturdays", "rows", "checks",
-    "dollars"}: rows = one per (Saturday, boosted block) with the Saturday and
-    anchor rates (shown, no longer judged: G1 became D1 on 2026-10-26);
-    dollars = D1's per-Saturday rows; checks = one per test with ok
-    True/False (None = not judged)."""
-    out = {"status": "PENDING", "reason": "", "saturdays": [], "rows": [], "checks": [], "dollars": []}
+def _md(d: str) -> str:
+    """'2026-11-07' -> '11/07'."""
+    return f"{d[5:7]}/{d[8:10]}"
+
+
+def evaluate_gate(blocks: pd.DataFrame, now_utc: datetime, through_et: str, base_mult: float,
+                  levels: dict = None, books: dict = None, only=None) -> dict:
+    """Score every boosted Saturday in `blocks` (gate_blocks output: one unit
+    per Saturday with a `sat` column, or one shared book). Returns
+    {"status": PASS|FAIL|PENDING, "reason", "saturdays" (judged), "rows",
+    "checks", "dollars", "unmeasured", "levels"}: rows = one per (Saturday,
+    boosted block) with the Saturday and anchor rates (shown, no longer
+    judged: G1 became D1 on 2026-10-26); dollars = D1's per-Saturday rows;
+    checks = one per test with ok True/False (None = not judged);
+    unmeasured = [{saturday, level, why}] for the Saturdays that could not be
+    judged (a book too thin, or a level off its configuration).
+
+    A Saturday's level is `levels`[sat], else configured_sat_level(sat,
+    base_mult) -- never its measured hour_mult, which only checks it: a
+    Saturday whose day block reads more than LEVEL_TOL off its level is
+    unmeasured ("ran at x1.7, configured x2"). `only`: judge these Saturdays
+    alone (the step-up watch's level)."""
+    out = {"status": "PENDING", "reason": "", "saturdays": [], "rows": [], "checks": [], "dollars": [],
+           "unmeasured": [], "levels": {}}
+    lv = dict(levels or {})
+
+    def level(s):
+        if s not in lv:
+            lv[s] = configured_sat_level(s, base_mult)
+        return float(lv[s])
+
+    def unmeasured(s, why):
+        out["unmeasured"].append(dict(saturday=s, level=level(s), why=why))
+        out["levels"][s] = level(s)
+
+    for s, bk in sorted((books or {}).items()):
+        if s <= through_et and (only is None or s in only) and level(s) > 1.0 and not bk.get("measurable", True):
+            unmeasured(s, bk.get("why") or "not measured")
+    skip = {u["saturday"] for u in out["unmeasured"]}
     if blocks is None or blocks.empty:
-        out["reason"] = "no cycle-log rows in the window"
-        return out
-    thr = 1.0 + 0.5 * (base_mult - 1.0)
-    weekdays = blocks[blocks["day_type"] == "Weekday"]
+        sats = []
+    elif "sat" in blocks.columns:
+        sats = sorted(set(blocks["sat"]))
+    else:
+        sats = sorted(d for d in set(blocks["et_date"]) if day_type(d) == "Saturday")
+    for s in sorted(books or {}):                  # a Saturday no series carried: no unit at all
+        if (s not in sats and s not in skip and s <= through_et and (only is None or s in only)
+                and level(s) > 1.0):
+            unmeasured(s, "nothing quoted in its boosted hours")
     pooled = {c: 0.0 for c in _SUMS}
     immature = []
-    for sat in sorted(d for d in set(blocks["et_date"]) if day_type(d) == "Saturday" and d <= through_et):
-        sb = blocks[blocks["et_date"] == sat].set_index("block")
+    for sat in sats:
+        if sat > through_et or sat in skip or (only is not None and sat not in only) or level(sat) <= 1.0:
+            continue
+        L = level(sat)
+        u = _unit(blocks, sat)
+        weekdays = u[u["day_type"] == "Weekday"]
+        sb = u[u["et_date"] == sat].set_index("block")
         day_hm = float(sb.loc["day", "hm"]) if "day" in sb.index else float("nan")
-        knob_live = not _isnan(day_hm) and day_hm >= thr
-        boosted = [b for b in BLOCKS if b in sb.index and knob_live and (sat, BLOCK_START[b]) >= GATE_KNOB_LIVE
+        if not _isnan(day_hm) and abs(day_hm - L) > LEVEL_TOL:
+            unmeasured(sat, f"ran at x{_x(day_hm)}, configured x{L:g}")
+            continue
+        boosted = [b for b in BLOCKS if b in sb.index and (sat, BLOCK_START[b]) >= GATE_KNOB_LIVE
                    and sb.loc[b, "ct_h"] > 0]
         if not boosted:
+            unmeasured(sat, "nothing quoted in its boosted hours")
             continue
         out["saturdays"].append(sat)
+        out["levels"][sat] = L
         if now_utc < _saturday_end_utc(sat) + timedelta(hours=24):
             immature.append(sat)
         d = datetime.strptime(sat, "%Y-%m-%d")
@@ -818,8 +1099,10 @@ def evaluate_gate(blocks: pd.DataFrame, now_utc: datetime, through_et: str, base
                                   value=_nan_none(st["mark"]),
                                   threshold=_nan_none(an["mark"] - GATE_MARKOUT_TOL_C if not _isnan(an["mark"]) else float("nan")),
                                   detail=detail))
+    um_note = "; ".join(f"{_md(u['saturday'])} {u['why']}" for u in out["unmeasured"])
     if not out["saturdays"]:
-        out["reason"] = "no boosted Saturday in the window yet"
+        out["reason"] = (f"no Saturday could be measured ({um_note})" if um_note
+                         else "no boosted Saturday in the window yet")
         return out
     pm = block_metrics(pooled)
     loss_fill = -100.0 * pooled["settle_pnl"] / pooled["settled_cts"] if pooled["settled_cts"] > 0 else float("nan")
@@ -833,26 +1116,27 @@ def evaluate_gate(blocks: pd.DataFrame, now_utc: datetime, through_et: str, base
                   f"{net_fill:+.2f}c ({pooled['settled_cts']:,.0f} of {pooled['fills']:,.0f} contracts settled)")
     out["checks"].append(dict(saturday="pooled", check="G4 settled", block="boosted", ok=ok,
                               value=_nan_none(net_fill), threshold=0.0, detail=detail))
-    # D1: every level against the one below it in the window
-    lv = {s: _level(m) for s, m in saturday_day_mults(blocks).items() if not _isnan(m)}
-    levels = sorted({lv[s] for s in out["saturdays"] if s in lv})
-    for i, L in enumerate(levels[1:], start=1):
-        ref = [s for s in out["saturdays"] if lv.get(s) == levels[i - 1]]
-        rows, checks, _p = dollar_checks(blocks, [s for s in out["saturdays"] if lv.get(s) == L],
-                                         ref, levels[i - 1], L)
+    # D1: every CONFIGURED level against the one below it in the window
+    run = sorted({level(s) for s in out["saturdays"]})
+    for i, L in enumerate(run[1:], start=1):
+        ref = [s for s in out["saturdays"] if level(s) == run[i - 1]]
+        rows, checks, _p = dollar_checks(blocks, [s for s in out["saturdays"] if level(s) == L],
+                                         ref, run[i - 1], L)
         out["dollars"] += rows
         out["checks"] += checks
+    um_tail = f"; not measured: {um_note}" if um_note else ""
     if immature:
         for c in out["checks"]:                     # an immature Saturday is not judged yet
             if c["saturday"] in immature or c["saturday"] == "pooled":
                 c["ok"] = None
                 c["detail"] += " - pending (mark-outs incomplete)"
-        out["reason"] = f"{', '.join(immature)} not yet a full day + 24h old (mark-outs incomplete)"
+        out["reason"] = f"{', '.join(immature)} not yet a full day + 24h old (mark-outs incomplete){um_tail}"
         return out
     failed = [c for c in out["checks"] if c["ok"] is False]
     out["status"] = "FAIL" if failed else "PASS"
     out["reason"] = ("; ".join(f"{c['saturday']} {c['check']} ({c['detail']})" for c in failed)
-                     if failed else "no sign of edge degradation on any boosted Saturday")
+                     if failed else f"no sign of edge degradation on any of the {len(out['saturdays'])} "
+                                    f"Saturdays judged") + um_tail
     return out
 
 
@@ -866,17 +1150,25 @@ def gate_family(series: str) -> str:
     return series
 
 
-def gate_family_table(ser: pd.DataFrame, cyc: pd.DataFrame, scored: pd.DataFrame, gate: dict, top: int = 8) -> list:
-    """For the NEWEST boosted Saturday: its boosted blocks by family against
-    the same blocks on its anchor weekdays, the top families by the
-    Saturday's resting contract-hours. Informational -- the checks judge the
-    whole long-dated book; this says who moved it."""
+def gate_family_table(ser: pd.DataFrame, cyc: pd.DataFrame, scored: pd.DataFrame, gate: dict, top: int = 8,
+                      books: dict = None, sat: str = None, by: str = "net") -> list:
+    """For Saturday `sat` (default the newest judged): its boosted blocks by
+    family against the same blocks per anchor weekday, over its boosted
+    series when `books` names them, in dollars -- modelled rent, 24h
+    mark-out, net -- plus the per-1k rates. The `top` families that moved its
+    net most against a weekday (by="net", either way) or whose Saturday
+    fills marked out worst (by="mo"). Informational -- the checks judge the
+    whole boosted book; this says who moved it."""
     rows = [r for r in gate.get("rows", [])]
     if not rows or ser.empty or cyc.empty:
         return []
-    sat = rows[-1]["saturday"]
-    blocks = {r["block"] for r in rows if r["saturday"] == sat}
-    anchor_dates = rows[-1]["anchor_dates"]
+    sat = sat or rows[-1]["saturday"]
+    mine = [r for r in rows if r["saturday"] == sat]
+    if not mine:
+        return []
+    blocks = {r["block"] for r in mine}
+    anchor_dates = mine[-1]["anchor_dates"]
+    keep = set((books or {}).get(sat, {}).get("series") or ()) or None
 
     def agg(dates):
         # each day's hours by that day's own window (an "all weekdays"
@@ -884,6 +1176,8 @@ def gate_family_table(ser: pd.DataFrame, cyc: pd.DataFrame, scored: pd.DataFrame
         c = cyc[cyc["et_date"].isin(dates)]
         c = c[np.array([b in blocks for b in block_of(c["et_date"], c["et_hour"])], dtype=bool)]
         s = ser[ser["et_date"].isin(dates)]
+        if keep is not None:
+            s = s[s["series"].isin(keep)]
         s = s[s["series"].map(group_of) == "long-dated"].merge(c, on=["et_date", "et_hour"], how="inner")
         s = s.assign(ct_h=s["sum_quoted"] / s["n_cycles"], rent_usd=s["sum_est_usd"] / s["n_cycles"] / 24.0,
                      fam=s["series"].map(gate_family))
@@ -891,6 +1185,8 @@ def gate_family_table(ser: pd.DataFrame, cyc: pd.DataFrame, scored: pd.DataFrame
         if scored is not None and not scored.empty:
             logged = set(zip(c["et_date"], c["et_hour"]))
             f = scored[(scored["group"] == "long-dated") & scored["et_date"].isin(dates)]
+            if keep is not None:
+                f = f[f["series"].isin(keep)]
             f = f[[k in logged for k in zip(f["et_date"], f["et_hour"])]]
             fa = f.assign(fam=f["series"].map(gate_family)).groupby("fam").agg(
                 fills=("cnt", "sum"), mk_w=("mk_w", "sum"), mk_n=("mk_n", "sum"),
@@ -902,12 +1198,18 @@ def gate_family_table(ser: pd.DataFrame, cyc: pd.DataFrame, scored: pd.DataFrame
 
     sa, wa = agg([sat]), agg(anchor_dates)
     tot = float(sa["ct_h"].sum()) or 1.0
+    n = max(len(anchor_dates), 1)
     out = []
-    for fam in sa.sort_values("ct_h", ascending=False).index[:top]:
-        sm = block_metrics(sa.loc[fam])
-        wm = block_metrics(wa.loc[fam]) if fam in wa.index else None
-        out.append(dict(saturday=sat, fam=fam, share=100.0 * float(sa.loc[fam, "ct_h"]) / tot, sat=sm, wk=wm))
-    return out
+    for fam in sa.index:
+        rent, mo = float(sa.loc[fam, "rent_usd"]), _mo_usd(sa.loc[fam])
+        w_rent, w_mo = ((float(wa.loc[fam, "rent_usd"]) / n, _mo_usd(wa.loc[fam]) / n) if fam in wa.index
+                        else (0.0, 0.0))
+        out.append(dict(saturday=sat, fam=fam, share=100.0 * float(sa.loc[fam, "ct_h"]) / tot,
+                        sat=block_metrics(sa.loc[fam]), wk=block_metrics(wa.loc[fam]) if fam in wa.index else None,
+                        rent=rent, mo=mo, net=rent + mo, w_rent=w_rent, w_mo=w_mo, w_net=w_rent + w_mo,
+                        diff=(rent + mo) - (w_rent + w_mo)))
+    out.sort(key=(lambda r: r["mo"]) if by == "mo" else (lambda r: -abs(r["diff"])))
+    return out[:top]
 
 
 def write_gate_verdict(gate: dict, now_utc: datetime, through_et: str, base_mult: float, gated_mult: float,
@@ -943,20 +1245,25 @@ def write_gate_verdict(gate: dict, now_utc: datetime, through_et: str, base_mult
 # "keep an eye on if i should increase it even further, after a few saturdays
 # at 2x"). REPORT ONLY -- nothing here moves the bot's multiplier. While the
 # gated step-up is in force, every run scores the Saturdays that actually ran
-# at it (day-block cycle-log hour_mult at or above the midpoint between the
-# base x1.5 and the step-up) with the gate's own G2-G4 against their own
-# weeks' weekdays, and D1 in dollars against the level below (dollar_checks:
+# at it (the Saturdays whose CONFIGURED level is the step-up,
+# configured_sat_level; each judged on its boosted book, gate_blocks' units)
+# with the gate's own G2-G4 against their own weeks' weekdays (the same
+# series), and D1 in dollars against the level below (dollar_checks:
 # what the step-up Saturdays made over what the x1.5 Saturdays' ratios to
-# their weekdays say x1.5 would have; it replaced, 2026-10-26, a DILUTION
-# test of rent per resting contract-hour, which falls whenever size rises).
+# their weekdays say x1.5 would have -- a MODELLED counterfactual; it
+# replaced, 2026-10-26, a DILUTION test of rent per resting contract-hour,
+# which falls whenever size rises).
 # Verdicts: OFF (no step-up in force), WATCHING (fewer than
 # STEP_MIN_SATURDAYS judged step-up Saturdays, none failing), PENDING (the
 # newest not yet a day + 24h old), DEGRADED (a step-up Saturday failed a
-# check, D1 included: consider the base back), HOLD (all pass but together
-# they made nothing over the level below, or nothing to compare against),
-# RAISE (STEP_MIN_SATURDAYS pass and made money over the level below: the
-# next rung, +STEP_NEXT_DELTA, is worth trying). The Saturday mult stacks on
-# the quiet hours (0-8 ET x3 since 10/05: x6 at x2, x7.5 at x2.5, x9 at x3);
+# check, D1 included: consider the base back), UNMEASURED (the newest
+# step-up Saturdays could not be judged -- a boosted book too thin, or a
+# level off its configuration -- so no RAISE / HOLD rests on older
+# Saturdays alone), HOLD (all pass but together they made nothing over the
+# level below, or nothing to compare against), RAISE (STEP_MIN_SATURDAYS
+# pass and made money over the level below: the next rung,
+# +STEP_NEXT_DELTA, is worth trying). The Saturday mult stacks on the quiet
+# hours (0-8 ET x3 since 10/05: x6 at x2, x7.5 at x2.5, x9 at x3);
 # TOTAL_SIZE_MULT_CAP trims only the deep-reference boost, never that.
 # ---------------------------------------------------------------------------
 
@@ -966,52 +1273,52 @@ STEP_RULE = ('Jack 2026-09-28: "keep an eye on if i should increase it even furt
              'after a few saturdays at 2x"')
 
 
-def saturday_day_mults(blocks: pd.DataFrame) -> dict:
-    """ET Saturday -> its day block's mean cycle-log hour_mult (NaN if none)."""
-    if blocks is None or blocks.empty:
-        return {}
-    d = blocks[(blocks["day_type"] == "Saturday") & (blocks["block"] == "day")]
-    return {r["et_date"]: float(r["hm"]) for _, r in d.iterrows()}
-
-
-def _level(m: float) -> float:
-    """A Saturday's multiplier level: its day-block hour_mult to the nearest
-    0.25 (x1.5 logs ~1.49, x2 ~1.98); a Saturday that ran part at one level
-    and part at another lands between levels and matches neither."""
-    return round(float(m) * 4.0) / 4.0
+def _span(sats) -> str:
+    """['2026-10-03', ..., '2026-10-31'] -> '10/03-10/31'; one -> '10/03'."""
+    sats = sorted(sats)
+    if not sats:
+        return "none"
+    return _md(sats[0]) if len(sats) == 1 else f"{_md(sats[0])}-{_md(sats[-1])}"
 
 
 def evaluate_stepup(blocks: pd.DataFrame, now_utc: datetime, through_et: str, base_mult: float,
-                    cur_mult: float) -> dict:
+                    cur_mult: float, levels: dict = None, books: dict = None) -> dict:
     """The step-up watch over gate_blocks-shaped rows: {"status", "reason",
     "base_mult" (the ungated Saturday knob), "cur_mult" (the step-up in
-    force), "prev_mult" (the level it is compared with: the highest below it
-    that ran), "next_mult", "saturdays" (judged at cur), "mature",
-    "prev_saturdays", "rows", "checks", "dollars" (D1's per-Saturday rows),
-    "d_net" / "d_rent" / "d_mo" (pooled over them, None when not judged)}."""
+    force), "prev_mult" (the level it is compared with: the highest
+    configured level below it that ran), "next_mult", "at_level" (every
+    Saturday configured at cur), "saturdays" (judged at cur), "mature",
+    "prev_saturdays", "unmeasured" (at cur: [{saturday, level, why}]),
+    "rows", "checks", "dollars" (D1's per-Saturday rows), "d_net" / "d_rent"
+    / "d_mo" (pooled over them, None when not judged)}. Levels are the
+    configured ones (`levels`, else configured_sat_level), never a measured
+    hour_mult."""
     out = dict(status="OFF", reason="", base_mult=base_mult, cur_mult=cur_mult, prev_mult=base_mult,
                next_mult=round(cur_mult + STEP_NEXT_DELTA, 2) if cur_mult else 0.0,
-               saturdays=[], mature=[], prev_saturdays=[], rows=[], checks=[],
+               saturdays=[], mature=[], prev_saturdays=[], at_level=[], unmeasured=[], rows=[], checks=[],
                dollars=[], d_net=None, d_rent=None, d_mo=None)
     if not cur_mult or cur_mult <= base_mult:
         out["reason"] = "no step-up in force"
         return out
-    lv = {s: _level(m) for s, m in saturday_day_mults(blocks).items() if s <= through_et and not _isnan(m)}
-    cur_lv = _level(cur_mult)
+    sats = set(books or {})
+    if blocks is not None and not blocks.empty:
+        sats |= (set(blocks["sat"]) if "sat" in blocks.columns
+                 else {d for d in set(blocks["et_date"]) if day_type(d) == "Saturday"})
+    lv = {s: round(float((levels or {}).get(s) or configured_sat_level(s, base_mult)), 2)
+          for s in sats if s <= through_et}
+    cur_lv = round(float(cur_mult), 2)
     lower = sorted({v for v in lv.values() if 1.0 < v < cur_lv})
-    prev_lv = lower[-1] if lower else _level(base_mult)
+    prev_lv = lower[-1] if lower else round(float(base_mult), 2)
     out["prev_mult"] = prev_lv
     cur_sats = sorted(s for s, v in lv.items() if v == cur_lv)
     prev_sats = sorted(s for s, v in lv.items() if v == prev_lv)
-
-    def only(sats):
-        return blocks[(blocks["day_type"] != "Saturday") | blocks["et_date"].isin(sats)]
-
-    none = dict(status="PENDING", reason="", saturdays=[], rows=[], checks=[])
-    g = evaluate_gate(only(cur_sats), now_utc, through_et, 1.0) if cur_sats else none
-    gp = evaluate_gate(only(prev_sats), now_utc, through_et, 1.0) if prev_sats else none
+    out["at_level"] = cur_sats
+    none = dict(status="PENDING", reason="", saturdays=[], rows=[], checks=[], unmeasured=[])
+    g = evaluate_gate(blocks, now_utc, through_et, base_mult, lv, books, only=set(cur_sats)) if cur_sats else none
+    gp = (evaluate_gate(blocks, now_utc, through_et, base_mult, lv, books, only=set(prev_sats))
+          if prev_sats else none)
     out.update(saturdays=list(g["saturdays"]), rows=g["rows"], checks=list(g["checks"]),
-               prev_saturdays=list(gp["saturdays"]))
+               prev_saturdays=list(gp["saturdays"]), unmeasured=list(g["unmeasured"]))
     out["mature"] = [s for s in g["saturdays"] if now_utc >= _saturday_end_utc(s) + timedelta(hours=24)]
     # D1, the step in dollars (2026-10-26; it replaced the per-contract
     # dilution test): each Saturday at the step-up against what the level
@@ -1026,15 +1333,35 @@ def evaluate_stepup(blocks: pd.DataFrame, now_utc: datetime, through_et: str, ba
     out["d_net"] = _nan_none(pooled["d_net"]) if pooled else None
     out["d_rent"] = _nan_none(pooled["d_rent"]) if pooled else None
     out["d_mo"] = _nan_none(pooled["d_mo"]) if pooled else None
+    # D1's sensitivity to its mark-out reference: the same rows with the
+    # level below's fills costing what their weekdays' did (ratio 1), shown
+    # beside the verdict, never judged
+    out["d_net_mo1"] = (_nan_none(sum(r["d_rent"] + r["mo"] - r["w_mo"] for r in d_rows)) if d_rows else None)
     x, xp, xn = f"x{cur_mult:g}", f"x{prev_lv:g}", f"x{out['next_mult']:g}"
     n, need = len(out["mature"]), STEP_MIN_SATURDAYS
     failed = [c for c in out["checks"] if c["ok"] is False]
-    if not g["saturdays"]:
+    um = {u["saturday"]: u["why"] for u in out["unmeasured"]}
+    trailing = []                                   # the newest Saturdays at cur that could not be judged
+    for s in reversed(cur_sats):
+        if s not in um:
+            break
+        trailing.insert(0, s)
+    if not cur_sats:
         out["status"], out["reason"] = "WATCHING", f"no Saturday at {x} yet"
     elif failed:
         out["status"] = "DEGRADED"
         out["reason"] = ("; ".join(f"{c['saturday']} {c['check']} ({c['detail']})" for c in failed)
                          + f" -- consider {xp} back")
+    elif trailing:
+        before = (f"the {n} judged before ({_span(out['mature'])}) made {_usd(out['d_net'])} together "
+                  f"against {xp} (modelled)" if n and out["d_net"] is not None else
+                  f"{n} judged before ({_span(out['mature'])})" if n else "none judged before")
+        out["status"], out["since"] = "UNMEASURED", trailing[0]
+        out["reason"] = (f"{len(trailing)} Saturday{'s' if len(trailing) != 1 else ''} at {x} not measured "
+                         f"since {_md(trailing[0])} (" + "; ".join(f"{_md(s)}: {um[s]}" for s in trailing)
+                         + f"); {before}")
+    elif not g["saturdays"]:
+        out["status"], out["reason"] = "WATCHING", f"no Saturday at {x} measured yet"
     elif n < need:
         out["status"] = "WATCHING"
         out["reason"] = (f"{n} of {need} Saturdays at {x} judged, none degrading"
@@ -1046,12 +1373,14 @@ def evaluate_stepup(blocks: pd.DataFrame, now_utc: datetime, through_et: str, ba
         out["reason"] = f"{n} Saturdays at {x} pass G2-G4, but no {xp} Saturday ran to measure the step in dollars"
     elif out["d_net"] <= D1_TOL_USD:
         out["status"] = "HOLD"
-        out["reason"] = (f"{n} Saturdays at {x} pass, but together they made {_usd(out['d_net'])} against {xp}: "
-                         f"the step bought nothing")
+        out["reason"] = (f"{n} Saturdays at {x} pass, but together they made {_usd(out['d_net'])} against {xp} "
+                         f"(modelled): the step bought nothing")
     else:
         out["status"] = "RAISE"
         out["reason"] = (f"{n} Saturdays at {x} pass G2-G4 and made {_usd(out['d_net'])} together against {xp} "
-                         f"(rent {_usd(out['d_rent'])}, mark-out {_usd(out['d_mo'])}): {xn} is worth trying")
+                         f"(modelled; rent {_usd(out['d_rent'])}, mark-out {_usd(out['d_mo'])}): {xn} is worth trying")
+    if um and not trailing:
+        out["reason"] += "; not measured: " + "; ".join(f"{_md(s)} {w}" for s, w in sorted(um.items()))
     return out
 
 
@@ -1094,14 +1423,33 @@ def gate_text(gate: dict, written: bool) -> list:
                  "mid inside 24h, cents per filled contract)")
     fams = gate.get("families") or []
     if fams:
-        lines.append(f"  who moved it, {fams[0]['saturday']} boosted hours by family (Sat | anchor weekdays, same hours):")
+        lines.append(f"  who moved it, {fams[0]['saturday']} boosted hours by family, dollars (Sat | a weekday, "
+                     f"same series and hours), the biggest Saturday-minus-weekday first:")
         for r in fams:
-            s, w = r["sat"], r["wk"]
-            wk = (f"rent {_g(w['rent_k'], '{:6.1f}')} fills/1k {_g(w['fills_k'], '{:5.2f}')} "
-                  f"mark {_g(w['mark'], '{:+6.2f}')} net {_g(w['net_k'])}" if w else "not quoted on the anchor weekdays")
-            lines.append(f"    {r['fam'][:26]:26} {r['share']:5.1f}% of ct-h  rent {_g(s['rent_k'], '{:6.1f}')} "
-                         f"fills/1k {_g(s['fills_k'], '{:5.2f}')} mark {_g(s['mark'], '{:+6.2f}')} net {_g(s['net_k'])}  |  {wk}")
+            lines.append(f"    {r['fam'][:26]:26} {r['share']:5.1f}% of ct-h  Sat rent ${r['rent']:,.0f} mark-out "
+                         f"{_usd(r['mo'])} net {_usd(r['net'])}  |  weekday rent ${r['w_rent']:,.0f} mark-out "
+                         f"{_usd(r['w_mo'])} net {_usd(r['w_net'])}  |  {_usd(r['diff'])}")
     return lines
+
+
+def d1_sensitivity(st: dict) -> str:
+    """ASCII: how much D1 rests on its mark-out reference -- the level below's
+    Saturday fills against their weekdays', from a handful of Saturdays."""
+    rows = (st or {}).get("dollars") or []
+    if not rows or st.get("d_net") is None or st.get("d_net_mo1") is None:
+        return ""
+    r0 = rows[0]
+    xp = f"x{r0['ref_mult']:g}"
+    return (f"D1 rests on its reference: on the {r0['n_refs']} {xp} Saturdays with weekdays to compare, the fills cost "
+            f"{r0['ratio_mo']:.2f}x their weekdays' and the rent ran {r0['ratio_rent']:.2f}x. With the {xp} fills "
+            f"costing what their weekdays' did (1x), the same {len(rows)} Saturdays made {_usd(st['d_net_mo1'])} against "
+            f"{xp} instead of {_usd(st['d_net'])}.")
+
+
+def drivers_lines(drivers: dict) -> list:
+    """ASCII: the worst families by Saturday mark-out on each failing Saturday."""
+    return [f"  {_md(s)}: " + "; ".join(f"{r['fam']} {_usd(r['mo'])} (a weekday {_usd(r['w_mo'])})" for r in rows)
+            for s, rows in sorted((drivers or {}).items()) if rows]
 
 
 def dollars_text(rows: list, total=None) -> list:
@@ -1146,11 +1494,14 @@ def stepup_text(st: dict) -> list:
 # rendering. One set of derived frames (_tables) feeds two renderers: the plain
 # text that goes to the console, the task log and the email's text part, and
 # the HTML email body. Jack 2026-09-21: "This email is hard to read, make it
-# more legible, clear, add tables instead of just raw text" -- the HTML was a
-# <pre> dump of DataFrame.to_string(); it is real tables now, with the
-# Saturday rows tinted, the pre-change baseline set directly under each
-# pooled day-type row with a delta row, and the column legend as a table
-# instead of a run-on sentence.
+# more legible, clear, add tables instead of just raw text" -- real tables
+# since. Jack 2026-11-30 ("help make ... email clearer and easier to read, and
+# tell me the takeaway", "Restyle + fix it"): laid out like the IMM's newer
+# morning emails (send_cheap_report, send_mlb_nights_report,
+# send_join_wait_report, send_comp_lead_monitor) -- the verdict first, one
+# dollar table for the boosted book, the step-up watch, what the measurement
+# cannot see, and only then the detail tables under "Details". The text part
+# keeps the same order.
 # ---------------------------------------------------------------------------
 
 FMT = {"days": "{:.0f}", "resting": "{:,.0f}", "rent$/d": "{:,.1f}", "fills/d": "{:,.0f}", "turnover": "{:.2f}",
@@ -1173,13 +1524,29 @@ DELTA_GOOD_POS = GOOD_POS | frozenset(("rent$/d", "rent/fill"))
 DAY_TYPES = ("Saturday", "Weekday", "Sunday")
 BASELINE_LABEL = "baseline Aug 8 – Sep 11"
 
-_FONT = "font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#222"
-_TD = "padding:4px 9px;border:1px solid #ddd;text-align:right;white-space:nowrap"
-_TDL = "padding:4px 9px;border:1px solid #ddd;text-align:left;white-space:nowrap"
-_TH = "padding:5px 9px;border:1px solid #ccc;text-align:right;background:#f0f0f0;font-weight:600;white-space:nowrap"
-_THL = "padding:5px 9px;border:1px solid #ccc;text-align:left;background:#f0f0f0;font-weight:600;white-space:nowrap"
-_SAT_BG = "#eaf2fb"          # Saturday rows: the multiplier's own day
-_MUTED = "#888"
+# the palette and type of the newer IMM emails (send_join_wait_report.py)
+INK, MUTED, LINE, GOOD, BAD, AMBER, BAND = ("#1f2328", "#59636e", "#d1d9e0", "#1a7f37", "#cf222e",
+                                            "#9a6700", "#f6f8fa")
+S_TD = f"padding:5px 8px;border-top:1px solid {LINE};font-size:13px;vertical-align:top"
+S_TH = (f"padding:5px 8px;border-bottom:2px solid {LINE};font-size:12px;color:{MUTED};font-weight:600;"
+        f"text-align:left")
+S_SMALL = f"color:{MUTED};font-size:11px"
+S_P = "margin:0 0 10px 0;font-size:13px"
+S_H3 = "margin:14px 0 4px 0;font-size:15px"
+S_H4 = "margin:12px 0 2px 0;font-size:13px"
+S_NOTE = f"margin:0 0 10px 0;color:{MUTED};font-size:12px"
+S_UL = "margin:4px 0 12px 0;padding-left:20px;font-size:13px"
+STATUS_COLOR = {"PASS": GOOD, "RAISE": GOOD, "HOLD": INK, "WATCHING": AMBER, "PENDING": AMBER,
+                "UNMEASURED": AMBER, "DEGRADED": BAD, "FAIL": BAD, "ERROR": BAD}
+# the detail tables (numbers right-aligned)
+_TD = f"padding:4px 8px;border-top:1px solid {LINE};font-size:12px;text-align:right;white-space:nowrap"
+_TDL = f"padding:4px 8px;border-top:1px solid {LINE};font-size:12px;text-align:left;white-space:nowrap"
+_TH = (f"padding:4px 8px;border-bottom:2px solid {LINE};font-size:11px;color:{MUTED};font-weight:600;"
+       f"text-align:right;white-space:nowrap")
+_THL = (f"padding:4px 8px;border-bottom:2px solid {LINE};font-size:11px;color:{MUTED};font-weight:600;"
+        f"text-align:left;white-space:nowrap")
+_SAT_BG = "#eef6ff"          # Saturday rows: the multiplier's own day
+_MUTED = MUTED
 
 
 def _isnan(v) -> bool:
@@ -1245,8 +1612,11 @@ def _knob_lines(through_et: str, html: bool = False):
     ASCII unless html -- see _hours_summary for why."""
     structural = sorted(imm.DAILY_SERIES_DYNAMIC)
     times, arrow = ("×", "→") if html else ("x", "->")
+    last = last_saturday(through_et)
     return [
-        ("Saturday multiplier", f"{times}{imm.SAT_SIZE_MULT:g} on Saturdays (ET), long-dated families only"),
+        ("Saturday multiplier", f"{times}{imm.SAT_SIZE_MULT:g} on Saturdays (ET), long-dated families only "
+                                f"(IMM_SAT_SIZE_MULT); last Saturday ({last}) configured "
+                                f"{times}{configured_sat_level(last):g}"),
         ("Saturday step-up", imm.sat_gate_summary()),
         ("Quiet hours", _quiet_hours_line(through_et, html)),
         ("Evening window", (f"{_hours_summary(dict(imm.EVENING_SIZE_MULTS), html)} (long-dated, not sports ladders)"
@@ -1255,33 +1625,304 @@ def _knob_lines(through_et: str, html: bool = False):
                             + "; kept out of the Saturday-level hour_mult read")),
         ("No multiplier", f"daily families: prefixes {', '.join(EXCL)} + {len(structural)} structural"
                           + (f" ({', '.join(structural)})" if structural else " (none yet)")),
+        ("Boosted book", f"a series carried a Saturday's size when its 10-23 ET mean hour_mult (evening hours out) "
+                         f"was >= {BOOST_FRAC:g} {times} the configured level; a Saturday with fewer than "
+                         f"{MIN_BOOSTED_SERIES} such series, or whose boosted book read more than {LEVEL_TOL:g} off "
+                         f"the level, is not measured"),
         ("Window", f"ET days {SINCE} {arrow} {through_et}; baseline 2026-08-08 {arrow} 2026-09-11 (before the multiplier)"),
     ]
 
 
 LEGEND = (
+    ("Boosted book", "the series that carried a Saturday's configured size that day (their 10-23 ET mean "
+                     "hour_mult at least 0.9 × it); the Saturday is set against THE SAME SERIES on its own week's "
+                     "weekdays, same hours. Books that ran ×1 leave both sides"),
+    ("Rent", "modelled reward accrual, est_frac × pool $/day per cycle. Pre-realization: credits ran "
+             "~1.2× modelled account-wide since Aug 1, ~2× on the mention family"),
+    ("24h mark-out", "the fills' value 24h later: the cycle-log mid then, else the settlement, else the last mid "
+                     "logged inside the 24h, against the fill price (+ = the fills gained, − = they cost)"),
+    ("Net", "rent + 24h mark-out, dollars"),
+    ("D1 (modelled)", "what the level below would have made that Saturday: the level-below Saturdays' "
+                      "Saturday ÷ weekday ratios of rent and of mark-out, applied to this Saturday's own weekdays. "
+                      "A counterfactual, not a measurement"),
     ("Resting cts", "mean own resting contracts (cycle-log `quoted`; one cycle = 1/cycles-that-day of a day)"),
-    ("Rent $/day", "modelled reward accrual, est_frac × pool $/day per cycle. Pre-realization: credits ran "
-                   "~1.2× modelled account-wide since Aug 1, ~2× on the mention family"),
+    ("Rent $/day", "rent per day, the whole group"),
     ("Fills/day", "own maker fills from the fills sink, contracts"),
     ("Turnover", "fills ÷ resting: contracts filled per resting contract-day"),
-    ("Rent/fill ¢", "rent per filled contract — the decision metric"),
+    ("Rent/fill ¢", "rent per filled contract"),
     ("Mark-out 24h ¢", "24h mark-out per filled contract from cycle-log mids, all fills — the early read, "
-                             "available the next day"),
+                       "available the next day"),
     ("Settled %", "share of filled contracts whose market has settled"),
     ("Loss/fill ¢", "settlement loss per filled contract on the settled subset; fills in on later runs as "
-                         "markets settle, so it only means something once Settled % is high"),
+                    "markets settle, so it only means something once Settled % is high"),
     ("Net/fill ¢", "Rent/fill − Loss/fill"),
-    ("Net/ct-day ¢", "rent per resting contract-day − Turnover × Loss/fill: what a size multiplier "
-                          "actually scales"),
-    ("Mult", "mean cycle-log hour_mult on the group's quoted rows from 10:00 ET on, outside every quiet "
-             "window — proof the multiplier was live (Saturday long-dated 1.5, everything else 1.0)"),
+    ("Net/ct-day ¢", "rent per resting contract-day − Turnover × Loss/fill"),
+    ("Mult", "mean cycle-log hour_mult on the group's quoted rows from 10:00 ET on, outside every quiet and "
+             "evening window and the sports ladders. The whole group: since November its ×1 books pull the "
+             "Saturday read under the configured level"),
 )
 
 
-# ---- plain text (console, task log, email text part) ------------------------
+# ---- the report: the boosted book in dollars, the summary, the takeaway -----
 
-def render(g: pd.DataFrame, through_et: str, gate: dict = None, written: bool = False, stepup: dict = None):
+def last_saturday(through_et: str) -> str:
+    """The newest ET Saturday on or before through_et."""
+    d = datetime.strptime(through_et, "%Y-%m-%d")
+    return (d - timedelta(days=(d.weekday() - 5) % 7)).strftime("%Y-%m-%d")
+
+
+def saturday_report(blocks: pd.DataFrame, books: dict, gate: dict, stepup: dict, now_utc: datetime) -> list:
+    """One row per Saturday the books or the gate know, oldest first: its
+    configured level, the boosted-book check, the share of the long-dated
+    book that carried it, its dollars against the same series on its
+    weekdays (saturday_usd), D1 against the level below (modelled), and
+    whether it was judged (`why` when not)."""
+    gate, stepup = gate or {}, stepup or {}
+    d1 = {r["saturday"]: r for r in gate.get("dollars") or []}
+    d1.update({r["saturday"]: r for r in stepup.get("dollars") or []})
+    um = {u["saturday"]: u["why"] for u in gate.get("unmeasured") or []}
+    judged = set(gate.get("saturdays") or [])
+    levels = dict(gate.get("levels") or {})
+    nan = float("nan")
+    rows = []
+    for s in sorted(set(books or {}) | judged | set(um)):
+        bk = (books or {}).get(s) or {}
+        usd = saturday_usd(blocks, s) if s in judged or s in (books or {}) else None
+        r = dict(saturday=s, level=float(levels.get(s) or bk.get("level") or configured_sat_level(s)),
+                 ran=bk.get("ran", nan), n_boosted=bk.get("n_boosted"), n_series=bk.get("n_series"),
+                 ct_share=bk.get("ct_share", nan), row_share=bk.get("row_share", nan),
+                 rent_share=bk.get("rent_share", nan), x1_top=bk.get("x1_top") or [], usd=usd, d1=d1.get(s),
+                 judged=s in judged, mature=now_utc >= _saturday_end_utc(s) + timedelta(hours=24),
+                 why=um.get(s, ""))
+        if usd:
+            r["net"] = usd["rent"] + usd["mo"]
+            r["w_net"] = usd["w_rent"] + usd["w_mo"]
+            r["diff"] = r["net"] - r["w_net"]
+        rows.append(r)
+    return rows
+
+
+def _summary_pool(rows: list, sats: list, label: str) -> dict:
+    """The summary row over `sats`: per-Saturday means over those judged,
+    mature and with weekdays to stand against."""
+    sel = [r for r in rows if r["saturday"] in set(sats)]
+    if not sel:
+        return None
+    ms = [r for r in sel if r["judged"] and r["mature"] and r.get("usd")]
+    out = dict(label=label, first=sel[0]["saturday"], last=sel[-1]["saturday"], of=len(sel), n=len(ms),
+               sats=[r["saturday"] for r in sel], measured=[r["saturday"] for r in ms],
+               pending=[r["saturday"] for r in sel if r["judged"] and not r["mature"]],
+               unmeasured=[(r["saturday"], r["why"]) for r in sel if not r["judged"]])
+    if ms:
+        avg = lambda f: sum(f(r) for r in ms) / len(ms)
+        out.update(rent=avg(lambda r: r["usd"]["rent"]), mo=avg(lambda r: r["usd"]["mo"]),
+                   w_rent=avg(lambda r: r["usd"]["w_rent"]), w_mo=avg(lambda r: r["usd"]["w_mo"]),
+                   ct_share=avg(lambda r: r["ct_share"]), rent_share=avg(lambda r: r["rent_share"]),
+                   row_share=avg(lambda r: r["row_share"]))
+        out["net"], out["w_net"] = out["rent"] + out["mo"], out["w_rent"] + out["w_mo"]
+        out["diff"] = out["net"] - out["w_net"]
+    return out
+
+
+def build_report(blocks, books, gate, stepup, now_utc, through_et, prev=None, last_email=None) -> dict:
+    """Everything the summary, the takeaway and the subject read: the
+    per-Saturday rows, the three summary pools (last Saturday, the last 4,
+    since the step-up in force), the level configured for the last Saturday,
+    last week's step-up on this measurement (`prev`: evaluate_stepup through
+    a week earlier) and last week's email subject (`last_email`: (sent date,
+    subject) from its sent marker)."""
+    rows = [r for r in saturday_report(blocks, books, gate, stepup, now_utc) if r["saturday"] <= through_et]
+    last = last_saturday(through_et)
+    level_last = configured_sat_level(last, (stepup or {}).get("base_mult"))
+    sats = [r["saturday"] for r in rows]
+    at = list((stepup or {}).get("at_level") or [])
+    if not at:                                      # no step-up in force: the run at the last level
+        at = [s for s in sats if abs(next(r["level"] for r in rows if r["saturday"] == s) - level_last) < 1e-9]
+    pools = dict(last=_summary_pool(rows, [last], "Last Saturday"),
+                 last4=_summary_pool(rows, sats[-4:], f"Last {min(4, len(sats))} Saturdays"),
+                 since=_summary_pool(rows, at, f"Since the x{level_last:g} step-up" if (stepup or {}).get("at_level")
+                             else f"Since x{level_last:g}"))
+    rep = dict(through_et=through_et, last_sat=last, level_last=level_last, rows=rows, pools=pools,
+               gate=gate or {}, stepup=stepup or {}, prev=prev, last_email=last_email)
+    rep["takeaway"] = takeaway(rep)
+    return rep
+
+
+def _verdict_head(rep) -> str:
+    """The verdict's first clause, ASCII."""
+    st, gate = rep["stepup"], rep["gate"]
+    x = f"x{rep['level_last']:g}"
+    s = st.get("status") or "OFF"
+    if s == "RAISE":
+        return f"Saturdays stay {x}, and x{st['next_mult']:g} looks worth trying."
+    if s == "HOLD":
+        return f"Saturdays stay {x}; no further step: {st.get('reason', '')}."
+    if s == "DEGRADED":
+        bad = [c for c in st.get("checks") or [] if c["ok"] is False and c["saturday"] != "pooled"]
+        sats = sorted({c["saturday"] for c in bad})
+        by = {}
+        for c in bad:
+            by.setdefault(c["check"].split()[0], set()).add(c["saturday"])
+        what = ", ".join(f"{k} on {len(v)}" for k, v in sorted(by.items()))
+        d, xp = st.get("d_net"), f"x{st['prev_mult']:g}"
+        return (f"By the step-up watch's rules {x} is DEGRADED: {len(sats)} of {len(st.get('saturdays') or [])} "
+                f"judged {x} Saturdays failed a check ({what})"
+                + (f", and together they made {_usd(d)} against {xp} (modelled)" if d is not None else "")
+                + f"; consider {xp} back.")
+    if s == "UNMEASURED":
+        first = st.get("since")
+        why = next((u["why"] for u in st.get("unmeasured") or [] if u["saturday"] == first), "")
+        return f"Saturdays stay {x}, but the step-up is not measured since {_md(first)} ({why})."
+    if s == "WATCHING":
+        return f"Saturdays stay {x}; the step-up watch is still collecting ({st.get('reason', '')})."
+    if s == "PENDING":
+        return f"Saturdays stay {x}; the newest Saturday is not a day + 24h old yet."
+    gs = gate.get("status")
+    if gs == "FAIL":
+        return f"The {x} re-check fails ({gate.get('reason', '')}); the verdict on file is not rewritten."
+    if gs == "PASS":
+        return f"Saturdays stay {x}: the re-check passes."
+    return f"Saturdays run {x}; the re-check is {str(gs or 'pending').lower()}."
+
+
+def takeaway(rep) -> list:
+    """The verdict in plain words (ASCII): [what to do and what the boosted
+    book made, what changed since last week]."""
+    x = f"x{rep['level_last']:g}"
+    p, last = rep["pools"].get("since"), rep["pools"].get("last")
+    one = _verdict_head(rep)
+    if p and p["n"]:
+        share = (f" ({last['ct_share']:.0f}% of last Saturday's long-dated contracts, {last['rent_share']:.0f}% of "
+                 f"its modelled rent; the rest did not carry it)" if last and last["n"] else "")
+        one += (f" On the series that carried {x}{share}, the {p['n']} Saturday{'s' if p['n'] != 1 else ''} measured "
+                f"since {_md(p['first'])} netted {_usd(p['net'])} a Saturday against {_usd(p['w_net'])} a weekday "
+                f"on the same series")
+        if last and last["n"]:
+            one += f"; last Saturday {_usd(last['net'])} against {_usd(last['w_net'])}"
+        one += " (modelled rent + 24h mark-out)."
+    elif last and last["unmeasured"]:
+        one += f" Last Saturday was not measured: {last['unmeasured'][0][1]}."
+    two = []
+    newest = rep["rows"][-1] if rep["rows"] else None
+    prev, st = rep.get("prev") or {}, rep["stepup"]
+    prev_through = (datetime.strptime(rep["through_et"], "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
+    if newest and newest["saturday"] > prev_through:
+        if newest["judged"] and newest.get("usd"):
+            two.append(f"{_md(newest['saturday'])} added ({_usd(newest['net'])} against {_usd(newest['w_net'])} a "
+                       f"weekday" + (f", {_usd(newest['d1']['d_net'])} over x{newest['d1']['ref_mult']:g} modelled"
+                                     if newest.get("d1") else "") + ")")
+        else:
+            two.append(f"{_md(newest['saturday'])} added, not measured ({newest['why'] or 'no weekdays to compare'})")
+    if prev and st and st.get("status") not in (None, "OFF"):
+        if prev.get("status") != st.get("status"):
+            two.append(f"the step-up watch read {prev.get('status')} through {_md(prev_through)} on this "
+                       f"measurement, {st['status']} now")
+        else:
+            two.append(f"the step-up verdict is unchanged ({st['status']})")
+    le = rep.get("last_email")
+    if le:
+        sent, subj = le
+        words = subj.split(" - ", 2)[-1] if subj.count(" - ") >= 2 else subj
+        two.append(f"last week's email said \"{words}\""
+                   + (" on the old whole-group read, which filed the November x2 Saturdays as x1.25 / x1.5"
+                      if sent < METHOD_FROM else ""))
+    two = ("Since last week: " + "; ".join(two) + ".") if two else ""
+    return [one] + ([two] if two else [])
+
+
+def verdict_words(st: dict, gate: dict, level: float) -> str:
+    """The subject's verdict in a few words."""
+    if st and st.get("status") not in (None, "OFF"):
+        x = f"x{st['cur_mult']:g}"
+        return {"RAISE": f"step-up: x{st['next_mult']:g} worth trying",
+                "DEGRADED": f"{x} DEGRADED: consider x{st['prev_mult']:g}",
+                "HOLD": f"{x} holds, no further step",
+                "UNMEASURED": f"step-up: not measured since {_md(st.get('since') or '0000-00-00')}",
+                "PENDING": f"{x} watch pending"}.get(st["status"],
+                                                     f"{x} watch {len(st.get('mature') or [])}/{STEP_MIN_SATURDAYS}")
+    gs = (gate or {}).get("status")
+    return {"PASS": f"x{level:g} holds", "FAIL": f"x{level:g} re-check FAIL",
+            "ERROR": "2x gate ERROR"}.get(gs, f"x{level:g} re-check pending")
+
+
+def stepup_subject(st: dict) -> str:
+    """The subject suffix: the verdict whenever a step-up is in force."""
+    if not st or st.get("status") == "OFF":
+        return ""
+    return " - " + verdict_words(st, None, st.get("cur_mult") or 0.0)
+
+
+def email_subject(through_et: str, level: float, gate: dict, written: bool, stepup: dict) -> str:
+    """IMM Saturday x{level configured for the last Saturday} tracker - through
+    {date} - {verdict in a few words}; a verdict file written this run leads."""
+    subject = f"IMM Saturday x{level:g} tracker - through {through_et}"
+    if written:
+        eff = imm.SAT_GATE_STATE.get("effective_from")
+        step = imm.gated_sat_mult(eff) if eff is not None else 0.0
+        subject += (f" - 2x gate PASS: x{step:g} on Saturdays from {eff.isoformat()}" if gate["status"] == "PASS" and step
+                    else f" - 2x gate {gate['status']}: Saturday stays x{imm.SAT_SIZE_MULT:g}")
+    elif (gate or {}).get("status") == "ERROR":
+        return subject + " - 2x gate ERROR"
+    return subject + " - " + verdict_words(stepup, gate, level)
+
+
+def _intro_text(through_et: str, html: bool = False) -> str:
+    """The one-paragraph intro: what the multiplier is and how it is read."""
+    times = "×" if html else "x"
+    eff = imm.SAT_GATE_STATE.get("effective_from")
+    step = imm.gated_sat_mult(eff) if eff is not None else 0.0
+    ran = (f"{times}{imm.SAT_SIZE_MULT:g} from {SAT_KNOB_FROM[5:7]}/{SAT_KNOB_FROM[8:]}"
+           + (f", {times}{step:g} since {eff:%m/%d} on the 2x gate's PASS" if step else ""))
+    return (f"The IMM sizes its long-dated markets up on Saturdays (ET): {ran}; the daily families stay {times}1. "
+            f"Each Monday this re-measures it on the series that carried the Saturday size, against the same series "
+            f"on their weekdays (since {METHOD_FROM[5:7]}/{METHOD_FROM[8:]}; the books that ran {times}1 used to dilute "
+            f"the read). Dollars are modelled rent plus the 24h mark-out of the fills. Report only: nothing here "
+            f"moves the bot.")
+
+
+def _pool_text(p) -> str:
+    if not p:
+        return "-"
+    head = f"{p['label']} ({_span(p['sats'])}" + (f", {p['n']} of {p['of']} measured" if p["n"] != p["of"] else "") + ")"
+    if not p["n"]:
+        why = "; ".join(f"{_md(s)} {w}" for s, w in p["unmeasured"]) or "pending"
+        return f"  {head}: not measured ({why})"
+    return (f"  {head}: Saturday rent ${p['rent']:,.0f} mark-out {_usd(p['mo'])} net {_usd(p['net'])} | "
+            f"weekday rent ${p['w_rent']:,.0f} mark-out {_usd(p['w_mo'])} net {_usd(p['w_net'])} | "
+            f"Saturday minus weekday {_usd(p['diff'])} | carried the level: {p['ct_share']:.0f}% of contracts, "
+            f"{p['rent_share']:.0f}% of rent, {p['row_share']:.0f}% of rows")
+
+
+def _x1_line(r: dict, html: bool = False) -> str:
+    """'KXDPRESPRIMARY x1 (60% of contracts), ...' for one Saturday."""
+    times = "×" if html else "x"
+    return ", ".join(f"{t['series']} {times}{_x(t['m']) if not _isnan(t['m']) else '?'} "
+                     f"({t['ct_share']:.0f}% of contracts, {t['rent_share']:.0f}% of rent)" for t in r["x1_top"])
+
+
+def saturdays_text(rows: list) -> list:
+    """ASCII lines for the per-Saturday table."""
+    if not rows:
+        return []
+    out = ["", "== each Saturday, boosted book (the series that carried its size vs the same series on its weekdays) =="]
+    for r in rows:
+        ran = "-" if _isnan(r["ran"]) else f"x{_x(r['ran'])}"
+        share = ("" if _isnan(r["ct_share"]) else
+                 f" {r['n_boosted']}/{r['n_series']} series, {r['ct_share']:.0f}% of contracts / {r['rent_share']:.0f}% of rent")
+        u = r.get("usd")
+        money = (f" Sat rent ${u['rent']:,.0f} mark-out {_usd(u['mo'])} net {_usd(r['net'])} vs weekday rent "
+                 f"${u['w_rent']:,.0f} mark-out {_usd(u['w_mo'])} net {_usd(r['w_net'])} ({_usd(r['diff'])})" if u else "")
+        d1 = (f" D1 {_usd(r['d1']['d_net'])} vs x{r['d1']['ref_mult']:g} (modelled)" if r.get("d1") else "")
+        status = ("judged" if r["judged"] and r["mature"] else "pending (mark-outs incomplete)" if r["judged"]
+                  else f"NOT MEASURED: {r['why']}")
+        out.append(f"  {r['saturday']} x{r['level']:g} (ran {ran}){share}.{money}{d1} [{status}]")
+    return out
+
+
+def render(g: pd.DataFrame, through_et: str, gate: dict = None, written: bool = False, stepup: dict = None,
+           report: dict = None):
+    """The plain-text part (console, task log, email): the HTML's order --
+    verdict, summary, step-up watch, what it cannot see, details. ASCII."""
     pd.set_option("display.width", 250)
 
     def table(df: pd.DataFrame) -> str:
@@ -1291,12 +1932,55 @@ def render(g: pd.DataFrame, through_et: str, gate: dict = None, written: bool = 
                 d[c] = d[c].map(lambda v: "-" if _isnan(v) else f.format(v))
         return d.to_string()
 
-    lines = []
-    lines.append(f"IMM Saturday multiplier tracker - through {through_et} (ET days since {SINCE})")
-    for label, value in _knob_lines(through_et):
-        lines.append(f"{label}: {value}")
+    level = report["level_last"] if report else configured_sat_level(last_saturday(through_et))
+    lines = [f"IMM Saturday x{level:g} tracker - through {through_et} (ET days since {SINCE})", _intro_text(through_et)]
+    if report:
+        lines += ["", "VERDICT: " + " ".join(report["takeaway"])]
+        lines += ["", "== the boosted book in dollars, per Saturday / per weekday (same series, same hours) =="]
+        for k in ("last", "last4", "since"):
+            lines.append(_pool_text(report["pools"].get(k)))
+        lines.append("  (rent = modelled accrual; mark-out = 24h; weekday = the mean of its own week's weekdays. "
+                     "A Saturday runs x2 against x1 on a weekday: this is what the Saturday earned, D1 below "
+                     "models what the step bought.)")
+    if stepup and stepup.get("status") != "OFF":
+        lines += ["", f"== step-up watch: x{stepup['cur_mult']:g} -> x{stepup['next_mult']:g}? =="]
+        lines.append(f"status: {stepup['status']}" + (f" - {stepup['reason']}" if stepup.get("reason") else ""))
+        lines += dollars_text(stepup.get("dollars") or [], stepup.get("d_net"))
+        sens = d1_sensitivity(stepup)
+        if sens:
+            lines.append(f"  {sens}")
+        drv = drivers_lines(stepup.get("drivers"))
+        if drv:
+            lines.append("  the worst families on the Saturdays that failed a check (24h mark-out on the boosted book):")
+            lines += ["  " + x for x in drv]
+        lines.append(f"  RAISE needs {STEP_MIN_SATURDAYS}+ judged x{stepup['cur_mult']:g} Saturdays, none failing "
+                     f"G2-G4 or D1, that together made more than x{stepup['prev_mult']:g} would have (D1, modelled); "
+                     f"HOLD when they pass but made nothing over it; DEGRADED on any failed check; UNMEASURED when the "
+                     f"newest could not be judged.")
+        how = stepup_how(stepup)
+        if how:
+            lines.append(f"  {how}")
+    if report:
+        lines += ["", "== what this can't see =="]
+        lr = next((r for r in report["rows"] if r["saturday"] == report["last_sat"]), None)
+        if lr and not _isnan(lr["ct_share"]):
+            lines.append(f"  last Saturday {100 - lr['ct_share']:.0f}% of the long-dated contracts ({100 - lr['rent_share']:.0f}% "
+                         f"of the modelled rent, {100 - lr['row_share']:.0f}% of the 10-23 ET rows) were on books that "
+                         f"did not carry x{lr['level']:g}; they sit out of both sides: {_x1_line(lr)}")
+        for r in report["rows"][-4:]:
+            if not _isnan(r["ct_share"]):
+                lines.append(f"  {r['saturday']}: {r['n_boosted']} of {r['n_series']} series carried it; did not: "
+                             f"{100 - r['ct_share']:.0f}% of contracts, {100 - r['row_share']:.0f}% of rows, "
+                             f"{100 - r['rent_share']:.0f}% of rent")
+        lines.append("  rent is modelled (paid ran ~1.2x); settlement P&L enters only G4 (settled fills); the daily "
+                     "families never take the multiplier and are the control group below.")
+    lines += ["", "==================== DETAILS ===================="]
     lines.append("cents per contract unless noted; rent = modelled accrual (pre-realization, ~1.2x paid account-wide, "
                  "~2x on mention); loss/fill = settlement loss on the settled subset; mo24 = 24h mark-out (all fills).")
+    for label, value in _knob_lines(through_et):
+        lines.append(f"{label}: {value}")
+    if report:
+        lines += saturdays_text(report["rows"])
     if gate:
         lines.extend(gate_text(gate, written))
     if stepup:
@@ -1308,7 +1992,8 @@ def render(g: pd.DataFrame, through_et: str, gate: dict = None, written: bool = 
     per_day = per_day.copy()
     per_day["et_date"] = per_day["et_date"] + np.where(per_day["partial"], "*", "")
     for grp in GROUPS:
-        lines.append(f"\n== per day: {grp.upper()} " + ("(the multiplier applies)" if grp == "long-dated" else "(daily families, no multiplier)") + " ==")
+        lines.append(f"\n== per day: {grp.upper()} " + ("(the whole group, x1 books included)" if grp == "long-dated"
+                                                       else "(daily families, no multiplier: the control)") + " ==")
         d = per_day[per_day["group"] == grp].drop(columns=["group", "partial"]).set_index(["et_date", "day_type"])
         lines.append(table(d))
     lines.append("\n(* partial day: fewer than 20 hours logged; kept out of the pooled rows)")
@@ -1317,8 +2002,8 @@ def render(g: pd.DataFrame, through_et: str, gate: dict = None, written: bool = 
         lines.append(table(pooled_m))
     lines.append("\n== baseline 2026-08-08..09-11 (before the multiplier; per-day means, same definitions) ==")
     lines.append(table(base))
-    lines.append("\nread it as: long-dated Saturday rent/fill and net/ct-day vs the baseline row, with turnover the "
-                 "reason either moved; loss/fill only means something once settled% is high, mo24 is the early read.")
+    lines.append("\nthe whole-group per-contract columns read diluted since November (the x1 books hold most "
+                 "contracts); the boosted book above is the Saturday read.")
     return "\n".join(lines)
 
 
@@ -1343,7 +2028,7 @@ def _colour(col: str, v, text: str, delta: bool = False) -> str:
         return text
     good = v > 0.005 if col in good_pos else v < -0.005
     bad = v < -0.005 if col in good_pos else v > 0.005
-    return f'<span style="color:{"#0a7a2f" if good else ("#c0392b" if bad else "#777")}">{text}</span>'
+    return f'<span style="color:{GOOD if good else (BAD if bad else MUTED)}">{text}</span>'
 
 
 def _cell(col: str, v, style: str = _TD, signed: bool = False) -> str:
@@ -1353,7 +2038,7 @@ def _cell(col: str, v, style: str = _TD, signed: bool = False) -> str:
 
 def _html_table(head, rows) -> str:
     """head: [(label, left_aligned)], rows: [(row_style, [cell_html, ...])]."""
-    h = ['<table style="border-collapse:collapse;margin:6px 0 14px">', "<tr>"]
+    h = ['<table style="border-collapse:collapse;margin:4px 0 14px">', "<tr>"]
     for label, left in head:
         h.append(f'<th style="{_THL if left else _TH}">{label}</th>')
     h.append("</tr>")
@@ -1363,9 +2048,30 @@ def _html_table(head, rows) -> str:
     return "".join(h)
 
 
+def _small(s) -> str:
+    return f'<br><span style="{S_SMALL}">{s}</span>' if s else ""
+
+
+def _col(x, bold: bool = False) -> str:
+    """Signed dollars, green / red by sign."""
+    x = round(float(x), 2) + 0.0
+    s = f'<span style="color:{INK if abs(x) < 0.5 else GOOD if x > 0 else BAD}">{_esc(_usd(x))}</span>'
+    return f"<b>{s}</b>" if bold else s
+
+
+def _tbl(head, rows, right=()) -> str:
+    """A table like the newer IMM emails'; `right`: column indexes set right."""
+    th = "".join(f'<th style="{S_TH}{";text-align:right" if i in right else ""}">{h}</th>' for i, h in enumerate(head))
+    out = []
+    for r in rows:
+        out.append("<tr>" + "".join(f'<td style="{S_TD}{";text-align:right;white-space:nowrap" if i in right else ""}">'
+                                    f'{x}</td>' for i, x in enumerate(r)) + "</tr>")
+    return f'<table style="border-collapse:collapse;margin:6px 0 10px 0"><tr>{th}</tr>{"".join(out)}</table>'
+
+
 def _headline_table(pooled_m: pd.DataFrame, base: pd.DataFrame, grp: str) -> str:
     """Pooled day-type rows since SINCE with the baseline row and a delta row
-    directly under each -- the comparison the email exists to make."""
+    directly under each."""
     head = [("Day type", True), ("Period", True), ("Days", False)] + [(LABELS[c], False) for c in METRICS]
     rows = []
     for dt in DAY_TYPES:
@@ -1413,192 +2119,285 @@ def _per_day_table(per_day: pd.DataFrame, grp: str) -> str:
     return _html_table(head, rows)
 
 
-def _gate_html(gate: dict, written: bool) -> str:
-    """The x2 gate: status line, per-(Saturday, block) rates against the
-    weekday anchor, then every check."""
-    colour = {"PASS": "#0a7a2f", "FAIL": "#c0392b"}.get(gate["status"], "#b36b00")
-    h = ['<div style="font-size:15px;font-weight:600;margin-top:6px">2× gate</div>',
-         f'<div style="color:{_MUTED};margin:2px 0 4px">{_esc(GATE_RULE)}. Judged in dollars (D1, since '
-         f'2026-10-26): each Saturday against what the level below would have made that day, from the '
-         f'level-below Saturdays\' rent and 24h mark-out against their own weekdays. The per-block rates '
-         f'(net = modelled rent − 24h mark-out cost, ¢ per 1,000 resting contract-hours, against the same '
-         f'block on its own week\'s weekdays) are shown for context; they fall whenever size rises.</div>',
-         f'<div style="margin:2px 0 6px"><span style="color:{colour};font-weight:600">{_esc(gate["status"])}</span>'
-         + (" — verdict written this run" if written else "")
-         + (f' <span style="color:{_MUTED}">— {_esc(gate["reason"])}</span>' if gate.get("reason") else "")
-         + "</div>"]
-    if gate.get("rows"):
-        head = [("Saturday", True), ("Block", True), ("Hours", False), ("Sat net", False), ("Weekday net", False),
-                ("Sat rent", False), ("Weekday rent", False), ("Sat fills/1k", False), ("Weekday fills/1k", False),
-                ("Sat mark-out ¢", False), ("Weekday mark-out ¢", False), ("Anchor", True)]
-        rows = []
-        for r in gate["rows"]:
-            s, w = r["sat"], r["wk"]
-            num = lambda v, f="{:.1f}": _esc("–" if _isnan(v) else f.format(v))
-            cells = [f'<td style="{_TDL}">{r["saturday"]}</td>', f'<td style="{_TDL}">{block_label(r["block"], r["saturday"])}</td>',
-                     f'<td style="{_TD}">{r["hours"]}</td>',
-                     f'<td style="{_TD};font-weight:600">{num(s["net_k"])}</td>', f'<td style="{_TD}">{num(w["net_k"])}</td>',
-                     f'<td style="{_TD}">{num(s["rent_k"])}</td>', f'<td style="{_TD}">{num(w["rent_k"])}</td>',
-                     f'<td style="{_TD}">{num(s["fills_k"], "{:.2f}")}</td>', f'<td style="{_TD}">{num(w["fills_k"], "{:.2f}")}</td>',
-                     f'<td style="{_TD}">{num(s["mark"], "{:+.2f}")}</td>', f'<td style="{_TD}">{num(w["mark"], "{:+.2f}")}</td>',
-                     f'<td style="{_TDL};color:{_MUTED}">{_esc(r["anchor"])}</td>']
-            rows.append((f"background:{_SAT_BG}", cells))
-        h.append(_html_table(head, rows))
-    if gate.get("dollars"):
-        h.append(f'<div style="font-size:14px;font-weight:600">In dollars (D1)</div>')
-        h.append(_dollars_html(gate["dollars"]))
-    if gate.get("checks"):
-        rows = []
-        for c in gate["checks"]:
-            res, col = (("ok", "#0a7a2f") if c["ok"] is True else (("FAIL", "#c0392b") if c["ok"] is False
-                                                                   else ("not judged", _MUTED)))
-            rows.append(("", [f'<td style="{_TDL}">{_esc(c["check"])}</td>', f'<td style="{_TDL}">{_esc(c["saturday"])}</td>',
-                              f'<td style="{_TDL};color:{col};font-weight:600">{res}</td>',
-                              f'<td style="{_TDL};white-space:normal">{_esc(c["detail"])}</td>']))
-        h.append(_html_table([("Check", True), ("Saturday", True), ("Result", True), ("Detail", True)], rows))
-    fams = gate.get("families") or []
-    if fams:
-        num = lambda v, f="{:.1f}": _esc("–" if (v is None or _isnan(v)) else f.format(v))
-        h.append(f'<div style="font-size:14px;font-weight:600">Who moved it — {fams[0]["saturday"]} boosted hours by family</div>'
-                 f'<div style="color:{_MUTED};margin:2px 0 4px">Informational: the checks judge the whole long-dated '
-                 f'book. Anchor = the same hours on its weekdays.</div>')
-        head = [("Family", True), ("Share of ct-h %", False), ("Sat rent", False), ("Sat fills/1k", False),
-                ("Sat mark-out ¢", False), ("Sat net", False), ("Weekday rent", False), ("Weekday net", False)]
-        rows = []
-        for r in fams:
-            s, w = r["sat"], r["wk"] or {}
-            rows.append(("", [f'<td style="{_TDL}">{_esc(r["fam"])}</td>', f'<td style="{_TD}">{num(r["share"])}</td>',
-                              f'<td style="{_TD}">{num(s["rent_k"])}</td>', f'<td style="{_TD}">{num(s["fills_k"], "{:.2f}")}</td>',
-                              f'<td style="{_TD}">{num(s["mark"], "{:+.2f}")}</td>', f'<td style="{_TD};font-weight:600">{num(s["net_k"])}</td>',
-                              f'<td style="{_TD}">{num(w.get("rent_k"))}</td>', f'<td style="{_TD}">{num(w.get("net_k"))}</td>']))
-        h.append(_html_table(head, rows))
-    return "".join(h)
+def _status_span(status: str) -> str:
+    return f'<b style="color:{STATUS_COLOR.get(status, INK)}">{_esc(status)}</b>'
 
 
-def _dollars_html(rows: list) -> str:
-    """D1's per-Saturday dollars as a table."""
-    head = [("Saturday", True), ("Level", True), ("Rent $", False), ("Rent at the level below $", False),
-            ("Mark-out $", False), ("Mark-out at the level below $", False), ("Made over the level below", False)]
+def _checks_html(checks: list) -> str:
+    rows = []
+    for c in checks:
+        res, col = (("ok", GOOD) if c["ok"] is True else (("FAIL", BAD) if c["ok"] is False else ("not judged", MUTED)))
+        rows.append(("", [f'<td style="{_TDL}">{_esc(c["check"])}</td>', f'<td style="{_TDL}">{_esc(c["saturday"])}</td>',
+                          f'<td style="{_TDL};color:{col};font-weight:600">{res}</td>',
+                          f'<td style="{_TDL};white-space:normal">{_esc(c["detail"])}</td>']))
+    return _html_table([("Check", True), ("Saturday", True), ("Result", True), ("Detail", True)], rows)
+
+
+def _block_rows_html(rows: list, fills: bool = True) -> str:
+    """Per (Saturday, boosted block) rates against the weekday anchor."""
+    head = [("Saturday", True), ("Block", True), ("Hours", False), ("Sat net", False), ("Weekday net", False),
+            ("Sat rent", False), ("Weekday rent", False)]
+    if fills:
+        head += [("Sat fills/1k", False), ("Weekday fills/1k", False)]
+    head += [("Sat mark-out ¢", False), ("Weekday mark-out ¢", False), ("Anchor", True)]
     out = []
+    num = lambda v, f="{:.1f}": _esc("–" if _isnan(v) else f.format(v))
     for r in rows:
-        col = "#0a7a2f" if r["d_net"] >= 0 else "#c0392b"
-        out.append((f"background:{_SAT_BG}", [
-            f'<td style="{_TDL}">{r["saturday"]}</td>',
-            f'<td style="{_TDL}">×{r["mult"]:g} vs ×{r["ref_mult"]:g}</td>',
-            f'<td style="{_TD}">{r["rent"]:,.0f}</td>', f'<td style="{_TD}">{r["cf_rent"]:,.0f}</td>',
-            f'<td style="{_TD}">{_esc(_usd(r["mo"]))}</td>', f'<td style="{_TD}">{_esc(_usd(r["cf_mo"]))}</td>',
-            f'<td style="{_TD};font-weight:600;color:{col}">{_esc(_usd(r["d_net"]))}</td>']))
+        s, w = r["sat"], r["wk"]
+        cells = [f'<td style="{_TDL}">{r["saturday"]}</td>',
+                 f'<td style="{_TDL}">{block_label(r["block"], r["saturday"])}</td>',
+                 f'<td style="{_TD}">{r["hours"]}</td>',
+                 f'<td style="{_TD};font-weight:600">{num(s["net_k"])}</td>', f'<td style="{_TD}">{num(w["net_k"])}</td>',
+                 f'<td style="{_TD}">{num(s["rent_k"])}</td>', f'<td style="{_TD}">{num(w["rent_k"])}</td>']
+        if fills:
+            cells += [f'<td style="{_TD}">{num(s["fills_k"], "{:.2f}")}</td>',
+                      f'<td style="{_TD}">{num(w["fills_k"], "{:.2f}")}</td>']
+        cells += [f'<td style="{_TD}">{num(s["mark"], "{:+.2f}")}</td>', f'<td style="{_TD}">{num(w["mark"], "{:+.2f}")}</td>',
+                  f'<td style="{_TDL};color:{_MUTED}">{_esc(r["anchor"])}</td>']
+        out.append((f"background:{_SAT_BG}", cells))
     return _html_table(head, out)
 
 
-def _stepup_html(st: dict) -> str:
-    """The step-up watch: verdict, the dilution ratio, the step-up Saturdays'
-    blocks against their weekdays, every check, and how to act."""
-    if not st or st.get("status") == "OFF":
-        return ""
-    colour = {"RAISE": "#0a7a2f", "DEGRADED": "#c0392b"}.get(st["status"], "#b36b00")
-    num = lambda v, f="{:.1f}": _esc("–" if (v is None or _isnan(v)) else f.format(v))
-    x, xb, xn = f"×{st['cur_mult']:g}", f"×{st['prev_mult']:g}", f"×{st['next_mult']:g}"
-    h = [f'<div style="font-size:15px;font-weight:600;margin-top:10px">Step-up watch: {x} → {xn}?</div>',
-         f'<div style="color:{_MUTED};margin:2px 0 4px">{_esc(STEP_RULE)}. Report only — the bot\'s multiplier '
-         f'never moves on this. Each Saturday at {x} gets the 2× gate\'s checks against its own weekdays, and '
-         f'D1 in dollars against what {xb} would have made that day; after {STEP_MIN_SATURDAYS} of them, RAISE '
-         f'needs them to have made money together over {xb}.</div>',
-         f'<div style="margin:2px 0 6px"><span style="color:{colour};font-weight:600">{_esc(st["status"])}</span>'
-         + (f' <span style="color:{_MUTED}">— {_esc(st["reason"])}</span>' if st.get("reason") else "") + "</div>"]
-    d = st.get("d_net")
-    kv = [(f"Saturdays at {x}", ", ".join(st["saturdays"]) or "none yet"),
-          (f"Saturdays at {xb} (comparison)", ", ".join(st["prev_saturdays"]) or "none"),
-          (f"Made over {xb}, together", "not judged yet" if d is None else
-           f"{_usd(d)} (rent {_usd(st['d_rent'])}, mark-out {_usd(st['d_mo'])})")]
-    h.append('<table style="border-collapse:collapse;margin:4px 0 10px">')
-    for label, value in kv:
-        h.append(f'<tr><td style="{_TDL};color:{_MUTED}">{_esc(label)}</td>'
-                 f'<td style="{_TDL};white-space:normal">{_esc(value)}</td></tr>')
-    h.append("</table>")
-    if st.get("dollars"):
-        h.append(_dollars_html(st["dollars"]))
-    if st.get("rows"):
-        head = [("Saturday", True), ("Block", True), ("Hours", False), ("Sat net", False), ("Weekday net", False),
-                ("Sat rent", False), ("Weekday rent", False), ("Sat mark-out ¢", False), ("Weekday mark-out ¢", False)]
-        rows = []
-        for r in st["rows"]:
-            s, w = r["sat"], r["wk"]
-            rows.append((f"background:{_SAT_BG}", [
-                f'<td style="{_TDL}">{r["saturday"]}</td>', f'<td style="{_TDL}">{block_label(r["block"], r["saturday"])}</td>',
-                f'<td style="{_TD}">{r["hours"]}</td>', f'<td style="{_TD};font-weight:600">{num(s["net_k"])}</td>',
-                f'<td style="{_TD}">{num(w["net_k"])}</td>', f'<td style="{_TD}">{num(s["rent_k"])}</td>',
-                f'<td style="{_TD}">{num(w["rent_k"])}</td>', f'<td style="{_TD}">{num(s["mark"], "{:+.2f}")}</td>',
-                f'<td style="{_TD}">{num(w["mark"], "{:+.2f}")}</td>']))
-        h.append(_html_table(head, rows))
-    if st.get("checks"):
-        rows = []
-        for c in st["checks"]:
-            res, col = (("ok", "#0a7a2f") if c["ok"] is True else (("FAIL", "#c0392b") if c["ok"] is False
-                                                                   else ("not judged", _MUTED)))
-            rows.append(("", [f'<td style="{_TDL}">{_esc(c["check"])}</td>', f'<td style="{_TDL}">{_esc(c["saturday"])}</td>',
-                              f'<td style="{_TDL};color:{col};font-weight:600">{res}</td>',
-                              f'<td style="{_TDL};white-space:normal">{_esc(c["detail"])}</td>']))
-        h.append(_html_table([("Check", True), ("Saturday", True), ("Result", True), ("Detail", True)], rows))
-    how = stepup_how(st)
-    if how:
-        h.append(f'<div style="margin:2px 0 10px;font-weight:600">{_esc(how)}</div>')
+def _gate_html(gate: dict, written: bool) -> str:
+    """The x2 gate re-check: status line, per-(Saturday, block) rates against
+    the weekday anchor, D1, every check, and who moved the newest Saturday."""
+    h = [f'<h4 style="{S_H4}">2× gate re-check</h4>',
+         f'<p style="{S_NOTE}">{_esc(GATE_RULE)}. Judged in dollars (D1, since 2026-10-26): each Saturday against '
+         f'what the level below would have made that day (modelled), plus G2 (net positive), G3 (mark-out within '
+         f'{GATE_MARKOUT_TOL_C:g}¢ of its weekdays) and G4 (settled fills). The per-block rates (net = modelled '
+         f'rent − 24h mark-out cost, ¢ per 1,000 resting contract-hours, against the same block on its own week\'s '
+         f'weekdays) are shown for context; they fall whenever size rises.</p>',
+         f'<p style="{S_P}">{_status_span(gate["status"])}'
+         + (" — verdict written this run" if written else "")
+         + (f' <span style="color:{_MUTED}">— {_esc(gate["reason"])}</span>' if gate.get("reason") else "")
+         + "</p>"]
+    if gate.get("rows"):
+        h.append(_block_rows_html(gate["rows"]))
+    if gate.get("dollars"):
+        h.append(f'<p style="{S_NOTE}">In dollars (D1, modelled):</p>')
+        h.append(_dollars_html(gate["dollars"]))
+    if gate.get("checks"):
+        h.append(_checks_html(gate["checks"]))
+    fams = gate.get("families") or []
+    if fams:
+        h.append(f'<h4 style="{S_H4}">Who moved it — {fams[0]["saturday"]} boosted hours by family</h4>'
+                 f'<p style="{S_NOTE}">Informational: the checks judge the whole boosted book. Weekday = the mean of '
+                 f'its anchor weekdays, same series and hours. The biggest Saturday-minus-weekday first.</p>')
+        rows = [[_esc(r["fam"]), f'{r["share"]:.1f}%', f'${r["rent"]:,.0f}', _col(r["mo"]), _col(r["net"], True),
+                 f'${r["w_rent"]:,.0f}', _col(r["w_mo"]), _col(r["w_net"]), _col(r["diff"], True)] for r in fams]
+        h.append(_tbl(["family", "share of ct-h", "Sat rent", "Sat 24h mark-out", "Sat net", "weekday rent",
+                       "weekday mark-out", "weekday net", "Sat − weekday"], rows, right=set(range(1, 9))))
     return "".join(h)
 
 
-def stepup_subject(st: dict) -> str:
-    """The subject suffix: the verdict whenever a step-up is in force."""
+def _dollars_html(rows: list, total=None) -> str:
+    """D1's per-Saturday dollars as a table (modelled)."""
+    head = ["Saturday", "level", "made over the level below", "rent", "rent at the level below", "24h mark-out",
+            "mark-out at the level below"]
+    out = []
+    for r in rows:
+        out.append([_esc(r["saturday"]), f'×{r["mult"]:g} vs ×{r["ref_mult"]:g}', _col(r["d_net"], True),
+                    f'${r["rent"]:,.0f}', f'${r["cf_rent"]:,.0f}', _col(r["mo"]), _col(r["cf_mo"])])
+    if total is not None:
+        out.append(["<b>Together</b>", "", _col(total, True), "", "", "", ""])
+    return _tbl(head, out, right={2, 3, 4, 5, 6})
+
+
+def _stepup_html(st: dict) -> str:
+    """The step-up section: verdict, dollars against the level below (D1,
+    modelled), what would make it RAISE / HOLD, and how to act."""
     if not st or st.get("status") == "OFF":
         return ""
-    x, n = f"x{st['cur_mult']:g}", len(st.get("mature") or [])
-    return {"RAISE": f" - step-up: x{st['next_mult']:g} worth trying",
-            "DEGRADED": f" - {x} DEGRADED: consider x{st['prev_mult']:g}",
-            "HOLD": f" - {x} HOLD (no further step)",
-            "PENDING": f" - {x} watch pending"}.get(st["status"], f" - {x} watch {n}/{STEP_MIN_SATURDAYS}")
+    x, xb, xn = f"×{st['cur_mult']:g}", f"×{st['prev_mult']:g}", f"×{st['next_mult']:g}"
+    h = [f'<h3 style="{S_H3}">Step-up watch: {x} → {xn}?</h3>',
+         f'<p style="{S_P}">{_status_span(st["status"])}'
+         + (f' — {_esc(st["reason"])}' if st.get("reason") else "") + "</p>"]
+    d = st.get("d_net")
+    h.append(f'<p style="{S_P}">Saturdays judged at {x}: {_esc(_span(st["saturdays"]))} '
+             f'({len(st["saturdays"])} of {len(st.get("at_level") or [])} configured); against {xb}: '
+             f'{_esc(_span(st["prev_saturdays"]))}. Made over {xb}, together: '
+             + ("not judged yet" if d is None else f'{_col(d, True)} (rent {_col(st["d_rent"])}, mark-out '
+                                                   f'{_col(st["d_mo"])})') + ".</p>")
+    if st.get("dollars"):
+        h.append(_dollars_html(st["dollars"], d))
+    drv = [(s, rows) for s, rows in sorted((st.get("drivers") or {}).items()) if rows]
+    if drv:
+        h.append(f'<p style="{S_P}">The worst families on the Saturdays that failed a check (24h mark-out on the '
+                 f'boosted book; a weekday\'s in brackets):</p><ul style="{S_UL}">'
+                 + "".join(f'<li style="margin:2px 0"><b>{_md(s)}</b>: '
+                           + "; ".join(f'{_esc(r["fam"])} {_col(r["mo"])} ({_col(r["w_mo"])})' for r in rows)
+                           + "</li>" for s, rows in drv) + "</ul>")
+    sens = d1_sensitivity(st)
+    if sens:
+        h.append(f'<p style="{S_P}">{_esc(sens)}</p>')
+    h.append(f'<p style="{S_NOTE}">D1 is a modelled counterfactual: the {xb} Saturdays\' rent and mark-out against '
+             f'their own weekdays, applied to each {x} Saturday\'s weekdays, is what {xb} would have made that day. '
+             f'RAISE needs {STEP_MIN_SATURDAYS}+ judged {x} Saturdays, none failing G2–G4 or D1, that together made '
+             f'more than {xb} would have; HOLD when they pass but made nothing over it; DEGRADED on any failed check; '
+             f'UNMEASURED when the newest could not be judged. Report only: the bot\'s multiplier never moves on '
+             f'this.</p>')
+    how = stepup_how(st)
+    if how:
+        h.append(f'<p style="{S_P};font-weight:600">{_esc(how)}</p>')
+    return "".join(h)
+
+
+def _summary_html(rep: dict) -> str:
+    """The one summary table: the boosted book in dollars."""
+    rows = []
+    for k in ("last", "last4", "since"):
+        p = rep["pools"].get(k)
+        if not p:
+            continue
+        lab = f'<b>{_esc(p["label"])}</b>' + _small(
+            _esc(_span(p["sats"])) + (f'; {p["n"]} of {p["of"]} measured' if p["n"] != p["of"] else "")
+            + ("; per Saturday" if len(p["sats"]) > 1 else ""))
+        if not p["n"]:
+            why = "; ".join(f"{_md(s)} {w}" for s, w in p["unmeasured"]) or "mark-outs pending"
+            rows.append([lab, f'<span style="color:{AMBER}">not measured</span>' + _small(_esc(why)),
+                         "", "", "", "", "", "", ""])
+            continue
+        rows.append([lab, f'${p["rent"]:,.0f}', _col(p["mo"]), _col(p["net"], True),
+                     f'${p["w_rent"]:,.0f}', _col(p["w_mo"]), _col(p["w_net"], True), _col(p["diff"], True),
+                     f'{p["ct_share"]:.0f}% of contracts' + _small(f'{p["rent_share"]:.0f}% of rent, '
+                                                                   f'{p["row_share"]:.0f}% of rows')])
+    x = f"×{rep['level_last']:g}"
+    return _tbl(["", "Saturday rent", "24h mark-out", "Saturday net", "weekday rent", "24h mark-out",
+                 "weekday net", "Saturday − weekday", f"book that carried {x}"], rows, right={1, 2, 3, 4, 5, 6, 7})
+
+
+def _cant_see_html(rep: dict) -> str:
+    """What the measurement leaves out: the books that ran x1, and the rest."""
+    h = [f'<h3 style="{S_H3}">What this can\'t see</h3>']
+    lr = next((r for r in rep["rows"] if r["saturday"] == rep["last_sat"]), None)
+    if lr and not _isnan(lr["ct_share"]):
+        h.append(f'<p style="{S_P}">Last Saturday {100 - lr["ct_share"]:.0f}% of the long-dated contracts quoted '
+                 f'({100 - lr["rent_share"]:.0f}% of the modelled rent, {100 - lr["row_share"]:.0f}% of the '
+                 f'10–23 ET rows) were on books that did not carry ×{lr["level"]:g}; they sit out of both sides. '
+                 f'The biggest: {_esc(_x1_line(lr, html=True))}.</p>')
+    rows = []
+    for r in rep["rows"][-4:]:
+        if _isnan(r["ct_share"]):
+            continue
+        rows.append([_esc(r["saturday"]), f'{r["n_boosted"]} of {r["n_series"]}', f'{100 - r["ct_share"]:.0f}%',
+                     f'{100 - r["row_share"]:.0f}%', f'{100 - r["rent_share"]:.0f}%',
+                     _esc(", ".join(t["series"] for t in r["x1_top"][:4]))])
+    if rows:
+        h.append(_tbl(["Saturday", "series that carried it", "did not: contracts", "rows", "rent",
+                       "biggest that did not"], rows, right={1, 2, 3, 4}))
+    h.append(f'<p style="{S_NOTE}">Also outside it: rent is modelled (paid ran ~1.2× modelled); settlement P&amp;L '
+             f'enters only G4 (the settled fills); the daily families (gas, diesel, rain, temperature and the '
+             f'structural dailies) never take the multiplier and are the control group in the details.</p>')
+    return "".join(h)
+
+
+def _saturdays_html(rows: list) -> str:
+    """Details: every Saturday's boosted book."""
+    out = []
+    for r in rows:
+        ran = "–" if _isnan(r["ran"]) else f"×{_x(r['ran'])}"
+        status = (f'<span style="color:{GOOD}">judged</span>' if r["judged"] and r["mature"] else
+                  f'<span style="color:{AMBER}">pending</span>' if r["judged"] else
+                  f'<span style="color:{AMBER}">not measured</span>' + _small(_esc(r["why"])))
+        share = ("–" if _isnan(r["ct_share"]) else
+                 f'{r["n_boosted"]} of {r["n_series"]}' + _small(f'{r["ct_share"]:.0f}% of contracts, '
+                                                                f'{r["rent_share"]:.0f}% of rent'))
+        u = r.get("usd")
+        parts = lambda rent, mo: _small(f'rent ${rent:,.0f}, mark-out {_esc(_usd(mo))}')
+        out.append([_esc(r["saturday"]), f'×{r["level"]:g}', ran, share,
+                    _col(r["net"], True) + parts(u["rent"], u["mo"]) if u else "–",
+                    _col(r["w_net"]) + parts(u["w_rent"], u["w_mo"]) if u else "–",
+                    _col(r["diff"]) if u else "–",
+                    (_col(r["d1"]["d_net"]) + _small(f'vs ×{r["d1"]["ref_mult"]:g}')) if r.get("d1") else "–",
+                    status])
+    return _tbl(["Saturday", "configured", "ran (check)", "series that carried it", "Saturday net",
+                 "weekday net", "Saturday − weekday", "D1 (modelled)", ""], out, right={4, 5, 6, 7})
 
 
 def render_html(g: pd.DataFrame, through_et: str, gate: dict = None, written: bool = False,
-                stepup: dict = None) -> str:
+                stepup: dict = None, report: dict = None) -> str:
+    """The email's HTML: verdict, the summary table, the step-up watch, what
+    it cannot see, then the details and the column legend."""
     per_day, pooled_m, base = _tables(g)
-    h = [f'<div style="{_FONT}">']
-    h.append(f'<div style="font-size:17px;font-weight:600">IMM Saturday ×{imm.SAT_SIZE_MULT:g} tracker'
-             f' <span style="color:{_MUTED};font-weight:400">— through {through_et}</span></div>')
-    h.append('<table style="border-collapse:collapse;margin:8px 0 14px">')
+    level = report["level_last"] if report else configured_sat_level(last_saturday(through_et))
+    d = datetime.strptime(through_et, "%Y-%m-%d")
+    h = [f'<div style="font-family:Segoe UI,Arial,sans-serif;color:{INK};max-width:1000px">',
+         f'<h2 style="margin:0 0 4px 0;font-size:18px">Saturday multiplier ×{level:g}: through {d:%a %b} {d.day} (ET)</h2>',
+         f'<p style="margin:0 0 10px 0;color:{MUTED};font-size:13px">{_esc(_intro_text(through_et, html=True))}</p>']
+    if report:
+        tk = report["takeaway"]
+        h.append(f'<p style="margin:0 0 10px 0;font-size:14px"><b>{_esc(tk[0])}</b></p>')
+        if len(tk) > 1:
+            h.append(f'<p style="{S_P}">{_esc(tk[1])}</p>')
+        h.append(f'<h3 style="{S_H3}">The boosted book in dollars</h3>')
+        h.append(_summary_html(report))
+        h.append(f'<p style="{S_NOTE}">The series that carried the Saturday size, against the same series on the '
+                 f'mean of their own week\'s weekdays, same hours. Rent is modelled; the 24h mark-out is the fills\' '
+                 f'value a day later (+ = they gained). A Saturday runs ×{level:g} against ×1 on a weekday, so this is '
+                 f'what the Saturday earned, not what the step bought: the step-up watch\'s D1 models that.</p>')
+    if stepup:
+        h.append(_stepup_html(stepup))
+    if report:
+        h.append(_cant_see_html(report))
+    h.append(f'<h3 style="{S_H3};border-top:1px solid {LINE};padding-top:10px">Details</h3>')
+    h.append('<table style="border-collapse:collapse;margin:4px 0 10px">')
     for label, value in _knob_lines(through_et, html=True):
         h.append(f'<tr><td style="{_TDL};color:{_MUTED}">{_esc(label)}</td>'
                  f'<td style="{_TDL};white-space:normal">{_esc(value)}</td></tr>')
     h.append("</table>")
+    if report and report["rows"]:
+        h.append(f'<h4 style="{S_H4}">Each Saturday, boosted book</h4>')
+        h.append(_saturdays_html(report["rows"]))
     if gate:
         h.append(_gate_html(gate, written))
-    if stepup:
-        h.append(_stepup_html(stepup))
+    if stepup and stepup.get("status") != "OFF" and (stepup.get("rows") or stepup.get("checks")):
+        h.append(f'<h4 style="{S_H4}">Step-up watch checks (×{stepup["cur_mult"]:g} Saturdays)</h4>')
+        if stepup.get("rows"):
+            h.append(_block_rows_html(stepup["rows"], fills=False))
+        if stepup.get("checks"):
+            h.append(_checks_html(stepup["checks"]))
     if per_day.empty:
-        h.append(f'<div style="color:{_MUTED}">(no cycle-log rows in the window yet)</div></div>')
+        h.append(f'<p style="{S_NOTE}">(no cycle-log rows in the window yet)</p></div>')
         return "".join(h)
-
-    h.append('<div style="font-size:15px;font-weight:600;margin-top:6px">Long-dated families — the multiplier applies</div>')
-    h.append(f'<div style="color:{_MUTED};margin:2px 0 4px">Pooled by day type over full days since {SINCE}, '
-             f'with the pre-change baseline under each row. Read the Saturday row against its baseline: '
-             f'Rent/fill and Net/ct-day are the verdict, Turnover is the reason either moved.</div>')
+    h.append(f'<h4 style="{S_H4}">Long-dated families, the whole group (×1 books included)</h4>')
+    h.append(f'<p style="{S_NOTE}">Pooled by day type over full days since {SINCE}, with the pre-change baseline '
+             f'under each row. Since November the ×1 books hold most of the group\'s contracts, so its per-contract '
+             f'columns and Mult read diluted; the boosted book above is the Saturday read.</p>')
     h.append(_headline_table(pooled_m, base, "long-dated"))
-    h.append('<div style="font-size:14px;font-weight:600">Per day — long-dated</div>')
+    h.append(f'<h4 style="{S_H4}">Per day — long-dated</h4>')
     h.append(_per_day_table(per_day, "long-dated"))
-
-    h.append('<div style="font-size:15px;font-weight:600;margin-top:10px">Excluded daily families — no multiplier (control)</div>')
+    h.append(f'<h4 style="{S_H4}">Excluded daily families — no multiplier (control)</h4>')
     h.append(_headline_table(pooled_m, base, "excluded"))
-    h.append('<div style="font-size:14px;font-weight:600">Per day — excluded</div>')
+    h.append(f'<h4 style="{S_H4}">Per day — excluded</h4>')
     h.append(_per_day_table(per_day, "excluded"))
-
-    h.append(f'<div style="color:{_MUTED};margin:4px 0 10px">* partial day: fewer than 20 hours logged; kept out of the '
-             f'pooled rows. Cents per contract unless noted. Loss/fill only means something once Settled % is high; '
-             f'Mark-out 24h is the early read.</div>')
-    h.append('<div style="font-size:14px;font-weight:600">Column legend</div>')
-    h.append('<table style="border-collapse:collapse;margin:6px 0">')
+    h.append(f'<p style="{S_NOTE}">* partial day: fewer than 20 hours logged; kept out of the pooled rows. Cents per '
+             f'contract unless noted. Loss/fill only means something once Settled % is high; Mark-out 24h is the '
+             f'early read.</p>')
+    h.append(f'<h4 style="{S_H4}">Column legend</h4>')
+    h.append('<table style="border-collapse:collapse;margin:4px 0">')
     for label, desc in LEGEND:
         h.append(f'<tr><td style="{_TDL};font-weight:600">{_esc(label)}</td>'
-                 f'<td style="{_TDL};white-space:normal;color:#444">{_esc(desc)}</td></tr>')
+                 f'<td style="{_TDL};white-space:normal;color:{MUTED}">{_esc(desc)}</td></tr>')
     h.append("</table></div>")
     return "".join(h)
+
+
+def last_email(through_et: str):
+    """(sent ET date, subject) of the newest sent email before the Monday this
+    run reports for, from its sent marker; None without one."""
+    cut = (datetime.strptime(through_et, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    best = None
+    for p in glob.glob(os.path.join(STATUS_DIR, "sat_tracker_sent_*.marker")):
+        day = os.path.basename(p)[len("sat_tracker_sent_"):-len(".marker")]
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and day < cut and (best is None or day > best[0]):
+            best = (day, p)
+    if best is None:
+        return None
+    try:
+        with open(best[1], encoding="utf-8") as f:
+            return best[0], f.readline().strip()
+    except OSError:
+        return None
 
 
 def main() -> int:
@@ -1619,21 +2418,25 @@ def main() -> int:
         return 0
     first_file = (datetime.strptime(SINCE, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
     log(f"[SAT] mirrored {len(_LAUNCHER_ENV)} launcher env vars; SAT_SIZE_MULT={imm.SAT_SIZE_MULT:g} exclude={EXCL}")
-    ser, cyc, mid_tab = load_cycle_data(first_file)
     fills = load_fills(first_file)
+    # only the filled tickers' mids are kept: the mark-outs read nothing else
+    ser, cyc, mid_tab = load_cycle_data(first_file, tickers=set(fills["ticker"]) if not fills.empty else set())
     results = load_results()
     g = build_rows(ser, cyc, mid_tab, fills, results, through_et)
     # the x2 gate: evaluated every run; the verdict file is written by the
     # scheduled run only while none exists (or by hand, --gate-rewrite)
     now_utc = datetime.now(timezone.utc)
+    base = imm.SAT_SIZE_MULT
     gate, written = dict(status="PENDING", reason="", saturdays=[], rows=[], checks=[]), False
-    blocks = None
+    blocks, books = None, {}
     try:
         scored = score_fills(fills, mid_tab, results) if not fills.empty else pd.DataFrame()
-        blocks = gate_blocks(ser, cyc, scored, through_et)
-        gate = evaluate_gate(blocks, now_utc, through_et, imm.SAT_SIZE_MULT)
+        # the boosted book: each Saturday's series that carried its configured size
+        books = boosted_books(ser, through_et, base_mult=base)
+        blocks = gate_blocks(ser, cyc, scored, through_et, books)
+        gate = evaluate_gate(blocks, now_utc, through_et, base, books=books)
         try:
-            gate["families"] = gate_family_table(ser, cyc, scored, gate)
+            gate["families"] = gate_family_table(ser, cyc, scored, gate, books=books)
         except Exception as e:                      # explanatory only; never costs the verdict
             log(f"[SAT] ! gate family table failed: {type(e).__name__}: {e}")
         on_file = os.path.exists(imm.sat_gate_path())
@@ -1650,33 +2453,42 @@ def main() -> int:
         gate = dict(status="ERROR", reason=f"{type(e).__name__}: {e}", saturdays=[], rows=[], checks=[])
         log(f"[SAT] ! 2x gate evaluation failed: {type(e).__name__}: {e}")
     # the step-up watch (report only): the step-up in force is the one the
-    # bot will run next Saturday
-    stepup = None
+    # bot will run next Saturday; last week's read on this measurement says
+    # what changed
+    stepup, prev = None, None
     try:
         if blocks is not None:
             cur = imm.gated_sat_mult(next_saturday_after(now_utc.astimezone(ET).date()))
-            stepup = evaluate_stepup(blocks, now_utc, through_et, imm.SAT_SIZE_MULT, cur)
+            stepup = evaluate_stepup(blocks, now_utc, through_et, base, cur, books=books)
+            prev_through = (datetime.strptime(through_et, "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
+            prev = evaluate_stepup(blocks, now_utc - timedelta(days=7), prev_through, base, cur, books=books)
     except Exception as e:                          # nor may the watch
         stepup = None
         log(f"[SAT] ! step-up watch failed: {type(e).__name__}: {e}")
-    text = render(g, through_et, gate, written, stepup)
-    html = render_html(g, through_et, gate, written, stepup)
+    try:                                            # who drove each failing Saturday (explanatory only)
+        if stepup and stepup.get("status") != "OFF":
+            failing = sorted({c["saturday"] for c in stepup["checks"] if c["ok"] is False and c["saturday"] != "pooled"})
+            stepup["drivers"] = {s: gate_family_table(ser, cyc, scored, stepup, top=3, books=books, sat=s, by="mo")
+                                 for s in failing}
+    except Exception as e:
+        log(f"[SAT] ! step-up drivers failed: {type(e).__name__}: {e}")
+    report = None
+    try:
+        report = build_report(blocks, books, gate, stepup, now_utc, through_et, prev, last_email(through_et))
+    except Exception as e:                          # nor the summary: the details still go out
+        log(f"[SAT] ! report summary failed: {type(e).__name__}: {e}")
+    text = render(g, through_et, gate, written, stepup, report)
+    html = render_html(g, through_et, gate, written, stepup, report)
     print(text)
     if args.html_out:
         with open(args.html_out, "w", encoding="utf-8") as f:
             f.write(html)
         log(f"[SAT] html written: {args.html_out}")
+    level = report["level_last"] if report else configured_sat_level(last_saturday(through_et), base)
+    subject = email_subject(through_et, level, gate, written, stepup)
     if args.print or args.dry:
+        log(f"[SAT] subject (not sent): {subject}")
         return 0
-    subject = f"IMM Saturday x{imm.SAT_SIZE_MULT:g} tracker - through {through_et}"
-    if written:
-        eff = imm.SAT_GATE_STATE.get("effective_from")
-        step = imm.gated_sat_mult(eff) if eff is not None else 0.0
-        subject += (f" - 2x gate PASS: x{step:g} on Saturdays from {eff.isoformat()}" if gate["status"] == "PASS" and step
-                    else f" - 2x gate {gate['status']}: Saturday stays x{imm.SAT_SIZE_MULT:g}")
-    elif gate["status"] == "ERROR":
-        subject += " - 2x gate ERROR"
-    subject += stepup_subject(stepup)
     ok = imm.Alerter("IMM-SAT", live=True).send_message(text, subject=subject, html=html)
     log(f"[SAT] email {'sent' if ok else 'FAILED'}: {subject}")
     if ok and not args.test:
