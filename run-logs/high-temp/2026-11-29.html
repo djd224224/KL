@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>High-Temp Digest — 2026-11-29</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f1117; color: #e2e8f0; line-height: 1.6; padding: 32px; }
+  .container { max-width: 1200px; margin: 0 auto; }
+
+  h1 { font-size: 1.7rem; font-weight: 700; color: #f8fafc; margin-bottom: 4px; }
+  .subtitle { color: #64748b; font-size: 0.875rem; margin-bottom: 16px; }
+
+  h2 { font-size: 0.78rem; font-weight: 600; color: #64748b; text-transform: uppercase; letter-spacing: 0.1em; margin: 28px 0 10px; }
+
+  .section { background: #1e2433; border-radius: 10px; padding: 24px; margin-bottom: 20px; }
+
+  /* Data note banner */
+  .data-note { background: #0f1b2d; border: 1px solid #1e3a5f; border-radius: 8px; padding: 11px 16px; color: #93c5fd; font-size: 0.82rem; margin-bottom: 20px; }
+
+  /* KPI bar */
+  .kpi-bar { display: flex; gap: 12px; margin-bottom: 8px; flex-wrap: wrap; }
+  .kpi { background: #1e2433; border-radius: 10px; padding: 16px 22px; flex: 1; min-width: 130px; }
+  .kpi-label { font-size: 0.72rem; color: #64748b; text-transform: uppercase; letter-spacing: 0.07em; margin-bottom: 4px; }
+  .kpi-value { font-size: 1.5rem; font-weight: 700; }
+  .loss   { color: #f87171; }
+  .win    { color: #34d399; }
+  .neutral { color: #e2e8f0; }
+  .warn-color { color: #fbbf24; }
+
+  .imm-note { color: #475569; font-size: 0.8rem; font-style: italic; margin-bottom: 20px; }
+
+  /* Summary box at top */
+  .summary-box { background: #1e2433; border-radius: 10px; padding: 22px 26px; margin-bottom: 20px; font-size: 0.9rem; color: #cbd5e1; line-height: 1.85; }
+  .summary-box strong { color: #f8fafc; }
+
+  /* Tables */
+  table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+  thead th { background: #252d3d; color: #64748b; font-weight: 600; text-transform: uppercase; font-size: 0.68rem; letter-spacing: 0.07em; padding: 9px 12px; text-align: right; white-space: nowrap; border-bottom: 1px solid #2d3748; }
+  thead th.left { text-align: left; }
+  tbody tr { border-bottom: 1px solid #1a2030; transition: background 0.1s; }
+  tbody tr:last-child { border-bottom: none; }
+  tbody tr.total-row { background: #252d3d; font-weight: 700; border-top: 1px solid #3b4a6b; }
+  tbody tr.divider { border-top: 2px solid #2d3748; }
+  tbody td { padding: 9px 12px; text-align: right; vertical-align: middle; }
+  tbody td.left { text-align: left; }
+  tbody tr:hover:not(.total-row) { background: #222b3a; }
+
+  .city-name { font-weight: 600; color: #f8fafc; }
+  .city-name.unfilled { font-weight: 400; color: #94a3b8; }
+  .band-mono { font-family: monospace; color: #7dd3fc; font-size: 0.8rem; }
+  .conditions { color: #94a3b8; font-size: 0.78rem; font-style: italic; }
+  .na { color: #374151; }
+
+  .pnl.pos { color: #34d399; font-weight: 700; }
+  .pnl.neg { color: #f87171; font-weight: 700; }
+  .est-tag { color: #fbbf24; font-weight: 400; font-size: 0.72rem; }
+
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 20px; font-size: 0.72rem; font-weight: 600; white-space: nowrap; }
+  .pill.win  { background: #064e3b; color: #34d399; }
+  .pill.loss { background: #450a0a; color: #f87171; }
+  .pill.none { background: #1a2030; color: #475569; }
+
+  /* Commentary box */
+  .commentary { background: #191f2e; border-left: 3px solid #3b82f6; border-radius: 0 8px 8px 0; padding: 13px 17px; margin-top: 16px; font-size: 0.845rem; color: #cbd5e1; line-height: 1.75; }
+  .commentary strong { color: #f8fafc; }
+
+  /* Warn banner */
+  .warn-banner { background: #2d1f00; border: 1px solid #92400e; border-radius: 8px; padding: 12px 16px; color: #fcd34d; font-size: 0.845rem; }
+  .warn-banner strong { color: #fde68a; }
+
+  .no-alerts { color: #475569; font-style: italic; font-size: 0.845rem; }
+  .footnote { font-size: 0.75rem; color: #475569; margin-top: 10px; }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <h1>High-Temp Digest</h1>
+  <div class="subtitle">2026-11-29 &nbsp;·&nbsp; KXHIGH series &nbsp;·&nbsp; Written before the evening BQ load (settlements last pulled 2026-11-30 02:18:57 UTC) &nbsp;·&nbsp; 9 of 10 filled markets resolved by fill-level replay, San Francisco still est. &nbsp;·&nbsp; P&amp;L per fill, Kalshi fill prices</div>
+
+  <div class="data-note">P&amp;L is per fill: contracts × (payout − price paid) − fees, at Kalshi's fill prices. The IMM's market making on the same account is left out: it has one line of its own below.</div>
+
+  <!-- KPI bar -->
+  <div class="kpi-bar">
+    <div class="kpi"><div class="kpi-label">Est. P&L</div><div class="kpi-value win">+$79.83</div></div>
+    <div class="kpi"><div class="kpi-label">Return on deployed</div><div class="kpi-value win">+37.6%</div></div>
+    <div class="kpi"><div class="kpi-label">Win / Loss</div><div class="kpi-value neutral">4W / 6L</div></div>
+    <div class="kpi"><div class="kpi-label">Capital deployed</div><div class="kpi-value neutral">$212.17</div></div>
+    <div class="kpi"><div class="kpi-label">Contracts filled</div><div class="kpi-value neutral">466.2</div></div>
+    <div class="kpi"><div class="kpi-label">Markets ordered</div><div class="kpi-value neutral">48 across 21 cities</div></div>
+  </div>
+  <div class="imm-note">IMM market making on the same account (counted in IMM's own P&amp;L, not here): none</div>
+
+  <!-- OVERALL SUMMARY -->
+  <h2>Overall Summary</h2>
+  <div class="summary-box">
+    November 29 closed to the plus side: <strong class="win">+$79.83</strong> on $212.17 deployed (<strong class="win">+37.6%</strong>), 4W/6L across 10 filled markets in eight cities, out of 48 markets ordered across 21 cities. New York City was the anchor — 125 NO contracts at 42.0¢ against the {55,56}°F band paid off big when the actual high ran three degrees hot at 58°F (<strong class="win">+$72.50</strong>). New Orleans landed the same way on its lower band: 116 NO contracts at 52.9¢ against {73,74}°F cleared when the city hit 75°F (<strong class="win">+$54.60</strong>), but a second, smaller NO position at the adjacent {75,76}°F band gave $11.14 of it back on that identical 75°F print. Los Angeles split the same print twice: the {70,71}°F NO position won <strong class="win">+$27.50</strong> as LA ran to 73°F, while the {72,73}°F NO position directly below it lost <strong class="loss">−$34.50</strong> on the same actual — netting the city to −$7.00 on one temperature. The rest of the day's losses were small and all the same shape — the actual landed inside the band the bot had sold NO against: Miami (−$9.36, 80°F inside {79,80}), Newark (−$4.32, 58°F inside {58,59}), San Diego (−$4.32, 72°F inside {71,72}), and Seattle (−$11.65, 49°F inside {49,50}). San Francisco's single contract is still unsettled and estimated from IEM readings (<strong class="win">+$0.52 est.</strong>, 68°F outside the {64,65}°F band). No unattributed fills and no IMM market-making activity on this account today. Dallas had a snapshot forecast but no KXHIGH orders placed; Chicago and Houston were both skipped by the peak-hour pre-trade gate (model-predicted peak before the 10 AM CT cutoff) and placed no orders at all.
+  </div>
+
+  <!-- FORECASTS -->
+  <h2>Forecasts</h2>
+  <div class="section">
+    <div class="commentary">
+      Snapshot data landed clean for all 24 cities at 07:02 ET (run_date 2026-11-29 07:02:41). Five cities — Los Angeles, Las Vegas, Seattle, San Francisco, San Diego — threw a <code>WU temperatureMax[variable] is null</code> error on an earlier 05:02 ET attempt (see Alerts), but the 07:02 run recovered Weather Underground values for all five, so no forecast was missing at order time. A wet, unsettled pattern dominated the middle of the country: Chicago ("Rain," 100% PoP), Seattle ("Light Rain," 90% PoP), Louisville ("Showers And Thunderstorms," 90% PoP), and New Orleans ("Showers And Thunderstorms Likely," 70% PoP) all carried heavy precipitation risk, while Atlanta had a 50% chance of showers. The coasts stayed mostly dry — Austin, Dallas, Houston, San Antonio "Mostly Sunny," and the West Coast and Denver "Mostly Cloudy" / "Mostly Clear." New Orleans and New York City's NO fills both cleared on the wet, warmer-than-banded side of their forecasts.
+    </div>
+  </div>
+
+  <!-- COMBINED CITY TABLE -->
+  <h2>City Results — Actuals, Conditions &amp; Fills</h2>
+  <div class="section">
+    <table>
+      <thead>
+        <tr>
+          <th class="left">City</th>
+          <th>Actual high</th>
+          <th>High time</th>
+          <th class="left">Conditions</th>
+          <th class="left">Markets ordered</th>
+          <th class="left">Filled market</th>
+          <th>Band</th>
+          <th>Contracts</th>
+          <th>Avg price</th>
+          <th>Cost</th>
+          <th>Est. P&L</th>
+          <th class="left">Outcome</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Atlanta</span></td>
+          <td>59°F</td><td>6:59 PM</td>
+          <td class="left conditions">Chance Rain Showers</td>
+          <td class="left"><span class="band-mono">B63.5</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Austin</span></td>
+          <td>65°F</td><td>3:47 PM</td>
+          <td class="left conditions">Mostly Sunny</td>
+          <td class="left"><span class="band-mono">B62.5</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Boston</span></td>
+          <td>57°F</td><td>2:56 PM</td>
+          <td class="left conditions">Sunny</td>
+          <td class="left"><span class="band-mono">B53.5, B55.5, B57.5, T58</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Chicago</span></td>
+          <td>48°F</td><td>12:26 PM</td>
+          <td class="left conditions">Rain</td>
+          <td class="left na">—</td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Dallas</span></td>
+          <td>65°F</td><td>2:23 AM †</td>
+          <td class="left conditions">Sunny</td>
+          <td class="left na">—</td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Denver</span></td>
+          <td>50°F</td><td>2:44 PM</td>
+          <td class="left conditions">Mostly Clear</td>
+          <td class="left"><span class="band-mono">B48.5, B52.5, T53</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Houston</span></td>
+          <td>70°F</td><td>3:08 AM †</td>
+          <td class="left conditions">Mostly Sunny</td>
+          <td class="left na">—</td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Las Vegas</span></td>
+          <td>63°F</td><td>3:36 PM</td>
+          <td class="left conditions">Mostly Cloudy</td>
+          <td class="left"><span class="band-mono">B64.5, B66.5</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr class="divider">
+          <td class="left"><span class="city-name">Los Angeles</span></td>
+          <td><strong>73°F</strong></td><td>12:11 PM</td>
+          <td class="left conditions">Mostly Cloudy</td>
+          <td class="left"><span class="band-mono">B70.5, B72.5, B74.5</span></td>
+          <td class="left"><span class="band-mono">B70.5</span></td>
+          <td>70–71°F</td><td>50.0</td><td>$0.450</td><td>$22.50</td>
+          <td class="pnl pos">+$27.50</td>
+          <td class="left"><span class="pill win">WIN — above</span></td>
+        </tr>
+        <tr>
+          <td class="left"></td>
+          <td></td><td></td>
+          <td class="left conditions"></td>
+          <td class="left na"></td>
+          <td class="left"><span class="band-mono">B72.5</span></td>
+          <td>72–73°F</td><td>75.0</td><td>$0.460</td><td>$34.50</td>
+          <td class="pnl neg">−$34.50</td>
+          <td class="left"><span class="pill loss">LOSS — in band</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Louisville</span></td>
+          <td>54°F</td><td>6:26 PM</td>
+          <td class="left conditions">Showers And Thunderstorms</td>
+          <td class="left"><span class="band-mono">B55.5, B57.5</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr class="divider">
+          <td class="left"><span class="city-name">Miami</span></td>
+          <td><strong>80°F</strong></td><td>2:55 PM</td>
+          <td class="left conditions">Mostly Cloudy</td>
+          <td class="left"><span class="band-mono">B79.5, B81.5</span></td>
+          <td class="left"><span class="band-mono">B79.5</span></td>
+          <td>79–80°F</td><td>24.0</td><td>$0.390</td><td>$9.36</td>
+          <td class="pnl neg">−$9.36</td>
+          <td class="left"><span class="pill loss">LOSS — in band</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Minneapolis</span></td>
+          <td>40°F</td><td>12:20 AM †</td>
+          <td class="left conditions">Mostly Cloudy</td>
+          <td class="left"><span class="band-mono">T41</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr class="divider">
+          <td class="left"><span class="city-name">New Orleans</span></td>
+          <td><strong>75°F</strong></td><td>2:59 PM</td>
+          <td class="left conditions">Showers And Thunderstorms Likely</td>
+          <td class="left"><span class="band-mono">B71.5, B73.5, B75.5</span></td>
+          <td class="left"><span class="band-mono">B73.5</span></td>
+          <td>73–74°F</td><td>116.0</td><td>$0.529</td><td>$61.40</td>
+          <td class="pnl pos">+$54.60</td>
+          <td class="left"><span class="pill win">WIN — above</span></td>
+        </tr>
+        <tr>
+          <td class="left"></td>
+          <td></td><td></td>
+          <td class="left conditions"></td>
+          <td class="left na"></td>
+          <td class="left"><span class="band-mono">B75.5</span></td>
+          <td>75–76°F</td><td>21.9</td><td>$0.510</td><td>$11.14</td>
+          <td class="pnl neg">−$11.14</td>
+          <td class="left"><span class="pill loss">LOSS — in band</span></td>
+        </tr>
+        <tr class="divider">
+          <td class="left"><span class="city-name">New York City</span></td>
+          <td><strong>58°F</strong></td><td>2:05 PM</td>
+          <td class="left conditions">Mostly Sunny</td>
+          <td class="left"><span class="band-mono">B53.5, B55.5, B57.5</span></td>
+          <td class="left"><span class="band-mono">B55.5</span></td>
+          <td>55–56°F</td><td>125.0</td><td>$0.420</td><td>$52.50</td>
+          <td class="pnl pos">+$72.50</td>
+          <td class="left"><span class="pill win">WIN — above</span></td>
+        </tr>
+        <tr class="divider">
+          <td class="left"><span class="city-name">Newark</span></td>
+          <td><strong>58°F</strong></td><td>2:45 PM</td>
+          <td class="left conditions">Mostly Sunny</td>
+          <td class="left"><span class="band-mono">B54.5, B56.5, B58.5, T59</span></td>
+          <td class="left"><span class="band-mono">B58.5</span></td>
+          <td>58–59°F</td><td>12.0</td><td>$0.360</td><td>$4.32</td>
+          <td class="pnl neg">−$4.32</td>
+          <td class="left"><span class="pill loss">LOSS — in band</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Oklahoma City</span></td>
+          <td>52°F</td><td>3:21 PM</td>
+          <td class="left conditions">Mostly Sunny</td>
+          <td class="left"><span class="band-mono">B53.5</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Philadelphia</span></td>
+          <td>58°F</td><td>3:05 PM</td>
+          <td class="left conditions">Partly Sunny</td>
+          <td class="left"><span class="band-mono">B55.5, B57.5, B59.5</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Phoenix</span></td>
+          <td>78°F</td><td>3:13 PM</td>
+          <td class="left conditions">Mostly Clear</td>
+          <td class="left"><span class="band-mono">B79.5</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">San Antonio</span></td>
+          <td>66°F</td><td>2:17 PM</td>
+          <td class="left conditions">Partly Sunny</td>
+          <td class="left"><span class="band-mono">B62.5</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr class="divider">
+          <td class="left"><span class="city-name">San Diego</span></td>
+          <td><strong>72°F</strong></td><td>1:10 PM</td>
+          <td class="left conditions">Mostly Cloudy</td>
+          <td class="left"><span class="band-mono">B71.5, B73.5, B75.5</span></td>
+          <td class="left"><span class="band-mono">B71.5</span></td>
+          <td>71–72°F</td><td>12.0</td><td>$0.360</td><td>$4.32</td>
+          <td class="pnl neg">−$4.32</td>
+          <td class="left"><span class="pill loss">LOSS — in band</span></td>
+        </tr>
+        <tr class="divider">
+          <td class="left"><span class="city-name">San Francisco</span></td>
+          <td><strong>68°F</strong> <span class="est-tag">(est.)</span></td><td>12:40 PM</td>
+          <td class="left conditions">Mostly Cloudy</td>
+          <td class="left"><span class="band-mono">B64.5, B66.5, T69</span></td>
+          <td class="left"><span class="band-mono">B64.5</span></td>
+          <td>64–65°F</td><td>1.0</td><td>$0.480</td><td>$0.48</td>
+          <td class="pnl pos">+$0.52 <span class="est-tag">(est.)</span></td>
+          <td class="left"><span class="pill win">WIN — above <span class="est-tag">(est.)</span></span></td>
+        </tr>
+        <tr class="divider">
+          <td class="left"><span class="city-name">Seattle</span></td>
+          <td><strong>49°F</strong></td><td>12:33 PM</td>
+          <td class="left conditions">Light Rain</td>
+          <td class="left"><span class="band-mono">B47.5, B49.5, B51.5</span></td>
+          <td class="left"><span class="band-mono">B49.5</span></td>
+          <td>49–50°F</td><td>29.3</td><td>$0.397</td><td>$11.65</td>
+          <td class="pnl neg">−$11.65</td>
+          <td class="left"><span class="pill loss">LOSS — in band</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Trenton</span></td>
+          <td>57°F</td><td>1:53 PM</td>
+          <td class="left conditions">Partly Sunny</td>
+          <td class="left"><span class="band-mono">B55.5, T58</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr>
+          <td class="left"><span class="city-name unfilled">Washington DC</span></td>
+          <td>64°F</td><td>1:43 PM</td>
+          <td class="left conditions">Mostly Sunny</td>
+          <td class="left"><span class="band-mono">B59.5, B61.5</span></td>
+          <td class="left na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td><td class="na">—</td>
+          <td class="left"><span class="pill none">No fill</span></td>
+        </tr>
+        <tr class="total-row">
+          <td class="left" colspan="7">TOTAL — filled cities only (10 markets, 1 est.)</td>
+          <td>466.2</td><td></td><td>$212.17</td>
+          <td class="pnl pos">+$79.83</td>
+          <td class="left">4W / 6L (40%)</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="footnote">† Overnight high. Dallas and Houston had a snapshot forecast but no KXHIGH orders placed on 2026-11-29; Chicago placed no orders either. San Francisco's fill is unsettled and estimated from <code>KXHIGH_cli_readings</code> — marked (est.) throughout.</div>
+    <div class="commentary">
+      <strong>Four cities beat their band cleanly; four landed exactly inside it, and the beats were bigger.</strong> New York City's +$72.50 on a three-degree miss (58°F vs. {55,56}°F) and New Orleans' +$54.60 on a two-degree miss (75°F vs. {73,74}°F) carried the day over four smaller in-band losses at Miami, Newark, San Diego, and Seattle, each within a degree of its strike. <strong>Los Angeles and New Orleans both show the cost of stacking adjacent NO bands one strike apart: the same 73°F LA print and the same 75°F New Orleans print each won one band and lost the next, netting LA to −$7.00 and shaving $11.14 off New Orleans' win.</strong> That is a position-sizing question, not a forecast miss — the actual only had to clear one band to make the second, adjacent one a near-certain loss. Watch whether adjacent-band stacking keeps giving back a meaningful share of wins on hot or cold misses going forward.
+    </div>
+  </div>
+
+  <!-- ALERTS -->
+  <h2>Alerts</h2>
+  <div class="section">
+    <table>
+      <thead>
+        <tr><th class="left">Category</th><th class="left">Message</th><th>Time (ET* as logged)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="left">FORECAST_FAILED</td><td class="left">WU temperatureMax[variable] is null for Los Angeles (status=200)</td><td>05:02:42</td></tr>
+        <tr><td class="left">FORECAST_FAILED</td><td class="left">WU temperatureMax[variable] is null for Las Vegas (status=200)</td><td>05:02:42</td></tr>
+        <tr><td class="left">FORECAST_FAILED</td><td class="left">WU temperatureMax[variable] is null for Seattle (status=200)</td><td>05:02:43</td></tr>
+        <tr><td class="left">FORECAST_FAILED</td><td class="left">WU temperatureMax[variable] is null for San Francisco (status=200)</td><td>05:02:43</td></tr>
+        <tr><td class="left">FORECAST_FAILED</td><td class="left">WU temperatureMax[variable] is null for San Diego (status=200)</td><td>05:02:43</td></tr>
+        <tr><td class="left">PRE_TRADE_SKIP_PEAK</td><td class="left">Chicago: peak hr 8 &lt; cutoff 10</td><td>05:03:22</td></tr>
+        <tr><td class="left">PRE_TRADE_SKIP_PEAK</td><td class="left">Houston: peak hr 6 &lt; cutoff 10</td><td>07:03:22</td></tr>
+        <tr><td class="left">PRE_TRADE_SKIP_PEAK</td><td class="left">Chicago: peak hr 9 &lt; cutoff 10</td><td>07:03:23</td></tr>
+      </tbody>
+    </table>
+    <div class="commentary">
+      <strong>Same five West Coast cities hit the same dead Weather Underground field as recent days.</strong> Los Angeles, Las Vegas, Seattle, San Francisco, and San Diego all failed <code>temperatureMax[variable]</code> on the 05:02 ET run and all came back clean on the 07:02 ET run used for the day's snapshot and orders — no city traded on a missing forecast. Chicago tripped the peak-hour pre-trade gate on both the 05:03 and 07:03 ET runs (model-predicted peak at 8-9 AM CT, cutoff 10 AM CT) and Houston tripped it once at 07:03 (predicted peak 6 AM CT); neither city placed a single KXHIGH order. Houston's actual high did land overnight at 3:08 AM, consistent with the gate's early-peak call, but Chicago's actual peak came at 12:26 PM — well after its predicted 8-9 AM peak — so the gate cost Chicago a tradeable day on a forecast that was directionally wrong.
+    </div>
+  </div>
+
+</div>
+</body>
+</html>
