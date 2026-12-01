@@ -40035,10 +40035,11 @@ class TestWxDayRules1201(unittest.TestCase):
                 self.assertEqual(w(self.R, utc(2026, 12, 1, 12)), 1.0)
         self.assertIn("RAIN_DAY_DAILY_DAYS", imm._CONFIG_CODE_KNOBS)
 
-    def test_the_day_series_join_at_x3(self):
+    def test_the_day_series_join_at_x4(self):
         # x2, then the same day "3x instead of 2x base size on these
-        # snow/rain events" (Jack 2026-12-01)
-        self.assertEqual(imm.WX_DAY_SIZE_MULT, 3.0)
+        # snow/rain events", then "increase rain/snow from 3x to 4x"
+        # (Jack 2026-12-01)
+        self.assertEqual(imm.WX_DAY_SIZE_MULT, 4.0)
         self.assertIn("WX_DAY_SIZE_MULT", imm._CONFIG_CODE_KNOBS)
         r, s = "KXRAINHANUKKAH", "KXSNOWHANUKKAH"
         d = tempfile.mkdtemp()
@@ -40055,11 +40056,11 @@ class TestWxDayRules1201(unittest.TestCase):
                 mock.patch.object(imm, "log", lambda *a, **k: None):
             imm.load_rain_wknd()
             for x in (r, s):
-                self.assertEqual(imm.SERIES_OVERRIDES[x].size_mult, 3.0, x)
+                self.assertEqual(imm.SERIES_OVERRIDES[x].size_mult, 4.0, x)
                 # on the family wire: rungs, caps and skew knees together
-                self.assertEqual(imm.applied_mention_mult(x), 3.0 * imm.size_test_mult(x), x)
+                self.assertEqual(imm.applied_mention_mult(x), 4.0 * imm.size_test_mult(x), x)
                 self.assertEqual(imm.scaled_levels_at(x, 1.0),
-                                 [(k, max(1, int(n * 3.0 * imm.size_test_mult(x) + 0.5)))
+                                 [(k, max(1, int(n * 4.0 * imm.size_test_mult(x) + 0.5)))
                                   for k, n in imm.series_levels(x)], x)
             # the weekend family keeps its own size
             self.assertEqual(imm.SERIES_OVERRIDES["KXRAINWKND"].size_mult,
