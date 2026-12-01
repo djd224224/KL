@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 
 import send_opportunistic_imm as so
@@ -207,6 +208,40 @@ class TestAsTestTier(unittest.TestCase):
     named families as a tier of their own, by the bot's series sets."""
 
     NOW = datetime(2026, 10, 29, 11, 25, tzinfo=timezone.utc)
+
+    # The families as the code defines them. The module under test mirrors the LIVE launcher
+    # before it imports incentive_mm, so run on its own this class saw the day's config (20 night
+    # series since 11/27, to 12/31 since 11/30) and failed; it passed only in a one-process run
+    # where incentive_mm had loaded first, at the code's values (found 2026-11-30). Pinned, the
+    # test is of the line and the tiers, whatever the launcher says that day.
+    GAS = ("CT", "MS", "NY", "TN", "UT")
+    FAMILIES = {
+        "ASTEST_ENABLE": True, "ASTEST_STOP_FILE": "astest_stop.txt",
+        "ASTEST_BB_ENABLE": True, "ASTEST_BB_LABEL": "Billboard", "ASTEST_BB_SERIES": frozenset({"KXBBSINGLE"}),
+        "ASTEST_BB_STOP_FILE": "astest_bb_stop.txt", "ASTEST_BB_HALT_KEY": "ASTEST:BB",
+        "ASTEST_BB_SIZE_MULT": 3.0, "ASTEST_BB_MAX_POSITION": 150.0, "ASTEST_BB_EVENT_CAP": 450.0,
+        "ASTEST_BB_DAILY_LOSS": 100.0,
+        "ASTEST_VH_ENABLE": True, "ASTEST_VH_LABEL": "VoteHub", "ASTEST_VH_SERIES": frozenset({"KXVHGCB"}),
+        "ASTEST_VH_STOP_FILE": "astest_vh_stop.txt", "ASTEST_VH_HALT_KEY": "ASTEST:VH",
+        "ASTEST_VH_SIZE_MULT": 3.0, "ASTEST_VH_MAX_POSITION": 150.0, "ASTEST_VH_EVENT_CAP": 450.0,
+        "ASTEST_VH_DAILY_LOSS": 100.0,
+        "ASTEST_MLB_ENABLE": True, "ASTEST_MLB_LABEL": "MLB next team",
+        "ASTEST_MLB_SERIES": frozenset({"KXMLBNEXTTEAM"}), "ASTEST_MLB_STOP_FILE": "astest_mlb_stop.txt",
+        "ASTEST_MLB_HALT_KEY": "ASTEST:MLB", "ASTEST_MLB_UNTIL": datetime(2026, 12, 3, 5, tzinfo=timezone.utc),
+        "ASTEST_MLB_SIZE_MULT": 3.0, "ASTEST_MLB_MAX_POSITION": 150.0, "ASTEST_MLB_EVENT_CAP": 450.0,
+        "ASTEST_MLB_DAILY_LOSS": 100.0,
+        "ASTEST_GAS_STATES": GAS, "ASTEST_GAS_SERIES": frozenset(f"KXAAAGASD{s}" for s in GAS),
+        "ASTEST_GAS_WINDOW_ET": ("16:00", "24:00"), "ASTEST_GAS_HALT_KEY": "ASTEST:GAS",
+        "ASTEST_GAS_MAX_POSITION": 50.0, "ASTEST_GAS_EVENT_CAP": 150.0, "ASTEST_GAS_DAILY_LOSS": 100.0,
+        "ASTEST_WINDOW_NOTE": {"BB": "out 8 days before the chart date (its tracking week's end)",
+                               "VH": "20:00-05:00 ET only, out at 05:00 ET on the read day",
+                               "MLB": "00:00-07:00 ET only, to 2026-12-03 05:00Z"},
+    }
+
+    def setUp(self):
+        p = mock.patch.multiple(so.imm, create=True, **self.FAMILIES)
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_the_named_families_are_the_tiers_markets(self):
         for t, fam in (("KXVHGCB-26OCT29-E8.1", "VH"), ("KXVHGCB-26OCT29", "VH"),
