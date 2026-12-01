@@ -7954,9 +7954,18 @@ GOODREADS_EVENT_TOP_N = _env_int("IMM_GOODREADS_EVENT_TOP_N", 0)
 # goes back to x1 for both, IMM_GG_WIN_SIZE_MULT sets the winners alone
 # (default: the family's); *_SIZE_MULT names, so env_overrides.txt can
 # carry them (env => task-level restart).
+# BACK TO x1 (Jack 2026-11-30: "First one", to "Cut Critics Choice to x2 and
+# Golden Globes to x1, or Critics Choice to x2 only?"): its first full day at
+# x2, 11/30, filled 2,921 contracts at -3.7c (rewards $89, fills -$108),
+# mostly its asks lifted as precursor buzz moved nominees up -- 2,750 of them
+# 01-03 ET at x2 x the overnight x3 -- with the nominations on 12/07 and the
+# programs ending 12/05 05:00Z; the Grammy nominee books lost $512 to fills
+# against $251 of rewards in their last 9 days before a reveal. The winners
+# follow (GG_WIN_SIZE_MULT; no program since 11/01). IMM_GG_SIZE_MULT=2 goes
+# back to x2.
 GG_NOM_SERIES = "KXGGNOM"
 GG_WIN_SERIES = "KXGGWINNER"
-GG_SIZE_MULT = _env_float("IMM_GG_SIZE_MULT", 2.0)
+GG_SIZE_MULT = _env_float("IMM_GG_SIZE_MULT", 1.0)
 GG_WIN_SIZE_MULT = _env_float("IMM_GG_WIN_SIZE_MULT", GG_SIZE_MULT)
 
 
@@ -17205,8 +17214,8 @@ _CONFIG_CODE_KNOBS = (
     "GRAMMY_WIN_SIZE_MULT",       # the Grammy winner families x3 (2026-11-25)
     "GRAMMY_COUNT_SIZE_MULT",     # KXGRAMMYCOUNT x3 (2026-11-25)
     "GOODREADS_SIZE_MULT", "GOODREADS_EVENT_TOP_N",   # KXGOODREADS x3, all 10 (2026-11-26)
-    "CRITICS_SIZE_MULT",          # the Critics Choice family x3 (2026-11-29; x2 from 10/07)
-    "GG_SIZE_MULT", "GG_WIN_SIZE_MULT",   # the Golden Globes x2 (2026-11-29)
+    "CRITICS_SIZE_MULT",          # the Critics Choice family x2 (x2 10/07, x3 11/29, x2 11/30)
+    "GG_SIZE_MULT", "GG_WIN_SIZE_MULT",   # the Golden Globes x1 (x2 11/29, x1 11/30)
     "GOPSIX_SIZE_MULT",           # KXGOPSIXSENATE x4, forced (2026-11-02)
     "SPRLVLDATE_SIZE_MULT",       # KXSPRLVLDATE x2 (2026-11-10)
     "GTEMP_SIZE_MULT",            # KXGTEMP x3 (2026-11-24)
@@ -27641,8 +27650,14 @@ SERIES_OVERRIDES[AWARDS_AUTO_PARENT] = SeriesOverride(
 # and 3x"; the Golden Globes' x2 is GG_SIZE_MULT): the nominations
 # (KXCRITICSCHOICENOM, programs to 12/05 05:00Z) and the winners alike -- a
 # day rung 40 -> 60, overnight 120 -> 180, the per-market cap 300 -> 450.
-# IMM_CRITICS_SIZE_MULT=2 goes back to x2.
-CRITICS_SIZE_MULT = _env_float("IMM_CRITICS_SIZE_MULT", 3.0)
+# x2 again from 2026-11-30 (Jack: "First one", to "Cut Critics Choice to x2
+# and Golden Globes to x1, or Critics Choice to x2 only?"): its first full day
+# at x3, 11/30, filled 3,625 contracts at -3.6c (rewards $98, fills -$130),
+# spread over 15+ categories and mostly its asks lifted, four days before the
+# film nominations (12/04) -- the pattern that cost the Grammy nominee books
+# $512 of fills against $251 of rewards in their last 9 days before a reveal.
+# IMM_CRITICS_SIZE_MULT=3 goes back to x3.
+CRITICS_SIZE_MULT = _env_float("IMM_CRITICS_SIZE_MULT", 2.0)
 SERIES_OVERRIDES["KXCRITICS"] = replace(SERIES_OVERRIDES["KXCRITICS"],
                                         size_mult=CRITICS_SIZE_MULT)
 # GOLDEN GLOBE NOMINATIONS x2 (2026-11-29, see GG_SIZE_MULT): KXGGNOM's own
