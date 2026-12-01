@@ -1320,9 +1320,19 @@ class TestEventRisk(unittest.TestCase):
 class RulesFakeClient(FakeClient):
     """FakeClient + the read endpoints one quoting cycle needs."""
 
-    def __init__(self, markets, positions, books):
+    def __init__(self, markets, positions, books, programs=None):
         super().__init__()
         self.markets, self.positions, self.books = markets, positions, books
+        self.programs = programs or []      # GET /incentive_programs records
+        self.program_reads = []
+
+    def get(self, path, params=None):
+        if path != "/incentive_programs":
+            raise AssertionError(f"unexpected GET {path}")
+        self.program_reads.append(dict(params or {}))
+        if isinstance(self.programs, Exception):
+            raise self.programs
+        return {"incentive_programs": list(self.programs), "next_cursor": ""}
 
     def get_event(self, event_ticker):
         return {"event": {"markets": self.markets}}
@@ -2010,6 +2020,157 @@ class TestStatusReplaceRetry(unittest.TestCase):
         with mock.patch.object(mm.os, "replace", side_effect=PermissionError(13, "denied")),                 mock.patch.object(mm.time, "sleep"):
             with self.assertRaises(PermissionError):
                 mm.replace_retry("a.tmp", "a.json", tries=3)
+
+
+def _prog(ticker, start, end, kind="liquidity"):
+    """One GET /incentive_programs record."""
+    return {"market_ticker": ticker, "incentive_type": kind,
+            "start_date": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "end_date": end.strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+class TestRewardProgramSize(unittest.TestCase):
+    """x2.5 ladder on a market while its liquidity program is live (Jack
+    2026-12-01 "B1"): same prices, same caps, monthly class only."""
+    CHEAP, MID = 116.0, 108.0
+    BOOKS = {CHEAP: (30, 34), MID: (35, 45)}
+    FAIRS = {CHEAP: 32, MID: 40}
+
+    def setUp(self):
+        self.tmp = _rtemp.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.now = datetime.now(timezone.utc)
+        self.t_cheap, self.t_mid = _mk(self.CHEAP)["ticker"], _mk(self.MID)["ticker"]
+
+    def _client(self, programs):
+        markets = [_mk(self.CHEAP), _mk(self.MID)]
+        return RulesFakeClient(markets, {}, {m["ticker"]: self.BOOKS[m["floor_strike"]]
+                                             for m in markets}, programs)
+
+    def _run(self, cls=None, programs=(), client=None, bot=None):
+        client = client or self._client(list(programs) if not isinstance(programs, Exception)
+                                        else programs)
+        if bot is None:
+            bot = (cls or mm.MonthlyTouchMarketMaker)(SOL_MAX, client, live=True)
+            bot.status_dir = self.tmp.name
+            bot.risk_status_dirs = [self.tmp.name]
+            bot.state.sigma_daily = 0.03
+        bot.state.vol_fetched_at = time.time()
+        bot.state.mtd_hourly_at = time.time()
+        lines = []
+        with mock.patch.object(bot.alerter, "alert"), \
+             mock.patch.object(mm, "fetch_live_price", return_value=100.0), \
+             mock.patch.object(mm, "fair_value_cents",
+                               side_effect=lambda spot, strike, sigma, t, d: self.FAIRS[strike]), \
+             mock.patch.object(bot, "window_end_utc", return_value=self.now + timedelta(days=10)), \
+             mock.patch.object(crypto_risk, "coin_beta", return_value=1.0), \
+             mock.patch.object(mm, "log", side_effect=lines.append), \
+             mock.patch.dict(_ros.environ, {"CRYPTO_RISK_GATE": "off"}):
+            bot.run_cycle()
+        sizes = {}
+        for o in client.created:
+            side = "bid" if o["side"] == "yes" else "ask"
+            sizes.setdefault(o["ticker"], {}).setdefault(side, []).append(o["count"])
+        return bot, client, sizes, lines
+
+    def test_shipped_config(self):
+        self.assertEqual(mm.MonthlyTouchMarketMaker.program_size_mult, 2.5)
+        self.assertEqual(mm.TouchMarketMaker.program_size_mult, 1.0)
+        self.assertEqual(mm.PROGRAM_REFRESH_SECS, 900)
+        bot = mm.MonthlyTouchMarketMaker(SOL_MAX, FakeClient(), live=True)
+        bot.state.program_windows = {"T1": [(0.0, 2e9)]}
+        self.assertEqual(bot.level_size("T1", 1.0), 20)        # 8 x 2.5
+        self.assertEqual(bot.level_size("T2", 1.0), 8)
+
+    def test_weekly_keeps_its_size(self):
+        import crypto_touch_mm_weekly as wk
+        self.assertEqual(wk.WeeklyTouchMarketMaker.program_size_mult, 1.0)
+
+    def test_a_live_program_market_quotes_the_bigger_ladder_at_the_same_prices(self):
+        live = [_prog(self.t_mid, self.now - timedelta(hours=1), self.now + timedelta(days=1))]
+        _b, _c, plain, _ = self._run(programs=[])
+        bot, client, sizes, lines = self._run(programs=live)
+        self.assertEqual(sizes[self.t_mid], {"bid": [20, 20, 20], "ask": [20, 20, 20]})
+        self.assertEqual(sizes[self.t_cheap], {"bid": [8, 8, 8], "ask": [8, 8, 8]})
+        self.assertEqual(plain[self.t_mid], {"bid": [8, 8, 8], "ask": [8, 8, 8]})
+        prices = lambda c, t: sorted((o["side"], o.get("yes_price"), o.get("no_price"))
+                                     for o in c.created if o["ticker"] == t)
+        _b2, c_plain, _, _ = self._run(programs=[])
+        self.assertEqual(prices(client, self.t_mid), prices(c_plain, self.t_mid))
+        self.assertTrue(any("program x2.5: 20/level" in ln for ln in lines))
+        self.assertEqual(client.program_reads[0]["event_ticker"], bot.state.event_ticker)
+        self.assertEqual(client.program_reads[0]["status"], "all")
+
+    def test_upcoming_ended_volume_and_withdrawn_programs_keep_the_normal_size(self):
+        n = self.now
+        programs = [_prog(self.t_mid, n + timedelta(hours=1), n + timedelta(days=2)),
+                    _prog(self.t_cheap, n - timedelta(days=2), n - timedelta(hours=1)),
+                    _prog(self.t_mid, n - timedelta(hours=1), n + timedelta(days=1), kind="volume"),
+                    _prog(self.t_cheap, n - timedelta(hours=1), n - timedelta(hours=2))]
+        _b, _c, sizes, _ = self._run(programs=programs)
+        for t in (self.t_mid, self.t_cheap):
+            self.assertEqual(sizes[t], {"bid": [8, 8, 8], "ask": [8, 8, 8]})
+
+    def test_the_base_class_reads_no_programs(self):
+        live = [_prog(self.t_mid, self.now - timedelta(hours=1), self.now + timedelta(days=1))]
+        _b, client, sizes, _ = self._run(cls=mm.TouchMarketMaker, programs=live)
+        self.assertEqual(client.program_reads, [])
+        self.assertEqual(sizes[self.t_mid]["bid"], [8, 8, 8])
+
+    def test_a_failed_read_quotes_the_normal_size_and_backs_off(self):
+        bot, client, sizes, lines = self._run(programs=HttpError("unavailable", 503))
+        self.assertEqual(sizes[self.t_mid], {"bid": [8, 8, 8], "ask": [8, 8, 8]})
+        self.assertTrue(any("reward programs read failed" in ln for ln in lines))
+        self.assertAlmostEqual(bot.state.programs_next_read,
+                               time.time() + mm.PROGRAM_RETRY_SECS, delta=5)
+        self._run(bot=bot, client=client)
+        self.assertEqual(len(client.program_reads), 1)          # no re-read before the retry
+
+    def test_a_failed_reread_keeps_a_live_window(self):
+        live = [_prog(self.t_mid, self.now - timedelta(hours=1), self.now + timedelta(days=1))]
+        bot, client, _s, _ = self._run(programs=live)
+        client.programs = HttpError("unavailable", 503)
+        bot.state.programs_next_read = 0.0
+        self._run(bot=bot, client=client)
+        self.assertEqual(len(client.program_reads), 2)
+        self.assertEqual(bot.level_size(self.t_mid, time.time()), 20)
+
+    def test_reads_every_refresh_and_on_a_new_event(self):
+        bot, client, _s, _ = self._run(programs=[])
+        t0 = time.time()
+        bot.refresh_programs(t0 + 10)
+        self.assertEqual(len(client.program_reads), 1)
+        bot.refresh_programs(t0 + mm.PROGRAM_REFRESH_SECS + 5)
+        self.assertEqual(len(client.program_reads), 2)
+        bot.state.event_ticker = "KXSOLMAXMON-SOL-27JAN31"     # rollover
+        bot.refresh_programs(t0 + mm.PROGRAM_REFRESH_SECS + 6)
+        self.assertEqual(client.program_reads[-1]["event_ticker"], "KXSOLMAXMON-SOL-27JAN31")
+
+    def test_level_and_side_caps_follow_the_program(self):
+        bot = mm.MonthlyTouchMarketMaker(SOL_MAX, FakeClient(), live=True)
+        bot.alerter.enabled = False
+        bot.state.program_windows = {"T1": [(0.0, 2e9)]}
+        self.assertEqual(bot.place_with_side_cap([mm.Quote("T1", "bid", 45, 20)], [], set(), 1.0), 1)
+        self.assertEqual(bot.place_with_side_cap([mm.Quote("T2", "bid", 45, 20)], [], set(), 1.0), 0)
+        ladder = [mm.Quote("T1", "ask", 50 + 2 * i, 20) for i in range(4)]
+        self.assertEqual(bot.place_with_side_cap(ladder, [], set(), 1.0), 3)   # side cap 3 x 20
+        # the program over: a 20-lot no longer fits a level
+        self.assertEqual(bot.place_with_side_cap([mm.Quote("T1", "bid", 41, 20)], [], set(),
+                                                 2e9 + 1), 0)
+
+    def test_status_reports_the_programs(self):
+        live = [_prog(self.t_mid, self.now - timedelta(hours=1), self.now + timedelta(days=1))]
+        bot, _c, _s, _ = self._run(programs=live)
+        bot.write_status(self.now)
+        with open(_ros.path.join(self.tmp.name, "status_SOL-MAX.json"), encoding="utf-8") as f:
+            st = _rjson.load(f)
+        self.assertEqual((st["program_size_mult"], st["program_markets_live"],
+                          st["program_markets_listed"]), (2.5, 1, 1))
+        self.assertIsNotNone(st["programs_read_at"])
+        base, _c, _s, _ = self._run(cls=mm.TouchMarketMaker, programs=live)
+        base.write_status(self.now)
+        with open(_ros.path.join(self.tmp.name, "status_SOL-MAX.json"), encoding="utf-8") as f:
+            self.assertNotIn("program_size_mult", _rjson.load(f))
 
 
 if __name__ == "__main__":

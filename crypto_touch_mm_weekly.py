@@ -252,6 +252,10 @@ class WeeklyTouchMarketMaker(mm.MonthlyTouchMarketMaker):
     max_event_risk_dollars = 0.3 * _risk("max_event")
     skew_full_at = 0.3 * _risk("max_event")
     reduce_only_at = 0.6 * _risk("max_event")
+    # The monthly's reward-program ladder (x2.5 while a market's liquidity
+    # program is live, Jack 2026-12-01 "B1") was decided on the MONTHLY
+    # programs' record only; the weekly keeps its size and reads no programs.
+    program_size_mult = 1.0
 
     def __init__(self, cfg: mm.MarketConfig, client, live: bool,
                  pinned_event: Optional[str] = None):
