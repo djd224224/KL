@@ -28,26 +28,14 @@ import requests
 
 
 def _apply_probe_env() -> None:
-    """Apply the live launcher's $ProbeEnv to our environment BEFORE
-    incentive_mm is imported, so blocklist/ladder/caps/window mults here are
-    exactly what the running bot sees (keep in sync with imm_quote_gaps.py,
-    which does the same). Workflow-provided env wins via setdefault —
-    IMM_STATUS_DIR must keep pointing at the scratch dir."""
-    try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                               "run_incentive_mm.ps1"),
-                  encoding="utf-8", errors="replace") as f:
-            txt = f.read()
-    except OSError:
-        return
-    # Anchor on `"set ` and stay single-line: the launcher also has the
-    # empty `$ProbeEnv = ""` initializer, which a lazy `.+?` with re.S
-    # walks straight through into cross-line garbage.
-    m = re.search(r'\$ProbeEnv\s*=\s*"(set [^"\n]+)"', txt)
-    if not m:
-        return
-    for k, v in re.findall(r"set ([A-Z_0-9]+)=([^&]*)&&", m.group(1) + "&&"):
-        os.environ.setdefault(k, v)
+    """Apply the live launcher's env BEFORE incentive_mm is imported, so
+    blocklist/ladder/caps/window mults here are exactly what the running bot
+    sees: imm_launcher_env ($ProbeEnv, the cmd line's IMM_POLL_SECS and,
+    since 2026-11-30, env_overrides.txt's size overrides), the parser every
+    mirror shares. Workflow-provided env wins (keep_existing): IMM_STATUS_DIR
+    must keep pointing at the scratch dir."""
+    import imm_launcher_env
+    imm_launcher_env.apply_launcher_env(keep_existing=True)
 
 
 _apply_probe_env()

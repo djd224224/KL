@@ -2074,24 +2074,15 @@ def load_credits():
 
 
 def launcher_env() -> dict:
-    """The live launcher's $ProbeEnv (run_incentive_mm.ps1), longest match --
-    line ~56 is the EMPTY default the naive regex hits first."""
+    """The env the live launcher hands the bot, the names it sets: read by
+    imm_launcher_env ($ProbeEnv, the cmd line's IMM_POLL_SECS and, since
+    2026-11-30, env_overrides.txt's size overrides; a name it unsets is left
+    out). LAUNCHER_PATH first, then the live box's own launcher."""
+    import imm_launcher_env
     for path in (LAUNCHER_PATH, r"C:\Users\jackd\Documents\KL\run_incentive_mm.ps1"):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                text = f.read()
-        except OSError:
-            continue
-        hits = re.findall(r'\$ProbeEnv\s*=\s*"(set [^"\n]+)"', text)
-        if not hits:
-            continue
-        env = {}
-        for part in max(hits, key=len).split("&&"):
-            part = part.strip()
-            if part.startswith("set "):
-                k, _, v = part[4:].partition("=")
-                env[k.strip()] = v.strip()
-        return env
+        env = imm_launcher_env.launcher_env(path, os.path.join(STATUS_DIR, "env_overrides.txt"))
+        if env:
+            return imm_launcher_env.set_values(env)
     return {}
 
 

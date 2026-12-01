@@ -95,6 +95,19 @@ class PreflightTests(unittest.TestCase):
         with open(pw.LAUNCHER, "w", encoding="utf-8") as fh:
             fh.write('$ProbeEnv = ""\n    $ProbeEnv = "set IMM_DAILY_LOSS_LIMIT=5000&& set IMM_SWEEP_BREAKER=on&&"\n')
 
+    def test_the_launcher_env_takes_the_size_overrides_too(self):
+        # 2026-11-30: env_overrides.txt is what the bot runs with, appended last by the launcher
+        p = os.path.join(pw.INC, "env_overrides.txt")      # where pvd_waves reads it, as setUp writes pw.LAUNCHER
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write("IMM_DAILY_LOSS_LIMIT=1\nIMM_SNOW_DAYS_SIZE_MULT=10\n")
+        try:
+            env = pw.launcher_env()
+        finally:
+            os.remove(p)
+        self.assertEqual(env["IMM_SNOW_DAYS_SIZE_MULT"], "10")
+        self.assertEqual(env["IMM_DAILY_LOSS_LIMIT"], "5000")   # only *_SIZE_MULT lines count
+        self.assertEqual(pw.launcher_env(), {"IMM_DAILY_LOSS_LIMIT": "5000", "IMM_SWEEP_BREAKER": "on"})
+
     def test_a_healthy_bot_passes(self):
         cs = pw.guard_checks()
         self.assertFalse([c for c in cs if c[0] == pw.FAIL], cs)

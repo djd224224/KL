@@ -584,6 +584,28 @@ class TestDigestCapacity(unittest.TestCase):
         finally:
             self.dg.LAUNCHER_ENV.update(saved)
 
+    def test_note_checks_the_env_against_the_running_bots_record(self):
+        # 2026-11-30: every mirror missed env_overrides.txt (IMM_SNOW_DAYS_SIZE_MULT=10); the
+        # note now compares this process's env with the bot's own newest config_history row
+        import imm_launcher_env
+        meta = {"run_id": "r1", "ts": "2026-12-01T00:27:07+00:00", "path": "x"}
+        same = {n: os.environ[n] for n in self.dg.LAUNCHER_ENV if n.startswith("IMM_") and n in os.environ}
+        with mock.patch.object(imm_launcher_env, "bot_record", return_value=(meta, same)), \
+                mock.patch.object(self.dg, "capacity_config_mismatches", return_value=[]):
+            note = self.dg.capacity_note()
+        self.assertIn("verified); the env matches the running bot's own record (run r1, started "
+                      "2026-12-01 00:27Z)", note)
+        self.assertFalse(note.startswith("!!"), note)
+        with mock.patch.object(imm_launcher_env, "bot_record",
+                               return_value=(meta, dict(same, IMM_SNOW_DAYS_SIZE_MULT="99"))), \
+                mock.patch.object(self.dg, "capacity_config_mismatches", return_value=[]):
+            note = self.dg.capacity_note()
+        self.assertTrue(note.startswith("!! caps mirrored from the live launcher"), note)
+        self.assertIn("IMM_SNOW_DAYS_SIZE_MULT: bot 99", note)
+        with mock.patch.object(imm_launcher_env, "bot_record", side_effect=OSError("disk")), \
+                mock.patch.object(self.dg, "capacity_config_mismatches", return_value=[]):
+            self.assertIn("the env could not be checked against the bot (OSError)", self.dg.capacity_note())
+
 
 class TestCalibrationSeries(unittest.TestCase):
     """The dashboard's paid rate per family is credited / RAW estimate on

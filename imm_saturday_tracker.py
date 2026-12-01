@@ -91,20 +91,13 @@ def _env_from_registry(name: str) -> str:
 
 
 def _apply_launcher_env() -> dict:
-    """Mirror the live bot's config (the launcher's $ProbeEnv `set NAME=VALUE&&`
-    pairs) BEFORE incentive_mm is imported, so SAT_SIZE_MULT / SAT_MULT_EXCLUDE
-    here are the live ones."""
-    applied = {}
-    try:
-        with open(LAUNCHER_PATH, encoding="utf-8") as f:
-            text = f.read()
-    except OSError:
-        return applied
-    for chunk in re.findall(r'\$ProbeEnv\s*=\s*"(set .*?)"', text, re.S):
-        for name, val in re.findall(r"set ([A-Za-z_][A-Za-z0-9_]*)=([^&]*)&&", chunk):
-            os.environ[name] = val
-            applied[name] = val
-    return applied
+    """Mirror the live bot's config BEFORE incentive_mm is imported, so
+    SAT_SIZE_MULT / SAT_MULT_EXCLUDE here are the live ones: the env
+    run_incentive_mm.ps1 hands the bot, read by imm_launcher_env ($ProbeEnv,
+    the cmd line's IMM_POLL_SECS and, since 2026-11-30, env_overrides.txt's
+    size overrides; a name the launcher unsets is removed)."""
+    import imm_launcher_env
+    return imm_launcher_env.apply_launcher_env(launcher_path=LAUNCHER_PATH)
 
 
 _LAUNCHER_ENV = _apply_launcher_env()

@@ -55,27 +55,19 @@ LAUNCHER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 
 def _apply_launcher_env() -> dict:
-    """Mirror the LIVE bot's config by parsing `set NAME=VALUE&&` pairs out of
-    the launcher's $ProbeEnv string. Must run BEFORE incentive_mm is imported —
-    its config is read at import time.
+    """Mirror the LIVE bot's config: the env run_incentive_mm.ps1 hands the
+    bot, read by imm_launcher_env (its $ProbeEnv, the cmd line's
+    IMM_POLL_SECS and, since 2026-11-30, env_overrides.txt's size overrides;
+    a name the launcher unsets is removed). Must run BEFORE incentive_mm is
+    imported -- its config is read at import time.
 
     Required for the capacity section to mean anything: on defaults this
     process sees a $1,000 budget and a 35-event cap, where the live bot runs
     $50,000 and 75. Reporting headroom against the wrong ceiling is worse than
     reporting none, so the section says so loudly when the parse comes back
-    empty. Same helper (and same gotcha) as imm_quote_gaps.py."""
-    applied = {}
-    try:
-        with open(LAUNCHER_PATH, encoding="utf-8") as f:
-            text = f.read()
-    except OSError:
-        return applied
-    for chunk in re.findall(r'\$ProbeEnv\s*=\s*"(set .*?)"', text, re.S):
-        for name, val in re.findall(
-                r"set ([A-Za-z_][A-Za-z0-9_]*)=([^&]*)&&", chunk):
-            os.environ[name] = val
-            applied[name] = val
-    return applied
+    empty. Same helper as imm_quote_gaps.py."""
+    import imm_launcher_env
+    return imm_launcher_env.apply_launcher_env(launcher_path=LAUNCHER_PATH)
 
 
 LAUNCHER_ENV = _apply_launcher_env()
@@ -494,6 +486,19 @@ def capacity_config_mismatches():
     return out
 
 
+def env_parity() -> str:
+    """This process's env against the running bot's own record (its newest
+    LIVE config_history row), worded to follow "the env": what
+    imm_launcher_env.drift_text says. A launcher edit not live until a restart,
+    or env the mirror does not read, shows here (2026-11-30)."""
+    try:
+        import imm_launcher_env
+        meta, rec = imm_launcher_env.bot_record()
+        return imm_launcher_env.drift_text(meta, imm_launcher_env.drift(rec, names=LAUNCHER_ENV))
+    except Exception as e:  # noqa: BLE001 -- the note never breaks the email
+        return f"could not be checked against the bot ({type(e).__name__})"
+
+
 def capacity_note():
     """Loud when the ceilings are not the bot's — see _apply_launcher_env."""
     if not LAUNCHER_ENV:
@@ -507,8 +512,10 @@ def capacity_note():
                 "NOT what the bot is running".format(
                     ", ".join(f"{v}: launcher {w}, in effect {g:g}"
                               for v, w, g in bad)))
-    return ("caps mirrored from the live launcher ({} vars, {} verified)"
-            .format(len(LAUNCHER_ENV), len(_CAP_CHECKS)))
+    parity = env_parity()
+    return ("{}caps mirrored from the live launcher ({} vars, {} verified); the env {}"
+            .format("!! " if parity.startswith("differs") else "", len(LAUNCHER_ENV),
+                    len(_CAP_CHECKS), parity))
 
 
 def calibration_status():

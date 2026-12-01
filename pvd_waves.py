@@ -1517,16 +1517,13 @@ def _line_ts(ln: str):
 
 
 def launcher_env() -> dict:
-    try:
-        with open(LAUNCHER, encoding="utf-8", errors="replace") as fh:
-            txt = fh.read()
-    except OSError:
-        return {}
-    found = re.findall(r'\$ProbeEnv\s*=\s*"([^"]*)"', txt)
-    env = {}
-    for k, v in re.findall(r"set (IMM_[A-Z0-9_]+)=([^&]*)&&", max(found, key=len) if found else ""):
-        env[k] = v.strip()
-    return env
+    """The IMM_ env the live launcher hands the bot, the names it sets: read
+    by imm_launcher_env ($ProbeEnv, the cmd line's IMM_POLL_SECS and, since
+    2026-11-30, env_overrides.txt's size overrides; a name it unsets is left
+    out)."""
+    import imm_launcher_env
+    return imm_launcher_env.set_values(
+        imm_launcher_env.launcher_env(LAUNCHER, os.path.join(INC, "env_overrides.txt")), "IMM_")
 
 
 def guard_checks(now=None) -> list:

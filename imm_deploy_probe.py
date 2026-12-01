@@ -35,21 +35,12 @@ import requests
 
 
 def _apply_probe_env() -> None:
-    """Live launcher's $ProbeEnv, applied BEFORE incentive_mm import (same
-    trick as kxtruev_diag.py / imm_quote_gaps.py — keep the three in sync).
-    Workflow-provided env wins via setdefault."""
-    try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                               "run_incentive_mm.ps1"),
-                  encoding="utf-8", errors="replace") as f:
-            txt = f.read()
-    except OSError:
-        return
-    m = re.search(r'\$ProbeEnv\s*=\s*"(set [^"\n]+)"', txt)
-    if not m:
-        return
-    for k, v in re.findall(r"set ([A-Z_0-9]+)=([^&]*)&&", m.group(1) + "&&"):
-        os.environ.setdefault(k, v)
+    """The live launcher's env, applied BEFORE the incentive_mm import:
+    imm_launcher_env ($ProbeEnv, the cmd line's IMM_POLL_SECS and, since
+    2026-11-30, env_overrides.txt's size overrides), the parser every mirror
+    shares. Workflow-provided env wins (keep_existing)."""
+    import imm_launcher_env
+    imm_launcher_env.apply_launcher_env(keep_existing=True)
 
 
 _apply_probe_env()

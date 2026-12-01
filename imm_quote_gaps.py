@@ -92,24 +92,13 @@ def _env_from_registry(name: str) -> str:
 
 
 def _apply_launcher_env() -> dict:
-    """Mirror the live bot's config: parse `set NAME=VALUE&&` pairs out of the
-    launcher's $ProbeEnv string (the task runs with -Probe) and apply them.
-    Must run BEFORE incentive_mm is imported — its config is read at import."""
-    applied = {}
-    try:
-        with open(LAUNCHER_PATH, encoding="utf-8") as f:
-            text = f.read()
-    except OSError:
-        return applied
-    # The launcher initializes $ProbeEnv = "" and only fills it under -Probe
-    # (which the live task passes) — take the assignment that actually
-    # contains `set` pairs, not the empty initializer.
-    for chunk in re.findall(r'\$ProbeEnv\s*=\s*"(set .*?)"', text, re.S):
-        for name, val in re.findall(
-                r"set ([A-Za-z_][A-Za-z0-9_]*)=([^&]*)&&", chunk):
-            os.environ[name] = val
-            applied[name] = val
-    return applied
+    """Mirror the live bot's config: the env run_incentive_mm.ps1 hands the
+    bot, read by imm_launcher_env (its $ProbeEnv, the cmd line's IMM_POLL_SECS
+    and, since 2026-11-30, env_overrides.txt's size overrides; a name the
+    launcher unsets is removed). Must run BEFORE incentive_mm is imported --
+    its config is read at import."""
+    import imm_launcher_env
+    return imm_launcher_env.apply_launcher_env(launcher_path=LAUNCHER_PATH)
 
 
 _LAUNCHER_ENV = _apply_launcher_env()
@@ -130,6 +119,12 @@ if _LAUNCHER_ENV:
 else:
     log("[GAPS] WARNING: no $ProbeEnv vars parsed from the launcher — "
         "running on incentive_mm DEFAULTS (blocklist/caps may differ from live)")
+try:                                # the mirror against the running bot's own record
+    import imm_launcher_env as _le
+    _meta, _rec = _le.bot_record()
+    log(f"[GAPS] the mirrored env {_le.drift_text(_meta, _le.drift(_rec, names=_LAUNCHER_ENV))}")
+except Exception as _e:  # noqa: BLE001 -- a log line never stops the import
+    log(f"[GAPS] the mirrored env could not be checked against the bot ({type(_e).__name__})")
 
 STATE_PATH = os.path.join(imm.STATUS_DIR, "imm_state.json")
 STATUS_PATH = os.path.join(imm.STATUS_DIR, "status_incentive_mm.json")
