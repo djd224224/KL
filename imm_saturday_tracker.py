@@ -1761,60 +1761,107 @@ def build_report(blocks, books, gate, stepup, now_utc, through_et, prev=None, la
     return rep
 
 
+def failed_summary(st: dict) -> str:
+    """ASCII: how many judged Saturdays failed which checks, e.g. '7 of 9
+    judged Saturdays failed a check: D1 on 7, G2 on 1, G3 on 3' ('' when none
+    failed). The full reason, every failed check, stays in the Details."""
+    bad = [c for c in (st or {}).get("checks") or [] if c["ok"] is False]
+    if not bad:
+        return ""
+    by = {}
+    for c in bad:
+        if c["saturday"] != "pooled":
+            by.setdefault(c["check"].split()[0], set()).add(c["saturday"])
+    sats = {c["saturday"] for c in bad if c["saturday"] != "pooled"}
+    what = [f"{k} on {len(v)}" for k, v in sorted(by.items())]
+    what += [f"{c['check'].split()[0]} pooled" for c in bad if c["saturday"] == "pooled"]
+    return (f"{len(sats)} of {len(st.get('saturdays') or [])} judged Saturdays failed a check: " + ", ".join(what))
+
+
+def stepup_status_line(st: dict, html: bool = False) -> str:
+    """The step-up section's status line: a DEGRADED verdict's failures as a
+    count (the checks table in Details lists them), any other verdict's own
+    one-line reason."""
+    if st.get("status") == "DEGRADED":
+        dash = "—" if html else "--"
+        return f"{failed_summary(st)} {dash} the checks table in Details lists them"
+    return st.get("reason") or ""
+
+
 def _verdict_head(rep) -> str:
-    """The verdict's first clause, ASCII."""
+    """The rule's result in a few words, ASCII (the 'Verdict:' line)."""
     st, gate = rep["stepup"], rep["gate"]
     x = f"x{rep['level_last']:g}"
     s = st.get("status") or "OFF"
     if s == "RAISE":
-        return f"Saturdays stay {x}, and x{st['next_mult']:g} looks worth trying."
+        return f"{x} holds, and the step-up rules say x{st['next_mult']:g} is worth trying (RAISE)"
     if s == "HOLD":
-        return f"Saturdays stay {x}; no further step: {st.get('reason', '')}."
+        return f"{x} holds, no further step (HOLD by the step-up rules)"
     if s == "DEGRADED":
-        bad = [c for c in st.get("checks") or [] if c["ok"] is False and c["saturday"] != "pooled"]
-        sats = sorted({c["saturday"] for c in bad})
-        by = {}
-        for c in bad:
-            by.setdefault(c["check"].split()[0], set()).add(c["saturday"])
-        what = ", ".join(f"{k} on {len(v)}" for k, v in sorted(by.items()))
-        d, xp = st.get("d_net"), f"x{st['prev_mult']:g}"
-        return (f"By the step-up watch's rules {x} is DEGRADED: {len(sats)} of {len(st.get('saturdays') or [])} "
-                f"judged {x} Saturdays failed a check ({what})"
-                + (f", and together they made {_usd(d)} against {xp} (modelled)" if d is not None else "")
-                + f"; consider {xp} back.")
+        return f"{x} DEGRADED by the step-up rules - consider x{st['prev_mult']:g} back"
     if s == "UNMEASURED":
         first = st.get("since")
         why = next((u["why"] for u in st.get("unmeasured") or [] if u["saturday"] == first), "")
-        return f"Saturdays stay {x}, but the step-up is not measured since {_md(first)} ({why})."
+        return f"{x} holds, but the step-up is not measured since {_md(first)} ({why})"
     if s == "WATCHING":
-        return f"Saturdays stay {x}; the step-up watch is still collecting ({st.get('reason', '')})."
+        return (f"{x} holds; the step-up watch has {len(st.get('mature') or [])} of {STEP_MIN_SATURDAYS} judged "
+                f"Saturdays it needs (WATCHING)")
     if s == "PENDING":
-        return f"Saturdays stay {x}; the newest Saturday is not a day + 24h old yet."
+        return f"{x} holds; the newest Saturday is not a day + 24h old yet (PENDING)"
     gs = gate.get("status")
     if gs == "FAIL":
-        return f"The {x} re-check fails ({gate.get('reason', '')}); the verdict on file is not rewritten."
+        return f"the {x} re-check fails - the verdict on file is not rewritten"
     if gs == "PASS":
-        return f"Saturdays stay {x}: the re-check passes."
-    return f"Saturdays run {x}; the re-check is {str(gs or 'pending').lower()}."
+        return f"{x} holds: the re-check passes"
+    return f"{x} runs; the re-check is {str(gs or 'pending').lower()}"
+
+
+def _measured_line(rep) -> str:
+    """The 'Measured:' line: the boosted book's Saturday vs weekday nets."""
+    x = f"x{rep['level_last']:g}"
+    p, last = rep["pools"].get("since"), rep["pools"].get("last")
+    if p and p["n"]:
+        out = (f"on the series that carried {x}, the {p['n']} Saturday{'s' if p['n'] != 1 else ''} since "
+               f"{_md(p['first'])} netted {_usd(p['net'])} a Saturday against {_usd(p['w_net'])} a weekday on the "
+               f"same series")
+        if last and last["n"]:
+            out += (f"; last Saturday {_usd(last['net'])} against {_usd(last['w_net'])}. Those series were "
+                    f"{last['ct_share']:.0f}% of last Saturday's long-dated contracts and {last['rent_share']:.0f}% "
+                    f"of its modelled rent")
+        return out + " (net = modelled rent + 24h mark-out)."
+    if last and last["unmeasured"]:
+        return f"last Saturday was not measured: {last['unmeasured'][0][1]}."
+    return ""
+
+
+def _modelled_line(rep) -> str:
+    """The 'Modelled:' line: D1 against the level below, and how much it rests
+    on its mark-out reference."""
+    st = rep["stepup"]
+    d, d1, rows = st.get("d_net"), st.get("d_net_mo1"), st.get("dollars") or []
+    if d is None or not rows:
+        return ""
+    xp = f"x{st['prev_mult']:g}"
+    out = (f"D1 says the {len(rows)} x{st['cur_mult']:g} Saturday{'s' if len(rows) != 1 else ''} made {_usd(d)} "
+           f"together against what {xp} would have")
+    if d1 is not None:
+        flips = (d <= -D1_TOL_USD < D1_TOL_USD <= d1) or (d1 <= -D1_TOL_USD < D1_TOL_USD <= d)
+        out += (f"; with {xp} fills costing what weekday fills cost it is {_usd(d1)}"
+                + (" - the step's value is not settled" if flips else " - the sign holds either way"))
+    return out + "."
 
 
 def takeaway(rep) -> list:
-    """The verdict in plain words (ASCII): [what to do and what the boosted
-    book made, what changed since last week]."""
-    x = f"x{rep['level_last']:g}"
-    p, last = rep["pools"].get("since"), rep["pools"].get("last")
-    one = _verdict_head(rep)
-    if p and p["n"]:
-        share = (f" ({last['ct_share']:.0f}% of last Saturday's long-dated contracts, {last['rent_share']:.0f}% of "
-                 f"its modelled rent; the rest did not carry it)" if last and last["n"] else "")
-        one += (f" On the series that carried {x}{share}, the {p['n']} Saturday{'s' if p['n'] != 1 else ''} measured "
-                f"since {_md(p['first'])} netted {_usd(p['net'])} a Saturday against {_usd(p['w_net'])} a weekday "
-                f"on the same series")
-        if last and last["n"]:
-            one += f"; last Saturday {_usd(last['net'])} against {_usd(last['w_net'])}"
-        one += " (modelled rent + 24h mark-out)."
-    elif last and last["unmeasured"]:
-        one += f" Last Saturday was not measured: {last['unmeasured'][0][1]}."
+    """The verdict in plain words (ASCII), as (label, text) lines: Verdict
+    (the rule's result), Measured (the boosted book's Saturday vs weekday
+    nets), Modelled (D1 and its sensitivity), then Since last week."""
+    lines = [("Verdict", _verdict_head(rep) + ".")]
+    m = _measured_line(rep)
+    if m:
+        lines.append(("Measured", m))
+    m = _modelled_line(rep)
+    if m:
+        lines.append(("Modelled", m))
     two = []
     newest = rep["rows"][-1] if rep["rows"] else None
     prev, st = rep.get("prev") or {}, rep["stepup"]
@@ -1839,8 +1886,9 @@ def takeaway(rep) -> list:
         two.append(f"last week's email said \"{words}\""
                    + (" on the old whole-group read, which filed the November x2 Saturdays as x1.25 / x1.5"
                       if sent < METHOD_FROM else ""))
-    two = ("Since last week: " + "; ".join(two) + ".") if two else ""
-    return [one] + ([two] if two else [])
+    if two:
+        lines.append(("Since last week", "; ".join(two) + "."))
+    return lines
 
 
 def verdict_words(st: dict, gate: dict, level: float) -> str:
@@ -1948,7 +1996,9 @@ def render(g: pd.DataFrame, through_et: str, gate: dict = None, written: bool = 
     level = report["level_last"] if report else configured_sat_level(last_saturday(through_et))
     lines = [f"IMM Saturday x{level:g} tracker - through {through_et} (ET days since {SINCE})", _intro_text(through_et)]
     if report:
-        lines += ["", "VERDICT: " + " ".join(report["takeaway"])]
+        lines.append("")
+        lines += [f"{label.upper() if label != 'Since last week' else label}: {text}"
+                  for label, text in report["takeaway"]]
         lines += ["", "== the boosted book in dollars, per Saturday / per weekday (same series, same hours) =="]
         for k in ("last", "last4", "since"):
             lines.append(_pool_text(report["pools"].get(k)))
@@ -1957,7 +2007,8 @@ def render(g: pd.DataFrame, through_et: str, gate: dict = None, written: bool = 
                      "models what the step bought.)")
     if stepup and stepup.get("status") != "OFF":
         lines += ["", f"== step-up watch: x{stepup['cur_mult']:g} -> x{stepup['next_mult']:g}? =="]
-        lines.append(f"status: {stepup['status']}" + (f" - {stepup['reason']}" if stepup.get("reason") else ""))
+        short = stepup_status_line(stepup)
+        lines.append(f"status: {stepup['status']}" + (f" - {short}" if short else ""))
         lines += dollars_text(stepup.get("dollars") or [], stepup.get("d_net"))
         sens = d1_sensitivity(stepup)
         if sens:
@@ -2257,7 +2308,7 @@ def _stepup_html(st: dict) -> str:
     x, xb, xn = f"×{st['cur_mult']:g}", f"×{st['prev_mult']:g}", f"×{st['next_mult']:g}"
     h = [f'<h3 style="{S_H3}">Step-up watch: {x} → {xn}?</h3>',
          f'<p style="{S_P}">{_status_span(st["status"])}'
-         + (f' — {_esc(st["reason"])}' if st.get("reason") else "") + "</p>"]
+         + (f' — {_esc(stepup_status_line(st, html=True))}' if stepup_status_line(st) else "") + "</p>"]
     d = st.get("d_net")
     h.append(f'<p style="{S_P}">Saturdays judged at {x}: {_esc(_span(st["saturdays"]))} '
              f'({len(st["saturdays"])} of {len(st.get("at_level") or [])} configured); against {xb}: '
@@ -2389,10 +2440,15 @@ def _render_html(g: pd.DataFrame, through_et: str, gate: dict, written: bool, st
          f'<h2 style="margin:0 0 4px 0;font-size:18px">Saturday multiplier ×{level:g}: through {d:%a %b} {d.day} (ET)</h2>',
          f'<p style="margin:0 0 10px 0;color:{MUTED};font-size:13px">{_esc(_intro_text(through_et, html=True))}</p>']
     if report:
-        tk = report["takeaway"]
-        h.append(f'<p style="margin:0 0 10px 0;font-size:14px"><b>{_esc(tk[0])}</b></p>')
-        if len(tk) > 1:
-            h.append(f'<p style="{S_P}">{_esc(tk[1])}</p>')
+        # three short lines -- Verdict (the rule), Measured, Modelled -- then
+        # what changed since last week
+        tk = [(lab, txt) for lab, txt in report["takeaway"] if lab != "Since last week"]
+        since = [txt for lab, txt in report["takeaway"] if lab == "Since last week"]
+        h.append('<p style="margin:0 0 10px 0;font-size:14px;line-height:1.5">'
+                 + "<br>".join((f"<b>{lab}: {_esc(txt)}</b>" if lab == "Verdict" else f"<b>{lab}:</b> {_esc(txt)}")
+                               for lab, txt in tk) + "</p>")
+        if since:
+            h.append(f'<p style="{S_P}">Since last week: {_esc(since[0])}</p>')
         h.append(f'<h3 style="{S_H3}">The boosted book in dollars</h3>')
         h.append(_summary_html(report))
         h.append(f'<p style="{S_NOTE}">The series that carried the Saturday size, against the same series on the '
@@ -2423,19 +2479,25 @@ def _render_html(g: pd.DataFrame, through_et: str, gate: dict, written: bool, st
         d1_above = (on and bool(stepup.get("dollars")) and {r["saturday"] for r in gate.get("dollars") or []}
                     <= {r["saturday"] for r in stepup["dollars"]})
         h.append(_gate_html(gate, written, d1_above))
-    if on and (stepup.get("rows") or stepup.get("checks")):
+    if on:
         # the step-up's Saturdays are units the gate re-check also judged:
-        # what that table already shows is not repeated
+        # what that table already shows is not repeated. The verdict's full
+        # reason (every failed check) lives here; the section above carries
+        # its count (stepup_status_line)
         keep = _last_saturdays(stepup.get("saturdays") or [])
         rows = [r for r in _recent(stepup.get("rows") or [], keep) if (r["saturday"], r["block"]) not in shown_rows]
         checks = [c for c in _recent(stepup.get("checks") or [], keep)
                   if (c["saturday"], c["check"], c["detail"]) not in shown_checks]
         h.append(f'<h4 style="{S_H4}">Step-up watch checks (×{stepup["cur_mult"]:g} Saturdays)</h4>')
-        h.append(f'<p style="{S_NOTE}">The last {len(keep)} judged Saturdays ({_span(keep)})'
-                 + ("; the rates and checks the 2× gate re-check above shows for them are not repeated"
-                    if len(rows) < len(_recent(stepup.get("rows") or [], keep))
-                    or len(checks) < len(_recent(stepup.get("checks") or [], keep)) else "")
-                 + '; every Saturday\'s are in the text part of this email.</p>')
+        h.append(f'<p style="{S_P}">{_status_span(stepup["status"])}'
+                 + (f' <span style="color:{_MUTED}">— {_esc(stepup["reason"])}</span>' if stepup.get("reason") else "")
+                 + "</p>")
+        if keep:
+            h.append(f'<p style="{S_NOTE}">The last {len(keep)} judged Saturdays ({_span(keep)})'
+                     + ("; the rates and checks the 2× gate re-check above shows for them are not repeated"
+                        if len(rows) < len(_recent(stepup.get("rows") or [], keep))
+                        or len(checks) < len(_recent(stepup.get("checks") or [], keep)) else "")
+                     + '; every Saturday\'s are in the text part of this email.</p>')
         if rows:
             h.append(_block_rows_html(rows, fills=False))
         if checks:

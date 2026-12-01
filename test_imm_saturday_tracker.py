@@ -384,10 +384,14 @@ class StepUpWatchTests(unittest.TestCase):
         self.assertIn("-$100 against x1.5", st["reason"])
         self.assertIn('"verdict": "FAIL"', sat.stepup_how(st))
         self.assertEqual(sat.stepup_subject(st), " - x2 DEGRADED: consider x1.5")
-        # the verdict says what failed, and that D1 is modelled
+        # the verdict in a few words; the step-up's status line a count, the
+        # full reason (every failed check) in the Details
         self.assertEqual(sat._verdict_head(dict(stepup=st, gate={}, level_last=2.0)),
-                         "By the step-up watch's rules x2 is DEGRADED: 1 of 1 judged x2 Saturdays failed a check "
-                         "(D1 on 1), and together they made -$100 against x1.5 (modelled); consider x1.5 back.")
+                         "x2 DEGRADED by the step-up rules - consider x1.5 back")
+        self.assertEqual(sat.failed_summary(st), "1 of 1 judged Saturdays failed a check: D1 on 1")
+        self.assertEqual(sat.stepup_status_line(st),
+                         "1 of 1 judged Saturdays failed a check: D1 on 1 -- the checks table in Details lists them")
+        self.assertIn("— the checks table in Details lists them", sat.stepup_status_line(st, html=True))
 
     def test_levels_and_mixed_saturdays(self):
         # a Saturday configured x2 that ran part x1.5, part x2 (1.75) is
@@ -883,7 +887,8 @@ class BoostedBookTests(unittest.TestCase):
         # the report says so instead of a verdict
         rep = sat.build_report(blocks, books, g, st, AFTER_1128, "2026-11-29")
         self.assertEqual(rep["pools"]["last"]["n"], 0)
-        self.assertIn("not measured since 11/28", rep["takeaway"][0])
+        self.assertEqual(rep["takeaway"][0][0], "Verdict")
+        self.assertIn("not measured since 11/28", rep["takeaway"][0][1])
 
     def test_subject_names_the_configured_level_and_the_verdict(self):
         books = sat.boosted_books(self.ser, "2026-11-29")
@@ -912,13 +917,17 @@ class BoostedBookTests(unittest.TestCase):
         prev = sat.evaluate_stepup(blocks, AFTER_1128 - timedelta(days=7), "2026-11-22", 1.5, 2.0, books=books)
         rep = sat.build_report(blocks, books, g, st, AFTER_1128, "2026-11-29", prev,
                                ("2026-11-23", "IMM Saturday x1.5 tracker - through 2026-11-22 - x2 DEGRADED: consider x1.5"))
-        tk = rep["takeaway"]
-        self.assertTrue(tk[0].startswith("Saturdays stay x2"), tk[0])
-        self.assertIn("On the series that carried x2 (3% of last Saturday's long-dated contracts", tk[0])
-        self.assertIn("11/28 added", tk[1])
-        self.assertIn('last week\'s email said "x2 DEGRADED: consider x1.5" on the old whole-group read', tk[1])
+        tk = dict(rep["takeaway"])
+        self.assertEqual([lab for lab, _t in rep["takeaway"]], ["Verdict", "Measured", "Since last week"])
+        self.assertTrue(tk["Verdict"].startswith("x2 holds"), tk["Verdict"])
+        self.assertIn("on the series that carried x2, the 1 Saturday since 11/28 netted", tk["Measured"])
+        self.assertIn("Those series were 3% of last Saturday's long-dated contracts", tk["Measured"])
+        self.assertIn("11/28 added", tk["Since last week"])
+        self.assertIn('last week\'s email said "x2 DEGRADED: consider x1.5" on the old whole-group read',
+                      tk["Since last week"])
         html = sat.render_html(_frame(), "2026-11-29", g, False, st, rep)
-        order = [sat._esc(tk[0]), "The boosted book in dollars", "Step-up watch: ×2 → ×2.5?", "What this can",
+        order = [f"<b>Verdict: {sat._esc(tk['Verdict'])}</b>", "<b>Measured:</b>", "Since last week:",
+                 "The boosted book in dollars", "Step-up watch: ×2 → ×2.5?", "What this can",
                  ">Details<", "Each Saturday, boosted book", "2× gate re-check", "Per day — long-dated",
                  "Column legend"]
         at = [html.find(s) for s in order]
@@ -932,7 +941,8 @@ class BoostedBookTests(unittest.TestCase):
         # the text part: the same order, ASCII
         text = sat.render(_frame(), "2026-11-29", g, False, st, rep)
         text.encode("cp1252")
-        t_at = [text.find(s) for s in ("VERDICT: Saturdays stay x2", "== the boosted book in dollars",
+        t_at = [text.find(s) for s in ("VERDICT: x2 holds", "MEASURED: on the series", "Since last week: ",
+                                       "== the boosted book in dollars",
                                        "== step-up watch", "== what this can't see", "DETAILS",
                                        "== each Saturday, boosted book", "== 2x gate", "== per day: LONG-DATED")]
         self.assertNotIn(-1, t_at)
@@ -1008,10 +1018,44 @@ class HtmlSizeTests(unittest.TestCase):
         self.assertIn("the step-up watch above shows the same per-Saturday rows", html)
         # nothing above Details is dropped: the verdict, the summary, every D1 row, the drivers
         top = html[:html.find(">Details<")]
-        self.assertIn(sat._esc(self.rep["takeaway"][0]), top)
+        self.assertIn(sat._esc(self.rep["takeaway"][0][1]), top)
         for r in self.st["dollars"]:
             self.assertIn(f">{r['saturday']}<", top)
         self.assertEqual(top.count("KXFAMILY0"), 3)                 # the drivers, three Saturdays
+
+    def test_the_verdict_is_three_short_lines_and_the_status_a_count(self):
+        # coordinator 2026-11-30: Verdict / Measured / Modelled, then Since
+        # last week; the step-up status line a count, the full reason in Details
+        self.assertEqual([lab for lab, _t in self.rep["takeaway"]],
+                         ["Verdict", "Measured", "Modelled", "Since last week"])
+        html = sat.render_html(self.g, "2026-11-29", self.gate, False, self.st, self.rep)
+        top = html[:html.find(">Details<")]
+        self.assertIn("<b>Verdict: x2 DEGRADED by the step-up rules - consider x1.5 back.</b><br><b>Measured:</b> "
+                      "on the series that carried x2, the 9 Saturdays since 10/03 netted", top)
+        self.assertIn("<br><b>Modelled:</b> D1 says the 9 x2 Saturdays made", top)
+        self.assertIn("— 3 of 9 judged Saturdays failed a check: D1 on 3 — the checks table in Details lists them", top)
+        full = sat._esc(self.st["reason"])
+        self.assertNotIn(full, top)
+        self.assertIn(full, html[html.find(">Details<"):])
+        self.assertLess(len(html.encode("utf-8")), sat.HTML_MAX_BYTES)
+        text = sat.render(self.g, "2026-11-29", self.gate, False, self.st, self.rep)
+        t_top, t_det = text.split("DETAILS", 1)
+        for s in ("VERDICT: x2 DEGRADED by the step-up rules - consider x1.5 back.", "\nMEASURED: on the series",
+                  "\nMODELLED: D1 says", "\nSince last week: ",
+                  "status: DEGRADED - 3 of 9 judged Saturdays failed a check: D1 on 3 -- the checks table in Details"):
+            self.assertIn(s, t_top)
+        self.assertNotIn(self.st["reason"], t_top)
+        self.assertIn(self.st["reason"], t_det)
+
+    def test_modelled_says_when_the_sign_rests_on_the_reference(self):
+        st = dict(status="DEGRADED", cur_mult=2.0, prev_mult=1.5, d_net=-1236.0, d_net_mo1=343.0,
+                  dollars=[{}] * 9)
+        self.assertEqual(sat._modelled_line(dict(stepup=st)),
+                         "D1 says the 9 x2 Saturdays made -$1,236 together against what x1.5 would have; with x1.5 "
+                         "fills costing what weekday fills cost it is +$343 - the step's value is not settled.")
+        self.assertTrue(sat._modelled_line(dict(stepup=dict(st, d_net_mo1=-80.0))).endswith(
+            "it is -$80 - the sign holds either way."))
+        self.assertEqual(sat._modelled_line(dict(stepup=dict(st, d_net=None))), "")
 
     def test_the_text_part_keeps_everything(self):
         text = sat.render(self.g, "2026-11-29", self.gate, False, self.st, self.rep)
