@@ -2222,6 +2222,25 @@ class TestRewardProgramSize(unittest.TestCase):
             self._run(programs=self._ended(self.t_mid), gate="on")
         self.assertEqual(seen, [2.5, 1.0])
 
+    def test_reduce_only_x2_5_while_the_program_is_live(self):
+        # Jack 2026-12-01 "Yes, scale them": reduce-only 900 -> 2,250 net
+        pos = {self.t_cheap: 950.0}                 # past 900, short of 2,250
+        _b, _c, plain, _ = self._run(programs=[], positions=pos)
+        self.assertFalse(any(v.get("bid") for v in plain.values()))      # 1x: no bids anywhere
+        _b, _c, prog, lines = self._run(programs=self._live(self.t_cheap, self.t_mid), positions=pos)
+        self.assertEqual(prog[self.t_mid]["bid"], [20, 20, 20])
+        self.assertTrue(any("skew full at 1125, reduce-only at 2250" in ln for ln in lines))
+
+    def test_skew_saturates_at_x2_5_while_the_program_is_live(self):
+        # net +450: full 4c skew at 1x (bid fair 40 -> 36, top bid 31); 40% of
+        # it under 1,125 (bid fair 38, top bid 33)
+        pos = {self.t_cheap: 450.0}
+        _b, c_plain, _p, _ = self._run(programs=[], positions=pos)
+        _b, c_prog, _q, _ = self._run(programs=self._live(self.t_cheap, self.t_mid), positions=pos)
+        top = lambda c: max(o["yes_price"] for o in c.created
+                            if o["ticker"] == self.t_mid and o["side"] == "yes")
+        self.assertEqual((top(c_plain), top(c_prog)), (31, 33))
+
     def test_over_the_1x_caps_after_the_program_quotes_reduce_only(self):
         pos = {self.t_mid: 500.0}                   # fine at 750, over 300 once it ends
         _b, _c, live, _ = self._run(programs=self._live(self.t_mid), positions=pos)

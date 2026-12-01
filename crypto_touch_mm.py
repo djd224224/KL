@@ -206,8 +206,9 @@ REDUCE_ONLY_AT_CONTRACTS = float(os.environ.get("CMM_REDUCE_ONLY_AT", 900))
 # (1500 -> 3750), the $-at-risk cap ($450 -> $1,125 a direction) and this
 # bot's fleet risk gate limits ($500 / $1,200 / $2,000 -> $1,250 / $3,000 /
 # $5,000; the updown and annual bots keep 1x, so past it they only reduce).
-# NOT scaled: inventory skew (full at 450 net) and reduce-only (900 net).
-# When a program ends the 1x caps return and anything over them quotes
+# Inventory skew (full at 450 -> 1,125 net) and reduce-only (900 -> 2,250 net)
+# scale with the event cap too (Jack 2026-12-01: "Yes, scale them"), keeping
+# the v2.6 ratios to it (30% / 60%). When a program ends the 1x caps return and anything over them quotes
 # reduce-only until it shrinks under them. Monthly class only
 # (program_size_mult); CMM_PROGRAM_SIZE_MULT=1 turns all of it off.
 PROGRAM_SIZE_MULT = float(os.environ.get("CMM_PROGRAM_SIZE_MULT", 2.5))
@@ -1621,8 +1622,9 @@ class TouchMarketMaker:
 
     # The caps follow the ladder (Jack 2026-12-01: "raise these commensurately
     # by 2.5x"): the per-market cap on a market while its program is live, and
-    # the event cap, the $-at-risk cap and the fleet risk gate's limits (this
-    # bot's gate only) while any of the event's programs is live. Positions
+    # the event cap, the $-at-risk cap, inventory skew, reduce-only and the
+    # fleet risk gate's limits (this bot's gate only) while any of the event's
+    # programs is live. Positions
     # past the 1x caps when the program ends quote reduce-only until they
     # shrink back under them, like any market over its cap.
 
@@ -1799,6 +1801,8 @@ class TouchMarketMaker:
         ev_mult = self.event_cap_mult(now_ts)
         max_event = self.max_event * ev_mult
         max_event_risk = self.max_event_risk_dollars * ev_mult
+        skew_full_at = self.skew_full_at * ev_mult
+        reduce_only_at = self.reduce_only_at * ev_mult
         # Room left before the aggregate event cap, assuming every ladder fills.
         event_room_buy = max_event - event_net
         event_room_sell = max_event + event_net
@@ -1859,7 +1863,8 @@ class TouchMarketMaker:
                           if self.state.sigma_median is not None else ""))
         if ev_mult != 1.0:
             summary[0] += (f" [program caps x{ev_mult:g}: event {max_event:g}, "
-                           f"risk ${max_event_risk:g}/direction, gate limits x{ev_mult:g}]")
+                           f"risk ${max_event_risk:g}/direction, skew full at {skew_full_at:g}, "
+                           f"reduce-only at {reduce_only_at:g}, gate limits x{ev_mult:g}]")
         for _moneyness, ticker, strike, fair in sorted(priced):
             # Even split of the event budget over the markets not yet quoted
             # (near-money first); shares a skipped market doesn't use roll
@@ -1923,14 +1928,14 @@ class TouchMarketMaker:
                 notes.append(f"risk cap buy room {risk_buy:.0f}")
             # v2.6 rule 4: inventory skew + reduce-only well before the cap.
             fair_bid, fair_ask = skewed_fairs(fair, event_net, self.skew_max_cents,
-                                              self.skew_full_at, self.quote_offset_cents,
+                                              skew_full_at, self.quote_offset_cents,
                                               self.skew_edge_floor_cents)
             if (fair_bid, fair_ask) != (fair, fair):
                 notes.append(f"skew bid/ask fair {fair_bid}/{fair_ask}c")
-            if event_net >= self.reduce_only_at:
+            if event_net >= reduce_only_at:
                 room_buy = 0.0
                 notes.append("reduce-only (long)")
-            elif event_net <= -self.reduce_only_at:
+            elif event_net <= -reduce_only_at:
                 room_sell = 0.0
                 notes.append("reduce-only (short)")
             # v2.6 rule 2: never sell cheap tails (bids still quote).
@@ -2342,6 +2347,7 @@ class TouchMarketMaker:
                 f"on a market while its liquidity program is live, same prices; caps x{k:g} with it: "
                 f"per-market {self.max_position * k:g}, and while the event's program is live "
                 f"event {self.max_event * k:g}, risk ${self.max_event_risk_dollars * k:g}/direction, "
+                f"skew full at {self.skew_full_at * k:g}, reduce-only at {self.reduce_only_at * k:g}, "
                 f"risk gate limits x{k:g}; programs re-read every {PROGRAM_REFRESH_SECS // 60} min "
                 f"(CMM_PROGRAM_SIZE_MULT=1 turns it off)")
         log(f"cash guard {'ON' if self.cash_guard_enabled else 'OFF'}: new-risk orders held "
