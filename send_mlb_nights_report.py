@@ -88,6 +88,7 @@ FIRST_NIGHT = date(2026, 11, 27)
 PILOT_END = datetime(2026, 12, 3, 5, 0, tzinfo=timezone.utc)
 WINDOW_ET = ("00:00", "07:00")
 CFG = "code:ASTEST_MLB_"
+SIZE_DEFAULT = 3.0                 # the code's ASTEST_MLB_SIZE_MULT default, when no run records one
 CONFIG_LOOKBACK_DAYS = 7
 STOP_FILE = "astest_mlb_stop.txt"
 HALT_KEY = "ASTEST:MLB"
@@ -288,10 +289,15 @@ def family_runs(lo: datetime, hi: datetime) -> List[dict]:
                     if members is not None and str(c.get(CFG + "ENABLE")) != "True":
                         members = frozenset()
                     until = c.get(CFG + "UNTIL")
+                    try:
+                        size = float(c.get(CFG + "SIZE_MULT"))
+                    except (TypeError, ValueError):
+                        size = None
                     rows.append({"ts": ts, "run_id": r.get("run_id"), "members": members,
                                  "until": (_ts(str(until).replace(" ", "T"))
                                            if until not in (None, "", "None") else None),
-                                 "window": _parse_window(c.get(CFG + "WINDOW_ET"))})
+                                 "window": _parse_window(c.get(CFG + "WINDOW_ET")),
+                                 "size": size})
         d += timedelta(days=1)
     rows.sort(key=lambda r: r["ts"])
     before = [r for r in rows if r["ts"] <= lo.timestamp()]
@@ -354,8 +360,13 @@ def family(day: date, now: datetime, series: Optional[Iterable[str]] = None,
         for s in members[d]:
             first.setdefault(s, d)
             last[s] = d
+    # the family's size that night: the newest run started before the night
+    # ends (code:ASTEST_MLB_SIZE_MULT; x3 until Jack's 2026-12-01 "4x instead
+    # of 3x"), the code's default when no run recorded one
+    n_end = night_bounds(day, window)[1].timestamp()
+    size = next((r["size"] for r in reversed(runs) if r.get("size") and r["ts"] <= n_end), SIZE_DEFAULT)
     return {"window": window, "until": until, "nights": nights, "members": members,
-            "first": first, "last": last, "source": source}
+            "first": first, "last": last, "source": source, "size": size}
 
 
 # ---- the sinks ------------------------------------------------------------
@@ -1165,7 +1176,7 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
          f'<h2 style="margin:0 0 4px 0;font-size:18px">{LABEL}: night of {wd} '
          f'({window[0]}-{window[1]} ET)</h2>',
          f'<p style="margin:0 0 10px 0;color:{MUTED};font-size:13px">The bot\'s night family '
-         f'tonight: {who} ({fam["source"]}), x3, quoted {window[0]}-{window[1]} ET only, to '
+         f'tonight: {who} ({fam["source"]}), x{fam.get("size", SIZE_DEFAULT):g}, quoted {window[0]}-{window[1]} ET only, to '
          f'{until:%b %d %H:%M}Z. Status: <b>{status}</b>. Night {nights_done} of '
          f'{nights_done + nights_left}; {nights_left} left.</p>',
          _tbl(["", "series quoted", "markets / events quoted", "fills", "bought / sold ct",
