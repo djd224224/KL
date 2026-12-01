@@ -130,7 +130,10 @@ BLACKOUT_GUARDS = ("cpi_blackout", "aaa_blackout", "ust_blackout", "release_paus
                    "aprpotus_blackout",
                    # a named event's 07-19 ET on every bond market day
                    # (KX30YMORTW-26DEC03, 2026-11-30)
-                   "named_dark_hours")
+                   "named_dark_hours",
+                   # a family's weekday stand-down (Energy & mining 07-19,
+                   # Jobs & economy 18-24 ET, 2026-11-30)
+                   "family_hours")
 LIVE_GUARDS = ("league_live", "nfl_live", "mlb_mvp", "league_team_news", "nfl_team_news",
                "announce_halt", "announce_hold")
 DEPTH_GUARDS = ("event_depth_trip", "event_depth_hold")
@@ -159,6 +162,7 @@ GUARD_LABELS = {
     "release_pause": "state stats", "astest_window": "AS quote windows",
     "aprpotus_blackout": "RCP weekly 8am-noon",
     "named_dark_hours": "named event 7am-7pm market days",
+    "family_hours": "family weekday hours",
     "league_live": "leagues live", "nfl_live": "NFL live", "mlb_mvp": "MLB MVP games",
     "league_team_news": "team news", "nfl_team_news": "NFL team news",
     "announce_halt": "announcement jump", "announce_hold": "announcement hold",

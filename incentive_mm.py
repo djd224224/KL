@@ -11108,6 +11108,67 @@ def named_event_dark_hours(ticker: str, now_utc: Optional[datetime] = None) -> O
     return end
 
 
+# WEEKDAY STAND-DOWNS BY FAMILY (Jack 2026-11-30: "all 3", to "Energy & mining
+# go dark 7am-7pm weekdays (+$7.5/day), Jobs & economy go dark 6pm-midnight
+# weekdays (+$5.4/day)", from the family x ET-hour study of 10/30-11/29: the
+# hourly moat's rewards (MODELLED) and every fill marked to date, the
+# quoted-windows scan's own loaders). A series listed here stands aside on
+# every bond market day (bond_market_day: Mon-Fri less SIFMA's full closes;
+# holidays quote, as the named events' dark hours) from its first ET hour
+# (inclusive) to its second (exclusive), through the blackout path: every
+# resting order of the market cancelled, closes included, the market and its
+# positions kept, quoting again when the window ends. What the study found,
+# weekdays:
+#   ENERGY & MINING 07:00-19:00 ET: -$7.5/day +/- 3.5 over 20 weekdays
+#     (rewards $2.5/day, trading -$10/day; q 0.097 across the study's tests;
+#     the worst event 24% of the loss, spread over the hours and the series
+#     -- EIA crude weekly, North Dakota oil, the SPR, coal -- so no
+#     release-hour pause catches it); its other hours +$3.6/day. Dark
+#     +$7.5/day modelled, against +$4-6 at half size.
+#   JOBS & ECONOMY 18:00-24:00 ET: -$5.4/day (18-21 q 0.078, 22-23 q 0.104;
+#     the review's quoted-windows scan calls its 17-24 STAND DOWN), -13c a
+#     contract filled; dark +$5.4/day, against +$2-3 from dropping its
+#     evening x1.5.
+# The lists are the dashboard's two groups (imm_dashboard.family_of) as of
+# 11/30, every member the study scored: a series the dashboard adds to either
+# group later is not covered until it is listed here.
+# IMM_FAMILY_HOURS_STANDDOWN=0 turns both off.
+FAMILY_HOURS_STANDDOWN_ENABLE = os.environ.get("IMM_FAMILY_HOURS_STANDDOWN", "1") == "1"
+_ENERGY_MINING_SERIES = (
+    "KXSPRLVLDATE", "KXWVCOAL", "KXEIACRUDEW", "KXKYCOAL", "KXWYCOAL", "KXRIRESPOWER",
+    "KXILNUCLEAR", "KXPAGAS", "KXAKPFD", "KXNDKOIL", "KXTXOIL", "KXMNTACONITE",
+    "KXMARCELLUSGAS", "KXOKOIL")
+_JOBS_ECONOMY_SERIES = (
+    "KXKYBOURBONBARRELS", "KXWALLSTBONUS", "KXPRODCAGR", "KXWATECHEMP", "KXWIMFGEMP",
+    "KXOHMFGEMP", "KXWAAEROEMP", "KXMASCIENRDEMP", "KXTNTRANSEMP", "KXPAMFGEMP",
+    "KXAZSEMIJOBS", "KXCFNAI", "KXMOMFGEMP", "KXINTRANSEMP", "KXNCPHARMAEMP",
+    "KXDECREDITJOBS", "KXUSRETAIL", "KXWYUNEMPLOW", "KXMIAUTOEMP", "KXALVEHICLEPROD",
+    "KXWVPOP", "KXNYSECEEMP", "KXKYDISTEMP", "KXCTINSURANCEJOBS", "KXSOFTWAREUNEMP",
+    "KXGAFILMSPEND", "KXNJPHARMAEMP", "KXSCTRANSEMP", "KXORSEMICONEMP", "KXLAOILGASEMP")
+FAMILY_HOURS_STANDDOWN: Dict[str, Tuple[str, int, int]] = {
+    # series: (family, from ET hour incl., to ET hour excl.), bond market days
+    **{s_: ("Energy & mining", 7, 19) for s_ in _ENERGY_MINING_SERIES},
+    **{s_: ("Jobs & economy", 18, 24) for s_ in _JOBS_ECONOMY_SERIES},
+}
+
+
+def family_hours_standdown(series: str, now_utc: Optional[datetime] = None) -> Optional[str]:
+    """The family of `series` while it stands aside in its weekday hours
+    (FAMILY_HOURS_STANDDOWN: a bond market day, from-hour <= ET hour <
+    to-hour), else None (and None with the switch off)."""
+    if not FAMILY_HOURS_STANDDOWN_ENABLE:
+        return None
+    row = FAMILY_HOURS_STANDDOWN.get(series or "")
+    if row is None:
+        return None
+    family, lo, hi = row
+    now = now_utc if now_utc is not None else datetime.fromtimestamp(time.time(), timezone.utc)
+    et = now.astimezone(ET)
+    if not (lo <= et.hour < hi) or not bond_market_day(et.date()):
+        return None
+    return family
+
+
 # FULL FREEZE by EXACT series (Jack 2026-07-29 am: "stop quoting COMPANY
 # events" — escalates the 7/28 run-off to zero orders; positions ride to
 # settlement per the standing freeze rule). EXACT matching, not prefix:
@@ -17028,6 +17089,8 @@ _CONFIG_CODE_KNOBS = (
     "NAMED_EVENT_DAY_SIZE_ENABLE", "NAMED_EVENT_DAY_SIZE",
     # ...dark 07-19 ET on every bond market day (2026-11-30)
     "NAMED_EVENT_DARK_HOURS_ENABLE", "NAMED_EVENT_DARK_HOURS",
+    # family weekday stand-downs: Energy & mining 07-19, Jobs & economy 18-24 (2026-11-30)
+    "FAMILY_HOURS_STANDDOWN_ENABLE", "FAMILY_HOURS_STANDDOWN",
     # KXOPENSOURCESHARE stopped (2026-11-29)
     "VERCEL_OSS_STOP",
     # the Senate Democratic leader vote counts stopped (2026-11-30)
@@ -46862,6 +46925,16 @@ class IncentiveMarketMaker:
                         f"(period ends {_dh_end.astimezone(ET):%m-%d %H:%M} ET); cancelled {n}")
                 self._gskip(t, "named_dark_hours", lambda: dict(n_cx=n, period_end=_dh_end.isoformat()))
                 continue
+            # A FAMILY's weekday stand-down (FAMILY_HOURS_STANDDOWN, 2026-11-30:
+            # Energy & mining 07-19 ET, Jobs & economy 18-24 ET, on bond market
+            # days): the same stand-aside, the market kept
+            _fh = family_hours_standdown(meta.series, now_utc)
+            if _fh is not None:
+                n = self.cancel_market_orders(t, resting)
+                if n:
+                    log(f"{self.tag} {t}: {_fh} weekday stand-down; cancelled {n}")
+                self._gskip(t, "family_hours", lambda: dict(n_cx=n, family=_fh))
+                continue
             # STATE STATISTICS RELEASE PAUSE (2026-10-22): the same stand-aside
             # around each release of the agency the market's rules cite
             rel = series_release_window(meta.series, now_utc)
@@ -53258,6 +53331,15 @@ class IncentiveMarketMaker:
                 f"{7 + MORT_CUTOFF_BUFFER_DAYS}d before the first print that "
                 f"can settle, ttl {MORT_FAIR_TTL_MIN}m, refresh "
                 f"{MORT_FAIR_REFRESH_SECS}s, status {MORT_STATUS_FILE}")
+        if FAMILY_HOURS_STANDDOWN_ENABLE and FAMILY_HOURS_STANDDOWN:
+            _fhg: Dict[Tuple[str, int, int], int] = {}
+            for _fr in FAMILY_HOURS_STANDDOWN.values():
+                _fhg[_fr] = _fhg.get(_fr, 0) + 1
+            log("family weekday stand-downs (2026-11-30): " + "; ".join(
+                f"{fam_} {h0_:02d}:00-{h1_:02d}:00 ET ({n_} series)"
+                for (fam_, h0_, h1_), n_ in sorted(_fhg.items()))
+                + " on bond market days (Mon-Fri less SIFMA closes) -- orders "
+                "cancelled, positions held")
         if NAMED_EVENTS_ENABLE and NAMED_EVENTS:
             log("named events (2026-11-26): " + "; ".join(
                 f"{ev} x{m:g} {lo}-{hi}c to {named_event_stop(ev):%m/%d %H:%M}Z"

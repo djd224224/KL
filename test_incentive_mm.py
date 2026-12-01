@@ -30354,6 +30354,32 @@ class TestGuardSkipSink(unittest.TestCase):
         (clear,) = self._rows("clear")
         self.assertEqual(clear["prev"], "named_dark_hours")
 
+    def test_a_family_weekday_stand_down_stands_aside_and_keeps_the_market(self):
+        # 2026-11-30 (FAMILY_HOURS_STANDDOWN): in its hours the market's orders
+        # are cancelled and it stays selected; out of them, it quotes
+        bot = self._bot()
+        bot.run_cycle()
+        self.assertIn(self.T, bot.state.selected)
+        bot._guard_snap_at = time.time()
+        cancelled = []
+        real_cancel = bot.cancel_market_orders
+
+        def spy(t, resting):
+            cancelled.append(t)
+            return real_cancel(t, resting)
+        bot.cancel_market_orders = spy
+        with mock.patch.object(imm, "family_hours_standdown",
+                               lambda s, now=None: "Energy & mining" if s == imm.series_of(self.T) else None):
+            self._held_cycle(bot)
+        (enter,) = self._rows("enter")
+        self.assertEqual(enter["guard"], "family_hours")
+        self.assertEqual(enter["inputs"]["family"], "Energy & mining")
+        self.assertIn(self.T, cancelled)
+        self.assertIn(self.T, bot.state.selected)        # kept, not deselected
+        self._held_cycle(bot)                              # out of its hours
+        (clear,) = self._rows("clear")
+        self.assertEqual(clear["prev"], "family_hours")
+
     def test_listed_wave_market_quotes_on_its_list_band(self):
         # Jack 2026-11-13: "can quote 1-99c, like prior waves" -- the same 2 x 3 book
         # on a listed wave market (its entry's 1-99c band) is not stood down
@@ -30506,7 +30532,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # + the listed combo gate (2026-11-17)
         # + the weekday-precipitation gate (2026-11-29)
         # + a named event's dark hours (2026-11-30)
-        self.assertEqual(len(conts), 63)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # + a family's weekday stand-down (2026-11-30)
+        self.assertEqual(len(conts), 64)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 
@@ -53813,6 +53840,56 @@ class TestListedComboFair(unittest.TestCase):
         with mock.patch.object(imm, "log", lines.append):
             bot.run_cycle()
         self.assertTrue(any(f"listed-combo resume {self.T}" in s_ for s_ in lines))
+
+
+class TestFamilyHoursStanddown(unittest.TestCase):
+    """FAMILY_HOURS_STANDDOWN (Jack 2026-11-30: "all 3", to "Energy & mining go
+    dark 7am-7pm weekdays (+$7.5/day), Jobs & economy go dark 6pm-midnight
+    weekdays (+$5.4/day)"): the two dashboard groups stand aside in their
+    hours on bond market days; weekends and SIFMA holidays quote."""
+
+    @staticmethod
+    def et(mo, d, h, mi=0):              # Nov-Dec: EST, UTC-5
+        return datetime(2026, mo, d, h, mi, tzinfo=timezone.utc) + timedelta(hours=5)
+
+    def test_energy_and_mining_is_dark_7_to_19_et_on_market_days(self):
+        f, et = imm.family_hours_standdown, self.et
+        for s in ("KXEIACRUDEW", "KXSPRLVLDATE", "KXNDKOIL"):
+            for t in (et(11, 30, 7, 0), et(11, 30, 12, 0), et(11, 30, 18, 59),
+                      et(11, 27, 10, 0)):                  # Mon; the Friday after Thanksgiving
+                self.assertEqual(f(s, t), "Energy & mining", (s, t))
+            for t in (et(11, 30, 6, 59), et(11, 30, 19, 0), et(11, 30, 23, 0),
+                      et(11, 28, 10, 0), et(11, 29, 10, 0),   # Sat, Sun
+                      et(11, 26, 10, 0)):                     # Thanksgiving: SIFMA closed
+                self.assertIsNone(f(s, t), (s, t))
+
+    def test_jobs_and_economy_is_dark_18_to_24_et_on_market_days(self):
+        f, et = imm.family_hours_standdown, self.et
+        for s in ("KXKYBOURBONBARRELS", "KXWATECHEMP", "KXUSRETAIL"):
+            for t in (et(11, 30, 18, 0), et(11, 30, 21, 30), et(11, 30, 23, 59)):
+                self.assertEqual(f(s, t), "Jobs & economy", (s, t))
+            for t in (et(11, 30, 17, 59), et(12, 1, 0, 0), et(12, 1, 10, 0),
+                      et(11, 28, 20, 0), et(11, 26, 20, 0)):  # Sat; Thanksgiving
+                self.assertIsNone(f(s, t), (s, t))
+
+    def test_the_lists_the_clock_and_the_switch(self):
+        f, et = imm.family_hours_standdown, self.et
+        fams = [v[0] for v in imm.FAMILY_HOURS_STANDDOWN.values()]
+        self.assertEqual((fams.count("Energy & mining"), fams.count("Jobs & economy")), (14, 30))
+        # not listed: no stand-down (another commodity, the CPI, a mention)
+        for s in ("KXAAAGASW", "KXCPI", "KXTRUMPMENTION"):
+            self.assertIsNone(f(s, et(11, 30, 12, 0)), s)
+        # the clock when no time is passed
+        with mock.patch.object(imm.time, "time", lambda: et(11, 30, 12, 0).timestamp()):
+            self.assertEqual(f("KXEIACRUDEW"), "Energy & mining")
+        with mock.patch.object(imm, "FAMILY_HOURS_STANDDOWN_ENABLE", False):
+            self.assertIsNone(f("KXEIACRUDEW", et(11, 30, 12, 0)))
+            self.assertIsNone(f("KXWATECHEMP", et(11, 30, 20, 0)))
+        for k in ("FAMILY_HOURS_STANDDOWN_ENABLE", "FAMILY_HOURS_STANDDOWN"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        import imm_risk_controls as irc
+        self.assertIn("family_hours", irc.BLACKOUT_GUARDS)
+        self.assertIn("family_hours", irc.GUARD_LABELS)
 
 
 class TestNamedEvents(unittest.TestCase):
