@@ -2504,6 +2504,16 @@ def main(argv=None) -> int:
                 summary.append(f"politics out/paused {len(pn_out)}")
         except Exception as e:
             log(f"[WATCH] ! politics news review failed: {e!r}")
+        # NAMED EVENTS STAND DOWN 24H ON NEWS (2026-12-02): Ebola, H5N1
+        try:
+            ne_out = politics_news.review_named_events(client, dry=args.dry)
+            for ev_, e_ in sorted(ne_out.items()):
+                log(f"[WATCH] named event news stand-down to {e_['until']}: {ev_} "
+                    f"-- {e_.get('why')}")
+            if ne_out:
+                summary.append(f"named events stood down {len(ne_out)}")
+        except Exception as e:
+            log(f"[WATCH] ! named event news review failed: {e!r}")
     progs = ifa.fetch_active_programs(client)
     # the upcoming programs, read once for research, the alert and model
     # coverage (UPCOMING ALERTS, 2026-11-18)

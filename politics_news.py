@@ -33,6 +33,17 @@ the last 3h and later than what it last paused on -- pauses it for 3h
 instead of taking it out, again with no email. The bot pauses it at the
 fill itself. IMM_POLITICS_NEWS_PAUSE_H=0 is the old out-for-good review.
 
+NAMED EVENTS STAND DOWN 24H ON NEWS (2026-12-02; Jack: "Check when news comes
+out and stand down", then "Yes, build it for both", of KXEBOLACOUNTRY-JAN28
+and KXH5N1COUNT-28JAN01): review_named_events, each family-watch run, reads
+every open market of each listed named event's series
+(incentive_mm.named_event_news_events) with the same tape test at the named
+events' own move (incentive_mm.NAMED_EVENT_NEWS_MOVE_C, 10c). A move that
+qualified within the last NAMED_EVENT_NEWS_PAUSE_H hours, later than the one
+the event last stood down on, stands it down that long from this run: an
+entry with an "until" in incentive_mm.NAMED_EVENT_NEWS_FILE, which the bot
+honours. Its own tape cache (NAMED_TAPE_FILE); no email, the log names each.
+
     python politics_news.py            # one review now (writes, emails)
     python politics_news.py --dry      # what it would take out; writes nothing
 """
@@ -50,6 +61,7 @@ import imm_quote_gaps  # noqa: F401  (the launcher env, then incentive_mm)
 import incentive_mm as imm
 
 TAPE_FILE = "politics_news_tape.json"     # in imm.STATUS_DIR
+NAMED_TAPE_FILE = "named_event_news_tape.json"   # ditto: the named events' own (2026-12-02)
 MARKETS_TTL_S = 6 * 3600
 MAX_PAGES = 20
 
@@ -110,13 +122,16 @@ def news_move(trades, now_ts: Optional[float] = None) -> Optional[dict]:
 
 
 def latest_news_move(trades, now_ts: Optional[float] = None,
-                     since_ts: Optional[float] = None) -> Optional[dict]:
+                     since_ts: Optional[float] = None,
+                     move_c: Optional[float] = None) -> Optional[dict]:
     """The most recently QUALIFIED news move in one market's tape, or None:
     news_move's test (keep the two in sync), taken at the trade that
     completes the move ("qualify_ts"), for windows opening at or after
     `since_ts` (else the lookback). For a window that has not had its hour
-    yet, the hold reads the last trade, as news_move's does."""
+    yet, the hold reads the last trade, as news_move's does. `move_c` sets
+    the move (else POLITICS_NEWS_MOVE_C; the named events' 10c, 2026-12-02)."""
     now_ts = time.time() if now_ts is None else now_ts
+    move = imm.POLITICS_NEWS_MOVE_C if move_c is None else float(move_c)
     since = now_ts - imm.POLITICS_NEWS_LOOKBACK_DAYS * 86400
     if since_ts is not None:
         since = max(since, float(since_ts))
@@ -137,7 +152,7 @@ def latest_news_move(trades, now_ts: Optional[float] = None,
             if pts[j][3] in side_vol:
                 side_vol[pts[j][3]] += pts[j][2]
             mv = pts[j][1] - p0
-            if abs(mv) + 1e-9 < imm.POLITICS_NEWS_MOVE_C or vol < imm.POLITICS_NEWS_MIN_CT:
+            if abs(mv) + 1e-9 < move or vol < imm.POLITICS_NEWS_MIN_CT:
                 continue
             side = "yes" if mv > 0 else "no"
             if side_vol[side] + 1e-9 < imm.POLITICS_NEWS_TAKER_SHARE * vol:
@@ -461,6 +476,70 @@ def _pause_scan(client, cache: dict, now_ts: float, members: List[str],
     return out, errors
 
 
+def review_named_events(client, now_ts: Optional[float] = None,
+                        dry: bool = False) -> Dict[str, dict]:
+    """NAMED EVENTS STAND DOWN 24H ON NEWS (the module docstring): {event:
+    its new stand-down entry}. Writes nothing when `dry`."""
+    now_ts = time.time() if now_ts is None else now_ts
+    events = imm.named_event_news_events(datetime.fromtimestamp(now_ts, timezone.utc))
+    path = imm.named_event_news_path()
+    have = imm.read_named_event_news(path)
+    tape_path = os.path.join(imm.STATUS_DIR, NAMED_TAPE_FILE)
+    cache = _read_json(tape_path, {}) or {}
+    hold_h = imm.NAMED_EVENT_NEWS_PAUSE_H
+    hold = hold_h * 3600
+    win = imm.POLITICS_NEWS_WINDOW_MIN * 60
+    out: Dict[str, dict] = {}
+    errors = 0
+    for ev in events:
+        prev = have.get(ev)
+        if prev is not None and imm.named_event_news_until_ts(prev) is None:
+            continue                       # an end that does not read: left alone (dark)
+        last = float((prev or {}).get("qualify_ts") or 0)
+        best = None                        # (ticker, move)
+        try:
+            for t in _member_markets(client, imm.series_of(ev), cache, now_ts):
+                mv = latest_news_move(_market_tape(client, t, cache, now_ts), now_ts,
+                                      since_ts=now_ts - hold - win,
+                                      move_c=imm.NAMED_EVENT_NEWS_MOVE_C)
+                if mv and mv["qualify_ts"] >= now_ts - hold \
+                        and mv["qualify_ts"] > last + 1e-6 \
+                        and (best is None or mv["qualify_ts"] > best[1]["qualify_ts"]):
+                    best = (t, mv)
+        except Exception as e:                       # noqa: BLE001
+            errors += 1
+            log(f"! {ev}: tape unread ({type(e).__name__}: {e})"[:300])
+            continue
+        if best:
+            entry = _pause_entry(best[0], best[1], now_ts, now_ts + hold, hold_h)
+            entry.update(source="tape (named event stand-down)", event=ev)
+            out[ev] = entry
+    series = {imm.series_of(ev) for ev in events}
+    cache["tapes"] = {t: v for t, v in (cache.get("tapes") or {}).items()
+                      if imm.series_of(t) in series}
+    cache["markets"] = {k: v for k, v in (cache.get("markets") or {}).items() if k in series}
+    if dry:
+        return out
+    _write_json(tape_path, cache)
+    expired = sorted(ev for ev, e in have.items() if _run_out_named(e, now_ts))
+    if out or expired:
+        merged = {ev: e for ev, e in have.items() if ev not in expired}
+        merged.update(out)
+        _write_json(path, {"events": merged})
+        imm.load_named_event_news()
+    for ev, e in sorted(out.items()):
+        log(f"named event {ev} stands down, news-driven: {e['why']}")
+    if errors:
+        log(f"! {errors} named event(s)' tapes unread this run (read again next run)")
+    return out
+
+
+def _run_out_named(entry: dict, now_ts: float) -> bool:
+    """A named-event stand-down that has ended."""
+    u = imm.named_event_news_until_ts(entry)
+    return u is not None and u <= now_ts
+
+
 def _notify(new: Dict[str, dict], n_members: int) -> None:
     subject = (f"IMM: {len(new)} Politics series out, news-driven -- "
                f"{', '.join(sorted(new))}")
@@ -490,6 +569,10 @@ def main(argv=None) -> int:
     for s, e in sorted(new.items()):
         print(f"{s}: {e['why']}")
     print(f"{len(new)} series {'would go out or pause' if args.dry else 'out or paused'}")
+    named = review_named_events(client, dry=args.dry)
+    for ev, e in sorted(named.items()):
+        print(f"{ev}: {e['why']}")
+    print(f"{len(named)} named event(s) {'would stand' if args.dry else 'stood'} down")
     return 0
 
 

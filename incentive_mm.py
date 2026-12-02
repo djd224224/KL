@@ -14288,6 +14288,123 @@ def election_headcount_out(series: str, now_ts: Optional[float] = None) -> Optio
     return politics_news_out(series, now_ts)
 
 
+# NAMED EVENTS: A 24-HOUR STAND-DOWN AFTER A NEWS MOVE (Jack 2026-12-02: "Check
+# when news comes out and stand down", of KXEBOLACOUNTRY-JAN28 and
+# KXH5N1COUNT-28JAN01, then "Yes, build it for both"). Neither has a release
+# clock: a country's first reported Ebola case, a new US H5N1 case, can land
+# any day at any hour. On the hourly candles since May, Ebola's markets moved
+# 10c or more 30 times, 17 of them between 12:00 and 20:00 ET; H5N1's 5 times,
+# Sunday and Monday evenings. So the series' own tape times the stand-down.
+#   THE RULE: a NEWS MOVE of NAMED_EVENT_NEWS_MOVE_C (10c) or more in any open
+#   market of the event's SERIES -- its sibling events too (KXEBOLACOUNTRY-27,
+#   KXH5N1COUNT-27JAN01: the same news moves them, and the new events barely
+#   trade yet) -- on politics_news's tape test with the Politics family's
+#   other thresholds (inside POLITICS_NEWS_WINDOW_MIN, on POLITICS_NEWS_MIN_CT
+#   contracts, POLITICS_NEWS_TAKER_SHARE one-sided, POLITICS_NEWS_HOLD_FRAC
+#   held) stands the whole named event down for NAMED_EVENT_NEWS_PAUSE_H (24h)
+#   from when the review sees it (politics_news.review_named_events, each
+#   family-watch run, every 30 min); a later move starts a fresh 24h. The
+#   stand-down is an entry with an "until" in NAMED_EVENT_NEWS_FILE, keyed by
+#   the event, which the bot reloads at each universe refresh. Meanwhile the
+#   event quotes nothing (_allowed) and a market of it the bot holds rests its
+#   closing side only (PAUSES REST THEIR CLOSE); positions ride.
+#   REPLAYED before building (scratchpad news/replay.py: this test on the
+#   trades endpoint's tape, 9/25-12/02, a review every 30 min seeing only the
+#   trades so far): Ebola 15 stand-downs, dark 15.7% of 68 days, one running
+#   from before the hour of 7 of the 11 later 10c+ hourly moves; H5N1 8, dark
+#   10.5% of 64 days, 1 of 5. A 15c move caught the same 7 and 1 at 9.9% and
+#   5.6% dark.
+# IMM_NAMED_EVENT_NEWS=0 turns it off; IMM_NAMED_EVENT_NEWS_EVENTS lists the
+# events; IMM_NAMED_EVENT_NEWS_PAUSE_H / IMM_NAMED_EVENT_NEWS_MOVE_C set the
+# length and the move.
+NAMED_EVENT_NEWS = os.environ.get("IMM_NAMED_EVENT_NEWS", "1") != "0"
+NAMED_EVENT_NEWS_PAUSE_H = _env_float("IMM_NAMED_EVENT_NEWS_PAUSE_H", 24.0)
+NAMED_EVENT_NEWS_MOVE_C = _env_float("IMM_NAMED_EVENT_NEWS_MOVE_C", 10.0)
+NAMED_EVENT_NEWS_EVENTS = frozenset(
+    e.strip().upper() for e in os.environ.get(
+        "IMM_NAMED_EVENT_NEWS_EVENTS",
+        "KXEBOLACOUNTRY-JAN28,KXH5N1COUNT-28JAN01").split(",") if e.strip())
+NAMED_EVENT_NEWS_FILE = "named_event_news.json"   # in STATUS_DIR: the watch writes it
+NAMED_EVENT_NEWS_OUT: Dict[str, dict] = {}
+_named_event_news_state: Dict[str, Optional[float]] = {"mtime": None}
+
+
+def named_event_news_path() -> str:
+    """The family watch's named-event stand-down list, in STATUS_DIR."""
+    return os.path.join(STATUS_DIR, NAMED_EVENT_NEWS_FILE)
+
+
+def named_event_news_events(now_utc: Optional[datetime] = None) -> List[str]:
+    """The named events the news review reads: NAMED_EVENT_NEWS_EVENTS still in
+    NAMED_EVENTS and before their stop; none with either switch off."""
+    if not (NAMED_EVENT_NEWS and NAMED_EVENTS_ENABLE):
+        return []
+    now = now_utc or datetime.now(timezone.utc)
+    return sorted(ev for ev in NAMED_EVENT_NEWS_EVENTS
+                  if ev in NAMED_EVENTS and now < NAMED_EVENTS[ev][1])
+
+
+def read_named_event_news(path: Optional[str] = None) -> Dict[str, dict]:
+    """The stand-down list on disk, {event: entry}; a file that is missing or
+    unreadable lists nothing."""
+    try:
+        with open(path or named_event_news_path(), encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except (OSError, ValueError):
+        return {}
+    evs = data.get("events") if isinstance(data, dict) else None
+    return {str(k): (v if isinstance(v, dict) else {}) for k, v in (evs or {}).items()}
+
+
+def named_event_news_until_ts(entry: dict) -> Optional[float]:
+    """When a stand-down entry ends, as a timestamp; None when its "until" is
+    missing or does not parse -- read as running (fail closed)."""
+    u = entry.get("until") if isinstance(entry, dict) else None
+    return _news_iso_ts(u) if u else None
+
+
+def named_event_news_out(ticker: str, now_ts: Optional[float] = None) -> Optional[dict]:
+    """The news move the NAMED EVENT of a market or event ticker stands down on
+    while its stand-down runs, else None: not a listed named event, no entry,
+    its "until" passed, or a switch off (IMM_NAMED_EVENT_NEWS=0,
+    IMM_NAMED_EVENTS=0)."""
+    if not NAMED_EVENT_NEWS:
+        return None
+    ev = named_event_of(ticker)
+    if ev is None or ev not in NAMED_EVENT_NEWS_EVENTS:
+        return None
+    e = NAMED_EVENT_NEWS_OUT.get(ev)
+    if e is None:
+        return None
+    u = named_event_news_until_ts(e)
+    if u is not None and u <= (time.time() if now_ts is None else now_ts):
+        return None
+    return e
+
+
+def load_named_event_news() -> int:
+    """Re-read NAMED_EVENT_NEWS_FILE when it changed; the events whose entry
+    changed, else 0."""
+    try:
+        mt: Optional[float] = os.path.getmtime(named_event_news_path())
+    except OSError:
+        mt = None
+    if mt == _named_event_news_state["mtime"]:
+        return 0
+    _named_event_news_state["mtime"] = mt
+    fresh = read_named_event_news()
+    changed = len(set(fresh) ^ set(NAMED_EVENT_NEWS_OUT)) + sum(
+        1 for e in set(fresh) & set(NAMED_EVENT_NEWS_OUT) if fresh[e] != NAMED_EVENT_NEWS_OUT[e])
+    NAMED_EVENT_NEWS_OUT.clear()
+    NAMED_EVENT_NEWS_OUT.update(fresh)
+    if changed:
+        running = sorted(e for e in fresh if named_event_news_out(e) is not None)
+        log(f"[IMM] named-event news stand-downs: {len(fresh)} on file ({changed} changed); "
+            + ("; ".join(f"{e} dark to {fresh[e].get('until')}" for e in running)
+               or "none running"))
+    return changed
+
+
 # PAUSES REST THEIR CLOSE (Jack 2026-12-01: "On pauses, should it only pause the
 # accumulating side but allow the other side to still quote?", then "Implement
 # it"). A pause -- the Politics news rule's (POLITICS_NEWS_PAUSE_H) or an
@@ -14320,6 +14437,18 @@ def paused_close_series(series: str, now_ts: Optional[float] = None) -> Optional
         return None
     e = politics_news_out(series, now_ts)
     if e is None or news_entry_until_ts(e) is None:
+        return None
+    return e
+
+
+def named_event_news_close(ticker: str, now_ts: Optional[float] = None) -> Optional[dict]:
+    """PAUSES REST THEIR CLOSE for a NAMED EVENT standing down on news
+    (named_event_news_out): its running entry, one with an end ahead, else
+    None (and None with IMM_PAUSE_CLOSE_SIDE=0)."""
+    if not PAUSE_CLOSE_SIDE:
+        return None
+    e = named_event_news_out(ticker, now_ts)
+    if e is None or named_event_news_until_ts(e) is None:
         return None
     return e
 
@@ -17439,6 +17568,9 @@ _CONFIG_CODE_KNOBS = (
     "NAMED_EVENT_DAY_SIZE_ENABLE", "NAMED_EVENT_DAY_SIZE",
     # ...dark 07-19 ET on every bond market day (2026-11-30)
     "NAMED_EVENT_DARK_HOURS_ENABLE", "NAMED_EVENT_DARK_HOURS",
+    # ...and 24h stand-downs on a news move (2026-12-02)
+    "NAMED_EVENT_NEWS", "NAMED_EVENT_NEWS_PAUSE_H", "NAMED_EVENT_NEWS_MOVE_C",
+    "NAMED_EVENT_NEWS_EVENTS",
     # family weekday stand-downs: Energy & mining 07-19, Jobs & economy 18-24 (2026-11-30)
     "FAMILY_HOURS_STANDDOWN_ENABLE", "FAMILY_HOURS_STANDDOWN",
     # KXOPENSOURCESHARE stopped (2026-11-29)
@@ -40723,7 +40855,9 @@ class IncentiveMarketMaker:
         if cls._blocked(ticker):
             return False
         if named_event_of(ticker) is not None:
-            return True                   # NAMED EVENTS (2026-11-26)
+            # NAMED EVENTS (2026-11-26), unless a news move stands the event
+            # down (2026-12-02, named_event_news_out); its positions ride
+            return named_event_news_out(ticker) is None
         if not ALLOWLIST_ONLY:
             return True
         if pvd_entry(ticker) is not None:
@@ -41069,6 +41203,7 @@ class IncentiveMarketMaker:
         load_graduate_auto_series()   # graduate families by metadata (2026-10-12)
         load_mention_auto_series()    # single-event mentions by category (2026-10-13)
         load_politics_auto_series()   # the politics family by category (2026-11-06)
+        load_named_event_news()       # named events' news stand-downs (2026-12-02)
         load_election_dates_extra()   # hot-reloaded rows (2026-10-07)
         load_awards_dates_extra()
         load_family_verdicts()
@@ -46546,8 +46681,9 @@ class IncentiveMarketMaker:
     def _pause_close_manage(self, managed: Dict[str, "MarketMeta"],
                             positions: Dict[str, float]) -> None:
         """PAUSES REST THEIR CLOSE: add to `managed`, reduce-only, every market
-        of a paused series (paused_close_series) the bot holds its own position
-        in (and no manual one) that the selection and the waves left out --
+        of a paused series (paused_close_series) or of a named event standing
+        down on news (named_event_news_close, 2026-12-02) the bot holds its own
+        position in (and no manual one) that the selection and the waves left out --
         not blocked, still programmed, not in a call window -- reading the
         metas it lacks (an inactive or unreadable market stays out and is read
         again later). The quote loop then rests its closing side only."""
@@ -46558,7 +46694,8 @@ class IncentiveMarketMaker:
             and not self._blocked(t)
             and (not self.state.programmed or t in self.state.programmed)
             and not self._call_window_started(self._event_of(t))
-            and paused_close_series(series_of(t)) is not None)
+            and (paused_close_series(series_of(t)) is not None
+                 or named_event_news_close(t) is not None))
         keep = set(want)
         for t in [t for t in self._pause_close if t not in keep]:
             del self._pause_close[t]
@@ -54322,6 +54459,12 @@ class IncentiveMarketMaker:
                           f"market day (Mon-Fri less SIFMA closes) (2026-11-30)"
                           for ev, (h0, h1, _off) in sorted(NAMED_EVENT_DARK_HOURS.items())
                           if NAMED_EVENT_DARK_HOURS_ENABLE and ev in NAMED_EVENTS))
+            _nen = named_event_news_events()
+            if _nen:
+                log(f"named events' news stand-down (2026-12-02): {', '.join(_nen)} -- a "
+                    f"{NAMED_EVENT_NEWS_MOVE_C:g}c+ news move in any open market of the "
+                    f"series stands the event down {NAMED_EVENT_NEWS_PAUSE_H:g}h from the "
+                    f"family watch's review (every 30 min); held markets rest their close")
         if ENDORSE_BLOCK:
             log("endorsements blocked (2026-11-26): every series named *ENDORSE* and "
                 f"{len(ENDORSE_TITLE_SERIES)} named 'Will X endorse Y?' series "

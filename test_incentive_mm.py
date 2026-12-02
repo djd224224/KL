@@ -36493,6 +36493,135 @@ class TestPausesRestTheirClose(unittest.TestCase):
         self.assertEqual(self._run(100.0, on=False)[0], {"bid": 0, "ask": 0})
 
 
+class TestNamedEventNewsStandDown(unittest.TestCase):
+    """NAMED EVENTS: A 24-HOUR STAND-DOWN AFTER A NEWS MOVE (Jack 2026-12-02:
+    "Check when news comes out and stand down", of KXEBOLACOUNTRY-JAN28 and
+    KXH5N1COUNT-28JAN01, then "Yes, build it for both"): while an event's
+    entry runs it quotes nothing and a market of it the bot holds rests its
+    closing side only; then it comes back by itself."""
+
+    EV, T = "KXEBOLACOUNTRY-JAN28", "KXEBOLACOUNTRY-JAN28-KEN"
+
+    def setUp(self):
+        import shutil
+        self.tmp = tempfile.mkdtemp(prefix="imm_nenews_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for p in (mock.patch.object(imm, "STATUS_DIR", self.tmp),
+                  mock.patch.object(imm, "NAMED_EVENTS_ENABLE", True),
+                  mock.patch.object(imm, "NAMED_EVENT_NEWS", True),
+                  mock.patch.object(imm, "PAUSE_CLOSE_SIDE", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+        def reset():
+            imm.NAMED_EVENT_NEWS_OUT.clear()
+            imm._named_event_news_state["mtime"] = None
+        reset()
+        self.addCleanup(reset)
+
+    @staticmethod
+    def _iso(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
+
+    def _write(self, entries):
+        with open(imm.named_event_news_path(), "w", encoding="utf-8") as f:
+            json.dump({"events": entries}, f)
+        imm._named_event_news_state["mtime"] = None
+        return imm.load_named_event_news()
+
+    def test_the_events_and_the_switches(self):
+        self.assertEqual(imm.named_event_news_events(),
+                         ["KXEBOLACOUNTRY-JAN28", "KXH5N1COUNT-28JAN01"])
+        self.assertEqual((imm.NAMED_EVENT_NEWS_PAUSE_H, imm.NAMED_EVENT_NEWS_MOVE_C), (24.0, 10.0))
+        # past their stop (00:00 ET 12/30/2027) the review reads neither
+        self.assertEqual(imm.named_event_news_events(
+            datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc)), [])
+        for name in ("NAMED_EVENT_NEWS", "NAMED_EVENTS_ENABLE"):
+            with mock.patch.object(imm, name, False):
+                self.assertEqual(imm.named_event_news_events(), [], name)
+        for k in ("NAMED_EVENT_NEWS", "NAMED_EVENT_NEWS_PAUSE_H", "NAMED_EVENT_NEWS_MOVE_C",
+                  "NAMED_EVENT_NEWS_EVENTS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
+    def test_a_running_stand_down_takes_the_event_out(self):
+        B = IncentiveMarketMaker
+        now = time.time()
+        live = {"at": self._iso(now - 600), "until": self._iso(now + 3600),
+                "qualify_ts": now - 900, "why": "KXEBOLACOUNTRY-27-KEN: 9c -> 31c"}
+        self.assertEqual(self._write({self.EV: live,
+                                      "KXH5N1COUNT-28JAN01": dict(live, until=self._iso(now - 60)),
+                                      "KXMASHAM-26DEC18": live}), 3)
+        self.assertEqual(self._write({self.EV: live,
+                                      "KXH5N1COUNT-28JAN01": dict(live, until=self._iso(now - 60)),
+                                      "KXMASHAM-26DEC18": live}), 0)     # unchanged
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            for t in (self.T, self.EV):
+                self.assertIsNotNone(imm.named_event_news_out(t), t)
+                self.assertIsNotNone(imm.named_event_news_close(t), t)
+                self.assertFalse(B._allowed(t), t)
+                self.assertFalse(B._blocked(t), t)
+            # H5N1's stand-down is over; KXMASHAM is no listed event, whatever the file says
+            for t in ("KXH5N1COUNT-28JAN01-A2", "KXMASHAM-26DEC18-T2.25"):
+                self.assertIsNone(imm.named_event_news_out(t), t)
+                self.assertTrue(B._allowed(t), t)
+            # the sibling 2026 event is no named event: its own lists decide
+            self.assertIsNone(imm.named_event_news_out("KXEBOLACOUNTRY-27-KEN"))
+            self.assertIsNone(imm.named_event_news_out(self.T, now_ts=now + 3601))
+            with mock.patch.object(imm, "NAMED_EVENT_NEWS", False):
+                self.assertTrue(B._allowed(self.T))
+            with mock.patch.object(imm, "PAUSE_CLOSE_SIDE", False):
+                self.assertIsNone(imm.named_event_news_close(self.T))
+                self.assertFalse(B._allowed(self.T))
+        # an end that does not read stands it down (fail closed), with no close
+        self._write({self.EV: dict(live, until="not a time")})
+        self.assertIsNotNone(imm.named_event_news_out(self.T))
+        self.assertIsNone(imm.named_event_news_close(self.T))
+        self._write({})
+        self.assertIsNone(imm.named_event_news_out(self.T))
+
+    def _run(self, pos, standing=True):
+        _clean_persist()
+        client = FakeClient()
+        close = (datetime.now(timezone.utc) + timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        client.programs.append(
+            {"market_ticker": self.T, "incentive_type": "liquidity",
+             "period_reward": 5000000, "target_size_fp": "1000.00",
+             "discount_factor_bps": 5000, "paid_out": False,
+             "start_date": client.programs[0]["start_date"],
+             "end_date": client.programs[0]["end_date"]})
+        client.markets[self.T] = {
+            "ticker": self.T, "event_ticker": self.EV, "status": "active",
+            "close_time": close, "expected_expiration_time": close,
+            "yes_bid_dollars": "0.4900", "yes_ask_dollars": "0.5100", "volume_fp": "500.00"}
+        lv = [["0.45", "400"], ["0.46", "400"], ["0.47", "400"], ["0.48", "400"], ["0.49", "300"]]
+        client.books[self.T] = {"orderbook_fp": {"yes_dollars": lv, "no_dollars": lv}}
+        bot = IncentiveMarketMaker(client=client, live=False)
+        if pos:
+            client.positions[self.T] = pos
+            bot.pnl.pos[self.T] = pos                    # ours, not a manual trade
+        now = time.time()
+        self._write({self.EV: {"at": self._iso(now - 600), "why": "a news move",
+                               "until": self._iso(now + (3600 if standing else -60))}})
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 0.0):
+            bot.run_cycle()
+        out = {"bid": 0, "ask": 0}
+        for o in bot.state.sim_orders.values():
+            if o["ticker"] == self.T:
+                out[o["book_side"]] += int(o["remaining_count"])
+        return out, bot
+
+    def test_a_held_market_rests_only_its_close(self):
+        out, bot = self._run(100.0)
+        self.assertNotIn(self.T, bot.state.selected)             # standing down
+        self.assertEqual(out["bid"], 0)                          # the adding side stays off
+        self.assertGreater(out["ask"], 0)                        # the close rests...
+        self.assertLessEqual(out["ask"], 100)                    # ...never past flat
+        self.assertEqual(self._run(0.0)[0], {"bid": 0, "ask": 0})   # flat: nothing
+        out, bot = self._run(0.0, standing=False)                # over: both sides again
+        self.assertIn(self.T, bot.state.selected)
+        self.assertTrue(out["bid"] > 0 and out["ask"] > 0)
+
+
 class TestElectionHeadcountPause(unittest.TestCase):
     """ELECTION HEADCOUNT VOTES: A 3-HOUR PAUSE AFTER A NEWS MOVE (Jack
     2026-11-30: "Yes, extend it", then "build 3 hour pause"): an election

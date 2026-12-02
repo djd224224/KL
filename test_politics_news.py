@@ -276,5 +276,87 @@ class TestReviewPause(unittest.TestCase):
             self.assertEqual(sorted(pn.review(self.client, NOW, dry=True)), ["KXA", "KXC", "KXD"])
 
 
+class TestNamedEventNews(unittest.TestCase):
+    """NAMED EVENTS STAND DOWN 24H ON NEWS (Jack 2026-12-02: "Check when news
+    comes out and stand down", then "Yes, build it for both"): a 10c news move
+    in any open market of the series -- the sibling 2026 event's too -- stands
+    the named event down 24h from the run; a 6c move (a Politics news move)
+    does not; the same move never twice; a later one starts a fresh 24h; the
+    entry leaves the file once run out; dry writes nothing; off reads nothing."""
+    EV, SIB = "KXEBOLACOUNTRY-JAN28", "KXEBOLACOUNTRY-27-KEN"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="nenews_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for p in (mock.patch.object(imm, "STATUS_DIR", self.tmp),
+                  mock.patch.object(imm, "NAMED_EVENTS_ENABLE", True),
+                  mock.patch.object(imm, "NAMED_EVENT_NEWS", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+        def reset():
+            imm.NAMED_EVENT_NEWS_OUT.clear()
+            imm._named_event_news_state["mtime"] = None
+        reset()
+        self.addCleanup(reset)
+        # Kenya in the 2026 event: 9c to 31c on 700 contracts, YES takers, held
+        self.jump = [(at(11, 0), 9.0, 5, "no"), (at(13, 5), 20.0, 300, "yes"),
+                     (at(13, 20), 31.0, 400, "yes"), (at(14, 10), 30.0, 20, "no")]
+        self.client = _Client(
+            {"KXEBOLACOUNTRY": ["KXEBOLACOUNTRY-JAN28-KEN", self.SIB],
+             "KXH5N1COUNT": ["KXH5N1COUNT-28JAN01-A2"]},
+            {self.SIB: list(self.jump),
+             # 50c to 56c on 900: a Politics news move (5c), not a named event's (10c)
+             "KXH5N1COUNT-28JAN01-A2": [(at(12, 0), 50.0, 10, "yes"),
+                                        (at(13, 0), 56.0, 900, "yes")]})
+
+    def _file(self):
+        with open(imm.named_event_news_path(), encoding="utf-8") as f:
+            return json.load(f)["events"]
+
+    def test_a_10c_move_in_the_series_stands_the_event_down_24h(self):
+        self.assertEqual(sorted(pn.review_named_events(self.client, NOW, dry=True)), [self.EV])
+        self.assertFalse(os.path.exists(imm.named_event_news_path()))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, pn.NAMED_TAPE_FILE)))
+        got = pn.review_named_events(self.client, NOW)
+        self.assertEqual(sorted(got), [self.EV])
+        e = got[self.EV]
+        self.assertEqual((e["source"], e["event"], e["ticker"], e["until"], e["qualify_ts"]),
+                         ("tape (named event stand-down)", self.EV, self.SIB,
+                          "2026-11-29T14:15:00+00:00", pn._ts(at(13, 20))))
+        self.assertIn("20c -> 31c on 400 contracts", e["why"])
+        self.assertIn("paused 24h to 2026-11-29 14:15Z", e["why"])
+        self.assertEqual(sorted(self._file()), [self.EV])
+        for t, out in ((self.EV, True), ("KXEBOLACOUNTRY-JAN28-UGA", True),
+                       ("KXH5N1COUNT-28JAN01-A2", False), (self.SIB, False)):
+            self.assertEqual(imm.named_event_news_out(t, now_ts=NOW) is not None, out, t)
+        self.assertIsNone(imm.named_event_news_out(self.EV, now_ts=NOW + 24 * 3600 + 1))
+        # the same move half an hour on: no fresh stand-down, the entry stays
+        self.assertEqual(pn.review_named_events(self.client, NOW + 1800), {})
+        self.assertEqual(self._file()[self.EV]["until"], "2026-11-29T14:15:00+00:00")
+        # a later move (11/29 10:00Z, 30c to 55c on 500) starts a fresh 24h
+        self.client.tapes[self.SIB] += [(at(10, 0, day=29), 55.0, 500, "yes")]
+        later = NOW + 21 * 3600                       # 11/29 11:15Z
+        got = pn.review_named_events(self.client, later)
+        self.assertEqual(got[self.EV]["until"], "2026-11-30T11:15:00+00:00")
+        # past it: nothing new, and the run-out entry leaves the file
+        self.assertEqual(pn.review_named_events(self.client, later + 24 * 3600 + 60), {})
+        self.assertEqual(self._file(), {})
+
+    def test_off_reads_nothing_and_an_unread_tape_is_read_again(self):
+        with mock.patch.object(imm, "NAMED_EVENT_NEWS", False):
+            self.assertEqual(pn.review_named_events(self.client, NOW), {})
+        self.assertEqual(self.client.calls, [])
+
+        class _Down(_Client):
+            def get(self, path, params=None):
+                if path == "/markets/trades":
+                    raise RuntimeError("503")
+                return super().get(path, params)
+        down = _Down(self.client.markets, self.client.tapes)
+        self.assertEqual(pn.review_named_events(down, NOW), {})
+        self.assertEqual(sorted(pn.review_named_events(self.client, NOW + 60)), [self.EV])
+
+
 if __name__ == "__main__":
     unittest.main()
