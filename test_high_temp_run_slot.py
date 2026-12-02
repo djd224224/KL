@@ -7,9 +7,9 @@ against a fake clock. What it pins down:
   - day-run orders expire at the city's own cutoff, never tomorrow;
   - a late run touches only the west cities, until 10:05 LOCAL, across DST;
   - the late run is a no-op when disabled, too late, or fired after 14:00 CT;
-  - every cutoff, and the run-slot hours, sit at a fixed UTC time all year
-    (Jack 2026-12-02: "pin the cutoffs to UTC now"); DAYOF_CUTOFF_CLOCK=local
-    puts the local clock back.
+  - every cutoff sits at a fixed UTC time all year (Jack 2026-12-02: "pin
+    the cutoffs to UTC now"); DAYOF_CUTOFF_CLOCK=local puts the local clock
+    back. The run-slot hours stay on the CT clock, like the triggers.
 
     python -m unittest test_high_temp_run_slot
 """
@@ -262,30 +262,38 @@ class PinnedCutoffTest(unittest.TestCase):
             self.assertFalse(EAST & set(g["ACTIVE_CITIES"]), d)   # 14:05 UTC is 15 min away
             self.assertIn("Chicago", g["ACTIVE_CITIES"])
 
-    def test_the_1407_utc_slot_is_the_late_run_all_year(self):
-        # Unlabeled run at 14:07 UTC: 09:07 CDT / 08:07 CST.
+    def test_slot_hours_stay_on_the_ct_clock(self):
+        # The triggers keep CT clock times (05:02 / 07:02 CT mornings in both
+        # seasons): both are morning runs that trade every city, and only a
+        # run from 09:00 CT is a late run, summer and winter.
         for d in ((2026, 9, 29), (2026, 11, 10), (2027, 1, 15)):
-            g = run_block(ct_at_utc(*d, 14, 7))
+            for hhmm in ((5, 4), (7, 4)):
+                g = run_block(_real_datetime(*d, *hhmm))
+                self.assertEqual(g["RUN_SLOT"], "morning", (d, hhmm))
+                self.assertEqual(set(g["ACTIVE_CITIES"]), set(g["CITY_COORDS"]), (d, hhmm))
+            g = run_block(_real_datetime(*d, 8, 7))
+            self.assertEqual(g["RUN_SLOT"], "morning", d)
+            g = run_block(_real_datetime(*d, 9, 7))
             self.assertEqual(g["RUN_SLOT"], "west_late", d)
             self.assertEqual(set(g["ACTIVE_CITIES"]), WEST, d)
-        g = run_block(ct_at_utc(2026, 11, 10, 14, 7), {"DAYOF_CUTOFF_CLOCK": "local"})
-        self.assertEqual(g["RUN_SLOT"], "morning")              # the old winter behaviour
 
-    def test_evening_base_runs_are_the_0102_and_0402_utc_triggers_all_year(self):
+    def test_winter_0704_ct_run_rests_an_hour_in_the_east(self):
+        # 07:04 CST = 13:04 UTC; East cutoff 14:05 UTC, the rest 15:05 UTC.
+        g = run_block(_real_datetime(2026, 11, 10, 7, 4))
+        lead = {c: (g["_dayof_cutoff"](c) - CT.localize(_real_datetime(2026, 11, 10, 7, 4))).total_seconds() / 60
+                for c in ("New York City", "Chicago")}
+        self.assertEqual({c: round(v) for c, v in lead.items()}, {"New York City": 61, "Chicago": 121})
+
+    def test_evening_base_hours_stay_on_the_ct_clock(self):
         env = {"EVENING_ENABLED": "true"}
-        for d in ((2026, 9, 30), (2026, 11, 11), (2027, 1, 16)):
-            base = [run_night(ct_at_utc(*d, h, 2), env) for h in (1, 4)]
-            extra = [run_night(ct_at_utc(*d, h, 2), env) for h in (0, 2, 3)]
-            for g in base:
-                self.assertEqual(g["RUN_SLOT"], "evening", d)
-                self.assertFalse(g["EXTRA_NIGHT_RUN"], d)
-            for g in extra:
-                self.assertEqual(g["RUN_SLOT"], "evening", d)
-                self.assertTrue(g["EXTRA_NIGHT_RUN"], d)
-        # Local clock: in winter 01:02 UTC is 19:02 CST, an "extra" run.
-        g = run_night(ct_at_utc(2026, 11, 11, 1, 2), dict(env, DAYOF_CUTOFF_CLOCK="local"))
-        self.assertTrue(g["EXTRA_NIGHT_RUN"])
-
+        for d in ((2026, 9, 29), (2026, 11, 10), (2027, 1, 15)):
+            for h in (20, 23):
+                g = run_night(_real_datetime(*d, h, 2), env)
+                self.assertEqual(g["RUN_SLOT"], "evening", (d, h))
+                self.assertFalse(g["EXTRA_NIGHT_RUN"], (d, h))
+            for h in (19, 21, 22):
+                g = run_night(_real_datetime(*d, h, 2), env)
+                self.assertTrue(g["EXTRA_NIGHT_RUN"], (d, h))
 
 if __name__ == "__main__":
     unittest.main()

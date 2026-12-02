@@ -531,12 +531,14 @@ CITY_COORDS = dict(cities)
 #   west-late 10:05 local: Pacific 17:05 UTC (09:05 PST in winter),
 #   Denver 16:05 UTC, Phoenix 17:05 UTC (no DST, so unchanged).
 # Summer is unchanged by construction; DST's return (2027-03-14) needs no
-# change. The run-slot hours (the late-run start, the evening base hours)
-# are read on the same pinned clock, because every trigger is fixed UTC
-# (cron-job.org): 14:07 UTC is the late slot and 01:02 / 04:02 UTC the base
-# evening runs all year. Kill switch: DAYOF_CUTOFF_CLOCK=local (repo
-# variable KXHIGH_DAYOF_CUTOFF_CLOCK) puts the local-clock cutoffs and slot
-# hours back without a deploy.
+# change. Only the cutoffs moved. The run-slot hours (the late-run start,
+# the evening base hours) stay on the CT clock, because the cron-job.org
+# triggers keep CT clock times: KXHIGH_runs starts were 10:04 / 12:04 UTC in
+# October and 11:04 / 13:04 UTC from 11/02 (05:04 / 07:04 CT both), evening
+# runs 19:02-23:02 CT. So in winter a morning order now rests 3 h (East) /
+# 4 h (the rest) from the 05:02 CT run instead of 4 h / 5 h. Kill switch:
+# DAYOF_CUTOFF_CLOCK=local (repo variable KXHIGH_DAYOF_CUTOFF_CLOCK) puts
+# the local-clock cutoffs back without a deploy.
 # =====================================================================
 CT_TZ = pytz.timezone('US/Central')
 
@@ -552,9 +554,6 @@ def _summer_clock(tz, year):
     off = tz.localize(datetime(year, 7, 1, 12)).utcoffset()
     return pytz.FixedOffset(int(off.total_seconds() // 60))
 
-
-# The clock the run-slot hours below are read on: CT's summer clock (UTC-5).
-_slot_hour = central_time.astimezone(_summer_clock(CT_TZ, central_time.year)).hour
 
 # Regular day-of cutoff, as an hour at :05 on CT's summer clock.
 # East = 09:05 CDT = 10:05 EDT = 14:05 UTC.
@@ -573,9 +572,8 @@ WEST_LATE_TZ = {
     "Denver": "America/Denver",
 }
 WEST_LATE_CUTOFF_LOCAL = (10, 5)   # on the city's summer clock (see above)
-# A day run starting at or after this hour (CT summer clock: 14:00 UTC) is a
-# late run whatever triggered it: it may only touch west cities, under the
-# late cutoff.
+# A day run starting at or after this CT hour is a late run whatever
+# triggered it: it may only touch west cities, under the late cutoff.
 WEST_LATE_START_HOUR_CT = 9
 DAYOF_MIN_LEAD_MIN = int(os.environ.get("DAYOF_MIN_LEAD_MIN", "20"))
 
@@ -595,7 +593,7 @@ if _slot_env == "west_late":
     RUN_SLOT = "west_late"          # the scheduled late run, however late it fires
 elif variable == 1:
     RUN_SLOT = "evening"
-elif _slot_hour >= WEST_LATE_START_HOUR_CT:
+elif central_time.hour >= WEST_LATE_START_HOUR_CT:
     RUN_SLOT = "west_late"
 else:
     RUN_SLOT = "morning"
@@ -684,9 +682,7 @@ if not ACTIVE_CITIES:
 # evening run quotes it (19:02-23:02 CT, hourly; nothing rests past ~00:02).
 # NIGHT_PILOT_PROPORTION (default 1.0) below 1 brings back a sticky control
 # arm, by a hash salted with NIGHT_PILOT_NAME: control is quoted only on the
-# base runs (EVENING_BASE_HOURS_CT, 20:02 and 23:02 on CT's summer clock =
-# the 01:02 / 04:02 UTC triggers all year; see CUTOFFS PINNED TO UTC) and
-# rests to 01:59 CT,
+# base runs (EVENING_BASE_HOURS_CT, 20:02 and 23:02) and rests to 01:59 CT,
 # and a run at any other evening hour (an extra run) cancels and quotes the
 # fresh markets only. 0 = the old night on every market, plus extra runs
 # that do nothing. NIGHT_PILOT_ENABLED=false turns it all off: every market
@@ -700,7 +696,7 @@ NIGHT_PILOT_PROPORTION = float(os.environ.get("NIGHT_PILOT_PROPORTION", "1.0"))
 EVENING_BASE_HOURS_CT = {int(h) for h in os.environ.get("EVENING_BASE_HOURS_CT", "20,23").split(",")
                          if h.strip()}
 NIGHT_PILOT_ACTIVE = NIGHT_PILOT_ENABLED and RUN_SLOT == "evening"
-EXTRA_NIGHT_RUN = RUN_SLOT == "evening" and _slot_hour not in EVENING_BASE_HOURS_CT
+EXTRA_NIGHT_RUN = RUN_SLOT == "evening" and central_time.hour not in EVENING_BASE_HOURS_CT
 
 
 def night_arm(market_ticker):
@@ -731,8 +727,7 @@ if RUN_SLOT == "evening":
 if EXTRA_NIGHT_RUN and not NIGHT_PILOT_ACTIVE:
     # An off-hour evening trigger with fresh quotes off. Before them only
     # the base hours ran, so this hour does what it did then: nothing.
-    print(f"  {central_time.strftime('%H:%M %Z')} (hour {_slot_hour} on CT's summer clock) "
-          f"is not a base evening hour "
+    print(f"  {central_time.strftime('%H:%M')} CT is not a base evening hour "
           f"{sorted(EVENING_BASE_HOURS_CT)} and the night pilot is off; exiting")
     write_run_row("start", variable=int(variable), central_time_hour=int(central_time.hour),
                   run_slot=RUN_SLOT)
