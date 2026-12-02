@@ -48476,6 +48476,13 @@ class IncentiveMarketMaker:
             healthy = (ext_bid is not None and ext_ask is not None
                        and bid_in_band and ask_in_band)
             rung_lo = RUNG_DEEP_FLOOR if healthy else pmin_s
+            # ...but a HELD WAVE MARKET'S UNWIND (and a Carbon Arc family unwind) closes
+            # on its whole 1-99c band, as its band above says: the deep floor kept a short's
+            # 1c buy-back from resting at all, off the list (KXRPRESPRIMARY-28IA-BDON, short
+            # 200 at 2c behind a 2.2M-lot 1c bid: nothing rested from 05:00Z 12/02, when its
+            # list stop passed; Jack 2026-12-02: "it should be unwinding")
+            if t in self._wave_unwind or t in self._ca_family_unwind:
+                rung_lo = min(rung_lo, pmin_s)
 
             # RAIN FAIR-VALUE GATE (Jack 2026-07-28; reworked same day —
             # "my primary goal is to stay near the top of the orderbooks

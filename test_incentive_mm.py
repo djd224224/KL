@@ -49865,6 +49865,34 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual(run(150.0, 95.0, fav=True)[1], [("ask", 97, 150.0)])
         self.assertEqual(run(150.0, 98.0, fav=True)[1], [("ask", 98, 150.0)])   # waits at its cost
 
+    def test_a_held_long_shot_off_the_list_rests_its_1c_close(self):
+        """Jack 2026-12-02: "it should be unwinding" -- KXRPRESPRIMARY-28IA-BDON, short 200 at 2c
+        on a 1x2 book behind a 2.2M-lot 1c bid: off the list (its stop passed 05:00Z 12/02), the
+        deep-rung floor (2c) kept its 1c buy-back from resting at all"""
+        _clean_persist()
+        self._write({self.T: {"bid_max": 4, "ask_min": 1, "size": 200, "price_min": 1, "price_max": 99,
+                              "bid_size": 15000, "ask_size": 0}},
+                    stop=datetime.now(timezone.utc) - timedelta(hours=2))
+        c = FakeClient()
+        c.programs = [p for p in c.programs if p["market_ticker"] != self.T]   # (or its next period)
+        c.markets[self.T] = dict(c.markets[self.T], yes_bid_dollars="0.0100", yes_ask_dollars="0.0200")
+        c.books[self.T] = {"orderbook_fp": {"yes_dollars": [["0.01", "2198075"]],
+                                            "no_dollars": [["0.96", "2500"], ["0.97", "2000"],
+                                                           ["0.98", "9678"]]}}
+        bot = IncentiveMarketMaker(client=c, live=False)
+        bot.pnl.pos[self.T], bot.pnl.avg[self.T] = -200.0, 2.0
+        c.positions[self.T] = -200.0
+        open(imm.UNWIND_WAVES_ONLY_FILE, "w").close()
+        try:
+            with mock.patch.object(imm, "log", lambda *a, **k: None):
+                bot.run_cycle()
+        finally:
+            os.remove(imm.UNWIND_WAVES_ONLY_FILE)
+        self.assertIn(self.T, bot._wave_unwind)
+        self.assertEqual(sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                                for o in bot.state.sim_orders.values() if o["ticker"] == self.T),
+                         [("bid", 1, 200.0)])           # the buy-back rests, never past the 1c wall
+
     def test_a_close_is_never_held_back_by_its_events_room(self):
         """Jack 2026-11-26: "only fix bug 3" -- a held wave market's closing
         order rests whatever its event's net cap has left. The bot's long on a
