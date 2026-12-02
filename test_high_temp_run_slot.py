@@ -9,7 +9,9 @@ against a fake clock. What it pins down:
   - the late run is a no-op when disabled, too late, or fired after 14:00 CT;
   - every cutoff sits at a fixed UTC time all year (Jack 2026-12-02: "pin
     the cutoffs to UTC now"); DAYOF_CUTOFF_CLOCK=local puts the local clock
-    back. The run-slot hours stay on the CT clock, like the triggers.
+    back. The run-slot hours stay on the CT clock, like the triggers;
+  - no day run before 04:00 CT: it trades nothing, exits and alerts
+    (Jack 2026-12-02: "Yes, add the guard").
 
     python -m unittest test_high_temp_run_slot
 """
@@ -294,6 +296,101 @@ class PinnedCutoffTest(unittest.TestCase):
             for h in (19, 21, 22):
                 g = run_night(_real_datetime(*d, h, 2), env)
                 self.assertTrue(g["EXTRA_NIGHT_RUN"], (d, h))
+
+
+def _noop_block():
+    """From `cities = ...` through the no-op exit (its first sys.exit)."""
+    src = _read_src()
+    start = src.index("cities = {c: CITY_COORDS[c] for c in ACTIVE_CITIES}")
+    branch = src.index("if not ACTIVE_CITIES:", start)
+    end = src.index("    sys.exit(0)\n", branch) + len("    sys.exit(0)\n")
+    return src[start:end]
+
+
+class _Exit(Exception):
+    pass
+
+
+def run_noop(now_ct, env=None):
+    """Run the slot block and then its no-op exit with stubs; returns
+    (globals, alerts, run rows, flushes, exited)."""
+    g = run_block(now_ct, env)
+    alerts, rows, flushes = [], [], []
+    g.update({
+        "_ALERTS": alerts,
+        "alert": lambda cat, msg, ctx=None: alerts.append((cat, msg, ctx)),
+        "upload_alerts_to_bq": lambda: flushes.append("bq"),
+        "send_alert_notification": lambda: flushes.append("mail"),
+        "write_run_row": lambda event, **k: rows.append((event, k)),
+        "sys": type("sys", (), {"exit": staticmethod(lambda code=0: (_ for _ in ()).throw(_Exit(code)))}),
+    })
+    exited = False
+    try:
+        exec(compile(_noop_block(), SRC, "exec"), g)
+    except _Exit:
+        exited = True
+    return g, alerts, rows, flushes, exited
+
+
+class EarlyRunGuardTest(unittest.TestCase):
+    """Jack 2026-12-02: "Yes, add the guard". A run just after midnight CT has
+    variable=0, so without the guard it is a morning run that quotes every
+    city on the new day's markets, evenings on or off."""
+
+    EARLY = [(0, 2), (1, 2), (2, 30), (3, 59)]
+    DAYS = [(2026, 9, 29), (2026, 11, 10), (2027, 3, 15)]   # CDT, CST, CDT again
+
+    def test_no_day_run_before_4am_ct(self):
+        for d in self.DAYS:
+            for hhmm in self.EARLY:
+                for env in ({}, {"KXHIGH_RUN_SLOT": "west_late"}, {"EVENING_ENABLED": "true"}):
+                    g = run_block(_real_datetime(*d, *hhmm), env)
+                    self.assertEqual(g["variable"], 0)
+                    self.assertTrue(g["DAYOF_TOO_EARLY"], (d, hhmm, env))
+                    self.assertEqual(g["ACTIVE_CITIES"], [], (d, hhmm, env))
+
+    def test_the_0005_cdt_trigger_of_a_fixed_utc_cron(self):
+        # 05:02 UTC on 2027-03-15 is 00:02 CDT: refused.
+        g = run_block(ct_at_utc(2027, 3, 15, 5, 2))
+        self.assertEqual((g["central_time"].hour, g["RUN_SLOT"]), (0, "morning"))
+        self.assertEqual(g["ACTIVE_CITIES"], [])
+
+    def test_real_day_runs_still_trade(self):
+        # 04:04 CST is the earliest day run on record (11/01, 10:02 UTC).
+        for d, hhmm in (((2026, 11, 1), (4, 4)), ((2026, 11, 10), (5, 4)), ((2026, 9, 29), (7, 4))):
+            g = run_block(_real_datetime(*d, *hhmm))
+            self.assertFalse(g["DAYOF_TOO_EARLY"], (d, hhmm))
+            self.assertEqual(set(g["ACTIVE_CITIES"]), set(g["CITY_COORDS"]), (d, hhmm))
+
+    def test_evenings_are_untouched(self):
+        g = run_block(_real_datetime(2026, 11, 10, 23, 2), {"EVENING_ENABLED": "true"})
+        self.assertFalse(g["DAYOF_TOO_EARLY"])
+        self.assertEqual(set(g["ACTIVE_CITIES"]), set(g["CITY_COORDS"]))
+
+    def test_guard_off_brings_back_the_midnight_morning_run(self):
+        g = run_block(_real_datetime(2027, 3, 15, 0, 2), {"DAYOF_EARLIEST_HOUR_CT": "0"})
+        self.assertFalse(g["DAYOF_TOO_EARLY"])
+        self.assertEqual(set(g["ACTIVE_CITIES"]), set(g["CITY_COORDS"]))
+
+    def test_too_early_run_exits_with_an_alert_and_a_noop_row(self):
+        g, alerts, rows, flushes, exited = run_noop(_real_datetime(2027, 3, 15, 0, 2))
+        self.assertTrue(exited)
+        self.assertEqual([a[0] for a in alerts], ["DAYOF_TOO_EARLY"])
+        self.assertIn("00:02 CDT", alerts[0][1])
+        self.assertEqual(flushes, ["bq", "mail"])
+        self.assertEqual([r[0] for r in rows], ["start", "end"])
+        self.assertEqual((rows[1][1]["exit_status"], rows[1][1]["noop_reason"]), ("noop", "too_early"))
+        # a too-early west_late run raises this alert, not WEST_LATE_NO_WINDOW
+        _, alerts, _, _, _ = run_noop(_real_datetime(2027, 3, 15, 0, 2), {"KXHIGH_RUN_SLOT": "west_late"})
+        self.assertEqual([a[0] for a in alerts], ["DAYOF_TOO_EARLY"])
+
+    def test_an_ordinary_evening_noop_is_unchanged(self):
+        g, alerts, rows, flushes, exited = run_noop(_real_datetime(2026, 11, 10, 20, 2))
+        self.assertTrue(exited)
+        self.assertEqual((alerts, flushes), ([], []))
+        self.assertNotIn("noop_reason", rows[1][1])
+        self.assertEqual(rows[1][1]["exit_status"], "noop")
+
 
 if __name__ == "__main__":
     unittest.main()

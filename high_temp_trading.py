@@ -577,6 +577,21 @@ WEST_LATE_CUTOFF_LOCAL = (10, 5)   # on the city's summer clock (see above)
 WEST_LATE_START_HOUR_CT = 9
 DAYOF_MIN_LEAD_MIN = int(os.environ.get("DAYOF_MIN_LEAD_MIN", "20"))
 
+# NO DAY RUN BEFORE 04:00 CT (Jack 2026-12-02: "Yes, add the guard").
+# variable is 0 for any run before 14:00 CT, so a trigger that fires just
+# after midnight CT is a "morning" run on the new day's markets and would
+# quote every city until the cutoffs -- EVENING_ENABLED does not stop it.
+# The hourly evening triggers run to 05:02 UTC (23:02 CST); if cron-job.org
+# holds them at fixed UTC, from 2027-03-14 that one fires at 00:02 CDT. The
+# earliest day run on record (KXHIGH_runs since 9/29) is 04:04 CST on 11/01,
+# and none of KXHIGH_orders' 159,054 orders (since 5/07) was placed
+# 00:00-03:59 CT. A
+# day run before DAYOF_EARLIEST_HOUR_CT trades nothing, exits without
+# cancelling or placing anything, and alerts DAYOF_TOO_EARLY.
+# DAYOF_EARLIEST_HOUR_CT=0 turns the guard off.
+DAYOF_EARLIEST_HOUR_CT = int(os.environ.get("DAYOF_EARLIEST_HOUR_CT", "4"))
+DAYOF_TOO_EARLY = variable == 0 and central_time.hour < DAYOF_EARLIEST_HOUR_CT
+
 # EVENINGS OFF (Jack 2026-11-09: "turn off evenings"). Next-day quoting from
 # the evening runs lost in every stretch measured on the bot's own fills
 # valued at settlement: 9/2-10/12 -$511 (-$12/day), 10/13-11/01 -$120
@@ -620,6 +635,8 @@ def _dayof_cutoff(city):
 def _city_trades_this_run(city):
     if RUN_SLOT == "evening":
         return EVENING_ENABLED
+    if DAYOF_TOO_EARLY:
+        return False
     if RUN_SLOT == "west_late":
         # variable == 1 here means a late run delayed past 14:00 CT: that
         # would be an unscheduled evening run, so it trades nothing.
@@ -651,7 +668,21 @@ if not ACTIVE_CITIES:
     # That is how the 2026-09-29 west-late test burned a week producing
     # nothing: six consecutive noop rows, no alert, no fills. Alert unless
     # the kill switch is deliberately off.
-    if RUN_SLOT == "west_late" and WEST_LATE_ENABLED:
+    if DAYOF_TOO_EARLY:
+        _early_ct = central_time.strftime('%H:%M %Z')
+        print(f"  a day run at {_early_ct} is before {DAYOF_EARLIEST_HOUR_CT:02d}:00 CT: "
+              f"refused (DAYOF_EARLIEST_HOUR_CT)")
+        alert("DAYOF_TOO_EARLY",
+              f"a {RUN_SLOT} run fired at {_early_ct}, before {DAYOF_EARLIEST_HOUR_CT:02d}:00 CT, "
+              f"and traded nothing (variable=0, so it would have quoted every city on the new "
+              f"day's markets). Check the cron-job.org trigger times: a job held at fixed UTC "
+              f"lands just after midnight CT once DST starts (05:02 UTC = 00:02 CDT).",
+              {"central_time": _early_ct, "variable": int(variable), "run_slot": RUN_SLOT,
+               "earliest_hour_ct": int(DAYOF_EARLIEST_HOUR_CT)})
+        if _ALERTS:
+            upload_alerts_to_bq()
+            send_alert_notification()
+    elif RUN_SLOT == "west_late" and WEST_LATE_ENABLED:
         _late_ct = central_time.strftime('%H:%M')
         alert("WEST_LATE_NO_WINDOW",
               f"west_late fired at {_late_ct} CT and had no tradeable city "
@@ -666,7 +697,8 @@ if not ACTIVE_CITIES:
     write_run_row("start", variable=int(variable), central_time_hour=int(central_time.hour),
                   run_slot=RUN_SLOT)
     write_run_row("end", finished_at=datetime.now(pytz.UTC), n_orders_placed=0,
-                  exit_status="noop", run_slot=RUN_SLOT)
+                  exit_status="noop", run_slot=RUN_SLOT,
+                  **({"noop_reason": "too_early"} if DAYOF_TOO_EARLY else {}))
     sys.exit(0)
 
 # =====================================================================
