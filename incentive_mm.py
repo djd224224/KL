@@ -17690,6 +17690,7 @@ _CONFIG_CODE_KNOBS = (
     "RT_SETTLED_MODE", "RT_SETTLED_MIN_REVIEWS", "RT_SETTLED_P", "RT_SETTLED_MIN_GAP",
     "RT_SETTLED_MID", "RT_SETTLED_BAND_LO", "RT_SETTLED_BAND_HI", "RT_SETTLED_STOP_H",
     "RT_FLOOR_BOOST_MAX",         # RT up to x2.5 to clear the payout floor (2026-11-01)
+    "INDEX_FLOOR_BOOST_MAX", "INDEX_FLOOR_BOOST_SIDE_CAP",   # INDEX FLOOR BOOST (2026-12-02)
     # RT locked strikes, 500 a side (2026-11-03)
     "RT_LOCKED_MODE", "RT_LOCKED_MIN_REVIEWS", "RT_LOCKED_MIN_GAP", "RT_LOCKED_P",
     "RT_LOCKED_MAX_DAYS", "RT_LOCKED_SIDE",
@@ -21925,14 +21926,63 @@ def rain_monthly_boost_steps() -> List[float]:
     return steps
 
 
+# INDEX FLOOR BOOST (Jack 2026-12-02: "29-market size-up"). The S&P 500 / Nasdaq-100
+# monthly high-low programs (INDEX TOUCH GATE; 104 markets, $60 each 12/02 20:01Z ->
+# 12/06 05:00Z) paced $24 in all at 20:34Z, 7 of them at $1+: we rested 15-45
+# contracts a market. On the bot's own walk at the 20:34Z books, with both sides at
+# the best price the gate's caps allow (no lead), 29 near-the-money markets reach
+# $1.20 at 14-160 a side (about 2,450 a side in all, $835 of collateral), the 49 wall
+# markets (2c / 98c piles of 40-130k) need 1,062-5,078 a side and the other 24
+# 197-1,331. Jack took the 29 and left the walls: an index market short of the bar
+# at its own size rests the smallest of x1.5, x2 ... INDEX_FLOOR_BOOST_MAX that
+# clears it (SIZE AIM $1.20 first) -- the RT FLOOR BOOST's machinery -- but only a
+# step that keeps its larger side at most INDEX_FLOOR_BOOST_SIDE_CAP contracts (the
+# estimate's own size a side over its current multiple, est_side_contracts): a wall
+# market's step is past the cap, so it stays at its own size. 150 is the per-market
+# position cap (IMM_MAX_POSITION), which bounds a side anyway; the event cap (1,000
+# net) is not raised. Sticky until the period banks the secure line or the market
+# leaves the selection, like the RT boost. IMM_INDEX_FLOOR_BOOST_MAX <= 1 turns it off.
+INDEX_FLOOR_BOOST_MAX = _env_float("IMM_INDEX_FLOOR_BOOST_MAX", 10.0)
+INDEX_FLOOR_BOOST_SIDE_CAP = _env_float("IMM_INDEX_FLOOR_BOOST_SIDE_CAP", 150.0)
+
+
+def index_floor_boost_series(series: str) -> bool:
+    return INDEX_FLOOR_BOOST_MAX > 1.0 and index_touch_series(series)
+
+
+def index_boost_steps() -> List[float]:
+    """x1.5, x2 ... INDEX_FLOOR_BOOST_MAX (empty when off)."""
+    if INDEX_FLOOR_BOOST_MAX <= 1.0:
+        return []
+    steps, m = [], 1.5
+    while m < INDEX_FLOOR_BOOST_MAX - 1e-9:
+        steps.append(m)
+        m += 0.5
+    steps.append(INDEX_FLOOR_BOOST_MAX)
+    return steps
+
+
+def index_boost_steps_within_cap(steps: List[float], side_contracts: float,
+                                 cur_mult: float) -> List[float]:
+    """The INDEX FLOOR BOOST steps that keep the larger side at most
+    INDEX_FLOOR_BOOST_SIDE_CAP: `side_contracts` is the estimate's size on its larger
+    side at the market's current multiple `cur_mult`, so a step m rests
+    m x side_contracts / cur_mult."""
+    plain = side_contracts / cur_mult if cur_mult > 0 else 0.0
+    return [m for m in steps if m * plain <= INDEX_FLOOR_BOOST_SIDE_CAP + 1e-9]
+
+
 def floor_boost_steps(series: str) -> List[float]:
     """The floor-boost steps a series may take: KXRT's (x1.5 ...
-    RT_FLOOR_BOOST_MAX) or the monthly rain's (MONTHLY RAIN FLOOR BOOST);
-    empty for every other series."""
+    RT_FLOOR_BOOST_MAX), the monthly rain's (MONTHLY RAIN FLOOR BOOST) or an index
+    touch market's (INDEX FLOOR BOOST, x1.5 ... INDEX_FLOOR_BOOST_MAX, cut to its side
+    cap at the call site); empty for every other series."""
     if rt_floor_boost_series(series):
         return rt_boost_steps()
     if rain_monthly_series(series):
         return rain_monthly_boost_steps()
+    if index_floor_boost_series(series):
+        return index_boost_steps()
     return []
 
 
@@ -33907,6 +33957,7 @@ class MarketMeta:
     floor_realized_ratio: Optional[float] = None   # incumbent: resting score /
     #   hypothetical at the live multiplier, applied to the schedule (<= 1)
     yield_per_contract: float = 0.0     # $/day per resting contract — the ranking metric
+    est_side_contracts: float = 0.0     # the estimate's size on its larger side (INDEX FLOOR BOOST)
     # set by _estimate_candidate_yield alongside est_frac; consumed by the
     # quote-gaps email's earnings-per-$-of-exposure ranking (Jack 2026-08-12)
     est_collateral_dollars: float = 0.0  # $ the modeled ladder (incl. pads) ties up
@@ -41078,7 +41129,8 @@ class IncentiveMarketMaker:
             if banked >= line or t not in self.state.selected:
                 del self._rt_floor_boost[t]
                 if banked >= line:
-                    _which = "rain-monthly" if rain_monthly_series(series_of(t)) else "rt"
+                    _which = ("rain-monthly" if rain_monthly_series(series_of(t))
+                              else "index" if index_floor_boost_series(series_of(t)) else "rt")
                     log(f"{self.tag} {_which} floor boost: {t} banked ${banked:.2f}, past the "
                         f"${line:.2f} line; ladder back to its own size")
 
@@ -42081,6 +42133,11 @@ class IncentiveMarketMaker:
             # ...and a monthly rain strike short of it at x15 the smallest of
             # x16 ... x30 (MONTHLY RAIN FLOOR BOOST), the same machinery
             _fb_steps = floor_boost_steps(meta.series) if not reaches_min else []
+            if _fb_steps and index_floor_boost_series(meta.series):
+                # (INDEX FLOOR BOOST: no step past the side cap -- a wall market stays out)
+                _fb_steps = index_boost_steps_within_cap(
+                    _fb_steps, meta.est_side_contracts,
+                    self._market_size_mult(meta.ticker))
             if not reaches_min and _fb_steps:
                 _cur = self._market_size_mult(meta.ticker)
                 _plain = max(est_total, proj_peak) / _cur if _cur > 0 else 0.0
@@ -42092,7 +42149,15 @@ class IncentiveMarketMaker:
                     reaches_min = True
                     projected_total = accrued + _m * _plain
                     _line = max(NEAR_CLIFF_SECURE_DOLLARS, PAYOUT_FLOOR_DOLLARS)
-                    if rain_monthly_series(meta.series):
+                    if index_floor_boost_series(meta.series):
+                        _sd = meta.est_side_contracts / _cur if _cur > 0 else 0.0
+                        log(f"{self.tag} index floor boost: {meta.ticker} projects "
+                            f"${accrued + _plain:.2f} at its own size ({_sd:.0f} a side), "
+                            f"under the ${floor_bar:.2f} bar; x{_m:g} ({_m * _sd:.0f} a side, "
+                            f"at most {INDEX_FLOOR_BOOST_SIDE_CAP:g}) projects "
+                            f"${projected_total:.2f} -- quoting at x{_m:g} until it banks "
+                            f"${_line:.2f}")
+                    elif rain_monthly_series(meta.series):
                         _x = _m * RAIN_MONTHLY_SIZE_MULT
                         log(f"{self.tag} rain-monthly floor boost: {meta.ticker} "
                             f"projects ${accrued + _plain:.2f} at the family "
@@ -46073,6 +46138,9 @@ class IncentiveMarketMaker:
                 yes_levels, no_levels, own_live,
                 meta.target_size, meta.discount_factor, own_in_book=True)
             n_contracts = sum(r for _s, _p, r in own_live)
+            meta.est_side_contracts = max(
+                sum(r for s, _p, r in own_live if s == "bid"),
+                sum(r for s, _p, r in own_live if s != "bid"))
             meta.est_collateral_dollars = sum(
                 r * ((px if s == "bid" else 100 - px) / 100.0)
                 for s, px, r in own_live)
@@ -46089,6 +46157,9 @@ class IncentiveMarketMaker:
                 yes_levels, no_levels, overlay,
                 meta.target_size, meta.discount_factor, own_in_book=False)
             n_contracts = sum(q.count for q in quotes)
+            meta.est_side_contracts = float(max(
+                sum(q.count for q in quotes if q.book_side == "bid"),
+                sum(q.count for q in quotes if q.book_side != "bid")))
             # Pads INCLUDED here (unlike n_contracts): a 1c filler still ties
             # up real collateral, and the $-of-exposure ranking must see it.
             meta.est_collateral_dollars = sum(

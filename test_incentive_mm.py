@@ -40606,6 +40606,145 @@ class TestIndexTouchGate(unittest.TestCase):
         self.assertEqual([x for x in self._quotes(bot) if x[1] not in pads], [])
 
 
+class TestIndexFloorBoost(unittest.TestCase):
+    """Jack 2026-12-02: "29-market size-up". INDEX FLOOR BOOST: an index touch market
+    short of the bar at its own size rests the smallest of x1.5 ... x10 that clears it
+    (the RT FLOOR BOOST's machinery), but no step that puts its larger side past
+    INDEX_FLOOR_BOOST_SIDE_CAP (150) -- so the near-the-money markets size up and the
+    2c / 98c wall markets stay at their own size. Fixture: TestIndexTouchGate's far
+    KXINXMAXMON strike on the 49x51 book, the gate's caps at the touch (49 / 51), one
+    20-lot rung a side; its plain projection is read off a first run and the bar is
+    set against it."""
+
+    T = TestIndexTouchGate.T
+    EV = TestIndexTouchGate.EV
+    _bot = TestCpiFairGate._bot
+
+    def setUp(self):
+        _clean_persist()
+        self._saved_hour_mults = imm.SERIES_HOUR_MULTS
+        imm.SERIES_HOUR_MULTS = []
+        import index_touch_fair
+        self._saved = dict(imm._index_touch_state)
+        imm._index_touch_state.update(snap=None, mod=index_touch_fair)
+        for p_ in (mock.patch.object(imm, "series_in_blackout", return_value=False),
+                   mock.patch.object(imm, "ADMIT_SUSTAIN_SECS", 0),
+                   mock.patch.object(imm, "LEVELS", [(0, 20)]),
+                   mock.patch.object(index_touch_fair, "release_window", lambda t: None)):
+            p_.start()
+            self.addCleanup(p_.stop)
+
+    def tearDown(self):
+        imm.SERIES_HOUR_MULTS = self._saved_hour_mults
+        imm._index_touch_state.clear()
+        imm._index_touch_state.update(self._saved)
+
+    def _snap(self):
+        now = time.time()
+        imm._index_touch_state["snap"] = {
+            "checked_ts": now, "index": {"SP500": {"spot": 7400.0, "hold_until": None}},
+            "markets": {self.T: {"series": "KXINXMAXMON", "index": "SP500", "dir": "max",
+                                 "strike": 7700.0, "p": 0.50, "p_lo": 0.495, "p_hi": 0.505,
+                                 "bid_max": 49, "ask_min": 51, "spot": 7400.0,
+                                 "spot_ts": now, "dist_pct": 4.05, "why": None}},
+            "errors": []}
+
+    def _sizes(self, bot):
+        return sorted(int(o["remaining_count"]) for o in bot.state.sim_orders.values()
+                      if o["ticker"] == self.T and 1 < o["yes_price"] < 99)
+
+    def _plain(self):
+        _clean_persist()
+        bot = self._bot()
+        self._snap()
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 0.0):
+            bot.run_cycle()
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(bot._rt_floor_boost, {})
+        return bot._est_peak[self.T][0], self._sizes(bot)
+
+    def test_the_steps(self):
+        self.assertEqual((imm.INDEX_FLOOR_BOOST_MAX, imm.INDEX_FLOOR_BOOST_SIDE_CAP), (10.0, 150.0))
+        for k in ("INDEX_FLOOR_BOOST_MAX", "INDEX_FLOOR_BOOST_SIDE_CAP"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        steps = imm.index_boost_steps()
+        self.assertEqual(steps, [1.5 + 0.5 * i for i in range(18)])          # x1.5 ... x10
+        for s_ in ("KXINXMAXMON", "KXINXMINMON", "KXNASDAQ100MAXMON", "KXNASDAQ100MINMON"):
+            self.assertEqual(imm.floor_boost_steps(s_), steps, s_)
+        self.assertEqual(imm.floor_boost_steps("KXINXPOS"), [])
+        self.assertEqual(imm.floor_boost_steps("KXRT"), [1.5, 2.0, 2.5])     # RT unchanged
+        # the side cap: 30 a side at x1 may go to x5 (150); 15 to x10; 45 to x3 (135)
+        cut = imm.index_boost_steps_within_cap
+        self.assertEqual(cut(steps, 30, 1.0)[-1], 5.0)
+        self.assertEqual(cut(steps, 15, 1.0)[-1], 10.0)
+        self.assertEqual(cut(steps, 45, 1.0)[-1], 3.0)
+        self.assertEqual(cut(steps, 60, 2.0)[-1], 5.0)                       # over its multiple
+        self.assertEqual(cut(steps, 200, 1.0), [])                           # past it at x1.5
+        with mock.patch.object(imm, "INDEX_FLOOR_BOOST_MAX", 1.0):
+            self.assertEqual(imm.index_boost_steps(), [])
+            self.assertEqual(imm.floor_boost_steps("KXINXMAXMON"), [])
+
+    def test_a_market_under_the_bar_rests_the_step_that_clears_it(self):
+        P, plain = self._plain()
+        self.assertEqual(plain, [20, 20])                    # one 20-lot rung a side
+        # the bar at 2.6x its plain projection: x3 is the smallest step past it (or the
+        # $1.20 aim's step, if one under the cap reaches it first)
+        bar = 2.6 * P
+        want = imm.rt_floor_boost_mult(0.0, P, bar, aim=imm.SIZE_AIM_DOLLARS,
+                                       steps=imm.index_boost_steps_within_cap(
+                                           imm.index_boost_steps(), 20, 1.0))
+        self.assertIsNotNone(want)
+        _clean_persist()
+        bot = self._bot()
+        self._snap()
+        lines = []
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: bar), \
+                mock.patch.object(imm, "log", lines.append):
+            bot.run_cycle()
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(bot._rt_floor_boost, {self.T: want})
+        n = int(round(20 * want))
+        self.assertEqual(self._sizes(bot), [min(n, int(imm.MAX_POSITION_CONTRACTS))] * 2)
+        self.assertTrue(any(f"index floor boost: {self.T} projects" in x
+                            and f"quoting at x{want:g}" in x and "at most 150" in x
+                            for x in lines), lines)
+
+    def test_past_the_side_cap_it_stays_at_its_own_size(self):
+        P, _plain = self._plain()
+        # the bar needs x3 at 20 a side; a 40 cap allows x2 at most: no step, so it
+        # stays out as any market short of the bar does
+        _clean_persist()
+        bot = self._bot()
+        self._snap()
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 2.6 * P), \
+                mock.patch.object(imm, "SIZE_AIM_DOLLARS", 0.0), \
+                mock.patch.object(imm, "INDEX_FLOOR_BOOST_SIDE_CAP", 40.0):
+            bot.run_cycle()
+        self.assertEqual(bot._rt_floor_boost, {})
+        self.assertNotIn(self.T, bot.state.selected)
+        # ...and off, the same
+        _clean_persist()
+        bot = self._bot()
+        self._snap()
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 2.6 * P), \
+                mock.patch.object(imm, "INDEX_FLOOR_BOOST_MAX", 1.0):
+            bot.run_cycle()
+        self.assertEqual(bot._rt_floor_boost, {})
+        self.assertNotIn(self.T, bot.state.selected)
+
+    def test_it_ends_at_the_secure_line(self):
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot._rt_floor_boost = {self.T: 3.0}
+        bot.state.selected = {self.T: None}
+        bot.state.accrued_est[self.T] = 1.12
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            bot._prune_near_cliff_boost()
+        self.assertEqual(bot._rt_floor_boost, {})
+        self.assertTrue(any(f"index floor boost: {self.T} banked $1.12" in x
+                            for x in lines), lines)
+
+
 class TestOpenRouterFairLead(unittest.TestCase):
     """Jack 2026-10-30: "Yes, add it", on "Add the OpenRouter weekly ladder to
     the fair lead, standing down around the 00:00Z publish?". Fixture: the
