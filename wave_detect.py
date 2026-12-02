@@ -58,7 +58,11 @@ already alerted (it never re-triggers on them).
           it at the start ("would be greenlit"), if preflight passes then.
   exit 4  only CHECK / SOON / NEW over the bar ("needs you"; texted when the NEW
           shapes alone clear the bar).
-  exit 5  only a RELIGHT over the bar: an active registry wave's series whose
+  exit 5  only a RELIGHT over the bar, or a RENEWAL of --renewal-min-markets (100)+
+          markets (a registry wave's markets on the list now whose next program starts
+          in the window: pass 7 re-lists them for the new period at the start;
+          Jack 2026-12-02: 'Yes, both', after 'why didnt i get email for relight of the upcoming US elections markets?'):
+          a RELIGHT is an active registry wave's series whose
           markets aren't listed now (a new period after a gap -- the
           after-economic-events waves' next batch, a weekly election relight):
           pass 7 lists them at the start (FX / metals only in the FX close), with
@@ -635,7 +639,30 @@ def main_upcoming(a, now: datetime) -> int:
         # FX / metals only in the FX close). No decision is needed, so it's an email; it texts
         # when its preflight now FAILs.
         relit = [r for r in out if r.get("relight")]
-        relight = None
+        relight = renewal = None
+        # RENEWALS (Jack 2026-12-02: "Yes, both", after "why didnt i get email for relight of the upcoming US elections markets?"): KXRPRESPRIMARY's 255 markets on w1111-elec2028 started their
+        # next week at 05:00Z 12/02 as the current one ended -- on the list, so no RELIGHT and no
+        # notice). A registry wave's series whose markets ARE on the list now and whose next program
+        # starts in this window: pass 7 re-lists each for the new period at the start (judged at
+        # the bar, each at its own multiple, the ones turned off staying off). Noticed once a
+        # window's renewing markets reach --renewal-min-markets: an email, texted only when the
+        # wave's preflight now FAILs (a scan budget it cannot fit, cash).
+        renew = [r for r in out if r.get("registry_wave") and not r.get("relight")
+                 and r.get("verdict") == "LISTED" and r.get("listed")]
+        if renew and sum(r["markets"] for r in renew) >= getattr(a, "renewal_min_markets", RENEWAL_MIN_MARKETS):
+            nw_ = {}
+            for r in renew:
+                x = nw_.setdefault(r["registry_wave"], {
+                    "series": [], "markets": 0, "events": 0, "pool_day": 0.0, "listed": 0,
+                    "window": ((ctx.get("reg_series") or {}).get(r["series"]) or {}).get("window") or ""})
+                x["series"].append(r["series"])
+                x["markets"] += r["markets"]
+                x["events"] += r["events"]
+                x["listed"] += r["listed"]
+                x["pool_day"] = round(x["pool_day"] + r["pool_day"], 2)
+            rn_fresh = [r["series"] for r in renew if f"{r['series']}@{start}" not in noticed]
+            renewal = {"waves": nw_, "fresh_series": rn_fresh, "notice": bool(rn_fresh), "preflight": {}}
+            mark += [r["series"] for r in renew if r["series"] not in mark]
         if over_bar(relit, a):
             rw = {}
             for r in relit:
@@ -658,7 +685,8 @@ def main_upcoming(a, now: datetime) -> int:
                      "new_shape_series": [r["series"] for r in c["new_shape"]],
                      "new_shape_over_bar": c["new_shape_over_bar"],
                      "wave": c["wave"], "needs_jack": c["needs_jack"], "notice": notice,
-                     "fresh_series": fresh, "mark": mark, "preflight": None, "relight": relight})
+                     "fresh_series": fresh, "mark": mark, "preflight": None, "relight": relight,
+                     "renewal": renewal})
     if a.preflight:
         for w in wins:
             if w["notice"] == "greenlit":
@@ -673,6 +701,11 @@ def main_upcoming(a, now: datetime) -> int:
             if rl and rl["notice"]:
                 for name in rl["waves"]:
                     rl["preflight"][name] = run_wave_preflight(name, now)
+            rn = w.get("renewal")
+            if rn and rn["notice"]:
+                for name in rn["waves"]:
+                    rn["preflight"][name] = ((rl or {}).get("preflight") or {}).get(name) \
+                        or run_wave_preflight(name, now)
 
     res = {"at": zs(now), "mode": "upcoming", "horizon_hours": a.horizon_hours, "window_min": WINDOW_MIN,
            "params": {"min_markets": a.min_markets, "min_pool": a.min_pool, "min_days_out": a.min_days_out,
@@ -680,7 +713,8 @@ def main_upcoming(a, now: datetime) -> int:
                       "risky_categories": sorted(RISKY_CATEGORIES)},
            "upcoming_programs": len(raw), "markets": len(markets), "windows": wins,
            "known_shapes": sorted(KNOWN_SHAPES),
-           "notices": sum(1 for w in wins if w["notice"] or (w.get("relight") or {}).get("notice"))}
+           "notices": sum(1 for w in wins if w["notice"] or (w.get("relight") or {}).get("notice")
+                          or (w.get("renewal") or {}).get("notice"))}
 
     print(f"wave_detect --upcoming {zs(now)}: {len(raw)} upcoming programs, {len(markets)} markets starting "
           f"within {a.horizon_hours:g} h, {len(wins)} start window(s)")
@@ -690,7 +724,8 @@ def main_upcoming(a, now: datetime) -> int:
         rows = w["series"]
         cnt = collections.Counter(r["verdict"] for r in rows)
         rl = w.get("relight")
-        if not w["notice"] and not rl and not any(r["verdict"] in judged for r in rows):
+        rn = w.get("renewal")
+        if not w["notice"] and not rl and not rn and not any(r["verdict"] in judged for r in rows):
             quiet["windows"] += 1          # only LISTED / QUOTED / MEMBER / FEW: one summary line below
             quiet.update(cnt)
             continue
@@ -729,6 +764,16 @@ def main_upcoming(a, now: datetime) -> int:
                           f"{(' -- ' + p['error']) if p.get('error') else ''}")
                     for f_ in (p.get("fail") or [])[:4]:
                         print(f"            FAIL {f_}")
+        if rn:
+            for name, x in rn["waves"].items():
+                print(f"        RENEWAL{' [NEW NOTICE]' if rn['notice'] else ''}: {name} renews {x['markets']} "
+                      f"markets ({x['events']} events, ${x['pool_day']:,.0f}/day, {x['listed']} on the list now) "
+                      f"at the start: {', '.join(x['series'][:6])}{' ...' if len(x['series']) > 6 else ''}")
+                p = (rn.get("preflight") or {}).get(name)
+                if p:
+                    print(f"          preflight {name} now: exit {p.get('exit')}, {p.get('pass', 0)} pass, "
+                          f"{len(p.get('fail') or [])} fail, {len(p.get('warn') or [])} warn"
+                          f"{(' -- ' + p['error']) if p.get('error') else ''}")
     if quiet:
         n = quiet.pop("windows")
         print(f"{n} other window(s), nothing to judge: " + ", ".join(
@@ -747,13 +792,22 @@ def main_upcoming(a, now: datetime) -> int:
         return 3
     if any(w["notice"] for w in wins):
         return 4
-    return 5 if any((w.get("relight") or {}).get("notice") for w in wins) else 0
+    return 5 if any((w.get("relight") or {}).get("notice") or (w.get("renewal") or {}).get("notice")
+                    for w in wins) else 0
+
+
+# RENEWAL NOTICE (2026-12-02): a window's renewing registry-wave markets that make an UPCOMING
+# RENEWAL email (Jack: "Yes, both"; his "why didnt i get email for relight of the upcoming US
+# elections markets?" was KXRPRESPRIMARY's 255-market weekly renewal)
+RENEWAL_MIN_MARKETS = 100
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--since", help="ISO UTC: programs that started at or after this (default: state, else 6 h ago)")
     ap.add_argument("--min-markets", type=int, default=40)
+    ap.add_argument("--renewal-min-markets", type=int, default=RENEWAL_MIN_MARKETS,
+                    help="--upcoming: a window's renewing registry-wave markets that make a RENEWAL notice")
     ap.add_argument("--min-pool", type=float, default=1000.0, help="$/day of pools")
     ap.add_argument("--min-days-out", type=float, default=14.0, help="FIT at or past this; NEAR below it")
     ap.add_argument("--min-soon-days", type=float, default=1.0, help="SOON (Jack's call) below this")

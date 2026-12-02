@@ -222,6 +222,34 @@ class MainUpcoming(unittest.TestCase):
         finally:
             wd.run_wave_preflight = self.saved_wave_pf
 
+    def test_a_renewal_of_100_plus_listed_markets_is_noticed_once(self):
+        # Jack 2026-12-02: "Yes, both", after "why didnt i get email for relight of the upcoming US elections markets?": KXRPRESPRIMARY's 255 markets, on the list, renewing at the roll
+        self.rows = series_rows("KXREG", 13, 8, START)            # 104 markets of w1's series
+        with open(wd.LIST, "w") as fh:
+            json.dump({"markets": {r["market_ticker"]: {"stop": z(START)} for r in self.rows}}, fh)
+        seen = []
+        wd.run_wave_preflight = lambda name, now: seen.append(name) or {"exit": 0, "fail": [], "warn": [], "pass": 9}
+        try:
+            rc, res = self.run_it(preflight=True, update_state=True)
+            self.assertEqual(rc, 5)
+            w = res["windows"][0]
+            self.assertIsNone(w["relight"])
+            rn = w["renewal"]
+            self.assertEqual((rn["notice"], rn["fresh_series"]), (True, ["KXREG"]))
+            self.assertEqual((rn["waves"]["w1"]["markets"], rn["waves"]["w1"]["listed"]), (104, 104))
+            self.assertEqual(rn["preflight"]["w1"]["pass"], 9)
+            self.assertEqual(seen, ["w1"])
+            self.assertEqual(res["notices"], 1)
+            # noticed once per start
+            rc, res = self.run_it(update_state=True)
+            self.assertEqual(rc, 0)
+            self.assertFalse(res["windows"][0]["renewal"]["notice"])
+            # under the line: no renewal at all
+            rc, res = self.run_it(renewal_min_markets=105)
+            self.assertIsNone(res["windows"][0]["renewal"])
+        finally:
+            wd.run_wave_preflight = self.saved_wave_pf
+
     def test_a_relight_already_on_the_list_is_a_renewal(self):
         self.rows = series_rows("KXREG", 6, 8, START)
         with open(wd.LIST, "w") as fh:

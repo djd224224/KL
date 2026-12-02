@@ -11,6 +11,7 @@ Exit 3 = something was listed (or the program count jumped by --jump or more)
 since the last check; 0 = nothing. State: run-logs/pvd-scan/relight_watch_state.json.
 Read-only on the list and the bot: it only reads logs.
 """
+from typing import Optional
 import argparse
 import ast
 import json
@@ -39,9 +40,16 @@ RX_SKIP = re.compile(r"skipped (\{[^}]*\})")    # the scan's left-out markets by
 # size-up to the bar, Jack 2026-11-18 "1.5-3x the size"): the alert says why in words
 RX_BAR = re.compile(r"scored \d+ clearing \$([\d.]+)")
 RX_SIZED = re.compile(r"; (\d+) only at the bank max (\d+) x up to ([\d.]+)")
+# HELD OVER BUDGET (Jack 2026-12-02: "Yes, both", after "why didnt i get email for relight of the upcoming US elections markets?"): "...; 94 over budget" and "(budget $400,000)" on the
+# same line; a pass that holds markets and takes none still counts (11/25 05:15Z on: "taking 0
+# ... 94 over budget" was never read, so the alert said "0 mkts denied")
+RX_OVER = re.compile(r"; (\d+) over budget")
+RX_BUDGET = re.compile(r"\(budget \$([\d,]+)\)")
 
 
-def scan(since: str):
+def scan(since: str, held: Optional[dict] = None):
+    """(passes that listed or held markets, live program counts) since `since`; `held`, when
+    given, gets each pass label's LATEST over-budget count (0 included: it is cleared)."""
     takes, progs = [], []
     for path in LOGS:
         src = "waves task" if "waves" in os.path.basename(path) else "election scan"
@@ -65,12 +73,23 @@ def scan(since: str):
                 if m and m.group(1) > since:
                     progs.append((m.group(1), int(m.group(2))))
                 m = RX_TAKE.search(line)
-                if m and m.group(1) > since and int(m.group(2)) > 0:
-                    took = True
+                over = 0
+                if m and m.group(1) > since:
+                    k = RX_OVER.search(line)
+                    over = int(k.group(1)) if k else 0
+                    if held is not None:
+                        held[f"{src} / {label}"] = over
+                if m and m.group(1) > since and (int(m.group(2)) > 0 or over > 0):
+                    took = took or int(m.group(2)) > 0
                     takes.append({"ts": m.group(1), "where": f"{src} / {label}",
                                   "taken": int(m.group(2)), "extended": int(m.group(3)),
                                   "relit": int(m.group(4)), "new": int(m.group(5)),
                                   "usd_day": float((m.group(6) or "0").replace(",", ""))})
+                    if over:
+                        takes[-1]["over_budget"] = over
+                    k = RX_BUDGET.search(line)
+                    if k:
+                        takes[-1]["budget"] = float(k.group(1).replace(",", ""))
                     k = RX_SKIP.search(line)
                     if k:
                         try:
@@ -139,7 +158,14 @@ def main() -> int:
     except (OSError, ValueError):
         pass
     since = a.since or st.get("last_ts") or "0000"
-    takes, progs = scan(since)
+    held: dict = {}
+    takes, progs = scan(since, held)
+    # each wave's held count, the last known where no pass ran since; a nonzero count that
+    # differs from the last check's alerts once (held_new), so the 15-min passes that hold the
+    # same markets again do not
+    held_was = dict(st.get("held") or {})
+    held_now = dict(held_was, **held)
+    held_new = {w: n for w, n in held.items() if n and n != held_was.get(w)}
     p0 = st.get("last_programs")
     p_now = progs[-1][1] if progs else p0
     p_max = max([p for _t, p in progs] or [p_now or 0])
@@ -149,6 +175,9 @@ def main() -> int:
     print(f"relight watch since {since}: {n} market(s) listed in {len(takes)} pass(es), ~${usd:,.0f}/day; "
           f"live programs {p0 if p0 is not None else '?'} -> {p_now if p_now is not None else '?'}"
           + (f" (peak {p_max}, +{jump})" if jump > 0 else ""))
+    for w, n_ in sorted(held_now.items()):
+        if n_:
+            print(f"  held over budget: {w} {n_}" + (" (new)" if w in held_new else ""))
     for t in takes:
         print(f"  {t['ts']}  {t['where']}: {t['taken']} listed (relit {t['relit']}, new {t['new']}, "
               f"extended {t['extended']}" + (f", split unknown {t['unsplit']}" if t.get("unsplit") else "")
@@ -160,15 +189,16 @@ def main() -> int:
         print(f"  new wave {w['name']} added {w['added']} by the wave check: {w['markets']} mkts on the list "
               f"(~${w['usd_day']:,.0f}/day), {len(w['series'])} series")
     out = {"since": since, "until": last_ts, "listed": n, "usd_day": round(usd, 2), "passes": takes,
-           "programs_before": p0, "programs_now": p_now, "programs_jump": jump, "new_waves": waves}
+           "programs_before": p0, "programs_now": p_now, "programs_jump": jump, "new_waves": waves,
+           "held": {w: n_ for w, n_ in held_now.items() if n_}, "held_new": held_new}
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump(out, f, indent=1)
     if a.update_state:
         with open(STATE + ".tmp", "w", encoding="utf-8") as f:
-            json.dump({"last_ts": last_ts, "last_programs": p_now}, f)
+            json.dump({"last_ts": last_ts, "last_programs": p_now, "held": held_now}, f)
         os.replace(STATE + ".tmp", STATE)
-    return 3 if (n > 0 or jump >= a.jump) else 0
+    return 3 if (n > 0 or jump >= a.jump or held_new) else 0
 
 
 if __name__ == "__main__":

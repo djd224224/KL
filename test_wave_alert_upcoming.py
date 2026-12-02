@@ -136,6 +136,40 @@ class UpcomingAlertTests(unittest.TestCase):
         self.assertTrue(do_text)
         self.assertIn("FAIL cash shard 2: $400 free (needs $1,000)", body)
 
+    def test_a_renewal_emails_and_texts_only_on_a_preflight_fail(self):
+        # Jack 2026-12-02: "Yes, both", after "why didnt i get email for relight of the upcoming US elections markets?": KXRPRESPRIMARY's 255 markets renewing at 05:00Z 12/02
+        rn = {"waves": {"w1111-elec2028": {"series": ["KXRPRESPRIMARY"], "markets": 255, "events": 49,
+                                           "pool_day": 1821.43, "listed": 255, "window": ""}},
+              "fresh_series": ["KXRPRESPRIMARY"], "notice": True,
+              "preflight": {"w1111-elec2028": {"at": "x", "exit": 0, "pass": 9, "fail": [], "warn": []}}}
+        w = dict(window("2026-12-02T05:00:00Z", None, []), renewal=rn)
+        text, push, subject, body, do_text = wa.upcoming_msg(dict(UP, at="2026-12-02T03:15:00Z", windows=[w]),
+                                                             fetch_titles=False)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "UPCOMING RENEWAL Wed 12:00 AM ET (in 2 h): w1111-elec2028 renews 49 events "
+                                   "(255 mkts, $1,821/day pools)")
+        self.assertTrue(lines[1].startswith("Why: these markets are on the wave now and their next program starts "
+                                            "then; pass 7 re-lists each"), lines[1])
+        self.assertEqual(lines[2], "Preflight now: PASS. Nothing needed from you.")
+        self.assertFalse(do_text)
+        self.assertIn("On the list now: w1111-elec2028 255", body)
+        self.assertTrue(subject.startswith("market-wave upcoming: UPCOMING RENEWAL"))
+        rn["preflight"]["w1111-elec2028"] = {"at": "x", "exit": 1, "pass": 8, "warn": [],
+                                             "fail": ["scan budget: $305,000 left of $1,000,000"]}
+        text, push, subject, body, do_text = wa.upcoming_msg(dict(UP, at="2026-12-02T03:15:00Z", windows=[w]),
+                                                             fetch_titles=False)
+        self.assertIn("Preflight now: FAIL w1111-elec2028", text)
+        self.assertTrue(do_text)
+        # beside a later relight: the renewal leads (the earlier start), the relight under "Also"
+        rl = {"waves": {"w1114-cryptoev": {"series": ["KXBTCEVENT"], "markets": 500, "events": 8, "pool_day": 3000.0,
+                                           "window": ""}}, "fresh_series": ["KXBTCEVENT"], "notice": True,
+              "preflight": {}}
+        rn["preflight"] = {}
+        w2 = dict(window("2026-12-02T18:00:00Z", None, []), relight=rl)
+        text, *_ = wa.upcoming_msg(dict(UP, at="2026-12-02T03:15:00Z", windows=[w, w2]), fetch_titles=False)
+        self.assertTrue(text.startswith("UPCOMING RENEWAL"), text)
+        self.assertIn("w1114-cryptoev relights 500 mkts", text)
+
     def test_a_greenlit_wave_leads_a_relight(self):
         rl = {"waves": {"w1114-cryptoev": {"series": ["KXBTCEVENT"], "markets": 500, "events": 8, "pool_day": 3000.0,
                                            "window": ""}}, "fresh_series": ["KXBTCEVENT"], "notice": True,

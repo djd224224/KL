@@ -254,6 +254,30 @@ class DarkAndRelightWordingTests(unittest.TestCase):
                               "end (Kalshi pays nothing under $1 a market per period); 2 with no book to judge "
                               "(an empty side, or no book read)")
 
+    def test_markets_held_over_budget_are_said(self):
+        # Jack 2026-12-02: "Yes, both", after "why didnt i get email for relight of the upcoming US elections markets?": 11/25 05:07Z said "162 mkts listed, 0 mkts denied" with 94 held
+        p = {"ts": "2026-11-25 05:02:23Z", "where": "waves task / wave w1111-elec2028 main", "taken": 162,
+             "new": 0, "relit": 162, "extended": 0, "usd_day": 195.0, "bar": 1.10, "over_budget": 94,
+             "budget": 400000.0, "skipped": {"no book": 0, "no quotable side": 0, "under bar": 0}}
+        r = {"listed": 162, "usd_day": 195.0, "programs_before": 5651, "programs_now": 5853, "programs_jump": 202,
+             "passes": [p], "held": {"waves task / wave w1111-elec2028 main": 94}}
+        text, push, subject, body, big = wa.relight_msg(r)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "RELIGHT: 162 markets listed (~$195/day), 0 mkts denied, 94 held over budget")
+        held = [ln for ln in lines if ln.startswith("Held because: ")]
+        self.assertEqual(held, ["Held because: over the scan budget ($400,000) -- the scan takes the best ROI first "
+                                "and stops at it; the rest wait for room (an ending period frees it, or raise it: "
+                                "pvd_waves.py set NAME budget N). Held by wave: w1111-elec2028 94"])
+        self.assertTrue(big)
+        # nothing listed, all held: still an alert, and it says why
+        r2 = dict(r, listed=0, usd_day=0.0, passes=[dict(p, taken=0, relit=0, usd_day=0.0)],
+                  held={"waves task / wave w1111-elec2028 main": 255})
+        text, push, subject, body, big = wa.relight_msg(r2)
+        self.assertEqual(text.splitlines()[0], "RELIGHT: 255 mkts held over budget, none listed: the scan budget is "
+                                               "used up")
+        self.assertTrue(big)
+        self.assertNotIn("held", wa.relight_msg(dict(r, held={}))[0].splitlines()[0])
+
     def test_a_big_relight_names_its_wave_and_texts(self):
         # Jack 2026-11-18: "i didnt get an email and text confirming the relight" -- the
         # 05:00Z w1111-elec2028 relight (976 mkts) read as "4 markets listed", no text

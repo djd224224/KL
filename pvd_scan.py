@@ -164,6 +164,14 @@ WAVE_FOLLOW_BOOK = os.environ.get("PVD_SCAN_FOLLOW_BOOK", "") == "1"
 # tiers on top), never lowering one and never lifting an off (0). Its collateral counts at
 # that size. No multiples file: no size-up (the tune would have no way to rest it).
 MULT_FILE = os.environ.get("PVD_SCAN_MULT_FILE", "").strip() or None
+# HELD MARKETS RELIST (Jack 2026-12-02: "it should have relisted and it should be unwinding", of
+# KXRPRESPRIMARY-28IA-BDON, short 200 at 2c, skipped at the 05:00Z relight -- its 1c bid and 98c ask
+# earn nothing under the wave's caps -- so it fell off the list and nothing closed it): a market the
+# account holds a position in is relisted whenever its program runs, under the bar or with no
+# quotable side, and never charged to the budget, so the waves' unwind keeps closing it.
+# {ticker: contracts (YES +, NO -)}, read each run (held_positions); PVD_SCAN_HELD_RELIST=0 = off.
+HELD_RELIST = os.environ.get("PVD_SCAN_HELD_RELIST", "1").strip() != "0"
+HELD: dict = {}
 MAX_MULT = float(os.environ.get("PVD_SCAN_MAX_MULT", "1") or 1) if MULT_FILE else 1.0
 MULT_BASE = int(float(os.environ.get("PVD_SCAN_MULT_BASE", "0") or 0))
 MULT_STEP = 0.25
@@ -440,6 +448,9 @@ def scan(write: bool) -> int:
                     "df": (cur_ps[0].get("discount_factor_bps") or 5000) / 10000}
     cur = json.load(open(LIST)) if os.path.exists(LIST) else {"markets": {}}
     L = cur.setdefault("markets", {})
+    global HELD
+    HELD = held_positions(client) if HELD_RELIST else {}
+    summary["held_positions"] = len(HELD)
     cands, series_ok = {}, {}
     n_listed_cur = n_old_wave = n_stopped = 0
     news_out = []                   # series out of the Politics family as news-driven
@@ -476,7 +487,7 @@ def scan(write: bool) -> int:
             n_old_wave += 1
             continue                        # the 11/04 wave, already judged by hand
         hrs = SIM_HOURS or (pr["end"] - max(now, pr["start"])).total_seconds() / 3600
-        if hrs < 1 or pr["pd"] * hrs / 24 < BAR:
+        if not pool_clears(t, pr, hrs):
             continue                        # can't reach the bar even with the whole pool
         cands[t] = pr
     if news_out:
@@ -520,6 +531,9 @@ def scan(write: bool) -> int:
                  "est_usd_day": round(x["rate"], 2), "proj_period": round(x["proj"], 2),
                  "coll_usd": round(x["coll"], 2), "cushion": x["c"], "period_start": zs(x["start"]),
                  "added": f"scan {stamp} ({'relit' if x['relit'] else 'new'}; ROI {x['roi'] * 100:.1f}%/day)"}
+            if x.get("held") is not None:
+                e["held_relist"] = (f"scan {stamp}: holds {x['held']:+g}, listed under the bar for its unwind "
+                                    f"(${x['proj']:.2f} projected)")
             if x["last"]:
                 e["bid_max"], e["ask_min"] = math.floor(x["last"] - x["c"]), math.ceil(x["last"] + x["c"])
             else:
@@ -595,6 +609,40 @@ def write_multiples(taken: list) -> int:
     return n
 
 
+def held_positions(client) -> dict:
+    """{ticker: contracts (YES +, NO -)} of every position the account holds now (|n| >= 1); what it
+    read so far when a page fails (the next run reads again)."""
+    out, cursor = {}, None
+    for _ in range(60):
+        q = {"limit": 1000, "count_filter": "position"}
+        if cursor:
+            q["cursor"] = cursor
+        try:
+            r = client.get("/portfolio/positions", params=q) or {}
+        except Exception as ex:  # noqa: BLE001
+            log(f"! held positions read failed ({str(ex)[:80]}): {len(out)} read so far")
+            break
+        for p in r.get("market_positions") or []:
+            try:
+                n = float(p.get("position_fp") if p.get("position_fp") is not None else p.get("position") or 0)
+            except (TypeError, ValueError):
+                continue
+            if abs(n) >= 1 and p.get("ticker"):
+                out[str(p["ticker"])] = n
+        cursor = r.get("cursor")
+        if not cursor or not r.get("market_positions"):
+            break
+    return out
+
+
+def pool_clears(t: str, pr: dict, hrs: float) -> bool:
+    """A candidate's program can reach the bar with its whole pool -- or the account holds the market
+    (HELD MARKETS RELIST: listed for its unwind whatever it earns)."""
+    if hrs < 1:
+        return False
+    return pr["pd"] * hrs / 24 >= BAR or (HELD_RELIST and t in HELD)
+
+
 def own_live_collateral(L: dict, now, past) -> float:
     """The scan-added collateral still live on THIS wave's series (OWN_SERIES, else the
     scan's --series prefixes); 0 outside a registry wave's scan."""
@@ -613,8 +661,9 @@ def pick_within_budget(scored: list, live_scan: float, live_own: float) -> tuple
     OWN_BUDGET (its own live adds only)."""
     used, used_own, taken, n_own = live_scan, live_own, [], 0
     for x in scored:
-        if x["ext"]:
-            taken.append(x)                 # exposure already resting: not charged to the budget
+        if x["ext"] or x.get("held"):
+            # exposure already resting, or a held market listed for its unwind: not charged
+            taken.append(x)
             continue
         if used + x["coll"] > BUDGET:
             if not (OWN_BUDGET > 0 and used_own + x["coll"] <= OWN_BUDGET):
@@ -697,6 +746,7 @@ def score_and_pick(client, cands, L, now, summary):
         books = dict(ex.map(book, sorted(past)))
 
     scored, why = [], {"no book": 0, "no quotable side": 0, "under bar": 0}
+    n_held, held_nobook = 0, []
     mults, carry_tab = {}, {}
     if CARRY and MULT_FILE:
         try:
@@ -720,6 +770,8 @@ def score_and_pick(client, cands, L, now, summary):
         n = {int(p): float(q) for p, q in n0 if q > 0}
         if not y or not n:
             why["no book"] += 1
+            if HELD_RELIST and t in HELD:
+                held_nobook.append(t)
             continue
         bb, ba = max(y), 100 - max(n)
         kind = "dead" if ba - bb >= 30 else "live"
@@ -738,11 +790,23 @@ def score_and_pick(client, cands, L, now, summary):
             (BAND_LO <= qb <= BAND_HI and near_last_b and not (no_losing and dec == "ask"))
         ok_a = (2 <= qa <= 99) if dec == "ask" else \
             (BAND_LO <= qa <= BAND_HI and near_last_a and not (no_losing and dec == "bid"))
-        if not (ok_b or ok_a):
-            why["no quotable side"] += 1
-            continue
         t_from = max(now, pr["start"])
         hrs = SIM_HOURS or (pr["end"] - t_from).total_seconds() / 3600
+        if not (ok_b or ok_a):
+            if HELD_RELIST and t in HELD:
+                # HELD MARKETS RELIST: listed for its unwind at the flat size; it earns nothing
+                s_ = DEAD_SIZE if kind == "dead" else LIVE_SIZE
+                bs_ = DECIDED_SIZE if dec == "bid" else s_
+                as__ = DECIDED_SIZE if dec == "ask" else s_
+                scored.append(dict(tiered=None, sized=None, mult=1.0, carried=None, held=HELD[t],
+                                   t=t, ev=m.get("event_ticker"), kind=kind, dec=dec, last=last, size=s_,
+                                   bs=bs_, as_=as__, rate=0.0, proj=0.0, coll=0.0, roi=0.0, pd=pr["pd"],
+                                   start=pr["start"], end=pr["end"], ext=bool(pr.get("extend")),
+                                   relit=t in L and not pr.get("extend"), book=f"{bb}x{ba}", qb=qb, qa=qa, c=c))
+                n_held += 1
+                continue
+            why["no quotable side"] += 1
+            continue
 
         def rate(bs, as_):
             oo = ([("bid", qb, bs)] if ok_b and bs > 0 else []) + ([("ask", qa, as_)] if ok_a and as_ > 0 else [])
@@ -804,12 +868,16 @@ def score_and_pick(client, cands, L, now, summary):
                 if r3 * hrs / 24 >= BAR:
                     r, sized, mult = r3, (sb, sa), x_
                     break
+        held_ = None
         if r * hrs / 24 < BAR:
-            why["under bar"] += 1         # can't clear $1.30 by its program end even at full size
-            continue
+            if not (HELD_RELIST and t in HELD):
+                why["under bar"] += 1         # can't clear $1.30 by its program end even at full size
+                continue
+            # HELD MARKETS RELIST: listed for its unwind, under the bar, at the size it was judged at
+            held_, n_held = HELD[t], n_held + 1
         cb, ca = sized or tiered or (bs, as_)
         coll = (cb * qb / 100 if ok_b else 0) + (ca * (100 - qa) / 100 if ok_a else 0)
-        scored.append(dict(tiered=tiered, sized=sized, mult=mult, carried=carried,
+        scored.append(dict(tiered=tiered, sized=sized, mult=mult, carried=carried, held=held_,
                            t=t, ev=m.get("event_ticker"), kind=kind, dec=dec, last=last, size=s, bs=bs, as_=as_,
                            rate=r, proj=r * hrs / 24, coll=coll, roi=r / coll if coll else 0.0, pd=pr["pd"],
                            start=pr["start"], end=pr["end"], ext=bool(pr.get("extend")),
@@ -830,6 +898,12 @@ def score_and_pick(client, cands, L, now, summary):
         with open(os.path.join(OUT_DIR, "sim_scored.json"), "w", encoding="utf-8") as fh:
             json.dump(scored, fh, default=str)
     taken, n_own = pick_within_budget(scored, live_scan, live_own)
+    summary["held_relisted"] = n_held
+    if n_held or held_nobook:
+        log(f"held markets relist: {n_held} held market(s) listed under the bar or with no quotable side, "
+            f"for their unwind (not charged to the budget)"
+            + (f"; {len(held_nobook)} held with no two-sided book, not listed ({', '.join(held_nobook[:5])})"
+               if held_nobook else ""))
     summary.update(scored=len(scored), skipped=why, taken_n=len(taken),
                    taken_usd_day=round(sum(x["rate"] for x in taken), 2),
                    taken_collateral=round(sum(x["coll"] for x in taken), 2),

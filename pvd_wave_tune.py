@@ -91,6 +91,32 @@ after --since, series in --series), idempotently:
                      twin block -- stays 0); a plain side rests its size x X. A pinned market
                      (a stand-down) is left alone. Dropping a ticker, or PVD_SIDE_MULT=0,
                      takes it back to its usual size on the next run. Unreadable: none.
+  --cap-usd X        $ CAP (Jack 2026-12-02: "If any market quoting more than $500 worth of
+                     contracts and pacing above early bank payout threshold, move it down to
+                     $500"): a market whose wave-dashboard row paces at --bank-usd or more
+                     (proj_period, this period's row, from the bot's own estimate) and that
+                     RESTS more than $X on Kalshi now (every resting order, all shards: a
+                     bid's YES price x its count, an ask's NO price x its count; the
+                     contracts that close a held position left out) has its LISTED sizes
+                     cut to $X by the touch (a bid: its price x its size; an ask: 100 - its
+                     price x its size; a side's limit when its book is empty; a side at 0
+                     rests nothing), both sides in proportion. The listing alone is not the
+                     test: the bot often rests far less than it lists (12/02: 39,375 listed,
+                     750 resting). LAST step, after the bank step,
+                     tiers, cost and side multiples. It holds for the rest of the period
+                     (no flapping as the pace moves): each run the sizes it had before the
+                     cut come back first ("usd_cap": {"pre", "set"}), every step works on
+                     them, and the cut is made again at the run's touch. Released (its
+                     sizes back) when the pace at the cut falls under --cap-usd-release
+                     ($1.10) 30+ min after the cut; judged afresh --cap-usd-recut-min (60)
+                     min after a release and cut again when it qualifies as a new cut does,
+                     as often as it flips (Jack 12/02: "yes recut, 1 hour after their
+                     release, and allow it to flip back and forth"). A position's closing
+                     order rides on top (it ties up no new cash). Pace or resting unknown
+                     (dashboard down or stale, the order read failed): no new cuts, the
+                     ones made stand. Unset, or
+                     PVD_CAP_USD=0: every cut is undone on the next run. A pinned market is
+                     left alone.
   --tier-file PATH   PER-MARKET TIER REACH (Jack 2026-11-19, on the FX walls stepping past
                      the 15c tier: "Up to 25c on cheap tier multiplier if needed"): PATH =
                      {"to": C, "markets": {ticker: ...}}. A side of a market in it that no
@@ -156,6 +182,49 @@ PUBLIC = "https://api.elections.kalshi.com/trade-api/v2"
 
 def ts(s):
     return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+
+
+def read_dash(url):
+    """The wave dashboard's /data payload ("data": now, rows)."""
+    req = urllib.request.Request(url, headers={"User-Agent": "pvd_wave_tune"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return (json.load(r) or {}).get("data") or {}
+
+
+def read_resting_usd():
+    """{ticker: {"bid": [contracts, $], "ask": [contracts, $]}} of every resting order (all shards), each by
+    its own price: a bid's YES price, an ask's NO price."""
+    from kalshi_reads import kalshi_get_all
+    out = {}
+    for o in kalshi_get_all("/portfolio/orders", {"status": "resting", "limit": 1000}, items_key="orders",
+                            max_pages=100) or []:
+        bs = o.get("book_side")
+        if bs not in ("bid", "ask"):
+            sd, ac = o.get("side"), o.get("action")
+            if sd not in ("yes", "no") or ac not in ("buy", "sell"):
+                continue
+            bs = "bid" if (sd == "yes") == (ac == "buy") else "ask"
+        try:
+            px = float(o.get("yes_price_dollars") if bs == "bid" else o.get("no_price_dollars"))
+            n = float(o.get("remaining_count_fp") or o.get("remaining_count") or 0)
+        except (TypeError, ValueError):
+            continue
+        s_ = out.setdefault(o.get("ticker"), {"bid": [0.0, 0.0], "ask": [0.0, 0.0]})[bs]
+        s_[0] += n
+        s_[1] += px * n
+    return out
+
+
+def side_n(e, k):
+    """What the bot rests on a side of a list entry: "bid_size"/"ask_size", else "size", else
+    its PVD_SIZE 40; a side given as 0 is OFF (0)."""
+    v = e.get(k)
+    try:
+        if v is not None and v != "" and int(v) <= 0:
+            return 0
+        return max(1, int(v or e.get("size") or 40))
+    except (TypeError, ValueError):
+        return 0
 
 
 def read_touches(tickers):
@@ -234,6 +303,15 @@ def main() -> int:
     ap.add_argument("--bank-url", help="the wave dashboard's /data, e.g. http://127.0.0.1:8773/data")
     ap.add_argument("--bank-max", type=int)
     ap.add_argument("--bank-by-hrs", type=float, default=6.0)
+    ap.add_argument("--cap-usd", type=float, default=0.0,
+                    help="$X: a market pacing at --bank-usd or more whose sizes rest more than $X by the touch "
+                         "is cut to $X (both sides in proportion) for the rest of its period; 0 = off; "
+                         "PVD_CAP_USD=0 turns it off (see the docstring)")
+    ap.add_argument("--cap-usd-release", type=float, default=1.10,
+                    help="a capped market pacing under this 30+ min after its cut gets its sizes back")
+    ap.add_argument("--cap-usd-recut-min", type=float, default=60.0,
+                    help="minutes after a release before the market is judged afresh and cut again if it qualifies "
+                         "(pacing >= --bank-usd, resting more than $X); < 0 = released for the rest of the period")
     ap.add_argument("--twin-block", type=float, default=0.0,
                     help="N: in a two-leg D/R event, when one leg holds >= N contracts (Kalshi position), the "
                          "other leg's side that makes the same bet rests 0 -- off: the bot rests only an order that closes a "
@@ -390,6 +468,9 @@ def main() -> int:
     # PER-MARKET SIDE MULTIPLES (--side-mult-file, Jack 2026-11-27 on the 2028 wave's markets
     # pacing under $1: "raise bids 2x, asks by 1.25"): {ticker: {"bid_size": X, "ask_size": Y}}
     smults, smult_why = {}, ""
+    ucap_why = ""
+    if a.cap_usd > 0 and os.environ.get("PVD_CAP_USD", "1").strip().lower() in ("0", "off", "false", "no"):
+        a.cap_usd, ucap_why = 0.0, "; $ cap: off (PVD_CAP_USD=0)"
     if a.side_mult_file and os.environ.get("PVD_SIDE_MULT", "1").strip().lower() in ("0", "off", "false", "no"):
         smult_why = " off (PVD_SIDE_MULT=0)"
     elif a.side_mult_file:
@@ -429,9 +510,15 @@ def main() -> int:
     # the touches are read BEFORE the lock (18 calls for ~1,700 markets), so the
     # lock is held only for the read-modify-write of the list
     touch, missed = {}, 0
-    if a.reanchor is not None or tiers or stiers or side_caps or a.twin_block:
+    if a.reanchor is not None or tiers or stiers or side_caps or a.twin_block or a.cap_usd > 0:
         pre = json.load(open(LIST, encoding="utf-8")).get("markets") or {}
         touch, missed = read_touches([t for t in pre if in_scope(t)])
+    rest_usd, rest_why = None, ""
+    if a.cap_usd > 0:
+        try:
+            rest_usd = read_resting_usd()
+        except Exception as ex:  # noqa: BLE001
+            rest_why = f", resting read failed ({str(ex)[:80]}): no new cuts"
     # TWIN BLOCK: the account's positions (Kalshi, so fills from before any dashboard's
     # history count) and the two-leg D/R events on the list
     acct_pos, twin_of = {}, {}
@@ -463,19 +550,19 @@ def main() -> int:
     bank = None                     # {ticker: [period_start, banked $]} or None = sizes untouched
     rows = {}                       # /data rows by ticker (rate, size, hrs_left, rest_ct)
     bank_msg = ""
-    if a.bank_size and a.bank_url:
+    if (a.bank_size or a.cap_usd > 0) and a.bank_url:
+        what_ = "bank sizing" if a.bank_size else "dashboard read ($ cap)"
         try:
-            req = urllib.request.Request(a.bank_url, headers={"User-Agent": "pvd_wave_tune"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                d = (json.load(r) or {}).get("data") or {}
+            d = read_dash(a.bank_url)
             age_min = (datetime.now(timezone.utc) - ts(d["now"])).total_seconds() / 60.0
             if age_min > a.bank_stale_min:
-                bank_msg = f"; bank sizing SKIPPED: {a.bank_url} is {age_min:.0f} min old"
+                bank_msg = f"; {what_} SKIPPED: {a.bank_url} is {age_min:.0f} min old"
             else:
                 rows = {x["ticker"]: x for x in d.get("rows") or []}
-                bank = {t: [x.get("period"), float(x.get("period_est") or 0)] for t, x in rows.items()}
+                if a.bank_size:
+                    bank = {t: [x.get("period"), float(x.get("period_est") or 0)] for t, x in rows.items()}
         except Exception as ex:  # noqa: BLE001
-            bank_msg = f"; bank sizing SKIPPED: {a.bank_url}: {ex}"
+            bank_msg = f"; {what_} SKIPPED: {a.bank_url}: {ex}"
     elif a.bank_size and a.bank_hist:
         try:
             age_min = (time.time() - os.path.getmtime(a.bank_hist)) / 60.0
@@ -491,6 +578,8 @@ def main() -> int:
         n_reach_sides, reach_mk = 0, set()
         n_pause = n_pause_off = n_pause_unw = 0
         n_fair = n_fair_none = 0
+        n_ucap = n_ucap_new = n_ucap_rel = n_ucap_lift = n_ucap_recut = 0
+        usd_cut, ucap_snap = 0.0, {}
         # the bank sizes, set here too: a run with no unpinned live entry never reaches
         # the per-entry lines below, and the summary used to crash on M (pass 4, every
         # run from 05:00Z 11/08, once the 2028 programs ended -- nothing was written)
@@ -547,6 +636,23 @@ def main() -> int:
             except (KeyError, ValueError):
                 continue
             n_seen += 1
+            # $ CAP (--cap-usd), first: a market the cap cut gets the sizes it had before the cut
+            # back, so every step below works on its own sizes; the cut is made again at the end.
+            # Sizes changed since the cut (by hand, a resize) stand as they are.
+            if "usd_cap" in e or a.cap_usd > 0:
+                ucap_snap[t] = json.dumps({k: e.get(k) for k in ("size", "bid_size", "ask_size", "usd_cap")},
+                                          sort_keys=True)
+            uc_prev = e.pop("usd_cap", None)
+            uc_prev = uc_prev if isinstance(uc_prev, dict) else None
+            if uc_prev and isinstance(uc_prev.get("pre"), dict):
+                if all(e.get(k) == v for k, v in (uc_prev.get("set") or {}).items()):
+                    for k, v in uc_prev["pre"].items():
+                        if v is None:
+                            e.pop(k, None)
+                        else:
+                            e[k] = v
+                if a.cap_usd <= 0:
+                    n_ucap_lift += 1
             if a.room > 0 and "widened" not in e:
                 b0, a0 = int(e["bid_max"]), int(e["ask_min"])
                 r = max(0, min(a.room, (a0 - b0 - 1) // 2))     # never let the bid limit reach the ask limit
@@ -945,6 +1051,126 @@ def main() -> int:
                         n_pause_off += 1
                     elif want == "unwind":
                         n_pause_unw += 1
+            # $ CAP (--cap-usd, Jack 2026-12-02: "If any market quoting more than $500 worth of
+            # contracts and pacing above early bank payout threshold, move it down to $500"): last.
+            if a.cap_usd > 0:
+                pk_ = e.get("period_start") or "wave-1104"
+                x_ = rows.get(t) if rows else None
+                if x_ is not None and x_.get("period") != pk_:
+                    x_ = None                       # the dashboard's row is another period's
+                try:
+                    proj_ = float(x_["proj_period"]) if x_ is not None and x_.get("proj_period") is not None else None
+                except (TypeError, ValueError):
+                    proj_ = None
+                held_ = bool(uc_prev) and uc_prev.get("period") == pk_
+                rel_ = held_ and bool(uc_prev.get("released"))
+                rel_rec_ = ({k: uc_prev[k] for k in ("period", "since", "released", "why", "flips") if k in uc_prev}
+                            if rel_ else None)
+                recut_ok_ = False
+                if rel_ and a.cap_usd_recut_min >= 0:
+                    try:
+                        recut_ok_ = (now - ts(uc_prev["released"])).total_seconds() >= 60.0 * a.cap_usd_recut_min
+                    except (TypeError, ValueError, KeyError):
+                        recut_ok_ = False
+                if rel_ and not recut_ok_:
+                    e["usd_cap"] = rel_rec_
+                elif held_ and not rel_ and t not in touch:
+                    # no touch read for it this run: the cut stands as it was
+                    if isinstance(uc_prev.get("set"), dict):
+                        e.update(uc_prev["set"])
+                    e["usd_cap"] = uc_prev
+                    n_ucap += 1
+                else:
+                    if rel_:
+                        # released 1 h+ ago: judged afresh, as a new cut (Jack 12/02: "allow it to flip back and forth")
+                        held_ = False
+                    since_ = uc_prev.get("since") if held_ else stamp
+                    try:
+                        age_ = (now - ts(since_)).total_seconds() if held_ else 0.0
+                    except (TypeError, ValueError):
+                        age_ = 1e9
+                    # a NEW cut: paced by the bot's own estimate at the bank line or more, and RESTING more
+                    # than $X on Kalshi now (the listing alone is not the test: the bot often rests far
+                    # less than it lists); the contracts that close a held position left out
+                    act_ = None
+                    if rest_usd is not None and not held_:
+                        sd_ = rest_usd.get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
+                        pos_ = float((x_ or {}).get("pos") or 0)
+                        k_ = "ask" if pos_ > 0 else "bid" if pos_ < 0 else None
+                        cl_ = sd_[k_][1] * min(1.0, abs(pos_) / sd_[k_][0]) if k_ and sd_[k_][0] > 0 else 0.0
+                        act_ = sd_["bid"][1] + sd_["ask"][1] - cl_
+                    new_ok = (not held_ and proj_ is not None and proj_ >= a.bank_usd
+                              and (x_ or {}).get("est_src") == "bot" and act_ is not None and act_ > a.cap_usd)
+                    if held_ and proj_ is not None and age_ >= 1800 and proj_ < a.cap_usd_release:
+                        e["usd_cap"] = {"period": pk_, "since": since_, "released": stamp,
+                                        "why": (f"{stamp}: pacing ${proj_:.2f} at the cut, under "
+                                                f"${a.cap_usd_release:.2f}: its sizes back"
+                                                + (f", judged afresh after {a.cap_usd_recut_min:g} min"
+                                                   if a.cap_usd_recut_min >= 0 else " for the period")
+                                                + f" {a.note}").strip()}
+                        if uc_prev.get("flips"):
+                            e["usd_cap"]["flips"] = uc_prev["flips"]
+                        n_ucap_rel += 1
+                    elif t in touch and (held_ or new_ok):
+                        yb_, ya_ = touch[t][0], touch[t][1]
+                        try:
+                            c_b = float(yb_) if yb_ > 0 else float(e.get("bid_max") or 0)
+                            c_a = (100.0 - ya_) if 0 < ya_ < 100 else 100.0 - float(e.get("ask_min") or 100)
+                        except (TypeError, ValueError):
+                            c_b = c_a = 0.0
+                        n_b, n_a = side_n(e, "bid_size"), side_n(e, "ask_size")
+                        usd_ = (n_b * max(c_b, 0.0) + n_a * max(c_a, 0.0)) / 100.0
+                        rec_ = {"period": pk_, "since": since_}
+                        if rel_:
+                            rec_["flips"] = int(uc_prev.get("flips") or 0) + 1
+                        elif held_ and uc_prev.get("flips"):
+                            rec_["flips"] = uc_prev["flips"]
+                        if held_ and uc_prev.get("rest_usd") is not None:
+                            rec_["rest_usd"] = uc_prev["rest_usd"]
+                        elif not held_ and act_ is not None:
+                            rec_["rest_usd"] = round(act_, 2)
+                        if usd_ > a.cap_usd:
+                            f_ = a.cap_usd / usd_
+                            pre_, set_ = {}, {}
+                            for k, n_, c_ in (("bid_size", n_b, c_b), ("ask_size", n_a, c_a)):
+                                if n_ >= 1 and c_ > 0:
+                                    pre_[k] = e.get(k)
+                                    # (never under 2: a stored 1 is the scanner's old "off" 1-lot)
+                                    set_[k] = max(min(n_, 2), int(math.floor(n_ * f_)))
+                            e.update(set_)
+                            new_ = (side_n(e, "bid_size") * max(c_b, 0.0) + side_n(e, "ask_size") * max(c_a, 0.0)) / 100.0
+                            usd_cut += usd_ - new_
+                            rec_.update({"pre": pre_, "set": set_, "usd": round(usd_, 2),
+                                         "why": (f"{stamp}: " + (f"resting ${rec_['rest_usd']:,.0f} on Kalshi; "
+                                                                 if rec_.get("rest_usd") is not None else "")
+                                                 + f"listed ${usd_:,.0f} by the touch (bid {n_b} x {c_b:g}c, ask {n_a} x "
+                                                 f"{c_a:g}c), " + (f"pacing ${proj_:.2f}" if proj_ is not None else "pace unknown")
+                                                 + f" -> ${new_:,.0f}: " + ", ".join(f"{k.split('_')[0]} {v}" for k, v in
+                                                                                    sorted(set_.items()))
+                                                 + f" {a.note}").strip()})
+                        else:
+                            rec_["why"] = (f"{stamp}: ${usd_:,.0f} by the touch, under ${a.cap_usd:g}: "
+                                           f"nothing to cut {a.note}").strip()
+                        if held_ and rec_.get("set") == uc_prev.get("set") and rec_.get("pre") == uc_prev.get("pre"):
+                            # the same cut (or the same nothing-to-cut) as the run that made it: its record
+                            # keeps that run's note, so the list is not rewritten each pass for a new stamp
+                            for k_ in ("why", "usd"):
+                                if k_ in uc_prev:
+                                    rec_[k_] = uc_prev[k_]
+                        if held_ or rec_.get("set"):
+                            e["usd_cap"] = rec_
+                            n_ucap += 1
+                            n_ucap_new += not held_ and not rel_
+                            n_ucap_recut += rel_
+                    if rel_ and "usd_cap" not in e:
+                        e["usd_cap"] = rel_rec_          # judged afresh, not cut: stays released
+        if ucap_snap:
+            n_ucap_chg = sum(1 for t_, s_ in ucap_snap.items()
+                             if json.dumps({k: (cur.get("markets") or {}).get(t_, {}).get(k)
+                                            for k in ("size", "bid_size", "ask_size", "usd_cap")},
+                                           sort_keys=True) != s_)
+        else:
+            n_ucap_chg = 0
         msg = (f"{stamp} {len(series)} series since {a.since}: {n_seen} live entries, "
                f"{n_room} widened {a.room}c, {n_band} banded "
                f"{a.price_min}-{a.price_max}c" if a.price_min is not None else
@@ -1001,8 +1227,16 @@ def main() -> int:
                                if isinstance(e.get("tpause"), dict))
             msg += (f"; paused at ({', '.join(f'{k} {v:g}c' for k, v in sorted(pause_at.items()))}): "
                     f"{n_paused_now} paused now ({n_pause} changed: {n_pause_off} off, {n_pause_unw} unwind-only)")
+        if a.cap_usd > 0:
+            msg += (f"; $ cap ${a.cap_usd:g} (pacing >= ${a.bank_usd:.2f}, resting more" + ("" if rows else ", pace unknown: no new cuts")
+                    + rest_why
+                    + f"): {n_ucap} capped ({n_ucap_new} new, {n_ucap_recut} re-cut "
+                    + (f"{a.cap_usd_recut_min:g}+ min after a release" if a.cap_usd_recut_min >= 0 else "(off)")
+                    + f", ${usd_cut:,.0f} cut by the touch), {n_ucap_rel} released under ${a.cap_usd_release:.2f}")
+        elif n_ucap_lift or ucap_why:
+            msg += (ucap_why or "; $ cap: off") + f": {n_ucap_lift} cuts undone"
         msg += bank_msg
-        if a.write and (n_room or n_band or n_up or n_down or n_cush or n_anch or n_touch or n_flip or n_nohalt or n_cheap or n_follow or n_scaled or n_pin or n_pause or n_wadd or n_fair):
+        if a.write and (n_room or n_band or n_up or n_down or n_cush or n_anch or n_touch or n_flip or n_nohalt or n_cheap or n_follow or n_scaled or n_pin or n_pause or n_wadd or n_fair or n_ucap_chg):
             cur["tune_last"] = msg          # one key, overwritten (this runs every 15 min)
             tmp = LIST + ".tune.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:

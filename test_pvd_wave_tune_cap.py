@@ -1,0 +1,331 @@
+"""--cap-usd tests for pvd_wave_tune.py (temp list, stubbed touches and dashboard; no network).
+Jack 2026-12-02: "If any market quoting more than $500 worth of contracts and pacing above early bank
+payout threshold, move it down to $500"."""
+import importlib.util, io, json, os, sys, tempfile, unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+R1, R2 = "KXRPRESPRIMARY-28IA-JDV", "KXRPRESPRIMARY-28IA-MRUB"
+PS = "2026-12-02T05:00:00Z"
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("pvd_wave_tune_cap_t", os.path.join(HERE, "pvd_wave_tune.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def entry(**kw):
+    e = {"bid_max": 45, "ask_min": 46, "size": 1000, "stop": "2099-01-01T00:00:00Z", "period_start": PS,
+         "follow_book": True}
+    e.update(kw)
+    return e
+
+
+def usd(e, touch):
+    yb, ya = touch[0], touch[1]
+    b = 0 if e.get("bid_size") == 0 else int(e.get("bid_size") or e.get("size"))
+    a = 0 if e.get("ask_size") == 0 else int(e.get("ask_size") or e.get("size"))
+    return (b * yb + a * (100 - ya)) / 100.0
+
+
+class CapTests(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.lst = os.path.join(self.d, "list.json")
+        json.dump({"markets": {R1: entry(), R2: entry()}}, open(self.lst, "w"))
+        self.touch = {R1: (40.0, 42.0, 0.0), R2: (40.0, 42.0, 0.0)}
+        self.proj = {R1: 2.50, R2: 1.20}
+        self.dash_up = True
+        self.dash_period = PS
+        self.est_src = "bot"
+        self.pos = {}
+        # what each market RESTS on Kalshi now: {ticker: {"bid": [contracts, $], "ask": [...]}}
+        self.rest = {R1: {"bid": [1000, 400.0], "ask": [1000, 580.0]}, R2: {"bid": [1000, 400.0], "ask": [1000, 580.0]}}
+        self.rest_fails = False
+
+    def run_tune(self, extra=("--cap-usd", "500"), env=None):
+        mod = load()
+        mod.LIST, mod.LOCK = self.lst, os.path.join(self.d, "scan.lock")
+        mod.read_touches = lambda ts_: (dict(self.touch), 0)
+
+        def dash(url):
+            if not self.dash_up:
+                raise OSError("connection refused")
+            return {"now": datetime.now(timezone.utc).isoformat(),
+                    "rows": [{"ticker": t, "period": self.dash_period, "proj_period": p, "period_est": 0.2,
+                              "est_src": self.est_src, "pos": self.pos.get(t, 0)}
+                             for t, p in self.proj.items()]}
+        mod.read_dash = dash
+
+        def rest():
+            if self.rest_fails:
+                raise OSError("read failed")
+            return json.loads(json.dumps(self.rest))
+        mod.read_resting_usd = rest
+        old, sys.argv = sys.argv, ["x", "--series", "KXRPRESPRIMARY", "--since", "2026-11-13T17:30:00Z", "--write",
+                                   "--bank-url", "http://127.0.0.1:1/data", *extra]
+        old_env = os.environ.get("PVD_CAP_USD")
+        if env is not None:
+            os.environ["PVD_CAP_USD"] = env
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                self.assertEqual(mod.main(), 0)
+        finally:
+            sys.argv = old
+            if env is not None:
+                if old_env is None:
+                    os.environ.pop("PVD_CAP_USD", None)
+                else:
+                    os.environ["PVD_CAP_USD"] = old_env
+        with open(self.lst) as fh:
+            return json.load(fh)["markets"], buf.getvalue()
+
+    def test_a_market_pacing_past_the_threshold_is_cut_to_500_and_one_under_is_not(self):
+        L, out = self.run_tune()
+        # R1: 1000 x 40c + 1000 x 58c = $980 -> x 500/980: 510 a side, $499.80
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (510, 510))
+        self.assertLessEqual(usd(L[R1], self.touch[R1]), 500.0)
+        self.assertEqual(L[R1]["usd_cap"]["pre"], {"bid_size": None, "ask_size": None})
+        self.assertEqual(L[R1]["size"], 1000)
+        # R2 paces $1.20, under $1.30: untouched
+        self.assertNotIn("bid_size", L[R2])
+        self.assertNotIn("usd_cap", L[R2])
+        self.assertIn("$ cap $500 (pacing >= $1.30, resting more): 1 capped (1 new, 0 re-cut 60+ min after a release, "
+                      "$480 cut by the touch)", out)
+        self.assertEqual(L[R1]["usd_cap"]["rest_usd"], 980.0)
+        self.assertIn("resting $980 on Kalshi", L[R1]["usd_cap"]["why"])
+
+    def test_idempotent_no_rewrite(self):
+        L1, _ = self.run_tune()
+        L2, out = self.run_tune()
+        self.assertEqual(L1[R1], L2[R1])
+        self.assertNotIn("WROTE", out)                  # nothing changed: nothing written
+        self.assertIn("1 capped (0 new", out)
+
+    def test_a_held_cut_is_not_rewritten_a_second_later(self):
+        # each 15-min pass re-stamped every held cut's note, so the list was rewritten every pass
+        import time
+        L1, _ = self.run_tune()
+        time.sleep(1.1)
+        L2, out = self.run_tune()
+        self.assertEqual(L2[R1]["usd_cap"], L1[R1]["usd_cap"])
+        self.assertNotIn("WROTE", out)
+
+    def test_it_holds_for_the_period_as_the_pace_moves(self):
+        self.run_tune()
+        self.proj[R1] = 1.15                               # under $1.30 but over the $1.10 release
+        L, _ = self.run_tune()
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (510, 510))
+        self.touch[R1] = (5.0, 60.0, 0.0)                  # 1000 x 5 + 1000 x 40 = $450: under, nothing cut
+        L, _ = self.run_tune()
+        self.assertNotIn("bid_size", L[R1])
+        self.assertIn("nothing to cut", L[R1]["usd_cap"]["why"])
+        self.touch[R1] = (40.0, 42.0, 0.0)                 # back over: cut again though it paces $1.15
+        L, _ = self.run_tune()
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (510, 510))
+
+    def test_released_under_1_10_after_30_min_and_not_cut_again_this_period(self):
+        self.run_tune()
+        self.proj[R1] = 1.05
+        L, _ = self.run_tune()                             # < 30 min since the cut: held
+        self.assertEqual(L[R1]["bid_size"], 510)
+        L[R1]["usd_cap"]["since"] = (datetime.now(timezone.utc) - timedelta(minutes=31)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        json.dump({"markets": L}, open(self.lst, "w"))
+        L, out = self.run_tune()
+        self.assertNotIn("bid_size", L[R1])
+        self.assertEqual(L[R1]["size"], 1000)
+        self.assertIn("released", L[R1]["usd_cap"])
+        self.assertIn("1 released under $1.10", out)
+        self.proj[R1] = 3.0
+        L, _ = self.run_tune()
+        self.assertNotIn("bid_size", L[R1])                # released for the period
+        self.dash_period = "2026-12-09T05:00:00Z"          # (a row of another period is not this one's pace)
+        for t in L:
+            L[t]["period_start"] = "2026-12-09T05:00:00Z"  # a new period: judged afresh
+        json.dump({"markets": L}, open(self.lst, "w"))
+        L, _ = self.run_tune()
+        self.assertEqual(L[R1]["bid_size"], 510)
+
+    def _release(self, mins_ago=61):
+        """cut R1, then release it (paced $1.05 31 min after the cut), the release stamped mins_ago."""
+        L, _ = self.run_tune()
+        if "set" in L[R1]["usd_cap"]:
+            L[R1]["usd_cap"]["since"] = (datetime.now(timezone.utc) - timedelta(minutes=31)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            json.dump({"markets": L}, open(self.lst, "w"))
+        self.proj[R1] = 1.05
+        L, _ = self.run_tune()
+        self.assertIn("released", L[R1]["usd_cap"])
+        self.assertNotIn("bid_size", L[R1])
+        L[R1]["usd_cap"]["released"] = (datetime.now(timezone.utc) - timedelta(minutes=mins_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        json.dump({"markets": L}, open(self.lst, "w"))
+        return L
+
+    def test_recut_an_hour_after_the_release_when_it_qualifies_again(self):
+        # Jack 2026-12-02: "yes recut, 1 hour after their releave, and allow it to flip back and forth"
+        self._release(mins_ago=59)
+        self.proj[R1] = 3.0
+        L, out = self.run_tune()                           # 59 min after the release: still released
+        self.assertNotIn("bid_size", L[R1])
+        self.assertIn("released", L[R1]["usd_cap"])
+        L[R1]["usd_cap"]["released"] = (datetime.now(timezone.utc) - timedelta(minutes=61)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        json.dump({"markets": L}, open(self.lst, "w"))
+        L, out = self.run_tune()                           # 61 min: judged afresh, cut again
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (510, 510))
+        self.assertEqual(L[R1]["usd_cap"]["flips"], 1)
+        self.assertNotIn("released", L[R1]["usd_cap"])
+        self.assertIn("1 capped (0 new, 1 re-cut 60+ min after a release", out)
+        L2, out2 = self.run_tune()                         # held from then on, no churn
+        self.assertEqual(L2[R1], L[R1])
+        self.assertNotIn("WROTE", out2)
+
+    def test_it_flips_back_and_forth(self):
+        self._release()
+        self.proj[R1] = 3.0
+        L, _ = self.run_tune()                             # re-cut 1
+        self.assertEqual(L[R1]["usd_cap"]["flips"], 1)
+        self.proj[R1] = 1.05
+        L[R1]["usd_cap"]["since"] = (datetime.now(timezone.utc) - timedelta(minutes=31)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        json.dump({"markets": L}, open(self.lst, "w"))
+        L, _ = self.run_tune()                             # released again, the flip count kept
+        self.assertIn("released", L[R1]["usd_cap"])
+        self.assertEqual(L[R1]["usd_cap"]["flips"], 1)
+        self.assertIn("judged afresh after 60 min", L[R1]["usd_cap"]["why"])
+        L[R1]["usd_cap"]["released"] = (datetime.now(timezone.utc) - timedelta(minutes=61)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        json.dump({"markets": L}, open(self.lst, "w"))
+        self.proj[R1] = 2.0
+        L, _ = self.run_tune()                             # re-cut 2
+        self.assertEqual(L[R1]["bid_size"], 510)
+        self.assertEqual(L[R1]["usd_cap"]["flips"], 2)
+
+    def test_judged_afresh_but_not_qualifying_stays_released(self):
+        L0 = self._release()
+        self.proj[R1] = 1.20                               # under the $1.30 bank line: not cut again
+        L, out = self.run_tune()
+        self.assertNotIn("bid_size", L[R1])
+        self.assertEqual(L[R1]["usd_cap"], L0[R1]["usd_cap"])
+        self.proj[R1] = 3.0
+        self.rest[R1] = {"bid": [1000, 200.0], "ask": [500, 290.0]}   # resting $490: under the cap, not cut
+        L, out = self.run_tune()
+        self.assertNotIn("bid_size", L[R1])
+        self.assertIn("released", L[R1]["usd_cap"])
+        self.assertIn("0 re-cut", out)
+
+    def test_recut_off_keeps_the_old_released_for_the_period(self):
+        self._release()
+        self.proj[R1] = 3.0
+        L, out = self.run_tune(extra=("--cap-usd", "500", "--cap-usd-recut-min", "-1"))
+        self.assertNotIn("bid_size", L[R1])
+        self.assertIn("released", L[R1]["usd_cap"])
+        self.assertIn("re-cut (off)", out)
+
+    def test_dashboard_down_no_new_cut_and_the_old_one_stands(self):
+        self.dash_up = False
+        L, out = self.run_tune()
+        self.assertNotIn("bid_size", L[R1])
+        self.assertIn("pace unknown: no new cuts", out)
+        self.dash_up = True
+        self.run_tune()
+        self.dash_up = False
+        L, _ = self.run_tune()
+        self.assertEqual(L[R1]["bid_size"], 510)
+
+    def test_unset_or_the_kill_switch_undoes_the_cut(self):
+        self.run_tune()
+        L, out = self.run_tune(env="0")
+        self.assertNotIn("bid_size", L[R1])
+        self.assertNotIn("usd_cap", L[R1])
+        self.assertIn("$ cap: off (PVD_CAP_USD=0): 1 cuts undone", out)
+        self.run_tune()
+        L, _ = self.run_tune(extra=())
+        self.assertNotIn("bid_size", L[R1])
+        self.assertEqual(L[R1]["size"], 1000)
+
+    def test_an_off_side_stays_off_and_is_not_counted(self):
+        L0 = json.load(open(self.lst))["markets"]
+        L0[R1].update({"bid_size": 2000, "ask_size": 0})
+        json.dump({"markets": L0}, open(self.lst, "w"))
+        L, _ = self.run_tune()
+        # 2000 x 40c = $800 -> 1250
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (1250, 0))
+        self.assertEqual(L[R1]["usd_cap"]["pre"], {"bid_size": 2000})
+
+    def test_sizes_changed_by_hand_since_the_cut_stand_and_are_cut_again(self):
+        self.run_tune()
+        L0 = json.load(open(self.lst))["markets"]
+        L0[R1]["bid_size"] = 3000                          # someone set it after the cut
+        json.dump({"markets": L0}, open(self.lst, "w"))
+        L, _ = self.run_tune()
+        # 3000 x 40 + 510 x 58 = $1,495.80 -> x 0.3343: 1002 / 170
+        self.assertEqual(L[R1]["usd_cap"]["pre"], {"bid_size": 3000, "ask_size": 510})
+        self.assertLessEqual(usd(L[R1], self.touch[R1]), 500.0)
+        self.assertGreater(usd(L[R1], self.touch[R1]), 499.0)
+
+    def test_after_the_side_multiples_and_the_bank_step_without_churn(self):
+        sf = os.path.join(self.d, "side.json")
+        json.dump({R1: {"bid": 2, "ask": 1}}, open(sf, "w"))
+        extra = ("--cap-usd", "500", "--side-mult-file", sf, "--bank-size", "1000", "--no-drop", "--hold-max",
+                 "--bank-max", "1000")
+        L, out = self.run_tune(extra=extra)
+        # the side multiple first: bid 2000 x 40 + ask 1000 x 58 = $1,380 -> x 0.3623: 724 / 362
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (724, 362))
+        self.assertEqual(L[R1]["usd_cap"]["pre"], {"bid_size": 2000, "ask_size": None})
+        cheap1 = L[R1].get("cheap")
+        L2, out2 = self.run_tune(extra=extra)
+        self.assertEqual(L2[R1], L[R1])                     # the side-mult step saw its own 2000, no churn
+        self.assertEqual(L2[R1].get("cheap"), cheap1)
+        self.assertNotIn("WROTE", out2)
+
+    def test_a_pinned_market_is_left_alone(self):
+        self.run_tune()
+        L, _ = self.run_tune(extra=("--cap-usd", "500", "--pin", f"{R1}:200"))
+        self.assertEqual(L[R1]["size"], 200)
+        self.assertNotIn("bid_size", L[R1])
+        self.assertNotIn("usd_cap", L[R1])
+
+
+class CapRestingTests(CapTests):
+    """12/02 05:00-06:31Z: the cut was judged on the LISTED sizes, which the bot often does not rest
+    (KXRPRESPRIMARY-28IN-TCAR: 39,375 listed, 750 resting): a new cut needs Kalshi resting > $X."""
+
+    def test_listed_over_but_resting_under_is_not_cut(self):
+        self.rest[R1] = {"bid": [750, 300.0], "ask": [0, 0.0]}
+        L, _ = self.run_tune()
+        self.assertNotIn("bid_size", L[R1])
+        self.assertNotIn("usd_cap", L[R1])
+
+    def test_a_market_with_no_resting_orders_is_not_cut(self):
+        self.rest = {}
+        L, _ = self.run_tune()
+        self.assertNotIn("usd_cap", L[R1])
+
+    def test_resting_read_fails_no_new_cut_and_a_held_one_stands(self):
+        self.rest_fails = True
+        L, out = self.run_tune()
+        self.assertNotIn("usd_cap", L[R1])
+        self.assertIn("resting read failed", out)
+        self.rest_fails = False
+        self.run_tune()
+        self.rest_fails = True
+        L, _ = self.run_tune()
+        self.assertEqual(L[R1]["bid_size"], 510)
+
+    def test_a_pace_not_from_the_bot_makes_no_new_cut(self):
+        self.est_src = ""
+        L, _ = self.run_tune()
+        self.assertNotIn("usd_cap", L[R1])
+
+    def test_the_contracts_closing_a_position_are_left_out(self):
+        self.pos[R1] = 1000                                # long 1,000: the 1,000-lot ask closes it
+        L, _ = self.run_tune()                             # adding: the $400 bid only
+        self.assertNotIn("usd_cap", L[R1])
+        self.pos[R1] = 500                                 # half the ask closes: $400 + $290
+        L, _ = self.run_tune()
+        self.assertEqual(L[R1]["usd_cap"]["rest_usd"], 690.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

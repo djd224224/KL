@@ -410,12 +410,20 @@ def relight_msg(r: dict):
     # its programs are the jump, and its markets are listed by the check, not by the
     # relight tasks (2026-11-11 16:22Z: "programs 5513 -> 6316 (+803), 0 listed" was
     # w1111-statenom, 654 mkts listed at 16:08Z)
+    # HELD OVER BUDGET (Jack 2026-12-02: "Yes, both", after "why didnt i get email for relight of the upcoming US elections markets?"; the 11/25 05:07Z alert read "162 mkts listed, 0 mkts
+    # denied" while 94 relit primaries sat out over the scan budget): each wave's latest count
+    held = {w: n for w, n in (r.get("held") or {}).items() if n}
+    held_n = sum(held.values())
+    budget = next((p["budget"] for p in reversed(ps_) if p.get("budget")), None)
     nw = r.get("new_waves") or []
     nw_mk, nw_usd = sum(w.get("markets") or 0 for w in nw), sum(w.get("usd_day") or 0 for w in nw)
     nw_names = ", ".join(w["name"] for w in nw)
     if n_mk:
         # the $/day is the LISTED markets' (it read as the denied ones' after "denied")
-        head = f"RELIGHT: {g} listed (~${usd:,.0f}/day), {d_mk:,} mkts denied"
+        head = (f"RELIGHT: {g} listed (~${usd:,.0f}/day), {d_mk:,} mkts denied"
+                + (f", {held_n:,} held over budget" if held_n else ""))
+    elif held_n and not nw:
+        head = f"RELIGHT: {held_n:,} mkts held over budget, none listed: the scan budget is used up"
     elif nw:
         head = (f"RELIGHT: programs {p0} -> {p1} (+{jump:,}) = new wave {nw_names}, "
                 f"{nw_mk:,} mkts listed (~${nw_usd:,.0f}/day)")
@@ -447,6 +455,12 @@ def relight_msg(r: dict):
             elif v:
                 parts.append(deny_reason_text(k, v, bar))
         whys.append("Denied because: " + "; ".join(parts))
+    if held_n:
+        whys.append(f"Held because: over the scan budget{f' (${budget:,.0f})' if budget else ''} -- the scan takes the "
+                    f"best ROI first and stops at it; the rest wait for room (an ending period frees it, or raise "
+                    f"it: pvd_waves.py set NAME budget N). Held by wave: "
+                    + ", ".join(f"{(w.split(' / ', 1)[-1][5:].replace(' main', '') if w.split(' / ', 1)[-1].startswith('wave ') else w)} {n:,}"
+                                for w, n in sorted(held.items(), key=lambda kv: -kv[1])))
     auto = [w for w in nw if str(w.get("note") or "").startswith("auto")]   # the check's own adds
     for w in nw:
         by = ("by the 24/7 wave check, its own WAVE alert sent" if w in auto
@@ -476,7 +490,7 @@ def relight_msg(r: dict):
                                + (f"; skipped {p['skipped']}" if p.get("skipped") else "")
                                for p in r.get("passes") or []]
     # a jump that is a new wave the check added was texted by its own WAVE alert
-    big = n_mk >= 100 or (jump >= 1000 and not auto)
+    big = n_mk >= 100 or held_n >= 100 or (jump >= 1000 and not auto)
     return text, short(head, 150), "market-wave relight: " + short(head, 150), "\n".join(body), big
 
 
@@ -826,11 +840,13 @@ def _upcoming_window(w: dict, now: datetime, fetch_titles: bool) -> dict:
             "loud": bool(green) or shape, "rank": 0 if green else 1 if shape else 3}
 
 
-def _upcoming_relight(w: dict, now: datetime) -> dict:
+def _upcoming_relight(w: dict, now: datetime, kind: str = "relight") -> dict:
     """A noticed RELIGHT in a start window: registry waves whose new period pass 7 lists at the
     start, on each wave's current args. Nothing is needed from Jack unless its preflight now
-    FAILs (then it texts)."""
-    rl = w.get("relight") or {}
+    FAILs (then it texts). kind "renewal" (Jack 2026-12-02: "Yes, both", after "why didnt i get email for relight of the upcoming US elections markets?"): the same for a registry wave's
+    markets ON the list now whose next program starts then -- pass 7 re-lists them."""
+    renewal = kind == "renewal"
+    rl = w.get(kind) or {}
     waves = rl.get("waves") or {}
     st = _iso(w.get("start"))
     when = et_when(st, now) if st else str(w.get("start"))
@@ -842,11 +858,18 @@ def _upcoming_relight(w: dict, now: datetime) -> dict:
     pfs = rl.get("preflight") or {}
     fails = [(n, p["fail"][0]) for n, p in pfs.items() if p.get("fail")]
     errs = [(n, p["error"]) for n, p in pfs.items() if p.get("error")]
-    head = f"UPCOMING RELIGHT {when}: {names} relist {plural(ev, 'event')}"
+    if renewal:
+        head = f"UPCOMING RENEWAL {when}: {names} renews {plural(ev, 'event')}"
+        why = ("Why: these markets are on the wave now and their next program starts then; pass 7 re-lists each "
+               "for the new period at the start on the wave's current args -- each at its own multiple, the ones "
+               "you turned off staying off -- judged against the payout bar (the relight alert says what listed "
+               "and what was denied or held)")
+    else:
+        head = f"UPCOMING RELIGHT {when}: {names} relist {plural(ev, 'event')}"
+        why = ("Why: a new period of an active registry wave; pass 7 lists it at the start on the wave's current "
+               "args (its size-ups too)")
+    why += (f"; {', '.join(fx)} only in the FX close (Fri 5 PM - Sun 5 PM ET), with the fair" if fx else "")
     size = f"{mk:,} mkts, ${pool:,.0f}/day pools"
-    why = ("Why: a new period of an active registry wave; pass 7 lists it at the start on the wave's current args "
-           "(its size-ups too)" + (f"; {', '.join(fx)} only in the FX close (Fri 5 PM - Sun 5 PM ET), with the fair"
-                                   if fx else ""))
     if fails:
         status = f"Preflight now: FAIL {fails[0][0]}: {short(fails[0][1], 80)} -- fix it before the start."
     elif errs:
@@ -857,6 +880,8 @@ def _upcoming_relight(w: dict, now: datetime) -> dict:
     else:
         status = "Nothing needed from you: it relists on its own."
     b = [head, size, why, status, ""]
+    if renewal:
+        b.insert(4, "On the list now: " + ", ".join(f"{n} {x.get('listed', 0):,}" for n, x in waves.items()))
     for n, x in waves.items():
         b.append(f"  {n}: {x['markets']:,} markets, {plural(x['events'], 'event')}, ${x['pool_day']:,.0f}/day"
                  + (" -- FX close only" if x.get("window") == "fx-shut" else "") + ": " + ", ".join(x["series"]))
@@ -870,7 +895,8 @@ def _upcoming_relight(w: dict, now: datetime) -> dict:
                          f"{len(p.get('fail') or [])} fail, {len(p.get('warn') or [])} warn")
                 b += [f"      FAIL {ascii_text(f_)}" for f_ in p.get("fail") or []]
                 b += [f"      WARN {ascii_text(f_)}" for f_ in p.get("warn") or []]
-    return {"head": head, "size": size, "short": f"{when}: {names} relights {mk:,} mkts", "whys": [why],
+    return {"head": head, "size": size,
+            "short": f"{when}: {names} {'renews' if renewal else 'relights'} {mk:,} mkts", "whys": [why],
             "status": status, "names": [], "body": b, "green": False, "loud": bool(fails),
             "rank": 2 if fails else 4}
 
@@ -891,16 +917,18 @@ def upcoming_msg(u: dict, fetch_titles: bool = True):
             parts.append((str(w.get("start")), _upcoming_window, w))
         if (w.get("relight") or {}).get("notice"):
             parts.append((str(w.get("start")), None, w))
+        if (w.get("renewal") or {}).get("notice"):
+            parts.append((str(w.get("start")), "renewal", w))
     if not parts:
         head = "UPCOMING: no new wave would be greenlit or held for you"
         return head, head, "market-wave upcoming: " + head, head, False
     built = []
     for start, fn, w in parts:
-        p = fn(w, now, False) if fn else _upcoming_relight(w, now)
+        p = fn(w, now, False) if callable(fn) else _upcoming_relight(w, now, fn or "relight")
         p["start"], p["w"], p["fn"] = start, w, fn
         built.append(p)
     built.sort(key=lambda p: (p["rank"], p["start"]))
-    if fetch_titles and built[0]["fn"]:
+    if fetch_titles and callable(built[0]["fn"]):
         built[0] = dict(_upcoming_window(built[0]["w"], now, True), start=built[0]["start"])
     lead = built[0]
     lines = [lead["head"] + (f" ({lead['size']})" if lead["size"] else "")] + lead["whys"] + [lead["status"]]

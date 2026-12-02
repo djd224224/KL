@@ -101,5 +101,63 @@ class ScanCounts(unittest.TestCase):
                          (201, 1, 1.10, 189, 300, 2.0))
 
 
+class HeldOverBudget(unittest.TestCase):
+    """Jack 2026-12-02: "Yes, both", after "why didnt i get email for relight of the upcoming US elections markets?": the 11/25 05:00Z relight of KXRPRESPRIMARY listed 162 and held 94 over
+    the scan budget; the alert said "0 mkts denied", and the 05:15Z passes that held them again
+    ("taking 0 ... 94 over budget") were never read."""
+
+    LOG = ("== wave w1111-elec2028 main 2026-11-25T05:00:30Z: scan (write)\n"
+           "    2026-11-25 05:02:23Z scored 256 clearing $1.10 | skipped {'no book': 0, 'no quotable side': 0, "
+           "'under bar': 0} | taking 162 by ROI (extended 0, relit 162, new 0), new at risk if filled $99,549 "
+           "(budget $400,000), ~$195/day; 94 over budget\n"
+           "    2026-11-25 05:02:24Z WROTE 162 entries -> C:\\KL\\post_vote_dead_books.json (now 7779 listed)\n"
+           "== wave w1111-elec2028 main 2026-11-25T05:15:30Z: scan (write)\n"
+           "    2026-11-25 05:16:19Z scored 94 clearing $1.10 | skipped {'no book': 0, 'no quotable side': 0, "
+           "'under bar': 0} | taking 0 by ROI (extended 0, relit 0, new 0), new at risk if filled $0 "
+           "(budget $400,000), ~$0/day; 94 over budget\n")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="relight-held-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.log = os.path.join(self.tmp, "waves-task.log")
+        self.state = os.path.join(self.tmp, "state.json")
+        self.out = os.path.join(self.tmp, "out.json")
+
+    def run_main(self, text, since):
+        with open(self.log, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        argv = ["relight_watch.py", "--since", since, "--update-state", "--json", self.out]
+        with mock.patch.object(rw, "LOGS", [self.log]), mock.patch.object(rw, "STATE", self.state), \
+                mock.patch.object(rw, "new_waves", lambda *a, **k: []), mock.patch("sys.argv", argv), \
+                mock.patch("builtins.print"):
+            rc = rw.main()
+        return rc, json.load(open(self.out, encoding="utf-8"))
+
+    def test_the_held_count_is_read_with_its_budget(self):
+        held = {}
+        with mock.patch.object(rw, "LOGS", [self.log]):
+            with open(self.log, "w", encoding="utf-8") as fh:
+                fh.write(self.LOG)
+            takes = rw.scan("2026-11-25 04:50:00Z", held)[0]
+        self.assertEqual([(t["taken"], t.get("over_budget"), t.get("budget")) for t in takes],
+                         [(162, 94, 400000.0), (0, 94, 400000.0)])
+        self.assertEqual(held, {"waves task / wave w1111-elec2028 main": 94})
+
+    def test_held_markets_alert_once_even_with_nothing_listed(self):
+        held_only = self.LOG.split("== wave w1111-elec2028 main 2026-11-25T05:15:30Z")[1]
+        held_only = "== wave w1111-elec2028 main 2026-11-25T05:15:30Z" + held_only
+        rc, out = self.run_main(held_only, "2026-11-25 05:10:00Z")
+        self.assertEqual((rc, out["listed"], out["held"]),
+                         (3, 0, {"waves task / wave w1111-elec2028 main": 94}))
+        # the next pass holds the same 94: no second alert
+        again = held_only.replace("05:15:30Z", "05:30:30Z").replace("05:16:19Z", "05:31:20Z")
+        rc, out = self.run_main(again, "2026-11-25 05:20:00Z")
+        self.assertEqual((rc, out["held_new"]), (0, {}))
+        # cleared, then held again: alerts again
+        cleared = again.replace("94 over budget", "0 over budget").replace("05:31:20Z", "05:46:20Z")
+        self.assertEqual(self.run_main(cleared, "2026-11-25 05:40:00Z")[0], 0)
+        self.assertEqual(self.run_main(again.replace("05:31:20Z", "06:01:20Z"), "2026-11-25 05:50:00Z")[0], 3)
+
+
 if __name__ == "__main__":
     unittest.main()
