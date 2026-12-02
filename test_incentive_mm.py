@@ -30563,7 +30563,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # + the weekday-precipitation gate (2026-11-29)
         # + a named event's dark hours (2026-11-30)
         # + a family's weekday stand-down (2026-11-30)
-        self.assertEqual(len(conts), 64)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # + the S&P 500 / Nasdaq-100 index touch gate (2026-12-02)
+        self.assertEqual(len(conts), 65)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 
@@ -40343,6 +40344,120 @@ class TestWxDayFillCap(unittest.TestCase):
             self.assertLessEqual(rested[0.0].get(s, 0.0), 10.0, rested)
             self.assertGreater(rested[240.0].get(s, 0.0), 10.0, rested)
             self.assertLessEqual(rested[240.0].get(s, 0.0), 240.0, rested)
+
+
+class TestIndexTouchGate(unittest.TestCase):
+    """INDEX TOUCH GATE (Jack 2026-12-02: "build fairs for KXINXMAXMON-26DEC31,
+    KXNASDAQ100MINMON-26DEC31, and these families ... and autoquote them going forward"):
+    the four S&P 500 / Nasdaq-100 high / low families are allowlisted only with the gate,
+    which fails closed and caps each side at the live fair's limits. Fixture: a far
+    KXINXMAXMON strike on TestCpiFairGate's 49x51 book."""
+
+    T = "KXINXMAXMON-68DEC31-770000"
+    EV = "KXINXMAXMON-68DEC31"
+    _bot, _quotes = TestCpiFairGate._bot, TestCpiFairGate._quotes
+
+    def setUp(self):
+        _clean_persist()
+        self._saved_hour_mults = imm.SERIES_HOUR_MULTS
+        imm.SERIES_HOUR_MULTS = []
+        self._blackout = mock.patch.object(imm, "series_in_blackout", return_value=False)
+        self._blackout.start()
+        import index_touch_fair
+        self._saved = dict(imm._index_touch_state)
+        imm._index_touch_state.update(snap=None, mod=index_touch_fair)
+        self._rw = mock.patch.object(index_touch_fair, "release_window", lambda t: None)
+        self._rw.start()
+
+    def tearDown(self):
+        self._rw.stop()
+        self._blackout.stop()
+        imm.SERIES_HOUR_MULTS = self._saved_hour_mults
+        imm._index_touch_state.clear()
+        imm._index_touch_state.update(self._saved)
+
+    def _snap(self, now=None, **kw):
+        now = time.time() if now is None else now
+        e = {"series": "KXINXMAXMON", "index": "SP500", "dir": "max", "strike": 7700.0,
+             "p": 0.50, "p_lo": 0.48, "p_hi": 0.52, "bid_max": 46, "ask_min": 54,
+             "spot": 7400.0, "spot_ts": now, "dist_pct": 4.05, "why": None}
+        e.update(kw)
+        snap = {"checked_ts": now, "index": {"SP500": {"spot": 7400.0, "hold_until": None}},
+                "markets": {self.T: e}, "errors": []}
+        imm._index_touch_state["snap"] = snap
+        return snap
+
+    def test_the_four_families_are_allowlisted_with_the_gate(self):
+        for s_ in ("KXINXMAXMON", "KXINXMINMON", "KXNASDAQ100MAXMON", "KXNASDAQ100MINMON"):
+            self.assertIn(s_, imm.ALLOW_SERIES, s_)
+            self.assertTrue(imm.index_touch_series(s_), s_)
+            self.assertTrue(imm.IncentiveMarketMaker._allowed(f"{s_}-26DEC31-770000"), s_)
+            self.assertEqual(imm.fair_gate_of(s_), "index touch", s_)
+        # the rest of the live-index prefixes stay out
+        self.assertFalse(imm.index_touch_series("KXINXPOS"))
+        self.assertFalse(imm.index_touch_series("KXNASDAQ100U"))
+        self.assertNotIn("KXNASDAQ100U", imm.ALLOW_SERIES)
+        with mock.patch.object(imm, "INDEX_TOUCH_ENABLE", False):
+            self.assertFalse(imm.index_touch_series("KXINXMAXMON"))
+        self.assertIn("INDEX_TOUCH_TTL_SECS", imm._CONFIG_CODE_KNOBS)
+
+    def test_the_gate_fails_closed_and_caps(self):
+        now = time.time()
+        g = imm.index_touch_gate
+        why, inp, caps = g(self.T, now)
+        self.assertIn("no index touch read", why)
+        self._snap(now)
+        why, inp, caps = g(self.T, now)
+        self.assertEqual((why, caps), ("", (46, 54)))
+        self.assertEqual(inp["fair"], 50.0)
+        self.assertIn("not in the index touch read", g("KXINXMAXMON-68DEC31-780000", now)[0])
+        # a stale perp read
+        self._snap(now - imm.INDEX_TOUCH_TTL_SECS - 5)
+        self.assertEqual(g(self.T, now)[1]["reason"], "stale")
+        # the jump hold
+        snap = self._snap(now)
+        snap["index"]["SP500"]["hold_until"] = now + 120
+        self.assertEqual(g(self.T, now)[1]["reason"], "jump_hold")
+        # a release window
+        self._snap(now)
+        with mock.patch.object(imm._index_touch_state["mod"], "release_window",
+                               lambda t: "release window 08:25-08:40 ET"):
+            self.assertEqual(g(self.T, now)[1]["reason"], "release")
+        # the strike's own stand-asides (near / touched / early close / decided)
+        self._snap(now, why="perp 7,690.00 within 0.3% of the strike")
+        self.assertEqual(g(self.T, now)[1]["reason"], "strike")
+        # a strike the model could not price
+        imm._index_touch_state["snap"]["markets"][self.T] = {"series": "KXINXMAXMON", "err": "no sigma yet"}
+        self.assertEqual(g(self.T, now)[1]["reason"], "model")
+        # no side inside 1-99c
+        self._snap(now, bid_max=0, ask_min=100)
+        self.assertEqual(g(self.T, now)[1]["reason"], "decided")
+        # one side only
+        self._snap(now, bid_max=0, ask_min=60)
+        self.assertEqual(g(self.T, now)[2], (None, 60))
+
+    def test_a_cycle_rests_inside_the_limits_and_stands_aside(self):
+        pads = (imm.PAD_BID_CENTS, imm.PAD_ASK_CENTS)
+        # the 49x51 book: the bid may rest at most 46, the ask at least 54
+        bot = self._bot()
+        self._snap()
+        bot.run_cycle()
+        q = [(s_, px) for s_, px in self._quotes(bot) if px not in pads]
+        self.assertTrue(q, "nothing rested")
+        self.assertTrue(all(px <= 46 for s_, px in q if s_ == "bid"), q)
+        self.assertTrue(all(px >= 54 for s_, px in q if s_ == "ask"), q)
+        self.assertEqual({s_ for s_, _px in q}, {"bid", "ask"})
+        # near the strike: everything cancels
+        self._snap(why="perp 7,690.00 within 0.3% of the strike")
+        bot.run_cycle()
+        self.assertEqual([x for x in self._quotes(bot) if x[1] not in pads], [])
+        self.assertIn(self.T, bot._itc_stood)
+        # no read at all: nothing rests either (fails closed)
+        _clean_persist()
+        bot = self._bot()
+        imm._index_touch_state["snap"] = None
+        bot.run_cycle()
+        self.assertEqual([x for x in self._quotes(bot) if x[1] not in pads], [])
 
 
 class TestOpenRouterFairLead(unittest.TestCase):

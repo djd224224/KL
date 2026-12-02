@@ -9325,6 +9325,15 @@ _DEFAULT_QUAKE_SERIES = "KXBIGGESTQUAKE"
 _VERCEL_LIVE = os.environ.get("IMM_VERCEL_ENABLE", "1") == "1"
 _DEFAULT_VERCEL_SERIES = ("KXOPENVSPEND,KXMOONVSPEND,KXANTHVSPEND,KXGOOGVREQ,"
                           "KXOPENVREQ,KXDEEPVREQ,KXANTHVREQ,KXOPENSOURCESHARE")
+# S&P 500 / NASDAQ-100 MONTHLY HIGH / LOW (Jack 2026-12-02: "build fairs for
+# KXINXMAXMON-26DEC31, KXNASDAQ100MINMON-26DEC31, and these families (can be similar to
+# crypto bot) and autoquote them going forward. there should be a nasdaq high/low and s&p
+# high/low for now"). Touch markets on a live index -- the open scan keeps every KXINX /
+# KXNASDAQ series out (SCAN_EXCLUDE_PREFIXES) -- enrolled here only with the INDEX TOUCH
+# GATE (index_touch_gate): IMM_INDEX_TOUCH=0 or IMM_ALLOW_INDEX_TOUCH_SERIES="" takes them
+# out.
+_INDEX_TOUCH_LIVE = os.environ.get("IMM_INDEX_TOUCH", "1") == "1"
+_DEFAULT_INDEX_TOUCH_SERIES = "KXINXMAXMON,KXINXMINMON,KXNASDAQ100MAXMON,KXNASDAQ100MINMON"
 # YOUTUBE #2 TOP-VIDEO PILOT (Jack 2026-10-05: "go ship the youtube #2
 # pilot"). KXYTTOPVIDEOG2D / KXYTTOPVIDEO2D: which video ranks #2 on the
 # YouTube Charts daily top music videos chart (global / US) dated the
@@ -9826,6 +9835,11 @@ ALLOW_SERIES = frozenset(
                 + "," + (os.environ.get("IMM_ALLOW_QUAKE_SERIES",
                                         _DEFAULT_QUAKE_SERIES)
                          if _QUAKE_LIVE else "")
+                # S&P 500 / Nasdaq-100 monthly high / low (2026-12-02): only while the
+                # index touch gate is on
+                + "," + (os.environ.get("IMM_ALLOW_INDEX_TOUCH_SERIES",
+                                        _DEFAULT_INDEX_TOUCH_SERIES)
+                         if _INDEX_TOUCH_LIVE else "")
                 # Vercel AI Gateway (2026-09-27): only while the pre-D gate is on
                 + "," + (os.environ.get("IMM_ALLOW_VERCEL_SERIES",
                                         _DEFAULT_VERCEL_SERIES)
@@ -17211,6 +17225,7 @@ _CONFIG_CODE_KNOBS = (
     "WX_DAY_SIZE_MULT", "WX_DAY_FAIR_FROM_DAYS",           # rain + snow days (2026-12-01)
     "WX_DAY_FILL_CAP",                                     # their filled net 2,500 an event
     "WX_DAY_EVENT_PER_MARKET",                             # their resting room 240 a market
+    "INDEX_TOUCH_TTL_SECS", "INDEX_TOUCH_REFRESH_SECS",    # S&P / Nasdaq high-low (2026-12-02)
     "RAIN_DAY_DAILY_DAYS",
     "RAIN_MONTHLY_ENABLE", "RAIN_MONTHLY_TOL_CENTS", "RAIN_MONTHLY_TTL_MIN",
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
@@ -23976,6 +23991,81 @@ def fx_event_wave_limits(ticker: str, now_ts: float) -> Optional[Tuple[int, int]
     return (caps[0] if caps[0] is not None else 0, caps[1] if caps[1] is not None else 100)
 
 
+# INDEX TOUCH GATE (Jack 2026-12-02, see _INDEX_TOUCH_LIVE). The S&P 500 and Nasdaq-100
+# monthly high / low ladders (KXINXMAXMON, KXINXMINMON, KXNASDAQ100MAXMON,
+# KXNASDAQ100MINMON) resolve YES once the index trades through the strike at any moment of
+# the month, so the live index decides strikes before Kalshi's books move -- on 12/02 at
+# 03:30Z both perps sat 0.4% / 1% under Tuesday's close and the books still priced Tuesday.
+# index_touch_fair.py (refresher thread "index-touch-fair", every INDEX_TOUCH_REFRESH_SECS)
+# reads Hyperliquid's trade.xyz SP500 / XYZ100 perps and prices every open strike: the
+# crypto touch bot's model (blended daily vol shrunk to its long-run level) over the
+# remaining regular sessions, overnight gaps monitored only at the open (see the module).
+#   STAND ASIDE (cancel, fail closed): no read; a strike the model does not price; a perp
+#     read older than INDEX_TOUCH_TTL_SECS; the index's jump hold (the perp moved > 0.35
+#     daily sigma inside 5 min: 5 min out); a weekday release window (08:25-08:40,
+#     09:25-09:40, 09:55-10:05 ET; 13:55-15:00 ET on FOMC days); the perp within 0.3% of the
+#     strike or through it; the perp's session high / low of the last 30 h within 0.25% of
+#     it (possibly touched); a close earlier than its event's (Kalshi closes a touched
+#     strike early); decided (fair > 97c); no side left.
+#   LIMITS: bids at most bid_max, asks at least ask_min -- the fair over a 2-sigma 3-minute
+#     perp move, 1c outside it, and a tail's ask (fair < 15c) at least twice the fair --
+#     applied last to every rung (mort_cap_quotes), as the FX event gate's. No FAIR LEAD
+#     and no join-ahead under a cap (the gate owns those prices).
+# IMM_INDEX_TOUCH=0 takes the four families out of the allowlist (never quoted plain).
+INDEX_TOUCH_ENABLE = _INDEX_TOUCH_LIVE
+INDEX_TOUCH_SERIES = frozenset(s_.strip().upper() for s_ in os.environ.get(
+    "IMM_ALLOW_INDEX_TOUCH_SERIES", _DEFAULT_INDEX_TOUCH_SERIES).split(",") if s_.strip())
+INDEX_TOUCH_TTL_SECS = _env_int("IMM_INDEX_TOUCH_TTL_SECS", 60)
+INDEX_TOUCH_REFRESH_SECS = _env_int("IMM_INDEX_TOUCH_REFRESH_SECS", 20)
+INDEX_TOUCH_FAIR_FILE = os.environ.get(
+    "IMM_INDEX_TOUCH_FAIR_FILE", os.path.join(STATUS_DIR, "index_touch_fair.json"))
+# {"snap": the refresher's last read, "mod": index_touch_fair once imported}
+_index_touch_state: dict = {"snap": None, "mod": None}
+
+
+def index_touch_series(series: str) -> bool:
+    """An S&P 500 / Nasdaq-100 monthly high / low series, quoted off the live touch fair."""
+    return INDEX_TOUCH_ENABLE and (series or "") in INDEX_TOUCH_SERIES
+
+
+def index_touch_gate(ticker: str, now_ts: float
+                     ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
+    """('', inputs, (bid_cap, ask_floor)) when an index touch strike may quote -- bids at
+    most bid_cap, asks at least ask_floor, None = that side not at all -- else (why,
+    guard-skip inputs, None). Fails CLOSED."""
+    snap = _index_touch_state.get("snap")
+    if snap is None:
+        return "no index touch read yet", {"reason": "no_read"}, None
+    e = (snap.get("markets") or {}).get(ticker)
+    if e is None:
+        return "market not in the index touch read", {"reason": "no_market"}, None
+    if e.get("err") or e.get("p") is None:
+        why = str(e.get("err") or "no fair")[:160]
+        return f"not quoted: {why}", {"reason": "model", "why": why}, None
+    age = now_ts - float(e.get("spot_ts") or 0.0)
+    if age > INDEX_TOUCH_TTL_SECS:
+        return (f"{e.get('index')} perp read is {age:.0f}s old",
+                {"reason": "stale", "age_s": round(age)}, None)
+    hold = float(((snap.get("index") or {}).get(e.get("index")) or {}).get("hold_until") or 0.0)
+    if hold > now_ts:
+        return (f"{e.get('index')} jump hold ({(hold - now_ts) / 60:.0f}m left)",
+                {"reason": "jump_hold", "left_s": round(hold - now_ts)}, None)
+    mod = _index_touch_state.get("mod")
+    rw = mod.release_window(datetime.fromtimestamp(now_ts, timezone.utc)) if mod else None
+    if rw:
+        return rw, {"reason": "release", "window": rw}, None
+    inputs = {"fair": round(float(e["p"]) * 100.0, 2), "p_lo": e.get("p_lo"), "p_hi": e.get("p_hi"),
+              "spot": e.get("spot"), "strike": e.get("strike"), "dist_pct": e.get("dist_pct"),
+              "bid_max": e.get("bid_max"), "ask_min": e.get("ask_min")}
+    if e.get("why"):
+        return str(e["why"])[:160], dict(inputs, reason="strike"), None
+    bmax, amin = int(e["bid_max"]), int(e["ask_min"])
+    caps = (bmax if bmax >= 1 else None, amin if amin <= 99 else None)
+    if caps == (None, None):
+        return "no side inside 1-99c of the fair", dict(inputs, reason="decided"), None
+    return "", inputs, caps
+
+
 # FAR FROM A LIVE FAIR (Jack 2026-11-18, on the w1113-fxmetals relight: "Yes, build it").
 # The join wait and the off-usual size cut are bait defenses: a price that moved toward the
 # taker might be a trap. A wave side resting FAR_FROM_FAIR_C or more on the SAFE side of a
@@ -30296,6 +30386,7 @@ def fair_gate_of(series: str) -> str:
         ("zillow home", lambda: home_series(series)),
         ("crypto event", lambda: crypto_event_series(series)),
         ("fx event", lambda: fx_event_series(series)),
+        ("index touch", lambda: index_touch_series(series)),
         ("pokemon", lambda: poke_series(series)),
         ("nfl props", lambda: nfl_series(series)),
     )
@@ -34044,6 +34135,7 @@ class IncentiveMarketMaker:
         self._home_pre_x1 = False                      # ...and its pre-release window
         self._cev_stood: Set[str] = set()         # crypto event gate stand-asides
         self._fev_stood: Set[str] = set()         # FX event gate stand-asides
+        self._itc_stood: Set[str] = set()         # index touch gate stand-asides
         self._lcv_stood: Set[str] = set()         # listed combo gate stand-asides
         self._lcombo_seen: Set[str] = set()       # listed combo markets with a live program
         self._sd_stood: Set[str] = set()          # snow-day gate stand-asides
@@ -48810,6 +48902,24 @@ class IncentiveMarketMaker:
                 self._fev_stood.discard(t)
                 log(f"{self.tag} fx-event resume {t}")
 
+            # INDEX TOUCH GATE (Jack 2026-12-02, see INDEX_TOUCH_ENABLE): stand aside (cancel)
+            # without a fresh perp read, in the index's jump hold or a release window, near or
+            # possibly through the strike, on an early close or a decided strike; otherwise
+            # every rung below stays inside the live limits.
+            itc_caps: Optional[Tuple[Optional[int], Optional[int]]] = None
+            if index_touch_series(meta.series):
+                it_why, it_in, itc_caps = index_touch_gate(t, now_ts)
+                if it_why or itc_caps is None:
+                    if t not in self._itc_stood:
+                        self._itc_stood.add(t)
+                        log(f"{self.tag} index-touch stand-aside {t}: {it_why}")
+                    self.cancel_market_orders(t, resting)
+                    self._gskip(t, "index_touch_fair", lambda: it_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
+                    continue
+            if t in self._itc_stood:
+                self._itc_stood.discard(t)
+                log(f"{self.tag} index-touch resume {t}")
+
             # LISTED COMBO GATE (Jack 2026-11-17, see LISTED_COMBO_FAIR): stand aside (cancel)
             # with no fair, a stale leg read, in a leg hold, near a leg's decision, or when the
             # touch fights the band; otherwise every rung below stays LISTED_COMBO_TOL_CENTS
@@ -49107,7 +49217,7 @@ class IncentiveMarketMaker:
             if home_edges_only:
                 lead_src = None
             if (lead_src is not None and not reduce_only
-                    and quake_cap is None and yt1_cap is None and mort_caps is None
+                    and quake_cap is None and yt1_cap is None and mort_caps is None and itc_caps is None
                     and poke_caps is None and nfl_caps is None
                     and ca_caps is None and (rain_caps is None or lead_src == "fair")):
                 _lx_yes, _lx_no = (external_levels(yes_levels, no_levels, own_in_book)
@@ -49422,7 +49532,7 @@ class IncentiveMarketMaker:
             pl_bid_px, pl_ask_px = ref_bid_px, ref_ask_px
             if (join_ahead_series(meta.series) and not reduce_only
                     and meta.price_step >= 0.01 and not quake_ask_strike(t)
-                    and quake_cap is None and yt1_cap is None and mort_caps is None
+                    and quake_cap is None and yt1_cap is None and mort_caps is None and itc_caps is None
                     and poke_caps is None and nfl_caps is None
                     and ca_caps is None and rain_caps is None):
                 try:
@@ -49718,6 +49828,9 @@ class IncentiveMarketMaker:
             # FX event gate: likewise last, inside the live limits
             if fev_caps is not None:
                 mq = mort_cap_quotes(mq, *fev_caps)
+            # index touch gate: likewise last, inside the live limits
+            if itc_caps is not None:
+                mq = mort_cap_quotes(mq, *itc_caps)
             # listed combo gate: likewise last, outside the band by the tolerance
             if lcv_caps is not None:
                 mq = mort_cap_quotes(mq, *lcv_caps)
@@ -53386,6 +53499,55 @@ class IncentiveMarketMaker:
                     time.sleep(max(5, FX_EVENT_REFRESH_SECS))
             threading.Thread(target=_fx_event_fair_refresh, daemon=True,
                              name="fx-event-fair").start()
+        if INDEX_TOUCH_ENABLE and INDEX_TOUCH_SERIES and not once:
+            # index touch fair refresher (2026-12-02): market lists every 10 min, sigma every
+            # 30 min, the session highs / lows every 2 min, the perps every
+            # INDEX_TOUCH_REFRESH_SECS; the gate reads _index_touch_state. A failed perp read
+            # leaves spot_ts behind, so the gate fails closed after INDEX_TOUCH_TTL_SECS.
+            def _index_touch_fair_refresh():
+                try:
+                    import index_touch_fair
+                except Exception as e:
+                    log(f"{self.tag} ! index touch refresher disabled: {e}")
+                    return
+                _index_touch_state["mod"] = index_touch_fair
+                watch = index_touch_fair.IndexTouchWatch(fair_reader(),
+                                                         lambda: sorted(INDEX_TOUCH_SERIES))
+                last = None
+                status_at = 0.0
+                while True:
+                    try:
+                        snap = watch.refresh()
+                        _index_touch_state["snap"] = snap
+                        ents = snap.get("markets") or {}
+                        n_ok = sum(1 for e in ents.values() if "p" in e and not e.get("why"))
+                        n_why = sum(1 for e in ents.values() if e.get("why"))
+                        ix = snap.get("index") or {}
+                        holds = sorted(k for k, v in ix.items() if (v.get("hold_until") or 0) > time.time())
+                        bad = sorted(k for k, v in ix.items() if v.get("err"))
+                        key = (n_ok, len(ents), n_why, tuple(holds), tuple(bad))
+                        if last != key:
+                            log(f"{self.tag} index-touch fair: {n_ok}/{len(ents)} strikes quotable, "
+                                f"{n_why} stood aside on the strike (near / touched / early close / "
+                                f"decided); "
+                                + ", ".join(f"{k} {v.get('spot') or 0:,.2f} sigma "
+                                            f"{100 * (v.get('sigma') or 0):.2f}%/day"
+                                            for k, v in sorted(ix.items()) if v.get("spot"))
+                                + (f"; JUMP HOLD {', '.join(holds)}" if holds else "")
+                                + (f"; NO FAIR {', '.join(bad)}: {ix[bad[0]].get('err')}" if bad else "")
+                                + (f"; {'; '.join(snap['errors'])[:200]}" if snap.get("errors") else ""))
+                        last = key
+                        if time.time() - status_at >= 60:
+                            status_at = time.time()
+                            try:
+                                index_touch_fair.write_status(INDEX_TOUCH_FAIR_FILE, snap)
+                            except Exception:
+                                pass      # observability only
+                    except Exception as e:
+                        log(f"{self.tag} ! index-touch fair refresh: {type(e).__name__}: {str(e)[:120]}")
+                    time.sleep(max(5, INDEX_TOUCH_REFRESH_SECS))
+            threading.Thread(target=_index_touch_fair_refresh, daemon=True,
+                             name="index-touch-fair").start()
         if LISTED_COMBO_FAIR and not once:
             # listed combo fair refresher (2026-11-17): combo market lists every 10 min, the
             # yes/no leg markets every LISTED_COMBO_REFRESH_SECS, the futures legs every 2 min;
