@@ -35977,6 +35977,16 @@ class IncentiveMarketMaker:
                 str(t): float(v)
                 for t, v in (data.get("art_floor_boost") or {}).items()
                 if isinstance(v, (int, float)) and float(v) > 1.0}
+            # ...and the RT / MONTHLY RAIN / INDEX FLOOR BOOST step (_rt_floor_boost,
+            # 2026-12-02). Kept only in memory before: a relaunch (8 on 12/02 by 21:08Z)
+            # dropped it, its first refresh then scored the boosted orders still
+            # resting as the market's OWN size (x5 read as x1: KXINXMAXMON-26DEC31-
+            # 762000 "projected" $2.31), laddered it back to 15 / 30 and boosted it
+            # again a refresh later -- 10-20 minutes at its own size per relaunch
+            self._rt_floor_boost = {
+                str(t): float(v)
+                for t, v in (data.get("rt_floor_boost") or {}).items()
+                if isinstance(v, (int, float)) and float(v) > 1.0}
             self._loaded_credit = (set(self.state.accrued_est)
                                    | set(self.state.period_base)
                                    | set(self.state.period_start)
@@ -36459,6 +36469,8 @@ class IncentiveMarketMaker:
                            # restart scores and keeps the size that rests
                            "vercel_floor_boost": dict(self.state.vercel_floor_boost),
                            "art_floor_boost": dict(self.state.art_floor_boost),
+                           # ...and the RT / rain / index floor boost steps (2026-12-02)
+                           "rt_floor_boost": dict(self._rt_floor_boost),
                            # pruned on the SAME rule as accrued_est: a ticker
                            # that drops out of one must drop out of the other,
                            # or a re-listed ticker resumes "already paid"
@@ -41040,13 +41052,19 @@ class IncentiveMarketMaker:
     def _room_priority(self, meta: "MarketMeta") -> bool:
         """First call on the event's room in the quote loop: a market in
         near-cliff mode (verdict this refresh, or the sticky size mode), or on
-        a VERCEL FLOOR BOOST step -- or a LOCKED strike (RT LOCKED SIZE), so
-        its RT_LOCKED_SIDE is not split down by its siblings (the event cap
-        itself stands)."""
+        a VERCEL FLOOR BOOST or INDEX FLOOR BOOST step -- or a LOCKED strike
+        (RT LOCKED SIZE), so its RT_LOCKED_SIDE is not split down by its
+        siblings (the event cap itself stands).
+        INDEX FLOOR BOOST (2026-12-02): split evenly, the event's 1,000 net held
+        KXINXMAXMON-26DEC31-770000 / -774000 to 65 a side against their x8.5 /
+        x9 steps (128 / 135) while the wall strikes beside them rested 15 of
+        their shares."""
         return (NEAR_CLIFF_ROOM_PRIORITY and (
             meta.ticker in self._near_cliff_boost
             or bool(getattr(meta, "near_cliff", False))
-            or meta.ticker in self.state.vercel_floor_boost)) or (
+            or meta.ticker in self.state.vercel_floor_boost
+            or (meta.ticker in self._rt_floor_boost
+                and index_floor_boost_series(meta.series)))) or (
             rt_locked_size(meta.series, meta.ticker, meta.mid_cents, time.time()) > 0)
 
     def _near_cliff_size_mult(self, ticker: str) -> float:

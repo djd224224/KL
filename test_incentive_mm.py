@@ -40744,6 +40744,46 @@ class TestIndexFloorBoost(unittest.TestCase):
         self.assertTrue(any(f"index floor boost: {self.T} banked $1.12" in x
                             for x in lines), lines)
 
+    def _meta(self, ticker, series):
+        return imm.MarketMeta(ticker=ticker, event_ticker=ticker.rsplit("-", 1)[0],
+                              series=series, dollars_per_day=17.78, program_end=None,
+                              target_size=1000.0, discount_factor=0.5, cutoff=None,
+                              close_time=datetime(2026, 12, 31, 21, 0, tzinfo=timezone.utc),
+                              mid_cents=48.0, spread_cents=6, volume=0.0)
+
+    def test_a_restart_keeps_the_step(self):
+        # 12/02 21:08Z: a relaunch dropped the in-memory step, the first refresh read
+        # the x5 orders still resting as the market's own size and laddered it back
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot._rt_floor_boost = {self.T: 5.0, "KXRT-ART-90": 2.0, "KXRT-ART-91": 1.0}
+        bot._save_persist()
+        again = IncentiveMarketMaker(client=FakeClient(), live=False)
+        # (an x1 entry is not a step: dropped; RT's steps are kept the same way)
+        self.assertEqual(again._rt_floor_boost, {self.T: 5.0, "KXRT-ART-90": 2.0})
+        self.assertEqual(again._market_size_mult(self.T), 5.0)
+        # ...and the prune still ends it once the market leaves the selection
+        again.state.selected = {}
+        again._prune_near_cliff_boost()
+        self.assertEqual(again._rt_floor_boost, {})
+        _clean_persist()
+
+    def test_a_boosted_index_market_has_first_call_on_its_events_room(self):
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        meta = self._meta(self.T, "KXINXMAXMON")
+        self.assertFalse(bot._room_priority(meta))            # its own size: an even split
+        bot._rt_floor_boost[self.T] = 5.0
+        self.assertTrue(bot._room_priority(meta))             # on a step: first call
+        with mock.patch.object(imm, "NEAR_CLIFF_ROOM_PRIORITY", False):
+            self.assertFalse(bot._room_priority(meta))        # the room-priority knob off
+        with mock.patch.object(imm, "INDEX_FLOOR_BOOST_MAX", 1.0):
+            self.assertFalse(bot._room_priority(meta))        # the boost off
+        # an RT market on its floor boost splits the room as before
+        rt = self._meta("KXRT-ART-90", "KXRT")
+        bot._rt_floor_boost[rt.ticker] = 2.0
+        with mock.patch.object(imm, "rt_locked_size", return_value=0):
+            self.assertFalse(bot._room_priority(rt))
+
 
 class TestOpenRouterFairLead(unittest.TestCase):
     """Jack 2026-10-30: "Yes, add it", on "Add the OpenRouter weekly ladder to
