@@ -376,5 +376,33 @@ class TestClassifyBlocklist(unittest.TestCase):
             ieo.classify_series("KXLOLREGION", "KXLOLREGION-WORLDS26-LCK")[0], "skip")
 
 
+class TestLaborDealsOffField(unittest.TestCase):
+    """Jack 2026-12-02 on KXMLBCBA ("dont quote"): a league's collective
+    bargaining agreement and its terms are labor news decided at the table,
+    not play -- the league auto family refuses them by Kalshi's contract
+    (PLAYERAGREEMENT) and by name (CBA, LOCKOUT)."""
+
+    @staticmethod
+    def _se(tag, contract):
+        return {"category": "Sports", "tags": [tag], "title": "t",
+                "contract_url": f"https://kalshi.example/{contract}.pdf"}
+
+    def test_cba_markets_are_refused(self):
+        for s, sample, tag, contract in (
+                ("KXMLBCBA", "KXMLBCBA-28-27JAN01", "Baseball", "PLAYERAGREEMENT"),
+                ("KXMLBCBATERMS", "KXMLBCBATERMS-27DEC01CAP-YES", "Baseball", "PLAYERAGREEMENT"),
+                ("KXNBACBA", "KXNBACBA-27-X", "Basketball", "SOMENEWCONTRACT"),
+                ("KXNHLLOCKOUT", "KXNHLLOCKOUT-27-X", "Hockey", "SOMENEWCONTRACT")):
+            e, why = ieo.league_auto_entry_for(None, s, sample, self._se(tag, contract))
+            self.assertIsNone(e, (s, e))
+            self.assertIn("off-field", why, s)
+
+    def test_an_on_field_season_prop_still_enrolls(self):
+        e, why = ieo.league_auto_entry_for(None, "KXMLBPLAYOFFHRS", "KXMLBPLAYOFFHRS-26-T40",
+                                           self._se("Baseball", "ENTITYOUTCOME"))
+        self.assertIsNotNone(e, why)
+        self.assertEqual(e["league"], "MLB")
+
+
 if __name__ == "__main__":
     unittest.main()

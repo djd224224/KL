@@ -1126,12 +1126,17 @@ NFL_AUTO_OFFFIELD_CONTRACTS = frozenset({
     "NFLSELLOUT", "SPORTINGCORPANNOUNCEMENT", "NFLPERIODMEDIACONSUMPTION",
     "NFLCONTRACT", "NFLTRADE", "RETIRESPORT", "HALLOFFAME", "NFLT100LIST",
     "COACHOUTFIRST", "NFLCOACHOUT", "NEXTCOACHOUT", "ATHLETENEXTTEAM",
-    "SPORTSIGN", "SPORTEVENTLOCATION", "NFLREBOOT", "NFLPREPACK", "NFLCOMBO"})
+    "SPORTSIGN", "SPORTEVENTLOCATION", "NFLREBOOT", "NFLPREPACK", "NFLCOMBO",
+    # labor deals: a league's collective bargaining agreement and its terms
+    # are decided at the table, not on the field (Jack 2026-12-02 on KXMLBCBA,
+    # auto-enrolled 12/02 with KXMLBCBATERMS from 11/30: "dont quote")
+    "PLAYERAGREEMENT"})
 # the same classes by name, for a series whose contract is new or unread
 NFL_AUTO_OFFFIELD_WORDS = (
     "DRAFT", "COMBINE", "STADIUM", "SELLOUT", "OWNER", "VIEWERSHIP",
     "CONTRACT", "TRADE", "RETIRE", "HALLOFFAME", "HOF", "T100", "COACH",
-    "NEXTTEAM", "REBOOT", "PREPACK", "COMBO", "PRACFIELD", "GAMELOCATION")
+    "NEXTTEAM", "REBOOT", "PREPACK", "COMBO", "PRACFIELD", "GAMELOCATION",
+    "CBA", "LOCKOUT")
 _NFL_SITS_RE = re.compile(r"(do(es)?\s+not|fails?\s+to)\s+(enter|play|participate|appear)",
                           re.I)
 
