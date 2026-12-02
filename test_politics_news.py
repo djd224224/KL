@@ -278,11 +278,12 @@ class TestReviewPause(unittest.TestCase):
 
 class TestNamedEventNews(unittest.TestCase):
     """NAMED EVENTS STAND DOWN 24H ON NEWS (Jack 2026-12-02: "Check when news
-    comes out and stand down", then "Yes, build it for both"): a 10c news move
-    in any open market of the series -- the sibling 2026 event's too -- stands
-    the named event down 24h from the run; a 6c move (a Politics news move)
-    does not; the same move never twice; a later one starts a fresh 24h; the
-    entry leaves the file once run out; dry writes nothing; off reads nothing."""
+    comes out and stand down", then "Yes, build it for both", then "Yes, use
+    15c"): a 15c news move in any open market of the series -- the sibling 2026
+    event's too -- stands the named event down 24h from the run; an 11c move
+    (a Politics news move, and a 10c one) does not; the same move never twice;
+    a later one starts a fresh 24h; the entry leaves the file once run out;
+    dry writes nothing; off reads nothing."""
     EV, SIB = "KXEBOLACOUNTRY-JAN28", "KXEBOLACOUNTRY-27-KEN"
 
     def setUp(self):
@@ -300,15 +301,16 @@ class TestNamedEventNews(unittest.TestCase):
         reset()
         self.addCleanup(reset)
         # Kenya in the 2026 event: 9c to 31c on 700 contracts, YES takers, held
+        # (11c to 13:05, then 22c by 13:20: only the second is a 15c move)
         self.jump = [(at(11, 0), 9.0, 5, "no"), (at(13, 5), 20.0, 300, "yes"),
                      (at(13, 20), 31.0, 400, "yes"), (at(14, 10), 30.0, 20, "no")]
         self.client = _Client(
             {"KXEBOLACOUNTRY": ["KXEBOLACOUNTRY-JAN28-KEN", self.SIB],
              "KXH5N1COUNT": ["KXH5N1COUNT-28JAN01-A2"]},
             {self.SIB: list(self.jump),
-             # 50c to 56c on 900: a Politics news move (5c), not a named event's (10c)
+             # 50c to 61c on 900: a Politics news move (5c), and 10c, not 15c
              "KXH5N1COUNT-28JAN01-A2": [(at(12, 0), 50.0, 10, "yes"),
-                                        (at(13, 0), 56.0, 900, "yes")]})
+                                        (at(13, 0), 61.0, 900, "yes")]})
 
     def _file(self):
         with open(imm.named_event_news_path(), encoding="utf-8") as f:
@@ -318,13 +320,17 @@ class TestNamedEventNews(unittest.TestCase):
         self.assertEqual(sorted(pn.review_named_events(self.client, NOW, dry=True)), [self.EV])
         self.assertFalse(os.path.exists(imm.named_event_news_path()))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, pn.NAMED_TAPE_FILE)))
+        # at the 10c it was built at, H5N1's 11c move would stand it down too
+        with mock.patch.object(imm, "NAMED_EVENT_NEWS_MOVE_C", 10.0):
+            self.assertEqual(sorted(pn.review_named_events(self.client, NOW, dry=True)),
+                             [self.EV, "KXH5N1COUNT-28JAN01"])
         got = pn.review_named_events(self.client, NOW)
         self.assertEqual(sorted(got), [self.EV])
         e = got[self.EV]
         self.assertEqual((e["source"], e["event"], e["ticker"], e["until"], e["qualify_ts"]),
                          ("tape (named event stand-down)", self.EV, self.SIB,
                           "2026-11-29T14:15:00+00:00", pn._ts(at(13, 20))))
-        self.assertIn("20c -> 31c on 400 contracts", e["why"])
+        self.assertIn("9c -> 31c on 700 contracts", e["why"])
         self.assertIn("paused 24h to 2026-11-29 14:15Z", e["why"])
         self.assertEqual(sorted(self._file()), [self.EV])
         for t, out in ((self.EV, True), ("KXEBOLACOUNTRY-JAN28-UGA", True),

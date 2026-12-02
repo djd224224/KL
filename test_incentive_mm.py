@@ -36532,7 +36532,8 @@ class TestNamedEventNewsStandDown(unittest.TestCase):
     def test_the_events_and_the_switches(self):
         self.assertEqual(imm.named_event_news_events(),
                          ["KXEBOLACOUNTRY-JAN28", "KXH5N1COUNT-28JAN01"])
-        self.assertEqual((imm.NAMED_EVENT_NEWS_PAUSE_H, imm.NAMED_EVENT_NEWS_MOVE_C), (24.0, 10.0))
+        # 15c, not the 10c it was built at (Jack 2026-12-02: "Yes, use 15c")
+        self.assertEqual((imm.NAMED_EVENT_NEWS_PAUSE_H, imm.NAMED_EVENT_NEWS_MOVE_C), (24.0, 15.0))
         # past their stop (00:00 ET 12/30/2027) the review reads neither
         self.assertEqual(imm.named_event_news_events(
             datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc)), [])

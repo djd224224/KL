@@ -38,7 +38,7 @@ out and stand down", then "Yes, build it for both", of KXEBOLACOUNTRY-JAN28
 and KXH5N1COUNT-28JAN01): review_named_events, each family-watch run, reads
 every open market of each listed named event's series
 (incentive_mm.named_event_news_events) with the same tape test at the named
-events' own move (incentive_mm.NAMED_EVENT_NEWS_MOVE_C, 10c). A move that
+events' own move (incentive_mm.NAMED_EVENT_NEWS_MOVE_C, 15c). A move that
 qualified within the last NAMED_EVENT_NEWS_PAUSE_H hours, later than the one
 the event last stood down on, stands it down that long from this run: an
 entry with an "until" in incentive_mm.NAMED_EVENT_NEWS_FILE, which the bot
@@ -129,7 +129,7 @@ def latest_news_move(trades, now_ts: Optional[float] = None,
     completes the move ("qualify_ts"), for windows opening at or after
     `since_ts` (else the lookback). For a window that has not had its hour
     yet, the hold reads the last trade, as news_move's does. `move_c` sets
-    the move (else POLITICS_NEWS_MOVE_C; the named events' 10c, 2026-12-02)."""
+    the move (else POLITICS_NEWS_MOVE_C; the named events' 15c, 2026-12-02)."""
     now_ts = time.time() if now_ts is None else now_ts
     move = imm.POLITICS_NEWS_MOVE_C if move_c is None else float(move_c)
     since = now_ts - imm.POLITICS_NEWS_LOOKBACK_DAYS * 86400

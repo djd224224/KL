@@ -14295,7 +14295,7 @@ def election_headcount_out(series: str, now_ts: Optional[float] = None) -> Optio
 # any day at any hour. On the hourly candles since May, Ebola's markets moved
 # 10c or more 30 times, 17 of them between 12:00 and 20:00 ET; H5N1's 5 times,
 # Sunday and Monday evenings. So the series' own tape times the stand-down.
-#   THE RULE: a NEWS MOVE of NAMED_EVENT_NEWS_MOVE_C (10c) or more in any open
+#   THE RULE: a NEWS MOVE of NAMED_EVENT_NEWS_MOVE_C (15c) or more in any open
 #   market of the event's SERIES -- its sibling events too (KXEBOLACOUNTRY-27,
 #   KXH5N1COUNT-27JAN01: the same news moves them, and the new events barely
 #   trade yet) -- on politics_news's tape test with the Politics family's
@@ -14310,16 +14310,17 @@ def election_headcount_out(series: str, now_ts: Optional[float] = None) -> Optio
 #   closing side only (PAUSES REST THEIR CLOSE); positions ride.
 #   REPLAYED before building (scratchpad news/replay.py: this test on the
 #   trades endpoint's tape, 9/25-12/02, a review every 30 min seeing only the
-#   trades so far): Ebola 15 stand-downs, dark 15.7% of 68 days, one running
-#   from before the hour of 7 of the 11 later 10c+ hourly moves; H5N1 8, dark
-#   10.5% of 64 days, 1 of 5. A 15c move caught the same 7 and 1 at 9.9% and
-#   5.6% dark.
+#   trades so far): at 15c, Ebola 9 stand-downs, dark 9.9% of 68 days, one
+#   running from before the hour of 7 of the 11 later 10c+ hourly moves;
+#   H5N1 4, dark 5.6% of 64 days, 1 of 5. Built at 10c (2944027), which
+#   caught the same 7 and 1 at 15.7% and 10.5% dark: 15c from 2026-12-02
+#   (Jack: "Yes, use 15c").
 # IMM_NAMED_EVENT_NEWS=0 turns it off; IMM_NAMED_EVENT_NEWS_EVENTS lists the
 # events; IMM_NAMED_EVENT_NEWS_PAUSE_H / IMM_NAMED_EVENT_NEWS_MOVE_C set the
 # length and the move.
 NAMED_EVENT_NEWS = os.environ.get("IMM_NAMED_EVENT_NEWS", "1") != "0"
 NAMED_EVENT_NEWS_PAUSE_H = _env_float("IMM_NAMED_EVENT_NEWS_PAUSE_H", 24.0)
-NAMED_EVENT_NEWS_MOVE_C = _env_float("IMM_NAMED_EVENT_NEWS_MOVE_C", 10.0)
+NAMED_EVENT_NEWS_MOVE_C = _env_float("IMM_NAMED_EVENT_NEWS_MOVE_C", 15.0)
 NAMED_EVENT_NEWS_EVENTS = frozenset(
     e.strip().upper() for e in os.environ.get(
         "IMM_NAMED_EVENT_NEWS_EVENTS",
