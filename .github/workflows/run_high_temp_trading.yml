@@ -112,6 +112,13 @@ jobs:
         # Per-market cash cap, $125 -> $175 (Jack 2026-10-12); repo variable
         # KXHIGH_MARKET_CASH_CAP_DOLLARS overrides it without a deploy.
         MARKET_CASH_CAP_DOLLARS: ${{ vars.KXHIGH_MARKET_CASH_CAP_DOLLARS || '175' }}
+        # Rain-day sizing (Jack 2026-12-02: "Scale up to 1.25x on rainy day
+        # forecasts in cities, scale down to 0.75x on dry forecast days"): a
+        # market whose run's NWS forecast mentions rain trades x1.25 (rungs,
+        # position cap, cash cap), every other market x0.75. Repo variables
+        # KXHIGH_WET_SIZE_MULT / KXHIGH_DRY_SIZE_MULT override; both 1.0 = off.
+        WET_SIZE_MULT: ${{ vars.KXHIGH_WET_SIZE_MULT || '1.25' }}
+        DRY_SIZE_MULT: ${{ vars.KXHIGH_DRY_SIZE_MULT || '0.75' }}
       run: |
         set -o pipefail
         python high_temp_trading.py 2>&1 | tee run.log

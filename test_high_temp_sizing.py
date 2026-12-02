@@ -156,5 +156,82 @@ class TestCaps(unittest.TestCase):
         self.assertEqual(caps({"MARKET_CASH_CAP_DOLLARS": "125"})["MARKET_CASH_CAP_DOLLARS"], 125.0)
 
 
+
+def rain(env=None):
+    """Execute the rain-day sizing knobs + wx_size_mult under `env`."""
+    with open(SRC, encoding="utf-8") as f:
+        src = f.read()
+    code = _slice(src, "WET_SIZE_MULT = float(", "    return max(0.0, WET_SIZE_MULT if is_wet else DRY_SIZE_MULT)")
+    g = {"os": os}
+    clean = {k: v for k, v in os.environ.items() if k not in ("WET_SIZE_MULT", "DRY_SIZE_MULT")}
+    clean.update(env or {})
+    with mock.patch.dict(os.environ, clean, clear=True):
+        exec(code, g)
+    return g
+
+
+class TestRainDaySizing(unittest.TestCase):
+    """RAIN-DAY SIZING (Jack 2026-12-02: "Scale up to 1.25x on rainy day
+    forecasts in cities, scale down to 0.75x on dry forecast days in cities"):
+    a market whose run's NWS forecast mentions rain ('Is Wet') trades x1.25 --
+    rungs, position cap and cash cap -- and every other market x0.75."""
+
+    def src(self):
+        with open(SRC, encoding="utf-8") as f:
+            return f.read()
+
+    def loop(self):
+        s = self.src()
+        start = s.index("for index, row in combined_table.iterrows():\n  ticker = row['market_ticker']")
+        return s[start:s.index('print(f"TOTAL ORDERS PLACED: {orders_placed}")', start)]
+
+    def test_wet_x125_dry_x075_by_default_and_both_1_is_off(self):
+        g = rain()
+        self.assertEqual((g["WET_SIZE_MULT"], g["DRY_SIZE_MULT"]), (1.25, 0.75))
+        self.assertEqual(g["wx_size_mult"](True), 1.25)
+        self.assertEqual(g["wx_size_mult"](False), 0.75)
+        off = rain({"WET_SIZE_MULT": "1.0", "DRY_SIZE_MULT": "1.0"})["wx_size_mult"]
+        self.assertEqual((off(True), off(False)), (1.0, 1.0))
+        self.assertEqual(rain({"DRY_SIZE_MULT": "-1"})["wx_size_mult"](False), 0.0)   # never negative
+
+    def test_the_numbers_it_trades(self):
+        # base 25 a rung, a 225 morning cap, the $175 cash cap
+        for mult, rung, cap, cash in ((1.25, 31, 281, 218.75), (0.75, 19, 169, 131.25)):
+            self.assertEqual(max(1, int(round(25 * 1.0 * 1.0 * 1.0 * 1.0 * mult))), rung)
+            self.assertEqual(int(round(225 * mult)), cap)
+            self.assertAlmostEqual(175.0 * mult, cash)
+
+    def test_every_rung_the_position_cap_and_the_cash_cap_scale(self):
+        body = self.loop()
+        self.assertIn("_wx_mult = wx_size_mult(bool(row.get('Is Wet')))", body)
+        self.assertIn("_cash_cap = MARKET_CASH_CAP_DOLLARS * _wx_mult", body)
+        self.assertIn("_cap = int(round(market_position_cap(row['City'], RUN_SLOT) * _wx_mult))", body)
+        self.assertRegex(body, r"contracts = max\(1, int\(round\(_base_contracts \* night_size_mult \* "
+                               r"ladder_mult \* city_mult \* band_mult\s*\* _wx_mult\)\)\)")
+        # the cash cap is compared as the market's own everywhere in the loop;
+        # MARKET_CASH_CAP_DOLLARS only says whether there is a cash cap at all
+        code = [ln for ln in body.splitlines() if not ln.strip().startswith("#")]
+        uses = [ln.strip() for ln in code if "MARKET_CASH_CAP_DOLLARS" in ln]
+        self.assertEqual(uses, ["_cash_cap = MARKET_CASH_CAP_DOLLARS * _wx_mult",
+                                "if MARKET_CASH_CAP_DOLLARS > 0:", "if MARKET_CASH_CAP_DOLLARS > 0:",
+                                "if MARKET_CASH_CAP_DOLLARS > 0 and \\"])
+        self.assertIn("if _filled_cash >= _cash_cap:", body)
+        self.assertIn("_filled_cash + _run_placed_cash + _rung_cost > _cash_cap:", body)
+
+    def test_logged_on_every_order_ladder_row_and_run(self):
+        s = self.src()
+        self.assertEqual(s.count("'wx_size_mult': float(_wx_mult),"), 2)        # order + ladder row
+        self.assertIn('bigquery.SchemaField("wx_size_mult", "FLOAT")', s)       # the ladder's explicit schema
+        self.assertIn("wet_size_mult=float(WET_SIZE_MULT),", s)
+        self.assertIn("dry_size_mult=float(DRY_SIZE_MULT),", s)
+
+    def test_the_workflow_runs_it_with_a_no_deploy_switch(self):
+        wf = os.path.join(os.path.dirname(SRC), ".github", "workflows", "run_high_temp_trading.yml")
+        with open(wf, encoding="utf-8") as f:
+            y = f.read()
+        self.assertIn("WET_SIZE_MULT: ${{ vars.KXHIGH_WET_SIZE_MULT || '1.25' }}", y)
+        self.assertIn("DRY_SIZE_MULT: ${{ vars.KXHIGH_DRY_SIZE_MULT || '0.75' }}", y)
+
+
 if __name__ == "__main__":
     unittest.main()

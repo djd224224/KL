@@ -2176,6 +2176,28 @@ max_contracts1 = 100
 # binds from ~56c NO, $175 only from ~78c. Set <= 0 to disable.
 MARKET_CASH_CAP_DOLLARS = float(os.environ.get("MARKET_CASH_CAP_DOLLARS", "175"))
 
+# RAIN-DAY SIZING (Jack 2026-12-02: "Scale up to 1.25x on rainy day forecasts
+# in cities, scale down to 0.75x on dry forecast days in cities and report
+# results in 2 weeks"). A market whose run's NWS short forecast mentions rain
+# ('Is Wet': _WET_WORDS, per city and market day, the flag the sigma model
+# already uses) trades x WET_SIZE_MULT; every other market x DRY_SIZE_MULT.
+# The market's whole size scales -- every rung, its position cap and its
+# cash cap -- so the caps do not take the change back. Why: replayed on the
+# bot's own day-of fills Jun 1 - Nov 30 2026 (7,467 fills valued at
+# settlement), wet-run fills earned +12.0c a contract (+$2,536 on 21k,
+# positive every month, +5.4c to +17.0c) and dry-run fills +1.2c (+$665 on
+# 54k, negative in June and November). Logged per order, ladder row and run
+# (wx_size_mult). Repo variables KXHIGH_WET_SIZE_MULT / KXHIGH_DRY_SIZE_MULT
+# change it without a deploy; both 1.0 turns it off.
+WET_SIZE_MULT = float(os.environ.get("WET_SIZE_MULT", "1.25"))
+DRY_SIZE_MULT = float(os.environ.get("DRY_SIZE_MULT", "0.75"))
+
+
+def wx_size_mult(is_wet):
+    """A market's rain-day size multiplier: WET_SIZE_MULT when its run's NWS
+    forecast mentions rain, DRY_SIZE_MULT otherwise."""
+    return max(0.0, WET_SIZE_MULT if is_wet else DRY_SIZE_MULT)
+
 # NO entry-price band size tilt: order BAND_TILT_MULT× at any rung whose own
 # price lands in the band. Introduced 2026-08-09 at 61–80c, when 61c+ entries
 # earned +9.86c/contract against +0.45c for the 41–60c workhorse.
@@ -2473,6 +2495,8 @@ if SIZE_EXP_ACTIVE:
           f"treatment={SIZE_EXP_TREATMENT_CONTRACTS} proportion={SIZE_EXP_PROPORTION:.0%} "
           f"(sticky by market; read out in $ per market-day against control)")
 else:
+    print(f"[SIZE] rain-day sizing: wet markets x{WET_SIZE_MULT:g}, dry x{DRY_SIZE_MULT:g} "
+          f"(rungs, position cap and cash cap)")
     print(f"[SIZE] base {slot_base_contracts(RUN_SLOT)} contracts/rung for the {RUN_SLOT} slot "
           f"(day {BASE_CONTRACTS_DAY}, evening {BASE_CONTRACTS_EVENING}; size test "
           f"{SIZE_EXP_NAME} {'on mornings only' if SIZE_EXP_ENABLED else 'off'})")
@@ -2499,6 +2523,8 @@ write_run_row(
     sigma_model=SIGMA_MODEL,
     n_markets_wet=int(combined_table['Is Wet'].sum()),
     run_slot=RUN_SLOT,
+    wet_size_mult=float(WET_SIZE_MULT),
+    dry_size_mult=float(DRY_SIZE_MULT),
 )
 
 orders_placed = 0
@@ -2510,6 +2536,10 @@ for index, row in combined_table.iterrows():
   no_offer = row['no_lowest_offer']
   no_bid = row['no_highest_bid']
   hi_no = row['hi_no_price']
+  # Rain-day sizing (WET_SIZE_MULT / DRY_SIZE_MULT above): this market's rungs,
+  # position cap and cash cap all scale by it.
+  _wx_mult = wx_size_mult(bool(row.get('Is Wet')))
+  _cash_cap = MARKET_CASH_CAP_DOLLARS * _wx_mult
 
   # Per-market header — brief line that always prints; the rich detail block
   # prints after all pre-filters pass (so we don't bury skipped markets in log).
@@ -2615,7 +2645,7 @@ for index, row in combined_table.iterrows():
     continue
 
   # Filter 4: per-market cash cap — fills-derived, independent of the
-  # position/order read path (see MARKET_CASH_CAP_DOLLARS above). Fail
+  # position/order read path (see MARKET_CASH_CAP_DOLLARS above; _cash_cap is it x the rain-day mult). Fail
   # closed like the pre-placement cap check: an incomplete or failed fills
   # read skips the market rather than risking an uncapped ladder.
   _filled_cash = 0.0
@@ -2633,9 +2663,9 @@ for index, row in combined_table.iterrows():
             {"error": str(_fe)[:200]})
       print(f"    SKIP: cash-cap fills read failed (fail closed)")
       continue
-    if _filled_cash >= MARKET_CASH_CAP_DOLLARS:
+    if _filled_cash >= _cash_cap:
       print(f"    SKIP: cash cap — ${_filled_cash:.2f} already filled >= "
-            f"${MARKET_CASH_CAP_DOLLARS:.0f}/market cap")
+            f"${_cash_cap:.0f}/market cap")
       continue
 
   # ==================================================================
@@ -2849,8 +2879,8 @@ for index, row in combined_table.iterrows():
 
   _city_mult = CITY_SIZE_MULT.get(row['City'], 1.0)
   _n_levels = len(price_count)
-  _base_size = max(1, int(round(_base_contracts * night_size_mult * 1.0 * _city_mult)))
-  _top_size = max(1, int(round(_base_contracts * night_size_mult * 1.0 * _city_mult)))
+  _base_size = max(1, int(round(_base_contracts * night_size_mult * 1.0 * _city_mult * _wx_mult)))
+  _top_size = max(1, int(round(_base_contracts * night_size_mult * 1.0 * _city_mult * _wx_mult)))
   _tail_inc = TAIL_INCREMENT_BY_CITY.get(row['City'], increment1)
   _inc_show = _tail_inc if is_tail else increment
   # night_size_mult keys off `variable` alone since 2026-10-06 (DST fix), so
@@ -2858,19 +2888,20 @@ for index, row in combined_table.iterrows():
   _nm_reason = "variable=1 overnight" if variable == 1 else f"same-day ×{MORNING_NIGHT_MULT:g}"
   _arm_tag = f" [size-exp:{_size_arm}]" if SIZE_EXP_ACTIVE else ""
   print(f"    Sizing:     base={_base_contracts}{_arm_tag} × night={night_size_mult:g}x "
-        f"({_nm_reason}) × city={_city_mult:g}x ({row['City']})")
+        f"({_nm_reason}) × city={_city_mult:g}x ({row['City']}) "
+        f"× rain={_wx_mult:g}x ({'WET' if _is_wet else 'dry'})")
   print(f"                ladder size: {_base_size} contracts (flat across rungs; "
         f"×{BAND_TILT_MULT:g} on rungs in {_band_tilt_lo}-{BAND_TILT_HI_CENTS}c; "
         f"increment={_inc_show}c)")
 
   # City cap; morning slot: per-city morning base x MORNING_CAP_MULT (above).
-  _cap = market_position_cap(row['City'], RUN_SLOT)
+  _cap = int(round(market_position_cap(row['City'], RUN_SLOT) * _wx_mult))
   _headroom = _cap - float(row['position']) - float(row['resting_order_count'])
   print(f"    Position:   held={row['position']}, resting={row['resting_order_count']}, "
         f"cap={_cap} (headroom={_headroom:g})")
   if MARKET_CASH_CAP_DOLLARS > 0:
-    print(f"    Cash:       filled=${_filled_cash:.2f} / ${MARKET_CASH_CAP_DOLLARS:.0f} cap "
-          f"(headroom=${MARKET_CASH_CAP_DOLLARS - _filled_cash:.2f})")
+    print(f"    Cash:       filled=${_filled_cash:.2f} / ${_cash_cap:.0f} cap "
+          f"(headroom=${_cash_cap - _filled_cash:.2f})")
 
   print(f"    Ladder (maker-only post_only; filters: bid<no_offer AND "
         f"no_bid−bid≥{_maker_buffer_mkt}c [{RUN_SLOT}]):")
@@ -2905,7 +2936,7 @@ for index, row in combined_table.iterrows():
   _run_placed_contracts = 0
   # Cash-cap accounting: potential buy cost of rungs placed this run. Added
   # to _filled_cash (fetched at Filter 4) so cumulative cost stays under
-  # MARKET_CASH_CAP_DOLLARS even if every order we place fills.
+  # _cash_cap (the market's cash cap) even if every order we place fills.
   _run_placed_cash = 0.0
   # Re-indexed sizing: ladder_mult scales by PLACEMENT order, not loop
   # index. Prevents the "ladder collapses to a single max-size deep
@@ -2929,7 +2960,8 @@ for index, row in combined_table.iterrows():
     # (see BAND_TILT_* above). Price-conditional, so only the rungs that
     # actually land in-band get the multiplier.
     band_mult = BAND_TILT_MULT if _band_tilt_lo <= bid_price <= BAND_TILT_HI_CENTS else 1.0
-    contracts = max(1, int(round(_base_contracts * night_size_mult * ladder_mult * city_mult * band_mult)))
+    contracts = max(1, int(round(_base_contracts * night_size_mult * ladder_mult * city_mult * band_mult
+                                 * _wx_mult)))
     # Edge = NO-side EV per $1 staked = (1 − P(yes)) − bid/100
     edge = (1.0 - yes_prob) - (bid_price / 100.0)
 
@@ -2969,10 +3001,10 @@ for index, row in combined_table.iterrows():
     # failures that broke the contract caps twice).
     _rung_cost = contracts * bid_price / 100.0
     if MARKET_CASH_CAP_DOLLARS > 0 and \
-       _filled_cash + _run_placed_cash + _rung_cost > MARKET_CASH_CAP_DOLLARS:
+       _filled_cash + _run_placed_cash + _rung_cost > _cash_cap:
       _rungs.append((i, bid_price, contracts, edge, 'SKIP',
                      f'cash cap (filled=${_filled_cash:.2f}+run=${_run_placed_cash:.2f}'
-                     f'+new=${_rung_cost:.2f}>${MARKET_CASH_CAP_DOLLARS:.0f})'))
+                     f'+new=${_rung_cost:.2f}>${_cash_cap:.0f})'))
       _skip_cnt["cash_cap"] += 1
       _skip_ct["cash_cap"] += contracts
       continue
@@ -3128,6 +3160,8 @@ for index, row in combined_table.iterrows():
           'effective_sigma': _safe_float(_eff_sigma),
           'sigma_source': str(_sigma_src) if _sigma_src else None,
           'is_wet': bool(_is_wet),
+          # rain-day sizing applied to this order (WET_SIZE_MULT / DRY_SIZE_MULT)
+          'wx_size_mult': float(_wx_mult),
           'yes_prob_legacy_sigma': _safe_float(row.get('yes_prob_legacy_sigma')),
           # 'evening' | 'morning' | 'west_late' — the west late-morning
           # test reads out on run_slot = 'west_late'.
@@ -3213,7 +3247,7 @@ for index, row in combined_table.iterrows():
       _reason = (f"every rung either crosses offer or fails the "
                  f"{_maker_buffer_mkt}c maker buffer")
     elif _skip_cnt["cash_cap"] == len(_rungs):
-      _reason = f"cash cap reached (${MARKET_CASH_CAP_DOLLARS:.0f}/market)"
+      _reason = f"cash cap reached (${_cash_cap:.0f}/market)"
     elif _skip_cnt["position_cap"] > 0 and _skip_cnt["order_failed"] == 0:
       _reason = "position cap reached"
     elif _skip_cnt["order_failed"] > 0:
@@ -3252,12 +3286,13 @@ for index, row in combined_table.iterrows():
       'size_arm_base_contracts': int(_base_contracts),
       'sigma_model': SIGMA_MODEL,
       'is_wet': bool(_is_wet),
+      'wx_size_mult': float(_wx_mult),
       # Cap state as the ladder found it
       'position_cap': int(_cap),
       'position_at_start': float(_initial_position),
       'resting_at_start': float(_initial_resting),
       'cap_headroom_contracts': float(_cap - _initial_position - _initial_resting),
-      'cash_cap_dollars': float(MARKET_CASH_CAP_DOLLARS),
+      'cash_cap_dollars': float(_cash_cap),
       'filled_cash_at_start': float(_filled_cash),
       # What the ladder did
       'n_rungs_considered': int(len(_rungs)),
@@ -3319,6 +3354,7 @@ if all_ladder_records:
         bigquery.SchemaField("size_arm_base_contracts", "INTEGER"),
         bigquery.SchemaField("sigma_model", "STRING"),
         bigquery.SchemaField("is_wet", "BOOLEAN"),
+        bigquery.SchemaField("wx_size_mult", "FLOAT"),
         bigquery.SchemaField("position_cap", "INTEGER"),
         bigquery.SchemaField("position_at_start", "FLOAT"),
         bigquery.SchemaField("resting_at_start", "FLOAT"),
