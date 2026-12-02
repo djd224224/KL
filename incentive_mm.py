@@ -53551,7 +53551,8 @@ class IncentiveMarketMaker:
                                 f"{n_why} stood aside on the strike (near / touched / early close / "
                                 f"decided); "
                                 + ", ".join(f"{k} {v.get('spot') or 0:,.2f} sigma "
-                                            f"{100 * (v.get('sigma') or 0):.2f}%/day"
+                                            f"{100 * (v.get('sigma_used') or 0):.2f}%/day "
+                                            f"({v.get('vol_src')})"
                                             for k, v in sorted(ix.items()) if v.get("spot"))
                                 + (f"; JUMP HOLD {', '.join(holds)}" if holds else "")
                                 + (f"; NO FAIR {', '.join(bad)}: {ix[bad[0]].get('err')}" if bad else "")
