@@ -18,9 +18,9 @@ perp trades 24/7 and tracks the index with a small basis (-0.15%..+0.06% at the 
 close, 11/13-11/18); the index itself only prints 09:30-16:00 ET on exchange days.
 
 THE MODEL (the crypto touch bot's, crypto_touch_mm.touch_prob, adapted to an index that
-only prints in regular hours). Daily vol from the perp's weekday 16:00 ET closes (1h candles,
-~7 months): 0.6 x EWMA(0.94) + 0.4 x the 90-day sd -- or, with VOL_SRC "implied", Cboe's VIX
-(S&P) / VXN (Nasdaq-100) close -- times its calibrated multiplier. That variance splits into
+only prints in regular hours). Daily vol: Cboe's VIX (S&P) / VXN (Nasdaq-100) close (VOL_SRC
+"implied", the default since 12/02) or the perp's weekday 16:00 ET closes (0.6 x EWMA(0.94) +
+0.4 x the 90-day sd of 1h candles) -- times its calibrated multiplier. That variance splits into
 the overnight gap (the measured share of 16:00 -> 09:00 ET moves, clamped 0.2-0.6) and the
 session. A Monte Carlo over the remaining sessions draws each gap and each session's close;
 within a session the touch is the Brownian bridge's (exp(-2ab/v)), so a session is monitored
@@ -110,17 +110,20 @@ VOL_WINDOW = 90
 # no shrink toward the long-run sd since the 12/02 calibration (0.25 was the crypto bot's;
 # on the S&P it was worse than none, and a 3-10 year long run worse still)
 VOL_SHRINK_W = _envf("IMM_INDEX_TOUCH_VOL_SHRINK_W", 1.0)
-# THE VOL SOURCE: "realized" (the perp's own closes x VOL_K) or "implied" (Cboe's VIX / VXN
-# daily close x IMPLIED_K; the better calibration, but Cboe's site terms limit its data to
-# personal non-commercial use and say it is not for trading -- Jack's call, so not the default).
-# An implied read older than IMPLIED_MAX_AGE_D days falls back to realized.
-VOL_SRC = os.environ.get("IMM_INDEX_TOUCH_VOL_SRC", "realized").strip().lower()
+# THE VOL SOURCE: "implied" (Cboe's VIX / VXN daily close x IMPLIED_K, the better calibration;
+# Jack 2026-12-02: "Yes, switch to VIX/VXN", told first that Cboe's site terms limit its data
+# to personal non-commercial use and say it is not for trading) or "realized" (the perp's own
+# closes x VOL_K). With no implied read, or one older than IMPLIED_MAX_AGE_D days, the fair
+# prices on realized; a failed read is retried every IMPLIED_RETRY_SECS (not every refresh,
+# so a Cboe outage cannot stall the refresher) and shows in the snapshot's errors.
+VOL_SRC = os.environ.get("IMM_INDEX_TOUCH_VOL_SRC", "implied").strip().lower()
 VOL_K = _envf("IMM_INDEX_TOUCH_VOL_K", 0.9)
 IMPLIED_K = _envf("IMM_INDEX_TOUCH_IMPLIED_K", 0.75)
 IMPLIED_URLS = {"SP500": "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv",
                 "NDX": "https://cdn.cboe.com/api/global/us_indices/daily_prices/VXN_History.csv"}
 IMPLIED_REFRESH_SECS = 6 * 3600
 IMPLIED_MAX_AGE_D = 4
+IMPLIED_RETRY_SECS = 600
 # the price drift a year (the calibration's best: +6%; 0 = driftless in price)
 DRIFT_ANNUAL = _envf("IMM_INDEX_TOUCH_DRIFT", 0.06)
 ON_SHARE_MIN, ON_SHARE_MAX = 0.2, 0.6
@@ -457,7 +460,7 @@ def _post(body: dict, timeout: float = 10.0):
         return json.load(r)
 
 
-def _get_text(url: str, timeout: float = 20.0) -> str:
+def _get_text(url: str, timeout: float = 10.0) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "index_touch_fair"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", errors="replace")
@@ -628,7 +631,8 @@ class IndexTouchWatch:
                     errors.append(f"{k} extremes: {type(e).__name__}: {str(e)[:80]}")
             self.ext_at = now_ts
         if VOL_SRC == "implied" and (now_ts - self.implied_at >= IMPLIED_REFRESH_SECS
-                                     or any(k not in self.implied for k in keys)):
+                                     or (any(k not in self.implied for k in keys)
+                                         and now_ts - self.implied_at >= IMPLIED_RETRY_SECS)):
             for k in keys:
                 try:
                     d_, v_ = parse_cboe_close(self.get_text(IMPLIED_URLS[k]))
@@ -637,6 +641,8 @@ class IndexTouchWatch:
                 except Exception as e:  # noqa: BLE001 -- keep the last read; it ages out
                     self.implied_err[k] = f"implied: {type(e).__name__}: {str(e)[:80]}"
             self.implied_at = now_ts
+        if VOL_SRC == "implied":
+            errors.extend(self.implied_err[k] for k in keys if k in self.implied_err)
         try:
             mids = fetch_mids(self.post)
         except Exception as e:  # noqa: BLE001 -- the reads age; the gate's TTL fails closed

@@ -9,6 +9,27 @@ from datetime import date, datetime, timedelta, timezone
 
 import index_touch_fair as f
 
+_REAL_GET_TEXT = f._get_text
+
+
+def _no_network(url, timeout=10.0):
+    raise OSError(f"network in a test: {url}")
+
+
+def setUpModule():
+    f._get_text = _no_network
+
+
+def tearDownModule():
+    f._get_text = _REAL_GET_TEXT
+
+
+def _cboe_fixture(url):
+    """Cboe's daily history file, closing VIX 19.26 / VXN 27.26 on Tue 12/01/2026."""
+    close = {f.IMPLIED_URLS["SP500"]: "19.26", f.IMPLIED_URLS["NDX"]: "27.26"}[url]
+    return "DATE,OPEN,HIGH,LOW,CLOSE" + chr(10) + f"12/01/2026,20,21,19,{close}" + chr(10)
+
+
 UTC = timezone.utc
 
 
@@ -235,7 +256,7 @@ class TestWatch(unittest.TestCase):
         hl.hourly = hl.hourly or _hourly(closes)
         return f.IndexTouchWatch(lambda path, params: {"markets": [m for m in markets
                                  if m["ticker"].startswith(params["series_ticker"] + "-")]},
-                                 post=hl)
+                                 post=hl, get_text=_cboe_fixture)
 
     def test_prices_and_the_stand_aside_reasons(self):
         ext_t = int((self.NOW - timedelta(hours=3)).timestamp() * 1000)      # 08:00 ET: no session
@@ -297,34 +318,64 @@ class TestWatch(unittest.TestCase):
 
     def test_the_sigma_source(self):
         from unittest import mock
-        hl = FakeHL(sp=7400.0)
         nl = chr(10)
         csv_ = {"SP500": "DATE,OPEN,HIGH,LOW,CLOSE" + nl + "12/01/2026,20,21,19,19.26" + nl,
                 "NDX": "DATE,OPEN,HIGH,LOW,CLOSE" + nl + "12/01/2026,28,29,27,27.26" + nl}
         urls = {u: k for k, u in f.IMPLIED_URLS.items()}
-        w = self._watch(hl, [_mk("KXINXMAXMON-26DEC31-770000", 7700)])
-        w.get_text = lambda u: csv_[urls[u]]
-        # the default: realized x VOL_K; no Cboe read at all
+        mk = [_mk("KXINXMAXMON-26DEC31-770000", 7700)]
+        t0 = self.NOW.timestamp()
+        # the default since 12/02 (Jack: "Yes, switch to VIX/VXN"): VIX x IMPLIED_K off Cboe's file
+        self.assertEqual(f.VOL_SRC, "implied")
         reads = []
+        w = self._watch(FakeHL(sp=7400.0), mk)
         w.get_text = lambda u: reads.append(u) or csv_[urls[u]]
-        snap = w.refresh(self.NOW.timestamp())
+        snap = w.refresh(t0)
         ix = snap["index"]["SP500"]
-        self.assertEqual(f.VOL_SRC, "realized")
-        self.assertAlmostEqual(ix["sigma_used"], round(f.VOL_K * w.vol["SP500"]["sigma"], 6))
+        self.assertAlmostEqual(ix["sigma_used"], round(f.IMPLIED_K * 19.26 / 100 / math.sqrt(252), 6))
+        self.assertIn("VIX 19.26", ix["vol_src"])
+        self.assertEqual(sorted(reads), sorted(f.IMPLIED_URLS.values()))     # one read an index
+        self.assertFalse(any("implied" in e for e in snap["errors"]))
+        # read again only after IMPLIED_REFRESH_SECS
+        w.refresh(t0 + 20)
+        self.assertEqual(len(reads), 2)
+        # a read older than IMPLIED_MAX_AGE_D days falls back to realized x VOL_K
+        later = (self.NOW + timedelta(days=f.IMPLIED_MAX_AGE_D + 2)).timestamp()
+        w.implied_at = later            # no re-read
+        ix = w.refresh(later)["index"]["SP500"]
         self.assertIn("realized", ix["vol_src"])
-        self.assertEqual(reads, [])
-        # implied: VIX x IMPLIED_K, read off Cboe's file
-        with mock.patch.object(f, "VOL_SRC", "implied"):
-            w2 = self._watch(FakeHL(sp=7400.0), [_mk("KXINXMAXMON-26DEC31-770000", 7700)])
-            w2.get_text = lambda u: csv_[urls[u]]
-            ix = w2.refresh(self.NOW.timestamp())["index"]["SP500"]
-            self.assertAlmostEqual(ix["sigma_used"], round(f.IMPLIED_K * 19.26 / 100 / math.sqrt(252), 6))
-            self.assertIn("VIX 19.26", ix["vol_src"])
-            # a read older than IMPLIED_MAX_AGE_D days falls back to realized
-            later = (self.NOW + timedelta(days=f.IMPLIED_MAX_AGE_D + 2)).timestamp()
-            w2.implied_at = later            # no re-read
-            ix = w2.refresh(later)["index"]["SP500"]
+        self.assertAlmostEqual(ix["sigma_used"], round(f.VOL_K * w.vol["SP500"]["sigma"], 6))
+        # a failed read: realized, the error in the snapshot, retried every IMPLIED_RETRY_SECS
+        # (not every 20 s refresh -- a Cboe outage must not stall the refresher)
+        calls = []
+
+        def down(u):
+            calls.append(u)
+            raise OSError("cboe down")
+        w3 = self._watch(FakeHL(sp=7400.0), mk)
+        w3.get_text = down
+        snap = w3.refresh(t0)
+        ix = snap["index"]["SP500"]
+        self.assertIn("realized", ix["vol_src"])
+        self.assertAlmostEqual(ix["sigma_used"], round(f.VOL_K * w3.vol["SP500"]["sigma"], 6))
+        self.assertTrue(any("implied: OSError" in e for e in snap["errors"]))
+        self.assertEqual(len(calls), 2)
+        w3.refresh(t0 + 20)
+        w3.refresh(t0 + f.IMPLIED_RETRY_SECS - 1)
+        self.assertEqual(len(calls), 2)
+        w3.get_text = lambda u: calls.append(u) or csv_[urls[u]]
+        snap = w3.refresh(t0 + f.IMPLIED_RETRY_SECS + 1)
+        self.assertEqual(len(calls), 4)
+        self.assertIn("VIX 19.26", snap["index"]["SP500"]["vol_src"])
+        self.assertFalse(any("implied" in e for e in snap["errors"]))
+        # IMM_INDEX_TOUCH_VOL_SRC=realized: realized x VOL_K and no Cboe read at all
+        with mock.patch.object(f, "VOL_SRC", "realized"):
+            reads2 = []
+            w2 = self._watch(FakeHL(sp=7400.0), mk)
+            w2.get_text = lambda u: reads2.append(u) or csv_[urls[u]]
+            ix = w2.refresh(t0)["index"]["SP500"]
+            self.assertAlmostEqual(ix["sigma_used"], round(f.VOL_K * w2.vol["SP500"]["sigma"], 6))
             self.assertIn("realized", ix["vol_src"])
+            self.assertEqual(reads2, [])
 
     def test_no_sigma_no_fair(self):
         hl = FakeHL()

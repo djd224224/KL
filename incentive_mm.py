@@ -24016,9 +24016,9 @@ def fx_event_wave_limits(ticker: str, now_ts: float) -> Optional[Tuple[int, int]
 # reads Hyperliquid's trade.xyz SP500 / XYZ100 perps and prices every open strike: the
 # crypto touch bot's model over the remaining regular sessions, overnight gaps monitored
 # only at the open (see the module). CALIBRATED 2026-12-02 on 1991-2026 S&P month-ends
-# (Jack: "Calibrate on index data"): realized daily vol x0.9, no shrink, +6%/yr drift
-# (IMM_INDEX_TOUCH_VOL_SRC=implied: Cboe VIX / VXN x0.75, the better fit, off pending
-# Cboe's terms).
+# (Jack: "Calibrate on index data"): Cboe's VIX / VXN close x0.75 (the better fit; Jack
+# 12/02: "Yes, switch to VIX/VXN") with a +6%/yr drift; realized daily vol x0.9, no shrink,
+# when Cboe's read is missing or over 4 days old (IMM_INDEX_TOUCH_VOL_SRC=realized forces it).
 #   STAND ASIDE (cancel, fail closed): no read; a strike the model does not price; a perp
 #     read older than INDEX_TOUCH_TTL_SECS; the index's jump hold (the perp moved > 0.35
 #     daily sigma inside 5 min: 5 min out); a weekday release window (08:25-08:40 and
@@ -53545,7 +53545,10 @@ class IncentiveMarketMaker:
                         ix = snap.get("index") or {}
                         holds = sorted(k for k, v in ix.items() if (v.get("hold_until") or 0) > time.time())
                         bad = sorted(k for k, v in ix.items() if v.get("err"))
-                        key = (n_ok, len(ents), n_why, tuple(holds), tuple(bad))
+                        # the vol source too: a switch to the realized fallback (or a new
+                        # day's VIX / VXN close) prints a line
+                        key = (n_ok, len(ents), n_why, tuple(holds), tuple(bad),
+                               tuple(str(v.get("vol_src")) for _k, v in sorted(ix.items())))
                         if last != key:
                             log(f"{self.tag} index-touch fair: {n_ok}/{len(ents)} strikes quotable, "
                                 f"{n_why} stood aside on the strike (near / touched / early close / "
