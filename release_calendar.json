@@ -146,7 +146,7 @@
     "usda_ams_pork_feature": {
       "name": "USDA AMS Weekly Grocery Store Pork Feature Activity",
       "url": "https://mymarketnews.ams.usda.gov/viewReport/2868",
-      "note": "Report 2868, a national weekly (KXMASHAM settles on its 12/18 issue; Jack 2026-12-01: 'Check when news comes out and stand down'). No schedule posted: it comes out Fridays, 10:52-12:54 ET over the 14 issues from 07/02 to 11/27 (the MMN archive's publish stamps, matching the PDFs' CreationDate and the files' Last-Modified to the second), Thursday 07/02 for the July 3 holiday. 11:00 = the early edge, so the 8 hours before cover the earliest print. Add the next Fridays (a holiday week moves it) if a later KXMASHAM week is quoted.",
+      "note": "Report 2868, a national weekly (KXMASHAM settles on its 12/18 issue; Jack 2026-12-01: 'Check when news comes out and stand down'). No schedule posted: it comes out Fridays, 10:52-12:54 ET over the 14 issues from 07/02 to 11/27 (the MMN archive's publish stamps, matching the PDFs' CreationDate and the files' Last-Modified to the second), Thursday 07/02 for the July 3 holiday. 11:00 = the early edge; the pause runs 60 min before it to 240 after, 10:00-15:00 ET = 1 hour before the earliest print to 2 hours after the latest (incentive_mm RELEASE_PAUSE_SOURCE_WINDOW_MIN; Jack 2026-12-02: 'why not narrow it further e.g. 1 hour before to 2 hours after?'). The four November issues printed 12:22-12:54. Add the next Fridays (a holiday week moves it) if a later KXMASHAM week is quoted.",
       "times_et": ["2026-12-04 11:00", "2026-12-11 11:00", "2026-12-18 11:00"]
     }
   }

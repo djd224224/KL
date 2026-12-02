@@ -45562,30 +45562,64 @@ class TestReleasePause(unittest.TestCase):
         self.assertEqual(f("USDA AMS National Weekly Chicken Wing report ams_3646"), ())
         self.assertEqual(f("ams_28680"), ())
 
-    def test_the_ham_market_stands_aside_8h_before_to_24h_after_each_friday(self):
-        """The repo calendar's Friday issues, under the live knobs (8h / 24h):
-        12/04 11:00 ET -> dark 03:00 ET Fri to 11:00 ET Sat, inside the
-        KXMASHAM-26DEC18 reward period (to 00:00 ET 12/06)."""
+    def test_the_ham_market_stands_aside_10_to_15_et_each_friday(self):
+        """The repo calendar's Friday issues (11:00 ET, the early edge of the
+        10:52-12:54 prints) under the live global knobs (8h / 24h): the
+        report's own window (Jack 2026-12-02: "1 hour before to 2 hours
+        after") darkens 12/04 10:00-15:00 ET only -- 1 hour before the
+        earliest print to 2 after the latest -- inside the KXMASHAM-26DEC18
+        reward period (to 00:00 ET 12/06). The kill switch puts it back on
+        the global 03:00 ET Fri to 11:00 ET Sat."""
         repo_cal = os.path.join(os.path.dirname(os.path.abspath(imm.__file__)),
                                 "release_calendar.json")
         with mock.patch.object(imm, "RELEASE_CALENDAR_FILE", repo_cal), \
                 mock.patch.object(imm, "RELEASE_PAUSE_BEFORE_MIN", 480), \
                 mock.patch.object(imm, "RELEASE_PAUSE_AFTER_MIN", 1440), \
+                mock.patch.object(imm, "RELEASE_PAUSE_SOURCE_WINDOWS", True), \
                 mock.patch.object(imm, "log"):
             cal = imm.load_release_calendar(force=True)
             name, times = cal["usda_ams_pork_feature"]
             self.assertEqual([t.astimezone(imm.ET).strftime("%a %m/%d %H:%M") for t in times],
                              ["Fri 12/04 11:00", "Fri 12/11 11:00", "Fri 12/18 11:00"])
             self.assertIn("bls_state", cal)           # the whole file still reads
+            self.assertEqual(imm.release_pause_window_min("usda_ams_pork_feature"), (60, 240))
+            self.assertEqual(imm.release_pause_window_min("bls_state"), (480, 1440))
             imm.note_release_sources("KXMASHAM", {"rules_primary": self.HAM})
             w = imm.series_release_window
             rel = self._utc(2026, 12, 4, 11, 0)
-            self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 4, 2, 59)))
-            self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 4, 3, 0)), (name, rel))
-            self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 4, 12, 54)), (name, rel))
-            self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 5, 10, 59)), (name, rel))
-            self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 5, 11, 0)))
-            self.assertLess(rel + timedelta(minutes=1440), imm.named_event_stop("KXMASHAM-26DEC18"))
+            self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 4, 9, 59)))
+            self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 4, 10, 0)), (name, rel))
+            self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 4, 10, 52)), (name, rel))   # earliest print
+            self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 4, 12, 54)), (name, rel))   # latest print
+            self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 4, 14, 59)), (name, rel))
+            self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 4, 15, 0)))
+            self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 5, 10, 59)))
+            self.assertLess(rel + timedelta(minutes=240), imm.named_event_stop("KXMASHAM-26DEC18"))
+            with mock.patch.object(imm, "RELEASE_PAUSE_SOURCE_WINDOWS", False):     # kill switch
+                self.assertEqual(imm.release_pause_window_min("usda_ams_pork_feature"), (480, 1440))
+                self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 4, 2, 59)))
+                self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 4, 3, 0)), (name, rel))
+                self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 5, 10, 59)), (name, rel))
+                self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 5, 11, 0)))
+
+    def test_a_source_window_is_its_own(self):        # global knobs patched to 30m / 3h
+        """A source on RELEASE_PAUSE_SOURCE_WINDOW_MIN gets its own window and
+        the others keep the global one, on one series citing both."""
+        imm.note_release_sources("KXTNTRANSEMP", {"rules_secondary": self.TN})
+        t = self._utc(2026, 11, 20, 10, 0)            # bls_state
+        w = imm.series_release_window
+        with mock.patch.dict(imm.RELEASE_PAUSE_SOURCE_WINDOW_MIN, {"bls_state": (5, 10)}), \
+                mock.patch.object(imm, "RELEASE_PAUSE_SOURCE_WINDOWS", True), \
+                mock.patch.object(imm, "log"):
+            self.assertIsNone(w("KXTNTRANSEMP", t - timedelta(minutes=6)))
+            self.assertEqual(w("KXTNTRANSEMP", t - timedelta(minutes=5)), ("BLS State", t))
+            self.assertEqual(w("KXTNTRANSEMP", t + timedelta(minutes=9)), ("BLS State", t))
+            self.assertIsNone(w("KXTNTRANSEMP", t + timedelta(minutes=11)))
+            nat = self._utc(2026, 11, 6, 8, 30)       # bls_empsit: the global 30m / 3h
+            self.assertEqual(w("KXTNTRANSEMP", nat - timedelta(minutes=29)),
+                             ("BLS Employment Situation", nat))
+            self.assertEqual(w("KXTNTRANSEMP", nat + timedelta(minutes=179)),
+                             ("BLS Employment Situation", nat))
 
     def test_the_window_runs_from_before_to_after(self):        # knobs patched to 30m / 3h
         imm.note_release_sources("KXTNTRANSEMP", {"rules_secondary": self.TN})

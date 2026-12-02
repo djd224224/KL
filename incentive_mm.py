@@ -3159,6 +3159,21 @@ def series_in_blackout(series: str, now_utc: datetime) -> bool:
 RELEASE_PAUSE = os.environ.get("IMM_RELEASE_PAUSE", "1") == "1"
 RELEASE_PAUSE_BEFORE_MIN = _env_float("IMM_RELEASE_PAUSE_BEFORE_MIN", 480)
 RELEASE_PAUSE_AFTER_MIN = _env_float("IMM_RELEASE_PAUSE_AFTER_MIN", 1440)
+# A SOURCE'S OWN WINDOW, (minutes before, minutes after) each of its calendar
+# times, in place of the 8 hours / 24 above. usda_ams_pork_feature (Jack
+# 2026-12-02, on KXMASHAM: "why not narrow it further e.g. 1 hour before to 2
+# hours after?"): the print lands 10:52-12:54 ET (14 issues 07/02-11/27; the
+# four November issues 12:22-12:54), so its calendar time is the 11:00 early
+# edge and the window runs 1 hour before the earliest print to 2 hours after
+# the latest: 10:00-15:00 ET, 5 hours dark on a print day against 32. 2 hours
+# after 11:00 (13:00) would resume 6 minutes after the latest print and quote
+# into any later one. Reward forgone: ~$0.35 an hour on its 5 quoted strikes
+# (the bot's estimate, 12/02). IMM_RELEASE_PAUSE_SOURCE_WINDOWS=0 puts every
+# source back on the global window.
+RELEASE_PAUSE_SOURCE_WINDOWS = os.environ.get("IMM_RELEASE_PAUSE_SOURCE_WINDOWS", "1") == "1"
+RELEASE_PAUSE_SOURCE_WINDOW_MIN: Dict[str, Tuple[float, float]] = {
+    "usda_ams_pork_feature": (60, 240),
+}
 RELEASE_CALENDAR_WARN_DAYS = _env_float("IMM_RELEASE_CALENDAR_WARN_DAYS", 35)
 RELEASE_CALENDAR_FILE = os.environ.get(
     "IMM_RELEASE_CALENDAR_FILE",
@@ -3351,6 +3366,15 @@ def load_release_calendar(force: bool = False) -> Dict[str, Tuple[str, List[date
     return _release_cal["sources"]
 
 
+def release_pause_window_min(source: str) -> Tuple[float, float]:
+    """(minutes before, minutes after) each release of `source` that its
+    markets stand aside: its own RELEASE_PAUSE_SOURCE_WINDOW_MIN, else the
+    global RELEASE_PAUSE_BEFORE_MIN / RELEASE_PAUSE_AFTER_MIN."""
+    if RELEASE_PAUSE_SOURCE_WINDOWS and source in RELEASE_PAUSE_SOURCE_WINDOW_MIN:
+        return RELEASE_PAUSE_SOURCE_WINDOW_MIN[source]
+    return RELEASE_PAUSE_BEFORE_MIN, RELEASE_PAUSE_AFTER_MIN
+
+
 def series_release_window(series: str, now_utc: datetime) -> Optional[Tuple[str, datetime]]:
     """(release name, release time UTC) while `series` is inside a release
     pause, else None."""
@@ -3358,10 +3382,10 @@ def series_release_window(series: str, now_utc: datetime) -> Optional[Tuple[str,
     if not srcs:
         return None
     cal = load_release_calendar()
-    before = timedelta(minutes=RELEASE_PAUSE_BEFORE_MIN)
-    after = timedelta(minutes=RELEASE_PAUSE_AFTER_MIN)
     hit = None
     for s in srcs:
+        b_min, a_min = release_pause_window_min(s)
+        before, after = timedelta(minutes=b_min), timedelta(minutes=a_min)
         name, times = cal.get(s, (s, []))
         last = times[-1] if times else None
         day = now_utc.astimezone(ET).strftime("%Y-%m-%d")
@@ -11056,9 +11080,10 @@ FORCE_EVENTS = frozenset(
 # (00:00 ET 12/06); the market closes 12/18 14:59Z on the 12/18 report. Its
 # stop is that period end, over the ticker date's 12/18. The global 5-90c
 # band: no band was asked for. Each Friday's issue of the report stands it
-# aside, 8 hours before to 24 after (Jack 2026-12-01: "Check when news comes
-# out and stand down"; the release pause, _NATIONAL_RELEASE_RULES): the
-# 12/04 issue falls inside the period.
+# aside, 10:00-15:00 ET (Jack 2026-12-01: "Check when news comes out and
+# stand down"; 12/02: "1 hour before to 2 hours after" -- of the 10:52-12:54
+# prints; the release pause, _NATIONAL_RELEASE_RULES and
+# RELEASE_PAUSE_SOURCE_WINDOW_MIN): the 12/04 issue falls inside the period.
 # KXEBOLACOUNTRY-JAN28 and KXH5N1COUNT-28JAN01 (Jack 2026-12-02: "quote
 # KXEBOLACOUNTRY-JAN28 and KXH5N1COUNT-28JAN01"): Kalshi Public Health series
 # on no allowlist, both 2027 events listed 12/02. Ebola: which of 20 countries
@@ -54170,6 +54195,10 @@ class IncentiveMarketMaker:
                 + ("; no dates yet: " + ", ".join(k for k, v in _cal.items() if not v[1])
                    if any(not v[1] for v in _cal.values()) else "")
                 + (f"; next {_nxt[0][1]} {_nxt[0][0].astimezone(ET):%m-%d %H:%M} ET" if _nxt else "")
+                + ("; own windows OFF (IMM_RELEASE_PAUSE_SOURCE_WINDOWS=0)"
+                   if not RELEASE_PAUSE_SOURCE_WINDOWS else
+                   "".join(f"; {k} {b:g}m before to {a:g}m after" for k, (b, a)
+                           in sorted(RELEASE_PAUSE_SOURCE_WINDOW_MIN.items())))
                 + "); series map from their market rules as they load")
         else:
             log("release pause: OFF (IMM_RELEASE_PAUSE=0)")
