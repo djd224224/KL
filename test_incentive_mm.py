@@ -54995,6 +54995,39 @@ class TestNamedEvents(unittest.TestCase):
         with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
             self.assertEqual(f("KXMASHAM", EV, base, close_time=close), base)
 
+    def test_ebola_and_h5n1_quote_x1_to_two_days_before_2027_ends(self):
+        """Jack 2026-12-02: "quote KXEBOLACOUNTRY-JAN28 and KXH5N1COUNT-28JAN01"
+        -- two Public Health series on no allowlist; x1 on the global 5-90c
+        band; out at 00:00 ET 12/30/2027."""
+        B = IncentiveMarketMaker
+        utc = timezone.utc
+        stop = datetime(2027, 12, 30, 5, 0, tzinfo=utc)
+        for ser, EV, T, other in (
+                ("KXEBOLACOUNTRY", "KXEBOLACOUNTRY-JAN28", "KXEBOLACOUNTRY-JAN28-UGA",
+                 "KXEBOLACOUNTRY-27-UGA"),
+                ("KXH5N1COUNT", "KXH5N1COUNT-28JAN01", "KXH5N1COUNT-28JAN01-A5",
+                 "KXH5N1COUNT-27JAN01-A5")):
+            with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+                for t in (T, EV):
+                    self.assertEqual(imm.named_event_of(t), EV, t)
+                    self.assertFalse(B._blocked(t), t)
+                    self.assertTrue(B._allowed(t), t)
+                # the 2026 event of the series is on no list
+                self.assertIsNone(imm.named_event_of(other))
+                self.assertFalse(B._allowed(other))
+                with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
+                    self.assertFalse(B._allowed(T))
+            self.assertEqual(imm.SERIES_OVERRIDES[ser].size_mult, 1.0)
+            self.assertEqual((imm.series_price_min(ser), imm.series_price_max(ser)),
+                             (imm.PRICE_MIN_CENTS, imm.PRICE_MAX_CENTS))
+            close = datetime(2028, 1, 1, 4, 59, tzinfo=utc)
+            f = imm.apply_series_cutoff_adjustments
+            self.assertEqual(f(ser, EV, imm.trade_cutoff_utc(EV, None, close),
+                               close_time=close), stop)
+            self.assertEqual(f(ser, EV, None, close_time=close), stop)
+            self.assertEqual(imm.named_event_stop(EV).astimezone(imm.ET).strftime(
+                "%Y-%m-%d %H:%M"), "2027-12-30 00:00")
+
     def test_the_weekly_is_1x_in_weekday_hours_8_to_20_et(self):
         """Jack 2026-11-30: "KX30YMORTW-26DEC03 should cutdown size to 1x
         during weekday hours 8am - 8pm" -- the whole size, Mon-Fri 08:00-19:59

@@ -11029,6 +11029,17 @@ FORCE_EVENTS = frozenset(
 # (00:00 ET 12/06); the market closes 12/18 14:59Z on the 12/18 report. Its
 # stop is that period end, over the ticker date's 12/18. The global 5-90c
 # band: no band was asked for.
+# KXEBOLACOUNTRY-JAN28 and KXH5N1COUNT-28JAN01 (Jack 2026-12-02: "quote
+# KXEBOLACOUNTRY-JAN28 and KXH5N1COUNT-28JAN01"): Kalshi Public Health series
+# on no allowlist, both 2027 events listed 12/02. Ebola: which of 20 countries
+# report an Ebola disease case before 2028 (the 2026 event's Kenya and
+# Nigeria already resolved early); H5N1: US human H5N1 cases reported in
+# 2027, 8 "above N" strikes (0-15). Programs 12/02 01:01Z to 12/06 05:00Z,
+# $80 an Ebola market and $100 an H5N1 strike a period. x1 (no multiple was
+# asked), the global 5-90c band (none asked). The stop is 00:00 ET 12/30/2027,
+# two days before the 2027 window ends (the franchise row's reading of an
+# end); the bot quotes them only while a program pays. Both resolve on news
+# (a reported case), any day: the toxic-flow halts are the guard.
 # IMM_NAMED_EVENTS=0 takes them all out (an env change = task-level restart).
 NAMED_EVENTS_ENABLE = os.environ.get("IMM_NAMED_EVENTS", "1") == "1"
 NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
@@ -11039,6 +11050,12 @@ NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
         3.0, datetime(2026, 12, 30, 5, 0, tzinfo=timezone.utc), 1, 99),
     "KXMASHAM-26DEC18": (
         2.0, datetime(2026, 12, 6, 5, 0, tzinfo=timezone.utc),
+        PRICE_MIN_CENTS, PRICE_MAX_CENTS),
+    "KXEBOLACOUNTRY-JAN28": (
+        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
+        PRICE_MIN_CENTS, PRICE_MAX_CENTS),
+    "KXH5N1COUNT-28JAN01": (
+        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
 }
 if NAMED_EVENTS_ENABLE:
