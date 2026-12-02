@@ -55016,16 +55016,17 @@ class TestNamedEvents(unittest.TestCase):
 
     def test_ebola_and_h5n1_quote_x1_to_two_days_before_2027_ends(self):
         """Jack 2026-12-02: "quote KXEBOLACOUNTRY-JAN28 and KXH5N1COUNT-28JAN01"
-        -- two Public Health series on no allowlist; x1 on the global 5-90c
-        band; out at 00:00 ET 12/30/2027."""
+        -- two Public Health series on no allowlist; x1; out at 00:00 ET
+        12/30/2027. Ebola on 1-99c ("Yes, widen to 1-99c": Thailand's 4.5c
+        mid sat under the 5c floor), H5N1 on the global 5-90c."""
         B = IncentiveMarketMaker
         utc = timezone.utc
         stop = datetime(2027, 12, 30, 5, 0, tzinfo=utc)
-        for ser, EV, T, other in (
+        for ser, EV, T, other, band in (
                 ("KXEBOLACOUNTRY", "KXEBOLACOUNTRY-JAN28", "KXEBOLACOUNTRY-JAN28-UGA",
-                 "KXEBOLACOUNTRY-27-UGA"),
+                 "KXEBOLACOUNTRY-27-UGA", (1, 99)),
                 ("KXH5N1COUNT", "KXH5N1COUNT-28JAN01", "KXH5N1COUNT-28JAN01-A5",
-                 "KXH5N1COUNT-27JAN01-A5")):
+                 "KXH5N1COUNT-27JAN01-A5", (imm.PRICE_MIN_CENTS, imm.PRICE_MAX_CENTS))):
             with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
                 for t in (T, EV):
                     self.assertEqual(imm.named_event_of(t), EV, t)
@@ -55037,8 +55038,7 @@ class TestNamedEvents(unittest.TestCase):
                 with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
                     self.assertFalse(B._allowed(T))
             self.assertEqual(imm.SERIES_OVERRIDES[ser].size_mult, 1.0)
-            self.assertEqual((imm.series_price_min(ser), imm.series_price_max(ser)),
-                             (imm.PRICE_MIN_CENTS, imm.PRICE_MAX_CENTS))
+            self.assertEqual((imm.series_price_min(ser), imm.series_price_max(ser)), band)
             close = datetime(2028, 1, 1, 4, 59, tzinfo=utc)
             f = imm.apply_series_cutoff_adjustments
             self.assertEqual(f(ser, EV, imm.trade_cutoff_utc(EV, None, close),

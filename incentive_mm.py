@@ -11040,6 +11040,9 @@ FORCE_EVENTS = frozenset(
 # two days before the 2027 window ends (the franchise row's reading of an
 # end); the bot quotes them only while a program pays. Both resolve on news
 # (a reported case), any day: the toxic-flow halts are the guard.
+# Ebola's band is 1-99c from 2026-12-02 (Jack: "Yes, widen to 1-99c", after
+# 19 of 20 countries quoted and Thailand, a 1/8c book with a 4.5c mid, sat
+# out under the global 5c floor); H5N1 keeps the global 5-90c.
 # IMM_NAMED_EVENTS=0 takes them all out (an env change = task-level restart).
 NAMED_EVENTS_ENABLE = os.environ.get("IMM_NAMED_EVENTS", "1") == "1"
 NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
@@ -11052,8 +11055,7 @@ NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
         2.0, datetime(2026, 12, 6, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
     "KXEBOLACOUNTRY-JAN28": (
-        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
-        PRICE_MIN_CENTS, PRICE_MAX_CENTS),
+        1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc), 1, 99),
     "KXH5N1COUNT-28JAN01": (
         1.0, datetime(2027, 12, 30, 5, 0, tzinfo=timezone.utc),
         PRICE_MIN_CENTS, PRICE_MAX_CENTS),
