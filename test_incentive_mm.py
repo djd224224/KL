@@ -40246,6 +40246,72 @@ class TestWxDayFillCap(unittest.TestCase):
                                  (cap, pos, sides))
 
 
+    def test_the_event_room_is_240_a_programmed_market(self):
+        # THE DAY SERIES' ROOM (Jack 2026-12-01: "Yes, raise it"): the 0-8 ET
+        # rung at x4 (240) fits a side on every city -- 12,240 a 51-city rain
+        # event, 5,520 a 23-city snow one -- where FAIR LEAD's 200 a market
+        # (10,200 / 4,600) trimmed the night rungs to ~200
+        self.assertEqual(imm.WX_DAY_EVENT_PER_MARKET, 60.0 * imm.WX_DAY_SIZE_MULT)
+        self.assertEqual(imm.WX_DAY_EVENT_PER_MARKET, 240.0)
+        self.assertIn("WX_DAY_EVENT_PER_MARKET", imm._CONFIG_CODE_KNOBS)
+        with mock.patch.object(imm, "log", lambda *a, **k: None):
+            self._write()
+        self.assertTrue(imm.wx_day_auto_series(self.S))
+        others = ("KXRAINWKND-26DEC05", "KXRAINELECTION-03NOV26")
+        saved = dict(imm.EVENT_PROGRAMMED_N)
+        self.addCleanup(lambda: (imm.EVENT_PROGRAMMED_N.clear(),
+                                 imm.EVENT_PROGRAMMED_N.update(saved)))
+        for mode in ("on", "off"):
+            with mock.patch.object(imm, "FAIR_LEAD_MODE", mode):
+                for n, room in ((51, 12240.0), (23, 5520.0)):
+                    imm.EVENT_PROGRAMMED_N.clear()
+                    imm.EVENT_PROGRAMMED_N.update({self.EV: n, **{e: n for e in others}})
+                    self.assertEqual(imm.event_cap_contracts(self.EV), room, (mode, n))
+                    # the weekend family and the named election-day rain keep
+                    # theirs
+                    for e in others:
+                        self.assertLess(imm.event_cap_contracts(e), room, (mode, n, e))
+                    # IMM_WX_DAY_EVENT_PER_MARKET=0: the room before it
+                    with mock.patch.object(imm, "WX_DAY_EVENT_PER_MARKET", 0.0):
+                        base = imm.event_cap_contracts(self.EV)
+                    self.assertLess(base, room, (mode, n))
+                # never under the other rules: a 3-market event keeps theirs
+                imm.EVENT_PROGRAMMED_N.clear()
+                imm.EVENT_PROGRAMMED_N.update({self.EV: 3})
+                with mock.patch.object(imm, "WX_DAY_EVENT_PER_MARKET", 0.0):
+                    base = imm.event_cap_contracts(self.EV)
+                self.assertEqual(imm.event_cap_contracts(self.EV), base, mode)
+                self.assertGreater(base, 3 * 240.0, mode)
+
+    def test_the_room_reaches_the_cycle(self):
+        # through a cycle on the fixture's one programmed city: with the older
+        # rules' room squeezed to 10 a side, the rungs rest 10; the day
+        # series' 240 a market rests the full rungs
+        pads = (imm.PAD_BID_CENTS, imm.PAD_ASK_CENTS)
+        rested = {}
+        for per in (0.0, 240.0):
+            with mock.patch.object(imm, "WX_DAY_EVENT_PER_MARKET", per), \
+                    mock.patch.object(imm, "FAIR_LEAD_EVENT_PER_MARKET", 10.0), \
+                    mock.patch.object(imm, "FAIR_LEAD_EVENT_CAP", 0.0), \
+                    mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1.0):
+                _clean_persist()
+                bot = self._bot()
+                with mock.patch.object(imm, "log", lambda *a, **k: None):
+                    self._write()
+                bot.run_cycle()
+                self.assertEqual(imm.EVENT_PROGRAMMED_N.get(self.EV), 1, per)
+                side = {}
+                for o in bot.state.sim_orders.values():
+                    if o["ticker"] == self.T and o["yes_price"] not in pads:
+                        side[o["book_side"]] = side.get(o["book_side"], 0.0) \
+                            + o["remaining_count"]
+                rested[per] = side
+        for s in ("bid", "ask"):
+            self.assertLessEqual(rested[0.0].get(s, 0.0), 10.0, rested)
+            self.assertGreater(rested[240.0].get(s, 0.0), 10.0, rested)
+            self.assertLessEqual(rested[240.0].get(s, 0.0), 240.0, rested)
+
+
 class TestOpenRouterFairLead(unittest.TestCase):
     """Jack 2026-10-30: "Yes, add it", on "Add the OpenRouter weekly ladder to
     the fair lead, standing down around the 00:00Z publish?". Fixture: the

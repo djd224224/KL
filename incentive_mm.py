@@ -3711,6 +3711,14 @@ def event_cap_contracts(event_ticker: str) -> float:
     # 180 can sit overnight"): PRECIP_DAYS_EVENT_CAP, ahead of FAIR LEAD's room
     if globals().get("precip_days_series", lambda s: False)(series):
         return globals()["PRECIP_DAYS_EVENT_CAP"]
+    # a rain / snow day series (THE DAY SERIES' ROOM, 2026-12-01):
+    # WX_DAY_EVENT_PER_MARKET for each of the event's programmed markets, never
+    # under what the rules below give it
+    wx_room = 0.0
+    if globals().get("WX_DAY_EVENT_PER_MARKET", 0) > 0 \
+            and globals().get("wx_day_auto_series", lambda s: False)(series):
+        wx_room = (globals()["WX_DAY_EVENT_PER_MARKET"]
+                   * EVENT_PROGRAMMED_N.get(event_ticker, 0))
     # a family that leads off its fair (2026-10-29, FAIR LEAD): room for the
     # leads, which take first call on it, beside the other markets' rungs --
     # FAIR_LEAD_EVENT_PER_MARKET for each of the event's programmed markets
@@ -3722,10 +3730,12 @@ def event_cap_contracts(event_ticker: str) -> float:
         return max(globals()["FAIR_LEAD_EVENT_CAP"],
                    globals()["FAIR_LEAD_EVENT_PER_MARKET"]
                    * EVENT_PROGRAMMED_N.get(event_ticker, 0),
-                   MAX_EVENT_CONTRACTS * applied_mention_mult(series))
+                   MAX_EVENT_CONTRACTS * applied_mention_mult(series),
+                   wx_room)
     # (a Zillow far month's x5 too: THE FAR MONTHS, home_far_mult)
-    return (MAX_EVENT_CONTRACTS * applied_mention_mult(series)
-            * globals().get("home_far_mult", lambda t: 1.0)(event_ticker))
+    return max(MAX_EVENT_CONTRACTS * applied_mention_mult(series)
+               * globals().get("home_far_mult", lambda t: 1.0)(event_ticker),
+               wx_room)
 
 
 # CORRELATED EXPOSURE GROUPS (Jack 2026-11-29: "build a mechanism more generally
@@ -17176,6 +17186,7 @@ _CONFIG_CODE_KNOBS = (
     "SNOW_DAY_FAIR_PRICE_MAX", "SNOW_DAY_LEAD",            # every snow day (2026-11-27)
     "WX_DAY_SIZE_MULT", "WX_DAY_FAIR_FROM_DAYS",           # rain + snow days (2026-12-01)
     "WX_DAY_FILL_CAP",                                     # their filled net 2,500 an event
+    "WX_DAY_EVENT_PER_MARKET",                             # their resting room 240 a market
     "RAIN_DAY_DAILY_DAYS",
     "RAIN_MONTHLY_ENABLE", "RAIN_MONTHLY_TOL_CENTS", "RAIN_MONTHLY_TTL_MIN",
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
@@ -21214,6 +21225,20 @@ RAIN_DAY_DAILY_DAYS = _env_int("IMM_RAIN_DAY_DAILY_DAYS", 1)
 # sweep that crosses the cap can still fill what rests at that moment.
 # IMM_WX_DAY_FILL_CAP=0 turns it off.
 WX_DAY_FILL_CAP = _env_float("IMM_WX_DAY_FILL_CAP", 2500.0)
+# THE DAY SERIES' ROOM (Jack 2026-12-01: "Yes, raise it", to raising the rain /
+# snow day events' resting room to 240 a market so the 0-8 ET rungs rest in
+# full). At x4 a day market rests 80 a side by day, 120 in the evening and 240
+# at 0-8 ET, but the event's room was FAIR LEAD's 200 a programmed market
+# (10,200 a 51-city rain event, 4,600 a 23-city snow one), split a side over
+# its markets -- so the night rungs rested ~200, not 240 (x3's 180 fit). The
+# room is now WX_DAY_EVENT_PER_MARKET for each programmed market: the 0-8 ET
+# rung (20 a side x3 hours) at the day series' size, 60 x WX_DAY_SIZE_MULT, so
+# it moves with the size -- 240 at x4: 12,240 a rain event, 5,520 a snow one.
+# Never under the FAIR LEAD room. The net position still uses up room (a book
+# 2,000 long leaves the bids 10,240), and WX_DAY_FILL_CAP still stops a side
+# at 2,500 filled. IMM_WX_DAY_EVENT_PER_MARKET=0 restores FAIR LEAD's room.
+WX_DAY_EVENT_PER_MARKET = _env_float("IMM_WX_DAY_EVENT_PER_MARKET",
+                                     60.0 * WX_DAY_SIZE_MULT)
 # event -> the side held off when last logged (+1 the bids, -1 the asks)
 _wx_day_cap_on: Dict[str, int] = {}
 
