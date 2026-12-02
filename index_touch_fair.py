@@ -19,19 +19,38 @@ close, 11/13-11/18); the index itself only prints 09:30-16:00 ET on exchange day
 
 THE MODEL (the crypto touch bot's, crypto_touch_mm.touch_prob, adapted to an index that
 only prints in regular hours). Daily vol from the perp's weekday 16:00 ET closes (1h candles,
-~7 months): 0.6 x EWMA(0.94) + 0.4 x the 90-day sd, shrunk toward the whole history's sd
-(sigma^2 = 0.25 raw^2 + 0.75 long-run^2: the crypto bot's VOL_SHRINK_W, its 2-year
-calibration's value -- NOT calibrated on indices). That variance splits into the overnight
-gap (the measured share of 16:00 -> 09:00 ET moves, clamped 0.2-0.6) and the session. A
-Monte Carlo over the remaining sessions draws each gap and each session's close; within a
-session the touch is the Brownian bridge's (exp(-2ab/v)), so a session is monitored
+~7 months): 0.6 x EWMA(0.94) + 0.4 x the 90-day sd -- or, with VOL_SRC "implied", Cboe's VIX
+(S&P) / VXN (Nasdaq-100) close -- times its calibrated multiplier. That variance splits into
+the overnight gap (the measured share of 16:00 -> 09:00 ET moves, clamped 0.2-0.6) and the
+session. A Monte Carlo over the remaining sessions draws each gap and each session's close;
+within a session the touch is the Brownian bridge's (exp(-2ab/v)), so a session is monitored
 continuously and a gap only at the open it lands on. Fixed draws (seeded per session count),
-so the fair is a smooth function of the perp. Driftless in price.
+so the fair is a smooth function of the perp. A price drift of DRIFT_ANNUAL a year.
+
+CALIBRATED 2026-12-02 (Jack: "Calibrate on index data") on the S&P 500, 1991-01 .. 2026-11:
+every close, strikes 0.5-10% either way, touched by a later close before the month's last
+(172,180 strike-days in 431 months; Cboe SPX closes + VIX; scratchpad idx_calib*.py). Brier,
+lower better, month-block bootstrap 95% CI against the 12/02 first version (0.1203):
+    realized, shrunk 0.25 to the long-run sd (first version)       0.1203
+    realized, no shrink, x0.9, +6%/yr drift   (VOL_SRC realized)  0.1172  -0.0029 [-0.0043, -0.0017]
+    VIX x0.75, +6%/yr drift                   (VOL_SRC implied)   0.1147  -0.0055 [-0.0069, -0.0040]
+    shrinking toward a 3- or 10-year sd                           0.123-0.132 (worse)
+Both new settings win in every era (1991-2007, 2008-2019, 2020-2026) and at every horizon
+(1-5, 6-12, 13-23 closes). Left over after it (measured): crash tails on the MIN side run
+~2x the model in its lowest bin (1.7-1.8% predicted, 3.1-3.9% realized) -- what the tail ask
+floor (TAIL_ASK_MULT) is for; far MAX tails run under it (14.8% predicted, 9.7-12.9%
+realized). The intraday part (bridge + gap share) checked on the perps' hourly candles,
+May-Nov 2026: realized intraday / close-only touches 1.19-1.32x, the model 1.19-1.22x. The
+Nasdaq-100 takes the S&P's multipliers (no long NDX high/low history here; VXN from 2009).
 
 THE GATE INPUTS per strike (incentive_mm.index_touch_gate decides; this module only prices):
     p         the fair at the perp now
     p_lo/hi   the fair over the perp +-SHOCK_SD sigmas of a SHOCK_MIN-minute move -- what
-              a quote resting through one slow bot cycle can be worth
+              a quote resting through one slow bot cycle can be worth. The move is MEASURED
+              by time of day (tod_block: the perp's mean 15-minute range in that block over
+              the last ~52 days, as a sd): on 10/12-12/01 the S&P's 15-min range ran 0.42%
+              in the 09:30 slot and ~0.10% overnight, so one flat sigma was too narrow at
+              the open and ~3x too wide at night.
     bid_max   floor(100 p_lo - EDGE_C)  (for a "min" strike p_lo is the fair at the HIGHER
               perp; always the lower of the two)
     ask_min   ceil(100 p_hi + EDGE_C), and on a tail (100 p < TAIL_FAIR_C) at least
@@ -88,11 +107,29 @@ N_PATHS = int(_envf("IMM_INDEX_TOUCH_PATHS", 2000))   # x2 antithetic
 EWMA_LAMBDA = 0.94
 VOL_BLEND_EWMA = 0.6
 VOL_WINDOW = 90
-VOL_SHRINK_W = _envf("IMM_INDEX_TOUCH_VOL_SHRINK_W", 0.25)
+# no shrink toward the long-run sd since the 12/02 calibration (0.25 was the crypto bot's;
+# on the S&P it was worse than none, and a 3-10 year long run worse still)
+VOL_SHRINK_W = _envf("IMM_INDEX_TOUCH_VOL_SHRINK_W", 1.0)
+# THE VOL SOURCE: "realized" (the perp's own closes x VOL_K) or "implied" (Cboe's VIX / VXN
+# daily close x IMPLIED_K; the better calibration, but Cboe's site terms limit its data to
+# personal non-commercial use and say it is not for trading -- Jack's call, so not the default).
+# An implied read older than IMPLIED_MAX_AGE_D days falls back to realized.
+VOL_SRC = os.environ.get("IMM_INDEX_TOUCH_VOL_SRC", "realized").strip().lower()
+VOL_K = _envf("IMM_INDEX_TOUCH_VOL_K", 0.9)
+IMPLIED_K = _envf("IMM_INDEX_TOUCH_IMPLIED_K", 0.75)
+IMPLIED_URLS = {"SP500": "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv",
+                "NDX": "https://cdn.cboe.com/api/global/us_indices/daily_prices/VXN_History.csv"}
+IMPLIED_REFRESH_SECS = 6 * 3600
+IMPLIED_MAX_AGE_D = 4
+# the price drift a year (the calibration's best: +6%; 0 = driftless in price)
+DRIFT_ANNUAL = _envf("IMM_INDEX_TOUCH_DRIFT", 0.06)
 ON_SHARE_MIN, ON_SHARE_MAX = 0.2, 0.6
-# direction multipliers on sigma (1.0 = none); a knob for the put skew if the books argue it
+# direction multipliers on sigma (1.0 = none); the drift takes the up / down asymmetry
 VOL_MULT = {"max": _envf("IMM_INDEX_TOUCH_VOL_MULT_MAX", 1.0),
             "min": _envf("IMM_INDEX_TOUCH_VOL_MULT_MIN", 1.0)}
+# a block's 15-minute sd is its mean 15m range / 1.596 (E[range] of a Brownian move =
+# sqrt(8/pi) sd); fewer candles than this in a block = the flat-sigma band
+PROFILE_MIN_CANDLES = 10
 SHOCK_SD = _envf("IMM_INDEX_TOUCH_SHOCK_SD", 2.0)
 SHOCK_MIN = _envf("IMM_INDEX_TOUCH_SHOCK_MIN", 3.0)
 EDGE_C = _envf("IMM_INDEX_TOUCH_EDGE_C", 1.0)
@@ -128,9 +165,15 @@ LIST_THROUGH = date(2027, 12, 31)
 FOMC_DAYS = frozenset(date.fromisoformat(d) for d in (
     "2026-01-28 2026-03-18 2026-04-29 2026-06-17 2026-07-29 2026-09-16 2026-10-28 "
     "2026-12-09").split())
-# weekday stand-aside windows, ET (start, end): the 08:30 data, the open, the 10:00 data
-RELEASE_WINDOWS = ((dtime(8, 25), dtime(8, 40)), (dtime(9, 25), dtime(9, 40)),
-                   (dtime(9, 55), dtime(10, 5)))
+# weekday stand-aside windows, ET (start, end). Measured 10/12-12/01 on the perps' 15m
+# candles (Jack 12/02: "why stand out when ..."): the 09:30 slot is the day's largest (S&P
+# mean 15-min range 0.42%, over 0.39% on 14 of 37 days; Nasdaq-100 0.75%, 30 of 37) and the
+# index's first prints realize the night's gap; the 08:30 slot is a scheduled jump (S&P
+# 0.22%, NDX 0.33% -- 2x the night around it, 9 of 37 NDX days over 0.39%) the bot's 20 s
+# read + cycle cannot outrun. The 10:00 window (09:55-10:05) is gone: its slot showed no bump
+# over the open's decay (0.32% vs 0.34% before and 0.29% after); the time-of-day band covers
+# it. FOMC: one statement in the sample, kept on judgment.
+RELEASE_WINDOWS = ((dtime(8, 25), dtime(8, 40)), (dtime(9, 25), dtime(9, 40)))
 FOMC_WINDOW = (dtime(13, 55), dtime(15, 0))
 
 
@@ -215,6 +258,39 @@ def release_window(t: datetime) -> Optional[str]:
     return None
 
 
+def tod_block(t: datetime) -> str:
+    """The time-of-day block the band's move is measured in (ET): exchange days split at the
+    data print, the open hour, the session, its last half hour and the evening; any other day
+    (weekend, holiday) is one block -- the perp trades on, the index does not."""
+    e = t.astimezone(ET)
+    if not trading_day(e.date()):
+        return "closed"
+    hm = e.hour * 60 + e.minute
+    for upto, name in ((4 * 60, "overnight"), (8 * 60 + 25, "pre"), (8 * 60 + 45, "data"),
+                       (9 * 60 + 30, "pre"), (10 * 60 + 30, "open"), (15 * 60 + 30, "mid"),
+                       (16 * 60, "close"), (20 * 60, "post")):
+        if hm < upto:
+            return name
+    return "overnight"
+
+
+def tod_profile(rows: List[dict]) -> Dict[str, dict]:
+    """{block: {sd15, n}} from 15m candles: each block's mean 15-minute range / 1.596 (the
+    Brownian E[range] = sqrt(8/pi) sd) -- MEASURED, the last ~52 days."""
+    acc: Dict[str, List[float]] = {}
+    for r in rows:
+        try:
+            o, h, lo = float(r["o"]), float(r["h"]), float(r["l"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if o <= 0 or h < lo:
+            continue
+        b = tod_block(datetime.fromtimestamp(int(r["t"]) / 1000.0, timezone.utc))
+        acc.setdefault(b, []).append((h - lo) / o)
+    return {b: {"sd15": (sum(v) / len(v)) / math.sqrt(8.0 / math.pi), "n": len(v)}
+            for b, v in acc.items() if len(v) >= PROFILE_MIN_CANDLES}
+
+
 # ---------------------------------------------------------------------------
 # vol
 # ---------------------------------------------------------------------------
@@ -292,9 +368,10 @@ def _draws(n_sessions: int, n_paths: int) -> np.ndarray:
 
 def touch_probs(spot: float, strikes: Iterable[float], direction: str, sigma: float,
                 on_share: float, sess: List[Tuple[float, float, bool]],
-                n_paths: int = N_PATHS) -> List[float]:
+                n_paths: int = N_PATHS, drift_d: float = 0.0) -> List[float]:
     """P(the index reaches each strike in the remaining sessions) from `spot`. A strike
-    already reached (at or through the spot) is 1."""
+    already reached (at or through the spot) is 1. drift_d: the PRICE drift a trading day
+    (0 = driftless in price), laid on each gap / session in its share of the day's variance."""
     ks = [float(k) for k in strikes]
     if not ks:
         return []
@@ -315,11 +392,12 @@ def touch_probs(spot: float, strikes: Iterable[float], direction: str, sigma: fl
     closes = np.empty((n, len(sess)))
     v_sess = np.empty(len(sess))
     for i, (gap_frac, hours, gapped) in enumerate(sess):
-        vg = on_share * var_d * gap_frac if gapped else 0.0
-        vs = (1.0 - on_share) * var_d * min(hours, SESSION_H) / SESSION_H
-        # driftless in price: log drift -v/2 (sign-flipped with the coordinates)
-        o = x + sgn * (-0.5 * vg) + math.sqrt(vg) * z[:, i, 0] if vg > 0 else x.copy()
-        c = o + sgn * (-0.5 * vs) + math.sqrt(vs) * z[:, i, 1] if vs > 0 else o.copy()
+        fg = on_share * gap_frac if gapped else 0.0
+        fs = (1.0 - on_share) * min(hours, SESSION_H) / SESSION_H
+        vg, vs = var_d * fg, var_d * fs
+        # log drift = price drift - v/2 (sign-flipped with the coordinates)
+        o = x + sgn * (drift_d * fg - 0.5 * vg) + math.sqrt(vg) * z[:, i, 0] if vg > 0 else x.copy()
+        c = o + sgn * (drift_d * fs - 0.5 * vs) + math.sqrt(vs) * z[:, i, 1] if vs > 0 else o.copy()
         opens[:, i], closes[:, i], v_sess[i] = o, c, max(vs, 1e-18)
         x = c
     for j, b in enumerate(bs):
@@ -334,9 +412,27 @@ def touch_probs(spot: float, strikes: Iterable[float], direction: str, sigma: fl
     return [float(min(1.0, max(0.0, v))) for v in out]
 
 
-def shock_frac(sigma: float) -> float:
-    """SHOCK_SD sigmas of a SHOCK_MIN-minute move, as a fraction of the index."""
+def shock_frac(sigma: float, sd15: Optional[float] = None) -> float:
+    """SHOCK_SD sigmas of a SHOCK_MIN-minute move, as a fraction of the index: from the time
+    of day's measured 15-minute sd when there is one, else the daily sigma spread flat over
+    the session."""
+    if sd15 and sd15 > 0:
+        return SHOCK_SD * sd15 * math.sqrt(SHOCK_MIN / 15.0)
     return SHOCK_SD * sigma * math.sqrt(SHOCK_MIN / (SESSION_H * 60.0))
+
+
+def parse_cboe_close(text: str) -> Tuple[date, float]:
+    """(date, close) of the last row of a Cboe daily index history CSV (DATE,OPEN,HIGH,LOW,
+    CLOSE with MM/DD/YYYY dates)."""
+    rows = [r for r in text.strip().splitlines() if r and r[0].isdigit()]
+    if not rows:
+        raise ValueError("no data rows")
+    f = rows[-1].split(",")
+    d = datetime.strptime(f[0], "%m/%d/%Y").date()
+    v = float(f[-1])
+    if not (3.0 <= v <= 200.0):
+        raise ValueError(f"implausible close {v}")
+    return d, v
 
 
 def limits(p: float, p_lo: float, p_hi: float) -> Tuple[int, int]:
@@ -359,6 +455,12 @@ def _post(body: dict, timeout: float = 10.0):
                                           "User-Agent": "index_touch_fair"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
+
+
+def _get_text(url: str, timeout: float = 20.0) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "index_touch_fair"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", errors="replace")
 
 
 def fetch_mids(post: Callable = None) -> Dict[str, float]:
@@ -426,16 +528,22 @@ class IndexTouchWatch:
 
     def __init__(self, get_json: Optional[Callable[[str, dict], dict]],
                  series: Callable[[], Iterable[str]] = lambda: SERIES,
-                 post: Optional[Callable] = None):
+                 post: Optional[Callable] = None,
+                 get_text: Optional[Callable[[str], str]] = None):
         self.get_json = get_json
         self.series_fn = series
         self.post = post or _post
+        self.get_text = get_text or _get_text
         self.meta_at = 0.0
         self.vol_at = 0.0
         self.ext_at = 0.0
+        self.implied_at = 0.0
         self.markets: List[dict] = []
         self.vol: Dict[str, dict] = {}
         self.vol_err: Dict[str, str] = {}
+        self.implied: Dict[str, dict] = {}        # key -> {date, close}
+        self.implied_err: Dict[str, str] = {}
+        self.profile: Dict[str, Dict[str, dict]] = {}
         self.ext: Dict[str, List[Tuple[float, float, float]]] = {}
         self.mid: Dict[str, dict] = {}
         self.hist: Dict[str, Deque[Tuple[float, float]]] = {}
@@ -477,6 +585,20 @@ class IndexTouchWatch:
         if lo > 0 and (px / lo - 1.0 > thr or 1.0 - px / hi > thr):
             self.hold_until[k] = now_ts + JUMP_HOLD_SECS
 
+    def _sigma_used(self, k: str, v: dict, now: datetime) -> Tuple[float, str]:
+        """(daily sigma the model prices on, its source): VIX / VXN x IMPLIED_K with VOL_SRC
+        "implied" and a read no older than IMPLIED_MAX_AGE_D days, else the realized sigma
+        x VOL_K."""
+        if VOL_SRC == "implied":
+            im = self.implied.get(k)
+            if im:
+                age = (now.astimezone(ET).date() - date.fromisoformat(im["date"])).days
+                if age <= IMPLIED_MAX_AGE_D:
+                    return (IMPLIED_K * im["close"] / 100.0 / math.sqrt(252.0),
+                            f"implied {'VIX' if k == 'SP500' else 'VXN'} {im['close']:.2f} "
+                            f"({im['date']}) x{IMPLIED_K:g}")
+        return VOL_K * float(v["sigma"]), f"realized x{VOL_K:g}"
+
     def refresh(self, now_ts: Optional[float] = None) -> dict:
         now_ts = time.time() if now_ts is None else now_ts
         now = datetime.fromtimestamp(now_ts, timezone.utc)
@@ -499,10 +621,22 @@ class IndexTouchWatch:
         if now_ts - self.ext_at >= EXTREME_REFRESH_SECS or any(k not in self.ext for k in keys):
             for k in keys:
                 try:
-                    self.ext[k] = session_extremes(fetch_candles(COINS[k], "15m", 52, self.post, now_ts))
+                    rows15 = fetch_candles(COINS[k], "15m", 52, self.post, now_ts)
+                    self.ext[k] = session_extremes(rows15)
+                    self.profile[k] = tod_profile(rows15)
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"{k} extremes: {type(e).__name__}: {str(e)[:80]}")
             self.ext_at = now_ts
+        if VOL_SRC == "implied" and (now_ts - self.implied_at >= IMPLIED_REFRESH_SECS
+                                     or any(k not in self.implied for k in keys)):
+            for k in keys:
+                try:
+                    d_, v_ = parse_cboe_close(self.get_text(IMPLIED_URLS[k]))
+                    self.implied[k] = {"date": d_.isoformat(), "close": v_}
+                    self.implied_err.pop(k, None)
+                except Exception as e:  # noqa: BLE001 -- keep the last read; it ages out
+                    self.implied_err[k] = f"implied: {type(e).__name__}: {str(e)[:80]}"
+            self.implied_at = now_ts
         try:
             mids = fetch_mids(self.post)
         except Exception as e:  # noqa: BLE001 -- the reads age; the gate's TTL fails closed
@@ -523,6 +657,12 @@ class IndexTouchWatch:
                       "hold_until": self.hold_until.get(k), "err": err,
                       **({key: (round(val, 6) if isinstance(val, float) else val)
                           for key, val in v.items()} if v else {})}
+            if v:
+                su, src = self._sigma_used(k, v, now)
+                blk = tod_block(now)
+                prof = (self.profile.get(k) or {}).get(blk) or {}
+                idx[k].update(sigma_used=round(su, 6), vol_src=src, block=blk,
+                              sd15=round(prof["sd15"], 6) if prof else None)
         mk: Dict[str, dict] = {}
         by_event: Dict[Tuple[str, str], List[dict]] = {}
         for m in self.markets:
@@ -538,7 +678,8 @@ class IndexTouchWatch:
                 for m in ms:
                     mk[m["ticker"]] = {"series": s, "err": ix["err"]}
                 continue
-            spot, sig = float(ix["spot"]), float(ix["sigma"]) * VOL_MULT.get(d, 1.0)
+            spot, sig = float(ix["spot"]), float(ix["sigma_used"]) * VOL_MULT.get(d, 1.0)
+            drift_d = DRIFT_ANNUAL / 252.0
             rows = []
             for m in ms:
                 kk = _strike(m, d)
@@ -551,15 +692,17 @@ class IndexTouchWatch:
             by_close: Dict[float, List[Tuple[dict, float, float]]] = {}
             for r in rows:
                 by_close.setdefault(r[2], []).append(r)
-            shock = shock_frac(sig)
+            shock = shock_frac(sig, ix.get("sd15"))
             ev_close = max((r[2] for r in rows), default=None)
             for ct, grp in by_close.items():
                 sess = sessions(now, datetime.fromtimestamp(ct, timezone.utc))
                 strikes = [g[1] for g in grp]
                 try:
-                    p0 = touch_probs(spot, strikes, d, sig, ix["on_share"], sess)
-                    pu = touch_probs(spot * math.exp(shock), strikes, d, sig, ix["on_share"], sess)
-                    pd = touch_probs(spot * math.exp(-shock), strikes, d, sig, ix["on_share"], sess)
+                    p0 = touch_probs(spot, strikes, d, sig, ix["on_share"], sess, drift_d=drift_d)
+                    pu = touch_probs(spot * math.exp(shock), strikes, d, sig, ix["on_share"], sess,
+                                     drift_d=drift_d)
+                    pd = touch_probs(spot * math.exp(-shock), strikes, d, sig, ix["on_share"], sess,
+                                     drift_d=drift_d)
                 except Exception as e:  # noqa: BLE001
                     for m, _k, _c in grp:
                         mk[m["ticker"]] = {"series": s, "err": f"price: {type(e).__name__}: {str(e)[:80]}"}
@@ -595,6 +738,9 @@ class IndexTouchWatch:
         self.snap = {
             "checked_ts": now_ts, "index": idx, "markets": mk, "errors": errors,
             "model": {"n_paths": 2 * N_PATHS, "vol_shrink_w": VOL_SHRINK_W, "vol_mult": VOL_MULT,
+                      "vol_src": VOL_SRC, "vol_k": VOL_K, "implied_k": IMPLIED_K,
+                      "drift_annual": DRIFT_ANNUAL, "release_windows": [
+                          f"{a:%H:%M}-{b:%H:%M}" for a, b in RELEASE_WINDOWS],
                       "shock_sd": SHOCK_SD, "shock_min": SHOCK_MIN, "edge_c": EDGE_C,
                       "near_pct": NEAR_PCT, "touch_tol_pct": TOUCH_TOL_PCT, "decided_p": DECIDED_P,
                       "touch_lookback_h": TOUCH_LOOKBACK_H,

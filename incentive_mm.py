@@ -24014,17 +24014,21 @@ def fx_event_wave_limits(ticker: str, now_ts: float) -> Optional[Tuple[int, int]
 # 03:30Z both perps sat 0.4% / 1% under Tuesday's close and the books still priced Tuesday.
 # index_touch_fair.py (refresher thread "index-touch-fair", every INDEX_TOUCH_REFRESH_SECS)
 # reads Hyperliquid's trade.xyz SP500 / XYZ100 perps and prices every open strike: the
-# crypto touch bot's model (blended daily vol shrunk to its long-run level) over the
-# remaining regular sessions, overnight gaps monitored only at the open (see the module).
+# crypto touch bot's model over the remaining regular sessions, overnight gaps monitored
+# only at the open (see the module). CALIBRATED 2026-12-02 on 1991-2026 S&P month-ends
+# (Jack: "Calibrate on index data"): realized daily vol x0.9, no shrink, +6%/yr drift
+# (IMM_INDEX_TOUCH_VOL_SRC=implied: Cboe VIX / VXN x0.75, the better fit, off pending
+# Cboe's terms).
 #   STAND ASIDE (cancel, fail closed): no read; a strike the model does not price; a perp
 #     read older than INDEX_TOUCH_TTL_SECS; the index's jump hold (the perp moved > 0.35
-#     daily sigma inside 5 min: 5 min out); a weekday release window (08:25-08:40,
-#     09:25-09:40, 09:55-10:05 ET; 13:55-15:00 ET on FOMC days); the perp within 0.3% of the
+#     daily sigma inside 5 min: 5 min out); a weekday release window (08:25-08:40 and
+#     09:25-09:40 ET, measured 12/02; 13:55-15:00 ET on FOMC days); the perp within 0.3% of the
 #     strike or through it; the perp's session high / low of the last 30 h within 0.25% of
 #     it (possibly touched); a close earlier than its event's (Kalshi closes a touched
 #     strike early); decided (fair > 97c); no side left.
 #   LIMITS: bids at most bid_max, asks at least ask_min -- the fair over a 2-sigma 3-minute
-#     perp move, 1c outside it, and a tail's ask (fair < 15c) at least twice the fair --
+#     perp move (that move MEASURED by time of day off the perp's 15-minute ranges), 1c
+#     outside it, and a tail's ask (fair < 15c) at least twice the fair --
 #     applied last to every rung (mort_cap_quotes), as the FX event gate's. No FAIR LEAD
 #     and no join-ahead under a cap (the gate owns those prices).
 # IMM_INDEX_TOUCH=0 takes the four families out of the allowlist (never quoted plain).

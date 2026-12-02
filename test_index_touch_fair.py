@@ -54,6 +54,20 @@ class TestCalendar(unittest.TestCase):
         self.assertIsNone(f.release_window(utc(2026, 12, 25, 13, 30)))           # Christmas
         self.assertIn("FOMC", f.release_window(utc(2026, 12, 9, 19, 10)))        # 14:10 ET 12/09
         self.assertIsNone(f.release_window(utc(2026, 12, 10, 19, 10)))
+        # no 10:00 window since the 12/02 measurement
+        self.assertIsNone(f.release_window(utc(2026, 12, 2, 15, 0)))             # 10:00 ET
+
+    def test_time_of_day_blocks(self):
+        b = f.tod_block
+        self.assertEqual(b(utc(2026, 12, 2, 13, 30)), "data")      # 08:30 ET
+        self.assertEqual(b(utc(2026, 12, 2, 14, 0)), "pre")        # 09:00 ET
+        self.assertEqual(b(utc(2026, 12, 2, 14, 45)), "open")      # 09:45 ET
+        self.assertEqual(b(utc(2026, 12, 2, 18, 0)), "mid")        # 13:00 ET
+        self.assertEqual(b(utc(2026, 12, 2, 20, 45)), "close")     # 15:45 ET
+        self.assertEqual(b(utc(2026, 12, 2, 23, 0)), "post")       # 18:00 ET
+        self.assertEqual(b(utc(2026, 12, 3, 3, 0)), "overnight")   # 22:00 ET
+        self.assertEqual(b(utc(2026, 12, 5, 16, 0)), "closed")     # Saturday
+        self.assertEqual(b(utc(2026, 12, 25, 16, 0)), "closed")    # Christmas
 
 
 class TestTouchProbs(unittest.TestCase):
@@ -93,6 +107,50 @@ class TestTouchProbs(unittest.TestCase):
         dn = f.touch_probs(100.0, [100.0 / 1.05], "min", 0.01, 0.3, self.S)[0]
         self.assertGreater(dn, up)
         self.assertLess(dn - up, 0.025)
+
+    def test_drift_lifts_highs_and_lowers_lows(self):
+        up0 = f.touch_probs(100.0, [104.0], "max", 0.01, 0.3, self.S)[0]
+        dn0 = f.touch_probs(100.0, [96.0], "min", 0.01, 0.3, self.S)[0]
+        up = f.touch_probs(100.0, [104.0], "max", 0.01, 0.3, self.S, drift_d=0.06 / 252)[0]
+        dn = f.touch_probs(100.0, [96.0], "min", 0.01, 0.3, self.S, drift_d=0.06 / 252)[0]
+        self.assertGreater(up, up0)
+        self.assertLess(dn, dn0)
+        self.assertLess(up - up0, 0.08)
+        # 0 drift is the first version, bit for bit
+        self.assertEqual(f.touch_probs(100.0, [104.0], "max", 0.01, 0.3, self.S, drift_d=0.0)[0], up0)
+
+    def test_the_band_follows_the_time_of_day(self):
+        # with a measured 15-minute sd the move is SHOCK_SD sds of a SHOCK_MIN-minute move;
+        # without one, the daily sigma spread flat over the session
+        self.assertAlmostEqual(f.shock_frac(0.01, 0.001), f.SHOCK_SD * 0.001 * math.sqrt(f.SHOCK_MIN / 15.0))
+        self.assertAlmostEqual(f.shock_frac(0.01), f.SHOCK_SD * 0.01 * math.sqrt(f.SHOCK_MIN / 390.0))
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("America/New_York")
+        rows = []
+        for day in range(1, 31):
+            dd = date(2026, 11, day)
+            if not f.trading_day(dd):
+                continue
+            for hh, mm, rng in ((9, 30, 0.004), (13, 0, 0.002), (22, 0, 0.001)):
+                t = datetime(2026, 11, day, hh, mm, tzinfo=et).astimezone(UTC)
+                rows.append({"t": int(t.timestamp() * 1000), "o": "100", "h": str(100 + 100 * rng),
+                             "l": "100", "c": "100"})
+        prof = f.tod_profile(rows)
+        k = math.sqrt(8.0 / math.pi)
+        self.assertAlmostEqual(prof["open"]["sd15"], 0.004 / k)
+        self.assertAlmostEqual(prof["mid"]["sd15"], 0.002 / k)
+        self.assertAlmostEqual(prof["overnight"]["sd15"], 0.001 / k)
+        self.assertNotIn("closed", prof)               # fewer than PROFILE_MIN_CANDLES
+
+    def test_cboe_close(self):
+        nl = chr(10)
+        d, v = f.parse_cboe_close("DATE,OPEN,HIGH,LOW,CLOSE" + nl + "11/30/2026,20,21,19,20.5" + nl
+                                  + "12/01/2026,21.37,21.41,19.10,19.26" + nl)
+        self.assertEqual((d, v), (date(2026, 12, 1), 19.26))
+        with self.assertRaises(ValueError):
+            f.parse_cboe_close("<html>denied</html>")
+        with self.assertRaises(ValueError):
+            f.parse_cboe_close("DATE,CLOSE" + nl + "12/01/2026,0.5" + nl)
 
     def test_limits(self):
         self.assertEqual(f.limits(0.40, 0.38, 0.42), (37, 43))
@@ -236,6 +294,37 @@ class TestWatch(unittest.TestCase):
         snap = w.refresh(t0 + 120)
         self.assertEqual(snap["markets"]["KXINXMAXMON-26DEC31-770000"]["spot_ts"], t0 + 60)
         self.assertTrue(any("perps" in e for e in snap["errors"]))
+
+    def test_the_sigma_source(self):
+        from unittest import mock
+        hl = FakeHL(sp=7400.0)
+        nl = chr(10)
+        csv_ = {"SP500": "DATE,OPEN,HIGH,LOW,CLOSE" + nl + "12/01/2026,20,21,19,19.26" + nl,
+                "NDX": "DATE,OPEN,HIGH,LOW,CLOSE" + nl + "12/01/2026,28,29,27,27.26" + nl}
+        urls = {u: k for k, u in f.IMPLIED_URLS.items()}
+        w = self._watch(hl, [_mk("KXINXMAXMON-26DEC31-770000", 7700)])
+        w.get_text = lambda u: csv_[urls[u]]
+        # the default: realized x VOL_K; no Cboe read at all
+        reads = []
+        w.get_text = lambda u: reads.append(u) or csv_[urls[u]]
+        snap = w.refresh(self.NOW.timestamp())
+        ix = snap["index"]["SP500"]
+        self.assertEqual(f.VOL_SRC, "realized")
+        self.assertAlmostEqual(ix["sigma_used"], round(f.VOL_K * w.vol["SP500"]["sigma"], 6))
+        self.assertIn("realized", ix["vol_src"])
+        self.assertEqual(reads, [])
+        # implied: VIX x IMPLIED_K, read off Cboe's file
+        with mock.patch.object(f, "VOL_SRC", "implied"):
+            w2 = self._watch(FakeHL(sp=7400.0), [_mk("KXINXMAXMON-26DEC31-770000", 7700)])
+            w2.get_text = lambda u: csv_[urls[u]]
+            ix = w2.refresh(self.NOW.timestamp())["index"]["SP500"]
+            self.assertAlmostEqual(ix["sigma_used"], round(f.IMPLIED_K * 19.26 / 100 / math.sqrt(252), 6))
+            self.assertIn("VIX 19.26", ix["vol_src"])
+            # a read older than IMPLIED_MAX_AGE_D days falls back to realized
+            later = (self.NOW + timedelta(days=f.IMPLIED_MAX_AGE_D + 2)).timestamp()
+            w2.implied_at = later            # no re-read
+            ix = w2.refresh(later)["index"]["SP500"]
+            self.assertIn("realized", ix["vol_src"])
 
     def test_no_sigma_no_fair(self):
         hl = FakeHL()
