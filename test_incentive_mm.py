@@ -39426,8 +39426,9 @@ class TestVercelFairLead(unittest.TestCase):
         # Jack 2026-12-01: "Yes, pull the lead" -- KXMOONVSPEND's leads lost $237
         # over 10/28-11/30 while its plain quoting made $29: it leads of neither
         # kind, still quoted in the family; its siblings keep leading
-        self.assertEqual(imm.LEAD_OFF_PULLED, ("KXMOONVSPEND",))
+        self.assertEqual(imm.LEAD_OFF_PULLED, ("KXMOONVSPEND", "KXWEEKSNUM1"))
         self.assertIn("KXMOONVSPEND", imm.LEAD_OFF_SERIES)
+        self.assertIn("KXWEEKSNUM1", imm.LEAD_OFF_SERIES)
         self.assertTrue(set(imm.LEAD_OFF_SERIES) >= {"KXTOKENUSE", "KXANTHSHARE"})
         self.assertIn("KXMOONVSPEND", imm.VERCEL_SERIES)
         bot = IncentiveMarketMaker(client=FakeClient(), live=False)
@@ -39445,6 +39446,16 @@ class TestVercelFairLead(unittest.TestCase):
         mlad = [f"{mev}-T4P7", f"{mev}-T5P8"]
         bot._ladders.update({t: mlad for t in mlad})
         self.assertIsNone(bot._lead_source(moon))                 # neither fair nor ladder
+        # Jack 2026-12-01: "Pull its leads" -- KXWEEKSNUM1's ladder (Choosin'
+        # Texas "at least 2 weeks at #1 in December" bought 200 @ 28c, now 5c)
+        wev = "KXWEEKSNUM1-68DEC26B-CHO"
+        weeks = dataclasses.replace(meta, ticker=f"{wev}-2", event_ticker=wev,
+                                    series="KXWEEKSNUM1")
+        wlad = [f"{wev}-1", f"{wev}-2", f"{wev}-3"]
+        bot._ladders.update({t: wlad for t in wlad})
+        self.assertIsNone(bot._lead_source(weeks))
+        with mock.patch.object(imm, "LEAD_OFF_SERIES", ("KXTOKENUSE",)):
+            self.assertEqual(bot._lead_source(weeks), "comp")     # its ladder, unpulled
 
     def test_t19_8s_walls_lead_both_sides(self):
         # 200 at 17c takes 96.8% of the bid side over the 6,837 at 7c (16c

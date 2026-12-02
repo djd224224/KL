@@ -31153,8 +31153,19 @@ COMP_LEAD_SKIP: Tuple[str, ...] = tuple(
 # Keeping it ran about -$208 net. Dropping the series makes $0. No lead makes about
 # +$27 (MODELLED: the lead hours at the non-lead $0.025/h and fill rate). The other
 # Vercel series' leads pay (KXDEEPVREQ +$419, KXOPENVSPEND +$144 ...), so they stay.
-# IMM_LEAD_OFF_SERIES, when set, replaces the whole list (this one included).
-LEAD_OFF_PULLED: Tuple[str, ...] = ("KXMOONVSPEND",)
+# KXWEEKSNUM1 (Billboard Hot 100 weeks at #1, an open-scan graduate) joined it the
+# same day (Jack 2026-12-01: "Pull its leads", after "why is 'choosin texas weeks at
+# #1' quoted and hows it doing?"). Over 10/28-11/30, valued 12/01:
+#   leading: +$23 of reward and two fills, -$48 = -$25. Nearly all of it is one
+#     ladder lead: Choosin' Texas "at least 2 weeks at #1 in December" bought 200
+#     @ 28c at 21:13 ET 11/19 in a 28/84c book, now 5c.
+#   quoting outside its leads: +$115 of reward and 23 fills, -$37 = +$78.
+# The series as a whole is +$53: Taylor Swift +$57, GTA 6 +$33, Choosin' Texas -$37.
+# No lead models about +$9 for the 373 lead hours (the non-lead rates) against the
+# -$25 kept. That rests on ONE fill: thin evidence, and Jack's call. The series
+# keeps quoting.
+# IMM_LEAD_OFF_SERIES, when set, replaces the whole list (these included).
+LEAD_OFF_PULLED: Tuple[str, ...] = ("KXMOONVSPEND", "KXWEEKSNUM1")
 LEAD_OFF_SERIES: Tuple[str, ...] = tuple(
     p.strip() for p in os.environ.get(
         "IMM_LEAD_OFF_SERIES", ",".join(["KXTOKENUSE", _DEFAULT_OR_SHARE_SERIES,
