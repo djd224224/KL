@@ -36552,6 +36552,21 @@ class TestElectionHeadcountPause(unittest.TestCase):
         with mock.patch.object(imm, "ELECTION_ALLOW", False):
             self.assertFalse(hc(self.HC))
 
+    def test_a_senate_majority_leader_named_senmaj(self):
+        # Jack 2026-12-02: "Yes, add it to the 3h pause" -- KXNYSENMAJ, the New
+        # York State Senate's next Majority Leader, an Elections-category
+        # member the MAJLEAD pattern missed
+        hc = imm.election_headcount_series
+        imm.ELECTION_EXTRA_SERIES.update({"KXNYSENMAJ", "KXSENMAJLEAVE", "KXSENMAJORITY",
+                                          "KXNYSENMAJRUN"})
+        self.assertTrue(hc("KXNYSENMAJ"))
+        self.assertTrue(any(p.fullmatch("KXSENMAJ") for p in imm.ELECTION_HEADCOUNT_PATTERNS))
+        for s in ("KXSENMAJLEAVE", "KXSENMAJORITY", "KXNYSENMAJRUN"):
+            self.assertFalse(hc(s), s)                  # the full match, never *RUN
+        self.assertIn("KXNYSENMAJ", imm.election_headcount_members())
+        imm.ELECTION_EXTRA_SERIES.discard("KXNYSENMAJ")
+        self.assertFalse(hc("KXNYSENMAJ"))              # only an election-family member
+
     def test_a_paused_vote_quotes_nothing_until_its_pause_ends(self):
         a = IncentiveMarketMaker._allowed
         far, past = "2099-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00"

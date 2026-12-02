@@ -14156,6 +14156,11 @@ def record_politics_news_out(path: str, series: str, entry: dict) -> bool:
 # plus any election-family series whose name fits ELECTION_HEADCOUNT_PATTERNS
 # (a *VOTES count, never *POPVOTE*; a Speaker, a whip, a chamber's majority or
 # minority leader; a chamber president; never a "will X run" *RUN series).
+# A senate's majority leader named *SENMAJ joined 2026-12-02 (Jack: "Yes, add
+# it to the 3h pause", of KXNYSENMAJ, the New York State Senate's next
+# Majority Leader, a conference vote, then the floor: MAJLEAD missed it).
+# Kalshi's 17,277 series then held two such names, KXSENMAJ (named above too)
+# and KXNYSENMAJ; the full match keeps KXSENMAJLEAVE / KXSENMAJORITY out.
 # IMM_POLITICS_NEWS_KEEP=S exempts one series (Jack's word);
 # IMM_ELECTION_HEADCOUNT_NEWS=0 turns the pauses off; IMM_POLITICS_NEWS_GUARD=0
 # turns the whole rule off; IMM_ELECTION_HEADCOUNT_PAUSE_H sets the length.
@@ -14179,7 +14184,7 @@ ELECTION_HEADCOUNT_PATTERNS = tuple(
     re.compile(p.strip()) for p in os.environ.get(
         "IMM_ELECTION_HEADCOUNT_PATTERNS",
         r"(?!.*POPVOTE)(?!.*RUN$)KX[A-Z0-9]*VOTES,"
-        r"(?!.*RUN$)KX[A-Z0-9]*(SPEAKER|WHIP|MAJLEAD|MINLEAD)[0-9]*,"
+        r"(?!.*RUN$)KX[A-Z0-9]*(SPEAKER|WHIP|MAJLEAD|MINLEAD|SENMAJ)[0-9]*,"
         r"KX[A-Z]*(CHAMBERPRES|SENATEPRES)").split(",") if p.strip())
 
 
