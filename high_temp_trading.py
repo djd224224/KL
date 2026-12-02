@@ -516,10 +516,48 @@ CITY_COORDS = dict(cities)
 # Kill switch: WEST_LATE_ENABLED=false (the workflow reads the repo variable
 # KXHIGH_WEST_LATE_ENABLED, so it flips without a deploy) -- late runs then
 # exit without touching anything.
+#
+# CUTOFFS PINNED TO UTC (Jack 2026-12-02: "pin the cutoffs to UTC now").
+# The cutoffs used to follow the local clock, so when DST ended on
+# 2026-11-01 every one of them moved an hour later against the sun and the
+# day's temperature curve (09:05 CST = 15:05 UTC = 10:05 CDT). In November
+# that extra hour lost -$496 on 7,628 day-of contracts (-6.5c/ct, 59% hit
+# vs a 52% break-even) -- all of November's day-of loss -- while the
+# summer's last hour before the cutoff earned +5.0c (Sep-Oct). Every day-of
+# cutoff is now held at the UTC time it has in summer (the zone's daylight
+# offset, all year):
+#   East + Louisville  09:05 CDT = 14:05 UTC = 08:05 CST
+#   everyone else      10:05 CDT = 15:05 UTC = 09:05 CST
+#   west-late 10:05 local: Pacific 17:05 UTC (09:05 PST in winter),
+#   Denver 16:05 UTC, Phoenix 17:05 UTC (no DST, so unchanged).
+# Summer is unchanged by construction; DST's return (2027-03-14) needs no
+# change. The run-slot hours (the late-run start, the evening base hours)
+# are read on the same pinned clock, because every trigger is fixed UTC
+# (cron-job.org): 14:07 UTC is the late slot and 01:02 / 04:02 UTC the base
+# evening runs all year. Kill switch: DAYOF_CUTOFF_CLOCK=local (repo
+# variable KXHIGH_DAYOF_CUTOFF_CLOCK) puts the local-clock cutoffs and slot
+# hours back without a deploy.
 # =====================================================================
 CT_TZ = pytz.timezone('US/Central')
 
-# Regular day-of cutoff, as a CT hour at :05. East = 09:05 CT = 10:05 ET.
+DAYOF_CUTOFF_CLOCK = os.environ.get("DAYOF_CUTOFF_CLOCK", "utc").strip().lower()
+CUTOFF_PINNED = DAYOF_CUTOFF_CLOCK != "local"
+
+
+def _summer_clock(tz, year):
+    """`tz` held at its July (daylight) UTC offset all year, as a fixed zone.
+    With DAYOF_CUTOFF_CLOCK=local, `tz` itself (the old local clock)."""
+    if not CUTOFF_PINNED:
+        return tz
+    off = tz.localize(datetime(year, 7, 1, 12)).utcoffset()
+    return pytz.FixedOffset(int(off.total_seconds() // 60))
+
+
+# The clock the run-slot hours below are read on: CT's summer clock (UTC-5).
+_slot_hour = central_time.astimezone(_summer_clock(CT_TZ, central_time.year)).hour
+
+# Regular day-of cutoff, as an hour at :05 on CT's summer clock.
+# East = 09:05 CDT = 10:05 EDT = 14:05 UTC.
 _CITY_CUTOFF_HOUR = {
     "New York City": 9, "Philadelphia": 9, "Miami": 9, "Atlanta": 9,
     "Washington DC": 9, "Boston": 9,
@@ -534,9 +572,10 @@ WEST_LATE_TZ = {
     "Phoenix": "America/Phoenix",   # MST all year: 2h behind CT in summer, 1h in winter
     "Denver": "America/Denver",
 }
-WEST_LATE_CUTOFF_LOCAL = (10, 5)
-# A day run starting at or after this CT hour is a late run whatever
-# triggered it: it may only touch west cities, under the late cutoff.
+WEST_LATE_CUTOFF_LOCAL = (10, 5)   # on the city's summer clock (see above)
+# A day run starting at or after this hour (CT summer clock: 14:00 UTC) is a
+# late run whatever triggered it: it may only touch west cities, under the
+# late cutoff.
 WEST_LATE_START_HOUR_CT = 9
 DAYOF_MIN_LEAD_MIN = int(os.environ.get("DAYOF_MIN_LEAD_MIN", "20"))
 
@@ -556,7 +595,7 @@ if _slot_env == "west_late":
     RUN_SLOT = "west_late"          # the scheduled late run, however late it fires
 elif variable == 1:
     RUN_SLOT = "evening"
-elif central_time.hour >= WEST_LATE_START_HOUR_CT:
+elif _slot_hour >= WEST_LATE_START_HOUR_CT:
     RUN_SLOT = "west_late"
 else:
     RUN_SLOT = "morning"
@@ -566,8 +605,9 @@ _TARGET_DATE = (central_time + timedelta(days=variable)).date()
 
 
 def _dayof_cutoff(city):
-    """Aware datetime at which this run's orders on `city` must be gone.
-    Day runs only; evening runs keep their 01:59 CT expiry."""
+    """Aware datetime (in the city's own zone) at which this run's orders on
+    `city` must be gone: h:m on the zone's summer clock, i.e. a fixed UTC
+    time all year. Day runs only; evening runs keep their 01:59 CT expiry."""
     if RUN_SLOT == "west_late" and city in WEST_LATE_TZ:
         tz = pytz.timezone(WEST_LATE_TZ[city])
         h, m = WEST_LATE_CUTOFF_LOCAL
@@ -575,7 +615,8 @@ def _dayof_cutoff(city):
         tz = CT_TZ
         h, m = _CITY_CUTOFF_HOUR.get(city, 10), 5
     d = _TARGET_DATE
-    return tz.localize(datetime(d.year, d.month, d.day, h, m))
+    clock = _summer_clock(tz, d.year)
+    return clock.localize(datetime(d.year, d.month, d.day, h, m)).astimezone(tz)
 
 
 def _city_trades_this_run(city):
@@ -593,14 +634,16 @@ def _city_trades_this_run(city):
 ACTIVE_CITIES = [c for c in CITY_COORDS if _city_trades_this_run(c)]
 cities = {c: CITY_COORDS[c] for c in ACTIVE_CITIES}
 
-print(f"\n[SLOT] {RUN_SLOT} (variable={variable}, {central_time.strftime('%H:%M')} CT"
+print(f"\n[SLOT] {RUN_SLOT} (variable={variable}, {central_time.strftime('%H:%M %Z')}"
       f"{', KXHIGH_RUN_SLOT=' + _slot_env if _slot_env else ''}) - "
-      f"trading {len(ACTIVE_CITIES)}/{len(CITY_COORDS)} cities")
+      f"trading {len(ACTIVE_CITIES)}/{len(CITY_COORDS)} cities; cutoffs "
+      f"{'pinned to UTC' if CUTOFF_PINNED else 'on the LOCAL clock (DAYOF_CUTOFF_CLOCK=local)'}")
 if RUN_SLOT != "evening":
     for _c in ACTIVE_CITIES:
         _co = _dayof_cutoff(_c)
         print(f"  {_c:<15} orders expire {_co.strftime('%H:%M %Z')} "
-              f"({_co.astimezone(CT_TZ).strftime('%H:%M')} CT)")
+              f"({_co.astimezone(CT_TZ).strftime('%H:%M %Z')}, "
+              f"{_co.astimezone(pytz.UTC).strftime('%H:%M')} UTC)")
 if not ACTIVE_CITIES:
     print(f"  nothing to trade (west_late enabled={WEST_LATE_ENABLED}, "
           f"evening enabled={EVENING_ENABLED}); "
@@ -641,7 +684,9 @@ if not ACTIVE_CITIES:
 # evening run quotes it (19:02-23:02 CT, hourly; nothing rests past ~00:02).
 # NIGHT_PILOT_PROPORTION (default 1.0) below 1 brings back a sticky control
 # arm, by a hash salted with NIGHT_PILOT_NAME: control is quoted only on the
-# base runs (EVENING_BASE_HOURS_CT, 20:02 and 23:02) and rests to 01:59 CT,
+# base runs (EVENING_BASE_HOURS_CT, 20:02 and 23:02 on CT's summer clock =
+# the 01:02 / 04:02 UTC triggers all year; see CUTOFFS PINNED TO UTC) and
+# rests to 01:59 CT,
 # and a run at any other evening hour (an extra run) cancels and quotes the
 # fresh markets only. 0 = the old night on every market, plus extra runs
 # that do nothing. NIGHT_PILOT_ENABLED=false turns it all off: every market
@@ -655,7 +700,7 @@ NIGHT_PILOT_PROPORTION = float(os.environ.get("NIGHT_PILOT_PROPORTION", "1.0"))
 EVENING_BASE_HOURS_CT = {int(h) for h in os.environ.get("EVENING_BASE_HOURS_CT", "20,23").split(",")
                          if h.strip()}
 NIGHT_PILOT_ACTIVE = NIGHT_PILOT_ENABLED and RUN_SLOT == "evening"
-EXTRA_NIGHT_RUN = RUN_SLOT == "evening" and central_time.hour not in EVENING_BASE_HOURS_CT
+EXTRA_NIGHT_RUN = RUN_SLOT == "evening" and _slot_hour not in EVENING_BASE_HOURS_CT
 
 
 def night_arm(market_ticker):
@@ -686,7 +731,8 @@ if RUN_SLOT == "evening":
 if EXTRA_NIGHT_RUN and not NIGHT_PILOT_ACTIVE:
     # An off-hour evening trigger with fresh quotes off. Before them only
     # the base hours ran, so this hour does what it did then: nothing.
-    print(f"  {central_time.strftime('%H:%M')} CT is not a base evening hour "
+    print(f"  {central_time.strftime('%H:%M %Z')} (hour {_slot_hour} on CT's summer clock) "
+          f"is not a base evening hour "
           f"{sorted(EVENING_BASE_HOURS_CT)} and the night pilot is off; exiting")
     write_run_row("start", variable=int(variable), central_time_hour=int(central_time.hour),
                   run_slot=RUN_SLOT)
@@ -1635,7 +1681,9 @@ if variable == 0:
     _today_ct = _now_ct.date()
     _forecast_max_by_city = dict(zip(combined_table['City'], combined_table['Average']))
     for _city, _coords in cities.items():
-        # CT hour of the cutoff: 9/10 normally, 11-12 for a west-late run.
+        # CT clock hour of the cutoff (the NWS peak hour is on the CT clock
+        # too): 9/10 in summer, 8/9 in winter (cutoffs pinned to UTC);
+        # 10-12 for a west-late run.
         _cutoff = _dayof_cutoff(_city).astimezone(CT_TZ).hour
         # cities dict gets redefined 3x in this file. By the time we reach
         # here, _coords can be either a tuple (lat, lon) or a dict
@@ -2525,6 +2573,7 @@ write_run_row(
     run_slot=RUN_SLOT,
     wet_size_mult=float(WET_SIZE_MULT),
     dry_size_mult=float(DRY_SIZE_MULT),
+    dayof_cutoff_clock="utc" if CUTOFF_PINNED else "local",
 )
 
 orders_placed = 0

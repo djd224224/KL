@@ -119,6 +119,11 @@ jobs:
         # KXHIGH_WET_SIZE_MULT / KXHIGH_DRY_SIZE_MULT override; both 1.0 = off.
         WET_SIZE_MULT: ${{ vars.KXHIGH_WET_SIZE_MULT || '1.25' }}
         DRY_SIZE_MULT: ${{ vars.KXHIGH_DRY_SIZE_MULT || '0.75' }}
+        # Day-of cutoffs pinned to UTC (Jack 2026-12-02: "pin the cutoffs to
+        # UTC now"): 14:05 UTC East + Louisville, 15:05 UTC the rest, all
+        # year (09:05 / 10:05 CDT, 08:05 / 09:05 CST). Repo variable
+        # KXHIGH_DAYOF_CUTOFF_CLOCK=local puts the local-clock cutoffs back.
+        DAYOF_CUTOFF_CLOCK: ${{ vars.KXHIGH_DAYOF_CUTOFF_CLOCK || 'utc' }}
       run: |
         set -o pipefail
         python high_temp_trading.py 2>&1 | tee run.log

@@ -4,8 +4,9 @@
 high_temp_trading.py talks to Kalshi on import, so -- like
 test_high_temp_sizing.py -- this lifts the pilot's block out of the source and
 executes it. What it pins down:
-  - evening runs at 20 and 23 CT are base runs (both arms); any other evening
-    hour is an extra run that quotes the fresh arm only;
+  - evening runs at 20 and 23 on CT's summer clock (the 01:02 / 04:02 UTC
+    triggers, all year: test_high_temp_run_slot) are base runs (both arms);
+    any other evening hour is an extra run that quotes the fresh arm only;
   - every evening market is fresh by default; NIGHT_PILOT_PROPORTION < 1
     brings back a sticky control arm;
   - a fresh market's evening order expires 60 minutes after placement (or at
@@ -39,7 +40,8 @@ class _Sys:
 
 
 def night(hour, slot="evening", env=None):
-    """Execute the pilot's block for a run at `hour` CT in `slot` under `env`;
+    """Execute the pilot's block for a run at `hour` on CT's summer clock (the
+    bot's `_slot_hour`, from its RUN SLOT block) in `slot` under `env`;
     returns (globals, write_run_row calls); a no-op exit raises _Exit."""
     with open(SRC, encoding="utf-8") as f:
         src = f.read()
@@ -48,6 +50,7 @@ def night(hour, slot="evening", env=None):
     calls = []
     g = {"os": os, "hashlib": hashlib, "RUN_SLOT": slot, "variable": 1 if slot == "evening" else 0,
          "central_time": pytz.timezone("US/Central").localize(datetime(2026, 11, 2, hour, 2)),
+         "_slot_hour": hour,
          "write_run_row": lambda *a, **k: calls.append((a, k)), "datetime": datetime,
          "pytz": pytz, "sys": _Sys}
     clean = {k: v for k, v in os.environ.items()
@@ -119,6 +122,7 @@ class TestNightPilot(unittest.TestCase):
         rows = []
         g = {"os": os, "hashlib": hashlib, "RUN_SLOT": "evening", "variable": 1,
              "central_time": pytz.timezone("US/Central").localize(datetime(2026, 11, 2, 22, 2)),
+             "_slot_hour": 22,    # an off hour on CT's summer clock
              "write_run_row": lambda *a, **k: rows.append((a, k)), "datetime": datetime,
              "pytz": pytz, "sys": _Sys}
         with mock.patch.dict(os.environ, {"NIGHT_PILOT_ENABLED": "false"}):

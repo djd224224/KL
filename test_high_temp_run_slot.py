@@ -6,7 +6,10 @@ against a fake clock. What it pins down:
   - morning runs trade every city; evening runs only with EVENING_ENABLED=true (off since 2026-11-09);
   - day-run orders expire at the city's own cutoff, never tomorrow;
   - a late run touches only the west cities, until 10:05 LOCAL, across DST;
-  - the late run is a no-op when disabled, too late, or fired after 14:00 CT.
+  - the late run is a no-op when disabled, too late, or fired after 14:00 CT;
+  - every cutoff, and the run-slot hours, sit at a fixed UTC time all year
+    (Jack 2026-12-02: "pin the cutoffs to UTC now"); DAYOF_CUTOFF_CLOCK=local
+    puts the local clock back.
 
     python -m unittest test_high_temp_run_slot
 """
@@ -87,10 +90,11 @@ class RunSlotTest(unittest.TestCase):
 
     def test_winter_first_morning_run_expires_today_not_tomorrow(self):
         # 10:02 UTC = 04:02 CST: the old code rolled these to tomorrow 01:59.
+        # Pinned to UTC, Chicago's cutoff is 15:05 UTC = 09:05 CST in winter.
         g = run_block(_real_datetime(2026, 11, 10, 4, 2))
         self.assertEqual(g["RUN_SLOT"], "morning")
         cut = g["_dayof_cutoff"]("Chicago").astimezone(CT)
-        self.assertEqual((cut.day, cut.hour, cut.minute), (10, 10, 5))
+        self.assertEqual((cut.day, cut.hour, cut.minute), (10, 9, 5))
 
     def test_late_morning_run_skips_cities_near_their_cutoff(self):
         g = run_block(_real_datetime(2026, 9, 29, 8, 50))   # East cutoff 09:05 CT
@@ -109,7 +113,17 @@ class RunSlotTest(unittest.TestCase):
         self.assertEqual(ct["Denver"], "11:05")         # 10:05 MDT
 
     def test_scheduled_late_run_winter(self):
+        # Pinned to UTC: 10:05 on each city's summer clock.
         g = run_block(_real_datetime(2026, 11, 10, 8, 7), {"KXHIGH_RUN_SLOT": "west_late"})
+        self.assertEqual(set(g["ACTIVE_CITIES"]), WEST)
+        ct = {c: g["_dayof_cutoff"](c).astimezone(CT).strftime("%H:%M") for c in WEST}
+        self.assertEqual(ct["Seattle"], "11:05")        # 17:05 UTC = 09:05 PST
+        self.assertEqual(ct["Phoenix"], "11:05")        # 10:05 MST, no DST: unchanged
+        self.assertEqual(ct["Denver"], "10:05")         # 16:05 UTC = 09:05 MST
+
+    def test_scheduled_late_run_winter_local_clock(self):
+        g = run_block(_real_datetime(2026, 11, 10, 8, 7),
+                      {"KXHIGH_RUN_SLOT": "west_late", "DAYOF_CUTOFF_CLOCK": "local"})
         self.assertEqual(set(g["ACTIVE_CITIES"]), WEST)
         ct = {c: g["_dayof_cutoff"](c).astimezone(CT).strftime("%H:%M") for c in WEST}
         self.assertEqual(ct["Seattle"], "12:05")        # 10:05 PST
@@ -162,6 +176,115 @@ class RunSlotTest(unittest.TestCase):
         g = run_block(_real_datetime(2026, 11, 9, 9, 7), {"KXHIGH_RUN_SLOT": "west_late"})
         self.assertEqual(g["RUN_SLOT"], "west_late")
         self.assertIn("Los Angeles", g["ACTIVE_CITIES"])
+
+
+
+def ct_at_utc(y, mo, d, h, mi):
+    """Naive CT wall time of a UTC instant (what run_block takes)."""
+    u = pytz.UTC.localize(_real_datetime(y, mo, d, h, mi))
+    return u.astimezone(CT).replace(tzinfo=None)
+
+
+def _night_block():
+    """NIGHT block from NIGHT_PILOT_NAME through EXTRA_NIGHT_RUN."""
+    src = _read_src()
+    start = src.index('NIGHT_PILOT_NAME = "night_fresh_60min"')
+    end = src.index("EXTRA_NIGHT_RUN = ", start)
+    end = src.index("\n", end) + 1
+    return src[start:end]
+
+
+def run_night(now_ct, env=None):
+    g = run_block(now_ct, env)
+    exec(compile(_night_block(), SRC, "exec"), g)
+    return g
+
+
+class PinnedCutoffTest(unittest.TestCase):
+    """Jack 2026-12-02: "pin the cutoffs to UTC now". The CT-clock cutoffs
+    moved an hour later against the sun when DST ended on 2026-11-01; that
+    extra hour lost -$496 in November (-6.5c/ct)."""
+
+    # Morning runs at the fixed 10:02 / 12:02 UTC triggers, across both DST changes.
+    DAYS = [(2026, 7, 15), (2026, 9, 29), (2026, 10, 31),
+            (2026, 11, 1),     # DST ends 02:00 that morning
+            (2026, 11, 2), (2026, 11, 10), (2026, 12, 25), (2027, 1, 15),
+            (2027, 3, 13),
+            (2027, 3, 14),     # DST returns 02:00 that morning
+            (2027, 3, 15), (2027, 6, 1)]
+
+    def _utc(self, g, city):
+        return g["_dayof_cutoff"](city).astimezone(pytz.UTC)
+
+    def test_cutoffs_are_the_same_utc_time_all_year(self):
+        for y, mo, d in self.DAYS:
+            for hhmm in ((10, 2), (12, 2)):
+                g = run_block(ct_at_utc(y, mo, d, *hhmm))
+                self.assertEqual(g["RUN_SLOT"], "morning", (y, mo, d))
+                self.assertEqual(set(g["ACTIVE_CITIES"]), set(g["CITY_COORDS"]))
+                for c in g["ACTIVE_CITIES"]:
+                    u = self._utc(g, c)
+                    want = (14, 5) if c in EAST else (15, 5)
+                    self.assertEqual((u.date(), (u.hour, u.minute)),
+                                     (_real_datetime(y, mo, d).date(), want), (c, y, mo, d))
+
+    def test_winter_cutoffs_on_the_ct_clock(self):
+        g = run_block(_real_datetime(2026, 11, 10, 4, 2))
+        ny = g["_dayof_cutoff"]("New York City")
+        chi = g["_dayof_cutoff"]("Chicago")
+        self.assertEqual(ny.astimezone(CT).strftime("%H:%M %Z"), "08:05 CST")
+        self.assertEqual(chi.strftime("%H:%M %Z"), "09:05 CST")   # printed in its own zone
+        # The pre-trade peak check reads the CT hour of the cutoff.
+        self.assertEqual((ny.astimezone(CT).hour, chi.astimezone(CT).hour), (8, 9))
+
+    def test_summer_is_unchanged(self):
+        for env in ({}, {"DAYOF_CUTOFF_CLOCK": "local"}):
+            g = run_block(_real_datetime(2026, 9, 29, 5, 2), env)
+            for c in g["ACTIVE_CITIES"]:
+                cut = g["_dayof_cutoff"](c).astimezone(CT)
+                self.assertEqual((cut.hour, cut.minute), ((9 if c in EAST else 10), 5), (c, env))
+
+    def test_kill_switch_puts_the_local_clock_back(self):
+        for val in ("local", "LOCAL", " Local "):
+            g = run_block(_real_datetime(2026, 11, 10, 4, 2), {"DAYOF_CUTOFF_CLOCK": val})
+            self.assertFalse(g["CUTOFF_PINNED"])
+            self.assertEqual(self._utc(g, "New York City").strftime("%H:%M"), "15:05")
+            self.assertEqual(self._utc(g, "Chicago").strftime("%H:%M"), "16:05")
+        for val in ("utc", "", "nonsense"):
+            g = run_block(_real_datetime(2026, 11, 10, 4, 2), {"DAYOF_CUTOFF_CLOCK": val})
+            self.assertTrue(g["CUTOFF_PINNED"], val)
+
+    def test_winter_late_morning_run_skips_cities_near_their_cutoff(self):
+        # 13:50 UTC: 08:50 CDT in summer, 07:50 CST in winter -- same answer.
+        for d in ((2026, 9, 29), (2026, 11, 10)):
+            g = run_block(ct_at_utc(*d, 13, 50))
+            self.assertEqual(g["RUN_SLOT"], "morning", d)
+            self.assertFalse(EAST & set(g["ACTIVE_CITIES"]), d)   # 14:05 UTC is 15 min away
+            self.assertIn("Chicago", g["ACTIVE_CITIES"])
+
+    def test_the_1407_utc_slot_is_the_late_run_all_year(self):
+        # Unlabeled run at 14:07 UTC: 09:07 CDT / 08:07 CST.
+        for d in ((2026, 9, 29), (2026, 11, 10), (2027, 1, 15)):
+            g = run_block(ct_at_utc(*d, 14, 7))
+            self.assertEqual(g["RUN_SLOT"], "west_late", d)
+            self.assertEqual(set(g["ACTIVE_CITIES"]), WEST, d)
+        g = run_block(ct_at_utc(2026, 11, 10, 14, 7), {"DAYOF_CUTOFF_CLOCK": "local"})
+        self.assertEqual(g["RUN_SLOT"], "morning")              # the old winter behaviour
+
+    def test_evening_base_runs_are_the_0102_and_0402_utc_triggers_all_year(self):
+        env = {"EVENING_ENABLED": "true"}
+        for d in ((2026, 9, 30), (2026, 11, 11), (2027, 1, 16)):
+            base = [run_night(ct_at_utc(*d, h, 2), env) for h in (1, 4)]
+            extra = [run_night(ct_at_utc(*d, h, 2), env) for h in (0, 2, 3)]
+            for g in base:
+                self.assertEqual(g["RUN_SLOT"], "evening", d)
+                self.assertFalse(g["EXTRA_NIGHT_RUN"], d)
+            for g in extra:
+                self.assertEqual(g["RUN_SLOT"], "evening", d)
+                self.assertTrue(g["EXTRA_NIGHT_RUN"], d)
+        # Local clock: in winter 01:02 UTC is 19:02 CST, an "extra" run.
+        g = run_night(ct_at_utc(2026, 11, 11, 1, 2), dict(env, DAYOF_CUTOFF_CLOCK="local"))
+        self.assertTrue(g["EXTRA_NIGHT_RUN"])
 
 
 if __name__ == "__main__":
