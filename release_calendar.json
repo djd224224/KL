@@ -142,6 +142,12 @@
                    "2027-01-26 09:00", "2027-02-23 09:00", "2027-03-30 09:00", "2027-04-27 09:00",
                    "2027-05-25 09:00", "2027-06-29 09:00", "2027-07-27 09:00", "2027-08-31 09:00",
                    "2027-09-28 09:00", "2027-10-26 09:00", "2027-11-30 09:00", "2027-12-28 09:00"]
+    },
+    "usda_ams_pork_feature": {
+      "name": "USDA AMS Weekly Grocery Store Pork Feature Activity",
+      "url": "https://mymarketnews.ams.usda.gov/viewReport/2868",
+      "note": "Report 2868, a national weekly (KXMASHAM settles on its 12/18 issue; Jack 2026-12-01: 'Check when news comes out and stand down'). No schedule posted: it comes out Fridays, 10:52-12:54 ET over the 14 issues from 07/02 to 11/27 (the MMN archive's publish stamps, matching the PDFs' CreationDate and the files' Last-Modified to the second), Thursday 07/02 for the July 3 holiday. 11:00 = the early edge, so the 8 hours before cover the earliest print. Add the next Fridays (a holiday week moves it) if a later KXMASHAM week is quoted.",
+      "times_et": ["2026-12-04 11:00", "2026-12-11 11:00", "2026-12-18 11:00"]
     }
   }
 }

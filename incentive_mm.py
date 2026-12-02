@@ -3228,6 +3228,17 @@ _AGENCY_RELEASE_RULES = (            # (source, agency or None, the report's wor
     ("fhfa_hpi", _FHFA_RE, re.compile(r"House Price Index|\bHPI\b")),
 )
 _SUBNATIONAL_RE = re.compile(_US_STATE_RE.pattern + r"|\bCBSA\b|\bmetropolitan\b|\bformation\b")
+# NATIONAL reports, named one by one -- no state needed (Jack 2026-12-01, on
+# KXMASHAM-26DEC18 quoted at x2: "Check when news comes out and stand
+# down"). USDA AMS's Weekly Grocery Store Pork Feature Activity (report 2868)
+# comes out Fridays, 10:52-12:54 ET over its 14 issues 07/02-11/27; KXMASHAM
+# settles on the 12/18 issue's half-ham price, and each Friday's issue before
+# it prints the same price for the week then ending -- the number its
+# strikes trade on. A national print is otherwise left out (above).
+_NATIONAL_RELEASE_RULES = (          # (source, the report's words)
+    ("usda_ams_pork_feature",
+     re.compile(r"Grocery Store Pork Feature Activity|\bams_2868\b", re.I)),
+)
 _SERIES_RELEASE_SOURCES: Dict[str, Tuple[str, ...]] = {}
 _release_cal: dict = {"checked": 0.0, "files": {}, "sources": {}}
 _release_warned: Dict[str, str] = {}             # source -> ET day of its last warning
@@ -3238,7 +3249,8 @@ def release_sources_from_rules(text: str) -> Tuple[str, ...]:
     BLS series -> the State release and the Employment Situation; a metro one
     adds the Metropolitan release; BLS QCEW -> its quarterly release; a state
     statistic from USDA NASS, EIA, Census or FHFA -> that agency's report
-    (_AGENCY_RELEASE_RULES)."""
+    (_AGENCY_RELEASE_RULES); a national report named in
+    _NATIONAL_RELEASE_RULES -> its source, with or without a state."""
     out: List[str] = []
     for st, area in _BLS_SM_RE.findall(text or ""):
         if st == "00":
@@ -3258,6 +3270,7 @@ def release_sources_from_rules(text: str) -> Tuple[str, ...]:
     if _SUBNATIONAL_RE.search(text or ""):
         out += [src for src, agency, words in _AGENCY_RELEASE_RULES
                 if (agency is None or agency.search(text)) and words.search(text)]
+    out += [src for src, words in _NATIONAL_RELEASE_RULES if words.search(text or "")]
     return tuple(dict.fromkeys(out))
 
 
@@ -11042,7 +11055,10 @@ FORCE_EVENTS = frozenset(
 # period ($115 a strike, target 1,000) runs 12/02 00:01Z to 12/06 05:00Z
 # (00:00 ET 12/06); the market closes 12/18 14:59Z on the 12/18 report. Its
 # stop is that period end, over the ticker date's 12/18. The global 5-90c
-# band: no band was asked for.
+# band: no band was asked for. Each Friday's issue of the report stands it
+# aside, 8 hours before to 24 after (Jack 2026-12-01: "Check when news comes
+# out and stand down"; the release pause, _NATIONAL_RELEASE_RULES): the
+# 12/04 issue falls inside the period.
 # KXEBOLACOUNTRY-JAN28 and KXH5N1COUNT-28JAN01 (Jack 2026-12-02: "quote
 # KXEBOLACOUNTRY-JAN28 and KXH5N1COUNT-28JAN01"): Kalshi Public Health series
 # on no allowlist, both 2027 events listed 12/02. Ebola: which of 20 countries

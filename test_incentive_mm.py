@@ -45546,6 +45546,47 @@ class TestReleasePause(unittest.TestCase):
         self.assertEqual(f("BLS total nonfarm payrolls for the United States"), ())     # national
         self.assertEqual(f("Florida visitors per Visit Florida"), ())                   # not BLS
 
+    HAM = ("If the national Current Week weighted average advertised price per pound for "
+           "fresh, conventional, spiral-sliced, bone-in half ham, as reported in the USDA AMS "
+           "Weekly Grocery Store Pork Feature Activity report scheduled for publication on "
+           "December 18, 2026, is above $1.75 per pound, then the market resolves to Yes.")
+
+    def test_the_ham_report_maps_with_no_state(self):
+        """Jack 2026-12-01, on KXMASHAM-26DEC18: "Check when news comes out and
+        stand down" -- a national report named in _NATIONAL_RELEASE_RULES."""
+        f = imm.release_sources_from_rules
+        self.assertEqual(f(self.HAM), ("usda_ams_pork_feature",))
+        self.assertEqual(f("https://www.ams.usda.gov/mnreports/ams_2868.pdf"),
+                         ("usda_ams_pork_feature",))
+        # other USDA AMS reports are not it (KXCHICKENWINGM's ams_3646)
+        self.assertEqual(f("USDA AMS National Weekly Chicken Wing report ams_3646"), ())
+        self.assertEqual(f("ams_28680"), ())
+
+    def test_the_ham_market_stands_aside_8h_before_to_24h_after_each_friday(self):
+        """The repo calendar's Friday issues, under the live knobs (8h / 24h):
+        12/04 11:00 ET -> dark 03:00 ET Fri to 11:00 ET Sat, inside the
+        KXMASHAM-26DEC18 reward period (to 00:00 ET 12/06)."""
+        repo_cal = os.path.join(os.path.dirname(os.path.abspath(imm.__file__)),
+                                "release_calendar.json")
+        with mock.patch.object(imm, "RELEASE_CALENDAR_FILE", repo_cal), \
+                mock.patch.object(imm, "RELEASE_PAUSE_BEFORE_MIN", 480), \
+                mock.patch.object(imm, "RELEASE_PAUSE_AFTER_MIN", 1440), \
+                mock.patch.object(imm, "log"):
+            cal = imm.load_release_calendar(force=True)
+            name, times = cal["usda_ams_pork_feature"]
+            self.assertEqual([t.astimezone(imm.ET).strftime("%a %m/%d %H:%M") for t in times],
+                             ["Fri 12/04 11:00", "Fri 12/11 11:00", "Fri 12/18 11:00"])
+            self.assertIn("bls_state", cal)           # the whole file still reads
+            imm.note_release_sources("KXMASHAM", {"rules_primary": self.HAM})
+            w = imm.series_release_window
+            rel = self._utc(2026, 12, 4, 11, 0)
+            self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 4, 2, 59)))
+            self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 4, 3, 0)), (name, rel))
+            self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 4, 12, 54)), (name, rel))
+            self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 5, 10, 59)), (name, rel))
+            self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 5, 11, 0)))
+            self.assertLess(rel + timedelta(minutes=1440), imm.named_event_stop("KXMASHAM-26DEC18"))
+
     def test_the_window_runs_from_before_to_after(self):        # knobs patched to 30m / 3h
         imm.note_release_sources("KXTNTRANSEMP", {"rules_secondary": self.TN})
         t = self._utc(2026, 11, 20, 10, 0)
