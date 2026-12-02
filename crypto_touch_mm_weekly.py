@@ -256,6 +256,7 @@ class WeeklyTouchMarketMaker(mm.MonthlyTouchMarketMaker):
     # program is live, Jack 2026-12-01 "B1") was decided on the MONTHLY
     # programs' record only; the weekly keeps its size and reads no programs.
     program_size_mult = 1.0
+    program_top_rung = False                # nor its top rung (2026-12-02)
 
     def __init__(self, cfg: mm.MarketConfig, client, live: bool,
                  pinned_event: Optional[str] = None):

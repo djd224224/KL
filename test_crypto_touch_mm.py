@@ -2081,15 +2081,41 @@ class TestRewardProgramSize(unittest.TestCase):
         bot.state.program_windows = {"T1": [(0.0, 2e9)]}
         self.assertEqual(bot.level_size("T1", 1.0), 20)        # 8 x 2.5
         self.assertEqual(bot.level_size("T2", 1.0), 8)
+        # all of it on the top rung (Jack 2026-12-02)
+        self.assertTrue(mm.PROGRAM_TOP_RUNG)
+        self.assertTrue(mm.MonthlyTouchMarketMaker.program_top_rung)
+        self.assertFalse(mm.TouchMarketMaker.program_top_rung)
+        self.assertEqual(bot.ladder_shape("T1", 1.0), (1, 60))  # 3 x 20 as one rung
+        self.assertEqual(bot.ladder_shape("T2", 1.0), (3, 8))
+        self.assertEqual(bot.ladder_shape("T1", 2e9 + 1), (3, 8))   # program over
 
     def test_weekly_keeps_its_size(self):
         import crypto_touch_mm_weekly as wk
         self.assertEqual(wk.WeeklyTouchMarketMaker.program_size_mult, 1.0)
+        self.assertFalse(wk.WeeklyTouchMarketMaker.program_top_rung)
 
-    def test_a_live_program_market_quotes_the_bigger_ladder_at_the_same_prices(self):
+    def test_a_live_program_market_quotes_all_of_it_on_the_top_rung(self):
+        # Jack 2026-12-02: "switch to all at the top rung e.g. 60 instead of
+        # 20/20/20 on 3 rungs"
+        live = [_prog(self.t_mid, self.now - timedelta(hours=1), self.now + timedelta(days=1))]
+        _b, c_plain, plain, _ = self._run(programs=[])
+        bot, client, sizes, lines = self._run(programs=live)
+        self.assertEqual(sizes[self.t_mid], {"bid": [60], "ask": [60]})
+        self.assertEqual(sizes[self.t_cheap], {"bid": [8, 8, 8], "ask": [8, 8, 8]})
+        self.assertEqual(plain[self.t_mid], {"bid": [8, 8, 8], "ask": [8, 8, 8]})
+        # at the plain ladder's TOP price on each side
+        top = lambda c, side, key: [o[key] for o in c.created
+                                    if o["ticker"] == self.t_mid and o["side"] == side]
+        self.assertEqual(top(client, "yes", "yes_price"), [max(top(c_plain, "yes", "yes_price"))])
+        self.assertEqual(top(client, "no", "no_price"), [max(top(c_plain, "no", "no_price"))])
+        self.assertTrue(any("program x2.5: 60 on the top rung" in ln for ln in lines))
+        self.assertEqual(client.program_reads[0]["event_ticker"], bot.state.event_ticker)
+
+    def test_the_top_rung_switch_off_puts_back_the_x2_5_rungs_at_the_same_prices(self):
         live = [_prog(self.t_mid, self.now - timedelta(hours=1), self.now + timedelta(days=1))]
         _b, _c, plain, _ = self._run(programs=[])
-        bot, client, sizes, lines = self._run(programs=live)
+        with mock.patch.object(mm.MonthlyTouchMarketMaker, "program_top_rung", False):
+            bot, client, sizes, lines = self._run(programs=live)
         self.assertEqual(sizes[self.t_mid], {"bid": [20, 20, 20], "ask": [20, 20, 20]})
         self.assertEqual(sizes[self.t_cheap], {"bid": [8, 8, 8], "ask": [8, 8, 8]})
         self.assertEqual(plain[self.t_mid], {"bid": [8, 8, 8], "ask": [8, 8, 8]})
@@ -2100,6 +2126,12 @@ class TestRewardProgramSize(unittest.TestCase):
         self.assertTrue(any("program x2.5: 20/level" in ln for ln in lines))
         self.assertEqual(client.program_reads[0]["event_ticker"], bot.state.event_ticker)
         self.assertEqual(client.program_reads[0]["status"], "all")
+
+    def test_the_top_rung_is_shaved_to_the_room_like_the_ladder(self):
+        pos = {self.t_mid: 700.0}                   # 50 of buy room left under 750
+        _b, _c, prog, _ = self._run(programs=self._live(self.t_mid), positions=pos)
+        self.assertEqual(prog[self.t_mid]["bid"], [50])
+        self.assertEqual(prog[self.t_mid]["ask"], [60])
 
     def test_upcoming_ended_volume_and_withdrawn_programs_keep_the_normal_size(self):
         n = self.now
@@ -2158,6 +2190,22 @@ class TestRewardProgramSize(unittest.TestCase):
         self.assertEqual(bot.place_with_side_cap([mm.Quote("T1", "bid", 41, 20)], [], set(),
                                                  2e9 + 1), 0)
 
+    def test_the_top_rung_fits_one_level_and_the_side_cap_stays(self):
+        bot = mm.MonthlyTouchMarketMaker(SOL_MAX, FakeClient(), live=True)
+        bot.alerter.enabled = False
+        bot.state.program_windows = {"T1": [(0.0, 2e9)]}
+        self.assertEqual(bot.place_with_side_cap([mm.Quote("T1", "bid", 45, 60)], [], set(), 1.0), 1)
+        resting = [{"order_id": "o1", "ticker": "T1", "book_side": "bid",
+                    "yes_price": 45, "remaining_count": 60.0, "status": "resting"}]
+        # the side is full at 60: nothing more at any price
+        self.assertEqual(bot.place_with_side_cap([mm.Quote("T1", "bid", 43, 1)], resting,
+                                                 set(), 1.0), 0)
+        self.assertEqual(bot.place_with_side_cap([mm.Quote("T1", "bid", 45, 61)], [], set(), 1.0), 0)
+        self.assertEqual(bot.place_with_side_cap([mm.Quote("T2", "bid", 45, 60)], [], set(), 1.0), 0)
+        with mock.patch.object(mm.MonthlyTouchMarketMaker, "program_top_rung", False):
+            self.assertEqual(bot.place_with_side_cap([mm.Quote("T1", "bid", 47, 60)], [], set(),
+                                                     1.0), 0)     # rungs: 20 a level
+
     # ---- the caps follow the ladder (Jack 2026-12-01: "raise these
     # commensurately by 2.5x") -------------------------------------------------
 
@@ -2184,7 +2232,7 @@ class TestRewardProgramSize(unittest.TestCase):
         _b, _c, plain, _ = self._run(programs=self._ended(self.t_mid), positions=pos)
         _b, _c, prog, _ = self._run(programs=self._live(self.t_mid), positions=pos)
         self.assertEqual(sum(plain[self.t_mid].get("bid", [])), 10)
-        self.assertEqual(prog[self.t_mid]["bid"], [20, 20, 20])   # 750 - 290 leaves room
+        self.assertEqual(prog[self.t_mid]["bid"], [60])           # 750 - 290 leaves room
 
     def test_event_cap_x2_5_while_the_program_is_live(self):
         class NoRules(mm.MonthlyTouchMarketMaker):     # isolate the event cap
@@ -2207,7 +2255,7 @@ class TestRewardProgramSize(unittest.TestCase):
         _b, _c, plain, _ = self._run(programs=[], positions=pos)
         self.assertFalse(any(v.get("ask") for v in plain.values()))   # 1x: no asks anywhere
         _b, _c, prog, _ = self._run(programs=self._live(self.t_cheap, self.t_mid), positions=pos)
-        self.assertEqual(prog[self.t_mid]["ask"], [20, 20, 20])
+        self.assertEqual(prog[self.t_mid]["ask"], [60])
         self.assertTrue(prog[self.t_cheap].get("ask"))            # 750 - 680 = 70 of room
 
     def test_the_gate_limits_x2_5_for_this_bot_only_while_the_program_is_live(self):
@@ -2228,7 +2276,7 @@ class TestRewardProgramSize(unittest.TestCase):
         _b, _c, plain, _ = self._run(programs=[], positions=pos)
         self.assertFalse(any(v.get("bid") for v in plain.values()))      # 1x: no bids anywhere
         _b, _c, prog, lines = self._run(programs=self._live(self.t_cheap, self.t_mid), positions=pos)
-        self.assertEqual(prog[self.t_mid]["bid"], [20, 20, 20])
+        self.assertEqual(prog[self.t_mid]["bid"], [60])
         self.assertTrue(any("skew full at 1125, reduce-only at 2250" in ln for ln in lines))
 
     def test_skew_saturates_at_x2_5_while_the_program_is_live(self):
@@ -2259,6 +2307,7 @@ class TestRewardProgramSize(unittest.TestCase):
                           st["program_markets_listed"]), (2.5, 1, 1))
         self.assertIsNotNone(st["programs_read_at"])
         self.assertEqual(st["program_caps_mult"], 2.5)
+        self.assertIs(st["program_top_rung"], True)
         base, _c, _s, _ = self._run(cls=mm.TouchMarketMaker, programs=live)
         base.write_status(self.now)
         with open(_ros.path.join(self.tmp.name, "status_SOL-MAX.json"), encoding="utf-8") as f:
