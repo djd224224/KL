@@ -1,8 +1,16 @@
 -- VIEW: kxhigh_model_call_snapshots
 -- One row per market_ticker = the snapshot the bot's "final call" was made from.
 -- Definition: latest snapshot with run_date BEFORE the market's expiration cutoff
--- (cancel_hour:cancel_minute US/Central on the event_date, per high_temp_trading.py).
+-- (cancel_hour:05 on the CT clock on the event_date, per high_temp_trading.py).
 -- Evening/overnight runs from the prior day qualify (they're before cutoff).
+--
+-- EVERY CITY THE BOT TRADES MUST BE IN city_abv_map. A city missing from it
+-- gets a NULL cutoff, so it has no rows here, and the bot's rolling bias
+-- (compute_rolling_bias reads this view) silently gives it the GLOBAL bias.
+-- That happened to Boston (snapshots since 2026-05-08) and to the four
+-- cities added 2026-09-29 (San Diego, Louisville, Trenton, Newark) until
+-- 2026-12-02. test_kxhigh_view_city_map
+-- checks this map against high_temp_trading.py's cities and cutoff hours.
 
 CREATE OR REPLACE VIEW `elite-contact-446323-q7.Kalshi.KXHIGH_model_call_snapshots` AS
 WITH
@@ -26,7 +34,15 @@ city_abv_map AS (
     STRUCT("San Francisco", "SFO", 10),
     STRUCT("San Antonio", "SATX", 10),
     STRUCT("Minneapolis", "TMIN", 10),
-    STRUCT("New Orleans", "NOLA", 10)
+    STRUCT("New Orleans", "NOLA", 10),
+    -- Added 2026-12-02; the bot has traded the last four since 2026-09-29
+    -- and Boston since May. city_abv = the ticker code, as in
+    -- KXHIGH_settlements_clean.
+    STRUCT("Boston", "TBOS", 9),
+    STRUCT("Newark", "TEWR", 9),
+    STRUCT("Trenton", "TTTN", 9),
+    STRUCT("Louisville", "TSDF", 9),
+    STRUCT("San Diego", "TSAN", 10)
   ])
 ),
 snapshots AS (
@@ -60,10 +76,16 @@ with_cutoff AS (
     s.*,
     m.city_abv,
     m.cancel_hour,
-    -- Expiration cutoff: (forecast_date at cancel_hour:05 CT)
+    -- Expiration cutoff: forecast_date at cancel_hour:05 on the CT clock.
+    -- From the 2026-12-03 markets the bot pins it to CT's SUMMER clock all
+    -- year (48c3940, DAYOF_CUTOFF_CLOCK=utc): 14:05 / 15:05 UTC, which is
+    -- 09:05 / 10:05 CDT and 08:05 / 09:05 CST. Before that it followed the
+    -- CT wall clock, an hour later in winter. (If the bot's kill switch
+    -- KXHIGH_DAYOF_CUTOFF_CLOCK=local is ever set, its winter cutoffs are an
+    -- hour later than this; only a run in that hour would be picked wrong.)
     TIMESTAMP(
       DATETIME(s.forecast_date, TIME(m.cancel_hour, 5, 0)),
-      "America/Chicago"
+      IF(s.forecast_date >= DATE '2026-12-03', "-05:00", "America/Chicago")
     ) AS cutoff_ts
   FROM snapshots s
   LEFT JOIN city_abv_map m ON s.city = m.city
