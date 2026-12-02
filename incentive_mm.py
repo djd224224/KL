@@ -11011,6 +11011,14 @@ FORCE_EVENTS = frozenset(
 #     override like the multiple: the weekly's 1-3c tail strikes and the
 #     franchise's $15B strike come in. RUNG_DEEP_FLOOR and STICKY_PRICE_MAX
 #     still bound every rung, as on the election family's 1-99c.
+# KXMASHAM-26DEC18 (Jack 2026-12-01: "quote KXMASHAM-26DEC18 at 2x"): the
+# USDA AMS weekly pork feature report's advertised spiral-sliced half-ham
+# price for the 12/12-12/18 week, 7 "above $X" strikes ($1.75-3.25). Not
+# blocked, just on no allowlist (a new series, listed 11/30). Its reward
+# period ($115 a strike, target 1,000) runs 12/02 00:01Z to 12/06 05:00Z
+# (00:00 ET 12/06); the market closes 12/18 14:59Z on the 12/18 report. Its
+# stop is that period end, over the ticker date's 12/18. The global 5-90c
+# band: no band was asked for.
 # IMM_NAMED_EVENTS=0 takes them all out (an env change = task-level restart).
 NAMED_EVENTS_ENABLE = os.environ.get("IMM_NAMED_EVENTS", "1") == "1"
 NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
@@ -11019,6 +11027,9 @@ NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
         3.0, datetime(2026, 12, 3, 16, 59, tzinfo=timezone.utc), 1, 99),
     "KXNBAFRANCHISECOST-31DEC26LV": (
         3.0, datetime(2026, 12, 30, 5, 0, tzinfo=timezone.utc), 1, 99),
+    "KXMASHAM-26DEC18": (
+        2.0, datetime(2026, 12, 6, 5, 0, tzinfo=timezone.utc),
+        PRICE_MIN_CENTS, PRICE_MAX_CENTS),
 }
 if NAMED_EVENTS_ENABLE:
     for _nev, (_nmult, _nstop, _npmin, _npmax) in NAMED_EVENTS.items():

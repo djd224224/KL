@@ -54869,6 +54869,40 @@ class TestNamedEvents(unittest.TestCase):
         with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
             self.assertEqual(f("KX30YMORTW", self.EV, tdate, close_time=close), tdate)
 
+    def test_the_ham_event_quotes_x2_to_its_period_end(self):
+        """Jack 2026-12-01: "quote KXMASHAM-26DEC18 at 2x" -- a series on no
+        allowlist; x2 on the global 5-90c band; out at its reward period's
+        end, 12/06 05:00Z (00:00 ET), over the ticker date's 12/18."""
+        B = IncentiveMarketMaker
+        EV, T = "KXMASHAM-26DEC18", "KXMASHAM-26DEC18-T2.50"
+        utc = timezone.utc
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            for t in (T, EV):
+                self.assertEqual(imm.named_event_of(t), EV, t)
+                self.assertFalse(B._blocked(t), t)
+                self.assertTrue(B._allowed(t), t)
+            # another week of the series is on no list
+            self.assertIsNone(imm.named_event_of("KXMASHAM-26DEC25-T2.50"))
+            self.assertFalse(B._allowed("KXMASHAM-26DEC25-T2.50"))
+            with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
+                self.assertFalse(B._allowed(T))
+        self.assertEqual(imm.SERIES_OVERRIDES["KXMASHAM"].size_mult, 2.0)
+        self.assertEqual((imm.series_price_min("KXMASHAM"), imm.series_price_max("KXMASHAM")),
+                         (imm.PRICE_MIN_CENTS, imm.PRICE_MAX_CENTS))
+        self.assertIsNone(imm.named_event_day_mult("KXMASHAM",
+                                                   datetime(2026, 12, 2, 15, 0, tzinfo=utc)))
+        stop = datetime(2026, 12, 6, 5, 0, tzinfo=utc)
+        close = datetime(2026, 12, 18, 14, 59, tzinfo=utc)
+        base = imm.trade_cutoff_utc(EV, None, close)
+        self.assertGreater(base, stop)                  # the ticker date's own, 12/18
+        f = imm.apply_series_cutoff_adjustments
+        self.assertEqual(f("KXMASHAM", EV, base, close_time=close), stop)
+        self.assertEqual(f("KXMASHAM", EV, None, close_time=close), stop)
+        self.assertEqual(imm.named_event_stop(EV).astimezone(imm.ET).strftime(
+            "%m/%d %H:%M"), "12/06 00:00")
+        with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
+            self.assertEqual(f("KXMASHAM", EV, base, close_time=close), base)
+
     def test_the_weekly_is_1x_in_weekday_hours_8_to_20_et(self):
         """Jack 2026-11-30: "KX30YMORTW-26DEC03 should cutdown size to 1x
         during weekday hours 8am - 8pm" -- the whole size, Mon-Fri 08:00-19:59
