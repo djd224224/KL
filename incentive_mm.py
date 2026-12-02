@@ -27238,6 +27238,9 @@ _EARNINGS_PREFIX = "KXEARNINGSMENTION"
 _MONTHS = {m: i + 1 for i, m in enumerate(
     ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"])}
 _TICKER_DATE_RE = re.compile(r"^(\d{2})([A-Z]{3})(\d{2})")
+# THE AFTER-ECONOMIC-EVENTS LADDERS (KX*EVENT: FX, rates, metals, crypto, S&P) write
+# DDMONYYHHMM -- KXAUDUSDEVENT-21DEC262030 is 21 Dec 2026 20:30 ET (parse_event_date)
+_EVENT_DDMONYY_RE = re.compile(r"^\d{2}[A-Z]{3}\d{6}$")
 # no Kalshi ticker dates an event before this year (parse_event_date's
 # day-first rule)
 TICKER_FIRST_YEAR = 2021
@@ -27312,6 +27315,14 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
     if not m:
         return None
     yy, mon, dd = m.groups()
+    if parts[0].endswith("EVENT") and _EVENT_DDMONYY_RE.match(parts[1]):
+        # THE AFTER-ECONOMIC-EVENTS LADDERS, DAY FIRST (2026-12-02, Jack: "Yes, fix it"): every
+        # KX*EVENT series checked against Kalshi's close times writes DDMONYYHHMM (22 of 22, the
+        # *15M series beside them YYMONDDHHMM). DAY-FIRST BY THE YEAR below caught days 1-20
+        # only: KXAUDUSDEVENT-21DEC262030 read 2021-12-26, so its held unwind off the list sat
+        # past its cutoff, and a 27th-31st read 2027-2031, a cutoff years past the event. A
+        # listed one took its event_start_overrides time; the held unwind does not read it.
+        yy, dd = dd, yy
     _rsm = globals().get("resort_snow_mapped")
     if _rsm is not None and _rsm(parts[0]):
         # the ski resorts' season snowfall (2026-10-22) writes the window's

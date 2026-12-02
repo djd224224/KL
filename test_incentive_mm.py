@@ -481,6 +481,22 @@ class TestParseEventDate(unittest.TestCase):
         self.assertEqual(self._et_ymd("KXEURUSDEVENT-03DEC260930"), (2026, 12, 3, 0))
         self.assertEqual(self._et_ymd("KXUSDJPYEVENT-18DEC261100-T16100"), (2026, 12, 18, 0))
 
+    def test_event_ladders_read_day_first_past_the_20th(self):
+        # Jack 2026-12-02 "Yes, fix it": every KX*EVENT series writes DDMONYYHHMM
+        self.assertEqual(self._et_ymd("KXAUDUSDEVENT-21DEC262030"), (2026, 12, 21, 0))   # was 2021-12-26
+        self.assertEqual(self._et_ymd("KXAUDUSDEVENT-21DEC262030-T06680"), (2026, 12, 21, 0))
+        self.assertEqual(self._et_ymd("KXINXEVENT-30DEC261415"), (2026, 12, 30, 0))      # was 2030-12-26
+        self.assertEqual(self._et_ymd("KXGOLDEVENT-23DEC261330"), (2026, 12, 23, 0))
+        self.assertEqual(self._et_ymd("KXBTCEVENT-04DEC261100"), (2026, 12, 4, 0))      # crypto rule agrees
+        self.assertEqual(self._et_ymd("KX10YRRATEEVENT-22DEC261015"), (2026, 12, 22, 0))
+        # the year-first series beside them are untouched
+        self.assertEqual(self._et_ymd("KXEURUSD15M-26DEC021545"), (2026, 12, 2, 0))
+        self.assertEqual(self._et_ymd("KXTTSTARMATCH-26OCT161545REHOND"), (2026, 10, 16, 0))
+        self.assertEqual(self._et_ymd("KXNDQHUD-26NOV101400"), (2026, 11, 10, 0))
+        exp = utc(2026, 12, 22, 1, 30)
+        self.assertEqual(trade_cutoff_utc("KXAUDUSDEVENT-21DEC262030", None, exp),
+                         parse_event_date("KXAUDUSDEVENT-21DEC262030"))
+
     def test_year_first_kept_when_plausible(self):
         self.assertEqual(self._et_ymd("KXHIGHNY-26NOV24"), (2026, 11, 24, 0))
         # day 21-31 reads both ways: left to the per-series rules
