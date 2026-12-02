@@ -46,8 +46,15 @@ quote for now takes --term-end --not-vote. The row is marked "not_vote" and the
 family watch re-checks it every few days, removing it once its news is near.
 The mark sticks to the glob's later rows, which stay term-end rows (remove the
 row first to date it any other way):
-  python imm_rows.py election add KXCHRISTIERUN-28 2027-04-01 --term-end --not-vote \\
+  python imm_rows.py election add KXPRESDEBATEFIRSTD-28 2027-05-01 --term-end --not-vote \\
       --source ... --source ...
+
+ONE PERSON DECIDES (Jack 2026-12-02: "yes pull it out, and fix root issue"): a
+market one person decides -- whether they run, drop out, seek a term, resign,
+endorse -- is never a not-a-vote row: insiders know first. The add is REFUSED
+(and an existing row of it removed); `election sweep` finds the rows already on
+file (--apply removes them):
+  python imm_rows.py election sweep [--apply]
 """
 
 import argparse
@@ -57,11 +64,89 @@ import os
 import re
 import sys
 from datetime import datetime, timezone
-from typing import List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import incentive_mm as imm
 
 KINDS = ("election", "award")
+
+# ONE PERSON DECIDES (Jack 2026-12-02: "yes pull it out, and fix root issue", of
+# KXRINERDROPOUT-27 -- "Will Teddy Riner drop out of the French presidential
+# race?" -- after "why am i quoting KXRINERDROPOUT-27? i thought this is the
+# type of market i dont quote"). Jack's rule since 10/19-10/25: a market someone
+# decides or announces is known first by insiders, so DON'T QUOTE
+# (imm_family_watch's one-off and custom insider test). Kalshi files candidacy
+# markets under Elections, and the Elections path never asked it: research
+# judged "Riner drops out" quiet on 11/30 under the not-a-vote test
+# (2026-11-10), dated it to Jan 1, and the bot quoted it at elections x3 from
+# 23:02Z 12/01. At 03:58Z 12/02 a buyer took the Feb strike from 28c to 64c in
+# an hour; the bot sold 90 Jan @ 22c and 90 Feb @ 28c (-$22 at last trade, about
+# -$43 at the 13Z mids) against ~$11 of modelled reward.
+# A not-a-vote row (--term-end --not-vote) is now REFUSED when its event's
+# Kalshi title says one person decides it (ONE_PERSON_RE: runs, announces, seeks
+# a term, drops out, withdraws, quits, suspends a campaign, concedes, resigns,
+# retires, steps down, endorses), and the same add removes a row already on
+# file (research's re-check of it); the watch removes one at its re-check
+# without asking research, and `election sweep --apply` clears the file. A
+# failed title read refuses too: the market stays dark (fail closed). A VOTE's
+# row is never asked: who wins a vote is not one person's call.
+# The 12/02 rows it took out, 11/11-12/02 (rewards MODELLED, fills marked
+# 12/02): Christie announces a run +$23, the first Republican to announce +$17,
+# Khan seeks a 4th term +$6, Riner drops out -$11, Macron endorses -$32 (blocked
+# as an endorsement anyway), groups' first endorsement +$12 = +$15 in all. The
+# debate, recount, referendum and coalition rows (+$86) stay.
+# IMM_NONVOTE_ONE_PERSON=0 turns it off.
+NONVOTE_ONE_PERSON = os.environ.get("IMM_NONVOTE_ONE_PERSON", "1") == "1"
+ONE_PERSON_RE = re.compile(
+    r"\b(announc\w*|run(?:s|ning)?\s+(?:for|again)|"
+    r"(?:presidential|senate|mayoral|re-?election|governor\w*)\s+(?:run|bid)|"
+    r"seek\w*|enter\w*\s+the\s+race|drop(?:s|ped|ping)?\s+out|withdraw\w*|quit\w*|"
+    r"suspend\w*\s+(?:\w+\s+)?campaign\w*|conced\w*|resign\w*|retir\w*|"
+    r"step(?:s|ped|ping)?\s+down|leav(?:e|es|ing)\s+(?:office|the\s+race|the\s+party)|"
+    r"endors\w*)\b", re.I)
+
+
+def one_person_word(*texts: str) -> Optional[str]:
+    """The first ONE_PERSON_RE phrase in `texts` (a Kalshi title), else None."""
+    for t in texts:
+        m = ONE_PERSON_RE.search(str(t or ""))
+        if m:
+            return m.group(0)
+    return None
+
+
+def kalshi_title(glob: str) -> str:
+    """The Kalshi title a row's market reads by -- its event's title and
+    sub_title, or for a glob with wildcards its series' title. One read;
+    raises when Kalshi cannot be read."""
+    c = imm._fair_reader_client()
+    if any(ch in glob for ch in "*?["):
+        s = (c.get_series(imm.series_of(glob)) or {}).get("series") or {}
+        return str(s.get("title") or "")
+    e = (c.get_event(glob) or {}).get("event") or {}
+    return " | ".join(str(e.get(k) or "") for k in ("title", "sub_title"))
+
+
+def one_person_why(glob: str, title: Optional[str] = None) -> Tuple[str, bool]:
+    """(why, decided): why a not-a-vote row for `glob` may not stand ('' when
+    it may), and whether that is because one person decides it (ONE PERSON
+    DECIDES) rather than a failed read. `title`: its Kalshi title when already
+    read (else one read; a failed read refuses, fail closed)."""
+    if not NONVOTE_ONE_PERSON:
+        return "", False
+    if title is None:
+        try:
+            title = kalshi_title(glob)
+        except Exception as e:                       # noqa: BLE001 - fail closed
+            return (f"{glob}'s Kalshi title could not be read ({e!r:.120}), and a "
+                    f"not-a-vote row needs it (ONE PERSON DECIDES): try again later",
+                    False)
+    w = one_person_word(title)
+    if not w:
+        return "", False
+    return (f"one person decides {glob} (\"{w}\" in {title.strip(' |')[:120]!r}): insiders "
+            f"know first, so it is never quoted as a not-a-vote market (ONE PERSON "
+            f"DECIDES, Jack 2026-12-02) -- write nothing; status judgment", True)
 
 
 def rows_path(kind: str) -> str:
@@ -151,6 +236,15 @@ def add_row(kind: str, glob: str, day: str, sources: List[str], zone: str = "",
     why = validate(kind, glob, day, zone, sources, term_end, not_vote)
     if why:
         return False, why
+    if not_vote:
+        # ONE PERSON DECIDES (2026-12-02): refused, and a row on file goes too
+        # (only when the title says so: a failed read leaves it to lapse)
+        why, decided = one_person_why(glob)
+        if why:
+            if old and decided:
+                save_rows(kind, [r for r in rows if r.get("glob") != glob])
+                why = f"removed the row on file -- {why}"
+            return False, why
     restamp = False
     if old and not replace:
         was_term = bool(old[0].get("term_end"))
@@ -191,6 +285,27 @@ def remove_row(kind: str, glob: str) -> Tuple[bool, str]:
     return True, f"removed {kind} row {glob}"
 
 
+def sweep_one_person(apply: bool = False,
+                     titles: Optional[Dict[str, str]] = None) -> List[Tuple[str, str]]:
+    """ONE PERSON DECIDES: the not-a-vote rows on file whose Kalshi title says
+    one person decides them, [(glob, why)]; `apply` removes them. A row whose
+    title cannot be read is left (it is listed with why, not removed).
+    `titles`: {glob: title} already read (tests)."""
+    out = []
+    for r in load_rows("election"):
+        if not r.get("not_vote"):
+            continue
+        g = str(r.get("glob") or "")
+        why, decided = one_person_why(g, (titles or {}).get(g))
+        if not why:
+            continue
+        if decided and apply:
+            ok, msg = remove_row("election", g)
+            why = (msg if ok else f"remove failed: {msg}") + " -- " + why
+        out.append((g, why if decided else "LEFT (title unread) -- " + why))
+    return out
+
+
 def lookup(event: str) -> str:
     """Read-only: what Kalshi says about an event -- its title, sub_title and
     the first markets' own terms and dates -- for the research run."""
@@ -205,6 +320,12 @@ def lookup(event: str) -> str:
         ms = []
     out = [f"event {event}: {e.get('title')} | sub_title: {e.get('sub_title')} | "
            f"category {e.get('category')}"]
+    w = one_person_word(e.get("title"), e.get("sub_title")) if NONVOTE_ONE_PERSON else None
+    if w:
+        # ONE PERSON DECIDES (2026-12-02): research sees it before it judges
+        out.append(f"  ONE PERSON DECIDES (\"{w}\"): never a not-a-vote row (insiders know "
+                   f"first; --not-vote is REFUSED) -- unless a vote decides it, write "
+                   f"nothing, status judgment")
     # Kalshi's dates for the OPEN markets, read as the bot reads them (2026-11-11:
     # research dated KXCHRISTIERUN-28's not-a-vote row Apr 1 from the three
     # markets shown below, with a Jan 1 strike open; a term-end row dated later
@@ -242,12 +363,25 @@ def main(argv=None) -> int:
                         "safe to quote while its news is quiet (re-checked every few days)")
     r = sub.add_parser("remove")
     r.add_argument("glob")
+    sw = sub.add_parser("sweep", help="election: the not-a-vote rows one person decides "
+                                      "(ONE PERSON DECIDES); --apply removes them")
+    sw.add_argument("--apply", action="store_true")
     sub.add_parser("list")
     lk = sub.add_parser("lookup", help="read-only: Kalshi's own wording and dates")
     lk.add_argument("event")
     args = ap.parse_args(argv)
     if args.cmd == "lookup":
         print(lookup(args.event))
+        return 0
+    if args.cmd == "sweep":
+        if args.kind != "election":
+            print("REFUSED: sweep is for election rows")
+            return 1
+        hits = sweep_one_person(apply=args.apply)
+        for g, why in hits:
+            print(f"{g}: {why}")
+        print(f"{len(hits)} not-a-vote row(s) one person decides"
+              + ("" if args.apply else " (dry: --apply removes them)"))
         return 0
     if args.cmd == "list":
         for row in load_rows(args.kind):

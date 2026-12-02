@@ -20,6 +20,11 @@ imm_test_sandbox.install(imm)
 US = {"category": "Elections", "tags": ["Other US Elections"]}
 
 _token_patch = None
+_title_patch = None
+
+
+def _no_kalshi_title(glob):
+    raise RuntimeError("no Kalshi title reads under test")
 
 # THE BOT'S LIVE STATE IS NOT A FIXTURE (2026-11-28). Importing incentive_mm
 # loads the trading box's hot-reloaded files from its status dir
@@ -119,12 +124,18 @@ def setUpModule():
     _token_patch = mock.patch.object(
         fw, "RESEARCH_TOKEN_FILE", os.path.join(tempfile.mkdtemp(prefix="notok_"), "none.txt"))
     _token_patch.start()
+    # ONE PERSON DECIDES (2026-12-02): a not-a-vote row reads its Kalshi title;
+    # a test that wants one patches its own
+    global _title_patch
+    _title_patch = mock.patch.object(imm_rows, "kalshi_title", _no_kalshi_title)
+    _title_patch.start()
     _start_sandbox()
 
 
 def tearDownModule():
     _stop_sandbox()
     _token_patch.stop()
+    _title_patch.stop()
 
 
 class TestPoliticsNewsOutIsOnPurpose(unittest.TestCase):
@@ -2075,7 +2086,10 @@ class TestNotAVote(unittest.TestCase):
     vote" and left dark: "even if its not a vote, it can still be safe
     ascertain if it's safe or not to quote"."""
 
-    EV = "KXCHRISTIERUN-28"
+    # (was KXCHRISTIERUN-28 until 2026-12-02: one person decides whether he
+    # runs, so ONE PERSON DECIDES refuses it -- TestOnePersonDecides)
+    EV = "KXPRESDEBATEFIRSTD-28"
+    TITLE = "When will the first 2028 Democratic primary debate be? | 2028"
     VOTE = "KXJAPANHOUSE-30FEB07"
     T = {"gap:KXPRESRUNFIRSTR-28": {"kind": "election", "event": "KXPRESRUNFIRSTR-28",
                                     "series": "KXPRESRUNFIRSTR",
@@ -2090,6 +2104,9 @@ class TestNotAVote(unittest.TestCase):
         for lst in (imm.ELECTION_DATES_EXTRA, imm.ELECTION_TERM_ENDS):
             self.addCleanup(lst.__setitem__, slice(None), list(lst))
             lst[:] = []
+        p = mock.patch.object(imm_rows, "kalshi_title", lambda g: self.TITLE)
+        p.start()
+        self.addCleanup(p.stop)
 
     def reload(self):
         imm._rows_extra_state.pop(imm.election_dates_extra_path(), None)
@@ -2119,7 +2136,8 @@ class TestNotAVote(unittest.TestCase):
         # in Kalshi's order, with a Jan 1 strike open -- 3 of 9 sat dark
         class Client:
             def get_event(self, ev):
-                return {"event": {"title": "Will Chris Christie announce a presidential run?",
+                return {"event": {"title": "When will the first 2028 Democratic primary "
+                                           "debate be?",
                                   "sub_title": "2028", "category": "Elections"}}
 
             def get_markets(self, event_ticker=None):
@@ -2301,6 +2319,226 @@ class TestNotAVote(unittest.TestCase):
         rstate["gap:KXPRESRUNFIRSTR-28"].update(attempts=1, status="judgment", last=t)
         self.assertEqual(fw.requeue_old_rules(rstate, T), [])
 
+
+class TestOnePersonDecides(unittest.TestCase):
+    """ONE PERSON DECIDES (Jack 2026-12-02: "yes pull it out, and fix root
+    issue", of KXRINERDROPOUT-27 -- "Will Teddy Riner drop out of the French
+    presidential race?" -- after "why am i quoting KXRINERDROPOUT-27? i thought
+    this is the type of market i dont quote"). Kalshi filed it under
+    Elections, research judged it quiet under the not-a-vote test, and the bot
+    quoted it; the insider rule (someone decides or announces: DON'T QUOTE)
+    never saw it. A not-a-vote row one person decides is refused, removed at
+    its re-check and by the sweep, judged without a research run, and called
+    DON'T QUOTE."""
+
+    RINER = "KXRINERDROPOUT-27"
+    DEBATE = "KXPRESDEBATEFIRSTD-28"
+    TITLES = {RINER: "Will Teddy Riner drop out of the French presidential race? | "
+                     "2027 French presidential race",
+              DEBATE: "When will the first 2028 Democratic primary debate be? | 2028",
+              "KXCHRISTIERUN-28": "Will Chris Christie announce a presidential run? | 2028",
+              "KXSADIQKHANRUN-28APR05": "Will Sadiq Khan seek a fourth term as Mayor of London?",
+              "KXMACRONENDORSE27-27APR18": "Who will Macron endorse for president?",
+              "KXSENTX-26": "Who will win the Texas Senate election? | resign"}
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="one_person_")
+        self._saved = imm.STATUS_DIR
+        imm.STATUS_DIR = self.tmp
+        self.addCleanup(lambda: (setattr(imm, "STATUS_DIR", self._saved),
+                                 shutil.rmtree(self.tmp, ignore_errors=True)))
+        for lst in (imm.ELECTION_DATES_EXTRA, imm.ELECTION_TERM_ENDS):
+            self.addCleanup(lst.__setitem__, slice(None), list(lst))
+            lst[:] = []
+        self.reads = []
+
+        def title(g):
+            self.reads.append(g)
+            if g not in self.TITLES:
+                raise RuntimeError("503")
+            return self.TITLES[g]
+        p = mock.patch.object(imm_rows, "kalshi_title", title)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def reload(self):
+        imm._rows_extra_state.pop(imm.election_dates_extra_path(), None)
+        imm.load_election_dates_extra()
+
+    def add(self, glob, not_vote=True, day="2027-01-01"):
+        out = imm_rows.add_row("election", glob, day, ["kalshi terms", "news today"],
+                               by="test", term_end=True, not_vote=not_vote)
+        self.reload()
+        return out
+
+    def plant(self, glob, day="2027-01-01"):
+        """A not-a-vote row written before the rule (as Riner's was on 11/30)."""
+        with mock.patch.object(imm_rows, "NONVOTE_ONE_PERSON", False):
+            self.assertTrue(self.add(glob, day=day)[0])
+
+    def test_the_words(self):
+        w = imm_rows.one_person_word
+        for t, want in ((self.TITLES[self.RINER], "drop out"),
+                        (self.TITLES["KXCHRISTIERUN-28"], "announce"),
+                        ("When will the first listed Republican announce a 2028 presidential "
+                         "run?", "announce"),
+                        (self.TITLES["KXSADIQKHANRUN-28APR05"], "seek"),
+                        (self.TITLES["KXMACRONENDORSE27-27APR18"], "endorse"),
+                        ("Which groups' first 2028 endorsement will be the Democratic nominee?",
+                         "endorsement"),
+                        ("Will Newsom suspend his campaign before Iowa?", "suspend his campaign"),
+                        ("Will Vance run for president?", "run for"),
+                        ("Will the senator resign?", "resign"),
+                        ("Will Biden withdraw?", "withdraw")):
+            self.assertEqual(w(t), want, t)
+        # the rows that stay (12/02): debates, a recount, a referendum, a coalition
+        for t in (self.TITLES[self.DEBATE],
+                  "Will the DNC bar a 2028 debater over outside spending?",
+                  "How many 2028 Democratic primary debates will the DNC hold?",
+                  "Which creators will moderate or ask a question at a 2028 Democratic debate?",
+                  "Will a recount be ordered in the Mississippi Senate race in 2026?",
+                  "Will South Korea hold a presidential term-limit referendum?",
+                  "Will INE approve a Morena, PT and PVEM coalition? | Will Morena, PT and "
+                  "PVEM run as one coalition?"):
+            self.assertIsNone(w(t), t)
+
+    def test_riners_row_is_refused(self):
+        ok, msg = self.add(self.RINER)
+        self.assertFalse(ok)
+        self.assertIn(f'one person decides {self.RINER} ("drop out"', msg)
+        self.assertIn("status judgment", msg)
+        self.assertEqual(imm_rows.load_rows("election"), [])
+        self.assertIsNone(imm.election_cutoff_utc(self.RINER))        # stays dark
+        # a market no ONE person decides still takes its row
+        self.assertTrue(self.add(self.DEBATE)[0])
+
+    def test_a_row_on_file_goes_at_its_re_stamp(self):
+        self.plant(self.RINER)
+        self.assertIsNotNone(imm.election_cutoff_utc(self.RINER))
+        ok, msg = self.add(self.RINER, not_vote=False)    # the mark sticks: still asked
+        self.assertFalse(ok)
+        self.assertTrue(msg.startswith("removed the row on file -- one person decides"), msg)
+        self.assertEqual(imm_rows.load_rows("election"), [])
+        self.assertIsNone(imm.election_cutoff_utc(self.RINER))
+
+    def test_a_failed_read_refuses_but_leaves_a_row_to_lapse(self):
+        g = "KXUNREAD-28"
+        ok, msg = self.add(g)
+        self.assertFalse(ok)
+        self.assertIn("could not be read", msg)
+        with mock.patch.object(imm_rows, "NONVOTE_ONE_PERSON", False):
+            self.assertTrue(self.add(g)[0])
+        ok, msg = self.add(g)                             # its re-stamp, Kalshi down
+        self.assertFalse(ok)
+        self.assertEqual([r["glob"] for r in imm_rows.load_rows("election")], [g])
+
+    def test_a_vote_row_is_never_asked(self):
+        ok, msg = self.add("KXSENTX-26", not_vote=False)
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.reads, [])
+
+    def test_the_switch(self):
+        with mock.patch.object(imm_rows, "NONVOTE_ONE_PERSON", False):
+            self.assertTrue(self.add(self.RINER)[0])
+            self.assertEqual(imm_rows.sweep_one_person(apply=True), [])
+        self.assertEqual(self.reads, [])
+
+    def test_the_sweep_clears_the_rows_on_file(self):
+        for g in (self.RINER, "KXCHRISTIERUN-28", "KXSADIQKHANRUN-28APR05", self.DEBATE,
+                  "KXUNREAD-28"):
+            self.plant(g)
+        self.assertTrue(self.add("KXSENTX-26", not_vote=False)[0])   # a vote: not looked at
+        dry = imm_rows.sweep_one_person()
+        self.assertEqual(sorted(g for g, _ in dry),
+                         ["KXCHRISTIERUN-28", self.RINER, "KXSADIQKHANRUN-28APR05",
+                          "KXUNREAD-28"])
+        self.assertTrue(dict(dry)["KXUNREAD-28"].startswith("LEFT (title unread)"))
+        self.assertEqual(len(imm_rows.load_rows("election")), 6)    # dry: nothing removed
+        done = dict(imm_rows.sweep_one_person(apply=True))
+        self.assertTrue(done[self.RINER].startswith(f"removed election row {self.RINER} -- "))
+        self.reload()
+        self.assertEqual(sorted(r["glob"] for r in imm_rows.load_rows("election")),
+                         [self.DEBATE, "KXSENTX-26", "KXUNREAD-28"])
+        self.assertIsNone(imm.election_cutoff_utc(self.RINER))
+        self.assertIsNotNone(imm.election_cutoff_utc(self.DEBATE))
+
+    def test_the_re_check_removes_it_without_research(self):
+        self.plant(self.RINER)
+        self.plant(self.DEBATE)
+        rows = imm_rows.load_rows("election")
+        for r in rows:                                    # both due their 3-day look
+            r["checked"] = (datetime.now(timezone.utc) - timedelta(days=3.5)).isoformat(
+                timespec="seconds")
+        imm_rows.save_rows("election", rows)
+        self.reload()
+        now = datetime.now(timezone.utc)
+        with mock.patch.object(fw.ieo, "discover_broadcast_mention_events", lambda c, now: []), \
+                mock.patch.object(fw, "powerslap_events_needing_start", lambda c: []):
+            t = fw.research_targets(None, {}, now, dry=True)          # dry: noted, kept
+            self.assertEqual(sorted(k.split(":")[1] for k in t), [self.DEBATE])
+            self.assertEqual(len(imm_rows.load_rows("election")), 2)
+            t = fw.research_targets(None, {}, now, dry=False)
+        self.assertEqual(sorted(k.split(":")[1] for k in t), [self.DEBATE])
+        self.assertEqual([r["glob"] for r in imm_rows.load_rows("election")], [self.DEBATE])
+
+    def test_a_due_gap_is_judged_without_a_research_run(self):
+        t0 = 1_800_000_000.0
+        T = {f"gap:{g}": {"kind": "election", "event": g, "series": g.split("-")[0],
+                          "msg": "no verified election day"}
+             for g in (self.RINER, self.DEBATE, "KXSENTX-26", "KXUNREAD-28")}
+        T["start:KXTRUMPMENTION-26NOV12"] = {"kind": "start", "event": "KXTRUMPMENTION-26NOV12",
+                                             "series": "KXTRUMPMENTION", "msg": "no start"}
+        due, rstate = list(T), {}
+        notes = fw.one_person_judged(rstate, due, T, t0)
+        k = f"gap:{self.RINER}"
+        # Riner leaves `due`; a debate, a vote (even with "resign" in it), an
+        # unread title and a mention event go on to research
+        self.assertEqual(sorted(due), sorted(set(T) - {k}))
+        self.assertEqual((rstate[k]["status"], rstate[k]["rules"]), ("judgment", fw.RESEARCH_RULES))
+        self.assertIn(fw.ONE_PERSON_NOTE, rstate[k]["note"])
+        self.assertEqual(len(notes), 1)
+        self.assertNotIn("start:KXTRUMPMENTION-26NOV12", self.reads)
+        # ...never asked again, and called DON'T QUOTE
+        self.assertEqual(fw.research_due(rstate, {k: T[k]}, t0 + 99 * 86400), [])
+        it = {"est": 9.0, "est_total": 40.0, "what": f"{self.RINER}: no verified election day",
+              "research": "judgment", "fix": f"research (1 try): judgment -- {rstate[k]['note']}"}
+        call, why = fw.quote_call(k, it, {})
+        self.assertEqual(call, "DON'T QUOTE")
+        self.assertIn("one person decides it", why)
+        with mock.patch.object(imm_rows, "NONVOTE_ONE_PERSON", False):
+            due = [k]
+            self.assertEqual(fw.one_person_judged({}, due, T, t0), [])
+            self.assertEqual(due, [k])
+
+    def test_a_new_elections_series_one_person_decides_is_dont_quote(self):
+        with mock.patch.object(fw, "family_name", lambda s, c="": ""):
+            call, why = fw.quote_call("new:KXRINERDROPOUT", {
+                "est": 9.0, "est_total": 40.0, "category": "Elections",
+                "title": "Will Teddy Riner drop out?"}, {})
+            self.assertEqual((call, '("drop out")' in why), ("DON'T QUOTE", True))
+            # a vote is quoted once dated, whatever else its title says
+            self.assertEqual(fw.quote_call("new:KXSENTX", {
+                "est": 9.0, "est_total": 40.0, "category": "Elections",
+                "title": "Who will win the Texas Senate election after he resigns?"}, {})[0],
+                "QUOTE ONCE DATED")
+
+    def test_research_is_told_and_the_lookup_flags_it(self):
+        p = fw.research_prompt([])
+        self.assertIn("ONE PERSON DECIDES", p)
+        self.assertIn("is NEVER safe", p)
+
+        class Client:
+            def get_event(self, ev):
+                return {"event": {"title": "Will Teddy Riner drop out of the French "
+                                           "presidential race?",
+                                  "sub_title": "2027 French presidential race",
+                                  "category": "Elections"}}
+
+            def get_markets(self, event_ticker=None):
+                return {"markets": []}
+        with mock.patch.object(imm, "_fair_reader_client", lambda: Client()):
+            out = imm_rows.lookup(self.RINER)
+        self.assertIn('ONE PERSON DECIDES ("drop out"): never a not-a-vote row', out.splitlines()[1])
 
 class TestUpcomingAlerts(unittest.TestCase):
     """Jack 2026-11-18 ("any other checks/watches that i currently do, that

@@ -885,6 +885,10 @@ def quote_call(key: str, it: dict, track: Dict[str, dict]) -> Tuple[str, str]:
         return ("FIX, THEN QUOTE", "a rule would hold it dark from its programs' start"
                 + rec_txt)
     if kind == "gap":
+        if it.get("research") == "judgment" and ONE_PERSON_NOTE in str(it.get("fix") or ""):
+            return ("DON'T QUOTE", "one person decides it (who runs, drops out, resigns, "
+                                   "endorses...): insiders know first, so it is not quoted "
+                                   "(ONE PERSON DECIDES, 2026-12-02)")
         if it.get("research") == "unsafe":
             return ("DON'T QUOTE", f"not a vote, and research judged it unsafe to quote for "
                                    f"now: its deciding news may come within "
@@ -902,6 +906,14 @@ def quote_call(key: str, it: dict, track: Dict[str, dict]) -> Tuple[str, str]:
         return ("QUOTE WITH CARE", "a mention: quote it under the mention live gates, with "
                                    "its start time on file" + rec_txt)
     if cat == "Elections":
+        # ONE PERSON DECIDES (Jack 2026-12-02, after KXRINERDROPOUT -- "Will Teddy
+        # Riner drop out?" -- quoted as an election): the insider test the
+        # one-offs below get, for a title that names no vote
+        title = str(it.get("title") or "")
+        w = imm_rows.one_person_word(title) if imm_rows.NONVOTE_ONE_PERSON else None
+        if w and not _VOTE_RE.search(title):
+            return ("DON'T QUOTE", f"filed under Elections, but one person decides it "
+                                   f"(\"{w}\"): insiders know first (ONE PERSON DECIDES)")
         return ("QUOTE ONCE DATED", "an election: quote it once its election day is on "
                                     "file (verified date rows only)" + rec_txt)
     # THE POLITICS FAMILY (Jack 2026-11-06: "auto-enroll the ones that are
@@ -1639,6 +1651,17 @@ def research_targets(client, gaps: dict, now: datetime, dry: bool,
                      f"last checked ({stamp}); out once "
                      f"{imm.ELECTION_TERM_END_RECHECK_DAYS:g} days pass unchecked")}
         if not_vote:
+            # ONE PERSON DECIDES (Jack 2026-12-02, after KXRINERDROPOUT-27: "fix
+            # root issue"): a not-a-vote row one person decides goes at its
+            # re-check, by rule, without a research run (imm_rows.one_person_why;
+            # a failed title read leaves it to research and the lapse)
+            why, decided = imm_rows.one_person_why(glob_s)
+            if decided:
+                if not dry:
+                    ok, msg = imm_rows.remove_row("election", glob_s)
+                    log(f"[WATCH] ONE PERSON DECIDES {glob_s}: "
+                        f"{msg if ok else 'remove failed: ' + msg} -- {why}")
+                continue
             t["not_vote"] = True
             t["msg"] = (f"quoting to {day} -- not a vote; its news was quiet when last "
                         f"checked ({stamp}); out once "
@@ -1871,6 +1894,14 @@ def research_prompt(items: List[Tuple[str, dict, str]]) -> str:
         f"nothing is near; the note is \"not a vote: <what decides it>; quiet "
         f"as of <today>: <what you found>\". The bot quotes to that day while "
         f"research re-checks it every {NONVOTE_REFRESH_DAYS:g} days.",
+        # 2026-12-02 (Jack, after KXRINERDROPOUT-27 -- "Will Teddy Riner drop
+        # out?" -- judged quiet and quoted: "fix root issue")
+        "- ONE PERSON DECIDES: a market no vote decides that one person "
+        "decides -- whether they run, announce, seek a term, drop out, "
+        "withdraw, resign, retire, step down or endorse -- is NEVER safe: "
+        "insiders know first, however quiet the news. Write nothing; status "
+        "\"judgment\". (The lookup flags such a title, and imm_rows.py "
+        "REFUSES its --not-vote row.)",
         "- A recheck target already quotes to its term end: look for news "
         "that its vote has since been called or scheduled. Called: write the "
         "voting day (no --term-end). Not called yet: write the same term-end "
@@ -2211,6 +2242,41 @@ def apply_results(rstate: Dict[str, dict], due: List[str], targets: Dict[str, di
     return notes
 
 
+ONE_PERSON_NOTE = "ONE PERSON DECIDES"
+
+
+def one_person_judged(rstate: Dict[str, dict], due: List[str], targets: Dict[str, dict],
+                      now_ts: float) -> List[str]:
+    """ONE PERSON DECIDES (Jack 2026-12-02, after KXRINERDROPOUT-27): a due
+    election target whose Kalshi title says one person decides it (runs, drops
+    out, seeks a term, resigns, endorses: imm_rows.ONE_PERSON_RE) and names no
+    vote (_VOTE_RE) is a judgment call by rule -- taken out of `due` with no
+    research run, and never asked again; the watch calls it DON'T QUOTE. A
+    title that cannot be read is left to research. Returns a note per target."""
+    notes = []
+    if not imm_rows.NONVOTE_ONE_PERSON:
+        return notes
+    for k in list(due):
+        t = targets[k]
+        if t.get("kind") != "election":
+            continue
+        try:
+            title = imm_rows.kalshi_title(t["event"])
+        except Exception:                            # noqa: BLE001 - research reads it
+            continue
+        w = imm_rows.one_person_word(title)
+        if not w or _VOTE_RE.search(title):
+            continue
+        due.remove(k)
+        r = rstate.setdefault(k, {})
+        r.update(attempts=int(r.get("attempts") or 0) + 1, last=now_ts, seen=now_ts,
+                 rules=RESEARCH_RULES, status="judgment",
+                 note=(f"{ONE_PERSON_NOTE} (\"{w}\" in {title.strip(' |')[:100]!r}): "
+                       f"insiders know first -- not quoted (Jack 2026-12-02)"))
+        notes.append(f"{k}: judgment -- {r['note']}")
+    return notes
+
+
 def research_pass(client, gaps: dict, state: dict, dry: bool,
                   upcoming: Optional[list] = None) -> Tuple[Dict[str, dict], List[str]]:
     """Collect targets, research the due ones, update state["research"].
@@ -2228,6 +2294,8 @@ def research_pass(client, gaps: dict, state: dict, dry: bool,
         pools[ev] = pools.get(ev, 0.0) + v
     est = {k: pools.get(t["event"], 0.0) * GAP_CAPTURE for k, t in targets.items()}
     due = research_due(rstate, targets, now_ts, est)
+    if due and RESEARCH_ENABLE and not dry:
+        notes += one_person_judged(rstate, due, targets, now_ts)
     if due and RESEARCH_ENABLE and not dry:
         items = [(k, targets[k], imm_rows.lookup(targets[k]["event"]).replace("\n", " / ")[:900])
                  for k in due]
