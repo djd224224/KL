@@ -38195,6 +38195,13 @@ class TestComplementLead(unittest.TestCase):
     EV = "KXFOOLEG-99DEC31"
     D, R = "KXFOOLEG-99DEC31-D", "KXFOOLEG-99DEC31-R"
 
+    def setUp(self):
+        # the sibling leads these tests drive are off by default since 2026-12-01
+        # (SIBLING LEADS OFF, TestBookLead); IMM_COMP_LEAD_SIBLINGS=1 restores them
+        p = mock.patch.object(imm, "COMP_LEAD_SIBLINGS", True)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_wisconsin_assembly_books(self):
         # D's bid side: R's 2,863 offered at 30c back a 70c bid, so the cap is
         # 69c; 200 at 26c takes 96.9% of the side over the 13,238 at 15c
@@ -40803,8 +40810,20 @@ class TestBookLead(unittest.TestCase):
         self.assertEqual(bot._lead_source(self._meta()), "fair")
         with mock.patch.object(imm, "COMP_LEAD_MODE", "on"):
             bot._comp_groups = {self.T: (self.T, "KXGOOD-99DEC31-B")}
-            self.assertEqual(bot._lead_source(self._meta()), "comp")
+            # SIBLING LEADS OFF (Jack 2026-12-01: "Yes, siblings off"): a market in a
+            # mutually exclusive group leads of no kind -- not off its siblings, and
+            # not off its own usual price either (the book lead above)
+            self.assertFalse(imm.COMP_LEAD_SIBLINGS)
+            self.assertIsNone(bot._lead_source(self._meta()))
+            self.assertEqual(bot._comp_lead(self._meta(), self.YES, self.NO), (None, None))
+            with mock.patch.object(imm, "COMP_LEAD_SIBLINGS", True):
+                self.assertEqual(bot._lead_source(self._meta()), "comp")
             bot._comp_groups = {}
+            # ...while a threshold ladder's strike still leads off its strikes
+            lad = [self.T, self.T + "9"]
+            bot._ladders = {t: lad for t in lad}
+            self.assertEqual(bot._lead_source(self._meta()), "comp")
+            bot._ladders = {}
         # the LEAD STOP still applies
         self.assertIsNone(bot._lead_source(self._meta(close_days=0.5)))
 

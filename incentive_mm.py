@@ -17485,6 +17485,7 @@ _CONFIG_CODE_KNOBS = (
     "ALONE_FRONT_JOIN_C", "ALONE_FRONT_WINDOW_MIN",
     # two-market complement lead (2026-10-28)
     "COMP_LEAD_MODE", "COMP_LEAD_SHARE", "COMP_LEAD_MARGIN_C", "COMP_LEAD_SKIP",
+    "COMP_LEAD_SIBLINGS",          # sibling (mutually exclusive) leads off (2026-12-01)
     "COMP_LEAD_HOLD_SMALL",       # a few lots ahead are not fought (2026-10-30)
     "COMP_LEAD_HOLD_SHARE",       # ...at any share since 2026-11-01 (half 10-30)
     "COMP_LEAD_RELEAD_ZERO",      # ...unless it earns nothing there (2026-11-01)
@@ -31088,6 +31089,26 @@ def join_ahead_pick(ext_levels: List[Tuple[int, float]], base_px: int,
 # without placing them, off disables; IMM_COMP_HEDGE=dry logs the hedges
 # without sending them, off disables.
 COMP_LEAD_MODE = os.environ.get("IMM_COMP_LEAD", "on").strip().lower()
+# SIBLING LEADS OFF (Jack 2026-12-01: "Yes, siblings off", on the leads email's first
+# lifetime record, after "'Complement leads' what is this?" and "Yes, break it
+# down"). Complement leads come in two kinds, and over 10/28-11/30 (valued 12/01)
+# they parted:
+#   siblings (a mutually exclusive group, or a two-market election pair: _comp_groups):
+#     ~1,000 lead hours, +$39 of reward (modelled) and 4 fills, -$240 = -$201.
+#     Nearly all of it is three fills:
+#       KXGOODREADS-26HISTFIC-CC: sold 200 @ 17c on 11/26, now 91c, -$148.
+#       KXTRUTHSOCIAL-26NOV07-T360: sold 115 @ 43c on 11/01, settled yes, -$66.
+#       KXSTATELEG-NHSEN26-R: bought 72 @ 41c on 10/29, settled no, -$30.
+#   threshold ladders: 6,127 lead hours, +$140 and 7 fills, -$63 = +$77.
+# Replayed on the same days, with the lead hours at the same markets' non-lead reward
+# and fill rates (MODELLED): keep all -$125; all off about -$5; siblings off and
+# ladders kept about +$25. The sibling evidence is 4 fills. The case is the asymmetry:
+# about $1/day of reward against $50-150 for each wrong-way 200-lot fill.
+# A sibling market now leads of NO kind (_lead_source): not complement, and not the
+# BOOK LEAD either, which would take the same fill on its own usual price. Ladder
+# strikes lead off their strikes as before; fills still lock on the siblings
+# (COMP_HEDGE / LOCK). IMM_COMP_LEAD_SIBLINGS=1 restores the sibling leads.
+COMP_LEAD_SIBLINGS = os.environ.get("IMM_COMP_LEAD_SIBLINGS", "0") == "1"
 COMP_LEAD_SHARE = _env_float("IMM_COMP_LEAD_SHARE", 0.95)
 # A FEW LOTS AHEAD (Jack 2026-10-30: "Yes, do it", on "Should leads stop
 # fighting small orders that step ahead of them?"). A lead fought ANY order
@@ -43165,6 +43186,8 @@ class IncentiveMarketMaker:
             if fair_model_c(meta.ticker, meta.series, now_ts) is not None:
                 return "fair"
         if self._comp_linked(meta.ticker) and comp_lead_series(meta.series):
+            if meta.ticker in self._comp_groups and not COMP_LEAD_SIBLINGS:
+                return None         # SIBLING LEADS OFF: no complement, no book lead
             return "comp"
         # BOOK LEAD: a wide, quiet book leads off its own usual middle
         if not fair_lead_series(meta.series) and \
@@ -43686,6 +43709,8 @@ class IncentiveMarketMaker:
             return ladder_lead_group(yes_ext, no_ext, easier, harder,
                                      meta.target_size, meta.discount_factor,
                                      hold_bid=held[0], hold_ask=held[1])
+        if not COMP_LEAD_SIBLINGS:
+            return None, None       # SIBLING LEADS OFF (2026-12-01): ladders only
         sibs = self._comp_sib_books(t)
         if sibs is None:
             return None, None
@@ -54508,6 +54533,13 @@ class IncentiveMarketMaker:
                f"{CA_ARRAY_LEAD_SIGMA_DIV:g}; the fair-lead rails, no fair close"
                if CA_ARRAY_LEAD_SERIES and FAIR_LEAD_MODE in ("on", "dry")
                else "off"))
+        log("sibling leads (2026-12-01): "
+            + ("on -- IMM_COMP_LEAD_SIBLINGS=1: a mutually exclusive group's markets and a "
+               "two-market pair lead off their siblings' books" if COMP_LEAD_SIBLINGS else
+               "OFF -- a market in a mutually exclusive group or a two-market pair leads of "
+               "no kind (no complement lead, no book lead); threshold-ladder strikes still "
+               "lead off their strikes; fills still lock on the siblings; "
+               "IMM_COMP_LEAD_SIBLINGS=1 restores"))
         log("no leads (2026-11-01): "
             + (f"{', '.join(LEAD_OFF_SERIES)} -- a market whose series starts with "
                f"one of these leads neither off a model fair nor off its ladder's or "
