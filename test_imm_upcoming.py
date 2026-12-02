@@ -371,6 +371,19 @@ class RuleStops(unittest.TestCase):
         self.assertEqual(got, ("no", "out by rule: its series' stop 7d before the close",
                                close - timedelta(days=7)))
 
+    def test_the_snow_day_season_start_is_a_rule_only_with_in_season_off(self):
+        """2026-12-02 (Jack: "why would this be dark", on KXSNOWDAYS's FIX, THEN
+        QUOTE): in season the event date is the window's last day, so a program
+        starting 12/03 is no cutoff; with IMM_SNOW_DAYS_IN_SEASON=0 the first
+        day's stop is a rule, not a fault."""
+        t = "KXSNOWDAYS-01DEC26-01APR27-ATL"
+        dec1 = datetime(2026, 12, 1, 5, tzinfo=timezone.utc)
+        with mock.patch.object(imm, "SNOW_DAYS_IN_SEASON", False),                 mock.patch.object(up, "HORIZON_DAYS", 30):           # NOW is 11/13
+            got = self._run(t, dec1 + timedelta(days=2, hours=11), dec1)
+        self.assertEqual(got, ("no", "out by rule: the snow-day season started "
+                                     "(IMM_SNOW_DAYS_IN_SEASON=0)", dec1))
+        self.assertIsNone(up.rule_stop("KXSNOWDAYS", "KXSNOWDAYS-01DEC26-01APR27", None, None))
+
     def test_rule_stop_leaves_a_fail_closed_gap_alone(self):
         # an unreadable week is a config gap (stood down), not a rule
         self.assertIsNone(up.rule_stop("KXSUEZWEEKLY", "KXSUEZWEEKLY-NOV", None, None))

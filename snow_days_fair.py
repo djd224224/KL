@@ -35,11 +35,40 @@ is not replaced by an older one, and fewer than FAIR_MIN_SEASONS complete of
 the last FAIR_SEASONS -> no fair. Each market row keeps the full-history
 mean as "p_all" / "seasons_all" for reference.
 
-IN SEASON (from the window's first local day) there is no fair YET: a
-snowstorm moves a 0-4 day city 25c in a day, and the observed layer (the CLI's
-daily snowfall to date, a snowing guard) is not built. Such a market goes to
-"missing" ("the season started") and the gate stands it aside; the bot's
-cutoff is 00:00 ET of the first day anyway (parse_event_date's snow-day rule).
+IN SEASON (Jack 2026-12-02: "Do this task here", the in-season fair for the
+weekly programs Kalshi lists mid-season: 12/03-12/10 $4,070 over 22 markets).
+From the window's first local day a market is priced as
+    N = COUNTED + the GUARDED days at 0 + the REST
+  - COUNTED: the station's official daily snowfall this season (ACIS, the
+    CLI's record, the history's own station id) from the first day through
+    yesterday (local standard time). Every one of those days must be read:
+    one still missing (ACIS posts yesterday in the early morning) -> no fair.
+  - GUARDED: today and the next GUARD_DAYS - 1 local days count 0 -- and the
+    market is priced ONLY while that is safe to assume (THE SNOW GUARD): a
+    snowstorm moves a 0-4 day city 25c in a day, so a quote must never rest
+    while a qualifying day can still happen without the fair knowing it.
+  - REST: the remaining days' count in each of the last FAIR_SEASONS seasons
+    (each season's qualifying days kept by offset in the history, "qdays").
+THE SNOW GUARD (any one trips it, and the market goes to "missing": the gate
+stands it aside and its orders come down):
+  - the National Blend over [now, the end of the last guarded day]: the short
+    range (NBS, 6-hour periods) and beyond its reach the extended (NBE, 12-hour
+    periods); a period whose PoP x P(snow | precipitation) reaches GUARD_P
+    (5%) or that forecasts any snowfall. No run, a run older than its
+    *_MAX_AGE_H, or periods that do not cover the span -> tripped.
+  - today's observations at the station (the IEM's ASOS archive, routine and
+    special reports since local midnight): snow, sleet or ice in the present
+    weather (SN/SG/PL/GS/UP), or precipitation at SNOW_TEMP_F (35F) or below
+    -- today may already count. No report in the last OBS_MAX_AGE_MIN -> tripped.
+WHAT IT KNOWS (the scratchpad backtest, 293 city-seasons 2012-13 .. 2024-25,
+the 23 cities' stations, thresholds and ranges; counted + the 10 seasons'
+rest, no forecast): RMSE 31.7c at Dec 1 (the pre-season fair), 29.2c Dec 15,
+28.2c Jan 1, 22.3c Feb 1, 9.7c Mar 1, 5.3c Mar 15; mean error +6.3c falling to
++0.4c. On the live DEC books (12/02 20:40Z, today + 2 days guarded) the fair
+sat a median -1.5c from the book mid, 19 of 23 within the gate's 10c band
+(Portland +21c: an El Nino winter the climatology does not know).
+IMM_SNOW_DAYS_IN_SEASON=0 restores the pre-season-only file (no in-season
+rows: "the season started").
 
 AUTO-ENROLL (Jack 2026-10-31's "make sure new markets with 'RAIN', 'TEMP', etc
 are always considered for auto-quoting"). Every DISCOVER_SECS Kalshi's weather
@@ -91,6 +120,23 @@ EVENTS_TTL_SECS = 3600
 DISCOVER_SECS = 3600
 RETRY_SECS = 6 * 3600
 NO_OPEN_MARKET = "no open market"     # read again at every pass, not after RETRY_SECS
+# IN SEASON (THE SNOW GUARD)
+IN_SEASON = os.environ.get("IMM_SNOW_DAYS_IN_SEASON", "1") == "1"
+GUARD_DAYS = max(1, int(os.environ.get("IMM_SNOW_DAYS_GUARD_DAYS", "3")))   # today + 2
+GUARD_P = float(os.environ.get("IMM_SNOW_DAYS_GUARD_P", "0.05"))
+SNOW_TEMP_F = 35.0
+NBS_MAX_AGE_H = 8.0          # the short-range blend runs hourly
+NBE_MAX_AGE_H = 30.0         # the extended, four times a day
+FORECAST_TTL_SECS = 1800     # a station's blend runs are read again after this
+OBS_MAX_AGE_MIN = 90         # the newest ASOS report at the station
+SEASON_TTL_SECS = 3600       # a station's season read, once complete through yesterday
+IEM_ASOS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
+IEM_MOS_URL = "https://mesonet.agron.iastate.edu/api/1/mos.json"
+IEM_GAP_SECS = 1.0
+_iem_last = [0.0]
+# present-weather tokens of falling snow, sleet or ice and unknown precipitation
+# (snow_monthly_fair's SNOWING rule)
+_SNOW_WX_RE = re.compile(r"(SN|SG|PL|GS|UP)")
 HTTP_TIMEOUT = 30
 USER_AGENT = "KL-IMM-snow-days-fair/1.0"
 # the other snow families' names (theirs, not this one's)
@@ -221,20 +267,44 @@ def fetch_history(sid: str, start: date, end: date) -> Dict[str, Optional[float]
 PROXY_SIDS = {"KHOU": "IAHthr"}
 
 
+def season_qdays(daily: Dict[str, Optional[float]], start: date, end: date, thr: float,
+                 seasons: int = HIST_SEASONS) -> Dict[str, List[int]]:
+    """{season's first year: [offsets from the window's first day of its
+    qualifying days]} for the complete seasons season_counts keeps (IN
+    SEASON's rest of the window)."""
+    keep = {y for y, _n in season_counts(daily, start, end, thr, seasons)}
+    out: Dict[str, List[int]] = {}
+    for back in range(1, seasons + 1):
+        try:
+            s0 = start.replace(year=start.year - back)
+        except ValueError:
+            s0 = date(start.year - back, 2, 28)
+        if s0.year not in keep:
+            continue
+        n = (end - start).days + 1
+        out[str(s0.year)] = [k for k in range(n)
+                             if (daily.get((s0 + timedelta(days=k)).isoformat()) or 0.0)
+                             >= thr - 1e-9]
+    return out
+
+
 def station_seasons(icao: str, start: date, end: date, thr: float,
-                    fetch: Callable = fetch_history) -> Tuple[str, List[Tuple[int, int]]]:
-    """(the ACIS id used, season counts): the airport's own record, else the
-    threaded city record (<code>thr) when that has more complete seasons."""
-    best: Tuple[str, List[Tuple[int, int]]] = (icao, [])
+                    fetch: Callable = fetch_history
+                    ) -> Tuple[str, List[Tuple[int, int]], Dict[str, List[int]]]:
+    """(the ACIS id used, season counts, season qualifying days): the
+    airport's own record, else the threaded city record (<code>thr) when that
+    has more complete seasons."""
+    best: Tuple[str, List[Tuple[int, int]], Dict[str, List[int]]] = (icao, [], {})
     errs = []
     for sid in (icao, PROXY_SIDS.get(icao) or icao[1:] + "thr"):
         try:
-            got = season_counts(fetch(sid, start, end), start, end, thr)
+            daily = fetch(sid, start, end)
+            got = season_counts(daily, start, end, thr)
         except Exception as ex:
             errs.append(f"{sid}: {type(ex).__name__}: {str(ex)[:80]}")
             continue
         if len(got) > len(best[1]):
-            best = (sid, got)
+            best = (sid, got, season_qdays(daily, start, end, thr))
         if len(got) >= HIST_SEASONS - MAX_MISSING_DAYS:
             break
     if len(best[1]) < MIN_SEASONS:
@@ -366,14 +436,210 @@ def season_started(spec: dict, now: datetime) -> bool:
     return now >= first
 
 
+# ---------------------------------------------------------------------------
+# IN SEASON
+
+def local_day(spec: dict, now: datetime) -> date:
+    """The rules' local standard-time day at `now`."""
+    return (now + timedelta(hours=spec["utc_off"])).date()
+
+
+def local_midnight_utc(spec: dict, d: date) -> datetime:
+    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc) - timedelta(hours=spec["utc_off"])
+
+
+def _iem_get(url: str, params, http=requests):
+    for attempt in range(3):
+        wait = _iem_last[0] + IEM_GAP_SECS - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            r = http.get(url, params=params, timeout=HTTP_TIMEOUT,
+                         headers={"User-Agent": USER_AGENT})
+        finally:
+            _iem_last[0] = time.monotonic()
+        if (r.status_code == 429 or r.status_code >= 500) and attempt < 2:
+            time.sleep(5 * (attempt + 1) ** 2)
+            continue
+        r.raise_for_status()
+        return r
+    raise RuntimeError(f"IEM {url}: no reply")
+
+
+def fetch_season(sid: str, start: date, end: date) -> Dict[str, Optional[float]]:
+    """ACIS daily snowfall at `sid` from `start` through `end` (this season)."""
+    r = requests.post(ACIS_URL, json={"sid": sid, "sdate": start.isoformat(),
+                                      "edate": end.isoformat(), "elems": [{"name": "snow"}]},
+                      timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT})
+    r.raise_for_status()
+    js = r.json()
+    if js.get("error"):
+        raise RuntimeError(f"ACIS {sid}: {str(js['error'])[:120]}")
+    return {str(d): parse_snow(v) for d, v in js.get("data") or []}
+
+
+def _f(v) -> Optional[float]:
+    try:
+        return None if v is None or v == "" else float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _blend_periods(rows: List[dict], pop_key: str, snow_key: str, hours: int
+                   ) -> Tuple[Optional[datetime], List[Tuple[datetime, datetime, float, float]]]:
+    """(runtime, [(start, end, risk, snowfall)]) of the newest run in an IEM
+    mos.json payload's rows: each period with a PoP, `hours` long, risk =
+    PoP x P(snow | precipitation) (psn; a missing psn reads as snow)."""
+    runs: Dict[str, List[dict]] = {}
+    for r in rows or []:
+        rt = str(r.get("runtime_utc") or r.get("runtime") or "")[:16]
+        if rt:
+            runs.setdefault(rt, []).append(r)
+    if not runs:
+        return None, []
+    key = max(runs)
+    runtime = datetime.fromisoformat(key.replace(" ", "T")).replace(tzinfo=timezone.utc)
+    out = []
+    for r in runs[key]:
+        pop = _f(r.get(pop_key))
+        if pop is None:
+            continue
+        ft = str(r.get("ftime_utc") or r.get("ftime") or "")[:16]
+        try:
+            t1 = datetime.fromisoformat(ft.replace(" ", "T")).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        psn = _f(r.get("psn"))
+        risk = (pop / 100.0) * (1.0 if psn is None else psn / 100.0)
+        out.append((t1 - timedelta(hours=hours), t1, risk, _f(r.get(snow_key)) or 0.0))
+    return runtime, sorted(out)
+
+
+def fetch_blend(icao: str, http=requests) -> dict:
+    """{'nbs': rows, 'nbe': rows} of the station's National Blend text runs."""
+    out = {}
+    for model in ("NBS", "NBE"):
+        r = _iem_get(IEM_MOS_URL, {"station": icao, "model": model}, http)
+        out[model.lower()] = (r.json() or {}).get("data") or []
+    return out
+
+
+def forecast_guard(blend: dict, now: datetime, until: datetime) -> Optional[str]:
+    """None when the blend sees no snow from `now` to `until`, else why
+    (THE SNOW GUARD). The short range first, the extended past its reach.
+    Fails CLOSED."""
+    cover = now
+    tripped = None
+    for model, pop_key, snow_key, hours, max_age in (
+            ("nbs", "p06", "s06", 6, NBS_MAX_AGE_H), ("nbe", "p12", "s12", 12, NBE_MAX_AGE_H)):
+        runtime, periods = _blend_periods(blend.get(model) or [], pop_key, snow_key, hours)
+        if runtime is None or (now - runtime).total_seconds() > max_age * 3600:
+            continue
+        for a, b, risk, snow in periods:
+            if b <= cover or a >= until:
+                continue
+            if a > cover + timedelta(minutes=1):
+                break                     # a hole: the next model may fill it
+            if risk >= GUARD_P or snow > 0.0:
+                tripped = (f"snow possible {a:%m-%d %H}Z-{b:%H}Z ({model.upper()} "
+                           f"{risk:.0%}" + (f", {snow:g} in" if snow > 0 else "") + ")")
+                return tripped
+            cover = max(cover, b)
+            if cover >= until:
+                return None
+    return (f"the blend does not reach {until:%m-%d %H}Z (covered to {cover:%m-%d %H}Z)"
+            if cover < until else None)
+
+
+def fetch_asos(iems: List[str], since: datetime, now: datetime, http=requests) -> Dict[str, list]:
+    """{iem: [(utc time, wxcodes, p01i, tmpf)]}: the ASOS routine and special
+    reports at the stations from `since` (UTC) through now, one IEM read."""
+    e = now + timedelta(days=1)
+    params = [("station", i) for i in iems] + [
+        ("data", "wxcodes"), ("data", "p01i"), ("data", "tmpf"),
+        ("year1", since.year), ("month1", since.month), ("day1", since.day),
+        ("year2", e.year), ("month2", e.month), ("day2", e.day), ("tz", "Etc/UTC"),
+        ("format", "onlycomma"), ("latlon", "no"), ("missing", "M"), ("trace", "T"),
+        ("direct", "no"), ("report_type", "3"), ("report_type", "4")]
+    text = _iem_get(IEM_ASOS_URL, params, http).text
+    if not text.startswith("station,valid"):
+        raise RuntimeError(f"IEM ASOS: unexpected reply {text[:80]!r}")
+    out: Dict[str, list] = {}
+    for line in text.splitlines()[1:]:
+        p = line.split(",")
+        if len(p) < 5:
+            continue
+        try:
+            t = datetime.strptime(p[1], "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if t < since:
+            continue
+        out.setdefault(p[0], []).append((t, "" if p[2] == "M" else p[2],
+                                         0.0 if p[3] == "T" else _f(p[3]), _f(p[4])))
+    return out
+
+
+def obs_guard(rows: List[tuple], now: datetime) -> Optional[str]:
+    """None when today's reports at the station show no snow, else why
+    (THE SNOW GUARD). No report in the last OBS_MAX_AGE_MIN -> tripped."""
+    if not rows or (now - max(t for t, *_r in rows)).total_seconds() > OBS_MAX_AGE_MIN * 60:
+        return f"no ASOS report at the station in {OBS_MAX_AGE_MIN} min"
+    for t, wx, p01, tf in sorted(rows):
+        if _SNOW_WX_RE.search(wx or ""):
+            return f"{wx} reported at {t:%H:%M}Z today"
+        if (p01 or 0.0) > 0.0 and tf is not None and tf <= SNOW_TEMP_F:
+            return f"precipitation at {tf:g}F at {t:%H:%M}Z today"
+    return None
+
+
+def in_season_row(spec: dict, qdays: Dict[str, List[int]], season: Dict[str, Optional[float]],
+                  now: datetime, guard_why: Optional[str]) -> Tuple[Optional[dict], str]:
+    """(the in-season fair row, '') or (None, why): COUNTED + the GUARDED days
+    at 0 + each recent season's REST (IN SEASON)."""
+    start, end = date.fromisoformat(spec["start"]), date.fromisoformat(spec["end"])
+    today = local_day(spec, now)
+    if today > end:
+        return None, "the window is over"
+    last = min(today - timedelta(days=1), end)
+    counted, unread = 0, []
+    for k in range((last - start).days + 1):
+        d = start + timedelta(days=k)
+        v = season.get(d.isoformat())
+        if v is None:
+            unread.append(d)
+        elif v >= spec["thr"] - 1e-9:
+            counted += 1
+    if unread:
+        return None, (f"no official snowfall yet for {unread[-1].isoformat()}"
+                      + (f" and {len(unread) - 1} more" if len(unread) > 1 else ""))
+    if guard_why:
+        return None, f"snow guard: {guard_why}"
+    rest_from = (today + timedelta(days=GUARD_DAYS) - start).days
+    rc = [(int(y), q) for y, q in qdays.items() if start.year - FAIR_SEASONS <= int(y) < start.year]
+    if len(rc) < FAIR_MIN_SEASONS:
+        return None, (f"{len(rc)} of the last {FAIR_SEASONS} seasons complete "
+                      f"(need {FAIR_MIN_SEASONS})")
+    counts = [(y, counted + sum(1 for o in q if o >= rest_from)) for y, q in rc]
+    f = fair_from_counts(spec, counts)
+    return dict(f, phase="in", counted=counted, through=last.isoformat(),
+                guarded=[today.isoformat(),
+                         min(today + timedelta(days=GUARD_DAYS - 1), end).isoformat()],
+                rest_from=(start + timedelta(days=rest_from)).isoformat()), ""
+
+
 def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
                     get_json: Optional[Callable] = None,
                     markets_in: Optional[Dict[str, List[dict]]] = None,
-                    fetch: Callable = fetch_history) -> Tuple[int, int]:
+                    fetch: Callable = fetch_history, observe: Callable = fetch_season,
+                    blend: Callable = fetch_blend, asos: Callable = fetch_asos
+                    ) -> Tuple[int, int]:
     """Build and atomically write the snow-day fair file; returns (markets
     with a fair, open markets without one). Kalshi's open markets are re-read
     every EVENTS_TTL_SECS (`markets_in`: {series: [market]} for tests); a
-    failed read reuses the file's."""
+    failed read reuses the file's. IN SEASON's readers (`observe` the
+    season's official snowfall, `blend` the National Blend runs, `asos`
+    today's reports) are injectable for tests."""
     now = now or datetime.now(timezone.utc)
     ts = now.timestamp()
     old = _read_json(path)
@@ -413,21 +679,32 @@ def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
     stamp = now.isoformat()
     out: Dict[str, dict] = {}
     reads = 0
+    started = {t for t, spec in specs.items() if season_started(spec, now)}
+    season_obs: Dict[str, dict] = {k: v for k, v in (old.get("season_obs") or {}).items()
+                                   if isinstance(v, dict)}
+    blends: Dict[str, dict] = {k: v for k, v in (old.get("blend") or {}).items()
+                               if isinstance(v, dict)}
+    guards: Dict[str, Optional[str]] = {}
+    if IN_SEASON and started:
+        guards = _in_season_guards({t: specs[t] for t in started}, now, ts, blends, blend, asos)
     for t, spec in sorted(specs.items()):
-        if season_started(spec, now):
-            missing[t] = "the season started (no in-season layer: stands aside)"
+        if t in started and not IN_SEASON:
+            missing[t] = "the season started (IMM_SNOW_DAYS_IN_SEASON=0: stands aside)"
             continue
         key = f"{spec['station']}|{spec['start']}|{spec['end']}|{spec['thr']:g}"
         h = hist.get(key) or {}
+        if t in started and h.get("counts") is not None and h.get("qdays") is None:
+            h = {}                         # an old history entry: read it again for its days
         if h.get("counts") is None and not (
                 h.get("why") and ts - float(h.get("at") or 0) < HIST_RETRY_SECS) \
                 and reads < MAX_HIST_READS:
             reads += 1
             try:
-                sid, counts = station_seasons(spec["station"], date.fromisoformat(spec["start"]),
-                                              date.fromisoformat(spec["end"]), spec["thr"],
-                                              fetch=fetch)
-                h = hist[key] = {"sid": sid, "counts": counts, "at": ts}
+                sid, counts, qd = station_seasons(spec["station"],
+                                                  date.fromisoformat(spec["start"]),
+                                                  date.fromisoformat(spec["end"]), spec["thr"],
+                                                  fetch=fetch)
+                h = hist[key] = {"sid": sid, "counts": counts, "qdays": qd, "at": ts}
                 ns = sorted(n for _y, n in counts)
                 _log(f"history {key}: {sid}, {len(counts)} seasons, median "
                      f"{ns[len(ns) // 2]} days")
@@ -436,6 +713,16 @@ def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
                 _log(f"! history {key} failed: {h['why']}")
         if h.get("counts") is None:
             missing[t] = "no history" + (f" ({h['why']})" if h.get("why") else "")
+            continue
+        if t in started:
+            row, why = _in_season_market(spec, h, now, ts, season_obs, observe,
+                                         guards.get(t))
+            if row is None:
+                missing[t] = why
+                continue
+            out[t] = dict(row, event=spec["event"], fetched_at=stamp, station=spec["station"],
+                          sid=h.get("sid"), floor=spec["floor"], cap=spec["cap"],
+                          window=[spec["start"], spec["end"]], thr=spec["thr"])
             continue
         allc = [tuple(c) for c in h["counts"]]
         rc = recent_counts(allc, date.fromisoformat(spec["start"]))
@@ -451,14 +738,78 @@ def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
     payload = {"generated_at": stamp, "markets": out, "missing": missing,
                "series": joined, "rejected": rejected, "discovered_at": disc_at,
                "specs": specs, "specs_at": specs_at, "hist": hist,
+               "season_obs": season_obs, "blend": blends,
                "model": {"hist_seasons": HIST_SEASONS, "min_seasons": MIN_SEASONS,
                          "fair_seasons": FAIR_SEASONS, "fair_min_seasons": FAIR_MIN_SEASONS,
-                         "max_missing_days": MAX_MISSING_DAYS}}
+                         "max_missing_days": MAX_MISSING_DAYS, "in_season": IN_SEASON,
+                         "guard_days": GUARD_DAYS, "guard_p": GUARD_P}}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fo:
         json.dump(payload, fo, indent=1)
     os.replace(tmp, path)
     return len(out), len(missing)
+
+
+def _in_season_guards(specs: Dict[str, dict], now: datetime, ts: float,
+                      blends: Dict[str, dict], blend: Callable, asos: Callable
+                      ) -> Dict[str, Optional[str]]:
+    """{ticker: why the snow guard trips, or None} for the in-season markets:
+    each station's blend runs (read again after FORECAST_TTL_SECS; a failed
+    read keeps the last) and today's ASOS reports (one read for every
+    station; a failed read trips them all)."""
+    stations = sorted({sp["station"] for sp in specs.values()})
+    for icao in stations:
+        b = blends.get(icao) or {}
+        if ts - float(b.get("at") or 0.0) < FORECAST_TTL_SECS:
+            continue
+        try:
+            got = blend(icao)
+            blends[icao] = {"at": ts, "nbs": got.get("nbs") or [], "nbe": got.get("nbe") or []}
+        except Exception as ex:
+            _log(f"! blend {icao} failed ({type(ex).__name__}: {str(ex)[:100]})")
+    since = min(local_midnight_utc(sp, local_day(sp, now)) for sp in specs.values())
+    try:
+        reports = asos([icao[1:] for icao in stations], since, now)
+        asos_why = None
+    except Exception as ex:
+        reports, asos_why = {}, f"ASOS read failed ({type(ex).__name__})"
+    out: Dict[str, Optional[str]] = {}
+    for t, sp in specs.items():
+        until = local_midnight_utc(sp, local_day(sp, now) + timedelta(days=GUARD_DAYS))
+        b = blends.get(sp["station"])
+        why = forecast_guard(b, now, until) if b else "no National Blend run read"
+        if why is None:
+            if asos_why:
+                why = asos_why
+            else:
+                mid = local_midnight_utc(sp, local_day(sp, now))
+                why = obs_guard([r for r in reports.get(sp["station"][1:], []) if r[0] >= mid],
+                                now)
+        out[t] = why
+    return out
+
+
+def _in_season_market(spec: dict, h: dict, now: datetime, ts: float,
+                      season_obs: Dict[str, dict], observe: Callable,
+                      guard_why: Optional[str]) -> Tuple[Optional[dict], str]:
+    """The in-season row of one market: its station's season read (kept
+    SEASON_TTL_SECS once complete through yesterday, else read at every
+    pass), then in_season_row."""
+    sid = h.get("sid") or spec["station"]
+    start = date.fromisoformat(spec["start"])
+    yesterday = min(local_day(spec, now) - timedelta(days=1), date.fromisoformat(spec["end"]))
+    key = f"{sid}|{spec['start']}"
+    so = season_obs.get(key) or {}
+    daily = so.get("daily") or {}
+    done = yesterday < start or daily.get(yesterday.isoformat()) is not None
+    if not (done and ts - float(so.get("at") or 0.0) < SEASON_TTL_SECS):
+        try:
+            daily = observe(sid, start, max(yesterday, start))
+            season_obs[key] = {"at": ts, "daily": daily}
+        except Exception as ex:
+            if not daily:
+                return None, f"no season read ({type(ex).__name__}: {str(ex)[:80]})"
+    return in_season_row(spec, h.get("qdays") or {}, daily, now, guard_why)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

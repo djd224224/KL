@@ -54560,7 +54560,11 @@ class TestSnowDaysGate(unittest.TestCase):
         self.assertIsNone(caps)
         self.assertEqual(self._write(age=5 * 3600), 1)
         why, inp, caps = imm.snow_days_gate(self.T, now, 40.0, 50.0)
-        self.assertIn("old", why)                                # stale: 4h TTL
+        self.assertIn("old", why)                                # stale
+        # 60 min since 2026-12-02 (IN SEASON: a row is a guard someone checks)
+        self.assertEqual(imm.SNOW_DAYS_TTL_MIN, 60)
+        self._write(age=61 * 60)
+        self.assertIn("old", imm.snow_days_gate(self.T, now, 40.0, 50.0)[0])
         self._write()
         # NO MARGIN (Jack 2026-11-15: "remove margin filter on snow days"):
         # the rungs rest up to the fair, never through it; the band stays 10c
@@ -54586,11 +54590,19 @@ class TestSnowDaysGate(unittest.TestCase):
             self.assertEqual(imm.snow_days_gate(self.T, now, 1.0, 99.0)[2], (None, 15))
 
     def test_the_window_day_is_read_first_and_cuts_off_at_its_start(self):
+        """In season (2026-12-02) the event date is the window's LAST day; with
+        IMM_SNOW_DAYS_IN_SEASON=0 its first, as before."""
         exp = datetime(2027, 4, 2, 14, tzinfo=timezone.utc)
+        self.assertTrue(imm.SNOW_DAYS_IN_SEASON)
         self.assertEqual(imm.parse_event_date("KXSNOWDAYS-01DEC26-01APR27"),
-                         datetime(2026, 12, 1, 5, tzinfo=timezone.utc))
+                         datetime(2027, 4, 1, 4, tzinfo=timezone.utc))      # 00:00 EDT Apr 1
         self.assertEqual(imm.trade_cutoff_utc("KXSNOWDAYS-01DEC26-01APR27", exp, exp),
-                         datetime(2026, 12, 1, 5, tzinfo=timezone.utc))
+                         datetime(2027, 4, 1, 4, tzinfo=timezone.utc))
+        with mock.patch.object(imm, "SNOW_DAYS_IN_SEASON", False):
+            self.assertEqual(imm.parse_event_date("KXSNOWDAYS-01DEC26-01APR27"),
+                             datetime(2026, 12, 1, 5, tzinfo=timezone.utc))
+            self.assertEqual(imm.trade_cutoff_utc("KXSNOWDAYS-01DEC26-01APR27", exp, exp),
+                             datetime(2026, 12, 1, 5, tzinfo=timezone.utc))
         self.assertIsNone(imm.parse_event_date("KXSNOWDAYS-01APR27-01DEC26"))
         ov = imm.SERIES_OVERRIDES["KXSNOWDAYS"]
         self.assertEqual((ov.price_min_cents, ov.price_max_cents, ov.size_mult),

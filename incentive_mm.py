@@ -17416,7 +17416,7 @@ _CONFIG_CODE_KNOBS = (
     # ...the snow-day counts (2026-11-14); model knobs in snow_days_fair.py
     "SNOW_DAYS_ENABLE", "SNOW_DAYS_SERIES", "SNOW_DAYS_AUTO", "SNOW_DAYS_LEAD",
     "SNOW_DAYS_TOL_CENTS", "SNOW_DAYS_RUNG_TOL_CENTS", "SNOW_DAYS_TTL_MIN",
-    "SNOW_DAYS_SIZE_MULT",
+    "SNOW_DAYS_SIZE_MULT", "SNOW_DAYS_IN_SEASON",
     # ...the weekday-precipitation counts (2026-11-29); model knobs in precip_days_fair.py
     "PRECIP_DAYS_ENABLE", "PRECIP_DAYS_SERIES", "PRECIP_DAYS_LEAD", "PRECIP_DAYS_TOL_CENTS",
     "PRECIP_DAYS_RUNG_TOL_CENTS", "PRECIP_DAYS_TTL_MIN", "PRECIP_DAYS_SIZE_MULT",
@@ -20646,8 +20646,16 @@ def snow_monthly_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 #   - FAIR: snow_days_fair.py (refresher thread "snow-days", every
 #     SNOW_DAYS_REFRESH_SECS) -- the mean payout over the last 10 seasons'
 #     counts at the station (ACIS; 40 read, the 40-season mean ran a median
-#     11c over the book at the start -- Jack 2026-11-15: "Yes, last 10");
-#     out once the season starts (no observed layer yet).
+#     11c over the book at the start -- Jack 2026-11-15: "Yes, last 10").
+#     IN SEASON (Jack 2026-12-02: "Do this task here"; Kalshi lists weekly
+#     programs mid-season, 12/03-12/10 $4,070 over 22 markets): the snow days
+#     counted so far (ACIS, through yesterday) + today and the next two days
+#     at 0 + the last 10 seasons' rest of the window, written ONLY while the
+#     writer's SNOW GUARD holds (the National Blend sees no snow over those
+#     three days, today's ASOS reports show none, yesterday is read); else
+#     the market goes to "missing" and the gate stands it aside. Backtest
+#     (2012-25, 293 city-seasons): RMSE 31.7c Dec 1 .. 22.3c Feb 1 .. 5.3c
+#     Mar 15; the 12/02 books sat a median -1.5c from it.
 #   - GATE (snow_days_gate), the crypto event gate's shape, fails CLOSED: no
 #     fair or a stale one, or a touch fighting the fair by more than
 #     SNOW_DAYS_TOL_CENTS (10c), stands the market aside; otherwise every rung
@@ -20663,8 +20671,10 @@ def snow_monthly_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 #     the rung margin (fair_lead_margin: FAIR_LEAD_MARGIN_C at least), so a
 #     1c x 99c book gets a 200 bid and ask ahead of its walls, as the Zillow
 #     cities' did.
-#   - HOURS: out 00:00 ET of the window's first day (parse_event_date reads
-#     01DEC26 day-first; the generic YYMONDD read it as 2001-12-26). Price
+#   - HOURS: out 00:00 ET of the window's LAST day in season
+#     (SNOW_DAYS_IN_SEASON; its first day with IMM_SNOW_DAYS_IN_SEASON=0, the
+#     writer then off in season too) -- parse_event_date reads 01DEC26 /
+#     01APR27 day-first; the generic YYMONDD read 2001-12-26. Price
 #     band 1-99c (the caps do the band's job), x SNOW_DAYS_SIZE_MULT (the snow
 #     families' x2), x1 at every hour.
 #   - AUTO-ENROLL: the writer's "series" (a SNOW series every market of which
@@ -20677,9 +20687,15 @@ SNOW_DAYS_AUTO = os.environ.get("IMM_SNOW_DAYS_AUTO", "1") == "1"
 SNOW_DAYS_LEAD = os.environ.get("IMM_SNOW_DAYS_LEAD", "1") == "1"
 SNOW_DAYS_TOL_CENTS = _env_int("IMM_SNOW_DAYS_TOL_CENTS", 10)        # the stand-aside band
 SNOW_DAYS_RUNG_TOL_CENTS = max(0, _env_int("IMM_SNOW_DAYS_RUNG_TOL_CENTS", 0))   # the rungs' margin
-SNOW_DAYS_TTL_MIN = _env_int("IMM_SNOW_DAYS_TTL_MIN", 240)
+# 240 -> 60 (2026-12-02, IN SEASON): the writer refreshes every 15 min and an
+# in-season row stands only while its snow guard holds -- a row an hour old is
+# a guard nobody is checking
+SNOW_DAYS_TTL_MIN = _env_int("IMM_SNOW_DAYS_TTL_MIN", 60)
 SNOW_DAYS_REFRESH_SECS = _env_int("IMM_SNOW_DAYS_REFRESH_SECS", 900)
 SNOW_DAYS_SIZE_MULT = _env_float("IMM_SNOW_DAYS_SIZE_MULT", 2.0)
+# IN SEASON (2026-12-02): the window's last day is the event date; the writer
+# reads the same switch (env => task-level restart)
+SNOW_DAYS_IN_SEASON = os.environ.get("IMM_SNOW_DAYS_IN_SEASON", "1") == "1"
 SNOW_DAYS_FILE = os.environ.get(
     "IMM_SNOW_DAYS_FILE", os.path.join(STATUS_DIR, "snow_days_fair.json"))
 SNOW_DAYS_ARCHETYPE = "KXSNOWDAYS"
@@ -20755,10 +20771,10 @@ def snow_days_fair_c(ticker: str, now_ts: float) -> Optional[float]:
     return None if why else float(inputs["fair"])
 
 
-def snow_days_event_date(event_ticker: str) -> Optional[date]:
+def snow_days_event_date(event_ticker: str, last: bool = False) -> Optional[date]:
     """The window's first day of a snow-day event ticker, two DDMONYY
-    segments, day FIRST: KXSNOWDAYS-01DEC26-01APR27 -> 2026-12-01; else
-    None."""
+    segments, day FIRST: KXSNOWDAYS-01DEC26-01APR27 -> 2026-12-01 (its last
+    day, 2027-04-01, with `last`); else None."""
     parts = (event_ticker or "").split("-")
     if len(parts) < 3:
         return None
@@ -20772,7 +20788,9 @@ def snow_days_event_date(event_ticker: str) -> Optional[date]:
             days.append(date(2000 + int(m.group(3)), month, int(m.group(1))))
         except ValueError:
             return None
-    return days[0] if days[0] < days[1] else None
+    if not days[0] < days[1]:
+        return None
+    return days[1] if last else days[0]
 
 
 # ----------------------------------------------------------------------------
@@ -27343,9 +27361,10 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
             return None
         return ET.localize(datetime(pe.year, pe.month, pe.day)).astimezone(timezone.utc)
     # a snow-day count (2026-11-14) reads its window's FIRST day too:
-    # KXSNOWDAYS-01DEC26-01APR27 -> Dec 1, 2026 (YYMONDD: 2001-12-26)
+    # KXSNOWDAYS-01DEC26-01APR27 -> Dec 1, 2026 (YYMONDD: 2001-12-26) -- and
+    # its LAST day in season (SNOW_DAYS_IN_SEASON, 2026-12-02: Apr 1, 2027)
     if snow_days_series(event_ticker.split("-")[0]):
-        sd = snow_days_event_date(event_ticker)
+        sd = snow_days_event_date(event_ticker, last=SNOW_DAYS_IN_SEASON)
         if sd is None:
             return None
         return ET.localize(datetime(sd.year, sd.month, sd.day)).astimezone(timezone.utc)
@@ -54577,7 +54596,10 @@ class IncentiveMarketMaker:
                 f"{SNOW_DAYS_TOL_CENTS}c band), rungs {SNOW_DAYS_RUNG_TOL_CENTS}c clear of the "
                 f"fair (never through it), leads "
                 f"{'on' if SNOW_DAYS_LEAD else 'off'}, x{SNOW_DAYS_SIZE_MULT:g}, 1-99c, "
-                f"out 00:00 ET of the window's first day, ttl {SNOW_DAYS_TTL_MIN}m")
+                + (f"in season while the writer's snow guard holds, out 00:00 ET of the "
+                   f"window's last day" if SNOW_DAYS_IN_SEASON
+                   else "out 00:00 ET of the window's first day")
+                + f", ttl {SNOW_DAYS_TTL_MIN}m")
         if PRECIP_DAYS_ENABLE:
             log(f"weekday-precipitation counts (2026-11-29): "
                 f"{','.join(sorted(PRECIP_DAYS_SERIES))}"

@@ -170,12 +170,15 @@ class TestWrite(unittest.TestCase):
         self.assertEqual(len(self.calls), n)                  # the file's history
 
     def test_no_fair_once_the_season_starts_or_without_history(self):
+        """With the in-season layer off (IMM_SNOW_DAYS_IN_SEASON=0) the file is
+        the pre-season one: no fair from the window's first local day."""
         start = datetime(2026, 12, 1, 5, tzinfo=UTC)        # 00:00 EST Dec 1
         s.write_fair_file(self.path, now=start - timedelta(minutes=1),
                           markets_in={"KXSNOWDAYS": [market()]}, fetch=self.fetch)
         self.assertIn("KXSNOWDAYS-01DEC26-01APR27-ATL", self.read()["markets"])
-        s.write_fair_file(self.path, now=start, markets_in={"KXSNOWDAYS": [market()]},
-                          fetch=self.fetch)
+        with mock.patch.object(s, "IN_SEASON", False):
+            s.write_fair_file(self.path, now=start, markets_in={"KXSNOWDAYS": [market()]},
+                              fetch=self.fetch)
         d = self.read()
         self.assertEqual(d["markets"], {})
         self.assertIn("season started", d["missing"]["KXSNOWDAYS-01DEC26-01APR27-ATL"])
@@ -258,6 +261,159 @@ class TestWrite(unittest.TestCase):
         # the real rejection waits RETRY_SECS as before
         self.assertEqual({t for p, t in calls if p == "/markets"}, {"KXSNOWDAYSB"})
 
+
+
+ATL_T = "KXSNOWDAYS-01DEC26-01APR27-ATL"
+
+
+def hist_offsets(offs, thr=0.1):
+    """Every 1980-2025 season snows on the window's days `offs` (from Dec 1)."""
+    daily = {}
+    for y in range(1980, 2026):
+        d0 = date(y, 12, 1)
+        for k in range((date(y + 1, 4, 1) - d0).days + 1):
+            daily[(d0 + timedelta(days=k)).isoformat()] = thr if k in offs else 0.0
+    return daily
+
+
+def blend_rows(runtime, step, n, pop_key, snow_key, pop=0, psn=0, snow=0.0, wet_at=None):
+    """An IEM mos.json run: n periods `step` hours apart; `wet_at` (an index)
+    carries pop/psn/snow, the rest dry."""
+    rows = []
+    for i in range(1, n + 1):
+        ft = runtime + timedelta(hours=step * i)
+        wet = wet_at is None or i == wet_at
+        rows.append({"runtime_utc": runtime.strftime("%Y-%m-%dT%H:%M:00.000"),
+                     "ftime_utc": ft.strftime("%Y-%m-%dT%H:%M:00.000"),
+                     pop_key: pop if wet else 0, "psn": psn if wet else 0,
+                     snow_key: snow if wet else 0.0})
+    return rows
+
+
+class TestInSeason(unittest.TestCase):
+    """Jack 2026-12-02: "Do this task here" -- the in-season fair: counted so
+    far + the guarded days at 0 + the last ten seasons' rest, quoted only
+    while THE SNOW GUARD holds."""
+    NOW = datetime(2026, 12, 10, 15, tzinfo=UTC)           # 10:00 EST Dec 10
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.path = os.path.join(self.dir, "snow_days_fair.json")
+        self.season = {(date(2026, 12, 1) + timedelta(days=k)).isoformat(): 0.0
+                       for k in range(9)}                    # Dec 1 .. Dec 9, dry
+        self.run = self.NOW - timedelta(hours=1)
+        self.nbs = blend_rows(self.run, 6, 12, "p06", "s06")
+        self.nbe = blend_rows(self.run, 12, 20, "p12", "s12")
+        self.reports = {"ATL": [(self.NOW - timedelta(minutes=8), "", 0.0, 50.0)]}
+        self.reads = []
+
+    def write(self, now=None, **kw):
+        def observe(sid, a, b):
+            self.reads.append(("season", sid, a, b))
+            return dict(self.season)
+        return s.write_fair_file(
+            self.path, now=now or self.NOW, markets_in={"KXSNOWDAYS": [market()]},
+            fetch=kw.get("fetch") or (lambda sid, a, b: hist_offsets({5, 40, 70})),
+            observe=observe,
+            blend=lambda icao: {"nbs": self.nbs, "nbe": self.nbe},
+            asos=lambda iems, since, now: self.reports)
+
+    def read(self):
+        with open(self.path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_counted_plus_the_guarded_days_plus_the_rest(self):
+        self.write()
+        row = self.read()["markets"][ATL_T]
+        # every season snows Dec 6, Jan 10, Feb 9; the rest starts Dec 13 (today
+        # and two days guarded), so 2 of 3 lie ahead and nothing counted yet: 2
+        # of a 0-4 range
+        self.assertEqual((row["phase"], row["counted"], row["through"], row["rest_from"],
+                          row["guarded"], row["p"]),
+                         ("in", 0, "2026-12-09", "2026-12-13", ["2026-12-10", "2026-12-12"], 0.5))
+        self.assertEqual(row["seasons"], 10)
+        # a snow day this season counts
+        self.season["2026-12-03"] = 0.4
+        self.reports = {"ATL": [(self.NOW + timedelta(minutes=112), "", 0.0, 52.0)]}
+        self.write(now=self.NOW + timedelta(hours=2))
+        self.assertEqual(self.read()["markets"][ATL_T]["counted"], 1)
+        self.assertEqual(self.read()["markets"][ATL_T]["p"], 0.75)
+
+    def test_yesterday_must_be_read(self):
+        self.season.pop("2026-12-09")
+        self.write()
+        d = self.read()
+        self.assertNotIn(ATL_T, d["markets"])
+        self.assertIn("no official snowfall yet for 2026-12-09", d["missing"][ATL_T])
+
+    def test_the_snow_guard(self):
+        cases = [
+            ("nbs", dict(pop=40, psn=50, wet_at=3), "snow possible"),     # 20% snow
+            ("nbs", dict(pop=0, psn=0, snow=0.2, wet_at=5), "snow possible"),
+            ("nbe", dict(pop=30, psn=80, wet_at=4), None),     # NBS covers it: no trip
+            ("obs", ("-SN BR", 0.01, 31.0), "-SN BR reported"),
+            ("obs", ("RA", 0.02, 34.0), "precipitation at 34F"),
+            ("obs", ("RA", 0.02, 41.0), None),                 # rain at 41F: no snow
+            ("stale_obs", None, "no ASOS report"),
+            ("stale_blend", None, "does not reach"),
+        ]
+        for kind, arg, want in cases:
+            self.setUp()
+            if kind == "nbs":
+                self.nbs = blend_rows(self.run, 6, 12, "p06", "s06", **arg)
+            elif kind == "nbe":
+                self.nbe = blend_rows(self.run, 12, 20, "p12", "s12", **arg)
+            elif kind == "obs":
+                self.reports["ATL"].insert(0, (self.NOW - timedelta(hours=3),) + arg)
+            elif kind == "stale_obs":
+                self.reports = {"ATL": [(self.NOW - timedelta(hours=3), "", 0.0, 50.0)]}
+            elif kind == "stale_blend":
+                old = self.NOW - timedelta(days=2)
+                self.nbs = blend_rows(old, 6, 12, "p06", "s06")
+                self.nbe = blend_rows(old, 12, 4, "p12", "s12")
+            self.write()
+            d = self.read()
+            if want is None:
+                self.assertIn(ATL_T, d["markets"], (kind, arg, d["missing"].get(ATL_T)))
+            else:
+                self.assertNotIn(ATL_T, d["markets"], (kind, arg))
+                self.assertIn(want, d["missing"][ATL_T], (kind, arg))
+                self.assertIn("snow guard", d["missing"][ATL_T])
+
+    def test_the_extended_blend_covers_past_the_short_range(self):
+        self.nbs = blend_rows(self.run, 6, 4, "p06", "s06")        # 24h only
+        self.write()
+        self.assertIn(ATL_T, self.read()["markets"])                # NBE takes over
+        self.nbe = blend_rows(self.run, 12, 20, "p12", "s12", pop=20, psn=60, wet_at=4)
+        self.write(now=self.NOW + timedelta(hours=1))
+        self.assertIn("NBE", self.read()["missing"][ATL_T])
+
+    def test_an_old_history_entry_is_read_again_for_its_days(self):
+        pre = datetime(2026, 11, 20, tzinfo=UTC)
+        calls = []
+
+        def fetch(sid, a, b):
+            calls.append(sid)
+            return hist_offsets({5, 40, 70})
+        self.write(now=pre, fetch=fetch)
+        d = self.read()
+        for h in d["hist"].values():
+            h.pop("qdays", None)                          # the file before 12/02
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        n = len(calls)
+        self.write(fetch=fetch)
+        self.assertEqual(len(calls), n + 1)
+        self.assertIn(ATL_T, self.read()["markets"])
+        self.assertTrue(all("qdays" in h for h in self.read()["hist"].values()))
+
+    def test_the_season_read_is_kept_once_complete(self):
+        self.write()
+        n = sum(1 for r in self.reads if r[0] == "season")
+        self.write(now=self.NOW + timedelta(minutes=15))
+        self.assertEqual(sum(1 for r in self.reads if r[0] == "season"), n)
+        self.assertEqual(self.reads[0][3], date(2026, 12, 9))      # through yesterday
 
 if __name__ == "__main__":
     unittest.main()

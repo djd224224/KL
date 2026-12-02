@@ -129,6 +129,13 @@ def rule_stop(series: str, event_ticker: str, market: Optional[dict],
         stop = imm.ca_stop_utc(event_ticker)
         if stop is not None:
             out.append((stop, f"Carbon Arc month's last {imm.CA_LATE_STOP_DAYS:g} days"))
+    # the snow-day counts' season start while their in-season layer is off
+    # (2026-12-02; IMM_SNOW_DAYS_IN_SEASON=0: the writer prices no market in
+    # season and the bot is out from 00:00 ET of the window's first day)
+    if not getattr(imm, "SNOW_DAYS_IN_SEASON", True) and imm.snow_days_series(series):
+        stop = imm.parse_event_date(event_ticker)
+        if stop is not None:
+            out.append((stop, "the snow-day season started (IMM_SNOW_DAYS_IN_SEASON=0)"))
     ov = imm.series_override(series)
     if ov is not None and ov.cutoff_from_close_min is not None and close_time is not None:
         mins = imm.rt_settled_close_min(series, ov.cutoff_from_close_min, market)
