@@ -62,10 +62,34 @@ class TestReadout(unittest.TestCase):
         self.assertIsNone(R.modelled_change(None, None))
 
     def test_watch_only_under_the_1_in_10_line(self):
-        self.assertEqual(R.flags({"cpc": 0.0}, {"cpc": -4.0}), [])
-        f = R.flags({"cpc": -5.0}, {"cpc": -6.0})
+        # Lines on fills before the pinned cutoff: rain 0.0c, dry -3.0c.
+        self.assertEqual((R.WINDOW_P10, R.PRIOR), ({"wet": 0.0, "dry": -3.0}, {"wet": 13.3, "dry": 2.4}))
+        self.assertEqual(R.flags({"cpc": 0.0}, {"cpc": -2.9}), [])
+        f = R.flags({"cpc": -5.0}, {"cpc": -4.0})
         self.assertEqual(len(f), 2)
         self.assertTrue(f[0].startswith("WATCH: rain-day fills earned -5.0c"))
+
+    def test_fills_after_the_pinned_cutoff_are_marked_late(self):
+        utc = dt.timezone.utc
+        at = lambda h, m: dt.datetime(2026, 12, 2, h, m, tzinfo=utc)
+        self.fills[D1][0]["fill_ts"] = at(14, 5)     # NY: pinned 14:05 UTC -> late
+        self.fills[D1][1]["fill_ts"] = at(15, 4)     # CHI: pinned 15:05 UTC -> in
+        rows = {r["n"]: r for r in self.rows()}
+        self.assertTrue(rows[40.0]["late"])
+        self.assertFalse(rows[20.0]["late"])
+        self.fills[D1][0]["fill_ts"] = at(14, 4)
+        self.fills[D1][1]["fill_ts"] = at(15, 5)
+        rows = {r["n"]: r for r in self.rows()}
+        self.assertEqual((rows[40.0]["late"], rows[20.0]["late"]), (False, True))
+        # naive times are UTC; unknown times and non-morning orders are never late
+        f = {"market_ticker": WET_T, "fill_ts": dt.datetime(2026, 12, 2, 14, 30)}
+        self.assertTrue(R.after_pinned_cutoff(f, {"run_slot": "morning"}, D1))
+        self.assertFalse(R.after_pinned_cutoff(f, {"run_slot": "west_late"}, D1))
+        self.assertFalse(R.after_pinned_cutoff(f, None, D1))
+        self.assertFalse(R.after_pinned_cutoff(dict(f, fill_ts="x"), {"run_slot": "morning"}, D1))
+        # Louisville is on the 14:05 list; Denver is not
+        self.assertEqual(R.pinned_cutoff_utc("KXHIGHTSDF-26DEC02-B40.5", D1).hour, 14)
+        self.assertEqual(R.pinned_cutoff_utc("KXHIGHDEN-26DEC02-B40.5", D1).hour, 15)
 
     def test_order_stats_by_rain_flag(self):
         orders = [{"client_order_id": "w1", "market_ticker": WET_T, "run_slot": "morning", "is_wet": True,
@@ -90,6 +114,12 @@ class TestReadout(unittest.TestCase):
         self.assertIn("dry days: no settled day-of fills", txt)
         self.assertIn("keep it running and read again at 6 weeks", txt)
         self.assertIn("KXHIGH_WET_SIZE_MULT and KXHIGH_DRY_SIZE_MULT both 1.0", txt)
+        self.assertIn("fills before the pinned cutoff: rain +13.3c, dry +2.4c", txt)
+        self.assertNotIn("Left out", txt)
+        txt = R.render(D1, D2, a, {True: None, False: None}, st, st, 4.4, [],
+                       {"before": {"n": 120.0, "pnl": -9.5}})
+        self.assertIn("Left out, every window", txt)
+        self.assertIn("before: -$9.50 on 120 contracts", txt)
 
 
 if __name__ == "__main__":
