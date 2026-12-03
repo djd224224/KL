@@ -290,6 +290,10 @@ def blend_rows(runtime, step, n, pop_key, snow_key, pop=0, psn=0, snow=0.0, wet_
     return rows
 
 
+# a climate report issued 01:30 EST Dec 10, after Dec 9 ended
+AFTER = "2026-12-10T06:30:00+00:00"
+
+
 class TestInSeason(unittest.TestCase):
     """Jack 2026-12-02: "Do this task here" -- the in-season fair: counted so
     far + the guarded days at 0 + the last ten seasons' rest, quoted only
@@ -307,6 +311,7 @@ class TestInSeason(unittest.TestCase):
         self.nbe = blend_rows(self.run, 12, 22, "p12", "s12")        # 11 days
         self.reports = {"ATL": [(self.NOW - timedelta(minutes=8), "", 0.0, 50.0)]}
         self.reads = []
+        self.cli = {}                      # the climate reports: {day: (snow, issued)}
 
     def write(self, now=None, **kw):
         def observe(sid, a, b):
@@ -317,7 +322,16 @@ class TestInSeason(unittest.TestCase):
             fetch=kw.get("fetch") or (lambda sid, a, b: hist_offsets({5, 40, 70})),
             observe=observe,
             blend=lambda icao: {"nbs": self.nbs, "nbe": self.nbe},
-            asos=lambda iems, since, now: self.reports)
+            asos=lambda iems, since, now: self.reports, cli=self.read_cli)
+
+    def read_cli(self, icao, years):
+        self.reads.append(("cli", icao, tuple(years)))
+        if isinstance(self.cli, Exception):
+            raise self.cli
+        return dict(self.cli)
+
+    def cli_reads(self):
+        return [r for r in self.reads if r[0] == "cli"]
 
     def read(self):
         with open(self.path, encoding="utf-8") as f:
@@ -507,6 +521,119 @@ class TestInSeason(unittest.TestCase):
         d = self.read()
         self.assertNotIn(ATL_T, d["markets"])
         self.assertIn("no official snowfall yet for 2026-12-09", d["missing"][ATL_T])
+
+    def test_a_day_acis_has_not_posted_is_read_from_the_climate_report(self):
+        """ACIS lags the NWS daily climate report by hours (12/03: Dec 2
+        still missing at 12 of 23 stations at 12:24Z, their CLIs out
+        05:53Z-11:50Z): the day comes from the market station's CLI once a
+        report issued after the day ended has it."""
+        cases = [
+            ((0.0, AFTER), 0, None),
+            ((0.4, AFTER), 1, None),                            # a snow day counts
+            ((0.05, AFTER), 0, None),                           # under the 0.1 in line
+            # the day's own afternoon report (16:30 EST Dec 9) is a partial day
+            ((0.4, "2026-12-09T21:30:00+00:00"), None, "no official snowfall yet for 2026-12-09"),
+            ((None, AFTER), None, "no official snowfall yet for 2026-12-09"),      # 'M'
+            ((0.0, ""), None, "no official snowfall yet for 2026-12-09"),  # no issue time
+        ]
+        for entry, counted, why in cases:
+            self.setUp()
+            self.season.pop("2026-12-09")
+            self.cli = {"2026-12-09": entry, "2026-12-08": (5.0, AFTER)}
+            self.write()
+            d = self.read()
+            self.assertEqual(self.cli_reads(), [("cli", "KATL", (2026,))], entry)
+            if why:
+                self.assertNotIn(ATL_T, d["markets"], entry)
+                self.assertIn(why, d["missing"][ATL_T], entry)
+                continue
+            row = d["markets"][ATL_T]
+            # ACIS's own Dec 8 (0.0) stands over the report's 5.0
+            self.assertEqual((row["counted"], row["through"], row["cli_days"]),
+                             (counted, "2026-12-09", ["2026-12-09"]), entry)
+        # once ACIS posts, its number wins and the report is not read
+        self.setUp()
+        self.cli = {"2026-12-09": (0.4, AFTER)}
+        self.write()
+        row = self.read()["markets"][ATL_T]
+        self.assertEqual(row["counted"], 0)
+        self.assertNotIn("cli_days", row)
+        self.assertEqual(self.cli_reads(), [])
+
+    def test_the_climate_report_is_read_again_after_its_ttl(self):
+        self.season.pop("2026-12-09")
+        self.write()                                          # no report yet
+        self.assertIn("no official snowfall yet for 2026-12-09", self.read()["missing"][ATL_T])
+        self.assertEqual(len(self.cli_reads()), 1)
+        self.cli = {"2026-12-09": (0.0, AFTER)}
+        self.write(now=self.NOW + timedelta(minutes=15))      # inside CLI_TTL_SECS
+        self.assertEqual(len(self.cli_reads()), 1)
+        self.assertNotIn(ATL_T, self.read()["markets"])
+        self.write(now=self.NOW + timedelta(minutes=31))
+        self.assertEqual(len(self.cli_reads()), 2)
+        self.assertEqual(self.read()["markets"][ATL_T]["cli_days"], ["2026-12-09"])
+        # settled: no more reads while ACIS is still short
+        self.write(now=self.NOW + timedelta(minutes=62))
+        self.assertEqual(len(self.cli_reads()), 2)
+        self.assertIn(ATL_T, self.read()["markets"])
+        # a failed read: the city waits
+        self.setUp()
+        self.season.pop("2026-12-09")
+        self.cli = RuntimeError("IEM down")
+        with mock.patch.object(s, "_log") as lg:
+            self.write()
+        self.assertIn("no official snowfall yet", self.read()["missing"][ATL_T])
+        self.assertTrue(any("climate report KATL failed" in str(c) for c in lg.call_args_list))
+        # IMM_SNOW_DAYS_CLI_FILL=0: ACIS only
+        self.setUp()
+        self.season.pop("2026-12-09")
+        self.cli = {"2026-12-09": (0.0, AFTER)}
+        with mock.patch.object(s, "CLI_FILL", False):
+            self.write()
+        self.assertNotIn(ATL_T, self.read()["markets"])
+        self.assertEqual(self.cli_reads(), [])
+
+    def test_fetch_cli_reads_each_day_and_when_it_was_issued(self):
+        calls = []
+
+        class Resp:
+            status_code = 200
+
+            def __init__(self, data):
+                self.data = data
+
+            def json(self):
+                return {"results": self.data}
+
+            def raise_for_status(self):
+                pass
+
+        class Http:
+            def get(self, url, params=None, **kw):
+                calls.append(dict(params))
+                return Resp([
+                    {"valid": "2026-12-02", "snow": 0.4, "product": "202612030553-KPHI-CDUS41-CLIPHL"},
+                    {"valid": "2026-12-03", "snow": "T", "product": "202612032130-KPHI-CDUS41-CLIPHL"},
+                    {"valid": "2026-12-04", "snow": "M", "product": "x"}])
+        with mock.patch.object(s, "IEM_GAP_SECS", 0):
+            got = s.fetch_cli("KPHL", [2026, 2026], http=Http())
+        self.assertEqual(calls, [{"station": "KPHL", "year": 2026}])
+        self.assertEqual(got, {"2026-12-02": (0.4, "2026-12-03T05:53:00+00:00"),
+                               "2026-12-03": (0.0, "2026-12-03T21:30:00+00:00"),
+                               "2026-12-04": (None, "")})
+        east = {"utc_off": -5.0}
+        self.assertTrue(s.cli_final(east, "2026-12-02", got["2026-12-02"]))    # 00:53 EST Dec 3
+        self.assertFalse(s.cli_final(east, "2026-12-03", got["2026-12-03"]))   # 16:30 EST Dec 3
+        self.assertFalse(s.cli_final(east, "2026-12-04", got["2026-12-04"]))
+        # midnight is local STANDARD time: 23:59 PST Dec 2 is still Dec 2
+        west = {"utc_off": -8.0}
+        self.assertFalse(s.cli_final(west, "2026-12-02", (0.0, "2026-12-03T07:59:00+00:00")))
+        self.assertTrue(s.cli_final(west, "2026-12-02", (0.0, "2026-12-03T08:00:00+00:00")))
+        # ACIS's own number stands; only a day it has not posted is filled
+        merged, filled = s.cli_fill(east, {"2026-12-01": 0.0, "2026-12-02": None},
+                                    {"2026-12-01": (5.0, "2026-12-02T06:00:00+00:00"),
+                                     "2026-12-02": list(got["2026-12-02"])})
+        self.assertEqual((merged, filled), ({"2026-12-01": 0.0, "2026-12-02": 0.4}, ["2026-12-02"]))
 
     def test_the_snow_guard(self):
         cases = [

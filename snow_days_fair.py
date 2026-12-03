@@ -42,7 +42,14 @@ From the window's first local day a market is priced as
   - COUNTED: the station's official daily snowfall this season (ACIS, the
     CLI's record, the history's own station id) from the first day through
     yesterday (local standard time). Every one of those days must be read:
-    one still missing (ACIS posts yesterday in the early morning) -> no fair.
+    one still missing -> no fair. A day ACIS has not posted is read from the
+    NWS daily climate report itself (the market station's CLI, as IEM parses
+    it) once a report issued after that day ended has it (the day's own
+    afternoon CLI is a partial day): ACIS lags the CLI by hours -- on 12/03
+    ACIS still had Dec 2 missing at 12 of 23 stations at 12:24Z, their CLIs
+    out 05:53Z-11:50Z -- and each city stood aside from its local midnight
+    until ACIS posted. ACIS's own number wins once it posts.
+    IMM_SNOW_DAYS_CLI_FILL=0: ACIS only.
   - TODAY (the GUARD_DAYS = 1 guarded day) counts 0 -- and the market is
     priced ONLY while that is safe to assume (THE SNOW GUARD): snow forecast
     or reported today stands it aside (Jack 2026-12-03: "why not count them
@@ -178,8 +185,12 @@ NBE_PRIOR_H = 12             # fetch_blend also reads the extended run this much
 FORECAST_TTL_SECS = 1800     # a station's blend runs are read again after this
 OBS_MAX_AGE_MIN = 90         # the newest ASOS report at the station
 SEASON_TTL_SECS = 3600       # a station's season read, once complete through yesterday
+# a day ACIS has not posted, from the NWS daily climate report (2026-12-03)
+CLI_FILL = os.environ.get("IMM_SNOW_DAYS_CLI_FILL", "1") == "1"
+CLI_TTL_SECS = 1800          # a station's climate reports, read again while a day is short
 IEM_ASOS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 IEM_MOS_URL = "https://mesonet.agron.iastate.edu/api/1/mos.json"
+IEM_CLI_URL = "https://mesonet.agron.iastate.edu/json/cli.py"
 IEM_GAP_SECS = 1.0
 _iem_last = [0.0]
 # present-weather tokens of falling snow, sleet or ice and unknown precipitation
@@ -526,6 +537,52 @@ def fetch_season(sid: str, start: date, end: date) -> Dict[str, Optional[float]]
     return {str(d): parse_snow(v) for d, v in js.get("data") or []}
 
 
+def fetch_cli(icao: str, years: List[int], http=requests
+              ) -> Dict[str, Tuple[Optional[float], str]]:
+    """{day: (snowfall, issued)} of the station's NWS daily climate reports
+    (CLI) in `years`, as IEM parses them: the newest report of each day
+    ('T' 0.0, 'M' None) and when it was issued (UTC ISO, from the product
+    id; '' when unreadable)."""
+    out: Dict[str, Tuple[Optional[float], str]] = {}
+    for y in sorted(set(years)):
+        r = _iem_get(IEM_CLI_URL, {"station": icao, "year": y}, http)
+        for x in (r.json() or {}).get("results") or []:
+            day = str(x.get("valid") or "")[:10]
+            try:
+                issued = datetime.strptime(str(x.get("product") or "")[:12], "%Y%m%d%H%M"
+                                           ).replace(tzinfo=timezone.utc).isoformat()
+            except ValueError:
+                issued = ""
+            if day:
+                out[day] = (parse_snow(x.get("snow")), issued)
+    return out
+
+
+def cli_final(spec: dict, day: str, entry) -> bool:
+    """Whether a climate report (snowfall, issued) settles local `day`: a
+    snowfall read, issued after the day ended (local standard midnight; the
+    day's own afternoon CLI is a partial day)."""
+    if not entry or entry[0] is None or not entry[1]:
+        return False
+    try:
+        issued = datetime.fromisoformat(str(entry[1]))
+    except ValueError:
+        return False
+    return issued >= local_midnight_utc(spec, date.fromisoformat(day) + timedelta(days=1))
+
+
+def cli_fill(spec: dict, daily: Dict[str, Optional[float]], cli: Dict[str, list]
+             ) -> Tuple[Dict[str, Optional[float]], List[str]]:
+    """(the season's days with each one ACIS has not posted taken from its
+    climate report when that settles it, the days so filled)."""
+    merged, filled = dict(daily), []
+    for day, entry in sorted((cli or {}).items()):
+        if merged.get(day) is None and cli_final(spec, day, entry):
+            merged[day] = float(entry[0])
+            filled.append(day)
+    return merged, filled
+
+
 def _f(v) -> Optional[float]:
     try:
         return None if v is None or v == "" else float(v)
@@ -834,14 +891,14 @@ def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
                     get_json: Optional[Callable] = None,
                     markets_in: Optional[Dict[str, List[dict]]] = None,
                     fetch: Callable = fetch_history, observe: Callable = fetch_season,
-                    blend: Callable = fetch_blend, asos: Callable = fetch_asos
-                    ) -> Tuple[int, int]:
+                    blend: Callable = fetch_blend, asos: Callable = fetch_asos,
+                    cli: Callable = fetch_cli) -> Tuple[int, int]:
     """Build and atomically write the snow-day fair file; returns (markets
     with a fair, open markets without one). Kalshi's open markets are re-read
     every EVENTS_TTL_SECS (`markets_in`: {series: [market]} for tests); a
     failed read reuses the file's. IN SEASON's readers (`observe` the
     season's official snowfall, `blend` the National Blend runs, `asos`
-    today's reports) are injectable for tests."""
+    today's reports, `cli` the climate reports) are injectable for tests."""
     now = now or datetime.now(timezone.utc)
     ts = now.timestamp()
     old = _read_json(path)
@@ -918,7 +975,7 @@ def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
             continue
         if t in started:
             row, why = _in_season_market(spec, h, now, ts, season_obs, observe,
-                                         guards.get(t), blends.get(spec["station"]))
+                                         guards.get(t), blends.get(spec["station"]), cli)
             if row is None:
                 missing[t] = why
                 continue
@@ -945,7 +1002,7 @@ def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
                          "fair_seasons": FAIR_SEASONS, "fair_min_seasons": FAIR_MIN_SEASONS,
                          "max_missing_days": MAX_MISSING_DAYS, "in_season": IN_SEASON,
                          "guard_days": GUARD_DAYS, "guard_p": GUARD_P,
-                         "forecast_days": FORECAST_DAYS}}
+                         "forecast_days": FORECAST_DAYS, "cli_fill": CLI_FILL}}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fo:
         json.dump(payload, fo, indent=1)
@@ -994,11 +1051,13 @@ def _in_season_guards(specs: Dict[str, dict], now: datetime, ts: float,
 
 def _in_season_market(spec: dict, h: dict, now: datetime, ts: float,
                       season_obs: Dict[str, dict], observe: Callable,
-                      guard_why: Optional[str], blend: Optional[dict] = None
-                      ) -> Tuple[Optional[dict], str]:
+                      guard_why: Optional[str], blend: Optional[dict] = None,
+                      cli: Optional[Callable] = None) -> Tuple[Optional[dict], str]:
     """The in-season row of one market: its station's season read (kept
     SEASON_TTL_SECS once complete through yesterday, else read at every
-    pass), then in_season_row."""
+    pass), each day ACIS has not posted from the market station's climate
+    report (read again after CLI_TTL_SECS while one is short; kept under
+    'cli|<station>'), then in_season_row."""
     sid = h.get("sid") or spec["station"]
     start = date.fromisoformat(spec["start"])
     yesterday = min(local_day(spec, now) - timedelta(days=1), date.fromisoformat(spec["end"]))
@@ -1013,7 +1072,27 @@ def _in_season_market(spec: dict, h: dict, now: datetime, ts: float,
         except Exception as ex:
             if not daily:
                 return None, f"no season read ({type(ex).__name__}: {str(ex)[:80]})"
-    return in_season_row(spec, h.get("qdays") or {}, daily, now, guard_why, blend)
+    filled: List[str] = []
+    unread = [(start + timedelta(days=k)).isoformat() for k in range((yesterday - start).days + 1)]
+    unread = [d for d in unread if daily.get(d) is None]
+    if CLI_FILL and cli is not None and unread:
+        ckey = f"cli|{spec['station']}"
+        c = season_obs.get(ckey) or {}
+        got = {d: e for d, e in (c.get("days") or {}).items() if d in unread}
+        if any(not cli_final(spec, d, got.get(d)) for d in unread) \
+                and ts - float(c.get("at") or 0.0) >= CLI_TTL_SECS:
+            try:
+                rows = cli(spec["station"], sorted({int(d[:4]) for d in unread}))
+                got.update({d: list(rows[d]) for d in unread if d in rows})
+            except Exception as ex:
+                _log(f"! climate report {spec['station']} failed ({type(ex).__name__}: "
+                     f"{str(ex)[:80]})")
+            season_obs[ckey] = {"at": ts, "days": got}
+        daily, filled = cli_fill(spec, daily, got)
+    row, why = in_season_row(spec, h.get("qdays") or {}, daily, now, guard_why, blend)
+    if row is not None and filled:
+        row = dict(row, cli_days=filled)
+    return row, why
 
 
 def main(argv: Optional[List[str]] = None) -> int:
