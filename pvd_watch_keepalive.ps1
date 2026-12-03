@@ -61,12 +61,34 @@ function Say($m) { try { Add-Content -Path $LogFile -Value $m -ErrorAction Stop 
 # on it is stopped. Its wave's tune pass then logs "bank sizing SKIPPED" and leaves sizes as
 # they are, and the $1-floor resize skips on the dead read. Delete the port's line to bring
 # its dashboard back at the next pass (every 15 min).
+# A DATED ON-WINDOW (Jack 2026-12-03, the crypto relight 12/04-12/06: "Yes, turn it on for
+# the crypto period"): "<port> on <from> <to>" in UTC, e.g.
+#     8783  on 2026-12-04T02:00Z 2026-12-06T05:15Z
+# keeps the port off except from <from> to <to>: the dashboard comes back for one program
+# period and goes off again with nobody touching the file. A port line whose window doesn't
+# parse (no Z, a bad date) keeps the port off. Open the window before the period's first
+# quotes: a page back after days off credits nothing for the gap (imm_pvd_watch
+# GAP_MAX_SECS) and banks from its first read on.
 $OffFile = Join-Path $KL 'run-logs\pvd-scan\dash_off.txt'
+$NowU = (Get-Date).ToUniversalTime()
+# -- off list parse --
 $OffPorts = @()
+$OnWindow = @{}
 if (Test-Path $OffFile) {
-    $OffPorts = @(Get-Content $OffFile | ForEach-Object { ($_ -replace '#.*$', '').Trim() } |
-        Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
+    foreach ($raw in @(Get-Content $OffFile)) {
+        $l = ($raw -replace '#.*$', '').Trim()
+        if ($l -notmatch '^(\d+)(\s|$)') { continue }
+        $wp = [int]$Matches[1]
+        if ($l -match '^\d+\s+on\s+(\S+Z)\s+(\S+Z)$') {
+            $wf = $Matches[1]; $wt = $Matches[2]; $from = $null; $to = $null
+            try { $from = [DateTimeOffset]::Parse($wf, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } catch {}
+            try { $to = [DateTimeOffset]::Parse($wt, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } catch {}
+            if ($from -and $to -and $NowU -ge $from -and $NowU -lt $to) { $OnWindow[$wp] = "$wf to $wt"; continue }
+        }
+        $OffPorts += $wp
+    }
 }
+# -- end off list parse --
 foreach ($d in $Dash) {
     if ($OffPorts -contains [int]$d.Port) {
         $offScript = if ($d.Script) { $d.Script } else { 'imm_pvd_watch.py' }
@@ -77,6 +99,7 @@ foreach ($d in $Dash) {
         Say "$stamp keepalive :$($d.Port) off (dash_off.txt)$stopped"
         continue
     }
+    if ($OnWindow.ContainsKey([int]$d.Port)) { Say "$stamp keepalive :$($d.Port) on window $($OnWindow[[int]$d.Port]) (dash_off.txt)" }
     $dir = Join-Path $KL ('run-logs\' + $d.Dir)
     $hist = Join-Path $dir 'history.json'
     $listening = [bool](Get-NetTCPConnection -LocalPort $d.Port -State Listen -ErrorAction SilentlyContinue)

@@ -115,6 +115,24 @@ class TestTradingPL(unittest.TestCase):
         self.assertEqual(w.latest_periods({"x": {"period": "wave-1104", "active": True}}), set())
 
 
+class TestCreditGap(unittest.TestCase):
+    """2026-12-03: the crypto page (:8783) was off 11/27 to 12/04 (dash_off.txt);
+    its first read back would have credited the week at that read's rate."""
+
+    def test_a_read_credits_the_time_since_the_last(self):
+        self.assertAlmostEqual(w.credit_days(1_000_000.0, 1_000_300.0), 300 / 86400)
+        self.assertAlmostEqual(w.credit_days(1_000_000.0, 1_000_000.0 + 55 * 60), 55 * 60 / 86400)
+
+    def test_a_gap_over_two_hours_credits_nothing(self):
+        self.assertEqual(w.GAP_MAX_SECS, 7200.0)
+        self.assertEqual(w.credit_days(1_000_000.0, 1_000_000.0 + 7201), 0.0)
+        self.assertEqual(w.credit_days(1_000_000.0, 1_000_000.0 + 6.6 * 86400), 0.0)
+
+    def test_a_page_with_no_history_counts_from_the_go_live(self):
+        g = w.GO_LIVE.timestamp()
+        self.assertAlmostEqual(w.credit_days(None, g + 600), 600 / 86400)
+
+
 class TestPriceBands(unittest.TestCase):
     """The 'Quotes, rewards, fills and cash by price' table's arithmetic, shared by the whole
     wave and the latest relight (Jack 2026-11-25: "need to see 'Quotes, rewards, fills and

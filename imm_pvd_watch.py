@@ -141,6 +141,14 @@ GO_LIVE = (datetime.fromisoformat(os.environ["PVD_WATCH_GO_LIVE"].replace("Z", "
            if os.environ.get("PVD_WATCH_GO_LIVE")
            else datetime(2026, 11, 4, 13, 49, 12, tzinfo=timezone.utc))   # run 794bc9fc loaded the list
 POLL_SECS = 300.0
+# A GAP NOT SEEN IS NOT CREDITED (2026-12-03): each read credits every market's
+# rate since the previous read. Over a keepalive restart that fills in a few
+# minutes (a dead page is back within 15 min, a hung one at 40), but a page
+# brought back off the keepalive's off list (dash_off.txt; the crypto page :8783
+# was off 11/27 to 12/04) would have credited a week at its first read's rate,
+# and the wave tune's $ cap and $1-floor check read those numbers. A gap over
+# GAP_MAX_SECS credits nothing.
+GAP_MAX_SECS = 7200.0
 _state: dict = {"data": None, "err": None, "next": None}
 _lock = threading.Lock()
 _sess = threading.local()
@@ -459,6 +467,16 @@ def unwind_state(r: dict) -> str:
     return "unwinding, nothing resting"
 
 
+def credit_days(prev, now_ts: float) -> float:
+    """Days of each market's rate this read credits: since the previous read
+    (none after a gap over GAP_MAX_SECS), or on a page with no history since
+    the go-live (the stretch before the first read at its rate)."""
+    if prev:
+        gap = now_ts - prev
+        return 0.0 if gap > GAP_MAX_SECS else max(gap, 0.0) / 86400.0
+    return (now_ts - GO_LIVE.timestamp()) / 86400.0
+
+
 def poll(client, hist: dict) -> dict:
     now = datetime.now(timezone.utc)
     lst = load_list()
@@ -544,7 +562,10 @@ def poll(client, hist: dict) -> dict:
 
     # est rewards: integrate each market's rate since the previous read
     prev = hist.get("last_ts")
-    dt = (now.timestamp() - (prev if prev else GO_LIVE.timestamp())) / 86400.0
+    dt = credit_days(prev, now.timestamp())
+    if prev and dt == 0.0 and now.timestamp() - prev > GAP_MAX_SECS:
+        print(f"{now:%Y-%m-%dT%H:%M:%SZ} gap of {(now.timestamp() - prev) / 3600:.1f} h since the last read "
+              f"not credited (GAP_MAX_SECS {GAP_MAX_SECS:.0f})", flush=True)
     cum = hist.setdefault("cum", {})
     # banked THIS program period (Kalshi's $1 floor counts per period): resets
     # when the scanner relists a market on a new period (its period_start moves)
