@@ -62,6 +62,7 @@ series gets no fair. Every source failing writes nothing.
 usage: python wave_fair.py OUT.json [--live]
 """
 import json, math, os, statistics, sys, urllib.request
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -384,7 +385,7 @@ def session_anchors(t0: datetime, now: datetime, fetch=None, path: str = None) -
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(book, fh, indent=1, sort_keys=True)
-        os.replace(tmp, path)
+        replace_retry(tmp, path)
     for s in list(failed):
         if close.get(s) and refs.get(s):
             del failed[s]                     # the week's last anchor stands
@@ -484,7 +485,7 @@ def fx_anchors(t0: datetime, now: datetime, fetch=None, path: str = None) -> tup
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(book, fh, indent=1, sort_keys=True)
-        os.replace(tmp, path)
+        replace_retry(tmp, path)
     return out, failed
 
 
@@ -585,7 +586,7 @@ def weekend_closes(t0: datetime, venue_ref: dict, fetch=None, path: str = None) 
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(book, fh, indent=1, sort_keys=True)
-        os.replace(tmp, path)
+        replace_retry(tmp, path)
     return close, src, failed
 
 
@@ -630,7 +631,7 @@ def _write(out_path: str, doc: dict) -> None:
     tmp = out_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=0, sort_keys=True)
-    os.replace(tmp, out_path)
+    replace_retry(tmp, out_path)
 
 
 def main(out_path: str, live_on: bool, now: datetime = None, list_markets=None) -> int:

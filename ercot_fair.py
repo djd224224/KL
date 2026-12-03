@@ -89,6 +89,7 @@ import argparse
 import json
 import math
 import os
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 import re
 import sys
 import tempfile
@@ -146,7 +147,7 @@ def _write_json(path: str, obj: dict) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
 
 
 def _iso_z(t: datetime) -> str:

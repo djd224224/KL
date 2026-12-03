@@ -49,6 +49,7 @@ import csv
 import json
 import math
 import os
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 import random
 import re
 import statistics
@@ -313,7 +314,7 @@ def write_fair_file(path: str, now_ts: Optional[float] = None) -> dict:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(out, f, indent=1)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
     return out
 
 

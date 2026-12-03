@@ -36,6 +36,7 @@ USAGE: python datacenter_fair.py --once [--states TX,PA] [--dir DIR]
 import argparse
 import json
 import os
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 import re
 import sys
 import time
@@ -214,7 +215,7 @@ def write_fair_file(path: str, log_dir: str, states: Iterable[str],
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(out, f)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
     return ok, failed, changes
 
 

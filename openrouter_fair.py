@@ -54,6 +54,7 @@ import argparse
 import json
 import math
 import os
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 import re
 import statistics
 import sys
@@ -444,7 +445,7 @@ def write_fair_file(path: str, daily: Optional[Dict[date, float]] = None,
                              "bias_weight": OR_BIAS_WEIGHT,
                              "sigma_mult": OR_SIGMA_MULT, "spike_cap": OR_SPIKE_CAP}},
                   fh, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
     return len(entries), len(missing)
 
 

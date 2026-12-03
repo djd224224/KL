@@ -71,6 +71,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 import statistics
 import time
 import urllib.request
@@ -761,7 +762,7 @@ def write_status(path: str, snap: dict) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(snap, f, indent=1, sort_keys=True, default=str)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
 
 
 if __name__ == "__main__":                               # a dry read, no orders

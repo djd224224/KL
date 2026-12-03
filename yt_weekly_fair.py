@@ -73,6 +73,7 @@ import bisect
 import json
 import math
 import os
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 import random
 import re
 import statistics
@@ -357,7 +358,7 @@ def save_chart(chart: Dict[str, Dict[str, int]], path: Optional[str] = None) -> 
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
 
 
 def window_bounds(d: date) -> Tuple[float, float]:
@@ -769,7 +770,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None, reads: Optional[T
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
     return len(entries), missing, status
 
 

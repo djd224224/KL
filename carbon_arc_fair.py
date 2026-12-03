@@ -96,6 +96,7 @@ import calendar
 import json
 import math
 import os
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 import statistics
 import sys
 import time
@@ -953,7 +954,7 @@ def _write_json_atomic(path: str, data: dict) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
 
 
 def _append_vintages(old: Dict[str, dict], new: Dict[str, dict],

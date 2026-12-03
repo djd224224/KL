@@ -121,6 +121,7 @@ import gzip
 import json
 import math
 import os
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 import re
 import statistics
 import time
@@ -874,7 +875,7 @@ def save_specs(path: str, specs: Dict[str, tuple], at: Optional[datetime] = None
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=1)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
 
 
 def load_specs(path: str) -> Dict[str, tuple]:
@@ -971,7 +972,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None, tab=None,
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
     return len(entries), missing, mode
 
 

@@ -54,6 +54,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 import threading
 import time
 from datetime import datetime, timezone
@@ -952,4 +953,4 @@ def write_status(path: str, watch: QuakeWatch,
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(watch.snapshot(now_ts), f, indent=1)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)

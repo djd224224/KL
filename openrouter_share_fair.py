@@ -75,6 +75,7 @@ import argparse
 import json
 import math
 import os
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 import re
 import sys
 import time
@@ -982,7 +983,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                              "break_hold_hours": SHARE_BREAK_HOLD_HOURS,
                              "revision_hold_hours": SHARE_REVISION_HOLD_HOURS}},
                   fh, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
     return len(entries), len(missing)
 
 

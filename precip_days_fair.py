@@ -114,6 +114,7 @@ import io
 import json
 import math
 import os
+from replace_retry import replace_retry  # a reader holding the file (the bot, the fair snapshotter) no longer costs a refresh (review R-261130-02)
 import re
 import sys
 import time
@@ -480,7 +481,7 @@ def season_states(iem: str, tz: str, h0: int, h1: int, start: date, end: date, s
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"iem": iem, "season": season, "window": [s0.isoformat(), s1.isoformat()],
                        "hours": [h0, h1], "days": sorted(days), "states": states}, f)
-        os.replace(tmp, path)
+        replace_retry(tmp, path)
     return states
 
 
@@ -1194,7 +1195,7 @@ def station_daily(icao: str, last_day: date, daily: Callable = None,
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"icao": icao, "at": now_ts, "from": date(DAILY_FIRST_SEASON, 12, 1).isoformat(),
                    "through": last_day.isoformat(), "days": days}, f)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
     return days
 
 
@@ -1434,7 +1435,7 @@ def write_fair_file(path: str = PRECIP_DAYS_FILE, now: Optional[datetime] = None
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fo:
         json.dump(payload, fo, indent=1)
-    os.replace(tmp, path)
+    replace_retry(tmp, path)
     return len(out), len(missing)
 
 
