@@ -2998,9 +2998,14 @@ def series_max_position(series: str, now_utc: Optional[datetime] = None,
 def market_max_position(ticker: str, now_utc: Optional[datetime] = None,
                         peak: bool = False) -> float:
     """series_max_position for one market: x its Zillow far-month size
-    (home_far_mult, THE FAR MONTHS), which scales its rungs too."""
-    return (series_max_position(series_of(ticker), now_utc, peak)
-            * globals().get("home_far_mult", lambda t: 1.0)(ticker))
+    (home_far_mult, THE FAR MONTHS), which scales its rungs too. `peak` on an
+    S&P / Nasdaq-100 high-low market: its event's cap, which a lead (200) or a
+    boosted step (INDEX FLOOR BOOST, no cap of its own) may build to."""
+    v = (series_max_position(series_of(ticker), now_utc, peak)
+         * globals().get("home_far_mult", lambda t: 1.0)(ticker))
+    if peak and globals().get("index_touch_series", lambda s: False)(series_of(ticker)):
+        v = max(v, event_cap_contracts(event_ticker_of(ticker)))
+    return v
 
 
 def series_price_min(series: str) -> int:
@@ -17397,6 +17402,7 @@ _CONFIG_CODE_KNOBS = (
     "WX_DAY_FILL_CAP",                                     # their filled net 2,500 an event
     "WX_DAY_EVENT_PER_MARKET",                             # their resting room 240 a market
     "INDEX_TOUCH_TTL_SECS", "INDEX_TOUCH_REFRESH_SECS",    # S&P / Nasdaq high-low (2026-12-02)
+    "INDEX_TOUCH_LEAD",           # ...leading off the touch fair (2026-12-03)
     "RAIN_DAY_DAILY_DAYS",
     "RAIN_MONTHLY_ENABLE", "RAIN_MONTHLY_TOL_CENTS", "RAIN_MONTHLY_TTL_MIN",
     "RAIN_MONTHLY_DRY_MIN", "RAIN_MONTHLY_CUTOFF_FROM_CLOSE_MIN",
@@ -21960,8 +21966,15 @@ def rain_monthly_boost_steps() -> List[float]:
 # position cap (IMM_MAX_POSITION), which bounds a side anyway; the event cap (1,000
 # net) is not raised. Sticky until the period banks the secure line or the market
 # leaves the selection, like the RT boost. IMM_INDEX_FLOOR_BOOST_MAX <= 1 turns it off.
+# NO 150 CAP (Jack 2026-12-02: "dont need that 150 cap"). At 21:43Z the boosted markets
+# projected $1.0-1.3 and paced ~$0.5: the projection scales the overnight x3 and Saturday
+# x8 hours' sizes by the step, and the per-market cap (IMM_MAX_POSITION 150) cut them back
+# to 150 a side. INDEX_FLOOR_BOOST_SIDE_CAP is now 0 = none: no step is held back by its
+# size, and while boosted a market's own position cap is its event's cap (index_boost_cap;
+# the event cap, the skew knees and the gate's caps still bind). A value > 0 restores a cap
+# of that many contracts a side, both ways.
 INDEX_FLOOR_BOOST_MAX = _env_float("IMM_INDEX_FLOOR_BOOST_MAX", 10.0)
-INDEX_FLOOR_BOOST_SIDE_CAP = _env_float("IMM_INDEX_FLOOR_BOOST_SIDE_CAP", 150.0)
+INDEX_FLOOR_BOOST_SIDE_CAP = _env_float("IMM_INDEX_FLOOR_BOOST_SIDE_CAP", 0.0)
 
 
 def index_floor_boost_series(series: str) -> bool:
@@ -21985,9 +21998,22 @@ def index_boost_steps_within_cap(steps: List[float], side_contracts: float,
     """The INDEX FLOOR BOOST steps that keep the larger side at most
     INDEX_FLOOR_BOOST_SIDE_CAP: `side_contracts` is the estimate's size on its larger
     side at the market's current multiple `cur_mult`, so a step m rests
-    m x side_contracts / cur_mult."""
+    m x side_contracts / cur_mult. No cap (<= 0): every step."""
+    if INDEX_FLOOR_BOOST_SIDE_CAP <= 0:
+        return list(steps)
     plain = side_contracts / cur_mult if cur_mult > 0 else 0.0
     return [m for m in steps if m * plain <= INDEX_FLOOR_BOOST_SIDE_CAP + 1e-9]
+
+
+def index_boost_cap(maxpos: float, series: str, event_ticker: str, step: float) -> float:
+    """A market's position cap -- which also bounds each side's resting size
+    (clamp_side_max_to_position_cap) -- on INDEX FLOOR BOOST step `step`: raised to
+    INDEX_FLOOR_BOOST_SIDE_CAP, or with no cap (<= 0) to its event's cap; never lowered."""
+    if step <= 1.0 or not index_floor_boost_series(series):
+        return maxpos
+    cap = (INDEX_FLOOR_BOOST_SIDE_CAP if INDEX_FLOOR_BOOST_SIDE_CAP > 0
+           else event_cap_contracts(event_ticker))
+    return max(maxpos, cap)
 
 
 def floor_boost_steps(series: str) -> List[float]:
@@ -24255,8 +24281,9 @@ def fx_event_wave_limits(ticker: str, now_ts: float) -> Optional[Tuple[int, int]
 #   LIMITS: bids at most bid_max, asks at least ask_min -- the fair over a 2-sigma 3-minute
 #     perp move (that move MEASURED by time of day off the perp's 15-minute ranges), 1c
 #     outside it, and a tail's ask (fair < 15c) at least twice the fair --
-#     applied last to every rung (mort_cap_quotes), as the FX event gate's. No FAIR LEAD
-#     and no join-ahead under a cap (the gate owns those prices).
+#     applied last to every rung (mort_cap_quotes), as the FX event gate's -- the FAIR
+#     LEAD's rung too (INDEX TOUCH LEAD below). No join-ahead under a cap (the gate owns
+#     those prices).
 # IMM_INDEX_TOUCH=0 takes the four families out of the allowlist (never quoted plain).
 INDEX_TOUCH_ENABLE = _INDEX_TOUCH_LIVE
 INDEX_TOUCH_SERIES = frozenset(s_.strip().upper() for s_ in os.environ.get(
@@ -24267,6 +24294,31 @@ INDEX_TOUCH_FAIR_FILE = os.environ.get(
     "IMM_INDEX_TOUCH_FAIR_FILE", os.path.join(STATUS_DIR, "index_touch_fair.json"))
 # {"snap": the refresher's last read, "mod": index_touch_fair once imported}
 _index_touch_state: dict = {"snap": None, "mod": None}
+# INDEX TOUCH LEAD (Jack 2026-12-02: "why am i not quoting both sides? what would it take to
+# quote both sides and at higher size? can be aggressive with a clear fair"). At 00:22Z on
+# 12/03 the 104 programs ($60 each to 12/06 05:00Z) paced $38 in all on the bot's reward
+# model, one side or none in most markets:
+#   * the LOWS had no middle: S&P 500 lows 3c x 97c (192,000 a side at 3c), Nasdaq-100 lows
+#     ~47c x 96c. At-ref rungs joined the wall and scored nothing (zero_yield): no S&P low
+#     was quoted.
+#   * the HIGHS sat 5-17c from the fair: S&P 7,460-7,640 and every Nasdaq high over it
+#     (KXINXMAXMON-26DEC31-750000 79x82 against 68.7c, 2,004 traded on 12/02), the far S&P
+#     highs under it. The gate's caps (bid <= fair - 2-3c, ask >= fair + 2-3c) put one side
+#     1,000+ contracts behind the walk, and EARN ONLY pulled it.
+# The four families now lead off the gate's own fair, as the crypto event strikes do
+# (CRYPTO_EVENT_LEAD): one target/5 rung (200) a side at the cheapest price ahead of the
+# book that takes COMP_LEAD_SHARE (95%) of it, at least FAIR_LEAD_MARGIN_C (5c) inside the
+# fair, under the gate's caps (applied last); the disagreement guard (no lead while the
+# book sits FAIR_LEAD_MAX_GAP_C past the fair), FAIR_LEAD_MAX_POSITION (200) a leading
+# market, the event room FAIR_LEAD_EVENT_PER_MARKET (200) a programmed market (at least
+# FAIR_LEAD_EVENT_CAP: the 1,000 these events had is now 4,600-6,000), LEAD INVENTORY, the
+# WS fast cancel against the model. No FAIR CLOSE: a close at the model's own price leaves
+# no room for the perp to move under it. Every stand-aside reads no fair, so no lead. On
+# the 00:22Z books (modelled, the bot's walk; no competitor reacting): $38 -> ~$2,550 for
+# the period's last 3.2 days, 69 markets at $1+ -- S&P lows bid 18c / offer 82c over the
+# walls (fairs 3-77c), Nasdaq lows 21-56c / 84-88c; the highs lead almost nowhere (the
+# book is tight or past the fair). IMM_INDEX_TOUCH_LEAD=0 keeps the gate without the leads.
+INDEX_TOUCH_LEAD = os.environ.get("IMM_INDEX_TOUCH_LEAD", "1") == "1"
 
 
 def index_touch_series(series: str) -> bool:
@@ -24310,6 +24362,13 @@ def index_touch_gate(ticker: str, now_ts: float
     if caps == (None, None):
         return "no side inside 1-99c of the fair", dict(inputs, reason="decided"), None
     return "", inputs, caps
+
+
+def index_touch_fair_c(ticker: str, now_ts: float) -> Optional[float]:
+    """`ticker`'s index touch fair (YES cents) while its gate passes, else None: FAIR LEAD's
+    view of the family (INDEX TOUCH LEAD) -- every stand-aside leads nothing."""
+    why, inputs, caps = index_touch_gate(ticker, now_ts)
+    return None if (why or caps is None) else float(inputs["fair"])
 
 
 # FAR FROM A LIVE FAIR (Jack 2026-11-18, on the w1113-fxmetals relight: "Yes, build it").
@@ -32619,8 +32678,9 @@ def in_fair_lead_series(series: str) -> bool:
     is in it (AUTO DAY SERIES: it takes the weekend family's kit), the
     ARRAY TAIL LEADS arrays (CA_ARRAY_LEAD_SERIES), and the auto-enrolled
     Zillow series while the hand-named ones lead (HOME_AUTO_LEAD), the
-    discovered Vercel series while the family's base leads, and the crypto
-    event strikes (CRYPTO_EVENT_LEAD)."""
+    discovered Vercel series while the family's base leads, the crypto
+    event strikes (CRYPTO_EVENT_LEAD) and the S&P 500 / Nasdaq-100 high-low
+    ladders (INDEX_TOUCH_LEAD)."""
     return series in FAIR_LEAD_SERIES or (
         "KXRAINWKND" in FAIR_LEAD_SERIES and rain_day_series(series)
         and (snow_day_leads(series) or not snow_day_series(series))) \
@@ -32630,7 +32690,8 @@ def in_fair_lead_series(series: str) -> bool:
         or (CRYPTO_EVENT_LEAD and crypto_event_series(series)) \
         or (SNOW_DAYS_LEAD and snow_days_series(series)) \
         or (PRECIP_DAYS_LEAD and precip_days_series(series)) \
-        or (LISTED_COMBO_LEAD and listed_combo_series(series))
+        or (LISTED_COMBO_LEAD and listed_combo_series(series)) \
+        or (INDEX_TOUCH_LEAD and index_touch_series(series))
 
 
 def fair_close_series(series: str) -> bool:
@@ -32639,7 +32700,8 @@ def fair_close_series(series: str) -> bool:
     month has scored yet. Not the crypto event strikes: a close at the
     model's own price leaves no room for the spot to move under it."""
     return in_fair_lead_series(series) and not ca_array_lead_series(series) \
-        and not crypto_event_series(series) and not listed_combo_series(series)
+        and not crypto_event_series(series) and not listed_combo_series(series) \
+        and not index_touch_series(series)      # (INDEX TOUCH LEAD: the perp moves too)
 
 
 def fair_lead_series(series: str) -> bool:
@@ -32684,6 +32746,8 @@ def fair_model_c(ticker: str, series: str, now_ts: float,
         return precip_days_fair_c(ticker, now_ts)
     if listed_combo_series(series):
         return listed_combo_fair_c(ticker, now_ts)
+    if index_touch_series(series):
+        return index_touch_fair_c(ticker, now_ts)
     return None
 
 
@@ -32717,6 +32781,8 @@ def fair_model_label(series: str) -> str:
         return "the weekday-precipitation fair"
     if listed_combo_series(series):
         return "the listed combo fair"
+    if index_touch_series(series):
+        return "the index touch fair"
     return "its model fair"
 
 
@@ -42190,8 +42256,10 @@ class IncentiveMarketMaker:
                         _sd = meta.est_side_contracts / _cur if _cur > 0 else 0.0
                         log(f"{self.tag} index floor boost: {meta.ticker} projects "
                             f"${accrued + _plain:.2f} at its own size ({_sd:.0f} a side), "
-                            f"under the ${floor_bar:.2f} bar; x{_m:g} ({_m * _sd:.0f} a side, "
-                            f"at most {INDEX_FLOOR_BOOST_SIDE_CAP:g}) projects "
+                            f"under the ${floor_bar:.2f} bar; x{_m:g} ({_m * _sd:.0f} a side"
+                            + (f", at most {INDEX_FLOOR_BOOST_SIDE_CAP:g}"
+                               if INDEX_FLOOR_BOOST_SIDE_CAP > 0 else "")
+                            + f") projects "
                             f"${projected_total:.2f} -- quoting at x{_m:g} until it banks "
                             f"${_line:.2f}")
                     elif rain_monthly_series(meta.series):
@@ -45924,7 +45992,9 @@ class IncentiveMarketMaker:
             smb, sma = clamp_side_max_to_position_cap(
                 max(int(round(_bsum * rmb)), _rl if _bsum > 0 else 0),
                 max(int(round(_asum * rma)), _rl if _asum > 0 else 0),
-                max(vercel_boost_cap(market_max_position(meta.ticker), _b), _rl, _apos))
+                max(index_boost_cap(vercel_boost_cap(market_max_position(meta.ticker), _b),
+                                    meta.series, meta.event_ticker,
+                                    self._rt_floor_boost.get(meta.ticker, 1.0)), _rl, _apos))
             if _acb:
                 smb, sma = min(smb, _acb), min(sma, _aca)
             if quake_ask_strike(meta.ticker):
@@ -45954,6 +46024,8 @@ class IncentiveMarketMaker:
                 _cap = max(_cap, int(FAIR_LEAD_MAX_POSITION if _lsrc == "fair"
                                      else COMP_LEAD_MAX_POSITION))
             _cap = int(vercel_boost_cap(_cap, _b))  # (and a boosted one's)
+            _cap = int(index_boost_cap(_cap, meta.series, meta.event_ticker,
+                                       self._rt_floor_boost.get(meta.ticker, 1.0)))
             _cap = max(_cap, _apos)                 # (an art step's too)
 
             def _lead_room(sm: int) -> int:
@@ -49526,7 +49598,8 @@ class IncentiveMarketMaker:
             if home_edges_only:
                 lead_src = None
             if (lead_src is not None and not reduce_only
-                    and quake_cap is None and yt1_cap is None and mort_caps is None and itc_caps is None
+                    and quake_cap is None and yt1_cap is None and mort_caps is None
+                    and (itc_caps is None or lead_src == "fair")    # (INDEX TOUCH LEAD)
                     and poke_caps is None and nfl_caps is None
                     and ca_caps is None and (rain_caps is None or lead_src == "fair")):
                 _lx_yes, _lx_no = (external_levels(yes_levels, no_levels, own_in_book)
@@ -49695,6 +49768,9 @@ class IncentiveMarketMaker:
             # the clamp below makes each side's bound too; a locked strike's:
             # RT_LOCKED_SIDE)
             maxpos = max(vercel_boost_cap(maxpos, vb_step), rt_lock_n)
+            # (an INDEX FLOOR BOOST step's: its event's cap, no 150 -- index_boost_cap)
+            maxpos = index_boost_cap(maxpos, meta.series, meta.event_ticker,
+                                     self._rt_floor_boost.get(t, 1.0))
             if art_cb and ab_step > 1.0:      # (a boosted art market's: its side caps)
                 maxpos = max(maxpos, art_cb, art_ca)
             if pvd is not None:
