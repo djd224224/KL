@@ -2999,12 +2999,13 @@ def market_max_position(ticker: str, now_utc: Optional[datetime] = None,
                         peak: bool = False) -> float:
     """series_max_position for one market: x its Zillow far-month size
     (home_far_mult, THE FAR MONTHS), which scales its rungs too. `peak` on an
-    S&P / Nasdaq-100 high-low market: its event's cap, which a lead (200) or a
-    boosted step (INDEX FLOOR BOOST, no cap of its own) may build to."""
+    S&P / Nasdaq-100 high-low market: index_market_room (its event's cap, at most
+    INDEX_BOOST_MARKET_CAP), which a lead (200) or a boosted step (INDEX FLOOR BOOST)
+    may build to."""
     v = (series_max_position(series_of(ticker), now_utc, peak)
          * globals().get("home_far_mult", lambda t: 1.0)(ticker))
     if peak and globals().get("index_touch_series", lambda s: False)(series_of(ticker)):
-        v = max(v, event_cap_contracts(event_ticker_of(ticker)))
+        v = max(v, index_market_room(event_ticker_of(ticker)))
     return v
 
 
@@ -3803,6 +3804,12 @@ def event_cap_contracts(event_ticker: str) -> float:
             and globals().get("wx_day_auto_series", lambda s: False)(series):
         wx_room = (globals()["WX_DAY_EVENT_PER_MARKET"]
                    * EVENT_PROGRAMMED_N.get(event_ticker, 0))
+    # an S&P 500 / Nasdaq-100 high-low event (INDEX EVENT ROOM, Jack 2026-12-03:
+    # "raise the event room to 5000 for these"): INDEX_EVENT_CAP, never under what
+    # the rules below give it
+    idx_room = (globals()["INDEX_EVENT_CAP"]
+                if globals().get("INDEX_EVENT_CAP", 0) > 0
+                and globals().get("index_touch_series", lambda s: False)(series) else 0.0)
     # a family that leads off its fair (2026-10-29, FAIR LEAD): room for the
     # leads, which take first call on it, beside the other markets' rungs --
     # FAIR_LEAD_EVENT_PER_MARKET for each of the event's programmed markets
@@ -3815,11 +3822,11 @@ def event_cap_contracts(event_ticker: str) -> float:
                    globals()["FAIR_LEAD_EVENT_PER_MARKET"]
                    * EVENT_PROGRAMMED_N.get(event_ticker, 0),
                    MAX_EVENT_CONTRACTS * applied_mention_mult(series),
-                   wx_room)
+                   wx_room, idx_room)
     # (a Zillow far month's x5 too: THE FAR MONTHS, home_far_mult)
     return max(MAX_EVENT_CONTRACTS * applied_mention_mult(series)
                * globals().get("home_far_mult", lambda t: 1.0)(event_ticker),
-               wx_room)
+               wx_room, idx_room)
 
 
 # CORRELATED EXPOSURE GROUPS (Jack 2026-11-29: "build a mechanism more generally
@@ -17800,6 +17807,7 @@ _CONFIG_CODE_KNOBS = (
     "RT_SETTLED_MID", "RT_SETTLED_BAND_LO", "RT_SETTLED_BAND_HI", "RT_SETTLED_STOP_H",
     "RT_FLOOR_BOOST_MAX",         # RT up to x2.5 to clear the payout floor (2026-11-01)
     "INDEX_FLOOR_BOOST_MAX", "INDEX_FLOOR_BOOST_SIDE_CAP",   # INDEX FLOOR BOOST (2026-12-02)
+    "INDEX_EVENT_CAP", "INDEX_BOOST_MARKET_CAP",             # INDEX EVENT ROOM (2026-12-03)
     # RT locked strikes, 500 a side (2026-11-03)
     "RT_LOCKED_MODE", "RT_LOCKED_MIN_REVIEWS", "RT_LOCKED_MIN_GAP", "RT_LOCKED_P",
     "RT_LOCKED_MAX_DAYS", "RT_LOCKED_SIDE",
@@ -22128,6 +22136,21 @@ def rain_monthly_boost_steps() -> List[float]:
 # of that many contracts a side, both ways.
 INDEX_FLOOR_BOOST_MAX = _env_float("IMM_INDEX_FLOOR_BOOST_MAX", 10.0)
 INDEX_FLOOR_BOOST_SIDE_CAP = _env_float("IMM_INDEX_FLOOR_BOOST_SIDE_CAP", 0.0)
+# INDEX EVENT ROOM (Jack 2026-12-03: "raise the event room to 5000 for these"). Once the
+# estimate read the gate (c25ae44) the boost stepped ~60 of these markets up at the 01:46Z
+# and 01:57Z passes, and the steps wanted ~5,200 contracts a side on the S&P 500 highs,
+# ~1,550 on the Nasdaq-100 highs and ~9,800 on the Nasdaq-100 lows against the launcher's
+# 1,000 net an event (IMM_MAX_EVENT): the room split ~1,000 a side across each event's
+# boosted markets, what rested paced $43 at 01:59Z (5 markets at $1+), and the realized
+# anchor stepped the starved markets on toward x10. On the bot's own linear steps ~26
+# boosted markets fit at 1,000 and ~49 at 5,000 (modelled). INDEX_EVENT_CAP is the four
+# families' room an event (net, as every event cap), never under what the other rules
+# give it. A boosted market's OWN cap stays INDEX_BOOST_MARKET_CAP (1,000: what the
+# 1,000 event cap gave it since "dont need that 150 cap") -- the room is for more
+# markets, not one market's 5,000. IMM_INDEX_EVENT_CAP=0 returns the plain event cap;
+# IMM_INDEX_BOOST_MARKET_CAP=0 lets a boosted market build to its event's cap.
+INDEX_EVENT_CAP = _env_float("IMM_INDEX_EVENT_CAP", 5000.0)
+INDEX_BOOST_MARKET_CAP = _env_float("IMM_INDEX_BOOST_MARKET_CAP", 1000.0)
 
 
 def index_floor_boost_series(series: str) -> bool:
@@ -22158,14 +22181,22 @@ def index_boost_steps_within_cap(steps: List[float], side_contracts: float,
     return [m for m in steps if m * plain <= INDEX_FLOOR_BOOST_SIDE_CAP + 1e-9]
 
 
+def index_market_room(event_ticker: str) -> float:
+    """The most one S&P 500 / Nasdaq-100 high-low market may build to: its event's cap,
+    at most INDEX_BOOST_MARKET_CAP (INDEX EVENT ROOM; <= 0: the event's cap)."""
+    ev = event_cap_contracts(event_ticker)
+    return min(ev, INDEX_BOOST_MARKET_CAP) if INDEX_BOOST_MARKET_CAP > 0 else ev
+
+
 def index_boost_cap(maxpos: float, series: str, event_ticker: str, step: float) -> float:
     """A market's position cap -- which also bounds each side's resting size
     (clamp_side_max_to_position_cap) -- on INDEX FLOOR BOOST step `step`: raised to
-    INDEX_FLOOR_BOOST_SIDE_CAP, or with no cap (<= 0) to its event's cap; never lowered."""
+    INDEX_FLOOR_BOOST_SIDE_CAP, or with no cap (<= 0) to index_market_room (its event's
+    cap, at most INDEX_BOOST_MARKET_CAP); never lowered."""
     if step <= 1.0 or not index_floor_boost_series(series):
         return maxpos
     cap = (INDEX_FLOOR_BOOST_SIDE_CAP if INDEX_FLOOR_BOOST_SIDE_CAP > 0
-           else event_cap_contracts(event_ticker))
+           else index_market_room(event_ticker))
     return max(maxpos, cap)
 
 

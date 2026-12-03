@@ -40992,9 +40992,13 @@ class TestIndexTouchLead(unittest.TestCase):
             for s_ in ("KXINXMAXMON", "KXINXMINMON", "KXNASDAQ100MAXMON", "KXNASDAQ100MINMON"):
                 self.assertFalse(imm.in_fair_lead_series(s_), s_)
                 self.assertFalse(imm.fair_lead_series(s_), s_)
-            # ...and the event's room is the plain cap again
+            # ...and the event's room is no lead room: the INDEX EVENT ROOM's (Jack
+            # 2026-12-03: "raise the event room to 5000 for these"), the plain cap without it
             with mock.patch.dict(imm.EVENT_PROGRAMMED_N, {self.EV: 26}):
-                self.assertEqual(imm.event_cap_contracts(self.EV), imm.MAX_EVENT_CONTRACTS)
+                self.assertEqual(imm.event_cap_contracts(self.EV),
+                                 max(imm.INDEX_EVENT_CAP, imm.MAX_EVENT_CONTRACTS))
+                with mock.patch.object(imm, "INDEX_EVENT_CAP", 0.0):
+                    self.assertEqual(imm.event_cap_contracts(self.EV), imm.MAX_EVENT_CONTRACTS)
 
     def _snap(self, **kw):
         now = time.time()
@@ -41050,7 +41054,7 @@ class TestIndexTouchLead(unittest.TestCase):
         with mock.patch.dict(imm.EVENT_PROGRAMMED_N, {self.EV: 26}):
             self.assertEqual(imm.event_cap_contracts(self.EV),
                              max(imm.FAIR_LEAD_EVENT_CAP, 26 * imm.FAIR_LEAD_EVENT_PER_MARKET,
-                                 imm.MAX_EVENT_CONTRACTS))
+                                 imm.MAX_EVENT_CONTRACTS, imm.INDEX_EVENT_CAP))
         # the book's walk: a 200 rung 13 ticks over a 50,000 wall takes 95%+ of a side
         lb, la = imm.fair_lead_group([[3, 50000]], [[3, 50000]], 38.0, 1000.0, 0.5,
                                      margin=imm.fair_lead_margin("KXINXMINMON"))
@@ -41223,19 +41227,45 @@ class TestIndexFloorBoost(unittest.TestCase):
         self.assertEqual(bot._rt_floor_boost, {self.T: 2.5})
         self.assertEqual(self._sizes(bot), [50, 50])
 
+    def test_the_index_event_room_lets_the_step_rest(self):
+        # INDEX EVENT ROOM (Jack 2026-12-03: "raise the event room to 5000 for these"):
+        # under a 40-contract plain event cap the x3 step's 60 a side is clipped to the
+        # event's 40; the index room (5,000) rests it whole
+        P, _plain = self._plain()
+        out = {}
+        for room in (0.0, 5000.0):
+            _clean_persist()
+            bot = self._bot()
+            self._snap()
+            with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 2.6 * P), \
+                    mock.patch.object(imm, "SIZE_AIM_DOLLARS", 0.0), \
+                    mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 40.0), \
+                    mock.patch.object(imm, "INDEX_EVENT_CAP", room):
+                bot.run_cycle()
+            out[room] = (dict(bot._rt_floor_boost), self._sizes(bot))
+        self.assertEqual(out[5000.0], ({self.T: 3.0}, [60, 60]))
+        self.assertTrue(out[0.0][1] and all(n <= 40 for n in out[0.0][1]), out)
+
     def test_index_boost_cap(self):
         c = imm.index_boost_cap
         ev_cap = imm.event_cap_contracts(self.EV)
+        # (INDEX EVENT ROOM, 2026-12-03: the event's 5,000 is room for more markets; one
+        # boosted market still builds to 1,000 at most)
+        room = imm.index_market_room(self.EV)
+        self.assertEqual(room, min(ev_cap, imm.INDEX_BOOST_MARKET_CAP))
+        self.assertEqual((ev_cap, room), (5000.0, 1000.0))
         self.assertEqual(c(150.0, "KXINXMAXMON", self.EV, 1.0), 150.0)       # not boosted
-        self.assertEqual(c(150.0, "KXINXMAXMON", self.EV, 3.0), max(150.0, ev_cap))
+        self.assertEqual(c(150.0, "KXINXMAXMON", self.EV, 3.0), max(150.0, room))
+        with mock.patch.object(imm, "INDEX_BOOST_MARKET_CAP", 0.0):          # to the event's
+            self.assertEqual(c(150.0, "KXINXMAXMON", self.EV, 3.0), ev_cap)
         self.assertEqual(c(150.0, "KXRT", "KXRT-ART", 2.0), 150.0)            # RT: unchanged
         with mock.patch.object(imm, "INDEX_FLOOR_BOOST_SIDE_CAP", 400.0):
             self.assertEqual(c(150.0, "KXINXMAXMON", self.EV, 3.0), 400.0)
         with mock.patch.object(imm, "INDEX_FLOOR_BOOST_MAX", 1.0):
             self.assertEqual(c(150.0, "KXINXMAXMON", self.EV, 3.0), 150.0)    # the boost off
-        # the startup reconcile's too-big-to-be-ours test reads the event's cap
+        # the startup reconcile's too-big-to-be-ours test reads the same market room
         self.assertEqual(imm.market_max_position(self.T, peak=True),
-                         max(imm.market_max_position(self.T), ev_cap))
+                         max(imm.market_max_position(self.T), room))
         self.assertEqual(imm.market_max_position("KXRT-ART-90", peak=True),
                          imm.series_max_position("KXRT", peak=True))
 
@@ -41437,6 +41467,52 @@ class TestIndexTouchEstimate(unittest.TestCase):
                       for o in bot.state.sim_orders.values()
                       if o["ticker"] == self.T and 1 < o["yes_price"] < 99)
         self.assertEqual(rest, [("ask", 51, 40)])
+
+
+class TestIndexEventRoom(unittest.TestCase):
+    """Jack 2026-12-03: "raise the event room to 5000 for these". INDEX EVENT ROOM: the
+    S&P 500 / Nasdaq-100 high-low events rest INDEX_EVENT_CAP (5,000) net an event, where
+    the launcher's IMM_MAX_EVENT=1000 split ~1,000 a side across each event's boosted
+    markets; one boosted market still builds to INDEX_BOOST_MARKET_CAP (1,000) at most."""
+
+    FAMS = ("KXINXMAXMON", "KXINXMINMON", "KXNASDAQ100MAXMON", "KXNASDAQ100MINMON")
+
+    def test_the_four_families_rest_5000_an_event(self):
+        self.assertEqual((imm.INDEX_EVENT_CAP, imm.INDEX_BOOST_MARKET_CAP), (5000.0, 1000.0))
+        for k in ("INDEX_EVENT_CAP", "INDEX_BOOST_MARKET_CAP"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        plain = lambda s_: imm.MAX_EVENT_CONTRACTS * imm.applied_mention_mult(s_)
+        for s_ in self.FAMS:
+            ev = f"{s_}-26DEC31"
+            self.assertEqual(imm.event_cap_contracts(ev), 5000.0, s_)
+            self.assertEqual(imm.index_market_room(ev), 1000.0, s_)
+            # off: the plain cap
+            with mock.patch.object(imm, "INDEX_EVENT_CAP", 0.0):
+                self.assertEqual(imm.event_cap_contracts(ev), plain(s_), s_)
+            # never under the other rules: a plain cap over it stands
+            with mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 8000.0):
+                self.assertEqual(imm.event_cap_contracts(ev), plain(s_), s_)
+                self.assertEqual(imm.index_market_room(ev), 1000.0, s_)
+        # the other live-index prefixes keep the plain cap, and so do the four with the
+        # index gate off (not quoted at all then)
+        self.assertEqual(imm.event_cap_contracts("KXINXPOS-26DEC31"), plain("KXINXPOS"))
+        self.assertEqual(imm.event_cap_contracts("KXNASDAQ100U-26DEC0316"),
+                         plain("KXNASDAQ100U"))
+        with mock.patch.object(imm, "INDEX_TOUCH_ENABLE", False):
+            self.assertEqual(imm.event_cap_contracts("KXINXMAXMON-26DEC31"),
+                             plain("KXINXMAXMON"))
+
+    def test_one_market_builds_to_1000_at_most(self):
+        ev = "KXNASDAQ100MINMON-26DEC31"
+        c = imm.index_boost_cap
+        self.assertEqual(c(150.0, "KXNASDAQ100MINMON", ev, 1.0), 150.0)       # not boosted
+        self.assertEqual(c(150.0, "KXNASDAQ100MINMON", ev, 4.5), 1000.0)
+        with mock.patch.object(imm, "INDEX_BOOST_MARKET_CAP", 0.0):           # the event's
+            self.assertEqual(c(150.0, "KXNASDAQ100MINMON", ev, 4.5), 5000.0)
+        with mock.patch.object(imm, "INDEX_BOOST_MARKET_CAP", 8000.0):        # at most it
+            self.assertEqual(imm.index_market_room(ev), 5000.0)
+        with mock.patch.object(imm, "INDEX_FLOOR_BOOST_SIDE_CAP", 400.0):     # a side cap wins
+            self.assertEqual(c(150.0, "KXNASDAQ100MINMON", ev, 4.5), 400.0)
 
 class TestOpenRouterFairLead(unittest.TestCase):
     """Jack 2026-10-30: "Yes, add it", on "Add the OpenRouter weekly ladder to
