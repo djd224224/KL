@@ -1,16 +1,21 @@
 name: High temp trading
-# Triggered externally by cron-job.org hitting workflow_dispatch.
-# Effective firing times (UTC): 01:02, 04:02, 10:02, 12:02 — these match
-# what the bot actually saw under GH cron drift, NOT the previous in-repo
-# cron values. The 04:02 UTC slot is the 23 CDT evening run; firing earlier
-# (e.g. 02:02 UTC = 21 CDT) hits WU's pre-refresh window where
-# temperatureMax[0] is null.
-# MEASURED 2026-12-02 (KXHIGH_runs starts): the triggers keep CT clock
-# times. Through 11/01: mornings 10:04 / 12:04 UTC (05:04 / 07:04 CDT).
-# From 11/02: mornings 11:04 / 13:04 UTC (05:04 / 07:04 CST), evenings
-# hourly 01:02-05:02 UTC (19:02-23:02 CST). Whether cron-job.org holds them
-# on a Chicago schedule or they were re-set by hand on 11/02 is not known
-# here (Jack's account).
+# Triggered externally by cron-job.org hitting workflow_dispatch (Jack's
+# account). Two jobs since 2026-12-02 (Jack: "move the morning triggers
+# earlier in winter too", then "Split into two jobs"):
+#   "High temp trading dispatch - mornings (UTC)": 10:02 and 12:02 UTC
+#     every day, job time zone UTC. That is 04:02 / 06:02 CST in winter and
+#     05:02 / 07:02 CDT in summer: the same sun time all year, like the
+#     day-of cutoffs (pinned to UTC in 48c3940).
+#   "High temp trading dispatch - evenings (Chicago)": hourly 19:02-23:02,
+#     job time zone America/Chicago, so CT clock times all year
+#     (01:02-05:02 UTC in winter, 00:02-04:02 UTC in summer).
+# Both POST the same dispatch with the same GitHub token: rotate it in both.
+# Before 12/02 one America/Chicago job fired 05:02 / 07:02 and 19:02-23:02 CT.
+# MEASURED (KXHIGH_runs starts): mornings 10:04 / 12:04 UTC through 11/01,
+# 11:04 / 13:04 UTC 11/02-12/02 (05:04 / 07:04 CT both), 10:04 / 12:04 UTC
+# on 2026-12-03, the UTC job's first day.
+# Older note: an evening run before about 23 CDT (e.g. 02:02 UTC = 21 CDT)
+# can hit WU's pre-refresh window, where temperatureMax[0] is null.
 #
 # One extra slot exists: the west late-morning re-quote (2026-09-29 test),
 # intended for 14:07 UTC = 09:07 CDT / 08:07 CST. It only touches
