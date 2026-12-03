@@ -836,8 +836,10 @@ def politics_auto_why_not(client, series: str, tickers, se: dict,
     if ev:
         return (f"news-driven, out of the Politics family since "
                 f"{str(ev.get('at') or '?')[:10]} ({ev.get('why') or ev.get('source')})", "")
+    # series_blocklisted: an exact-series cut ("<series>-", KXONIONACT
+    # 2026-12-02) is blocklisted too, which a bare startswith never sees
     if "MENTION" in series or imm.series_pattern_blocked(series) \
-            or any(series.startswith(p) for p in imm.SERIES_BLOCKLIST_PREFIXES):
+            or imm.series_blocklisted(series):
         return "blocklisted", ""
     if imm.sources_are_live(imm.series_source_blobs(se)):
         return "settles on a live feed", ""

@@ -6535,6 +6535,22 @@ _CUT_1128_SERIES = ("KXUTHOMEPRICE",)
 # Same as the others here: no new orders, resting quotes cancelled next
 # cycle, positions ride to settlement, the scan-graduate entries kept.
 _CUT_1130_SERIES = ("KXNERIVISITS", "KXMAMDANIEO", "KXWYCOAL", "KXNETFLIXTOPVIEWSMOVIE")
+# KXONIONACT CUT (Jack 2026-12-02: "why is KXONIONACT-30JAN01 quoting", then
+# "Yes, take it off"). The Onion Futures Act repeal ladder (before 2027 / 2028 /
+# 2029 / 2030) was hand-added to extra_allow_series.json on 10/22, the one
+# one-off of four that passed the 10/22 test (a repeal moves by a public
+# process in Congress). Off the book, no fair, and as a hand add it sat outside
+# the Politics family's news rules (the 3h pause, the fill-out). On 12/02 its
+# 29JAN01 book slid 22c -> 12c over the evening and at 00:28Z 12/03 one buyer
+# took 6,070 at 13c, our 45-lot ask in it, and the book went straight back to
+# 17/18c. Lifetime: $11.40 credited (10/25, 11/01) against -$22.69 of trading
+# at the 12/03 00:45Z mids (29JAN01 -$7.24, short 44 @ 13c; 30JAN01 -$15.45,
+# the 10/27 sell-60-at-28c / buy-90-at-45c pick-off, long 30 @ 45c), about
+# -$11 net on 10 fills. Blocklisted as an exact series: no new orders, resting
+# quotes cancelled next cycle, both positions ride to settlement. It came off
+# extra_allow_series.json too, and series_blocklisted keeps the Politics
+# family's enrollment from taking it back (it reads "repeal").
+_CUT_1202_SERIES = ("KXONIONACT",)
 # OREGON TIMBER: SELL BACK ONLY (Jack 2026-11-01: "Oregon only", choosing
 # between stopping KXORBOFHARVEST alone and also dropping the overnight x3 on
 # the other seven SMALL_BOOKS_X2_SERIES; then, after 320cc3b blocked it, "continue
@@ -6635,6 +6651,7 @@ SERIES_BLOCKLIST_PREFIXES = tuple(
     + [f"{_s}-" for _s in _CUT_1108_SERIES]
     + [f"{_s}-" for _s in _CUT_1128_SERIES]
     + [f"{_s}-" for _s in _CUT_1130_SERIES]
+    + [f"{_s}-" for _s in _CUT_1202_SERIES]
     + [p for p in os.environ.get("IMM_BLOCKLIST", "").split(",") if p]
 )
 
@@ -13895,8 +13912,9 @@ def load_politics_auto_series() -> int:
         s = str(s).strip()
         if not s.startswith("KX") or "MENTION" in s or s in POLITICS_AUTO_EXCLUDE:
             continue
-        if any(s.startswith(p) for p in SERIES_BLOCKLIST_PREFIXES) \
-                or series_pattern_blocked(s):
+        # series_blocklisted, not a bare startswith: an exact-series cut
+        # ("<series>-", KXONIONACT 2026-12-02) is refused here too
+        if series_blocklisted(s) or series_pattern_blocked(s):
             log(f"[IMM] ! refused blocklisted series in politics auto: {s}")
             continue
         fresh.add(s)

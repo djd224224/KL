@@ -2780,6 +2780,26 @@ class TestBlocklist(unittest.TestCase):
             self.assertFalse(b(t), t)
             self.assertTrue(IncentiveMarketMaker._allowed(t), t)
 
+    def test_onion_futures_act_cut_by_name(self):
+        # Jack 2026-12-02 "Yes, take it off" on KXONIONACT-30JAN01: the exact
+        # series is frozen whatever list would admit it (the 10/22 hand add,
+        # the Politics family); the other hand-added politics one-off and a
+        # longer name on the same prefix keep quoting
+        b = IncentiveMarketMaker._blocked
+        a = IncentiveMarketMaker._allowed
+        self.assertTrue(imm.series_blocklisted("KXONIONACT"))
+        self.assertFalse(imm.series_blocklisted("KXONIONACTS"))
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True), \
+                mock.patch.object(imm, "EXTRA_ALLOW_SERIES",
+                                  {"KXONIONACT", "KXONIONACTS", "KXTXINCOMETAX"}), \
+                mock.patch.object(imm, "POLITICS_AUTO_SERIES", {"KXONIONACT"}):
+            for t in ("KXONIONACT-30JAN01-29JAN01", "KXONIONACT-30JAN01-27JAN01"):
+                self.assertTrue(b(t), t)
+                self.assertFalse(a(t), t)
+            for t in ("KXTXINCOMETAX-27-T1", "KXONIONACTS-27-T1"):
+                self.assertFalse(b(t), t)
+                self.assertTrue(a(t), t)
+
     def test_oregon_timber_sells_back_only(self):
         # Jack 2026-11-01 "Oregon only", then "continue the sellback offers
         # when they're earning rewards": KXORBOFHARVEST is NOT blocked (a
@@ -36129,6 +36149,18 @@ class TestPoliticsAutoFamily(unittest.TestCase):
             json.dump({"series": series}, f)
         imm._politics_auto_state["mtime"] = 0.0
         return imm.load_politics_auto_series()
+
+    def test_an_exact_series_cut_is_never_enrolled(self):
+        # KXONIONACT (2026-12-02) is cut as "KXONIONACT-", which the bare
+        # startswith on a series name never matched: the loader and the
+        # new-series pass read series_blocklisted, so the Politics family
+        # cannot take it back (its terms read "repeal")
+        import imm_earnings_overrides as ieo
+        self.assertEqual(self._write(["KXONIONACT", "KXFBUSTER"]), 1)
+        self.assertEqual(imm.POLITICS_AUTO_SERIES, {"KXFBUSTER"})
+        se = {"category": "Politics", "title": "Onion Futures Act repeal"}
+        self.assertEqual(ieo.politics_auto_why_not(
+            None, "KXONIONACT", ["KXONIONACT-30JAN01-29JAN01"], se), ("blocklisted", ""))
 
     def test_a_member_is_allowed_and_its_window_start_is_no_cutoff(self):
         a = IncentiveMarketMaker._allowed

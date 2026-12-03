@@ -11457,3 +11457,15 @@ Jack 2026-12-01: "On pauses, should it only pause the accumulating side but allo
   - Politics at 3h: +$9 over 10/01-11/27 [+5, +13].
   - The election family at 3h: -$6 [-677, +776]. Its closing side kept $213 of reward and 275 fills that lost $219 marked.
   - A wash either way; built on Jack's call.
+
+### 2026-12-02 — KXONIONACT cut (the Onion Futures Act ladder)
+
+Jack 2026-12-02 (~00:45Z 12/03): "why is KXONIONACT-30JAN01 quoting", then "Yes, take it off".
+
+- KXONIONACT (Onion Futures Act repealed before 2027 / 2028 / 2029 / 2030) was the 10/22 hand add to `extra_allow_series.json`. A new program ($1,000 a market a week, 11/28-12/05) brought it back: 29JAN01 was selected at 16:23Z 12/02, and 28JAN01 admitted at 00:31Z 12/03.
+- The 12/02 evening: the 29JAN01 book slid 22c -> 12c, then at 00:28Z 12/03 one buyer took 6,070 at 13c, our 45-lot ask in it, and the book went straight back to 17/18c. The sweep breaker held it 10 minutes, then it quoted again at the new level. As a hand add it sat outside the Politics family's news rules (the 3h pause, the fill-out); the 13c fill was the sweep's first print, so the pause would not have saved that fill anyway.
+- Lifetime: $11.40 credited (10/25, 11/01) against -$22.69 of trading at the 12/03 00:45Z mids, about -$11 net on 10 fills. 29JAN01 -$7.24 (short 44 @ 13c); 30JAN01 -$15.45 (10/27 sold 60 at 28c, then bought 90 at 45c; long 30 @ 45c).
+- Now: `_CUT_1202_SERIES` blocks it as an exact series ("KXONIONACT-"): no new orders, resting quotes cancelled next cycle, both positions ride to settlement (2029 / 2030). It also came off `extra_allow_series.json` (a runtime file, not in git).
+- Class fix: the Politics family's loader (`load_politics_auto_series`) and the new-series pass (`imm_earnings_overrides.politics_auto_why_not`) read `series_blocklisted`. A bare startswith never matched an exact-series cut, so the pass would have re-enrolled KXONIONACT on its "repeal" (still blocked from quoting by `_blocked`, but enrolled and emailed).
+- Still on the bare startswith: the other enrollment loaders (extra allow, mentions, awards, graduates, ...). `_blocked` keeps a cut series from quoting through any of them.
+- Un-block: drop the `_CUT_1202_SERIES` entry and put KXONIONACT back in `extra_allow_series.json`.
