@@ -164,6 +164,86 @@ class TestSandbox(unittest.TestCase):
                                  capture_output=True, text=True, timeout=120)
             self.assertIn(want, out.stdout + out.stderr, out.stdout + out.stderr)
 
+    def test_no_test_sends_email(self):
+        """12/03 (the 12/02 14:38Z "IMM wave_breaker alert" a test emailed Jack): an SMTP
+        connection or send, and any socket to a mail port, raises PermissionError before
+        the network. The probes are safe even with a broken guard: an .invalid host never
+        resolves, and nothing listens on 127.0.0.1's mail ports."""
+        import smtplib
+        import socket
+        probe = "sandbox-probe.invalid"
+        with self.assertRaises(PermissionError):
+            smtplib.SMTP(probe, 587, timeout=2)
+        with self.assertRaises(PermissionError):
+            smtplib.SMTP_SSL(probe, 465, timeout=2)
+        class _Sock:                     # smtplib audits a send only on an open socket
+            sent = []
+
+            def sendall(self, b):
+                self.sent.append(b)
+
+            def close(self):
+                pass
+        c = smtplib.SMTP()                                    # no host: no connect
+        c.sock = _Sock()
+        with self.assertRaises(PermissionError):
+            c.send(b"QUIT\r\n")
+        self.assertEqual(_Sock.sent, [])
+        c.sock = None
+        for port in (25, 465, 587):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(1)
+            try:
+                with self.assertRaises(PermissionError, msg=port):
+                    s.connect(("127.0.0.1", port))
+            finally:
+                s.close()
+        got = sb.refused()
+        self.assertIn(("smtplib.connect", f"{probe}:587"), got)
+        self.assertIn(("smtplib.connect", f"{probe}:465"), got)
+        self.assertIn(("socket.connect", "127.0.0.1:25"), got)
+        self.assertTrue(any(e == "smtplib.send" for e, _ in got), got)
+
+    def test_the_bots_alerter_is_stopped_and_the_test_runs_on(self):
+        """The 12/02 path: the bot's Alerter with credentials and a recipient. Its
+        send_message catches the refusal and returns False; nothing reached Gmail. The
+        credentials here are fakes and the recipient an .invalid address, and the guard
+        is checked on an .invalid host first, so a broken guard fails before Gmail."""
+        import smtplib
+        with self.assertRaises(PermissionError):
+            smtplib.SMTP("sandbox-probe.invalid", 25, timeout=2)
+        from unittest import mock
+        before = len(sb.refused())
+        with mock.patch.multiple(imm, ALERT_EMAIL_FROM="sandbox-from@example.invalid",
+                                 ALERT_EMAIL_PASSWORD="not-a-password",
+                                 ALERT_RECIPIENTS=["sandbox-to@example.invalid"]):
+            al = imm.Alerter("SANDBOX", live=False)
+            self.assertTrue(al.enabled)
+            self.assertFalse(al.send_message("sandbox probe", subject="sandbox probe"))
+        new = sb.refused()[before:]
+        self.assertEqual(new, [("smtplib.connect", "smtp.gmail.com:465")], new)
+
+    def test_the_kill_switch_lets_email_through_the_guard(self):
+        """IMM_TEST_SANDBOX_GUARD=0 leaves the email refusal out too: the .invalid host then
+        fails to resolve (an OSError that is not PermissionError) -- still nothing sent."""
+        code = textwrap.dedent('''
+            import smtplib, sys
+            sys.path.insert(0, HERE)
+            import imm_test_sandbox as sb
+            sb.install()
+            try:
+                smtplib.SMTP("sandbox-probe.invalid", 25, timeout=2)
+            except PermissionError:
+                print("MAIL REFUSED")
+            except OSError:
+                print("MAIL NOT GUARDED")
+        ''').replace("HERE", repr(HERE))
+        for env_val, want in (("0", "MAIL NOT GUARDED"), ("1", "MAIL REFUSED")):
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", IMM_TEST_SANDBOX_GUARD=env_val)
+            out = subprocess.run([sys.executable, "-c", code], cwd=HERE, env=env,
+                                 capture_output=True, text=True, timeout=120)
+            self.assertIn(want, out.stdout + out.stderr, out.stdout + out.stderr)
+
     def test_a_module_imported_after_install_is_swept_and_the_env_points_home(self):
         """A KL module imported AFTER install() -- a test's own lazy import -- has its live
         paths swept as soon as it runs, and a folder it takes from IMM_STATUS_DIR is the

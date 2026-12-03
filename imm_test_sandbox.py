@@ -37,7 +37,11 @@ EVERY TEST MODULE, AND A WRITE GUARD (2026-12-03, review R-261201-01). 111 test 
 installed it, though about 60 of them import code that keeps run-logs paths. Now every
 test_*.py calls install() first thing, and install() adds an audit hook that refuses
 any write, delete or rename of a live run-logs path however the path was built (see
-_guard)."""
+_guard).
+
+AND NO EMAIL (2026-12-03). The same hook refuses an SMTP connection or send, and any
+socket to a mail port, so no test can email or text Jack whatever credentials it finds
+(see _MAIL_EVENTS)."""
 import importlib.abc
 import os
 import sys
@@ -89,6 +93,24 @@ _PATH_EVENTS = {"os.remove": (0,), "os.rmdir": (0,), "os.truncate": (0,),
                 "shutil.rmtree": (0,), "os.rename": (0, 1)}
 _refused: list = []
 
+# NO EMAIL FROM A TEST (2026-12-03; Jack: "Do this task here", to "Stop KL tests from
+# sending real alert email"). On 12/02 14:38Z TestPostVoteDeadBooks.test_wave_breaker_
+# holds_the_side_across_the_series emailed Jack a real "IMM wave_breaker alert": the box
+# has ALERT_EMAIL_FROM / ALERT_EMAIL_PASSWORD in its user env, and the per-module stub
+# (imm.ALERT_RECIPIENTS = [] in a setUpModule) did not cover that run. Every sender in
+# KL -- the bots' alerters, the send_*.py reports, sms_alert's gateway texts -- goes
+# through smtplib to smtp.gmail.com, so the same hook refuses an SMTP connection, and
+# any socket to a mail port, before a byte leaves the box. The bots' senders catch the
+# error and log "alert ... failed", so the test runs on; a test's own fake SMTP class
+# (the usual mock.patch of smtplib.SMTP_SSL) never reaches smtplib and is untouched.
+# The credentials are NOT blanked: 18 modules fall back to HKCU\Environment when the
+# env value is empty, and an empty password turns the bot's alerter log-only, so the
+# tests would no longer run the code the box runs. A child process a test starts is
+# outside this hook (no test's child sends today: test_incentive_mm's three only import
+# the bot and print).
+_MAIL_EVENTS = ("smtplib.connect", "smtplib.send")
+_MAIL_PORTS = frozenset({25, 465, 587, 2525})
+
 
 def _as_path(p):
     if p is None or isinstance(p, int):
@@ -99,7 +121,24 @@ def _as_path(p):
         return None
 
 
+def _mail_target(event, args) -> str:
+    if event == "smtplib.connect" and len(args) >= 3:
+        return f"{args[1]}:{args[2]}"
+    if event == "smtplib.send" and args:
+        return f"{getattr(args[0], '_host', '') or 'smtp'} (send)"
+    if event == "socket.connect" and len(args) >= 2 and isinstance(args[1], tuple) and len(args[1]) >= 2:
+        return f"{args[1][0]}:{args[1][1]}"
+    return event
+
+
 def _guard(event, args):
+    if event in _MAIL_EVENTS or (
+            event == "socket.connect" and len(args) >= 2 and isinstance(args[1], tuple)
+            and len(args[1]) >= 2 and args[1][1] in _MAIL_PORTS):
+        target = _mail_target(event, args)
+        _refused.append((event, target))
+        raise PermissionError(13, f"test sandbox: refused {event} to {target}: no test sends "
+                                  f"email (see imm_test_sandbox.py)")
     if event == "open":
         if len(args) < 3:
             return
@@ -121,7 +160,8 @@ def _guard(event, args):
 
 
 def refused() -> list:
-    """(event, path) for every live write, delete or rename the guard stopped."""
+    """(event, path) for every live write, delete or rename the guard stopped, and
+    (event, host:port) for every email it stopped."""
     return list(_refused)
 
 
