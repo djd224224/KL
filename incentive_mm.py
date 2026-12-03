@@ -3179,6 +3179,28 @@ RELEASE_PAUSE_SOURCE_WINDOWS = os.environ.get("IMM_RELEASE_PAUSE_SOURCE_WINDOWS"
 RELEASE_PAUSE_SOURCE_WINDOW_MIN: Dict[str, Tuple[float, float]] = {
     "usda_ams_pork_feature": (60, 240),
 }
+# STATE PAYROLLS ALSO STAND ASIDE FOR QCEW AND METRO (Jack 2026-12-02: "QCEW
+# and Metro", to "Add the QCEW and Metro releases to the state-jobs release
+# pause?"). BLS's County Employment and Wages (QCEW, quarterly) and its
+# Metropolitan Area Employment release (monthly) came out together at 10:00 ET
+# 12/02, and within 2.5 hours 7 of the state payroll books moved 5c+ on 200+
+# contracts: Missouri manufacturing 64c -> 78c at 10:10, Ohio 38c -> 20c at
+# 10:10, Michigan autos 25c -> 72c at 10:13, Massachusetts R&D, Wisconsin,
+# Pennsylvania 28c -> 18c by 12:07, Washington aerospace. None of them was
+# paused: a statewide CES series (an SM id, or BLS + employment + a state in
+# words) mapped to the State release and the Employment Situation only. Their
+# 16 maker fills from 02:00 ET that day were -$10 at the 12/03 mid; no other
+# scheduled release lined up with their moves 10/22-12/02 (the rest come at
+# nights and weekends, one taker at a time, with nothing on the tape before
+# them -- a tape stand-down after a move lost -$12 [-20, -2] on these books,
+# so none is built). The two releases landed in the same minute, so both are
+# added. Cost: their 8h / 24h window on each (QCEW 3/3/2027; Metro 12/30,
+# 2/3, 3/19, 4/7, 4/28 before the 4/30 closes), about $8 of the group's
+# modelled reward a release. LAUS unemployment rates (LA ids) keep the State
+# release and the Employment Situation only; a QCEW-settled series keeps QCEW.
+# IMM_RELEASE_PAUSE_PAYROLL_EXTRA=0 maps them as before.
+RELEASE_PAUSE_PAYROLL_EXTRA = os.environ.get("IMM_RELEASE_PAUSE_PAYROLL_EXTRA", "1") == "1"
+RELEASE_PAUSE_PAYROLL_EXTRA_SOURCES = ("bls_qcew", "bls_metro")
 RELEASE_CALENDAR_WARN_DAYS = _env_float("IMM_RELEASE_CALENDAR_WARN_DAYS", 35)
 RELEASE_CALENDAR_FILE = os.environ.get(
     "IMM_RELEASE_CALENDAR_FILE",
@@ -3267,7 +3289,9 @@ _release_warned: Dict[str, str] = {}             # source -> ET day of its last 
 def release_sources_from_rules(text: str) -> Tuple[str, ...]:
     """The release-calendar sources a market's rules tie it to: a statewide
     BLS series -> the State release and the Employment Situation; a metro one
-    adds the Metropolitan release; BLS QCEW -> its quarterly release; a state
+    adds the Metropolitan release; a payroll series (CES: an SM id, or BLS
+    employment for a state in words) also QCEW and the Metropolitan release
+    (RELEASE_PAUSE_PAYROLL_EXTRA, 2026-12-02); BLS QCEW -> its quarterly release; a state
     statistic from USDA NASS, EIA, Census or FHFA -> that agency's report
     (_AGENCY_RELEASE_RULES); a national report named in
     _NATIONAL_RELEASE_RULES -> its source, with or without a state."""
@@ -3277,6 +3301,8 @@ def release_sources_from_rules(text: str) -> Tuple[str, ...]:
             continue
         out += (["bls_state", "bls_empsit"] if area == "00000"
                 else ["bls_metro", "bls_state", "bls_empsit"])
+        if RELEASE_PAUSE_PAYROLL_EXTRA:
+            out += list(RELEASE_PAUSE_PAYROLL_EXTRA_SOURCES)
     for kind, st in _BLS_LA_RE.findall(text or ""):
         if st == "00":
             continue
@@ -3287,6 +3313,8 @@ def release_sources_from_rules(text: str) -> Tuple[str, ...]:
     elif not out and _BLS_TEXT_RE.search(text or "") and _BLS_EMPLOY_RE.search(text) \
             and _US_STATE_RE.search(text):
         out += ["bls_state", "bls_empsit"]
+        if RELEASE_PAUSE_PAYROLL_EXTRA:
+            out += list(RELEASE_PAUSE_PAYROLL_EXTRA_SOURCES)
     if _SUBNATIONAL_RE.search(text or ""):
         out += [src for src, agency, words in _AGENCY_RELEASE_RULES
                 if (agency is None or agency.search(text)) and words.search(text)]
@@ -54763,6 +54791,9 @@ class IncentiveMarketMaker:
                    if not RELEASE_PAUSE_SOURCE_WINDOWS else
                    "".join(f"; {k} {b:g}m before to {a:g}m after" for k, (b, a)
                            in sorted(RELEASE_PAUSE_SOURCE_WINDOW_MIN.items())))
+                + ("; state payrolls also " + " + ".join(RELEASE_PAUSE_PAYROLL_EXTRA_SOURCES)
+                   if RELEASE_PAUSE_PAYROLL_EXTRA else
+                   "; payroll QCEW / Metro OFF (IMM_RELEASE_PAUSE_PAYROLL_EXTRA=0)")
                 + "); series map from their market rules as they load")
         else:
             log("release pause: OFF (IMM_RELEASE_PAUSE=0)")

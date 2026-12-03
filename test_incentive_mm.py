@@ -46231,7 +46231,9 @@ class TestReleasePause(unittest.TestCase):
         with open(self.cal, "w", encoding="utf-8") as f:
             json.dump({"sources": {
                 "bls_state": {"name": "BLS State", "times_et": ["2026-12-18 10:00", "2026-11-20 10:00"]},
-                "bls_empsit": {"name": "BLS Employment Situation", "times_et": ["2026-11-06 08:30"]}}}, f)
+                "bls_empsit": {"name": "BLS Employment Situation", "times_et": ["2026-11-06 08:30"]},
+                "bls_qcew": {"name": "BLS QCEW", "times_et": ["2026-12-02 10:00", "2027-03-03 10:00"]},
+                "bls_metro": {"name": "BLS Metro", "times_et": ["2026-12-02 10:00", "2027-02-03 10:00"]}}}, f)
         self.dir = d
         for p in (mock.patch.object(imm, "RELEASE_CALENDAR_FILE", self.cal),
                   mock.patch.object(imm, "STATUS_DIR", d),      # the found file, the map
@@ -46249,10 +46251,11 @@ class TestReleasePause(unittest.TestCase):
 
     def test_rules_name_the_release(self):
         f = imm.release_sources_from_rules
-        self.assertEqual(f(self.TN), ("bls_state", "bls_empsit"))
+        pay = ("bls_state", "bls_empsit", "bls_qcew", "bls_metro")   # payrolls (2026-12-02)
+        self.assertEqual(f(self.TN), pay)
         self.assertEqual(f("BLS series SMU53426600000000001, Seattle"),       # metro area
-                         ("bls_metro", "bls_state", "bls_empsit"))
-        self.assertEqual(f("BLS series LASST530000000000003"), ("bls_state", "bls_empsit"))
+                         ("bls_metro", "bls_state", "bls_empsit", "bls_qcew"))
+        self.assertEqual(f("BLS series LASST530000000000003"), ("bls_state", "bls_empsit"))  # LAUS
         self.assertEqual(f("BLS series SMU00000000000000001"), ())          # national CES
         self.assertEqual(f("Visit Florida's quarterly visitor estimate"), ())
         self.assertEqual(f(""), ())
@@ -46261,10 +46264,10 @@ class TestReleasePause(unittest.TestCase):
                          ("bls_qcew",))                                          # KXKYDISTEMP
         # state payrolls described in words, no series id (KXOHMFGEMP, KXWAAEROEMP)
         self.assertEqual(f("The Underlying is BLS's officially published 2026 annual-average "
-                           "Manufacturing employment for Ohio"), ("bls_state", "bls_empsit"))
+                           "Manufacturing employment for Ohio"), pay)
         self.assertEqual(f("All Employees: Aerospace Product and Parts Manufacturing in "
                            "Washington (NAICS 3364). The officially published BLS annual-average "
-                           "figure will be used"), ("bls_state", "bls_empsit"))
+                           "figure will be used"), pay)
         self.assertEqual(f("BLS total nonfarm payrolls for the United States"), ())     # national
         self.assertEqual(f("Florida visitors per Visit Florida"), ())                   # not BLS
 
@@ -46358,12 +46361,57 @@ class TestReleasePause(unittest.TestCase):
             with mock.patch.object(imm, "RELEASE_PAUSE", False):
                 self.assertIsNone(w("KXTNTRANSEMP", t))
 
+    MO = ("If BLS reports that Missouri\u2019s annual-average manufacturing employment for 2026 is "
+          "above 280,500 jobs, then the market resolves to Yes. BLS publishes Missouri statewide "
+          "Manufacturing employment as series SMU29000003000000001.")
+    PA = ("If BLS reports Pennsylvania\u2019s annual-average manufacturing employment for 2026 is "
+          "above 560,000 jobs, then the market resolves to Yes. Resolution will use the Pennsylvania "
+          "Manufacturing figure in BLS\u2019s official Annual Average Table 1: Employees on nonfarm "
+          "payrolls in states and selected areas by major industry.")
+
+    def test_state_payrolls_stand_aside_for_qcew_and_metro(self):   # knobs patched to 30m / 3h
+        """Jack 2026-12-02: "QCEW and Metro" -- the 10:00 ET 12/02 pair moved
+        Missouri 64c -> 78c at 10:10 and Pennsylvania 28c -> 18c by 12:07 while
+        both quoted. KXMOMFGEMP maps by its SM id, KXPAMFGEMP by its words; an
+        unemployment rate (LAUS) and a QCEW-settled series do not take them on;
+        the switch maps them as before."""
+        imm.note_release_sources("KXMOMFGEMP", {"rules_primary": self.MO})
+        imm.note_release_sources("KXPAMFGEMP", {"rules_secondary": self.PA})
+        imm.note_release_sources("KXWYUNEMPLOW", {"rules_secondary": "BLS series LASST560000000000003"})
+        imm.note_release_sources("KXKYDISTEMP", {"rules_secondary": (
+            "the BLS Quarterly Census of Employment and Wages data for Kentucky")})
+        src = imm._SERIES_RELEASE_SOURCES
+        self.assertEqual(src["KXMOMFGEMP"], ("bls_state", "bls_empsit", "bls_qcew", "bls_metro"))
+        self.assertEqual(src["KXPAMFGEMP"], ("bls_state", "bls_empsit", "bls_qcew", "bls_metro"))
+        self.assertEqual(src["KXWYUNEMPLOW"], ("bls_state", "bls_empsit"))
+        self.assertEqual(src["KXKYDISTEMP"], ("bls_qcew",))
+        t = self._utc(2026, 12, 2, 10, 0)
+        w = imm.series_release_window
+        with mock.patch.object(imm, "log"):
+            for s in ("KXMOMFGEMP", "KXPAMFGEMP"):
+                self.assertIsNone(w(s, t - timedelta(minutes=31)), s)
+                self.assertEqual(w(s, t + timedelta(minutes=10)), ("BLS QCEW", t), s)
+                self.assertEqual(w(s, t + timedelta(minutes=127)), ("BLS QCEW", t), s)
+                self.assertIsNone(w(s, t + timedelta(minutes=181)), s)
+            feb = self._utc(2027, 2, 3, 10, 0)                 # a Metro-only date
+            self.assertEqual(w("KXPAMFGEMP", feb), ("BLS Metro", feb))
+            self.assertIsNone(w("KXWYUNEMPLOW", t + timedelta(minutes=10)))
+            self.assertEqual(w("KXKYDISTEMP", t), ("BLS QCEW", t))
+            self.assertIsNone(w("KXKYDISTEMP", feb))
+        with mock.patch.object(imm, "RELEASE_PAUSE_PAYROLL_EXTRA", False):
+            f = imm.release_sources_from_rules
+            self.assertEqual(f(self.MO), ("bls_state", "bls_empsit"))
+            self.assertEqual(f(self.PA), ("bls_state", "bls_empsit"))
+            self.assertEqual(f("BLS series SMU53426600000000001, Seattle"),
+                             ("bls_metro", "bls_state", "bls_empsit"))
+
     def test_the_first_market_with_a_source_maps_the_series(self):
         imm.note_release_sources("KXA", {"rules_secondary": "no series id here"})
         self.assertNotIn("KXA", imm._SERIES_RELEASE_SOURCES)
         imm.note_release_sources("KXA", {"rules_secondary": self.TN})
         imm.note_release_sources("KXA", {"rules_secondary": "BLS series SMU53426600000000001"})
-        self.assertEqual(imm._SERIES_RELEASE_SOURCES["KXA"], ("bls_state", "bls_empsit"))
+        self.assertEqual(imm._SERIES_RELEASE_SOURCES["KXA"],
+                         ("bls_state", "bls_empsit", "bls_qcew", "bls_metro"))
         imm.note_release_sources("KXB", None)                               # no market: no-op
         self.assertNotIn("KXB", imm._SERIES_RELEASE_SOURCES)
 
