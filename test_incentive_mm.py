@@ -192,6 +192,8 @@ def setUpModule():
     imm.CRYPTO_OPEN_FILE = os.path.join(tmp, "crypto_series.json")
     imm.CRYPTO_EVENT_FAIR_FILE = os.path.join(tmp, "crypto_event_fair.json")
     imm.CRYPTO_EVENT_STOP_FILE = os.path.join(tmp, "crypto_event_stop.json")
+    imm.MARKET_STOP_FILE = os.path.join(tmp, "market_stop.json")
+    imm.STOP_FILE_CHECK_SECS = 0          # a stop file written in a test reads at once
     imm.FX_EVENT_FAIR_FILE = os.path.join(tmp, "fx_event_fair.json")
     imm.LISTED_COMBO_FAIR_FILE = os.path.join(tmp, "listed_combo_fair.json")
     imm.LISTED_COMBO_SEEN_FILE = os.path.join(tmp, "listed_combo_seen.json")
@@ -1518,6 +1520,105 @@ def _meta(**kw):
                 volume=500.0, status="active")
     base.update(kw)
     return MarketMeta(**base)
+
+
+class TestMarketStopFile(unittest.TestCase):
+    """HAND STOPS (Jack 2026-12-03: "keep the cutoff, don't quote those 15"):
+    any market listed in MARKET_STOP_FILE is out until its "until"."""
+
+    def setUp(self):
+        self.addCleanup(lambda: os.path.exists(imm.MARKET_STOP_FILE)
+                        and os.remove(imm.MARKET_STOP_FILE))
+        self._n = 0
+
+    def _write(self, tickers):
+        with open(imm.MARKET_STOP_FILE, "w", encoding="utf-8") as f:
+            json.dump({"tickers": tickers}, f)
+        self._n += 1                       # a new mtime every write
+        ts = time.time() + self._n
+        os.utime(imm.MARKET_STOP_FILE, (ts, ts))
+
+    @staticmethod
+    def _iso(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+    def test_the_file_stops_a_market_until_its_until(self):
+        t, now = "KXPHXHOME-30NOV26-GT415000", time.time()
+        self.assertNotIn("run-logs", imm.MARKET_STOP_FILE)      # the sandbox's, not the box's
+        self.assertIsNone(imm.market_stopped(t, now))            # no file
+        self._write({t: {"until": self._iso(now + 3600), "why": "under $1 by the cutoff"}})
+        self.assertEqual(imm.market_stopped(t, now), "under $1 by the cutoff")
+        self.assertIsNone(imm.market_stopped("KXPHXHOME-30NOV26-GT412000", now))
+        self.assertIsNone(imm.market_stopped(t, now + 3601))     # past its until
+        self._write({t: {"why": "no until"}})
+        self.assertIsNone(imm.market_stopped(t, now))            # no until = not stopped
+        with open(imm.MARKET_STOP_FILE, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        os.utime(imm.MARKET_STOP_FILE, (now + 50, now + 50))
+        self.assertIsNone(imm.market_stopped(t, now))            # keeps the last good read
+        os.remove(imm.MARKET_STOP_FILE)
+        self.assertIsNone(imm.market_stopped(t, now))
+
+    def test_the_file_is_stat_at_most_once_a_second(self):
+        t, now = "KXPHXHOME-30NOV26-GT416000", time.time()
+        old = imm.STOP_FILE_CHECK_SECS
+        imm.STOP_FILE_CHECK_SECS = 3600
+        self.addCleanup(setattr, imm, "STOP_FILE_CHECK_SECS", old)
+        self._write({t: {"until": self._iso(now + 600), "why": "first"}})
+        imm._market_stop["checked"] = float("-inf")
+        self.assertEqual(imm.market_stopped(t, now), "first")
+        self._write({t: {"until": self._iso(now + 600), "why": "second"}})
+        self.assertEqual(imm.market_stopped(t, now), "first")    # inside the interval
+        imm._market_stop["checked"] = float("-inf")             # the interval passes
+        self.assertEqual(imm.market_stopped(t, now), "second")
+
+    def test_the_crypto_stop_file_reads_the_same_way(self):
+        t, now = "KXBTCEVENT-01DEC261100-T7650000", time.time()
+        self.addCleanup(lambda: os.path.exists(imm.CRYPTO_EVENT_STOP_FILE)
+                        and os.remove(imm.CRYPTO_EVENT_STOP_FILE))
+        with open(imm.CRYPTO_EVENT_STOP_FILE, "w", encoding="utf-8") as f:
+            json.dump({"tickers": {t: {"until": self._iso(now + 60), "why": "pacing"}}}, f)
+        os.utime(imm.CRYPTO_EVENT_STOP_FILE, (now + 7, now + 7))
+        self.assertEqual(imm.crypto_event_stopped(t, now), "pacing")
+        self.assertIsNone(imm.market_stopped(t, now))            # two files, two lists
+
+    def test_a_stopped_market_is_screened_out_member_or_not(self):
+        bot = IncentiveMarketMaker(client=None, live=False)
+        now = datetime.now(timezone.utc)
+        m = _meta()
+        self.assertIsNone(bot._screen(m, now))
+        self._write({m.ticker: {"until": self._iso(now.timestamp() + 600), "why": "hand"}})
+        self.assertEqual(bot._screen(m, now), "hand_stop")
+        self.assertEqual(bot._screen(m, now, member=True), "hand_stop")
+        self.assertIn("hand_stop", imm.STICKY_DEATH_REASONS)    # a quoted market drops too
+        self.assertIsNone(bot._screen(m, now + timedelta(minutes=11)))
+
+    def test_the_quote_loop_cancels_it_without_a_refresh_and_the_refresh_keeps_it_out(self):
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot.run_cycle()
+        t = "KXGOOD-99DEC31-A"
+        self.assertIn(t, bot.state.selected)
+
+        def resting():
+            return [o for o in bot.state.sim_orders.values()
+                    if o["ticker"] == t and o.get("status") == "resting"
+                    and o.get("expire_at", 0) > time.time()]
+        self.assertTrue(resting())
+        self._write({t: {"until": self._iso(time.time() + 3600), "why": "hand"}})
+        bot.state.universe_at = time.time()      # no refresh, quote loop only
+        bot.run_cycle()
+        self.assertFalse(resting())
+        self.assertNotIn(t, bot.state.selected)
+        bot.state.universe_at = 0                # a refresh
+        bot.run_cycle()
+        self.assertNotIn(t, bot.state.selected)
+        self.assertFalse(resting())
+        # past its until the market is the bot's again
+        self._write({t: {"until": self._iso(time.time() - 1), "why": "hand"}})
+        bot.state.universe_at = 0
+        bot.run_cycle()
+        self.assertIn(t, bot.state.selected)
 
 
 class TestScreen(unittest.TestCase):
@@ -30807,7 +30908,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # + a named event's dark hours (2026-11-30)
         # + a family's weekday stand-down (2026-11-30)
         # + the S&P 500 / Nasdaq-100 index touch gate (2026-12-02)
-        self.assertEqual(len(conts), 65)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # + a hand stop (MARKET_STOP_FILE, 2026-12-03)
+        self.assertEqual(len(conts), 66)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 

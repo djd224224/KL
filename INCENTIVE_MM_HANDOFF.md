@@ -11519,3 +11519,16 @@ Jack 2026-12-03 (~02:45Z), on the GTA VI event resting 33 a side: "Yes raise eve
   - The family's 600 split over 18 GTA VI strikes had left each 33 a side.
 - **Unchanged:** the per-market cap stays the family's 200; an overnight 180-lot rung fits under it. The family's stops are unchanged. From release, the family's window, size and caps apply again.
 - **Off:** `IMM_ALBUM_PRE_RELEASE=0`.
+
+### 2026-12-03 — hand stops: market_stop.json takes any market out until a time
+
+Jack 2026-12-03 (~12:40Z), on the November Zillow strikes whose new Dec 3-10 program cannot pay $1 before the 00:00 ET Dec 4 cutoff: "keep the cutoff, don't quote those 15".
+
+- **File:** `run-logs/incentive-mm/market_stop.json` (`MARKET_STOP_FILE`, env `IMM_MARKET_STOP_FILE`), shaped `{"tickers": {ticker: {"until": ISO, "why": text}}}`, the crypto event stop file's shape for ANY market. It is hot-loaded by mtime (both files now read through `_stop_file_reason`), and each new read logs "market stop file: N market(s) stopped now (...)".
+- **Effect, until its "until":**
+  - `_screen` returns `hand_stop`, a `STICKY_DEATH_REASONS` member, so a quoted market drops too.
+  - The quote loop cancels the market's resting orders the next cycle, without waiting for a refresh ("hand stop (why); cancelled N", guard skip `hand_stop`).
+  - This is the cutoff's treatment: no orders at all, not even reduce-only, and positions ride.
+- **After its "until":** the market is the bot's again.
+- **Off:** delete a ticker's line or the file; no file means nothing is stopped.
+- **First use:** the 15 KX*HOME-30NOV26 strikes projecting $0.34-0.99 for the period by the cutoff, until 2026-12-04T05:00Z. The hopeless clock had been dropping and re-admitting them through the day.

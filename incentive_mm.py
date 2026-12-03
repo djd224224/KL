@@ -16493,7 +16493,9 @@ STICKY_DEATH_REASONS = frozenset(
      # a member frees its KXAAAGAS:3 event slot for a strike that can quote
      "gb_no_read", "gb_fair",
      # OpenRouter market share (2026-10-01): the same, for its 3 per event
-     "share_no_read", "share_fair"})
+     "share_no_read", "share_fair",
+     # a HAND STOP (MARKET_STOP_FILE, 2026-12-03): out until its "until"
+     "hand_stop"})
 
 # THE BOT YIELDS TO THE HUMAN (user decision 2026-07-11). Jack trades some
 # mention markets by hand on the same account. If the account's position on a
@@ -24484,6 +24486,78 @@ CRYPTO_EVENT_FAIR_FILE = os.environ.get(
     "IMM_CRYPTO_EVENT_FAIR_FILE", os.path.join(STATUS_DIR, "crypto_event_fair.json"))
 _CRYPTO_EVENT_RE = re.compile(r"^KX(" + "|".join(_CRYPTO_ASSETS) + r")EVENT$")
 _crypto_event_state: dict = {"snap": None}
+# A stop file's mtime is read at most this often (seconds): the screen and the
+# quote loop ask about every market, ~25 us a stat on the box (0 in tests).
+STOP_FILE_CHECK_SECS = 1.0
+
+
+def _stop_file_reason(path: str, cache: dict, ticker: str, now_ts: float,
+                      label: str = "") -> Optional[str]:
+    """Why `ticker` is stopped in the stop file at `path` -- {"tickers":
+    {ticker: {"until": ISO, "why": text}}}, hot-loaded by mtime into `cache`
+    (mtime read at most every STOP_FILE_CHECK_SECS; a bad read keeps the last
+    good one; no file = nothing stopped) -- while its "until" is ahead, else
+    None. With `label`, each new read is logged with the markets it stops now."""
+    mono = time.monotonic()
+    if mono - cache.get("checked", float("-inf")) < STOP_FILE_CHECK_SECS:
+        mt = cache["mtime"]                        # read within the last second
+    else:
+        cache["checked"] = mono
+        try:
+            mt = os.path.getmtime(path)
+        except OSError:
+            cache.update(mtime=None, tickers={})
+            return None
+    if mt is None:
+        return None
+    if mt != cache["mtime"]:
+        try:
+            with open(path, encoding="utf-8") as f:
+                tk = (json.load(f) or {}).get("tickers") or {}
+            cache.update(mtime=mt, tickers=tk if isinstance(tk, dict) else {})
+            if label:
+                live = sorted(
+                    t for t, e in cache["tickers"].items() if isinstance(e, dict)
+                    and (parse_iso_utc(str(e.get("until") or "")) or _EPOCH).timestamp() > now_ts)
+                log(f"{label}: {len(live)} market(s) stopped now"
+                    + (f" ({', '.join(live[:20])}{' ...' if len(live) > 20 else ''})"
+                       if live else ""))
+        except (OSError, ValueError):
+            pass                                   # keep the last good read
+    e = cache["tickers"].get(ticker)
+    if not isinstance(e, dict):
+        return None
+    until = parse_iso_utc(str(e.get("until") or ""))
+    if until is None or until.timestamp() <= now_ts:
+        return None
+    return str(e.get("why") or "stopped")[:120]
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+# HAND STOPS (Jack 2026-12-03: "keep the cutoff, don't quote those 15" -- the
+# KX*HOME-30NOV26 strikes whose new Dec 3-10 program cannot pay the $1 floor
+# in the one day left before their 00:00 ET Dec 4 cutoff; the hopeless clock
+# kept dropping and re-admitting them). MARKET_STOP_FILE, the crypto stop
+# file's shape for ANY market: {"tickers": {ticker: {"until": ISO, "why":
+# text}}}, hot-loaded by mtime. A listed market is screened out until its
+# "until" (_screen "hand_stop", a STICKY_DEATH_REASONS member: a quoted
+# market drops too) and the quote loop cancels its resting orders the next
+# cycle -- the cutoff's treatment: no orders at all, not even reduce-only,
+# positions ride to settlement. After its "until" the market is the bot's
+# again. Written by hand; no file = nothing stopped.
+MARKET_STOP_FILE = os.environ.get(
+    "IMM_MARKET_STOP_FILE", os.path.join(STATUS_DIR, "market_stop.json"))
+_market_stop: dict = {"mtime": None, "tickers": {}}
+
+
+def market_stopped(ticker: str, now_ts: float) -> Optional[str]:
+    """Why `ticker` is stopped by hand (MARKET_STOP_FILE, HAND STOPS) while
+    its "until" is ahead, else None."""
+    return _stop_file_reason(MARKET_STOP_FILE, _market_stop, ticker, now_ts,
+                             label="market stop file")
+
+
 # STOPPED STRIKES (Jack 2026-11-14: "after these increases, stop quoting
 # markets still pacing <$1" -- Kalshi pays a program period nothing under $1,
 # so such a strike's quotes are risk with no reward). CRYPTO_EVENT_STOP_FILE
@@ -24498,25 +24572,7 @@ _crypto_event_stop: dict = {"mtime": None, "tickers": {}}
 def crypto_event_stopped(ticker: str, now_ts: float) -> Optional[str]:
     """Why `ticker` is stopped (CRYPTO_EVENT_STOP_FILE) while its "until" is
     ahead, else None."""
-    try:
-        mt = os.path.getmtime(CRYPTO_EVENT_STOP_FILE)
-    except OSError:
-        _crypto_event_stop.update(mtime=None, tickers={})
-        return None
-    if mt != _crypto_event_stop["mtime"]:
-        try:
-            with open(CRYPTO_EVENT_STOP_FILE, encoding="utf-8") as f:
-                tk = (json.load(f) or {}).get("tickers") or {}
-            _crypto_event_stop.update(mtime=mt, tickers=tk if isinstance(tk, dict) else {})
-        except (OSError, ValueError):
-            pass                                   # keep the last good read
-    e = _crypto_event_stop["tickers"].get(ticker)
-    if not isinstance(e, dict):
-        return None
-    until = parse_iso_utc(str(e.get("until") or ""))
-    if until is None or until.timestamp() <= now_ts:
-        return None
-    return str(e.get("why") or "stopped")[:120]
+    return _stop_file_reason(CRYPTO_EVENT_STOP_FILE, _crypto_event_stop, ticker, now_ts)
 
 
 def crypto_event_series(series: str) -> bool:
@@ -47565,6 +47621,8 @@ class IncentiveMarketMaker:
         2026-08-03: "bot stopped quoting 15min before"; the buffer was
         compounding with the 10-min cutoff into an effective 15)."""
         now_ts = now_utc.timestamp()
+        if market_stopped(meta.ticker, now_ts):
+            return "hand_stop"           # HAND STOPS (MARKET_STOP_FILE, 2026-12-03)
         if meta.cutoff is not None:
             buf = timedelta(minutes=0 if member else CUTOFF_SCREEN_BUFFER_MIN)
             if now_utc >= meta.cutoff - buf:
@@ -48582,6 +48640,19 @@ class IncentiveMarketMaker:
                 if (meta.cutoff - now_utc).total_seconds() \
                         < series_pre_cutoff_reduce_only_secs(meta.series):
                     reduce_only = True
+            # A HAND STOP (MARKET_STOP_FILE, 2026-12-03): the cutoff's
+            # treatment from the next cycle -- orders cancelled, the market
+            # dropped (the refresh screens it out until its "until"),
+            # positions ride
+            _hs = market_stopped(t, now_utc.timestamp())
+            if _hs:
+                n = self.cancel_market_orders(t, resting)
+                if n:
+                    log(f"{self.tag} {t}: hand stop ({_hs}); cancelled {n}")
+                self.state.selected.pop(t, None)
+                self.state.managed_extra.pop(t, None)
+                self._gskip(t, "hand_stop", lambda: dict(why=_hs, n_cx=n))
+                continue
             if sell_back_only(meta.series):
                 reduce_only = True           # SELL_BACK_ONLY_SERIES: never buys more
             # AAA PRINT BLACKOUT: a recurring scheduled release reprices this
