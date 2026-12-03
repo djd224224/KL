@@ -47988,6 +47988,161 @@ class TestOpportunisticAsTestMlbNights(unittest.TestCase):
             self.assertEqual(bot._guard_now[self.T]["guard"], "astest_fill_pause")
 
 
+class TestAlbumStreamsPreRelease(unittest.TestCase):
+    """Jack 2026-12-02: "quote first week stream markets at 3x base before
+    they come out e.g. KXALBUMSTREAMS-GTA626DEC17, KXALBUMSTREAMS-ETE26DEC17"
+    -- a KXALBUMSTREAMS market, an MLB nights family member as the launcher
+    has it (x4, 00:00-07:00 ET), rests at every hour at x3 the base ladder
+    until its album is out (00:00 New Zealand on the tracking week's first
+    day), then the family's window and size again. Fixture event 2068 (EST)."""
+
+    S = "KXALBUMSTREAMS"
+    EV = "KXALBUMSTREAMS-GTA668DEC17"
+    T = "KXALBUMSTREAMS-GTA668DEC17-T50000000"
+
+    def setUp(self):
+        _clean_persist()
+        ov = imm.SeriesOverride(levels=imm.scale_levels(imm.LEVELS, 4.0), max_position=200.0,
+                                blackout_et=imm.astest_blackout(imm.ASTEST_MLB_WINDOW_ET),
+                                safe_join=True)
+        for p in (mock.patch.dict(imm._astest_family_stop["MLB"],
+                                  {"checked": 0.0, "stopped": False}),
+                  mock.patch.object(imm, "ALLOWLIST_ONLY", True),
+                  mock.patch.object(imm, "ASTEST_MLB_UNTIL_TS", float("inf")),
+                  mock.patch.object(imm, "ASTEST_MLB_SERIES",
+                                    frozenset(imm.ASTEST_MLB_SERIES | {self.S})),
+                  mock.patch.object(imm, "ASTEST_MLB_SIZE_MULT", 4.0),
+                  mock.patch.dict(imm.SERIES_OVERRIDES, {self.S: ov})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _bot(self):
+        client = FakeClient()
+        client.programs.append(
+            {"market_ticker": self.T, "incentive_type": "liquidity",
+             "period_reward": 7000000, "target_size_fp": "1000.00",
+             "discount_factor_bps": 5000, "paid_out": False,
+             "start_date": client.programs[0]["start_date"],
+             "end_date": client.programs[0]["end_date"]})
+        client.markets[self.T] = {
+            "ticker": self.T, "event_ticker": self.EV, "status": "active",
+            "close_time": "2068-12-20T15:00:00Z",
+            "yes_bid_dollars": "0.4900", "yes_ask_dollars": "0.5100",
+            "volume_fp": "500.00"}
+        lv = [["0.45", "400"], ["0.46", "400"], ["0.47", "400"],
+              ["0.48", "400"], ["0.49", "300"]]
+        client.books[self.T] = {"orderbook_fp": {"yes_dollars": lv, "no_dollars": lv}}
+        return IncentiveMarketMaker(client=client, live=False)
+
+    def _sides(self, bot):
+        out = {}
+        for o in bot.state.sim_orders.values():
+            if o["ticker"] == self.T:
+                out[o["book_side"]] = out.get(o["book_side"], 0.0) + o["remaining_count"]
+        return out
+
+    def test_release_is_new_zealand_midnight_on_the_tracking_weeks_first_day(self):
+        r = imm.album_release_utc
+        # the week of Dec 11-17 2026: Friday 00:00 NZDT (UTC+13)
+        self.assertEqual(r("KXALBUMSTREAMS-GTA626DEC17"), utc(2026, 12, 10, 11, 0))
+        self.assertEqual(r("KXALBUMSTREAMS-ETE26DEC17-T5000000"), utc(2026, 12, 10, 11, 0))
+        self.assertEqual(r("KXALBUMSTREAMS-NIT26DEC10"), utc(2026, 12, 3, 11, 0))
+        # NZ standard time (UTC+12) in the southern winter
+        self.assertEqual(r("KXALBUMSTREAMS-ABC27JUL01"), utc(2027, 6, 24, 12, 0))
+        for t in ("KXALBUMSTREAMS", "KXALBUMSTREAMS-GTA6", "KXALBUMSTREAMS-GTA626XYZ17",
+                  "KXALBUMSTREAMS-GTA626FEB30", "KXALBUMSTREAMSX-GTA626DEC17",
+                  "KXBBSINGLE-26DEC17"):
+            self.assertIsNone(r(t), t)
+        p = imm.album_pre_release
+        self.assertTrue(p(self.T))
+        self.assertTrue(p("KXALBUMSTREAMS-GTA626DEC17-T50000000", utc(2026, 12, 10, 10, 59)))
+        self.assertFalse(p("KXALBUMSTREAMS-GTA626DEC17-T50000000", utc(2026, 12, 10, 11, 0)))
+        self.assertFalse(p("KXMLBNEXTTEAM-68GSPRINGER4-TOR"))
+        with mock.patch.object(imm, "ALBUM_PRE_RELEASE_ENABLE", False):
+            self.assertFalse(p(self.T))
+        with mock.patch.object(imm, "ALBUM_PRE_RELEASE_SIZE_MULT", 0.0):
+            self.assertFalse(p(self.T))
+        for k in ("ALBUM_PRE_RELEASE_ENABLE", "ALBUM_PRE_RELEASE_SERIES",
+                  "ALBUM_PRE_RELEASE_SIZE_MULT", "ALBUM_RELEASE_TZ"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
+    def test_x3_the_base_ladder_until_release_then_the_familys_x4(self):
+        night = utc(2068, 12, 4, 7, 0)                       # Tue 02:00 ET
+        self.assertEqual(imm.hour_scaled_levels(self.S, night),
+                         imm.scale_levels(imm.LEVELS, 4.0))
+        self.assertAlmostEqual(imm.album_pre_release_mult(self.T), 0.75)
+        bot = IncentiveMarketMaker(client=None, live=False)
+        self.assertAlmostEqual(bot._market_size_mult(self.T), 0.75)
+        self.assertEqual(imm.scale_levels(imm.hour_scaled_levels(self.S, night),
+                                          bot._market_size_mult(self.T)),
+                         imm.scale_levels(imm.LEVELS, 3.0))
+        # from release: the family's own x4
+        self.assertEqual(imm.album_pre_release_mult(self.T, imm.album_release_utc(self.T)), 1.0)
+        # the family at x3: x1 on its rungs; a series with no override: x3 of the ladder
+        with mock.patch.dict(imm.SERIES_OVERRIDES,
+                             {self.S: imm.SeriesOverride(levels=imm.scale_levels(imm.LEVELS, 3.0))}):
+            self.assertAlmostEqual(imm.album_pre_release_mult(self.T), 1.0)
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {self.S: imm.SeriesOverride()}):
+            self.assertAlmostEqual(imm.album_pre_release_mult(self.T), 3.0)
+        # other markets untouched
+        self.assertEqual(imm.album_pre_release_mult("KXMLBNEXTTEAM-68GSPRINGER4-TOR"), 1.0)
+
+    def test_quoted_outside_the_window_before_release_and_not_after(self):
+        def rests(levels_mult, pre_release, blackout):
+            from dataclasses import replace
+            with mock.patch.dict(imm.SERIES_OVERRIDES, {self.S: replace(
+                    imm.SERIES_OVERRIDES[self.S],
+                    levels=imm.scale_levels(imm.LEVELS, levels_mult))}), \
+                    mock.patch.object(imm, "series_in_blackout", lambda s, n: blackout), \
+                    mock.patch.object(imm, "ALBUM_PRE_RELEASE_ENABLE", pre_release):
+                bot = self._bot()
+                bot.run_cycle()
+                return bot, self._sides(bot)
+        # the control: a plain x3 family member inside its window
+        _b, x3 = rests(3.0, False, False)
+        self.assertGreater(min(x3.get("bid", 0), x3.get("ask", 0)), 0, x3)
+        # before release, OUTSIDE the window, on the family's x4 rungs: the x3 book
+        _b, pre = rests(4.0, True, True)
+        self.assertEqual(pre, x3)
+        # ... inside it too: x3, not the family's x4
+        _b, pre_in = rests(4.0, True, False)
+        self.assertEqual(pre_in, x3)
+        # from release, outside the window: nothing rests, the market kept
+        bot, post = rests(4.0, False, True)
+        self.assertEqual(post, {})
+        self.assertEqual(bot._guard_now[self.T]["guard"], "astest_window")
+        self.assertIn(self.T, bot.state.selected)
+        # ... inside it: the family's x4 book
+        _b, x4 = rests(4.0, False, False)
+        self.assertGreater(min(x4.get("bid", 0), x4.get("ask", 0)), 0, x4)
+        self.assertNotEqual(x4, x3)
+
+    def test_the_payout_floor_counts_every_pre_release_hour(self):
+        start = utc(2068, 11, 27, 14, 17)                    # 09:17 ET
+        self.assertNotIn(0.0, dict(imm.size_mult_profile(self.S, start, 1.0, self.T)))
+        # the series alone (no market): the family's window weighting
+        self.assertAlmostEqual(dict(imm.size_mult_profile(self.S, start, 1.0))[0.0],
+                               17 / 24, places=9)
+        # a walk across release: 11 hours before it all quoted; after it
+        # (06:00-19:00 ET) the window's 06-07 alone
+        t = "KXALBUMSTREAMS-GTA626DEC17-T50000000"
+        prof = dict(imm.size_mult_profile(self.S, utc(2026, 12, 10, 0, 0), 1.0, t))
+        self.assertAlmostEqual(prof[0.0], 12 / 24, places=9)
+        self.assertAlmostEqual(prof[1.0], 12 / 24, places=9)
+        # the bot's own projection: the whole estimate, no window share
+        bot = self._bot()
+        meta = MarketMeta(ticker=self.T, event_ticker=self.EV, series=self.S,
+                          dollars_per_day=100.0,
+                          program_end=datetime.now(timezone.utc) + timedelta(days=1),
+                          target_size=1000.0, discount_factor=0.5, cutoff=None,
+                          close_time=None)
+        self.assertTrue(bot._estimate_candidate_yield(meta, []))
+        self.assertGreater(meta.est_dollars_per_day, 0.0)
+        self.assertFalse(meta.floor_mult_profile.startswith("0"), meta.floor_mult_profile)
+        self.assertAlmostEqual(meta.floor_dollars_per_day / meta.est_dollars_per_day, 1.0,
+                               delta=0.01)
+
+
 class TestOpportunisticAsTestDailyPicks(unittest.TestCase):
     """Jack 2026-10-27: "Turn back on opportunistic bot but now pick 5
     distinct events each day, optimizing for likelihood of profitability,

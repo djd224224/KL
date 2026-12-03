@@ -11488,3 +11488,20 @@ Jack 2026-12-02 (~01:20Z 12/03), after the KXONIONACT cut: "what other random on
 - **Class fix:** `imm_earnings_overrides._POLITICS_INSIDER_RE` refuses one nominee's confirmation ("confirmed as", "confirmation as", "Senate confirm <name> as", "to the position of"), a count of the bills the President signs ("bills signed", "signs above N bills"), and a special session. Run over Kalshi's wording of all 85 members (titles, event titles, rules), it matches these 8 and nothing else. Judge counts ("judges ... confirmed in 2027"), bills passing and "signed into law" still pass.
 - Your call, not cut: KXTXINCOMETAX (KXONIONACT's twin, +$2 on 2 fills, $1,500/period live).
 - Un-block: drop the entry from `_CUT_1202_ONE_PERSON_SERIES` and put the series back in its runtime file.
+
+### 2026-12-02 — first-week streams quoted at every hour, x3 base, before the album is out
+
+Jack 2026-12-02 (~01:45Z 12/03): "quote first week stream markets at 3x base before they come out e.g. KXALBUMSTREAMS-GTA626DEC17, KXALBUMSTREAMS-ETE26DEC17".
+
+- **Before:** KXALBUMSTREAMS is quoted only as an MLB nights family member (launcher `IMM_ASTEST_MLB_SERIES`, joined 11/27, f236dbf): 00:00-07:00 ET, x4 (80 a side at `IMM_LEVELS=0:20`), caps 200 a market and 600 an event.
+- **Now** (FIRST-WEEK STREAMS BEFORE RELEASE): until its album is out, a market rests at every hour at x3 the base ladder (60 a side). That includes the night hours, which drop from the family's x4 to x3.
+  - Caps (200 / 600) and stops ($100 day halt, 15-minute fill pause, burst breaker, safe-join, `astest_mlb_stop.txt`) are the family's.
+  - From release, the family's window and x4 apply again.
+- **Release** = 00:00 New Zealand on the tracking week's first day, the first place a Friday album comes out. It is read from the ticker date (the week's last day) less 6 days.
+  - Both named events (tracking week Dec 11-17, per the event sub_title) are pre-release until 12/10 11:00Z.
+  - Their programs ($80 a market, 32 markets) end 12/06 05:00Z, so the whole program is quoted under this rule.
+  - VIS26DEC17 and the three Dec 10 events (release 12/03 11:00Z) have no program.
+- **Mechanism:**
+  - `album_pre_release_mult` sits in `_market_size_mult` (x3 over the family's x4 = 0.75), so every ladder reader sees the same x3.
+  - The quote loop's window check and `size_mult_profile` (floor projection, now given the ticker) skip a pre-release market.
+- **Off:** `IMM_ALBUM_PRE_RELEASE=0`. Size: `IMM_ALBUM_PRE_RELEASE_SIZE_MULT`. Series: `IMM_ALBUM_PRE_RELEASE_SERIES`.

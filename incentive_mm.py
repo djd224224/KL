@@ -2948,7 +2948,8 @@ def scaled_levels_at(series: str, mult: float) -> List[Tuple[int, int]]:
 
 
 def size_mult_profile(series: str, start_utc: datetime,
-                      horizon_days: float) -> List[Tuple[float, float]]:
+                      horizon_days: float,
+                      ticker: Optional[str] = None) -> List[Tuple[float, float]]:
     """[(multiplier, share of the window)], sorted by multiplier: how the
     next `horizon_days` split between the size multipliers hour_size_mult()
     will apply to this series -- quiet hours x2, Saturday x1.5 (composed:
@@ -2959,7 +2960,9 @@ def size_mult_profile(series: str, start_utc: datetime,
     An empty window reports the live multiplier alone. An AS family quoted
     only inside a window (astest_window_series: VoteHub, MLB next team,
     2026-11-26) carries 0 for every hour outside it -- it rests nothing
-    then, so those hours earn nothing toward the payout floor."""
+    then, so those hours earn nothing toward the payout floor -- except, for
+    `ticker`, the hours a first-week streams market rests before its album is
+    out (album_pre_release: every hour, 2026-12-02)."""
     if horizon_days <= 0:
         return [(hour_size_mult(series, start_utc), 1.0)]
     remaining = min(horizon_days, max(FLOOR_PROFILE_MAX_DAYS, 1.0 / 24)) * 24.0
@@ -2973,7 +2976,9 @@ def size_mult_profile(series: str, start_utc: datetime,
         if step <= 0:
             step = min(remaining, 1.0)
         mid = t + timedelta(hours=step / 2.0)
-        m = 0.0 if (win and series_in_blackout(series, mid)) else hour_size_mult(series, mid)
+        m = 0.0 if (win and series_in_blackout(series, mid)
+                    and not (ticker and album_pre_release(ticker, mid))) \
+            else hour_size_mult(series, mid)
         weights[m] = weights.get(m, 0.0) + step
         t += timedelta(hours=step)
         remaining -= step
@@ -15354,6 +15359,88 @@ SERIES_OVERRIDES.update({
     for s in ASTEST_MLB_SERIES})
 
 
+# FIRST-WEEK STREAMS BEFORE RELEASE (Jack 2026-12-02: "quote first week stream
+# markets at 3x base before they come out e.g. KXALBUMSTREAMS-GTA626DEC17,
+# KXALBUMSTREAMS-ETE26DEC17"). KXALBUMSTREAMS-<album><YYMMMDD> settles on
+# Luminate's US on-demand audio streams over the album's first tracking week,
+# Friday to Thursday, the ticker date its last day (the event's sub_title:
+# "December 11, 2026 - December 17, 2026" for both; all six open events read
+# that way on 12/03). The series joined the MLB nights family 11/27 (f236dbf),
+# so it rests 00:00-07:00 ET only, at the family's x4. Before the album is out
+# there is no stream count for anyone to know, so until release a market
+# rests at EVERY hour at ALBUM_PRE_RELEASE_SIZE_MULT (x3) the base ladder
+# (LEVELS) -- its night hours too: x3, not the family's x4 -- under the
+# family's caps (ASTEST_MLB_MAX_POSITION a market, ASTEST_MLB_EVENT_CAP an
+# event) and stops (the $100 day halt, the 15-minute fill pause, the burst
+# breaker, safe-join, astest_mlb_stop.txt). From release, the family's own
+# window and size again. Release = 00:00 on the tracking week's first day in
+# ALBUM_RELEASE_TZ (New Zealand, the first place a Friday album comes out:
+# Thursday 11:00Z, 06:00 ET), read from the ticker date less 6 days; a date
+# that does not parse leaves the market to the family's rules. The factor
+# rides _market_size_mult, so the estimator's probe, the floor projection, the
+# collateral reservation, the quote loop and the placement guard all read the
+# one x3 ladder, and the floor projection counts the pre-release hours outside
+# the window as quoted (size_mult_profile). IMM_ALBUM_PRE_RELEASE=0: off.
+ALBUM_PRE_RELEASE_ENABLE = os.environ.get("IMM_ALBUM_PRE_RELEASE", "1") == "1"
+ALBUM_PRE_RELEASE_SERIES = frozenset(
+    s.strip() for s in os.environ.get("IMM_ALBUM_PRE_RELEASE_SERIES", "KXALBUMSTREAMS").split(",")
+    if s.strip())
+ALBUM_PRE_RELEASE_SIZE_MULT = max(0.0, _env_float("IMM_ALBUM_PRE_RELEASE_SIZE_MULT", 3.0))
+ALBUM_RELEASE_TZ = os.environ.get("IMM_ALBUM_RELEASE_TZ", "Pacific/Auckland")
+ALBUM_TRACKING_DAYS = 7
+_ALBUM_MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+                 "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+_ALBUM_DATE_RE = re.compile(r"(\d{2})(" + "|".join(_ALBUM_MONTHS) + r")(\d{2})$")
+
+
+def album_release_utc(ticker: str) -> Optional[datetime]:
+    """When the album of a first-week streams market (or event) comes out:
+    00:00 in ALBUM_RELEASE_TZ on its tracking week's first day, the ticker
+    date less ALBUM_TRACKING_DAYS - 1 -- KXALBUMSTREAMS-GTA626DEC17 (the week
+    of Dec 11-17) -> 2026-12-11 00:00 NZDT = 2026-12-10 11:00Z. None for
+    another series or a date that does not parse."""
+    parts = str(ticker).split("-")
+    if len(parts) < 2 or parts[0] not in ALBUM_PRE_RELEASE_SERIES:
+        return None
+    m = _ALBUM_DATE_RE.search(parts[1])
+    if not m:
+        return None
+    yy, mon, dd = m.groups()
+    try:
+        last = date(2000 + int(yy), _ALBUM_MONTHS.index(mon) + 1, int(dd))
+        tz = pytz.timezone(ALBUM_RELEASE_TZ)
+    except (ValueError, pytz.UnknownTimeZoneError):
+        return None
+    first = last - timedelta(days=ALBUM_TRACKING_DAYS - 1)
+    return tz.localize(datetime(first.year, first.month, first.day)).astimezone(timezone.utc)
+
+
+def album_pre_release(ticker: str, now_utc: Optional[datetime] = None) -> bool:
+    """A first-week streams market before its album comes out, the rule on
+    (FIRST-WEEK STREAMS BEFORE RELEASE): quoted at every hour, x3 base."""
+    if not ALBUM_PRE_RELEASE_ENABLE or ALBUM_PRE_RELEASE_SIZE_MULT <= 0:
+        return False
+    rel = album_release_utc(ticker)
+    if rel is None:
+        return False
+    return (now_utc or datetime.now(timezone.utc)) < rel
+
+
+def album_pre_release_mult(ticker: str, now_utc: Optional[datetime] = None) -> float:
+    """The factor on a pre-release market's own series ladder that rests it
+    at ALBUM_PRE_RELEASE_SIZE_MULT x the base ladder (LEVELS): x3 over the
+    MLB nights family's x4 rungs = 0.75. 1.0 for any other market, and from
+    release."""
+    if not album_pre_release(ticker, now_utc):
+        return 1.0
+    series = series_of(ticker)
+    base = sum(s for _t, s in LEVELS)
+    cur = series_side_max(series) * applied_mention_mult(series)
+    if base <= 0 or cur <= 0:
+        return 1.0
+    return ALBUM_PRE_RELEASE_SIZE_MULT * base / cur
+
+
 def astest_pick_event_ok(ticker: str) -> bool:
     """A daily pick admits its EVENT, never its series: False for a market (or
     event) of a picked series outside the picked event, True otherwise."""
@@ -17603,6 +17690,9 @@ _CONFIG_CODE_KNOBS = (
     "ASTEST_MLB_MAX_POSITION", "ASTEST_MLB_EVENT_CAP", "ASTEST_MLB_DAILY_LOSS",
     "ASTEST_MLB_FILL_PAUSE_MIN", "ASTEST_MLB_BURST_CONTRACTS",
     "ASTEST_MLB_BURST_WINDOW_MIN", "ASTEST_MLB_BURST_PAUSE_MIN",
+    # ...and its first-week streams before release (2026-12-02)
+    "ALBUM_PRE_RELEASE_ENABLE", "ALBUM_PRE_RELEASE_SERIES", "ALBUM_PRE_RELEASE_SIZE_MULT",
+    "ALBUM_RELEASE_TZ",
     # the three fair refreshers' Kalshi reads signed (2026-09-27)
     "FAIR_SIGNED_READS",
     # USGS earthquake bid-only gate (2026-09-27); usgs_quake_fair's own knobs
@@ -23616,7 +23706,7 @@ def floor_size_profile(series: str, ticker: str, start_utc: datetime,
         # constant inside a piece; with the split off, the `now` reading
         sides = side_size_mults(ticker, a + (b - a) / 2 if cuts else start_utc,
                                 touch=touch)
-        hp = size_mult_profile(series, a, days) if hour_schedule else [(1.0, 1.0)]
+        hp = size_mult_profile(series, a, days, ticker) if hour_schedule else [(1.0, 1.0)]
         for m, w in hp:
             k = (m,) + sides
             weights[k] = weights.get(k, 0.0) + w * days
@@ -41519,7 +41609,8 @@ class IncentiveMarketMaker:
         return (max(self._near_cliff_size_mult(ticker), self._rt_floor_boost.get(ticker, 1.0),
                     self._vercel_boost_mult(ticker), self._art_boost_mult(ticker))
                 * self._yield_size_mult(ticker)
-                * home_far_mult(ticker))           # (a Zillow far month: THE FAR MONTHS)
+                * home_far_mult(ticker)            # (a Zillow far month: THE FAR MONTHS)
+                * album_pre_release_mult(ticker))  # (FIRST-WEEK STREAMS BEFORE RELEASE)
 
     def _yield_size_verdict(self, meta: "MarketMeta", now_ts: float) -> None:
         """Arm / keep / drop the yield size mode on this refresh's estimate.
@@ -48446,8 +48537,11 @@ class IncentiveMarketMaker:
             # it just holds no orders while the print lands. The CPI pilot's
             # weekday 08:25-11:05 ET window runs through the same path, and so
             # do the AS families quoted only inside a window (VoteHub's nights,
-            # MLB next team's 00:00-07:00 ET: astest_window_series).
-            if series_in_blackout(meta.series, now_utc):
+            # MLB next team's 00:00-07:00 ET: astest_window_series). A
+            # first-week streams market before its album is out rests at every
+            # hour (FIRST-WEEK STREAMS BEFORE RELEASE, 2026-12-02).
+            if series_in_blackout(meta.series, now_utc) \
+                    and not album_pre_release(t, now_utc):
                 n = self.cancel_market_orders(t, resting)
                 cpi = meta.series in CPI_PILOT_SERIES
                 ust = meta.series in UST_EARLY_BLACKOUT_SERIES   # 10Y 06-07 ET (2026-10-22)
@@ -54896,6 +54990,12 @@ class IncentiveMarketMaker:
                 f"{astest_knob(_f, 'BURST_PAUSE_MIN'):g}m"
                 + (f"; STOPPED ({_stop})" if astest_family_stopped(_f) else
                    f"; stop file {_stop}"))
+        if ALBUM_PRE_RELEASE_ENABLE and ALBUM_PRE_RELEASE_SIZE_MULT > 0:
+            log(f"first-week streams before release (2026-12-02): "
+                f"{','.join(sorted(ALBUM_PRE_RELEASE_SERIES))} quoted at every hour at "
+                f"x{ALBUM_PRE_RELEASE_SIZE_MULT:g} the base ladder until 00:00 "
+                f"{ALBUM_RELEASE_TZ} on the tracking week's first day, then its "
+                f"family's window and size")
         if RELEASE_PAUSE:
             _cal = load_release_calendar(force=True)
             _now = datetime.now(timezone.utc)
