@@ -17774,6 +17774,7 @@ _CONFIG_CODE_KNOBS = (
     "COMP_LEAD_HOLD_SMALL",       # a few lots ahead are not fought (2026-10-30)
     "COMP_LEAD_HOLD_SHARE",       # ...at any share since 2026-11-01 (half 10-30)
     "COMP_LEAD_RELEAD_ZERO",      # ...unless it earns nothing there (2026-11-01)
+    "COMP_LEAD_JOIN_TOP_SHARE",   # ...a hold under 1% of its side joins the top (2026-12-03)
     "COMP_PAIR_TTL_SECS", "COMP_PAIR_READS_PER_REFRESH", "COMP_HOLD_TTL_SECS",
     "COMP_HEDGE_MODE", "COMP_HEDGE_EDGE_C", "COMP_HEDGE_MAX_AGE_SECS",
     "COMP_LEAD_MAX_POSITION",
@@ -31823,6 +31824,22 @@ COMP_LEAD_HOLD_SHARE = _env_float("IMM_COMP_LEAD_HOLD_SHARE", 0.0)
 # keeps any share still holds, and a hold bar (0.5) fights as before.
 # IMM_COMP_LEAD_RELEAD_ZERO=0 holds there too.
 COMP_LEAD_RELEAD_ZERO = os.environ.get("IMM_COMP_LEAD_RELEAD_ZERO", "1") == "1"
+# JOIN THE TOP, NEVER RE-LEAD (Jack 2026-12-03: "dont re-lead but join top", on
+# "Should a held lead that keeps under 1% of its side re-place ahead of the
+# book?"). On 12/03 01:12Z the monthly quake 6.6 bid (KXBIGGESTQUAKEMONTH-
+# 31DEC26-6.6, fair 92c) held at 8c behind 96 at 25c and 200 at 19c -- makers
+# that stepped ahead within minutes -- keeping ~0.02% of its side: not zero,
+# so RELEAD_ZERO never fired, and the lead earned nothing where it held. Now a
+# held lead whose share where it rests is under COMP_LEAD_JOIN_TOP_SHARE moves
+# up to JOIN the side's best external price and shares the front there, as a
+# lead an order joins does: it never steps ahead of the book again. A top past
+# the cap is not joined: the lead holds as before, or -- earning nothing --
+# drops (RELEAD_ZERO finds no price ahead within the cap), and the market's
+# own ladder quotes the side. A share of zero is under the bar too, so no hold
+# re-leads ahead of a copier while the bar is set; a cap that falls below a
+# hold still leads it afresh, lower. A lead with no hold leads as before. IMM_COMP_LEAD_JOIN_TOP_SHARE=0 holds where it rests again (and
+# RELEAD_ZERO re-leads a hold that earns nothing).
+COMP_LEAD_JOIN_TOP_SHARE = max(0.0, _env_float("IMM_COMP_LEAD_JOIN_TOP_SHARE", 0.01))
 COMP_LEAD_MARGIN_C = max(0, _env_int("IMM_COMP_LEAD_MARGIN_C", 5))
 COMP_LEAD_SKIP: Tuple[str, ...] = tuple(
     p.strip() for p in os.environ.get("IMM_COMP_LEAD_SKIP", "").split(",")
@@ -32012,8 +32029,10 @@ def comp_side_lead_ref(own_levels: List[List[float]], ref: int, target: float,
     an order at or past the cap leaves the rung at the cap. An order sharing its price
     leaves it where it is; alone, it stays, or moves down when the book
     below lets a price 3c+ lower take the share; a hold above the cap leads
-    afresh, and so does one that would keep no share of its scored side
-    where it rests (COMP_LEAD_RELEAD_ZERO)."""
+    afresh. A hold that would keep under COMP_LEAD_JOIN_TOP_SHARE of its
+    scored side where it rests joins the side's best external price when
+    that is within the cap, never ahead (JOIN THE TOP); one that would keep
+    no share and cannot join leads afresh (COMP_LEAD_RELEAD_ZERO)."""
     n = comp_lead_size(target)
     if n <= 0:
         return None
@@ -32067,11 +32086,20 @@ def comp_side_lead_ref(own_levels: List[List[float]], ref: int, target: float,
             return None
         if any(p > hold for p, _q in at_or_above):
             # held behind an order ahead (HOLD ALWAYS): that order is the
-            # side's own best -- unless the orders ahead fill the scored walk
-            # and the lead would earn nothing there (COMP_LEAD_RELEAD_ZERO)
-            if COMP_LEAD_RELEAD_ZERO and share_at(hold)[0] <= 0.0:
+            # side's own best -- unless the lead keeps under
+            # COMP_LEAD_JOIN_TOP_SHARE of its side there and that best is
+            # within the cap: then it joins it, never ahead (JOIN THE TOP,
+            # 2026-12-03); a lead that would earn nothing there and cannot
+            # join leads afresh (COMP_LEAD_RELEAD_ZERO: none past the cap)
+            kept = share_at(hold)[0]
+            top = own[0][0]
+            if COMP_LEAD_JOIN_TOP_SHARE > 0 and kept < COMP_LEAD_JOIN_TOP_SHARE                     and top <= cap:
+                return (top, cap, top) if qualifies(top) else (hold, cap, top)
+            if COMP_LEAD_RELEAD_ZERO and kept <= 0.0:
+                # (with the join bar set only a top past the cap gets here,
+                # and fresh() has no price there: no lead)
                 return fresh()
-            return hold, cap, own[0][0]
+            return hold, cap, top
         if at_or_above:
             # an order sharing our price: stay and share the front. Backing
             # off hands it the front (10/29 03:55Z: a 3,040-lot sat on the
@@ -44514,8 +44542,9 @@ class IncentiveMarketMaker:
                          f"{CA_ARRAY_LEAD_BID_MIN_P * 100:.0f}%)")
             ahead = (px > best) if side == "bid" else (px < best)
             where = (f"ahead of its own {best}c" if ahead else
-                     f"held{' at the cap' if px == cap else ''}, "
-                     f"{'with' if px == best else 'behind'} its own {best}c")
+                     f"level with its own top {best}c"
+                     f"{' (at the cap)' if px == cap else ''}" if px == best else
+                     f"held{' at the cap' if px == cap else ''}, behind its own {best}c")
             log(f"{self.tag} {kind} lead{dry} {t} {side}: {n} @ {px}c, {where}; "
                 f"{who} {verb} {implied}c{extra}")
 
@@ -55328,7 +55357,10 @@ class IncentiveMarketMaker:
                f"taking {COMP_LEAD_SHARE:.0%} of the side, at least "
                f"{FAIR_LEAD_MARGIN_C}c inside the model fair ("
                + ("held where it rests whatever steps ahead, as every lead is"
-                  + (", unless it would earn nothing there: then it leads afresh"
+                  + (f", unless it would keep under {COMP_LEAD_JOIN_TOP_SHARE:.0%} of "
+                     f"the side there: then it joins the side's top, never ahead"
+                     if COMP_LEAD_JOIN_TOP_SHARE > 0
+                     else ", unless it would earn nothing there: then it leads afresh"
                      if COMP_LEAD_RELEAD_ZERO else "")
                   if COMP_LEAD_HOLD_SMALL and min(COMP_LEAD_HOLD_SHARE, COMP_LEAD_SHARE) <= 0
                   else f"fought to that cap only where an order ahead leaves it under "

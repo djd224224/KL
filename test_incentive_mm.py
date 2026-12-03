@@ -17439,7 +17439,7 @@ class TestVercelFloorBoost(unittest.TestCase):
         yes = [[1, 1], [2, 100], [18, 6837]]
         no = [[1, 1], [2, 100], [3, 1], [24, 6490]]
         bot = self._bot(yes=yes, no=no)
-        rungs, _lines = self._run(bot, 1.0)
+        rungs, _lines = self._run(bot, 1.0, COMP_LEAD_JOIN_TOP_SHARE=0.0)
         self.assertIn(self.T, bot.state.selected)
         self.assertEqual(bot.state.vercel_floor_boost, {})
         self.assertIn((28, 200), rungs.get("bid", []), rungs)
@@ -17447,8 +17447,15 @@ class TestVercelFloorBoost(unittest.TestCase):
         self.assertEqual(bot._comp_lead_px[self.T], (28, 66, 200))
         # ...where the hold kept them before
         bot = self._bot(yes=yes, no=no)
-        self._run(bot, 1.0, COMP_LEAD_RELEAD_ZERO=False)
+        self._run(bot, 1.0, COMP_LEAD_RELEAD_ZERO=False, COMP_LEAD_JOIN_TOP_SHARE=0.0)
         self.assertNotIn(self.T, bot.state.selected)
+        # Jack 2026-12-03: "dont re-lead but join top" -- both JOIN the
+        # copier, 200 at its 18c bid and its 76c offer (NO 24), never ahead
+        bot = self._bot(yes=yes, no=no)
+        rungs, _lines = self._run(bot, 1.0)
+        self.assertIn((18, 200), rungs.get("bid", []), rungs)
+        self.assertIn((76, 200), rungs.get("ask", []), rungs)
+        self.assertEqual(bot._comp_lead_px[self.T], (18, 76, 200))
 
 
 class TestOpenRouterShareFairGate(unittest.TestCase):
@@ -38680,13 +38687,20 @@ class TestComplementLead(unittest.TestCase):
                                                 hold=26), (65, 65, 65))
             self.assertEqual(imm.comp_side_lead(wall + [[67, 1000.0]], r_no, 1000.0, 0.5,
                                                 hold=26), (65, 65, 67))
-        with mock.patch.object(imm, "COMP_LEAD_RELEAD_ZERO", False):
+        with mock.patch.object(imm, "COMP_LEAD_JOIN_TOP_SHARE", 0.0):
+            with mock.patch.object(imm, "COMP_LEAD_RELEAD_ZERO", False):
+                self.assertEqual(imm.comp_side_lead(wall + [[30, 1000.0]], r_no, 1000.0,
+                                                    0.5, hold=26), (26, 65, 30))
+            # ...unless it earns nothing there (Jack 2026-11-01: "Yes, re-lead
+            # them"): the 1,000 at 30c fills the scored walk, so it leads afresh
             self.assertEqual(imm.comp_side_lead(wall + [[30, 1000.0]], r_no, 1000.0, 0.5,
-                                                hold=26), (26, 65, 30))
-        # ...unless it earns nothing there (Jack 2026-11-01: "Yes, re-lead
-        # them"): the 1,000 at 30c fills the scored walk, so it leads afresh
-        self.assertEqual(imm.comp_side_lead(wall + [[30, 1000.0]], r_no, 1000.0, 0.5,
-                                            hold=26), (37, 65, 30))
+                                                hold=26), (37, 65, 30))
+        # Jack 2026-12-03: "dont re-lead but join top" -- it joins the 1,000
+        # at 30c, never ahead of it, whatever RELEAD_ZERO says
+        for rz in (True, False):
+            with mock.patch.object(imm, "COMP_LEAD_RELEAD_ZERO", rz):
+                self.assertEqual(imm.comp_side_lead(wall + [[30, 1000.0]], r_no, 1000.0,
+                                                    0.5, hold=26), (30, 65, 30))
         # alone, the wall below gone: down to the new cheapest price, but not
         # for a move under 3c
         thin = [[2, 2008.0], [3, 1.0], [16, 21.0]]
@@ -38780,19 +38794,59 @@ class TestComplementLead(unittest.TestCase):
         # Jack 2026-11-01: "Yes, re-lead them". A 1,000-lot ahead fills the
         # scored walk, so the lead earns nothing at 26c and leads afresh: 7c
         # over a 1,000 at 30c, none over one at the cap. Held before the rule
+        with mock.patch.object(imm, "COMP_LEAD_JOIN_TOP_SHARE", 0.0):
+            self.assertEqual(imm.comp_side_lead(wall + [[30, 1000.0]], self.R_NO, 1000.0,
+                                                0.5, hold=26), (37, 65, 30))
+            self.assertIsNone(imm.comp_side_lead(wall + [[65, 1000.0]], self.R_NO, 1000.0,
+                                                 0.5, hold=26))
+            with mock.patch.object(imm, "COMP_LEAD_RELEAD_ZERO", False):
+                for ahead in ([[30, 1000.0]], [[65, 1000.0]]):
+                    self.assertEqual(imm.comp_side_lead(wall + ahead, self.R_NO, 1000.0,
+                                                        0.5, hold=26),
+                                     (26, 65, ahead[-1][0]), ahead)
+        # Jack 2026-12-03: "dont re-lead but join top" -- it joins the
+        # 1,000 at 30c, and one at the cap (65c) at the cap; one past the cap
+        # is not joined: earning nothing, no lead (the ladder quotes)
         self.assertEqual(imm.comp_side_lead(wall + [[30, 1000.0]], self.R_NO, 1000.0, 0.5,
-                                            hold=26), (37, 65, 30))
-        self.assertIsNone(imm.comp_side_lead(wall + [[65, 1000.0]], self.R_NO, 1000.0, 0.5,
+                                            hold=26), (30, 65, 30))
+        self.assertEqual(imm.comp_side_lead(wall + [[65, 1000.0]], self.R_NO, 1000.0, 0.5,
+                                            hold=26), (65, 65, 65))
+        self.assertIsNone(imm.comp_side_lead(wall + [[66, 1000.0]], self.R_NO, 1000.0, 0.5,
                                              hold=26))
-        with mock.patch.object(imm, "COMP_LEAD_RELEAD_ZERO", False):
-            for ahead in ([[30, 1000.0]], [[65, 1000.0]]):
-                self.assertEqual(imm.comp_side_lead(wall + ahead, self.R_NO, 1000.0, 0.5,
-                                                    hold=26), (26, 65, ahead[-1][0]), ahead)
         # a lead alone still moves down, and a cap below it still leads afresh
         thin = [[2, 2008.0], [3, 1.0], [16, 21.0]]
         self.assertEqual(imm.comp_side_lead(thin, self.R_NO, 1000.0, 0.5, hold=26)[0], 18)
         self.assertEqual(imm.comp_side_lead(wall, [[40, 3000.0]], 1000.0, 0.5, hold=56),
                          (26, 35, 16))
+
+    def test_a_hold_under_one_percent_joins_the_top_never_ahead(self):
+        # Jack 2026-12-03: "dont re-lead but join top". 12/03 01:12Z: the
+        # monthly quake 6.6 bid (fair 92c, cap 87c) held at 8c behind 96 at
+        # 25c and 200 at 19c -- ~0.02% of its side, so RELEAD_ZERO never fired
+        q66 = [[1, 1100.0], [9, 166.0], [11, 49.0], [19, 200.0], [25, 96.0]]
+        self.assertLess(imm._side_share([(25, 96.0), (19, 200.0), (11, 49.0), (9, 166.0),
+                                         (8, 200.0), (1, 1100.0)],
+                                        {8: 200.0}, 1000.0, 0.5)[0], 0.01)
+        self.assertEqual(imm.comp_side_lead_ref(q66, 92, 1000.0, 0.5, hold=8), (25, 87, 25))
+        with mock.patch.object(imm, "COMP_LEAD_JOIN_TOP_SHARE", 0.0):   # held there before
+            self.assertEqual(imm.comp_side_lead_ref(q66, 92, 1000.0, 0.5, hold=8),
+                             (8, 87, 25))
+        # joined, it stays beside them (an order sharing its price) ...
+        self.assertEqual(imm.comp_side_lead_ref(q66, 92, 1000.0, 0.5, hold=25),
+                         (25, 87, 19))
+        # ... and a copier a tick over it leaves it its share: held, not chased
+        self.assertEqual(imm.comp_side_lead_ref(q66 + [[26, 200.0]], 92, 1000.0, 0.5,
+                                                hold=25)[0], 25)
+        # a hold that keeps 1%+ still holds where it rests
+        t190 = [[41, 737.0], [42, 134.0], [48, 10.0], [54, 341.0], [55, 17.0]]
+        self.assertEqual(imm.comp_side_lead_ref(t190, 84, 1000.0, 0.5, hold=54), (54, 79, 55))
+        # a top past the cap is never joined: the lead holds (some share) or,
+        # earning nothing, drops for the ladder (RELEAD_ZERO has no price there)
+        self.assertEqual(imm.comp_side_lead_ref(q66, 29, 1000.0, 0.5, hold=8), (8, 24, 25))
+        self.assertIsNone(imm.comp_side_lead_ref([[1, 1.0], [30, 1000.0]], 29, 1000.0, 0.5,
+                                                 hold=8))
+        self.assertIn("COMP_LEAD_JOIN_TOP_SHARE", imm._CONFIG_CODE_KNOBS)
+        self.assertEqual(imm.COMP_LEAD_JOIN_TOP_SHARE, 0.01)
 
     def test_an_outbid_lead_keeps_its_hold_after_a_restart(self):
         # the hold file keeps a restarted bot -- or a market that dropped out
@@ -38815,11 +38869,15 @@ class TestComplementLead(unittest.TestCase):
             self.assertEqual(bot2._comp_holds[self.D][:2], [21, None])
             bot2._ws = bot._ws
             bot2._comp_groups, bot2._comp_pairs = bot._comp_groups, bot._comp_pairs
-            with mock.patch.object(imm, "COMP_LEAD_RELEAD_ZERO", False):
-                self.assertEqual(bot2._comp_lead(meta, copier, self.D_NO)[0], (21, 65, 30))
-            # (since 2026-11-01 "Yes, re-lead them": the 1,000 ahead fills the
-            # scored walk, so the held 21c earns nothing and leads afresh)
-            self.assertEqual(bot2._comp_lead(meta, copier, self.D_NO)[0], (37, 65, 30))
+            with mock.patch.object(imm, "COMP_LEAD_JOIN_TOP_SHARE", 0.0):
+                with mock.patch.object(imm, "COMP_LEAD_RELEAD_ZERO", False):
+                    self.assertEqual(bot2._comp_lead(meta, copier, self.D_NO)[0],
+                                     (21, 65, 30))
+                # (since 2026-11-01 "Yes, re-lead them": the 1,000 ahead fills the
+                # scored walk, so the held 21c earns nothing and leads afresh)
+                self.assertEqual(bot2._comp_lead(meta, copier, self.D_NO)[0], (37, 65, 30))
+            # (since 2026-12-03 "dont re-lead but join top": it joins the 30c)
+            self.assertEqual(bot2._comp_lead(meta, copier, self.D_NO)[0], (30, 65, 30))
             with mock.patch.object(imm, "COMP_LEAD_HOLD_SHARE", 0.5):
                 self.assertEqual(bot2._comp_lead(meta, copier, self.D_NO)[0], (37, 65, 30))
             # a lapsed entry is forgotten: a fresh read leads ahead of the whole book
@@ -38844,13 +38902,18 @@ class TestComplementLead(unittest.TestCase):
         with mock.patch.object(imm, "COMP_LEAD_HOLD_SHARE", 0.5):
             self.assertEqual(imm.comp_lead_group(jdon_yes, jdon_no2, sibs, 1000.0, 0.5,
                                                  hold_ask=57), (None, (47, 43, 56)))
-        with mock.patch.object(imm, "COMP_LEAD_RELEAD_ZERO", False):
+        with mock.patch.object(imm, "COMP_LEAD_JOIN_TOP_SHARE", 0.0):
+            with mock.patch.object(imm, "COMP_LEAD_RELEAD_ZERO", False):
+                self.assertEqual(imm.comp_lead_group(jdon_yes, jdon_no2, sibs, 1000.0, 0.5,
+                                                     hold_ask=57), (None, (57, 43, 56)))
+            # ...and since "Yes, re-lead them" (2026-11-01) leads afresh at 47c:
+            # the 4,472 ahead fill the scored walk, so the 57c offer earned nothing
             self.assertEqual(imm.comp_lead_group(jdon_yes, jdon_no2, sibs, 1000.0, 0.5,
-                                                 hold_ask=57), (None, (57, 43, 56)))
-        # ...and since "Yes, re-lead them" (2026-11-01) leads afresh at 47c:
-        # the 4,472 ahead fill the scored walk, so the 57c offer earned nothing
+                                                 hold_ask=57), (None, (47, 43, 56)))
+        # ...and since "dont re-lead but join top" (2026-12-03) joins the 4,472
+        # at 56c (NO 44), never ahead of them
         self.assertEqual(imm.comp_lead_group(jdon_yes, jdon_no2, sibs, 1000.0, 0.5,
-                                             hold_ask=57), (None, (47, 43, 56)))
+                                             hold_ask=57), (None, (56, 43, 56)))
         # a sibling too thin to reach 200 sets no reference: no lead
         thin = sibs[:-1] + [([[4, 150.0]], [[29, 15000.0]])]
         self.assertEqual(imm.comp_lead_group(jdon_yes, jdon_no, thin, 1000.0, 0.5),
@@ -39983,24 +40046,38 @@ class TestVercelFairLead(unittest.TestCase):
         # over their walls, at least 5c inside the 40c model
         fresh = imm.fair_lead_group(yes, no, 40.0, 1000.0, 0.5)
         self.assertEqual(fresh, ((26, 35, 16), (72, 45, 83)))
-        self.assertEqual(imm.fair_lead_group(yes, no, 40.0, 1000.0, 0.5, **holds), fresh)
         self.assertIn("COMP_LEAD_RELEAD_ZERO", imm._CONFIG_CODE_KNOBS)
-        with mock.patch.object(imm, "COMP_LEAD_RELEAD_ZERO", False):     # held there before
-            self.assertEqual(imm.fair_lead_group(yes, no, 40.0, 1000.0, 0.5, **holds),
-                             ((15, 35, 16), (84, 45, 83)))
-        # a lead that keeps any share still holds: 999 lots ahead leave it in
-        # the walk at half weight, 1,000 fill the walk without it
-        for ahead, held in ((999, True), (1000, False)):
+        with mock.patch.object(imm, "COMP_LEAD_JOIN_TOP_SHARE", 0.0):                                   # (before 2026-12-03)
+            self.assertEqual(imm.fair_lead_group(yes, no, 40.0, 1000.0, 0.5, **holds), fresh)
+            with mock.patch.object(imm, "COMP_LEAD_RELEAD_ZERO", False):  # held there before
+                self.assertEqual(imm.fair_lead_group(yes, no, 40.0, 1000.0, 0.5, **holds),
+                                 ((15, 35, 16), (84, 45, 83)))
+            # a lead that keeps any share still holds: 999 lots ahead leave it in
+            # the walk at half weight, 1,000 fill the walk without it
+            for ahead, held in ((999, True), (1000, False)):
+                book = [[2, 100], [7, 6837], [16, ahead]]
+                got = imm.fair_lead_group(book, self.NO, 40.0, 1000.0, 0.5, hold_bid=15)[0]
+                if held:
+                    self.assertEqual(got[0], 15, ahead)
+                else:
+                    self.assertEqual(got, imm.fair_lead_group(book, self.NO, 40.0, 1000.0,
+                                                              0.5)[0], ahead)
+                    self.assertGreater(got[0], 16)
+            # no price within the cap takes its share: no lead at all
+            self.assertIsNone(imm.fair_lead_group(yes, no, 25.0, 1000.0, 0.5, **holds)[0])
+        # Jack 2026-12-03: "dont re-lead but join top". Both join the copier's
+        # price -- 16c bid, 83c offer (NO 17) -- never ahead of it
+        self.assertEqual(imm.fair_lead_group(yes, no, 40.0, 1000.0, 0.5, **holds),
+                         ((16, 35, 16), (83, 45, 83)))
+        # 1,000 ahead fill the walk (0% of the side): it joins them; 999 leave
+        # it ~9% at half weight and 100 ~61% at the reference: it holds
+        for ahead, want in ((1000, 16), (999, 15), (100, 15)):
             book = [[2, 100], [7, 6837], [16, ahead]]
             got = imm.fair_lead_group(book, self.NO, 40.0, 1000.0, 0.5, hold_bid=15)[0]
-            if held:
-                self.assertEqual(got[0], 15, ahead)
-            else:
-                self.assertEqual(got, imm.fair_lead_group(book, self.NO, 40.0, 1000.0, 0.5)[0],
-                                 ahead)
-                self.assertGreater(got[0], 16)
-        # no price within the cap takes its share: no lead at all
-        self.assertIsNone(imm.fair_lead_group(yes, no, 25.0, 1000.0, 0.5, **holds)[0])
+            self.assertEqual(got[0], want, ahead)
+        # within the 20c cap of a 25c fair the 16c top is joined
+        self.assertEqual(imm.fair_lead_group(yes, no, 25.0, 1000.0, 0.5, **holds)[0],
+                         (16, 20, 16))
 
     def test_the_quote_loop_leads_both_walls_with_200(self):
         bot, rungs, lines = self._cycle()
