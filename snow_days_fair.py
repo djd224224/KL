@@ -38,15 +38,46 @@ mean as "p_all" / "seasons_all" for reference.
 IN SEASON (Jack 2026-12-02: "Do this task here", the in-season fair for the
 weekly programs Kalshi lists mid-season: 12/03-12/10 $4,070 over 22 markets).
 From the window's first local day a market is priced as
-    N = COUNTED + the GUARDED days at 0 + the REST
+    N = COUNTED + TODAY at 0 + the FORECAST DAYS + the REST
   - COUNTED: the station's official daily snowfall this season (ACIS, the
     CLI's record, the history's own station id) from the first day through
     yesterday (local standard time). Every one of those days must be read:
     one still missing (ACIS posts yesterday in the early morning) -> no fair.
-  - GUARDED: today and the next GUARD_DAYS - 1 local days count 0 -- and the
-    market is priced ONLY while that is safe to assume (THE SNOW GUARD): a
-    snowstorm moves a 0-4 day city 25c in a day, so a quote must never rest
-    while a qualifying day can still happen without the fair knowing it.
+  - TODAY (the GUARD_DAYS = 1 guarded day) counts 0 -- and the market is
+    priced ONLY while that is safe to assume (THE SNOW GUARD): snow forecast
+    or reported today stands it aside (Jack 2026-12-03: "why not count them
+    but stand aside if snow is forecast on the current day"). Until 12/03 the
+    guard held today AND the next two days at 0, so a storm two days out
+    stood the city aside instead of being priced.
+  - THE FORECAST DAYS (Jack 2026-12-03: "can you not look out further than 3
+    days for real forecast?"): the next FORECAST_DAYS (10) local days, each
+    at its chance of counting from the National Blend EXTENDED run (NBE,
+    12-hour periods to ~day 11): the newest fresh run that covers the whole
+    day. The NBE text now comes twice a day, 00Z and 12Z, its first period
+    ending 24 h out (the 2020-26 archive: 01/07/13/19Z, 23 h out), so from the
+    00Z run until local midnight only the 12Z run before it covers tomorrow:
+    fetch_blend reads that run too. Over the periods overlapping the day,
+    each weighted by its overlap w, q = 1 - prod(1 - w x PoP12 x P(snow |
+    precip)) and snow = sum(w x S12) (tenths of an inch; -99 = missing,
+    read as 0), then per lead L
+        logit P = a_L + b_L logit(c) + g_L logit(q) + h_L log1p(snow / thr)
+    with L the fit's lead for the day off ITS run (run_lead: the fit read the
+    13Z run on day D, so day D+L began 24L - 13 - utc_off hours after it; a
+    00Z run reads a day as a lead later than its 12h-fresher age, the
+    cautious side) and c the station's share of qualifying days within +-15 days of the
+    date over the REST seasons (FORECAST_COEF, fit on the IEM archive of NBE
+    runs, 2020-21 .. 2025-26, 23 stations, 123,457 station-day-leads, the
+    run at 11:00 local less 2 h; scratchpad nbe_cal/). Scored one winter
+    held out at a time, the Brier skill over that climatology runs 46% at
+    day 1, 42 / 38 / 31 / 24 / 19 / 13 / 9 / 6% to 3% at day 10; reliable to
+    ~70%, a little high above it (0.85 called -> 0.75 seen, days 1-3). The
+    days are counted as independent (a Poisson-binomial), fully covered
+    days only; no fresh NBE run -> no fair (fails closed). On every
+    decision day Dec 1 - Feb 28 of those winters the next 10 days' error ran
+    8.5c RMSE against 10.4c for the guarded zeros + climatology (storms
+    coming: 9.2c against 13.8c, which ran 7c low), the whole fair 22.9c
+    against 23.7c. IMM_SNOW_DAYS_FORECAST_DAYS=0 with
+    IMM_SNOW_DAYS_GUARD_DAYS=3 is the 12/02 fair.
   - REST: the remaining days' count in each of the last FAIR_SEASONS seasons
     (each season's qualifying days kept by offset in the history, "qdays").
 THE SNOW GUARD (any one trips it, and the market goes to "missing": the gate
@@ -122,11 +153,28 @@ RETRY_SECS = 6 * 3600
 NO_OPEN_MARKET = "no open market"     # read again at every pass, not after RETRY_SECS
 # IN SEASON (THE SNOW GUARD)
 IN_SEASON = os.environ.get("IMM_SNOW_DAYS_IN_SEASON", "1") == "1"
-GUARD_DAYS = max(1, int(os.environ.get("IMM_SNOW_DAYS_GUARD_DAYS", "3")))   # today + 2
+# today only since 2026-12-03 (was today + 2: "stand aside if snow is
+# forecast on the current day"); the days after are FORECAST DAYS
+GUARD_DAYS = max(1, int(os.environ.get("IMM_SNOW_DAYS_GUARD_DAYS", "1")))
+# the next local days priced off the Blend extended run (0 = none: the rest
+# starts after the guarded days)
+FORECAST_DAYS = max(0, int(os.environ.get("IMM_SNOW_DAYS_FORECAST_DAYS", "10")))
+# logit P(day counts) = a + b logit(climatology) + g logit(q) + h log1p(snow / thr),
+# per lead (local days ahead); fit 2026-12-03 on the IEM NBE archive 2020-26
+FORECAST_COEF: Dict[int, Tuple[float, float, float, float]] = {
+    1: (-0.8341, 0.3315, 0.5492, 1.4048), 2: (-0.8256, 0.4038, 0.4947, 1.3528),
+    3: (-0.7359, 0.3829, 0.5329, 1.1024), 4: (-0.8292, 0.3410, 0.5209, 0.9694),
+    5: (-0.9900, 0.3250, 0.4705, 0.9306), 6: (-1.0213, 0.3560, 0.4135, 0.9367),
+    7: (-1.0513, 0.4238, 0.3216, 0.9008), 8: (-0.9922, 0.4629, 0.2803, 0.7834),
+    9: (-1.0822, 0.4564, 0.2408, 0.6918), 10: (-0.9391, 0.4903, 0.2184, 0.4840)}
+FORECAST_SNOW_SCALE = 0.1    # the Blend's S12: tenths of an inch
+CLIM_HALF_WINDOW = 15        # the climatology's +- days around the date
+P_EPS = 0.002                # the logits' clip
 GUARD_P = float(os.environ.get("IMM_SNOW_DAYS_GUARD_P", "0.05"))
 SNOW_TEMP_F = 35.0
 NBS_MAX_AGE_H = 8.0          # the short-range blend runs hourly
-NBE_MAX_AGE_H = 30.0         # the extended, four times a day
+NBE_MAX_AGE_H = 30.0         # the extended: twice a day (00Z, 12Z) since 2026
+NBE_PRIOR_H = 12             # fetch_blend also reads the extended run this much older
 FORECAST_TTL_SECS = 1800     # a station's blend runs are read again after this
 OBS_MAX_AGE_MIN = 90         # the newest ASOS report at the station
 SEASON_TTL_SECS = 3600       # a station's season read, once complete through yesterday
@@ -485,42 +533,65 @@ def _f(v) -> Optional[float]:
         return None
 
 
-def _blend_periods(rows: List[dict], pop_key: str, snow_key: str, hours: int
-                   ) -> Tuple[Optional[datetime], List[Tuple[datetime, datetime, float, float]]]:
-    """(runtime, [(start, end, risk, snowfall)]) of the newest run in an IEM
-    mos.json payload's rows: each period with a PoP, `hours` long, risk =
-    PoP x P(snow | precipitation) (psn; a missing psn reads as snow)."""
+def _blend_runs(rows: List[dict], pop_key: str, snow_key: str, hours: int
+                ) -> List[Tuple[datetime, List[Tuple[datetime, datetime, float, float]]]]:
+    """[(runtime, [(start, end, risk, snowfall)])], newest first, of the runs
+    in IEM mos.json rows: each period with a PoP, `hours` long, risk = PoP x
+    P(snow | precipitation) (psn; a missing psn reads as snow)."""
     runs: Dict[str, List[dict]] = {}
     for r in rows or []:
         rt = str(r.get("runtime_utc") or r.get("runtime") or "")[:16]
         if rt:
             runs.setdefault(rt, []).append(r)
-    if not runs:
-        return None, []
-    key = max(runs)
-    runtime = datetime.fromisoformat(key.replace(" ", "T")).replace(tzinfo=timezone.utc)
-    out = []
-    for r in runs[key]:
-        pop = _f(r.get(pop_key))
-        if pop is None:
-            continue
-        ft = str(r.get("ftime_utc") or r.get("ftime") or "")[:16]
-        try:
-            t1 = datetime.fromisoformat(ft.replace(" ", "T")).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-        psn = _f(r.get("psn"))
-        risk = (pop / 100.0) * (1.0 if psn is None else psn / 100.0)
-        out.append((t1 - timedelta(hours=hours), t1, risk, _f(r.get(snow_key)) or 0.0))
-    return runtime, sorted(out)
+    got = []
+    for key in sorted(runs, reverse=True):
+        runtime = datetime.fromisoformat(key.replace(" ", "T")).replace(tzinfo=timezone.utc)
+        out = []
+        for r in runs[key]:
+            pop = _f(r.get(pop_key))
+            if pop is None:
+                continue
+            ft = str(r.get("ftime_utc") or r.get("ftime") or "")[:16]
+            try:
+                t1 = datetime.fromisoformat(ft.replace(" ", "T")).replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            psn = _f(r.get("psn"))
+            risk = (pop / 100.0) * (1.0 if psn is None else psn / 100.0)
+            out.append((t1 - timedelta(hours=hours), t1, risk, _f(r.get(snow_key)) or 0.0))
+        got.append((runtime, sorted(out)))
+    return got
+
+
+def _blend_periods(rows: List[dict], pop_key: str, snow_key: str, hours: int
+                   ) -> Tuple[Optional[datetime], List[Tuple[datetime, datetime, float, float]]]:
+    """(runtime, periods) of the newest run in the rows (_blend_runs)."""
+    runs = _blend_runs(rows, pop_key, snow_key, hours)
+    return runs[0] if runs else (None, [])
 
 
 def fetch_blend(icao: str, http=requests) -> dict:
-    """{'nbs': rows, 'nbe': rows} of the station's National Blend text runs."""
+    """{'nbs': rows, 'nbe': rows} of the station's National Blend text runs:
+    the newest of each, and the extended run NBE_PRIOR_H before the newest
+    (from the 00Z run until local midnight only that 12Z run covers tomorrow;
+    THE FORECAST DAYS). A failed read of that one is left out (a day no run
+    covers ends the forecast days)."""
     out = {}
     for model in ("NBS", "NBE"):
         r = _iem_get(IEM_MOS_URL, {"station": icao, "model": model}, http)
         out[model.lower()] = (r.json() or {}).get("data") or []
+    newest, _ = _blend_periods(out["nbe"], "p12", "s12", 12)
+    if newest is not None and FORECAST_DAYS > 0:
+        prior = newest - timedelta(hours=NBE_PRIOR_H)
+        try:
+            r = _iem_get(IEM_MOS_URL, {"station": icao, "model": "NBE",
+                                       "runtime": prior.strftime("%Y-%m-%dT%H:%MZ")}, http)
+            out["nbe"] = out["nbe"] + [row for row in (r.json() or {}).get("data") or []
+                                       if str(row.get("runtime_utc") or "")[:16]
+                                       == prior.strftime("%Y-%m-%dT%H:%M")]
+        except Exception as ex:
+            _log(f"! blend {icao} NBE {prior:%m-%d %H}Z failed ({type(ex).__name__}: "
+                 f"{str(ex)[:80]})")
     return out
 
 
@@ -593,10 +664,129 @@ def obs_guard(rows: List[tuple], now: datetime) -> Optional[str]:
     return None
 
 
+def _logit(p: float) -> float:
+    p = min(max(p, P_EPS), 1.0 - P_EPS)
+    return math.log(p / (1.0 - p))
+
+
+def clim_rate(prior: List[List[int]], k: int, n_days: int) -> float:
+    """The share of qualifying days within CLIM_HALF_WINDOW of window offset
+    `k` over the `prior` seasons' qualifying offsets (half a day of prior)."""
+    lo, hi = max(0, k - CLIM_HALF_WINDOW), min(n_days - 1, k + CLIM_HALF_WINDOW)
+    hit = sum(1 for q in prior for o in q if lo <= o <= hi)
+    return (hit + 0.5) / (len(prior) * (hi - lo + 1) + 1.0)
+
+
+def day_chance(lead: int, c: float, q: float, snow_in: float, thr: float) -> float:
+    """P(local day `lead` days ahead counts) from its climatology `c` and the
+    Blend's q / snowfall (FORECAST_COEF)."""
+    a, b, g, h = FORECAST_COEF[lead]
+    z = a + b * _logit(c) + g * _logit(q) + h * math.log1p(max(0.0, snow_in) / thr)
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+def forecast_days(blend: Optional[dict], spec: dict, prior: List[List[int]], now: datetime,
+                  first: date, n: int) -> Tuple[Optional[List[Tuple[date, float, float, float]]],
+                                                Optional[datetime], str]:
+    """([(day, P, q, snow inches)] for up to `n` local days from `first`, the
+    NBE run, '') or (None, None, why). Days the run covers fully, in a row;
+    none covered or no fresh run -> None (fails CLOSED)."""
+    if n <= 0:
+        return [], None, ""
+    every = _blend_runs((blend or {}).get("nbe") or [], "p12", "s12", 12)
+    runs = [(rt, per) for rt, per in every
+            if (now - rt).total_seconds() <= NBE_MAX_AGE_H * 3600]
+    if not runs:
+        return None, None, ("no fresh extended Blend run" + (
+            f" (newest {every[0][0]:%m-%d %H}Z)" if every else ""))
+    start = date.fromisoformat(spec["start"])
+    n_days = (date.fromisoformat(spec["end"]) - start).days + 1
+    out, used = [], []
+    for i in range(n):
+        day = first + timedelta(days=i)
+        if (day - start).days >= n_days:
+            break
+        a = local_midnight_utc(spec, day)
+        b = a + timedelta(days=1)
+        got = None
+        for runtime, periods in runs:            # the newest run that covers the day
+            cover, prod, snow = 0.0, 1.0, 0.0
+            for pa, pb, risk, s12 in periods:
+                ov = (min(b, pb) - max(a, pa)).total_seconds() / 3600.0
+                if ov <= 0:
+                    continue
+                w = ov / 12.0
+                cover += ov
+                prod *= 1.0 - w * risk
+                snow += w * max(0.0, s12) * FORECAST_SNOW_SCALE
+            if cover >= 23.9:
+                got = (runtime, 1.0 - prod, snow)
+                break
+        if got is None:
+            break
+        runtime, q, snow = got
+        lead = run_lead(spec, runtime, day)
+        if lead not in FORECAST_COEF:
+            break
+        p = day_chance(lead, clim_rate(prior, (day - start).days, n_days), q, snow, spec["thr"])
+        out.append((day, p, q, snow))
+        used.append(runtime)
+    if not out:
+        return None, None, (f"the extended Blend run {runs[0][0]:%m-%d %H}Z covers no day "
+                            f"from {first}")
+    return out, max(used), ""
+
+
+def run_lead(spec: dict, runtime: datetime, day: date) -> int:
+    """The fit's lead for local `day` priced off the run at `runtime`: the fit
+    read the 13Z run on day D, so day D+L began 24L - 13 - utc_off hours after
+    it; L = (hours from the run to the day + 13 + utc_off) / 24, rounded half
+    up (a 00Z run's day reads x.54: the lead after, the cautious side)."""
+    h = (local_midnight_utc(spec, day) - runtime).total_seconds() / 3600.0
+    return int(math.floor((h + 13.0 + spec["utc_off"]) / 24.0 + 0.5))
+
+
+def poisson_binomial(ps: List[float]) -> List[float]:
+    """P(K = k) for K the count of independent days with chances `ps`."""
+    dist = [1.0]
+    for p in ps:
+        nd = [0.0] * (len(dist) + 1)
+        for k, v in enumerate(dist):
+            nd[k] += v * (1.0 - p)
+            nd[k + 1] += v * p
+        dist = nd
+    return dist
+
+
+def fair_from_mixture(spec: dict, counted: int, dist: List[float], rests: List[int]) -> dict:
+    """fair_from_counts' fields over N = counted + K + rest_s, K ~ `dist`,
+    each season's rest equally likely: the mean payout and N's quantiles."""
+    w = 1.0 / len(rests)
+    mass: Dict[int, float] = {}
+    for r in rests:
+        for k, pk in enumerate(dist):
+            mass[counted + k + r] = mass.get(counted + k + r, 0.0) + w * pk
+    ns = sorted(mass)
+
+    def q(f):
+        acc = 0.0
+        for n_ in ns:
+            acc += mass[n_]
+            if acc >= f - 1e-12:
+                return n_
+        return ns[-1]
+    p = sum(m * payout(spec, n_) for n_, m in mass.items())
+    return {"p": round(min(max(p, 0.0), 1.0), 4), "seasons": len(rests),
+            "n_med": q(0.5), "n_p10": q(0.1), "n_p90": q(0.9),
+            "mean_n": round(sum(n_ * m for n_, m in mass.items()), 2)}
+
+
 def in_season_row(spec: dict, qdays: Dict[str, List[int]], season: Dict[str, Optional[float]],
-                  now: datetime, guard_why: Optional[str]) -> Tuple[Optional[dict], str]:
+                  now: datetime, guard_why: Optional[str],
+                  blend: Optional[dict] = None) -> Tuple[Optional[dict], str]:
     """(the in-season fair row, '') or (None, why): COUNTED + the GUARDED days
-    at 0 + each recent season's REST (IN SEASON)."""
+    at 0 + the FORECAST DAYS off `blend`'s extended run + each recent
+    season's REST (IN SEASON)."""
     start, end = date.fromisoformat(spec["start"]), date.fromisoformat(spec["end"])
     today = local_day(spec, now)
     if today > end:
@@ -615,17 +805,29 @@ def in_season_row(spec: dict, qdays: Dict[str, List[int]], season: Dict[str, Opt
                       + (f" and {len(unread) - 1} more" if len(unread) > 1 else ""))
     if guard_why:
         return None, f"snow guard: {guard_why}"
-    rest_from = (today + timedelta(days=GUARD_DAYS) - start).days
     rc = [(int(y), q) for y, q in qdays.items() if start.year - FAIR_SEASONS <= int(y) < start.year]
     if len(rc) < FAIR_MIN_SEASONS:
         return None, (f"{len(rc)} of the last {FAIR_SEASONS} seasons complete "
                       f"(need {FAIR_MIN_SEASONS})")
-    counts = [(y, counted + sum(1 for o in q if o >= rest_from)) for y, q in rc]
-    f = fair_from_counts(spec, counts)
-    return dict(f, phase="in", counted=counted, through=last.isoformat(),
-                guarded=[today.isoformat(),
-                         min(today + timedelta(days=GUARD_DAYS - 1), end).isoformat()],
-                rest_from=(start + timedelta(days=rest_from)).isoformat()), ""
+    first_fc = today + timedelta(days=GUARD_DAYS)
+    n_fc = min(FORECAST_DAYS, max(0, (end - first_fc).days + 1))
+    fc, run, why = forecast_days(blend, spec, [q for _y, q in rc], now, first_fc, n_fc)
+    if fc is None:
+        return None, why
+    rest_from = (first_fc - start).days + len(fc)
+    guarded = [today.isoformat(), min(today + timedelta(days=GUARD_DAYS - 1), end).isoformat()]
+    if not fc:
+        counts = [(y, counted + sum(1 for o in q if o >= rest_from)) for y, q in rc]
+        f = fair_from_counts(spec, counts)
+        extra = {}
+    else:
+        f = fair_from_mixture(spec, counted, poisson_binomial([p for _d, p, _q, _s in fc]),
+                              [sum(1 for o in q if o >= rest_from) for _y, q in rc])
+        extra = {"forecast": [[d.isoformat(), round(p, 4)] for d, p, _q, _s in fc],
+                 "forecast_days": round(sum(p for _d, p, _q, _s in fc), 3),
+                 "forecast_run": run.isoformat()}
+    return dict(f, phase="in", counted=counted, through=last.isoformat(), guarded=guarded,
+                rest_from=(start + timedelta(days=rest_from)).isoformat(), **extra), ""
 
 
 def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
@@ -716,7 +918,7 @@ def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
             continue
         if t in started:
             row, why = _in_season_market(spec, h, now, ts, season_obs, observe,
-                                         guards.get(t))
+                                         guards.get(t), blends.get(spec["station"]))
             if row is None:
                 missing[t] = why
                 continue
@@ -742,7 +944,8 @@ def write_fair_file(path: str = SNOW_DAYS_FILE, now: Optional[datetime] = None,
                "model": {"hist_seasons": HIST_SEASONS, "min_seasons": MIN_SEASONS,
                          "fair_seasons": FAIR_SEASONS, "fair_min_seasons": FAIR_MIN_SEASONS,
                          "max_missing_days": MAX_MISSING_DAYS, "in_season": IN_SEASON,
-                         "guard_days": GUARD_DAYS, "guard_p": GUARD_P}}
+                         "guard_days": GUARD_DAYS, "guard_p": GUARD_P,
+                         "forecast_days": FORECAST_DAYS}}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fo:
         json.dump(payload, fo, indent=1)
@@ -791,7 +994,8 @@ def _in_season_guards(specs: Dict[str, dict], now: datetime, ts: float,
 
 def _in_season_market(spec: dict, h: dict, now: datetime, ts: float,
                       season_obs: Dict[str, dict], observe: Callable,
-                      guard_why: Optional[str]) -> Tuple[Optional[dict], str]:
+                      guard_why: Optional[str], blend: Optional[dict] = None
+                      ) -> Tuple[Optional[dict], str]:
     """The in-season row of one market: its station's season read (kept
     SEASON_TTL_SECS once complete through yesterday, else read at every
     pass), then in_season_row."""
@@ -809,7 +1013,7 @@ def _in_season_market(spec: dict, h: dict, now: datetime, ts: float,
         except Exception as ex:
             if not daily:
                 return None, f"no season read ({type(ex).__name__}: {str(ex)[:80]})"
-    return in_season_row(spec, h.get("qdays") or {}, daily, now, guard_why)
+    return in_season_row(spec, h.get("qdays") or {}, daily, now, guard_why, blend)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

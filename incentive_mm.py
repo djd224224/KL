@@ -20766,11 +20766,14 @@ def snow_monthly_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 #     11c over the book at the start -- Jack 2026-11-15: "Yes, last 10").
 #     IN SEASON (Jack 2026-12-02: "Do this task here"; Kalshi lists weekly
 #     programs mid-season, 12/03-12/10 $4,070 over 22 markets): the snow days
-#     counted so far (ACIS, through yesterday) + today and the next two days
-#     at 0 + the last 10 seasons' rest of the window, written ONLY while the
-#     writer's SNOW GUARD holds (the National Blend sees no snow over those
-#     three days, today's ASOS reports show none, yesterday is read); else
-#     the market goes to "missing" and the gate stands it aside. Backtest
+#     counted so far (ACIS, through yesterday) + today at 0 + the next 10
+#     days at their chance off the National Blend's extended run (2026-12-03,
+#     Jack: "can you not look out further than 3 days for real forecast?")
+#     + the last 10 seasons' rest of the window, written ONLY while the
+#     writer's SNOW GUARD holds (no snow forecast for the rest of today or
+#     in today's ASOS reports, yesterday is read; it held today and the next
+#     two days at 0 until 12/03); else the market goes to "missing" and the
+#     gate stands it aside. Backtest
 #     (2012-25, 293 city-seasons): RMSE 31.7c Dec 1 .. 22.3c Feb 1 .. 5.3c
 #     Mar 15; the 12/02 books sat a median -1.5c from it.
 #   - GATE (snow_days_gate), the crypto event gate's shape, fails CLOSED: no
@@ -20794,8 +20797,8 @@ def snow_monthly_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 #     the fair sat outside of rested one side. SNOW_DAYS_REST_ON_BOOK=0 restores
 #     the fair caps above (SNOW_DAYS_RUNG_TOL_CENTS clear of the fair).
 #     The snow guard still writes the fair (no fair, no quote): the fair
-#     counts today and the next two days at 0, so a snow forecast is the
-#     one time it is known wrong.
+#     counts today at 0, so snow forecast or reported today is the one time
+#     it is known wrong; the days after are priced off the forecast.
 #   - LEADS (SNOW_DAYS_LEAD): FAIR LEAD off the same fair, never closer than
 #     the rung margin (fair_lead_margin: FAIR_LEAD_MARGIN_C at least), so a
 #     1c x 99c book gets a 200 bid and ask ahead of its walls, as the Zillow

@@ -304,7 +304,7 @@ class TestInSeason(unittest.TestCase):
                        for k in range(9)}                    # Dec 1 .. Dec 9, dry
         self.run = self.NOW - timedelta(hours=1)
         self.nbs = blend_rows(self.run, 6, 12, "p06", "s06")
-        self.nbe = blend_rows(self.run, 12, 20, "p12", "s12")
+        self.nbe = blend_rows(self.run, 12, 22, "p12", "s12")        # 11 days
         self.reports = {"ATL": [(self.NOW - timedelta(minutes=8), "", 0.0, 50.0)]}
         self.reads = []
 
@@ -324,21 +324,182 @@ class TestInSeason(unittest.TestCase):
             return json.load(f)
 
     def test_counted_plus_the_guarded_days_plus_the_rest(self):
+        """The 12/02 fair (today and the next two days held at 0, no forecast
+        days): IMM_SNOW_DAYS_GUARD_DAYS=3, IMM_SNOW_DAYS_FORECAST_DAYS=0."""
+        with mock.patch.object(s, "GUARD_DAYS", 3), mock.patch.object(s, "FORECAST_DAYS", 0):
+            self.write()
+            row = self.read()["markets"][ATL_T]
+            # every season snows Dec 6, Jan 10, Feb 9; the rest starts Dec 13
+            # (today and two days guarded), so 2 of 3 lie ahead and nothing
+            # counted yet: 2 of a 0-4 range
+            self.assertEqual((row["phase"], row["counted"], row["through"], row["rest_from"],
+                              row["guarded"], row["p"]),
+                             ("in", 0, "2026-12-09", "2026-12-13", ["2026-12-10", "2026-12-12"],
+                              0.5))
+            self.assertEqual(row["seasons"], 10)
+            self.assertNotIn("forecast", row)
+            # a snow day this season counts
+            self.season["2026-12-03"] = 0.4
+            self.reports = {"ATL": [(self.NOW + timedelta(minutes=112), "", 0.0, 52.0)]}
+            self.write(now=self.NOW + timedelta(hours=2))
+            self.assertEqual(self.read()["markets"][ATL_T]["counted"], 1)
+            self.assertEqual(self.read()["markets"][ATL_T]["p"], 0.75)
+
+    def test_today_guarded_then_ten_forecast_days_then_the_rest(self):
+        """Jack 2026-12-03: "why not count them but stand aside if snow is
+        forecast on the current day" / "can you not look out further than 3
+        days for real forecast?" -- today at 0 under the guard, Dec 11-20 at
+        their chances off the extended run, the rest from Dec 21."""
+        self.assertEqual((s.GUARD_DAYS, s.FORECAST_DAYS), (1, 10))
         self.write()
         row = self.read()["markets"][ATL_T]
-        # every season snows Dec 6, Jan 10, Feb 9; the rest starts Dec 13 (today
-        # and two days guarded), so 2 of 3 lie ahead and nothing counted yet: 2
-        # of a 0-4 range
-        self.assertEqual((row["phase"], row["counted"], row["through"], row["rest_from"],
-                          row["guarded"], row["p"]),
-                         ("in", 0, "2026-12-09", "2026-12-13", ["2026-12-10", "2026-12-12"], 0.5))
-        self.assertEqual(row["seasons"], 10)
-        # a snow day this season counts
-        self.season["2026-12-03"] = 0.4
-        self.reports = {"ATL": [(self.NOW + timedelta(minutes=112), "", 0.0, 52.0)]}
-        self.write(now=self.NOW + timedelta(hours=2))
-        self.assertEqual(self.read()["markets"][ATL_T]["counted"], 1)
-        self.assertEqual(self.read()["markets"][ATL_T]["p"], 0.75)
+        self.assertEqual((row["phase"], row["counted"], row["through"], row["guarded"],
+                          row["rest_from"]),
+                         ("in", 0, "2026-12-09", ["2026-12-10", "2026-12-10"], "2026-12-21"))
+        self.assertEqual([d for d, _p in row["forecast"]],
+                         [(date(2026, 12, 11) + timedelta(days=k)).isoformat() for k in range(10)])
+        # a dry run: day 1 well under 1%, day 10 nearer its climatology (the
+        # far run says less), so the fair is the rest's 2 of a 0-4 range plus
+        # a sliver
+        fc = [p for _d, p in row["forecast"]]
+        self.assertLess(fc[0], 0.01, fc)
+        self.assertTrue(all(p < 0.03 for p in fc) and fc[0] < fc[-1], fc)
+        self.assertTrue(0.5 <= row["p"] < 0.56, row["p"])
+        self.assertEqual(row["forecast_run"], self.run.isoformat())
+        self.assertEqual(self.read()["model"]["forecast_days"], 10)
+
+    def test_a_storm_coming_is_priced_not_stood_aside(self):
+        dry = (self.write(), self.read()["markets"][ATL_T]["p"])[1]
+        # 3 in of snow at 90% on Dec 12 (the extended run's 5th period, 14Z-02Z):
+        # tomorrow-plus-one is priced, the market still quotes
+        self.nbe = blend_rows(self.run, 12, 22, "p12", "s12", pop=90, psn=100, snow=30.0,
+                              wet_at=5)
+        self.write(now=self.NOW + timedelta(minutes=31))
+        row = self.read()["markets"][ATL_T]
+        p12 = dict(row["forecast"])["2026-12-12"]
+        self.assertGreater(p12, 0.8, row["forecast"])
+        self.assertGreater(row["p"] - dry, 0.15)                  # a day is 25c in Atlanta
+        self.assertGreater(row["forecast_days"], 0.8)
+        # no fresh extended run (the short range still covers today): no fair
+        self.nbe = blend_rows(self.NOW - timedelta(hours=31), 12, 22, "p12", "s12")
+        self.write(now=self.NOW + timedelta(minutes=62))
+        d = self.read()
+        self.assertNotIn(ATL_T, d["markets"])
+        self.assertIn("no fresh extended Blend run", d["missing"][ATL_T])
+
+    def test_the_00z_run_leaves_tomorrow_to_the_12z_run(self):
+        """The NBE text comes at 00Z and 12Z, its first period 24 h out: at
+        22:00 EST the 00Z run starts at 12Z tomorrow, so tomorrow is priced off
+        the 12Z run before it (fetch_blend reads both), the days after off the
+        00Z run. The dry run on 12/03 01:45Z lost 11 of 23 cities to this."""
+        now = datetime(2026, 12, 11, 3, tzinfo=UTC)                # 22:00 EST Dec 10
+        r12 = datetime(2026, 12, 10, 12, tzinfo=UTC)
+        r00 = datetime(2026, 12, 11, 0, tzinfo=UTC)
+        self.nbs = blend_rows(now - timedelta(hours=1), 6, 12, "p06", "s06")
+        self.reports = {"ATL": [(now - timedelta(minutes=8), "", 0.0, 50.0)]}
+        dry00 = blend_rows(r00, 12, 22, "p12", "s12")[1:]          # periods to Dec 12 00Z ..
+        # the 00Z run alone reaches Dec 11 only from 12Z: no forecast days
+        self.nbe = dry00
+        self.write(now=now)
+        self.assertIn("12-11 00Z covers no day from 2026-12-11", self.read()["missing"][ATL_T])
+
+        def storm(rows, ft):
+            for r in rows:
+                if r["ftime_utc"].startswith(ft):
+                    r.update(p12=90, psn=100, s12=30.0)
+            return rows
+        # the 12Z run: 3 in at 90% on Dec 11 (12Z-00Z) and on Dec 15, which
+        # the newer 00Z run sees dry
+        run12 = storm(storm(blend_rows(r12, 12, 22, "p12", "s12")[1:], "2026-12-12T00:00"),
+                      "2026-12-16T00:00")
+        self.nbe = dry00 + run12
+        self.write(now=now + timedelta(minutes=31))
+        row = self.read()["markets"][ATL_T]
+        fc = dict(row["forecast"])
+        self.assertEqual(sorted(fc), [(date(2026, 12, 11) + timedelta(days=k)).isoformat()
+                                      for k in range(10)])
+        self.assertGreater(fc["2026-12-11"], 0.8, fc)                 # the 12Z run, lead 1
+        self.assertLess(fc["2026-12-15"], 0.05, fc)                   # the 00Z run's dry day
+        self.assertEqual((row["forecast_run"], row["rest_from"]), (r00.isoformat(), "2026-12-21"))
+
+    def test_fetch_blend_reads_the_extended_run_before_the_newest(self):
+        r00 = datetime(2026, 12, 11, 0, tzinfo=UTC)
+        calls = []
+
+        class Resp:
+            status_code = 200
+
+            def __init__(self, data):
+                self.data = data
+
+            def json(self):
+                return {"data": self.data}
+
+            def raise_for_status(self):
+                pass
+
+        class Http:
+            def get(self, url, params=None, **kw):
+                calls.append(dict(params))
+                if params["model"] == "NBS":
+                    return Resp(blend_rows(r00, 6, 2, "p06", "s06"))
+                if "runtime" in params:
+                    return Resp(blend_rows(r00 - timedelta(hours=12), 12, 3, "p12", "s12"))
+                return Resp(blend_rows(r00, 12, 3, "p12", "s12"))
+
+        class Down(Http):
+            def get(self, url, params=None, **kw):
+                if "runtime" in params:
+                    raise RuntimeError("IEM down")
+                return super().get(url, params=params, **kw)
+        with mock.patch.object(s, "IEM_GAP_SECS", 0), mock.patch.object(s, "_log"):
+            got = s.fetch_blend("KATL", http=Http())
+            self.assertEqual([c.get("runtime") for c in calls], [None, None, "2026-12-10T12:00Z"])
+            self.assertEqual(sorted({r["runtime_utc"][:13] for r in got["nbe"]}),
+                             ["2026-12-10T12", "2026-12-11T00"])
+            # a failed read of it leaves the newest
+            got = s.fetch_blend("KATL", http=Down())
+            self.assertEqual({r["runtime_utc"][:13] for r in got["nbe"]}, {"2026-12-11T00"})
+            # no forecast days: no extra read
+            del calls[:]
+            with mock.patch.object(s, "FORECAST_DAYS", 0):
+                s.fetch_blend("KATL", http=Http())
+            self.assertEqual(len(calls), 2)
+
+    def test_the_day_chances(self):
+        # the fit's lead off each run: the 13Z (and 12Z) run on Dec 10 prices
+        # Dec 11 at lead 1, east and west; the 00Z run after reads Dec 12 as
+        # lead 2 (1.54, rounded up: the cautious side)
+        east, west, d = {"utc_off": -5.0}, {"utc_off": -8.0}, date(2026, 12, 11)
+        for spec in (east, west):
+            self.assertEqual(s.run_lead(spec, datetime(2026, 12, 10, 13, tzinfo=UTC), d), 1)
+            self.assertEqual(s.run_lead(spec, datetime(2026, 12, 10, 12, tzinfo=UTC), d), 1)
+            self.assertEqual(s.run_lead(spec, datetime(2026, 12, 10, 13, tzinfo=UTC),
+                                        d + timedelta(days=9)), 10)
+            self.assertEqual(s.run_lead(spec, datetime(2026, 12, 11, 0, tzinfo=UTC),
+                                        d + timedelta(days=1)), 2)
+        # the climatology: half a day of prior over the +-15 day window
+        prior = [[5, 40, 70]] * 10
+        self.assertAlmostEqual(s.clim_rate(prior, 10, 122), 10.5 / 261)   # offsets 0-25
+        self.assertAlmostEqual(s.clim_rate(prior, 100, 122), 0.5 / 311)
+        # more chance of snow, more snow, a nearer day -> a higher chance
+        c = 0.07
+        self.assertLess(s.day_chance(1, c, 0.1, 0.0, 0.1), s.day_chance(1, c, 0.6, 0.0, 0.1))
+        self.assertLess(s.day_chance(1, c, 0.6, 0.0, 0.1), s.day_chance(1, c, 0.6, 1.0, 0.1))
+        self.assertGreater(s.day_chance(1, c, 0.9, 1.0, 0.1), s.day_chance(10, c, 0.9, 1.0, 0.1))
+        # a 1 in threshold needs more snow for the same chance
+        self.assertGreater(s.day_chance(2, c, 0.6, 0.5, 0.1), s.day_chance(2, c, 0.6, 0.5, 1.0))
+        # independent days; the mixture with no forecast days is the counts' fair
+        pmf = s.poisson_binomial([0.5, 0.2, 0.9])
+        self.assertAlmostEqual(sum(pmf), 1.0)
+        self.assertAlmostEqual(sum(k * v for k, v in enumerate(pmf)), 1.6)
+        spec = {"floor": 0.0, "cap": 4.0, "y0": 0.0, "y1": 1.0}
+        rests = [0, 1, 2, 2, 3, 5]
+        self.assertEqual(s.fair_from_mixture(spec, 1, [1.0], rests)["p"],
+                         s.fair_from_counts(spec, [(2000 + i, 1 + r) for i, r in
+                                                   enumerate(rests)])["p"])
+        f = s.fair_from_mixture(spec, 0, [0.5, 0.5], [2])            # 2 or 3 days
+        self.assertEqual((f["p"], f["mean_n"], f["n_med"], f["n_p90"]), (0.625, 2.5, 2, 3))
 
     def test_yesterday_must_be_read(self):
         self.season.pop("2026-12-09")
@@ -349,8 +510,10 @@ class TestInSeason(unittest.TestCase):
 
     def test_the_snow_guard(self):
         cases = [
-            ("nbs", dict(pop=40, psn=50, wet_at=3), "snow possible"),     # 20% snow
-            ("nbs", dict(pop=0, psn=0, snow=0.2, wet_at=5), "snow possible"),
+            ("nbs", dict(pop=40, psn=50, wet_at=3), "snow possible"),     # 20% snow tonight
+            ("nbs", dict(pop=0, psn=0, snow=0.2, wet_at=2), "snow possible"),
+            # tomorrow (Dec 11 14Z-20Z) is a forecast day since 12/03: priced, no trip
+            ("nbs", dict(pop=0, psn=0, snow=0.2, wet_at=5), None),
             ("nbe", dict(pop=30, psn=80, wet_at=4), None),     # NBS covers it: no trip
             ("obs", ("-SN BR", 0.01, 31.0), "-SN BR reported"),
             ("obs", ("RA", 0.02, 34.0), "precipitation at 34F"),
@@ -382,10 +545,12 @@ class TestInSeason(unittest.TestCase):
                 self.assertIn("snow guard", d["missing"][ATL_T])
 
     def test_the_extended_blend_covers_past_the_short_range(self):
-        self.nbs = blend_rows(self.run, 6, 4, "p06", "s06")        # 24h only
+        # the guard reads to the end of today: a 6h short range leaves the
+        # extended run the rest of it (Dec 10 20Z - Dec 11 05Z)
+        self.nbs = blend_rows(self.run, 6, 1, "p06", "s06")        # 6h only
         self.write()
-        self.assertIn(ATL_T, self.read()["markets"])                # NBE takes over
-        self.nbe = blend_rows(self.run, 12, 20, "p12", "s12", pop=20, psn=60, wet_at=4)
+        self.assertIn(ATL_T, self.read()["markets"])
+        self.nbe = blend_rows(self.run, 12, 22, "p12", "s12", pop=20, psn=60, wet_at=1)
         self.write(now=self.NOW + timedelta(hours=1))
         self.assertIn("NBE", self.read()["missing"][ATL_T])
 
