@@ -136,6 +136,15 @@ def rule_stop(series: str, event_ticker: str, market: Optional[dict],
         stop = imm.parse_event_date(event_ticker)
         if stop is not None:
             out.append((stop, "the snow-day season started (IMM_SNOW_DAYS_IN_SEASON=0)"))
+    # ...and in season their last month (Jack 2026-12-02: "until 1 month
+    # before season end": out 00:00 ET SNOW_DAYS_STOP_MONTHS calendar months
+    # before the window's last day, Mar 1 for 01APR27)
+    elif getattr(imm, "SNOW_DAYS_STOP_MONTHS", 0) > 0 and imm.snow_days_series(series):
+        stop = imm.parse_event_date(event_ticker)
+        if stop is not None:
+            n = imm.SNOW_DAYS_STOP_MONTHS
+            out.append((stop, "the snow-day season's last month" if n == 1
+                        else f"the snow-day season's last {n} months"))
     ov = imm.series_override(series)
     if ov is not None and ov.cutoff_from_close_min is not None and close_time is not None:
         mins = imm.rt_settled_close_min(series, ov.cutoff_from_close_min, market)

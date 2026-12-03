@@ -54741,10 +54741,21 @@ class TestSnowDaysGate(unittest.TestCase):
     """Jack 2026-11-14: "KXSNOWDAYS-01DEC26-01APR27, KXRAINTHANKSGIVING-26NOV26
     (and rain/snow markets generally) should have fair value calculations and
     auto-quoted when they come online". snow_days_fair's file -> load_snow_days
-    -> snow_days_gate: fail closed, a touch fighting the fair stands aside,
-    every rung SNOW_DAYS_TOL_CENTS clear of it; out 00:00 ET Dec 1."""
+    -> snow_days_gate: fail closed, a touch fighting the fair by more than
+    the band stands aside; inside it the rungs REST ON BOOK, capped at the
+    band's edges (2026-12-02), or with IMM_SNOW_DAYS_REST_ON_BOOK=0 rest up to
+    the fair; out a month before the window's last day in season."""
 
     T = "KXSNOWDAYS-01DEC26-01APR27-BOS"
+    # the module's own values before any test patches them
+    DEFAULTS = (imm.SNOW_DAYS_REST_ON_BOOK, imm.SNOW_DAYS_TOL_CENTS, imm.SNOW_DAYS_LEAD,
+                imm.SNOW_DAYS_STOP_MONTHS)
+
+    def _pin(self, **kw):
+        for k, v in kw.items():
+            p = mock.patch.object(imm, k, v)
+            p.start()
+            self.addCleanup(p.stop)
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -54769,6 +54780,8 @@ class TestSnowDaysGate(unittest.TestCase):
         return imm.load_snow_days()
 
     def test_fails_closed_then_caps_every_rung_clear_of_the_fair(self):
+        # the fair caps: IMM_SNOW_DAYS_REST_ON_BOOK=0, the 10c band, leads on
+        self._pin(SNOW_DAYS_REST_ON_BOOK=False, SNOW_DAYS_TOL_CENTS=10, SNOW_DAYS_LEAD=True)
         now = time.time()
         why, inp, caps = imm.snow_days_gate(self.T, now, 40.0, 50.0)
         self.assertIn("no snow-day fair", why)
@@ -54804,15 +54817,62 @@ class TestSnowDaysGate(unittest.TestCase):
         with mock.patch.object(imm, "SNOW_DAYS_RUNG_TOL_CENTS", 10):
             self.assertEqual(imm.snow_days_gate(self.T, now, 1.0, 99.0)[2], (None, 15))
 
+    def test_rest_on_book_inside_a_20c_band(self):
+        """Jack 2026-12-02: "as long as within 20c of fair, just rest on book
+        until 1 month before season end" -- the live defaults: a 20c band, the
+        rungs capped only at its edges, no lead or fair close off the fair."""
+        self.assertEqual(self.DEFAULTS, (True, 20, False, 1))
+        self._pin(SNOW_DAYS_REST_ON_BOOK=True, SNOW_DAYS_TOL_CENTS=20, SNOW_DAYS_LEAD=False)
+        now = time.time()
+        self._write()                                                  # 44c
+        self.assertEqual(imm.snow_days_gate(self.T, now, 58.0, 62.0), (
+            "", {"fair": 44.0, "tol": 20, "margin": 0, "rest_on_book": True,
+                 "bid_cap": 64, "ask_floor": 24}, (64, 24)))
+        # a touch exactly 20c off still rests; past it the book knows more
+        self.assertEqual(imm.snow_days_gate(self.T, now, 64.0, 70.0)[0], "")
+        self.assertEqual(imm.snow_days_gate(self.T, now, 20.0, 24.0)[0], "")
+        why, inp, caps = imm.snow_days_gate(self.T, now, 64.5, 70.0)
+        self.assertIn("vs fair 44c (tol 20c, bid side)", why)
+        self.assertEqual((inp["reason"], caps), ("band", None))
+        self.assertIn("ask side", imm.snow_days_gate(self.T, now, 20.0, 23.5)[0])
+        # the caps stay inside 1-99c
+        self._write(p=0.90)
+        self.assertEqual(imm.snow_days_gate(self.T, now, 85.0, 95.0)[2], (99, 70))
+        self._write(p=0.05)
+        self.assertEqual(imm.snow_days_gate(self.T, now, 1.0, 9.0)[2], (25, 1))
+        # no lead, no fair close: nothing prices off the fair ahead of the book
+        self.assertFalse(imm.in_fair_lead_series("KXSNOWDAYS"))
+        self.assertFalse(imm.fair_close_series("KXSNOWDAYS"))
+        self.assertIsNone(imm.fair_model_c(self.T, "KXSNOWDAYS", now))
+        # ...and IMM_SNOW_DAYS_REST_ON_BOOK=0 is the fair caps again
+        with mock.patch.object(imm, "SNOW_DAYS_REST_ON_BOOK", False):
+            self.assertEqual(imm.snow_days_gate(self.T, now, 1.0, 9.0)[2], (5, 5))
+
     def test_the_window_day_is_read_first_and_cuts_off_at_its_start(self):
-        """In season (2026-12-02) the event date is the window's LAST day; with
+        """In season (2026-12-02) the event date is a calendar month before the
+        window's LAST day (Jack 2026-12-02: "until 1 month before season end");
+        IMM_SNOW_DAYS_STOP_MONTHS=0 the last day itself; with
         IMM_SNOW_DAYS_IN_SEASON=0 its first, as before."""
         exp = datetime(2027, 4, 2, 14, tzinfo=timezone.utc)
         self.assertTrue(imm.SNOW_DAYS_IN_SEASON)
-        self.assertEqual(imm.parse_event_date("KXSNOWDAYS-01DEC26-01APR27"),
-                         datetime(2027, 4, 1, 4, tzinfo=timezone.utc))      # 00:00 EDT Apr 1
-        self.assertEqual(imm.trade_cutoff_utc("KXSNOWDAYS-01DEC26-01APR27", exp, exp),
-                         datetime(2027, 4, 1, 4, tzinfo=timezone.utc))
+        mar1 = datetime(2027, 3, 1, 5, tzinfo=timezone.utc)               # 00:00 EST Mar 1
+        with mock.patch.object(imm, "SNOW_DAYS_STOP_MONTHS", 1):
+            self.assertEqual(imm.parse_event_date("KXSNOWDAYS-01DEC26-01APR27"), mar1)
+            self.assertEqual(imm.trade_cutoff_utc("KXSNOWDAYS-01DEC26-01APR27", exp, exp), mar1)
+            # a day the shorter month lacks -> its last; a year back from
+            # January; never before the window's first day
+            self.assertEqual(imm.snow_days_stop_date("KXSNOWDAYS-01DEC26-31MAR27"),
+                             date(2027, 2, 28))
+            self.assertEqual(imm.snow_days_stop_date("KXSNOWDAYS-01NOV26-15JAN27"),
+                             date(2026, 12, 15))
+            self.assertEqual(imm.snow_days_stop_date("KXSNOWDAYS-15DEC26-05JAN27"),
+                             date(2026, 12, 15))
+            self.assertIsNone(imm.snow_days_stop_date("KXSNOWDAYS-01APR27-01DEC26"))
+        with mock.patch.object(imm, "SNOW_DAYS_STOP_MONTHS", 0):
+            self.assertEqual(imm.parse_event_date("KXSNOWDAYS-01DEC26-01APR27"),
+                             datetime(2027, 4, 1, 4, tzinfo=timezone.utc))  # 00:00 EDT Apr 1
+            self.assertEqual(imm.trade_cutoff_utc("KXSNOWDAYS-01DEC26-01APR27", exp, exp),
+                             datetime(2027, 4, 1, 4, tzinfo=timezone.utc))
         with mock.patch.object(imm, "SNOW_DAYS_IN_SEASON", False):
             self.assertEqual(imm.parse_event_date("KXSNOWDAYS-01DEC26-01APR27"),
                              datetime(2026, 12, 1, 5, tzinfo=timezone.utc))
@@ -54828,7 +54888,10 @@ class TestSnowDaysGate(unittest.TestCase):
         self._write(series={"KXSNOWDAYSB": {"sample": "KXSNOWDAYSB-01DEC26-01APR27-BOS"}})
         self.assertTrue(imm.snow_days_series("KXSNOWDAYSB"))
         self.assertIs(imm.SERIES_OVERRIDES["KXSNOWDAYSB"], imm.SERIES_OVERRIDES["KXSNOWDAYS"])
-        self.assertTrue(imm.in_fair_lead_series("KXSNOWDAYSB"))
+        with mock.patch.object(imm, "SNOW_DAYS_LEAD", True):
+            self.assertTrue(imm.in_fair_lead_series("KXSNOWDAYSB"))
+        with mock.patch.object(imm, "SNOW_DAYS_LEAD", False):          # REST ON BOOK
+            self.assertFalse(imm.in_fair_lead_series("KXSNOWDAYSB"))
         with mock.patch.object(imm, "SNOW_DAYS_ENABLE", False):
             self.assertFalse(imm.snow_days_series("KXSNOWDAYS"))
 
@@ -54849,6 +54912,10 @@ class TestSnowDaysLoop(TestSnowDaysGate):
         p = mock.patch.object(imm, "EARN_ONLY_MODE", _EARN_ONLY_CODE_DEFAULT)
         p.start()
         self.addCleanup(p.stop)
+        # the EARN ONLY / unwind machinery these tests exercise reads the fair
+        # caps: pinned to IMM_SNOW_DAYS_REST_ON_BOOK=0, the 10c band and leads
+        # on; REST ON BOOK (2026-12-02) has its own tests, which re-pin
+        self._pin(SNOW_DAYS_REST_ON_BOOK=False, SNOW_DAYS_TOL_CENTS=10, SNOW_DAYS_LEAD=True)
 
     def _cycle(self, yes=(("0.01", "5000"),), no=(("0.01", "5000"),), p=0.44):
         self._write(p=p)
@@ -54992,6 +55059,36 @@ class TestSnowDaysLoop(TestSnowDaysGate):
         self.assertIn(50, {px for side, px, _n in rest if side == "ask"}, rest)
         self.assertFalse(any(f"earn-only {self.T}:" in s_ for s_ in lines),
                          [s_ for s_ in lines if self.T in s_][-8:])
+
+    def test_rest_on_book_joins_a_book_the_fair_disagrees_with(self):
+        """Jack 2026-12-02: "as long as within 20c of fair, just rest on book
+        until 1 month before season end". A 58c x 1,500 / 62c x 1,500 book on a
+        44c fair (14c and 18c over it) stood aside on the 10c band; now both
+        sides join their touches and nothing leads off the fair. Past 20c it
+        stands aside."""
+        self._pin(SNOW_DAYS_REST_ON_BOOK=True, SNOW_DAYS_TOL_CENTS=20, SNOW_DAYS_LEAD=False)
+        bot, rest, lines = self._cycle(yes=(("0.01", "5000"), ("0.58", "1500")),
+                                       no=(("0.01", "5000"), ("0.38", "1500")))
+        self.assertIn(self.T, bot.state.selected,
+                      [s_ for s_ in lines if "universe:" in s_ or self.T in s_][-6:])
+        self.assertIn(58, {px for side, px, _n in rest if side == "bid"}, rest)
+        self.assertIn(62, {px for side, px, _n in rest if side == "ask"}, rest)
+        self.assertTrue(all(px <= 64 for side, px, _n in rest if side == "bid"), rest)
+        self.assertFalse(any("snow-days stand-aside" in s_ for s_ in lines),
+                         [s_ for s_ in lines if self.T in s_][-8:])
+        self.assertFalse(any(f"fair lead {self.T}" in s_ for s_ in lines),
+                         [s_ for s_ in lines if "fair lead" in s_])
+        # 21c over the fair: the book knows more, so it stands aside
+        bot.client.books[self.T] = {"orderbook_fp": {"yes_dollars": [["0.65", "1500"]],
+                                                     "no_dollars": [["0.30", "1500"]]}}
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            self._write()
+            bot.run_cycle()
+        self.assertTrue(any(f"snow-days stand-aside {self.T}: book 65" in s_
+                            and "tol 20c" in s_ for s_ in lines),
+                        [s_ for s_ in lines if self.T in s_][-8:])
+        self.assertEqual(self._rest(bot), [])
 
     def test_a_short_position_keeps_its_non_earning_bid_as_the_unwind(self):
         # "unless purposefully unwinding": short 25, the bid reduces it. Behind

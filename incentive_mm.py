@@ -17422,7 +17422,8 @@ _CONFIG_CODE_KNOBS = (
     # ...the snow-day counts (2026-11-14); model knobs in snow_days_fair.py
     "SNOW_DAYS_ENABLE", "SNOW_DAYS_SERIES", "SNOW_DAYS_AUTO", "SNOW_DAYS_LEAD",
     "SNOW_DAYS_TOL_CENTS", "SNOW_DAYS_RUNG_TOL_CENTS", "SNOW_DAYS_TTL_MIN",
-    "SNOW_DAYS_SIZE_MULT", "SNOW_DAYS_IN_SEASON",
+    "SNOW_DAYS_SIZE_MULT", "SNOW_DAYS_IN_SEASON", "SNOW_DAYS_REST_ON_BOOK",
+    "SNOW_DAYS_STOP_MONTHS",
     # ...the weekday-precipitation counts (2026-11-29); model knobs in precip_days_fair.py
     "PRECIP_DAYS_ENABLE", "PRECIP_DAYS_SERIES", "PRECIP_DAYS_LEAD", "PRECIP_DAYS_TOL_CENTS",
     "PRECIP_DAYS_RUNG_TOL_CENTS", "PRECIP_DAYS_TTL_MIN", "PRECIP_DAYS_SIZE_MULT",
@@ -20673,14 +20674,30 @@ def snow_monthly_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 #     walk -- 15 of 22 strikes benched or deselected on zero share, ~$2.3/day
 #     on 18:4xZ books against ~$10.5 at a 0c margin (40 a side). Now 0: a
 #     rung rests up to the fair, never through it; the band stays 10c.
+#   - REST ON BOOK (Jack 2026-12-02: "as long as within 20c of fair, just
+#     rest on book until 1 month before season end"): the band is 20c and
+#     inside it every rung rests ON THE BOOK, capped only at the band's own
+#     edges (bids <= fair + 20, asks >= fair - 20 -- a touch the band admits
+#     is never capped), so a book the fair disagrees with inside 20c is
+#     joined, not left: on the 12/02 evening books STL (45c touch on a 30c
+#     fair), CLE (+13c) and PDX (-17c) were out on the 10c band, and a book
+#     the fair sat outside of rested one side. SNOW_DAYS_REST_ON_BOOK=0 restores
+#     the fair caps above (SNOW_DAYS_RUNG_TOL_CENTS clear of the fair).
+#     The snow guard still writes the fair (no fair, no quote): the fair
+#     counts today and the next two days at 0, so a snow forecast is the
+#     one time it is known wrong.
 #   - LEADS (SNOW_DAYS_LEAD): FAIR LEAD off the same fair, never closer than
 #     the rung margin (fair_lead_margin: FAIR_LEAD_MARGIN_C at least), so a
 #     1c x 99c book gets a 200 bid and ask ahead of its walls, as the Zillow
-#     cities' did.
-#   - HOURS: out 00:00 ET of the window's LAST day in season
-#     (SNOW_DAYS_IN_SEASON; its first day with IMM_SNOW_DAYS_IN_SEASON=0, the
-#     writer then off in season too) -- parse_event_date reads 01DEC26 /
-#     01APR27 day-first; the generic YYMONDD read 2001-12-26. Price
+#     cities' did. OFF by default while the rungs REST ON BOOK (a lead and a
+#     fair close price ahead of the book off the fair: "just rest on book");
+#     IMM_SNOW_DAYS_LEAD=1 puts them back.
+#   - HOURS: in season out 00:00 ET SNOW_DAYS_STOP_MONTHS (1) calendar month
+#     before the window's LAST day -- Mar 1, 2027 for 01DEC26-01APR27 (REST
+#     ON BOOK, 2026-12-02; 0 = the last day itself); its first day with
+#     IMM_SNOW_DAYS_IN_SEASON=0, the writer then off in season too --
+#     parse_event_date reads 01DEC26 / 01APR27 day-first; the generic
+#     YYMONDD read 2001-12-26. Price
 #     band 1-99c (the caps do the band's job), x SNOW_DAYS_SIZE_MULT (the snow
 #     families' x2), x1 at every hour.
 #   - AUTO-ENROLL: the writer's "series" (a SNOW series every market of which
@@ -20690,8 +20707,14 @@ SNOW_DAYS_ENABLE = os.environ.get("IMM_SNOW_DAYS_ENABLE", "1") == "1"
 SNOW_DAYS_SERIES = frozenset(s.strip() for s in os.environ.get(
     "IMM_SNOW_DAYS_SERIES", "KXSNOWDAYS").split(",") if s.strip())
 SNOW_DAYS_AUTO = os.environ.get("IMM_SNOW_DAYS_AUTO", "1") == "1"
-SNOW_DAYS_LEAD = os.environ.get("IMM_SNOW_DAYS_LEAD", "1") == "1"
-SNOW_DAYS_TOL_CENTS = _env_int("IMM_SNOW_DAYS_TOL_CENTS", 10)        # the stand-aside band
+# REST ON BOOK (2026-12-02): inside the band the rungs rest on the book, capped
+# only at the band's edges; 0 = the fair caps (SNOW_DAYS_RUNG_TOL_CENTS clear)
+SNOW_DAYS_REST_ON_BOOK = os.environ.get("IMM_SNOW_DAYS_REST_ON_BOOK", "1") == "1"
+# leads + fair closes price off the fair ahead of the book: off while resting on it
+SNOW_DAYS_LEAD = os.environ.get(
+    "IMM_SNOW_DAYS_LEAD", "0" if SNOW_DAYS_REST_ON_BOOK else "1") == "1"
+# the stand-aside band, 10 -> 20 (2026-12-02: "as long as within 20c of fair")
+SNOW_DAYS_TOL_CENTS = _env_int("IMM_SNOW_DAYS_TOL_CENTS", 20)
 SNOW_DAYS_RUNG_TOL_CENTS = max(0, _env_int("IMM_SNOW_DAYS_RUNG_TOL_CENTS", 0))   # the rungs' margin
 # 240 -> 60 (2026-12-02, IN SEASON): the writer refreshes every 15 min and an
 # in-season row stands only while its snow guard holds -- a row an hour old is
@@ -20702,6 +20725,9 @@ SNOW_DAYS_SIZE_MULT = _env_float("IMM_SNOW_DAYS_SIZE_MULT", 2.0)
 # IN SEASON (2026-12-02): the window's last day is the event date; the writer
 # reads the same switch (env => task-level restart)
 SNOW_DAYS_IN_SEASON = os.environ.get("IMM_SNOW_DAYS_IN_SEASON", "1") == "1"
+# in season, out this many calendar months before the window's last day
+# (2026-12-02: "until 1 month before season end"; 0 = the last day)
+SNOW_DAYS_STOP_MONTHS = max(0, _env_int("IMM_SNOW_DAYS_STOP_MONTHS", 1))
 SNOW_DAYS_FILE = os.environ.get(
     "IMM_SNOW_DAYS_FILE", os.path.join(STATUS_DIR, "snow_days_fair.json"))
 SNOW_DAYS_ARCHETYPE = "KXSNOWDAYS"
@@ -20745,7 +20771,9 @@ def snow_days_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
                    ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
     """('', inputs, (bid_cap, ask_floor)) when a snow-day market may quote --
     bids at most bid_cap, asks at least ask_floor, None = that side not at
-    all -- else (why, guard-skip inputs, None). Fails CLOSED."""
+    all -- else (why, guard-skip inputs, None). Fails CLOSED. REST ON BOOK:
+    the caps are the band's edges (fair +- SNOW_DAYS_TOL_CENTS), so every
+    rung may rest on a book the band admits."""
     e = _snow_days_state["markets"].get(ticker)
     if e is None:
         return "no snow-day fair for this market", {"reason": "no_fair"}, None
@@ -20756,13 +20784,20 @@ def snow_days_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     fair = float(e["p"]) * 100.0
     inputs = {"fair": round(fair, 2), "tol": SNOW_DAYS_TOL_CENTS,
               "margin": SNOW_DAYS_RUNG_TOL_CENTS}
+    if SNOW_DAYS_REST_ON_BOOK:
+        inputs["rest_on_book"] = True
     bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, fair, SNOW_DAYS_TOL_CENTS)
     if bid_bad or ask_bad:
         return (f"book {ext_bid}x{ext_ask} vs fair {fair:.0f}c (tol "
                 f"{SNOW_DAYS_TOL_CENTS}c, {'bid' if bid_bad else 'ask'} side)",
                 dict(inputs, reason="band", bid_bad=bid_bad, ask_bad=ask_bad), None)
-    bid_cap = int(math.floor(fair - SNOW_DAYS_RUNG_TOL_CENTS + 1e-9))
-    ask_floor = int(math.ceil(fair + SNOW_DAYS_RUNG_TOL_CENTS - 1e-9))
+    if SNOW_DAYS_REST_ON_BOOK:
+        # REST ON BOOK (2026-12-02): only the band's edges cap a rung
+        bid_cap = min(99, int(math.floor(fair + SNOW_DAYS_TOL_CENTS + 1e-9)))
+        ask_floor = max(1, int(math.ceil(fair - SNOW_DAYS_TOL_CENTS - 1e-9)))
+    else:
+        bid_cap = int(math.floor(fair - SNOW_DAYS_RUNG_TOL_CENTS + 1e-9))
+        ask_floor = int(math.ceil(fair + SNOW_DAYS_RUNG_TOL_CENTS - 1e-9))
     caps = (bid_cap if bid_cap >= 1 else None, ask_floor if ask_floor <= 99 else None)
     if caps == (None, None):
         return (f"no side {SNOW_DAYS_RUNG_TOL_CENTS}c clear of fair {fair:.0f}c",
@@ -20797,6 +20832,22 @@ def snow_days_event_date(event_ticker: str, last: bool = False) -> Optional[date
     if not days[0] < days[1]:
         return None
     return days[1] if last else days[0]
+
+
+def snow_days_stop_date(event_ticker: str) -> Optional[date]:
+    """The day the bot is out of a snow-day event from (00:00 ET): in season
+    SNOW_DAYS_STOP_MONTHS calendar months before the window's last day
+    (KXSNOWDAYS-01DEC26-01APR27 -> 2027-03-01; a day the shorter month lacks
+    -> its last day), never before the window's first day; its first day
+    with the in-season layer off. None = not a snow-day window."""
+    first = snow_days_event_date(event_ticker)
+    if first is None or not SNOW_DAYS_IN_SEASON:
+        return first
+    last = snow_days_event_date(event_ticker, last=True)
+    k = last.year * 12 + (last.month - 1) - SNOW_DAYS_STOP_MONTHS
+    y, m = divmod(k, 12)
+    month_end = date(y + (m + 1) // 12, (m + 1) % 12 + 1, 1) - timedelta(days=1)
+    return max(first, date(y, m + 1, min(last.day, month_end.day)))
 
 
 # ----------------------------------------------------------------------------
@@ -27422,8 +27473,9 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
     # a snow-day count (2026-11-14) reads its window's FIRST day too:
     # KXSNOWDAYS-01DEC26-01APR27 -> Dec 1, 2026 (YYMONDD: 2001-12-26) -- and
     # its LAST day in season (SNOW_DAYS_IN_SEASON, 2026-12-02: Apr 1, 2027)
+    # less SNOW_DAYS_STOP_MONTHS (REST ON BOOK, 2026-12-02: Mar 1, 2027)
     if snow_days_series(event_ticker.split("-")[0]):
-        sd = snow_days_event_date(event_ticker, last=SNOW_DAYS_IN_SEASON)
+        sd = snow_days_stop_date(event_ticker)
         if sd is None:
             return None
         return ET.localize(datetime(sd.year, sd.month, sd.day)).astimezone(timezone.utc)
@@ -46104,7 +46156,8 @@ class IncentiveMarketMaker:
                 _lw, _li, _lc = listed_combo_gate(meta.ticker, _now.timestamp(), eb, ea)
                 out = [] if (_lw or _lc is None) else mort_cap_quotes(out, *_lc)
             if snow_days_series(meta.series):
-                # snow-day gate: the same, SNOW_DAYS_RUNG_TOL_CENTS clear (0: up to the fair)
+                # snow-day gate: the same -- the band's edges (REST ON BOOK), else
+                # SNOW_DAYS_RUNG_TOL_CENTS clear (0: up to the fair)
                 _sw, _si, _sc = snow_days_gate(meta.ticker, _now.timestamp(), eb, ea)
                 out = [] if (_sw or _sc is None) else mort_cap_quotes(out, *_sc)
             if precip_days_series(meta.series):
@@ -49322,7 +49375,8 @@ class IncentiveMarketMaker:
             # aside (cancel) without a fresh snow-day fair (the season has
             # started, no history) or when the touch fights it; otherwise
             # every rung below stays SNOW_DAYS_RUNG_TOL_CENTS clear of the fair
-            # (0 since Jack 2026-11-15 "remove margin filter": never through it).
+            # (0 since Jack 2026-11-15 "remove margin filter": never through it)
+            # -- or, REST ON BOOK (2026-12-02), inside the band's edges only.
             sd_caps: Optional[Tuple[Optional[int], Optional[int]]] = None
             if snow_days_series(meta.series):
                 sd_why, sd_in, sd_caps = snow_days_gate(t, now_ts, ext_bid, ext_ask)
@@ -50219,7 +50273,8 @@ class IncentiveMarketMaker:
             # listed combo gate: likewise last, outside the band by the tolerance
             if lcv_caps is not None:
                 mq = mort_cap_quotes(mq, *lcv_caps)
-            # snow-day gate: likewise last, SNOW_DAYS_RUNG_TOL_CENTS clear
+            # snow-day gate: likewise last, the band's edges (REST ON BOOK) or
+            # SNOW_DAYS_RUNG_TOL_CENTS clear
             if sd_caps is not None:
                 mq = mort_cap_quotes(mq, *sd_caps)
             # weekday-precipitation gate: likewise last, PRECIP_DAYS_RUNG_TOL_CENTS clear
@@ -54687,11 +54742,15 @@ class IncentiveMarketMaker:
                 + (" + any SNOW series on its contract" if SNOW_DAYS_AUTO else "")
                 + f" on snow_days_fair (last-10-season mean payout, every "
                 f"{SNOW_DAYS_REFRESH_SECS // 60}m), fail-closed (aside past a "
-                f"{SNOW_DAYS_TOL_CENTS}c band), rungs {SNOW_DAYS_RUNG_TOL_CENTS}c clear of the "
-                f"fair (never through it), leads "
-                f"{'on' if SNOW_DAYS_LEAD else 'off'}, x{SNOW_DAYS_SIZE_MULT:g}, 1-99c, "
-                + (f"in season while the writer's snow guard holds, out 00:00 ET of the "
-                   f"window's last day" if SNOW_DAYS_IN_SEASON
+                f"{SNOW_DAYS_TOL_CENTS}c band), "
+                + ("rungs rest on the book inside the band (its edges cap them)"
+                   if SNOW_DAYS_REST_ON_BOOK else
+                   f"rungs {SNOW_DAYS_RUNG_TOL_CENTS}c clear of the fair (never through it)")
+                + f", leads {'on' if SNOW_DAYS_LEAD else 'off'}, x{SNOW_DAYS_SIZE_MULT:g}, 1-99c, "
+                + (f"in season while the writer's snow guard holds, out 00:00 ET "
+                   + (f"{SNOW_DAYS_STOP_MONTHS} month(s) before the window's last day"
+                      if SNOW_DAYS_STOP_MONTHS else "of the window's last day")
+                   if SNOW_DAYS_IN_SEASON
                    else "out 00:00 ET of the window's first day")
                 + f", ttl {SNOW_DAYS_TTL_MIN}m")
         if PRECIP_DAYS_ENABLE:

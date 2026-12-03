@@ -382,7 +382,21 @@ class RuleStops(unittest.TestCase):
             got = self._run(t, dec1 + timedelta(days=2, hours=11), dec1)
         self.assertEqual(got, ("no", "out by rule: the snow-day season started "
                                      "(IMM_SNOW_DAYS_IN_SEASON=0)", dec1))
-        self.assertIsNone(up.rule_stop("KXSNOWDAYS", "KXSNOWDAYS-01DEC26-01APR27", None, None))
+        # in season the last month's stop is a rule too (Jack 2026-12-02: "until
+        # 1 month before season end"): a program from Mar 3 is out by rule
+        mar1 = datetime(2027, 3, 1, 5, tzinfo=timezone.utc)          # 00:00 EST
+        self.assertEqual(up.rule_stop("KXSNOWDAYS", "KXSNOWDAYS-01DEC26-01APR27", None, None),
+                         (mar1, "the snow-day season's last month"))
+        with mock.patch.object(up, "HORIZON_DAYS", 200):
+            got = self._run(t, mar1 + timedelta(days=2, hours=11), mar1)
+        self.assertEqual(got, ("no", "out by rule: the snow-day season's last month", mar1))
+        with mock.patch.object(imm, "SNOW_DAYS_STOP_MONTHS", 2):
+            self.assertEqual(up.rule_stop("KXSNOWDAYS", "KXSNOWDAYS-01DEC26-01APR27", None, None),
+                             (datetime(2027, 2, 1, 5, tzinfo=timezone.utc),
+                              "the snow-day season's last 2 months"))
+        # IMM_SNOW_DAYS_STOP_MONTHS=0: quoted to the last day, no rule
+        with mock.patch.object(imm, "SNOW_DAYS_STOP_MONTHS", 0):
+            self.assertIsNone(up.rule_stop("KXSNOWDAYS", "KXSNOWDAYS-01DEC26-01APR27", None, None))
 
     def test_rule_stop_leaves_a_fail_closed_gap_alone(self):
         # an unreadable week is a config gap (stood down), not a rule
