@@ -24369,7 +24369,10 @@ _index_touch_state: dict = {"snap": None, "mod": None}
 # the period's last 3.2 days, 69 markets at $1+ -- S&P lows bid 18c / offer 82c over the
 # walls (fairs 3-77c), Nasdaq lows 21-56c / 84-88c; the highs lead almost nowhere (the
 # book is tight or past the fair). IMM_INDEX_TOUCH_LEAD=0 keeps the gate without the leads.
-INDEX_TOUCH_LEAD = os.environ.get("IMM_INDEX_TOUCH_LEAD", "1") == "1"
+# OFF (Jack 2026-12-03: "dont lead"), ~10 minutes after it went live (00:47Z relaunch): the
+# family quotes at the book's reference under the gate's caps again, with the leads' event
+# room gone with them (the 1,000 net). IMM_INDEX_TOUCH_LEAD=1 turns it back on.
+INDEX_TOUCH_LEAD = os.environ.get("IMM_INDEX_TOUCH_LEAD", "0") == "1"
 
 
 def index_touch_series(series: str) -> bool:

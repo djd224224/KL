@@ -40632,6 +40632,8 @@ class TestIndexTouchLead(unittest.TestCase):
                    mock.patch.object(imm, "FAIR_LEAD_MODE", "on"),
                    mock.patch.object(imm, "LEVELS", [(0, 20)]),
                    mock.patch.object(imm, "JOIN_AHEAD_MODE", "off"),
+                   # (off by default since Jack 2026-12-03: "dont lead"; the kit on)
+                   mock.patch.object(imm, "INDEX_TOUCH_LEAD", True),
                    mock.patch.object(index_touch_fair, "release_window", lambda t: None)):
             p_.start()
             self.addCleanup(p_.stop)
@@ -40640,6 +40642,20 @@ class TestIndexTouchLead(unittest.TestCase):
         imm.SERIES_HOUR_MULTS = self._saved_hour_mults
         imm._index_touch_state.clear()
         imm._index_touch_state.update(self._saved)
+
+    def test_off_by_default(self):
+        # Jack 2026-12-03: "dont lead"
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("IMM_INDEX_TOUCH_LEAD", None)
+            src = open(imm.__file__, encoding="utf-8").read()
+        self.assertIn('INDEX_TOUCH_LEAD = os.environ.get("IMM_INDEX_TOUCH_LEAD", "0") == "1"', src)
+        with mock.patch.object(imm, "INDEX_TOUCH_LEAD", False):
+            for s_ in ("KXINXMAXMON", "KXINXMINMON", "KXNASDAQ100MAXMON", "KXNASDAQ100MINMON"):
+                self.assertFalse(imm.in_fair_lead_series(s_), s_)
+                self.assertFalse(imm.fair_lead_series(s_), s_)
+            # ...and the event's room is the plain cap again
+            with mock.patch.dict(imm.EVENT_PROGRAMMED_N, {self.EV: 26}):
+                self.assertEqual(imm.event_cap_contracts(self.EV), imm.MAX_EVENT_CONTRACTS)
 
     def _snap(self, **kw):
         now = time.time()
