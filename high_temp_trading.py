@@ -532,11 +532,15 @@ CITY_COORDS = dict(cities)
 #   Denver 16:05 UTC, Phoenix 17:05 UTC (no DST, so unchanged).
 # Summer is unchanged by construction; DST's return (2027-03-14) needs no
 # change. Only the cutoffs moved. The run-slot hours (the late-run start,
-# the evening base hours) stay on the CT clock, because the cron-job.org
-# triggers keep CT clock times: KXHIGH_runs starts were 10:04 / 12:04 UTC in
-# October and 11:04 / 13:04 UTC from 11/02 (05:04 / 07:04 CT both), evening
-# runs 19:02-23:02 CT. So in winter a morning order now rests 3 h (East) /
-# 4 h (the rest) from the 05:02 CT run instead of 4 h / 5 h. Kill switch:
+# the evening base hours) stay on the CT clock, because the evening
+# triggers keep CT clock times (a cron-job.org job on America/Chicago,
+# 19:02-23:02 CT). The morning triggers were on that clock too until
+# 2026-12-02 (KXHIGH_runs starts 10:04 / 12:04 UTC in October, 11:04 /
+# 13:04 UTC 11/02-12/02, 05:04 / 07:04 CT both); since then their own job
+# fires at 10:02 / 12:02 UTC all year (Jack: "move the morning triggers
+# earlier in winter too"; measured 10:04 / 12:04 UTC on 12/03). That is
+# 04:02 / 06:02 CST, so in winter a morning order rests 4 h (East) / 5 h
+# (the rest) from the first run, as in summer. Kill switch:
 # DAYOF_CUTOFF_CLOCK=local (repo variable KXHIGH_DAYOF_CUTOFF_CLOCK) puts
 # the local-clock cutoffs back without a deploy.
 # =====================================================================
@@ -581,13 +585,15 @@ DAYOF_MIN_LEAD_MIN = int(os.environ.get("DAYOF_MIN_LEAD_MIN", "20"))
 # variable is 0 for any run before 14:00 CT, so a trigger that fires just
 # after midnight CT is a "morning" run on the new day's markets and would
 # quote every city until the cutoffs -- EVENING_ENABLED does not stop it.
-# The hourly evening triggers run to 05:02 UTC (23:02 CST); if cron-job.org
-# holds them at fixed UTC, from 2027-03-14 that one fires at 00:02 CDT. The
-# earliest day run on record (KXHIGH_runs since 9/29) is 04:04 CST on 11/01,
-# and none of KXHIGH_orders' 159,054 orders (since 5/07) was placed
-# 00:00-03:59 CT. A
-# day run before DAYOF_EARLIEST_HOUR_CT trades nothing, exits without
-# cancelling or placing anything, and alerts DAYOF_TOO_EARLY.
+# The evening job is on America/Chicago (seen 2026-12-02), so its last
+# trigger stays 23:02 CT all year; the guard is the net if a job is ever
+# held at fixed UTC instead (05:02 UTC = 00:02 CDT from 2027-03-14). The
+# UTC morning job's earliest trigger, 10:02 UTC, is 04:02 CST and passes.
+# Before that job the earliest day run on record (KXHIGH_runs since 9/29)
+# was 04:04 CST on 11/01, and none of KXHIGH_orders' 159,054 orders (since
+# 5/07) was placed 00:00-03:59 CT. A day run before DAYOF_EARLIEST_HOUR_CT
+# trades nothing, exits without cancelling or placing anything, and alerts
+# DAYOF_TOO_EARLY.
 # DAYOF_EARLIEST_HOUR_CT=0 turns the guard off.
 DAYOF_EARLIEST_HOUR_CT = int(os.environ.get("DAYOF_EARLIEST_HOUR_CT", "4"))
 DAYOF_TOO_EARLY = variable == 0 and central_time.hour < DAYOF_EARLIEST_HOUR_CT

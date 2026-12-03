@@ -364,6 +364,17 @@ class EarlyRunGuardTest(unittest.TestCase):
             self.assertFalse(g["DAYOF_TOO_EARLY"], (d, hhmm))
             self.assertEqual(set(g["ACTIVE_CITIES"]), set(g["CITY_COORDS"]), (d, hhmm))
 
+    def test_the_utc_morning_triggers_trade_every_city_all_year(self):
+        # Since 2026-12-02 the morning job fires 10:02 / 12:02 UTC all year
+        # (job time zone UTC): 04:02 / 06:02 CST, 05:02 / 07:02 CDT. 10:02
+        # UTC in winter is the guard's tightest case: CT hour 4 passes.
+        for d in ((2026, 12, 3), (2027, 1, 15), (2027, 3, 15), (2027, 7, 1)):
+            for h in (10, 12):
+                g = run_block(ct_at_utc(*d, h, 2))
+                self.assertEqual((g["variable"], g["RUN_SLOT"]), (0, "morning"), (d, h))
+                self.assertFalse(g["DAYOF_TOO_EARLY"], (d, h))
+                self.assertEqual(set(g["ACTIVE_CITIES"]), set(g["CITY_COORDS"]), (d, h))
+
     def test_evenings_are_untouched(self):
         g = run_block(_real_datetime(2026, 11, 10, 23, 2), {"EVENING_ENABLED": "true"})
         self.assertFalse(g["DAYOF_TOO_EARLY"])
