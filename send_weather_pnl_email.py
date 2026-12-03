@@ -31,9 +31,13 @@ more expensively or cheaper? is any city doing poorly and should be adjusted?
 anything in our trading strategy need to be adjusted?"), one line each. If it
 cannot be built, one line says so and the email still goes.
 
-Layout: subject = yesterday | 7d | 30d; a scoreboard (yesterday / 7 / 30
-days); five lines of what happened; yesterday market by market; the last
-four weeks; cities worst first; notes.
+Layout: subject = yesterday | 7d | 30d; the day in one paragraph (the
+digest's Overall Summary, computed: Jack 2026-12-03 "Still keep the overall
+summary that's in the high temp digest"); a scoreboard (yesterday / 7 / 30
+days); four lines of what happened over 7 / 30 days; yesterday market by
+market; by fill hour and rain vs dry forecast (Jack, same day: "add by-hour
+cuts and rain/dry cuts since those are relevant"); the last four weeks;
+cities worst first; notes.
 
 Settlement: Kalshi settles KXHIGH at about 07:08 ET (East) to 10:07 ET
 (Pacific), so the task runs at 10:15 ET; a bot market of yesterday's not final
@@ -56,6 +60,7 @@ import os
 import re
 import smtplib
 import sys
+import textwrap
 import time
 from collections import defaultdict
 from email.mime.multipart import MIMEMultipart
@@ -199,31 +204,103 @@ def summarize(days: List[dt.date], per_day) -> dict:
 
 # ------------------------------------------------------------- what happened
 
-def _mkt(m: dict, why: bool) -> str:
+def _band_side(m: dict) -> str:
+    """Where the high landed against a between band: 'in the band' /
+    'above the band' / 'below the band'; '' for a tail or an unknown high."""
+    b = re.match(r"^(\d+)-(\d+)F$", m.get("band") or "")
+    a = m.get("actual")
+    if not b or a is None:
+        return ""
+    lo, hi = int(b.group(1)), int(b.group(2))
+    return "in the band" if lo <= a <= hi else ("above the band" if a > hi else "below the band")
+
+
+def _summary_mkt(m: dict, first: bool) -> str:
+    n = m["yes_ct"] + m["no_ct"]
     s = f"{city_name(m['city_abv'])} {band(m['band'])} {money(m['pnl'], sign=True)}"
-    if why and m.get("forecast") is not None and m.get("actual") is not None:
-        s += f" (fcst {m['forecast']:.1f}°, actual {m['actual']:.0f}°)"
-    return s
+    bits = [f"{ct(n)} @ {m['cost'] / n * 100:.1f}¢"] if n else []
+    if m.get("actual") is not None:
+        hi = f"{m['actual']:.0f}°"
+        if m.get("forecast") is not None:
+            hi += f" vs {m['forecast']:.1f}°" + (" forecast" if first else "")
+        side = _band_side(m)
+        bits.append(hi + (f", {side}" if side else ""))
+    return s + (f" ({'; '.join(bits)})" if bits else "")
+
+
+def overall_summary(s: dict, a: Optional[dict]) -> str:
+    """The day in one paragraph, as the evening digest's Overall Summary had
+    it (Jack 2026-12-03: "Still keep the overall summary that's in the high
+    temp digest"), every number computed: P&L on capital, won-lost, markets
+    filled out of bid, the highs against the morning forecast, the losses and
+    wins that made it, and one high that won one band and lost its
+    neighbour."""
+    y = s["yesterday"]
+    r = s["day_rows"][0]
+    ya, pend = r["agg"], r["pending"]
+    day = f"{y:%B} {y.day}"
+    if not ya:
+        return f"{day}: no settled trades" + (f"; {pend} market(s) not settled yet." if pend else ".")
+    W = (a or {}).get("windows") or {}
+    bids = (W.get(1) or {}).get("bids_all")
+    settled = [m for m in s["y_markets"] if m["status"] == "settled" and m["pnl"] is not None]
+    nc = len({m["city_abv"] for m in settled})
+    out = [f"{day} {'made' if ya['pnl'] >= 0 else 'lost'} {money(abs(ya['pnl']))} on {money(ya['cost'])} "
+           f"deployed ({ya['pnl'] / ya['cost'] * 100:+.1f}%): {ya['wins']} won, {ya['losses']} lost across "
+           f"{ya['mkts']} filled market{'s' if ya['mkts'] != 1 else ''} in {nc} cit{'ies' if nc != 1 else 'y'}"
+           + (f", out of {bids['markets']} markets bid across {bids['cities']} cities" if bids else "") + "."
+           + (f" {pend} more not settled yet." if pend else "")]
+    errs = (a or {}).get("errors_y") or []
+    if errs:
+        n, up = len(errs), sum(1 for e in errs if e["err"] >= 0)
+        mean = sum(e["err"] for e in errs) / n
+        cities = f"cit{'ies' if n != 1 else 'y'}"
+        if up >= 0.6 * n:
+            out.append(f"Highs ran warm: {up} of {n} {cities} came in at or above the morning forecast, "
+                       f"{drivers.deg(mean)} on average.")
+        elif up <= 0.4 * n:
+            out.append(f"Highs ran cool: {n - up} of {n} {cities} came in below the morning forecast, "
+                       f"{drivers.deg(mean)} on average.")
+        else:
+            out.append(f"Highs were mixed: {up} of {n} {cities} at or above the morning forecast, "
+                       f"{drivers.deg(mean)} on average.")
+    # the movers carry the forecast at the fills and the high from the CLI
+    mv = {m["ticker"]: m for m in (a or {}).get("movers", [])}
+    ms = sorted((dict(m, forecast=mv.get(m["ticker"], {}).get("forecast"),
+                      actual=m["actual"] if m.get("actual") is not None else mv.get(m["ticker"], {}).get("actual"))
+                 for m in settled), key=lambda m: m["pnl"])
+    for name, side in (("Lost", [m for m in ms if m["pnl"] < 0]),
+                       ("Won", [m for m in reversed(ms) if m["pnl"] >= 0])):
+        if not side:
+            continue
+        top, rest = side[:3], side[3:]
+        line = f"{name}: " + "; ".join(_summary_mkt(m, i == 0) for i, m in enumerate(top))
+        if rest:
+            line += (f"; and {len(rest)} smaller ({money(sum(m['pnl'] for m in rest), sign=True)})")
+        out.append(line + ".")
+    pairs = []
+    by_city = defaultdict(list)
+    for m in ms:
+        if _band_side(m):
+            by_city[m["city_abv"]].append(m)
+    for abv, cm in sorted(by_city.items()):
+        won = [m for m in cm if m["pnl"] > 0]
+        lost = [m for m in cm if m["pnl"] < 0]
+        if won and lost:
+            pairs.append(f"{city_name(abv)}'s {cm[0]['actual']:.0f}° won "
+                         + ", ".join(band(m["band"]) for m in won) + " and lost "
+                         + ", ".join(band(m["band"]) for m in lost))
+    if pairs:
+        out.append("Same high, both sides: " + "; ".join(pairs) + ".")
+    return " ".join(out)
 
 
 def headlines(s: dict, a: dict) -> List[Tuple[str, str]]:
-    """(label, one line) for yesterday, regions, forecasts, fills and what to
-    change -- Jack's five questions, short."""
+    """(label, one line) for regions, forecasts, fills and what to change --
+    Jack's 12/01 questions over 7 and 30 days, short (the day itself is the
+    overall summary)."""
     y, W = s["yesterday"], a["windows"]
     out = []
-    ya = s["day_rows"][0]["agg"]
-    if ya:
-        losers = [m for m in a["movers"] if m["pnl"] < 0][:3]
-        winners = [m for m in reversed(a["movers"]) if m["pnl"] > 0][:3]
-        e1 = W[1]["errors"]
-        line = (f"highs ran {drivers.deg(e1['mean'])} vs forecast. " if e1 else "")
-        if losers:
-            line += "Lost: " + "; ".join(_mkt(m, True) for m in losers) + ". "
-        if winners:
-            line += "Won: " + "; ".join(_mkt(m, False) for m in winners) + "."
-        out.append((f"{y:%b %d}", line.strip()))
-    else:
-        out.append((f"{y:%b %d}", "no settled trades."))
 
     parts = []
     for n in (7, 30):
@@ -284,18 +361,19 @@ def headlines(s: dict, a: dict) -> List[Tuple[str, str]]:
 
     tested = [c for c in a["cities"] if c["days"] >= drivers.MIN_TEST_DAYS and c["t"] is not None]
     flagged = [c for c in tested if c["sig"]]
-    buckets = [b for g in a["strategy"] for b in g]
+    buckets = [dict(b, label=_split_label(gi, b["key"])) for gi, g in enumerate(a["strategy"]) for b in g]
     sig = [b for b in buckets if b["sig"]]
     lean = [b for b in buckets if not b["sig"] and b["t"] is not None and abs(b["t"]) >= drivers.T_FLAG
             and b["days"] >= drivers.MIN_TEST_DAYS]
     if flagged or sig:
         line = ("beyond noise over 30 days (Benjamini-Hochberg 10%): " + "; ".join(
             [f"{city_name(c['key'])} {money(c['agg']['pnl'], sign=True)} (t {c['t']:+.1f})" for c in flagged]
-            + [f"{b['key']} {money(b['agg']['pnl'], sign=True)} (t {b['t']:+.1f})" for b in sig])
+            + [f"{b['label']} {money(b['agg']['pnl'], sign=True)} (t {b['t']:+.1f})" for b in sig])
             + ". Replay on the archived book before changing the bot.")
     elif tested:
         worst, best = tested[0], tested[-1]
-        line = (f"none -- no city ({len(tested)} tested) and no order-time or price split is beyond noise "
+        line = (f"none -- no city ({len(tested)} tested) and no order-time, price, fill-hour or rain/dry "
+                f"split is beyond noise "
                 f"over 30 days (Benjamini-Hochberg 10%). Worst city {city_name(worst['key'])} "
                 f"{money(worst['agg']['pnl'], sign=True)} (t {worst['t']:+.1f})"
                 + (f", best {city_name(best['key'])} {money(best['agg']['pnl'], sign=True)} "
@@ -303,9 +381,9 @@ def headlines(s: dict, a: dict) -> List[Tuple[str, str]]:
     else:
         line = "too few trading days to test."
     if lean and not sig:
-        line += " Leaning: " + "; ".join(f"{b['key']} (t {b['t']:+.1f})" for b in lean) + "."
+        line += " Leaning: " + "; ".join(f"{b['label']} (t {b['t']:+.1f})" for b in lean) + "."
     # one corner of the book, or all of it?
-    for group, name in zip(a["strategy"], ("order-time", "price")):
+    for group, name in zip(a["strategy"], SPLIT_NAMES):
         traded = [b for b in group if b["agg"] and b["days"] >= drivers.MIN_TEST_DAYS]
         if (len(traded) >= 2 and W[30]["pnl"] < 0
                 and all(b["agg"]["lost"] > b["agg"]["breakeven"] for b in traded)):
@@ -314,6 +392,16 @@ def headlines(s: dict, a: dict) -> List[Tuple[str, str]]:
             break
     out.append(("Changes", line))
     return out
+
+
+SPLIT_NAMES = ("order-time", "price", "fill-hour", "rain/dry")    # weather_pnl_drivers' strategy groups
+
+
+def _split_label(group: int, key: str) -> str:
+    if group == 2:
+        return {"day before": "fills the day before", "11 and later": "fills 11 ET and later",
+                "unknown": "fills at an unknown time", "00-04": "fills 00-04 ET"}.get(key, f"fills at {key} ET")
+    return key
 
 
 def market_rows(s: dict, a: Optional[dict]) -> List[dict]:
@@ -364,7 +452,9 @@ def notes(s: dict, a: Optional[dict], data: dict) -> Tuple[List[str], List[str]]
     info.append("P&L = this bot's own fills, each valued at how its market settled, after fees; settled "
                 "markets only. Hit = the band settled YES against our NO; break-even = 100 minus the "
                 "price paid. Highs vs forecast = the CLI high minus the morning run's vendor average. "
-                "Markout = the NO mid an hour after a fill minus the price paid.")
+                "Markout = the NO mid an hour after a fill minus the price paid."
+                + (" t = the 30 days' day-by-day t (days the row traded); * = beyond noise at "
+                   "Benjamini-Hochberg 10% within its table." if a and a.get("cuts") else ""))
     return warn, info
 
 
@@ -427,6 +517,38 @@ def week_rows(a: Optional[dict]) -> List[List[str]]:
                     drivers.deg(e["mean"]) if e else "-",
                     drivers.cents(f["markout"], sign=True) if f else "-"])
     return out if len(out) > 1 else []
+
+
+CUT_TITLES = {"hour": "By fill hour (ET)", "wx": "Rain vs dry forecast"}
+HOUR_SHOW = {"day before": "the day before", "11 and later": "11 and later", "unknown": "unknown"}
+
+
+def cut_rows_table(a: Optional[dict], which: str, y: dt.date) -> List[List[str]]:
+    """weather_pnl_drivers' cut rows: 30 days (P&L, contracts, cents a
+    contract, hit vs break-even, day-by-day t; * = beyond noise, BH 10%), then
+    7 days and yesterday's P&L."""
+    rows = ((a or {}).get("cuts") or {}).get(which) or []
+    out = [["Filled" if which == "hour" else "Forecast", "30 days", "Contracts", "Per ct",
+            "Hit (break-even)", "t", "7 days", f"{y:%b %d}"]]
+    for r in rows:
+        f = r[30]
+        label = HOUR_SHOW.get(r["key"], r["key"]) if which == "hour" else r["key"].replace(" forecast", "")
+        out.append([label, money(f["pnl"]) if f else "-", ct(f["contracts"]) if f else "-",
+                    f"{f['pnl'] / f['contracts'] * 100:+.1f}¢" if f else "-",
+                    f"{drivers.pct(f['lost'])} ({drivers.pct(f['breakeven'])})" if f else "-",
+                    (f"{r['t']:+.1f}" + ("*" if r["sig"] else "")) if r["t"] is not None else "-",
+                    money(r[7]["pnl"]) if r[7] else "-", money(r[1]["pnl"]) if r[1] else "-"])
+    return out if len(out) > 1 else []
+
+
+def cut_note(a: Optional[dict], which: str) -> str:
+    if which == "hour":
+        return "day-of cutoffs 14:05 UTC East + Louisville, 15:05 UTC the rest (09:05 / 10:05 ET in winter)"
+    m = (a or {}).get("wx_mult") or {}
+    note = "the order's rain flag (the run's NWS forecast mentions rain)"
+    if m.get(True) is not None and m.get(False) is not None and (m[True] != 1 or m[False] != 1):
+        note += f"; sized rain x{m[True]:g}, dry x{m[False]:g}"
+    return note
 
 
 def city_rows(s: dict) -> List[List[str]]:
@@ -511,14 +633,21 @@ def render_html(s: dict, a: Optional[dict], data: dict) -> str:
     mrows = market_rows(s, a)
     warn, info = notes(s, a, data)
     parts = [f'<div style="{FONT}">',
-             f'<p style="font-size:15px;margin:0 0 10px"><b>Weather bot (KXHIGH)</b> &mdash; market day '
-             f'{y:%a %b %d}</p>', sb_html]
+             f'<p style="font-size:15px;margin:0 0 8px"><b>Weather bot (KXHIGH)</b> &mdash; market day '
+             f'{y:%a %b %d}</p>',
+             f'<p style="margin:0 0 12px;line-height:1.45;max-width:760px">{escape(overall_summary(s, a))}</p>',
+             sb_html]
     if bullets:
         parts += [f'<p style="{H}"><b>What happened</b></p>', bullets]
     if mrows:
         parts += [f'<p style="{H}"><b>{y:%b %d} by market</b> <span style="color:#777">'
                   f'{escape(_filled_line(s, a))}</span></p>',
                   _html_table(mkt_table(mrows), _mkt_total(s, mrows))]
+    for which in ("hour", "wx"):
+        ct_ = cut_rows_table(a, which, y)
+        if ct_:
+            parts += [f'<p style="{H}"><b>{CUT_TITLES[which]}</b> <span style="color:#777">'
+                      f'{escape(cut_note(a, which))}</span></p>', _html_table(ct_)]
     wk = week_rows(a)
     if wk:
         parts += [f'<p style="{H}"><b>Last four weeks</b></p>', _html_table(wk)]
@@ -535,6 +664,7 @@ def render_html(s: dict, a: Optional[dict], data: dict) -> str:
 def render_text(s: dict, a: Optional[dict], data: dict) -> str:
     y = s["yesterday"]
     out = [f"WEATHER BOT (KXHIGH) - market day {y:%a %b %d}", "",
+           textwrap.fill(overall_summary(s, a), 100), "",
            _text_table([[t for t, _ in r] for r in scoreboard(s, a)])]
     if a:
         out += ["", "WHAT HAPPENED"] + [f"- {h}: {t}" for h, t in headlines(s, a)]
@@ -542,6 +672,10 @@ def render_text(s: dict, a: Optional[dict], data: dict) -> str:
     if mrows:
         out += ["", f"{y:%b %d} BY MARKET  {_filled_line(s, a)}",
                 _text_table(mkt_table(mrows), _mkt_total(s, mrows))]
+    for which in ("hour", "wx"):
+        ct_ = cut_rows_table(a, which, y)
+        if ct_:
+            out += ["", f"{CUT_TITLES[which].upper()} -- {cut_note(a, which)}", _text_table(ct_)]
     wk = week_rows(a)
     if wk:
         out += ["", "LAST FOUR WEEKS", _text_table(wk)]

@@ -34,8 +34,11 @@ days:
   only when it passes -- single-window city cuts have flipped twice before
   (Aug and Sep 2026 analyses).
 - Strategy: the same test on the ways the book splits -- when the order was
-  placed and filled, and the price paid. A bucket that passes is a candidate
-  to change, to be replayed before the bot is changed.
+  placed and filled, the price paid, the hour the fill came in (ET) and the
+  order's rain flag (is_wet, what the rain-day sizing keys on; Jack
+  2026-12-03: "add by-hour cuts and rain/dry cuts since those are
+  relevant"). A bucket that passes is a candidate to change, to be replayed
+  before the bot is changed.
 
 Every P&L figure is the email's own: the bot's fills valued by
 high_temp_digest_pnl.build()'s settlement result, so the section's totals tie
@@ -219,7 +222,7 @@ def bot_fills(days: List[dt.date], fills: Dict[dt.date, List[dict]], built: Dict
                 "pnl": pnl, "px": px, "lost_share": 1.0 - side_pays,
                 "model_lose": (None if yp is None else (float(yp) if side == "no" else 1.0 - float(yp))),
                 "forecast": o.get("forecast_avg"), "slot": o.get("run_slot") or "unknown",
-                "fill_et": et, "markout": mo})
+                "wet": o.get("is_wet"), "fill_et": et, "markout": mo})
     return rows
 
 
@@ -236,6 +239,33 @@ def when_bucket(r: dict) -> str:
     else:
         when = f"filled day-of {DAYOF_SPLIT_ET} ET or later"
     return f"{r['slot']} order, {when}"
+
+
+# the hour a fill came in (ET): the morning runs fire 05:02 / 07:02 ET in
+# winter (10:02 / 12:02 UTC), the day-of cutoffs are 09:05 ET (East +
+# Louisville) / 10:05 ET (the rest) in winter, 14:05 / 15:05 UTC all year
+HOUR_KEYS = ("day before", "00-04", "05", "06", "07", "08", "09", "10", "11 and later", "unknown")
+WX_KEYS = ("rain forecast", "dry forecast", "no rain flag")
+
+
+def hour_bucket(r: dict) -> str:
+    et = r["fill_et"]
+    if et is None:
+        return "unknown"
+    if et.date() < r["day"]:
+        return "day before"
+    if et.hour < 5:
+        return "00-04"
+    if et.hour >= 11:
+        return "11 and later"
+    return f"{et.hour:02d}"
+
+
+def wx_bucket(r: dict) -> str:
+    """The order's rain flag (KXHIGH_orders.is_wet: the run's NWS short
+    forecast for the city and day mentions rain), as the rain-day sizing and
+    its readout read it."""
+    return {True: "rain forecast", False: "dry forecast"}.get(r.get("wet"), "no rain flag")
 
 
 def price_bucket(r: dict) -> str:
@@ -331,8 +361,8 @@ def agg_bids(rows: List[dict]) -> Optional[dict]:
     if not rows:
         return None
     ms = [r["model"] for r in rows if r["model"] is not None]
-    return {"markets": len(rows), "yes": st.mean(r["yes"] for r in rows),
-            "model": st.mean(ms) if ms else None}
+    return {"markets": len(rows), "cities": len({hp.parse_ticker(r["ticker"])[0] for r in rows}),
+            "yes": st.mean(r["yes"] for r in rows), "model": st.mean(ms) if ms else None}
 
 
 # ------------------------------------------------------------- forecast vs actual
@@ -419,6 +449,36 @@ def agg_errors(rows: List[dict]) -> Optional[dict]:
             "sigma": st.mean(sig) if sig else None}
 
 
+# ------------------------------------------------------------- cuts
+
+def cut_rows(fills: List[dict], days: List[dt.date], key: Callable[[dict], str], order: Iterable[str],
+             tested: List[dict]) -> List[dict]:
+    """One row per bucket in `order` that traded in the 30 days: agg_fills()
+    for yesterday, 7 and 30 days, and the 30 days' day-by-day t and BH pass
+    (tested_buckets())."""
+    t = {b["key"]: b for b in tested}
+    out = []
+    for k in order:
+        if k not in t:
+            continue
+        row = {"key": k, "t": t[k]["t"], "sig": t[k]["sig"], "days": t[k]["days"]}
+        for n in WINDOWS:
+            ds = set(days[:n])
+            row[n] = agg_fills([r for r in fills if r["day"] in ds and key(r) == k])
+        out.append(row)
+    return out
+
+
+def wx_mults(orders: Dict[str, dict], day: dt.date) -> Dict[bool, float]:
+    """The rain / dry size multiplier the day's orders logged (wx_size_mult,
+    the most common per flag); empty before the rain-day sizing."""
+    by = defaultdict(lambda: defaultdict(int))
+    for o in orders.values():
+        if ticker_day(o.get("market_ticker") or "") == day and o.get("is_wet") is not None                 and o.get("wx_size_mult") is not None:
+            by[bool(o["is_wet"])][float(o["wx_size_mult"])] += 1
+    return {w: max(c.items(), key=lambda kv: kv[1])[0] for w, c in by.items()}
+
+
 # ------------------------------------------------------------- the analysis
 
 def analyze(days: List[dt.date], per_day, built: Dict[dt.date, dict], inputs: dict) -> dict:
@@ -478,7 +538,10 @@ def analyze(days: List[dt.date], per_day, built: Dict[dt.date, dict], inputs: di
         a = agg_errors(rs)
         if a and a["t"] is not None:
             bias_t[abv] = a
-    strategy = (tested_buckets(f30, when_bucket), tested_buckets(f30, price_bucket))
+    strategy = (tested_buckets(f30, when_bucket), tested_buckets(f30, price_bucket),
+                tested_buckets(f30, hour_bucket), tested_buckets(f30, wx_bucket))
+    cuts = {"hour": cut_rows(fills, days, hour_bucket, HOUR_KEYS, strategy[2]),
+            "wx": cut_rows(fills, days, wx_bucket, WX_KEYS, strategy[3])}
 
     # trend: 7-day blocks
     trend = []
@@ -503,7 +566,8 @@ def analyze(days: List[dt.date], per_day, built: Dict[dt.date, dict], inputs: di
         movers.append(dict(m, actual=actual, forecast=(f[0] / f[1]) if f and f[1] else None))
     movers.sort(key=lambda m: m["pnl"])
     return {"days": days, "yesterday": y, "windows": win, "cities": cities, "bias": bias_t,
-            "strategy": strategy, "trend": trend, "movers": movers,
+            "strategy": strategy, "cuts": cuts, "wx_mult": wx_mults(inputs["orders"], y),
+            "errors_y": [r for r in errs if r["day"] == y], "trend": trend, "movers": movers,
             "fills_total": sum(r["pnl"] for r in fills),
             "markets_total": sum(m["pnl"] for m in markets)}
 
@@ -573,7 +637,7 @@ def fetch_inputs(days: List[dt.date], fills: Dict[dt.date, List[dict]],
     orders = {}
     for r in query(f"""
             WITH o AS (
-              SELECT client_order_id, market_ticker, run_slot, run_date, yes_prob, fair_no_cents
+              SELECT client_order_id, market_ticker, run_slot, run_date, yes_prob, fair_no_cents, is_wet, wx_size_mult
               FROM {ds}.KXHIGH_orders`
               WHERE created_at BETWEEN DATETIME(DATE_SUB(@s, INTERVAL 3 DAY)) AND DATETIME(DATE_ADD(@e, INTERVAL 2 DAY))
               QUALIFY ROW_NUMBER() OVER (PARTITION BY client_order_id ORDER BY created_at DESC) = 1),

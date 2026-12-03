@@ -34,9 +34,9 @@ def settlement(ticker, result, revenue, yes_cost, no_cost):
             "fee_cost_dollars": 0}
 
 
-def order(ticker, slot, yes_prob, fc, lo, hi):
+def order(ticker, slot, yes_prob, fc, lo, hi, wet=None, mult=None):
     return {"market_ticker": ticker, "run_slot": slot, "yes_prob": yes_prob, "forecast_avg": fc,
-            "low_range": lo, "high_range": hi}
+            "low_range": lo, "high_range": hi, "is_wet": wet, "wx_size_mult": mult}
 
 
 def run(day, hour_ct, fc, abv="NY", sigma=2.0, days_before=0):
@@ -63,8 +63,8 @@ class Fixture:
                                           settlement(MIA, "YES", 0, 0, 10.15),
                                           settlement(BOS, "YES", 100, 30, 0)],
                              {"NY": ("New York City", 52), "TBOS": ("Boston", 41)}, {}, {"i"})}
-        orders = {"oa": order(NY, "morning", 0.30, 54.0, 54.5, 56.5),
-                  "ob": order(MIA, "evening", 0.40, 79.0, 78.5, 80.5),
+        orders = {"oa": order(NY, "morning", 0.30, 54.0, 54.5, 56.5, wet=False, mult=0.75),
+                  "ob": order(MIA, "evening", 0.40, 79.0, 78.5, 80.5, wet=True, mult=1.25),
                   "oc": order(LAX, "morning", 0.20, 72.0, 69.5, 71.5),
                   "x1": order(CHI, "morning", 0.25, 44.0, 44.5, 46.5),
                   "x2": order(DEN, "morning", 0.10, 55.0, 59.5, 61.5)}
@@ -120,13 +120,28 @@ class TestFills(unittest.TestCase, Fixture):
     def test_yesterdays_movers_carry_the_forecast_at_our_fills(self):
         ms = {m["ticker"]: m for m in self.a["movers"]}
         self.assertEqual(ms[MIA]["forecast"], 79.0)
-        self.assertEqual(W._mkt(ms[MIA], True), "Miami 79-80° -$10.15 (fcst 79.0°, actual 80°)")
+        self.assertEqual(ms[MIA]["actual"], 80)            # from the CLI: the build had no MIA high
 
     def test_regions(self):
         regs = {r["region"]: r for r in self.a["windows"][7]["regions"]}
         self.assertAlmostEqual(regs["Northeast"]["pnl"], 12.10)
         self.assertAlmostEqual(regs["Southeast"]["pnl"], -10.15)
         self.assertEqual(self.a["windows"][7]["regions"][0]["region"], "Southeast")   # worst first
+
+
+class TestBuckets(unittest.TestCase):
+
+    def test_fill_hour_and_rain_flag(self):
+        def r(h, m=0, day_before=False, wet=None):
+            d = Y - dt.timedelta(days=1) if day_before else Y
+            return {"day": Y, "wet": wet,
+                    "fill_et": dt.datetime(d.year, d.month, d.day, h, m, tzinfo=D.ET)}
+        self.assertEqual([D.hour_bucket(r(h)) for h in (0, 4, 5, 9, 10, 11, 15)],
+                         ["00-04", "00-04", "05", "09", "10", "11 and later", "11 and later"])
+        self.assertEqual(D.hour_bucket(r(23, day_before=True)), "day before")
+        self.assertEqual(D.hour_bucket({"day": Y, "fill_et": None}), "unknown")
+        self.assertEqual([D.wx_bucket(r(9, wet=w)) for w in (True, False, None)],
+                         ["rain forecast", "dry forecast", "no rain flag"])
 
 
 class TestForecasts(unittest.TestCase):
@@ -200,12 +215,31 @@ class TestRendering(unittest.TestCase, Fixture):
         self.a = D.analyze(DAYS, self.per_day, self.built, self.inputs)
         self.s = W.summarize(DAYS, self.per_day)
 
+    def test_the_overall_summary(self):
+        self.assertEqual(
+            W.overall_summary(self.s, self.a),
+            "November 29 made $1.95 on $18.05 deployed (+10.8%): 1 won, 1 lost across 2 filled markets "
+            "in 2 cities, out of 4 markets bid across 4 cities. 1 more not settled yet. "
+            # NY 52 vs the 07:02 run's 50.5: the only city with a morning forecast
+            "Highs ran warm: 1 of 1 city came in at or above the morning forecast, +1.5°F on average. "
+            "Lost: Miami 79-80° -$10.15 (25 @ 40.6¢; 80° vs 79.0° forecast, in the band). "
+            "Won: New York 55-56° +$12.10 (20 @ 39.5¢; 52° vs 54.0° forecast, below the band).")
+
+    def test_the_cuts_by_fill_hour_and_rain_flag(self):
+        # NY filled 08:00 ET on the day off a dry order, MIA 22:00 ET the evening before off a rain one
+        self.assertEqual(W.cut_rows_table(self.a, "hour", Y), [
+            ["Filled", "30 days", "Contracts", "Per ct", "Hit (break-even)", "t", "7 days", "Nov 29"],
+            ["the day before", "-$10.15", "25", "-40.6¢", "100% (59%)", "-", "-$10.15", "-$10.15"],
+            ["08", "$12.10", "20", "+60.5¢", "0% (60%)", "-", "$12.10", "$12.10"]])
+        self.assertEqual([r[:2] for r in W.cut_rows_table(self.a, "wx", Y)[1:]],
+                         [["rain", "-$10.15"], ["dry", "$12.10"]])
+        self.assertEqual(self.a["wx_mult"], {True: 1.25, False: 0.75})
+        self.assertIn("sized rain x1.25, dry x0.75", W.cut_note(self.a, "wx"))
+        self.assertIn(">By fill hour (ET)<", W.render_html(self.s, self.a, {}))
+
     def test_what_happened_answers_each_question(self):
         f = dict(W.headlines(self.s, self.a))
-        self.assertEqual(list(f), ["Nov 29", "Regions", "Forecasts", "Fills", "Changes"])
-        # NY 52 vs the 07:02 run's 50.5: the only city with a forecast
-        self.assertEqual(f["Nov 29"], "highs ran +1.5°F vs forecast. Lost: Miami 79-80° -$10.15 "
-                                      "(fcst 79.0°, actual 80°). Won: New York 55-56° +$12.10.")
+        self.assertEqual(list(f), ["Regions", "Forecasts", "Fills", "Changes"])
         self.assertEqual(f["Regions"], "7 days worst Southeast -$10.15 (0 of 1 won); 30 days worst "
                                        "Southeast -$10.15 (0 of 1 won); 30 days best Northeast +$12.10.")
         self.assertIn("paid 40.1¢ a contract over 30 days, 40.1¢ on Nov 29. 56% of contracts were on "
@@ -216,7 +250,8 @@ class TestRendering(unittest.TestCase, Fixture):
     def test_text_is_ascii_and_the_page_carries_the_sections(self):
         t = W.render_text(self.s, self.a, {})
         t.encode("ascii")
-        for x in ("WHAT HAPPENED", "NOV 29 BY MARKET", "LAST FOUR WEEKS", "CITIES"):
+        for x in ("WHAT HAPPENED", "NOV 29 BY MARKET", "BY FILL HOUR (ET)", "RAIN VS DRY FORECAST",
+                  "LAST FOUR WEEKS", "CITIES"):
             self.assertIn(x, t.upper())
         h = W.render_html(self.s, self.a, {})
         for x in ("What happened", "Nov 29 by market", "Last four weeks", "Cities",

@@ -85,6 +85,23 @@ class TestEmail(unittest.TestCase):
         self.assertEqual(sb["Contracts @ avg NO price"][0], "45 @ 40.1¢")
         self.assertEqual(sb["Return on cost"][2], f"{7.95 / (18.05 + 4.0) * 100:+.1f}%")
 
+    def test_the_summary_without_the_analysis(self):
+        self.assertEqual(W.overall_summary(self.s, None),
+                         "November 29 made $1.95 on $18.05 deployed (+10.8%): 1 won, 1 lost across 2 filled "
+                         "markets in 2 cities. 1 more not settled yet. Lost: Miami 79-80° -$10.15 (25 @ 40.6¢). "
+                         "Won: New York 55-56° +$12.10 (20 @ 39.5¢).")
+        self.assertTrue(W.render_text(self.s, None, {}).split("\n")[2].startswith("November 29 made $1.95"))
+        s = W.summarize(DAYS, W.split_days(DAYS, {}))
+        self.assertEqual(W.overall_summary(s, None), "November 29: no settled trades.")
+
+    def test_a_high_that_wins_one_band_and_loses_its_neighbour(self):
+        sa = [{"ticker": t, "owner": "bot", "status": "settled", "city_abv": "TSATX", "band": b,
+               "actual": 74, "pnl": p, "yes_ct": 0.0, "no_ct": 10.0, "cost": 5.0}
+              for t, b, p in (("A", "72-73F", 5.0), ("B", "74-75F", -5.0))]
+        s = dict(self.s, y_markets=sa, day_rows=[{"agg": W.agg(sa), "pending": 0, "cities": 1}])
+        self.assertTrue(W.overall_summary(s, None).endswith(
+            "Same high, both sides: San Antonio's 74° won 72-73° and lost 74-75°."))
+
     def test_the_imms_fills_are_named_not_counted(self):
         warn, info = W.notes(self.s, None, {})
         self.assertTrue(any("The IMM's KXHIGH quoting on the same account (1 fill on Nov 29)" in n
