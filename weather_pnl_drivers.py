@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""What drove the weather bot's P&L: the "What drove it" section at the top of
-the daily weather P&L email (send_weather_pnl_email.py).
+"""What drove the weather bot's P&L: the analysis behind the "What happened"
+lines, the week-by-week table and the forecast / fill columns of the morning
+weather email (send_weather_pnl_email.py).
 
 Jack 2026-12-01, on "Weather P&L Nov 30: $142.41 | 30d -$491.12": "email
 should summarize what happened the past day/week/month that drove the
@@ -40,12 +41,16 @@ Every P&L figure is the email's own: the bot's fills valued by
 high_temp_digest_pnl.build()'s settlement result, so the section's totals tie
 to the email's tables to the cent.
 
-No I/O in analyze() and the renderers; fetch_inputs() does the reads, through
-the query function the email passes in.
+No I/O in analyze(); fetch_inputs() does the reads, through
+the query function the email passes in. For the newest market days, which
+BigQuery's evening load (GitHub Actions) may not have reached by the morning,
+the email passes the CLI highs and fills it read from Kalshi: the highs as
+extra_actuals, the fills' ids as api_fill_ids (their markouts are read from
+KXHIGH_orderbook_log by ticker, which the live logger writes).
 """
 import datetime as dt
-import html
 import math
+import re
 import statistics as st
 from collections import defaultdict
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
@@ -102,7 +107,7 @@ def money(v: float, sign: bool = False) -> str:
 
 
 def deg(v: Optional[float]) -> str:
-    return "-" if v is None else f"{v:+.1f}°F"
+    return "-" if v is None else f"{round(v, 1) + 0.0:+.1f}°F"     # + 0.0: no "-0.0"
 
 
 def pct(v: Optional[float]) -> str:
@@ -110,7 +115,10 @@ def pct(v: Optional[float]) -> str:
 
 
 def cents(v: Optional[float], sign: bool = False) -> str:
-    return "-" if v is None else (f"{v:+.1f}¢" if sign else f"{v:.1f}¢")
+    if v is None:
+        return "-"
+    v = round(v, 1) + 0.0                                          # no "-0.0"
+    return f"{v:+.1f}¢" if sign else f"{v:.1f}¢"
 
 
 def ticker_day(ticker: str) -> Optional[dt.date]:
@@ -500,342 +508,11 @@ def analyze(days: List[dt.date], per_day, built: Dict[dt.date, dict], inputs: di
             "markets_total": sum(m["pnl"] for m in markets)}
 
 
-# ------------------------------------------------------------- the findings
-
-def _cityname(abv: str) -> str:
-    from send_weather_pnl_email import city_name
-    return city_name(abv)
-
-
-def _band(m: dict) -> str:
-    return m["band"].replace("-", "–").replace("F", "°")
-
-
-def _mover(m: dict) -> str:
-    bits = []
-    if m.get("forecast") is not None:
-        bits.append(f"forecast {m['forecast']:.1f}°")
-    if m.get("actual") is not None:
-        a = f"actual {m['actual']}°"
-        if m["pnl"] < 0:
-            a += " landed in the band" if m["band"][0].isdigit() else " landed on that side"
-        bits.append(a)
-    return (f"{_cityname(m['city_abv'])} {_band(m)} {money(m['pnl'], sign=True)}"
-            + (f" ({', '.join(bits)})" if bits else ""))
-
-
-def _window_name(n: int, y: dt.date) -> str:
-    return f"{y:%b %d}" if n == 1 else f"last {n} days"
-
-
-def findings(a: dict) -> List[Tuple[str, str]]:
-    """(heading, sentence) pairs, the section's bullets; plain text."""
-    y, W = a["yesterday"], a["windows"]
-    out = []
-
-    # yesterday
-    w1 = W[1]
-    if w1["mkts"]:
-        losers = [m for m in a["movers"] if m["pnl"] < 0][:3]
-        winners = [m for m in reversed(a["movers"]) if m["pnl"] > 0][:3]
-        s = f"{money(w1['pnl'], sign=True)}, {w1['won']} of {w1['mkts']} markets won."
-        if winners:
-            s += " Best: " + "; ".join(_mover(m) for m in winners) + "."
-        if losers:
-            s += " Worst: " + "; ".join(_mover(m) for m in losers) + "."
-        out.append((f"{y:%b %d}", s))
-    else:
-        out.append((f"{y:%b %d}", "no settled trades."))
-
-    # regions
-    parts = []
-    for n in (7, 30):
-        regs = W[n]["regions"]
-        if not regs:
-            continue
-        lo, hi = regs[0], regs[-1]
-        p = (f"{_window_name(n, y)}: worst {lo['region']} {money(lo['pnl'], sign=True)} "
-             f"({lo['won']} of {lo['mkts']} won; highs there {deg(lo['err'])} vs forecast)")
-        if hi is not lo and hi["pnl"] > 0:
-            p += (f", best {hi['region']} {money(hi['pnl'], sign=True)} "
-                  f"({hi['won']} of {hi['mkts']} won; {deg(hi['err'])})")
-        parts.append(p)
-    if parts:
-        out.append(("Regions", "; ".join(parts) + "."))
-
-    # actual vs forecast
-    e30, e7, e1 = W[30]["errors"], W[7]["errors"], W[1]["errors"]
-    if e30:
-        t = e30["t"] or 0.0
-        word = ("warmer than" if e30["mean"] > 0 else "colder than") if abs(t) >= T_FLAG else "in line with"
-        s = (f"highs ran {word} the forecast: {deg(e30['mean'])} on average across all cities over 30 days "
-             f"(t {t:+.1f} over {e30['days']} days)")
-        s += f", {deg(e7['mean'])} over 7 days" if e7 else ""
-        s += f", {deg(e1['mean'])} on {y:%b %d}" if e1 else ""
-        s += "."
-        if e30["mean_corr"] is not None:
-            s += (f" The bot's 14-day bias correction (replayed) takes the 30-day miss to "
-                  f"{deg(e30['mean_corr'])}.")
-        if e30["sigma"]:
-            s += (f" Typical miss {e30['rmse']:.1f}°F (RMSE) vs the {e30['sigma']:.1f}°F σ the model prices with"
-                  + (" -- the model's spread is wider than the real one." if e30["rmse"] < e30["sigma"] - 0.2 else
-                     " -- the real spread is wider than the model's." if e30["rmse"] > e30["sigma"] + 0.2 else ".")
-                  )
-        biased = sorted(((abv, b) for abv, b in a["bias"].items() if abs(b["t"]) >= 3),
-                        key=lambda kv: -abs(kv[1]["mean"]))[:3]
-        if biased:
-            s += " Cities most off: " + ", ".join(
-                f"{_cityname(abv)} {deg(b['mean'])} (t {b['t']:+.1f}"
-                + (f"; {deg(b['mean_corr'])} after the correction" if b["mean_corr"] is not None else "") + ")"
-                for abv, b in biased) + "."
-        out.append(("Actual vs forecast", s))
-
-    # fill prices
-    f1, f7, f30 = W[1]["fills"], W[7]["fills"], W[30]["fills"]
-    if f30:
-        s = f"paid {cents(f30['avg_px'])} a contract over 30 days"
-        if f7:
-            s += f", {cents(f7['avg_px'])} over 7"
-        if f1:
-            s += f", {cents(f1['avg_px'])} on {y:%b %d}"
-        if f1 or f7:
-            recent = (f1 or f7)["avg_px"]
-            s += (" -- cheaper lately" if recent < f30["avg_px"] - 1 else
-                  " -- dearer lately" if recent > f30["avg_px"] + 1 else " -- about the same")
-        s += "."
-        if f30["markout"] is not None:
-            s += (f" An hour after our fills the NO mid was {cents(f30['markout'], sign=True)} vs what we paid "
-                  f"(30 days" + (f"; {cents(f7['markout'], sign=True)} over 7" if f7 and f7["markout"] is not None else "")
-                  + ("; negative = the price moved against us after we were filled)." if f30["markout"] < 0
-                     else "; positive = we bought below where it went).")
-                  )
-        out.append(("Fill prices", s))
-
-    # which bands fill
-    bf, bu = W[30]["bids_filled"], W[30]["bids_unfilled"]
-    if f30:
-        s = (f"over 30 days {pct(f30['lost'])} of our contracts were on bands that settled YES; at "
-             f"{cents(f30['avg_px'])} paid we break even below {pct(f30['breakeven'])}"
-             + (f". The model priced them at {pct(f30['model'])}" if f30["model"] is not None else "") + ".")
-        if bf and bu:
-            s += (f" Bands that filled hit {pct(bf['yes'])} of the time (model {pct(bf['model'])}); bands we bid on "
-                  f"that never filled hit {pct(bu['yes'])} (model {pct(bu['model'])}).")
-            ba = W[30]["bids_all"]
-            if ba and ba["model"] is not None:
-                s += (f" Across all {ba['markets']:,} bands bid the model said {pct(ba['model'])} and "
-                      f"{pct(ba['yes'])} hit.")
-            if bf["yes"] - bu["yes"] >= 0.15 and bf["model"] is not None and bf["yes"] > bf["model"] + 0.1:
-                s += (" The fills are adverse-selected: we get filled on the bands the market has moved toward, "
-                      "and the market is right more often than the model.")
-        out.append(("Which bands fill", s))
-
-    # cities
-    tested = [c for c in a["cities"] if c["days"] >= MIN_TEST_DAYS and c["t"] is not None]
-    flagged = [c for c in tested if c["sig"]]
-    if flagged:
-        s = "beyond noise over 30 days (day-by-day t, Benjamini-Hochberg 10%): " + "; ".join(
-            f"{_cityname(c['key'])} {money(c['agg']['pnl'], sign=True)} (t {c['t']:+.1f}, {c['days']} days"
-            + (f", highs {deg(c['err']['mean'])} vs forecast" if c.get("err") else "") + ")"
-            for c in flagged) + "."
-    elif tested:
-        worst, best = tested[0], tested[-1]
-        s = (f"no city's 30 days is beyond noise ({len(tested)} tested day by day, Benjamini-Hochberg 10%), "
-             f"so no city change is indicated. Worst {_cityname(worst['key'])} "
-             f"{money(worst['agg']['pnl'], sign=True)} (t {worst['t']:+.1f})")
-        if best["agg"]["pnl"] > 0:
-            s += f", best {_cityname(best['key'])} {money(best['agg']['pnl'], sign=True)} (t {best['t']:+.1f})"
-        s += "."
-    else:
-        s = "too few trading days to test."
-    out.append(("Cities", s))
-
-    # strategy
-    buckets = [b for group in a["strategy"] for b in group]
-    sig = [b for b in buckets if b["sig"]]
-    lean = [b for b in buckets if not b["sig"] and b["t"] is not None and abs(b["t"]) >= T_FLAG
-            and b["days"] >= MIN_TEST_DAYS]
-    if sig:
-        s = "beyond noise over 30 days: " + "; ".join(
-            f"{b['key']} {money(b['agg']['pnl'], sign=True)} (t {b['t']:+.1f}, {b['days']} days)" for b in sig)
-        s += ". A candidate to change -- replay it on the archived book before changing the bot."
-    else:
-        s = "no split of the book (order slot and fill time, price paid) is beyond noise over 30 days"
-        if lean:
-            s += "; leaning: " + "; ".join(
-                f"{b['key']} {money(b['agg']['pnl'], sign=True)} (t {b['t']:+.1f})" for b in lean)
-        s += "."
-    # is the loss one corner of the book or all of it?
-    for group, name in zip(a["strategy"], ("order slot and fill time", "price paid")):
-        traded = [b for b in group if b["agg"] and b["days"] >= MIN_TEST_DAYS]
-        over = [b for b in traded if b["agg"]["lost"] > b["agg"]["breakeven"]]
-        if len(traded) >= 2 and len(over) == len(traded) and W[30]["pnl"] < 0:
-            s += (f" By {name}, every split ({len(traded)}) hit above its break-even: the loss runs through "
-                  "the whole book, not one corner of it.")
-            break
-    out.append(("Strategy", s))
-    if abs(a["fills_total"] - a["markets_total"]) >= 0.05:
-        out.append(("Data check", f"the fills here sum to {money(a['fills_total'], sign=True)} and the email's "
-                                  f"markets to {money(a['markets_total'], sign=True)}: the split above is "
-                                  "missing fills."))
-    return out
-
-
-# ------------------------------------------------------------- rendering
-
-TD = "padding:3px 10px;text-align:right;border-bottom:1px solid #eee;vertical-align:top;"
-TH = "padding:5px 10px;text-align:right;border-bottom:2px solid #333;"
-
-
-def _color(v: Optional[float]) -> str:
-    if v is None or round(v, 2) == 0:
-        return "#555"
-    return "#1a7f37" if v > 0 else "#cf222e"
-
-
-def key_rows(a: dict) -> List[Tuple[str, List[Tuple[str, Optional[float]]]]]:
-    """(label, [(text, value for color) per window]) -- one table, both renderers."""
-    W = a["windows"]
-    rows = []
-
-    def cells(fn):
-        return [fn(W[n]) for n in WINDOWS]
-
-    rows.append(("P&L", cells(lambda w: (money(w["pnl"], sign=True), w["pnl"]))))
-    rows.append(("Markets won-lost", cells(lambda w: (f"{w['won']}-{w['mkts'] - w['won']}", None))))
-    rows.append(("Avg NO price paid", cells(lambda w: (
-        f"{cents(w['fills']['avg_px'])} on {w['fills']['contracts']:,.0f} ct" if w["fills"] else "-", None))))
-    rows.append(("Contracts on bands that hit (break-even)", cells(lambda w: (
-        f"{pct(w['fills']['lost'])} ({pct(w['fills']['breakeven'])})" if w["fills"] else "-",
-        (w["fills"]["breakeven"] - w["fills"]["lost"]) if w["fills"] else None))))
-    rows.append(("Model's P(hit) for them", cells(lambda w: (
-        pct(w["fills"]["model"]) if w["fills"] else "-", None))))
-    rows.append(("Bands bid, never filled: hit (model)", cells(lambda w: (
-        f"{pct(w['bids_unfilled']['yes'])} ({pct(w['bids_unfilled']['model'])}) of {w['bids_unfilled']['markets']}"
-        if w["bids_unfilled"] else "-", None))))
-    rows.append(("NO mid 1h after our fill vs price paid", cells(lambda w: (
-        cents(w["fills"]["markout"], sign=True) if w["fills"] else "-",
-        w["fills"]["markout"] if w["fills"] else None))))
-    rows.append(("Highs vs forecast, all cities", cells(lambda w: (
-        deg(w["errors"]["mean"]) if w["errors"] else "-", None))))
-    rows.append(("...after the bot's bias correction", cells(lambda w: (
-        deg(w["errors"]["mean_corr"]) if w["errors"] else "-", None))))
-    rows.append(("Forecast miss RMSE (model σ)", cells(lambda w: (
-        f"{w['errors']['rmse']:.1f}°F ({w['errors']['sigma']:.1f})" if w["errors"] and w["errors"]["sigma"]
-        else "-", None))))
-    return rows
-
-
-def trend_rows(a: dict) -> List[List[str]]:
-    out = []
-    for b in a["trend"]:
-        f, e, u = b["fills"], b["errors"], b["unfilled"]
-        out.append([f"{b['first']:%b %d}–{b['last']:%b %d}", money(b["pnl"], sign=True),
-                    cents(f["avg_px"]) if f else "-",
-                    f"{pct(f['lost'])} ({pct(f['breakeven'])})" if f else "-",
-                    pct(f["model"]) if f else "-",
-                    pct(u["yes"]) if u else "-",
-                    cents(f["markout"], sign=True) if f else "-",
-                    deg(e["mean"]) if e else "-"])
-    return out
-
-
-TREND_HEAD = ["Market days", "P&L", "Avg price", "Hit (break-even)", "Model", "Unfilled hit",
-              "1h markout", "Highs vs fcst"]
-
-
-def strategy_rows(a: dict) -> List[List[str]]:
-    out = []
-    order = {label: i for i, label in enumerate(
-        ["filled the day before", f"filled day-of before {DAYOF_SPLIT_ET} ET",
-         f"filled day-of {DAYOF_SPLIT_ET} ET or later", "time unknown"]
-        + [f"price {label}" for _, _, label in PRICE_BANDS])}
-
-    def rank(b):
-        slot, _, when = b["key"].partition(" order, ")
-        return (slot if when else "", order.get(when or b["key"], 99))
-
-    for group in a["strategy"]:
-        for b in sorted(group, key=rank):
-            g = b["agg"]
-            verdict = ("beyond noise" if b["sig"] else
-                       "leaning" if b["t"] is not None and abs(b["t"]) >= T_FLAG and b["days"] >= MIN_TEST_DAYS
-                       else "noise" if b["t"] is not None and b["days"] >= MIN_TEST_DAYS else "too few days")
-            out.append([b["key"], money(g["pnl"], sign=True), f"{g['contracts']:,.0f}",
-                        f"{g['pnl'] / g['contracts'] * 100:+.1f}¢",
-                        f"{pct(g['lost'])} ({pct(g['breakeven'])})",
-                        str(b["days"]), "-" if b["t"] is None else f"{b['t']:+.1f}", verdict])
-    return out
-
-
-STRATEGY_HEAD = ["30 days, by", "P&L", "Contracts", "Per ct", "Hit (break-even)", "Days", "t", "Verdict"]
-
-
-def _table_html(head: List[str], rows: List[List[str]]) -> str:
-    h = "".join(f'<th style="{TH}{"text-align:left" if i == 0 else ""}">{html.escape(x)}</th>'
-                for i, x in enumerate(head))
-    b = ""
-    for r in rows:
-        b += "<tr>" + "".join(
-            f'<td style="{TD}{"text-align:left;white-space:nowrap" if i == 0 else ""}'
-            f'{"color:#cf222e" if x.startswith("-$") else "color:#1a7f37" if x.startswith("+$") else ""}">'
-            f'{html.escape(x)}</td>'
-            for i, x in enumerate(r)) + "</tr>"
-    return f'<table style="border-collapse:collapse;margin:4px 0 12px">{"<tr>" + h + "</tr>"}{b}</table>'
-
-
-def render_html(a: dict) -> str:
-    y = a["yesterday"]
-    items = "".join(f'<li style="margin:0 0 6px"><b>{html.escape(h)}</b>: {html.escape(s)}</li>'
-                    for h, s in findings(a))
-    head = "".join(f'<th style="{TH}">{html.escape(_window_name(n, y))}</th>' for n in WINDOWS)
-    body = ""
-    for label, cs in key_rows(a):
-        body += (f'<tr><td style="{TD}text-align:left;white-space:nowrap">{html.escape(label)}</td>'
-                 + "".join(f'<td style="{TD}color:{_color(v)}">{html.escape(t)}</td>' for t, v in cs) + "</tr>")
-    key = (f'<table style="border-collapse:collapse;margin:4px 0 12px"><tr><th style="{TH}text-align:left"></th>'
-           f'{head}</tr>{body}</table>')
-    trend = _table_html(TREND_HEAD, trend_rows(a)) if a["trend"] else ""
-    strat = _table_html(STRATEGY_HEAD, strategy_rows(a))
-    note = ("Hit = settled YES, against our NO. A market's forecast = the vendor average its fills' orders "
-            "were placed on. Highs vs forecast: the CLI high minus the morning run's vendor "
-            "average (before the bot's bias correction, which is replayed from its rule). Markout: the order "
-            "book's NO mid 60-80 minutes after each fill minus the price paid. Cities and splits are tested on "
-            "their day-by-day P&L; 'beyond noise' = passes Benjamini-Hochberg at 10%, 'leaning' = |t| of 2 or "
-            "more that does not.")
-    return f"""<div style="margin:0 0 18px">
-<p style="font-size:14px;margin:0 0 6px"><b>What drove it</b></p>
-<ul style="margin:0 0 10px;padding-left:18px">{items}</ul>
-{key}
-<p style="font-size:13px;margin:8px 0 2px"><b>Week by week</b></p>
-{trend}
-<p style="font-size:13px;margin:8px 0 2px"><b>Strategy checks</b></p>
-{strat}
-<p style="margin:0;color:#777;font-size:11px">{html.escape(note)}</p>
-</div>"""
-
-
-def _table_text(rows: List[List[str]]) -> str:
-    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
-    return "\n".join("  ".join(x.ljust(w) if i == 0 else x.rjust(w) for i, (x, w) in enumerate(zip(r, widths)))
-                     for r in rows)
-
-
-def render_text(a: dict) -> str:
-    y = a["yesterday"]
-    out = ["WHAT DROVE IT"]
-    out += [f"- {h}: {s}" for h, s in findings(a)]
-    out.append("")
-    out.append(_table_text([[""] + [_window_name(n, y) for n in WINDOWS]]
-                           + [[label] + [t for t, _ in cs] for label, cs in key_rows(a)]))
-    if a["trend"]:
-        out += ["", _table_text([TREND_HEAD] + trend_rows(a))]
-    out += ["", _table_text([STRATEGY_HEAD] + strategy_rows(a))]
-    return ascii_text("\n".join(out) + "\n")
-
+# ------------------------------------------------------------- text
 
 def ascii_text(s: str) -> str:
-    """The email's text part stays ASCII like the rest of it (so --dry prints
-    on a cp1252 console)."""
+    """The email's text part stays ASCII (so --dry prints on a cp1252
+    console)."""
     for a, b in (("°F", "F"), ("°", ""), ("¢", "c"), ("σ", "sigma"), ("–", "-")):
         s = s.replace(a, b)
     return s
@@ -843,10 +520,54 @@ def ascii_text(s: str) -> str:
 
 # ------------------------------------------------------------- I/O
 
+TICKER_OK = re.compile(r"^KXHIGH[A-Z]+-\d{2}[A-Z]{3}\d{2}-[BT]\d+(\.\d+)?$")
+
+
+def _utc(ts) -> Optional[dt.datetime]:
+    if ts is None:
+        return None
+    if isinstance(ts, str):
+        ts = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return ts.replace(tzinfo=dt.timezone.utc) if ts.tzinfo is None else ts.astimezone(dt.timezone.utc)
+
+
+def api_markouts(rows: List[dict], query: Callable[[str, dt.date, dt.date], List[dict]]) -> Dict[str, float]:
+    """The NO mid 60-80 minutes after each fill (the first poll in the
+    window), as the fills_clean markout query takes it, for fills read from
+    Kalshi that BigQuery's fills table does not have yet."""
+    rows = [f for f in rows if TICKER_OK.match(str(f.get("market_ticker") or "")) and _utc(f.get("fill_ts"))]
+    if not rows:
+        return {}
+    ts = [_utc(f["fill_ts"]) for f in rows]
+    tickers = ", ".join(f"'{t}'" for t in sorted({f["market_ticker"] for f in rows}))
+    books = defaultdict(list)
+    for r in query(f"""
+            SELECT market_ticker, polled_at, (no_highest_bid + no_lowest_offer) / 2 AS mid
+            FROM `{hp.PROJECT}.{hp.DATASET}.KXHIGH_orderbook_log`
+            WHERE polled_at BETWEEN TIMESTAMP(@s) AND TIMESTAMP(DATE_ADD(@e, INTERVAL 1 DAY))
+              AND market_ticker IN ({tickers})
+              AND no_highest_bid > 0 AND no_lowest_offer > 0 AND no_lowest_offer < 100""",
+                   min(ts).date(), max(ts).date()):
+        if r["mid"] is not None:
+            books[r["market_ticker"]].append((_utc(r["polled_at"]), float(r["mid"])))
+    out = {}
+    for f in rows:
+        t0 = _utc(f["fill_ts"])
+        lo, hi = t0 + dt.timedelta(minutes=60), t0 + dt.timedelta(minutes=80)
+        polls = sorted(p for p in books.get(f["market_ticker"], []) if lo <= p[0] < hi)
+        if polls:
+            out[f["fill_id"]] = polls[0][1]
+    return out
+
+
 def fetch_inputs(days: List[dt.date], fills: Dict[dt.date, List[dict]],
-                 query: Callable[[str, dt.date, dt.date], List[dict]]) -> dict:
+                 query: Callable[[str, dt.date, dt.date], List[dict]],
+                 extra_actuals: Optional[Dict[Tuple[dt.date, str], float]] = None,
+                 api_fill_ids: Optional[set] = None) -> dict:
     """Everything analyze() needs past the email's own inputs. `query` is
-    send_weather_pnl_email.bq_range (SQL with @s / @e DATE parameters)."""
+    send_weather_pnl_email.bq_range (SQL with @s / @e DATE parameters).
+    extra_actuals: {(day, city_abv): high} read from Kalshi where BigQuery has
+    none; api_fill_ids: fills read from Kalshi (not in KXHIGH_fills_clean)."""
     start, end = days[-1], days[0]
     ds = f"`{hp.PROJECT}.{hp.DATASET}"
     orders = {}
@@ -873,6 +594,8 @@ def fetch_inputs(days: List[dt.date], fills: Dict[dt.date, List[dict]],
                 start, end)
     actuals = {(r["event_date"], r["city_abv"]): float(r["high_temp_f"]) for r in cli
                if r["high_temp_f"] is not None}
+    for k, v in (extra_actuals or {}).items():
+        actuals.setdefault(k, float(v))
     abv_of = {r["city"]: r["city_abv"] for r in cli}
     forecasts = []
     for r in query(f"""
@@ -899,6 +622,9 @@ def fetch_inputs(days: List[dt.date], fills: Dict[dt.date, List[dict]],
               AND b.polled_at >= TIMESTAMP_ADD(f.fill_ts, INTERVAL 60 MINUTE)
               AND b.polled_at < TIMESTAMP_ADD(f.fill_ts, INTERVAL 80 MINUTE)
             GROUP BY f.fill_id""", start, end) if r["mid_1h"] is not None}
+    if api_fill_ids:
+        markout.update(api_markouts([f for d in days for f in fills.get(d, [])
+                                     if f["fill_id"] in api_fill_ids], query))
     imm_ids = {d: hp.load_imm_fill_ids(d)[0] for d in days}
     return {"fills": fills, "orders": orders, "actuals": actuals, "forecasts": forecasts,
             "markout": markout, "imm_ids": imm_ids}

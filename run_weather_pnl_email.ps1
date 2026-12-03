@@ -5,10 +5,17 @@
 # settles the Pacific cities' KXHIGH markets at about 10:07 ET; the script
 # waits up to 45 more minutes for any of yesterday's markets still open.
 #
+# Since 2026-12-03 it is the weather bot's ONE daily email (Jack: "combine
+# these into a single daily morning email, and clean it up. make it succinct,
+# clear, informative"): the evening claude -p digest ("KL high-temp-digest",
+# run_high_temp_digest.ps1) is disabled.
+#
 # send_weather_pnl_email.py reads BigQuery (KXHIGH_fills_clean, the
-# settlements, the CLI readings) and Kalshi (market records, the account's
-# fills, read-only), values the bot's own fills through
-# high_temp_digest_pnl.build() and emails the trailing 30 market days. One
+# settlements, the CLI readings) and, for the last 3 market days, which
+# BigQuery's GitHub-Actions load often has not reached by 10:15, Kalshi (the
+# account's fills, market records and settled highs, read-only); values the
+# bot's own fills through high_temp_digest_pnl.build() and emails yesterday,
+# 7 and 30 days, what happened, yesterday by market, 4 weeks, cities. One
 # email per market day (a sent-marker in run-logs\weather-pnl\); its lines
 # and any traceback go to task.log there. The exit code passes through to
 # Task Scheduler's Last Run Result: 0 sent / already sent, 1 the send failed.
@@ -16,6 +23,7 @@
 #   run_weather_pnl_email.ps1                       # yesterday's email, once
 #   run_weather_pnl_email.ps1 --dry                 # build and print, no email
 #   run_weather_pnl_email.ps1 --test --no-wait      # send now, [TEST] in the subject
+#   run_weather_pnl_email.ps1 --dry --as-if-unloaded   # check the Kalshi path: must match
 
 $Repo = "C:\Users\jackd\Documents\KL"
 $Python = "C:\Users\jackd\AppData\Local\Programs\Python\Python312\python.exe"

@@ -1,60 +1,59 @@
 #!/usr/bin/env python3
-"""Daily P&L email for the high-temp (KXHIGH) weather bot, made after Jane's
-daily P&L email (Documents/kalshi_jane/jane_pnl_email.py, task "JanePnLEmail")
--- Jack 2026-11-30: "also create a version of daily Jane PnL email, for my
-weather bot".
+"""The weather bot's (KXHIGH) one morning email: yesterday's result, what
+drove it, and the 7- and 30-day picture.
 
-Same shape as Jane's: the trailing 30 market days ending yesterday (ET), P&L
-by the market's own day (from the ticker: KXHIGHNY-26NOV29-B55.5 -> Nov 29),
-settled markets only, each P&L with "markets traded . contracts @ average
-price paid" under it, and yesterday market by market. Two differences:
+Jack 2026-12-03: "combine these into a single daily morning email, and clean
+it up. make it succinct, clear, informative" -- of "Weather P&L Dec 01: no
+trades | 30d -$514.21 | fills missing" (this script, 10:15 ET) and
+"High-temp digest 2026-12-01: -$174.63 on $532.88, 8W/6L, settled" (the
+evening claude -p digest, run_high_temp_digest.ps1, task "KL high-temp-digest",
+now disabled). The two disagreed: the morning email had no Dec 01 trades.
 
-- Jane trades 3 cities; this bot traded 24 in the 30 days to 11/29, so a
-  day x city grid would be 26 columns wide. The email has a day table
-  (30 rows) and a city table (30 days / last 7 / yesterday) instead.
-- This bot shares its Kalshi account with the IMM, which has quoted KXHIGH
-  markets since 2026-10-24, so the account's settlement records mix the two.
-  The P&L here is the bot's own fills only, each valued at how its market
-  settled: high_temp_digest_pnl.build(), the high-temp digest's numbers
-  (fills in BigQuery's KXHIGH_fills_clean with an order in KXHIGH_orders;
-  IMM and unattributed fills kept apart and named in a footnote).
+Why the morning email missed them: it read the day's fills, settlements and
+CLI highs from BigQuery, loaded by run_high_temp_monitoring.yml on a GitHub
+cron at 21:00Z that GitHub ran 4-19 hours late in the week to 12/02 (the 12/01
+run started 12/02 16:28Z, an hour after the email). Now the newest LIVE_DAYS
+market days are completed from Kalshi itself when BigQuery lacks them:
+- fills: the account's fills API (read-only), a fill the bot's when its
+  order_id is in KXHIGH_orders (written live by the trading runs), the IMM's
+  when in its fill log, as the load attributes them;
+- results: Kalshi's market records (as before);
+- highs: each city's settled market's expiration_value.
+The email says when it did. If Kalshi cannot be read either, "fills
+unverified" goes in the subject.
 
-Checks before it sends:
-- Yesterday's fills: the Kalshi fills API's KXHIGH fills for yesterday's
-  markets against BigQuery's (loaded by the evening high_temp_monitoring run).
-  Fills missing from BigQuery put "fills missing" in the subject.
-- Settlement: Kalshi settles KXHIGH at about 07:08 ET (East), 08:07 (Central),
-  09:07 (Mountain) and 10:07 (Pacific), so the task runs at 10:15 ET. A bot
-  market of yesterday's not final yet is re-read every 5 minutes for up to
-  45 minutes; one still open after that shows as pending, outside the P&L.
-- The digest's account check (fills sum vs Kalshi's settlement records, the
-  netted YES/NO pairs aside), per day: a day that fails is named.
+The numbers are high_temp_digest_pnl.build()'s (the digest's): the bot's own
+fills, each valued at how its market settled, settled markets only; pending
+ones are named, outside the P&L. "What happened" reads
+weather_pnl_drivers.analyze() (Jack 2026-12-01: "any specific region missed?
+did overall actuals come in high or low vs forecast? are we getting filled
+more expensively or cheaper? is any city doing poorly and should be adjusted?
+anything in our trading strategy need to be adjusted?"), one line each. If it
+cannot be built, one line says so and the email still goes.
 
-One email per market day (a sent-marker in run-logs/weather-pnl/).
+Layout: subject = yesterday | 7d | 30d; a scoreboard (yesterday / 7 / 30
+days); five lines of what happened; yesterday market by market; the last
+four weeks; cities worst first; notes.
 
-"What drove it" opens the email (weather_pnl_drivers.py; Jack 2026-12-01:
-"email should summarize what happened the past day/week/month that drove the
-performance e.g. any specific region missed? did overall actuals come in high
-or low vs forecast? are we getting filled more expensively or cheaper? is any
-city doing poorly and should be adjusted? anything in our trading strategy
-need to be adjusted?"): yesterday's biggest markets, the regions, the highs
-against the forecast, the prices paid and where the market went after, which
-bands fill against the ones that don't, and the cities and splits of the book
-tested day by day. If it cannot be built, one line says so and the P&L email
-still goes.
+Settlement: Kalshi settles KXHIGH at about 07:08 ET (East) to 10:07 ET
+(Pacific), so the task runs at 10:15 ET; a bot market of yesterday's not final
+yet is re-read every 5 minutes for up to 45 minutes. One email per market day
+(a sent-marker in run-logs/weather-pnl/).
 
     python send_weather_pnl_email.py              # yesterday's email, once
     python send_weather_pnl_email.py --dry        # print the subject and text, no email
-    python send_weather_pnl_email.py --day 2026-11-29 --test   # send now, [TEST] in the subject
+    python send_weather_pnl_email.py --day 2026-12-01 --test   # send now, [TEST] in the subject
     python send_weather_pnl_email.py --html out.html --dry     # write the page too
+    python send_weather_pnl_email.py --day 2026-12-01 --dry --as-if-unloaded   # the newest days from Kalshi only
 
 Run by run_weather_pnl_email.ps1 (task "KL weather-pnl-email", 10:15 ET daily).
 Email settings: ALERT_EMAIL_FROM / ALERT_EMAIL_PASSWORD / ALERT_EMAIL_TO
-(env, else HKCU\\Environment), as Jane's and KL's other reports.
+(env, else HKCU\\Environment), as KL's other reports.
 """
 import argparse
 import datetime as dt
 import os
+import re
 import smtplib
 import sys
 import time
@@ -74,12 +73,15 @@ except Exception:  # pragma: no cover - tzdata missing
     import pytz
     ET = pytz.timezone("America/New_York")
 
+UTC = dt.timezone.utc
 KL_DIR = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(KL_DIR, "run-logs", "weather-pnl")
 DAYS = 30
+LIVE_DAYS = 3                  # the newest market days completed from Kalshi
 SETTLE_WAIT_TRIES = 9          # 9 x 5 min = 45 min after the first read
 SETTLE_WAIT_SECS = 300
 SEND_TRIES, SEND_WAIT = 3, 60
+TICKER_RE = re.compile(r"^KXHIGH[A-Z]+-\d{2}[A-Z]{3}\d{2}-[BT]\d+(\.\d+)?$")
 
 # the cli_readings city names, for a city with no reading in the window
 CITY_NAMES = {
@@ -108,24 +110,11 @@ def city_name(abv: str) -> str:
     return CITY_NAMES.get(abv, abv)
 
 
-def money(v: float) -> str:
-    """Jane's format: -$1.23 / $1.23."""
-    return f"-${abs(v):,.2f}" if round(v, 2) < 0 else f"${abs(v):,.2f}"
-
-
-# ------------------------------------------------------------- aggregation
-
-def agg(rows: List[dict]) -> Optional[dict]:
-    """Settled market rows -> {pnl, mkts, contracts, avg (cents), wins, losses};
-    None for no rows."""
-    if not rows:
-        return None
-    n = sum(r["yes_ct"] + r["no_ct"] for r in rows)
-    cost = sum(r["cost"] for r in rows)
-    return {"pnl": sum(r["pnl"] for r in rows), "mkts": len(rows), "contracts": n,
-            "avg": (cost / n * 100) if n else None,
-            "wins": sum(1 for r in rows if r["pnl"] > 0),
-            "losses": sum(1 for r in rows if r["pnl"] <= 0)}
+def money(v: float, sign: bool = False) -> str:
+    """-$1.23 / $1.23 (+$1.23 with sign)."""
+    if round(v, 2) < 0:
+        return f"-${abs(v):,.2f}"
+    return ("+" if sign and round(v, 2) > 0 else "") + f"${abs(v):,.2f}"
 
 
 def ct(n: float) -> str:
@@ -133,12 +122,24 @@ def ct(n: float) -> str:
     return f"{n:,.0f}" if abs(n - round(n)) < 0.05 else f"{n:,.1f}"
 
 
-def stats_line(a: Optional[dict]) -> str:
-    """'3 mkts · 1,250 ct @ 12.3¢' (Jane's)."""
-    if not a or not a["contracts"]:
-        return ""
-    m = f"{a['mkts']} mkt{'s' if a['mkts'] != 1 else ''}"
-    return f"{m} · {ct(a['contracts'])} ct @ {a['avg']:.1f}¢"
+def band(b: str) -> str:
+    """'75-76F' -> '75-76°', '<71F' -> '<71°'."""
+    return b.replace("F", "°")
+
+
+# ------------------------------------------------------------- aggregation
+
+def agg(rows: List[dict]) -> Optional[dict]:
+    """Settled market rows -> {pnl, mkts, contracts, cost, avg (cents), wins,
+    losses}; None for no rows."""
+    if not rows:
+        return None
+    n = sum(r["yes_ct"] + r["no_ct"] for r in rows)
+    cost = sum(r["cost"] for r in rows)
+    return {"pnl": sum(r["pnl"] for r in rows), "mkts": len(rows), "contracts": n, "cost": cost,
+            "avg": (cost / n * 100) if n else None,
+            "wins": sum(1 for r in rows if r["pnl"] > 0),
+            "losses": sum(1 for r in rows if r["pnl"] <= 0)}
 
 
 def split_days(days: List[dt.date], built: Dict[dt.date, dict]):
@@ -159,7 +160,7 @@ def split_days(days: List[dt.date], built: Dict[dt.date, dict]):
 
 
 def summarize(days: List[dt.date], per_day) -> dict:
-    """Everything the email shows, from split_days()."""
+    """Everything the email shows but the analysis, from split_days()."""
     y = days[0]
     day_rows = []
     for d in days:
@@ -179,182 +180,397 @@ def summarize(days: List[dt.date], per_day) -> dict:
             if d == y:
                 c["1"].append(m)
         for m in pending:
-            c = by_city[m["city_abv"]]
-            if d == y:                                  # (the yesterday column's)
-                c["pending"] += 1
+            if d == y:
+                by_city[m["city_abv"]]["pending"] += 1
     cities = []
     for abv, c in by_city.items():
         cities.append({"abv": abv, "name": city_name(abv), "d30": agg(c["30"]),
                        "d7": agg(c["7"]), "d1": agg(c["1"]), "pending": c["pending"]})
-    cities.sort(key=lambda c: (-(c["d30"]["pnl"] if c["d30"] else 0.0), c["name"]))
+    # worst 30 days first: the ones to look at
+    cities.sort(key=lambda c: ((c["d30"]["pnl"] if c["d30"] else 0.0), c["name"]))
     y_settled, y_pending, y_others, _ = per_day[y]
     failed_checks = [d for d in days if per_day[d][3] and per_day[d][3]["markets"]
                      and not per_day[d][3]["ok"]]
     return {"days": days, "yesterday": y, "day_rows": day_rows, "total": agg(all_settled),
             "total_7": agg([m for d in days[:7] for m in per_day[d][0]]),
-            "cities": cities, "y_markets": sorted(y_settled + y_pending,
-                                                  key=lambda m: (m["city"], m["ticker"])),
+            "cities": cities, "y_markets": y_settled + y_pending,
             "y_pending": len(y_pending), "y_others": y_others, "failed_checks": failed_checks}
+
+
+# ------------------------------------------------------------- what happened
+
+def _mkt(m: dict, why: bool) -> str:
+    s = f"{city_name(m['city_abv'])} {band(m['band'])} {money(m['pnl'], sign=True)}"
+    if why and m.get("forecast") is not None and m.get("actual") is not None:
+        s += f" (fcst {m['forecast']:.1f}°, actual {m['actual']:.0f}°)"
+    return s
+
+
+def headlines(s: dict, a: dict) -> List[Tuple[str, str]]:
+    """(label, one line) for yesterday, regions, forecasts, fills and what to
+    change -- Jack's five questions, short."""
+    y, W = s["yesterday"], a["windows"]
+    out = []
+    ya = s["day_rows"][0]["agg"]
+    if ya:
+        losers = [m for m in a["movers"] if m["pnl"] < 0][:3]
+        winners = [m for m in reversed(a["movers"]) if m["pnl"] > 0][:3]
+        e1 = W[1]["errors"]
+        line = (f"highs ran {drivers.deg(e1['mean'])} vs forecast. " if e1 else "")
+        if losers:
+            line += "Lost: " + "; ".join(_mkt(m, True) for m in losers) + ". "
+        if winners:
+            line += "Won: " + "; ".join(_mkt(m, False) for m in winners) + "."
+        out.append((f"{y:%b %d}", line.strip()))
+    else:
+        out.append((f"{y:%b %d}", "no settled trades."))
+
+    parts = []
+    for n in (7, 30):
+        regs = W[n]["regions"]
+        if regs:
+            lo = regs[0]
+            parts.append(f"{n} days worst {lo['region']} {money(lo['pnl'], sign=True)} "
+                         f"({lo['won']} of {lo['mkts']} won"
+                         + (f", highs {drivers.deg(lo['err'])}" if lo["err"] is not None else "") + ")")
+    regs30 = W[30]["regions"]
+    if regs30 and regs30[-1]["pnl"] > 0:
+        hi = regs30[-1]
+        parts.append(f"30 days best {hi['region']} {money(hi['pnl'], sign=True)}")
+    if parts:
+        out.append(("Regions", "; ".join(parts) + "."))
+
+    e30 = W[30]["errors"]
+    if e30:
+        t = e30["t"] or 0.0
+        word = ("warm" if e30["mean"] > 0 else "cold") if abs(t) >= drivers.T_FLAG else "in line"
+        line = (f"highs {drivers.deg(e30['mean'])} vs forecast over 30 days (t {t:+.1f}: {word})"
+                + (f", {drivers.deg(e30['mean_corr'])} after the bot's 14-day correction"
+                   if e30["mean_corr"] is not None else "") + ".")
+        if e30["sigma"]:
+            line += (f" Typical miss {e30['rmse']:.1f}°F vs the {e30['sigma']:.1f}°F the model prices with"
+                     + (" (the model's spread is too wide)." if e30["rmse"] < e30["sigma"] - 0.2 else
+                        " (the model's spread is too narrow)." if e30["rmse"] > e30["sigma"] + 0.2 else "."))
+        biased = sorted(((abv, b) for abv, b in a["bias"].items() if abs(b["t"]) >= 3),
+                        key=lambda kv: -abs(kv[1]["mean"]))[:3]
+        if biased:
+            line += " Most off: " + ", ".join(f"{city_name(abv)} {drivers.deg(b['mean'])}"
+                                              for abv, b in biased) + "."
+        out.append(("Forecasts", line))
+
+    f1, f7, f30 = W[1]["fills"], W[7]["fills"], W[30]["fills"]
+    if f30:
+        recent = f1 or f7
+        line = f"paid {drivers.cents(f30['avg_px'])} a contract over 30 days"
+        if recent:
+            line += (f", {drivers.cents(recent['avg_px'])} {'on ' + format(y, '%b %d') if f1 else 'over 7 days'}"
+                     + (" (dearer)" if recent["avg_px"] > f30["avg_px"] + 1 else
+                        " (cheaper)" if recent["avg_px"] < f30["avg_px"] - 1 else ""))
+        line += (f". {drivers.pct(f30['lost'])} of contracts were on bands that hit vs "
+                 f"{drivers.pct(f30['breakeven'])} break-even"
+                 + (f" and the model's {drivers.pct(f30['model'])}" if f30["model"] is not None else ""))
+        bu = W[30]["bids_unfilled"]
+        if bu:
+            line += f"; bands bid but never filled hit {drivers.pct(bu['yes'])}"
+        bf = W[30]["bids_filled"]
+        if (bf and bu and bf["yes"] - bu["yes"] >= 0.15 and bf["model"] is not None
+                and bf["yes"] > bf["model"] + 0.1):
+            line += " -- fills are adverse-selected"
+        line += "."
+        mo = (f7 or {}).get("markout")
+        if mo is not None:
+            line += f" 1h markout {drivers.cents(mo, sign=True)} (7 days)."
+        out.append(("Fills", line))
+
+    tested = [c for c in a["cities"] if c["days"] >= drivers.MIN_TEST_DAYS and c["t"] is not None]
+    flagged = [c for c in tested if c["sig"]]
+    buckets = [b for g in a["strategy"] for b in g]
+    sig = [b for b in buckets if b["sig"]]
+    lean = [b for b in buckets if not b["sig"] and b["t"] is not None and abs(b["t"]) >= drivers.T_FLAG
+            and b["days"] >= drivers.MIN_TEST_DAYS]
+    if flagged or sig:
+        line = ("beyond noise over 30 days (Benjamini-Hochberg 10%): " + "; ".join(
+            [f"{city_name(c['key'])} {money(c['agg']['pnl'], sign=True)} (t {c['t']:+.1f})" for c in flagged]
+            + [f"{b['key']} {money(b['agg']['pnl'], sign=True)} (t {b['t']:+.1f})" for b in sig])
+            + ". Replay on the archived book before changing the bot.")
+    elif tested:
+        worst, best = tested[0], tested[-1]
+        line = (f"none -- no city ({len(tested)} tested) and no order-time or price split is beyond noise "
+                f"over 30 days (Benjamini-Hochberg 10%). Worst city {city_name(worst['key'])} "
+                f"{money(worst['agg']['pnl'], sign=True)} (t {worst['t']:+.1f})"
+                + (f", best {city_name(best['key'])} {money(best['agg']['pnl'], sign=True)} "
+                   f"(t {best['t']:+.1f})" if best["agg"]["pnl"] > 0 else "") + ".")
+    else:
+        line = "too few trading days to test."
+    if lean and not sig:
+        line += " Leaning: " + "; ".join(f"{b['key']} (t {b['t']:+.1f})" for b in lean) + "."
+    # one corner of the book, or all of it?
+    for group, name in zip(a["strategy"], ("order-time", "price")):
+        traded = [b for b in group if b["agg"] and b["days"] >= drivers.MIN_TEST_DAYS]
+        if (len(traded) >= 2 and W[30]["pnl"] < 0
+                and all(b["agg"]["lost"] > b["agg"]["breakeven"] for b in traded)):
+            line += (f" Every {name} split ({len(traded)}) hit above its break-even: the loss runs "
+                     "through the whole book, not one corner.")
+            break
+    out.append(("Changes", line))
+    return out
+
+
+def market_rows(s: dict, a: Optional[dict]) -> List[dict]:
+    """Yesterday's bot markets, worst first, pending last, each with the
+    forecast its fills were placed on and the actual high."""
+    fc = {m["ticker"]: m.get("forecast") for m in (a or {}).get("movers", [])}
+    rows = []
+    for m in s["y_markets"]:
+        n = m["yes_ct"] + m["no_ct"]
+        settled = m["status"] == "settled" and m["pnl"] is not None
+        rows.append(dict(m, n=n, avg=(m["cost"] / n * 100) if n else None, settled=settled,
+                         forecast=fc.get(m["ticker"])))
+    rows.sort(key=lambda r: (not r["settled"], r["pnl"] if r["settled"] else 0.0, r["city"]))
+    return rows
+
+
+def notes(s: dict, a: Optional[dict], data: dict) -> Tuple[List[str], List[str]]:
+    """(warnings, notes): warnings in red at the top of the notes."""
+    y = s["yesterday"]
+    warn, info = [], []
+    if s["y_pending"]:
+        warn.append(f"{s['y_pending']} of {y:%b %d}'s markets not settled yet: outside the P&L.")
+    if data.get("kalshi_ok") is False:
+        warn.append("Kalshi's fills could not be read, so days BigQuery has not loaded yet may be "
+                    "missing fills (fills unverified).")
+    o = s["y_others"]
+    if o.get("unattributed"):
+        u = o["unattributed"]
+        warn.append(f"{u['fills']} KXHIGH fill(s) in {u['markets']} market(s) on {y:%b %d} are neither the "
+                    "bot's orders nor the IMM's (a manual trade, or a gap in KXHIGH_orders): not counted.")
+    if s["failed_checks"]:
+        warn.append("Account check failed on " + ", ".join(f"{d:%b %d}" for d in s["failed_checks"])
+                    + " (the fills don't sum to Kalshi's settlement records): fills may be missing.")
+    if a is None and data.get("drivers_error"):
+        warn.append(f"What happened: not built today ({data['drivers_error']}).")
+    if a is not None and abs(a["fills_total"] - a["markets_total"]) >= 0.05:
+        warn.append(f"The fills behind What happened sum to {money(a['fills_total'])} and the markets to "
+                    f"{money(a['markets_total'])}: its fill figures are missing fills.")
+    added = data.get("added") or {}
+    if added:
+        days = ", ".join(f"{d:%b %d}" for d in sorted(added))
+        info.append(f"{days}: fills, results and highs read from Kalshi -- BigQuery's evening load "
+                    "(GitHub Actions) had not run yet.")
+    if o.get("imm"):
+        n = o["imm"]["fills"]
+        info.append(f"The IMM's KXHIGH quoting on the same account ({n} fill{'s' if n != 1 else ''} on {y:%b %d}) "
+                    "is in the IMM's P&L, not here.")
+    info.append("P&L = this bot's own fills, each valued at how its market settled, after fees; settled "
+                "markets only. Hit = the band settled YES against our NO; break-even = 100 minus the "
+                "price paid. Highs vs forecast = the CLI high minus the morning run's vendor average. "
+                "Markout = the NO mid an hour after a fill minus the price paid.")
+    return warn, info
 
 
 # ------------------------------------------------------------- rendering
 
-TD = "padding:4px 10px;text-align:right;border-bottom:1px solid #eee;vertical-align:top;"
-TH = "padding:6px 10px;text-align:right;border-bottom:2px solid #333;"
-TOP = "border-top:2px solid #333;"
-SUB = "font-size:11px;color:#888;font-weight:400;white-space:nowrap"
+FONT = "font-family:-apple-system,Segoe UI,Arial,sans-serif;font-size:13px;color:#222"
+TD = "padding:3px 9px;text-align:right;border-bottom:1px solid #eee;white-space:nowrap;"
+TH = "padding:4px 9px;text-align:right;border-bottom:2px solid #333;font-weight:600;white-space:nowrap;"
+H = "font-size:14px;margin:18px 0 6px"
 
 
-def pnl_color(v: float) -> str:
-    return "#1a7f37" if round(v, 2) > 0 else ("#cf222e" if round(v, 2) < 0 else "#555")
+def _col(v: Optional[float]) -> str:
+    if v is None or round(v, 2) == 0:
+        return "#555"
+    return "#1a7f37" if v > 0 else "#cf222e"
 
 
-def html_cell(a: Optional[dict], bold: bool = False, extra: str = "", pending: int = 0) -> str:
-    w = "font-weight:600;" if bold else ""
-    pend = (f'<br><span style="{SUB};font-style:italic">{pending} pending</span>'
-            if pending else "")
+def _pnl(a: Optional[dict], pending: int = 0) -> str:
     if a is None:
-        if pending:
-            return f'<td style="{TD}{extra}color:#999;font-style:italic">{pending} pending</td>'
-        return f'<td style="{TD}{extra}color:#bbb">&ndash;</td>'
-    sub = stats_line(a)
-    sub = f'<br><span style="{SUB}">{sub}</span>' if sub else ""
-    return (f'<td style="{TD}{extra}{w}"><span style="color:{pnl_color(a["pnl"])}">'
-            f'{money(a["pnl"])}</span>{sub}{pend}</td>')
+        return "pending" if pending else "-"
+    return money(a["pnl"])
 
 
-def wl(a: Optional[dict]) -> str:
-    return f"{a['wins']}&ndash;{a['losses']}" if a else "&ndash;"
+def _wl(a: Optional[dict]) -> str:
+    return f"{a['wins']}-{a['losses']}" if a else "-"
 
 
-def footnotes(s: dict, missing: Optional[List[str]]) -> List[str]:
-    notes = []
-    o = s["y_others"]
-    if o:
-        parts = [f"{'IMM' if k == 'imm' else 'unattributed'} {v['fills']} fills in "
-                 f"{v['markets']} markets" for k, v in sorted(o.items())]
-        notes.append(f"Not counted on {s['yesterday']:%b %d} ({', '.join(parts)}): fills on this "
-                     "account that are not this bot's orders (KXHIGH_orders).")
-    if missing:
-        notes.append(f"WARNING: {len(missing)} of yesterday's KXHIGH fills on Kalshi are not in "
-                     "BigQuery yet (KXHIGH_fills_clean, loaded by the evening high_temp_monitoring "
-                     "run), so yesterday's P&L is incomplete.")
-    if s["failed_checks"]:
-        notes.append("WARNING: the account check failed on "
-                     + ", ".join(f"{d:%b %d}" for d in s["failed_checks"])
-                     + " (fills sum vs Kalshi's settlement records beyond the netted YES/NO pairs):"
-                     " fills may be missing from BigQuery on those days.")
-    return notes
+def scoreboard(s: dict, a: Optional[dict]) -> List[List[Tuple[str, Optional[float]]]]:
+    """Rows of (text, value for color): the label, then yesterday / 7 / 30 days."""
+    y = s["yesterday"]
+    aggs = [s["day_rows"][0]["agg"], s["total_7"], s["total"]]
+    W = (a or {}).get("windows") or {}
+    win = [W.get(n) for n in (1, 7, 30)]
+    rows = [[("", None), (f"{y:%a %b %d}", None), ("7 days", None), ("30 days", None)],
+            [("P&L", None)] + [(_pnl(x, s["day_rows"][0]["pending"] if i == 0 else 0),
+                                x["pnl"] if x else None) for i, x in enumerate(aggs)],
+            [("Won-lost", None)] + [(_wl(x), None) for x in aggs],
+            [("Contracts @ avg NO price", None)] + [
+                (f"{ct(x['contracts'])} @ {x['avg']:.1f}¢" if x and x["contracts"] else "-", None) for x in aggs],
+            [("Return on cost", None)] + [
+                (f"{x['pnl'] / x['cost'] * 100:+.1f}%" if x and x["cost"] else "-",
+                 x["pnl"] if x else None) for x in aggs]]
+    if a:
+        rows.append([("Bands that hit (break-even)", None)] + [
+            (f"{drivers.pct(w['fills']['lost'])} ({drivers.pct(w['fills']['breakeven'])})"
+             if w and w["fills"] else "-",
+             (w["fills"]["breakeven"] - w["fills"]["lost"]) if w and w["fills"] else None) for w in win])
+        rows.append([("Highs vs forecast", None)] + [
+            (drivers.deg(w["errors"]["mean"]) if w and w["errors"] else "-", None) for w in win])
+    return rows
 
 
-def render_html(s: dict, missing: Optional[List[str]] = None, drivers_html: str = "") -> str:
-    days, y = s["days"], s["yesterday"]
-    total = s["total"] or {"pnl": 0.0}
-    # by day
-    head = (f'<tr><th style="{TH}text-align:left">Day</th><th style="{TH}">P&amp;L</th>'
-            f'<th style="{TH}">W&ndash;L</th><th style="{TH}">Cities</th></tr>')
-    body = ""
-    for r in s["day_rows"]:
-        body += (f'<tr><td style="{TD}text-align:left;white-space:nowrap">{r["day"]:%a %b %d}</td>'
-                 + html_cell(r["agg"], bold=True, pending=r["pending"])
-                 + f'<td style="{TD}">{wl(r["agg"])}</td>'
-                 + f'<td style="{TD}">{r["cities"] or "&ndash;"}</td></tr>')
-    foot = (f'<tr><td style="{TD}{TOP}text-align:left;font-weight:600">30-day total</td>'
-            + html_cell(s["total"], bold=True, extra=TOP)
-            + f'<td style="{TD}{TOP}font-weight:600">{wl(s["total"])}</td>'
-            + f'<td style="{TD}{TOP}font-weight:600">{len(s["cities"])}</td></tr>')
-    day_table = f'<table style="border-collapse:collapse">{head}{body}{foot}</table>'
+def week_rows(a: Optional[dict]) -> List[List[str]]:
+    out = [["Market days", "P&L", "Hit (break-even)", "Avg price", "Highs vs fcst", "1h markout"]]
+    for b in (a or {}).get("trend", []):
+        f, e = b["fills"], b["errors"]
+        out.append([f"{b['first']:%b %d} - {b['last']:%b %d}", money(b["pnl"]),
+                    f"{drivers.pct(f['lost'])} ({drivers.pct(f['breakeven'])})" if f else "-",
+                    drivers.cents(f["avg_px"]) if f else "-",
+                    drivers.deg(e["mean"]) if e else "-",
+                    drivers.cents(f["markout"], sign=True) if f else "-"])
+    return out if len(out) > 1 else []
 
-    # by city
-    ch = (f'<tr><th style="{TH}text-align:left">City</th><th style="{TH}">30 days</th>'
-          f'<th style="{TH}">Last 7 days</th><th style="{TH}">{y:%a %b %d}</th></tr>')
-    cb = ""
+
+def city_rows(s: dict) -> List[List[str]]:
+    y = s["yesterday"]
+    out = [["City", "30 days", "W-L", "7 days", f"{y:%b %d}"]]
     for c in s["cities"]:
-        cb += (f'<tr><td style="{TD}text-align:left;white-space:nowrap">{c["name"]}</td>'
-               + html_cell(c["d30"], bold=True) + html_cell(c["d7"])
-               + html_cell(c["d1"], pending=c["pending"] if c["d1"] is None else 0) + "</tr>")
-    cf = (f'<tr><td style="{TD}{TOP}text-align:left;font-weight:600">Total</td>'
-          + html_cell(s["total"], bold=True, extra=TOP) + html_cell(s["total_7"], bold=True, extra=TOP)
-          + html_cell(s["day_rows"][0]["agg"], bold=True, extra=TOP,
-                      pending=s["day_rows"][0]["pending"]) + "</tr>")
-    city_table = (f'<p style="font-size:14px;margin:24px 0 8px"><b>By city</b> '
-                  f'<span style="color:#555;font-weight:400">(best 30 days first)</span></p>'
-                  f'<table style="border-collapse:collapse">{ch}{cb}{cf}</table>') if s["cities"] else ""
-
-    # yesterday by market
-    detail = ""
-    for m in s["y_markets"]:
-        n = m["yes_ct"] + m["no_ct"]
-        side = "NO" if m["no_ct"] and not m["yes_ct"] else ("YES" if m["yes_ct"] and not m["no_ct"] else "both")
-        avg = f"{m['cost'] / n * 100:.1f}¢" if n else "&ndash;"
-        settled = m["status"] == "settled" and m["pnl"] is not None
-        res = m["result"] if settled else "pending"
-        pnl = (f'<td style="{TD}color:{pnl_color(m["pnl"])}">{money(m["pnl"])}</td>' if settled
-               else f'<td style="{TD}color:#999;font-style:italic">pending</td>')
-        detail += (f'<tr><td style="{TD}text-align:left">{city_name(m["city_abv"])}</td>'
-                   f'<td style="{TD}text-align:left">{m["band"].replace("F", "°")}</td>'
-                   f'<td style="{TD}">{side}</td><td style="{TD}">{ct(n)}</td>'
-                   f'<td style="{TD}">{avg}</td><td style="{TD}">{res}</td>{pnl}</tr>')
-    if detail:
-        dh = "".join(f'<th style="{TH}{"text-align:left" if i < 2 else ""}">{h}</th>'
-                     for i, h in enumerate(["City", "Market", "Side", "Contracts", "Avg price",
-                                            "Result", "P&amp;L"]))
-        detail = (f'<p style="font-size:14px;margin:24px 0 8px"><b>{y:%a %b %d} by market</b></p>'
-                  f'<table style="border-collapse:collapse"><tr>{dh}</tr>{detail}</table>')
-    notes = "".join(f'<p style="margin:12px 0 0;color:{"#cf222e" if n.startswith("WARNING") else "#555"}">'
-                    f'{n}</p>' for n in footnotes(s, missing))
-
-    return f"""<div style="font-family:-apple-system,Segoe UI,Arial,sans-serif;font-size:13px;color:#222">
-<p style="font-size:15px;margin:0 0 4px"><b>Weather bot KXHIGH P&amp;L</b> &mdash; {days[-1]:%b %d} to {days[0]:%b %d}</p>
-<p style="margin:0 0 12px;color:#555">30-day total: <b>{money(total["pnl"])}</b>; last 7 days: <b>{money((s["total_7"] or {"pnl": 0.0})["pnl"])}</b>. By market day, settled markets only, this bot's own fills (the IMM's KXHIGH quoting on the same account is not counted). Under each P&amp;L: markets traded &middot; contracts @ average price paid ("pending" = a market not settled yet, outside the P&amp;L). W&ndash;L = markets won&ndash;lost.</p>
-{drivers_html}
-{day_table}
-{city_table}
-{detail}
-{notes}
-</div>"""
+        out.append([c["name"], _pnl(c["d30"]), _wl(c["d30"]), _pnl(c["d7"]),
+                    _pnl(c["d1"], c["pending"] if c["d1"] is None else 0)])
+    return out if len(out) > 1 else []
 
 
-def render_text(s: dict, missing: Optional[List[str]] = None, drivers_text: str = "") -> str:
-    def fmt(a, pending=0):
-        if a is None:
-            return "pending" if pending else "-"
-        sub = f" ({ct(a['contracts'])}@{a['avg']:.0f}c)" if a["contracts"] else ""
-        return money(a["pnl"]) + sub + (f" +{pending} pending" if pending else "")
-
-    def table(rows):
-        widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
-        return "\n".join("  ".join(x.rjust(w) if i else x.ljust(w)
-                                   for i, (x, w) in enumerate(zip(r, widths))) for r in rows)
-
-    rows = [["Day", "P&L", "W-L", "Cities"]]
-    for r in s["day_rows"]:
-        a = r["agg"]
-        rows.append([r["day"].strftime("%a %b %d"), fmt(a, r["pending"]),
-                     f"{a['wins']}-{a['losses']}" if a else "-", str(r["cities"] or "-")])
-    t = s["total"]
-    rows.append(["30-day total", fmt(t), f"{t['wins']}-{t['losses']}" if t else "-",
-                 str(len(s["cities"]))])
-    crow = [["City", "30 days", "Last 7 days", s["yesterday"].strftime("%b %d")]]
-    for c in s["cities"]:
-        crow.append([c["name"], fmt(c["d30"]), fmt(c["d7"]),
-                     fmt(c["d1"], c["pending"] if c["d1"] is None else 0)])
-    out = ([drivers_text.rstrip("\n"), ""] if drivers_text else []) + [table(rows)]
-    if s["cities"]:
-        out += ["", table(crow)]
-    out += [""] + footnotes(s, missing)
-    return "\n".join(out).rstrip() + "\n"
+def mkt_table(rows: List[dict]) -> List[List[str]]:
+    out = [["City", "Band", "Fcst", "Actual", "Contracts @ price", "P&L"]]
+    for r in rows:
+        out.append([city_name(r["city_abv"]), band(r["band"]),
+                    f"{r['forecast']:.1f}°" if r.get("forecast") is not None else "-",
+                    f"{r['actual']:.0f}°" if r.get("actual") is not None else "-",
+                    f"{ct(r['n'])} @ {r['avg']:.1f}¢" if r["avg"] is not None else "-",
+                    money(r["pnl"]) if r["settled"] else "pending"])
+    return out if len(out) > 1 else []
 
 
-def subject_line(s: dict, missing: Optional[List[str]] = None) -> str:
-    y = s["day_rows"][0]
-    if y["agg"]:
-        y_pnl = money(y["agg"]["pnl"]) + (f" (+{y['pending']} pending)" if y["pending"] else "")
+def _html_table(rows: List[List[str]], total: Optional[List[str]] = None) -> str:
+    if not rows:
+        return ""
+    head = "".join(f'<th style="{TH}{"text-align:left" if i == 0 else ""}">{escape(x)}</th>'
+                   for i, x in enumerate(rows[0]))
+
+    def tr(r, extra=""):
+        return "<tr>" + "".join(
+            f'<td style="{TD}{extra}{"text-align:left" if i == 0 else ""}'
+            f'{";color:#cf222e" if x.startswith("-$") else ";color:#1a7f37" if x.startswith(("$", "+$")) and x not in ("$0.00",) else ""}'
+            f'{";color:#999;font-style:italic" if x == "pending" else ""}">{escape(x)}</td>'
+            for i, x in enumerate(r)) + "</tr>"
+    body = "".join(tr(r) for r in rows[1:])
+    if total:
+        body += tr(total, "border-top:2px solid #333;font-weight:600;")
+    return f'<table style="border-collapse:collapse;margin:0 0 4px">{"<tr>" + head + "</tr>"}{body}</table>'
+
+
+def _text_table(rows: List[List[str]], total: Optional[List[str]] = None) -> str:
+    if not rows:
+        return ""
+    rows = rows + ([total] if total else [])
+    w = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    return "\n".join("  ".join(x.ljust(w[i]) if i == 0 else x.rjust(w[i]) for i, x in enumerate(r))
+                     for r in rows)
+
+
+def _mkt_total(s: dict, rows: List[dict]) -> Optional[List[str]]:
+    ya = s["day_rows"][0]["agg"]
+    if not ya or len(rows) < 2:
+        return None
+    return ["Total", "", "", "", f"{ct(ya['contracts'])} @ {ya['avg']:.1f}¢", money(ya["pnl"])]
+
+
+def _filled_line(s: dict, a: Optional[dict]) -> str:
+    ba = ((a or {}).get("windows") or {}).get(1, {}).get("bids_all") if a else None
+    n = len(s["y_markets"])
+    if not n:
+        return ""
+    cities = s["day_rows"][0]["cities"]
+    return (f"{n} market{'s' if n != 1 else ''} filled in {cities} cit{'ies' if cities != 1 else 'y'}"
+            + (f", of {ba['markets']} bid" if ba else "") + ".")
+
+
+def render_html(s: dict, a: Optional[dict], data: dict) -> str:
+    y = s["yesterday"]
+    sb = scoreboard(s, a)
+    sb_html = ('<table style="border-collapse:collapse;margin:0 0 4px"><tr>'
+               + "".join(f'<th style="{TH}{"text-align:left" if i == 0 else ""}">{escape(t)}</th>'
+                         for i, (t, _) in enumerate(sb[0])) + "</tr>"
+               + "".join("<tr>" + "".join(
+                   f'<td style="{TD}{"text-align:left" if i == 0 else ""};color:{_col(v) if i else "#222"}'
+                   f'{";font-weight:600" if r[0][0] == "P&L" and i else ""}">{escape(t)}</td>'
+                   for i, (t, v) in enumerate(r)) + "</tr>" for r in sb[1:]) + "</table>")
+    bullets = ""
+    if a:
+        bullets = ('<ul style="margin:0;padding-left:18px">' + "".join(
+            f'<li style="margin:0 0 5px"><b>{escape(h)}:</b> {escape(t)}</li>' for h, t in headlines(s, a))
+            + "</ul>")
+    mrows = market_rows(s, a)
+    warn, info = notes(s, a, data)
+    parts = [f'<div style="{FONT}">',
+             f'<p style="font-size:15px;margin:0 0 10px"><b>Weather bot (KXHIGH)</b> &mdash; market day '
+             f'{y:%a %b %d}</p>', sb_html]
+    if bullets:
+        parts += [f'<p style="{H}"><b>What happened</b></p>', bullets]
+    if mrows:
+        parts += [f'<p style="{H}"><b>{y:%b %d} by market</b> <span style="color:#777">'
+                  f'{escape(_filled_line(s, a))}</span></p>',
+                  _html_table(mkt_table(mrows), _mkt_total(s, mrows))]
+    wk = week_rows(a)
+    if wk:
+        parts += [f'<p style="{H}"><b>Last four weeks</b></p>', _html_table(wk)]
+    cr = city_rows(s)
+    if cr:
+        parts += [f'<p style="{H}"><b>Cities</b> <span style="color:#777">worst 30 days first</span></p>',
+                  _html_table(cr)]
+    parts += [f'<p style="margin:12px 0 0;color:#cf222e">{escape(w)}</p>' for w in warn]
+    parts += [f'<p style="margin:8px 0 0;color:#777;font-size:11px">{escape(n)}</p>' for n in info]
+    parts.append("</div>")
+    return "\n".join(parts)
+
+
+def render_text(s: dict, a: Optional[dict], data: dict) -> str:
+    y = s["yesterday"]
+    out = [f"WEATHER BOT (KXHIGH) - market day {y:%a %b %d}", "",
+           _text_table([[t for t, _ in r] for r in scoreboard(s, a)])]
+    if a:
+        out += ["", "WHAT HAPPENED"] + [f"- {h}: {t}" for h, t in headlines(s, a)]
+    mrows = market_rows(s, a)
+    if mrows:
+        out += ["", f"{y:%b %d} BY MARKET  {_filled_line(s, a)}",
+                _text_table(mkt_table(mrows), _mkt_total(s, mrows))]
+    wk = week_rows(a)
+    if wk:
+        out += ["", "LAST FOUR WEEKS", _text_table(wk)]
+    cr = city_rows(s)
+    if cr:
+        out += ["", "CITIES (worst 30 days first)", _text_table(cr)]
+    warn, info = notes(s, a, data)
+    out += [""] + [f"WARNING: {w}" for w in warn] + info
+    return drivers.ascii_text("\n".join(out).rstrip() + "\n")
+
+
+def subject_line(s: dict, data: Optional[dict] = None) -> str:
+    data = data or {}
+    r = s["day_rows"][0]
+    a = r["agg"]
+    if a:
+        head = f"{money(a['pnl'])} ({a['wins']}-{a['losses']})" + (
+            f" +{r['pending']} pending" if r["pending"] else "")
     else:
-        y_pnl = "pending" if y["pending"] else "no trades"
-    total = (s["total"] or {"pnl": 0.0})["pnl"]
-    flag = " | fills missing" if missing else ""
-    return f"Weather P&L {s['yesterday']:%b %d}: {y_pnl} | 30d {money(total)}{flag}"
+        head = f"{r['pending']} pending" if r["pending"] else "no trades"
+    t7 = (s["total_7"] or {"pnl": 0.0})["pnl"]
+    t30 = (s["total"] or {"pnl": 0.0})["pnl"]
+    flags = []
+    if data.get("kalshi_ok") is False:
+        flags.append("fills unverified")
+    if s["failed_checks"]:
+        flags.append("check failed")
+    return (f"Weather {s['yesterday']:%b %d}: {head} | 7d {money(t7)} | 30d {money(t30)}"
+            + "".join(f" | {f}" for f in flags))
 
 
 # ------------------------------------------------------------- I/O
@@ -369,14 +585,18 @@ def bq_range(sql: str, start: dt.date, end: dt.date) -> List[dict]:
     return [dict(r.items()) for r in client.query(sql, job_config=cfg, location=hp.LOCATION).result()]
 
 
+def kalshi_get(path: str, params: dict, prefer: Optional[str] = None):
+    sys.path.insert(0, KL_DIR)
+    from kalshi_reads import kalshi_get as get
+    return get(path, params, prefer=prefer) if prefer else get(path, params)
+
+
 def market_meta(tickers) -> Dict[str, dict]:
     """Kalshi's market records (strike_type, result), single-market reads."""
-    sys.path.insert(0, KL_DIR)
-    from kalshi_reads import kalshi_get
     meta = {}
     for t in sorted(tickers):
         try:
-            m = kalshi_get(f"/markets/{t}", prefer="public")["market"]
+            m = kalshi_get(f"/markets/{t}", {}, prefer="public")["market"]
             meta[t] = {"strike_type": m.get("strike_type") or "", "result": m.get("result") or "",
                        "settlement_value": m.get("settlement_value_dollars")}
         except Exception as e:  # noqa: BLE001
@@ -384,9 +604,139 @@ def market_meta(tickers) -> Dict[str, dict]:
     return meta
 
 
-def fetch(days: List[dt.date]):
+def _num(v, scale: float = 1.0) -> Optional[float]:
+    try:
+        return float(v) * scale
+    except (TypeError, ValueError):
+        return None
+
+
+def api_fill_row(f: dict, coid_by_order: Dict[str, str]) -> dict:
+    """A Kalshi fills-API fill as the KXHIGH_fills_clean row fetch() reads, the
+    way high_temp_monitoring.py loads it: the raw yes/no prices as Kalshi gives
+    them, the bot's client_order_id by its order_id in KXHIGH_orders.
+    side / action in the customer view the loader's client gives them
+    (KalshiClientsBaseV2ApiKey_FIXED._customer_side_action): Kalshi's V2 fills
+    report the YES-book leg (a NO buy reads action=sell, book_side=ask), so
+    the outcome bought is outcome_side, a buy iff yes<->bid / no<->ask."""
+    side, action = str(f.get("side") or "").lower(), str(f.get("action") or "buy").lower()
+    outcome, book = f.get("outcome_side"), f.get("book_side")
+    if outcome in ("yes", "no") and book in ("bid", "ask"):
+        side, action = outcome, ("buy" if (outcome == "yes") == (book == "bid") else "sell")
+    yes = _num(f.get("yes_price_dollars"))
+    no = _num(f.get("no_price_dollars"))
+    n = _num(f.get("count_fp"))
+    ts = f.get("ts")
+    if ts:
+        when = dt.datetime.fromtimestamp(int(ts), UTC)
+    else:
+        when = dt.datetime.fromisoformat(str(f.get("created_time")).replace("Z", "+00:00"))
+    return {"fill_id": f["fill_id"],
+            "client_order_id": coid_by_order.get(str(f.get("order_id") or "")),
+            "market_ticker": f.get("market_ticker") or f.get("ticker"),
+            "side": side, "action": action,
+            "filled_count": n if n is not None else (_num(f.get("count")) or 0.0),
+            "raw_yes_price_dollars": yes if yes is not None else _num(f.get("yes_price"), 0.01),
+            "raw_no_price_dollars": no if no is not None else _num(f.get("no_price"), 0.01),
+            "fee_cost_dollars": _num(f.get("fee_cost")) or 0.0, "fill_ts": when}
+
+
+def kalshi_fills(since_ts: int) -> Optional[List[dict]]:
+    """The account's KXHIGH fills since `since_ts` (Kalshi's fills API,
+    read-only); None when it cannot be read."""
+    out, cur = [], None
+    try:
+        for _ in range(200):
+            p = {"min_ts": since_ts, "max_ts": int(time.time()), "limit": 1000}
+            if cur:
+                p["cursor"] = cur
+            js = kalshi_get("/portfolio/fills", p)
+            fs = js.get("fills") or []
+            out += [f for f in fs if f.get("fill_id")
+                    and str(f.get("market_ticker") or f.get("ticker") or "").startswith("KXHIGH")]
+            cur = js.get("cursor")
+            if not cur or not fs:
+                break
+    except Exception as e:  # noqa: BLE001
+        print(f"kalshi fills: unread ({type(e).__name__})")
+        return None
+    return out
+
+
+def bot_order_ids(start: dt.date, end: dt.date, query=None) -> Dict[str, str]:
+    """Kalshi order_id -> the bot's client_order_id (KXHIGH_orders, written by
+    the trading runs as they place)."""
+    ds = f"`{hp.PROJECT}.{hp.DATASET}"
+    rows = (query or bq_range)(f"""
+            SELECT kalshi_order_id, client_order_id FROM {ds}.KXHIGH_orders`
+            WHERE created_at BETWEEN DATETIME(DATE_SUB(@s, INTERVAL 3 DAY)) AND DATETIME(DATE_ADD(@e, INTERVAL 2 DAY))
+              AND kalshi_order_id IS NOT NULL AND client_order_id IS NOT NULL""", start, end)
+    return {str(r["kalshi_order_id"]): str(r["client_order_id"]) for r in rows}
+
+
+def live_days(days: List[dt.date], today: Optional[dt.date] = None) -> List[dt.date]:
+    """The market days BigQuery's evening load may not have reached yet: the
+    last LIVE_DAYS before today (ET), oldest first."""
+    today = today or dt.datetime.now(ET).date()
+    return sorted(d for d in days if today - dt.timedelta(days=LIVE_DAYS) <= d < today)
+
+
+def complete_fills(live: List[dt.date], fills, api: Optional[List[dict]],
+                   query=None) -> Tuple[Dict[dt.date, int], set]:
+    """Adds to `fills` (by market day) every KXHIGH fill on the `live` market
+    days that Kalshi has and BigQuery does not; returns how many per day and
+    their fill_ids."""
+    live = sorted(live)
+    code_day = {"-" + hp.date_code(d) + "-": d for d in live}
+    have = {f["fill_id"] for d in live for f in fills.get(d, [])}
+    new = []
+    for f in api or []:
+        t = str(f.get("market_ticker") or f.get("ticker") or "")
+        d = next((day for c, day in code_day.items() if c in t), None)
+        if d is not None and f["fill_id"] not in have:
+            have.add(f["fill_id"])
+            new.append((d, f))
+    added: Dict[dt.date, int] = defaultdict(int)
+    if new:
+        coid = bot_order_ids(live[0], live[-1], query)
+        for d, f in new:
+            fills[d].append(api_fill_row(f, coid))
+            added[d] += 1
+    return dict(added), {f["fill_id"] for _, f in new}
+
+
+def kalshi_highs(day: dt.date, abvs) -> Dict[str, Tuple[str, float]]:
+    """{city_abv: (city, high)} from each city's settled KXHIGH markets'
+    expiration_value -- the CLI high Kalshi settled on."""
+    out = {}
+    for abv in sorted(abvs):
+        try:
+            ev = kalshi_get(f"/events/KXHIGH{abv}-{hp.date_code(day)}",
+                            {"with_nested_markets": "true"}, prefer="public")
+        except Exception:  # noqa: BLE001
+            continue
+        e = ev.get("event", ev)
+        for m in e.get("markets") or ev.get("markets") or []:
+            v = _num(m.get("expiration_value"))
+            if v is not None and str(m.get("result") or "").lower() in ("yes", "no"):
+                out[abv] = (city_name(abv), v)
+                break
+    return out
+
+
+def add_kalshi_highs(day: dt.date, abvs, acts, data) -> None:
+    """The highs Kalshi settled on, for cities BigQuery has none for."""
+    got = kalshi_highs(day, set(abvs) - set(acts.get(day, {})))
+    if got:
+        acts[day].update(got)
+        data["highs_added"][day] = data["highs_added"].get(day, 0) + len(got)
+
+
+def fetch(days: List[dt.date], data: Optional[dict] = None, as_if_unloaded: bool = False):
     """{day: fills}, {day: settlements}, {day: actuals}, meta -- the inputs of
-    high_temp_digest_pnl.build() for every day, in three queries."""
+    high_temp_digest_pnl.build() for every day; `data` (when given) is filled
+    with what came from Kalshi. as_if_unloaded drops BigQuery's rows for the
+    days Kalshi completes first (a check of the Kalshi path)."""
     start, end = days[-1], days[0]
     ds = f"`{hp.PROJECT}.{hp.DATASET}"
     fills, setts, acts = defaultdict(list), defaultdict(list), defaultdict(dict)
@@ -406,6 +756,22 @@ def fetch(days: List[dt.date]):
             QUALIFY ROW_NUMBER() OVER (PARTITION BY event_date, city_abv ORDER BY fetched_at DESC) = 1""",
                          start, end):
         acts[r["event_date"]][r["city_abv"]] = (r["city"], r["high_temp_f"])
+    # the newest days BigQuery's evening load may not have reached, from Kalshi
+    data = data if data is not None else {}
+    data.update({"kalshi_ok": None, "added": {}, "api_fill_ids": set(), "highs_added": {}})
+    live = live_days(days)
+    if as_if_unloaded:
+        for d in live:
+            fills.pop(d, None), setts.pop(d, None), acts.pop(d, None)
+    if live:
+        since = int(dt.datetime(live[0].year, live[0].month, live[0].day, tzinfo=ET).timestamp()) - 86400
+        api = kalshi_fills(since)
+        data["kalshi_ok"] = api is not None
+        if api is not None:
+            data["added"], data["api_fill_ids"] = complete_fills(live, fills, api)
+        for d in live:
+            if d in data["added"] or not acts.get(d):
+                add_kalshi_highs(d, set(CITY_NAMES), acts, data)
     # Kalshi's record: a market BigQuery has no result for yet, and the tails'
     # direction for yesterday's by-market table (as the digest reads it)
     settled = {s["market_ticker"] for d in days for s in setts[d]
@@ -429,18 +795,19 @@ def build_all(days, fills, setts, acts, meta) -> Dict[dt.date, dict]:
     return built
 
 
-def build_drivers(days, per_day, built, fills, query=None) -> Tuple[str, str]:
-    """The "What drove it" section (weather_pnl_drivers.py) as (html, text).
-    It reads more than the P&L does (orders, forecasts, the order book), so a
-    failure there leaves one line in its place and the email still goes."""
+def analysis(days, per_day, built, fills, acts, data, query=None) -> Optional[dict]:
+    """weather_pnl_drivers.analyze() over the email's own inputs, the highs
+    read from Kalshi included; None (the reason in data) if it fails."""
+    extra = {(d, abv): float(v[1]) for d in data.get("highs_added", {})
+             for abv, v in acts.get(d, {}).items() if v[1] is not None}
     try:
-        a = drivers.analyze(days, per_day, built,
-                            drivers.fetch_inputs(days, fills, query or bq_range))
-        return drivers.render_html(a), drivers.render_text(a)
+        return drivers.analyze(days, per_day, built, drivers.fetch_inputs(
+            days, fills, query or bq_range, extra_actuals=extra,
+            api_fill_ids=data.get("api_fill_ids") or set()))
     except Exception as e:  # noqa: BLE001
-        msg = f"What drove it: not built today ({type(e).__name__}: {e})"
-        print(msg)
-        return f'<p style="margin:0 0 12px;color:#cf222e">{escape(msg)}</p>', msg + "\n"
+        data["drivers_error"] = f"{type(e).__name__}: {e}"
+        print(f"what happened: not built ({data['drivers_error']})")
+        return None
 
 
 def unsettled_bot_tickers(built: Dict[dt.date, dict], day: dt.date) -> List[str]:
@@ -449,35 +816,6 @@ def unsettled_bot_tickers(built: Dict[dt.date, dict], day: dt.date) -> List[str]
         return []
     return sorted({m["ticker"] for m in s["markets"]
                    if m["owner"] == "bot" and m["status"] != "settled"})
-
-
-def missing_fills(day: dt.date, bq_fills: List[dict]) -> Optional[List[str]]:
-    """fill_ids of KXHIGH fills on `day`'s markets that Kalshi's fills API has
-    and BigQuery does not; None when the API could not be read. The bot trades
-    a day's markets from the day before (listing) to the morning after."""
-    sys.path.insert(0, KL_DIR)
-    from kalshi_reads import kalshi_get
-    code = "-" + hp.date_code(day) + "-"
-    start = int(dt.datetime(day.year, day.month, day.day, tzinfo=ET).timestamp()) - 86400
-    api, cur = set(), None
-    try:
-        for _ in range(200):
-            p = {"min_ts": start, "max_ts": int(time.time()), "limit": 1000}
-            if cur:
-                p["cursor"] = cur
-            js = kalshi_get("/portfolio/fills", p)
-            fs = js.get("fills") or []
-            for f in fs:
-                t = str(f.get("ticker") or f.get("market_ticker") or "")
-                if t.startswith("KXHIGH") and code in t and f.get("fill_id"):
-                    api.add(f["fill_id"])
-            cur = js.get("cursor")
-            if not cur or not fs:
-                break
-    except Exception as e:  # noqa: BLE001
-        print(f"fills check: Kalshi fills unread ({type(e).__name__})")
-        return None
-    return sorted(api - {f["fill_id"] for f in bq_fills})
 
 
 def send(subject: str, html: str, text: str) -> bool:
@@ -507,12 +845,14 @@ def send(subject: str, html: str, text: str) -> bool:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Email the weather bot's daily P&L (Jane's email, for KXHIGH).")
+    ap = argparse.ArgumentParser(description="The weather bot's (KXHIGH) morning email.")
     ap.add_argument("--day", help="the last market day (default: yesterday, ET)")
     ap.add_argument("--dry", action="store_true", help="print the subject and text, no email")
     ap.add_argument("--test", action="store_true", help="send now with [TEST] in the subject")
     ap.add_argument("--force", action="store_true", help="send even if already sent")
     ap.add_argument("--no-wait", action="store_true", help="do not wait for yesterday to settle")
+    ap.add_argument("--as-if-unloaded", action="store_true",
+                    help="drop BigQuery's rows for the newest days (as if its load had not run)")
     ap.add_argument("--html", help="also write the page to this file")
     a = ap.parse_args(argv)
 
@@ -526,7 +866,12 @@ def main(argv=None) -> int:
         return 0
 
     print(f"{dt.datetime.now(ET):%Y-%m-%d %H:%M} ET: market days {days[-1]} .. {y}")
-    fills, setts, acts, meta = fetch(days)
+    data: dict = {}
+    fills, setts, acts, meta = fetch(days, data, as_if_unloaded=a.as_if_unloaded)
+    for d, n in sorted(data["added"].items()):
+        print(f"kalshi: {n} fill(s) on {d}'s markets not in BigQuery yet, read from Kalshi")
+    if data["kalshi_ok"] is False:
+        print("kalshi: fills unread -- days BigQuery has not loaded may be incomplete")
     built = build_all(days, fills, setts, acts, meta)
     wait = not (a.dry or a.no_wait)
     for i in range(SETTLE_WAIT_TRIES if wait else 0):
@@ -536,17 +881,16 @@ def main(argv=None) -> int:
         print(f"{len(open_)} of {y}'s markets not final yet ({', '.join(open_)}); waiting 5 min")
         time.sleep(SETTLE_WAIT_SECS)
         meta.update(market_meta(open_))
+        if y in data["highs_added"]:
+            add_kalshi_highs(y, {hp.parse_ticker(t)[0] for t in open_}, acts, data)
         built = build_all(days, fills, setts, acts, meta)
-    missing = missing_fills(y, fills.get(y, []))
-    if missing:
-        print(f"fills check: {len(missing)} KXHIGH fill(s) for {y} on Kalshi, not in BigQuery")
 
     per_day = split_days(days, built)
     s = summarize(days, per_day)
-    subject = ("[TEST] " if a.test else "") + subject_line(s, missing)
-    drivers_html, drivers_text = build_drivers(days, per_day, built, fills)
-    text = render_text(s, missing, drivers_text)
-    html = render_html(s, missing, drivers_html)
+    an = analysis(days, per_day, built, fills, acts, data)
+    subject = ("[TEST] " if a.test else "") + subject_line(s, data)
+    text = render_text(s, an, data)
+    html = render_html(s, an, data)
     if a.html:
         with open(a.html, "w", encoding="utf-8") as f:
             f.write(html)

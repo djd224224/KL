@@ -1,6 +1,6 @@
-"""weather_pnl_drivers: the "What drove it" section of the weather P&L email
-(Jack 2026-12-01: "email should summarize what happened the past
-day/week/month that drove the performance ...").
+"""weather_pnl_drivers: the analysis behind the morning weather email's
+"What happened" lines (Jack 2026-12-01: "email should summarize what happened
+the past day/week/month that drove the performance ...").
 
 No BigQuery, no network, no email.
 
@@ -8,6 +8,7 @@ No BigQuery, no network, no email.
 """
 import datetime as dt
 import unittest
+from unittest import mock
 
 import high_temp_digest_pnl as hp
 import send_weather_pnl_email as W
@@ -119,8 +120,7 @@ class TestFills(unittest.TestCase, Fixture):
     def test_yesterdays_movers_carry_the_forecast_at_our_fills(self):
         ms = {m["ticker"]: m for m in self.a["movers"]}
         self.assertEqual(ms[MIA]["forecast"], 79.0)
-        self.assertIn("Miami 79–80° -$10.15 (forecast 79.0°, actual 80° landed in the band)",
-                      D._mover(ms[MIA]))
+        self.assertEqual(W._mkt(ms[MIA], True), "Miami 79-80° -$10.15 (fcst 79.0°, actual 80°)")
 
     def test_regions(self):
         regs = {r["region"]: r for r in self.a["windows"][7]["regions"]}
@@ -198,35 +198,81 @@ class TestRendering(unittest.TestCase, Fixture):
     def setUp(self):
         self.built, self.per_day, self.inputs = self.make()
         self.a = D.analyze(DAYS, self.per_day, self.built, self.inputs)
+        self.s = W.summarize(DAYS, self.per_day)
 
-    def test_findings_answer_each_question(self):
-        f = dict(D.findings(self.a))
-        self.assertEqual(list(f), ["Nov 29", "Regions", "Actual vs forecast", "Fill prices",
-                                   "Which bands fill", "Cities", "Strategy"])
-        self.assertTrue(f["Nov 29"].startswith("+$1.95, 1 of 2 markets won."))
-        self.assertIn("New York 55–56° +$12.10 (forecast 54.0°, actual 52°)", f["Nov 29"])
-        self.assertIn("worst Southeast -$10.15 (0 of 1 won", f["Regions"])
-        self.assertIn("+1.5°F on Nov 29", f["Actual vs forecast"])     # NY 52 vs the 07:02 run's 50.5
-        self.assertIn("too few trading days", f["Cities"])
+    def test_what_happened_answers_each_question(self):
+        f = dict(W.headlines(self.s, self.a))
+        self.assertEqual(list(f), ["Nov 29", "Regions", "Forecasts", "Fills", "Changes"])
+        # NY 52 vs the 07:02 run's 50.5: the only city with a forecast
+        self.assertEqual(f["Nov 29"], "highs ran +1.5°F vs forecast. Lost: Miami 79-80° -$10.15 "
+                                      "(fcst 79.0°, actual 80°). Won: New York 55-56° +$12.10.")
+        self.assertEqual(f["Regions"], "7 days worst Southeast -$10.15 (0 of 1 won); 30 days worst "
+                                       "Southeast -$10.15 (0 of 1 won); 30 days best Northeast +$12.10.")
+        self.assertIn("paid 40.1¢ a contract over 30 days, 40.1¢ on Nov 29. 56% of contracts were on "
+                      "bands that hit vs 60% break-even and the model's 36%", f["Fills"])
+        self.assertIn("1h markout +0.9¢ (7 days)", f["Fills"])
+        self.assertEqual(f["Changes"], "too few trading days to test.")
 
-    def test_text_is_ascii_and_html_carries_the_tables(self):
-        t = D.render_text(self.a)
+    def test_text_is_ascii_and_the_page_carries_the_sections(self):
+        t = W.render_text(self.s, self.a, {})
         t.encode("ascii")
-        self.assertIn("WHAT DROVE IT", t)
-        h = D.render_html(self.a)
-        for s in ("What drove it", "Week by week", "Strategy checks", "Contracts on bands that hit"):
-            self.assertIn(s, h)
+        for x in ("WHAT HAPPENED", "NOV 29 BY MARKET", "LAST FOUR WEEKS", "CITIES"):
+            self.assertIn(x, t.upper())
+        h = W.render_html(self.s, self.a, {})
+        for x in ("What happened", "Nov 29 by market", "Last four weeks", "Cities",
+                  "Bands that hit (break-even)", "79.0°"):
+            self.assertIn(x, h)
+        self.assertLess(h.index("What happened"), h.index("by market"))
 
-    def test_the_email_puts_it_first_and_still_goes_without_it(self):
-        s = W.summarize(DAYS, self.per_day)
-        h, t = W.build_drivers(DAYS, self.per_day, self.built, self.inputs["fills"],
-                               query=lambda sql, a, b: (_ for _ in ()).throw(RuntimeError("bq down")))
-        self.assertIn("What drove it: not built today (RuntimeError: bq down)", t)
-        page = W.render_html(s, None, h)
-        self.assertLess(page.index("not built today"), page.index(">Day</th>"))
-        self.assertTrue(W.render_text(s, None, t).startswith("What drove it: not built today"))
-        # and without it the email is what it was
-        self.assertEqual(W.render_text(s), W.render_text(s, None, ""))
+    def test_the_email_still_goes_without_the_analysis(self):
+        data = {}
+        a = W.analysis(DAYS, self.per_day, self.built, self.inputs["fills"], {}, data,
+                       query=lambda sql, s, e: (_ for _ in ()).throw(RuntimeError("bq down")))
+        self.assertIsNone(a)
+        t = W.render_text(self.s, None, data)
+        self.assertIn("WARNING: What happened: not built today (RuntimeError: bq down).", t)
+        self.assertIn("BY MARKET", t)
+        self.assertNotIn("WHAT HAPPENED", t)
+
+
+class TestFetchInputs(unittest.TestCase):
+    """The newest days' highs and fills come from Kalshi when BigQuery's load
+    has not run: the highs as extra_actuals, the fills' markouts from the
+    order-book log by ticker."""
+
+    def test_kalshi_highs_and_markouts_fill_the_gaps(self):
+        t0 = dt.datetime(2026, 11, 29, 13, 0, tzinfo=UTC)
+        fills = {Y: [fill("a", NY, "no", 20, 0.605, "oa", t0),
+                     fill("z", MIA, "no", 5, 0.6, "ob", t0)]}
+        sqls = []
+
+        def query(sql, s, e):
+            sqls.append((sql, s, e))
+            if "KXHIGH_cli_readings" in sql:
+                return [{"event_date": Y, "city_abv": "NY", "city": "New York City", "high_temp_f": 52}]
+            if "KXHIGH_orderbook_log" in sql and "KXHIGH_fills_clean" not in sql:
+                return [{"market_ticker": NY, "polled_at": t0 + dt.timedelta(minutes=55), "mid": 30.0},
+                        {"market_ticker": NY, "polled_at": t0 + dt.timedelta(minutes=75), "mid": 37.0},
+                        {"market_ticker": NY, "polled_at": t0 + dt.timedelta(minutes=62), "mid": 36.0},
+                        {"market_ticker": MIA, "polled_at": t0 + dt.timedelta(minutes=90), "mid": 50.0}]
+            return []
+        with mock.patch.object(D.hp, "load_imm_fill_ids", return_value=(set(), True)):
+            got = D.fetch_inputs([Y], fills, query, extra_actuals={(Y, "NY"): 99.0, (Y, "MIA"): 80.0},
+                                 api_fill_ids={"a", "z"})
+        self.assertEqual(got["actuals"], {(Y, "NY"): 52.0, (Y, "MIA"): 80.0})   # BigQuery's kept
+        self.assertEqual(got["markout"], {"a": 36.0})          # the first poll 60-80 min on; MIA none
+        book_sql = [x for x in sqls if "KXHIGH_orderbook_log" in x[0] and "IN (" in x[0]]
+        self.assertEqual(len(book_sql), 1)
+        self.assertIn(f"IN ('{MIA}', '{NY}')", book_sql[0][0])
+        self.assertEqual(book_sql[0][1:], (Y, Y))
+
+    def test_no_negative_zero(self):
+        self.assertEqual((D.cents(-0.04, sign=True), D.cents(-0.04), D.deg(-0.04)), ("+0.0¢", "0.0¢", "+0.0°F"))
+        self.assertEqual(D.cents(-0.06, sign=True), "-0.1¢")
+
+    def test_only_kxhigh_tickers_reach_the_sql(self):
+        rows = [{"fill_id": "x", "market_ticker": "KXHIGHNY-26NOV29-B55.5'; DROP", "fill_ts": dt.datetime.now(UTC)}]
+        self.assertEqual(D.api_markouts(rows, lambda *a: self.fail("queried")), {})
 
 
 if __name__ == "__main__":

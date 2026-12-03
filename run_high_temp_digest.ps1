@@ -2,6 +2,13 @@
 # Scheduler: "KL high-temp-digest", 6:12 PM daily, through
 # run_high_temp_digest_hidden.vbs so no console window shows.
 #
+# RETIRED 2026-12-03: the task is disabled. The weather bot's one daily email
+# is now the 10:15 ET morning email (send_weather_pnl_email.py, Jack: "combine
+# these into a single daily morning email, and clean it up"), which carries
+# the same P&L (high_temp_digest_pnl.build()) and reads the newest days from
+# Kalshi when this script's BigQuery wait would. To bring it back:
+#   schtasks /Change /TN "\KL high-temp-digest" /ENABLE
+#
 # It replaces the Claude Desktop scheduled task "high-temp-daily-digest"
 # (disabled 2026-10-12, Jack: "Yes, build it"). Every desktop run since 7/27
 # stalled on a permission prompt (bq, Write, a chained cd), and the app starts

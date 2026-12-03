@@ -13,7 +13,7 @@ $settings = New-ScheduledTaskSettingsSet -WakeToRun -AllowStartIfOnBatteries `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 75)
 $trigger = New-ScheduledTaskTrigger -Daily -At ([datetime]"2026-11-30 10:15")
 Register-ScheduledTask -TaskName $TaskName `
-    -Description "Weather bot (KXHIGH) daily P&L email, after Jane's: trailing 30 market days by day and by city, yesterday by market, the bot's own fills only (send_weather_pnl_email.py via run_weather_pnl_email.ps1). Output and task.log in run-logs\weather-pnl\." `
+    -Description "Weather bot (KXHIGH) daily morning email, its only one since 12/03: yesterday / 7 / 30 days, what happened, yesterday by market, 4 weeks, cities; the bot's own fills, the newest days read from Kalshi when BigQuery's load is late (send_weather_pnl_email.py via run_weather_pnl_email.ps1). Output and task.log in run-logs\weather-pnl\." `
     -Action (New-ScheduledTaskAction -Execute "wscript.exe" `
         -Argument "//B `"C:\Users\jackd\Documents\KL\run_weather_pnl_email_hidden.vbs`"" `
         -WorkingDirectory "C:\Users\jackd\Documents\KL") `
