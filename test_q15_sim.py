@@ -4,6 +4,8 @@ recording in a temp KL-data folder. Run in its own process (the module
 points temp_shadow_common at that folder at import):
 python -m unittest test_q15_sim
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import math
 import os

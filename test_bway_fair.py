@@ -1,6 +1,8 @@
 """Tests for bway_fair.py (Broadway weekly attendance; Jack 2026-10-25: "Can
 you build a fair value for this?" -> "Yes enroll it"). No network: the
 League page, its calendar and Kalshi are handed in."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import math
 import os

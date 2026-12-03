@@ -1,6 +1,8 @@
 """Tests for combo_rfq_logger.py and combo_rfq_score.py (the read-only combo
 maker shadow, 2026-11-05). No network: the logger's message side and the
 scorer's pricing, fills and report run on synthetic messages and markets."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import gzip
 import json
 import os

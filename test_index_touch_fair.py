@@ -1,6 +1,8 @@
 """index_touch_fair: the S&P 500 / Nasdaq-100 monthly high / low touch fair (2026-12-02).
 No network: the watch runs on a fake Hyperliquid poster and a fake Kalshi reader. Does not
 import incentive_mm (no sandbox needed)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import math
 import os
 import tempfile

@@ -1,6 +1,8 @@
 """relight_watch.new_waves: a registry wave the 24/7 wave check added inside the
 window is reported with its listed markets (2026-11-11: the +803 program jump of
 w1111-statenom read as "0 listed"). Temp files only."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import os
 import shutil

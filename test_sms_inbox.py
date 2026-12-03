@@ -1,6 +1,8 @@
 """sms_inbox.py + phone_actions.py (Jack 2026-11-08: text replies to Claude,
 "Yes, build it"). Pure functions and temp files only: no IMAP, no Claude, no
 sends, and the real list / registry are never touched."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import email
 import email.utils
 import json

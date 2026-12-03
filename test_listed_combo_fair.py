@@ -4,6 +4,8 @@
 Fixtures: the 11/17 13:30Z reads -- KXUSAIRANAGREEMENT-27-28 26/27, KXPRESPARTY-2028 D 67/68 and
 R 32/33, Feb-2028 WTI (CLG28) $71.54 against an $86.86 front month -- and the grids' own cell
 titles as Kalshi lists them; the two-yes/no-leg grids (TestPairGrids) on the 11/20 22:5xZ books."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import math
 import unittest

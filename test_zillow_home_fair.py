@@ -1,6 +1,8 @@
 """zillow_home_fair: the rules parse, the first-print model, the market
 entries and the Zillow file sync (Jack 2026-11-12: "can you build a fair
 value for this?")."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import math
 import os
 import shutil

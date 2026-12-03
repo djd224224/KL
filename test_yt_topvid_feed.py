@@ -1,4 +1,6 @@
 """Tests for yt_topvid_feed (the global #1 / #2 top-video markets' YouTube API feed)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import os
 import shutil

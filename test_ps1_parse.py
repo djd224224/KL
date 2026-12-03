@@ -6,6 +6,8 @@ is a PowerShell PARSE error ("$Day:" reads as a scope-qualified variable), and
 a parse error stops a script before its first line runs: the whole 04:30 review
 launcher would have died with no email and no alert. No test caught it; this
 one checks all of them with PowerShell's own parser (nothing is executed)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import os
 import shutil

@@ -1,5 +1,7 @@
 """Tests for nfl_snipe_bot (the NFL prop taker). No network: the exchange,
 the model watch and the kickoff feed are fakes."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import json
 import os

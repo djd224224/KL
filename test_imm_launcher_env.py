@@ -2,6 +2,8 @@
 run_incentive_mm.ps1 builds it, the bot's own record of it, and the drift
 between them. Temp folders only; no incentive_mm (Jack 2026-11-30: "Do this
 task here: Mirror env_overrides size mults in the IMM emails")."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import os
 import shutil

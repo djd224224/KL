@@ -3,6 +3,8 @@
 Kalshi, the NWS and the station lookups are stubbed; the file goes to a temp
 dir. Run: python -m unittest test_lowt_fair
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import math
 import os

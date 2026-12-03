@@ -1,5 +1,7 @@
 """Tests for yt_top1_fair (P(each listed video is #1 on the Global daily
 chart) from live view counts, for incentive_mm's #1 leader-bid pilot)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import os
 import shutil

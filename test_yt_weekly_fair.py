@@ -1,4 +1,6 @@
 """Tests for yt_weekly_fair (the YouTube weekly artist-views pilot's fair)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import os
 import tempfile

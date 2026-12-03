@@ -2,6 +2,8 @@
 Kalshi's settlement records before the IMM shared the account, this bot's own
 fills from then on, kept in GCS once computed (Jack 2026-10-29: "PnL history in
 this is wrong")."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import datetime as dt
 import os
 import re

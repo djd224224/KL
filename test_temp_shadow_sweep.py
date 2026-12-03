@@ -11,6 +11,8 @@ REAL scoring / sim / policy code; a constant FairModel stand-in fixes fairs.
 
 Run: PYTHONIOENCODING=utf-8 python -m unittest test_temp_shadow_sweep -v
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import os
 import tempfile
 

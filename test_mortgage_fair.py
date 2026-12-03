@@ -1,4 +1,6 @@
 """Tests for mortgage_fair (the long-dated mortgage gate's fair values)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import os
 import tempfile
 import unittest

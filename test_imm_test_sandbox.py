@@ -32,6 +32,7 @@ class TestSandbox(unittest.TestCase):
 
     def test_install_is_idempotent(self):
         self.assertEqual(sb.install(imm), sb.install(imm))
+        self.assertTrue(sb._state.get("guard"))             # one guard, however often
 
     def test_refuse_live(self):
         for p in (r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm\post_vote_dead_books.json",
@@ -102,6 +103,66 @@ class TestSandbox(unittest.TestCase):
         missing = sorted(m for m in mods if m.startswith("test_") and reaches(m) and not installs(m))
         self.assertEqual(missing, [])
         self.assertTrue(reaches("test_send_rt_settled_monitor"))
+        # 12/03 (review R-261201-01): EVERY test module, not only those reaching
+        # incentive_mm -- the crypto bots', the SMS inbox's, the fair writers' keep live
+        # run-logs paths of their own
+        missing_any = sorted(m for m in mods if m.startswith("test_") and not installs(m))
+        self.assertEqual(missing_any, [])
+
+    def test_the_guard_refuses_live_writes_and_lets_reads_pass(self):
+        """12/03: whatever path a test builds, a write, delete or rename inside a live
+        run-logs folder raises PermissionError before the OS sees it; a read passes. The
+        probe's folder does not exist, so even a broken guard could write nothing."""
+        import shutil
+        probe = os.path.join(sb.LIVE_RUNLOGS, "__sandbox_guard_probe__", "x.json")
+        probe2 = os.path.join(sb._LIVE_DEFAULT, "__sandbox_guard_probe__", "y.json")
+        d = tempfile.mkdtemp(prefix="imm_sandbox_guard_")
+        src = os.path.join(d, "src.json")
+        with open(src, "w", encoding="utf-8") as fh:        # outside: not refused
+            fh.write("{}")
+        tries = {
+            "open w": lambda: open(probe, "w"),
+            "open a": lambda: open(probe2, "a"),
+            "open r+": lambda: open(probe, "r+"),
+            "open x": lambda: open(probe, "x"),
+            "os.open": lambda: os.open(probe, os.O_WRONLY | os.O_CREAT),
+            "remove": lambda: os.remove(probe),
+            "unlink": lambda: os.unlink(probe2),
+            "replace onto": lambda: os.replace(src, probe),
+            "rename from": lambda: os.rename(probe, os.path.join(d, "z.json")),
+            "rmdir": lambda: os.rmdir(os.path.dirname(probe)),
+            "rmtree": lambda: shutil.rmtree(os.path.dirname(probe2)),
+        }
+        for what, fn in tries.items():
+            with self.assertRaises(PermissionError, msg=what):
+                fn()
+        with self.assertRaises(FileNotFoundError):          # a read is not refused
+            open(probe, "r")
+        self.assertTrue(os.path.exists(src))
+        self.assertIn(("open", probe), sb.refused())
+        self.assertIn(("os.rename", probe), sb.refused())
+
+    def test_the_guard_kill_switch(self):
+        """IMM_TEST_SANDBOX_GUARD=0 leaves the guard out (a child process: an audit hook
+        lasts its process). The probe's folder does not exist, so the open fails with
+        FileNotFoundError, not the guard's PermissionError."""
+        code = textwrap.dedent('''
+            import os, sys
+            sys.path.insert(0, HERE)
+            import imm_test_sandbox as sb
+            sb.install()
+            try:
+                open(os.path.join(sb.LIVE_RUNLOGS, "__sandbox_guard_probe__", "x.json"), "w")
+            except PermissionError:
+                print("GUARD ON")
+            except FileNotFoundError:
+                print("GUARD OFF")
+        ''').replace("HERE", repr(HERE))
+        for env_val, want in (("0", "GUARD OFF"), ("1", "GUARD ON")):
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", IMM_TEST_SANDBOX_GUARD=env_val)
+            out = subprocess.run([sys.executable, "-c", code], cwd=HERE, env=env,
+                                 capture_output=True, text=True, timeout=120)
+            self.assertIn(want, out.stdout + out.stderr, out.stdout + out.stderr)
 
     def test_a_module_imported_after_install_is_swept_and_the_env_points_home(self):
         """A KL module imported AFTER install() -- a test's own lazy import -- has its live

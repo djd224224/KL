@@ -3,6 +3,8 @@
 The job may only ever lose data on purpose, so most of what is asserted is
 what it must NOT do: compress a file a reader still rewrites, touch a type the
 bot reads, overwrite a .gz, or drop the original before the copy is proven."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import gzip
 import importlib
 import json

@@ -1,5 +1,7 @@
 """Tests for carbon_arc_fair.py (Carbon Arc month-to-date -> first-print
 fair values for incentive_mm's Carbon Arc gate, 2026-09-26)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import json
 import math

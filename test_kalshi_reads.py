@@ -1,5 +1,7 @@
 """kalshi_reads: signed-first Kalshi GETs with a public fallback (2026-09-27).
 No network: the signed client and requests.get are mocked."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import io
 import json

@@ -1,5 +1,7 @@
 """Tests for crypto_event_fair (Jack 2026-11-13: "you can quote both sides on
 these, built around fair value"). No network: the feeds are injected."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import math
 import unittest

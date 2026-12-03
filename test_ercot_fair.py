@@ -1,5 +1,7 @@
 """Tests for ercot_fair.py (KXTXERCOTPEAKD, ERCOT's daily peak hourly load).
 No network: ERCOT's feed and Kalshi are handed in, and requests.get raises."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import math
 import os

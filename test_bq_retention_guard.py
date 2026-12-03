@@ -1,6 +1,8 @@
 """Tests for bq_retention_guard.py's dataset coverage (the IMM review's moat
 backup, imm_review, joined Kalshi on 2026-11-26; review R-261124-20). A fake
 client stands in for BigQuery: nothing calls Google."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import unittest
 from types import SimpleNamespace

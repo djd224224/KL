@@ -6,6 +6,8 @@ No BigQuery and no network: build() takes plain rows.
 
     python -m unittest test_high_temp_digest_pnl
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import datetime as dt
 import json
 import os

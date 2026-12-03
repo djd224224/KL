@@ -1,4 +1,6 @@
 """Tests for usgs_quake_fair (the KXBIGGESTQUAKE bid-only gate's feeds)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import math
 import os

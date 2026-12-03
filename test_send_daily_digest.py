@@ -13,6 +13,8 @@ Kalshi-Settlements-archive.csv.
 send_daily_digest is imported inside setUp: importing it copies the alert
 credentials into os.environ and imports crypto_touch_mm, and a module-level
 import would do that during discovery, ahead of other test modules."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import csv
 import os
 import tempfile

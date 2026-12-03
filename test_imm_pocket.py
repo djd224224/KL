@@ -4,6 +4,8 @@ I ask for refresh, always give me an explanation of the days performance").
 
 Run: python -m unittest test_imm_pocket
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import os
 import sys

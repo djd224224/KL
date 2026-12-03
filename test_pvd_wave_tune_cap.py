@@ -1,6 +1,8 @@
 """--cap-usd tests for pvd_wave_tune.py (temp list, stubbed touches and dashboard; no network).
 Jack 2026-12-02: "If any market quoting more than $500 worth of contracts and pacing above early bank
 payout threshold, move it down to $500"."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import importlib.util, io, json, os, sys, tempfile, unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone

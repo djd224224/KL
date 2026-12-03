@@ -3,6 +3,8 @@
 2026-11-13: "anytime there is suspicious activity e.g. show better price and
 pull 3 times, move to 'heightened awareness bait mode'", then "Build it dry").
 Run: python -m unittest test_imm_heightened"""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import unittest
 

@@ -1,5 +1,7 @@
 """Tests for gasbuddy_fair.py (the AAA state-gas fair values behind the IMM's
 GasBuddy gate). No network: every fetch is injected or mocked."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import math
 import os

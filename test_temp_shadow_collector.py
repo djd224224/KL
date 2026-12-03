@@ -5,6 +5,8 @@ The data root is sandboxed to a fresh temp dir BEFORE temp_shadow_common is
 imported (it reads TEMP_SHADOW_DATA at import), so nothing here can touch the
 live KL-data\\temp-shadow recording, lock or status file.
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import os
 import sys
 import tempfile

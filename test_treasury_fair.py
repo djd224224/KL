@@ -1,4 +1,6 @@
 """Tests for treasury_fair (the Treasury touch gate's live yields + fairs)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from unittest import mock

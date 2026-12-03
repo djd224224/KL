@@ -11,6 +11,8 @@ runs) into a PowerShell harness that replaces every process, task and sleep
 call with a simulation, then runs Invoke-TaskRestart and reports what it
 did. Nothing here touches the live bot.
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import json
 import os

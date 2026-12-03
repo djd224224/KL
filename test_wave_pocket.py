@@ -1,4 +1,6 @@
 """wave_pocket tab names and the compact fills chart. No network, no files."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import unittest
 from datetime import datetime, timezone
 

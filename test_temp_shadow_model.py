@@ -6,6 +6,8 @@ reads or writes the live data root. Fixture rows are real study minutes
 (Kalshi /live_data/weather/miami?detailed=true, Oct 7-13 2026) inlined.
 Run: python -m unittest test_temp_shadow_model -v
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import os
 import tempfile
 

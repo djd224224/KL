@@ -1,4 +1,6 @@
 """Tests for yt_pilot_feed (the KXYTVIEWSW pilot's durable YouTube API feed)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import contextlib
 import io
 import json

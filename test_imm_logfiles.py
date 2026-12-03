@@ -1,4 +1,6 @@
 """Tests for imm_logfiles: plain and gzip day files read the same (R-261124-03)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import gzip
 import os
 import tempfile

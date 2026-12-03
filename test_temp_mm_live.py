@@ -12,6 +12,8 @@ TMM_EMAIL=0 so main() can never send mail.
 
 Run: PYTHONIOENCODING=utf-8 python -m unittest test_temp_mm_live -v
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import os
 import tempfile
 

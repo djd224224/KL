@@ -1,4 +1,6 @@
 """Tests for imm_ca_shadow_report.py (the Carbon Arc shadow scorer, 2026-10-16)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import json
 import os

@@ -2,6 +2,8 @@
 economic events can quote anytime not just when markets are shut, but need a fair value" ->
 "Yes, build it"). No network: the Kalshi reads and the 24/7 sources are stand-ins, the kept
 closes a temp file."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import importlib.util
 import json
 import math

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Tests for nfl_prop_snipe (read-only snipe scanner, 2026-10-04)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import unittest
 

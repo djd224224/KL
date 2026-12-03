@@ -30,7 +30,14 @@ modules reached incentive_mm that way without install(). Now install() also
 - puts a meta-path hook first: every KL module imported AFTER install() is swept as
   soon as it has run (a test's own lazy `import imm_quoted_windows`, say), and
 test_imm_test_sandbox checks that every test module whose imports reach incentive_mm,
-directly or not, calls install() at import."""
+directly or not, calls install() at import.
+
+EVERY TEST MODULE, AND A WRITE GUARD (2026-12-03, review R-261201-01). 111 test modules
+-- the crypto bots', the SMS inbox's, the wave alerts', the fair writers' -- never
+installed it, though about 60 of them import code that keeps run-logs paths. Now every
+test_*.py calls install() first thing, and install() adds an audit hook that refuses
+any write, delete or rename of a live run-logs path however the path was built (see
+_guard)."""
 import importlib.abc
 import os
 import sys
@@ -66,6 +73,66 @@ def refuse_live(path) -> str:
         raise RuntimeError(f"test sandbox: refusing to touch a LIVE path: {path} "
                            f"(run tests as `python -m unittest <module>`; see imm_test_sandbox.py)")
     return path
+
+
+# THE WRITE GUARD (2026-12-03, review R-261201-01; Jack: "Also fix the review", to "Go
+# ahead with the sandbox sweep and the fair-writer fix here?"). The sweep rewrites the
+# paths a module keeps in its globals. A path a function builds when it runs, a write a
+# module makes while it is being imported (before its sweep), and a module no sweep
+# reached still went to the live folder. So install() also adds a Python audit hook: in
+# a test process, an open for writing, a delete, a rename (os.replace too) or an rmtree
+# whose path is inside a live run-logs folder raises PermissionError before the OS sees
+# it. Reads pass. An audit hook cannot be removed, so it lasts the process;
+# IMM_TEST_SANDBOX_GUARD=0 leaves it out. `refused()` lists what it stopped.
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+_PATH_EVENTS = {"os.remove": (0,), "os.rmdir": (0,), "os.truncate": (0,),
+                "shutil.rmtree": (0,), "os.rename": (0, 1)}
+_refused: list = []
+
+
+def _as_path(p):
+    if p is None or isinstance(p, int):
+        return None
+    try:
+        return os.fsdecode(os.fspath(p))
+    except TypeError:
+        return None
+
+
+def _guard(event, args):
+    if event == "open":
+        if len(args) < 3:
+            return
+        mode, flags = args[1], args[2]
+        if not ((isinstance(flags, int) and flags & _WRITE_FLAGS)
+                or (isinstance(mode, str) and any(c in mode for c in "wax+"))):
+            return
+        idx = (0,)
+    else:
+        idx = _PATH_EVENTS.get(event)
+        if not idx:
+            return
+    for i in idx:
+        p = _as_path(args[i]) if i < len(args) else None
+        if p and is_live(p):
+            _refused.append((event, p))
+            raise PermissionError(13, f"test sandbox: refused {event} of a LIVE run-logs path "
+                                      f"(see imm_test_sandbox.py)", p)
+
+
+def refused() -> list:
+    """(event, path) for every live write, delete or rename the guard stopped."""
+    return list(_refused)
+
+
+def _install_guard() -> bool:
+    if _state.get("guard"):
+        return True
+    if os.environ.get("IMM_TEST_SANDBOX_GUARD", "1").strip() == "0":
+        return False
+    sys.addaudithook(_guard)
+    _state["guard"] = True
+    return True
 
 
 def _mapped(path: str, tmp: str) -> str:
@@ -153,8 +220,10 @@ class _SweepFinder(importlib.abc.MetaPathFinder):
 def install(imm=None) -> str:
     """Point every live run-logs path of incentive_mm (and of the KL modules already
     imported, and of every KL module imported after this) at one temporary folder for
-    this process, and IMM_STATUS_DIR at its incentive-mm folder. Idempotent; returns
-    the folder."""
+    this process, and IMM_STATUS_DIR at its incentive-mm folder; and refuse, from here
+    on, every write, delete or rename of a live run-logs path (the write guard above).
+    Idempotent; returns the folder."""
+    _install_guard()
     tmp = _state["tmp"]
     if tmp is None:
         tmp = tempfile.mkdtemp(prefix="imm_sandbox_")

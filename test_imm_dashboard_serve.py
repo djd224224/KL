@@ -1,4 +1,6 @@
 """imm_dashboard_serve: the tailnet door to the IMM dashboard page."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import gzip
 import http.client
 import os

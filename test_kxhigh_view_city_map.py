@@ -18,6 +18,8 @@ Kalshi on import, so it is parsed, never imported) and checks:
 
     python -m unittest test_kxhigh_view_city_map
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import ast
 import os
 import re

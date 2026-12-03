@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for datacenter_fair.py -- run: python -m unittest test_datacenter_fair"""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import json
 import os

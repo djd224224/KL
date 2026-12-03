@@ -4,6 +4,8 @@ team-news hold like the NFL's). No network: ESPN-shaped dicts.
 
 Run: python -m unittest test_league_news
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import os
 import sys
 import unittest

@@ -1,5 +1,7 @@
 """Tests for approval_fair.py (the RCP Trump-approval fair for KXTRUMPAPPROVE
 and KXAPRPOTUS). No network: the RCP feed and Kalshi are handed in."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import contextlib
 import io
 import json

@@ -1,5 +1,7 @@
 """Tests for send_html_email.wrap_body_for_email: Gmail drops <body> styles,
 so a dark digest page must carry its body rule on a wrapping div."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import unittest
 
 from send_html_email import wrap_body_for_email

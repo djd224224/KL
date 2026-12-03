@@ -1,4 +1,6 @@
 """replace_retry: the wave pipeline's file swaps wait out a reader (Jack 2026-11-25: "Yes, add the retry")."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import os
 import sys
 import tempfile

@@ -2,6 +2,8 @@
 pvd_waves.py datefix (misread_fixes), run --write's fair refresh + datefix calls, and
 pvd_wave_tune.py --fair-file. Temp files only, no network. Run with
 IMM_STATUS_DIR set to a scratch dir: python -m unittest test_pvd_waves_fair"""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import importlib.util, io, json, os, sys, tempfile, types, unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
@@ -105,6 +107,9 @@ class FairRunTests(unittest.TestCase):
         reg = os.path.join(d, "waves.json")
         json.dump({"waves": {"wX": wave}}, open(reg, "w"))
         m.load = lambda: json.load(open(reg))
+        # the pass lock sits beside REGISTRY: without this, every run in the KL tree took
+        # wave_pass_wX.lock in the live run-logs/pvd-scan (the sandbox guard refused it, 12/03)
+        m.REGISTRY = reg
         calls = []
         m.run_one = lambda cmd, env=None, tail=4: calls.append([os.path.basename(str(c)) for c in cmd]) or 0
         m.scan_cmd = lambda w, write, group="main": (["scan", group], None)

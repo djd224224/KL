@@ -2,6 +2,8 @@
 Jack "KXSNOWDAYS-01DEC26-01APR27, KXRAINTHANKSGIVING-26NOV26 (and rain/snow
 markets generally) should have fair value calculations and auto-quoted when
 they come online")."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import os
 import shutil

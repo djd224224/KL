@@ -4,6 +4,8 @@ feed like Miami temp, with recorder and a week of testing"). No network.
 Run in its own process (it points temp_shadow_common at a temp folder at
 import): python -m unittest test_q15_collector
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import os
 import sys
 import tempfile

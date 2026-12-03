@@ -1,4 +1,6 @@
 """wave_fair.py: the Friday-close reference and the per-source fallback (no network)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import importlib.util, json, math, os, sys, tempfile, unittest
 from datetime import datetime, timedelta, timezone
 

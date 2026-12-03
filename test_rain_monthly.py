@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for rain_monthly.py — run: python -m unittest test_rain_monthly
 All network access is monkeypatched; no test touches IEM/ACIS/NWS/Kalshi."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import math
 import random

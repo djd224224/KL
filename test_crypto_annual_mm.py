@@ -6,6 +6,8 @@ All crypto fleets together (the isolation tests are the point of doing so):
       python -m unittest test_crypto_touch_mm test_crypto_touch_mm_weekly \
           test_crypto_updown_mm test_crypto_annual_mm
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import contextlib
 import math

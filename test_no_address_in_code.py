@@ -16,6 +16,8 @@ and a failure names only the files.
 
 Run: python -m unittest test_no_address_in_code
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import os
 import subprocess

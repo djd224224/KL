@@ -1,4 +1,6 @@
 """Tests for crypto_caps (the daily digest's cap check, 2026-11-01)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import os
 import tempfile

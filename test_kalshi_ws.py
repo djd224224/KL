@@ -4,6 +4,8 @@
 Everything runs against an in-process WebSocket server on 127.0.0.1 (plain
 ws://, no TLS, no network): the frame codec, the handshake, timeouts that
 must not lose data, and the feed's book / sequence / subscription logic."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import base64
 import json

@@ -1,4 +1,6 @@
 """--size-mult-file tests for the scratch pvd_wave_tune.py (temp list, no network)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import importlib.util, io, json, os, sys, tempfile, unittest
 from contextlib import redirect_stdout
 

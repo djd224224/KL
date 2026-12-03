@@ -1,6 +1,8 @@
 """Tests for imm_fast_cancel_report.py (the faster fast cancel's 3-day report,
 Jack 2026-10-17: "Yes, and email report in 3 days"). Synthetic logs in a temp
 dir; nothing under run-logs is read."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import os
 import shutil

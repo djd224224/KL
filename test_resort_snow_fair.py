@@ -1,6 +1,8 @@
 """Tests for resort_snow_fair.py (ski-resort season snowfall fair values for
 incentive_mm's resort snow gate, Jack 2026-10-22 "Do it best you can and
 quote it"). No network: the feeds are mocked."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import json
 import math

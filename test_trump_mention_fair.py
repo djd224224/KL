@@ -1,6 +1,8 @@
 """Tests for trump_mention_fair.py (KXTRUMPMENTION / KXTRUMPMENTIONB pre-event
 fairs; Jack 2026-10-25: "weight near-term more heavily"). No network: Kalshi
 is a fixture behind get_text / get_json, and requests.get fails loudly."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import math
 import os

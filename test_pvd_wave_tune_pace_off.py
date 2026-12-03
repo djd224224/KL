@@ -1,6 +1,8 @@
 """--pace-off tests for pvd_wave_tune.py (temp list, stubbed touches and dashboard; no network).
 Jack 2026-12-03: "Standing rule" -- a 2028-wave market pacing under $0.75 on two reads from about hour 19
 of its period goes off for the rest of that period, and its size comes back at its next relight."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import importlib.util, io, json, os, sys, tempfile, unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone

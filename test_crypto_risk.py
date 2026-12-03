@@ -2,6 +2,8 @@
 2026-11-30: "$300 per coin, $800 on 10%, $2000 on 20%", raised to "$500 per
 coin, $1.2k for all coins" the same day, each coin scaled by
 its 90-day beta to BTC). Every file this writes is in a temp dir."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import math
 import os

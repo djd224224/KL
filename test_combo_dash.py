@@ -1,5 +1,7 @@
 """Tests for combo_dash.py (the combo maker pilot's local dashboard,
 2026-11-05). Synthetic files and a fake Kalshi client; no network."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import gzip
 import json
 import os

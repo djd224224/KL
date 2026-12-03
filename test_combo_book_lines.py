@@ -1,5 +1,7 @@
 """Tests for combo_book_lines.py (the sportsbook's vig-free line as the combo
 shadow's second fair, 2026-11-05). No network."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import os
 import tempfile

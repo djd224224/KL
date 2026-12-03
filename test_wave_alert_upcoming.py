@@ -2,6 +2,8 @@
 (Jack 2026-11-14: "market-wave skill should also scan upcoming rewards markets and callout if a
 wave would be greenlit so i have advanced notice"), in the wave alerts' layout (Jack 2026-11-08:
 "X # of events greenlit or denied, reasoning, 10 names"). No sends, no reads."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import unittest
 from datetime import datetime, timezone
 

@@ -8,6 +8,8 @@ way to $1 (2026-10-01).
 
 imm_cpi_pilot_report is imported inside setUp, as the other report tests
 import theirs."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import unittest
 
 

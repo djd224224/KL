@@ -1,5 +1,7 @@
 """Tests for openrouter_share_fair.py (OpenRouter's Market Share chart ->
 fair values for incentive_mm's KX<AUTHOR>SHARE gate, 2026-09-30)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import json
 import math

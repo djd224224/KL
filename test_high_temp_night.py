@@ -15,6 +15,8 @@ executes it. What it pins down:
 
     python -m unittest test_high_temp_night
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import hashlib
 import os
 import unittest

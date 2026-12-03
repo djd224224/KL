@@ -12,6 +12,8 @@ import temp_shadow_scoring / temp_shadow_sim).
 
 Run: PYTHONIOENCODING=utf-8 python -m unittest test_temp_mm_policy -v
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import os
 import tempfile
 

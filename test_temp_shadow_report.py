@@ -5,6 +5,8 @@ temp_shadow module is imported, so nothing here touches the live data root.
 No email is ever sent (the subprocess runner is mocked) and the real
 temp_shadow_sim / temp_shadow_model are replaced by stubs where needed.
 """
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import os
 import tempfile
 

@@ -1,6 +1,8 @@
 """Tests for snow_monthly_fair.py (monthly snowfall fair values for
 incentive_mm's KX<CITY>SNOWM gate, 2026-10-04 "build the snow feed"). No
 network: the feeds are mocked."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 
 import json
 import os

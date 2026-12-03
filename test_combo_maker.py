@@ -1,5 +1,7 @@
 """Tests for combo_maker.py (the Strategy 1 combo maker pilot, 2026-11-05).
 A fake client; nothing reaches Kalshi."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
 import json
 import os
 import tempfile
