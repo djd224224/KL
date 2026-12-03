@@ -4226,7 +4226,7 @@ class TestPlaceWithCaps(unittest.TestCase):
         with mock.patch.object(imm, "LADDER_MODE", "atref"), \
                 mock.patch.object(imm, "REF_DEPTH_MAX_MULT", 3.0), \
                 mock.patch.dict(imm.SIDE_MULT_SERIES, {"KXCAPT": (1.5, 0.75)}), \
-                mock.patch.object(imm, "hour_scaled_levels", lambda s, now: [(0, 45)]):
+                mock.patch.object(imm, "hour_scaled_levels", lambda s, now, ticker=None: [(0, 45)]):
             self.assertEqual(self.bot.place_with_caps(
                 [Quote("KXCAPT-27FEB28-T29", "bid", 80, 204)], [], set(), self.now), 1)
             # ...the cap still binds just past it
@@ -48087,17 +48087,23 @@ class TestAlbumStreamsPreRelease(unittest.TestCase):
         # other markets untouched
         self.assertEqual(imm.album_pre_release_mult("KXMLBNEXTTEAM-68GSPRINGER4-TOR"), 1.0)
 
+    def _rests(self, levels_mult, pre_release, blackout, hour=1.0):
+        """One cycle's resting sides with the family's rungs at x`levels_mult`,
+        the rule on or off, the window shut or open, the album's hour
+        multiplier pinned to `hour`."""
+        from dataclasses import replace
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {self.S: replace(
+                imm.SERIES_OVERRIDES[self.S],
+                levels=imm.scale_levels(imm.LEVELS, levels_mult))}), \
+                mock.patch.object(imm, "series_in_blackout", lambda s, n: blackout), \
+                mock.patch.object(imm, "ALBUM_PRE_RELEASE_ENABLE", pre_release), \
+                mock.patch.object(imm, "album_hour_mult", lambda n: hour):
+            bot = self._bot()
+            bot.run_cycle()
+            return bot, self._sides(bot)
+
     def test_quoted_outside_the_window_before_release_and_not_after(self):
-        def rests(levels_mult, pre_release, blackout):
-            from dataclasses import replace
-            with mock.patch.dict(imm.SERIES_OVERRIDES, {self.S: replace(
-                    imm.SERIES_OVERRIDES[self.S],
-                    levels=imm.scale_levels(imm.LEVELS, levels_mult))}), \
-                    mock.patch.object(imm, "series_in_blackout", lambda s, n: blackout), \
-                    mock.patch.object(imm, "ALBUM_PRE_RELEASE_ENABLE", pre_release):
-                bot = self._bot()
-                bot.run_cycle()
-                return bot, self._sides(bot)
+        rests = self._rests
         # the control: a plain x3 family member inside its window
         _b, x3 = rests(3.0, False, False)
         self.assertGreater(min(x3.get("bid", 0), x3.get("ask", 0)), 0, x3)
@@ -48117,7 +48123,76 @@ class TestAlbumStreamsPreRelease(unittest.TestCase):
         self.assertGreater(min(x4.get("bid", 0), x4.get("ask", 0)), 0, x4)
         self.assertNotEqual(x4, x3)
 
+    def test_quiet_hours_and_evening_on_top_of_x3(self):
+        # Jack 2026-12-03: "3x base means 60, and overnight and evening
+        # multipliers should apply ontop" -- the launcher's windows: 00-08 ET
+        # x3, 18-23 ET x1.5 (the quiet hour wins), no Saturday step
+        quiet = {h: 3.0 for h in range(0, 9)}
+        evening = {h: 1.5 for h in range(18, 24)}
+        with mock.patch.object(imm, "global_hour_mults", lambda d: quiet), \
+                mock.patch.object(imm, "evening_hour_mults", lambda d: evening):
+            bot = IncentiveMarketMaker(client=None, live=False)
+            msm = bot._market_size_mult(self.T)
+            for now, h in ((utc(2068, 12, 4, 7, 0), 3.0),        # Tue 02:00 ET
+                           (utc(2068, 12, 4, 13, 59), 3.0),      # 08:59 ET
+                           (utc(2068, 12, 4, 14, 0), 1.0),       # 09:00 ET
+                           (utc(2068, 12, 4, 22, 59), 1.0),      # 17:59 ET
+                           (utc(2068, 12, 4, 23, 0), 1.5),       # 18:00 ET
+                           (utc(2068, 12, 5, 4, 59), 1.5),       # 23:59 ET
+                           (utc(2068, 12, 8, 17, 0), 1.0)):      # Sat 12:00 ET
+                self.assertEqual(imm.album_hour_mult(now), h, now)
+                self.assertEqual(imm.market_hour_mult(self.T, self.S, now), h, now)
+                self.assertEqual(imm.scale_levels(imm.hour_scaled_levels(self.S, now, self.T), msm),
+                                 imm.scale_levels(imm.LEVELS, 3.0 * h), now)
+                # the series alone, and its family's other markets: x1 by the clock
+                self.assertEqual(imm.hour_scaled_levels(self.S, now),
+                                 imm.scale_levels(imm.LEVELS, 4.0), now)
+                self.assertEqual(imm.market_hour_mult(
+                    "KXMLBNEXTTEAM-68GSPRINGER4-TOR", "KXMLBNEXTTEAM", now), 1.0, now)
+            # from release: the family's x1 clock again
+            rel = imm.album_release_utc(self.T)
+            self.assertEqual(imm.market_hour_mult(self.T, self.S, rel + timedelta(hours=1)), 1.0)
+            # the floor projection walks the same hours: a weekday's 9 quiet
+            # hours at x3, 6 evening at x1.5, 9 day hours at x1
+            prof = dict(imm.size_mult_profile(self.S, utc(2068, 12, 4, 5, 0), 1.0, self.T))
+            self.assertAlmostEqual(prof[3.0], 9 / 24, places=9)
+            self.assertAlmostEqual(prof[1.5], 6 / 24, places=9)
+            self.assertAlmostEqual(prof[1.0], 9 / 24, places=9)
+        # the quote loop at night: the x9 book a plain family member rests on
+        # x9 rungs, outside the window
+        _b, night = self._rests(4.0, True, True, hour=3.0)
+        _b, x9 = self._rests(9.0, False, False)
+        self.assertEqual(night, x9)
+        _b, day = self._rests(4.0, True, True, hour=1.0)
+        self.assertNotEqual(night, day)
+
+    def test_the_event_room_fits_every_programmed_strike(self):
+        # Jack 2026-12-03 "Yes raise event caps": the family's 600 split over
+        # 18 GTA VI strikes rested 33 a side; before release the event's room
+        # is every programmed strike's x3 side at the hour
+        side3 = sum(s for _t, s in imm.scale_levels(imm.LEVELS, 3.0))
+        side9 = sum(s for _t, s in imm.scale_levels(imm.LEVELS, 9.0))
+        fam = imm.ASTEST_MLB_EVENT_CAP
+        with mock.patch.dict(imm.EVENT_PROGRAMMED_N, {self.EV: 19}):
+            with mock.patch.object(imm, "album_hour_mult", lambda n: 1.0):
+                self.assertEqual(imm.album_event_room(self.EV), 19 * side3)
+                self.assertEqual(imm.event_cap_contracts(self.EV), max(fam, 19 * side3))
+            with mock.patch.object(imm, "album_hour_mult", lambda n: 3.0):
+                self.assertEqual(imm.event_cap_contracts(self.EV), max(fam, 19 * side9))
+            # from release, or the rule off: the family's cap
+            rel = imm.album_release_utc(self.EV)
+            self.assertEqual(imm.album_event_room(self.EV, rel), 0.0)
+            with mock.patch.object(imm, "ALBUM_PRE_RELEASE_ENABLE", False):
+                self.assertEqual(imm.event_cap_contracts(self.EV), fam)
+        # no program on the event: the family's cap
+        self.assertEqual(imm.event_cap_contracts("KXALBUMSTREAMS-VIS68DEC17"), fam)
+        # the family's other events: untouched
+        self.assertEqual(imm.album_event_room("KXMLBNEXTTEAM-68GSPRINGER4"), 0.0)
+
     def test_the_payout_floor_counts_every_pre_release_hour(self):
+        p = mock.patch.object(imm, "album_hour_mult", lambda n: 1.0)
+        p.start()
+        self.addCleanup(p.stop)
         start = utc(2068, 11, 27, 14, 17)                    # 09:17 ET
         self.assertNotIn(0.0, dict(imm.size_mult_profile(self.S, start, 1.0, self.T)))
         # the series alone (no market): the family's window weighting

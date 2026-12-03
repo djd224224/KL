@@ -2910,13 +2910,42 @@ def applied_mention_mult(series: str) -> float:
     return m * size_test_mult(series)
 
 
-def hour_scaled_levels(series: str, now_utc: datetime) -> List[Tuple[int, int]]:
+def album_hour_mult(now_utc: datetime) -> float:
+    """The quiet-hours or evening multiplier a long-dated series takes at
+    this ET hour -- the global windows alone (global_hour_mults, then
+    evening_hour_mults: 00-08 ET x3 and 18-23 ET x1.5 at the live launcher;
+    a quiet hour is never also an evening one), no Saturday step -- which a
+    first-week streams market takes on top of its x3 before release (Jack
+    2026-12-03: "overnight and evening multipliers should apply ontop")."""
+    et = now_utc.astimezone(ET)
+    mults = global_hour_mults(et.date())
+    if et.hour in mults:
+        return mults[et.hour]
+    return evening_hour_mults(et.date()).get(et.hour, 1.0)
+
+
+def market_hour_mult(ticker: Optional[str], series: str, now_utc: datetime) -> float:
+    """hour_size_mult for ONE market: its series' own, x album_hour_mult for a
+    first-week streams market before its album is out (FIRST-WEEK STREAMS
+    BEFORE RELEASE: its family quotes x1 by the clock). The hour multiplier
+    every per-market reader takes -- the quote loop's ladder and reference
+    cap, the estimator's probe and live key, the floor projection's hour
+    walk, the collateral charge, the placement guard."""
+    m = hour_size_mult(series, now_utc)
+    if ticker and album_pre_release(ticker, now_utc):
+        m *= album_hour_mult(now_utc)
+    return m
+
+
+def hour_scaled_levels(series: str, now_utc: datetime,
+                       ticker: Optional[str] = None) -> List[Tuple[int, int]]:
     """series_levels() with the family (mention) and hour multipliers applied
     to every rung size (half-up rounding, floor 1). The single ladder-shape
     source for the quote loop, the placement caps, the collateral estimate
-    and the yield overlay."""
+    and the yield overlay. With `ticker`, that market's hour multiplier
+    (market_hour_mult)."""
     lv = series_levels(series)
-    m = hour_size_mult(series, now_utc) * applied_mention_mult(series)
+    m = market_hour_mult(ticker, series, now_utc) * applied_mention_mult(series)
     if m == 1.0:
         return lv
     return [(t, max(1, int(s * m + 0.5))) for t, s in lv]
@@ -2962,9 +2991,11 @@ def size_mult_profile(series: str, start_utc: datetime,
     2026-11-26) carries 0 for every hour outside it -- it rests nothing
     then, so those hours earn nothing toward the payout floor -- except, for
     `ticker`, the hours a first-week streams market rests before its album is
-    out (album_pre_release: every hour, 2026-12-02)."""
+    out (album_pre_release: every hour, 2026-12-02), each at that market's
+    own hour multiplier (market_hour_mult: the quiet-hours and evening sizes
+    on top, 2026-12-03)."""
     if horizon_days <= 0:
-        return [(hour_size_mult(series, start_utc), 1.0)]
+        return [(market_hour_mult(ticker, series, start_utc), 1.0)]
     remaining = min(horizon_days, max(FLOOR_PROFILE_MAX_DAYS, 1.0 / 24)) * 24.0
     weights: Dict[float, float] = {}
     # read at call time: defined further down
@@ -2978,7 +3009,7 @@ def size_mult_profile(series: str, start_utc: datetime,
         mid = t + timedelta(hours=step / 2.0)
         m = 0.0 if (win and series_in_blackout(series, mid)
                     and not (ticker and album_pre_release(ticker, mid))) \
-            else hour_size_mult(series, mid)
+            else market_hour_mult(ticker, series, mid)
         weights[m] = weights.get(m, 0.0) + step
         t += timedelta(hours=step)
         remaining -= step
@@ -3772,7 +3803,10 @@ def event_cap_contracts(event_ticker: str) -> float:
     # VoteHub 2026-10-27)
     _asf = astest_family(series)
     if _asf is not None:
-        return astest_knob(_asf, "EVENT_CAP")
+        # (a first-week streams event before release: room for every
+        # programmed strike's whole ladder, album_event_room, 2026-12-03)
+        return max(astest_knob(_asf, "EVENT_CAP"),
+                   globals().get("album_event_room", lambda e: 0.0)(event_ticker))
     # the YouTube #1 leader-bid pilot (2026-10-14): YT1_EVENT_CAP net per event
     if series == globals().get("YT1_SERIES") and globals().get("YT1_ENABLE"):
         return globals()["YT1_EVENT_CAP"]
@@ -15369,11 +15403,17 @@ SERIES_OVERRIDES.update({
 # so it rests 00:00-07:00 ET only, at the family's x4. Before the album is out
 # there is no stream count for anyone to know, so until release a market
 # rests at EVERY hour at ALBUM_PRE_RELEASE_SIZE_MULT (x3) the base ladder
-# (LEVELS) -- its night hours too: x3, not the family's x4 -- under the
-# family's caps (ASTEST_MLB_MAX_POSITION a market, ASTEST_MLB_EVENT_CAP an
-# event) and stops (the $100 day halt, the 15-minute fill pause, the burst
-# breaker, safe-join, astest_mlb_stop.txt). From release, the family's own
-# window and size again. Release = 00:00 on the tracking week's first day in
+# (LEVELS: 60 a side at IMM_LEVELS=0:20), with the quiet-hours and evening
+# multipliers on top (Jack 2026-12-03: "3x base means 60, and overnight and
+# evening multipliers should apply ontop"; album_hour_mult -> market_hour_mult:
+# 60 09-18 ET, 90 18-24 ET, 180 00-09 ET at the live launcher; no Saturday
+# step), under the family's per-market cap (ASTEST_MLB_MAX_POSITION) and stops
+# (the $100 day halt, the 15-minute fill pause, the burst breaker, safe-join,
+# astest_mlb_stop.txt). Its event cap is room for every programmed strike's
+# ladder at the hour (album_event_room: 19 GTA VI strikes x 60 = 1,140 by
+# day; Jack 2026-12-03 "Yes raise event caps" -- the family's 600 split over
+# 18 strikes left each 33 a side), never under the family's. From release,
+# the family's own window, size and caps again. Release = 00:00 on the tracking week's first day in
 # ALBUM_RELEASE_TZ (New Zealand, the first place a Friday album comes out:
 # Thursday 11:00Z, 06:00 ET), read from the ticker date less 6 days; a date
 # that does not parse leaves the market to the family's rules. The factor
@@ -15424,6 +15464,19 @@ def album_pre_release(ticker: str, now_utc: Optional[datetime] = None) -> bool:
     if rel is None:
         return False
     return (now_utc or datetime.now(timezone.utc)) < rel
+
+
+def album_event_room(event_ticker: str, now_utc: Optional[datetime] = None) -> float:
+    """A first-week streams event's room before release: every programmed
+    strike's x3 base side at this hour's multiplier (album_hour_mult) --
+    EVENT_PROGRAMMED_N x 60 x 1 / 1.5 / 3 at the live launcher. 0 for any
+    other event and from release (the family's own cap then)."""
+    now = now_utc or datetime.now(timezone.utc)
+    if not album_pre_release(event_ticker, now):
+        return 0.0
+    side = sum(s for _t, s in scale_levels(
+        LEVELS, ALBUM_PRE_RELEASE_SIZE_MULT * album_hour_mult(now)))
+    return float(EVENT_PROGRAMMED_N.get(event_ticker, 0) * side)
 
 
 def album_pre_release_mult(ticker: str, now_utc: Optional[datetime] = None) -> float:
@@ -23692,7 +23745,7 @@ def floor_size_profile(series: str, ticker: str, start_utc: datetime,
     multipliers alone. `touch` = the (bid, ask) the COST TIERS read, held
     for the window as the estimate holds the book."""
     if horizon_days <= 0:
-        return [((hour_size_mult(series, start_utc),)
+        return [((market_hour_mult(ticker, series, start_utc),)
                  + side_size_mults(ticker, start_utc, touch=touch), 1.0)]
     end = start_utc + timedelta(days=horizon_days)
     cuts = sorted(c for c in side_mult_change_points(ticker)
@@ -43046,7 +43099,7 @@ class IncentiveMarketMaker:
                 return 0.0
             bid = int(meta.mid_cents - meta.spread_cents / 2)
             ask = int(meta.mid_cents + meta.spread_cents / 2)
-            lv = scale_levels(hour_scaled_levels(meta.series, now_utc),
+            lv = scale_levels(hour_scaled_levels(meta.series, now_utc, meta.ticker),
                               self._market_size_mult(meta.ticker))
             # per-side deep-reference size multipliers (2026-08-02 audit):
             # atref rests up to 2x the spec size, so an unscaled reservation
@@ -46297,7 +46350,7 @@ class IncentiveMarketMaker:
         meta.ab_size_mult = _abm       # decision-input logging (analytics only)
         # capped so hour x ref <= TOTAL_SIZE_MULT_CAP; consumers (side rooms,
         # collateral reservation) inherit the cap through these meta fields
-        _hm = hour_size_mult(meta.series, datetime.now(timezone.utc))
+        _hm = market_hour_mult(meta.ticker, meta.series, datetime.now(timezone.utc))
         meta.est_hour_mult = _hm       # decision-input logging (analytics only)
         meta.ref_mult_bid = capped_ref_mult(ext_b, rb, "bid", hour_mult=_hm,
                                             series=meta.series)
@@ -46321,7 +46374,7 @@ class IncentiveMarketMaker:
         # multiplier the quote loop will apply -- _market_size_mult itself, so
         # the RT and Vercel floor boosts count here as they do in the loop
         _msm = self._market_size_mult(meta.ticker)
-        _lv = scale_levels(hour_scaled_levels(meta.series, _now), _msm)
+        _lv = scale_levels(hour_scaled_levels(meta.series, _now, meta.ticker), _msm)
         # Carbon Arc late-month rule: the hypothetical ladder is per side too,
         # so the reward estimate (and the $1 floor projection built on it)
         # see the size the quote loop will actually rest.
@@ -46835,7 +46888,7 @@ class IncentiveMarketMaker:
                     """Step b's live-hour ladder and lead, scored on the
                     external book."""
                     q_b = _probe_ladder(
-                        _hm, scale_levels(hour_scaled_levels(meta.series, _now),
+                        _hm, scale_levels(hour_scaled_levels(meta.series, _now, meta.ticker),
                                           max(_vbase, b) * _vys),
                         capped_ref_mult(_vxb, _vrb, "bid", hour_mult=_hm, series=meta.series),
                         capped_ref_mult(_vxa, _vra, "ask", hour_mult=_hm, series=meta.series),
@@ -46877,7 +46930,7 @@ class IncentiveMarketMaker:
                 def _art_share(b: float) -> float:
                     """Step b's live-hour capped ladder, scored on the external book."""
                     q_b = _probe_ladder(
-                        _hm, scale_levels(hour_scaled_levels(meta.series, _now),
+                        _hm, scale_levels(hour_scaled_levels(meta.series, _now, meta.ticker),
                                           max(_abase, b) * _ays),
                         capped_ref_mult(_axb, _arb, "bid", hour_mult=_hm, series=meta.series),
                         capped_ref_mult(_axa, _ara, "ask", hour_mult=_hm, series=meta.series),
@@ -49960,13 +50013,13 @@ class IncentiveMarketMaker:
             # 5/5/5 ladder with a tighter 50-contract net cap). For quote_all
             # series the cap/skew track the bot's OWN book, so the user's
             # coexisting manual position doesn't shrink the bot's room.
-            lv = hour_scaled_levels(meta.series, now_utc)
+            lv = hour_scaled_levels(meta.series, now_utc, t)
             # near-cliff SIZE mode (2026-09-26): x NEAR_CLIFF_SIZE_MULT until
             # the banked accrual crosses the cliff (same shape everywhere:
             # collateral reservation and placement guard scale with it)
             # ...and the yield size mode (2026-10-05): _market_size_mult
             lv = scale_levels(lv, self._market_size_mult(t))
-            hm = hour_size_mult(meta.series, now_utc)
+            hm = market_hour_mult(t, meta.series, now_utc)
             # a POST-VOTE DEAD BOOK (PVD_FILE): one flat PVD_SIZE rung a side --
             # no family, hour, size-test or per-market boost (Jack 2026-11-04:
             # "40 contracts a side, not 120")
@@ -52270,7 +52323,8 @@ class IncentiveMarketMaker:
             # multiplier — the precise per-book cap already ran in the
             # room/ladder layer, this is the runaway backstop.
             lv_now = scale_levels(
-                hour_scaled_levels(series, datetime.fromtimestamp(now_ts, tz=timezone.utc)),
+                hour_scaled_levels(series, datetime.fromtimestamp(now_ts, tz=timezone.utc),
+                                   q.ticker),
                 self._market_size_mult(q.ticker))
             cap_mult = REF_DEPTH_MAX_MULT if LADDER_MODE == "atref" else 1.0
             # a series sized up on one side (SIDE_MULT_SERIES, or its family's
@@ -54993,9 +55047,10 @@ class IncentiveMarketMaker:
         if ALBUM_PRE_RELEASE_ENABLE and ALBUM_PRE_RELEASE_SIZE_MULT > 0:
             log(f"first-week streams before release (2026-12-02): "
                 f"{','.join(sorted(ALBUM_PRE_RELEASE_SERIES))} quoted at every hour at "
-                f"x{ALBUM_PRE_RELEASE_SIZE_MULT:g} the base ladder until 00:00 "
+                f"x{ALBUM_PRE_RELEASE_SIZE_MULT:g} the base ladder x the quiet-hours / "
+                f"evening windows, event room for every programmed strike, until 00:00 "
                 f"{ALBUM_RELEASE_TZ} on the tracking week's first day, then its "
-                f"family's window and size")
+                f"family's window, size and caps")
         if RELEASE_PAUSE:
             _cal = load_release_calendar(force=True)
             _now = datetime.now(timezone.utc)

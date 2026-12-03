@@ -11505,3 +11505,17 @@ Jack 2026-12-02 (~01:45Z 12/03): "quote first week stream markets at 3x base bef
   - `album_pre_release_mult` sits in `_market_size_mult` (x3 over the family's x4 = 0.75), so every ladder reader sees the same x3.
   - The quote loop's window check and `size_mult_profile` (floor projection, now given the ticker) skip a pre-release market.
 - **Off:** `IMM_ALBUM_PRE_RELEASE=0`. Size: `IMM_ALBUM_PRE_RELEASE_SIZE_MULT`. Series: `IMM_ALBUM_PRE_RELEASE_SERIES`.
+
+### 2026-12-03 — first-week streams before release: quiet-hours and evening sizes on top, event room for every strike
+
+Jack 2026-12-03 (~02:45Z), on the GTA VI event resting 33 a side: "Yes raise event caps. Also 3x base means 60, and overnight and evening multipliers should apply ontop".
+
+- **Size:** before release a KXALBUMSTREAMS market rests 60 a side (x3 base) times the global windows a long-dated series takes: 00-08 ET x3 (180), 18-23 ET x1.5 (90), 09-17 ET x1 (60). There is no Saturday step.
+  - `album_hour_mult` feeds `market_hour_mult(ticker, series, now)`, the per-market hour reader.
+  - `hour_scaled_levels(series, now, ticker)` takes it, at every per-market site: the quote loop (ladder and the reference cap's `hm`), the estimator (probe and live key), the floor projection's hour walk, the collateral charge and the placement guard.
+- **Event cap** (`album_event_room`): every programmed strike's x3 side at the hour, never under the family's 600.
+  - GTA VI (19 strikes): 1,140 by day, 1,710 in the evening, 3,420 overnight.
+  - Ariana Grande (13 strikes): 780 / 1,170 / 2,340.
+  - The family's 600 split over 18 GTA VI strikes had left each 33 a side.
+- **Unchanged:** the per-market cap stays the family's 200; an overnight 180-lot rung fits under it. The family's stops are unchanged. From release, the family's window, size and caps apply again.
+- **Off:** `IMM_ALBUM_PRE_RELEASE=0`.
