@@ -1,0 +1,257 @@
+"""--pace-off tests for pvd_wave_tune.py (temp list, stubbed touches and dashboard; no network).
+Jack 2026-12-03: "Standing rule" -- a 2028-wave market pacing under $0.75 on two reads from about hour 19
+of its period goes off for the rest of that period, and its size comes back at its next relight."""
+import importlib.util, io, json, os, sys, tempfile, unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+R1, R2 = "KXRPRESPRIMARY-28IN-TMAS", "KXRPRESPRIMARY-28IA-TCAR"
+
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+NOW = datetime.now(timezone.utc)
+PS = iso(NOW - timedelta(hours=30))           # 30 h into the period
+PS_NEW = iso(NOW - timedelta(hours=1))        # the next period, 1 h in
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("pvd_wave_tune_poff_t", os.path.join(HERE, "pvd_wave_tune.py"))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def entry(**kw):
+    e = {"bid_max": 7, "ask_min": 2, "size": 300, "bid_size": 4500, "ask_size": 0, "stop": "2099-01-01T00:00:00Z",
+         "period_start": PS, "follow_book": True, "added": f"scan {PS[:16]}Z (relit; ROI 0.1%/day)"}
+    e.update(kw)
+    return e
+
+
+class PaceOffTests(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.lst = os.path.join(self.d, "list.json")
+        json.dump({"markets": {R1: entry(), R2: entry()}}, open(self.lst, "w"))
+        self.touch = {R1: (4.0, 5.0, 0.0), R2: (4.0, 5.0, 0.0)}
+        self.proj = {R1: 0.31, R2: 0.90}
+        self.row = {}                    # per-ticker overrides of the dashboard row
+        self.dash_up = True
+        self.dash_period = PS
+        self.rest = {}
+
+    def run_tune(self, extra=("--pace-off", "0.75", "--pace-off-gap-min", "0"), env=None):
+        mod = load()
+        mod.LIST, mod.LOCK = self.lst, os.path.join(self.d, "scan.lock")
+        mod.read_touches = lambda ts_: (dict(self.touch), 0)
+
+        def dash(url):
+            if not self.dash_up:
+                raise OSError("connection refused")
+            rows = []
+            for t, p in self.proj.items():
+                r = {"ticker": t, "period": self.dash_period, "proj_period": p, "period_est": 0.05,
+                     "est_src": "bot", "active": True, "rest_ct": 4272, "ustate": "", "pos": 0}
+                r.update(self.row.get(t) or {})
+                rows.append(r)
+            return {"now": datetime.now(timezone.utc).isoformat(), "rows": rows}
+        mod.read_dash = dash
+        mod.read_resting_usd = lambda: json.loads(json.dumps(self.rest))
+        old, sys.argv = sys.argv, ["x", "--series", "KXRPRESPRIMARY", "--since", "2026-11-13T17:30:00Z", "--write",
+                                   "--bank-url", "http://127.0.0.1:1/data", *extra]
+        old_env = os.environ.get("PVD_PACE_OFF")
+        if env is not None:
+            os.environ["PVD_PACE_OFF"] = env
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                self.assertEqual(mod.main(), 0)
+        finally:
+            sys.argv = old
+            if env is not None:
+                if old_env is None:
+                    os.environ.pop("PVD_PACE_OFF", None)
+                else:
+                    os.environ["PVD_PACE_OFF"] = old_env
+        with open(self.lst) as fh:
+            return json.load(fh)["markets"], buf.getvalue()
+
+    def edit(self, t, **kw):
+        cur = json.load(open(self.lst))
+        cur["markets"][t].update(kw)
+        json.dump(cur, open(self.lst, "w"))
+
+    # ---- the rule
+    def test_two_reads_under_075_turn_it_off_and_one_over_is_not_judged(self):
+        L, out = self.run_tune()
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (4500, 0))     # a first read: nothing yet
+        self.assertEqual(L[R1]["pace_off"]["reads"], 1)
+        self.assertNotIn("pre", L[R1]["pace_off"])
+        self.assertIn("0 off for the period (0 new), 1 on a first read", out)
+        L, out = self.run_tune()
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+        self.assertEqual(L[R1]["pace_off"]["pre"], {"bid_size": 4500, "ask_size": 0})
+        self.assertEqual(L[R1]["pace_off"]["period"], PS)
+        self.assertIn("pacing $0.31 this period (30 h in), under $0.75 on 2 reads", L[R1]["pace_off"]["why"])
+        self.assertIn("1 off for the period (1 new), 0 on a first read", out)
+        self.assertEqual(L[R1]["size"], 300)                                    # size kept: 0 is the sides
+        # R2 paces $0.90: never judged
+        self.assertNotIn("pace_off", L[R2])
+        self.assertEqual(L[R2]["bid_size"], 4500)
+
+    def test_a_quick_second_run_is_not_a_second_read(self):
+        self.run_tune(extra=("--pace-off", "0.75"))
+        L, out = self.run_tune(extra=("--pace-off", "0.75"))                    # default gap 10 min
+        self.assertEqual(L[R1]["pace_off"]["reads"], 1)
+        self.assertEqual(L[R1]["bid_size"], 4500)
+
+    def test_a_read_10_min_later_counts(self):
+        self.run_tune(extra=("--pace-off", "0.75"))
+        cur = json.load(open(self.lst))
+        cur["markets"][R1]["pace_off"]["last"] = iso(datetime.now(timezone.utc) - timedelta(minutes=11))
+        json.dump(cur, open(self.lst, "w"))
+        L, _ = self.run_tune(extra=("--pace-off", "0.75"))
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+
+    def test_a_read_over_the_line_resets_the_count(self):
+        self.run_tune()
+        self.proj[R1] = 0.80
+        L, _ = self.run_tune()
+        self.assertNotIn("pace_off", L[R1])
+        self.proj[R1] = 0.31
+        L, _ = self.run_tune()
+        self.assertEqual(L[R1]["pace_off"]["reads"], 1)
+        self.assertEqual(L[R1]["bid_size"], 4500)
+
+    def test_not_before_hour_19(self):
+        ps = iso(NOW - timedelta(hours=10))
+        self.edit(R1, period_start=ps, added=f"scan {ps[:16]}Z (relit)")
+        self.dash_period = ps
+        for _ in range(3):
+            L, _ = self.run_tune()
+        self.assertNotIn("pace_off", L[R1])
+        self.assertEqual(L[R1]["bid_size"], 4500)
+
+    def test_a_market_listed_mid_period_gets_its_19_hours_from_the_listing(self):
+        added = iso(NOW - timedelta(hours=5))
+        self.edit(R1, added=f"scan {added[:16]}Z (new; ROI 0.1%/day)")
+        for _ in range(3):
+            L, _ = self.run_tune()
+        self.assertNotIn("pace_off", L[R1])
+
+    def test_only_markets_quoting_to_earn_are_judged(self):
+        for over in ({"ustate": "unwinding"}, {"ustate": "unwinding, nothing resting"}, {"rest_ct": 0},
+                     {"active": False}, {"est_src": "scan"}, {"period": "2026-11-25T05:00:00Z"}):
+            self.setUp()
+            self.row = {R1: over}
+            for _ in range(3):
+                L, _ = self.run_tune()
+            self.assertNotIn("pace_off", L[R1], over)
+            self.assertEqual(L[R1]["bid_size"], 4500, over)
+
+    # ---- for the rest of the period
+    def test_it_holds_for_the_period_as_the_pace_moves(self):
+        self.run_tune()
+        self.run_tune()
+        self.proj[R1] = 1.50
+        self.row = {R1: {"rest_ct": 0}}                                         # off: nothing rests
+        L, _ = self.run_tune()
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+        self.assertIn("pre", L[R1]["pace_off"])
+
+    def test_idempotent_no_rewrite(self):
+        self.run_tune()
+        L1, _ = self.run_tune()
+        import time
+        time.sleep(1.1)
+        L2, out = self.run_tune()
+        self.assertEqual(L1[R1], L2[R1])
+        self.assertNotIn("WROTE", out)
+        self.assertIn("1 off for the period (0 new)", out)
+
+    def test_the_next_period_brings_its_size_back(self):
+        self.run_tune()
+        self.run_tune()
+        self.edit(R1, period_start=PS_NEW, added=f"scan {PS_NEW[:16]}Z (relit; ROI 0.1%/day)")
+        self.dash_period = PS_NEW
+        L, out = self.run_tune()
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (4500, 0))
+        self.assertNotIn("pace_off", L[R1])
+        self.assertIn("WROTE", out)
+
+    def test_dashboard_down_no_new_reads_and_the_offs_stand(self):
+        self.run_tune()
+        self.run_tune()                                                         # R1 off
+        self.proj[R1], self.proj[R2] = 0.31, 0.40
+        self.dash_up = False
+        L, out = self.run_tune()
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+        self.assertNotIn("pace_off", L[R2])                                     # no read without the pace
+        self.assertIn("pace unknown: no new reads", out)
+
+    def test_dashboard_down_a_pending_read_stands(self):
+        self.proj[R2] = 0.40
+        self.run_tune()
+        self.dash_up = False
+        L, _ = self.run_tune()
+        self.assertEqual(L[R2]["pace_off"]["reads"], 1)
+
+    # ---- undo
+    def test_kill_switch_undoes_every_off(self):
+        self.run_tune()
+        self.run_tune()
+        L, out = self.run_tune(env="0")
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (4500, 0))
+        self.assertNotIn("pace_off", L[R1])
+        self.assertIn("pace off: off (PVD_PACE_OFF=0): 1 offs undone", out)
+
+    def test_unset_undoes_every_off(self):
+        self.run_tune()
+        self.run_tune()
+        L, out = self.run_tune(extra=())
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (4500, 0))
+        self.assertNotIn("pace_off", L[R1])
+        self.assertIn("pace off: off: 1 offs undone", out)
+
+    def test_sizes_changed_by_hand_stand(self):
+        self.run_tune()
+        self.run_tune()
+        self.edit(R1, bid_size=900, ask_size=0)                                 # a by-hand resize while off
+        L, _ = self.run_tune(extra=())
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (900, 0))
+
+    def test_a_pinned_market_is_left_alone(self):
+        for _ in range(3):
+            L, _ = self.run_tune(extra=("--pace-off", "0.75", "--pace-off-gap-min", "0", "--pin", f"{R1}:200"))
+        self.assertNotIn("pace_off", L[R1])
+        self.assertEqual(L[R1]["size"], 200)
+
+    # ---- with the $ cap
+    def test_with_the_cap_the_off_comes_off_first_and_the_cut_stands(self):
+        cap = ("--cap-usd", "100", "--pace-off", "0.75", "--pace-off-gap-min", "0")
+        self.proj[R1] = 2.0                                                     # pacing past $1.30: cut
+        self.rest = {R1: {"bid": [4500, 180.0], "ask": [0, 0.0]}}
+        L, _ = self.run_tune(extra=cap)
+        cut = (L[R1]["bid_size"], L[R1]["ask_size"])
+        self.assertEqual(cut, (2500, 0))                                        # $100 at 4c
+        self.proj[R1] = 0.31                                                    # the pace falls (cut held < 30 min)
+        self.run_tune(extra=cap)
+        L, _ = self.run_tune(extra=cap)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+        self.assertEqual(L[R1]["pace_off"]["pre"], {"bid_size": 2500, "ask_size": 0})
+        self.assertIn("usd_cap", L[R1])
+        L2, out = self.run_tune(extra=cap)
+        self.assertEqual(L2[R1], L[R1])
+        self.assertNotIn("WROTE", out)
+        # the off undone: back to the cut, which still holds
+        L, _ = self.run_tune(extra=("--cap-usd", "100"))
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), cut)
+        self.assertNotIn("pace_off", L[R1])
+
+
+if __name__ == "__main__":
+    unittest.main()

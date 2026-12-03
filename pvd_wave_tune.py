@@ -117,6 +117,22 @@ after --since, series in --series), idempotently:
                      ones made stand. Unset, or
                      PVD_CAP_USD=0: every cut is undone on the next run. A pinned market is
                      left alone.
+  --pace-off X       OFF UNDER $X FOR THE PERIOD (Jack 2026-12-03: "Standing rule", on the 2028
+                     wave's markets pacing under $0.75 -- his 11/27 "measure again, if <.75 then
+                     turn off", made automatic): a market quoting to earn (the dashboard's row this
+                     period: active, an order resting, not unwinding, paced by the bot's own
+                     estimate) whose pace (proj_period) is under $X on --pace-off-reads (2) reads
+                     --pace-off-gap-min (10) min or more apart, --pace-off-after-h (19) h or more
+                     after its period started (or it was listed, if later), goes OFF for the rest
+                     of the period: both sides 0 (only a position's closing order rests). Its sizes
+                     are kept ("pace_off": {"pre", "set"}) and come back first each run, every step
+                     works on them, and the off is made again LAST (after the $ cap); a new period
+                     (the relight) drops the record, so the market starts its next period at its
+                     own size. Replay (five weekly periods, the bot's hourly estimate): 5 of 205
+                     markets under $0.75 at hour 19 finished the period over $1. Pace unknown
+                     (dashboard down or stale): no new reads, the offs stand. Unset, or
+                     PVD_PACE_OFF=0: every off is undone on the next run. A pinned market is left
+                     alone.
   --tier-file PATH   PER-MARKET TIER REACH (Jack 2026-11-19, on the FX walls stepping past
                      the 15c tier: "Up to 25c on cheap tier multiplier if needed"): PATH =
                      {"to": C, "markets": {ticker: ...}}. A side of a market in it that no
@@ -312,6 +328,16 @@ def main() -> int:
     ap.add_argument("--cap-usd-recut-min", type=float, default=60.0,
                     help="minutes after a release before the market is judged afresh and cut again if it qualifies "
                          "(pacing >= --bank-usd, resting more than $X); < 0 = released for the rest of the period")
+    ap.add_argument("--pace-off", type=float, default=0.0,
+                    help="$X: a market quoting to earn whose pace this period is under $X on --pace-off-reads "
+                         "reads, --pace-off-after-h h or more into its period, rests nothing for the rest of "
+                         "the period (back at its relight); 0 = off; PVD_PACE_OFF=0 turns it off")
+    ap.add_argument("--pace-off-after-h", type=float, default=19.0,
+                    help="hours after the period started (or the market was listed, if later) before a read counts")
+    ap.add_argument("--pace-off-reads", type=int, default=2,
+                    help="reads in a row under --pace-off before the market goes off")
+    ap.add_argument("--pace-off-gap-min", type=float, default=10.0,
+                    help="minutes between two reads that count (a by-hand run right after a pass is not a 2nd read)")
     ap.add_argument("--twin-block", type=float, default=0.0,
                     help="N: in a two-leg D/R event, when one leg holds >= N contracts (Kalshi position), the "
                          "other leg's side that makes the same bet rests 0 -- off: the bot rests only an order that closes a "
@@ -471,6 +497,9 @@ def main() -> int:
     ucap_why = ""
     if a.cap_usd > 0 and os.environ.get("PVD_CAP_USD", "1").strip().lower() in ("0", "off", "false", "no"):
         a.cap_usd, ucap_why = 0.0, "; $ cap: off (PVD_CAP_USD=0)"
+    poff_why = ""
+    if a.pace_off > 0 and os.environ.get("PVD_PACE_OFF", "1").strip().lower() in ("0", "off", "false", "no"):
+        a.pace_off, poff_why = 0.0, "; pace off: off (PVD_PACE_OFF=0)"
     if a.side_mult_file and os.environ.get("PVD_SIDE_MULT", "1").strip().lower() in ("0", "off", "false", "no"):
         smult_why = " off (PVD_SIDE_MULT=0)"
     elif a.side_mult_file:
@@ -550,8 +579,8 @@ def main() -> int:
     bank = None                     # {ticker: [period_start, banked $]} or None = sizes untouched
     rows = {}                       # /data rows by ticker (rate, size, hrs_left, rest_ct)
     bank_msg = ""
-    if (a.bank_size or a.cap_usd > 0) and a.bank_url:
-        what_ = "bank sizing" if a.bank_size else "dashboard read ($ cap)"
+    if (a.bank_size or a.cap_usd > 0 or a.pace_off > 0) and a.bank_url:
+        what_ = "bank sizing" if a.bank_size else "dashboard read ($ cap / pace off)"
         try:
             d = read_dash(a.bank_url)
             age_min = (datetime.now(timezone.utc) - ts(d["now"])).total_seconds() / 60.0
@@ -580,6 +609,8 @@ def main() -> int:
         n_fair = n_fair_none = 0
         n_ucap = n_ucap_new = n_ucap_rel = n_ucap_lift = n_ucap_recut = 0
         usd_cut, ucap_snap = 0.0, {}
+        n_poff = n_poff_new = n_poff_pend = n_poff_lift = 0
+        poff_snap: dict = {}
         # the bank sizes, set here too: a run with no unpinned live entry never reaches
         # the per-entry lines below, and the summary used to crash on M (pass 4, every
         # run from 05:00Z 11/08, once the 2028 programs ended -- nothing was written)
@@ -642,6 +673,22 @@ def main() -> int:
             if "usd_cap" in e or a.cap_usd > 0:
                 ucap_snap[t] = json.dumps({k: e.get(k) for k in ("size", "bid_size", "ask_size", "usd_cap")},
                                           sort_keys=True)
+            # PACE OFF (--pace-off): an off market gets the sizes it had before the off back first,
+            # so every step below works on its own sizes; the off is made again last
+            if "pace_off" in e or a.pace_off > 0:
+                poff_snap[t] = json.dumps({k: e.get(k) for k in ("size", "bid_size", "ask_size", "pace_off")},
+                                          sort_keys=True)
+            po_prev = e.pop("pace_off", None)
+            po_prev = po_prev if isinstance(po_prev, dict) else None
+            if po_prev and isinstance(po_prev.get("pre"), dict):
+                if all(e.get(k) == v for k, v in (po_prev.get("set") or {}).items()):
+                    for k, v in po_prev["pre"].items():
+                        if v is None:
+                            e.pop(k, None)
+                        else:
+                            e[k] = v
+                if a.pace_off <= 0:
+                    n_poff_lift += 1
             uc_prev = e.pop("usd_cap", None)
             uc_prev = uc_prev if isinstance(uc_prev, dict) else None
             if uc_prev and isinstance(uc_prev.get("pre"), dict):
@@ -1164,6 +1211,72 @@ def main() -> int:
                             n_ucap_recut += rel_
                     if rel_ and "usd_cap" not in e:
                         e["usd_cap"] = rel_rec_          # judged afresh, not cut: stays released
+            # PACE OFF (--pace-off, Jack 2026-12-03: "Standing rule"): last, after the $ cap
+            if a.pace_off > 0 and pin is None:
+                pk_ = e.get("period_start") or "wave-1104"
+                same_ = bool(po_prev) and po_prev.get("period") == pk_
+                if same_ and isinstance(po_prev.get("pre"), dict):
+                    # off for the rest of the period: off again, at the sizes this run worked out
+                    rec_ = dict(po_prev)
+                    rec_["pre"] = {k: e.get(k) for k in ("bid_size", "ask_size")}
+                    rec_["set"] = {"bid_size": 0, "ask_size": 0}
+                    e.update(rec_["set"])
+                    e["pace_off"] = rec_
+                    n_poff += 1
+                elif not rows:
+                    # pace unknown (dashboard down or stale): no new read; a pending count stands
+                    if same_:
+                        e["pace_off"] = po_prev
+                        n_poff_pend += 1
+                else:
+                    x_ = rows.get(t)
+                    if x_ is not None and x_.get("period") != pk_:
+                        x_ = None                   # the dashboard's row is another period's
+                    try:
+                        proj_ = float(x_["proj_period"]) if x_ is not None and x_.get("proj_period") is not None else None
+                    except (TypeError, ValueError):
+                        proj_ = None
+                    # the clock: from the period start, or the listing if later ("added": "scan <ISO> (...)")
+                    try:
+                        t0_ = ts(pk_)
+                    except (TypeError, ValueError):
+                        t0_ = None
+                    try:
+                        add_ = str(e.get("added") or "").split()
+                        if len(add_) > 1 and add_[0] == "scan":
+                            t0_ = max(t0_, ts(add_[1])) if t0_ is not None else ts(add_[1])
+                    except (TypeError, ValueError):
+                        pass
+                    age_h_ = (now - t0_).total_seconds() / 3600.0 if t0_ is not None else -1.0
+                    under_ = (proj_ is not None and proj_ < a.pace_off and age_h_ >= a.pace_off_after_h
+                              and x_.get("est_src") == "bot" and bool(x_.get("active"))
+                              and float(x_.get("rest_ct") or 0) > 0
+                              and x_.get("ustate") not in ("unwinding", "unwinding, nothing resting"))
+                    if under_:
+                        reads_ = int(po_prev.get("reads") or 0) if same_ else 0
+                        first_ = po_prev.get("first") if same_ else None
+                        last_ = po_prev.get("last") if same_ else None
+                        try:
+                            gap_ok_ = last_ is None or (now - ts(last_)).total_seconds() >= 60.0 * a.pace_off_gap_min
+                        except (TypeError, ValueError):
+                            gap_ok_ = True
+                        if gap_ok_:
+                            reads_, last_ = reads_ + 1, stamp
+                            first_ = first_ or stamp
+                        if reads_ >= max(1, a.pace_off_reads):
+                            rec_ = {"period": pk_, "since": stamp, "first": first_, "reads": reads_,
+                                    "pre": {k: e.get(k) for k in ("bid_size", "ask_size")},
+                                    "set": {"bid_size": 0, "ask_size": 0}, "proj": round(proj_, 2),
+                                    "why": (f"{stamp}: pacing ${proj_:.2f} this period ({age_h_:.0f} h in), under "
+                                            f"${a.pace_off:.2f} on {reads_} reads since {first_}: off for the rest of "
+                                            f"the period, its size back at its next relight {a.note}").strip()}
+                            e.update(rec_["set"])
+                            e["pace_off"] = rec_
+                            n_poff += 1
+                            n_poff_new += 1
+                        else:
+                            e["pace_off"] = {"period": pk_, "first": first_, "last": last_, "reads": reads_}
+                            n_poff_pend += 1
         if ucap_snap:
             n_ucap_chg = sum(1 for t_, s_ in ucap_snap.items()
                              if json.dumps({k: (cur.get("markets") or {}).get(t_, {}).get(k)
@@ -1171,6 +1284,10 @@ def main() -> int:
                                            sort_keys=True) != s_)
         else:
             n_ucap_chg = 0
+        n_poff_chg = sum(1 for t_, s_ in poff_snap.items()
+                         if json.dumps({k: (cur.get("markets") or {}).get(t_, {}).get(k)
+                                        for k in ("size", "bid_size", "ask_size", "pace_off")},
+                                       sort_keys=True) != s_)
         msg = (f"{stamp} {len(series)} series since {a.since}: {n_seen} live entries, "
                f"{n_room} widened {a.room}c, {n_band} banded "
                f"{a.price_min}-{a.price_max}c" if a.price_min is not None else
@@ -1235,8 +1352,15 @@ def main() -> int:
                     + f", ${usd_cut:,.0f} cut by the touch), {n_ucap_rel} released under ${a.cap_usd_release:.2f}")
         elif n_ucap_lift or ucap_why:
             msg += (ucap_why or "; $ cap: off") + f": {n_ucap_lift} cuts undone"
+        if a.pace_off > 0:
+            msg += (f"; pace off under ${a.pace_off:.2f} ({a.pace_off_after_h:g}+ h into a period, "
+                    f"{a.pace_off_reads} reads {a.pace_off_gap_min:g}+ min apart"
+                    + ("" if rows else ", pace unknown: no new reads")
+                    + f"): {n_poff} off for the period ({n_poff_new} new), {n_poff_pend} on a first read")
+        elif n_poff_lift or poff_why:
+            msg += (poff_why or "; pace off: off") + f": {n_poff_lift} offs undone"
         msg += bank_msg
-        if a.write and (n_room or n_band or n_up or n_down or n_cush or n_anch or n_touch or n_flip or n_nohalt or n_cheap or n_follow or n_scaled or n_pin or n_pause or n_wadd or n_fair or n_ucap_chg):
+        if a.write and (n_room or n_band or n_up or n_down or n_cush or n_anch or n_touch or n_flip or n_nohalt or n_cheap or n_follow or n_scaled or n_pin or n_pause or n_wadd or n_fair or n_ucap_chg or n_poff_chg):
             cur["tune_last"] = msg          # one key, overwritten (this runs every 15 min)
             tmp = LIST + ".tune.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
