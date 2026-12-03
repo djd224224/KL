@@ -3018,6 +3018,104 @@ class TaskScriptTests(Base):
             {"uncommitted_code": uc})[0]["evidence"]))
 
 
+TARGET_BOT = '''import os
+from datetime import datetime, timezone
+
+
+def _series_block_default():
+    """the bot's default series block patterns"""
+    return ("KX30YMORTW,"
+            "KXOTHER[A-Z]+")
+
+
+# REJECTED and why: KXUSOPENPRICE (live resale-ticket feed, matchup news), KXDDR5EMS/MS (Ornn
+# daily prints -> knowable monthly drift, busy book, the GPU-class capacity call), KXUE
+SCAN_EXCLUDE_PREFIXES = tuple(p for p in os.environ.get(
+    "IMM_SCAN_EXCLUDE_PREFIXES",
+    "KXBTC,KXDDR5,KXUE,"
+    ).split(",") if p)
+NAMED_EVENTS: Dict[str, Tuple[float, datetime, int, int]] = {
+    # event ticker: (size multiple, stop UTC, price min c, price max c)
+    "KX30YMORTW-26DEC03": (
+        3.0, datetime(2026, 12, 3, 16, 59, tzinfo=timezone.utc), 1, 99),
+    "KXMASHAM-26DEC18": (
+        2.0, datetime(2026, 12, 6, 5, 0, tzinfo=timezone.utc),
+        PRICE_MIN_CENTS, PRICE_MAX_CENTS),
+}
+'''
+
+
+class TargetCheckTests(Base):
+    """12/03 (the 12/02 review, Jack: "Also fix the review"): two of that email's three
+    decision cards were wrong about their target -- DDR5 "nobody decided" (rejected by
+    the bot on 9/02), and the mortgage weekly's named-events row (it stopped that day,
+    and the series stays pattern-blocked)."""
+
+    PUT = datetime(2026, 12, 3, 10, 5, tzinfo=timezone.utc)      # when the 12/02 review put its plans
+
+    def setUp(self):
+        super().setUp()
+        import imm_ideas
+        with open(os.path.join(self.root, "incentive_mm.py"), "w", encoding="utf-8") as fh:
+            fh.write(TARGET_BOT)
+        p = mock.patch.object(imm_ideas, "BOT_SRC", os.path.join(self.root, "incentive_mm.py"))
+        p.start()
+        self.addCleanup(p.stop)
+        self.write("dashboard/cache/unquoted_tape.json", json.dumps(
+            {"meta": {"KXDDR5MS": {"live": "Ornn"}, "KXDDR5EMS": {"live": "Ornn"}}}))
+
+    def ids(self, text, now=None):
+        return [c["id"] for c in rv.target_checks(text, {}, now or self.PUT)]
+
+    def test_the_12_02_ddr5_card_is_stopped(self):
+        text = ('Add "KXDDR5MS" and "KXDDR5EMS" to the "series" list in '
+                'run-logs/incentive-mm/extra_allow_series.json. Enrol KXDDR5MS and KXDDR5EMS at x1?')
+        checks = rv.target_checks(text, {}, self.PUT)
+        self.assertEqual([c["id"] for c in checks], ["stopped:KXDDR5MS", "stopped:KXDDR5EMS"])
+        msg = checks[0]["msg"]
+        for want in ("scan exclusion list (KXDDR5)", "live source (Ornn)", "incentive_mm.py:", "knowable monthly drift"):
+            self.assertIn(want, msg)
+        # through plan_checks, as `put findings.json` runs it; checks_ok answers it
+        f = {"fingerprint": "missed:ddr5", "plan": {"change": text}}
+        self.assertEqual([c["id"] for c in rv.plan_checks({"findings": [f]})],
+                         ["stopped:KXDDR5MS", "stopped:KXDDR5EMS"])
+        f["plan"]["checks_ok"] = {"stopped:KXDDR5MS": "x", "stopped:KXDDR5EMS": "x"}
+        self.assertEqual(rv.plan_checks({"findings": [f]}), [])
+
+    def test_a_clean_enrolment_and_a_pattern_block(self):
+        self.assertEqual(self.ids("Add KXOAIPERSONALAGENT to extra_allow_series.json at x1"), [])
+        self.assertEqual(self.ids("Re-open KXOTHERX through the allowlist"), ["stopped:KXOTHERX"])
+        self.assertEqual(self.ids("Size KXDDR5MS down by half"), [])            # not an enrolment
+
+    def test_the_12_02_mortgage_card_targets_a_row_that_ends(self):
+        text = ("In incentive_mm.py's NAMED_EVENTS table, change the KX30YMORTW row from x3 to x1 dark all day, "
+                "from the Dec 10 weekly. Keep the Dec 3 event untouched: it closes today.")
+        checks = rv.target_checks(text, {}, self.PUT)
+        self.assertEqual([c["id"] for c in checks], ["named-event:KX30YMORTW"])
+        self.assertIn("KX30YMORTW-26DEC03 (x3) stops 12-03 16:59Z", checks[0]["msg"])
+        self.assertIn("blocked by the bot's pattern KX30YMORTW", checks[0]["msg"])
+        # three days earlier the row still ran for days: nothing to flag
+        self.assertEqual(self.ids(text, datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)), [])
+
+    def test_a_named_event_plan_with_no_row(self):
+        self.assertEqual(self.ids("Take KXFOO out of the named-events table"), ["named-event:KXFOO"])
+        self.assertEqual(self.ids("Add KXFOO-26DEC10 to NAMED_EVENTS at x2"), [])      # adding: no row yet
+        self.assertEqual(self.ids("KXMASHAM named event: halve it"), [])               # runs past a day
+
+    def test_the_missed_lines_carry_the_stop(self):
+        cf = {"top_estimated": [{"event": "KXDDR5MS-27DEC", "series": "KXDDR5MS", "reason": "not in allowlist"},
+                                {"event": "KXOAIPERSONALAGENT-27JAN01", "series": "KXOAIPERSONALAGENT",
+                                 "reason": "not in allowlist"}],
+              "whole_day": {"top": [{"event": "KXDDR5EMS-27DEC", "reason": "not in allowlist"}]}}
+        info = rv.attach_stops(cf)
+        self.assertEqual((info["series"], info["stopped"]), (3, 2))
+        self.assertIn("scan exclusion list (KXDDR5)", cf["top_estimated"][0]["stop"])
+        self.assertIsNone(cf["top_estimated"][1]["stop"])
+        self.assertIn("live source (Ornn)", cf["whole_day"]["top"][0]["stop"])
+        self.assertIn("STOPPED BY THE BOT OR JACK", rv._stop_txt(cf["top_estimated"][0]))
+        self.assertEqual(rv._stop_txt(cf["top_estimated"][1]), "")
+
+
 class PlanCheckTests(Base):
     """The mechanism checks on a plan (11/30): two of the 11/29 email's three plans
     would not have worked as written."""

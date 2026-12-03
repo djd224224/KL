@@ -27,10 +27,13 @@ _save_persist(), so imm_state.json is only ever read.
 Reason labels (why a paying market isn't quoted):
   blocklisted / frozen        deliberate config (launcher IMM_BLOCKLIST,
                               FREEZE_SERIES) — positions ride, zero orders
-  not in allowlist            series outside ALLOW_* policy (the DDR5 class)
+  not in allowlist            series outside ALLOW_* policy and off the
+                              open-scan exclusion list
   excluded family (open-scan) outside the allowlist AND on the open-scan
                               tier's structural exclusion list (live feeds,
-                              sports, weather, other bots' books)
+                              sports, weather, other bots' books, the 9/02
+                              rejects such as DDR5) -- with the tier on or
+                              off (12/03, outside_reason)
   open-scan: <verdict>        in the open-scan tier's universe (2026-09-05):
                               the tier's cached screen verdict for it —
                               undated / shape / category:<c> / live_source /
@@ -581,6 +584,20 @@ def scan_gap_label(bot, t: str, now_utc: datetime, meta=None) -> str:
     return "screens pending"
 
 
+def outside_reason(su: str, series: str) -> str:
+    """The label of a series outside the allowlist that the open-scan tier does
+    not take (`su`: imm.scan_universe_reason's answer, not None).
+    12/03: with the tier off (IMM_SCAN_TOP_N=0, since 10/03) scan_universe_reason
+    answers "off" before it reaches the exclusion list, so a series the bot rejected
+    on purpose read as plain "not in allowlist": the 12/02 review offered DDR5
+    (KXDDR5, rejected 9/02) as a program nobody had decided on. The exclusion list
+    is a decision whether the tier is on or not."""
+    if su == "excluded_family" or (su in ("off", "allowlist_off") and any(
+            series.startswith(p) for p in getattr(imm, "SCAN_EXCLUDE_PREFIXES", ()))):
+        return "excluded family (open-scan)"
+    return "not in allowlist"
+
+
 def classify_and_estimate(client, bot, now_utc: datetime, archive_source: str = "scan"):
     """Returns (event_rows, ctx). Walks every live-program market the bot is
     not currently quoting, classifies why, and estimates what the bot's
@@ -639,10 +656,8 @@ def classify_and_estimate(client, bot, now_utc: datetime, archive_source: str = 
                 imm, "scan_universe_reason") else "n/a"
             if su is None:
                 reason = "open-scan: " + scan_gap_label(bot, t, now_utc)
-            elif su == "excluded_family":
-                reason = "excluded family (open-scan)"
             else:
-                reason = "not in allowlist"
+                reason = outside_reason(su, series)
         else:
             reason = None      # resolved after details/screen/estimate
         rows.append({"ticker": t, "event": _event_of(t), "series": series,

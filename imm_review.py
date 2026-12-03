@@ -2049,7 +2049,40 @@ def sec_counterfactual(day: date) -> dict:
                           for k, v in list(gaps_now.items())[:25] if isinstance(v, dict)]
     out["selection"] = sel
     out["calibration"] = calibrate_predictions(day)
+    try:
+        out["stops"] = attach_stops(out)
+    except Exception as ex:                      # a report line, never a crash
+        out["stops"] = {"error": f"{type(ex).__name__}: {ex}"}
     return out
+
+
+def attach_stops(cf: dict) -> dict:
+    """THE BOT'S OWN STOPS beside every miss the pack shows (12/03; the 12/02 review,
+    Jack: "Also fix the review"). That review offered the two DDR5 spot-price
+    monthlies -- the day's largest miss -- as a program "nobody decided": it searched
+    git log, which names no DDR5 commit. The bot had rejected them on 9/02 in a code
+    note, keeps KXDDR5 on its scan exclusion list, and their source is a live feed
+    by the bot's own rule. Each row of the top lists now carries `stop`: the bot's
+    block, its exclusion list, the live source the not-enrolled scan found, Jack's
+    dated word from git, and the bot's comment notes on the series (imm_ideas.
+    stop_facts, the ideas scan's own check), or None when nothing stopped it."""
+    import imm_ideas
+    lists = [cf.get("top_estimated") or [], cf.get("top_unestimated_pool") or [],
+             cf.get("not_enrolled_top") or [], (cf.get("whole_day") or {}).get("top") or []]
+    reasons: Dict[str, str] = {}
+    for lst in lists:
+        for x in lst:
+            s = x.get("series") or series_of(x.get("event") or "")
+            if s and s not in reasons:
+                reasons[s] = str(x.get("reason") or "")
+    if not reasons:
+        return {"series": 0, "stopped": 0}
+    facts, info = imm_ideas.stop_facts(reasons, imm_ideas.cached_live_sources(CACHE_DIR))
+    for lst in lists:
+        for x in lst:
+            s = x.get("series") or series_of(x.get("event") or "")
+            x["stop"] = (facts.get(s) or {}).get("line")
+    return {"series": len(reasons), "stopped": info.get("stopped"), "errors": info.get("errors") or []}
 
 
 WHOLE_DAY_GAP_CAP_S = 2 * 3600       # a scan stands for at most 2h after it
@@ -7527,10 +7560,22 @@ def _ev_adverse(ev: dict, a) -> None:
               f"{json.dumps(m.get('fields') or {}, sort_keys=True)[:300]}")
 
 
+def _stop_txt(x: dict) -> str:
+    """A miss's stop facts (attach_stops), as the line's tail."""
+    return f" -- STOPPED BY THE BOT OR JACK: {x['stop']}" if x.get("stop") else ""
+
+
 def _ev_counterfactual(ev: dict, a) -> None:
     # 4 counterfactual
     cf = ev.get("counterfactual") or {}
     a("\n## 4. Counterfactual: paying markets we did not quote [MOD]")
+    st = cf.get("stops") or {}
+    if st.get("series") or st.get("error"):
+        err = st.get("error") or "; ".join(st.get("errors") or [])
+        a(f"Stops (12/03): of the {st.get('series') or 0} series in the lists below, {st.get('stopped') or 0} carry "
+          "a stop -- the bot's block, its scan exclusion list, a live settlement source by its rule, Jack's dated "
+          "word in git, its code notes -- shown as STOPPED on the line: a re-open question, never 'nobody decided'"
+          + (f". Lookup errors: {err}" if err else "") + ".")
     if cf.get("error") or cf.get("gaps_error"):
         a(f"- ERROR: {cf.get('error') or cf.get('gaps_error')}")
     u = cf.get("universe") or {}
@@ -7575,7 +7620,7 @@ def _ev_counterfactual(ev: dict, a) -> None:
             for x in wd["top"][:12]:
                 a(f"- {x['event']} [{x['class']}: {x['reason']}] {x['hours']}h unquoted, {usd(x['est_days'], False)} "
                   f"modelled over the day -> net {usd(x['est_net'], False)} ({x.get('family')}, tax {x.get('tax')})"
-                  f"{'' if x.get('in_morning_scan') else ' -- ENDED BEFORE THE REVIEW'}")
+                  f"{'' if x.get('in_morning_scan') else ' -- ENDED BEFORE THE REVIEW'}{_stop_txt(x)}")
     elif wd.get("note") or wd.get("error"):
         a(f"\nWhole-day gap scans: {wd.get('note') or 'ERROR ' + str(wd.get('error'))}")
     r = cf.get("realisation") or {}
@@ -7590,17 +7635,17 @@ def _ev_counterfactual(ev: dict, a) -> None:
         for x in cf["top_estimated"]:
             a(f"- {x['event']} [{x['class']}: {x['reason']}] pool {usd0(x['pool'], False)}/day, est "
               f"{usd(x['est'], False)} -> adj {usd(x['est_adj'], False)} -> net {usd(x.get('est_net'), False)} "
-              f"({x.get('family')}, tax {x.get('tax')}), {x['n_est']}/{x['n']} mkts read - {x['title']}")
+              f"({x.get('family')}, tax {x.get('tax')}), {x['n_est']}/{x['n']} mkts read - {x['title']}{_stop_txt(x)}")
     if cf.get("top_unestimated_pool"):
         a("\nBiggest pools the gap scan left unread (with who measures them instead):")
         for x in cf["top_unestimated_pool"]:
             a(f"- {x['event']} [{x['class']}: {x['reason']}; {x.get('measured_by') or '?'}] pool "
-              f"{usd0(x['pool'], False)}/day, {x['n']} mkts - {x['title']}")
+              f"{usd0(x['pool'], False)}/day, {x['n']} mkts - {x['title']}{_stop_txt(x)}")
     if cf.get("not_enrolled_top"):
         a(f"\nNot-enrolled series (imm_unquoted calls {cf.get('not_enrolled_calls')}):")
         for x in cf["not_enrolled_top"]:
             a(f"- {x['series']} ({x.get('fam')}): pool {usd0(x.get('pool'), False)}/day, x1 {x.get('x1')} x3 {x.get('x3')} "
-              f"$/day, call {x.get('call')} - {x.get('why')}")
+              f"$/day, call {x.get('call')} - {x.get('why')}{_stop_txt(x)}")
     if cf.get("config_gaps"):
         a("\nConfig gaps (standing down, fail closed):")
         for x in cf["config_gaps"]:
@@ -8773,6 +8818,103 @@ def sink_checks(text: str, cache: Optional[dict] = None) -> List[dict]:
     return out
 
 
+# Target checks (12/03; the 12/02 review, Jack: "Also fix the review"). Two of that
+# email's three decision cards were wrong about what they targeted:
+#   - "enrol KXDDR5MS and KXDDR5EMS ... nobody decided": the bot rejected both on 9/02
+#     in a code note, keeps KXDDR5 on its scan exclusion list, and their settlement
+#     source (Ornn) is a live feed by its rule;
+#   - "take KX30YMORTW out of the named-events table from the Dec 10 weekly": the table
+#     named only KX30YMORTW-26DEC03, which stopped at 16:59Z that day, and the series
+#     stays pattern-blocked, so no later weekly quotes: there was nothing to change.
+# stopped:S      a plan that enrols, allows or re-opens S, which the bot or Jack stopped
+#                (imm_ideas.stop_facts: its block pattern, exclusion list, a live source,
+#                Jack's dated word in git, its code notes);
+# named-event:S  a plan on the NAMED_EVENTS table for S whose rows are missing, or all
+#                stop within NAMED_EVENT_SOON_H hours.
+_TICKER_RX = re.compile(r"(?<![A-Za-z0-9_])(KX[A-Z0-9]{2,})(?![a-z0-9_])")
+_ENROL_WORDS = re.compile(r"extra_allow|allow ?list|enrol|re-?open|unblock|start quoting|quote it\b", re.I)
+_NAMED_WORDS = re.compile(r"NAMED_EVENTS|named[- ]events?\b", re.I)
+_NAMED_ROW_RX = re.compile(r'"(KX[A-Z0-9][A-Z0-9.\-]*)"\s*:\s*\(\s*([0-9.]+)\s*,\s*datetime\(\s*(\d{4})\s*,\s*(\d{1,2})'
+                           r'\s*,\s*(\d{1,2})(?:\s*,\s*(\d{1,2}))?(?:\s*,\s*(\d{1,2}))?')
+NAMED_EVENT_SOON_H = 24.0
+
+
+def named_event_rows(src: str) -> Dict[str, List[Tuple[str, float, datetime]]]:
+    """series -> [(event, multiple, stop UTC)] from the bot's NAMED_EVENTS literal, read as text."""
+    m = re.search(r"^NAMED_EVENTS\s*:[^=]*=\s*\{(.*?)^\}", src, re.M | re.S)
+    out: Dict[str, List[Tuple[str, float, datetime]]] = defaultdict(list)
+    if not m:
+        return out
+    for ev, mult, y, mo, d, h, mi in _NAMED_ROW_RX.findall(m.group(1)):
+        try:
+            stop = datetime(int(y), int(mo), int(d), int(h or 0), int(mi or 0), tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        out[ev.split("-")[0]].append((ev, float(mult), stop))
+    return out
+
+
+def target_checks(text: str, cache: Optional[dict] = None, now: Optional[datetime] = None) -> List[dict]:
+    """A plan's targets against the bot (see above): [{"id", "msg"}]."""
+    enrol, named = bool(_ENROL_WORDS.search(text)), bool(_NAMED_WORDS.search(text))
+    if not (enrol or named):
+        return []
+    series = list(dict.fromkeys(_TICKER_RX.findall(text)))
+    if not series:
+        return []
+    import imm_ideas
+    cache = {} if cache is None else cache
+    now = now or datetime.now(timezone.utc)
+    out: List[dict] = []
+    if enrol:
+        if "live" not in cache:
+            cache["live"] = imm_ideas.cached_live_sources(CACHE_DIR)
+        todo = [s for s in series if ("stop", s) not in cache]
+        if todo:
+            facts, _info = imm_ideas.stop_facts({s: "" for s in todo}, cache["live"])
+            for s in todo:
+                fs = facts.get(s) or {}
+                cache[("stop", s)] = fs.get("line") or (
+                    f"the bot's block pattern {fs['pattern']} takes it" if fs.get("pattern") else None)
+        for s in series:
+            line = cache.get(("stop", s))
+            if line:
+                out.append({"id": f"stopped:{s}", "msg": f"{s} was stopped -- {line}. The plan would re-open it: "
+                            "say what changed since (and quote the stop), or drop it"})
+    if named:
+        if "named" not in cache:
+            src, _err = imm_ideas._bot_src(BOT_FILE if os.path.isabs(BOT_FILE) else os.path.join(LIVE_REPO, BOT_FILE))
+            cache["named"] = named_event_rows(src)
+            pats, _perr = imm_ideas.bot_block_patterns()
+            cache["pats"] = pats
+        rows_by = cache["named"]
+        for s in series:
+            rows = rows_by.get(s) or []
+            pat = next((p for p in cache.get("pats") or [] if _fullmatch(p, s)), None)
+            blocked = (f"; the series stays blocked by the bot's pattern {pat}, so no other event of it quotes"
+                       if pat else "")
+            if not rows:
+                if re.search(r"\badd(s|ing)?\b", text, re.I):
+                    continue                    # a plan that adds a row: none yet is the point
+                named_list = ", ".join(sorted(e for v in rows_by.values() for e, _m, _st in v)[:6])
+                out.append({"id": f"named-event:{s}", "msg": f"{s} has no row in the bot's NAMED_EVENTS table "
+                            f"(it names {named_list or 'nothing'}): there is no row to change{blocked}"})
+                continue
+            if all((st - now).total_seconds() <= NAMED_EVENT_SOON_H * 3600 for _e, _m, st in rows):
+                desc = ", ".join(f"{e} (x{m:g}) stops {st.strftime('%m-%d %H:%MZ')}" for e, m, st in rows)
+                out.append({"id": f"named-event:{s}", "msg": f"{s}'s named row{'s' if len(rows) > 1 else ''} "
+                            f"{desc}, within {NAMED_EVENT_SOON_H:g} h: after that the table quotes nothing of "
+                            f"{s}{blocked}. Check what the plan would still change"})
+    return out
+
+
+def _fullmatch(pattern: str, s: str) -> bool:
+    try:
+        return re.fullmatch(pattern, s) is not None
+    except re.error:
+        return False
+
+
 def _plan_text(f: dict) -> str:
     p = f.get("plan") if isinstance(f.get("plan"), dict) else {}
     parts = []
@@ -8801,7 +8943,7 @@ def plan_checks(obj: dict) -> List[dict]:
             ok = f["plan"].get("checks_ok") or f.get("checks_ok") or {}
             ok_ids = set(ok) if isinstance(ok, (dict, list, tuple)) else set()
             text = _plan_text(f)
-            for c in env_checks(text, knobs, defaults) + sink_checks(text, cache):
+            for c in env_checks(text, knobs, defaults) + sink_checks(text, cache) + target_checks(text, cache):
                 if c["id"] not in ok_ids:
                     out.append({"fingerprint": _slug(f.get("fingerprint") or ""), "section": sec, **c})
     return out

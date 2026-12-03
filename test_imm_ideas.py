@@ -400,7 +400,8 @@ class TestStops(unittest.TestCase):
 
     def test_stop_facts(self):
         with mock.patch.object(ii, "bot_block_patterns", return_value=(["(?!.*PARTYCOMBO$).*CPI.*"], None)), \
-                mock.patch.object(ii, "git_subjects", return_value=(COMMITS, None)):
+                mock.patch.object(ii, "git_subjects", return_value=(COMMITS, None)), \
+                mock.patch.object(ii, "bot_rejections", return_value=({}, None)):     # TestRejections
             facts, meta = ii.stop_facts({"KXCPIYOY": "blocklisted", "KXCPIPARTYCOMBO": "blocklisted",
                                          "KXFREE": "not in allowlist", "KXFROZE": "frozen"})
         self.assertEqual(facts["KXCPIYOY"]["line"], 'blocked in the bot (pattern (?!.*PARTYCOMBO$).*CPI.*); '
@@ -411,6 +412,81 @@ class TestStops(unittest.TestCase):
         self.assertIsNone(facts["KXFREE"]["line"])
         self.assertTrue(facts["KXFROZE"]["line"].startswith("frozen in the bot"))
         self.assertEqual(meta, {"patterns": 1, "commits": 4, "errors": [], "stopped": 3})
+
+
+REJECT_BOT = '''import os
+# REJECTED and why: KXUSOPENPRICE (live resale-ticket feed, matchup news), KXDDR5EMS/MS (Ornn
+# daily prints -> knowable monthly drift, busy book, the GPU-class capacity call), KXUE
+SCAN_EXCLUDE_PREFIXES = tuple(p for p in os.environ.get(
+    "IMM_SCAN_EXCLUDE_PREFIXES",
+    # other bots' books
+    "KXBTC,KXETH,"
+    # live feeds
+    "KXOIL,KXDDR5,KXUE,"
+    ).split(",") if p)
+X = 1
+'''
+
+
+class TestRejections(unittest.TestCase):
+    """12/03 (the 12/02 review, Jack: "Also fix the review"): the review offered DDR5 as
+    a program nobody had decided on; the bot had rejected it on 9/02 in a code note,
+    keeps KXDDR5 on its scan exclusion list, and its source is a live feed by its rule."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="bot_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, True))
+        self.bot = os.path.join(self.tmp, "incentive_mm.py")
+        with open(self.bot, "w", encoding="utf-8") as fh:
+            fh.write(REJECT_BOT)
+
+    def test_the_exclusion_list_and_the_note_read_as_text(self):
+        self.assertEqual(ii._env_default_list(REJECT_BOT, "SCAN_EXCLUDE_PREFIXES"),
+                         ["KXBTC", "KXETH", "KXOIL", "KXDDR5", "KXUE"])
+        rej, err = ii.bot_rejections(["KXDDR5MS", "KXOAIPERSONALAGENT"], {"KXDDR5MS": "Ornn"}, path=self.bot)
+        self.assertIsNone(err)
+        d = rej["KXDDR5MS"]
+        self.assertEqual((d["excluded"], d["live"]), ("KXDDR5", "Ornn"))
+        self.assertEqual(d["notes"][0][0], 2)
+        self.assertIn("knowable monthly drift", d["notes"][0][1])          # the note runs on to the next line
+        self.assertEqual(rej["KXOAIPERSONALAGENT"], {"excluded": None, "live": None, "notes": []})
+        self.assertEqual(ii.bot_rejections(["KXA"], path=os.path.join(self.tmp, "nope.py"))[0]["KXA"]["excluded"],
+                         None)
+
+    def test_stop_facts_say_so(self):
+        with mock.patch.object(ii, "BOT_SRC", self.bot), \
+                mock.patch.object(ii, "git_subjects", return_value=([], None)):
+            facts, meta = ii.stop_facts({"KXDDR5MS": "not in allowlist", "KXOAIPERSONALAGENT": "not in allowlist"},
+                                        {"KXDDR5MS": "Ornn"})
+        line = facts["KXDDR5MS"]["line"]
+        self.assertIn("on the bot's scan exclusion list (KXDDR5)", line)
+        self.assertIn("settles on a live source (Ornn)", line)
+        self.assertIn("bot note incentive_mm.py:2:", line)
+        self.assertIsNone(facts["KXOAIPERSONALAGENT"]["line"])
+        self.assertEqual(meta["stopped"], 1)
+
+    def test_a_note_alone_is_not_a_stop(self):
+        # a comment naming a series that nothing stops is context, not a stop
+        with open(self.bot, "a", encoding="utf-8") as fh:
+            fh.write("# KXNEWTHING enrolled 12/01 (Jack)\n")
+        with mock.patch.object(ii, "BOT_SRC", self.bot), \
+                mock.patch.object(ii, "git_subjects", return_value=([], None)):
+            facts, _ = ii.stop_facts({"KXNEWTHING": "not in allowlist"})
+        self.assertIsNone(facts["KXNEWTHING"]["line"])
+        self.assertTrue(facts["KXNEWTHING"]["notes"])
+
+    def test_the_live_cache(self):
+        with open(os.path.join(self.tmp, ii.UNQUOTED_TAPE_CACHE), "w", encoding="utf-8") as fh:
+            json.dump({"meta": {"KXDDR5MS": {"live": "Ornn"}, "KXA": {"live": ""}, "KXB": "junk"}}, fh)
+        self.assertEqual(ii.cached_live_sources(self.tmp), {"KXDDR5MS": "Ornn"})
+        self.assertEqual(ii.cached_live_sources(os.path.join(self.tmp, "nope")), {})
+
+    def test_the_real_bot_still_rejects_ddr5(self):
+        # the live source of the rule: if the list is renamed or reshaped, this says so
+        rej, err = ii.bot_rejections(["KXDDR5MS"], path=ii.BOT_SRC)
+        self.assertIsNone(err)
+        self.assertEqual(rej["KXDDR5MS"]["excluded"], "KXDDR5")
+        self.assertTrue(any("Ornn" in t for _n, t in rej["KXDDR5MS"]["notes"]), rej["KXDDR5MS"]["notes"])
 
 
 class TestFetchTape(unittest.TestCase):

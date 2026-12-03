@@ -65,6 +65,10 @@ looks for the same move every day and scores each candidate honestly:
            text), and the newest commit that names it -- else that pattern's
            word -- quoting Jack with a stop word. A stopped block is still
            offered, after the clean ones: a re-open question, never news.
+           Since 12/03 also the bot's scan exclusion list, the live-source
+           keyword its settlement source names, and the bot's own comment
+           notes on the series (bot_rejections: DDR5's 9/02 rejection lived
+           only in a code note, so the 12/02 review offered it as undecided).
 A pass in the 00-07 ET block needs no code: the series joins the night family
 (IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1). Another block needs a new
 quote-window family in incentive_mm.py.
@@ -753,12 +757,113 @@ def stop_decision(series: str, keyword: Optional[str], commits: List[Tuple[str, 
     return None
 
 
-def stop_facts(reasons: Dict[str, str]) -> Tuple[Dict[str, dict], dict]:
-    """{series: {"blocked", "pattern", "decision", "line"}} for the series given
-    (series -> why_not_quoted), and what the lookups read. "line" is None for
-    a clean series."""
+def _env_default_list(src: str, name: str) -> List[str]:
+    """The default string of the os.environ.get() that the module-level
+    `NAME = ...` statement of the bot reads, split on commas ([] if not found).
+    Read as text and parsed with ast, never imported."""
+    import ast
+    m = re.search(rf"^{re.escape(name)}\s*=.*?(?=^\S)", src, re.M | re.S)
+    if not m:
+        return []
+    try:
+        tree = ast.parse(m.group(0))
+    except SyntaxError:
+        return []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and getattr(n.func, "attr", None) == "get" and len(n.args) >= 2 \
+                and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, str):
+            return [p.strip() for p in n.args[1].value.split(",") if p.strip()]
+    return []
+
+
+def _bot_src(path: Optional[str] = None) -> Tuple[str, Optional[str]]:
+    try:
+        with open(path or BOT_SRC, encoding="utf-8", errors="replace") as fh:
+            return fh.read(), None
+    except OSError as e:
+        return "", f"{type(e).__name__}: {str(e)[:120]}"
+
+
+def code_notes(lines: List[str], tokens: List[str], limit: int = 2) -> List[Tuple[int, str]]:
+    """Comment lines of the bot that name one of `tokens` (the series first, then
+    its exclusion prefix): (line number, the note with the comment lines either
+    side of it, cut to about 260 characters round the name)."""
+    out: List[Tuple[int, str]] = []
+    seen: set = set()
+    for tok in [t for t in tokens if t]:
+        rx = re.compile(rf"(?<![A-Z0-9]){re.escape(tok)}")
+        for i, l in enumerate(lines):
+            s = l.strip()
+            if i in seen or not s.startswith("#") or not rx.search(s):
+                continue
+            seen.add(i)
+            run = [s]
+            if i > 0 and lines[i - 1].strip().startswith("#"):
+                run.insert(0, lines[i - 1].strip())
+            if i + 1 < len(lines) and lines[i + 1].strip().startswith("#"):
+                run.append(lines[i + 1].strip())
+            txt = " ".join(x.lstrip("#").strip() for x in run)
+            k = rx.search(txt)
+            a = max(0, (k.start() if k else 0) - 90)
+            out.append((i + 1, ("..." if a else "") + txt[a:a + 320].strip()))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+# THE BOT'S OTHER STOPS (12/03; the 12/02 review, Jack: "Also fix the review"). The
+# review offered the two DDR5 spot-price monthlies as "a $1,356/day program nobody
+# decided on": git log named no DDR5 commit. But the bot had rejected them on 9/02 in
+# a code note -- "KXDDR5EMS/MS (Ornn daily prints -> knowable monthly drift, busy book,
+# the GPU-class capacity call)" -- keeps KXDDR5 on its scan exclusion list, and their
+# settlement source (ornnai.com) is a live-source keyword (Jack 2026-09-24, "dont quote
+# markets that are easily adversely selected against because there is live data
+# flowing visibly"). With the open-scan tier off (IMM_SCAN_TOP_N=0) the gap scan read
+# them as plain "not in allowlist". These read the bot's text, as the bot runs it:
+#   excluded  the SCAN_EXCLUDE_PREFIXES default prefix that takes the series;
+#   live      its settlement source by the bot's live-source rule: the not-enrolled
+#             scan's verdict (imm_unquoted.live_source, cached), passed in `live`;
+#   notes     the bot's comment lines naming the series or that prefix.
+def bot_rejections(series: List[str], live: Optional[Dict[str, str]] = None,
+                   path: Optional[str] = None) -> Tuple[Dict[str, dict], Optional[str]]:
+    """{series: {"excluded", "live", "notes"}} and an error, if the source is unreadable."""
+    src, err = _bot_src(path)
+    excl = _env_default_list(src, "SCAN_EXCLUDE_PREFIXES") if src else []
+    lines = src.splitlines()
+    out: Dict[str, dict] = {}
+    for s in series:
+        if not s:
+            continue
+        pre = max((p for p in excl if s.startswith(p)), key=len, default=None)
+        out[s] = {"excluded": pre, "live": (live or {}).get(s) or None,
+                  "notes": code_notes(lines, [s] + ([pre] if pre and pre != s else []))}
+    return out, err
+
+
+UNQUOTED_TAPE_CACHE = "unquoted_tape.json"         # imm_unquoted.TAPE_CACHE_NAME, in CACHE_DIR
+
+
+def cached_live_sources(cache_dir: Optional[str] = None) -> Dict[str, str]:
+    """series -> the live settlement source the not-enrolled scan found by the
+    bot's own rule (imm_unquoted.series_meta's "live", cached in the dashboard's
+    unquoted_tape.json); series it never read are absent. No Kalshi reads."""
+    try:
+        with open(os.path.join(cache_dir or CACHE_DIR, UNQUOTED_TAPE_CACHE), encoding="utf-8") as fh:
+            meta = (json.load(fh) or {}).get("meta") or {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {s: str(v.get("live")) for s, v in meta.items() if isinstance(v, dict) and v.get("live")}
+
+
+def stop_facts(reasons: Dict[str, str], live: Optional[Dict[str, str]] = None
+               ) -> Tuple[Dict[str, dict], dict]:
+    """{series: {"blocked", "pattern", "decision", "excluded", "live", "notes",
+    "line"}} for the series given (series -> why_not_quoted), and what the
+    lookups read. "line" is None for a clean series. `live`: series -> the live
+    settlement source the bot's rule found (imm_unquoted's cache), if known."""
     pats, perr = bot_block_patterns()
     commits, gerr = git_subjects()
+    rej, rerr = bot_rejections(list(reasons), live)
     comp = []
     for p in pats:
         try:
@@ -770,18 +875,27 @@ def stop_facts(reasons: Dict[str, str]) -> Tuple[Dict[str, dict], dict]:
         w = str(why or "")
         blocked = "frozen" if w.startswith("frozen") else ("blocked" if "blocklisted" in w else None)
         pat = next((p for p, rx in comp if rx.fullmatch(s)), None)
-        dec = stop_decision(s, _stop_keyword(pat, s), commits)
+        rj = rej.get(s) or {}
+        excl, lv, notes = rj.get("excluded"), rj.get("live"), rj.get("notes") or []
+        dec = stop_decision(s, _stop_keyword(pat, s) or excl, commits)
         parts = []
         if blocked:
             parts.append(("frozen in the bot" if blocked == "frozen" else "blocked in the bot")
                          + (f" (pattern {pat})" if pat else ""))
+        if excl:
+            parts.append(f"on the bot's scan exclusion list ({excl})")
+        if lv:
+            parts.append(f"settles on a live source ({lv}): the bot's live-source rule (Jack 2026-09-24)")
         if dec:
             parts.append(f"Jack {dec['said']}: \"{dec['quote']}\" ({dec['sha']}, {dec['date']})")
-        elif blocked:
+        elif blocked or excl:
             parts.append(f"no dated decision in {STOP_LOOKBACK_DAYS} days of git log")
-        facts[s] = {"blocked": blocked, "pattern": pat, "decision": dec, "line": "; ".join(parts) or None}
+        if notes and parts:
+            parts.append("bot note " + " | ".join(f"incentive_mm.py:{n}: {t}" for n, t in notes))
+        facts[s] = {"blocked": blocked, "pattern": pat, "decision": dec, "excluded": excl, "live": lv,
+                    "notes": notes, "line": "; ".join(parts) or None}
     return facts, {"patterns": len(pats), "commits": len(commits),
-                   "errors": [e for e in (perr, gerr) if e],
+                   "errors": list(dict.fromkeys(e for e in (perr, gerr, rerr) if e)),
                    "stopped": sum(1 for f in facts.values() if f["line"])}
 
 
@@ -911,7 +1025,8 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
         sc["enroll_instead"] = sc["call"] in ("ADD", "ADD WITH CARE")
     # what stopped each series, if anything (R-261127-06): only when there is a
     # block to show, so a run with nothing scored reads no git and no bot source
-    facts, stops = (stop_facts({sc["series"]: sc["why_not_quoted"] for sc in scored}) if scored
+    facts, stops = (stop_facts({sc["series"]: sc["why_not_quoted"] for sc in scored}, cached_live_sources())
+                    if scored
                     else ({}, {"patterns": 0, "commits": 0, "errors": [], "stopped": 0}))
     for sc in scored:
         f = facts.get(sc["series"]) or {}

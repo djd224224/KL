@@ -14,6 +14,26 @@ imm_test_sandbox.install()
 NOW = datetime(2026, 10, 7, 11, 20, tzinfo=timezone.utc)
 
 
+class TestOutsideReason(unittest.TestCase):
+    """12/03: with the open-scan tier off, a series on the bot's scan exclusion list
+    (KXDDR5, rejected 9/02) still reads as excluded, not as plain "not in allowlist"
+    -- the 12/02 review offered DDR5 as a program nobody had decided on."""
+
+    def test_the_exclusion_list_is_a_decision_with_the_tier_on_or_off(self):
+        old = g.imm.SCAN_EXCLUDE_PREFIXES
+        g.imm.SCAN_EXCLUDE_PREFIXES = ("KXDDR5", "KXBTC")
+        try:
+            for su in ("off", "allowlist_off", "excluded_family"):
+                self.assertEqual(g.outside_reason(su, "KXDDR5MS"), "excluded family (open-scan)", su)
+            self.assertEqual(g.outside_reason("off", "KXOAIPERSONALAGENT"), "not in allowlist")
+            self.assertEqual(g.outside_reason("family_pending", "KXDDR5MS"), "not in allowlist")
+        finally:
+            g.imm.SCAN_EXCLUDE_PREFIXES = old
+
+    def test_the_bots_own_list_holds_ddr5(self):
+        self.assertTrue(any("KXDDR5MS".startswith(p) for p in g.imm.SCAN_EXCLUDE_PREFIXES))
+
+
 class TestConfigGapLines(unittest.TestCase):
     """Jack 2026-10-07: "also resolve issues like this going forward" -- the
     live bot's hand-config gaps go under ACTION NEEDED, one line a series."""
