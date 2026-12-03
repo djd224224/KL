@@ -9358,6 +9358,13 @@ _DEFAULT_AI_USAGE_SERIES = "KXTOKENUSE,KXTOKENUSEM"
 # IMM_ALLOW_QUAKE_SERIES="".
 _QUAKE_LIVE = os.environ.get("IMM_QUAKE_ENABLE", "1") == "1"
 _DEFAULT_QUAKE_SERIES = "KXBIGGESTQUAKE"
+# ...and the MONTHLY series (Jack 2026-12-02: "Yes, build it"): the biggest
+# USGS-displayed magnitude of a calendar month (UTC), read through the same
+# feeds and gate off its own table (QUAKE_MONTH_*). IMM_QUAKE_MONTH_ENABLE=0
+# (or IMM_ALLOW_QUAKE_MONTH_SERIES="") takes it out; IMM_QUAKE_ENABLE=0 takes
+# both families out.
+_QUAKE_MONTH_LIVE = _QUAKE_LIVE and os.environ.get("IMM_QUAKE_MONTH_ENABLE", "1") == "1"
+_DEFAULT_QUAKE_MONTH_SERIES = "KXBIGGESTQUAKEMONTH"
 # VERCEL AI GATEWAY (Jack 2026-09-27: "build the pre-D Vercel gate"). Eight
 # series settle on one UTC day D of Vercel's official leaderboard data -- a
 # live public feed the open-scan tier rejects on `vercel.com`. Enrolled here
@@ -9877,6 +9884,10 @@ ALLOW_SERIES = frozenset(
                 + "," + (os.environ.get("IMM_ALLOW_QUAKE_SERIES",
                                         _DEFAULT_QUAKE_SERIES)
                          if _QUAKE_LIVE else "")
+                # ...the monthly one (2026-12-02): only while its gate is on
+                + "," + (os.environ.get("IMM_ALLOW_QUAKE_MONTH_SERIES",
+                                        _DEFAULT_QUAKE_MONTH_SERIES)
+                         if _QUAKE_MONTH_LIVE else "")
                 # S&P 500 / Nasdaq-100 monthly high / low (2026-12-02): only while the
                 # index touch gate is on
                 + "," + (os.environ.get("IMM_ALLOW_INDEX_TOUCH_SERIES",
@@ -17504,6 +17515,8 @@ _CONFIG_CODE_KNOBS = (
     "QUAKE_ENABLE", "QUAKE_SERIES", "QUAKE_MARGIN_CENTS", "QUAKE_USGS_POLL_SECS",
     "QUAKE_AS_CATALOG_SECS",      # the aftershock term's catalog (2026-10-26)
     "QUAKE_GFZ_POLL_SECS", "QUAKE_CUTOFF_FROM_CLOSE_MIN", "QUAKE_SIZE_MULT",
+    "QUAKE_MONTH_ENABLE", "QUAKE_MONTH_SERIES",     # the monthly series (2026-12-02)
+    "QUAKE_MONTH_MARGIN_CENTS", "QUAKE_MONTH_SIZE_MULT", "QUAKE_MONTH_LEAD",
     # ...its far-strike asks (2026-10-11); the ask verdict's knobs ride in the
     # same status-file "knobs" block
     "QUAKE_ASK_STRIKES", "QUAKE_ASK_MAX_CONTRACTS", "QUAKE_ASK_TTL_SECS",
@@ -22881,6 +22894,42 @@ QUAKE_CUTOFF_FROM_CLOSE_MIN = _env_int("IMM_QUAKE_CUTOFF_FROM_CLOSE_MIN", 10)
 # day, x6 in the 18-23 ET evening window, x12 in the 0-8 ET quiet hours, and
 # the Saturday step (the per-market cap scales with the x4).
 QUAKE_SIZE_MULT = _env_float("IMM_QUAKE_SIZE_MULT", 4.0)
+# THE MONTHLY SERIES (Jack 2026-12-02: "Yes, build it", on "Should I build the
+# monthly fair and enroll KXBIGGESTQUAKEMONTH bid-only, like the daily?").
+# KXBIGGESTQUAKEMONTH-<DDMMMYY>-<K> resolves YES when the biggest USGS-shown
+# magnitude of the calendar month (UTC) reaches K (nine strikes 6.6-8.2); the
+# event is named by the month's last day. It was never on the allowlist: the
+# family watch flagged its November program on 11/13 for a decision, and on
+# 12/03 the December program ($65 a strike, 9 strikes, 12/03 00:01Z to 12/06
+# 05:00Z, target 1,000) sat on a 3-5c bid / 91-98c offer shell on every
+# strike. It runs through the daily family's gate (quake_gated) with:
+#   - THE FAIR: usgs_quake_fair.p_yes_month off P_MONTH (ComCat 1976-2026
+#     monthly maxima) over the rest of the month plus the unpublished tail
+#     (quake_month_gate -> QuakeWatch.month_verdict). It STANDS ASIDE when
+#     USGS is stale, the month's maximum so far (live feed + ComCat catalog)
+#     reached K, that maximum is unknown (catalog stale), or the fair leaves
+#     no bid; HOLDS while a detection that could reach K awaits NEIC.
+#   - BID-ONLY, as the daily: a quake only makes YES worth more, and asks
+#     are what a quake picks off. No ask rung, no ask lead, no FAIR CLOSE (a
+#     close is an ask), never a far-strike ask (quake_ask_strike).
+#   - Bids at most QUAKE_MONTH_MARGIN_CENTS under the fair (5c: the era spread
+#     of the table is ~5 points).
+#   - FAIR LEAD (QUAKE_MONTH_LEAD) off that fair: one target/5 rung (200) at
+#     the cheapest price ahead of the shell that takes 95% of the side, at
+#     least FAIR_LEAD_MARGIN_C inside the fair -- ~7 ticks over a 5c wall, so
+#     a lead on 6.6 (fair ~92c) rests near 12c; with every other FAIR LEAD
+#     rule (the disagreement guard, 200 a leading market, the event room,
+#     LEAD STOP, the WS fast cancel against the model).
+#   - Size x QUAKE_MONTH_SIZE_MULT (the family wire), cutoff close -
+#     QUAKE_CUTOFF_FROM_CLOSE_MIN as the daily.
+# IMM_QUAKE_MONTH_ENABLE=0 takes it out; IMM_QUAKE_MONTH_LEAD=0 quotes it at
+# the reference under the gate's caps without leading.
+QUAKE_MONTH_ENABLE = _QUAKE_MONTH_LIVE
+QUAKE_MONTH_SERIES = frozenset(s.strip() for s in os.environ.get(
+    "IMM_QUAKE_MONTH_SERIES", _DEFAULT_QUAKE_MONTH_SERIES).split(",") if s.strip())
+QUAKE_MONTH_MARGIN_CENTS = _env_float("IMM_QUAKE_MONTH_MARGIN_CENTS", 5.0)
+QUAKE_MONTH_SIZE_MULT = _env_float("IMM_QUAKE_MONTH_SIZE_MULT", 1.0)
+QUAKE_MONTH_LEAD = os.environ.get("IMM_QUAKE_MONTH_LEAD", "1") == "1"
 # HOLD RENEWAL (Jack 2026-09-28, "yes" to renewing held bids): a hold leaves
 # the resting bids exactly as they are, but every IMM order carries an
 # exchange-side expiration (ORDER_TTL_SECS; 1800 in the launcher) and a held
@@ -22965,11 +23014,23 @@ for _s in QUAKE_SERIES:
         SERIES_OVERRIDES.get(_s) or SeriesOverride(),
         cutoff_from_close_min=QUAKE_CUTOFF_FROM_CLOSE_MIN,
         size_mult=QUAKE_SIZE_MULT)
+for _s in QUAKE_MONTH_SERIES:
+    SERIES_OVERRIDES[_s] = replace(
+        SERIES_OVERRIDES.get(_s) or SeriesOverride(),
+        cutoff_from_close_min=QUAKE_CUTOFF_FROM_CLOSE_MIN,
+        size_mult=QUAKE_MONTH_SIZE_MULT)
+
+
+def quake_month_series(series: str) -> bool:
+    """A monthly quake series (QUAKE_MONTH_SERIES), priced off the month's
+    table while QUAKE_MONTH_ENABLE."""
+    return QUAKE_ENABLE and QUAKE_MONTH_ENABLE and series in QUAKE_MONTH_SERIES
 
 
 def quake_gated(series: str) -> bool:
-    """A series run through the USGS quake gate (QUAKE_ENABLE)."""
-    return QUAKE_ENABLE and series in QUAKE_SERIES
+    """A series run through the USGS quake gate (QUAKE_ENABLE): the daily
+    family, and the monthly one (quake_month_series)."""
+    return QUAKE_ENABLE and (series in QUAKE_SERIES or quake_month_series(series))
 
 
 def series_bid_only(series: str) -> bool:
@@ -22986,7 +23047,8 @@ def series_bid_only(series: str) -> bool:
 
 def quake_ask_strike(ticker: str) -> bool:
     """A quake strike that may also rest a YES ask (QUAKE_ASK_STRIKES)."""
-    if not QUAKE_ASK_STRIKES or not quake_gated(series_of(ticker)):
+    if not QUAKE_ASK_STRIKES or not quake_gated(series_of(ticker)) \
+            or quake_month_series(series_of(ticker)):     # (the month: never an ask)
         return False
     try:
         return round(float(ticker.rpartition("-")[2]), 1) in QUAKE_ASK_STRIKES
@@ -23469,12 +23531,70 @@ def quake_event_day(event_ticker: str) -> Optional[datetime]:
         return None
 
 
+def quake_event_month(event_ticker: str) -> Optional[Tuple[datetime, datetime]]:
+    """(00:00Z on the 1st, 00:00Z on the next 1st) of a monthly quake event,
+    named by its month's LAST day: 'KXBIGGESTQUAKEMONTH-31DEC26' ->
+    (2026-12-01, 2027-01-01). None when it does not parse or the day is not
+    the month's last (fails closed)."""
+    day = quake_event_day(event_ticker)
+    if day is None:
+        return None
+    start = day.replace(day=1)
+    end = start.replace(year=start.year + (start.month == 12),
+                        month=start.month % 12 + 1)
+    if (end - timedelta(days=1)).date() != day.date():
+        return None
+    return start, end
+
+
+def quake_month_gate(ticker: str, now_ts: float,
+                     close_time: Optional[datetime] = None) -> dict:
+    """quake_gate for a monthly strike (QuakeWatch.month_verdict over the
+    ticker's calendar month, bids QUAKE_MONTH_MARGIN_CENTS under the fair).
+    Fails CLOSED: no feed yet, an unparseable ticker, or a close that is not
+    on the month's last day stand aside."""
+    watch = _quake_state.get("watch")
+    if watch is None:
+        return {"action": "stand", "why": "quake feed not running",
+                "reason": "no_feed"}
+    event_ticker, _, ks = ticker.rpartition("-")
+    win = quake_event_month(event_ticker)
+    try:
+        k: Optional[float] = float(ks)
+    except ValueError:
+        k = None
+    if win is None or k is None or not math.isfinite(k):
+        return {"action": "stand", "why": f"unparseable quake month ticker {ticker}",
+                "reason": "ticker"}
+    start, end = win
+    last = (end - timedelta(days=1)).date()
+    if close_time is not None and close_time.astimezone(timezone.utc).date() != last:
+        return {"action": "stand",
+                "why": (f"close {close_time.isoformat()} is not on the month's "
+                        f"last day {last}"), "reason": "close_day"}
+    return watch.month_verdict(k, start.timestamp(), end.timestamp(), now_ts,
+                               QUAKE_MONTH_MARGIN_CENTS)
+
+
+def quake_month_fair_c(ticker: str, now_ts: float) -> Optional[float]:
+    """A monthly quake strike's fair (YES cents) while its gate quotes or holds
+    it, else None: FAIR LEAD's view (QUAKE_MONTH_LEAD) -- every stand-aside
+    leads nothing."""
+    v = quake_month_gate(ticker, now_ts)
+    if v.get("action") not in ("quote", "hold") or v.get("fair") is None:
+        return None
+    return float(v["fair"])
+
+
 def quake_gate(ticker: str, now_ts: float,
                close_time: Optional[datetime] = None) -> dict:
     """The quake gate's verdict for one strike: {'action': 'quote' | 'hold' |
     'stand', 'why', 'reason', 'cap_c' (quote / hold), 'fair', ...}. Fails
     CLOSED: no feed yet, an unparseable ticker, or a close that is not on
-    the ticker's day all stand aside."""
+    the ticker's day all stand aside. A monthly strike takes the month's
+    verdict (quake_month_gate)."""
+    if quake_month_series(series_of(ticker)):
+        return quake_month_gate(ticker, now_ts, close_time)
     watch = _quake_state.get("watch")
     if watch is None:
         return {"action": "stand", "why": "quake feed not running",
@@ -32611,6 +32731,8 @@ def fair_lead_margin(series: str) -> int:
         return max(FAIR_LEAD_MARGIN_C, PRECIP_DAYS_RUNG_TOL_CENTS)
     if listed_combo_series(series):
         return max(FAIR_LEAD_MARGIN_C, LISTED_COMBO_TOL_CENTS)
+    if quake_month_series(series):
+        return max(FAIR_LEAD_MARGIN_C, int(math.ceil(QUAKE_MONTH_MARGIN_CENTS - 1e-9)))
     return FAIR_LEAD_MARGIN_C
 FAIR_LEAD_MAX_POSITION = _env_float("IMM_FAIR_LEAD_MAX_POSITION", 200.0)
 FAIR_LEAD_EVENT_CAP = _env_float("IMM_FAIR_LEAD_EVENT_CAP", 2000.0)
@@ -32746,7 +32868,8 @@ def in_fair_lead_series(series: str) -> bool:
         or (SNOW_DAYS_LEAD and snow_days_series(series)) \
         or (PRECIP_DAYS_LEAD and precip_days_series(series)) \
         or (LISTED_COMBO_LEAD and listed_combo_series(series)) \
-        or (INDEX_TOUCH_LEAD and index_touch_series(series))
+        or (INDEX_TOUCH_LEAD and index_touch_series(series)) \
+        or (QUAKE_MONTH_LEAD and quake_month_series(series))
 
 
 def fair_close_series(series: str) -> bool:
@@ -32756,7 +32879,10 @@ def fair_close_series(series: str) -> bool:
     model's own price leaves no room for the spot to move under it."""
     return in_fair_lead_series(series) and not ca_array_lead_series(series) \
         and not crypto_event_series(series) and not listed_combo_series(series) \
-        and not index_touch_series(series)      # (INDEX TOUCH LEAD: the perp moves too)
+        and not index_touch_series(series) \
+        and not quake_month_series(series)
+    # (INDEX TOUCH LEAD: the perp moves too; the monthly quakes are bid-only,
+    # and a close is an ask)
 
 
 def fair_lead_series(series: str) -> bool:
@@ -32803,6 +32929,8 @@ def fair_model_c(ticker: str, series: str, now_ts: float,
         return listed_combo_fair_c(ticker, now_ts)
     if index_touch_series(series):
         return index_touch_fair_c(ticker, now_ts)
+    if quake_month_series(series):
+        return quake_month_fair_c(ticker, now_ts)
     return None
 
 
@@ -32838,6 +32966,8 @@ def fair_model_label(series: str) -> str:
         return "the listed combo fair"
     if index_touch_series(series):
         return "the index touch fair"
+    if quake_month_series(series):
+        return "the monthly quake fair"
     return "its model fair"
 
 
@@ -44208,10 +44338,13 @@ class IncentiveMarketMaker:
             if fair_c is None:
                 return None, None
             self._fair_gap_note(t, yes_ext, no_ext, fair_c)
-            return fair_lead_group(yes_ext, no_ext, fair_c,
-                                   meta.target_size, meta.discount_factor,
-                                   hold_bid=held[0], hold_ask=held[1],
-                                   margin=fair_lead_margin(meta.series))
+            grp = fair_lead_group(yes_ext, no_ext, fair_c,
+                                  meta.target_size, meta.discount_factor,
+                                  hold_bid=held[0], hold_ask=held[1],
+                                  margin=fair_lead_margin(meta.series))
+            if quake_month_series(meta.series):
+                return grp[0], None      # (QUAKE MONTH LEAD: bid-only, no ask lead)
+            return grp
         if t not in self._comp_groups:
             lad = self._ladders[t]
             i = lad.index(t)
@@ -49655,7 +49788,9 @@ class IncentiveMarketMaker:
             if home_edges_only:
                 lead_src = None
             if (lead_src is not None and not reduce_only
-                    and quake_cap is None and yt1_cap is None and mort_caps is None
+                    and (quake_cap is None or (lead_src == "fair"   # (QUAKE MONTH LEAD)
+                                               and quake_month_series(meta.series)))
+                    and yt1_cap is None and mort_caps is None
                     and (itc_caps is None or lead_src == "fair")    # (INDEX TOUCH LEAD)
                     and poke_caps is None and nfl_caps is None
                     and ca_caps is None and (rain_caps is None or lead_src == "fair")):
@@ -53552,7 +53687,11 @@ class IncentiveMarketMaker:
                         due_g = now + max(5.0, QUAKE_GFZ_POLL_SECS)
                         polled |= _read("gfz", lambda: watch.update_gfz(
                             uqf.fetch_gfz(), time.time()))
-                    if now >= due_a and uqf.AS_MODE in ("shadow", "raise"):
+                    # (...and for the monthly series' month-to-date maximum,
+                    # whatever the term's mode: month_verdict stands aside
+                    # without it)
+                    if now >= due_a and (uqf.AS_MODE in ("shadow", "raise")
+                                         or QUAKE_MONTH_ENABLE):
                         # the aftershock term's year of sources (2026-10-26):
                         # a failed read keeps the last list, which goes stale
                         # after uqf.AS_STALE_SECS (the table again)
@@ -54451,6 +54590,15 @@ class IncentiveMarketMaker:
                     f"{QUAKE_ASK_TTL_SECS}s, fill brake {QUAKE_ASK_FILL_BRAKE_MIN:g}m; "
                     f"pulled on GFZ / USGS"
                     + (" / EMSC realtime" if QUAKE_EMSC_ENABLE else ""))
+            if QUAKE_MONTH_ENABLE:
+                log(f"quake month: {','.join(sorted(QUAKE_MONTH_SERIES))} BID-ONLY off "
+                    f"the monthly table (ComCat 1976-2026 monthly maxima), bids <= "
+                    f"fair - {QUAKE_MONTH_MARGIN_CENTS:g}c, size x{QUAKE_MONTH_SIZE_MULT:g}, "
+                    f"fair lead {'on' if QUAKE_MONTH_LEAD else 'off'}, no ask; stands "
+                    f"aside once the month's maximum reaches the strike or the "
+                    f"ComCat catalog behind that maximum is stale")
+            else:
+                log("quake month: OFF (IMM_QUAKE_MONTH_ENABLE=0)")
         else:
             log("quake gate: OFF -- KXBIGGESTQUAKE not enrolled")
         if VERCEL_ENABLE:

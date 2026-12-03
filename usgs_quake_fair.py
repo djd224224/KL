@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""USGS + GFZ earthquake feeds for incentive_mm's KXBIGGESTQUAKE bid-only gate.
+"""USGS + GFZ earthquake feeds for incentive_mm's KXBIGGESTQUAKE bid-only gate
+(and the monthly KXBIGGESTQUAKEMONTH, priced off its own table: P_MONTH).
 
 KXBIGGESTQUAKE-<DDMMMYY>-<K> ("If the highest USGS-reported earthquake
 magnitude worldwide during Sep 27, 2026 from 12:00:00 AM through 11:59:59 PM
@@ -194,28 +195,60 @@ LAM_BG = LAM_BG_BY_A[AS_A]
 # the year of source quakes: USGS ComCat's FDSN event service
 AS_CATALOG_URL = os.environ.get(
     "IMM_QUAKE_AS_CATALOG_URL", "https://earthquake.usgs.gov/fdsnws/event/1/query")
+# THE MONTHLY SERIES (Jack 2026-12-02: "Yes, build it", on "Should I build the
+# monthly fair and enroll KXBIGGESTQUAKEMONTH bid-only, like the daily?").
+# KXBIGGESTQUAKEMONTH-<DDMMMYY>-<K> ("If the highest USGS-reported earthquake
+# magnitude worldwide during 2026-12-01 00:00:00 UTC through 2026-12-31
+# 23:59:59 UTC (inclusive) is 6.6 or higher ...", read at 10 AM ET on the 1st
+# of the next month; reviewed and automatic quakes alike, any magnitude type)
+# -- nine strikes K = 6.6 .. 8.2 in 0.2 steps, one event per calendar month,
+# named by the month's last day. For a strike not crossed yet:
+#     P(month max >= K) = 1 - exp(-lam_m(K) * W)
+# lam_m(K) = -ln(1 - P_MONTH(K)) / MONTH_DAYS a day, P_MONTH the share of
+# calendar months whose maximum reached K over USGS ComCat 1976-01 .. 2026-11
+# (611 months of M6.5+; aftershock clusters inside a month count once), and W
+# = the days of the month still able to add a qualifying quake that is not on
+# the feed yet: the rest of the month plus the unpublished tail, as p_yes.
+# A model, not a measurement: 2016-2026 alone sits 0-6 points under it at
+# 7.0-7.6 and 1990-2026 1-4 points over (sampling error ~2 points), so the
+# gate bids a margin inside it (incentive_mm QUAKE_MONTH_MARGIN_CENTS). The
+# catalog's November 2026 maximum is M7.4, as Kalshi settled it (6.6-7.4 YES,
+# 7.6-8.2 NO).
+# The month's maximum so far is the union of the live past-day feed and the
+# aftershock term's ComCat year (M5.5+, re-read every ~15 min). A catalog
+# older than MONTH_CATALOG_STALE_SECS could miss a quake that has left the
+# past-day feed, so the verdict then stands aside (fails CLOSED) -- unless the
+# month began inside the feed's own day.
+KS_MONTH = (6.6, 6.8, 7.0, 7.2, 7.4, 7.6, 7.8, 8.0, 8.2, 8.4)
+P_MONTH = (0.929624, 0.808511, 0.659574, 0.476268, 0.351882, 0.245499,
+           0.129296, 0.062193, 0.029460, 0.013093)
+MONTH_DAYS = 365.2425 / 12.0
+MONTH_CATALOG_STALE_SECS = _env_float("IMM_QUAKE_MONTH_CATALOG_STALE_SECS", 6 * 3600.0)
+# a detection holds a monthly strike only when it could reach it: M >= K - this
+MONTH_HOLD_BELOW_MAG = _env_float("IMM_QUAKE_MONTH_HOLD_BELOW_MAG", 1.0)
 
 
-def _loglin(k: float, lams) -> Optional[float]:
-    """A daily rate at magnitude k off a per-strike table (KS order): exact at
-    the strikes, log-linear between them, the end segment's slope for up to
-    EXTRAP_MAG past either end, None beyond (no model)."""
+def _loglin(k: float, lams, ks=KS) -> Optional[float]:
+    """A daily rate at magnitude k off a per-strike table (`ks` order, the
+    daily KS unless given): exact at the strikes, log-linear between them,
+    the end segment's slope for up to EXTRAP_MAG past either end, None beyond
+    (no model)."""
     try:
         k = float(k)
     except (TypeError, ValueError):
         return None
     if not math.isfinite(k):
         return None
-    if k < KS[0] - EXTRAP_MAG - 1e-9 or k > KS[-1] + EXTRAP_MAG + 1e-9:
+    if k < ks[0] - EXTRAP_MAG - 1e-9 or k > ks[-1] + EXTRAP_MAG + 1e-9:
         return None
-    if k <= KS[0]:
+    if k <= ks[0]:
         i = 0
-    elif k >= KS[-1]:
-        i = len(KS) - 2
+    elif k >= ks[-1]:
+        i = len(ks) - 2
     else:
-        i = max(j for j in range(len(KS) - 1) if KS[j] <= k + 1e-12)
-        i = min(i, len(KS) - 2)
-    x0, x1 = KS[i], KS[i + 1]
+        i = max(j for j in range(len(ks) - 1) if ks[j] <= k + 1e-12)
+        i = min(i, len(ks) - 2)
+    x0, x1 = ks[i], ks[i + 1]
     y0, y1 = math.log(lams[i]), math.log(lams[i + 1])
     return math.exp(y0 + (y1 - y0) * (k - x0) / (x1 - x0))
 
@@ -243,6 +276,33 @@ def p_yes(k: float, day_start_ts: float, now_ts: float,
     start = max(day_start_ts, now_ts - max(0.0, lag_h) * 3600.0)
     w_h = max(0.0, day_end - start) / 3600.0
     return 1.0 - math.exp(-lam * min(w_h, 24.0) / 24.0)
+
+
+def lam_month_eff(k: float) -> Optional[float]:
+    """Effective DAILY rate of months reaching magnitude k: a month of
+    MONTH_DAYS reaches k with P_MONTH (_loglin over KS_MONTH)."""
+    return _loglin(k, [-math.log(1.0 - p) / MONTH_DAYS for p in P_MONTH], KS_MONTH)
+
+
+def p_yes_month(k: float, start_ts: float, end_ts: float, now_ts: float,
+                lag_h: float) -> Optional[float]:
+    """P(the window [start, end) -- a calendar month -- reaches magnitude k),
+    given nothing on the feeds has reached it yet: its rest plus the
+    unpublished tail, clipped to the window. None when k has no model."""
+    lam = lam_month_eff(k)
+    if lam is None:
+        return None
+    start = max(start_ts, now_ts - max(0.0, lag_h) * 3600.0)
+    w_d = max(0.0, end_ts - start) / 86400.0
+    return 1.0 - math.exp(-lam * w_d)
+
+
+def month_window(ts: float) -> Tuple[float, float]:
+    """(00:00Z on the 1st, 00:00Z on the next 1st) of the UTC month holding ts."""
+    d = datetime.fromtimestamp(ts, timezone.utc)
+    start = datetime(d.year, d.month, 1, tzinfo=timezone.utc)
+    end = datetime(d.year + (d.month == 12), d.month % 12 + 1, 1, tzinfo=timezone.utc)
+    return start.timestamp(), end.timestamp()
 
 
 def _omori(t1: float, t2: float) -> float:
@@ -551,6 +611,28 @@ class QuakeWatch:
                     best = e
         return best
 
+    def _window_max(self, start_ts: float, end_ts: float) -> Optional[dict]:
+        """The biggest quake with an origin in [start, end) on the live feed or
+        the aftershock catalog: {'id', 'mag', 'time', 'src'}. A quake in both
+        counts at the live feed's (fresher) magnitude."""
+        seen: Dict[str, dict] = {}
+        for eid, (t, m) in self.as_catalog.items():
+            if start_ts <= t < end_ts:
+                seen[eid] = {"id": eid, "mag": m, "time": t, "src": "catalog"}
+        for e in self.usgs.values():
+            if start_ts <= e["time"] < end_ts:
+                seen[e["id"]] = {"id": e["id"], "mag": e["mag"], "time": e["time"],
+                                 "src": "usgs"}
+        return max(seen.values(), key=lambda x: (x["mag"], x["time"]), default=None)
+
+    def _window_complete(self, start_ts: float, now_ts: float) -> bool:
+        """Does the watch see every quake of the window so far? The live feed
+        holds the past day; the catalog everything older while it is at most
+        MONTH_CATALOG_STALE_SECS old."""
+        if start_ts >= now_ts - 23 * 3600.0:
+            return True
+        return self.as_ok is not None and now_ts - self.as_ok <= MONTH_CATALOG_STALE_SECS
+
     def _confirmed(self, cp: Optional[dict], now_ts: float) -> bool:
         """A USGS event counts as confirmed once NEIC's own solution has
         shown for CONFIRM_SECS, or -- a regional network that stays
@@ -672,6 +754,61 @@ class QuakeWatch:
                             why="frozen: GFZ feed stale")
             return dict(base, action="quote", reason="ok", why="")
 
+    def month_verdict(self, k: float, start_ts: float, end_ts: float,
+                      now_ts: float, margin_cents: float = 5.0) -> dict:
+        """verdict() for the monthly series over the window [start, end):
+        stand = cancel and stay out (USGS stale; the month's maximum so far
+        reached K; that maximum unknown -- the catalog stale --; no model; no
+        bid of 1c under the fair); hold = leave resting bids as they are while
+        a detection of M >= K - MONTH_HOLD_BELOW_MAG awaits NEIC, or GFZ is
+        stale (bounded as verdict's); quote = bid at most cap_c cents."""
+        k = float(k)
+        with self._lock:
+            if not self._usgs_fresh(now_ts):
+                age = None if self.usgs_ok is None else round(now_ts - self.usgs_ok)
+                return {"action": "stand", "why": "USGS feed stale or missing",
+                        "reason": "usgs_stale", "usgs_age_s": age, "window": "month"}
+            top = self._window_max(start_ts, end_ts)
+            if top is not None and top["mag"] >= k - 1e-9:
+                return {"action": "stand",
+                        "why": (f"crossed: the month's maximum so far is "
+                                f"M{top['mag']:g} ({top['src']} {top['id']}) >= {k:g}"),
+                        "reason": "crossed", "month_max": top["mag"],
+                        "quake": top["id"], "window": "month"}
+            if not self._window_complete(start_ts, now_ts):
+                age = None if self.as_ok is None else round(now_ts - self.as_ok)
+                return {"action": "stand",
+                        "why": ("the month's maximum so far is unknown: the ComCat "
+                                "catalog is stale or missing"),
+                        "reason": "catalog_stale", "catalog_age_s": age,
+                        "window": "month"}
+            gfz_fresh = self._gfz_fresh(now_ts)
+            lag = GFZ_LAG_H if gfz_fresh else USGS_LAG_H
+            fair = p_yes_month(k, start_ts, end_ts, now_ts, lag)
+            if fair is None:
+                return {"action": "stand", "why": f"no monthly rate model for M{k:g}",
+                        "reason": "no_model", "window": "month"}
+            cap_c = int(math.floor(fair * 100.0 - margin_cents + 1e-9))
+            base = {"fair": round(fair * 100.0, 2), "cap_c": cap_c, "lag_h": lag,
+                    "gfz_fresh": gfz_fresh, "window": "month",
+                    "month_max": None if top is None else top["mag"]}
+            if cap_c < 1:
+                return dict(base, action="stand", reason="fair_floor",
+                            why=f"fair {fair * 100:.1f}c leaves no bid")
+            det = [d for d in self._open_detections(now_ts)
+                   if d["mag"] >= k - MONTH_HOLD_BELOW_MAG - 1e-9]
+            if det:
+                d = max(det, key=lambda x: x["mag"])
+                return dict(base, action="hold", reason="detection",
+                            why=(f"frozen: M{d['mag']:g} {d['src']} detection "
+                                 f"{d['id']} not confirmed by NEIC yet"),
+                            detections=len(det))
+            if not gfz_fresh \
+                    and now_ts - self._gfz_stale_since() <= FREEZE_MAX_MIN * 60:
+                return dict(base, action="hold", reason="gfz_stale",
+                            why="frozen: GFZ feed stale")
+            return dict(base, action="quote", reason="ok", why="")
+
     def ask_verdict(self, k: float, day_start_ts: float, now_ts: float,
                     margin_cents: Optional[float] = None) -> dict:
         """{'ok', 'floor_c', 'reason', 'why', ...} for a YES ask on strike k
@@ -747,7 +884,19 @@ class QuakeWatch:
                 t_f, a_f = p_yes_as(k, day0, now_ts, GFZ_LAG_H, src)
                 as_fairs[f"{k:g}"] = [None if t_f is None else round(t_f * 100.0, 2),
                                       None if a_f is None else round(a_f * 100.0, 2)]
+            m0, m1 = month_window(now_ts)
+            mtop = self._window_max(m0, m1)
+            lag_m = GFZ_LAG_H if self._gfz_fresh(now_ts) else USGS_LAG_H
+            month = {
+                "start": datetime.fromtimestamp(m0, timezone.utc).date().isoformat(),
+                "complete": self._window_complete(m0, now_ts),
+                "max": None if mtop is None else {
+                    k: mtop[k] for k in ("id", "mag", "src")},
+                # strike -> table fair, cents, now (before any crossing)
+                "fairs": {f"{k:g}": round(p_yes_month(k, m0, m1, now_ts, lag_m) * 100.0, 2)
+                          for k in KS_MONTH[:-1]}}
             return {
+                "month": month,
                 "aftershock": {
                     "mode": AS_MODE, "a": AS_A,
                     "catalog_events": len(self.as_catalog),
@@ -791,7 +940,9 @@ class QuakeWatch:
                           "as_p": AS_P, "as_c": AS_C, "as_mmin": AS_MMIN,
                           "as_window_d": AS_WINDOW_D,
                           "as_src_lag_h": AS_SRC_LAG_H,
-                          "as_stale_secs": AS_STALE_SECS},
+                          "as_stale_secs": AS_STALE_SECS,
+                          "month_catalog_stale_secs": MONTH_CATALOG_STALE_SECS,
+                          "month_hold_below_mag": MONTH_HOLD_BELOW_MAG},
             }
 
 

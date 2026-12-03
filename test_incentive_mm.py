@@ -24490,6 +24490,180 @@ class TestQuakeBidOnlyGate(unittest.TestCase):
                          [(86, 60, None)])
 
 
+class TestQuakeMonth(unittest.TestCase):
+    """KXBIGGESTQUAKEMONTH through the quake gate (Jack 2026-12-02: "Yes, build
+    it", on "Should I build the monthly fair and enroll KXBIGGESTQUAKEMONTH
+    bid-only, like the daily?"): priced off usgs_quake_fair's monthly table,
+    bids QUAKE_MONTH_MARGIN_CENTS under the fair, YES bids only, one 200 lead
+    ahead of the shell (FAIR LEAD). Fixture = NEXT month's event (the whole
+    month still ahead) on the 12/03 shell: 50,000 at 3c a side."""
+
+    def setUp(self):
+        _clean_persist()
+        self._saved_hour_mults = imm.SERIES_HOUR_MULTS
+        imm.SERIES_HOUR_MULTS = []
+        n = datetime.now(timezone.utc)
+        self.start = datetime(n.year + (n.month == 12), n.month % 12 + 1, 1,
+                              tzinfo=timezone.utc)
+        self.end = datetime(self.start.year + (self.start.month == 12),
+                            self.start.month % 12 + 1, 1, tzinfo=timezone.utc)
+        last = self.end - timedelta(days=1)
+        self.EV = f"KXBIGGESTQUAKEMONTH-{last.day:02d}{_MON3[last.month - 1]}{last.year % 100:02d}"
+        self.T = f"{self.EV}-7.0"
+        self.close = last + timedelta(hours=23, minutes=59, seconds=59)
+        now = time.time()
+        self.watch = uqf.QuakeWatch()
+        self.watch.update_usgs(now - 30, [], now)
+        self.watch.update_gfz([], now)
+        self.watch.update_as_catalog([], now)
+        imm._quake_state["watch"] = self.watch
+        for p_ in (mock.patch.object(imm, "series_in_blackout", return_value=False),
+                   mock.patch.object(imm, "ADMIT_SUSTAIN_SECS", 0),
+                   # (the launcher's ladder: IMM_LADDER_MODE=atref, IMM_LEVELS=0:20)
+                   mock.patch.object(imm, "LADDER_MODE", "atref"),
+                   mock.patch.object(imm, "FAIR_LEAD_MODE", "on"),
+                   mock.patch.object(imm, "LEVELS", [(0, 20)]),
+                   mock.patch.object(imm, "JOIN_AHEAD_MODE", "off")):
+            p_.start()
+            self.addCleanup(p_.stop)
+
+    def tearDown(self):
+        imm.SERIES_HOUR_MULTS = self._saved_hour_mults
+        imm._quake_state["watch"] = None
+
+    def _bot(self):
+        client = FakeClient()
+        client.programs.append(
+            {"market_ticker": self.T, "incentive_type": "liquidity",
+             "period_reward": 5000000, "target_size_fp": "1000.00",
+             "discount_factor_bps": 5000, "paid_out": False,
+             "start_date": client.programs[0]["start_date"],
+             "end_date": client.programs[0]["end_date"]})
+        client.markets[self.T] = {
+            "ticker": self.T, "event_ticker": self.EV, "status": "active",
+            "close_time": self.close.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "yes_bid_dollars": "0.0300", "yes_ask_dollars": "0.9700",
+            "volume_fp": "0.00"}
+        wall = [["0.03", "50000"]]
+        client.books[self.T] = {"orderbook_fp": {"yes_dollars": wall, "no_dollars": wall}}
+        return IncentiveMarketMaker(client=client, live=False)
+
+    def _orders(self, bot):
+        return sorted((o["book_side"], o["yes_price"], int(o["remaining_count"]))
+                      for o in bot.state.sim_orders.values() if o["ticker"] == self.T)
+
+    def test_enrolled_bid_only_through_the_quake_gate(self):
+        S = "KXBIGGESTQUAKEMONTH"
+        self.assertIn(S, imm.ALLOW_SERIES)
+        self.assertIn("KXBIGGESTQUAKE", imm.ALLOW_SERIES)
+        ov = imm.SERIES_OVERRIDES[S]
+        self.assertEqual(ov.cutoff_from_close_min, imm.QUAKE_CUTOFF_FROM_CLOSE_MIN)
+        self.assertEqual(ov.size_mult, imm.QUAKE_MONTH_SIZE_MULT)
+        self.assertEqual(imm.SERIES_OVERRIDES["KXBIGGESTQUAKE"].size_mult, imm.QUAKE_SIZE_MULT)
+        self.assertTrue(imm.quake_gated(S) and imm.quake_month_series(S))
+        self.assertFalse(imm.quake_month_series("KXBIGGESTQUAKE"))
+        self.assertTrue(imm.series_bid_only(S))
+        for knob in ("QUAKE_MONTH_ENABLE", "QUAKE_MONTH_MARGIN_CENTS", "QUAKE_MONTH_LEAD"):
+            self.assertIn(knob, imm._CONFIG_CODE_KNOBS)
+        with mock.patch.object(imm, "QUAKE_MONTH_ENABLE", False):
+            self.assertFalse(imm.quake_gated(S))
+            self.assertTrue(imm.quake_gated("KXBIGGESTQUAKE"))
+        with mock.patch.object(imm, "QUAKE_ENABLE", False):
+            self.assertFalse(imm.quake_gated(S) or imm.series_bid_only(S))
+        # never a far-strike ask on the month, whatever the daily's ask strikes
+        with mock.patch.object(imm, "QUAKE_ASK_STRIKES", frozenset({6.6, 7.0})):
+            self.assertFalse(imm.quake_ask_strike(self.T))
+            self.assertTrue(imm.quake_ask_strike("KXBIGGESTQUAKE-27SEP26-7.0"))
+
+    def test_the_event_names_its_month_by_the_last_day(self):
+        utc = timezone.utc
+        self.assertEqual(imm.quake_event_month("KXBIGGESTQUAKEMONTH-31DEC26"),
+                         (datetime(2026, 12, 1, tzinfo=utc), datetime(2027, 1, 1, tzinfo=utc)))
+        self.assertEqual(imm.quake_event_month("KXBIGGESTQUAKEMONTH-30NOV26"),
+                         (datetime(2026, 11, 1, tzinfo=utc), datetime(2026, 12, 1, tzinfo=utc)))
+        self.assertEqual(imm.quake_event_month("KXBIGGESTQUAKEMONTH-29FEB28")[1],
+                         datetime(2028, 3, 1, tzinfo=utc))
+        for bad in ("KXBIGGESTQUAKEMONTH-30DEC26", "KXBIGGESTQUAKEMONTH-28FEB28",
+                    "KXBIGGESTQUAKEMONTH-31SEP26", "KXBIGGESTQUAKEMONTH"):
+            self.assertIsNone(imm.quake_event_month(bad), bad)
+
+    def test_the_gate_prices_the_month_and_fails_closed(self):
+        import math
+        now = time.time()
+        v = imm.quake_gate(self.T, now, self.close)
+        fair = uqf.p_yes_month(7.0, self.start.timestamp(), self.end.timestamp(), now,
+                               uqf.GFZ_LAG_H)
+        self.assertEqual((v["action"], v["window"]), ("quote", "month"))
+        self.assertEqual(v["cap_c"], math.floor(fair * 100 - imm.QUAKE_MONTH_MARGIN_CENTS))
+        self.assertGreater(v["cap_c"], 50)              # a whole month: ~66% at M7.0
+        self.assertEqual(imm.quake_gate(self.T, now, self.close - timedelta(days=1))["reason"],
+                         "close_day")
+        self.assertEqual(imm.quake_gate("KXBIGGESTQUAKEMONTH-30DEC26-7.0", now)["reason"],
+                         "ticker")
+        imm._quake_state["watch"] = None
+        self.assertEqual(imm.quake_gate(self.T, now)["reason"], "no_feed")
+        imm._quake_state["watch"] = self.watch
+        self.watch.as_ok = now - uqf.MONTH_CATALOG_STALE_SECS - 1      # this month's window is
+        n = datetime.now(timezone.utc)                                 # past its first day only
+        cur_last = self.start - timedelta(days=1)
+        cur = (f"KXBIGGESTQUAKEMONTH-{cur_last.day:02d}{_MON3[cur_last.month - 1]}"
+               f"{cur_last.year % 100:02d}-7.0")
+        if n.day > 1:
+            self.assertEqual(imm.quake_gate(cur, now)["reason"], "catalog_stale")
+        self.watch.as_ok = now
+        # this month's maximum crossed the strike (an M7.2 an hour ago)
+        cur_start = datetime(n.year, n.month, 1, tzinfo=timezone.utc).timestamp()
+        self.watch.update_usgs(now - 30, [{"id": "us1", "mag": 7.2, "mag_type": "mww",
+                                           "net": "us", "time": max(now - 3600, cur_start + 1),
+                                           "place": "x"}], now)
+        self.assertEqual(imm.quake_gate(cur, now)["reason"], "crossed")
+        self.assertNotEqual(imm.quake_gate(cur.replace("-7.0", "-7.4"), now)["reason"],
+                            "crossed")
+        # the daily family is untouched: its own day verdict, no window key
+        d = n.date()
+        daily = f"KXBIGGESTQUAKE-{d.day:02d}{_MON3[d.month - 1]}{d.year % 100:02d}-7.4"
+        self.assertNotIn("window", imm.quake_gate(daily, now))
+
+    def test_the_month_leads_off_its_fair(self):
+        S = "KXBIGGESTQUAKEMONTH"
+        self.assertTrue(imm.in_fair_lead_series(S) and imm.fair_lead_series(S))
+        self.assertFalse(imm.fair_close_series(S))                # a close is an ask
+        self.assertEqual(imm.fair_lead_margin(S), max(imm.FAIR_LEAD_MARGIN_C, 5))
+        self.assertEqual(imm.fair_model_label(S), "the monthly quake fair")
+        now = time.time()
+        self.assertEqual(imm.fair_model_c(self.T, S, now),
+                         imm.quake_gate(self.T, now)["fair"])
+        self.watch.usgs_ok = now - imm_usgs_stale_secs() - 10      # stands aside: no fair
+        self.assertIsNone(imm.fair_model_c(self.T, S, now))
+        with mock.patch.object(imm, "QUAKE_MONTH_LEAD", False):
+            self.assertFalse(imm.in_fair_lead_series(S))
+        self.assertFalse(imm.in_fair_lead_series("KXBIGGESTQUAKE"))
+
+    def test_a_cycle_rests_the_bid_lead_and_no_ask(self):
+        bot = self._bot()
+        bot.run_cycle()
+        o = self._orders(bot)
+        self.assertIn(("bid", 16, 200), o)                     # 13 ticks over the 3c wall
+        self.assertFalse([x for x in o if x[0] == "ask"], o)  # no ask, no ask pad
+        cap = imm.quake_gate(self.T, time.time())["cap_c"]
+        self.assertTrue(all(px <= cap for _s, px, _n in o), o)
+        # no lead: bids only, none of 200
+        _clean_persist()
+        with mock.patch.object(imm, "QUAKE_MONTH_LEAD", False):
+            bot = self._bot()
+            bot.run_cycle()
+        o = self._orders(bot)
+        self.assertFalse([x for x in o if x[2] == 200 or x[0] == "ask"], o)
+        # a strike the month already crossed rests nothing
+        _clean_persist()
+        bot = self._bot()
+        self.watch.update_as_catalog([{"id": "us9", "mag": 7.3, "mag_type": "mww",
+                                       "net": "us", "time": self.start.timestamp() + 60,
+                                       "place": "x"}], time.time())
+        bot.run_cycle()
+        self.assertEqual(self._orders(bot), [])
+
+
 class TestQuakeFarStrikeAsks(unittest.TestCase):
     """The far strikes (QUAKE_ASK_STRIKES, 6.2-7.0) also rest a small YES
     ask, floored at the fair, pulled from the refresher thread the moment the

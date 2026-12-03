@@ -543,5 +543,122 @@ class TestEmscFeed(unittest.TestCase):
         self.assertIn("emsc_min_mag", snap["knobs"])
 
 
+MONTH0 = 1796083200.0       # 2026-12-01 00:00Z
+MONTH1 = 1798761600.0       # 2027-01-01 00:00Z
+D = 86400.0
+
+
+def cat_ev(eid, mag, t):
+    """A ComCat catalog event (fetch_as_catalog's shape)."""
+    return {"id": eid, "mag": mag, "mag_type": "mww", "net": "us", "time": t,
+            "place": "x"}
+
+
+class TestMonth(unittest.TestCase):
+    """The monthly series' fair and verdict (Jack 2026-12-02: "Yes, build it",
+    on enrolling KXBIGGESTQUAKEMONTH bid-only like the daily)."""
+
+    @staticmethod
+    def watch(now, usgs=(), gfz=(), catalog=(), cat_age=60):
+        w = _watch(now, usgs=usgs, gfz=gfz)
+        if catalog is not None:
+            w.update_as_catalog(list(catalog), now - cat_age)
+        return w
+
+    def test_the_table_reproduces_the_monthly_frequencies(self):
+        self.assertEqual(len(q.KS_MONTH), len(q.P_MONTH))
+        self.assertEqual(list(q.P_MONTH), sorted(q.P_MONTH, reverse=True))
+        for k, p in zip(q.KS_MONTH, q.P_MONTH):
+            # a month of MONTH_DAYS, not yet begun, reaches k with P_MONTH
+            self.assertAlmostEqual(q.p_yes_month(k, 0.0, q.MONTH_DAYS * D, -D, 0.0), p,
+                                   places=6)
+        self.assertAlmostEqual(q.P_MONTH[q.KS_MONTH.index(7.0)], 403 / 611, places=6)
+        self.assertGreater(q.lam_month_eff(6.3), q.lam_month_eff(6.6))   # extrapolated
+        self.assertIsNotNone(q.lam_month_eff(8.8))
+        self.assertIsNone(q.lam_month_eff(6.1))                          # past the reach
+        self.assertIsNone(q.lam_month_eff(8.9))
+        self.assertIsNone(q.p_yes_month(9.0, MONTH0, MONTH1, MONTH0, 0.3))
+        # the daily table is untouched by the strike-table argument
+        self.assertAlmostEqual(q.lam_eff(5.2), -math.log(1 - 0.890411), places=6)
+
+    def test_the_window_decays_to_the_unpublished_tail(self):
+        lam = q.lam_month_eff(7.0)
+        self.assertAlmostEqual(q.p_yes_month(7.0, MONTH0, MONTH1, MONTH0 + 2 * D, 0.0),
+                               1 - math.exp(-lam * 29))
+        self.assertAlmostEqual(q.p_yes_month(7.0, MONTH0, MONTH1, MONTH0 + 2 * D, 0.3),
+                               1 - math.exp(-lam * (29 + 0.3 / 24)))
+        self.assertEqual(q.p_yes_month(7.0, MONTH0, MONTH1, MONTH1 + H, 0.3), 0.0)
+        self.assertEqual(q.month_window(MONTH0 + 5 * D), (MONTH0, MONTH1))
+        self.assertEqual(q.month_window(MONTH1 - 1), (MONTH0, MONTH1))
+        self.assertEqual(q.month_window(MONTH1)[0], MONTH1)
+
+    def test_quotes_a_margin_under_the_fair(self):
+        now = MONTH0 + 2.5 * D
+        v = self.watch(now).month_verdict(7.0, MONTH0, MONTH1, now, 5.0)
+        fair = q.p_yes_month(7.0, MONTH0, MONTH1, now, q.GFZ_LAG_H)
+        self.assertEqual((v["action"], v["window"]), ("quote", "month"))
+        self.assertEqual(v["cap_c"], math.floor(fair * 100 - 5))
+        self.assertIsNone(v["month_max"])
+
+    def test_crossed_by_the_catalog_or_the_live_feed(self):
+        now = MONTH0 + 10 * D
+        old = cat_ev("us_old", 7.1, MONTH0 + 2 * D)         # left the past-day feed
+        w = self.watch(now, catalog=[old, cat_ev("us_nov", 7.9, MONTH0 - H)])
+        v = w.month_verdict(7.0, MONTH0, MONTH1, now)
+        self.assertEqual((v["action"], v["reason"], v["month_max"]), ("stand", "crossed", 7.1))
+        self.assertEqual(w.month_verdict(7.1, MONTH0, MONTH1, now)["reason"], "crossed")
+        v = w.month_verdict(7.2, MONTH0, MONTH1, now)       # November's 7.9 is not December's
+        self.assertEqual((v["action"], v["month_max"]), ("quote", 7.1))
+        live = usgs_ev("us_new", 7.3, now - H)              # not in the catalog yet
+        self.assertEqual(self.watch(now, usgs=[live]).month_verdict(
+            7.2, MONTH0, MONTH1, now)["reason"], "crossed")
+        # the live feed's revision wins for a quake on both (the catalog read is older)
+        rev = usgs_ev("us_old", 6.9, MONTH0 + 2 * D)
+        v = self.watch(now, usgs=[rev], catalog=[old]).month_verdict(7.0, MONTH0, MONTH1, now)
+        self.assertEqual((v["action"], v["month_max"]), ("quote", 6.9))
+
+    def test_an_unknown_month_maximum_stands_aside(self):
+        now = MONTH0 + 10 * D
+        for w in (self.watch(now, catalog=None),            # never read
+                  self.watch(now, cat_age=q.MONTH_CATALOG_STALE_SECS + 1)):
+            v = w.month_verdict(7.0, MONTH0, MONTH1, now)
+            self.assertEqual((v["action"], v["reason"]), ("stand", "catalog_stale"))
+        # ...but a crossing on the live feed still reads as crossed
+        w = self.watch(now, usgs=[usgs_ev("us1", 7.5, now - H)], catalog=None)
+        self.assertEqual(w.month_verdict(7.0, MONTH0, MONTH1, now)["reason"], "crossed")
+        # the month's first day: the past-day feed holds all of it
+        early = MONTH0 + 20 * H
+        self.assertEqual(self.watch(early, catalog=None).month_verdict(
+            7.0, MONTH0, MONTH1, early)["action"], "quote")
+        self.assertEqual(self.watch(now).month_verdict(
+            7.0, MONTH0, MONTH1, now + q.USGS_STALE_SECS + 1)["reason"], "usgs_stale")
+
+    def test_only_a_detection_that_could_reach_the_strike_holds_it(self):
+        now = MONTH0 + 10 * D
+        w = self.watch(now, gfz=[gfz_ev("g1", 5.5, now - 60)])
+        self.assertEqual(w.verdict(6.0, MONTH0 + 10 * D, now)["action"], "hold")   # the daily holds
+        self.assertEqual(w.month_verdict(6.6, MONTH0, MONTH1, now)["action"], "quote")
+        w = self.watch(now, gfz=[gfz_ev("g2", 6.2, now - 60)])
+        for k, act in ((6.6, "hold"), (7.2, "hold"), (7.4, "quote")):
+            self.assertEqual(w.month_verdict(k, MONTH0, MONTH1, now)["action"], act, k)
+
+    def test_late_in_the_month_a_far_strike_leaves_no_bid(self):
+        now = MONTH1 - 2 * D
+        v = self.watch(now).month_verdict(8.2, MONTH0, MONTH1, now)
+        self.assertEqual((v["action"], v["reason"]), ("stand", "fair_floor"))
+        self.assertEqual(self.watch(now).month_verdict(6.6, MONTH0, MONTH1, now)["action"],
+                         "quote")
+
+    def test_the_status_file_shows_the_month(self):
+        now = MONTH0 + 10 * D
+        w = self.watch(now, catalog=[cat_ev("us1", 6.7, MONTH0 + D)])
+        snap = w.snapshot(now)
+        self.assertEqual(snap["month"]["start"], "2026-12-01")
+        self.assertTrue(snap["month"]["complete"])
+        self.assertEqual(snap["month"]["max"]["mag"], 6.7)
+        self.assertEqual(set(snap["month"]["fairs"]), {f"{k:g}" for k in q.KS_MONTH[:-1]})
+        self.assertIn("month_catalog_stale_secs", snap["knobs"])
+
+
 if __name__ == "__main__":
     unittest.main()
