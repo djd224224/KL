@@ -3160,17 +3160,30 @@ def series_in_blackout(series: str, now_utc: datetime) -> bool:
 # 02:49 ET, 51c by 10:15) -- ~40% of their fill losses since 9/24 in one day,
 # against ~-$3/day on the other days. 30 minutes / 3 hours would have kept
 # -$11 of it. Reward forgone: ~9% of the time on ~$0.50/day series.
-# IMM_RELEASE_PAUSE=0 turns it off.
+# 6 HOURS AFTER, NOT 24 (Jack 2026-12-03: "8h before / 6h after", to "is that
+# too much?"). On the trade tape of the 40 mapped series 10/01-12/02, 5c+
+# moves run at the rate away from any release from 8 hours to 1 hour before
+# one (0.7-1.0x), ~60x in the first hour after, ~11x at 1-3 hours, ~6x at 3-6
+# and ~1.5x at 6-24. On the 7 releases the bot quoted unpaused (before 10/22,
+# and QCEW / Metro 12/02) 8h before / 6h after would have kept out $138 of
+# losing fills (marked 24h on) for $20 of modelled reward (net +$119), against
+# 8h / 24h's $157 for $45 (+$111) and 1h / 6h's $100 for $10 (+$90). 8h / 24h
+# over 1h / 6h was +$21 [-37, +115], more than all of it the 10/20 State
+# release (the Missouri bid above), so the 8 hours before stay: the print
+# reprices what fills overnight. At the 12/03 map the shorter window gives
+# back ~$55 of modelled reward per two months of releases ($3.05 an hour).
+# IMM_RELEASE_PAUSE=0 turns it off; IMM_RELEASE_PAUSE_AFTER_MIN=1440 is the old window.
 RELEASE_PAUSE = os.environ.get("IMM_RELEASE_PAUSE", "1") == "1"
 RELEASE_PAUSE_BEFORE_MIN = _env_float("IMM_RELEASE_PAUSE_BEFORE_MIN", 480)
-RELEASE_PAUSE_AFTER_MIN = _env_float("IMM_RELEASE_PAUSE_AFTER_MIN", 1440)
+RELEASE_PAUSE_AFTER_MIN = _env_float("IMM_RELEASE_PAUSE_AFTER_MIN", 360)
 # A SOURCE'S OWN WINDOW, (minutes before, minutes after) each of its calendar
-# times, in place of the 8 hours / 24 above. usda_ams_pork_feature (Jack
+# times, in place of the 8 hours / 6 above. usda_ams_pork_feature (Jack
 # 2026-12-02, on KXMASHAM: "why not narrow it further e.g. 1 hour before to 2
 # hours after?"): the print lands 10:52-12:54 ET (14 issues 07/02-11/27; the
 # four November issues 12:22-12:54), so its calendar time is the 11:00 early
 # edge and the window runs 1 hour before the earliest print to 2 hours after
-# the latest: 10:00-15:00 ET, 5 hours dark on a print day against 32. 2 hours
+# the latest: 10:00-15:00 ET, 5 hours dark on a print day against 32 (14 from
+# 12/03). 2 hours
 # after 11:00 (13:00) would resume 6 minutes after the latest print and quote
 # into any later one. Reward forgone: ~$0.35 an hour on its 5 quoted strikes
 # (the bot's estimate, 12/02). IMM_RELEASE_PAUSE_SOURCE_WINDOWS=0 puts every
@@ -3194,10 +3207,11 @@ RELEASE_PAUSE_SOURCE_WINDOW_MIN: Dict[str, Tuple[float, float]] = {
 # nights and weekends, one taker at a time, with nothing on the tape before
 # them -- a tape stand-down after a move lost -$12 [-20, -2] on these books,
 # so none is built). The two releases landed in the same minute, so both are
-# added. Cost: their 8h / 24h window on each (QCEW 3/3/2027; Metro 12/30,
+# added. Cost: their release window on each (QCEW 3/3/2027; Metro 12/30,
 # 2/3, 3/19, 4/7, 4/28 before the 4/30 closes), about $8 of the group's
-# modelled reward a release. LAUS unemployment rates (LA ids) keep the State
-# release and the Employment Situation only; a QCEW-settled series keeps QCEW.
+# modelled reward a release at 8h / 24h, ~$3.50 at 8h / 6h (12/03). LAUS
+# unemployment rates (LA ids) keep the State release and the Employment
+# Situation only; a QCEW-settled series keeps QCEW.
 # IMM_RELEASE_PAUSE_PAYROLL_EXTRA=0 maps them as before.
 RELEASE_PAUSE_PAYROLL_EXTRA = os.environ.get("IMM_RELEASE_PAUSE_PAYROLL_EXTRA", "1") == "1"
 RELEASE_PAUSE_PAYROLL_EXTRA_SOURCES = ("bls_qcew", "bls_metro")

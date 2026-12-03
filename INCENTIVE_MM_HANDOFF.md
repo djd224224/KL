@@ -10891,7 +10891,7 @@ annual average.
     -> bls_state + bls_empsit.
   - Of the 128 state series checked, 22 map (20 BLS state jobs, 2 QCEW).
 - A mapped market stands aside from RELEASE_PAUSE_BEFORE_MIN (480) before each release to RELEASE_PAUSE_AFTER_MIN
-  (1440) after. It goes through the blackout path: orders cancelled, market kept. Guard skip "release_pause"; log
+  (360 since 2026-12-03, Jack "8h before / 6h after"; 1440 before) after. It goes through the blackout path: orders cancelled, market kept. Guard skip "release_pause"; log
   "release pause (<release>, <time> ET); cancelled N".
 - Why so wide: on the 10/20 State release the 22 series took 22 fills from 02:49 ET that night to 08:05 ET the next
   morning, -$58 to date. That is ~40% of their fill losses since 9/24, against about -$3 on any other day. A

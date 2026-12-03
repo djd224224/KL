@@ -46545,17 +46545,17 @@ class TestReleasePause(unittest.TestCase):
 
     def test_the_ham_market_stands_aside_10_to_15_et_each_friday(self):
         """The repo calendar's Friday issues (11:00 ET, the early edge of the
-        10:52-12:54 prints) under the live global knobs (8h / 24h): the
+        10:52-12:54 prints) under the live global knobs (8h / 6h): the
         report's own window (Jack 2026-12-02: "1 hour before to 2 hours
         after") darkens 12/04 10:00-15:00 ET only -- 1 hour before the
         earliest print to 2 after the latest -- inside the KXMASHAM-26DEC18
         reward period (to 00:00 ET 12/06). The kill switch puts it back on
-        the global 03:00 ET Fri to 11:00 ET Sat."""
+        the global 03:00 to 17:00 ET Fri (8h before / 6h after, 2026-12-03)."""
         repo_cal = os.path.join(os.path.dirname(os.path.abspath(imm.__file__)),
                                 "release_calendar.json")
         with mock.patch.object(imm, "RELEASE_CALENDAR_FILE", repo_cal), \
                 mock.patch.object(imm, "RELEASE_PAUSE_BEFORE_MIN", 480), \
-                mock.patch.object(imm, "RELEASE_PAUSE_AFTER_MIN", 1440), \
+                mock.patch.object(imm, "RELEASE_PAUSE_AFTER_MIN", 360), \
                 mock.patch.object(imm, "RELEASE_PAUSE_SOURCE_WINDOWS", True), \
                 mock.patch.object(imm, "log"):
             cal = imm.load_release_calendar(force=True)
@@ -46564,7 +46564,7 @@ class TestReleasePause(unittest.TestCase):
                              ["Fri 12/04 11:00", "Fri 12/11 11:00", "Fri 12/18 11:00"])
             self.assertIn("bls_state", cal)           # the whole file still reads
             self.assertEqual(imm.release_pause_window_min("usda_ams_pork_feature"), (60, 240))
-            self.assertEqual(imm.release_pause_window_min("bls_state"), (480, 1440))
+            self.assertEqual(imm.release_pause_window_min("bls_state"), (480, 360))
             imm.note_release_sources("KXMASHAM", {"rules_primary": self.HAM})
             w = imm.series_release_window
             rel = self._utc(2026, 12, 4, 11, 0)
@@ -46577,11 +46577,21 @@ class TestReleasePause(unittest.TestCase):
             self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 5, 10, 59)))
             self.assertLess(rel + timedelta(minutes=240), imm.named_event_stop("KXMASHAM-26DEC18"))
             with mock.patch.object(imm, "RELEASE_PAUSE_SOURCE_WINDOWS", False):     # kill switch
-                self.assertEqual(imm.release_pause_window_min("usda_ams_pork_feature"), (480, 1440))
+                self.assertEqual(imm.release_pause_window_min("usda_ams_pork_feature"), (480, 360))
                 self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 4, 2, 59)))
                 self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 4, 3, 0)), (name, rel))
-                self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 5, 10, 59)), (name, rel))
-                self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 5, 11, 0)))
+                self.assertEqual(w("KXMASHAM", self._utc(2026, 12, 4, 16, 59)), (name, rel))
+                self.assertIsNone(w("KXMASHAM", self._utc(2026, 12, 4, 17, 0)))
+
+    def test_the_code_default_is_8h_before_6h_after(self):
+        """Jack 2026-12-03: "8h before / 6h after" (was 8h / 24h) -- the
+        module's own defaults when the launcher sets neither knob (no
+        launcher does). Read from the source: this class's fixture patches
+        the module values to 30m / 3h."""
+        with open(imm.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn('RELEASE_PAUSE_BEFORE_MIN = _env_float("IMM_RELEASE_PAUSE_BEFORE_MIN", 480)', src)
+        self.assertIn('RELEASE_PAUSE_AFTER_MIN = _env_float("IMM_RELEASE_PAUSE_AFTER_MIN", 360)', src)
 
     def test_a_source_window_is_its_own(self):        # global knobs patched to 30m / 3h
         """A source on RELEASE_PAUSE_SOURCE_WINDOW_MIN gets its own window and
