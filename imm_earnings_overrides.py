@@ -816,7 +816,14 @@ _POLITICS_INSIDER_RE = re.compile(
     r"shutdown|shut down|appropriations|continuing resolution|government funding|"
     r"debt (?:ceiling|limit)|coalition|unity government|government formation|"
     r"confidence|regulators?|commission|board of|authority|"
-    r"polls?|polling|approval rating|average|favorab\w*|impeach\w*)\b", re.I)
+    r"polls?|polling|approval rating|average|favorab\w*|impeach\w*|"
+    # one person or office decides (Jack 2026-12-02, "Yes, block all 10"): one
+    # nominee's confirmation ("confirmed as", "Senate confirm Kirk as", "to the
+    # position of"; a judge COUNT -- "judges ... confirmed in 2027" -- stays in),
+    # a count of the bills the President signs, a session the governor calls
+    r"confirm(?:ed|ation)? as|senate confirms? (?:\S+ ){1,4}as|to the position of|"
+    r"bills signed|signs? (?:above|at least|more than|over|fewer than|below|exactly) \d+ bills|"
+    r"special (?:legislative )?sessions?)\b", re.I)
 _POLITICS_WHO_STRIKES = ("person", "company", "entity", "candidate", "nominee", "name")
 
 

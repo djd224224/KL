@@ -6579,6 +6579,33 @@ _CUT_1130_SERIES = ("KXNERIVISITS", "KXMAMDANIEO", "KXWYCOAL", "KXNETFLIXTOPVIEW
 # extra_allow_series.json too, and series_blocklisted keeps the Politics
 # family's enrollment from taking it back (it reads "repeal").
 _CUT_1202_SERIES = ("KXONIONACT",)
+# ONE PERSON DECIDES, OFF THE BOOK (Jack 2026-12-02: "what other random ones like
+# this should be dropped", then "Yes, block all 10"). The review after the
+# KXONIONACT cut scored every series admitted one at a time with no model (the
+# 52 extra-allow series, the 85 Politics family members, the 83 open-scan
+# graduates; 7/12 - 12/03 01:30Z, reward at the class's measured 0.97x of
+# modelled, trading at the mids). These ten are decided by one person or office,
+# the kind the 10/22 test ("someone decides or announces it -> DON'T QUOTE")
+# and the Politics family's own rule (no personnel picks, no executive acts)
+# keep out. Together about -$155 net ($131 reward, -$286 trading):
+#   KXBILLSSIGNED        bills Trump signs this month (the President)   -$142
+#   KXCASESSION          California special session calls (the governor) -$20
+#   KXHFINSERVICECHAIR   House Financial Services chair (a pick)          -$17
+#   KXINDIATARIFF        extra U.S. tariff on Indian goods (an exec act)  +$12,
+#                        -$84 trading on 12 fills
+#   KXGOHMERTCONF, KXONEILLCONF, KXKIRKCONF, KXROGERSCONF, KXCONFIRMLANEVE,
+#   KXSULLIVANJUDGECONF  one nominee's Senate confirmation                +$10
+#                        together (O'Neill -$6)
+# The eight Politics members came in on a process word ("bills", "confirmed by
+# the Senate"); the family's insider words now refuse their wording
+# (imm_earnings_overrides._POLITICS_INSIDER_RE), so the next one is never
+# enrolled. Same as the cuts above: no new orders, resting quotes cancelled
+# next cycle, positions ride to settlement. They also came off
+# extra_allow_series.json / politics_auto_series.json (runtime files).
+_CUT_1202_ONE_PERSON_SERIES = (
+    "KXBILLSSIGNED", "KXCASESSION", "KXHFINSERVICECHAIR", "KXINDIATARIFF",
+    "KXGOHMERTCONF", "KXONEILLCONF", "KXKIRKCONF", "KXROGERSCONF",
+    "KXCONFIRMLANEVE", "KXSULLIVANJUDGECONF")
 # OREGON TIMBER: SELL BACK ONLY (Jack 2026-11-01: "Oregon only", choosing
 # between stopping KXORBOFHARVEST alone and also dropping the overnight x3 on
 # the other seven SMALL_BOOKS_X2_SERIES; then, after 320cc3b blocked it, "continue
@@ -6680,6 +6707,7 @@ SERIES_BLOCKLIST_PREFIXES = tuple(
     + [f"{_s}-" for _s in _CUT_1128_SERIES]
     + [f"{_s}-" for _s in _CUT_1130_SERIES]
     + [f"{_s}-" for _s in _CUT_1202_SERIES]
+    + [f"{_s}-" for _s in _CUT_1202_ONE_PERSON_SERIES]
     + [p for p in os.environ.get("IMM_BLOCKLIST", "").split(",") if p]
 )
 

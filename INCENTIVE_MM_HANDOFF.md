@@ -11469,3 +11469,22 @@ Jack 2026-12-02 (~00:45Z 12/03): "why is KXONIONACT-30JAN01 quoting", then "Yes,
 - Class fix: the Politics family's loader (`load_politics_auto_series`) and the new-series pass (`imm_earnings_overrides.politics_auto_why_not`) read `series_blocklisted`. A bare startswith never matched an exact-series cut, so the pass would have re-enrolled KXONIONACT on its "repeal" (still blocked from quoting by `_blocked`, but enrolled and emailed).
 - Still on the bare startswith: the other enrollment loaders (extra allow, mentions, awards, graduates, ...). `_blocked` keeps a cut series from quoting through any of them.
 - Un-block: drop the `_CUT_1202_SERIES` entry and put KXONIONACT back in `extra_allow_series.json`.
+
+### 2026-12-02 — one person decides: ten one-off series cut, and the Politics family refuses their wording
+
+Jack 2026-12-02 (~01:20Z 12/03), after the KXONIONACT cut: "what other random ones like this should be dropped", then "Yes, block all 10".
+
+- **The review** (scratchpad `oneoffs/`): every series admitted one at a time with no model: the 52 extra-allow series, the 85 Politics family members and the 83 open-scan graduates. It ran over 7/12 to 12/03 01:30Z, with reward at the class's measured 0.97x of modelled and trading at the mids.
+  - Politics family: -$1,047 over its life, mostly the 11/07 night and the inventory still held from it. Reward plus new fills was +$7 over 11/08-12/01 and -$51 over 11/20-12/01, about break-even, so the family stays on.
+  - Extra allow: positive going forward (+$164 over the last 12 days on reward and new fills). The Carbon Arc apps are already off by family (`CA_FAMILY_BLOCK`).
+  - Out of sample: 9 of the 10 series that lost before 11/02 lost again after, but those are mostly already handled (the apps, ORBOFHARVEST sell-back only, the Hormuz 12/14 re-measure, the 11/30 graduate flags).
+- **Cut** (`_CUT_1202_ONE_PERSON_SERIES`, exact series): one person or office decides each of these, which the 10/22 test and the family's own rule keep out. Together about -$155 net ($131 reward, -$286 trading):
+  - KXBILLSSIGNED (bills Trump signs this month) -$142
+  - KXCASESSION (California special session calls) -$20
+  - KXHFINSERVICECHAIR (House Financial Services chair) -$17
+  - KXINDIATARIFF (extra U.S. tariff on Indian goods) +$12, but -$84 trading on 12 fills
+  - KXGOHMERTCONF, KXONEILLCONF, KXKIRKCONF, KXROGERSCONF, KXCONFIRMLANEVE, KXSULLIVANJUDGECONF (one nominee's Senate confirmation) +$10 together
+- No new orders, resting quotes cancelled next cycle, positions ride. They came off `extra_allow_series.json` (2) and `politics_auto_series.json` (8) too (runtime files).
+- **Class fix:** `imm_earnings_overrides._POLITICS_INSIDER_RE` refuses one nominee's confirmation ("confirmed as", "confirmation as", "Senate confirm <name> as", "to the position of"), a count of the bills the President signs ("bills signed", "signs above N bills"), and a special session. Run over Kalshi's wording of all 85 members (titles, event titles, rules), it matches these 8 and nothing else. Judge counts ("judges ... confirmed in 2027"), bills passing and "signed into law" still pass.
+- Your call, not cut: KXTXINCOMETAX (KXONIONACT's twin, +$2 on 2 fills, $1,500/period live).
+- Un-block: drop the entry from `_CUT_1202_ONE_PERSON_SERIES` and put the series back in its runtime file.

@@ -2800,6 +2800,32 @@ class TestBlocklist(unittest.TestCase):
                 self.assertFalse(b(t), t)
                 self.assertTrue(a(t), t)
 
+    def test_one_person_decides_cut_by_name(self):
+        # Jack 2026-12-02 "Yes, block all 10": the ten series one person or
+        # office decides are frozen whatever list would admit them (extra
+        # allow, the Politics family); the family's other members and the
+        # hand-added KXTXINCOMETAX keep quoting
+        b = IncentiveMarketMaker._blocked
+        a = IncentiveMarketMaker._allowed
+        cut = ("KXBILLSSIGNED", "KXCASESSION", "KXHFINSERVICECHAIR", "KXINDIATARIFF",
+               "KXGOHMERTCONF", "KXONEILLCONF", "KXKIRKCONF", "KXROGERSCONF",
+               "KXCONFIRMLANEVE", "KXSULLIVANJUDGECONF")
+        self.assertEqual(set(imm._CUT_1202_ONE_PERSON_SERIES), set(cut))
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True), \
+                mock.patch.object(imm, "EXTRA_ALLOW_SERIES",
+                                  {"KXHFINSERVICECHAIR", "KXINDIATARIFF", "KXTXINCOMETAX"}), \
+                mock.patch.object(imm, "POLITICS_AUTO_SERIES",
+                                  set(cut) | {"KXFBUSTER", "KXDCSTATEHOODHOUSE"}):
+            for s in cut:
+                t = f"{s}-27JAN01-T1"
+                self.assertTrue(imm.series_blocklisted(s), s)
+                self.assertTrue(b(t), t)
+                self.assertFalse(a(t), t)
+            for t in ("KXTXINCOMETAX-27-T1", "KXFBUSTER-26JAN01-27",
+                      "KXDCSTATEHOODHOUSE-26NOV"):
+                self.assertFalse(b(t), t)
+                self.assertTrue(a(t), t)
+
     def test_oregon_timber_sells_back_only(self):
         # Jack 2026-11-01 "Oregon only", then "continue the sellback offers
         # when they're earning rewards": KXORBOFHARVEST is NOT blocked (a
@@ -36149,6 +36175,34 @@ class TestPoliticsAutoFamily(unittest.TestCase):
             json.dump({"series": series}, f)
         imm._politics_auto_state["mtime"] = 0.0
         return imm.load_politics_auto_series()
+
+    def test_one_person_wording_is_refused(self):
+        # Jack 2026-12-02 "Yes, block all 10": Kalshi's own wording of the
+        # cut members (titles, event titles, rules) reads as insider; the
+        # family's process wording does not
+        import imm_earnings_overrides as ieo
+        r = ieo._POLITICS_INSIDER_RE
+        for t in ("Jim O'Neill confirmation as NSF Director",
+                  "Will Louie Gohmert be confirmed as U.S. Attorney for the Eastern "
+                  "District of Texas?",
+                  "Will the Senate confirm Dennis Kirk as Interior IG in 2026?",
+                  "Will the Senate confirm Sarah Rogers as USAGM CEO?",
+                  "If the U.S. Senate confirms Sarah B. Rogers to the position of Chief "
+                  "Executive Officer of the United States Agency for Global Media",
+                  "If James Sullivan is the first person confirmed as U.S. District Judge",
+                  "Bills signed by Trump this month",
+                  "If the President signs above 59 bills into law in Dec 2026",
+                  "California special legislative session calls",
+                  "Will Becerra call a California special session on AI?"):
+            self.assertIsNotNone(r.search(t), t)
+        for t in ("How many federal judges will be confirmed in 2027?",
+                  "If above 4 federal judges are confirmed after Jan 1, 2027 and before "
+                  "Jan 2028, then the market resolves to Yes.",
+                  "If the bill is signed into law by the President before Jan 1, 2028, "
+                  "then the market resolves to Yes.",
+                  "House passes Puerto Rico statehood bill",
+                  "Will the filibuster be weakened?"):
+            self.assertIsNone(r.search(t), t)
 
     def test_an_exact_series_cut_is_never_enrolled(self):
         # KXONIONACT (2026-12-02) is cut as "KXONIONACT-", which the bare
