@@ -46386,6 +46386,22 @@ class IncentiveMarketMaker:
                 # crypto event gate: the same, the band plus CRYPTO_EVENT_TOL_CENTS
                 _cw, _ci, _cc = crypto_event_gate(meta.ticker, _now.timestamp(), eb, ea)
                 out = [] if (_cw or _cc is None) else mort_cap_quotes(out, *_cc)
+            if index_touch_series(meta.series):
+                # INDEX TOUCH GATE, as the quote loop rests it (Jack 2026-12-03: "Yes, fix
+                # it"): nothing while it stands aside, else every rung inside the live
+                # limits -- and only the sides that still earn, as the loop's EARN ONLY
+                # pulls a side the caps park past the walk. The estimate used to score the
+                # book's own price on both sides: at 01:10Z 12/03 it projected 73 of the
+                # 104 programs at $1+ ($235 in all) while what rested paced 10 ($40) --
+                # wherever the book sits past the fair (every Nasdaq-100 high: 2840000
+                # 54x55 on a 48.5c fair, the bid capped at 46 behind 1,000+) the capped
+                # side never rests, and the INDEX FLOOR BOOST, reading $1.50-9, sized none
+                # of those markets up.
+                _iw, _ii, _ic = index_touch_gate(meta.ticker, _now.timestamp())
+                out = [] if (_iw or _ic is None) else drop_unearning_sides(
+                    mort_cap_quotes(out, *_ic), yes_levels, no_levels,
+                    own_live if self.live else [],
+                    meta.target_size, meta.discount_factor)
             if fx_event_series(meta.series):
                 # FX event gate: the same, inside the live limits
                 _fw, _fi, _fc = fx_event_gate(meta.ticker, _now.timestamp())

@@ -40921,14 +40921,16 @@ class TestIndexTouchGate(unittest.TestCase):
 
     def test_a_cycle_rests_inside_the_limits_and_stands_aside(self):
         pads = (imm.PAD_BID_CENTS, imm.PAD_ASK_CENTS)
-        # the 49x51 book: the bid may rest at most 46, the ask at least 54
+        # the 49x51 book: the bid may rest at most 47, the ask at least 53 -- 700 in front
+        # of each, inside the 1,000 walk (a cap past it earns nothing, and the estimate,
+        # reading the gate since 2026-12-03, leaves such a market out: TestIndexTouchEstimate)
         bot = self._bot()
-        self._snap()
+        self._snap(bid_max=47, ask_min=53)
         bot.run_cycle()
         q = [(s_, px) for s_, px in self._quotes(bot) if px not in pads]
         self.assertTrue(q, "nothing rested")
-        self.assertTrue(all(px <= 46 for s_, px in q if s_ == "bid"), q)
-        self.assertTrue(all(px >= 54 for s_, px in q if s_ == "ask"), q)
+        self.assertTrue(all(px <= 47 for s_, px in q if s_ == "bid"), q)
+        self.assertTrue(all(px >= 53 for s_, px in q if s_ == "ask"), q)
         self.assertEqual({s_ for s_, _px in q}, {"bid", "ask"})
         # near the strike: everything cancels
         self._snap(why="perp 7,690.00 within 0.3% of the strike")
@@ -41312,6 +41314,129 @@ class TestIndexFloorBoost(unittest.TestCase):
         with mock.patch.object(imm, "rt_locked_size", return_value=0):
             self.assertFalse(bot._room_priority(rt))
 
+
+
+class TestIndexTouchEstimate(unittest.TestCase):
+    """Jack 2026-12-03: "Yes, fix it". The selection estimate -- and so the $1 floor
+    projection and the INDEX FLOOR BOOST reading it -- scores the ladder the quote loop
+    will actually rest under the INDEX TOUCH GATE: every rung inside the live limits,
+    nothing while it stands aside, and a side the caps park past the walk dropped as
+    EARN ONLY drops it. At 01:10Z 12/03 the estimate (which skipped the gate) projected
+    73 of the 104 programs at $1+, $235, while what rested paced 10, $40. Fixture:
+    TestIndexTouchGate's KXINXMAXMON strike on TestCpiFairGate's 49x51 book (300 at the
+    touch, 400 a level behind it, both sides), one 20-lot rung a side at the reference."""
+
+    T = TestIndexTouchGate.T
+    EV = TestIndexTouchGate.EV
+    _bot = TestCpiFairGate._bot
+
+    def setUp(self):
+        _clean_persist()
+        self._saved_hour_mults = imm.SERIES_HOUR_MULTS
+        imm.SERIES_HOUR_MULTS = []
+        import index_touch_fair
+        self._saved = dict(imm._index_touch_state)
+        imm._index_touch_state.update(snap=None, mod=index_touch_fair)
+        for p_ in (mock.patch.object(imm, "series_in_blackout", return_value=False),
+                   mock.patch.object(imm, "ADMIT_SUSTAIN_SECS", 0),
+                   # (the launcher's ladder: IMM_LADDER_MODE=atref, IMM_LEVELS=0:20)
+                   mock.patch.object(imm, "LADDER_MODE", "atref"),
+                   mock.patch.object(imm, "LEVELS", [(0, 20)]),
+                   # (EARN ONLY as live: the loop pulls a side parked past the walk)
+                   mock.patch.object(imm, "EARN_ONLY_MODE", _EARN_ONLY_CODE_DEFAULT),
+                   mock.patch.object(index_touch_fair, "release_window", lambda t: None)):
+            p_.start()
+            self.addCleanup(p_.stop)
+
+    def tearDown(self):
+        imm.SERIES_HOUR_MULTS = self._saved_hour_mults
+        imm._index_touch_state.clear()
+        imm._index_touch_state.update(self._saved)
+
+    def _snap(self, bid_max=49, ask_min=51, why=None):
+        now = time.time()
+        imm._index_touch_state["snap"] = {
+            "checked_ts": now, "index": {"SP500": {"spot": 7400.0, "hold_until": None}},
+            "markets": {self.T: {"series": "KXINXMAXMON", "index": "SP500", "dir": "max",
+                                 "strike": 7700.0, "p": 0.50, "p_lo": 0.495, "p_hi": 0.505,
+                                 "bid_max": bid_max, "ask_min": ask_min, "spot": 7400.0,
+                                 "spot_ts": now, "dist_pct": 4.05, "why": why}},
+            "errors": []}
+
+    def _est(self, **kw):
+        """(est_frac, floor $/day) on a two-window schedule (x1 and x3 halves, so the
+        floor projection's own ladders run too), with the gate's read `kw`."""
+        bot = self._bot()
+        meta = imm.MarketMeta(
+            ticker=self.T, event_ticker=self.EV, series="KXINXMAXMON",
+            dollars_per_day=20.0, program_end=None, target_size=1000.0,
+            discount_factor=0.5, cutoff=None,
+            close_time=datetime.now(timezone.utc) + timedelta(days=30),
+            mid_cents=50.0, spread_cents=2, volume=500.0)
+        if kw.get("read", True):
+            self._snap(**{k: v for k, v in kw.items() if k != "read"})
+        else:
+            imm._index_touch_state["snap"] = None
+        prof = [((1.0, 1.0, 1.0), 0.5), ((3.0, 1.0, 1.0), 0.5)]
+        with mock.patch.object(imm, "floor_size_profile", lambda *a, **k: prof):
+            self.assertTrue(bot._estimate_candidate_yield(meta, []))
+        return meta.est_frac, meta.floor_dollars_per_day
+
+    def test_the_estimate_scores_what_the_gate_lets_rest(self):
+        # the caps at the touch: both sides rest at the reference
+        f2, fl2 = self._est()
+        self.assertGreater(f2, 0.0)
+        self.assertGreater(fl2, 0.0)
+        # the bid capped at 44: 1,900 in front of it, past the 1,000 walk -- the loop's
+        # earn-only pulls it, so only the ask counts (half, on this mirror-image book),
+        # the floor projection's x1 and x3 ladders too
+        f1, fl1 = self._est(bid_max=44)
+        self.assertAlmostEqual(f1, f2 / 2, places=9)
+        self.assertAlmostEqual(fl1, fl2 / 2, places=9)
+        # ...and the ask floored at 56 the same way
+        fa, fla = self._est(ask_min=56)
+        self.assertAlmostEqual(fa, f2 / 2, places=9)
+        self.assertAlmostEqual(fla, fl2 / 2, places=9)
+        # capped at 47: 700 in front, inside the walk -- it rests and earns, at the
+        # decayed weight two ticks under the reference
+        f47, _fl = self._est(bid_max=47)
+        self.assertGreater(f47, f2 / 2)
+        self.assertLess(f47, f2)
+        # one side not at all (None cap past 1-99c): the other alone
+        fn, _fl = self._est(bid_max=0)
+        self.assertAlmostEqual(fn, f2 / 2, places=9)
+
+    def test_a_stand_aside_or_no_read_scores_nothing(self):
+        self.assertEqual(self._est(why="perp 7,690.00 within 0.3% of the strike"), (0.0, 0.0))
+        self.assertEqual(self._est(read=False), (0.0, 0.0))
+        self.assertEqual(self._est(bid_max=44, ask_min=56), (0.0, 0.0))    # neither earns
+
+    def test_the_floor_boost_reads_the_honest_projection(self):
+        # the plain two-sided projection P clears a bar at 0.8 P; with the bid capped
+        # past the walk the market earns P / 2 -- under it -- so the boost takes x2 (the
+        # smallest step whose P / 2 x step clears 0.8 P) and the ask alone rests 40
+        _clean_persist()
+        bot = self._bot()
+        self._snap()
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 0.0):
+            bot.run_cycle()
+        self.assertIn(self.T, bot.state.selected)
+        P = bot._est_peak[self.T][0]
+        self.assertGreater(P, 0.0)
+        _clean_persist()
+        bot = self._bot()
+        self._snap(bid_max=44)
+        lines = []
+        with mock.patch.object(imm, "floor_bar_dollars", lambda series, banked: 0.8 * P), \
+                mock.patch.object(imm, "SIZE_AIM_DOLLARS", 0.0), \
+                mock.patch.object(imm, "log", lines.append):
+            bot.run_cycle()
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(bot._rt_floor_boost, {self.T: 2.0}, [x for x in lines if "boost" in x])
+        rest = sorted((o["book_side"], o["yes_price"], int(o["remaining_count"]))
+                      for o in bot.state.sim_orders.values()
+                      if o["ticker"] == self.T and 1 < o["yes_price"] < 99)
+        self.assertEqual(rest, [("ask", 51, 40)])
 
 class TestOpenRouterFairLead(unittest.TestCase):
     """Jack 2026-10-30: "Yes, add it", on "Add the OpenRouter weekly ladder to
