@@ -101,6 +101,30 @@ class CapTests(unittest.TestCase):
         self.assertEqual(L[R1]["usd_cap"]["rest_usd"], 980.0)
         self.assertIn("resting $980 on Kalshi", L[R1]["usd_cap"]["why"])
 
+    def test_a_market_on_its_own_cap_is_cut_to_that(self):
+        # Jack 2026-12-04 "Yes, size up the 32" (cap $1.5k for those markets): R1 on the file at
+        # $800 is cut to $800, not the wave's $500; a series entry covers R2 the same way
+        f = os.path.join(self.d, "cap.json")
+        json.dump({R1: 800}, open(f, "w"))
+        L, out = self.run_tune(extra=("--cap-usd", "500", "--cap-usd-file", f))
+        # R1: $980 -> x 800/980: 816 a side, $799.68
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (816, 816))
+        self.assertLessEqual(usd(L[R1], self.touch[R1]), 800.0)
+        self.assertGreater(usd(L[R1], self.touch[R1]), 500.0)
+        self.assertIn("1 market(s)/series on their own cap", out)
+        # a series entry: R1's $980 is under its series' $1,000 -- nothing cut
+        json.dump({"KXRPRESPRIMARY": 1000, R2: 300}, open(f, "w"))
+        self.setUp()
+        L, out = self.run_tune(extra=("--cap-usd", "500", "--cap-usd-file", f))
+        self.assertNotIn("bid_size", L[R1])
+        self.assertNotIn("usd_cap", L[R1])
+        # unreadable file: the wave's cap for every market
+        open(f, "w").write("{not json")
+        self.setUp()
+        L, out = self.run_tune(extra=("--cap-usd", "500", "--cap-usd-file", f))
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (510, 510))
+        self.assertIn("$ cap file unreadable", out)
+
     def test_idempotent_no_rewrite(self):
         L1, _ = self.run_tune()
         L2, out = self.run_tune()

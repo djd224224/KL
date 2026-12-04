@@ -117,6 +117,11 @@ after --since, series in --series), idempotently:
                      ones made stand. Unset, or
                      PVD_CAP_USD=0: every cut is undone on the next run. A pinned market is
                      left alone.
+  --cap-usd-file F   PER-MARKET $ CAP (Jack 2026-12-04, "Yes, size up the 32": the 2028 wave's D
+                     primaries pacing $0.75-1 sized to their $1 size, "the cap at $1.5k for those
+                     markets"): JSON {TICKER or SERIES: $X}, re-read each run -- that market's cut
+                     level in place of --cap-usd's (a ticker over its series); --cap-usd still turns
+                     the cap on. Unreadable: the wave's cap for every market.
   --pace-off X       OFF UNDER $X FOR THE PERIOD (Jack 2026-12-03: "Standing rule", on the 2028
                      wave's markets pacing under $0.75 -- his 11/27 "measure again, if <.75 then
                      turn off", made automatic): a market quoting to earn (the dashboard's row this
@@ -323,6 +328,10 @@ def main() -> int:
                     help="$X: a market pacing at --bank-usd or more whose sizes rest more than $X by the touch "
                          "is cut to $X (both sides in proportion) for the rest of its period; 0 = off; "
                          "PVD_CAP_USD=0 turns it off (see the docstring)")
+    ap.add_argument("--cap-usd-file",
+                    help="{TICKER or SERIES: $X} (JSON, re-read each run): that market's $ cap in place of "
+                         "--cap-usd's, which still turns the cap on (Jack 2026-12-04: the 2028 wave's D primaries "
+                         "sized to $1 at up to $1.5k -- their $1k cut paced them under $1)")
     ap.add_argument("--cap-usd-release", type=float, default=1.10,
                     help="a capped market pacing under this 30+ min after its cut gets its sizes back")
     ap.add_argument("--cap-usd-recut-min", type=float, default=60.0,
@@ -497,6 +506,20 @@ def main() -> int:
     ucap_why = ""
     if a.cap_usd > 0 and os.environ.get("PVD_CAP_USD", "1").strip().lower() in ("0", "off", "false", "no"):
         a.cap_usd, ucap_why = 0.0, "; $ cap: off (PVD_CAP_USD=0)"
+    # PER-MARKET $ CAP (--cap-usd-file, Jack 2026-12-04 "Yes, size up the 32" -- the 2028 wave's D
+    # primaries pacing $0.75-1, sized to their $1 size "with the cap at $1.5k for those markets"):
+    # {TICKER or SERIES: $X}, that market's cut level in place of --cap-usd's (a ticker over its
+    # series). 17 of the 32 were flipping on the wave's $1k cut: pacing $1.30+ at their full size,
+    # cut to $1,000 they paced $0.83-0.99 -- under the $1 a period pays nothing under -- and were
+    # released, re-cut, released (4 flips by 13:36Z). --cap-usd still turns the cap on and off.
+    ucap_at: dict = {}
+    if a.cap_usd > 0 and a.cap_usd_file:
+        try:
+            with open(a.cap_usd_file, encoding="utf-8") as fh:
+                ucap_at = {str(k): float(v) for k, v in (json.load(fh) or {}).items() if float(v) > 0}
+        except (OSError, ValueError, TypeError, AttributeError) as ex:
+            ucap_why += f"; $ cap file unreadable ({ex}): the wave's ${a.cap_usd:g} for every market"
+            ucap_at = {}
     poff_why = ""
     if a.pace_off > 0 and os.environ.get("PVD_PACE_OFF", "1").strip().lower() in ("0", "off", "false", "no"):
         a.pace_off, poff_why = 0.0, "; pace off: off (PVD_PACE_OFF=0)"
@@ -1101,6 +1124,7 @@ def main() -> int:
             # $ CAP (--cap-usd, Jack 2026-12-02: "If any market quoting more than $500 worth of
             # contracts and pacing above early bank payout threshold, move it down to $500"): last.
             if a.cap_usd > 0:
+                cap_t = ucap_at.get(t, ucap_at.get(t.split("-")[0], a.cap_usd))   # (PER-MARKET $ CAP)
                 pk_ = e.get("period_start") or "wave-1104"
                 x_ = rows.get(t) if rows else None
                 if x_ is not None and x_.get("period") != pk_:
@@ -1147,7 +1171,7 @@ def main() -> int:
                         cl_ = sd_[k_][1] * min(1.0, abs(pos_) / sd_[k_][0]) if k_ and sd_[k_][0] > 0 else 0.0
                         act_ = sd_["bid"][1] + sd_["ask"][1] - cl_
                     new_ok = (not held_ and proj_ is not None and proj_ >= a.bank_usd
-                              and (x_ or {}).get("est_src") == "bot" and act_ is not None and act_ > a.cap_usd)
+                              and (x_ or {}).get("est_src") == "bot" and act_ is not None and act_ > cap_t)
                     if held_ and proj_ is not None and age_ >= 1800 and proj_ < a.cap_usd_release:
                         e["usd_cap"] = {"period": pk_, "since": since_, "released": stamp,
                                         "why": (f"{stamp}: pacing ${proj_:.2f} at the cut, under "
@@ -1176,8 +1200,8 @@ def main() -> int:
                             rec_["rest_usd"] = uc_prev["rest_usd"]
                         elif not held_ and act_ is not None:
                             rec_["rest_usd"] = round(act_, 2)
-                        if usd_ > a.cap_usd:
-                            f_ = a.cap_usd / usd_
+                        if usd_ > cap_t:
+                            f_ = cap_t / usd_
                             pre_, set_ = {}, {}
                             for k, n_, c_ in (("bid_size", n_b, c_b), ("ask_size", n_a, c_a)):
                                 if n_ >= 1 and c_ > 0:
@@ -1196,7 +1220,7 @@ def main() -> int:
                                                                                     sorted(set_.items()))
                                                  + f" {a.note}").strip()})
                         else:
-                            rec_["why"] = (f"{stamp}: ${usd_:,.0f} by the touch, under ${a.cap_usd:g}: "
+                            rec_["why"] = (f"{stamp}: ${usd_:,.0f} by the touch, under ${cap_t:g}: "
                                            f"nothing to cut {a.note}").strip()
                         if held_ and rec_.get("set") == uc_prev.get("set") and rec_.get("pre") == uc_prev.get("pre"):
                             # the same cut (or the same nothing-to-cut) as the run that made it: its record
@@ -1349,7 +1373,9 @@ def main() -> int:
                     + rest_why
                     + f"): {n_ucap} capped ({n_ucap_new} new, {n_ucap_recut} re-cut "
                     + (f"{a.cap_usd_recut_min:g}+ min after a release" if a.cap_usd_recut_min >= 0 else "(off)")
-                    + f", ${usd_cut:,.0f} cut by the touch), {n_ucap_rel} released under ${a.cap_usd_release:.2f}")
+                    + f", ${usd_cut:,.0f} cut by the touch), {n_ucap_rel} released under ${a.cap_usd_release:.2f}"
+                    + (f"; {len(ucap_at)} market(s)/series on their own cap" if ucap_at else "")
+                    + ucap_why)                      # (with the cap on: only a $ cap file it could not read)
         elif n_ucap_lift or ucap_why:
             msg += (ucap_why or "; $ cap: off") + f": {n_ucap_lift} cuts undone"
         if a.pace_off > 0:
