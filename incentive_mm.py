@@ -3922,11 +3922,16 @@ if CORR_GROUPS_MODE not in ("on", "dry", "off"):
 # (-$4.4k; $12/day). The party book (-$3.9k on a 20c move toward R) does not.
 # PERSON $5,000 since 2026-11-29 21:00Z (Jack: "raise to 5k"; it was $3,000):
 # RDES (-$7.3k) still binds, PBUT (-$4.4k) quotes again with ~$600 of room.
+# PERSON $7,500 since 2026-12-04 (Jack: "is the 5k per candidate binding or the 50k cap
+# on resting bids binding? whichever is binding, increase by 1.5x" -- both were: at
+# 12:56Z the $5k room cut 26 D primary bids (RWAR 8, ABES 7, KHAR 6, PBUT 3; ~$136k
+# of listed bids at the touch) and held all 17 RDES asks, while the $50k name bid
+# cap trimmed the same four names; NAME_BID_CAP_USD went $50k -> $75k with it).
 CORR_KINDS: Dict[str, Tuple[float, float]] = {
     k: (_env_float(f"IMM_CORR_{k.upper()}_SHOCK_C", s), _env_float(f"IMM_CORR_{k.upper()}_CAP", c))
     for k, (s, c) in (("rain", (20.0, 1000.0)), ("snow", (20.0, 1000.0)),
                       ("precip", (20.0, 2000.0)),     # $1,000 until 2026-11-30 (Jack: "2000 correlated-group cap")
-                      ("party", (20.0, 5000.0)), ("person", (100.0, 5000.0)))}
+                      ("party", (20.0, 5000.0)), ("person", (100.0, 7500.0)))}
 
 
 def _parse_corr_group_caps(spec: str) -> Dict[str, float]:
@@ -32860,14 +32865,22 @@ def natnom_ask_floor(ticker: str, names: Dict[str, str],
 # $50k. A dropout is still one bet across every state; the candidate breaker is its
 # guard.
 #
+# RAISED TO $75,000 (Jack 2026-12-04: "whichever is binding, increase by 1.5x", of
+# this cap and the $5k person cap -- both bound). At 12:48-12:57Z the $50k cap bound
+# 4 names: Beshear (ABES) wanted $70,168 (1 state trimmed, 4 no bid), Warnock (RWAR)
+# $69,471 (1 trimmed, 4 no bid), Harris (KHAR) $62,301 (1 trimmed, 2 no bid) and
+# Buttigieg (PBUT) $52,287 (1 trimmed). The person cap went $5k -> $7.5k with it, so
+# each state's bid may grow 1.5x and these names can want more than $75k again.
+#
 # Knobs:
 #   * IMM_NAME_BID_CAP: "on" (default), "dry" (logged, nothing cut), "off".
-#   * IMM_NAME_BID_CAP_USD: the cap, default 50000 (1500 from 11/16 to 11/17,
-#     5000 from 11/17 to 11/18, 13000 from 11/18 to 11/19, 20000 from 11/19 to 11/27).
+#   * IMM_NAME_BID_CAP_USD: the cap, default 75000 (1500 from 11/16 to 11/17,
+#     5000 from 11/17 to 11/18, 13000 from 11/18 to 11/19, 20000 from 11/19 to 11/27,
+#     50000 from 11/27 to 12/04).
 NAME_BID_CAP_MODE = os.environ.get("IMM_NAME_BID_CAP", "on").strip().lower()
 if NAME_BID_CAP_MODE not in ("on", "dry", "off"):
     NAME_BID_CAP_MODE = "on"
-NAME_BID_CAP_USD = max(0.0, _env_float("IMM_NAME_BID_CAP_USD", 50000.0))
+NAME_BID_CAP_USD = max(0.0, _env_float("IMM_NAME_BID_CAP_USD", 75000.0))
 
 
 def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],
