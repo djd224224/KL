@@ -11532,3 +11532,12 @@ Jack 2026-12-03 (~12:40Z), on the November Zillow strikes whose new Dec 3-10 pro
 - **After its "until":** the market is the bot's again.
 - **Off:** delete a ticker's line or the file; no file means nothing is stopped.
 - **First use:** the 15 KX*HOME-30NOV26 strikes projecting $0.34-0.99 for the period by the cutoff, until 2026-12-04T05:00Z. The hopeless clock had been dropping and re-admitting them through the day.
+
+### 2026-12-04 — the McDonald's price monthlies join the 10/03 food cut
+
+Review R-261203-01, Jack 2026-12-04: "Yes, do those".
+
+- **What:** `KXMCDSEGGMCMUFFN` and `KXMCDSBIGMAC` are added to `_CUT_FOOD_SERIES`. They settle on the same Spice Data national average as the ten series cut on 10/03 and were blocked nowhere, so both scans kept offering the Egg McMuffin series as a clean enrolment.
+- **Effect:** standard blocklist semantics (`<series>-`). Nothing changes today: neither was ever quoted, and each has one open event, to 2027-01-02.
+- **Test:** test_imm_scan_graduates `CutSeriesTests.test_the_mcdonalds_prices_join_the_food_cut`.
+- **Undo:** remove the two names.

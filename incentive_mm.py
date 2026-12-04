@@ -6478,7 +6478,12 @@ _CUT_KPI_SERIES = (
 _CUT_FOOD_SERIES = (
     "KXSBUXSAR", "KXCFACHICKSAND", "KXPOPCHICKSAND", "KXCHIPBURRITO",
     "KXDDCOLDBREW", "KXBKNUGGETS", "KXBKDWHOPPER", "KXAMSAVO",
-    "KXWENBACONATOR", "KXTBCRUNCHWRAP")
+    "KXWENBACONATOR", "KXTBCRUNCHWRAP",
+    # the rest of the class (review R-261203-01; Jack 2026-12-04: "Yes, do
+    # those"): the McDonald's Egg McMuffin and Big Mac monthlies settle on the
+    # same Spice Data national average and were blocked nowhere, so the scans
+    # kept offering them as clean enrolments
+    "KXMCDSEGGMCMUFFN", "KXMCDSBIGMAC")
 _CUT_AAA_SERIES = ("KXAAAGASMAXM", "KXAAAGASMINM")
 # GAS TRIAL ENDED (Jack 2026-10-08: "block both", on the 1-week report).
 # The national daily KXAAAGASD and the diesel daily KXDIESELD, quoted plain

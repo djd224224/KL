@@ -180,6 +180,21 @@ class CutSeriesTests(unittest.TestCase):
         # 2026-10-25 (Jack: "Cut KXAAAGASM")
         self.assertTrue(M._blocked("KXAAAGASM-26OCT31-T3.1"))
 
+    def test_the_mcdonalds_prices_join_the_food_cut(self):
+        # review R-261203-01 (Jack 2026-12-04: "Yes, do those"): the 10/03 food
+        # cut named 10 Spice Data menu-price series by exact name; the Egg
+        # McMuffin and Big Mac monthlies are the same class and were blocked
+        # nowhere, so the scans kept offering them as clean enrolments
+        for s in ("KXMCDSEGGMCMUFFN", "KXMCDSBIGMAC"):
+            self.assertIn(s, imm._CUT_FOOD_SERIES, s)
+            self.assertIn(f"{s}-", imm.SERIES_BLOCKLIST_PREFIXES, s)
+            for t in (f"{s}-27JAN02-T4.50", f"{s}-27JAN02", f"{s}-X"):
+                self.assertTrue(M._blocked(t), t)
+                self.assertFalse(M._allowed(t), t)
+        # exact entries, like the rest of the cut: a longer name is not theirs
+        for t in ("KXMCDSBIGMACMEAL-27JAN02-T9", "KXMCDSEGGMCMUFFNX-27JAN02-T5"):
+            self.assertFalse(any(t.startswith(f"{s}-") for s in imm._CUT_FOOD_SERIES), t)
+
 
 if __name__ == "__main__":
     unittest.main()
