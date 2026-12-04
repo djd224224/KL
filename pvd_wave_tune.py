@@ -128,6 +128,18 @@ after --since, series in --series), idempotently:
                      listed at $7-11k pushed its candidate over the bot's $75k name bid cap, which
                      keeps the best reward per $ and so rested nothing on it -- and the paced cap
                      only cuts what RESTS over its level, so it could never cut it back.
+  --cap-usd-step X   STEP UP A HARD MARKET UNDER $1 (Jack 2026-12-04: "can go up to $2.5k if
+                     needed"): a market cut by --cap-usd-file-hard that paces (the bot's own
+                     estimate, this period) under --cap-usd-step-under ($1.00) while it rests
+                     at least half its level on Kalshi, --cap-usd-step-min (30) min after its
+                     level was last set, steps its level up $X -- from what it lists now -- to
+                     at most --cap-usd-step-max ($2,500). A step holds while the name's resting
+                     bids (the series' markets ending in the same name, on Kalshi) plus the
+                     step would pass --cap-usd-step-name-room ($70,000: under the bot's $75k
+                     name bid cap, which rests nothing on the worst reward per $). A stepped
+                     market is listed AT its level: cut down to it, or sized up to it. Its
+                     level ("lvl" in usd_cap) carries into the next period, where the clock
+                     starts again. Steps only go up. Unset: levels dropped, the file's cap.
   --pace-off X       OFF UNDER $X FOR THE PERIOD (Jack 2026-12-03: "Standing rule", on the 2028
                      wave's markets pacing under $0.75 -- his 11/27 "measure again, if <.75 then
                      turn off", made automatic): a market quoting to earn (the dashboard's row this
@@ -341,6 +353,13 @@ def main() -> int:
     ap.add_argument("--cap-usd-file-hard", action="store_true",
                     help="every market in --cap-usd-file is cut to its $ by the touch each run, any pace, "
                          "whatever it rests, never released (Jack 2026-12-04: \"Yes, list at $1.5k\")")
+    ap.add_argument("--cap-usd-step", type=float, default=0.0,
+                    help="$X: a hard-capped market pacing under --cap-usd-step-under steps its level up $X "
+                         "(Jack 2026-12-04: \"can go up to $2.5k if needed\"); 0 = off")
+    ap.add_argument("--cap-usd-step-max", type=float, default=2500.0)
+    ap.add_argument("--cap-usd-step-under", type=float, default=1.00)
+    ap.add_argument("--cap-usd-step-min", type=float, default=30.0)
+    ap.add_argument("--cap-usd-step-name-room", type=float, default=70000.0)
     ap.add_argument("--cap-usd-release", type=float, default=1.10,
                     help="a capped market pacing under this 30+ min after its cut gets its sizes back")
     ap.add_argument("--cap-usd-recut-min", type=float, default=60.0,
@@ -580,6 +599,14 @@ def main() -> int:
             rest_usd = read_resting_usd()
         except Exception as ex:  # noqa: BLE001
             rest_why = f", resting read failed ({str(ex)[:80]}): no new cuts"
+    # (STEP UP) a name's resting bids on Kalshi: {(series, name): $}, the name being the ticker's last part
+    name_rest: dict = {}
+    for t_, sd_ in (rest_usd or {}).items():
+        k_ = (str(t_).split("-")[0], str(t_).split("-")[-1])
+        try:
+            name_rest[k_] = name_rest.get(k_, 0.0) + float(sd_["bid"][1])
+        except (TypeError, ValueError, KeyError, IndexError):
+            pass
     # TWIN BLOCK: the account's positions (Kalshi, so fills from before any dashboard's
     # history count) and the two-leg D/R events on the list
     acct_pos, twin_of = {}, {}
@@ -640,6 +667,7 @@ def main() -> int:
         n_pause = n_pause_off = n_pause_unw = 0
         n_fair = n_fair_none = 0
         n_ucap = n_ucap_new = n_ucap_rel = n_ucap_lift = n_ucap_recut = n_ucap_hard = 0
+        n_step = n_step_room = n_stepped = 0
         usd_cut, ucap_snap = 0.0, {}
         n_poff = n_poff_new = n_poff_pend = n_poff_lift = 0
         poff_snap: dict = {}
@@ -1213,8 +1241,50 @@ def main() -> int:
                             rec_["rest_usd"] = uc_prev["rest_usd"]
                         elif not held_ and act_ is not None:
                             rec_["rest_usd"] = round(act_, 2)
-                        if usd_ > cap_t:
-                            f_ = cap_t / usd_
+                        # STEP UP (--cap-usd-step, Jack 2026-12-04: "can go up to $2.5k if needed"): the
+                        # hard market's level; a stepped one lists AT it (cut down or sized up)
+                        step_on_ = hard_t and a.cap_usd_step > 0
+                        up_, lvl_ = False, cap_t
+                        if step_on_ and uc_prev and uc_prev.get("lvl") is not None:
+                            try:
+                                lvl_, up_ = max(cap_t, float(uc_prev["lvl"])), True
+                            except (TypeError, ValueError):
+                                pass
+                        tgt_ = max(lvl_, min(usd_, cap_t)) if up_ else min(usd_, cap_t)
+                        if up_:
+                            for k_ in ("lvl_at", "lvl_why", "steps"):
+                                if k_ in uc_prev:
+                                    rec_[k_] = uc_prev[k_]
+                            rec_["lvl"] = lvl_
+                        if step_on_ and held_:
+                            # the clock: since its level was set, and never before this period's record began
+                            try:
+                                lage_ = (now - ts(since_)).total_seconds()
+                                if up_ and uc_prev.get("lvl_at"):
+                                    lage_ = min(lage_, (now - ts(uc_prev["lvl_at"])).total_seconds())
+                            except (TypeError, ValueError):
+                                lage_ = 0.0
+                            sd_ = (rest_usd or {}).get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
+                            rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
+                            new_lvl_ = min(a.cap_usd_step_max, tgt_ + a.cap_usd_step)
+                            if (lage_ >= 60.0 * a.cap_usd_step_min and proj_ is not None and proj_ < a.cap_usd_step_under
+                                    and (x_ or {}).get("est_src") == "bot" and rest_usd is not None
+                                    and rnow_ >= 0.5 * tgt_ and new_lvl_ > tgt_ + 0.5):
+                                nk_ = (t.split("-")[0], t.split("-")[-1])
+                                if name_rest.get(nk_, 0.0) + (new_lvl_ - tgt_) > a.cap_usd_step_name_room:
+                                    n_step_room += 1
+                                else:
+                                    name_rest[nk_] = name_rest.get(nk_, 0.0) + (new_lvl_ - tgt_)
+                                    rec_.update({"lvl": new_lvl_, "lvl_at": stamp,
+                                                 "steps": int(rec_.get("steps") or 0) + 1,
+                                                 "lvl_why": (f"{stamp}: pacing ${proj_:.2f}, under ${a.cap_usd_step_under:.2f}, "
+                                                             f"resting ${rnow_:,.0f}: ${tgt_:,.0f} -> ${new_lvl_:,.0f} "
+                                                             f"(at most ${a.cap_usd_step_max:,.0f}) {a.note}").strip()})
+                                    lvl_, up_, tgt_ = new_lvl_, True, new_lvl_
+                                    n_step += 1
+                        n_stepped += up_
+                        if usd_ > tgt_ + 0.005 or (up_ and 0 < usd_ < tgt_ - 0.5):
+                            f_ = tgt_ / usd_
                             pre_, set_ = {}, {}
                             for k, n_, c_ in (("bid_size", n_b, c_b), ("ask_size", n_a, c_a)):
                                 if n_ >= 1 and c_ > 0:
@@ -1223,7 +1293,7 @@ def main() -> int:
                                     set_[k] = max(min(n_, 2), int(math.floor(n_ * f_)))
                             e.update(set_)
                             new_ = (side_n(e, "bid_size") * max(c_b, 0.0) + side_n(e, "ask_size") * max(c_a, 0.0)) / 100.0
-                            usd_cut += usd_ - new_
+                            usd_cut += max(0.0, usd_ - new_)    # (a step up's size-up is not a cut)
                             rec_.update({"pre": pre_, "set": set_, "usd": round(usd_, 2),
                                          "why": (f"{stamp}: " + (f"resting ${rec_['rest_usd']:,.0f} on Kalshi; "
                                                                  if rec_.get("rest_usd") is not None else "")
@@ -1248,8 +1318,17 @@ def main() -> int:
                             n_ucap += 1
                             n_ucap_new += not held_ and not rel_
                             n_ucap_recut += rel_
+                        elif step_on_:
+                            # (STEP UP) a hard market listing under its cap is held too, so its clock runs
+                            # and it can be stepped when it paces under $1 (the 32's sized-up markets)
+                            e["usd_cap"] = rec_
                     if rel_ and "usd_cap" not in e:
                         e["usd_cap"] = rel_rec_          # judged afresh, not cut: stays released
+                    if (hard_t and a.cap_usd_step > 0 and "usd_cap" not in e and uc_prev
+                            and uc_prev.get("lvl") is not None):
+                        # (STEP UP) a level stays with the market though nothing was cut this run
+                        e["usd_cap"] = {k_: uc_prev[k_] for k_ in ("lvl", "lvl_at", "lvl_why", "steps") if k_ in uc_prev}
+                        e["usd_cap"].update({"period": pk_, "since": stamp})
             # PACE OFF (--pace-off, Jack 2026-12-03: "Standing rule"): last, after the $ cap
             if a.pace_off > 0 and pin is None:
                 pk_ = e.get("period_start") or "wave-1104"
@@ -1391,6 +1470,9 @@ def main() -> int:
                     + f", ${usd_cut:,.0f} cut by the touch), {n_ucap_rel} released under ${a.cap_usd_release:.2f}"
                     + (f"; {len(ucap_at)} market(s)/series on their own cap" if ucap_at else "")
                     + (f", HARD by the listing ({n_ucap_hard} judged)" if ucap_at and a.cap_usd_file_hard else "")
+                    + (f"; step up ${a.cap_usd_step:g} under ${a.cap_usd_step_under:.2f} to ${a.cap_usd_step_max:,.0f}: "
+                       f"{n_step} stepped, {n_stepped} above the file, {n_step_room} held by the name room"
+                       if ucap_at and a.cap_usd_file_hard and a.cap_usd_step > 0 else "")
                     + ucap_why)                      # (with the cap on: only a $ cap file it could not read)
         elif n_ucap_lift or ucap_why:
             msg += (ucap_why or "; $ cap: off") + f": {n_ucap_lift} cuts undone"
