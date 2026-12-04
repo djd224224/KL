@@ -288,5 +288,32 @@ class PaceOffTests(unittest.TestCase):
             L, _ = self.run_tune(extra=hard[:5] + hard[7:])
         self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
 
+    def test_an_own_step_is_judged_as_any_market_except_30_min_after_a_step(self):
+        # (Jack 2026-12-04, "Yes, extend it") the own-size step works from $0.75: under it the pace-off's
+        own = ("--cap-usd", "1000", "--cap-usd-step", "500", "--cap-usd-step-own", "0.75",
+               "--pace-off", "0.75", "--pace-off-gap-min", "0")
+        self.rest = {R1: {"bid": [4500, 180.0], "ask": [0, 0.0]}}
+        self.proj[R1] = 0.80
+        L, _ = self.run_tune(extra=own)
+        self.assertTrue(L[R1]["usd_cap"]["own"])                                # its clock ($180 at 4c)
+        self.assertNotIn("pace_off", L[R1])
+        cur = json.load(open(self.lst))
+        cur["markets"][R1]["usd_cap"].update({"lvl": 720.0, "steps": 1,
+                                              "lvl_at": iso(datetime.now(timezone.utc) - timedelta(minutes=10))})
+        json.dump(cur, open(self.lst, "w"))
+        self.proj[R1] = 0.31                                                    # read 10 min after a step
+        for _ in range(2):
+            L, out = self.run_tune(extra=own)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (18000, 0))   # at its $720 level
+        self.assertNotIn("pace_off", L[R1])
+        self.assertIn("1 not judged while the $ cap holds them", out)
+        cur = json.load(open(self.lst))
+        cur["markets"][R1]["usd_cap"]["lvl_at"] = iso(datetime.now(timezone.utc) - timedelta(minutes=31))
+        json.dump(cur, open(self.lst, "w"))
+        for _ in range(2):
+            L, _ = self.run_tune(extra=own)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))       # judged: off for the period
+        self.assertEqual(L[R1]["pace_off"]["pre"], {"bid_size": 18000, "ask_size": 0})
+
 if __name__ == "__main__":
     unittest.main()

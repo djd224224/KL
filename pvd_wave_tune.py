@@ -149,6 +149,26 @@ after --since, series in --series), idempotently:
                      holds a step as it does a hard one. Why: 12/04 17:02Z, 29 of the 2028 wave's
                      and all 37 of crypto's under-$1 markets were flipping every ~2 h between full
                      size (pacing $1.30+) and the $1k cut (pacing $0.64-0.98).
+                     OWN-SIZE STEP (--cap-usd-step-own X, Jack 2026-12-04 "Yes, extend it"): with the
+                     step on, a market neither cap holds (not on the file, not cut this period)
+                     quoting to earn (the dashboard's row this period: active, an order resting, not
+                     unwinding, not off for the period, paced by the bot's own estimate) and pacing
+                     from $X to under --cap-usd-step-under ($1.00) at its OWN size starts a clock
+                     ("usd_cap": {"own": true}). --cap-usd-step-min (30) min later, still in that
+                     band and resting at least half what it lists, its level steps up $500 from
+                     what it lists now, to at most --cap-usd-step-max ($2,500), and it is listed AT
+                     its level (sized up, both sides in proportion; cut to it if the touch moves
+                     its own size above it); the name room holds a step as it does a hard one.
+                     Steps only go up, for the period; a new period starts it at its own size.
+                     Paced at --cap-usd-step-under or more before its first step, the clock is
+                     dropped and the paced cap judges it as before. Under $X it is the pace-off's
+                     (the 2028 wave: X = 0.75, the pace-off line -- 5 of 205 markets under $0.75
+                     at hour 19 ever reached $1). Series in --cap-usd-step-own-skip are left alone
+                     (the 2028 wave: KXRPRESPRIMARY -- R primaries at $0.75-1 reached $1 on their
+                     own 14 of 15). The pace-off judges it as any market, except in the 30 min
+                     after a step. Unset, or PVD_CAP_STEP_OWN=0: the steps undone on the next run.
+                     Why: 12/04 19:12Z, 6 of the 2028 wave's 30 markets pacing under $1 had never
+                     been cut -- listing ~$1k at their own size -- so neither step reached them.
   --pace-off X       OFF UNDER $X FOR THE PERIOD (Jack 2026-12-03: "Standing rule", on the 2028
                      wave's markets pacing under $0.75 -- his 11/27 "measure again, if <.75 then
                      turn off", made automatic): a market quoting to earn (the dashboard's row this
@@ -167,7 +187,8 @@ after --since, series in --series), idempotently:
                      alone. NOT JUDGED while the $ cap holds it (Jack 2026-12-04, "Yes, all three"):
                      a live paced cut, a hard market with steps left, or a market released in the
                      last 30 min -- its pace is the cut's (12/04: VT-RWAR read $0.73 at its $1k cut
-                     while averaging $1.12 for the week).
+                     while averaging $1.12 for the week) -- nor in the 30 min after the own-size
+                     step sized it up.
   --tier-file PATH   PER-MARKET TIER REACH (Jack 2026-11-19, on the FX walls stepping past
                      the 15c tier: "Up to 25c on cheap tier multiplier if needed"): PATH =
                      {"to": C, "markets": {ticker: ...}}. A side of a market in it that no
@@ -375,6 +396,12 @@ def main() -> int:
     ap.add_argument("--cap-usd-step-name-room", type=float, default=95000.0,
                     help="a step holds while the name's resting bids plus the step would pass this "
                          "($5k under the bot's IMM_NAME_BID_CAP_USD, $100k since 2026-12-04)")
+    ap.add_argument("--cap-usd-step-own", type=float, default=0.0,
+                    help="$X: with --cap-usd-step on, a market no cap holds that paces from $X to under "
+                         "--cap-usd-step-under at its own size steps up too (Jack 2026-12-04: \"Yes, extend "
+                         "it\"); 0 = off; PVD_CAP_STEP_OWN=0 turns it off")
+    ap.add_argument("--cap-usd-step-own-skip", default="",
+                    help="SERIES[,SERIES...]: series the own-size step leaves alone")
     ap.add_argument("--cap-usd-release", type=float, default=1.10,
                     help="a capped market pacing under this 30+ min after its cut gets its sizes back")
     ap.add_argument("--cap-usd-recut-min", type=float, default=60.0,
@@ -549,6 +576,11 @@ def main() -> int:
     ucap_why = ""
     if a.cap_usd > 0 and os.environ.get("PVD_CAP_USD", "1").strip().lower() in ("0", "off", "false", "no"):
         a.cap_usd, ucap_why = 0.0, "; $ cap: off (PVD_CAP_USD=0)"
+    # OWN-SIZE STEP (--cap-usd-step-own, Jack 2026-12-04 "Yes, extend it"): its own kill switch
+    own_why = ""
+    if a.cap_usd_step_own > 0 and os.environ.get("PVD_CAP_STEP_OWN", "1").strip().lower() in ("0", "off", "false", "no"):
+        a.cap_usd_step_own, own_why = 0.0, "; own-size step: off (PVD_CAP_STEP_OWN=0)"
+    own_skip = {x_.strip() for x_ in str(a.cap_usd_step_own_skip or "").split(",") if x_.strip()}
     # PER-MARKET $ CAP (--cap-usd-file, Jack 2026-12-04 "Yes, size up the 32" -- the 2028 wave's D
     # primaries pacing $0.75-1, sized to their $1 size "with the cap at $1.5k for those markets"):
     # {TICKER or SERIES: $X}, that market's cut level in place of --cap-usd's (a ticker over its
@@ -684,6 +716,7 @@ def main() -> int:
         n_ucap = n_ucap_new = n_ucap_rel = n_ucap_lift = n_ucap_recut = n_ucap_hard = 0
         n_step = n_step_room = n_stepped = 0
         n_pstep = n_plvl = n_pstep_room = 0    # (FLIP -> STEP) paced cuts stepped / held above --cap-usd / held by the name room
+        n_own = n_ostep = n_ostep_room = 0     # (OWN-SIZE STEP) records held / stepped this run / held by the name room
         usd_cut, ucap_snap = 0.0, {}
         n_poff = n_poff_new = n_poff_pend = n_poff_lift = 0
         n_poff_cap = 0                     # not judged: the $ cap holds them
@@ -1192,6 +1225,21 @@ def main() -> int:
                     proj_ = None
                 held_ = bool(uc_prev) and uc_prev.get("period") == pk_
                 rel_ = held_ and bool(uc_prev.get("released"))
+                # OWN-SIZE STEP (--cap-usd-step-own, Jack 2026-12-04 "Yes, extend it"): a market no cap
+                # holds that paces under $1 at its own size; quoting to earn as the pace-off reads it
+                own_on_ = (a.cap_usd_step_own > 0 and a.cap_usd_step > 0 and not hard_t
+                           and t.split("-")[0] not in own_skip)
+                own_prev_ = held_ and not rel_ and bool(uc_prev.get("own"))
+                po_off_ = bool(po_prev) and po_prev.get("period") == pk_ and isinstance(po_prev.get("pre"), dict)
+                earn_ = (x_ is not None and x_.get("est_src") == "bot" and bool(x_.get("active"))
+                         and float(x_.get("rest_ct") or 0) > 0
+                         and x_.get("ustate") not in ("unwinding", "unwinding, nothing resting"))
+                if own_prev_ and (not own_on_ or (uc_prev.get("lvl") is None and proj_ is not None
+                                                  and proj_ >= a.cap_usd_step_under)):
+                    # the step off (or the series skipped), or paced to $1 before a first step: the clock
+                    # is dropped and the market judged as any other (its sizes came back first)
+                    held_ = own_prev_ = False
+                    uc_prev = None
                 rel_rec_ = ({k: uc_prev[k] for k in ("period", "since", "released", "why", "flips", "lvl", "steps",
                                                      "lvl_why") if k in uc_prev}
                             if rel_ else None)
@@ -1208,7 +1256,10 @@ def main() -> int:
                     if isinstance(uc_prev.get("set"), dict):
                         e.update(uc_prev["set"])
                     e["usd_cap"] = uc_prev
-                    n_ucap += 1
+                    if own_prev_:
+                        n_own += 1
+                    else:
+                        n_ucap += 1
                 else:
                     if rel_:
                         # released 1 h+ ago: judged afresh, as a new cut (Jack 12/02: "allow it to flip back and forth")
@@ -1231,10 +1282,13 @@ def main() -> int:
                     new_ok = hard_t or (not held_ and proj_ is not None and proj_ >= a.bank_usd
                                         and (x_ or {}).get("est_src") == "bot" and act_ is not None and act_ > cap_t)
                     n_ucap_hard += hard_t
+                    # (OWN-SIZE STEP) a new clock: no record this period, not a new cut, pacing in the band
+                    own_new_ = (own_on_ and not held_ and not rel_ and not new_ok and not po_off_ and earn_
+                                and proj_ is not None and a.cap_usd_step_own <= proj_ < a.cap_usd_step_under)
                     # (FLIP -> STEP, Jack 2026-12-04 "Yes, all three") a paced cut's level: its own, held
                     # for the period and through a release (a re-cut starts at it); under the max a cut
                     # pacing under --cap-usd-release steps up (below) instead of being released
-                    pstep_on_ = (not hard_t) and a.cap_usd_step > 0 and (held_ or rel_)
+                    pstep_on_ = (not hard_t) and a.cap_usd_step > 0 and (held_ or rel_) and not own_prev_
                     plv_ = cap_t
                     if pstep_on_ and uc_prev.get("lvl") is not None:
                         try:
@@ -1247,8 +1301,8 @@ def main() -> int:
                         plage_ = 0.0
                     p_hold_ = pstep_on_ and held_ and (plv_ < a.cap_usd_step_max - 0.5
                                                        or plage_ < 60.0 * a.cap_usd_step_min)
-                    if (held_ and not hard_t and proj_ is not None and age_ >= 1800 and proj_ < a.cap_usd_release
-                            and not p_hold_):
+                    if (held_ and not hard_t and not own_prev_ and proj_ is not None and age_ >= 1800
+                            and proj_ < a.cap_usd_release and not p_hold_):
                         e["usd_cap"] = {"period": pk_, "since": since_, "released": stamp,
                                         "why": (f"{stamp}: pacing ${proj_:.2f} at the cut, under "
                                                 f"${a.cap_usd_release:.2f}"
@@ -1264,7 +1318,7 @@ def main() -> int:
                                 if k_ in uc_prev:
                                     e["usd_cap"][k_] = uc_prev[k_]
                         n_ucap_rel += 1
-                    elif t in touch and (held_ or new_ok):
+                    elif t in touch and (held_ or new_ok or own_new_):
                         yb_, ya_ = touch[t][0], touch[t][1]
                         try:
                             c_b = float(yb_) if yb_ > 0 else float(e.get("bid_max") or 0)
@@ -1366,8 +1420,53 @@ def main() -> int:
                                     plv_, tgt_ = new_lvl_, min(usd_, new_lvl_)
                                     n_pstep += 1
                             n_plvl += plv_ > cap_t + 0.5
+                        own_ = own_prev_ or own_new_
+                        if own_:
+                            # (OWN-SIZE STEP) its clock and level: listed at its own size until a first
+                            # step, AT its level after (sized up to it, or cut to it)
+                            rec_["own"] = True
+                            olv_ = None
+                            if own_prev_:
+                                for k_ in ("lvl", "steps", "lvl_why", "lvl_at"):
+                                    if k_ in uc_prev:
+                                        rec_[k_] = uc_prev[k_]
+                                try:
+                                    olv_ = float(uc_prev["lvl"]) if uc_prev.get("lvl") is not None else None
+                                except (TypeError, ValueError):
+                                    olv_ = None
+                            rec_.setdefault("lvl_at", since_)
+                            tgt_ = olv_ if olv_ is not None else usd_
+                            try:
+                                oage_ = min((now - ts(since_)).total_seconds(),
+                                            (now - ts(rec_["lvl_at"])).total_seconds())
+                            except (TypeError, ValueError, KeyError):
+                                oage_ = 0.0
+                            sd_ = (rest_usd or {}).get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
+                            rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
+                            new_lvl_ = min(a.cap_usd_step_max, tgt_ + a.cap_usd_step)
+                            if (own_prev_ and earn_ and not po_off_ and oage_ >= 60.0 * a.cap_usd_step_min
+                                    and proj_ is not None and a.cap_usd_step_own <= proj_ < a.cap_usd_step_under
+                                    and rest_usd is not None and usd_ > 0 and rnow_ >= 0.5 * tgt_
+                                    and new_lvl_ > tgt_ + 0.5):
+                                nk_ = (t.split("-")[0], t.split("-")[-1])
+                                if name_rest.get(nk_, 0.0) + (new_lvl_ - tgt_) > a.cap_usd_step_name_room:
+                                    n_ostep_room += 1
+                                else:
+                                    name_rest[nk_] = name_rest.get(nk_, 0.0) + (new_lvl_ - tgt_)
+                                    rec_.update({"lvl": new_lvl_, "lvl_at": stamp,
+                                                 "steps": int(rec_.get("steps") or 0) + 1,
+                                                 "lvl_why": (f"{stamp}: pacing ${proj_:.2f} at its own "
+                                                             + ("level" if olv_ is not None else "size")
+                                                             + f" (${a.cap_usd_step_own:.2f} to under "
+                                                             f"${a.cap_usd_step_under:.2f}), resting ${rnow_:,.0f}: "
+                                                             f"${tgt_:,.0f} -> ${new_lvl_:,.0f} (at most "
+                                                             f"${a.cap_usd_step_max:,.0f}), own-size step "
+                                                             f"{a.note}").strip()})
+                                    tgt_ = new_lvl_
+                                    n_ostep += 1
                         n_stepped += up_
-                        if usd_ > tgt_ + 0.005 or (up_ and 0 < usd_ < tgt_ - 0.5):
+                        if (usd_ > tgt_ + 0.005 or (up_ and 0 < usd_ < tgt_ - 0.5)
+                                or (own_ and rec_.get("lvl") is not None and 0 < usd_ < tgt_ - 0.5)):
                             f_ = tgt_ / usd_
                             pre_, set_ = {}, {}
                             for k, n_, c_ in (("bid_size", n_b, c_b), ("ask_size", n_a, c_a)):
@@ -1386,6 +1485,10 @@ def main() -> int:
                                                  + f" -> ${new_:,.0f}: " + ", ".join(f"{k.split('_')[0]} {v}" for k, v in
                                                                                     sorted(set_.items()))
                                                  + f" {a.note}").strip()})
+                        elif own_:
+                            rec_["why"] = (f"{stamp}: " + (f"pacing ${proj_:.2f} " if proj_ is not None else "")
+                                           + f"at its own ${usd_:,.0f} by the touch: own-size step clock "
+                                           f"from {rec_['lvl_at']} {a.note}").strip()
                         else:
                             rec_["why"] = (f"{stamp}: ${usd_:,.0f} by the touch, under ${cap_t:g}: "
                                            f"nothing to cut {a.note}").strip()
@@ -1397,7 +1500,10 @@ def main() -> int:
                                     rec_[k_] = uc_prev[k_]
                         if hard_t:
                             rec_["hard"] = True
-                        if held_ or rec_.get("set"):
+                        if own_:
+                            e["usd_cap"] = rec_
+                            n_own += 1
+                        elif held_ or rec_.get("set"):
                             e["usd_cap"] = rec_
                             n_ucap += 1
                             n_ucap_new += not held_ and not rel_
@@ -1460,6 +1566,14 @@ def main() -> int:
                             try:
                                 capheld_ = (now - ts(uc_["released"])).total_seconds() < 1800
                             except (TypeError, ValueError):
+                                capheld_ = False
+                        elif uc_.get("own"):
+                            # (OWN-SIZE STEP) judged as any market, except in the 30 min after a step: the
+                            # dashboard's 15-min mean still reads the re-placed orders
+                            try:
+                                capheld_ = (bool(uc_.get("steps"))
+                                            and (now - ts(uc_["lvl_at"])).total_seconds() < 1800)
+                            except (TypeError, ValueError, KeyError):
                                 capheld_ = False
                         elif uc_.get("hard"):
                             try:
@@ -1582,6 +1696,12 @@ def main() -> int:
                        f"${a.cap_usd_step_max:,.0f}: {n_pstep} stepped, {n_plvl} cut(s) above ${a.cap_usd:g}, "
                        f"{n_pstep_room} held by the name room"
                        if a.cap_usd_step > 0 else "")
+                    + (f"; own-size step ${a.cap_usd_step:g} from ${a.cap_usd_step_own:.2f} to under "
+                       f"${a.cap_usd_step_under:.2f} (to ${a.cap_usd_step_max:,.0f}"
+                       + (f", not {', '.join(sorted(own_skip))}" if own_skip else "")
+                       + f"): {n_own} on it (clock or level), {n_ostep} stepped, {n_ostep_room} held by the name room"
+                       if a.cap_usd_step_own > 0 and a.cap_usd_step > 0 else "")
+                    + own_why
                     + ucap_why)                      # (with the cap on: only a $ cap file it could not read)
         elif n_ucap_lift or ucap_why:
             msg += (ucap_why or "; $ cap: off") + f": {n_ucap_lift} cuts undone"

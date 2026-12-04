@@ -47,6 +47,7 @@ class CapTests(unittest.TestCase):
         # what each market RESTS on Kalshi now: {ticker: {"bid": [contracts, $], "ask": [...]}}
         self.rest = {R1: {"bid": [1000, 400.0], "ask": [1000, 580.0]}, R2: {"bid": [1000, 400.0], "ask": [1000, 580.0]}}
         self.rest_fails = False
+        self.row = {}                    # per-ticker overrides of the dashboard row
 
     def run_tune(self, extra=("--cap-usd", "500"), env=None):
         mod = load()
@@ -57,8 +58,9 @@ class CapTests(unittest.TestCase):
             if not self.dash_up:
                 raise OSError("connection refused")
             return {"now": datetime.now(timezone.utc).isoformat(),
-                    "rows": [{"ticker": t, "period": self.dash_period, "proj_period": p, "period_est": 0.2,
-                              "est_src": self.est_src, "pos": self.pos.get(t, 0)}
+                    "rows": [dict({"ticker": t, "period": self.dash_period, "proj_period": p, "period_est": 0.2,
+                                   "est_src": self.est_src, "pos": self.pos.get(t, 0), "active": True,
+                                   "rest_ct": 1000, "ustate": ""}, **(self.row.get(t) or {}))
                              for t, p in self.proj.items()]}
         mod.read_dash = dash
 
@@ -506,6 +508,146 @@ class CapTests(unittest.TestCase):
         self.assertIn("1 held by the name room", out)
         L, _ = self.run_tune(extra=self._fs())                                     # the default room: stepped
         self.assertEqual(L[R1]["usd_cap"]["lvl"], 1000)
+
+    # ---- OWN-SIZE STEP (Jack 2026-12-04, "Yes, extend it": a market no cap holds that paces under $1 at
+    # its own size steps up $500 too, to $2.5k -- 6 of the 2028 wave's 30 under $1 at 19:12Z were never cut)
+    def _own(self, *more):
+        return ("--cap-usd", "500", "--cap-usd-step", "500", "--cap-usd-step-own", "0.75", *more)
+
+    def _own_stepped(self):
+        """R1 ($980 at its own size, pacing $0.80): its clock, then its first step to $1,480."""
+        self.proj[R1] = 0.80
+        L, _ = self.run_tune(extra=self._own())
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+        L, out = self.run_tune(extra=self._own())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1480)
+        return L, out
+
+    def test_own_step_a_market_under_1_at_its_own_size_steps_500_to_the_max(self):
+        self.proj[R1] = 0.80
+        L, out = self.run_tune(extra=self._own())
+        self.assertTrue(L[R1]["usd_cap"]["own"])                               # its clock: nothing changed
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        self.assertNotIn("bid_size", L[R1])
+        self.assertIn("own-size step clock", L[R1]["usd_cap"]["why"])
+        self.assertNotIn("usd_cap", L[R2])                                     # R2 paces $1.20
+        self.assertIn("; own-size step $500 from $0.75 to under $1.00 (to $2,500): 1 on it (clock or level), "
+                      "0 stepped, 0 held by the name room", out)
+        L, _ = self.run_tune(extra=self._own())
+        self.assertNotIn("lvl", L[R1]["usd_cap"])                              # < 30 min on its clock
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+        L, out = self.run_tune(extra=self._own())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1480)                        # $980 + $500
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (1510, 1510))  # x 1480/980
+        self.assertEqual(L[R1]["usd_cap"]["pre"], {"bid_size": None, "ask_size": None})
+        self.assertIn("own-size step", L[R1]["usd_cap"]["lvl_why"])
+        self.assertIn("1 on it (clock or level), 1 stepped", out)
+        L2, out2 = self.run_tune(extra=self._own())                            # no churn
+        self.assertEqual(L2[R1], L[R1])
+        self.assertNotIn("WROTE", out2)
+        for want, size in ((1980, 2020), (2480, 2530), (2500, 2551), (2500, 2551)):
+            n_ = L[R1]["bid_size"]                                         # (it rests what it lists)
+            self.rest[R1] = {"bid": [n_, n_ * 0.40], "ask": [n_, n_ * 0.58]}
+            self._back(L, R1, "lvl_at")
+            L, _ = self.run_tune(extra=self._own())
+            self.assertEqual(L[R1]["usd_cap"]["lvl"], want)
+            self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (size, size))
+        self.assertEqual(L[R1]["usd_cap"]["steps"], 4)
+        # pacing over $1 (even past the bank line): it stays at its level -- steps only go up, no cut
+        self.proj[R1] = 3.0
+        self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._own())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 2500)
+        self.assertEqual(L[R1]["bid_size"], 2551)
+        self.assertNotIn("usd_cap", L[R2])
+
+    def test_own_step_clock_dropped_at_1_before_a_step_and_cuts_as_before(self):
+        self.proj[R1] = 0.80
+        L, _ = self.run_tune(extra=self._own())
+        self.assertTrue(L[R1]["usd_cap"]["own"])
+        self.proj[R1] = 1.00                                                   # $1 before a step: dropped
+        L, _ = self.run_tune(extra=self._own())
+        self.assertNotIn("usd_cap", L[R1])
+        self.proj[R1] = 0.80                                                   # back under: a new clock
+        L, _ = self.run_tune(extra=self._own())
+        self.assertTrue(L[R1]["usd_cap"]["own"])
+        self.proj[R1] = 2.50                                                   # past the bank line: the paced cut
+        L, _ = self.run_tune(extra=self._own())
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (510, 510))
+        self.assertNotIn("own", L[R1]["usd_cap"])
+        self.proj[R1] = 0.80                                                   # a cut market is the paced cap's
+        L, _ = self.run_tune(extra=self._own())
+        self.assertEqual(L[R1]["bid_size"], 510)
+        self.assertNotIn("own", L[R1]["usd_cap"])
+
+    def test_own_step_holds_and_who_is_left_alone(self):
+        self.proj[R1] = 0.70                                                   # under $0.75: the pace-off's
+        L, _ = self.run_tune(extra=self._own())
+        self.assertNotIn("usd_cap", L[R1])
+        self.proj[R1] = 0.80
+        for row in ({"ustate": "unwinding"}, {"active": False}, {"rest_ct": 0}):  # not quoting to earn
+            self.row[R1] = row
+            L, _ = self.run_tune(extra=self._own())
+            self.assertNotIn("usd_cap", L[R1])
+        self.row = {}
+        self.est_src = "scan"                                                  # the bot's own pace only
+        L, _ = self.run_tune(extra=self._own())
+        self.assertNotIn("usd_cap", L[R1])
+        self.est_src = "bot"
+        L, out = self.run_tune(extra=self._own("--cap-usd-step-own-skip", "KXRPRESPRIMARY,KXFOO"))
+        self.assertNotIn("usd_cap", L[R1])
+        self.assertIn("(to $2,500, not KXFOO, KXRPRESPRIMARY): 0 on it", out)
+        L, _ = self.run_tune(extra=self._own())
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+        self.rest[R1] = {"bid": [300, 120.0], "ask": [300, 174.0]}             # $294: under half its $980
+        L, _ = self.run_tune(extra=self._own())
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        self.rest[R1] = {"bid": [1000, 400.0], "ask": [1000, 580.0]}
+        L, out = self.run_tune(extra=self._own("--cap-usd-step-name-room", "800"))  # $400 + $500 > $800
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        self.assertIn("(clock or level), 0 stepped, 1 held by the name room", out)
+        L, _ = self.run_tune(extra=self._own())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1480)
+
+    def test_own_step_listed_at_its_level_as_the_touch_moves(self):
+        self._own_stepped()
+        self.touch[R1] = (40.0, 70.0)                                          # its own size: $700 -> sized up
+        L, _ = self.run_tune(extra=self._own())
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (2114, 2114))
+        self.touch[R1] = (70.0, 10.0)                                          # its own size: $1,600 -> cut
+        L, _ = self.run_tune(extra=self._own())
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (925, 925))
+        self.assertAlmostEqual(usd(L[R1], self.touch[R1]), 1480.0, delta=1.0)
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1480)
+
+    def test_own_step_off_unset_and_a_new_period_start_at_its_own_size(self):
+        self._own_stepped()
+        old = os.environ.get("PVD_CAP_STEP_OWN")
+        os.environ["PVD_CAP_STEP_OWN"] = "0"
+        try:
+            L, out = self.run_tune(extra=self._own())
+        finally:
+            if old is None:
+                os.environ.pop("PVD_CAP_STEP_OWN", None)
+            else:
+                os.environ["PVD_CAP_STEP_OWN"] = old
+        self.assertNotIn("bid_size", L[R1])
+        self.assertNotIn("usd_cap", L[R1])
+        self.assertIn("own-size step: off (PVD_CAP_STEP_OWN=0)", out)
+        self._own_stepped()
+        L, out = self.run_tune(extra=("--cap-usd", "500", "--cap-usd-step", "500"))    # unset
+        self.assertNotIn("bid_size", L[R1])
+        self.assertNotIn("usd_cap", L[R1])
+        self.assertNotIn("own-size step", out)
+        L, _ = self._own_stepped()
+        self.dash_period = "2026-12-09T05:00:00Z"                              # a new period
+        for t in L:
+            L[t]["period_start"] = "2026-12-09T05:00:00Z"
+        json.dump({"markets": L}, open(self.lst, "w"))
+        L, _ = self.run_tune(extra=self._own())
+        self.assertNotIn("bid_size", L[R1])                                    # its own size again
+        self.assertTrue(L[R1]["usd_cap"]["own"])                               # on a new clock
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
 
     def test_judged_afresh_but_not_qualifying_stays_released(self):
         L0 = self._release()
