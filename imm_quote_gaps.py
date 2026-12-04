@@ -223,6 +223,7 @@ def build_meta(bot, t: str, info: dict, m: dict, now_utc: datetime):
     if ov_close and ov_close.cutoff_from_close_min is not None:
         cutoff = (close_time - timedelta(minutes=ov_close.cutoff_from_close_min)
                   if close_time is not None else None)
+        src = imm.CUTOFF_SRC_CLOSE if cutoff is not None else imm.CUTOFF_SRC_NONE
     else:
         resolved = bot.resolver.resolve(series, event_ticker)
         if resolved is not None:
@@ -234,24 +235,37 @@ def build_meta(bot, t: str, info: dict, m: dict, now_utc: datetime):
             else:
                 buffer_min = imm.EVENT_START_BUFFER_MIN
             cutoff = resolved - timedelta(minutes=buffer_min)
+            src = (imm.CUTOFF_SRC_START_ROW if event_ticker in imm.EVENT_START_OVERRIDES
+                   else imm.CUTOFF_SRC_START_FEED)
         else:
-            cutoff = imm.trade_cutoff_utc(
+            cutoff, src = imm.trade_cutoff_source(
                 event_ticker, imm.parse_iso_utc(m.get("occurrence_datetime", "")),
                 imm.parse_iso_utc(m.get("expected_expiration_time", "")))
+    why = []
     cutoff = imm.apply_series_cutoff_adjustments(series, event_ticker, cutoff,
                                                  close_time=close_time,
-                                                 market=m)
+                                                 market=m, moved_by=why)
+    src = imm.cutoff_source_after(src, why, cutoff)
     if imm.scan_universe_reason(t) is None:
         # open-scan candidates: the report-month rule for month-named
         # (Fiscal.ai KPI) events — mirrors refresh_universe, narrowing
         # included (no month cutoff when the published report date lands
         # after the paying window)
+        c0 = cutoff
         cutoff = imm.scan_report_month_cutoff(
             event_ticker, cutoff,
             report=imm.scan_report_date(
                 imm.parse_iso_utc(m.get("occurrence_datetime", "")),
                 imm.parse_iso_utc(m.get("expected_expiration_time", ""))),
             program_end=info.get("end"))
+        if cutoff != c0:
+            src = "stop:its report month"
+    if src == imm.CUTOFF_SRC_FALLBACK and imm.FALLBACK_CUTOFF_RULE:
+        # FALLBACK CUTOFFS as the live bot has them (its file, read-only): an
+        # event it first met on a ticker-date fallback before now is stood down
+        first = imm.fallback_first_seen(event_ticker)
+        if first is not None and first < now_utc.timestamp():
+            cutoff, src = imm.RELEASE_GUARD_UNKNOWN, imm.FALLBACK_STOOD_DOWN_SRC
     bid = imm.market_cents(m, "yes_bid")
     ask = imm.market_cents(m, "yes_ask")
     try:
@@ -276,7 +290,7 @@ def build_meta(bot, t: str, info: dict, m: dict, now_utc: datetime):
         spread_cents=((ask - bid) if bid and ask else None),
         volume=volume, volume_24h=volume_24h, status=m.get("status", ""),
         open_time=imm.parse_iso_utc(m.get("open_time", "")),
-        program_start=info.get("start"))
+        program_start=info.get("start"), cutoff_src=src)
     if pool_end is not None:
         meta.pool_listed_per_day = info["dollars_per_day"]
         meta.pool_end_eff = pool_end

@@ -1362,9 +1362,13 @@ RESEARCH_TOKEN_REMIND_DAYS = 7.0
 
 def gap_kind(msg: str) -> str:
     """'election' / 'award' for the config gaps a researched row fixes,
-    'marathon' for a race with no start on file, else '' (a ticker shape, a
-    release guard -- code, not research)."""
+    'marathon' for a race with no start on file, 'date' for a cutoff that is
+    an unverified ticker date (FALLBACK CUTOFFS, 2026-12-04: a start on file
+    dates it), else '' (a ticker shape, a release guard -- code, not
+    research)."""
     m = msg or ""
+    if imm.FALLBACK_GAP_MARK in m:
+        return "date"
     if "election day" in m:
         return "election"
     # "past its last reveal": every reveal on file has passed (2026-11-18)
@@ -1397,7 +1401,7 @@ def live_gaps(gaps: dict) -> dict:
         # a current reveal on file fixes it; none, or all past, does not
         if kind == "award" and not imm.awards_needs_row(ev):
             continue
-        if kind == "marathon" and ev in imm.EVENT_START_OVERRIDES:
+        if kind in ("marathon", "date") and ev in imm.EVENT_START_OVERRIDES:
             continue
         out[ev] = g
     return out
@@ -1544,6 +1548,27 @@ def _research_gave_up(r: dict) -> bool:
             or n >= RESEARCH_MAX_ATTEMPTS)
 
 
+# UPCOMING DATE RESEARCH (P6, Jack 2026-12-04: "build P2, 4, 6" -- "a cutoff at
+# or before its program start triggers research instead of an email"). An
+# upcoming market that would start dark on a cutoff no rule or verified date
+# explains -- a ticker date, Kalshi's occurrence or expiration
+# (imm_upcoming.RESEARCH_SOURCES) -- puts its event on this queue; the next
+# run's research pass dates it (kind "date": a start on file), and its alert
+# item is held while research works on every event, sent only once research
+# has given up. An entry lapses DATE_RESEARCH_KEEP_H after the pass last saw
+# the event dark (dated since, its program started, or gone).
+DATE_RESEARCH_KEEP_H = float(os.environ.get("IMM_WATCH_DATE_RESEARCH_KEEP_H", "6"))
+
+
+def date_research_events(state: dict, now_ts: float) -> Dict[str, dict]:
+    """The queued upcoming events for date research, lapsed ones dropped."""
+    q = state.get("date_research") or {}
+    keep = {ev: g for ev, g in q.items()
+            if now_ts - float(g.get("seen") or 0.0) < DATE_RESEARCH_KEEP_H * 3600}
+    state["date_research"] = keep
+    return keep
+
+
 def upcoming_alert_items(client, upcoming: list, progs: Dict[str, dict],
                          targets: Dict[str, dict], state: dict, baseline: set,
                          now: datetime, make_bot=None,
@@ -1564,6 +1589,16 @@ def upcoming_alert_items(client, upcoming: list, progs: Dict[str, dict],
         if start > horizon or r.get("kind") != "no":
             continue
         s = r["series"]
+        if (r.get("why") == "cutoff at or before the start"
+                and r.get("cutoff_src") in imm_upcoming.RESEARCH_SOURCES):
+            # UPCOMING DATE RESEARCH: researched before it alerts
+            queued = (state.setdefault("date_research", {})
+                      .setdefault(r["event"], {"series": s, "src": r["cutoff_src"],
+                                               "msg": f"{r['event']} would start dark: its "
+                                                      f"cutoff ({r['cutoff_src']}) is at or "
+                                                      f"before its program's start "
+                                                      f"{start:%Y-%m-%d %H:%M}Z"}))
+            queued["seen"] = now.timestamp()
         if r.get("why") in UPCOMING_DARK_WHYS:
             d = dark.setdefault(s, {"events": set(), "n": 0, "dpd": 0.0, "start": start,
                                     "whys": Counter()})
@@ -1583,7 +1618,12 @@ def upcoming_alert_items(client, upcoming: list, progs: Dict[str, dict],
         evs = sorted(d["events"])
         # each event's research targets: a date row (gap:) or a start time
         # (start:, the Power Slap cards and broadcast mentions)
-        per_ev = [[k for k in (f"gap:{ev}", f"start:{ev}") if k in targets] for ev in evs]
+        # (an event queued for date research this run has no target yet:
+        # its research is still to come, so it counts as working)
+        queued = state.get("date_research") or {}
+        per_ev = [[k for k in (f"gap:{ev}", f"start:{ev}") if k in targets]
+                  or ([f"gap:{ev}"] if ev in queued and ev not in imm.EVENT_START_OVERRIDES
+                      else []) for ev in evs]
         researched = [k for ks in per_ev for k in ks]
         working = [ks for ks in per_ev
                    if any(not _research_gave_up(rstate.get(k) or {}) for k in ks)]
@@ -1612,7 +1652,8 @@ def upcoming_alert_items(client, upcoming: list, progs: Dict[str, dict],
 
 
 def research_targets(client, gaps: dict, now: datetime, dry: bool,
-                     upcoming: Optional[list] = None) -> Dict[str, dict]:
+                     upcoming: Optional[list] = None,
+                     date_events: Optional[Dict[str, dict]] = None) -> Dict[str, dict]:
     """{key: {kind, event, series, msg}} for what only research can fix.
     Broadcast mention events the automatic resolvers CAN place are written
     here and now (as the overrides task's Phase 4 would), not researched.
@@ -1630,6 +1671,14 @@ def research_targets(client, gaps: dict, now: datetime, dry: bool,
                                     "msg": g.get("msg") or ""}
     for ev, g in upcoming_dating_gaps(upcoming or []).items():
         targets.setdefault(f"gap:{ev}", dict(g, event=ev, upcoming=True))
+    # UPCOMING DATE RESEARCH (P6, 2026-12-04): an upcoming event the pass
+    # before found starting dark on a ticker date, Kalshi's occurrence or
+    # expiration (upcoming_alert_items) is researched before it alerts
+    for ev, g in sorted((date_events or {}).items()):
+        if ev not in imm.EVENT_START_OVERRIDES:
+            targets.setdefault(f"gap:{ev}", {"kind": "date", "event": ev,
+                                             "series": g.get("series") or imm.series_of(ev),
+                                             "msg": g.get("msg") or "", "upcoming": True})
     # the term-end rows due a re-check (live_gaps has just re-read the rows);
     # a not-a-vote row's sooner, for its news coming near (2026-11-10), and
     # from a day before its own day, to move it on to its event's next
@@ -1800,6 +1849,22 @@ _HOW = {
                   "costly error)",
                   "python imm_earnings_overrides.py --set {ev} \"YYYY-MM-DDTHH:MM:00-04:00\"   "
                   "(-04:00 through Oct 31 2026, -05:00 from Nov 1 2026)"),
+    # a cutoff that is an unverified ticker date (FALLBACK CUTOFFS, P6,
+    # 2026-12-04) or an upcoming one at or before its program's start (UPCOMING
+    # DATE RESEARCH): when its outcome becomes known
+    "date": ("the EARLIEST moment this market's OUTCOME can be known: the start of the "
+             "scheduled event that decides it (a vote, a data release, an earnings "
+             "call, a ruling, a ceremony, a game, a deadline) in that place's own time; for a count or "
+             "total built up over a window, 00:00 ET of the window's LAST day. Kalshi's "
+             "ticker date may be a listing date, the start of a window or a deadline -- "
+             "check the market's rules and title. If sources give a window or disagree "
+             "by under an hour, the EARLIEST credible time (the bot stops 10 minutes "
+             "before it, so late is the costly error). If nothing scheduled decides it "
+             "and it can be known at any moment (an announcement whenever someone "
+             "chooses), write nothing (status judgment: unscheduled)",
+             "python imm_earnings_overrides.py --set {ev} \"YYYY-MM-DDTHH:MM:00-05:00\"   "
+             "(the time with its UTC offset: ET is -05:00 until Mar 14 2027 and -04:00 "
+             "from then; an event abroad may use its own offset)"),
     # a marathon event (2026-10-30, Jack: "marathon shaped family should
     # auto-quote"): the gun of the field its markets are about
     "marathon": ("when the RACE this event's markets are about STARTS for their field -- "
@@ -2200,7 +2265,7 @@ def target_fixed(t: dict) -> bool:
         return row[4] > float(t.get("checked") or 0.0)
     if t["kind"] == "award":
         return not imm.awards_needs_row(ev)
-    if t["kind"] in ("start", "powerslap", "marathon"):
+    if t["kind"] in ("start", "powerslap", "marathon", "date"):
         return ev in imm.EVENT_START_OVERRIDES
     return False
 
@@ -2286,7 +2351,8 @@ def research_pass(client, gaps: dict, state: dict, dry: bool,
     if upcoming is None:
         upcoming = fetch_upcoming(client)
     targets = research_targets(client, gaps, datetime.now(timezone.utc), dry,
-                               upcoming=upcoming)
+                               upcoming=upcoming,
+                               date_events=date_research_events(state, now_ts))
     rstate = prune_research(state.get("research") or {}, targets, now_ts)
     notes = requeue_old_rules(rstate, targets)
     pools = event_pools(ifa.fetch_active_programs(client)) if targets else {}

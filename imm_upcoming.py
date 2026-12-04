@@ -99,6 +99,44 @@ DEAD_AT_START = {"cutoff": "cutoff at or before the start",
 # takes; a cutoff no rule here explains still reads "cutoff at or before the
 # start". A new rule of the kind belongs in rule_stop beside these three.
 RULE_STOP_WHY = "out by rule"
+# ...and since 2026-12-04 (P6, Jack: "build P2, 4, 6"; the proposal: "a cutoff
+# at or before its program start triggers research instead of an email") the
+# bot's meta says where every cutoff came from (incentive_mm CUTOFF SOURCE),
+# so the deliberate stops are known by CLASS, not by rule_stop's list: a cutoff
+# a series rule set as a stop ("stop:<rule>") or a close-anchored series'
+# ("close") reads "out by rule: <rule>", and one a verified date set -- a row
+# ("row:<rule>": an election day, an award reveal, a race start), a start on
+# file, a schedule feed's start -- reads "out by its date: <source>": the event
+# is over, or inside its own stand-down, by the start. Neither raises a FIX.
+# What is left reads "cutoff at or before the start" as before: a ticker date
+# (corroborated or not), Kalshi's occurrence or expiration, an undated
+# earnings call's lead -- which the family watch researches (kind "date": a
+# start on file dates it) instead of alerting -- or a fail-closed gap
+# ("unknown:<rule>": its own research kind, an election day, an award reveal,
+# a race start, dates it). rule_stop stays as the backstop for a meta with no
+# source.
+DATED_WHY = "out by its date"
+RESEARCH_SOURCES = (imm.CUTOFF_SRC_TICKER, imm.CUTOFF_SRC_FALLBACK, imm.CUTOFF_SRC_OCCURRENCE,
+                    imm.CUTOFF_SRC_EXPIRATION, imm.CUTOFF_SRC_EARNINGS_LEAD)
+
+
+def source_stop(meta) -> Optional[str]:
+    """Why an upcoming market whose cutoff is at or before its program start
+    is out ON PURPOSE, read from its cutoff source (DELIBERATE STOPS); None
+    when it is not (research or a fix should look at it)."""
+    src = getattr(meta, "cutoff_src", "") or ""
+    kind = imm.cutoff_src_kind(src)
+    if kind == "stop":
+        return f"{RULE_STOP_WHY}: {src.split(':', 1)[1]}"
+    if src == imm.CUTOFF_SRC_CLOSE:
+        return f"{RULE_STOP_WHY}: its series' stop before the close"
+    if kind == "row":
+        return f"{DATED_WHY}: {src.split(':', 1)[1]}"
+    if src == imm.CUTOFF_SRC_START_ROW:
+        return f"{DATED_WHY}: its start on file"
+    if src == imm.CUTOFF_SRC_START_FEED:
+        return f"{DATED_WHY}: its schedule's start"
+    return None
 
 
 def _span(mins: float) -> str:
@@ -381,10 +419,16 @@ def _assess(client, bot, programs: dict, active_markets: set,
         r["dead"] = sr in DEAD_AT_START or sr in STRUCTURAL
         if r["kind"] is not None:
             continue                          # known from config; estimated below
+        r["cutoff_src"] = getattr(meta, "cutoff_src", "") or ""
+        out = source_stop(meta) if sr == "cutoff" else None
         rs = (rule_stop(r["series"], m.get("event_ticker") or r["event"], m,
                         imm.parse_iso_utc(m.get("close_time", "")))
-              if sr == "cutoff" else None)
-        if rs is not None and rs[0] <= at:
+              if sr == "cutoff" and out is None else None)
+        if out is not None:
+            # out on purpose by the start, by its cutoff's source (DATED_WHY)
+            r["kind"], r["why"] = "no", out
+            r["rule_stop"] = meta.cutoff
+        elif rs is not None and rs[0] <= at:
             # a deliberate stop has it out by the start (DELIBERATE STOPS)
             r["kind"], r["why"] = "no", f"{RULE_STOP_WHY}: {rs[1]}"
             r["rule_stop"] = rs[0]

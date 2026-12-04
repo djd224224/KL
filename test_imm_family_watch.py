@@ -2540,6 +2540,43 @@ class TestOnePersonDecides(unittest.TestCase):
             out = imm_rows.lookup(self.RINER)
         self.assertIn('ONE PERSON DECIDES ("drop out"): never a not-a-vote row', out.splitlines()[1])
 
+class TestFallbackDateResearch(unittest.TestCase):
+    """P6 FALLBACK CUTOFFS (Jack 2026-12-04: "no market keeps a fallback cutoff
+    past one refresh"): the bot records a config gap for an event cut off on a
+    ticker date nothing corroborates and stands it down from its next
+    refresh; the watch researches it (kind "date") until a start is on file."""
+
+    EV = "KXBELGRADEMAYOR-28JUN30"
+
+    def _gaps(self):
+        with mock.patch.dict(imm._config_gaps, clear=True), \
+                mock.patch.object(imm, "_write_config_gaps", lambda: None):
+            imm._release_guard_warned.discard(self.EV)
+            try:
+                fb = imm.FallbackCutoffs()
+                fb.begin()
+                fb.gate("KXBELGRADEMAYOR", self.EV, imm.parse_event_date(self.EV),
+                        datetime(2029, 6, 30, 14, tzinfo=timezone.utc), 1000.0)
+                return dict(imm._config_gaps)
+            finally:
+                imm._release_guard_warned.discard(self.EV)
+
+    def test_the_bots_gap_is_a_date_target_until_a_start_is_on_file(self):
+        gaps = self._gaps()
+        self.assertEqual(fw.gap_kind(gaps[self.EV]["msg"]), "date")
+        with mock.patch.object(fw.ieo, "discover_broadcast_mention_events", lambda c, now: []), \
+                mock.patch.object(fw.imm, "load_file_event_overrides", lambda: 0), \
+                mock.patch.dict(fw.imm.EVENT_START_OVERRIDES, {}, clear=True):
+            self.assertEqual(sorted(fw.live_gaps(gaps)), [self.EV])
+            t = fw.research_targets(None, gaps, datetime.now(timezone.utc), dry=True)
+            tgt = t[f"gap:{self.EV}"]
+            self.assertEqual((tgt["kind"], tgt["series"]), ("date", "KXBELGRADEMAYOR"))
+            self.assertFalse(fw.target_fixed(tgt))
+            fw.imm.EVENT_START_OVERRIDES[self.EV] = datetime(2028, 6, 1, 18, tzinfo=timezone.utc)
+            self.assertEqual(fw.live_gaps(gaps), {})
+            self.assertTrue(fw.target_fixed(tgt))
+
+
 class TestUpcomingAlerts(unittest.TestCase):
     """Jack 2026-11-18 ("any other checks/watches that i currently do, that
     should be applied to upcoming programs?" -> "Yes, build them"): the dark
@@ -2608,6 +2645,53 @@ class TestUpcomingAlerts(unittest.TestCase):
         self.assertTrue(self._items(rows, targets=starts)["upcoming:KXPOWERSLAPMATCH"]["hold"])
         one = {"start:KXPOWERSLAPMATCH-26NOV19AAABBB": {"kind": "powerslap"}}
         self.assertFalse(self._items(rows, targets=one)["upcoming:KXPOWERSLAPMATCH"]["hold"])
+
+    def test_an_undated_dark_upcoming_event_is_researched_before_it_alerts(self):
+        # P6 (Jack 2026-12-04; the proposal: "a cutoff at or before its program
+        # start triggers research instead of an email")
+        ev = "KXTWNOMKMT-27DEC31"
+        rows = [dict(self._row(ev + "-HYH", "no", "cutoff at or before the start"),
+                     cutoff_src="ticker?"),
+                dict(self._row("KXBAR-26NOV20-T1", "no", "cutoff at or before the start"),
+                     cutoff_src="unknown:no verified election day")]
+        state = {"research": {}}            # (an empty dict would be replaced by _items)
+        items = self._items(rows, state=state)
+        q = state["date_research"]
+        self.assertEqual(sorted(q), [ev])                        # a date would fix it
+        self.assertEqual((q[ev]["series"], q[ev]["src"], q[ev]["seen"]),
+                         ("KXTWNOMKMT", "ticker?", self.NOW.timestamp()))
+        self.assertIn("would start dark", q[ev]["msg"])
+        # its item waits for research; the fail-closed one alerts as before
+        self.assertEqual((items["upcoming:KXTWNOMKMT"]["hold"],
+                          items["upcoming:KXTWNOMKMT"]["researched"]), (True, True))
+        self.assertFalse(items["upcoming:KXBAR"]["hold"])
+        # the next run's research pass targets it (kind "date")
+        with mock.patch.object(fw.ieo, "discover_broadcast_mention_events", lambda c, now: []), \
+                mock.patch.object(fw.imm, "load_file_event_overrides", lambda: 0), \
+                mock.patch.dict(fw.imm.EVENT_START_OVERRIDES, {}, clear=True):
+            evs = fw.date_research_events(state, self.NOW.timestamp() + 1800)
+            t = fw.research_targets(None, {}, self.NOW, dry=True, date_events=evs)
+            tgt = t[f"gap:{ev}"]
+            self.assertEqual((tgt["kind"], tgt["event"], tgt["series"], tgt["upcoming"]),
+                             ("date", ev, "KXTWNOMKMT", True))
+            self.assertFalse(fw.target_fixed(tgt))
+            prompt = fw.research_prompt([(f"gap:{ev}", tgt, "")])
+            self.assertIn("the EARLIEST moment this market's OUTCOME can be known", prompt)
+            self.assertIn(f'imm_earnings_overrides.py --set {ev} "YYYY-MM-DDTHH:MM:00-05:00"',
+                          prompt)
+            # a give-up alerts it (researched, no longer held)
+            st = dict(state, research={f"gap:{ev}": {"status": "judgment", "attempts": 1}})
+            it = self._items(rows, targets=t, state=st)["upcoming:KXTWNOMKMT"]
+            self.assertEqual((it["hold"], it["researched"]), (False, True))
+            # dated: no target, fixed
+            fw.imm.EVENT_START_OVERRIDES[ev] = datetime(2027, 6, 1, 2, tzinfo=timezone.utc)
+            self.assertTrue(fw.target_fixed(tgt))
+            self.assertEqual(fw.research_targets(None, {}, self.NOW, dry=True, date_events=evs),
+                             {})
+        # an entry lapses DATE_RESEARCH_KEEP_H after the pass last saw it dark
+        later = self.NOW.timestamp() + fw.DATE_RESEARCH_KEEP_H * 3600 + 1
+        self.assertEqual(fw.date_research_events(state, later), {})
+        self.assertEqual(state["date_research"], {})
 
     def test_the_email_says_when_it_starts_and_why_it_would_be_dark(self):
         rows = [self._row("KXGRAMMY-BAMA69-LOS", "no", "cutoff at or before the start"),
