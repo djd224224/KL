@@ -337,6 +337,14 @@ def start_windows(markets: dict, minutes: float = WINDOW_MIN) -> list:
     return [(a, b, {t: m for t, m in markets.items() if a <= m["start"] <= b}) for a, b in spans]
 
 
+def info_risk_hold(s: str):
+    """The info-risk gate's verdict holding series `s` (incentive_mm.info_risk_held),
+    None when open, kept by Jack or on his hand allowlists."""
+    if imm.info_risk_hand_listed(s):
+        return None
+    return imm.info_risk_held(s)
+
+
 def quick_verdict(s: str, tick: list, ctx: dict, min_events: int, at: datetime) -> str:
     """The verdicts judge() reaches without a Kalshi read ('' = read the markets first)."""
     n = len(tick)
@@ -444,6 +452,14 @@ def judge(s: str, g: dict, ms: dict, meta: dict, ctx: dict, a, now: datetime) ->
             w_ = (ctx.get("reg_series") or {}).get(s) or {}
             why.append(f"relight: registry wave {reg_w} lists it (pass 7)"
                        + (" in the FX close only (Fri 5 PM - Sun 5 PM ET)" if w_.get("window") == "fx-shut" else ""))
+    elif info_risk_hold(s) is not None:
+        # THE INFO-RISK GATE (Jack 2026-12-03, incentive_mm INFO-RISK GATE): one
+        # person or office decides it, when it chooses -- no automatic path admits
+        # it, a wave included; a list Jack makes by hand still wins (LISTED above)
+        hv = info_risk_hold(s) or {}       # not `g`: the series' group, read below
+        verdict = "CHECK"
+        why.append(f"info-risk gate: {hv.get('kind')} (\"{hv.get('word')}\"): one person or "
+                   f"office decides it, when it chooses")
     elif n_quote >= 0.5 * len(tick):
         verdict = "QUOTED"
     elif n_allowed >= 0.5 * len(tick):

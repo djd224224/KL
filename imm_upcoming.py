@@ -80,7 +80,12 @@ STRUCTURAL = frozenset({"extreme_mid"})
 DEAD_AT_START = {"cutoff": "cutoff at or before the start",
                  "no_event_window": "no event date (config gap)",
                  "closing": "closes too soon after the start",
-                 "program_over": "program over", "no_target": "no target"}
+                 "program_over": "program over", "no_target": "no target",
+                 # a QUOTE trial's realtime screens (2026-12-04)
+                 "trial_undated": "a QUOTE trial with no stand-down guard",
+                 "trial_live_source": "a QUOTE trial on a live feed (over its resolution, "
+                                      "or a categorical)",
+                 "trial_sources_unknown": "a QUOTE trial with its sources unread"}
 
 
 # DELIBERATE STOPS (2026-11-28, Jack: "fix this root issue"). "Cutoff at or
@@ -169,32 +174,18 @@ def fetch_upcoming_raw(client) -> list:
     return rows
 
 
-# the bot's hot-reloaded admission files, as refresh_universe loads them: the
-# allowlist verdicts here must be the running bot's
-_RELOADS = ("load_file_event_overrides", "load_extra_allow_series",
-            "load_finecon_extra_series", "load_vercel_series", "load_crypto_open_series",
-            "load_election_extra_series",
-            "load_pvd_markets", "load_nfl_auto_series", "load_league_auto_series",
-            "load_awards_extra_series", "load_graduate_auto_series",
-            "load_mention_auto_series", "load_politics_auto_series",
-            "load_election_dates_extra", "load_awards_dates_extra",
-            "load_family_verdicts",
-            # the fair writers' files whose series lists are allowlists too
-            # (2026-11-20, KXSNOWTHANKSGIVING read "not allowlisted" here
-            # while the bot had it): the rain/snow day series, the auto
-            # snow-day counts, the mapped resorts, the KXHIGH cities
-            "load_rain_wknd", "load_snow_days", "load_resort_snow", "load_hight_fair")
-
-
 def hot_reload() -> None:
-    for name in _RELOADS:
-        fn = getattr(imm, name, None)
-        if fn is None:
-            continue
-        try:
-            fn()
-        except Exception as e:
-            log(f"! upcoming: {name} failed ({e!r:.80}); verdicts may be narrow")
+    """The bot's hot-reloaded files, loaded by the bot's own list
+    (incentive_mm.reload_hot_files, as refresh_universe loads them): the
+    allowlist verdicts here must be the running bot's. This module kept its own
+    copy of that list until 2026-12-03, and it drifted twice: KXSNOWTHANKSGIVING
+    read "not allowlisted" here while the bot had it (2026-11-20, the fair
+    writers' series lists), then the copy lacked load_precip_days and the dark
+    list called 33 KXPRECIPNIGHTSWEEKENDS markets "no family" (2026-12-03)."""
+    try:
+        imm.reload_hot_files()
+    except Exception as e:
+        log(f"! upcoming: reload_hot_files failed ({e!r:.80}); verdicts may be narrow")
 
 
 # THE WAVE RELIGHT (2026-11-26). A registry wave relists its series' markets

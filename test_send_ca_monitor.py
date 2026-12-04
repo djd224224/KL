@@ -19,9 +19,10 @@ from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
 import send_ca_monitor as cm                                        # noqa: E402
 import incentive_mm as imm                                          # noqa: E402
-import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
 imm_test_sandbox.install(imm)
 
 

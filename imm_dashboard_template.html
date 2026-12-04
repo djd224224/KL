@@ -450,6 +450,7 @@ footer { color: var(--muted); font-size: 12px; }
       <a href="#quoting">Quoting</a>
       <a href="#cash">Cash</a>
       <a href="#evq">Events</a>
+      <a href="#dark">Dark markets<span class="badge" id="bDark" hidden></span></a>
       <a href="#opps">Opportunities<span class="badge" id="bOpp" hidden></span></a>
       <a href="#risk">Risk &amp; halts<span class="badge" id="bRisk" hidden></span></a>
       <a href="#fillday">Fill timing</a>
@@ -526,6 +527,13 @@ footer { color: var(--muted); font-size: 12px; }
     <div class="shead"><h2>Events</h2><span class="note">What the bot is quoting now, newest first, and the programs about to start that it expects to quote.</span></div>
     <div><div class="sub-h">Quoting now, newest first<span class="note" id="evqNote"></span></div><div class="tw" id="evqLive"></div></div>
     <div><div class="sub-h">Starting soon<span class="note" id="evqUpNote"></span><span class="grow"></span><div class="seg" id="evqUpSeg" role="group" aria-label="Expected to quote or not"></div></div><div class="tw" id="evqUp"></div></div>
+  </section>
+
+  <!-- P3 of the hand-intervention study (2026-12-03): every dark market says why -->
+  <section id="dark">
+    <div class="shead"><h2>Dark markets</h2><span class="note" id="darkNote"></span></div>
+    <div><div class="sub-h">Why they rest nothing<span class="note">the reason that binds each one, the ones that need a look first; click a reason for its markets</span></div><div class="tw" id="darkTable"></div></div>
+    <div><div class="sub-h" id="darkMktsHead">Markets<span class="note" id="darkMktsNote"></span></div><div class="tw" id="darkMkts"></div></div>
   </section>
 
   <section id="opps">
@@ -2293,6 +2301,40 @@ function renderEvq() {
   ], rows, { presort: (a, b) => a.start - b.start, limit: 25, empty: Q ? "No series matches the filter." : (evqUp === "no" ? "Every upcoming series is expected to quote." : "No upcoming program the bot expects to quote.") });
 }
 
+let darkSel = null;
+function renderDark() {
+  const K = D.dark, host = $("darkTable"), mh = $("darkMkts");
+  if (!K) {
+    $("darkNote").textContent = "";
+    host.innerHTML = '<div class="empty">Not in this build' + (D.dark_err ? ": " + esc(D.dark_err) : ".") + "</div>";
+    mh.innerHTML = ""; $("darkMktsNote").textContent = "";
+    badge("bDark", 0, "");
+    return;
+  }
+  const groups = K.by_reason.filter((g) => matchQ(g.label, g.code, g.fix, g.markets.map((m) => m.ticker).join(" ")));
+  // worth a look: a market a reason that needs a decision keeps dark, earning $1+/day by the bot's estimate
+  // (imm_why counts it before the build keeps each reason's biggest markets only)
+  const look = K.n_look != null ? K.n_look : K.by_reason.filter((g) => !g.deliberate).reduce((s, g) => s + g.markets.filter((m) => m.est_per_day >= 1).length, 0);
+  badge("bDark", look, "warn");
+  $("darkNote").textContent = fmtNum(K.n_dark) + " of the " + fmtNum(K.n_screened) + " markets the bot screened at its " + esc(String(K.snapshot || "").slice(11, 16)) + "Z snapshot rested nothing for " + K.minutes + "+ min (cycle log to " + esc(String(K.cycle_newest || "").slice(11, 16)) + "Z, built " + ago(Date.parse(K.at) / 1000) + "); " + fmtNum(look) + " worth a look ($1+/day where the reason needs a decision). One market's whole chain: python imm_why.py TICKER";
+  if (!darkSel || !K.by_reason.some((g) => g.code === darkSel)) darkSel = (groups.find((g) => !g.deliberate) || groups[0] || {}).code;
+  table(host, [
+    { k: "label", label: "Reason", fmt: (g) => '<div class="cell-main"><span>' + esc(g.label) + '</span><span class="t2">' + esc(g.fix) + "</span></div>" },
+    { k: "deliberate", label: "Kind", sort: (g) => (g.deliberate ? 0 : 1), fmt: (g) => (g.deliberate ? '<span class="tag">by design</span>' : '<span class="tag warn">needs a look</span>') },
+    { k: "n", label: "Mkts", num: true, fmt: (g) => fmtNum(g.n) },
+    { k: "est_per_day", label: "Est $/day", num: true, title: "the bot's own estimate of what these markets would earn a day if quoted", fmt: (g) => fmtUSD(g.est_per_day) },
+    { k: "pool_per_day", label: "Pool $/day", num: true, title: "their reward pools a day", fmt: (g) => fmtUSD(g.pool_per_day) },
+  ], groups, { limit: 40, rowAttr: (g, i) => ' class="click' + (g.code === darkSel ? " sel" : "") + '" data-i="' + i + '"', onRow: (g) => { darkSel = g.code; delete TSTATE.darkMkts; renderDark(); }, empty: Q ? "No reason matches the filter." : "Every screened market rested something." });
+  const g = K.by_reason.find((x) => x.code === darkSel);
+  if (!g) { mh.innerHTML = ""; $("darkMktsNote").textContent = ""; return; }
+  $("darkMktsNote").textContent = g.label + ": the biggest " + fmtNum(g.markets.length) + " of " + fmtNum(g.n) + " by the bot's estimate";
+  table(mh, [
+    { k: "ticker", label: "Market", fmt: (m) => mktCell(m.ticker, esc(m.why)) },
+    { k: "est_per_day", label: "Est $/day", num: true, fmt: (m) => fmtUSD(m.est_per_day) },
+    { k: "pool_per_day", label: "Pool $/day", num: true, fmt: (m) => fmtUSD(m.pool_per_day) },
+  ], g.markets.filter((m) => matchQ(m.ticker, m.why)), { limit: 15, rowAttr: (m, i) => (D.markets[m.ticker] ? ' class="click" data-i="' + i + '"' : ""), onRow: (m) => D.markets[m.ticker] && openMarket(m.ticker), empty: "No market matches the filter." });
+}
+
 function renderCashTable(M) {
   const host = $("cashTable");
   $("cashTableNote").textContent = "what each family and bot paid out and took in over the window; click a row to chart it alone" + (cashSel ? " (click it again for all)" : "");
@@ -3443,6 +3485,7 @@ function renderAll() {
   renderQuoting();
   renderCash();
   renderEvq();
+  renderDark();
   renderOpps();
   renderRisk();
   renderFillDay();

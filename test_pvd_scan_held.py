@@ -9,8 +9,9 @@ from unittest import mock
 
 _stubs = {m: sys.modules.pop(m) for m in ("incentive_mm", "kalshi_reads")
           if m in sys.modules and not getattr(sys.modules[m], "__file__", None)}
-import incentive_mm as imm  # noqa: E402,F401
 import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import incentive_mm as imm  # noqa: E402,F401
 imm_test_sandbox.install(imm)
 import pvd_scan as ps  # noqa: E402
 sys.modules.update(_stubs)

@@ -200,6 +200,18 @@ tr.det .evt tr.evmore td { color: var(--ink-2); border-bottom: 0; }
 #cashChart text.pl { fill: var(--ink-2); }
 .ctip { font-size: 12px; color: var(--ink-2); min-height: 1.45em; margin: 4px 0 0; font-variant-numeric: tabular-nums; }
 .gtag { font-size: 11px; color: var(--muted); white-space: nowrap; }
+/* dark markets (P3 of the hand-intervention study, 2026-12-03: "every dark market says why"), as the dashboard's Dark markets section */
+tr.drow { cursor: pointer; }
+tr.drow:hover td { background: var(--surface-2); }
+tr.drow:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+tr.drow td:first-child::before { content: "\25B8"; color: var(--muted); display: inline-block; width: 14px; transition: transform 0.15s; }
+tr.drow[aria-expanded="true"] td:first-child::before { transform: rotate(90deg); }
+tr.drow .et { padding-left: 14px; }
+tr.drow .tag { white-space: nowrap; }
+.dm { padding: 5px 0; border-bottom: 1px dashed var(--grid); }
+.dm:last-child { border-bottom: 0; }
+.dmh { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.dmh span:first-child { overflow-wrap: anywhere; }
 tr.more td { color: var(--ink-2); }
 footer { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 6px; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
@@ -236,6 +248,13 @@ footer { font-size: 12px; color: var(--muted); display: flex; flex-direction: co
     <p class="note" id="tiedNote"></p>
     <div class="csum" id="tiedSum"></div>
     <div class="tw"><table class="evt" id="tiedTbl"></table></div>
+  </section>
+
+  <section class="card" id="dark" aria-labelledby="darkTitle" hidden>
+    <div class="fhead"><h2 id="darkTitle">Dark markets</h2></div>
+    <div class="csum" id="darkSum"></div>
+    <p class="note" id="darkNote"></p>
+    <div class="tw"><table class="evt" id="darkTbl"></table></div>
   </section>
 
   <section class="card" aria-labelledby="famTitle">
@@ -737,8 +756,51 @@ function renderTied() {
   host.innerHTML = h + "</tbody>";
 }
 
+// Dark markets (M.dark: the dashboard's section, P3 of the hand-intervention
+// study 2026-12-03, "every dark market says why"): every market the bot
+// screened that rested nothing for 30+ min, by the reason that binds, the
+// ones that need a decision first; tap a reason for its biggest markets.
+const DOPEN = new Set();
+const cap1 = (s) => String(s || "").charAt(0).toUpperCase() + String(s || "").slice(1);
+function renderDark() {
+  const K = M.dark, el = $("dark");
+  if (!K) { el.hidden = true; return; }
+  el.hidden = false;
+  if (K.err) {
+    $("darkSum").innerHTML = "<span>Not in this build: " + esc(K.err) + "</span>";
+    $("darkNote").textContent = ""; $("darkTbl").innerHTML = "";
+    return;
+  }
+  const look = num(K.n_look);
+  $("darkSum").innerHTML = '<span class="cbig">' + fmtN(K.n_dark) + "</span><span>of the " + fmtN(K.n_screened) + " markets screened rest nothing</span>" +
+    '<div class="cparts">' + (look ? '<span class="tag warn">' + fmtN(look) + " worth a look</span>" : "<span>None worth a look.</span>") + "</div>";
+  $("darkNote").textContent = "Every market the bot screened" + (K.snap ? " at its " + ET_T.format(new Date(K.snap * 1000)) + " ET snapshot" : "") +
+    " that rested nothing for " + fmtN(K.minutes) + "+ min, by the reason that binds; the reasons that need a decision come first. Whatever the window. " +
+    "Worth a look: " + fmtUSD(num(K.look_usd) || 1) + "+/day by the bot's own estimate where the reason needs a decision. Tap a reason for its biggest markets; " +
+    "one market's whole chain: python imm_why.py TICKER on the PC.";
+  let h = '<thead><tr><th scope="col">Reason</th><th scope="col">Mkts</th><th scope="col">Est $/day</th></tr></thead><tbody>';
+  for (const g of K.groups || []) {
+    const open = DOPEN.has(g.code), top = g.top || [];
+    h += '<tr class="drow" tabindex="0" data-d="' + esc(g.code) + '" aria-expanded="' + open + '"><td>' + esc(cap1(g.label)) + " " +
+      (g.deliberate ? '<span class="gtag">by design</span>' : '<span class="tag warn">needs a look</span>') + '<div class="et">' + esc(g.fix) + "</div></td><td>" +
+      fmtN(g.n) + '</td><td class="net">' + fmtUSD(g.est) + "</td></tr>";
+    if (open) {
+      h += '<tr class="det"><td colspan="3">' + top.map((m) => '<div class="dm"><div class="dmh"><span>' + esc(m[0]) + "</span><span>" + fmtUSD(m[1]) +
+        '/day</span></div><div class="et">' + esc(m[2]) + "</div></div>").join("") +
+        (g.n > top.length ? '<div class="et">and ' + fmtN(g.n - top.length) + " more on the dashboard</div>" : "") + "</td></tr>";
+    }
+  }
+  const x = K.more;
+  if (x) h += '<tr class="more"><td>' + fmtN(x[0]) + " more reason" + (x[0] === 1 ? "" : "s") + ", by design</td><td>" + fmtN(x[1]) + "</td><td>" + fmtUSD(x[2]) + "</td></tr>";
+  $("darkTbl").innerHTML = h + "</tbody>";
+}
+function toggleDark(c) {
+  if (DOPEN.has(c)) DOPEN.delete(c); else DOPEN.add(c);
+  renderDark();
+}
+
 function renderAll() {
-  renderHead(); renderAcct(); renderHero(); renderCurve(); renderTiles(); renderCash(); renderFams();
+  renderHead(); renderAcct(); renderHero(); renderCurve(); renderTiles(); renderCash(); renderDark(); renderFams();
   $("foot").textContent = "From the IMM dashboard build of " + ET_DT.format(new Date(M.generated * 1000)) + " ET (" +
     (SRC === "live" ? "live data, refreshed on request" : "the copy built into this page") + "). Windows are ET days.";
 }
@@ -750,10 +812,21 @@ document.addEventListener("click", (e) => {
   if (cs) { cashTap(e, cs); return; }
   const s = e.target.closest("#sortseg button");
   if (s) { SORT = s.dataset.s; store("pocket.sort", SORT); renderFams(); return; }
+  const d = e.target.closest("tr.drow");
+  if (d) { toggleDark(d.dataset.d); return; }
   const r = e.target.closest("tr.frow");
   if (r) { const f = r.dataset.f; if (OPEN.has(f)) OPEN.delete(f); else OPEN.add(f); renderFams(); }
 });
 document.addEventListener("keydown", (e) => {
+  const d = e.target.closest && e.target.closest("tr.drow");
+  if (d && (e.key === "Enter" || e.key === " ")) {
+    e.preventDefault();
+    const c = d.dataset.d;
+    toggleDark(c);
+    const again = document.querySelector('tr.drow[data-d="' + CSS.escape(c) + '"]');
+    if (again) again.focus();
+    return;
+  }
   const r = e.target.closest && e.target.closest("tr.frow");
   if (r && (e.key === "Enter" || e.key === " ")) {
     e.preventDefault();

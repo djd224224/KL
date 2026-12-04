@@ -58,6 +58,9 @@ for _v in ("ALERT_EMAIL_FROM", "ALERT_EMAIL_PASSWORD"):
 
 import earnings_announcements  # noqa: E402
 import incentive_mm as imm  # noqa: E402
+import imm_info_risk  # noqa: E402  (the info-risk gate's verdicts, 2026-12-03)
+import imm_shape_join  # noqa: E402  (enroll by shape, P2 2026-12-03)
+import imm_quote_trials  # noqa: E402  (what the bot quoted before, P2 2026-12-04)
 from incentive_mm import (Alerter, ET, EVENT_OVERRIDES_FILE,  # noqa: E402
                           EVENT_START_OVERRIDES, EXTRA_ALLOW_FILE,
                           _EARNINGS_PREFIX, build_client,
@@ -538,8 +541,10 @@ def classify_series(series: str, sample_ticker: str):
     return "review", "unclassified"
 
 
-def enroll_new_series(client, dry: bool):
-    """Returns (enrolled, review) lists for the email."""
+def enroll_new_series(client, dry: bool, dash_get=None):
+    """Returns (enrolled, review) lists for the email. `dash_get()`: the IMM
+    dashboard's data object (or None), read only for a shape join (default:
+    read from the bot's status folder)."""
     load_extra_allow_series()
     imm.load_election_extra_series()
     imm.load_nfl_auto_series()
@@ -548,6 +553,8 @@ def enroll_new_series(client, dry: bool):
     imm.load_graduate_auto_series()
     imm.load_mention_auto_series()
     imm.load_politics_auto_series()
+    imm.load_quote_trials()
+    imm.load_shape_auto_series()
     seen: dict = {}
     paying: dict = {}                 # series -> every paying market ticker
     # ...and the UPCOMING programs (Jack 2026-11-12: "since we can now see
@@ -575,14 +582,41 @@ def enroll_new_series(client, dry: bool):
             cursor = resp.get("next_cursor")
             if not cursor:
                 break
+    # THE INFO-RISK GATE (Jack 2026-12-03, P1: incentive_mm, search INFO-RISK
+    # GATE): every programmed series' verdict -- one person or office decides
+    # it, when it chooses, or not -- read when due (a new series this run, a
+    # verdict over a week old a few at a time), BEFORE anything below enrolls.
+    # A failed read keeps the verdicts on file; a series never read is open.
+    newly_held: List[str] = []
+    verdicts: dict = {}
+    try:
+        verdicts, newly_held, newly_open = imm_info_risk.run_sweep(
+            client, series=list(seen), dry=dry, log=log)
+        if dry:                       # nothing written: hold them in this run only
+            imm.INFO_RISK_HELD.clear()
+            imm.INFO_RISK_HELD.update({x: v for x, v in verdicts.items()
+                                       if v.get("verdict") == imm_info_risk.HOLD})
+        else:
+            imm.load_info_risk()
+    except Exception as e:                           # noqa: BLE001
+        log(f"! info-risk sweep failed ({e!r}); the verdicts on file stand")
+        verdicts = verdicts or imm_info_risk.load_verdicts()
     enrolled, review = [], []
     additions = []
     list_only = []                    # allowed by the wave list alone (below)
+    info_held = []                    # held by the info-risk gate (Jack's weekly list)
     for s, sample in sorted(seen.items()):
         if imm.IncentiveMarketMaker._allowed(sample):
             if allowed_by_wave_list_only(sample):
                 list_only.append((s, sample))
             continue                      # already covered somewhere
+        # the INFO-RISK GATE holds it: no family file takes it (a family that
+        # already holds it keeps its row, so Jack's keep -- or an open verdict
+        # on a later read -- puts it back at once), and it waits on Jack's
+        # weekly list instead of the review email
+        if imm.info_risk_held(s) is not None and not imm.info_risk_hand_listed(s):
+            info_held.append(s)
+            continue
         # A family-suffix series the bot has not source-verified yet
         # (2026-09-22, incentive_mm.ALLOW_FAMILY_SUFFIXES): the bot's own
         # refresh admits or rejects it within the hour; classifying it here
@@ -691,6 +725,55 @@ def enroll_new_series(client, dry: bool):
                                         f"politics: {why_not}", sample))
         else:
             still_review.append((s, f"{why}; {gwhy}" if gwhy else why, sample))
+    # ENROLL BY SHAPE (P2, Jack 2026-12-03: "a new series whose category,
+    # settlement source and strike structure match an enrolled family joins
+    # it. It inherits the family's fair value, dating, size, caps, release
+    # pause and correlated group"): a series no family above took joins the
+    # one family a list admits with exactly its shape -- Kalshi's category,
+    # contract, settlement sources, frequency and strike types, read with its
+    # info-risk verdict -- when none of that family's name-keyed rules would
+    # treat it otherwise (imm_shape_join.find_sibling; its review row says
+    # why not when a sibling has its shape). A finecon sibling's series joins
+    # the finecon file; any other joins incentive_mm.SHAPE_AUTO_FILE on its
+    # sibling's guard set. IMM_SHAPE_AUTO=0: off.
+    # A series the bot quoted before is not new: no rule admits it now because
+    # a decision took it out (Jack's, or a rule's), which a join does not
+    # undo (imm_quote_trials.quoted_series, 2026-12-04: KXEIACRUDEW, cut by
+    # Jack 11/19, has its shape siblings' kind of name)
+    shape_additions: dict = {}
+    if getattr(imm, "SHAPE_AUTO", False) and still_review:
+        shapes = {x: v.get("shape") for x, v in verdicts.items()
+                  if isinstance(v, dict) and v.get("shape")}
+        quoted: Optional[dict] = None
+        dash_read = False
+        kept = []
+        for s, why, sample in still_review:
+            try:
+                sib, kind, jwhy = imm_shape_join.find_sibling(imm, s, shapes, seen)
+            except Exception as e:                   # noqa: BLE001
+                sib, kind, jwhy = None, "", f"the shape check failed ({type(e).__name__})"
+            if sib is not None:
+                if not dash_read:                    # once a run, and only for a join
+                    dash_read = True
+                    D = (dash_get or (lambda: imm_quote_trials.load_dashboard(imm.STATUS_DIR)))()
+                    quoted = imm_quote_trials.quoted_series(D) if D else None
+                if quoted is None:
+                    sib, jwhy = None, ("no dashboard read, so whether the bot quoted it before "
+                                       "is not known: asked again next run")
+                elif s in quoted:
+                    sib, jwhy = None, imm_quote_trials.quoted_why(quoted[s])
+            if sib is None:
+                kept.append((s, why if jwhy in imm_shape_join.NO_MATCH
+                             else f"{why}; shape: {jwhy}", sample))
+            elif kind == "finecon":
+                fin_additions.append(s)
+                enrolled.append((s, f"the shape of {sib}'s family -> finecon group", sample))
+            else:
+                shape_additions[s] = imm_shape_join.entry(
+                    sib, shapes[s], (verdicts.get(s) or {}).get("title") or "")
+                enrolled.append((s, f"the shape of {sib}'s family -> its guard set "
+                                    f"({imm.SHAPE_AUTO_FILE})", sample))
+        still_review = kept
     review = still_review
     # A series the wave list alone admits still joins the election family when
     # Kalshi files it under Elections (2026-11-11, w1111-statenom: the 24/7 wave
@@ -703,13 +786,17 @@ def enroll_new_series(client, dry: bool):
     # election market keeps the list's stop as its cutoff. One /series read
     # per such series per run.
     for s, sample in list_only:
-        if s in imm.ELECTION_EXCLUDE:
+        if s in imm.ELECTION_EXCLUDE or imm.info_risk_held(s) is not None:
             continue
         se = series_meta(client, s)
         if se.get("category") == "Elections" and \
                 not imm.endorsement_title(se.get("category"), se.get("title")):
             elec_additions.append(s)
             enrolled.append((s, ELECTION_LISTED_ENROLL_WHY, sample))
+    if info_held:
+        log(f"info-risk gate: {len(info_held)} paying series held out of enrollment"
+            + (f"; newly held this run: {', '.join(sorted(newly_held))}" if newly_held else "")
+            + " (python imm_info_risk.py --held)")
     if elec_additions and not dry:
         _merge_series_file(imm.election_extra_path(), elec_additions)
         log(f"election-enrolled {len(elec_additions)} Kalshi Elections "
@@ -748,6 +835,11 @@ def enroll_new_series(client, dry: bool):
         _merge_series_file(imm.mention_auto_path(), mention_additions)
         log(f"mention-enrolled {len(mention_additions)} single-event Mentions "
             f"series ({', '.join(sorted(mention_additions))}) -> {imm.mention_auto_path()}")
+    if shape_additions and not dry:
+        imm_shape_join.merge_shape_file(imm.shape_auto_path(), shape_additions)
+        log(f"shape-enrolled {len(shape_additions)} series ("
+            + ", ".join(f"{k} as {v['sibling']}" for k, v in sorted(shape_additions.items()))
+            + f") -> {imm.shape_auto_path()}")
     if politics_additions and not dry:
         _merge_series_file(imm.politics_auto_path(), politics_additions)
         log(f"politics-enrolled {len(politics_additions)} Politics series "

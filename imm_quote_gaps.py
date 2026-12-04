@@ -161,8 +161,10 @@ ARCHIVE_DIR = os.environ.get("IMM_GAPS_ARCHIVE_DIR") or imm.STATUS_DIR
 
 # _screen verdicts that mean "genuinely unquotable now" — excluded entirely
 # rather than listed as opportunities (matches STICKY_DEATH_REASONS + no_target).
+# A QUOTE trial's realtime screens too (2026-12-04): the trial's own rule.
 DEAD_REASONS = frozenset(
-    {"cutoff", "no_event_window", "closing", "program_over", "no_target"})
+    {"cutoff", "no_event_window", "closing", "program_over", "no_target",
+     "trial_undated", "trial_live_source", "trial_sources_unknown"})
 
 
 def _f(v) -> float:
@@ -604,21 +606,14 @@ def classify_and_estimate(client, bot, now_utc: datetime, archive_source: str = 
     standard ladder would earn there (bounded book reads). Each scan is
     appended to the whole-day archive (archive_scan)."""
     now_ts = now_utc.timestamp()
-    # Same hot-reload the bot does each refresh: overrides + auto-enrolled
-    # series + rain fairs + the AS test's daily picks (2026-10-27).
-    imm.load_file_event_overrides()
-    imm.load_extra_allow_series()
-    # ...and the finecon group's file (2026-11-01): without it the nine Carbon
-    # Arc arrays the family watch enrolled there read "not in allowlist"
-    imm.load_finecon_extra_series()
-    # ...and the Vercel family's discovered series (2026-11-13)
-    if hasattr(imm, "load_vercel_series"):
-        imm.load_vercel_series()
-        if hasattr(imm, "load_crypto_open_series"):
-            imm.load_crypto_open_series()   # the crypto open family (2026-11-13)
-    imm.load_rain_fair()
-    if hasattr(imm, "load_astest_picks"):
-        imm.load_astest_picks()
+    # The same hot-reload the bot does each refresh, by its own list
+    # (imm.reload_hot_files, 2026-12-03). This file kept a copy that grew one
+    # loader at a time -- the AS test's daily picks (10/27), the finecon file
+    # (11/01: nine Carbon Arc arrays read "not in allowlist"), the Vercel and
+    # crypto open families (11/13) -- and still lacked the fair writers'
+    # series lists (weekend rain days, snow days, weekday precipitation,
+    # resorts, KXHIGH cities) and the named events' news file.
+    imm.reload_hot_files(now_utc)
 
     state = load_json(STATE_PATH)
     status = load_json(STATUS_PATH)
