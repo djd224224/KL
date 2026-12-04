@@ -2549,6 +2549,11 @@ class TestFallbackDateResearch(unittest.TestCase):
 
     EV = "KXBELGRADEMAYOR-28JUN30"
 
+    def setUp(self):
+        p = mock.patch.object(fw, "DATE_RESEARCH", True)    # off by default (the landing review)
+        p.start()
+        self.addCleanup(p.stop)
+
     def _gaps(self):
         with mock.patch.dict(imm._config_gaps, clear=True), \
                 mock.patch.object(imm, "_write_config_gaps", lambda: None):
@@ -2576,6 +2581,21 @@ class TestFallbackDateResearch(unittest.TestCase):
             fw.imm.EVENT_START_OVERRIDES[self.EV] = datetime(2028, 6, 1, 18, tzinfo=timezone.utc)
             self.assertEqual(fw.live_gaps(gaps), {})
             self.assertTrue(fw.target_fixed(tgt))
+
+    def test_off_by_default_the_gap_alerts_instead(self):
+        # the landing review (12/04): research's answer is a start on file, which
+        # wins over the rules a ticker date carries -- off until it writes a date
+        gaps = self._gaps()
+        with mock.patch.object(fw, "DATE_RESEARCH", False), \
+                mock.patch.object(fw.ieo, "discover_broadcast_mention_events", lambda c, now: []), \
+                mock.patch.object(fw.imm, "load_file_event_overrides", lambda: 0), \
+                mock.patch.dict(fw.imm.EVENT_START_OVERRIDES, {}, clear=True):
+            t = fw.research_targets(None, gaps, datetime.now(timezone.utc), dry=True,
+                                    date_events={self.EV: {"series": "KXBELGRADEMAYOR"}})
+            self.assertNotIn(f"gap:{self.EV}", t)
+            self.assertEqual(sorted(fw.live_gaps(gaps)), [self.EV])     # it stays a live gap
+        src = open(fw.__file__, encoding="utf-8").read()
+        self.assertIn('DATE_RESEARCH = os.environ.get("IMM_WATCH_DATE_RESEARCH", "0") == "1"', src)
 
 
 class TestUpcomingAlerts(unittest.TestCase):
@@ -2649,7 +2669,11 @@ class TestUpcomingAlerts(unittest.TestCase):
 
     def test_an_undated_dark_upcoming_event_is_researched_before_it_alerts(self):
         # P6 (Jack 2026-12-04; the proposal: "a cutoff at or before its program
-        # start triggers research instead of an email")
+        # start triggers research instead of an email"); off by default since
+        # the landing review (12/04), on here
+        p = mock.patch.object(fw, "DATE_RESEARCH", True)
+        p.start()
+        self.addCleanup(p.stop)
         ev = "KXTWNOMKMT-27DEC31"
         rows = [dict(self._row(ev + "-HYH", "no", "cutoff at or before the start"),
                      cutoff_src="ticker?"),
@@ -2951,9 +2975,12 @@ class TestQuoteTrials(unittest.TestCase):
         start, end = now - timedelta(days=3), now + timedelta(days=60)
         self.programs = {t: {"dollars_per_day": self.POOL[s], "start": start, "end": end,
                              "target": 1000.0, "df": 0.5} for s, t in self.TICK.items()}
+        # Kalshi's expiration backs each ticker date (a trial quotes only on a
+        # corroborated ticker date, a row or a start: the landing review 12/04)
         self.markets = {s: [{"ticker": t, "event_ticker": t.rsplit("-", 1)[0], "status": "active",
                              "open_time": (now - timedelta(days=3)).isoformat(),
                              "close_time": (now + timedelta(days=60)).isoformat(),
+                             "expected_expiration_time": "2027-01-31T20:00:00Z",
                              "yes_bid_dollars": "0.40", "yes_ask_dollars": "0.44"}]
                         for s, t in self.TICK.items()}
         self.verdicts = {s: {"v": ir.VERSION, "rules": ir.RULES, "shape": {}, "title": s,
@@ -3002,7 +3029,7 @@ class TestQuoteTrials(unittest.TestCase):
         imm.QUOTE_TRIAL_SERIES.clear()
         imm._quote_trials_state["mtime"] = 0.0
 
-    EMPTY = {"day_fields": ["rew", "pnl", "cr", "cs"], "days": {}}
+    EMPTY = {"day_fields": ["rew", "pnl", "cr", "cs"], "days": {}, "generated": NOW - 600}
 
     def _pass(self, state, dry=False, D=None, now=None, na=None):
         self.dash_reads = 0
@@ -3036,6 +3063,43 @@ class TestQuoteTrials(unittest.TestCase):
         n = len(self.reads)
         self.assertEqual(self._pass(state, now=self.NOW + 3600)[0], {"KXZQDATED"})
         self.assertEqual(len(self.reads), n)
+
+    def test_an_unreadable_trial_file_changes_nothing(self):
+        # the landing review (12/04): read as empty, this run's save would write
+        # over every trial's record
+        p = self.qtr.path(imm.STATUS_DIR)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write('{"series": [1, 2]}')
+        on, notes = self._pass({})
+        self.assertEqual(on, set())
+        self.assertTrue(any("will not read" in n for n in notes), notes)
+        with open(p, encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"series": [1, 2]}')
+
+    def test_a_stale_dashboard_checks_no_budget_and_a_day_unchecked_pauses(self):
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": {
+            "call": "QUOTE", "since": "2026-12-01T17:00:00+00:00", "budget": 100.0,
+            "state": "on", "title": "Zq"}})
+        state = {"trial_budget_at": self.NOW - 30 * 3600}
+        stale = dict(self.EMPTY, generated=self.NOW - 5 * 3600)
+        on, notes = self._pass(state, D=stale, na={})
+        self.assertTrue(any("5.0h old" in n for n in notes), notes)
+        e = self.qtr.load(imm.STATUS_DIR)["KXZQDATED"]
+        self.assertEqual(e["state"], "paused")             # 30h unchecked > 24h
+        self.assertEqual(on, set())
+        # a fresh dashboard checks it again: back on its budget
+        on, notes = self._pass(state, na={})
+        self.assertEqual(self.qtr.load(imm.STATUS_DIR)["KXZQDATED"]["state"], "on")
+        self.assertIn("QUOTE trial resumed KXZQDATED: its budget is checked again", notes)
+        self.assertEqual(state["trial_budget_at"], self.NOW)
+
+    def test_a_series_another_guard_set_would_take_is_not_trialled(self):
+        with mock.patch.object(imm, "trial_guard_conflict",
+                               lambda s_: "KXSUEZWEEKLY" if s_ == "KXZQDATED" else None):
+            on, notes = self._pass({})
+        self.assertEqual(on, set())
+        self.assertTrue(any(n.startswith("QUOTE trial not started KXZQDATED: another guard set "
+                                         "would take it (KXSUEZWEEKLY)") for n in notes), notes)
 
     def test_a_series_the_bot_quoted_before_is_not_trialled(self):
         # no rule admits it now because a decision took it out (KXEIACRUDEW,

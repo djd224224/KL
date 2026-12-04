@@ -119,13 +119,34 @@ def path(status_dir: str) -> str:
     return os.path.join(status_dir, FILE)
 
 
-def load(status_dir: str) -> Dict[str, dict]:
+def load_checked(status_dir: str) -> Optional[Dict[str, dict]]:
+    """The trials on file: {} with no file, None when the file is there but
+    will not read or is not in its shape. A caller about to save changes
+    nothing on None: a save writes only its own entries, over every trial's
+    record (landing review 2026-12-04)."""
     try:
         with open(path(status_dir), encoding="utf-8") as f:
             data = json.load(f) or {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("series") or {}, dict):
+        return None
     return {str(k): v for k, v in (data.get("series") or {}).items() if isinstance(v, dict)}
+
+
+def load(status_dir: str) -> Dict[str, dict]:
+    """The trials on file, {} when there are none or the file will not read."""
+    return load_checked(status_dir) or {}
+
+
+def since_ts(e: dict) -> float:
+    """A trial's start (epoch), 0 when it does not parse."""
+    try:
+        return datetime.fromisoformat(str(e.get("since") or "")).timestamp()
+    except ValueError:
+        return 0.0
 
 
 def save(status_dir: str, trials: Dict[str, dict]) -> None:
@@ -192,6 +213,31 @@ def score(D: dict, series: str, since_iso: str, until: date) -> dict:
             "rew": sum(r[2] for r in rows), "pnl": sum(r[3] for r in rows)}
 
 
+def trial_total(D: dict, series: str, e: dict, today) -> Tuple[float, int]:
+    """(the trial's net since its start, days counted): each day the dashboard
+    holds, else the trial's own ledger. Every complete day the dashboard shows
+    is kept in e["ledger"], so a loss never ages out of the dashboard's 30
+    days -- the budget is from the start (landing review 2026-12-04). Changes
+    `e` in place: the caller saves."""
+    sc = score(D, series, e.get("since"), today)
+    held = set((D.get("days") or {}).keys())
+    led = e.get("ledger") if isinstance(e.get("ledger"), dict) else {}
+    tot = 0.0
+    for d, net, _rew, _pnl in sc["days"]:
+        k = d.isoformat()
+        if k in held:
+            if d < today:
+                led[k] = round(float(net), 2)
+            tot += float(net)
+        else:
+            try:
+                tot += float(led.get(k) or 0.0)
+            except (TypeError, ValueError):
+                pass
+    e["ledger"] = led
+    return tot, sc["n"]
+
+
 def budget_stops(D: dict, trials: Dict[str, dict], now_utc: datetime) -> List[str]:
     """Stop each "on" trial whose net since its start (today's partial day
     included) is at or below -its budget; the series stopped. Changes
@@ -202,11 +248,11 @@ def budget_stops(D: dict, trials: Dict[str, dict], now_utc: datetime) -> List[st
         if e.get("state") != "on":
             continue
         budget = float(e.get("budget") or LOSS_USD)
-        sc = score(D, s, e.get("since"), today)
-        if sc["n"] and sc["total"] <= -budget:
+        tot, n = trial_total(D, s, e, today)
+        if n and tot <= -budget:
             e["state"] = "stopped"
             e["stopped_at"] = now_utc.isoformat(timespec="seconds")
-            e["stopped_why"] = (f"lost ${-sc['total']:,.2f} since {e.get('since', '')[:10]} "
+            e["stopped_why"] = (f"lost ${-tot:,.2f} since {e.get('since', '')[:10]} "
                                 f"(budget ${budget:,.0f})")
             out.append(s)
     return out

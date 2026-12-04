@@ -165,3 +165,25 @@ class TestShapeFile(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLandingReviewMerge(unittest.TestCase):
+    """The 12/04 landing review: a shape file that will not read is left as it
+    is, never written over with this run's joins alone."""
+
+    def test_merge_refuses_a_broken_file_and_creates_a_missing_one(self):
+        import tempfile
+        import shutil
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "shape_auto_series.json")
+        sj.merge_shape_file(p, {"KXA": {"sibling": "KXB"}})
+        with open(p, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["series"], {"KXA": {"sibling": "KXB"}})
+        for bad in ("{not json", '{"series": [1]}', "[1]"):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(bad)
+            with self.assertRaises(ValueError):
+                sj.merge_shape_file(p, {"KXC": {"sibling": "KXB"}})
+            with open(p, encoding="utf-8") as f:
+                self.assertEqual(f.read(), bad)

@@ -76,19 +76,52 @@ def steps_path() -> str:
     return os.environ.get("IMM_SIZE_STEPS_FILE") or os.path.join(status_dir(), STEPS_NAME)
 
 
+class Unreadable(Exception):
+    """A ceilings or steps file that is there but will not read, or is not in its
+    shape: the pass steps nothing and saves nothing (landing review 2026-12-04 --
+    read as empty, a corrupt steps file would drop every family's step and hold
+    and step them up again)."""
+
+
 def _load(path: str) -> dict:
+    """The JSON object at `path`; {} with no file; Unreadable otherwise."""
     try:
         with open(path, encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as e:
+        raise Unreadable(f"{path} will not read ({e})") from e
+    if not isinstance(d, dict):
+        raise Unreadable(f"{path} is not a JSON object")
+    return d
+
+
+def steps_off() -> Optional[str]:
+    """Why no family steps: IMM_SIZE_STEPS=0 here or in the bot's live launcher
+    (its $ProbeEnv, imm_launcher_env), else None. With the bot ignoring the file
+    a step would be registered that never took effect (landing review 2026-12-04)."""
+    off = ("0", "off", "false", "no")
+    v = os.environ.get("IMM_SIZE_STEPS")
+    if v is not None and v.strip().lower() in off:
+        return "IMM_SIZE_STEPS=0 here"
+    try:
+        import imm_launcher_env
+        v = imm_launcher_env.launcher_env().get("IMM_SIZE_STEPS")
+    except Exception:            # noqa: BLE001 -- no launcher to read: this env decides
+        v = None
+    if v is not None and str(v).strip().lower() in off:
+        return "IMM_SIZE_STEPS=0 in the bot's launcher"
+    return None
 
 
 def load_ceilings() -> Dict[str, float]:
     """{key: size ceiling} for every key whose "size" is a number over 1."""
     out: Dict[str, float] = {}
-    for k, e in ((_load(ceilings_path()).get("ceilings") or {}) or {}).items():
+    table = _load(ceilings_path()).get("ceilings") or {}
+    if not isinstance(table, dict):
+        raise Unreadable(f"{ceilings_path()}: \"ceilings\" is not an object")
+    for k, e in table.items():
         if not isinstance(e, dict):
             continue
         try:
@@ -103,7 +136,9 @@ def load_ceilings() -> Dict[str, float]:
 def load_steps() -> dict:
     d = _load(steps_path())
     fams = d.get("families")
-    return {"families": fams if isinstance(fams, dict) else {}}
+    if fams is not None and not isinstance(fams, dict):
+        raise Unreadable(f"{steps_path()}: \"families\" is not an object")
+    return {"families": fams or {}}
 
 
 def save_steps(d: dict) -> None:
@@ -279,12 +314,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--dry", action="store_true")
     a = ap.parse_args(argv)
     rv.configure()
-    if a.cmd == "show":
-        return cmd_show()
-    if a.cmd == "rearm":
-        return cmd_rearm(a.family)
-    for ln in run(dry=a.dry):
-        print(("DRY " if a.dry else "") + ln)
+    off = steps_off()
+    if a.cmd == "run" and off:
+        print(f"no step taken: {off}")
+        return 0
+    try:
+        if a.cmd == "show":
+            return cmd_show()
+        if a.cmd == "rearm":
+            return cmd_rearm(a.family)
+        for ln in run(dry=a.dry):
+            print(("DRY " if a.dry else "") + ln)
+    except Unreadable as e:
+        print(f"! {e} -- nothing stepped, nothing saved; fix the file")
+        return 1
     return 0
 
 

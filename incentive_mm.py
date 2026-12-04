@@ -3879,6 +3879,8 @@ def size_step_mult(series: str) -> float:
     SIZE_STEPS_FILE, at most its "size" ceiling; 1.0 with no step, no ceiling or the switch off."""
     if not SIZE_STEPS:
         return 1.0
+    if globals().get("quote_trial_series", lambda s_: False)(series):
+        return 1.0      # a QUOTE trial is x1: no family step (landing review 2026-12-04)
     fams = _hot_json(globals().get("SIZE_STEPS_FILE"), _size_steps).get("families") or {}
     if not isinstance(fams, dict) or not fams:
         return 1.0
@@ -3963,6 +3965,17 @@ def event_cap_contracts(event_ticker: str) -> float:
     if ceil_ <= cap:
         return cap
     return max(cap, min(event_size_room(event_ticker), ceil_))
+
+
+def event_cap_most(event_ticker: str) -> float:
+    """The most event_cap_contracts can give `event_ticker`: the room at its
+    ceiling. What an offline reader (no programmed strikes: the room reads 0)
+    judges a position against -- one built while the room was up holds past
+    the family's cap by design (landing review 2026-12-04)."""
+    cap, own = _event_cap_static(event_ticker)
+    if own or not EVENT_ROOM_SIZE:
+        return cap
+    return max(cap, event_room_ceiling(series_of(event_ticker)))
 
 
 def event_cap_static(event_ticker: str) -> float:
@@ -14124,6 +14137,8 @@ QUOTE_TRIAL_PARENT = "KXQUOTETRIAL"
 SERIES_OVERRIDES[QUOTE_TRIAL_PARENT] = replace(
     SERIES_OVERRIDES[SCAN_GRADUATE_ARCHETYPE], size_mult=None)
 QUOTE_TRIAL_SERIES: Dict[str, dict] = {}                # series -> its "on" entry
+# the cutoff sources a trial market is never quoted on (quote_trial_screen)
+QUOTE_TRIAL_UNBUFFERED_SRCS = ("occurrence", "expiration", "ticker?", "earnings lead", "none")
 _quote_trials_state = {"mtime": 0.0}
 
 
@@ -14145,8 +14160,14 @@ def load_quote_trials() -> int:
     try:
         with open(quote_trials_path(), encoding="utf-8") as f:
             data = json.load(f) or {}
+        if not isinstance(data, dict) or not isinstance(data.get("series") or {}, dict):
+            raise ValueError('not {"series": {...}}')
     except (OSError, ValueError) as e:
-        log(f"[IMM] ! quote trials file unreadable: {e}")
+        # a file that will not read or is not in its shape (a hand edit): the
+        # members stand as they were, read again when it changes. Never a
+        # raise: this runs at import, where one stops the bot starting
+        # (landing review 2026-12-04)
+        log(f"[IMM] ! quote trials file unreadable: {e}; the members stand")
         return 0
     fresh: Dict[str, dict] = {}
     for s, e in (data.get("series") or {}).items():
@@ -14210,6 +14231,12 @@ def quote_trial_screen(meta, entry: Optional[dict] = None) -> Optional[str]:
     e = entry if entry is not None else (QUOTE_TRIAL_SERIES.get(meta.series) or {})
     if SCAN_REQUIRE_DATED and meta.cutoff is None:
         return "trial_undated"
+    if getattr(meta, "cutoff_src", None) in QUOTE_TRIAL_UNBUFFERED_SRCS:
+        # trial_unbuffered: a cutoff AT Kalshi's occurrence or expiration (no
+        # buffer: orders rest to the release minute), an uncorroborated ticker
+        # date or an undated call's lead -- an unreviewed series quotes only
+        # on its ticker's day, a row or a start (landing review 2026-12-04)
+        return "trial_unbuffered"
     sources = e.get("sources")
     if not isinstance(sources, list):
         return "trial_sources_unknown"
@@ -14269,8 +14296,11 @@ def load_shape_auto_series() -> int:
     try:
         with open(shape_auto_path(), encoding="utf-8") as f:
             data = json.load(f) or {}
+        if not isinstance(data, dict) or not isinstance(data.get("series") or {}, dict):
+            raise ValueError('not {"series": {...}}')
     except (OSError, ValueError) as e:
-        log(f"[IMM] ! shape auto file unreadable: {e}")
+        # (never a raise: this runs at import -- see load_quote_trials)
+        log(f"[IMM] ! shape auto file unreadable: {e}; the members stand")
         return 0
     rows = data.get("series") or {}
     fresh: Dict[str, str] = {}
@@ -15066,6 +15096,19 @@ def load_info_risk() -> int:
         log(f"[IMM] ! info-risk gate: {paths[0] if verdicts is None else paths[1]} "
             f"will not read; the last verdicts and keeps stand")
         return 0
+    if verdicts and mt[1] is None:
+        # NO KEEP FILE, NO GATE (landing review 2026-12-04): Jack's keeps live
+        # only there (KXPRESRUN, KXPRESRUNBOTH2, KXUSSENRUN, 12/03), and the
+        # sweep writes verdicts, never keeps -- a verdict file without them (a
+        # run-logs reset, a deploy that copied the verdicts first) would pull
+        # his pilots. Nothing is held until the keep file is there.
+        if not _info_risk_state.get("unarmed"):
+            log(f"[IMM] ! info-risk gate NOT ARMED: {paths[1]} is missing (Jack's "
+                f"keeps); nothing is held until it is there")
+        _info_risk_state["unarmed"] = True
+        verdicts = {}
+    else:
+        _info_risk_state["unarmed"] = False
     _info_risk_state["mtimes"] = mt
     held = {s: v for s, v in verdicts.items() if str(v.get("verdict") or "") == "hold"}
     keep = set(keeps)
@@ -16407,6 +16450,40 @@ FAMILY_OVERRIDE_PARENTS = (
 _family_override_warned: Set[str] = set()
 
 
+def trial_guard_conflict(series: str) -> Optional[str]:
+    """The guard set other than the trial's that `series` would take as a QUOTE
+    trial member (ensure_family_override's order), else None. On another
+    family's guard set a trial skips its own screens and its markets-an-event
+    limit and takes that family's size (quote_trial_rules), so the family
+    watch starts no such trial (landing review 2026-12-04)."""
+    ov = SERIES_OVERRIDES.get(series)
+    if ov is not None and ov != SERIES_OVERRIDES.get(QUOTE_TRIAL_PARENT):
+        return "its own guard set"
+    if SHAPE_AUTO and SHAPE_AUTO_SERIES.get(series):
+        return f"its shape sibling {SHAPE_AUTO_SERIES[series]}"
+    for kind, pat, parent in FAMILY_OVERRIDE_PARENTS:
+        if parent == QUOTE_TRIAL_PARENT:
+            return None
+        try:
+            if kind == "prefix":
+                hit = series.startswith(pat)
+            elif kind == "pattern":
+                hit = bool(pat.fullmatch(series))
+            elif kind == "family_suffix":
+                hit = series.endswith(pat) and not (
+                    FAMILY_SOURCE_CHECK and family_verdict(series) is False)
+            elif kind == "predicate":
+                hit = bool(pat(series))
+            else:
+                hit = series.endswith(pat) and (series in ALLOW_SERIES
+                                                or series in EXTRA_ALLOW_SERIES)
+        except Exception:       # noqa: BLE001 -- a rule that cannot say claims it
+            hit = True
+        if hit:
+            return parent
+    return None
+
+
 def ensure_family_override(series: str) -> None:
     if series in SERIES_OVERRIDES:
         return
@@ -17030,6 +17107,8 @@ def yield_size_eligible(series: str) -> bool:
         return False       # the OpenRouter share family stays x1 (2026-10-03)
     if scan_graduate_series(series):
         return False       # open-scan graduates keep the scan's size (2026-10-03)
+    if globals().get("quote_trial_series", lambda s_: False)(series):
+        return False       # a QUOTE trial stays x1 (landing review 2026-12-04)
     if series in FINECON_SERIES or series in FINECON_FAMILY:
         return False
     # a family multiplier, or a hand-tuned ladder / cap / quote-all spec
@@ -24236,6 +24315,10 @@ def series_side_mults(series: str) -> Tuple[float, float]:
     (1.0, 1.0)."""
     if series in SIDE_MULT_SERIES:
         return SIDE_MULT_SERIES[series]
+    if globals().get("quote_trial_series", lambda s_: False)(series):
+        # a QUOTE trial is x1 a side: no family lean -- its family's record is
+        # the call's evidence, not its size (landing review 2026-12-04)
+        return (1.0, 1.0)
     # the TRUMPSAY group quotes flat (Jack 2026-11-01: "Flat 20 a side", over
     # Other mentions' 0.75 / 1.5 lean; see TWK_SAY_SERIES) -- and so does an
     # election night session (ENS_SERIES, Jack 2026-11-03: "Yes, all at 20")
@@ -31534,6 +31617,16 @@ FALLBACK_CUTOFF_RULE = os.environ.get("IMM_FALLBACK_CUTOFF_RULE", "1") == "1"
 FALLBACK_CUTOFF_FILE = os.path.join(STATUS_DIR, "cutoff_fallback_seen.json")
 FALLBACK_GAP_MARK = "is its ticker-date fallback"   # imm_family_watch.gap_kind: "date"
 FALLBACK_STOOD_DOWN_SRC = "unknown:its ticker-date fallback, unverified past one refresh"
+# THE BREAKER (landing review 2026-12-04): Kalshi's expected expiration is what
+# corroborates a ticker date. If it goes missing for many events at once (a
+# field renamed or dropped), every ticker-dated event would read
+# uncorroborated and stand down after one refresh (the 12/04 selection: 425
+# markets in 89 events). A refresh where at least FALLBACK_BREAKER_MIN dated
+# events and more than FALLBACK_BREAKER_SHARE of all of them read
+# uncorroborated is a data fault: the next refresh stands none down (the
+# ticker dates rule, as before P6) and says so, until the share falls back.
+FALLBACK_BREAKER_SHARE = _env_float("IMM_FALLBACK_BREAKER_SHARE", 0.25)
+FALLBACK_BREAKER_MIN = int(_env_float("IMM_FALLBACK_BREAKER_MIN", 20))
 _FALLBACK_FILE_IO = __name__ == "__main__"   # only the live bot reads and writes the file
 
 
@@ -31548,18 +31641,37 @@ class FallbackCutoffs:
         self.seen: Dict[str, float] = {}
         self.met: Set[str] = set()
         self.dirty = False
+        self.dated: Set[str] = set()      # this refresh: events on a corroborated ticker date
+        self.undated: Set[str] = set()    # ... and on an uncorroborated one (THE BREAKER)
+        self.tripped = False
         if path:
             try:
                 with open(path, encoding="utf-8") as f:
                     data = json.load(f) or {}
+                lo, hi = 1.5e9, time.time() + 86400.0
                 for ev, ts in (data.get("events") or {}).items():
-                    self.seen[str(ev)] = float(ts)
+                    ts = float(ts)
+                    # a sighting that is no time (NaN, inf, a typo) is none:
+                    # gate() formats it, and a raise there would stop every
+                    # refresh (landing review 2026-12-04)
+                    if math.isfinite(ts) and lo <= ts <= hi:
+                        self.seen[str(ev)] = ts
             except (OSError, ValueError, TypeError, AttributeError):
                 pass
 
     def begin(self) -> None:
         """A universe refresh starts: no event met yet."""
         self.met.clear()
+        self.dated.clear()
+        self.undated.clear()
+
+    def saw(self, event_ticker: str, src: str) -> None:
+        """THE BREAKER's count: an event this refresh read on a ticker date,
+        corroborated (CUTOFF_SRC_TICKER) or not (CUTOFF_SRC_FALLBACK)."""
+        if src == CUTOFF_SRC_TICKER:
+            self.dated.add(event_ticker)
+        elif src == CUTOFF_SRC_FALLBACK:
+            self.undated.add(event_ticker)
 
     def end(self, ok: bool) -> None:
         """A refresh that built candidates is done: forget the events it did
@@ -31567,6 +31679,17 @@ class FallbackCutoffs:
         disk. A refresh that failed forgets nothing."""
         if not ok:
             return
+        n_un = len(self.undated)
+        n_all = len(self.dated | self.undated)
+        trip = (n_un >= FALLBACK_BREAKER_MIN and n_all > 0
+                and n_un > FALLBACK_BREAKER_SHARE * n_all)
+        if trip:
+            log(f"[IMM] ! FALLBACK CUTOFFS BREAKER: {n_un} of {n_all} ticker-dated events "
+                f"read no Kalshi expiration that backs their date -- a data fault, not "
+                f"{n_un} bad dates; none stands down while it lasts")
+        elif self.tripped:
+            log(f"[IMM] FALLBACK CUTOFFS BREAKER reset: {n_un} of {n_all} uncorroborated")
+        self.tripped = trip
         for ev in [ev for ev in self.seen if ev not in self.met]:
             del self.seen[ev]
             self.dirty = True
@@ -31595,6 +31718,16 @@ class FallbackCutoffs:
         if first is None:
             first = self.seen[event_ticker] = float(refresh_ts)
             self.dirty = True
+        try:
+            self._gap(series, event_ticker, first, expected_expiration)
+        except Exception as e:      # noqa: BLE001 -- a message never stops the refresh
+            log(f"[IMM] ! fallback cutoff note for {event_ticker} failed: {e!r}")
+        if FALLBACK_CUTOFF_RULE and not self.tripped and first < float(refresh_ts):
+            return RELEASE_GUARD_UNKNOWN
+        return cutoff
+
+    def _gap(self, series: str, event_ticker: str, first: float,
+             expected_expiration: Optional[datetime]) -> None:
         td = parse_event_date(event_ticker)
         exp = (f"{expected_expiration:%Y-%m-%d %H:%MZ}" if expected_expiration is not None
                else "none")
@@ -31608,9 +31741,6 @@ class FallbackCutoffs:
                     f"until then" if td is not None else
                     f"{event_ticker}'s cutoff {FALLBACK_GAP_MARK} and nothing "
                     f"corroborates it -- research dates it")
-        if FALLBACK_CUTOFF_RULE and first < float(refresh_ts):
-            return RELEASE_GUARD_UNKNOWN
-        return cutoff
 
 
 _fallback_file_state: Dict[str, object] = {"mtime": None, "events": {}}
@@ -43373,6 +43503,7 @@ class IncentiveMarketMaker:
                     _occ = parse_iso_utc(m.get("occurrence_datetime", ""))
                     _exp = parse_iso_utc(m.get("expected_expiration_time", ""))
                     cutoff, _csrc = trade_cutoff_source(event_ticker, _occ, _exp)
+                    self._fallback.saw(event_ticker, _csrc)       # THE BREAKER's count
                     # NO-CUTOFF MENTION CLASS (see MENTION_NO_CUTOFF_GATE):
                     # this branch IS "no derivable start" — the resolver had
                     # nothing and the cutoff above is the ticker-date

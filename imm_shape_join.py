@@ -332,19 +332,25 @@ def find_sibling(imm, series: str, shapes: Dict[str, dict],
 
 
 def merge_shape_file(path: str, joins: Dict[str, dict]) -> None:
-    """Add {series: entry} to SHAPE_AUTO_FILE's "series", atomically."""
+    """Add {series: entry} to SHAPE_AUTO_FILE's "series", atomically. A file
+    that is there but will not read (or is not in its shape) raises ValueError
+    and is left as it is: read as empty, the joins on file would be written
+    over (landing review 2026-12-04)."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f) or {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         data = {}
+    if not isinstance(data, dict) or not isinstance(data.get("series") or {}, dict):
+        raise ValueError(f"{path} is not {{\"series\": {{...}}}}: left as it is")
     cur = dict(data.get("series") or {})
     cur.update(joins)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"series": dict(sorted(cur.items()))}, f, indent=1)
-    os.replace(tmp, path)
+    from replace_retry import replace_retry
+    replace_retry(tmp, path)         # the bot may be reading it (Windows)
 
 
 def entry(sibling: str, shape: dict, title: str, now: Optional[datetime] = None) -> dict:

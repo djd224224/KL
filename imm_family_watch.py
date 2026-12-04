@@ -1144,6 +1144,11 @@ def model_gap_call(g: dict, track: Dict[str, dict]) -> Tuple[str, str]:
 TRIAL_RECALL_H = 24.0
 TRIAL_BUDGET_EVERY_H = float(os.environ.get("IMM_QUOTE_TRIAL_BUDGET_EVERY_H", "2"))
 TRIAL_MAX_ON = int(os.environ.get("IMM_QUOTE_TRIAL_MAX_ON", "10"))
+# the budget reads only a dashboard built in the last TRIAL_DASH_MAX_AGE_H; a
+# trial whose budget no run has checked for TRIAL_BUDGET_STALE_H pauses (out of
+# the book, positions ride) until a check runs again (landing review 2026-12-04)
+TRIAL_DASH_MAX_AGE_H = float(os.environ.get("IMM_QUOTE_TRIAL_DASH_MAX_AGE_H", "3"))
+TRIAL_BUDGET_STALE_H = float(os.environ.get("IMM_QUOTE_TRIAL_BUDGET_STALE_H", "24"))
 TRIAL_META_DAYS = 7.0
 TRIAL_CALLS = ("QUOTE", "QUOTE WITH CARE")
 
@@ -1294,19 +1299,46 @@ def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
         return set(), []
     now_ts = time.time() if now_ts is None else now_ts
     now = datetime.fromtimestamp(now_ts, timezone.utc)
-    trials = qtr.load(imm.STATUS_DIR)
+    trials = qtr.load_checked(imm.STATUS_DIR)
+    if trials is None:
+        # there but unreadable: change nothing -- a save would write this run's
+        # entries over every trial's record; the bot keeps its last good members
+        # (landing review 2026-12-04)
+        return set(), [f"! QUOTE trials: {qtr.path(imm.STATUS_DIR)} will not read -- no "
+                       f"budget checked, no trial started or saved; fix the file"]
     notes: List[str] = []
     changed = False
-    if any(e.get("state") == "on" for e in trials.values()) and \
+    if any(e.get("state") in ("on", "paused") for e in trials.values()) and \
             now_ts - float(state.get("trial_budget_at") or 0) >= TRIAL_BUDGET_EVERY_H * 3600:
         D = dash_get()
-        if D is None:
-            notes.append("! QUOTE trials: no dashboard, the budgets are not checked this run")
+        age_h = ((now_ts - float(D.get("generated") or 0)) / 3600.0
+                 if isinstance(D, dict) else None)
+        if D is None or age_h is None or age_h > TRIAL_DASH_MAX_AGE_H:
+            notes.append("! QUOTE trials: " + ("no dashboard" if D is None else
+                                               f"the dashboard is {age_h:,.1f}h old")
+                         + ", the budgets are not checked this run")
         else:
+            for s_, e in trials.items():
+                if e.get("state") == "paused":
+                    e["state"] = "on"            # checked again: back on its budget
+                    e.pop("paused_why", None)
+                    notes.append(f"QUOTE trial resumed {s_}: its budget is checked again")
             for s_ in qtr.budget_stops(D, trials, now):
                 notes.append(f"QUOTE trial stopped {s_}: {trials[s_]['stopped_why']}")
-                changed = True
+            changed = True                       # the ledgers, and any stop
             state["trial_budget_at"] = now_ts
+    # UNCHECKED, NOT QUOTED (landing review 2026-12-04): no budget check for
+    # TRIAL_BUDGET_STALE_H (no fresh dashboard, failed runs) pauses a trial
+    for s_, e in trials.items():
+        if e.get("state") != "on":
+            continue
+        ref = max(float(state.get("trial_budget_at") or 0), qtr.since_ts(e))
+        if now_ts - ref > TRIAL_BUDGET_STALE_H * 3600:
+            e["state"] = "paused"
+            e["paused_why"] = (f"its budget unchecked for {TRIAL_BUDGET_STALE_H:g}h "
+                               f"(no fresh dashboard)")
+            notes.append(f"! QUOTE trial paused {s_}: {e['paused_why']}")
+            changed = True
     calls = state.setdefault("trial_calls", {})
     due = [s_ for s_ in sorted(not_allowed, key=lambda x: (-float(not_allowed[x] or 0), x))
            if s_ not in trials
@@ -1365,6 +1397,14 @@ def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
                     call, why = "DON'T QUOTE", "the info-risk gate holds it (read now)"
         if call in TRIAL_CALLS and not trial_admits(s_, (paying.get(s_) or [""])[0]):
             call, why = "OUT", "the bot would not quote it as a trial (a block or a pause)"
+        if call in TRIAL_CALLS:
+            # on another family's guard set a trial would take that family's
+            # size and skip the trial's screens (landing review 2026-12-04)
+            _gc = imm.trial_guard_conflict(s_)
+            if _gc:
+                call, why = "OUT", (f"another guard set would take it ({_gc}): that "
+                                    f"family's size, none of the trial's screens")
+                notes.append(f"QUOTE trial not started {s_}: {why}")
         entry = {}
         if call in TRIAL_CALLS:
             src = trial_sources(client, s_, state, now_ts)
@@ -1973,6 +2013,14 @@ def _research_gave_up(r: dict) -> bool:
 # has given up. An entry lapses DATE_RESEARCH_KEEP_H after the pass last saw
 # the event dark (dated since, its program started, or gone).
 DATE_RESEARCH_KEEP_H = float(os.environ.get("IMM_WATCH_DATE_RESEARCH_KEEP_H", "6"))
+# OFF by default (landing review 2026-12-04): research's answer is a START on
+# file, and a start wins over every rule trade_cutoff_source puts on a ticker
+# date -- the event-day hour (the Treasuries' 07:30, the approval reads) and an
+# election's midnight -- and the earnings task's release cutoff (its phases
+# skip an event already on file): research could move a deliberate cutoff
+# later. Off, the stand-downs and the would-start-dark markets alert as
+# before. IMM_WATCH_DATE_RESEARCH=1 turns it on.
+DATE_RESEARCH = os.environ.get("IMM_WATCH_DATE_RESEARCH", "0") == "1"
 
 
 def date_research_events(state: dict, now_ts: float) -> Dict[str, dict]:
@@ -2004,7 +2052,7 @@ def upcoming_alert_items(client, upcoming: list, progs: Dict[str, dict],
         if start > horizon or r.get("kind") != "no":
             continue
         s = r["series"]
-        if (r.get("why") == "cutoff at or before the start"
+        if (DATE_RESEARCH and r.get("why") == "cutoff at or before the start"
                 and r.get("cutoff_src") in imm_upcoming.RESEARCH_SOURCES):
             # UPCOMING DATE RESEARCH: researched before it alerts
             queued = (state.setdefault("date_research", {})
@@ -2080,6 +2128,8 @@ def research_targets(client, gaps: dict, now: datetime, dry: bool,
         kind = gap_kind(g.get("msg") or "")
         if kind == "election" and imm.election_term_end_row(ev) is not None:
             continue                     # its term-end re-check (below) covers it
+        if kind == "date" and not DATE_RESEARCH:
+            continue                     # a fallback's stand-down alerts instead (above)
         if kind:
             targets[f"gap:{ev}"] = {"kind": kind, "event": ev,
                                     "series": g.get("series") or imm.series_of(ev),
@@ -2089,7 +2139,7 @@ def research_targets(client, gaps: dict, now: datetime, dry: bool,
     # UPCOMING DATE RESEARCH (P6, 2026-12-04): an upcoming event the pass
     # before found starting dark on a ticker date, Kalshi's occurrence or
     # expiration (upcoming_alert_items) is researched before it alerts
-    for ev, g in sorted((date_events or {}).items()):
+    for ev, g in sorted((date_events or {}).items() if DATE_RESEARCH else ()):
         if ev not in imm.EVENT_START_OVERRIDES:
             targets.setdefault(f"gap:{ev}", {"kind": "date", "event": ev,
                                              "series": g.get("series") or imm.series_of(ev),

@@ -192,3 +192,64 @@ class SizeStepTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLandingReviewFailClosed(unittest.TestCase):
+    """The 12/04 landing review: a ceilings or steps file that will not read
+    steps nothing and saves nothing (exit 1, which the review runner alerts),
+    and IMM_SIZE_STEPS=0 -- here or in the bot's launcher -- takes no step."""
+    REAL = staticmethod(ss.steps_off)
+
+    def setUp(self):
+        import tempfile
+        import shutil
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.ceil = os.path.join(self.d, "size_ceilings.json")
+        self.steps = os.path.join(self.d, "size_steps.json")
+        for p in (mock.patch.object(ss, "ceilings_path", lambda: self.ceil),
+                  mock.patch.object(ss, "steps_path", lambda: self.steps),
+                  mock.patch.object(ss.rv, "configure", lambda *a, **k: None),
+                  mock.patch.object(ss, "steps_off", lambda: None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _write(self, p, raw):
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(raw)
+
+    def test_a_broken_file_exits_1_and_saves_nothing(self):
+        for which, bad in ((self.ceil, "{not json"), (self.ceil, '{"ceilings": [1]}'),
+                           (self.steps, "[1]"), (self.steps, '{"families": 5}')):
+            self._write(self.ceil, '{"ceilings": {"Rotten Tomatoes": {"size": 2.25}}}')
+            if os.path.exists(self.steps):
+                os.remove(self.steps)
+            self._write(which, bad)
+            out = io.StringIO()
+            with mock.patch.object(ss, "save_steps", mock.Mock()) as save, \
+                    mock.patch.object(ss, "register", mock.Mock()) as reg, redirect_stdout(out):
+                self.assertEqual(ss.main(["run"]), 1, (which, bad))
+            save.assert_not_called()
+            reg.assert_not_called()
+            self.assertIn("nothing stepped, nothing saved", out.getvalue())
+
+    def test_the_switch_off_takes_no_step(self):
+        out = io.StringIO()
+        with mock.patch.object(ss, "steps_off", lambda: "IMM_SIZE_STEPS=0 in the bot's launcher"), \
+                mock.patch.object(ss, "run", mock.Mock()) as run, redirect_stdout(out):
+            self.assertEqual(ss.main(["run"]), 0)
+        run.assert_not_called()
+        self.assertIn("no step taken", out.getvalue())
+
+    def test_steps_off_reads_this_env_then_the_launcher(self):
+        import imm_launcher_env
+        real = type(self).REAL
+        with mock.patch.dict(os.environ, {"IMM_SIZE_STEPS": "0"}):
+            self.assertEqual(real(), "IMM_SIZE_STEPS=0 here")
+        with mock.patch.dict(os.environ, {}):
+            os.environ.pop("IMM_SIZE_STEPS", None)
+            with mock.patch.object(imm_launcher_env, "launcher_env",
+                                   lambda *a, **k: {"IMM_SIZE_STEPS": "0"}):
+                self.assertEqual(real(), "IMM_SIZE_STEPS=0 in the bot's launcher")
+            with mock.patch.object(imm_launcher_env, "launcher_env", lambda *a, **k: {}):
+                self.assertIsNone(real())

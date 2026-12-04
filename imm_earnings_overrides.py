@@ -836,10 +836,15 @@ def enroll_new_series(client, dry: bool, dash_get=None):
         log(f"mention-enrolled {len(mention_additions)} single-event Mentions "
             f"series ({', '.join(sorted(mention_additions))}) -> {imm.mention_auto_path()}")
     if shape_additions and not dry:
-        imm_shape_join.merge_shape_file(imm.shape_auto_path(), shape_additions)
-        log(f"shape-enrolled {len(shape_additions)} series ("
-            + ", ".join(f"{k} as {v['sibling']}" for k, v in sorted(shape_additions.items()))
-            + f") -> {imm.shape_auto_path()}")
+        try:
+            imm_shape_join.merge_shape_file(imm.shape_auto_path(), shape_additions)
+            log(f"shape-enrolled {len(shape_additions)} series ("
+                + ", ".join(f"{k} as {v['sibling']}" for k, v in sorted(shape_additions.items()))
+                + f") -> {imm.shape_auto_path()}")
+        except (OSError, ValueError) as e:
+            # never the rest of this pass, nor the task's release phases after
+            # it (landing review 2026-12-04): the joins wait for the next run
+            log(f"! shape joins not written ({e}); asked again next run")
     if politics_additions and not dry:
         _merge_series_file(imm.politics_auto_path(), politics_additions)
         log(f"politics-enrolled {len(politics_additions)} Politics series "

@@ -158,6 +158,44 @@ class TestFileAndCards(unittest.TestCase):
             f.write("{not json")
         self.assertEqual(qtr.load(self.dir), {})
 
+class TestLandingReview(unittest.TestCase):
+    """The 12/04 landing review: a file that will not read is not an empty one,
+    and the budget runs from the start, past the dashboard's 30 days."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def test_load_checked_tells_missing_from_unreadable(self):
+        self.assertEqual(qtr.load_checked(self.d), {})
+        for bad in ("{not json", "[1, 2]", '{"series": [1, 2]}'):
+            with open(qtr.path(self.d), "w", encoding="utf-8") as f:
+                f.write(bad)
+            self.assertIsNone(qtr.load_checked(self.d), bad)
+            self.assertEqual(qtr.load(self.d), {}, bad)
+        qtr.save(self.d, {"KXW": dict(ON)})
+        self.assertEqual(set(qtr.load_checked(self.d)), {"KXW"})
+
+    def test_a_loss_older_than_the_dashboard_still_counts(self):
+        e = dict(ON, since="2026-10-01T15:00:00+00:00")
+        old = dash({f"2026-10-{d:02d}": {"KXW-1": (0.0, -3.0)} for d in range(1, 11)})
+        tot, n = qtr.trial_total(old, "KXW", e, date(2026, 10, 11))
+        self.assertAlmostEqual(tot, -30.0)
+        self.assertEqual(len(e["ledger"]), 10)
+        # a month on, the dashboard holds November only: October is the ledger's
+        new = dash({f"2026-11-{d:02d}": {"KXW-1": (0.0, -3.0)} for d in range(1, 11)})
+        tot, n = qtr.trial_total(new, "KXW", e, date(2026, 11, 10))
+        self.assertAlmostEqual(tot, -60.0)                       # -30 (ledger) + -30 (Nov 1-10)
+        self.assertAlmostEqual(qtr.score(new, "KXW", e["since"], date(2026, 11, 10))["total"], -30.0)
+        trials = {"KXW": dict(e, budget=50.0)}
+        self.assertEqual(qtr.budget_stops(new, trials, at(2026, 11, 10)), ["KXW"])
+        self.assertIn("lost $60.00", trials["KXW"]["stopped_why"])
+
+    def test_since_ts(self):
+        self.assertGreater(qtr.since_ts(ON), 0)
+        self.assertEqual(qtr.since_ts({"since": "x"}), 0.0)
+
+
 class TestQuotedSeries(unittest.TestCase):
     """A series the bot quoted before is not new: a decision took it out
     (P2, 12/04: KXEIACRUDEW, cut by Jack 11/19)."""

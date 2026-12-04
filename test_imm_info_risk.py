@@ -488,6 +488,8 @@ class _GateFiles(unittest.TestCase):
              "KXZZOPEN": {"verdict": "open", "kind": "measure"}}
         v.update(more)
         self.write(imm.INFO_RISK_VERDICTS_FILE, v)
+        if not os.path.exists(os.path.join(self.d, imm.INFO_RISK_KEEP_FILE)):
+            self.write(imm.INFO_RISK_KEEP_FILE, {})   # deployed with its keep file (the arm rule)
 
 
 class TestBotLoadsTheGate(_GateFiles):
@@ -511,6 +513,17 @@ class TestBotLoadsTheGate(_GateFiles):
         self.assertIsNotNone(imm.info_risk_held("KXZZRUN"))
         self.write(imm.INFO_RISK_VERDICTS_FILE, raw="{not json")   # a hand edit gone wrong
         self.assertEqual(imm.load_info_risk(), 0)
+        self.assertIsNotNone(imm.info_risk_held("KXZZRUN"))
+
+    def test_no_keep_file_no_gate(self):
+        # the landing review (12/04): Jack's keeps live only in the keep file and
+        # the sweep never writes it -- verdicts alone would pull his pilots
+        self.write(imm.INFO_RISK_VERDICTS_FILE,
+                   {"KXZZRUN": {"verdict": "hold", "kind": "runs or quits"}})
+        imm.load_info_risk()
+        self.assertIsNone(imm.info_risk_held("KXZZRUN"))
+        self.write(imm.INFO_RISK_KEEP_FILE, {})
+        self.assertEqual(imm.load_info_risk(), 1)
         self.assertIsNotNone(imm.info_risk_held("KXZZRUN"))
 
     def test_the_switch_and_the_env_keep_open_it(self):
@@ -698,3 +711,50 @@ class TestShape(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLandingReviewFiles(unittest.TestCase):
+    """The 12/04 landing review: a writer never saves over a file it cannot
+    read, and each writer has its own temp file."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def test_strict_reads_and_set_keep_refuses_a_broken_file(self):
+        p = os.path.join(self.d, "keep.json")
+        self.assertEqual(ir.load_keeps(p, strict=True), {})              # no file: none
+        for bad in ("{not json", "[1]", '{"series": [1]}'):
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(bad)
+            self.assertEqual(ir.load_keeps(p), {}, bad)                 # a reader: empty
+            with self.assertRaises(ir.FileCorrupt):
+                ir.load_keeps(p, strict=True)
+            with self.assertRaises(ir.FileCorrupt):
+                ir.set_keep("KXA", "Jack", path=p)
+            with open(p, encoding="utf-8") as f:
+                self.assertEqual(f.read(), bad)                          # left as it was
+
+    def test_the_sweep_stops_on_a_broken_verdict_file(self):
+        p = os.path.join(self.d, "v.json")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        with mock.patch.object(ir, "verdicts_path", lambda: p), \
+                mock.patch.object(ir, "sweep", mock.Mock(side_effect=AssertionError("read"))):
+            with self.assertRaises(ir.FileCorrupt):
+                ir.run_sweep(series=["KXA"], log=lambda *a: None)
+        with open(p, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{not json")
+
+    def test_each_writer_its_own_temp_file(self):
+        p = os.path.join(self.d, "v.json")
+        seen = []
+        real = ir.replace_retry
+
+        def spy(tmp, dst):
+            seen.append(tmp)
+            return real(tmp, dst)
+        with mock.patch.object(ir, "replace_retry", spy):
+            ir.save_verdicts({"KXA": {"verdict": "open"}}, path=p)
+            ir.set_keep("KXA", "Jack", path=os.path.join(self.d, "k.json"))
+        self.assertTrue(all(t.endswith(f".{os.getpid()}.tmp") for t in seen), seen)

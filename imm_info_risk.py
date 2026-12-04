@@ -522,43 +522,57 @@ def keep_path() -> str:
     return os.path.join(_imm().STATUS_DIR, _imm().INFO_RISK_KEEP_FILE)
 
 
-def load_verdicts(path: Optional[str] = None) -> Dict[str, dict]:
+class FileCorrupt(ValueError):
+    """A verdict or keep file that is there but will not read (or is not in its
+    shape): a writer saves nothing over it (landing review 2026-12-04)."""
+
+
+def _read_series(path: str, strict: bool) -> Dict[str, object]:
+    """The file's "series" object: {} with no file; a file that will not read or
+    is not {"series": {...}}: {} -- or FileCorrupt when `strict`."""
     try:
-        with open(path or verdicts_path(), encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f) or {}
-    except (OSError, ValueError):
+        if not isinstance(data, dict) or not isinstance(data.get("series") or {}, dict):
+            raise ValueError('not {"series": {...}}')
+    except FileNotFoundError:
         return {}
-    return {str(k): v for k, v in (data.get("series") or {}).items() if isinstance(v, dict)}
+    except (OSError, ValueError) as e:
+        if strict:
+            raise FileCorrupt(f"{path} will not read ({e})") from e
+        return {}
+    return data.get("series") or {}
+
+
+def load_verdicts(path: Optional[str] = None, strict: bool = False) -> Dict[str, dict]:
+    return {str(k): v for k, v in _read_series(path or verdicts_path(), strict).items()
+            if isinstance(v, dict)}
 
 
 def save_verdicts(verdicts: Dict[str, dict], path: Optional[str] = None) -> None:
     path = path or verdicts_path()
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"      # each writer its own (the watch, the enroller, a CLI)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"v": VERSION, "updated_at": _iso(time.time()),
                    "series": dict(sorted(verdicts.items()))}, f, indent=1)
     replace_retry(tmp, path)         # the bot may be reading it (Windows)
 
 
-def load_keeps(path: Optional[str] = None) -> Dict[str, dict]:
-    try:
-        with open(path or keep_path(), encoding="utf-8") as f:
-            data = json.load(f) or {}
-    except (OSError, ValueError):
-        return {}
-    return {str(k): (v if isinstance(v, dict) else {}) for k, v in (data.get("series") or {}).items()}
+def load_keeps(path: Optional[str] = None, strict: bool = False) -> Dict[str, dict]:
+    return {str(k): (v if isinstance(v, dict) else {})
+            for k, v in _read_series(path or keep_path(), strict).items()}
 
 
 def set_keep(series: str, why: str, keep: bool = True, path: Optional[str] = None) -> Dict[str, dict]:
     """Jack's keep: `series` back to its family whatever the gate says (keep=False
     takes the keep away). Returns the keeps now on file."""
     path = path or keep_path()
-    keeps = load_keeps(path)
+    keeps = load_keeps(path, strict=True)   # an unreadable file is never rewritten with one key
     if keep:
         keeps[series] = {"at": _iso(time.time()), "why": why or "Jack's keep"}
     else:
         keeps.pop(series, None)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"series": dict(sorted(keeps.items()))}, f, indent=1)
     replace_retry(tmp, path)
@@ -660,13 +674,17 @@ def run_sweep(client=None, series: Optional[Iterable[str]] = None, dry: bool = F
             return client.get(path, params=params) if params else client.get(path)
     else:
         get = None
+    # a verdict file that is there but will not read stops the run (FileCorrupt,
+    # which the callers log): read as empty, it would be re-read from scratch
+    # and saved over (landing review 2026-12-04)
+    load_verdicts(strict=True)
     if series is None:
         series = programmed_series(client)
     verdicts, held, opened = sweep(get, sorted(set(series)), max_new=RUN_MAX_NEW,
                                    max_recheck=RUN_MAX_RECHECK)
     # another writer (the enroller and the family watch both sweep) may have
     # saved while this run read Kalshi: merged, never overwritten
-    on_file = load_verdicts()
+    on_file = load_verdicts(strict=True)
     verdicts = newest_of(on_file, verdicts)
     held = [s for s in held if verdicts[s].get("verdict") == HOLD]
     opened = [s for s in opened if verdicts[s].get("verdict") != HOLD]
