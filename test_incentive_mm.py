@@ -29758,20 +29758,21 @@ class TestPokemonFairGate(unittest.TestCase):
         self.assertEqual(r(b=81), "band")            # bid over 50 + 30
         self.assertEqual(r(a=19), "band")            # ask under 50 - 30
         self.assertIsNone(r(b=80, a=20))             # at the band: quotes
-        self.assertEqual(imm.poke_gate(self.T, now, 79, 21)[2], (35, 65))
+        self.assertEqual(imm.poke_gate(self.T, now, 79, 21)[2], (35, 55))
         self._snap(p=0.70)
         why, inputs, caps = imm.poke_gate(self.T, now, 50, 90)
-        self.assertEqual((why, caps), ("", (55, 85)))
+        # bids 15c under the fair, asks 5c over (Jack 2026-12-04)
+        self.assertEqual((why, caps), ("", (55, 75)))
         self.assertEqual((inputs["fair"], inputs["pid"], inputs["k"],
-                          inputs["tol"], inputs["band_tol"]),
-                         (70.0, 502000, 932.18, 15, 30))
-        self._snap(p=0.90)                           # no ask room
-        self.assertEqual(imm.poke_gate(self.T, now, 50, 99)[2], (75, None))
+                          inputs["tol"], inputs["ask_tol"], inputs["band_tol"]),
+                         (70.0, 502000, 932.18, 15, 5, 30))
+        self._snap(p=0.95)                           # no ask room
+        self.assertEqual(imm.poke_gate(self.T, now, 70, 99)[2], (80, None))
         self._snap(p=0.153)                          # Charizard on 10/3: NO side only
-        self.assertEqual(imm.poke_gate(self.T, now, 22, 82)[2], (None, 31))
+        self.assertEqual(imm.poke_gate(self.T, now, 22, 82)[2], (None, 21))
         self._snap(p=0.133)                          # the ETB on 10/3: bid 32 is
-        self.assertEqual(imm.poke_gate(self.T, now, 32, 71)[2], (None, 29))  # inside 30
-        with mock.patch.object(imm, "POKE_FAIR_TOL_CENTS", 60):
+        self.assertEqual(imm.poke_gate(self.T, now, 32, 71)[2], (None, 19))  # inside 30
+        with mock.patch.object(imm, "POKE_FAIR_TOL_CENTS", 60),                 mock.patch.object(imm, "POKE_ASK_TOL_CENTS", 60):
             self._snap(p=0.50)
             self.assertEqual(r(b=None, a=None), "decided")
 
@@ -29793,7 +29794,8 @@ class TestPokemonFairGate(unittest.TestCase):
         self.assertEqual(cycle(0.70), ({48, 49, 50}, {90, 91, 92}))  # 55 / 85
         self.assertNotIn(self.T, bot._poke_stood)
         self.assertEqual(cycle(0.60), ({45}, {90, 91, 92}))   # bids capped at 45
-        self.assertEqual(cycle(0.80), ({48, 49, 50}, {95}))   # asks lifted to 95
+        self.assertEqual(cycle(0.80), ({48, 49, 50}, {90, 91, 92}))   # 65 / 85
+        self.assertEqual(cycle(0.90), ({48, 49, 50}, {95}))   # asks lifted to 95
         # a TCGplayer jump: stand aside for the hold, then back
         self._snap(p=0.70, moved_secs_ago=60)
         bot.run_cycle()

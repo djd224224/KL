@@ -17867,7 +17867,8 @@ _CONFIG_CODE_KNOBS = (
     "UPCOMING_MAX_PAGES",
     # Pokemon gate (2026-10-03); pokemon_fair's model knobs ride in its
     # status file's "model" block
-    "POKE_ENABLE", "POKE_SERIES", "POKE_FAIR_TOL_CENTS", "POKE_BAND_TOL_CENTS",
+    "POKE_ENABLE", "POKE_SERIES", "POKE_FAIR_TOL_CENTS", "POKE_ASK_TOL_CENTS",
+    "POKE_BAND_TOL_CENTS",
     "POKE_FAIR_TTL_MIN", "POKE_FAIR_REFRESH_SECS", "POKE_MOVE_HOLD_MIN",
     "POKE_CUTOFF_FROM_CLOSE_MIN", "POKE_SIZE_MULT",
     # ROI scan (2026-09-27): admission clock, hourly-window auto-arm, the
@@ -27223,8 +27224,13 @@ def home_fair_c(ticker: str, now_ts: float) -> Optional[float]:
 #     POKE_MOVE_HOLD_MIN after the item's price jumps 5%+, or when the touch
 #     fights the fair by more than POKE_BAND_TOL_CENTS (30) on the adverse
 #     side. Otherwise every bid is at most fair - POKE_FAIR_TOL_CENTS (15)
-#     and every ask at least fair + POKE_FAIR_TOL_CENTS (mort_cap_quotes,
-#     the mortgage gate's capper). The stand-aside band is wider than the
+#     and every ask at least fair + POKE_ASK_TOL_CENTS (5; 15 until
+#     2026-12-04) (mort_cap_quotes, the mortgage gate's capper). The sides
+#     differ on purpose (Jack 2026-12-04, "5c asks, 15c bids" over 5c both
+#     sides): the fair leans high on YES (Sep-Nov: 20c average vs 9%
+#     resolving YES), so replaying the 43 settled Sep-Nov markets (every
+#     quote filled, Mew RGBs out) bids at fair - 5 lose 9.0c a contract
+#     (-0.1c at 15) while asks at fair + 5 still make 13.9c (+23.9c at 15). The stand-aside band is wider than the
 #     caps, unlike the mortgage gate's single 15c: these books anchor on
 #     Collectr's stale print while the fair reads TCGplayer ahead of it, so
 #     a 15-30c gap is the expected disagreement (10/3: ETB bid 32 vs fair
@@ -27242,7 +27248,8 @@ def home_fair_c(ticker: str, now_ts: float) -> Optional[float]:
 POKE_ENABLE = _POKE_LIVE
 POKE_SERIES = frozenset(s.strip() for s in os.environ.get(
     "IMM_POKE_SERIES", _DEFAULT_POKE_SERIES).split(",") if s.strip())
-POKE_FAIR_TOL_CENTS = _env_int("IMM_POKE_FAIR_TOL_CENTS", 15)
+POKE_FAIR_TOL_CENTS = _env_int("IMM_POKE_FAIR_TOL_CENTS", 15)     # bids
+POKE_ASK_TOL_CENTS = _env_int("IMM_POKE_ASK_TOL_CENTS", 5)        # asks
 POKE_BAND_TOL_CENTS = _env_int("IMM_POKE_BAND_TOL_CENTS", 30)
 POKE_FAIR_TTL_MIN = _env_int("IMM_POKE_FAIR_TTL_MIN", 20)
 POKE_FAIR_REFRESH_SECS = _env_int("IMM_POKE_FAIR_REFRESH_SECS", 180)
@@ -27309,7 +27316,8 @@ def poke_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
                                         POKE_BAND_TOL_CENTS)
     inputs = {"fair": round(fair, 2), "v0": e.get("v0"), "src": e.get("src"),
               "k": e.get("k"), "pid": e.get("pid"), "thin": e.get("thin"),
-              "tol": POKE_FAIR_TOL_CENTS, "band_tol": POKE_BAND_TOL_CENTS}
+              "tol": POKE_FAIR_TOL_CENTS, "ask_tol": POKE_ASK_TOL_CENTS,
+              "band_tol": POKE_BAND_TOL_CENTS}
     if bid_bad or ask_bad:
         return (f"book {ext_bid}x{ext_ask} vs fair {fair:.0f}c (band "
                 f"{POKE_BAND_TOL_CENTS}c, {'bid' if bid_bad else 'ask'} side; "
@@ -27317,11 +27325,12 @@ def poke_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
                 dict(inputs, reason="band", bid_bad=bid_bad, ask_bad=ask_bad),
                 None)
     bid_cap = int(math.floor(fair - POKE_FAIR_TOL_CENTS + 1e-9))
-    ask_floor = int(math.ceil(fair + POKE_FAIR_TOL_CENTS - 1e-9))
+    ask_floor = int(math.ceil(fair + POKE_ASK_TOL_CENTS - 1e-9))
     caps = (bid_cap if bid_cap >= 1 else None,
             ask_floor if ask_floor <= 99 else None)
     if caps == (None, None):
-        return (f"no side {POKE_FAIR_TOL_CENTS}c clear of fair {fair:.0f}c",
+        return (f"no side clear of fair {fair:.0f}c (bids "
+                f"{POKE_FAIR_TOL_CENTS}c under, asks {POKE_ASK_TOL_CENTS}c over)",
                 dict(inputs, reason="decided"), None)
     return "", dict(inputs, bid_cap=caps[0], ask_floor=caps[1]), caps
 
@@ -55366,7 +55375,7 @@ class IncentiveMarketMaker:
         if POKE_ENABLE:
             log(f"pokemon gate: {','.join(sorted(POKE_SERIES))} fail-closed on "
                 f"pokemon_fair's TCGplayer read, bids <= fair - "
-                f"{POKE_FAIR_TOL_CENTS}c, asks >= fair + {POKE_FAIR_TOL_CENTS}c, "
+                f"{POKE_FAIR_TOL_CENTS}c, asks >= fair + {POKE_ASK_TOL_CENTS}c, "
                 f"a touch fighting the fair by over {POKE_BAND_TOL_CENTS}c "
                 f"stands aside, hold {POKE_MOVE_HOLD_MIN}m after a price "
                 f"jump, size x{POKE_SIZE_MULT:g}, 1-99c, out "
