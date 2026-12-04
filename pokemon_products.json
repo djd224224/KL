@@ -6,7 +6,9 @@
     "tcgplayer_id = Collectr's catalog id = TCGplayer's product id. printing = TCGplayer pricepoints printingType (Foil for holo cards, Normal for sealed).",
     "kind = card | sealed (picks the model's drift and sigma). Re-read on change: no bot restart needed.",
     "New month: python pokemon_fair.py --suggest lists TCGplayer candidates for the unmapped events; check the strike against the item's price at listing.",
-    "Since Dec 2026 the rules name items '<name> #<number> (<Collectr set>, <printing>)' (Holofoil -> Foil, Normal -> Normal). Collectr lags TCGplayer's market price by ~2-4 days, so a strike can sit a few % off TCGplayer at listing on a moving item."
+    "Since Dec 2026 the rules name items '<name> #<number> (<Collectr set>, <printing>)' (Holofoil -> Foil, Normal -> Normal). Collectr lags TCGplayer's market price by ~2-4 days, so a strike can sit a few % off TCGplayer at listing on a moving item.",
+    "Since 2026-12-04 pokemon_fair's auto-map maps an open event this file lacks when its item names exactly one TCGplayer product (name, number, set, printing) within 25% of the strike, keeps it in run-logs/incentive-mm/pokemon_products_auto.json, and emails on what it maps and what it can't. An entry here always wins.",
+    "_held: events left out (never auto-mapped). _held_products: TCGplayer ids the auto-map never takes, whatever the month -- Jack's call to lift."
   ],
   "events": {
     "KXPOKEMON-26OCTCHA": {
@@ -247,5 +249,11 @@
     "KXPOKEMON-26DECMEW514": "Mew #G/RGB (TCGplayer 717608). 2026-12-04: every TCGplayer sale since 12/02 is $765-1,000 on a ~$3,000 card (scam pattern); market price 2,803 vs the 3,290.60 strike and still falling. If TCGplayer purges those sales the price snaps back near the strike; if not it keeps sinking -- the answer is with TCGplayer, not the model.",
     "KXPOKEMON-26DECMEW785": "Mew #B/RGB (TCGplayer 717609). 2026-12-04: five sales $750-950 since 12/02 on a ~$4,000 card; market price 3,272.69 vs the 4,121.87 strike. Same as MEW514.",
     "KXPOKEMON-26DECMEW8FE": "Mew #R/RGB (TCGplayer 717607). 2026-12-04: $755-855 sales since 12/02 beside one at $4,300; market price 3,259.54 vs the 4,229.67 strike. Same as MEW514. In the Sep-Nov backtest the Mew RGBs' bids lost 31 of 31 (-20c a contract)."
+  },
+  "_held_products": {
+    "_why": "TCGplayer products the auto-map never takes, in any month (an event entry above still wins). Lifting one is Jack's call.",
+    "717608": "Mew - G/RGB. Held 2026-12-04 with the December events: scam-pattern TCGplayer sales ($750-1,000 on a $3-4k card since 12/02) whose purge or not decides the month; in the Sep-Nov backtest their bids lost 31 of 31 (-20c).",
+    "717609": "Mew - B/RGB. Same as 717608.",
+    "717607": "Mew - R/RGB. Same as 717608."
   }
 }

@@ -35,7 +35,10 @@ PRODUCT MAP -- pokemon_products.json (tracked; re-read when it changes):
 event ticker -> {item, tcgplayer_id, printing, kind}. An open event with no
 entry, or whose rules name another item, gets an `err` (the gate stands it
 aside). `python pokemon_fair.py --suggest` lists TCGplayer candidates for
-the unmapped events.
+the unmapped events. Since 2026-12-04 the AUTO-MAP (below) maps an event the
+map lacks when its item names exactly one TCGplayer product near the strike,
+and alerts on the rest; `_held` (events) and `_held_products` (TCGplayer ids)
+keep an event out.
 
 MODEL -- the settlement value V log-normal from today's TCGplayer value V0
 over tau = months (30.44 days) to the close:
@@ -274,6 +277,176 @@ def market_entry(m: dict, spec: Optional[dict], price: Optional[dict],
     return e
 
 
+# ---------------------------------------------------------------- auto-map
+# AUTO-MAP (Jack 2026-12-04, "Yes" to "build the auto-mapper with its
+# alert"). December's 25 events stood aside unmapped from listing until a
+# hand map went in at 05:49Z, 48 minutes into a 48-hour $115-a-market
+# program, and nothing had alerted. Programs pay only for a day or two after
+# the ~22:00 ET listing, so a month that waits on a human loses its window.
+# Since Dec 2026 the rules name each item "<name> #<number> (<Collectr set>,
+# <printing>)" ("Mew ex #158/128 (30th Celebration, Holofoil)"; sealed
+# products carry no number), enough to find its one TCGplayer product. An
+# open event with no hand entry is mapped when
+#   - its item text is one the map already carries for an earlier event, by
+#     hand or here: the same product, printing and kind; or
+#   - exactly one TCGplayer search result has its name ("<name> - <number>",
+#     or the bare name with TCGplayer's card number equal; a sealed item its
+#     exact name and no card number -- TCGplayer's own `sealed` flag reads
+#     False on boxes), and a set whose words hold all of Collectr's ("SV: 151" in "SV: Scarlet & Violet 151"); with no set
+#     agreeing, a sole name match is taken only within AUTOMAP_SET_MISS_GAP
+#     of the strike (Collectr files Blooming Waters under Miscellaneous,
+#     TCGplayer under SV 151);
+# and either way TCGplayer prices the printing (Holofoil -> Foil, Normal ->
+# Normal), the product is not under `_held_products`, and its price is within
+# AUTOMAP_MAX_GAP (log) of the strike -- a wrong-product guard. The strike
+# IS Collectr's price at listing, trailing TCGplayer by days, so a true
+# match can sit well off it: at their first TCGplayer 3-day bucket after
+# listing, 35 of 37 Sep-Nov true matches were within 25% (out: Oct Mew ex
+# -25%, Nov Pikachu ex -63%), and December's 22 within 15% on 12/04 (Mew ex
+# +15.0% at 12Z). The gap is no junk-sale screen: December's Mew RGBs sat
+# 16-26% under, Mew ex 15% over, and in the Sep-Nov backtest the >15%
+# markets quoted ask-only and won (+16c, 5 markets) while the Mew RGB bids
+# lost at small gaps (-20c). Junk sales are what `_held_products` is for,
+# and TCGplayer's sales feed refuses non-browser clients, so no sales screen.
+# Hand entries win; `_held` events are never mapped, and a hold added later
+# takes an auto entry back out. Auto entries are sticky and persist in
+# auto_file (run-logs, untracked: the main sync never reverts it); a failure
+# is retried every AUTOMAP_RETRY_SECS. `alert(body, key)` gets one message
+# when events map and when an event still fails after AUTOMAP_TRIES tries --
+# never twice for the same event, restarts included. IMM_POKE_AUTOMAP=0 off.
+AUTOMAP_ENABLE = os.environ.get("IMM_POKE_AUTOMAP", "1") == "1"
+AUTOMAP_MAX_GAP = _env_float("IMM_POKE_AUTOMAP_MAX_GAP", 0.25)
+AUTOMAP_SET_MISS_GAP = _env_float("IMM_POKE_AUTOMAP_SET_MISS_GAP", 0.05)
+AUTOMAP_RETRY_SECS = _env_float("IMM_POKE_AUTOMAP_RETRY_SECS", 900)
+AUTOMAP_TRIES = 2
+PRINTINGS = {"holofoil": "Foil", "normal": "Normal"}    # Collectr -> TCGplayer
+NO_NAME_MATCH = "no TCGplayer product by that name and number"
+_ITEM_RE = re.compile(r"^(?P<name>.+?)(?: #(?P<num>[^\s()]+))? "
+                      r"\((?P<set>[^()]+), (?P<printing>[^(),]+)\)$")
+
+
+def parse_item(item) -> Optional[dict]:
+    """{'name', 'num', 'set', 'printing'} from a Dec-2026-form item name
+    ('num' None for sealed), else None."""
+    m = _ITEM_RE.match(" ".join(str(item or "").split()))
+    if not m:
+        return None
+    return {k: (m.group(k).strip() if m.group(k) else None)
+            for k in ("name", "num", "set", "printing")}
+
+
+def _canon(s) -> str:
+    """norm_item, accents off and dashes as spaces ("Ultra-Premium" = "Ultra
+    Premium", "Mew ex - 158/128" = "Mew ex 158/128")."""
+    s = unicodedata.normalize("NFKD", norm_item(s))
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return " ".join(re.sub("[-\u2010-\u2015]", " ", s).split())
+
+
+def _ascii(s) -> str:
+    """For logs and alerts: the IMM task console is cp1252."""
+    s = unicodedata.normalize("NFKD", str(s))
+    return "".join(c for c in s if not unicodedata.combining(c)
+                   ).encode("ascii", "replace").decode("ascii")
+
+
+def _num_key(s) -> str:
+    """Card numbers without leading zeros: '004/102' = '4/102'."""
+    parts = _canon(s).replace(" ", "").split("/")
+    return "/".join((p.lstrip("0") or "0") if p.isdigit() else p for p in parts)
+
+
+def _set_words(s) -> set:
+    """A set name's words, plural s off ('Mega Evolution Promos' sits in
+    'ME: Mega Evolution Promo')."""
+    return {w[:-1] if len(w) > 3 and w.endswith("s") else w
+            for w in re.findall(r"[a-z0-9]+", _canon(s))}
+
+
+def names_item(it: dict, c: dict) -> bool:
+    """TCGplayer search result `c` is the item `it` (parse_item) by name and
+    number: "<name> - <number>", or the bare name with TCGplayer's own card
+    number equal; a sealed item is its exact name with no card number."""
+    name = _canon(c.get("name"))
+    have = c.get("number")
+    if not it.get("num"):
+        return name == _canon(it["name"]) and not have
+    if have and _num_key(have) != _num_key(it["num"]):
+        return False
+    if name == _canon(f"{it['name']} - {it['num']}"):
+        return True
+    return bool(have) and name == _canon(it["name"])
+
+
+def pick_product(it: dict, cands: List[dict]) -> Tuple[Optional[dict], str]:
+    """(the one product, '' -- or 'set differs' for a sole name match filed
+    under another set) or (None, why not)."""
+    named = list({c["pid"]: c for c in cands
+                  if c.get("pid") and names_item(it, c)}.values())
+    if not named:
+        return None, NO_NAME_MATCH
+    want = _set_words(it["set"])
+    in_set = [c for c in named if want and want <= _set_words(c.get("set"))]
+    if len(in_set) == 1:
+        return in_set[0], ""
+    if in_set:
+        return None, (f"{len(in_set)} TCGplayer products by that name in set "
+                      f"'{it['set']}': "
+                      + ", ".join(str(c["pid"]) for c in in_set[:4]))
+    if len(named) == 1:
+        return named[0], "set differs"
+    return None, (f"{len(named)} TCGplayer products by that name, none in set "
+                  f"'{it['set']}'")
+
+
+def known_items(entries: Dict[str, dict]) -> Dict[str, dict]:
+    """Dec-2026-form item -> the product an earlier event mapped it to
+    ({tcgplayer_id, printing, kind, product, from}); an item mapped to two
+    products is no evidence and is left out."""
+    out: Dict[str, dict] = {}
+    bad = set()
+    for ev, e in sorted(entries.items()):
+        if parse_item(e.get("item")) is None:
+            continue
+        key = norm_item(e["item"])
+        cur = out.get(key)
+        if cur and (cur["tcgplayer_id"], cur["printing"]) != (
+                e["tcgplayer_id"], e.get("printing")):
+            bad.add(key)
+        out[key] = {"tcgplayer_id": e["tcgplayer_id"],
+                    "printing": e.get("printing"),
+                    "kind": e.get("kind") or "card",
+                    "product": e.get("product") or "", "from": ev}
+    for key in bad:
+        out.pop(key, None)
+    return out
+
+
+def automap_message(mapped: Dict[str, dict], failing: Dict[str, dict],
+                    held: Dict[str, str]) -> str:
+    """The alert body: newly mapped events, every event still failing, and
+    the held ones for context. ASCII."""
+    lines = [f"KXPOKEMON auto-map: {len(mapped)} newly mapped and quoting"
+             f"{', ' + str(len(failing)) + ' NOT mapped (standing aside)' if failing else ''}"
+             f"{', ' + str(len(held)) + ' held' if held else ''}."]
+    if failing:
+        lines += ["", "NOT MAPPED -- map by hand in pokemon_products.json "
+                      "(python pokemon_fair.py --suggest), or list under _held "
+                      "to leave it out:"]
+        lines += [f"  {ev}  '{f.get('item')}'  K {f.get('k')}: {f['err']}"
+                  for ev, f in sorted(failing.items())]
+    if mapped:
+        lines += ["", "MAPPED (auto):"]
+        lines += [f"  {ev} -> TCGplayer {e['tcgplayer_id']} {e.get('product')} "
+                  f"({e['printing']}, {e['kind']}): {e.get('v0', 0):.2f} vs K "
+                  f"{e.get('k', 0):.2f} ({e.get('gap', 0):+.1%}); {e.get('why')}"
+                  for ev, e in sorted(mapped.items())]
+    if held:
+        lines += ["", "HELD (_held / _held_products):"]
+        lines += [f"  {ev}: {why[:140]}" for ev, why in sorted(held.items())]
+    return _ascii("\n".join(lines))
+
+
 # ------------------------------------------------------------------- reads
 
 _signed_err: Optional[str] = None
@@ -350,33 +523,72 @@ def load_products(path: str = PRODUCTS_FILE) -> Dict[str, dict]:
     return out
 
 
+def load_extras(path: str = PRODUCTS_FILE
+                ) -> Tuple[Dict[str, str], Dict[int, str], Dict[str, dict]]:
+    """The map's holds and raw entries: (`_held` event -> why,
+    `_held_products` TCGplayer id -> why, event -> raw entry)."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f) or {}
+    held = {str(k): str(v) for k, v in (data.get("_held") or {}).items()
+            if not str(k).startswith("_")}
+    held_products: Dict[int, str] = {}
+    for k, v in (data.get("_held_products") or {}).items():
+        try:
+            held_products[int(k)] = str(v)
+        except (TypeError, ValueError):
+            continue
+    raw = {str(k): v for k, v in (data.get("events") or {}).items()
+           if isinstance(v, dict)}
+    return held, held_products, raw
+
+
 class PokemonWatch:
     """The refresher's state: the family's open markets, the product map and
     the TCGplayer seller counts every META_REFRESH_SECS, each mapped item's
-    TCGplayer price every call; `snap` is what the gate reads."""
+    TCGplayer price every call; `snap` is what the gate reads. Events the
+    hand map lacks go through the auto-map (above) on first sight and every
+    AUTOMAP_RETRY_SECS while they fail."""
 
     def __init__(self, get_json: Optional[Callable[[str, dict], dict]] = None,
-                 session=None, products_file: str = PRODUCTS_FILE):
+                 session=None, products_file: str = PRODUCTS_FILE,
+                 auto_file: Optional[str] = None,
+                 alert: Optional[Callable[[str, str], None]] = None):
         self.get_json = get_json
         self.session = session if session is not None else requests.Session()
         self.products_file = products_file
         self.products: Dict[str, dict] = {}
         self.products_mtime: Optional[float] = None
+        self.held: Dict[str, str] = {}               # _held: event -> why
+        self.held_products: Dict[int, str] = {}      # _held_products: id -> why
+        self.raw: Dict[str, dict] = {}               # hand entries as written
         self.meta_at = 0.0
         self.family: List[dict] = []
         self.sellers: Dict[int, float] = {}          # pid -> last good count
         self.prices: Dict[int, dict] = {}            # pid -> last read
         self._tcg_at = 0.0
         self.snap: Optional[dict] = None
+        self.auto_file = auto_file                   # None: in memory only
+        self.alert = alert                           # None: no alerts
+        self.auto: Dict[str, dict] = {}              # event -> auto entry
+        self.auto_fail: Dict[str, dict] = {}         # event -> the last try
+        self.alerted: Dict[str, list] = {"mapped": [], "failing": []}
+        self._load_auto()
 
-    def _tcg(self, url: str):
+    def _wait(self) -> None:
         gap = TCG_MIN_GAP_SECS - (time.time() - self._tcg_at)
         if gap > 0:
             time.sleep(gap)
         self._tcg_at = time.time()
+
+    def _tcg(self, url: str):
+        self._wait()
         r = self.session.get(url, timeout=HTTP_TIMEOUT)
         r.raise_for_status()
         return r.json()
+
+    def _search(self, q: str) -> List[dict]:
+        self._wait()
+        return search_tcgplayer(self.session, q)
 
     def _load_products(self, errors: List[str]) -> None:
         try:
@@ -387,18 +599,202 @@ class PokemonWatch:
         if mt == self.products_mtime:
             return
         try:
-            self.products = load_products(self.products_file)
+            products = load_products(self.products_file)
+            held, held_products, raw = load_extras(self.products_file)
+            self.products, self.held, self.held_products, self.raw = (
+                products, held, held_products, raw)
             self.products_mtime = mt
-            _log(f"product map: {len(self.products)} events")
+            _log(f"product map: {len(self.products)} events"
+                 + (f", {len(held)} held" if held else "")
+                 + (f", {len(held_products)} products held" if held_products else ""))
         except (OSError, ValueError) as e:
             errors.append(f"map: {type(e).__name__}: {str(e)[:100]}")
+
+    # --- auto-map
+
+    def _load_auto(self) -> None:
+        if not self.auto_file or not os.path.exists(self.auto_file):
+            return
+        try:
+            with open(self.auto_file, encoding="utf-8") as f:
+                data = json.load(f) or {}
+        except (OSError, ValueError) as e:
+            _log(f"! auto-map file unreadable ({type(e).__name__}): starting empty")
+            return
+        for ev, e in (data.get("events") or {}).items():
+            try:
+                pid, item = int(e["tcgplayer_id"]), str(e["item"]).strip()
+            except (KeyError, TypeError, ValueError):
+                continue
+            if pid > 0 and item and e.get("kind") in KINDS:
+                self.auto[str(ev)] = dict(e, tcgplayer_id=pid, item=item)
+        al = data.get("alerted") or {}
+        self.alerted = {"mapped": list(al.get("mapped") or []),
+                        "failing": list(al.get("failing") or [])}
+        if self.auto:
+            _log(f"auto-map: {len(self.auto)} events from {self.auto_file}")
+
+    def _save_auto(self, errors: List[str]) -> None:
+        if not self.auto_file:
+            return
+        try:
+            d = os.path.dirname(self.auto_file)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            tmp = self.auto_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"_doc": "pokemon_fair's auto-map: events it mapped "
+                                   "(the hand map wins) and what it has alerted",
+                           "events": self.auto, "alerted": self.alerted},
+                          f, indent=1, sort_keys=True)
+            replace_retry(tmp, self.auto_file)
+        except Exception as e:                      # noqa: BLE001
+            errors.append(f"auto-map save: {type(e).__name__}: {str(e)[:80]}")
+
+    def mapped(self) -> Dict[str, dict]:
+        """The map the gate reads: the hand map over the auto entries, none
+        for a held event or product."""
+        out = {ev: e for ev, e in self.auto.items()
+               if ev not in self.held and e["tcgplayer_id"] not in self.held_products}
+        out.update(self.products)
+        return out
+
+    def carry(self) -> Dict[str, dict]:
+        """Items earlier events mapped, by hand (winning) or here."""
+        hand = {ev: dict(spec, product=(self.raw.get(ev) or {}).get("product"))
+                for ev, spec in self.products.items()}
+        return known_items(dict(self.auto, **hand))
+
+    def automap_one(self, r: dict, carry: Dict[str, dict]) -> dict:
+        """One event from its parsed rules: {'entry': {...}} or {'err': why}
+        ('held' True when a product hold says no). Raises on a failed read."""
+        it = parse_item(r["item"])
+        if it is None:
+            return {"err": "item not in the '<name> #<number> (<set>, "
+                           "<printing>)' form"}
+        printing = PRINTINGS.get(it["printing"].casefold())
+        if printing is None:
+            return {"err": f"printing '{it['printing']}' has no known "
+                           f"TCGplayer printing"}
+        kind, gap_max = ("card" if it["num"] else "sealed"), AUTOMAP_MAX_GAP
+        known = carry.get(norm_item(r["item"]))
+        if known is not None:
+            pid, product = known["tcgplayer_id"], known.get("product") or ""
+            printing = known.get("printing") or printing
+            kind = known.get("kind") or kind
+            why = f"same item as {known['from']}"
+        else:
+            q = it["name"] + (f" {it['num']}" if it["num"] else "")
+            pick, note = pick_product(it, self._search(q))
+            if pick is None and note == NO_NAME_MATCH and it["num"]:
+                pick, note = pick_product(it, self._search(it["name"]))
+            if pick is None:
+                return {"err": note}
+            pid, product = pick["pid"], f"{pick['name']}, {pick['set']}"
+            why = "name, number and set" if it["num"] else "name and set"
+            if note:
+                why = f"name match only, {note} (TCGplayer files it under {pick['set']})"
+                gap_max = min(gap_max, AUTOMAP_SET_MISS_GAP)
+        if pid in self.held_products:
+            return {"err": f"TCGplayer {pid} is under _held_products: "
+                           f"{self.held_products[pid][:120]}", "held": True}
+        price = pick_price(self._tcg(TCG_PRICEPOINTS.format(pid=pid)), printing)
+        if price.get("err"):
+            return {"err": f"TCGplayer {pid}: {price['err']}"}
+        gap = math.log(price["v0"] / r["k"])
+        if abs(gap) > gap_max:
+            return {"err": f"TCGplayer {pid} ({product}) {price['v0']:.2f} is "
+                           f"{gap:+.1%} (log) from the strike, past the "
+                           f"{gap_max:.0%} auto-map bound"}
+        return {"entry": {"item": r["item"], "tcgplayer_id": pid,
+                          "printing": printing, "kind": kind, "product": product,
+                          "why": why, "v0": price["v0"], "src": price["src"],
+                          "k": r["k"], "gap": round(gap, 4)}}
+
+    def _automap(self, now_ts: float, errors: List[str]) -> Dict[str, dict]:
+        """Map what is due; returns the open events (event -> a market)."""
+        open_ev: Dict[str, dict] = {}
+        for m in self.family:
+            ev = m.get("event_ticker") or (m.get("ticker") or "").rsplit("-", 1)[0]
+            if ev:
+                open_ev.setdefault(ev, m)
+        for ev in list(self.auto_fail):
+            if ev not in open_ev or ev in self.products or ev in self.held:
+                del self.auto_fail[ev]
+        changed, carry = False, None
+        for ev, m in sorted(open_ev.items()):
+            if ev in self.products or ev in self.held or ev in self.auto:
+                continue
+            last = self.auto_fail.get(ev)
+            if last and now_ts - last["at"] < AUTOMAP_RETRY_SECS:
+                continue
+            r = parse_rules(m.get("rules_primary") or "")
+            if r is None:
+                got: dict = {"err": "rules not parsed"}
+            else:
+                if carry is None:
+                    carry = self.carry()
+                try:
+                    got = self.automap_one(r, carry)
+                except Exception as e:              # noqa: BLE001
+                    got = {"err": f"TCGplayer read failed: {type(e).__name__}: "
+                                  f"{str(e)[:80]}"}
+            if "entry" in got:
+                e = dict(got["entry"], mapped_at=datetime.fromtimestamp(
+                    now_ts, timezone.utc).isoformat(timespec="seconds"))
+                self.auto[ev] = e
+                self.auto_fail.pop(ev, None)
+                changed = True
+                _log(_ascii(f"auto-mapped {ev} -> TCGplayer {e['tcgplayer_id']} "
+                            f"{e['product']} ({e['printing']}, {e['kind']}) "
+                            f"{e['v0']:.2f} vs K {e['k']:.2f} ({e['gap']:+.1%}); "
+                            f"{e['why']}"))
+            else:
+                if not last or last.get("err") != got["err"]:
+                    _log(_ascii(f"auto-map {ev}: not mapped: {got['err']}"))
+                self.auto_fail[ev] = {
+                    "err": got["err"], "tries": (last or {}).get("tries", 0) + 1,
+                    "at": now_ts, "held": bool(got.get("held")),
+                    "item": (r or {}).get("item"), "k": (r or {}).get("k")}
+        if changed:
+            self._save_auto(errors)
+        return open_ev
+
+    def _maybe_alert(self, open_ev: Dict[str, dict], errors: List[str]) -> None:
+        if self.alert is None:
+            return
+        mapped = {ev: e for ev, e in self.mapped().items()
+                  if ev in self.auto and ev not in self.products and ev in open_ev}
+        failing = {ev: f for ev, f in self.auto_fail.items() if not f["held"]}
+        if any(f["tries"] < AUTOMAP_TRIES for f in failing.values()):
+            return                                  # one more try first
+        new_m = sorted(set(mapped) - set(self.alerted["mapped"]))
+        new_f = sorted(set(failing) - set(self.alerted["failing"]))
+        if not (new_m or new_f):
+            return
+        held = {ev: why for ev, why in self.held.items() if ev in open_ev}
+        held.update({ev: f["err"] for ev, f in self.auto_fail.items() if f["held"]})
+        body = automap_message({ev: mapped[ev] for ev in new_m}, failing, held)
+        try:
+            self.alert(body, "automap " + ",".join(new_m + new_f)[:200])
+        except Exception as e:                      # noqa: BLE001
+            errors.append(f"auto-map alert: {type(e).__name__}: {str(e)[:80]}")
+            return
+        keep = set(open_ev)
+        self.alerted = {
+            "mapped": sorted((set(self.alerted["mapped"]) & keep) | set(mapped)),
+            "failing": sorted((set(self.alerted["failing"]) & keep) | set(failing))}
+        self._save_auto(errors)
+
+    # --- prices
 
     def mapped_pids(self) -> Dict[int, Optional[str]]:
         """pid -> printing for the mapped events with an open market."""
         out: Dict[int, Optional[str]] = {}
+        products = self.mapped()
         for m in self.family:
             ev = m.get("event_ticker") or (m.get("ticker") or "").rsplit("-", 1)[0]
-            spec = self.products.get(ev)
+            spec = products.get(ev)
             if spec:
                 out[spec["tcgplayer_id"]] = spec.get("printing")
         return out
@@ -430,6 +826,9 @@ class PokemonWatch:
                 self.meta_at = now_ts
             except Exception as e:                  # noqa: BLE001
                 errors.append(f"meta: {type(e).__name__}: {str(e)[:100]}")
+        open_ev: Dict[str, dict] = {}
+        if AUTOMAP_ENABLE:
+            open_ev = self._automap(now_ts, errors)
         for pid, printing in sorted(self.mapped_pids().items()):
             if meta_due or pid not in self.sellers:
                 try:
@@ -443,8 +842,23 @@ class PokemonWatch:
             except Exception as e:                  # noqa: BLE001
                 # the last good read stays; its price_ts ages out in the gate
                 errors.append(f"price {pid}: {type(e).__name__}: {str(e)[:80]}")
-        self.snap = build_snapshot(now_ts, self.family, self.products,
-                                   self.prices, self.sellers, errors)
+        if AUTOMAP_ENABLE:
+            self._maybe_alert(open_ev, errors)
+        products = self.mapped()
+        snap = build_snapshot(now_ts, self.family, products, self.prices,
+                              self.sellers, errors)
+        auto = sorted(ev for ev in products
+                      if ev in self.auto and ev not in self.products)
+        for e in snap["markets"].values():
+            if e.get("event") in self.auto and e.get("event") not in self.products \
+                    and e.get("event") in products:
+                e["map"] = "auto"
+        snap["automap"] = {
+            "enabled": AUTOMAP_ENABLE, "mapped": auto,
+            "failed": {ev: f["err"] for ev, f in sorted(self.auto_fail.items())},
+            "held": sorted(ev for ev in self.held if ev in open_ev),
+            "auto_file": self.auto_file}
+        self.snap = snap
         return self.snap
 
 
@@ -479,7 +893,10 @@ def build_snapshot(now_ts: float, family: List[dict], products: Dict[str, dict],
                   "thin_moves_per_month": THIN_MOVES,
                   "max_strike_gap": MAX_STRIKE_GAP, "move_pct": MOVE_PCT,
                   "meta_refresh_secs": META_REFRESH_SECS,
-                  "products_file": PRODUCTS_FILE},
+                  "products_file": PRODUCTS_FILE,
+                  "automap_max_gap": AUTOMAP_MAX_GAP,
+                  "automap_set_miss_gap": AUTOMAP_SET_MISS_GAP,
+                  "automap_retry_secs": AUTOMAP_RETRY_SECS},
     }
 
 
@@ -510,31 +927,55 @@ def search_tcgplayer(session, q: str, size: int = 24) -> List[dict]:
     return [{"pid": int(x.get("productId") or 0),
              "name": str(x.get("productName") or ""),
              "set": str(x.get("setName") or ""),
+             "number": (x.get("customAttributes") or {}).get("number"),
              "market": _num(x.get("marketPrice"))} for x in res]
 
 
 def suggest(get_json=None, session=None, products_file: str = PRODUCTS_FILE
             ) -> List[str]:
-    """Lines for a human: each open, unmapped event with its TCGplayer
-    candidates (exact-name matches first, the card number stripped as
-    Collectr strips it) and their price against the strike."""
+    """Lines for a human: each open event the hand map lacks, what the
+    auto-map makes of it, and its TCGplayer candidates (name matches first;
+    the old bare names with the card number stripped as Collectr strips it)
+    against the strike."""
     session = session if session is not None else requests.Session()
-    products = load_products(products_file)
+    w = PokemonWatch(get_json, session=session, products_file=products_file)
+    errs: List[str] = []
+    w._load_products(errs)
+    if errs:
+        raise RuntimeError("; ".join(errs))
+    carry = w.carry()
     lines: List[str] = []
     for m in _markets(get_json, {"series_ticker": SERIES_TICKER,
                                  "status": "open", "limit": 1000}):
         ev = m.get("event_ticker") or ""
-        if ev in products:
+        if ev in w.products:
             continue
         r = parse_rules(m.get("rules_primary") or "")
         if r is None:
             lines.append(f"{ev}: rules not parsed")
             continue
         lines.append(f"{ev}  item '{r['item']}'  K {r['k']:.2f}  "
-                     f"(opened {m.get('open_time')})")
-        cands = search_tcgplayer(session, r["item"])
-        exact = [c for c in cands if norm_item(_CARD_NO_RE.sub("", c["name"]))
-                 == norm_item(r["item"])]
+                     f"(opened {m.get('open_time')})"
+                     + ("  [_held]" if ev in w.held else ""))
+        try:
+            got = w.automap_one(r, carry)
+        except Exception as e:                      # noqa: BLE001
+            got = {"err": f"TCGplayer read failed: {type(e).__name__}"}
+        if "entry" in got:
+            e = got["entry"]
+            lines.append(f"    auto-map: {e['tcgplayer_id']} {e['product']} "
+                         f"({e['printing']}, {e['kind']}) {e['v0']:.2f} "
+                         f"{e['gap']:+.1%}; {e['why']}")
+        else:
+            lines.append(f"    auto-map: no -- {got['err']}")
+        it = parse_item(r["item"])
+        q = (it["name"] + (f" {it['num']}" if it["num"] else "")) if it else r["item"]
+        cands = search_tcgplayer(session, q)
+        if it:
+            exact = [c for c in cands if names_item(it, c)]
+        else:
+            exact = [c for c in cands if norm_item(_CARD_NO_RE.sub("", c["name"]))
+                     == norm_item(r["item"])]
         for c in (exact or cands)[:8]:
             try:
                 pr = pick_price(session.get(TCG_PRICEPOINTS.format(pid=c["pid"]),
@@ -567,8 +1008,13 @@ if __name__ == "__main__":                          # a dry read, no orders
         for line in suggest(gj):
             print(line)
         raise SystemExit(0)
-    snap = PokemonWatch(gj).refresh()
+    snap = PokemonWatch(gj).refresh()          # auto-map in memory only
     print(f"unmapped {snap['unmapped']}, errors {snap['errors']}")
+    am = snap.get("automap") or {}
+    print(f"auto-map: {len(am.get('mapped') or [])} would map, held "
+          f"{am.get('held')}")
+    for ev, why in (am.get("failed") or {}).items():
+        print(_ascii(f"  not mapped {ev}: {why}"))
     for t, e in sorted(snap["markets"].items()):
         if "p" in e:
             print(f"  {t:34} p {e['p'] * 100:5.1f}c  V0 {e['v0']:9.2f} ({e['src']}"

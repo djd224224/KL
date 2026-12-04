@@ -1,0 +1,2812 @@
+{
+"_doc": "TCGplayer search results (top 10 a query) and pricepoints as read 2026-12-04 ~12:00Z for the 25 open December KXPOKEMON markets -- test_pokemon_fair replays the auto-map on them (pricepoints only for products whose name matches an item).",
+"captured": "2026-12-04T11:57:53Z",
+"markets": [
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DEC151ULTCO",
+"floor_strike": 790.82,
+"rules_primary": "If the Ungraded Price of the 151 Ultra-Premium Collection (SV: 151, Normal) on Collectr is above $790.82 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DEC151ULTCO-790.82"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DEC30TCELPO",
+"floor_strike": 265.31,
+"rules_primary": "If the Ungraded Price of the 30th Celebration Pokemon Center Elite Trainer Box (30th Celebration, Normal) on Collectr is above $265.31 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DEC30TCELPO-265.31"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECASCHEREL",
+"floor_strike": 126.87,
+"rules_primary": "If the Ungraded Price of the Ascended Heroes Elite Trainer Box (Ascended Heroes, Normal) on Collectr is above $126.87 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECASCHEREL-126.87"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECASCHERPO",
+"floor_strike": 299.28,
+"rules_primary": "If the Ungraded Price of the Ascended Heroes Pokemon Center Elite Trainer Box (Exclusive) (Ascended Heroes, Normal) on Collectr is above $299.28 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECASCHERPO-299.28"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECBLOWATPR",
+"floor_strike": 313.38,
+"rules_primary": "If the Ungraded Price of the Blooming Waters Premium Collection (Miscellaneous Cards & Products, Normal) on Collectr is above $313.38 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECBLOWATPR-313.38"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECBUL",
+"floor_strike": 18.18,
+"rules_primary": "If the Ungraded Price of the Bulbasaur #037 (Mega Evolution Promos, Holofoil) on Collectr is above $18.18 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECBUL-18.18"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECCELULTPR",
+"floor_strike": 1104.7,
+"rules_primary": "If the Ungraded Price of the Celebrations Ultra Premium Collection (Celebrations, Normal) on Collectr is above $1104.7 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECCELULTPR-1104.7"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECCHA2FD",
+"floor_strike": 21.58,
+"rules_primary": "If the Ungraded Price of the Charmander #038 (Mega Evolution Promos, Holofoil) on Collectr is above $21.58 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECCHA2FD-21.58"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECCHA5D7",
+"floor_strike": 136.21,
+"rules_primary": "If the Ungraded Price of the Charizard #4/102 (30th Celebration: Classic Collection, Holofoil) on Collectr is above $136.21 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECCHA5D7-136.21"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECCHAEX",
+"floor_strike": 291.99,
+"rules_primary": "If the Ungraded Price of the Charizard ex #199/165 (SV: 151, Holofoil) on Collectr is above $291.99 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECCHAEX-291.99"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECFIRPARIL",
+"floor_strike": 52.34,
+"rules_primary": "If the Ungraded Price of the First Partner Illustration Collection (Series 1) (First Partner Collection 2026, Normal) on Collectr is above $52.34 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECFIRPARIL-52.34"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECGENCOSHO",
+"floor_strike": 164.67,
+"rules_primary": "If the Ungraded Price of the Gengar (Cosmos Holo) (EB Games Exclusive) #050/088 (Miscellaneous Cards & Products, Holofoil) on Collectr is above $164.67 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECGENCOSHO-164.67"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECMEGCHAXE579",
+"floor_strike": 23,
+"rules_primary": "If the Ungraded Price of the Mega Charizard X ex #023 (Mega Evolution Promos, Holofoil) on Collectr is above $23.0 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECMEGCHAXE579-23.0"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECMEGCHAXEC41",
+"floor_strike": 217.76,
+"rules_primary": "If the Ungraded Price of the Mega Charizard X ex Ultra Premium Collection (Miscellaneous Cards & Products, Normal) on Collectr is above $217.76 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECMEGCHAXEC41-217.76"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECMEGRAYEX3F0",
+"floor_strike": 302.8,
+"rules_primary": "If the Ungraded Price of the Mega Rayquaza ex #138/103 (Delta Reign, Holofoil) on Collectr is above $302.8 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECMEGRAYEX3F0-302.8"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECMEGRAYEX448",
+"floor_strike": 211.33,
+"rules_primary": "If the Ungraded Price of the Mega Rayquaza ex #141/103 (Delta Reign, Holofoil) on Collectr is above $211.33 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECMEGRAYEX448-211.33"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECMEW514",
+"floor_strike": 3290.6,
+"rules_primary": "If the Ungraded Price of the Mew #G/RGB (30th Celebration, Holofoil) on Collectr is above $3290.6 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECMEW514-3290.6"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECMEW785",
+"floor_strike": 4121.87,
+"rules_primary": "If the Ungraded Price of the Mew #B/RGB (30th Celebration, Holofoil) on Collectr is above $4121.87 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECMEW785-4121.87"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECMEW8FE",
+"floor_strike": 4229.67,
+"rules_primary": "If the Ungraded Price of the Mew #R/RGB (30th Celebration, Holofoil) on Collectr is above $4229.67 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECMEW8FE-4229.67"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECMEWEX0AF",
+"floor_strike": 32.25,
+"rules_primary": "If the Ungraded Price of the Mew ex #158/128 (30th Celebration, Holofoil) on Collectr is above $32.25 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECMEWEX0AF-32.25"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECMEWEXA13",
+"floor_strike": 23.42,
+"rules_primary": "If the Ungraded Price of the Mewtwo ex #157/128 (30th Celebration, Holofoil) on Collectr is above $23.42 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECMEWEXA13-23.42"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECPERORDBO",
+"floor_strike": 167.97,
+"rules_primary": "If the Ungraded Price of the Perfect Order Booster Box (Perfect Order, Normal) on Collectr is above $167.97 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECPERORDBO-167.97"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECPERORDPO",
+"floor_strike": 109.87,
+"rules_primary": "If the Ungraded Price of the Perfect Order Pokemon Center Elite Trainer Box (Perfect Order, Normal) on Collectr is above $109.87 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECPERORDPO-109.87"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECPIKEX109",
+"floor_strike": 24.48,
+"rules_primary": "If the Ungraded Price of the Pikachu ex - 109 (30th Celebration) #109 (Mega Evolution Promos, Holofoil) on Collectr is above $24.48 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECPIKEX109-24.48"
+},
+{
+"close_time": "2027-01-01T04:59:00Z",
+"event_ticker": "KXPOKEMON-26DECSQU",
+"floor_strike": 20.48,
+"rules_primary": "If the Ungraded Price of the Squirtle #039 (Mega Evolution Promos, Holofoil) on Collectr is above $20.48 on Dec 31, 2026, then the market resolves to Yes.",
+"strike_type": "greater",
+"ticker": "KXPOKEMON-26DECSQU-20.48"
+}
+],
+"pricepoints": {
+"245140": [
+{
+"listedMedianPrice": 1271.0,
+"marketPrice": 1026.2,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Foil"
+}
+],
+"250320": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 128.3,
+"marketPrice": 107.49,
+"printingType": "Foil"
+}
+],
+"502005": [
+{
+"listedMedianPrice": 1079.99,
+"marketPrice": 807.04,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Foil"
+}
+],
+"517045": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 337.63,
+"marketPrice": 293.15,
+"printingType": "Foil"
+}
+],
+"609597": [
+{
+"listedMedianPrice": 361.11,
+"marketPrice": 314.64,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Foil"
+}
+],
+"654213": [
+{
+"listedMedianPrice": 271.87,
+"marketPrice": 216.43,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Foil"
+}
+],
+"659612": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 28.65,
+"marketPrice": 22.74,
+"printingType": "Foil"
+}
+],
+"668496": [
+{
+"listedMedianPrice": 161.12,
+"marketPrice": 128.21,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Foil"
+}
+],
+"668497": [
+{
+"listedMedianPrice": 449.0,
+"marketPrice": 298.27,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Foil"
+}
+],
+"672394": [
+{
+"listedMedianPrice": 219.98,
+"marketPrice": 173.66,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Foil"
+}
+],
+"672404": [
+{
+"listedMedianPrice": 129.97,
+"marketPrice": 110.13,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Foil"
+}
+],
+"673436": [
+{
+"listedMedianPrice": 62.25,
+"marketPrice": 50.78,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Foil"
+}
+],
+"684461": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 20.95,
+"marketPrice": 18.38,
+"printingType": "Foil"
+}
+],
+"684462": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 26.0,
+"marketPrice": 21.24,
+"printingType": "Foil"
+}
+],
+"684463": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 23.74,
+"marketPrice": 20.71,
+"printingType": "Foil"
+}
+],
+"686505": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 172.64,
+"marketPrice": 164.67,
+"printingType": "Foil"
+}
+],
+"696687": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 35.39,
+"marketPrice": 26.33,
+"printingType": "Foil"
+}
+],
+"696688": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 57.0,
+"marketPrice": 37.48,
+"printingType": "Foil"
+}
+],
+"704144": [
+{
+"listedMedianPrice": 350.0,
+"marketPrice": 261.32,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Foil"
+}
+],
+"713256": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 26.5,
+"marketPrice": 23.66,
+"printingType": "Foil"
+}
+],
+"714372": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 198.22,
+"marketPrice": 138.34,
+"printingType": "Foil"
+}
+],
+"717607": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 4113.5,
+"marketPrice": 3259.54,
+"printingType": "Foil"
+}
+],
+"717608": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 2814.24,
+"marketPrice": 2803.48,
+"printingType": "Foil"
+}
+],
+"717609": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 4189.99,
+"marketPrice": 3272.69,
+"printingType": "Foil"
+}
+],
+"728061": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 322.67,
+"marketPrice": 296.12,
+"printingType": "Foil"
+}
+],
+"728062": [
+{
+"listedMedianPrice": null,
+"marketPrice": null,
+"printingType": "Normal"
+},
+{
+"listedMedianPrice": 225.0,
+"marketPrice": 211.02,
+"printingType": "Foil"
+}
+]
+},
+"search": {
+"151 Ultra-Premium Collection": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 515970,
+"productName": "151 Ultra-Premium Collection Case",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 502005,
+"productName": "151 Ultra-Premium Collection",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 518464,
+"productName": "Code Card - 151 Ultra-Premium Collection",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 518638,
+"productName": "Celebrations Ultra-Premium Collection Case",
+"setName": "Celebrations"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 245140,
+"productName": "Celebrations Ultra-Premium Collection",
+"setName": "Celebrations"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 693585,
+"productName": "Arceus VSTAR Ultra-Premium Collection Case",
+"setName": "SWSH11: Lost Origin"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 609597,
+"productName": "Blooming Waters Premium Collection",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 704190,
+"productName": "30th Celebration Ultra-Premium Collection [Day]",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 704191,
+"productName": "30th Celebration Ultra-Premium Collection [Night]",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 709029,
+"productName": "30th Celebration Ultra-Premium Collection Case",
+"setName": "ME: 30th Celebration"
+}
+],
+"30th Celebration Pokemon Center Elite Trainer Box": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 729930,
+"productName": "Costco Pokemon 30th Celebration 2-Pack Trainer Box and Booster Bundle",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 704144,
+"productName": "30th Celebration Pokemon Center Elite Trainer Box",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 716632,
+"productName": "Code Card - 30th Celebration Pokemon Center Elite Trainer Box",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 704143,
+"productName": "30th Celebration Elite Trainer Box",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 709036,
+"productName": "30th Celebration Elite Trainer Box Case",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 716631,
+"productName": "Code Card - 30th Celebration Elite Trainer Box",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 684452,
+"productName": "Chaos Rising Pokemon Center Elite Trainer Box",
+"setName": "ME04: Chaos Rising"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 251199,
+"productName": "Celebrations Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "Celebrations"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672404,
+"productName": "Perfect Order Pokemon Center Elite Trainer Box",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 261802,
+"productName": "Celebrations Pokemon Center Elite Trainer Box Case (Exclusive)",
+"setName": "Celebrations"
+}
+],
+"Ascended Heroes Elite Trainer Box": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 668496,
+"productName": "Ascended Heroes Elite Trainer Box",
+"setName": "ME: Ascended Heroes"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 679558,
+"productName": "Ascended Heroes Elite Trainer Box Case",
+"setName": "ME: Ascended Heroes"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 668497,
+"productName": "Ascended Heroes Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "ME: Ascended Heroes"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 723301,
+"productName": "Ascended Heroes Elite Trainer Box and Pokeball (Sam's Club)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 681582,
+"productName": "Code Card - Ascended Heroes Elite Trainer Box digital bundle",
+"setName": "ME: Ascended Heroes"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 681583,
+"productName": "Code Card - Ascended Heroes Pokemon Center Elite Trainer Box digital bundle",
+"setName": "ME: Ascended Heroes"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 242811,
+"productName": "Celebrations Elite Trainer Box",
+"setName": "Celebrations"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712102,
+"productName": "Delta Reign Elite Trainer Box",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 503313,
+"productName": "151 Elite Trainer Box",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 704143,
+"productName": "30th Celebration Elite Trainer Box",
+"setName": "ME: 30th Celebration"
+}
+],
+"Ascended Heroes Pokemon Center Elite Trainer Box (Exclusive)": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 668497,
+"productName": "Ascended Heroes Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "ME: Ascended Heroes"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 501999,
+"productName": "151 Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 265528,
+"productName": "Astral Radiance Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "SWSH10: Astral Radiance"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 528030,
+"productName": "151 Pokemon Center Elite Trainer Box (Exclusive) Case",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 565632,
+"productName": "Surging Sparks Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "SV08: Surging Sparks"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 630688,
+"productName": "White Flare Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "SV: White Flare"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 528039,
+"productName": "Paldean Fates Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "SV: Paldean Fates"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 557340,
+"productName": "Stellar Crown Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "SV07: Stellar Crown"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 493973,
+"productName": "Paldea Evolved Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "SV02: Paldea Evolved"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 654135,
+"productName": "Phantasmal Flames Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "ME02: Phantasmal Flames"
+}
+],
+"Blooming Waters Premium Collection": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 609597,
+"productName": "Blooming Waters Premium Collection",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 618718,
+"productName": "Code Card - Blooming Waters Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 629647,
+"productName": "Masks of Ogerpon Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 286619,
+"productName": "Shaymin VSTAR Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 690660,
+"productName": "Mega Greninja ex Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 532385,
+"productName": "Combined Powers Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 192230,
+"productName": "Blastoise GX Premium Collection",
+"setName": "SM - Unbroken Bonds"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 690661,
+"productName": "Mega Greninja ex Premium Collection Case",
+"setName": "Miscellaneous Cards & Products"
+}
+],
+"Bulbasaur": [
+{
+"customAttributes": {
+"number": "001/034"
+},
+"productId": 527883,
+"productName": "Bulbasaur",
+"setName": "Trading Card Game Classic"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 523985,
+"productName": "Bulbasaur",
+"setName": "My First Battle"
+},
+{
+"customAttributes": {
+"number": "001/078"
+},
+"productId": 274433,
+"productName": "Bulbasaur",
+"setName": "Pokemon GO"
+},
+{
+"customAttributes": {
+"number": "044/102"
+},
+"productId": 42387,
+"productName": "Bulbasaur",
+"setName": "Base Set"
+},
+{
+"customAttributes": {
+"number": "143/142"
+},
+"productId": 567418,
+"productName": "Bulbasaur",
+"setName": "SV07: Stellar Crown"
+},
+{
+"customAttributes": {
+"number": "068/110"
+},
+"productId": 84025,
+"productName": "Bulbasaur",
+"setName": "Legendary Collection"
+},
+{
+"customAttributes": {
+"number": "93"
+},
+"productId": 84035,
+"productName": "Bulbasaur",
+"setName": "Supreme Victors"
+},
+{
+"customAttributes": {
+"number": "012/17"
+},
+"productId": 84031,
+"productName": "Bulbasaur",
+"setName": "POP Series 2"
+},
+{
+"customAttributes": {
+"number": "044/102"
+},
+"productId": 107041,
+"productName": "Bulbasaur",
+"setName": "Base Set (Shadowless)"
+},
+{
+"customAttributes": {
+"number": "044/102"
+},
+"productId": 231307,
+"productName": "Bulbasaur",
+"setName": "First Partner Pack"
+}
+],
+"Bulbasaur 037": [
+{
+"customAttributes": {
+"number": "037"
+},
+"productId": 684461,
+"productName": "Bulbasaur - 037",
+"setName": "ME: Mega Evolution Promo"
+}
+],
+"Celebrations Ultra Premium Collection": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 245140,
+"productName": "Celebrations Ultra-Premium Collection",
+"setName": "Celebrations"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 518638,
+"productName": "Celebrations Ultra-Premium Collection Case",
+"setName": "Celebrations"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 251056,
+"productName": "Code Card - Celebrations Ultra-Premium Collection",
+"setName": "Celebrations"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 709018,
+"productName": "30th Celebration Ditto Premium Collection Case",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 709029,
+"productName": "30th Celebration Ultra-Premium Collection Case",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 704189,
+"productName": "30th Celebration Ditto Premium Collection",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 245139,
+"productName": "Celebrations Premium Figure Collection [Pikachu VMAX]",
+"setName": "Celebrations"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 704190,
+"productName": "30th Celebration Ultra-Premium Collection [Day]",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 251217,
+"productName": "Celebrations Premium Playmat Collection [Pikachu V-UNION]",
+"setName": "Celebrations"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 704191,
+"productName": "30th Celebration Ultra-Premium Collection [Night]",
+"setName": "ME: 30th Celebration"
+}
+],
+"Charizard": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 654213,
+"productName": "Mega Charizard X ex Ultra Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 679554,
+"productName": "Mega Charizard Tin Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "009/068"
+},
+"productId": 219059,
+"productName": "Charizard GX - 9/68 (#60 Charizard Stamped)",
+"setName": "Battle Academy"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 671250,
+"productName": "Mega Charizard Tin (Mega Charizard X)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "4/102"
+},
+"productId": 714372,
+"productName": "Charizard",
+"setName": "ME: 30th Celebration Classic Collection"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 664895,
+"productName": "Mega Charizard X ex Ultra Premium Collection Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 671249,
+"productName": "Mega Charizard Tin (Mega Charizard Y)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "003/070"
+},
+"productId": 219058,
+"productName": "Charizard - 3/70 (#39 Charizard Stamped)",
+"setName": "Battle Academy"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 282401,
+"productName": "Sword & Shield Ultra-Premium Collection: Charizard",
+"setName": "SWSH11: Lost Origin"
+},
+{
+"customAttributes": {
+"number": "010/078"
+},
+"productId": 274439,
+"productName": "Charizard",
+"setName": "Pokemon GO"
+}
+],
+"Charizard 4/102": [
+{
+"customAttributes": {
+"number": "004/102"
+},
+"productId": 179079,
+"productName": "Charizard - 4/102 (CoroCoro Promo)",
+"setName": "Jumbo Cards"
+},
+{
+"customAttributes": {
+"number": "4/102"
+},
+"productId": 714372,
+"productName": "Charizard",
+"setName": "ME: 30th Celebration Classic Collection"
+},
+{
+"customAttributes": {
+"number": "4/102"
+},
+"productId": 250320,
+"productName": "Charizard",
+"setName": "Celebrations: Classic Collection"
+}
+],
+"Charizard ex": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 679554,
+"productName": "Mega Charizard Tin Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 654213,
+"productName": "Mega Charizard X ex Ultra Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 671250,
+"productName": "Mega Charizard Tin (Mega Charizard X)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 664895,
+"productName": "Mega Charizard X ex Ultra Premium Collection Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 649295,
+"productName": "Charizard ex Super-Premium Collection Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 616305,
+"productName": "Charizard ex Special Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 671249,
+"productName": "Mega Charizard Tin (Mega Charizard Y)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 91612,
+"productName": "Charizard Ex Box",
+"setName": "XY - Flashfire"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 560625,
+"productName": "Charizard ex Super-Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 516576,
+"productName": "Charizard ex Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+}
+],
+"Charizard ex 199/165": [
+{
+"customAttributes": {
+"number": "199/165"
+},
+"productId": 517045,
+"productName": "Charizard ex - 199/165",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": "006/165"
+},
+"productId": 502558,
+"productName": "Charizard ex - 006/165",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": "183/165"
+},
+"productId": 517017,
+"productName": "Charizard ex - 183/165",
+"setName": "SV: Scarlet & Violet 151"
+}
+],
+"Charmander": [
+{
+"customAttributes": {
+"number": "18/147"
+},
+"productId": 138454,
+"productName": "Charmander",
+"setName": "SM - Burning Shadows"
+},
+{
+"customAttributes": {
+"number": "7/68"
+},
+"productId": 197649,
+"productName": "Charmander",
+"setName": "Hidden Fates"
+},
+{
+"customAttributes": {
+"number": "069/130"
+},
+"productId": 42488,
+"productName": "Charmander",
+"setName": "Base Set 2"
+},
+{
+"customAttributes": {
+"number": "046/102"
+},
+"productId": 42389,
+"productName": "Charmander",
+"setName": "Base Set"
+},
+{
+"customAttributes": {
+"number": "011/094"
+},
+"productId": 662143,
+"productName": "Charmander",
+"setName": "ME02: Phantasmal Flames"
+},
+{
+"customAttributes": {
+"number": "9/108"
+},
+"productId": 124022,
+"productName": "Charmander",
+"setName": "XY - Evolutions"
+},
+{
+"customAttributes": {
+"number": "SV6/SV94"
+},
+"productId": 197744,
+"productName": "Charmander",
+"setName": "Hidden Fates: Shiny Vault"
+},
+{
+"customAttributes": {
+"number": "046/102"
+},
+"productId": 107043,
+"productName": "Charmander",
+"setName": "Base Set (Shadowless)"
+},
+{
+"customAttributes": {
+"number": "RC3/RC32"
+},
+"productId": 113744,
+"productName": "Charmander",
+"setName": "Generations: Radiant Collection"
+},
+{
+"customAttributes": {
+"number": "023/185"
+},
+"productId": 226392,
+"productName": "Charmander",
+"setName": "SWSH04: Vivid Voltage"
+}
+],
+"Charmander 038": [
+{
+"customAttributes": {
+"number": "038"
+},
+"productId": 684462,
+"productName": "Charmander - 038",
+"setName": "ME: Mega Evolution Promo"
+}
+],
+"First Partner Illustration Collection (Series 1)": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 673436,
+"productName": "First Partner Illustration Collection (Series 1)",
+"setName": "First Partner Collection 2026"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 673439,
+"productName": "First Partner Illustration Collection Case (Series 1)",
+"setName": "First Partner Collection 2026"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 686299,
+"productName": "Code Card - First Partner Illustration Collection (Series 1)",
+"setName": "First Partner Collection 2026"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 688712,
+"productName": "First Partner Illustration Collection (Series 2)",
+"setName": "First Partner Collection 2026"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 695402,
+"productName": "First Partner Illustration Collection Case (Series 3)",
+"setName": "First Partner Collection 2026"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 688716,
+"productName": "First Partner Illustration Collection Case (Series 2)",
+"setName": "First Partner Collection 2026"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 695400,
+"productName": "First Partner Illustration Collection (Series 3)",
+"setName": "First Partner Collection 2026"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 701594,
+"productName": "Code Card - First Partner Illustration Collection (Series 2)",
+"setName": "First Partner Collection 2026"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 710201,
+"productName": "Code Card - First Partner Illustration Collection (Series 3)",
+"setName": "First Partner Collection 2026"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 701485,
+"productName": "First Partner Collection 2026 Series 3 Booster Pack",
+"setName": "First Partner Collection 2026"
+}
+],
+"Gengar (Cosmos Holo) (EB Games Exclusive)": [
+{
+"customAttributes": {
+"number": "050/088"
+},
+"productId": 686505,
+"productName": "Gengar (Cosmos Holo) (EB Games Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "107/142"
+},
+"productId": 576864,
+"productName": "Archaludon (Cosmos Holo) (EB Games Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "024/167"
+},
+"productId": 558553,
+"productName": "Teal Mask Ogerpon (Cosmos Holo) (EB Games Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "050/088"
+},
+"productId": 685555,
+"productName": "Gengar (Cosmos Holo) (Gamestop Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "075/111"
+},
+"productId": 224673,
+"productName": "Jangmo-o - 75/111 (Cosmos Holo) (EB Games Promo)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "117/159"
+},
+"productId": 629648,
+"productName": "Hop's Snorlax - 117/159 (EB Games) (Cosmos Holo)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "026/094"
+},
+"productId": 666533,
+"productName": "Suicune (Cosmos Holo) (Gamestop Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "107/142"
+},
+"productId": 576862,
+"productName": "Archaludon (Cosmos Holo) (Gamestop Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "095/119"
+},
+"productId": 187218,
+"productName": "Gengar Spirit Link - 95/119 (Alternate Holo) (Gamestop Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "024/167"
+},
+"productId": 558552,
+"productName": "Teal Mask Ogerpon (Cosmos Holo) (Gamestop Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+}
+],
+"Gengar (Cosmos Holo) (EB Games Exclusive) 050/088": [
+{
+"customAttributes": {
+"number": "050/088"
+},
+"productId": 686505,
+"productName": "Gengar (Cosmos Holo) (EB Games Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "107/142"
+},
+"productId": 576864,
+"productName": "Archaludon (Cosmos Holo) (EB Games Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "024/167"
+},
+"productId": 558553,
+"productName": "Teal Mask Ogerpon (Cosmos Holo) (EB Games Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "050/088"
+},
+"productId": 685555,
+"productName": "Gengar (Cosmos Holo) (Gamestop Exclusive)",
+"setName": "Miscellaneous Cards & Products"
+}
+],
+"Mega Charizard X ex": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 654213,
+"productName": "Mega Charizard X ex Ultra Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 679554,
+"productName": "Mega Charizard Tin Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 664895,
+"productName": "Mega Charizard X ex Ultra Premium Collection Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 671250,
+"productName": "Mega Charizard Tin (Mega Charizard X)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 671249,
+"productName": "Mega Charizard Tin (Mega Charizard Y)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "023"
+},
+"productId": 659612,
+"productName": "Mega Charizard X ex - 023",
+"setName": "ME: Mega Evolution Promo"
+},
+{
+"customAttributes": {
+"number": "013/094"
+},
+"productId": 662182,
+"productName": "Mega Charizard X ex - 013/094",
+"setName": "ME02: Phantasmal Flames"
+},
+{
+"customAttributes": {
+"number": "130/094"
+},
+"productId": 662185,
+"productName": "Mega Charizard X ex - 130/094",
+"setName": "ME02: Phantasmal Flames"
+},
+{
+"customAttributes": {
+"number": "109/094"
+},
+"productId": 662183,
+"productName": "Mega Charizard X ex - 109/094",
+"setName": "ME02: Phantasmal Flames"
+},
+{
+"customAttributes": {
+"number": "125/094"
+},
+"productId": 662184,
+"productName": "Mega Charizard X ex - 125/094",
+"setName": "ME02: Phantasmal Flames"
+}
+],
+"Mega Charizard X ex 023": [
+{
+"customAttributes": {
+"number": "023"
+},
+"productId": 659612,
+"productName": "Mega Charizard X ex - 023",
+"setName": "ME: Mega Evolution Promo"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 654213,
+"productName": "Mega Charizard X ex Ultra Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 679554,
+"productName": "Mega Charizard Tin Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 664895,
+"productName": "Mega Charizard X ex Ultra Premium Collection Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 671250,
+"productName": "Mega Charizard Tin (Mega Charizard X)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 671249,
+"productName": "Mega Charizard Tin (Mega Charizard Y)",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "029"
+},
+"productId": 680639,
+"productName": "Mega Charizard X ex - 029",
+"setName": "ME: Mega Evolution Promo"
+},
+{
+"customAttributes": {
+"number": "109/094"
+},
+"productId": 662183,
+"productName": "Mega Charizard X ex - 109/094",
+"setName": "ME02: Phantasmal Flames"
+},
+{
+"customAttributes": {
+"number": "013/094"
+},
+"productId": 662182,
+"productName": "Mega Charizard X ex - 013/094",
+"setName": "ME02: Phantasmal Flames"
+},
+{
+"customAttributes": {
+"number": "130/094"
+},
+"productId": 662185,
+"productName": "Mega Charizard X ex - 130/094",
+"setName": "ME02: Phantasmal Flames"
+}
+],
+"Mega Charizard X ex Ultra Premium Collection": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 664895,
+"productName": "Mega Charizard X ex Ultra Premium Collection Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 654213,
+"productName": "Mega Charizard X ex Ultra Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 663429,
+"productName": "Code Card - Mega Charizard X ex Ultra Premium Collection",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 175552,
+"productName": "Battle Arena Deck [Mega Charizard X]",
+"setName": "SM - Celestial Storm"
+},
+{
+"customAttributes": {
+"number": "109/094"
+},
+"productId": 662183,
+"productName": "Mega Charizard X ex - 109/094",
+"setName": "ME02: Phantasmal Flames"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 654147,
+"productName": "Phantasmal Flames Premium Checklane Blister [Blaziken]",
+"setName": "ME02: Phantasmal Flames"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 654146,
+"productName": "Phantasmal Flames Premium Checklane Blister [Hydrapple]",
+"setName": "ME02: Phantasmal Flames"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 654174,
+"productName": "Phantasmal Flames Booster Pack Art Bundle [Set of 4]",
+"setName": "ME02: Phantasmal Flames"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 664903,
+"productName": "Phantasmal Flames Sleeved Booster Pack Art Bundle [Set of 4]",
+"setName": "ME02: Phantasmal Flames"
+}
+],
+"Mega Rayquaza ex": [
+{
+"customAttributes": {
+"number": "084/103"
+},
+"productId": 726543,
+"productName": "Mega Rayquaza ex",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712099,
+"productName": "Delta Reign Booster Pack",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": "138/103"
+},
+"productId": 728061,
+"productName": "Mega Rayquaza ex - 138/103",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712094,
+"productName": "Delta Reign Booster Box",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712112,
+"productName": "Delta Reign Sleeved Booster Pack",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": "141/103"
+},
+"productId": 728062,
+"productName": "Mega Rayquaza ex - 141/103",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712113,
+"productName": "Delta Reign Sleeved Booster Pack Art Bundle [Set of 4]",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712110,
+"productName": "Delta Reign Single Pack Blister (Target Exclusive) [Xerneas]",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712109,
+"productName": "Delta Reign Single Pack Blister (Target Exclusive) [Keldeo]",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712100,
+"productName": "Delta Reign Booster Pack Art Bundle [Set of 4]",
+"setName": "ME06: Delta Reign"
+}
+],
+"Mega Rayquaza ex 138/103": [
+{
+"customAttributes": {
+"number": "138/103"
+},
+"productId": 728061,
+"productName": "Mega Rayquaza ex - 138/103",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": "141/103"
+},
+"productId": 728062,
+"productName": "Mega Rayquaza ex - 141/103",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": "084/103"
+},
+"productId": 726543,
+"productName": "Mega Rayquaza ex",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712099,
+"productName": "Delta Reign Booster Pack",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712112,
+"productName": "Delta Reign Sleeved Booster Pack",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712094,
+"productName": "Delta Reign Booster Box",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712113,
+"productName": "Delta Reign Sleeved Booster Pack Art Bundle [Set of 4]",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712100,
+"productName": "Delta Reign Booster Pack Art Bundle [Set of 4]",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712097,
+"productName": "Delta Reign Booster Bundle",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712110,
+"productName": "Delta Reign Single Pack Blister (Target Exclusive) [Xerneas]",
+"setName": "ME06: Delta Reign"
+}
+],
+"Mega Rayquaza ex 141/103": [
+{
+"customAttributes": {
+"number": "141/103"
+},
+"productId": 728062,
+"productName": "Mega Rayquaza ex - 141/103",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": "138/103"
+},
+"productId": 728061,
+"productName": "Mega Rayquaza ex - 138/103",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": "084/103"
+},
+"productId": 726543,
+"productName": "Mega Rayquaza ex",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712099,
+"productName": "Delta Reign Booster Pack",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712094,
+"productName": "Delta Reign Booster Box",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712112,
+"productName": "Delta Reign Sleeved Booster Pack",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712113,
+"productName": "Delta Reign Sleeved Booster Pack Art Bundle [Set of 4]",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712100,
+"productName": "Delta Reign Booster Pack Art Bundle [Set of 4]",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712097,
+"productName": "Delta Reign Booster Bundle",
+"setName": "ME06: Delta Reign"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 712110,
+"productName": "Delta Reign Single Pack Blister (Target Exclusive) [Xerneas]",
+"setName": "ME06: Delta Reign"
+}
+],
+"Mew": [
+{
+"customAttributes": {
+"number": "10/92"
+},
+"productId": 87399,
+"productName": "Mew",
+"setName": "EX Legend Maker"
+},
+{
+"customAttributes": {
+"number": "GG10/GG70"
+},
+"productId": 478027,
+"productName": "Mew",
+"setName": "SWSH: Crown Zenith: Galarian Gallery"
+},
+{
+"customAttributes": {
+"number": "53/108"
+},
+"productId": 124066,
+"productName": "Mew",
+"setName": "XY - Evolutions"
+},
+{
+"customAttributes": {
+"number": "32/68"
+},
+"productId": 197676,
+"productName": "Mew",
+"setName": "Hidden Fates"
+},
+{
+"customAttributes": {
+"number": "065/128"
+},
+"productId": 716464,
+"productName": "Mew",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "011/025"
+},
+"productId": 250309,
+"productName": "Mew",
+"setName": "Celebrations"
+},
+{
+"customAttributes": {
+"number": "76/214"
+},
+"productId": 189176,
+"productName": "Mew",
+"setName": "SM - Unbroken Bonds"
+},
+{
+"customAttributes": {
+"number": "15/132"
+},
+"productId": 87403,
+"productName": "Mew",
+"setName": "Secret Wonders"
+},
+{
+"customAttributes": {
+"number": "004/017"
+},
+"productId": 87401,
+"productName": "Mew",
+"setName": "POP Series 4"
+},
+{
+"customAttributes": {
+"number": "111/110"
+},
+"productId": 87400,
+"productName": "Mew",
+"setName": "EX Holon Phantoms"
+}
+],
+"Mew B/RGB": [
+{
+"customAttributes": {
+"number": "B/RGB"
+},
+"productId": 717609,
+"productName": "Mew - B/RGB",
+"setName": "ME: 30th Celebration"
+}
+],
+"Mew G/RGB": [
+{
+"customAttributes": {
+"number": "G/RGB"
+},
+"productId": 717608,
+"productName": "Mew - G/RGB",
+"setName": "ME: 30th Celebration"
+}
+],
+"Mew R/RGB": [
+{
+"customAttributes": {
+"number": "R/RGB"
+},
+"productId": 717607,
+"productName": "Mew - R/RGB",
+"setName": "ME: 30th Celebration"
+}
+],
+"Mew ex": [
+{
+"customAttributes": {
+"number": "10/92"
+},
+"productId": 87399,
+"productName": "Mew",
+"setName": "EX Legend Maker"
+},
+{
+"customAttributes": {
+"number": "88/92"
+},
+"productId": 250330,
+"productName": "Mew ex",
+"setName": "Celebrations: Classic Collection"
+},
+{
+"customAttributes": {
+"number": "46/124"
+},
+"productId": 87411,
+"productName": "Mew EX",
+"setName": "Dragons Exalted"
+},
+{
+"customAttributes": {
+"number": "111/110"
+},
+"productId": 87400,
+"productName": "Mew",
+"setName": "EX Holon Phantoms"
+},
+{
+"customAttributes": {
+"number": "100/110"
+},
+"productId": 87410,
+"productName": "Mew ex",
+"setName": "EX Holon Phantoms"
+},
+{
+"customAttributes": {
+"number": "151/165"
+},
+"productId": 516566,
+"productName": "Mew ex - 151/165",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": "066/128"
+},
+"productId": 716465,
+"productName": "Mew ex - 066/128",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "88/92"
+},
+"productId": 87409,
+"productName": "Mew ex",
+"setName": "EX Legend Maker"
+},
+{
+"customAttributes": {
+"number": "193/165"
+},
+"productId": 517027,
+"productName": "Mew ex - 193/165",
+"setName": "SV: Scarlet & Violet 151"
+},
+{
+"customAttributes": {
+"number": "152/128"
+},
+"productId": 717605,
+"productName": "Mew ex - 152/128",
+"setName": "ME: 30th Celebration"
+}
+],
+"Mew ex 158/128": [
+{
+"customAttributes": {
+"number": "158/128"
+},
+"productId": 696688,
+"productName": "Mew ex - 158/128",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "066/128"
+},
+"productId": 716465,
+"productName": "Mew ex - 066/128",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "152/128"
+},
+"productId": 717605,
+"productName": "Mew ex - 152/128",
+"setName": "ME: 30th Celebration"
+}
+],
+"Mewtwo ex": [
+{
+"customAttributes": {
+"number": "058/182"
+},
+"productId": 523670,
+"productName": "Mewtwo ex",
+"setName": "SV04: Paradox Rift"
+},
+{
+"customAttributes": {
+"number": "52/108"
+},
+"productId": 124065,
+"productName": "Mewtwo EX",
+"setName": "XY - Evolutions"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 634607,
+"productName": "Team Rocket's Mewtwo ex Box Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 653216,
+"productName": "Team Rocket Tin [Set of 3]",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": "54/99"
+},
+"productId": 87429,
+"productName": "Mewtwo EX",
+"setName": "Next Destinies"
+},
+{
+"customAttributes": {
+"number": "54/99"
+},
+"productId": 250339,
+"productName": "Mewtwo EX",
+"setName": "Celebrations: Classic Collection"
+},
+{
+"customAttributes": {
+"number": "54/113"
+},
+"productId": 87431,
+"productName": "Mewtwo EX",
+"setName": "Legendary Treasures"
+},
+{
+"customAttributes": {
+"number": "101/109"
+},
+"productId": 87428,
+"productName": "Mewtwo ex",
+"setName": "EX Ruby and Sapphire"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 692923,
+"productName": "Team Rocket Tin Case",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 625695,
+"productName": "Team Rocket's Mewtwo ex Box",
+"setName": "Miscellaneous Cards & Products"
+}
+],
+"Mewtwo ex 157/128": [
+{
+"customAttributes": {
+"number": "157/128"
+},
+"productId": 696687,
+"productName": "Mewtwo ex - 157/128",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "064/128"
+},
+"productId": 716463,
+"productName": "Mewtwo ex - 064/128",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "151/128"
+},
+"productId": 717603,
+"productName": "Mewtwo ex - 151/128",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "157/162"
+},
+"productId": 107277,
+"productName": "Mewtwo EX (157 Full Art)",
+"setName": "XY - BREAKthrough"
+}
+],
+"Perfect Order Booster Box": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672394,
+"productName": "Perfect Order Booster Box",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672395,
+"productName": "Perfect Order Booster Box Case",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 735151,
+"productName": "Costco Pokemon Perfect Order 2-Pack Elite Trainer Box and Booster Bundle",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 672414,
+"productName": "Code Card - Perfect Order Booster Box",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672396,
+"productName": "Perfect Order Booster Bundle",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672398,
+"productName": "Perfect Order Booster Pack",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672401,
+"productName": "Perfect Order Elite Trainer Box",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672412,
+"productName": "Perfect Order Sleeved Booster Pack",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672402,
+"productName": "Perfect Order Elite Trainer Box Case",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 672416,
+"productName": "Code Card - Perfect Order Booster Pack",
+"setName": "ME03: Perfect Order"
+}
+],
+"Perfect Order Pokemon Center Elite Trainer Box": [
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672405,
+"productName": "Perfect Order Pokemon Center Elite Trainer Box Case",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672404,
+"productName": "Perfect Order Pokemon Center Elite Trainer Box",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672401,
+"productName": "Perfect Order Elite Trainer Box",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 672420,
+"productName": "Code Card - Perfect Order Pokemon Center Elite Trainer Box",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 672402,
+"productName": "Perfect Order Elite Trainer Box Case",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": ""
+},
+"productId": 672418,
+"productName": "Code Card - Perfect Order Elite Trainer Box",
+"setName": "ME03: Perfect Order"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 735151,
+"productName": "Costco Pokemon Perfect Order 2-Pack Elite Trainer Box and Booster Bundle",
+"setName": "Miscellaneous Cards & Products"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 704144,
+"productName": "30th Celebration Pokemon Center Elite Trainer Box",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 692949,
+"productName": "Pitch Black Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "ME05: Pitch Black"
+},
+{
+"customAttributes": {
+"number": null
+},
+"productId": 624675,
+"productName": "Destined Rivals Pokemon Center Elite Trainer Box (Exclusive)",
+"setName": "SV10: Destined Rivals"
+}
+],
+"Pikachu ex - 109 (30th Celebration)": [
+{
+"customAttributes": {
+"number": "109"
+},
+"productId": 713256,
+"productName": "Pikachu ex - 109 (30th Celebration)",
+"setName": "ME: Mega Evolution Promo"
+},
+{
+"customAttributes": {
+"number": "107"
+},
+"productId": 713257,
+"productName": "Pikachu ex - 107 (30th Celebration)",
+"setName": "ME: Mega Evolution Promo"
+},
+{
+"customAttributes": {
+"number": "108"
+},
+"productId": 713258,
+"productName": "Espeon ex - 108 (30th Celebration)",
+"setName": "ME: Mega Evolution Promo"
+},
+{
+"customAttributes": {
+"number": "110"
+},
+"productId": 713259,
+"productName": "Umbreon ex - 110 (30th Celebration)",
+"setName": "ME: Mega Evolution Promo"
+},
+{
+"customAttributes": {
+"number": "099"
+},
+"productId": 713269,
+"productName": "Greninja ex - 099 (30th Celebration)",
+"setName": "Jumbo Cards"
+},
+{
+"customAttributes": {
+"number": "100"
+},
+"productId": 713267,
+"productName": "Sylveon ex - 100 (30th Celebration)",
+"setName": "ME: Mega Evolution Promo"
+},
+{
+"customAttributes": {
+"number": "099"
+},
+"productId": 713268,
+"productName": "Greninja ex - 099 (30th Celebration)",
+"setName": "ME: Mega Evolution Promo"
+},
+{
+"customAttributes": {
+"number": "100"
+},
+"productId": 713270,
+"productName": "Sylveon ex - 100 (30th Celebration)",
+"setName": "Jumbo Cards"
+},
+{
+"customAttributes": {
+"number": "109/128"
+},
+"productId": 716502,
+"productName": "Salamence ex - 109/128",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "053/128"
+},
+"productId": 712951,
+"productName": "Pikachu ex - 053/128",
+"setName": "ME: 30th Celebration"
+}
+],
+"Pikachu ex - 109 (30th Celebration) 109": [
+{
+"customAttributes": {
+"number": "109"
+},
+"productId": 713256,
+"productName": "Pikachu ex - 109 (30th Celebration)",
+"setName": "ME: Mega Evolution Promo"
+},
+{
+"customAttributes": {
+"number": "107"
+},
+"productId": 713257,
+"productName": "Pikachu ex - 107 (30th Celebration)",
+"setName": "ME: Mega Evolution Promo"
+},
+{
+"customAttributes": {
+"number": "109/128"
+},
+"productId": 716502,
+"productName": "Salamence ex - 109/128",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "149/128"
+},
+"productId": 712953,
+"productName": "Pikachu ex - 149/128",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "053/128"
+},
+"productId": 712951,
+"productName": "Pikachu ex - 053/128",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "054/128"
+},
+"productId": 712952,
+"productName": "Pikachu ex - 054/128",
+"setName": "ME: 30th Celebration"
+},
+{
+"customAttributes": {
+"number": "150/128"
+},
+"productId": 712954,
+"productName": "Pikachu ex - 150/128",
+"setName": "ME: 30th Celebration"
+}
+],
+"Squirtle": [
+{
+"customAttributes": {
+"number": "29/149"
+},
+"productId": 89497,
+"productName": "Squirtle",
+"setName": "Boundaries Crossed"
+},
+{
+"customAttributes": {
+"number": "063/102"
+},
+"productId": 107060,
+"productName": "Squirtle",
+"setName": "Base Set (Shadowless)"
+},
+{
+"customAttributes": {
+"number": "015/078"
+},
+"productId": 274445,
+"productName": "Squirtle",
+"setName": "Pokemon GO"
+},
+{
+"customAttributes": {
+"number": "095/110"
+},
+"productId": 89485,
+"productName": "Squirtle",
+"setName": "Legendary Collection"
+},
+{
+"customAttributes": {
+"number": "33/214"
+},
+"productId": 189088,
+"productName": "Squirtle",
+"setName": "SM - Unbroken Bonds"
+},
+{
+"customAttributes": {
+"number": "063/102"
+},
+"productId": 42408,
+"productName": "Squirtle",
+"setName": "Base Set"
+},
+{
+"customAttributes": {
+"number": "093/130"
+},
+"productId": 42544,
+"productName": "Squirtle",
+"setName": "Base Set 2"
+},
+{
+"customAttributes": {
+"number": "001/034"
+},
+"productId": 527985,
+"productName": "Squirtle",
+"setName": "Trading Card Game Classic"
+},
+{
+"customAttributes": {
+"number": "96/127"
+},
+"productId": 89495,
+"productName": "Squirtle",
+"setName": "Platinum"
+},
+{
+"customAttributes": {
+"number": "112/132"
+},
+"productId": 89494,
+"productName": "Squirtle",
+"setName": "Secret Wonders"
+}
+],
+"Squirtle 039": [
+{
+"customAttributes": {
+"number": "039"
+},
+"productId": 684463,
+"productName": "Squirtle - 039",
+"setName": "ME: Mega Evolution Promo"
+}
+]
+}
+}

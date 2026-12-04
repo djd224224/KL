@@ -27251,6 +27251,11 @@ POKE_CUTOFF_FROM_CLOSE_MIN = _env_int("IMM_POKE_CUTOFF_FROM_CLOSE_MIN", 4320)
 POKE_SIZE_MULT = _env_float("IMM_POKE_SIZE_MULT", 3.0)
 POKE_STATUS_FILE = os.environ.get(
     "IMM_POKE_STATUS_FILE", os.path.join(STATUS_DIR, "pokemon_fair.json"))
+# pokemon_fair's AUTO-MAP (Jack 2026-12-04): the events it mapped itself and
+# what it has emailed about (the "pokemon_map" alert) -- untracked, so the
+# main sync never reverts it; pokemon_products.json entries win over it
+POKE_AUTO_FILE = os.environ.get(
+    "IMM_POKE_AUTO_FILE", os.path.join(STATUS_DIR, "pokemon_products_auto.json"))
 # the refresher's latest snapshot (pokemon_fair.build_snapshot)
 _poke_state: dict = {"snap": None}
 
@@ -54663,7 +54668,9 @@ class IncentiveMarketMaker:
             # a status file. Prices every POKE_FAIR_REFRESH_SECS; the
             # family's markets and seller counts every 15 minutes; the
             # product map whenever pokemon_products.json changes (a main
-            # sync maps a new month without a restart). A failed refresh
+            # sync maps a new month without a restart), and since 12/04 the
+            # auto-map for the events it lacks, emailing what it maps and
+            # what it can't (alert "pokemon_map"). A failed refresh
             # keeps the old snapshot, which ages out of POKE_FAIR_TTL_MIN
             # (the gate fails closed).
             def _poke_fair_refresh():
@@ -54672,7 +54679,10 @@ class IncentiveMarketMaker:
                 except Exception as e:
                     log(f"{self.tag} ! pokemon refresher disabled: {e}")
                     return
-                watch = pokemon_fair.PokemonWatch(fair_reader())
+                watch = pokemon_fair.PokemonWatch(
+                    fair_reader(), auto_file=POKE_AUTO_FILE,
+                    alert=lambda body, key: self.alerter.alert(
+                        "pokemon_map", body, key=key))
                 last = None
                 while True:
                     delay = max(30, POKE_FAIR_REFRESH_SECS)
