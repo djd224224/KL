@@ -3106,4 +3106,3 @@ class TestOwnerSeesTheBotsOwnBlock(unittest.TestCase):
         self.assertFalse(imm.series_blocklisted("KXCPIZQ"))
         self.assertEqual(fw.owner_of("KXCPIZQ"), ("blocklisted in incentive_mm.py", False))
         self.assertEqual(fw.owner_of("KXZQNOTHING"), ("", False))
-
