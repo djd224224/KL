@@ -32912,15 +32912,23 @@ def natnom_ask_floor(ticker: str, names: Dict[str, str],
 # Buttigieg (PBUT) $52,287 (1 trimmed). The person cap went $5k -> $7.5k with it, so
 # each state's bid may grow 1.5x and these names can want more than $75k again.
 #
+# RAISED TO $100,000 (Jack 2026-12-04: "increase from $75k to $100k", with the 2028
+# wave's under-$1 D primaries listed at $1.5k -- pvd_wave_tune --cap-usd-file-hard,
+# stepping up to $2.5k when under $1). The wave's $1k $ cap releases a giant (full size
+# $4-16k) when it paces under $1.10, which pushes its name over the cap. The cap then
+# rests NOTHING on the giant, the worst reward per $. 14:2xZ: Harris (KHAR) wanted
+# $103,364 (3 states no bid) and Warnock (RWAR) $93,058 (2 no bid); Buttigieg and Beshear
+# had been over until their giants were listed at $1.5k.
+#
 # Knobs:
 #   * IMM_NAME_BID_CAP: "on" (default), "dry" (logged, nothing cut), "off".
-#   * IMM_NAME_BID_CAP_USD: the cap, default 75000 (1500 from 11/16 to 11/17,
+#   * IMM_NAME_BID_CAP_USD: the cap, default 100000 (1500 from 11/16 to 11/17,
 #     5000 from 11/17 to 11/18, 13000 from 11/18 to 11/19, 20000 from 11/19 to 11/27,
-#     50000 from 11/27 to 12/04).
+#     50000 from 11/27 to 12/04, 75000 on 12/04 until the 2028 wave's $1.5k listings).
 NAME_BID_CAP_MODE = os.environ.get("IMM_NAME_BID_CAP", "on").strip().lower()
 if NAME_BID_CAP_MODE not in ("on", "dry", "off"):
     NAME_BID_CAP_MODE = "on"
-NAME_BID_CAP_USD = max(0.0, _env_float("IMM_NAME_BID_CAP_USD", 75000.0))
+NAME_BID_CAP_USD = max(0.0, _env_float("IMM_NAME_BID_CAP_USD", 100000.0))
 
 
 def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],
