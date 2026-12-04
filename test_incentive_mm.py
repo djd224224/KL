@@ -29673,9 +29673,15 @@ class TestPokemonFairGate(unittest.TestCase):
         imm._poke_state["snap"] = None
         self._saved_hour_mults = imm.SERIES_HOUR_MULTS
         imm.SERIES_HOUR_MULTS = []
+        # the dated x2 (POKE_SIZE_BOOST) is off here, so these tests read the
+        # family x3 whatever the clock; test_size_boost_to_the_program_end
+        # turns it on
+        self._saved_boost = imm.POKE_SIZE_BOOST
+        imm.POKE_SIZE_BOOST = 1.0
 
     def tearDown(self):
         imm.SERIES_HOUR_MULTS = self._saved_hour_mults
+        imm.POKE_SIZE_BOOST = self._saved_boost
         imm._poke_state["snap"] = None
 
     def _snap(self, p=0.70, age_secs=0.0, price_age_secs=0.0, err=None,
@@ -29736,6 +29742,41 @@ class TestPokemonFairGate(unittest.TestCase):
         bot = self._bot()
         bot.run_cycle()
         self.assertEqual(bot.state.selected[self.T].cutoff, want)
+
+    def test_size_boost_to_the_program_end(self):
+        # Jack 2026-12-04 "Yes, x6 to the end": x2 on the family x3 until the
+        # December listing programs end (2026-12-06 05:00Z = midnight ET
+        # Saturday night), then the family x3 alone
+        imm.POKE_SIZE_BOOST = self._saved_boost
+        self.assertEqual(imm.POKE_SIZE_BOOST, 2.0)
+        end = datetime(2026, 12, 6, 5, 0, tzinfo=timezone.utc)
+        self.assertEqual(imm.POKE_SIZE_BOOST_UNTIL, end)
+        self.assertEqual(imm.poke_size_boost("KXPOKEMON", end - timedelta(seconds=1)), 2.0)
+        self.assertEqual(imm.poke_size_boost("KXPOKEMON", end), 1.0)
+        self.assertEqual(imm.poke_size_boost("KXPOKEMON", end + timedelta(days=30)), 1.0)
+        self.assertEqual(imm.poke_size_boost("KXMORTGAGERATE", end - timedelta(hours=1)), 1.0)
+        # the family multiplier every sizing site reads: x6 before, x3 after
+        far = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        past = datetime(2000, 1, 1, tzinfo=timezone.utc)
+        with mock.patch.object(imm, "POKE_SIZE_BOOST_UNTIL", past):
+            after = imm.applied_mention_mult("KXPOKEMON")
+            lv_after = imm.base_scaled_levels("KXPOKEMON")
+        with mock.patch.object(imm, "POKE_SIZE_BOOST_UNTIL", far):
+            before = imm.applied_mention_mult("KXPOKEMON")
+            lv_before = imm.base_scaled_levels("KXPOKEMON")
+        self.assertAlmostEqual(after, 3.0 * imm.size_test_mult("KXPOKEMON"))
+        self.assertAlmostEqual(before, 2.0 * after)
+        self.assertEqual([t for t, _ in lv_before], [t for t, _ in lv_after])
+        self.assertTrue(all(b > a for (_, b), (_, a) in zip(lv_before, lv_after)))
+        # off switches: IMM_POKE_SIZE_BOOST=1, or an unreadable end
+        with mock.patch.object(imm, "POKE_SIZE_BOOST_UNTIL", far), \
+                mock.patch.object(imm, "POKE_SIZE_BOOST", 1.0):
+            self.assertAlmostEqual(imm.applied_mention_mult("KXPOKEMON"), after)
+        with mock.patch.object(imm, "POKE_SIZE_BOOST_UNTIL", None):
+            self.assertEqual(imm.poke_size_boost("KXPOKEMON", past), 1.0)
+        # ...and a series outside the family never takes it
+        with mock.patch.object(imm, "POKE_SIZE_BOOST_UNTIL", far):
+            self.assertEqual(imm.poke_size_boost("KXFM30YMTG"), 1.0)
 
     def test_gate_reasons_fail_closed(self):
         now = time.time()

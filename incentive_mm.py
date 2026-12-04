@@ -2904,6 +2904,9 @@ def applied_mention_mult(series: str) -> float:
         _dm = globals().get("named_event_day_mult", lambda s, n=None: None)(series)
         if _dm is not None and ov.size_mult > 0:
             m *= _dm / ov.size_mult
+    # ...the Pokemon family's dated step (POKE_SIZE_BOOST: x2 on its x3 to
+    # the December listing programs' end, 2026-12-04)
+    m *= globals().get("poke_size_boost", lambda s, n=None: 1.0)(series)
     # ...an international rain daily's base (RAIN_DAILY_INTL_BASE, 2026-10-31)
     m *= rain_daily_intl_base_mult(series)
     # ...and the base size split test's half (SIZE_TEST_MULT, 2026-10-26)
@@ -17881,6 +17884,7 @@ _CONFIG_CODE_KNOBS = (
     "POKE_BAND_TOL_CENTS",
     "POKE_FAIR_TTL_MIN", "POKE_FAIR_REFRESH_SECS", "POKE_MOVE_HOLD_MIN",
     "POKE_CUTOFF_FROM_CLOSE_MIN", "POKE_SIZE_MULT",
+    "POKE_SIZE_BOOST", "POKE_SIZE_BOOST_UNTIL",     # x6 to the program end (2026-12-04)
     # ROI scan (2026-09-27): admission clock, hourly-window auto-arm, the
     # planned-restart order handoff, the realized floor anchor and the
     # near-cliff room priority
@@ -27327,6 +27331,39 @@ for _s in POKE_SERIES:
 
 def poke_series(series: str) -> bool:
     return POKE_ENABLE and series in POKE_SERIES
+
+
+# POKEMON x2 TO THE PROGRAM'S END (Jack 2026-12-04: "Yes, x6 to the end", to
+# "Size Pokemon up 2x (to x6) until the program ends at midnight ET
+# Saturday?"). On top of the family x3, every KXPOKEMON ladder rests
+# POKE_SIZE_BOOST (x2) until POKE_SIZE_BOOST_UNTIL, the December listing
+# programs' end (2026-12-06 05:00Z, midnight ET Saturday night); then the
+# family x3 alone again, so January's listing opens at x3 unless Jack says
+# otherwise. Weighed on the live books at 12/04 18:13Z: our 60 a side by day
+# was 4-6% of the 1,000-4,700 contracts at the touch, so the reward share
+# grows about in step with size -- modelled, others' size held fixed: $43 for
+# the rest of the program at x3, $62 at x4.5, $80 at x6, $112 at x9; worst
+# case, every resting order filled the wrong way at the biggest hour
+# (Saturday 00-08 ET, x4): $2.2k / $3.3k / $4.4k / $6.6k. No KXPOKEMON order
+# had ever filled (71 markets, Sep-Dec); the Sep-Nov replay had asks at
+# fair + 5 making +13.9c a contract. Rides applied_mention_mult like the
+# family x3, so the ladder, the caps and the estimator all see it.
+# IMM_POKE_SIZE_BOOST=1 turns it off; IMM_POKE_SIZE_BOOST_UNTIL moves the end
+# (an ISO time; unreadable = off).
+POKE_SIZE_BOOST = _env_float("IMM_POKE_SIZE_BOOST", 2.0)
+POKE_SIZE_BOOST_UNTIL = parse_iso_utc(
+    os.environ.get("IMM_POKE_SIZE_BOOST_UNTIL", "2026-12-06T05:00:00Z"))
+
+
+def poke_size_boost(series: str, now_utc: Optional[datetime] = None) -> float:
+    """POKE_SIZE_BOOST for an enrolled Pokemon series before
+    POKE_SIZE_BOOST_UNTIL, else 1.0 -- and 1.0 with the knob off (<= 0 or 1)
+    or an unreadable end."""
+    if POKE_SIZE_BOOST <= 0 or POKE_SIZE_BOOST == 1.0 \
+            or POKE_SIZE_BOOST_UNTIL is None or not poke_series(series):
+        return 1.0
+    now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    return POKE_SIZE_BOOST if now < POKE_SIZE_BOOST_UNTIL else 1.0
 
 
 def poke_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
@@ -55454,12 +55491,15 @@ class IncentiveMarketMaker:
         else:
             log("mortgage gate: OFF -- KXFM30YMTG/KXMORTGAGERATE not enrolled")
         if POKE_ENABLE:
+            _pb = poke_size_boost(min(POKE_SERIES)) if POKE_SERIES else 1.0
+            _pb_note = (f" (x{POKE_SIZE_MULT * _pb:g} until "
+                        f"{POKE_SIZE_BOOST_UNTIL:%Y-%m-%d %H:%M}Z)" if _pb != 1.0 else "")
             log(f"pokemon gate: {','.join(sorted(POKE_SERIES))} fail-closed on "
                 f"pokemon_fair's TCGplayer read, bids <= fair - "
                 f"{POKE_FAIR_TOL_CENTS}c, asks >= fair + {POKE_ASK_TOL_CENTS}c, "
                 f"a touch fighting the fair by over {POKE_BAND_TOL_CENTS}c "
                 f"stands aside, hold {POKE_MOVE_HOLD_MIN}m after a price "
-                f"jump, size x{POKE_SIZE_MULT:g}, 1-99c, out "
+                f"jump, size x{POKE_SIZE_MULT:g}{_pb_note}, 1-99c, out "
                 f"{POKE_CUTOFF_FROM_CLOSE_MIN / 60:g}h before close, ttl "
                 f"{POKE_FAIR_TTL_MIN}m, refresh {POKE_FAIR_REFRESH_SECS}s, "
                 f"status {POKE_STATUS_FILE}")
