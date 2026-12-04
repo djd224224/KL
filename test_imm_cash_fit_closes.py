@@ -16,8 +16,9 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import incentive_mm as imm                                           # noqa: E402
 import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import incentive_mm as imm                                           # noqa: E402
 imm_test_sandbox.install(imm)
 import test_incentive_mm as tim                                     # noqa: E402
 from test_incentive_mm import FakeClient, _clean_persist             # noqa: E402

@@ -4,10 +4,10 @@ market wave"). Log lines are the bot's own formats. No files, no network."""
 import unittest
 from datetime import datetime, timezone
 
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
 import bait_watch as bw
 import wave_alert as wa
-import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
 
 NOW = datetime(2026, 11, 11, 18, 0, tzinfo=timezone.utc)
 WAVE = {"KXSENATENOM-NCD-28-DDAV": "w1111-statenom", "KXTREASRACE-UT-28-R": "w1111-statenom",

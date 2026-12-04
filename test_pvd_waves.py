@@ -18,9 +18,9 @@ from datetime import datetime, timezone
 TMP = tempfile.mkdtemp(prefix="pvdw_test_")
 os.environ["PVD_WAVES_REGISTRY"] = os.path.join(TMP, "waves.json")
 os.environ["PVD_PICKOFF_STATE"] = os.path.join(TMP, "pickoff_state.json")
-import pvd_waves as pw  # noqa: E402
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import pvd_waves as pw  # noqa: E402
 
 INC = os.path.join(TMP, "inc")
 os.makedirs(INC, exist_ok=True)

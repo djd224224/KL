@@ -23,9 +23,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import earnings_announcements as ea                                 # noqa: E402
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import earnings_announcements as ea                                 # noqa: E402
 
 ET = ea.ET
 NOW = datetime(2026, 9, 27, 17, 0, tzinfo=timezone.utc)
