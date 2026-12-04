@@ -122,6 +122,12 @@ after --since, series in --series), idempotently:
                      markets"): JSON {TICKER or SERIES: $X}, re-read each run -- that market's cut
                      level in place of --cap-usd's (a ticker over its series); --cap-usd still turns
                      the cap on. Unreadable: the wave's cap for every market.
+  --cap-usd-file-hard  HARD LISTING CAP for the markets in --cap-usd-file (Jack 2026-12-04, "Yes,
+                     list at $1.5k"): each one is cut to its file $ by the touch EVERY run, at any
+                     pace and whatever it rests, and is never released. Why: a released giant
+                     listed at $7-11k pushed its candidate over the bot's $75k name bid cap, which
+                     keeps the best reward per $ and so rested nothing on it -- and the paced cap
+                     only cuts what RESTS over its level, so it could never cut it back.
   --pace-off X       OFF UNDER $X FOR THE PERIOD (Jack 2026-12-03: "Standing rule", on the 2028
                      wave's markets pacing under $0.75 -- his 11/27 "measure again, if <.75 then
                      turn off", made automatic): a market quoting to earn (the dashboard's row this
@@ -332,6 +338,9 @@ def main() -> int:
                     help="{TICKER or SERIES: $X} (JSON, re-read each run): that market's $ cap in place of "
                          "--cap-usd's, which still turns the cap on (Jack 2026-12-04: the 2028 wave's D primaries "
                          "sized to $1 at up to $1.5k -- their $1k cut paced them under $1)")
+    ap.add_argument("--cap-usd-file-hard", action="store_true",
+                    help="every market in --cap-usd-file is cut to its $ by the touch each run, any pace, "
+                         "whatever it rests, never released (Jack 2026-12-04: \"Yes, list at $1.5k\")")
     ap.add_argument("--cap-usd-release", type=float, default=1.10,
                     help="a capped market pacing under this 30+ min after its cut gets its sizes back")
     ap.add_argument("--cap-usd-recut-min", type=float, default=60.0,
@@ -630,7 +639,7 @@ def main() -> int:
         n_reach_sides, reach_mk = 0, set()
         n_pause = n_pause_off = n_pause_unw = 0
         n_fair = n_fair_none = 0
-        n_ucap = n_ucap_new = n_ucap_rel = n_ucap_lift = n_ucap_recut = 0
+        n_ucap = n_ucap_new = n_ucap_rel = n_ucap_lift = n_ucap_recut = n_ucap_hard = 0
         usd_cut, ucap_snap = 0.0, {}
         n_poff = n_poff_new = n_poff_pend = n_poff_lift = 0
         poff_snap: dict = {}
@@ -1125,6 +1134,9 @@ def main() -> int:
             # contracts and pacing above early bank payout threshold, move it down to $500"): last.
             if a.cap_usd > 0:
                 cap_t = ucap_at.get(t, ucap_at.get(t.split("-")[0], a.cap_usd))   # (PER-MARKET $ CAP)
+                # (HARD LISTING CAP, --cap-usd-file-hard: a market in the file is cut by its listing
+                # every run -- no pace or resting test, never released)
+                hard_t = bool(a.cap_usd_file_hard) and (t in ucap_at or t.split("-")[0] in ucap_at)
                 pk_ = e.get("period_start") or "wave-1104"
                 x_ = rows.get(t) if rows else None
                 if x_ is not None and x_.get("period") != pk_:
@@ -1143,7 +1155,7 @@ def main() -> int:
                         recut_ok_ = (now - ts(uc_prev["released"])).total_seconds() >= 60.0 * a.cap_usd_recut_min
                     except (TypeError, ValueError, KeyError):
                         recut_ok_ = False
-                if rel_ and not recut_ok_:
+                if rel_ and not recut_ok_ and not hard_t:
                     e["usd_cap"] = rel_rec_
                 elif held_ and not rel_ and t not in touch:
                     # no touch read for it this run: the cut stands as it was
@@ -1170,9 +1182,10 @@ def main() -> int:
                         k_ = "ask" if pos_ > 0 else "bid" if pos_ < 0 else None
                         cl_ = sd_[k_][1] * min(1.0, abs(pos_) / sd_[k_][0]) if k_ and sd_[k_][0] > 0 else 0.0
                         act_ = sd_["bid"][1] + sd_["ask"][1] - cl_
-                    new_ok = (not held_ and proj_ is not None and proj_ >= a.bank_usd
-                              and (x_ or {}).get("est_src") == "bot" and act_ is not None and act_ > cap_t)
-                    if held_ and proj_ is not None and age_ >= 1800 and proj_ < a.cap_usd_release:
+                    new_ok = hard_t or (not held_ and proj_ is not None and proj_ >= a.bank_usd
+                                        and (x_ or {}).get("est_src") == "bot" and act_ is not None and act_ > cap_t)
+                    n_ucap_hard += hard_t
+                    if held_ and not hard_t and proj_ is not None and age_ >= 1800 and proj_ < a.cap_usd_release:
                         e["usd_cap"] = {"period": pk_, "since": since_, "released": stamp,
                                         "why": (f"{stamp}: pacing ${proj_:.2f} at the cut, under "
                                                 f"${a.cap_usd_release:.2f}: its sizes back"
@@ -1228,6 +1241,8 @@ def main() -> int:
                             for k_ in ("why", "usd"):
                                 if k_ in uc_prev:
                                     rec_[k_] = uc_prev[k_]
+                        if hard_t:
+                            rec_["hard"] = True
                         if held_ or rec_.get("set"):
                             e["usd_cap"] = rec_
                             n_ucap += 1
@@ -1375,6 +1390,7 @@ def main() -> int:
                     + (f"{a.cap_usd_recut_min:g}+ min after a release" if a.cap_usd_recut_min >= 0 else "(off)")
                     + f", ${usd_cut:,.0f} cut by the touch), {n_ucap_rel} released under ${a.cap_usd_release:.2f}"
                     + (f"; {len(ucap_at)} market(s)/series on their own cap" if ucap_at else "")
+                    + (f", HARD by the listing ({n_ucap_hard} judged)" if ucap_at and a.cap_usd_file_hard else "")
                     + ucap_why)                      # (with the cap on: only a $ cap file it could not read)
         elif n_ucap_lift or ucap_why:
             msg += (ucap_why or "; $ cap: off") + f": {n_ucap_lift} cuts undone"

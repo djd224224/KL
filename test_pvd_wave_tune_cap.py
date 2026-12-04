@@ -125,6 +125,52 @@ class CapTests(unittest.TestCase):
         self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (510, 510))
         self.assertIn("$ cap file unreadable", out)
 
+    def test_hard_a_market_in_the_file_is_cut_by_its_listing_at_any_pace_and_never_released(self):
+        # Jack 2026-12-04 "Yes, list at $1.5k": a released giant listed at $7-11k pushed its name over the
+        # bot's $75k name bid cap and rested NOTHING, so the paced cap (resting > $X) never cut it back
+        f = os.path.join(self.d, "cap.json")
+        json.dump({R1: 800}, open(f, "w"))
+        hard = ("--cap-usd", "500", "--cap-usd-file", f, "--cap-usd-file-hard")
+        self.proj[R1] = 0.50                               # under the bank line and the release
+        self.rest[R1] = {"bid": [0, 0.0], "ask": [0, 0.0]}  # resting nothing
+        L, _ = self.run_tune(extra=("--cap-usd", "500", "--cap-usd-file", f))
+        self.assertNotIn("bid_size", L[R1])                # the paced cap: not cut
+        L, out = self.run_tune(extra=hard)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (816, 816))
+        self.assertTrue(L[R1]["usd_cap"]["hard"])
+        self.assertIn("HARD by the listing", out)
+        self.assertNotIn("bid_size", L[R2])                # not in the file: the paced rule (R2 paces $1.20)
+        # never released, however long and however low it paces
+        L[R1]["usd_cap"]["since"] = (datetime.now(timezone.utc) - timedelta(minutes=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        json.dump({"markets": L}, open(self.lst, "w"))
+        L, out = self.run_tune(extra=hard)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (816, 816))
+        self.assertNotIn("released", L[R1]["usd_cap"])
+        self.assertIn("0 released", out)
+        # dashboard down: still cut (the listing is the test)
+        self.dash_up = False
+        L, _ = self.run_tune(extra=hard)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (816, 816))
+        # a market released before the flag was on is cut at once, not after the re-cut wait
+        self.dash_up = True
+        self.setUp()
+        L, _ = self.run_tune()                             # cut at $2.50 (the paced rule)
+        self.assertEqual(L[R1]["bid_size"], 510)
+        self.proj[R1] = 1.05
+        stamp = (datetime.now(timezone.utc) - timedelta(minutes=31)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        L[R1]["usd_cap"]["since"] = stamp
+        json.dump({"markets": L}, open(self.lst, "w"))
+        L, _ = self.run_tune()
+        self.assertIn("released", L[R1]["usd_cap"])
+        self.assertNotIn("bid_size", L[R1])
+        json.dump({R1: 800}, open(f, "w"))
+        L, _ = self.run_tune(extra=hard)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (816, 816))
+        self.assertEqual(L[R1]["usd_cap"].get("flips"), 1)
+        # flag off again: back to the paced rule (released 1 h after the hard cut is judged afresh)
+        L, out = self.run_tune(extra=("--cap-usd", "500", "--cap-usd-file", f))
+        self.assertNotIn("HARD", out)
+
     def test_idempotent_no_rewrite(self):
         L1, _ = self.run_tune()
         L2, out = self.run_tune()
