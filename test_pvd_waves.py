@@ -14,6 +14,7 @@ import unittest
 import contextlib
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+from unittest import mock
 
 TMP = tempfile.mkdtemp(prefix="pvdw_test_")
 os.environ["PVD_WAVES_REGISTRY"] = os.path.join(TMP, "waves.json")
@@ -203,6 +204,34 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("| close clamp | on -- the side that reduces a position ... |", txt)
         self.assertIn("| daily-loss halt ($ of P&L today) | 5000 |", txt)
         self.assertIn("| switch HALT | off |", txt)
+
+    def test_every_wave_paces_off_under_the_default(self):
+        """P4 (Jack 2026-12-03, "build P2, 4, 6"): "The wave pacer's rule (off after two reads
+        under $0.75) runs for every family paced against the $1 floor, and it reports what it
+        did instead of asking". A main group that names no --pace-off runs PACE_OFF_DEFAULT."""
+        w = {"series": ["KXGOOD"], "near": ["KXNEAR"], "since": "2026-11-09T00:00:00Z", "port": 8790,
+             "dir": "pvd-watch-w", "scan_size": 200, "budget": 50000, "stop_cap": None, "preset": "default",
+             "tune": list(pw.PRESETS["default"]), "near_tune": list(pw.PRESETS["near"]),
+             "near_scan": {"live": 80, "dead": 120, "decided": 300}, "enabled": True,
+             "added": "2026-11-09T01:00:00Z"}
+        val = lambda cmd: [cmd[i + 1] for i, x in enumerate(cmd) if x == "--pace-off"]
+        self.assertEqual(pw.PACE_OFF_DEFAULT, 0.75)
+        self.assertEqual(val(pw.tune_cmd("w", w, False)), ["0.75"])
+        self.assertEqual(val(pw.tune_cmd("w", w, True, group="near")), [])     # the near group: not paced
+        # a wave's own value wins, 0 keeps it out; the registry is not written
+        for own in ("0.5", "0"):
+            ww = dict(w, tune=list(w["tune"]) + ["--pace-off", own])
+            self.assertEqual(val(pw.tune_cmd("w", ww, False)), [own])
+        self.assertNotIn("--pace-off", w["tune"])
+        with mock.patch.object(pw, "PACE_OFF_DEFAULT", 0.0):
+            self.assertEqual(val(pw.tune_cmd("w", w, False)), [])
+        # the report says what each group runs
+        txt = "\n".join(pw.param_table("w", w))
+        self.assertIn("| `--pace-off` | not set: $0.75, every wave's default (PVD_PACE_OFF_DEFAULT; "
+                      "`setarg w pace-off 0` keeps this wave out) |", txt)
+        self.assertIn("| `--pace-off` | not set: off: the near group is not paced |", txt)
+        txt = "\n".join(pw.param_table("w", dict(w, tune=list(w["tune"]) + ["--pace-off", "0"])))
+        self.assertIn("| `--pace-off` | 0 |", txt)
 
     def test_scope(self):
         cs = pw.scope_checks(["KXGOOD", "KXONE", "KXCCLA", "KXTV", "KXNEW"], ["KXNEAR"], detect(), auto=True)

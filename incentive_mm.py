@@ -2917,6 +2917,9 @@ def applied_mention_mult(series: str) -> float:
     m *= globals().get("poke_size_boost", lambda s, n=None: 1.0)(series)
     # ...an international rain daily's base (RAIN_DAILY_INTL_BASE, 2026-10-31)
     m *= rain_daily_intl_base_mult(series)
+    # ...the family's size step (SIZE STEPS, P4 2026-12-04: x1, x1.5, x2.25 ... up
+    # to its ceiling)
+    m *= globals().get("size_step_mult", lambda s_: 1.0)(series)
     # ...and the base size split test's half (SIZE_TEST_MULT, 2026-10-26)
     return m * size_test_mult(series)
 
@@ -3785,10 +3788,193 @@ def note_programmed(tickers) -> None:
     EVENT_PROGRAMMED_SUFFIXES.update({k: frozenset(v) for k, v in sufs.items()})
 
 
+# FAMILY CEILINGS (P4, 2026-12-04): SIZE_CEILINGS_FILE (STATUS_DIR/size_ceilings.json),
+# written by hand -- {"ceilings": {"<series, or a dashboard family>": {"event": N, "size": M}}}:
+# "event" the most EVENT ROOM FOLLOWS SIZE raises an event's net cap to (contracts; 0 = no rise),
+# "size" the most SIZE STEPS may grow the family over its size today (2.25 = two x1.5 steps; x1
+# or under = no step, never a cut). A series' own
+# entry wins over its family's (the dashboard's families: imm_dashboard.family_of, as the family
+# side leans read them). Hot-loaded by mtime (checked every HOT_FILE_CHECK_SECS); a bad read
+# keeps the last good one; no file = no ceilings set (event rooms up to EVENT_ROOM_CEILING, no
+# size steps).
+HOT_FILE_CHECK_SECS = 5.0
+_size_ceilings: dict = {"mtime": None, "checked": float("-inf"), "data": {}}
+_size_steps: dict = {"mtime": None, "checked": float("-inf"), "data": {}}
+
+
+def _hot_json(path: Optional[str], cache: dict) -> dict:
+    """The JSON object at `path`, re-read when its mtime moves (looked at most every
+    HOT_FILE_CHECK_SECS); {} with no file; a read that fails keeps the last good one."""
+    if not path:
+        return {}
+    mono = time.monotonic()
+    if mono - cache["checked"] < HOT_FILE_CHECK_SECS:
+        return cache["data"]
+    cache["checked"] = mono
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        if cache["mtime"] is not None:
+            log(f"[IMM] {os.path.basename(path)}: gone, nothing set")
+        cache.update(mtime=None, data={})
+        return cache["data"]
+    if mt != cache["mtime"]:
+        cache["mtime"] = mt
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            if not isinstance(d, dict):
+                raise ValueError("not a JSON object")
+            cache["data"] = d
+            log(f"[IMM] {os.path.basename(path)}: read ({len(d.get('ceilings') or d.get('families') or {})} entries)")
+        except Exception as e:
+            log(f"[IMM] ! {os.path.basename(path)}: unreadable ({type(e).__name__}: {e}); "
+                f"the last good read stands")
+    return cache["data"]
+
+
+def _ceiling_entry(table: dict, series: str) -> Optional[dict]:
+    """A series' own entry in a family-keyed table, else its dashboard family's."""
+    e = table.get(series)
+    if isinstance(e, dict):
+        return e
+    fam = globals().get("series_family", lambda s_: "")(series)
+    e = table.get(fam) if fam else None
+    return e if isinstance(e, dict) else None
+
+
+def size_ceiling(series: str, key: str) -> Optional[float]:
+    """The family ceiling `key` ("event" or "size") that SIZE_CEILINGS_FILE sets for
+    `series` (its own entry, else its family's), None when none is set. 0 is a ceiling
+    ("event": 0 = no room over the family's cap); a negative or non-number is none."""
+    table = _hot_json(globals().get("SIZE_CEILINGS_FILE"), _size_ceilings).get("ceilings") or {}
+    if not isinstance(table, dict) or not table:
+        return None
+    e = _ceiling_entry(table, series)
+    if e is None or e.get(key) is None:
+        return None
+    try:
+        v = float(e[key])
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v >= 0 else None
+
+
+# SIZE STEPS (P4; Jack 2026-12-03, "build P2, 4, 6": "You set a ceiling per family. The bot
+# steps toward it by x1.5 only while the change registry's 7-day readout of the last step is
+# positive, and steps back when it isn't"). imm_size_steps.py, run after the daily review's
+# registry pass, keeps SIZE_STEPS_FILE (STATUS_DIR/size_steps.json) -- {"families": {family:
+# {"mult": m, ...}}}, m 1, 1.5, 2.25 ... -- and registers every step in the change registry,
+# which reads it out at 7 days. The step rides applied_mention_mult, the family-size wire: the
+# rungs, the per-market and per-event caps and the skew knees step together, and the estimator
+# projects the stepped ladder against the payout floor. The family's "size" ceiling in
+# SIZE_CEILINGS_FILE bounds it here too, so lowering or deleting a ceiling takes the step back
+# within seconds. A hand-tuned ladder (a series with its own levels or cap) stays literal, as
+# the family multiple does. IMM_SIZE_STEPS=0: no step anywhere.
+SIZE_STEPS = os.environ.get("IMM_SIZE_STEPS", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def size_step_mult(series: str) -> float:
+    """The family size step `series` rests at (SIZE STEPS): its family's "mult" in
+    SIZE_STEPS_FILE, at most its "size" ceiling; 1.0 with no step, no ceiling or the switch off."""
+    if not SIZE_STEPS:
+        return 1.0
+    fams = _hot_json(globals().get("SIZE_STEPS_FILE"), _size_steps).get("families") or {}
+    if not isinstance(fams, dict) or not fams:
+        return 1.0
+    e = _ceiling_entry(fams, series)
+    if e is None:
+        return 1.0
+    try:
+        m = float(e.get("mult") or 1.0)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(m) or m <= 1.0:
+        return 1.0
+    # (a ceiling at or under x1 is no step -- never a cut: "size" bounds growth)
+    c = size_ceiling(series, "size")
+    return 1.0 if c is None or c <= 1.0 else min(m, c)
+
+
+# EVENT ROOM FOLLOWS SIZE (P4; Jack 2026-12-03, "build P2, 4, 6": "Every event cap =
+# programmed strikes x side size at the current hour, overnight and Saturday included, up to a
+# ceiling per family. album_event_room already does this for one family; this does it for
+# all"). THE CLASS: an event whose programmed strikes' one-side ladders at this hour's size -- the
+# family multiple and its size step, the quiet-hours and evening windows, the Saturday step, the
+# family's side lean -- add up to more than its net cap, which then splits each strike to cap /
+# strikes a side. Fixed one family at a time so far, each by name: KXRT 5,000 (11/10), the
+# precipitation counts 7,000 "so the 180 can sit overnight" (11/30), the rain / snow days 240 a
+# market (12/01), the index highs / lows 5,000 (12/03), the album's every strike at the hour
+# (12/03). Now every family's cap is at least that room (event_size_room), up to its ceiling:
+# its own "event" in SIZE_CEILINGS_FILE, else EVENT_ROOM_CEILING -- 5,000, what Jack chose for
+# KXRT, the index events and the GTA VI album. It never lowers a cap. A cap that is a pilot's or
+# a session's own risk term is its own ceiling and stays as it is: a wave's, the OpenRouter share
+# events' (one bet), an election night session's, the YouTube and Trump weekly pilots', the art
+# lots' and the AS-test families' (whose album room is their own). The room moves with the hour,
+# the album's way: a position built overnight past the day's room stops adding by day (nothing
+# is unwound). IMM_EVENT_ROOM_SIZE=0: the caps as before.
+EVENT_ROOM_SIZE = os.environ.get("IMM_EVENT_ROOM_SIZE", "1").strip().lower() not in (
+    "0", "off", "false", "no")
+EVENT_ROOM_CEILING = _env_float("IMM_EVENT_ROOM_CEILING", 5000.0)
+# event -> (minute, programmed strikes, room): the cap is read per market several times a cycle
+_event_room_memo: Dict[str, Tuple[int, int, float]] = {}
+
+
+def event_room_ceiling(series: str) -> float:
+    """The most EVENT ROOM FOLLOWS SIZE raises an event cap of `series` to: its family's
+    "event" ceiling (SIZE_CEILINGS_FILE), else EVENT_ROOM_CEILING."""
+    c = size_ceiling(series, "event")
+    return EVENT_ROOM_CEILING if c is None else c
+
+
+def event_size_room(event_ticker: str, now_utc: Optional[datetime] = None) -> float:
+    """Every programmed strike's one-side ladder at this hour (EVENT ROOM FOLLOWS SIZE):
+    EVENT_PROGRAMMED_N x the series' hour-scaled side (hour_scaled_levels: the family multiple
+    and step, the hour and Saturday windows) x its larger side lean. 0 with no programmed
+    strike. Kept a minute per event when read at the live clock."""
+    n = EVENT_PROGRAMMED_N.get(event_ticker, 0)
+    if n <= 0:
+        return 0.0
+    now = now_utc or datetime.now(timezone.utc)
+    minute = int(now.timestamp() // 60)
+    if now_utc is None:
+        hit = _event_room_memo.get(event_ticker)
+        if hit is not None and hit[0] == minute and hit[1] == n:
+            return hit[2]
+    series = series_of(event_ticker)
+    side = float(sum(sz for _t, sz in hour_scaled_levels(series, now)))
+    lean = globals().get("series_side_mults", lambda s_: (1.0, 1.0))(series)
+    room = n * side * max(1.0, *lean)
+    if now_utc is None:
+        if len(_event_room_memo) > 50000:
+            _event_room_memo.clear()
+        _event_room_memo[event_ticker] = (minute, n, room)
+    return room
+
+
 def event_cap_contracts(event_ticker: str) -> float:
-    """Per-event net cap, scaled commensurately with the family ladder
+    """Per-event net cap: the family's (event_cap_static), raised to the event's size
+    room up to its ceiling (EVENT ROOM FOLLOWS SIZE) unless it is a pilot's or a
+    session's own (event_cap_static's own=True)."""
+    cap, own = _event_cap_static(event_ticker)
+    if own or not EVENT_ROOM_SIZE:
+        return cap
+    ceil_ = event_room_ceiling(series_of(event_ticker))
+    if ceil_ <= cap:
+        return cap
+    return max(cap, min(event_size_room(event_ticker), ceil_))
+
+
+def event_cap_static(event_ticker: str) -> float:
+    """The per-event net cap before EVENT ROOM FOLLOWS SIZE."""
+    return _event_cap_static(event_ticker)[0]
+
+
+def _event_cap_static(event_ticker: str) -> Tuple[float, bool]:
+    """(cap, own): the per-event net cap, scaled commensurately with the family ladder
     multiplier (mention x1.5 -> event cap 750; Jack 2026-07-28); the
-    OpenRouter market-share family's is SHARE_EVENT_CAP (_share_x1)."""
+    OpenRouter market-share family's is SHARE_EVENT_CAP (_share_x1). own = a
+    pilot's or a session's own risk term, which EVENT ROOM FOLLOWS SIZE leaves as it is."""
     # an event with a LIVE post-vote dead-book entry (Jack 2026-11-07: "cap at
     # 3k contracts per event", then "remove event cap"): PVD_EVENT_CAP. At the bot's 1,000 a 12-candidate
     # 2028 primary (KXDPRESPRIMARY-28NY) split it ~166 a side, under the list's
@@ -3797,19 +3983,19 @@ def event_cap_contracts(event_ticker: str) -> float:
     if _pvs and globals().get("PVD_EVENT_CAP", 0) > 0:
         _st = _pvs.get(event_ticker)
         if _st is not None and _st > datetime.now(timezone.utc):
-            return globals()["PVD_EVENT_CAP"]
+            return globals()["PVD_EVENT_CAP"], True
     series = series_of(event_ticker)
     if _share_x1(series):
-        return SHARE_EVENT_CAP
+        return SHARE_EVENT_CAP, True
     # an art lot (ART FLOOR BOOST, 2026-11-11): ART_EVENT_CAP
     if globals().get("art_boost_series", lambda s: False)(series):
-        return globals()["ART_EVENT_CAP"]
+        return globals()["ART_EVENT_CAP"], True
     # an election night session (2026-11-04): ENS_EVENT_CAP
     if series in globals().get("ENS_SERIES", ()):
-        return globals()["ENS_EVENT_CAP"]
+        return globals()["ENS_EVENT_CAP"], True
     # the YouTube #2 pilot (2026-10-05): YT2_EVENT_CAP net per event
     if series in globals().get("YT2_SERIES", ()) and globals().get("YT2_ENABLE"):
-        return globals()["YT2_EVENT_CAP"]
+        return globals()["YT2_EVENT_CAP"], True
     # the opportunistic AS test's families (gas 2026-10-25; Billboard and
     # VoteHub 2026-10-27)
     _asf = astest_family(series)
@@ -3817,13 +4003,13 @@ def event_cap_contracts(event_ticker: str) -> float:
         # (a first-week streams event before release: room for every
         # programmed strike's whole ladder, album_event_room, 2026-12-03)
         return max(astest_knob(_asf, "EVENT_CAP"),
-                   globals().get("album_event_room", lambda e: 0.0)(event_ticker))
+                   globals().get("album_event_room", lambda e: 0.0)(event_ticker)), True
     # the YouTube #1 leader-bid pilot (2026-10-14): YT1_EVENT_CAP net per event
     if series == globals().get("YT1_SERIES") and globals().get("YT1_ENABLE"):
-        return globals()["YT1_EVENT_CAP"]
+        return globals()["YT1_EVENT_CAP"], True
     # the YouTube weekly pilot (2026-10-06): YTW_EVENT_CAP net per event
     if series == globals().get("YTW_SERIES") and globals().get("YTW_ENABLE"):
-        return globals()["YTW_EVENT_CAP"]
+        return globals()["YTW_EVENT_CAP"], True
     # the Trump weekly pilots (2026-10-11): TWK_EVENT_CAP net per event --
     # TWK_SAY_EVENT_CAP for the TRUMPSAY group (2026-11-01): their RESTING cap;
     # TWK_SAY_FILL_CAP bounds their filled net in the quote loop
@@ -3831,21 +4017,21 @@ def event_cap_contracts(event_ticker: str) -> float:
         if series in globals().get("TWK_SAY_SERIES", ()):
             # (a group event's own resting cap: the GTA VI album's 5,000)
             return globals()["TWK_SAY_EVENT_RESTING_CAP"].get(
-                event_ticker_of(event_ticker), globals()["TWK_SAY_EVENT_CAP"])
-        return globals()["TWK_EVENT_CAP"]
+                event_ticker_of(event_ticker), globals()["TWK_SAY_EVENT_CAP"]), True
+        return globals()["TWK_EVENT_CAP"], True
     # the NFL auto families (2026-10-12) and the league auto families
     # (2026-10-15): the ladders' / escalators' event cap
     if nfl_auto_entry(series) is not None or league_auto_entry(series) is not None:
-        return MAX_EVENT_CONTRACTS * applied_mention_mult("KXNFLLADDERREC")
+        return MAX_EVENT_CONTRACTS * applied_mention_mult("KXNFLLADDERREC"), False
     # Rotten Tomatoes (Jack 2026-11-10: "increase per-event cap to 5k"):
     # RT_EVENT_CAP net per film event, in place of 1,000 x the family's x3
     if series == "KXRT" and globals().get("RT_EVENT_CAP", 0) > 0:
-        return globals()["RT_EVENT_CAP"]
+        return globals()["RT_EVENT_CAP"], False
     # the weekday-precipitation counts (Jack 2026-11-30: "5000 net across all
     # 33 cities, since they are one event", then "increase 5000 to 7000 so the
     # 180 can sit overnight"): PRECIP_DAYS_EVENT_CAP, ahead of FAIR LEAD's room
     if globals().get("precip_days_series", lambda s: False)(series):
-        return globals()["PRECIP_DAYS_EVENT_CAP"]
+        return globals()["PRECIP_DAYS_EVENT_CAP"], False
     # a rain / snow day series (THE DAY SERIES' ROOM, 2026-12-01):
     # WX_DAY_EVENT_PER_MARKET for each of the event's programmed markets, never
     # under what the rules below give it
@@ -3872,11 +4058,11 @@ def event_cap_contracts(event_ticker: str) -> float:
                    globals()["FAIR_LEAD_EVENT_PER_MARKET"]
                    * EVENT_PROGRAMMED_N.get(event_ticker, 0),
                    MAX_EVENT_CONTRACTS * applied_mention_mult(series),
-                   wx_room, idx_room)
+                   wx_room, idx_room), False
     # (a Zillow far month's x5 too: THE FAR MONTHS, home_far_mult)
     return max(MAX_EVENT_CONTRACTS * applied_mention_mult(series)
                * globals().get("home_far_mult", lambda t: 1.0)(event_ticker),
-               wx_room, idx_room)
+               wx_room, idx_room), False
 
 
 # CORRELATED EXPOSURE GROUPS (Jack 2026-11-29: "build a mechanism more generally
@@ -17111,6 +17297,10 @@ EVENT_LEVEL_STANDOFF = os.environ.get("IMM_EVENT_STANDOFF", "1") == "1"
 STATUS_DIR = os.environ.get(
     "IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")
 HALT_FILE = os.path.join(STATUS_DIR, "HALT")
+# FAMILY CEILINGS (hand-written) and SIZE STEPS (imm_size_steps.py), P4 2026-12-04
+SIZE_CEILINGS_FILE = os.environ.get("IMM_SIZE_CEILINGS_FILE",
+                                    os.path.join(STATUS_DIR, "size_ceilings.json"))
+SIZE_STEPS_FILE = os.environ.get("IMM_SIZE_STEPS_FILE", os.path.join(STATUS_DIR, "size_steps.json"))
 # UNWIND ONLY (Jack 2026-11-08: "Turn it back on only for unwinding
 # positions", after the 2028 wave's pick-offs and "Turn off bot"). While this
 # file exists every market the bot manages quotes only the side that reduces
@@ -18482,6 +18672,7 @@ _CONFIG_CODE_KNOBS = (
     "RT_FLOOR_BOOST_MAX",         # RT up to x2.5 to clear the payout floor (2026-11-01)
     "INDEX_FLOOR_BOOST_MAX", "INDEX_FLOOR_BOOST_SIDE_CAP",   # INDEX FLOOR BOOST (2026-12-02)
     "INDEX_EVENT_CAP", "INDEX_BOOST_MARKET_CAP",             # INDEX EVENT ROOM (2026-12-03)
+    "EVENT_ROOM_SIZE", "EVENT_ROOM_CEILING", "SIZE_STEPS",   # P4: EVENT ROOM FOLLOWS SIZE, SIZE STEPS (2026-12-04)
     # RT locked strikes, 500 a side (2026-11-03)
     "RT_LOCKED_MODE", "RT_LOCKED_MIN_REVIEWS", "RT_LOCKED_MIN_GAP", "RT_LOCKED_P",
     "RT_LOCKED_MAX_DAYS", "RT_LOCKED_SIDE",

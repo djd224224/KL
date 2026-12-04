@@ -4160,6 +4160,72 @@ def sec_changes(day: date) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 8b. What the rules did on their own (P4)
+# ---------------------------------------------------------------------------
+
+RULES_LIST_MAX = 12          # markets named per wave; the rest are counted
+
+
+def _in_day_rows(path: str, s: float, e: float) -> List[dict]:
+    """The JSON lines of `path` whose "at" falls in [s, e)."""
+    out = []
+    for r in _iter_jsonl(path):
+        t = _ts_of(r.get("at")) if isinstance(r, dict) else None
+        if t is not None and s <= t < e:
+            out.append(r)
+    return out
+
+
+def sec_rules(day: date) -> dict:
+    """What the bot's rules did on their own in the ET day, reported rather than asked (P4;
+    Jack 2026-12-03, "build P2, 4, 6": the wave pacer "reports what it did instead of
+    asking"): every registry wave's pace-offs (pace_off.jsonl in the wave's dir, which
+    pvd_wave_tune --pace-off appends) and every family size step (size_steps.json's history,
+    which imm_size_steps.py keeps; it runs after collect, so a morning's step shows in the
+    next morning's pack), with the ceilings in force (size_ceilings.json)."""
+    s, e = et_bounds(day)
+    reg = _load_json(os.path.join(RUN_LOGS, "pvd-scan", "waves.json"), {}) or {}
+    reg = reg.get("waves") if isinstance(reg, dict) else None
+    waves, n_off = [], 0
+    for name, w in sorted(reg.items() if isinstance(reg, dict) else []):
+        if not isinstance(w, dict) or not w.get("dir"):
+            continue
+        rows = _in_day_rows(os.path.join(RUN_LOGS, str(w["dir"]), "pace_off.jsonl"), s, e)
+        if not rows:
+            continue
+        rows.sort(key=lambda r: (_f(r.get("proj")), str(r.get("ticker"))))
+        n_off += len(rows)
+        waves.append({"wave": name, "n": len(rows), "under": rows[0].get("under"),
+                      "markets": [{"ticker": r.get("ticker"), "proj": r.get("proj"), "reads": r.get("reads"),
+                                   "hours_in": r.get("hours_in"), "at": r.get("at")}
+                                  for r in rows[:RULES_LIST_MAX]]})
+    waves.sort(key=lambda w: (-w["n"], w["wave"]))
+    steps_p = os.environ.get("IMM_SIZE_STEPS_FILE") or os.path.join(STATUS_DIR, "size_steps.json")
+    ceil_p = os.environ.get("IMM_SIZE_CEILINGS_FILE") or os.path.join(STATUS_DIR, "size_ceilings.json")
+    st = _load_json(steps_p, {}) or {}
+    fams = st.get("families") if isinstance(st, dict) and isinstance(st.get("families"), dict) else {}
+    moves, stepped = [], []
+    for k, f in sorted(fams.items()):
+        if not isinstance(f, dict):
+            continue
+        for h in f.get("history") or []:
+            t = _ts_of(h.get("at")) if isinstance(h, dict) else None
+            if t is not None and s <= t < e:
+                moves.append({"key": k, "from": h.get("from"), "to": h.get("to"), "dir": h.get("dir"),
+                              "why": h.get("why"), "reg": h.get("key"), "at": h.get("at")})
+        stepped.append({"key": k, "mult": f.get("mult"), "hold": f.get("hold")})
+    moves.sort(key=lambda m: (_ts_of(m.get("at")) or 0.0, m["key"]))
+    ce = _load_json(ceil_p, {}) or {}
+    ce = ce.get("ceilings") if isinstance(ce, dict) and isinstance(ce.get("ceilings"), dict) else {}
+    ceilings = [{"key": k, "size": v.get("size"), "event": v.get("event")}
+                for k, v in sorted(ce.items()) if isinstance(v, dict)]
+    return {"pace_offs": {"n": n_off, "waves": waves},
+            "size_steps": {"moves": moves, "families": stepped, "ceilings": ceilings},
+            "basis": "the rules' own records: each registry wave's pace_off.jsonl, size_steps.json, "
+                     "size_ceilings.json"}
+
+
+# ---------------------------------------------------------------------------
 # Ledger (append-only findings memory)
 # ---------------------------------------------------------------------------
 
@@ -7315,6 +7381,10 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
         ev["data"] = _section("data", sec_data, day)
     if want("changes"):
         ev["changes"] = _section("changes", sec_changes, day)
+    # 8b. what the rules did on their own: the wave pace-offs and the family size steps (P4,
+    # 2026-12-04: "reports what it did instead of asking"); IMM_REVIEW_RULES=0 turns it off
+    if want("rules") and os.environ.get("IMM_REVIEW_RULES", "1") != "0":
+        ev["rules"] = _section("rules", sec_rules, day)
     commits = (ev.get("changes") or {}).get("commits") or []
     ev["ledger"] = _section("ledger", sec_ledger, day, commits)
     # every IMM change, measured at 7 days (Jack 2026-11-26); IMM_REVIEW_REGISTRY=0 turns it off
@@ -7850,6 +7920,46 @@ def _ev_changes(ev: dict, a) -> None:
       + ("; ".join(f"{x['file']} {x['change']}" for x in cfg.get("changes") or []) or "no changes"))
 
 
+def _ev_rules(ev: dict, a) -> None:
+    # 8b what the rules did on their own (P4)
+    ru = ev.get("rules")
+    if ru is None:
+        return
+    a("\n## 8b. What the rules did on their own (reported, not asked)")
+    if ru.get("error"):
+        a(f"FAILED: {ru['error']} -- a finding of kind review.")
+        return
+    a("Rules acting as built (P4, Jack 2026-12-03: the wave pacer \"reports what it did instead of asking\"): "
+      "report them; a decision card only where one acted where it should not have.")
+    po = ru.get("pace_offs") or {}
+    ws = po.get("waves") or []
+    a("Wave pace-offs (every wave's main group since P4: a market pacing under its wave's $ -- default $0.75 -- "
+      "on 2 reads 10+ min apart, 19+ h into its period, rests nothing until its next period): "
+      + (f"{po['n']} market(s) on {len(ws)} wave(s)." if po.get("n") else "none in the day."))
+    for w in ws:
+        ms = w.get("markets") or []
+        more = int(_f(w.get("n"))) - len(ms)
+        a(f"- {w['wave']}: {w['n']} off under ${_f(w.get('under')):.2f}: "
+          + ", ".join(f"{m.get('ticker')} ${_f(m.get('proj')):.2f} ({_f(m.get('hours_in')):.0f} h in)" for m in ms)
+          + (f", and {more} more" if more > 0 else ""))
+    ss = ru.get("size_steps") or {}
+    ce, mv, fams = ss.get("ceilings") or [], ss.get("moves") or [], ss.get("families") or []
+    if not ce and not fams:
+        a("Size steps: no family has a ceiling (size_ceilings.json in the bot's status dir), so nothing steps.")
+        return
+    a("Size steps (imm_size_steps.py: x1.5 toward a family's \"size\" ceiling while the last step's 7-day "
+      f"readout is positive; back x1/1.5 and held when it is not): {len(mv)} move(s) in the day.")
+    for m in mv:
+        a(f"- {m.get('at')} {m.get('key')}: x{_f(m.get('from')):g} -> x{_f(m.get('to')):g} "
+          f"({m.get('dir')}: {m.get('why')}) [{m.get('reg')}]")
+    now_ = "; ".join(f"{f['key']} x{_f(f.get('mult')) or 1:g}" + (f" HELD since {f['hold']}" if f.get("hold") else "")
+                     for f in fams)
+    cl = "; ".join(f"{c['key']}" + (f" size x{_f(c.get('size')):g}" if c.get("size") is not None else "")
+                   + (f" event {_f(c.get('event')):,.0f}" if c.get("event") is not None else "") for c in ce)
+    a(f"Now: {now_ or 'no family stepped'}. Ceilings: {cl or 'none'} (an event ceiling not set here is the "
+      "bot's IMM_EVENT_ROOM_CEILING).")
+
+
 def _ev_ledger(ev: dict, a) -> None:
     # 9 ledger
     lg2 = ev.get("ledger") or {}
@@ -7943,6 +8053,7 @@ EV_SECTIONS = (
     ("6. System health", _ev_system),
     ("7. Data health", _ev_data),
     ("8. Changes", _ev_changes),
+    ("8b. What the rules did", _ev_rules),
     ("9. Ledger", _ev_ledger),
     ("10. The moat", _ev_moat),
     ("11. The review itself", lambda ev, a: render_self(ev.get("self") or {}, a)),

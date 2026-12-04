@@ -189,6 +189,13 @@ after --since, series in --series), idempotently:
                      last 30 min -- its pace is the cut's (12/04: VT-RWAR read $0.73 at its $1k cut
                      while averaging $1.12 for the week) -- nor in the 30 min after the own-size
                      step sized it up.
+                     Every wave runs it (P4, 2026-12-04: pvd_waves.py adds --pace-off
+                     PVD_PACE_OFF_DEFAULT, $0.75, to a wave that names none; `setarg NAME
+                     pace-off 0` keeps one wave out).
+  --pace-off-log PATH  WHAT IT DID (P4, 2026-12-04: "it reports what it did instead of asking"):
+                     each market a written run turns off is appended to PATH as one JSON line --
+                     when, the wave, the market, its pace and reads, the period. Default: the wave's
+                     pace_off.jsonl beside --bank-hist; "" = none.
   --tier-file PATH   PER-MARKET TIER REACH (Jack 2026-11-19, on the FX walls stepping past
                      the 15c tier: "Up to 25c on cheap tier multiplier if needed"): PATH =
                      {"to": C, "markets": {ticker: ...}}. A side of a market in it that no
@@ -415,6 +422,9 @@ def main() -> int:
                     help="hours after the period started (or the market was listed, if later) before a read counts")
     ap.add_argument("--pace-off-reads", type=int, default=2,
                     help="reads in a row under --pace-off before the market goes off")
+    ap.add_argument("--pace-off-log", default=None,
+                    help="PATH: each market a written run turns off, one JSON line (default: pace_off.jsonl "
+                         "beside --bank-hist; \"\" = none)")
     ap.add_argument("--pace-off-gap-min", type=float, default=10.0,
                     help="minutes between two reads that count (a by-hand run right after a pass is not a 2nd read)")
     ap.add_argument("--twin-block", type=float, default=0.0,
@@ -596,6 +606,7 @@ def main() -> int:
             ucap_why += f"; $ cap file unreadable ({ex}): the wave's ${a.cap_usd:g} for every market"
             ucap_at = {}
     poff_why = ""
+    poff_new_rows: list = []
     if a.pace_off > 0 and os.environ.get("PVD_PACE_OFF", "1").strip().lower() in ("0", "off", "false", "no"):
         a.pace_off, poff_why = 0.0, "; pace off: off (PVD_PACE_OFF=0)"
     if a.side_mult_file and os.environ.get("PVD_SIDE_MULT", "1").strip().lower() in ("0", "off", "false", "no"):
@@ -1613,6 +1624,10 @@ def main() -> int:
                             e["pace_off"] = rec_
                             n_poff += 1
                             n_poff_new += 1
+                            poff_new_rows.append({"at": stamp, "wave": a.note, "ticker": t, "proj": rec_["proj"],
+                                                  "reads": reads_, "first": first_, "period": pk_,
+                                                  "hours_in": round(age_h_, 1), "under": a.pace_off,
+                                                  "pre": rec_["pre"]})
                         else:
                             e["pace_off"] = {"period": pk_, "first": first_, "last": last_, "reads": reads_}
                             n_poff_pend += 1
@@ -1723,12 +1738,33 @@ def main() -> int:
                 json.dump(cur, fh, indent=1, sort_keys=True)
             replace_retry(tmp, LIST)
             print("WROTE", msg)
+            if poff_new_rows:
+                pace_off_record(a, poff_new_rows)
         else:
             print(("nothing to change: " if a.write else "dry run: ") + msg)
     finally:
         if a.write and os.path.exists(LOCK):
             os.remove(LOCK)
     return 0
+
+
+def pace_off_record(a, rows: list) -> None:
+    """Append the markets this run turned off to the pace-off log (--pace-off-log, else
+    pace_off.jsonl beside --bank-hist): WHAT IT DID. A write that fails is printed, never
+    raised -- the offs are already on the list."""
+    path = a.pace_off_log
+    if path is None:
+        path = os.path.join(os.path.dirname(a.bank_hist), "pace_off.jsonl") if a.bank_hist else ""
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r, sort_keys=True) + "\n")
+        print(f"PACE OFF: {len(rows)} market(s) off for the period, recorded in {path}")
+    except OSError as ex:
+        print(f"PACE OFF: {len(rows)} market(s) off; the record failed ({ex})")
 
 
 if __name__ == "__main__":
