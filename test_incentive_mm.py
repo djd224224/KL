@@ -43,6 +43,16 @@ imm.HOURLY_ACTIVATION_WINDOW_SECS = 0
 _ADMIT_SUSTAIN_CODE_DEFAULT = imm.ADMIT_SUSTAIN_SECS
 imm.ADMIT_SUSTAIN_SECS = 0
 
+# FALLBACK CUTOFFS (P6, 2026-12-04) stand an event down from the second
+# universe refresh that meets it on a ticker date nothing corroborates --
+# which is every fixture market here (KXGOOD-99DEC31, KXWIDE-99DEC31: no
+# expected expiration). The suite's multi-refresh tests are about other
+# rules, so the stand-down is off by default, exactly as
+# IMM_FALLBACK_CUTOFF_RULE=0 turns it off live (the source tag and the gap
+# still run); TestFallbackCutoffs and TestFallbackCutoffsRefresh arm it.
+_FALLBACK_RULE_CODE_DEFAULT = imm.FALLBACK_CUTOFF_RULE
+imm.FALLBACK_CUTOFF_RULE = False
+
 # Placement pacing and renewal jitter (2026-10-01) are wall-clock features:
 # the pacer SLEEPS between live writes and the jitter moves each order's
 # renewal up to 300s early. The suite's placement / requote tests are about
@@ -635,6 +645,297 @@ class TestListingDatedMentionSelection(unittest.TestCase):
         bot.run_cycle()
         self.assertIn(t, bot.state.selected)
         self.assertEqual(bot.state.selected[t].cutoff, imm.parse_iso_utc(exp))
+
+
+class TestCutoffSource(unittest.TestCase):
+    """P6 (Jack 2026-12-04, "build P2, 4, 6"): every cutoff says where it came
+    from (CUTOFF SOURCE), so the fallback rule, the upcoming-programs check
+    and the family watch act on the CLASS of a cutoff, not a list of rules.
+    trade_cutoff_utc is unchanged: it is trade_cutoff_source's [0]."""
+
+    def _both(self, ev, occ, exp):
+        cut, src = imm.trade_cutoff_source(ev, occ, exp)
+        self.assertEqual(cut, trade_cutoff_utc(ev, occ, exp), ev)
+        return cut, src
+
+    def test_the_corroboration_window_is_the_measured_one(self):
+        # 2026-12-04 on the live selection: the day's own events expire
+        # -0.6..+1.4 days from their ticker date, the data releases Kalshi
+        # expires a week after their release-date ticker +7.0..+7.9993 (23:59
+        # ET on day +7; +8.04 across a DST change), and the scatter (elections,
+        # deadlines, listing dates) starts at +10.4
+        self.assertEqual(_FALLBACK_RULE_CODE_DEFAULT, True)
+        self.assertEqual(imm.TICKER_DATE_CORROBORATE_DAYS, 9.0)
+        td = utc(2026, 12, 10, 5)
+        for gap_h, want in ((-24, "ticker"), (11, "ticker"), (7.9993 * 24, "ticker"),
+                            (8.04 * 24, "ticker"), (9 * 24, "ticker"),
+                            (-25, "ticker?"), (9 * 24 + 1, "ticker?"),
+                            (10.42 * 24, "ticker?"), (365 * 24, "ticker?"), (-152 * 24, "ticker?")):
+            self.assertEqual(imm.ticker_date_source(td, td + timedelta(hours=gap_h)), want, gap_h)
+        self.assertEqual(imm.ticker_date_source(td, None), "ticker?")   # nothing corroborates
+
+    def test_each_base_reading_is_named(self):
+        ev = "KXDEBATE-26SEP15"
+        td = parse_event_date(ev)
+        # a ticker date Kalshi's expiration corroborates, and one it does not
+        self.assertEqual(self._both(ev, None, td + timedelta(hours=20)), (td, "ticker"))
+        self.assertEqual(self._both(ev, None, utc(2026, 10, 15)), (td, "ticker?"))
+        self.assertEqual(self._both(ev, None, None), (td, "ticker?"))
+        # Kalshi's occurrence ahead of the date wins the min() and names it
+        occ = td - timedelta(hours=3)
+        self.assertEqual(self._both(ev, occ, utc(2026, 10, 15)), (occ, "occurrence"))
+        # a mention's listing date reads to its expiration
+        exp = utc(2026, 9, 4, 14)
+        self.assertEqual(self._both("KXMAMDANIMENTION-26AUG14", None, exp), (exp, "expiration"))
+        # an undated earnings call: its ticker date less the lead; a dated one: its row
+        ev = "KXEARNINGSMENTIONARITZIA-26OCT14"
+        lead = parse_event_date(ev) - timedelta(days=imm.EARNINGS_UNDATED_LEAD_DAYS)
+        self.assertEqual(self._both(ev, None, utc(2026, 12, 31, 15)), (lead, "earnings lead"))
+        start = utc(2026, 10, 15, 11)
+        with mock.patch.dict(imm.EVENT_START_OVERRIDES, {ev: start}):
+            self.assertEqual(self._both(ev, None, utc(2026, 12, 31, 15)),
+                             (start - timedelta(minutes=imm.OVERRIDE_BUFFER_MIN), "start:row"))
+        # no date anywhere
+        self.assertEqual(self._both("KXMARATHON-NYC26", None, None), (None, "none"))
+
+    def test_a_stop_the_ticker_parser_returns_is_named_a_stop(self):
+        # the snow-day counts' reader returns a stop in place of the event's day
+        cut, src = self._both("KXSNOWDAYS-01DEC26-01APR27", None, utc(2027, 4, 2, 15))
+        self.assertIsNotNone(cut)
+        self.assertTrue(src.startswith("stop:the snow-day"), src)
+        self.assertEqual(imm.cutoff_src_kind(src), "stop")
+        self.assertIsNone(imm.ticker_date_rule("KXDEBATE-26SEP15"))
+
+    def test_the_rule_that_moves_a_cutoff_names_it(self):
+        ev, td = "KXDEBATE-26SEP15", parse_event_date("KXDEBATE-26SEP15")
+        stop = td - timedelta(hours=6)
+        why = []
+        with mock.patch.dict(imm.TWK_SAY_EVENT_STOPS, {ev: stop}):
+            cut = imm.apply_series_cutoff_adjustments("KXDEBATE", ev, td, moved_by=why)
+            # the tag changes nothing about the cutoff itself
+            self.assertEqual(imm.apply_series_cutoff_adjustments("KXDEBATE", ev, td), cut)
+        self.assertEqual(cut, stop)
+        self.assertEqual(why, [("stop", "its event's say stop")])
+        self.assertEqual(imm.cutoff_source_after("ticker?", why, cut),
+                         "stop:its event's say stop")
+        # a stop later than the cutoff moves nothing: the base reading stands
+        why = []
+        with mock.patch.dict(imm.TWK_SAY_EVENT_STOPS, {ev: td + timedelta(hours=6)}):
+            self.assertEqual(imm.apply_series_cutoff_adjustments("KXDEBATE", ev, td,
+                                                                 moved_by=why), td)
+        self.assertEqual(why, [])
+        self.assertEqual(imm.cutoff_source_after("ticker?", why, td), "ticker?")
+
+    def test_a_date_on_file_is_a_row_and_none_on_file_is_unknown(self):
+        ev = "KXMARATHON-NYC26"
+        start = utc(2026, 11, 1, 14, 5)
+        why = []
+        with mock.patch.dict(imm.EVENT_START_OVERRIDES, {ev: start}):
+            cut = imm.apply_series_cutoff_adjustments("KXMARATHON", ev, None, moved_by=why)
+        self.assertEqual(cut, start - timedelta(minutes=imm.OVERRIDE_BUFFER_MIN))
+        self.assertEqual(imm.cutoff_source_after("none", why, cut), "row:its race start on file")
+        why = []
+        try:
+            with mock.patch.dict(imm.EVENT_START_OVERRIDES, clear=True), \
+                    mock.patch.object(imm, "_write_config_gaps", lambda: None):
+                cut = imm.apply_series_cutoff_adjustments("KXMARATHON", ev, None,
+                                                          moved_by=why)
+        finally:
+            imm._release_guard_warned.discard(ev)
+            imm._config_gaps.pop(ev, None)
+        self.assertEqual(cut, imm.RELEASE_GUARD_UNKNOWN)            # stood down
+        self.assertEqual(why, [("unknown", "no race start on file")])
+        self.assertEqual(imm.cutoff_source_after("none", why, cut),
+                         "unknown:no race start on file")
+
+    def test_the_last_mover_names_the_source(self):
+        why = [("stop", "a"), ("row", "b")]
+        self.assertEqual(imm.cutoff_source_after("ticker", why, utc(2026, 12, 1)), "row:b")
+        self.assertEqual(imm.cutoff_source_after("ticker", why, imm.RELEASE_GUARD_UNKNOWN),
+                         "unknown:b")
+        self.assertEqual(imm.cutoff_source_after("ticker?", [], imm.RELEASE_GUARD_UNKNOWN),
+                         "unknown:ticker?")
+        self.assertEqual(imm.cutoff_source_after("close", [], None), "close")
+        for src, kind in (("stop:x", "stop"), ("row:y", "row"), ("unknown:z", "unknown"),
+                          ("ticker?", "ticker?"), ("start:row", "start:row"), ("", "none")):
+            self.assertEqual(imm.cutoff_src_kind(src), kind, src)
+
+    def test_a_held_position_keeps_its_cutoff(self):
+        # the reduce-only unwind of a held market is never stood down by the
+        # fallback rule (it would be stranded): it keeps the ticker date
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        m = dict(FakeClient().markets["KXGOOD-99DEC31-A"])
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", True):
+            for _ in range(2):
+                meta = bot._held_meta(m)
+        self.assertEqual(meta.cutoff, parse_event_date("KXGOOD-99DEC31"))
+        self.assertEqual(meta.cutoff_src, "ticker?")
+
+
+class TestFallbackCutoffs(unittest.TestCase):
+    """P6 FALLBACK CUTOFFS (Jack 2026-12-04: "no market keeps a fallback
+    cutoff past one refresh"): the refresh that first meets an event on a
+    ticker date nothing corroborates keeps its cutoff and records the gap the
+    family watch researches; from the next refresh it stands down until a
+    start is on file or another source dates it."""
+
+    EV, S = "KXFOO-27FEB01", "KXFOO"
+
+    def setUp(self):
+        for p in (mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", True),
+                  mock.patch.dict(imm._config_gaps, clear=True),
+                  mock.patch.object(imm, "_write_config_gaps", lambda: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        imm._release_guard_warned.discard(self.EV)
+        self.addCleanup(imm._release_guard_warned.discard, self.EV)
+        self.cut = parse_event_date(self.EV)
+
+    def test_kept_at_the_first_refresh_stood_down_from_the_next(self):
+        fb = imm.FallbackCutoffs()
+        fb.begin()
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 1000.0), self.cut)
+        # another market of the event in the same refresh: still its own
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 1000.0), self.cut)
+        fb.end(True)
+        msg = imm._config_gaps[self.EV]["msg"]
+        self.assertIn(imm.FALLBACK_GAP_MARK, msg)
+        self.assertIn("2027-02-01 00:00 ET", msg)
+        self.assertIn("expected expiration none", msg)
+        fb.begin()
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 1600.0),
+                         imm.RELEASE_GUARD_UNKNOWN)
+        fb.end(True)
+        fb.begin()
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, utc(2027, 3, 1), 2200.0),
+                         imm.RELEASE_GUARD_UNKNOWN)
+        fb.end(True)
+        self.assertEqual(fb.seen, {self.EV: 1000.0})            # the clock never restarts
+
+    def test_a_dated_event_is_forgotten_and_a_failed_refresh_forgets_nothing(self):
+        fb = imm.FallbackCutoffs()
+        fb.begin()
+        fb.gate(self.S, self.EV, self.cut, None, 1000.0)
+        fb.end(True)
+        fb.begin()
+        fb.end(False)                       # a failed read met nothing
+        self.assertIn(self.EV, fb.seen)
+        fb.begin()
+        fb.end(True)                        # dated since (a start on file), or gone
+        self.assertEqual(fb.seen, {})
+        fb.begin()                          # undated again later: a new first sight
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 5000.0), self.cut)
+
+    def test_the_kill_switch_keeps_the_cutoff_and_the_gap(self):
+        fb = imm.FallbackCutoffs()
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", False):
+            for ts in (1000.0, 1600.0, 2200.0):
+                fb.begin()
+                self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, ts), self.cut)
+                fb.end(True)
+        self.assertIn(imm.FALLBACK_GAP_MARK, imm._config_gaps[self.EV]["msg"])
+
+    def test_the_first_sight_survives_a_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cutoff_fallback_seen.json")
+            a = imm.FallbackCutoffs(path)
+            a.begin()
+            a.gate(self.S, self.EV, self.cut, None, 1000.0)
+            a.end(True)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["events"], {self.EV: 1000.0})
+            b = imm.FallbackCutoffs(path)          # the restarted bot
+            b.begin()
+            self.assertEqual(b.gate(self.S, self.EV, self.cut, None, 1300.0),
+                             imm.RELEASE_GUARD_UNKNOWN)
+            b.end(True)
+            b.begin()
+            b.end(True)                            # dated: off the file
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["events"], {})
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{not json")
+            self.assertEqual(imm.FallbackCutoffs(path).seen, {})   # unreadable: none seen
+        # an imported bot (the tests, the offline tools) keeps it in memory only
+        self.assertFalse(imm._FALLBACK_FILE_IO)
+        _clean_persist()
+        self.assertIsNone(IncentiveMarketMaker(client=None, live=False)._fallback.path)
+
+
+class TestFallbackCutoffsRefresh(unittest.TestCase):
+    """FALLBACK CUTOFFS through the universe refresh: the fixture markets
+    (KXGOOD-99DEC31-A, no expected expiration) are ticker-date fallbacks."""
+
+    T = "KXGOOD-99DEC31-A"
+
+    def setUp(self):
+        _clean_persist()
+        for p in (mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", True),
+                  mock.patch.dict(imm._config_gaps, clear=True),
+                  mock.patch.object(imm, "_write_config_gaps", lambda: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        for ev in ("KXGOOD-99DEC31", "KXWIDE-99DEC31"):
+            imm._release_guard_warned.discard(ev)
+            self.addCleanup(imm._release_guard_warned.discard, ev)
+        self.client = FakeClient()
+        self.rows = []
+
+    def _bot(self):
+        bot = IncentiveMarketMaker(client=self.client, live=False)
+        bot._sink = lambda name, rec: self.rows.append((name, dict(rec)))
+        return bot
+
+    def _refresh(self, bot):
+        self.rows.clear()
+        bot.state.universe_at = 0
+        bot._selection_snap_at = 0
+        bot.run_cycle()
+        return {r["ticker"]: r for n, r in self.rows if n == "selection_snapshot"}
+
+    def test_selected_at_its_first_refresh_then_stood_down(self):
+        bot = self._bot()
+        snap = self._refresh(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(bot.state.selected[self.T].cutoff_src, "ticker?")
+        self.assertEqual(snap[self.T]["cutoff_src"], "ticker?")
+        self.assertIn(imm.FALLBACK_GAP_MARK, imm._config_gaps["KXGOOD-99DEC31"]["msg"])
+        snap = self._refresh(bot)
+        self.assertNotIn(self.T, bot.state.selected)
+        self.assertEqual(snap[self.T]["decision"], "cutoff")
+        self.assertEqual(snap[self.T]["cutoff_src"], imm.FALLBACK_STOOD_DOWN_SRC)
+        self.assertEqual(snap[self.T]["cutoff"], imm.RELEASE_GUARD_UNKNOWN.isoformat())
+
+    def test_the_kill_switch_keeps_it_quoting(self):
+        bot = self._bot()
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", False):
+            self._refresh(bot)
+            snap = self._refresh(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(snap[self.T]["cutoff_src"], "ticker?")
+
+    def test_a_corroborated_or_researched_date_is_never_stood_down(self):
+        # Kalshi's expiration the day of the ticker date corroborates it
+        self.client.markets[self.T]["expected_expiration_time"] = "2099-12-31T15:00:00Z"
+        bot = self._bot()
+        self._refresh(bot)
+        snap = self._refresh(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(snap[self.T]["cutoff_src"], "ticker")
+        self.assertNotIn("KXGOOD-99DEC31", imm._config_gaps)
+        # an uncorroborated one stood down, then researched (a start on file)
+        del self.client.markets[self.T]["expected_expiration_time"]
+        bot = self._bot()
+        self._refresh(bot)
+        self._refresh(bot)
+        self.assertNotIn(self.T, bot.state.selected)
+        start = utc(2099, 12, 31, 18)
+        with mock.patch.dict(imm.EVENT_START_OVERRIDES, {"KXGOOD-99DEC31": start}):
+            snap = self._refresh(bot)
+            self.assertIn(self.T, bot.state.selected)
+            self.assertEqual(snap[self.T]["cutoff_src"], "start:row")
+            self.assertNotIn("KXGOOD-99DEC31", bot._fallback.seen)
 
 
 # ----------------------------------------------------------------------------

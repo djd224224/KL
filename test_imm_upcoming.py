@@ -420,6 +420,60 @@ class RuleStops(unittest.TestCase):
         self.assertEqual(up._span(120), "2h")
 
 
+class SourceStops(unittest.TestCase):
+    """P6 (Jack 2026-12-04: "build P2, 4, 6"; the proposal: "a cutoff at or
+    before its program start triggers research instead of an email"): the
+    bot's meta says where every cutoff came from (incentive_mm CUTOFF SOURCE),
+    so a deliberate stop or a verified date is known by its CLASS, with no
+    list entry; a cutoff neither explains reads "cutoff at or before the
+    start" and carries its source to the family watch, which researches the
+    ones a date would fix."""
+
+    SAT = datetime(2026, 11, 14, tzinfo=timezone.utc)
+
+    def _run(self, src, t="KXFOO-26NOV20-T1"):
+        def meta(bot, tk, info, m, at):
+            mt = _meta(bot, tk, info, m, at)
+            mt.cutoff, mt.cutoff_src = self.SAT, src
+            return mt
+        bot = RuleStops.CutoffBot({t: self.SAT}, allowed={imm.series_of(t)})
+        mk = {"ticker": t, "status": "active", "event_ticker": t.rsplit("-", 1)[0]}
+        start = self.SAT + timedelta(hours=8)
+        res = run([prog(t, start=start, end=start + timedelta(days=2))], bot,
+                  max_books=0, markets={t: mk}, meta=meta)
+        r = res["markets"][t]
+        return r["kind"], r["why"], r.get("rule_stop"), r.get("cutoff_src")
+
+    def test_a_stop_is_out_by_rule_whatever_rule_it_is(self):
+        self.assertEqual(self._run("stop:its named event's stop"),
+                         ("no", "out by rule: its named event's stop", self.SAT,
+                          "stop:its named event's stop"))
+        self.assertEqual(self._run("close")[:3],
+                         ("no", "out by rule: its series' stop before the close", self.SAT))
+
+    def test_a_verified_date_is_out_by_its_date(self):
+        import imm_family_watch as fw
+        for src, why in (("row:its verified election day", "its verified election day"),
+                         ("row:its award reveal on file less its stand-down days",
+                          "its award reveal on file less its stand-down days"),
+                         ("start:row", "its start on file"),
+                         ("start:feed", "its schedule's start")):
+            got = self._run(src)
+            self.assertEqual(got[:3], ("no", f"{up.DATED_WHY}: {why}", self.SAT), src)
+            self.assertNotIn(got[1], fw.UPCOMING_DARK_WHYS, src)   # no FIX item
+
+    def test_a_cutoff_nothing_explains_keeps_its_source_for_research(self):
+        for src in ("ticker", "ticker?", "occurrence", "expiration", "earnings lead",
+                    "unknown:no verified election day"):
+            got = self._run(src)
+            self.assertEqual(got[:3], ("no", "cutoff at or before the start", None), src)
+            self.assertEqual(got[3], src)
+        self.assertEqual(set(up.RESEARCH_SOURCES),
+                         {"ticker", "ticker?", "occurrence", "expiration", "earnings lead"})
+        # a meta with no source (the backstop): rule_stop decides, as before
+        self.assertIsNone(up.source_stop(SimpleNamespace(cutoff=self.SAT)))
+
+
 class EmailSection(unittest.TestCase):
     def _ctx(self, upcoming):
         return {"upcoming": upcoming}

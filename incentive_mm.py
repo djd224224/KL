@@ -30672,6 +30672,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                                     close_time: Optional[datetime] = None,
                                     market: Optional[dict] = None,
                                     pvd_stop: bool = True,
+                                    moved_by: Optional[List[Tuple[str, str]]] = None,
                                     ) -> Optional[datetime]:
     """Series-level tighteners every cutoff PRODUCER must run: the
     CLOSE-ANCHORED rule (cutoff_from_close_min, e.g. hourly temp close-10),
@@ -30695,9 +30696,22 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
     parseable month -- no object passed, or text without "for <Month>
     <Year>" -- gets RELEASE_GUARD_UNKNOWN, a cutoff already in the past: a
     producer that forgets the object stands the market down rather than
-    quoting it through the print on the ticker-date fallback."""
+    quoting it through the print on the ticker-date fallback.
+
+    `moved_by` (CUTOFF SOURCE, 2026-12-04): a list each rule that moves the
+    cutoff appends (kind, rule) to -- kind "stop" for a deliberate stop,
+    "row" for a date a verified row gives, "unknown" when it stands the
+    market down for want of a date; cutoff_source_after reads it."""
     note_release_sources(series, market)       # the release pause's map (2026-10-22)
     ov = SERIES_OVERRIDES.get(series)
+    _was = [cutoff]
+
+    def _moved(kind: str, rule: str, unknown: Optional[str] = None) -> None:
+        # CUTOFF SOURCE: the rule that just moved the cutoff, if one did
+        if moved_by is not None and cutoff != _was[0]:
+            moved_by.append(("unknown", unknown or rule) if cutoff == RELEASE_GUARD_UNKNOWN
+                            else (kind, rule))
+        _was[0] = cutoff
     # POWER SLAP (Jack 2026-10-23: "Powerslap bot should stop before match
     # start, not at midnight et"). Kalshi gives no start time before a card:
     # each match's market closes when the match begins (10/23's closed one
@@ -30712,14 +30726,17 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
     _say_stop = TWK_SAY_EVENT_STOPS.get(event_ticker)
     if _say_stop is not None:
         cutoff = _say_stop if cutoff is None else min(cutoff, _say_stop)
+    _moved("stop", "its event's say stop")
     # a NAMED EVENT's stop (NAMED_EVENTS, 2026-11-26), the earlier one winning
     _named_stop = named_event_stop(event_ticker)
     if _named_stop is not None:
         cutoff = _named_stop if cutoff is None else min(cutoff, _named_stop)
+    _moved("stop", "its named event's stop")
     if series == POWERSLAP_SERIES:
         start = EVENT_START_OVERRIDES.get(event_ticker)
         if start is not None:
             cutoff = start - timedelta(minutes=OVERRIDE_BUFFER_MIN)
+    _moved("row", "its card's start on file")
     # MARATHONS (2026-10-30, see MARATHON_PREFIX): out before the division's
     # start on file -- here as well as in the resolver, since the orphan-
     # restore producer never asks the resolver -- and with none on file,
@@ -30736,6 +30753,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         else:
             early = start - timedelta(minutes=OVERRIDE_BUFFER_MIN)
             cutoff = early if cutoff is None else min(cutoff, early)
+    _moved("row", "its race start on file", "no race start on file")
     # NOTE the event-day EXTENDER (event_day_cutoff_et) deliberately does NOT
     # live here — it shifts the ticker-date CANDIDATE inside trade_cutoff_utc,
     # before min() runs, so an occurrence-based cutoff still wins. Applying it
@@ -30746,11 +30764,13 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         mins = rt_settled_close_min(series, ov.cutoff_from_close_min, market)
         anchored = close_time - timedelta(minutes=mins)
         cutoff = anchored if cutoff is None else min(cutoff, anchored)
+    _moved("stop", "its series' stop before the close")
     if ov and ov.cutoff_before_event_min is not None:
         td = parse_event_date(event_ticker)
         if td is not None:
             early = td - timedelta(minutes=ov.cutoff_before_event_min)
             cutoff = early if cutoff is None else min(cutoff, early)
+    _moved("stop", "its series' stop before the event day")
     if hight_series(series):
         # HIGH-TEMPERATURE FAMILY (2026-10-23, see HIGHT_ENABLE): out at 20:45
         # ET the evening before the market day, ahead of high_temp_trading's
@@ -30759,6 +30779,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         # it too; no date in the ticker -> stood down (fail closed).
         stop = hight_stop_utc(event_ticker)
         cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", "the high-temperature evening stop", "no date in its ticker")
     if bigsky_series(series):
         # BIG SKY (2026-10-13): out BIGSKY_STOP_DAYS before its month starts;
         # no month in the ticker -> stood down (fail closed), logged once
@@ -30768,6 +30789,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"Big Sky stop needs the month in {event_ticker} "
                         f"(<YYMON>) -- standing it down (fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", "Big Sky's stop before its month", "no month in its ticker")
     if rain_daily_city_series(series) and note_rain_daily_station(series, market) is None:
         # PER-CITY RAIN DAILIES (2026-10-30): quoted once a market's rules
         # name a US station, "(Kxxx)" -- or (2026-10-31) a non-US one
@@ -30783,6 +30805,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                             f"non-US one like LFPG) -- a per-city rain daily stands "
                             f"down (fail closed)")
             cutoff = RELEASE_GUARD_UNKNOWN
+    _moved("stop", "a non-US rain daily's stop", "no station in its rules")
     if temp_threshold_series(series):
         # MONTHLY COLD THRESHOLDS (2026-10-30): out TEMP_THRESHOLD_STOP_DAYS
         # before the period's first day; unreadable -> stood down (fail
@@ -30794,6 +30817,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"{event_ticker}'s rules or ticker -- standing it down "
                         f"(fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", "the cold-threshold stop", "no period start in its rules or ticker")
     if STRAIT_WEEKLY_STOP_DAYS > 0 and strait_weekly_member(series, market):
         # STRAIT WEEKLIES (2026-11-08, see STRAIT_WEEKLY_STOP_DAYS): out at
         # 00:00 UTC two days before the week ends (Friday 7 PM ET) through
@@ -30807,6 +30831,8 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"{event_ticker}'s rules or ticker -- standing it down "
                         f"(fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", f"the strait weekly's last {STRAIT_WEEKLY_STOP_DAYS:g} days",
+           "the week's last day unreadable")
     first = same_day_first_start(event_ticker) if same_day_speaker(series) else None
     if first is not None:
         # SAME-DAY SECOND EVENT (2026-10-15): out once the speaker's earlier
@@ -30822,6 +30848,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                 f"({first[0].astimezone(ET):%H:%M} ET) -- the speaker's first "
                 f"event of the day reveals the second's words")
         cutoff = early if cutoff is None else min(cutoff, early)
+    _moved("stop", "its speaker's earlier event that day")
     if mention_auto_series(series) and cutoff is None \
             and event_ticker not in EVENT_START_OVERRIDES:
         # MENTION AUTO WITH NO EVENT WINDOW (2026-10-13): no start on file and
@@ -30830,6 +30857,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         # event keeps 00:00 ET of its ticker's day; a start on file, the
         # resolver's start - OVERRIDE_BUFFER_MIN.
         cutoff = RELEASE_GUARD_UNKNOWN
+    _moved("unknown", "no event window or start on file")
     if ov and ov.release_guard_day is not None:
         ym = market_data_month(market)
         if ym is None:
@@ -30841,6 +30869,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         else:
             guard = release_guard_cutoff(ym[0], ym[1], ov.release_guard_day)
         cutoff = guard if cutoff is None else min(cutoff, guard)
+    _moved("stop", "its data release guard", "no data month in its text")
     if series in AUCTION_DATE_SERIES:
         # AUCTION-DAY CUTOFF (2026-09-25, see AUCTION_DATE_SERIES): out at
         # 00:00 ET on the earliest sale day the rules, a hand row, the
@@ -30854,6 +30883,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"{event_ticker}'s rules or an event_start_overrides "
                         f"row -- standing it down (fail closed)")
         cutoff = ad if cutoff is None else min(cutoff, ad)
+    _moved("row", "its auction sale day", "no sale date in its rules or on file")
     if ov and ov.pre_event_days is not None:
         # AWARDS PRE-EVENT STAND-DOWN (2026-09-25, see AWARDS_SERIES): out
         # pre_event_days before the event's start; a table-only family's
@@ -30908,6 +30938,8 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
             if ov.pre_event_dates_only and occ is not None and cutoff == occ:
                 cutoff = None
         cutoff = pre if cutoff is None else min(cutoff, pre)
+    _moved("row", "its award reveal on file less its stand-down days",
+           "no award date on file")
     if election_series(series):
         # ELECTION DAY (see ELECTION_DATES): out at the start of the VERIFIED
         # voting day. It REPLACES what came in -- trade_cutoff_utc built that
@@ -30933,10 +30965,12 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         if hand is not None:
             eday = min(eday, hand - timedelta(minutes=OVERRIDE_BUFFER_MIN))
         cutoff = eday
+    _moved("row", "its verified election day", "no verified election day")
     if event_ticker in ENS_EVENTS:
         # an election night session ends at ENS_END, in place of whatever
         # came in (its start is the series' blackout_et)
         cutoff = ENS_END
+    _moved("stop", "its election night session's end")
     # ...and a post-vote dead book at its listed stop, per MARKET (the event's
     # other bands keep the voting-day cutoff). The stop REPLACES the cutoff only
     # for an election series -- lifting the voting-day stand-down is what the
@@ -30953,9 +30987,11 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
             cutoff = _pvd["stop"]
         else:
             cutoff = min(cutoff, _pvd["stop"])
+    _moved("stop", "its wave list's stop")
     hard = series_hard_expiry_utc(series, event_ticker)
     if hard is not None:
         cutoff = hard if cutoff is None else min(cutoff, hard)
+    _moved("stop", "its series' hard expiry")
     if vercel_series(series):
         # VERCEL PRE-D CUTOFF (2026-09-27, see VERCEL_ENABLE): out
         # VERCEL_CUTOFF_BEFORE_D_MIN before the measured UTC day starts --
@@ -30970,6 +31006,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         else:
             pre = d0 - timedelta(minutes=VERCEL_CUTOFF_BEFORE_D_MIN)
         cutoff = pre if cutoff is None else min(cutoff, pre)
+    _moved("stop", "Vercel's stop before the measured day", "no measured day in its ticker")
     if yt2_series(series):
         # YOUTUBE #2 PILOT CUTOFF (2026-10-05, see YT2_ENABLE): the close
         # anchor above (YT2_CUTOFF_FROM_CLOSE_MIN before the close) is the
@@ -30988,16 +31025,19 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
             end = d0 + timedelta(days=1,
                                  minutes=-YT2_CUTOFF_BEFORE_DAY_END_MIN)
             cutoff = end if cutoff is None else min(cutoff, end)
+    _moved("stop", "its chart day's end", "no chart day in its ticker")
     if yt1_series(series):
         # YOUTUBE #1 LEADER-BID PILOT (2026-10-14, see YT1_MODE): out at the
         # end of the UTC chart day; unparseable -> stood down
         d0 = yt2_chart_day(event_ticker)
         end = RELEASE_GUARD_UNKNOWN if d0 is None else d0 + timedelta(days=1)
         cutoff = end if cutoff is None else min(cutoff, end)
+    _moved("stop", "its chart day's end", "no chart day in its ticker")
     if ytw_series(series) and ytw_event_code(event_ticker) is None:
         # YOUTUBE WEEKLY PILOT (2026-10-06): the close anchor above is the
         # cutoff; an event whose artist code does not parse stands down
         cutoff = RELEASE_GUARD_UNKNOWN
+    _moved("unknown", "no artist code in its ticker")
     if mort_series(series):
         # LONG-DATED MORTGAGE CUTOFF (2026-09-28, see MORT_ENABLE): out
         # MORT_CUTOFF_BUFFER_DAYS before the measurement week of the first
@@ -31011,6 +31051,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"mortgage shape (year-end / how-high-in-a-year) -- "
                         f"standing it down (fail closed)")
         cutoff = mc if cutoff is None else min(cutoff, mc)
+    _moved("stop", "the mortgage measurement-week stop", "not a modelled mortgage shape")
     if home_series(series):
         # ZILLOW HOME VALUE CUTOFF (2026-11-12, see HOME_ENABLE): the end of
         # the 3rd of the next month since 2026-11-25 (QUOTE THROUGH THE 3RD)
@@ -31023,6 +31064,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"{event_ticker} has no DDMMMYY day to cut off at -- "
                         f"standing it down (fail closed)")
         cutoff = hc if cutoff is None else min(cutoff, hc)
+    _moved("stop", "Zillow's stop after the 3rd", "no day in its ticker")
     # CARBON ARC LATE-MONTH STOP (Jack 2026-09-24 pm, see CA_LATE_STOP_DAYS):
     # keyed on the bot's own source verdict, not the name, so a *FT that is
     # not Carbon Arc (the Taylor Swift charts) keeps its ordinary cutoff.
@@ -31030,6 +31072,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         stop = ca_stop_utc(event_ticker)
         if stop is not None:
             cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", f"the Carbon Arc month's last {CA_LATE_STOP_DAYS:g} days")
     return cutoff
 
 
@@ -31082,30 +31125,132 @@ def ticker_date_is_listing_date(event_ticker: str, td: datetime,
             and expected_expiration - td > timedelta(days=MENTION_LISTING_GAP_DAYS))
 
 
-def trade_cutoff_utc(event_ticker: str, occurrence: Optional[datetime],
-                     expected_expiration: Optional[datetime]) -> Optional[datetime]:
-    """When we must be OUT of this market. Ticker-embedded event dates cut off
-    at ET midnight day-of (most conservative reading — kickoff hour isn't in
-    the API), EXCEPT mention-family tickers whose expiration proves the date
-    is a listing date (see ticker_date_is_listing_date) — those quote the
-    whole listing window and cut off at expiration. An occurrence_datetime
-    meaningfully before expiration marks a scheduled underlying event
-    (earnings report, game) — cut off there too.
-    None = no known event start; breakers are the only protection.
+# CUTOFF SOURCE (P6, Jack 2026-12-04: "build P2, 4, 6" -- "no market keeps a
+# fallback cutoff past one refresh, and a cutoff at or before its program
+# start triggers research instead of an email"). Every cutoff says where it
+# came from, so a check acts on the CLASS of a cutoff instead of a list of the
+# rules it knows: imm_upcoming.rule_stop named three deliberate stops, and each
+# new one (the strait weeklies 11/28, the snow-day season 12/02) was first
+# reported as a fault to fix. The base readings, before any series rule:
+CUTOFF_SRC_CLOSE = "close"             # a close-anchored series: its close less its buffer
+CUTOFF_SRC_START_ROW = "start:row"     # a start on file (EVENT_START_OVERRIDES: research,
+#                                        the overrides task, a hand --set)
+CUTOFF_SRC_START_FEED = "start:feed"   # a schedule feed's start (statsapi, ESPN, a fixed hour)
+CUTOFF_SRC_OCCURRENCE = "occurrence"   # Kalshi's occurrence time
+CUTOFF_SRC_EXPIRATION = "expiration"   # a listing-dated family read to its expiration
+#                                        (mentions, politics windows, league seasons)
+CUTOFF_SRC_EARNINGS_LEAD = "earnings lead"  # an undated earnings call: its ticker date
+#                                        less EARNINGS_UNDATED_LEAD_DAYS
+CUTOFF_SRC_TICKER = "ticker"           # the ticker's date, Kalshi's own expiration
+#                                        corroborating it (TICKER_DATE_CORROBORATE_DAYS)
+CUTOFF_SRC_FALLBACK = "ticker?"        # the ticker's date and nothing corroborating it
+CUTOFF_SRC_NONE = "none"               # no cutoff at all
+# ...and once a series rule moves it (apply_series_cutoff_adjustments' moved_by,
+# a wave's list stop, the open scan's report month), "<kind>:<rule>":
+#   stop:<rule>     a deliberate stop (the strait weeklies' last days, Carbon
+#                   Arc's late month, a release guard, a wave's list stop ...)
+#   row:<rule>      a date a verified row gives (an election day, an award
+#                   reveal, a race or card start, an auction day)
+#   unknown:<rule>  stood down for want of a date (RELEASE_GUARD_UNKNOWN)
+# THE CORROBORATION TEST: a ticker date is the event's day when Kalshi's own
+# expected expiration lands from a day before it to this many days after it.
+# Measured 2026-12-04 on the 15:23Z selection (5,345 candidates, 2,399 of
+# them dated from their ticker before any series rule), the gaps fall in two
+# clusters and a scatter:
+#   -0.6 .. +1.4 days   810 rows, 31 series: the day's own event (approval
+#                       readings, crypto and index prices, Treasury yields)
+#   +7.0 .. +7.9993     1,397 rows, 161 series: the data releases Kalshi
+#                       expires a week after their release-date ticker (state
+#                       jobs, permits, home prices, crop yields, port TEUs, the
+#                       Carbon Arc arrays), 23:59 ET on day +7 at the latest
+#   the scatter         the strait weeklies at +2..+5 (their own stop moves
+#                       them), elections and referendums from +10.4
+#                       (KXNEUQUENGOV, dated by its election row) to +365, and
+#                       51 rows that expire BEFORE their ticker date (the
+#                       Zillow home values, KXTWNOMDPP at -153)
+# Nine days takes both clusters with a day to spare (a DST change inside the
+# week moves 23:59 ET on day +7 to +8.04) and nothing of the scatter. Further
+# out, or no expiration at all, and nothing says the date is the event's: a
+# listing date (KXMAMDANIMENTION-26AUG06 expired 21 days later), the start of
+# a window, or a deadline that hides a scheduled vote (the 8/14 sweep's
+# KXEOWEEK, KXHOUSERUSSIASANCTION, KXTRUMPACT). What a corroborated date does
+# NOT say: that nothing decides the outcome before it -- a "by" deadline
+# (KXTRUMPADMINLEAVE, KXFEIJOOPM) is corroborated and still decided whenever
+# someone chooses. That is the information-risk gate's question (P1), not
+# the date's.
+TICKER_DATE_CORROBORATE_DAYS = _env_float("IMM_TICKER_DATE_CORROBORATE_DAYS", 9.0)
 
-    Earnings mentions: the override when one exists (the orphan-restore path
-    calls this without consulting the resolver, and its reduce-only wind-down
-    must run to the real call, not stop 14 days early), else the ticker date
-    minus EARNINGS_UNDATED_LEAD_DAYS."""
-    candidates = []
+
+def ticker_date_source(td: datetime, expected_expiration: Optional[datetime]) -> str:
+    """CUTOFF_SRC_TICKER when Kalshi's expected expiration corroborates the
+    ticker date `td` (00:00 ET of its day, as parse_event_date reads it),
+    else CUTOFF_SRC_FALLBACK."""
+    if expected_expiration is None:
+        return CUTOFF_SRC_FALLBACK
+    gap = expected_expiration - td
+    return (CUTOFF_SRC_TICKER
+            if timedelta(days=-1) <= gap <= timedelta(days=TICKER_DATE_CORROBORATE_DAYS)
+            else CUTOFF_SRC_FALLBACK)
+
+
+def cutoff_source_after(base: str, why: List[Tuple[str, str]],
+                        cutoff: Optional[datetime]) -> str:
+    """The source of a cutoff after the series rules: the last rule that
+    moved it (`why`, as apply_series_cutoff_adjustments' moved_by fills it: every move
+    after the first takes the earlier of the two or replaces it outright, so
+    the last mover set the value), else `base`. A fail-closed stand-down
+    (RELEASE_GUARD_UNKNOWN) reads unknown:<the rule that stood it down>."""
+    if cutoff is not None and cutoff == RELEASE_GUARD_UNKNOWN:
+        return "unknown:" + (why[-1][1] if why else base)
+    if why:
+        return f"{why[-1][0]}:{why[-1][1]}"
+    return base
+
+
+def cutoff_src_kind(src: str) -> str:
+    """'stop' / 'row' / 'unknown' for a rule's source, else the base reading
+    itself (CUTOFF_SRC_*)."""
+    head = (src or "").split(":", 1)[0]
+    return head if head in ("stop", "row", "unknown") else (src or CUTOFF_SRC_NONE)
+
+
+def ticker_date_rule(event_ticker: str) -> Optional[str]:
+    """The deliberate stop parse_event_date returns IN PLACE of the event's
+    own day, named -- None when the date it reads is the event's (CUTOFF
+    SOURCE). A family reader in parse_event_date that returns a stop must be
+    named here, or its markets read as ticker dates nothing corroborates.
+    Today one: the snow-day counts (their window's first day with the
+    in-season layer off, else SNOW_DAYS_STOP_MONTHS before its last day)."""
+    if snow_days_series(series_of(event_ticker)):
+        if not SNOW_DAYS_IN_SEASON:
+            return "the snow-day season's start"
+        n = SNOW_DAYS_STOP_MONTHS
+        return ("the snow-day window's last day" if n <= 0 else
+                "the snow-day season's last month" if n == 1 else
+                f"the snow-day season's last {n} months")
+    return None
+
+
+def trade_cutoff_source(event_ticker: str, occurrence: Optional[datetime],
+                        expected_expiration: Optional[datetime]
+                        ) -> Tuple[Optional[datetime], str]:
+    """trade_cutoff_utc's cutoff and where it came from (CUTOFF SOURCE):
+    the candidate that wins the min() names it."""
+    candidates: List[Tuple[datetime, str]] = []
     td = parse_event_date(event_ticker)
+    td_src = ticker_date_source(td, expected_expiration) if td is not None else None
+    _rule = ticker_date_rule(event_ticker) if td is not None else None
+    if _rule is not None:
+        td_src = "stop:" + _rule
     if series_of(event_ticker).startswith(_EARNINGS_PREFIX):
         start = EVENT_START_OVERRIDES.get(event_ticker)
         if start is not None:
-            candidates.append(start - timedelta(minutes=OVERRIDE_BUFFER_MIN))
+            candidates.append((start - timedelta(minutes=OVERRIDE_BUFFER_MIN),
+                               CUTOFF_SRC_START_ROW))
             td = None
         elif td is not None:
             td = td - timedelta(days=EARNINGS_UNDATED_LEAD_DAYS)
+            td_src = CUTOFF_SRC_EARNINGS_LEAD
     if td is not None and ticker_date_is_listing_date(event_ticker, td,
                                                       expected_expiration):
         # The whole listing window is the quotable period: be out at
@@ -31115,19 +31260,19 @@ def trade_cutoff_utc(event_ticker: str, occurrence: Optional[datetime],
         # exactly where the 26AUG13/26AUG14 events landed on the first
         # post-fix cycle. An occurrence, if Kalshi ever sets one, still
         # wins the min() below.
-        candidates.append(expected_expiration)
+        candidates.append((expected_expiration, CUTOFF_SRC_EXPIRATION))
         td = None
     if td is not None and politics_window_start(event_ticker, td, expected_expiration):
         # a politics member's ticker date that OPENS its window (2026-11-06:
         # KXFBUSTER-26JAN01, "Before Jan 1, 2027" .. "Before Jan 1, 2030")
         # is no day to be out before; the market's expiration bounds it
-        candidates.append(expected_expiration)
+        candidates.append((expected_expiration, CUTOFF_SRC_EXPIRATION))
         td = None
     if td is not None and league_season_listing_date(event_ticker, td, expected_expiration):
         # a league season member's listing date (2026-11-18:
         # KXNBA30PTSTREAK-26NOV10LDONCIC77, see LEAGUE_SEASON_LISTING_GAP_DAYS):
         # quoted to its expiration, the season hold standing it aside in games
-        candidates.append(expected_expiration)
+        candidates.append((expected_expiration, CUTOFF_SRC_EXPIRATION))
         td = None
     if td is not None:
         # EVENT-DAY EXTENDER (Jack 2026-08-04: "quote treasuries until 7:30am
@@ -31149,13 +31294,158 @@ def trade_cutoff_utc(event_ticker: str, occurrence: Optional[datetime],
             td = td + timedelta(hours=hh, minutes=mm)
             if expected_expiration is not None:
                 td = min(td, expected_expiration)
-        candidates.append(td)
+        candidates.append((td, td_src))
     if (occurrence is not None and expected_expiration is not None
             and occurrence < expected_expiration - timedelta(minutes=60)):
-        candidates.append(occurrence)
+        candidates.append((occurrence, CUTOFF_SRC_OCCURRENCE))
     elif occurrence is not None and expected_expiration is None:
-        candidates.append(occurrence)
-    return min(candidates) if candidates else None
+        candidates.append((occurrence, CUTOFF_SRC_OCCURRENCE))
+    if not candidates:
+        return None, CUTOFF_SRC_NONE
+    return min(candidates, key=lambda c: c[0])   # the first of equals, as min() kept
+
+
+def trade_cutoff_utc(event_ticker: str, occurrence: Optional[datetime],
+                     expected_expiration: Optional[datetime]) -> Optional[datetime]:
+    """When we must be OUT of this market. Ticker-embedded event dates cut off
+    at ET midnight day-of (most conservative reading — kickoff hour isn't in
+    the API), EXCEPT mention-family tickers whose expiration proves the date
+    is a listing date (see ticker_date_is_listing_date) — those quote the
+    whole listing window and cut off at expiration. An occurrence_datetime
+    meaningfully before expiration marks a scheduled underlying event
+    (earnings report, game) — cut off there too.
+    None = no known event start; breakers are the only protection.
+
+    Earnings mentions: the override when one exists (the orphan-restore path
+    calls this without consulting the resolver, and its reduce-only wind-down
+    must run to the real call, not stop 14 days early), else the ticker date
+    minus EARNINGS_UNDATED_LEAD_DAYS. trade_cutoff_source says which."""
+    return trade_cutoff_source(event_ticker, occurrence, expected_expiration)[0]
+
+
+# FALLBACK CUTOFFS (P6, Jack 2026-12-04, see CUTOFF SOURCE): "no market keeps
+# a fallback cutoff past one refresh". An event whose cutoff is its ticker's
+# date with nothing corroborating it (CUTOFF_SRC_FALLBACK) quotes on a guess
+# that can be wrong both ways: the 8/14 mention listing dates cut 21-day
+# programs to two hours, and a deadline can hide a scheduled vote. The
+# refresh that first meets an event on one keeps its cutoff and records a
+# config gap, which the family watch researches (kind "date": when its
+# outcome becomes known, written as a start on file); from the NEXT refresh
+# the event stands down (fail closed, RELEASE_GUARD_UNKNOWN) until a start is
+# on file or another source dates it. The first sight is kept on disk
+# (FALLBACK_CUTOFF_FILE), so a restart does not restart the clock (the 12/04
+# restarts re-stamped every config gap's "since"). Only the selection
+# (refresh_universe) applies it: a held position's reduce-only unwind
+# (_held_meta) keeps its cutoff, or the position would be stranded.
+# IMM_FALLBACK_CUTOFF_RULE=0 turns the stand-down off; the source tag, the
+# gap and the research stay.
+FALLBACK_CUTOFF_RULE = os.environ.get("IMM_FALLBACK_CUTOFF_RULE", "1") == "1"
+FALLBACK_CUTOFF_FILE = os.path.join(STATUS_DIR, "cutoff_fallback_seen.json")
+FALLBACK_GAP_MARK = "is its ticker-date fallback"   # imm_family_watch.gap_kind: "date"
+FALLBACK_STOOD_DOWN_SRC = "unknown:its ticker-date fallback, unverified past one refresh"
+_FALLBACK_FILE_IO = __name__ == "__main__"   # only the live bot reads and writes the file
+
+
+class FallbackCutoffs:
+    """FALLBACK CUTOFFS' memory, one per bot: event -> the refresh (epoch)
+    that first met it on a ticker-date fallback, kept on disk at `path`
+    (the live bot's FALLBACK_CUTOFF_FILE; None = memory only, as the tests
+    and the offline tools have it)."""
+
+    def __init__(self, path: Optional[str] = None):
+        self.path = path
+        self.seen: Dict[str, float] = {}
+        self.met: Set[str] = set()
+        self.dirty = False
+        if path:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f) or {}
+                for ev, ts in (data.get("events") or {}).items():
+                    self.seen[str(ev)] = float(ts)
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+
+    def begin(self) -> None:
+        """A universe refresh starts: no event met yet."""
+        self.met.clear()
+
+    def end(self, ok: bool) -> None:
+        """A refresh that built candidates is done: forget the events it did
+        not meet on a fallback (dated since, or gone) and keep the rest on
+        disk. A refresh that failed forgets nothing."""
+        if not ok:
+            return
+        for ev in [ev for ev in self.seen if ev not in self.met]:
+            del self.seen[ev]
+            self.dirty = True
+        if not (self.dirty and self.path):
+            return
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"updated_at": datetime.now(timezone.utc).strftime(
+                               "%Y-%m-%dT%H:%M:%SZ"),
+                           "events": dict(sorted(self.seen.items()))}, f, indent=1)
+            os.replace(tmp, self.path)
+            self.dirty = False
+        except OSError as e:
+            log(f"[IMM] fallback cutoffs write failed: {e}")
+
+    def gate(self, series: str, event_ticker: str, cutoff: Optional[datetime],
+             expected_expiration: Optional[datetime],
+             refresh_ts: float) -> Optional[datetime]:
+        """The cutoff an event on a ticker-date fallback keeps at the refresh
+        that started at `refresh_ts`: its own at the first refresh that meets
+        it, RELEASE_GUARD_UNKNOWN (stood down) from the next while
+        FALLBACK_CUTOFF_RULE -- after recording the sighting and the gap."""
+        self.met.add(event_ticker)
+        first = self.seen.get(event_ticker)
+        if first is None:
+            first = self.seen[event_ticker] = float(refresh_ts)
+            self.dirty = True
+        td = parse_event_date(event_ticker)
+        exp = (f"{expected_expiration:%Y-%m-%d %H:%MZ}" if expected_expiration is not None
+               else "none")
+        since = datetime.fromtimestamp(first, timezone.utc)
+        _config_gap(series, event_ticker,
+                    f"{event_ticker}'s cutoff {FALLBACK_GAP_MARK} "
+                    f"({td.astimezone(ET):%Y-%m-%d} 00:00 ET) and nothing corroborates "
+                    f"it (Kalshi's expected expiration {exp}) -- research dates it (a "
+                    f"start on file: imm_earnings_overrides.py --set); standing it "
+                    f"down (fail closed) from the refresh after {since:%m-%d %H:%MZ} "
+                    f"until then" if td is not None else
+                    f"{event_ticker}'s cutoff {FALLBACK_GAP_MARK} and nothing "
+                    f"corroborates it -- research dates it")
+        if FALLBACK_CUTOFF_RULE and first < float(refresh_ts):
+            return RELEASE_GUARD_UNKNOWN
+        return cutoff
+
+
+_fallback_file_state: Dict[str, object] = {"mtime": None, "events": {}}
+
+
+def fallback_first_seen(event_ticker: str) -> Optional[float]:
+    """When the LIVE bot first met `event_ticker` on a ticker-date fallback
+    (epoch), read-only from its FALLBACK_CUTOFF_FILE (cached by mtime); None
+    when it has not, or the file is absent or unreadable. For the offline
+    mirrors of its cutoffs (imm_quote_gaps.build_meta: the gap scans, the
+    dashboard, the upcoming check), so a market the bot stood down reads
+    stood down there too, with its reason, not as an unexplained gap."""
+    try:
+        mtime = os.path.getmtime(FALLBACK_CUTOFF_FILE)
+    except OSError:
+        _fallback_file_state.update(mtime=None, events={})
+        return None
+    if mtime != _fallback_file_state["mtime"]:
+        try:
+            with open(FALLBACK_CUTOFF_FILE, encoding="utf-8") as f:
+                evs = (json.load(f) or {}).get("events") or {}
+            _fallback_file_state.update(
+                mtime=mtime, events={str(k): float(v) for k, v in evs.items()})
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+    return _fallback_file_state["events"].get(event_ticker)     # type: ignore[union-attr]
 
 
 # ----------------------------------------------------------------------------
@@ -35180,6 +35470,7 @@ class MarketMeta:
     cutoff: Optional[datetime]          # never trade at/after this
     close_time: Optional[datetime]
     mid_cents: Optional[float] = None
+    cutoff_src: str = ""                # where the cutoff came from (CUTOFF SOURCE)
     spread_cents: Optional[int] = None
     volume: float = 0.0
     status: str = ""
@@ -35567,6 +35858,8 @@ class IncentiveMarketMaker:
         self._near_cliff_noted: Dict[str, float] = {}   # ticker -> ts of the last verdict log
         # event -> the trimmed pool window end last logged (trimmed_pool_rate)
         self._trimmed_pool_noted: Dict[str, datetime] = {}
+        # FALLBACK CUTOFFS: the events met on a ticker-date fallback, and since when
+        self._fallback = FallbackCutoffs(FALLBACK_CUTOFF_FILE if _FALLBACK_FILE_IO else None)
         # yield size mode (2026-10-05): ticker -> armed ts; sticky with
         # hysteresis until the yield falls under YIELD_SIZE_EXIT_FRAC of the
         # bar or the market leaves the selection
@@ -42580,6 +42873,7 @@ class IncentiveMarketMaker:
                     f"{now_ts - since:.0f}s deferred")
             self._universe_deferred_since = None
         _config_gaps_prune()          # gaps fixed since the last refresh
+        self._fallback.begin()        # FALLBACK CUTOFFS: none met yet
         try:
             by_market = self.fetch_programs()
         except Exception as e:
@@ -42854,6 +43148,7 @@ class IncentiveMarketMaker:
             event_ticker = m.get("event_ticker") or t.rsplit("-", 1)[0]
             series = t.split("-")[0]
             close_time = parse_iso_utc(m.get("close_time", ""))
+            _exp = None
             # Close-anchored series (hourly weather): the whole life is the
             # event, so the cutoff is close_time minus a toxicity buffer and
             # the event-start machinery below doesn't apply.
@@ -42864,6 +43159,7 @@ class IncentiveMarketMaker:
                 cutoff = (close_time - timedelta(minutes=rt_settled_close_min(
                     series, ov_close.cutoff_from_close_min, m))
                           if close_time is not None else None)
+                _csrc = CUTOFF_SRC_CLOSE if cutoff is not None else CUTOFF_SRC_NONE
             else:
                 # Real event start (statsapi / ESPN / fixed broadcast hour) beats
                 # the midnight-ET ticker-date fallback: mention programs run
@@ -42880,10 +43176,12 @@ class IncentiveMarketMaker:
                     else:
                         buffer_min = EVENT_START_BUFFER_MIN
                     cutoff = resolved - timedelta(minutes=buffer_min)
+                    _csrc = (CUTOFF_SRC_START_ROW if event_ticker in EVENT_START_OVERRIDES
+                             else CUTOFF_SRC_START_FEED)
                 else:
                     _occ = parse_iso_utc(m.get("occurrence_datetime", ""))
                     _exp = parse_iso_utc(m.get("expected_expiration_time", ""))
-                    cutoff = trade_cutoff_utc(event_ticker, _occ, _exp)
+                    cutoff, _csrc = trade_cutoff_source(event_ticker, _occ, _exp)
                     # NO-CUTOFF MENTION CLASS (see MENTION_NO_CUTOFF_GATE):
                     # this branch IS "no derivable start" — the resolver had
                     # nothing and the cutoff above is the ticker-date
@@ -42899,9 +43197,11 @@ class IncentiveMarketMaker:
                             f"stands down on thin depth")
             # Series tighteners (early-stop + hard floor) — shared with the
             # orphan-restore path via apply_series_cutoff_adjustments.
+            _cwhy: List[Tuple[str, str]] = []
             cutoff = apply_series_cutoff_adjustments(series, event_ticker, cutoff,
                                                      close_time=close_time,
-                                                     market=m)
+                                                     market=m, moved_by=_cwhy)
+            _csrc = cutoff_source_after(_csrc, _cwhy, cutoff)
             if PVD_ENABLE and t in PVD_MARKETS:
                 # a post-vote dead book's guard follows its last trade (PVD_LAST)
                 _lp = dollars_to_cents(m.get("last_price_dollars"))
@@ -42912,12 +43212,20 @@ class IncentiveMarketMaker:
                 # 00:00 ET on the first of the report month, unless Kalshi's
                 # published report date lands after the paying window (then
                 # the window is release-free — see scan_report_month_cutoff)
+                _c0 = cutoff
                 cutoff = scan_report_month_cutoff(
                     event_ticker, cutoff,
                     report=scan_report_date(
                         parse_iso_utc(m.get("occurrence_datetime", "")),
                         parse_iso_utc(m.get("expected_expiration_time", ""))),
                     program_end=info["end"])
+                if cutoff != _c0:
+                    _csrc = "stop:its report month"
+            if _csrc == CUTOFF_SRC_FALLBACK:
+                # FALLBACK CUTOFFS: researched now, stood down from the next refresh
+                cutoff = self._fallback.gate(series, event_ticker, cutoff, _exp, now_ts)
+                if cutoff == RELEASE_GUARD_UNKNOWN:
+                    _csrc = FALLBACK_STOOD_DOWN_SRC
             bid = market_cents(m, "yes_bid")
             ask = market_cents(m, "yes_ask")
             _mid = (bid + ask) / 2.0 if bid and ask else None
@@ -42957,7 +43265,7 @@ class IncentiveMarketMaker:
                 ticker=t, event_ticker=event_ticker, series=series,
                 dollars_per_day=_dpd, program_end=info["end"],
                 target_size=info["target"], discount_factor=info["df"],
-                cutoff=cutoff, close_time=close_time,
+                cutoff=cutoff, close_time=close_time, cutoff_src=_csrc,
                 mid_cents=_mid,
                 spread_cents=_spr,
                 volume=volume, status=m.get("status", ""),
@@ -43929,6 +44237,7 @@ class IncentiveMarketMaker:
                             round(mt.floor_realized_ratio, 4)
                             if mt.floor_realized_ratio is not None else None),
                         "cutoff": mt.cutoff.isoformat() if mt.cutoff else None,
+                        "cutoff_src": getattr(mt, "cutoff_src", "") or None,
                         "program_end": (mt.program_end.isoformat()
                                         if mt.program_end else None),
                         "screen_waived": screen_waived.get(mt.ticker),
@@ -44056,6 +44365,7 @@ class IncentiveMarketMaker:
                 + (", HALTED today" if self.state.scan_halt_day == _halt_day_key(now_utc) else "")
                 + f"); rejects {dict(sorted(scan_skips.items()))}")
         _config_gaps_window_done(bool(metas))
+        self._fallback.end(bool(metas))
 
     # ---- Carbon Arc name-pattern families (2026-09-22) ---------------------
 
@@ -47985,28 +48295,31 @@ class IncentiveMarketMaker:
         t = m.get("ticker", "")
         self._note_shard(t, m.get("exchange_index"))
         event_ticker = m.get("event_ticker") or t.rsplit("-", 1)[0]
-        raw = trade_cutoff_utc(
+        raw, src = trade_cutoff_source(
             event_ticker,
             parse_iso_utc(m.get("occurrence_datetime", "")),
             parse_iso_utc(m.get("expected_expiration_time", "")))
+        why: List[Tuple[str, str]] = []
         cutoff = apply_series_cutoff_adjustments(
             t.split("-")[0], event_ticker, raw,
             # close_time is what makes the close-anchored rule
             # (temp close-10) work on THIS producer too; market
             # is what makes the data-month release guard work here
             close_time=parse_iso_utc(m.get("close_time", "")),
-            market=m, pvd_stop=pvd_stop)
+            market=m, pvd_stop=pvd_stop, moved_by=why)
+        src = cutoff_source_after(src, why, cutoff)
         if not pvd_stop and cutoff == RELEASE_GUARD_UNKNOWN and raw is not None:
             # THE WAVES ALONE AT BREAKEVEN, past three guards: a held wave
             # market's fail-closed cutoff (no verified date) is a day before
             # Kalshi's own date for its unwind
             cutoff = raw - timedelta(days=1)
+            src = "stop:its unwind, a day before Kalshi's date"
             log(f"{self.tag} wave unwind {t}: no verified date -- its unwind "
                 f"stops a day before Kalshi's ({cutoff:%Y-%m-%d %H:%MZ})")
         return MarketMeta(
             ticker=t, event_ticker=event_ticker, series=t.split("-")[0],
             dollars_per_day=0.0, program_end=None, target_size=0.0,
-            discount_factor=0.5, cutoff=cutoff,
+            discount_factor=0.5, cutoff=cutoff, cutoff_src=src,
             close_time=parse_iso_utc(m.get("close_time", "")),
             price_step=market_price_step(m))
 
