@@ -53,6 +53,13 @@ class ScanGraduateTests(unittest.TestCase):
         self.assertEqual(imm.SCAN_GRADUATE_SERIES & later, later)
         self.assertIn("KXUTHOMEPRICE", imm._CUT_1128_SERIES)
         cut |= later
+        # ...and four by the 11/30 scan-graduate review, by their blocklist
+        # entries (3973af5, Jack 2026-11-30: "Block it", of KXNERIVISITS; then
+        # 72cd083, "Turn off 9/10/11")
+        cut_1130 = imm.SCAN_GRADUATE_SERIES & set(imm._CUT_1130_SERIES)
+        self.assertEqual(sorted(cut_1130), ["KXMAMDANIEO", "KXNERIVISITS",
+                                            "KXNETFLIXTOPVIEWSMOVIE", "KXWYCOAL"])
+        cut |= cut_1130
         for s in sorted(imm.SCAN_GRADUATE_SERIES - cut):
             self.assertTrue(M._allowed(f"{s}-X"), s)
             self.assertFalse(M._blocked(f"{s}-X"), s)
