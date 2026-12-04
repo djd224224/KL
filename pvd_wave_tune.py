@@ -135,8 +135,8 @@ after --since, series in --series), idempotently:
                      level was last set, steps its level up $X -- from what it lists now -- to
                      at most --cap-usd-step-max ($2,500). A step holds while the name's resting
                      bids (the series' markets ending in the same name, on Kalshi) plus the
-                     step would pass --cap-usd-step-name-room ($70,000: under the bot's $75k
-                     name bid cap, which rests nothing on the worst reward per $). A stepped
+                     step would pass --cap-usd-step-name-room ($95,000: $5k under the bot's
+                     $100k name bid cap, which rests nothing on the worst reward per $). A stepped
                      market is listed AT its level: cut down to it, or sized up to it. Its
                      level ("lvl" in usd_cap) carries into the next period, where the clock
                      starts again. Steps only go up. Unset: levels dropped, the file's cap.
@@ -359,7 +359,9 @@ def main() -> int:
     ap.add_argument("--cap-usd-step-max", type=float, default=2500.0)
     ap.add_argument("--cap-usd-step-under", type=float, default=1.00)
     ap.add_argument("--cap-usd-step-min", type=float, default=30.0)
-    ap.add_argument("--cap-usd-step-name-room", type=float, default=70000.0)
+    ap.add_argument("--cap-usd-step-name-room", type=float, default=95000.0,
+                    help="a step holds while the name's resting bids plus the step would pass this "
+                         "($5k under the bot's IMM_NAME_BID_CAP_USD, $100k since 2026-12-04)")
     ap.add_argument("--cap-usd-release", type=float, default=1.10,
                     help="a capped market pacing under this 30+ min after its cut gets its sizes back")
     ap.add_argument("--cap-usd-recut-min", type=float, default=60.0,
@@ -1252,17 +1254,26 @@ def main() -> int:
                                 pass
                         tgt_ = max(lvl_, min(usd_, cap_t)) if up_ else min(usd_, cap_t)
                         if up_:
-                            for k_ in ("lvl_at", "lvl_why", "steps"):
+                            for k_ in ("lvl_why", "steps"):
                                 if k_ in uc_prev:
                                     rec_[k_] = uc_prev[k_]
                             rec_["lvl"] = lvl_
+                        if step_on_:
+                            # the clock restarts when the market's file $ changes -- going on the file
+                            # included (12/04 sandbox: the 42 flippers held since their $1k cut stepped
+                            # $1.5k -> $2k on their first hard run, on a pace measured at $1k)
+                            rec_["cap"] = cap_t
+                            if uc_prev and uc_prev.get("cap") == cap_t and uc_prev.get("lvl_at"):
+                                rec_["lvl_at"] = uc_prev["lvl_at"]
+                            else:
+                                rec_["lvl_at"] = stamp
                         if step_on_ and held_:
-                            # the clock: since its level was set, and never before this period's record began
+                            # the clock: since its level (or file $) was set, and never before this
+                            # period's record began
                             try:
-                                lage_ = (now - ts(since_)).total_seconds()
-                                if up_ and uc_prev.get("lvl_at"):
-                                    lage_ = min(lage_, (now - ts(uc_prev["lvl_at"])).total_seconds())
-                            except (TypeError, ValueError):
+                                lage_ = min((now - ts(since_)).total_seconds(),
+                                            (now - ts(rec_["lvl_at"])).total_seconds())
+                            except (TypeError, ValueError, KeyError):
                                 lage_ = 0.0
                             sd_ = (rest_usd or {}).get(t) or {"bid": [0.0, 0.0], "ask": [0.0, 0.0]}
                             rnow_ = float(sd_["bid"][1]) + float(sd_["ask"][1])
@@ -1327,7 +1338,7 @@ def main() -> int:
                     if (hard_t and a.cap_usd_step > 0 and "usd_cap" not in e and uc_prev
                             and uc_prev.get("lvl") is not None):
                         # (STEP UP) a level stays with the market though nothing was cut this run
-                        e["usd_cap"] = {k_: uc_prev[k_] for k_ in ("lvl", "lvl_at", "lvl_why", "steps") if k_ in uc_prev}
+                        e["usd_cap"] = {k_: uc_prev[k_] for k_ in ("lvl", "lvl_at", "lvl_why", "steps", "cap") if k_ in uc_prev}
                         e["usd_cap"].update({"period": pk_, "since": stamp})
             # PACE OFF (--pace-off, Jack 2026-12-03: "Standing rule"): last, after the $ cap
             if a.pace_off > 0 and pin is None:

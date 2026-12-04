@@ -188,7 +188,7 @@ class CapTests(unittest.TestCase):
         self.assertNotIn("lvl", L[R1]["usd_cap"])
         L, _ = self.run_tune(extra=self._step_args(f))
         self.assertNotIn("lvl", L[R1]["usd_cap"])                              # < 30 min at its level
-        self._back(L, R1, "since")
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
         L, out = self.run_tune(extra=self._step_args(f))
         # $800 -> $1,300: R1 lists $980 at its own sizes, so it is sized UP to $1,300 (x 1300/980)
         self.assertEqual(L[R1]["usd_cap"]["lvl"], 1300)
@@ -221,7 +221,7 @@ class CapTests(unittest.TestCase):
         json.dump({R1: 800}, open(f, "w"))
         self.proj[R1] = 0.60
         L, _ = self.run_tune(extra=self._step_args(f))
-        self._back(L, R1, "since")
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
         # the name (KXRPRESPRIMARY ...-JDV) rests $400 of bids: + $500 passes a $800 room
         L, out = self.run_tune(extra=self._step_args(f, "--cap-usd-step-name-room", "800"))
         self.assertNotIn("lvl", L[R1]["usd_cap"])
@@ -252,7 +252,7 @@ class CapTests(unittest.TestCase):
         L, _ = self.run_tune(extra=self._step_args(f))
         self.assertNotIn("bid_size", L[R1])                                    # $980 < $1,500: nothing to cut
         self.assertIn("nothing to cut", L[R1]["usd_cap"]["why"])               # but held: its clock runs
-        self._back(L, R1, "since")
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
         L, out = self.run_tune(extra=self._step_args(f))
         self.assertEqual(L[R1]["usd_cap"]["lvl"], 1480)                        # $980 + $500
         self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (1510, 1510))  # x 1480/980
@@ -261,12 +261,34 @@ class CapTests(unittest.TestCase):
         L, _ = self.run_tune(extra=("--cap-usd", "500", "--cap-usd-file", f, "--cap-usd-file-hard"))
         self.assertNotIn("usd_cap", L[R1])
 
+    def test_step_clock_starts_when_a_market_goes_on_the_file(self):
+        # 12/04 sandbox: the 42 flippers, held since their $1k cut (an old "since"), stepped $1.5k -> $2k
+        # on their first run on the file, on a pace measured at $1k
+        L, _ = self.run_tune()                                                 # the paced cut ($500)
+        self.assertEqual(L[R1]["bid_size"], 510)
+        self._back(L, R1, "since", minutes=120)
+        self.proj[R1] = 0.60
+        f = os.path.join(self.d, "cap.json")
+        json.dump({R1: 800}, open(f, "w"))
+        L, _ = self.run_tune(extra=self._step_args(f))
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (816, 816))   # on the file: $800, no step
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        L, _ = self.run_tune(extra=self._step_args(f))                         # still < 30 min at $800
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        json.dump({R1: 900}, open(f, "w"))                                     # the file's $ changes: clock again
+        self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._step_args(f))
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._step_args(f))
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1400)                        # $900 + $500
+
     def test_step_level_carries_into_the_next_period_and_its_clock_starts_again(self):
         f = os.path.join(self.d, "cap.json")
         json.dump({R1: 800}, open(f, "w"))
         self.proj[R1] = 0.60
         L, _ = self.run_tune(extra=self._step_args(f))
-        self._back(L, R1, "since")
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
         L, _ = self.run_tune(extra=self._step_args(f))
         self.assertEqual(L[R1]["usd_cap"]["lvl"], 1300)
         self._back(L, R1, "lvl_at", minutes=120)
