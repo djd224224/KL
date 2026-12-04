@@ -350,6 +350,71 @@ class MeasureHeld(unittest.TestCase):
         self.assertEqual(plan["skipped"]["restoring"], 1)
 
 
+class MeasureBankingUp(unittest.TestCase):
+    """Jack 2026-12-04 on the 43 crypto strikes the 06:04Z read turned off at 250 a side, 7 min
+    before the tune's bank step would have rested them at 1,875: "why is it not judging based on
+    the correct size", then "Yes, fix and lift"."""
+
+    def _res(self, L, mult, dash_rows=(), tune=None, **wkw):
+        _save_reg({"wt": _wave(tune=tune or ["--bank-size", "1500", "--bank-max", "3000", "--no-drop",
+                                             "--size-mult-file", "m.json"], **wkw)})
+        rows = {t: _rows(6, own=(int(e["size"]), int(e["size"])), want=(int(e["size"]), int(e["size"])),
+                         rate=0.002, pool=17.57) for t, e in L.items() if e.get("size")}
+        a = argparse.Namespace(aim=1.20, max_mult=2.0, real=0.65, window_min=60, keep_within=0.05, no_off=False)
+        res = pp.measure("wt", a, now=NOW, dash={"now": NOW.isoformat(), "rows": list(dash_rows)}, rows=rows,
+                         bot={"started": NOW.timestamp() - 7200}, mult=mult, L=L)
+        return a, res, {x["ticker"]: x for x in res["markets"]}
+
+    def test_listed_under_the_bank_size_is_not_judged_and_never_turned_off(self):
+        L = {"KXFOO-26NOV-T1": {"stop": LATER, "size": 250, "size_mult": 1.25},      # 200 x 1.25, bank 1,875
+             "KXFOO-26NOV-T2": {"stop": LATER, "size": 1875, "size_mult": 1.25},     # at its bank size
+             "KXFOO-26NOV-T3": {"stop": LATER, "size": 3000, "size_mult": 2.0}}      # at it (x2)
+        a, res, m = self._res(L, {"KXFOO-26NOV-T1": 1.25, "KXFOO-26NOV-T2": 1.25, "KXFOO-26NOV-T3": 2.0})
+        self.assertEqual({t: x["status"] for t, x in m.items()},
+                         {"KXFOO-26NOV-T1": "banking up", "KXFOO-26NOV-T2": "judged", "KXFOO-26NOV-T3": "judged"})
+        self.assertEqual((m["KXFOO-26NOV-T1"]["size"], m["KXFOO-26NOV-T1"]["bank_size"]), (250, 1875))
+        prev = {"at": (NOW - timedelta(minutes=12)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "off_candidates": list(L)}
+        plan = pp.plan_resize(res, prev, a, NOW)
+        self.assertNotIn("KXFOO-26NOV-T1", plan["off"])
+        self.assertEqual(sorted(plan["off"]), ["KXFOO-26NOV-T2", "KXFOO-26NOV-T3"])   # judged at their size
+        self.assertEqual(plan["skipped"]["banking up"], 1)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            pp.print_pace(dict(res, dash_at=None, bot_started=None, since_restart_min=120.0, rows_since=None,
+                               dash_age_min=1.0, listed=3))
+        self.assertIn("1 listed under the size the tune is about to rest them at (not judged)", out.getvalue())
+
+    def test_the_waves_size_mult_and_a_market_with_no_multiple(self):
+        tune = ["--bank-size", "1500", "--size-mult", "2", "--no-drop"]
+        L = {"KXFOO-26NOV-T1": {"stop": LATER, "size": 2000}, "KXFOO-26NOV-T2": {"stop": LATER, "size": 2700}}
+        _a, _res, m = self._res(L, {}, tune=tune)                                    # bank size 3,000 at x1
+        self.assertEqual((m["KXFOO-26NOV-T1"]["status"], m["KXFOO-26NOV-T2"]["status"]), ("banking up", "judged"))
+
+    def test_banked_pinned_near_no_bank_step_or_no_size_are_judged_as_before(self):
+        L = {"KXFOO-26NOV-B": {"stop": LATER, "size": 250, "period_start": "p"},            # banked $1.30
+             "KXFOO-26NOV-P": {"stop": LATER, "size": 200, "pinned": "200 a side"},
+             "KXBAR-26NOV-N": {"stop": LATER, "size": 120}}                                 # the NEAR group
+        dash = [{"ticker": "KXFOO-26NOV-B", "period_est": 1.31}]
+        _a, _res, m = self._res(L, {}, dash_rows=dash, near=["KXBAR"])
+        self.assertEqual({t: x["status"] for t, x in m.items()},
+                         {"KXFOO-26NOV-B": "judged", "KXFOO-26NOV-P": "judged", "KXBAR-26NOV-N": "judged"})
+        # a wave whose tune doesn't bank early: the list is the size
+        _a, _res, m = self._res({"KXFOO-26NOV-T1": {"stop": LATER, "size": 250}}, {}, tune=["--no-drop"])
+        self.assertEqual(m["KXFOO-26NOV-T1"]["status"], "judged")
+
+    def test_an_off_market_lifted_comes_back_restoring_then_banking_up_until_its_size_lands(self):
+        # the lift: the multiples file's 0 -> 1.25; the tune restores its pre-off 250, then banks it up
+        L = {"KXFOO-26NOV-T1": {"stop": LATER, "size": 0, "pinned": "0 a side",
+                                "pre_off": {"size": 250, "size_mult": 1.25}}}
+        _a, _res, m = self._res(L, {"KXFOO-26NOV-T1": 1.25})
+        self.assertEqual(m["KXFOO-26NOV-T1"]["status"], "restoring")
+        L = {"KXFOO-26NOV-T1": {"stop": LATER, "size": 250, "size_mult": 1.25,
+                                "unpinned": (NOW - timedelta(minutes=40)).strftime("%Y-%m-%dT%H:%M:%SZ")}}
+        _a, _res, m = self._res(L, {"KXFOO-26NOV-T1": 1.25})
+        self.assertEqual(m["KXFOO-26NOV-T1"]["status"], "banking up")
+
+
 class Multiple(unittest.TestCase):
     J = {"share": 0.06, "pool": 13.7, "uptime": 1.0}
 

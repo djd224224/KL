@@ -18,7 +18,15 @@ wide books and reads 0 for a cycle after a fair stand-down (w1113, 11/14 13:45Z)
 single read overstated the under-$1 count. The rate is weighted by how often the market
 actually rests (a cycle with nothing resting counts 0). Rows come from the bot's cycle
 log from SETTLE_MIN after its last start; a market resting under LANDED_FRAC of what the
-bot wants is "landing" and not judged. Reads within READ_LOW_MIN of a restart run low
+bot wants is "landing" and not judged. A market of the wave's main group still LISTED under
+LANDED_FRAC of the size its tune's bank step is about to rest it at (--bank-size x its multiple
+x --size-mult, until it has banked --bank-usd) is "banking up" and not judged either: its share
+at the small size is no read of the size it will quote (Jack 2026-12-04, "why is it not judging
+based on the correct size", then "Yes, fix and lift": the old scan listed 85 crypto strikes at
+200 at 05:44Z, x1.25 = 250 a side; the tune's bank step waits 25 min after a re-scale, and the
+reads at 05:52Z and 06:04Z judged 43 of them at 250 -- 2x of it the most the check models --
+and turned them off, 7 minutes before the tune would have rested them at 1,875; their
+neighbours at 1,875 projected $1.50+). Reads within READ_LOW_MIN of a restart run low
 (11/14 04:55Z: the crypto wave read 160 strikes at $1+ seven minutes after a restart,
 230-286 before): pace says so, and resize refuses without --force.
 
@@ -459,6 +467,13 @@ def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, b
             mult = {}
     since = max(nts - a.window_min * 60, started + SETTLE_MIN * 60)
     rows = rows if rows is not None else cycle_rows(listed, since, now)
+    # BANKING UP (the module docstring): the x1 size the main group's tune rests a market at
+    # until it banks (--bank-size x --size-mult; the market's multiple on top), 0 = no bank step
+    tune = w.get("tune") or []
+    bk_, smw_, bu_ = pw._vals(tune, "--bank-size"), pw._vals(tune, "--size-mult"), pw._vals(tune, "--bank-usd")
+    bank_x1 = float(bk_[-1]) * (float(smw_[-1]) if smw_ else 1.0) if bk_ else 0.0
+    bank_usd = float(bu_[-1]) if bu_ else 1.30
+    main_series = set(w.get("series") or [])
     dash_at = _ts(dash.get("now"))
     res = {"wave": name, "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "dash_at": dash.get("now"),
            "dash_age_min": round((nts - dash_at) / 60, 1) if dash_at else None,
@@ -482,6 +497,12 @@ def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, b
             # the multiples file lifted its 0, the tune hasn't yet: nothing to judge
             j = {"status": "restoring"}
         banked = float(dr.get("period_est") or 0.0)
+        want_x1 = bank_x1 * m0
+        if (j["status"] == "judged" and want_x1 > 0 and t.split("-")[0] in main_series and not e.get("pinned")
+                and e.get("size") is not None and banked < bank_usd
+                and float(e.get("size") or 0) < LANDED_FRAC * want_x1):
+            # listed under the size its tune's bank step is about to rest it at: not judged
+            j = {"status": "banking up", "own": j.get("own"), "want": j.get("want")}
         hrs = float(dr.get("hrs_left") if dr.get("hrs_left") is not None else
                     max(0.0, ((_ts(listed[t].get("stop")) or nts) - nts) / 3600))
         m = {"ticker": t, "series": t.split("-")[0], "m0": m0, "banked": round(banked, 3), "hrs": round(hrs, 2),
@@ -502,6 +523,8 @@ def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, b
             m["x_aim_uncapped"] = xx
         elif m["status"] in ("landing",):
             m.update(own=j.get("own"), want=j.get("want"))
+        elif m["status"] == "banking up":
+            m.update(size=e.get("size"), bank_size=int(round(want_x1)))
         res["markets"].append(m)
     return res
 
@@ -522,7 +545,9 @@ def print_pace(res: dict) -> None:
           f"yet), {st.get('held', 0)} held under the listed size by the bot (its first hour on a market, or its "
           f"off-usual cut: not judged), {st.get('not resting', 0)} not resting, {st.get('no rows', 0)} with no bot "
           f"rows, {st.get('off', 0)} off (multiple 0)"
-          + (f", {st['restoring']} back from a 0 the tune hasn't applied yet" if st.get("restoring") else ""))
+          + (f", {st['restoring']} back from a 0 the tune hasn't applied yet" if st.get("restoring") else "")
+          + (f", {st['banking up']} listed under the size the tune is about to rest them at (not judged)"
+             if st.get("banking up") else ""))
     if j:
         tot_rate = sum(m["rate"] for m in j)
         banked = sum(m["banked"] for m in ms)
