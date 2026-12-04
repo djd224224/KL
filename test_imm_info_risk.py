@@ -183,6 +183,81 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(verdict("Financials", "TIME's CEO of the Year", [ceo],
                                  ticker="KXTIMECEO"), ("hold", "a pick for a post"))
 
+    def test_the_trial_dry_runs_insider_kinds_are_held(self):
+        # the QUOTE trials' dry run (12/04) would have trialled each of these:
+        # Kalshi's own words, read 12/04
+        perform = mk("Will John Legend perform at the 2027 Pro Football Championship Halftime "
+                     "Show scheduled for Sunday, February 14, 2027?",
+                     "If John Legend performs at (or it is announced that they will perform at) "
+                     "the 2027 Pro Football Championship Halftime Show scheduled for Sunday, "
+                     "February 14, 2027 during the official event timeframe, then the market "
+                     "resolves to Yes.", sub="John Legend")
+        self.assertEqual(verdict("Entertainment", "Who will headline the Super Bowl halftime show?",
+                                 [perform], [{"title": "Pro Football Championship Halftime Show: "
+                                              "Performers", "sub_title": "In 2027"}],
+                                 ticker="KXPERFORMSUPERBOWL"),
+                         ("hold", "an appearance or meeting"))
+        club = mk("Where will Alessandro Bastoni go next?",
+                  "If Alessandro Bastoni's next club is Real Madrid before Sep 3, 2027, then the "
+                  "market resolves to Yes.", sub="Real Madrid", strike="structured")
+        self.assertEqual(verdict("Sports", "Soccer Join Club", [club],
+                                 [{"title": "Richarlison: Next Club", "sub_title": "Richarlison"}],
+                                 ticker="KXJOINCLUB"), ("hold", "a pick for a post"))
+        sale = mk("Will the Los Angeles D Pro Baseball team be sold after Issuance and before "
+                  "Jan 1, 2027?", "If the Los Angeles D Pro Baseball team  is sold before Jan 1, "
+                  "2027, then the market resolves to Yes.", sub="Before Jan 1, 2027",
+                  strike="structured")
+        self.assertEqual(verdict("Sports", "Pro Baseball Team Sale", [sale], ticker="KXMLBTEAMSALE"),
+                         ("hold", "a deal or an act of state"))
+        terms = mk("Will the new CBA include a requirement to hold an international amateur draft "
+                   "during the term of the agreement?",
+                   "If MLBPA and MLB reach a new CBA that includes a requirement to hold an "
+                   "international amateur draft during the term of the agreement before Dec 1, "
+                   "2027, the market resolves to Yes.",
+                   sub="New CBA includes a requirement to hold an international amateur draft")
+        self.assertEqual(verdict("Sports", "MLB CBA Terms", [terms],
+                                 [{"title": "Will the new Pro Baseball CBA include an international "
+                                            "amateur draft?",
+                                   "sub_title": "International amateur draft"}],
+                                 ticker="KXMLBCBATERMS"), ("hold", "a deal or an act of state"))
+        cost = mk("Will OpenAI increase the cost of ChatGPT?",
+                  "If either ChatGPT Pro or Plus have a price increase after November 30, 2026 at "
+                  "2:00pm ET and before Jan 1, 2028, then the market resolves to Yes.",
+                  sub="Before 2028")
+        self.assertEqual(verdict("Science and Technology", "GPT cost", [cost],
+                                 [{"title": "Will OpenAI increase the cost of ChatGPT before 2028?",
+                                   "sub_title": "Before 2028"}], ticker="KXGPTCOST"),
+                         ("hold", "a company's or an artist's call"))
+        city = mk("Will Waymo operate ride-hailing in Toronto, Canada before Jan 1, 2028?",
+                  "If Waymo is operating commercial autonomous vehicle ride-hailing services "
+                  "available to the general public within Toronto, Canada before Jan 1, 2028, "
+                  "then the market resolves to Yes.", sub="Toronto, Canada", strike="custom",
+                  custom={"City": "Toronto, Canada"})
+        self.assertEqual(verdict("Science and Technology", "Waymo new city", [city],
+                                 [{"title": "Where will Waymo operate before 2028?",
+                                   "sub_title": "Before Jan 1, 2028"}], ticker="KXWAYMOCITY"),
+                         ("hold", "a company's or an artist's call"))
+
+    def test_what_the_trial_dry_runs_phrases_leave_open(self):
+        rx = {label: r for label, r, _ in ir.HOLD_CLASSES}
+        for label, text in (
+                ("a deal or an act of state", "How many cars will be sold in November?"),
+                ("a deal or an act of state", "Will 5 million homes be sold this year?"),
+                ("a company's or an artist's call", "Will the cost of living rise?"),
+                ("a company's or an artist's call", "Will gas prices increase?"),
+                ("a company's or an artist's call", "Will CPI increase the most since 2022?"),
+                ("an appearance or meeting", "Will the S&P 500 perform better than the Nasdaq?"),
+                ("an appearance or meeting", "Who will win the halftime show's MVP?"),
+                ("a pick for a post", "Which club wins the league?")):
+            self.assertIsNone(rx[label].search(text), (label, text))
+        # a market a statistic settles stays open whatever its strike's name
+        self.assertEqual(verdict("Science and Technology", "AI capability spike",
+                                 [mk("Will any AI model have a score of at least 1750 before Jan 1, "
+                                     "2027", "If an AI model has a score of at least 1750 before "
+                                     "Jan 1, 2027 on the LMSYS leaderboard, then the market "
+                                     "resolves to Yes.", strike="greater_or_equal")]),
+                         ("open", "measure"))
+
     def test_what_the_four_new_phrases_leave_open(self):
         # the words alone are no decision: shares traded, a statistics office's
         # scheduled release, an award named at its ceremony, a sports award

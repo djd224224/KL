@@ -74,7 +74,8 @@ _HOLD_CLASSES: Tuple[Tuple[str, str, str], ...] = (
     # 12/02 "Yes, block all 10"; KXNFLNEXTTEAM's custom insider test 10/25;
     # the P2 proposal's QUOTE calls 12/03, "Why P1 first": a player traded
     # (KXNFLTRADE), an office's "X of the Year" (KXTIMECEO: "Will TIME name
-    # Sundar Pichai CEO of the Year?", named whenever TIME chooses))
+    # Sundar Pichai CEO of the Year?", named whenever TIME chooses); the
+    # QUOTE trials' dry run 12/04: a player's next club (KXJOINCLUB))
     ("a pick for a post",
      r"\b(ranking member|committee assignments?|assigned to the (?:\w+\s+){0,6}?committee|(?:next|new)\s+(?:speaker|chair\w*|leader|ceo|coach|manager|"
      r"commissioner|director|secretary|head|president of|governor of the)|"
@@ -86,11 +87,12 @@ _HOLD_CLASSES: Tuple[Tuple[str, str, str], ...] = (
      r"confirm(?:ed|ation)?\s+as|senate confirms?\s+(?:\S+\s+){1,4}as|to the position of|"
      r"(?:ceo|coach(?:es)?|manager|chair\w*|commissioner|secretary|director)s?\s+(?:out|leav\w*|"
      r"depart\w*|exit\w*)|out as\b|depart\w*\s+(?:from|as)|cabinet\s+(?:member|secretary)\s+"
-     r"(?:leave|out|depart)\w*|next team|trade[ds]?\s+to|sign\w*\s+with|"
+     r"(?:leave|out|depart)\w*|next (?:team|club)|trade[ds]?\s+to|sign\w*\s+with|"
      r"(?:be|is|was|gets?|getting)\s+traded|(?:person|ceo|businessperson|entertainer|icon|"
      r"kid|hero|newsmaker)s?\s+of\s+the\s+year)\b",
      "2026-11-06 Politics rule; 2026-11-09 KXNEXTSPEAKER; 2026-12-02 confirmations; "
-     "2026-10-25 custom insider test; 2026-12-03 P2's QUOTE calls"),
+     "2026-10-25 custom insider test; 2026-12-03 P2's QUOTE calls; "
+     "2026-12-04 QUOTE trials' dry run"),
     # EXECUTIVE ACTS (Politics 2026-11-06: orders, tariffs, vetoes, pardons,
     # emergencies; KXEOWEEK 9/07; bills-signed counts 12/02)
     ("an executive act",
@@ -118,29 +120,43 @@ _HOLD_CLASSES: Tuple[Tuple[str, str, str], ...] = (
      "2026-11-06 Politics rule"),
     # APPEARANCES AND MEETINGS (KXPUBLICTALARICO 10/09; the family watch's
     # one-off insider words 10/22: meet, visit, summit, talks; the 11/08
-    # wave review: KXTRUMPMEETM, KXLAGOVISITCOUNT)
+    # wave review: KXTRUMPMEETM, KXLAGOVISITCOUNT; the QUOTE trials' dry run
+    # 12/04: a performer picked for a show, KXPERFORMSUPERBOWL)
     ("an appearance or meeting",
      r"\b(seen in public|appear\w*\s+(?:in public|with|at)|meet\w*\s+(?:with|in\s+person)|"
      r"(?:will|to)\s+meet\b|visit\w*\s+(?:to\s+)?(?:the|a|an|[A-Z])|summit\s+with|talks\s+with|"
-     r"phone\s+call\s+with|attend\w*\s+(?:the|a)\s+(?:funeral|wedding|inauguration|summit))\b",
-     "2026-10-09 KXPUBLICTALARICO; 2026-10-22 one-off insider words; 2026-11-08 wave review"),
+     r"phone\s+call\s+with|attend\w*\s+(?:the|a)\s+(?:funeral|wedding|inauguration|summit)|"
+     r"perform\w*\s+at\s+(?:the\s+)?(?:[\w'.\-]+\s+){0,8}?(?:show|festival|ceremony|"
+     r"inauguration|concert|awards|halftime)|headlin\w*\s+(?:the\s+)?(?:[\w'.\-]+\s+){0,6}?"
+     r"(?:show|festival))\b",
+     "2026-10-09 KXPUBLICTALARICO; 2026-10-22 one-off insider words; 2026-11-08 wave review; "
+     "2026-12-04 QUOTE trials' dry run"),
     # DEALS AND ACTS OF STATE (family watch 10/22: deal, agree, ceasefire,
     # declare; Politics 11/06: coalitions; P2's QUOTE calls 12/03: two
-    # parties agreeing a contract -- KXMLBCBA, "agree to any new CBA")
+    # parties agreeing a contract -- KXMLBCBA, "agree to any new CBA"; the
+    # QUOTE trials' dry run 12/04: what a deal reached includes, KXMLBCBATERMS
+    # "reach a new CBA that includes"; a team sold, KXMLBTEAMSALE)
     ("a deal or an act of state",
      r"\b(ceasefire|cease-fire|peace (?:deal|agreement|treaty)|trade (?:deal|agreement)|"
      r"nuclear deal|sign\w*\s+(?:a|an|the)\s+(?:deal|agreement|treaty|accord)|"
-     r"(?:reach|strike)s?\s+(?:a|an)\s+(?:deal|agreement)|"
+     r"(?:reach|strike)\w*\s+(?:a|an|the)\s+(?:new\s+)?(?:deal|agreement|contract|cba|"
+     r"treaty|accord|settlement)|(?:team|club|franchise)\s+(?:\w+\s+){0,2}?(?:be|is|was|gets?|"
+     r"getting)\s+sold\b|"
      r"agree\w*\s+(?:to|on)\s+(?:a|an|the|any)\s+(?:new\s+)?(?:deal|agreement|contract|cba|"
-     r"treaty|accord|settlement)|collective\s+bargaining\s+agreement|recogni[sz]\w*\s+(?:the\s+)?"
+     r"treaty|accord|settlement)|collective\s+bargaining\s+agreement|\bcba\b|"
+     r"recogni[sz]\w*\s+(?:the\s+)?"
      r"(?:state|independence|sovereignty)|declar\w*\s+war|invad\w*|military (?:strike|action)|"
      r"strikes?\s+(?:on|against)\s+[A-Z]|coalition\s+(?:government|agreement)|"
      r"form\w*\s+(?:a|the)\s+government)\b",
-     "2026-10-22 one-off insider words; 2026-11-06 Politics rule; 2026-12-03 P2's QUOTE calls"),
+     "2026-10-22 one-off insider words; 2026-11-06 Politics rule; 2026-12-03 P2's QUOTE calls; "
+     "2026-12-04 QUOTE trials' dry run"),
     # A COMPANY'S OR AN ARTIST'S CALL (family watch 10/22: launch, release,
     # unveil, acquire, merge, IPO; KXFEATURE 11/12; KXCEONVDA's CEO leaving;
     # P2's QUOTE calls 12/03: a company shipping a product, KXOAIPERSONALAGENT
-    # "When will OpenAI release a personal AI agent?")
+    # "When will OpenAI release a personal AI agent?"; the QUOTE trials' dry
+    # run 12/04: a company's price, KXGPTCOST "Will OpenAI increase the cost
+    # of ChatGPT?", and where it runs its service, KXWAYMOCITY "Will Waymo
+    # operate ride-hailing in Toronto?")
     ("a company's or an artist's call",
      r"\b(launch\w*|unveil\w*|announc\w*\s+(?:a|an|the|its|his|her|their)\s+(?:new|next|"
      r"release|album|tour|product|partnership|deal|acquisition|merger)|acquir\w*|"
@@ -149,8 +165,11 @@ _HOLD_CLASSES: Tuple[Tuple[str, str, str], ...] = (
      r"song|track)|surprise (?:album|release)|(?:release|ship|roll\w*\s+out|debut)\w*\s+(?:a|an|"
      r"the|its|his|her|their)\s+(?:[\w-]+\s+){0,3}?(?:agent|product|feature|app|device|phone|"
      r"headset|glasses|chip|robotaxi|vehicle|console)\b|release\w*\s+(?:a|an|the|his|her|their)\s+"
-     r"(?:new\s+)?(?:album|single|song|mixtape|ep|trailer|model)|delist\w*|bankruptc\w*)\b",
-     "2026-10-22 one-off insider words; 2026-11-12 KXFEATURE; 2026-12-03 P2's QUOTE calls"),
+     r"(?:new\s+)?(?:album|single|song|mixtape|ep|trailer|model)|delist\w*|bankruptc\w*|"
+     r"(?:increase|raise|lower|cut|reduce|hike)[sd]?\s+the\s+(?:cost|price)\s+of\b(?!\s+living)|"
+     r"operat\w*\s+(?:commercial\s+)?(?:[\w-]+\s+){0,3}?ride-?hailing)\b",
+     "2026-10-22 one-off insider words; 2026-11-12 KXFEATURE; 2026-12-03 P2's QUOTE calls; "
+     "2026-12-04 QUOTE trials' dry run"),
     # PRE-TAPED OR JUDGED TV (the 11/08 wave review: KXTHEVOICE) -- decided
     # before the broadcast by people who know
     ("pre-taped or judged TV",
@@ -194,8 +213,11 @@ _SCHEDULED_RE = re.compile(
     r"press conference on|earnings call|on (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
     r"\w*\.? \d{1,2},? \d{4})\b", re.I)
 _WINDOW_RE = re.compile(
-    # the answer can land any day in a window
+    # the answer can land any day in a window -- or on the day someone
+    # announces it ("performs at (or it is announced that they will perform
+    # at) the ... Halftime Show": KXPERFORMSUPERBOWL, 2026-12-04)
     r"\b(after issuance and before|before (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*|"
+    r"it is (?:officially\s+)?announced that|"
     r"before \d{4}|by (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\.? \d|"
     r"by (?:the )?end of|at any time|this (?:week|month|year)|next (?:week|month)|"
     r"in (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w* \d{4})\b", re.I)
