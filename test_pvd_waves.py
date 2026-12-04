@@ -842,6 +842,71 @@ class ScanEnvTests(unittest.TestCase):
             del os.environ["PVD_SCAN_SERIES_TIERS"]
         self.assertNotIn("PVD_SCAN_SERIES_TIERS", env)
 
+    def test_judged_at_the_size_the_wave_quotes(self):
+        """Jack 2026-12-04: "the scan checks each wave at the size it actually quotes" -- the
+        crypto wave rests --bank-size 1500 but was judged at its scan_size 200 (331 of 340 denied)."""
+        crypto = {"series": ["KXBTCEVENT"], "near": [], "since": "2026-11-13T17:30:00Z", "scan_size": 200,
+                  "budget": 1000, "tune": ["--bank-size", "1500", "--bank-max", "1500", "--base-size", "1500"]}
+        self.assertEqual(pw.quoted_size(crypto), 1500)
+        os.environ["PVD_SCAN_DECIDED_SIZE"] = "7"            # never inherited on the main group
+        try:
+            _cmd, env = pw.scan_cmd(crypto, False)
+        finally:
+            del os.environ["PVD_SCAN_DECIDED_SIZE"]
+        self.assertEqual((env["PVD_SCAN_LIVE_SIZE"], env["PVD_SCAN_DEAD_SIZE"], env["PVD_SCAN_DECIDED_SIZE"]),
+                         ("1500", "1500", "1500"))
+        # --size-mult scales it, as the tune's bank step does
+        self.assertEqual(pw.quoted_size(dict(crypto, tune=crypto["tune"] + ["--size-mult", "1.5"])), 2250)
+        # the default preset banks at 200 = its scan_size: unchanged, the decided side its own 300
+        w = {"series": ["KXA"], "near": ["KXN"], "since": "2026-11-11T00:00:00Z", "scan_size": 200,
+             "budget": 1000, "tune": list(pw.PRESETS["default"]), "near_tune": list(pw.PRESETS["near"])}
+        _cmd, env = pw.scan_cmd(w, False)
+        self.assertEqual((env["PVD_SCAN_LIVE_SIZE"], env.get("PVD_SCAN_DECIDED_SIZE")), ("200", None))
+        # no bank step: the listing size
+        self.assertEqual(pw.quoted_size({"scan_size": 250, "tune": []}), 250)
+        # the NEAR group keeps its own sizes
+        _cmd, env = pw.scan_cmd(dict(crypto, near=["KXN"]), False, group="near")
+        self.assertEqual((env["PVD_SCAN_LIVE_SIZE"], env["PVD_SCAN_DEAD_SIZE"], env["PVD_SCAN_DECIDED_SIZE"]),
+                         ("80", "120", "300"))
+
+    def test_the_usd_max_reaches_the_scan(self):
+        """Jack 2026-12-04: "democratic primaries quote up to $1k per market"."""
+        w = {"series": ["KXDPRESPRIMARY", "KXRPRESPRIMARY"], "near": ["KXN"], "since": "2026-11-11T00:00:00Z",
+             "scan_size": 200, "budget": 1000, "relight_carry": False,
+             "tune": ["--bank-size", "200", "--bank-max", "300", "--size-mult-file", "m.json"],
+             "scan_usd_max": {"KXDPRESPRIMARY": 1000.0}}
+        _cmd, env = pw.scan_cmd(w, False)
+        self.assertEqual((env.get("PVD_SCAN_USD_MAX"), env.get("PVD_SCAN_MULT_FILE"), env.get("PVD_SCAN_MULT_BASE"),
+                          env.get("PVD_SCAN_MAX_MULT")), ("KXDPRESPRIMARY:1000", "m.json", "300", None))
+        os.environ["PVD_SCAN_USD_MAX"] = "KXRPRESPRIMARY:99"     # never inherited
+        try:
+            _cmd, env = pw.scan_cmd(dict(w, scan_usd_max={}), False)
+            self.assertNotIn("PVD_SCAN_USD_MAX", env)
+            _cmd, env = pw.scan_cmd(w, False, group="near")
+            self.assertNotIn("PVD_SCAN_USD_MAX", env)
+        finally:
+            del os.environ["PVD_SCAN_USD_MAX"]
+        # no multiples file: nowhere to put the multiple, so nothing
+        _cmd, env = pw.scan_cmd(dict(w, tune=["--bank-size", "200", "--bank-max", "300"]), False)
+        self.assertNotIn("PVD_SCAN_USD_MAX", env)
+
+    def test_set_scan_usd_max(self):
+        with open(os.environ["PVD_WAVES_REGISTRY"], "w", encoding="utf-8") as fh:
+            json.dump({"waves": {"w": {"series": ["KXDPRESPRIMARY", "KXRPRESPRIMARY"],
+                                       "tune": ["--size-mult-file", "m.json"]}}}, fh)
+        with redirect_stdout(io.StringIO()):
+            pw._set(argparse.Namespace(name="w", key="scan_usd_max", value="KXDPRESPRIMARY:1000"))
+            self.assertEqual(pw.load()["waves"]["w"]["scan_usd_max"], {"KXDPRESPRIMARY": 1000.0})
+            for bad in ("KXFOO:1000", "KXDPRESPRIMARY:20000", "KXDPRESPRIMARY", "KXDPRESPRIMARY:-5"):
+                with self.assertRaises(SystemExit):
+                    pw._set(argparse.Namespace(name="w", key="scan_usd_max", value=bad))
+            pw._set(argparse.Namespace(name="w", key="scan_usd_max", value="KXDPRESPRIMARY:off"))
+        self.assertNotIn("scan_usd_max", pw.load()["waves"]["w"])
+        with open(os.environ["PVD_WAVES_REGISTRY"], "w", encoding="utf-8") as fh:
+            json.dump({"waves": {"w": {"series": ["KXDPRESPRIMARY"], "tune": []}}}, fh)
+        with self.assertRaises(SystemExit):                       # no multiples file
+            pw._set(argparse.Namespace(name="w", key="scan_usd_max", value="KXDPRESPRIMARY:1000"))
+
 
 class WindowTests(unittest.TestCase):
     """2026-11-14 (Jack: "default to running the wave for elections, after economic events, and

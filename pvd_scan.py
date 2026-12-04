@@ -174,6 +174,21 @@ HELD_RELIST = os.environ.get("PVD_SCAN_HELD_RELIST", "1").strip() != "0"
 HELD: dict = {}
 MAX_MULT = float(os.environ.get("PVD_SCAN_MAX_MULT", "1") or 1) if MULT_FILE else 1.0
 MULT_BASE = int(float(os.environ.get("PVD_SCAN_MULT_BASE", "0") or 0))
+# ...AND PAST IT, UP TO $X A MARKET, FOR A NAMED SERIES (Jack 2026-12-04, on the 150 KXDPRESPRIMARY
+# long shots denied at the 12/04 05:00Z renewal: "democratic primaries quote up to $1k per market").
+# Their only quotable side is a 1-5c YES bid behind a median 660k-contract wall; at the wave's x2.5
+# (300 x the x15 tier x 2.5 = 11,250) they projected $0.37 for the week, and clearing $1.10 took
+# ~5-10x the bank max (~31k contracts, ~$979). PVD_SCAN_USD_MAX "SERIES:USD,..." (the wave's
+# "scan_usd_max", pvd_waves.py scan_cmd): a market of such a series still under the bar at the
+# wave's scan_max_mult (or above its carry) keeps stepping up by quarter steps while its sides cost
+# at most USD at the touch (a bid's price x its size + an ask's 100 - price x its size, as the
+# tune's --cap-usd counts), to USD_MULT_CEIL at most; the first that clears lists it, and the
+# multiple goes into the multiples file like any other. Still under at USD: left out. Needs the
+# multiples file, as the size-up does.
+USD_MAX = {s.strip(): float(u) for s, u in (
+    p.split(":") for p in os.environ.get("PVD_SCAN_USD_MAX", "").split(",") if p.count(":") == 1)
+    if s.strip() and float(u) > 0} if MULT_FILE else {}
+USD_MULT_CEIL = float(os.environ.get("PVD_SCAN_USD_MULT_CEIL", "40") or 40)
 MULT_STEP = 0.25
 # RELIGHT CARRY (Jack 2026-11-23, ahead of the w1113-fxmetals relight of two new December
 # events: "also on relights -- size based on where those events ended. update market-wave
@@ -868,6 +883,22 @@ def score_and_pick(client, cands, L, now, summary):
                 if r3 * hrs / 24 >= BAR:
                     r, sized, mult = r3, (sb, sa), x_
                     break
+        usd_max, usd_sized = USD_MAX.get(ser), None
+        if r * hrs / 24 < BAR and usd_max:
+            # ...AND PAST IT, while the market costs at most $usd_max at the touch (Jack
+            # 2026-12-04: "democratic primaries quote up to $1k per market")
+            def usd_at(sb, sa):
+                return ((sb * tb_c / 100 if ok_b else 0.0) + (sa * ta_c / 100 if ok_a else 0.0))
+            k1 = int(math.floor(max(MAX_MULT, mult) / MULT_STEP + 1e-9)) + 1
+            for k in range(k1, int(round(USD_MULT_CEIL / MULT_STEP + 1e-9)) + 1):
+                x_ = k * MULT_STEP
+                sb, sa = size_at(x_)
+                if usd_at(sb, sa) > usd_max + 1e-9:
+                    break
+                r3 = rate(sb, sa)
+                if r3 * hrs / 24 >= BAR:
+                    r, sized, mult, usd_sized = r3, (sb, sa), x_, round(usd_at(sb, sa), 2)
+                    break
         held_ = None
         if r * hrs / 24 < BAR:
             if not (HELD_RELIST and t in HELD):
@@ -877,7 +908,7 @@ def score_and_pick(client, cands, L, now, summary):
             held_, n_held = HELD[t], n_held + 1
         cb, ca = sized or tiered or (bs, as_)
         coll = (cb * qb / 100 if ok_b else 0) + (ca * (100 - qa) / 100 if ok_a else 0)
-        scored.append(dict(tiered=tiered, sized=sized, mult=mult, carried=carried, held=held_,
+        scored.append(dict(tiered=tiered, sized=sized, mult=mult, carried=carried, held=held_, usd=usd_sized,
                            t=t, ev=m.get("event_ticker"), kind=kind, dec=dec, last=last, size=s, bs=bs, as_=as_,
                            rate=r, proj=r * hrs / 24, coll=coll, roi=r / coll if coll else 0.0, pd=pr["pd"],
                            start=pr["start"], end=pr["end"], ext=bool(pr.get("extend")),
@@ -921,12 +952,18 @@ def score_and_pick(client, cands, L, now, summary):
            + "".join(f"; {s} {sd} {','.join(f'{c:g}:{x:g}' for c, x in v)}"
                      for (s, sd), v in sorted(SERIES_TIERS.items())) + ")"
            if CHEAP_TIERS or SERIES_TIERS else "")
-        + (f"; {sum(1 for x in taken if x.get('sized') and not x.get('carried'))} only at the bank max "
+        + (f"; {sum(1 for x in taken if x.get('sized') and not x.get('carried') and not x.get('usd'))} only at the bank max "
            f"{MULT_BASE} x up to {MAX_MULT:g} (" + ", ".join(f"x{m:g} {n}" for m, n in sorted(collections.Counter(
-               x['mult'] for x in taken if x.get('sized') and not x.get('carried')).items())) + ")"
-           if MAX_MULT > 1.0 else ""))
+               x['mult'] for x in taken if x.get('sized') and not x.get('carried') and not x.get('usd')).items())) + ")"
+           if MAX_MULT > 1.0 else "")
+        + (f"; {sum(1 for x in taken if x.get('usd'))} only past that, up to "
+           + ", ".join(f"${u:,.0f} a market on {s}" for s, u in sorted(USD_MAX.items())) + " ("
+           + ", ".join(f"x{m:g} {n}" for m, n in sorted(collections.Counter(
+               x['mult'] for x in taken if x.get('usd')).items())) + ")"
+           if USD_MAX else ""))
+    summary["usd_sized_taken"] = sum(1 for x in taken if x.get("usd"))
     summary["tiered_taken"] = sum(1 for x in taken if x.get("tiered"))
-    summary["sized_taken"] = sum(1 for x in taken if x.get("sized") and not x.get("carried"))
+    summary["sized_taken"] = sum(1 for x in taken if x.get("sized") and not x.get("carried") and not x.get("usd"))
     summary["carried_taken"] = sum(1 for x in taken if x.get("carried"))
     if CARRY and MULT_FILE:
         _c = [x for x in taken if x.get("carried")]

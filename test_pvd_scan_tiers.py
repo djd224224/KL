@@ -326,5 +326,40 @@ class RelightCarry(unittest.TestCase):
             self.assertEqual((taken, s["skipped"]["under bar"]), ([], 1))
 
 
+class UsdPastTheCap(SizeUpToTheBar):
+    """Jack 2026-12-04, the 150 KXDPRESPRIMARY long shots denied at the 12/04 renewal: "democratic
+    primaries quote up to $1k per market" -- past the wave's scan_max_mult, quarter steps while the
+    market costs at most $X at the touch; still under at $X: left out."""
+
+    def test_past_the_cap_up_to_the_usd(self):
+        # under at the cap (x2), clears at x3: 9,000 on the 1c bid + 900 on the 98c-cost ask = $972
+        self.assertLess(self.f(8250, 825), self.f(9000, 900))
+        pd = 1.10 / self.f(9000, 900) * 1.0001
+        taken, s = self.score(pd, MAX_MULT=2.0, MULT_BASE=300, **self.WAVE)            # no $ max: out
+        self.assertEqual((taken, s["skipped"]["under bar"]), ([], 1))
+        taken, s = self.score(pd, MAX_MULT=2.0, MULT_BASE=300, USD_MAX={"KXFOOPRIMARY": 1000.0}, **self.WAVE)
+        self.assertEqual(len(taken), 1)
+        x = taken[0]
+        self.assertEqual((x["mult"], x["sized"], x["usd"], x["size"]), (3.0, (9000, 900), 972.0, 200))
+        self.assertEqual((s["usd_sized_taken"], s["sized_taken"]), (1, 0))
+        # x3 costs $972: a $900 max stops at x2.75 ($891), still under the bar -- left out
+        taken, s = self.score(pd, MAX_MULT=2.0, MULT_BASE=300, USD_MAX={"KXFOOPRIMARY": 900.0}, **self.WAVE)
+        self.assertEqual((taken, s["skipped"]["under bar"]), ([], 1))
+        # another series' $ max does nothing here
+        taken, _s = self.score(pd, MAX_MULT=2.0, MULT_BASE=300, USD_MAX={"KXBARPRIMARY": 5000.0}, **self.WAVE)
+        self.assertEqual(taken, [])
+
+    def test_inside_the_cap_the_usd_is_not_used(self):
+        pd = 1.10 / self.f(4500, 450) * 1.0001                  # clears at x1.5, inside scan_max_mult
+        taken, s = self.score(pd, MAX_MULT=2.0, MULT_BASE=300, USD_MAX={"KXFOOPRIMARY": 1000.0}, **self.WAVE)
+        self.assertEqual((taken[0]["mult"], taken[0]["usd"], s["usd_sized_taken"], s["sized_taken"]),
+                         (1.5, None, 0, 1))
+
+    def test_with_no_scan_max_mult_it_starts_past_x1(self):
+        pd = 1.10 / self.f(9000, 900) * 1.0001
+        taken, _s = self.score(pd, MAX_MULT=1.0, MULT_BASE=300, USD_MAX={"KXFOOPRIMARY": 1000.0}, **self.WAVE)
+        self.assertEqual((taken[0]["mult"], taken[0]["usd"]), (3.0, 972.0))
+
+
 if __name__ == "__main__":
     unittest.main()

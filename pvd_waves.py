@@ -308,6 +308,24 @@ def effective_stop_cap(w: dict, now: datetime = None) -> "str | None":
     return min(caps).strftime("%Y-%m-%dT%H:%M:%SZ") if caps else None
 
 
+SCAN_DECIDED_SIZE = 300     # pvd_scan.py's decided-side size (PVD_SCAN_DECIDED_SIZE default)
+
+
+def quoted_size(w: dict) -> int:
+    """The size a main-group market of wave w rests at x1, which the scan judges the bar at:
+    its tune's bank step rests --bank-size (x --size-mult) until the market has banked
+    --bank-usd ($1.30, past the $1.10 bar); with no bank step, the listing size (scan_size).
+    12/04: w1114-cryptoev rests --bank-size 1500 (Jack 11/14: "Yes, keep 1,500") but was judged
+    at its scan_size 200, so 331 of 340 strikes read under the bar (median $0.12 at 200 vs $0.90
+    at 1,500, behind ~62k-contract walls) and the wave listed 9."""
+    tune = w.get("tune") or []
+    bk = _vals(tune, "--bank-size")
+    if not bk:
+        return int(w["scan_size"])
+    sm = _vals(tune, "--size-mult")
+    return int(round(float(bk[-1]) * (float(sm[-1]) if sm else 1.0)))
+
+
 def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
     series = w["near"] if group == "near" else w["series"]
     cmd = [PY, os.path.join(HERE, "pvd_scan.py"), "--series", ",".join(series),
@@ -323,7 +341,15 @@ def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
         env["PVD_SCAN_LIVE_SIZE"], env["PVD_SCAN_DEAD_SIZE"] = str(ns["live"]), str(ns["dead"])
         env["PVD_SCAN_DECIDED_SIZE"] = str(ns["decided"])
     else:
-        env["PVD_SCAN_LIVE_SIZE"] = env["PVD_SCAN_DEAD_SIZE"] = str(int(w["scan_size"]))
+        # THE SIZE THE WAVE QUOTES (Jack 2026-12-04, "the scan checks each wave at the size it
+        # actually quotes"): judged at the size its tune rests a market at x1 (quoted_size), not the
+        # listing size alone; a decided side at no less than that (the tune keeps a side the scan
+        # sized above it, and rests every other side at it)
+        size = quoted_size(w)
+        env["PVD_SCAN_LIVE_SIZE"] = env["PVD_SCAN_DEAD_SIZE"] = str(size)
+        env.pop("PVD_SCAN_DECIDED_SIZE", None)
+        if size > SCAN_DECIDED_SIZE:
+            env["PVD_SCAN_DECIDED_SIZE"] = str(size)
     env["PVD_SCAN_BUDGET"] = str(int(GLOBAL_BUDGET + float(w["budget"])))
     # ...and the wave's OWN budget against its own live listings (2026-11-14: with $691k of
     # other waves' listings live, the shared rule alone listed 0 for a new wave)
@@ -371,17 +397,23 @@ def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
     # ended"): a relit market starts at its own multiple, a market new to the list at where its
     # series' markets ended last period (pvd_scan.py CARRY). On wherever the main group has a
     # multiples file; `set NAME relight_carry off` stops it for a wave, PVD_SCAN_CARRY=0 for all.
-    for k in ("PVD_SCAN_MAX_MULT", "PVD_SCAN_MULT_BASE", "PVD_SCAN_MULT_FILE", "PVD_SCAN_CARRY"):
+    # ...AND PAST scan_max_mult UP TO $X A MARKET on the series in the wave's "scan_usd_max"
+    # (Jack 2026-12-04: "democratic primaries quote up to $1k per market"; pvd_scan.py USD_MAX)
+    for k in ("PVD_SCAN_MAX_MULT", "PVD_SCAN_MULT_BASE", "PVD_SCAN_MULT_FILE", "PVD_SCAN_CARRY",
+              "PVD_SCAN_USD_MAX"):
         env.pop(k, None)
     mx = float(w.get("scan_max_mult") or 1.0)
     mfile = _vals(tune, "--size-mult-file")
     carry = (group != "near" and bool(mfile) and relight_carry_on(w)
              and os.environ.get("PVD_SCAN_CARRY", "") != "0")
-    if group != "near" and mfile and (mx > 1.0 or carry):
+    usd = {s: float(u) for s, u in (w.get("scan_usd_max") or {}).items() if float(u) > 0}
+    if group != "near" and mfile and (mx > 1.0 or carry or usd):
         if mx > 1.0:
             env["PVD_SCAN_MAX_MULT"] = f"{mx:g}"
         if carry:
             env["PVD_SCAN_CARRY"] = "1"
+        if usd:
+            env["PVD_SCAN_USD_MAX"] = ",".join(f"{s}:{u:g}" for s, u in sorted(usd.items()))
         env["PVD_SCAN_MULT_FILE"] = mfile[-1]
         bm, sm = _vals(tune, "--bank-max"), _vals(tune, "--size-mult")
         if bm:
@@ -1340,6 +1372,32 @@ def _set(a) -> int:
         if v > 1.0 and not _vals(w.get("tune") or [], "--size-mult-file"):
             raise SystemExit("scan_max_mult needs a --size-mult-file in the wave's tune (set NAME floor_auto on "
                              "adds it): the multiple lives there")
+    elif a.key == "scan_usd_max":
+        # PAST scan_max_mult, UP TO $X A MARKET, on one series (Jack 2026-12-04: "democratic
+        # primaries quote up to $1k per market"; pvd_scan.py USD_MAX). "SERIES:USD" sets that
+        # series, "SERIES:off" drops it; the rest of the wave keeps scan_max_mult. A size-up: Jack's word.
+        if v.count(":") != 1:
+            raise SystemExit("scan_usd_max SERIES:USD (e.g. KXDPRESPRIMARY:1000), or SERIES:off")
+        ser, u = (x.strip() for x in v.split(":"))
+        if ser not in all_series(w):
+            raise SystemExit(f"scan_usd_max: {ser} is not one of {a.name}'s series")
+        cur = dict(w.get("scan_usd_max") or {})
+        if u.lower() in ("0", "off", "none", "no", "false"):
+            cur.pop(ser, None)
+        else:
+            u = float(u)
+            if not 0 < u <= 10000:
+                raise SystemExit("scan_usd_max: $ a market, over 0 and at most 10,000")
+            if not _vals(w.get("tune") or [], "--size-mult-file"):
+                raise SystemExit("scan_usd_max needs a --size-mult-file in the wave's tune: the multiple lives there")
+            cur[ser] = u
+        if cur:
+            w["scan_usd_max"] = cur
+        else:
+            w.pop("scan_usd_max", None)
+        save(reg)
+        print(f"{a.name}: scan_usd_max = {cur or 'none'}")
+        return 0
     w[a.key] = v
     if a.key == "floor_auto" and v and not _vals(w.get("tune") or [], "--size-mult-file"):
         # the check writes per-market multiples the tune must read (pass_resize skips without)
