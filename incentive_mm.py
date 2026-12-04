@@ -24473,11 +24473,26 @@ def refresh_crypto_open_series(client, now_ts: Optional[float] = None) -> int:
 #   band 27.0-31.4) the old caps led the bid 5c over a 22c wall and held the
 #   ask at 38-39c behind 2,482 offered at 37c, out of the scored range. Every
 #   fail-closed stand-aside (no read, stale spot, jump hold, an unpriced
-#   strike, a touch fighting the band by more than the tolerance) holds.
+#   strike, a touch fighting the band by more than the tolerance) holds --
+#   except ONE SIDE, below.
+# ONE SIDE (Jack 2026-12-04: "Yes, build it", on 45 wave strikes dark at 13:10Z: 31 BTC, 11
+#   SOL and 3 ETH far upside strikes where other makers bid 3-6c YES over 0-2c fairs, SOL 20-21c
+#   over 13-16c. The bid fought the band, so BOTH sides stood aside, though the asks sat at
+#   77-80c). On a WAVE BOOK a touch fighting the band on one side stands only THAT side aside.
+#   The other side keeps quoting at the wave's reference, inside its usual fair bound, and never
+#   within CRYPTO_EVENT_TOL_CENTS of the fighting touch: an ask at least the external bid + tol,
+#   a bid at most the external ask - tol. The kept side is the one the fair calls well paid (an
+#   ask far over it), resting no nearer than the book's own makers on that side.
+#   Both sides fighting, no room left on the kept side, and every other stand-aside (no read,
+#   stale spot, jump hold, an unpriced or stopped strike) still take the whole market off. An
+#   unlisted strike keeps the both-sides rule. 12/03-12/04's 379 book stand-asides were all
+#   bid side on fairs under 25c. The bot logs "crypto-event one side T: ...".
+#   IMM_CRYPTO_EVENT_ONE_SIDE=0: both sides stand aside, as before.
 # IMM_CRYPTO_EVENT_FAIR=0 puts the series back to NO side only;
 # IMM_CRYPTO_EVENT_LEAD=0 keeps the gate without the leads.
 CRYPTO_EVENT_FAIR = os.environ.get("IMM_CRYPTO_EVENT_FAIR", "1") == "1"
 CRYPTO_EVENT_LEAD = os.environ.get("IMM_CRYPTO_EVENT_LEAD", "1") == "1"
+CRYPTO_EVENT_ONE_SIDE = os.environ.get("IMM_CRYPTO_EVENT_ONE_SIDE", "1").strip() != "0"
 CRYPTO_EVENT_TOL_CENTS = _env_int("IMM_CRYPTO_EVENT_TOL_CENTS", 2)
 CRYPTO_EVENT_SPOT_BAND = _env_float("IMM_CRYPTO_EVENT_SPOT_BAND", 0.005)
 CRYPTO_EVENT_VOL_LO = _env_float("IMM_CRYPTO_EVENT_VOL_LO", 0.9)
@@ -24622,22 +24637,42 @@ def crypto_event_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
               "spot": e.get("spot"), "sigma": e.get("sigma"), "t_days": e.get("t_days"),
               "tol": CRYPTO_EVENT_TOL_CENTS}
     bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, lo_c, CRYPTO_EVENT_TOL_CENTS, hi_c)
+    wave = pvd_entry(ticker) is not None
+    fights = ""
     if bid_bad or ask_bad:
-        return (f"book {ext_bid}x{ext_ask} vs fair {fair:.1f}c (band {lo_c:.1f}-"
-                f"{hi_c:.1f}, tol {CRYPTO_EVENT_TOL_CENTS}c, "
-                f"{'bid' if bid_bad else 'ask'} side; spot {e.get('spot')})",
-                dict(inputs, reason="band", bid_bad=bid_bad, ask_bad=ask_bad), None)
-    if pvd_entry(ticker) is not None:
+        fights = (f"book {ext_bid}x{ext_ask} vs fair {fair:.1f}c (band {lo_c:.1f}-"
+                  f"{hi_c:.1f}, tol {CRYPTO_EVENT_TOL_CENTS}c, "
+                  f"{'bid' if bid_bad else 'ask'} side; spot {e.get('spot')})")
+        band_out = dict(inputs, reason="band", bid_bad=bid_bad, ask_bad=ask_bad)
+        # ONE SIDE (Jack 2026-12-04): a wave book fighting on one side keeps the other
+        if not (wave and CRYPTO_EVENT_ONE_SIDE and bid_bad != ask_bad):
+            return fights, band_out, None
+    if wave:
         # WAVE BOOK: the wave's reference on both sides, bounded by the band
         # itself -- never a bid over p_hi, never an ask under p_lo
         bid_cap = int(math.floor(hi_c + 1e-9))
         ask_floor = int(math.ceil(lo_c - 1e-9))
         caps = (min(bid_cap, 99) if bid_cap >= 1 else None,
                 max(ask_floor, 1) if ask_floor <= 99 else None)
+        one: dict = {}
+        if bid_bad:
+            # ONE SIDE: the bid stands aside; the ask never within tol of the external bid
+            fl = int(math.ceil(float(ext_bid) + CRYPTO_EVENT_TOL_CENTS - 1e-9))
+            a = None if caps[1] is None else max(caps[1], fl)
+            caps = (None, a if a is not None and a <= 99 else None)
+            one = {"one_side": "ask", "fights": fights}
+        elif ask_bad:
+            # ...the ask stands aside; the bid never within tol of the external ask
+            cp = int(math.floor(float(ext_ask) - CRYPTO_EVENT_TOL_CENTS + 1e-9))
+            b = None if caps[0] is None else min(caps[0], cp)
+            caps = (b if b is not None and b >= 1 else None, None)
+            one = {"one_side": "bid", "fights": fights}
         if caps == (None, None):
+            if one:
+                return fights, band_out, None
             return (f"no side inside 1-99c of the band {lo_c:.1f}-{hi_c:.1f}c",
                     dict(inputs, reason="decided", wave=True), None)
-        return "", dict(inputs, wave=True, bid_cap=caps[0], ask_floor=caps[1]), caps
+        return "", dict(inputs, wave=True, bid_cap=caps[0], ask_floor=caps[1], **one), caps
     bid_cap = int(math.floor(lo_c - CRYPTO_EVENT_TOL_CENTS + 1e-9))
     ask_floor = int(math.ceil(hi_c + CRYPTO_EVENT_TOL_CENTS - 1e-9))
     caps = (bid_cap if bid_cap >= 1 else None, ask_floor if ask_floor <= 99 else None)
@@ -35022,6 +35057,7 @@ class IncentiveMarketMaker:
         self._home_join_note: Dict[str, str] = {}     # ...and the sides joining the reference
         self._home_pre_x1 = False                      # ...and its pre-release window
         self._cev_stood: Set[str] = set()         # crypto event gate stand-asides
+        self._cev_one: Dict[str, str] = {}        # ...and its ONE SIDE markets (the side quoting)
         self._fev_stood: Set[str] = set()         # FX event gate stand-asides
         self._itc_stood: Set[str] = set()         # index touch gate stand-asides
         self._lcv_stood: Set[str] = set()         # listed combo gate stand-asides
@@ -49861,9 +49897,21 @@ class IncentiveMarketMaker:
                     if t not in self._cev_stood:
                         self._cev_stood.add(t)
                         log(f"{self.tag} crypto-event stand-aside {t}: {ce_why}")
+                    self._cev_one.pop(t, None)
                     self.cancel_market_orders(t, resting)
                     self._gskip(t, "crypto_event_fair", lambda: ce_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
                     continue
+                # ONE SIDE (Jack 2026-12-04): the book fights one side -- that side out
+                _cev_one = (ce_in or {}).get("one_side")
+                if _cev_one != self._cev_one.get(t):
+                    if _cev_one:
+                        self._cev_one[t] = _cev_one
+                        log(f"{self.tag} crypto-event one side {t}: {ce_in.get('fights')} -- the "
+                            f"{'bid' if _cev_one == 'ask' else 'ask'} stands aside, the {_cev_one} "
+                            f"quotes (caps {cev_caps})")
+                    else:
+                        self._cev_one.pop(t, None)
+                        log(f"{self.tag} crypto-event both sides {t}")
             if t in self._cev_stood:
                 self._cev_stood.discard(t)
                 log(f"{self.tag} crypto-event resume {t}")

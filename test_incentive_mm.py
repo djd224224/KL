@@ -54442,10 +54442,60 @@ class TestCryptoEventFair(unittest.TestCase):
             self.assertEqual((why, caps), ("", (31, 27)))
             self.assertTrue(inputs["wave"])
             self.assertIsNone(imm.crypto_event_fair_c(t, now))                 # no FAIR LEAD
-            # a touch fighting the band still stands it aside, as does a jump hold
-            self.assertEqual(imm.crypto_event_gate(t, now, 34, 37)[1]["reason"], "band")
+            # a touch fighting the band on one side stands that side aside, the other
+            # quotes (ONE SIDE, Jack 2026-12-04): the ask 2c clear of the 34c bid
+            self.assertEqual(imm.crypto_event_gate(t, now, 34, 37)[2], (None, 36))
+            with mock.patch.object(imm, "CRYPTO_EVENT_ONE_SIDE", False):     # ...off: both out
+                self.assertEqual(imm.crypto_event_gate(t, now, 34, 37)[1]["reason"], "band")
+            # a jump hold still stands it aside
             self._snap(t, p=0.294, lo=0.270, hi=0.314, asset_hold=now + 300)
             self.assertEqual(imm.crypto_event_gate(t, now, 27, 37)[1]["reason"], "jump_hold")
+
+    def test_one_side_a_wave_book_fighting_on_one_side_keeps_the_other(self):
+        # Jack 2026-12-04 "Yes, build it": 45 wave strikes dark at 13:10Z, the bid fighting
+        # the band (KXBTCEVENT-09DEC261045-T5900000: 6x80 on a 0.6c fair, band 0.2-1.4)
+        # stood both sides aside though the ask sat at 80c
+        imm._crypto_open_enroll(["KXBTCEVENT"])
+        t, _d = self._t()
+        now = time.time()
+        self._snap(t, p=0.006, lo=0.002, hi=0.014)
+        self.assertEqual(imm.crypto_event_gate(t, now, 6, 80)[1]["reason"], "band")   # unlisted
+        entry = {"bid_max": 30, "ask_min": 39, "follow_book": True, "pmin": 1, "pmax": 99}
+        with mock.patch.object(imm, "pvd_entry", lambda tk, now_utc=None: {"stop": None}):
+            why, inputs, caps = imm.crypto_event_gate(t, now, 6, 80)
+            self.assertEqual((why, caps), ("", (None, 8)))       # no bid; ask >= 6 + 2
+            self.assertEqual(inputs["one_side"], "ask")
+            self.assertIn("book 6x80 vs fair 0.6c", inputs["fights"])
+            # as the cycle rests it: the wave guard, then the gate's caps -- the 80c ask alone
+            q = [Quote(t, "bid", 6, 1500), Quote(t, "ask", 80, 1500)]
+            out = imm.mort_cap_quotes(imm.pvd_guard_quotes(q, entry, None, ticker=t), *caps)
+            self.assertEqual([(x.book_side, x.price_cents) for x in out], [("ask", 80)])
+            # a book inside the tolerance quotes both sides, as before
+            why, inputs, caps = imm.crypto_event_gate(t, now, 3, 80)
+            self.assertEqual((why, caps, inputs.get("one_side")), ("", (1, 1), None))
+            # deep in the money, the ask fighting (YES offered at 92 under a 98.6-99.8 band):
+            # the ask stands aside, the bid quotes, at most 92 - 2
+            self._snap(t, p=0.994, lo=0.986, hi=0.998)
+            why, inputs, caps = imm.crypto_event_gate(t, now, 90, 92)
+            self.assertEqual((why, caps, inputs["one_side"]), ("", (90, None), "bid"))
+            # both sides fighting (a crossed read): the whole market stands aside
+            self._snap(t, p=0.294, lo=0.270, hi=0.314)
+            self.assertEqual(imm.crypto_event_gate(t, now, 40, 20)[1]["reason"], "band")
+            # no room left on the kept side: the whole market stands aside
+            self._snap(t, p=0.50, lo=0.45, hi=0.55)
+            why, inputs, caps = imm.crypto_event_gate(t, now, 98, 99)
+            self.assertEqual((inputs["reason"], caps), ("band", None))
+            # every other stand-aside still takes the whole market off
+            self._snap(t, p=0.006, lo=0.002, hi=0.014, asset_hold=now + 300)
+            self.assertEqual(imm.crypto_event_gate(t, now, 6, 80)[1]["reason"], "jump_hold")
+            self._snap(t, p=0.006, lo=0.002, hi=0.014, spot_age=imm.CRYPTO_EVENT_TTL_SECS + 5)
+            self.assertEqual(imm.crypto_event_gate(t, now, 6, 80)[1]["reason"], "stale")
+            # the switch: both sides stand aside, as before
+            self._snap(t, p=0.006, lo=0.002, hi=0.014)
+            with mock.patch.object(imm, "CRYPTO_EVENT_ONE_SIDE", False):
+                why, inputs, caps = imm.crypto_event_gate(t, now, 6, 80)
+                self.assertEqual((inputs["reason"], caps), ("band", None))
+                self.assertTrue(why.startswith("book 6x80 vs fair 0.6c"))
 
     def test_a_wave_listed_strike_takes_its_limits_from_the_fair(self):
         # Jack 2026-11-14: "yes, use the fair" -- the list's limits walk 5c a
