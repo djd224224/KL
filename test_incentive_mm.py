@@ -57036,6 +57036,14 @@ class TestNearTermElections(unittest.TestCase):
             "KXPRESRUN": imm.SeriesOverride(size_mult=6.0)}))
         st.enter_context(mock.patch.dict(imm._near_election, {"series": frozenset()}))
         st.enter_context(mock.patch.object(imm, "log", lambda *_a, **_k: None))
+        # the test's own clock: applied_mention_mult asks near_election_on()
+        # with no time, which read the wall clock and failed every run from
+        # the week's end (2026-12-04 05:00Z) on; self.clock moves it
+        self.clock = self.NOW.timestamp()
+        real_on = imm.near_election_on
+        st.enter_context(mock.patch.object(
+            imm, "near_election_on",
+            lambda now_ts=None: real_on(self.clock if now_ts is None else now_ts)))
         # the 2028 primaries rest a wave's list (its own sizes)
         st.enter_context(mock.patch.object(
             imm, "pvd_entry", lambda t, now_utc=None: (
@@ -57107,10 +57115,12 @@ class TestNearTermElections(unittest.TestCase):
             self.assertAlmostEqual(imm.applied_mention_mult("KXDPRESPRIMARY"), far)
             self.assertAlmostEqual(imm.applied_mention_mult("KXPRESRUN"),
                                    imm.applied_mention_mult("KXPRESRUN"))
-            # the event caps scale with it (the same wire)
-            with mock.patch.object(imm, "time") as tm:
-                tm.time.return_value = imm.NEAR_ELECTION_UNTIL.timestamp() + 1
-                self.assertAlmostEqual(imm.applied_mention_mult("KXKEELUNGMAYOR"), base)
+            # the event caps scale with it (the same wire); past the end the
+            # clock alone drops it, before any refresh
+            self.clock = imm.NEAR_ELECTION_UNTIL.timestamp() + 1
+            self.assertAlmostEqual(imm.applied_mention_mult("KXKEELUNGMAYOR"), base)
+            self.clock = self.NOW.timestamp()
+            self.assertAlmostEqual(imm.applied_mention_mult("KXKEELUNGMAYOR"), base * 1.5)
             # past the week the refresh empties the set
             self.assertEqual(imm.near_election_refresh(
                 self._metas(), imm.NEAR_ELECTION_UNTIL + timedelta(minutes=1)), frozenset())
