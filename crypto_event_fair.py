@@ -31,12 +31,14 @@ and asks at least p_hi + tol. Since 2026-11-14 (Jack: "Yes, narrow it")
 +-0.5% and x0.9 / x1.11 with a 2c tol, from +-1%, x0.8 / x1.25 and 3c: the
 wider band sat behind other makers' walls on 119 of the 544 strikes.
 
-JUMP HOLD. An asset whose spot moved more than jump_pct inside jump_window_s
-(from any sample in the window to now) holds every one of its markets for
-jump_hold_s (5 min since 2026-11-14, was 10): the gate stands them aside,
-as a release hold does. Every spot read still more than jump_pct off the
-window's high or low re-arms it, so one quick 1% move holds ~5 min while
-the old price is in the window, then jump_hold_s.
+JUMP HOLD. An asset whose spot moved more than jump_pct (1.5% since
+2026-12-04, Jack: "raise the jump threshold to 1.5% and go dark for 3min"; was
+1%) inside jump_window_s (from any sample in the window to now) holds every one
+of its markets for jump_hold_s (3 min since 2026-12-04; 5 min from 2026-11-14,
+10 before): the gate stands them aside, as a release hold does. Every spot read
+still more than jump_pct off the window's high or low re-arms it, so one quick
+1.5% move holds up to ~5 min while the old price is in the window, then
+jump_hold_s.
 
 Dry read (no orders):  python crypto_event_fair.py KXBTCEVENT,KXETHEVENT
 """
@@ -62,9 +64,9 @@ VOL_SHRINK_W = ctm.VOL_SHRINK_W  # the monthly fleet's 0.25
 SPOT_BAND = 0.005               # narrowed 2026-11-14 (Jack: "Yes, narrow it"); was 1%
 VOL_LO = 0.9                    # ... was x0.8
 VOL_HI = 1.11                   # ... was x1.25
-JUMP_PCT = 0.01
+JUMP_PCT = 0.015       # 1.5% (Jack 2026-12-04: "raise the jump threshold to 1.5%"); was 1%
 JUMP_WINDOW_SECS = 300
-JUMP_HOLD_SECS = 300   # 5 min (Jack 2026-11-14: "Stay down for 5min instead of 10min"); was 600
+JUMP_HOLD_SECS = 180   # 3 min (Jack 2026-12-04: "go dark for 3min"); 300 from 2026-11-14, 600 before
 
 
 def series_asset(series: str) -> Optional[str]:

@@ -118,11 +118,21 @@ class TestWatch(unittest.TestCase):
         self.assertIsNone(snap["assets"]["BTC"]["hold_until"])
         self.assertEqual(snap["errors"], [])
 
-    def test_a_jump_holds_the_asset(self):
+    def test_a_jump_under_1_5_pct_does_not_hold(self):
+        # Jack 2026-12-04: "raise the jump threshold to 1.5% and go dark for 3min" -- a +1.3% 5-min
+        # move (BTC's 14:35Z range was 1.32%) held the coin at the old 1%
+        self.assertEqual((cef.JUMP_PCT, cef.JUMP_HOLD_SECS), (0.015, 180))
         w, _ = self._watch([68000.0, 68100.0, 68900.0, 68950.0])
         w.refresh(NOW)
         w.refresh(NOW + 30)
         snap = w.refresh(NOW + 60)                    # +1.3% inside 5 min
+        self.assertIsNone(snap["assets"]["BTC"]["hold_until"])
+
+    def test_a_jump_holds_the_asset(self):
+        w, _ = self._watch([68000.0, 68100.0, 69100.0, 69150.0])
+        w.refresh(NOW)
+        w.refresh(NOW + 30)
+        snap = w.refresh(NOW + 60)                    # +1.6% inside 5 min
         self.assertEqual(snap["assets"]["BTC"]["hold_until"], NOW + 60 + cef.JUMP_HOLD_SECS)
         self.assertEqual(snap["markets"]["KXBTCEVENT-09DEC261530-T7800000"]["hold_until"],
                          NOW + 60 + cef.JUMP_HOLD_SECS)

@@ -75,7 +75,7 @@ Lookup tables for the market-wave runbook (`SKILL.md` beside this file). Read th
 | `IMM_TAPE_TRIGGER`, `IMM_TAPE_WAVE_MIN_CT`, `IMM_WAVE_BREAKER` | ab 100%, 200, on |
 | `IMM_HEIGHTENED` | dry (b41c0d4) |
 | `IMM_MARK_EXTERNAL`, `IMM_PVD_FULL_EARN`, `IMM_PVD_ZERO_OFF` | on, on, 1 |
-| `IMM_CRYPTO_EVENT_FAIR`, `_LEAD`, `_TOL_CENTS`, `_SPOT_BAND`, `_JUMP_PCT`, `_JUMP_HOLD_SECS` | on, on (listed strikes take no lead), 2, 0.005, 0.01, 300 (fa0c63c; was 600) |
+| `IMM_CRYPTO_EVENT_FAIR`, `_LEAD`, `_TOL_CENTS`, `_SPOT_BAND`, `_JUMP_PCT`, `_JUMP_HOLD_SECS` | on, on (listed strikes take no lead), 2, 0.005, 0.015, 180 (Jack 12/04 "1.5% and go dark for 3min"; 0.01 / 300 from fa0c63c; 600 before) |
 | `IMM_FX_EVENT_FAIR`, `_TTL_SECS`, `_REFRESH_SECS`, `_SERIES`, `IMM_FX_EVENT_CLOSES_FILE` | on, 180, 15, the nine FX + metals *EVENT series, `run-logs/pvd-scan/wave_fair_closes.json` (70d05b7 + d736cc4) |
 | `IMM_MAX_TOTAL_RESTING` | 12000 (the own-orders read covers 40,000: 757614b) |
 | `IMM_MAX_PLACEMENTS_PER_CYCLE` | 1500 (e403df0); `IMM_PLACE_PRIORITY` 1 (60c237d: dark sides first) |

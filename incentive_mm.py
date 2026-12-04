@@ -24459,7 +24459,8 @@ def refresh_crypto_open_series(client, now_ts: Optional[float] = None) -> int:
 #     moves ~4-5c on the 0.5% (~9c on the old 1%), a Dec 9 one ~1.5c.
 #   STAND ASIDE (cancel, fail closed): no read, a spot older than
 #     CRYPTO_EVENT_TTL_SECS, an asset in its JUMP HOLD (spot moved more than
-#     CRYPTO_EVENT_JUMP_PCT inside 5 min: 5 min out, was 10), a strike the model
+#     CRYPTO_EVENT_JUMP_PCT, 1.5%, inside 5 min: 3 min out; was 1% / 5 min,
+#     and 10 min before 11/14), a strike the model
 #     does not price, a touch fighting the band by more than the tolerance
 #     (the book knows something the read does not), or no side left.
 #   FAIR LEAD: the family leads off the model (crypto_event_fair_c), one
@@ -24504,10 +24505,16 @@ CRYPTO_EVENT_VOL_LO = _env_float("IMM_CRYPTO_EVENT_VOL_LO", 0.9)
 CRYPTO_EVENT_VOL_HI = _env_float("IMM_CRYPTO_EVENT_VOL_HI", 1.11)
 CRYPTO_EVENT_TTL_SECS = _env_int("IMM_CRYPTO_EVENT_TTL_SECS", 180)
 CRYPTO_EVENT_REFRESH_SECS = _env_int("IMM_CRYPTO_EVENT_REFRESH_SECS", 15)
-CRYPTO_EVENT_JUMP_PCT = _env_float("IMM_CRYPTO_EVENT_JUMP_PCT", 0.01)
+# Jack 2026-12-04: "raise the jump threshold to 1.5% and go dark for 3min" (was 1%
+# and 300 s). At 1% BTC was pulled 6 times 12:21-14:55Z on real 1.05-1.32% 5-min
+# ranges (Kraken 1-min candles), dark 25 of the 31 min from 14:35Z; the hold re-arms
+# while a read stays past the line, so a 5-min hold ran 6-10 min (HYPE 29 at 14:36Z),
+# and the wave's rate read $108/day at 14:52Z with only SOL quoting.
+CRYPTO_EVENT_JUMP_PCT = _env_float("IMM_CRYPTO_EVENT_JUMP_PCT", 0.015)
 # Jack 2026-11-14: "Stay down for 5min instead of 10min" -- the 20:50-21:34Z
 # selloff held all four coins dark ~45 min (HYPE 42 of 43 min); was 600.
-CRYPTO_EVENT_JUMP_HOLD_SECS = _env_int("IMM_CRYPTO_EVENT_JUMP_HOLD_SECS", 300)
+# Jack 2026-12-04: 3 min (above); was 300.
+CRYPTO_EVENT_JUMP_HOLD_SECS = _env_int("IMM_CRYPTO_EVENT_JUMP_HOLD_SECS", 180)
 CRYPTO_EVENT_FAIR_FILE = os.environ.get(
     "IMM_CRYPTO_EVENT_FAIR_FILE", os.path.join(STATUS_DIR, "crypto_event_fair.json"))
 _CRYPTO_EVENT_RE = re.compile(r"^KX(" + "|".join(_CRYPTO_ASSETS) + r")EVENT$")
