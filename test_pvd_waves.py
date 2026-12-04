@@ -925,6 +925,42 @@ class ScanEnvTests(unittest.TestCase):
             pw._set(argparse.Namespace(name="w", key="scan_usd_max", value="KXDPRESPRIMARY:1000"))
 
 
+class KeepOffTests(unittest.TestCase):
+    """Jack 2026-12-04, "i thought every new wave is fresh" -> "Yes, do both": a 0 in the
+    multiples file ends at its market's relight, unless the wave's keep_off names it."""
+
+    def _reg(self, **w):
+        with open(os.environ["PVD_WAVES_REGISTRY"], "w", encoding="utf-8") as fh:
+            json.dump({"waves": {"w": dict({"series": ["KXA"], "near": [], "since": "2026-11-11T00:00:00Z",
+                                            "scan_size": 200, "budget": 1000,
+                                            "tune": ["--size-mult-file", "m.json"]}, **w)}}, fh)
+
+    def test_set_keep_off_add_remove_clear(self):
+        self._reg()
+        with redirect_stdout(io.StringIO()):
+            pw._set(argparse.Namespace(name="w", key="keep_off", value="KXA-28HI-JTAL,KXB"))
+            self.assertEqual(sorted(pw.load()["waves"]["w"]["keep_off"]), ["KXA-28HI-JTAL", "KXB"])
+            pw._set(argparse.Namespace(name="w", key="keep_off", value="remove:KXB"))
+            self.assertEqual(sorted(pw.load()["waves"]["w"]["keep_off"]), ["KXA-28HI-JTAL"])
+            pw._set(argparse.Namespace(name="w", key="keep_off", value="none"))
+        self.assertNotIn("keep_off", pw.load()["waves"]["w"])
+
+    def test_the_multiples_file_and_keep_off_reach_the_scan(self):
+        self._reg(keep_off={"KXA-28HI-JTAL": "t", "KXB": "t"})
+        w = pw.load()["waves"]["w"]
+        _cmd, env = pw.scan_cmd(w, False)
+        self.assertEqual((env.get("PVD_SCAN_OFFS_FILE"), env.get("PVD_SCAN_KEEP_OFF")),
+                         ("m.json", "KXA-28HI-JTAL,KXB"))
+        os.environ["PVD_SCAN_KEEP_OFF"] = "KXZ"                  # never inherited
+        try:
+            _cmd, env = pw.scan_cmd(dict(w, keep_off={}), False)
+            self.assertNotIn("PVD_SCAN_KEEP_OFF", env)
+            _cmd, env = pw.scan_cmd(dict(w, tune=[]), False)     # no multiples file: nothing to end
+            self.assertNotIn("PVD_SCAN_OFFS_FILE", env)
+        finally:
+            del os.environ["PVD_SCAN_KEEP_OFF"]
+
+
 class WindowTests(unittest.TestCase):
     """2026-11-14 (Jack: "default to running the wave for elections, after economic events, and
     things of similar shapes to what's been run on waves so far"; his 11/13 rule: FX + metals

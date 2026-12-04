@@ -172,6 +172,22 @@ MULT_FILE = os.environ.get("PVD_SCAN_MULT_FILE", "").strip() or None
 # {ticker: contracts (YES +, NO -)}, read each run (held_positions); PVD_SCAN_HELD_RELIST=0 = off.
 HELD_RELIST = os.environ.get("PVD_SCAN_HELD_RELIST", "1").strip() != "0"
 HELD: dict = {}
+# OFFS END AT THE RELIGHT (Jack 2026-12-04, on 46 KXDPRESPRIMARY markets relit at the 12/04 05:00Z
+# renewal still off by a 0 the multiples file had held since 11/27 or earlier, no one knew why:
+# "i thought every new wave is fresh", then "Yes, do both" -- offs end at each relight by default,
+# and lift the 46): a 0 in the wave's multiples file used to carry into every later period ("an
+# off stays off"), and the tune's pin recorded the relit entry's 0 sides as its pre_off, so even a
+# lift brought back 0 a side. Now a market listed for a NEW period (relit, or new to the list --
+# not the same program running past its stop) whose multiples-file value is 0 has the 0 dropped
+# (x1: judged afresh, sized up to the bar like any market that ended at x1), and its entry starts
+# without the old entry's 0 sides (the tune's side cap and twin block re-judge them every run).
+# The pace-off (the tune's, per period) is not in the file and is untouched. A market or series
+# on the wave's "keep_off" list (`pvd_waves.py set NAME keep_off T1,T2` -- Jack's "keep them off")
+# keeps its 0. PVD_SCAN_OFFS_FILE = the multiples file (pvd_waves.py scan_cmd: the main group's
+# --size-mult-file), PVD_SCAN_KEEP_OFF = "TICKER-or-SERIES,...", PVD_SCAN_OFFS_END=0 = off.
+OFFS_END = os.environ.get("PVD_SCAN_OFFS_END", "1").strip() != "0"
+OFFS_FILE = os.environ.get("PVD_SCAN_OFFS_FILE", "").strip() or None
+KEEP_OFF = {s.strip() for s in os.environ.get("PVD_SCAN_KEEP_OFF", "").split(",") if s.strip()}
 MAX_MULT = float(os.environ.get("PVD_SCAN_MAX_MULT", "1") or 1) if MULT_FILE else 1.0
 MULT_BASE = int(float(os.environ.get("PVD_SCAN_MULT_BASE", "0") or 0))
 # ...AND PAST IT, UP TO $X A MARKET, FOR A NAMED SERIES (Jack 2026-12-04, on the 150 KXDPRESPRIMARY
@@ -255,7 +271,8 @@ MULT_STEP = 0.25
 #     wave's cheap-tier edges and the 25c tier reach -- so bank max x tier x multiple carries
 #     the size a side of that cost ended at -- or the series' median where that bucket has
 #     fewer than CARRY_MIN_N markets; never above CARRY_MAX (the floor check's cap);
-#   * a market that ended at x1, or OFF (a 0: Jack's "Keep them off"), starts as it ended.
+#   * a market that ended at x1 starts as it ended; one that ended OFF (a 0) starts afresh at
+#     x1 -- its 0 ends at the relight (OFFS END, below) -- unless the wave keeps it off.
 # The scan judges the bar AT the carried size (bank max x tier x carry; up to scan_max_mult
 # above it if still under) and writes the multiple into the multiples file (never lowering
 # one, never lifting an off); the bank step, the floor check and the tier reach go on from
@@ -572,6 +589,8 @@ def scan(write: bool) -> int:
     summary["taken"] = [{k: (zs(v) if isinstance(v, datetime) else v) for k, v in x.items()} for x in taken]
     if write and taken:
         stamp = now.strftime("%Y-%m-%dT%H:%MZ")
+        ended, kept_off = offs_ending(taken)
+        ended_set = set(ended)
         for x in taken:
             old = L.get(x["t"]) or {}
             if x["ext"]:
@@ -617,7 +636,10 @@ def scan(write: bool) -> int:
             # ...and an OFF side (sized 0: the tune's 90c+ cap or twin block, 1b58188) stays
             # off until the tune re-judges it, as one of its cheap_sides so it can lift it
             # (a stored 1 is the pre-1b58188 "off" 1-lot: off too)
-            _off = [k for k in ("bid_size", "ask_size") if old.get(k) in (0, 1)]
+            _off = carried_off_sides(old, x["t"] in ended_set)
+            if x["t"] in ended_set:
+                e["off_ended"] = (f"scan {stamp}: its 0 in the multiples file ended at the relight "
+                                  f"(offs end each relight unless the wave keeps it off) -- judged afresh")
             if _off:
                 for k in _off:
                     e[k] = 0
@@ -634,8 +656,13 @@ def scan(write: bool) -> int:
             json.dump(cur, fh, indent=1, sort_keys=True)
         replace_retry(tmp, LIST)
         log(f"WROTE {len(taken)} entries -> {LIST} (now {len(L)} listed)")
+        end_offs(ended, kept_off)
         write_multiples(taken)
     elif not write:
+        _end, _kept = offs_ending(taken)
+        if _end or _kept:
+            log(f"offs end at the relight (dry run): {len(_end)} would start afresh at x1"
+                + (f", {len(_kept)} kept off (keep_off)" if _kept else ""))
         log("dry run: nothing written")
     summary["secs"] = round(time.time() - t0, 1)
     if write:
@@ -643,6 +670,71 @@ def scan(write: bool) -> int:
             json.dump(summary, fh, indent=1)
         replace_retry(LAST + ".tmp", LAST)
     return 0
+
+
+def _offs_path():
+    return OFFS_FILE or MULT_FILE
+
+
+def kept_off(t: str) -> bool:
+    """On the wave's keep_off list, by ticker or series: its 0 never ends at a relight."""
+    return t in KEEP_OFF or t.split("-")[0] in KEEP_OFF
+
+
+def offs_ending(taken: list) -> tuple:
+    """OFFS END AT THE RELIGHT: ([tickers whose 0 ends], [tickers kept off]) among the taken
+    markets listed for a new period (not extended) that the multiples file holds at 0."""
+    f = _offs_path()
+    if not OFFS_END or not f:
+        return [], []
+    try:
+        with open(f, encoding="utf-8") as fh:
+            cur = {str(k): float(v) for k, v in (json.load(fh) or {}).items()}
+    except (OSError, ValueError):
+        return [], []
+    end, kept = [], []
+    for x in taken:
+        if x.get("ext") or cur.get(x["t"], 1.0) != 0:
+            continue
+        (kept if kept_off(x["t"]) else end).append(x["t"])
+    return end, kept
+
+
+def end_offs(end: list, kept: list = ()) -> int:
+    """Drop the 0s of `end` from the multiples file, atomically, re-read under the scan's own
+    lock (another 0 written since stays). Returns how many it dropped."""
+    f = _offs_path()
+    n = 0
+    if f and end:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                cur = {str(k): float(v) for k, v in (json.load(fh) or {}).items()}
+        except (OSError, ValueError):
+            cur = None
+        if cur is not None:
+            for t in end:
+                if cur.get(t) == 0:
+                    del cur[t]
+                    n += 1
+            if n:
+                tmp = f + ".offs.tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(cur, fh, indent=0, sort_keys=True)
+                replace_retry(tmp, f)
+    if end or kept:
+        log(f"offs end at the relight: {n} market(s) start afresh at x1 (their 0 dropped from {f})"
+            + (f"; {len(kept)} kept off (keep_off: {', '.join(sorted(kept)[:8])}"
+               f"{' ...' if len(kept) > 8 else ''})" if kept else ""))
+    return n
+
+
+def carried_off_sides(old: dict, ended: bool) -> list:
+    """The old entry's OFF sides (sized 0, or the pre-1b58188 1-lot) the relit entry keeps at 0
+    -- none when the market's 0 ended at this relight (its 0 sides were the file's pin, and the
+    tune's side cap / twin block re-judge each side every run)."""
+    if ended:
+        return []
+    return [k for k in ("bid_size", "ask_size") if old.get(k) in (0, 1)]
 
 
 def write_multiples(taken: list) -> int:

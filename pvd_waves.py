@@ -26,6 +26,7 @@ dashboard leave registry series alone. Adding a wave never edits the task.
     python pvd_waves.py set NAME floor_trim on|off   # the floor check also trims a market over its target (11/18)
     python pvd_waves.py set NAME floor_tier 25|off   # ...gives a market short at the cap the last cheap tier to 25c (11/19)
     python pvd_waves.py set NAME floor_rescue 5|off  # ...sizes a market under $1 at the cap up to 5x instead of off (12/04)
+    python pvd_waves.py set NAME keep_off T1,SERIES|remove:T1|none   # a 0 kept through relights (every other off ends at its relight, 12/04)
     python pvd_waves.py whydark [NAME|all] [--json OUT]              # why each side isn't resting (read-only)
 
 PASS LOCK (2026-11-14): `run --write` holds run-logs/pvd-scan/wave_pass_NAME.lock from
@@ -411,8 +412,16 @@ def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
     # ...AND PAST scan_max_mult UP TO $X A MARKET on the series in the wave's "scan_usd_max"
     # (Jack 2026-12-04: "democratic primaries quote up to $1k per market"; pvd_scan.py USD_MAX)
     for k in ("PVD_SCAN_MAX_MULT", "PVD_SCAN_MULT_BASE", "PVD_SCAN_MULT_FILE", "PVD_SCAN_CARRY",
-              "PVD_SCAN_USD_MAX"):
+              "PVD_SCAN_USD_MAX", "PVD_SCAN_OFFS_FILE", "PVD_SCAN_KEEP_OFF"):
         env.pop(k, None)
+    # OFFS END AT THE RELIGHT (Jack 2026-12-04, "i thought every new wave is fresh" -> "Yes, do
+    # both"; pvd_scan.py OFFS_END): a 0 in the main group's multiples file ends when the market is
+    # listed for a new period, unless the wave's "keep_off" names the market or its series
+    if group != "near" and _vals(tune, "--size-mult-file"):
+        env["PVD_SCAN_OFFS_FILE"] = _vals(tune, "--size-mult-file")[-1]
+        ko = sorted(w.get("keep_off") or {})
+        if ko:
+            env["PVD_SCAN_KEEP_OFF"] = ",".join(ko)
     mx = float(w.get("scan_max_mult") or 1.0)
     mfile = _vals(tune, "--size-mult-file")
     carry = (group != "near" and bool(mfile) and relight_carry_on(w)
@@ -481,7 +490,11 @@ def cmd_carry(a) -> int:
         print(f"  {s}: ended {r['stop'][:16]}Z at a median x{r['all'][0]:g} of {r['all'][1]} on | {b}")
     own = [t for t, m in mults.items() if t.split("-")[0] in ser and m > 1.0]
     offs = [t for t, m in mults.items() if t.split("-")[0] in ser and m <= 0]
-    print(f"  relit markets: {len(own)} start at their own multiple (above x1), {len(offs)} stay off (a 0)")
+    ko = set(w.get("keep_off") or {})
+    kept = [t for t in offs if t in ko or t.split("-")[0] in ko]
+    print(f"  relit markets: {len(own)} start at their own multiple (above x1); {len(offs)} off (a 0): "
+          f"{len(offs) - len(kept)} start afresh at x1 when relit (offs end each relight), "
+          f"{len(kept)} stay off (keep_off)")
     return 0
 
 
@@ -1320,6 +1333,29 @@ def _set(a) -> int:
         v = "" if v.strip().lower() in ("", "off", "none") else v.strip()
         if v and v not in WINDOWS:
             raise SystemExit(f"window: one of {', '.join(WINDOWS)}, or off")
+    elif a.key == "keep_off":
+        # OFFS END AT THE RELIGHT (Jack 2026-12-04, "Yes, do both"): a 0 in the multiples file
+        # ends when its market is relit, unless named here -- Jack's "keep them off" for good.
+        # "T1,T2" adds markets or series, "remove:T1,T2" takes them off the list, "none" clears it
+        ko = dict(w.get("keep_off") or {})
+        s = v.strip()
+        drop = s.lower().startswith("remove:")
+        names = [p.strip() for p in (s[7:] if drop else s).split(",") if p.strip()]
+        if s.lower() in ("", "none", "off"):
+            ko = {}
+        for x in ([] if s.lower() in ("", "none", "off") else names):
+            if drop:
+                ko.pop(x, None)
+            else:
+                ko[x] = now_z()
+        if ko:
+            w["keep_off"] = ko
+        else:
+            w.pop("keep_off", None)
+        save(reg)
+        print(f"{a.name}: keep_off {', '.join(sorted(ko)) or 'none'} (these keep a 0 through relights; "
+              f"every other off ends at its next relight)")
+        return 0
     elif a.key == "floor_max_mult":
         # the $1-floor check's size-up cap (Jack 2026-11-15, "generalize into the market-wave
         # skill"): 1 = it only turns markets off -- a wave already banking at 5x its base (the
