@@ -142,6 +142,64 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(verdict("Politics", "Harris's top three", ms), ("hold", "a pick"))
         self.assertEqual(verdict("Elections", "Harris's top three", ms), ("open", "event"))
 
+    def test_the_four_quote_calls_p2_names_are_held(self):
+        # P2's proposal, "Why P1 first" (12/03): each was a QUOTE or QUOTE WITH
+        # CARE call P1 let through. Kalshi's own words (read 12/03).
+        traded = mk("Will Kirk Cousins be traded before Dec 1, 2026?",
+                    "If Kirk Cousins is traded before Dec 1, 2026, then the market resolves to Yes.",
+                    sub="Kirk Cousins", strike="custom", custom={"Person": "Kirk Cousins"},
+                    early="This market will close and expire early if the event occurs or after "
+                          "the official trade deadline has passed.")
+        self.assertEqual(verdict("Sports", "Pro Football Players Traded", [traded],
+                                 [{"title": "NFL Players Traded", "sub_title": "Before Dec 1, 2026"}],
+                                 ticker="KXNFLTRADE"), ("hold", "a pick for a post"))
+        cba = mk("Will the MLBPA and MLB agree to a new CBA (Collective Bargaining Agreement) "
+                 "before Oct 1, 2027?",
+                 "If the MLBPA and MLB agree to any new CBA (Collective Bargaining Agreement) after "
+                 "Dec 1, 2026 and before Oct 1, 2027, then the market resolves to Yes.",
+                 sub="Before Oct 1, 2027", strike="custom", custom={"Date": "Oct 1, 2027"},
+                 early="This market will close and expire early if its qualifying agreement "
+                       "condition is met.")
+        self.assertEqual(verdict("Sports", "CBA", [cba], ticker="KXMLBCBA"),
+                         ("hold", "a deal or an act of state"))
+        agent = mk("Will an OpenAI product have a general-purpose personal AI agent that remembers "
+                   "the user and starts multi-step tasks across third-party apps on its own before "
+                   "May 1, 2027?",
+                   "If an OpenAI product has implemented a general-purpose personal AI agent ... "
+                   "before May 1, 2027, then the market resolves to Yes.",
+                   sub="Before May 1, 2027", strike="custom",
+                   early="This market will close and expire early if the function is implemented.")
+        self.assertEqual(verdict("Science and Technology", "OpenAI personal AI agent", [agent],
+                                 [{"title": "When will OpenAI release a personal AI agent?",
+                                   "sub_title": "Product feature rollout"}],
+                                 ticker="KXOAIPERSONALAGENT"),
+                         ("hold", "a company's or an artist's call"))
+        ceo = mk("Will TIME name Sundar Pichai CEO of the Year for 2026?",
+                 "If Sundar Pichai is officially declared a recipient of TIME's CEO of the Year "
+                 "for 2026, the market resolves to Yes.", sub="Sundar Pichai", strike="custom",
+                 custom={"Entity": "Sundar Pichai"},
+                 early="The market may close and expire early following an outcome described in "
+                       "the PERSONAWARD payout criterion.")
+        self.assertEqual(verdict("Financials", "TIME's CEO of the Year", [ceo],
+                                 ticker="KXTIMECEO"), ("hold", "a pick for a post"))
+
+    def test_what_the_four_new_phrases_leave_open(self):
+        # the words alone are no decision: shares traded, a statistics office's
+        # scheduled release, an award named at its ceremony, a sports award
+        rx = {label: r for label, r, _ in ir.HOLD_CLASSES}
+        for label, text in (("a pick for a post", "How many shares traded on the NYSE?"),
+                            ("a pick for a post", "Grammy for Album of the Year"),
+                            ("a pick for a post", "AP Athlete of the Year"),
+                            ("a pick for a post", "NFL Rookie of the Year"),
+                            ("a company's or an artist's call",
+                             "Will BLS release the monthly jobs report on time?"),
+                            ("a company's or an artist's call", "Fed releases its statement"),
+                            ("a deal or an act of state", "Will Congress agree to a budget deal?")):
+            self.assertIsNone(rx[label].search(text), (label, text))
+        self.assertEqual(verdict("Economics", "Shares traded",
+                                 [mk("Shares traded above 5 billion?", strike="greater")]),
+                         ("open", "measure"))
+
     def test_the_verdict_carries_its_word_and_source(self):
         v = ir.classify({"title": "Will X run?", "category": "Elections"}, [RUN], [], "KXRUN")
         self.assertEqual((v["word"], v["source"], v["v"]), ("run for", "2026-12-02 ONE PERSON DECIDES",
