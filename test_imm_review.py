@@ -3205,5 +3205,106 @@ class PlanCheckTests(Base):
         self.assertIn("and env_overrides.txt", page)
 
 
+class RulesActedTests(Base):
+    """Section 8b (P4; Jack 2026-12-03: the wave pacer "reports what it did instead of
+    asking"): every registry wave's pace-offs and every family size step in the ET day, read
+    from the rules' own records, and the email's chips for them."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ)
+        p.start()
+        self.addCleanup(p.stop)
+        for k in ("IMM_SIZE_STEPS_FILE", "IMM_SIZE_CEILINGS_FILE"):
+            os.environ.pop(k, None)
+        self.s, self.e = rv.et_bounds(DAY)
+
+    def iso(self, t, z=True):
+        d = datetime.fromtimestamp(t, timezone.utc)
+        return d.strftime("%Y-%m-%dT%H:%M:%SZ") if z else d.isoformat(timespec="seconds")
+
+    def poff(self, ticker, proj, t):
+        return {"at": self.iso(t), "wave": "(wave x)", "ticker": ticker, "proj": proj, "reads": 2,
+                "first": self.iso(t - 900), "period": "2026-11-23T05:00:00Z", "hours_in": 20.4, "under": 0.75,
+                "pre": {"bid_size": 200, "ask_size": 200}}
+
+    def test_pace_offs_and_steps_in_the_day_reported_not_asked(self):
+        s, e = self.s, self.e
+        self.write(os.path.join("..", "pvd-scan", "waves.json"), json.dumps({"waves": {
+            "w-a": {"series": ["KXA"], "dir": "pvd-watch-w-a", "enabled": True},
+            "w-b": {"series": ["KXB"], "dir": "pvd-watch-w-b", "enabled": True},
+            "w-c": {"series": ["KXC"], "dir": "pvd-watch-w-c", "enabled": True},       # nothing in the day
+            "w-nodir": {"series": ["KXD"], "enabled": True}}}))
+        self.jsonl(os.path.join("..", "pvd-watch-w-a", "pace_off.jsonl"), [
+            self.poff("KXA-1-B", 0.52, s + 3600), self.poff("KXA-1-A", 0.11, e - 60),
+            self.poff("KXA-1-C", 0.40, s - 60)])                                     # the day before
+        self.jsonl(os.path.join("..", "pvd-watch-w-b", "pace_off.jsonl"), [self.poff("KXB-1-A", 0.3, s + 7200)])
+        self.jsonl(os.path.join("..", "pvd-watch-w-c", "pace_off.jsonl"), [self.poff("KXC-1-A", 0.3, e)])
+        self.write("size_steps.json", json.dumps({"families": {
+            "Rotten Tomatoes": {"mult": 2.25, "history": [
+                {"at": self.iso(s - 86400, z=False), "from": 1.0, "to": 1.5, "dir": "up", "key": "step:rt@1",
+                 "why": "first step: the ceiling is set"},
+                {"at": self.iso(s + 34200, z=False), "from": 1.5, "to": 2.25, "dir": "up", "key": "step:rt@2",
+                 "why": "the last step's readout: net +$3.10/day after vs before, positive (better)"}]},
+            "Weather": {"mult": 1.0, "hold": "2026-11-20", "history": []}}}))
+        self.write("size_ceilings.json", json.dumps({"ceilings": {
+            "Rotten Tomatoes": {"size": 2.25, "event": 8000}, "Weather": {"size": 1.5}}}))
+        with mock.patch.object(rv, "RULES_LIST_MAX", 1):
+            sec = rv.sec_rules(DAY)
+        po = sec["pace_offs"]
+        self.assertEqual(po["n"], 3)
+        self.assertEqual([w["wave"] for w in po["waves"]], ["w-a", "w-b"])
+        self.assertEqual(po["waves"][0]["n"], 2)
+        self.assertEqual([m["ticker"] for m in po["waves"][0]["markets"]], ["KXA-1-A"])     # lowest pace first
+        ss = sec["size_steps"]
+        self.assertEqual([(m["key"], m["from"], m["to"], m["reg"]) for m in ss["moves"]],
+                         [("Rotten Tomatoes", 1.5, 2.25, "step:rt@2")])
+        self.assertEqual({f["key"]: f.get("hold") for f in ss["families"]},
+                         {"Rotten Tomatoes": None, "Weather": "2026-11-20"})
+        L = []
+        rv._ev_rules({"rules": sec}, L.append)
+        txt = "\n".join(L)
+        self.assertIn("## 8b. What the rules did on their own (reported, not asked)", txt)
+        self.assertIn("3 market(s) on 2 wave(s)", txt)
+        self.assertIn("- w-a: 2 off under $0.75: KXA-1-A $0.11 (20 h in), and 1 more", txt)
+        self.assertIn("Rotten Tomatoes: x1.5 -> x2.25 (up: the last step's readout", txt)
+        self.assertIn("Weather x1 HELD since 2026-11-20", txt)
+        self.assertIn("Rotten Tomatoes size x2.25 event 8,000", txt)
+        chips = sr.health_checks({"rules": sec})
+        self.assertIn(("Wave pace-offs: 3 markets on 2 waves", "gray"), chips)
+        self.assertIn(("Size step: Rotten Tomatoes x1.5 -> x2.25", "gray"), chips)
+        # two moves: counted by direction
+        sec2 = dict(sec, size_steps=dict(ss, moves=ss["moves"] + [dict(ss["moves"][0], dir="back")]))
+        self.assertIn(("Size steps: 2 (back 1, up 1)", "gray"), sr.health_checks({"rules": sec2}))
+        # in the pack: collect runs it, the pack renders it after section 8
+        ev = {"rules": rv._section("rules", rv.sec_rules, DAY)}
+        self.assertEqual(ev["rules"]["pace_offs"]["n"], 3)
+        self.assertIn(("8b. What the rules did", rv._ev_rules), rv.EV_SECTIONS)
+        labels = [x[0] for x in rv.EV_SECTIONS]
+        self.assertEqual(labels.index("8b. What the rules did"), labels.index("8. Changes") + 1)
+
+    def test_nothing_done_says_so_and_no_chip(self):
+        sec = rv.sec_rules(DAY)                 # no waves file, no steps, no ceilings
+        self.assertEqual(sec["pace_offs"], {"n": 0, "waves": []})
+        self.assertEqual(sec["size_steps"], {"moves": [], "families": [], "ceilings": []})
+        L = []
+        rv._ev_rules({"rules": sec}, L.append)
+        txt = "\n".join(L)
+        self.assertIn("none in the day", txt)
+        self.assertIn("no family has a ceiling", txt)
+        chips = [c for c, _ in sr.health_checks({"rules": sec})]
+        self.assertFalse([c for c in chips if c.startswith(("Wave pace-offs", "Size step"))])
+        # a failed section: FAILED in the pack, no chip
+        L = []
+        rv._ev_rules({"rules": {"error": "ValueError: x"}}, L.append)
+        self.assertIn("FAILED: ValueError: x", "\n".join(L))
+        self.assertFalse([c for c, _ in sr.health_checks({"rules": {"error": "x"}}) if c.startswith("Wave")])
+        # IMM_REVIEW_RULES=0: collect leaves it out
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_RULES": "0"}), \
+                mock.patch.object(rv, "sec_rules", side_effect=AssertionError("ran")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["rules"])
+        self.assertNotIn("rules", ev)
+
+
 if __name__ == "__main__":
     unittest.main()

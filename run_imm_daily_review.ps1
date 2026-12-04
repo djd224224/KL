@@ -232,6 +232,19 @@ if ($PackBytes -lt $MinPackBytes) {
     Send-Alert "IMM review ${Day}: collect exit=$($c.ExitCode)" "imm_review.py collect exit=$($c.ExitCode) timedout=$($c.TimedOut), but evidence.md was built ($PackBytes bytes), so the analysis goes ahead and the email follows.`n`n$CollectOut`n`nLog: $LogPath"
 }
 
+# 1b. SIZE STEPS (P4, 2026-12-04): a family under its size ceiling (size_ceilings.json, set by
+# hand) steps x1.5 while its last step's 7-day readout -- which collect just computed -- is
+# positive, and steps back when it isn't (imm_size_steps.py; state in size_steps.json, every move
+# registered in the change registry). Its lines go to this log. A failure alerts and the review
+# goes on; the bot's IMM_SIZE_STEPS=0 ignores the file.
+if (-not $Reason) {
+    $ss = Invoke-Proc $Python "imm_size_steps.py" 5
+    Log "size steps exit=$($ss.ExitCode) timedout=$($ss.TimedOut): $(($ss.Out + $ss.Err).Trim() -replace '\s+', ' ')"
+    if ($ss.ExitCode -ne 0 -or $ss.TimedOut) {
+        Send-Alert "IMM review ${Day}: size steps exit=$($ss.ExitCode)" "imm_size_steps.py exit=$($ss.ExitCode) timedout=$($ss.TimedOut)`n`n$(($ss.Out + $ss.Err).Trim())`n`nLog: $LogPath"
+    }
+}
+
 # 2. the analysis
 $Findings = Join-Path $Dir "findings.json"
 $Review = Join-Path $Dir "review.md"

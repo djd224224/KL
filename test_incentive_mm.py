@@ -32335,8 +32335,11 @@ class TestNearCliffRoomPriority(unittest.TestCase):
     def _bids_after_boost(self, priority):
         _clean_persist()
         bot = IncentiveMarketMaker(client=self._client(), live=False)
+        # (a binding 100 cap: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would raise it to
+        # the four markets' side ladders, so nothing would compete for the room)
         with mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 100.0), \
-                mock.patch.object(imm, "NEAR_CLIFF_ROOM_PRIORITY", priority):
+                mock.patch.object(imm, "NEAR_CLIFF_ROOM_PRIORITY", priority), \
+                mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
             bot.run_cycle()
             self.assertEqual(set(bot.state.selected), set(self.TICKERS))
             boosted = self.TICKERS[2]
@@ -39727,8 +39730,11 @@ class TestFairLead(unittest.TestCase):
                 + [f"{self.EV}-{c}" for c in cities[:35]]
                 + [f"KXOPENVREQ-02NOV26-T{19.8 + i:.1f}" for i in range(9)]
                 + ["KXGOOD-99DEC31-A"])
+        # (the static rule: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would raise the dry
+        # run's flat 1,000 to the 49 cities' side ladders -- TestEventRoomFollowsSize)
         with mock.patch.dict(imm.EVENT_PROGRAMMED_N, clear=True), \
-                mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1000.0):
+                mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1000.0), \
+                mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
             imm.note_programmed(feed)
             self.assertEqual(imm.EVENT_PROGRAMMED_N["KXRAINELECTION-03NOV26"], 49)
             self.assertEqual(imm.EVENT_PROGRAMMED_N["KXOPENVREQ-02NOV26"], 9)
@@ -40952,10 +40958,13 @@ class TestWxDayFillCap(unittest.TestCase):
         pads = (imm.PAD_BID_CENTS, imm.PAD_ASK_CENTS)
         rested = {}
         for per in (0.0, 240.0):
+            # (the static rules: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would give the
+            # one city its full rungs either way -- TestEventRoomFollowsSize)
             with mock.patch.object(imm, "WX_DAY_EVENT_PER_MARKET", per), \
                     mock.patch.object(imm, "FAIR_LEAD_EVENT_PER_MARKET", 10.0), \
                     mock.patch.object(imm, "FAIR_LEAD_EVENT_CAP", 0.0), \
-                    mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1.0):
+                    mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1.0), \
+                    mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
                 _clean_persist()
                 bot = self._bot()
                 with mock.patch.object(imm, "log", lambda *a, **k: None):
@@ -41139,7 +41148,10 @@ class TestIndexTouchLead(unittest.TestCase):
                 self.assertFalse(imm.fair_lead_series(s_), s_)
             # ...and the event's room is no lead room: the INDEX EVENT ROOM's (Jack
             # 2026-12-03: "raise the event room to 5000 for these"), the plain cap without it
-            with mock.patch.dict(imm.EVENT_PROGRAMMED_N, {self.EV: 26}):
+            # (the static rule: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would raise the
+            # plain cap to the 26 strikes' side ladders -- TestEventRoomFollowsSize)
+            with mock.patch.dict(imm.EVENT_PROGRAMMED_N, {self.EV: 26}), \
+                    mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
                 self.assertEqual(imm.event_cap_contracts(self.EV),
                                  max(imm.INDEX_EVENT_CAP, imm.MAX_EVENT_CONTRACTS))
                 with mock.patch.object(imm, "INDEX_EVENT_CAP", 0.0):
@@ -41658,6 +41670,263 @@ class TestIndexEventRoom(unittest.TestCase):
             self.assertEqual(imm.index_market_room(ev), 5000.0)
         with mock.patch.object(imm, "INDEX_FLOOR_BOOST_SIDE_CAP", 400.0):     # a side cap wins
             self.assertEqual(c(150.0, "KXNASDAQ100MINMON", ev, 4.5), 400.0)
+
+class TestEventRoomFollowsSize(unittest.TestCase):
+    """P4 (Jack 2026-12-03, "build P2, 4, 6"): "Every event cap = programmed strikes x side
+    size at the current hour, overnight and Saturday included, up to a ceiling per family.
+    album_event_room already does this for one family; this does it for all". EVENT ROOM
+    FOLLOWS SIZE: event_cap_contracts = max(the family's cap, min(the event's size room, its
+    ceiling)) -- never lower; a pilot's, a wave's or a session's own cap stays as it is."""
+
+    S = "KXPFOURROOM"
+    EV = "KXPFOURROOM-26DEC31"
+
+    def setUp(self):
+        saved = dict(imm.EVENT_PROGRAMMED_N)
+        self.addCleanup(lambda: (imm.EVENT_PROGRAMMED_N.clear(),
+                                 imm.EVENT_PROGRAMMED_N.update(saved)))
+        imm._event_room_memo.clear()
+        self.addCleanup(imm._event_room_memo.clear)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ceil_file = os.path.join(td.name, "size_ceilings.json")
+        self._bump = 0
+        for p in (mock.patch.object(imm, "SIZE_CEILINGS_FILE", self.ceil_file),
+                  mock.patch.object(imm, "EVENT_ROOM_SIZE", True),
+                  mock.patch.object(imm, "EVENT_ROOM_CEILING", 5000.0),
+                  mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1000.0),
+                  mock.patch.object(imm, "series_family", lambda s_: "P4 room family"),
+                  mock.patch.object(imm, "series_side_mults", lambda s_: (1.0, 1.0))):
+            p.start()
+            self.addCleanup(p.stop)
+        TestEventRoomFollowsSize._fresh()
+        self.addCleanup(TestEventRoomFollowsSize._fresh)
+
+    @staticmethod
+    def _fresh():
+        imm._size_ceilings.update(mtime=None, checked=float("-inf"), data={})
+
+    @staticmethod
+    def _ladder(series, now_utc, ticker=None):
+        return [(1, 100.0), (2, 100.0), (3, 100.0)]                 # 300 a side
+
+    def _ceilings(self, body):
+        with open(self.ceil_file, "w", encoding="utf-8") as f:
+            f.write(body if isinstance(body, str) else json.dumps({"ceilings": body}))
+        self._bump += 1
+        os.utime(self.ceil_file, (time.time(), time.time() + self._bump))
+        imm._size_ceilings["checked"] = float("-inf")
+
+    def _n(self, n, ev=None):
+        imm.EVENT_PROGRAMMED_N[ev or self.EV] = n
+        imm._event_room_memo.clear()
+
+    def test_every_strikes_side_up_to_the_ceiling_never_lower(self):
+        for k in ("EVENT_ROOM_SIZE", "EVENT_ROOM_CEILING", "SIZE_STEPS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        static = imm.event_cap_static(self.EV)
+        self.assertEqual(static, 1000.0 * imm.applied_mention_mult(self.S))
+        with mock.patch.object(imm, "hour_scaled_levels", self._ladder):
+            for n, want in ((0, static), (2, max(static, 600.0)), (12, max(static, 3600.0)),
+                            (40, 5000.0)):
+                self._n(n)
+                self.assertEqual(imm.event_size_room(self.EV), 300.0 * n, n)
+                self.assertEqual(imm.event_cap_contracts(self.EV), want, n)
+            # the family's larger side lean counts (an asks x1.5 family)
+            self._n(10)
+            with mock.patch.object(imm, "series_side_mults", lambda s_: (0.75, 1.5)):
+                self.assertEqual(imm.event_size_room(self.EV), 4500.0)
+                self.assertEqual(imm.event_cap_contracts(self.EV), 4500.0)
+            # a cap at or over the ceiling stands as it is (KXRT's and the index events' 5,000)
+            self._n(40)
+            with mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 8000.0):
+                self.assertEqual(imm.event_cap_contracts(self.EV),
+                                 8000.0 * imm.applied_mention_mult(self.S))
+            # the switch: the cap as before
+            with mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
+                self.assertEqual(imm.event_cap_contracts(self.EV), static)
+
+    def test_the_room_moves_with_the_hour_and_saturday(self):
+        def lv(series, now_utc, ticker=None):
+            et = now_utc.astimezone(imm.ET)
+            m = (3.0 if et.hour < 8 else 1.0) * (1.5 if et.weekday() == 5 else 1.0)
+            return [(1, 100.0 * m)] * 3
+        self._n(10)
+        thu_noon = datetime(2026, 12, 3, 17, tzinfo=timezone.utc)
+        thu_night = datetime(2026, 12, 3, 8, tzinfo=timezone.utc)          # 03:00 ET
+        sat_noon = datetime(2026, 12, 5, 17, tzinfo=timezone.utc)
+        sat_night = datetime(2026, 12, 5, 8, tzinfo=timezone.utc)
+        with mock.patch.object(imm, "hour_scaled_levels", lv):
+            self.assertEqual(imm.event_size_room(self.EV, thu_noon), 3000.0)
+            self.assertEqual(imm.event_size_room(self.EV, thu_night), 9000.0)
+            self.assertEqual(imm.event_size_room(self.EV, sat_noon), 4500.0)
+            self.assertEqual(imm.event_size_room(self.EV, sat_night), 13500.0)
+        # the real ladder: what hour_scaled_levels rests at the hour, no stub
+        for now in (thu_noon, thu_night, sat_noon):
+            for s_ in (self.S, "KXRAINNYCM"):
+                ev = f"{s_}-26DEC31"
+                self._n(7, ev)
+                want = 7 * sum(sz for _t, sz in imm.hour_scaled_levels(s_, now))
+                self.assertEqual(imm.event_size_room(ev, now), float(want), (s_, now))
+
+    def test_a_family_or_series_ceiling(self):
+        with mock.patch.object(imm, "hour_scaled_levels", self._ladder):
+            self._n(40)                                                   # room 12,000
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)    # no file: the default
+            self._ceilings({"P4 room family": {"event": 2000}})
+            self.assertEqual(imm.event_room_ceiling(self.S), 2000.0)
+            self.assertEqual(imm.event_cap_contracts(self.EV), 2000.0)
+            # the series' own entry wins over its family's
+            self._ceilings({"P4 room family": {"event": 2000}, self.S: {"event": 9000}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), 9000.0)
+            # a ceiling under the family's cap: the cap stands (never lower)
+            self._ceilings({self.S: {"event": 500}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), imm.event_cap_static(self.EV))
+            # an entry with no "event" (a size ceiling alone): the default
+            self._ceilings({self.S: {"size": 2.25}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
+            # "event": 0 = no rise for the family (not the default)
+            self._ceilings({"P4 room family": {"event": 0}})
+            self.assertEqual(imm.event_room_ceiling(self.S), 0.0)
+            self.assertEqual(imm.event_cap_contracts(self.EV), imm.event_cap_static(self.EV))
+            # an unreadable file keeps the last good read; a file gone sets none
+            self._ceilings({"P4 room family": {"event": 3000}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), 3000.0)
+            self._ceilings("{not json")
+            self.assertEqual(imm.event_cap_contracts(self.EV), 3000.0)
+            os.remove(self.ceil_file)
+            imm._size_ceilings["checked"] = float("-inf")
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
+
+    def test_a_pilots_a_waves_or_a_sessions_own_cap_stays(self):
+        with mock.patch.object(imm, "hour_scaled_levels", self._ladder):
+            self._n(40)
+            # the OpenRouter share events' 100 (one bet)
+            with mock.patch.object(imm, "_share_x1", lambda s_: s_ == self.S):
+                self.assertEqual(imm.event_cap_contracts(self.EV), imm.SHARE_EVENT_CAP)
+            # a wave's post-vote dead-book event
+            with mock.patch.object(imm, "PVD_EVENT_STOPS",
+                                   {self.EV: datetime.now(timezone.utc) + timedelta(hours=1)},
+                                   create=True), \
+                    mock.patch.object(imm, "PVD_EVENT_CAP", 3000.0, create=True):
+                self.assertEqual(imm.event_cap_contracts(self.EV), 3000.0)
+            # an AS-test family's (its album room is its own)
+            with mock.patch.object(imm, "astest_family", lambda s_: "gas" if s_ == self.S else None), \
+                    mock.patch.object(imm, "astest_knob", lambda f_, k_: 250.0), \
+                    mock.patch.object(imm, "album_event_room", lambda e_: 0.0):
+                self.assertEqual(imm.event_cap_contracts(self.EV), 250.0)
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
+
+    def test_the_room_is_kept_a_minute_per_event(self):
+        calls = []
+
+        def lv(series, now_utc, ticker=None):
+            calls.append(series)
+            return [(1, 100.0)] * 3
+        with mock.patch.object(imm, "hour_scaled_levels", lv):
+            self._n(10)
+            for _ in range(5):
+                self.assertEqual(imm.event_size_room(self.EV), 3000.0)
+            self.assertLessEqual(len(calls), 2)                       # (a minute may turn)
+            imm.EVENT_PROGRAMMED_N[self.EV] = 11                      # a programs read: afresh
+            self.assertEqual(imm.event_size_room(self.EV), 3300.0)
+            n0 = len(calls)
+            now = datetime.now(timezone.utc)
+            imm.event_size_room(self.EV, now)
+            imm.event_size_room(self.EV, now)
+            self.assertEqual(len(calls), n0 + 2)                      # an explicit clock: never kept
+
+
+class TestSizeSteps(unittest.TestCase):
+    """P4 (Jack 2026-12-03): "You set a ceiling per family. The bot steps toward it by x1.5
+    only while the change registry's 7-day readout of the last step is positive, and steps
+    back when it isn't". The bot's half: size_step_mult reads size_steps.json (written by
+    imm_size_steps.py: {"families": {key: {"mult": m, ...}}}) and rides it on
+    applied_mention_mult -- rungs, caps and skew knees together -- never above the key's
+    "size" ceiling in size_ceilings.json."""
+
+    S = "KXPFOURSTEP"
+    T = datetime(2026, 12, 3, 17, tzinfo=timezone.utc)
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ceil_file = os.path.join(td.name, "size_ceilings.json")
+        self.steps_file = os.path.join(td.name, "size_steps.json")
+        self._bump = 0
+        for p in (mock.patch.object(imm, "SIZE_CEILINGS_FILE", self.ceil_file),
+                  mock.patch.object(imm, "SIZE_STEPS_FILE", self.steps_file),
+                  mock.patch.object(imm, "SIZE_STEPS", True),
+                  mock.patch.object(imm, "series_family",
+                                    lambda s_: "P4 step family" if s_.startswith("KXPFOUR") else "")):
+            p.start()
+            self.addCleanup(p.stop)
+        TestSizeSteps._fresh()
+        self.addCleanup(TestSizeSteps._fresh)
+
+    @staticmethod
+    def _fresh():
+        for c in (imm._size_ceilings, imm._size_steps):
+            c.update(mtime=None, checked=float("-inf"), data={})
+
+    def _write(self, path, body):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body if isinstance(body, str) else json.dumps(body))
+        self._bump += 1
+        os.utime(path, (time.time(), time.time() + self._bump))
+        for c in (imm._size_ceilings, imm._size_steps):
+            c["checked"] = float("-inf")
+
+    def test_the_step_rides_the_family_wire_up_to_the_ceiling(self):
+        ev = f"{self.S}-26DEC31"
+        base = imm.applied_mention_mult(self.S)
+        base_lv = imm.hour_scaled_levels(self.S, self.T)
+        base_cap = imm.event_cap_static(ev)
+        self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        self._write(self.steps_file, {"families": {"P4 step family": {
+            "mult": 2.25, "since": "2026-12-13T09:40:00+00:00", "key": "step:p4-step-family@x",
+            "history": []}}})
+        # a step with no ceiling: nothing (the ceiling is the go-ahead)
+        self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": 2.25}}})
+        self.assertEqual(imm.size_step_mult(self.S), 2.25)
+        self.assertAlmostEqual(imm.applied_mention_mult(self.S), base * 2.25)
+        lv = imm.hour_scaled_levels(self.S, self.T)
+        self.assertEqual([t for t, _s in lv], [t for t, _s in base_lv])
+        self.assertTrue(all(s2 >= s1 for (_a, s1), (_b, s2) in zip(base_lv, lv)))
+        self.assertGreater(sum(s for _t, s in lv), sum(s for _t, s in base_lv))
+        self.assertAlmostEqual(imm.event_cap_static(ev), base_cap * 2.25)
+        # a lowered ceiling takes the step down at once; a deleted one takes it off; one at
+        # or under x1 is no step, never a cut
+        self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": 1.5}}})
+        self.assertEqual(imm.size_step_mult(self.S), 1.5)
+        for c_ in (1.0, 0.5, 0):
+            self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": c_}}})
+            self.assertEqual(imm.size_step_mult(self.S), 1.0, c_)
+        self._write(self.ceil_file, {"ceilings": {}})
+        self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        self.assertAlmostEqual(imm.applied_mention_mult(self.S), base)
+
+    def test_a_series_entry_the_switch_and_hand_ladders(self):
+        self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": 3.0}}})
+        self._write(self.steps_file, {"families": {"P4 step family": {"mult": 1.5},
+                                                   self.S: {"mult": 2.25}}})
+        self.assertEqual(imm.size_step_mult(self.S), 2.25)              # its own entry
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.5)         # its family's
+        self.assertEqual(imm.size_step_mult("KXNOTPFOUR"), 1.0)
+        with mock.patch.object(imm, "SIZE_STEPS", False):
+            self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        # a hand-tuned ladder stays literal (Jack 2026-07-12), step or no step
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {self.S: imm.SeriesOverride(levels=[(1, 5)])}):
+            self.assertEqual(imm.applied_mention_mult(self.S), 1.0)
+        # a step at 1 or under is none; an unreadable file keeps the last good read
+        self._write(self.steps_file, {"families": {"P4 step family": {"mult": 0.5}}})
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.0)
+        self._write(self.steps_file, {"families": {"P4 step family": {"mult": 1.5}}})
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.5)
+        self._write(self.steps_file, "{oops")
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.5)
+
 
 class TestOpenRouterFairLead(unittest.TestCase):
     """Jack 2026-10-30: "Yes, add it", on "Add the OpenRouter weekly ladder to

@@ -110,6 +110,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - A strategy past its end that still holds positions is an exit question.
   - The time-of-day block is the whole bot's overnight: compare 00-07 ET (quoted at the hour size multiple, x2-x3) with the rest of the day.
   - A flag on 1b (a tie-out gap, an unmapped strategy key, a live strategy that rested nothing) gets its finding like any section 0 flag.
+- **What the rules did (section 8b, since 12/04; P4, Jack: the wave pacer "reports what it did instead of asking").** Every wave's pace-offs (a market pacing under $0.75 on 2 reads from hour 19, off until its next period) and every family size step (x1.5 toward the ceiling Jack set in size_ceilings.json, back and held on a readout that is not positive). Report them in "What happened" in a line; the email's health chips count them. They are not decisions: a card only when one acted where it should not have (a market off that was pacing over its floor, a step past its ceiling, a step that rode a readout the registry calls incomplete).
 
 **Step 4. Losses and adverse selection.** Take the 3 largest losers by |net| (events or series), plus any persistent loser not yet in the ledger.
 - **Split the loss:** carry re-marked (cr), carry settled (cs) or new fills. Old inventory moving is a sizing or exit question; new fills losing is a quoting question.
