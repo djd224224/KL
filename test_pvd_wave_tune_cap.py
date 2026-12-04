@@ -405,6 +405,108 @@ class CapTests(unittest.TestCase):
         self.assertEqual(L[R1]["bid_size"], 510)
         self.assertEqual(L[R1]["usd_cap"]["flips"], 2)
 
+    # ---- FLIP -> STEP (Jack 2026-12-04, "Yes, all three": a cut market pacing under $1.10 steps up $500,
+    # to $2.5k at most, instead of bouncing back to full size)
+    def _fs(self, *more):
+        return ("--cap-usd", "500", "--cap-usd-step", "500", "--cap-usd-step-max", "1500", *more)
+
+    def _big(self):
+        """R1 listed $2,940 (3000 a side, bid 40c / ask 58c), resting $980."""
+        cur = json.load(open(self.lst))
+        cur["markets"][R1]["size"] = 3000
+        json.dump(cur, open(self.lst, "w"))
+
+    def test_flip_step_a_cut_under_1_10_steps_up_instead_of_a_release_and_is_released_at_the_max(self):
+        self._big()
+        L, _ = self.run_tune(extra=self._fs())
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (510, 510))      # $2,940 -> $500
+        self.proj[R1] = 1.05
+        self._back(L, R1, "since")
+        L, out = self.run_tune(extra=self._fs())
+        self.assertNotIn("released", L[R1]["usd_cap"])
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1000)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (1020, 1020))    # 3000 x 1000/2940
+        self.assertIn("instead of a release", L[R1]["usd_cap"]["lvl_why"])
+        self.assertIn("flip -> step $500 under $1.10 to $1,500: 1 stepped, 1 cut(s) above $500, "
+                      "0 held by the name room", out)
+        L, _ = self.run_tune(extra=self._fs())                                     # < 30 min since the step
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1000)
+        self.assertEqual(L[R1]["bid_size"], 1020)
+        self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._fs())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1500)
+        self.assertEqual(L[R1]["bid_size"], 1530)
+        self.assertEqual(L[R1]["usd_cap"]["steps"], 2)
+        L, _ = self.run_tune(extra=self._fs())                                     # at the max < 30 min: held
+        self.assertEqual(L[R1]["bid_size"], 1530)
+        self.assertNotIn("released", L[R1]["usd_cap"])
+        self._back(L, R1, "lvl_at")
+        L, out = self.run_tune(extra=self._fs())                                   # at the max 30+ min: released
+        self.assertNotIn("bid_size", L[R1])
+        self.assertIn("released", L[R1]["usd_cap"])
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1500)                            # the level kept
+        self.assertIn("at its $1,500 level, the most", L[R1]["usd_cap"]["why"])
+        self.assertIn("1 released under $1.10", out)
+        # re-cut an hour later at its level, not the wave's $500
+        self.proj[R1] = 3.0
+        L[R1]["usd_cap"]["released"] = (datetime.now(timezone.utc) - timedelta(minutes=61)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        json.dump({"markets": L}, open(self.lst, "w"))
+        L, _ = self.run_tune(extra=self._fs())
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (1530, 1530))
+        self.assertEqual(L[R1]["usd_cap"]["flips"], 1)
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1500)
+        self.assertNotIn("bid_size", L[R2])                                        # R2 never cut
+
+    def test_flip_step_over_1_10_holds_its_level_and_a_new_period_starts_at_the_cap(self):
+        self._big()
+        self.run_tune(extra=self._fs())
+        self.proj[R1] = 1.05
+        L = json.load(open(self.lst))["markets"]
+        self._back(L, R1, "since")
+        L, _ = self.run_tune(extra=self._fs())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1000)
+        self.proj[R1] = 1.20                                                       # over $1.10 at $1k: stays there
+        self._back(L, R1, "lvl_at")
+        L, _ = self.run_tune(extra=self._fs())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1000)
+        self.assertEqual(L[R1]["bid_size"], 1020)
+        self.assertNotIn("released", L[R1]["usd_cap"])
+        L2, out2 = self.run_tune(extra=self._fs())                                 # no churn
+        self.assertEqual(L2[R1], L[R1])
+        self.assertNotIn("WROTE", out2)
+        # a new period: judged afresh at the wave's cap
+        self.proj[R1] = 2.5
+        self.dash_period = "2026-12-09T05:00:00Z"
+        for t in L2:
+            L2[t]["period_start"] = "2026-12-09T05:00:00Z"
+        json.dump({"markets": L2}, open(self.lst, "w"))
+        L, _ = self.run_tune(extra=self._fs())
+        self.assertEqual(L[R1]["bid_size"], 510)
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        # the step off: flips as before (the 12/02 rule)
+        self.proj[R1] = 1.05
+        self._back(L, R1, "since")
+        L, _ = self.run_tune()
+        self.assertIn("released", L[R1]["usd_cap"])
+
+    def test_flip_step_holds_on_nothing_resting_and_on_the_name_room(self):
+        self._big()
+        self.run_tune(extra=self._fs())
+        self.proj[R1] = 1.05
+        self.rest[R1] = {"bid": [100, 40.0], "ask": [100, 58.0]}                   # $98: under half its $500
+        L = json.load(open(self.lst))["markets"]
+        self._back(L, R1, "since")
+        L, _ = self.run_tune(extra=self._fs())
+        self.assertNotIn("lvl", L[R1]["usd_cap"])                                  # not stepped
+        self.assertNotIn("released", L[R1]["usd_cap"])                             # nor released: held at $500
+        self.assertEqual(L[R1]["bid_size"], 510)
+        self.rest[R1] = {"bid": [1000, 400.0], "ask": [1000, 580.0]}
+        L, out = self.run_tune(extra=self._fs("--cap-usd-step-name-room", "500"))  # $400 + $500 > $500
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        self.assertIn("1 held by the name room", out)
+        L, _ = self.run_tune(extra=self._fs())                                     # the default room: stepped
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1000)
+
     def test_judged_afresh_but_not_qualifying_stays_released(self):
         L0 = self._release()
         self.proj[R1] = 1.20                               # under the $1.30 bank line: not cut again

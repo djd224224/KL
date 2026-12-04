@@ -232,28 +232,61 @@ class PaceOffTests(unittest.TestCase):
         self.assertNotIn("pace_off", L[R1])
         self.assertEqual(L[R1]["size"], 200)
 
-    # ---- with the $ cap
-    def test_with_the_cap_the_off_comes_off_first_and_the_cut_stands(self):
+    # ---- with the $ cap (Jack 2026-12-04, "Yes, all three": not judged while the cap holds it -- its pace
+    # is the cut's; VT-RWAR read $0.73 at its $1k cut while averaging $1.12 for the week)
+    def test_a_live_cut_is_not_judged(self):
         cap = ("--cap-usd", "100", "--pace-off", "0.75", "--pace-off-gap-min", "0")
         self.proj[R1] = 2.0                                                     # pacing past $1.30: cut
         self.rest = {R1: {"bid": [4500, 180.0], "ask": [0, 0.0]}}
         L, _ = self.run_tune(extra=cap)
         cut = (L[R1]["bid_size"], L[R1]["ask_size"])
         self.assertEqual(cut, (2500, 0))                                        # $100 at 4c
-        self.proj[R1] = 0.31                                                    # the pace falls (cut held < 30 min)
-        self.run_tune(extra=cap)
-        L, _ = self.run_tune(extra=cap)
-        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
-        self.assertEqual(L[R1]["pace_off"]["pre"], {"bid_size": 2500, "ask_size": 0})
-        self.assertIn("usd_cap", L[R1])
-        L2, out = self.run_tune(extra=cap)
-        self.assertEqual(L2[R1], L[R1])
-        self.assertNotIn("WROTE", out)
-        # the off undone: back to the cut, which still holds
-        L, _ = self.run_tune(extra=("--cap-usd", "100"))
+        self.proj[R1] = 0.31                                                    # the pace at the cut
+        for _ in range(3):
+            L, out = self.run_tune(extra=cap)
         self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), cut)
         self.assertNotIn("pace_off", L[R1])
+        self.assertIn("0 off for the period (0 new), 0 on a first read, 1 not judged while the $ cap holds them", out)
+        self.assertNotIn("pace_off", L[R2])                                     # R2 ($0.90) as before
 
+    def test_released_in_the_last_30_min_is_not_judged_then_it_is(self):
+        cap = ("--cap-usd", "100", "--pace-off", "0.75", "--pace-off-gap-min", "0")
+        rel = lambda m: {"period": PS, "since": iso(NOW - timedelta(hours=2)),
+                         "released": iso(datetime.now(timezone.utc) - timedelta(minutes=m))}
+        self.edit(R1, usd_cap=rel(10))
+        for _ in range(2):
+            L, _ = self.run_tune(extra=cap)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (4500, 0))
+        self.assertNotIn("pace_off", L[R1])
+        self.edit(R1, usd_cap=rel(31))
+        for _ in range(2):
+            L, _ = self.run_tune(extra=cap)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))       # at its own size: judged
+        self.assertIn("released", L[R1]["usd_cap"])
+
+    def test_a_hard_market_with_steps_left_is_not_judged_and_at_the_max_it_is(self):
+        f = os.path.join(self.d, "cap.json")
+        json.dump({R1: 100}, open(f, "w"))
+        hard = ("--cap-usd", "1000", "--cap-usd-file", f, "--cap-usd-file-hard", "--cap-usd-step", "500",
+                "--pace-off", "0.75", "--pace-off-gap-min", "0")
+        self.rest = {R1: {"bid": [2500, 100.0], "ask": [0, 0.0]}}
+        for _ in range(3):
+            L, _ = self.run_tune(extra=hard)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (2500, 0))   # cut to $100 at 4c
+        self.assertTrue(L[R1]["usd_cap"]["hard"])
+        self.assertNotIn("pace_off", L[R1])
+        cur = json.load(open(self.lst))
+        cur["markets"][R1]["usd_cap"]["lvl"] = 2500.0                           # stepped to the max
+        json.dump(cur, open(self.lst, "w"))
+        for _ in range(2):
+            L, _ = self.run_tune(extra=hard)
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
+        self.assertEqual(L[R1]["pace_off"]["reads"], 2)
+        # a hard market with the step off is judged as any other
+        self.edit(R1, pace_off=None, usd_cap=None, bid_size=4500, ask_size=0)
+        for _ in range(2):
+            L, _ = self.run_tune(extra=hard[:5] + hard[7:])
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))
 
 if __name__ == "__main__":
     unittest.main()
