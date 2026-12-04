@@ -404,5 +404,170 @@ class TestLaborDealsOffField(unittest.TestCase):
         self.assertEqual(e["league"], "MLB")
 
 
+class TestEnrollByShape(unittest.TestCase):
+    """ENROLL BY SHAPE in the enroller (P2, Jack 2026-12-03: "a new series whose
+    category, settlement source and strike structure match an enrolled family
+    joins it"): a series no family above took joins its sibling's file -- the
+    shape file, or the finecon group's -- and its review row says why not when
+    a sibling has its shape. enroll_new_series on fakes: Kalshi's programs and
+    series, P1's sweep, the shape check (find_sibling has its own tests)."""
+    SHAPE = {"category": "Economics", "contract": "ZQSTAT", "sources": ["Zq Agency"],
+             "frequency": "monthly", "strikes": ["greater"]}
+    SERIES = ("KXZQSHAPEONE", "KXZQSHAPETWO", "KXZQSHAPETHREE", "KXZQSHAPEFOUR",
+              "KXZQSHAPEFIVE", "KXZQSHAPESIX")
+    GAP = "KXZQSIB has rules keyed by name that it would miss: SAT_MULT_EXCLUDE"
+    WHY = "no rule takes it"
+
+    def setUp(self):
+        import json
+        from unittest import mock
+        import imm_shape_join as sj
+        imm = ieo.imm
+        self.imm, self.sj, self.json = imm, sj, json
+        live = os.path.join("Documents", "KL")
+        for p in (imm.shape_auto_path(), imm.FINECON_EXTRA_FILE):
+            self.assertNotIn(live, os.path.abspath(p))        # the sandbox's
+        test = self
+
+        class _Client:
+            def get(self, path, params=None):
+                if path == "/incentive_programs":
+                    if (params or {}).get("status") != "active":
+                        return {"incentive_programs": []}
+                    return {"incentive_programs": [{"market_ticker": f"{x}-27JAN31-T5"}
+                                                   for x in test.SERIES]}
+                if path.startswith("/series/"):
+                    x = path[len("/series/"):]
+                    return {"series": {"ticker": x, "title": f"Zq {x}", "category": "Economics",
+                                       "frequency": "monthly", "settlement_sources": [
+                                           {"name": "Zq Agency", "url": "https://zq.gov/"}]}}
+                raise AssertionError(path)
+        self.client = _Client()
+        # the dashboard: nothing quoted before, unless a test says so; read
+        # once a run, and only for a join
+        self.D = {"day_fields": ["rew", "pnl", "rest"], "days": {}}
+        self.dash_reads = 0
+
+        def dash_get():
+            self.dash_reads += 1
+            return self.D
+        self.dash_get = dash_get
+        # P1's sweep: every series read and open, each with its shape but SIX's
+        verdicts = {x: {"verdict": "open", "title": f"Zq {x}", "shape": dict(self.SHAPE)}
+                    for x in self.SERIES[:-1]}
+        verdicts["KXZQSHAPESIX"] = {"verdict": "open", "title": "Zq KXZQSHAPESIX"}
+        self.sweeps = []
+
+        def run_sweep(client, series=None, dry=False, log=None):
+            self.sweeps.append(sorted(series or []))
+            return verdicts, [], []
+        outcomes = {"KXZQSHAPEONE": ("KXZQSIB", "list", "the shape of KXZQSIB's family"),
+                    "KXZQSHAPETWO": ("KXZQFIN", "finecon", "the shape of KXZQFIN's family"),
+                    "KXZQSHAPETHREE": (None, "", sj.NO_SIBLING),
+                    "KXZQSHAPEFOUR": (None, "", self.GAP)}
+        self.found = []
+
+        def find_sibling(imm_, x, shapes, seen):
+            self.found.append(x)
+            if x == "KXZQSHAPEFIVE":
+                raise RuntimeError("boom")
+            if x not in shapes:
+                return None, "", sj.NOT_READ
+            return outcomes[x]
+        self.merged = []
+        for p in (mock.patch.object(ieo.imm_info_risk, "run_sweep", run_sweep),
+                  mock.patch.object(imm, "load_info_risk", lambda *a, **k: None),
+                  mock.patch.object(imm, "INFO_RISK_HELD", {}),
+                  mock.patch.object(imm, "ALLOWLIST_ONLY", True),
+                  mock.patch.object(imm, "SHAPE_AUTO", True),
+                  mock.patch.object(ieo, "classify_series", lambda x, sample: ("review", self.WHY)),
+                  mock.patch.object(ieo.imm_shape_join, "find_sibling", find_sibling),
+                  mock.patch.object(ieo, "_merge_series_file",
+                                    lambda path, adds: self.merged.append((path, list(adds)))),
+                  mock.patch.object(ieo, "log", lambda *a, **k: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        self._clean()
+        self.addCleanup(self._clean)
+
+    def _clean(self):
+        try:
+            os.remove(self.imm.shape_auto_path())
+        except OSError:
+            pass
+        self.imm.SHAPE_AUTO_SERIES.clear()
+        self.imm._shape_auto_state["mtime"] = 0.0
+
+    def _shape_file(self):
+        with open(self.imm.shape_auto_path(), encoding="utf-8") as f:
+            return self.json.load(f)["series"]
+
+    def test_a_series_of_a_listed_familys_shape_joins_it(self):
+        enrolled, review = ieo.enroll_new_series(self.client, dry=False, dash_get=self.dash_get)
+        why = {x: w for x, w, _sample in enrolled}
+        self.assertEqual(why, {
+            "KXZQSHAPEONE": "the shape of KXZQSIB's family -> its guard set "
+                            "(shape_auto_series.json)",
+            "KXZQSHAPETWO": "the shape of KXZQFIN's family -> finecon group"})
+        data = self._shape_file()
+        self.assertEqual(list(data), ["KXZQSHAPEONE"])
+        e = data["KXZQSHAPEONE"]
+        self.assertEqual((e["sibling"], e["shape"], e["title"]),
+                         ("KXZQSIB", self.SHAPE, "Zq KXZQSHAPEONE"))
+        self.assertEqual(self.merged, [(self.imm.FINECON_EXTRA_FILE, ["KXZQSHAPETWO"])])
+        # the review rows: why not, when a sibling has its shape or the check failed
+        rows = {x: w for x, w, _sample in review}
+        self.assertEqual(rows, {"KXZQSHAPETHREE": self.WHY,          # no sibling: nothing to say
+                                "KXZQSHAPESIX": self.WHY,            # no shape read
+                                "KXZQSHAPEFOUR": f"{self.WHY}; shape: {self.GAP}",
+                                "KXZQSHAPEFIVE": f"{self.WHY}; shape: the shape check failed "
+                                                 f"(RuntimeError)"})
+        self.assertEqual(self.sweeps, [sorted(self.SERIES)])        # P1 read first
+        self.assertEqual(self.dash_reads, 1)
+        # the bot reads the member at once, and quotes it while a list admits
+        # KXZQSIB (listed nowhere here)
+        self.assertEqual(self.imm.load_shape_auto_series(), 1)
+        self.assertEqual(self.imm.SHAPE_AUTO_SERIES, {"KXZQSHAPEONE": "KXZQSIB"})
+        self.assertFalse(self.imm.shape_auto_series("KXZQSHAPEONE"))
+
+    def test_dry_writes_nothing(self):
+        enrolled, _review = ieo.enroll_new_series(self.client, dry=True, dash_get=self.dash_get)
+        self.assertEqual(sorted(x for x, _w, _s in enrolled), ["KXZQSHAPEONE", "KXZQSHAPETWO"])
+        self.assertFalse(os.path.exists(self.imm.shape_auto_path()))
+        self.assertEqual(self.merged, [])
+
+    def test_the_kill_switch(self):
+        from unittest import mock
+        with mock.patch.object(self.imm, "SHAPE_AUTO", False):       # IMM_SHAPE_AUTO=0
+            enrolled, review = ieo.enroll_new_series(self.client, dry=False, dash_get=self.dash_get)
+        self.assertEqual(enrolled, [])
+        self.assertEqual({w for _x, w, _s in review}, {self.WHY})
+        self.assertEqual(self.found, [])
+        self.assertFalse(os.path.exists(self.imm.shape_auto_path()))
+        self.assertEqual(self.merged, [])
+        self.assertEqual(self.dash_reads, 0)
+
+    def test_a_series_the_bot_quoted_before_does_not_join(self):
+        # no rule admits it now because a decision took it out (KXEIACRUDEW,
+        # cut by Jack 11/19): a join does not undo it
+        self.D["days"] = {"2026-11-18": {"m": {"KXZQSHAPEONE-26NOV18-T5": [0.2, 0.0, 1.0]}}}
+        enrolled, review = ieo.enroll_new_series(self.client, dry=False, dash_get=self.dash_get)
+        self.assertEqual([x for x, _w, _s in enrolled], ["KXZQSHAPETWO"])
+        rows = {x: w for x, w, _sample in review}
+        self.assertEqual(rows["KXZQSHAPEONE"],
+                         f"{self.WHY}; shape: the bot quoted it before (to 2026-11-18) and no "
+                         f"rule admits it now: a decision took it out, which this does not undo")
+        self.assertFalse(os.path.exists(self.imm.shape_auto_path()))
+
+    def test_no_dashboard_no_join(self):
+        enrolled, review = ieo.enroll_new_series(self.client, dry=False, dash_get=lambda: None)
+        self.assertEqual(enrolled, [])
+        rows = {x: w for x, w, _sample in review}
+        for x in ("KXZQSHAPEONE", "KXZQSHAPETWO"):
+            self.assertEqual(rows[x], f"{self.WHY}; shape: no dashboard read, so whether the bot "
+                                      f"quoted it before is not known: asked again next run")
+        self.assertEqual(self.merged, [])
+
+
 if __name__ == "__main__":
     unittest.main()

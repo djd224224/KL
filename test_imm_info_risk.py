@@ -277,8 +277,8 @@ class TestClassify(unittest.TestCase):
 
     def test_the_verdict_carries_its_word_and_source(self):
         v = ir.classify({"title": "Will X run?", "category": "Elections"}, [RUN], [], "KXRUN")
-        self.assertEqual((v["word"], v["source"], v["v"]), ("run for", "2026-12-02 ONE PERSON DECIDES",
-                                                            ir.VERSION))
+        self.assertEqual((v["word"], v["source"], v["v"], v["rules"]),
+                         ("run for", "2026-12-02 ONE PERSON DECIDES", ir.VERSION, ir.RULES))
 
 
 class TestSweep(unittest.TestCase):
@@ -345,6 +345,38 @@ class TestSweep(unittest.TestCase):
         self.assertEqual((calls, sorted(v)), (["KXS0", "KXS1"], ["KXS0", "KXS1"]))
         self.assertTrue(ir.due({"v": ir.VERSION - 1, "at": ir._iso(self.NOW)}, self.NOW))
         self.assertTrue(ir.due(None, self.NOW))
+
+    def test_a_verdict_read_under_other_rules_is_read_again_first(self):
+        # the classes changed since (RULES): due at once, read as a new series
+        # is -- ahead of the stale few a run, behind a brand new series
+        cur = {"v": ir.VERSION, "rules": ir.RULES, "shape": {}, "title": "t",
+               "verdict": "open", "at": ir._iso(self.NOW)}
+        old = dict(cur, rules="0123456789ab")
+        stale = dict(cur, at=ir._iso(self.NOW - 30 * 86400))
+        self.assertFalse(ir.outdated(cur))
+        self.assertTrue(ir.outdated(old) and ir.due(old, self.NOW))
+        self.assertTrue(ir.due(stale, self.NOW) and not ir.outdated(stale))
+        calls = []
+
+        def read(s):
+            calls.append(s)
+            return self.terms["KXGDP"]
+        v, _, _ = ir.sweep(None, ["KXNEW", "KXOLD", "KXSTALE", "KXCUR"],
+                           verdicts={"KXOLD": old, "KXSTALE": stale, "KXCUR": cur},
+                           now=self.NOW, max_new=2, max_recheck=0, terms=read)
+        self.assertEqual(calls, ["KXNEW", "KXOLD"])
+        self.assertEqual(v["KXOLD"]["rules"], ir.RULES)
+
+    def test_the_fingerprint_follows_the_classes(self):
+        self.assertRegex(ir.RULES, r"^[0-9a-f]{12}$")
+        self.assertEqual(ir._rules_id(), ir.RULES)
+        classes = ir.HOLD_CLASSES
+        try:
+            ir.HOLD_CLASSES = classes + (("a new kind", __import__("re").compile("zq"), "test"),)
+            self.assertNotEqual(ir._rules_id(), ir.RULES)
+        finally:
+            ir.HOLD_CLASSES = classes
+        self.assertEqual(ir._rules_id(), ir.RULES)
 
 
 class TestFiles(unittest.TestCase):
@@ -628,6 +660,41 @@ class TestHoldReason(unittest.TestCase):
             self.bot._sweep_hold[key] = self.NOW + 600
             self.assertEqual(self.bot.hold_reason(self.T, self.NOW), "the toxic-flow halt")
 
+
+
+class TestShape(unittest.TestCase):
+    """P2's enroll by shape (2026-12-03): each verdict carries the series'
+    SHAPE -- category, contract, settlement sources, frequency, strike types."""
+
+    SE = {"category": "Economics", "frequency": "weekly", "title": "Crude stocks",
+          "contract_url": "https://kalshi-public-docs.s3.amazonaws.com/regulatory/product-"
+                          "certifications/EIA.pdf",
+          "settlement_sources": [{"name": "EIA", "url": "https://eia.gov"}, {"name": "  "},
+                                 "not a source"]}
+    MS = [{"title": "Crude above 420?", "strike_type": "greater"},
+          {"title": "Crude 410-420?", "strike_type": "between"}, {"title": "x", "strike_type": None}]
+
+    def test_shape_of_reads_kalshis_terms(self):
+        self.assertEqual(ir.shape_of(self.SE, self.MS),
+                         {"category": "Economics", "contract": "EIA", "sources": ["EIA"],
+                          "frequency": "weekly", "strikes": ["between", "greater"]})
+        self.assertEqual(ir.shape_of({}, []), {"category": "", "contract": "", "sources": [],
+                                               "frequency": "", "strikes": []})
+
+    def test_the_sweep_stores_the_shape(self):
+        now = datetime(2026, 12, 4, 15, tzinfo=timezone.utc).timestamp()
+        verdicts, _held, _opened = ir.sweep(None, ["KXEIATEST"], {}, now=now,
+                                            terms=lambda s_: (self.SE, self.MS, []))
+        self.assertEqual(verdicts["KXEIATEST"]["shape"]["contract"], "EIA")
+        self.assertEqual(verdicts["KXEIATEST"]["shape"]["strikes"], ["between", "greater"])
+
+    def test_a_verdict_read_before_shapes_is_due_again(self):
+        now = datetime(2026, 12, 4, 15, tzinfo=timezone.utc).timestamp()
+        v = {"v": ir.VERSION, "rules": ir.RULES, "at": ir._iso(now), "title": "x",
+             "verdict": "open"}
+        self.assertTrue(ir.due(v, now))
+        v["shape"] = ir.shape_of(self.SE, self.MS)
+        self.assertFalse(ir.due(v, now))
 
 if __name__ == "__main__":
     unittest.main()

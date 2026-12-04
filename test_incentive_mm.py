@@ -57198,3 +57198,152 @@ class TestEndorsementBlock(unittest.TestCase):
         with mock.patch.object(imm, "ENDORSE_BLOCK", False):
             self.assertFalse(imm.endorsement_series("KXMACRONENDORSE27"))
             self.assertFalse(imm.endorsement_title("Politics", "Will Trump endorse Netanyahu?"))
+
+
+class TestQuoteTrialsAndShapeJoin(unittest.TestCase):
+    """P2 of the hand-intervention study (Jack 2026-12-03, "build P2, 4, 6").
+    QUOTE TRIALS: a series the family watch calls QUOTE / QUOTE WITH CARE is
+    quoted at x1 on the open-scan graduates' guard set, behind the open scan's
+    two realtime-risk rules. ENROLL BY SHAPE: a series of a listed family's
+    exact shape takes that sibling's guard set while the sibling is listed."""
+
+    T = "KXQTRIALA-27JAN31-T5"
+
+    def setUp(self):
+        overrides = dict(imm.SERIES_OVERRIDES)
+
+        def reset():
+            imm.SERIES_OVERRIDES.clear()
+            imm.SERIES_OVERRIDES.update(overrides)
+            imm.QUOTE_TRIAL_SERIES.clear()
+            imm._quote_trials_state["mtime"] = 0.0
+            imm.SHAPE_AUTO_SERIES.clear()
+            imm._shape_auto_state["mtime"] = 0.0
+            for p in (imm.quote_trials_path(), imm.shape_auto_path()):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        reset()
+        self.addCleanup(reset)
+
+    def _trials(self, series):
+        with open(imm.quote_trials_path(), "w", encoding="utf-8") as f:
+            json.dump({"series": series}, f)
+        imm._quote_trials_state["mtime"] = 0.0
+        return imm.load_quote_trials()
+
+    def _shapes(self, series):
+        with open(imm.shape_auto_path(), "w", encoding="utf-8") as f:
+            json.dump({"series": series}, f)
+        imm._shape_auto_state["mtime"] = 0.0
+        return imm.load_shape_auto_series()
+
+    def test_an_on_trial_is_quoted_at_x1_on_the_trial_guard_set(self):
+        a = IncentiveMarketMaker._allowed
+        self.assertNotIn("run-logs", imm.quote_trials_path())          # the sandbox's file
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertFalse(a(self.T))
+        n = self._trials({"KXQTRIALA": {"call": "QUOTE", "state": "on", "sources": []},
+                          "KXQTRIALB": {"call": "QUOTE", "state": "stopped"},
+                          "KXQTRIALMENTION": {"state": "on"},           # a mention book
+                          "KXCPIQTRIAL": {"state": "on"},               # the .*CPI.* pattern
+                          "notaseries": {"state": "on"}})
+        self.assertEqual(n, 1)
+        self.assertEqual(set(imm.QUOTE_TRIAL_SERIES), {"KXQTRIALA"})
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertTrue(a(self.T))
+            self.assertFalse(a("KXQTRIALB-27JAN31-T5"))
+            self.assertIn("QUOTE trial (quote_trials.json)", IncentiveMarketMaker.admission_paths(self.T))
+        imm.ensure_family_override("KXQTRIALA")
+        arch = imm.SERIES_OVERRIDES[imm.SCAN_GRADUATE_ARCHETYPE]
+        # the graduates' guard set, never the archetype's family size
+        self.assertEqual(imm.series_override("KXQTRIALA"), dataclasses.replace(arch, size_mult=None))
+        self.assertTrue(imm.quote_trial_rules("KXQTRIALA"))
+        self.assertEqual(imm.event_top_n_for("KXQTRIALA"),
+                         imm._scaled_top_n(imm.SCAN_GRADUATE_EVENT_TOP_N))
+        # x1: every hour of a week, a Saturday, and out of the base size split test
+        for h in range(24 * 7):
+            self.assertEqual(imm._hour_window_mult("KXQTRIALA", utc(2026, 11, 30) + timedelta(hours=h)),
+                             1.0, h)
+        sat = utc(2026, 12, 5, 17)                                     # Saturday noon ET
+        with mock.patch.object(imm, "SAT_SIZE_MULT", 2.0):
+            self.assertEqual(imm.saturday_size_mult("KXQTRIALA", sat), 1.0)
+            self.assertEqual(imm.saturday_size_mult("KXQTRIALB", sat), 2.0)   # not a member
+        self.assertIsNone(imm.size_test_arm("KXQTRIALA"))
+        self.assertEqual(imm.load_quote_trials(), 0)                    # mtime-gated
+        with mock.patch.object(imm, "QUOTE_TRIALS", False), \
+                mock.patch.object(imm, "ALLOWLIST_ONLY", True):         # the kill switch
+            self.assertFalse(a(self.T))
+            self.assertFalse(imm.quote_trial_rules("KXQTRIALA"))
+
+    def test_a_trial_market_takes_the_open_scans_realtime_rules(self):
+        self._trials({"KXQTRIALA": {"state": "on", "sources": ["kalshi https://kalshi.com/"]}})
+        live = {"state": "on", "sources": ["espn https://www.espn.com/"]}
+        dated = _meta(ticker=self.T, event_ticker="KXQTRIALA-27JAN31", series="KXQTRIALA",
+                      cutoff=utc(2027, 1, 31, 5), open_time=utc(2026, 12, 1),
+                      close_time=utc(2027, 2, 1), program_start=utc(2026, 12, 1),
+                      program_end=utc(2027, 2, 1))
+        self.assertIsNone(imm.quote_trial_screen(dated))
+        undated = dataclasses.replace(dated, cutoff=None)
+        self.assertEqual(imm.quote_trial_screen(undated), "trial_undated")
+        with mock.patch.object(imm, "SCAN_REQUIRE_DATED", False):     # the scan's own knob
+            self.assertIsNone(imm.quote_trial_screen(undated))
+        self.assertEqual(imm.quote_trial_screen(dated, {"state": "on"}), "trial_sources_unknown")
+        # a live feed: out while the reward window covers the resolution (prong B)
+        self.assertEqual(imm.quote_trial_screen(dated, live), "trial_live_source")
+        early = dataclasses.replace(dated, program_end=utc(2026, 12, 5))
+        self.assertIsNone(imm.quote_trial_screen(early, live))
+        # ... and on a categorical, whatever its window: the open scan's 'shape'
+        # rule kept those out of it (KXLLM1's leaderboard, 12/04)
+        cat = dataclasses.replace(early, ticker="KXQTRIALA-27JAN31-GOOG")
+        self.assertEqual(imm.quote_trial_screen(cat, live), "trial_live_source")
+        self.assertIsNone(imm.quote_trial_screen(cat))                 # no live feed: quotable
+        with mock.patch.object(imm, "SCAN_REQUIRE_NUMERIC", False):    # the scan's own knob
+            self.assertIsNone(imm.quote_trial_screen(cat, live))
+        self.assertTrue(imm.scan_numeric_strike(self.T))
+        self.assertFalse(imm.scan_numeric_strike("KXQTRIALA-27JAN31-GOOG"))
+        self.assertTrue(imm.scan_numeric_strike("KXQTRIALA-27JAN31-GOOG", "greater"))
+        self.assertEqual(imm.scan_shape_reason("KXQTRIALA-27JAN31-GOOG"), "shape")
+        self.assertIsNone(imm.scan_shape_reason(self.T))
+        # _screen reads them for a trial market only, and a member is not kept on them
+        bot = IncentiveMarketMaker(client=None, live=False)
+        now = utc(2026, 12, 4, 15)
+        self.assertIsNone(bot._screen(dated, now))
+        self.assertEqual(bot._screen(undated, now), "trial_undated")
+        self.assertEqual(bot._screen(undated, now, member=True), "trial_undated")
+        for r in ("trial_undated", "trial_live_source", "trial_sources_unknown"):
+            self.assertIn(r, imm.STICKY_DEATH_REASONS)
+        other = dataclasses.replace(undated, ticker="KXQTRIALC-27JAN31-T5",
+                                    event_ticker="KXQTRIALC-27JAN31", series="KXQTRIALC")
+        self.assertIsNone(bot._screen(other, now))
+
+    def test_a_series_joined_by_its_shape_takes_its_listed_siblings_guard_set(self):
+        a = IncentiveMarketMaker._allowed
+        sib, new = "KXQSHAPESIB", "KXQSHAPENEW"
+        sib_ov = imm.SeriesOverride(safe_join=True, min_est_per_day=0.0, max_position=123.0)
+        imm.SERIES_OVERRIDES[sib] = sib_ov
+        self.assertNotIn("run-logs", imm.shape_auto_path())
+        with mock.patch.object(imm, "EXTRA_ALLOW_SERIES", set(imm.EXTRA_ALLOW_SERIES) | {sib}), \
+                mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertFalse(a(new + "-27JAN31-T5"))
+            n = self._shapes({new: {"sibling": sib},
+                              "KXQSHAPENOSIB": {},                       # no sibling
+                              "KXQSHAPESELF": {"sibling": "KXQSHAPESELF"},
+                              "KXQSHAPECHAIN": {"sibling": new},         # a member as sibling
+                              "KXQSHAPEMENTION": {"sibling": sib},       # a mention book
+                              "KXQSHAPEX": {"sibling": "KXCPIQ"}})       # a blocked sibling
+            self.assertEqual(n, 1)
+            self.assertEqual(imm.SHAPE_AUTO_SERIES, {new: sib})
+            self.assertTrue(a(new + "-27JAN31-T5"))
+            self.assertIn("shape join (shape_auto_series.json)",
+                          IncentiveMarketMaker.admission_paths(new + "-27JAN31-T5"))
+            imm.ensure_family_override(new)
+            self.assertIs(imm.SERIES_OVERRIDES[new], sib_ov)             # the sibling's own
+            self.assertEqual(self._shapes({new: {"sibling": sib}}), 0)   # the same members
+            with mock.patch.object(imm, "SHAPE_AUTO", False):           # the kill switch
+                self.assertFalse(a(new + "-27JAN31-T5"))
+        # the sibling's list no longer takes it: neither is the member taken
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertFalse(imm.shape_auto_series(new))
+            self.assertFalse(a(new + "-27JAN31-T5"))

@@ -89,6 +89,7 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
@@ -96,6 +97,7 @@ import imm_quote_gaps  # noqa: F401  (launcher env, then incentive_mm)
 import incentive_mm as imm
 import imm_earnings_overrides as ieo
 import imm_info_risk  # the info-risk gate (2026-12-03)
+import imm_quote_trials as qtr  # QUOTE trials (P2, 2026-12-03)
 import imm_feed_audit as ifa
 import imm_rows
 import imm_upcoming  # fetch_upcoming_raw: the UPCOMING PROGRAMS research targets
@@ -789,10 +791,16 @@ def owner_of(series: str) -> Tuple[str, bool]:
             return (f"out of the Politics family as news-driven "
                     f"({ev.get('why') or ev.get('source')})", False)
     named = next((why for p, why in OWNER_PREFIXES if s.startswith(p)), "")
-    # exact-series cuts ("KXLOLTEEMO-") too, via series_blocklisted (2026-11-01)
+    # exact-series cuts ("KXLOLTEEMO-") too, via series_blocklisted (2026-11-01);
+    # and the bot's own block on its family probe "<series>-X" (2026-12-04):
+    # the name patterns (.*CPI.*, the headcount words), the event patterns,
+    # the company-KPI and Carbon Arc cuts -- KXCPI was called QUOTE here while
+    # its pattern kept it out (the QUOTE trials' dry run)
     blocked = getattr(imm, "series_blocklisted", None)
+    probe = getattr(getattr(imm, "IncentiveMarketMaker", None), "_blocked", None)
     if (blocked(s) if blocked else
-            any(s.startswith(p) for p in getattr(imm, "SERIES_BLOCKLIST_PREFIXES", ()))):
+            any(s.startswith(p) for p in getattr(imm, "SERIES_BLOCKLIST_PREFIXES", ()))) \
+            or (probe is not None and probe(f"{s}-X")):
         return named or "blocklisted in incentive_mm.py", bool(named)
     if any(s.startswith(p) for p in getattr(imm, "SCAN_EXCLUDE_PREFIXES", ())):
         return named or "the bot's scan leaves these out on purpose", bool(named)
@@ -904,6 +912,12 @@ def info_risk_weekly(progs: Dict[str, dict], state: dict, dry: bool,
     per_day = imm_info_risk.pools_per_day(progs)
     subject, body = imm_info_risk.weekly_body(imm_info_risk.load_verdicts(),
                                               imm_info_risk.load_keeps(), per_day, now_ts)
+    # THE WEEK'S YOUR CALL ITEMS (P2, 2026-12-03: "What stays yours: YOUR CALL
+    # items come to you as one weekly list"): parked by park_new_calls
+    yc = state.get("your_calls") or {}
+    if yc:
+        subject += f"; YOUR CALL {len(yc)}"
+        body += "\n\n" + your_calls_text(yc, per_day)
     log("[WATCH] info-risk Monday list:\n" + body)
     if not dry:
         if imm.Alerter("IMM-INFORISK", live=True).send_message(body, subject) is False:
@@ -912,7 +926,23 @@ def info_risk_weekly(progs: Dict[str, dict], state: dict, dry: bool,
             return None
         state["info_risk_weekly_at"] = datetime.fromtimestamp(
             time.time() if now_ts is None else now_ts, timezone.utc).isoformat()
+        state["your_calls"] = {}
     return subject
+
+
+def your_calls_text(yc: Dict[str, dict], per_day: Dict[str, float]) -> str:
+    """The Monday list's YOUR CALL section: each new family the watch would
+    not call for you this week, biggest pool first."""
+    lines = [f"YOUR CALL ({len(yc)}): new paying families the watch could not call for you "
+             f"this week (they come here once a week instead of one email each). Tell "
+             f"Claude \"enroll KXFOO\" or \"leave KXFOO out\".", ""]
+    for s_ in sorted(yc, key=lambda x: (-per_day.get(x, 0.0), x)):
+        e = yc[s_]
+        pd = per_day.get(s_, 0.0)
+        lines.append(f"- {s_}: {e.get('title') or ''} -- {e.get('why') or ''}"
+                     + (f"; programs pay ${pd:,.0f}/day" if pd > 0
+                        else "; no program running now"))
+    return "\n".join(lines)
 
 
 def quote_call(key: str, it: dict, track: Dict[str, dict]) -> Tuple[str, str]:
@@ -1088,6 +1118,323 @@ def model_gap_call(g: dict, track: Dict[str, dict]) -> Tuple[str, str]:
                 + rec_txt)
     return ("QUOTE WITH CARE", "the bot quotes it now without the model's protection: "
                                "make the fix, or block it until then" + rec_txt)
+
+
+# QUOTE TRIALS (P2 of the hand-intervention study, Jack 2026-12-03: "a QUOTE
+# or QUOTE WITH CARE call that passes P1 is enrolled at x1. It gets its own
+# loss budget and a 14-day readout in the morning email"; imm_quote_trials
+# keeps the file, the score, the stop and the card). Every paying series no
+# rule admits -- the alerted backlog too, not only a new one -- gets the call
+# the alert would give it (quote_call, once a TRIAL_RECALL_H per series): a
+# QUOTE, or a QUOTE WITH CARE outside the mention branch (mentions keep their
+# own live gates), that the bot never quoted (imm_quote_trials.quoted_series:
+# one it quoted and no rule admits now was taken out by a decision, which a
+# trial does not undo), with the info-risk gate not holding it on a current
+# read (trial_verdict), is enrolled --
+# when the bot would quote it: its admission (trial_admits) and, on at least
+# one paying market, the trial's realtime screens (imm.quote_trial_screen: a
+# stand-down guard, no live feed over its resolution or on a categorical;
+# trial_screen). At most
+# TRIAL_MAX_ON trials are inside their 14-day read at once, so a burst of new
+# families is trialled a few at a time, each on its own budget; a trial past
+# its read keeps quoting and frees its slot. With no slot free nothing is
+# called, and the biggest pools are asked first when one frees. The budget is
+# checked every TRIAL_BUDGET_EVERY_H off the dashboard. A stopped trial is
+# never re-enrolled by itself. IMM_QUOTE_TRIALS=0: none.
+TRIAL_RECALL_H = 24.0
+TRIAL_BUDGET_EVERY_H = float(os.environ.get("IMM_QUOTE_TRIAL_BUDGET_EVERY_H", "2"))
+TRIAL_MAX_ON = int(os.environ.get("IMM_QUOTE_TRIAL_MAX_ON", "10"))
+TRIAL_META_DAYS = 7.0
+TRIAL_CALLS = ("QUOTE", "QUOTE WITH CARE")
+
+
+def trial_item(client, series: str, verdicts: Dict[str, dict], state: dict,
+               now_ts: float) -> dict:
+    """{"title", "category", "frequency"} for the call: the info-risk
+    verdict's title and shape when it has them, else Kalshi's /series record
+    (cached TRIAL_META_DAYS in the watch state); {} when unread."""
+    v = verdicts.get(series) or {}
+    sh = v.get("shape") or {}
+    if v.get("title") and sh:
+        return {"title": str(v["title"]), "category": str(sh.get("category") or ""),
+                "frequency": str(sh.get("frequency") or "")}
+    cache = state.setdefault("trial_meta", {})
+    c = cache.get(series)
+    if c and now_ts - float(c.get("at") or 0) < TRIAL_META_DAYS * 86400:
+        return {k: str(c.get(k) or "") for k in ("title", "category", "frequency")}
+    se = ieo.series_meta(client, series)
+    if not se:
+        return {}
+    c = {"title": str(se.get("title") or ""), "category": str(se.get("category") or ""),
+         "frequency": str(se.get("frequency") or ""),
+         "sources": imm.series_source_blobs(se), "at": now_ts}
+    cache[series] = c
+    return {k: c[k] for k in ("title", "category", "frequency")}
+
+
+def trial_verdict(client, series: str, verdicts: Dict[str, dict], dry: bool,
+                  now_ts: float) -> Optional[dict]:
+    """The series' info-risk verdict as P1 reads it now: the one on file when
+    it is current (imm_info_risk.due: read within the week, under today's
+    rules), else read for this series with the sweep's own read (saved unless
+    dry) and the gate set to it in this process. None when it cannot be read:
+    the call waits for the next run. (12/04: the trials' dry run would have
+    trialled three series P1 now holds, on verdicts read under the rules
+    before.)"""
+    v = verdicts.get(series)
+    if imm_info_risk.due(v, now_ts):
+        try:
+            fresh, _held, _opened = imm_info_risk.run_sweep(client, series=[series], dry=dry,
+                                                            log=log)
+        except Exception as e:                       # noqa: BLE001
+            log(f"[WATCH] ! info-risk read failed for {series} ({e!r})")
+            return None
+        v = fresh.get(series)
+        if imm_info_risk.due(v, now_ts):
+            return None
+        verdicts[series] = v
+        if v.get("verdict") == imm_info_risk.HOLD:
+            imm.INFO_RISK_HELD[series] = v
+        else:
+            imm.INFO_RISK_HELD.pop(series, None)
+    return v
+
+
+def trial_sources(client, series: str, state: dict, now_ts: float) -> Optional[List[str]]:
+    """The series' settlement sources as the open scan reads them
+    (imm.series_source_blobs of Kalshi's /series record), cached
+    TRIAL_META_DAYS with the call's meta in the watch state; None when
+    unread."""
+    cache = state.setdefault("trial_meta", {})
+    c = cache.get(series) or {}
+    if isinstance(c.get("sources"), list) and \
+            now_ts - float(c.get("at") or 0) < TRIAL_META_DAYS * 86400:
+        return list(c["sources"])
+    se = ieo.series_meta(client, series)
+    if not se:
+        return None
+    cache[series] = {"title": str(se.get("title") or ""),
+                     "category": str(se.get("category") or ""),
+                     "frequency": str(se.get("frequency") or ""),
+                     "sources": imm.series_source_blobs(se), "at": now_ts}
+    return list(cache[series]["sources"])
+
+
+def trial_screen(client, series: str, entry: dict, programs: Dict[str, dict], bot,
+                 now: datetime) -> Tuple[int, Counter]:
+    """(how many of the series' open paying markets the bot's trial screens
+    leave quotable, the reasons for the rest): each market built as the
+    refresh builds it (imm_quote_gaps.build_meta, cutoff resolution
+    included) and read by the bot's own imm.quote_trial_screen with `entry`.
+    `programs`: the bot's fetch_programs()."""
+    ms = (client.get("/markets", params={"series_ticker": series, "status": "open",
+                                         "limit": 1000}) or {}).get("markets") or []
+    ok, why = 0, Counter()
+    with as_trial(series, entry):
+        for m in ms:
+            t = str(m.get("ticker") or "")
+            info = programs.get(t)
+            if info is None:
+                continue                     # not paying
+            try:
+                r = imm.quote_trial_screen(imm_quote_gaps.build_meta(bot, t, info, m, now),
+                                           entry)
+            except Exception as e:           # noqa: BLE001
+                r = f"unread ({type(e).__name__})"
+            if r:
+                why[r] += 1
+            else:
+                ok += 1
+    return ok, why
+
+
+@contextmanager
+def as_trial(series: str, entry: Optional[dict] = None):
+    """`series` a QUOTE trial member (with `entry`) while the block runs, as
+    the bot will hold it once the file names it; then put back as it was,
+    the guard set the bot's reads may have given it included."""
+    had, old = series in imm.QUOTE_TRIAL_SERIES, imm.QUOTE_TRIAL_SERIES.get(series)
+    had_ov, old_ov = series in imm.SERIES_OVERRIDES, imm.SERIES_OVERRIDES.get(series)
+    imm.QUOTE_TRIAL_SERIES[series] = dict(entry or {"state": "on"})
+    try:
+        yield
+    finally:
+        if had:
+            imm.QUOTE_TRIAL_SERIES[series] = old
+        else:
+            imm.QUOTE_TRIAL_SERIES.pop(series, None)
+        if had_ov:
+            imm.SERIES_OVERRIDES[series] = old_ov
+        else:
+            imm.SERIES_OVERRIDES.pop(series, None)
+
+
+def trial_admits(series: str, sample: str) -> bool:
+    """Would the bot quote `series` as a QUOTE trial: `sample`, one of its
+    paying markets, admitted with the series a member -- whatever comes
+    before the admission rows (the blocklist and its patterns, a named
+    event's stand-down, a headcount pause, the info-risk gate) still says
+    no. Read in place, then put back."""
+    if not sample:
+        return False
+    with as_trial(series):
+        return bool(imm.IncentiveMarketMaker._allowed(sample))
+
+
+def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
+               dash_get, now_ts: Optional[float] = None,
+               progs: Optional[Dict[str, dict]] = None,
+               make_bot=None) -> Tuple[set, List[str]]:
+    """THE QUOTE TRIALS' pass (see above): (the series on trial now, notes for
+    the log). `dash_get()` returns the dashboard's data object (or None);
+    `progs` the active programs (market ticker -> program row); `make_bot(c)`
+    an offline bot (default: a new one), for the trial screens. The biggest
+    pools are asked first."""
+    if not (qtr.ENABLED and getattr(imm, "QUOTE_TRIALS", False)):
+        return set(), []
+    now_ts = time.time() if now_ts is None else now_ts
+    now = datetime.fromtimestamp(now_ts, timezone.utc)
+    trials = qtr.load(imm.STATUS_DIR)
+    notes: List[str] = []
+    changed = False
+    if any(e.get("state") == "on" for e in trials.values()) and \
+            now_ts - float(state.get("trial_budget_at") or 0) >= TRIAL_BUDGET_EVERY_H * 3600:
+        D = dash_get()
+        if D is None:
+            notes.append("! QUOTE trials: no dashboard, the budgets are not checked this run")
+        else:
+            for s_ in qtr.budget_stops(D, trials, now):
+                notes.append(f"QUOTE trial stopped {s_}: {trials[s_]['stopped_why']}")
+                changed = True
+            state["trial_budget_at"] = now_ts
+    calls = state.setdefault("trial_calls", {})
+    due = [s_ for s_ in sorted(not_allowed, key=lambda x: (-float(not_allowed[x] or 0), x))
+           if s_ not in trials
+           and now_ts - float((calls.get(s_) or {}).get("at") or 0) >= TRIAL_RECALL_H * 3600]
+    running = sum(1 for e in trials.values() if qtr.in_read(e, now))
+    room = TRIAL_MAX_ON - running
+    if due and room <= 0:
+        notes.append(f"QUOTE trials: {running} inside their {qtr.READ_DAYS}-day read (max "
+                     f"{TRIAL_MAX_ON}); {len(due)} series wait to be called")
+        due = []
+    track: Dict[str, dict] = {}
+    verdicts: Dict[str, dict] = {}
+    quoted: Dict[str, str] = {}
+    if due:
+        D = dash_get()
+        if D is None:
+            notes.append("! QUOTE trials: no dashboard (no family records), no calls this run")
+            due = []
+        else:
+            track = family_track(D)
+            quoted = qtr.quoted_series(D)
+            verdicts = imm_info_risk.load_verdicts()
+    paying: Dict[str, List[str]] = {}
+    for t in sorted(progs or {}):
+        paying.setdefault(imm.series_of(t), []).append(t)
+    box: Dict[str, object] = {}
+
+    def screen_bot():
+        if "bot" not in box:
+            box["bot"] = make_bot(client) if make_bot else imm.IncentiveMarketMaker(
+                client, live=False)
+            box["programs"] = box["bot"].fetch_programs() or {}
+        return box["bot"], box["programs"]
+    for s_ in due:
+        if room <= 0:
+            notes.append(f"QUOTE trials: {TRIAL_MAX_ON} inside their read; the rest wait")
+            break
+        it = trial_item(client, s_, verdicts, state, now_ts)
+        if not it:
+            continue                         # unread: asked again next run
+        if it["category"] == "Mentions" or "MENTION" in s_:
+            call, why = "MENTION", "a mention: its own live gates, never a trial"
+        elif info_risk_hold(s_) is not None:
+            call, why = "DON'T QUOTE", "the info-risk gate holds it"
+        else:
+            call, why = quote_call(f"new:{s_}", dict(it), track)
+            if call in TRIAL_CALLS and s_ in quoted:
+                call, why = "OUT", qtr.quoted_why(quoted[s_])
+                notes.append(f"QUOTE trial not started {s_}: {why}")
+            elif call in TRIAL_CALLS:
+                # a trial passes P1 on its CURRENT read: read now when the one
+                # on file is not (trial_verdict)
+                if trial_verdict(client, s_, verdicts, dry, now_ts) is None:
+                    continue                 # P1 could not read it: asked again next run
+                if info_risk_hold(s_) is not None:
+                    call, why = "DON'T QUOTE", "the info-risk gate holds it (read now)"
+        if call in TRIAL_CALLS and not trial_admits(s_, (paying.get(s_) or [""])[0]):
+            call, why = "OUT", "the bot would not quote it as a trial (a block or a pause)"
+        entry = {}
+        if call in TRIAL_CALLS:
+            src = trial_sources(client, s_, state, now_ts)
+            if src is None:
+                continue                     # unread: asked again next run
+            entry = {"call": call, "why": why, "title": it["title"],
+                     "category": it["category"], "since": now.isoformat(timespec="seconds"),
+                     "budget": qtr.LOSS_USD, "sources": src, "state": "on"}
+            try:
+                bot, programs = screen_bot()
+                n_ok, whys = trial_screen(client, s_, entry, programs, bot, now)
+            except Exception as e:           # noqa: BLE001
+                notes.append(f"! QUOTE trial screen failed for {s_} ({e!r}); asked again "
+                             f"next run")
+                continue
+            if not n_ok:
+                call, why = "OUT", ("none of its paying markets passes the trial's realtime "
+                                    "screens (" + (", ".join(f"{n} {r}" for r, n in
+                                                             whys.most_common())
+                                                   or "no open paying market") + ")")
+                notes.append(f"QUOTE trial not started {s_}: {why}")
+        calls[s_] = {"call": call, "at": now_ts}
+        if call not in TRIAL_CALLS:
+            continue
+        trials[s_] = entry
+        room -= 1
+        changed = True
+        notes.append(f"QUOTE trial on {s_} ({it['title']}) [{call}: {why}]")
+    for s_ in [x for x in calls if x not in not_allowed and x not in trials]:
+        calls.pop(s_, None)                  # a rule admits it now, or it stopped paying
+    meta_cache = state.get("trial_meta") or {}
+    for s_ in [x for x in meta_cache if x not in not_allowed]:
+        meta_cache.pop(s_, None)
+    if changed and not dry:
+        qtr.save(imm.STATUS_DIR, trials)
+        imm.load_quote_trials()
+    return {x for x, e in trials.items() if e.get("state") == "on"}, notes
+
+
+def park_new_calls(due: List[Tuple[str, dict, float]], on_trial: set,
+                   track: Dict[str, dict], state: dict, calls_ok: bool = True,
+                   now_ts: Optional[float] = None) -> Tuple[List[Tuple[str, dict, float]],
+                                                            List[str]]:
+    """What leaves the alert email (P2, 2026-12-03): a new family on a QUOTE
+    trial (its card is in the 7am email), and one whose call is YOUR CALL
+    ("YOUR CALL items come to you as one weekly list": state["your_calls"],
+    sent with the Monday list) -- except a weather series, sent on first
+    sight whatever its call (Jack 2026-10-31). Without the family records
+    (calls_ok False: no dashboard) nothing is parked as YOUR CALL: that call
+    would only mean "no record read". (the items to email, notes)."""
+    keep, notes = [], []
+    yc = state.setdefault("your_calls", {})
+    at = datetime.fromtimestamp(time.time() if now_ts is None else now_ts,
+                                timezone.utc).isoformat(timespec="seconds")
+    for key, it, dark in due:
+        if not key.startswith("new:"):
+            keep.append((key, it, dark))
+            continue
+        s_ = key[4:]
+        if s_ in on_trial:
+            notes.append(f"{s_}: on a QUOTE trial, not emailed (its card is in the 7am email)")
+            continue
+        call, why = quote_call(key, it, track)
+        if calls_ok and call == "YOUR CALL" and not it.get("always"):
+            yc[s_] = {"title": it.get("title") or "", "why": why, "est": it.get("est"),
+                      "at": at}
+            notes.append(f"{s_}: YOUR CALL, left to the Monday list ({why})")
+            continue
+        keep.append((key, it, dark))
+    return keep, notes
 
 
 def _now_line(key: str, label: str, st: Optional[dict], dark_s: float,
@@ -2551,9 +2898,16 @@ def main(argv=None) -> int:
     client = ieo.build_client()
     summary = []
     new_state_series: List[Tuple[str, str]] = []   # for pass 6's calendar check
+    # the dashboard, read once a run and only when wanted
+    dash_box: Dict[str, object] = {}
+
+    def dash_get():
+        if "D" not in dash_box:
+            dash_box["D"] = load_dashboard()
+        return dash_box["D"]
     if not args.no_enroll:
         try:
-            enrolled, review = ieo.enroll_new_series(client, dry=args.dry)
+            enrolled, review = ieo.enroll_new_series(client, dry=args.dry, dash_get=dash_get)
             for s, why, sample in enrolled:
                 log(f"[WATCH] enrolled {s} [{why}] e.g. {sample}")
             new_state_series = [(s, sample) for s, why, sample in enrolled
@@ -2628,15 +2982,26 @@ def main(argv=None) -> int:
                 state["baseline_not_allowed"] = sorted(audit["not_allowed"])
                 state["baseline_at"] = datetime.now(timezone.utc).isoformat()
             baseline = set(state["baseline_not_allowed"])
-            items = gap_items(progs, gaps, audit["not_allowed"], baseline, targets)
-            hold_researched(items, targets, state, time.time())
-            # one offline bot for the upcoming verdicts and the estimates
+            # one offline bot for the trial screens, the upcoming verdicts and
+            # the estimates
             bots: Dict[str, object] = {}
 
             def make_bot(c):
                 if "bot" not in bots:
                     bots["bot"] = _estimator(c)
                 return bots["bot"]
+            on_trial: set = set()
+            try:
+                on_trial, tnotes = trial_pass(client, audit["not_allowed"], state, args.dry,
+                                              dash_get, progs=progs, make_bot=make_bot)
+                for n in tnotes:
+                    log(f"[WATCH] {n}")
+                if on_trial:
+                    summary.append(f"QUOTE trials on {len(on_trial)}")
+            except Exception as e:
+                log(f"[WATCH] ! QUOTE trial pass failed: {e!r}")
+            items = gap_items(progs, gaps, audit["not_allowed"], baseline, targets)
+            hold_researched(items, targets, state, time.time())
             n_up = 0
             try:
                 up_items = upcoming_alert_items(client, upcoming, progs, targets, state,
@@ -2668,14 +3033,22 @@ def main(argv=None) -> int:
             due, state["items"] = due_alerts(state.get("items") or {}, items, time.time())
             if due:
                 describe(client, due)
-                D = load_dashboard()
-                subject, body = alert_body(due, quote_state_of(D), family_track(D))
-                log("[WATCH] alert:\n" + body)
+                D = dash_get()
+                track = family_track(D)
+                new_due = {k[4:] for k, _, _ in due if k.startswith("new:")}
+                due, parked = park_new_calls(due, on_trial, track, state,
+                                             calls_ok=D is not None)
+                for n in parked:
+                    log(f"[WATCH] {n}")
+                if due:
+                    subject, body = alert_body(due, quote_state_of(D), track)
+                    log("[WATCH] alert:\n" + body)
+                    if not args.dry:
+                        imm.Alerter("IMM-WATCH", live=True).send_message(body, subject)
                 if not args.dry:
-                    imm.Alerter("IMM-WATCH", live=True).send_message(body, subject)
-                    # a new family is sent once, then joins the baseline
-                    state["baseline_not_allowed"] = sorted(
-                        baseline | {k[4:] for k, _, _ in due if k.startswith("new:")})
+                    # a new family is sent (or parked) once, then joins the baseline
+                    state["baseline_not_allowed"] = sorted(baseline | new_due)
+            dash_box.clear()
             summary.append(f"tracking {len(items)} ({n_up} upcoming), alerted {len(due)}")
         except Exception as e:
             log(f"[WATCH] ! alert pass failed: {e!r}")

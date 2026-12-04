@@ -34,6 +34,8 @@ make new ones.
     python imm_info_risk.py --sweep [--dry]     # every programmed series -> the verdict file
     python imm_info_risk.py --held              # the series held now, with their $/day
 """
+import hashlib
+import inspect
 import json
 import os
 import re
@@ -323,7 +325,8 @@ def classify(series: dict, markets: List[dict], events: List[dict],
 
     def out(verdict, kind, why, word=None, source=""):
         return {"verdict": verdict, "kind": kind, "why": why, "word": word, "source": source,
-                "window": window, "numeric": numeric, "category": cat, "v": VERSION}
+                "window": window, "numeric": numeric, "category": cat, "v": VERSION,
+                "rules": RULES}
 
     # MENTIONS: words said at a broadcast (open; the mention families' own
     # gates), unless the series is a window with no broadcast
@@ -420,6 +423,41 @@ def classify(series: dict, markets: List[dict], events: List[dict],
     return out(OPEN, "event", "no one person or office decides it")
 
 
+def _rules_id() -> str:
+    """THE RULES' FINGERPRINT (2026-12-04): the source of classify and of every
+    helper it calls, every pattern and word list of the module, and the hold
+    classes, hashed. A verdict read under other rules is outdated: due at once
+    and read as a new series is (sweep), so a change to the classes reaches
+    every series within a few watch runs with nothing to bump by hand. (12/04:
+    the six classes the QUOTE trials' dry run added left VERSION 1 as it was,
+    so 12/03's open verdicts for them would have stood a week.)"""
+    g = globals()
+    parts, seen, todo = [], set(), ["classify"]
+    while todo:
+        name = todo.pop()
+        f = g.get(name)
+        if name in seen or not inspect.isfunction(f):
+            continue
+        seen.add(name)
+        parts.append(inspect.getsource(f))
+        codes = [f.__code__]
+        while codes:                         # nested functions (out) too
+            c = codes.pop()
+            todo.extend(c.co_names)
+            codes.extend(x for x in c.co_consts if inspect.iscode(x))
+    for k in sorted(g):
+        v = g[k]
+        if isinstance(v, re.Pattern):
+            parts.append(f"{k}:{v.pattern}:{v.flags}")
+        elif isinstance(v, (tuple, frozenset, set)) and v and all(isinstance(x, str) for x in v):
+            parts.append(f"{k}:{sorted(v)!r}")
+    parts.append(repr([(label, rx.pattern, src) for label, rx, src in HOLD_CLASSES]))
+    return hashlib.sha1("\n".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+RULES = _rules_id()
+
+
 # ---------------------------------------------------------------- reading terms
 def read_terms(series: str, get=None) -> Tuple[dict, List[dict], List[dict]]:
     """Kalshi's series, up to 100 of its open markets (else its newest) and 10
@@ -438,19 +476,39 @@ def read_terms(series: str, get=None) -> Tuple[dict, List[dict], List[dict]]:
     return se, ms, evs
 
 
+def shape_of(series: dict, markets: List[dict]) -> dict:
+    """The series' SHAPE (P2, Jack 2026-12-03: "a new series whose category,
+    settlement source and strike structure match an enrolled family joins
+    it"): Kalshi's category, contract (its certification PDF's name), the
+    names of its settlement sources, its frequency and its markets' strike
+    types. Stored with each verdict; imm_shape_join compares them."""
+    contract = str(series.get("contract_url") or "").rsplit("/", 1)[-1]
+    if contract.lower().endswith(".pdf"):
+        contract = contract[:-4]
+    sources = sorted({str(x.get("name") or "").strip()
+                      for x in (series.get("settlement_sources") or [])
+                      if isinstance(x, dict) and str(x.get("name") or "").strip()})
+    strikes = sorted({str(m.get("strike_type")) for m in markets or [] if m.get("strike_type")})
+    return {"category": series.get("category") or "", "contract": contract,
+            "sources": sources, "frequency": series.get("frequency") or "",
+            "strikes": strikes}
+
+
 def verdict_for(series: str, get=None) -> dict:
     se, ms, evs = read_terms(series, get)
     v = classify(se, ms, evs, series)
     v["title"] = se.get("title")
+    v["shape"] = shape_of(se, ms)
     v["at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return v
 
 
 # ---------------------------------------------------------------- the verdict file
 # {"v": VERSION, "updated_at": iso, "series": {S: verdict}}: each verdict as
-# classify() returns it, plus "title", "at" (read), "first_held" (when it was
-# first held) and "err" (the last failed read, the old verdict kept). The bot
-# reads only "series" -> "verdict" (incentive_mm.load_info_risk).
+# classify() returns it, plus "title", "at" (read), "shape" (shape_of: P2's
+# enroll by shape), "first_held" (when it was first held) and "err" (the last
+# failed read, the old verdict kept). The bot reads only "series" -> "verdict"
+# (incentive_mm.load_info_risk).
 def _imm():
     import incentive_mm as imm      # late: the classifier itself needs no bot
     return imm
@@ -518,11 +576,18 @@ def _ts(iso) -> Optional[float]:
         return None
 
 
+def outdated(v: Optional[dict]) -> bool:
+    """A verdict read under other rules (RULES), another file version, or
+    before verdicts carried a shape (P2, 2026-12-03): read again as a new
+    series is."""
+    return not v or v.get("v") != VERSION or v.get("rules") != RULES or "shape" not in v
+
+
 def due(v: Optional[dict], now: float) -> bool:
-    """A series' verdict is due a read: none yet, an old version, or older
+    """A series' verdict is due a read: none yet, outdated (above), or older
     than RECHECK_DAYS (spread over a day by the name, so a file seeded in one
     run is not all re-read in another)."""
-    if not v or v.get("v") != VERSION:
+    if outdated(v):
         return True
     at = _ts(v.get("at"))
     if at is None:
@@ -534,17 +599,20 @@ def due(v: Optional[dict], now: float) -> bool:
 def sweep(get, series: Iterable[str], verdicts: Optional[Dict[str, dict]] = None,
           now: Optional[float] = None, max_new: int = 150, max_recheck: int = 40,
           terms=None) -> Tuple[Dict[str, dict], List[str], List[str]]:
-    """Read the series whose verdict is due (new ones first, up to max_new; then
-    up to max_recheck stale ones) and classify them. Returns (verdicts,
+    """Read the series whose verdict is due (new ones first, then outdated ones
+    -- read under other rules -- up to max_new together; then up to
+    max_recheck stale ones) and classify them. Returns (verdicts,
     newly held, newly open). A failed read keeps the old verdict (a new series
     stays unread: open) and is tried again next run. `terms(series)` replaces
     the Kalshi read (tests, a seed from a cache)."""
     now = time.time() if now is None else now
     verdicts = dict(verdicts if verdicts is not None else load_verdicts())
     fresh = [s for s in series if s not in verdicts]
-    stale = [s for s in series if s in verdicts and due(verdicts[s], now)]
+    redo = [s for s in series if s in verdicts and outdated(verdicts[s])]
+    stale = [s for s in series if s in verdicts and not outdated(verdicts[s])
+             and due(verdicts[s], now)]
     held, opened = [], []
-    for s in fresh[:max_new] + stale[:max_recheck]:
+    for s in (fresh + redo)[:max_new] + stale[:max_recheck]:
         try:
             se, ms, evs = terms(s) if terms else read_terms(s, get)
         except Exception as e:                       # noqa: BLE001
@@ -553,6 +621,7 @@ def sweep(get, series: Iterable[str], verdicts: Optional[Dict[str, dict]] = None
             continue
         v = classify(se, ms, evs, s)
         v["title"] = se.get("title")
+        v["shape"] = shape_of(se, ms)
         v["at"] = _iso(now)
         old = verdicts.get(s) or {}
         if v["verdict"] == HOLD:

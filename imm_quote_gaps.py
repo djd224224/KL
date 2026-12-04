@@ -161,8 +161,10 @@ ARCHIVE_DIR = os.environ.get("IMM_GAPS_ARCHIVE_DIR") or imm.STATUS_DIR
 
 # _screen verdicts that mean "genuinely unquotable now" — excluded entirely
 # rather than listed as opportunities (matches STICKY_DEATH_REASONS + no_target).
+# A QUOTE trial's realtime screens too (2026-12-04): the trial's own rule.
 DEAD_REASONS = frozenset(
-    {"cutoff", "no_event_window", "closing", "program_over", "no_target"})
+    {"cutoff", "no_event_window", "closing", "program_over", "no_target",
+     "trial_undated", "trial_live_source", "trial_sources_unknown"})
 
 
 def _f(v) -> float:

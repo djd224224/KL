@@ -62,6 +62,15 @@ DECISIONS: Dict[str, Tuple[str, str]] = {
     "no_event_window": ("no event window on file (a broadcast or close time)",
                         "put its start on file: python imm_earnings_overrides.py --set EVENT "
                         "\"YYYY-MM-DDTHH:MM:00-05:00\""),
+    "trial_undated": ("a QUOTE trial with no stand-down guard: no day in its ticker, no "
+                      "occurrence, no start on file (the open scan's rule)",
+                      "put its start on file: python imm_earnings_overrides.py --set EVENT "
+                      "\"YYYY-MM-DDTHH:MM:00-05:00\""),
+    "trial_live_source": ("a QUOTE trial settled on a live feed: its reward window covers its "
+                          "resolution, or it is a categorical",
+                          "none (your 2026-09-24 live-feed rule)"),
+    "trial_sources_unknown": ("a QUOTE trial whose settlement sources were never read",
+                              "none: the family watch reads them when it enrolls a trial"),
     "closing": ("it closes within its series' minimum hours", "none: closing"),
     "program_over": ("its program ended", "none: nothing left to earn"),
     "gb_no_read": ("its GasBuddy fair has no fresh read", "none: relights on the next read"),

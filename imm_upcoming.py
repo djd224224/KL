@@ -80,7 +80,12 @@ STRUCTURAL = frozenset({"extreme_mid"})
 DEAD_AT_START = {"cutoff": "cutoff at or before the start",
                  "no_event_window": "no event date (config gap)",
                  "closing": "closes too soon after the start",
-                 "program_over": "program over", "no_target": "no target"}
+                 "program_over": "program over", "no_target": "no target",
+                 # a QUOTE trial's realtime screens (2026-12-04)
+                 "trial_undated": "a QUOTE trial with no stand-down guard",
+                 "trial_live_source": "a QUOTE trial on a live feed (over its resolution, "
+                                      "or a categorical)",
+                 "trial_sources_unknown": "a QUOTE trial with its sources unread"}
 
 
 # DELIBERATE STOPS (2026-11-28, Jack: "fix this root issue"). "Cutoff at or

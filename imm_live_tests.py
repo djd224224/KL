@@ -14,6 +14,9 @@ yesterday:
   base size split    x1.5 on the "test" half of the series.
                      imm_size_test_report.score, by ET day, each half against
                      its own 14 days before (family watch pass 7 emails it).
+  QUOTE trials       one card per trial (P2, 2026-12-03): a new family the
+                     family watch called QUOTE, quoted at x1 on its own loss
+                     budget, read at day 14 (imm_quote_trials.card).
 
 Each card: the status (RUNNING to the test's last day, then the verdict its
 own rule set in advance), the day of the test, the result in $/day with its
@@ -30,6 +33,7 @@ import json
 import os
 from datetime import date, datetime, timedelta, timezone
 
+import imm_quote_trials
 import imm_tape_ab_report as tape_ab
 from imm_risk_controls import AMBER, GREEN, RED, _bar_html, _esc
 
@@ -227,10 +231,15 @@ def size_card(status_dir: str, now_utc: datetime, D=None):
 
 
 def collect(status_dir: str, now_utc: datetime, D=None) -> list:
-    """The cards of the tests running now, tape A/B first. A test that fails
-    to score gets a one-line error card; nothing here raises. The size test
-    is scored first so its dashboard read is let go before the tape scorer
-    reads the dashboard's mark-outs."""
+    """The cards of the tests running now, tape A/B first, the QUOTE trials
+    last. A test that fails to score gets a one-line error card; nothing here
+    raises. The trials and the size test are scored first so their dashboard
+    read (one, shared) is let go before the tape scorer reads the
+    dashboard's mark-outs."""
+    try:
+        trials, D = imm_quote_trials.cards(status_dir, now_utc, D, load_dashboard)
+    except Exception as e:
+        trials = [_error_card("QUOTE trials", e)]
     try:
         size = size_card(status_dir, now_utc, D)
     except Exception as e:
@@ -240,7 +249,7 @@ def collect(status_dir: str, now_utc: datetime, D=None) -> list:
         tape = tape_card(status_dir, now_utc)
     except Exception as e:
         tape = _error_card("Tape trigger A/B", e)
-    return [c for c in (tape, size) if c]
+    return [c for c in (tape, size) if c] + trials
 
 
 # ---- rendering ------------------------------------------------------------

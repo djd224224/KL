@@ -2051,6 +2051,9 @@ def _hour_window_mult(series: str, now_utc: datetime) -> float:
     # MULT=1 restores the global window for them.
     if not SCAN_HOUR_MULT and series in SCAN_GUARDED_SERIES:
         return 1.0
+    # ...nor a QUOTE trial (2026-12-04): x1, with no measurement behind it yet
+    if globals().get("quote_trial_series", lambda s: False)(series):
+        return 1.0
     mults = global_hour_mults(et.date())
     evening = evening_hour_mults(et.date())
     if not mults and not evening:
@@ -2438,6 +2441,8 @@ def saturday_size_mult(series: str, now_utc: datetime) -> float:
         return 1.0
     if is_daily_series(series) or any(series.startswith(p) for p in SAT_MULT_EXCLUDE):
         return 1.0
+    if globals().get("quote_trial_series", lambda s: False)(series):
+        return 1.0                       # a QUOTE trial is x1 (2026-12-04)
     return gated_sat_mult(et.date()) or SAT_SIZE_MULT
 
 
@@ -2744,6 +2749,9 @@ def size_test_arm(series: str) -> Optional[str]:
         return None
     # ...and the international rain dailies, sized by hand (2026-10-31)
     if rain_daily_intl_series(series):
+        return None
+    # ...and a QUOTE trial, which is x1 (2026-12-04)
+    if globals().get("quote_trial_series", lambda s: False)(series):
         return None
     key = (SIZE_TEST_SALT, series)
     if key not in _size_test_cache:
@@ -4622,6 +4630,9 @@ def event_top_n_for(series: str) -> int:
     if graduate_auto_rules(series):
         # a graduate family member by Kalshi metadata (2026-10-12): the
         # graduates' 3 per event
+        return _scaled_top_n(SCAN_GRADUATE_EVENT_TOP_N)
+    if globals().get("quote_trial_rules", lambda s: False)(series):
+        # a QUOTE trial (2026-12-04): the graduates' 3 per event too
         return _scaled_top_n(SCAN_GRADUATE_EVENT_TOP_N)
     if awards_auto_rules(series):
         if series == GOODREADS_SERIES:
@@ -10772,6 +10783,16 @@ def scan_universe_reason(ticker: str) -> Optional[str]:
     return None
 
 
+def scan_numeric_strike(ticker: str, strike_type: Optional[str] = None) -> bool:
+    """A numeric threshold strike: Kalshi's strike_type is one of the
+    threshold kinds, or the ticker's strike segment reads T286 / B90 / 4.1400
+    / T1.2M (scan_shape_reason's 'shape' test; the QUOTE trials' live-feed
+    screen too)."""
+    parts = ticker.split("-")
+    return strike_type in SCAN_NUMERIC_STRIKE_TYPES or (
+        len(parts) >= 3 and bool(_SCAN_STRIKE_RE.match(parts[-1])))
+
+
 def scan_shape_reason(ticker: str, strike_type: Optional[str] = None,
                       fiscal: bool = False,
                       cutoff_known: bool = False) -> Optional[str]:
@@ -10810,12 +10831,8 @@ def scan_shape_reason(ticker: str, strike_type: Optional[str] = None,
         if not (fiscal and parse_event_month(ticker) is not None) \
                 and not cutoff_known:
             return "undated"
-    if SCAN_REQUIRE_NUMERIC:
-        parts = ticker.split("-")
-        by_type = strike_type in SCAN_NUMERIC_STRIKE_TYPES
-        by_ticker = len(parts) >= 3 and bool(_SCAN_STRIKE_RE.match(parts[-1]))
-        if not (by_type or by_ticker):
-            return "shape"
+    if SCAN_REQUIRE_NUMERIC and not scan_numeric_strike(ticker, strike_type):
+        return "shape"
     return None
 
 
@@ -13886,6 +13903,219 @@ def graduate_auto_rules(series: str) -> bool:
         ov is None or ov == SERIES_OVERRIDES.get(GRADUATE_AUTO_PARENT))
 
 
+# QUOTE TRIALS (2026-12-04, P2 of the hand-intervention study; Jack 2026-12-03
+# "build P2, 4, 6": "a QUOTE or QUOTE WITH CARE call that passes P1 is
+# enrolled at x1. It gets its own loss budget and a 14-day readout in the
+# morning email"). The family watch calls each paying series no rule admits
+# (imm_family_watch.quote_call, where the info-risk gate's DON'T QUOTE comes
+# first) and writes each QUOTE / QUOTE WITH CARE call here: {"series": {S:
+# {"call", "why", "title", "category", "since", "budget", "sources" (its
+# settlement sources as the open scan reads them), "state": "on" |
+# "stopped", "stopped_at", "stopped_why"}}}. Hot-reloaded by mtime at import
+# and every universe refresh. A member "on" is admitted (ADMISSION_PATHS) on
+# the trial guard set -- QUOTE_TRIAL_PARENT, a copy of the open-scan
+# graduates' (safe-join, the scan ladder and caps, no rate bar) at x1, never
+# a family size -- with the graduates' SCAN_GRADUATE_EVENT_TOP_N markets per
+# event, and none of the size-ups: no quiet-hours, evening or Saturday
+# multiplier, out of the base size split test (a series' own stand-down hours
+# still apply). Each of its markets also passes the open scan's
+# realtime-risk rules (quote_trial_screen, in _screen): it has a stand-down
+# guard, and no live settlement feed covers its resolution or settles it as a
+# categorical. The watch never trials a series the bot quoted before (a
+# decision took it out: imm_quote_trials.quoted_series). The watch stops a
+# trial whose loss since its start reaches its budget (imm_quote_trials
+# .LOSS_USD, IMM_QUOTE_TRIAL_LOSS_USD: rewards + fills, marked):
+# it leaves the book and its positions ride; a stopped trial is never
+# enrolled again by the watch. IMM_QUOTE_TRIALS=0 takes every trial out
+# (positions ride).
+QUOTE_TRIALS = os.environ.get("IMM_QUOTE_TRIALS", "1") == "1"
+QUOTE_TRIALS_FILE = "quote_trials.json"                 # in STATUS_DIR
+# the members' guard set: a key only, no such Kalshi series
+QUOTE_TRIAL_PARENT = "KXQUOTETRIAL"
+SERIES_OVERRIDES[QUOTE_TRIAL_PARENT] = replace(
+    SERIES_OVERRIDES[SCAN_GRADUATE_ARCHETYPE], size_mult=None)
+QUOTE_TRIAL_SERIES: Dict[str, dict] = {}                # series -> its "on" entry
+_quote_trials_state = {"mtime": 0.0}
+
+
+def quote_trials_path() -> str:
+    return os.path.join(STATUS_DIR, QUOTE_TRIALS_FILE)
+
+
+def load_quote_trials() -> int:
+    """Re-read QUOTE_TRIALS_FILE when it changed; members changed, else 0.
+    Only an entry in state "on" is a member. Refuses mention books and
+    blocklisted series."""
+    try:
+        mtime = os.path.getmtime(quote_trials_path())
+    except OSError:
+        return 0
+    if mtime == _quote_trials_state["mtime"]:
+        return 0
+    _quote_trials_state["mtime"] = mtime
+    try:
+        with open(quote_trials_path(), encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except (OSError, ValueError) as e:
+        log(f"[IMM] ! quote trials file unreadable: {e}")
+        return 0
+    fresh: Dict[str, dict] = {}
+    for s, e in (data.get("series") or {}).items():
+        s = str(s).strip()
+        if not isinstance(e, dict) or str(e.get("state") or "") != "on":
+            continue
+        if not s.startswith("KX") or "MENTION" in s:
+            continue
+        if any(s.startswith(p) for p in SERIES_BLOCKLIST_PREFIXES) \
+                or series_pattern_blocked(s):
+            log(f"[IMM] ! refused blocklisted series in quote trials: {s}")
+            continue
+        fresh[s] = dict(e)
+    changed = len(set(fresh) ^ set(QUOTE_TRIAL_SERIES))
+    QUOTE_TRIAL_SERIES.clear()
+    QUOTE_TRIAL_SERIES.update(fresh)
+    if changed:
+        log(f"[IMM] quote trials: {len(fresh)} on ({changed} changed)")
+    return changed
+
+
+def quote_trial_series(series: str) -> bool:
+    """A QUOTE trial member (QUOTE_TRIALS_FILE, state "on"); nothing while
+    IMM_QUOTE_TRIALS=0."""
+    return QUOTE_TRIALS and series in QUOTE_TRIAL_SERIES
+
+
+def quote_trial_rules(series: str) -> bool:
+    """A trial member on the trial guard set (or not yet inherited, before
+    the refresh's ensure_family_override)."""
+    ov = SERIES_OVERRIDES.get(series)
+    return quote_trial_series(series) and (
+        ov is None or ov == SERIES_OVERRIDES.get(QUOTE_TRIAL_PARENT))
+
+
+def quote_trial_screen(meta, entry: Optional[dict] = None) -> Optional[str]:
+    """THE TRIALS' REALTIME SCREENS (2026-12-04): the open scan's rules for
+    realtime risk (NO CATEGORY BAN, Jack 2026-09-06: "watch out for adverse
+    selection and realtime risk") on a trial market, which is quoted as a scan
+    candidate is: on no fair model and no hand dating. None = quotable; else
+    _screen's reason:
+      trial_undated          no stand-down guard -- no cutoff from its ticker's
+                             day, Kalshi's occurrence or a start on file -- so
+                             quoting it would quote straight through whatever
+                             resolves it (scan_shape_reason's 'undated';
+                             IMM_SCAN_REQUIRE_DATED=0 waives it for both)
+      trial_sources_unknown  the entry names no settlement sources (the family
+                             watch reads them at enrollment): fail closed
+      trial_live_source      a settlement source is a live feed
+                             (SCAN_LIVE_SOURCE_KEYWORDS) and either the reward
+                             window covers the market's resolution
+                             (live_reward_overlaps: the live-feed rule's prongs
+                             A and B, Jack 2026-09-24) or the strike is no
+                             numeric threshold (scan_numeric_strike): a
+                             categorical on a live feed -- a leaderboard --
+                             jumps on every update, which the scan's 'shape'
+                             rule kept out of it (KXLLM1: LM Arena, makers
+                             -24.7c/ct in the 2 min after an update, 9/27)
+    `entry`: the series' QUOTE_TRIAL_SERIES entry by default; the family watch
+    passes the one it is about to write."""
+    e = entry if entry is not None else (QUOTE_TRIAL_SERIES.get(meta.series) or {})
+    if SCAN_REQUIRE_DATED and meta.cutoff is None:
+        return "trial_undated"
+    sources = e.get("sources")
+    if not isinstance(sources, list):
+        return "trial_sources_unknown"
+    if sources_are_live(sources) and (live_reward_overlaps(meta) or (
+            SCAN_REQUIRE_NUMERIC and not scan_numeric_strike(meta.ticker))):
+        return "trial_live_source"
+    return None
+
+
+# ENROLL BY SHAPE (2026-12-04, P2: "a new series whose category, settlement
+# source and strike structure match an enrolled family joins it. It inherits
+# the family's fair value, dating, size, caps, release pause and correlated
+# group"). The new-series pass (imm_earnings_overrides.enroll_new_series ->
+# imm_shape_join) writes here a paying series no rule takes whose SHAPE --
+# Kalshi's category, contract, settlement sources, frequency and strike
+# types, as the info-risk sweep reads them -- is exactly that of a family
+# admitted by a LIST (the hand list, the enroller file, the hand prefixes):
+# every listed sibling of that shape on one guard set, no sibling admitted by
+# a RULE (a rule that left the series out decided it), and none of the
+# sibling's name-keyed rules missing for the series (imm_shape_join.rule_gaps:
+# every *_series predicate and series set, the hour and Saturday sizes, a
+# correlated group -- such a family needs its rule widened instead). The file:
+# {"series": {S: {"sibling", "shape", "title", "since"}}}, hot-reloaded by
+# mtime at import and every refresh. A member is admitted while its sibling's
+# list still admits the sibling, and takes the sibling's own guard set
+# (ensure_family_override): its size, caps, price band, cutoff and release
+# guard rules. The release pause follows its rules' sources, as for any
+# series. A finecon sibling's match joins the finecon group's file instead.
+# IMM_SHAPE_AUTO=0 takes every member out (positions ride).
+SHAPE_AUTO = os.environ.get("IMM_SHAPE_AUTO", "1") == "1"
+SHAPE_AUTO_FILE = "shape_auto_series.json"              # in STATUS_DIR
+SHAPE_AUTO_SERIES: Dict[str, str] = {}                  # series -> its sibling
+_shape_auto_state = {"mtime": 0.0}
+
+
+def shape_auto_path() -> str:
+    return os.path.join(STATUS_DIR, SHAPE_AUTO_FILE)
+
+
+def _shape_ok_name(s: str) -> bool:
+    return s.startswith("KX") and "MENTION" not in s \
+        and not any(s.startswith(p) for p in SERIES_BLOCKLIST_PREFIXES) \
+        and not series_pattern_blocked(s)
+
+
+def load_shape_auto_series() -> int:
+    """Re-read SHAPE_AUTO_FILE when it changed; members changed, else 0.
+    Refuses mention books, blocklisted names (either side), a sibling that is
+    itself a member, and an entry without a sibling."""
+    try:
+        mtime = os.path.getmtime(shape_auto_path())
+    except OSError:
+        return 0
+    if mtime == _shape_auto_state["mtime"]:
+        return 0
+    _shape_auto_state["mtime"] = mtime
+    try:
+        with open(shape_auto_path(), encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except (OSError, ValueError) as e:
+        log(f"[IMM] ! shape auto file unreadable: {e}")
+        return 0
+    rows = data.get("series") or {}
+    fresh: Dict[str, str] = {}
+    for s, e in rows.items():
+        s = str(s).strip()
+        sib = str((e or {}).get("sibling") or "").strip() if isinstance(e, dict) else ""
+        if not sib or sib == s or sib in rows or not _shape_ok_name(s) \
+                or not _shape_ok_name(sib):
+            log(f"[IMM] ! shape auto {s}: refused (sibling {sib!r})")
+            continue
+        fresh[s] = sib
+    changed = sum(1 for s in set(fresh) | set(SHAPE_AUTO_SERIES)
+                  if fresh.get(s) != SHAPE_AUTO_SERIES.get(s))
+    SHAPE_AUTO_SERIES.clear()
+    SHAPE_AUTO_SERIES.update(fresh)
+    if changed:
+        log(f"[IMM] shape auto series: {len(fresh)} joined ({changed} changed)")
+    return changed
+
+
+def shape_sibling_listed(sibling: str) -> bool:
+    """The sibling is admitted by a list still: the hand list, the enroller
+    file or a hand prefix."""
+    return sibling in ALLOW_SERIES or sibling in EXTRA_ALLOW_SERIES \
+        or any(sibling.startswith(p) for p in ALLOW_SERIES_PREFIXES)
+
+
+def shape_auto_series(series: str) -> bool:
+    """A member joined by its shape whose sibling's list still admits it;
+    nothing while IMM_SHAPE_AUTO=0."""
+    sib = SHAPE_AUTO_SERIES.get(series) if SHAPE_AUTO else None
+    return bool(sib) and shape_sibling_listed(sib)
+
+
 # MENTIONS BY KALSHI CATEGORY (Jack 2026-10-13: "build 3 Mentions as
 # auto-family (but dont include things like KXTRUMPSAY / -COMPANY / -MONTH
 # that require it's own rules and run a week or month with no broadcast to
@@ -14746,6 +14976,8 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("AS test", lambda s, t: bool(astest_new_series(s)) and bool(astest_pick_event_ok(t))),
     ("road race", lambda s, t: bool(marathon_series(s))),
     ("Zillow home auto", lambda s, t: bool(home_auto_allowed(s))),
+    ("QUOTE trial (quote_trials.json)", lambda s, t: bool(quote_trial_series(s))),
+    ("shape join (shape_auto_series.json)", lambda s, t: bool(shape_auto_series(s))),
     ("hand prefix (ALLOW_SERIES_PREFIXES)",
      lambda s, t: any(s.startswith(p) for p in ALLOW_SERIES_PREFIXES)),
 )
@@ -14779,6 +15011,8 @@ def reload_hot_files(now_utc: Optional[datetime] = None, client=None,
     load_graduate_auto_series()   # graduate families by metadata (2026-10-12)
     load_mention_auto_series()    # single-event mentions by category (2026-10-13)
     load_politics_auto_series()   # the politics family by category (2026-11-06)
+    load_quote_trials()           # the family watch's QUOTE trials (2026-12-04)
+    load_shape_auto_series()      # series joined by their shape (2026-12-04)
     load_named_event_news()       # named events' news stand-downs (2026-12-02)
     load_info_risk()              # the info-risk gate's verdicts + keeps (2026-12-03)
     load_election_dates_extra()   # hot-reloaded rows (2026-10-07)
@@ -15977,12 +16211,25 @@ FAMILY_OVERRIDE_PARENTS = (
     # awards by Kalshi tag (2026-10-12): the awards rule set, see
     # AWARDS_EXTRA_FILE; last, so a family named above keeps its own
     ("predicate", awards_extra_series, AWARDS_AUTO_PARENT),
+    # QUOTE trials (2026-12-04): the graduates' guard set at x1, see
+    # QUOTE_TRIALS_FILE
+    ("predicate", quote_trial_series, QUOTE_TRIAL_PARENT),
 )
 _family_override_warned: Set[str] = set()
 
 
 def ensure_family_override(series: str) -> None:
     if series in SERIES_OVERRIDES:
+        return
+    sib = SHAPE_AUTO_SERIES.get(series) if SHAPE_AUTO else None
+    if sib and shape_sibling_listed(sib):
+        # ENROLL BY SHAPE (2026-12-04): the sibling's own guard set -- its
+        # own entry, or the one its family gave it; none when it has none
+        ensure_family_override(sib)
+        ov = SERIES_OVERRIDES.get(sib)
+        if ov is not None:
+            SERIES_OVERRIDES[series] = ov
+            log(f"[IMM] {series}: family override inherited from {sib} (its shape)")
         return
     for kind, pat, parent in FAMILY_OVERRIDE_PARENTS:
         if kind == "prefix":
@@ -16768,7 +17015,11 @@ STICKY_DEATH_REASONS = frozenset(
      # OpenRouter market share (2026-10-01): the same, for its 3 per event
      "share_no_read", "share_fair",
      # a HAND STOP (MARKET_STOP_FILE, 2026-12-03): out until its "until"
-     "hand_stop"})
+     "hand_stop",
+     # a QUOTE trial's realtime screens (quote_trial_screen, 2026-12-04): no
+     # guard, a live feed over its resolution or on a categorical, or its
+     # sources unread
+     "trial_undated", "trial_live_source", "trial_sources_unknown"})
 
 # THE BOT YIELDS TO THE HUMAN (user decision 2026-07-11). Jack trades some
 # mention markets by hand on the same account. If the account's position on a
@@ -19311,6 +19562,8 @@ load_awards_extra_series()     # awards by Kalshi tag (beside the election file)
 load_graduate_auto_series()    # graduate families by Kalshi metadata (ditto)
 load_mention_auto_series()     # single-event mentions by Kalshi category (ditto)
 load_politics_auto_series()    # the politics family by Kalshi category (ditto)
+load_quote_trials()            # the family watch's QUOTE trials (2026-12-04)
+load_shape_auto_series()       # series joined by their shape (2026-12-04)
 load_info_risk()               # the info-risk gate's verdicts + keeps (2026-12-03)
 
 
@@ -47913,6 +48166,11 @@ class IncentiveMarketMaker:
         if meta.cutoff is None and \
                 any(meta.series.endswith(suf) for suf in ALLOW_SERIES_SUFFIXES):
             return "no_event_window"
+        # a QUOTE TRIAL market (2026-12-04): the open scan's realtime-risk rules
+        if quote_trial_rules(meta.series):
+            _trial_why = quote_trial_screen(meta)
+            if _trial_why:
+                return _trial_why
         ov = series_override(meta.series)
         if ov and ov.cutoff_from_close_min is not None and meta.close_time is None:
             return "no_event_window"   # close-anchored series with no close time
