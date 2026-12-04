@@ -5,7 +5,8 @@
     "item = the name in the market's rules ('Ungraded Price of the <item> on Collectr'); a mismatch stands the event aside.",
     "tcgplayer_id = Collectr's catalog id = TCGplayer's product id. printing = TCGplayer pricepoints printingType (Foil for holo cards, Normal for sealed).",
     "kind = card | sealed (picks the model's drift and sigma). Re-read on change: no bot restart needed.",
-    "New month: python pokemon_fair.py --suggest lists TCGplayer candidates for the unmapped events; check the strike against the item's price at listing."
+    "New month: python pokemon_fair.py --suggest lists TCGplayer candidates for the unmapped events; check the strike against the item's price at listing.",
+    "Since Dec 2026 the rules name items '<name> #<number> (<Collectr set>, <printing>)' (Holofoil -> Foil, Normal -> Normal). Collectr lags TCGplayer's market price by ~2-4 days, so a strike can sit a few % off TCGplayer at listing on a moving item."
   ],
   "events": {
     "KXPOKEMON-26OCTCHA": {
@@ -63,6 +64,188 @@
       "kind": "sealed",
       "product": "30th Celebration Pokemon Center Elite Trainer Box, ME: 30th Celebration",
       "verified": "2026-10-03: the set's only Pokemon Center ETB on TCGplayer (exact name); market 295.73 vs the 313.44 strike"
+    },
+    "KXPOKEMON-26DEC151ULTCO": {
+      "item": "151 Ultra-Premium Collection (SV: 151, Normal)",
+      "tcgplayer_id": 502005,
+      "printing": "Normal",
+      "kind": "sealed",
+      "product": "151 Ultra-Premium Collection, SV: Scarlet & Violet 151",
+      "verified": "2026-12-04: TCGplayer #502005 market 807.04 vs the 790.82 strike (+2.0%); November settled 779.02"
+    },
+    "KXPOKEMON-26DEC30TCELPO": {
+      "item": "30th Celebration Pokemon Center Elite Trainer Box (30th Celebration, Normal)",
+      "tcgplayer_id": 704144,
+      "printing": "Normal",
+      "kind": "sealed",
+      "product": "30th Celebration Pokemon Center Elite Trainer Box, ME: 30th Celebration",
+      "verified": "2026-12-04: TCGplayer #704144 market 261.32 vs the 265.31 strike (-1.5%); November settled 255.32"
+    },
+    "KXPOKEMON-26DECASCHEREL": {
+      "item": "Ascended Heroes Elite Trainer Box (Ascended Heroes, Normal)",
+      "tcgplayer_id": 668496,
+      "printing": "Normal",
+      "kind": "sealed",
+      "product": "Ascended Heroes Elite Trainer Box, ME: Ascended Heroes",
+      "verified": "2026-12-04: TCGplayer #668496 market 128.26 vs the 126.87 strike (+1.1%); November settled 125.67"
+    },
+    "KXPOKEMON-26DECASCHERPO": {
+      "item": "Ascended Heroes Pokemon Center Elite Trainer Box (Exclusive) (Ascended Heroes, Normal)",
+      "tcgplayer_id": 668497,
+      "printing": "Normal",
+      "kind": "sealed",
+      "product": "Ascended Heroes Pokemon Center Elite Trainer Box (Exclusive), ME: Ascended Heroes",
+      "verified": "2026-12-04: TCGplayer #668497 market 297.67 vs the 299.28 strike (-0.5%); November settled 296.0"
+    },
+    "KXPOKEMON-26DECBLOWATPR": {
+      "item": "Blooming Waters Premium Collection (Miscellaneous Cards & Products, Normal)",
+      "tcgplayer_id": 609597,
+      "printing": "Normal",
+      "kind": "sealed",
+      "product": "Blooming Waters Premium Collection, SV: Scarlet & Violet 151",
+      "verified": "2026-12-04: TCGplayer #609597 market 314.64 vs the 313.38 strike (+0.4%); November settled 305.88; Collectr files it under Miscellaneous Cards & Products, TCGplayer under SV 151 -- the only product of that name"
+    },
+    "KXPOKEMON-26DECBUL": {
+      "item": "Bulbasaur #037 (Mega Evolution Promos, Holofoil)",
+      "tcgplayer_id": 684461,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Bulbasaur - 037, ME: Mega Evolution Promo",
+      "verified": "2026-12-04: TCGplayer #684461 market 18.58 vs the 18.18 strike (+2.2%); November settled 17.95"
+    },
+    "KXPOKEMON-26DECCELULTPR": {
+      "item": "Celebrations Ultra Premium Collection (Celebrations, Normal)",
+      "tcgplayer_id": 245140,
+      "printing": "Normal",
+      "kind": "sealed",
+      "product": "Celebrations Ultra-Premium Collection, Celebrations",
+      "verified": "2026-12-04: TCGplayer #245140 market 1026.20 vs the 1104.70 strike (-7.4%); November settled 1131.94; real sales 985-1005 on 12/02-03 plus two 500s (look bogus)"
+    },
+    "KXPOKEMON-26DECCHA2FD": {
+      "item": "Charmander #038 (Mega Evolution Promos, Holofoil)",
+      "tcgplayer_id": 684462,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Charmander - 038, ME: Mega Evolution Promo",
+      "verified": "2026-12-04: TCGplayer #684462 market 21.65 vs the 21.58 strike (+0.3%); November settled 21.69"
+    },
+    "KXPOKEMON-26DECCHA5D7": {
+      "item": "Charizard #4/102 (30th Celebration: Classic Collection, Holofoil)",
+      "tcgplayer_id": 714372,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Charizard - 4/102, ME: 30th Celebration Classic Collection",
+      "verified": "2026-12-04: TCGplayer #714372 market 138.96 vs the 136.21 strike (+2.0%); November settled 132.96"
+    },
+    "KXPOKEMON-26DECCHAEX": {
+      "item": "Charizard ex #199/165 (SV: 151, Holofoil)",
+      "tcgplayer_id": 517045,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Charizard ex - 199/165, SV: Scarlet & Violet 151",
+      "verified": "2026-12-04: TCGplayer #517045 market 293.15 vs the 291.99 strike (+0.4%); November settled 288.86"
+    },
+    "KXPOKEMON-26DECFIRPARIL": {
+      "item": "First Partner Illustration Collection (Series 1) (First Partner Collection 2026, Normal)",
+      "tcgplayer_id": 673436,
+      "printing": "Normal",
+      "kind": "sealed",
+      "product": "First Partner Illustration Collection (Series 1), First Partner Collection 2026",
+      "verified": "2026-12-04: TCGplayer #673436 market 51.36 vs the 52.34 strike (-1.9%); November settled 53.03"
+    },
+    "KXPOKEMON-26DECGENCOSHO": {
+      "item": "Gengar (Cosmos Holo) (EB Games Exclusive) #050/088 (Miscellaneous Cards & Products, Holofoil)",
+      "tcgplayer_id": 686505,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Gengar (Cosmos Holo) (EB Games Exclusive), Miscellaneous Cards & Products",
+      "verified": "2026-12-04: TCGplayer #686505 market 164.67 vs the 164.67 strike (+0.0%); November settled 164.67"
+    },
+    "KXPOKEMON-26DECMEGCHAXE579": {
+      "item": "Mega Charizard X ex #023 (Mega Evolution Promos, Holofoil)",
+      "tcgplayer_id": 659612,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Mega Charizard X ex - 023, ME: Mega Evolution Promo",
+      "verified": "2026-12-04: TCGplayer #659612 market 22.73 vs the 23.00 strike (-1.2%); November settled 23.05"
+    },
+    "KXPOKEMON-26DECMEGCHAXEC41": {
+      "item": "Mega Charizard X ex Ultra Premium Collection (Miscellaneous Cards & Products, Normal)",
+      "tcgplayer_id": 654213,
+      "printing": "Normal",
+      "kind": "sealed",
+      "product": "Mega Charizard X ex Ultra Premium Collection, Miscellaneous Cards & Products",
+      "verified": "2026-12-04: TCGplayer #654213 market 216.43 vs the 217.76 strike (-0.6%); November settled 207.53"
+    },
+    "KXPOKEMON-26DECMEGRAYEX3F0": {
+      "item": "Mega Rayquaza ex #138/103 (Delta Reign, Holofoil)",
+      "tcgplayer_id": 728061,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Mega Rayquaza ex - 138/103, ME06: Delta Reign",
+      "verified": "2026-12-04: TCGplayer #728061 market 296.12 vs the 302.80 strike (-2.2%); November settled n/a"
+    },
+    "KXPOKEMON-26DECMEGRAYEX448": {
+      "item": "Mega Rayquaza ex #141/103 (Delta Reign, Holofoil)",
+      "tcgplayer_id": 728062,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Mega Rayquaza ex - 141/103, ME06: Delta Reign",
+      "verified": "2026-12-04: TCGplayer #728062 market 211.22 vs the 211.33 strike (-0.1%); November settled n/a"
+    },
+    "KXPOKEMON-26DECMEWEX0AF": {
+      "item": "Mew ex #158/128 (30th Celebration, Holofoil)",
+      "tcgplayer_id": 696688,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Mew ex - 158/128, ME: 30th Celebration",
+      "verified": "2026-12-04: TCGplayer #696688 market 36.66 vs the 32.25 strike (+12.8%); November settled 31.53; the strike is TCGplayer's 11/28 bucket (32.26): Collectr lags ~4 days, TCGplayer rose since"
+    },
+    "KXPOKEMON-26DECMEWEXA13": {
+      "item": "Mewtwo ex #157/128 (30th Celebration, Holofoil)",
+      "tcgplayer_id": 696687,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Mewtwo ex - 157/128, ME: 30th Celebration",
+      "verified": "2026-12-04: TCGplayer #696687 market 26.22 vs the 23.42 strike (+11.3%); November settled 23.29; Collectr lags ~4 days, TCGplayer rose since"
+    },
+    "KXPOKEMON-26DECPERORDBO": {
+      "item": "Perfect Order Booster Box (Perfect Order, Normal)",
+      "tcgplayer_id": 672394,
+      "printing": "Normal",
+      "kind": "sealed",
+      "product": "Perfect Order Booster Box, ME03: Perfect Order",
+      "verified": "2026-12-04: TCGplayer #672394 market 173.66 vs the 167.97 strike (+3.3%); November settled 168.6"
+    },
+    "KXPOKEMON-26DECPERORDPO": {
+      "item": "Perfect Order Pokemon Center Elite Trainer Box (Perfect Order, Normal)",
+      "tcgplayer_id": 672404,
+      "printing": "Normal",
+      "kind": "sealed",
+      "product": "Perfect Order Pokemon Center Elite Trainer Box, ME03: Perfect Order",
+      "verified": "2026-12-04: TCGplayer #672404 market 110.43 vs the 109.87 strike (+0.5%); November settled 106.44"
+    },
+    "KXPOKEMON-26DECPIKEX109": {
+      "item": "Pikachu ex - 109 (30th Celebration) #109 (Mega Evolution Promos, Holofoil)",
+      "tcgplayer_id": 713256,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Pikachu ex - 109 (30th Celebration), ME: Mega Evolution Promo",
+      "verified": "2026-12-04: TCGplayer #713256 market 24.03 vs the 24.48 strike (-1.9%); November settled 24.82"
+    },
+    "KXPOKEMON-26DECSQU": {
+      "item": "Squirtle #039 (Mega Evolution Promos, Holofoil)",
+      "tcgplayer_id": 684463,
+      "printing": "Foil",
+      "kind": "card",
+      "product": "Squirtle - 039, ME: Mega Evolution Promo",
+      "verified": "2026-12-04: TCGplayer #684463 market 20.63 vs the 20.48 strike (+0.7%); November settled 19.94"
     }
+  },
+  "_held": {
+    "_why": "Open events deliberately left unmapped (they stand aside, fail closed). Mapping one is Jack's call.",
+    "KXPOKEMON-26DECMEW514": "Mew #G/RGB (TCGplayer 717608). 2026-12-04: every TCGplayer sale since 12/02 is $765-1,000 on a ~$3,000 card (scam pattern); market price 2,803 vs the 3,290.60 strike and still falling. If TCGplayer purges those sales the price snaps back near the strike; if not it keeps sinking -- the answer is with TCGplayer, not the model.",
+    "KXPOKEMON-26DECMEW785": "Mew #B/RGB (TCGplayer 717609). 2026-12-04: five sales $750-950 since 12/02 on a ~$4,000 card; market price 3,272.69 vs the 4,121.87 strike. Same as MEW514.",
+    "KXPOKEMON-26DECMEW8FE": "Mew #R/RGB (TCGplayer 717607). 2026-12-04: $755-855 sales since 12/02 beside one at $4,300; market price 3,259.54 vs the 4,229.67 strike. Same as MEW514. In the Sep-Nov backtest the Mew RGBs' bids lost 31 of 31 (-20c a contract)."
   }
 }
