@@ -361,7 +361,8 @@ def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
     # sizes its tune rests them at); pinned series / tickers take no tiers. The NEAR group
     # has none.
     for k in ("PVD_SCAN_CHEAP_TIERS", "PVD_SCAN_TIER_SKIP", "PVD_SCAN_PRICE_MIN", "PVD_SCAN_PRICE_MAX",
-              "PVD_SCAN_CUSHION", "PVD_SCAN_FOLLOW_BOOK", "PVD_SCAN_SIDE_CAPS", "PVD_SCAN_SERIES_TIERS"):
+              "PVD_SCAN_CUSHION", "PVD_SCAN_FOLLOW_BOOK", "PVD_SCAN_SIDE_CAPS", "PVD_SCAN_SERIES_TIERS",
+              "PVD_SCAN_SIDE_MULT_FILE", "PVD_SCAN_COST_MULT"):
         env.pop(k, None)
     tune = (w.get("near_tune") or PRESETS["near"]) if group == "near" else (w.get("tune") or [])
     # ...and its quotable sides at the group's own band, cushion and follow-the-book
@@ -389,6 +390,15 @@ def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
     caps = _vals(tune, "--side-cap")
     if caps:
         env["PVD_SCAN_SIDE_CAPS"] = ",".join(caps)
+    # ...and its per-side multiples, so a side is judged at the size the tune rests it (Jack
+    # 2026-12-04: "the scan checks each wave at the size it actually quotes"; pvd_scan.py
+    # SIDE_MULTS / COST_MULTS): --side-mult-file x X a side, --cost-mult as if multiple M
+    smf = _vals(tune, "--side-mult-file")
+    if smf:
+        env["PVD_SCAN_SIDE_MULT_FILE"] = smf[-1]
+    cms = _vals(tune, "--cost-mult")
+    if cms:
+        env["PVD_SCAN_COST_MULT"] = ",".join(cms)
     # SIZE-UP TO THE BAR (the wave's "scan_max_mult", Jack 2026-11-18 "1.5-3x the size"): a
     # market under the bar is judged again at the size the tune's bank step rests it (its
     # --bank-max x --size-mult), then up to scan_max_mult x that; the multiple goes into the

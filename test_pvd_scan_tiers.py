@@ -361,5 +361,88 @@ class UsdPastTheCap(SizeUpToTheBar):
         self.assertEqual((taken[0]["mult"], taken[0]["usd"]), (3.0, 972.0))
 
 
+class TheSidesAtTheirMultiples(SizeUpToTheBar):
+    """Jack 2026-12-04, "the scan checks each wave at the size it actually quotes": the tune
+    rests a side at its --side-mult-file multiple (a cap's N >= 1 too) and a --cost-mult side as
+    if its market's multiple were M, so the bar, the $ max and the collateral count them."""
+    FLAT = dict(BAND_LO=1, BAND_HI=99, WAVE_CUSHION=0, WAVE_FOLLOW_BOOK=True)
+
+    def test_a_side_multiple_counts_in_the_bar(self):
+        # without: under at the bank max (3,000 / 300), clears at x1.5 (4,500 / 450);
+        # both sides x1.5 in the side file: the bank max itself rests 4,500 / 450
+        pd = 1.10 / self.f(4500, 450) * 1.0001
+        taken, _s = self.score(pd, MAX_MULT=2.0, MULT_BASE=300, **self.WAVE)
+        self.assertEqual((taken[0]["mult"], taken[0]["sized"]), (1.5, (4500, 450)))
+        taken, _s = self.score(pd, MAX_MULT=2.0, MULT_BASE=300, SIDE_MULTS={T: (1.5, 1.5)}, **self.WAVE)
+        x = taken[0]
+        self.assertEqual((x["mult"], x["sized"], x["size"], x["bs"], x["as_"]), (1.0, (4500, 450), 200, 200, 200))
+        self.assertAlmostEqual(x["coll"], 4500 * 1 / 100 + 450 * 98 / 100)
+        # another market's side multiple does nothing here
+        taken, _s = self.score(pd, MAX_MULT=2.0, MULT_BASE=300, SIDE_MULTS={"KXFOOPRIMARY-28XX-DEF": (9.0, 9.0)},
+                               **self.WAVE)
+        self.assertEqual(taken[0]["mult"], 1.5)
+
+    def test_the_usd_max_counts_the_side_multiple(self):
+        # x3 at one side multiple = 9,000 / 900 = $972 (UsdPastTheCap); both sides x2: x1.5
+        # rests the same $972 -- the multiple halves, the dollars don't
+        pd = 1.10 / self.f(9000, 900) * 1.0001
+        taken, _s = self.score(pd, MAX_MULT=1.0, MULT_BASE=300, USD_MAX={"KXFOOPRIMARY": 1000.0},
+                               SIDE_MULTS={T: (2.0, 2.0)}, **self.WAVE)
+        self.assertEqual((taken[0]["mult"], taken[0]["sized"], taken[0]["usd"]), (1.5, (9000, 900), 972.0))
+        # at x10 a side the first step (x1.25 = 37,500 / 3,750) already costs $4,050: out
+        pd = 1.10 / self.f(30000, 3000) * 1.0001
+        taken, s = self.score(pd, MAX_MULT=1.0, MULT_BASE=300, USD_MAX={"KXFOOPRIMARY": 1000.0},
+                              SIDE_MULTS={T: (10.0, 10.0)}, **self.WAVE)
+        self.assertEqual((taken, s["skipped"]["under bar"]), ([], 1))
+
+    def test_a_capped_side_rests_its_cap_x_the_side_multiple_and_a_0_stays_0(self):
+        pd = 1.10 / self.f(4500, 450) * 1.0001
+        taken, _s = self.score(pd, SIDE_CAPS=[("ALL", 90.01, 300)], MAX_MULT=2.0, MULT_BASE=300,
+                               SIDE_MULTS={T: (1.5, 1.5)}, **self.WAVE)
+        self.assertEqual((taken[0]["mult"], taken[0]["sized"]), (1.0, (4500, 450)))
+        # an ask capped OFF (0) stays off at any side multiple: judged as with none
+        got = []
+        for sm in ({}, {T: (1.0, 50.0)}):
+            taken, _s = self.score(pd, SIDE_CAPS=[("ALL", 90.01, 0)], MAX_MULT=5.0, MULT_BASE=300,
+                                   SIDE_MULTS=sm, **self.WAVE)
+            got.append([(x["mult"], x["sized"], round(x["coll"], 2)) for x in taken])
+        self.assertEqual(got[0], got[1])
+        self.assertTrue(got[0] and got[0][0][1][1] == 0, got)
+
+    def test_a_cost_multiple_side_rests_as_if_its_multiple_were_m(self):
+        # no tiers: the 1c bid at 200 is under; "5x only on 1c" rests it at 1,000
+        pd = 1.10 / self.f(1000, 200) * 1.0001
+        taken, s = self.score(pd, **self.FLAT)
+        self.assertEqual((taken, s["skipped"]["under bar"]), ([], 1))
+        taken, _s = self.score(pd, COST_MULTS={("KXFOOPRIMARY", "bid"): (1.0, 5.0)}, **self.FLAT)
+        x = taken[0]
+        self.assertEqual((x["mult"], x["sized"], x["tiered"], x["bs"]), (1.0, None, None, 200))
+        self.assertAlmostEqual(x["coll"], 1000 * 1 / 100 + 200 * 98 / 100)
+        # the touch above C, the other side or another series: nothing
+        for cm in ({("KXFOOPRIMARY", "bid"): (0.5, 5.0)}, {("KXFOOPRIMARY", "ask"): (50.0, 5.0)},
+                   {("KXBARPRIMARY", "bid"): (1.0, 5.0)}):
+            taken, _s = self.score(pd, COST_MULTS=cm, **self.FLAT)
+            self.assertEqual(taken, [], cm)
+        # ...and in a size-up it is a floor under the multiple, never on top of it: x1-x5 all
+        # rest 300 x 10 x 5 = 15,000, so 18,000 takes x6 (a product would clear at x1.25)
+        pd = 1.10 / self.f(18000, 300) * 1.0001
+        taken, _s = self.score(pd, MAX_MULT=8.0, MULT_BASE=300, COST_MULTS={("KXFOOPRIMARY", "bid"): (1.0, 5.0)},
+                               SIDE_CAPS=[("ALL", 90.01, 300)], **self.WAVE)
+        self.assertEqual((taken[0]["mult"], taken[0]["sized"]), (6.0, (18000, 300)))
+
+    def test_side_mults_read_as_the_tune_reads_them(self):
+        import json
+        import os
+        import tempfile
+        p = os.path.join(tempfile.mkdtemp(prefix="pvdscan_side_"), "side_mult_w.json")
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump({"_note": "x", "KXA-1": {"bid": 2, "ask": 1.25}, "KXA-2": {"bid": 4.0}, "KXA-3": {"bid": 1},
+                       "KXA-4": {"bid": 0, "ask": None}, "KXA-5": 3}, fh)
+        self.assertEqual(ps.load_side_mults(p), {"KXA-1": (2.0, 1.25), "KXA-2": (4.0, 1.0)})
+        self.assertEqual(ps.load_side_mults(p + ".missing"), {})
+        with mock.patch.dict(os.environ, {"PVD_SIDE_MULT": "0"}):
+            self.assertEqual(ps.load_side_mults(p), {})
+
+
 if __name__ == "__main__":
     unittest.main()

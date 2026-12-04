@@ -890,6 +890,23 @@ class ScanEnvTests(unittest.TestCase):
         _cmd, env = pw.scan_cmd(dict(w, tune=["--bank-size", "200", "--bank-max", "300"]), False)
         self.assertNotIn("PVD_SCAN_USD_MAX", env)
 
+    def test_the_side_and_cost_multiples_reach_the_scan(self):
+        """Jack 2026-12-04: "the scan checks each wave at the size it actually quotes"."""
+        w = {"series": ["KXDPRESPRIMARY", "KXRPRESPRIMARY"], "near": ["KXN"], "since": "2026-11-11T00:00:00Z",
+             "scan_size": 200, "budget": 1000, "relight_carry": False,
+             "tune": ["--bank-size", "200", "--side-mult-file", "s.json", "--cost-mult", "KXRPRESPRIMARY:bid:2:5",
+                      "--cost-mult", "KXDPRESPRIMARY:ask:1:3"]}
+        _cmd, env = pw.scan_cmd(w, False)
+        self.assertEqual((env.get("PVD_SCAN_SIDE_MULT_FILE"), env.get("PVD_SCAN_COST_MULT")),
+                         ("s.json", "KXRPRESPRIMARY:bid:2:5,KXDPRESPRIMARY:ask:1:3"))
+        os.environ["PVD_SCAN_SIDE_MULT_FILE"], os.environ["PVD_SCAN_COST_MULT"] = "x.json", "KXA:bid:1:9"
+        try:                                                    # never inherited
+            _cmd, env = pw.scan_cmd(dict(w, tune=["--bank-size", "200"]), False)
+            self.assertNotIn("PVD_SCAN_SIDE_MULT_FILE", env)
+            self.assertNotIn("PVD_SCAN_COST_MULT", env)
+        finally:
+            del os.environ["PVD_SCAN_SIDE_MULT_FILE"], os.environ["PVD_SCAN_COST_MULT"]
+
     def test_set_scan_usd_max(self):
         with open(os.environ["PVD_WAVES_REGISTRY"], "w", encoding="utf-8") as fh:
             json.dump({"waves": {"w": {"series": ["KXDPRESPRIMARY", "KXRPRESPRIMARY"],

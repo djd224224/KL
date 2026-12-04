@@ -189,6 +189,55 @@ USD_MAX = {s.strip(): float(u) for s, u in (
     p.split(":") for p in os.environ.get("PVD_SCAN_USD_MAX", "").split(",") if p.count(":") == 1)
     if s.strip() and float(u) > 0} if MULT_FILE else {}
 USD_MULT_CEIL = float(os.environ.get("PVD_SCAN_USD_MULT_CEIL", "40") or 40)
+# ...WITH EACH SIDE AT THE SIZE THE TUNE RESTS IT (Jack 2026-12-04: "the scan checks each wave at
+# the size it actually quotes"). Two of the tune's per-side multiples sit on top of the tiers and
+# the market's multiple, and the scan judged without them:
+#   * --side-mult-file (PVD_SCAN_SIDE_MULT_FILE; pvd_waves.py scan_cmd passes it): {ticker: {"bid":
+#     X, "ask": Y}} -- that side rests X x its size, a side cap's N >= 1 at N x X, a 0 stays 0.
+#     w1111-elec2028's D primaries bid x2-9 there (Jack 2026-11-27: "raise bids 2x, asks by 1.25"),
+#     so the 12/04 $1k-a-market size-up above listed bids that rest up to ~$4,200 at the touch.
+#   * --cost-mult SERIES:SIDE:C:M (PVD_SCAN_COST_MULT, comma-joined): a side whose touch costs
+#     <= C c rests as if its market's multiple were M, never below its own (Jack 2026-11-26: "5x
+#     only on 1c though", KXRPRESPRIMARY bids).
+# The bar, the $ max and the collateral count them; PVD_SIDE_MULT=0 / PVD_COST_MULT=0 (the tune's
+# off switches) turn them off here too.
+
+
+def _switched_off(env: str) -> bool:
+    return os.environ.get(env, "1").strip().lower() in ("0", "off", "false", "no")
+
+
+def load_side_mults(path) -> dict:
+    """{ticker: (bid X, ask X)} from a tune --side-mult-file, read as the tune reads it (a side
+    missing, 0 or 1 is x1; a "_" key is a note). Unreadable: none, as the tune rests none."""
+    out: dict = {}
+    if not path or _switched_off("PVD_SIDE_MULT"):
+        return out
+    try:
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh) or {}
+        for k, v in d.items():
+            if str(k).startswith("_") or not isinstance(v, dict):
+                continue
+            xs = tuple(float(v[s]) if v.get(s) is not None and float(v[s]) > 0 else 1.0 for s in ("bid", "ask"))
+            if xs != (1.0, 1.0):
+                out[str(k)] = xs
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+    return out
+
+
+SIDE_MULTS = load_side_mults(os.environ.get("PVD_SCAN_SIDE_MULT_FILE", "").strip() or None)
+COST_MULTS = {} if _switched_off("PVD_COST_MULT") else {
+    (ss.strip(), sd.strip()): (float(cc), float(mm)) for ss, sd, cc, mm in (
+        p.split(":") for p in os.environ.get("PVD_SCAN_COST_MULT", "").split(",") if p.count(":") == 3)}
+
+
+def cost_mult(series: str, side: str, cost) -> float:
+    """The multiple a side of `series` rests as if its market had (--cost-mult) while its touch
+    costs `cost` c; 0.0 with none."""
+    cm = COST_MULTS.get((series, side))
+    return cm[1] if cm and cost is not None and cost <= cm[0] else 0.0
 MULT_STEP = 0.25
 # RELIGHT CARRY (Jack 2026-11-23, ahead of the w1113-fxmetals relight of two new December
 # events: "also on relights -- size based on where those events ended. update market-wave
@@ -836,21 +885,32 @@ def score_and_pick(client, cands, L, now, summary):
         s = DEAD_SIZE if kind == "dead" else LIVE_SIZE
         bs = DECIDED_SIZE if dec == "bid" else s
         as_ = DECIDED_SIZE if dec == "ask" else s
+        ser = t.split("-")[0]
+        # the tune's per-side multiples on this market (SIDE_MULTS, COST_MULTS)
+        xb, xa = SIDE_MULTS.get(t, (1.0, 1.0))
+        cmb, cma = cost_mult(ser, "bid", tb_c), cost_mult(ser, "ask", ta_c)
 
         def capped(sb, sa):
-            """the sizes after the wave's side caps: a capped side rests its N, as in the tune"""
-            return (cap_b if cap_b is not None else sb), (cap_a if cap_a is not None else sa)
-        r = rate(*capped(bs, as_))
+            """the sizes the tune rests: a capped side its N (an N >= 1 x the market's side
+            multiple, a 0 stays 0), any other side its size x the side multiple"""
+            def one(s_, cap, x_):
+                if cap is not None:
+                    return max(1, int(round(cap * x_))) if cap >= 1 and x_ != 1.0 else cap
+                return int(round(s_ * x_)) if x_ != 1.0 else s_
+            return one(sb, cap_b, xb), one(sa, cap_a, xa)
+        # the flat size, a cost-multiple side as if its market's multiple were M
+        fb = int(round(bs * cmb)) if ok_b and cmb > 1.0 else bs
+        fa = int(round(as_ * cma)) if ok_a and cma > 1.0 else as_
+        r = rate(*capped(fb, fa))
         tiered = None
-        ser = t.split("-")[0]
         tiers_on = ((bool(CHEAP_TIERS) or any(k[0] == ser for k in SERIES_TIERS))
                     and t not in TIER_SKIP and ser not in TIER_SKIP)
         mb_b, mb_a = max(bs, MULT_BASE), max(as_, MULT_BASE)
 
         def size_at(x_):
             """Both sides at the bank max x the cheap tier x the multiple x_."""
-            sb = int(round(mb_b * (tier_mult(tb_c, ser, "bid") if tiers_on else 1.0) * x_)) if ok_b else bs
-            sa = int(round(mb_a * (tier_mult(ta_c, ser, "ask") if tiers_on else 1.0) * x_)) if ok_a else as_
+            sb = int(round(mb_b * (tier_mult(tb_c, ser, "bid") if tiers_on else 1.0) * max(x_, cmb))) if ok_b else bs
+            sa = int(round(mb_a * (tier_mult(ta_c, ser, "ask") if tiers_on else 1.0) * max(x_, cma))) if ok_a else as_
             return capped(sb, sa)
         sized, mult, carried = None, 1.0, None
         if carry_tab or mults:
@@ -865,10 +925,10 @@ def score_and_pick(client, cands, L, now, summary):
         if r * hrs / 24 < BAR and tiers_on and not carried:
             # CHEAP SIDES AT THE WAVE'S SIZE: judged again with each cheap side at the
             # tier size the wave's tune will rest it at (the entry keeps the flat size)
-            tb = int(round(bs * tier_mult(tb_c, ser, "bid"))) if ok_b else bs
-            ta = int(round(as_ * tier_mult(ta_c, ser, "ask"))) if ok_a else as_
+            tb = int(round(bs * tier_mult(tb_c, ser, "bid") * max(1.0, cmb))) if ok_b else bs
+            ta = int(round(as_ * tier_mult(ta_c, ser, "ask") * max(1.0, cma))) if ok_a else as_
             tb, ta = capped(tb, ta)
-            if (tb, ta) != capped(bs, as_):
+            if (tb, ta) != capped(fb, fa):
                 r2 = rate(tb, ta)
                 if r2 * hrs / 24 >= BAR:
                     r, tiered = r2, (tb, ta)
@@ -906,7 +966,7 @@ def score_and_pick(client, cands, L, now, summary):
                 continue
             # HELD MARKETS RELIST: listed for its unwind, under the bar, at the size it was judged at
             held_, n_held = HELD[t], n_held + 1
-        cb, ca = sized or tiered or (bs, as_)
+        cb, ca = sized or tiered or capped(fb, fa)
         coll = (cb * qb / 100 if ok_b else 0) + (ca * (100 - qa) / 100 if ok_a else 0)
         scored.append(dict(tiered=tiered, sized=sized, mult=mult, carried=carried, held=held_, usd=usd_sized,
                            t=t, ev=m.get("event_ticker"), kind=kind, dec=dec, last=last, size=s, bs=bs, as_=as_,
