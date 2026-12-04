@@ -27233,8 +27233,10 @@ def home_fair_c(ticker: str, now_ts: float) -> Optional[float]:
 #   - CUTOFF close - POKE_CUTOFF_FROM_CLOSE_MIN (72h, close-anchored, so the
 #     ticker-date rule never reads 26OCT30TCELPO as Oct 30): the last days
 #     are a few TCGplayer sales from the answer, and a seller can print one.
-# Family size POKE_SIZE_MULT (x2 -- Jack 2026-10-03 "Raise to 2x multiplier":
-# at x1 every October market projected under the $1.50 payout floor), price
+# Family size POKE_SIZE_MULT (x3 -- Jack 2026-12-04 "1.5x size", 1.5x the x2
+# December opened on: 150-267 a side -> ~225-400; x2 was Jack 2026-10-03
+# "Raise to 2x multiplier": at x1 every October market projected under the
+# $1.50 payout floor), price
 # band 1-99c (the fair bound does the band's job). Kill switch
 # IMM_POKE_ENABLE=0 takes the family out of the allowlist entirely.
 POKE_ENABLE = _POKE_LIVE
@@ -27246,7 +27248,7 @@ POKE_FAIR_TTL_MIN = _env_int("IMM_POKE_FAIR_TTL_MIN", 20)
 POKE_FAIR_REFRESH_SECS = _env_int("IMM_POKE_FAIR_REFRESH_SECS", 180)
 POKE_MOVE_HOLD_MIN = _env_int("IMM_POKE_MOVE_HOLD_MIN", 15)
 POKE_CUTOFF_FROM_CLOSE_MIN = _env_int("IMM_POKE_CUTOFF_FROM_CLOSE_MIN", 4320)
-POKE_SIZE_MULT = _env_float("IMM_POKE_SIZE_MULT", 2.0)
+POKE_SIZE_MULT = _env_float("IMM_POKE_SIZE_MULT", 3.0)
 POKE_STATUS_FILE = os.environ.get(
     "IMM_POKE_STATUS_FILE", os.path.join(STATUS_DIR, "pokemon_fair.json"))
 # the refresher's latest snapshot (pokemon_fair.build_snapshot)
