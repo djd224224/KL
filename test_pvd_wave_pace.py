@@ -428,6 +428,58 @@ class MeasureBankingUp(unittest.TestCase):
         self.assertEqual(m["KXFOO-26NOV-T1"]["status"], "banking up")
 
 
+class Rescue(unittest.TestCase):
+    """Jack 2026-12-04, on the crypto strikes under $1 even at the wave's 2x cap: "size up the 21
+    crypto strikes instead of turning them off"."""
+
+    def _m(self, t, m0, share):
+        return {"ticker": t, "status": "judged", "m0": m0, "banked": 0.0, "hrs": 24.0, "share": share, "pool": 10.0,
+                "uptime": 1.0, "proj": pp.proj_at(1.0, {"share": share, "pool": 10.0, "uptime": 1.0}, 0.0, 24.0, 0.0),
+                "x_aim": None, "proj_max": 0.5, "costs": {}}
+
+    def test_under_1_at_the_cap_goes_up_to_what_the_aim_needs_never_off(self):
+        ms = [self._m("KXFOO-A", 1.0, 0.06),      # $0.60 at x1: needs x3
+              self._m("KXFOO-B", 2.0, 0.08),      # $0.80 at its 2x: needs x4
+              self._m("KXFOO-C", 1.0, 0.002),     # far short even at 5x: 5x
+              self._m("KXFOO-D", 5.0, 0.002)]     # already at 5x: kept on as it is
+        prev = {"at": (NOW - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "off_candidates": [m["ticker"] for m in ms]}
+        a = argparse.Namespace(aim=1.20, max_mult=2.0, real=0.65, keep_within=0.05, no_off=False)
+        plan = pp.plan_resize({"markets": ms}, prev, a, NOW)
+        self.assertEqual(sorted(plan["off"]), ["KXFOO-A", "KXFOO-B", "KXFOO-C", "KXFOO-D"])   # without: all off
+        a.rescue_mult = 5.0
+        plan = pp.plan_resize({"markets": ms}, prev, a, NOW)
+        self.assertEqual((plan["off"], plan["off_next"], plan["candidates"]), ([], [], []))
+        self.assertEqual(set(plan["rescue"]), {"KXFOO-A", "KXFOO-B", "KXFOO-C"})
+        self.assertEqual(plan["rescue"], {"KXFOO-A": 3.0, "KXFOO-B": 4.0, "KXFOO-C": 5.0})
+        for t in ("KXFOO-A", "KXFOO-B"):
+            m = next(x for x in ms if x["ticker"] == t)
+            x = plan["up"][t]
+            self.assertTrue(m["m0"] < x <= 5.0, (t, x))
+            j = {"share": m["share"], "pool": 10.0, "uptime": 1.0}
+            self.assertGreaterEqual(pp.proj_at(x / m["m0"], j, 0.0, 24.0, 0.65), 1.20)     # the smallest step
+            self.assertLess(pp.proj_at((x - 0.25) / m["m0"], j, 0.0, 24.0, 0.65), 1.20)
+        self.assertEqual(plan["skipped"]["under $1 at the 5x rescue cap: kept on"], 1)
+
+    def test_never_above_5x_and_not_below_the_cap(self):
+        ms = [self._m("KXFOO-C", 1.0, 0.002)]
+        a = argparse.Namespace(aim=1.20, max_mult=2.0, real=0.65, keep_within=0.05, no_off=False, rescue_mult=9.0)
+        self.assertEqual(pp.plan_resize({"markets": ms}, {}, a, NOW)["up"], {"KXFOO-C": 5.0})
+        a.rescue_mult = 2.0                                       # not above the cap: no rescue
+        plan = pp.plan_resize({"markets": ms}, {}, a, NOW)
+        self.assertEqual((plan["up"], plan["off_next"]), ({}, ["KXFOO-C"]))
+
+    def test_the_floor_setting(self):
+        _save_reg({"wt": _wave(floor_auto=True, floor={"max_mult": 2.0})})
+        with redirect_stdout(io.StringIO()):
+            pw._set(argparse.Namespace(name="wt", key="floor_rescue", value="5"))
+            self.assertEqual(pw.load()["waves"]["wt"]["floor"]["rescue_mult"], 5.0)
+            with self.assertRaises(SystemExit):
+                pw._set(argparse.Namespace(name="wt", key="floor_rescue", value="1.5"))   # not above the 2x cap
+            pw._set(argparse.Namespace(name="wt", key="floor_rescue", value="off"))
+        self.assertNotIn("rescue_mult", pw.load()["waves"]["wt"]["floor"])
+
+
 class Multiple(unittest.TestCase):
     J = {"share": 0.06, "pool": 13.7, "uptime": 1.0}
 

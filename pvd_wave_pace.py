@@ -50,6 +50,12 @@ read by its tune's --size-mult-file; 0 = off, the sizes kept in "pre_off"):
     resize read, 5-90 min earlier, judged it the same way (two reads: one read just after a
     restart would have stopped 258 strikes on 11/14), and only if it projects under
     $1 - --keep-within (a $0.95-1.00 market is inside the estimate's noise);
+  * RESCUE, on a wave whose floor "rescue_mult" is set (`set NAME floor_rescue 5`, or resize
+    --rescue-mult X; Jack 2026-12-04 on the crypto strikes under $1 even at the wave's 2x cap:
+    "size up the 21 crypto strikes instead of turning them off"): such a market is NOT turned
+    off -- it goes at once (one read, like any size-up) to the smallest quarter step up to
+    rescue_mult that reaches the aim, else to rescue_mult, and at rescue_mult it stays on as it
+    is. Only those markets: every other market keeps the wave's own cap. Never above 5x;
   * an off market stays off (Jack 2026-11-14 13:40Z on the FX offs: "Keep them off");
   * TRIM, on a wave whose floor "trim" is on (`set NAME floor_trim on`; Jack 2026-11-18 on
     the FX relight: "dont overquote if unneeded to hit the target threshold"): a market
@@ -635,7 +641,8 @@ def plan_resize(res: dict, prev: dict, a, now: datetime) -> dict:
         return reach_sides(m.get("costs"), reach_lo, reach_to)
     out = {"up": {}, "off": [], "off_next": [], "down": {}, "down_next": [], "keep": 0, "at_max": 0, "borderline": 0,
            "skipped": collections.Counter(), "prev_gap_min": round(gap, 1) if gap is not None else None,
-           "candidates": [], "trim_candidates": {}, "reach": {}, "reach_restore": {}}
+           "candidates": [], "trim_candidates": {}, "reach": {}, "reach_restore": {}, "rescue": {}}
+    rescue = min(FLOOR_MAX_MULT, float(getattr(a, "rescue_mult", 0) or 0))
     for m in res["markets"]:
         if m["status"] == "off" and m.get("pre_off") and reach(m):
             # off for being under $1 at the cap -- with a side now inside the reach: back at
@@ -679,6 +686,18 @@ def plan_resize(res: dict, prev: dict, a, now: datetime) -> dict:
             continue
         if m["proj"] >= 1.0 - a.keep_within:
             out["borderline"] += 1                      # inside the noise: keeps its banked share
+            continue
+        if rescue > a.max_mult:
+            # RESCUE (the module docstring): under $1 even at the cap -- sized up to what the aim
+            # needs (up to rescue_mult), never turned off
+            xr, _p = needed_mult({"share": m.get("share"), "pool": m.get("pool"), "uptime": m.get("uptime")},
+                                 m["banked"], m["hrs"], m0, a.aim, rescue, getattr(a, "real", 0.65))
+            xr = rescue if xr is None else xr
+            if xr > m0 + 1e-9:
+                out["up"][m["ticker"]] = xr
+                out["rescue"][m["ticker"]] = xr
+            else:
+                out["skipped"][f"under $1 at the {rescue:g}x rescue cap: kept on"] += 1
             continue
         if a.no_off:
             out["skipped"]["can't reach $1 (--no-off)"] += 1
@@ -811,6 +830,11 @@ def cmd_resize(a) -> int:
           f"{len(plan['off_next'])} off at the next read if still short, {plan['keep']} keep, "
           f"{plan['borderline']} borderline kept, {plan['at_max']} already at the cap; skipped "
           f"{dict(plan['skipped'])}; previous read {plan['prev_gap_min']} min ago")
+    if plan["rescue"]:
+        print(f"  rescue (under $1 even at {a.max_mult:g}x: sized up instead of off, up to "
+              f"{min(FLOOR_MAX_MULT, float(getattr(a, 'rescue_mult', 0) or 0)):g}x): {len(plan['rescue'])} -- "
+              + ", ".join(f"{k:g}x {v}" for k, v in sorted(collections.Counter(
+                  round(x, 2) for x in plan["rescue"].values()).items())))
     if a.trim:
         print(f"  trim (${TRIM_TO * a.aim:.2f} and {TRIM_MIN_SHARE:.2%} share, whole loss counted): "
               f"{len(plan['down'])} down now (over it on two reads at the same size), "
@@ -954,6 +978,7 @@ def pass_resize(name: str, w: dict, now: "datetime | None" = None) -> int:
                            max_mult=min(FLOOR_MAX_MULT, float(fl.get("max_mult", FLOOR_MAX_MULT))),
                            real=0.65, window_min=60.0, keep_within=0.05, no_off=False, json=None,
                            apply=True, force=False, no_run=True, trim=bool(fl.get("trim")),
+                           rescue_mult=min(FLOOR_MAX_MULT, float(fl.get("rescue_mult") or 0)),
                            reach_to=reach_to, reach_lo=reach_lo)
     return cmd_resize(a)
 

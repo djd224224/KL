@@ -25,6 +25,7 @@ dashboard leave registry series alone. Adding a wave never edits the task.
     python pvd_waves.py resize NAME [--aim 1.20 --max-mult 5] [--apply]   # size to the $1 floor (Jack's word)
     python pvd_waves.py set NAME floor_trim on|off   # the floor check also trims a market over its target (11/18)
     python pvd_waves.py set NAME floor_tier 25|off   # ...gives a market short at the cap the last cheap tier to 25c (11/19)
+    python pvd_waves.py set NAME floor_rescue 5|off  # ...sizes a market under $1 at the cap up to 5x instead of off (12/04)
     python pvd_waves.py whydark [NAME|all] [--json OUT]              # why each side isn't resting (read-only)
 
 PASS LOCK (2026-11-14): `run --write` holds run-logs/pvd-scan/wave_pass_NAME.lock from
@@ -1329,6 +1330,27 @@ def _set(a) -> int:
         w.setdefault("floor", {})["max_mult"] = x
         save(reg)
         print(f"{a.name}: floor max_mult = {x:g}")
+        return 0
+    elif a.key == "floor_rescue":
+        # RESCUE (Jack 2026-12-04 on the crypto strikes the floor check would turn off: "size up the
+        # 21 crypto strikes instead of turning them off"): a market under $1 even at the wave's
+        # floor max_mult is sized up to what the aim needs, up to X, never turned off (pvd_wave_pace)
+        fl = w.setdefault("floor", {})
+        if v.strip().lower() in ("0", "off", "none", "no", "false"):
+            fl.pop("rescue_mult", None)
+            save(reg)
+            print(f"{a.name}: floor rescue off (a market under $1 at the cap goes off on two reads again)")
+            return 0
+        if not w.get("floor_auto"):
+            raise SystemExit("floor_rescue runs in the floor check: `set NAME floor_auto on` first")
+        x = float(v)
+        cap = float(fl.get("max_mult", 5.0))
+        if not cap < x <= 5.0:
+            raise SystemExit(f"floor_rescue: above the wave's floor max_mult ({cap:g}x) up to 5, or off")
+        fl["rescue_mult"] = x
+        save(reg)
+        print(f"{a.name}: floor rescue to {x:g}x (a market under $1 even at {cap:g}x is sized up to what $1.20 "
+              f"needs, up to {x:g}x, instead of off)")
         return 0
     elif a.key == "floor_trim":
         # TRIM (Jack 2026-11-18 on the FX relight: "dont overquote if unneeded to hit the target
@@ -3171,6 +3193,8 @@ def main() -> int:
     x.add_argument("--keep-within", type=float, default=0.05,
                    help="a market projecting within this of $1 is kept, never turned off (estimate noise)")
     x.add_argument("--no-off", action="store_true", help="size up only; turn nothing off")
+    x.add_argument("--rescue-mult", type=float, default=0.0,
+                   help="a market under $1 even at --max-mult goes up to what the aim needs, up to this, not off")
     x.add_argument("--apply", action="store_true", help="write the multiples file and run the wave now")
     x.add_argument("--force", action="store_true", help="apply even within 15 min of a restart or on a stale read")
     x.set_defaults(fn=_pace_mod("cmd_resize"))
