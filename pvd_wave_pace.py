@@ -474,6 +474,10 @@ def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, b
     bank_x1 = float(bk_[-1]) * (float(smw_[-1]) if smw_ else 1.0) if bk_ else 0.0
     bank_usd = float(bu_[-1]) if bu_ else 1.30
     main_series = set(w.get("series") or [])
+    # ...never on a pinned market (the tune rests its pin, no bank step), whether or not its entry
+    # carries the tune's "pinned" note (KXDPRESPRIMARY-28AZ-MKEL, --pin 200, has none)
+    pin_t = {str(v).split(":")[0] for v in pw._vals(tune, "--pin")}
+    pin_s = {str(v).split(":")[0] for v in pw._vals(tune, "--pin-series")}
     dash_at = _ts(dash.get("now"))
     res = {"wave": name, "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "dash_at": dash.get("now"),
            "dash_age_min": round((nts - dash_at) / 60, 1) if dash_at else None,
@@ -499,8 +503,9 @@ def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, b
         banked = float(dr.get("period_est") or 0.0)
         want_x1 = bank_x1 * m0
         if (j["status"] == "judged" and want_x1 > 0 and t.split("-")[0] in main_series and not e.get("pinned")
+                and t not in pin_t and t.split("-")[0] not in pin_s
                 and e.get("size") is not None and banked < bank_usd
-                and float(e.get("size") or 0) < LANDED_FRAC * want_x1):
+                and 0 < float(e.get("size") or 0) < LANDED_FRAC * want_x1):
             # listed under the size its tune's bank step is about to rest it at: not judged
             j = {"status": "banking up", "own": j.get("own"), "want": j.get("want")}
         hrs = float(dr.get("hrs_left") if dr.get("hrs_left") is not None else

@@ -399,6 +399,19 @@ class MeasureBankingUp(unittest.TestCase):
         _a, _res, m = self._res(L, {}, dash_rows=dash, near=["KXBAR"])
         self.assertEqual({t: x["status"] for t, x in m.items()},
                          {"KXFOO-26NOV-B": "judged", "KXFOO-26NOV-P": "judged", "KXBAR-26NOV-N": "judged"})
+        # pinned by the tune's args with no "pinned" note on the entry, a series pin, a size 0 (off on purpose)
+        L = {"KXFOO-26NOV-P2": {"stop": LATER, "size": 200}, "KXBAZ-26NOV-S": {"stop": LATER, "size": 200},
+             "KXFOO-26NOV-Z": {"stop": LATER, "size": 0, "bid_size": 0, "ask_size": 0}}
+        tune = ["--bank-size", "1500", "--no-drop", "--pin", "KXFOO-26NOV-P2:200", "--pin-series", "KXBAZ:200:flat"]
+        rows_ok = dict(L)
+        _a, _res, m = self._res({k: v for k, v in rows_ok.items() if v["size"]}, {}, tune=tune, series=["KXFOO", "KXBAZ"])
+        self.assertEqual({t: x["status"] for t, x in m.items()}, {"KXFOO-26NOV-P2": "judged", "KXBAZ-26NOV-S": "judged"})
+        _save_reg({"wt": _wave(tune=tune)})
+        a = argparse.Namespace(aim=1.20, max_mult=2.0, real=0.65, window_min=60, keep_within=0.05, no_off=False)
+        res = pp.measure("wt", a, now=NOW, dash={"now": NOW.isoformat(), "rows": []},
+                         rows={"KXFOO-26NOV-Z": _rows(4, own=(0, 50), want=(0, 50), rate=0.01)},
+                         bot={"started": NOW.timestamp() - 7200}, mult={}, L={"KXFOO-26NOV-Z": L["KXFOO-26NOV-Z"]})
+        self.assertEqual(res["markets"][0]["status"], "judged")
         # a wave whose tune doesn't bank early: the list is the size
         _a, _res, m = self._res({"KXFOO-26NOV-T1": {"stop": LATER, "size": 250}}, {}, tune=["--no-drop"])
         self.assertEqual(m["KXFOO-26NOV-T1"]["status"], "judged")
