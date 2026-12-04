@@ -1583,12 +1583,14 @@ def main() -> int:
                             capheld_ = a.cap_usd_step > 0 and lv_ < a.cap_usd_step_max - 0.5
                         else:
                             capheld_ = uc_.get("set") is not None
-                    n_poff_cap += capheld_
                     under_ = (proj_ is not None and proj_ < a.pace_off and age_h_ >= a.pace_off_after_h
-                              and not capheld_
                               and x_.get("est_src") == "bot" and bool(x_.get("active"))
                               and float(x_.get("rest_ct") or 0) > 0
                               and x_.get("ustate") not in ("unwinding", "unwinding, nothing resting"))
+                    # counted only when it would have been judged (12/04 19:45Z: counting every market the
+                    # cap holds read "509 not judged", nearly all of them pacing over the line)
+                    n_poff_cap += under_ and capheld_
+                    under_ = under_ and not capheld_
                     if under_:
                         reads_ = int(po_prev.get("reads") or 0) if same_ else 0
                         first_ = po_prev.get("first") if same_ else None
@@ -1710,7 +1712,7 @@ def main() -> int:
                     f"{a.pace_off_reads} reads {a.pace_off_gap_min:g}+ min apart"
                     + ("" if rows else ", pace unknown: no new reads")
                     + f"): {n_poff} off for the period ({n_poff_new} new), {n_poff_pend} on a first read"
-                    + (f", {n_poff_cap} not judged while the $ cap holds them" if a.cap_usd > 0 else ""))
+                    + (f", {n_poff_cap} under the line not judged while the $ cap holds them" if a.cap_usd > 0 else ""))
         elif n_poff_lift or poff_why:
             msg += (poff_why or "; pace off: off") + f": {n_poff_lift} offs undone"
         msg += bank_msg

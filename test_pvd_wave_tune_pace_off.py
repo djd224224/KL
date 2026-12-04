@@ -246,8 +246,12 @@ class PaceOffTests(unittest.TestCase):
             L, out = self.run_tune(extra=cap)
         self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), cut)
         self.assertNotIn("pace_off", L[R1])
-        self.assertIn("0 off for the period (0 new), 0 on a first read, 1 not judged while the $ cap holds them", out)
+        self.assertIn("0 off for the period (0 new), 0 on a first read, 1 under the line not judged while the $ cap "
+                      "holds them", out)
         self.assertNotIn("pace_off", L[R2])                                     # R2 ($0.90) as before
+        self.proj[R1] = 0.90                                                    # over the line: not counted
+        L, out = self.run_tune(extra=cap)
+        self.assertIn("0 on a first read, 0 under the line not judged", out)
 
     def test_released_in_the_last_30_min_is_not_judged_then_it_is(self):
         cap = ("--cap-usd", "100", "--pace-off", "0.75", "--pace-off-gap-min", "0")
@@ -306,7 +310,7 @@ class PaceOffTests(unittest.TestCase):
             L, out = self.run_tune(extra=own)
         self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (18000, 0))   # at its $720 level
         self.assertNotIn("pace_off", L[R1])
-        self.assertIn("1 not judged while the $ cap holds them", out)
+        self.assertIn("1 under the line not judged while the $ cap holds them", out)
         cur = json.load(open(self.lst))
         cur["markets"][R1]["usd_cap"]["lvl_at"] = iso(datetime.now(timezone.utc) - timedelta(minutes=31))
         json.dump(cur, open(self.lst, "w"))
