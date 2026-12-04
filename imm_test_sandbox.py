@@ -257,6 +257,23 @@ class _SweepFinder(importlib.abc.MetaPathFinder):
         return None
 
 
+def _forget_live_memory(imm) -> None:
+    """What incentive_mm read from the LIVE run-logs at import, when a test
+    module imported it before this sandbox pointed STATUS_DIR away: the
+    info-risk gate's verdicts and keeps (2026-12-03). Forgotten once per module
+    object, so a test's own files, loaded since, stay."""
+    if imm is None or id(imm) in _state.setdefault("forgot", set()):
+        return
+    _state["forgot"].add(id(imm))
+    for name in ("INFO_RISK_HELD", "INFO_RISK_KEEP"):
+        v = getattr(imm, name, None)
+        if hasattr(v, "clear"):
+            v.clear()
+    st = getattr(imm, "_info_risk_state", None)
+    if isinstance(st, dict):
+        st["mtimes"] = (None, None)
+
+
 def install(imm=None) -> str:
     """Point every live run-logs path of incentive_mm (and of the KL modules already
     imported, and of every KL module imported after this) at one temporary folder for
@@ -285,6 +302,7 @@ def install(imm=None) -> str:
             mods.append(m)
     for m in mods:
         _sweep(m, tmp)
+    _forget_live_memory(imm)
     if imm is not None and is_live(getattr(imm, "STATUS_DIR", "")):
         raise RuntimeError(f"test sandbox: incentive_mm.STATUS_DIR still live: {imm.STATUS_DIR}")
     return tmp

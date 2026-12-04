@@ -12,6 +12,7 @@ market paying now is a renewal and not listed, the ranking is by estimate,
 and an extreme-mid strike neither earns nor inherits its series' capture.
 """
 
+import inspect
 import json
 import os
 import sys
@@ -196,13 +197,25 @@ class Verdicts(unittest.TestCase):
         self.assertGreater(run(rows, FakeBot(allowed={"KXGOODS"},
                                              est={"KXGOODS-26DEC01-T1": 5.0}))["books"], 0)
 
-    def test_every_reload_is_a_bot_loader_and_the_writers_series_lists_load(self):
+    def test_hot_reload_runs_the_bots_own_loader_list(self):
         # 2026-11-20: KXSNOWTHANKSGIVING read "not allowlisted" here while the
-        # bot had it from the weekend writer's day_series
-        for name in up._RELOADS:
-            self.assertTrue(callable(getattr(imm, name, None)), name)
-        for name in ("load_rain_wknd", "load_snow_days", "load_resort_snow", "load_hight_fair"):
-            self.assertIn(name, up._RELOADS)
+        # bot had it from the weekend writer's day_series; 2026-12-03 this
+        # module's own copy of the list lacked load_precip_days. One list now:
+        # the bot's reload_hot_files, which refresh_universe runs
+        with mock.patch.object(imm, "reload_hot_files") as r:
+            up.hot_reload()
+        r.assert_called_once_with()
+        src = inspect.getsource(imm.reload_hot_files)
+        for name in ("load_rain_wknd", "load_snow_days", "load_precip_days", "load_resort_snow",
+                     "load_hight_fair", "load_extra_allow_series", "load_info_risk",
+                     "load_named_event_news", "load_politics_auto_series"):
+            self.assertIn(name + "(", src)
+        self.assertIn("reload_hot_files(now_utc, self.client, self.tag)",
+                      inspect.getsource(imm.IncentiveMarketMaker.refresh_universe))
+
+    def test_hot_reload_survives_a_loader_failure(self):
+        with mock.patch.object(imm, "reload_hot_files", side_effect=OSError("x")):
+            up.hot_reload()                  # logged, not raised
 
 
 class WaveRelight(unittest.TestCase):

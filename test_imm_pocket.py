@@ -10,6 +10,7 @@ imm_test_sandbox.install()
 import os
 import sys
 import unittest
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import imm_pocket as ip                                              # noqa: E402
@@ -161,6 +162,73 @@ class TestCash(unittest.TestCase):
         self.assertIn([500, None], out)
         self.assertEqual(out[-1], [999, 999.0])
         self.assertLessEqual(len(out), 52)
+
+
+class TestDark(unittest.TestCase):
+    """P3 of the hand-intervention study (2026-12-03): "every dark market says
+    why", on the dashboard and on Pocket -- the dashboard's D.dark, compacted."""
+
+    @staticmethod
+    def group(code, deliberate, n, est, k=5, fix=None):
+        return {"code": code, "label": code.replace("_", " "),
+                "fix": fix or ("none" if deliberate else "your call"), "deliberate": deliberate,
+                "n": n, "n_look": 0, "est_per_day": est, "pool_per_day": est * 3,
+                "markets": [{"ticker": f"KX{code.upper()}-{i}", "why": f"why {i}",
+                             "est_per_day": round(est / (i + 2), 2), "pool_per_day": 1.0} for i in range(k)]}
+
+    def model(self):
+        # by design first in the input: the compaction puts the ones that need a decision first
+        groups = [self.group(f"by_design_{i}", True, 10 + i, 50.0 - i) for i in range(11)]
+        groups += [self.group("no_room", False, 157, 1.86, fix="your call: the event cap"),
+                   self.group("want_zero", False, 2, 1.32, k=2, fix="see its guard_skips and log")]
+        return {"dark": {"at": "2026-12-03T16:13:17+00:00", "snapshot": "2026-12-03T16:02:17.024342+00:00",
+                         "cycle_newest": "2026-12-03T16:12:34Z", "minutes": 30.0, "n_screened": 4769,
+                         "n_dark": 2814, "n_look": 1, "look_usd": 1.0, "by_reason": groups}}
+
+    def test_the_reasons_that_need_a_decision_first_then_the_biggest_by_design(self):
+        dk = ip.dark(self.model())
+        codes = [g["code"] for g in dk["groups"]]
+        self.assertEqual(codes[:4], ["no_room", "want_zero", "by_design_0", "by_design_1"])
+        self.assertEqual(len(codes), ip.DARK_GROUPS)
+        # 13 reasons, 10 listed: the other 3 summed (reasons, markets, $/day)
+        self.assertEqual(dk["more"], [3, 18 + 19 + 20, round(42.0 + 41.0 + 40.0, 2)])
+        g = dk["groups"][0]
+        self.assertEqual((g["label"], g["fix"], g["deliberate"], g["n"], g["est"]),
+                         ("no room", "your call: the event cap", False, 157, 1.86))
+        self.assertEqual(len(g["top"]), ip.DARK_TOP)
+        self.assertEqual(g["top"][0], ["KXNO_ROOM-0", 0.93, "why 0"])
+        self.assertEqual(len(dk["groups"][1]["top"]), 2)                      # fewer than DARK_TOP kept
+        # times as epoch seconds (the page reads no ISO strings)
+        self.assertEqual(dk["snap"], int(datetime(2026, 12, 3, 16, 2, 17, tzinfo=timezone.utc).timestamp()))
+        self.assertEqual(dk["cycle"], int(datetime(2026, 12, 3, 16, 12, 34, tzinfo=timezone.utc).timestamp()))
+        self.assertEqual((dk["n_dark"], dk["n_screened"], dk["n_look"]), (2814, 4769, 1))
+
+    def test_every_reason_that_needs_a_decision_is_listed_however_many(self):
+        D = self.model()
+        D["dark"]["by_reason"] += [self.group(f"need_{i}", False, 1, 0.5) for i in range(12)]
+        dk = ip.dark(D)
+        self.assertEqual(sum(1 for g in dk["groups"] if not g["deliberate"]), 14)
+        self.assertEqual(len(dk["groups"]), 14)                                # past DARK_GROUPS: no by-design row
+        self.assertEqual(dk["more"][0], 11)                                    # every by-design reason summed
+
+    def test_the_summary_line_names_what_needs_a_decision(self):
+        self.assertEqual(ip.dark_line(ip.dark(self.model())),
+                         "dark: 2,814 of the 4,769 markets screened rest nothing for 30+ min; 1 worth a look; "
+                         "needs a look: no room 157 ($1.86/day; your call: the event cap), "
+                         "want zero 2 ($1.32/day; see its guard_skips and log)")
+
+    def test_an_older_build_counts_worth_a_look_from_its_kept_markets(self):
+        D = self.model()
+        del D["dark"]["n_look"]
+        D["dark"]["by_reason"][-2]["markets"][0]["est_per_day"] = 2.5        # no_room's biggest: $2.50/day
+        self.assertEqual(ip.dark(D)["n_look"], 1)
+
+    def test_no_section_and_a_failed_build(self):
+        self.assertIsNone(ip.dark({}))
+        self.assertIsNone(ip.dark_line(None))
+        dk = ip.dark({"dark": None, "dark_err": "OSError: no snapshot"})
+        self.assertEqual(dk, {"err": "OSError: no snapshot"})
+        self.assertEqual(ip.dark_line(dk), "dark markets n/a (OSError: no snapshot)")
 
 
 if __name__ == "__main__":

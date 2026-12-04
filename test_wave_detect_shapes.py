@@ -8,6 +8,7 @@ import sys
 import types
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 if "kalshi_reads" not in sys.modules:
     _m = types.ModuleType("kalshi_reads")
@@ -140,6 +141,35 @@ class ShapeTests(unittest.TestCase):
         self.assertTrue(c["new_shape_over_bar"])
         c = wd.wave_call([new], {"KXYTVIEWSHIGH": "2026-11-08T23:08:00Z"}, Args())   # alerted before
         self.assertFalse(c["needs_jack"] or c["new_shape_over_bar"])
+
+    def test_the_info_risk_gate_holds_a_series_no_list_names(self):
+        # THE INFO-RISK GATE (Jack 2026-12-03, "Build P1 and P3"): one person or
+        # office decides it, when it chooses -- CHECK, never a wave. The row
+        # still reads the series' own group (its pool, its window): the gate's
+        # branch once rebound `g`, the group judge() reads below it
+        elec = {"category": "Elections", "settlement_sources": NEWS}
+        held = {"KXZZRUN": {"verdict": "hold", "kind": "runs or quits", "word": "run for"}}
+        g, ms = rows("KXZZRUN")
+        with mock.patch.object(wd.imm, "INFO_RISK_HELD", held), \
+                mock.patch.object(wd.imm, "INFO_RISK_KEEP", set()), \
+                mock.patch.object(wd.imm, "INFO_RISK_GATE", True):
+            self.assertIsNone(wd.imm.info_risk_hand_listed("KXZZRUN"))
+            r = wd.judge("KXZZRUN", g, ms, elec, self.ctx, Args(), NOW)
+            self.assertEqual(r["verdict"], "CHECK")
+            self.assertEqual(r["why"], ['info-risk gate: runs or quits ("run for"): one person '
+                                        'or office decides it, when it chooses'])
+            self.assertEqual((r["pool_day"], r["start"], r["end"], r["markets"], r["events"]),
+                             (round(g["pool"], 2), wd.zs(g["start"]), wd.zs(g["end"]), 48, 6))
+            # a list Jack makes by hand wins: his wave list, his allowlist
+            self.ctx["listed"] = set(g["markets"])
+            self.assertEqual(wd.judge("KXZZRUN", g, ms, elec, self.ctx, Args(), NOW)["verdict"],
+                             "LISTED")
+            self.ctx["listed"] = set()
+            with mock.patch.object(wd.imm, "ALLOW_SERIES", wd.imm.ALLOW_SERIES | {"KXZZRUN"}):
+                self.assertEqual(wd.judge("KXZZRUN", g, ms, elec, self.ctx, Args(), NOW)["verdict"],
+                                 "FIT")
+        # no verdict on file (open): the shape rules decide, as before
+        self.assertEqual(self.judge("KXZZRUN", elec)["verdict"], "FIT")
 
 
 if __name__ == "__main__":

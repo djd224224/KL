@@ -2235,12 +2235,10 @@ def fetch_programs(gaps, imm, now_utc):
     client = imm.build_client()
     rows = snp.fetch_programs_raw(client)
     events, _skipped = snp.roll_up_events(rows, now_utc)
-    imm.load_file_event_overrides()
-    imm.load_extra_allow_series()
     try:
-        imm.load_finecon_extra_series()
-    except Exception:
-        pass
+        imm.reload_hot_files(now_utc)   # every file the bot hot-loads, by its own list
+    except Exception as e:              # noqa: BLE001
+        log(f"! reload_hot_files failed ({e!r:.80}); the allowlist may read narrow")
     resolver = event_start_resolver(imm)
     state = load_json(os.path.join(STATUS_DIR, "imm_state.json"))
     quoted = set(state.get("selected_tickers") or [])
@@ -4285,10 +4283,33 @@ class Builder:
         t0 = time.time()
         model["cash"] = self._cash(model)
         self._t("cash", t0)
+        t0 = time.time()
+        model["dark"], model["dark_err"] = self._dark()
+        self._t("dark", t0)
         # positions are valued at Kalshi's last trade from this snapshot on
         # (parse_marks_file), at the bot's own marks before it
         model["last_from"] = round(self.switch[0]) if self.switch else None
         return model
+
+    def _dark(self):
+        """(D.dark, error): the DARK MARKETS section (P3 of the hand-intervention
+        study, 2026-12-03: "every dark market says why"). Every market the bot
+        screened at its last refresh that rested nothing for 30+ minutes, by
+        the reason that binds, with the bot's estimate of its $/day and the fix:
+        imm_why.dark_list, the same chain `python imm_why.py TICKER` prints for
+        one market. The reasons that need a decision come first; each keeps its
+        DARK_PER_GROUP biggest markets. (None, why) when it cannot be built."""
+        try:
+            if _import_imm()[1] is None:
+                return None, "incentive_mm did not import"
+            import imm_why
+            d = imm_why.dark_list(datetime.fromtimestamp(self.now, timezone.utc))
+        except Exception as e:                       # noqa: BLE001
+            self.warnings.append(f"dark markets: {e!r:.160}")
+            return None, f"{type(e).__name__}: {str(e)[:120]}"
+        for g in d.get("by_reason") or []:
+            g["markets"] = g["markets"][:DARK_PER_GROUP]
+        return d, None
 
     def _evq(self, cur, markets):
         """D.evq, the Events section (Jack 2026-11-14: "add a section of
@@ -4927,6 +4948,7 @@ def new_event_groups(rows, cut: float, now: float, calls=None):
 # ----------------------------------------------------------------------------
 
 SUMMARY_NAME = "imm_dashboard_summary.json"
+DARK_PER_GROUP = 25        # markets kept per reason in D.dark (the page lists the biggest)
 SUMMARY_WINDOWS = ("today", "yesterday", "24h", "7d")
 SUMMARY_EVENT_WINDOWS = ("yesterday", "7d")
 

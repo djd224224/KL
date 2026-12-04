@@ -2710,3 +2710,133 @@ class TestUpcomingAlerts(unittest.TestCase):
                                  "w2": {"series": ["KXOFFEVENT"], "enabled": False}}}, f)
         self.assertEqual(fw.wave_listed_series(path), {"KXGOLDEVENT", "KXUSDJPYEVENT"})
         self.assertEqual(fw.wave_listed_series(os.path.join(tmp, "absent.json")), set())
+
+
+class TestInfoRiskGate(unittest.TestCase):
+    """THE INFO-RISK GATE (Jack 2026-12-03, "Build P1 and P3"): a series one
+    person or office decides, when it chooses, is held out of every automatic
+    path. The watch calls it DON'T QUOTE, pages nobody about it and lists it
+    on Monday; a list Jack makes by hand, or his keep, wins."""
+    HELD = {"verdict": "hold", "kind": "runs or quits", "word": "run for",
+            "why": "one person or office decides it, when it chooses (\"run for\")",
+            "title": "Will X run for Senate?", "first_held": "2026-12-03T15:44:45Z"}
+    MONDAY = datetime(2026, 12, 7, 12, 30, tzinfo=timezone.utc).timestamp()   # 07:30 ET
+    IT = {"category": "Elections", "est": 9.0, "est_total": 500.0}
+
+    def setUp(self):
+        for p in (mock.patch.object(imm, "INFO_RISK_HELD", {"KXZZRUN": dict(self.HELD)}),
+                  mock.patch.object(imm, "INFO_RISK_KEEP", set()),
+                  mock.patch.object(imm, "INFO_RISK_KEEP_ENV", frozenset()),
+                  mock.patch.object(imm, "INFO_RISK_GATE", True),
+                  mock.patch.object(fw, "family_name", lambda s, c="": "")):
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertIsNone(imm.info_risk_hand_listed("KXZZRUN"))
+
+    def test_a_held_series_is_dont_quote(self):
+        call, why = fw.quote_call("new:KXZZRUN", self.IT, {})
+        self.assertEqual(call, "DON'T QUOTE")
+        self.assertIn('the info-risk gate holds it (runs or quits: "run for")', why)
+        self.assertIn('"keep KXZZRUN" quotes it anyway', why)
+        # an event's key and an upcoming program's read their series the same way
+        self.assertEqual(fw.quote_call("gap:KXZZRUN-28", self.IT, {})[0], "DON'T QUOTE")
+        self.assertEqual(fw.quote_call("upcoming:KXZZRUN", self.IT, {})[0], "DON'T QUOTE")
+        # an open series is called as before
+        self.assertNotEqual(fw.quote_call("new:KXZZOPEN", self.IT, {})[0], "DON'T QUOTE")
+
+    def test_jacks_hand_list_or_keep_wins(self):
+        with mock.patch.object(imm, "ALLOW_SERIES", imm.ALLOW_SERIES | {"KXZZRUN"}):
+            self.assertIsNone(fw.info_risk_hold("KXZZRUN"))
+            self.assertNotEqual(fw.quote_call("new:KXZZRUN", self.IT, {})[0], "DON'T QUOTE")
+        self.assertIsNotNone(fw.info_risk_hold("KXZZRUN"))
+        imm.INFO_RISK_KEEP.add("KXZZRUN")                       # "keep KXZZRUN"
+        self.assertIsNone(fw.info_risk_hold("KXZZRUN"))
+        self.assertNotEqual(fw.quote_call("new:KXZZRUN", self.IT, {})[0], "DON'T QUOTE")
+        imm.INFO_RISK_KEEP.clear()
+        with mock.patch.object(imm, "INFO_RISK_GATE", False):   # IMM_INFO_RISK_GATE=0
+            self.assertIsNone(fw.info_risk_hold("KXZZRUN"))
+
+    def test_a_held_series_pages_nobody(self):
+        items = {"new:KXZZRUN": {}, "upcoming:KXZZRUN": {}, "gap:KXZZRUN-28": {},
+                 "new:KXZZOPEN": {}, "gap:KXZZOPEN-26DEC": {}}
+        taken = fw.drop_info_risk_held(items)
+        self.assertEqual(sorted(taken), ["gap:KXZZRUN-28", "new:KXZZRUN", "upcoming:KXZZRUN"])
+        self.assertEqual(sorted(items), ["gap:KXZZOPEN-26DEC", "new:KXZZOPEN"])
+
+    def test_the_monday_list_goes_once_a_week(self):
+        sent = []
+
+        class _Alerter:
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject):
+                sent.append((subject, body))
+                return True
+        verdicts = {"KXZZRUN": dict(self.HELD), "KXZZOPEN": {"verdict": "open", "kind": "measure"}}
+        progs = {"KXZZRUN-28-X": {}}
+        with mock.patch.object(fw.imm_info_risk, "load_verdicts", lambda *a, **k: verdicts), \
+                mock.patch.object(fw.imm_info_risk, "load_keeps", lambda *a, **k: {}), \
+                mock.patch.object(fw.imm_info_risk, "pools_per_day", lambda p: {"KXZZRUN": 40.0}), \
+                mock.patch.object(imm, "Alerter", _Alerter), \
+                mock.patch.object(fw, "log", lambda *a, **k: None):
+            state = {}
+            self.assertIsNone(fw.info_risk_weekly(progs, state, False, self.MONDAY - 3600))   # 06:30 ET
+            self.assertIsNone(fw.info_risk_weekly(progs, state, False, self.MONDAY - 86400))  # Sunday
+            subject = fw.info_risk_weekly(progs, state, True, self.MONDAY)                     # dry
+            self.assertEqual((sent, state), ([], {}))
+            self.assertIn("1 newly held this week, 1 held (1 paying $40/day in pools)", subject)
+            self.assertEqual(fw.info_risk_weekly(progs, state, False, self.MONDAY), subject)
+            self.assertEqual(len(sent), 1)
+            self.assertIn('- KXZZRUN: Will X run for Senate? -- runs or quits: "run for"; '
+                          'programs pay $40/day', sent[0][1])
+            self.assertNotIn("KXZZOPEN", sent[0][1])
+            self.assertTrue(state["info_risk_weekly_at"].startswith("2026-12-07T12:30"))
+            self.assertIsNone(fw.info_risk_weekly(progs, state, False, self.MONDAY + 3600))
+            self.assertEqual(len(sent), 1)                       # once that week
+            self.assertTrue(fw.info_risk_weekly(progs, state, False, self.MONDAY + 7 * 86400))
+            self.assertEqual(len(sent), 2)                       # and again the next Monday
+
+    def test_a_monday_list_that_did_not_send_goes_next_run(self):
+        sent, ok, logs = [], [False], []
+
+        class _Alerter:
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject):
+                sent.append(subject)
+                return ok[0]
+        with mock.patch.object(fw.imm_info_risk, "load_verdicts",
+                               lambda *a, **k: {"KXZZRUN": dict(self.HELD)}), \
+                mock.patch.object(fw.imm_info_risk, "load_keeps", lambda *a, **k: {}), \
+                mock.patch.object(fw.imm_info_risk, "pools_per_day", lambda p: {}), \
+                mock.patch.object(imm, "Alerter", _Alerter), \
+                mock.patch.object(fw, "log", logs.append):
+            state = {}
+            self.assertIsNone(fw.info_risk_weekly({}, state, False, self.MONDAY))
+            self.assertEqual((len(sent), state), (1, {}))           # no mail went: not stamped
+            self.assertIn("[WATCH] ! info-risk Monday list did not send; the next run tries "
+                          "again", logs)
+            ok[0] = True
+            self.assertTrue(fw.info_risk_weekly({}, state, False, self.MONDAY + 600))
+            self.assertEqual(len(sent), 2)
+            self.assertTrue(state["info_risk_weekly_at"].startswith("2026-12-07T12:40"))
+
+    def test_an_event_jack_listed_by_hand_still_pages(self):
+        # _allowed admits a named event, or a market on a wave list, before it
+        # asks the gate: the watch keeps that event's items and calls it as before
+        far = datetime.now(timezone.utc) + timedelta(days=30)
+        items = {"gap:KXZZRUN-28": {}, "start:KXZZRUN-29": {}, "gap:KXZZRUN-30": {},
+                 "new:KXZZRUN": {}}
+        with mock.patch.object(imm, "PVD_ENABLE", True), \
+                mock.patch.dict(imm.PVD_MARKETS, {"KXZZRUN-28-X": {"stop": far}}), \
+                mock.patch.object(imm, "named_event_of",
+                                  lambda t: "KXZZRUN-29" if t.startswith("KXZZRUN-29") else None):
+            self.assertEqual(sorted(fw.drop_info_risk_held(items)), ["gap:KXZZRUN-30", "new:KXZZRUN"])
+            self.assertEqual(sorted(items), ["gap:KXZZRUN-28", "start:KXZZRUN-29"])
+            self.assertNotEqual(fw.quote_call("gap:KXZZRUN-28", self.IT, {})[0], "DON'T QUOTE")
+            self.assertEqual(fw.quote_call("gap:KXZZRUN-30", self.IT, {})[0], "DON'T QUOTE")
+            self.assertEqual(fw.quote_call("new:KXZZRUN", self.IT, {})[0], "DON'T QUOTE")
+        # off the wave list: held again
+        self.assertEqual(fw.quote_call("gap:KXZZRUN-28", self.IT, {})[0], "DON'T QUOTE")

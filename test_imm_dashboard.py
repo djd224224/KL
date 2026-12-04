@@ -2174,5 +2174,46 @@ class ShortWindowTests(unittest.TestCase):
             self.assertFalse(cached(name)["files"][fn]["val"]["fine"], name)
 
 
+class DarkListTests(unittest.TestCase):
+    """D.dark, the DARK MARKETS section (P3 of the hand-intervention study,
+    Jack 2026-12-03: "Build P1 and P3"): imm_why.dark_list by reason, each
+    reason trimmed to its DARK_PER_GROUP biggest markets after imm_why has
+    counted what is worth a look; a failed build is (None, why), never a
+    broken page. imm_why is a stand-in (its own tests: test_imm_why)."""
+    NOW = datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc).timestamp()
+
+    def _dark(self, dark_list, imm=True):
+        import sys
+        import types
+        b = dash.Builder(self.NOW, api=False, api_force=False)
+        with mock.patch.dict(sys.modules, {"imm_why": types.SimpleNamespace(dark_list=dark_list)}), \
+                mock.patch.object(dash, "_import_imm", lambda: (None, object() if imm else None)):
+            return b, b._dark()
+
+    def test_each_reason_keeps_its_biggest_markets(self):
+        n = dash.DARK_PER_GROUP + 5
+        d = {"n_dark": n, "n_look": 7, "look_usd": 1.0,
+             "by_reason": [{"code": "caps_full", "deliberate": False, "n": n, "n_look": 7,
+                            "markets": [{"ticker": f"KXZZ-{i}", "est_per_day": 2.0 - i / 100}
+                                        for i in range(n)]}]}
+        seen = []
+        _b, (got, err) = self._dark(lambda now: seen.append(now) or d)
+        self.assertIsNone(err)
+        self.assertEqual(seen, [datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc)])
+        g = got["by_reason"][0]
+        self.assertEqual([m["ticker"] for m in g["markets"]],
+                         [f"KXZZ-{i}" for i in range(dash.DARK_PER_GROUP)])
+        self.assertEqual((got["n_look"], g["n_look"], g["n"]), (7, 7, n))   # counted before the trim
+
+    def test_a_failed_build_is_none_and_why(self):
+        def boom(now):
+            raise RuntimeError("no cycle log")
+        b, got = self._dark(boom)
+        self.assertEqual(got, (None, "RuntimeError: no cycle log"))
+        self.assertTrue(any(w.startswith("dark markets: RuntimeError") for w in b.warnings), b.warnings)
+        _b, got = self._dark(boom, imm=False)
+        self.assertEqual(got, (None, "incentive_mm did not import"))
+
+
 if __name__ == "__main__":
     unittest.main()

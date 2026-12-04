@@ -30,6 +30,22 @@ class TestSandbox(unittest.TestCase):
                   imm.IncentiveMarketMaker.PERSIST_PATH, imm.IncentiveMarketMaker.ORDER_JOURNAL_PATH):
             self.assertFalse(sb.is_live(p), p)
 
+    def test_what_incentive_mm_read_live_at_import_is_forgotten_once(self):
+        # a test module that imports incentive_mm before the sandbox: the
+        # info-risk verdicts and keeps it loaded at import came from the live
+        # run-logs. install forgets them, once a module, so a test's own stay
+        from types import SimpleNamespace
+        m = SimpleNamespace(INFO_RISK_HELD={"KXLIVE": {"verdict": "hold"}}, INFO_RISK_KEEP={"KXK"},
+                            _info_risk_state={"mtimes": (1.0, 2.0)})
+        self.addCleanup(sb._state["forgot"].discard, id(m))
+        sb._forget_live_memory(m)
+        self.assertEqual((m.INFO_RISK_HELD, m.INFO_RISK_KEEP, m._info_risk_state),
+                         ({}, set(), {"mtimes": (None, None)}))
+        m.INFO_RISK_HELD["KXTEST"] = {"verdict": "hold"}        # a test's own, loaded since
+        sb._forget_live_memory(m)
+        self.assertEqual(list(m.INFO_RISK_HELD), ["KXTEST"])
+        self.assertIn(id(imm), sb._state["forgot"])             # this module's install did
+
     def test_install_is_idempotent(self):
         self.assertEqual(sb.install(imm), sb.install(imm))
         self.assertTrue(sb._state.get("guard"))             # one guard, however often

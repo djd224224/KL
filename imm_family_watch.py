@@ -95,6 +95,7 @@ from typing import Dict, List, Optional, Tuple
 import imm_quote_gaps  # noqa: F401  (launcher env, then incentive_mm)
 import incentive_mm as imm
 import imm_earnings_overrides as ieo
+import imm_info_risk  # the info-risk gate (2026-12-03)
 import imm_feed_audit as ifa
 import imm_rows
 import imm_upcoming  # fetch_upcoming_raw: the UPCOMING PROGRAMS research targets
@@ -855,6 +856,65 @@ def custom_insider_word(title: str) -> Optional[str]:
     return None
 
 
+def info_risk_hold(series: str) -> Optional[dict]:
+    """The info-risk gate's verdict holding `series` out of automatic
+    admission (incentive_mm.info_risk_held), or None: open, kept by Jack, or
+    listed by his hand (the gate never overrides a hand list)."""
+    if imm.info_risk_hand_listed(series):
+        return None
+    return imm.info_risk_held(series)
+
+
+def _listed_by_hand(tick: str) -> bool:
+    """An event (or market) Jack listed by hand: a named event, or a market of
+    it on a wave list. _allowed admits those before it asks the info-risk
+    gate, so the gate does not take their alerts (2026-12-03)."""
+    if imm.named_event_of(tick) is not None:
+        return True
+    pre = tick + "-"
+    return any((k == tick or k.startswith(pre)) and imm.pvd_entry(k) is not None
+               for k in list(imm.PVD_MARKETS))
+
+
+def drop_info_risk_held(items: Dict[str, dict]) -> List[str]:
+    """THE INFO-RISK GATE (incentive_mm, 2026-12-03): take every alert item of a
+    series the gate holds out of `items` -- a held series pages nobody, it waits
+    on Jack's Monday list (imm_info_risk.weekly_body); the keys taken. An event
+    Jack listed by hand keeps its items: the bot quotes it whatever the gate says."""
+    out = []
+    for key in list(items):
+        kind, _, tick = key.partition(":")
+        series = tick if kind in ("new", "upcoming") else imm.series_of(tick)
+        if kind not in ("new", "upcoming") and _listed_by_hand(tick):
+            continue
+        if info_risk_hold(series) is not None:
+            items.pop(key)
+            out.append(key)
+    return out
+
+
+def info_risk_weekly(progs: Dict[str, dict], state: dict, dry: bool,
+                     now_ts: Optional[float] = None) -> Optional[str]:
+    """THE INFO-RISK GATE'S MONDAY LIST (2026-12-03): from 07:00 ET each Monday,
+    once, one email of the series the gate holds -- new this week first, then
+    the ones still paying -- with what their programs pay a day and how to keep
+    one. The subject when it went (or would have, dry), else None."""
+    if not imm_info_risk.weekly_due(state.get("info_risk_weekly_at"), now_ts):
+        return None
+    per_day = imm_info_risk.pools_per_day(progs)
+    subject, body = imm_info_risk.weekly_body(imm_info_risk.load_verdicts(),
+                                              imm_info_risk.load_keeps(), per_day, now_ts)
+    log("[WATCH] info-risk Monday list:\n" + body)
+    if not dry:
+        if imm.Alerter("IMM-INFORISK", live=True).send_message(body, subject) is False:
+            # no recipient took it: not stamped, so the next run sends it
+            log("[WATCH] ! info-risk Monday list did not send; the next run tries again")
+            return None
+        state["info_risk_weekly_at"] = datetime.fromtimestamp(
+            time.time() if now_ts is None else now_ts, timezone.utc).isoformat()
+    return subject
+
+
 def quote_call(key: str, it: dict, track: Dict[str, dict]) -> Tuple[str, str]:
     """(call, why) for one alert item, from CALL_ORDER's calls; see above."""
     kind, _, tick = key.partition(":")
@@ -865,6 +925,14 @@ def quote_call(key: str, it: dict, track: Dict[str, dict]) -> Tuple[str, str]:
                                f"self-trade prevention cancels its orders); these programs "
                                f"are that bot's to earn" if other_bot
                 else f"{owner}: kept out on purpose")
+    # THE INFO-RISK GATE (2026-12-03): one person or office decides it, when it
+    # chooses -- held out of every automatic path; Jack's weekly list carries it
+    held = info_risk_hold(series)
+    if held is not None and (kind in ("new", "upcoming") or not _listed_by_hand(tick)):
+        return ("DON'T QUOTE", f"the info-risk gate holds it ({held.get('kind')}: "
+                               f"\"{held.get('word')}\"): one person or office decides it, "
+                               f"when it chooses, so whoever decides knows first. It is on "
+                               f"the Monday list; \"keep {series}\" quotes it anyway")
     total = it.get("est_total")
     if kind == "new" and total is not None and total < CALL_SKIP_TOTAL:
         return ("SKIP", f"worth ~${total:,.0f} over the rest of its program")
@@ -2580,6 +2648,12 @@ def main(argv=None) -> int:
                         n_up += 1
             except Exception as e:
                 log(f"[WATCH] ! upcoming alert items failed ({e!r}); live items only")
+            # THE INFO-RISK GATE (2026-12-03): a held series pages nobody
+            dropped = drop_info_risk_held(items)
+            if dropped:
+                log(f"[WATCH] info-risk gate: {len(dropped)} held item(s) left to the Monday "
+                    f"list: {', '.join(sorted(dropped)[:15])}"
+                    + (f" (+{len(dropped) - 15})" if len(dropped) > 15 else ""))
             try:
                 for n in hold_for_writers(items, state, time.time()):
                     log(f"[WATCH] {n}")
@@ -2605,6 +2679,12 @@ def main(argv=None) -> int:
             summary.append(f"tracking {len(items)} ({n_up} upcoming), alerted {len(due)}")
         except Exception as e:
             log(f"[WATCH] ! alert pass failed: {e!r}")
+        try:
+            sent = info_risk_weekly(progs, state, args.dry)
+            if sent:
+                summary.append("info-risk Monday list" + (" (dry)" if args.dry else " sent"))
+        except Exception as e:
+            log(f"[WATCH] ! info-risk Monday list failed: {e!r}")
     if not args.no_model:
         model_coverage_pass(progs, state, args.dry, summary, upcoming=upcoming)
     if not args.no_calendar:

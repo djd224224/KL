@@ -58,6 +58,7 @@ for _v in ("ALERT_EMAIL_FROM", "ALERT_EMAIL_PASSWORD"):
 
 import earnings_announcements  # noqa: E402
 import incentive_mm as imm  # noqa: E402
+import imm_info_risk  # noqa: E402  (the info-risk gate's verdicts, 2026-12-03)
 from incentive_mm import (Alerter, ET, EVENT_OVERRIDES_FILE,  # noqa: E402
                           EVENT_START_OVERRIDES, EXTRA_ALLOW_FILE,
                           _EARNINGS_PREFIX, build_client,
@@ -575,14 +576,39 @@ def enroll_new_series(client, dry: bool):
             cursor = resp.get("next_cursor")
             if not cursor:
                 break
+    # THE INFO-RISK GATE (Jack 2026-12-03, P1: incentive_mm, search INFO-RISK
+    # GATE): every programmed series' verdict -- one person or office decides
+    # it, when it chooses, or not -- read when due (a new series this run, a
+    # verdict over a week old a few at a time), BEFORE anything below enrolls.
+    # A failed read keeps the verdicts on file; a series never read is open.
+    newly_held: List[str] = []
+    try:
+        verdicts, newly_held, newly_open = imm_info_risk.run_sweep(
+            client, series=list(seen), dry=dry, log=log)
+        if dry:                       # nothing written: hold them in this run only
+            imm.INFO_RISK_HELD.clear()
+            imm.INFO_RISK_HELD.update({x: v for x, v in verdicts.items()
+                                       if v.get("verdict") == imm_info_risk.HOLD})
+        else:
+            imm.load_info_risk()
+    except Exception as e:                           # noqa: BLE001
+        log(f"! info-risk sweep failed ({e!r}); the verdicts on file stand")
     enrolled, review = [], []
     additions = []
     list_only = []                    # allowed by the wave list alone (below)
+    info_held = []                    # held by the info-risk gate (Jack's weekly list)
     for s, sample in sorted(seen.items()):
         if imm.IncentiveMarketMaker._allowed(sample):
             if allowed_by_wave_list_only(sample):
                 list_only.append((s, sample))
             continue                      # already covered somewhere
+        # the INFO-RISK GATE holds it: no family file takes it (a family that
+        # already holds it keeps its row, so Jack's keep -- or an open verdict
+        # on a later read -- puts it back at once), and it waits on Jack's
+        # weekly list instead of the review email
+        if imm.info_risk_held(s) is not None and not imm.info_risk_hand_listed(s):
+            info_held.append(s)
+            continue
         # A family-suffix series the bot has not source-verified yet
         # (2026-09-22, incentive_mm.ALLOW_FAMILY_SUFFIXES): the bot's own
         # refresh admits or rejects it within the hour; classifying it here
@@ -703,13 +729,17 @@ def enroll_new_series(client, dry: bool):
     # election market keeps the list's stop as its cutoff. One /series read
     # per such series per run.
     for s, sample in list_only:
-        if s in imm.ELECTION_EXCLUDE:
+        if s in imm.ELECTION_EXCLUDE or imm.info_risk_held(s) is not None:
             continue
         se = series_meta(client, s)
         if se.get("category") == "Elections" and \
                 not imm.endorsement_title(se.get("category"), se.get("title")):
             elec_additions.append(s)
             enrolled.append((s, ELECTION_LISTED_ENROLL_WHY, sample))
+    if info_held:
+        log(f"info-risk gate: {len(info_held)} paying series held out of enrollment"
+            + (f"; newly held this run: {', '.join(sorted(newly_held))}" if newly_held else "")
+            + " (python imm_info_risk.py --held)")
     if elec_additions and not dry:
         _merge_series_file(imm.election_extra_path(), elec_additions)
         log(f"election-enrolled {len(elec_additions)} Kalshi Elections "
