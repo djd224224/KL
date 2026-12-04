@@ -336,10 +336,45 @@ class TestWatch(unittest.TestCase):
         self.assertIn("696688", lines[2])
 
 
+SHIPPED_MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "pokemon_products.json")
+# December 2026 as mapped 2026-12-04: event code -> (TCGplayer id, kind)
+DEC_2026 = {
+    "151ULTCO": (502005, "sealed"), "30TCELPO": (704144, "sealed"),
+    "ASCHEREL": (668496, "sealed"), "ASCHERPO": (668497, "sealed"),
+    "BLOWATPR": (609597, "sealed"), "BUL": (684461, "card"),
+    "CELULTPR": (245140, "sealed"), "CHA2FD": (684462, "card"),
+    "CHA5D7": (714372, "card"), "CHAEX": (517045, "card"),
+    "FIRPARIL": (673436, "sealed"), "GENCOSHO": (686505, "card"),
+    "MEGCHAXE579": (659612, "card"), "MEGCHAXEC41": (654213, "sealed"),
+    "MEGRAYEX3F0": (728061, "card"), "MEGRAYEX448": (728062, "card"),
+    "MEWEX0AF": (696688, "card"), "MEWEXA13": (696687, "card"),
+    "PERORDBO": (672394, "sealed"), "PERORDPO": (672404, "sealed"),
+    "PIKEX109": (713256, "card"), "SQU": (684463, "card")}
+
+
 class TestShippedMap(unittest.TestCase):
+    def test_the_december_map_as_mapped_and_the_mew_rgbs_held(self):
+        got = pf.load_products(SHIPPED_MAP)
+        dec = {k[len("KXPOKEMON-26DEC"):]: (v["tcgplayer_id"], v["kind"])
+               for k, v in got.items() if k.startswith("KXPOKEMON-26DEC")}
+        self.assertEqual(dec, DEC_2026)
+        for k, v in got.items():
+            if k.startswith("KXPOKEMON-26DEC"):
+                # "<name> #<number> (<set>, <printing>)": a number is a card,
+                # Holofoil is TCGplayer's Foil and sealed is Normal
+                self.assertEqual(" #" in v["item"], v["kind"] == "card", k)
+                self.assertEqual(v["printing"],
+                                 "Foil" if v["item"].endswith(", Holofoil)") else "Normal", k)
+        with open(SHIPPED_MAP, encoding="utf-8") as f:
+            held = json.load(f)["_held"]
+        mews = {"KXPOKEMON-26DECMEW514", "KXPOKEMON-26DECMEW785", "KXPOKEMON-26DECMEW8FE"}
+        self.assertTrue(mews <= set(held))
+        self.assertFalse(mews & set(got))                 # held = unmapped, fail closed
+
     def test_the_october_map_matches_the_listed_rules(self):
-        got = pf.load_products(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                            "pokemon_products.json"))
+        got = {k: v for k, v in pf.load_products(SHIPPED_MAP).items()
+               if k.startswith("KXPOKEMON-26OCT")}
         want = {"KXPOKEMON-26OCTCHA": ("Charizard", 714372),
                 "KXPOKEMON-26OCTMEWEX": ("Mew ex", 696688),
                 "KXPOKEMON-26OCTPIKEX109": ("Pikachu ex - 109 (30th Celebration)", 713256),
