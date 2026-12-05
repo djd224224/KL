@@ -14418,7 +14418,8 @@ def _quote_trials_unreadable_expire() -> int:
     """QUOTE_TRIAL_UNREADABLE_MAX_H after the trial file stopped reading, the
     members go out; how many went."""
     bad = _quote_trials_state.get("bad_since")
-    if bad is None or not QUOTE_TRIAL_SERIES             or time.time() - bad < QUOTE_TRIAL_UNREADABLE_MAX_H * 3600.0:
+    if (bad is None or not QUOTE_TRIAL_SERIES
+            or time.time() - bad < QUOTE_TRIAL_UNREADABLE_MAX_H * 3600.0):
         return 0
     n = len(QUOTE_TRIAL_SERIES)
     QUOTE_TRIAL_SERIES.clear()
@@ -31583,9 +31584,22 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
     ov = SERIES_OVERRIDES.get(series)
     _was = [cutoff]
 
-    def _moved(kind: str, rule: str, unknown: Optional[str] = None) -> None:
-        # CUTOFF SOURCE: the rule that just moved the cutoff, if one did
-        if moved_by is not None and cutoff != _was[0]:
+    def _moved(kind: str, rule: str, unknown: Optional[str] = None,
+               row: Optional[datetime] = None) -> None:
+        # CUTOFF SOURCE: the rule that just moved the cutoff, if one did -- or
+        # a "row" rule whose date (`row`: a start, sale day, reveal or voting
+        # day on file) IS the cutoff, moved or not (r3 2026-12-05: KXECMOVD-
+        # 28NOV07's verified Nov 7 2028 row equals its ticker date, so it moved
+        # nothing, the source stayed the uncorroborated ticker date, and
+        # FALLBACK CUTOFFS stood it down -- 33 markets in 6 election-family
+        # events; every row rule passes its date, the class of that one). A
+        # row a min() leaves behind an earlier cutoff names nothing, and a stop
+        # that lands on the cutoff names nothing: its date may be the ticker's
+        # own.
+        if moved_by is not None and (
+                cutoff != _was[0]
+                or (row is not None and cutoff is not None and cutoff == row
+                    and cutoff != RELEASE_GUARD_UNKNOWN)):
             moved_by.append(("unknown", unknown or rule) if cutoff == RELEASE_GUARD_UNKNOWN
                             else (kind, rule))
         _was[0] = cutoff
@@ -31615,15 +31629,17 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
     if _ww_stop is not None:
         cutoff = _ww_stop if cutoff is None else min(cutoff, _ww_stop)
     _moved("stop", "its weekend weekly's Monday stop")
+    _row: Optional[datetime] = None
     if series == POWERSLAP_SERIES:
         start = EVENT_START_OVERRIDES.get(event_ticker)
         if start is not None:
-            cutoff = start - timedelta(minutes=OVERRIDE_BUFFER_MIN)
-    _moved("row", "its card's start on file")
+            cutoff = _row = start - timedelta(minutes=OVERRIDE_BUFFER_MIN)
+    _moved("row", "its card's start on file", row=_row)
     # MARATHONS (2026-10-30, see MARATHON_PREFIX): out before the division's
     # start on file -- here as well as in the resolver, since the orphan-
     # restore producer never asks the resolver -- and with none on file,
     # stood down.
+    _row = None
     if marathon_series(series):
         start = EVENT_START_OVERRIDES.get(event_ticker)
         if start is None:
@@ -31634,9 +31650,9 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"until research or imm_earnings_overrides.py --set adds "
                         f"its division's start")
         else:
-            early = start - timedelta(minutes=OVERRIDE_BUFFER_MIN)
+            early = _row = start - timedelta(minutes=OVERRIDE_BUFFER_MIN)
             cutoff = early if cutoff is None else min(cutoff, early)
-    _moved("row", "its race start on file", "no race start on file")
+    _moved("row", "its race start on file", "no race start on file", row=_row)
     # NOTE the event-day EXTENDER (event_day_cutoff_et) deliberately does NOT
     # live here — it shifts the ticker-date CANDIDATE inside trade_cutoff_utc,
     # before min() runs, so an occurrence-based cutoff still wins. Applying it
@@ -31766,7 +31782,8 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"{event_ticker}'s rules or an event_start_overrides "
                         f"row -- standing it down (fail closed)")
         cutoff = ad if cutoff is None else min(cutoff, ad)
-    _moved("row", "its auction sale day", "no sale date in its rules or on file")
+    _moved("row", "its auction sale day", "no sale date in its rules or on file",
+           row=ad if series in AUCTION_DATE_SERIES else None)
     if ov and ov.pre_event_days is not None:
         # AWARDS PRE-EVENT STAND-DOWN (2026-09-25, see AWARDS_SERIES): out
         # pre_event_days before the event's start; a table-only family's
@@ -31828,7 +31845,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                 cutoff = None
         cutoff = pre if cutoff is None else min(cutoff, pre)
     _moved("row", "its award reveal on file less its stand-down days",
-           "no award date on file")
+           "no award date on file", row=pre if ov and ov.pre_event_days is not None else None)
     if election_series(series):
         # ELECTION DAY (see ELECTION_DATES): out at the start of the VERIFIED
         # voting day. It REPLACES what came in -- trade_cutoff_utc built that
@@ -31854,7 +31871,10 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         if hand is not None:
             eday = min(eday, hand - timedelta(minutes=OVERRIDE_BUFFER_MIN))
         cutoff = eday
-    _moved("row", "its verified election day", "no verified election day")
+    # (the family's rows -- a voting day, a term end -- are its own research,
+    # never Kalshi's dates: one that gives the cutoff names it, moved or not)
+    _moved("row", "its verified election day", "no verified election day",
+           row=cutoff if election_series(series) else None)
     if event_ticker in ENS_EVENTS:
         # an election night session ends at ENS_END, in place of whatever
         # came in (its start is the series' blackout_et)
@@ -32108,8 +32128,18 @@ def ticker_date_rule(event_ticker: str) -> Optional[str]:
     own day, named -- None when the date it reads is the event's (CUTOFF
     SOURCE). A family reader in parse_event_date that returns a stop must be
     named here, or its markets read as ticker dates nothing corroborates.
-    Today one: the snow-day counts (their window's first day with the
-    in-season layer off, else SNOW_DAYS_STOP_MONTHS before its last day)."""
+    So must a pilot whose terms stop it at its ticker date. Today two: the
+    snow-day counts (their window's first day with the in-season layer off,
+    else SNOW_DAYS_STOP_MONTHS before its last day), and the Trump pilots on
+    the ticker-date cutoff by their terms -- KXEOWEEK (TRUMP WEEKLY PILOTS,
+    Jack 2026-10-11: "the normal ticker-date cutoff (00:00 ET on the week's
+    last day) applies", its strikes closing ~2 weeks after the week) and the
+    monthly TRUMPSAY join (2026-11-01: to the ticker-date cutoff, 00:00 ET on
+    the event's day). r3 2026-12-05: FALLBACK CUTOFFS stood KXEOWEEK down
+    after one refresh."""
+    if (series_of(event_ticker) in ("KXEOWEEK", "KXTRUMPSAYCOMPANY", "KXTRUMPSAYMONTH")
+            and twk_series(series_of(event_ticker))):
+        return "the Trump pilot's ticker-date stop"
     if snow_days_series(series_of(event_ticker)):
         if not SNOW_DAYS_IN_SEASON:
             return "the snow-day season's start"

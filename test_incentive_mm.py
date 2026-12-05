@@ -748,6 +748,73 @@ class TestCutoffSource(unittest.TestCase):
         self.assertEqual(imm.cutoff_source_after("none", why, cut),
                          "unknown:no race start on file")
 
+    def test_a_verified_election_row_on_the_ticker_date_is_its_source(self):
+        # r3 2026-12-05: a verified row that gives exactly the cutoff that came
+        # in moved nothing, so the source stayed the uncorroborated ticker date
+        # and FALLBACK CUTOFFS stood the event down (KXECMOVD-28NOV07 on its
+        # Nov 7 2028 row; five events on term-end rows)
+        ev = "KXFOOMAYOR-26OCT26"
+        td = parse_event_date(ev)
+        why = []
+        with mock.patch.object(imm, "ELECTION_DATES", imm._parse_election_dates(f"{ev}*=2026-10-26")):
+            cut = imm.apply_series_cutoff_adjustments("KXFOOMAYOR", ev, td, moved_by=why)
+            self.assertEqual(imm.apply_series_cutoff_adjustments("KXFOOMAYOR", ev, td), cut)
+        self.assertEqual(cut, td)
+        self.assertEqual(why, [("row", "its verified election day")])
+        self.assertEqual(imm.cutoff_source_after("ticker?", why, cut), "row:its verified election day")
+        # a row that moves it still names it once
+        why = []
+        with mock.patch.object(imm, "ELECTION_DATES", imm._parse_election_dates(f"{ev}*=2026-10-25")):
+            cut = imm.apply_series_cutoff_adjustments("KXFOOMAYOR", ev, td, moved_by=why)
+        self.assertEqual(cut, td - timedelta(days=1))
+        self.assertEqual(why, [("row", "its verified election day")])
+        # a stop that lands on the cutoff names nothing (its date may be the ticker's own)
+        dev, dtd = "KXDEBATE-26SEP15", parse_event_date("KXDEBATE-26SEP15")
+        why = []
+        with mock.patch.dict(imm.TWK_SAY_EVENT_STOPS, {dev: dtd}):
+            self.assertEqual(imm.apply_series_cutoff_adjustments("KXDEBATE", dev, dtd, moved_by=why), dtd)
+        self.assertEqual(why, [])
+
+    def test_a_row_on_the_cutoff_names_its_rule(self):
+        # the class of the election fix: every "row" rule's date that IS the
+        # cutoff names it, moved or not; one a min() leaves behind an earlier
+        # cutoff names nothing
+        buf = timedelta(minutes=imm.OVERRIDE_BUFFER_MIN)
+        start = utc(2026, 12, 12, 1)
+        for series, ev, rule, cut in (
+                (imm.POWERSLAP_SERIES, "KXPOWERSLAPMATCH-26DEC11AB", "its card's start on file",
+                 start - buf),
+                ("KXMARATHONNYC", "KXMARATHONNYC-26DEC11M", "its race start on file", start - buf),
+                ("KXART", "KXART-SOT10111DEC26", "its auction sale day", utc(2026, 12, 11, 5))):
+            with mock.patch.dict(imm.EVENT_START_OVERRIDES, {ev: start}), \
+                    mock.patch.object(imm, "AUCTION_DATE_SERIES", frozenset({"KXART"})):
+                why = []
+                imm.apply_series_cutoff_adjustments(series, ev, cut, moved_by=why)
+                self.assertIn(("row", rule), why, series)
+                if series != imm.POWERSLAP_SERIES:          # the card's start replaces
+                    why = []
+                    imm.apply_series_cutoff_adjustments(series, ev, cut - timedelta(days=1),
+                                                        moved_by=why)
+                    self.assertNotIn(("row", rule), why, series)
+
+    def test_the_trump_pilots_ticker_date_is_a_stop(self):
+        # r3 2026-12-05: the pilot quotes KXEOWEEK to 00:00 ET of its count
+        # week's last day by Jack's choice (10/11); FALLBACK CUTOFFS read that
+        # as a date nothing corroborates and stood it down after one refresh.
+        # The monthly TRUMPSAY join stops at its ticker date on the same terms.
+        ev, exp = "KXEOWEEK-26DEC12", utc(2026, 12, 26, 15)
+        name = "the Trump pilot's ticker-date stop"
+        with mock.patch.object(imm, "twk_series", lambda s: s in ("KXEOWEEK", "KXTRUMPSAYMONTH")):
+            self.assertEqual(imm.ticker_date_rule(ev), name)
+            self.assertEqual(imm.trade_cutoff_source(ev, None, exp),
+                             (parse_event_date(ev), "stop:" + name))
+            self.assertEqual(imm.ticker_date_rule("KXTRUMPSAYMONTH-27JAN01"), name)
+            self.assertIsNone(imm.ticker_date_rule("KXTRUMPSAYCOMPANY-27JAN01"))   # not on the pilot
+            self.assertIsNone(imm.ticker_date_rule("KXTRUMPACT-26DEC12"))
+        with mock.patch.object(imm, "twk_series", lambda s: False):          # the pilot off
+            self.assertIsNone(imm.ticker_date_rule(ev))
+            self.assertEqual(imm.trade_cutoff_source(ev, None, exp), (parse_event_date(ev), "ticker?"))
+
     def test_the_last_mover_names_the_source(self):
         why = [("stop", "a"), ("row", "b")]
         self.assertEqual(imm.cutoff_source_after("ticker", why, utc(2026, 12, 1)), "row:b")
@@ -837,17 +904,20 @@ class TestFallbackCutoffs(unittest.TestCase):
         self.assertIn(imm.FALLBACK_GAP_MARK, imm._config_gaps[self.EV]["msg"])
 
     def test_the_first_sight_survives_a_restart(self):
+        # a real time: the file's reader drops a sighting that is no time (r3:
+        # 1000.0 read as none since the landing review's filter)
+        t0 = float(int(time.time())) - 3600.0
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "cutoff_fallback_seen.json")
             a = imm.FallbackCutoffs(path)
             a.begin()
-            a.gate(self.S, self.EV, self.cut, None, 1000.0)
+            a.gate(self.S, self.EV, self.cut, None, t0)
             a.end(True)
             with open(path, encoding="utf-8") as f:
-                self.assertEqual(json.load(f)["events"], {self.EV: 1000.0})
+                self.assertEqual(json.load(f)["events"], {self.EV: t0})
             b = imm.FallbackCutoffs(path)          # the restarted bot
             b.begin()
-            self.assertEqual(b.gate(self.S, self.EV, self.cut, None, 1300.0),
+            self.assertEqual(b.gate(self.S, self.EV, self.cut, None, t0 + 300.0),
                              imm.RELEASE_GUARD_UNKNOWN)
             b.end(True)
             b.begin()

@@ -19,6 +19,7 @@ from types import SimpleNamespace                                    # noqa: E40
 from unittest import mock                                            # noqa: E402
 
 import incentive_mm as imm                                           # noqa: E402
+imm_test_sandbox.install(imm)
 
 QUIET = mock.patch.object(imm, "log", lambda *a, **k: None)
 
