@@ -462,6 +462,39 @@ def merge_periods(records):
     return out
 
 
+def _reward_num(r):
+    """A program's period_reward as a number (1e-4 $), or None if it has none."""
+    if r is None or isinstance(r, bool):
+        return None
+    if isinstance(r, (int, float)):
+        return r
+    try:
+        return float(r)
+    except (TypeError, ValueError):
+        return None
+
+
+def merge_period_rewards(programs):
+    """[(start_iso, end_iso, period_reward), ...], one per liquidity PROGRAM ->
+    (spans, rewards). spans are merge_periods' [start, end] for the same
+    windows, merged the same way; rewards[i] is the period_reward summed over
+    the programs merged into span i (overlapping programs on one market pay
+    together: incentive_mm.fetch_programs adds their $/day), in the API's
+    1e-4 $, or None when one of them has no reward."""
+    iv = sorted(((str(a), str(b), r) for a, b, r in programs
+                 if a and b and str(a) < str(b)), key=lambda x: (x[0], x[1]))
+    spans, rewards = [], []
+    for a, b, r in iv:
+        r = _reward_num(r)
+        if spans and a < spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], b)
+            rewards[-1] = None if rewards[-1] is None or r is None else rewards[-1] + r
+        else:
+            spans.append([a, b])
+            rewards.append(r)
+    return spans, rewards
+
+
 def split_by_period(hours, periods):
     """Split a market's hourly accrual {hour_index: est} across its periods
     [(start_ts, end_ts), ...] (sorted, non-overlapping, epoch seconds). The
@@ -512,11 +545,23 @@ def floored_accrual(total, hours, periods, floor=PAYOUT_FLOOR):
 # ----------------------------------------------------------------------------
 
 def refresh_programs():
+    """Write PROGRAM_CACHE (reward_programs.json): one record a market,
+    {"start", "end", "paid", "reward", "periods", "period_rewards"}.
+    - start / end / paid: the market's whole program window; paid if any was.
+    - reward: the period_reward of the FIRST program read for the market,
+      whichever program that was. Kept as it always was.
+    - periods: [[start, end, paid], ...], every liquidity period, overlaps merged.
+    - period_rewards (2026-12-05): each period's OWN period_reward (1e-4 $),
+      aligned with periods: programs merged into one period are summed, None
+      where one has no reward. On 12/05 every period of
+      KXTOURCANCEL-LOOP-12DEC26-T10 read the market's one reward, 1,700,000
+      ($170, its December program); every earlier week paid $100 or $85."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import incentive_mm as imm
     client = imm.build_client()
     by_market = {}
     records = defaultdict(dict)          # ticker -> (start, end) -> paid
+    programs = defaultdict(dict)         # ticker -> program id -> (start, end, period_reward)
     for status in (None, "active", "settled", "closed"):
         cursor, got = None, 0
         for _page in range(200):
@@ -537,6 +582,10 @@ def refresh_programs():
                         and p.get("start_date") and p.get("end_date"):
                     k = (p["start_date"], p["end_date"])
                     records[t][k] = records[t].get(k, False) or bool(p.get("paid_out"))
+                    # each program once (by id): the four status reads return many of
+                    # the same programs (12/05: None and settled read the same list)
+                    programs[t][p.get("id") or (k, p.get("period_reward"))] = (
+                        p["start_date"], p["end_date"], p.get("period_reward"))
                 cur = by_market.get(t)
                 rec = {"start": p.get("start_date"), "end": p.get("end_date"),
                        "paid": bool(p.get("paid_out")),
@@ -556,12 +605,21 @@ def refresh_programs():
         log(f"  programs status={status!r}: {got} rows, {len(by_market)} markets")
     # every liquidity PERIOD per market (the per-period floor), besides the
     # merged window the older fields describe
+    other = unaligned = 0
     for t, recs in records.items():
         if t in by_market:
             by_market[t]["periods"] = merge_periods(
                 (a, b, p) for (a, b), p in recs.items())
+            spans, rewards = merge_period_rewards(programs[t].values())
+            if spans == [p[:2] for p in by_market[t]["periods"]]:
+                by_market[t]["period_rewards"] = rewards
+                other += any(r != by_market[t].get("reward") for r in rewards)
+            else:                    # not expected: the same windows, merged the same way
+                unaligned += 1
     multi = sum(1 for v in by_market.values() if len(v.get("periods") or []) > 1)
     log(f"  program periods: {multi} markets span more than one period")
+    log(f"  period rewards: {other} markets have a period paying other than their `reward`"
+        + (f"; {unaligned} left without period_rewards (periods did not align)" if unaligned else ""))
     os.makedirs(STATUS_DIR, exist_ok=True)
     tmp = PROGRAM_CACHE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:

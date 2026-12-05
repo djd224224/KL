@@ -925,6 +925,13 @@ place once they are 35 days old, so `cycle_log_2026-10-01.csv` becomes
   are named `_raw`: they sum the API's `period_reward` as-is, whose unit is not
   dollars and is not verified, so compare them across time for a series rather
   than reading them as currency.
+- `reward_programs.json` (one record a market, rewritten daily at 07:50 ET by
+  `imm_reward_recon.py --refresh-programs`): `period_rewards` (2026-12-05) is
+  each period's own `period_reward` in 1e-4 $, aligned with `periods`
+  (overlapping programs summed; None where one has no reward). `reward` is
+  only the first program read for the market: on 12/05
+  KXTOURCANCEL-LOOP-12DEC26-T10 read $170 (its December program) for every
+  week; every earlier week paid $100 or $85.
 - `imm_health_alert.py` emails when the newest credit in `reward_credits.csv` is
   more than 3 days old. That ledger is the only record of money actually paid
   and has no API behind it — the human pasting the statement *is* the archive

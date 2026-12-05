@@ -11,7 +11,9 @@ import contextlib
 import io
 import os
 import sys
+import json
 import tempfile
+import types
 import unittest
 from datetime import datetime, timezone
 from unittest import mock
@@ -732,6 +734,91 @@ class TestLedgerHorizon(unittest.TestCase):
         self.assertEqual((pay["ledger_through"], pay["settled_cutoff"]),
                          ("2026-09-27", "2026-09-27T04:00:00Z"))
         self.assertIn("2 events ended later", out.getvalue())
+
+
+class TestPeriodRewards(unittest.TestCase):
+    """Each period's OWN reward (2026-12-05). The cache kept one `reward` a
+    market, the first program read for it, and every period was priced at it:
+    on 12/05 every week of KXTOURCANCEL-LOOP-12DEC26-T10 read 1,700,000 ($170,
+    its December program); every earlier week paid $100 or $85.
+    `period_rewards` records what each period pays, beside `periods`
+    (_cache_periods and _period_bounds unpack a period as exactly
+    (start, end, paid), so a 4th element would break them)."""
+
+    def test_a_relisting_keeps_its_own_reward_and_overlaps_add(self):
+        spans, rewards = rec.merge_period_rewards([
+            ("2026-11-12T05:00:00Z", "2026-11-19T05:00:00Z", 1000000),
+            ("2026-11-19T05:00:00Z", "2026-11-26T05:00:00Z", 1000000),   # re-listed
+            ("2026-12-06T05:00:00Z", "2026-12-12T04:59:00Z", 1700000),   # re-listed at more
+            ("2026-12-08T00:00:00Z", "2026-12-10T00:00:00Z", 300000),    # overlaps it: adds
+            ("2026-12-20T00:00:00Z", "2026-12-20T00:00:00Z", 999),       # empty: dropped
+        ])
+        self.assertEqual(spans, [["2026-11-12T05:00:00Z", "2026-11-19T05:00:00Z"],
+                                 ["2026-11-19T05:00:00Z", "2026-11-26T05:00:00Z"],
+                                 ["2026-12-06T05:00:00Z", "2026-12-12T04:59:00Z"]])
+        self.assertEqual(rewards, [1000000, 1000000, 2000000])
+
+    def test_the_spans_are_merge_periods_own(self):
+        progs = [("2026-09-10T16:49:00Z", "2026-09-22T16:49:00Z", 5),
+                 ("2026-09-22T16:49:00Z", "2026-09-23T16:49:00Z", 7),
+                 ("2026-09-22T20:00:00Z", "2026-09-24T00:00:00Z", 11),
+                 ("2026-09-22T20:00:00Z", "2026-09-24T00:00:00Z", 13)]   # a 2nd program, same window
+        spans, rewards = rec.merge_period_rewards(progs)
+        self.assertEqual(spans, [p[:2] for p in rec.merge_periods((a, b, False) for a, b, _r in progs)])
+        self.assertEqual(rewards, [5, 31])
+
+    def test_a_program_without_a_reward_leaves_its_period_unknown(self):
+        _spans, rewards = rec.merge_period_rewards([
+            ("2026-10-01T00:00:00Z", "2026-10-02T00:00:00Z", None),
+            ("2026-10-03T00:00:00Z", "2026-10-05T00:00:00Z", "400000"),
+            ("2026-10-04T00:00:00Z", "2026-10-06T00:00:00Z", None),
+            ("2026-10-07T00:00:00Z", "2026-10-08T00:00:00Z", "400000")])
+        self.assertEqual(rewards, [None, None, 400000.0])
+
+    def test_refresh_writes_each_periods_reward_and_the_rest_as_before(self):
+        def prog(pid, t, a, b, reward, paid=False, kind="liquidity"):
+            p = {"market_ticker": t, "incentive_type": kind, "start_date": a,
+                 "end_date": b, "period_reward": reward, "paid_out": paid}
+            if pid:
+                p["id"] = pid
+            return p
+        T = "KXTOURCANCEL-LOOP-12DEC26-T10"
+        week1 = prog("p1", T, "2026-11-12T05:00:00Z", "2026-11-19T05:00:00Z", 1000000, paid=True)
+        week2 = prog("p2", T, "2026-11-19T05:00:00Z", "2026-11-26T05:00:00Z", 1000000)
+        week4 = prog("p4", T, "2026-12-06T05:00:00Z", "2026-12-12T04:59:00Z", 1700000)
+        boost = prog(None, T, "2026-12-08T00:00:00Z", "2026-12-10T00:00:00Z", 300000)   # no id
+        volume = prog("v1", T, "2026-12-01T00:00:00Z", "2026-12-02T00:00:00Z", 50, kind="volume")
+        client = _FakePrograms({
+            None: [[week4, week1], [week2, boost, volume]],    # every program, two pages
+            "active": [[week4, boost]],                         # read again: counted once
+            "settled": [[week1]], "closed": [[]]})
+        fake_imm = types.ModuleType("incentive_mm")
+        fake_imm.build_client = lambda: client
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(sys.modules, {"incentive_mm": fake_imm}), \
+                mock.patch.object(rec, "STATUS_DIR", d), \
+                mock.patch.object(rec, "PROGRAM_CACHE", os.path.join(d, "reward_programs.json")), \
+                mock.patch.object(rec, "PROGRAM_HISTORY", os.path.join(d, "program_history.jsonl")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            rec.refresh_programs()
+            with open(os.path.join(d, "reward_programs.json"), encoding="utf-8") as f:
+                cache = json.load(f)
+        r = cache[T]
+        # as before: `reward` is the first program read; periods merge the overlap
+        self.assertEqual(r["reward"], 1700000)
+        self.assertEqual((r["start"], r["end"], r["paid"]),
+                         ("2026-11-12T05:00:00Z", "2026-12-12T04:59:00Z", True))
+        self.assertEqual(r["periods"], [["2026-11-12T05:00:00Z", "2026-11-19T05:00:00Z", True],
+                                        ["2026-11-19T05:00:00Z", "2026-11-26T05:00:00Z", False],
+                                        ["2026-12-06T05:00:00Z", "2026-12-12T04:59:00Z", False]])
+        self.assertEqual(set(r), {"start", "end", "paid", "reward", "periods", "period_rewards"})
+        # new: what each period pays (the boost, read twice and without an id, once)
+        self.assertEqual(r["period_rewards"], [1000000, 1000000, 2000000])
+        self.assertIn("period rewards: 1 markets have a period paying other than their `reward`",
+                      out.getvalue())
+        # the readers that unpack a period as (start, end, paid) read it as before
+        self.assertEqual(rec._cache_periods(r), [tuple(p) for p in r["periods"]])
+        self.assertEqual(len(rec._period_bounds(r)), 3)
 
 
 if __name__ == "__main__":
