@@ -821,5 +821,277 @@ class TestPeriodRewards(unittest.TestCase):
         self.assertEqual(len(rec._period_bounds(r)), 3)
 
 
+def _reference_by_market(rows):
+    """reward_programs.json as refresh_programs built it before 12/05: one dict
+    of record dicts, json.dump'ed whole. Kept to prove the compact writer
+    writes the same bytes."""
+    by_market, records, programs = {}, {}, {}
+    for p in rows:
+        t = p.get("market_ticker") or ""
+        if (p.get("incentive_type") or "liquidity") == "liquidity" \
+                and p.get("start_date") and p.get("end_date"):
+            k = (p["start_date"], p["end_date"])
+            w = records.setdefault(t, {})
+            w[k] = w.get(k, False) or bool(p.get("paid_out"))
+            programs.setdefault(t, {})[p.get("id") or (k, p.get("period_reward"))] = (
+                p["start_date"], p["end_date"], p.get("period_reward"))
+        cur = by_market.get(t)
+        r = {"start": p.get("start_date"), "end": p.get("end_date"),
+             "paid": bool(p.get("paid_out")), "reward": p.get("period_reward")}
+        if cur is None:
+            by_market[t] = r
+        else:
+            cur["paid"] = cur["paid"] or r["paid"]
+            if r["end"] and (not cur["end"] or r["end"] > cur["end"]):
+                cur["end"] = r["end"]
+            if r["start"] and (not cur["start"] or r["start"] < cur["start"]):
+                cur["start"] = r["start"]
+    for t, w in records.items():
+        by_market[t]["periods"] = rec.merge_periods((a, b, paid) for (a, b), paid in w.items())
+        spans, rewards = rec.merge_period_rewards(programs[t].values())
+        if spans == [q[:2] for q in by_market[t]["periods"]]:
+            by_market[t]["period_rewards"] = rewards
+    return by_market
+
+
+class _EndlessPrograms:
+    """A list that never ends: one row a page, a new cursor every time (or
+    always `same` when given), and pages listed in `fail` raise `times` times."""
+
+    def __init__(self, same=None, fail=(), times=10 ** 6, pages=None):
+        self.same, self.fail, self.times, self.pages = same, set(fail), times, pages
+        self.calls = []
+        self.raised = {}
+
+    def get(self, path, params=None):
+        params = dict(params or {})
+        self.calls.append(params)
+        if params.get("status"):
+            return {"incentive_programs": [], "next_cursor": None}
+        i = int(params.get("cursor") or 0) if self.same is None else len(self.calls) - 1
+        if i + 1 in self.fail and self.raised.get(i + 1, 0) < self.times:
+            self.raised[i + 1] = self.raised.get(i + 1, 0) + 1
+            raise RuntimeError(f"HTTP 503 on page {i + 1}")
+        last = self.pages is not None and i + 1 >= self.pages
+        return {"incentive_programs": [_prog(f"KXEND-{i}", "2026-09-01T00:00:00Z",
+                                             "2026-09-08T00:00:00Z")],
+                "next_cursor": None if last else (self.same or str(i + 1))}
+
+
+class TestProgramReadComplete(unittest.TestCase):
+    """The program read goes to the END of Kalshi's list (2026-12-05). Each
+    status stopped at 200 pages of 1,000 (80 before 09/27), so on every run
+    since at least 10/03 the file held no program that started before ~09/26
+    and the log said only "200000 rows". A read that cannot finish writes
+    nothing: the last complete file and program history stay."""
+
+    BEFORE = {"KXOLD-26SEP30-T1": {"start": "2026-09-01T00:00:00Z", "end": "2026-09-30T00:00:00Z",
+                                   "paid": True, "reward": 100,
+                                   "periods": [["2026-09-01T00:00:00Z", "2026-09-30T00:00:00Z", True]]}}
+
+    def refresh(self, client, before=None, **knobs):
+        """refresh_programs against `client` in a temp status dir holding
+        `before` -> (return value, cache on disk, program history on disk, log)."""
+        fake_imm = types.ModuleType("incentive_mm")
+        fake_imm.build_client = lambda: client
+        knobs = dict({"PROGRAM_PAGE_PACE_SECS": 0.0, "PROGRAM_PAGE_RETRY_SECS": 0.0}, **knobs)
+        with tempfile.TemporaryDirectory() as d:
+            cache = os.path.join(d, "reward_programs.json")
+            hist = os.path.join(d, "program_history.jsonl")
+            if before is not None:
+                with open(cache, "w", encoding="utf-8") as f:
+                    json.dump(before, f)
+            with contextlib.ExitStack() as st:
+                st.enter_context(mock.patch.dict(sys.modules, {"incentive_mm": fake_imm}))
+                st.enter_context(mock.patch.object(rec, "STATUS_DIR", d))
+                st.enter_context(mock.patch.object(rec, "PROGRAM_CACHE", cache))
+                st.enter_context(mock.patch.object(rec, "PROGRAM_HISTORY", hist))
+                for k, v in knobs.items():
+                    st.enter_context(mock.patch.object(rec, k, v))
+                out = st.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                ret = rec.refresh_programs()
+            got = h = self.text = None
+            if os.path.exists(cache):
+                with open(cache, encoding="utf-8") as f:
+                    self.text = f.read()
+                got = json.loads(self.text)
+            if os.path.exists(hist):
+                with open(hist, encoding="utf-8") as f:
+                    h = f.read()
+        return ret, got, h, out.getvalue()
+
+    def test_every_page_is_read_past_the_old_200_page_cap(self):
+        pages = [[_prog(f"KXLONG-{i}", "2026-09-01T00:00:00Z", "2026-09-08T00:00:00Z")]
+                 for i in range(250)]
+        client = _FakePrograms({None: pages})
+        ret, got, hist, out = self.refresh(client, before=self.BEFORE)
+        self.assertEqual(len(got), 250)                       # 200 pages read 200
+        self.assertEqual(ret, len(got))                       # the markets written
+        self.assertNotIn("KXOLD-26SEP30-T1", got)             # rewritten whole, as before
+        self.assertIn("programs status=None: 250 rows in 250 page(s), 250 markets", out)
+        self.assertEqual(len(client.calls), 250 + 2)          # + one page each: active, closed
+        # "settled" is not a status Kalshi filters on (12/05: the full list again)
+        self.assertEqual({p.get("status") for _path, p in client.calls}, {None, "active", "closed"})
+        self.assertIn('"series": "KXLONG"', hist)
+        self.assertNotIn("FAILED", out)
+
+    def test_a_list_that_never_ends_writes_nothing(self):
+        ret, got, hist, out = self.refresh(_EndlessPrograms(), before=self.BEFORE,
+                                           PROGRAM_MAX_PAGES=5)
+        self.assertIsNone(ret)
+        self.assertEqual(got, self.BEFORE)                    # the last complete read stays
+        self.assertIsNone(hist)                               # and no day of history from a part
+        # "FAILED" is what the daily review's task-log scan flags (imm_review.TASK_LOG_ERR)
+        self.assertIn("! program read FAILED, status=None: stopped at the 5-page cap with the "
+                      "list not ended (raise IMM_PROGRAM_MAX_PAGES): reward_programs.json and the "
+                      "program history NOT rewritten; the last complete read stays", out)
+
+    def test_a_repeated_cursor_writes_nothing(self):
+        ret, got, _h, out = self.refresh(_EndlessPrograms(same="c1"), before=self.BEFORE)
+        self.assertIsNone(ret)
+        self.assertEqual(got, self.BEFORE)
+        self.assertIn("program read FAILED, status=None: the list repeated a cursor after page 2", out)
+
+    def test_a_page_that_fails_is_tried_again(self):
+        client = _EndlessPrograms(fail={2}, times=PAGE_FAILS_ONCE, pages=3)
+        ret, got, _h, out = self.refresh(client, before=self.BEFORE)
+        self.assertEqual(sorted(got), ["KXEND-0", "KXEND-1", "KXEND-2"])
+        self.assertEqual(client.raised, {2: 1})
+        self.assertNotIn("FAILED", out)
+
+    def test_a_page_that_keeps_failing_writes_nothing(self):
+        client = _EndlessPrograms(fail={2}, pages=3)
+        ret, got, _h, out = self.refresh(client, before=self.BEFORE)
+        self.assertIsNone(ret)
+        self.assertEqual(got, self.BEFORE)
+        self.assertEqual(client.raised, {2: rec.PROGRAM_PAGE_TRIES})
+        self.assertIn("program read FAILED, status=None page 2 failed 4 times (HTTP 503 on page 2)", out)
+
+    def test_with_no_file_yet_a_failed_read_still_writes_nothing(self):
+        ret, got, hist, _out = self.refresh(_EndlessPrograms(), PROGRAM_MAX_PAGES=3)
+        self.assertEqual((ret, got, hist), (None, None, None))
+
+    def test_pages_are_paced(self):
+        client = _FakePrograms({None: [[_prog("KXP-1", "2026-09-01T00:00:00Z", "2026-09-08T00:00:00Z")]] * 3})
+        with mock.patch.object(rec.time, "sleep") as slept:
+            self.refresh(client, PROGRAM_PAGE_PACE_SECS=0.25)
+        self.assertEqual([c.args for c in slept.call_args_list], [(0.25,), (0.25,)])   # pages 2 and 3
+
+
+    def test_the_file_is_the_bytes_the_dict_of_records_dumped(self):
+        """12/05: each market is held as one short list and the file written a
+        market at a time (the complete list is ~350k markets). The file must be
+        the bytes json.dump wrote from the dict of record dicts, and the program
+        history the same rows."""
+        def prog(pid, t, a, b, reward, paid=False, kind="liquidity"):
+            p = {"market_ticker": t, "incentive_type": kind, "start_date": a,
+                 "end_date": b, "period_reward": reward, "paid_out": paid}
+            if pid:
+                p["id"] = pid
+            return p
+        A, B = "2026-09-01T00:00:00Z", "2026-09-08T00:00:00Z"
+        C, D = "2026-09-08T00:00:00Z", "2026-09-15T00:00:00Z"
+        none_pages = [
+            [prog("a1", "KXA-1", C, D, 1700000),                          # read first: `reward`
+             prog("a2", "KXA-1", A, B, 1000000, paid=True),
+             prog("v1", "KXA-1", "2026-08-01T00:00:00Z", "2026-12-31T00:00:00Z", 50, kind="volume"),
+             prog("b1", "KXB-1", A, B, 5, kind="volume"),                # no liquidity: no periods
+             prog("c1", "KXC-1", None, B, 7),                            # no start: no period
+             prog("c2", "KXC-1", A, D, "400000"),
+             prog(None, "", A, B, None)],                                # no ticker, no reward
+            [prog(None, "KXD-1", A, D, 2.5),                             # no id, read twice: once
+             prog(None, "KXD-1", A, D, 2.5),
+             prog("d3", "KXD-1", A, D, 2.5),                             # an id, same window: adds
+             prog("d4", "KXD-1", "2026-09-05T00:00:00Z", "2026-09-20T00:00:00Z", 1.0),
+             prog("e1", "KX\u00c9-1", A, B, 3),                          # escaped as json.dump does
+             prog("f1", "KXF-1", A, D, 9)]]
+        active = [[prog("a1", "KXA-1", C, D, 1700000, paid=True),         # paid since the first read
+                   prog("f1", "KXF-1", A, B, 9)]]                        # its window moved: unaligned
+        closed = [[prog("a2", "KXA-1", A, B, 1000000, paid=True),
+                   prog("g1", "KXG-1", A, B, 0, paid=True)]]              # only in a status list
+        client = _FakePrograms({None: none_pages, "active": active, "closed": closed})
+        ret, got, hist, out = self.refresh(client)
+        want = _reference_by_market([p for page in none_pages + active + closed for p in page])
+        dumped = io.StringIO()
+        json.dump(want, dumped)
+        self.assertEqual(self.text, dumped.getvalue())
+        self.assertEqual(ret, 8)
+        self.assertEqual(got["KXD-1"]["period_rewards"], [6.0])
+        self.assertEqual(got["KXA-1"]["periods"], [[A, B, True], [C, D, True]])
+        self.assertNotIn("period_rewards", got["KXF-1"])
+        self.assertIn("program periods: 1 markets span more than one period", out)
+        self.assertIn("period rewards: 3 markets have a period paying other than their `reward`; "
+                      "1 left without period_rewards (periods did not align)", out)
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(rec, "PROGRAM_HISTORY", os.path.join(d, "h.jsonl")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rec._append_program_history(want)
+            with open(os.path.join(d, "h.jsonl"), encoding="utf-8") as f:
+                ref = f.read()
+
+        def rows(txt):
+            return [{k: v for k, v in json.loads(x).items() if k != "run_ts"}
+                    for x in txt.splitlines()]
+        self.assertEqual(rows(hist), rows(ref))
+        self.assertEqual(len(rows(hist)), 8)          # one a series, the empty ticker's too
+
+
+class TestLoadProgramsSelective(unittest.TestCase):
+    """load_programs(markets) decodes only those markets' records (2026-12-05:
+    the file holds every program Kalshi lists, ~350k markets and ~75 MB, about
+    1 KB a market once decoded; reconcile and unpaid_estimate want only the
+    markets the IMM accrued on)."""
+
+    DOC = {"KXA-1": {"start": "2026-09-01T00:00:00Z", "end": "2026-09-08T00:00:00Z", "paid": True,
+                     "reward": 5, "periods": [["2026-09-01T00:00:00Z", "2026-09-08T00:00:00Z", True]],
+                     "period_rewards": [5]},
+           "KXA-10": {"start": None, "end": None, "paid": False, "reward": None},
+           "KXB-26DEC31-T1.5": {"start": "2026-12-01T00:00:00Z", "end": "2026-12-31T00:00:00Z",
+                                "paid": False, "reward": 200000, "periods": []}}
+
+    def load(self, text, markets=None):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "reward_programs.json")
+            if text is not None:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+            with mock.patch.object(rec, "PROGRAM_CACHE", path):
+                return rec.load_programs(markets)
+
+    def test_the_wanted_markets_as_json_load_reads_them(self):
+        for text in (json.dumps(self.DOC), json.dumps(self.DOC, indent=1)):
+            self.assertEqual(self.load(text), self.DOC)
+            self.assertEqual(self.load(text, {"KXA-1", "KXB-26DEC31-T1.5", "KXNOPE-1"}),
+                             {t: self.DOC[t] for t in ("KXA-1", "KXB-26DEC31-T1.5")})
+            self.assertEqual(self.load(text, ["KXA-10"]), {"KXA-10": self.DOC["KXA-10"]})
+            self.assertEqual(self.load(text, ()), {})
+
+    def test_no_file_or_a_bad_one_reads_empty(self):
+        for markets in (None, {"KXA-1"}):
+            self.assertEqual(self.load(None, markets), {})
+            self.assertEqual(self.load("not json", markets), {})
+
+    def test_reconcile_reads_only_the_markets_it_estimates(self):
+        est = {"KXA-1": {"est": 2.0, "first": 1.0, "last": 2.0, "cycles": 1, "two_sided": 1}}
+        with mock.patch.object(rec, "load_ledger", return_value=[]), \
+                mock.patch.object(rec, "rebuild_estimates", return_value=est), \
+                mock.patch.object(rec, "rebuild_hourly", return_value={}), \
+                mock.patch.object(rec, "load_programs", return_value={}) as lp:
+            rec.reconcile(now_utc=datetime(2026, 12, 5, tzinfo=timezone.utc))
+        self.assertEqual([set(c.args[0]) for c in lp.call_args_list], [{"KXA-1"}])
+
+    def test_unpaid_reads_only_the_markets_that_accrued(self):
+        hourly = {"KXA-1": {490000: 1.0}, "KXB-26DEC31-T1.5": {490001: 2.0}}
+        with mock.patch.object(rec, "load_programs", return_value={}) as lp, \
+                mock.patch.object(rec, "PROGRAM_CACHE", os.path.join(
+                    tempfile.gettempdir(), "no_such_program_cache.json")):
+            rec.unpaid_estimate(_FakePrograms({}), now_utc=datetime(2026, 12, 5, tzinfo=timezone.utc),
+                                calib={}, hourly=hourly)
+        self.assertEqual([set(c.args[0]) for c in lp.call_args_list], [set(hourly)])
+
+
+PAGE_FAILS_ONCE = 1
+
+
 if __name__ == "__main__":
     unittest.main()

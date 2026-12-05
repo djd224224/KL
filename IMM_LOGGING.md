@@ -931,7 +931,10 @@ place once they are 35 days old, so `cycle_log_2026-10-01.csv` becomes
   (overlapping programs summed; None where one has no reward). `reward` is
   only the first program read for the market: on 12/05
   KXTOURCANCEL-LOOP-12DEC26-T10 read $170 (its December program) for every
-  week; every earlier week paid $100 or $85.
+  week; every earlier week paid $100 or $85. The file is written only from a
+  complete read of Kalshi's program list (since 12/05; before, each status
+  stopped at 200 pages, and no program that started before ~09/26 was in it).
+  A failed read logs "program read FAILED" and leaves the last file.
 - `imm_health_alert.py` emails when the newest credit in `reward_credits.csv` is
   more than 3 days old. That ledger is the only record of money actually paid
   and has no API behind it — the human pasting the statement *is* the archive

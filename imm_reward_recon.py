@@ -73,6 +73,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
@@ -544,6 +545,46 @@ def floored_accrual(total, hours, periods, floor=PAYOUT_FLOOR):
 # "not paid YET" — a long-dated program simply has not settled.
 # ----------------------------------------------------------------------------
 
+# THE PROGRAM READ GOES TO THE END OF KALSHI'S LIST (2026-12-05). Each status
+# was read for at most 200 pages of 1,000 (80 before 09/27). The None and
+# settled reads stopped at exactly 200,000 rows on every run since at least
+# 10/03. The lists come back roughly newest first, so reward_programs.json
+# never held a program that started before ~09/26: 124 of five series' 401
+# programs on 12/05, 88 of their 184 markets missing entirely. The log said
+# "200000 rows" and nothing flagged it. Now:
+# - every status is read until its list ends; PROGRAM_MAX_PAGES only guards
+#   against a list that never ends, and reaching it is a failed read;
+# - a page that fails is tried PROGRAM_PAGE_TRIES times in all,
+#   PROGRAM_PAGE_RETRY_SECS apart, on top of the client's own retries;
+# - a failed read (a page that keeps failing, a repeated cursor, the cap)
+#   writes NOTHING: the last complete file and the program history stay, and
+#   the log says FAILED, which the daily review's task-log scan reads.
+# Pages are paced PROGRAM_PAGE_PACE_SECS apart: the read spends the account's
+# read budget, which every live bot shares (kalshi_reads paces the same way).
+# The statuses: no status returns EVERY program. Read in full on 12/05 it was
+# 451,281 programs in 452 pages, and the active (8,129), closed (28,555) and
+# upcoming (1,373) lists were all inside it, id for id. "settled" is not a
+# status Kalshi filters on: it returned the same 451,281 programs again, so
+# it is no longer read (452 pages a day). active and closed stay, 38 pages,
+# in case the unfiltered list ever leaves a status out.
+PROGRAM_MAX_PAGES = max(1, int(os.environ.get("IMM_PROGRAM_MAX_PAGES", "2000")))
+PROGRAM_PAGE_TRIES = 4
+PROGRAM_PAGE_RETRY_SECS = 30.0
+PROGRAM_PAGE_PACE_SECS = float(os.environ.get("IMM_PROGRAM_PAGE_PACE_SECS", "0.25"))
+PROGRAM_STATUSES = (None, "active", "closed")
+
+
+def _program_page(client, params):
+    """One page of GET /incentive_programs, tried PROGRAM_PAGE_TRIES times."""
+    for attempt in range(PROGRAM_PAGE_TRIES):
+        try:
+            return client.get("/incentive_programs", params=params)
+        except Exception:
+            if attempt + 1 == PROGRAM_PAGE_TRIES:
+                raise
+            time.sleep(PROGRAM_PAGE_RETRY_SECS)
+
+
 def refresh_programs():
     """Write PROGRAM_CACHE (reward_programs.json): one record a market,
     {"start", "end", "paid", "reward", "periods", "period_rewards"}.
@@ -555,85 +596,124 @@ def refresh_programs():
       aligned with periods: programs merged into one period are summed, None
       where one has no reward. On 12/05 every period of
       KXTOURCANCEL-LOOP-12DEC26-T10 read the market's one reward, 1,700,000
-      ($170, its December program); every earlier week paid $100 or $85."""
+      ($170, its December program); every earlier week paid $100 or $85.
+    Written only from a COMPLETE read, every status's list to its end; a
+    failed read leaves the last file and program history and returns None.
+    Returns the number of markets written.
+    Memory (2026-12-05): the complete list is ~350k markets. Built as one dict
+    of record dicts, as the file used to be, it needs ~600 MB (modelled) on a
+    box that often has ~550 MB free. So each market is held as one short list
+    and the file is written a market at a time: the same bytes json.dump wrote
+    from that dict (test_imm_reward_recon checks it)."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import incentive_mm as imm
     client = imm.build_client()
-    by_market = {}
-    records = defaultdict(dict)          # ticker -> (start, end) -> paid
-    programs = defaultdict(dict)         # ticker -> program id -> (start, end, period_reward)
-    for status in (None, "active", "settled", "closed"):
-        cursor, got = None, 0
-        for _page in range(200):
+    # ticker -> [start, end, paid, reward, rows], markets in the order first read.
+    # start / end / paid widen over every program read; reward stays the first's.
+    # rows: every liquidity program read with both dates, in read order, as
+    # (program key, start, end, period_reward, paid). The status reads return
+    # many of the same programs; the rows are folded below by window and key.
+    markets = {}
+    same = {}                        # one object for each repeated date or reward
+
+    def one(v):
+        return same.setdefault(v, v) if type(v) in (str, int) else v
+
+    failed = None
+    for status in PROGRAM_STATUSES:
+        cursor, got, seen = None, 0, set()
+        for page in range(1, PROGRAM_MAX_PAGES + 1):
             params = {"limit": 1000}
             if status:
                 params["status"] = status
             if cursor:
                 params["cursor"] = cursor
+            if page > 1:
+                time.sleep(PROGRAM_PAGE_PACE_SECS)
             try:
-                r = client.get("/incentive_programs", params=params)
+                r = _program_page(client, params)
             except Exception as e:
-                log(f"  ! program page failed ({status}): {e}")
+                failed = (f"status={status!r} page {page} failed "
+                          f"{PROGRAM_PAGE_TRIES} times ({e})")
                 break
             batch = r.get("incentive_programs") or []
             for p in batch:
-                t = p.get("market_ticker") or ""
-                if (p.get("incentive_type") or "liquidity") == "liquidity" \
-                        and p.get("start_date") and p.get("end_date"):
-                    k = (p["start_date"], p["end_date"])
-                    records[t][k] = records[t].get(k, False) or bool(p.get("paid_out"))
-                    # each program once (by id): the four status reads return many of
-                    # the same programs (12/05: None and settled read the same list)
-                    programs[t][p.get("id") or (k, p.get("period_reward"))] = (
-                        p["start_date"], p["end_date"], p.get("period_reward"))
-                cur = by_market.get(t)
-                rec = {"start": p.get("start_date"), "end": p.get("end_date"),
-                       "paid": bool(p.get("paid_out")),
-                       "reward": p.get("period_reward")}
-                if cur is None:
-                    by_market[t] = rec
+                t = str(p.get("market_ticker") or "")
+                start, end = one(p.get("start_date")), one(p.get("end_date"))
+                reward, paid = one(p.get("period_reward")), bool(p.get("paid_out"))
+                m = markets.get(t)
+                if m is None:
+                    m = markets[t] = [start, end, paid, reward, None]
                 else:
-                    cur["paid"] = cur["paid"] or rec["paid"]
-                    if rec["end"] and (not cur["end"] or rec["end"] > cur["end"]):
-                        cur["end"] = rec["end"]
-                    if rec["start"] and (not cur["start"] or rec["start"] < cur["start"]):
-                        cur["start"] = rec["start"]
+                    m[2] = m[2] or paid
+                    if end and (not m[1] or end > m[1]):
+                        m[1] = end
+                    if start and (not m[0] or start < m[0]):
+                        m[0] = start
+                if (p.get("incentive_type") or "liquidity") == "liquidity" and start and end:
+                    row = (p.get("id") or ((start, end), reward), start, end, reward, paid)
+                    if m[4] is None:
+                        m[4] = [row]
+                    else:
+                        m[4].append(row)
             got += len(batch)
             cursor = r.get("next_cursor")
             if not cursor or not batch:
                 break
-        log(f"  programs status={status!r}: {got} rows, {len(by_market)} markets")
-    # every liquidity PERIOD per market (the per-period floor), besides the
-    # merged window the older fields describe
-    other = unaligned = 0
-    for t, recs in records.items():
-        if t in by_market:
-            by_market[t]["periods"] = merge_periods(
-                (a, b, p) for (a, b), p in recs.items())
-            spans, rewards = merge_period_rewards(programs[t].values())
-            if spans == [p[:2] for p in by_market[t]["periods"]]:
-                by_market[t]["period_rewards"] = rewards
-                other += any(r != by_market[t].get("reward") for r in rewards)
-            else:                    # not expected: the same windows, merged the same way
-                unaligned += 1
-    multi = sum(1 for v in by_market.values() if len(v.get("periods") or []) > 1)
-    log(f"  program periods: {multi} markets span more than one period")
-    log(f"  period rewards: {other} markets have a period paying other than their `reward`"
-        + (f"; {unaligned} left without period_rewards (periods did not align)" if unaligned else ""))
+            if cursor in seen:
+                failed = f"status={status!r}: the list repeated a cursor after page {page}"
+                break
+            seen.add(cursor)
+        else:
+            failed = (f"status={status!r}: stopped at the {PROGRAM_MAX_PAGES}-page cap with "
+                      f"the list not ended (raise IMM_PROGRAM_MAX_PAGES)")
+        log(f"  programs status={status!r}: {got} rows in {page} page(s), "
+            f"{len(markets)} markets")
+        if failed:
+            log(f"  ! program read FAILED, {failed}: reward_programs.json and the "
+                f"program history NOT rewritten; the last complete read stays")
+            return None
+    multi = other = unaligned = 0
     os.makedirs(STATUS_DIR, exist_ok=True)
     tmp = PROGRAM_CACHE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(by_market, f)
+        f.write("{")
+        for i, (t, (start, end, paid, reward, rows)) in enumerate(markets.items()):
+            rec = {"start": start, "end": end, "paid": paid, "reward": reward}
+            if rows is not None:
+                # every liquidity PERIOD (the per-period floor), besides the merged
+                # window the older fields describe: a window is paid if any read
+                # of it was; a program counts once, by id
+                windows, progs = {}, {}
+                for key, a, b, pr, pd in rows:
+                    windows[(a, b)] = windows.get((a, b), False) or pd
+                    progs[key] = (a, b, pr)
+                rec["periods"] = merge_periods((a, b, pd) for (a, b), pd in windows.items())
+                spans, rewards = merge_period_rewards(progs.values())
+                if spans == [q[:2] for q in rec["periods"]]:
+                    rec["period_rewards"] = rewards
+                    other += any(x != reward for x in rewards)
+                else:                # not expected: the same windows, merged the same way
+                    unaligned += 1
+                multi += len(rec["periods"]) > 1
+            f.write((", " if i else "") + json.dumps(t) + ": " + json.dumps(rec))
+        f.write("}")
+    log(f"  program periods: {multi} markets span more than one period")
+    log(f"  period rewards: {other} markets have a period paying other than their `reward`"
+        + (f"; {unaligned} left without period_rewards (periods did not align)" if unaligned else ""))
     os.replace(tmp, PROGRAM_CACHE)
-    _append_program_history(by_market)
-    return by_market
+    _append_program_history((t, {"start": m[0], "end": m[1], "paid": m[2], "reward": m[3]})
+                            for t, m in markets.items())
+    return len(markets)
 
 
 PROGRAM_HISTORY = os.path.join(STATUS_DIR, "program_history.jsonl")
 
 
 def _append_program_history(by_market):
-    """Daily per-series roll-up of the reward-program supply.
+    """Daily per-series roll-up of the reward-program supply. `by_market` is
+    {ticker: record} or (ticker, record) pairs: refresh_programs passes pairs,
+    as it no longer holds the dict (12/05).
 
     reward_programs.json is fully OVERWRITTEN on every run and its `paid`
     flags mutate in place, so there has never been a time series of pool
@@ -659,7 +739,7 @@ def _append_program_history(by_market):
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         agg = defaultdict(lambda: {"n_markets": 0, "n_active": 0, "n_paid": 0,
                                    "rewards": [], "n_started": 0, "n_ended": 0})
-        for tkr, rec in by_market.items():
+        for tkr, rec in (by_market.items() if isinstance(by_market, dict) else by_market):
             series = tkr.split("-")[0]
             a = agg[series]
             a["n_markets"] += 1
@@ -711,14 +791,39 @@ def _append_program_history(by_market):
         log(f"  ! program history append failed ({e}); continuing")
 
 
-def load_programs():
-    if os.path.exists(PROGRAM_CACHE):
-        try:
-            with open(PROGRAM_CACHE, encoding="utf-8") as f:
+# a market's key in reward_programs.json: a record is the only value that is an
+# object, so only market keys are followed by "{"
+_CACHE_MARKET_KEY = re.compile(r'"([^"\\]+)"\s*:\s*\{')
+
+
+def load_programs(markets=None):
+    """The program cache, {market_ticker: record}. With `markets`, only
+    those markets' records: the file is read as text and only their keys
+    decoded. Since 12/05 the file holds every program Kalshi lists (~350k
+    markets, ~75 MB, ~1 KB a market once decoded), and reconcile and
+    unpaid_estimate each want only the markets the IMM accrued on."""
+    if not os.path.exists(PROGRAM_CACHE):
+        return {}
+    try:
+        with open(PROGRAM_CACHE, encoding="utf-8") as f:
+            if markets is None:
                 return json.load(f)
-        except (OSError, ValueError):
-            pass
-    return {}
+            txt = f.read()
+    except (OSError, ValueError):
+        return {}
+    want = set(markets)
+    out = {}
+    dec = json.JSONDecoder()
+    for m in _CACHE_MARKET_KEY.finditer(txt):
+        t = m.group(1)
+        if t in want and t not in out:
+            try:
+                rec, _end = dec.raw_decode(txt, m.end() - 1)
+            except ValueError:
+                continue
+            if isinstance(rec, dict):
+                out[t] = rec
+    return out
 
 
 def _ts(iso_str):
@@ -829,13 +934,13 @@ def unpaid_estimate(client, now_utc=None, calib=None, hourly=None):
     now = now_utc or datetime.now(timezone.utc)
     day0 = now.astimezone(et).date() - timedelta(days=UNPAID_SINCE_DAYS)
     since_ts = et.localize(datetime(day0.year, day0.month, day0.day)).timestamp()
-    progs = load_programs()
+    if hourly is None:
+        hourly = rebuild_hourly()
+    progs = load_programs(hourly)        # only an accruing market can count
     try:
         cache_ts = os.path.getmtime(PROGRAM_CACHE)
     except OSError:
         cache_ts = now.timestamp() - 10 * 86400
-    if hourly is None:
-        hourly = rebuild_hourly()
 
     # The cache's paid flags are as old as the last statement. The closed /
     # settled lists page newest START first, so to re-read the flag of a
@@ -959,7 +1064,7 @@ def reconcile(since=None, floor=PAYOUT_FLOOR, now_utc=None):
     ledger = load_ledger()
     _note_ledger(ledger)          # 4+ part markets join to these events
     est = rebuild_estimates()
-    progs = load_programs()
+    progs = load_programs(est)           # only a market with an estimate is read
     hourly = rebuild_hourly(max_date=HOURLY_MAX_DATE) if FLOOR_PER_PERIOD else {}
     now = (now_utc or datetime.now(timezone.utc)).timestamp()
     cutoff = ledger_cutoff(ledger)
@@ -1273,7 +1378,7 @@ def main(argv=None):
         refresh_programs()
 
     if args.report or args.statement:
-        if not load_programs():
+        if not (os.path.exists(PROGRAM_CACHE) and os.path.getsize(PROGRAM_CACHE) > 2):
             log("note: no program cache — run with --refresh-programs to tell "
                 "'never paid' apart from 'not paid yet'")
         rec, ledger = reconcile(since=args.since, floor=args.floor)
