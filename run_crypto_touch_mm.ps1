@@ -32,6 +32,14 @@ $env:CRYPTO_RISK_COIN_10 = "500"
 $env:CRYPTO_RISK_ALL_10 = "1200"
 $env:CRYPTO_RISK_ALL_20 = "2000"
 $RiskEnv = "set CRYPTO_RISK_GATE=$RiskGate&& set CRYPTO_RISK_COIN_10=500&& set CRYPTO_RISK_ALL_10=1200&& set CRYPTO_RISK_ALL_20=2000&& "
+# Reward-program size-up (crypto_touch_mm PROGRAM_SIZE_MULT: x2.5 ladder, caps,
+# skew, reduce-only and risk-gate limits while a market's liquidity program is
+# live). OFF since Jack 2026-12-05 ("Yes"): in the 12/04 BTC crash the x2.5
+# caps let the MIN books keep adding (x2.5-only fills -$604, modelled replay).
+# "1" = off; "2.5" (the code default) turns it back on at the next restart.
+$ProgramMult = "1"
+$env:CMM_PROGRAM_SIZE_MULT = $ProgramMult
+$ProgramEnv = "set CMM_PROGRAM_SIZE_MULT=$ProgramMult&& "
 # Task Scheduler sessions can lack APPDATA, which hides pip --user installs
 # (requests/pytz/cryptography live in the user site-packages). Set PYTHONPATH
 # inside the cmd line below — env set here has not reliably reached python
@@ -73,8 +81,8 @@ while ($true) {
     Add-Content $log "$(Get-Date -Format u) launcher: starting $Market live"
     # cmd-level redirection appends raw utf-8 bytes; PowerShell's *>> would
     # write UTF-16 and wrap stderr lines in NativeCommandError noise.
-    Add-Content $log "launcher env: PYTHONPATH=$UserSite CMM_POLL_SECS=$env:CMM_POLL_SECS CRYPTO_RISK_GATE=$env:CRYPTO_RISK_GATE"
-    $code = Invoke-GuardedBot "set PYTHONPATH=$UserSite&& ${RiskEnv}set CMM_POLL_SECS=$PollSecs&& `"$Python`" `"$Repo\crypto_touch_mm.py`" --market $Market --live >> `"$log`" 2>&1" $Repo
+    Add-Content $log "launcher env: PYTHONPATH=$UserSite CMM_POLL_SECS=$env:CMM_POLL_SECS CRYPTO_RISK_GATE=$env:CRYPTO_RISK_GATE CMM_PROGRAM_SIZE_MULT=$env:CMM_PROGRAM_SIZE_MULT"
+    $code = Invoke-GuardedBot "set PYTHONPATH=$UserSite&& ${RiskEnv}${ProgramEnv}set CMM_POLL_SECS=$PollSecs&& `"$Python`" `"$Repo\crypto_touch_mm.py`" --market $Market --live >> `"$log`" 2>&1" $Repo
     if ($null -eq $code) {
         Write-GuardLog "task ended ($GuardParentDesc gone); exiting, bot left running for the next task run to adopt"
         exit 0

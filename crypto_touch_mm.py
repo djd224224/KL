@@ -37,6 +37,9 @@ when the month-to-date extreme suggests its strike already touched, or when
 the live book (best bid >= 85c) disagrees with our fair by 20c+ (someone knows
 about a touch we can't see).
 
+Momentum stand-down (v2.7, rule 5): while the 10-day move toward the strikes is
+past 1 sigma (down for MIN, up for MAX), the bot sells no touches; bids stay up.
+
 SAFETY: DRY RUN by default — reads are live, order writes are simulated and
 logged. Pass --live to actually place orders.
 --cancel-all always operates on the REAL book (with or without --live) and
@@ -80,7 +83,7 @@ from cryptography.hazmat.primitives import serialization
 from KalshiClientsBaseV2ApiKey_FIXED import ExchangeClient, HttpError
 import crypto_risk  # the fleet-wide risk gate (Jack 2026-11-30)
 
-MODEL_VERSION = "crypto_touch_mm_v2.6"
+MODEL_VERSION = "crypto_touch_mm_v2.7"   # v2.7 = rule 5, the momentum stand-down (2026-12-05)
 RUN_ID = uuid.uuid4().hex[:8]
 CLIENT_ORDER_PREFIX = "cmm"  # all client_order_ids look like cmm-<run>-<uuid>
 
@@ -189,6 +192,24 @@ SKEW_MAX_CENTS = int(os.environ.get("CMM_SKEW_MAX_CENTS", 4))
 SKEW_FULL_AT_CONTRACTS = float(os.environ.get("CMM_SKEW_FULL_AT", 450))
 SKEW_EDGE_FLOOR_CENTS = int(os.environ.get("CMM_SKEW_EDGE_FLOOR_CENTS", 3))
 REDUCE_ONLY_AT_CONTRACTS = float(os.environ.get("CMM_REDUCE_ONLY_AT", 900))
+#  5. MOMENTUM STAND-DOWN (Jack 2026-12-05: "build a momentum stand down"). The
+#     9/11 study's rule 5, which never shipped with 1-4: a 10-day move of more
+#     than 1 sigma toward the strikes added ~7 points to real touch rates (2y
+#     Kraken backtest, MAX 30% barriers), and the fair can't see it -- its vol
+#     is shrunk toward the long-run median and leaves out the current day. On
+#     12/04 the MIN bots kept selling touches into BTC's -26% (adds -$430 on
+#     3,866 contracts). While the move from the daily close MOMENTUM_DAYS ago
+#     to the live price is past MOMENTUM_Z_ON x raw daily sigma x sqrt(days
+#     elapsed) TOWARD this bot's strikes (down for MIN, up for MAX), the bot
+#     sells no touches: no asks on any strike, closes of longs included. Bids
+#     stay up -- the buybacks, and in a trend the model's touch is too cheap,
+#     so the bid side is the right side. It lifts once the move eases inside
+#     MOMENTUM_Z_OFF (hysteresis, so asks don't flap at the line).
+#     CMM_MOMENTUM_STANDDOWN=0 turns it off.
+MOMENTUM_STANDDOWN = os.environ.get("CMM_MOMENTUM_STANDDOWN", "1") != "0"
+MOMENTUM_DAYS = int(os.environ.get("CMM_MOMENTUM_DAYS", 10))
+MOMENTUM_Z_ON = float(os.environ.get("CMM_MOMENTUM_Z", 1.0))
+MOMENTUM_Z_OFF = float(os.environ.get("CMM_MOMENTUM_Z_OFF", 0.75))
 
 # REWARD-PROGRAM SIZE (Jack 2026-12-01: "B1" -- the x2.5 ladder during reward
 # programs, chosen over leaving the fleet as is, x10, or quoting at the book's
@@ -633,6 +654,41 @@ def shrunk_daily_vol(closes: List[float], w: float,
         return raw, raw, None
     w = max(0.0, w)
     return math.sqrt(w * raw * raw + (1.0 - w) * med * med), raw, med
+
+
+def momentum_z(spot: Optional[float], candles: List[Tuple[int, float, float, float]],
+               sigma_daily: Optional[float], now_ts: float, days: int) -> Optional[float]:
+    """z of the move from the daily close `days` days back to `spot`:
+    ln(spot / ref) / (sigma_daily * sqrt(elapsed)). ref is the close of the
+    latest daily candle that CLOSED at least `days` days before now_ts (Kraken
+    daily candles are stamped at their 00:00Z open and close 24h later), and
+    elapsed is the time since that close, in days (days to days + 1). Only
+    candles closed by then count, so the in-progress day never leaks in. None
+    without such a candle, a usable sigma, or a price."""
+    if days <= 0 or not candles or not sigma_daily or sigma_daily <= 0 or not spot or spot <= 0:
+        return None
+    cutoff = now_ts - days * 86400.0
+    ref: Optional[Tuple[float, float]] = None
+    for ts, close, _h, _l in candles:
+        close_ts = ts + 86400.0
+        if close_ts <= cutoff and close and close > 0 and (ref is None or close_ts > ref[0]):
+            ref = (close_ts, close)
+    if ref is None:
+        return None
+    elapsed = (now_ts - ref[0]) / 86400.0
+    return math.log(spot / ref[1]) / (sigma_daily * math.sqrt(elapsed))
+
+
+def momentum_standdown(z: Optional[float], direction: str, was_on: bool,
+                       z_on: float, z_off: float) -> bool:
+    """Is the momentum stand-down on? "Toward the strikes" is down for 'min'
+    and up for 'max'. It comes on when the move toward them reaches z_on and,
+    once on, stays on until it eases below z_off. Without a z (no reference
+    close yet) the current state stands."""
+    if z is None:
+        return was_on
+    toward = -z if direction == "min" else z
+    return toward >= (z_off if was_on else z_on)
 
 
 def _norm_cdf(x: float) -> float:
@@ -1165,6 +1221,8 @@ class BotState:
     risk_short: float = 0.0                    # v2.6: $ lost if every short strike touches
     risk_long: float = 0.0                     # v2.6: $ lost if no long strike touches
     risk_block: Optional[dict] = None          # crypto_risk: this cycle's published exposure
+    momentum_z: Optional[float] = None         # rule 5: the move toward/away from the strikes, in sigma
+    momentum_on: bool = False                  # rule 5: stand-down on (no asks)
     vol_fetched_at: float = 0.0
     daily_candles: List[Tuple[int, float, float, float]] = field(default_factory=list)
     session_extreme: Optional[float] = None    # session high (max) / low (min)
@@ -1242,6 +1300,11 @@ class TouchMarketMaker:
     skew_full_at = 1.0                       # net contracts at which skew saturates
     skew_edge_floor_cents = SKEW_EDGE_FLOOR_CENTS
     reduce_only_at = float("inf")            # |event net| beyond which we only reduce
+    # Rule 5, the momentum stand-down: OFF here (0 days); the monthly class
+    # switches it on.
+    momentum_days = 0
+    momentum_z_on = MOMENTUM_Z_ON
+    momentum_z_off = MOMENTUM_Z_OFF
     # Shard-cash guard: ON for every fleet (the updown and annual bots place
     # through this class's place_with_side_cap); CMM_CASH_GUARD=0 disables.
     cash_guard_enabled = CASH_GUARD_ENABLED
@@ -1542,6 +1605,30 @@ class TouchMarketMaker:
         log(f"{self.tag} vol refreshed: sigma_daily={sigma:.4f} "
             f"({sigma * math.sqrt(365):.1%} annualized), {len(candles)} daily candles{shrink}")
 
+    def update_momentum(self, price: float, now_ts: float) -> None:
+        """Rule 5: this cycle's momentum z (raw daily sigma; the shrunk one if
+        no raw) and whether the stand-down is on. Logs and counts an alert
+        (not emailed) each time it turns on or off."""
+        if self.momentum_days <= 0:
+            return
+        s = self.state
+        z = momentum_z(price, s.daily_candles, s.sigma_raw or s.sigma_daily, now_ts,
+                       self.momentum_days)
+        was = s.momentum_on
+        s.momentum_z = z
+        s.momentum_on = momentum_standdown(z, self.cfg.direction, was,
+                                           self.momentum_z_on, self.momentum_z_off)
+        if s.momentum_on != was:
+            way = "down" if self.cfg.direction == "min" else "up"
+            self.alerter.alert(
+                "momentum",
+                (f"momentum stand-down ON: {self.momentum_days}-day move z={z:+.2f} "
+                 f"({way}, toward the strikes) is past {self.momentum_z_on:g}; no asks"
+                 if s.momentum_on else
+                 f"momentum stand-down OFF: {self.momentum_days}-day move z={z:+.2f} eased "
+                 f"inside {self.momentum_z_off:g}; asks back"),
+                key=s.event_ticker, urgent=False)
+
     def refresh_mtd_extreme(self, now_utc: datetime) -> None:
         """Month-to-date extreme from hourly candles (refetched at most every
         MTD_REFRESH_SECS — Kraken rate limits per IP and the whole fleet
@@ -1806,6 +1893,7 @@ class TouchMarketMaker:
                 self.state.session_extreme, price)
         self.refresh_vol(now_ts, now_utc)
         self.refresh_mtd_extreme(now_utc)
+        self.update_momentum(price, now_ts)      # rule 5 (monthly class only)
         sigma = self.state.sigma_daily
         mtd = self.state.mtd_extreme
 
@@ -1895,6 +1983,12 @@ class TouchMarketMaker:
         summary[0] += (f" risk short/long ${risk_short:.0f}/${risk_long:.0f}"
                        + (f" sigma_raw={self.state.sigma_raw:.4f} sigma_med={self.state.sigma_median:.4f}"
                           if self.state.sigma_median is not None else ""))
+        if self.momentum_days > 0:
+            mz = self.state.momentum_z
+            summary[0] += (f" mom{self.momentum_days}d z={mz:+.2f}" if mz is not None
+                           else f" mom{self.momentum_days}d z=?")
+            if self.state.momentum_on:
+                summary[0] += " MOMENTUM STAND-DOWN: no asks"
         if ev_mult != 1.0:
             summary[0] += (f" [program caps x{ev_mult:g}: event {max_event:g}, "
                            f"risk ${max_event_risk:g}/direction, skew full at {skew_full_at:g}, "
@@ -1976,6 +2070,10 @@ class TouchMarketMaker:
             if fair < self.ask_min_fair_cents:
                 room_sell = 0.0
                 notes.append(f"ask floor (fair<{self.ask_min_fair_cents}c)")
+            # Rule 5: no touches sold into a move toward the strikes (bids still quote).
+            if self.state.momentum_on and room_sell > 0:
+                room_sell = 0.0
+                notes.append("momentum stand-down")
             # The fleet-wide risk gate: never past the fleet's loss limits.
             room_buy, room_sell = self.risk_apply(gate, risk_fns.get(ticker), price, pos,
                                                   room_buy, room_sell, ticker, notes)
@@ -2082,6 +2180,10 @@ class TouchMarketMaker:
             status["programs_read_at"] = (datetime.fromtimestamp(s.programs_read_at, timezone.utc)
                                           .strftime("%Y-%m-%dT%H:%M:%SZ")
                                           if s.programs_read_at else None)
+        if self.momentum_days > 0:
+            status["momentum_days"] = self.momentum_days
+            status["momentum_z"] = s.momentum_z
+            status["momentum_standdown"] = s.momentum_on
         status.update(self.status_extra())
         if s.risk_block is not None:
             status["risk"] = s.risk_block
@@ -2380,6 +2482,11 @@ class TouchMarketMaker:
             f"TTL {ORDER_TTL_SECS}s, per-market cap {self.max_position:g}, "
             f"event cap {self.max_event:g}")
         log(self.risk_rules_line())
+        if self.momentum_days > 0:
+            log(f"momentum stand-down ON (rule 5): no asks while the {self.momentum_days}-day move "
+                f"toward the strikes ({'down' if self.cfg.direction == 'min' else 'up'}) is past "
+                f"{self.momentum_z_on:g} sigma (raw daily sigma x sqrt(days)); lifts inside "
+                f"{self.momentum_z_off:g}; bids still quote (CMM_MOMENTUM_STANDDOWN=0 turns it off)")
         if self.program_size_mult != 1.0:
             k = self.program_size_mult
             lvl = math.ceil(self.contracts_per_level * k - 1e-9)
@@ -2497,6 +2604,7 @@ class MonthlyTouchMarketMaker(TouchMarketMaker):
     skew_full_at = SKEW_FULL_AT_CONTRACTS
     skew_edge_floor_cents = SKEW_EDGE_FLOOR_CENTS
     reduce_only_at = REDUCE_ONLY_AT_CONTRACTS
+    momentum_days = MOMENTUM_DAYS if MOMENTUM_STANDDOWN else 0   # rule 5
     risk_fleet = "monthly"                    # publishes exposure + runs the risk gate
     program_size_mult = PROGRAM_SIZE_MULT     # x2.5 ladder while a reward program is live
     program_top_rung = PROGRAM_TOP_RUNG       # ... all of it on the top rung

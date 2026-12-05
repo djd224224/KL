@@ -104,6 +104,33 @@ net BUYER of touches in low-vol regimes — long vol, lumpy), both +$357. Rule 1
 Verify after any restart: banner line `risk rules v2.6 ON: vol shrink w=0.25 ...` on all 16 bots;
 status json carries `sigma_raw`, `sigma_median`, `risk_short_dollars`, `risk_long_dollars`.
 
+## v2.7 rule 5: momentum stand-down (2026-12-05, Jack "build a momentum stand down")
+
+The 9/11 study's rule 5, which never shipped with 1-4. After the 12/04 crash (BTC -26% from 12/02;
+the MIN bots added -$430 of touch sales into it), in `MonthlyTouchMarketMaker` only:
+- z = ln(live price / the daily close >= 10 days back) / (raw daily sigma x sqrt(days since that
+  close)) -- `momentum_z()`; the reference is the latest Kraken daily candle CLOSED >= 10 days ago.
+- Stand-down (`momentum_standdown()`): on when the move TOWARD the strikes (down for MIN, up for
+  MAX) reaches 1.0 sigma, off once it eases under 0.75 (hysteresis). While on: **no asks on any
+  strike** (closes of longs included); bids keep quoting.
+- Each turn on/off is an ALERT [momentum] line (urgent=False: logged and counted, not emailed);
+  every cycle's first line carries `mom10d z=-2.30` and, while on, `MOMENTUM STAND-DOWN: no asks`;
+  status json carries `momentum_days`, `momentum_z`, `momentum_standdown`.
+- Knobs: `CMM_MOMENTUM_STANDDOWN=0` off; `CMM_MOMENTUM_DAYS` (10), `CMM_MOMENTUM_Z` (1.0),
+  `CMM_MOMENTUM_Z_OFF` (0.75). The base class (updown, annual, bare bots) has it off; the idle weekly
+  touch bot inherits it from the monthly class.
+- Backtest (fill-drop replay, MODELLED; every touch fill 7/3-12/5 scored at settlement or the open
+  DEC31 mid; the baseline reconciles to Kalshi's settlement records to the cent on 283 markets):
+  as traded -$523; with the rule +$3,004 (+$3,527, event bootstrap 95% +$528..+$7,592). It costs
+  $0-115 in calm months (Jul -114, Sep -99, Oct -91, Nov +74) and pays in trends (Aug +2,025,
+  Dec +1,732). Ask fills with the move >1 sigma toward the strikes lost -23c/ct (15.7k ct); under
+  1 sigma +4c/ct. Every 5/10/20-day x 0.5/1.0 cut lands at +$3.3-3.7k; a full stand-down (bids
+  too) only +$1,809 -- momentum-side bids made money. Scripts: scratchpad `mom/` (not kept).
+- Banner: `=== crypto_touch_mm_v2.7 ...` and `momentum stand-down ON (rule 5): ...` on all 16.
+
+Reward-program x2.5 OFF since 2026-12-05 10:37Z (Jack "Yes"): `$ProgramMult = "1"` in
+run_crypto_touch_mm.ps1 sets CMM_PROGRAM_SIZE_MULT=1 (3x8 ladder and 1x caps during programs).
+
 ## Monthly size 1.5x (2026-11-01, Jack "1.5x now")
 
 Ladder **3x8** (was 3x5; 7.5 is not a whole contract, so the ladder rounds up while every cap is

@@ -1193,7 +1193,7 @@ class TestLiveRiskRuleConfig(unittest.TestCase):
         self.assertEqual(m.skew_full_at, 450)
         self.assertEqual(m.skew_edge_floor_cents, 3)
         self.assertEqual(m.reduce_only_at, 900)
-        self.assertEqual(mm.MODEL_VERSION, "crypto_touch_mm_v2.6")
+        self.assertEqual(mm.MODEL_VERSION, "crypto_touch_mm_v2.7")   # v2.7: rule 5 momentum stand-down
 
     def test_base_class_rules_are_off(self):
         b = mm.TouchMarketMaker
@@ -2314,6 +2314,205 @@ class TestRewardProgramSize(unittest.TestCase):
         base.write_status(self.now)
         with open(_ros.path.join(self.tmp.name, "status_SOL-MAX.json"), encoding="utf-8") as f:
             self.assertNotIn("program_size_mult", _rjson.load(f))
+
+
+# ---- rule 5: the momentum stand-down (Jack 2026-12-05 "build a momentum stand down") --
+
+import json as _mjson                              # noqa: E402
+import os as _mos                                  # noqa: E402
+import tempfile as _mtemp                          # noqa: E402
+import time as _mtime                              # noqa: E402
+from datetime import timedelta as _mtd             # noqa: E402
+
+
+def _daily(closes, today_ts, hl=None):
+    """Daily candles (ts, close, high, low), oldest first, the last one today's
+    (00:00Z stamp); high/low = hl when given (keeps the MTD extreme at spot)."""
+    n = len(closes)
+    return [(today_ts - (n - 1 - i) * 86400, c, hl if hl is not None else c,
+             hl if hl is not None else c) for i, c in enumerate(closes)]
+
+
+class TestMomentumZ(unittest.TestCase):
+    NOW = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc).timestamp()
+    DAY = datetime(2026, 12, 5, tzinfo=timezone.utc).timestamp()
+
+    def test_reference_is_the_latest_close_ten_days_back(self):
+        c = _daily([100.0] * 16, self.DAY)                    # the 11/20 .. 12/05 candles
+        i = next(k for k, x in enumerate(c) if x[0] == self.DAY - 11 * 86400)
+        c[i] = (c[i][0], 80.0, 80.0, 80.0)                    # 11/24's, closed 11/25 00:00Z
+        c[i + 1] = (c[i + 1][0], 999.0, 999.0, 999.0)         # closed 11/26 00:00Z: too recent
+        z = mm.momentum_z(100.0, c, 0.03, self.NOW, 10)
+        self.assertAlmostEqual(z, math.log(100 / 80) / (0.03 * math.sqrt(10.5)), places=12)
+
+    def test_without_a_close_that_old_there_is_no_z(self):
+        c = _daily([100.0] * 10, self.DAY)                    # 11/26 .. 12/05 only
+        self.assertIsNone(mm.momentum_z(100.0, c, 0.03, self.NOW, 10))
+
+    def test_missing_inputs_give_none(self):
+        c = _daily([100.0] * 16, self.DAY)
+        for args in ((100.0, c, 0.0, 10), (100.0, c, None, 10), (None, c, 0.03, 10),
+                     (0.0, c, 0.03, 10), (100.0, [], 0.03, 10), (100.0, c, 0.03, 0)):
+            spot, cs, sig, days = args
+            self.assertIsNone(mm.momentum_z(spot, cs, sig, self.NOW, days), args)
+
+    def test_candle_order_does_not_matter(self):
+        c = _daily([100.0 + k for k in range(16)], self.DAY)
+        self.assertEqual(mm.momentum_z(120.0, c, 0.03, self.NOW, 10),
+                         mm.momentum_z(120.0, list(reversed(c)), 0.03, self.NOW, 10))
+
+
+class TestMomentumStandDown(unittest.TestCase):
+    def test_min_on_at_the_line_off_inside_the_exit(self):
+        f = mm.momentum_standdown
+        self.assertFalse(f(-0.99, "min", False, 1.0, 0.75))
+        self.assertTrue(f(-1.0, "min", False, 1.0, 0.75))
+        self.assertTrue(f(-0.8, "min", True, 1.0, 0.75))      # hysteresis: stays on
+        self.assertTrue(f(-0.75, "min", True, 1.0, 0.75))
+        self.assertFalse(f(-0.74, "min", True, 1.0, 0.75))
+        self.assertFalse(f(+3.0, "min", False, 1.0, 0.75))     # a rally is away from MIN strikes
+
+    def test_max_mirrors_min(self):
+        f = mm.momentum_standdown
+        self.assertTrue(f(+1.2, "max", False, 1.0, 0.75))
+        self.assertFalse(f(-3.0, "max", False, 1.0, 0.75))
+        self.assertFalse(f(+0.5, "max", True, 1.0, 0.75))
+
+    def test_no_z_keeps_the_state(self):
+        self.assertTrue(mm.momentum_standdown(None, "min", True, 1.0, 0.75))
+        self.assertFalse(mm.momentum_standdown(None, "max", False, 1.0, 0.75))
+
+    def test_shipped_config_monthly_on_base_off(self):
+        m, b = mm.MonthlyTouchMarketMaker, mm.TouchMarketMaker
+        self.assertTrue(mm.MOMENTUM_STANDDOWN)
+        self.assertEqual((m.momentum_days, m.momentum_z_on, m.momentum_z_off), (10, 1.0, 0.75))
+        self.assertEqual(b.momentum_days, 0)     # updown / annual / bare bots never stand down
+
+
+def _mk_min(strike):
+    return {"ticker": f"KXSOLMINMON-SOL-26SEP30-{int(strike)}", "status": "active",
+            "strike_type": "less", "cap_strike": strike}
+
+
+def _mom_cycle(cls, ref_close, direction="max", spot=100.0, was_on=False):
+    """One live cycle of two strikes (MAX 116/108 or MIN 84/92, books and fairs as in
+    TestMonthlyRulesCycle) with the daily close 10 days back at ref_close and the
+    live price at spot. Returns (bot, {ticker: {'bid','ask'}}, alert mock)."""
+    if direction == "max":
+        cfg, markets, key = SOL_MAX, [_mk(116.0), _mk(108.0)], "floor_strike"
+        books, fairs = {116.0: (30, 34), 108.0: (35, 45)}, {116.0: 32, 108.0: 40}
+    else:
+        cfg, markets, key = SOL_MIN, [_mk_min(84.0), _mk_min(92.0)], "cap_strike"
+        books, fairs = {84.0: (30, 34), 92.0: (35, 45)}, {84.0: 32, 92.0: 40}
+    client = RulesFakeClient(markets, {}, {m["ticker"]: books[m[key]] for m in markets})
+    bot = cls(cfg, client, live=True)
+    now = _mtime.time()
+    day = int(now // 86400) * 86400
+    # the 11 oldest candles close at ref_close: the reference (closed 10..11 days back)
+    # is among them; the 5 newest at spot. high/low = spot keeps the MTD extreme at spot.
+    bot.state.daily_candles = _daily([ref_close] * 11 + [spot] * 5, day, hl=spot)
+    bot.state.sigma_daily = bot.state.sigma_raw = 0.03
+    bot.state.vol_fetched_at = now          # skip the vol fetch
+    bot.state.mtd_hourly_at = now           # skip the hourly fetch
+    bot.state.momentum_on = was_on
+    with mock.patch.object(bot.alerter, "alert") as alert, \
+         mock.patch.object(mm, "fetch_live_price", return_value=spot), \
+         mock.patch.object(mm, "fair_value_cents",
+                           side_effect=lambda s, k, sg, t, d: fairs[k]), \
+         mock.patch.object(bot, "window_end_utc",
+                           return_value=datetime.now(timezone.utc) + _mtd(days=10)):
+        bot.run_cycle()
+    sides = {}
+    for o in client.created:
+        sides.setdefault(o["ticker"], set()).add("bid" if o["side"] == "yes" else "ask")
+    return bot, sides, alert
+
+
+def _ref_for(z, spot=100.0, sigma=0.03):
+    """The reference close that puts this cycle's move at z (elapsed 10 days +
+    the time since 00:00Z today; the bot's own clock runs a few ms later)."""
+    now = _mtime.time()
+    elapsed = (now - (int(now // 86400) * 86400 - 10 * 86400)) / 86400.0
+    return spot / math.exp(z * sigma * math.sqrt(elapsed))
+
+
+class TestMomentumStandDownCycle(unittest.TestCase):
+    def test_rally_stands_the_max_bot_down_asks_only(self):
+        bot, sides, alert = _mom_cycle(mm.MonthlyTouchMarketMaker, ref_close=80.0)
+        self.assertTrue(bot.state.momentum_on)
+        self.assertGreater(bot.state.momentum_z, 2.0)
+        self.assertEqual(len(sides), 2)
+        for t, s in sides.items():
+            self.assertEqual(s, {"bid"}, t)              # no asks anywhere, bids still quote
+        cats = [c.args[0] for c in alert.call_args_list]
+        self.assertEqual(cats.count("momentum"), 1)
+        kw = [c for c in alert.call_args_list if c.args[0] == "momentum"][0].kwargs
+        self.assertIs(kw.get("urgent"), False)             # logged + counted, not emailed
+
+    def test_flat_or_falling_market_keeps_the_max_bot_selling(self):
+        for ref in (100.0, 125.0):
+            bot, sides, alert = _mom_cycle(mm.MonthlyTouchMarketMaker, ref_close=ref)
+            self.assertFalse(bot.state.momentum_on, ref)
+            for t, s in sides.items():
+                self.assertEqual(s, {"bid", "ask"}, (ref, t))
+            self.assertNotIn("momentum", [c.args[0] for c in alert.call_args_list])
+
+    def test_crash_stands_the_min_bot_down(self):
+        bot, sides, _a = _mom_cycle(mm.MonthlyTouchMarketMaker, ref_close=125.0, direction="min")
+        self.assertTrue(bot.state.momentum_on)
+        self.assertLess(bot.state.momentum_z, -2.0)
+        self.assertEqual(len(sides), 2)
+        for t, s in sides.items():
+            self.assertEqual(s, {"bid"}, t)
+        bot, sides, _a = _mom_cycle(mm.MonthlyTouchMarketMaker, ref_close=80.0, direction="min")
+        self.assertFalse(bot.state.momentum_on)          # a rally: MIN bots keep selling
+        for t, s in sides.items():
+            self.assertEqual(s, {"bid", "ask"}, t)
+
+    def test_hysteresis_holds_between_the_lines(self):
+        ref = _ref_for(0.85)                              # between off 0.75 and on 1.0
+        bot, sides, alert = _mom_cycle(mm.MonthlyTouchMarketMaker, ref_close=ref, was_on=True)
+        self.assertAlmostEqual(bot.state.momentum_z, 0.85, places=3)
+        self.assertTrue(bot.state.momentum_on)
+        self.assertTrue(all(s == {"bid"} for s in sides.values()), sides)
+        self.assertNotIn("momentum", [c.args[0] for c in alert.call_args_list])
+        bot, sides, _a = _mom_cycle(mm.MonthlyTouchMarketMaker, ref_close=ref, was_on=False)
+        self.assertFalse(bot.state.momentum_on)
+        self.assertTrue(all("ask" in s for s in sides.values()), sides)
+        bot, sides, alert = _mom_cycle(mm.MonthlyTouchMarketMaker, ref_close=_ref_for(0.6),
+                                       was_on=True)
+        self.assertFalse(bot.state.momentum_on)           # eased inside 0.75: asks back
+        self.assertTrue(all("ask" in s for s in sides.values()), sides)
+        self.assertEqual([c.args[0] for c in alert.call_args_list].count("momentum"), 1)
+
+    def test_base_class_never_stands_down(self):
+        bot, sides, _a = _mom_cycle(mm.TouchMarketMaker, ref_close=80.0)
+        self.assertFalse(bot.state.momentum_on)
+        self.assertIsNone(bot.state.momentum_z)
+        for t, s in sides.items():
+            self.assertEqual(s, {"bid", "ask"}, t)
+
+    def test_kill_switch_is_zero_days(self):
+        with mock.patch.object(mm.MonthlyTouchMarketMaker, "momentum_days", 0):
+            bot, sides, _a = _mom_cycle(mm.MonthlyTouchMarketMaker, ref_close=80.0)
+        self.assertFalse(bot.state.momentum_on)
+        for t, s in sides.items():
+            self.assertEqual(s, {"bid", "ask"}, t)
+
+    def test_status_reports_it_for_the_monthly_bot_only(self):
+        bot, _s, _a = _mom_cycle(mm.MonthlyTouchMarketMaker, ref_close=80.0)
+        base, _s, _a = _mom_cycle(mm.TouchMarketMaker, ref_close=80.0)
+        with _mtemp.TemporaryDirectory() as d:
+            for b in (bot, base):
+                with mock.patch.object(b, "status_dir", d):
+                    b.write_status(datetime.now(timezone.utc))
+                with open(_mos.path.join(d, "status_SOL-MAX.json"), encoding="utf-8") as f:
+                    st = _mjson.load(f)
+                if b is bot:
+                    self.assertEqual((st["momentum_days"], st["momentum_standdown"]), (10, True))
+                    self.assertGreater(st["momentum_z"], 2.0)
+                else:
+                    self.assertNotIn("momentum_standdown", st)
 
 
 if __name__ == "__main__":
