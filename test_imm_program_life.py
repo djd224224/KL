@@ -288,7 +288,7 @@ class WordsTests(Base):
         self.assertIn("x1 ~$6.20/day (x1 now x 1.00), clears the $5/day bar", pl.text(oai, NOW, 6.2, 190 / 7))
 
     def test_x1_is_carried_on_the_lifes_own_pools(self):
-        # 12/05: the file had KXTOURCANCEL at $372/day (its October reward kept), the scan $219/day. x1 is
+        # 12/05: the file had KXTOURCANCEL at $372/day (its December $170 read for every week), the scan $219/day. x1 is
         # scaled by the life's own next-90-days / now, never x1 over the scan's pool times the file's future
         oai = self.lives("KXOAIPERSONALAGENT")["KXOAIPERSONALAGENT"]
         self.assertEqual(pl.value(6.2, 15.0, oai, NOW),

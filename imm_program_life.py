@@ -20,12 +20,13 @@ record a market, {"start", "end", "paid", "reward", "periods": [[start, end,
 paid], ...]}. `reward` is one period's period_reward in 1e-4 $: KXUSISMSERV-
 27JAN07's 15 markets x 200000 = $300 over its 1.46-day period = $206/day, the
 gap scan's own pool for the event. The file keeps one reward a market (the
-first program Kalshi lists for it), so every period of a market is taken to pay
-it; programs that overlap on one market are merged into one period there. A
-series whose reward changed is off by the change: on 12/05 the file had
-KXTOURCANCEL at $372/day, its October $170 a week, against the hourly scan's
-$219/day for the $100 program paying then. Only the wanted series are decoded:
-the file runs ~34 MB and ~150k markets.
+first program read for it: its newest, on the 5 series checked 12/05), so every
+period of a market is taken to pay it; programs that overlap on one market are
+merged into one period there. A series whose reward changed is off by the
+change: on 12/05 the file had KXTOURCANCEL at $372/day, its December $170
+program read for every week (each earlier week paid $100, one $85), against
+the hourly scan's $219/day for the $100 program paying then. Only the wanted
+series are decoded: the file runs ~34 MB and ~150k markets.
 
 FOR A SERIES at `now` (summarize):
   now      the periods paying now: markets, the pool's $/day, the first and the
