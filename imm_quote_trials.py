@@ -36,7 +36,8 @@ File (STATUS_DIR/quote_trials.json, read by incentive_mm.load_quote_trials):
                   "budget", "sources" (the settlement sources the bot's
                   trial screens read), "state": "on" | "stopped",
                   "stopped_at", "stopped_why"}}}
-Kill switch: IMM_QUOTE_TRIALS=0 (the bot quotes none, the watch enrolls none).
+Kill switch: IMM_QUOTE_TRIALS=0 (the bot quotes none, the watch enrolls none), or
+quote_trials_off.txt in STATUS_DIR (every process at once, no restart).
 """
 import json
 import math
@@ -48,6 +49,7 @@ from zoneinfo import ZoneInfo
 ET = ZoneInfo("America/New_York")
 FILE = "quote_trials.json"
 ENABLED = os.environ.get("IMM_QUOTE_TRIALS", "1") == "1"
+OFF_NAME = "quote_trials_off.txt"   # = incentive_mm.QUOTE_TRIALS_OFF_NAME (its OFF FILES)
 LOSS_USD = float(os.environ.get("IMM_QUOTE_TRIAL_LOSS_USD", "100"))
 READ_DAYS = 14
 SHOW_AFTER_DAYS = 3
@@ -175,11 +177,12 @@ def et_day(iso) -> Optional[date]:
 
 
 def in_read(e: dict, now_utc: datetime) -> bool:
-    """An "on" trial inside its READ_DAYS-day read (its ET start day is day
-    1; no start reads as inside): what the family watch's TRIAL_MAX_ON
-    counts. Past its read a trial keeps quoting under its budget, and its slot
-    goes to the next."""
-    if e.get("state") != "on":
+    """An "on" (or "paused") trial inside its READ_DAYS-day read (its ET start
+    day is day 1; no start reads as inside): what the family watch's
+    TRIAL_MAX_ON counts. Past its read a trial keeps quoting under its budget,
+    and its slot goes to the next. A paused trial keeps its slot: it resumes
+    by itself (r3 2026-12-05: resumed, they passed the cap)."""
+    if e.get("state") not in ("on", "paused"):
         return False
     start = et_day(e.get("since"))
     return start is None or (now_utc.astimezone(ET).date() - start).days < READ_DAYS
@@ -238,6 +241,17 @@ def trial_total(D: dict, series: str, e: dict, today) -> Tuple[float, int]:
     return tot, sc["n"]
 
 
+def budget_of(e: dict) -> float:
+    """A trial's loss budget ($): its own "budget" when it is a positive
+    number, else LOSS_USD (r3 2026-12-05: a hand-edited budget that is no
+    number raised, so no budget was checked and none could pause)."""
+    try:
+        b = float(e.get("budget") or LOSS_USD)
+    except (TypeError, ValueError):
+        return LOSS_USD
+    return b if math.isfinite(b) and b > 0 else LOSS_USD
+
+
 def budget_stops(D: dict, trials: Dict[str, dict], now_utc: datetime) -> List[str]:
     """Stop each "on" trial whose net since its start (today's partial day
     included) is at or below -its budget; the series stopped. Changes
@@ -247,7 +261,7 @@ def budget_stops(D: dict, trials: Dict[str, dict], now_utc: datetime) -> List[st
     for s, e in trials.items():
         if e.get("state") != "on":
             continue
-        budget = float(e.get("budget") or LOSS_USD)
+        budget = budget_of(e)
         tot, n = trial_total(D, s, e, today)
         if n and tot <= -budget:
             e["state"] = "stopped"
@@ -279,10 +293,32 @@ NEXT = {
              "study). Pulling it is your call.",
     "STOPPED": "Stopped {stopped}: {why}. Never re-enrolled by itself; putting it back "
                "(\"state\": \"on\" in quote_trials.json) is your call.",
+    "PAUSED": "Not quoting: {paused}. It resumes by itself once the family watch checks "
+              "its budget on a fresh dashboard.",
+    "OFF": "Not quoting: the trials are off ({off}). Its budget and read stand; it quotes "
+           "again when they are back on.",
 }
 
 
-def card(series: str, e: dict, D: dict, now_utc: datetime) -> Optional[dict]:
+def trials_off(status_dir: str) -> Optional[str]:
+    """Why the bot quotes no trial now, else None: OFF_NAME in `status_dir`, or
+    IMM_QUOTE_TRIALS other than "1" here or in the bot's launcher."""
+    if os.path.exists(os.path.join(status_dir, OFF_NAME)):
+        return f"{OFF_NAME} is in {status_dir}"
+    if not ENABLED:
+        return "IMM_QUOTE_TRIALS=0 here"
+    try:
+        import imm_launcher_env
+        v = imm_launcher_env.launcher_env().get("IMM_QUOTE_TRIALS")
+    except Exception:            # noqa: BLE001 -- no launcher to read: this env decides
+        v = None
+    if v is not None and str(v) != "1":
+        return "IMM_QUOTE_TRIALS=0 in the bot's launcher"
+    return None
+
+
+def card(series: str, e: dict, D: dict, now_utc: datetime,
+         off: Optional[str] = None) -> Optional[dict]:
     """The trial's card for the morning email, scored through yesterday (ET),
     or None outside its window: before its first full day, or over
     SHOW_AFTER_DAYS mornings past day READ_DAYS or past its stop."""
@@ -299,10 +335,14 @@ def card(series: str, e: dict, D: dict, now_utc: datetime) -> Optional[dict]:
     elif day > READ_DAYS + SHOW_AFTER_DAYS:
         return None
     sc = score(D, series, e["since"], yday)
-    budget = float(e.get("budget") or LOSS_USD)
+    budget = budget_of(e)
     tot = sc["total"]
     if stopped:
         status = "STOPPED"
+    elif off:                            # (r3 2026-12-05: it read RUNNING, "Quoting at x1")
+        status = "OFF"
+    elif e.get("state") == "paused":
+        status = "PAUSED"
     elif day < READ_DAYS:
         status = "RUNNING"
     else:
@@ -333,14 +373,21 @@ def card(series: str, e: dict, D: dict, now_utc: datetime) -> Optional[dict]:
         "stop_frac": used,
         "next": NEXT[status].format(budget=budget, ends=_md(ends),
                                     stopped=(e.get("stopped_at") or "")[:10],
-                                    why=e.get("stopped_why") or "its budget"),
+                                    why=e.get("stopped_why") or "its budget",
+                                    paused=e.get("paused_why") or "its budget unchecked",
+                                    off=off or ""),
     }
 
 
 def cards(status_dir: str, now_utc: datetime, D=None, load_dashboard=None) -> Tuple[list, object]:
     """(the trial cards to show, the dashboard object -- loaded here only
     when a trial shows and none was given)."""
-    trials = load(status_dir)
+    trials = load_checked(status_dir)
+    if trials is None:
+        # (r3 2026-12-05: the cards dropped out of the email without a word)
+        raise ValueError(f"{path(status_dir)} will not read: no budget is checked and no "
+                         f"trial starts or stops until it is fixed; the bot keeps its last "
+                         f"good trials up to a day")
     if not trials:
         return [], D
     yday = now_utc.astimezone(ET).date() - timedelta(days=1)
@@ -354,7 +401,8 @@ def cards(status_dir: str, now_utc: datetime, D=None, load_dashboard=None) -> Tu
         return [], D
     if D is None:
         D = load_dashboard(status_dir)
-    out = [c for c in (card(s, e, D, now_utc) for s, e in live) if c]
-    rank = {"STOPPED": 0, "WATCH": 1, "RUNNING": 2, "KEEP": 3}
+    off = trials_off(status_dir)
+    out = [c for c in (card(s, e, D, now_utc, off) for s, e in live) if c]
+    rank = {"STOPPED": 0, "PAUSED": 1, "OFF": 1, "WATCH": 2, "RUNNING": 3, "KEEP": 4}
     out.sort(key=lambda c: (rank.get(c["status"], 9), c["name"]))
     return out, D

@@ -98,6 +98,13 @@ class TapeCardTests(unittest.TestCase):
         words, col = lt.summary([tape(tape_ctx(short=-160.0, verdict="STOP"))])
         self.assertEqual((col, words), (lt.RED, "1 test; Tape trigger A/B STOP"))
 
+    def test_a_trial_not_quoting_shows_in_the_header(self):
+        # r3 2026-12-05: a paused or switched-off trial read RUNNING
+        c = {"name": "QUOTE trial: KXQT", "status": "PAUSED", "stop_frac": 0.0}
+        words, col = lt.summary([c])
+        self.assertEqual((col, words), (lt.AMBER, "1 test; not quoting: QUOTE trial: KXQT PAUSED"))
+        self.assertEqual(lt._pill("OFF").count("#555"), 1)
+
     def test_a_day_without_windows(self):
         ctx = tape_ctx()
         ctx["daily"][-1].update(pause=0, control=0, impact_4h=None)

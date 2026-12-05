@@ -239,6 +239,70 @@ class TestEventCapMost(unittest.TestCase):
             self.assertEqual(imm.event_cap_most("KXZ-26DEC31"), 1000.0)
 
 
+class TestTrialBounds(_Dir):
+    """r3 2026-12-05 (the harm check of P2-1, P2-2, P2-4, P2-5): a trial's
+    unbuffered cutoff is sticky like its siblings; a trial takes no near-cliff
+    size; its file gone takes the trials out, and unreadable a day takes them
+    out until it reads."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(imm, "QUOTE_TRIALS", True),
+                  mock.patch.object(imm, "_off_files", {}),
+                  mock.patch.dict(imm.QUOTE_TRIAL_SERIES, {}, clear=True),
+                  mock.patch.dict(imm._quote_trials_state, {"mtime": 0.0, "bad_since": None}),
+                  mock.patch.object(imm, "log")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def write(self, raw, mtime):
+        path = self.put(imm.QUOTE_TRIALS_FILE, raw)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def test_an_unbuffered_cutoff_is_sticky(self):
+        for r in ("trial_undated", "trial_live_source", "trial_sources_unknown",
+                  "trial_unbuffered"):
+            self.assertIn(r, imm.STICKY_DEATH_REASONS)
+
+    def test_a_trial_takes_no_near_cliff_size(self):
+        bot = SimpleNamespace(_near_cliff_boost={"KXZQT-1": 1.0, "KXZQN-1": 1.0})
+        imm.QUOTE_TRIAL_SERIES["KXZQT"] = {"state": "on"}
+        with mock.patch.object(imm, "NEAR_CLIFF_SIZE_MULT", 1.5), \
+                mock.patch.object(imm, "ca_landing_window", lambda s, t: False):
+            self.assertEqual(imm.IncentiveMarketMaker._near_cliff_size_mult(bot, "KXZQT-1"), 1.0)
+            self.assertEqual(imm.IncentiveMarketMaker._near_cliff_size_mult(bot, "KXZQN-1"), 1.5)
+
+    def test_the_file_gone_takes_the_trials_out(self):
+        path = self.write(json.dumps({"series": {"KXZQT": {"state": "on"}}}), 1.7e9)
+        self.assertEqual(imm.load_quote_trials(), 1)
+        self.assertIn("KXZQT", imm.QUOTE_TRIAL_SERIES)
+        os.remove(path)
+        self.assertEqual(imm.load_quote_trials(), 1)
+        self.assertEqual(imm.QUOTE_TRIAL_SERIES, {})
+        self.assertEqual(imm.load_quote_trials(), 0)
+
+    def test_unreadable_a_day_takes_the_trials_out_until_it_reads(self):
+        good = json.dumps({"series": {"KXZQT": {"state": "on"}}})
+        self.write(good, 1.7e9)
+        clock = [1.8e9]
+        with mock.patch.object(imm, "time", SimpleNamespace(time=lambda: clock[0])):
+            self.assertEqual(imm.load_quote_trials(), 1)
+            self.write("{not json", 1.7e9 + 60)
+            self.assertEqual(imm.load_quote_trials(), 0)             # the members stand
+            self.assertIn("KXZQT", imm.QUOTE_TRIAL_SERIES)
+            clock[0] += 23 * 3600
+            self.assertEqual(imm.load_quote_trials(), 0)             # (unchanged file, 23h)
+            self.assertIn("KXZQT", imm.QUOTE_TRIAL_SERIES)
+            clock[0] += 3600
+            self.assertEqual(imm.load_quote_trials(), 1)             # a day: out
+            self.assertEqual(imm.QUOTE_TRIAL_SERIES, {})
+            self.write(good, 1.7e9 + 120)                          # fixed: back
+            self.assertEqual(imm.load_quote_trials(), 1)
+            self.assertIn("KXZQT", imm.QUOTE_TRIAL_SERIES)
+            self.assertIsNone(imm._quote_trials_state["bad_since"])
+
+
 class TestSwitchFilesReachEveryProcess(_Dir):
     """P1-5 / P6-4 (r3, 2026-12-05): an env kill switch reaches only the process
     whose own launcher sets it. Each switch also reads a file in STATUS_DIR, so
@@ -252,9 +316,14 @@ class TestSwitchFilesReachEveryProcess(_Dir):
 
     def setUp(self):
         super().setUp()
-        for p in (mock.patch.object(imm, "INFO_RISK_OFF_TTL_S", 0.0),
-                  mock.patch.dict(imm._info_risk_off, {"at": float("-inf"), "off": 0.0}),
+        for p in (mock.patch.object(imm, "OFF_FILE_TTL_S", 0.0),
+                  mock.patch.object(imm, "_off_files", {}),
                   mock.patch.object(imm, "INFO_RISK_GATE", True),
+                  mock.patch.object(imm, "QUOTE_TRIALS", True),
+                  mock.patch.object(imm, "SHAPE_AUTO", True),
+                  mock.patch.dict(imm.QUOTE_TRIAL_SERIES, {"KXZQT": {"state": "on"}}, clear=True),
+                  mock.patch.dict(imm.SHAPE_AUTO_SERIES, {"KXZQJOIN": "KXZQSIB"}, clear=True),
+                  mock.patch.object(imm, "ALLOW_SERIES", set(imm.ALLOW_SERIES) | {"KXZQSIB"}),
                   mock.patch.object(imm, "INFO_RISK_HELD", {self.HELD: {"kind": "a pick"}}),
                   mock.patch.object(imm, "INFO_RISK_KEEP", set()),
                   mock.patch.object(imm, "INFO_RISK_KEEP_ENV", frozenset()),
@@ -283,7 +352,7 @@ class TestSwitchFilesReachEveryProcess(_Dir):
 
     def test_the_file_is_looked_up_at_most_every_ttl(self):
         clock = [1000.0]
-        with mock.patch.object(imm, "INFO_RISK_OFF_TTL_S", 30.0), \
+        with mock.patch.object(imm, "OFF_FILE_TTL_S", 30.0), \
                 mock.patch.object(imm, "time", SimpleNamespace(time=lambda: clock[0])):
             self.assertIsNotNone(imm.info_risk_held(self.HELD))
             self.put(imm.INFO_RISK_OFF_NAME, "off")
@@ -291,6 +360,38 @@ class TestSwitchFilesReachEveryProcess(_Dir):
             self.assertIsNotNone(imm.info_risk_held(self.HELD))     # not looked up yet
             clock[0] += 1.0
             self.assertIsNone(imm.info_risk_held(self.HELD))
+
+    def test_the_trials_file_takes_every_trial_out(self):
+        import imm_quote_trials as qtr
+        self.assertEqual(qtr.OFF_NAME, imm.QUOTE_TRIALS_OFF_NAME)      # one name, two modules
+        self.assertTrue(imm.quote_trial_series("KXZQT"))
+        path = self.put(imm.QUOTE_TRIALS_OFF_NAME, "off")
+        self.assertFalse(imm.quote_trial_series("KXZQT"))
+        self.assertIn(imm.QUOTE_TRIALS_OFF_NAME, qtr.trials_off(self.d))
+        os.remove(path)
+        self.assertTrue(imm.quote_trial_series("KXZQT"))
+
+    def test_the_shape_file_takes_every_join_out(self):
+        self.assertTrue(imm.shape_auto_series("KXZQJOIN"))
+        self.assertEqual(imm.trial_guard_conflict("KXZQJOIN"), "its shape sibling KXZQSIB")
+        path = self.put(imm.SHAPE_AUTO_OFF_NAME, "off")
+        self.assertFalse(imm.shape_auto_series("KXZQJOIN"))
+        self.assertNotEqual(imm.trial_guard_conflict("KXZQJOIN"), "its shape sibling KXZQSIB")
+        os.remove(path)
+        self.assertTrue(imm.shape_auto_series("KXZQJOIN"))
+
+    def test_each_file_turns_off_its_own_feature_in_its_own_dir(self):
+        self.put(imm.QUOTE_TRIALS_OFF_NAME, "off")
+        self.assertFalse(imm.quote_trials_on())
+        self.assertTrue(imm.shape_auto_on())
+        self.assertTrue(imm.info_risk_gate_on())
+        self.assertTrue(imm.fallback_cutoff_rule_on())
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other, True)
+        with mock.patch.object(imm, "OFF_FILE_TTL_S", 3600.0):
+            with mock.patch.object(imm, "STATUS_DIR", other):
+                self.assertTrue(imm.quote_trials_on())      # another dir: its own lookup
+            self.assertFalse(imm.quote_trials_on())
 
     def test_the_monday_list_says_off_while_the_file_is_there(self):
         import imm_family_watch as fw

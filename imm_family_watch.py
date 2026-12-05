@@ -1148,7 +1148,8 @@ def model_gap_call(g: dict, track: Dict[str, dict]) -> Tuple[str, str]:
 # its read keeps quoting and frees its slot. With no slot free nothing is
 # called, and the biggest pools are asked first when one frees. The budget is
 # checked every TRIAL_BUDGET_EVERY_H off the dashboard. A stopped trial is
-# never re-enrolled by itself. IMM_QUOTE_TRIALS=0: none.
+# never re-enrolled by itself. IMM_QUOTE_TRIALS=0 (here or in the bot's
+# launcher), or quote_trials_off.txt in STATUS_DIR: none.
 TRIAL_RECALL_H = 24.0
 TRIAL_BUDGET_EVERY_H = float(os.environ.get("IMM_QUOTE_TRIAL_BUDGET_EVERY_H", "2"))
 TRIAL_MAX_ON = int(os.environ.get("IMM_QUOTE_TRIAL_MAX_ON", "10"))
@@ -1294,6 +1295,18 @@ def trial_admits(series: str, sample: str) -> bool:
         return bool(imm.IncentiveMarketMaker._allowed(sample))
 
 
+def _trial_dash_stale(D, now_ts: float) -> Optional[str]:
+    """Why the dashboard can't check a trial budget (none, or over
+    TRIAL_DASH_MAX_AGE_H old), else None."""
+    if not isinstance(D, dict):
+        return "no dashboard"
+    try:
+        age_h = (now_ts - float(D.get("generated") or 0)) / 3600.0
+    except (TypeError, ValueError):
+        return "the dashboard has no time it was made"
+    return f"the dashboard is {age_h:,.1f}h old" if age_h > TRIAL_DASH_MAX_AGE_H else None
+
+
 def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
                dash_get, now_ts: Optional[float] = None,
                progs: Optional[Dict[str, dict]] = None,
@@ -1303,7 +1316,8 @@ def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
     `progs` the active programs (market ticker -> program row); `make_bot(c)`
     an offline bot (default: a new one), for the trial screens. The biggest
     pools are asked first."""
-    if not (qtr.ENABLED and getattr(imm, "QUOTE_TRIALS", False)):
+    # off: IMM_QUOTE_TRIALS=0 here or in the bot's launcher, or the OFF FILE
+    if qtr.trials_off(imm.STATUS_DIR) is not None or not imm.quote_trials_on():
         return set(), []
     now_ts = time.time() if now_ts is None else now_ts
     now = datetime.fromtimestamp(now_ts, timezone.utc)
@@ -1319,22 +1333,26 @@ def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
     if any(e.get("state") in ("on", "paused") for e in trials.values()) and \
             now_ts - float(state.get("trial_budget_at") or 0) >= TRIAL_BUDGET_EVERY_H * 3600:
         D = dash_get()
-        age_h = ((now_ts - float(D.get("generated") or 0)) / 3600.0
-                 if isinstance(D, dict) else None)
-        if D is None or age_h is None or age_h > TRIAL_DASH_MAX_AGE_H:
-            notes.append("! QUOTE trials: " + ("no dashboard" if D is None else
-                                               f"the dashboard is {age_h:,.1f}h old")
-                         + ", the budgets are not checked this run")
+        stale = _trial_dash_stale(D, now_ts)
+        if stale:
+            notes.append(f"! QUOTE trials: {stale}, the budgets are not checked this run")
         else:
-            for s_, e in trials.items():
-                if e.get("state") == "paused":
-                    e["state"] = "on"            # checked again: back on its budget
-                    e.pop("paused_why", None)
-                    notes.append(f"QUOTE trial resumed {s_}: its budget is checked again")
-            for s_ in qtr.budget_stops(D, trials, now):
-                notes.append(f"QUOTE trial stopped {s_}: {trials[s_]['stopped_why']}")
-            changed = True                       # the ledgers, and any stop
-            state["trial_budget_at"] = now_ts
+            try:
+                for s_, e in trials.items():
+                    if e.get("state") == "paused":
+                        e["state"] = "on"        # checked again: back on its budget
+                        e.pop("paused_why", None)
+                        notes.append(f"QUOTE trial resumed {s_}: its budget is checked again")
+                for s_ in qtr.budget_stops(D, trials, now):
+                    notes.append(f"QUOTE trial stopped {s_}: {trials[s_]['stopped_why']}")
+                changed = True                   # the ledgers, and any stop
+                state["trial_budget_at"] = now_ts
+            except Exception as e_:              # noqa: BLE001
+                # not checked: the pause below still runs on the last check
+                # (r3 2026-12-05: a raise here skipped it, and the trials
+                # quoted unchecked with no end)
+                notes.append(f"! QUOTE trials: the budget check failed ({e_!r}); not checked "
+                             f"this run")
     # UNCHECKED, NOT QUOTED (landing review 2026-12-04): no budget check for
     # TRIAL_BUDGET_STALE_H (no fresh dashboard, failed runs) pauses a trial
     for s_, e in trials.items():
@@ -1362,8 +1380,11 @@ def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
     quoted: Dict[str, str] = {}
     if due:
         D = dash_get()
-        if D is None:
-            notes.append("! QUOTE trials: no dashboard (no family records), no calls this run")
+        stale = _trial_dash_stale(D, now_ts)
+        if stale:
+            # no new trial while no budget can be checked (r3 2026-12-05: new
+            # calls went ahead on a stale dashboard)
+            notes.append(f"! QUOTE trials: {stale}, no calls this run")
             due = []
         else:
             track = family_track(D)

@@ -3093,6 +3093,41 @@ class TestQuoteTrials(unittest.TestCase):
         self.assertIn("QUOTE trial resumed KXZQDATED: its budget is checked again", notes)
         self.assertEqual(state["trial_budget_at"], self.NOW)
 
+    def test_a_failed_budget_check_still_pauses(self):
+        # r3 2026-12-05: a raise in the budget check skipped the pause after
+        # it, and the trials quoted unchecked with no end
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": {
+            "call": "QUOTE", "since": "2026-12-01T17:00:00+00:00", "budget": 100.0,
+            "state": "on", "title": "Zq"}})
+        state = {"trial_budget_at": self.NOW - 30 * 3600}
+
+        def boom(*a, **k):
+            raise ValueError("a day row that is no number")
+        with mock.patch.object(self.qtr, "budget_stops", boom):
+            on, notes = self._pass(state, na={})
+        self.assertTrue(any("the budget check failed" in n for n in notes), notes)
+        self.assertEqual(self.qtr.load(imm.STATUS_DIR)["KXZQDATED"]["state"], "paused")
+        self.assertEqual(state["trial_budget_at"], self.NOW - 30 * 3600)   # not checked
+        self.assertEqual(on, set())
+
+    def test_a_stale_dashboard_starts_no_trial(self):
+        # r3 2026-12-05: new calls went ahead while no budget could be checked
+        state = {}
+        on, notes = self._pass(state, D=dict(self.EMPTY, generated=self.NOW - 5 * 3600))
+        self.assertEqual(on, set())
+        self.assertIn("! QUOTE trials: the dashboard is 5.0h old, no calls this run", notes)
+        self.assertEqual(self.qtr.load(imm.STATUS_DIR), {})
+        self.assertFalse(state.get("trial_calls"))
+
+    def test_the_off_file_stops_every_trial_pass(self):
+        off = os.path.join(imm.STATUS_DIR, imm.QUOTE_TRIALS_OFF_NAME)
+        with open(off, "w", encoding="utf-8") as f:
+            f.write("off")
+        self.addCleanup(os.remove, off)
+        with mock.patch.object(imm, "OFF_FILE_TTL_S", 0.0):
+            self.assertEqual(self._pass({}), (set(), []))
+        self.assertEqual(self.reads, [])                 # nothing asked of Kalshi
+
     def test_a_series_another_guard_set_would_take_is_not_trialled(self):
         with mock.patch.object(imm, "trial_guard_conflict",
                                lambda s_: "KXSUEZWEEKLY" if s_ == "KXZQDATED" else None):
@@ -3104,7 +3139,7 @@ class TestQuoteTrials(unittest.TestCase):
     def test_a_series_the_bot_quoted_before_is_not_trialled(self):
         # no rule admits it now because a decision took it out (KXEIACRUDEW,
         # cut by Jack 11/19): a trial does not undo it
-        D = {"day_fields": ["rew", "pnl", "rest"],
+        D = {"day_fields": ["rew", "pnl", "rest"], "generated": self.NOW - 600,
              "days": {"2026-11-18": {"m": {"KXZQDATED-26NOV18-T5": [0.4, 0.0, 6.0]}}}}
         state = {}
         on, notes = self._pass(state, D=D, na={"KXZQDATED": 300.0})

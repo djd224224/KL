@@ -134,10 +134,28 @@ def load_ceilings() -> Dict[str, float]:
 
 
 def load_steps() -> dict:
+    """The steps file, every entry in its shape -- or Unreadable, before the
+    pass registers anything (r3 2026-12-05: one malformed entry stopped the
+    pass mid-loop, after the change registry had "live" rows for steps never
+    saved)."""
     d = _load(steps_path())
     fams = d.get("families")
     if fams is not None and not isinstance(fams, dict):
         raise Unreadable(f"{steps_path()}: \"families\" is not an object")
+    for k, e in (fams or {}).items():
+        if not isinstance(e, dict):
+            raise Unreadable(f"{steps_path()}: {k} is not an object")
+        hist = e.get("history")
+        if hist is None:
+            continue
+        if not isinstance(hist, list) or not all(isinstance(h, dict) for h in hist):
+            raise Unreadable(f"{steps_path()}: {k}'s history is not a list of objects")
+        for h in hist:
+            try:
+                datetime.fromisoformat(str(h["at"]))
+            except (KeyError, ValueError) as ex:
+                raise Unreadable(f"{steps_path()}: {k}'s history has a step with no time "
+                                 f"({ex!r})") from ex
     return {"families": fams or {}}
 
 
@@ -147,7 +165,11 @@ def save_steps(d: dict) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    try:
+        from replace_retry import replace_retry      # the bot may be reading it (Windows)
+    except ImportError:                              # pragma: no cover
+        replace_retry = os.replace
+    replace_retry(tmp, path)
 
 
 def scope_of(key: str) -> dict:
@@ -162,9 +184,13 @@ def _slug(key: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "-", key).strip("-").lower() or "family"
 
 
+def _rk(key: str, now: datetime) -> str:
+    return f"step:{_slug(key)}@{now.strftime('%Y-%m-%dT%H:%MZ')}"
+
+
 def register(key: str, frm: float, to: float, why: str, now: datetime, dry: bool) -> str:
     """Register one move in the change registry; returns its key."""
-    rk = f"step:{_slug(key)}@{now.strftime('%Y-%m-%dT%H:%MZ')}"
+    rk = _rk(key, now)
     if dry:
         return rk
     ts = now.timestamp()
@@ -206,6 +232,7 @@ def run(dry: bool = False, now: Optional[datetime] = None) -> List[str]:
     st = rv.registry_state()
     out: List[str] = []
     changed = False
+    moves: List[tuple] = []           # registered once the file is saved
     for key in sorted(set(fams) - set(ceil)):
         e = fams.pop(key)
         changed = True
@@ -218,7 +245,8 @@ def run(dry: bool = False, now: Optional[datetime] = None) -> List[str]:
 
         def move(to: float, why: str, kind: str) -> None:
             nonlocal changed, cur
-            rk = register(key, cur, to, why, now, dry)
+            rk = _rk(key, now)
+            moves.append((key, cur, to, why))
             hist.append({"at": now.isoformat(timespec="seconds"), "from": cur, "to": round(to, 4),
                          "dir": kind, "key": rk, "why": why})
             e.update(mult=round(to, 4), since=now.isoformat(timespec="seconds"), key=rk)
@@ -263,6 +291,8 @@ def run(dry: bool = False, now: Optional[datetime] = None) -> List[str]:
     if changed and not dry:
         steps["updated"] = now.isoformat(timespec="seconds")
         save_steps(steps)
+    for key, frm, to, why in moves:   # after the save: never a "live" row for a step not saved
+        register(key, frm, to, why, now, dry)
     if not out:
         out.append("no family has a size ceiling (size_ceilings.json): nothing to step")
     return out

@@ -233,6 +233,45 @@ class TestLandingReviewFailClosed(unittest.TestCase):
             reg.assert_not_called()
             self.assertIn("nothing stepped, nothing saved", out.getvalue())
 
+    def test_a_malformed_entry_registers_nothing(self):
+        # r3 2026-12-05: one bad entry stopped the pass after the keys before
+        # it were registered "live" -- steps the file never got
+        self._write(self.ceil, '{"ceilings": {"A fam": {"size": 2.25}, "B fam": {"size": 2.25}}}')
+        for bad in ('{"families": {"B fam": 5}}', '{"families": {"B fam": {"history": "x"}}}',
+                    '{"families": {"B fam": {"history": [5]}}}',
+                    '{"families": {"B fam": {"mult": 1.5, "history": [{"to": 1.5}]}}}',
+                    '{"families": {"B fam": {"mult": 1.5, "history": [{"at": "soon"}]}}}'):
+            self._write(self.steps, bad)
+            out = io.StringIO()
+            with mock.patch.object(ss, "save_steps", mock.Mock()) as save, \
+                    mock.patch.object(ss.rv, "registry_append", mock.Mock()) as reg, \
+                    mock.patch.object(ss.rv, "registry_state", lambda *a, **k: {}), \
+                    redirect_stdout(out):
+                self.assertEqual(ss.main(["run"]), 1, bad)
+            save.assert_not_called()
+            reg.assert_not_called()
+
+    def test_moves_are_registered_only_after_the_save(self):
+        self._write(self.ceil, '{"ceilings": {"A fam": {"size": 2.25}, "B fam": {"size": 2.25}}}')
+        order = []
+        with mock.patch.object(ss, "save_steps", lambda d: order.append("save")), \
+                mock.patch.object(ss.rv, "registry_append", lambda row: order.append(row["op"])), \
+                mock.patch.object(ss.rv, "registry_state", lambda *a, **k: {}), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(ss.main(["run"]), 0)
+        self.assertEqual(order, ["save", "register", "live", "register", "live"])
+
+        def fail(d):
+            raise PermissionError("the bot holds it")
+        order.clear()
+        with mock.patch.object(ss, "save_steps", fail), \
+                mock.patch.object(ss.rv, "registry_append", lambda row: order.append(row["op"])), \
+                mock.patch.object(ss.rv, "registry_state", lambda *a, **k: {}), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaises(PermissionError):
+                ss.run()
+        self.assertEqual(order, [])                     # nothing registered for a step not saved
+
     def test_the_switch_off_takes_no_step(self):
         out = io.StringIO()
         with mock.patch.object(ss, "steps_off", lambda: "IMM_SIZE_STEPS=0 in the bot's launcher"), \

@@ -736,13 +736,14 @@ def enroll_new_series(client, dry: bool, dash_get=None):
     # treat it otherwise (imm_shape_join.find_sibling; its review row says
     # why not when a sibling has its shape). A finecon sibling's series joins
     # the finecon file; any other joins incentive_mm.SHAPE_AUTO_FILE on its
-    # sibling's guard set. IMM_SHAPE_AUTO=0: off.
+    # sibling's guard set. IMM_SHAPE_AUTO=0, or shape_auto_off.txt in
+    # STATUS_DIR (incentive_mm's OFF FILES): off.
     # A series the bot quoted before is not new: no rule admits it now because
     # a decision took it out (Jack's, or a rule's), which a join does not
     # undo (imm_quote_trials.quoted_series, 2026-12-04: KXEIACRUDEW, cut by
     # Jack 11/19, has its shape siblings' kind of name)
     shape_additions: dict = {}
-    if getattr(imm, "SHAPE_AUTO", False) and still_review:
+    if still_review and imm.shape_auto_on():   # (its OFF FILES too, r3 12/05)
         shapes = {x: v.get("shape") for x, v in verdicts.items()
                   if isinstance(v, dict) and v.get("shape")}
         quoted: Optional[dict] = None

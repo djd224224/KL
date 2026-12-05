@@ -14,6 +14,7 @@ import os                                                            # noqa: E40
 import shutil                                                        # noqa: E402
 import tempfile                                                      # noqa: E402
 import unittest                                                      # noqa: E402
+from unittest import mock                                       # noqa: E402
 from datetime import date, datetime, timezone                        # noqa: E402
 
 import imm_quote_trials as qtr                                       # noqa: E402
@@ -119,6 +120,62 @@ class TestCard(unittest.TestCase):
         self.assertIn("Stopped 2026-12-03: lost $101.00", c["next"])
         self.assertIsNotNone(qtr.card("KXQT", e, D, at(2026, 12, 6)))
         self.assertIsNone(qtr.card("KXQT", e, D, at(2026, 12, 7)))
+
+
+class TestR3Bounds(unittest.TestCase):
+    """r3 2026-12-05: a paused trial keeps its slot; a budget that is no
+    number is LOSS_USD; the card says PAUSED or OFF; an unreadable file is an
+    error card, not no card."""
+    real_trials_off = staticmethod(qtr.trials_off)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        p = mock.patch.object(qtr, "trials_off", lambda d: None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_paused_trial_keeps_its_slot(self):
+        self.assertTrue(qtr.in_read(dict(ON, state="paused"), at(2026, 12, 2)))
+        self.assertFalse(qtr.in_read(dict(ON, state="paused"), at(2026, 12, 15)))
+
+    def test_a_budget_that_is_no_number(self):
+        for b, want in (("abc", qtr.LOSS_USD), (-5, qtr.LOSS_USD), (float("nan"), qtr.LOSS_USD),
+                        (None, qtr.LOSS_USD), ("250", 250.0), (40, 40.0)):
+            self.assertEqual(qtr.budget_of(dict(ON, budget=b)), want, b)
+
+    def test_the_card_says_paused_or_off(self):
+        D = dash({"2026-12-01": {"KXQT-1": (1.0, 0.0)}})
+        e = dict(ON, state="paused", paused_why="its budget unchecked for 24h")
+        c = qtr.card("KXQT", e, D, at(2026, 12, 3))
+        self.assertEqual(c["status"], "PAUSED")
+        self.assertIn("its budget unchecked for 24h", c["next"])
+        c = qtr.card("KXQT", dict(ON), D, at(2026, 12, 3), off="quote_trials_off.txt is in X")
+        self.assertEqual(c["status"], "OFF")
+        self.assertIn("quote_trials_off.txt is in X", c["next"])
+        c = qtr.card("KXQT", dict(ON, budget="abc"), D, at(2026, 12, 3))
+        self.assertEqual(c["status"], "RUNNING")
+
+    def test_an_unreadable_file_is_an_error_not_no_card(self):
+        with open(qtr.path(self.dir), "w", encoding="utf-8") as f:
+            f.write("{not json")
+        with self.assertRaises(ValueError) as cm:
+            qtr.cards(self.dir, at(2026, 12, 10), None, lambda d: {})
+        self.assertIn("will not read", str(cm.exception))
+
+    def test_trials_off_reads_the_file_this_env_and_the_bots_launcher(self):
+        off = self.real_trials_off              # (setUp stubs it for the card tests)
+        import imm_launcher_env
+        with mock.patch.object(imm_launcher_env, "launcher_env", lambda: {}):
+            self.assertIsNone(off(self.dir))
+            with mock.patch.object(qtr, "ENABLED", False):
+                self.assertEqual(off(self.dir), "IMM_QUOTE_TRIALS=0 here")
+        with mock.patch.object(imm_launcher_env, "launcher_env",
+                               lambda: {"IMM_QUOTE_TRIALS": "0"}):
+            self.assertEqual(off(self.dir), "IMM_QUOTE_TRIALS=0 in the bot's launcher")
+        with open(os.path.join(self.dir, qtr.OFF_NAME), "w", encoding="utf-8") as f:
+            f.write("off")
+        self.assertIn(qtr.OFF_NAME, off(self.dir))
 
 
 class TestFileAndCards(unittest.TestCase):

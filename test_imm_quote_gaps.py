@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
 imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
@@ -129,6 +130,11 @@ class TestFallbackMirror(unittest.TestCase):
         imm._fallback_file_state.update(mtime=None, events={})
         self.bot = _Bot()
         self.bot.resolver = self._Resolver()
+        # the off file is looked up at most every OFF_FILE_TTL_S: every call here
+        for p in (mock.patch.object(imm, "OFF_FILE_TTL_S", 0.0),
+                  mock.patch.object(imm, "_off_files", {})):
+            p.start()
+            self.addCleanup(p.stop)
 
     def tearDown(self):
         imm = g.imm

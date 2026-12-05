@@ -46,8 +46,10 @@ INK, MUTED, TRACK = "#222", "#888", "#e3e3e3"
 PILL = {"RUNNING": ("#1f5f8b", "#e8f1f8"),
         "GO": (GREEN, "#eafaf1"), "KEEP": (GREEN, "#eafaf1"),
         "WATCH": (AMBER, "#fef5e7"), "INCONCLUSIVE": (AMBER, "#fef5e7"),
-        "STOP": (RED, "#fdecea"), "STOPPED": (RED, "#fdecea"), "NO-GO": (RED, "#fdecea")}
+        "STOP": (RED, "#fdecea"), "STOPPED": (RED, "#fdecea"), "NO-GO": (RED, "#fdecea"),
+        "PAUSED": (AMBER, "#fef5e7"), "OFF": ("#555", "#eee")}
 BAD = ("STOP", "STOPPED", "NO-GO")
+IDLE = ("PAUSED", "OFF")         # a QUOTE trial not quoting now (imm_quote_trials.card)
 
 TAPE_NEXT = {
     "RUNNING": "Keep running. GO needs day {of} ({ends}), the 4 h range above $0 "
@@ -258,12 +260,15 @@ def summary(cards: list):
     """(words, colour) for the header: how many run, and the worst flag."""
     ok = [c for c in cards if not c.get("error")]
     bad = [f"{c['name']} {c['status']}" for c in ok if c["status"] in BAD]
+    idle = [f"{c['name']} {c['status']}" for c in ok if c["status"] in IDLE]
     near = [c["name"] for c in ok if c["status"] not in BAD
             and (c.get("stop_frac") or 0) >= NEAR_STOP]
     running, n = sum(1 for c in ok if c["status"] == "RUNNING"), len(cards)
     head = f"{n} running" if running == n else f"{n} test" + ("" if n == 1 else "s")
     if bad:
         return f"{head}; {', '.join(bad)}", RED
+    if idle:
+        return f"{head}; not quoting: {', '.join(idle)}", AMBER
     if near:
         return f"{head}; near the stop line: {', '.join(near)}", AMBER
     return f"{head}, none near its stop line", MUTED

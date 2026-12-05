@@ -14337,6 +14337,36 @@ def graduate_auto_rules(series: str) -> bool:
         ov is None or ov == SERIES_OVERRIDES.get(GRADUATE_AUTO_PARENT))
 
 
+# OFF FILES (r3, 2026-12-05). An env kill switch reaches only the process
+# whose own launcher sets it -- the bot's, not the family watch's, the
+# enroller's, imm_why's or the emails', which import this module under their
+# own env. So each P1-P6 switch also reads a file in STATUS_DIR: while it is
+# there the feature is off in every process that reads this module, within
+# OFF_FILE_TTL_S, with no launcher edit and no restart. Create the file to
+# turn the feature off; delete it to turn it back on.
+#   info_risk_gate_off.txt        THE INFO-RISK GATE (P1)  or IMM_INFO_RISK_GATE=0
+#   quote_trials_off.txt          QUOTE TRIALS (P2)        or IMM_QUOTE_TRIALS=0
+#   shape_auto_off.txt            ENROLL BY SHAPE (P2)     or IMM_SHAPE_AUTO=0
+#   fallback_cutoff_rule_off.txt  FALLBACK CUTOFFS (P6)    or IMM_FALLBACK_CUTOFF_RULE=0
+OFF_FILE_TTL_S = 30.0               # each file is looked up at most this often
+_off_files: Dict[str, Tuple[float, bool]] = {}      # path -> (looked up at, there)
+
+
+def off_file_present(name: str, what: str) -> bool:
+    """STATUS_DIR holds the off file `name` (OFF FILES; looked up at most every
+    OFF_FILE_TTL_S). Logs when that changes; `what` names the feature."""
+    path = os.path.join(STATUS_DIR, name)
+    now = time.time()
+    at, there = _off_files.get(path, (float("-inf"), False))
+    if now - at >= OFF_FILE_TTL_S:
+        was, there = there, os.path.exists(path)
+        if there != was:
+            log(f"[IMM] {what} {'OFF' if there else 'back ON'}: {name} "
+                f"{'found' if there else 'gone'} in {STATUS_DIR}")
+        _off_files[path] = (now, there)
+    return there
+
+
 # QUOTE TRIALS (2026-12-04, P2 of the hand-intervention study; Jack 2026-12-03
 # "build P2, 4, 6": "a QUOTE or QUOTE WITH CARE call that passes P1 is
 # enrolled at x1. It gets its own loss budget and a 14-day readout in the
@@ -14363,6 +14393,7 @@ def graduate_auto_rules(series: str) -> bool:
 # enrolled again by the watch. IMM_QUOTE_TRIALS=0 takes every trial out
 # (positions ride).
 QUOTE_TRIALS = os.environ.get("IMM_QUOTE_TRIALS", "1") == "1"
+QUOTE_TRIALS_OFF_NAME = "quote_trials_off.txt"          # (OFF FILES)
 QUOTE_TRIALS_FILE = "quote_trials.json"                 # in STATUS_DIR
 # the members' guard set: a key only, no such Kalshi series
 QUOTE_TRIAL_PARENT = "KXQUOTETRIAL"
@@ -14371,23 +14402,49 @@ SERIES_OVERRIDES[QUOTE_TRIAL_PARENT] = replace(
 QUOTE_TRIAL_SERIES: Dict[str, dict] = {}                # series -> its "on" entry
 # the cutoff sources a trial market is never quoted on (quote_trial_screen)
 QUOTE_TRIAL_UNBUFFERED_SRCS = ("occurrence", "expiration", "ticker?", "earnings lead", "none")
-_quote_trials_state = {"mtime": 0.0}
+# An unreadable trial file stands its members this long at most: while it will
+# not read nothing checks their budgets (the family watch saves nothing over
+# it), so then they go out, positions riding, until it reads (r3 2026-12-05;
+# the watch's own pause on an unchecked budget is 24 h too).
+QUOTE_TRIAL_UNREADABLE_MAX_H = 24.0
+_quote_trials_state: Dict[str, Optional[float]] = {"mtime": 0.0, "bad_since": None}
 
 
 def quote_trials_path() -> str:
     return os.path.join(STATUS_DIR, QUOTE_TRIALS_FILE)
 
 
+def _quote_trials_unreadable_expire() -> int:
+    """QUOTE_TRIAL_UNREADABLE_MAX_H after the trial file stopped reading, the
+    members go out; how many went."""
+    bad = _quote_trials_state.get("bad_since")
+    if bad is None or not QUOTE_TRIAL_SERIES             or time.time() - bad < QUOTE_TRIAL_UNREADABLE_MAX_H * 3600.0:
+        return 0
+    n = len(QUOTE_TRIAL_SERIES)
+    QUOTE_TRIAL_SERIES.clear()
+    log(f"[IMM] ! quote trials file unreadable for {QUOTE_TRIAL_UNREADABLE_MAX_H:g}h: {n} "
+        f"trial(s) out, positions riding, until it reads")
+    return n
+
+
 def load_quote_trials() -> int:
     """Re-read QUOTE_TRIALS_FILE when it changed; members changed, else 0.
     Only an entry in state "on" is a member. Refuses mention books and
-    blocklisted series."""
+    blocklisted series. No file, no member (as at a start: a deleted file
+    left its members quoting until a restart, r3 2026-12-05)."""
     try:
         mtime = os.path.getmtime(quote_trials_path())
+    except FileNotFoundError:
+        _quote_trials_state["mtime"], _quote_trials_state["bad_since"] = 0.0, None
+        n = len(QUOTE_TRIAL_SERIES)
+        if n:
+            QUOTE_TRIAL_SERIES.clear()
+            log(f"[IMM] ! quote trials file gone: {n} trial(s) out, positions riding")
+        return n
     except OSError:
         return 0
     if mtime == _quote_trials_state["mtime"]:
-        return 0
+        return _quote_trials_unreadable_expire()
     _quote_trials_state["mtime"] = mtime
     try:
         with open(quote_trials_path(), encoding="utf-8") as f:
@@ -14399,8 +14456,12 @@ def load_quote_trials() -> int:
         # members stand as they were, read again when it changes. Never a
         # raise: this runs at import, where one stops the bot starting
         # (landing review 2026-12-04)
-        log(f"[IMM] ! quote trials file unreadable: {e}; the members stand")
-        return 0
+        if _quote_trials_state.get("bad_since") is None:
+            _quote_trials_state["bad_since"] = time.time()
+        log(f"[IMM] ! quote trials file unreadable: {e}; the members stand "
+            f"{QUOTE_TRIAL_UNREADABLE_MAX_H:g}h at most")
+        return _quote_trials_unreadable_expire()
+    _quote_trials_state["bad_since"] = None
     fresh: Dict[str, dict] = {}
     for s, e in (data.get("series") or {}).items():
         s = str(s).strip()
@@ -14421,10 +14482,16 @@ def load_quote_trials() -> int:
     return changed
 
 
+def quote_trials_on() -> bool:
+    """QUOTE TRIALS are on: IMM_QUOTE_TRIALS is "1" (the default) in this
+    process and STATUS_DIR holds no QUOTE_TRIALS_OFF_NAME (OFF FILES)."""
+    return QUOTE_TRIALS and not off_file_present(QUOTE_TRIALS_OFF_NAME, "QUOTE trials")
+
+
 def quote_trial_series(series: str) -> bool:
     """A QUOTE trial member (QUOTE_TRIALS_FILE, state "on"); nothing while
-    IMM_QUOTE_TRIALS=0."""
-    return QUOTE_TRIALS and series in QUOTE_TRIAL_SERIES
+    the trials are off (quote_trials_on)."""
+    return series in QUOTE_TRIAL_SERIES and quote_trials_on()
 
 
 def quote_trial_rules(series: str) -> bool:
@@ -14498,7 +14565,10 @@ def quote_trial_screen(meta, entry: Optional[dict] = None) -> Optional[str]:
 # guard rules. The release pause follows its rules' sources, as for any
 # series. A finecon sibling's match joins the finecon group's file instead.
 # IMM_SHAPE_AUTO=0 takes every member out (positions ride).
+# A finecon join is a row of the finecon file (its group's own admission):
+# the switch stops new ones; one already joined stays until its row goes.
 SHAPE_AUTO = os.environ.get("IMM_SHAPE_AUTO", "1") == "1"
+SHAPE_AUTO_OFF_NAME = "shape_auto_off.txt"              # (OFF FILES)
 SHAPE_AUTO_FILE = "shape_auto_series.json"              # in STATUS_DIR
 SHAPE_AUTO_SERIES: Dict[str, str] = {}                  # series -> its sibling
 _shape_auto_state = {"mtime": 0.0}
@@ -14506,6 +14576,12 @@ _shape_auto_state = {"mtime": 0.0}
 
 def shape_auto_path() -> str:
     return os.path.join(STATUS_DIR, SHAPE_AUTO_FILE)
+
+
+def shape_auto_on() -> bool:
+    """ENROLL BY SHAPE is on: IMM_SHAPE_AUTO is "1" (the default) in this
+    process and STATUS_DIR holds no SHAPE_AUTO_OFF_NAME (OFF FILES)."""
+    return SHAPE_AUTO and not off_file_present(SHAPE_AUTO_OFF_NAME, "enroll by shape")
 
 
 def _shape_ok_name(s: str) -> bool:
@@ -14562,9 +14638,9 @@ def shape_sibling_listed(sibling: str) -> bool:
 
 def shape_auto_series(series: str) -> bool:
     """A member joined by its shape whose sibling's list still admits it;
-    nothing while IMM_SHAPE_AUTO=0."""
-    sib = SHAPE_AUTO_SERIES.get(series) if SHAPE_AUTO else None
-    return bool(sib) and shape_sibling_listed(sib)
+    nothing while enroll by shape is off (shape_auto_on)."""
+    sib = SHAPE_AUTO_SERIES.get(series)
+    return bool(sib) and shape_sibling_listed(sib) and shape_auto_on()
 
 
 # MENTIONS BY KALSHI CATEGORY (Jack 2026-10-13: "build 3 Mentions as
@@ -15281,27 +15357,16 @@ INFO_RISK_GATE = os.environ.get("IMM_INFO_RISK_GATE", "1") != "0"
 # watch kept its DON'T QUOTE calls and drops, and the Monday list kept saying
 # "held". A file named INFO_RISK_OFF_NAME in STATUS_DIR turns the gate off for
 # every process that asks info_risk_held (the bot, the family watch, imm_why,
-# the wave enrollers) with no launcher edit and no restart: create it to turn
-# the gate off, delete it to turn the gate back on. The sweep still reads and
-# files verdicts while it is off (P2's shape join reads their shapes).
+# the wave enrollers) with no launcher edit and no restart (OFF FILES): create
+# it to turn the gate off, delete it to turn the gate back on. The sweep still
+# reads and files verdicts while it is off (P2's shape join reads their shapes).
 INFO_RISK_OFF_NAME = "info_risk_gate_off.txt"
-INFO_RISK_OFF_TTL_S = 30.0          # the file is looked up at most this often
-_info_risk_off: Dict[str, float] = {"at": float("-inf"), "off": 0.0}
 
 
 def info_risk_gate_on() -> bool:
     """The info-risk gate is on: IMM_INFO_RISK_GATE is not "0" in this process
-    and STATUS_DIR holds no INFO_RISK_OFF_NAME."""
-    if not INFO_RISK_GATE:
-        return False
-    now = time.time()
-    if now - _info_risk_off["at"] >= INFO_RISK_OFF_TTL_S:
-        off = os.path.exists(os.path.join(STATUS_DIR, INFO_RISK_OFF_NAME))
-        if off != bool(_info_risk_off["off"]):
-            log(f"[IMM] info-risk gate {'OFF' if off else 'back ON'}: {INFO_RISK_OFF_NAME} "
-                f"{'found' if off else 'gone'} in {STATUS_DIR}")
-        _info_risk_off["at"], _info_risk_off["off"] = now, float(off)
-    return not _info_risk_off["off"]
+    and STATUS_DIR holds no INFO_RISK_OFF_NAME (OFF FILES)."""
+    return INFO_RISK_GATE and not off_file_present(INFO_RISK_OFF_NAME, "info-risk gate")
 INFO_RISK_VERDICTS_FILE = "info_risk_verdicts.json"   # in STATUS_DIR: imm_info_risk.py writes it
 INFO_RISK_KEEP_FILE = "info_risk_keep.json"           # in STATUS_DIR: Jack's keeps
 INFO_RISK_KEEP_ENV = frozenset(
@@ -16740,7 +16805,7 @@ def trial_guard_conflict(series: str) -> Optional[str]:
     ov = SERIES_OVERRIDES.get(series)
     if ov is not None and ov != SERIES_OVERRIDES.get(QUOTE_TRIAL_PARENT):
         return "its own guard set"
-    if SHAPE_AUTO and SHAPE_AUTO_SERIES.get(series):
+    if SHAPE_AUTO_SERIES.get(series) and shape_auto_on():
         return f"its shape sibling {SHAPE_AUTO_SERIES[series]}"
     for kind, pat, parent in FAMILY_OVERRIDE_PARENTS:
         if parent == QUOTE_TRIAL_PARENT:
@@ -16768,8 +16833,8 @@ def trial_guard_conflict(series: str) -> Optional[str]:
 def ensure_family_override(series: str) -> None:
     if series in SERIES_OVERRIDES:
         return
-    sib = SHAPE_AUTO_SERIES.get(series) if SHAPE_AUTO else None
-    if sib and shape_sibling_listed(sib):
+    sib = SHAPE_AUTO_SERIES.get(series)
+    if sib and shape_sibling_listed(sib) and shape_auto_on():
         # ENROLL BY SHAPE (2026-12-04): the sibling's own guard set -- its
         # own entry, or the one its family gave it; none when it has none
         ensure_family_override(sib)
@@ -17567,8 +17632,10 @@ STICKY_DEATH_REASONS = frozenset(
      "hand_stop",
      # a QUOTE trial's realtime screens (quote_trial_screen, 2026-12-04): no
      # guard, a live feed over its resolution or on a categorical, or its
-     # sources unread
-     "trial_undated", "trial_live_source", "trial_sources_unknown"})
+     # sources unread -- or its cutoff unbuffered (r3 2026-12-05: a market
+     # quoted last refresh was waived past it, to the release minute)
+     "trial_undated", "trial_live_source", "trial_sources_unknown",
+     "trial_unbuffered"})
 
 # THE BOT YIELDS TO THE HUMAN (user decision 2026-07-11). Jack trades some
 # mention markets by hand on the same account. If the account's position on a
@@ -32171,9 +32238,10 @@ FALLBACK_RULE_OFF_NAME = "fallback_cutoff_rule_off.txt"
 
 def fallback_cutoff_rule_on() -> bool:
     """FALLBACK CUTOFFS stand events down: IMM_FALLBACK_CUTOFF_RULE is "1" (the
-    default) in this process and STATUS_DIR holds no FALLBACK_RULE_OFF_NAME."""
-    return FALLBACK_CUTOFF_RULE and not os.path.exists(
-        os.path.join(STATUS_DIR, FALLBACK_RULE_OFF_NAME))
+    default) in this process and STATUS_DIR holds no FALLBACK_RULE_OFF_NAME
+    (OFF FILES)."""
+    return FALLBACK_CUTOFF_RULE and not off_file_present(FALLBACK_RULE_OFF_NAME,
+                                                         "FALLBACK CUTOFFS")
 FALLBACK_CUTOFF_FILE = os.path.join(STATUS_DIR, "cutoff_fallback_seen.json")
 FALLBACK_GAP_MARK = "is its ticker-date fallback"   # imm_family_watch.gap_kind: "date"
 FALLBACK_STOOD_DOWN_SRC = "unknown:its ticker-date fallback, unverified past one refresh"
@@ -43583,6 +43651,10 @@ class IncentiveMarketMaker:
             return 1.0
         # a Carbon Arc market is 1x while its data lands (CA_LANDING_WINDOWS)
         if ca_landing_window(series_of(ticker), datetime.now(timezone.utc)):
+            return 1.0
+        # a QUOTE trial rests x1 (P2: "enrolled at x1"; r3 2026-12-05, as no
+        # yield mode, side lean or size step takes it)
+        if quote_trial_series(series_of(ticker)):
             return 1.0
         return NEAR_CLIFF_SIZE_MULT
 
