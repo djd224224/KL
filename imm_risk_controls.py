@@ -136,7 +136,10 @@ BLACKOUT_GUARDS = ("cpi_blackout", "aaa_blackout", "ust_blackout", "release_paus
                    "family_hours",
                    # legislation's election week: 00:00 ET each US general
                    # election day for 6 days (2026-12-04)
-                   "election_week_dark")
+                   "election_week_dark",
+                   # a weekend weekly event before its weekend: KX30YMORTW
+                   # quotes Sat 00:00 ET to Mon 07:00 ET only (2026-12-05)
+                   "weekend_weekly_wait")
 LIVE_GUARDS = ("league_live", "nfl_live", "mlb_mvp", "league_team_news", "nfl_team_news",
                "announce_halt", "announce_hold")
 DEPTH_GUARDS = ("event_depth_trip", "event_depth_hold")
@@ -167,6 +170,7 @@ GUARD_LABELS = {
     "named_dark_hours": "named event 7am-7pm market days",
     "family_hours": "family weekday hours",
     "election_week_dark": "legislation election week",
+    "weekend_weekly_wait": "weekly before its weekend",
     "league_live": "leagues live", "nfl_live": "NFL live", "mlb_mvp": "MLB MVP games",
     "league_team_news": "team news", "nfl_team_news": "NFL team news",
     "announce_halt": "announcement jump", "announce_hold": "announcement hold",

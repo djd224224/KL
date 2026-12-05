@@ -28743,10 +28743,13 @@ class TestMortgageFairGate(unittest.TestCase):
             self.assertEqual((ov.cutoff_from_close_min, ov.size_mult,
                               ov.price_min_cents, ov.price_max_cents),
                              (0, 3.0, 1, 99), s)
-        # the weekly: blocked by pattern (full match), positions ride
+        # the weekly: blocked by pattern (full match), positions ride; its
+        # dated events quote on the WEEKEND WEEKLY rule only (2026-12-05)
         self.assertTrue(imm.series_pattern_blocked("KX30YMORTW"))
-        self.assertTrue(IncentiveMarketMaker._blocked("KX30YMORTW-26OCT01-T7.15"))
-        self.assertFalse(IncentiveMarketMaker._allowed("KX30YMORTW-26OCT01-T7.15"))
+        self.assertTrue(IncentiveMarketMaker._blocked("KX30YMORTW-X"))
+        with mock.patch.object(imm, "WEEKEND_WEEKLY_ENABLE", False):
+            self.assertTrue(IncentiveMarketMaker._blocked("KX30YMORTW-26OCT01-T7.15"))
+            self.assertFalse(IncentiveMarketMaker._allowed("KX30YMORTW-26OCT01-T7.15"))
         self.assertFalse(imm.series_pattern_blocked("KXFM30YMTG"))
         # kinds from the ticker; the in-year touch markets are no kind at all
         self.assertEqual(imm.mort_event_kind("KXFM30YMTG-26EOY"), ("final", 2026))
@@ -30776,6 +30779,33 @@ class TestGuardSkipSink(unittest.TestCase):
         (clear,) = self._rows("clear")
         self.assertEqual(clear["prev"], "named_dark_hours")
 
+    def test_a_weekend_weekly_event_waits_for_its_weekend_and_keeps_the_market(self):
+        # 2026-12-05 (WEEKEND_WEEKLY): before its weekend the market's orders
+        # are cancelled and it stays selected; in its weekend, it quotes
+        bot = self._bot()
+        bot.run_cycle()
+        self.assertIn(self.T, bot.state.selected)
+        bot._guard_snap_at = time.time()
+        start = datetime.now(timezone.utc) + timedelta(hours=30)
+        cancelled = []
+        real_cancel = bot.cancel_market_orders
+
+        def spy(t, resting):
+            cancelled.append(t)
+            return real_cancel(t, resting)
+        bot.cancel_market_orders = spy
+        with mock.patch.object(imm, "weekend_weekly_wait",
+                               lambda t, now=None: start if t == self.T else None):
+            self._held_cycle(bot)
+        (enter,) = self._rows("enter")
+        self.assertEqual(enter["guard"], "weekend_weekly_wait")
+        self.assertEqual(enter["inputs"]["start"], start.isoformat())
+        self.assertIn(self.T, cancelled)
+        self.assertIn(self.T, bot.state.selected)        # kept, not deselected
+        self._held_cycle(bot)                              # its weekend
+        (clear,) = self._rows("clear")
+        self.assertEqual(clear["prev"], "weekend_weekly_wait")
+
     def test_a_family_weekday_stand_down_stands_aside_and_keeps_the_market(self):
         # 2026-11-30 (FAMILY_HOURS_STANDDOWN): in its hours the market's orders
         # are cancelled and it stays selected; out of them, it quotes
@@ -30986,7 +31016,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # + the S&P 500 / Nasdaq-100 index touch gate (2026-12-02)
         # + a hand stop (MARKET_STOP_FILE, 2026-12-03)
         # + legislation's election week (LAWMAKING_ELECTION_DARK, 2026-12-04)
-        self.assertEqual(len(conts), 67)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # + a weekend weekly event before its weekend (WEEKEND_WEEKLY, 2026-12-05)
+        self.assertEqual(len(conts), 68)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 
@@ -57405,11 +57436,19 @@ class TestNamedEvents(unittest.TestCase):
                 self.assertEqual(imm.named_event_of(t), ev, t)
                 self.assertFalse(B._blocked(t), t)
                 self.assertTrue(B._allowed(t), t)
-            # the next week's event and the series' family probe stay blocked
-            for t in ("KX30YMORTW-26DEC10-T7.10", "KX30YMORTW-26DEC10", "KX30YMORTW-X"):
+            # the next week's event is no named event: it quotes on the
+            # WEEKEND WEEKLY rule (2026-12-05) and is blocked with that off;
+            # the series' family probe stays blocked either way
+            for t in ("KX30YMORTW-26DEC10-T7.10", "KX30YMORTW-26DEC10"):
                 self.assertIsNone(imm.named_event_of(t), t)
-                self.assertTrue(B._blocked(t), t)
-                self.assertFalse(B._allowed(t), t)
+                self.assertFalse(B._blocked(t), t)
+                self.assertTrue(B._allowed(t), t)
+            self.assertTrue(B._blocked("KX30YMORTW-X"))
+            self.assertFalse(B._allowed("KX30YMORTW-X"))
+            with mock.patch.object(imm, "WEEKEND_WEEKLY_ENABLE", False):
+                for t in ("KX30YMORTW-26DEC10-T7.10", "KX30YMORTW-26DEC10", "KX30YMORTW-X"):
+                    self.assertTrue(B._blocked(t), t)
+                    self.assertFalse(B._allowed(t), t)
             # another franchise event is not on the allowlist
             self.assertFalse(B._allowed("KXNBAFRANCHISECOST-31DEC26SEA-B10"))
             # a prefix entry on the blocklist still wins
@@ -57418,8 +57457,10 @@ class TestNamedEvents(unittest.TestCase):
                                    + ("KX30YMORTW", "KXNBAFRANCHISECOST")):
                 self.assertTrue(B._blocked(self.T))
                 self.assertTrue(B._blocked(self.T2))
-            # the kill switch: blocked / off the allowlist again
-            with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
+            # the kill switch: blocked / off the allowlist again (with the
+            # WEEKEND WEEKLY rule off too: it would take the weekly's event)
+            with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False), \
+                    mock.patch.object(imm, "WEEKEND_WEEKLY_ENABLE", False):
                 self.assertTrue(B._blocked(self.T))
                 self.assertFalse(B._allowed(self.T))
                 self.assertFalse(B._allowed(self.T2))
@@ -57462,7 +57503,12 @@ class TestNamedEvents(unittest.TestCase):
         early = datetime(2026, 11, 30, 5, 0, tzinfo=utc)
         self.assertEqual(f("KX30YMORTW", self.EV, early, close_time=close), early)
         with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
-            self.assertEqual(f("KX30YMORTW", self.EV, tdate, close_time=close), tdate)
+            # no longer named: the WEEKEND WEEKLY rule's stop (2026-12-05),
+            # 07:00 ET on Monday 11/30
+            self.assertEqual(f("KX30YMORTW", self.EV, tdate, close_time=close),
+                             datetime(2026, 11, 30, 12, 0, tzinfo=utc))
+            with mock.patch.object(imm, "WEEKEND_WEEKLY_ENABLE", False):
+                self.assertEqual(f("KX30YMORTW", self.EV, tdate, close_time=close), tdate)
 
     def test_the_ham_event_quotes_x2_to_its_period_end(self):
         """Jack 2026-12-01: "quote KXMASHAM-26DEC18 at 2x" -- a series on no
@@ -57668,8 +57714,13 @@ class TestNamedEvents(unittest.TestCase):
                 self.assertIsNone(bot._lead_source(meta), t)
                 self.assertEqual(bot._comp_lead(meta, [[52, 200]], [[38, 200]]),
                                  (None, None))
-                with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
-                    self.assertEqual(bot._lead_source(meta), "comp", t)   # (unnamed: its ladder)
+                # (unnamed and no WEEKEND WEEKLY event, 2026-12-05: its ladder)
+                with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False), \
+                        mock.patch.object(imm, "WEEKEND_WEEKLY_ENABLE", False):
+                    self.assertEqual(bot._lead_source(meta), "comp", t)
+                if series == "KX30YMORTW":     # unnamed, the weekly's rule: no leads
+                    with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
+                        self.assertIsNone(bot._lead_source(meta), t)
 
 
 class TestNearTermElections(unittest.TestCase):

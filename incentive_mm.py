@@ -11426,6 +11426,89 @@ def named_event_dark_hours(ticker: str, now_utc: Optional[datetime] = None) -> O
     return end
 
 
+# WEEKLY SERIES ON WEEKENDS ONLY (Jack 2026-12-05: "quote weekly mortgage e.g.
+# KX30YMORTW-26DEC10 but only until 7am EST Monday", then, to "Should I set it
+# up as a weekly rule, with each week's event at x3 from its program start
+# until Monday 7am ET": "Yes, set it up / it should only quote weekends / up
+# until 7am EST"). Every week's event of a series listed here quotes ONLY from
+# 00:00 ET on the Saturday before the Monday of its ticker date's week to that
+# Monday's stop hour ET: KX30YMORTW-26DEC10 (Freddie Mac's print Thursday
+# 12/10) Sat 12/05 00:00 ET to Mon 12/07 07:00 ET; a Wednesday print week
+# (26NOV25) its own Saturday to Monday the same way.
+#   - before its weekend it stands aside on the blackout path: every resting
+#     order of the market cancelled, closes included, the market and its
+#     positions kept (guard "weekend_weekly_wait"; weekend_weekly_wait).
+#   - at the stop it is out (apply_series_cutoff_adjustments, the earlier
+#     cutoff winning) and its positions ride to the print.
+#   - inside the weekend it quotes like the 11/26 named event: past the
+#     series' pattern block and the allowlist (_blocked / _allowed: a DATED
+#     event only -- the series' family probe "<series>-X" stays blocked, and
+#     a prefix entry on the blocklist still wins), at the row's size multiple
+#     and price band on the series override (x3, 1-99c, as KX30YMORTW-26DEC03
+#     quoted), with no leads (_lead_source).
+#   - an event in NAMED_EVENTS keeps its own row (KX30YMORTW-26DEC03).
+# Why (12/05 study, scratchpad mort/): DEC03's real run cut at Mon 07:00 ET
+# was about +$44 (the bot's reward estimate $129, against one 90-lot ask on
+# T7.18 at 5c on Friday 11/27, -$85.50 at the 7.21 print), where the whole
+# week as run was about -$55. On the public tape OCT08-DEC03 makers lost
+# before Monday too (-3.4c a contract; Sat 00 ET to Mon 07 ET -5.0c), so the
+# reward is the edge, not the spread. DEC10's program pays $80 a strike from
+# Sat 12/05 17:25Z: ~$28 of reward over its 43 weekend hours at last
+# weekend's share (modelled).
+# Known: the selection's floor projection counts a Thursday/Friday program's
+# pre-weekend hours as quoted, as the named events' dark hours do.
+# IMM_WEEKEND_WEEKLY=0 takes the rule out (the weekly is pattern-blocked again).
+WEEKEND_WEEKLY_ENABLE = os.environ.get("IMM_WEEKEND_WEEKLY", "1") == "1"
+WEEKEND_WEEKLY: Dict[str, Tuple[float, int, int, int]] = {
+    # series: (size multiple, price min c, price max c, Monday stop ET hour)
+    "KX30YMORTW": (3.0, 1, 99, 7),
+}
+if WEEKEND_WEEKLY_ENABLE:
+    for _wser, (_wmult, _wpmin, _wpmax, _wstop) in WEEKEND_WEEKLY.items():
+        SERIES_OVERRIDES[_wser] = replace(
+            SERIES_OVERRIDES.get(_wser) or SeriesOverride(), size_mult=_wmult,
+            price_min_cents=_wpmin, price_max_cents=_wpmax)
+
+
+def weekend_weekly_window(ticker: str) -> Optional[Tuple[datetime, datetime]]:
+    """(start, stop), UTC, of the weekend a WEEKEND_WEEKLY event quotes in: 00:00 ET
+    on the Saturday before the Monday of its ticker date's week, to that Monday's
+    stop hour ET. None for any other ticker: another series, the family probe
+    or an event with no ticker date, an event in NAMED_EVENTS, or the switch off."""
+    if not (WEEKEND_WEEKLY_ENABLE and WEEKEND_WEEKLY):
+        return None
+    t = (ticker or "").upper()
+    parts = t.split("-")
+    row = WEEKEND_WEEKLY.get(parts[0])
+    if row is None or len(parts) < 2 or named_event_of(t) is not None:
+        return None
+    d = parse_event_date(parts[0] + "-" + parts[1])
+    if d is None:
+        return None
+    day = d.astimezone(ET).date()
+    monday = day - timedelta(days=day.weekday())
+    saturday = monday - timedelta(days=2)
+    start = ET.localize(datetime(saturday.year, saturday.month, saturday.day))
+    stop = ET.localize(datetime(monday.year, monday.month, monday.day, int(row[3])))
+    return start.astimezone(timezone.utc), stop.astimezone(timezone.utc)
+
+
+def weekend_weekly_stop(event_ticker: str) -> Optional[datetime]:
+    """A WEEKEND_WEEKLY event's stop (UTC: its Monday's stop hour ET), else None."""
+    w = weekend_weekly_window(event_ticker)
+    return w[1] if w is not None else None
+
+
+def weekend_weekly_wait(ticker: str, now_utc: Optional[datetime] = None) -> Optional[datetime]:
+    """The start of its weekend while a WEEKEND_WEEKLY market or event waits for
+    it (now before that Saturday 00:00 ET), else None. The stop is the cutoff's."""
+    w = weekend_weekly_window(ticker)
+    if w is None:
+        return None
+    now = now_utc if now_utc is not None else datetime.fromtimestamp(time.time(), timezone.utc)
+    return w[0] if now < w[0] else None
+
+
 # WEEKDAY STAND-DOWNS BY FAMILY (Jack 2026-11-30: "all 3", to "Energy & mining
 # go dark 7am-7pm weekdays (+$7.5/day), Jobs & economy go dark 6pm-midnight
 # weekdays (+$5.4/day)", from the family x ET-hour study of 10/30-11/29: the
@@ -18004,6 +18087,8 @@ _CONFIG_CODE_KNOBS = (
     # ...and 24h stand-downs on a news move (2026-12-02)
     "NAMED_EVENT_NEWS", "NAMED_EVENT_NEWS_PAUSE_H", "NAMED_EVENT_NEWS_MOVE_C",
     "NAMED_EVENT_NEWS_EVENTS",
+    # weekly series quoted on weekends only, to Monday 07:00 ET (2026-12-05)
+    "WEEKEND_WEEKLY_ENABLE", "WEEKEND_WEEKLY",
     # family weekday stand-downs: Energy & mining 07-19, Jobs & economy 18-24 (2026-11-30)
     "FAMILY_HOURS_STANDDOWN_ENABLE", "FAMILY_HOURS_STANDDOWN",
     # legislation's election-week dark (2026-12-04)
@@ -30572,6 +30657,11 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
     _named_stop = named_event_stop(event_ticker)
     if _named_stop is not None:
         cutoff = _named_stop if cutoff is None else min(cutoff, _named_stop)
+    # a WEEKEND WEEKLY event's Monday stop (WEEKEND_WEEKLY, 2026-12-05:
+    # KX30YMORTW out at 07:00 ET on the Monday of its print week)
+    _ww_stop = weekend_weekly_stop(event_ticker)
+    if _ww_stop is not None:
+        cutoff = _ww_stop if cutoff is None else min(cutoff, _ww_stop)
     if series == POWERSLAP_SERIES:
         start = EVENT_START_OVERRIDES.get(event_ticker)
         if start is not None:
@@ -42061,7 +42151,8 @@ class IncentiveMarketMaker:
         astest = astest_gas_series(series_of(ticker)) or astest_pick_gas_ticker(ticker)
         if any(ticker.startswith(p) for p in prefixes) \
                 or (series_pattern_blocked(series_of(ticker)) and not astest
-                    and named_event_of(ticker) is None) \
+                    and named_event_of(ticker) is None
+                    and weekend_weekly_window(ticker) is None) \
                 or event_pattern_blocked(ticker) \
                 or company_kpi_series(series_of(ticker)) \
                 or ca_family_blocked(series_of(ticker)):
@@ -42110,6 +42201,10 @@ class IncentiveMarketMaker:
             # NAMED EVENTS (2026-11-26), unless a news move stands the event
             # down (2026-12-02, named_event_news_out); its positions ride
             return named_event_news_out(ticker) is None
+        if weekend_weekly_window(ticker) is not None:
+            # a WEEKEND WEEKLY event (2026-12-05): every dated event of the
+            # series; its weekend is kept by the stand-aside and the stop
+            return True
         if not ALLOWLIST_ONLY:
             return True
         if pvd_entry(ticker) is not None:
@@ -44729,7 +44824,8 @@ class IncentiveMarketMaker:
         logs the leads it stands down). Each mode's own switch applies
         (lead_mode)."""
         if meta.series.startswith(LEAD_OFF_SERIES) or home_lead_off(meta.series) \
-                or named_event_of(meta.ticker) is not None:     # (NAMED EVENTS: no leads)
+                or named_event_of(meta.ticker) is not None \
+                or weekend_weekly_window(meta.ticker) is not None:   # (NAMED EVENTS, WEEKEND WEEKLY: no leads)
             return None
         if stop and lead_stop_due(meta, time.time()):
             return None
@@ -49256,6 +49352,17 @@ class IncentiveMarketMaker:
                     log(f"{self.tag} {t}: named event dark hours, a market day "
                         f"(period ends {_dh_end.astimezone(ET):%m-%d %H:%M} ET); cancelled {n}")
                 self._gskip(t, "named_dark_hours", lambda: dict(n_cx=n, period_end=_dh_end.isoformat()))
+                continue
+            # A WEEKEND WEEKLY event before its weekend (WEEKEND_WEEKLY,
+            # 2026-12-05: KX30YMORTW quotes Sat 00:00 ET to Mon 07:00 ET only):
+            # the same stand-aside, the market kept
+            _ww_start = weekend_weekly_wait(t, now_utc)
+            if _ww_start is not None:
+                n = self.cancel_market_orders(t, resting)
+                if n:
+                    log(f"{self.tag} {t}: weekend weekly, before its weekend (quotes from "
+                        f"{_ww_start.astimezone(ET):%a %m-%d %H:%M} ET); cancelled {n}")
+                self._gskip(t, "weekend_weekly_wait", lambda: dict(n_cx=n, start=_ww_start.isoformat()))
                 continue
             # A FAMILY's weekday stand-down (FAMILY_HOURS_STANDDOWN, 2026-11-30:
             # Energy & mining 07-19 ET, Jobs & economy 18-24 ET, on bond market
@@ -56000,6 +56107,13 @@ class IncentiveMarketMaker:
             if LAWMAKING_ELECTION_DAYS_BAD:
                 log("! IMM_LAWMAKING_ELECTION_DAYS entries ignored (not YYYY-MM-DD): "
                     + ",".join(LAWMAKING_ELECTION_DAYS_BAD))
+        if WEEKEND_WEEKLY_ENABLE and WEEKEND_WEEKLY:
+            log("weekend weekly (2026-12-05): " + "; ".join(
+                f"{s} x{m:g} {lo}-{hi}c, each week's event from Sat 00:00 ET to "
+                f"Mon {h:02d}:00 ET only"
+                for s, (m, lo, hi, h) in sorted(WEEKEND_WEEKLY.items()))
+                + " -- past the pattern block and the allowlist, no leads; before its "
+                  "weekend its orders are cancelled, and its positions ride past the stop")
         if NAMED_EVENTS_ENABLE and NAMED_EVENTS:
             log("named events (2026-11-26): " + "; ".join(
                 f"{ev} x{m:g} {lo}-{hi}c to {named_event_stop(ev):%m/%d %H:%M}Z"
