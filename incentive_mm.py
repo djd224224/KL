@@ -14842,7 +14842,20 @@ APRPOTUS_SIZE_MULT = _env_float("IMM_APRPOTUS_SIZE_MULT", 5.0)
 # pilot and the 10-year's 06-07 ET); positions ride through it. Weekends,
 # the other hours, the size and the 07:00 ET settlement-day cutoff are
 # unchanged; the daily KXTRUMPAPPROVE is untouched.
-# IMM_APRPOTUS_BLACKOUT_ET ("HH:MM-HH:MM" ET; "" = off).
+# 08-12 -> 08-16 ET (Jack 2026-12-05: "Yes, 08-16 from Monday", to "Extend the
+# approvals weekday stand-down to 08:00-16:00 ET, starting Monday?"). The
+# public tape's last 13 weekly events (26SEP04-26NOV27): makers lost 2.3c a
+# contract [90%: -4.4, -0.8] on weekdays 12-16 ET (bids -5.0c, asks +0.5c),
+# next to 08-12's -4.2c [-5.9, -2.3]; 16-20 -0.2c, 20-24 -0.3c, 00-08 -0.7c.
+# On our own fills (the 12/04 replay, ten events): 12-16 lost $242 against
+# $129 of modelled credits, a replay gain of +$114 [-212, +511] -- noise on
+# our data alone, mostly 26DEC04's sweep (Tue 12/01 14:59 ET, sold 200 @ 21c
+# into a 16/17 book, settled YES: -$158). Rejected on the same data: a full
+# pause (-$752 against the 08-12 rule over the ten events) and a Mon-Wed
+# window (the tape's Tue 11:00-Wed 11:00 ET is +0.6c for makers). Set on
+# Saturday 12/05, so the first hours it adds are Monday 12/07 12:00-16:00 ET.
+# IMM_APRPOTUS_BLACKOUT_ET ("HH:MM-HH:MM" ET; "" = off; "08:00-12:00" = the
+# 11/26 window).
 
 
 def aprpotus_blackout(raw) -> Optional[Tuple[str, str]]:
@@ -14855,7 +14868,7 @@ def aprpotus_blackout(raw) -> Optional[Tuple[str, str]]:
 
 
 APRPOTUS_BLACKOUT_ET = aprpotus_blackout(
-    os.environ.get("IMM_APRPOTUS_BLACKOUT_ET", "08:00-12:00"))
+    os.environ.get("IMM_APRPOTUS_BLACKOUT_ET", "08:00-16:00"))
 SERIES_OVERRIDES["KXAPRPOTUS"] = replace(SERIES_OVERRIDES["KXTRUMPAPPROVE"],
                                          size_mult=APRPOTUS_SIZE_MULT,
                                          blackout_et=APRPOTUS_BLACKOUT_ET,
@@ -18021,7 +18034,7 @@ _CONFIG_CODE_KNOBS = (
     "ELECTION_SIZE_MULT",         # the family x2 (2026-10-11)
     "PRESRUN_SIZE_MULT", "NO_SIDE_ONLY_EVENTS",   # KXPRESRUN-28 (2026-10-11)
     "APRPOTUS_SIZE_MULT",         # the weekly RCP approval x5 (2026-10-25)
-    "APRPOTUS_BLACKOUT_ET",       # its weekday 08-12 ET stand-down (2026-11-26)
+    "APRPOTUS_BLACKOUT_ET",       # its weekday stand-down: 08-12 ET 2026-11-26, 08-16 2026-12-05
     "TRUMPVH_SIZE_MULT",          # the weekly VoteHub approval x3 (2026-10-31)
     "GENMOV_SIZE_MULT",           # the margin-of-victory races x3 (2026-10-23)
     "CONTROLS_SIZE_MULT",         # CONTROLS (2028 Senate) x6 (2026-11-24)
@@ -48902,14 +48915,15 @@ class IncentiveMarketMaker:
                 cpi = meta.series in CPI_PILOT_SERIES
                 ust = meta.series in UST_EARLY_BLACKOUT_SERIES   # 10Y 06-07 ET (2026-10-22)
                 _bo_win = astest_window_series(meta.series)
-                # the RCP weekly's weekday 08-12 ET stand-down (2026-11-26)
+                # the RCP weekly's weekday stand-down (08-12 ET 2026-11-26,
+                # 08-16 ET 2026-12-05)
                 apr = meta.series == "KXAPRPOTUS" and APRPOTUS_BLACKOUT_ET is not None
                 if n:
                     log(f"{self.tag} {t}: "
                         + ("CPI pilot release blackout" if cpi else
                            "Treasury 06-07 ET blackout" if ust else
                            "outside its AS quote window" if _bo_win else
-                           "RCP weekly morning stand-down" if apr else "AAA print blackout")
+                           "RCP weekly weekday stand-down" if apr else "AAA print blackout")
                         + f"; cancelled {n}")
                 _bo_guard = ("cpi_blackout" if cpi else "ust_blackout" if ust else
                              "astest_window" if _bo_win else
@@ -55317,10 +55331,12 @@ class IncentiveMarketMaker:
                 f"{'-'.join(UST_EARLY_BLACKOUT_ET)} ET on weekdays -- orders "
                 f"cancelled, markets held (its 6 AM fills lost $249 since 9/25)")
         if APRPOTUS_BLACKOUT_ET is not None:
-            log(f"RCP weekly morning stand-down (2026-11-26): KXAPRPOTUS out "
+            log(f"RCP weekly weekday stand-down (2026-11-26; to 16:00 ET "
+                f"2026-12-05): KXAPRPOTUS out "
                 f"{'-'.join(APRPOTUS_BLACKOUT_ET)} ET on weekdays -- orders "
-                f"cancelled, markets held (those hours' fills lost $308 to "
-                f"settlement 10/20-11/26)")
+                f"cancelled, markets held (08-12 fills lost $308 to "
+                f"settlement 10/20-11/26; makers lost 2.3c a contract at "
+                f"12-16 over the last 13 events' tape)")
         if LOWT_ENABLE:
             log(f"low-temp family (2026-10-23): {LOWT_PREFIX}* next day only (out "
                 f"00:00 ET of the market day); lowt_fair gate tol "

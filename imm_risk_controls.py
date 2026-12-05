@@ -163,7 +163,7 @@ GUARD_LABELS = {
     "rt_settled_off": "RT settled strikes",
     "cpi_blackout": "CPI", "aaa_blackout": "AAA gas", "ust_blackout": "Treasury 6-7am",
     "release_pause": "state stats", "astest_window": "AS quote windows",
-    "aprpotus_blackout": "RCP weekly 8am-noon",
+    "aprpotus_blackout": "RCP weekly 8am-4pm",
     "named_dark_hours": "named event 7am-7pm market days",
     "family_hours": "family weekday hours",
     "election_week_dark": "legislation election week",
