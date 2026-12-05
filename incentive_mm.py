@@ -17997,6 +17997,7 @@ _CONFIG_CODE_KNOBS = (
     "PLACE_PRIORITY", "RENEW_URGENT_SECS",
     # crypto event fair (2026-11-13)
     "CRYPTO_EVENT_FAIR", "CRYPTO_EVENT_LEAD", "CRYPTO_EVENT_TOL_CENTS",
+    "CRYPTO_EVENT_ONE_SIDE_TOL_CENTS",
     "CRYPTO_EVENT_SPOT_BAND", "CRYPTO_EVENT_VOL_LO", "CRYPTO_EVENT_VOL_HI",
     "CRYPTO_EVENT_TTL_SECS", "CRYPTO_EVENT_JUMP_PCT", "CRYPTO_EVENT_JUMP_HOLD_SECS",
     # per-strike jump hold (2026-12-05)
@@ -24625,12 +24626,24 @@ def refresh_crypto_open_series(client, now_ts: Optional[float] = None) -> int:
 #   unlisted strike keeps the both-sides rule. 12/03-12/04's 379 book stand-asides were all
 #   bid side on fairs under 25c. The bot logs "crypto-event one side T: ...".
 #   IMM_CRYPTO_EVENT_ONE_SIDE=0: both sides stand aside, as before.
+# ONE SIDE 1c JOIN (Jack 2026-12-05: "Yes, build change 1"). The kept side now sits
+#   CRYPTO_EVENT_ONE_SIDE_TOL_CENTS (1c) from the fighting touch, not CRYPTO_EVENT_TOL_CENTS (2c):
+#   on a 1c-wide book it joins the best price on its side instead of resting 1c behind it. On a
+#   wider book nothing changes (the kept side rests at the wave's reference, already past the
+#   floor). Why: at 14:17Z 12/05, 40 of the wave's 340 crypto strikes paced under the $1 floor
+#   with their kept ask 1c behind a 1c-wide book on a 0-2c fair, earning nothing there; the
+#   bot's own reward estimator (estimate_reward_share) put 27 of the 40 over $1 at their listed
+#   sizes joined at the touch, ~$49 this period instead of $0 (modelled). An ask at the fighting
+#   bid + 1 still sells YES well over the fair: the fight is the bid's, over the band's top.
+#   IMM_CRYPTO_EVENT_ONE_SIDE_TOL_CENTS=2: the 2c distance, as before.
 # IMM_CRYPTO_EVENT_FAIR=0 puts the series back to NO side only;
 # IMM_CRYPTO_EVENT_LEAD=0 keeps the gate without the leads.
 CRYPTO_EVENT_FAIR = os.environ.get("IMM_CRYPTO_EVENT_FAIR", "1") == "1"
 CRYPTO_EVENT_LEAD = os.environ.get("IMM_CRYPTO_EVENT_LEAD", "1") == "1"
 CRYPTO_EVENT_ONE_SIDE = os.environ.get("IMM_CRYPTO_EVENT_ONE_SIDE", "1").strip() != "0"
 CRYPTO_EVENT_TOL_CENTS = _env_int("IMM_CRYPTO_EVENT_TOL_CENTS", 2)
+# (at least 1c: the kept side never meets the fighting touch)
+CRYPTO_EVENT_ONE_SIDE_TOL_CENTS = max(1, _env_int("IMM_CRYPTO_EVENT_ONE_SIDE_TOL_CENTS", 1))
 CRYPTO_EVENT_SPOT_BAND = _env_float("IMM_CRYPTO_EVENT_SPOT_BAND", 0.005)
 CRYPTO_EVENT_VOL_LO = _env_float("IMM_CRYPTO_EVENT_VOL_LO", 0.9)
 CRYPTO_EVENT_VOL_HI = _env_float("IMM_CRYPTO_EVENT_VOL_HI", 1.11)
@@ -24878,14 +24891,15 @@ def crypto_event_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
                 max(ask_floor, 1) if ask_floor <= 99 else None)
         one: dict = {}
         if bid_bad:
-            # ONE SIDE: the bid stands aside; the ask never within tol of the external bid
-            fl = int(math.ceil(float(ext_bid) + CRYPTO_EVENT_TOL_CENTS - 1e-9))
+            # ONE SIDE: the bid stands aside; the ask at least the external bid + the
+            # one-side tol (1c: joins the best ask of a 1c-wide book, 12/05)
+            fl = int(math.ceil(float(ext_bid) + CRYPTO_EVENT_ONE_SIDE_TOL_CENTS - 1e-9))
             a = None if caps[1] is None else max(caps[1], fl)
             caps = (None, a if a is not None and a <= 99 else None)
             one = {"one_side": "ask", "fights": fights}
         elif ask_bad:
-            # ...the ask stands aside; the bid never within tol of the external ask
-            cp = int(math.floor(float(ext_ask) - CRYPTO_EVENT_TOL_CENTS + 1e-9))
+            # ...the ask stands aside; the bid at most the external ask - the one-side tol
+            cp = int(math.floor(float(ext_ask) - CRYPTO_EVENT_ONE_SIDE_TOL_CENTS + 1e-9))
             b = None if caps[0] is None else min(caps[0], cp)
             caps = (b if b is not None and b >= 1 else None, None)
             one = {"one_side": "bid", "fights": fights}
