@@ -274,6 +274,18 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - **Flash noise.** The bait watch emailed 36 times 11/21 17:18Z - 11/22 05:02Z, 95 FLASH lines on KXINXEVENT asks ("a better price shown and pulled 3x ... the join wait kept us out each time"), none texted, 0 fills. 11/14: 25 bait emails on the FX / metals strikes. Across all bait emails to 11/24: KXINXEVENT 95 flashes, USD/CAD 14, gold 13, MXN 10, silver 9, EUR 9, GBP 8.
 - **The relight text's double count.** 11/19 19:27Z (texted): "RELIGHT: 238 markets listed (~$10/day) ... (new 10, relit 0, extended 0, split unknown 228)", ending "(+228 mkts no longer on the list)". The 19:17:41Z pass took 10; the 19:32Z pass read "238 listed for this period". Same shape 11/18 21:48Z ("split unknown 12") and 11/22 05:28Z ("split unknown 3").
 
+## 11/25-12/05: the 2028 wave's second fortnight, and the politics rules
+
+- **11/26:** endorsement markets blocked (c87834c): KXMACRONENDORSE27 swept on three strikes from 06:39Z, 360 contracts at ~11c, -$36 marked against $2 of rewards; KXTRUMPENDORSEMENTS earned $140 of rewards and lost $196 trading in November.
+- **11/27:** per-side multiples (c5c6014, "raise bids 2x, asks by 1.25"): bids x2 bought x1.43-1.47 of share (modelled). The name bid cap $20k -> $50k (1632661).
+- **11/28:** VA-ABES -$14.70 -> the close's 40% line (6a53d1b; replay +$60 over 16 days, 118 of 253 held positions tightened). The unwind only from 100 contracts (live 11/28, committed eaabb82): 15 markets back on both sides 11/29 ~01:30Z. News-driven politics off its wave (c99891c). KXPRESSTATE's own tiers x30 / x20 / x10 (Jack: "tiers only. but adjust tiers to 30x <=5c, 20x 5-15c, 10x 15-30c, x1 30+", "KXPRESSTATE only"). The 23:15:43Z pass relit 100 of 101 KXPRESSTATE ($37,680 at risk).
+- **11/29:** the slow buyer (Buttigieg 7 states, Harris, Shapiro; about -$115) -> slack cap 10% (eaabb82). Correlated groups (5f04a8a + b698e6d; person cap $3k -> $5k 574271c). 02:08Z a test run outside `-m unittest` deleted the live wave list (7,804 -> 24); restored 03:13Z from an 11/27 copy -> `imm_test_sandbox.py` (6835ae7).
+- **11/30:** over-90c sides off on elec2028 (`--side-cap ALL:90.01:0`; median 52% of modelled share) and 187 bids x1.25-14.5 to $1.20 (measured x0.95 of share vs x0.95 modelled). OR-PBUT dark 5.7 h on a refused order -> the shard cash fit (d8ff57a). Politics news: out for good -> a 3 h pause (52548af); election headcount votes pause 3 h (a65b4e8).
+- **12/01:** KXPRSTATEHOUSE-26NOV-YES's 322 bid taken at 38c (-$30) after the pause put it back on w1111-pol -> off every wave for good (04182e0); paused markets rest their close (58f9bea).
+- **12/02:** ONE PERSON DECIDES (9d7b625) after KXRINERDROPOUT-27 (-$43); the $ cap ($1,000 on every enabled wave) and held markets relisting (fe9a965); the held-wave close on the whole 1-99c band (da3bedc).
+- **12/03-12/04:** pace-off under $0.75 a standing rule on elec2028; the $ cap's hard file, steps and own-size step; offs end at each relight (210e1a0); the scan judges each side at its quoted size (98177f4 + faed574) and `scan_usd_max` KXDPRESPRIMARY:1000 after the 05:00Z renewal denied 150 D long shots; the name bid cap $75k -> $100k and the person cap $7.5k (8f58b22, 7edf442); legislation dark over each election week (dfbf5ec: the family's whole loss was the 11/07 post-election shock; on settled bills maker asks won +9.6c a contract, bids lost -11.9c).
+- **12/05:** the presidential relight readiness check (SKILL.md section 14) and `relight_dryrun.py`: 100 of 100 KXPRESSTATE cleared $1.10 on a fresh 168 h period at 16:42Z.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).
