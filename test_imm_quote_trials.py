@@ -190,7 +190,7 @@ class TestFileAndCards(unittest.TestCase):
         trials = {"KXQTA": dict(ON), "KXQTB": dict(ON, since="2026-11-24T15:00:00+00:00"),
                   "KXQTC": dict(ON, state="stopped", stopped_at="2026-12-09T15:00:00+00:00"),
                   "KXQTNEW": dict(ON, since="2026-12-10T15:00:00+00:00")}
-        qtr.save(self.dir, trials)
+        qtr.save(self.dir, trials, checked=at(2026, 12, 10).timestamp() - 3600)   # checked
         with open(qtr.path(self.dir), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["series"], trials)
         self.assertEqual(qtr.load(self.dir), trials)
@@ -214,6 +214,57 @@ class TestFileAndCards(unittest.TestCase):
         with open(qtr.path(self.dir), "w", encoding="utf-8") as f:
             f.write("{not json")
         self.assertEqual(qtr.load(self.dir), {})
+
+class TestR4Unchecked(unittest.TestCase):
+    """r4 2026-12-05: the bot holds out an "on" trial with no budget check on
+    file for UNCHECKED_MAX_H (its start counts as one); the file carries the
+    check, and the card says PAUSED, as the bot has it out."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_the_rule(self):
+        now = at(2026, 12, 5).timestamp()
+        on = dict(ON, since="2026-12-01T12:00:00+00:00")
+        self.assertTrue(qtr.unchecked(on, 0.0, now))
+        self.assertTrue(qtr.unchecked(on, now - 25 * 3600, now))
+        self.assertFalse(qtr.unchecked(on, now - 23 * 3600, now))
+        self.assertFalse(qtr.unchecked(dict(on, since=at(2026, 12, 5, 1).isoformat()), 0.0, now))
+        self.assertTrue(qtr.unchecked(on, now + 86400, now))         # ahead of now: none
+        self.assertTrue(qtr.unchecked(dict(on, since=at(2026, 12, 9).isoformat()), 0.0, now))
+        self.assertFalse(qtr.unchecked(dict(on, state="paused"), 0.0, now))
+        self.assertFalse(qtr.unchecked(dict(on, state="stopped"), 0.0, now))
+        import incentive_mm as imm
+        self.assertEqual(qtr.UNCHECKED_MAX_H, imm.QUOTE_TRIAL_UNCHECKED_MAX_H)  # one rule
+
+    def test_save_writes_the_check_and_checked_at_reads_it(self):
+        self.assertEqual(qtr.checked_at(self.dir), 0.0)                  # no file
+        qtr.save(self.dir, {"KXA": {"state": "on"}})
+        self.assertEqual(qtr.checked_at(self.dir), 0.0)
+        ts = at(2026, 12, 5).timestamp()
+        qtr.save(self.dir, {"KXA": {"state": "on"}}, checked=ts)
+        self.assertEqual(qtr.checked_at(self.dir), ts)
+        self.assertEqual(qtr.load_checked(self.dir), {"KXA": {"state": "on"}})
+        for raw in ('{"series": {}, "budget_checked_at": 7}', "[1]", "{not json",
+                    '{"series": {}, "budget_checked_at": "99999-01-01"}'):
+            with open(qtr.path(self.dir), "w", encoding="utf-8") as f:
+                f.write(raw)
+            self.assertEqual(qtr.checked_at(self.dir), 0.0, raw)
+
+    def test_the_card_says_paused_while_the_bot_has_it_out(self):
+        D = dash({"2026-12-01": {"KXQT-1": (3.0, -1.0)}})
+        now = at(2026, 12, 3)
+        c = qtr.card("KXQT", ON, D, now, None, now.timestamp() - 30 * 3600)
+        self.assertEqual(c["status"], "PAUSED")
+        self.assertIn("Not quoting: no budget check on file for 24h", c["next"])
+        self.assertEqual(qtr.card("KXQT", ON, D, now, None, now.timestamp() - 3600)["status"],
+                         "RUNNING")
+        self.assertEqual(qtr.card("KXQT", ON, D, now)["status"], "RUNNING")   # not given
+        qtr.save(self.dir, {"KXQT": dict(ON)})                             # no check on file
+        out, _D = qtr.cards(self.dir, now, D)
+        self.assertEqual([c["status"] for c in out], ["PAUSED"])
+
 
 class TestLandingReview(unittest.TestCase):
     """The 12/04 landing review: a file that will not read is not an empty one,

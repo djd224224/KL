@@ -93,6 +93,7 @@ function Get-EtNow {
     [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, 'Eastern Standard Time')
 }
 $Started = Get-Date
+$DayGiven = [bool]$Day          # a run for a day named by hand (the task names none)
 if (-not $Day) { $Day = (Get-EtNow).Date.AddDays(-1).ToString('yyyy-MM-dd') }
 # IMM_REVIEW_DIR (imm_review.py honours it too) points a test at a scratch folder.
 $ReviewRoot = $env:IMM_REVIEW_DIR
@@ -269,9 +270,13 @@ if ($PackBytes -lt $MinPackBytes) {
 # hand) steps x1.5 while its last step's 7-day readout -- which collect just computed -- is
 # positive, and steps back when it isn't (imm_size_steps.py; state in size_steps.json, every move
 # registered in the change registry). Its lines go to this log. A failure alerts and the review
-# goes on; the bot's IMM_SIZE_STEPS=0 ignores the file.
+# goes on; the bot's IMM_SIZE_STEPS=0 ignores the file. A test (-NoEmail, -SkipClaude, -CodeDir)
+# or a day named by hand only dry-runs it: those runs read live data, and a step there would move
+# the live bot's sizes (r4 2026-12-05).
 if (-not $Reason) {
-    $ss = Invoke-Proc $Python "imm_size_steps.py" 5
+    $ssArgs = "imm_size_steps.py"
+    if ($NoEmail -or $SkipClaude -or $DayGiven -or ($CodeDir -ne $Repo)) { $ssArgs += " --dry" }
+    $ss = Invoke-Proc $Python $ssArgs 5
     Log "size steps exit=$($ss.ExitCode) timedout=$($ss.TimedOut): $(($ss.Out + $ss.Err).Trim() -replace '\s+', ' ')"
     if ($ss.ExitCode -ne 0 -or $ss.TimedOut) {
         Send-Alert "IMM review ${Day}: size steps exit=$($ss.ExitCode)" "imm_size_steps.py exit=$($ss.ExitCode) timedout=$($ss.TimedOut)`n`n$(($ss.Out + $ss.Err).Trim())`n`nLog: $LogPath"

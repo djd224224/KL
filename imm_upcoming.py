@@ -85,7 +85,10 @@ DEAD_AT_START = {"cutoff": "cutoff at or before the start",
                  "trial_undated": "a QUOTE trial with no stand-down guard",
                  "trial_live_source": "a QUOTE trial on a live feed (over its resolution, "
                                       "or a categorical)",
-                 "trial_sources_unknown": "a QUOTE trial with its sources unread"}
+                 "trial_sources_unknown": "a QUOTE trial with its sources unread",
+                 "trial_unbuffered": ("a QUOTE trial whose cutoff has no buffer (Kalshi's "
+                                      "occurrence or expiration minute, an uncorroborated "
+                                      "ticker date)")}
 
 
 # DELIBERATE STOPS (2026-11-28, Jack: "fix this root issue"). "Cutoff at or

@@ -1269,10 +1269,14 @@ def as_trial(series: str, entry: Optional[dict] = None):
     the guard set the bot's reads may have given it included."""
     had, old = series in imm.QUOTE_TRIAL_SERIES, imm.QUOTE_TRIAL_SERIES.get(series)
     had_ov, old_ov = series in imm.SERIES_OVERRIDES, imm.SERIES_OVERRIDES.get(series)
+    was_unchecked = series in imm.QUOTE_TRIAL_UNCHECKED
     imm.QUOTE_TRIAL_SERIES[series] = dict(entry or {"state": "on"})
+    imm.QUOTE_TRIAL_UNCHECKED.discard(series)          # a new trial: checked at its start
     try:
         yield
     finally:
+        if was_unchecked:
+            imm.QUOTE_TRIAL_UNCHECKED.add(series)
         if had:
             imm.QUOTE_TRIAL_SERIES[series] = old
         else:
@@ -1310,12 +1314,13 @@ def _trial_dash_stale(D, now_ts: float) -> Optional[str]:
 def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
                dash_get, now_ts: Optional[float] = None,
                progs: Optional[Dict[str, dict]] = None,
-               make_bot=None) -> Tuple[set, List[str]]:
+               make_bot=None, budget_only: bool = False) -> Tuple[set, List[str]]:
     """THE QUOTE TRIALS' pass (see above): (the series on trial now, notes for
     the log). `dash_get()` returns the dashboard's data object (or None);
     `progs` the active programs (market ticker -> program row); `make_bot(c)`
     an offline bot (default: a new one), for the trial screens. The biggest
-    pools are asked first."""
+    pools are asked first. `budget_only`: the budgets and the pause, no call
+    (a run whose audit failed)."""
     # off: IMM_QUOTE_TRIALS=0 here or in the bot's launcher, or the OFF FILE
     if qtr.trials_off(imm.STATUS_DIR) is not None or not imm.quote_trials_on():
         return set(), []
@@ -1330,8 +1335,12 @@ def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
                        f"budget checked, no trial started or saved; fix the file"]
     notes: List[str] = []
     changed = False
+    # the last check: this state's, or the file's when later (a lost state)
+    last_check = max(float(state.get("trial_budget_at") or 0),
+                     qtr.checked_at(imm.STATUS_DIR))
+    checked_now: Optional[float] = None
     if any(e.get("state") in ("on", "paused") for e in trials.values()) and \
-            now_ts - float(state.get("trial_budget_at") or 0) >= TRIAL_BUDGET_EVERY_H * 3600:
+            now_ts - last_check >= TRIAL_BUDGET_EVERY_H * 3600:
         D = dash_get()
         stale = _trial_dash_stale(D, now_ts)
         if stale:
@@ -1346,7 +1355,7 @@ def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
                 for s_ in qtr.budget_stops(D, trials, now):
                     notes.append(f"QUOTE trial stopped {s_}: {trials[s_]['stopped_why']}")
                 changed = True                   # the ledgers, and any stop
-                state["trial_budget_at"] = now_ts
+                checked_now = now_ts             # into state once saved (below)
             except Exception as e_:              # noqa: BLE001
                 # not checked: the pause below still runs on the last check
                 # (r3 2026-12-05: a raise here skipped it, and the trials
@@ -1355,10 +1364,12 @@ def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
                              f"this run")
     # UNCHECKED, NOT QUOTED (landing review 2026-12-04): no budget check for
     # TRIAL_BUDGET_STALE_H (no fresh dashboard, failed runs) pauses a trial
+    # (the bot holds it out by itself on the same rule: QUOTE_TRIAL_UNCHECKED_MAX_H)
+    ref_check = last_check if checked_now is None else checked_now
     for s_, e in trials.items():
         if e.get("state") != "on":
             continue
-        ref = max(float(state.get("trial_budget_at") or 0), qtr.since_ts(e))
+        ref = max(ref_check, qtr.since_ts(e))
         if now_ts - ref > TRIAL_BUDGET_STALE_H * 3600:
             e["state"] = "paused"
             e["paused_why"] = (f"its budget unchecked for {TRIAL_BUDGET_STALE_H:g}h "
@@ -1366,9 +1377,10 @@ def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
             notes.append(f"! QUOTE trial paused {s_}: {e['paused_why']}")
             changed = True
     calls = state.setdefault("trial_calls", {})
-    due = [s_ for s_ in sorted(not_allowed, key=lambda x: (-float(not_allowed[x] or 0), x))
-           if s_ not in trials
-           and now_ts - float((calls.get(s_) or {}).get("at") or 0) >= TRIAL_RECALL_H * 3600]
+    due = [] if budget_only else [
+        s_ for s_ in sorted(not_allowed, key=lambda x: (-float(not_allowed[x] or 0), x))
+        if s_ not in trials
+        and now_ts - float((calls.get(s_) or {}).get("at") or 0) >= TRIAL_RECALL_H * 3600]
     running = sum(1 for e in trials.values() if qtr.in_read(e, now))
     room = TRIAL_MAX_ON - running
     if due and room <= 0:
@@ -1462,13 +1474,19 @@ def trial_pass(client, not_allowed: Dict[str, float], state: dict, dry: bool,
         room -= 1
         changed = True
         notes.append(f"QUOTE trial on {s_} ({it['title']}) [{call}: {why}]")
-    for s_ in [x for x in calls if x not in not_allowed and x not in trials]:
-        calls.pop(s_, None)                  # a rule admits it now, or it stopped paying
-    meta_cache = state.get("trial_meta") or {}
-    for s_ in [x for x in meta_cache if x not in not_allowed]:
-        meta_cache.pop(s_, None)
+    if not budget_only:                      # (no audit: no list to prune against)
+        for s_ in [x for x in calls if x not in not_allowed and x not in trials]:
+            calls.pop(s_, None)              # a rule admits it now, or it stopped paying
+        meta_cache = state.get("trial_meta") or {}
+        for s_ in [x for x in meta_cache if x not in not_allowed]:
+            meta_cache.pop(s_, None)
     if changed and not dry:
-        qtr.save(imm.STATUS_DIR, trials)
+        # the check goes on file with the trials (the bot reads it there), and
+        # into state only once saved: a check that never reached the file
+        # checked nothing the bot can see (r4 2026-12-05)
+        qtr.save(imm.STATUS_DIR, trials, checked=checked_now or last_check or None)
+        if checked_now is not None:
+            state["trial_budget_at"] = checked_now
         imm.load_quote_trials()
     return {x for x, e in trials.items() if e.get("state") == "on"}, notes
 
@@ -3121,6 +3139,7 @@ def main(argv=None) -> int:
         except Exception as e:
             log(f"[WATCH] ! token renewal check failed: {e!r}")
     if not args.no_alert:
+        trial_ran = False
         try:
             audit = ifa.run_audit(client, progs)
             if "baseline_not_allowed" not in state:      # first run: today's
@@ -3137,6 +3156,7 @@ def main(argv=None) -> int:
                 return bots["bot"]
             on_trial: set = set()
             try:
+                trial_ran = True
                 on_trial, tnotes = trial_pass(client, audit["not_allowed"], state, args.dry,
                                               dash_get, progs=progs, make_bot=make_bot)
                 for n in tnotes:
@@ -3197,6 +3217,17 @@ def main(argv=None) -> int:
             summary.append(f"tracking {len(items)} ({n_up} upcoming), alerted {len(due)}")
         except Exception as e:
             log(f"[WATCH] ! alert pass failed: {e!r}")
+        if not trial_ran:
+            # the budgets are checked, and an unchecked trial paused, when the
+            # audit failed too: no call, only the budget (r4 2026-12-05: the
+            # trial pass ran only after the audit read)
+            try:
+                _on, tnotes = trial_pass(client, {}, state, args.dry, dash_get, progs=progs,
+                                         budget_only=True)
+                for n in tnotes:
+                    log(f"[WATCH] {n}")
+            except Exception as e:
+                log(f"[WATCH] ! QUOTE trial budget pass failed: {e!r}")
         try:
             sent = info_risk_weekly(progs, state, args.dry)
             if sent:

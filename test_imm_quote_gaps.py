@@ -183,6 +183,27 @@ class TestFallbackMirror(unittest.TestCase):
         self.assertIsNone(imm.fallback_first_seen(self.EV))
 
 
+    def test_the_breaker_and_the_next_refresh_are_mirrored(self):
+        # r4 2026-12-05: the mirror stood down what the bot did not -- while
+        # its BREAKER held, and from the minute of the first sighting
+        imm = g.imm
+        td = imm.parse_event_date(self.EV)
+
+        def put(d):
+            with open(imm.FALLBACK_CUTOFF_FILE, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+            imm._fallback_file_state["mtime"] = None          # (a write in the same second)
+        put({"tripped": True, "events": {self.EV: NOW.timestamp() - 3600}})
+        self.assertEqual(self._meta().cutoff, td)              # the breaker holds
+        put({"tripped": False, "events": {self.EV: NOW.timestamp() - 60}})
+        self.assertEqual(self._meta().cutoff, td)              # met a minute ago: not yet
+        put({"events": {self.EV: NOW.timestamp() - imm.UNIVERSE_REFRESH_SECS}})
+        self.assertEqual(self._meta().cutoff, imm.RELEASE_GUARD_UNKNOWN)
+        # a market in a window Jack set by hand (r4, A7): as the bot, not stood down
+        with mock.patch.object(imm, "fallback_hand_listed", lambda t, ev: "its wave list"):
+            self.assertEqual(self._meta().cutoff, td)
+
+
 class TestScanArchive(unittest.TestCase):
     """R-261124-24 (Jack 2026-11-25: "Push and archive"): every scan is one line of
     gap_scans_<UTC date>.jsonl, so the review can add up the whole day."""

@@ -606,6 +606,13 @@ def enroll_new_series(client, dry: bool, dash_get=None):
     additions = []
     list_only = []                    # allowed by the wave list alone (below)
     info_held = []                    # held by the info-risk gate (Jack's weekly list)
+    # UNREAD WAITS (r4 2026-12-05): with the gate on and armed (Jack's keep file
+    # there), a series this run's sweep did not read -- past its RUN_MAX_NEW, or
+    # a read that failed -- waits for its read: enrolled unread ("no verdict =
+    # open"), it quoted until a later sweep held it. The bot keeps "no verdict =
+    # open" for what a family already holds.
+    info_waiting = []
+    gate_armed = imm.info_risk_gate_on() and os.path.exists(imm.info_risk_paths()[1])
     for s, sample in sorted(seen.items()):
         if imm.IncentiveMarketMaker._allowed(sample):
             if allowed_by_wave_list_only(sample):
@@ -617,6 +624,9 @@ def enroll_new_series(client, dry: bool, dash_get=None):
         # weekly list instead of the review email
         if imm.info_risk_held(s) is not None and not imm.info_risk_hand_listed(s):
             info_held.append(s)
+            continue
+        if gate_armed and s not in verdicts and not imm.info_risk_hand_listed(s):
+            info_waiting.append(s)
             continue
         # A family-suffix series the bot has not source-verified yet
         # (2026-09-22, incentive_mm.ALLOW_FAMILY_SUFFIXES): the bot's own
@@ -795,6 +805,10 @@ def enroll_new_series(client, dry: bool, dash_get=None):
                 not imm.endorsement_title(se.get("category"), se.get("title")):
             elec_additions.append(s)
             enrolled.append((s, ELECTION_LISTED_ENROLL_WHY, sample))
+    if info_waiting:
+        log(f"info-risk gate: {len(info_waiting)} paying series wait on their info-risk read "
+            f"before they enroll: {', '.join(sorted(info_waiting)[:15])}"
+            + (f" (+{len(info_waiting) - 15})" if len(info_waiting) > 15 else ""))
     if info_held:
         log(f"info-risk gate: {len(info_held)} paying series held out of enrollment"
             + (f"; newly held this run: {', '.join(sorted(newly_held))}" if newly_held else "")

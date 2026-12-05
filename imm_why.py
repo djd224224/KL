@@ -71,6 +71,11 @@ DECISIONS: Dict[str, Tuple[str, str]] = {
                           "none (your 2026-09-24 live-feed rule)"),
     "trial_sources_unknown": ("a QUOTE trial whose settlement sources were never read",
                               "none: the family watch reads them when it enrolls a trial"),
+    "trial_unbuffered": ("a QUOTE trial whose only cutoff has no buffer: Kalshi's occurrence or "
+                         "expiration minute, an uncorroborated ticker date or an undated call's "
+                         "lead (orders would rest to the release minute)",
+                         "put its start on file: python imm_earnings_overrides.py --set EVENT "
+                         "\"YYYY-MM-DDTHH:MM:00-05:00\""),
     "closing": ("it closes within its series' minimum hours", "none: closing"),
     "program_over": ("its program ended", "none: nothing left to earn"),
     "gb_no_read": ("its GasBuddy fair has no fresh read", "none: relights on the next read"),

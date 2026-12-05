@@ -39,6 +39,82 @@ class _Dir(unittest.TestCase):
         return p
 
 
+class TestHandFilesNeverRaise(_Dir):
+    """r4 2026-12-05: hand-written values the parsers did not catch -- an int
+    past a float in size_ceilings.json / size_steps.json (OverflowError), a
+    number among a trial's sources (TypeError in sources_are_live, in
+    _screen) -- read as none, never a raise in the quoting loop."""
+
+    def test_size_files(self):
+        big = "9" * 400
+        ceil = self.put("ceil.json", '{"ceilings": {"KXZBIG": {"size": %s, "event": %s}}}'
+                        % (big, big))
+        steps = self.put("steps.json", '{"families": {"KXZBIG": {"mult": %s}}}' % big)
+        fresh = {"mtime": None, "checked": float("-inf"), "data": {}}
+        with mock.patch.object(imm, "SIZE_CEILINGS_FILE", ceil), \
+                mock.patch.object(imm, "SIZE_STEPS_FILE", steps), \
+                mock.patch.object(imm, "SIZE_STEPS", True), \
+                mock.patch.dict(imm._size_ceilings, fresh), \
+                mock.patch.dict(imm._size_steps, dict(fresh)), QUIET:
+            self.assertIsNone(imm.size_ceiling("KXZBIG", "size"))
+            self.assertIsNone(imm.size_ceiling("KXZBIG", "event"))
+            self.assertEqual(imm.size_step_mult("KXZBIG"), 1.0)
+            self.assertEqual(imm.event_room_ceiling("KXZBIG"), imm.EVENT_ROOM_CEILING)
+
+    def test_a_ceilings_file_that_never_read_raises_no_room(self):
+        # r4 2026-12-05: unreadable at a start, every family's room went to
+        # EVENT_ROOM_CEILING (5,000) -- what a ceiling of 0 in it was there to stop
+        p = self.put("ceil.json", "{not json")
+        fresh = {"mtime": None, "checked": float("-inf"), "data": {}}
+        t = [time.time()]
+
+        def put(raw):
+            self.put("ceil.json", raw)
+            t[0] += 10
+            os.utime(p, (t[0], t[0]))                            # a new mtime each write
+        with mock.patch.object(imm, "SIZE_CEILINGS_FILE", p),                 mock.patch.dict(imm._size_ceilings, fresh),                 mock.patch.object(imm, "HOT_FILE_CHECK_SECS", 0.0), QUIET:
+            self.assertEqual(imm.event_room_ceiling("KXZANY"), 0.0)
+            put('{"ceilings": {"KXZOWN": {"event": 1234}}}')          # it reads
+            self.assertEqual(imm.event_room_ceiling("KXZOWN"), 1234.0)
+            self.assertEqual(imm.event_room_ceiling("KXZANY"), imm.EVENT_ROOM_CEILING)
+            put("{not json")                                          # broken after a good read
+            self.assertEqual(imm.event_room_ceiling("KXZOWN"), 1234.0)  # the last good read
+            self.assertEqual(imm.event_room_ceiling("KXZANY"), imm.EVENT_ROOM_CEILING)
+            os.remove(p)                                              # gone: no ceiling set
+            self.assertEqual(imm.event_room_ceiling("KXZOWN"), imm.EVENT_ROOM_CEILING)
+            put("[1]")                                                # back, broken: no rise
+            self.assertEqual(imm.event_room_ceiling("KXZANY"), 0.0)
+
+    def test_a_number_among_a_trials_sources(self):
+        meta = SimpleNamespace(series="KXZSRC", ticker="KXZSRC-27JAN31-T5",
+                               cutoff=datetime(2027, 1, 31, 5, tzinfo=timezone.utc),
+                               cutoff_src="row")
+        for bad in ([7], ["kalshi https://kalshi.com/", None], [{"url": "x"}]):
+            self.assertEqual(imm.quote_trial_screen(meta, {"state": "on", "sources": bad}),
+                             "trial_sources_unknown", bad)
+
+
+class TestReadersKnowEveryTrialReason(unittest.TestCase):
+    """r4 2026-12-05: trial_unbuffered (the 12/04 landing review's screen) was
+    missing from all four readers, so a trial market out on it read as
+    quotable in the gap scan and the unquoted list, and with no words in the
+    dark list. Every trial_* reason the bot screens on is in each reader."""
+
+    def test_each_reader_has_each_trial_reason(self):
+        import imm_quote_gaps
+        import imm_unquoted
+        import imm_upcoming
+        import imm_why
+        reasons = {r for r in imm.STICKY_DEATH_REASONS if r.startswith("trial_")}
+        self.assertIn("trial_unbuffered", reasons)
+        for name, table in (("imm_quote_gaps.DEAD_REASONS", imm_quote_gaps.DEAD_REASONS),
+                            ("imm_unquoted._DEAD", imm_unquoted._DEAD),
+                            ("imm_unquoted._SCREEN_WORDS", imm_unquoted._SCREEN_WORDS),
+                            ("imm_upcoming.DEAD_AT_START", imm_upcoming.DEAD_AT_START),
+                            ("imm_why.DECISIONS", imm_why.DECISIONS)):
+            self.assertEqual(reasons - set(table), set(), name)
+
+
 class TestImportLoadersNeverRaise(_Dir):
     """load_quote_trials and load_shape_auto_series run at IMPORT: a raise
     there stops the bot starting, and every relaunch with it. A file in the
@@ -48,11 +124,14 @@ class TestImportLoadersNeverRaise(_Dir):
     def setUp(self):
         super().setUp()
         saved = (dict(imm.QUOTE_TRIAL_SERIES), dict(imm.SHAPE_AUTO_SERIES),
-                 dict(imm._quote_trials_state), dict(imm._shape_auto_state))
+                 dict(imm._quote_trials_state), dict(imm._shape_auto_state),
+                 set(imm.QUOTE_TRIAL_UNCHECKED))
 
         def restore():
             imm.QUOTE_TRIAL_SERIES.clear()
             imm.QUOTE_TRIAL_SERIES.update(saved[0])
+            imm.QUOTE_TRIAL_UNCHECKED.clear()
+            imm.QUOTE_TRIAL_UNCHECKED.update(saved[4])
             imm.SHAPE_AUTO_SERIES.clear()
             imm.SHAPE_AUTO_SERIES.update(saved[1])
             imm._quote_trials_state.update(saved[2])
@@ -75,6 +154,21 @@ class TestImportLoadersNeverRaise(_Dir):
                     self.assertEqual(load(), 0, (name, raw))
         self.assertEqual(set(imm.QUOTE_TRIAL_SERIES), {"KXZKEEP"})
         self.assertEqual(imm.SHAPE_AUTO_SERIES, {"KXZKEEPS": "KXZSIB"})
+
+    def test_a_deleted_shape_file_takes_its_joins_out(self):
+        # r4 2026-12-05: as the trials' (r3): a deleted file left its members
+        # joined until a restart
+        p = self.put(imm.SHAPE_AUTO_FILE, json.dumps({"series": {"KXZJOIN": {"sibling": "KXZSIB"}}}))
+        self.mt += 10
+        os.utime(p, (self.mt, self.mt))
+        with QUIET:
+            imm.load_shape_auto_series()
+        self.assertEqual(imm.SHAPE_AUTO_SERIES, {"KXZJOIN": "KXZSIB"})
+        os.remove(p)
+        with QUIET:
+            self.assertEqual(imm.load_shape_auto_series(), 1)
+            self.assertEqual(imm.SHAPE_AUTO_SERIES, {})
+            self.assertEqual(imm.load_shape_auto_series(), 0)          # nothing more to take
 
 
 class TestFallbackMemory(_Dir):
@@ -104,6 +198,73 @@ class TestFallbackMemory(_Dir):
         self.assertEqual(fc.gate("KXA", "KXA-28JUN30", self.CUT, None, now),
                          imm.RELEASE_GUARD_UNKNOWN)
         self.assertEqual(fc.gate("KXB", "KXB-28JUN30", self.CUT, None, now), self.CUT)
+
+    def test_an_int_past_a_float_is_no_sighting_and_the_rest_stand(self):
+        # r4 2026-12-05: float() of a 400-digit int raised OverflowError past the
+        # except -- in the bot's __init__, so the bot would not start -- and one
+        # bad entry dropped every sighting after it
+        self.addCleanup(imm._fallback_file_state.update, mtime=None, events={}, tripped=False)
+        now = float(int(time.time()))
+        p = self.put("seen.json", '{"events": {"KXA-28JUN30": %.1f, "KXB-28JUN30": %s, '
+                                  '"KXC-28JUN30": "x", "KXD-28JUN30": %.1f}}'
+                     % (now - 600, "9" * 400, now - 700))
+        fc = imm.FallbackCutoffs(p)
+        self.assertEqual(fc.seen, {"KXA-28JUN30": now - 600, "KXD-28JUN30": now - 700})
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_FILE", p):
+            imm._fallback_file_state["mtime"] = None
+            self.assertEqual(imm.fallback_first_seen("KXD-28JUN30"), now - 700)
+            self.assertIsNone(imm.fallback_first_seen("KXB-28JUN30"))
+            self.assertFalse(imm.fallback_breaker_tripped())
+        for raw in ("[1]", '{"events": [1]}', "{not json", '{"events": {"KXA-28JUN30": {}}}',
+                    '{"events": {}, "tripped": "yes"}'):
+            fc = imm.FallbackCutoffs(self.put("seen.json", raw))
+            self.assertEqual((fc.seen, fc.tripped), ({}, False), raw)
+        # the reports' cache keeps a file that will not read: no re-read a market
+        bad = self.put("bad.json", "{not json")
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_FILE", bad), \
+                mock.patch.object(imm, "_fallback_file_read",
+                                  mock.Mock(wraps=imm._fallback_file_read)) as rd:
+            imm._fallback_file_state["mtime"] = None
+            for _ in range(5):
+                self.assertIsNone(imm.fallback_first_seen("KXA-28JUN30"))
+            self.assertEqual(rd.call_count, 1)
+
+    def test_the_breaker_is_kept_across_a_restart(self):
+        # r4 2026-12-05: a restart during a data fault cleared it, and the first
+        # refresh after stood down every event first met while it held
+        self.addCleanup(imm._fallback_file_state.update, mtime=None, events={}, tripped=False)
+        p = os.path.join(self.d, "seen.json")
+        t0 = float(int(time.time())) - 3600.0
+        fc = imm.FallbackCutoffs(p)
+        fc.begin()
+        for i in range(30):
+            ev = f"KXQ{i}-28JUN30"
+            fc.saw(ev, imm.CUTOFF_SRC_FALLBACK)
+            self.assertEqual(fc.gate("KXQ", ev, self.CUT, None, t0), self.CUT)
+        fc.end(True)
+        self.assertTrue(fc.tripped)
+        with open(p, encoding="utf-8") as f:
+            self.assertIs(json.load(f)["tripped"], True)
+        fc2 = imm.FallbackCutoffs(p)                           # the restart
+        self.assertTrue(fc2.tripped)
+        self.assertEqual(len(fc2.seen), 30)
+        fc2.begin()
+        fc2.saw("KXQ0-28JUN30", imm.CUTOFF_SRC_FALLBACK)
+        self.assertEqual(fc2.gate("KXQ", "KXQ0-28JUN30", self.CUT, None, t0 + 600), self.CUT)
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_FILE", p):   # ... and the reports
+            imm._fallback_file_state["mtime"] = None
+            self.assertTrue(imm.fallback_breaker_tripped())
+        for i in range(1, 30):                                 # the dates read again
+            fc2.saw(f"KXQ{i}-28JUN30", imm.CUTOFF_SRC_TICKER)
+        fc2.end(True)
+        self.assertFalse(fc2.tripped)
+        with open(p, encoding="utf-8") as f:
+            self.assertIs(json.load(f)["tripped"], False)       # on file: reset
+        fc3 = imm.FallbackCutoffs(p)
+        self.assertFalse(fc3.tripped)
+        fc3.begin()
+        self.assertEqual(fc3.gate("KXQ", "KXQ0-28JUN30", self.CUT, None, t0 + 1200),
+                         imm.RELEASE_GUARD_UNKNOWN)            # the rule again
 
     def test_a_note_that_fails_never_stops_the_refresh(self):
         fc = imm.FallbackCutoffs()
@@ -238,6 +399,74 @@ class TestEventCapMost(unittest.TestCase):
         with mock.patch.object(imm, "_event_cap_static", lambda ev: (1000.0, False)), \
                 mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
             self.assertEqual(imm.event_cap_most("KXZ-26DEC31"), 1000.0)
+
+
+class TestProgrammedCountsOnFile(_Dir):
+    """r4 2026-12-05: the 7am digest judged every event against the most its cap
+    could be (5,000), which hid a real breach under it. The live bot writes its
+    programmed counts; a reader loads them and judges against the most the cap
+    was over the last day."""
+
+    def setUp(self):
+        super().setUp()
+        saved = dict(imm.EVENT_PROGRAMMED_N)
+        self.addCleanup(lambda: (imm.EVENT_PROGRAMMED_N.clear(),
+                                 imm.EVENT_PROGRAMMED_N.update(saved)))
+        self.addCleanup(imm._programmed_saved.update, dict(imm._programmed_saved))
+
+    def test_only_the_live_bot_writes_and_a_reader_loads_fresh_counts(self):
+        imm.EVENT_PROGRAMMED_N.clear()
+        imm.EVENT_PROGRAMMED_N.update({"KXZA-26DEC31": 7, "KXZB-26DEC31": 3})
+        path = os.path.join(self.d, imm.PROGRAMMED_N_FILE)
+        self.assertFalse(imm.save_programmed_counts())            # a reader: never
+        self.assertFalse(os.path.exists(path))
+        now = time.time()
+        with mock.patch.object(imm, "_PROGRAMMED_FILE_IO", True):
+            imm._programmed_saved.update(counts=None, at=0.0)
+            self.assertTrue(imm.save_programmed_counts(now))
+            self.assertFalse(imm.save_programmed_counts(now + 600))   # unchanged
+            self.assertTrue(imm.save_programmed_counts(now + 3700))   # an hour on
+        imm.EVENT_PROGRAMMED_N.clear()
+        self.assertEqual(imm.load_programmed_counts(now_ts=now + 3700), 2)
+        self.assertEqual(imm.EVENT_PROGRAMMED_N, {"KXZA-26DEC31": 7, "KXZB-26DEC31": 3})
+        imm.EVENT_PROGRAMMED_N.clear()
+        self.assertIsNone(imm.load_programmed_counts(now_ts=now + 3700 + 7 * 3600))  # stale
+        self.assertEqual(imm.EVENT_PROGRAMMED_N, {})
+        for raw in ("{not json", "[1]", '{"at": "x", "events": {}}',
+                    '{"at": "2026-12-05T00:00:00+00:00", "events": [1]}',
+                    '{"at": "2026-12-05T00:00:00+00:00", "events": {"A": 1e400}}'):
+            self.put(imm.PROGRAMMED_N_FILE, raw)
+            self.assertIsNone(imm.load_programmed_counts(), raw)
+
+    def test_the_peak_is_the_most_over_the_day(self):
+        ev = "KXZ-26DEC31"
+        now = datetime(2026, 12, 5, 17, tzinfo=timezone.utc)        # noon ET
+        room = {h: 100.0 * h for h in range(25)}                   # the room, by hours back
+
+        def size_room(e, t):
+            return room[round((now - t).total_seconds() / 3600)]
+        with mock.patch.object(imm, "_event_cap_static", lambda e: (1000.0, False)), \
+                mock.patch.object(imm, "event_room_ceiling", lambda s: 5000.0), \
+                mock.patch.object(imm, "EVENT_ROOM_SIZE", True), \
+                mock.patch.object(imm, "event_size_room", size_room):
+            self.assertEqual(imm.event_cap_at(ev, now), 1000.0)    # room 0 now: the static
+            self.assertEqual(imm.event_cap_peak(ev, now), 2400.0)  # 24 hours back
+            room[24] = 9000.0
+            self.assertEqual(imm.event_cap_peak(ev, now), 5000.0)  # never past the ceiling
+
+    def test_the_digest_judges_on_the_counts_when_they_are_fresh(self):
+        import send_imm_digest as sd
+        now = datetime.now(timezone.utc)
+        with mock.patch.object(sd, "log", lambda *a, **k: None), \
+                mock.patch.object(imm, "event_cap_peak", lambda ev, t: ("peak", ev)), \
+                mock.patch.object(imm, "event_cap_most", lambda ev: ("most", ev)):
+            with mock.patch.object(imm, "load_programmed_counts", lambda *a, **k: 12):
+                self.assertEqual(sd.event_cap_judge(now)("KXZ-26DEC31"), ("peak", "KXZ-26DEC31"))
+            with mock.patch.object(imm, "load_programmed_counts", lambda *a, **k: None):
+                self.assertEqual(sd.event_cap_judge(now)("KXZ-26DEC31"), ("most", "KXZ-26DEC31"))
+            with mock.patch.object(imm, "load_programmed_counts",
+                                   mock.Mock(side_effect=RuntimeError("x"))):
+                self.assertEqual(sd.event_cap_judge(now)("KXZ-26DEC31"), ("most", "KXZ-26DEC31"))
 
 
 class TestTrialBounds(_Dir):

@@ -977,6 +977,37 @@ class TestFallbackCutoffsRefresh(unittest.TestCase):
         self.assertEqual(snap[self.T]["cutoff_src"], imm.FALLBACK_STOOD_DOWN_SRC)
         self.assertEqual(snap[self.T]["cutoff"], imm.RELEASE_GUARD_UNKNOWN.isoformat())
 
+    def test_a_market_in_a_window_jack_set_keeps_its_ticker_date(self):
+        # r4 2026-12-05 (A7): a wave list's market, a named event, a session,
+        # a Trump say event -- each with its own window -- stood down too
+        bot = self._bot()
+        with mock.patch.object(imm, "fallback_hand_listed",
+                               lambda t, ev: "its wave list" if t == self.T else None):
+            self._refresh(bot)
+            snap = self._refresh(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(snap[self.T]["cutoff_src"], "ticker?")
+        self.assertNotIn("KXGOOD-99DEC31", imm._config_gaps)          # nothing to research
+        self.assertNotIn("KXGOOD-99DEC31", bot._fallback.seen)
+
+    def test_which_windows_are_jacks(self):
+        far = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        f = imm.fallback_hand_listed
+        self.assertIsNone(f(self.T, "KXGOOD-99DEC31"))
+        with mock.patch.dict(imm.PVD_MARKETS, {self.T: {"stop": far}}),                 mock.patch.object(imm, "PVD_ENABLE", True):
+            self.assertEqual(f(self.T, "KXGOOD-99DEC31"), "its wave list")
+            with mock.patch.object(imm, "PVD_ENABLE", False):
+                self.assertIsNone(f(self.T, "KXGOOD-99DEC31"))
+        with mock.patch.dict(imm.NAMED_EVENTS, {"KXGOOD-99DEC31": (1.0, far, 0, 0)}),                 mock.patch.object(imm, "NAMED_EVENTS_ENABLE", True):
+            self.assertEqual(f(self.T, "KXGOOD-99DEC31"), "its named event")
+            with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
+                self.assertIsNone(f(self.T, "KXGOOD-99DEC31"))
+        with mock.patch.object(imm, "ENS_EVENTS", frozenset({"KXGOOD-99DEC31"})):
+            self.assertEqual(f(self.T, "KXGOOD-99DEC31"), "its election night session")
+        with mock.patch.object(imm, "TWK_SAY_EVENTS", frozenset({"KXGOOD-99DEC31"})):
+            self.assertEqual(f(self.T, "KXGOOD-99DEC31"), "its Trump say stop")
+        self.assertIsNone(f(self.T, "KXGOOD-99DEC31"))
+
     def test_the_kill_switch_keeps_it_quoting(self):
         bot = self._bot()
         with mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", False):
@@ -50666,6 +50697,21 @@ class TestAwardsRevealHalfSize(unittest.TestCase):
             # the event ticker reads the same as its markets
             self.assertEqual(m("KXGGNOM-CACTO26", utc(2026, 12, 5, 12)), 0.5)
 
+    def test_the_event_room_halves_with_the_ladder(self):
+        # r4 2026-12-05 (P4 x 791daa6): the room read the full ladder, so an
+        # award event's cap rose past what the half size is there to hold
+        ev = "KXGGNOM-CACTO26"
+        now = utc(2026, 12, 5, 17)                               # Sat noon ET: inside
+        with self._table("KXGGNOM-*26=2026-12-07"),                 mock.patch.dict(imm.EVENT_PROGRAMMED_N, {ev: 6}):
+            with mock.patch.object(imm, "AWARDS_REVEAL_SIZE_MULT", 1.0):
+                full = imm.event_size_room(ev, now)
+            self.assertGreater(full, 0)
+            self.assertEqual(imm.event_size_room(ev, now), full * 0.5)
+            before = utc(2026, 12, 4, 17)                        # Fri noon ET: outside
+            with mock.patch.object(imm, "AWARDS_REVEAL_SIZE_MULT", 1.0):
+                full_before = imm.event_size_room(ev, before)
+            self.assertEqual(imm.event_size_room(ev, before), full_before)
+
     def test_every_awards_family_not_other_markets(self):
         now = utc(2027, 1, 2, 12)
         with self._table("KXCRITICS-27=2027-01-04,KXGRAMMY-*69=2027-01-04,"
@@ -58648,7 +58694,9 @@ class TestQuoteTrialsAndShapeJoin(unittest.TestCase):
             imm.SERIES_OVERRIDES.clear()
             imm.SERIES_OVERRIDES.update(overrides)
             imm.QUOTE_TRIAL_SERIES.clear()
+            imm.QUOTE_TRIAL_UNCHECKED.clear()
             imm._quote_trials_state["mtime"] = 0.0
+            imm._quote_trials_state["checked_at"] = 0.0
             imm.SHAPE_AUTO_SERIES.clear()
             imm._shape_auto_state["mtime"] = 0.0
             for p in (imm.quote_trials_path(), imm.shape_auto_path()):
@@ -58659,11 +58707,72 @@ class TestQuoteTrialsAndShapeJoin(unittest.TestCase):
         reset()
         self.addCleanup(reset)
 
-    def _trials(self, series):
+    NOW_ISO = object()                      # _trials: a budget check just now
+    NO_CHECK = object()                     # _trials: no check on file
+
+    @staticmethod
+    def _iso(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
+
+    def _trials(self, series, checked=NOW_ISO):
+        """Write the trial file (with a budget check just now unless said
+        otherwise: the watch writes one at each check) and load it."""
+        data = {"series": series}
+        if checked is self.NOW_ISO:
+            data["budget_checked_at"] = self._iso(time.time())
+        elif checked is not self.NO_CHECK:
+            data["budget_checked_at"] = checked
         with open(imm.quote_trials_path(), "w", encoding="utf-8") as f:
-            json.dump({"series": series}, f)
+            json.dump(data, f)
         imm._quote_trials_state["mtime"] = 0.0
         return imm.load_quote_trials()
+
+    def test_a_trial_with_no_budget_check_on_file_for_a_day_is_out(self):
+        # r4 2026-12-05: the family watch's pause ran only on a run that
+        # reached its trial pass (after its audit read), so a watch failing
+        # earlier on every run left the trials quoting unchecked with no end.
+        # The bot now reads the check off the file itself.
+        a = IncentiveMarketMaker._allowed
+        now = time.time()
+        old = {"call": "QUOTE", "state": "on", "sources": [], "since": self._iso(now - 3 * 86400)}
+        self._trials({"KXQTRIALA": old}, checked=self.NO_CHECK)
+        self.assertEqual(set(imm.QUOTE_TRIAL_SERIES), {"KXQTRIALA"})   # still on file
+        self.assertEqual(imm.QUOTE_TRIAL_UNCHECKED, {"KXQTRIALA"})
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertFalse(imm.quote_trial_series("KXQTRIALA"))
+            self.assertFalse(a(self.T))
+            self.assertNotIn("QUOTE trial (quote_trials.json)",
+                             IncentiveMarketMaker.admission_paths(self.T))
+        self._trials({"KXQTRIALA": old}, checked=self._iso(now - 25 * 3600))
+        self.assertFalse(imm.quote_trial_series("KXQTRIALA"))
+        self._trials({"KXQTRIALA": old}, checked=self._iso(now - 2 * 3600))
+        self.assertTrue(imm.quote_trial_series("KXQTRIALA"))
+        self.assertEqual(imm.QUOTE_TRIAL_UNCHECKED, set())
+        # a new trial is checked at its start
+        self._trials({"KXQTRIALA": dict(old, since=self._iso(now - 3600))}, checked=self.NO_CHECK)
+        self.assertTrue(imm.quote_trial_series("KXQTRIALA"))
+        # a check or a start ahead of now is none
+        ahead = self._iso(now + 86400)
+        self._trials({"KXQTRIALA": dict(old, since=ahead)}, checked=ahead)
+        self.assertFalse(imm.quote_trial_series("KXQTRIALA"))
+        # a check that is no time is none, and never a raise (this runs at import)
+        for bad in (12, None, "soon", "99999-01-01", [1], {"a": 1}, "0001-01-01T00:00:00"):
+            self._trials({"KXQTRIALA": old}, checked=bad)
+            self.assertFalse(imm.quote_trial_series("KXQTRIALA"), bad)
+        # the clock alone takes a member out at the next refresh (the file unchanged)
+        self._trials({"KXQTRIALA": old}, checked=self._iso(now - 2 * 3600))
+        self.assertTrue(imm.quote_trial_series("KXQTRIALA"))
+        with mock.patch.object(imm.time, "time", return_value=now + 23 * 3600):
+            self.assertEqual(imm.load_quote_trials(), 0)                 # no file change
+        self.assertFalse(imm.quote_trial_series("KXQTRIALA"))
+        # ... and a check on file brings it back
+        self._trials({"KXQTRIALA": old})
+        self.assertTrue(imm.quote_trial_series("KXQTRIALA"))
+        # the file gone: no member, no check
+        os.remove(imm.quote_trials_path())
+        imm.load_quote_trials()
+        self.assertEqual((imm.QUOTE_TRIAL_SERIES, imm.QUOTE_TRIAL_UNCHECKED), ({}, set()))
+        self.assertEqual(imm._quote_trials_state["checked_at"], 0.0)
 
     def _shapes(self, series):
         with open(imm.shape_auto_path(), "w", encoding="utf-8") as f:

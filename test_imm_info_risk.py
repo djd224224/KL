@@ -460,7 +460,8 @@ class _GateFiles(unittest.TestCase):
         p = mock.patch.object(imm, "STATUS_DIR", self.d)
         p.start()
         self.addCleanup(p.stop)
-        saved = (dict(imm.INFO_RISK_HELD), set(imm.INFO_RISK_KEEP), imm._info_risk_state["mtimes"])
+        saved = (dict(imm.INFO_RISK_HELD), set(imm.INFO_RISK_KEEP), imm._info_risk_state["mtimes"],
+                 dict(imm._info_risk_state))
         self.addCleanup(self._restore, saved)
         imm.INFO_RISK_HELD.clear()
         imm.INFO_RISK_KEEP.clear()
@@ -473,6 +474,8 @@ class _GateFiles(unittest.TestCase):
         imm.INFO_RISK_HELD.update(saved[0])
         imm.INFO_RISK_KEEP.clear()
         imm.INFO_RISK_KEEP.update(saved[1])
+        imm._info_risk_state.clear()
+        imm._info_risk_state.update(saved[3])
         imm._info_risk_state["mtimes"] = saved[2]
 
     def write(self, name, series=None, raw=None):
@@ -514,6 +517,41 @@ class TestBotLoadsTheGate(_GateFiles):
         self.write(imm.INFO_RISK_VERDICTS_FILE, raw="{not json")   # a hand edit gone wrong
         self.assertEqual(imm.load_info_risk(), 0)
         self.assertIsNotNone(imm.info_risk_held("KXZZRUN"))
+
+    def test_a_broken_file_is_read_again_only_once_it_changes(self):
+        # r4 2026-12-05: it was re-read and logged at every refresh, and after a
+        # start the log said "the last verdicts stand" when none had read
+        imm._info_risk_state.pop("read", None)                  # a fresh start
+        logs = []
+        with mock.patch.object(imm, "log", logs.append):
+            self.write(imm.INFO_RISK_KEEP_FILE, {})
+            self.write(imm.INFO_RISK_VERDICTS_FILE, raw="{not json")
+            self.assertEqual(imm.load_info_risk(), 0)
+            self.assertEqual(imm.load_info_risk(), 0)            # unchanged: not read again
+            self.assertEqual(len(logs), 1)
+            self.assertIn("nothing is held until it reads", logs[0])
+            self.assertIsNone(imm.info_risk_held("KXZZRUN"))
+            self.hold()                                          # fixed: it reads
+            self.assertEqual(imm.load_info_risk(), 1)
+            self.assertIsNotNone(imm.info_risk_held("KXZZRUN"))
+            self.write(imm.INFO_RISK_VERDICTS_FILE, raw="[1]")     # broken again
+            self.assertEqual(imm.load_info_risk(), 0)
+            self.assertIn("the last verdicts and keeps stand", logs[-1])
+            self.assertIsNotNone(imm.info_risk_held("KXZZRUN"))
+
+    def test_an_empty_keep_file_is_no_keeps_as_the_sweep_reads_it(self):
+        # r4 2026-12-05: {} or null read as broken here (the last reading stood)
+        # and as no keeps in imm_info_risk (the enroller held his pilots)
+        self.hold()
+        kp = os.path.join(self.d, imm.INFO_RISK_KEEP_FILE)
+        for raw in ("{}", "null", '{"series": null}'):
+            self.write(imm.INFO_RISK_KEEP_FILE, {"KXZZRUN": {"why": "Jack"}})
+            imm.load_info_risk()
+            self.assertIsNone(imm.info_risk_held("KXZZRUN"))       # kept
+            self.write(imm.INFO_RISK_KEEP_FILE, raw=raw)
+            imm.load_info_risk()
+            self.assertEqual(ir.load_keeps(kp), {}, raw)
+            self.assertIsNotNone(imm.info_risk_held("KXZZRUN"), raw)   # armed, nothing kept
 
     def test_no_keep_file_no_gate(self):
         # the landing review (12/04): Jack's keeps live only in the keep file and

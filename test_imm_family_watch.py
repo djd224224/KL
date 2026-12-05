@@ -3027,11 +3027,13 @@ class TestQuoteTrials(unittest.TestCase):
             if os.path.exists(p):
                 os.remove(p)
         imm.QUOTE_TRIAL_SERIES.clear()
+        imm.QUOTE_TRIAL_UNCHECKED.clear()
         imm._quote_trials_state["mtime"] = 0.0
+        imm._quote_trials_state["checked_at"] = 0.0
 
     EMPTY = {"day_fields": ["rew", "pnl", "cr", "cs"], "days": {}, "generated": NOW - 600}
 
-    def _pass(self, state, dry=False, D=None, now=None, na=None):
+    def _pass(self, state, dry=False, D=None, now=None, na=None, **kw):
         self.dash_reads = 0
 
         def dash_get():
@@ -3040,7 +3042,8 @@ class TestQuoteTrials(unittest.TestCase):
         progs = {t: {} for t in self.TICK.values()}
         return fw.trial_pass(self.client, dict(self.POOL if na is None else na), state, dry,
                              dash_get,
-                             now_ts=now or self.NOW, progs=progs, make_bot=lambda c: self.bot)
+                             now_ts=now or self.NOW, progs=progs, make_bot=lambda c: self.bot,
+                             **kw)
 
     def test_a_quote_call_with_a_guarded_market_is_trialled(self):
         state = {}
@@ -3109,6 +3112,92 @@ class TestQuoteTrials(unittest.TestCase):
         self.assertEqual(self.qtr.load(imm.STATUS_DIR)["KXZQDATED"]["state"], "paused")
         self.assertEqual(state["trial_budget_at"], self.NOW - 30 * 3600)   # not checked
         self.assertEqual(on, set())
+
+    OLD_ON = {"call": "QUOTE", "since": "2026-12-01T17:00:00+00:00", "budget": 100.0,
+              "state": "on", "title": "Zq"}
+
+    def test_a_check_goes_on_file_and_into_state_once_saved(self):
+        # r4 2026-12-05: the bot reads the check off the file (its own
+        # QUOTE_TRIAL_UNCHECKED_MAX_H), and state took the check before the
+        # save: a failed save left a check the bot could not see
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": dict(self.OLD_ON)})
+        self.assertEqual(self.qtr.checked_at(imm.STATUS_DIR), 0.0)
+        state = {"trial_budget_at": self.NOW - 3 * 3600}
+
+        def no_disk(*a, **k):
+            raise OSError("disk full")
+        with mock.patch.object(self.qtr, "save", no_disk):
+            with self.assertRaises(OSError):
+                self._pass(state, na={})
+        self.assertEqual(state["trial_budget_at"], self.NOW - 3 * 3600)    # not saved: not checked
+        self._pass(state, na={})
+        self.assertEqual(state["trial_budget_at"], self.NOW)
+        self.assertEqual(self.qtr.checked_at(imm.STATUS_DIR), self.NOW)    # what the bot reads
+        self.assertEqual(imm._quote_trials_state["checked_at"], self.NOW)  # ... and has read
+
+    def test_a_save_with_no_check_keeps_the_last_one_on_file(self):
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": dict(self.OLD_ON)},
+                      checked=self.NOW - 30 * 3600)
+        state = {"trial_budget_at": self.NOW - 30 * 3600}
+        stale = dict(self.EMPTY, generated=self.NOW - 5 * 3600)
+        self._pass(state, D=stale, na={})                               # no check: paused
+        self.assertEqual(self.qtr.load(imm.STATUS_DIR)["KXZQDATED"]["state"], "paused")
+        self.assertEqual(self.qtr.checked_at(imm.STATUS_DIR), self.NOW - 30 * 3600)
+
+    def test_a_lost_state_takes_the_files_check(self):
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": dict(self.OLD_ON)}, checked=self.NOW - 3600)
+        on, notes = self._pass({}, na={})                               # state lost
+        self.assertEqual(self.dash_reads, 0)                            # checked 1h ago: not due
+        self.assertEqual(on, {"KXZQDATED"})                             # and not paused
+        self.assertEqual(self.qtr.load(imm.STATUS_DIR)["KXZQDATED"]["state"], "on")
+
+    def test_budget_only_checks_and_calls_nothing(self):
+        # what a run whose audit failed does (main)
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": dict(self.OLD_ON)})
+        calls = {"KXZQOTHER": {"call": "OUT", "at": self.NOW - 3600}}
+        state = {"trial_budget_at": self.NOW - 3 * 3600, "trial_calls": dict(calls),
+                 "trial_meta": {"KXZQOTHER": {"at": self.NOW}}}
+        on, notes = self._pass(state, na={}, budget_only=True)
+        self.assertEqual(on, {"KXZQDATED"})
+        self.assertEqual(state["trial_budget_at"], self.NOW)              # checked
+        self.assertEqual(state["trial_calls"], calls)                     # nothing pruned
+        self.assertIn("KXZQOTHER", state["trial_meta"])
+        self.assertEqual(self.reads, [])                                  # nothing asked
+        # ... and with a pool to call, still no call
+        state = {"trial_budget_at": self.NOW}
+        on, notes = self._pass(state, budget_only=True)
+        self.assertEqual(self.reads, [])
+        self.assertFalse(state.get("trial_calls"))
+
+    def test_a_failed_audit_still_checks_the_budgets(self):
+        # r4 2026-12-05: the trial pass ran only after the audit read
+        seen = []
+
+        def tp(client, na, state, dry, dash_get, **kw):
+            seen.append((dict(na), kw.get("budget_only", False), dry))
+            return set(), []
+
+        def no_audit(client, progs):
+            raise RuntimeError("Kalshi down")
+        flags = ["--dry", "--no-enroll", "--no-date", "--no-research", "--no-model",
+                 "--no-calendar", "--no-size-test", "--no-ca-settled"]
+        with mock.patch.object(fw.ieo, "build_client", lambda: self.client), \
+                mock.patch.object(fw.ifa, "fetch_active_programs", lambda c: {}), \
+                mock.patch.object(fw, "fetch_upcoming", lambda c: []), \
+                mock.patch.object(fw, "load_event_map", lambda c, p, s: 0), \
+                mock.patch.object(fw, "trial_pass", tp), \
+                mock.patch.object(fw, "info_risk_weekly", lambda *a: False), \
+                mock.patch.object(fw, "load_dashboard", lambda: None):
+            with mock.patch.object(fw.ifa, "run_audit", no_audit):
+                self.assertEqual(fw.main(flags), 0)
+            self.assertEqual(seen, [({}, True, True)])
+            # an audit that reads: the full pass once, whatever fails after it
+            seen.clear()
+            with mock.patch.object(fw.ifa, "run_audit",
+                                   lambda c, p: {"not_allowed": {"KXZQDATED": 1.0}}), \
+                    mock.patch.object(fw, "gap_items", mock.Mock(side_effect=RuntimeError("x"))):
+                self.assertEqual(fw.main(flags), 0)
+            self.assertEqual(seen, [({"KXZQDATED": 1.0}, False, True)])
 
     def test_a_stale_dashboard_starts_no_trial(self):
         # r3 2026-12-05: new calls went ahead while no budget could be checked

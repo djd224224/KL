@@ -164,7 +164,7 @@ ARCHIVE_DIR = os.environ.get("IMM_GAPS_ARCHIVE_DIR") or imm.STATUS_DIR
 # A QUOTE trial's realtime screens too (2026-12-04): the trial's own rule.
 DEAD_REASONS = frozenset(
     {"cutoff", "no_event_window", "closing", "program_over", "no_target",
-     "trial_undated", "trial_live_source", "trial_sources_unknown"})
+     "trial_undated", "trial_live_source", "trial_sources_unknown", "trial_unbuffered"})
 
 
 def _f(v) -> float:
@@ -262,11 +262,16 @@ def build_meta(bot, t: str, info: dict, m: dict, now_utc: datetime):
             program_end=info.get("end"))
         if cutoff != c0:
             src = "stop:its report month"
-    if src == imm.CUTOFF_SRC_FALLBACK and imm.fallback_cutoff_rule_on():
+    if src == imm.CUTOFF_SRC_FALLBACK and imm.fallback_cutoff_rule_on() \
+            and not imm.fallback_breaker_tripped() \
+            and not imm.fallback_hand_listed(t, event_ticker):
         # FALLBACK CUTOFFS as the live bot has them (its file, read-only): an
-        # event it first met on a ticker-date fallback before now is stood down
+        # event it first met on a ticker-date fallback a refresh ago is stood
+        # down -- not while its BREAKER holds (r4 2026-12-05: the mirror stood
+        # down what the bot did not, and from the minute of the first sighting),
+        # and never a market in a window Jack set by hand (r4, A7)
         first = imm.fallback_first_seen(event_ticker)
-        if first is not None and first < now_utc.timestamp():
+        if first is not None and now_utc.timestamp() - first >= imm.UNIVERSE_REFRESH_SECS:
             cutoff, src = imm.RELEASE_GUARD_UNKNOWN, imm.FALLBACK_STOOD_DOWN_SRC
     bid = imm.market_cents(m, "yes_bid")
     ask = imm.market_cents(m, "yes_ask")

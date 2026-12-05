@@ -49,6 +49,7 @@ NO_MATCH = frozenset({NOT_READ, NO_SIBLING})      # nothing to say on a review r
 # a join's own lists and the gate's state: never a rule a join could miss
 _OWN = frozenset({"ALLOW_SERIES", "EXTRA_ALLOW_SERIES", "FINECON_SERIES", "SERIES_OVERRIDES",
                   "ALLOW_SERIES_PREFIXES", "SHAPE_AUTO_SERIES", "QUOTE_TRIAL_SERIES",
+                  "QUOTE_TRIAL_UNCHECKED",
                   "INFO_RISK_HELD", "INFO_RISK_KEEP", "shape_auto_series", "quote_trial_series",
                   "quote_trial_rules", "shape_sibling_listed", "info_risk_held",
                   "info_risk_hand_listed",
@@ -349,7 +350,10 @@ def merge_shape_file(path: str, joins: Dict[str, dict]) -> None:
     cur = dict(data.get("series") or {})
     cur.update(joins)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    # this process's own temp file: the family watch's enroller and the 6:45
+    # overrides task both write here, and one shared name let one move the
+    # other's half-written file into place (r4 2026-12-05)
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump({"series": dict(sorted(cur.items()))}, f, indent=1)
     from replace_retry import replace_retry

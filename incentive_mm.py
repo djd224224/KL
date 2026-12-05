@@ -3788,6 +3788,65 @@ def note_programmed(tickers) -> None:
     EVENT_PROGRAMMED_SUFFIXES.update({k: frozenset(v) for k, v in sufs.items()})
 
 
+# THE COUNTS ON FILE (r4 2026-12-05): the live bot writes EVENT_PROGRAMMED_N to
+# PROGRAMMED_N_FILE when the counts change (and at least hourly), so a process
+# with no programs feed -- the 7am digest's event-cap check -- computes the event
+# rooms the bot does (load_programmed_counts, event_cap_peak). Before, it read 0
+# programmed strikes and judged every event against the most its cap could be.
+PROGRAMMED_N_FILE = "event_programmed_n.json"           # in STATUS_DIR
+PROGRAMMED_N_MAX_AGE_H = 6.0                            # older: not loaded
+_PROGRAMMED_FILE_IO = __name__ == "__main__"            # only the live bot writes it
+_programmed_saved: Dict[str, object] = {"counts": None, "at": 0.0}
+
+
+def save_programmed_counts(now_ts: Optional[float] = None) -> bool:
+    """The live bot's EVENT_PROGRAMMED_N to PROGRAMMED_N_FILE, when they changed
+    since its last write or that write is an hour old; True when written. A
+    failed write is logged and tried again at the next refresh."""
+    if not _PROGRAMMED_FILE_IO:
+        return False
+    now_ts = time.time() if now_ts is None else now_ts
+    if (_programmed_saved["counts"] == EVENT_PROGRAMMED_N
+            and now_ts - float(_programmed_saved["at"] or 0.0) < 3600.0):
+        return False
+    path = os.path.join(STATUS_DIR, PROGRAMMED_N_FILE)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"at": datetime.fromtimestamp(now_ts, timezone.utc).isoformat(
+                           timespec="seconds"),
+                       "events": dict(sorted(EVENT_PROGRAMMED_N.items()))},
+                      f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError as e:
+        log(f"[IMM] ! {PROGRAMMED_N_FILE} write failed ({e}); tried again next refresh")
+        return False
+    _programmed_saved.update(counts=dict(EVENT_PROGRAMMED_N), at=now_ts)
+    return True
+
+
+def load_programmed_counts(max_age_h: float = PROGRAMMED_N_MAX_AGE_H,
+                           now_ts: Optional[float] = None) -> Optional[int]:
+    """For a process with no programs feed: the live bot's counts from
+    PROGRAMMED_N_FILE into EVENT_PROGRAMMED_N; how many events, or None --
+    nothing loaded -- when the file is missing, will not read, or is older
+    than `max_age_h`."""
+    try:
+        with open(os.path.join(STATUS_DIR, PROGRAMMED_N_FILE), encoding="utf-8") as f:
+            data = json.load(f)
+        at = datetime.fromisoformat(str(data["at"]).replace("Z", "+00:00"))
+        at_ts = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).timestamp()
+        counts = {str(k): int(v) for k, v in data["events"].items()}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return None
+    now_ts = time.time() if now_ts is None else now_ts
+    if not now_ts - max_age_h * 3600.0 <= at_ts <= now_ts + 300.0:
+        return None
+    EVENT_PROGRAMMED_N.clear()
+    EVENT_PROGRAMMED_N.update({k: v for k, v in counts.items() if v > 0})
+    return len(EVENT_PROGRAMMED_N)
+
+
 # FAMILY CEILINGS (P4, 2026-12-04): SIZE_CEILINGS_FILE (STATUS_DIR/size_ceilings.json),
 # written by hand -- {"ceilings": {"<series, or a dashboard family>": {"event": N, "size": M}}}:
 # "event" the most EVENT ROOM FOLLOWS SIZE raises an event's net cap to (contracts; 0 = no rise),
@@ -3804,7 +3863,9 @@ _size_steps: dict = {"mtime": None, "checked": float("-inf"), "data": {}}
 
 def _hot_json(path: Optional[str], cache: dict) -> dict:
     """The JSON object at `path`, re-read when its mtime moves (looked at most every
-    HOT_FILE_CHECK_SECS); {} with no file; a read that fails keeps the last good one."""
+    HOT_FILE_CHECK_SECS); {} with no file; a read that fails keeps the last good one.
+    cache["unread"]: the file is there and no good read of it stands (none since the
+    start, or since it was last gone)."""
     if not path:
         return {}
     mono = time.monotonic()
@@ -3816,7 +3877,7 @@ def _hot_json(path: Optional[str], cache: dict) -> dict:
     except OSError:
         if cache["mtime"] is not None:
             log(f"[IMM] {os.path.basename(path)}: gone, nothing set")
-        cache.update(mtime=None, data={})
+        cache.update(mtime=None, data={}, good=False, unread=False)
         return cache["data"]
     if mt != cache["mtime"]:
         cache["mtime"] = mt
@@ -3825,11 +3886,13 @@ def _hot_json(path: Optional[str], cache: dict) -> dict:
                 d = json.load(f)
             if not isinstance(d, dict):
                 raise ValueError("not a JSON object")
-            cache["data"] = d
+            cache.update(data=d, good=True, unread=False)
             log(f"[IMM] {os.path.basename(path)}: read ({len(d.get('ceilings') or d.get('families') or {})} entries)")
         except Exception as e:
+            cache["unread"] = not cache.get("good")
             log(f"[IMM] ! {os.path.basename(path)}: unreadable ({type(e).__name__}: {e}); "
-                f"the last good read stands")
+                + ("the last good read stands" if cache.get("good") else
+                   "none has read since the start: nothing it could raise rises"))
     return cache["data"]
 
 
@@ -3855,7 +3918,7 @@ def size_ceiling(series: str, key: str) -> Optional[float]:
         return None
     try:
         v = float(e[key])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):     # (an int past a float: r4 2026-12-05)
         return None
     return v if math.isfinite(v) and v >= 0 else None
 
@@ -3889,7 +3952,7 @@ def size_step_mult(series: str) -> float:
         return 1.0
     try:
         m = float(e.get("mult") or 1.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 1.0
     if not math.isfinite(m) or m <= 1.0:
         return 1.0
@@ -3924,16 +3987,21 @@ _event_room_memo: Dict[str, Tuple[int, int, float]] = {}
 
 def event_room_ceiling(series: str) -> float:
     """The most EVENT ROOM FOLLOWS SIZE raises an event cap of `series` to: its family's
-    "event" ceiling (SIZE_CEILINGS_FILE), else EVENT_ROOM_CEILING."""
+    "event" ceiling (SIZE_CEILINGS_FILE), else EVENT_ROOM_CEILING -- and 0 (no rise) while
+    the file is there but has not read since the start: a ceiling of 0 in it would
+    otherwise read as 5,000 (r4 2026-12-05)."""
     c = size_ceiling(series, "event")
+    if c is None and _size_ceilings.get("unread"):
+        return 0.0
     return EVENT_ROOM_CEILING if c is None else c
 
 
 def event_size_room(event_ticker: str, now_utc: Optional[datetime] = None) -> float:
     """Every programmed strike's one-side ladder at this hour (EVENT ROOM FOLLOWS SIZE):
     EVENT_PROGRAMMED_N x the series' hour-scaled side (hour_scaled_levels: the family multiple
-    and step, the hour and Saturday windows) x its larger side lean. 0 with no programmed
-    strike. Kept a minute per event when read at the live clock."""
+    and step, the hour and Saturday windows) x its larger side lean x an award event's half
+    size before its reveal (awards_reveal_size_mult). 0 with no programmed strike. Kept a
+    minute per event when read at the live clock."""
     n = EVENT_PROGRAMMED_N.get(event_ticker, 0)
     if n <= 0:
         return 0.0
@@ -3946,7 +4014,12 @@ def event_size_room(event_ticker: str, now_utc: Optional[datetime] = None) -> fl
     series = series_of(event_ticker)
     side = float(sum(sz for _t, sz in hour_scaled_levels(series, now)))
     lean = globals().get("series_side_mults", lambda s_: (1.0, 1.0))(series)
-    room = n * side * max(1.0, *lean)
+    # an award event rests half its ladder in the days before its reveal: so
+    # does its room (r4 2026-12-05: it read the full ladder, and the cap rose
+    # past what the half size is there to hold). The per-market size-ups
+    # (yield, near-cliff, the floor boosts) stay out of it: the room is the
+    # smaller.
+    room = n * side * max(1.0, *lean) * awards_reveal_size_mult(f"{event_ticker}-X", now)
     if now_utc is None:
         if len(_event_room_memo) > 50000:
             _event_room_memo.clear()
@@ -3958,13 +4031,28 @@ def event_cap_contracts(event_ticker: str) -> float:
     """Per-event net cap: the family's (event_cap_static), raised to the event's size
     room up to its ceiling (EVENT ROOM FOLLOWS SIZE) unless it is a pilot's or a
     session's own (event_cap_static's own=True)."""
+    return event_cap_at(event_ticker)
+
+
+def event_cap_at(event_ticker: str, now_utc: Optional[datetime] = None) -> float:
+    """event_cap_contracts with the room at `now_utc` (None: the live clock)."""
     cap, own = _event_cap_static(event_ticker)
     if own or not EVENT_ROOM_SIZE:
         return cap
     ceil_ = event_room_ceiling(series_of(event_ticker))
     if ceil_ <= cap:
         return cap
-    return max(cap, min(event_size_room(event_ticker), ceil_))
+    return max(cap, min(event_size_room(event_ticker, now_utc), ceil_))
+
+
+def event_cap_peak(event_ticker: str, now_utc: datetime, hours: int = 24) -> float:
+    """The most event_cap_contracts gave `event_ticker` over the last `hours`,
+    sampled each hour at the counts in EVENT_PROGRAMMED_N: what a position built
+    in that time may hold (the room moves with the hour, and nothing unwinds).
+    For an offline reader with the live bot's counts loaded
+    (load_programmed_counts)."""
+    return max(event_cap_at(event_ticker, now_utc - timedelta(hours=h))
+               for h in range(hours + 1))
 
 
 def event_cap_most(event_ticker: str) -> float:
@@ -14390,8 +14478,9 @@ def off_file_present(name: str, what: str) -> bool:
 # trial whose loss since its start reaches its budget (imm_quote_trials
 # .LOSS_USD, IMM_QUOTE_TRIAL_LOSS_USD: rewards + fills, marked):
 # it leaves the book and its positions ride; a stopped trial is never
-# enrolled again by the watch. IMM_QUOTE_TRIALS=0 takes every trial out
-# (positions ride).
+# enrolled again by the watch. A member with no budget check on file for
+# QUOTE_TRIAL_UNCHECKED_MAX_H is out too (below). IMM_QUOTE_TRIALS=0 takes
+# every trial out (positions ride).
 QUOTE_TRIALS = os.environ.get("IMM_QUOTE_TRIALS", "1") == "1"
 QUOTE_TRIALS_OFF_NAME = "quote_trials_off.txt"          # (OFF FILES)
 QUOTE_TRIALS_FILE = "quote_trials.json"                 # in STATUS_DIR
@@ -14407,7 +14496,17 @@ QUOTE_TRIAL_UNBUFFERED_SRCS = ("occurrence", "expiration", "ticker?", "earnings 
 # it), so then they go out, positions riding, until it reads (r3 2026-12-05;
 # the watch's own pause on an unchecked budget is 24 h too).
 QUOTE_TRIAL_UNREADABLE_MAX_H = 24.0
-_quote_trials_state: Dict[str, Optional[float]] = {"mtime": 0.0, "bad_since": None}
+# A trial quotes only while its budget is checked (r4 2026-12-05): the family
+# watch writes "budget_checked_at" into the file at each check, and a member
+# whose last check -- or its start, when later -- is older than
+# QUOTE_TRIAL_UNCHECKED_MAX_H is out, positions riding, until a check is on
+# file. The watch pauses such a trial as well, but only on a run that reaches
+# its trial pass; before this, a watch failing earlier on every run left the
+# trials quoting unchecked with no end.
+QUOTE_TRIAL_UNCHECKED_MAX_H = 24.0
+QUOTE_TRIAL_UNCHECKED: set = set()                      # members out on that rule
+_quote_trials_state: Dict[str, Optional[float]] = {"mtime": 0.0, "bad_since": None,
+                                                   "checked_at": 0.0}
 
 
 def quote_trials_path() -> str:
@@ -14428,7 +14527,52 @@ def _quote_trials_unreadable_expire() -> int:
     return n
 
 
+def _trial_epoch(iso) -> float:
+    """A time on the trial file (ISO; no zone reads as UTC) as epoch seconds,
+    0.0 when it does not parse."""
+    try:
+        t = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0.0
+
+
+def _quote_trials_unchecked() -> int:
+    """Judge again which members have no budget check on file for
+    QUOTE_TRIAL_UNCHECKED_MAX_H (QUOTE_TRIAL_UNCHECKED); how many changed. A
+    check or a start ahead of now counts as none: either would keep a trial in
+    the book unchecked."""
+    now = time.time()
+
+    def _past(ts: float) -> float:
+        return ts if ts <= now + 300.0 else 0.0
+    checked = _past(float(_quote_trials_state.get("checked_at") or 0.0))
+    stale = {s for s, e in QUOTE_TRIAL_SERIES.items()
+             if now - max(checked, _past(_trial_epoch(e.get("since"))))
+             > QUOTE_TRIAL_UNCHECKED_MAX_H * 3600.0}
+    went, back = stale - QUOTE_TRIAL_UNCHECKED, (QUOTE_TRIAL_UNCHECKED - stale) & set(
+        QUOTE_TRIAL_SERIES)
+    if went:
+        log(f"[IMM] ! quote trials: no budget check on file for "
+            f"{QUOTE_TRIAL_UNCHECKED_MAX_H:g}h: {', '.join(sorted(went))} out, positions "
+            f"riding, until one is")
+    if back:
+        log(f"[IMM] quote trials: budget checked again: {', '.join(sorted(back))} back")
+    QUOTE_TRIAL_UNCHECKED.clear()
+    QUOTE_TRIAL_UNCHECKED.update(stale)
+    return len(went) + len(back)
+
+
 def load_quote_trials() -> int:
+    """Re-read QUOTE_TRIALS_FILE when it changed, and judge the members'
+    budget checks again (QUOTE_TRIAL_UNCHECKED_MAX_H, logged when one
+    changes); the file's members changed, else 0."""
+    n = _load_quote_trials_file()
+    _quote_trials_unchecked()
+    return n
+
+
+def _load_quote_trials_file() -> int:
     """Re-read QUOTE_TRIALS_FILE when it changed; members changed, else 0.
     Only an entry in state "on" is a member. Refuses mention books and
     blocklisted series. No file, no member (as at a start: a deleted file
@@ -14437,6 +14581,7 @@ def load_quote_trials() -> int:
         mtime = os.path.getmtime(quote_trials_path())
     except FileNotFoundError:
         _quote_trials_state["mtime"], _quote_trials_state["bad_since"] = 0.0, None
+        _quote_trials_state["checked_at"] = 0.0
         n = len(QUOTE_TRIAL_SERIES)
         if n:
             QUOTE_TRIAL_SERIES.clear()
@@ -14463,6 +14608,7 @@ def load_quote_trials() -> int:
             f"{QUOTE_TRIAL_UNREADABLE_MAX_H:g}h at most")
         return _quote_trials_unreadable_expire()
     _quote_trials_state["bad_since"] = None
+    _quote_trials_state["checked_at"] = _trial_epoch(data.get("budget_checked_at"))
     fresh: Dict[str, dict] = {}
     for s, e in (data.get("series") or {}).items():
         s = str(s).strip()
@@ -14490,9 +14636,11 @@ def quote_trials_on() -> bool:
 
 
 def quote_trial_series(series: str) -> bool:
-    """A QUOTE trial member (QUOTE_TRIALS_FILE, state "on"); nothing while
-    the trials are off (quote_trials_on)."""
-    return series in QUOTE_TRIAL_SERIES and quote_trials_on()
+    """A QUOTE trial member (QUOTE_TRIALS_FILE, state "on") with its budget
+    checked (QUOTE_TRIAL_UNCHECKED_MAX_H); nothing while the trials are off
+    (quote_trials_on)."""
+    return (series in QUOTE_TRIAL_SERIES and series not in QUOTE_TRIAL_UNCHECKED
+            and quote_trials_on())
 
 
 def quote_trial_rules(series: str) -> bool:
@@ -14538,7 +14686,8 @@ def quote_trial_screen(meta, entry: Optional[dict] = None) -> Optional[str]:
         # on its ticker's day, a row or a start (landing review 2026-12-04)
         return "trial_unbuffered"
     sources = e.get("sources")
-    if not isinstance(sources, list):
+    if not isinstance(sources, list) or not all(isinstance(b, str) for b in sources):
+        # (a number in the list raised in sources_are_live, in _screen: r4 2026-12-05)
         return "trial_sources_unknown"
     if sources_are_live(sources) and (live_reward_overlaps(meta) or (
             SCAN_REQUIRE_NUMERIC and not scan_numeric_strike(meta.ticker))):
@@ -14594,9 +14743,18 @@ def _shape_ok_name(s: str) -> bool:
 def load_shape_auto_series() -> int:
     """Re-read SHAPE_AUTO_FILE when it changed; members changed, else 0.
     Refuses mention books, blocklisted names (either side), a sibling that is
-    itself a member, and an entry without a sibling."""
+    itself a member, and an entry without a sibling. No file, no member (as at
+    a start; r4 2026-12-05: a deleted file left its members joined until a
+    restart, as the trials' did before r3)."""
     try:
         mtime = os.path.getmtime(shape_auto_path())
+    except FileNotFoundError:
+        _shape_auto_state["mtime"] = 0.0
+        n = len(SHAPE_AUTO_SERIES)
+        if n:
+            SHAPE_AUTO_SERIES.clear()
+            log(f"[IMM] ! shape auto file gone: {n} join(s) out, positions riding")
+        return n
     except OSError:
         return 0
     if mtime == _shape_auto_state["mtime"]:
@@ -15384,9 +15542,11 @@ def info_risk_paths() -> Tuple[str, str]:
 
 
 def _info_risk_read(path: str) -> Optional[Dict[str, dict]]:
-    """A file's {"series": {...}}: {} when it is missing, None when it is
-    there but will not read (a hand edit gone wrong): the caller keeps what
-    it had and tries again next refresh."""
+    """A file's {"series": {...}}: {} when it is missing or names no series
+    ({} or null: as imm_info_risk._read_series reads it, r4 2026-12-05 -- the
+    bot read an empty keep file as broken, the enroller as no keeps), None
+    when it is there but will not read (a hand edit gone wrong): the caller
+    keeps what it had and reads it again once it changes."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f) or {}
@@ -15394,7 +15554,9 @@ def _info_risk_read(path: str) -> Optional[Dict[str, dict]]:
         return {}
     except (OSError, ValueError):
         return None
-    ser = data.get("series") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    ser = data.get("series") or {}
     if not isinstance(ser, dict):
         return None
     return {str(k): (v if isinstance(v, dict) else {}) for k, v in ser.items()}
@@ -15423,9 +15585,16 @@ def load_info_risk(verdicts_in: Optional[Dict[str, dict]] = None) -> int:
                 else {str(k): (v if isinstance(v, dict) else {}) for k, v in verdicts_in.items()})
     keeps = _info_risk_read(paths[1])
     if verdicts is None or keeps is None:
+        if verdicts_in is None:
+            # read again once either file changes, not at every refresh (r4
+            # 2026-12-05: re-read and logged every 10 minutes)
+            _info_risk_state["mtimes"] = mt
+        stand = ("the last verdicts and keeps stand" if _info_risk_state.get("read") else
+                 "nothing is held until it reads (none has read since the start)")
         log(f"[IMM] ! info-risk gate: {paths[0] if verdicts is None else paths[1]} "
-            f"will not read; the last verdicts and keeps stand")
+            f"will not read; {stand}")
         return 0
+    _info_risk_state["read"] = True
     if verdicts and mt[1] is None:
         # NO KEEP FILE, NO GATE (landing review 2026-12-04): Jack's keeps live
         # only there (KXPRESRUN, KXPRESRUNBOTH2, KXUSSENRUN, 12/03), and the
@@ -32266,6 +32435,23 @@ FALLBACK_CUTOFF_RULE = os.environ.get("IMM_FALLBACK_CUTOFF_RULE", "1") == "1"
 FALLBACK_RULE_OFF_NAME = "fallback_cutoff_rule_off.txt"
 
 
+def fallback_hand_listed(ticker: str, event_ticker: str) -> Optional[str]:
+    """The window Jack set by hand for this market, which FALLBACK CUTOFFS leaves
+    on its ticker date, else None: a wave list's market (its stop), a named
+    event (its stop and dark hours), an election night session's event, a Trump
+    say event (its stop on file). (r4 2026-12-05, A7: one refresh after it was
+    met, an uncorroborated ticker date stood these down too.)"""
+    if PVD_ENABLE and ticker in PVD_MARKETS:
+        return "its wave list"
+    if named_event_of(event_ticker) is not None:
+        return "its named event"
+    if ens_ticker(event_ticker):
+        return "its election night session"
+    if event_ticker in TWK_SAY_EVENTS:
+        return "its Trump say stop"
+    return None
+
+
 def fallback_cutoff_rule_on() -> bool:
     """FALLBACK CUTOFFS stand events down: IMM_FALLBACK_CUTOFF_RULE is "1" (the
     default) in this process and STATUS_DIR holds no FALLBACK_RULE_OFF_NAME
@@ -32304,19 +32490,12 @@ class FallbackCutoffs:
         self.tripped = False
         self.rule_on = True               # the switch as the last refresh read it (its log)
         if path:
-            try:
-                with open(path, encoding="utf-8") as f:
-                    data = json.load(f) or {}
-                lo, hi = 1.5e9, time.time() + 86400.0
-                for ev, ts in (data.get("events") or {}).items():
-                    ts = float(ts)
-                    # a sighting that is no time (NaN, inf, a typo) is none:
-                    # gate() formats it, and a raise there would stop every
-                    # refresh (landing review 2026-12-04)
-                    if math.isfinite(ts) and lo <= ts <= hi:
-                        self.seen[str(ev)] = ts
-            except (OSError, ValueError, TypeError, AttributeError):
-                pass
+            data = _fallback_file_read(path)
+            self.seen.update(data["events"])
+            # THE BREAKER as the last refresh left it: across a restart too (r4
+            # 2026-12-05: a restart during a data fault cleared it, and the first
+            # refresh stood down every event first met while it held)
+            self.tripped = data["tripped"]
 
     def begin(self) -> None:
         """A universe refresh starts: no event met yet."""
@@ -32353,6 +32532,8 @@ class FallbackCutoffs:
                 f"{n_un} bad dates; none stands down while it lasts")
         elif self.tripped:
             log(f"[IMM] FALLBACK CUTOFFS BREAKER reset: {n_un} of {n_all} uncorroborated")
+        if trip != self.tripped:
+            self.dirty = True             # kept on disk with the sightings
         self.tripped = trip
         for ev in [ev for ev in self.seen if ev not in self.met]:
             del self.seen[ev]
@@ -32364,6 +32545,7 @@ class FallbackCutoffs:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"updated_at": datetime.now(timezone.utc).strftime(
                                "%Y-%m-%dT%H:%M:%SZ"),
+                           "tripped": self.tripped,
                            "events": dict(sorted(self.seen.items()))}, f, indent=1)
             os.replace(tmp, self.path)
             self.dirty = False
@@ -32427,7 +32609,53 @@ class FallbackCutoffs:
         _config_gap(series, event_ticker, msg)
 
 
-_fallback_file_state: Dict[str, object] = {"mtime": None, "events": {}}
+def _fallback_file_read(path: str) -> dict:
+    """FALLBACK_CUTOFF_FILE as {"events": {event: first sighting (epoch)},
+    "tripped": THE BREAKER}; {} / False for what does not read. A sighting
+    that is no time (NaN, inf, a typo, an int past a float) is none, and only
+    it: gate() formats it, and a raise there would stop every refresh (landing
+    review 2026-12-04; r4 2026-12-05: one bad entry dropped the rest)."""
+    out: dict = {"events": {}, "tripped": False}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return out
+    if not isinstance(data, dict):
+        return out
+    out["tripped"] = data.get("tripped") is True
+    evs = data.get("events")
+    lo, hi = 1.5e9, time.time() + 86400.0
+    for ev, ts in (evs.items() if isinstance(evs, dict) else ()):
+        try:
+            ts = float(ts)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(ts) and lo <= ts <= hi:
+            out["events"][str(ev)] = ts
+    return out
+
+
+_fallback_file_state: Dict[str, object] = {"mtime": None, "events": {}, "tripped": False}
+
+
+def _fallback_file_cached() -> dict:
+    """The live bot's FALLBACK_CUTOFF_FILE, read-only, cached by mtime (a file
+    that will not read is cached as empty too: no re-read for every market)."""
+    try:
+        mtime = os.path.getmtime(FALLBACK_CUTOFF_FILE)
+    except OSError:
+        _fallback_file_state.update(mtime=None, events={}, tripped=False)
+        return _fallback_file_state
+    if mtime != _fallback_file_state["mtime"]:
+        _fallback_file_state.update(mtime=mtime, **_fallback_file_read(FALLBACK_CUTOFF_FILE))
+    return _fallback_file_state
+
+
+def fallback_breaker_tripped() -> bool:
+    """THE BREAKER as the LIVE bot's last refresh left it (its file, read-only):
+    while it holds the bot stands no event down."""
+    return bool(_fallback_file_cached()["tripped"])
 
 
 def fallback_first_seen(event_ticker: str) -> Optional[float]:
@@ -32437,20 +32665,7 @@ def fallback_first_seen(event_ticker: str) -> Optional[float]:
     mirrors of its cutoffs (imm_quote_gaps.build_meta: the gap scans, the
     dashboard, the upcoming check), so a market the bot stood down reads
     stood down there too, with its reason, not as an unexplained gap."""
-    try:
-        mtime = os.path.getmtime(FALLBACK_CUTOFF_FILE)
-    except OSError:
-        _fallback_file_state.update(mtime=None, events={})
-        return None
-    if mtime != _fallback_file_state["mtime"]:
-        try:
-            with open(FALLBACK_CUTOFF_FILE, encoding="utf-8") as f:
-                evs = (json.load(f) or {}).get("events") or {}
-            _fallback_file_state.update(
-                mtime=mtime, events={str(k): float(v) for k, v in evs.items()})
-        except (OSError, ValueError, TypeError, AttributeError):
-            return None
-    return _fallback_file_state["events"].get(event_ticker)     # type: ignore[union-attr]
+    return _fallback_file_cached()["events"].get(event_ticker)  # type: ignore[union-attr]
 
 
 # ----------------------------------------------------------------------------
@@ -43964,6 +44179,7 @@ class IncentiveMarketMaker:
         if by_market:
             self.state.programmed = set(by_market)
             note_programmed(by_market)    # the fair-lead event room (2026-10-31)
+            save_programmed_counts()      # ... on file, for the readers (r4 2026-12-05)
             # ANY ZILLOW SERIES (2026-11-13, HOME_AUTO): the HOME series on
             # the feed, active and upcoming, for the home refresher to probe
             home_note_programs(list(by_market)
@@ -44296,8 +44512,9 @@ class IncentiveMarketMaker:
                     program_end=info["end"])
                 if cutoff != _c0:
                     _csrc = "stop:its report month"
-            if _csrc == CUTOFF_SRC_FALLBACK:
+            if _csrc == CUTOFF_SRC_FALLBACK and not fallback_hand_listed(t, event_ticker):
                 # FALLBACK CUTOFFS: researched now, stood down from the next refresh
+                # (not a market in a window Jack set by hand)
                 cutoff = self._fallback.gate(series, event_ticker, cutoff, _exp, now_ts)
                 if cutoff == RELEASE_GUARD_UNKNOWN:
                     _csrc = FALLBACK_STOOD_DOWN_SRC

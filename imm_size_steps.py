@@ -162,7 +162,7 @@ def load_steps() -> dict:
 def save_steps(d: dict) -> None:
     path = steps_path()
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"        # each writer its own (the review, a hand rearm)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(d, f, indent=1, sort_keys=True)
     try:

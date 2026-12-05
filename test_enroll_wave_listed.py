@@ -233,6 +233,40 @@ class WaveListedElectionsEnroll(unittest.TestCase):
                                               "enrollment; newly held this run: KXZZRUNZZ")
                             for m in logs), logs)
 
+    def test_a_series_the_sweep_did_not_read_waits_while_armed(self):
+        # r4 2026-12-05: past the sweep's RUN_MAX_NEW a run, or on a failed read,
+        # a series joined its family unread ("no verdict = open") and quoted
+        # until a later sweep held it
+        keep = os.path.join(self.tmp, imm.INFO_RISK_KEEP_FILE)
+
+        def run(verdicts):
+            logs = []
+            imm._election_extra_state["mtime"] = 0.0
+            imm.ELECTION_EXTRA_SERIES.clear()
+            if os.path.exists(imm.election_extra_path()):
+                os.remove(imm.election_extra_path())
+            with mock.patch.dict(imm.PVD_MARKETS, {}, clear=True),                     mock.patch.object(ieo.imm_info_risk, "run_sweep",
+                                      lambda *a, **k: (dict(verdicts), [], [])),                     mock.patch.object(ieo, "log", lambda m, *a, **k: logs.append(m)):
+                enrolled, _ = ieo.enroll_new_series(self.client([]), dry=True)
+            return {s for s, _w, _x in enrolled}, logs
+        got, _ = run({})                                   # no keep file: not armed, as before
+        self.assertIn("KXFOOELECTIONZZ", got)
+        with open(keep, "w", encoding="utf-8") as f:
+            json.dump({"series": {}}, f)
+        got, logs = run({})                                # armed, unread: it waits
+        self.assertNotIn("KXFOOELECTIONZZ", got)
+        self.assertTrue(any("wait on their info-risk read" in str(m) and "KXFOOELECTIONZZ"
+                            in str(m) for m in logs), logs)
+        got, _ = run({"KXFOOELECTIONZZ": {"verdict": "open", "kind": "a vote"}})
+        self.assertIn("KXFOOELECTIONZZ", got)               # read open: it joins
+        off = os.path.join(imm.STATUS_DIR, imm.INFO_RISK_OFF_NAME)
+        with open(off, "w", encoding="utf-8") as f:
+            f.write("off")
+        self.addCleanup(os.remove, off)
+        with mock.patch.object(imm, "OFF_FILE_TTL_S", 0.0),                 mock.patch.dict(imm._off_files, {}, clear=True):
+            got, _ = run({})                               # the gate off: as before
+        self.assertIn("KXFOOELECTIONZZ", got)
+
     def test_a_dry_run_holds_what_the_real_run_holds(self):
         # NO KEEP FILE, NO GATE (landing review 2026-12-04): the bot holds
         # nothing until Jack's keep file is there. A dry run held KXZZRUNZZ

@@ -34,8 +34,11 @@ first full day to SHOW_AFTER_DAYS mornings past day 14 or past a stop.
 File (STATUS_DIR/quote_trials.json, read by incentive_mm.load_quote_trials):
   {"series": {S: {"call", "why", "title", "category", "since" (UTC iso),
                   "budget", "sources" (the settlement sources the bot's
-                  trial screens read), "state": "on" | "stopped",
-                  "stopped_at", "stopped_why"}}}
+                  trial screens read), "state": "on" | "paused" | "stopped",
+                  "stopped_at", "stopped_why", "paused_why"}},
+   "budget_checked_at": UTC iso of the watch's last budget check}
+An "on" trial with no check on file for UNCHECKED_MAX_H (or since its start,
+when later) is not quoted: the bot reads that off this file by itself.
 Kill switch: IMM_QUOTE_TRIALS=0 (the bot quotes none, the watch enrolls none), or
 quote_trials_off.txt in STATUS_DIR (every process at once, no restart).
 """
@@ -53,6 +56,7 @@ OFF_NAME = "quote_trials_off.txt"   # = incentive_mm.QUOTE_TRIALS_OFF_NAME (its 
 LOSS_USD = float(os.environ.get("IMM_QUOTE_TRIAL_LOSS_USD", "100"))
 READ_DAYS = 14
 SHOW_AFTER_DAYS = 3
+UNCHECKED_MAX_H = 24.0              # = incentive_mm.QUOTE_TRIAL_UNCHECKED_MAX_H
 
 
 def load_dashboard(status_dir: str) -> Optional[dict]:
@@ -151,11 +155,47 @@ def since_ts(e: dict) -> float:
         return 0.0
 
 
-def save(status_dir: str, trials: Dict[str, dict]) -> None:
+def _epoch(iso) -> float:
+    """An ISO time on the file (no zone reads as UTC) as epoch seconds, 0.0
+    when it does not parse (= incentive_mm._trial_epoch)."""
+    try:
+        t = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0.0
+
+
+def checked_at(status_dir: str) -> float:
+    """The last budget check on file (epoch), 0.0 when none reads."""
+    try:
+        with open(path(status_dir), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return 0.0
+    return _epoch(data.get("budget_checked_at")) if isinstance(data, dict) else 0.0
+
+
+def unchecked(e: dict, checked: float, now_ts: float) -> bool:
+    """The bot's rule (incentive_mm._quote_trials_unchecked): an "on" trial
+    with no budget check on file for UNCHECKED_MAX_H, its start counting as
+    one; a time ahead of now counts as none."""
+    def _past(ts: float) -> float:
+        return ts if ts <= now_ts + 300.0 else 0.0
+    return e.get("state") == "on" and now_ts - max(_past(checked), _past(_epoch(e.get("since")))) \
+        > UNCHECKED_MAX_H * 3600.0
+
+
+def save(status_dir: str, trials: Dict[str, dict], checked: Optional[float] = None) -> None:
+    """Write the trials, with `checked` (epoch) as the last budget check when
+    given: the bot quotes no trial without one for UNCHECKED_MAX_H."""
     p = path(status_dir)
-    tmp = p + ".tmp"
+    tmp = f"{p}.{os.getpid()}.tmp"           # this process's own (as imm_shape_join's)
+    out: dict = {"series": dict(sorted(trials.items()))}
+    if checked:
+        out["budget_checked_at"] = datetime.fromtimestamp(checked, timezone.utc).isoformat(
+            timespec="seconds")
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"series": dict(sorted(trials.items()))}, f, indent=1)
+        json.dump(out, f, indent=1)
     try:
         from replace_retry import replace_retry      # the bot may be reading it (Windows)
     except ImportError:                              # pragma: no cover
@@ -318,7 +358,7 @@ def trials_off(status_dir: str) -> Optional[str]:
 
 
 def card(series: str, e: dict, D: dict, now_utc: datetime,
-         off: Optional[str] = None) -> Optional[dict]:
+         off: Optional[str] = None, checked: Optional[float] = None) -> Optional[dict]:
     """The trial's card for the morning email, scored through yesterday (ET),
     or None outside its window: before its first full day, or over
     SHOW_AFTER_DAYS mornings past day READ_DAYS or past its stop."""
@@ -343,6 +383,10 @@ def card(series: str, e: dict, D: dict, now_utc: datetime,
         status = "OFF"
     elif e.get("state") == "paused":
         status = "PAUSED"
+    elif checked is not None and unchecked(e, checked, now_utc.timestamp()):
+        # the bot has it out (r4 2026-12-05)
+        status = "PAUSED"
+        e = dict(e, paused_why=f"no budget check on file for {UNCHECKED_MAX_H:g}h")
     elif day < READ_DAYS:
         status = "RUNNING"
     else:
@@ -402,7 +446,8 @@ def cards(status_dir: str, now_utc: datetime, D=None, load_dashboard=None) -> Tu
     if D is None:
         D = load_dashboard(status_dir)
     off = trials_off(status_dir)
-    out = [c for c in (card(s, e, D, now_utc, off) for s, e in live) if c]
+    chk = checked_at(status_dir)
+    out = [c for c in (card(s, e, D, now_utc, off, chk) for s, e in live) if c]
     rank = {"STOPPED": 0, "PAUSED": 1, "OFF": 1, "WATCH": 2, "RUNNING": 3, "KEEP": 4}
     out.sort(key=lambda c: (rank.get(c["status"], 9), c["name"]))
     return out, D
