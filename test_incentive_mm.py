@@ -54868,6 +54868,63 @@ class TestCryptoEventFair(unittest.TestCase):
             self._snap(t)
             self.assertEqual(r(b=None, a=None), "decided")
 
+    # ---- NEAR SPOT (Jack 2026-12-05: "crypto bot should not quote strikes too close to the real
+    # value", then "Within 3%": 15 HYPE strikes within 3% of its $56.8 spot at 16:35Z)
+    def _near(self, t, lo=71500.0, hi=None, kind="greater", spot=68238.6, hold=None):
+        now = time.time()
+        imm._crypto_event_state["snap"] = {
+            "checked_ts": now,
+            "assets": {"BTC": {"spot": spot, "hold_until": None}},
+            "markets": {t: {"asset": "BTC", "kind": kind, "lo": lo, "hi": hi, "p": 0.312,
+                            "p_lo": 0.241, "p_hi": 0.367, "spot": spot, "spot_ts": now - 5.0,
+                            "sigma": 0.0211, "t_days": 40.0, "hold_until": hold}}}
+        self.addCleanup(imm._crypto_event_state.update, snap=None)
+
+    def test_near_spot_a_strike_within_3pct_of_spot_stands_aside(self):
+        t, _d = self._t()
+        now = time.time()
+        self.assertEqual(imm.CRYPTO_EVENT_NEAR_PCT, 0.03)            # Jack's 3%
+        # the fixture's $71.5k strike on a $68,238.6 spot: 4.8% away, quotes as before
+        self._near(t)
+        self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
+        # spot within 3% of the strike, from below and from above: stands aside, both sides
+        for sp in (69500.0, 73600.0, 71500.0):
+            self._near(t, spot=sp)
+            why, inputs, caps = imm.crypto_event_gate(t, now, 5, 92)
+            self.assertIsNone(caps)
+            self.assertEqual(inputs["reason"], "near_spot")
+            self.assertIn("within 3% of spot", why)
+            self.assertAlmostEqual(inputs["dist_pct"], round(100 * abs(71500.0 / sp - 1), 2))
+            self.assertIsNone(imm.crypto_event_wave_limits(t, now))
+            self.assertIsNone(imm.crypto_event_fair_c(t, now))
+        # just past the line quotes; just inside does not
+        self._near(t, spot=71500.0 / 1.0301)
+        self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
+        self._near(t, spot=71500.0 / 1.0299)
+        self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[1]["reason"], "near_spot")
+        # a 'between' bucket: its nearer edge counts
+        self._near(t, lo=60000.0, hi=70000.0, kind="between")      # hi edge 2.6% over spot
+        self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[1]["reason"], "near_spot")
+        self._near(t, lo=50000.0, hi=80000.0, kind="between")      # both edges 17%+ away
+        self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
+        # it outranks the jump hold's reason (the strike stands aside either way)
+        self._near(t, spot=71000.0, hold=now + 300)
+        self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[1]["reason"], "near_spot")
+        # fails closed: a spot or strike it cannot read
+        self.assertEqual(imm.crypto_event_near_spot({"spot": None, "lo": 71500.0}), 0.0)
+        self.assertEqual(imm.crypto_event_near_spot({"spot": 68000.0, "lo": None, "hi": None}), 0.0)
+        self.assertEqual(imm.crypto_event_near_spot({"spot": 0.0, "lo": 71500.0}), 0.0)
+        self.assertIsNone(imm.crypto_event_near_spot({"spot": 68000.0, "lo": 75000.0}))
+        # the knob: wider takes the 4.8% strike too; 0 turns the rule off
+        self._near(t)
+        with mock.patch.object(imm, "CRYPTO_EVENT_NEAR_PCT", 0.05):
+            self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[1]["reason"], "near_spot")
+        self._near(t, spot=71500.0)
+        with mock.patch.object(imm, "CRYPTO_EVENT_NEAR_PCT", 0.0):
+            self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
+            self.assertIsNone(imm.crypto_event_near_spot({"spot": None, "lo": 1.0}))
+        self.assertIn("CRYPTO_EVENT_NEAR_PCT", imm._CONFIG_CODE_KNOBS)
+
     # ---- PER-STRIKE HOLD (Jack 2026-12-05: "Yes, build it", on "why go dark at all if fair
     # reprices in realtime?" -- BTC's holds kept its 85 listed strikes, $55-78k on a $41.9k
     # spot with fairs under 2c, dark 37% of the time from 10:30Z)

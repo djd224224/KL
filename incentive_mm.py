@@ -18039,6 +18039,8 @@ _CONFIG_CODE_KNOBS = (
     "CRYPTO_EVENT_TTL_SECS", "CRYPTO_EVENT_JUMP_PCT", "CRYPTO_EVENT_JUMP_HOLD_SECS",
     # per-strike jump hold (2026-12-05)
     "CRYPTO_EVENT_STRIKE_HOLD", "CRYPTO_EVENT_STRIKE_HOLD_MOVE", "CRYPTO_EVENT_STRIKE_HOLD_CENTS",
+    # near-spot stand-aside (2026-12-05)
+    "CRYPTO_EVENT_NEAR_PCT",
     # upcoming programs (2026-11-12)
     "UPCOMING_ENABLE", "UPCOMING_REFRESH_SECS", "UPCOMING_RETRY_SECS",
     "UPCOMING_GRACE_SECS", "UPCOMING_MIN_GAP_SECS", "UPCOMING_VERIFY_HOURS",
@@ -24719,6 +24721,20 @@ CRYPTO_EVENT_JUMP_HOLD_SECS = _env_int("IMM_CRYPTO_EVENT_JUMP_HOLD_SECS", 180)
 CRYPTO_EVENT_STRIKE_HOLD = os.environ.get("IMM_CRYPTO_EVENT_STRIKE_HOLD", "1").strip() != "0"
 CRYPTO_EVENT_STRIKE_HOLD_MOVE = _env_float("IMM_CRYPTO_EVENT_STRIKE_HOLD_MOVE", 0.03)
 CRYPTO_EVENT_STRIKE_HOLD_CENTS = _env_float("IMM_CRYPTO_EVENT_STRIKE_HOLD_CENTS", 2.0)
+# NEAR SPOT (Jack 2026-12-05: "crypto bot should not quote strikes too close to the real value",
+#   then "Within 3%" -- the IMM's crypto wave only; the touch fleet left as is, "Skip the touch
+#   fleet", after a replay of its 6,614 monthly fills 7/3-12/5 put its near-spot fills in profit,
+#   +$1,875 within 5% of spot, modelled). A *EVENT strike within CRYPTO_EVENT_NEAR_PCT of its coin's
+#   spot stands aside -- both sides cancelled, every cycle, listed on a wave or not -- and quotes
+#   again once spot moves that far away. A 'between' bucket is measured to its nearer edge. Why: at
+#   16:35Z 12/05 the wave rested 1.4-4.5k contracts a side on HYPE's near-money strikes ($56-59 on a
+#   $56.8 spot, fairs 28-52c) 0-3c from the fair, where a 1% move shifts the fair ~2.5-5c (4-17
+#   days left; under the 1.5% jump hold) and the bot comes back to a strike every ~42 s. 15 HYPE
+#   strikes sat within 3%, ~$17/day of the wave's ~$297/day (the bot's estimator, modelled); BTC,
+#   ETH and SOL had none (all 12%+ away). The wave had 4 fills ever (11/14): no loss was measured;
+#   this is Jack's rule on the risk. A spot or strike the gate cannot read fails closed.
+#   IMM_CRYPTO_EVENT_NEAR_PCT=0: near-spot strikes quote again, as before.
+CRYPTO_EVENT_NEAR_PCT = _env_float("IMM_CRYPTO_EVENT_NEAR_PCT", 0.03)
 CRYPTO_EVENT_FAIR_FILE = os.environ.get(
     "IMM_CRYPTO_EVENT_FAIR_FILE", os.path.join(STATUS_DIR, "crypto_event_fair.json"))
 _CRYPTO_EVENT_RE = re.compile(r"^KX(" + "|".join(_CRYPTO_ASSETS) + r")EVENT$")
@@ -24871,6 +24887,24 @@ def crypto_event_hold_spares(ticker: str, now_ts: float) -> bool:
     return sens is not None and sens < CRYPTO_EVENT_STRIKE_HOLD_CENTS
 
 
+def crypto_event_near_spot(e: dict) -> Optional[float]:
+    """NEAR SPOT: the distance from the crypto event read `e`'s spot to its nearer strike (a
+    fraction of spot) when that is under CRYPTO_EVENT_NEAR_PCT, else None -- the rule off
+    (CRYPTO_EVENT_NEAR_PCT <= 0) or the strike far enough. A spot or strike it cannot read
+    reads 0.0: near (fails closed)."""
+    if CRYPTO_EVENT_NEAR_PCT <= 0:
+        return None
+    try:
+        sp = float(e.get("spot"))
+        ks = [float(k) for k in (e.get("lo"), e.get("hi")) if k is not None]
+    except (TypeError, ValueError):
+        return 0.0
+    if not ks or not math.isfinite(sp) or sp <= 0 or not all(math.isfinite(k) for k in ks):
+        return 0.0
+    d = min(abs(k / sp - 1.0) for k in ks)
+    return d if d < CRYPTO_EVENT_NEAR_PCT else None
+
+
 def crypto_event_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
                       ext_ask: Optional[float]
                       ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
@@ -24893,6 +24927,14 @@ def crypto_event_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     if age > CRYPTO_EVENT_TTL_SECS:
         return (f"{e.get('asset')} spot is {age:.0f}s old",
                 {"reason": "stale", "age_s": round(age)}, None)
+    near = crypto_event_near_spot(e)
+    if near is not None:
+        # NEAR SPOT (Jack 2026-12-05): a strike within CRYPTO_EVENT_NEAR_PCT of spot stands aside
+        ks = "/".join(f"{float(k):g}" for k in (e.get("lo"), e.get("hi")) if k is not None) or "?"
+        return (f"{e.get('asset')} strike {ks} within {100 * CRYPTO_EVENT_NEAR_PCT:g}% of spot "
+                f"{e.get('spot')} ({100 * near:.1f}% away)",
+                {"reason": "near_spot", "dist_pct": round(100 * near, 2), "spot": e.get("spot"),
+                 "near_pct": 100 * CRYPTO_EVENT_NEAR_PCT}, None)
     hold = e.get("hold_until")
     asset_hold = ((snap.get("assets") or {}).get(e.get("asset")) or {}).get("hold_until")
     hold = max(float(hold or 0.0), float(asset_hold or 0.0))
@@ -55052,6 +55094,10 @@ class IncentiveMarketMaker:
             threading.Thread(target=_mort_fair_refresh, daemon=True,
                              name="mort-fair").start()
         if CRYPTO_EVENT_FAIR and CRYPTO_OPEN and not once:
+            log(f"{self.tag} crypto NEAR SPOT (2026-12-05): "
+                + (f"a KX*EVENT strike within {100 * CRYPTO_EVENT_NEAR_PCT:g}% of its coin's spot "
+                   f"stands aside, both sides (IMM_CRYPTO_EVENT_NEAR_PCT=0 turns it off)"
+                   if CRYPTO_EVENT_NEAR_PCT > 0 else "off (IMM_CRYPTO_EVENT_NEAR_PCT=0)"))
             # crypto event fair refresher (2026-11-13): market lists every
             # 10 min, sigma hourly, spots every CRYPTO_EVENT_REFRESH_SECS; the
             # gate reads _crypto_event_state. A failed spot leaves its spot_ts
