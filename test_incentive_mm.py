@@ -54266,6 +54266,39 @@ class TestFairHoldPull(unittest.TestCase):
         self.assertFalse(self.bot.fair_held(self.ETH, self.now))
         self.assertFalse(self.bot.fair_held(self.OTHER, self.now))
 
+    def test_per_strike_hold_pulls_only_the_strikes_the_jump_can_reprice(self):
+        # PER-STRIKE HOLD (Jack 2026-12-05): BTC1 $110k on a $65k spot (fair ~0c) keeps
+        # quoting through BTC's hold; BTC2 at the money ($65k) is pulled, as before
+        self._snaps(btc_hold=self.now + 300)
+        mk = imm._crypto_event_state["snap"]["markets"]
+        for t, lo in ((self.BTC1, 110000.0), (self.BTC2, 65000.0)):
+            mk[t] = {"asset": "BTC", "kind": "greater", "lo": lo, "hi": None, "p": 0.5,
+                     "p_lo": 0.45, "p_hi": 0.55, "spot": 65000.0, "spot_ts": self.now - 5.0,
+                     "sigma": 0.02, "t_days": 5.0, "hold_until": self.now + 300}
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            self.bot._fair_hold_pull(self.now)
+        self.assertEqual(self._pulled(), sorted([f"{self.BTC2}-bid", f"{self.BTC2}-ask", "new-btc"]))
+        self.assertFalse(self.bot.fair_held(self.BTC1, self.now))
+        self.assertTrue(self.bot.fair_held(self.BTC2, self.now))
+        self.assertTrue(any("per strike: 1 quoted strike(s) held, 1 keep quoting" in x for x in lines),
+                        lines)
+        rec, = [r for n, r in self.recs if n == "fair_hold"]
+        self.assertEqual((rec["ev"], rec["orders"], rec["markets"]), ("pull", 3, 1))
+        # the switch off: the whole coin, as before
+        self.cancelled.clear()
+        with mock.patch.object(imm, "CRYPTO_EVENT_STRIKE_HOLD", False):
+            self.bot._fhp_cache = None
+            self.assertTrue(self.bot.fair_held(self.BTC1, self.now))
+            self.bot._fair_hold_pull(self.now + 20.0)
+        self.assertEqual(self._pulled(), sorted([f"{self.BTC1}-bid", f"{self.BTC1}-ask"]))
+        # a stale BTC read takes the whole coin off, the far strike too
+        self._snaps(btc_hold=None)
+        imm._crypto_event_state["snap"]["assets"]["BTC"]["spot_ts"] = self.now - imm.CRYPTO_EVENT_TTL_SECS - 10
+        imm._crypto_event_state["snap"]["markets"][self.BTC1] = dict(
+            mk[self.BTC1], spot_ts=self.now - imm.CRYPTO_EVENT_TTL_SECS - 10, hold_until=None)
+        self.assertTrue(self.bot.fair_held(self.BTC1, self.now))
+
     def test_once_an_episode_then_only_what_rests_again(self):
         self._snaps(btc_hold=self.now + 300)
         self.bot._fair_hold_pull(self.now)
@@ -54416,6 +54449,57 @@ class TestCryptoEventFair(unittest.TestCase):
         with mock.patch.object(imm, "CRYPTO_EVENT_TOL_CENTS", 70):
             self._snap(t)
             self.assertEqual(r(b=None, a=None), "decided")
+
+    # ---- PER-STRIKE HOLD (Jack 2026-12-05: "Yes, build it", on "why go dark at all if fair
+    # reprices in realtime?" -- BTC's holds kept its 85 listed strikes, $55-78k on a $41.9k
+    # spot with fairs under 2c, dark 37% of the time from 10:30Z)
+    def _far(self, t, lo=110000.0, spot=68238.6, sigma=0.0211, asset_hold=None, spot_age=5.0):
+        now = time.time()
+        imm._crypto_event_state["snap"] = {
+            "checked_ts": now,
+            "assets": {"BTC": {"spot": spot, "hold_until": asset_hold}},
+            "markets": {t: {"asset": "BTC", "kind": "greater", "lo": lo, "hi": None, "p": 0.0002,
+                            "p_lo": 0.0, "p_hi": 0.001, "spot": spot, "spot_ts": now - spot_age,
+                            "sigma": sigma, "t_days": 40.0, "hold_until": asset_hold}}}
+        self.addCleanup(imm._crypto_event_state.update, snap=None)
+
+    def test_per_strike_hold_a_strike_its_coins_jump_cannot_reprice_keeps_quoting(self):
+        t, _d = self._t()
+        now = time.time()
+        self._far(t, asset_hold=now + 300)                 # $110k on $68.2k, 40 days: ~0c
+        sens = imm.crypto_event_hold_sens(t, imm._crypto_event_state["snap"]["markets"][t])
+        self.assertLess(sens, 0.1)
+        why, inputs, caps = imm.crypto_event_gate(t, now, 1, 50)
+        self.assertEqual((why, caps), ("", (None, 3)))     # off the fresh read: ask >= 0.1 + 2
+        self.assertAlmostEqual(inputs["hold_spared"], round(sens, 3))
+        self.assertTrue(imm.crypto_event_hold_spares(t, now))
+        # a strike near the money (the fixture's $71.5k on $68.2k, 31c) sits the hold out
+        self._snap(t, asset_hold=now + 300)
+        self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[1]["reason"], "jump_hold")
+        self.assertGreater(imm.crypto_event_hold_sens(t, imm._crypto_event_state["snap"]["markets"][t]),
+                           imm.CRYPTO_EVENT_STRIKE_HOLD_CENTS)
+        self.assertFalse(imm.crypto_event_hold_spares(t, now))
+        # the coin keeps moving toward the strike: it joins the hold
+        self._far(t, spot=100000.0, asset_hold=now + 300)
+        self.assertEqual(imm.crypto_event_gate(t, now, 1, 50)[1]["reason"], "jump_hold")
+        # a bigger move knob reaches the far strike too
+        self._far(t, asset_hold=now + 300)
+        with mock.patch.object(imm, "CRYPTO_EVENT_STRIKE_HOLD_MOVE", 0.40):
+            self.assertEqual(imm.crypto_event_gate(t, now, 1, 50)[1]["reason"], "jump_hold")
+        self.assertEqual(imm.crypto_event_gate(t, now, 1, 50)[0], "")
+        # fails closed: unpriced (no sigma), a stale spot, the switch off
+        self._far(t, sigma=0.0, asset_hold=now + 300)
+        self.assertEqual(imm.crypto_event_gate(t, now, 1, 50)[1]["reason"], "jump_hold")
+        self._far(t, asset_hold=now + 300, spot_age=imm.CRYPTO_EVENT_TTL_SECS + 5)
+        self.assertEqual(imm.crypto_event_gate(t, now, 1, 50)[1]["reason"], "stale")
+        self.assertFalse(imm.crypto_event_hold_spares(t, now))
+        self._far(t, asset_hold=now + 300)
+        with mock.patch.object(imm, "CRYPTO_EVENT_STRIKE_HOLD", False):
+            self.assertEqual(imm.crypto_event_gate(t, now, 1, 50)[1]["reason"], "jump_hold")
+            self.assertFalse(imm.crypto_event_hold_spares(t, now))
+        # no hold: no "hold_spared" mark
+        self._far(t)
+        self.assertNotIn("hold_spared", imm.crypto_event_gate(t, now, 1, 50)[1])
 
     def _cycle(self, p=0.312, lo=0.241, hi=0.367, yes=(("0.05", "32000"),),
                no=(("0.08", "35150"),)):

@@ -17997,6 +17997,8 @@ _CONFIG_CODE_KNOBS = (
     "CRYPTO_EVENT_FAIR", "CRYPTO_EVENT_LEAD", "CRYPTO_EVENT_TOL_CENTS",
     "CRYPTO_EVENT_SPOT_BAND", "CRYPTO_EVENT_VOL_LO", "CRYPTO_EVENT_VOL_HI",
     "CRYPTO_EVENT_TTL_SECS", "CRYPTO_EVENT_JUMP_PCT", "CRYPTO_EVENT_JUMP_HOLD_SECS",
+    # per-strike jump hold (2026-12-05)
+    "CRYPTO_EVENT_STRIKE_HOLD", "CRYPTO_EVENT_STRIKE_HOLD_MOVE", "CRYPTO_EVENT_STRIKE_HOLD_CENTS",
     # upcoming programs (2026-11-12)
     "UPCOMING_ENABLE", "UPCOMING_REFRESH_SECS", "UPCOMING_RETRY_SECS",
     "UPCOMING_GRACE_SECS", "UPCOMING_MIN_GAP_SECS", "UPCOMING_VERIFY_HOURS",
@@ -24642,6 +24644,26 @@ CRYPTO_EVENT_JUMP_PCT = _env_float("IMM_CRYPTO_EVENT_JUMP_PCT", 0.015)
 # selloff held all four coins dark ~45 min (HYPE 42 of 43 min); was 600.
 # Jack 2026-12-04: 3 min (above); was 300.
 CRYPTO_EVENT_JUMP_HOLD_SECS = _env_int("IMM_CRYPTO_EVENT_JUMP_HOLD_SECS", 180)
+# PER-STRIKE HOLD (Jack 2026-12-05: "Yes, build it", on "why go dark at all if fair reprices
+#   in realtime?"). A coin's jump hold took EVERY one of its strikes off. The fair re-reads spot
+#   every CRYPTO_EVENT_REFRESH_SECS, but an order only moves when the cycle comes back to its
+#   strike (a median 42 s, 58 s at p90 on 12/05), and the hold covers that gap; a strike whose
+#   fair the move cannot shift has no gap to cover. Now, in its coin's jump hold, a strike stands
+#   aside only if a further CRYPTO_EVENT_STRIKE_HOLD_MOVE (3%) move of the coin either way would
+#   shift its model fair by CRYPTO_EVENT_STRIKE_HOLD_CENTS (2c) or more (a 9-point grid over spot
+#   x (1 +- 3%) at the read's spot, sigma and time left); the rest keep quoting off the fresh read
+#   and the band check, every cycle. As the coin keeps moving toward a strike its sensitivity
+#   rises and it joins the hold. A stale spot, a strike the model cannot price, and the switch
+#   off still take the whole coin off (fails closed). The FAIR HOLD PULL and fair_held make the
+#   same call. Why: 12/05 BTC slid $43.3k -> $41.4k; its holds kept all 85 listed strikes ($55-78k,
+#   fairs under 2c) dark 37% of the time from 10:30Z, with no 2c one-minute fair move on any of
+#   them in 12 h (Kraken 1-min replay). This rule replayed from 10:30Z: dark strike-minutes
+#   20,057 -> 9,534 (BTC -100%, ETH -53%, SOL -66%, HYPE -14%), no 2c one-minute move on a strike
+#   it let quote, and 57 of the 64 strikes the holds alone kept under $1 released.
+#   IMM_CRYPTO_EVENT_STRIKE_HOLD=0: the whole coin stands aside, as before.
+CRYPTO_EVENT_STRIKE_HOLD = os.environ.get("IMM_CRYPTO_EVENT_STRIKE_HOLD", "1").strip() != "0"
+CRYPTO_EVENT_STRIKE_HOLD_MOVE = _env_float("IMM_CRYPTO_EVENT_STRIKE_HOLD_MOVE", 0.03)
+CRYPTO_EVENT_STRIKE_HOLD_CENTS = _env_float("IMM_CRYPTO_EVENT_STRIKE_HOLD_CENTS", 2.0)
 CRYPTO_EVENT_FAIR_FILE = os.environ.get(
     "IMM_CRYPTO_EVENT_FAIR_FILE", os.path.join(STATUS_DIR, "crypto_event_fair.json"))
 _CRYPTO_EVENT_RE = re.compile(r"^KX(" + "|".join(_CRYPTO_ASSETS) + r")EVENT$")
@@ -24742,6 +24764,58 @@ def crypto_event_series(series: str) -> bool:
         and crypto_open_series(series)
 
 
+_cev_sens_cache: Dict[str, Tuple[tuple, Optional[float]]] = {}
+
+
+def crypto_event_hold_sens(ticker: str, e: dict) -> Optional[float]:
+    """PER-STRIKE HOLD: the most a further CRYPTO_EVENT_STRIKE_HOLD_MOVE move of the coin
+    either way shifts `ticker`'s model fair, in cents (a 9-point grid), off its crypto event
+    read `e`; None when it cannot be priced (the strike then sits out the hold: fails closed).
+    Cached per read (spot, sigma, time left)."""
+    key = (e.get("spot"), e.get("sigma"), e.get("t_days"), e.get("kind"), e.get("lo"), e.get("hi"),
+           CRYPTO_EVENT_STRIKE_HOLD_MOVE)
+    c = _cev_sens_cache.get(ticker)
+    if c is not None and c[0] == key:
+        return c[1]
+    sens: Optional[float] = None
+    try:
+        import crypto_event_fair as _cef
+        kind, lo, hi = e.get("kind"), e.get("lo"), e.get("hi")
+        sp, sg, td = float(e["spot"]), float(e["sigma"]), float(e["t_days"])
+        if kind and sp > 0 and sg > 0 and td >= 0:
+            p0 = _cef.shape_prob(kind, lo, hi, sp, sg, td)
+            m = CRYPTO_EVENT_STRIKE_HOLD_MOVE
+            sens = 100.0 * max(abs(_cef.shape_prob(kind, lo, hi, sp * (1.0 + m * k / 4.0), sg, td) - p0)
+                               for k in range(-4, 5))
+            if not math.isfinite(sens):
+                sens = None
+    except Exception:  # noqa: BLE001 -- unpriced: held
+        sens = None
+    if len(_cev_sens_cache) > 20000:
+        _cev_sens_cache.clear()
+    _cev_sens_cache[ticker] = (key, sens)
+    return sens
+
+
+def crypto_event_hold_spares(ticker: str, now_ts: float) -> bool:
+    """PER-STRIKE HOLD: True while `ticker` keeps quoting through its coin's jump hold -- the
+    switch on, its read priced and fresh (a stale spot takes the whole coin off), and a further
+    CRYPTO_EVENT_STRIKE_HOLD_MOVE move unable to shift its fair CRYPTO_EVENT_STRIKE_HOLD_CENTS."""
+    if not CRYPTO_EVENT_STRIKE_HOLD:
+        return False
+    snap = _crypto_event_state.get("snap") if CRYPTO_EVENT_FAIR else None
+    e = ((snap or {}).get("markets") or {}).get(ticker)
+    if not isinstance(e, dict) or e.get("err") or e.get("p") is None:
+        return False
+    try:
+        if now_ts - float(e.get("spot_ts") or 0.0) > CRYPTO_EVENT_TTL_SECS:
+            return False
+    except (TypeError, ValueError):
+        return False
+    sens = crypto_event_hold_sens(ticker, e)
+    return sens is not None and sens < CRYPTO_EVENT_STRIKE_HOLD_CENTS
+
+
 def crypto_event_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
                       ext_ask: Optional[float]
                       ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
@@ -24767,14 +24841,21 @@ def crypto_event_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     hold = e.get("hold_until")
     asset_hold = ((snap.get("assets") or {}).get(e.get("asset")) or {}).get("hold_until")
     hold = max(float(hold or 0.0), float(asset_hold or 0.0))
+    spared_ = None
     if hold > now_ts:
-        return (f"{e.get('asset')} jump hold ({(hold - now_ts) / 60:.0f}m left)",
-                {"reason": "jump_hold", "left_s": round(hold - now_ts)}, None)
+        # PER-STRIKE HOLD (Jack 2026-12-05): only a strike a further move can reprice sits it out
+        if crypto_event_hold_spares(ticker, now_ts):
+            spared_ = crypto_event_hold_sens(ticker, e)
+        else:
+            return (f"{e.get('asset')} jump hold ({(hold - now_ts) / 60:.0f}m left)",
+                    {"reason": "jump_hold", "left_s": round(hold - now_ts)}, None)
     fair = float(e["p"]) * 100.0
     lo_c, hi_c = float(e["p_lo"]) * 100.0, float(e["p_hi"]) * 100.0
     inputs = {"fair": round(fair, 2), "band": [round(lo_c, 2), round(hi_c, 2)],
               "spot": e.get("spot"), "sigma": e.get("sigma"), "t_days": e.get("t_days"),
               "tol": CRYPTO_EVENT_TOL_CENTS}
+    if spared_ is not None:
+        inputs["hold_spared"] = round(spared_, 3)    # quoting through its coin's jump hold
     bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, lo_c, CRYPTO_EVENT_TOL_CENTS, hi_c)
     wave = pvd_entry(ticker) is not None
     fights = ""
@@ -38744,7 +38825,10 @@ class IncentiveMarketMaker:
         if not holds:
             return False
         u = fair_underlying_of(ticker)
-        return u is not None and u in holds
+        if u is None or u not in holds:
+            return False
+        # PER-STRIKE HOLD (2026-12-05): a coin's strike its jump cannot reprice keeps quoting
+        return not (u.startswith("crypto ") and crypto_event_hold_spares(ticker, now_ts))
 
     def _fair_hold_pull(self, now_ts: float) -> None:
         """FAIR HOLD PULL, at the feed's look: every order on a live-fair
@@ -38776,9 +38860,18 @@ class IncentiveMarketMaker:
                     return
                 pull.setdefault(u, []).append((tk, o))
 
+            spared: Dict[str, Set[str]] = {}
+
+            def spare(u: str, tk: str) -> bool:
+                # PER-STRIKE HOLD (2026-12-05): a crypto strike its coin's jump cannot reprice
+                if u.startswith("crypto ") and crypto_event_hold_spares(tk, now_ts):
+                    spared.setdefault(u, set()).add(tk)
+                    return True
+                return False
+
             for tk, lst in self._resting_view.items():
                 u = fair_underlying_of(tk)
-                if u is None or u not in holds:
+                if u is None or u not in holds or spare(u, tk):
                     continue
                 for o in lst:
                     in_view.add(str(o.get("order_id") or ""))
@@ -38794,7 +38887,7 @@ class IncentiveMarketMaker:
                 if not l_t or l_rem <= 0:
                     continue
                 u = fair_underlying_of(l_t)
-                if u is None or u not in holds:
+                if u is None or u not in holds or spare(u, l_t):
                     continue
                 l_px = led.get("yes_price_exact")
                 take(u, l_t, {"order_id": l_oid,
@@ -38806,6 +38899,12 @@ class IncentiveMarketMaker:
             for u in new:
                 self._fhp_ep[u] = {"at": now_ts, "why": holds[u]}
                 st["episodes"] += 1
+                if u.startswith("crypto ") and CRYPTO_EVENT_STRIKE_HOLD:
+                    n_sp = len(spared.get(u, ()))
+                    n_held = len({tk for tk, _o in pull.get(u, [])})
+                    log(f"{self.tag} fair hold: {u} ({holds[u]}) -- per strike: {n_held} quoted "
+                        f"strike(s) held, {n_sp} keep quoting (a {CRYPTO_EVENT_STRIKE_HOLD_MOVE:.0%} "
+                        f"move shifts their fair under {CRYPTO_EVENT_STRIKE_HOLD_CENTS:g}c)")
             for u, lst in pull.items():
                 ep = self._fhp_ep.setdefault(u, {"at": now_ts, "why": holds[u]})
                 first = u in new
