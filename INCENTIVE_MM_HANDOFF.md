@@ -11541,3 +11541,34 @@ Review R-261203-01, Jack 2026-12-04: "Yes, do those".
 - **Effect:** standard blocklist semantics (`<series>-`). Nothing changes today: neither was ever quoted, and each has one open event, to 2027-01-02.
 - **Test:** test_imm_scan_graduates `CutSeriesTests.test_the_mcdonalds_prices_join_the_food_cut`.
 - **Undo:** remove the two names.
+
+### 2026-12-05 — awards: half size for the 2 days before a reveal, out at 00:00 ET on the reveal day
+
+Jack 2026-12-05: "quote at half the previous size, within 2 days of reveal for awards (golden globe, critics choice, grammys, etc)". This answered "Two days before the reveal, that risk is at its highest" in the KXGGNOM-CACTO26 explanation. Then, on whether half size should replace the day the 1-day stand-down kept dark: "yes, half size until 00:00 ET reveal day".
+
+- **Before:** full size until 00:00 ET the day before the reveal day, then out (`AWARDS_PRE_EVENT_DAYS` = 1, since 11/06).
+- **Now:** full size until 2 days before the reveal day, half size for those 2 days, out at 00:00 ET of the reveal day.
+  - `AWARDS_PRE_EVENT_DAYS` = 0, so the stand-down's cutoff is the reveal start itself.
+  - A start off Kalshi's dates keeps a 1-day stop (`AWARDS_KALSHI_DATED_MIN_DAYS`). That case is no reveal on file in a family that is not table-only; none exist at the defaults. Kalshi's end-of-day expiration sits after a ceremony, so 0 days would quote through it.
+- **Half size:** `awards_reveal_size_mult(ticker)` returns `AWARDS_REVEAL_SIZE_MULT` (0.5) for an award market from `AWARDS_REVEAL_DAYS` (2) before its current reveal's start (00:00 ET of the reveal day), else 1.0.
+  - An award market is any market whose series runs the awards rule set (`pre_event_days` set). That covers AWARDS_SERIES, the families that clone them, and the Kalshi-tag members.
+  - The reveal is the one the stand-down reads: the hand table first, else the family's earliest row for the show.
+  - An event with a reveal sequence halves before each reveal.
+- **Where:** it multiplies `_market_size_mult`, so the quote loop, estimator probe, floor projection, collateral reservation and placement guard all see the half ladder.
+  - It composes with the family, hour, near-cliff and yield sizes: half of whatever would have rested.
+  - The position cap and skew knees are unchanged.
+- **Dates:**
+  - Golden Globe nominations (KXGGNOM-*26) and the KXGGWINNER-*27 rows (reveal Mon Dec 7, 5 AM PT): half from 00:00 ET Sat Dec 5, out 00:00 ET Mon Dec 7. Under the old rule they were out at 00:00 ET Sun Dec 6.
+  - The Game Awards rows (Dec 10): half from 00:00 ET Tue Dec 8, out 00:00 ET Thu Dec 10.
+  - The Oscar shortlists (Dec 15): half from 00:00 ET Sun Dec 13, out 00:00 ET Tue Dec 15.
+  - Ceremony rows (Grammys Feb 7) now stop at 00:00 ET on the ceremony day.
+- **Floor projection:** reads the factor at the live hour. In the hours just before a window opens, it still projects full size over the part of the window it covers. The error keeps a market in; it never drops one.
+- **Tests:**
+  - test_incentive_mm `TestAwardsRevealHalfSize`.
+  - The awards cutoff tests (TestScreen, TestAwardsByKalshiTag, TestOscarsWinnersBand, the CMA test) now expect the reveal-day stop. `test_award_shows_five_per_event_and_one_day_stand_down` is renamed `..._reveal_day_stand_down`.
+- **Off / back:**
+  - `IMM_AWARDS_REVEAL_SIZE_MULT=1` (or 0) drops the half size.
+  - `IMM_AWARDS_PRE_EVENT_DAYS=1` brings back the day-before stop.
+  - Both together restore the rule before 12/05.
+  - `IMM_AWARDS_REVEAL_DAYS` sets the window.
+  - Any of these takes a task-level restart.

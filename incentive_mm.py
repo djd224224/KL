@@ -17666,6 +17666,8 @@ _CONFIG_CODE_KNOBS = (
     "SHIPPING_STEP_SERIES", "SHIPPING_NIGHT_HOLD_SERIES", "SHIPPING_NIGHT_HOLD_ET",
     "AWARDS_SERIES", "AWARDS_PRE_EVENT_DAYS", "AWARDS_EVENT_DATES",
     "AWARDS_TABLE_ONLY_SERIES",
+    # awards at half size in the 2 days before a reveal (2026-12-05)
+    "AWARDS_REVEAL_SIZE_MULT", "AWARDS_REVEAL_DAYS", "AWARDS_KALSHI_DATED_MIN_DAYS",
     # awards by Kalshi tag (2026-10-12)
     "AWARDS_AUTO", "AWARDS_AUTO_EVENT_TOP_N", "AWARDS_EXCLUDE",
     # graduate families by Kalshi metadata (2026-10-12)
@@ -28825,13 +28827,18 @@ def auction_event_date(event_ticker: str) -> Optional[datetime]:
 #      04:59Z, VMAs 09-28 03:59Z, National Book Awards 11-19 04:59Z) or the
 #      day after the announcement (Golden Globe nominations 12-09 15:00Z).
 #      A Dec 31 expiration is the placeholder shape and reads as unknown.
-# cutoff = start - AWARDS_PRE_EVENT_DAYS. 1 day since 2026-11-06 (Jack:
-# "adjust to 1 day pre-nomination stand down, since now i have more risk
-# controls in place"). A table row's start is 00:00 ET of the announcement
-# day, so the stand-down begins 00:00 ET the day BEFORE it: Grammy
-# nominations Mon Nov 16 (7:45 AM ET) -> out Sun Nov 15 00:00 ET; an
-# end-of-day expiration (a ceremony evening) -> out at the end of the day
-# before. It was 15 days ("2 weeks" from an end-of-day expiration) from
+# cutoff = start - AWARDS_PRE_EVENT_DAYS. 0 days since 2026-12-05 (Jack:
+# "yes, half size until 00:00 ET reveal day", with the half size of the 2
+# days before it, AWARDS_REVEAL_SIZE_MULT): a table row's start is 00:00 ET
+# of the announcement day, so the stand-down begins then -- Golden Globe
+# nominations Mon Dec 7 (5:00 AM PT) -> out Mon Dec 7 00:00 ET. A start off
+# Kalshi's dates (no table row, a family that is not table-only: none at the
+# defaults) keeps at least AWARDS_KALSHI_DATED_MIN_DAYS (1): an end-of-day
+# expiration sits after the ceremony, so 0 days would quote through it.
+# 1 day from 2026-11-06 to 12-05 (Jack: "adjust to 1 day pre-nomination
+# stand down, since now i have more risk controls in place"): out 00:00 ET
+# the day BEFORE the announcement day (Grammy nominations Mon Nov 16, 7:45
+# AM ET -> out Sun Nov 15 00:00 ET). It was 15 days ("2 weeks" from an end-of-day expiration) from
 # 2026-10-23 (Jack: "award market stop quoting 2 weeks before") and 31
 # ("1 month") before that; the "-> out <date>" notes below were worked at
 # 31 or 15 days. The long windows hid one shape: an API start that sits
@@ -28948,7 +28955,8 @@ def auction_event_date(event_ticker: str) -> Optional[datetime]:
 #                       year's KXCMA-*27 waits for a row (its nominations).
 # Knobs: IMM_AWARDS_SERIES, IMM_AWARDS_PRE_EVENT_DAYS, IMM_AWARDS_EVENT_DATES
 # (replaces the WHOLE table), IMM_AWARDS_TABLE_ONLY_SERIES.
-AWARDS_PRE_EVENT_DAYS = _env_float("IMM_AWARDS_PRE_EVENT_DAYS", 1.0)
+AWARDS_PRE_EVENT_DAYS = _env_float("IMM_AWARDS_PRE_EVENT_DAYS", 0.0)
+AWARDS_KALSHI_DATED_MIN_DAYS = _env_float("IMM_AWARDS_KALSHI_DATED_MIN_DAYS", 1.0)
 AWARDS_SERIES = tuple(
     s.strip() for s in os.environ.get(
         "IMM_AWARDS_SERIES",
@@ -29324,6 +29332,71 @@ for _s in AWARDS_SERIES:
 SERIES_OVERRIDES[AWARDS_AUTO_PARENT] = SeriesOverride(
     safe_join=True, pre_event_days=AWARDS_PRE_EVENT_DAYS,
     pre_event_dates_only=True)
+
+
+# AWARDS: HALF SIZE IN THE LAST 2 DAYS BEFORE A REVEAL (Jack 2026-12-05:
+# "quote at half the previous size, within 2 days of reveal for awards
+# (golden globe, critics choice, grammys, etc)", on "Two days before the
+# reveal, that risk is at its highest"). An award market -- any market whose
+# series runs the awards rule set (pre_event_days set: AWARDS_SERIES, the
+# families that clone them, the Kalshi-tag members under AWARDS_AUTO_PARENT;
+# nothing else sets it) -- rests AWARDS_REVEAL_SIZE_MULT x the ladder it would
+# otherwise rest from AWARDS_REVEAL_DAYS before its current reveal's start
+# (00:00 ET of the reveal day, the stand-down's own anchor) until the
+# stand-down takes it out, AWARDS_PRE_EVENT_DAYS before that start -- 0 at
+# the defaults (Jack, the same day: "yes, half size until 00:00 ET reveal
+# day"), where the 1-day stand-down had kept the day before the reveal day
+# dark. So: full size until 2 days before the reveal day, half size for those
+# 2 days, out at 00:00 ET of the reveal day. The Golden Globe nominations
+# (Mon Dec 7): half size from 00:00 ET Sat Dec 5, out at 00:00 ET Mon Dec 7.
+# An event with more than one reveal halves before each
+# (awards_current_reveal: the first reveal whose ET day has not ended). The
+# reveal is the one the stand-down reads -- the hand table, else the family's
+# earliest row for the show (awards_family_default); a market with neither is
+# stood down already (fail closed), and one a non-table-only family would
+# date by Kalshi's occurrence (none at the defaults: every AWARDS_SERIES is
+# table-only) keeps its size, as the factor carries no market object.
+# Applied in _market_size_mult, so the quote loop, the estimator's probe and
+# floor projection, the collateral reservation and the placement guard all
+# see the half ladder; it multiplies whatever else applies (family, hour,
+# near-cliff, yield sizes): half of the size the market would have rested.
+# The floor projection reads it at the live hour, so in the hours just before
+# the window opens it still projects full size over the part of the window
+# it covers (the error keeps a market in, it never drops one).
+# IMM_AWARDS_REVEAL_SIZE_MULT=1 (or 0) switches the half size off;
+# IMM_AWARDS_REVEAL_DAYS sets the window; the rule before 2026-12-05 is both
+# that and IMM_AWARDS_PRE_EVENT_DAYS=1 (env => task-level restart).
+AWARDS_REVEAL_SIZE_MULT = max(0.0, _env_float("IMM_AWARDS_REVEAL_SIZE_MULT", 0.5))
+AWARDS_REVEAL_DAYS = max(0.0, _env_float("IMM_AWARDS_REVEAL_DAYS", 2.0))
+
+
+def awards_reveal_start(ticker: str, now_utc: Optional[datetime] = None) -> Optional[datetime]:
+    """The start of the reveal an award market (or event) stands down for, as
+    the stand-down reads it with no market object: its current reveal off the
+    hand table, else (a table-only family) the family's earliest row for the
+    show. None for a market outside the awards rule set or with no date."""
+    ov = SERIES_OVERRIDES.get(series_of(ticker))
+    if ov is None or ov.pre_event_days is None:
+        return None
+    now = now_utc or datetime.now(timezone.utc)
+    ev = event_ticker_of(ticker)
+    start = awards_event_start(ev, None, True, now.timestamp())
+    if start is None and ov.pre_event_dates_only:
+        start = awards_family_default(ev)
+    return start
+
+
+def awards_reveal_size_mult(ticker: str, now_utc: Optional[datetime] = None) -> float:
+    """AWARDS_REVEAL_SIZE_MULT for an award market from AWARDS_REVEAL_DAYS
+    before its reveal's start, else 1.0 (and 1.0 with the rule off)."""
+    if AWARDS_REVEAL_SIZE_MULT <= 0 or AWARDS_REVEAL_SIZE_MULT == 1.0 \
+            or AWARDS_REVEAL_DAYS <= 0:
+        return 1.0
+    now = now_utc or datetime.now(timezone.utc)
+    start = awards_reveal_start(ticker, now)
+    if start is None or now < start - timedelta(days=AWARDS_REVEAL_DAYS):
+        return 1.0
+    return AWARDS_REVEAL_SIZE_MULT
 # CRITICS CHOICE x2 (Jack 2026-10-07: "2x"). Six of the 8 TV categories
 # Kalshi listed late sat out on the floor: every in-band nominee shares its
 # $19.40/day with 26k-57k contracts already in the band, so the standard
@@ -30577,7 +30650,13 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"table, occurrence, expected expiration) -- standing it "
                         f"down (fail closed)")
         else:
-            pre = start - timedelta(days=ov.pre_event_days)
+            # a start off Kalshi's dates (no reveal on file, no family row:
+            # an end-of-day expiration can sit after the ceremony) keeps the
+            # 1-day minimum; a reveal on file stands down at its own day
+            _days = ov.pre_event_days
+            if not awards_reveals(event_ticker) and not ov.pre_event_dates_only:
+                _days = max(_days, AWARDS_KALSHI_DATED_MIN_DAYS)
+            pre = start - timedelta(days=_days)
             # KALSHI'S OCCURRENCE IS NOT THE REVEAL (2026-11-06, with the
             # 1-day rule). A table-only family is dated by verified rows,
             # never by Kalshi (Jack: two sources, not Kalshi's date), yet the
@@ -42052,7 +42131,9 @@ class IncentiveMarketMaker:
         mode. The one number each reader of the shape applies (estimator probe
         and floor projection, collateral reservation, quote loop, placement
         guard), so all of them see the ladder the quote loop rests. x1 in an
-        election night session (ENS_EVENTS: "1x base contracts")."""
+        election night session (ENS_EVENTS: "1x base contracts"). An award
+        market in the 2 days before its reveal rests half of the product
+        (awards_reveal_size_mult, 2026-12-05)."""
         if ens_ticker(ticker):
             return 1.0
         if home_x1(series_of(ticker)):          # (Zillow's PRE-RELEASE WINDOW: x1)
@@ -42063,7 +42144,8 @@ class IncentiveMarketMaker:
                     self._vercel_boost_mult(ticker), self._art_boost_mult(ticker))
                 * self._yield_size_mult(ticker)
                 * home_far_mult(ticker)            # (a Zillow far month: THE FAR MONTHS)
-                * album_pre_release_mult(ticker))  # (FIRST-WEEK STREAMS BEFORE RELEASE)
+                * album_pre_release_mult(ticker)   # (FIRST-WEEK STREAMS BEFORE RELEASE)
+                * awards_reveal_size_mult(ticker))  # (AWARDS: HALF SIZE BEFORE A REVEAL)
 
     def _yield_size_verdict(self, meta: "MarketMeta", now_ts: float) -> None:
         """Arm / keep / drop the yield size mode on this refresh's estimate.

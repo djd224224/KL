@@ -2183,7 +2183,7 @@ class TestScreen(unittest.TestCase):
                 imm.ensure_family_override(s)
                 ov = imm.series_override(s)
                 self.assertEqual((ov.pre_event_days, ov.pre_event_dates_only, ov.safe_join),
-                                 (1.0, True, True), s)
+                                 (0.0, True, True), s)
                 # x2 on the family (Jack 2026-10-07: "2x"), x3 from
                 # 2026-11-29 ("adjust to 2x and 3x", after a few hours at
                 # x4), x2 then x1 on 2026-11-30, caps with it
@@ -2191,10 +2191,11 @@ class TestScreen(unittest.TestCase):
                 self.assertEqual(imm.applied_mention_mult(s), 1.0, s)
                 self.assertEqual(imm.series_max_position(s),
                                  1.0 * imm.MAX_POSITION_CONTRACTS, s)
-                # every category out Dec 3: the crafts' Nov 23 shortlist is
-                # past (wall clock: this runs after 2026-11-24), so they sit on
-                # their Dec 4 nominations with the rest (2026-11-27)
-                want = utc(2026, 12, 3, 5, 0)
+                # every category out Dec 4 00:00 ET (Dec 3 at the 1-day rule,
+                # to 2026-12-05): the crafts' Nov 23 shortlist is past (wall
+                # clock: this runs after 2026-11-24), so they sit on their
+                # Dec 4 nominations with the rest (2026-11-27)
+                want = utc(2026, 12, 4, 5, 0)
                 self.assertEqual(imm.apply_series_cutoff_adjustments(
                     s, f"{s}-27", None, close_time=None, market=place), want, s)
             self.assertEqual(imm.awards_event_start("KXCRITICSCOMEDY-27", place),
@@ -2205,7 +2206,7 @@ class TestScreen(unittest.TestCase):
                              [utc(2026, 11, 23, 5, 0), utc(2026, 12, 4, 5, 0)])
             # a category Kalshi adds later (2026-10-07, "also resolve issues
             # like this going forward"): the family's EARLIEST row for the
-            # show -- the crafts' Nov 23 -> out Nov 22 -- recorded as a config
+            # show -- the crafts' Nov 23 -> out Nov 23 -- recorded as a config
             # gap; next year's show has no row at all -> stood down
             imm.ensure_family_override("KXCRITICSSONG")
             for ev in ("KXCRITICSSONG-27", "KXCRITICSPIC-28"):
@@ -2215,7 +2216,7 @@ class TestScreen(unittest.TestCase):
                              utc(2026, 11, 23, 5, 0))
             self.assertEqual(imm.apply_series_cutoff_adjustments(
                 "KXCRITICSSONG", "KXCRITICSSONG-27", None, close_time=None,
-                market=place), utc(2026, 11, 22, 5, 0))
+                market=place), utc(2026, 11, 23, 5, 0))
             self.assertIn("family's earliest date",
                           imm._config_gaps["KXCRITICSSONG-27"]["msg"])
             self.assertIsNone(imm.awards_family_default("KXCRITICSPIC-28"))
@@ -2285,23 +2286,24 @@ class TestScreen(unittest.TestCase):
                 imm.ensure_family_override(s)
                 ov = imm.series_override(s)
                 self.assertEqual((ov.pre_event_days, ov.pre_event_dates_only, ov.safe_join),
-                                 (1.0, True, True), s)
+                                 (0.0, True, True), s)
             # the Critics family's size rides along on its parent (x1 since
             # 2026-11-30; x3 11/29, x2 from 10/07)
             self.assertEqual(imm.series_override("KXCRITICSCHOICENOM").size_mult, 1.0)
             for c in crafts + rest:
                 ev = f"KXCRITICSCHOICENOM-{c}27"
-                # the crafts' Nov 23 shortlist is past (wall clock): Dec 4
-                want = utc(2026, 12, 3, 5, 0)
+                # the crafts' Nov 23 shortlist is past (wall clock): out on
+                # their Dec 4 reveal day
+                want = utc(2026, 12, 4, 5, 0)
                 self.assertEqual(imm.apply_series_cutoff_adjustments(
                     "KXCRITICSCHOICENOM", ev, None, close_time=None,
                     market=ccn), want, ev)
                 self.assertNotIn(ev, imm._config_gaps, ev)
             for s in grammy:
-                # nominations Mon Nov 16 -> out Nov 15, not Kalshi's Nov 2
+                # nominations Mon Nov 16 -> out Nov 16 00:00 ET, not Kalshi's Nov 2
                 self.assertEqual(imm.apply_series_cutoff_adjustments(
                     s, f"{s}-69", None, close_time=None, market=grn),
-                    utc(2026, 11, 15, 5, 0), s)
+                    utc(2026, 11, 16, 5, 0), s)
                 # no "no usable date" gap; the past-reveal one once the Nov 16
                 # nominations' settling days are over (wall clock; 2026-11-27)
                 g = imm._config_gaps.get(f"{s}-69")
@@ -2317,7 +2319,7 @@ class TestScreen(unittest.TestCase):
                              utc(2026, 11, 23, 5, 0))
             self.assertEqual(imm.apply_series_cutoff_adjustments(
                 "KXCRITICSCHOICENOM", "KXCRITICSCHOICENOM-SONG27", None,
-                close_time=None, market=ccn), utc(2026, 11, 22, 5, 0))
+                close_time=None, market=ccn), utc(2026, 11, 23, 5, 0))
             self.assertIn("family's earliest date",
                           imm._config_gaps["KXCRITICSCHOICENOM-SONG27"]["msg"])
             self.assertIsNone(imm.awards_family_default("KXCRITICSCHOICENOM-PIC28"))
@@ -2328,7 +2330,7 @@ class TestScreen(unittest.TestCase):
             imm.ensure_family_override("KXGRAMMYNOMBPVA")
             self.assertEqual(imm.apply_series_cutoff_adjustments(
                 "KXGRAMMYNOMBPVA", "KXGRAMMYNOMBPVA-69", None, close_time=None,
-                market=grn), utc(2026, 11, 15, 5, 0))
+                market=grn), utc(2026, 11, 16, 5, 0))
             # no "no usable date" gap (the past-reveal one once the Nov 16
             # nominations' settling days are over: wall clock, 2026-11-27)
             g = imm._config_gaps.get("KXGRAMMYNOMBPVA-69")
@@ -2343,7 +2345,7 @@ class TestScreen(unittest.TestCase):
                 imm._release_guard_warned.discard(ev)
                 imm._config_gaps.pop(ev, None)
 
-    def test_award_shows_five_per_event_and_one_day_stand_down(self):
+    def test_award_shows_five_per_event_and_reveal_day_stand_down(self):
         # Jack 2026-09-25: "allowlist KXGGNOM, KXNATBOOKAWARDS, KXGRAMMY,
         # KXOSCAR, KXVMA. max 3 markets per event, and do not quote within
         # 1 month of when the event starts". Market objects as Kalshi served
@@ -2362,7 +2364,10 @@ class TestScreen(unittest.TestCase):
                "expected_expiration_time": "2026-11-19T04:59:00Z"}
         osc = {"expected_expiration_time": "2027-12-31T15:00:00Z",
                "close_time": "2027-12-31T15:00:00Z"}
-        self.assertEqual(imm.AWARDS_PRE_EVENT_DAYS, 1.0)
+        # out at 00:00 ET of the reveal day since 2026-12-05 (Jack: "yes, half
+        # size until 00:00 ET reveal day"); 1 day before it from 2026-11-06
+        self.assertEqual(imm.AWARDS_PRE_EVENT_DAYS, 0.0)
+        self.assertEqual(imm.AWARDS_KALSHI_DATED_MIN_DAYS, 1.0)
         # event start: the expiration (day after the announcement / end of
         # the ceremony day); a scheduled occurrence ahead of it wins; a
         # placeholder, a missing object or a table-only series -> None
@@ -2413,20 +2418,20 @@ class TestScreen(unittest.TestCase):
                          (("KXA*-27", utc(2027, 3, 14, 5, 0)),))
         with self.assertRaises(ValueError):
             imm._parse_awards_dates("KXA*-27=March 14")
-        # cutoff = start - 1 day (Jack 2026-11-06; 15 days from 2026-10-23,
-        # 31 before that), through
+        # cutoff = start, 00:00 ET of the reveal day (Jack 2026-12-05; 1 day
+        # from 2026-11-06, 15 days from 2026-10-23, 31 before that), through
         # the shared tightener (both
         # producers and the quote-gaps mirror pass the market object)
         for s, ev, m, want in (
-                # nominations Dec 7 -> out Dec 6 00:00 ET (the row)
-                ("KXGGNOM", "KXGGNOM-ANI26", gg, utc(2026, 12, 6, 5, 0)),
-                # nominations Nov 16 (out Nov 15, Nov 1 at 15 days), then the
-                # ceremony Feb 7 -> out Feb 6 00:00 ET from the end of the
-                # nominations' day (wall clock: this runs after 2026-11-17)
-                ("KXGRAMMY", "KXGRAMMY-BAMP69", gr, utc(2027, 2, 6, 5, 0)),
-                # finalists Oct 6 -> out Oct 5
+                # nominations Dec 7 -> out Dec 7 00:00 ET (the row)
+                ("KXGGNOM", "KXGGNOM-ANI26", gg, utc(2026, 12, 7, 5, 0)),
+                # nominations Nov 16, then the ceremony Feb 7 -> out Feb 7
+                # 00:00 ET from the end of the nominations' day (wall clock:
+                # this runs after 2026-11-17)
+                ("KXGRAMMY", "KXGRAMMY-BAMP69", gr, utc(2027, 2, 7, 5, 0)),
+                # finalists Oct 6 (past, the last reveal) -> out Oct 6
                 ("KXNATBOOKAWARDS", "KXNATBOOKAWARDS-FIC26", nba,
-                 utc(2026, 10, 5, 4, 0))):
+                 utc(2026, 10, 6, 4, 0))):
             self.assertEqual(imm.apply_series_cutoff_adjustments(
                 s, ev, None, close_time=None, market=m), want, s)
             # never loosens an earlier cutoff
@@ -2454,25 +2459,25 @@ class TestScreen(unittest.TestCase):
             imm._release_guard_warned.discard("KXNATBOOKAWARDS-FIC26")
             imm._config_gaps.pop("KXNATBOOKAWARDS-FIC26", None)
         # the Oscar family inherits KXOSCAR's guard set (table-only, 3/event,
-        # safe-join, 1d); KXOSCARMENTION is the mention family's and gets
+        # safe-join, 0d); KXOSCARMENTION is the mention family's and gets
         # neither the override nor the prefix cap
         for s in ("KXOSCARPIC", "KXOSCARINTLFILM", "KXOSCARMENTION"):
             imm.SERIES_OVERRIDES.pop(s, None)
         try:
             imm.ensure_family_override("KXOSCARPIC")
             ov = imm.series_override("KXOSCARPIC")
-            self.assertEqual(ov.pre_event_days, 1.0)
+            self.assertEqual(ov.pre_event_days, 0.0)
             self.assertTrue(ov.pre_event_dates_only)
             self.assertTrue(ov.safe_join)
-            # Best Picture: nominations Jan 21 -> out Jan 20; International
-            # Feature: shortlist Dec 15 -> out Dec 14
+            # Best Picture: nominations Jan 21 -> out Jan 21 00:00 ET;
+            # International Feature: shortlist Dec 15 -> out Dec 15 00:00 ET
             self.assertEqual(imm.apply_series_cutoff_adjustments(
                 "KXOSCARPIC", "KXOSCARPIC-27", None, close_time=None,
-                market=osc), utc(2027, 1, 20, 5, 0))
+                market=osc), utc(2027, 1, 21, 5, 0))
             imm.ensure_family_override("KXOSCARINTLFILM")
             self.assertEqual(imm.apply_series_cutoff_adjustments(
                 "KXOSCARINTLFILM", "KXOSCARINTLFILM-27", None,
-                close_time=None, market=osc), utc(2026, 12, 14, 5, 0))
+                close_time=None, market=osc), utc(2026, 12, 15, 5, 0))
             self.assertEqual(imm.apply_series_cutoff_adjustments(
                 "KXOSCARPIC", "KXOSCARPIC-28", None, close_time=None,
                 market=osc), imm.RELEASE_GUARD_UNKNOWN)
@@ -2487,7 +2492,7 @@ class TestScreen(unittest.TestCase):
         # expiration is the day after them, past a 1-day stand-down
         for s in ("KXGGNOM", "KXNATBOOKAWARDS", "KXGRAMMY", "KXVMA"):
             ov = imm.series_override(s)
-            self.assertEqual(ov.pre_event_days, 1.0, s)
+            self.assertEqual(ov.pre_event_days, 0.0, s)
             self.assertTrue(ov.pre_event_dates_only, s)
             self.assertTrue(ov.safe_join, s)
         # a SAG series filed under the Oscar prefix is blocked, not quoted
@@ -2594,7 +2599,7 @@ class TestScreen(unittest.TestCase):
                          "KXC-X27=2026-11-01+2027-01-10")
         self.assertIsNone(imm._row_spec(row, with_zone=False))
         self.assertIsNone(imm._row_spec(row, with_zone=True))
-        # the live table: the 69th winners quote from Nov 17 to Feb 6, the
+        # the live table: the 69th winners quote from Nov 17 to Feb 7, the
         # nomination series stay on their Nov 16 reveal
         self.assertEqual(imm.awards_reveals("KXGRAMMY-BAMA69"),
                          [utc(2026, 11, 16, 5, 0), utc(2027, 2, 7, 5, 0)])
@@ -2607,7 +2612,7 @@ class TestScreen(unittest.TestCase):
                   "close_time": "2027-12-31T15:00:00Z"}
         self.assertEqual(imm.apply_series_cutoff_adjustments(
             "KXGRAMMY", "KXGRAMMY-BAMA69", utc(2027, 2, 8, 4, 59), close_time=None,
-            market=grammy), utc(2027, 2, 6, 5, 0))
+            market=grammy), utc(2027, 2, 7, 5, 0))
         # an evaluated market past its last reveal logs a gap the family watch
         # researches -- unless Kalshi expires it within 2 days of that reveal
         # (the reveal decided it: the CMA show)
@@ -3242,7 +3247,7 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
         for ev in ("KXCMA-NAOTY26", "KXCMA-SOTY26"):
             self.assertEqual(imm.apply_series_cutoff_adjustments(
                 "KXCMA", ev, None, close_time=utc(2027, 11, 18, 15, 0), market=cma),
-                utc(2026, 11, 17, 5, 0), ev)          # Nov 18 00:00 ET - 1d
+                utc(2026, 11, 18, 5, 0), ev)          # Nov 18 00:00 ET (- 1d to 12/05)
         # next year's show has no row: stood down (Kalshi's dates are not
         # used), a config gap for the research
         ev27 = "KXCMA-NAOTY27"
@@ -3260,7 +3265,7 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
             imm._config_gaps.pop(ev27, None)
         ov = imm.series_override("KXCMA")
         self.assertEqual((ov.safe_join, ov.pre_event_days, ov.pre_event_dates_only),
-                         (True, 1.0, True))
+                         (True, 0.0, True))
         self.assertIsNone(ov.size_mult)
         self.assertEqual(imm.event_top_n_for("KXCMA"), 5)
         self.assertEqual(imm.event_top_n_for("KXCMAX"), 0)   # exact entry
@@ -35445,13 +35450,13 @@ class TestAwardsByKalshiTag(unittest.TestCase):
         self.assertEqual(imm.event_top_n_for("KXGRAMMYNOM"), 5)
         ov = imm.series_override("KXGRAMMYNOM")
         self.assertEqual((ov.pre_event_days, ov.pre_event_dates_only, ov.safe_join),
-                         (1.0, True, True))
+                         (0.0, True, True))
         for ev in ("KXGRAMMYNOM-69BPDGP", "KXGRAMMYNOM-69BDPR"):
-            # nominations Mon Nov 16 -> out Sun Nov 15 00:00 ET (Nov 1 at
-            # 15 days), not Kalshi's Nov 2
+            # nominations Mon Nov 16 -> out Mon Nov 16 00:00 ET (Sun Nov 15
+            # at 1 day, Nov 1 at 15 days), not Kalshi's Nov 2
             self.assertEqual(imm.apply_series_cutoff_adjustments(
                 "KXGRAMMYNOM", ev, None, close_time=None, market=self.GRN),
-                utc(2026, 11, 15, 5, 0), ev)
+                utc(2026, 11, 16, 5, 0), ev)
             # dated by the row: no "no usable date" gap. Past Nov 19 (wall
             # clock) a nominee market Kalshi still lists logs the past-reveal
             # gap instead (2026-11-27: a nominations series is decided by its
@@ -35467,7 +35472,7 @@ class TestAwardsByKalshiTag(unittest.TestCase):
             self.assertEqual(occ, utc(2026, 11, 2, 4, 59), ev)
             self.assertEqual(imm.apply_series_cutoff_adjustments(
                 "KXGRAMMYNOM", ev, occ, close_time=None, market=self.GRN),
-                utc(2026, 11, 15, 5, 0), ev)
+                utc(2026, 11, 16, 5, 0), ev)
             # ...but any other earlier cutoff (a hand start on file) stands,
             # and with no market object the occurrence stays (fail safe)
             hand = utc(2026, 11, 10, 12, 0)
@@ -35519,7 +35524,7 @@ class TestAwardsByKalshiTag(unittest.TestCase):
         self.assertIn("GRAMMY_WIN_SIZE_MULT", imm._CONFIG_CODE_KNOBS)
         win = imm.SERIES_OVERRIDES["KXGRAMMY"]
         self.assertEqual((win.size_mult, win.safe_join, win.pre_event_days,
-                          win.pre_event_dates_only), (3.0, True, 1.0, True))
+                          win.pre_event_dates_only), (3.0, True, 0.0, True))
         self.assertEqual(imm.event_top_n_for("KXGRAMMY"), 5)
         self._write(["KXGRAMAOTY", "KXGRAMBNA", "KXGRAMMYCOUNT", "KXGAMEAWARDS"])
         parent = imm.SERIES_OVERRIDES[imm.AWARDS_AUTO_PARENT]
@@ -35637,7 +35642,7 @@ class TestAwardsByKalshiTag(unittest.TestCase):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         nom = imm.SERIES_OVERRIDES["KXGGNOM"]          # no family size of its own at x1
         self.assertEqual((nom.size_mult, nom.safe_join, nom.pre_event_days,
-                          nom.pre_event_dates_only), (None, True, 1.0, True))
+                          nom.pre_event_dates_only), (None, True, 0.0, True))
         self.assertEqual(imm.event_top_n_for("KXGGNOM"), 5)
         self._write(["KXGGWINNER", "KXGAMEAWARDS"])
         parent = imm.SERIES_OVERRIDES[imm.AWARDS_AUTO_PARENT]
@@ -35748,15 +35753,15 @@ class TestAwardsByKalshiTag(unittest.TestCase):
             # a Grammy winner category at the winners' size (x3, 2026-11-25)
             size = imm.GRAMMY_WIN_SIZE_MULT if s == "KXGRAMAOTY" else None
             self.assertEqual((ov.pre_event_days, ov.pre_event_dates_only, ov.safe_join,
-                              ov.size_mult), (1.0, True, True, size), s)
+                              ov.size_mult), (0.0, True, True, size), s)
             self.assertEqual(imm.event_top_n_for(s), 5, s)
         # KXGRAMAOTY-69 (the 69th's Album of the Year winner): the Nov 16
-        # nominations are its first narrowing (out Nov 15), then the Feb 7
-        # ceremony (2026-11-18, REVEAL SEQUENCES) -> out Feb 6 from the end of
-        # the nominations' day (wall clock: this runs after 2026-11-17)
+        # nominations are its first narrowing (out Nov 16), then the Feb 7
+        # ceremony (2026-11-18, REVEAL SEQUENCES) -> out Feb 7 00:00 ET from
+        # the end of the nominations' day (wall clock: runs after 2026-11-17)
         self.assertEqual(imm.apply_series_cutoff_adjustments(
             "KXGRAMAOTY", "KXGRAMAOTY-69", None, close_time=None, market=self.AOTY),
-            utc(2027, 2, 6, 5, 0))
+            utc(2027, 2, 7, 5, 0))
         self.assertNotIn("KXGRAMAOTY-69", imm._config_gaps)
         # a show with no row stands down -- Kalshi's dates are not used --
         # and is a gap for the family watch's research
@@ -49672,6 +49677,138 @@ class TestHomeLeadOff(unittest.TestCase):
         self.assertEqual({px for s, px in self._orders(bot) if 1 < px < 99}, set())
 
 
+class TestAwardsRevealHalfSize(unittest.TestCase):
+    """Jack 2026-12-05: "quote at half the previous size, within 2 days of
+    reveal for awards (golden globe, critics choice, grammys, etc)", then "yes,
+    half size until 00:00 ET reveal day". An award market (its series runs the
+    awards rule set) rests half its ladder from 2 days before its reveal's
+    start (00:00 ET of the reveal day) until the stand-down takes it out at
+    that start (it was 1 day before it). Dates are passed explicitly or set
+    off the clock, so nothing here trips with time."""
+
+    def setUp(self):
+        for p in (mock.patch.object(imm, "AWARDS_DATES_EXTRA", []),
+                  mock.patch.object(imm, "AWARDS_REVEAL_SIZE_MULT", 0.5),
+                  mock.patch.object(imm, "AWARDS_REVEAL_DAYS", 2.0)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _table(self, spec):
+        return mock.patch.object(imm, "AWARDS_EVENT_DATES", imm._parse_awards_dates(spec))
+
+    def test_the_golden_globe_nominations_half_from_saturday_00_et(self):
+        t = "KXGGNOM-CACTO26-SROG"
+        m = imm.awards_reveal_size_mult
+        with self._table("KXGGNOM-*26=2026-12-07"):
+            # the reveal day starts 00:00 ET Mon Dec 7 = 05:00Z
+            self.assertEqual(imm.awards_reveal_start(t, utc(2026, 12, 4)), utc(2026, 12, 7, 5))
+            self.assertEqual(m(t, utc(2026, 12, 5, 4, 59)), 1.0)    # Fri 23:59 ET
+            self.assertEqual(m(t, utc(2026, 12, 5, 5, 0)), 0.5)     # Sat 00:00 ET
+            self.assertEqual(m(t, utc(2026, 12, 6, 4, 59)), 0.5)    # Sat 23:59 ET
+            self.assertEqual(m(t, utc(2026, 12, 7, 4, 59)), 0.5)    # Sun 23:59 ET
+            # ... and the stand-down takes it out at Mon 00:00 ET, the reveal
+            # day (Sun 00:00 ET at the 1-day rule)
+            self.assertEqual(imm.apply_series_cutoff_adjustments(
+                "KXGGNOM", "KXGGNOM-CACTO26", None), utc(2026, 12, 7, 5))
+            # the event ticker reads the same as its markets
+            self.assertEqual(m("KXGGNOM-CACTO26", utc(2026, 12, 5, 12)), 0.5)
+
+    def test_every_awards_family_not_other_markets(self):
+        now = utc(2027, 1, 2, 12)
+        with self._table("KXCRITICS-27=2027-01-04,KXGRAMMY-*69=2027-01-04,"
+                         "KXOSCAR-27=2027-01-04"):
+            for t in ("KXCRITICS-27-ACTO", "KXGRAMMY-AOTY69-TS", "KXOSCAR-27-PIC"):
+                self.assertEqual(imm.awards_reveal_size_mult(t, now), 0.5, t)
+            # not an award series: untouched whatever the table says
+            for t in ("KXHIGHNY-27JAN02-B40", "KXMLBNEXTTEAM-68GSPRINGER4-TOR"):
+                self.assertEqual(imm.awards_reveal_size_mult(t, now), 1.0, t)
+                self.assertIsNone(imm.awards_reveal_start(t, now))
+
+    def test_a_tag_member_and_a_category_on_its_familys_row(self):
+        tag = imm.SERIES_OVERRIDES[imm.AWARDS_AUTO_PARENT]
+        crit = imm.SERIES_OVERRIDES["KXCRITICS"]
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {"KXFAKEAWD": tag,
+                                                    "KXCRITICSFAKECAT": crit}), \
+                self._table("KXFAKEAWD-27=2027-01-04,KXCRITICSXYZ-27=2027-01-06"):
+            m = imm.awards_reveal_size_mult
+            self.assertEqual(m("KXFAKEAWD-27-X", utc(2027, 1, 2, 4, 59)), 1.0)
+            self.assertEqual(m("KXFAKEAWD-27-X", utc(2027, 1, 2, 5, 0)), 0.5)
+            # no row of its own: the family's earliest row for the show
+            self.assertEqual(imm.awards_reveal_start("KXCRITICSFAKECAT-27-Y", utc(2027, 1, 1)),
+                             utc(2027, 1, 6, 5))
+            self.assertEqual(m("KXCRITICSFAKECAT-27-Y", utc(2027, 1, 4, 4, 59)), 1.0)
+            self.assertEqual(m("KXCRITICSFAKECAT-27-Y", utc(2027, 1, 4, 5, 0)), 0.5)
+        # no date at all: size kept (the stand-down has it out already, fail closed)
+        with self._table(""):
+            self.assertIsNone(imm.awards_reveal_start("KXGGNOM-CACTO26-SROG", utc(2026, 12, 5, 12)))
+            self.assertEqual(imm.awards_reveal_size_mult("KXGGNOM-CACTO26-SROG",
+                                                         utc(2026, 12, 5, 12)), 1.0)
+
+    def test_a_kalshi_dated_start_keeps_the_1_day_stop(self):
+        # a family that is not table-only, with no row: Kalshi's end-of-day
+        # expiration (Feb 8 04:59Z, after a Feb 7 evening show) is the start,
+        # so it stays out 1 day before it; with a row, the reveal day
+        kd = imm.SeriesOverride(safe_join=True, pre_event_days=0.0,
+                                pre_event_dates_only=False)
+        m = {"occurrence_datetime": "2027-02-08T04:59:00Z",
+             "expected_expiration_time": "2027-02-08T04:59:00Z"}
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {"KXFAKEKD": kd}):
+            with self._table(""):
+                self.assertEqual(imm.apply_series_cutoff_adjustments(
+                    "KXFAKEKD", "KXFAKEKD-27", None, market=m), utc(2027, 2, 7, 4, 59))
+                with mock.patch.object(imm, "AWARDS_KALSHI_DATED_MIN_DAYS", 0.0):
+                    self.assertEqual(imm.apply_series_cutoff_adjustments(
+                        "KXFAKEKD", "KXFAKEKD-27", None, market=m), utc(2027, 2, 8, 4, 59))
+            with self._table("KXFAKEKD-27=2027-02-07"):
+                self.assertEqual(imm.apply_series_cutoff_adjustments(
+                    "KXFAKEKD", "KXFAKEKD-27", None, market=m), utc(2027, 2, 7, 5, 0))
+        self.assertIn("AWARDS_KALSHI_DATED_MIN_DAYS", imm._CONFIG_CODE_KNOBS)
+
+    def test_each_reveal_of_a_sequence(self):
+        t = "KXGGNOM-SEQ27-A"
+        m = imm.awards_reveal_size_mult
+        with self._table("KXGGNOM-SEQ27=2026-12-07+2027-01-10"):
+            self.assertEqual(m(t, utc(2026, 12, 5, 6)), 0.5)          # before the first
+            # the first reveal's ET day over (Tue 00:00 ET): the second is current
+            self.assertEqual(m(t, utc(2026, 12, 8, 5, 0)), 1.0)
+            self.assertEqual(m(t, utc(2027, 1, 8, 4, 59)), 1.0)
+            self.assertEqual(m(t, utc(2027, 1, 8, 5, 0)), 0.5)        # Fri Jan 8 00:00 ET
+
+    def test_the_knobs(self):
+        t, now = "KXGGNOM-CACTO26-SROG", utc(2026, 12, 5, 12)
+        with self._table("KXGGNOM-*26=2026-12-07"):
+            for k, v in (("AWARDS_REVEAL_SIZE_MULT", 1.0), ("AWARDS_REVEAL_SIZE_MULT", 0.0),
+                         ("AWARDS_REVEAL_DAYS", 0.0)):
+                with mock.patch.object(imm, k, v):
+                    self.assertEqual(imm.awards_reveal_size_mult(t, now), 1.0, (k, v))
+            with mock.patch.object(imm, "AWARDS_REVEAL_SIZE_MULT", 0.25):
+                self.assertEqual(imm.awards_reveal_size_mult(t, now), 0.25)
+            # a 3-day window opens Fri 00:00 ET
+            with mock.patch.object(imm, "AWARDS_REVEAL_DAYS", 3.0):
+                self.assertEqual(imm.awards_reveal_size_mult(t, utc(2026, 12, 4, 5)), 0.5)
+                self.assertEqual(imm.awards_reveal_size_mult(t, utc(2026, 12, 4, 4, 59)), 1.0)
+        for k in ("AWARDS_REVEAL_SIZE_MULT", "AWARDS_REVEAL_DAYS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+
+    def test_the_ladder_every_reader_applies_is_halved(self):
+        # set off the live clock: a reveal tomorrow (inside), one 4 days out (outside)
+        now = datetime.now(timezone.utc)
+        day = lambda n: (now.astimezone(imm.ET).date() + timedelta(days=n)).isoformat()
+        t, s = "KXGGNOM-HALF27-X", "KXGGNOM"
+        bot = IncentiveMarketMaker(client=None, live=False)
+        with self._table(f"KXGGNOM-HALF27={day(4)}"):
+            full = bot._market_size_mult(t)
+            self.assertEqual(imm.awards_reveal_size_mult(t), 1.0)
+        with self._table(f"KXGGNOM-HALF27={day(1)}"):
+            self.assertEqual(imm.awards_reveal_size_mult(t), 0.5)
+            self.assertAlmostEqual(bot._market_size_mult(t), 0.5 * full)
+            lv = imm.hour_scaled_levels(s, now, t)
+            self.assertEqual(imm.scale_levels(lv, bot._market_size_mult(t)),
+                             imm.scale_levels(lv, 0.5 * full))
+            with mock.patch.object(imm, "AWARDS_REVEAL_SIZE_MULT", 1.0):
+                self.assertAlmostEqual(bot._market_size_mult(t), full)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -53344,16 +53481,16 @@ class TestOscarsWinnersBand(unittest.TestCase):
         self.assertEqual((ov.price_min_cents, ov.price_max_cents), (1, 99))
         self.assertTrue(ov.safe_join)
         self.assertTrue(ov.pre_event_dates_only)
-        self.assertEqual(ov.pre_event_days, 1.0)
+        self.assertEqual(ov.pre_event_days, 0.0)
         self.assertEqual((imm.series_price_min("KXOSCARS"), imm.series_price_max("KXOSCARS")),
                          (1, 99))
         # no row has the -<CATEGORY>27 shape: the family's earliest -27 row,
-        # the Dec 15 shortlist, dates every category (out Dec 14 00:00 ET)
+        # the Dec 15 shortlist, dates every category (out Dec 15 00:00 ET)
         try:
             for ev in (self.EV, "KXOSCARS-SOUND27", "KXOSCARS-PROD27"):
                 self.assertEqual(imm.apply_series_cutoff_adjustments(
                     "KXOSCARS", ev, None, close_time=None, market=None),
-                    utc(2026, 12, 14, 5, 0), ev)
+                    utc(2026, 12, 15, 5, 0), ev)
         finally:
             for ev in (self.EV, "KXOSCARS-SOUND27", "KXOSCARS-PROD27"):
                 imm._config_gaps.pop(ev, None)
