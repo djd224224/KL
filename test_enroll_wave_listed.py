@@ -12,8 +12,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-import incentive_mm as imm
 import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import incentive_mm as imm
 imm_test_sandbox.install(imm)
 import imm_earnings_overrides as ieo
 
@@ -53,6 +54,26 @@ class WaveListedElectionsEnroll(unittest.TestCase):
         p = mock.patch.dict(imm.PVD_MARKETS, self.listed)
         p.start()
         self.addCleanup(p.stop)
+        # the info-risk gate's own reads (every programmed series' terms, when
+        # due) are tested on their own below; the other tests count the enroller's
+        self.gate_sweep = mock.patch.object(ieo.imm_info_risk, "run_sweep",
+                                            lambda *a, **k: ({}, [], []))
+        self.gate_sweep.start()
+        self.addCleanup(self.gate_sweep.stop)
+        # the gate's memory: every test starts with none, and what the bot
+        # module held before is put back after
+        gate = (dict(imm.INFO_RISK_HELD), set(imm.INFO_RISK_KEEP), imm._info_risk_state["mtimes"])
+
+        def restore():
+            imm.INFO_RISK_HELD.clear()
+            imm.INFO_RISK_HELD.update(gate[0])
+            imm.INFO_RISK_KEEP.clear()
+            imm.INFO_RISK_KEEP.update(gate[1])
+            imm._info_risk_state["mtimes"] = gate[2]
+        self.addCleanup(restore)
+        imm.INFO_RISK_HELD.clear()
+        imm.INFO_RISK_KEEP.clear()
+        imm._info_risk_state["mtimes"] = (None, None)
 
     def client(self, reads):
         cats = {"KXSTATERACEZZ": "Elections", "KXLISTEDPOLZZ": "Politics",
@@ -147,6 +168,58 @@ class WaveListedElectionsEnroll(unittest.TestCase):
             enrolled, _ = ieo.enroll_new_series(self.client([]), dry=True)
         self.assertIn("KXSTATERACEZZ", {s for s, _w, _x in enrolled})
         self.assertFalse(os.path.exists(imm.election_extra_path()))
+
+    def test_the_info_risk_gate_holds_before_enrolling(self):
+        # THE INFO-RISK GATE (Jack 2026-12-03, "Build P1 and P3"): the enroller
+        # reads every programmed series' terms first. One person decides
+        # KXZZRUNZZ, when he chooses ("run for"): no family file takes it and no
+        # review row asks for it (it waits on Jack's Monday list); a dry run
+        # holds it without writing the verdicts. An election (a vote) joins.
+        self.gate_sweep.stop()                  # the real sweep: this test is the gate's
+        terms = {"KXZZRUNZZ": ("Will X run for Senate?", "If X announces a run for Senate "
+                               "before Jan 1, 2028, the market resolves to Yes."),
+                 "KXFOOELECTIONZZ": ("Who will win the Foo election?", "If Foo wins the Foo "
+                                     "election on Dec 6, 2026, the market resolves to Yes.")}
+        tickers = {"KXZZRUNZZ": "KXZZRUNZZ-28-X", "KXFOOELECTIONZZ": "KXFOOELECTIONZZ-26DEC06-A"}
+
+        class _Client:
+            def get(self, path, params=None):
+                if path == "/incentive_programs":
+                    return {"incentive_programs": [{"market_ticker": t} for t in tickers.values()]}
+                if path.startswith("/series/"):
+                    return {"series": {"ticker": path[8:], "category": "Elections",
+                                       "title": terms[path[8:]][0]}}
+                if path == "/markets":
+                    s = params["series_ticker"]
+                    return {"markets": [{"ticker": tickers[s], "title": terms[s][0],
+                                         "rules_primary": terms[s][1], "yes_sub_title": "",
+                                         "strike_type": "binary", "custom_strike": {},
+                                         "early_close_condition": ""}]}
+                if path == "/events":
+                    return {"events": []}
+                raise AssertionError(path)
+        vpath = os.path.join(self.tmp, "info_risk_verdicts.json")
+        logs = []
+        with mock.patch.dict(imm.PVD_MARKETS, {}, clear=True), \
+                mock.patch.object(ieo, "log", lambda m, *a, **k: logs.append(m)):
+            enrolled, _ = ieo.enroll_new_series(_Client(), dry=True)
+            self.assertFalse(os.path.exists(vpath))                # dry: nothing written
+            self.assertEqual({s for s, _w, _x in enrolled}, {"KXFOOELECTIONZZ"})
+            self.assertEqual(imm.info_risk_held("KXZZRUNZZ")["kind"], "runs or quits")
+            enrolled, review = ieo.enroll_new_series(_Client(), dry=False)
+        self.assertEqual({s for s, _w, _x in enrolled}, {"KXFOOELECTIONZZ"})
+        self.assertNotIn("KXZZRUNZZ", {s for s, _w, _x in review})
+        with open(vpath, encoding="utf-8") as f:
+            v = json.load(f)["series"]
+        self.assertEqual((v["KXZZRUNZZ"]["verdict"], v["KXFOOELECTIONZZ"]["verdict"]),
+                         ("hold", "open"))
+        self.assertEqual(imm.info_risk_held("KXZZRUNZZ")["word"], "run for")   # the bot's reading
+        self.assertFalse(imm.IncentiveMarketMaker._allowed("KXZZRUNZZ-28-X"))
+        with open(imm.election_extra_path(), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["series"], ["KXFOOELECTIONZZ"])
+        self.assertTrue(any(str(m).startswith("info-risk gate: 1 paying series held out of "
+                                              "enrollment; newly held this run: KXZZRUNZZ")
+                            for m in logs), logs)
 
 
 if __name__ == "__main__":

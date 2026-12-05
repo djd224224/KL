@@ -417,7 +417,12 @@ def risk_context(client, state, status, resting):
                           imm.series_max_position(series, peak=True)))
         ev = _event_of(t)
         by_ev[ev] = by_ev.get(ev, 0.0) + p
-    events = [(ev, n, imm.event_cap_contracts(ev)) for ev, n in by_ev.items()]
+    # EVENT ROOM FOLLOWS SIZE (P4): this process has no programmed strikes, so
+    # the room reads 0 here; a position built while the room was up holds past
+    # the family's cap by design (nothing unwinds). Judged against the most the
+    # cap can be, never a false breach (landing review 2026-12-04)
+    _cap = getattr(imm, "event_cap_most", imm.event_cap_contracts)
+    events = [(ev, n, _cap(ev)) for ev, n in by_ev.items()]
     try:
         value = imm.account_value_dollars(client.get_balance())
     except Exception as e:                                  # noqa: BLE001

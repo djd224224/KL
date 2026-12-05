@@ -98,34 +98,16 @@ def run_audit(client=None, progs=None) -> dict:
 
     res = imm.EventStartResolver()
     bot = imm.IncentiveMarketMaker(client=None, live=False)  # _allowed only
-    # The bot hot-loads extra_allow_series.json inside refresh_universe, which
-    # this audit never calls — without loading it here, extra-enrolled
-    # families (KXRAIN!) read as not-allowed: skipped by the misses loop AND
-    # false-positived in the not-allowed footer (caught 2026-08-22).
-    imm.load_extra_allow_series()
-    # Same for event_start_overrides.json, the Trump-mention starts and the
-    # earnings call / release times the bot merges at every refresh (Jack
+    # Every file the bot hot-loads inside refresh_universe, which this audit
+    # never calls, by the bot's own list (imm.reload_hot_files, 2026-12-03).
+    # Each was once missed here and read as not-allowed or UNEARNABLE: the
+    # extra-allow file (KXRAIN, 2026-08-22), the event-start overrides (Jack
     # 2026-10-27: "Yes, fix the feed audit's false UNEARNABLE on
-    # KXTRUMPMENTIONB here"). Without it the CLI read KXTRUMPMENTIONB-26OCT27
-    # (15:00 ET on file, quoted all day) on its midnight-ET ticker date and
-    # flagged it UNEARNABLE; the overrides task merges the file when it
-    # starts, but not the times it writes later in the same run. Merged by
-    # mtime, never written.
-    imm.load_file_event_overrides()
-    # ...and the AS test's daily picks (astest_picks.json, 2026-10-27): a
-    # picked event is allowed in the bot, so it must not read as a new family
-    if hasattr(imm, "load_astest_picks"):
-        imm.load_astest_picks()
-    # ...and the rain-day series the weekend writer found on their contract
-    # (rain_wknd_fair.json's "day_series", 2026-10-31): the bot allows them
-    if hasattr(imm, "load_rain_wknd"):
-        imm.load_rain_wknd()
-    # ...and the Vercel family's discovered series (vercel_series.json,
-    # 2026-11-13): the bot enrolls them from the file at every refresh
-    if hasattr(imm, "load_vercel_series"):
-        imm.load_vercel_series()
-        if hasattr(imm, "load_crypto_open_series"):
-            imm.load_crypto_open_series()   # the crypto open family (2026-11-13)
+    # KXTRUMPMENTIONB here"), the AS test's daily picks (10/27), the weekend
+    # writer's rain-day series (10/31), the Vercel and crypto open families
+    # (11/13). Merged by mtime, never written (no client: the crypto family
+    # reads its file only).
+    imm.reload_hot_files(now)
     # ...and the central-bank family (FINECON_SERIES_PREFIXES, "KXCBD"),
     # which the bot admits from the live programs feed at every refresh
     # (finecon_expand_family, in memory only). Without it every bank past

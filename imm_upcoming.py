@@ -80,7 +80,12 @@ STRUCTURAL = frozenset({"extreme_mid"})
 DEAD_AT_START = {"cutoff": "cutoff at or before the start",
                  "no_event_window": "no event date (config gap)",
                  "closing": "closes too soon after the start",
-                 "program_over": "program over", "no_target": "no target"}
+                 "program_over": "program over", "no_target": "no target",
+                 # a QUOTE trial's realtime screens (2026-12-04)
+                 "trial_undated": "a QUOTE trial with no stand-down guard",
+                 "trial_live_source": "a QUOTE trial on a live feed (over its resolution, "
+                                      "or a categorical)",
+                 "trial_sources_unknown": "a QUOTE trial with its sources unread"}
 
 
 # DELIBERATE STOPS (2026-11-28, Jack: "fix this root issue"). "Cutoff at or
@@ -99,6 +104,44 @@ DEAD_AT_START = {"cutoff": "cutoff at or before the start",
 # takes; a cutoff no rule here explains still reads "cutoff at or before the
 # start". A new rule of the kind belongs in rule_stop beside these three.
 RULE_STOP_WHY = "out by rule"
+# ...and since 2026-12-04 (P6, Jack: "build P2, 4, 6"; the proposal: "a cutoff
+# at or before its program start triggers research instead of an email") the
+# bot's meta says where every cutoff came from (incentive_mm CUTOFF SOURCE),
+# so the deliberate stops are known by CLASS, not by rule_stop's list: a cutoff
+# a series rule set as a stop ("stop:<rule>") or a close-anchored series'
+# ("close") reads "out by rule: <rule>", and one a verified date set -- a row
+# ("row:<rule>": an election day, an award reveal, a race start), a start on
+# file, a schedule feed's start -- reads "out by its date: <source>": the event
+# is over, or inside its own stand-down, by the start. Neither raises a FIX.
+# What is left reads "cutoff at or before the start" as before: a ticker date
+# (corroborated or not), Kalshi's occurrence or expiration, an undated
+# earnings call's lead -- which the family watch researches (kind "date": a
+# start on file dates it) instead of alerting -- or a fail-closed gap
+# ("unknown:<rule>": its own research kind, an election day, an award reveal,
+# a race start, dates it). rule_stop stays as the backstop for a meta with no
+# source.
+DATED_WHY = "out by its date"
+RESEARCH_SOURCES = (imm.CUTOFF_SRC_TICKER, imm.CUTOFF_SRC_FALLBACK, imm.CUTOFF_SRC_OCCURRENCE,
+                    imm.CUTOFF_SRC_EXPIRATION, imm.CUTOFF_SRC_EARNINGS_LEAD)
+
+
+def source_stop(meta) -> Optional[str]:
+    """Why an upcoming market whose cutoff is at or before its program start
+    is out ON PURPOSE, read from its cutoff source (DELIBERATE STOPS); None
+    when it is not (research or a fix should look at it)."""
+    src = getattr(meta, "cutoff_src", "") or ""
+    kind = imm.cutoff_src_kind(src)
+    if kind == "stop":
+        return f"{RULE_STOP_WHY}: {src.split(':', 1)[1]}"
+    if src == imm.CUTOFF_SRC_CLOSE:
+        return f"{RULE_STOP_WHY}: its series' stop before the close"
+    if kind == "row":
+        return f"{DATED_WHY}: {src.split(':', 1)[1]}"
+    if src == imm.CUTOFF_SRC_START_ROW:
+        return f"{DATED_WHY}: its start on file"
+    if src == imm.CUTOFF_SRC_START_FEED:
+        return f"{DATED_WHY}: its schedule's start"
+    return None
 
 
 def _span(mins: float) -> str:
@@ -169,32 +212,18 @@ def fetch_upcoming_raw(client) -> list:
     return rows
 
 
-# the bot's hot-reloaded admission files, as refresh_universe loads them: the
-# allowlist verdicts here must be the running bot's
-_RELOADS = ("load_file_event_overrides", "load_extra_allow_series",
-            "load_finecon_extra_series", "load_vercel_series", "load_crypto_open_series",
-            "load_election_extra_series",
-            "load_pvd_markets", "load_nfl_auto_series", "load_league_auto_series",
-            "load_awards_extra_series", "load_graduate_auto_series",
-            "load_mention_auto_series", "load_politics_auto_series",
-            "load_election_dates_extra", "load_awards_dates_extra",
-            "load_family_verdicts",
-            # the fair writers' files whose series lists are allowlists too
-            # (2026-11-20, KXSNOWTHANKSGIVING read "not allowlisted" here
-            # while the bot had it): the rain/snow day series, the auto
-            # snow-day counts, the mapped resorts, the KXHIGH cities
-            "load_rain_wknd", "load_snow_days", "load_resort_snow", "load_hight_fair")
-
-
 def hot_reload() -> None:
-    for name in _RELOADS:
-        fn = getattr(imm, name, None)
-        if fn is None:
-            continue
-        try:
-            fn()
-        except Exception as e:
-            log(f"! upcoming: {name} failed ({e!r:.80}); verdicts may be narrow")
+    """The bot's hot-reloaded files, loaded by the bot's own list
+    (incentive_mm.reload_hot_files, as refresh_universe loads them): the
+    allowlist verdicts here must be the running bot's. This module kept its own
+    copy of that list until 2026-12-03, and it drifted twice: KXSNOWTHANKSGIVING
+    read "not allowlisted" here while the bot had it (2026-11-20, the fair
+    writers' series lists), then the copy lacked load_precip_days and the dark
+    list called 33 KXPRECIPNIGHTSWEEKENDS markets "no family" (2026-12-03)."""
+    try:
+        imm.reload_hot_files()
+    except Exception as e:
+        log(f"! upcoming: reload_hot_files failed ({e!r:.80}); verdicts may be narrow")
 
 
 # THE WAVE RELIGHT (2026-11-26). A registry wave relists its series' markets
@@ -381,10 +410,16 @@ def _assess(client, bot, programs: dict, active_markets: set,
         r["dead"] = sr in DEAD_AT_START or sr in STRUCTURAL
         if r["kind"] is not None:
             continue                          # known from config; estimated below
+        r["cutoff_src"] = getattr(meta, "cutoff_src", "") or ""
+        out = source_stop(meta) if sr == "cutoff" else None
         rs = (rule_stop(r["series"], m.get("event_ticker") or r["event"], m,
                         imm.parse_iso_utc(m.get("close_time", "")))
-              if sr == "cutoff" else None)
-        if rs is not None and rs[0] <= at:
+              if sr == "cutoff" and out is None else None)
+        if out is not None:
+            # out on purpose by the start, by its cutoff's source (DATED_WHY)
+            r["kind"], r["why"] = "no", out
+            r["rule_stop"] = meta.cutoff
+        elif rs is not None and rs[0] <= at:
             # a deliberate stop has it out by the start (DELIBERATE STOPS)
             r["kind"], r["why"] = "no", f"{RULE_STOP_WHY}: {rs[1]}"
             r["rule_stop"] = rs[0]

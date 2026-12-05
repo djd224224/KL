@@ -14,9 +14,10 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
 import imm_account
 import incentive_mm as imm
-import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
 imm_test_sandbox.install(imm)
 
 # The Saturday step-up verdict is a LIVE runtime file (run-logs/incentive-mm/
@@ -41,6 +42,16 @@ imm.HOURLY_ACTIVATION_WINDOW_SECS = 0
 # IMM_ADMIT_SUSTAIN_SECS=0 turns it off live; TestAdmissionClock re-arms it.
 _ADMIT_SUSTAIN_CODE_DEFAULT = imm.ADMIT_SUSTAIN_SECS
 imm.ADMIT_SUSTAIN_SECS = 0
+
+# FALLBACK CUTOFFS (P6, 2026-12-04) stand an event down from the second
+# universe refresh that meets it on a ticker date nothing corroborates --
+# which is every fixture market here (KXGOOD-99DEC31, KXWIDE-99DEC31: no
+# expected expiration). The suite's multi-refresh tests are about other
+# rules, so the stand-down is off by default, exactly as
+# IMM_FALLBACK_CUTOFF_RULE=0 turns it off live (the source tag and the gap
+# still run); TestFallbackCutoffs and TestFallbackCutoffsRefresh arm it.
+_FALLBACK_RULE_CODE_DEFAULT = imm.FALLBACK_CUTOFF_RULE
+imm.FALLBACK_CUTOFF_RULE = False
 
 # Placement pacing and renewal jitter (2026-10-01) are wall-clock features:
 # the pacer SLEEPS between live writes and the jitter moves each order's
@@ -634,6 +645,297 @@ class TestListingDatedMentionSelection(unittest.TestCase):
         bot.run_cycle()
         self.assertIn(t, bot.state.selected)
         self.assertEqual(bot.state.selected[t].cutoff, imm.parse_iso_utc(exp))
+
+
+class TestCutoffSource(unittest.TestCase):
+    """P6 (Jack 2026-12-04, "build P2, 4, 6"): every cutoff says where it came
+    from (CUTOFF SOURCE), so the fallback rule, the upcoming-programs check
+    and the family watch act on the CLASS of a cutoff, not a list of rules.
+    trade_cutoff_utc is unchanged: it is trade_cutoff_source's [0]."""
+
+    def _both(self, ev, occ, exp):
+        cut, src = imm.trade_cutoff_source(ev, occ, exp)
+        self.assertEqual(cut, trade_cutoff_utc(ev, occ, exp), ev)
+        return cut, src
+
+    def test_the_corroboration_window_is_the_measured_one(self):
+        # 2026-12-04 on the live selection: the day's own events expire
+        # -0.6..+1.4 days from their ticker date, the data releases Kalshi
+        # expires a week after their release-date ticker +7.0..+7.9993 (23:59
+        # ET on day +7; +8.04 across a DST change), and the scatter (elections,
+        # deadlines, listing dates) starts at +10.4
+        self.assertEqual(_FALLBACK_RULE_CODE_DEFAULT, True)
+        self.assertEqual(imm.TICKER_DATE_CORROBORATE_DAYS, 9.0)
+        td = utc(2026, 12, 10, 5)
+        for gap_h, want in ((-24, "ticker"), (11, "ticker"), (7.9993 * 24, "ticker"),
+                            (8.04 * 24, "ticker"), (9 * 24, "ticker"),
+                            (-25, "ticker?"), (9 * 24 + 1, "ticker?"),
+                            (10.42 * 24, "ticker?"), (365 * 24, "ticker?"), (-152 * 24, "ticker?")):
+            self.assertEqual(imm.ticker_date_source(td, td + timedelta(hours=gap_h)), want, gap_h)
+        self.assertEqual(imm.ticker_date_source(td, None), "ticker?")   # nothing corroborates
+
+    def test_each_base_reading_is_named(self):
+        ev = "KXDEBATE-26SEP15"
+        td = parse_event_date(ev)
+        # a ticker date Kalshi's expiration corroborates, and one it does not
+        self.assertEqual(self._both(ev, None, td + timedelta(hours=20)), (td, "ticker"))
+        self.assertEqual(self._both(ev, None, utc(2026, 10, 15)), (td, "ticker?"))
+        self.assertEqual(self._both(ev, None, None), (td, "ticker?"))
+        # Kalshi's occurrence ahead of the date wins the min() and names it
+        occ = td - timedelta(hours=3)
+        self.assertEqual(self._both(ev, occ, utc(2026, 10, 15)), (occ, "occurrence"))
+        # a mention's listing date reads to its expiration
+        exp = utc(2026, 9, 4, 14)
+        self.assertEqual(self._both("KXMAMDANIMENTION-26AUG14", None, exp), (exp, "expiration"))
+        # an undated earnings call: its ticker date less the lead; a dated one: its row
+        ev = "KXEARNINGSMENTIONARITZIA-26OCT14"
+        lead = parse_event_date(ev) - timedelta(days=imm.EARNINGS_UNDATED_LEAD_DAYS)
+        self.assertEqual(self._both(ev, None, utc(2026, 12, 31, 15)), (lead, "earnings lead"))
+        start = utc(2026, 10, 15, 11)
+        with mock.patch.dict(imm.EVENT_START_OVERRIDES, {ev: start}):
+            self.assertEqual(self._both(ev, None, utc(2026, 12, 31, 15)),
+                             (start - timedelta(minutes=imm.OVERRIDE_BUFFER_MIN), "start:row"))
+        # no date anywhere
+        self.assertEqual(self._both("KXMARATHON-NYC26", None, None), (None, "none"))
+
+    def test_a_stop_the_ticker_parser_returns_is_named_a_stop(self):
+        # the snow-day counts' reader returns a stop in place of the event's day
+        cut, src = self._both("KXSNOWDAYS-01DEC26-01APR27", None, utc(2027, 4, 2, 15))
+        self.assertIsNotNone(cut)
+        self.assertTrue(src.startswith("stop:the snow-day"), src)
+        self.assertEqual(imm.cutoff_src_kind(src), "stop")
+        self.assertIsNone(imm.ticker_date_rule("KXDEBATE-26SEP15"))
+
+    def test_the_rule_that_moves_a_cutoff_names_it(self):
+        ev, td = "KXDEBATE-26SEP15", parse_event_date("KXDEBATE-26SEP15")
+        stop = td - timedelta(hours=6)
+        why = []
+        with mock.patch.dict(imm.TWK_SAY_EVENT_STOPS, {ev: stop}):
+            cut = imm.apply_series_cutoff_adjustments("KXDEBATE", ev, td, moved_by=why)
+            # the tag changes nothing about the cutoff itself
+            self.assertEqual(imm.apply_series_cutoff_adjustments("KXDEBATE", ev, td), cut)
+        self.assertEqual(cut, stop)
+        self.assertEqual(why, [("stop", "its event's say stop")])
+        self.assertEqual(imm.cutoff_source_after("ticker?", why, cut),
+                         "stop:its event's say stop")
+        # a stop later than the cutoff moves nothing: the base reading stands
+        why = []
+        with mock.patch.dict(imm.TWK_SAY_EVENT_STOPS, {ev: td + timedelta(hours=6)}):
+            self.assertEqual(imm.apply_series_cutoff_adjustments("KXDEBATE", ev, td,
+                                                                 moved_by=why), td)
+        self.assertEqual(why, [])
+        self.assertEqual(imm.cutoff_source_after("ticker?", why, td), "ticker?")
+
+    def test_a_date_on_file_is_a_row_and_none_on_file_is_unknown(self):
+        ev = "KXMARATHON-NYC26"
+        start = utc(2026, 11, 1, 14, 5)
+        why = []
+        with mock.patch.dict(imm.EVENT_START_OVERRIDES, {ev: start}):
+            cut = imm.apply_series_cutoff_adjustments("KXMARATHON", ev, None, moved_by=why)
+        self.assertEqual(cut, start - timedelta(minutes=imm.OVERRIDE_BUFFER_MIN))
+        self.assertEqual(imm.cutoff_source_after("none", why, cut), "row:its race start on file")
+        why = []
+        try:
+            with mock.patch.dict(imm.EVENT_START_OVERRIDES, clear=True), \
+                    mock.patch.object(imm, "_write_config_gaps", lambda: None):
+                cut = imm.apply_series_cutoff_adjustments("KXMARATHON", ev, None,
+                                                          moved_by=why)
+        finally:
+            imm._release_guard_warned.discard(ev)
+            imm._config_gaps.pop(ev, None)
+        self.assertEqual(cut, imm.RELEASE_GUARD_UNKNOWN)            # stood down
+        self.assertEqual(why, [("unknown", "no race start on file")])
+        self.assertEqual(imm.cutoff_source_after("none", why, cut),
+                         "unknown:no race start on file")
+
+    def test_the_last_mover_names_the_source(self):
+        why = [("stop", "a"), ("row", "b")]
+        self.assertEqual(imm.cutoff_source_after("ticker", why, utc(2026, 12, 1)), "row:b")
+        self.assertEqual(imm.cutoff_source_after("ticker", why, imm.RELEASE_GUARD_UNKNOWN),
+                         "unknown:b")
+        self.assertEqual(imm.cutoff_source_after("ticker?", [], imm.RELEASE_GUARD_UNKNOWN),
+                         "unknown:ticker?")
+        self.assertEqual(imm.cutoff_source_after("close", [], None), "close")
+        for src, kind in (("stop:x", "stop"), ("row:y", "row"), ("unknown:z", "unknown"),
+                          ("ticker?", "ticker?"), ("start:row", "start:row"), ("", "none")):
+            self.assertEqual(imm.cutoff_src_kind(src), kind, src)
+
+    def test_a_held_position_keeps_its_cutoff(self):
+        # the reduce-only unwind of a held market is never stood down by the
+        # fallback rule (it would be stranded): it keeps the ticker date
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        m = dict(FakeClient().markets["KXGOOD-99DEC31-A"])
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", True):
+            for _ in range(2):
+                meta = bot._held_meta(m)
+        self.assertEqual(meta.cutoff, parse_event_date("KXGOOD-99DEC31"))
+        self.assertEqual(meta.cutoff_src, "ticker?")
+
+
+class TestFallbackCutoffs(unittest.TestCase):
+    """P6 FALLBACK CUTOFFS (Jack 2026-12-04: "no market keeps a fallback
+    cutoff past one refresh"): the refresh that first meets an event on a
+    ticker date nothing corroborates keeps its cutoff and records the gap the
+    family watch researches; from the next refresh it stands down until a
+    start is on file or another source dates it."""
+
+    EV, S = "KXFOO-27FEB01", "KXFOO"
+
+    def setUp(self):
+        for p in (mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", True),
+                  mock.patch.dict(imm._config_gaps, clear=True),
+                  mock.patch.object(imm, "_write_config_gaps", lambda: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        imm._release_guard_warned.discard(self.EV)
+        self.addCleanup(imm._release_guard_warned.discard, self.EV)
+        self.cut = parse_event_date(self.EV)
+
+    def test_kept_at_the_first_refresh_stood_down_from_the_next(self):
+        fb = imm.FallbackCutoffs()
+        fb.begin()
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 1000.0), self.cut)
+        # another market of the event in the same refresh: still its own
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 1000.0), self.cut)
+        fb.end(True)
+        msg = imm._config_gaps[self.EV]["msg"]
+        self.assertIn(imm.FALLBACK_GAP_MARK, msg)
+        self.assertIn("2027-02-01 00:00 ET", msg)
+        self.assertIn("expected expiration none", msg)
+        fb.begin()
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 1600.0),
+                         imm.RELEASE_GUARD_UNKNOWN)
+        fb.end(True)
+        fb.begin()
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, utc(2027, 3, 1), 2200.0),
+                         imm.RELEASE_GUARD_UNKNOWN)
+        fb.end(True)
+        self.assertEqual(fb.seen, {self.EV: 1000.0})            # the clock never restarts
+
+    def test_a_dated_event_is_forgotten_and_a_failed_refresh_forgets_nothing(self):
+        fb = imm.FallbackCutoffs()
+        fb.begin()
+        fb.gate(self.S, self.EV, self.cut, None, 1000.0)
+        fb.end(True)
+        fb.begin()
+        fb.end(False)                       # a failed read met nothing
+        self.assertIn(self.EV, fb.seen)
+        fb.begin()
+        fb.end(True)                        # dated since (a start on file), or gone
+        self.assertEqual(fb.seen, {})
+        fb.begin()                          # undated again later: a new first sight
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 5000.0), self.cut)
+
+    def test_the_kill_switch_keeps_the_cutoff_and_the_gap(self):
+        fb = imm.FallbackCutoffs()
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", False):
+            for ts in (1000.0, 1600.0, 2200.0):
+                fb.begin()
+                self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, ts), self.cut)
+                fb.end(True)
+        self.assertIn(imm.FALLBACK_GAP_MARK, imm._config_gaps[self.EV]["msg"])
+
+    def test_the_first_sight_survives_a_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cutoff_fallback_seen.json")
+            a = imm.FallbackCutoffs(path)
+            a.begin()
+            a.gate(self.S, self.EV, self.cut, None, 1000.0)
+            a.end(True)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["events"], {self.EV: 1000.0})
+            b = imm.FallbackCutoffs(path)          # the restarted bot
+            b.begin()
+            self.assertEqual(b.gate(self.S, self.EV, self.cut, None, 1300.0),
+                             imm.RELEASE_GUARD_UNKNOWN)
+            b.end(True)
+            b.begin()
+            b.end(True)                            # dated: off the file
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["events"], {})
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{not json")
+            self.assertEqual(imm.FallbackCutoffs(path).seen, {})   # unreadable: none seen
+        # an imported bot (the tests, the offline tools) keeps it in memory only
+        self.assertFalse(imm._FALLBACK_FILE_IO)
+        _clean_persist()
+        self.assertIsNone(IncentiveMarketMaker(client=None, live=False)._fallback.path)
+
+
+class TestFallbackCutoffsRefresh(unittest.TestCase):
+    """FALLBACK CUTOFFS through the universe refresh: the fixture markets
+    (KXGOOD-99DEC31-A, no expected expiration) are ticker-date fallbacks."""
+
+    T = "KXGOOD-99DEC31-A"
+
+    def setUp(self):
+        _clean_persist()
+        for p in (mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", True),
+                  mock.patch.dict(imm._config_gaps, clear=True),
+                  mock.patch.object(imm, "_write_config_gaps", lambda: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        for ev in ("KXGOOD-99DEC31", "KXWIDE-99DEC31"):
+            imm._release_guard_warned.discard(ev)
+            self.addCleanup(imm._release_guard_warned.discard, ev)
+        self.client = FakeClient()
+        self.rows = []
+
+    def _bot(self):
+        bot = IncentiveMarketMaker(client=self.client, live=False)
+        bot._sink = lambda name, rec: self.rows.append((name, dict(rec)))
+        return bot
+
+    def _refresh(self, bot):
+        self.rows.clear()
+        bot.state.universe_at = 0
+        bot._selection_snap_at = 0
+        bot.run_cycle()
+        return {r["ticker"]: r for n, r in self.rows if n == "selection_snapshot"}
+
+    def test_selected_at_its_first_refresh_then_stood_down(self):
+        bot = self._bot()
+        snap = self._refresh(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(bot.state.selected[self.T].cutoff_src, "ticker?")
+        self.assertEqual(snap[self.T]["cutoff_src"], "ticker?")
+        self.assertIn(imm.FALLBACK_GAP_MARK, imm._config_gaps["KXGOOD-99DEC31"]["msg"])
+        snap = self._refresh(bot)
+        self.assertNotIn(self.T, bot.state.selected)
+        self.assertEqual(snap[self.T]["decision"], "cutoff")
+        self.assertEqual(snap[self.T]["cutoff_src"], imm.FALLBACK_STOOD_DOWN_SRC)
+        self.assertEqual(snap[self.T]["cutoff"], imm.RELEASE_GUARD_UNKNOWN.isoformat())
+
+    def test_the_kill_switch_keeps_it_quoting(self):
+        bot = self._bot()
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", False):
+            self._refresh(bot)
+            snap = self._refresh(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(snap[self.T]["cutoff_src"], "ticker?")
+
+    def test_a_corroborated_or_researched_date_is_never_stood_down(self):
+        # Kalshi's expiration the day of the ticker date corroborates it
+        self.client.markets[self.T]["expected_expiration_time"] = "2099-12-31T15:00:00Z"
+        bot = self._bot()
+        self._refresh(bot)
+        snap = self._refresh(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(snap[self.T]["cutoff_src"], "ticker")
+        self.assertNotIn("KXGOOD-99DEC31", imm._config_gaps)
+        # an uncorroborated one stood down, then researched (a start on file)
+        del self.client.markets[self.T]["expected_expiration_time"]
+        bot = self._bot()
+        self._refresh(bot)
+        self._refresh(bot)
+        self.assertNotIn(self.T, bot.state.selected)
+        start = utc(2099, 12, 31, 18)
+        with mock.patch.dict(imm.EVENT_START_OVERRIDES, {"KXGOOD-99DEC31": start}):
+            snap = self._refresh(bot)
+            self.assertIn(self.T, bot.state.selected)
+            self.assertEqual(snap[self.T]["cutoff_src"], "start:row")
+            self.assertNotIn("KXGOOD-99DEC31", bot._fallback.seen)
 
 
 # ----------------------------------------------------------------------------
@@ -32400,8 +32702,11 @@ class TestNearCliffRoomPriority(unittest.TestCase):
     def _bids_after_boost(self, priority):
         _clean_persist()
         bot = IncentiveMarketMaker(client=self._client(), live=False)
+        # (a binding 100 cap: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would raise it to
+        # the four markets' side ladders, so nothing would compete for the room)
         with mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 100.0), \
-                mock.patch.object(imm, "NEAR_CLIFF_ROOM_PRIORITY", priority):
+                mock.patch.object(imm, "NEAR_CLIFF_ROOM_PRIORITY", priority), \
+                mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
             bot.run_cycle()
             self.assertEqual(set(bot.state.selected), set(self.TICKERS))
             boosted = self.TICKERS[2]
@@ -40060,8 +40365,11 @@ class TestFairLead(unittest.TestCase):
                 + [f"{self.EV}-{c}" for c in cities[:35]]
                 + [f"KXOPENVREQ-02NOV26-T{19.8 + i:.1f}" for i in range(9)]
                 + ["KXGOOD-99DEC31-A"])
+        # (the static rule: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would raise the dry
+        # run's flat 1,000 to the 49 cities' side ladders -- TestEventRoomFollowsSize)
         with mock.patch.dict(imm.EVENT_PROGRAMMED_N, clear=True), \
-                mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1000.0):
+                mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1000.0), \
+                mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
             imm.note_programmed(feed)
             self.assertEqual(imm.EVENT_PROGRAMMED_N["KXRAINELECTION-03NOV26"], 49)
             self.assertEqual(imm.EVENT_PROGRAMMED_N["KXOPENVREQ-02NOV26"], 9)
@@ -41285,10 +41593,13 @@ class TestWxDayFillCap(unittest.TestCase):
         pads = (imm.PAD_BID_CENTS, imm.PAD_ASK_CENTS)
         rested = {}
         for per in (0.0, 240.0):
+            # (the static rules: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would give the
+            # one city its full rungs either way -- TestEventRoomFollowsSize)
             with mock.patch.object(imm, "WX_DAY_EVENT_PER_MARKET", per), \
                     mock.patch.object(imm, "FAIR_LEAD_EVENT_PER_MARKET", 10.0), \
                     mock.patch.object(imm, "FAIR_LEAD_EVENT_CAP", 0.0), \
-                    mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1.0):
+                    mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1.0), \
+                    mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
                 _clean_persist()
                 bot = self._bot()
                 with mock.patch.object(imm, "log", lambda *a, **k: None):
@@ -41472,7 +41783,10 @@ class TestIndexTouchLead(unittest.TestCase):
                 self.assertFalse(imm.fair_lead_series(s_), s_)
             # ...and the event's room is no lead room: the INDEX EVENT ROOM's (Jack
             # 2026-12-03: "raise the event room to 5000 for these"), the plain cap without it
-            with mock.patch.dict(imm.EVENT_PROGRAMMED_N, {self.EV: 26}):
+            # (the static rule: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would raise the
+            # plain cap to the 26 strikes' side ladders -- TestEventRoomFollowsSize)
+            with mock.patch.dict(imm.EVENT_PROGRAMMED_N, {self.EV: 26}), \
+                    mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
                 self.assertEqual(imm.event_cap_contracts(self.EV),
                                  max(imm.INDEX_EVENT_CAP, imm.MAX_EVENT_CONTRACTS))
                 with mock.patch.object(imm, "INDEX_EVENT_CAP", 0.0):
@@ -41991,6 +42305,263 @@ class TestIndexEventRoom(unittest.TestCase):
             self.assertEqual(imm.index_market_room(ev), 5000.0)
         with mock.patch.object(imm, "INDEX_FLOOR_BOOST_SIDE_CAP", 400.0):     # a side cap wins
             self.assertEqual(c(150.0, "KXNASDAQ100MINMON", ev, 4.5), 400.0)
+
+class TestEventRoomFollowsSize(unittest.TestCase):
+    """P4 (Jack 2026-12-03, "build P2, 4, 6"): "Every event cap = programmed strikes x side
+    size at the current hour, overnight and Saturday included, up to a ceiling per family.
+    album_event_room already does this for one family; this does it for all". EVENT ROOM
+    FOLLOWS SIZE: event_cap_contracts = max(the family's cap, min(the event's size room, its
+    ceiling)) -- never lower; a pilot's, a wave's or a session's own cap stays as it is."""
+
+    S = "KXPFOURROOM"
+    EV = "KXPFOURROOM-26DEC31"
+
+    def setUp(self):
+        saved = dict(imm.EVENT_PROGRAMMED_N)
+        self.addCleanup(lambda: (imm.EVENT_PROGRAMMED_N.clear(),
+                                 imm.EVENT_PROGRAMMED_N.update(saved)))
+        imm._event_room_memo.clear()
+        self.addCleanup(imm._event_room_memo.clear)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ceil_file = os.path.join(td.name, "size_ceilings.json")
+        self._bump = 0
+        for p in (mock.patch.object(imm, "SIZE_CEILINGS_FILE", self.ceil_file),
+                  mock.patch.object(imm, "EVENT_ROOM_SIZE", True),
+                  mock.patch.object(imm, "EVENT_ROOM_CEILING", 5000.0),
+                  mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1000.0),
+                  mock.patch.object(imm, "series_family", lambda s_: "P4 room family"),
+                  mock.patch.object(imm, "series_side_mults", lambda s_: (1.0, 1.0))):
+            p.start()
+            self.addCleanup(p.stop)
+        TestEventRoomFollowsSize._fresh()
+        self.addCleanup(TestEventRoomFollowsSize._fresh)
+
+    @staticmethod
+    def _fresh():
+        imm._size_ceilings.update(mtime=None, checked=float("-inf"), data={})
+
+    @staticmethod
+    def _ladder(series, now_utc, ticker=None):
+        return [(1, 100.0), (2, 100.0), (3, 100.0)]                 # 300 a side
+
+    def _ceilings(self, body):
+        with open(self.ceil_file, "w", encoding="utf-8") as f:
+            f.write(body if isinstance(body, str) else json.dumps({"ceilings": body}))
+        self._bump += 1
+        os.utime(self.ceil_file, (time.time(), time.time() + self._bump))
+        imm._size_ceilings["checked"] = float("-inf")
+
+    def _n(self, n, ev=None):
+        imm.EVENT_PROGRAMMED_N[ev or self.EV] = n
+        imm._event_room_memo.clear()
+
+    def test_every_strikes_side_up_to_the_ceiling_never_lower(self):
+        for k in ("EVENT_ROOM_SIZE", "EVENT_ROOM_CEILING", "SIZE_STEPS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        static = imm.event_cap_static(self.EV)
+        self.assertEqual(static, 1000.0 * imm.applied_mention_mult(self.S))
+        with mock.patch.object(imm, "hour_scaled_levels", self._ladder):
+            for n, want in ((0, static), (2, max(static, 600.0)), (12, max(static, 3600.0)),
+                            (40, 5000.0)):
+                self._n(n)
+                self.assertEqual(imm.event_size_room(self.EV), 300.0 * n, n)
+                self.assertEqual(imm.event_cap_contracts(self.EV), want, n)
+            # the family's larger side lean counts (an asks x1.5 family)
+            self._n(10)
+            with mock.patch.object(imm, "series_side_mults", lambda s_: (0.75, 1.5)):
+                self.assertEqual(imm.event_size_room(self.EV), 4500.0)
+                self.assertEqual(imm.event_cap_contracts(self.EV), 4500.0)
+            # a cap at or over the ceiling stands as it is (KXRT's and the index events' 5,000)
+            self._n(40)
+            with mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 8000.0):
+                self.assertEqual(imm.event_cap_contracts(self.EV),
+                                 8000.0 * imm.applied_mention_mult(self.S))
+            # the switch: the cap as before
+            with mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
+                self.assertEqual(imm.event_cap_contracts(self.EV), static)
+
+    def test_the_room_moves_with_the_hour_and_saturday(self):
+        def lv(series, now_utc, ticker=None):
+            et = now_utc.astimezone(imm.ET)
+            m = (3.0 if et.hour < 8 else 1.0) * (1.5 if et.weekday() == 5 else 1.0)
+            return [(1, 100.0 * m)] * 3
+        self._n(10)
+        thu_noon = datetime(2026, 12, 3, 17, tzinfo=timezone.utc)
+        thu_night = datetime(2026, 12, 3, 8, tzinfo=timezone.utc)          # 03:00 ET
+        sat_noon = datetime(2026, 12, 5, 17, tzinfo=timezone.utc)
+        sat_night = datetime(2026, 12, 5, 8, tzinfo=timezone.utc)
+        with mock.patch.object(imm, "hour_scaled_levels", lv):
+            self.assertEqual(imm.event_size_room(self.EV, thu_noon), 3000.0)
+            self.assertEqual(imm.event_size_room(self.EV, thu_night), 9000.0)
+            self.assertEqual(imm.event_size_room(self.EV, sat_noon), 4500.0)
+            self.assertEqual(imm.event_size_room(self.EV, sat_night), 13500.0)
+        # the real ladder: what hour_scaled_levels rests at the hour, no stub
+        for now in (thu_noon, thu_night, sat_noon):
+            for s_ in (self.S, "KXRAINNYCM"):
+                ev = f"{s_}-26DEC31"
+                self._n(7, ev)
+                want = 7 * sum(sz for _t, sz in imm.hour_scaled_levels(s_, now))
+                self.assertEqual(imm.event_size_room(ev, now), float(want), (s_, now))
+
+    def test_a_family_or_series_ceiling(self):
+        with mock.patch.object(imm, "hour_scaled_levels", self._ladder):
+            self._n(40)                                                   # room 12,000
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)    # no file: the default
+            self._ceilings({"P4 room family": {"event": 2000}})
+            self.assertEqual(imm.event_room_ceiling(self.S), 2000.0)
+            self.assertEqual(imm.event_cap_contracts(self.EV), 2000.0)
+            # the series' own entry wins over its family's
+            self._ceilings({"P4 room family": {"event": 2000}, self.S: {"event": 9000}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), 9000.0)
+            # a ceiling under the family's cap: the cap stands (never lower)
+            self._ceilings({self.S: {"event": 500}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), imm.event_cap_static(self.EV))
+            # an entry with no "event" (a size ceiling alone): the default
+            self._ceilings({self.S: {"size": 2.25}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
+            # "event": 0 = no rise for the family (not the default)
+            self._ceilings({"P4 room family": {"event": 0}})
+            self.assertEqual(imm.event_room_ceiling(self.S), 0.0)
+            self.assertEqual(imm.event_cap_contracts(self.EV), imm.event_cap_static(self.EV))
+            # an unreadable file keeps the last good read; a file gone sets none
+            self._ceilings({"P4 room family": {"event": 3000}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), 3000.0)
+            self._ceilings("{not json")
+            self.assertEqual(imm.event_cap_contracts(self.EV), 3000.0)
+            os.remove(self.ceil_file)
+            imm._size_ceilings["checked"] = float("-inf")
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
+
+    def test_a_pilots_a_waves_or_a_sessions_own_cap_stays(self):
+        with mock.patch.object(imm, "hour_scaled_levels", self._ladder):
+            self._n(40)
+            # the OpenRouter share events' 100 (one bet)
+            with mock.patch.object(imm, "_share_x1", lambda s_: s_ == self.S):
+                self.assertEqual(imm.event_cap_contracts(self.EV), imm.SHARE_EVENT_CAP)
+            # a wave's post-vote dead-book event
+            with mock.patch.object(imm, "PVD_EVENT_STOPS",
+                                   {self.EV: datetime.now(timezone.utc) + timedelta(hours=1)},
+                                   create=True), \
+                    mock.patch.object(imm, "PVD_EVENT_CAP", 3000.0, create=True):
+                self.assertEqual(imm.event_cap_contracts(self.EV), 3000.0)
+            # an AS-test family's (its album room is its own)
+            with mock.patch.object(imm, "astest_family", lambda s_: "gas" if s_ == self.S else None), \
+                    mock.patch.object(imm, "astest_knob", lambda f_, k_: 250.0), \
+                    mock.patch.object(imm, "album_event_room", lambda e_: 0.0):
+                self.assertEqual(imm.event_cap_contracts(self.EV), 250.0)
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
+
+    def test_the_room_is_kept_a_minute_per_event(self):
+        calls = []
+
+        def lv(series, now_utc, ticker=None):
+            calls.append(series)
+            return [(1, 100.0)] * 3
+        with mock.patch.object(imm, "hour_scaled_levels", lv):
+            self._n(10)
+            for _ in range(5):
+                self.assertEqual(imm.event_size_room(self.EV), 3000.0)
+            self.assertLessEqual(len(calls), 2)                       # (a minute may turn)
+            imm.EVENT_PROGRAMMED_N[self.EV] = 11                      # a programs read: afresh
+            self.assertEqual(imm.event_size_room(self.EV), 3300.0)
+            n0 = len(calls)
+            now = datetime.now(timezone.utc)
+            imm.event_size_room(self.EV, now)
+            imm.event_size_room(self.EV, now)
+            self.assertEqual(len(calls), n0 + 2)                      # an explicit clock: never kept
+
+
+class TestSizeSteps(unittest.TestCase):
+    """P4 (Jack 2026-12-03): "You set a ceiling per family. The bot steps toward it by x1.5
+    only while the change registry's 7-day readout of the last step is positive, and steps
+    back when it isn't". The bot's half: size_step_mult reads size_steps.json (written by
+    imm_size_steps.py: {"families": {key: {"mult": m, ...}}}) and rides it on
+    applied_mention_mult -- rungs, caps and skew knees together -- never above the key's
+    "size" ceiling in size_ceilings.json."""
+
+    S = "KXPFOURSTEP"
+    T = datetime(2026, 12, 3, 17, tzinfo=timezone.utc)
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ceil_file = os.path.join(td.name, "size_ceilings.json")
+        self.steps_file = os.path.join(td.name, "size_steps.json")
+        self._bump = 0
+        for p in (mock.patch.object(imm, "SIZE_CEILINGS_FILE", self.ceil_file),
+                  mock.patch.object(imm, "SIZE_STEPS_FILE", self.steps_file),
+                  mock.patch.object(imm, "SIZE_STEPS", True),
+                  mock.patch.object(imm, "series_family",
+                                    lambda s_: "P4 step family" if s_.startswith("KXPFOUR") else "")):
+            p.start()
+            self.addCleanup(p.stop)
+        TestSizeSteps._fresh()
+        self.addCleanup(TestSizeSteps._fresh)
+
+    @staticmethod
+    def _fresh():
+        for c in (imm._size_ceilings, imm._size_steps):
+            c.update(mtime=None, checked=float("-inf"), data={})
+
+    def _write(self, path, body):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body if isinstance(body, str) else json.dumps(body))
+        self._bump += 1
+        os.utime(path, (time.time(), time.time() + self._bump))
+        for c in (imm._size_ceilings, imm._size_steps):
+            c["checked"] = float("-inf")
+
+    def test_the_step_rides_the_family_wire_up_to_the_ceiling(self):
+        ev = f"{self.S}-26DEC31"
+        base = imm.applied_mention_mult(self.S)
+        base_lv = imm.hour_scaled_levels(self.S, self.T)
+        base_cap = imm.event_cap_static(ev)
+        self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        self._write(self.steps_file, {"families": {"P4 step family": {
+            "mult": 2.25, "since": "2026-12-13T09:40:00+00:00", "key": "step:p4-step-family@x",
+            "history": []}}})
+        # a step with no ceiling: nothing (the ceiling is the go-ahead)
+        self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": 2.25}}})
+        self.assertEqual(imm.size_step_mult(self.S), 2.25)
+        self.assertAlmostEqual(imm.applied_mention_mult(self.S), base * 2.25)
+        lv = imm.hour_scaled_levels(self.S, self.T)
+        self.assertEqual([t for t, _s in lv], [t for t, _s in base_lv])
+        self.assertTrue(all(s2 >= s1 for (_a, s1), (_b, s2) in zip(base_lv, lv)))
+        self.assertGreater(sum(s for _t, s in lv), sum(s for _t, s in base_lv))
+        self.assertAlmostEqual(imm.event_cap_static(ev), base_cap * 2.25)
+        # a lowered ceiling takes the step down at once; a deleted one takes it off; one at
+        # or under x1 is no step, never a cut
+        self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": 1.5}}})
+        self.assertEqual(imm.size_step_mult(self.S), 1.5)
+        for c_ in (1.0, 0.5, 0):
+            self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": c_}}})
+            self.assertEqual(imm.size_step_mult(self.S), 1.0, c_)
+        self._write(self.ceil_file, {"ceilings": {}})
+        self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        self.assertAlmostEqual(imm.applied_mention_mult(self.S), base)
+
+    def test_a_series_entry_the_switch_and_hand_ladders(self):
+        self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": 3.0}}})
+        self._write(self.steps_file, {"families": {"P4 step family": {"mult": 1.5},
+                                                   self.S: {"mult": 2.25}}})
+        self.assertEqual(imm.size_step_mult(self.S), 2.25)              # its own entry
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.5)         # its family's
+        self.assertEqual(imm.size_step_mult("KXNOTPFOUR"), 1.0)
+        with mock.patch.object(imm, "SIZE_STEPS", False):
+            self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        # a hand-tuned ladder stays literal (Jack 2026-07-12), step or no step
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {self.S: imm.SeriesOverride(levels=[(1, 5)])}):
+            self.assertEqual(imm.applied_mention_mult(self.S), 1.0)
+        # a step at 1 or under is none; an unreadable file keeps the last good read
+        self._write(self.steps_file, {"families": {"P4 step family": {"mult": 0.5}}})
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.0)
+        self._write(self.steps_file, {"families": {"P4 step family": {"mult": 1.5}}})
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.5)
+        self._write(self.steps_file, "{oops")
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.5)
+
 
 class TestOpenRouterFairLead(unittest.TestCase):
     """Jack 2026-10-30: "Yes, add it", on "Add the OpenRouter weekly ladder to
@@ -57989,3 +58560,152 @@ class TestEndorsementBlock(unittest.TestCase):
         with mock.patch.object(imm, "ENDORSE_BLOCK", False):
             self.assertFalse(imm.endorsement_series("KXMACRONENDORSE27"))
             self.assertFalse(imm.endorsement_title("Politics", "Will Trump endorse Netanyahu?"))
+
+
+class TestQuoteTrialsAndShapeJoin(unittest.TestCase):
+    """P2 of the hand-intervention study (Jack 2026-12-03, "build P2, 4, 6").
+    QUOTE TRIALS: a series the family watch calls QUOTE / QUOTE WITH CARE is
+    quoted at x1 on the open-scan graduates' guard set, behind the open scan's
+    two realtime-risk rules. ENROLL BY SHAPE: a series of a listed family's
+    exact shape takes that sibling's guard set while the sibling is listed."""
+
+    T = "KXQTRIALA-27JAN31-T5"
+
+    def setUp(self):
+        overrides = dict(imm.SERIES_OVERRIDES)
+
+        def reset():
+            imm.SERIES_OVERRIDES.clear()
+            imm.SERIES_OVERRIDES.update(overrides)
+            imm.QUOTE_TRIAL_SERIES.clear()
+            imm._quote_trials_state["mtime"] = 0.0
+            imm.SHAPE_AUTO_SERIES.clear()
+            imm._shape_auto_state["mtime"] = 0.0
+            for p in (imm.quote_trials_path(), imm.shape_auto_path()):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        reset()
+        self.addCleanup(reset)
+
+    def _trials(self, series):
+        with open(imm.quote_trials_path(), "w", encoding="utf-8") as f:
+            json.dump({"series": series}, f)
+        imm._quote_trials_state["mtime"] = 0.0
+        return imm.load_quote_trials()
+
+    def _shapes(self, series):
+        with open(imm.shape_auto_path(), "w", encoding="utf-8") as f:
+            json.dump({"series": series}, f)
+        imm._shape_auto_state["mtime"] = 0.0
+        return imm.load_shape_auto_series()
+
+    def test_an_on_trial_is_quoted_at_x1_on_the_trial_guard_set(self):
+        a = IncentiveMarketMaker._allowed
+        self.assertNotIn("run-logs", imm.quote_trials_path())          # the sandbox's file
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertFalse(a(self.T))
+        n = self._trials({"KXQTRIALA": {"call": "QUOTE", "state": "on", "sources": []},
+                          "KXQTRIALB": {"call": "QUOTE", "state": "stopped"},
+                          "KXQTRIALMENTION": {"state": "on"},           # a mention book
+                          "KXCPIQTRIAL": {"state": "on"},               # the .*CPI.* pattern
+                          "notaseries": {"state": "on"}})
+        self.assertEqual(n, 1)
+        self.assertEqual(set(imm.QUOTE_TRIAL_SERIES), {"KXQTRIALA"})
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertTrue(a(self.T))
+            self.assertFalse(a("KXQTRIALB-27JAN31-T5"))
+            self.assertIn("QUOTE trial (quote_trials.json)", IncentiveMarketMaker.admission_paths(self.T))
+        imm.ensure_family_override("KXQTRIALA")
+        arch = imm.SERIES_OVERRIDES[imm.SCAN_GRADUATE_ARCHETYPE]
+        # the graduates' guard set, never the archetype's family size
+        self.assertEqual(imm.series_override("KXQTRIALA"), dataclasses.replace(arch, size_mult=None))
+        self.assertTrue(imm.quote_trial_rules("KXQTRIALA"))
+        self.assertEqual(imm.event_top_n_for("KXQTRIALA"),
+                         imm._scaled_top_n(imm.SCAN_GRADUATE_EVENT_TOP_N))
+        # x1: every hour of a week, a Saturday, and out of the base size split test
+        for h in range(24 * 7):
+            self.assertEqual(imm._hour_window_mult("KXQTRIALA", utc(2026, 11, 30) + timedelta(hours=h)),
+                             1.0, h)
+        sat = utc(2026, 12, 5, 17)                                     # Saturday noon ET
+        with mock.patch.object(imm, "SAT_SIZE_MULT", 2.0):
+            self.assertEqual(imm.saturday_size_mult("KXQTRIALA", sat), 1.0)
+            self.assertEqual(imm.saturday_size_mult("KXQTRIALB", sat), 2.0)   # not a member
+        self.assertIsNone(imm.size_test_arm("KXQTRIALA"))
+        self.assertEqual(imm.load_quote_trials(), 0)                    # mtime-gated
+        with mock.patch.object(imm, "QUOTE_TRIALS", False), \
+                mock.patch.object(imm, "ALLOWLIST_ONLY", True):         # the kill switch
+            self.assertFalse(a(self.T))
+            self.assertFalse(imm.quote_trial_rules("KXQTRIALA"))
+
+    def test_a_trial_market_takes_the_open_scans_realtime_rules(self):
+        self._trials({"KXQTRIALA": {"state": "on", "sources": ["kalshi https://kalshi.com/"]}})
+        live = {"state": "on", "sources": ["espn https://www.espn.com/"]}
+        dated = _meta(ticker=self.T, event_ticker="KXQTRIALA-27JAN31", series="KXQTRIALA",
+                      cutoff=utc(2027, 1, 31, 5), open_time=utc(2026, 12, 1),
+                      close_time=utc(2027, 2, 1), program_start=utc(2026, 12, 1),
+                      program_end=utc(2027, 2, 1))
+        self.assertIsNone(imm.quote_trial_screen(dated))
+        undated = dataclasses.replace(dated, cutoff=None)
+        self.assertEqual(imm.quote_trial_screen(undated), "trial_undated")
+        with mock.patch.object(imm, "SCAN_REQUIRE_DATED", False):     # the scan's own knob
+            self.assertIsNone(imm.quote_trial_screen(undated))
+        self.assertEqual(imm.quote_trial_screen(dated, {"state": "on"}), "trial_sources_unknown")
+        # a live feed: out while the reward window covers the resolution (prong B)
+        self.assertEqual(imm.quote_trial_screen(dated, live), "trial_live_source")
+        early = dataclasses.replace(dated, program_end=utc(2026, 12, 5))
+        self.assertIsNone(imm.quote_trial_screen(early, live))
+        # ... and on a categorical, whatever its window: the open scan's 'shape'
+        # rule kept those out of it (KXLLM1's leaderboard, 12/04)
+        cat = dataclasses.replace(early, ticker="KXQTRIALA-27JAN31-GOOG")
+        self.assertEqual(imm.quote_trial_screen(cat, live), "trial_live_source")
+        self.assertIsNone(imm.quote_trial_screen(cat))                 # no live feed: quotable
+        with mock.patch.object(imm, "SCAN_REQUIRE_NUMERIC", False):    # the scan's own knob
+            self.assertIsNone(imm.quote_trial_screen(cat, live))
+        self.assertTrue(imm.scan_numeric_strike(self.T))
+        self.assertFalse(imm.scan_numeric_strike("KXQTRIALA-27JAN31-GOOG"))
+        self.assertTrue(imm.scan_numeric_strike("KXQTRIALA-27JAN31-GOOG", "greater"))
+        self.assertEqual(imm.scan_shape_reason("KXQTRIALA-27JAN31-GOOG"), "shape")
+        self.assertIsNone(imm.scan_shape_reason(self.T))
+        # _screen reads them for a trial market only, and a member is not kept on them
+        bot = IncentiveMarketMaker(client=None, live=False)
+        now = utc(2026, 12, 4, 15)
+        self.assertIsNone(bot._screen(dated, now))
+        self.assertEqual(bot._screen(undated, now), "trial_undated")
+        self.assertEqual(bot._screen(undated, now, member=True), "trial_undated")
+        for r in ("trial_undated", "trial_live_source", "trial_sources_unknown"):
+            self.assertIn(r, imm.STICKY_DEATH_REASONS)
+        other = dataclasses.replace(undated, ticker="KXQTRIALC-27JAN31-T5",
+                                    event_ticker="KXQTRIALC-27JAN31", series="KXQTRIALC")
+        self.assertIsNone(bot._screen(other, now))
+
+    def test_a_series_joined_by_its_shape_takes_its_listed_siblings_guard_set(self):
+        a = IncentiveMarketMaker._allowed
+        sib, new = "KXQSHAPESIB", "KXQSHAPENEW"
+        sib_ov = imm.SeriesOverride(safe_join=True, min_est_per_day=0.0, max_position=123.0)
+        imm.SERIES_OVERRIDES[sib] = sib_ov
+        self.assertNotIn("run-logs", imm.shape_auto_path())
+        with mock.patch.object(imm, "EXTRA_ALLOW_SERIES", set(imm.EXTRA_ALLOW_SERIES) | {sib}), \
+                mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertFalse(a(new + "-27JAN31-T5"))
+            n = self._shapes({new: {"sibling": sib},
+                              "KXQSHAPENOSIB": {},                       # no sibling
+                              "KXQSHAPESELF": {"sibling": "KXQSHAPESELF"},
+                              "KXQSHAPECHAIN": {"sibling": new},         # a member as sibling
+                              "KXQSHAPEMENTION": {"sibling": sib},       # a mention book
+                              "KXQSHAPEX": {"sibling": "KXCPIQ"}})       # a blocked sibling
+            self.assertEqual(n, 1)
+            self.assertEqual(imm.SHAPE_AUTO_SERIES, {new: sib})
+            self.assertTrue(a(new + "-27JAN31-T5"))
+            self.assertIn("shape join (shape_auto_series.json)",
+                          IncentiveMarketMaker.admission_paths(new + "-27JAN31-T5"))
+            imm.ensure_family_override(new)
+            self.assertIs(imm.SERIES_OVERRIDES[new], sib_ov)             # the sibling's own
+            self.assertEqual(self._shapes({new: {"sibling": sib}}), 0)   # the same members
+            with mock.patch.object(imm, "SHAPE_AUTO", False):           # the kill switch
+                self.assertFalse(a(new + "-27JAN31-T5"))
+        # the sibling's list no longer takes it: neither is the member taken
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertFalse(imm.shape_auto_series(new))
+            self.assertFalse(a(new + "-27JAN31-T5"))

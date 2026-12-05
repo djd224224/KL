@@ -319,5 +319,42 @@ class PaceOffTests(unittest.TestCase):
         self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (0, 0))       # judged: off for the period
         self.assertEqual(L[R1]["pace_off"]["pre"], {"bid_size": 18000, "ask_size": 0})
 
+    # ---- WHAT IT DID (P4, 2026-12-04: "it reports what it did instead of asking")
+    def test_each_new_off_is_recorded_once(self):
+        log = os.path.join(self.d, "w", "pace_off.jsonl")
+        ex = ("--pace-off", "0.75", "--pace-off-gap-min", "0", "--pace-off-log", log)
+        _L, out = self.run_tune(extra=ex)
+        self.assertFalse(os.path.exists(log))                                  # a first read: no off
+        self.assertNotIn("PACE OFF:", out)
+        _L, out = self.run_tune(extra=ex)
+        rows = [json.loads(x) for x in open(log, encoding="utf-8")]
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual((r["ticker"], r["proj"], r["reads"], r["period"], r["under"]), (R1, 0.31, 2, PS, 0.75))
+        self.assertEqual(r["pre"], {"bid_size": 4500, "ask_size": 0})
+        self.assertGreaterEqual(r["hours_in"], 29.9)
+        self.assertIn(f"PACE OFF: 1 market(s) off for the period, recorded in {log}", out)
+        # the next run keeps the off and records nothing new
+        _L, out = self.run_tune(extra=ex)
+        self.assertEqual(len(open(log, encoding="utf-8").read().splitlines()), 1)
+        self.assertNotIn("PACE OFF:", out)
+
+    def test_the_record_sits_beside_the_wave_history(self):
+        hist = os.path.join(self.d, "wave", "history.json")
+        ex = ("--pace-off", "0.75", "--pace-off-gap-min", "0", "--bank-hist", hist)
+        self.run_tune(extra=ex)
+        self.run_tune(extra=ex)
+        self.assertEqual(len(open(os.path.join(self.d, "wave", "pace_off.jsonl"), encoding="utf-8")
+                             .read().splitlines()), 1)
+        # "" = no record (the offs stand all the same)
+        self.proj[R2] = 0.20
+        L, out = self.run_tune(extra=ex + ("--pace-off-log", ""))
+        L, out = self.run_tune(extra=ex + ("--pace-off-log", ""))
+        self.assertEqual((L[R2]["bid_size"], L[R2]["ask_size"]), (0, 0))
+        self.assertEqual(len(open(os.path.join(self.d, "wave", "pace_off.jsonl"), encoding="utf-8")
+                             .read().splitlines()), 1)
+        self.assertNotIn("PACE OFF:", out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -41,7 +41,27 @@ _guard).
 
 AND NO EMAIL (2026-12-03). The same hook refuses an SMTP connection or send, and any
 socket to a mail port, so no test can email or text Jack whatever credentials it finds
-(see _MAIL_EVENTS)."""
+(see _MAIL_EVENTS).
+
+BEFORE ANY KL IMPORT (2026-12-04; Jack: "Do this task here", to "Test sandbox: forget
+all live import-time loads"). 70 test modules imported the code they test before they
+called install(), and in 44 of them that code read the LIVE run-logs at import:
+incentive_mm's import-time loaders read 15 files (on 12/04: 8,146 wave markets in
+PVD_MARKETS and 1,348 events in FORCE_EVENTS, 412 election series, 175 family
+verdicts, 1,269 election date rows, the Saturday gate's PASS ...); imm_quote_gaps,
+imm_saturday_tracker and send_imm_digest copied Jack's live env_overrides.txt into
+the test's environment before the bot read its config; imm_launcher_env read the
+bot's config history. A test could pass or fail on what the box held that hour.
+Undoing it after the import does not work: most loaders keep what they hold when
+their file goes missing, one load fills several globals (load_pvd_markets rebinds
+FORCE_EVENTS), the env is already in os.environ, and a hand-kept list of them drifts
+as loaders are added (the info-risk gate's own reset, 12/03, was such a list). So
+the sandbox comes up FIRST: every test module calls install() before its first KL
+import (test_imm_test_sandbox checks the order in all of them), incentive_mm then
+takes STATUS_DIR from IMM_STATUS_DIR -- the sandbox's -- and each import-time load
+reads the sandbox. And install() raises at its first call when a KL module was
+imported before it (_early_kl_modules), naming them, rather than let a test run on
+live data."""
 import importlib.abc
 import os
 import sys
@@ -257,15 +277,37 @@ class _SweepFinder(importlib.abc.MetaPathFinder):
         return None
 
 
+def _early_kl_modules(modules=None) -> list:
+    """The KL modules imported before the sandbox came up -- their import-time code ran
+    against the live run-logs -- by name, sorted: never this module, __main__ (the
+    script running) or a test module (its own first lines install the sandbox)."""
+    found = []
+    for name, m in list((sys.modules if modules is None else modules).items()):
+        f = getattr(m, "__file__", None) or ""
+        if name in (__name__, "__main__") or not _is_kl_file(f) \
+                or os.path.basename(f).startswith("test_"):
+            continue
+        found.append(name)
+    return sorted(found)
+
+
 def install(imm=None) -> str:
     """Point every live run-logs path of incentive_mm (and of the KL modules already
     imported, and of every KL module imported after this) at one temporary folder for
     this process, and IMM_STATUS_DIR at its incentive-mm folder; and refuse, from here
     on, every write, delete or rename of a live run-logs path (the write guard above).
+    A test module calls it before its first KL import; the first call raises when KL
+    code was imported before it (its import-time loads read the live run-logs).
     Idempotent; returns the folder."""
     _install_guard()
     tmp = _state["tmp"]
     if tmp is None:
+        early = _early_kl_modules()
+        if early:
+            raise RuntimeError(
+                "test sandbox: imported before the sandbox came up, so their import-time "
+                f"loads read the LIVE run-logs: {', '.join(early)}. Call "
+                "imm_test_sandbox.install() before the first KL import (see imm_test_sandbox.py)")
         tmp = tempfile.mkdtemp(prefix="imm_sandbox_")
         _state["tmp"] = tmp
     if not any(isinstance(f, _SweepFinder) for f in sys.meta_path):

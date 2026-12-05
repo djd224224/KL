@@ -9,9 +9,9 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
-import imm_live_tests as lt
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import imm_live_tests as lt
 
 NOW = datetime(2026, 11, 5, 12, 0, tzinfo=timezone.utc)      # the 7:00 ET run
 T_1104 = datetime(2026, 11, 4, 15, 0, tzinfo=timezone.utc).timestamp()

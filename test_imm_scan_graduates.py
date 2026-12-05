@@ -5,8 +5,9 @@ import dataclasses
 import unittest
 from unittest import mock
 
-import incentive_mm as imm
 import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import incentive_mm as imm
 imm_test_sandbox.install(imm)
 
 M = imm.IncentiveMarketMaker
@@ -53,6 +54,13 @@ class ScanGraduateTests(unittest.TestCase):
         self.assertEqual(imm.SCAN_GRADUATE_SERIES & later, later)
         self.assertIn("KXUTHOMEPRICE", imm._CUT_1128_SERIES)
         cut |= later
+        # ...and four by the 11/30 scan-graduate review, by their blocklist
+        # entries (3973af5, Jack 2026-11-30: "Block it", of KXNERIVISITS; then
+        # 72cd083, "Turn off 9/10/11")
+        cut_1130 = imm.SCAN_GRADUATE_SERIES & set(imm._CUT_1130_SERIES)
+        self.assertEqual(sorted(cut_1130), ["KXMAMDANIEO", "KXNERIVISITS",
+                                            "KXNETFLIXTOPVIEWSMOVIE", "KXWYCOAL"])
+        cut |= cut_1130
         for s in sorted(imm.SCAN_GRADUATE_SERIES - cut):
             self.assertTrue(M._allowed(f"{s}-X"), s)
             self.assertFalse(M._blocked(f"{s}-X"), s)
