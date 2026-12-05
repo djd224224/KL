@@ -34994,6 +34994,274 @@ class TestSweepBreaker(unittest.TestCase):
         self.assertEqual(len(self._trips()), 1)
 
 
+class _GapClient(_HandoffClient):
+    """_HandoffClient that also serves our fills (Kalshi's REST shape, newest
+    first) from min_ts on, and records each read."""
+
+    def __init__(self, resting, fills):
+        super().__init__(resting)
+        self.fills = list(fills)
+        self.fill_reads = []
+
+    def get_fills(self, **kw):
+        self.fill_reads.append(dict(kw))
+        rows = [f for f in self.fills if f["ts"] >= (kw.get("min_ts") or 0)]
+        return {"fills": sorted(rows, key=lambda f: -f["ts"]), "cursor": None}
+
+
+class TestRestartGapReplay(unittest.TestCase):
+    """RESTART GAP REPLAY (Jack 2026-12-05: "Yes, build both", after "why
+    wasnt the rest taken down when the first quote filled?"). 13:55:50Z 12/05:
+    KXMASHAM-26DEC18-T2.00's 240-lot bid filled out the second the old run
+    shut down for a code save, T2.25's 16 s later with no process up. The
+    sweep breaker reads the WS feed only, so neither tripped it, and the
+    relaunch re-quoted the event (T2.50's bid alone at 19c) until the toxic
+    halt at 14:04Z. Now the relaunch replays the gap's fills through it."""
+
+    E, Z = "KXGOOD-99DEC31", "KXOTHER-99DEC31"
+    A, B, C, ZT = E + "-A", E + "-B", E + "-C", Z + "-Z"
+
+    def setUp(self):
+        _clean_persist()
+        try:
+            os.remove(imm.restart_handoff_path())
+        except OSError:
+            pass
+        self.addCleanup(_clean_persist)
+        for name, v in (("SWEEP_BREAKER", "on"), ("SWEEP_HOLD_SECS", 600.0),
+                        ("SWEEP_HOLDOUT", 0.0), ("RESTART_GAP_REPLAY", True),
+                        ("RESTART_GAP_REPLAY_WS_WAIT_SECS", 0.0),
+                        ("RESTART_GAP_REPLAY_SUB_GRACE_SECS", 0.0)):
+            p = mock.patch.object(imm, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+        self.now = time.time()
+        self.h_ts = self.now - 60.0          # the old run handed over a minute ago
+        self.recs = []
+        self.logs = []
+
+    def _ver(self, ticker, side, px, rem):
+        return {"t": ticker, "side": side, "coid": "imm-old-x",
+                "placed": self.h_ts - 300.0, "v": [[self.h_ts - 300.0, px, None, rem]],
+                "f": {}}
+
+    def _handoff(self, join, seen=None):
+        data = {"ts": self.h_ts, "run_id": "old", "kept": 3,
+                "order_ids": ["a0", "a1", "z0"], "fill_join": join}
+        if seen is not None:
+            data["ws_trade_ids"] = seen
+        with open(imm.restart_handoff_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def _resting(self, oid, ticker, side, px, rem):
+        return {"order_id": oid, "ticker": ticker, "status": "resting",
+                "client_order_id": f"imm-old-{oid}", "book_side": side,
+                "yes_price": px, "remaining_count": rem,
+                "created_time": datetime.fromtimestamp(
+                    self.h_ts - 300.0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+    def _fill(self, tid, oid, ticker, px, n, dt, taker=False):
+        ts = self.h_ts + dt
+        return {"trade_id": tid, "fill_id": tid, "order_id": oid, "ticker": ticker,
+                "market_ticker": ticker, "side": "yes", "action": "buy",
+                "count_fp": f"{n:.2f}", "yes_price_dollars": f"{px / 100:.4f}",
+                "is_taker": taker, "ts": int(ts),
+                "created_time": datetime.fromtimestamp(ts, timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ")}
+
+    def _bot(self, fills, resting=None, feed=True):
+        if resting is None:
+            resting = [self._resting("a0", self.A, "bid", 19, 240.0),
+                       self._resting("a1", self.A, "ask", 20, 400.0),
+                       self._resting("z0", self.ZT, "bid", 40, 20.0)]
+        bot = IncentiveMarketMaker(client=_GapClient(resting, fills), live=True)
+        bot._sink = lambda name, rec: self.recs.append((name, dict(rec)))
+        self.assertEqual(bot._adopt_restart_handoff(), len(resting))
+        if feed:
+            bot._ws = _FakeFeed()
+            bot._ws.status = lambda: {"connected": True, "healthy": True}
+        return bot
+
+    def _join(self, **extra):
+        j = {"g1": self._ver(self.B, "bid", 86, 240.0),     # swept out in the gap
+             "g2": self._ver(self.C, "bid", 55, 240.0),     # ...and 16 s later
+             "s1": self._ver(self.C, "bid", 54, 30.0),      # its fill the old feed took
+             "a0": self._ver(self.A, "bid", 19, 240.0),
+             "a1": self._ver(self.A, "ask", 20, 400.0),
+             "z0": self._ver(self.ZT, "bid", 40, 20.0)}
+        j.update(extra)
+        return j
+
+    def _trips(self):
+        return [r for name, r in self.recs if name == "ws_sweep"]
+
+    def test_a_sweep_in_the_gap_pulls_and_holds_the_event_at_startup(self):
+        self._handoff(self._join(), seen=["t-s1"])
+        fills = [self._fill("t-g1", "g1", self.B, 86, 240, 1.0),
+                 self._fill("t-g2", "g2", self.C, 55, 240, 17.0),
+                 self._fill("t-s1", "s1", self.C, 54, 30, -5.0),      # the old feed's
+                 self._fill("t-tk", "g1", self.B, 86, 5, 2.0, taker=True),
+                 self._fill("t-man", "manual", self.B, 80, 50, 3.0),  # not our order
+                 self._fill("t-old", "g1", self.B, 86, 5, -200.0)]    # before the lookback
+        bot = self._bot(fills)
+        self.assertEqual(bot._replay_restart_gap_fills(), 2)
+        # one read, from the lookback before the handoff
+        self.assertEqual([r["min_ts"] for r in bot.client.fill_reads],
+                         [int(self.h_ts - imm.RESTART_GAP_REPLAY_LOOKBACK_SECS) - 1])
+        trips = self._trips()
+        self.assertEqual(len(trips), 1)              # the event trips once
+        t = trips[0]
+        self.assertEqual((t["mode"], t["event"], t["ticker"], t["order_id"], t["side"],
+                          t["px"], t["count"], t["rem_before"], t["restart_gap"]),
+                         ("on", self.E, self.B, "g1", "bid", 86.0, 240.0, 240.0, True))
+        self.assertEqual(sorted(x[1] for x in t["pull"]), ["a0", "a1"])   # not z0
+        self.assertEqual(sorted(bot.client.cancelled), ["a0", "a1"])
+        self.assertTrue(bot.sweep_held(self.E, time.time() + 10))
+        self.assertFalse(bot.sweep_held(self.Z, time.time()))
+        self.assertEqual((bot._sweep["gap_replayed"], bot._sweep["trips_live"]), (2, 1))
+        # the gap path leaves the view and the feed's fill log alone
+        self.assertEqual((bot._resting_view, list(bot._ws_fill_log)), ({}, []))
+        # the new feed carrying a replayed fill again: counted once
+        bot._ws.events = [("fill", {"order_id": "g2", "market_ticker": self.C,
+                                    "count_fp": "240.00", "is_taker": False,
+                                    "ts_ms": int((self.h_ts + 17) * 1000),
+                                    "trade_id": "t-g2"})]
+        bot._ws_process_events(time.time())
+        self.assertEqual(bot._sweep["dup_fills"], 1)
+        self.assertEqual(len(self._trips()), 1)
+        # and its trade ids go into the next handoff's list
+        self.assertEqual(bot._ws_trade_ids_export(time.time()), ["t-g1", "t-g2"])
+
+    def test_a_partial_gap_fill_waits_for_the_fill_that_clears_it(self):
+        self._handoff(self._join(g3=self._ver(self.B, "bid", 70, 20.0)), seen=[])
+        fills = [self._fill("t-p1", "g3", self.B, 70, 8, 1.0),
+                 self._fill("t-p2", "g3", self.B, 70, 12, 3.0)]
+        bot = self._bot(fills)
+        self.assertEqual(bot._replay_restart_gap_fills(), 2)
+        trips = self._trips()
+        self.assertEqual([(t["order_id"], t["count"], t["rem_before"]) for t in trips],
+                         [("g3", 12.0, 12.0)])
+        # a lone partial never trips
+        self.recs.clear()
+        _clean_persist()
+        self._handoff(self._join(g3=self._ver(self.B, "bid", 70, 20.0)), seen=[])
+        bot = self._bot([self._fill("t-p1", "g3", self.B, 70, 8, 1.0)])
+        self.assertEqual(bot._replay_restart_gap_fills(), 1)
+        self.assertEqual((self._trips(), getattr(bot.client, "cancelled", [])), ([], []))
+
+    def test_a_handoff_without_the_list_replays_only_the_fills_after_it(self):
+        # the first relaunch onto this code: the old run wrote no ws_trade_ids
+        self._handoff(self._join())
+        fills = [self._fill("t-g1", "g1", self.B, 86, 240, -5.0),    # maybe the feed's
+                 self._fill("t-g2", "g2", self.C, 55, 240, 17.0)]
+        bot = self._bot(fills)
+        self.assertEqual(bot._replay_restart_gap_fills(), 1)
+        self.assertEqual([r["min_ts"] for r in bot.client.fill_reads],
+                         [int(self.h_ts) - 1])
+        self.assertEqual([t["order_id"] for t in self._trips()], ["g2"])
+
+    def test_off_no_feed_or_no_handoff_replays_nothing(self):
+        fills = [self._fill("t-g1", "g1", self.B, 86, 240, 1.0)]
+        self._handoff(self._join(), seen=[])
+        with mock.patch.object(imm, "RESTART_GAP_REPLAY", False):
+            bot = self._bot(fills)
+            self.assertEqual(bot._replay_restart_gap_fills(), 0)
+        self.assertEqual(bot.client.fill_reads, [])
+        self._handoff(self._join(), seen=[])
+        bot = self._bot(fills, feed=False)                # IMM_WS=off: no breaker
+        self.assertEqual(bot._replay_restart_gap_fills(), 0)
+        self.assertEqual(bot.client.fill_reads, [])
+        # a startup that adopted nothing (no handoff file)
+        bot = IncentiveMarketMaker(client=_GapClient([], fills), live=True)
+        bot._ws = _FakeFeed()
+        self.assertEqual(bot._replay_restart_gap_fills(), 0)
+        self.assertEqual(bot.client.fill_reads, [])
+        # ...and the replay runs once: the handoff is spent
+        self._handoff(self._join(), seen=[])
+        bot = self._bot(fills)
+        self.assertEqual(bot._replay_restart_gap_fills(), 1)
+        self.assertEqual(bot._replay_restart_gap_fills(), 0)
+        self.assertEqual(len(bot.client.fill_reads), 1)
+
+    def _adopted_a0_fill(self, after_read_s):
+        """A relaunch that read a0 with 100 left at adoption, and one 100-lot
+        fill on a0 stamped `after_read_s` after that read."""
+        self._handoff(self._join(), seen=[])
+        resting = [self._resting("a0", self.A, "bid", 19, 100.0),
+                   self._resting("a1", self.A, "ask", 20, 400.0)]
+        bot = IncentiveMarketMaker(client=_GapClient(resting, []), live=True)
+        bot._sink = lambda name, rec: self.recs.append((name, dict(rec)))
+        self.assertEqual(bot._adopt_restart_handoff(), 2)
+        bot._ws = _FakeFeed()
+        bot._ws.status = lambda: {"connected": True}
+        t_read = bot._fill_join["a0"]["v"][-1][0]           # the adoption read
+        ts = t_read + after_read_s
+        bot.client.fills = [{**self._fill("t-a0", "a0", self.A, 19, 100, 0.0),
+                             "ts": int(ts),
+                             "created_time": datetime.fromtimestamp(
+                                 ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}]
+        return bot
+
+    def test_a_fill_about_when_its_order_was_adopted_is_left_to_the_feed(self):
+        # stamped half a second after the adoption read: the read may already
+        # net it out, so the replay cannot say what was left and skips it
+        bot = self._adopted_a0_fill(0.5)
+        self.assertEqual(bot._replay_restart_gap_fills(), 0)
+        self.assertEqual(self._trips(), [])
+
+    def test_a_fill_after_the_adoption_read_counts_against_it(self):
+        # 5 s after the read (the feed not subscribed yet): the read's 100 is
+        # what was left, so a 100-lot fill took it all -- a sweep
+        bot = self._adopted_a0_fill(5.0)
+        self.assertEqual(bot._replay_restart_gap_fills(), 1)
+        self.assertEqual([(t["order_id"], t["count"], t["rem_before"])
+                          for t in self._trips()], [("a0", 100.0, 100.0)])
+        self.assertEqual(bot.client.cancelled, ["a1"])
+
+    def test_a_partial_after_the_adoption_read_nets_out_of_the_next_feed_fill(self):
+        # 40 of the read's 100, 5 s after it: the ledger still says 100, so
+        # the feed's 60 that clears the rest must find 60 left -- a sweep
+        bot = self._adopted_a0_fill(5.0)
+        bot.client.fills[0]["count_fp"] = "40.00"
+        self.assertEqual(bot._replay_restart_gap_fills(), 1)
+        self.assertEqual(self._trips(), [])
+        now = time.time()
+        bot._sweep_note_fill({"order_id": "a0", "market_ticker": self.A,
+                              "count_fp": "60.00", "is_taker": False,
+                              "ts_ms": int(now * 1000), "trade_id": "t-a0-2"}, now)
+        self.assertEqual([(t["order_id"], t["count"], t["rem_before"])
+                          for t in self._trips()], [("a0", 60.0, 60.0)])
+        self.assertEqual(bot.client.cancelled, ["a1"])
+
+    def test_the_handoff_lists_the_feeds_recent_trade_ids(self):
+        bot = IncentiveMarketMaker(client=_HandoffClient([]), live=True)
+        now = time.time()
+        bot._ws_trade_seen = {"t-new": now - 10.0, "t-edge": now - 170.0,
+                              "t-old": now - 1000.0}
+        with mock.patch.object(bot, "_restart_preflight", return_value=(True, "ok")):
+            self.assertTrue(bot._prepare_restart_handoff())
+        with open(imm.restart_handoff_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["ws_trade_ids"], ["t-edge", "t-new"])
+        # an export that fails leaves the list out (the relaunch then replays
+        # only the fills after the handoff, never one this run took)
+        bot._ws_trade_seen = None
+        self.assertIsNone(bot._ws_trade_ids_export(now))
+
+    def test_every_feed_fill_is_noted_and_only_replayed_ids_are_dropped(self):
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot._ws = _FakeFeed()
+        bot._resting_view = {self.A: [{"order_id": "o1", "side": "bid", "px": 40.0,
+                                       "rem": 20.0, "placed": self.now, "pad": False}]}
+        body = {"order_id": "o1", "market_ticker": self.A, "count_fp": "8.00",
+                "is_taker": False, "ts_ms": int(self.now * 1000), "trade_id": "t-1"}
+        bot._ws.events = [("fill", dict(body)), ("fill", dict(body))]
+        bot._ws_process_events(self.now)
+        # a repeated id the replay never took is booked as before (16 of 20)
+        self.assertEqual(bot._resting_view[self.A][0]["rem"], 4.0)
+        self.assertEqual((bot._sweep["dup_fills"], sorted(bot._ws_trade_seen)), (0, ["t-1"]))
+
+
 class TestSweepBreakerCycle(unittest.TestCase):
     """`on` keeps a held event's quotes out of the cycle; `dry` never does."""
     T = "KXGOOD-99DEC31-A"

@@ -72,6 +72,7 @@ Lookup tables for the market-wave runbook (`SKILL.md` beside this file). Read th
 | `IMM_FAIR_HOLD_PULL` | on (2063782: a held or stale coin / FX series, every order pulled at once) |
 | `IMM_EARN_ONLY` | on (1fd880b: no rung rests that the walk would not pay, but the unwind) |
 | `IMM_SWEEP_BREAKER`, `IMM_SWEEP_HOLD_SECS` | on, 600 |
+| `IMM_RESTART_GAP_REPLAY` | 1 (12/05: fills that land while a restart hands the book over go through the sweep breaker at startup; the launcher relaunches a planned restart in 2s) |
 | `IMM_TAPE_TRIGGER`, `IMM_TAPE_WAVE_MIN_CT`, `IMM_WAVE_BREAKER` | ab 100%, 200, on |
 | `IMM_HEIGHTENED` | dry (b41c0d4) |
 | `IMM_MARK_EXTERNAL`, `IMM_PVD_FULL_EARN`, `IMM_PVD_ZERO_OFF` | on, on, 1 |

@@ -595,6 +595,21 @@ while ($true) {
     # cmd-level redirection appends raw utf-8 bytes; PowerShell's *>> would
     # write UTF-16 and wrap stderr lines in NativeCommandError noise.
     & cmd.exe /c "set PYTHONPATH=$UserSite&& set IMM_POLL_SECS=$PollSecs&& $ProbeEnv`"$Python`" `"$Repo\incentive_mm.py`" --live >> `"$log`" 2>&1"
-    Add-Content $log "$(Get-Date -Format u) launcher: bot exited (code $LASTEXITCODE); restarting in 30s"
-    Start-Sleep -Seconds 30
+    $code = $LASTEXITCODE
+    # RESTART GAP (Jack 2026-12-05: "Yes, build both"). A planned restart's
+    # clean exit -- code 0 with the restart_handoff.json it has just written --
+    # relaunches in 2s, not 30: the handed-over book rests unwatched until the
+    # new process adopts it (median 59s handoff -> adoption 11/20-12/05, 30s of
+    # it this sleep), and a fill landing then trips no breaker until the
+    # relaunch replays it (RESTART GAP REPLAY in incentive_mm.py). A crash, or
+    # any exit without a fresh handoff, keeps the 30s backoff. Takes effect
+    # when the launcher itself starts (restart_imm.ps1 -Task).
+    $wait = 30
+    $handoff = Join-Path $Repo "run-logs\incentive-mm\restart_handoff.json"
+    if ($code -eq 0 -and (Test-Path $handoff) -and
+        ((Get-Date) - (Get-Item $handoff).LastWriteTime).TotalSeconds -lt 120) {
+        $wait = 2
+    }
+    Add-Content $log "$(Get-Date -Format u) launcher: bot exited (code $code); restarting in ${wait}s"
+    Start-Sleep -Seconds $wait
 }

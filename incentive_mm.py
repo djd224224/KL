@@ -17531,6 +17531,43 @@ RESTART_KEEP_ORDERS = os.environ.get("IMM_RESTART_KEEP_ORDERS", "1") == "1"
 # RESTART_KEEP_MIN_CUTOFF_SECS (no
 # order within 30 min of its cutoff is kept), so nothing adopted is past either.
 RESTART_HANDOFF_MAX_AGE_SECS = _env_int("IMM_RESTART_HANDOFF_MAX_AGE_SECS", 1200)
+# RESTART GAP REPLAY (Jack 2026-12-05: "Yes, build both", after "why wasnt the
+# rest taken down when the first quote filled?"). The event sweep breaker and
+# the other fill breakers (group, candidate, wave, the tape trigger's windows,
+# the quake ask brake, the YouTube #2 / AS-test fill pauses) read our fills
+# off the WS feed (_sweep_note_fill) and nothing else. A fill that lands while
+# a planned restart hands the book over -- the old process has stopped
+# draining its feed, the new one has not subscribed yet -- reached the new run
+# only through its first REST fills poll, which books it and trips nothing.
+# 13:55:50Z 12/05: KXMASHAM-26DEC18-T2.00's 240-lot bid filled out the second
+# the old run shut down for a code save, T2.25's 16 s later with no process
+# up; the relaunch re-quoted the event (T2.50's 240 YES bid stood alone at
+# 19c after the sweep) until the toxic event halt at 14:04Z. 11/20-12/05:
+# 143 restart gaps (median 59 s handoff -> adoption), 21 of our maker fills
+# inside them, 17 of which took the whole rung (a sweep trip), in 17 events.
+# Now a handoff carries the trade ids its run's feed saw over the last
+# RESTART_GAP_REPLAY_LOOKBACK_SECS (ws_trade_ids). The relaunch that adopts
+# it waits for its own feed to connect (at most
+# RESTART_GAP_REPLAY_WS_WAIT_SECS), reads our REST fills from the lookback
+# on, and before its first cycle runs every maker fill the old feed never saw
+# through _sweep_note_fill -- what was left of the order read off the
+# handoff's fill join (_join_left, as the fills sink reads it). A sweep found
+# there pulls the event's adopted orders at once and holds the event as any
+# trip does. A handoff from a run without the list replays only the fills
+# after the handoff. The feed then drops the trade ids the replay took, so a
+# fill both the REST read and the new feed carry counts once (any other feed
+# message is taken as before). What it cannot do: a fill
+# while no process runs (T2.25) still lands -- this stops the relaunch
+# quoting into a swept event, not the sweep. IMM_RESTART_GAP_REPLAY=0 off.
+RESTART_GAP_REPLAY = os.environ.get("IMM_RESTART_GAP_REPLAY", "1") == "1"
+RESTART_GAP_REPLAY_LOOKBACK_SECS = max(
+    0.0, _env_float("IMM_RESTART_GAP_REPLAY_LOOKBACK_SECS", 120.0))
+RESTART_GAP_REPLAY_WS_WAIT_SECS = max(
+    0.0, _env_float("IMM_RESTART_GAP_REPLAY_WS_WAIT_SECS", 10.0))
+# after the feed connects: its fill subscription's round trip
+RESTART_GAP_REPLAY_SUB_GRACE_SECS = 1.0
+# the feed's trade ids are kept this long (the dedupe and the handoff's list)
+WS_TRADE_SEEN_KEEP_SECS = 3600.0
 # HELD WAVE MARKETS' CLOSING ORDERS RIDE THROUGH TOO (Jack 2026-11-13: "Yes,
 # keep them", on keeping the wave closing orders resting through bot
 # restarts, after "why are my old waves not trying to unwind --
@@ -18172,6 +18209,9 @@ _CONFIG_CODE_KNOBS = (
     "WS_AUDIT_TRIP_EXACT", "WS_AUDIT_COOLDOWN_SECS", "WS_STALE_LOG",
     # ...the in-cycle check and the event sweep breaker (2026-10-04)
     "WS_CHECK_IN_CYCLE", "WS_TICK_SECS", "SWEEP_BREAKER", "SWEEP_HOLD_SECS",
+    # ...and a restart gap's fills replayed through it (2026-12-05)
+    "RESTART_GAP_REPLAY", "RESTART_GAP_REPLAY_LOOKBACK_SECS",
+    "RESTART_GAP_REPLAY_WS_WAIT_SECS",
     # ...the faster fast cancel, its control and the first-sighting log (2026-10-17)
     "WS_FAST_CONFIRM_SECS", "WS_FAST_CONFIRM_HOLDOUT", "WS_SEEN_LOG",
     "SWEEP_MIN_CT", "SWEEP_HOLDOUT",
@@ -35872,6 +35912,16 @@ class IncentiveMarketMaker:
         # last read its resting orders: the view rebuild subtracts the fills
         # that landed after that read, which the read cannot hold
         self._ws_fill_log: Deque[Tuple[float, str, float]] = deque(maxlen=2000)
+        # trade id -> fill stamp of every fill _sweep_note_fill took (the feed's
+        # and a restart gap's replay), WS_TRADE_SEEN_KEEP_SECS: a handoff lists
+        # them so the relaunch replays only the others (RESTART GAP REPLAY)
+        self._ws_trade_seen: Dict[str, float] = {}
+        # the trade ids this run's gap replay took: the feed drops them, so a
+        # fill the REST read and the new feed both carry counts once
+        self._gap_replayed: Set[str] = set()
+        # the restart handoff this run adopted (_adopt_restart_handoff), for
+        # the gap replay before its first cycle
+        self._handoff_in: Optional[dict] = None
         self._resting_read_at = 0.0
         self._sweep = {"trips": 0, "trips_live": 0, "trips_control": 0,
                        "cancels": 0, "skipped_budget": 0, "skipped_writes": 0,
@@ -35880,7 +35930,10 @@ class IncentiveMarketMaker:
                        # escalation (2026-10-17): 2nd / 3rd+ trips of a chain,
                        # held longer live, and trips a longer hold would have
                        # kept out (dry)
-                       "esc_2": 0, "esc_3": 0, "esc_live": 0, "esc_shadowed": 0}
+                       "esc_2": 0, "esc_3": 0, "esc_live": 0, "esc_shadowed": 0,
+                       # feed fills the restart gap's replay had taken already,
+                       # and the fills it ran through (RESTART GAP REPLAY)
+                       "dup_fills": 0, "gap_replayed": 0}
         # candidate books on the feed (2026-10-08, WS_CANDIDATES): the
         # candidates the last universe refresh read (the feed carries them
         # beside the managed set last sent), how their books were read, the
@@ -39822,7 +39875,8 @@ class IncentiveMarketMaker:
                     self._ws_episode_end(o["order_id"], "cancel", now_ts,
                                          by="tape")
 
-    def _sweep_note_fill(self, body: dict, now_ts: float) -> None:
+    def _sweep_note_fill(self, body: dict, now_ts: float,
+                         gap: Optional[Tuple[float, str, float]] = None) -> None:
         """One of our WS fills. Every maker fill is logged (for the next view
         rebuild) and booked down in the resting view, whatever the mode.
         Then the EVENT SWEEP BREAKER (SWEEP_BREAKER): a maker fill that takes
@@ -39832,7 +39886,13 @@ class IncentiveMarketMaker:
             at once (on the fast-cancel budget), and the cycle quotes nothing
             there until the hold ends.
         A partial fill only books the order down, so a later fill that clears
-        the rest counts as the sweep. Never raises."""
+        the rest counts as the sweep. Every trade id is noted for the next
+        handoff, and one a restart gap's replay took is dropped whole (RESTART
+        GAP REPLAY). `gap` = (left before the fill,
+        book side, YES cents) for a fill a restart gap's replay hands in
+        (_replay_restart_gap_fills): it was read off the handoff's fill join,
+        and the view / fill log, which the relaunch's own reads already net
+        it out of, are left alone. Never raises."""
         try:
             oid = str(body.get("order_id") or "")
             t = str(body.get("market_ticker") or body.get("ticker") or "")
@@ -39840,11 +39900,24 @@ class IncentiveMarketMaker:
             n = float(raw if raw not in (None, "") else (body.get("count") or 0.0))
             fts = body.get("ts_ms")
             fts = float(fts) / 1000.0 if fts else float(body.get("ts") or now_ts)
+            tid = str(body.get("trade_id") or "")
+            if tid:
+                if tid in self._gap_replayed:
+                    # the restart gap's replay took this fill already (the
+                    # REST read and the new feed both carried it)
+                    self._sweep["dup_fills"] += 1
+                    return
+                self._ws_trade_seen[tid] = fts
+                if len(self._ws_trade_seen) > 20000:     # bounded memory
+                    cut = now_ts - WS_TRADE_SEEN_KEEP_SECS
+                    self._ws_trade_seen = {k: v for k, v in self._ws_trade_seen.items()
+                                           if v >= cut}
             maker = bool(oid and t and n > 0 and not body.get("is_taker"))
             mine = next((o for o in self._resting_view.get(t, ())
-                         if o["order_id"] == oid), None) if maker else None
+                         if o["order_id"] == oid), None) \
+                if maker and gap is None else None
             prior = 0.0
-            if maker:
+            if maker and gap is None:
                 if mine is None:   # placed since the last rebuild: its fills so far
                     prior = sum(f_n for _ft, f_oid, f_n in self._ws_fill_log
                                 if f_oid == oid)
@@ -39852,10 +39925,13 @@ class IncentiveMarketMaker:
             if mine is not None:
                 rem, side, px = mine["rem"], mine["side"], mine["px"]
                 mine["rem"] = max(0.0, rem - n)        # the view books the fill
+            elif gap is not None:
+                rem, side, px = float(gap[0]), str(gap[1]), float(gap[2])
             if maker and QUAKE_ASK_STRIKES and quake_gated(series_of(t)):
                 # a fill on one of our far-strike quake asks: brake every ask
                 # in the event at once (QUAKE_ASK_FILL_BRAKE_MIN)
-                q_side = mine["side"] if mine is not None else \
+                q_side = mine["side"] if mine is not None else str(gap[1]) \
+                    if gap is not None else \
                     str((self.state.ledger.get(oid) or {}).get("book_side") or "")
                 if q_side == "ask":
                     self._quake_ask_brake_note(t, now_ts, "WS fill")
@@ -39875,7 +39951,7 @@ class IncentiveMarketMaker:
                 return
             if body.get("is_taker"):
                 return
-            if mine is None:
+            if mine is None and gap is None:
                 led = self.state.ledger.get(oid)
                 if not led:
                     self._sweep["unknown_order"] += 1
@@ -40005,6 +40081,8 @@ class IncentiveMarketMaker:
                          for tk, o in pull]}
             if len(group) > 1:
                 rec["linked"] = list(group)
+            if gap is not None:
+                rec["restart_gap"] = True     # replayed at startup (RESTART GAP REPLAY)
             if esc_on:
                 rec.update(trip_n=esc_n, esc_hold_s=esc_hold, esc=SWEEP_ESCALATE,
                            esc_shadowed=shadowed)
@@ -40024,7 +40102,8 @@ class IncentiveMarketMaker:
                                         f"escalation {SWEEP_ESCALATE}, would hold "
                                         f"{esc_hold / 60:.0f} min"))
             log(f"{self.tag} sweep breaker ({mode}): {t} "
-                f"{side.upper()} @ {px:g}c filled out ({n:g}) -> "
+                + ("[restart gap fill] " if gap is not None else "")
+                + f"{side.upper()} @ {px:g}c filled out ({n:g}) -> "
                 f"{'pulling' if live else 'would pull'} "
                 f"{len(pull)} order(s) in {ev}"
                 + (f" + linked {'/'.join(group)}"
@@ -53433,6 +53512,11 @@ class IncentiveMarketMaker:
                    # the fills sink's join (FILL_JOIN_*): the relaunch books
                    # every fill that lands after this run's last poll
                    "fill_join": self._join_export()}
+        # the trade ids this run's feed took (RESTART GAP REPLAY): the
+        # relaunch replays the gap's other fills through the breakers
+        seen = self._ws_trade_ids_export(now_ts)
+        if seen is not None:
+            payload["ws_trade_ids"] = seen
         try:
             os.makedirs(STATUS_DIR, exist_ok=True)
             tmp = restart_handoff_path() + ".tmp"
@@ -53452,6 +53536,136 @@ class IncentiveMarketMaker:
             + f"; cancelled {n_cx} on gated / fast-lane / "
             f"near-cutoff / unselected markets")
         return True
+
+    def _ws_trade_ids_export(self, now_ts: float) -> Optional[List[str]]:
+        """The trade ids _sweep_note_fill took over the last
+        RESTART_GAP_REPLAY_LOOKBACK_SECS (and a minute more), for a restart
+        handoff: the relaunch replays only the gap's fills not among them
+        (RESTART GAP REPLAY). None on any failure -- the handoff then goes
+        without the list and the relaunch replays only the fills after it,
+        never one this run already took. Never raises."""
+        try:
+            cut = now_ts - RESTART_GAP_REPLAY_LOOKBACK_SECS - 60.0
+            return sorted(str(k) for k, v in list(self._ws_trade_seen.items())
+                          if k and float(v) >= cut)
+        except Exception:
+            return None
+
+    def _replay_restart_gap_fills(self) -> int:
+        """RESTART GAP REPLAY (see RESTART_GAP_REPLAY): once, at startup, after
+        the feed has started and before the first cycle. Each maker fill of
+        ours that landed from the adopted handoff's lookback on, and that its
+        run's feed never took, goes through _sweep_note_fill oldest first,
+        with what was left of its order read off the handoff's fill join as
+        the fills sink reads it -- so a sweep that hit while the book changed
+        hands trips the breaker now, as it would have live. Returns the number
+        of fills replayed. Never raises."""
+        data, self._handoff_in = self._handoff_in, None
+        if not (RESTART_GAP_REPLAY and self.live and isinstance(data, dict)) \
+                or self._ws is None:
+            return 0
+        try:
+            h_ts = float(data.get("ts") or 0.0)
+            if h_ts <= 0:
+                return 0
+            seen_raw = data.get("ws_trade_ids")
+            if isinstance(seen_raw, list):
+                seen = {str(x) for x in seen_raw if x}
+                start = h_ts - RESTART_GAP_REPLAY_LOOKBACK_SECS
+            else:           # a handoff from a run before the list: after it only
+                seen, start = set(), h_ts
+            # the new feed first, so it and the read below leave no hole
+            deadline = time.time() + RESTART_GAP_REPLAY_WS_WAIT_SECS
+            while True:
+                try:
+                    connected = bool(self._ws.status().get("connected"))
+                except Exception:
+                    connected = False
+                if connected or time.time() >= deadline:
+                    break
+                time.sleep(0.25)
+            if connected:
+                time.sleep(RESTART_GAP_REPLAY_SUB_GRACE_SECS)
+            got: List[Tuple[float, str, dict]] = []
+            cursor = None
+            for _page in range(20):
+                resp = self.client.get_fills(min_ts=int(start) - 1, limit=200,
+                                             cursor=cursor) or {}
+                batch = resp.get("fills") or []
+                for f in batch:
+                    tid = str(f.get("trade_id") or f.get("fill_id") or "")
+                    oid = str(f.get("order_id") or "")
+                    # ours = an order the handoff's fill join holds: it also
+                    # says what was left of the order before the fill
+                    if not tid or tid in seen or f.get("is_taker") \
+                            or oid not in self._fill_join:
+                        continue
+                    dt = parse_iso_utc(f.get("created_time") or "")
+                    fts = dt.timestamp() if dt else float(self._fill_ts(f))
+                    if fts < start:
+                        continue
+                    got.append((fts, tid, f))
+                cursor = resp.get("cursor")
+                if not cursor or not batch:
+                    break
+            if not got:
+                log(f"{self.tag} restart gap replay: no fill of ours the feed "
+                    f"missed since {datetime.fromtimestamp(start, timezone.utc):%H:%M:%S}Z "
+                    f"(handoff {datetime.fromtimestamp(h_ts, timezone.utc):%H:%M:%S}Z"
+                    + ("" if isinstance(seen_raw, list) else ", no trade-id list")
+                    + f"; feed {'connected' if connected else 'NOT connected'})")
+                return 0
+            got.sort(key=lambda x: (x[0], x[1]))
+            # the batch registers on its orders' versions first: what was left
+            # before a fill counts that order's earlier fills (_join_note_fills)
+            self._join_note_fills([f for _fts, _tid, f in got])
+            now_ts = time.time()
+            n_run, rows = 0, []
+            trips_before = self._sweep["trips"]
+            for fts, tid, f in got:
+                count = float(f.get("count_fp") or f.get("count") or 0)
+                pxd = f.get("yes_price_dollars")
+                px_c = float(pxd) * 100 if pxd is not None else float(f.get("yes_price") or 0)
+                hit = self._join_fill(f, px_c, count)
+                if hit is None:
+                    continue
+                ent, vi = hit
+                v = ent["v"][vi]
+                left = self._join_left(ent, vi, float(self._fill_ts(f)), tid)
+                if left is None or not ent.get("side"):
+                    continue            # the join cannot say what was left
+                if len(v) > 4 and v[4] != "handoff" \
+                        and float(v[0]) > fts - FILL_JOIN_SKEW_SECS:
+                    # this run's adoption read, taken about when the fill
+                    # hit: it may already net the fill out -- the feed (up by
+                    # now) or the cycle's poll has it
+                    continue
+                px = float(v[2]) if v[2] is not None else float(v[1] or px_c)
+                t = str(f.get("market_ticker") or f.get("ticker") or ent.get("t") or "")
+                body = {"order_id": str(f.get("order_id") or ""), "market_ticker": t,
+                        "count_fp": count, "ts_ms": round(fts * 1000.0),
+                        "is_taker": False, "trade_id": tid}
+                self._sweep_note_fill(body, now_ts, gap=(left, str(ent["side"]), px))
+                if len(v) > 4 and v[4] != "handoff":
+                    # after this run's adoption read: the ledger it wrote still
+                    # holds the fill, so the feed's next fill on the order nets
+                    # it out, as it nets out the feed's own
+                    self._ws_fill_log.append((fts, body["order_id"], count))
+                self._gap_replayed.add(tid)
+                self._sweep["gap_replayed"] += 1
+                n_run += 1
+                rows.append(f"{t} {str(ent['side']).upper()} {count:g} of {left:g} "
+                            f"@ {px:g}c {datetime.fromtimestamp(fts, timezone.utc):%H:%M:%S}Z")
+            log(f"{self.tag} restart gap replay: {n_run} fill(s) of ours landed while "
+                f"the book changed hands (handoff "
+                f"{datetime.fromtimestamp(h_ts, timezone.utc):%H:%M:%S}Z"
+                + ("" if isinstance(seen_raw, list) else ", no trade-id list")
+                + f") -> {self._sweep['trips'] - trips_before} sweep trip(s): "
+                + "; ".join(rows[:12]) + (" ..." if len(rows) > 12 else ""))
+            return n_run
+        except Exception as e:
+            log(f"{self.tag} ! restart gap replay failed: {e}")
+            return 0
 
     def _watchdog_handoff(self, wedge: float,
                           stacks: str = "") -> Tuple[Optional[int], str]:
@@ -53484,6 +53698,9 @@ class IncentiveMarketMaker:
                        "kept": len(keep), "cancelled": 0, "order_ids": keep,
                        "wedge_s": round(wedge), "stacks": stacks,
                        "fill_join": self._join_export()}
+            seen = self._ws_trade_ids_export(now_ts)     # (RESTART GAP REPLAY)
+            if seen is not None:
+                payload["ws_trade_ids"] = seen
             os.makedirs(STATUS_DIR, exist_ok=True)
             tmp = restart_handoff_path() + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -53604,6 +53821,7 @@ class IncentiveMarketMaker:
                f"markets, or placed during the hang)" if listed is not None
                else "(restart handoff)")
             + "; the first cycle re-prices, keeps or strays them")
+        self._handoff_in = data        # its gap's fills (RESTART GAP REPLAY)
         return n
 
     def _write_wedge_snapshot(self, path: str, label: str, wedge: float,
@@ -56663,6 +56881,9 @@ class IncentiveMarketMaker:
         atexit.register(self.shutdown_cancel)
         if not once:
             self._ws_start()       # no-op under IMM_WS=off
+            # the fills of the adopted handoff's gap, through the fill
+            # breakers before the first cycle quotes (RESTART GAP REPLAY)
+            self._replay_restart_gap_fills()
             _no_power_throttling()  # full speed on battery (2026-10-11, POWER)
             _normal_priority()      # not paged out first (2026-10-11, PRIORITY)
 

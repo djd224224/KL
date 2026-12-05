@@ -339,7 +339,8 @@ an anchor:
   waits for the window; temp dark or no bot process running → restarts
   immediately.
 - Default mode kills the `incentive_mm.py` python; the launcher relaunches
-  it ~30s later with freshly imported code — the right tool after a
+  it ~30s later with freshly imported code (2s after a planned restart's
+  clean exit with a fresh `restart_handoff.json`, from 2026-12-05) — the right tool after a
   sync-kl-main code pull. `-Task` does the full scheduled-task bounce (stop
   task, sweep orphaned pythons — the 2026-08-01 Stop-ScheduledTask double —
   start task): **required after a `$ProbeEnv`/launcher change**, which a
@@ -11572,3 +11573,22 @@ Jack 2026-12-05: "quote at half the previous size, within 2 days of reveal for a
   - Both together restore the rule before 12/05.
   - `IMM_AWARDS_REVEAL_DAYS` sets the window.
   - Any of these takes a task-level restart.
+
+### 2026-12-05 — restart gaps: the fills a handover missed go through the sweep breaker at startup; 2s relaunch
+
+Jack: "Yes, build both", after "why wasnt the rest taken down when the first quote filled?" (KXMASHAM-26DEC18, 12/05).
+
+- **The hole:** the event sweep breaker and the other fill breakers (group, candidate, wave, tape trigger, quake brake, fill pauses) read our fills off the WS feed only. A fill that lands while a planned restart hands the book over reached the new run only through its first REST fills poll, which books it and trips nothing.
+  - 12/05: a code save at 13:55:45Z. T2.00's 240-lot bid filled at 13:55:50Z as the old run shut down, T2.25's at 13:56:06Z with no process up; the relaunch adopted the book at 13:56:51Z and re-quoted the event until the toxic event halt at 14:04Z.
+  - Measured 11/20-12/05: 143 restart gaps (median 59s handoff -> adoption), 21 of our maker fills inside them, 17 full-rung (a sweep trip), in 17 events.
+- **Replay** (`_replay_restart_gap_fills`, RESTART GAP REPLAY):
+  - A handoff (planned or watchdog) carries `ws_trade_ids`: the trade ids its feed took over the last 120s + 60s.
+  - The relaunch starts its feed, waits for it to connect (at most 10s, then 1s for the fill subscription), reads our REST fills from 120s before the handoff on, and runs each maker fill of an order in the handoff's fill join that the old feed never took through `_sweep_note_fill`, oldest first, before the first cycle. What was left of the order is read off the fill join (`_join_left`), as the fills sink reads it.
+  - A sweep found there pulls the event's adopted orders at once and holds the event as any trip does. Log: `sweep breaker (on): <t> [restart gap fill] ...`; the trip row in `ws_sweep` carries `restart_gap: true`.
+  - A fill stamped within 2s after the adoption read is left to the feed and the cycle's poll (the read may already net it out). A later one is judged against the adoption read and goes into the feed's fill log, so the feed's next fill on that order nets it out.
+  - The feed drops the trade ids the replay took (`dup_fills`), so a fill both carry counts once. A handoff without the list replays only the fills after the handoff.
+  - Startup log line, every relaunch that adopts: `restart gap replay: N fill(s) of ours landed while the book changed hands ... -> K sweep trip(s): ...` or `restart gap replay: no fill of ours the feed missed since ...`.
+- **Relaunch:** `run_incentive_mm.ps1` sleeps 2s, not 30, after an exit with code 0 and a `restart_handoff.json` younger than 120s. A crash, the hang watchdog's exit (86), or an exit without a fresh handoff keeps 30s. The launcher reads this only when it starts (`restart_imm.ps1 -Task`).
+- **What it cannot do:** a fill while no process runs still lands (T2.25); this stops the relaunch quoting into a swept event, not the sweep. Only exchange-side order groups would.
+- **Tests:** test_incentive_mm `TestRestartGapReplay`; test_imm_launcher_relaunch.
+- **Off:** `IMM_RESTART_GAP_REPLAY=0`; `IMM_RESTART_GAP_REPLAY_LOOKBACK_SECS`, `IMM_RESTART_GAP_REPLAY_WS_WAIT_SECS`. Take a task-level restart.

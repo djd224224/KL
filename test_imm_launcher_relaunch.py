@@ -1,0 +1,86 @@
+"""run_incentive_mm.ps1 relaunches a planned restart in 2s, anything else in 30s.
+
+RESTART GAP (Jack 2026-12-05: "Yes, build both"): a planned restart hands its
+book over (restart_handoff.json) and exits 0; the book then rests unwatched
+until the relaunch adopts it, and the launcher's flat 30s sleep was half of
+that gap. Each case cuts the relaunch-wait block out of the real launcher and
+runs it in PowerShell against a temp repo dir, with Start-Sleep replaced by a
+recorder. Nothing here touches the live bot or its run-logs.
+"""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
+
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LAUNCHER = os.path.join(HERE, "run_incentive_mm.ps1")
+START = "    $wait = 30"
+END = "    Start-Sleep -Seconds $wait"
+
+
+def _block() -> str:
+    with open(LAUNCHER, encoding="utf-8-sig") as f:
+        text = f.read()
+    i = text.index(START)
+    j = text.index(END, i) + len(END)
+    return text[i:j]
+
+
+@unittest.skipUnless(shutil.which("powershell"), "needs Windows PowerShell")
+class TestRelaunchWait(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="imm-relaunch-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        os.makedirs(os.path.join(self.dir, "run-logs", "incentive-mm"))
+        self.handoff = os.path.join(self.dir, "run-logs", "incentive-mm",
+                                    "restart_handoff.json")
+        self.log = os.path.join(self.dir, "launcher.log")
+        self.harness = os.path.join(self.dir, "harness.ps1")
+        with open(self.harness, "w", encoding="utf-8") as f:
+            f.write("param([string]$Repo, [string]$log, [int]$code)\n"
+                    "function Start-Sleep { param([int]$Seconds) "
+                    "Write-Output \"SLEPT $Seconds\" }\n" + _block() + "\n")
+
+    def _wait(self, code: int) -> int:
+        p = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+             self.harness, "-Repo", self.dir, "-log", self.log, "-code", str(code)],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        slept = [ln for ln in p.stdout.splitlines() if ln.startswith("SLEPT ")]
+        self.assertEqual(len(slept), 1, p.stdout + p.stderr)
+        with open(self.log, encoding="utf-8") as f:
+            self.assertIn("restarting in", f.read())
+        return int(slept[0].split()[1])
+
+    def _write_handoff(self, age_s: float = 0.0):
+        with open(self.handoff, "w", encoding="utf-8") as f:
+            f.write("{}")
+        if age_s:
+            t = time.time() - age_s
+            os.utime(self.handoff, (t, t))
+
+    def test_a_clean_exit_with_a_fresh_handoff_relaunches_in_2s(self):
+        self._write_handoff()
+        self.assertEqual(self._wait(0), 2)
+
+    def test_a_clean_exit_without_a_handoff_keeps_30s(self):
+        self.assertEqual(self._wait(0), 30)
+
+    def test_a_crash_keeps_30s_even_with_a_handoff(self):
+        self._write_handoff()
+        self.assertEqual(self._wait(1), 30)
+        self.assertEqual(self._wait(86), 30)      # the hang watchdog's exit
+
+    def test_a_stale_handoff_keeps_30s(self):
+        self._write_handoff(age_s=300)
+        self.assertEqual(self._wait(0), 30)
+
+
+if __name__ == "__main__":
+    unittest.main()
