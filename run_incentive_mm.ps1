@@ -589,9 +589,32 @@ if (Test-Path $EnvOverrides) {
     }
 }
 
+# LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs").
+# Add-Content opens the log denying other writers and fails "being used by
+# another process" while a reader holds it with write access -- Git Bash's
+# tail -F does, and Claude sessions watch these logs with it (11/26 the daily
+# review's run.log lost 8 lines; 12/05 the IMM launcher's lines and
+# restart-imm.log's). This appends sharing read, write and delete, tries a
+# busy file 5 times over a second, and never throws. The same function sits
+# in run_incentive_mm.ps1, restart_imm.ps1, watchdog_imm_guard.ps1 and
+# run_imm_daily_review.ps1; test_ps_log_lines.py keeps the copies identical.
+function Add-LogLine([string]$Path, [string]$Line) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Line + "`r`n")
+    for ($try = 1; $try -le 5; $try++) {
+        try {
+            $fs = [IO.FileStream]::new($Path, [IO.FileMode]::Append,
+                [IO.FileAccess]::Write, [IO.FileShare]'ReadWrite, Delete')
+            try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+            return
+        } catch {
+            [Threading.Thread]::Sleep(200)
+        }
+    }
+}
+
 while ($true) {
     $log = Join-Path $Repo ("run-logs\incentive-mm\incentive-mm-{0}.log" -f (Get-Date -Format "yyyy-MM-dd"))
-    Add-Content $log "$(Get-Date -Format u) launcher: starting incentive_mm live$(if ($Probe) { ' [MICRO-PROBE]' })"
+    Add-LogLine $log "$(Get-Date -Format u) launcher: starting incentive_mm live$(if ($Probe) { ' [MICRO-PROBE]' })"
     # cmd-level redirection appends raw utf-8 bytes; PowerShell's *>> would
     # write UTF-16 and wrap stderr lines in NativeCommandError noise.
     & cmd.exe /c "set PYTHONPATH=$UserSite&& set IMM_POLL_SECS=$PollSecs&& $ProbeEnv`"$Python`" `"$Repo\incentive_mm.py`" --live >> `"$log`" 2>&1"
@@ -610,6 +633,6 @@ while ($true) {
         ((Get-Date) - (Get-Item $handoff).LastWriteTime).TotalSeconds -lt 120) {
         $wait = 2
     }
-    Add-Content $log "$(Get-Date -Format u) launcher: bot exited (code $code); restarting in ${wait}s"
+    Add-LogLine $log "$(Get-Date -Format u) launcher: bot exited (code $code); restarting in ${wait}s"
     Start-Sleep -Seconds $wait
 }

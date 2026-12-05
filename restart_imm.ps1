@@ -91,9 +91,32 @@ $StatusDir = Join-Path $Repo 'run-logs\incentive-mm'
 $LogPath = Join-Path $StatusDir 'restart-imm.log'
 New-Item -ItemType Directory -Force $StatusDir | Out-Null
 
+# LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs").
+# Add-Content opens the log denying other writers and fails "being used by
+# another process" while a reader holds it with write access -- Git Bash's
+# tail -F does, and Claude sessions watch these logs with it (11/26 the daily
+# review's run.log lost 8 lines; 12/05 the IMM launcher's lines and
+# restart-imm.log's). This appends sharing read, write and delete, tries a
+# busy file 5 times over a second, and never throws. The same function sits
+# in run_incentive_mm.ps1, restart_imm.ps1, watchdog_imm_guard.ps1 and
+# run_imm_daily_review.ps1; test_ps_log_lines.py keeps the copies identical.
+function Add-LogLine([string]$Path, [string]$Line) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Line + "`r`n")
+    for ($try = 1; $try -le 5; $try++) {
+        try {
+            $fs = [IO.FileStream]::new($Path, [IO.FileMode]::Append,
+                [IO.FileAccess]::Write, [IO.FileShare]'ReadWrite, Delete')
+            try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+            return
+        } catch {
+            [Threading.Thread]::Sleep(200)
+        }
+    }
+}
+
 function Write-RLog([string]$Message) {
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ssZ')
-    Add-Content -Path $LogPath -Value "$stamp $Message"
+    Add-LogLine $LogPath "$stamp $Message"
     Write-Host $Message
 }
 

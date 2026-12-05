@@ -24,11 +24,14 @@ END = "    Start-Sleep -Seconds $wait"
 
 
 def _block() -> str:
+    """The launcher's log helper (Add-LogLine) and its relaunch-wait block."""
     with open(LAUNCHER, encoding="utf-8-sig") as f:
         text = f.read()
+    h = text.index("function Add-LogLine")
+    helper = text[h:text.index("\n}\n", h) + 3]
     i = text.index(START)
     j = text.index(END, i) + len(END)
-    return text[i:j]
+    return helper + text[i:j]
 
 
 @unittest.skipUnless(shutil.which("powershell"), "needs Windows PowerShell")

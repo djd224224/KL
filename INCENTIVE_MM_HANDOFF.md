@@ -11592,3 +11592,23 @@ Jack: "Yes, build both", after "why wasnt the rest taken down when the first quo
 - **What it cannot do:** a fill while no process runs still lands (T2.25); this stops the relaunch quoting into a swept event, not the sweep. Only exchange-side order groups would.
 - **Tests:** test_incentive_mm `TestRestartGapReplay`; test_imm_launcher_relaunch.
 - **Off:** `IMM_RESTART_GAP_REPLAY=0`; `IMM_RESTART_GAP_REPLAY_LOOKBACK_SECS`, `IMM_RESTART_GAP_REPLAY_WS_WAIT_SECS`. Take a task-level restart.
+
+### 2026-12-05 — log lines a reader cannot block
+
+Jack: "Yes, fix the logs".
+
+- **The hole:** Add-Content opens a log denying other writers. While a reader holds the file with write access, every line fails "being used by another process" and is lost; the scripts carry on. Git Bash's `tail -F` is such a reader, and Claude sessions watch these logs with it.
+  - 11/26: the daily review's run.log lost 8 lines.
+  - 12/05: the IMM launcher's "starting" line and 8 restart-imm.log lines were lost during the gap-replay deploy (a labelled [note] line in restart-imm.log stands in for them).
+- **Fix:** run_incentive_mm.ps1, restart_imm.ps1, watchdog_imm_guard.ps1 and run_imm_daily_review.ps1 append through one helper, `Add-LogLine`:
+  - a FileStream in Append mode sharing read, write and delete;
+  - UTF-8, CRLF, no BOM (the logs were ASCII, so the bytes are unchanged);
+  - 5 tries over a second on a busy file; never throws.
+- **Scope:** 29 other tracked KL scripts still log with Add-Content: the crypto launchers, the temp / gas / low-temp bots, the report tasks and sync_kl_main.ps1. Until they move to the helper, poll those logs with grep instead of `tail -F`.
+- **Load:** the launcher needs `restart_imm.ps1 -Task`; the other three read the file fresh on every run.
+- **Tests:** test_ps_log_lines covers:
+  - the copies are identical and no Add-Content is left;
+  - a line lands under a write-access holder and under Git's real `tail -F`;
+  - a fully locked log never throws;
+  - the encoding;
+  - each script's own log function.
