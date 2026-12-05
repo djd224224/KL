@@ -175,6 +175,75 @@ class TestPriceBands(unittest.TestCase):
         b = self.band(w.bands_out(bs), "2c or under")
         self.assertEqual((b["fills"], b["used"]), (1, 0.01))
 
+    def test_a_close_ties_up_nothing(self):
+        bs = w.new_bands()
+        w.bands_fill(bs, 100, 98, closing=100)     # sold YES at 2c against a long: a close
+        w.bands_fill(bs, 50, 97, closing=20)       # 20 closed, 30 opened a NO at 97c
+        w.bands_fill(bs, 10, 99, closing=25)       # never more closing than filled
+        b = self.band(bs, "over 90c")
+        self.assertEqual((b["fills"], b["ct"], b["close_fills"], b["close_ct"]), (3, 160.0, 3, 130.0))
+        self.assertEqual(round(b["used"], 2), 29.1)                  # 30 x 97c
+        self.assertEqual(self.band(w.bands_out(bs), "over 90c")["close_ct"], 130.0)
+
+
+class TestRelightCarriedLots(unittest.TestCase):
+    """Jack 2026-12-05 on the 8778 page: "shows fills over 90c this relight, is that just
+    unwinding? i thought 90c+ was turned off". It was the unwind: the latest relight replayed
+    each market's fills from its period's start from nothing, so selling YES at 2c against a
+    long carried in from the last period read as a new NO at 98c, held at cost."""
+
+    def test_fifo_says_what_each_fill_closed(self):
+        fx = w.fifo([(50, 30.0), (-20, 35.0), (-50, 36.0)], None)
+        self.assertEqual(fx["closed"], [0.0, 20.0, 30.0])
+        self.assertEqual(fx["lots"], [(-20.0, 36.0)])
+        self.assertEqual((fx["carried_real"], fx["carried_closed"], fx["carried_left"]), (0.0, 0.0, []))
+
+    def test_without_carried_lots_the_numbers_are_unchanged(self):
+        fx = w.fifo([(100, 10.0), (-30, 12.0), (50, 11.0)], 13.0)
+        self.assertEqual((round(fx["real"], 4), round(fx["open"], 4), fx["net"], round(fx["cost"], 4)),
+                         (0.6, 3.1, 120.0, 12.5))
+        self.assertEqual((fx["lots"], fx["closed"]), ([(70.0, 10.0), (50.0, 11.0)], [0.0, 30.0, 0.0]))
+
+    def test_a_close_of_a_carried_long_is_not_a_new_position(self):
+        pre, cur = [(1119.0, 3.0)], [(-1119.0, 2.0)]
+        old = w.fifo(cur, 2.0)                       # from nothing: a phantom NO at 98c
+        self.assertEqual((old["net"], round(old["cost"], 2)), (-1119.0, 1096.62))
+        fx = w.relight_fx(pre, cur, 2.0)
+        self.assertEqual((fx["lots"], fx["net"], fx["cost"], fx["open"], fx["real"]), ([], 0, 0.0, 0.0, 0.0))
+        self.assertEqual(fx["closed"], [1119.0])
+        self.assertEqual((fx["carried_closed"], round(fx["carried_real"], 2), fx["carried_left"]),
+                         (1119.0, -11.19, []))
+        bs = w.new_bands()
+        for (q, px), c in zip(cur, fx["closed"]):
+            w.bands_fill(bs, abs(q), px if q > 0 else 100 - px, c)
+        w.bands_lots(bs, fx["lots"], fx["mark"])
+        b = next(b for b in bs if b["band"] == "over 90c")
+        self.assertEqual((b["fills"], b["close_fills"], b["ct"], b["close_ct"], b["used"], b["open_ct"], b["held"]),
+                         (1, 1, 1119.0, 1119.0, 0.0, 0.0, 0.0))
+
+    def test_a_flip_closes_the_carried_lot_then_opens_its_own(self):
+        fx = w.relight_fx([(100, 5.0)], [(-150, 3.0)], 4.0)
+        self.assertEqual((fx["closed"], fx["lots"]), ([100.0], [(-50.0, 3.0)]))
+        self.assertEqual((round(fx["carried_real"], 2), round(fx["cost"], 2), round(fx["open"], 2)), (-2.0, 48.5, -0.5))
+
+    def test_the_carried_lot_closes_first_then_the_periods_own(self):
+        fx = w.relight_fx([(100, 5.0)], [(40, 6.0), (-120, 7.0)], 7.0)
+        self.assertEqual(fx["closed"], [0.0, 120.0])
+        self.assertEqual((fx["carried_closed"], round(fx["carried_real"], 2)), (100.0, 2.0))
+        self.assertEqual((round(fx["real"], 2), fx["lots"]), (0.2, [(20.0, 6.0)]))
+
+    def test_carried_lots_left_open_stay_out_of_the_period(self):
+        fx = w.relight_fx([(100, 5.0), (-30, 6.0)], [(-20, 4.0)], 4.0)     # 70 @ 5c carried in
+        self.assertEqual(fx["carried_left"], [(50.0, 5.0)])
+        self.assertEqual((fx["lots"], fx["cost"], fx["open"], round(fx["carried_real"], 2)), ([], 0.0, 0.0, -0.2))
+
+    def test_a_settled_market_settles_the_carried_lots_apart(self):
+        fx = w.relight_fx([(100, 5.0)], [(50, 6.0)], None, settle=100)
+        self.assertEqual((round(fx["real"], 2), round(fx["carried_real"], 2), fx["lots"], fx["carried_left"]),
+                         (47.0, 95.0, [], []))
+        void = w.relight_fx([(100, 5.0)], [(50, 6.0)], None, settle="void")
+        self.assertEqual((void["real"], void["carried_real"], void["lots"]), (0.0, 0.0, []))
+
 
 if __name__ == "__main__":
     unittest.main()

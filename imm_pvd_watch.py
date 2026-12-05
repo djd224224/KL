@@ -68,8 +68,9 @@ PRICE_BANDS = [(2, "2c or under"), (5, "2-5c"), (15, "5-15c"), (30, "15-30c"),
 # period's start as the Latest relight block does -- quotes now, rewards banked this period,
 # fills since, the position those fills left.
 def new_bands() -> list:
-    return [{"band": lbl, "hi": hi, "fills": 0, "ct": 0.0, "used": 0.0, "open_ct": 0.0, "held": 0.0,
-             "open_pl": 0.0, "q_ct": 0.0, "q_n": 0, "q_usd": 0.0, "rew": 0.0, "rate": 0.0} for hi, lbl in PRICE_BANDS]
+    return [{"band": lbl, "hi": hi, "fills": 0, "ct": 0.0, "close_fills": 0, "close_ct": 0.0, "used": 0.0,
+             "open_ct": 0.0, "held": 0.0, "open_pl": 0.0, "q_ct": 0.0, "q_n": 0, "q_usd": 0.0, "rew": 0.0,
+             "rate": 0.0} for hi, lbl in PRICE_BANDS]
 
 
 def band_of(bands: list, cost_c: float) -> dict:
@@ -79,12 +80,23 @@ def band_of(bands: list, cost_c: float) -> dict:
     return bands[-1]
 
 
-def bands_fill(bands: list, n: float, cost_c: float) -> None:
-    """A fill of n contracts that tied up cost_c a contract (a bid its price, an ask 100 - it)."""
+def bands_fill(bands: list, n: float, cost_c: float, closing: float = 0.0) -> None:
+    """A fill of n contracts at cost_c a contract (a bid its price, an ask 100 - it), in the band
+    of that cost. `closing`: how many of them closed a position (fifo's "closed").
+    A CLOSE TIES UP NOTHING (Jack 2026-12-05, "Yes, fix the page"). The 8778 page's over-90c
+    row read 8 fills, 1,119 open and $1,096.62 held this relight. All 8 were closes: 7 bought
+    back a short opened earlier in the period (KXPRESSTATE-IL-28-D at 93.4-93.6c), and one sold
+    1,119 YES at 2c against a long carried in from the last period (KXDPRESPRIMARY-28SC-RCOO),
+    which the relight's replay from nothing read as a new NO at 98c (relight_fx). A closing
+    contract counts as filled and closing; only the opening ones count as cash used."""
     b = band_of(bands, cost_c)
+    c = min(max(closing, 0.0), n)
     b["fills"] += 1
     b["ct"] += n
-    b["used"] += n * cost_c / 100.0
+    if c > 1e-9:
+        b["close_fills"] += 1
+        b["close_ct"] += c
+    b["used"] += (n - c) * cost_c / 100.0
 
 
 def bands_lots(bands: list, lots, mark) -> None:
@@ -246,37 +258,65 @@ def bot_fills(tickers: set, start_ts: float) -> list:
     return sorted(rows, key=lambda r: _f(r.get("ts")))
 
 
-def fifo(fills: list, mark, settle=None) -> dict:
+def fifo(fills: list, mark, settle=None, carried=None) -> dict:
     """[(yes_delta, px_cents)] -> realized $, open $ at `mark`, open contracts.
     `mark`: the YES mark in cents (None = at cost), or a function (net, avg cents) -> mark
     (mark_fn), called only while something is open. `settle`: a decided market's payout
     (settle_cents) -- the open lots close at it as realized ("void": at their own cost),
-    leaving nothing open or held."""
-    lots: list = []
-    real = 0.0
+    leaving nothing open or held. "closed": per fill, the contracts that closed a position.
+    `carried`: lots open before these fills ([(signed contracts, px)], oldest first; see
+    relight_fx). They close first, as FIFO does, and stay apart: closing or settling them
+    goes to "carried_real" (fills closed "carried_closed" contracts of them), what is left of
+    them to "carried_left", and real / open / net / cost / lots are these fills' own."""
+    lots: list = [[q, px, True] for q, px in (carried or ()) if abs(q) > 1e-9]
+    real = real_c = closed_c = 0.0
+    closed: list = []
     for d, px in fills:
         q = d
+        c = 0.0
         while abs(q) > 1e-9 and lots and (lots[0][0] > 0) != (q > 0):
             lot = lots[0]
             m = min(abs(q), abs(lot[0]))
-            real += ((px - lot[1]) if lot[0] > 0 else (lot[1] - px)) * m / 100.0
+            pl = ((px - lot[1]) if lot[0] > 0 else (lot[1] - px)) * m / 100.0
+            if lot[2]:
+                real_c += pl
+                closed_c += m
+            else:
+                real += pl
+            c += m
             lot[0] -= m if lot[0] > 0 else -m
             q -= m if q > 0 else -m
             if abs(lot[0]) < 1e-9:
                 lots.pop(0)
+        closed.append(c)
         if abs(q) > 1e-9:
-            lots.append([q, px])
+            lots.append([q, px, False])
     if settle is not None and lots:
         if settle != "void":
-            real += sum(l[0] * (settle - l[1]) for l in lots) / 100.0
+            real += sum(l[0] * (settle - l[1]) for l in lots if not l[2]) / 100.0
+            real_c += sum(l[0] * (settle - l[1]) for l in lots if l[2]) / 100.0
         lots = []
+    left = [(l[0], l[1]) for l in lots if l[2]]
+    lots = [l for l in lots if not l[2]]
     net = sum(l[0] for l in lots)
     if callable(mark):
         mark = mark(net, sum(l[0] * l[1] for l in lots) / net) if lots and abs(net) > 1e-9 else None
     opn = sum(l[0] * ((mark if mark is not None else l[1]) - l[1]) for l in lots) / 100.0
     cost = sum(abs(l[0]) * (l[1] if l[0] > 0 else 100 - l[1]) for l in lots) / 100.0
     return {"real": real, "open": opn, "net": net, "cost": cost, "mark": mark,
-            "lots": [(l[0], l[1]) for l in lots]}
+            "lots": [(l[0], l[1]) for l in lots], "closed": closed,
+            "carried_real": real_c, "carried_closed": closed_c, "carried_left": left}
+
+
+def relight_fx(pre: list, cur: list, mark, settle=None) -> dict:
+    """A relit market's trading from its period's start (the latest relight block). `pre`: its
+    fills before the period, which leave the lots it carried in; `cur`: its fills since, which
+    close those first. Replaying `cur` from nothing read each close of a carried position as a
+    new one on the other side, held at cost (Jack 2026-12-05 on the 8778 page: "shows fills
+    over 90c this relight, is that just unwinding? i thought 90c+ was turned off" -- they
+    were). This is fifo() over `cur` with the carried lots apart: what this period's fills
+    opened, plus what closing a carried lot realized (carried_real; the lot is under Whole wave)."""
+    return fifo(cur, mark, settle, carried=fifo(pre, None)["lots"])
 
 
 def settle_cents(m: dict):
@@ -584,21 +624,23 @@ def poll(client, hist: dict) -> dict:
     # trading: the bot's fills since the go-live, FIFO, marked at the last trade
     fills = bot_fills(set(tickers), GO_LIVE.timestamp())
     per: dict = {t: [] for t in tickers}
+    per_cost: dict = {t: [] for t in tickers}     # what each fill ties up a contract (bands_fill)
     recent = []
     for f in fills:
         n = _f(f.get("count"))
         d = n if f.get("our_book_side") == "bid" else -n
-        per[f["ticker"]].append((d, _f(f.get("yes_price_cents"))))
+        px = _f(f.get("yes_price_cents"))
+        per[f["ticker"]].append((d, px))
+        per_cost[f["ticker"]].append(px if f.get("our_book_side") == "bid" else 100 - px)
         recent.append({"ts": datetime.fromtimestamp(_f(f.get("ts")), timezone.utc).strftime("%H:%M:%S"),
                        "ticker": f["ticker"], "side": "BUY YES" if d > 0 else "SELL YES",
                        "n": round(n, 1), "px": round(_f(f.get("yes_price_cents")))})
     # FILLS AND CASH BY PRICE (Jack 2026-11-07: "add to dash, fills (and cash held)
     # segmented by price"): by what a fill ties up a contract -- a bid its price, an
     # ask 100 - its price -- the cheap-side tiers' bands, then 30-50 / 50-70 / 70-90 / 90+
+    # (each fill is filed in the rows loop below, once fifo says how much of it closed a
+    # position: a close ties up nothing -- bands_fill)
     bands = new_bands()
-    for f in fills:
-        px = _f(f.get("yes_price_cents"))
-        bands_fill(bands, _f(f.get("count")), px if f.get("our_book_side") == "bid" else 100 - px)
     # fills over time: contracts per 5-min bucket since go-live, YES bought
     # (our bids filled) and YES sold (our asks filled)
     b0 = GO_LIVE.timestamp(); step = 300.0
@@ -626,6 +668,8 @@ def poll(client, hist: dict) -> dict:
         tot["real"] += fx["real"]
         tot["open"] += fx["open"]
         tot["cost"] += fx["cost"]
+        for (d, _px), cost_c, c in zip(per[t], per_cost[t], fx["closed"]):
+            bands_fill(bands, abs(d), cost_c, c)
         bands_lots(bands, fx["lots"], mark)
     # ...and what each band QUOTES (resting contracts and what they'd tie up) and
     # EARNS: a market's rewards split between its two sides by each side's share
@@ -655,15 +699,21 @@ def poll(client, hist: dict) -> dict:
         lts = [t for t, r in rows.items() if r["period"] in lps]
         p_ts = {p: _ts(p) for p in lps}
         lfills: dict = {t: [] for t in lts}
+        lcost: dict = {t: [] for t in lts}
+        pre: dict = {t: [] for t in lts}         # its fills before its period: what it carried in
         for f in fills:
             t = f["ticker"]
             if t not in lfills:
                 continue
             ps = p_ts.get(rows[t]["period"])
+            n = _f(f.get("count"))
+            px = _f(f.get("yes_price_cents"))
+            fl = (n if f.get("our_book_side") == "bid" else -n, px)
             if ps is None or _f(f.get("ts")) >= ps.timestamp():
-                n = _f(f.get("count"))
-                lfills[t].append((n if f.get("our_book_side") == "bid" else -n,
-                                  _f(f.get("yes_price_cents"))))
+                lfills[t].append(fl)
+                lcost[t].append(px if f.get("our_book_side") == "bid" else 100 - px)
+            else:
+                pre[t].append(fl)
         la = [rows[t] for t in lts if rows[t]["active"]]
         latest = {"period": lp, "periods": [[p, sum(1 for t in lts if rows[t]["period"] == p)] for p in sorted(lps)],
                   "n": len(lts), "listed": len(la), "quoted": sum(1 for r in la if r["rest_ct"]),
@@ -691,15 +741,20 @@ def poll(client, hist: dict) -> dict:
                                         and r.get("ustate") in UNWIND_STATES),
                   "fills": sum(len(v) for v in lfills.values()),
                   "fill_ct": sum(abs(q) for v in lfills.values() for q, _p in v),
-                  "real": 0.0, "open": 0.0, "cost": 0.0}
+                  "real": 0.0, "open": 0.0, "cost": 0.0,
+                  "close_fills": 0, "close_ct": 0.0, "carried_ct": 0.0, "carried_real": 0.0}
         lbands = new_bands()
         for t in lts:
-            fx = fifo(lfills[t], mark_fn(mk.get(t) or {}), rows[t]["settle"])
+            fx = relight_fx(pre[t], lfills[t], mark_fn(mk.get(t) or {}), rows[t]["settle"])
             latest["real"] += fx["real"]
             latest["open"] += fx["open"]
             latest["cost"] += fx["cost"]
-            for q, px in lfills[t]:
-                bands_fill(lbands, abs(q), px if q > 0 else 100 - px)
+            latest["carried_ct"] += fx["carried_closed"]
+            latest["carried_real"] += fx["carried_real"]
+            for (q, _px), cost_c, c in zip(lfills[t], lcost[t], fx["closed"]):
+                bands_fill(lbands, abs(q), cost_c, c)
+                latest["close_fills"] += 1 if c > 1e-9 else 0
+                latest["close_ct"] += c
             bands_lots(lbands, fx["lots"], fx["mark"])
             if own.get(t):
                 bands_quotes(lbands, own[t], (bot_est.get(t) or (None, None, None, {}))[3] or {},
@@ -912,7 +967,7 @@ tr.pos td{background:var(--hi)}tr.off td{opacity:.5}
 <h2>One side or both <span class="mut" style="font-weight:400;font-size:12px">(active markets by the sides we rest -- our bid, our ask -- and where each paces this period: banked + the rate now x the hours to its stop)</span></h2>
 <div class="wrap" style="margin-bottom:8px"><table><thead><tr><th>We quote</th><th>Markets</th><th id="sdt">target+</th><th id="sd1">$1.00 to target</th><th>Under $1</th><th>Est $/day now</th><th>Proj. this period</th></tr></thead><tbody id="sides"></tbody></table></div>
 <div class="scope" id="scopebar2" style="display:none"><span class="mut">This table shows:</span><button id="sc_l2" onclick="setScope('latest')"></button><button id="sc_w2" onclick="setScope('all')"></button></div>
-<h2>Quotes, rewards, fills and cash by price <span class="mut" id="bpsub" style="font-weight:400;font-size:12px">(by what a fill ties up a contract: a bid its price, an ask 100 - its price; quotes now, the rest since go-live; a market's rewards split between its sides by each side's share of its book, an estimate)</span></h2>
+<h2>Quotes, rewards, fills and cash by price <span class="mut" id="bpsub" style="font-weight:400;font-size:12px">(by what a fill ties up a contract: a bid its price, an ask 100 - its price, and a fill that closes a position ties up nothing -- it shows as closing, not in Cash used; quotes now, the rest since go-live; a market's rewards split between its sides by each side's share of its book, an estimate)</span></h2>
 <div class="wrap" style="margin-bottom:8px"><table><thead><tr><th>Cost per contract</th><th>Quoted contracts</th><th>Avg quote size</th><th>Quoted $</th><th>Rewards so far</th><th>Rewards / contract</th><th>Est $/day now</th><th>Fills</th><th>Contracts filled</th><th>Cash used</th><th>Open contracts</th><th>Cash held now</th><th>Open P&amp;L (at last)</th></tr></thead><tbody id="byprice"></tbody></table></div>
 <div class="wrap" style="padding:8px 12px"><div class="mut key">Cumulative since go-live, a point every 5 min:
 <b style="color:var(--est)">&#9644; est rewards</b> &nbsp;<b style="color:var(--trade)">&#9644; trading P&amp;L</b> &nbsp;<b>&#9644; net</b></div>
@@ -976,10 +1031,12 @@ function render(){
     $('sc_l2').textContent=`This relight (${nL.toLocaleString()} markets)`;$('sc_w2').textContent=`Whole wave (${(d.rows||[]).length.toLocaleString()})`;
     $('sc_l2').className=bpL?'on':'';$('sc_w2').className=bpL?'':'on'}
   $('bpsub').textContent=bpL?'(this relight\'s markets only, each from its own period\'s start: quotes now, rewards banked this period, '+
-    'fills since then and the position those fills left -- a position carried in from an earlier period is under Whole wave; '+
-    'by what a fill ties up a contract: a bid its price, an ask 100 - its price; '+
+    'fills since then and the position those fills opened -- a position carried in from an earlier period is under Whole wave, '+
+    'and a fill that closes one shows as closing, not as a new position; '+
+    'by what a fill ties up a contract: a bid its price, an ask 100 - its price, and a closing fill ties up nothing (not in Cash used); '+
     'a market\'s rewards split between its sides by each side\'s share of its book, an estimate)'
-    :'(by what a fill ties up a contract: a bid its price, an ask 100 - its price; quotes now, the rest since go-live; '+
+    :'(by what a fill ties up a contract: a bid its price, an ask 100 - its price, and a fill that closes a position ties up '+
+    'nothing -- it shows as closing, not in Cash used; quotes now, the rest since go-live; '+
     'a market\'s rewards split between its sides by each side\'s share of its book, an estimate)';
   if(bp.length){
     const S=k=>bp.reduce((a,b)=>a+(b[k]||0),0);
@@ -987,11 +1044,13 @@ function render(){
     const avg=(c,n)=>n?`${Math.round(c/n).toLocaleString()} <span class="mut">(${n.toLocaleString()} sides)</span>`:'';
     $('byprice').innerHTML=bp.map(b=>`<tr><td>${b.band}</td><td>${b.q_ct?Math.round(b.q_ct).toLocaleString():''}</td><td>${avg(b.q_ct,b.q_n)}</td><td>${b.q_usd?money(b.q_usd):''}</td>`+
       `<td style="color:var(--est)">${b.rew?money(b.rew):''}</td><td>${rpc(b.rew,b.q_ct)}</td><td>${b.rate?money(b.rate):''}</td>`+
-      `<td>${b.fills||''}</td><td>${b.ct?Math.round(b.ct).toLocaleString():''}</td>`+
+      `<td>${b.fills||''}${b.close_fills?` <span class="mut">(${b.close_fills} closing)</span>`:''}</td>`+
+      `<td>${b.ct?Math.round(b.ct).toLocaleString():''}${b.close_ct?` <span class="mut">(${Math.round(b.close_ct).toLocaleString()} closing)</span>`:''}</td>`+
       `<td>${b.used?money(b.used):''}</td><td>${b.open_ct?Math.round(b.open_ct).toLocaleString():''}</td><td><b>${b.held?money(b.held):''}</b></td>`+
       `<td class="${cls(b.open_pl)}">${b.open_ct?money(b.open_pl):''}</td></tr>`).join('')+
       `<tr><td class="mut">total</td><td>${Math.round(S('q_ct')).toLocaleString()}</td><td>${avg(S('q_ct'),S('q_n'))}</td><td>${money(S('q_usd'))}</td><td style="color:var(--est)">${money(S('rew'))}</td>`+
-      `<td>${rpc(S('rew'),S('q_ct'))}</td><td>${money(S('rate'))}</td><td>${S('fills')}</td><td>${Math.round(S('ct')).toLocaleString()}</td><td>${money(S('used'))}</td>`+
+      `<td>${rpc(S('rew'),S('q_ct'))}</td><td>${money(S('rate'))}</td><td>${S('fills')}${S('close_fills')?` <span class="mut">(${S('close_fills')} closing)</span>`:''}</td>`+
+      `<td>${Math.round(S('ct')).toLocaleString()}${S('close_ct')?` <span class="mut">(${Math.round(S('close_ct')).toLocaleString()} closing)</span>`:''}</td><td>${money(S('used'))}</td>`+
       `<td>${Math.round(S('open_ct')).toLocaleString()}</td><td><b>${money(S('held'))}</b></td><td class="${cls(S('open_pl'))}">${money(S('open_pl'))}</td></tr>`;
   }
   const pc=d.pace;
@@ -1039,16 +1098,18 @@ function render(){
       (LP.length>1?`the ${LP.length} program periods running now: `+LP.map(([p,n])=>`${n.toLocaleString()} from ${etS(p)} ET`).join(', ')
                   :`the program period from ${etS(LP[0][0])} ET`)+`: rewards banked this period, this period's fills only)</span>`;
     $('ltiles').innerHTML=[
-      ['big','Net this period',`<span class="${cls(L.net)}">${money(L.net)}</span>`,'est rewards this period + trading on this period\'s fills'],
+      ['big','Net this period',`<span class="${cls(L.net)}">${money(L.net)}</span>`,'est rewards this period + trading on the positions this period\'s fills opened'],
       ['big','Est rewards this period',`<span style="color:var(--est)">${money(L.est)}</span>`,`projected ${money(L.proj_est)} by the stop at today's rate`],
-      ['big','Trading P&L',`<span class="${cls(L.trade)}">${money(L.trade)}</span>`,`realized ${money(L.real)} (a settled market at what it paid) &middot; open ${money(L.open)} at the last trade`],
+      ['big','Trading P&L',`<span class="${cls(L.trade)}">${money(L.trade)}</span>`,`realized ${money(L.real)} (a settled market at what it paid) &middot; open ${money(L.open)} at the last trade`+
+        (L.carried_ct?` &middot; not in it: ${Math.round(L.carried_ct).toLocaleString()} contracts carried in from an earlier period and closed in this one, ${money(L.carried_real||0)} vs their cost (Whole wave)`:'')],
       ['','Est reward rate now',money(L.rate)+'/day',`raw model; Kalshi has paid ~1.15x`],
       ['','Markets quoting',`${L.quoted} / ${L.listed}`,`we quote both sides on ${L.both??'-'}, one side on ${L.one??'-'}${L.unwind_n!=null?`, only a closing order on ${L.unwind_rest}`:''} &middot; ${L.rest_ct.toLocaleString()} contracts resting`],
       ['',`Pacing vs $${L.target.toFixed(2)}`,`<span class="up">${L.ok_target}</span> / ${L.listed}`,`active markets projected $${L.target.toFixed(2)}+ by their stop &middot; $1+: ${L.ok_1} &middot; under $1: <span class="dn">${L.short_1}</span>`+
         (L.short_1_unwind!=null?` (<b>${L.short_1-L.short_1_unwind}</b> quoting to earn, ${L.short_1_unwind} unwinding)`:'')],
       ...(L.unwind_n!=null?[['','Unwinding',`<span style="color:var(--trade)">${L.unwind_n}</span>`,`markets holding a position from our fills, only the closing order resting (${L.unwind_rest} resting it) &middot; ${Math.round(L.unwind_ct).toLocaleString()} contracts, ${money(L.unwind_cost)} at cost &middot; not sized up${L.hold_quote_n?` &middot; ${L.hold_quote_n} more hold one and still quote both sides`:''}`]]:[]),
-      ['','Fills this period',`${L.fills}`,`${Math.round(L.fill_ct).toLocaleString()} contracts &middot; open cost ${money(L.cost)}`],
-      ['big','Cash held in positions',money(L.cost),`this period's fills, at cost`],
+      ['','Fills this period',`${L.fills}`,`${Math.round(L.fill_ct).toLocaleString()} contracts`+
+        (L.close_ct?`, ${Math.round(L.close_ct).toLocaleString()} of them closing a position (${L.close_fills} fill${L.close_fills===1?'':'s'})`:'')+` &middot; open cost ${money(L.cost)}`],
+      ['big','Cash held in positions',money(L.cost),`what this period's fills opened, at cost (a position carried in is under Whole wave)`],
       ['','If every resting order filled',money(L.rest_coll||0),`what these markets' resting orders would tie up (Kalshi reserves nothing until a fill)`]
     ].map(([c,k,v,s])=>`<div class="tile ${c}"><span class="mut">${k}</span><b>${v}</b><small>${s}</small></div>`).join('');
   }
