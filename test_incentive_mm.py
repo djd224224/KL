@@ -50519,8 +50519,9 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         base = imm.FORCE_EVENTS
         self._write({self.T: {"bid_max": 30, "ask_min": 70},
                      "KXSENATESEATSD-27-53": {"bid_max": 30, "ask_min": 70},   # ENS: never
-                     "KXGOOD-99DEC31-C": {"ask_min": 70}})                    # no limits: skipped
-        self.assertEqual(set(imm.PVD_MARKETS), {self.T})
+                     "KXGOOD-99DEC31-C": {"ask_min": 70}})                    # no limits: OFF
+        self.assertEqual(set(imm.PVD_MARKETS), {self.T, "KXGOOD-99DEC31-C"})
+        self.assertEqual(imm.PVD_MARKETS["KXGOOD-99DEC31-C"]["off"], ("bid", "ask"))
         self.assertIn("KXGOOD-99DEC31", imm.FORCE_EVENTS)
         self.assertIsNotNone(imm.pvd_entry(self.T))
         self.assertIsNone(imm.pvd_entry(self.T2))
@@ -51122,6 +51123,86 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual(bids({self.T: dict(off[self.T], flip_through=True)}, -70.0), [("bid", 70.0)])
         with mock.patch.object(imm, "PVD_ZERO_OFF", False):
             self.assertEqual(orders(off, 0.0), [("ask", 200.0), ("bid", 1.0)])
+
+    def test_an_entry_without_limits_loads_off(self):
+        """Jack 2026-12-05: "Yes, fix both" -- a list entry with no bid_max / ask_min (the
+        12/04 hand restore of a prev_period: stop, size, sides, kind) LOADS with both sides
+        off and limits 0 / 100, never skipped: skipped, its market quoted on the plain path
+        in the event its listed siblings force (KXDPRESPRIMARY-28DC-WMOO / 28NJ-JTAL, 80-120
+        a side under the wave's 90c cap). IMM_PVD_NO_LIMITS_OFF=0 skips it again"""
+        self.assertTrue(imm.PVD_NO_LIMITS_OFF)
+        stub = {"ask_size": 0, "bid_size": 0, "kind": "live", "size": 0}
+        whole = {"bid_max": 49, "ask_min": 51, "size": 200}
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            self._write({self.T: dict(whole), self.T2: dict(stub),
+                         "KXGOOD-99DEC31-C": {"size": 300, "bid_max": "x"}})   # sized; unreadable limits
+            e2, e3 = imm.pvd_entry(self.T2), imm.pvd_entry("KXGOOD-99DEC31-C")
+            self.assertEqual((e2["off"], e2["bid_max"], e2["ask_min"], e2["no_limits"], e2["kind"]),
+                             (("bid", "ask"), 0, 100, True, "live"))
+            self.assertEqual((e3["off"], e3["no_limits"], e3["bsize"]), (("bid", "ask"), True, 300))
+            self.assertNotIn("no_limits", imm.pvd_entry(self.T))      # a whole entry, as it was
+            self.assertEqual(imm.pvd_entry(self.T)["off"], ())
+            self.assertIn("KXGOOD-99DEC31", imm.FORCE_EVENTS)
+            # live sizes: dark when flat; only the position it closes, either way
+            self.assertEqual(imm.pvd_side_sizes(e2, 0.0), (0, 0))
+            self.assertEqual(imm.pvd_side_sizes(e3, 0.0), (0, 0))
+            self.assertEqual(imm.pvd_side_sizes(e2, -70.0), (70, 0))
+            self.assertEqual(imm.pvd_side_sizes(e2, 70.0), (0, 70))
+            # the guard: nothing but the closing rungs, best price first, the position in all
+            Q = imm.Quote
+            qs = [Q(self.T2, "bid", 47, 50), Q(self.T2, "bid", 48, 50), Q(self.T2, "ask", 51, 200)]
+            self.assertEqual(imm.pvd_guard_quotes(qs, e2), [])
+            self.assertEqual([(q.book_side, q.price_cents, q.count)
+                              for q in imm.pvd_guard_quotes(qs, e2, None, "bid", 70.0)],
+                             [("bid", 47, 20), ("bid", 48, 50)])
+            # logged once while the set stands, and once when it clears
+            imm._pvd_state["mtime"] = 0.0
+            imm.load_pvd_markets()
+            self.assertEqual(sum("loaded OFF" in str(x) for x in lines), 1)
+            self.assertFalse(any("-- skipped" in str(x) for x in lines))
+            self._write({self.T: dict(whole)})
+            self.assertEqual(sum("no entry without bid_max/ask_min now" in str(x) for x in lines), 1)
+        # the switch off: skipped, as before
+        with mock.patch.object(imm, "PVD_NO_LIMITS_OFF", False):
+            self._write({self.T: dict(whole), self.T2: dict(stub)})
+            self.assertEqual(set(imm.PVD_MARKETS), {self.T})
+
+    def test_a_stub_past_its_stop_rests_nothing_in_a_forced_event(self):
+        """The 12/04-12/05 leak through the cycle: a listed sibling forces the event, and
+        the stub (no limits, its stop passed) rested plain-path quotes on both sides --
+        skipped, it had no list stop, so the series' own cutoff stood. Loaded OFF, its stop
+        is its cutoff: nothing rests. With its stop ahead it rests only the order that
+        closes a position."""
+        past = (datetime.now(timezone.utc) - timedelta(hours=40)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stub = {"ask_size": 0, "bid_size": 0, "kind": "live", "size": 0}
+
+        def orders(markets, pos=0.0):
+            _clean_persist()            # each case a fresh bot
+            self._write(markets)
+            client = FakeClient()       # the event's second market, priced as the first
+            client.programs.append(dict(client.programs[0], market_ticker=self.T2))
+            client.markets[self.T2] = dict(client.markets[self.T], ticker=self.T2)
+            client.books[self.T2] = client.books[self.T]
+            bot = IncentiveMarketMaker(client=client, live=False)
+            if pos:
+                bot.pnl.pos[self.T2], bot.pnl.avg[self.T2] = pos, 50.0
+                bot.client.positions[self.T2] = pos
+            bot.run_cycle()
+            return sorted((o["book_side"], o["remaining_count"]) for o in bot.state.sim_orders.values()
+                          if o["ticker"] == self.T2)
+
+        listed = {self.T: {"bid_max": 49, "ask_min": 51, "size": 200}}
+        ended = dict(listed, **{self.T2: dict(stub, stop=past)})
+        with mock.patch.object(imm, "PVD_NO_LIMITS_OFF", False):     # the old skip: the leak
+            self.assertEqual({s for s, _ in orders(ended)}, {"bid", "ask"})
+        self.assertEqual(orders(ended), [])
+        self.assertEqual(orders(ended, -70.0), [])                   # past its stop: positions ride
+        ahead = dict(listed, **{self.T2: dict(stub)})                 # the file's stop, 6 h ahead
+        self.assertEqual(orders(ahead), [])
+        # (its rung bound is the entry's position cap, as any size-0 entry's: size 0 reads
+        # as PVD_SIZE, so max_pos = PVD_MAX_POSITION -- the 70 closes 40 at a time)
+        self.assertEqual(orders(ahead, -70.0), [("bid", float(min(70, int(imm.PVD_MAX_POSITION))))])
 
     def test_listed_event_takes_the_pvd_event_cap(self):
         """Jack 2026-11-07: "cap at 3k contracts per event", then "remove event

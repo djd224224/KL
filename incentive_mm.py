@@ -12986,7 +12986,8 @@ def cheap_side_quote(ticker: str, entry: dict,
 def load_pvd_markets() -> int:
     """(Re)load PVD_FILE when its mtime moves; rebinds FORCE_EVENTS to carry
     the wave-listed markets' events (a cheap-side book forces only its own
-    market: forced_market). Returns the number of markets changed."""
+    market: forced_market). An entry without bid_max / ask_min loads with both
+    sides off (PVD_NO_LIMITS_OFF). Returns the number of markets changed."""
     global FORCE_EVENTS
     if not PVD_ENABLE:
         return 0
@@ -13012,19 +13013,28 @@ def load_pvd_markets() -> int:
             return 0
     default_stop = parse_iso_utc(str(data.get("stop") or ""))
     fresh: Dict[str, dict] = {}
+    nolim: List[str] = []                 # entries without limits, loaded OFF (PVD_NO_LIMITS_OFF)
     for t, raw in (data.get("markets") or {}).items():
         t = str(t).strip()
         if not isinstance(raw, dict) or "-" not in t:
             continue
         stop = parse_iso_utc(str(raw.get("stop") or "")) or default_stop
+        no_limits = False
         try:
             bid_max = int(raw["bid_max"])
             ask_min = int(raw["ask_min"])
         except (KeyError, TypeError, ValueError):
-            log(f"[IMM] ! post-vote dead book {t}: no bid_max/ask_min -- skipped")
-            continue
+            if not PVD_NO_LIMITS_OFF:
+                log(f"[IMM] ! post-vote dead book {t}: no bid_max/ask_min -- skipped")
+                continue
+            # AN ENTRY WITHOUT LIMITS IS OFF (PVD_NO_LIMITS_OFF): limits that pass no rung, and
+            # both sides off below -- never skipped, which left it to the plain path
+            no_limits = True
+            bid_max, ask_min = 0, 100
         if stop is None or series_of(t) in ENS_SERIES:
             continue
+        if no_limits:
+            nolim.append(t)
         # a market's own size (Jack 2026-11-04: "1.5x multiplier on the 95
         # markets under $1" -> "size": 60); its cap scales with it
         try:
@@ -13059,6 +13069,8 @@ def load_pvd_markets() -> int:
                     asize = 1
                 if PVD_ZERO_OFF:
                     off.append(_s)
+        if no_limits:
+            off = ["bid", "ask"]          # whatever its sizes and PVD_ZERO_OFF say
         try:
             max_pos = float(raw.get("max_position") or PVD_MAX_POSITION * max(size, bsize, asize) / PVD_SIZE)
         except (TypeError, ValueError):
@@ -13109,6 +13121,18 @@ def load_pvd_markets() -> int:
                     "wave_added": (lambda d: d.timestamp() if d else None)(
                         parse_iso_utc(str(raw.get("wave_added") or ""))),
                     "event": raw.get("event") or t.rsplit("-", 1)[0]}
+        if no_limits:
+            fresh[t]["no_limits"] = True
+    _nl = frozenset(nolim)
+    if _nl != _pvd_state.get("nolim", frozenset()):
+        _pvd_state["nolim"] = _nl
+        if _nl:
+            log(f"[IMM] ! post-vote dead books: {len(_nl)} entr{'y' if len(_nl) == 1 else 'ies'} "
+                f"without bid_max/ask_min loaded OFF (both sides; only an order that closes a "
+                f"position rests, nothing past its stop): {', '.join(sorted(_nl)[:10])}"
+                f"{' ...' if len(_nl) > 10 else ''}")
+        else:
+            log("[IMM] post-vote dead books: no entry without bid_max/ask_min now")
     # ...and the CHEAP-SIDE BOOKS (CHEAP_FILE): a ticker on the wave list too
     # keeps its wave entry
     cheap = load_cheap_entries(cmtime)
@@ -13214,6 +13238,24 @@ PVD_LAST: Dict[str, float] = {}
 # once, not at the next tune run. IMM_PVD_ZERO_OFF=0 rests a 0 at 1 (the old
 # 1-lot) -- never at the full size.
 PVD_ZERO_OFF = os.environ.get("IMM_PVD_ZERO_OFF", "1") != "0"
+
+# AN ENTRY WITHOUT LIMITS IS OFF (Jack 2026-12-05: "Yes, fix both"). load_pvd_markets used to
+# SKIP a list entry with no bid_max / ask_min, and a skipped market falls to the plain path in
+# an event its listed siblings force (FORCE_EVENTS): no payout floor, no hopeless exit, none of
+# its wave's caps, the series' own cutoff (an election's voting day). On 12/04 06:12Z a hand
+# restore put 35 KXDPRESPRIMARY entries back to their prev_period (stop, size, sides and kind;
+# no limits) for the scan to re-judge; it relisted 33 by 06:45Z, and the two it left under the
+# bar, KXDPRESPRIMARY-28DC-WMOO and 28NJ-JTAL, rested 80-120 a side from the bot's next restart
+# (12:04Z) -- asks at 3-4.1c, 96-97c a contract, under w1111-elec2028's 90c side cap -- for
+# about $0.07 a period on the bot's estimate (nothing paid; no fill), until a hand stop at
+# 19:46Z 12/05.
+# Now such an entry LOADS with both sides OFF -- PVD_ZERO_OFF's meaning, whatever its sizes or
+# that knob say -- so it rests only the order that closes a position (pvd_side_sizes,
+# pvd_keep_off_closing); its listed limits read 0 / 100, which pass no rung where the market
+# has no last trade (the closing exemption still applies); its stop is its cutoff as any
+# entry's (past it, nothing rests); it forces its event as any entry does. Logged when the set
+# changes. IMM_PVD_NO_LIMITS_OFF=0 skips it again (the old behaviour).
+PVD_NO_LIMITS_OFF = os.environ.get("IMM_PVD_NO_LIMITS_OFF", "1") != "0"
 
 
 def pvd_side_sizes(entry: dict, pos: float) -> Tuple[int, int]:
