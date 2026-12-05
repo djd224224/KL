@@ -51,7 +51,10 @@ _OWN = frozenset({"ALLOW_SERIES", "EXTRA_ALLOW_SERIES", "FINECON_SERIES", "SERIE
                   "ALLOW_SERIES_PREFIXES", "SHAPE_AUTO_SERIES", "QUOTE_TRIAL_SERIES",
                   "INFO_RISK_HELD", "INFO_RISK_KEEP", "shape_auto_series", "quote_trial_series",
                   "quote_trial_rules", "shape_sibling_listed", "info_risk_held",
-                  "info_risk_hand_listed"})
+                  "info_risk_hand_listed",
+                  # reads SHAPE_AUTO_SERIES: a joined series answers "its shape
+                  # sibling", so read as a rule it refused every join (r3, 12/05)
+                  "trial_guard_conflict"})
 # a function that loads, writes, sends or notes something is never called
 _EFFECT_RE = re.compile(r"^(load|refresh|save|write|ensure|mark|update|register|set|note|record|"
                         r"reload|clear|log|notify|alert|send|fetch|read|post|place|cancel|submit|"

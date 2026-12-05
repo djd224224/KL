@@ -187,3 +187,33 @@ class TestLandingReviewMerge(unittest.TestCase):
                 sj.merge_shape_file(p, {"KXC": {"sibling": "KXB"}})
             with open(p, encoding="utf-8") as f:
                 self.assertEqual(f.read(), bad)
+
+
+class TestJoinsOwnState(unittest.TestCase):
+    """A bot function keyed by a series that reads the join's own map
+    (SHAPE_AUTO_SERIES) answers about the join, not about the sibling's
+    markets. Read as a rule it differs for every joined series, so every join
+    is refused: trial_guard_conflict (landing-review fix a8dc0fb) did exactly
+    that until r3 (12/05). Each such function must be one rule_gaps never
+    reads (imm_shape_join._OWN)."""
+
+    def test_no_function_reading_the_join_map_is_read_as_a_rule(self):
+        import inspect
+        read = {name for name, _k in sj.keyed_functions(imm)}
+        leaks = []
+        for name, f in vars(imm).items():
+            if not inspect.isfunction(f) or getattr(f, "__module__", None) != imm.__name__:
+                continue
+            try:
+                src = inspect.getsource(f)
+            except (OSError, TypeError):
+                continue
+            if "SHAPE_AUTO_SERIES" in src and name in read:
+                leaks.append(name)
+        self.assertEqual(leaks, [], "series-keyed bot functions that read the join's own "
+                                    "map: add them to imm_shape_join._OWN")
+
+    def test_a_joined_series_reads_as_its_sibling_on_the_trial_guard(self):
+        # the r3 regression itself: with the sibling listed, the join's
+        # rule_gaps must not name trial_guard_conflict
+        self.assertNotIn("trial_guard_conflict", {n for n, _k in sj.keyed_functions(imm)})
