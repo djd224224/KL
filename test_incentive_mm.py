@@ -44613,7 +44613,20 @@ class TestBackOfLine(unittest.TestCase):
         self.bot._back_of_line_pass(self.resting, self.now)
         self.assertEqual((self.reads, self._rows()), ([], []))   # nothing in the cycle
         self.bot._last_cycle_start = time.time()
-        self.bot._idle(0.6, {})
+        # The idle loop runs its slices until the plan is done, then stops on
+        # the flag. Not a fixed 0.6 s of wall clock: that left one ~0.1 s
+        # slice after the feed's 0.5 s wait, and a box under full-suite load
+        # missed it (failed 11/28 and twice 12/05, passing alone every time).
+        # The 30 s budget only bounds a broken loop.
+        bot = self.bot
+
+        class _StopWhenPlanDone(dict):
+            def get(self, key, default=None):
+                return key == "flag" and (bot._bol_plan or {}).get("done", True)
+
+        t0 = time.time()
+        self.assertFalse(bot._idle(30.0, _StopWhenPlanDone()))
+        self.assertLess(time.time() - t0, 29.0)                  # stopped on the flag
         self.assertEqual((len(self.reads), len(self._rows())), (1, 1))
 
     def test_a_new_plan_replaces_an_unfinished_one(self):
