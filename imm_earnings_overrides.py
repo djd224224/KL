@@ -592,10 +592,11 @@ def enroll_new_series(client, dry: bool, dash_get=None):
     try:
         verdicts, newly_held, newly_open = imm_info_risk.run_sweep(
             client, series=list(seen), dry=dry, log=log)
-        if dry:                       # nothing written: hold them in this run only
-            imm.INFO_RISK_HELD.clear()
-            imm.INFO_RISK_HELD.update({x: v for x, v in verdicts.items()
-                                       if v.get("verdict") == imm_info_risk.HOLD})
+        if dry:                       # nothing written: hold them in this run only,
+            # read as the bot reads the file: Jack's keeps apply, and with no
+            # keep file nothing is held (r3 2026-12-05: a dry run held what the
+            # real run let through)
+            imm.load_info_risk(verdicts)
         else:
             imm.load_info_risk()
     except Exception as e:                           # noqa: BLE001

@@ -62,7 +62,8 @@ class WaveListedElectionsEnroll(unittest.TestCase):
         self.addCleanup(self.gate_sweep.stop)
         # the gate's memory: every test starts with none, and what the bot
         # module held before is put back after
-        gate = (dict(imm.INFO_RISK_HELD), set(imm.INFO_RISK_KEEP), imm._info_risk_state["mtimes"])
+        gate = (dict(imm.INFO_RISK_HELD), set(imm.INFO_RISK_KEEP), imm._info_risk_state["mtimes"],
+                imm._info_risk_state.get("unarmed"))
 
         def restore():
             imm.INFO_RISK_HELD.clear()
@@ -70,6 +71,7 @@ class WaveListedElectionsEnroll(unittest.TestCase):
             imm.INFO_RISK_KEEP.clear()
             imm.INFO_RISK_KEEP.update(gate[1])
             imm._info_risk_state["mtimes"] = gate[2]
+            imm._info_risk_state["unarmed"] = gate[3]
         self.addCleanup(restore)
         imm.INFO_RISK_HELD.clear()
         imm.INFO_RISK_KEEP.clear()
@@ -169,13 +171,9 @@ class WaveListedElectionsEnroll(unittest.TestCase):
         self.assertIn("KXSTATERACEZZ", {s for s, _w, _x in enrolled})
         self.assertFalse(os.path.exists(imm.election_extra_path()))
 
-    def test_the_info_risk_gate_holds_before_enrolling(self):
-        # THE INFO-RISK GATE (Jack 2026-12-03, "Build P1 and P3"): the enroller
-        # reads every programmed series' terms first. One person decides
-        # KXZZRUNZZ, when he chooses ("run for"): no family file takes it and no
-        # review row asks for it (it waits on Jack's Monday list); a dry run
-        # holds it without writing the verdicts. An election (a vote) joins.
-        self.gate_sweep.stop()                  # the real sweep: this test is the gate's
+    def _gate_client(self):
+        """A Kalshi stub with two programmed series: KXZZRUNZZ (one person
+        decides it, "run for") and KXFOOELECTIONZZ (an election, a vote)."""
         terms = {"KXZZRUNZZ": ("Will X run for Senate?", "If X announces a run for Senate "
                                "before Jan 1, 2028, the market resolves to Yes."),
                  "KXFOOELECTIONZZ": ("Who will win the Foo election?", "If Foo wins the Foo "
@@ -198,6 +196,20 @@ class WaveListedElectionsEnroll(unittest.TestCase):
                 if path == "/events":
                     return {"events": []}
                 raise AssertionError(path)
+        return _Client()
+
+    def test_the_info_risk_gate_holds_before_enrolling(self):
+        # THE INFO-RISK GATE (Jack 2026-12-03, "Build P1 and P3"): the enroller
+        # reads every programmed series' terms first. One person decides
+        # KXZZRUNZZ, when he chooses ("run for"): no family file takes it and no
+        # review row asks for it (it waits on Jack's Monday list); a dry run
+        # holds it without writing the verdicts. An election (a vote) joins.
+        self.gate_sweep.stop()                  # the real sweep: this test is the gate's
+        _Client = self._gate_client
+        # armed, as on the box: Jack's keep file is there, keeping none of
+        # these (with no keep file nothing is held: the test below)
+        with open(os.path.join(self.tmp, imm.INFO_RISK_KEEP_FILE), "w", encoding="utf-8") as f:
+            json.dump({"series": {}}, f)
         vpath = os.path.join(self.tmp, "info_risk_verdicts.json")
         logs = []
         with mock.patch.dict(imm.PVD_MARKETS, {}, clear=True), \
@@ -220,6 +232,45 @@ class WaveListedElectionsEnroll(unittest.TestCase):
         self.assertTrue(any(str(m).startswith("info-risk gate: 1 paying series held out of "
                                               "enrollment; newly held this run: KXZZRUNZZ")
                             for m in logs), logs)
+
+    def test_a_dry_run_holds_what_the_real_run_holds(self):
+        # NO KEEP FILE, NO GATE (landing review 2026-12-04): the bot holds
+        # nothing until Jack's keep file is there. A dry run held KXZZRUNZZ
+        # anyway, so it showed a hold the real run would not make (r3 12/05).
+        # And Jack's keep lets his series through in both.
+        self.gate_sweep.stop()
+        keep = os.path.join(self.tmp, imm.INFO_RISK_KEEP_FILE)
+        runs = {}
+        for case in ("no keep file", "kept", "armed"):
+            if case != "no keep file":
+                with open(keep, "w", encoding="utf-8") as f:
+                    json.dump({"series": {"KXZZRUNZZ": {"why": "x"}} if case == "kept" else {}}, f)
+            for dry in (True, False):
+                for p in (imm.election_extra_path(), *imm.info_risk_paths()[:1]):
+                    if os.path.exists(p):
+                        os.remove(p)
+                imm.INFO_RISK_HELD.clear()
+                imm.INFO_RISK_KEEP.clear()
+                imm._info_risk_state["mtimes"] = (None, None)
+                imm._info_risk_state.pop("unarmed", None)
+                imm._election_extra_state["mtime"] = 0.0
+                imm.ELECTION_EXTRA_SERIES.clear()
+                logs = []
+                with mock.patch.dict(imm.PVD_MARKETS, {}, clear=True), \
+                        mock.patch.object(ieo, "log", lambda m, *a, **k: logs.append(m)), \
+                        mock.patch.object(imm, "log", lambda m, *a, **k: logs.append(m)):
+                    enrolled, _ = ieo.enroll_new_series(self._gate_client(), dry=dry)
+                runs[(case, dry)] = ({s for s, _w, _x in enrolled},
+                                     imm.info_risk_held("KXZZRUNZZ") is not None,
+                                     any("NOT ARMED" in str(m) for m in logs))
+        for case in ("no keep file", "kept", "armed"):
+            self.assertEqual(runs[(case, True)], runs[(case, False)], case)
+        self.assertEqual(runs[("no keep file", True)],
+                         ({"KXFOOELECTIONZZ", "KXZZRUNZZ"}, False, True))
+        self.assertEqual(runs[("armed", True)], ({"KXFOOELECTIONZZ"}, True, False))
+        # kept: never held, so it goes the way any open series goes
+        self.assertFalse(runs[("kept", True)][1])
+        self.assertFalse(runs[("kept", True)][2])
 
 
 if __name__ == "__main__":

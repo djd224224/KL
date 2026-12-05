@@ -15276,6 +15276,32 @@ def load_named_event_news() -> int:
 # and the enrollment writers ask before they enroll). Hot-reloaded by mtime at
 # every universe refresh. IMM_INFO_RISK_GATE=0 turns it off (the files stay).
 INFO_RISK_GATE = os.environ.get("IMM_INFO_RISK_GATE", "1") != "0"
+# THE SWITCH FILE (landing review P1-5, 2026-12-05): the env var reaches only
+# the process whose own launcher sets it, so with the bot's gate off the family
+# watch kept its DON'T QUOTE calls and drops, and the Monday list kept saying
+# "held". A file named INFO_RISK_OFF_NAME in STATUS_DIR turns the gate off for
+# every process that asks info_risk_held (the bot, the family watch, imm_why,
+# the wave enrollers) with no launcher edit and no restart: create it to turn
+# the gate off, delete it to turn the gate back on. The sweep still reads and
+# files verdicts while it is off (P2's shape join reads their shapes).
+INFO_RISK_OFF_NAME = "info_risk_gate_off.txt"
+INFO_RISK_OFF_TTL_S = 30.0          # the file is looked up at most this often
+_info_risk_off: Dict[str, float] = {"at": float("-inf"), "off": 0.0}
+
+
+def info_risk_gate_on() -> bool:
+    """The info-risk gate is on: IMM_INFO_RISK_GATE is not "0" in this process
+    and STATUS_DIR holds no INFO_RISK_OFF_NAME."""
+    if not INFO_RISK_GATE:
+        return False
+    now = time.time()
+    if now - _info_risk_off["at"] >= INFO_RISK_OFF_TTL_S:
+        off = os.path.exists(os.path.join(STATUS_DIR, INFO_RISK_OFF_NAME))
+        if off != bool(_info_risk_off["off"]):
+            log(f"[IMM] info-risk gate {'OFF' if off else 'back ON'}: {INFO_RISK_OFF_NAME} "
+                f"{'found' if off else 'gone'} in {STATUS_DIR}")
+        _info_risk_off["at"], _info_risk_off["off"] = now, float(off)
+    return not _info_risk_off["off"]
 INFO_RISK_VERDICTS_FILE = "info_risk_verdicts.json"   # in STATUS_DIR: imm_info_risk.py writes it
 INFO_RISK_KEEP_FILE = "info_risk_keep.json"           # in STATUS_DIR: Jack's keeps
 INFO_RISK_KEEP_ENV = frozenset(
@@ -15308,11 +15334,15 @@ def _info_risk_read(path: str) -> Optional[Dict[str, dict]]:
     return {str(k): (v if isinstance(v, dict) else {}) for k, v in ser.items()}
 
 
-def load_info_risk() -> int:
+def load_info_risk(verdicts_in: Optional[Dict[str, dict]] = None) -> int:
     """Re-read the verdicts and the keeps when either changed; the series
     whose standing changed, else 0. A missing verdict file holds nothing
     (open); a file that is there but will not read keeps the last verdicts
-    and keeps, and is read again next refresh."""
+    and keeps, and is read again next refresh. `verdicts_in`: a dry enroll's
+    own verdicts, read in place of the file's under the same rules (Jack's
+    keeps; no keep file, no gate), so a dry run holds what the real run would
+    (r3 2026-12-05: it held what the real run let through); the next plain
+    call reads the files again."""
     paths = info_risk_paths()
     mt = []
     for p in paths:
@@ -15321,9 +15351,11 @@ def load_info_risk() -> int:
         except OSError:
             mt.append(None)
     mt = tuple(mt)
-    if mt == _info_risk_state["mtimes"]:
+    if verdicts_in is None and mt == _info_risk_state["mtimes"]:
         return 0
-    verdicts, keeps = _info_risk_read(paths[0]), _info_risk_read(paths[1])
+    verdicts = (_info_risk_read(paths[0]) if verdicts_in is None
+                else {str(k): (v if isinstance(v, dict) else {}) for k, v in verdicts_in.items()})
+    keeps = _info_risk_read(paths[1])
     if verdicts is None or keeps is None:
         log(f"[IMM] ! info-risk gate: {paths[0] if verdicts is None else paths[1]} "
             f"will not read; the last verdicts and keeps stand")
@@ -15341,7 +15373,7 @@ def load_info_risk() -> int:
         verdicts = {}
     else:
         _info_risk_state["unarmed"] = False
-    _info_risk_state["mtimes"] = mt
+    _info_risk_state["mtimes"] = mt if verdicts_in is None else ("in memory", mt)
     held = {s: v for s, v in verdicts.items() if str(v.get("verdict") or "") == "hold"}
     keep = set(keeps)
     before = {s for s in INFO_RISK_HELD if s not in INFO_RISK_KEEP}
@@ -15352,17 +15384,21 @@ def load_info_risk() -> int:
     after = {s for s in INFO_RISK_HELD if s not in INFO_RISK_KEEP}
     changed = len(before ^ after)
     if changed:
+        _off = "" if info_risk_gate_on() else " -- the gate is OFF, so none is held"
         log(f"[IMM] info-risk gate: {len(after)} series held out of automatic admission "
-            f"({changed} changed; {len(keep | set(INFO_RISK_KEEP_ENV))} kept by Jack)")
+            f"({changed} changed; {len(keep | set(INFO_RISK_KEEP_ENV))} kept by Jack){_off}")
     return changed
 
 
 def info_risk_held(series: str) -> Optional[dict]:
     """The verdict that holds `series` out of automatic admission, else None:
-    open, unread, kept by Jack, or the gate off (IMM_INFO_RISK_GATE=0)."""
-    if not INFO_RISK_GATE or series in INFO_RISK_KEEP or series in INFO_RISK_KEEP_ENV:
+    open, unread, kept by Jack, or the gate off (IMM_INFO_RISK_GATE=0, or
+    INFO_RISK_OFF_NAME in STATUS_DIR)."""
+    held = INFO_RISK_HELD.get(series)
+    if (held is None or series in INFO_RISK_KEEP or series in INFO_RISK_KEEP_ENV
+            or not info_risk_gate_on()):
         return None
-    return INFO_RISK_HELD.get(series)
+    return held
 
 
 def info_risk_hand_listed(series: str) -> Optional[str]:
@@ -32124,8 +32160,20 @@ def trade_cutoff_utc(event_ticker: str, occurrence: Optional[datetime],
 # (refresh_universe) applies it: a held position's reduce-only unwind
 # (_held_meta) keeps its cutoff, or the position would be stranded.
 # IMM_FALLBACK_CUTOFF_RULE=0 turns the stand-down off; the source tag, the
-# gap and the research stay.
+# gap and the research stay. So does a file named FALLBACK_RULE_OFF_NAME in
+# STATUS_DIR (landing review P6-4, 2026-12-05), which the bot and the
+# quote-gaps email both read at every refresh -- no launcher edit, no restart
+# (the env var reached only the process whose own launcher set it) -- and
+# while the rule is off its gap says NOT standing it down.
 FALLBACK_CUTOFF_RULE = os.environ.get("IMM_FALLBACK_CUTOFF_RULE", "1") == "1"
+FALLBACK_RULE_OFF_NAME = "fallback_cutoff_rule_off.txt"
+
+
+def fallback_cutoff_rule_on() -> bool:
+    """FALLBACK CUTOFFS stand events down: IMM_FALLBACK_CUTOFF_RULE is "1" (the
+    default) in this process and STATUS_DIR holds no FALLBACK_RULE_OFF_NAME."""
+    return FALLBACK_CUTOFF_RULE and not os.path.exists(
+        os.path.join(STATUS_DIR, FALLBACK_RULE_OFF_NAME))
 FALLBACK_CUTOFF_FILE = os.path.join(STATUS_DIR, "cutoff_fallback_seen.json")
 FALLBACK_GAP_MARK = "is its ticker-date fallback"   # imm_family_watch.gap_kind: "date"
 FALLBACK_STOOD_DOWN_SRC = "unknown:its ticker-date fallback, unverified past one refresh"
@@ -32156,6 +32204,7 @@ class FallbackCutoffs:
         self.dated: Set[str] = set()      # this refresh: events on a corroborated ticker date
         self.undated: Set[str] = set()    # ... and on an uncorroborated one (THE BREAKER)
         self.tripped = False
+        self.rule_on = True               # the switch as the last refresh read it (its log)
         if path:
             try:
                 with open(path, encoding="utf-8") as f:
@@ -32176,6 +32225,11 @@ class FallbackCutoffs:
         self.met.clear()
         self.dated.clear()
         self.undated.clear()
+        on = fallback_cutoff_rule_on()
+        if on != self.rule_on:
+            log(f"[IMM] FALLBACK CUTOFFS {'back ON: stand-downs resume' if on else 'OFF: none stands down'}"
+                f" (IMM_FALLBACK_CUTOFF_RULE / {FALLBACK_RULE_OFF_NAME} in STATUS_DIR)")
+            self.rule_on = on
 
     def saw(self, event_ticker: str, src: str) -> None:
         """THE BREAKER's count: an event this refresh read on a ticker date,
@@ -32223,36 +32277,56 @@ class FallbackCutoffs:
              refresh_ts: float) -> Optional[datetime]:
         """The cutoff an event on a ticker-date fallback keeps at the refresh
         that started at `refresh_ts`: its own at the first refresh that meets
-        it, RELEASE_GUARD_UNKNOWN (stood down) from the next while
-        FALLBACK_CUTOFF_RULE -- after recording the sighting and the gap."""
+        it, RELEASE_GUARD_UNKNOWN (stood down) from the next while the rule is
+        on (fallback_cutoff_rule_on) -- after recording the sighting and the
+        gap, which says whether it stands the event down."""
         self.met.add(event_ticker)
         first = self.seen.get(event_ticker)
         if first is None:
             first = self.seen[event_ticker] = float(refresh_ts)
             self.dirty = True
+        on = fallback_cutoff_rule_on()
         try:
-            self._gap(series, event_ticker, first, expected_expiration)
+            self._gap(series, event_ticker, first, expected_expiration,
+                      None if on and not self.tripped else
+                      "THE BREAKER holds (a data fault)" if on else
+                      f"the rule is off (IMM_FALLBACK_CUTOFF_RULE=0 or "
+                      f"{FALLBACK_RULE_OFF_NAME} in STATUS_DIR)")
         except Exception as e:      # noqa: BLE001 -- a message never stops the refresh
             log(f"[IMM] ! fallback cutoff note for {event_ticker} failed: {e!r}")
-        if FALLBACK_CUTOFF_RULE and not self.tripped and first < float(refresh_ts):
+        if on and not self.tripped and first < float(refresh_ts):
             return RELEASE_GUARD_UNKNOWN
         return cutoff
 
     def _gap(self, series: str, event_ticker: str, first: float,
-             expected_expiration: Optional[datetime]) -> None:
+             expected_expiration: Optional[datetime],
+             not_why: Optional[str] = None) -> None:
         td = parse_event_date(event_ticker)
         exp = (f"{expected_expiration:%Y-%m-%d %H:%MZ}" if expected_expiration is not None
                else "none")
         since = datetime.fromtimestamp(first, timezone.utc)
-        _config_gap(series, event_ticker,
-                    f"{event_ticker}'s cutoff {FALLBACK_GAP_MARK} "
-                    f"({td.astimezone(ET):%Y-%m-%d} 00:00 ET) and nothing corroborates "
-                    f"it (Kalshi's expected expiration {exp}) -- research dates it (a "
-                    f"start on file: imm_earnings_overrides.py --set); standing it "
-                    f"down (fail closed) from the refresh after {since:%m-%d %H:%MZ} "
-                    f"until then" if td is not None else
-                    f"{event_ticker}'s cutoff {FALLBACK_GAP_MARK} and nothing "
-                    f"corroborates it -- research dates it")
+        act = (f"standing it down (fail closed) from the refresh after "
+               f"{since:%m-%d %H:%MZ} until then" if not_why is None
+               else f"NOT standing it down: {not_why}")
+        msg = (f"{event_ticker}'s cutoff {FALLBACK_GAP_MARK} "
+               f"({td.astimezone(ET):%Y-%m-%d} 00:00 ET) and nothing corroborates "
+               f"it (Kalshi's expected expiration {exp}) -- research dates it (a "
+               f"start on file: imm_earnings_overrides.py --set); {act}"
+               if td is not None else
+               f"{event_ticker}'s cutoff {FALLBACK_GAP_MARK} and nothing "
+               f"corroborates it -- research dates it; {act}")
+        rec = _config_gaps.get(event_ticker)
+        if (rec is not None and event_ticker in _release_guard_warned
+                and rec.get("msg") != msg):
+            # the switch or the breaker flipped since the gap was recorded:
+            # it says what the bot does now, from its first "since" (r3
+            # 2026-12-05: it kept saying "standing it down" with the rule off)
+            _config_gaps_seen.add(event_ticker)
+            rec["msg"] = msg
+            log(f"[IMM] ! {series}: {msg}")
+            _write_config_gaps()
+            return
+        _config_gap(series, event_ticker, msg)
 
 
 _fallback_file_state: Dict[str, object] = {"mtime": None, "events": {}}

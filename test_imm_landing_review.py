@@ -194,13 +194,25 @@ class TestQuoteTrialIsX1(_Dir):
 
     def test_the_guard_set_a_trial_would_take(self):
         rows = (("prefix", "KXZPRE", "KXPARENTA"),
-                ("predicate", lambda s: s == "KXZPRED", "KXPARENTB"),
+                ("predicate", lambda s: s in ("KXZPRED", "KXZQPRED"), "KXPARENTB"),
                 ("predicate", imm.quote_trial_series, imm.QUOTE_TRIAL_PARENT),
                 ("predicate", lambda s: True, "KXLATE"))
         with mock.patch.object(imm, "FAMILY_OVERRIDE_PARENTS", rows):
             self.assertEqual(imm.trial_guard_conflict("KXZPRE1"), "KXPARENTA")
-            self.assertEqual(imm.trial_guard_conflict("KXZPRED"), "KXPARENTB")
+            self.assertEqual(imm.trial_guard_conflict("KXZQPRED"), "KXPARENTB")
+            # the first row that claims it, as in ensure_family_override:
+            # KXZPRED starts with KXZPRE, so the prefix row takes it (r3 12/05:
+            # the 12/04 fixture expected the later row)
+            self.assertEqual(imm.trial_guard_conflict("KXZPRED"), "KXPARENTA")
             self.assertIsNone(imm.trial_guard_conflict("KXZTRIAL"))
+            # ...and it names the parent ensure_family_override really gives
+            a = imm.SERIES_OVERRIDES[imm.SCAN_GRADUATE_ARCHETYPE]
+            b = imm.SERIES_OVERRIDES[imm.QUOTE_TRIAL_PARENT]
+            with mock.patch.dict(imm.SERIES_OVERRIDES, {"KXPARENTA": a, "KXPARENTB": b}), QUIET:
+                for s in ("KXZPRE1", "KXZPRED", "KXZQPRED"):
+                    want = {"KXPARENTA": a, "KXPARENTB": b}[imm.trial_guard_conflict(s)]
+                    imm.ensure_family_override(s)
+                    self.assertIs(imm.SERIES_OVERRIDES[s], want, s)
             own = imm.SERIES_OVERRIDES[imm.SCAN_GRADUATE_ARCHETYPE]
             trial = imm.SERIES_OVERRIDES[imm.QUOTE_TRIAL_PARENT]
             with mock.patch.dict(imm.SERIES_OVERRIDES, {"KXZOWN": own, "KXZT2": trial}):
@@ -225,6 +237,90 @@ class TestEventCapMost(unittest.TestCase):
         with mock.patch.object(imm, "_event_cap_static", lambda ev: (1000.0, False)), \
                 mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
             self.assertEqual(imm.event_cap_most("KXZ-26DEC31"), 1000.0)
+
+
+class TestSwitchFilesReachEveryProcess(_Dir):
+    """P1-5 / P6-4 (r3, 2026-12-05): an env kill switch reaches only the process
+    whose own launcher sets it. Each switch also reads a file in STATUS_DIR, so
+    one file turns it off for every process that reads the bot module (the
+    bot, the family watch, the quote-gaps email, imm_why), with no launcher
+    edit and no restart."""
+
+    HELD = "KXZQHELD"
+    EV = "KXZQFB-99DEC31"
+    CUT = datetime(2099, 12, 31, 5, tzinfo=timezone.utc)
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(imm, "INFO_RISK_OFF_TTL_S", 0.0),
+                  mock.patch.dict(imm._info_risk_off, {"at": float("-inf"), "off": 0.0}),
+                  mock.patch.object(imm, "INFO_RISK_GATE", True),
+                  mock.patch.object(imm, "INFO_RISK_HELD", {self.HELD: {"kind": "a pick"}}),
+                  mock.patch.object(imm, "INFO_RISK_KEEP", set()),
+                  mock.patch.object(imm, "INFO_RISK_KEEP_ENV", frozenset()),
+                  mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", True),
+                  # the gaps' own memory, fresh: a gap recorded once is never
+                  # recorded again in one process (_config_gap)
+                  mock.patch.object(imm, "_config_gaps", {}),
+                  mock.patch.object(imm, "_release_guard_warned", set()),
+                  mock.patch.object(imm, "_config_gaps_seen", set()),
+                  mock.patch.object(imm, "log")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_info_risk_file_turns_the_gate_off_and_back_on(self):
+        self.assertIsNotNone(imm.info_risk_held(self.HELD))
+        path = self.put(imm.INFO_RISK_OFF_NAME, "off")
+        self.assertIsNone(imm.info_risk_held(self.HELD))
+        self.assertFalse(imm.info_risk_gate_on())
+        os.remove(path)
+        self.assertIsNotNone(imm.info_risk_held(self.HELD))
+
+    def test_the_env_switch_alone_still_turns_the_gate_off(self):
+        with mock.patch.object(imm, "INFO_RISK_GATE", False):
+            self.assertIsNone(imm.info_risk_held(self.HELD))
+        self.assertIsNone(imm.info_risk_held("KXZQOPEN"))      # no verdict: open
+
+    def test_the_file_is_looked_up_at_most_every_ttl(self):
+        clock = [1000.0]
+        with mock.patch.object(imm, "INFO_RISK_OFF_TTL_S", 30.0), \
+                mock.patch.object(imm, "time", SimpleNamespace(time=lambda: clock[0])):
+            self.assertIsNotNone(imm.info_risk_held(self.HELD))
+            self.put(imm.INFO_RISK_OFF_NAME, "off")
+            clock[0] += 29.0
+            self.assertIsNotNone(imm.info_risk_held(self.HELD))     # not looked up yet
+            clock[0] += 1.0
+            self.assertIsNone(imm.info_risk_held(self.HELD))
+
+    def test_the_monday_list_says_off_while_the_file_is_there(self):
+        import imm_family_watch as fw
+        self.put(imm.INFO_RISK_OFF_NAME, "off")
+        with mock.patch.object(fw.imm_info_risk, "weekly_due", return_value=True), \
+                mock.patch.object(fw, "log"):
+            subject = fw.info_risk_weekly({}, {}, dry=True, now_ts=1.8e9)
+        self.assertIn("OFF, nothing held", subject)
+
+    def test_the_fallback_file_stops_the_stand_down_and_the_gap_says_so(self):
+        fb = imm.FallbackCutoffs()
+        off = self.put(imm.FALLBACK_RULE_OFF_NAME, "off")
+        self.assertFalse(imm.fallback_cutoff_rule_on())
+        for ts in (1000.0, 1600.0):
+            fb.begin()
+            self.assertEqual(fb.gate("KXZQFB", self.EV, self.CUT, None, ts), self.CUT)
+            fb.end(True)
+        self.assertIn("NOT standing it down: the rule is off", imm._config_gaps[self.EV]["msg"])
+        os.remove(off)
+        fb.begin()                       # back on: the first sight was kept, so it stands down
+        self.assertEqual(fb.gate("KXZQFB", self.EV, self.CUT, None, 2200.0),
+                         imm.RELEASE_GUARD_UNKNOWN)
+        self.assertIn("standing it down (fail closed)", imm._config_gaps[self.EV]["msg"])
+
+    def test_the_gap_says_not_standing_down_while_the_breaker_holds(self):
+        fb = imm.FallbackCutoffs()
+        fb.tripped = True
+        fb.begin()
+        self.assertEqual(fb.gate("KXZQFB", self.EV, self.CUT, None, 1000.0), self.CUT)
+        self.assertIn("NOT standing it down: THE BREAKER holds", imm._config_gaps[self.EV]["msg"])
 
 
 if __name__ == "__main__":

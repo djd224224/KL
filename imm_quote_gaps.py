@@ -262,7 +262,7 @@ def build_meta(bot, t: str, info: dict, m: dict, now_utc: datetime):
             program_end=info.get("end"))
         if cutoff != c0:
             src = "stop:its report month"
-    if src == imm.CUTOFF_SRC_FALLBACK and imm.FALLBACK_CUTOFF_RULE:
+    if src == imm.CUTOFF_SRC_FALLBACK and imm.fallback_cutoff_rule_on():
         # FALLBACK CUTOFFS as the live bot has them (its file, read-only): an
         # event it first met on a ticker-date fallback before now is stood down
         first = imm.fallback_first_seen(event_ticker)

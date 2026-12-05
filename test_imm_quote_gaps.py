@@ -161,6 +161,15 @@ class TestFallbackMirror(unittest.TestCase):
             self.assertEqual(self._meta().cutoff, td)
         finally:
             imm.FALLBACK_CUTOFF_RULE = old
+        # ...and its file (landing review P6-4): this process reads it too
+        off = os.path.join(imm.STATUS_DIR, imm.FALLBACK_RULE_OFF_NAME)
+        with open(off, "w", encoding="utf-8") as f:
+            f.write("off")
+        try:
+            self.assertEqual(self._meta().cutoff, td)
+        finally:
+            os.remove(off)
+        self.assertEqual(self._meta().cutoff, imm.RELEASE_GUARD_UNKNOWN)   # back on
         # Kalshi's expiration corroborates the date: never a fallback
         meta = self._meta(exp="2027-02-01T15:00:00Z")
         self.assertEqual((meta.cutoff, meta.cutoff_src), (td, "ticker"))

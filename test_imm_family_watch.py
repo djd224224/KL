@@ -3143,7 +3143,7 @@ class TestQuoteTrials(unittest.TestCase):
         self.qtr.save(imm.STATUS_DIR, {"KXZQOLD": dict(
             call="QUOTE", why="x", title="x", category="Economics", budget=100.0, sources=[],
             state="on", since="2026-12-01T15:00:00+00:00")})
-        D = {"day_fields": ["rew", "pnl", "cr", "cs"],
+        D = {"day_fields": ["rew", "pnl", "cr", "cs"], "generated": self.NOW - 600,
              "days": {"2026-12-02": {"m": {"KXZQOLD-27JAN31-T5": [2.0, -103.0, 0, 0]}}}}
         state = {}
         on, notes = self._pass(state, D=D, na={})

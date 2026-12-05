@@ -910,8 +910,16 @@ def info_risk_weekly(progs: Dict[str, dict], state: dict, dry: bool,
     if not imm_info_risk.weekly_due(state.get("info_risk_weekly_at"), now_ts):
         return None
     per_day = imm_info_risk.pools_per_day(progs)
-    subject, body = imm_info_risk.weekly_body(imm_info_risk.load_verdicts(),
-                                              imm_info_risk.load_keeps(), per_day, now_ts)
+    if imm.info_risk_gate_on():
+        subject, body = imm_info_risk.weekly_body(imm_info_risk.load_verdicts(),
+                                                  imm_info_risk.load_keeps(), per_day, now_ts)
+    else:
+        # THE GATE IS OFF (IMM_INFO_RISK_GATE=0 here, or the switch file): nothing
+        # is held, so the list says that, not "held" (landing review P1-5, 12/05)
+        subject = "IMM info-risk gate: OFF, nothing held"
+        body = (f"{subject}\n\nThe info-risk gate is off (IMM_INFO_RISK_GATE=0, or "
+                f"{imm.INFO_RISK_OFF_NAME} in {imm.STATUS_DIR}): no series is held out of "
+                f"automatic quoting. Delete the file to turn the gate back on.")
     # THE WEEK'S YOUR CALL ITEMS (P2, 2026-12-03: "What stays yours: YOUR CALL
     # items come to you as one weekly list"): parked by park_new_calls
     yc = state.get("your_calls") or {}
