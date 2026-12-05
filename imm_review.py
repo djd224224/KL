@@ -111,6 +111,7 @@ MEMORY_DIR = ""
 _REG_DAYS: dict = {}
 _HOURLY_RUNS: dict = {}       # ensure_hourly: one fill per collect (the moat and ideas sections share it)
 _SUPPLY_CACHE: dict = {}
+_SUPPLY_BASIS: dict = {}       # day -> "complete" | "capped": how that day's program_history read Kalshi's list
 _BOT_MODULES = None
 _BOOK_MEMO: dict = {}          # sec_books: the config timeline, the wave lists, each day's partition
 
@@ -122,6 +123,7 @@ def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None
     _REG_DAYS.clear()
     _HOURLY_RUNS.clear()
     _SUPPLY_CACHE.clear()
+    _SUPPLY_BASIS.clear()
     _BOOK_MEMO.clear()
     _BOT_MODULES = None
     LIVE_REPO =repo or os.environ.get("IMM_REVIEW_REPO") or r"C:\Users\jackd\Documents\KL"
@@ -6084,7 +6086,7 @@ def _day_agg(iso: str) -> Optional[Dict[Tuple[str, str], List[float]]]:
 
 def _supply_days(days: Iterable[str]) -> Dict[str, Dict[str, float]]:
     """{day: {series: program reward pool}} from program_history.jsonl, one pass
-    for every day not yet cached."""
+    for every day not yet cached. Each day's read basis goes in _SUPPLY_BASIS."""
     days = sorted(set(days))
     want = [d for d in days if d not in _SUPPLY_CACHE]
     if want:
@@ -6094,8 +6096,24 @@ def _supply_days(days: Iterable[str]) -> Dict[str, Dict[str, float]]:
             if d in got:
                 s = r.get("series") or ""
                 got[d][s] = got[d].get(s, 0.0) + _f(r.get("total_reward_raw"))
+                _SUPPLY_BASIS[d] = "complete" if r.get("read") == "complete" else "capped"
         _SUPPLY_CACHE.update(got)
     return {d: _SUPPLY_CACHE.get(d) or {} for d in days}
+
+
+def _supply_basis_note(days: Iterable[str]) -> Optional[str]:
+    """Why supply is not compared, when `days` mix program_history's two reads.
+    refresh_programs read each status's program list for at most 200 pages
+    until 12/05, so no program started before ~09/26 was counted; its rows from
+    a complete read say "read": "complete", and most series' totals step up
+    the first day they do (12/05: 147 of 624 series with an active market by
+    1.5x or more). A ratio across that day is the read changing, not supply."""
+    days = list(days)
+    if len({_SUPPLY_BASIS.get(d) for d in days} - {None}) < 2:
+        return None
+    first = min(d for d in days if _SUPPLY_BASIS.get(d) == "complete")
+    return (f"supply not compared: program_history counts every program Kalshi lists from {first} "
+            f"(before, only those started after ~09/26), so its totals step up there")
 
 
 def scope_matcher(sc: Optional[dict], universe: set, wave_events: Optional[dict] = None):
@@ -6289,6 +6307,10 @@ def change_readout(sc: Optional[dict], split: date, horizon: int, day: date, met
     sb = [r["supply"] for r in rb if r.get("supply") is not None]
     sa = [r["supply"] for r in ra if r.get("supply") is not None]
     out["supply_ratio"] = round(_mean(sa) / _mean(sb), 2) if sb and sa and _f(_mean(sb)) > 0 else None
+    note = _supply_basis_note(r["day"] for r in rb + ra if r.get("supply") is not None)
+    if note:
+        out["supply_ratio"] = None
+        out["supply_note"] = note
 
     def per1k(rows):
         rest = sum(r["rest"] for r in rows)
@@ -6842,8 +6864,10 @@ def registry_add(sha: str, day: date, note: str = "") -> Optional[str]:
 def _supply(day_iso: str, series_rx) -> float:
     tot = 0.0
     for r in _iter_jsonl(os.path.join(STATUS_DIR, "program_history.jsonl")):
-        if r.get("date") == day_iso and series_rx(r.get("series") or ""):
-            tot += _f(r.get("total_reward_raw"))
+        if r.get("date") == day_iso:
+            _SUPPLY_BASIS[day_iso] = "complete" if r.get("read") == "complete" else "capped"
+            if series_rx(r.get("series") or ""):
+                tot += _f(r.get("total_reward_raw"))
     return tot
 
 
@@ -6961,10 +6985,17 @@ def measure(pattern: Optional[str], family: Optional[str], split: str,
         return out_
 
     sa, sb = summ(a), summ(b)
+    supply_note = _supply_basis_note(d for d, _r in a + b) if hist else None
+    if supply_note:
+        for s in (sa, sb):
+            if "rew_per_supply" in s:
+                s["rew_per_supply"] = None
     sd = {"day": sd_iso, "counted": counted, "why": why}
     sd.update(summ(sd_rows) if sd_rows else {"days": 0, "note": "the split day is not archived (yet)"})
     out = {"selector": pattern or ("family=" + str(family)), "split": split, "split_day": sd,
            "before": sa, "after": sb, "basis": "before/after, not causal; rew MODELLED, pnl MEASURED"}
+    if supply_note:
+        out["supply_note"] = supply_note
     if sa.get("days") and sb.get("days"):
         out["delta_net_day"] = round(sb["net_day"] - sa["net_day"], 2)
         if not sa.get("markets"):

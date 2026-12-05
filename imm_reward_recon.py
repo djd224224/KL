@@ -734,7 +734,15 @@ def _append_program_history(by_market):
     medianed AS-IS. Its unit is not dollars and is not verified here
     (a single market reads e.g. 200000 against pools the bot models at
     ~$150/day), so they are named _raw and are safe to compare ACROSS
-    TIME for a series, not to read as currency."""
+    TIME for a series, not to read as currency.
+
+    "read": "complete" (2026-12-05) on every row: rolled up from a COMPLETE
+    read of Kalshi's program list. Rows without it come from the capped read
+    (each status list stopped at 200 pages), which held no program started
+    before ~09/26, so the totals step up the first complete day: on 12/05,
+    147 of the 624 series with an active market by 1.5x or more. The daily
+    review does not compare supply across that day (imm_review
+    _supply_basis_note)."""
     try:
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         agg = defaultdict(lambda: {"n_markets": 0, "n_active": 0, "n_paid": 0,
@@ -767,6 +775,7 @@ def _append_program_history(by_market):
                 "n_ended": a["n_ended"],
                 "total_reward_raw": round(sum(rw), 2),
                 "median_reward_raw": rw[len(rw) // 2],
+                "read": "complete",          # the whole program list (12/05)
                 "run_ts": datetime.now(timezone.utc).isoformat(),
             })
         # Drop any existing rows for today, then append — safe to re-run.

@@ -919,7 +919,12 @@ place once they are 35 days old, so `cycle_log_2026-10-01.csv` becomes
 ## Helper scripts
 
 - `imm_reward_recon.py` → `program_history.jsonl`, a daily per-series roll-up of
-  reward-program supply (~1,800 rows/day). `reward_programs.json` is overwritten
+  reward-program supply (~2,350 rows/day from the capped read; ~5,500, ~1.3 MB,
+  from the complete one). Since 12/05 every row says `"read": "complete"`: it
+  counts every program Kalshi lists. Older rows come from the capped read (no
+  program started before ~09/26), so most series' totals step up the first
+  complete day, and the daily review does not compare supply across it
+  (`supply_note`). `reward_programs.json` is overwritten
   each run, so there was no time series — which is why the KXTEMP pool removal
   around 2026-08-07 is prose in a memory file rather than data. Reward fields
   are named `_raw`: they sum the API's `period_reward` as-is, whose unit is not

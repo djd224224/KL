@@ -977,6 +977,28 @@ class MeasureTests(Base):
         self.assertAlmostEqual(out["after"]["net_day"], 13)
         self.assertAlmostEqual(out["delta_net_day"], 8)
 
+    def test_rewards_per_supply_are_not_compared_across_the_complete_program_read(self):
+        """12/05: program_history's totals step up the first day refresh_programs
+        reads Kalshi's whole program list (its rows say "read": "complete")."""
+        split = DAY
+        for i in range(1, 4):
+            self.archive(split - timedelta(days=i), {"KXRT-A-1": _row(rew=10)})
+            self.archive(split + timedelta(days=i), {"KXRT-A-1": _row(rew=10)})
+        self.jsonl("program_history.jsonl", [
+            {"date": (split + timedelta(days=i)).isoformat(), "series": "KXRT",
+             "total_reward_raw": 1e6 if i < 0 else 3e6, **({"read": "complete"} if i > 0 else {})}
+            for i in range(-3, 4) if i])
+        out = rv.measure("^KXRT", None, split.isoformat(), 3, 3)
+        self.assertEqual((out["before"]["rew_per_supply"], out["after"]["rew_per_supply"]), (None, None))
+        self.assertIn("from " + (split + timedelta(days=1)).isoformat(), out["supply_note"])
+        # one read on both sides: compared as before
+        self.jsonl("program_history.jsonl", [{"date": (split + timedelta(days=i)).isoformat(), "series": "KXRT",
+                                              "total_reward_raw": 1e6} for i in range(-3, 4) if i])
+        rv.configure(status_dir=self.status, review_dir=self.review, repo=self.root)    # drops the day caches
+        out = rv.measure("^KXRT", None, split.isoformat(), 3, 3)
+        self.assertEqual((out["before"]["rew_per_supply"], out["after"]["rew_per_supply"]), (10.0, 10.0))
+        self.assertNotIn("supply_note", out)
+
     def test_idle_days_do_not_crash(self):
         """The 11/26 headless run: measure died on a scope idle for a day."""
         split = DAY
@@ -1649,6 +1671,30 @@ class RegistryTests(Base):
         self.assertEqual(rv.change_readout({"series": ["KXAA"]}, S, 7, end, metric="fills")["call"],
                          "no clear change")
         self.assertEqual(rv.change_readout({"series": ["KXAA"]}, S, 7, S + timedelta(days=3))["after_days"], 3)
+
+    def test_supply_is_not_compared_across_the_complete_program_read(self):
+        """12/05: refresh_programs reads Kalshi's whole program list, and most
+        series' program_history totals step up the first day it does (each list
+        had stopped at 200 pages). A readout whose days mix the two reads has no
+        supply ratio and says why, rather than a false 3x."""
+        S = DAY - timedelta(days=8)
+        self._days(S, lambda i: {"KXAA-E1-T1": _row(rew=10 + i % 2, rest=1000)},
+                   lambda i: {"KXAA-E1-T1": _row(rew=10 + i % 2, rest=1000)})
+        self.jsonl("program_history.jsonl", [
+            {"date": (S + timedelta(days=i)).isoformat(), "series": "KXAA",
+             "total_reward_raw": 1e6 if i < 3 else 3e6, **({"read": "complete"} if i >= 3 else {})}
+            for i in range(-7, 8) if i])
+        r = rv.change_readout({"series": ["KXAA"]}, S, 7, S + timedelta(days=7))
+        self.assertIsNone(r["supply_ratio"])
+        self.assertIn("from " + (S + timedelta(days=3)).isoformat(), r["supply_note"])
+        # one read on both sides: compared as before
+        self.jsonl("program_history.jsonl", [
+            {"date": (S + timedelta(days=i)).isoformat(), "series": "KXAA", "read": "complete",
+             "total_reward_raw": 1e6 if i < 0 else 2e6} for i in range(-7, 8) if i])
+        rv.configure(status_dir=self.status, review_dir=self.review, repo=self.root)    # drops the day caches
+        r = rv.change_readout({"series": ["KXAA"]}, S, 7, S + timedelta(days=7))
+        self.assertEqual(r["supply_ratio"], 2.0)
+        self.assertNotIn("supply_note", r)
 
     def test_exact_permutation_p_fdr_and_power(self):
         self.assertEqual(rv.perm_p([0.0] * 7, [1.0] * 7), round(2 / 3432, 5))   # the two extreme splits of 3,432

@@ -1033,6 +1033,7 @@ class TestProgramReadComplete(unittest.TestCase):
             return [{k: v for k, v in json.loads(x).items() if k != "run_ts"}
                     for x in txt.splitlines()]
         self.assertEqual(rows(hist), rows(ref))
+        self.assertEqual({r["read"] for r in rows(hist)}, {"complete"})   # the review's supply basis
         self.assertEqual(len(rows(hist)), 8)          # one a series, the empty ticker's too
 
 
