@@ -129,5 +129,58 @@ class TestUserEnv(unittest.TestCase):
             self.assertIsNone(ia.user_env(ia.KEY_ID_VAR))
 
 
+
+class TestMirrorInstance(unittest.TestCase):
+    """THE MIRROR (2026-12-05, imm_sibling): instance b signs with
+    IMM_B_KALSHI_API_KEY_ID + IMM_B_KALSHI_PRIVATE_KEY_PATH and never falls
+    back -- not to the fleet key, not to the primary's."""
+
+    B = "1111aaaa-0000-4000-8000-000000000000"
+    A = "2222bbbb-0000-4000-8000-000000000000"
+
+    def test_vars(self):
+        self.assertEqual(ia.instance_vars("a"), (ia.KEY_ID_VAR, ia.KEY_PATH_VAR))
+        self.assertEqual(ia.instance_vars("b"), ("IMM_B_KALSHI_API_KEY_ID",
+                                                 "IMM_B_KALSHI_PRIVATE_KEY_PATH"))
+
+    def test_both_set_is_the_mirrors_own_account(self):
+        env = {"IMM_B_KALSHI_API_KEY_ID": self.B, "IMM_B_KALSHI_PRIVATE_KEY_PATH": "b.pem"}
+        a = ia.resolve(env, _no_user_env, instance="b")
+        self.assertEqual((a.key_id, a.key_path, a.error), (self.B, "b.pem", None))
+        self.assertTrue(a.is_imm)
+        self.assertIn("instance b key", a.source)
+
+    def test_hkcu_is_read_too(self):
+        user = {"IMM_B_KALSHI_API_KEY_ID": self.B, "IMM_B_KALSHI_PRIVATE_KEY_PATH": "b.pem"}
+        a = ia.resolve({}, user.get, instance="b")
+        self.assertEqual(a.key_id, self.B)
+        self.assertIn("HKCU", a.source)
+
+    def test_nothing_set_is_an_error_never_the_fleet_key(self):
+        a = ia.resolve({}, _no_user_env, instance="b")
+        self.assertIsNotNone(a.error)
+        self.assertTrue(a.is_imm)                      # load_imm_key raises
+        self.assertNotEqual(a.key_id, ia.FLEET_KEY_ID_DEFAULT)
+        with self.assertRaises(RuntimeError):
+            ia.load_imm_key(a)
+
+    def test_half_set_is_an_error(self):
+        a = ia.resolve({"IMM_B_KALSHI_API_KEY_ID": self.B}, _no_user_env, instance="b")
+        self.assertIn("IMM_B_KALSHI_PRIVATE_KEY_PATH", a.error)
+
+    def test_the_primarys_or_the_fleets_key_is_an_error(self):
+        env = {"IMM_B_KALSHI_API_KEY_ID": ia.FLEET_KEY_ID_DEFAULT,
+               "IMM_B_KALSHI_PRIVATE_KEY_PATH": "b.pem"}
+        self.assertIn("own account", ia.resolve(env, _no_user_env, instance="b").error)
+        env = {"IMM_B_KALSHI_API_KEY_ID": self.A, "IMM_B_KALSHI_PRIVATE_KEY_PATH": "b.pem",
+               "IMM_KALSHI_API_KEY_ID": self.A, "IMM_KALSHI_PRIVATE_KEY_PATH": "a.pem"}
+        self.assertIsNotNone(ia.resolve(env, _no_user_env, instance="b").error)
+
+    def test_the_primary_ignores_the_mirrors_vars(self):
+        env = {"IMM_B_KALSHI_API_KEY_ID": self.B, "IMM_B_KALSHI_PRIVATE_KEY_PATH": "b.pem"}
+        a = ia.resolve(env, _no_user_env)
+        self.assertEqual(a.key_id, ia.FLEET_KEY_ID_DEFAULT)
+
+
 if __name__ == "__main__":
     unittest.main()

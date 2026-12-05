@@ -32,3 +32,9 @@ sh.Run "powershell.exe -NoProfile -Command ""Get-ScheduledTask -TaskName 'KL cry
 ' same live account. At 12:41:59Z that state was real (task Ready, pid 32644
 ' quoting) and this watchdog was 12 minutes from doing exactly that.
 sh.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""C:\Users\jackd\Documents\KL\watchdog_imm_guard.ps1""", 0, True
+
+' THE MIRROR, 'KL incentive_mm b' (2026-12-05, MIRROR_RUNBOOK.md): the same
+' guard for the second account's bot, which counts only that bot's chain as
+' alive. While the mirror's task is not registered it exits in silence;
+' Disabled stays its pause switch too.
+sh.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""C:\Users\jackd\Documents\KL\watchdog_imm_guard.ps1"" -Instance b", 0, True

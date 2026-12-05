@@ -1,7 +1,8 @@
 # Launcher for the Kalshi incentive-rewards market maker (incentive_mm.py).
 # Mirrors run_crypto_touch_mm.ps1: runs under Windows Task Scheduler (at
 # logon), restarts the bot forever if it exits, logs to
-# run-logs\incentive-mm\incentive-mm-YYYY-MM-DD.log.
+# run-logs\incentive-mm\incentive-mm-YYYY-MM-DD.log. The mirror (-Instance b,
+# below) logs to its own run-logs\incentive-mm-b\.
 #
 # NOT REGISTERED AS A TASK YET (deliberate — see INCENTIVE_MM_HANDOFF.md for
 # the go-live checklist and the Register-ScheduledTask command).
@@ -21,18 +22,39 @@ param(
     # Micro-probe mode (go-live phase 1): 1/5-size ladders on ~10 markets,
     # ~$200 collateral. Run one full PAID period this way and reconcile
     # Kalshi's actual credits against the estimator before scaling up.
-    [switch]$Probe
+    [switch]$Probe,
+    # THE MIRROR (Jack 2026-12-05: "want to mirror IMM bot on a different
+    # kalshi account, and run both in parallel before eventually sunsetting
+    # the current kalshi account"). "a", the default, is today's bot on
+    # today's account, launched exactly as before. "-Instance b" runs the
+    # same code and the same launcher env on the second account: its key
+    # from HKCU (IMM_B_KALSHI_API_KEY_ID + IMM_B_KALSHI_PRIVATE_KEY_PATH,
+    # imm_account.py), its own status dir, log and transcript
+    # (run-logs\incentive-mm-b), the cross-account guard on (imm_sibling.py)
+    # and "--instance b" on its python's command line, which is how
+    # restart_imm.ps1, the watchdog and imm_health_alert.py tell the two
+    # bots apart. Task 'KL incentive_mm b' runs it (register_imm_b.ps1,
+    # MIRROR_RUNBOOK.md).
+    [ValidatePattern('^[a-z]$')]
+    [string]$Instance = "a"
 )
 
 $Python = "C:\Users\jackd\AppData\Local\Programs\Python\Python312\python.exe"
 $Repo = "C:\Users\jackd\Documents\KL"
+$Instance = $Instance.ToLower()
+# Each bot's own folder: its log, transcript and status dir (the bot's
+# STATUS_DIR). A's is the run-logs\incentive-mm it always was.
+$LogDir = Join-Path $Repo ("run-logs\incentive-mm" + $(if ($Instance -eq "a") { "" } else { "-$Instance" }))
+# A's folder: the guard's registry, A's HALT, and the inputs B copies from A.
+$SharedDir = Join-Path $Repo "run-logs\incentive-mm"
 
 # Transcript: Task Scheduler swallows console errors; this file is the only
 # way to see why the launcher died before its first loop iteration.
-try { Start-Transcript -Path (Join-Path $Repo "run-logs\incentive-mm\launcher-transcript.log") -Append | Out-Null } catch {}
+try { New-Item -ItemType Directory -Force $LogDir | Out-Null } catch {}
+try { Start-Transcript -Path (Join-Path $LogDir "launcher-transcript.log") -Append | Out-Null } catch {}
 
 Set-Location $Repo
-New-Item -ItemType Directory -Force (Join-Path $Repo "run-logs\incentive-mm") | Out-Null
+New-Item -ItemType Directory -Force $LogDir | Out-Null
 
 $env:PYTHONIOENCODING = "utf-8"
 # The rich HTML morning digest (send_imm_digest.py) is a section of the 7:00
@@ -579,7 +601,9 @@ if ($Probe) {
 # restart_imm.ps1 -Task. Appended LAST, so each line wins over the same name
 # above. Only *_SIZE_MULT names with a plain number are taken; anything else
 # in the file is ignored. Read once here, like the rest of $ProbeEnv: a change
-# applies at the next -Task restart. No file = no change.
+# applies at the next -Task restart. No file = no change. The mirror reads
+# A's file too, so a size change by text sizes both bots (restart_imm.ps1
+# without -Instance restarts both).
 $EnvOverrides = Join-Path $Repo "run-logs\incentive-mm\env_overrides.txt"
 if (Test-Path $EnvOverrides) {
     foreach ($ln in (Get-Content -Path $EnvOverrides -ErrorAction SilentlyContinue)) {
@@ -588,6 +612,51 @@ if (Test-Path $EnvOverrides) {
         }
     }
 }
+
+# THE MIRROR'S WIRING (imm_sibling.py, MIRROR_RUNBOOK.md), put on the cmd
+# line AFTER $ProbeEnv, so nothing in $ProbeEnv or env_overrides.txt can
+# rewire it. Returns the cmd's set pairs and python's extra arguments.
+#   A: alone, exactly as before (nothing added), until
+#      run-logs\incentive-mm\mirror_sibling.txt holds the mirror's letter
+#      ("b"): then IMM_SIBLING=b, and A quotes with the guard on (every
+#      post registered, every take checked against B's book). Unarmed, A
+#      refuses to start while a mirror quotes beside it, and a running
+#      mirror idles and pulls its book while A quotes unguarded.
+#   B (any other letter): always guarded against A; its own status dir;
+#      the registry and A's inputs in A's dir; "--instance b" on python's
+#      command line. run-logs\incentive-mm-b\mirror_env.txt then adds B's
+#      own knobs LAST, one NAME=value a line, IMM_<NAME> or
+#      KALSHI_RATE_LIMIT_MS (the probe-size start; the API tier of B's
+#      account). Refused: the four wiring names, any KEY / SECRET / TOKEN /
+#      PASSWORD / PRIVATE name, and a value with a cmd metacharacter
+#      (& | < > ^ % "): a line that would break the cmd line or point B at
+#      another key never reaches it.
+# Read once, here: a change applies at the launcher's next start
+# (restart_imm.ps1 -Task). test_imm_chain_instance.py runs this function.
+function Get-MirrorEnv([string]$Instance, [string]$LogDir, [string]$SharedDir) {
+    if ($Instance -eq "a") {
+        $sibFile = Join-Path $SharedDir "mirror_sibling.txt"
+        if (Test-Path $sibFile) {
+            $sib = ([string](Get-Content -Path $sibFile -TotalCount 1 -ErrorAction SilentlyContinue)).Trim().ToLower()
+            if ($sib -match '^[b-z]$') { return @("set IMM_SIBLING=$sib&& ", "") }
+        }
+        return @("", "")
+    }
+    $envs = "set IMM_INSTANCE=$Instance&& set IMM_SIBLING=a&& set IMM_STATUS_DIR=$LogDir&& set IMM_SHARED_DIR=$SharedDir&& "
+    $mirrorFile = Join-Path $LogDir "mirror_env.txt"
+    if (Test-Path $mirrorFile) {
+        foreach ($ln in @(Get-Content -Path $mirrorFile -ErrorAction SilentlyContinue)) {
+            if (-not ($ln -match '^\s*(IMM_[A-Z0-9_]+|KALSHI_RATE_LIMIT_MS)=([^&|<>^%"]*?)\s*$')) { continue }
+            $name = $Matches[1].ToUpper()
+            $val = $Matches[2]
+            if ($name -match 'KEY|SECRET|TOKEN|PASSWORD|PRIVATE' -or
+                $name -in @('IMM_INSTANCE', 'IMM_SIBLING', 'IMM_STATUS_DIR', 'IMM_SHARED_DIR')) { continue }
+            $envs += "set $name=$val&& "
+        }
+    }
+    return @($envs, " --instance $Instance")
+}
+$MirrorEnv, $InstanceArg = Get-MirrorEnv $Instance $LogDir $SharedDir
 
 # LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs", then
 # "fix the other 29 scripts' logs too"). Add-Content's open is refused while
@@ -623,11 +692,11 @@ function Add-LogLine([string]$Path, [string]$Line) {
 }
 
 while ($true) {
-    $log = Join-Path $Repo ("run-logs\incentive-mm\incentive-mm-{0}.log" -f (Get-Date -Format "yyyy-MM-dd"))
-    Add-LogLine $log "$(Get-Date -Format u) launcher: starting incentive_mm live$(if ($Probe) { ' [MICRO-PROBE]' })"
+    $log = Join-Path $LogDir ("incentive-mm-{0}.log" -f (Get-Date -Format "yyyy-MM-dd"))
+    Add-LogLine $log "$(Get-Date -Format u) launcher: starting incentive_mm live$(if ($Probe) { ' [MICRO-PROBE]' })$(if ($Instance -ne 'a') { " [instance $Instance]" })$(if ($MirrorEnv) { ' [mirror guard on]' })"
     # cmd-level redirection appends raw utf-8 bytes; PowerShell's *>> would
     # write UTF-16 and wrap stderr lines in NativeCommandError noise.
-    & cmd.exe /c "set PYTHONPATH=$UserSite&& set IMM_POLL_SECS=$PollSecs&& $ProbeEnv`"$Python`" `"$Repo\incentive_mm.py`" --live >> `"$log`" 2>&1"
+    & cmd.exe /c "set PYTHONPATH=$UserSite&& set IMM_POLL_SECS=$PollSecs&& $ProbeEnv$MirrorEnv`"$Python`" `"$Repo\incentive_mm.py`" --live$InstanceArg >> `"$log`" 2>&1"
     $code = $LASTEXITCODE
     # RESTART GAP (Jack 2026-12-05: "Yes, build both"). A planned restart's
     # clean exit -- code 0 with the restart_handoff.json it has just written --
@@ -638,7 +707,7 @@ while ($true) {
     # any exit without a fresh handoff, keeps the 30s backoff. Takes effect
     # when the launcher itself starts (restart_imm.ps1 -Task).
     $wait = 30
-    $handoff = Join-Path $Repo "run-logs\incentive-mm\restart_handoff.json"
+    $handoff = Join-Path $LogDir "restart_handoff.json"
     if ($code -eq 0 -and (Test-Path $handoff) -and
         ((Get-Date) - (Get-Item $handoff).LastWriteTime).TotalSeconds -lt 120) {
         $wait = 2

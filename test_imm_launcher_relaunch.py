@@ -45,14 +45,17 @@ class TestRelaunchWait(unittest.TestCase):
         self.log = os.path.join(self.dir, "launcher.log")
         self.harness = os.path.join(self.dir, "harness.ps1")
         with open(self.harness, "w", encoding="utf-8") as f:
-            f.write("param([string]$Repo, [string]$log, [int]$code)\n"
+            f.write("param([string]$Repo, [string]$log, [int]$code, [string]$LogDir)\n"
                     "function Start-Sleep { param([int]$Seconds) "
                     "Write-Output \"SLEPT $Seconds\" }\n" + _block() + "\n")
 
-    def _wait(self, code: int) -> int:
+    def _wait(self, code: int, log_dir: str = None) -> int:
+        # the launcher's $LogDir: the bot's own folder (A's unless a mirror's is given)
+        log_dir = log_dir or os.path.join(self.dir, "run-logs", "incentive-mm")
         p = subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-             self.harness, "-Repo", self.dir, "-log", self.log, "-code", str(code)],
+             self.harness, "-Repo", self.dir, "-log", self.log, "-code", str(code),
+             "-LogDir", log_dir],
             capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
         slept = [ln for ln in p.stdout.splitlines() if ln.startswith("SLEPT ")]
@@ -83,6 +86,19 @@ class TestRelaunchWait(unittest.TestCase):
     def test_a_stale_handoff_keeps_30s(self):
         self._write_handoff(age_s=300)
         self.assertEqual(self._wait(0), 30)
+
+    def test_each_bot_relaunches_on_its_own_handoff_only(self):
+        # THE MIRROR (Jack 2026-12-05): each bot's launcher reads the handoff in
+        # its own folder, so A's fresh handoff never cuts B's wait, nor B's A's
+        b_dir = os.path.join(self.dir, "run-logs", "incentive-mm-b")
+        os.makedirs(b_dir)
+        self._write_handoff()                                   # A's
+        self.assertEqual(self._wait(0, b_dir), 30)
+        with open(os.path.join(b_dir, "restart_handoff.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        self.assertEqual(self._wait(0, b_dir), 2)
+        os.remove(self.handoff)
+        self.assertEqual(self._wait(0), 30)                     # A's folder has none now
 
 
 if __name__ == "__main__":

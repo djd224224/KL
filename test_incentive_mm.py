@@ -1621,6 +1621,80 @@ class TestMarketStopFile(unittest.TestCase):
         self.assertIn(t, bot.state.selected)
 
 
+class TestMirrorCoexistOut(unittest.TestCase):
+    """THE MIRROR sits out the coexist events (MIRROR_COEXIST_OUT, 2026-12-05):
+    Jack's hand orders there are on the primary's account, where Kalshi's
+    self-trade prevention guards the primary's quotes only -- the mirror's, on
+    the other account, would fill. The primary is unchanged."""
+
+    EV = "KXGOOD-99DEC31"
+
+    def _coexist(self, ev, start=None):
+        for p in (mock.patch.object(imm, "MANUAL_COEXIST_EVENTS", frozenset({ev})),
+                  mock.patch.object(imm, "MANUAL_COEXIST_FROM", {ev: start})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_mirror_screens_a_coexist_event_out_and_the_primary_does_not(self):
+        bot = IncentiveMarketMaker(client=None, live=False)
+        now = datetime.now(timezone.utc)
+        m = _meta()
+        with mock.patch.object(imm, "INSTANCE", "b"):
+            self.assertIsNone(bot._screen(m, now))                 # not a coexist event
+        self._coexist(m.event_ticker)
+        self.assertIsNone(bot._screen(m, now))                     # the primary quotes it
+        with mock.patch.object(imm, "INSTANCE", "b"):
+            self.assertEqual(bot._screen(m, now), "mirror_coexist")
+            self.assertEqual(bot._screen(m, now, member=True), "mirror_coexist")
+            with mock.patch.object(imm, "MIRROR_COEXIST_OUT", False):
+                self.assertIsNone(bot._screen(m, now))             # the switch
+        self.assertIn("mirror_coexist", imm.STICKY_DEATH_REASONS)  # a quoted market drops too
+
+    def test_every_kind_of_coexist_event_and_a_listed_ones_start(self):
+        now = datetime.now(timezone.utc)
+        with mock.patch.object(imm, "INSTANCE", "b"):
+            # a quote_all series (Love Island), any event of it
+            self.assertTrue(imm.mirror_coexist_out("KXLOVEISLMENTION",
+                                                   "KXLOVEISLMENTION-99DEC31"))
+            # an election night session
+            self.assertFalse(imm.mirror_coexist_out("KXSENATESEATSD", "KXSENATESEATSD-29"))
+            with mock.patch.object(imm, "ENS_EVENTS", frozenset({"KXSENATESEATSD-29"})):
+                self.assertTrue(imm.mirror_coexist_out("KXSENATESEATSD", "KXSENATESEATSD-29"))
+            # a listed event from its start only
+            self._coexist(self.EV, start=now + timedelta(hours=1))
+            self.assertFalse(imm.mirror_coexist_out("KXGOOD", self.EV, now))
+            self.assertTrue(imm.mirror_coexist_out("KXGOOD", self.EV, now + timedelta(hours=2)))
+        self.assertFalse(imm.mirror_coexist_out("KXLOVEISLMENTION",
+                                                "KXLOVEISLMENTION-99DEC31"))   # the primary
+
+    def test_the_mirrors_quote_loop_cancels_it_without_a_refresh_and_the_primary_keeps_it(self):
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot.run_cycle()
+        t = self.EV + "-A"
+        self.assertIn(t, bot.state.selected)
+
+        def resting():
+            return [o for o in bot.state.sim_orders.values()
+                    if o["ticker"] == t and o.get("status") == "resting"
+                    and o.get("expire_at", 0) > time.time()]
+        self.assertTrue(resting())
+        self._coexist(self.EV)
+        bot.state.universe_at = time.time()      # no refresh, quote loop only
+        bot.run_cycle()                          # the primary: quoted as before
+        self.assertIn(t, bot.state.selected)
+        self.assertTrue(resting())
+        with mock.patch.object(imm, "INSTANCE", "b"):
+            bot.state.universe_at = time.time()
+            bot.run_cycle()                      # the mirror: cancelled and dropped
+            self.assertFalse(resting())
+            self.assertNotIn(t, bot.state.selected)
+            bot.state.universe_at = 0            # a refresh keeps it out
+            bot.run_cycle()
+            self.assertNotIn(t, bot.state.selected)
+            self.assertFalse(resting())
+
+
 class TestScreen(unittest.TestCase):
     def setUp(self):
         self.bot = IncentiveMarketMaker(client=None, live=False)
@@ -31017,7 +31091,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # + a hand stop (MARKET_STOP_FILE, 2026-12-03)
         # + legislation's election week (LAWMAKING_ELECTION_DARK, 2026-12-04)
         # + a weekend weekly event before its weekend (WEEKEND_WEEKLY, 2026-12-05)
-        self.assertEqual(len(conts), 68)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # + the mirror in a coexist event (MIRROR_COEXIST_OUT, 2026-12-05)
+        self.assertEqual(len(conts), 69)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 

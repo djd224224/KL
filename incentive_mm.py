@@ -136,6 +136,7 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 
 import imm_account
+import imm_sibling
 from KalshiClientsBaseV2ApiKey_FIXED import ExchangeClient, HttpError
 import KalshiClientsBaseV2ApiKey_FIXED as _kalshi_client_mod   # its 429 counter
 
@@ -165,7 +166,11 @@ KALSHI_API_BASE = "https://api.elections.kalshi.com/trade-api/v2"
 # The IMM's own Kalshi account when IMM_KALSHI_API_KEY_ID +
 # IMM_KALSHI_PRIVATE_KEY_PATH are set (2026-10-02, imm_account.py); else the
 # fleet key every other bot signs with, exactly as before.
-IMM_ACCOUNT = imm_account.resolve()
+# THE MIRROR (Jack 2026-12-05, imm_sibling.py): IMM_INSTANCE=b is this bot on
+# a second account beside the primary ("a", the default): its key is
+# IMM_B_KALSHI_API_KEY_ID + IMM_B_KALSHI_PRIVATE_KEY_PATH, never a fallback.
+INSTANCE = imm_sibling.instance_from_env()
+IMM_ACCOUNT = imm_account.resolve(instance=INSTANCE)
 KEY_ID = IMM_ACCOUNT.key_id
 
 ET = pytz.timezone("US/Eastern")
@@ -16753,7 +16758,9 @@ STICKY_DEATH_REASONS = frozenset(
      # OpenRouter market share (2026-10-01): the same, for its 3 per event
      "share_no_read", "share_fair",
      # a HAND STOP (MARKET_STOP_FILE, 2026-12-03): out until its "until"
-     "hand_stop"})
+     "hand_stop",
+     # THE MIRROR in a coexist event (MIRROR_COEXIST_OUT, 2026-12-05)
+     "mirror_coexist"})
 
 # THE BOT YIELDS TO THE HUMAN (user decision 2026-07-11). Jack trades some
 # mention markets by hand on the same account. If the account's position on a
@@ -16840,8 +16847,63 @@ STP_TYPE = os.environ.get("IMM_STP_TYPE", "maker")
 EVENT_LEVEL_STANDOFF = os.environ.get("IMM_EVENT_STANDOFF", "1") == "1"
 
 STATUS_DIR = os.environ.get(
-    "IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")
+    "IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm"
+    # the mirror's own dir by default: never the primary's state and book
+    + ("" if INSTANCE == imm_sibling.PRIMARY else f"-{INSTANCE}"))
 HALT_FILE = os.path.join(STATUS_DIR, "HALT")
+# THE MIRROR (imm_sibling.py). SIBLING: the instance this one is guarded
+# against ("" = none, the primary alone as before; a mirror always has one).
+# SHARED_DIR: the primary's status dir -- the registry lives there, and the
+# mirror copies its inputs from there (InputSync). The mirror honours the
+# primary's HALT as well as its own, so Jack's "halt" stops both; the primary
+# never reads the mirror's.
+SIBLING = imm_sibling.sibling_from_env(INSTANCE)
+SHARED_DIR = imm_sibling.shared_dir_from_env(STATUS_DIR, INSTANCE)
+SHARED_HALT_FILE = os.path.join(SHARED_DIR, "HALT")
+MIRROR_SKIP_REFRESHERS = imm_sibling.skipped_refreshers(INSTANCE)
+# the primary counts as running guarded while its heartbeat is this fresh;
+# with no fresh heartbeat it is down once its status file is this old
+MIRROR_FRESH_SECS = _env_float("IMM_MIRROR_FRESH_SECS", 180.0)
+# how often this account's resting ids are checked against the sibling's
+MIRROR_CLASH_CHECK_SECS = _env_float("IMM_MIRROR_CLASH_CHECK_SECS", 60.0)
+# THE MIRROR SITS OUT THE COEXIST EVENTS (2026-12-05). Kalshi's self-trade
+# prevention works inside one account only: on the primary's account a hand
+# order that crosses the bot's quote cancels the quote (STP_TYPE), but the
+# mirror's quotes are on another account, so the same hand order fills against
+# them -- a trade between Jack's two accounts. Everywhere else his hand
+# activity stands both instances off (the standoff, and the footprint the
+# mirror merges); the coexist events (manual_coexist: a quote_all series,
+# MANUAL_COEXIST_EVENTS, an election night session) are where the primary
+# deliberately keeps quoting next to his hand, so the mirror sits them out
+# whole, like a hand stop: orders cancelled, the market dropped, positions
+# ride. The primary is unchanged. IMM_MIRROR_COEXIST_OUT=0 (in the mirror's
+# mirror_env.txt) quotes them on the mirror too.
+MIRROR_COEXIST_OUT = os.environ.get("IMM_MIRROR_COEXIST_OUT", "1") == "1"
+
+
+def mirror_coexist_out(series: str, event_ticker: str,
+                       now_utc: Optional[datetime] = None) -> bool:
+    """The mirror sits this coexist event out (MIRROR_COEXIST_OUT)."""
+    return (MIRROR_COEXIST_OUT and INSTANCE != imm_sibling.PRIMARY
+            and manual_coexist(series, event_ticker, now_utc))
+
+
+def halt_present() -> bool:
+    """The HALT file: this instance's own or, on the mirror, the primary's."""
+    if os.path.exists(HALT_FILE):
+        return True
+    return INSTANCE != imm_sibling.PRIMARY and os.path.exists(SHARED_HALT_FILE)
+
+
+def mirror_skips_refresher(name: str) -> bool:
+    """The mirror does not run the refresher of a keyed feed
+    (imm_sibling.SKIP_REFRESHERS_DEFAULT): one key, one caller. It reads the
+    primary's file, which InputSync copies into its own dir."""
+    if name in MIRROR_SKIP_REFRESHERS:
+        log(f"[IMM] {name}: not run on instance {INSTANCE} -- the primary's "
+            f"file is copied in (InputSync)")
+        return True
+    return False
 # UNWIND ONLY (Jack 2026-11-08: "Turn it back on only for unwinding
 # positions", after the 2028 wave's pick-offs and "Turn off bot"). While this
 # file exists every market the bot manages quotes only the side that reduces
@@ -17143,7 +17205,9 @@ RATE_LIMIT_SCAN_DIRS: Tuple[str, ...] = tuple(
         os.path.dirname(os.path.abspath(STATUS_DIR)), d)
     for d in (x.strip() for x in os.environ.get(
         "IMM_RATE_LIMIT_SCAN_DIRS",
-        "crypto-annual,crypto-touch,crypto-touch-weekly,crypto-updown,nfl-snipe,gas-bot").split(","))
+        # the fleet signs as the primary's account: the mirror's key is its own
+        "crypto-annual,crypto-touch,crypto-touch-weekly,crypto-updown,nfl-snipe,gas-bot"
+        if INSTANCE == imm_sibling.PRIMARY else "").split(","))
     if d)
 RATE_LIMIT_MAX_READ_BYTES = 8 * 1024 * 1024    # per file per look
 # Rejected WRITES only (Jack 2026-10-22: "Yes", to counting only rejected
@@ -17476,7 +17540,9 @@ OWN_BOOK_FLATTEN_FILE = os.path.join(STATUS_DIR, "own_book_flatten.txt")
 # is the primary's), and a missing or unreadable file nets nothing.
 SNIPE_BOOK_FILE = os.environ.get(
     "IMM_SNIPE_BOOK_FILE",
-    os.path.join(os.path.dirname(STATUS_DIR), "nfl-snipe", "snipe_book.json"))
+    os.path.join(os.path.dirname(STATUS_DIR), "nfl-snipe", "snipe_book.json")
+    # the sniper trades the PRIMARY's account: the mirror nets nothing out
+    if INSTANCE == imm_sibling.PRIMARY else "")
 
 
 def load_snipe_book(path: Optional[str] = None) -> Dict[str, float]:
@@ -35521,7 +35587,7 @@ class CandidateRestOff(Exception):
 
 
 class IncentiveMarketMaker:
-    TAG = "IMM"
+    TAG = "IMM" if INSTANCE == imm_sibling.PRIMARY else f"IMM-{INSTANCE.upper()}"
 
     def __init__(self, client: Optional[ExchangeClient], live: bool):
         self.client = client
@@ -35530,6 +35596,15 @@ class IncentiveMarketMaker:
         self.pnl = PnlTracker()
         self.tag = f"[{self.TAG}]"
         self.alerter = Alerter(self.TAG, live)
+        # THE MIRROR (imm_sibling.py): the cross-account guard's registry, set
+        # by attach_sibling() on a guarded live start; None = no guard, every
+        # hook below a no-op (the bot as before)
+        self._sib: Optional[imm_sibling.Registry] = None
+        self._sib_sync: Optional[imm_sibling.InputSync] = None
+        self._sib_clash: Optional[str] = None
+        self._sib_state: Tuple[str, str] = ("", "")
+        self._sib_clash_checked = 0.0
+        self._sib_notes: Dict[str, Tuple[float, int]] = {}
         # ticker -> EMA of "snapshot would count" (both sides >= target).
         # Deliberately NOT persisted: warms up within ~an hour of cycles.
         self._coverage_ema: Dict[str, float] = {}
@@ -36170,6 +36245,231 @@ class IncentiveMarketMaker:
                 f"--cancel-all while still signing as the old account, then "
                 f"archive imm_state.json, imm_order_journal.jsonl and "
                 f"{RESTART_HANDOFF_FILE} before starting it here.")
+
+    # ---- THE MIRROR: the cross-account guard (imm_sibling.py, 2026-12-05) ----
+
+    def attach_sibling(self) -> Optional[str]:
+        """A live start's mirror checks, BEFORE run() -- so before the
+        startup cancel or the handoff adoption touches one order. Returns why
+        this process must not trade, or None.
+
+        Unguarded (no SIBLING; the primary alone): refused only while another
+        instance is quoting (a fresh heartbeat in the registry, or orders of
+        its that have not expired) -- it would amend and take through them.
+        Guarded: the registry is opened (a guarded instance never trades
+        without it) and kept as self._sib; refused when the account is the
+        sibling's (_sib_account_probe) or an ACCOUNT_CLASH file says it was.
+        The mirror copies the primary's inputs before its first cycle."""
+        path = imm_sibling.registry_path(SHARED_DIR)
+        if not SIBLING:
+            if not os.path.exists(path):
+                return None                 # no mirror was ever configured here
+            try:
+                reg = imm_sibling.Registry(path, INSTANCE, key_id=KEY_ID,
+                                           run_id=RUN_ID).open()
+            except Exception as e:
+                return (f"the mirror registry {path} exists but cannot be read "
+                        f"({type(e).__name__}: {e}); with no IMM_SIBLING this "
+                        f"instance cannot tell whether a mirror is quoting")
+            try:
+                return imm_sibling.start_refusal(reg, INSTANCE, "", KEY_ID,
+                                                 MIRROR_FRESH_SECS)
+            finally:
+                reg.close()
+        if INSTANCE != imm_sibling.PRIMARY:
+            if os.path.normcase(os.path.abspath(STATUS_DIR)) == \
+                    os.path.normcase(os.path.abspath(SHARED_DIR)):
+                return (f"instance {INSTANCE}'s IMM_STATUS_DIR is the primary's "
+                        f"({SHARED_DIR}): the mirror keeps its own state")
+            if not os.path.isfile(os.path.join(SHARED_DIR, imm_sibling.STATUS_FILE)):
+                return (f"the primary's dir {SHARED_DIR} has no "
+                        f"{imm_sibling.STATUS_FILE}: IMM_SHARED_DIR is wrong")
+        clash = os.path.join(STATUS_DIR, imm_sibling.CLASH_FILE)
+        if os.path.exists(clash):
+            return (f"{clash} is present: an earlier run found this account's "
+                    f"orders in the sibling's registry (one account, two "
+                    f"instances). Delete it once the keys are fixed.")
+        try:
+            reg = imm_sibling.Registry(path, INSTANCE, key_id=KEY_ID,
+                                       run_id=RUN_ID).open()
+        except Exception as e:
+            return (f"cannot open the mirror registry {path} "
+                    f"({type(e).__name__}: {e}): a guarded instance never "
+                    f"trades without it")
+        try:
+            why = imm_sibling.start_refusal(reg, INSTANCE, SIBLING, KEY_ID,
+                                            MIRROR_FRESH_SECS) \
+                or self._sib_account_probe(reg)
+        except Exception as e:
+            why = f"the mirror's start checks failed ({type(e).__name__}: {e})"
+        if why:
+            reg.close()
+            return why
+        self._sib = reg
+        if INSTANCE != imm_sibling.PRIMARY:
+            self._sib_sync = imm_sibling.InputSync(SHARED_DIR, STATUS_DIR)
+            out = self._sib_sync.run()
+            log(f"{self.tag} mirror inputs from {SHARED_DIR}: "
+                f"{len(out['copied'])} copied, {len(out['removed'])} removed"
+                + (f", {len(out['errors'])} errors" if out["errors"] else "")
+                + (f" -- SKIPPED: {out['skipped']}" if out["skipped"] else ""))
+        reg.beat(guard=True, note="start")
+        log(f"{self.tag} mirror guard ON: instance {INSTANCE} (key {KEY_ID[:8]}...), "
+            f"guarded against instance {SIBLING}; registry {path}; "
+            f"{reg.sibling_live_rows()} sibling orders registered")
+        return None
+
+    def _sib_account_probe(self, reg: "imm_sibling.Registry") -> Optional[str]:
+        """Why this account is the sibling's, or None. The mirror's key is
+        never the primary's or the fleet's (imm_account checks it too); Kalshi's
+        list of this account's API keys must not hold them; and no resting
+        order of this account may be one the sibling registered."""
+        if INSTANCE != imm_sibling.PRIMARY:
+            others = {imm_account.resolve().key_id, imm_account.fleet_key_id()}
+            if KEY_ID in others:
+                return (f"instance {INSTANCE} signs with the primary's or the "
+                        f"fleet's key ({KEY_ID[:8]}...)")
+            try:
+                ids = _api_key_ids(self.client.get("/api_keys"))
+                hit = ids & others
+                if hit:
+                    return (f"the Kalshi account of key {KEY_ID[:8]}... also holds "
+                            f"key(s) {', '.join(sorted(h[:8] + '...' for h in hit))}: "
+                            f"the mirror's account IS the primary's")
+                log(f"{self.tag} mirror account check: this account holds "
+                    f"{len(ids)} API key(s), none of them the primary's or the fleet's")
+            except Exception as e:
+                log(f"{self.tag} ! mirror account check: GET /api_keys failed "
+                    f"({type(e).__name__}: {e}); the order-id check decides")
+        try:
+            mine = {str(o.get("order_id")) for o in self._get_resting_orders_global()
+                    if o.get("order_id")}
+        except Exception as e:
+            return f"the account check's resting read failed ({type(e).__name__}: {e})"
+        shared = mine & reg.sibling_order_ids()
+        if shared:
+            return (f"{len(shared)} of this account's resting orders are orders "
+                    f"instance {SIBLING} registered (e.g. {sorted(shared)[0]}): "
+                    f"both instances sign into ONE account")
+        return None
+
+    def _sib_note(self, kind: str, text: str, every: float = 30.0) -> None:
+        """A mirror log line, at most one per `every` seconds per kind (the
+        lines held back are counted into the next)."""
+        now = time.time()
+        last, held = self._sib_notes.get(kind, (0.0, 0))
+        if now - last < every:
+            self._sib_notes[kind] = (last, held + 1)
+            return
+        self._sib_notes[kind] = (now, 0)
+        log(f"{self.tag} mirror: {text}"
+            + (f" (+{held} more like it since the last line)" if held else ""))
+
+    def _sib_refusal(self, kind: str, label: str, why: str) -> None:
+        """An order the guard did not let out."""
+        self._sib_note(f"refused:{kind}", f"{kind} NOT sent, {label}: {why}")
+
+    def _sib_forget(self, order_id: str) -> None:
+        if self._sib is not None and order_id:
+            self._sib.forget_order(order_id)
+
+    def _sib_gate(self, now_ts: float) -> bool:
+        """THE MIRROR, first thing every cycle. A sticky account clash idles
+        the bot WITHOUT cancelling (the orders on one shared account are
+        partly the sibling's). The mirror copies the primary's inputs and,
+        while the primary runs WITHOUT the guard, pulls its own book and
+        idles. Then the heartbeat. True = idle this cycle."""
+        sib = self._sib
+        if self._sib_clash:
+            self._sib_note("clash", f"ACCOUNT CLASH -- idle, nothing sent or "
+                           f"cancelled: {self._sib_clash}", every=300)
+            return True
+        if INSTANCE != imm_sibling.PRIMARY:
+            if self._sib_sync is not None:
+                out = self._sib_sync.run()
+                if out["copied"] or out["removed"]:
+                    log(f"{self.tag} mirror inputs: copied "
+                        f"{', '.join(out['copied']) or '-'}; removed "
+                        f"{', '.join(out['removed']) or '-'}")
+                if out["errors"]:
+                    self._sib_note("sync_err", f"input copy errors: "
+                                   f"{'; '.join(out['errors'][:3])}")
+                if out["skipped"]:
+                    self._sib_note("sync_skip", f"inputs NOT copied: {out['skipped']}",
+                                   every=600)
+            state, why = imm_sibling.primary_state(sib, SHARED_DIR, now_ts,
+                                                   MIRROR_FRESH_SECS)
+            if state != self._sib_state[0]:
+                log(f"{self.tag} mirror: the primary is {state.upper()} ({why})")
+                if state == "unguarded":
+                    self.alerter.alert(
+                        "mirror_unguarded",
+                        f"instance {INSTANCE} pulled its book and is idle: {why}. "
+                        f"It quotes again once the primary runs with IMM_SIBLING="
+                        f"{INSTANCE} (or stops).", key="mirror_unguarded")
+            self._sib_state = (state, why)
+            if state == "unguarded":
+                n = self.cancel_all_bot_orders()
+                self._sib_note("unguarded", f"the primary runs without the guard: "
+                               f"cancelled {n}; idle", every=60)
+                sib.beat(guard=True, note="idle: the primary is unguarded")
+                return True
+        sib.beat(guard=True)
+        return False
+
+    def _sib_after_read(self, resting: List[dict], now_ts: float) -> bool:
+        """THE MIRROR, after the cycle's resting read: this instance's rows
+        become what Kalshi shows (nothing removed on a truncated read), and once
+        every MIRROR_CLASH_CHECK_SECS this account's order ids are checked
+        against the sibling's registered ones -- any shared id means one
+        account under two instances: made sticky (CLASH_FILE), alerted, and
+        the bot idles. True = stop this cycle."""
+        sib = self._sib
+        rows = []
+        for o in resting:
+            pb = order_yes_book_cents(o)
+            if pb is None:
+                continue
+            px = order_yes_exact_cents(o)
+            rows.append((str(o.get("client_order_id") or ""),
+                         str(o.get("order_id") or "") or None,
+                         str(o.get("ticker") or ""), pb[0],
+                         px if px is not None else float(pb[1]),
+                         order_expiry_ts(o)))
+        sib.sync_live(rows, complete=not getattr(self, "resting_read_truncated", False))
+        if sib.errors and sib.last_error:
+            self._sib_note("reg_err", f"registry errors: {sib.errors} "
+                           f"(last: {sib.last_error}) -- sends refused while it fails",
+                           every=300)
+        if now_ts - self._sib_clash_checked < MIRROR_CLASH_CHECK_SECS:
+            return False
+        self._sib_clash_checked = now_ts
+        try:
+            shared = {str(o.get("order_id")) for o in resting
+                      if o.get("order_id")} & sib.sibling_order_ids()
+        except Exception as e:
+            self._sib_note("clash_err", f"the clash check could not read the "
+                           f"registry ({type(e).__name__}: {e})", every=300)
+            return False
+        if not shared:
+            return False
+        self._sib_clash = (f"{len(shared)} resting order(s) of this account are "
+                           f"instance {SIBLING}'s registered orders (e.g. "
+                           f"{sorted(shared)[0]}): both instances sign into ONE account")
+        try:
+            os.makedirs(STATUS_DIR, exist_ok=True)
+            with open(os.path.join(STATUS_DIR, imm_sibling.CLASH_FILE), "w",
+                      encoding="utf-8") as f:
+                f.write(datetime.now(timezone.utc).isoformat() + " " + self._sib_clash + "\n")
+        except OSError as e:
+            log(f"{self.tag} ! could not write {imm_sibling.CLASH_FILE} ({e})")
+        log(f"{self.tag} ! MIRROR ACCOUNT CLASH: {self._sib_clash} -- idle, nothing "
+            f"sent or cancelled")
+        self.alerter.alert("mirror_clash", f"ACCOUNT CLASH on instance {INSTANCE}: "
+                           f"{self._sib_clash}. It is idle (nothing sent or cancelled). "
+                           f"Fix the keys, then delete {imm_sibling.CLASH_FILE}.",
+                           key="mirror_clash")
+        return True
 
     # ------------------------------------------------------------------
     # Structured analytics sinks
@@ -37948,12 +38248,25 @@ class IncentiveMarketMaker:
             return False       # its shard is paused (EXCH_PAUSE_MODE): not sent
         if self._cash_pause and self._cash_waiting(q, time.time()):
             return False       # its shard just refused one this costly for cash
+        if self._sib is not None:
+            # THE MIRROR: registered BEFORE the send, so the sibling's takes
+            # see it; not sent while a sibling take that would reach it is in
+            # flight, or when the registry cannot be written (fail closed)
+            ok_sib, why_sib = self._sib.reserve_post(
+                q.ticker, q.book_side,
+                q.price_exact if q.price_exact is not None else float(q.price_cents),
+                client_order_id, float(expiration_ts))
+            if not ok_sib:
+                self._sib_refusal("place", label, why_sib)
+                return False
         try:
             resp = self.client.create_order(
                 ticker=q.ticker, client_order_id=client_order_id,
                 count=q.count, type="limit", post_only=True,
                 expiration_ts=expiration_ts, **kwargs)
             oid = (resp.get("order") or {}).get("order_id") or resp.get("order_id", "?")
+            if self._sib is not None:
+                self._sib.confirm_post(client_order_id, oid)
             self.state.order_ages[oid] = now_ts
             self.state.our_order_ids[oid] = now_ts   # fills are matched by ownership
             self.state.ledger[oid] = {
@@ -37990,6 +38303,8 @@ class IncentiveMarketMaker:
             # bare 400 without it, and the day's 52k rejects had to be told
             # apart from the reject rate at vs behind the touch.
             body = str(getattr(e, "body", "") or "")[:300]
+            if self._sib is not None:
+                self._sib.drop(client_order_id)       # refused: no order exists
             log(f"{self.tag} ! place rejected ({e}){' ' + body if body else ''}: {label}")
             # Rejections are signal, not noise: a post-only reject means the
             # touch moved between the book read and the send, which is the
@@ -38009,6 +38324,8 @@ class IncentiveMarketMaker:
             # Cool this exact level down so the next cycle can't double-place
             # before the read catches up (TTL bounds the orphan either way).
             self.state.place_uncertain[(q.ticker, q.book_side, q.price_cents)] = now_ts
+            # (THE MIRROR: its registry row stays pending -- the order may
+            # rest -- until a resting read without it is grace_secs old)
             log(f"{self.tag} ! place failed ({e}): {label}; level cooled "
                 f"{2 * POLL_SECS}s (order may exist untracked)")
             # kind='uncertain', not 'reject': the order MAY be live but
@@ -38051,6 +38368,7 @@ class IncentiveMarketMaker:
                                          market_ticker=ticker)
             else:
                 self.client.cancel_order(order_id)
+            self._sib_forget(order_id)
             self._cycle_cancelled.add(order_id)
             self.state.order_ages.pop(order_id, None)
             self.state.ledger.pop(order_id, None)
@@ -38063,6 +38381,7 @@ class IncentiveMarketMaker:
             return True
         except HttpError as e:
             if e.status in (404, 409):
+                self._sib_forget(order_id)
                 self._cycle_cancelled.add(order_id)
                 self.state.order_ages.pop(order_id, None)
                 self.state.ledger.pop(order_id, None)
@@ -38114,10 +38433,30 @@ class IncentiveMarketMaker:
             return True
         if self._xp and self._xp_hold(q.ticker, time.time()):
             return False       # its shard is paused (EXCH_PAUSE_MODE): not sent
+        sib_lid: Optional[str] = None
+        sib_cid = str(o.get("client_order_id") or "")
+        if self._sib is not None:
+            # THE MIRROR: an amend has no post_only, so a price moved toward
+            # the other side takes what it reaches -- the sibling's orders
+            # too. Such an amend takes a lease first, refused when a sibling
+            # order or take on the other side would be crossed (not sent).
+            _old = order_yes_exact_cents(o)
+            if _old is None:
+                _pb = order_yes_book_cents(o)
+                _old = float(_pb[1]) if _pb is not None else None
+            if imm_sibling.takes_toward(q.book_side, _old, float(q.price_cents)):
+                sib_lid, why_sib = self._sib.reserve_take(
+                    q.ticker, q.book_side, float(q.price_cents))
+                if sib_lid is None:
+                    self._sib_refusal("amend", label, why_sib)
+                    return False
         try:
             self.client.amend_order(
                 order_id=oid, ticker=q.ticker, book_side=q.book_side,
                 yes_price_cents=q.price_cents, total_count=total)
+            if self._sib is not None:
+                self._sib.settle_take(sib_lid, sib_cid, oid, q.ticker, q.book_side,
+                                      float(q.price_cents))
             self._cycle_amended[oid] = int(q.price_cents)
             self._cycle_amended_ct[oid] = float(q.count)
             led = self.state.ledger.get(oid)
@@ -38147,6 +38486,8 @@ class IncentiveMarketMaker:
                             **({"reason": reason} if reason else {}))
             return True
         except HttpError as e:
+            if self._sib is not None:
+                self._sib.release(sib_lid)        # refused: the order kept its price
             if self._xp_refused(q.ticker, e, "amend"):
                 # a trading pause (EXCH_PAUSE_MODE), not a dead order: it
                 # still rests, so it stays booked
@@ -38154,12 +38495,18 @@ class IncentiveMarketMaker:
             if e.status in (404, 409):
                 # Order died mid-flight (filled/expired/cancelled): forget it;
                 # the next cycle's diff places fresh.
+                self._sib_forget(oid)
                 self.state.order_ages.pop(oid, None)
                 self.state.ledger.pop(oid, None)
                 return False
             log(f"{self.tag} ! amend failed {label}: {e}")
             return False
         except Exception as e:
+            if self._sib is not None and sib_lid is not None:
+                # it may have landed: held at the new price, the one that
+                # reaches further, until the next resting read says
+                self._sib.settle_take(sib_lid, sib_cid, oid, q.ticker, q.book_side,
+                                      float(q.price_cents))
             log(f"{self.tag} ! amend failed {label}: {e}")
             return False
 
@@ -39273,6 +39620,7 @@ class IncentiveMarketMaker:
         """cancel_order's books for an order a batch cancel took off."""
         led = self.state.ledger.get(order_id) or {}
         placed_at = led.get("_placed_at")
+        self._sib_forget(order_id)
         self._cycle_cancelled.add(order_id)
         self.state.order_ages.pop(order_id, None)
         self.state.ledger.pop(order_id, None)
@@ -41617,6 +41965,17 @@ class IncentiveMarketMaker:
         client_order_id = f"{CLIENT_ORDER_PREFIX}-{RUN_ID}-{uuid.uuid4().hex[:12]}"
         oid = f"dry-{uuid.uuid4().hex[:8]}"
         if self.live:
+            # THE MIRROR: a taker reaches the sibling's orders as well -- a
+            # lease first, refused when one on the other side would be
+            # crossed (skipped; the next cycle may take it)
+            sib_side = "bid" if take_side == "yes" else "ask"
+            sib_px = float(ext_ask) if take_side == "yes" else float(ext_bid)
+            sib_lid: Optional[str] = None
+            if self._sib is not None:
+                sib_lid, why_sib = self._sib.reserve_take(t, sib_side, sib_px)
+                if sib_lid is None:
+                    self._sib_refusal("rain take", f"{t} {take_side.upper()} @ {px}c", why_sib)
+                    return
             try:
                 resp = self.client.create_order(
                     ticker=t, client_order_id=client_order_id,
@@ -41626,7 +41985,17 @@ class IncentiveMarketMaker:
                 oid = ((resp.get("order") or {}).get("order_id")
                        or resp.get("order_id", "?"))
                 self.state.our_order_ids[oid] = now_ts
+                if self._sib is not None:
+                    self._sib.settle_take(sib_lid, client_order_id, oid, t, sib_side,
+                                          sib_px, float(expiration_ts))
             except Exception as e:
+                if self._sib is not None:
+                    if isinstance(e, HttpError):
+                        self._sib.release(sib_lid)          # refused outright
+                    else:                                   # may rest: held
+                        self._sib.settle_take(sib_lid, client_order_id, None, t,
+                                              sib_side, sib_px, float(expiration_ts),
+                                              state="pending")
                 log(f"{self.tag} ! rain-DIR order failed {t}: {e}")
                 return
         self.state.rain_dir_done[t] = now_ts
@@ -46055,12 +46424,21 @@ class IncentiveMarketMaker:
             kwargs = dict(side="yes", action="buy", yes_price=px)
         else:
             kwargs = dict(side="no", action="buy", no_price=100 - px)
+        if self._sib is not None:
+            # THE MIRROR: registered before the send, as every post (place_order)
+            ok_sib, why_sib = self._sib.reserve_post(
+                ticker, book_side, float(px), client_order_id, float(expiration_ts))
+            if not ok_sib:
+                self._sib_refusal("comp hedge", label, why_sib)
+                return None
         try:
             resp = self.client.create_order(
                 ticker=ticker, client_order_id=client_order_id, count=count,
                 type="limit", post_only=True, expiration_ts=expiration_ts,
                 self_trade_prevention_type=STP_TYPE, **kwargs)
             oid = (resp.get("order") or {}).get("order_id") or resp.get("order_id", "")
+            if self._sib is not None and oid:
+                self._sib.confirm_post(client_order_id, oid)
             if oid:
                 self.state.our_order_ids[oid] = now_ts   # its fills are ours
                 self._journal_order_id(oid, now_ts)
@@ -46069,6 +46447,8 @@ class IncentiveMarketMaker:
             return oid or None
         except Exception as e:
             body = str(getattr(e, "body", "") or "")[:300]
+            if self._sib is not None and isinstance(e, HttpError):
+                self._sib.drop(client_order_id)       # refused: no order exists
             log(f"{self.tag} ! comp hedge rejected ({e}){' ' + body if body else ''}: "
                 f"{label}")
             self._sink("comp_hedge", dict(row, error=str(e), error_body=body))
@@ -48310,6 +48690,13 @@ class IncentiveMarketMaker:
             for t, n in self._foreign_resting.items():
                 if n and not coexist(t):
                     events.add(self._event_of(t))
+        if self._sib is not None:
+            # THE MIRROR's footprint: the sibling stands off where THIS
+            # account's hand (or fleet) trades, and this one where the
+            # sibling's does -- a hand order on one account would hit the
+            # other's quotes as surely as its own
+            self._sib.publish_footprint(events)
+            events |= self._sib.sibling_footprint()
         return events
 
     def _screen(self, meta: MarketMeta, now_utc: datetime,
@@ -48322,6 +48709,8 @@ class IncentiveMarketMaker:
         now_ts = now_utc.timestamp()
         if market_stopped(meta.ticker, now_ts):
             return "hand_stop"           # HAND STOPS (MARKET_STOP_FILE, 2026-12-03)
+        if mirror_coexist_out(meta.series, meta.event_ticker, now_utc):
+            return "mirror_coexist"      # THE MIRROR sits out a coexist event
         if meta.cutoff is not None:
             buf = timedelta(minutes=0 if member else CUTOFF_SCREEN_BUFFER_MIN)
             if now_utc >= meta.cutoff - buf:
@@ -48745,11 +49134,15 @@ class IncentiveMarketMaker:
         # and tripped again (2026-10-01).
         self.alerter.maybe_daily_summary(now_utc, self.build_daily_summary)
 
+        if self._sib is not None and self._sib_gate(now_ts):
+            return                         # THE MIRROR: a clash, or the primary unguarded
         if os.path.exists(EVENT_LIVE_CLEAR_FILE):
             self._apply_event_live_clear()
-        if os.path.exists(HALT_FILE):
+        if halt_present():
             n = self.cancel_all_bot_orders()
-            log(f"{self.tag} HALT file present ({HALT_FILE}); cancelled {n}; idle")
+            log(f"{self.tag} HALT file present "
+                f"({HALT_FILE if os.path.exists(HALT_FILE) else SHARED_HALT_FILE}); "
+                f"cancelled {n}; idle")
             return
         _uo = os.path.exists(UNWIND_ONLY_FILE)
         if _uo != self._unwind_only:
@@ -48981,6 +49374,8 @@ class IncentiveMarketMaker:
 
         _rr_t0 = time.time()
         resting = self.fetch_resting_orders(now_ts)   # populates _foreign_resting
+        if self._sib is not None and self._sib_after_read(resting, now_ts):
+            return                         # THE MIRROR: both instances on one account
         if self._bcx_sent:
             self._batch_cancel_audit(resting, _rr_t0)   # FAST PULL audit
         # when that read finished (WS view rebuild: fills after it come off;
@@ -49351,6 +49746,17 @@ class IncentiveMarketMaker:
                 self.state.selected.pop(t, None)
                 self.state.managed_extra.pop(t, None)
                 self._gskip(t, "hand_stop", lambda: dict(why=_hs, n_cx=n))
+                continue
+            # THE MIRROR in a coexist event (MIRROR_COEXIST_OUT): the hand
+            # stop's treatment, for as long as the event is a coexist one
+            if mirror_coexist_out(meta.series, meta.event_ticker, now_utc):
+                n = self.cancel_market_orders(t, resting)
+                if n:
+                    log(f"{self.tag} {t}: the mirror sits out a coexist event "
+                        f"(Jack trades it by hand on the other account); cancelled {n}")
+                self.state.selected.pop(t, None)
+                self.state.managed_extra.pop(t, None)
+                self._gskip(t, "mirror_coexist", lambda: dict(n_cx=n))
                 continue
             if sell_back_only(meta.series):
                 reduce_only = True           # SELL_BACK_ONLY_SERIES: never buys more
@@ -53673,7 +54079,7 @@ class IncentiveMarketMaker:
         and the exit cancels everything as before."""
         if not (RESTART_KEEP_ORDERS and self.live):
             return False
-        if os.path.exists(HALT_FILE) or self.state.halted_until > time.time():
+        if halt_present() or self.state.halted_until > time.time():
             return False                    # a halted bot hands over nothing
         ok, why = self._restart_preflight()
         if not ok:
@@ -53873,7 +54279,7 @@ class IncentiveMarketMaker:
         if not (WATCHDOG_HANDOFF and RESTART_KEEP_ORDERS and self.live):
             return None, "off"
         now_ts = time.time()
-        if os.path.exists(HALT_FILE) or self.state.halted_until > now_ts:
+        if halt_present() or self.state.halted_until > now_ts:
             return None, "the bot is halted"
         if self._full_cycles < 1:
             return None, "no full cycle completed in this process"
@@ -54196,6 +54602,8 @@ class IncentiveMarketMaker:
             # thread, handed to the quote loop only through LOWT_FAIR_FILE.
             # An import failure leaves no fair, and the gate fails closed.
             def _lowt_fair_refresh():
+                if mirror_skips_refresher("lowt-fair"):
+                    return
                 try:
                     import lowt_fair
                 except Exception as e:
@@ -54218,6 +54626,8 @@ class IncentiveMarketMaker:
             # The period lows' refresher (2026-11-13): lowt-fair's contract
             # on lowt_period_fair.py, every LOWT_PERIOD_REFRESH_SECS
             def _lowt_period_fair_refresh():
+                if mirror_skips_refresher("lowt-period-fair"):
+                    return
                 try:
                     import lowt_period_fair
                 except Exception as e:
@@ -54240,6 +54650,8 @@ class IncentiveMarketMaker:
             # High-temperature fair refresher (2026-10-23): the low one's
             # contract on hight_fair.py
             def _hight_fair_refresh():
+                if mirror_skips_refresher("hight-fair"):
+                    return
                 try:
                     import hight_fair
                 except Exception as e:
@@ -54268,6 +54680,8 @@ class IncentiveMarketMaker:
             # are re-read every 10 minutes, so adding the token needs no
             # restart. Logs only when the outcome changes.
             def _ca_fair_refresh():
+                if mirror_skips_refresher("ca-fair"):
+                    return
                 try:
                     import carbon_arc_fair
                 except Exception as e:
@@ -54307,6 +54721,8 @@ class IncentiveMarketMaker:
             # (~/.openrouter_key.json or IMM_OR_API_KEY) = nothing written,
             # so the token series stay stood aside (the gate fails closed).
             def _or_fair_refresh():
+                if mirror_skips_refresher("or-fair"):
+                    return
                 try:
                     import openrouter_fair
                 except Exception as e:
@@ -54818,6 +55234,8 @@ class IncentiveMarketMaker:
             # keeps the old file, whose entries age out of GB_FAIR_TTL_MIN --
             # the gate fails closed.
             def _gb_fair_refresh():
+                if mirror_skips_refresher("gb-fair"):
+                    return
                 try:
                     import gasbuddy_fair
                 except Exception as e:
@@ -57257,6 +57675,22 @@ def build_client() -> ExchangeClient:
     return client
 
 
+def _api_key_ids(js: Any) -> Set[str]:
+    """Every API key id in a GET /api_keys answer, whatever its nesting
+    (the mirror's account check: imm_sibling)."""
+    out: Set[str] = set()
+    if isinstance(js, dict):
+        for k, v in js.items():
+            if k in ("api_key_id", "key_id", "id") and isinstance(v, str):
+                out.add(v)
+            else:
+                out |= _api_key_ids(v)
+    elif isinstance(js, list):
+        for v in js:
+            out |= _api_key_ids(v)
+    return out
+
+
 def bound_trading_client(client: Any) -> None:
     """The bot's own network bounds on its trading client (MAIN-THREAD
     NETWORK BOUNDS). Set in main() only: the offline tools that call
@@ -57311,7 +57745,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--clear-halt", action="store_true",
                     help="deliberately clear a persisted daily-loss/balance halt "
                          "and the pnl carry (run with the bot STOPPED)")
+    ap.add_argument("--instance", default=None,
+                    help="which instance this process is (a marker for the process "
+                         "list; IMM_INSTANCE is what counts, and must agree)")
     args = ap.parse_args(argv)
+    if args.instance is not None and args.instance.strip().lower() != INSTANCE:
+        log(f"[IMM] ! start REFUSED: --instance {args.instance} but IMM_INSTANCE is "
+            f"{INSTANCE!r}")
+        return 2
 
     if args.clear_halt:
         path = IncentiveMarketMaker.PERSIST_PATH
@@ -57345,6 +57786,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         log(f"test alert: {'sent' if ok else 'FAILED'}")
         return 0 if ok else 1
 
+    if IMM_ACCOUNT.error:
+        log(f"[IMM] ! start REFUSED (instance {INSTANCE}): {IMM_ACCOUNT.error}")
+        return 2
     client = build_client()
     bound_trading_client(client)
     try:
@@ -57499,6 +57943,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if why:
         log(f"[IMM] ! live start REFUSED: {why}")
         return 2
+    if args.live:
+        why = bot.attach_sibling()          # THE MIRROR (imm_sibling.py)
+        if why:
+            log(f"[IMM] ! live start REFUSED (instance {INSTANCE}): {why}")
+            return 2
     bot.run(once=args.once)
     return 0
 
