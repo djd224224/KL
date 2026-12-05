@@ -30797,6 +30797,34 @@ class TestGuardSkipSink(unittest.TestCase):
         (clear,) = self._rows("clear")
         self.assertEqual(clear["prev"], "family_hours")
 
+    def test_legislation_election_week_dark_stands_aside_and_keeps_the_market(self):
+        # 2026-12-04 (LAWMAKING_ELECTION_DARK): in its election week a
+        # legislation market's orders are cancelled and it stays selected;
+        # after the week, it quotes
+        bot = self._bot()
+        bot.run_cycle()
+        self.assertIn(self.T, bot.state.selected)
+        bot._guard_snap_at = time.time()
+        end = datetime.now(timezone.utc) + timedelta(days=3)
+        cancelled = []
+        real_cancel = bot.cancel_market_orders
+
+        def spy(t, resting):
+            cancelled.append(t)
+            return real_cancel(t, resting)
+        bot.cancel_market_orders = spy
+        with mock.patch.object(imm, "lawmaking_election_dark",
+                               lambda s, now=None: end if s == imm.series_of(self.T) else None):
+            self._held_cycle(bot)
+        (enter,) = self._rows("enter")
+        self.assertEqual(enter["guard"], "election_week_dark")
+        self.assertEqual(enter["inputs"]["until"], end.isoformat())
+        self.assertIn(self.T, cancelled)
+        self.assertIn(self.T, bot.state.selected)        # kept, not deselected
+        self._held_cycle(bot)                              # after the week
+        (clear,) = self._rows("clear")
+        self.assertEqual(clear["prev"], "election_week_dark")
+
     def test_listed_wave_market_quotes_on_its_list_band(self):
         # Jack 2026-11-13: "can quote 1-99c, like prior waves" -- the same 2 x 3 book
         # on a listed wave market (its entry's 1-99c band) is not stood down
@@ -30952,7 +30980,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # + a family's weekday stand-down (2026-11-30)
         # + the S&P 500 / Nasdaq-100 index touch gate (2026-12-02)
         # + a hand stop (MARKET_STOP_FILE, 2026-12-03)
-        self.assertEqual(len(conts), 66)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # + legislation's election week (LAWMAKING_ELECTION_DARK, 2026-12-04)
+        self.assertEqual(len(conts), 67)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 

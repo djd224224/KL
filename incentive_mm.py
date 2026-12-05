@@ -11487,6 +11487,113 @@ def family_hours_standdown(series: str, now_utc: Optional[datetime] = None) -> O
     return family
 
 
+# LEGISLATION DARK OVER ELECTION WEEK (Jack 2026-12-04: "Yes, build it", to
+# "Should I build the election-week dark window for legislation markets?").
+# A legislation series -- an enrolled Politics auto member (POLITICS_AUTO_
+# SERIES: the family decided by a public legislative process, whether or not
+# its news pause has it out) or a hand-quoted bill / law series in
+# LAWMAKING_EXTRA_SERIES -- stands aside from 00:00 ET on each US general
+# election day (the Tuesday after the first Monday in November, every year:
+# federal races in even years, state races in odd ones) for
+# LAWMAKING_ELECTION_DARK_DAYS days of the ET wall clock (6: Tuesday through
+# Sunday), through the blackout path: every resting order of the market
+# cancelled, closes included, the market and its positions kept. What the
+# 12/04 study found (fills held to settlement or the 12/04 mid):
+#   - the family's whole loss was that week: 86 fills since 10/26, trading
+#     -$1,633, of it -$1,281 on asks 11/03-11/08 (-25.6c on 5,000 ct), most
+#     of it on Saturday 11/07 as the House and state-law markets repriced
+#     (MEDICAIDWORKHOUSE -$554, PAMINWAGE x3 -$344, ACASUBSIDYHOUSE -$172).
+#     On the public tape every maker's asks in these series lost -26.6c a
+#     contract [90%: -35.6, -14.8] that week.
+#   - replayed on our fills (credits modelled hourly x0.92): dark 11/03-11/08
+#     +$1,246 against as traded, $0 since 11/09. Bids only, +$1,218 (+$7
+#     since 11/09), only fits that week's direction: on the 150 settled bill
+#     markets makers' asks WON (+9.6c [+5.9, +15.5], bids -11.9c). A
+#     family-wide 3h pause after any adding fill +$918 (-$30 since 11/09).
+#     One shock of evidence: every rule's gain is 11/07.
+# The extra list is the four bill series the bot quoted or held on 12/04
+# outside the family (KXTXINCOMETAX hand-enrolled; KXROEHOUSE, KXONIONACT and
+# KXCRYPTOSTRUCTURE held): a bill series hand-added later is not covered
+# until it is listed here or in IMM_LAWMAKING_EXTRA_SERIES.
+# IMM_LAWMAKING_ELECTION_DAYS adds election days by hand (YYYY-MM-DD,
+# comma-separated: a special election), each opening the same window.
+# IMM_LAWMAKING_ELECTION_DARK=0 turns it off.
+LAWMAKING_ELECTION_DARK = os.environ.get("IMM_LAWMAKING_ELECTION_DARK", "1") != "0"
+LAWMAKING_ELECTION_DARK_DAYS = _env_float("IMM_LAWMAKING_ELECTION_DARK_DAYS", 6.0)
+LAWMAKING_EXTRA_SERIES: Tuple[str, ...] = tuple(sorted({
+    s_.strip() for s_ in os.environ.get(
+        "IMM_LAWMAKING_EXTRA_SERIES",
+        "KXTXINCOMETAX,KXROEHOUSE,KXONIONACT,KXCRYPTOSTRUCTURE").split(",") if s_.strip()}))
+
+
+def _parse_election_days(raw) -> Tuple[Tuple[date, ...], Tuple[str, ...]]:
+    """IMM_LAWMAKING_ELECTION_DAYS -> (the days, sorted and unique; the
+    entries that are not YYYY-MM-DD, for the startup line)."""
+    days, bad = set(), []
+    for p in str(raw or "").split(","):
+        p = p.strip()
+        if not p:
+            continue
+        try:
+            days.add(datetime.strptime(p, "%Y-%m-%d").date())
+        except ValueError:
+            bad.append(p)
+    return tuple(sorted(days)), tuple(bad)
+
+
+LAWMAKING_ELECTION_DAYS_EXTRA, LAWMAKING_ELECTION_DAYS_BAD = _parse_election_days(
+    os.environ.get("IMM_LAWMAKING_ELECTION_DAYS", ""))
+
+
+def us_general_election_day(year: int) -> date:
+    """The Tuesday after the first Monday in November (2 to 8 November)."""
+    d = date(year, 11, 2)
+    return d + timedelta(days=(1 - d.weekday()) % 7)
+
+
+def lawmaking_series(series: str) -> bool:
+    """A legislation series for the election-week dark: an enrolled Politics
+    auto member (its news pause and the family switch aside) or one in
+    LAWMAKING_EXTRA_SERIES."""
+    return bool(series) and (series in POLITICS_AUTO_SERIES
+                             or series in LAWMAKING_EXTRA_SERIES)
+
+
+def _lawmaking_election_windows(now_utc: datetime) -> List[Tuple[datetime, datetime]]:
+    """(start, end) in UTC of the dark windows around `now_utc`: the general
+    election days of last year, this year and next, and every hand-added
+    day, each from 00:00 ET for LAWMAKING_ELECTION_DARK_DAYS days of the ET
+    wall clock (the clocks fall back inside 2027's)."""
+    y = now_utc.astimezone(ET).year
+    days = {us_general_election_day(y + k) for k in (-1, 0, 1)}
+    days.update(LAWMAKING_ELECTION_DAYS_EXTRA)
+    out = []
+    for d in sorted(days):
+        d0 = datetime(d.year, d.month, d.day)
+        out.append((ET.localize(d0).astimezone(timezone.utc),
+                    ET.localize(d0 + timedelta(days=LAWMAKING_ELECTION_DARK_DAYS))
+                    .astimezone(timezone.utc)))
+    return out
+
+
+def lawmaking_election_dark(series: str, now_utc: Optional[datetime] = None) -> Optional[datetime]:
+    """The end (UTC) of the election-week window a legislation series stands
+    aside in, else None (and None with the switch off)."""
+    if not (LAWMAKING_ELECTION_DARK and LAWMAKING_ELECTION_DARK_DAYS > 0) \
+            or not lawmaking_series(series):
+        return None
+    now = now_utc if now_utc is not None else datetime.fromtimestamp(time.time(), timezone.utc)
+    ends = [e for s, e in _lawmaking_election_windows(now) if s <= now < e]
+    return max(ends) if ends else None
+
+
+def next_lawmaking_election_window(now_utc: datetime) -> Optional[Tuple[datetime, datetime]]:
+    """The dark window `now_utc` is in, or else the next to open (for the
+    startup line)."""
+    w = [(s, e) for s, e in _lawmaking_election_windows(now_utc) if e > now_utc]
+    return min(w) if w else None
+
+
 # FULL FREEZE by EXACT series (Jack 2026-07-29 am: "stop quoting COMPANY
 # events" — escalates the 7/28 run-off to zero orders; positions ride to
 # settlement per the standing freeze rule). EXACT matching, not prefix:
@@ -17847,6 +17954,9 @@ _CONFIG_CODE_KNOBS = (
     "NAMED_EVENT_NEWS_EVENTS",
     # family weekday stand-downs: Energy & mining 07-19, Jobs & economy 18-24 (2026-11-30)
     "FAMILY_HOURS_STANDDOWN_ENABLE", "FAMILY_HOURS_STANDDOWN",
+    # legislation's election-week dark (2026-12-04)
+    "LAWMAKING_ELECTION_DARK", "LAWMAKING_ELECTION_DARK_DAYS", "LAWMAKING_EXTRA_SERIES",
+    "LAWMAKING_ELECTION_DAYS_EXTRA",
     # KXOPENSOURCESHARE stopped (2026-11-29)
     "VERCEL_OSS_STOP",
     # the Senate Democratic leader vote counts stopped (2026-11-30)
@@ -48827,6 +48937,17 @@ class IncentiveMarketMaker:
                     log(f"{self.tag} {t}: {_fh} weekday stand-down; cancelled {n}")
                 self._gskip(t, "family_hours", lambda: dict(n_cx=n, family=_fh))
                 continue
+            # LEGISLATION's ELECTION WEEK (LAWMAKING_ELECTION_DARK, 2026-12-04:
+            # from 00:00 ET each US general election day, 6 days): the same
+            # stand-aside, the market kept
+            _ed_end = lawmaking_election_dark(meta.series, now_utc)
+            if _ed_end is not None:
+                n = self.cancel_market_orders(t, resting)
+                if n:
+                    log(f"{self.tag} {t}: legislation election-week dark (to "
+                        f"{_ed_end.astimezone(ET):%m-%d %H:%M} ET); cancelled {n}")
+                self._gskip(t, "election_week_dark", lambda: dict(n_cx=n, until=_ed_end.isoformat()))
+                continue
             # STATE STATISTICS RELEASE PAUSE (2026-10-22): the same stand-aside
             # around each release of the agency the market's rules cite
             rel = series_release_window(meta.series, now_utc)
@@ -55390,6 +55511,20 @@ class IncentiveMarketMaker:
                 for (fam_, h0_, h1_), n_ in sorted(_fhg.items()))
                 + " on bond market days (Mon-Fri less SIFMA closes) -- orders "
                 "cancelled, positions held")
+        if LAWMAKING_ELECTION_DARK and LAWMAKING_ELECTION_DARK_DAYS > 0:
+            _lw = next_lawmaking_election_window(datetime.now(timezone.utc))
+            log(f"legislation election-week dark (2026-12-04): {LAWMAKING_ELECTION_DARK_DAYS:g} "
+                "days from 00:00 ET each US general election day"
+                + (" and " + ",".join(d_.isoformat() for d_ in LAWMAKING_ELECTION_DAYS_EXTRA)
+                   if LAWMAKING_ELECTION_DAYS_EXTRA else "")
+                + (f" (next {_lw[0].astimezone(ET):%Y-%m-%d %H:%M} to "
+                   f"{_lw[1].astimezone(ET):%Y-%m-%d %H:%M} ET)" if _lw else "")
+                + f" for the Politics auto members ({len(POLITICS_AUTO_SERIES)}) and "
+                + (",".join(LAWMAKING_EXTRA_SERIES) or "no extra series")
+                + " -- orders cancelled, positions held")
+            if LAWMAKING_ELECTION_DAYS_BAD:
+                log("! IMM_LAWMAKING_ELECTION_DAYS entries ignored (not YYYY-MM-DD): "
+                    + ",".join(LAWMAKING_ELECTION_DAYS_BAD))
         if NAMED_EVENTS_ENABLE and NAMED_EVENTS:
             log("named events (2026-11-26): " + "; ".join(
                 f"{ev} x{m:g} {lo}-{hi}c to {named_event_stop(ev):%m/%d %H:%M}Z"
