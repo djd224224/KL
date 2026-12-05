@@ -24,21 +24,31 @@ param([string]$TaskName = 'KL incentive_mm')
 $ErrorActionPreference = 'SilentlyContinue'
 $LogPath  = 'C:\Users\jackd\Documents\KL\run-logs\incentive-mm\watchdog-imm.log'
 
-# LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs").
-# Add-Content opens the log denying other writers and fails "being used by
-# another process" while a reader holds it with write access -- Git Bash's
-# tail -F does, and Claude sessions watch these logs with it (11/26 the daily
-# review's run.log lost 8 lines; 12/05 the IMM launcher's lines and
-# restart-imm.log's). This appends sharing read, write and delete, tries a
-# busy file 5 times over a second, and never throws. The same function sits
-# in run_incentive_mm.ps1, restart_imm.ps1, watchdog_imm_guard.ps1 and
-# run_imm_daily_review.ps1; test_ps_log_lines.py keeps the copies identical.
+# LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs", then
+# "fix the other 29 scripts' logs too"). Add-Content's open is refused while
+# Git Bash's tail -F follows the log (Claude sessions watch logs with it): the
+# line fails "being used by another process" and is lost. This opens the log
+# for append only, sharing read, write and delete, so a reader never blocks
+# it, and Windows puts each write at the end of the file, so writers sharing
+# one log (a crypto fleet's launcher-guard.log) never overwrite each other's
+# lines. A busy file gets 5 tries over a second; it never throws. Every
+# tracked KL script that writes a log carries this same copy;
+# test_ps_log_lines.py keeps the copies identical and fails on Add-Content.
 function Add-LogLine([string]$Path, [string]$Line) {
     $bytes = [Text.Encoding]::UTF8.GetBytes($Line + "`r`n")
     for ($try = 1; $try -le 5; $try++) {
         try {
-            $fs = [IO.FileStream]::new($Path, [IO.FileMode]::Append,
-                [IO.FileAccess]::Write, [IO.FileShare]'ReadWrite, Delete')
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+            $rights = [Security.AccessControl.FileSystemRights]::AppendData
+            $share = [IO.FileShare]'ReadWrite, Delete'
+            if ($PSVersionTable.PSEdition -eq 'Core') {
+                # pwsh 7: FileStream has no constructor taking rights
+                $fs = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($full),
+                    [IO.FileMode]::Append, $rights, $share, 4096, [IO.FileOptions]::None, $null)
+            } else {
+                $fs = [IO.FileStream]::new($full, [IO.FileMode]::Append, $rights, $share,
+                    4096, [IO.FileOptions]::None)
+            }
             try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
             return
         } catch {

@@ -8,6 +8,40 @@
 # -Repo exists only for test_kl_sync_automerge.py's end-to-end test, which runs
 # this script against a scratch repository; the task passes nothing.
 param([string]$Repo = "C:\Users\jackd\Documents\KL")
+
+# LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs", then
+# "fix the other 29 scripts' logs too"). Add-Content's open is refused while
+# Git Bash's tail -F follows the log (Claude sessions watch logs with it): the
+# line fails "being used by another process" and is lost. This opens the log
+# for append only, sharing read, write and delete, so a reader never blocks
+# it, and Windows puts each write at the end of the file, so writers sharing
+# one log (a crypto fleet's launcher-guard.log) never overwrite each other's
+# lines. A busy file gets 5 tries over a second; it never throws. Every
+# tracked KL script that writes a log carries this same copy;
+# test_ps_log_lines.py keeps the copies identical and fails on Add-Content.
+function Add-LogLine([string]$Path, [string]$Line) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Line + "`r`n")
+    for ($try = 1; $try -le 5; $try++) {
+        try {
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+            $rights = [Security.AccessControl.FileSystemRights]::AppendData
+            $share = [IO.FileShare]'ReadWrite, Delete'
+            if ($PSVersionTable.PSEdition -eq 'Core') {
+                # pwsh 7: FileStream has no constructor taking rights
+                $fs = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($full),
+                    [IO.FileMode]::Append, $rights, $share, 4096, [IO.FileOptions]::None, $null)
+            } else {
+                $fs = [IO.FileStream]::new($full, [IO.FileMode]::Append, $rights, $share,
+                    4096, [IO.FileOptions]::None)
+            }
+            try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+            return
+        } catch {
+            [Threading.Thread]::Sleep(200)
+        }
+    }
+}
+
 $LiveRepo = "C:\Users\jackd\Documents\KL"
 $Log = Join-Path $Repo "run-logs\sync-kl-main.log"
 New-Item -ItemType Directory -Force (Split-Path $Log) | Out-Null
@@ -25,7 +59,7 @@ $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 $fetchOut = (git -C $Repo fetch origin 2>&1 | ForEach-Object { "$_" }) -join ' | '
 $fetchRc = $LASTEXITCODE
 if ($fetchRc -ne 0) {
-    "$stamp ! FETCH FAILED (exit $fetchRc): $fetchOut" | Add-Content -Path $Log -Encoding utf8
+    Add-LogLine $Log "$stamp ! FETCH FAILED (exit $fetchRc): $fetchOut"
 }
 $branch = (git -C $Repo branch --show-current 2>&1 | ForEach-Object { "$_" }) -join ''
 $out = (git -C $Repo merge --ff-only origin/main 2>&1 | ForEach-Object { "$_" }) -join ' | '
@@ -59,15 +93,15 @@ if ($mergeRc -ne 0 -and $out -match 'Not possible to fast-forward') {
 }
 $mark = if ($mergeRc -ne 0) { "! MERGE FAILED (exit $mergeRc): " } else { "" }
 $onBranch = if ($branch -and $branch -ne 'main') { " [! KL is on branch '$branch', not main]" } else { "" }
-"$stamp $mark$out$onBranch" | Add-Content -Path $Log -Encoding utf8
-if ($autoLine) { $autoLine | Add-Content -Path $Log -Encoding utf8 }
+Add-LogLine $Log "$stamp $mark$out$onBranch"
+if ($autoLine) { Add-LogLine $Log $autoLine }
 # what GitHub has vs what KL runs (a fetch that "worked" but left KL behind
 # shows up here too)
 $remoteLine = (git -C $Repo ls-remote origin refs/heads/main 2>&1 | ForEach-Object { "$_" }) -join ' | '
 $lsRc = $LASTEXITCODE
 $head = (git -C $Repo rev-parse HEAD 2>&1 | ForEach-Object { "$_" }) -join ''
 if ($lsRc -ne 0) {
-    "$stamp ! ls-remote FAILED (exit $lsRc): $remoteLine" | Add-Content -Path $Log -Encoding utf8
+    Add-LogLine $Log "$stamp ! ls-remote FAILED (exit $lsRc): $remoteLine"
 } else {
     $remoteSha = ($remoteLine -split '\s+')[0]
     if ($remoteSha -and $head -and $remoteSha -ne $head) {
@@ -75,7 +109,7 @@ if ($lsRc -ne 0) {
         git -C $Repo merge-base --is-ancestor $remoteSha $head 2>$null
         if ($LASTEXITCODE -eq 0) { $isAncestor = $true }
         if (-not $isAncestor) {
-            "$stamp ! BEHIND origin: GitHub main is $($remoteSha.Substring(0,7)), KL runs $($head.Substring(0,7))" | Add-Content -Path $Log -Encoding utf8
+            Add-LogLine $Log "$stamp ! BEHIND origin: GitHub main is $($remoteSha.Substring(0,7)), KL runs $($head.Substring(0,7))"
         }
     }
 }
@@ -93,7 +127,7 @@ if (-not $dashTask) {
     if (Test-Path $reg) {
         $regOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $reg 2>&1) -join ' | '
         $ok = [bool](Get-ScheduledTask -TaskName "KL dashboards-daily" -ErrorAction SilentlyContinue)
-        "$stamp dashboard-task bootstrap: $(if ($ok) { 'registered' } else { 'FAILED (run register_dashboard_task.ps1 from an admin PowerShell)' }) | $regOut" | Add-Content -Path $Log -Encoding utf8
+        Add-LogLine $Log "$stamp dashboard-task bootstrap: $(if ($ok) { 'registered' } else { 'FAILED (run register_dashboard_task.ps1 from an admin PowerShell)' }) | $regOut"
         if ($ok) { Start-ScheduledTask -TaskName "KL dashboards-daily" }
     }
 } elseif ($dashTask.State -ne 'Running' -and
@@ -104,7 +138,7 @@ if (-not $dashTask) {
     # built yet: run the rebuild now instead of waiting for the 7 AM slot.
     # Self-limiting — the archive exists after the first successful run.
     Start-ScheduledTask -TaskName "KL dashboards-daily"
-    "$stamp dashboards kicked to build first settlements archive from seed" | Add-Content -Path $Log -Encoding utf8
+    Add-LogLine $Log "$stamp dashboards kicked to build first settlements archive from seed"
 } elseif ($dashTask.State -ne 'Running' -and
           -not (Test-Path (Join-Path $Repo "run-logs\dashboards-archive-v3.rebuilt")) -and
           (Test-Path (Join-Path $Repo "Kalshi-Settlements-archive.csv"))) {
@@ -124,7 +158,7 @@ if (-not $dashTask) {
     $seedNote = if ((Test-Path (Join-Path $Repo "seed_settlements_*.csv")) -or
                     (Test-Path (Join-Path $Repo "KalshiRecentActivitySettlement*.csv"))) { "seed present" }
                 else { "NO seed found - archive restarts at the API window; re-drop an export to recover mid-June onward" }
-    "$stamp settlements archive deleted for v3 rebuild (cents-detector false positive, $seedNote); dashboards kicked" | Add-Content -Path $Log -Encoding utf8
+    Add-LogLine $Log "$stamp settlements archive deleted for v3 rebuild (cents-detector false positive, $seedNote); dashboards kicked"
 }
 
 # One-time bootstrap (2026-09-13): register the daily "new incentive
@@ -138,7 +172,7 @@ if (-not (Get-ScheduledTask -TaskName "KL imm new-programs" -ErrorAction Silentl
     if (Test-Path $npReg) {
         $npOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $npReg 2>&1) -join ' | '
         $npOk = [bool](Get-ScheduledTask -TaskName "KL imm new-programs" -ErrorAction SilentlyContinue)
-        "$stamp imm new-programs bootstrap: $(if ($npOk) { 'registered' } else { 'FAILED (run register_imm_new_programs.ps1 from PowerShell)' }) | $npOut" | Add-Content -Path $Log -Encoding utf8
+        Add-LogLine $Log "$stamp imm new-programs bootstrap: $(if ($npOk) { 'registered' } else { 'FAILED (run register_imm_new_programs.ps1 from PowerShell)' }) | $npOut"
     }
 }
 
@@ -178,10 +212,10 @@ if ($RestartRequest) {
         $rrProc = Start-Process -PassThru -WindowStyle Hidden powershell.exe -ArgumentList @(
             "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $rrScript)
         if ($rrProc) {
-            "$stamp restart request '$RestartRequest' dispatched (restart_imm.ps1 pid $($rrProc.Id), waits for :50-:05 window)" | Add-Content -Path $Log -Encoding utf8
+            Add-LogLine $Log "$stamp restart request '$RestartRequest' dispatched (restart_imm.ps1 pid $($rrProc.Id), waits for :50-:05 window)"
             New-Item -ItemType File -Force $rrStamp | Out-Null
         } else {
-            "$stamp ! restart request '$RestartRequest' FAILED to dispatch; will retry next sync" | Add-Content -Path $Log -Encoding utf8
+            Add-LogLine $Log "$stamp ! restart request '$RestartRequest' FAILED to dispatch; will retry next sync"
         }
     }
 }

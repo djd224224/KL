@@ -16,6 +16,39 @@ param(
     [string]$PollSecs = "60"
 )
 
+# LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs", then
+# "fix the other 29 scripts' logs too"). Add-Content's open is refused while
+# Git Bash's tail -F follows the log (Claude sessions watch logs with it): the
+# line fails "being used by another process" and is lost. This opens the log
+# for append only, sharing read, write and delete, so a reader never blocks
+# it, and Windows puts each write at the end of the file, so writers sharing
+# one log (a crypto fleet's launcher-guard.log) never overwrite each other's
+# lines. A busy file gets 5 tries over a second; it never throws. Every
+# tracked KL script that writes a log carries this same copy;
+# test_ps_log_lines.py keeps the copies identical and fails on Add-Content.
+function Add-LogLine([string]$Path, [string]$Line) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Line + "`r`n")
+    for ($try = 1; $try -le 5; $try++) {
+        try {
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+            $rights = [Security.AccessControl.FileSystemRights]::AppendData
+            $share = [IO.FileShare]'ReadWrite, Delete'
+            if ($PSVersionTable.PSEdition -eq 'Core') {
+                # pwsh 7: FileStream has no constructor taking rights
+                $fs = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($full),
+                    [IO.FileMode]::Append, $rights, $share, 4096, [IO.FileOptions]::None, $null)
+            } else {
+                $fs = [IO.FileStream]::new($full, [IO.FileMode]::Append, $rights, $share,
+                    4096, [IO.FileOptions]::None)
+            }
+            try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+            return
+        } catch {
+            [Threading.Thread]::Sleep(200)
+        }
+    }
+}
+
 $Python = "C:\Users\jackd\AppData\Local\Programs\Python\Python312\python.exe"
 $Repo = "C:\Users\jackd\Documents\KL"
 
@@ -65,7 +98,7 @@ try {
         -Bot "crypto_annual_mm.py" -ArgName "asset" -ArgValue $Asset `
         -GuardLog (Join-Path $Repo "run-logs\crypto-annual\launcher-guard.log")
 } catch {
-    Add-Content (Get-DayLog) "$(Get-Date -Format u) launcher: ! crypto_launcher_guard.ps1 failed to load ($_); not starting"
+    Add-LogLine (Get-DayLog) "$(Get-Date -Format u) launcher: ! crypto_launcher_guard.ps1 failed to load ($_); not starting"
     exit 1
 }
 
@@ -76,15 +109,15 @@ while ($true) {
     # The guard may hold us for days (standby / adopted bot): date the log after it.
     if (-not (Wait-LauncherTurn)) { exit 0 }
     $log = Get-DayLog
-    Add-Content $log "$(Get-Date -Format u) launcher: starting annual $Asset live"
+    Add-LogLine $log "$(Get-Date -Format u) launcher: starting annual $Asset live"
     # cmd-level redirection appends raw utf-8 bytes; PowerShell's *>> would
     # write UTF-16 and wrap stderr lines in NativeCommandError noise.
-    Add-Content $log "launcher env: PYTHONPATH=$UserSite CAY_POLL_SECS=$env:CAY_POLL_SECS CRYPTO_RISK_GATE=$env:CRYPTO_RISK_GATE"
+    Add-LogLine $log "launcher env: PYTHONPATH=$UserSite CAY_POLL_SECS=$env:CAY_POLL_SECS CRYPTO_RISK_GATE=$env:CRYPTO_RISK_GATE"
     $code = Invoke-GuardedBot "set PYTHONPATH=$UserSite&& ${RiskEnv}set CAY_POLL_SECS=$PollSecs&& `"$Python`" `"$Repo\crypto_annual_mm.py`" --asset $Asset --live >> `"$log`" 2>&1" $Repo
     if ($null -eq $code) {
         Write-GuardLog "task ended ($GuardParentDesc gone); exiting, bot left running for the next task run to adopt"
         exit 0
     }
-    Add-Content $log "$(Get-Date -Format u) launcher: bot exited (code $code); restarting in 30s"
+    Add-LogLine $log "$(Get-Date -Format u) launcher: bot exited (code $code); restarting in 30s"
     Start-Sleep -Seconds 30
 }

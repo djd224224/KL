@@ -11604,7 +11604,7 @@ Jack: "Yes, fix the logs".
   - a FileStream in Append mode sharing read, write and delete;
   - UTF-8, CRLF, no BOM (the logs were ASCII, so the bytes are unchanged);
   - 5 tries over a second on a busy file; never throws.
-- **Scope:** 29 other tracked KL scripts still log with Add-Content: the crypto launchers, the temp / gas / low-temp bots, the report tasks and sync_kl_main.ps1. Until they move to the helper, poll those logs with grep instead of `tail -F`.
+- **Scope:** 29 other tracked KL scripts still logged with Add-Content. Moved the same day, and the helper itself changed: see the next section.
 - **Load:** the launcher needs `restart_imm.ps1 -Task`; the other three read the file fresh on every run.
 - **Tests:** test_ps_log_lines covers:
   - the copies are identical and no Add-Content is left;
@@ -11612,3 +11612,36 @@ Jack: "Yes, fix the logs".
   - a fully locked log never throws;
   - the encoding;
   - each script's own log function.
+
+### 2026-12-05 — every script's log lines, and writers that share a log
+
+Jack: "fix the other 29 scripts' logs too".
+
+- **Measured against Git's real `tail.exe -F` (Windows PowerShell 5.1):**
+  - tail holds the log for reading only, sharing read and write. The section above said "with write access": wrong.
+  - Add-Content and Set-Content are refused while it holds the log. pwsh 7's Add-Content is not.
+  - Out-File -Append, `*>>`, Tee-Object -Append, cmd's `>>` and Start-Transcript -Append all write fine, so those stay as they are.
+- **A second hole, in the helper itself:** it opened with FileAccess.Write, which seeks to the end once and then writes at that offset. Two writers at the same instant overwrite each other's line.
+  - Eight writers x 300 lines on one log: 1,701 of 2,400 lines landed (17 corrupt). Add-Content with retries kept 405.
+  - Real sharers: each crypto fleet's launcher-guard.log, written by up to 16 launchers that start together.
+- **Fix:**
+  - The helper opens with AppendData rights only, sharing read, write and delete. Windows then puts each write at the end of the file: 2,400 of 2,400 lines landed.
+  - 5.1 uses the FileStream rights constructor; pwsh 7, which lacks it, uses FileSystemAclExtensions.Create.
+  - A relative path resolves against PowerShell's location, as Add-Content did.
+- **Where the helper now lives:**
+  - All 33 tracked scripts that write a log carry one identical copy (the 4 IMM copies updated). Every Add-Content line became Add-LogLine.
+  - Pipelines (`2>&1 | Add-Content`) became `| ForEach-Object { Add-LogLine $Log "$_" }`; $LASTEXITCODE still comes from the native command.
+  - crypto_launcher_guard.ps1's 3-try Add-Content loop and pvd_watch_keepalive.ps1's swallowed Add-Content are gone.
+- **Left as they are:**
+  - The two `Set-Content` log trims (run_dashboards.ps1, sync_kl_main.ps1). A blocked trim fails at open, leaves the log as it was and runs again next time.
+  - The `*>>` launchers: a tail does not block them. My first probe said otherwise, but it held the log with write access, which a tail never does.
+- **Load:**
+  - Each script picks the change up the next time it starts. Scheduled runs (sync, dashboards, reports, retention, review) get it on their next run.
+  - The always-on launchers keep the old code until they next restart: 31 crypto launchers, the combo-rfq logger, remote-control and the IMM launcher. None was restarted for this. Until then their start / exit lines can still be lost under a tail.
+- **Tests (test_ps_log_lines, 18 cases):**
+  - No tracked .ps1 has a code line with Add-Content (git ls-files).
+  - Every copy matches run_incentive_mm.ps1's, comment included, and is defined before use. The 33 converted scripts can't drop it.
+  - 6 writers x 150 lines all land: 676 / 600 of 900 with the old open, under 5.1 / pwsh.
+  - A relative path, and a native pipe that keeps its exit code.
+  - Each script's own log function: Write-RLog, Write-WdLog, the Log functions, Log-Line, Write-Log, Write-GuardLog, Say.
+  - Every case runs under Windows PowerShell and again under pwsh 7.

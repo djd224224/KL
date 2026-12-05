@@ -8,6 +8,39 @@
 
 param([switch]$CheckLogin)
 
+# LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs", then
+# "fix the other 29 scripts' logs too"). Add-Content's open is refused while
+# Git Bash's tail -F follows the log (Claude sessions watch logs with it): the
+# line fails "being used by another process" and is lost. This opens the log
+# for append only, sharing read, write and delete, so a reader never blocks
+# it, and Windows puts each write at the end of the file, so writers sharing
+# one log (a crypto fleet's launcher-guard.log) never overwrite each other's
+# lines. A busy file gets 5 tries over a second; it never throws. Every
+# tracked KL script that writes a log carries this same copy;
+# test_ps_log_lines.py keeps the copies identical and fails on Add-Content.
+function Add-LogLine([string]$Path, [string]$Line) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Line + "`r`n")
+    for ($try = 1; $try -le 5; $try++) {
+        try {
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+            $rights = [Security.AccessControl.FileSystemRights]::AppendData
+            $share = [IO.FileShare]'ReadWrite, Delete'
+            if ($PSVersionTable.PSEdition -eq 'Core') {
+                # pwsh 7: FileStream has no constructor taking rights
+                $fs = [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($full),
+                    [IO.FileMode]::Append, $rights, $share, 4096, [IO.FileOptions]::None, $null)
+            } else {
+                $fs = [IO.FileStream]::new($full, [IO.FileMode]::Append, $rights, $share,
+                    4096, [IO.FileOptions]::None)
+            }
+            try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+            return
+        } catch {
+            [Threading.Thread]::Sleep(200)
+        }
+    }
+}
+
 $Claude ="C:\Users\jackd\AppData\Local\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe\claude.exe"
 $Repo = "C:\Users\jackd\Documents\KL"
 
@@ -60,9 +93,9 @@ if ($CheckLogin) {
     exit 1
 }
 
-"=== $(Get-Date -Format 'u') kalshi-daily-recap start ===" | Add-Content -Path $LogPath -Encoding utf8
-"KALSHI_PRIVATE_KEY_PATH=$env:KALSHI_PRIVATE_KEY_PATH" | Add-Content -Path $LogPath -Encoding utf8
-"auth: $Auth" | Add-Content -Path $LogPath -Encoding utf8
+Add-LogLine $LogPath "=== $(Get-Date -Format 'u') kalshi-daily-recap start ==="
+Add-LogLine $LogPath "KALSHI_PRIVATE_KEY_PATH=$env:KALSHI_PRIVATE_KEY_PATH"
+Add-LogLine $LogPath "auth: $Auth"
 
 # Non-interactive claude session. bypassPermissions since there is no user to
 # approve tool calls; the workflow only touches this repo and localhost.
@@ -74,7 +107,7 @@ $Prompt = "Run the kalshi-daily-recap scheduled task exactly as defined in C:\Us
     2>&1 | Tee-Object -FilePath $LogPath -Append
 
 $ExitCode = $LASTEXITCODE
-"=== $(Get-Date -Format 'u') kalshi-daily-recap exit=$ExitCode ===" | Add-Content -Path $LogPath -Encoding utf8
+Add-LogLine $LogPath "=== $(Get-Date -Format 'u') kalshi-daily-recap exit=$ExitCode ==="
 
 # Never fail silently (the 7/6-7/8 "Not logged in" streak went unnoticed for
 # 3 days): on nonzero exit, email the log tail via the ALERT_EMAIL_* env vars.
@@ -98,7 +131,7 @@ if ($ExitCode -ne 0) {
     python (Join-Path $Repo "send_alert_email.py") `
         "kalshi-daily-recap FAILED (exit=$ExitCode)" `
         "The 8:33 AM dashboard run failed ($Auth). Log: $LogPath`n`n$tail$fix" `
-        2>&1 | Add-Content -Path $LogPath -Encoding utf8
+        2>&1 | ForEach-Object { Add-LogLine $LogPath "$_" }
 }
 
 exit $ExitCode
