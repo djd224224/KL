@@ -649,6 +649,128 @@ class CapTests(unittest.TestCase):
         self.assertTrue(L[R1]["usd_cap"]["own"])                               # on a new clock
         self.assertNotIn("lvl", L[R1]["usd_cap"])
 
+    # ---- OWN-SIZE STEP TAKEOVER (Jack 2026-12-05, "Yes but also for republican primaries and any presidential
+    # election waves too": a paced cut whose level no longer binds is the own-size step's -- 12/05 03:35Z, 7 D
+    # primaries at their own $1.2-1.5k under $1.5-2k levels, pacing $0.93-0.99, that neither step reached)
+    def _ot(self, *more):
+        return ("--cap-usd", "500", "--cap-usd-step", "500", "--cap-usd-step-own", "0.75", *more)
+
+    def _taken(self):
+        """R1 listed $2,940, cut to $500, stepped to a $1,000 level; the touch moves its own listing to $780
+        (3000 x 13c + 3000 x 13c), under its level; then it paces $0.90: taken over."""
+        self._big()
+        L, _ = self.run_tune(extra=self._ot())
+        self.assertEqual(L[R1]["bid_size"], 510)
+        self.proj[R1] = 1.05
+        self._back(L, R1, "since")
+        L, _ = self.run_tune(extra=self._ot())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1000)
+        self.assertEqual(L[R1]["bid_size"], 1020)
+        self.touch[R1] = (13.0, 87.0)
+        L, _ = self.run_tune(extra=self._ot())                                 # $780 under $1,000: nothing to cut
+        self.assertNotIn("bid_size", L[R1])
+        self.assertNotIn("own", L[R1]["usd_cap"])                               # $1.05: not in the band
+        self.paced_since = L[R1]["usd_cap"]["since"]
+        self.proj[R1] = 0.90
+        L, out = self.run_tune(extra=self._ot())
+        return L, out
+
+    def test_own_takeover_a_cut_that_no_longer_binds_steps_from_its_own_size(self):
+        L, out = self._taken()
+        u = L[R1]["usd_cap"]
+        self.assertTrue(u["own"])
+        self.assertNotIn("lvl", u)                                              # a fresh clock, no level yet
+        self.assertEqual(u["paced"]["lvl"], 1000)                               # its cut rides along
+        self.assertEqual(u["paced"]["since"], self.paced_since)
+        self.assertNotEqual(u["since"], self.paced_since)
+        self.assertNotIn("bid_size", L[R1])                                     # its own size, unchanged
+        self.assertIn("under its $1,000 cut level (taken from the cut): own-size step clock", u["why"])
+        self.assertIn("1 on it (clock or level), 0 stepped, 0 held by the name room, "
+                      "1 taken from a cut that no longer binds", out)
+        self.assertIn("flip -> step $500 under $1.10 to $2,500: 0 stepped, 0 cut(s) above $500", out)
+        L2, out2 = self.run_tune(extra=self._ot())                              # no churn; < 30 min: no step
+        self.assertEqual(L2[R1], L[R1])
+        self.assertNotIn("WROTE", out2)
+        self.assertIn("0 taken from a cut", out2)
+        self._back(L, R1, "since"); self._back(L, R1, "lvl_at")
+        L, out = self.run_tune(extra=self._ot())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1280)                         # $780 + $500
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (4923, 4923))  # sized past its own 3000
+        self.assertIn("own-size step", L[R1]["usd_cap"]["lvl_why"])
+        self.assertEqual(L[R1]["usd_cap"]["paced"]["lvl"], 1000)
+        self.assertIn("1 stepped", out)
+        self.assertNotIn("usd_cap", L[R2])
+
+    def test_own_takeover_dropped_clock_gives_the_cut_back(self):
+        L, _ = self._taken()
+        self.assertTrue(L[R1]["usd_cap"]["own"])
+        self.proj[R1] = 1.00                                                    # $1 before a step
+        L, _ = self.run_tune(extra=self._ot())
+        u = L[R1]["usd_cap"]
+        self.assertNotIn("own", u)
+        self.assertEqual(u["lvl"], 1000)                                        # its cut record is back
+        self.assertEqual(u["since"], self.paced_since)
+        self.assertNotIn("bid_size", L[R1])                                     # $780: still nothing to cut
+        self.touch[R1] = (40.0, 42.0)                                           # its own $2,940 again: cut to its level
+        L, _ = self.run_tune(extra=self._ot())
+        self.assertEqual(L[R1]["bid_size"], 1020)
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1000)
+        # the kill switch on a taken-over clock: its cut record back too
+        self.touch[R1] = (13.0, 87.0)
+        self.proj[R1] = 0.90
+        L, _ = self.run_tune(extra=self._ot())
+        self.assertTrue(L[R1]["usd_cap"]["own"])
+        old = os.environ.get("PVD_CAP_STEP_OWN")
+        os.environ["PVD_CAP_STEP_OWN"] = "0"
+        try:
+            L, _ = self.run_tune(extra=self._ot())
+        finally:
+            if old is None:
+                os.environ.pop("PVD_CAP_STEP_OWN", None)
+            else:
+                os.environ["PVD_CAP_STEP_OWN"] = old
+        self.assertNotIn("own", L[R1]["usd_cap"])
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1000)
+
+    def test_own_takeover_left_alone_when_the_cut_binds_or_out_of_scope(self):
+        self._big()
+        L, _ = self.run_tune(extra=self._ot())
+        self.proj[R1] = 1.05
+        self._back(L, R1, "since")
+        L, _ = self.run_tune(extra=self._ot())
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1000)
+        self.proj[R1] = 0.90                                                    # $2,940 over its $1,000: the cut binds
+        L, out = self.run_tune(extra=self._ot())
+        self.assertNotIn("own", L[R1]["usd_cap"])
+        self.assertEqual(L[R1]["bid_size"], 1020)
+        self.assertIn("0 taken from a cut", out)
+        self.touch[R1] = (13.0, 87.0)                                           # $780 under its level
+        self.proj[R1] = 0.70                                                    # under $0.75: the pace-off's
+        L, _ = self.run_tune(extra=self._ot())
+        self.assertNotIn("own", L[R1]["usd_cap"])
+        self.proj[R1] = 0.90
+        self.row[R1] = {"ustate": "unwinding"}                                  # not quoting to earn
+        L, _ = self.run_tune(extra=self._ot())
+        self.assertNotIn("own", L[R1]["usd_cap"])
+        self.row = {}
+        L, out = self.run_tune(extra=self._ot("--cap-usd-step-own-only", "KXFOO,KXBAR"))
+        self.assertNotIn("own", L[R1]["usd_cap"])
+        self.assertIn("(to $2,500, only KXBAR, KXFOO): 0 on it", out)
+        L, _ = self.run_tune(extra=self._ot("--cap-usd-step-own-skip", "KXRPRESPRIMARY"))
+        self.assertNotIn("own", L[R1]["usd_cap"])
+        L, out = self.run_tune(extra=self._ot("--cap-usd-step-own-only", "KXRPRESPRIMARY"))
+        self.assertTrue(L[R1]["usd_cap"]["own"])
+        self.assertIn("1 taken from a cut that no longer binds", out)
+
+    def test_own_only_limits_a_new_clock_too(self):
+        self.proj[R1] = 0.80
+        L, _ = self.run_tune(extra=self._ot("--cap-usd-step-own-only", "KXFOO"))
+        self.assertNotIn("usd_cap", L[R1])
+        L, _ = self.run_tune(extra=self._ot("--cap-usd-step-own-only", "KXFOO,KXRPRESPRIMARY"))
+        self.assertTrue(L[R1]["usd_cap"]["own"])
+        L, _ = self.run_tune(extra=self._ot("--cap-usd-step-own-only", "KXFOO"))   # out of scope: clock dropped
+        self.assertNotIn("usd_cap", L[R1])
+
     def test_judged_afresh_but_not_qualifying_stays_released(self):
         L0 = self._release()
         self.proj[R1] = 1.20                               # under the $1.30 bank line: not cut again
