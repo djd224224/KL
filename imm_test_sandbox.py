@@ -41,7 +41,7 @@ _guard).
 
 AND NO EMAIL (2026-12-03). The same hook refuses an SMTP connection or send, and any
 socket to a mail port, so no test can email or text Jack whatever credentials it finds
-(see _MAIL_EVENTS)."""
+(see _MAIL_EVENTS). Since 2026-12-06 that covers IMAP too: no test reads his inbox."""
 import importlib.abc
 import os
 import sys
@@ -108,8 +108,12 @@ _refused: list = []
 # tests would no longer run the code the box runs. A child process a test starts is
 # outside this hook (no test's child sends today: test_incentive_mm's three only import
 # the bot and print).
-_MAIL_EVENTS = ("smtplib.connect", "smtplib.send")
-_MAIL_PORTS = frozenset({25, 465, 587, 2525})
+# AND NO INBOX READ (2026-12-06). The daily review's section 6c (imm_review.imap_fetch)
+# reads Jack's inbox over IMAP with the same credentials, and collect runs in tests: the
+# hook refuses an IMAP connection (imaplib.open) and any socket to an IMAP port too, so
+# no test reads his mail. test_imm_review's Base also replaces the fetch.
+_MAIL_EVENTS = ("smtplib.connect", "smtplib.send", "imaplib.open")
+_MAIL_PORTS = frozenset({25, 465, 587, 2525, 143, 993})
 
 
 def _as_path(p):
@@ -122,7 +126,7 @@ def _as_path(p):
 
 
 def _mail_target(event, args) -> str:
-    if event == "smtplib.connect" and len(args) >= 3:
+    if event in ("smtplib.connect", "imaplib.open") and len(args) >= 3:
         return f"{args[1]}:{args[2]}"
     if event == "smtplib.send" and args:
         return f"{getattr(args[0], '_host', '') or 'smtp'} (send)"
@@ -138,7 +142,7 @@ def _guard(event, args):
         target = _mail_target(event, args)
         _refused.append((event, target))
         raise PermissionError(13, f"test sandbox: refused {event} to {target}: no test sends "
-                                  f"email (see imm_test_sandbox.py)")
+                                  f"or reads email (see imm_test_sandbox.py)")
     if event == "open":
         if len(args) < 3:
             return

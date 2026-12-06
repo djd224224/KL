@@ -51,6 +51,12 @@ class Base(unittest.TestCase):
                   mock.patch.object(imm_ideas, "BOT_SRC", os.path.join(self.root, "no_bot_here.py"))):
             p.start()
             self.addCleanup(p.stop)
+        # the day's email (section 6c) reads Jack's inbox: never from a test (2026-12-06). Every
+        # collect here runs with it off and its fetch replaced; EmailTests pass their own rows.
+        for p in (mock.patch.dict(os.environ, {"IMM_REVIEW_EMAIL": "0"}),
+                  mock.patch.object(rv, "imap_fetch", side_effect=AssertionError("no inbox reads in tests"))):
+            p.start()
+            self.addCleanup(p.stop)
         self._fam = (rv._FAM_FN, dict(rv._FAM_CACHE), rv._META)
         rv._FAM_CACHE.clear()
         rv._FAM_FN = lambda s: (("Fam " + s[:4]), s)
@@ -2913,6 +2919,283 @@ class LimitsAuditTests(Base):
             ev = rv.collect(DAY, bootstrap_days=0, only=["system", "limits_audit", "flags"])
         self.assertNotIn("limits_audit", ev)
         self.assertFalse([f for f in ev["flags"]["flags"] if "limits" in f["fingerprint"]])
+
+
+_UIDS = iter(range(1, 10 ** 6))
+
+
+def _mrow(ts, subject, **kw):
+    """One header row as imm_review.imap_fetch returns it (a message from outside by default)."""
+    uid = str(next(_UIDS))
+    r = {"uid": uid, "thr": "", "ts": ts, "self": False, "from_dom": "example.com", "from_name": "Someone",
+         "noreply": False, "to_self": True, "to_phone": False, "to_other": False, "subject": subject,
+         "inbox": True, "sent": False, "starred": False, "seen": False, "cat": "", "list": False, "bulk": False,
+         "auto": False, "gh": ""}
+    r.update(kw)
+    if r["self"]:
+        r.update(from_dom="self", from_name="", sent=True)
+    r["thr"] = r["thr"] or uid
+    return r
+
+
+def _box(ts, subject, **kw):
+    """One of the box's own mails (from the account to itself unless told otherwise)."""
+    return _mrow(ts, subject, self=True, **kw)
+
+
+class EmailTests(Base):
+    """Section 6c: the day's email (Jack 2026-12-06: "daily review should also comb through
+    emails of the day and flag any that still need actioning"). The fetch is always replaced:
+    no test reads mail (imm_test_sandbox refuses IMAP too)."""
+
+    H = 3600
+
+    def fetch(self, rows, sent=None, capped=False):
+        def f(s, e, now):
+            self.asked = (s, e, now)
+            return {"rows": rows, "sent": sent or [], "capped": capped}
+        return f
+
+    def states(self, shard_open=True, release_items=None, runs=None):
+        self.write("imm_health_alert_state.json", json.dumps({"shard_cash": {"alerts": (
+            {"1": {"since": "2026-11-14T18:51:10Z", "sent_ts": 1.0}} if shard_open else {})}}))
+        self.write("family_watch_state.json", json.dumps({"release_cal": {"items": release_items or {}}}))
+        if runs is not None:
+            self.write("overrides_last_runs.json", json.dumps(runs))
+
+    def test_imap_parsing(self):
+        meta = (b'7 (X-GM-THRID 1849 X-GM-LABELS ("\\\\Inbox" "\\\\Sent" Work "My (x) label") UID 42 '
+                b'FLAGS (\\Seen) INTERNALDATE " 5-Dec-2026 23:45:01 -0500" BODY[HEADER.FIELDS (FROM)] {10}')
+        self.assertEqual(rv._imap_list(meta, b"X-GM-LABELS"), ["\\Inbox", "\\Sent", "Work", "My (x) label"])
+        self.assertEqual(rv._imap_list(meta, b"FLAGS"), ["\\Seen"])
+        self.assertEqual(rv._imap_list(meta, b"NOPE"), [])
+        self.assertEqual(rv._imap_date(meta), datetime(2026, 12, 6, 4, 45, 1, tzinfo=timezone.utc).timestamp())
+        self.assertIsNone(rv._imap_date(b'INTERNALDATE "garbage"'))
+
+    def test_a_row_never_keeps_the_address(self):
+        me = "owner@example.com"
+        meta = b'1 (X-GM-THRID 9 X-GM-LABELS ("\\\\Sent") UID 5 FLAGS () INTERNALDATE "24-Nov-2026 12:00:00 -0500"'
+        raw = (b"From: Owner <owner@example.com>\r\nTo: owner@example.com, 5551234567@tmomail.net\r\n"
+               b"Subject: IMM shutdown alert\r\n\r\n")
+        r = rv._mail_row(meta, raw, me, {"updates": {b"5"}})
+        self.assertTrue(r["self"] and r["to_self"] and r["to_phone"])
+        self.assertFalse(r["to_other"] or r["inbox"] or r["seen"])
+        self.assertEqual((r["from_dom"], r["from_name"], r["cat"], r["thr"], r["uid"], r["subject"]),
+                         ("self", "", "updates", "9", "5", "IMM shutdown alert"))
+        self.assertEqual(r["ts"], _ts(DAY, 12, 0))
+        self.assertNotIn("owner@", json.dumps(r))
+        self.assertNotIn("5551234567", json.dumps(r))
+        raw2 = (b"From: =?utf-8?q?Kalshi?= <no-reply@kalshi.com>\r\nTo: owner@example.com\r\n"
+                b"Subject: Bought 5 shares\r\nList-Unsubscribe: <mailto:x@kalshi.com>\r\n\r\n")
+        r2 = rv._mail_row(meta.replace(b"UID 5", b"UID 6"), raw2, me, {})
+        self.assertEqual((r2["self"], r2["from_dom"], r2["from_name"], r2["noreply"], r2["list"], r2["sent"]),
+                         (False, "kalshi.com", "Kalshi", True, True, True))
+        self.assertNotIn("no-reply@", json.dumps(r2))
+
+    def test_the_boxs_alerts_are_judged_by_the_state_behind_them(self):
+        s, e = rv.et_bounds(DAY)
+        h, now = self.H, e + 4.5 * self.H
+        self.states(shard_open=True, release_items={}, runs=[
+            {"ts": datetime.fromtimestamp(s + 7 * h, timezone.utc).isoformat(),
+             "action_lines": ["FEED AUDIT: KXNEW is not in the allowlist", "  KXNEW $700/day"]},
+            {"ts": datetime.fromtimestamp(s - h, timezone.utc).isoformat(), "action_lines": ["yesterday's ask"]}])
+        rows = ([_box(s + k * 6 * h + 60, "remote-control DOWN: claude login expired") for k in range(4)]
+                + [_box(s + 5 * h + k * 6 * h, "Kalshi shard 1 out of cash: $0.00", inbox=False) for k in range(3)]
+                + [_box(s + k * 2 * h, "IMM-WATCH release calendar: 1 report(s) with no upcoming date")
+                   for k in range(1, 5)]
+                + [_box(s + 8 * h + k * 600, "IMM shutdown alert", seen=True) for k in range(5)]
+                + [_box(s + 7 * h, "IMM overrides ACTION: audit 1 new")]
+                + [_box(s + 20 * h, "Widget pass ERROR: boom")]
+                + [_box(s + k * h, "Gizmo FAILED: x") for k in (1, 2, 3)]
+                + [_box(s + 9 * h, "Kalshi crypto MM digest 2026-11-24")]
+                + [_box(s + 10 * h, "")]                                          # a note to yourself
+                + [_box(s + 11 * h, "", to_self=False, to_phone=True)])           # a text to your phone
+        ev = {"system": {"remote_control": {"present": True, "login": "dead", "hours": 30.5,
+                                            "since": "2026-11-23 06:00:00"}}}
+        em = rv.sec_email(DAY, ev, fetch=self.fetch(rows), now=now)
+        self.assertEqual(self.asked[:2], (s, e))
+        by = {b["key"]: b for b in em["box"]}
+        rc = by["remote-control-login"]
+        self.assertEqual((rc["open"], rc["sev"], rc["fp"], rc["n"]), (True, "P1", "ops-remote-control-claude-login-dead", 4))
+        self.assertIn("DEAD, 30.5h", rc["status"])
+        sh = by["shard-cash-1"]
+        self.assertEqual((sh["open"], sh["fp"], sh["n"], sh["inbox"]), (True, "email:shard-cash-1", 3, 0))
+        self.assertIn("since 2026-11-14 18:51Z", sh["status"])
+        rel = by["release-calendar"]
+        self.assertFalse(rel["open"])
+        self.assertTrue(rel["status"].startswith("cleared"), rel["status"])
+        ov = by["overrides-action"]
+        self.assertTrue(ov["open"])
+        self.assertIn("KXNEW is not in the allowlist", ov["status"])
+        self.assertNotIn("yesterday", ov["status"])
+        self.assertEqual((by["bot-shutdown"]["status"], by["bot-shutdown"]["open"]), ("report", False))
+        w = by["~Widget pass ERROR: boom"]
+        self.assertEqual((w["open"], w["who"], w["sev"], w["status"]), (True, "check", "P3", "sent once"))
+        g = by["~Gizmo FAILED: x"]
+        self.assertFalse(g["open"])
+        self.assertTrue(g["status"].startswith("went quiet"), g["status"])
+        self.assertEqual(by["~Kalshi crypto MM digest #"]["status"], "report")
+        self.assertEqual((em["box_n"], em["notes"], em["texts_out"]), (len(rows) - 2, 1, 1))
+        fps = [x["fp"] for x in em["needs"]]
+        self.assertEqual(fps[0], "ops-remote-control-claude-login-dead")
+        self.assertEqual(set(fps), {"ops-remote-control-claude-login-dead", "email:shard-cash-1",
+                                    "email:overrides-action", "email:alert-widget-pass-error-boom"})
+        # the state wins over the firing: the same alerts with the release calendar still open
+        self.states(shard_open=False, release_items={"src:nass_cattle": {"first": 1.0}})
+        em = rv.sec_email(DAY, ev, fetch=self.fetch(rows), now=now)
+        by = {b["key"]: b for b in em["box"]}
+        self.assertTrue(by["release-calendar"]["open"])
+        self.assertIn("nass_cattle", by["release-calendar"]["status"])
+        self.assertEqual(by["release-calendar"]["fp"], "ops-release-calendar-feeds-without-dates")
+        self.assertFalse(by["shard-cash-1"]["open"])
+
+    def test_an_alert_with_no_state_is_open_while_it_keeps_firing(self):
+        s, e = rv.et_bounds(DAY)
+        h = self.H
+        subj = "IMM reward ledger 8d stale"
+        firing = [_box(s + 9 * h, subj), _box(s + 15 * h, subj), _box(e + 3 * h, subj)]
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(firing), now=e + 4.5 * h)
+        b = em["box"][0]
+        self.assertEqual((b["key"], b["n"], b["n_after"], b["open"]), ("reward-ledger-stale", 2, 1, True))
+        self.assertTrue(b["status"].startswith("still firing"), b["status"])
+        self.assertEqual(em["needs"][0]["sent"], "2 (+1 after)")
+        self.assertEqual(em["read"], {"day": 2, "after": 1, "sent": 0})
+        quiet = [_box(s + k * h, subj) for k in (1, 3, 5)]
+        b = rv.sec_email(DAY, {}, fetch=self.fetch(quiet), now=e + 4.5 * h)["box"][0]
+        self.assertFalse(b["open"])
+        self.assertIn("usual gap 2.0h", b["status"])
+        late = [_box(e - 3 * h, subj), _box(e - 1 * h, subj)]     # 2h apart, last 5.5h before the pack
+        b = rv.sec_email(DAY, {}, fetch=self.fetch(late), now=e + 0.5 * h)["box"][0]
+        self.assertTrue(b["open"])
+        self.assertTrue(b["status"].startswith("not due again yet"), b["status"])
+
+    def test_mail_from_outside(self):
+        s, e = rv.et_bounds(DAY)
+        h = self.H
+        gh = "[owner/KL] Run failed: MLB Bot - {b} ({sha})"
+        rows = [
+            _mrow(s + 8 * h, gh.format(b="main", sha="dfbf5ec"), from_dom="github.com", gh="ci_activity",
+                  list=True, inbox=False),
+            _mrow(s + 16 * h, gh.format(b="main", sha="e538765"), from_dom="github.com", gh="ci_activity", list=True),
+            _mrow(s + 9 * h, gh.format(b="feature-x", sha="abc1234"), from_dom="github.com", gh="ci_activity",
+                  list=True),
+            _mrow(s + 10 * h, "Bought 5 shares of Yes at 40c - X", from_dom="kalshi.com", from_name="Kalshi",
+                  noreply=True),
+            _mrow(s + 11 * h, "Action required: verify your identity", from_dom="kalshi.com", from_name="Kalshi"),
+            _mrow(s + 12 * h, "50% off everything", cat="promotions", from_name="Shop"),
+            _mrow(s + 12.5 * h, "Who blocked the bill?", list=True, from_name="A Newsletter"),
+            _mrow(s + 13 * h, "Unusual sign-in activity", from_dom="accounts.google.com", from_name="Google",
+                  noreply=True),
+            _mrow(s + 13.5 * h, "Suspicious login attempt", from_dom="bank.example", from_name="Bank", noreply=True,
+                  inbox=False),
+            _mrow(s + 14 * h, "You have logged into DraftKings.", from_dom="auth.draftkings.com",
+                  from_name="DraftKings", noreply=True),
+            _mrow(s + 15 * h, "lunch next week?", from_dom="friend.example", from_name="A Friend", thr="t-friend",
+                  seen=True),
+            _mrow(s + 15.5 * h, "contract draft", from_dom="law.example", from_name="A Lawyer", thr="t-law"),
+            _mrow(s + 16.5 * h, "Invitation: Sync @ Tue", from_dom="google.com", from_name="Google Calendar",
+                  noreply=True),
+            _mrow(s + 17 * h, "Notification: Collect Rent @ Sat", from_dom="google.com",
+                  from_name="Google Calendar", noreply=True),
+            _mrow(s + 18 * h, "Your payment failed", from_dom="power.example", from_name="Power Co", noreply=True),
+            _mrow(s + 18.5 * h, "Your receipt from X #1", from_dom="x.example", from_name="X", noreply=True),
+            _mrow(e + 1 * h, "Your payment failed again", from_dom="power2.example", from_name="Power 2",
+                  noreply=True),
+            _mrow(e + 2 * h, gh.format(b="main", sha="e538765"), from_dom="github.com", gh="ci_activity", list=True),
+        ]
+        sent = [_box(s + 16 * h, "Re: contract draft", thr="t-law", to_self=False, to_other=True),
+                _box(s + 17 * h, "", thr="t-friend", to_self=False, to_phone=True)]      # a text is no reply
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows, sent), now=e + 4.5 * h)
+        fps = {x["fp"]: x for x in em["needs"]}
+        g = fps["email:gh-failing-mlb-bot"]
+        self.assertEqual((g["sev"], g["sent"], g["src"]), ("P2", "2 (+1 after)", "github"))
+        self.assertFalse(any("feature-x" in x["what"] for x in em["needs"]))
+        got = {x["what"].split(": ", 1)[1]: x["sev"] for x in em["needs"] if x["src"] == "mail"}
+        self.assertEqual(got, {"Action required: verify your identity": "P2", "Unusual sign-in activity": "P1",
+                               "lunch next week?": "P3", "Invitation: Sync @ Tue": "P3",
+                               "Your payment failed": "P2"})
+        self.assertEqual(em["needs"][0]["what"], "Google: Unusual sign-in activity")
+        done = {t["subject"]: t["state"] for t in em["ext"] if not t["open"]}
+        self.assertEqual(done, {"Suspicious login attempt": "archived", "contract draft": "answered"})
+        fyi = em["fyi"]
+        self.assertEqual(fyi["kalshi-trade"], {"Kalshi": 1})
+        self.assertEqual(sum(fyi["bulk"].values()), 2)
+        self.assertEqual((fyi["signin"], fyi["calendar"], fyi["money-fyi"]),
+                         ({"DraftKings": 1}, {"Google Calendar": 1}, {"X": 1}))
+        self.assertEqual(em["ext_n"], len(rows) - 2)
+        L = []
+        rv._ev_email({"email": em}, L.append)
+        text = "\n".join(L)
+        self.assertIn("**Still needs action**", text)
+        self.assertIn("Unusual sign-in activity", text)
+        self.assertIn("handled (archived or answered)", text)
+        self.assertIn("newsletters and promotions, not itemized: 2", text)
+        self.assertNotIn("50% off everything", text)          # promotions are counts only
+        self.assertNotIn("Who blocked the bill", text)
+
+    def test_flags_and_a_failed_read(self):
+        s, e = rv.et_bounds(DAY)
+        self.states(shard_open=False)
+        rows = [_box(s + self.H * (k + 1), "Kalshi shard 1 out of cash: $0.00") for k in range(2)]
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=e + self.H)
+        self.assertEqual(em["needs"], [])                     # the health alert cleared it
+        self.assertEqual(rv.email_flags(DAY, em), [])
+        self.assertEqual(rv.email_flags(DAY, None), [])
+        L = []
+        rv._ev_email({"email": em}, L.append)
+        self.assertIn("Nothing in the day's email still needs action", "\n".join(L))
+
+        def boom(s, e, now):
+            raise RuntimeError("LOGIN failed for owner@example.com")
+        em2 = rv._section("email", rv.sec_email, DAY, {}, fetch=boom)
+        self.assertNotIn("owner@example.com", json.dumps(em2))
+        self.assertIn("<account>", em2["error"])
+        fl = rv.email_flags(DAY, em2)
+        self.assertEqual([(f["fingerprint"], f["severity"]) for f in fl], [("ops:email-pass-failed", "P2")])
+        L = []
+        rv._ev_email({"email": em2}, L.append)
+        self.assertIn("FAILED", "\n".join(L))
+        many = {"needs": [{"fp": f"email:x{i}", "sev": "P3", "title": "t", "detail": "d", "evidence": []}
+                          for i in range(rv.EMAIL_FLAGS_MAX + 3)]}
+        fl = rv.email_flags(DAY, many)
+        self.assertEqual(len(fl), rv.EMAIL_FLAGS_MAX)
+        self.assertIn("and 3 more in section 6c", fl[-1]["evidence"][-1])
+
+    def test_a_read_that_hangs_is_given_up_and_never_costs_the_other_flags(self):
+        import threading
+        gate = threading.Event()
+
+        def hang(s, e, now):
+            gate.wait(5)
+            return {"rows": []}
+        try:
+            with mock.patch.object(rv, "EMAIL_DEADLINE_S", 0.2):
+                em = rv._section("email", rv.sec_email, DAY, {}, fetch=hang)
+        finally:
+            gate.set()
+        self.assertIn("TimeoutError", em["error"])
+        self.assertLess(em["_secs"], 3)
+        self.assertEqual([f["fingerprint"] for f in rv.email_flags(DAY, em)], ["ops:email-pass-failed"])
+        # a bug in the email flags is a flag of its own: section 0 keeps the rest
+        with mock.patch.object(rv, "email_flags", side_effect=KeyError("boom")):
+            out = rv.sec_flags(DAY, {"email": {"needs": []}})
+        self.assertIn("ops:email-pass-failed", [f["fingerprint"] for f in out["flags"]])
+
+    def test_collect_reads_it_only_with_the_switch_on(self):
+        s, e = rv.et_bounds(DAY)
+        self.states()
+        rows = [_box(s + self.H, "Kalshi shard 1 out of cash: $0.00")]
+        with mock.patch.object(rv, "imap_fetch", self.fetch(rows)):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["email", "flags"])      # Base: IMM_REVIEW_EMAIL=0
+            self.assertNotIn("email", ev)
+            with mock.patch.dict(os.environ, {"IMM_REVIEW_EMAIL": "1"}):
+                ev = rv.collect(DAY, bootstrap_days=0, only=["email", "flags"])
+        self.assertEqual([b["key"] for b in ev["email"]["box"]], ["shard-cash-1"])
+        self.assertIn("email:shard-cash-1", [f["fingerprint"] for f in ev["flags"]["flags"]])
+        with open(os.path.join(rv.REVIEW_DIR, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            pack = fh.read()
+        self.assertIn("## 6c. Email", pack)
+        self.assertIn("Kalshi shard 1 out of cash", pack)
 
 
 class ConcentrationTests(Base):

@@ -204,6 +204,31 @@ class TestSandbox(unittest.TestCase):
         self.assertIn(("socket.connect", "127.0.0.1:25"), got)
         self.assertTrue(any(e == "smtplib.send" for e, _ in got), got)
 
+    def test_no_test_reads_the_inbox(self):
+        """12/06 (imm_review's section 6c reads Jack's inbox over IMAP, and collect runs in
+        tests): an IMAP connection, and any socket to an IMAP port, raises PermissionError
+        before the network. The probes are safe with a broken guard too: an .invalid host
+        never resolves, and nothing listens on 127.0.0.1's IMAP ports."""
+        import imaplib
+        import socket
+        probe = "sandbox-probe.invalid"
+        with self.assertRaises(PermissionError):
+            imaplib.IMAP4_SSL(probe, 993, timeout=2)
+        with self.assertRaises(PermissionError):
+            imaplib.IMAP4(probe, 143, timeout=2)
+        for port in (143, 993):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(1)
+            try:
+                with self.assertRaises(PermissionError, msg=port):
+                    s.connect(("127.0.0.1", port))
+            finally:
+                s.close()
+        got = sb.refused()
+        self.assertIn(("imaplib.open", f"{probe}:993"), got)
+        self.assertIn(("imaplib.open", f"{probe}:143"), got)
+        self.assertIn(("socket.connect", "127.0.0.1:993"), got)
+
     def test_the_bots_alerter_is_stopped_and_the_test_runs_on(self):
         """The 12/02 path: the bot's Alerter with credentials and a recipient. Its
         send_message catches the refusal and returns False; nothing reached Gmail. The

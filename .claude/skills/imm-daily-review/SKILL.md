@@ -210,6 +210,15 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - `ops:limits-audit-failed-runs-<day>` (P2): 3+ failed runs on the day, or a blind alert (a Kalshi read failing, the 150 s deadline, a truncated read, a crash).
   - `ops:limits-audit-retention` (P2): the audit's own 60-day prune (Jack 12/06: "Yes, add the 60-day retention prune") could not delete a file, has not run for 2+ UTC days while the audit runs, or left a day file past the keep. The prune records each file in `limits_audit/pruned.jsonl` before deleting it (the section's "pruned" lines). Pruning OFF (`IMM_LIMITS_AUDIT_KEEP_DAYS=0`) is shown, not flagged. Check with `python imm_limits_audit.py prune --dry-run`.
   - The task exits 1 while a confirmed breach is open and 3 after a failed run, so (c) lists it as failing then: that is the audit reporting, not the audit broken. Its warnings (a position over a cut cap with only closes resting) are not breaches.
+- **(c3) The day's email** (section 6c, since 12/06; Jack: "daily review should also comb through emails of the day and flag any that still need actioning"). collect reads the day's mail, and what came after it up to the pack, in the account the box's alerts go to (Jack's own inbox): read-only, headers only, nothing marked read. Each email that still needs action is a section 0 flag:
+  - **The box's own alerts, by kind.** One is open while the state behind it still holds: the Remote Control login (`ops-remote-control-claude-login-dead`, P1), a shard's cash alert (`email:shard-cash-<n>`), the release calendar's undated reports (`ops-release-calendar-feeds-without-dates`). With no state to read, it stays open while it keeps firing. A decision it asks for (`email:overrides-action`, `email:wave-your-call`) is open on the day it was asked: say whether it got answered (the overrides' lines are in `overrides_last_runs.json`). An alert that went quiet, or whose state cleared, is listed and not flagged.
+  - **An alert no rule knows** (`email:alert-<subject>`, P3) has a failure word in its subject. Read its sender's code and name what it means. If it is real, propose adding it to `EMAIL_BOX_KINDS` in imm_review.py.
+  - **Mail from outside.** A GitHub workflow that failed 2+ times (`email:gh-failing-<workflow>`): GitHub mails failures only, so check the latest run with `gh run list --workflow "<name>" -L 5` before calling it fixed. Also a security warning, a payment problem, or mail asking for an answer, a form or an RSVP, while it is still in the inbox unanswered (`email:thr-<thread>`). Archived counts as handled.
+  - **The answer for each flag:** what it is, whether it is still true now, who acts, and the one thing to do.
+  - **An alert that fires for days with nobody acting is a finding itself.** Fix its cause, or propose silencing it (Jack's call): alert fatigue hides the next real one. On 12/05, 27 of the box's 54 alerts were out of the inbox and unread when the review read them (the section's second line counts them).
+  - **What only Jack can do** (a login, money, a token) goes in "Still waiting on you" every day it stays open, with the exact command.
+  - **`ops:email-pass-failed` (P2):** the inbox could not be read (credentials, IMAP, Gmail). The section says why.
+  - Never quote more of a personal email than its sender and subject. Newsletters and promotions are counts only. `IMM_REVIEW_EMAIL=0` turns the section off.
 - **(d)** Health-alert DOWN lines that coincide with bot restarts are a monitor bug, not an outage.
 - **(e)** Repo:
   - a sync failure streak above 2;
@@ -629,7 +638,7 @@ Step 8, in 3-6 bullets: what the lenses turned up (misses caught first / late / 
 One bullet per gap and what to log.
 
 ## Still waiting on you
-One bullet per item proposed 3+ days ago.
+One bullet per item proposed 3+ days ago. Then one bullet for each open email flag only Jack can act on (section 6c: a login, money, a token), with its command.
 ```
 
 The email's numbers card comes from evidence.json, so don't paste the scorecard. Cite the numbers you argue from.
