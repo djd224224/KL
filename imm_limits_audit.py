@@ -73,16 +73,20 @@ as the bot's.
 CONFIRMATION. A breach is FLAGGED on the run that first sees it and CONFIRMED when a later
 run still sees it (--confirm-runs, default 2, at least --confirm-secs apart, default 120):
 the bot needs a cycle to act on a file change, a switch or a fill. Only a confirmed breach
-alerts (--alert) and sets exit 1. Read failures in a row alert once at --blind-runs.
+alerts (--alert) and sets exit 1. A run that can't finish its check (a read, the check
+itself, or any crash: main() catches it) is a FAILED run; failed runs in a row alert once at
+--blind-runs. Never silent: an alert whose email fails (nonzero exit) is not marked sent,
+so the next run sends it again.
 
 OUTPUT. OUT_DIR/state.json (open breaches, failures in a row) and
-OUT_DIR/audit_<UTC day>.jsonl (one row per run). OUT_DIR defaults to
-STATUS_DIR/limits_audit.
+OUT_DIR/audit_<UTC day>.jsonl (one row per run, alert_rc = the email's exit). OUT_DIR
+defaults to STATUS_DIR/limits_audit.
 
 usage:
   python imm_limits_audit.py run [--alert] [--text] [--status-dir D] [--out-dir D] [--json]
   python imm_limits_audit.py status [--out-dir D]
-exit: 0 clean, 1 a confirmed breach open, 3 a read failed or came back truncated.
+exit: 0 clean, 1 a confirmed breach open, 3 a failed run (a read, the check, a crash) or a
+truncated read, 4 a crash that couldn't even be recorded.
 """
 from __future__ import annotations
 
@@ -94,6 +98,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
@@ -998,37 +1003,30 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
                            "unwind_full": {"c": k["unwind_full_c"], "how": k["unwind_full_how"]}}
     err = None
     truncated = False
+    stage = "read"
     try:
         cfg = read_config(sd, k, now)
         get = get or kalshi_getter()
         orders, t1, unparsed = read_orders(get)
         positions, t2 = read_positions(get)
         truncated = t1 or t2
-    except Exception as e:  # noqa: BLE001 -- a read failed: say so, keep the open set
-        err = f"{type(e).__name__}: {str(e)[:300]}"
+        stage = "check"
+        breaches, warns, cover = evaluate(now, cfg, k, orders, positions, tol=args.tol)
+    except Exception as e:  # noqa: BLE001 -- a read or the check failed: say so, keep the open set
+        err = f"{stage}: {type(e).__name__}: {str(e)[:300]}"
     if err is not None:
-        state["fail_streak"] = int(state.get("fail_streak", 0)) + 1
-        row.update(err=err, fail_streak=state["fail_streak"])
-        blind = state["fail_streak"] >= args.blind_runs and not state.get("blind_alerted")
-        if blind and args.alert:
-            sender(f"IMM LIMITS AUDIT BLIND: {state['fail_streak']} runs failed in a row: {err[:200]}",
-                   "IMM limits audit blind: reads failing",
-                   f"The independent limits audit has failed {state['fail_streak']} runs in a row "
-                   f"(every {args.every_min:g} min). Last error:\n{err}\n\nUntil it reads again "
-                   "nothing outside the bot checks its limits.", args.text)
-            state["blind_alerted"] = True
-        state["last_run"] = row["ts"]
-        write_json_atomic(state_path, state)
-        _append_row(od, now, row)
-        print(f"{row['ts']} READ FAILED ({state['fail_streak']} in a row): {err}")
-        return 3
-    breaches, warns, cover = evaluate(now, cfg, k, orders, positions, tol=args.tol)
+        return _fail_run(args, od, state, now, row, err, sender)
     confirmed, newly, cleared = advance(state, breaches, now_ts, args.confirm_runs, args.confirm_secs)
-    state["fail_streak"] = 0
-    state["blind_alerted"] = False
-    state["last_run"] = state["last_ok"] = row["ts"]
+    if truncated:       # checked, but only part of the book: persisting, it alerts as blind
+        _count_failure(args, state, row, "read truncated: past the page cap, part of the book "
+                       "unchecked", sender)
+    else:
+        state["fail_streak"] = 0
+        state["blind_alerted"] = False
+        state["last_ok"] = row["ts"]
+    state["last_run"] = row["ts"]
     sw = {n: (iso_z(v) if v else None) for n, v in cfg["switches"].items()}
-    row.update(ok=True, truncated=truncated, unparsed=unparsed, cover=cover, switches=sw,
+    row.update(ok=not truncated, truncated=truncated, unparsed=unparsed, cover=cover, switches=sw,
                positions=len(positions), listed={"waves": len(cfg["waves"]), "cheap": len(cfg["cheap"]),
                                                  "skipped": len(cfg["skipped"]),
                                                  "cheap_bad": len(cfg["cheap_bad"])},
@@ -1041,35 +1039,83 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
         text, subject, body = alert_text(newly, confirmed)
         alerted = sender(text, subject, body, args.text) or 0
         for r in newly:
-            state["open"][r["key"]]["alerted_at"] = now_ts
+            if alerted:     # the email failed: not marked sent, so the next run confirms and sends again
+                state["open"][r["key"]].pop("confirmed_at", None)
+            else:
+                state["open"][r["key"]]["alerted_at"] = now_ts
         row["alert_rc"] = alerted
     write_json_atomic(state_path, state)
     _append_row(od, now, row)
-    if args.json:
-        print(json.dumps(row, indent=1, sort_keys=True, default=str))
-    else:
-        print(f"{row['ts']} orders {cover['orders']} on {cover['tickers']} markets "
-              f"({cover['listed']} listed checked, {cover['plain_path']} plain path); positions "
-              f"{len(positions)}; switches on: "
-              + (", ".join(n for n, v in cfg["switches"].items() if v) or "none")
-              + (" ; READ TRUNCATED" if truncated else ""))
-        print(f"  breaches {len(breaches)} {_count(breaches) or ''}; confirmed {len(confirmed)} "
-              f"(new {len(newly)}); cleared {len(cleared)}; warnings {len(warns)} "
-              f"{_count(warns) or ''}")
-        print("  wave unwind at full size: "
-              + (f"under {k['unwind_full_c']:g}c" if k["unwind_full_c"] > 0 else "off")
-              + f" ({k['unwind_full_how']})")
-        for b in breaches[:40]:
-            st = state["open"].get(b["key"], {})
-            tag = "CONFIRMED" if st.get("confirmed_at") else "flagged"
-            print(f"  {tag:9s} {b['ticker']} [{b['side']}] {b['rule']}: {b['detail']}")
-        if len(breaches) > 40:
-            print(f"  ... {len(breaches) - 40} more (the day's jsonl has {args.max_rows})")
-        for w in warns[:10]:
-            print(f"  warn      {w['ticker']} [{w['side']}] {w['rule']}: {w['detail']}")
+    try:            # the console is cosmetic: the row and the state are already written
+        if args.json:
+            print(json.dumps(row, indent=1, sort_keys=True, default=str))
+        else:
+            print(f"{row['ts']} orders {cover['orders']} on {cover['tickers']} markets "
+                  f"({cover['listed']} listed checked, {cover['plain_path']} plain path); positions "
+                  f"{len(positions)}; switches on: "
+                  + (", ".join(n for n, v in cfg["switches"].items() if v) or "none")
+                  + (" ; READ TRUNCATED" if truncated else ""))
+            print(f"  breaches {len(breaches)} {_count(breaches) or ''}; confirmed {len(confirmed)} "
+                  f"(new {len(newly)}); cleared {len(cleared)}; warnings {len(warns)} "
+                  f"{_count(warns) or ''}")
+            print("  wave unwind at full size: "
+                  + (f"under {k['unwind_full_c']:g}c" if k["unwind_full_c"] > 0 else "off")
+                  + f" ({k['unwind_full_how']})")
+            for b in breaches[:40]:
+                st = state["open"].get(b["key"], {})
+                tag = "CONFIRMED" if st.get("confirmed_at") else "flagged"
+                print(f"  {tag:9s} {b['ticker']} [{b['side']}] {b['rule']}: {b['detail']}")
+            if len(breaches) > 40:
+                print(f"  ... {len(breaches) - 40} more (the day's jsonl has {args.max_rows})")
+            for w in warns[:10]:
+                print(f"  warn      {w['ticker']} [{w['side']}] {w['rule']}: {w['detail']}")
+    except Exception as e:  # noqa: BLE001
+        print(f"console output failed: {type(e).__name__}: {e}", file=sys.stderr)
     if truncated:
         return 3
     return 1 if confirmed else 0
+
+
+def _count_failure(args: argparse.Namespace, state: dict, row: dict, err: str,
+                   sender: Callable[[str, str, str, bool], int]) -> None:
+    """One more run in a row that could not check the whole book. At --blind-runs in a row
+    it emails once; an email that failed is sent again on the next such run."""
+    state["fail_streak"] = int(state.get("fail_streak", 0)) + 1
+    row.update(err=err, fail_streak=state["fail_streak"])
+    if args.alert and state["fail_streak"] >= args.blind_runs and not state.get("blind_alerted"):
+        rc = sender(f"IMM LIMITS AUDIT BLIND: {state['fail_streak']} runs failed in a row: {err[:200]}",
+                    "IMM limits audit blind: runs failing",
+                    f"The independent limits audit has failed {state['fail_streak']} runs in a row "
+                    f"(every {args.every_min:g} min). Last error:\n{err}\n\nUntil it checks again "
+                    "nothing outside the bot checks its limits.", args.text) or 0
+        row["blind_alert_rc"] = rc
+        state["blind_alerted"] = not rc
+
+
+def _fail_run(args: argparse.Namespace, od: str, state: dict, now: datetime, row: dict, err: str,
+              sender: Callable[[str, str, str, bool], int]) -> int:
+    """A run that could not finish its check: counted (_count_failure), recorded, exit 3."""
+    _count_failure(args, state, row, err, sender)
+    state["last_run"] = row["ts"]
+    write_json_atomic(os.path.join(od, "state.json"), state)
+    _append_row(od, now, row)
+    print(f"{row['ts']} RUN FAILED ({state['fail_streak']} in a row): {err}")
+    return 3
+
+
+def record_crash(args: argparse.Namespace, e: BaseException) -> int:
+    """main()'s net: a crash anywhere in run() is a failed run too, so a broken audit still
+    reaches the blind alert instead of dying quietly every 5 minutes. 4 if even this fails."""
+    try:
+        now = utc_now()
+        od = args.out_dir or os.path.join(args.status_dir, "limits_audit")
+        state = load_state(os.path.join(od, "state.json"))
+        row: Dict[str, Any] = {"ts": iso_z(now.timestamp()), "ok": False, "err": None}
+        return _fail_run(args, od, state, now, row, f"crash: {type(e).__name__}: {str(e)[:300]}",
+                         send_alert)
+    except Exception:  # noqa: BLE001 -- the task's exit code and its log carry it
+        traceback.print_exc()
+        return 4
 
 
 def _append_row(od: str, now: datetime, row: dict) -> None:
@@ -1116,7 +1162,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "status":
         return status(args)
-    return run(args)
+    try:
+        return run(args)
+    except Exception as e:  # noqa: BLE001 -- never die silently: a crash is a failed run
+        traceback.print_exc()
+        return record_crash(args, e)
 
 
 if __name__ == "__main__":

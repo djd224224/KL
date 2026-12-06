@@ -5,6 +5,9 @@
 Sandboxed: every file lives in a temp dir, Kalshi is a fake reader, alerts go to a fake
 sender, and subprocess.run is replaced so nothing can text or email. Nothing here imports
 incentive_mm; TestBotSourceDrift reads its source as text."""
+import contextlib
+import glob
+import io
 import json
 import os
 import re
@@ -519,6 +522,23 @@ class TestRun(unittest.TestCase):
     def args(self, *extra):
         return A.build_parser().parse_args(["run", "--status-dir", self.sd, *extra])
 
+    def rows(self):
+        with open(os.path.join(self.od, "audit_2026-12-04.jsonl"), encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh]
+
+    def state(self):
+        with open(os.path.join(self.od, "state.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def flaky(self, *rcs):
+        """A sender whose emails exit with rcs in turn, then 0."""
+        it = iter(rcs)
+
+        def send(text, subject, body, do_text):
+            self.sent.append((text, subject, body, do_text))
+            return next(it, 0)
+        return send
+
     def test_flag_confirm_alert_once(self):
         k = FakeKalshi([raw_order("KXDPRESPRIMARY-28DC-WMOO", "ask", "0.0300", 120, oid="a"),
                         raw_order("KX-OK", "bid", "0.0500", 300, oid="b"),
@@ -576,6 +596,81 @@ class TestRun(unittest.TestCase):
         rc = A.run(self.args(), get=FakeKalshi([raw_order("KX-OK", "bid", "0.05", 1)] * 3, [], page=1,
                                                endless=True), now=T0, sender=self.sender)
         self.assertEqual(rc, 3)
+
+    def test_truncated_reads_in_a_row_alert_blind(self):
+        k = FakeKalshi([raw_order("KX-OK", "bid", "0.05", 1)] * 3, [], page=1, endless=True)
+        rcs = [A.run(self.args("--alert", "--blind-runs", "2"), get=k, now=T0 + timedelta(minutes=5 * i),
+                     sender=self.sender) for i in range(3)]
+        self.assertEqual(rcs, [3, 3, 3])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("truncated", self.sent[0][0])
+        self.assertEqual([(r["ok"], r["fail_streak"]) for r in self.rows()], [(False, 1), (False, 2), (False, 3)])
+        self.assertNotIn("last_ok", self.state())
+
+    def test_check_crash_is_a_failed_run(self):
+        def boom(*a, **kw):
+            raise KeyError("bid_size")
+        old, A.evaluate = A.evaluate, boom
+        try:
+            rcs = [A.run(self.args("--alert", "--blind-runs", "2"), get=FakeKalshi([], []),
+                         now=T0 + timedelta(minutes=5 * i), sender=self.sender) for i in range(3)]
+        finally:
+            A.evaluate = old
+        self.assertEqual(rcs, [3, 3, 3])
+        self.assertEqual(len(self.sent), 1)                       # blind, once
+        self.assertIn("BLIND", self.sent[0][0])
+        rows = self.rows()
+        self.assertTrue(rows[0]["err"].startswith("check: KeyError"), rows[0]["err"])
+        self.assertEqual([r["fail_streak"] for r in rows], [1, 2, 3])
+        self.assertEqual(rows[1]["blind_alert_rc"], 0)
+        self.assertEqual(A.run(self.args("--alert"), get=FakeKalshi([], []), now=T0 + timedelta(minutes=20),
+                               sender=self.sender), 0)
+        self.assertEqual((self.state()["fail_streak"], self.state()["blind_alerted"]), (0, False))
+
+    def test_a_failed_alert_email_is_sent_again(self):
+        k = FakeKalshi([raw_order("KXDPRESPRIMARY-28DC-WMOO", "ask", "0.0300", 120)], [])
+        send = self.flaky(1)                                       # the first email fails
+        rcs = [A.run(self.args("--alert"), get=k, now=T0 + timedelta(minutes=m), sender=send)
+               for m in (0, 5, 10, 15)]
+        self.assertEqual(rcs, [0, 1, 1, 1])
+        self.assertEqual(len(self.sent), 2)                        # failed at +5, sent at +10, then quiet
+        self.assertEqual([r.get("alert_rc") for r in self.rows()], [None, 1, 0, None])
+        st = self.state()["open"]["past_stop|KXDPRESPRIMARY-28DC-WMOO|ask"]
+        self.assertEqual(st["alerted_at"], (T0 + timedelta(minutes=10)).timestamp())
+
+    def test_a_failed_blind_email_is_sent_again(self):
+        send = self.flaky(1)
+        for i in range(5):
+            A.run(self.args("--alert", "--blind-runs", "2"), get=FakeKalshi([], [], fail=True),
+                  now=T0 + timedelta(minutes=5 * i), sender=send)
+        self.assertEqual(len(self.sent), 2)                        # failed at run 2, sent at run 3
+        self.assertEqual([r.get("blind_alert_rc") for r in self.rows()], [None, 1, 0, None, None])
+        self.assertTrue(self.state()["blind_alerted"])
+
+    def test_main_records_a_crash(self):
+        sent = []
+
+        def boom(args, **kw):
+            raise RuntimeError("a bug in the audit")
+        old_run, old_send = A.run, A.send_alert
+        A.run = boom
+        A.send_alert = lambda text, subject, body, do_text: sent.append(text) or 0
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                rcs = [A.main(["run", "--status-dir", self.sd, "--alert", "--blind-runs", "2"])
+                       for _ in range(2)]
+        finally:
+            A.run, A.send_alert = old_run, old_send
+        self.assertEqual(rcs, [3, 3])
+        self.assertIn("a bug in the audit", err.getvalue())         # the traceback, for the task log
+        self.assertEqual(len(sent), 1)
+        self.assertIn("crash: RuntimeError", sent[0])
+        self.assertEqual(self.state()["fail_streak"], 2)
+        files = glob.glob(os.path.join(self.od, "audit_*.jsonl"))
+        self.assertEqual(len(files), 1)
+        with open(files[0], encoding="utf-8") as fh:
+            errs = [json.loads(x)["err"] for x in fh]
+        self.assertEqual([e.startswith("crash: RuntimeError: a bug") for e in errs], [True, True])
 
     def test_unwind_full_knob_in_the_row(self):
         src = os.path.join(self.sd, "bot_source.py")
