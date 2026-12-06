@@ -63,6 +63,7 @@ Lookup tables for the market-wave runbook (`SKILL.md` beside this file). Read th
 | `IMM_PVD_CLOSE_FRAC` | 0.40 (6a53d1b, live 11/28): a close reaches at most this x one contract's cost at its usual price past usual, where that is less than `_C` (1.2c on a 3c bid); not on the fair-gated ladders; 0 = the flat 5c |
 | `IMM_UNWIND_WAVES_HELD`, `IMM_UNWIND_WAVES_EXEMPT_NEW` | on, on |
 | `IMM_WAVE_UNWIND_MIN_CONTRACTS` | 100 (eaabb82, live 11/28): a stamped wave's held market unwinds only from 100 contracts; under that it quotes both sides; 1 = the 11/11 rule |
+| `IMM_WAVE_UNWIND_FULL_COST_C` | 50 (dcbd8ed, live 12/05): the waves' closing order rests the side's full size when it costs under this many cents a contract (a bid's price, an ask's 100 - price; WAVE UNWIND AT FULL SIZE, 1.2); 0 = the position's size only |
 | `IMM_UNWIND_WAVES_AT_COST` | 0 (85a5d8e: the outside price, at most 5c past usual or at cost where further, never leading; 1 = the old breakeven floor) |
 | `IMM_RESTART_KEEP_WAVE_UNWIND` | 1 (95eef3b: held wave closing orders ride restarts) |
 | `IMM_RESTART_HANDOFF_MAX_AGE_SECS` | 1200 (38f07e9; was 300) |
