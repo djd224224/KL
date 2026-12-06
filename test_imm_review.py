@@ -3987,5 +3987,259 @@ class RulesActedTests(Base):
         self.assertNotIn("rules", ev)
 
 
+class NorthStarTests(Base):
+    """Section 0b and the email's north-star block (Jack 2026-12-06: "100x'ing my current
+    profit with robust risk controls and a bulletproof system ... the daily review should be
+    the place that you holistically review the gap between now and the ideal")."""
+
+    COLS = ("date", "cash", "positions_value", "equity", "kalshi_positions_value", "perps_equity",
+            "unpaid_rewards_est", "subs_equity", "deposited", "withdrawn")
+    END = date(2026, 12, 10)
+
+    def balance(self, rows):
+        p = os.path.join(self.root, "portfolio_daily", "balance_history.csv")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="") as fh:
+            fh.write(",".join(self.COLS) + "\n")
+            for r in rows:
+                fh.write(",".join("" if r.get(k) is None else str(r[k]) for k in self.COLS) + "\n")
+        return p
+
+    def firm(self, profits, deposits=None, totals_from=0):
+        """One row a day to END, each at the profit level given. Kalshi values the positions
+        at 50,000 and our marks at 70,000 (the collateral it released early, counted twice);
+        the perps hold $20; cash makes up the rest. `deposits` {row: $} adds money that is not
+        profit; rows before `totals_from` record no deposit totals (the history before 10/05)."""
+        n, dep, rows = len(profits), 10000.0, []
+        for i, p in enumerate(profits):
+            dep += (deposits or {}).get(i, 0.0)
+            cash = dep + p - 50000.0
+            rows.append({"date": (self.END - timedelta(days=n - 1 - i)).isoformat(), "cash": round(cash, 2),
+                         "positions_value": 70000.0, "equity": round(cash + 70000.0, 2),
+                         "kalshi_positions_value": 50000.0, "perps_equity": 20.0, "unpaid_rewards_est": 100.0,
+                         "subs_equity": 0.0, "deposited": dep if i >= totals_from else None,
+                         "withdrawn": 0.0 if i >= totals_from else None})
+        self.balance(rows)
+        return rows
+
+    def plan(self, **kw):
+        plan = {"created": "2026-12-06", "target_multiple": 100,
+                "baseline": {"day": "2026-12-06", "usd_day": 50.0, "basis": "profit", "window_days": 30},
+                "workstreams": [
+                    {"id": "edge", "name": "Edge", "ideal": "many engines", "now": "one engine",
+                     "milestones": [{"id": "E1", "title": "first", "status": "done"},
+                                    {"id": "E2", "title": "second", "status": "todo", "due": "2026-12-08"}]},
+                    {"id": "risk", "name": "Risk", "ideal": "firm-wide limits", "now": "per bot",
+                     "milestones": [{"id": "R1", "title": "a firm loss limit", "status": "todo"}]}]}
+        plan.update(kw)
+        rv._write_json(rv.northstar_path(), plan)
+        return plan
+
+    def _collect(self):
+        self.archive(self.END, {"KXAAA-1-T1": _row(rew=50, pnl=-10)})
+        self.write("status_incentive_mm.json", json.dumps({"updated_at": "2026-12-11T09:00:00Z"}))
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            return rv.collect(self.END, bootstrap_days=0)
+
+    def _build(self, findings, review_md="# V\n\n## The north star\nThe gap is capacity, not edge.\n\n"
+                                         "## What happened\n- fine\n"):
+        self._collect()
+        d = os.path.join(self.review, self.END.isoformat())
+        with open(os.path.join(d, "review.md"), "w", encoding="utf-8") as fh:
+            fh.write(review_md)
+        with open(os.path.join(d, "findings.json"), "w") as fh:
+            json.dump(findings, fh)
+        res = rv.ledger_ingest(self.END)
+        return res, sr.build(self.END)
+
+    def test_it_reads_the_test_tree_never_the_live_one(self):
+        self.assertTrue(rv.BALANCE_CSV.startswith(self.root))
+
+    def test_profit_is_kalshis_valuation_less_deposits_never_our_marks(self):
+        self.firm([100.0 * i for i in range(40)], deposits={20: 5000.0})
+        rows = rv.firm_rows(self.END.isoformat())
+        self.assertEqual(rows[-1]["profit"], 3900.0 + 20.0)        # not +20,000 of released collateral
+        self.assertEqual(rows[-1]["est"], 3900.0 + 20.0 + 100.0)
+        self.assertEqual({v for _, v in rv.firm_daily(rows)}, {100.0})   # the 5,000 deposit is not profit
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["firm"]["rates"]["30d"], {"usd_day": 100.0, "days": 30, "from": "2026-11-10",
+                                                      "to": "2026-12-10", "full": True})
+        self.assertEqual(ns["firm"]["net_invested"], 15000.0)
+        self.assertEqual(ns["firm"]["account_value"], 15000.0 + 3900.0 + 20.0)
+
+    def test_the_same_numbers_as_the_portfolio_digest(self):
+        import send_portfolio_digest as spd
+        rows = self.firm([0.0, 250.0, 180.0, 900.0], deposits={2: 1000.0})
+        hist = [{k: (r[k] if k == "date" else ("" if r[k] is None else float(r[k]))) for k in self.COLS}
+                for r in rows]
+        want = [(d.isoformat(), p, e) for d, p, e in spd.profit_series(hist, transfers=[])]
+        got = [(x["d"], x["profit"], x["est"]) for x in rv.firm_rows(self.END.isoformat())]
+        self.assertEqual(got, want)
+
+    def test_without_a_plan_the_baseline_is_the_30_days_to_the_day_jack_set_it(self):
+        self.firm([100.0 * i for i in range(45)])
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["baseline"]["day"], "2026-12-06")
+        self.assertIn("provisional", ns["baseline"]["source"])
+        self.assertEqual((ns["baseline"]["usd_day"], ns["multiple"], ns["target_usd_day"], ns["log_progress"]),
+                         (100.0, 1.0, 10000.0, 0.0))
+
+    def test_the_multiple_and_the_pace_against_the_plan(self):
+        self.plan()                                         # a baseline of $50/day
+        self.firm([100.0 * i for i in range(70)])           # $100/day in both 30-day windows
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual((ns["multiple"], ns["target_usd_day"]), (2.0, 5000.0))
+        self.assertAlmostEqual(ns["log_progress"], math.log(2) / math.log(100), places=3)
+        self.assertEqual(ns["pace"]["growth_30d"], 1.0)
+        self.assertAlmostEqual(ns["pace"]["needs_30d"]["1"], 50 ** (30 / 365), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs_30d"]["3"], 50 ** (30 / 1095), places=3)
+
+    def test_a_missing_morning_breaks_no_window_and_rows_without_totals_count_nothing(self):
+        rows = self.firm([100.0 * i for i in range(40)], totals_from=5)
+        del rows[20]                                        # the digest missed a morning
+        self.balance(rows)
+        got = rv.firm_rows(self.END.isoformat())
+        self.assertIsNone(got[0]["profit"])
+        self.assertEqual(len(rv.firm_daily(got)), 32)       # 14 pairs before the gap, 18 after
+        self.assertEqual(rv.firm_rate(got, "profit", 30)["usd_day"], 100.0)
+        r = rv.firm_rate(got, "profit", 90)
+        self.assertEqual((r["usd_day"], r["days"], r["from"], r["full"]), (100.0, 34, got[5]["d"], False))
+        self.assertIsNone(rv.firm_rate(got[:1], "profit", 30))
+
+    def test_risk_reads_the_drawdown_from_the_peak_and_the_released_collateral(self):
+        self.firm([0, 500, 1000, 400, 700, 600])
+        with open(os.path.join(self.root, "portfolio_daily", f"pf_snapshot_{self.END.isoformat()}.json"), "w") as fh:
+            json.dump({"collateral_returned": 12345.67}, fh)
+        f = rv.sec_northstar(self.END, {})["firm"]
+        self.assertEqual((f["peak"], f["drawdown_now"]), ({"d": "2026-12-07", "profit": 1020.0}, -400.0))
+        self.assertEqual((f["risk_all"]["worst"], f["risk_all"]["max_dd"], f["risk_all"]["green"]), (-600.0, -600.0, 3))
+        self.assertEqual(f["collateral_returned"], 12345.67)
+        L = []
+        rv._ev_northstar({"northstar": rv.sec_northstar(self.END, {})}, L.append)
+        self.assertIn("counts $12,346 of collateral Kalshi released early", "\n".join(L))
+
+    def test_no_history_and_no_plan_say_so_and_never_raise(self):
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["firm"]["rows"], 0)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        self.assertIn("No firm history to read", text)
+        self.assertIn("No plan yet", text)
+
+    def test_collect_puts_it_under_the_flags_and_the_switch_turns_it_off(self):
+        self.plan()
+        self.firm([100.0 * i for i in range(40)])
+        ev = self._collect()
+        self.assertNotIn("error", ev["northstar"])
+        with open(os.path.join(self.review, self.END.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertLess(md.index("## 0. Flags"), md.index("## 0b. The north star"))
+        self.assertLess(md.index("## 0b. The north star"), md.index("## 1. Scorecard"))
+        self.assertIn("Now **2.00x** of it", md)
+        self.assertIn("| Edge | one engine | many engines | 1/2 | E2 second [todo] due 2026-12-08 **overdue: E2** |", md)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_NORTHSTAR": "0"}):
+            ev = self._collect()
+        self.assertNotIn("northstar", ev)
+
+    def test_steps_file_as_northstar_items_and_lead_the_email_without_taking_a_card(self):
+        self.plan()
+        self.firm([100.0 * i for i in range(40)])
+        res, (subject, page, text, _) = self._build({"verdict": "ok", "findings": [
+            {"fingerprint": "ops:a", "kind": "ops", "severity": "P1", "title": "a", "decision_needed": True,
+             "email": {"headline": "The sync is stuck"}}],
+            "northstar": [{"fingerprint": "northstar:firm-loss-limit", "title": "a firm-wide loss limit",
+                           "workstream": "risk", "milestone": "R1",
+                           "email": {"headline": "Add one loss limit across every bot", "why": "each bot stops alone",
+                                     "fix": "a daily firm drawdown stop", "value": "caps a bad day"}}]})
+        iid = res["ids"]["northstar-firm-loss-limit"]
+        it = rv.ledger_state()[iid]
+        self.assertEqual((it["kind"], it["status"], it["workstream"], it["milestone"]),
+                         ("northstar", "proposed", "risk", "R1"))
+        self.assertIn("1 needs your OK", subject)              # the step is not one of the 3 cards
+        self.assertIn("Add one loss limit across every bot", page)
+        self.assertIn(f"do {iid}", page)
+        self.assertLess(page.index("The gap is capacity"), page.index("Needs your OK"))
+        self.assertEqual(page.count("The gap is capacity"), 1)  # not again among review.md's sections
+        self.assertLess(page.index("Add one loss limit"), page.index("The sync is stuck"))
+        self.assertIn("THE NORTH STAR: 100X THE FIRM'S PROFIT", text)
+        self.assertIn("2.00x of the baseline", text)
+        self.assertIn(f'Do it: text "do {iid}"', text)
+        # the next day it waits in the block's backlog, not in "Still waiting on you"
+        ctx = sr.load_ctx(self.END + timedelta(days=1))
+        self.assertEqual([b["id"] for b in ctx["northstar_backlog"]], [iid])
+        self.assertNotIn(iid, [w["id"] for w in ctx["waiting"]])
+
+    def test_a_day_without_a_step_or_a_gap_review_says_so(self):
+        self.plan()
+        self.firm([100.0 * i for i in range(40)])
+        _, (_, page, text, _) = self._build({"verdict": "ok", "findings": []}, review_md="# V\n\n## What happened\n- x\n")
+        self.assertIn("The review set no step toward the north star today.", page)
+        self.assertIn("The review wrote no gap review today.", page)
+        self.assertIn("The review set no step toward the north star today.", text)
+
+    def test_milestones_move_once_and_count_as_progress(self):
+        self.plan()
+        self.firm([100.0 * i for i in range(40)])
+        d = os.path.join(self.review, self.END.isoformat())
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "findings.json"), "w") as fh:
+            json.dump({"verdict": "v", "northstar_milestones": [
+                {"workstream": "edge", "milestone": "E2", "status": "done", "note": "shipped abc123"},
+                {"workstream": "risk", "milestone": "R2", "title": "a stress test", "status": "in_progress",
+                 "due": "2026-12-20"},
+                {"workstream": "nope", "milestone": "X1", "status": "done"},
+                {"workstream": "risk", "milestone": "R1", "status": "finished"},
+                {"workstream": "risk", "milestone": "R9", "status": "todo"},
+                {"workstream": "edge", "now": "two engines"}]}, fh)
+        res = rv.ledger_ingest(self.END)["northstar"]
+        self.assertEqual((res["updated"], res["added"], len(res["rejected"])), (["edge/E2", "edge"], ["risk/R2"], 3))
+        rv.ledger_ingest(self.END)                           # a second ingest moves nothing twice
+        self.assertEqual(len(list(rv._iter_jsonl(rv.northstar_log_path()))), 3)
+        plan = rv._load_json(rv.northstar_path())
+        e2 = plan["workstreams"][0]["milestones"][1]
+        self.assertEqual((e2["status"], e2["done_on"], e2["note"]), ("done", "2026-12-10", "shipped abc123"))
+        self.assertEqual(plan["workstreams"][0]["now"], "two engines")
+        r2 = plan["workstreams"][1]["milestones"][1]
+        self.assertEqual((r2["id"], r2["status"], r2["due"]), ("R2", "in_progress", "2026-12-20"))
+        st = rv.sec_northstar(self.END, {})["steps"]
+        self.assertEqual((st["last_forward"], st["stalled"]), ("2026-12-10", False))
+        self.assertEqual(sorted(st["moved_1d"]), ["edge/E2 done", "risk/R2 in_progress"])
+
+    def test_milestones_without_a_plan_are_rejected_not_lost(self):
+        d = os.path.join(self.review, self.END.isoformat())
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "findings.json"), "w") as fh:
+            json.dump({"northstar_milestones": [{"workstream": "edge", "milestone": "E1", "status": "done"}]}, fh)
+        res = rv.ledger_ingest(self.END)["northstar"]
+        self.assertEqual(res["rejected"][0]["why"], "no moat/northstar.json plan to update")
+        self.assertFalse(os.path.exists(rv.northstar_log_path()))
+
+    def test_two_days_without_a_step_forward_is_said_plainly(self):
+        self.plan(created="2026-12-07")
+        self.firm([100.0 * i for i in range(40)])
+        st = rv.sec_northstar(self.END, {})["steps"]
+        self.assertEqual((st["stalled"], st["plan_age_days"], st["days_since"]), (True, 3, None))
+        rv.ledger_append({"op": "create", "id": "R-261209-01", "day": "2026-12-09", "first_seen": "2026-12-09",
+                          "status": "approved", "kind": "northstar", "fingerprint": "northstar-x", "title": "x",
+                          "workstream": "risk"})
+        rv.ledger_append({"op": "ship", "id": "R-261209-01", "ref": "abc", "at": "2026-12-09T20:00:00Z"})
+        st = rv.sec_northstar(self.END, {})["steps"]
+        self.assertEqual((st["stalled"], st["days_since"]), (False, 1))
+        self.assertEqual(st["set_yesterday"], [{"id": "R-261209-01", "title": "x", "status": "shipped",
+                                                "workstream": "risk"}])
+
+    def test_the_numbers_show_even_when_the_analysis_did_not_run(self):
+        self.plan(created="2026-12-07")
+        self.firm([100.0 * i for i in range(40)])
+        self._collect()
+        subject, page, text, _ = sr.build(self.END)          # no review.md: the fallback email
+        self.assertIn("analysis did not run", subject)
+        self.assertIn("2.00x", page)
+        self.assertIn("No step forward for 3 days.", page)
+        self.assertNotIn("set no step toward the north star", page)   # the analysis did not run: not its miss
+        self.assertIn("NO STEP FORWARD FOR 3 DAYS.", text)
+
+
 if __name__ == "__main__":
     unittest.main()
