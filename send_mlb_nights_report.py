@@ -1017,9 +1017,18 @@ def idea_status(series: Iterable[str]) -> Tuple[Dict[str, dict], bool]:
 def why_not_added(b: dict, bar: dict, idea: Optional[dict] = None, ledger_read: bool = True) -> str:
     """What kept a scored night block out of the family, in words. A passing
     one says what the review did with it (the ledger, `idea`): offered and
-    waiting on your yes, answered, or not offered."""
+    waiting on your yes, answered, or not offered. What stops the series BY
+    DAY is a note, not the reason (Jack 2026-12-06: "evaluate markets only
+    based on their night time behaviors, be open to all markets even if
+    they're normally blocked"): the bot's NIGHT_OPEN lets a member stand
+    outside its day blocks."""
+    why = _why_not_added(b, bar, idea, ledger_read)
     if b.get("stop"):
-        return f"stopped: {b['stop']}"
+        why += f" (by day: {b['stop']}; a night member stands outside the day blocks)"
+    return why
+
+
+def _why_not_added(b: dict, bar: dict, idea: Optional[dict], ledger_read: bool) -> str:
     if b.get("veto"):
         return f"vetoed: {b['veto']}"
     if b.get("passes"):
@@ -1053,11 +1062,18 @@ def why_not_added(b: dict, bar: dict, idea: Optional[dict] = None, ledger_read: 
     return "fails: " + "; ".join(fails) if fails else "fails the bar"
 
 
-def _own_cell(own) -> str:
+def _own_cell(own, all_day=None) -> str:
+    """Our record in the night hours (the scan's own_block_history: "hours"
+    set, since 2026-12-06), with the all-day one as a small line; an older
+    scan's row carries the all-day record alone."""
+    day = (_small(f"all day: {all_day['days']} days, {usd(_num(all_day.get('net')))}")
+           if isinstance(all_day, dict) and all_day.get("days") else "")
     if not isinstance(own, dict) or not own.get("days"):
-        return "never quoted"
-    return (f"quoted {own['days']} days ({own.get('first')} to {own.get('last')}): {usd(_num(own.get('net')))}"
-            + _small(f"rewards {usd(_num(own.get('rew')), False)}, trading {usd(_num(own.get('pnl')))}"))
+        return ("never quoted at night" + day) if day else "never quoted"
+    unit = f"nights {own['hours']}" if own.get("hours") else "days"
+    return (f"quoted {own['days']} {unit} ({own.get('first')} to {own.get('last')}): {usd(_num(own.get('net')))}"
+            + _small(f"rewards {usd(_num(own.get('rew')), False)}, trading {usd(_num(own.get('pnl')))}")
+            + day)
 
 
 def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, dict]] = None,
@@ -1255,7 +1271,7 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
                       f'<b>{_col(_num(r.get("net")))}</b>',
                       (f'{_col(_num(r.get("net_total")))}' + _small(f'{int(_num(r.get("windows_left")))} nights left'))
                       if r.get("windows_left") is not None else "-",
-                      _own_cell(r.get("own"))]
+                      _own_cell(r.get("own"), r.get("own_all_day"))]
                      for r in crow[:MAX_ROWS]]
             h.append(_tbl(["series", "why not added", "a night if added: rewards / trading / net (modelled)",
                            "over the nights left", "our record (measured)"], crows))

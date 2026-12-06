@@ -445,6 +445,10 @@ class TestConsidered(_Base):
                 self.block("KXLUV", veto="we quoted it 15 days (2026-07-28 to 2026-10-03): net -12.00",
                            own={"days": 15, "first": "2026-07-28", "last": "2026-10-03", "rew": 58.56,
                                 "pnl": -70.56, "net": -12.0}),
+                self.block("KXNIGHTREC", own={"days": 4, "first": "2026-11-01", "last": "2026-11-04",
+                                              "rew": 9.0, "pnl": -2.0, "net": 7.0, "hours": "00-07 ET"},
+                           own_all_day={"days": 20, "net": -50.0}),
+                self.block("KXDAYONLY", own=None, own_all_day={"days": 6, "net": -8.0}),
                 self.block("KXTINYNIGHT", passes=False, prize=0.8, net=0.7,
                            bar={"rewards": False, "quiet": True, "live": True, "data": False}, contracts_day=40.0),
                 self.block("KXMLBNEXTTEAM")]                       # in the family tonight: left out
@@ -479,12 +483,18 @@ class TestConsidered(_Base):
                          "passes the bar (the review's ledger could not be read to say whether it was offered)")
         self.assertEqual(got["KXNOISY"], "fails: news lands at night: 5.0 jumps of 15c+ per 1,000 market-hours, "
                                          "5.0 the rest of the day")
-        self.assertEqual(got["KXCPICOREYOY"], 'stopped: Jack 2026-11-11: "stop quoting CPI" (4a2d4eb)')
+        # a day stop is a note: the night family stands outside it (Jack 2026-12-06)
+        self.assertEqual(got["KXCPICOREYOY"], 'passes the bar, but the review has not offered it (by day: Jack '
+                                              '2026-11-11: "stop quoting CPI" (4a2d4eb); a night member stands '
+                                              'outside the day blocks)')
         self.assertTrue(got["KXLUV"].startswith("vetoed: we quoted it 15 days"))
         self.assertEqual(got["KXTINYNIGHT"], "fails: rewards under $2 a night; too little tape: 40 contracts a "
                                              "day in the night")
         self.assertIn("$3.90 / ", page)                          # a night's modelled rewards
-        self.assertIn("quoted 15 days (2026-07-28 to 2026-10-03): -$12.00", page)
+        self.assertIn("quoted 15 days (2026-07-28 to 2026-10-03): -$12.00", page)     # an older scan's row
+        self.assertIn("quoted 4 nights 00-07 ET (2026-11-01 to 2026-11-04): +$7.00", page)
+        self.assertIn("all day: 20 days, -$50.00", page)
+        self.assertIn("never quoted at night", page)
         self.assertIn("KXGOOD: passes the bar: offered as R-261127-09 (2026-11-27), waiting on your yes; a night "
                       "if added: rewards $3.90, trading -$0.10, net +$3.80 (modelled)", text)
         self.assertIn("passes the bar, but the review has not offered it", page)

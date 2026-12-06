@@ -56,7 +56,11 @@ looks for the same move every day and scores each candidate honestly:
            days and it lost (the day archive: MEASURED beats the model), or
            when the unquoted scan passes it because a live feed settles it
            (the feed's watchers price it first; the tape's average maker
-           does not show that). The scan's ADD calls go to "enroll" (all day,
+           does not show that). A 00-07 ET block reads NIGHT evidence only
+           (Jack 2026-12-06): its veto is our own record inside those hours
+           (own_block_history: modelled rewards by hour, fills marked to
+           date) over OWN_VETO_DAYS+ nights; the all-day record rides along
+           as "own_all_day" and the live-feed call is not read. The scan's ADD calls go to "enroll" (all day,
            the review's missed-markets step), not to a window.
   STOPS    every block says what stopped its series, if anything (R-261127-06:
            on 11/27 six of ten passes were CPI, stopped by Jack on 11/11):
@@ -70,7 +74,9 @@ looks for the same move every day and scores each candidate honestly:
            notes on the series (bot_rejections: DDR5's 9/02 rejection lived
            only in a code note, so the 12/02 review offered it as undecided).
 A pass in the 00-07 ET block needs no code: the series joins the night family
-(IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1). Another block needs a new
+(IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1), and a blocked or stopped one
+too: the bot's NIGHT_OPEN (2026-12-06) lets a live member stand outside its day
+blocks, so a stop line is information for Jack's call, not a bar. Another block needs a new
 quote-window family in incentive_mm.py.
 EVERY 00-07 block scored, pass or fail, is also kept whole in ideas.json
 "night_blocks" (with "night_pool": the pool behind it), for the nights
@@ -91,6 +97,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import glob
 import json
 import math
 import os
@@ -652,6 +659,137 @@ def veto(row: dict, own: Optional[dict]) -> Optional[str]:
     return None
 
 
+# ---- our own record inside a block's hours (2026-12-06) ------------------------------
+#
+# Jack 2026-12-06: "evaluate markets only based on their night time behaviors, be open to
+# all markets even if they're normally blocked given nighttime is different". A night
+# block's veto reads our own record INSIDE its hours alone, never the all-day one (the
+# all-day record stays on the row as "own_all_day", for reading):
+#   rewards  our modelled accrual in those hours (reward_est_hourly_cache.json in the
+#            status dir: market -> UTC hour -> $, imm_reward_recon's), before any floor;
+#   trading  our fills in those hours (fills_*.jsonl, from 2026-09-06; every fill the
+#            logger kept is the bot's own), each marked to its market's newest day-archive
+#            end mark (mk1: the settlement once settled); a market with no mark is left
+#            out of the P&L and counted as "unmarked".
+# A night is a day: an ET date with rewards or fills inside the hours. The live-feed
+# veto rests on the all-day scan's call, so a night block does not take it; the live
+# source still shows in its stop line. Every block is information on Jack's call: the
+# bot's NIGHT_OPEN admits a family member whatever its day blocks.
+
+
+def _archive_marks(tickers: set) -> Dict[str, float]:
+    """ticker -> its newest end mark in cents (the day archive's mk1)."""
+    adir = os.path.join(CACHE_DIR, "day_archive")
+    out: Dict[str, float] = {}
+    try:
+        names = sorted((n for n in os.listdir(adir) if n.endswith(".json")), reverse=True)
+    except OSError:
+        return out
+    left = set(tickers)
+    for n in names:
+        if not left:
+            break
+        try:
+            with open(os.path.join(adir, n), encoding="utf-8") as fh:
+                b = json.load(fh)
+            f = list(b.get("f") or [])
+            im = f.index("mk1")
+        except (OSError, ValueError, AttributeError):
+            continue
+        for t, row in (b.get("m") or {}).items():
+            if t in left and isinstance(row, list) and len(row) > im and row[im] is not None:
+                out[t] = _f(row[im])
+                left.discard(t)
+    return out
+
+
+def own_block_history(series: set, block: Tuple[str, int, int], status_dir: str) -> Dict[str, dict]:
+    """Our own record on each series inside the block's ET hours only (see above):
+    {"days" (nights), "first", "last", "rew", "pnl", "net", "fills", "contracts",
+    "unmarked", "hours"}; a series we never quoted in those hours is left out."""
+    _name, h0, h1 = block
+    hours = f"{h0:02d}-{h1:02d} ET"
+
+    def inside(ts: float) -> Optional[str]:
+        et = datetime.fromtimestamp(ts, timezone.utc).astimezone(ET)
+        return et.date().isoformat() if h0 <= et.hour < h1 else None
+
+    rew: Dict[Tuple[str, int], float] = {}
+    try:
+        with open(os.path.join(status_dir, "reward_est_hourly_cache.json"), encoding="utf-8") as fh:
+            cache = json.load(fh)
+    except (OSError, ValueError):
+        cache = {}
+    for v in (cache.values() if isinstance(cache, dict) else ()):
+        for t, hrs in ((v or {}).get("markets") or {}).items() if isinstance(v, dict) else ():
+            if t.split("-")[0] in series and isinstance(hrs, dict):
+                for h, x in hrs.items():
+                    try:
+                        rew[(t, int(h))] = _f(x)
+                    except (TypeError, ValueError):
+                        continue
+    out: Dict[str, dict] = {}
+    days: Dict[str, set] = defaultdict(set)
+
+    def slot(s: str) -> dict:
+        return out.setdefault(s, {"days": 0, "first": None, "last": None, "rew": 0.0, "pnl": 0.0,
+                                  "fills": 0, "contracts": 0.0, "unmarked": 0, "hours": hours})
+    for (t, h), x in rew.items():
+        d = inside(h * 3600 + 1800)
+        if d is not None and x > 0:
+            s = t.split("-")[0]
+            slot(s)["rew"] += x
+            days[s].add(d)
+    fills = []
+    for path in sorted(glob.glob(os.path.join(status_dir, "fills_*.jsonl"))):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    t = str(r.get("ticker") or "")
+                    s = str(r.get("series") or t.split("-")[0])
+                    if s not in series or "pos_after" not in r:
+                        continue
+                    d = inside(_f(r.get("ts")))
+                    if d is not None:
+                        fills.append((s, t, d, _f(r.get("pos_after")) - _f(r.get("pos_before")),
+                                      _f(r.get("yes_price_cents"))))
+        except OSError:
+            continue
+    marks = _archive_marks({f[1] for f in fills})
+    for s, t, d, dq, px in fills:
+        o = slot(s)
+        o["fills"] += 1
+        o["contracts"] += abs(dq)
+        days[s].add(d)
+        if t in marks:
+            o["pnl"] += dq * (marks[t] - px) / 100.0
+        else:
+            o["unmarked"] += 1
+    for s, o in out.items():
+        ds = sorted(days[s])
+        o["days"] = len(ds)
+        o["first"], o["last"] = (ds[0], ds[-1]) if ds else (None, None)
+        o["rew"], o["pnl"] = round(o["rew"], 2), round(o["pnl"], 2)
+        o["net"] = round(o["rew"] + o["pnl"], 2)
+        o["contracts"] = round(o["contracts"], 2)
+    return out
+
+
+def veto_block(own: Optional[dict]) -> Optional[str]:
+    """A night block's veto: we quoted the series OWN_VETO_DAYS+ nights inside the block's
+    hours and it lost there (rewards modelled, fills marked). The day's record and the
+    live-feed call are not read (Jack 2026-12-06: night evidence only)."""
+    if own and own.get("days", 0) >= OWN_VETO_DAYS and own.get("net", 0.0) < 0:
+        return (f"we quoted it {own['days']} nights {own.get('hours', '')} ({own['first']} to {own['last']}): "
+                f"net {own['net']:+.2f} (rewards {own['rew']:+.2f} modelled, trading {own['pnl']:+.2f} on "
+                f"{own['fills']} fills marked to date)")
+    return None
+
+
 # ---- stops: the bot's own block, and Jack's dated word --------------------------
 #
 # 11/27 (R-261127-06): six of the ten blocks that passed were CPI markets, which
@@ -911,7 +1049,8 @@ def _reads_used() -> int:
 
 NIGHT_ROW_KEYS = ("series", "title", "fam", "why_not_quoted", "call", "call_why", "passes", "bar", "veto",
                   "stop", "enroll_instead", "prize", "trading", "net", "net_total", "windows_left", "period_end",
-                  "p", "q", "thin", "events", "jumps", "contracts_day", "fills_day", "own", "n", "pool", "x3")
+                  "p", "q", "thin", "events", "jumps", "contracts_day", "fills_day", "own", "own_all_day", "n",
+                  "pool", "x3")
 
 
 def night_row(sc: dict, offered: bool) -> dict:
@@ -1019,9 +1158,18 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
         sc["q"] = q
         sc["confident"] = q is not None and q <= Q_MAX
     own = own_history({sc["series"] for sc in scored})
+    # a night block is judged on our own record in its hours alone (Jack 2026-12-06)
+    night_def = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
+    own_night = own_block_history({sc["series"] for sc in scored if sc["block"] == NIGHT_BLOCK},
+                                  night_def, status_dir or STATUS_DIR)
     for sc in scored:
-        sc["own"] = own.get(sc["series"])
-        sc["veto"] = veto(rows[sc["series"]], sc["own"])
+        if sc["block"] == NIGHT_BLOCK:
+            sc["own"] = own_night.get(sc["series"])
+            sc["own_all_day"] = own.get(sc["series"])
+            sc["veto"] = veto_block(sc["own"])
+        else:
+            sc["own"] = own.get(sc["series"])
+            sc["veto"] = veto(rows[sc["series"]], sc["own"])
         sc["enroll_instead"] = sc["call"] in ("ADD", "ADD WITH CARE")
     # what stopped each series, if anything (R-261127-06): only when there is a
     # block to show, so a run with nothing scored reads no git and no bot source

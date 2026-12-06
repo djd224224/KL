@@ -188,6 +188,11 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 - **Start from evidence section 15** (imm_ideas.py). It lists four things: the blocks that pass Jack's permissive bar; the vetoed ones; the series the scan says to enroll all day (step 5's job, not a window); and the near misses.
   - Every number there is MODELLED except "our own record" (the day archive, MEASURED).
   - Its rewards are an upper bound. The floor check takes the average market, while the bot decides market by market.
+- **A 00-07 ET block is judged on NIGHT evidence only** (Jack 2026-12-06: "evaluate markets only based on their night time behaviors, be open to all markets even if they're normally blocked given nighttime is different"):
+  - Its veto is our own record inside 00-07 ET (imm_ideas.own_block_history: rewards MODELLED by hour from reward_est_hourly_cache.json, our fills in those hours MEASURED, marked to date) over 3+ nights. The all-day record rides along as `own_all_day`, for reading only, and the live-feed veto is not read at night.
+  - A day block is not a bar. The bot's NIGHT_OPEN (ebda2e2) lets a live night member stand outside every day block: blocklist cuts, company-KPI, Carbon Arc family, name patterns, ended pilots, FREEZE_SERIES. Only another bot's book (crypto fleet monthly/annual, the high bot's KXHIGH, the cloud mention bots, GPU rental), a strike leg that pays nothing and ENS skips stay blocked. Still name the day stop in one line, so Jack sees what he opens at night.
+  - A member keeps its own blackout inside the window (NIGHT_INNER_BLACKOUT): the gas monthly's AAA print, 03:05-04:00 ET. If a candidate has a known release inside 00-07 ET that its series override does not black out, say so: the night tape's jumps carry it.
+  - Read a family's night total before offering one of its members on a few fills each. On 12/06 the 17 Carbon Arc *POS series at night came to rewards +$497 (modelled) against trading -$530 (about -14c/ct): 7 lost, 10 made money, on 1-16 fills each. Per-member wins of that size are noise.
 - **Check each candidate before offering it.** These are the 11/27 lessons, when the night test overstated 17 series about 4x:
   1. **The floor, by the bot itself.** If today's selection_snapshot has rows for the series (the bot weighs it), read their decisions and projected_total. "payout_floor" on most markets kills the idea. With no rows, say that the floor is the model's and that the pilot's first night is the check.
   2. **Why it is not quoted.** Read the scan's call and why, the reason, the "Standing decisions" in history.md, and `git log --grep <series>`. A deliberate block (Jack's stop, an ended pilot, a code blocklist) is re-opened only with what changed, in one line.
@@ -196,8 +201,8 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
      - "No dated decision" does not mean nobody decided: the bot has block rules the column cannot name (prefixes, company KPIs, Carbon Arc families). Check git log by hand before calling it an oversight.
   3. **The tape.** Give the events (THIN under 3), the worst mark-out and its settled part, the window's jumps against the rest of the day, and q.
      - A THIN idea is only a pilot to learn. Say so, and give the loss that ends it.
-     - A live feed that settles the market is vetoed: its watchers price it first.
-  4. **Our own record.** If we quoted the series before, that record outranks the tape: it is a measurement.
+     - A live feed that settles the market is vetoed in a DAY block: its watchers price it first. A night block is judged on its night tape (the window's jumps), and the live source shows in its stop line.
+  4. **Our own record.** If we quoted the series before, that record outranks the tape: it is a measurement. For a night block it is the night record alone (above).
 - **The quoted windows** (section 15's second half, imm_quoted_windows.py) look the other way: the groups the bot already quotes, block by block over 28 days, our own fills marked to date (MEASURED at the last trade) against the hours' rewards (MODELLED). This is how the RCP weekly's 08-12 ET stand-down (d4d28c2) was found by hand on 11/26.
   - **Only paying hours count** (11/28). At a $0 pool the bot is closing inventory: unwinds, or what rests after a program ended. That resting and those fills are left out of the tests and reported on the "left out" line, and a group is quoted now only when it rested on a paying pool in the last 2 days. On the 11/26 dry run the one STAND DOWN, Carbon Arc *POS mornings, was a family that had paid $0 since 11/12, while the bot rested breakeven unwinds there until 11/25. Before offering any call, read the group's pool history in moat/hourly/.
   - **What it calls:**
@@ -225,7 +230,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - Until 11/30 the cap was 2 a day, and the scan kept 10. On 11/28 its 10 (cut at the cap) held four night blocks. The review offered core CPI and KXTRUMPADMINLEAVE; KXCPIYOY (+$24 over its nights) and KXLUTNICKOUT (+$12) were never put to Jack.
   - An idea you drop after the checks still shows. The nights email lists every scored night block with the ledger's status: offered, answered, or not offered. So say in "Trading ideas" why you dropped it.
   - Each plan is a pilot that a fresh Claude can run: the window and size, the stops, the readout that judges it, the kill switch and the revert.
-  - A 00-07 ET pass joins the night family: IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1, then restart_imm.ps1 -Task (Jack's call). It takes the family's shared $100/day halt, its stop file and its end date.
+  - A 00-07 ET pass joins the night family: IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1, then restart_imm.ps1 -Task (Jack's call). It takes the family's shared $100/day halt, its stop file and its end date. A blocked series joins the same way: no code (NIGHT_OPEN).
   - Any other window needs a quote-window family in incentive_mm.py: say so, and size the work.
 - **None worth it?** Say so in "Trading ideas", with the best near miss and what would make it pass. Never pad.
 - **Never offer an idea twice.** Section 15 lists the open ideas in the ledger. Re-raise one only with new facts (reuse its fingerprint), and a "no R-..." stands.
