@@ -1868,6 +1868,28 @@ class RegistryTests(Base):
         self.assertFalse(rv._registry_due(it, self.S + timedelta(days=13)))
         self.assertTrue(rv._registry_due(it, self.S + timedelta(days=14)))
 
+    def test_an_expected_move_in_dollars_is_kept_for_section_14(self):
+        # R-261205-10: the allocation gate reads this number, never the prose
+        self._seed()
+        self._sec()
+        res = rv.registry_ingest(self.S, [{"sha": self.k1, "expect": "KXAA net up ~$20/day", "expect_usd_day": 20},
+                                          {"sha": self.k3, "expect_usd_day": "about 20"}])
+        self.assertEqual(res["scoped"], [self.k1])
+        self.assertEqual([r["why"] for r in res["rejected"]], ["expect_usd_day must be a number ($/day)"])
+        st = rv.registry_state()
+        self.assertEqual((st[self.k1]["expect_usd_day"], st[self.k1]["expect"]), (20.0, "KXAA net up ~$20/day"))
+        self.assertNotIn("expect_usd_day", st[self.k3])
+        # a later scope with no number keeps it; the CLI writes one, a size either way
+        rv.registry_ingest(self.S, [{"sha": self.k1, "metric": "rew"}])
+        self.assertEqual(rv.registry_state()[self.k1]["expect_usd_day"], 20.0)
+        self.assertEqual(rv.main(["changes", "scope", self.k3, "--expect-usd-day", "-7.5"]), 0)
+        self.assertEqual(rv.registry_state()[self.k3]["expect_usd_day"], 7.5)
+        for bad in (["--expect-usd-day", "nan"], []):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                rv.main(["changes", "scope", self.k3] + bad)
+        self.assertEqual((rv.usd_day(True), rv.usd_day("x"), rv.usd_day(float("inf")), rv.usd_day("-3.456")),
+                         (None, None, None, 3.46))
+
     def test_confounds_and_early_warning(self):
         self._seed()
         # a second change on KXAA three days after the first, and one that is crashing now
@@ -3048,6 +3070,38 @@ class EmailTests(Base):
         self.assertIn("nass_cattle", by["release-calendar"]["status"])
         self.assertEqual(by["release-calendar"]["fp"], "ops-release-calendar-feeds-without-dates")
         self.assertFalse(by["shard-cash-1"]["open"])
+        self.assertIn("back over its floor, or retired", by["shard-cash-1"]["status"])   # 12/06
+
+    def test_the_release_calendar_reads_waiting_and_closed_reports(self):
+        # R-261124-18 (12/06): the watch keeps a closed report against a flap and marks one
+        # waiting on its publisher; neither needs action, and a "new:" series notice is no report
+        s, e = rv.et_bounds(DAY)
+        h, now = self.H, e + 4.5 * self.H
+        rows = [_box(s + k * 2 * h, "IMM-WATCH release calendar: 2 report(s) with no upcoming date")
+                for k in range(1, 3)]
+
+        def rel(items):
+            self.states(shard_open=False, release_items=items)
+            em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+            return {b["key"]: b for b in em["box"]}["release-calendar"], em
+
+        b, em = rel({"src:nass_cattle": {"first": 1.0, "waiting": "2026-12-04"},
+                     "src:eia_qcr": {"first": 1.0, "waiting": "2026-11-24"},
+                     "src:nass_milk": {"first": 1.0, "sent": 1.0, "closed": 2.0},
+                     "new:KXFOO": {"first": 1.0, "sent": 1.0}})
+        self.assertFalse(b["open"])
+        self.assertTrue(b["status"].startswith("waiting: 2 report(s)"), b["status"])
+        self.assertIn("eia_qcr, nass_cattle;", b["status"])
+        self.assertNotIn("nass_milk", b["status"])
+        self.assertNotIn("KXFOO", b["status"])
+        self.assertNotIn("ops-release-calendar-feeds-without-dates", [x["fp"] for x in em["needs"]])
+        b, _em = rel({"src:nass_cattle": {"first": 1.0, "waiting": "2026-12-04"}, "src:eia_qcr": {"first": 1.0}})
+        self.assertTrue(b["open"])
+        self.assertIn("2 report(s) still have no upcoming date: eia_qcr, nass_cattle (1 of them waiting "
+                      "on a publisher)", b["status"])
+        b, _em = rel({"src:nass_milk": {"first": 1.0, "sent": 1.0, "closed": 2.0}, "new:KXFOO": {"first": 1.0}})
+        self.assertFalse(b["open"])
+        self.assertTrue(b["status"].startswith("cleared"), b["status"])
 
     def test_an_alert_with_no_state_is_open_while_it_keeps_firing(self):
         s, e = rv.et_bounds(DAY)

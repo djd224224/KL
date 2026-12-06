@@ -72,6 +72,7 @@ falling back to HKCU\Environment (Task Scheduler's stripped env).
 """
 
 import argparse
+import contextlib
 import glob
 import json
 import os
@@ -214,6 +215,27 @@ def ticker_day_over(t: str, now_utc: datetime) -> bool:
     return td is not None and now_utc >= td + timedelta(hours=24)
 
 
+@contextlib.contextmanager
+def _no_release_map_write():
+    """imm.save_release_pause_map off for the block. Only the live bot writes
+    release_pause_map.json, the release pause's {series: reports} map, which
+    the family watch's pass 6 (imm_release_calendar) reads as the reports in
+    use. apply_series_cutoff_adjustments maps each series it meets and saves
+    the map, so every build_meta here -- the family watch at :20/:50, the
+    dashboard, the gap, upcoming and unquoted scans, the nights picks --
+    replaced the bot's map (47 series in its 12/05 log) with this process's
+    handful (4 at 13:58Z 12/06); pass 6
+    saw reports leave and come back, and each return was emailed as NEW (13
+    a day, R-261124-18, 2026-12-06). The bot's own CONFIG_GAPS_FILE has the
+    same rule (_CONFIG_GAPS_WRITE). The in-memory map still fills."""
+    saved = imm.save_release_pause_map
+    imm.save_release_pause_map = lambda: None
+    try:
+        yield
+    finally:
+        imm.save_release_pause_map = saved
+
+
 def build_meta(bot, t: str, info: dict, m: dict, now_utc: datetime):
     """Mirror of refresh_universe's MarketMeta construction (incentive_mm.py)
     — same cutoff resolution (close-anchored override / resolver / occurrence
@@ -244,9 +266,10 @@ def build_meta(bot, t: str, info: dict, m: dict, now_utc: datetime):
                 event_ticker, imm.parse_iso_utc(m.get("occurrence_datetime", "")),
                 imm.parse_iso_utc(m.get("expected_expiration_time", "")))
     why = []
-    cutoff = imm.apply_series_cutoff_adjustments(series, event_ticker, cutoff,
-                                                 close_time=close_time,
-                                                 market=m, moved_by=why)
+    with _no_release_map_write():                # only the live bot writes the map
+        cutoff = imm.apply_series_cutoff_adjustments(series, event_ticker, cutoff,
+                                                     close_time=close_time,
+                                                     market=m, moved_by=why)
     src = imm.cutoff_source_after(src, why, cutoff)
     if imm.scan_universe_reason(t) is None:
         # open-scan candidates: the report-month rule for month-named

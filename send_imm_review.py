@@ -844,10 +844,17 @@ def health_checks(ev: dict) -> List[Tuple[str, str]]:
             out.append(("Model scorecard accumulating", "gray"))
     al = ev.get("allocation") or {}
     if al and not al.get("error"):   # where the next dollar of size goes (imm_allocation.py)
-        ps = al.get("proposals") or []
+        ps, hs = al.get("proposals") or [], al.get("holdouts") or []
+        hn = f"{len(hs)} add holdout{'s' if len(hs) != 1 else ''}"     # R-261205-10
         if ps:
             out.append((f"Allocation: {len(ps)} move{'s' if len(ps) != 1 else ''}, "
-                        f"+${sum(rv._f(p.get('p50')) for p in ps):,.0f}/day modelled", "green"))
+                        f"+${sum(rv._f(p.get('p50')) for p in ps):,.0f}/day modelled"
+                        + (f"; {hn}" if hs else ""), "green"))
+        elif hs:
+            ex = al.get("experiment")
+            out.append((f"Allocation: no plain move; {hn} ({hs[0]['family']} first, the whole step "
+                        f"+${rv._f(hs[0].get('p50')):,.0f}/day modelled)"
+                        + (f"; {ex['family']} add experiment" if ex else ""), "gray"))
         elif al.get("experiment"):
             out.append((f"Allocation: no move clears the bar; {al['experiment']['family']} add experiment",
                         "gray"))

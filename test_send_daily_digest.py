@@ -20,6 +20,7 @@ import os
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
+from unittest import mock
 
 from merge_kalshi_archive import CSV_COLUMNS
 
@@ -413,8 +414,12 @@ class DriversTests(_DigestTest):
                 "2026-10-09": {"cumulative": -1129.27}, "2026-10-10": {"fleet": 1.0},
                 "2026-10-11": {"cumulative": 5.0}}
         s = self.dd.chart_series(hist, date(2026, 10, 11), 7.5)
-        self.assertEqual(s, [(date(2026, 10, 8), -1202.17), (date(2026, 10, 9), -1129.27),
-                             (date(2026, 10, 11), 7.5)])
+        self.assertEqual([(p[0], p[1], p[3], p[4]) for p in s],
+                         [(date(2026, 10, 8), -1202.17, "mid", None),
+                          (date(2026, 10, 9), -1129.27, "mid", None),
+                          (date(2026, 10, 11), 7.5, "mid", None)])
+        self.assertEqual([None if p[2] is None else round(p[2], 2) for p in s],
+                         [None, 72.9, 1136.77])            # each morning's change
         png = self.dd.pnl_chart_png(s)
         self.assertTrue(png.startswith(b"\x89PNG"))
         self.assertIsNone(self.dd.pnl_chart_png(s[:1]))
@@ -593,6 +598,209 @@ class DirectionTests(_DigestTest):
         self.assertIn("over $500", html)
         self.assertIn("over $2,000", html)
         self.assertIn("40% of $1,200", html)                         # all coins -10%: 480 of 1,200
+
+
+class LastTradeTests(_DigestTest):
+    """Jack 2026-12-06, "for crypto -- yes switch to last trade": the
+    portfolio email's Crypto line read +146.26 and this email's d/d -4.29,
+    $149.38 of the gap the same open book priced at the last trade there and
+    at the bots' mid here. Open positions are now valued at the last trade;
+    every morning prices both, and a day never compares two kinds of price."""
+
+    ME = date(2026, 12, 7)          # the switch morning: at the mid, keeps both
+    FIRST = date(2026, 12, 8)       # the first at the last trade
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(self.dd, "MARK_BASIS", "last")
+        p.start()
+        self.addCleanup(p.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def _book(self):
+        # T118000: an 18c-wide 71/89 book, 70c last (mid 80c); T112000: a 42c
+        # print over a 20/28 book (mid 24c); T124000: never traded (mid 32c)
+        return _Client([_m("T118000", "0.7100", "0.8900", "0.7000"),
+                        _m("T112000", "0.2000", "0.2800", "0.4200"),
+                        _m("T124000", "0.3000", "0.3400", "0.0000")],
+                       [{"ticker": f"{EV}-T118000", "position": "-10", "market_exposure_dollars": "3.00"},
+                        {"ticker": f"{EV}-T112000", "position": "5", "market_exposure_dollars": "1.50"},
+                        {"ticker": f"{EV}-T124000", "position": "2", "market_exposure_dollars": "0.60"}])
+
+    def test_every_read_prices_the_book_both_ways(self):
+        lm = self.dd.last_mark
+        self.assertEqual(lm(0.71, 0.89, 0.70), 0.70)
+        self.assertAlmostEqual(lm(0.30, 0.34, 0.0), 0.32)            # never traded: the mid rule
+        self.assertIsNone(lm(0.0, 1.0, 0.0))
+        client = self._book()
+        out = self.dd.event_pnl(client, EV, "mid")
+        # mid: 10 x (1 - .80) - 3.00, 5 x .24 - 1.50, 2 x .32 - .60
+        self.assertAlmostEqual(out["unrealized"], -1.26)
+        self.assertAlmostEqual(out["unrealized_mid"], -1.26)
+        # last: 10 x (1 - .70) - 3.00, 5 x .42 - 1.50, the same .04
+        self.assertAlmostEqual(out["unrealized_last"], 0.64)
+        self.assertAlmostEqual(self.dd.event_pnl(client, EV, "last")["unrealized"], 0.64)
+        self.assertAlmostEqual(self.dd.event_pnl(client, EV)["unrealized"], 0.64)   # MARK_BASIS
+        rows, tot, failed, _quiet, by = self.dd.collect_rows(client, [("BTC", [EV])], "mid")
+        self.assertEqual(failed, [])
+        self.assertAlmostEqual(tot["unrealized"], -1.26)
+        self.assertAlmostEqual(tot["unrealized_last"], 0.64)
+        self.assertAlmostEqual(by["BTC"]["unrealized_mid"], -1.26)
+        self.assertEqual(len(by["BTC"]["legs"]), 3)
+        self.assertAlmostEqual(rows[0][1]["pnl"], 1.50 - 1.26)       # realized + unrealized
+
+    def test_the_switch_waits_for_a_morning_that_kept_both(self):
+        db = self.dd.day_basis
+        legacy = {"2026-12-05": {"cumulative": 1.0}, "2026-12-06": {"cumulative": 2.0}}
+        both = {**legacy, "2026-12-07": {"basis": "mid", "cumulative": 3.0,
+                                         "alt": {"basis": "last", "cumulative": 33.0}}}
+        later = {**both, "2026-12-08": {"basis": "last", "cumulative": 34.0,
+                                        "alt": {"basis": "mid", "cumulative": 4.0}}}
+        self.assertEqual(db({}, self.ME), "last")
+        self.assertEqual(db(legacy, self.ME), "mid")                 # 12/06 kept the mid only
+        self.assertEqual(db(both, self.ME), "mid")                   # today's own entry never counts
+        self.assertEqual(db(both, self.FIRST), "last")
+        self.assertEqual(db(later, date(2026, 12, 9)), "last")
+        with mock.patch.object(self.dd, "MARK_BASIS", "mid"):        # CMM_DIGEST_MARK_BASIS=mid
+            self.assertEqual(db(later, date(2026, 12, 9)), "mid")    # back at once: both kept
+
+    def test_the_d_d_compares_a_book_with_itself_at_the_same_prices(self):
+        with mock.patch.object(self.dd, "PNL_HISTORY_PATH", os.path.join(self.tmp, "pnl.json")):
+            self.dd.record_pnl_history(date(2026, 12, 6), {"fleet": 309.5, "cumulative": -698.0})
+            snap = {"fleet": 300.004, "cumulative": -700.0, "basis": "mid",
+                    "alt": {"basis": "last", "fleet": 450.0, "cumulative": -550.0}}
+            label, d = self.dd.pnl_deltas(self.ME, snap)
+            self.assertEqual((label, sorted(d)), ("d/d", ["cumulative", "fleet"]))
+            self.assertAlmostEqual(d["fleet"], 300.004 - 309.5)
+            self.dd.record_pnl_history(self.ME, snap)
+            self.assertEqual(self.dd.load_pnl_history()["2026-12-07"],
+                             {"fleet": 300.0, "cumulative": -700.0, "basis": "mid",
+                              "alt": {"basis": "last", "fleet": 450.0, "cumulative": -550.0}})
+            # 12/08 at the last trade: against 12/07's book at the last trade
+            label, d = self.dd.pnl_deltas(self.FIRST, {"fleet": 460.0, "cumulative": -540.0,
+                                                        "basis": "last"})
+            self.assertEqual(label, "d/d")
+            self.assertAlmostEqual(d["fleet"], 10.0)
+            self.assertAlmostEqual(d["cumulative"], 10.0)
+            self.assertAlmostEqual(self.dd.pnl_deltas(self.FIRST, {"fleet": 301.0, "basis": "mid"})[1]["fleet"],
+                                   1.0)
+            # prices the morning before never kept: no d/d, never a mixed one
+            self.dd.record_pnl_history(self.ME, {"fleet": 1.0})
+            self.assertEqual(self.dd.pnl_deltas(self.FIRST, {"fleet": 460.0, "basis": "last"}), (None, {}))
+
+    def test_the_cells_keep_both_prices(self):
+        path = os.path.join(self.tmp, "cells.json")
+        self.dd.record_cells_history(self.ME, {"BTC|low": 130.004},
+                                     datetime(2026, 12, 7, 12, tzinfo=timezone.utc), path,
+                                     basis="mid", alt={"basis": "last", "cells": {"BTC|low": 160.006}})
+        got = self.dd.load_cells_history(path)["2026-12-07"]
+        self.assertEqual(got, {"at": "2026-12-07T12:00:00+00:00", "basis": "mid",
+                               "cells": {"BTC|low": 130.0},
+                               "alt": {"basis": "last", "cells": {"BTC|low": 160.01}}})
+        self.assertEqual(self.dd.entry_on(got, "last", "cells"), {"BTC|low": 160.01})
+        self.assertEqual(self.dd.entry_on(got, "mid", "cells"), {"BTC|low": 130.0})
+        self.assertIsNone(self.dd.entry_on({"cells": {}}, "last", "cells"))     # before: the mid only
+
+    def test_the_week_runs_through_the_switch_morning_like_with_like(self):
+        cells_hist = {
+            "2026-12-01": {"at": "2026-12-01T12:00:00+00:00", "cells": _cells(BTC_low=100.0, ETH_low=50.0)},
+            "2026-12-07": {"at": "2026-12-07T12:00:00+00:00", "basis": "mid",
+                           "cells": _cells(BTC_low=130.0, ETH_low=40.0),
+                           "alt": {"basis": "last", "cells": _cells(BTC_low=160.0, ETH_low=45.0)}}}
+        pnl = {"2026-12-01": {"cumulative": 150.0},
+               "2026-12-07": {"basis": "mid", "cumulative": 170.0,
+                              "alt": {"basis": "last", "cumulative": 205.0}}}
+        now = _cells(BTC_low=170.0, ETH_low=44.0)
+        alt = {"basis": "mid", "cells": _cells(BTC_low=135.0, ETH_low=39.0), "cum": 174.0}
+        drv = self.dd.drivers(now, cells_hist, self.FIRST, pnl, 214.0, "last", alt)
+        day, week = drv["day"], drv["week"]
+        self.assertEqual((day["base"], day["via"], day["note"], day["basis"]),
+                         ("2026-12-07", None, None, "last"))
+        self.assertAlmostEqual(day["total"], 9.0)                    # 214 - 205, not 214 - 170
+        self.assertAlmostEqual(day["moves"]["BTC|low"], 10.0)
+        self.assertAlmostEqual(day["moves"]["ETH|low"], -1.0)
+        self.assertEqual((week["base"], week["via"], week["basis"]), ("2026-12-01", "2026-12-07", "last"))
+        self.assertAlmostEqual(week["total"], 29.0)                  # (214 - 205) + (170 - 150)
+        self.assertAlmostEqual(week["moves"]["BTC|low"], 40.0)       # (170 - 160) + (130 - 100)
+        self.assertAlmostEqual(week["moves"]["ETH|low"], -11.0)      # (44 - 45) + (40 - 50)
+        self.assertEqual(self.dd._window_label(week, self.FIRST, 7),
+                         "since the Tue Dec 1 digest; at the bots' mid to the Mon Dec 7 digest, "
+                         "at Kalshi's last trade after it")
+        text = "\n".join(self.dd.drivers_text(drv, self.FIRST, {}, {}, {}))
+        self.assertIn("Past week (since the Tue Dec 1 digest; at the bots' mid to the Mon Dec 7", text)
+        self.assertIn("open positions at Kalshi&#x27;s last trade",
+                      "".join(self.dd.drivers_html(drv, self.FIRST, {}, {}, {})))
+        # no morning kept both (its cells were never written): the window
+        # runs at the mid, this morning's book priced the old way
+        drv = self.dd.drivers(now, {"2026-12-01": cells_hist["2026-12-01"]}, self.FIRST, pnl, 214.0,
+                              "last", alt)
+        self.assertEqual((drv["week"]["basis"], drv["week"]["via"]), ("mid", None))
+        self.assertAlmostEqual(drv["week"]["total"], 24.0)           # 174 - 150
+        self.assertAlmostEqual(drv["week"]["moves"]["BTC|low"], 35.0)
+        self.assertIn("at the bots' mid, the prices that digest kept",
+                      self.dd._window_label(drv["week"], self.FIRST, 7))
+        # the switch morning itself compares mid with mid, as before
+        drv = self.dd.drivers(_cells(BTC_low=130.0, ETH_low=40.0), {"2026-12-01": cells_hist["2026-12-01"]},
+                              self.ME, pnl, 170.0, "mid",
+                              {"basis": "last", "cells": cells_hist["2026-12-07"]["alt"]["cells"], "cum": 205.0})
+        self.assertEqual((drv["day"]["via"], drv["day"]["note"], drv["day"]["basis"]), (None, None, "mid"))
+        self.assertAlmostEqual(drv["day"]["total"], 20.0)
+
+    def test_the_chart_steps_where_the_prices_changed(self):
+        hist = {"2026-12-05": {"cumulative": 100.0}, "2026-12-06": {"cumulative": 110.0},
+                "2026-12-07": {"basis": "mid", "cumulative": 120.0,
+                               "alt": {"basis": "last", "cumulative": 150.0}}}
+        s = self.dd.chart_series(hist, self.FIRST, 155.0, "last", 128.0)
+        self.assertEqual([(p[0].day, p[1], p[2], p[3], p[4]) for p in s],
+                         [(5, 100.0, None, "mid", None), (6, 110.0, 10.0, "mid", None),
+                          (7, 120.0, 10.0, "mid", 150.0), (8, 155.0, 5.0, "last", 128.0)])
+        runs, steps = self.dd.chart_runs(s)
+        self.assertEqual(runs, [[(date(2026, 12, 5), 100.0), (date(2026, 12, 6), 110.0),
+                                 (date(2026, 12, 7), 120.0)],
+                                [(date(2026, 12, 7), 150.0), (date(2026, 12, 8), 155.0)]])
+        self.assertEqual(steps, [(date(2026, 12, 7), 120.0, 150.0)])
+        png = self.dd.pnl_chart_png(s)
+        self.assertTrue(png.startswith(b"\x89PNG"))
+        cap = "".join(self.dd.chart_html(s, png))
+        self.assertIn("Open positions are at Kalshi's last trade from the Dec 8 digest "
+                      "(before it, the bots' mid)", cap)
+        self.assertIn("the dotted step on Dec 7 is that morning's book re-priced", cap)
+        # the morning before kept nothing on the new prices: no column, no step
+        s2 = self.dd.chart_series({"2026-12-06": {"cumulative": 110.0}}, self.ME, 150.0, "last")
+        self.assertEqual([p[2] for p in s2], [None, None])
+        self.assertEqual(self.dd.chart_runs(s2)[1], [])
+        self.assertTrue(self.dd.pnl_chart_png(s2).startswith(b"\x89PNG"))
+        self.assertIn("kept no number on the new prices", "".join(self.dd.chart_html(s2, b"x")))
+
+    def test_the_email_says_so_on_the_two_mornings_the_prices_change(self):
+        note = self.dd.basis_note
+        snap = {"fleet": 10.0, "cumulative": 100.0, "basis": "mid",
+                "alt": {"basis": "last", "fleet": 40.0, "cumulative": 130.0}}
+        got = note("mid", {"cumulative": 90.0}, snap)
+        self.assertTrue(got.startswith("Prices: open positions are at the bots' mid this morning"))
+        self.assertIn("from the next digest they are at Kalshi's last trade, as the portfolio "
+                      "email and the IMM dashboard price them", got)
+        self.assertIn("At Kalshi's last trade this morning: open fleet +40.00, cumulative +130.00, "
+                      "+30.00 against the bots' mid.", got)
+        snap = {"fleet": 40.0, "cumulative": 130.0, "basis": "last",
+                "alt": {"basis": "mid", "fleet": 10.0, "cumulative": 100.0}}
+        got = note("last", {"basis": "mid", "cumulative": 100.0}, snap)
+        self.assertTrue(got.startswith("Prices: from this digest open positions are at Kalshi's last trade"))
+        self.assertIn("open fleet +10.00, cumulative +100.00, -30.00 against Kalshi's last trade.", got)
+        self.assertEqual(note("last", {"basis": "last"}, snap), "")              # every later morning
+        self.assertEqual(note("mid", None, {"fleet": 1.0}), "")                  # nothing priced twice
+
+    def test_a_backfilled_morning_keeps_the_prices_it_reported_on(self):
+        log_path, path = os.path.join(self.tmp, "digest-task.log"), os.path.join(self.tmp, "cells.json")
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(_LOG_BODY.format(ts="2026-12-08 12:00:10", day="2026-12-08", cum=115.0, btc=115.0,
+                                     bm=120.0, bh=70.0, bl=50.0))
+        pnl = {"2026-12-08": {"cumulative": 115.0, "basis": "last",
+                              "alt": {"basis": "mid", "cumulative": 90.0}}}
+        self.assertEqual(self.dd.backfill_cells_history(log_path, path, pnl), ["2026-12-08"])
+        self.assertEqual(self.dd.load_cells_history(path)["2026-12-08"]["basis"], "last")
 
 
 if __name__ == "__main__":

@@ -14,9 +14,12 @@ settles show beside the drivers they belong to.
 
 Realized P&L, exposure, and positions come from Kalshi's positions endpoint
 (event rollups include early-settled strikes). Unrealized marks each open
-position to the current market mid (a one-sided or 50c+ wide book: the
-last trade clamped to its touch, see yes_mark): YES value = pos x mid, NO
-value = |pos| x (1 - mid), minus Kalshi's cost basis (market_exposure).
+position to its market's LAST TRADE, Kalshi's own valuation, as the
+portfolio email and the IMM dashboard do (Jack 2026-12-06: "for crypto --
+yes switch to last trade"; see MARK_BASIS): YES value = pos x mark, NO
+value = |pos| x (1 - mark), minus Kalshi's cost basis (market_exposure).
+Every run also prices the book at the bots' mid (yes_mark) and the history
+keeps both, so each day compares like with like.
 
 The all-time tables at the bottom sum settled history from Kalshi's
 settlements API, which keeps only ~66 days, plus Kalshi-Settlements-archive.csv
@@ -252,12 +255,64 @@ def market_mids(client, event_ticker: str) -> dict:
     return mids_of(event_markets(client, event_ticker))
 
 
-def event_pnl(client, event_ticker: str) -> dict:
+# THE MARK BASIS (Jack 2026-12-06: "for crypto -- yes switch to last trade").
+# Open positions are valued at each market's last trade, Kalshi's own
+# valuation, as the portfolio email (10/22, "Everything last trade") and the
+# IMM dashboard (11/09) value them; a market with no trade on record keeps
+# the mid rule's mark. Until then this email marked at the bots' mid
+# (yes_mark), and on the thin monthly books the two emails' crypto days
+# parted: on 12/06 the portfolio email's Crypto line read +146.26 and this
+# email's d/d -4.29, $149.38 of the gap the same open book priced two ways
+# (an 18c-wide ETH-MIN 1250 book's 80c mid against a 70c last trade; a
+# 6-hour-old 42c DOGE-MIN print over a 20/28c book). Every run prices the
+# book both ways (event_pnl's u_key(basis) keys) and the histories keep both,
+# so a day always compares like with like (day_basis): the first morning
+# after the mid-only mornings reports at the mid and keeps both, the next one
+# reports at the last trade. CMM_DIGEST_MARK_BASIS=mid restores the mids.
+BASES = ("last", "mid")
+BASIS_WORDS = {"last": "Kalshi's last trade", "mid": "the bots' mid"}
+MARK_BASIS = os.environ.get("CMM_DIGEST_MARK_BASIS", "last").strip().lower()
+if MARK_BASIS not in BASES:
+    MARK_BASIS = "last"
+
+
+def other_basis(basis: str) -> str:
+    return "mid" if basis == "last" else "last"
+
+
+def u_key(basis: str) -> str:
+    """event_pnl's / collect_rows's key for the unrealized on one basis."""
+    return f"unrealized_{basis}"
+
+
+SUM_KEYS = ("realized", "fees", "unrealized", "net_pos", "exposure") + tuple(u_key(b) for b in BASES)
+
+
+def last_mark(bid: float, ask: float, last: float):
+    """The YES mark ($) at the market's last trade (MARK_BASIS); a market
+    with no trade on record keeps yes_mark's mark, None when that has no
+    price either -- the portfolio email's last_marks rule."""
+    return last if last > 0.0 else yes_mark(bid, ask, last)
+
+
+def lasts_of(markets: dict) -> dict:
+    out = {}
+    for t, m in markets.items():
+        mk = last_mark(_f(m.get("yes_bid_dollars")), _f(m.get("yes_ask_dollars")),
+                       _f(m.get("last_price_dollars")))
+        if mk is not None:
+            out[t] = mk
+    return out
+
+
+def event_pnl(client, event_ticker: str, basis: str = None) -> dict:
     """Realized/unrealized P&L, net position, and $ exposure for one event,
     and its legs: [(market, position)] for every market held (position > 0
-    YES, < 0 NO), which book_direction reprices."""
-    out = {"realized": 0.0, "fees": 0.0, "unrealized": 0.0,
-           "net_pos": 0.0, "exposure": 0.0, "ok": True, "legs": []}
+    YES, < 0 NO), which book_direction reprices. "unrealized" is on `basis`
+    (MARK_BASIS unless given); u_key(b) has it on each basis b of BASES."""
+    basis = basis or MARK_BASIS
+    out = dict.fromkeys(SUM_KEYS, 0.0)
+    out.update({"ok": True, "legs": []})
     try:
         resp = client.get_positions(event_ticker=event_ticker, limit=200)
     except Exception as e:
@@ -272,16 +327,18 @@ def event_pnl(client, event_ticker: str) -> dict:
     mps = [p for p in (resp.get("market_positions") or []) if abs(_f(p.get("position"))) > 0.01]
     if mps:
         markets = event_markets(client, event_ticker)
-        mids = mids_of(markets)
+        marks = {"mid": mids_of(markets), "last": lasts_of(markets)}
         for p in mps:
             pos = _f(p.get("position"))
             out["net_pos"] += pos
             out["legs"].append((markets.get(p.get("ticker")) or {"ticker": p.get("ticker")}, pos))
-            mid = mids.get(p.get("ticker"))
-            if mid is None:
-                continue   # no quote (e.g. settling): leave that leg unmarked
-            value = pos * mid if pos > 0 else -pos * (1.0 - mid)
-            out["unrealized"] += value - _f(p.get("market_exposure_dollars"))
+            for b in BASES:
+                mk = marks[b].get(p.get("ticker"))
+                if mk is None:
+                    continue   # no quote (e.g. settling): leave that leg unmarked
+                value = pos * mk if pos > 0 else -pos * (1.0 - mk)
+                out[u_key(b)] += value - _f(p.get("market_exposure_dollars"))
+    out["unrealized"] = out[u_key(basis)]
     return out
 
 
@@ -293,8 +350,47 @@ ANNUAL_STATUS_DIR = os.environ.get(
 # One {date: {fleet/monthly/weekly/daily/annual/cumulative/cum_archive: P&L$}}
 # entry per SENT digest (written by main() next to the sent-marker, never by
 # --test or ad-hoc builds), so the next morning can show day-over-day deltas;
-# cumulative_snap decides the two cumulative keys.
+# cumulative_snap decides the two cumulative keys. From 12/07 an entry also
+# says which basis its numbers are on ("basis"; none = the bots' mid) and
+# keeps the same numbers on the other one ("alt": {"basis", ...}).
 PNL_HISTORY_PATH = os.path.join(STATUS_DIR, "digest_pnl_history.json")
+
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def entry_basis(entry) -> str:
+    """The basis a history entry's own numbers are on: "mid" for every entry
+    kept before the switch (they carry no "basis")."""
+    return (entry or {}).get("basis") or "mid"
+
+
+def entry_on(entry, basis: str, key: str = None):
+    """A history entry's numbers on `basis` -- its own, or its "alt" when
+    that is on `basis` -- or None when it kept none on it. key picks one
+    part of them (a cells entry's "cells")."""
+    if not entry:
+        return None
+    got = entry
+    if entry_basis(entry) != basis:
+        got = entry.get("alt") or {}
+        if got.get("basis") != basis:
+            return None
+    return got.get(key) if key else got
+
+
+def day_basis(hist: dict, today_ct) -> str:
+    """The basis this morning reports on: MARK_BASIS, unless the digest it
+    compares with (the newest entry before today) kept no numbers on it --
+    then that digest's own basis, so no d/d reads a change of basis as a
+    day's move. The first morning after the mid-only mornings is one: it
+    reports at the mid and keeps both; the next reports at the last trade."""
+    prior = [d for d in hist if d < str(today_ct)]
+    if not prior:
+        return MARK_BASIS
+    base = hist[max(prior)]
+    return MARK_BASIS if entry_on(base, MARK_BASIS) is not None else entry_basis(base)
 
 
 def load_pnl_history() -> dict:
@@ -305,9 +401,14 @@ def load_pnl_history() -> dict:
         return {}
 
 
+def _rounded(d: dict) -> dict:
+    return {k: (round(v, 2) if _is_num(v) else _rounded(v) if isinstance(v, dict) else v)
+            for k, v in d.items()}
+
+
 def record_pnl_history(today_ct, snap: dict) -> None:
     hist = load_pnl_history()
-    hist[str(today_ct)] = {k: round(v, 2) for k, v in snap.items()}
+    hist[str(today_ct)] = _rounded(snap)
     tmp = PNL_HISTORY_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(hist, f, indent=0, sort_keys=True)
@@ -316,19 +417,24 @@ def record_pnl_history(today_ct, snap: dict) -> None:
 
 def pnl_deltas(today_ct, snap: dict) -> tuple:
     """(label, {key -> today - baseline}) against the newest history entry
-    BEFORE today: label "d/d" when that entry is yesterday's, "vs YYYY-MM-DD"
-    when the digest skipped days (standby mornings), (None, {}) when there is
-    no usable baseline yet. Keys missing from the baseline entry (sections
-    that postdate it) simply get no delta."""
+    BEFORE today, on this morning's basis (snap["basis"], else the mid):
+    label "d/d" when that entry is yesterday's, "vs YYYY-MM-DD" when the
+    digest skipped days (standby mornings), (None, {}) when there is no
+    usable baseline yet -- an entry with no numbers on this basis is none.
+    Keys missing from the baseline entry (sections that postdate it) simply
+    get no delta."""
     hist = load_pnl_history()
     prior = [d for d in hist if d < str(today_ct)]
     if not prior:
         return None, {}
     base_day = max(prior)
-    base = hist[base_day]
+    base = entry_on(hist[base_day], snap.get("basis") or "mid")
+    if base is None:
+        return None, {}
     label = ("d/d" if base_day == str(today_ct - timedelta(days=1))
              else f"vs {base_day}")
-    return label, {k: v - _f(base[k]) for k, v in snap.items() if k in base}
+    return label, {k: v - _f(base[k]) for k, v in snap.items()
+                   if _is_num(v) and k in base and _is_num(base[k])}
 
 
 def fleet_health(status_dir: str = STATUS_DIR, label: str = "Bots") -> str:
@@ -898,11 +1004,21 @@ def load_cells_history(path: str = None) -> dict:
         return {}
 
 
-def record_cells_history(today_ct, cells: dict, at: datetime, path: str = None) -> None:
+def record_cells_history(today_ct, cells: dict, at: datetime, path: str = None,
+                         basis: str = None, alt: dict = None) -> None:
+    """Keeps a sent morning's cells under its date: on `basis` (kept as
+    "basis" when given; none = the bots' mid), and on the other basis too
+    when alt ({"basis", "cells"}) is given, as entry_on reads them."""
     path = path or CELLS_HISTORY_PATH
     hist = load_cells_history(path)
-    hist[str(today_ct)] = {"at": at.astimezone(timezone.utc).isoformat(timespec="seconds"),
-                           "cells": {k: round(v, 2) for k, v in cells.items()}}
+    entry = {"at": at.astimezone(timezone.utc).isoformat(timespec="seconds"),
+             "cells": {k: round(v, 2) for k, v in cells.items()}}
+    if basis:
+        entry["basis"] = basis
+    if alt:
+        entry["alt"] = {"basis": alt["basis"],
+                        "cells": {k: round(v, 2) for k, v in alt["cells"].items()}}
+    hist[str(today_ct)] = entry
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(hist, f, indent=0, sort_keys=True)
@@ -979,12 +1095,14 @@ def backfill_cells_history(log_path: str = None, path: str = None,
                 or abs(sum(cells.values()) - cum) > 0.05):
             continue
         at = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-        found[day] = (at, cells)
+        found[day] = (at, cells, rec.get("basis"))
     added = []
-    for day, (at, cells) in sorted(found.items()):
+    for day, (at, cells, basis) in sorted(found.items()):
         if day not in hist:
             hist[day] = {"at": at.isoformat(timespec="seconds"), "cells": cells,
                          "source": "digest-task.log"}
+            if basis:         # the logged table is on the prices the morning reported on
+                hist[day]["basis"] = basis
             added.append(day)
     if added:
         tmp = (path or CELLS_HISTORY_PATH) + ".tmp"
@@ -1053,22 +1171,78 @@ def _settle_note(key: str, items) -> str:
     return f"{n} strike{'s' if n != 1 else ''} settled {sum(x[2] for x in items):+,.2f}"
 
 
-def drivers(cells: dict, hist: dict, today_ct, pnl_hist: dict = None, cum_now=None) -> dict:
+def bridge_day(hist: dict, after: str, today_ct, basis: str, old: str):
+    """The oldest digest after `after` and before today that kept its cells
+    on both `basis` and `old` (the morning of a basis switch), or None."""
+    for d in sorted(hist):
+        if (after < d < str(today_ct) and entry_on(hist[d], basis, "cells") is not None
+                and entry_on(hist[d], old, "cells") is not None):
+            return d
+    return None
+
+
+def restated(base: dict, new: dict, old: dict) -> dict:
+    """An older morning's numbers (base, on the old basis) carried onto the
+    new one by a bridge morning's two pricings of its own book: base + new
+    - old, key by key. Measured from it, a change is the bridge-to-today
+    move on the new basis plus the base-to-bridge move on the old one: like
+    with like on both legs, the switch's re-pricing in neither."""
+    return {k: base.get(k, 0.0) + new.get(k, 0.0) - old.get(k, 0.0)
+            for k in set(base) | set(new) | set(old)}
+
+
+def drivers(cells: dict, hist: dict, today_ct, pnl_hist: dict = None, cum_now=None,
+            basis: str = "mid", alt: dict = None) -> dict:
     """The two windows: {"day"|"week": {"base": day or None, "at": iso,
-    "total": $, "moves": {key: $}}} against cells_base's digests. The total
-    is the headline's own change when both ends are known (so "All" equals
-    the d/d to the cent; the cells are stored rounded), else the cells' sum."""
+    "total": $, "moves": {key: $}, "basis": the prices the window ends on,
+    "via": day or None, "note": what the label adds or None}} against
+    cells_base's digests, on `basis` (the cells' own). A digest that kept
+    no cells on it is restated through the oldest later digest that kept
+    both bases (via: the switch morning), else the window runs on that
+    digest's own basis with this morning's alt ({"basis", "cells", "cum"}:
+    the same book priced the other way). The total is the headline's own
+    change when both ends are known (so "All" equals the d/d to the cent;
+    the cells are stored rounded), else the cells' sum."""
+    pnl_hist = pnl_hist or {}
+
+    def cum_on(day, b):
+        return (entry_on(pnl_hist.get(day), b) or {}).get("cumulative")
+
     out = {}
     for name, days in (("day", 1), ("week", WEEK_DAYS)):
         base_day, entry = cells_base(hist, today_ct, days)
         if base_day is None:
-            out[name] = {"base": None, "at": None, "total": None, "moves": {}}
+            out[name] = {"base": None, "at": None, "total": None, "moves": {},
+                         "basis": basis, "via": None, "note": None}
             continue
-        moves = cell_changes(cells, entry["cells"])
-        base_cum = ((pnl_hist or {}).get(base_day) or {}).get("cumulative")
-        total = (cum_now - base_cum if cum_now is not None and base_cum is not None
+        now_cells, now_cum, b, via, note = cells, cum_now, basis, None, None
+        base_cells, base_cum = entry_on(entry, b, "cells"), cum_on(base_day, b)
+        if base_cells is None:
+            old = entry_basis(entry)
+            via = bridge_day(hist, base_day, today_ct, b, old)
+            if via is not None:
+                base_cells = restated(entry_on(entry, old, "cells"),
+                                      entry_on(hist[via], b, "cells"),
+                                      entry_on(hist[via], old, "cells"))
+                cums = (cum_on(base_day, old), cum_on(via, b), cum_on(via, old))
+                base_cum = None if None in cums else cums[0] + cums[1] - cums[2]
+                v = datetime.strptime(via, "%Y-%m-%d").date()
+                note = (f"at {BASIS_WORDS[old]} to the {v:%a %b} {v.day} digest, "
+                        f"at {BASIS_WORDS[b]} after it")
+            elif alt and alt.get("basis") == old:
+                now_cells, now_cum, b = alt["cells"], alt.get("cum"), old
+                base_cells, base_cum = entry_on(entry, old, "cells"), cum_on(base_day, old)
+                note = f"at {BASIS_WORDS[old]}, the prices that digest kept"
+            else:                 # a caller that priced only one way: as it kept it
+                base_cells = entry.get("cells") or {}
+                base_cum = (pnl_hist.get(base_day) or {}).get("cumulative")
+                note = (f"{BASIS_WORDS[old]} then, {BASIS_WORDS[b]} now: "
+                        f"the change of prices is in it")
+        moves = cell_changes(now_cells, base_cells)
+        total = (now_cum - base_cum if now_cum is not None and base_cum is not None
                  else sum(moves.values()))
-        out[name] = {"base": base_day, "at": entry.get("at"), "total": total, "moves": moves}
+        out[name] = {"base": base_day, "at": entry.get("at"), "total": total, "moves": moves,
+                     "basis": b, "via": via, "note": note}
     return out
 
 
@@ -1120,7 +1294,8 @@ def _window_label(win: dict, today_ct, days: int) -> str:
     b = datetime.strptime(win["base"], "%Y-%m-%d").date()
     gap = (today_ct - b).days
     tag = f"{b:%a %b} {b.day}"
-    return f"since the {tag} digest" + ("" if gap == days else f" ({gap} days)")
+    label = f"since the {tag} digest" + ("" if gap == days else f" ({gap} days)")
+    return label + (f"; {win['note']}" if win.get("note") else "")
 
 
 def drivers_text(drv: dict, today_ct, spot: dict, pos: dict, settles: dict) -> list:
@@ -1243,7 +1418,9 @@ def drivers_html(drv: dict, today_ct, spot: dict, pos: dict, settles: dict) -> l
                  + "".join(body) + '</table>')
     h.append(f'<div style="{D_SMALL};font-size:12px;margin:0 0 10px 0">A row is one token\'s '
              f'family in the by-token table below (all-time realized + current unrealized), and its '
-             f'change since that digest, marked to market. "Settled" is the whole event\'s P&amp;L at '
+             f'change since that digest, open positions at '
+             f'{html_escape(BASIS_WORDS.get(drv["day"].get("basis"), "their marks"))}. '
+             f'"Settled" is the whole event\'s P&amp;L at '
              f'settle; it moved the row only by the gap from its last mark. Spot: the bots\' Kraken '
              f'hourly closes. A settle aging out of Kalshi\'s API into the archive (floored counts) can '
              f'move a row up to ~$15 that day.</div>')
@@ -1561,20 +1738,59 @@ CHART_SINCE = "2026-10-08"
 CHART_CID = "pnl_chart"
 
 
-def chart_series(hist: dict, today_ct, cum_today) -> list:
-    """[(date, cumulative $)] from CHART_SINCE, oldest first, with this
-    morning's number in place of any stored for today."""
-    pts = {d: v["cumulative"] for d, v in hist.items()
-           if d >= CHART_SINCE and d < str(today_ct) and v.get("cumulative") is not None}
+def chart_series(hist: dict, today_ct, cum_today, basis: str = "mid", alt_cum=None) -> list:
+    """[(date, cumulative $, change $ or None, basis, that morning's
+    cumulative on the other basis or None)] from CHART_SINCE, oldest first:
+    each morning's headline on the prices it reported on, with this
+    morning's (on `basis`; alt_cum on the other) in place of any stored for
+    today. A change is against the morning before AT THE SAME PRICES, like
+    with like: on the first morning at new prices, against the number the
+    morning before kept on them; None when it kept none."""
+    pts = {}
+    for d, v in hist.items():
+        if d >= CHART_SINCE and d < str(today_ct) and v.get("cumulative") is not None:
+            b = entry_basis(v)
+            pts[d] = (float(v["cumulative"]), b, entry_on(v, other_basis(b), "cumulative"))
     if cum_today is not None:
-        pts[str(today_ct)] = cum_today
-    return [(datetime.strptime(d, "%Y-%m-%d").date(), float(v)) for d, v in sorted(pts.items())]
+        pts[str(today_ct)] = (float(cum_today), basis, alt_cum)
+    out, prev = [], None
+    for d in sorted(pts):
+        val, b, other = pts[d]
+        chg = None
+        if prev is not None:
+            pv, pb, po = prev
+            was = pv if pb == b else po
+            chg = None if was is None else val - was
+        out.append((datetime.strptime(d, "%Y-%m-%d").date(), val, chg, b,
+                    None if other is None else float(other)))
+        prev = (val, b, other)
+    return out
+
+
+def chart_runs(series) -> tuple:
+    """(runs, steps) for the line: one run [(date, $)] per stretch of
+    mornings on the same prices; where the prices change, the new run
+    starts at the morning before's number on the new prices, and steps
+    has (that date, its own $, its $ on the new prices) -- the book
+    re-priced, drawn dotted, never a day's P&L."""
+    runs, steps, cur = [], [], []
+    for i, (d, v, _chg, b, _other) in enumerate(series):
+        if i and b != series[i - 1][3]:
+            runs.append(cur)
+            pd, pv, _pc, _pb, po = series[i - 1]
+            cur = [(pd, po)] if po is not None else []
+            if po is not None:
+                steps.append((pd, pv, po))
+        cur.append((d, v))
+    runs.append(cur)
+    return runs, steps
 
 
 def pnl_chart_png(series) -> bytes:
     """Two charts on one date axis, as a PNG: the cumulative P&L each
-    morning (a 2px line, its last value labelled) over each morning's
-    change (green / red columns from $0). None when matplotlib is missing
+    morning (a 2px line, its last value labelled; a dotted step where the
+    prices changed, chart_runs) over each morning's change at the same
+    prices (green / red columns from $0). None when matplotlib is missing
     or there are under two points."""
     if len(series) < 2:
         return None
@@ -1588,9 +1804,10 @@ def pnl_chart_png(series) -> bytes:
     except Exception as e:
         log(f"! chart not drawn (matplotlib): {e!r}")
         return None
-    days = [d for d, _v in series]
-    vals = [v for _d, v in series]
-    chg_days, chg = days[1:], [b - a for a, b in zip(vals, vals[1:])]
+    days = [p[0] for p in series]
+    vals = [p[1] for p in series]
+    bars = [(p[0], p[2]) for p in series[1:] if p[2] is not None]
+    runs, steps = chart_runs(series)
     money = FuncFormatter(lambda v, _p: f"{'-' if v < 0 else ''}${abs(v):,.0f}")
     plt.rcParams.update({"font.family": ["Segoe UI", "Arial", "DejaVu Sans"], "font.size": 9})
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(7.2, 4.0), dpi=150, sharex=True,
@@ -1606,9 +1823,18 @@ def pnl_chart_png(series) -> bytes:
         ax.tick_params(colors=D_MUTED, length=0)
         ax.yaxis.set_major_formatter(money)
         ax.axhline(0, color="#8c959f", linewidth=0.8, zorder=1)
-    ax1.plot(days, vals, color="#2a78d6", linewidth=2, solid_capstyle="round",
-             solid_joinstyle="round", zorder=3)
-    ax1.fill_between(days, vals, 0, color="#2a78d6", alpha=0.08, linewidth=0, zorder=2)
+    for run in runs:
+        if not run:
+            continue
+        rx, ry = [d for d, _v in run], [v for _d, v in run]
+        ax1.plot(rx, ry, color="#2a78d6", linewidth=2, solid_capstyle="round",
+                 solid_joinstyle="round", zorder=3)
+        ax1.fill_between(rx, ry, 0, color="#2a78d6", alpha=0.08, linewidth=0, zorder=2)
+    for d, v0, v1 in steps:
+        ax1.plot([d, d], [v0, v1], color="#2a78d6", linewidth=1.5, linestyle=(0, (1.5, 1.5)),
+                 zorder=3)
+        ax1.annotate("re-priced", (d, (v0 + v1) / 2), xytext=(-4, 0), textcoords="offset points",
+                     ha="right", va="center", color=D_MUTED, fontsize=7)
     ax1.scatter([days[-1]], [vals[-1]], s=30, color="#2a78d6", edgecolor="white",
                 linewidth=1.5, zorder=4)
     ax1.annotate(f"{'-' if vals[-1] < 0 else '+'}${abs(vals[-1]):,.0f}", (days[-1], vals[-1]),
@@ -1616,9 +1842,10 @@ def pnl_chart_png(series) -> bytes:
                  fontsize=9, fontweight="bold")
     ax1.set_title("Cumulative P&L, each morning", loc="left", color=D_INK, fontsize=10,
                   fontweight="bold", pad=6)
-    width = 0.7 if len(chg_days) > 1 else 0.5
-    ax2.bar(chg_days, chg, width=width, color=[D_GOOD if c >= 0 else D_BAD for c in chg],
-            zorder=3)
+    if bars:
+        width = 0.7 if len(bars) > 1 else 0.5
+        ax2.bar([d for d, _c in bars], [c for _d, c in bars], width=width,
+                color=[D_GOOD if c >= 0 else D_BAD for _d, c in bars], zorder=3)
     ax2.set_title("Change since the morning before", loc="left", color=D_INK, fontsize=10,
                   fontweight="bold", pad=6)
     ax2.xaxis.set_major_locator(mdates.WeekdayLocator(byweekday=mdates.MO))
@@ -1635,6 +1862,17 @@ def chart_html(series, png) -> list:
     if not png:
         return []
     d0 = series[0][0]
+    priced = ""
+    for i in range(1, len(series)):
+        if series[i][3] != series[i - 1][3]:
+            pd, nd = series[i - 1][0], series[i][0]
+            priced += (f' Open positions are at {BASIS_WORDS.get(series[i][3], "?")} from the '
+                       f'{nd:%b} {nd.day} digest (before it, {BASIS_WORDS.get(series[i - 1][3], "?")})'
+                       + (f': the dotted step on {pd:%b} {pd.day} is that morning\'s book '
+                          f're-priced, not P&amp;L, and the column after it compares like with like.'
+                          if series[i - 1][4] is not None else
+                          ': the morning before kept no number on the new prices, so that column '
+                          'is left out.'))
     return [f'<div style="margin:10px 0 4px"><img src="cid:{CHART_CID}" width="720" '
             f'style="max-width:100%;height:auto;display:block" alt="Cumulative P&amp;L each '
             f'morning since {d0:%b} {d0.day}, and each morning\'s change"></div>',
@@ -1642,7 +1880,7 @@ def chart_html(series, png) -> list:
             f'(digest_pnl_history.json), from {d0:%b} {d0.day}: the first morning the archive kept '
             f'aged-out settles in the total (before it, the total counted only Kalshi\'s ~66-day '
             f'window). A gap is a morning the digest did not send; its column is the change over '
-            f'the days missed.</div>']
+            f'the days missed.{priced}</div>']
 
 
 def send_digest(alerter, body: str, subject: str, html: str, png) -> bool:
@@ -1730,21 +1968,22 @@ def updown_tenor_entries(client, today_ct) -> tuple:
     return daily, weekly
 
 
-def collect_rows(client, entries):
+def collect_rows(client, entries, basis: str = None):
     """Shared row builder: entries = [(label, [event_tickers])]. Returns
     (rows_sorted_best_to_worst, totals, failed_labels, quiet_count). A label
-    with several events (future multi-tenor) sums them."""
+    with several events (future multi-tenor) sums them. "unrealized" is on
+    `basis` (event_pnl's), u_key(b) on each basis b."""
     rows = []
-    tot = {"realized": 0.0, "fees": 0.0, "unrealized": 0.0, "net_pos": 0.0, "exposure": 0.0}
+    tot = dict.fromkeys(SUM_KEYS, 0.0)
     failed = []
     quiet = 0
     by_label = {}
     for label, evs in entries:
-        agg = {"realized": 0.0, "fees": 0.0, "unrealized": 0.0, "net_pos": 0.0, "exposure": 0.0,
-               "legs": []}
+        agg = dict.fromkeys(SUM_KEYS, 0.0)
+        agg["legs"] = []
         ok = True
         for ev in evs:
-            pnl = event_pnl(client, ev)
+            pnl = event_pnl(client, ev, basis)
             if not pnl["ok"]:
                 ok = False
                 break
@@ -1860,25 +2099,62 @@ def html_section(title, rows, tot, quiet, failed, health, dd=None, dir_of=None, 
     return h
 
 
+def basis_note(basis: str, base_entry, snap: dict) -> str:
+    """One line on the prices, only when they change: the morning before
+    the switch (basis is not MARK_BASIS: the digest it compares with kept
+    none on MARK_BASIS) and the first morning on the new prices (that
+    digest reported on the other ones); '' every other morning. snap is
+    this morning's history entry, its "alt" the same book priced the
+    other way."""
+    alt = snap.get("alt") or {}
+    ab = alt.get("basis")
+    if not ab or "fleet" not in alt:
+        return ""
+
+    def nums(s):
+        return f"open fleet {s['fleet']:+,.2f}" + (
+            f", cumulative {s['cumulative']:+,.2f}" if s.get("cumulative") is not None else "")
+    whose = (", as the portfolio email and the IMM dashboard price them (Jack 2026-12-06)"
+             if MARK_BASIS == "last" else "")
+    there = (f"At {BASIS_WORDS[ab]} this morning: {nums(alt)}, {alt['fleet'] - snap['fleet']:+,.2f} "
+             f"against {BASIS_WORDS[basis]}.")
+    if basis != MARK_BASIS:
+        return (f"Prices: open positions are at {BASIS_WORDS[basis]} this morning, as in the "
+                f"digest it compares with, so the d/d is like with like; from the next digest "
+                f"they are at {BASIS_WORDS[MARK_BASIS]}{whose}. {there}")
+    if base_entry and entry_basis(base_entry) != basis:
+        return (f"Prices: from this digest open positions are at {BASIS_WORDS[basis]}{whose}; "
+                f"the d/d compares with the last digest's book at the same prices, which it "
+                f"kept. {there}")
+    return ""
+
+
 def build_digest(now_utc: datetime):
-    """Returns (plain_text, html, pnl_snapshot, token cells or None, chart
-    PNG bytes or None): monthly one-touch section + weekly above/below
-    section in the identical format (Jack 2026-08-12), plus the annual
-    section (2026-08-13), and up top what drove P&L and the chart
-    (2026-11-30). Fleet and section P&L lines carry day-over-day deltas vs
-    the last SENT digest (2026-08-22); the snapshot and the cells are what
-    main() records to make tomorrow's deltas and drivers."""
+    """Returns (plain_text, html, pnl_snapshot, cells or None, chart PNG
+    bytes or None): monthly one-touch section + weekly above/below section
+    in the identical format (Jack 2026-08-12), plus the annual section
+    (2026-08-13), and up top what drove P&L and the chart (2026-11-30).
+    Fleet and section P&L lines carry day-over-day deltas vs the last SENT
+    digest (2026-08-22); the snapshot and the cells ({"basis", "cells",
+    "alt": {"basis", "cells"}}) are what main() records to make tomorrow's
+    deltas and drivers. Open positions are valued on day_basis's prices and
+    on the other ones too (MARK_BASIS, Jack 2026-12-06)."""
     today_ct = now_utc.astimezone(CT).date()
     client = build_client()
+    pnl_hist = load_pnl_history()
+    basis = day_basis(pnl_hist, today_ct)
+    alt_b = other_basis(basis)
+    prior = [d for d in pnl_hist if d < str(today_ct)]
+    base_entry = pnl_hist[max(prior)] if prior else None
 
     monthly_entries = [(key, [event_ticker_for(MARKETS[key], now_utc)])
                        for key in sorted(MARKETS)]
-    m_rows, m_tot, m_failed, m_quiet, m_by = collect_rows(client, monthly_entries)
+    m_rows, m_tot, m_failed, m_quiet, m_by = collect_rows(client, monthly_entries, basis)
     d_entries, w_entries = updown_tenor_entries(client, today_ct)
-    w_rows, w_tot, w_failed, w_quiet, w_by = collect_rows(client, w_entries)
-    d_rows, d_tot, d_failed, d_quiet, d_by = collect_rows(client, d_entries)
+    w_rows, w_tot, w_failed, w_quiet, w_by = collect_rows(client, w_entries, basis)
+    d_rows, d_tot, d_failed, d_quiet, d_by = collect_rows(client, d_entries, basis)
     a_rows, a_tot, a_failed, a_quiet, a_by = collect_rows(
-        client, fleet_entries(ANNUAL_STATUS_DIR))
+        client, fleet_entries(ANNUAL_STATUS_DIR), basis)
 
     shards = {}
     try:
@@ -1907,34 +2183,49 @@ def build_digest(now_utc: datetime):
         warnings.append(f"Settlements archive unreadable ({arch['error']}): the "
                         f"cumulative P&L counts only the ~66 days Kalshi's "
                         f"settlements API still serves, so it has no d/d today")
-    unreal_by = {"daily": d_tot["unrealized"], "weekly": w_tot["unrealized"],
-                 "monthly": m_tot["unrealized"], "annual": a_tot["unrealized"]}
-    # per-(token, family) unrealized for the by-token table: monthly labels
-    # are "BTC-MAX"/"BTC-MIN" (-> high/low), the rest are plain assets
-    unreal_tok = {}
-    for label, agg in m_by.items():
-        asset, direction = label.rsplit("-", 1)
-        unreal_tok[(asset, "high" if direction == "MAX" else "low")] = \
-            agg["unrealized"]
-    for src, fam in ((w_by, "weekly"), (d_by, "daily"), (a_by, "annual")):
-        for label, agg in src.items():
-            unreal_tok[(label, fam)] = (unreal_tok.get((label, fam), 0.0)
-                                        + agg["unrealized"])
+    tots = (m_tot, w_tot, d_tot, a_tot)
 
+    def unreal_on(b):
+        """(unrealized by tenor, by (token, family)) at basis b's prices; for
+        the by-token table, monthly labels are "BTC-MAX"/"BTC-MIN" (-> high
+        / low), the rest are plain assets."""
+        k = u_key(b)
+        by = {"daily": d_tot[k], "weekly": w_tot[k], "monthly": m_tot[k], "annual": a_tot[k]}
+        tok = {}
+        for label, agg in m_by.items():
+            asset, direction = label.rsplit("-", 1)
+            tok[(asset, "high" if direction == "MAX" else "low")] = agg[k]
+        for src, fam in ((w_by, "weekly"), (d_by, "daily"), (a_by, "annual")):
+            for label, agg in src.items():
+                tok[(label, fam)] = tok.get((label, fam), 0.0) + agg[k]
+        return by, tok
+
+    def snap_on(b):
+        """(the history entry's numbers, the headline) at basis b's prices.
+        Headline (Jack 9/5): all-time cumulative, computed exactly like the
+        by-tenor table's TOTAL row so the two never disagree."""
+        k = u_key(b)
+        by = unreal_on(b)[0]
+        cum_b = (None if cum is None else
+                 sum(cum.get(f, 0.0) + by.get(f, 0.0) for f in _tenor_rows(cum)))
+        s = {"fleet": sum(t["realized"] for t in tots) + sum(t[k] for t in tots),
+             "monthly": m_tot["realized"] + m_tot[k],
+             "weekly": w_tot["realized"] + w_tot[k],
+             "daily": d_tot["realized"] + d_tot[k],
+             "annual": a_tot["realized"] + a_tot[k]}
+        s.update(cumulative_snap(cum_b, arch))
+        return s, cum_b
+
+    unreal_by, unreal_tok = unreal_on(basis)
     grand = {k: m_tot[k] + w_tot[k] + d_tot[k] + a_tot[k] for k in m_tot}
     grand_pnl = grand["realized"] + grand["unrealized"]
-    # Headline number (Jack 9/5): all-time cumulative, computed exactly like
-    # the by-tenor table's TOTAL row so the two never disagree.
-    cum_total = (None if cum is None else
-                 sum(cum.get(f, 0.0) + unreal_by.get(f, 0.0)
-                     for f in _tenor_rows(cum)))
-    snap = {"fleet": grand_pnl,
-            "monthly": m_tot["realized"] + m_tot["unrealized"],
-            "weekly": w_tot["realized"] + w_tot["unrealized"],
-            "daily": d_tot["realized"] + d_tot["unrealized"],
-            "annual": a_tot["realized"] + a_tot["unrealized"]}
-    snap.update(cumulative_snap(cum_total, arch))
+    snap, cum_total = snap_on(basis)
+    alt_snap = snap_on(alt_b)[0]
+    snap["basis"] = basis
+    snap["alt"] = dict(alt_snap, basis=alt_b)
     dd_label, deltas = pnl_deltas(today_ct, snap)
+    price_note = basis_note(basis, base_entry, snap)
+    unreal_word = f"unrealized at {BASIS_WORDS[basis]}"
 
     def dd(key):
         return (dd_label, deltas[key]) if dd_label and key in deltas else None
@@ -1952,7 +2243,9 @@ def build_digest(now_utc: datetime):
     cells = token_cells(cum_tok, unreal_tok) if "cumulative" in snap else None
     if cells is not None and abs(sum(cells.values()) - cum_total) > 0.05:
         log(f"! token cells sum {sum(cells.values()):+,.2f} != cumulative {cum_total:+,.2f}")
-    drv = (drivers(cells, load_cells_history(), today_ct, load_pnl_history(), snap["cumulative"])
+    alt_cells = token_cells(cum_tok, unreal_on(alt_b)[1]) if cells is not None else None
+    drv = (drivers(cells, load_cells_history(), today_ct, pnl_hist, snap["cumulative"], basis,
+                   {"basis": alt_b, "cells": alt_cells, "cum": alt_snap.get("cumulative")})
            if cells is not None else None)
     # Long or short each coin (Jack 2026-11-30): every held leg repriced with
     # the bots' own models; a failure here never costs the email.
@@ -1997,7 +2290,8 @@ def build_digest(now_utc: datetime):
         except ValueError:
             week_at = None
     settles = settled_in(settle_recs, week_at or now_utc - timedelta(days=WEEK_DAYS))
-    series = chart_series(load_pnl_history(), today_ct, snap.get("cumulative"))
+    series = chart_series(pnl_hist, today_ct, snap.get("cumulative"), basis,
+                          alt_snap.get("cumulative"))
     png = pnl_chart_png(series)
 
     # ---- plain text (fallback part) ----------------------------------------
@@ -2011,12 +2305,14 @@ def build_digest(now_utc: datetime):
     if cum_total is not None:
         lines.append(f"CUMULATIVE P&L (all-time): {cum_total:+,.2f}{cum_dd}")
         lines.append(f"Open fleet P&L: {grand_pnl:+,.2f}{fleet_dd}  "
-                     f"(realized {grand['realized']:+,.2f}, unrealized {grand['unrealized']:+,.2f}, "
+                     f"(realized {grand['realized']:+,.2f}, {unreal_word} {grand['unrealized']:+,.2f}, "
                      f"fees {grand['fees']:,.2f})")
     else:
         lines.append(f"FLEET P&L: {grand_pnl:+,.2f}{fleet_dd}  "
-                     f"(realized {grand['realized']:+,.2f}, unrealized {grand['unrealized']:+,.2f}, "
+                     f"(realized {grand['realized']:+,.2f}, {unreal_word} {grand['unrealized']:+,.2f}, "
                      f"fees {grand['fees']:,.2f})")
+    if price_note:
+        lines.append(price_note)
     if direc is not None:
         dt = direction_totals(direc)
         lines.append(f"Direction: {direction_word(dt['total'])} crypto, {dt['total']:+,.2f} per 1% "
@@ -2085,7 +2381,7 @@ def build_digest(now_utc: datetime):
         fleet_line = ''
     h.append(f'<div style="color:#555;margin-bottom:4px">{fleet_line}'
              f'realized {_pnl_span(grand["realized"])} &nbsp;&middot;&nbsp; '
-             f'unrealized {_pnl_span(grand["unrealized"])} &nbsp;&middot;&nbsp; '
+             f'{html_escape(unreal_word)} {_pnl_span(grand["unrealized"])} &nbsp;&middot;&nbsp; '
              f'fees {grand["fees"]:,.2f}<br>'
              + (f'direction {_dir_html(direction_totals(direc)["total"], True)} per 1% rise of every '
                 f'coin; all coins -10%: {_pnl_span(direction_totals(direc)["all-10"])} of a '
@@ -2094,6 +2390,9 @@ def build_digest(now_utc: datetime):
                 'direction not priced this morning &nbsp;&middot;&nbsp; ')
              + f'exposure <b>${grand["exposure"]:,.2f}</b> &nbsp;&middot;&nbsp; '
              f'balance <b>{bal_str}</b></div>')
+    if price_note:
+        h.append(f'<div style="color:#555;font-size:13px;margin:2px 0 4px">'
+                 f'{html_escape(price_note)}</div>')
     if warnings:
         h.append(f'<div style="color:#c0392b;font-weight:600;margin:2px 0 4px">&#9888; '
                  f'{len(warnings)} warning{"s" if len(warnings) != 1 else ""} below</div>')
@@ -2130,7 +2429,9 @@ def build_digest(now_utc: datetime):
         h.append('<div style="color:#c0392b;margin-top:8px">cumulative '
                  'tables unavailable this morning: settlements sweep failed</div>')
     h.append('</div>')
-    return text, "".join(h), snap, cells, png
+    cells_rec = (None if cells is None else
+                 {"basis": basis, "cells": cells, "alt": {"basis": alt_b, "cells": alt_cells}})
+    return text, "".join(h), snap, cells_rec, png
 
 
 def main(argv=None) -> int:
@@ -2206,7 +2507,8 @@ def main(argv=None) -> int:
         record_pnl_history(today_ct, snap)
         if cells is not None:
             try:
-                record_cells_history(today_ct, cells, now_utc)
+                record_cells_history(today_ct, cells["cells"], now_utc,
+                                     basis=cells["basis"], alt=cells["alt"])
             except OSError as e:
                 log(f"! digest_cells_history.json not written ({e!r})")
         cutoff = today_ct - timedelta(days=7)

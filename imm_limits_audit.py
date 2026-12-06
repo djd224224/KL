@@ -63,6 +63,19 @@ went to 20,000). While every order on a side is younger than the refresh + 5 min
 size bounds (position_cap, the cheap size, "past flat") stretch by that fraction of the
 room; an older order is held to the bound itself.
 
+WRITE RACE (review R-261205-07; Jack 2026-12-06: "do ... R-261205-07"). The wave tuner
+rewrites an entry's sizes and the bot acts on the file at its next cycle, so a run inside
+that gap sees the old, bigger orders against the new, smaller size: on 12/06 two usd-cap
+cuts written at 04:46:29Z read as 4 breaches at 04:47:02Z (85,394 resting against a bid
+size cut 99,000 -> 36,231), and the bot re-placed at 04:47:19Z. A position_cap, side_off
+or waves_unwind finding on a live wave entry is a write_race WARNING, not a breach, when
+(1) the run is less than --write-grace-secs (env IMM_LIMITS_AUDIT_WRITE_GRACE_SECS, default
+120; 0 turns it off) after the entry's last size write, (2) every order on the side was
+placed at or before that write, and (3) where the write recorded the sizes it replaced
+(usd_cap / pace_off "pre"), the same finding clears at those sizes. An order placed after
+the write still breaches. The write: the newest stamp among the entry fields the tuner
+stamps when it changes sizes (STAMP_DICTS / STAMP_STRS), else the list file's mtime.
+
 NOT CHECKED (v1): wave entries' price limits (the bot moves them with the book:
 pvd_limits, the crypto / FX fair gates), the plain path's family caps, event caps, a
 series' news bar (politics_wave_barred: such an entry is checked as live, which is looser,
@@ -93,7 +106,7 @@ errors); the daily review reads both. A prune never changes the run's exit code.
 
 usage:
   python imm_limits_audit.py run [--alert] [--text] [--status-dir D] [--out-dir D] [--json]
-                                 [--keep-days N]
+                                 [--keep-days N] [--write-grace-secs S]
   python imm_limits_audit.py status [--out-dir D]
   python imm_limits_audit.py prune [--dry-run] [--keep-days N] [--out-dir D]
 exit: 0 clean, 1 a confirmed breach open, 3 a failed run (a read, the check, a crash) or a
@@ -153,6 +166,15 @@ KEEP_DAYS_FLOOR = 7                # a nonzero keep under this counts as this
 DAY_FILE_RE = re.compile(r"^audit_(\d{4}-\d{2}-\d{2})\.jsonl(\.gz)?$")
 PRUNED_LOG = "pruned.jsonl"        # one line per day file deleted (what it held), or failed
 PRUNE_LAST = "prune_last.json"     # the last prune: deleted, kept, oldest kept, errors
+# WRITE RACE (above): the grace after an entry's size write, the rules it covers, and the
+# entry fields that stamp a size write -- pvd_wave_tune.py writes each one only when it
+# changes sizes (test_imm_limits_audit pins them)
+WRITE_GRACE_S = 120.0
+WRITE_RACE_RULES = ("position_cap", "side_off", "waves_unwind")
+STAMP_DICTS = ("usd_cap", "pace_off", "tpause")      # "since", "released", "why"'s lead stamp
+STAMP_STRS = ("bank", "cheap", "scaled", "scaled_at", "pinned", "unpinned")   # lead stamp
+PRE_DICTS = ("usd_cap", "pace_off")                   # record the sizes they replaced ("pre")
+LEAD_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z)")
 
 # The bot's knobs this audit mirrors: env name -> the bot's own default (incentive_mm.py;
 # test_imm_limits_audit reads that file's source and fails when one moves).
@@ -371,9 +393,77 @@ def _load_json(path: str) -> Optional[dict]:
     raise FileReadError(f"{os.path.basename(path)}: {type(last).__name__}: {str(last)[:160]}")
 
 
-def load_wave_list(doc: Optional[dict], k: Dict[str, Any]
+def _lead_ts(v: Any) -> Optional[float]:
+    """The UTC timestamp a stamp string starts with ("2026-12-06T04:46:29Z: ..."), else None."""
+    m = LEAD_TS_RE.match(str(v or "").strip())
+    d = parse_iso_utc(m.group(1)) if m else None
+    return d.timestamp() if d else None
+
+
+def entry_written(raw: dict, file_mtime: Optional[float] = None
+                  ) -> Tuple[Optional[float], Optional[dict]]:
+    """WRITE RACE: (the entry's last size write, the sizes that write replaced or None).
+    The newest of its own stamps (STAMP_DICTS, STAMP_STRS), else the list file's mtime."""
+    best: Optional[float] = None
+    pre: Optional[dict] = None
+    for key in STAMP_DICTS:
+        rec = raw.get(key)
+        if not isinstance(rec, dict):
+            continue
+        for ts in (_lead_ts(rec.get("since")), _lead_ts(rec.get("released")), _lead_ts(rec.get("why"))):
+            if ts is not None and (best is None or ts > best):
+                best = ts
+                p = rec.get("pre") if key in PRE_DICTS and not rec.get("released") else None
+                pre = dict(p) if isinstance(p, dict) and p else None
+    for key in STAMP_STRS:
+        ts = _lead_ts(raw.get(key))
+        if ts is not None and (best is None or ts > best):
+            best, pre = ts, None
+    if best is None:
+        return file_mtime, None
+    return best, pre
+
+
+def _entry_sizes(raw: dict, k: Dict[str, Any], no_limits: bool) -> Dict[str, Any]:
+    """An entry's sizes as load_pvd_markets reads them: size, bsize, asize, off, max_pos."""
+    try:
+        size = max(1, int(raw.get("size") or k["pvd_size"]))
+    except (TypeError, ValueError):
+        size = k["pvd_size"]
+    try:
+        bsize = max(1, int(raw.get("bid_size") or size))
+        asize = max(1, int(raw.get("ask_size") or size))
+    except (TypeError, ValueError):
+        bsize = asize = size
+    off = set()
+    for key, side in (("bid_size", "bid"), ("ask_size", "ask")):
+        v = raw.get(key)
+        try:
+            zero = v is not None and v != "" and int(v) <= 0
+        except (TypeError, ValueError):
+            zero = False
+        if zero:
+            if side == "bid":
+                bsize = 1
+            else:
+                asize = 1
+            if k["zero_off"]:
+                off.add(side)
+    if no_limits:
+        off = {"bid", "ask"}
+    biggest = max(size, bsize, asize)
+    try:
+        max_pos = float(raw.get("max_position") or k["pvd_max_position"] * biggest / k["pvd_size"])
+    except (TypeError, ValueError):
+        max_pos = k["pvd_max_position"] * biggest / k["pvd_size"]
+    return {"size": size, "bsize": bsize, "asize": asize, "off": off, "max_pos": max_pos}
+
+
+def load_wave_list(doc: Optional[dict], k: Dict[str, Any], file_mtime: Optional[float] = None
                    ) -> Tuple[Dict[str, dict], Dict[str, str]]:
-    """(entries the bot loads, {ticker: why} for entries it skips), as load_pvd_markets."""
+    """(entries the bot loads, {ticker: why} for entries it skips), as load_pvd_markets.
+    Each entry also carries WRITE RACE's "written" (its last size write; `file_mtime` when
+    it has no stamp) and "pre" (its sizes before that write, when the write recorded them)."""
     out: Dict[str, dict] = {}
     skipped: Dict[str, str] = {}
     if not k["pvd_enable"] or not doc:
@@ -401,43 +491,15 @@ def load_wave_list(doc: Optional[dict], k: Dict[str, Any]
         if stop is None:
             skipped[t] = "no stop (entry or file)"
             continue
-        try:
-            size = max(1, int(raw.get("size") or k["pvd_size"]))
-        except (TypeError, ValueError):
-            size = k["pvd_size"]
-        try:
-            bsize = max(1, int(raw.get("bid_size") or size))
-            asize = max(1, int(raw.get("ask_size") or size))
-        except (TypeError, ValueError):
-            bsize = asize = size
-        off = set()
-        for key, side in (("bid_size", "bid"), ("ask_size", "ask")):
-            v = raw.get(key)
-            try:
-                zero = v is not None and v != "" and int(v) <= 0
-            except (TypeError, ValueError):
-                zero = False
-            if zero:
-                if side == "bid":
-                    bsize = 1
-                else:
-                    asize = 1
-                if k["zero_off"]:
-                    off.add(side)
-        if no_limits:
-            off = {"bid", "ask"}
-        biggest = max(size, bsize, asize)
-        try:
-            max_pos = float(raw.get("max_position") or k["pvd_max_position"] * biggest / k["pvd_size"])
-        except (TypeError, ValueError):
-            max_pos = k["pvd_max_position"] * biggest / k["pvd_size"]
         wa = parse_iso_utc(raw.get("wave_added"))
-        out[t] = {"stop": stop, "no_limits": no_limits, "off": off, "size": size,
-                  "bsize": bsize, "asize": asize, "max_pos": max_pos,
-                  "wave_added": wa.timestamp() if wa else None,
-                  # pvd_side_sizes: the reducing side rests its size + the position
-                  # (flip_through), or max(its size, the position) (flip_to_flat too)
-                  "flip": bool(raw.get("flip_through")), "to_flat": bool(raw.get("flip_to_flat"))}
+        written, pre = entry_written(raw, file_mtime)
+        out[t] = dict(_entry_sizes(raw, k, no_limits), stop=stop, no_limits=no_limits,
+                      wave_added=wa.timestamp() if wa else None,
+                      # pvd_side_sizes: the reducing side rests its size + the position
+                      # (flip_through), or max(its size, the position) (flip_to_flat too)
+                      flip=bool(raw.get("flip_through")), to_flat=bool(raw.get("flip_to_flat")),
+                      written=written,
+                      pre=_entry_sizes(dict(raw, **pre), k, no_limits) if pre else None)
     return out, skipped
 
 
@@ -509,7 +571,12 @@ def read_config(status_dir: str, k: Dict[str, Any], now: datetime) -> Dict[str, 
             sw[name] = os.path.getmtime(p)
         except OSError:
             sw[name] = None
-    waves, skipped = load_wave_list(_load_json(os.path.join(sd, PVD_FILE)), k)
+    pvd_path = os.path.join(sd, PVD_FILE)
+    try:                                     # (before the read: WRITE RACE's fallback stamp)
+        pvd_mtime: Optional[float] = os.path.getmtime(pvd_path)
+    except OSError:
+        pvd_mtime = None
+    waves, skipped = load_wave_list(_load_json(pvd_path), k, file_mtime=pvd_mtime)
     cheap, cheap_bad = load_cheap(_load_json(os.path.join(sd, CHEAP_FILE)), k)
     for t in list(cheap):                    # a ticker on both lists keeps its wave entry
         if t in waves:
@@ -747,9 +814,53 @@ def unwind_full_allow(w: dict, k: Dict[str, Any], pos: float, bids: List[dict],
     return {red: float(s)}, f"its full size (wave unwind at full size: costs under {c:g}c)"
 
 
+def write_races(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any],
+                by_t: Dict[str, Dict[str, List[dict]]], positions: Dict[str, float],
+                breaches: List[dict], tol: float, grace: float) -> Tuple[List[dict], List[dict]]:
+    """WRITE RACE: (the breaches that stand, the write_race warnings). A size finding on a
+    live wave entry is a race while the run is under `grace` seconds after the entry's last
+    size write, every order on its side was placed at or before that write, and -- where
+    the write recorded the sizes it replaced -- the finding clears at those sizes."""
+    now_ts = now.timestamp()
+    keep: List[dict] = []
+    races: List[dict] = []
+    at_pre: Dict[str, set] = {}
+    for f in breaches:
+        t, side = f["ticker"], f["side"]
+        w = cfg["waves"].get(t) or {}
+        wts = w.get("written")
+        if (grace <= 0 or f["rule"] not in WRITE_RACE_RULES or side not in ("bid", "ask")
+                or wts is None or not 0 <= now_ts - wts < grace):
+            keep.append(f)
+            continue
+        os_ = by_t[t][side]
+        made = [parse_iso_utc(o.get("created")) for o in os_]
+        if not os_ or any(d is None or d.timestamp() > wts for d in made):
+            keep.append(f)                   # an order placed after the write still breaches
+            continue
+        if w.get("pre") is not None:
+            if t not in at_pre:
+                was = dict(w, **w["pre"])
+                was.update(pre=None, written=None)
+                b0, _, _ = evaluate(now, dict(cfg, waves={t: was}), k,
+                                    by_t[t]["bid"] + by_t[t]["ask"], positions, tol=tol)
+                at_pre[t] = {x["key"] for x in b0}
+            if f["key"] in at_pre[t]:
+                keep.append(f)               # it breaches at the sizes the write replaced too
+                continue
+        races.append(dict(f, key="write_race|" + f["key"], rule="write_race", race_rule=f["rule"],
+                          written=iso_z(wts),
+                          detail=(f"{f['detail']} -- its sizes were rewritten at {iso_z(wts)}, "
+                                  f"{now_ts - wts:.0f} s before this run, after every order on "
+                                  f"the side: the bot had not had its cycle yet")))
+    return keep, races
+
+
 def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List[dict],
-             positions: Dict[str, float], tol: float = 1.0) -> Tuple[List[dict], List[dict], dict]:
-    """(breaches, warnings, coverage) for one snapshot. Pure: no I/O."""
+             positions: Dict[str, float], tol: float = 1.0,
+             write_grace: float = 0.0) -> Tuple[List[dict], List[dict], dict]:
+    """(breaches, warnings, coverage) for one snapshot. Pure: no I/O. `write_grace` > 0
+    turns WRITE RACE on (run() passes --write-grace-secs)."""
     now_ts = now.timestamp()
     sw = cfg["switches"]
     halt = sw.get(HALT_FILE) is not None
@@ -904,6 +1015,9 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
         else:
             checked += 1
         breaches += hit
+    if write_grace > 0 and breaches:
+        breaches, races = write_races(now, cfg, k, by_t, positions, breaches, tol, write_grace)
+        warns += races
     cover = {"tickers": len(by_t), "listed": checked, "plain_path": unchecked,
              "plain_path_contracts": round(unchecked_n, 2),
              "orders": len(orders)}
@@ -1044,7 +1158,8 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
         positions, t2 = read_positions(get)
         truncated = t1 or t2
         stage = "check"
-        breaches, warns, cover = evaluate(now, cfg, k, orders, positions, tol=args.tol)
+        breaches, warns, cover = evaluate(now, cfg, k, orders, positions, tol=args.tol,
+                                          write_grace=args.write_grace_secs)
     except Exception as e:  # noqa: BLE001 -- a read or the check failed: say so, keep the open set
         err = f"{stage}: {type(e).__name__}: {str(e)[:300]}"
     if err is not None:
@@ -1066,7 +1181,8 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
                stops={"market": len(cfg["stops"]), "crypto": len(cfg["crypto_stops"])},
                breaches=len(breaches), by_rule=_count(breaches), confirmed=len(confirmed),
                new_confirmed=[r["key"] for r in newly], cleared=[r["key"] for r in cleared][:200],
-               findings=breaches[:args.max_rows], warns=warns[:50], warn_count=len(warns))
+               findings=breaches[:args.max_rows], warns=warns[:50], warn_count=len(warns),
+               warn_rules=_count(warns), write_grace=args.write_grace_secs)
     alerted = 0
     if newly and args.alert:
         text, subject, body = alert_text(newly, confirmed)
@@ -1166,6 +1282,15 @@ def keep_days_default() -> int:
         return int(os.environ.get("IMM_LIMITS_AUDIT_KEEP_DAYS", KEEP_DAYS))
     except ValueError:
         return KEEP_DAYS
+
+
+def write_grace_default() -> float:
+    """WRITE RACE's grace: env IMM_LIMITS_AUDIT_WRITE_GRACE_SECS, else WRITE_GRACE_S; 0 is off."""
+    try:
+        v = float(os.environ.get("IMM_LIMITS_AUDIT_WRITE_GRACE_SECS", WRITE_GRACE_S))
+    except ValueError:
+        return WRITE_GRACE_S
+    return max(0.0, v) if math.isfinite(v) else WRITE_GRACE_S
 
 
 def effective_keep(keep_days: int) -> int:
@@ -1328,6 +1453,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--deadline-secs", type=float, default=150.0,
                            help="no Kalshi read starts after this; past it the run fails (and counts)")
             p.add_argument("--max-rows", type=int, default=300, help="findings kept per jsonl row")
+            p.add_argument("--write-grace-secs", type=float, default=write_grace_default(),
+                           help=f"WRITE RACE: seconds after an entry's size write (default "
+                                f"{WRITE_GRACE_S:g}, env IMM_LIMITS_AUDIT_WRITE_GRACE_SECS); 0 is off")
             p.add_argument("--json", action="store_true")
     return ap
 

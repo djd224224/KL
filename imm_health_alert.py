@@ -296,7 +296,27 @@ SHARD_LOG_READ_MAX = 30 * 1024 * 1024
 # Kalshi's wording for a refusal for cash (crypto_touch_mm's markers)
 CASH_REFUSAL_MARKERS = ("insufficient", "balance_too_low", "available_balance")
 SHARD_TOPUP_DOLLARS = 500.0
+# RETIRED shards (Jack 2026-12-06, on shard 1, combos, $0 since 11/14: "its
+# retired."). An empty retired shard is the plan, not a problem: it sends no
+# LOW alert, and a LOW alert still open closes without an email (an
+# all-clear would say the cash came back). REFUSED still alerts: an order
+# refused for cash there means something still trades on a shard Jack
+# retired. IMM_SHARD_CASH_RETIRED="1,3" replaces the list; "" retires none.
+SHARD_RETIRED_DEFAULT = "1"
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def shard_retired(spec: str = None) -> set:
+    """{shard} Jack retired, from IMM_SHARD_CASH_RETIRED ("1,3")."""
+    if spec is None:
+        spec = os.environ.get("IMM_SHARD_CASH_RETIRED", SHARD_RETIRED_DEFAULT)
+    out = set()
+    for part in spec.split(","):
+        try:
+            out.add(int(part))
+        except ValueError:
+            continue
+    return out
 
 
 def shard_floors(spec: str = None) -> dict:
@@ -420,11 +440,13 @@ def _all_shards_line(cash: dict) -> str:
 
 
 def _shard_problem_message(n, v, floor, series: dict, cash: dict, now: str,
-                           rec: dict) -> tuple:
+                           rec: dict, retired: bool = False) -> tuple:
     label = f"shard {n}" if n is not None else "an unknown shard"
     name = SHARD_NAMES.get(n, "")
     nref = sum(series.values())
-    if v is None:
+    if retired:
+        subj = f"Kalshi {label} is retired, but {nref} bot orders were refused for cash on it"
+    elif v is None:
         subj = f"Kalshi {label}: {nref} bot orders refused for cash"
     elif v < 1.0:
         subj = f"Kalshi {label} out of cash: ${v:,.2f}"
@@ -442,6 +464,9 @@ def _shard_problem_message(n, v, floor, series: dict, cash: dict, now: str,
     lines.append("Cash on one shard cannot back an order on another, and resting orders "
                  "reserve nothing, so the bots on this shard keep getting refused (the "
                  "crypto bots hold their quotes instead) until it is topped up.")
+    if retired:
+        lines.append(f"Shard {n} is retired (IMM_SHARD_CASH_RETIRED), so the question is "
+                     f"which bot still places orders on it, not whether to fund it.")
     if n is not None and n != 0:
         lines.append(f"To move ${SHARD_TOPUP_DOLLARS:,.0f} from shard 0 to shard {n} (you run "
                      f"this; nothing moves automatically; change the amount as needed, "
@@ -456,9 +481,14 @@ def _shard_problem_message(n, v, floor, series: dict, cash: dict, now: str,
                          f"{transfer_command(src, 0, SHARD_TOPUP_DOLLARS)}")
         else:
             lines.append("Shard 0 is the main pool: deposit to the account.")
-    lines.append(f"Flagged since {rec.get('since', now)}. Next reminder in "
-                 f"{SHARD_REALERT_HOURS:g}h while it lasts; an all-clear follows once the "
-                 f"shard is back over ${floor * SHARD_RECOVER_MULT:,.0f}.")
+    if retired:
+        lines.append(f"Flagged since {rec.get('since', now)}. Next reminder in "
+                     f"{SHARD_REALERT_HOURS:g}h while refusals continue; the alert closes "
+                     f"without an email after {SHARD_REALERT_HOURS:g}h with none.")
+    else:
+        lines.append(f"Flagged since {rec.get('since', now)}. Next reminder in "
+                     f"{SHARD_REALERT_HOURS:g}h while it lasts; an all-clear follows once the "
+                     f"shard is back over ${floor * SHARD_RECOVER_MULT:,.0f}.")
     return subj, "\n\n".join(lines)
 
 
@@ -487,26 +517,38 @@ def check_shard_cash(alerter, state: dict, now: str, get=None,
         funded = set(sc.get("funded") or []) | {n for n, v in cash.items() if v >= 1.0}
         sc["funded"] = sorted(funded)
         floors = shard_floors()
+        retired = shard_retired()
         alerts = sc.setdefault("alerts", {})
         keys = set(cash) | set(refused) | {None if k == "?" else int(k) for k in alerts}
         for n in sorted(keys, key=lambda x: (x is None, x if x is not None else 0)):
             v = cash.get(n)
             floor = floors.get(n, SHARD_FLOOR_OTHER)
             series = refused.get(n, {})
-            low = v is not None and n in funded and v < floor
+            low = v is not None and n in funded and v < floor and n not in retired
             hit = sum(series.values()) >= SHARD_REFUSAL_MIN
             key = "?" if n is None else str(n)
             rec = alerts.get(key)
             if low or hit:
                 rec = rec or {"since": now}
+                if hit:
+                    rec["refused"] = True
                 alerts[key] = rec
                 if now_ts - rec.get("sent_ts", 0) >= SHARD_REALERT_HOURS * 3600:
-                    msg = _shard_problem_message(n, v, floor, series, cash, now, rec)
+                    msg = _shard_problem_message(n, v, floor, series, cash, now, rec,
+                                                 retired=n in retired)
                     out.append(msg)
                     rec["sent_ts"] = now_ts
                     log(f"[IMM-HEALTH] ! {msg[0]}")
                     if send:
                         alerter.send_message(msg[1], subject=msg[0])
+            elif rec is not None and n in retired and (
+                    not rec.get("refused")
+                    or now_ts - rec.get("sent_ts", 0) >= SHARD_REALERT_HOURS * 3600):
+                # RETIRED: a LOW alert closes at once, a REFUSED one after a
+                # quiet re-alert window; no all-clear (no cash came back)
+                del alerts[key]
+                log(f"[IMM-HEALTH] shard {n} is retired: its open cash alert (since "
+                    f"{rec.get('since', '?')}) closed without an email")
             elif rec is not None and v is not None and v >= floor * SHARD_RECOVER_MULT:
                 subj = f"Kalshi shard {n} cash OK again: ${v:,.2f}"
                 body = (f"Kalshi exchange shard {n} has ${v:,.2f} of free cash again as of "

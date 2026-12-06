@@ -275,6 +275,8 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - `fills` and `rest` are directions, not money.
 
   Add `expect`: one line on what should move, which way, and roughly how much ($/day). Write it now, when the change goes live: that is the pre-registration, and the readout shows whether it was written before the numbers. An expectation first written at the readout is marked as not pre-registered. Open the commit (`git show <sha> --stat`, then its body) only when the subject is unclear.
+
+  Beside it, `expect_usd_day`: the same expected move as a number, net $/day for the change's whole scope. Give the larger end of a range, either way. Leave it out when you cannot put a number on it. Section 14 reads only this number, never the prose (R-261205-10): a family whose changes in the last 7 days all have one under an add's p10 can take that add as a plain proposal; otherwise the add is a holdout.
 - **Skip what cannot move P&L** (`skip`: the reason): emails, dashboards, logging, tests, docs. An env entry whose launcher commit went live in the same bot run is skipped already.
 - **Judge every readout listed** ("Read out today") with a `verdict` (worked / hurt / no-effect / inconclusive / extend) and a one-line `note` citing the numbers. The call column is a before/after, not causal.
   - **better / worse** means p <= 0.05 by an exact permutation test, a q <= 0.10 after Benjamini-Hochberg across everything read out that day, and a move of at least $5/day and 15%.
@@ -323,7 +325,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - **Cuts** moved about as predicted.
 
   The first build (186f8da) pooled adds by dollars, so the election waves zeroed every family. Quote the section's own per-family numbers, which move as readouts accrue. A family's own ratio near 0 on a handful of readouts is a hint about that family, not a law.
-- **A PROPOSAL** clears the bar when P10 gain > 0, P50 >= $5/day, the family has 10+ days of data and no change touched it in 7 days. Before filing one, check:
+- **A PROPOSAL** clears the bar when P10 gain > 0, P50 >= $5/day, the family has 10+ days of data and no change touched it in 7 days. Since 12/06 (R-261205-10) an ADD also clears it on a family that changed, when every one of those changes has an `expect_usd_day` under the add's P10; the card names each. Before filing one, check:
   1. **The family's recent history:** section 12's changes, the memory notes and git log. A regime change makes the 30-day history the wrong guide. On 11/25, for example, the Carbon Arc unwinds were turned off (a83dab0).
   2. **Jack's sizing rules:** size to target, not past it. On 11/19, trimming FX cost more than it freed.
   3. **What the step is in the bot:** the knob that sets the family's size. That is SERIES_OVERRIDES `size_mult` through the launcher's `IMM_*_SIZE_MULT`. `env_overrides.txt` takes `*_SIZE_MULT` only, and there are the family's own caps.
@@ -340,7 +342,14 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - the family's own add calibration, and how many readouts it rests on.
 - **Election and wave families:** before/after readouts cannot tell "size didn't pay" from "others sized up too" or from a program's start or end. R-261124-02's split test (half the names at one bid cap) is the clean measurement there. Prefer such a split to a before/after move.
 - **The supply check's blind spot:** program_history's `total_reward_raw` is the series' listed program total. It stays the same through a period and stays listed after the programs end (11/09: no active market, the full total still there; KXPRESPARTY: none active from 11/12, still listed). It is also per PERIOD, not per day: the bot divides `period_reward` by the period's days, and periods differ in length (the Democratic primary: about 11/06-11/08, then about 11/10-11/25, so its daily pool fell while the listed total rose 2.6x). A readout that spans a program's start, end or period change can therefore read as steady supply. Check `n_active` and the period dates around the split before naming a cause. From the first day refresh_programs reads Kalshi's whole program list (the page-cap fix, 12/05: until then each list stopped at 200 pages and no program started before ~09/26 was counted), program_history rows say `"read": "complete"` and most series' totals step up, 147 of 624 active series by 1.5x or more. A readout or `measure` whose days mix the two reads shows no supply ratio and says why (`supply_note`): that is the read changing, not supply.
-- **WAITS:** a family that clears the bar but changed in the last 7 days gets one line and no finding. Read that change out first.
+- **An ADD HOLDOUT** (since 12/06, R-261205-10; Jack: "do R-261205-10") is an add that clears the bar on a family a registered change touched in the last 7 days, where some change has no `expect_usd_day` under the add's P10. Until 12/06 these were WAITS. On 12/05, 11 of the 14 families (99.3% of resting) carried a change. Every add that cleared the bar waited: Econ & rates and Rotten Tomatoes ($33-49/day, modelled) in all 10 runs from 11/26 to 12/05. Half the family's series take the step (a series steps when `sha256("alloc-holdout:<family>:<series>")`'s first byte is odd: `imm_allocation.holdout_arm`) and half stay as they are. Both halves carry the change, so the difference in net per $1k resting between them is the step's alone: the randomized test that before/after cannot give. File the best one as kind `experiment` with:
+  - its `plan`: the bot's base size split test (`size_test_arm`, `IMM_SIZE_TEST_*`) hashes series the same way with `IMM_SIZE_TEST_SALT="alloc-holdout:<family>"`, but it is book-wide, so the plan must add a family filter (a bot change, Jack's call);
+  - the metric (the step half's net per $1k minus the hold half's, read at 7 days);
+  - a stop rule in dollars, checked daily on the step half's net minus the hold half's (as the pilots carry one: the nights pilot's $100/day halt);
+  - `expect` as a range, from the card's modelled p50 [p10, p90].
+
+  It competes for the cards like any finding, and at most one allocation decision a day still holds. IMM_REVIEW_ALLOC_HOLDOUT=0 turns holdouts and the expected-move proposals off (the 7-day freeze as before).
+- **WAITS:** a CUT that clears the bar on a family that changed in the last 7 days gets one line and no finding. Read that change out first. (Adds wait too while IMM_REVIEW_ALLOC_HOLDOUT=0.)
 - **"None clears the bar" is the usual and honest state.** Never manufacture a move. When the measured margin moved materially, give it a line in "The moat" in review.md.
 - **Losses from a known one-off** (an unwind, a wave's last day, a bad print) are not a reason to cut. Check whether the one-off sits in the window before proposing.
 
@@ -538,6 +547,7 @@ At most 5 new watches a run and 60 active. A missing input fires (the file is go
 - `scope`: an object of `series`, `events`, `waves`, `families`, `groups` (lists), `pattern` (a regex on series and events), or `"book": true`;
 - `metric`: net, rew, pnl, fills, cts or rest;
 - `expect`: one line;
+- `expect_usd_day`: the expected move as a number, net $/day (section 14's gate reads it; a value that is not a number rejects the entry);
 - `skip`: the reason it cannot move P&L;
 - `verdict`: worked, hurt, no-effect, inconclusive or extend, with a `note`, and `finding` (a fingerprint) for a revert proposal.
 
