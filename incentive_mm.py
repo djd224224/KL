@@ -13245,7 +13245,7 @@ PVD_ZERO_OFF = os.environ.get("IMM_PVD_ZERO_OFF", "1") != "0"
 # its wave's caps, the series' own cutoff (an election's voting day). On 12/04 06:12Z a hand
 # restore put 35 KXDPRESPRIMARY entries back to their prev_period (stop, size, sides and kind;
 # no limits) for the scan to re-judge; it relisted 33 by 06:45Z, and the two it left under the
-# bar, KXDPRESPRIMARY-28DC-WMOO and 28NJ-JTAL, rested 80-120 a side from the bot's next restart
+# bar, KXDPRESPRIMARY-28DC-WMOO and 28NJ-JTAL, rested 40-320 a side from the bot's next restart
 # (12:04Z) -- asks at 3-4.1c, 96-97c a contract, under w1111-elec2028's 90c side cap -- for
 # about $0.07 a period on the bot's estimate (nothing paid; no fill), until a hand stop at
 # 19:46Z 12/05.
