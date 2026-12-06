@@ -13554,7 +13554,7 @@ PVD_ZERO_OFF = os.environ.get("IMM_PVD_ZERO_OFF", "1") != "0"
 # its wave's caps, the series' own cutoff (an election's voting day). On 12/04 06:12Z a hand
 # restore put 35 KXDPRESPRIMARY entries back to their prev_period (stop, size, sides and kind;
 # no limits) for the scan to re-judge; it relisted 33 by 06:45Z, and the two it left under the
-# bar, KXDPRESPRIMARY-28DC-WMOO and 28NJ-JTAL, rested 80-120 a side from the bot's next restart
+# bar, KXDPRESPRIMARY-28DC-WMOO and 28NJ-JTAL, rested 40-320 a side from the bot's next restart
 # (12:04Z) -- asks at 3-4.1c, 96-97c a contract, under w1111-elec2028's 90c side cap -- for
 # about $0.07 a period on the bot's estimate (nothing paid; no fill), until a hand stop at
 # 19:46Z 12/05.
@@ -18115,6 +18115,84 @@ def unwind_only_quotes(quotes: List["Quote"], pos: float,
         bucket = math.ceil(new) if side == "ask" else math.floor(new)
         q = replace(near, count=int(abs(pos)), price_cents=int(bucket), price_exact=new)
     return [q]
+
+
+# WAVE UNWIND AT FULL SIZE (Jack 2026-12-05: "when unwinding market waves, if the new quote
+# is <50c then can rest full size, not just the size to unwind. because it doesnt tie up too
+# much cash"). The waves' unwind (UNWIND_WAVES_ONLY_FILE) rests ONE order of the position on
+# the side that reduces it (unwind_only_quotes). When that order costs under
+# WAVE_UNWIND_FULL_COST_C cents a contract -- a bid under 50c, or an ask over 50c (its NO
+# under 50c) -- it rests the side's FULL size instead: the side's total as the quote loop
+# built it (for these markets the reduce-only clamp keeps the side's own room, so the wave's
+# listed size, flip-through, FULL-EARN SIZE, the event's share, the correlated groups and the
+# position room are all in it, and a fill ends no further past flat than the wave's own
+# position cap), never less than the position and never more than the placement backstop's
+# cap for the side (_pvd_side_cap: a refused order would leave nothing resting). Same price,
+# same one order. The part past flat opens a position, so it takes a normal rung's price
+# checks: the order's price must sit inside the wave entry's side guard (pvd_guard_quotes
+# without the closing exemption: its limits, its band, a decided side, an OFF side) and
+# inside every fair cap the cycle applied (crypto, FX, index, combo, ...) unmoved; where it
+# does not, the unwind rests the position as before. OFF-USUAL SIZE judges the order at its own price (the unwind moves it toward the
+# touch after the side was built): more than 3c, or 40% of its cost, past the side's usual
+# price toward the taker, it keeps at most the wave's base size past flat, as the reducing
+# side of a quoting wave does. The event's room is charged the side as built, so a market
+# whose unwind costs 50c+ charges its siblings for its full side (as when it quotes).
+# Only a live, SELECTED wave market unwinding under the waves' own switch
+# (_wave_unwind_full_ok): a held market off the selection or past its stop earns nothing
+# and keeps the position, as do bot-wide UNWIND ONLY, a Carbon Arc family unwind and UNWIND
+# AT MARKET. EARN ONLY still runs after it: a full-size order outside the program's walk is
+# cut back to the position there. IMM_WAVE_UNWIND_FULL_COST_C=0 turns it off.
+WAVE_UNWIND_FULL_COST_C = max(0.0, _env_float("IMM_WAVE_UNWIND_FULL_COST_C", 50.0))
+
+
+def wave_unwind_full_quotes(unwound: List["Quote"], built: List["Quote"], pos: float,
+                            max_cost_c: float, entry: Optional[dict] = None,
+                            last: Optional[float] = None,
+                            caps: Iterable[Optional[Tuple[Optional[int], Optional[int]]]] = (),
+                            ticker: Optional[str] = None, usual: Optional[float] = None,
+                            base: int = 0, frac: float = 0.0, far: bool = False,
+                            max_n: Optional[float] = None) -> Tuple[List["Quote"], str]:
+    """WAVE UNWIND AT FULL SIZE on unwind_only_quotes' order (`unwound`: one order of |pos|
+    on the side that reduces `pos`): ([that order at the total of `built`'s non-pad rungs on
+    its side], "full") when it costs under `max_cost_c` (a bid's YES price, an ask's 100 -
+    its YES price) and its price passes `entry`'s side guard (pvd_guard_quotes, no closing
+    exemption; None skips it) and every (bid_cap, ask_floor) in `caps` unmoved
+    (mort_cap_quotes; None skips one). OFF-USUAL SIZE on the order's own price: past the
+    side's `usual` price toward the taker by more than pvd_off_usual_line (3c, or `frac` of
+    its cost), the order keeps at most `base` + |pos|, as the reducing side of a quoting
+    wave does (`base` 0, `usual` None or `far` -- far from a live fair -- skip it). Never
+    more than `max_n` (the placement backstop's side cap, _pvd_side_cap; None: no bound).
+    Otherwise (`unwound` as it was, why): "off", "flat", "cost", "size" (the side as built,
+    so bounded, is no bigger than the position), "guard" or "cap"."""
+    if max_cost_c <= 0 or len(unwound) != 1:
+        return unwound, "off"
+    q = unwound[0]
+    if abs(pos) < 1 or q.is_pad:
+        return unwound, "flat"
+    px = float(q.price_exact if q.price_exact is not None else q.price_cents)
+    cost = px if q.book_side == "bid" else 100.0 - px
+    if not cost < float(max_cost_c) - 1e-9:
+        return unwound, "cost"
+    full = sum(int(x.count) for x in built if x.book_side == q.book_side and not x.is_pad)
+    if int(base) >= 1 and usual is not None and not far:
+        line = pvd_off_usual_line(q.book_side, float(usual), PVD_OFF_USUAL_C, frac)
+        if (px > float(usual) + line) if q.book_side == "bid" else (px < float(usual) - line):
+            full = min(full, int(base) + int(abs(pos)))
+    if max_n is not None:
+        full = min(full, int(max_n))
+    if full <= int(q.count):
+        return unwound, "size"
+    fq = replace(q, count=full)
+    if entry is not None and not pvd_guard_quotes([fq], entry, last, ticker=ticker):
+        return unwound, "guard"
+    for cp in caps:
+        if cp is None:
+            continue
+        moved = mort_cap_quotes([fq], *cp)
+        if len(moved) != 1 or moved[0].price_cents != fq.price_cents \
+                or moved[0].price_exact != fq.price_exact:
+            return unwound, "cap"
+    return [fq], "full"
 
 
 def load_unwind_at_market(path: str) -> Dict[str, dict]:
@@ -34758,8 +34836,10 @@ NATNOM_NAMES_TTL_SECS = max(600.0, _env_float("IMM_NATNOM_NAMES_TTL_H", 6.0) * 3
 # most the national nominee market's YES ask + NATNOM_BID_CEIL_C (6c). Its YES
 # bid stands in when it has no ask.
 #   * A rung over the ceiling is RE-PRICED at it (twin_check_quotes).
-#   * A market where we are SHORT YES is left out: its bids buy the position
-#     back (as THE NAME BID CAP).
+#   * A market where we are SHORT YES is left out up to the short: those bids
+#     buy the position back (as THE NAME BID CAP). Since 2026-12-05 (WAVE UNWIND
+#     AT FULL SIZE) its bids past flat are re-priced at the ceiling like any
+#     bid (natnom_short_bids); until then the whole market was left out.
 #   * The buffer leaves room for home states, which trade well over national.
 #     On 11/19: Beshear KY 19/20 vs 3.8, Newsom CA 20/21 vs 11, Buttigieg NH
 #     25/26 vs 5.3, DeSantis FL 22/23 vs 16. Those were short positions, whose
@@ -34887,6 +34967,59 @@ def natnom_bid_ceiling(ticker: str, names: Dict[str, str],
     return None
 
 
+def natnom_short_bids(quotes: List["Quote"], ceiling: float, short_n: int
+                      ) -> Tuple[List["Quote"], int]:
+    """THE NATIONAL NOMINEE BID CEILING on a market where we are SHORT YES
+    (2026-12-05, with WAVE UNWIND AT FULL SIZE). Its bids over `ceiling` buy
+    the position back, so they keep their price up to `short_n` contracts,
+    best price first. Past the short they open a long, so they are re-priced
+    at the ceiling like any bid (twin_check_quotes); a rung landing on a
+    price already bid merges. A pad over the ceiling drops. Bids at or under
+    the ceiling, and asks, are untouched.
+
+    Until then a short market was left out whole, so a wave's full-size
+    buy-back (the side's whole size, past flat) would have rested over the
+    ceiling. Returns (quotes, contracts re-priced)."""
+    def px(q: "Quote") -> float:
+        return float(q.price_exact if q.price_exact is not None else q.price_cents)
+
+    over = sorted((i for i, q in enumerate(quotes)
+                   if q.book_side == "bid" and px(q) > float(ceiling) + 1e-9),
+                  key=lambda i: -px(quotes[i]))
+    if not over:
+        return quotes, 0
+    left = max(0, int(short_n))
+    keep: Dict[int, int] = {}
+    rest: List["Quote"] = []
+    for i in over:
+        q = quotes[i]
+        if q.is_pad:
+            keep[i] = 0                      # a pad over the ceiling drops
+            continue
+        k = min(int(q.count), left)
+        left -= k
+        keep[i] = k
+        if int(q.count) - k > 0:
+            rest.append(replace(q, count=int(q.count) - k))
+    out: List["Quote"] = []
+    for i, q in enumerate(quotes):
+        if i in keep:
+            if keep[i] > 0:
+                out.append(q if keep[i] == int(q.count) else replace(q, count=keep[i]))
+            continue
+        out.append(q)
+    moved = int(sum(int(r.count) for r in rest))
+    for r in twin_check_quotes(rest, float(ceiling), None)[0]:
+        for j, x in enumerate(out):
+            if (x.book_side, x.price_cents, x.price_exact, x.is_pad) == (
+                    r.book_side, r.price_cents, r.price_exact, r.is_pad):
+                out[j] = replace(x, count=int(x.count) + int(r.count))
+                break
+        else:
+            out.append(r)
+    return out, moved
+
+
 def natnom_ask_floor(ticker: str, names: Dict[str, str],
                      prices: Dict[str, Tuple[str, float]],
                      adj: Optional[float] = None,
@@ -35003,13 +35136,22 @@ NAME_BID_CAP_USD = max(0.0, _env_float("IMM_NAME_BID_CAP_USD", 100000.0))
 
 
 def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],
-                 exempt: Set[str], cap_usd: float
+                 exempt, cap_usd: float
                  ) -> Tuple[List["Quote"], Dict[Tuple[str, str], dict]]:
     """THE NAME BID CAP on a cycle's quotes.
 
     Inputs:
       * `value_per_day`: ticker -> modeled reward $/day.
-      * `exempt`: tickers left out (short YES).
+      * `exempt`: what is left out. Either a dict, ticker -> contracts left out
+        (a short YES market's bids up to its short buy the position back), or
+        a set of tickers left out whole.
+
+    THE SHORT'S BIDS PAST FLAT COUNT (2026-12-05, with WAVE UNWIND AT FULL
+    SIZE): a short market's bids are left out only up to the short, best
+    price first. Anything past it opens a long and counts like any bid. Left
+    out whole, a wave's full-size buy-back (90-145k contracts at 5-7c)
+    escaped the cap, and so did any short market quoting more than its short.
+    A trim never cuts into the part left out.
 
     Returns (quotes, report). In the quotes, the YES bids of every
     (series, name) whose bids cost over `cap_usd` are cut to fit; every other
@@ -35019,17 +35161,29 @@ def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],
     def px(q: "Quote") -> float:
         return float(q.price_exact if q.price_exact is not None else q.price_cents)
 
+    free_of: Dict[str, float] = (
+        {t: max(0.0, float(n)) for t, n in exempt.items()} if isinstance(exempt, dict)
+        else {t: math.inf for t in (exempt or ())})
     groups: Dict[Tuple[str, str], Dict[str, List[int]]] = {}
     for i, q in enumerate(quotes):
-        if q.book_side != "bid" or q.ticker in exempt:
+        if q.book_side != "bid" or free_of.get(q.ticker, 0.0) == math.inf:
             continue
         k = cand_key_of(q.ticker)
         if k is not None:
             groups.setdefault(k, {}).setdefault(q.ticker, []).append(i)
+    # each rung's contracts left out: its market's buy-back, best price first
+    free_n: Dict[int, int] = {}
+    for by_t in groups.values():
+        for t, idx in by_t.items():
+            left_free = free_of.get(t, 0.0)
+            for i in sorted(idx, key=lambda i: -px(quotes[i])):
+                f = int(math.floor(min(float(quotes[i].count), left_free) + 1e-9))
+                free_n[i] = f
+                left_free -= f
     new: Dict[int, Optional["Quote"]] = {}
     report: Dict[Tuple[str, str], dict] = {}
     for k, by_t in groups.items():
-        cost = {t: sum(px(quotes[i]) * quotes[i].count for i in idx) / 100.0
+        cost = {t: sum(px(quotes[i]) * (quotes[i].count - free_n[i]) for i in idx) / 100.0
                 for t, idx in by_t.items()}
         total = sum(cost.values())
         if total <= cap_usd + 1e-9:
@@ -35045,20 +35199,22 @@ def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],
             part = False
             for i in sorted(by_t[t], key=lambda i: -px(quotes[i])):   # best rung first
                 q = quotes[i]
-                c = px(q) * q.count / 100.0
+                fr = free_n.get(i, 0)
+                c = px(q) * (q.count - fr) / 100.0
                 if c <= left + 1e-9:
                     left -= c
                     n_keep += 1
                     continue
                 n = int(math.floor(left * 100.0 / px(q) + 1e-9)) if px(q) > 0 else 0
-                if n >= 1:
-                    new[i] = replace(q, count=n)
+                n = max(n, 0)
+                if fr + n >= 1:
+                    new[i] = replace(q, count=fr + n)
                     left -= n * px(q) / 100.0
                     n_keep += 1
                 else:
                     new[i] = None
                 part = True
-                cut_ct += int(q.count) - max(n, 0)
+                cut_ct += int(q.count) - (fr + n)
             if n_keep == 0:
                 off += 1
             elif part:
@@ -37201,6 +37357,7 @@ class IncentiveMarketMaker:
         self._unwind_waves_only_since = 0.0   # ...its mtime (UNWIND_WAVES_EXEMPT_NEW)
         self._unwind_nolead_noted: Dict[str, Any] = {}   # NO LEAD: last logged move per market
         self._unwind_past_cost_noted: Dict[str, Any] = {}  # a wave unwind resting past cost (2026-11-12)
+        self._unwind_full_noted: Dict[str, Any] = {}       # WAVE UNWIND AT FULL SIZE (2026-12-05)
         self._wave_unwind: Dict[str, "MarketMeta"] = {}   # ...held wave markets outside the selection
         self._pause_close: Dict[str, "MarketMeta"] = {}   # PAUSES REST THEIR CLOSE: held markets of paused series
         self._pause_close_noted: Optional[int] = None
@@ -37240,6 +37397,8 @@ class IncentiveMarketMaker:
         # and what it re-prices per market, last logged
         self._natnom_ask: Dict[str, Dict[str, Tuple[str, float]]] = {}
         self._natnom_bid_noted: Dict[str, tuple] = {}
+        # ...and on a short market, the contracts past flat it re-prices, last logged
+        self._natnom_short_noted: Dict[str, tuple] = {}
         # NAME BID CAP: (series, name) -> (kept, trimmed, off) last logged
         self._namecap_noted: Dict[Tuple[str, str], tuple] = {}
         # a flip-through entry's (bid, ask) rung as the quote loop sized it this
@@ -46622,13 +46781,14 @@ class IncentiveMarketMaker:
                       now_ts: float) -> List["Quote"]:
         """THE NAME BID CAP on the cycle's `desired` (name_bid_cap): states
         ranked by their modeled reward per $ of bids, the bot's short-YES
-        markets left out. "dry" logs what it would cut and returns `desired`
+        markets' bids left out up to the short (past it they count:
+        2026-12-05). "dry" logs what it would cut and returns `desired`
         as is. A name is logged (and sunk, name_bid_cap_<date>.jsonl) when
         its kept / trimmed / off state count changes, and "clear" once it is
         under the cap. Never raises: a failure leaves `desired` as is
         (logged once)."""
         try:
-            short = {t for t, p in self.pnl.pos.items() if p < -1e-9}
+            short = {t: -p for t, p in self.pnl.pos.items() if p < -1e-9}
             value = {t: float(getattr(m, "est_dollars_per_day", 0.0) or 0.0)
                      for t, m in managed.items()}
             out, rep = name_bid_cap(desired, value, short, NAME_BID_CAP_USD)
@@ -46763,7 +46923,20 @@ class IncentiveMarketMaker:
                   if floor_on else None)
             ce = (natnom_bid_ceiling(t, names, self._natnom_ask.get(meta.series) or {},
                                      self._natnom_px.get(meta.series) or {})
-                  if ceil_on and not (own_pos or 0.0) < 0 else None)
+                  if ceil_on else None)
+            # SHORT YES (2026-12-05): its bids keep their price over the ceiling up to
+            # the short (they buy it back); past flat they are re-priced at it
+            # (natnom_short_bids). The bids are then settled: the floor takes the asks.
+            short_n = int(math.floor(-float(own_pos or 0.0) + 1e-9)) \
+                if float(own_pos or 0.0) <= -1 else 0
+            if short_n and ce is not None:
+                _sq, _sn = natnom_short_bids(mq, ce[0], short_n)
+                self._natnom_short_note(t, _sn, ce, short_n)
+                if NATNOM_BID_CEIL_MODE == "on":
+                    mq = _sq
+                ce = None
+            elif t in self._natnom_short_noted:
+                self._natnom_short_note(t, 0, ce, short_n)
             _seen, moved = twin_check_quotes(mq, ce[0] if ce else None, fl[0] if fl else None)
             if floor_on:
                 self._natnom_note(t, moved, fl)
@@ -46836,6 +47009,34 @@ class IncentiveMarketMaker:
             "ts": round(time.time(), 3), "mode": NATNOM_BID_CEIL_MODE, "ticker": t,
             "side": "bid", "from": a, "to": b, "ceiling": round(ce[0], 2),
             "national": ce[1], "national_ref": ce[2], "ref": ce[3]})
+
+    def _natnom_short_note(self, t: str, n: int, ce: Optional[Tuple[float, str, float, str]],
+                           short_n: int) -> None:
+        """Log (and sink, natnom_floor_<date>.jsonl, side "bid", "short") THE
+        NATIONAL NOMINEE BID CEILING on a SHORT market when the contracts past
+        flat it re-prices change (natnom_short_bids), and "clear" once none."""
+        tag = "" if NATNOM_BID_CEIL_MODE == "on" else " (dry)"
+        key = (int(n), round(ce[0], 2)) if n and ce is not None else ()
+        prev = self._natnom_short_noted.get(t)
+        if not key:
+            if prev:
+                self._natnom_short_noted.pop(t, None)
+                why = ("no longer short" if not short_n else
+                       f"short {short_n:,}, no national price for a ceiling" if ce is None else
+                       f"short {short_n:,}, no bid past flat over the ceiling")
+                log(f"{self.tag} national nominee bid ceiling{tag} {t}: {why} (clear)")
+            return
+        if prev == key:
+            return
+        self._natnom_short_noted[t] = key
+        log(f"{self.tag} national nominee bid ceiling{tag} {t}: short {short_n:,} -- the "
+            f"buy-back keeps its price; {int(n):,} past flat re-priced at {ce[0]:g}c ({ce[1]} "
+            f"{ce[3]} {ce[2]:g}c +{NATNOM_BID_CEIL_C:g}c)")
+        self._sink("natnom_floor", {
+            "ts": round(time.time(), 3), "mode": NATNOM_BID_CEIL_MODE, "ticker": t,
+            "side": "bid", "short": int(short_n), "past_flat": int(n),
+            "ceiling": round(ce[0], 2), "national": ce[1], "national_ref": ce[2],
+            "ref": ce[3]})
 
     def _comp_lead(self, meta, yes_ext: List[List[float]], no_ext: List[List[float]]
                    ) -> Tuple[Optional[Tuple[int, int, int]],
@@ -48247,6 +48448,32 @@ class IncentiveMarketMaker:
         average cost only until it has a usual price)?"""
         return (t in self._ca_family_unwind) or (
             self._unwind_waves_only and self._waves_switch_covers(t))
+
+    def _pvd_side_cap(self, t: str, side: str) -> Optional[float]:
+        """A listed market's per-side placement cap (place_with_caps' backstop, and WAVE
+        UNWIND AT FULL SIZE's bound): its bid_size / ask_size -- or, flip-through, the size +
+        position the quote loop rested this cycle, and on an OFF side the position it closes,
+        never the 1 floor (_pvd_side_n). None off the list."""
+        e = pvd_entry(t)
+        if e is None:
+            return None
+        n = self._pvd_side_n.get(t) if (e.get("flip") or e.get("off")) else None
+        if n is not None:
+            return float(n[0] if side == "bid" else n[1])
+        return float(e.get("bsize" if side == "bid" else "asize", e["size"]))
+
+    def _wave_unwind_full_ok(self, t: str) -> bool:
+        """Does WAVE UNWIND AT FULL SIZE (WAVE_UNWIND_FULL_COST_C) reach `t`: a live wave
+        entry the selection quotes, unwinding under the waves' own switch alone -- not a held
+        market off the selection or past its stop (_wave_unwind: it earns nothing), not
+        bot-wide UNWIND ONLY, not a Carbon Arc family unwind?"""
+        if WAVE_UNWIND_FULL_COST_C <= 0 or t in self._wave_unwind or t in self._ca_family_unwind:
+            return False
+        if wave_entry(t) is None or t not in self.state.selected:
+            return False
+        if self._unwind_only and not self._unwind_waves:
+            return False              # bot-wide UNWIND ONLY covers it too: never past flat
+        return self._unwind_waves_only and self._waves_switch_covers(t)
 
     def _cheap_unwind_note(self, t: str, q: Optional["Quote"], info: dict) -> None:
         """Log THE $100 STOP (or THE AT-CAP UNWIND) on a cheap market when its
@@ -52703,12 +52930,25 @@ class IncentiveMarketMaker:
             if reduce_only:
                 # Only the reducing side, and never more than would flatten our
                 # OWN book (a +5 position must not sell 35 and flip short 30).
+                # WAVE UNWIND AT FULL SIZE (_wave_unwind_full_ok, Jack 2026-12-05): a
+                # live wave market unwinding under the waves' own switch keeps its
+                # reducing side's room as the wave quotes it -- the correlated
+                # groups' room past flat applied as above -- so that side is built
+                # at its full size; the unwind below still rests only the position
+                # unless its one order costs under WAVE_UNWIND_FULL_COST_C
+                _uf_room = abs(own_pos) >= 1 and self._wave_unwind_full_ok(t)
+                if _uf_room and corr_stress is not None and CORR_GROUPS_MODE == "on":
+                    _cb, _cs = corr_side_rooms(t, self._corr_mark(t, meta), corr_stress)
+                    room_buy = min(room_buy, max(_cb, -own_pos))
+                    room_sell = min(room_sell, max(_cs, own_pos))
                 if own_pos > 0:
                     room_buy = 0.0
-                    room_sell = min(room_sell, own_pos)
+                    if not _uf_room:
+                        room_sell = min(room_sell, own_pos)
                 elif own_pos < 0:
                     room_sell = 0.0
-                    room_buy = min(room_buy, -own_pos)
+                    if not _uf_room:
+                        room_buy = min(room_buy, -own_pos)
                 else:
                     room_buy = room_sell = 0.0
             # far-strike ask (QUAKE_ASK_STRIKES): QUAKE_ASK_MAX_CONTRACTS at
@@ -53519,6 +53759,40 @@ class IncentiveMarketMaker:
                                     f"{'-' if own_pos > 0 else '+'} {round(_u_rch, 2):g}c, "
                                     f"or cost), no lead {_u_nolead}c")
                             self._unwind_past_cost_noted[t] = _u_ck
+                    # WAVE UNWIND AT FULL SIZE (WAVE_UNWIND_FULL_COST_C, Jack 2026-12-05): an
+                    # order costing under 50c rests the side's full size as built (mq_built:
+                    # before the breakeven offset), at a price a normal rung of the wave could
+                    # rest at; logged when it starts, moves or ends
+                    if mq and self._wave_unwind_full_ok(t):
+                        _uf_n = int(mq[0].count)
+                        _uf_ent = pvd if pvd is not None else wave_entry(t)
+                        try:        # (far from a live fair: OFF-USUAL SIZE leaves the side be)
+                            _uf_far = mq[0].book_side in far_sides(t, mq, now_ts)
+                        except Exception:  # noqa: BLE001 -- the cut applies
+                            _uf_far = False
+                        mq, _uf_why = wave_unwind_full_quotes(
+                            mq, mq_built, own_pos, WAVE_UNWIND_FULL_COST_C, _uf_ent,
+                            PVD_LAST.get(t),
+                            (mort_caps, home_caps, cev_caps, fev_caps, itc_caps, lcv_caps,
+                             sd_caps, pd_caps, poke_caps), ticker=t,
+                            usual=_u_usual if PVD_OFF_USUAL_MODE == "on" else None,
+                            base=int((_uf_ent or {}).get("size") or 0),
+                            frac=pvd_off_usual_frac(t), far=_uf_far,
+                            max_n=self._pvd_side_cap(t, mq[0].book_side))
+                        _uf_k = ((mq[0].book_side, mq[0].price_cents, int(mq[0].count))
+                                 if _uf_why == "full" else None)
+                        if _uf_k != self._unwind_full_noted.get(t):
+                            if _uf_k is not None:
+                                log(f"{self.tag} wave unwind full size {t}: {_uf_k[0]} {_uf_k[2]} "
+                                    f"@ {_uf_k[1]}c in place of the position {_uf_n} (costs under "
+                                    f"{WAVE_UNWIND_FULL_COST_C:g}c a contract; past flat up to the "
+                                    f"wave's own cap)")
+                            else:
+                                log(f"{self.tag} wave unwind full size {t}: ended ({_uf_why}); "
+                                    f"rests the position {_uf_n}")
+                            self._unwind_full_noted[t] = _uf_k
+                    else:
+                        self._unwind_full_noted.pop(t, None)
             # LISTED COMBO GATE again, after every path that adds or replaces a rung since the
             # caps above (the cheap-side rung, the breakeven offset, the unwind): on a combo
             # nothing rests inside the fair band, whatever path built it
@@ -54705,16 +54979,12 @@ class IncentiveMarketMaker:
                     side_cap = max(side_cap, _fc)
                 max_level_size = max(max_level_size, _fc)
             # a POST-VOTE DEAD BOOK rests PVD_SIZE a side, never more (the
-            # quote loop sized it so, whatever the series ladder reads)
-            _pvq = pvd_entry(q.ticker)
-            if _pvq is not None:
-                side_cap = max_level_size = float(_pvq.get(
-                    "bsize" if q.book_side == "bid" else "asize", _pvq["size"]))
-                # ...or, flip-through, the size + position the quote loop rested
-                # (and on an OFF side the position it closes, never the 1 floor)
-                _pvn = self._pvd_side_n.get(q.ticker) if (_pvq.get("flip") or _pvq.get("off")) else None
-                if _pvn is not None:
-                    side_cap = max_level_size = float(_pvn[0] if q.book_side == "bid" else _pvn[1])
+            # quote loop sized it so, whatever the series ladder reads) -- or,
+            # flip-through, the size + position the quote loop rested (and on an
+            # OFF side the position it closes, never the 1 floor): _pvd_side_cap
+            _pvc = self._pvd_side_cap(q.ticker, q.book_side)
+            if _pvc is not None:
+                side_cap = max_level_size = _pvc
             # THE $100 STOP: a cheap market's unwind rests the whole position
             # on its reducing side (the quote loop sized it so this cycle)
             _cu = self._cheap_unwind.get(q.ticker)
@@ -58295,7 +58565,8 @@ class IncentiveMarketMaker:
                 f"{s} rests at most {e}'s YES ask for the same name"
                 for s, e in sorted(NATNOM_EVENTS.items()))
                + f" +{NATNOM_BID_CEIL_C:g}c (its YES bid when it has no ask); a market we "
-               f"are short YES is left out; a rung over it is re-priced at the ceiling"
+               f"are short YES is left out up to the short, its bids past flat re-priced at "
+               f"the ceiling (2026-12-05); a rung over it is re-priced at the ceiling"
                + ("" if NATNOM_BID_CEIL_MODE == "on" else " (dry: logged, nothing re-priced)")
                if NATNOM_BID_CEIL_MODE in ("on", "dry") and NATNOM_EVENTS
                else " (IMM_NATNOM_BID_CEIL=off)"))
@@ -58303,8 +58574,9 @@ class IncentiveMarketMaker:
             + (f" -- a candidate's YES bids across a per-state series' states (KXDPRESPRIMARY-"
                f"28AK-MKEL shape) cost at most ${NAME_BID_CAP_USD:,.0f}; over it the states "
                f"with the best modeled reward per $ keep theirs, the boundary state is "
-               f"trimmed from its deepest rung, the rest rest no bid; short-YES markets left "
-               f"out; asks untouched"
+               f"trimmed from its deepest rung, the rest rest no bid; a short-YES market's "
+               f"bids left out up to its short, past flat they count (2026-12-05); asks "
+               f"untouched"
                + ("" if NAME_BID_CAP_MODE == "on" else " (dry: logged, nothing cut)")
                if NAME_BID_CAP_MODE in ("on", "dry") else " (IMM_NAME_BID_CAP=off)"))
         log(f"unwind-only waves scope (2026-11-08): "

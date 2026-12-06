@@ -1,0 +1,849 @@
+"""Tests for imm_limits_audit.py. Run by module name only:
+
+    python -m unittest test_imm_limits_audit
+
+Sandboxed: every file lives in a temp dir, Kalshi is a fake reader, alerts go to a fake
+sender, and subprocess.run is replaced so nothing can text or email. Nothing here imports
+incentive_mm; TestBotSourceDrift reads its source as text."""
+import contextlib
+import glob
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import imm_limits_audit as A  # noqa: E402
+
+T0 = datetime(2026, 12, 4, 12, 10, tzinfo=timezone.utc)
+_TMP = None
+_REAL_RUN = subprocess.run
+
+
+def setUpModule():
+    global _TMP
+    _TMP = tempfile.mkdtemp(prefix="imm_limits_audit_test_")
+
+    def _no_subprocess(*a, **kw):
+        raise AssertionError(f"a test tried to run a subprocess: {a[:1]}")
+    A.subprocess.run = _no_subprocess          # nothing texts or emails from here
+
+
+def tearDownModule():
+    A.subprocess.run = _REAL_RUN
+    if _TMP and os.path.isdir(_TMP):
+        shutil.rmtree(_TMP, ignore_errors=True)
+
+
+def z(d: datetime) -> str:
+    return d.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def knobs(**over):
+    k = A.resolve_knobs({}, _TMP)
+    k.update(over)
+    return k
+
+
+def order(t, side, px, n, oid="o1"):
+    return {"ticker": t, "side": side, "yes_c": float(px), "n": float(n), "id": oid,
+            "created": "2026-12-04T12:07:58Z"}
+
+
+def cfg(waves=None, cheap=None, switches=None, stops=None, crypto_stops=None, skipped=None, k=None):
+    k = k or knobs()
+    w, sk = A.load_wave_list({"markets": waves or {}}, k)
+    c, _bad = A.load_cheap({"markets": cheap or {}}, k)
+    for t in list(c):
+        if t in w:
+            c.pop(t)
+    sk.update(skipped or {})
+    sw = {A.HALT_FILE: None, A.UNWIND_ONLY_FILE: None, A.UNWIND_WAVES_FILE: None,
+          A.UNWIND_WAVES_ONLY_FILE: None}
+    sw.update(switches or {})
+    return {"switches": sw, "waves": w, "skipped": sk, "cheap": c, "cheap_bad": {},
+            "stops": stops or {}, "crypto_stops": crypto_stops or {}}
+
+
+AHEAD = z(T0 + timedelta(days=3))
+PAST = z(T0 - timedelta(hours=7))           # the stubs' 12/04 05:00Z
+STUB = {"stop": AHEAD, "size": 40, "bid_size": 40, "ask_size": 40, "kind": "dead"}
+FULL = {"stop": AHEAD, "bid_max": 10, "ask_min": 90, "size": 300, "kind": "dead"}
+
+
+def rules(found):
+    return sorted((f["rule"], f["side"]) for f in found)
+
+
+class TestParseOrder(unittest.TestCase):
+    def test_v2_shape(self):
+        o = A.parse_order({"ticker": "KX-A", "book_side": "ask", "price_dollars": "0.0350",
+                           "remaining_count_fp": "320.00", "order_id": "x",
+                           "created_time": "2026-12-05T05:02:00Z"})
+        self.assertEqual((o["side"], o["yes_c"], o["n"]), ("ask", 3.5, 320.0))
+
+    def test_legacy_side_action(self):
+        o = A.parse_order({"ticker": "KX-A", "side": "no", "action": "buy", "no_price": 97,
+                           "remaining_count": 80})
+        self.assertEqual((o["side"], o["yes_c"], o["n"]), ("ask", 3.0, 80.0))
+        o = A.parse_order({"ticker": "KX-A", "side": "yes", "action": "buy", "yes_price": 4,
+                           "count": 40})
+        self.assertEqual((o["side"], o["yes_c"], o["n"]), ("bid", 4.0, 40.0))
+
+    def test_no_price_dollars_and_subpenny(self):
+        o = A.parse_order({"ticker": "KX-A", "book_side": "bid", "no_price_dollars": "0.997",
+                           "remaining_count": 5})
+        self.assertAlmostEqual(o["yes_c"], 0.3, places=6)
+
+    def test_unreadable(self):
+        self.assertIsNone(A.parse_order({"ticker": "KX-A", "book_side": "bid"}))
+        self.assertIsNone(A.parse_order({"ticker": "KX-A", "side": "maybe", "action": "buy",
+                                         "yes_price": 4}))
+
+
+class TestLoadWaveList(unittest.TestCase):
+    def test_sizes_off_and_cap(self):
+        w, sk = A.load_wave_list({"markets": {
+            "KX-A": dict(FULL, bid_size=0, ask_size=600),
+            "KX-B": dict(FULL, max_position=50)}}, knobs())
+        a = w["KX-A"]
+        self.assertEqual((a["bsize"], a["asize"], a["off"]), (1, 600, {"bid"}))
+        self.assertEqual(a["max_pos"], 40 * 600 / 40)
+        self.assertEqual(w["KX-B"]["max_pos"], 50.0)
+        self.assertEqual(sk, {})
+
+    def test_no_limits_loads_off(self):
+        w, sk = A.load_wave_list({"markets": {"KX-A": STUB}}, knobs())
+        self.assertTrue(w["KX-A"]["no_limits"])
+        self.assertEqual(w["KX-A"]["off"], {"bid", "ask"})
+        w, sk = A.load_wave_list({"markets": {"KX-A": STUB}}, knobs(no_limits_off=False))
+        self.assertNotIn("KX-A", w)
+        self.assertIn("KX-A", sk)
+
+    def test_stop_from_file_none_skipped_ens_ignored(self):
+        doc = {"stop": AHEAD, "markets": {"KX-A": {"bid_max": 1, "ask_min": 99}}}
+        w, sk = A.load_wave_list(doc, knobs())
+        self.assertIn("KX-A", w)
+        w, sk = A.load_wave_list({"markets": {"KX-A": {"bid_max": 1, "ask_min": 99}}}, knobs())
+        self.assertIn("KX-A", sk)
+        w, sk = A.load_wave_list({"markets": {"KXENS-1": FULL}}, knobs(ens_series=frozenset({"KXENS"})))
+        self.assertEqual((w, sk), ({}, {}))
+
+    def test_pvd_off(self):
+        w, sk = A.load_wave_list({"markets": {"KX-A": FULL}}, knobs(pvd_enable=False))
+        self.assertEqual(w, {})
+
+
+class TestEvaluate(unittest.TestCase):
+    def ev(self, c, orders, pos=None):
+        b, w, cover = A.evaluate(T0, c, knobs(), orders, pos or {})
+        return b, w, cover
+
+    def test_the_12_04_stubs(self):
+        # the leak's own shape: stub entries (no limits) whose stop had passed, quoting while flat
+        c = cfg(waves={"KXDPRESPRIMARY-28DC-WMOO": dict(STUB, stop=PAST),
+                       "KXDPRESPRIMARY-28NJ-JTAL": dict(STUB, stop=PAST)})
+        os_ = [order("KXDPRESPRIMARY-28DC-WMOO", "bid", 3, 120, "a"),
+               order("KXDPRESPRIMARY-28DC-WMOO", "ask", 4, 120, "b"),
+               order("KXDPRESPRIMARY-28NJ-JTAL", "ask", 3, 120, "c")]
+        b, _, _ = self.ev(c, os_)
+        self.assertEqual(sorted((f["ticker"], f["rule"], f["side"]) for f in b), [
+            ("KXDPRESPRIMARY-28DC-WMOO", "past_stop", "ask"),
+            ("KXDPRESPRIMARY-28DC-WMOO", "past_stop", "bid"),
+            ("KXDPRESPRIMARY-28NJ-JTAL", "past_stop", "ask")])
+        # ...and with the stop still ahead: no limits = both sides off
+        c = cfg(waves={"KXDPRESPRIMARY-28DC-WMOO": STUB})
+        b, _, _ = self.ev(c, os_[:2])
+        self.assertEqual(rules(b), [("no_limits", "ask"), ("no_limits", "bid")])
+        # ...and before 0057a95 (the bot skipped it): its orders are the plain path's
+        c = cfg(waves={"KXDPRESPRIMARY-28DC-WMOO": STUB}, k=knobs(no_limits_off=False))
+        b, _, _ = A.evaluate(T0, c, knobs(no_limits_off=False), os_[:2], {})
+        self.assertEqual(rules(b), [("skipped_entry", "*")])
+
+    def test_closes_allowed(self):
+        c = cfg(waves={"KX-A": STUB})
+        b, _, _ = self.ev(c, [order("KX-A", "ask", 50, 70)], {"KX-A": 70})
+        self.assertEqual(b, [])
+        b, _, _ = self.ev(c, [order("KX-A", "ask", 50, 100)], {"KX-A": 70})
+        self.assertEqual(rules(b), [("no_limits", "ask")])
+        self.assertIn("past flat", b[0]["detail"])
+        b, _, _ = self.ev(c, [order("KX-A", "bid", 50, 5)], {"KX-A": 70})
+        self.assertEqual(rules(b), [("no_limits", "bid")])
+        b, _, _ = self.ev(c, [order("KX-A", "bid", 50, 70.5)], {"KX-A": -70})   # tol 1
+        self.assertEqual(b, [])
+
+    def test_side_off(self):
+        c = cfg(waves={"KX-A": dict(FULL, ask_size=0)})
+        b, _, _ = self.ev(c, [order("KX-A", "ask", 95, 40), order("KX-A", "bid", 5, 300)])
+        self.assertEqual(rules(b), [("side_off", "ask")])
+        b, _, _ = self.ev(c, [order("KX-A", "ask", 95, 40)], {"KX-A": 40})
+        self.assertEqual(b, [])
+
+    def test_position_cap(self):
+        c = cfg(waves={"KX-A": dict(FULL, bid_size=300, ask_size=300)})     # cap 300 a side
+        b, _, _ = self.ev(c, [order("KX-A", "bid", 5, 100)], {"KX-A": 200})
+        self.assertEqual(b, [])
+        b, _, _ = self.ev(c, [order("KX-A", "bid", 5, 100)], {"KX-A": 250})
+        self.assertEqual(rules(b), [("position_cap", "bid")])
+        self.assertEqual(b[0]["cap"], 300.0)
+        # flip_through: long 200, the ask rests 400 -> short 200 after, inside the cap
+        b, _, _ = self.ev(c, [order("KX-A", "ask", 95, 400)], {"KX-A": 200})
+        self.assertEqual(b, [])
+        # held past the cap with nothing adding: a warning, not a breach
+        b, w, _ = self.ev(c, [order("KX-A", "ask", 95, 10)], {"KX-A": 500})
+        self.assertEqual(b, [])
+        self.assertEqual([x["rule"] for x in w], ["held_over_cap"])
+
+    def test_position_cap_scales_with_max_position(self):
+        c = cfg(waves={"KX-A": dict(FULL, size=40, bid_size=40, ask_size=80, max_position=160)})
+        # k = 160 / 80 = 2: long to 80, short to 160
+        b, _, _ = self.ev(c, [order("KX-A", "bid", 5, 81.5)])
+        self.assertEqual(rules(b), [("position_cap", "bid")])
+        b, _, _ = self.ev(c, [order("KX-A", "ask", 95, 160)])
+        self.assertEqual(b, [])
+
+    def test_waves_switch(self):
+        sw_ts = (T0 - timedelta(days=20)).timestamp()
+        old = dict(FULL)                                              # no wave_added: covered
+        new = dict(FULL, wave_added=z(T0 - timedelta(days=5)))       # after the switch
+        c = cfg(waves={"KX-OLD": old, "KX-NEW": new}, switches={A.UNWIND_WAVES_ONLY_FILE: sw_ts})
+        b, _, _ = self.ev(c, [order("KX-OLD", "bid", 5, 300), order("KX-NEW", "bid", 5, 300)])
+        self.assertEqual(sorted((f["ticker"], f["rule"]) for f in b), [("KX-OLD", "waves_unwind")])
+        # a newer wave's market unwinds once held 100+
+        b, _, _ = self.ev(c, [order("KX-NEW", "bid", 5, 50)], {"KX-NEW": 150})
+        self.assertEqual(rules(b), [("waves_unwind", "bid")])
+        b, _, _ = self.ev(c, [order("KX-NEW", "ask", 95, 150)], {"KX-NEW": 150})
+        self.assertEqual(b, [])
+        b, _, _ = self.ev(c, [order("KX-NEW", "bid", 5, 50)], {"KX-NEW": 60})
+        self.assertEqual(b, [])
+        # knob off: every listed market is covered
+        b, _, _ = A.evaluate(T0, c, knobs(exempt_new=False), [order("KX-NEW", "bid", 5, 50)], {})
+        self.assertEqual(rules(b), [("waves_unwind", "bid")])
+
+    def test_wave_unwind_full_size(self):
+        """Jack 2026-12-05: "when unwinding market waves, if the new quote is <50c then can
+        rest full size, not just the size to unwind" -- under UNWIND_ONLY_WAVES the reducing
+        side may rest up to max(position, its size as pvd_side_sizes gives it) while every
+        order on it costs under the bot's line"""
+        sw = {A.UNWIND_WAVES_ONLY_FILE: (T0 - timedelta(days=20)).timestamp()}
+        e = dict(FULL, size=200)                     # 200 a side, k 1; no wave_added: covered
+        c = cfg(waves={"KX-W": e, "KX-F": dict(e, flip_through=True),
+                       "KX-FF": dict(e, flip_through=True, flip_to_flat=True),
+                       "KX-OFF": dict(e, bid_size=0)}, switches=sw)
+        on = knobs(unwind_full_c=50.0)
+
+        def ev(os_, pos, k=on, cc=c):
+            return A.evaluate(T0, cc, k, os_, pos)[0]
+        # long 150, its ask at 51c (the NO costs 49c): the side's 200 (+ tol)
+        self.assertEqual(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}), [])
+        b = ev([order("KX-W", "ask", 51, 202)], {"KX-W": 150})
+        self.assertEqual(rules(b), [("waves_unwind", "ask")])
+        self.assertIn("past the 200 its full size", b[0]["detail"])
+        # the rule off or not in the bot: the position alone
+        self.assertEqual(rules(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}, knobs())),
+                         [("waves_unwind", "ask")])
+        self.assertEqual(rules(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150},
+                                  knobs(unwind_full_c=0.0))), [("waves_unwind", "ask")])
+        # 50c is not under 50c
+        self.assertEqual(rules(ev([order("KX-W", "ask", 50, 200)], {"KX-W": 150})), [("waves_unwind", "ask")])
+        # a short buying back at 27c (KXDPRESPRIMARY-28FL-JOSS's shape): the bid side's size
+        self.assertEqual(ev([order("KX-W", "bid", 27, 200)], {"KX-W": -150}), [])
+        self.assertEqual(rules(ev([order("KX-W", "bid", 55, 200)], {"KX-W": -150})), [("waves_unwind", "bid")])
+        # the position bigger than the side: the position
+        self.assertEqual(ev([order("KX-W", "ask", 51, 250)], {"KX-W": 250}), [])
+        # flip_through: its size + the position; flip_to_flat: max(its size, the position)
+        self.assertEqual(ev([order("KX-F", "ask", 51, 350)], {"KX-F": 150}), [])
+        self.assertIn(("waves_unwind", "ask"), rules(ev([order("KX-F", "ask", 51, 352)], {"KX-F": 150})))
+        self.assertEqual(ev([order("KX-FF", "ask", 51, 200)], {"KX-FF": 150}), [])
+        self.assertEqual(rules(ev([order("KX-FF", "ask", 51, 350)], {"KX-FF": 150})), [("waves_unwind", "ask")])
+        # an OFF side never goes past flat
+        self.assertIn(("waves_unwind", "bid"), rules(ev([order("KX-OFF", "bid", 27, 200)], {"KX-OFF": -150})))
+        # one order over the line beside one under it: the position
+        self.assertEqual(rules(ev([order("KX-W", "ask", 51, 100), order("KX-W", "ask", 48, 100, oid="o2")],
+                                  {"KX-W": 150})), [("waves_unwind", "ask")])
+        # bot-wide UNWIND_ONLY: the position; with UNWIND_ONLY_EXCEPT_WAVES, full size again
+        c2 = cfg(waves={"KX-W": e}, switches=dict(sw, **{A.UNWIND_ONLY_FILE: 1.0}))
+        self.assertEqual(rules(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}, on, c2)),
+                         [("unwind_only", "ask"), ("waves_unwind", "ask")])
+        c2["switches"][A.UNWIND_WAVES_FILE] = 1.0
+        self.assertEqual(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}, on, c2), [])
+        # past its stop: closes at the position only
+        c3 = cfg(waves={"KX-W": dict(e, stop=PAST)}, switches=sw)
+        self.assertEqual(rules(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}, on, c3)),
+                         [("past_stop", "ask")])
+        # no waves switch: the market quotes, the position cap judges it
+        c4 = cfg(waves={"KX-W": e})
+        self.assertEqual(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}, on, c4), [])
+
+    def test_unwind_only(self):
+        c = cfg(waves={"KX-W": FULL}, cheap={"KX-C": {"stop": AHEAD, "side": "yes", "px": 2, "size": 500}},
+                switches={A.UNWIND_ONLY_FILE: 1.0})
+        os_ = [order("KX-P", "bid", 40, 10), order("KX-W", "bid", 5, 10), order("KX-C", "bid", 2, 10)]
+        b, _, _ = self.ev(c, os_)
+        self.assertEqual(sorted((f["ticker"], f["rule"]) for f in b),
+                         [("KX-C", "unwind_only"), ("KX-P", "unwind_only"), ("KX-W", "unwind_only")])
+        c["switches"][A.UNWIND_WAVES_FILE] = 1.0                     # ...except the waves
+        b, _, _ = self.ev(c, os_)
+        self.assertEqual(sorted((f["ticker"], f["rule"]) for f in b),
+                         [("KX-C", "unwind_only"), ("KX-P", "unwind_only")])
+        b, _, _ = self.ev(c, [order("KX-P", "ask", 60, 10)], {"KX-P": 10})
+        self.assertEqual(b, [])
+
+    def test_halt_and_hand_stops(self):
+        c = cfg(switches={A.HALT_FILE: 1.0})
+        b, _, _ = self.ev(c, [order("KX-P", "ask", 60, 10)], {"KX-P": 10})   # even a close
+        self.assertEqual(rules(b), [("halt", "*")])
+        c = cfg(stops={"KX-P": "Jack: out"})
+        b, _, _ = self.ev(c, [order("KX-P", "ask", 60, 10)], {"KX-P": 10})
+        self.assertEqual(rules(b), [("hand_stop", "*")])
+
+    def test_stop_files_read(self):
+        now = T0.timestamp()
+        doc = {"tickers": {"KX-A": {"until": AHEAD, "why": "x"}, "KX-B": {"until": PAST},
+                           "KX-C": "junk"}}
+        self.assertEqual(A.load_stops(doc, now), {"KX-A": "x"})
+        sd = tempfile.mkdtemp(dir=_TMP)
+        k = A.resolve_knobs({}, sd)
+        with open(k["crypto_stop_file"], "w", encoding="utf-8") as fh:
+            json.dump({"tickers": {"KXBTCEVENT-1-T1": {"until": AHEAD}, "KXUSDJPYEVENT-1-T1":
+                                   {"until": AHEAD}}}, fh)
+        c = A.read_config(sd, k, T0)
+        self.assertEqual(sorted(c["crypto_stops"]), ["KXBTCEVENT-1-T1"])   # crypto strikes only
+
+    def test_cheap_book(self):
+        c = cfg(cheap={"KX-Y": {"stop": AHEAD, "side": "yes", "px": 2, "size": 1000},
+                       "KX-N": {"stop": AHEAD, "side": "no", "px": 1, "size": 1000},
+                       "KX-S": {"stop": AHEAD, "side": "yes", "px": 0.3, "size": 1000}})
+        ok = [order("KX-Y", "bid", 2, 1000), order("KX-N", "ask", 99, 1000), order("KX-S", "bid", 0.3, 5)]
+        b, _, _ = self.ev(c, ok)
+        self.assertEqual(b, [])
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 3, 10), order("KX-N", "ask", 98, 10),
+                              order("KX-S", "bid", 0.4, 5)])
+        self.assertEqual(sorted((f["ticker"], f["side"]) for f in b),
+                         [("KX-N", "ask"), ("KX-S", "bid"), ("KX-Y", "bid")])
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 2, 1000)], {"KX-Y": 500})
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+        b, _, _ = self.ev(c, [order("KX-Y", "ask", 50, 10)])
+        self.assertEqual(rules(b), [("cheap_book", "ask")])
+        b, _, _ = self.ev(c, [order("KX-Y", "ask", 50, 500)], {"KX-Y": 500})   # its unwind
+        self.assertEqual(b, [])
+
+    def test_cheap_whole_cent_px_on_a_subpenny_book(self):
+        # (live 12/05: KXMOONMAN-31-E px 2 size 4,000 rested 2,962 @ 2.7c = its $80;
+        # KXSCOTUSPOWER-29-29JAN20-R8-1 px 1 size 15,000 rested 12,500 @ 1.2c = its $150)
+        c = cfg(cheap={"KX-Y": {"stop": AHEAD, "side": "yes", "px": 2, "size": 4000},
+                       "KX-N": {"stop": AHEAD, "side": "no", "px": 1, "size": 15000}})
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 2.7, 2962), order("KX-N", "ask", 98.8, 12500)])
+        self.assertEqual(b, [])
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 2.9, 2758)])          # 2,758 x 2.9c = $79.98
+        self.assertEqual(b, [])
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 2.7, 3000)])          # $81 > $80
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 2.7, 1500)], {"KX-Y": 1500})   # held counts
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 3.0, 100), order("KX-N", "ask", 98.0, 100)])
+        self.assertEqual(rules(b), [("cheap_book", "ask"), ("cheap_book", "bid")])
+
+    def test_kept_rung_band(self):
+        # (live 12/05 23:37Z: KXPRESSTATE-MA-28-R's 22,115 bid kept after its bid size went
+        # 23,438 -> 20,000; the bot renews it at its TTL refresh, 1500 s)
+        kb = knobs(count_band=0.2, refresh_secs=1500)
+        c = cfg(waves={"KX-A": dict(FULL, size=250, bid_size=20000, ask_size=0)})
+
+        def bid(n, age_s):
+            o = order("KX-A", "bid", 5, n)
+            o["created"] = z(T0 - timedelta(seconds=age_s))
+            return o
+        b, _, _ = A.evaluate(T0, c, kb, [bid(22115, 14 * 60)], {})
+        self.assertEqual(b, [])                                   # young, inside 20%
+        b, _, _ = A.evaluate(T0, c, kb, [bid(24500, 14 * 60)], {})
+        self.assertEqual(rules(b), [("position_cap", "bid")])     # past the band
+        b, _, _ = A.evaluate(T0, c, kb, [bid(22115, 1500 + 301)], {})
+        self.assertEqual(rules(b), [("position_cap", "bid")])     # past its refresh
+        b, _, _ = A.evaluate(T0, c, knobs(), [bid(22115, 60)], {})
+        self.assertEqual(rules(b), [("position_cap", "bid")])     # offsets ladder: no band
+        # "past flat" on a close gets the same band
+        c = cfg(waves={"KX-W": STUB})
+        o = order("KX-W", "ask", 50, 115)
+        o["created"] = z(T0 - timedelta(minutes=3))
+        b, _, _ = A.evaluate(T0, c, kb, [o], {"KX-W": 100})
+        self.assertEqual(b, [])
+        o["n"] = 125.0
+        b, _, _ = A.evaluate(T0, c, kb, [o], {"KX-W": 100})
+        self.assertEqual(rules(b), [("no_limits", "ask")])
+
+    def test_knobs_from_the_bots_record(self):
+        k = A.resolve_knobs({"IMM_LADDER_MODE": "atref", "IMM_ORDER_REFRESH_SECS": "1500"}, _TMP)
+        self.assertEqual((k["count_band"], k["refresh_secs"]), (0.2, 1500))
+        k = A.resolve_knobs({}, _TMP)
+        self.assertEqual((k["count_band"], k["refresh_secs"]), (0.0, 420))
+
+    def test_off_side_held_is_no_warning(self):
+        c = cfg(waves={"KX-A": dict(FULL, ask_size=0)})
+        b, w, _ = self.ev(c, [order("KX-A", "bid", 5, 300)], {"KX-A": -300})   # the close
+        self.assertEqual((b, w), ([], []))
+
+    def test_cheap_entry_bounds(self):
+        c, bad = A.load_cheap({"markets": {
+            "KX-1": {"stop": AHEAD, "side": "yes", "px": 3, "size": 10},       # px past max 2
+            "KX-2": {"stop": AHEAD, "side": "up", "px": 1, "size": 10},
+            "KX-3": {"stop": AHEAD, "side": "no", "px": 2, "size": 20000},     # $400 > $200
+            "KX-4": {"stop": AHEAD, "side": "no", "px": 0.35, "size": 10}}}, knobs())
+        self.assertEqual((c, sorted(bad)), ({}, ["KX-1", "KX-2", "KX-3", "KX-4"]))
+
+    def test_both_lists_wave_wins(self):
+        c = cfg(waves={"KX-A": FULL}, cheap={"KX-A": {"stop": AHEAD, "side": "yes", "px": 2, "size": 5}})
+        self.assertEqual(c["cheap"], {})
+        b, _, _ = self.ev(c, [order("KX-A", "bid", 5, 300)])
+        self.assertEqual(b, [])
+
+    def test_plain_path_not_checked(self):
+        b, w, cover = self.ev(cfg(waves={"KX-A": FULL}), [order("KX-P", "bid", 40, 999999)])
+        self.assertEqual((b, w), ([], []))
+        self.assertEqual((cover["plain_path"], cover["listed"]), (1, 0))
+
+
+class TestUnwindFullKnob(unittest.TestCase):
+    """WAVE UNWIND AT FULL SIZE's cost line, as the running bot has it. The two 2026-12-05
+    builds' definitions, verbatim."""
+    SRC_COST = ('PVD_SIZE = _env_int("IMM_PVD_SIZE", 40)\n'
+                'WAVE_UNWIND_FULL_COST_C = max(0.0, _env_float("IMM_WAVE_UNWIND_FULL_COST_C", 50.0))\n')
+    SRC_UNDER = ('# IMM_WAVE_UNWIND_FULL_UNDER_C=0 turns it off.\n'
+                 'WAVE_UNWIND_FULL_UNDER_C = max(0.0, _env_float("IMM_WAVE_UNWIND_FULL_UNDER_C", 50.0))\n'
+                 '    "WAVE_UNWIND_FULL_UNDER_C",   # ...its closing order at full size under this cost\n')
+
+    def test_the_bots_own_record_first(self):
+        c, how = A.unwind_full_knob({"WAVE_UNWIND_FULL_UNDER_C": "40.0", "UNWIND_WAVES_HELD": "True"},
+                                    {}, self.SRC_COST)
+        self.assertEqual(c, 40.0)
+        self.assertIn("code:WAVE_UNWIND_FULL_UNDER_C=40.0", how)
+        self.assertEqual(A.unwind_full_knob({"WAVE_UNWIND_FULL_UNDER_C": "0.0"}, {}, self.SRC_UNDER)[0], 0.0)
+
+    def test_else_the_source_with_the_launchers_env(self):
+        self.assertEqual(A.unwind_full_knob({}, {}, self.SRC_COST)[0], 50.0)
+        self.assertEqual(A.unwind_full_knob({}, {}, self.SRC_UNDER)[0], 50.0)
+        self.assertEqual(A.unwind_full_knob({}, {"IMM_WAVE_UNWIND_FULL_UNDER_C": "0"}, self.SRC_UNDER)[0], 0.0)
+        self.assertEqual(A.unwind_full_knob({}, {"IMM_WAVE_UNWIND_FULL_COST_C": "30"}, self.SRC_COST)[0], 30.0)
+        self.assertEqual(A.unwind_full_knob({}, {"IMM_WAVE_UNWIND_FULL_COST_C": "-5"}, self.SRC_COST)[0], 0.0)
+        # (the other build's name in the env does nothing)
+        self.assertEqual(A.unwind_full_knob({}, {"IMM_WAVE_UNWIND_FULL_UNDER_C": "0"}, self.SRC_COST)[0], 50.0)
+
+    def test_not_in_the_bot_unreadable_unrecognised(self):
+        c, how = A.unwind_full_knob({}, {}, self.SRC_COST.splitlines()[0])
+        self.assertEqual(c, 0.0)
+        self.assertIn("not in the bot", how)
+        self.assertEqual(A.unwind_full_knob({}, {}, None)[0], A.UNWIND_FULL_ASSUMED_C)
+        self.assertEqual(A.unwind_full_knob({}, {}, 'WAVE_UNWIND_FULL_X = float(os.environ["Y"])\n')[0],
+                         A.UNWIND_FULL_ASSUMED_C)
+
+    def test_code_knobs_from_the_bots_row(self):
+        p = os.path.join(_TMP, "config_history_2026-12-05.jsonl")
+        rows = [{"run_id": "aaa", "mode": "LIVE", "config": {"code:WAVE_UNWIND_FULL_UNDER_C": 50.0,
+                                                             "IMM_PVD": "1"}},
+                {"run_id": "bbb", "mode": "LIVE", "config": {"code:UNWIND_WAVES_HELD": True}}]
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(r) for r in rows) + "\n")
+        self.assertEqual(A.bot_code_knobs({"path": p, "run_id": "aaa"}), {"WAVE_UNWIND_FULL_UNDER_C": "50.0"})
+        self.assertEqual(A.bot_code_knobs({"path": p, "run_id": "bbb"}), {"UNWIND_WAVES_HELD": "True"})
+        self.assertEqual(A.bot_code_knobs({"path": p, "run_id": "zzz"}), {})
+        self.assertEqual(A.bot_code_knobs(None), {})
+        self.assertEqual(A.bot_code_knobs({"path": os.path.join(_TMP, "nope.jsonl"), "run_id": "aaa"}), {})
+
+
+class TestConfirmation(unittest.TestCase):
+    def b(self, t="KX-A"):
+        return {"key": f"no_limits|{t}|bid", "rule": "no_limits", "ticker": t, "side": "bid",
+                "detail": "d", "orders": 1, "resting": 40.0, "pos": 0.0, "prices": [4.0],
+                "ids": ["x"], "oldest": ""}
+
+    def test_two_runs(self):
+        st = {"open": {}}
+        t = T0.timestamp()
+        conf, new, cl = A.advance(st, [self.b()], t, 2, 120)
+        self.assertEqual((len(conf), len(new)), (0, 0))
+        conf, new, cl = A.advance(st, [self.b()], t + 60, 2, 120)            # too soon
+        self.assertEqual((len(conf), len(new)), (0, 0))
+        conf, new, cl = A.advance(st, [self.b()], t + 300, 2, 120)
+        self.assertEqual((len(conf), len(new)), (1, 1))
+        conf, new, cl = A.advance(st, [self.b()], t + 600, 2, 120)
+        self.assertEqual((len(conf), len(new)), (1, 0))                     # alerts once
+        conf, new, cl = A.advance(st, [], t + 900, 2, 120)
+        self.assertEqual((len(conf), len(new), len(cl)), (0, 0, 1))
+        conf, new, cl = A.advance(st, [self.b()], t + 1200, 2, 120)         # back: a new one
+        self.assertEqual((len(conf), len(new)), (0, 0))
+
+
+class FakeKalshi:
+    """/portfolio/orders and /portfolio/positions in pages; `fail` raises."""
+
+    def __init__(self, orders, positions, page=2, fail=False, endless=False):
+        self.orders, self.positions, self.page = orders, positions, page
+        self.fail, self.endless, self.calls = fail, endless, []
+
+    def __call__(self, path, params):
+        self.calls.append((path, dict(params)))
+        if self.fail:
+            raise RuntimeError("HTTP 503 from the fake")
+        rows = self.orders if path == "/portfolio/orders" else self.positions
+        i = int(params.get("cursor") or 0)
+        chunk = rows[i:i + self.page]
+        nxt = str(i + self.page) if (i + self.page < len(rows) or self.endless) else ""
+        key = "orders" if path == "/portfolio/orders" else "market_positions"
+        return {key: chunk if chunk or not self.endless else rows[:1], "cursor": nxt}
+
+
+def raw_order(t, book_side, dollars, n, coid="imm-r1-abc", oid="o"):
+    return {"ticker": t, "book_side": book_side, "price_dollars": dollars, "remaining_count_fp": str(n),
+            "client_order_id": coid, "order_id": oid, "status": "resting",
+            "created_time": "2026-12-04T12:07:58Z"}
+
+
+class TestRun(unittest.TestCase):
+    def setUp(self):
+        self.sd = tempfile.mkdtemp(dir=_TMP)
+        self.od = os.path.join(self.sd, "limits_audit")
+        with open(os.path.join(self.sd, A.PVD_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"stop": AHEAD, "markets": {"KXDPRESPRIMARY-28DC-WMOO": dict(STUB, stop=PAST),
+                                                  "KX-OK": FULL}}, fh)
+        self.sent = []
+
+    def sender(self, text, subject, body, do_text):
+        self.sent.append((text, subject, body, do_text))
+        return 0
+
+    def args(self, *extra):
+        return A.build_parser().parse_args(["run", "--status-dir", self.sd, *extra])
+
+    def rows(self):
+        with open(os.path.join(self.od, "audit_2026-12-04.jsonl"), encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh]
+
+    def state(self):
+        with open(os.path.join(self.od, "state.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def flaky(self, *rcs):
+        """A sender whose emails exit with rcs in turn, then 0."""
+        it = iter(rcs)
+
+        def send(text, subject, body, do_text):
+            self.sent.append((text, subject, body, do_text))
+            return next(it, 0)
+        return send
+
+    def test_flag_confirm_alert_once(self):
+        k = FakeKalshi([raw_order("KXDPRESPRIMARY-28DC-WMOO", "ask", "0.0300", 120, oid="a"),
+                        raw_order("KX-OK", "bid", "0.0500", 300, oid="b"),
+                        raw_order("KX-FOREIGN", "bid", "0.0500", 9, coid="manual-1")], [])
+        rc1 = A.run(self.args("--alert"), get=k, now=T0, sender=self.sender)
+        rc2 = A.run(self.args("--alert"), get=k, now=T0 + timedelta(minutes=5), sender=self.sender)
+        rc3 = A.run(self.args("--alert"), get=k, now=T0 + timedelta(minutes=10), sender=self.sender)
+        self.assertEqual((rc1, rc2, rc3), (0, 1, 1))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("KXDPRESPRIMARY-28DC-WMOO", self.sent[0][0])
+        self.assertFalse(self.sent[0][3])                              # email only by default
+        with open(os.path.join(self.od, "audit_2026-12-04.jsonl"), encoding="utf-8") as fh:
+            rows = [json.loads(x) for x in fh]
+        self.assertEqual([r["breaches"] for r in rows], [1, 1, 1])
+        self.assertEqual(rows[1]["new_confirmed"], ["past_stop|KXDPRESPRIMARY-28DC-WMOO|ask"])
+        self.assertEqual(rows[0]["cover"]["orders"], 2)                # the manual order left out
+        with open(os.path.join(self.od, "state.json"), encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertIn("past_stop|KXDPRESPRIMARY-28DC-WMOO|ask", st["open"])
+        # the order goes: cleared, exit 0
+        k.orders = k.orders[1:]
+        rc4 = A.run(self.args("--alert"), get=k, now=T0 + timedelta(minutes=15), sender=self.sender)
+        self.assertEqual(rc4, 0)
+        self.assertEqual(A.status(A.build_parser().parse_args(["status", "--status-dir", self.sd])), 0)
+
+    def test_no_alert_flag_sends_nothing(self):
+        k = FakeKalshi([raw_order("KXDPRESPRIMARY-28DC-WMOO", "ask", "0.0300", 120)], [])
+        for m in (0, 5, 10):
+            A.run(self.args(), get=k, now=T0 + timedelta(minutes=m), sender=self.sender)
+        self.assertEqual(self.sent, [])
+
+    def test_read_failure_blind_alert_once(self):
+        k = FakeKalshi([], [], fail=True)
+        rcs = [A.run(self.args("--alert", "--blind-runs", "3"), get=k, now=T0 + timedelta(minutes=5 * i),
+                     sender=self.sender) for i in range(5)]
+        self.assertEqual(rcs, [3] * 5)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("BLIND", self.sent[0][0])
+        k.fail = False
+        self.assertEqual(A.run(self.args("--alert"), get=k, now=T0 + timedelta(minutes=30),
+                               sender=self.sender), 0)
+        with open(os.path.join(self.od, "state.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["fail_streak"], 0)
+
+    def test_unreadable_list_is_a_read_failure(self):
+        with open(os.path.join(self.sd, A.PVD_FILE), "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        rc = A.run(self.args(), get=FakeKalshi([], []), now=T0, sender=self.sender)
+        self.assertEqual(rc, 3)
+
+    def test_truncated_read(self):
+        k = FakeKalshi([raw_order("KX-OK", "bid", "0.0500", 1)], [], page=1, endless=True)
+        orders, truncated, bad = A.read_orders(k, pages=3)
+        self.assertTrue(truncated)
+        rc = A.run(self.args(), get=FakeKalshi([raw_order("KX-OK", "bid", "0.05", 1)] * 3, [], page=1,
+                                               endless=True), now=T0, sender=self.sender)
+        self.assertEqual(rc, 3)
+
+    def test_deadline(self):
+        t = [0.0]
+        k = FakeKalshi([raw_order("KX-OK", "bid", "0.05", 1, oid=f"o{i}") for i in range(6)], [], page=1)
+
+        def slow(path, params):
+            t[0] += 10.0
+            return k(path, params)
+        with self.assertRaises(TimeoutError):
+            A.read_orders(A.with_deadline(slow, 25.0, clock=lambda: t[0]))
+        self.assertEqual(len(k.calls), 3)                          # at 0, 10, 20 s; refused at 30
+        rc = A.run(self.args("--deadline-secs", "-1"), get=FakeKalshi([], []), now=T0, sender=self.sender)
+        self.assertEqual(rc, 3)
+        self.assertTrue(self.rows()[0]["err"].startswith("read: TimeoutError: run deadline"), self.rows()[0])
+
+    def test_truncated_reads_in_a_row_alert_blind(self):
+        k = FakeKalshi([raw_order("KX-OK", "bid", "0.05", 1)] * 3, [], page=1, endless=True)
+        rcs = [A.run(self.args("--alert", "--blind-runs", "2"), get=k, now=T0 + timedelta(minutes=5 * i),
+                     sender=self.sender) for i in range(3)]
+        self.assertEqual(rcs, [3, 3, 3])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("truncated", self.sent[0][0])
+        self.assertEqual([(r["ok"], r["fail_streak"]) for r in self.rows()], [(False, 1), (False, 2), (False, 3)])
+        self.assertNotIn("last_ok", self.state())
+
+    def test_check_crash_is_a_failed_run(self):
+        def boom(*a, **kw):
+            raise KeyError("bid_size")
+        old, A.evaluate = A.evaluate, boom
+        try:
+            rcs = [A.run(self.args("--alert", "--blind-runs", "2"), get=FakeKalshi([], []),
+                         now=T0 + timedelta(minutes=5 * i), sender=self.sender) for i in range(3)]
+        finally:
+            A.evaluate = old
+        self.assertEqual(rcs, [3, 3, 3])
+        self.assertEqual(len(self.sent), 1)                       # blind, once
+        self.assertIn("BLIND", self.sent[0][0])
+        rows = self.rows()
+        self.assertTrue(rows[0]["err"].startswith("check: KeyError"), rows[0]["err"])
+        self.assertEqual([r["fail_streak"] for r in rows], [1, 2, 3])
+        self.assertEqual(rows[1]["blind_alert_rc"], 0)
+        self.assertEqual(A.run(self.args("--alert"), get=FakeKalshi([], []), now=T0 + timedelta(minutes=20),
+                               sender=self.sender), 0)
+        self.assertEqual((self.state()["fail_streak"], self.state()["blind_alerted"]), (0, False))
+
+    def test_a_failed_alert_email_is_sent_again(self):
+        k = FakeKalshi([raw_order("KXDPRESPRIMARY-28DC-WMOO", "ask", "0.0300", 120)], [])
+        send = self.flaky(1)                                       # the first email fails
+        rcs = [A.run(self.args("--alert"), get=k, now=T0 + timedelta(minutes=m), sender=send)
+               for m in (0, 5, 10, 15)]
+        self.assertEqual(rcs, [0, 1, 1, 1])
+        self.assertEqual(len(self.sent), 2)                        # failed at +5, sent at +10, then quiet
+        self.assertEqual([r.get("alert_rc") for r in self.rows()], [None, 1, 0, None])
+        st = self.state()["open"]["past_stop|KXDPRESPRIMARY-28DC-WMOO|ask"]
+        self.assertEqual(st["alerted_at"], (T0 + timedelta(minutes=10)).timestamp())
+
+    def test_a_failed_blind_email_is_sent_again(self):
+        send = self.flaky(1)
+        for i in range(5):
+            A.run(self.args("--alert", "--blind-runs", "2"), get=FakeKalshi([], [], fail=True),
+                  now=T0 + timedelta(minutes=5 * i), sender=send)
+        self.assertEqual(len(self.sent), 2)                        # failed at run 2, sent at run 3
+        self.assertEqual([r.get("blind_alert_rc") for r in self.rows()], [None, 1, 0, None, None])
+        self.assertTrue(self.state()["blind_alerted"])
+
+    def test_main_records_a_crash(self):
+        sent = []
+
+        def boom(args, **kw):
+            raise RuntimeError("a bug in the audit")
+        old_run, old_send = A.run, A.send_alert
+        A.run = boom
+        A.send_alert = lambda text, subject, body, do_text: sent.append(text) or 0
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                rcs = [A.main(["run", "--status-dir", self.sd, "--alert", "--blind-runs", "2"])
+                       for _ in range(2)]
+        finally:
+            A.run, A.send_alert = old_run, old_send
+        self.assertEqual(rcs, [3, 3])
+        self.assertIn("a bug in the audit", err.getvalue())         # the traceback, for the task log
+        self.assertEqual(len(sent), 1)
+        self.assertIn("crash: RuntimeError", sent[0])
+        self.assertEqual(self.state()["fail_streak"], 2)
+        files = glob.glob(os.path.join(self.od, "audit_*.jsonl"))
+        self.assertEqual(len(files), 1)
+        with open(files[0], encoding="utf-8") as fh:
+            errs = [json.loads(x)["err"] for x in fh]
+        self.assertEqual([e.startswith("crash: RuntimeError: a bug") for e in errs], [True, True])
+
+    def test_unwind_full_knob_in_the_row(self):
+        src = os.path.join(self.sd, "bot_source.py")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(TestUnwindFullKnob.SRC_UNDER)
+        old = A.BOT_SOURCE
+        A.BOT_SOURCE = src
+        try:
+            A.run(self.args(), get=FakeKalshi([], []), now=T0, sender=self.sender)
+            A.BOT_SOURCE = os.path.join(self.sd, "missing.py")
+            A.run(self.args(), get=FakeKalshi([], []), now=T0 + timedelta(minutes=5), sender=self.sender)
+        finally:
+            A.BOT_SOURCE = old
+        with open(os.path.join(self.od, "audit_2026-12-04.jsonl"), encoding="utf-8") as fh:
+            rows = [json.loads(x) for x in fh]
+        self.assertEqual(rows[0]["unwind_full"]["c"], 50.0)
+        self.assertIn("IMM_WAVE_UNWIND_FULL_UNDER_C unset, default 50", rows[0]["unwind_full"]["how"])
+        self.assertIn("unreadable", rows[1]["unwind_full"]["how"])
+
+    def test_positions_paged_and_fp(self):
+        k = FakeKalshi([], [{"ticker": "KX-A", "position_fp": "-70.00"}, {"ticker": "KX-B", "position": 5},
+                            {"ticker": "KX-C", "position": 0}], page=2)
+        pos, trunc = A.read_positions(k)
+        self.assertEqual((pos, trunc), ({"KX-A": -70.0, "KX-B": 5.0}, False))
+
+
+class TestIndependence(unittest.TestCase):
+    def test_never_imports_the_bot(self):
+        with open(os.path.join(HERE, "imm_limits_audit.py"), encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIsNone(re.search(r"^\s*(import|from)\s+incentive_mm\b", src, re.M))
+        self.assertNotIn("incentive_mm", sys.modules)
+
+    def test_live_dir_untouched_by_default_args_in_tests(self):
+        # every test passes its own --status-dir; the parser's default stays the bot's own
+        self.assertEqual(A.build_parser().parse_args(["run"]).status_dir,
+                         os.environ.get("IMM_STATUS_DIR", A.LIVE_STATUS_DIR))
+
+
+class TestBotSourceDrift(unittest.TestCase):
+    """The rules and defaults this audit restates, as the bot's source says them today. A
+    failure here means incentive_mm moved: re-read the rule and update imm_limits_audit."""
+
+    @classmethod
+    def setUpClass(cls):
+        p = os.path.join(HERE, "incentive_mm.py")
+        if not os.path.exists(p):
+            raise unittest.SkipTest("incentive_mm.py not beside the test")
+        with open(p, encoding="utf-8") as fh:
+            cls.src = fh.read()
+
+    def has(self, s):
+        self.assertIn(s, self.src, f"the bot no longer says: {s}")
+
+    def test_knob_defaults(self):
+        for s in ('PVD_ENABLE = os.environ.get("IMM_PVD", "1") == "1"',
+                  'PVD_SIZE = _env_int("IMM_PVD_SIZE", 40)',
+                  'PVD_MAX_POSITION = _env_float("IMM_PVD_MAX_POSITION", 40)',
+                  'PVD_ZERO_OFF = os.environ.get("IMM_PVD_ZERO_OFF", "1") != "0"',
+                  'PVD_NO_LIMITS_OFF = os.environ.get("IMM_PVD_NO_LIMITS_OFF", "1") != "0"',
+                  'UNWIND_WAVES_EXEMPT_NEW = os.environ.get("IMM_UNWIND_WAVES_EXEMPT_NEW", "1") != "0"',
+                  'UNWIND_WAVES_HELD = os.environ.get("IMM_UNWIND_WAVES_HELD", "1") != "0"',
+                  'WAVE_UNWIND_MIN_CONTRACTS = max(1.0, _env_float("IMM_WAVE_UNWIND_MIN_CONTRACTS", 100.0))',
+                  'CHEAP_MODE = os.environ.get("IMM_CHEAP_SIDE", "on").strip().lower()',
+                  'CHEAP_PX_MAX = max(1, _env_int("IMM_CHEAP_PX_MAX", 2))',
+                  'CHEAP_PX_MIN = min(1.0, max(0.1, _env_float("IMM_CHEAP_PX_MIN", 0.1)))',
+                  'CHEAP_MAX_SIZE = max(1, _env_int("IMM_CHEAP_MAX_SIZE", 200000))',
+                  'CHEAP_MAX_USD = _env_float("IMM_CHEAP_MAX_USD", 200.0)',
+                  'CRYPTO_EVENT_FAIR = os.environ.get("IMM_CRYPTO_EVENT_FAIR", "1") == "1"',
+                  '"IMM_ENS_EVENTS", "").split(",")',
+                  'LADDER_MODE = os.environ.get("IMM_LADDER_MODE", "offsets").strip().lower()',
+                  'ATREF_COUNT_TOL_FRAC = _env_float("IMM_ATREF_COUNT_TOL", 0.2)',
+                  'ORDER_REFRESH_SECS = _env_int("IMM_ORDER_REFRESH_SECS", 420)'):
+            self.has(s)
+        self.assertEqual(set(A.KNOBS) - {"IMM_MARKET_STOP_FILE", "IMM_CRYPTO_EVENT_STOP_FILE"},
+                         {"IMM_PVD", "IMM_PVD_SIZE", "IMM_PVD_MAX_POSITION", "IMM_PVD_ZERO_OFF",
+                          "IMM_PVD_NO_LIMITS_OFF", "IMM_UNWIND_WAVES_EXEMPT_NEW", "IMM_UNWIND_WAVES_HELD",
+                          "IMM_WAVE_UNWIND_MIN_CONTRACTS", "IMM_CHEAP_SIDE", "IMM_CHEAP_PX_MAX",
+                          "IMM_CHEAP_PX_MIN", "IMM_CHEAP_MAX_SIZE", "IMM_CHEAP_MAX_USD",
+                          "IMM_CRYPTO_EVENT_FAIR", "IMM_ENS_EVENTS", "IMM_LADDER_MODE",
+                          "IMM_ATREF_COUNT_TOL", "IMM_ORDER_REFRESH_SECS"})
+
+    def test_names_and_files(self):
+        self.has('CLIENT_ORDER_PREFIX = "imm"')
+        self.has('_CRYPTO_ASSETS = ("SOL", "ETH", "BTC", "XRP", "ZEC", "HYPE", "DOGE", "BNB")')
+        self.has('_CRYPTO_EVENT_RE = re.compile(r"^KX(" + "|".join(_CRYPTO_ASSETS) + r")EVENT$")')
+        self.has('PVD_FILE = "post_vote_dead_books.json"')
+        self.has('CHEAP_FILE = "cheap_side_books.json"')
+        for n in ("HALT", "UNWIND_ONLY", "UNWIND_ONLY_EXCEPT_WAVES", "UNWIND_ONLY_WAVES"):
+            self.has(f'os.path.join(STATUS_DIR, "{n}")')
+        self.has('os.path.join(STATUS_DIR, "market_stop.json")')
+        self.has('os.path.join(STATUS_DIR, "crypto_event_stop.json")')
+        self.has(r'"IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")')
+
+    def test_rules_restated(self):
+        for s in (
+                # the list loader: sizes, OFF sides, no limits, the cap
+                'size = max(1, int(raw.get("size") or PVD_SIZE))',
+                'bsize = max(1, int(raw.get("bid_size") or size))',
+                '_zero = _v is not None and _v != "" and int(_v) <= 0',
+                'off = ["bid", "ask"]          # whatever its sizes and PVD_ZERO_OFF say',
+                'max_pos = float(raw.get("max_position") or PVD_MAX_POSITION * max(size, bsize, asize) / PVD_SIZE)',
+                'if stop is None or series_of(t) in ENS_SERIES:',
+                'fresh.setdefault(t, e)',
+                # the position room of a listed market
+                '_pv_k = pvd["max_pos"] / max(pvd["size"], pvd.get("bsize", 0), pvd.get("asize", 0), 1)',
+                'pos_room_buy = min(pos_room_buy, max(0.0, pvd.get("bsize", pvd["size"]) * _pv_k - cap_pos))',
+                'pos_room_sell = min(pos_room_sell, max(0.0, pvd.get("asize", pvd["size"]) * _pv_k + cap_pos))',
+                # an OFF side rests only the close
+                'b = int(-pos) if pos <= -1 else 0',
+                'a = int(pos) if pos >= 1 else 0',
+                # the switches
+                'n = self.cancel_all_bot_orders()',
+                'self._unwind_only and not (self._unwind_waves and listed))',
+                'return wa is not None and float(wa) > float(self._unwind_waves_only_since or 0.0)',
+                'abs(self.pnl.pos.get(t, 0.0)) >= WAVE_UNWIND_MIN_CONTRACTS',
+                # a list stop caps every listed market's cutoff, passed or not
+                '_pvd = (PVD_MARKETS.get((market or {}).get("ticker") or "")',
+                'cutoff = min(cutoff, _pvd["stop"])',
+                # hand stops: nothing at all
+                'if market_stopped(meta.ticker, now_ts):',
+                'self.cancel_market_orders(t, resting)',
+                # cheap-side books: the bounds, and a whole-cent px up inside its cent on a
+                # sub-penny book, keeping the entry's dollars
+                'or not 1 <= size <= CHEAP_MAX_SIZE or size * px / 100.0 > CHEAP_MAX_USD + 1e-9:',
+                'hi = float(p) + 1.0 if limit is None else min(float(p) + 1.0, float(limit))',
+                'n = int(max(0.0, min(float(n), math.floor(size * px / jp + 1e-9) - max(0.0, held))))',
+                # the kept-rung band: a resting rung within ATREF_COUNT_TOL of what is wanted
+                # stays until its TTL refresh
+                'tol = max(1.0, ATREF_COUNT_TOL_FRAC * q.count)',
+                'return abs(remaining - q.count) <= max(1.0, ATREF_COUNT_TOL_FRAC * q.count)',
+                'stale = age > order_refresh_secs(oid) or ('):
+            self.has(s)
+
+    def test_wave_unwind_full_size(self):
+        # what a listed market's reducing side may rest: pvd_side_sizes (flip_through: + the
+        # position; flip_to_flat: max(size, position)), and the placement backstop refuses
+        # anything over that side's cap (raised to the position under an unwind)
+        for s in ('"flip": bool(raw.get("flip_through")),',
+                  '"to_flat": bool(raw.get("flip_to_flat")),',
+                  'if entry.get("flip") and abs(pos) >= 1:',
+                  'a = max(a, int(pos))',
+                  'a += int(pos)',
+                  'b += int(-pos)',
+                  'side_cap = max(side_cap, abs(_up))',
+                  'if have_side + q.count > side_cap + 0.01:'):
+            self.has(s)
+        # WAVE UNWIND AT FULL SIZE (2026-12-05): once the bot has it, the audit must read its
+        # knob, and the rule must still be one order costing under the line, reaching only
+        # a selected live wave market under the waves' own switch
+        if "WAVE_UNWIND_FULL_" not in self.src:
+            return
+        self.assertIsNotNone(A.UNWIND_FULL_RE.search(self.src),
+                             "the bot has WAVE UNWIND AT FULL SIZE but the audit can't read its knob")
+        self.assertRegex(self.src, r'cost = px if (?:\w+\.book_side|red) == "bid" else 100\.0 - px')
+        self.assertRegex(self.src, r'if not cost < float\(\w+\) - 1e-9:')
+        self.has("def _wave_unwind_full_ok(self, t: str) -> bool:")
+        self.has("if self._unwind_only and not self._unwind_waves:")
+
+
+if __name__ == "__main__":
+    unittest.main()
