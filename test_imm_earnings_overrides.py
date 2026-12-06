@@ -10,10 +10,17 @@ ticker-day live gate (and in the UNRESOLVED email); a WRONG match moves the
 quoting cutoff and the live-gate arm to the wrong time.
 """
 
+import io
+import json
 import os
+import shutil
 import sys
+import tempfile
+import threading
+import types
 import unittest
-from datetime import date
+from datetime import date, datetime
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
@@ -502,6 +509,22 @@ class TestEnrollByShape(unittest.TestCase):
         with open(self.imm.shape_auto_path(), encoding="utf-8") as f:
             return self.json.load(f)["series"]
 
+    def test_a_shape_file_that_will_not_write_is_not_enrolled(self):
+        # the merge with claude/imm-enroller-phases (2026-12-05): a shape join whose
+        # file will not write is a failed join like any other -- before, its series
+        # stayed in `enrolled` and the 6:45 run logged them ENROLLED
+        cut = '{"series": {"KXZQOLD": '
+        with open(self.imm.shape_auto_path(), "w", encoding="utf-8") as f:
+            f.write(cut)
+        failed = []
+        enrolled, _review = ieo.enroll_new_series(self.client, dry=False, dash_get=self.dash_get,
+                                                  join_failed=failed)
+        self.assertEqual({x for x, _w, _s in enrolled}, {"KXZQSHAPETWO"})    # finecon still joins
+        self.assertEqual([(x, fam) for x, _w, _s, fam, _e in failed], [("KXZQSHAPEONE", "shape")])
+        self.assertTrue(failed[0][4].startswith("JSONDecodeError"), failed)
+        with open(self.imm.shape_auto_path(), encoding="utf-8") as f:
+            self.assertEqual(f.read(), cut)                                # left as it was
+
     def test_a_series_of_a_listed_familys_shape_joins_it(self):
         enrolled, review = ieo.enroll_new_series(self.client, dry=False, dash_get=self.dash_get)
         why = {x: w for x, w, _sample in enrolled}
@@ -567,6 +590,370 @@ class TestEnrollByShape(unittest.TestCase):
             self.assertEqual(rows[x], f"{self.WHY}; shape: no dashboard read, so whether the bot "
                                       f"quoted it before is not known: asked again next run")
         self.assertEqual(self.merged, [])
+
+
+class TestAFailedReadNeverWipesAFile(unittest.TestCase):
+    """2026-12-05 ("Make the 6:45 enroller survive one failed step"): this task
+    writes back whole every file it reads. One that was there but would not read
+    (a lock, a broken hand edit) read as EMPTY, and the write after it replaced
+    the file with this run's few entries -- 413 election series, 515 overrides on
+    12/05. Now it raises and the file is left byte for byte; every write goes
+    through this process's own temp file and replace_retry."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ieo_files_")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.logs = []
+        p = mock.patch.object(ieo, "log", lambda m, *a, **k: self.logs.append(m))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _path(self, name, body=None):
+        p = os.path.join(self.dir, name)
+        if body is not None:
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(body)
+        return p
+
+    @staticmethod
+    def _bytes(p):
+        with open(p, "rb") as f:
+            return f.read()
+
+    def _tmps(self):
+        return [f for f in os.listdir(self.dir) if f.endswith(".tmp")]
+
+    def test_what_reads_as_empty_and_what_raises(self):
+        r = ieo._read_json
+        self.assertEqual(r(self._path("missing.json"), {}), {})
+        self.assertEqual(r(self._path("empty.json", ""), {}), {})
+        self.assertEqual(r(self._path("blank.json", " \n"), {}), {})
+        self.assertEqual(r(self._path("null.json", "null"), {}), {})
+        self.assertEqual(r(self._path("bom.json", "﻿{\"a\": 1}"), {}), {"a": 1})
+        for name, body in (("cut.json", '{"series": ["KXA",'), ("list.json", '["KXA"]')):
+            with self.assertRaises(ValueError, msg=name):
+                r(self._path(name, body), {})
+        with self.assertRaises(ValueError):
+            r(self._path("shape.json", '{"series": {"KXA": {}}}'), {}, series=list)
+        self.assertEqual(r(self._path("ok.json", '{"series": ["KXA"]}'), {}, series=list),
+                         {"series": ["KXA"]})
+
+    def test_a_lock_is_read_again_and_a_lasting_one_raises(self):
+        p = self._path("locked.json", '{"series": ["KXA"]}')
+        real_open = open
+        left = {"n": 2}
+
+        def flaky(path, *a, **k):
+            if path == p and left["n"] > 0:
+                left["n"] -= 1
+                raise PermissionError(13, "sharing violation", path)
+            return real_open(path, *a, **k)
+        with mock.patch.object(ieo, "open", flaky, create=True), \
+                mock.patch.object(ieo, "_READ_WAIT_S", 0):
+            self.assertEqual(ieo._read_json(p, {}), {"series": ["KXA"]})
+            left["n"] = 10 ** 6
+            with mock.patch.object(ieo, "_READ_TRIES", 3), self.assertRaises(PermissionError):
+                ieo._read_json(p, {})
+
+    def test_a_family_file_that_will_not_read_is_left_as_it_is(self):
+        for merge, body in ((ieo._merge_series_file, '{"series": ["KXA", "KXB"'),
+                            (ieo._merge_series_file, '{"series": {"KXA": {}}}'),
+                            (ieo._merge_nfl_auto_file, '{"series": {"KXNFLA": {"size": "lad'),
+                            (ieo._merge_nfl_auto_file, '{"series": ["KXNFLA"]}')):
+            p = self._path("family.json", body)
+            before = self._bytes(p)
+            adds = ({"KXNEW": {"kind": "game"}} if merge is ieo._merge_nfl_auto_file
+                    else ["KXNEW"])
+            with self.assertRaises(ValueError, msg=body):
+                merge(p, adds)
+            self.assertEqual(self._bytes(p), before, body)
+            self.assertEqual(self._tmps(), [])
+
+    def test_every_write_goes_through_a_temp_of_its_own_and_replace_retry(self):
+        calls = []
+        real = ieo.replace_retry
+
+        def spy(src, dst, *a, **k):
+            calls.append((src, dst))
+            return real(src, dst, *a, **k)
+        fam, nfl = self._path("family.json"), self._path("nfl.json")
+        ov, meta = self._path("overrides.json"), self._path("meta.json")
+        ev, iso = "KXEARNINGSMENTIONFOO-26DEC10", "2026-12-10T16:00:00-05:00"
+        with mock.patch.object(ieo, "replace_retry", spy), \
+                mock.patch.object(ieo, "EVENT_OVERRIDES_FILE", ov), \
+                mock.patch.object(ieo, "OVERRIDE_META_FILE", meta):
+            ieo._merge_series_file(fam, ["KXB", "KXA"])
+            ieo._merge_series_file(fam, ["KXC"])
+            ieo._merge_nfl_auto_file(nfl, {"KXNFLA": {"kind": "game"}})
+            ieo.write_file({ev: iso})
+            ieo.record_meta([(ev, iso, "after close (4pm ET, Nasdaq)")], {ev: iso})
+            self.assertEqual(ieo.load_file(), {ev: iso})
+            self.assertEqual(ieo.load_meta()[ev]["confidence"], "read")
+        pid = os.getpid()
+        self.assertEqual(calls, [(f"{fam}.{pid}.tmp", fam), (f"{fam}.{pid}.tmp", fam),
+                                 (f"{nfl}.{pid}.tmp", nfl), (f"{ov}.{pid}.tmp", ov),
+                                 (f"{meta}.{pid}.tmp", meta)])
+        with open(fam, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"series": ["KXA", "KXB", "KXC"]})
+        self.assertEqual(self._tmps(), [])
+
+    def test_a_write_waits_out_a_reader_holding_the_file(self):
+        # Windows: os.replace fails while another handle holds the target -- the
+        # bot reads these files every few seconds -- and replace_retry waits
+        p = self._path("family.json", '{"series": ["KXA"]}')
+        held = open(p, encoding="utf-8")
+        t = threading.Timer(0.6, held.close)
+        t.start()
+        try:
+            ieo._merge_series_file(p, ["KXB"])
+        finally:
+            t.cancel()
+            held.close()
+        with open(p, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"series": ["KXA", "KXB"]})
+        self.assertEqual(self._tmps(), [])
+
+    def test_a_failed_write_takes_its_temp_file_away(self):
+        p = self._path("family.json", '{"series": ["KXA"]}')
+        before = self._bytes(p)
+
+        def locked(src, dst, *a, **k):
+            raise PermissionError(5, "Access is denied", dst)
+        with mock.patch.object(ieo, "replace_retry", locked), self.assertRaises(PermissionError):
+            ieo._merge_series_file(p, ["KXB"])
+        self.assertEqual(self._bytes(p), before)
+        self.assertEqual(self._tmps(), [])
+
+    def test_an_unreadable_sidecar_is_left_as_it_is(self):
+        meta = self._path("meta.json", '{"KXEARNINGSMENTIONCELH-26AUG06": {"iso": "x"')
+        before = self._bytes(meta)
+        with mock.patch.object(ieo, "OVERRIDE_META_FILE", meta):
+            ieo.record_meta([("KXEARNINGSMENTIONFOO-26DEC10", "2026-12-10T07:00:00-05:00",
+                              "hand-set by operator")],
+                            {"KXEARNINGSMENTIONFOO-26DEC10": "2026-12-10T07:00:00-05:00"})
+        self.assertEqual(self._bytes(meta), before)                 # and it never raised
+        self.assertTrue(any("sidecar not written" in m for m in self.logs), self.logs)
+
+    def test_a_join_that_will_not_write_leaves_its_series_out(self):
+        enrolled = [("KXA", "why a", "KXA-1"), ("KXB", "why b", "KXB-1"), ("KXC", "why c", "KXC-1")]
+        failed = []
+
+        def locked(path, additions):
+            raise PermissionError(5, "Access is denied", path)
+        self.assertFalse(ieo._join("election", locked, "x.json", ["KXA", "KXB"], enrolled, failed))
+        self.assertEqual(enrolled, [("KXC", "why c", "KXC-1")])
+        self.assertEqual([(s, why, fam) for s, why, _x, fam, _e in failed],
+                         [("KXA", "why a", "election"), ("KXB", "why b", "election")])
+        self.assertTrue(all(e.startswith("PermissionError") for *_r, e in failed))
+        self.assertEqual([m.split(" (")[0] for m in self.logs],
+                         ["! ENROLL FAILED KXA", "! ENROLL FAILED KXB"])
+        wrote = []
+        self.assertTrue(ieo._join("extra-allow", lambda p, a: wrote.append((p, a)), "y.json",
+                                  ["KXC"], enrolled, failed))
+        self.assertEqual(wrote, [("y.json", ["KXC"])])
+        self.assertEqual(enrolled, [("KXC", "why c", "KXC-1")])
+        self.assertEqual(len(failed), 2)
+
+
+class TestMainSurvivesOneFailedStep(unittest.TestCase):
+    """2026-12-05: the first step of the 6:45 run to raise ended the run -- a
+    Kalshi error in the enroll pass left that run's release, call, stale-ticker
+    and broadcast cutoffs unwritten and its summary and email unsent. Now each
+    step runs whatever the steps before it did; a failed one is logged "!" with
+    its traceback, named in the run summary, and the run exits 1, as when the
+    failure ended it."""
+
+    EV = "KXEARNINGSMENTIONFOO-26DEC10"
+    ISO = "2026-12-10T16:00:00-05:00"
+    OLD = "KXEARNINGSMENTIONOLD-26DEC01"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ieo_main_")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.ov = os.path.join(self.dir, "event_start_overrides.json")
+        self.summary = os.path.join(self.dir, "overrides_last_runs.json")
+        self.logs, self.mails, self.called = [], [], []
+        test = self
+
+        class _Alerter:
+            enabled = True
+
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject="", html=None):
+                test.mails.append((subject, body))
+                return True
+
+        def called(name, ret):
+            def f(*a, **k):
+                test.called.append(name)
+                return ret
+            return f
+        rel = (ieo.ET.localize(datetime(2026, 12, 10, 16, 0)), "after close (4pm ET, Nasdaq)")
+        for name, val in (
+                ("log", lambda m, *a, **k: self.logs.append(m)),
+                ("EVENT_OVERRIDES_FILE", self.ov),
+                ("OVERRIDE_META_FILE", os.path.join(self.dir, "meta.json")),
+                ("SUMMARY_FILE", self.summary), ("Alerter", _Alerter),
+                ("build_client", lambda: object()),
+                ("load_file_event_overrides", lambda: 0),
+                ("enroll_new_series", called("enroll", ([], []))),
+                ("discover_company_disclosure", called("release", [])),
+                ("discover_events", called("calls", [self.EV])),
+                ("nasdaq_release_datetime", lambda tkr, now, days: rel),
+                ("announced_release", lambda client, ev, now, rel: None),
+                ("discover_stale_ticker_events", called("stale", [])),
+                ("discover_broadcast_mention_events", called("broadcast", []))):
+            p = mock.patch.object(ieo, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        feed = types.ModuleType("imm_feed_audit")
+        feed.delta_for_email = lambda client=None, save_state=True: ([], [])
+        self.err = io.StringIO()
+        for p in (mock.patch.dict(sys.modules, {"imm_feed_audit": feed}),
+                  mock.patch("sys.stderr", self.err)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _run(self, *argv):
+        rc = ieo.main(list(argv))
+        with open(self.summary, encoding="utf-8") as f:
+            return rc, json.load(f)[-1]
+
+    def _overrides(self):
+        with open(self.ov, encoding="utf-8") as f:
+            return json.load(f)
+
+    def _ov_bytes(self):
+        with open(self.ov, "rb") as f:
+            return f.read()
+
+    def test_a_clean_run_exits_0(self):
+        rc, last = self._run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.called, ["enroll", "release", "calls", "stale", "broadcast"])
+        self.assertEqual(self._overrides(), {self.EV: self.ISO})
+        self.assertEqual(last["failed"], [])
+        self.assertNotIn("FAILED", last["tallies"])
+        self.assertTrue(any(m.startswith("no action needed") for m in self.logs))
+
+    def test_a_failed_enroll_pass_still_writes_the_cutoffs(self):
+        def down(client, dry, join_failed=None):
+            raise RuntimeError("kalshi 503")
+        with mock.patch.object(ieo, "enroll_new_series", down):
+            rc, last = self._run()
+        self.assertEqual(rc, 1)                                     # as when it ended the run
+        self.assertEqual(self.called, ["release", "calls", "stale", "broadcast"])
+        self.assertEqual(self._overrides(), {self.EV: self.ISO})    # phase 2 ran after it
+        self.assertEqual(last["failed"],
+                         [["enrolling new series (phase 1)", "RuntimeError: kalshi 503"]])
+        self.assertIn("enrolling new series (phase 1) FAILED this run: RuntimeError: kalshi 503",
+                      last["info"])
+        self.assertIn("1 step(s) FAILED", last["tallies"])
+        self.assertTrue(any(m.startswith("! enrolling new series (phase 1) FAILED")
+                            for m in self.logs))
+        self.assertIn("Traceback", self.err.getvalue())             # the task log keeps it
+        self.assertIn("RuntimeError: kalshi 503", self.err.getvalue())
+        self.assertTrue(any(m.startswith("no action email") for m in self.logs))
+
+    def test_every_cutoff_phase_is_a_step_of_its_own(self):
+        for name, step, tag in (
+                ("discover_company_disclosure", "release cutoffs (phase 3)", "release"),
+                ("discover_events", "earnings call cutoffs (phase 2)", "calls"),
+                ("discover_stale_ticker_events", "stale-ticker fixes (phase 2b)", "stale"),
+                ("discover_broadcast_mention_events", "broadcast starts (phase 4)", "broadcast")):
+            self.called.clear()
+            if os.path.exists(self.ov):
+                os.remove(self.ov)
+
+            def down(*a, **k):
+                raise RuntimeError("down")
+            with mock.patch.object(ieo, name, down):
+                rc, last = self._run()
+            self.assertEqual(rc, 1, step)
+            self.assertEqual(last["failed"], [[step, "RuntimeError: down"]], step)
+            self.assertEqual(self.called,
+                             [x for x in ("enroll", "release", "calls", "stale", "broadcast")
+                              if x != tag], step)
+            if tag != "calls":                                      # the call cutoff written
+                self.assertEqual(self._overrides(), {self.EV: self.ISO}, step)
+
+    def test_a_failed_write_is_a_failed_step(self):
+        def locked(data):
+            raise PermissionError(5, "Access is denied")
+        with mock.patch.object(ieo, "write_file", locked):
+            rc, last = self._run()
+        self.assertEqual(rc, 1)
+        self.assertEqual([s for s, _e in last["failed"]], ["writing the overrides file"])
+        self.assertFalse(os.path.exists(self.ov))
+
+    def test_a_failed_join_is_reported_not_enrolled(self):
+        def joins(client, dry, join_failed=None):
+            join_failed.append(("KXFOOELECTION", "why foo", "KXFOOELECTION-26", "election",
+                                "PermissionError: [WinError 5] Access is denied"))
+            return [("KXBAR", "why bar", "KXBAR-26")], []
+        with mock.patch.object(ieo, "enroll_new_series", joins):
+            rc, last = self._run()
+        self.assertEqual(rc, 1)
+        self.assertIn("ENROLLED KXBAR (why bar) e.g. KXBAR-26", self.logs)
+        self.assertFalse(any("ENROLLED KXFOOELECTION" in m for m in self.logs))
+        self.assertEqual(last["failed"], [["the election join",
+                                           "PermissionError: [WinError 5] Access is denied; "
+                                           "not enrolled: KXFOOELECTION"]])
+        self.assertIn("series enrolled: KXBAR  [why bar]  e.g. KXBAR-26", last["info"])
+        self.assertFalse(any(s.startswith("series enrolled: KXFOOELECTION") for s in last["info"]))
+        self.assertEqual(self._overrides(), {self.EV: self.ISO})
+
+    def test_an_unreadable_overrides_file_is_left_as_it_is(self):
+        with open(self.ov, "w", encoding="utf-8") as f:
+            f.write('{"%s": "2026-12-01T07:00:00-05:00",' % self.OLD)   # a broken hand edit
+        before = self._ov_bytes()
+        with mock.patch.object(ieo, "enroll_new_series",
+                               lambda client, dry, join_failed=None:
+                               ([("KXBAR", "why bar", "KXBAR-26")], [])):
+            rc, last = self._run()
+        self.assertEqual(self._ov_bytes(), before)       # not written over
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.called, [])                           # no cutoff step ran
+        self.assertIn("ENROLLED KXBAR (why bar) e.g. KXBAR-26", self.logs)   # the enroll pass did
+        self.assertEqual([s for s, _e in last["failed"]], ["reading the overrides file"])
+        self.assertTrue(last["action_lines"][0].startswith("!! THE OVERRIDES FILE WILL NOT READ"))
+        self.assertEqual(len(self.mails), 1)
+        self.assertIn("THE OVERRIDES FILE WILL NOT READ", self.mails[0][1])
+
+    def test_the_run_summary_keeps_8_runs_and_a_broken_one_is_replaced(self):
+        with open(self.summary, "w", encoding="utf-8") as f:
+            json.dump([{"ts": str(i)} for i in range(9)], f)
+        self.assertEqual(self._run()[0], 0)
+        with open(self.summary, encoding="utf-8") as f:
+            runs = json.load(f)
+        self.assertEqual([r["ts"] for r in runs[:7]], [str(i) for i in range(2, 9)])
+        self.assertEqual(len(runs), 8)
+        with open(self.summary, "w", encoding="utf-8") as f:
+            f.write('[{"ts": "0"},')                                  # cut short
+        rc, last = self._run()
+        self.assertEqual(rc, 0)                     # the record heals; the run did its steps
+        with open(self.summary, encoding="utf-8") as f:
+            self.assertEqual(len(json.load(f)), 1)                   # this run's alone
+        self.assertTrue(any(m.startswith("! run summary") and "will not read" in m
+                            for m in self.logs), self.logs)
+
+    def test_set_never_writes_over_an_unreadable_file(self):
+        with open(self.ov, "w", encoding="utf-8") as f:
+            f.write('{"%s": ' % self.OLD)
+        before = self._ov_bytes()
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(ieo.main(["--set", self.EV, self.ISO]), 1)
+        self.assertEqual(self._ov_bytes(), before)
+        self.assertIn("will not read", out.getvalue())
+        with open(self.ov, "w", encoding="utf-8") as f:
+            json.dump({self.OLD: "2026-12-01T07:00:00-05:00"}, f)
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(ieo.main(["--set", self.EV, self.ISO]), 0)
+        self.assertEqual(self._overrides(),
+                         {self.OLD: "2026-12-01T07:00:00-05:00", self.EV: self.ISO})
 
 
 if __name__ == "__main__":

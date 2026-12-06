@@ -35,10 +35,14 @@ import json
 import os
 import re
 import sys
+import time
+import traceback
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 
 import requests
+
+from replace_retry import replace_retry
 
 
 def _env_from_registry(name: str) -> str:
@@ -541,10 +545,13 @@ def classify_series(series: str, sample_ticker: str):
     return "review", "unclassified"
 
 
-def enroll_new_series(client, dry: bool, dash_get=None):
-    """Returns (enrolled, review) lists for the email. `dash_get()`: the IMM
-    dashboard's data object (or None), read only for a shape join (default:
-    read from the bot's status folder)."""
+def enroll_new_series(client, dry: bool, dash_get=None,
+                      join_failed: Optional[list] = None):
+    """Returns (enrolled, review) lists for the email: `enrolled` holds only the
+    series whose family file was written. A join whose file did not write goes
+    in `join_failed` (if given) as (series, why, sample, family, error) -- see
+    _join. `dash_get()`: the IMM dashboard's data object (or None), read only
+    for a shape join (default: read from the bot's status folder)."""
     load_extra_allow_series()
     imm.load_election_extra_series()
     imm.load_nfl_auto_series()
@@ -814,62 +821,98 @@ def enroll_new_series(client, dry: bool, dash_get=None):
             + (f"; newly held this run: {', '.join(sorted(newly_held))}" if newly_held else "")
             + " (python imm_info_risk.py --held)")
     if elec_additions and not dry:
-        _merge_series_file(imm.election_extra_path(), elec_additions)
-        log(f"election-enrolled {len(elec_additions)} Kalshi Elections "
-            f"series -> {imm.election_extra_path()}")
+        if _join("election", _merge_series_file, imm.election_extra_path(),
+                 elec_additions, enrolled, join_failed):
+            log(f"election-enrolled {len(elec_additions)} Kalshi Elections "
+                f"series -> {imm.election_extra_path()}")
     if fin_additions and not dry:
-        _merge_series_file(imm.FINECON_EXTRA_FILE, fin_additions)
-        log(f"finecon-extended {len(fin_additions)} Carbon Arc series -> "
-            f"{imm.FINECON_EXTRA_FILE}")
+        if _join("finecon", _merge_series_file, imm.FINECON_EXTRA_FILE,
+                 fin_additions, enrolled, join_failed):
+            log(f"finecon-extended {len(fin_additions)} Carbon Arc series -> "
+                f"{imm.FINECON_EXTRA_FILE}")
     if additions and not dry:
-        _merge_series_file(EXTRA_ALLOW_FILE, additions)
-        log(f"enrolled {len(additions)} new series -> {EXTRA_ALLOW_FILE}")
+        if _join("extra-allow", _merge_series_file, EXTRA_ALLOW_FILE,
+                 additions, enrolled, join_failed):
+            log(f"enrolled {len(additions)} new series -> {EXTRA_ALLOW_FILE}")
     if nfl_additions and not dry:
-        _merge_nfl_auto_file(imm.nfl_auto_path(), nfl_additions)
-        log(f"nfl-auto-enrolled {len(nfl_additions)} series -> {imm.nfl_auto_path()}")
-        try:
-            nfl_auto_notify(nfl_additions)
-        except Exception as e:                       # noqa: BLE001
-            log(f"! nfl auto enrollment email failed: {e!r}")
+        if _join("nfl auto", _merge_nfl_auto_file, imm.nfl_auto_path(),
+                 nfl_additions, enrolled, join_failed):
+            log(f"nfl-auto-enrolled {len(nfl_additions)} series -> {imm.nfl_auto_path()}")
+            try:
+                nfl_auto_notify(nfl_additions)
+            except Exception as e:                       # noqa: BLE001
+                log(f"! nfl auto enrollment email failed: {e!r}")
     if league_additions and not dry:
-        _merge_nfl_auto_file(imm.league_auto_path(), league_additions)
-        log(f"league-auto-enrolled {len(league_additions)} series "
-            f"({', '.join(sorted(league_additions))}) -> {imm.league_auto_path()}")
-        try:
-            league_auto_notify(league_additions)
-        except Exception as e:                       # noqa: BLE001
-            log(f"! league auto enrollment email failed: {e!r}")
+        if _join("league auto", _merge_nfl_auto_file, imm.league_auto_path(),
+                 league_additions, enrolled, join_failed):
+            log(f"league-auto-enrolled {len(league_additions)} series "
+                f"({', '.join(sorted(league_additions))}) -> {imm.league_auto_path()}")
+            try:
+                league_auto_notify(league_additions)
+            except Exception as e:                       # noqa: BLE001
+                log(f"! league auto enrollment email failed: {e!r}")
     if awards_additions and not dry:
-        _merge_series_file(imm.awards_extra_path(), awards_additions)
-        log(f"awards-enrolled {len(awards_additions)} Kalshi award-tagged "
-            f"series -> {imm.awards_extra_path()}")
+        if _join("awards", _merge_series_file, imm.awards_extra_path(),
+                 awards_additions, enrolled, join_failed):
+            log(f"awards-enrolled {len(awards_additions)} Kalshi award-tagged "
+                f"series -> {imm.awards_extra_path()}")
     if grad_additions and not dry:
-        _merge_nfl_auto_file(imm.graduate_auto_path(), grad_additions)
-        log(f"graduate-enrolled {len(grad_additions)} series "
-            f"({', '.join(sorted(grad_additions))}) -> {imm.graduate_auto_path()}")
+        if _join("graduate", _merge_nfl_auto_file, imm.graduate_auto_path(),
+                 grad_additions, enrolled, join_failed):
+            log(f"graduate-enrolled {len(grad_additions)} series "
+                f"({', '.join(sorted(grad_additions))}) -> {imm.graduate_auto_path()}")
     if mention_additions and not dry:
-        _merge_series_file(imm.mention_auto_path(), mention_additions)
-        log(f"mention-enrolled {len(mention_additions)} single-event Mentions "
-            f"series ({', '.join(sorted(mention_additions))}) -> {imm.mention_auto_path()}")
+        if _join("mention", _merge_series_file, imm.mention_auto_path(),
+                 mention_additions, enrolled, join_failed):
+            log(f"mention-enrolled {len(mention_additions)} single-event Mentions "
+                f"series ({', '.join(sorted(mention_additions))}) -> {imm.mention_auto_path()}")
     if shape_additions and not dry:
-        try:
-            imm_shape_join.merge_shape_file(imm.shape_auto_path(), shape_additions)
+        # never the rest of this pass, nor the task's release phases after it
+        # (landing review 2026-12-04): a shape file that will not write is a
+        # failed join like any other (_join), its series out of `enrolled` --
+        # the next run asks again
+        if _join("shape", imm_shape_join.merge_shape_file, imm.shape_auto_path(),
+                 shape_additions, enrolled, join_failed):
             log(f"shape-enrolled {len(shape_additions)} series ("
                 + ", ".join(f"{k} as {v['sibling']}" for k, v in sorted(shape_additions.items()))
                 + f") -> {imm.shape_auto_path()}")
-        except (OSError, ValueError) as e:
-            # never the rest of this pass, nor the task's release phases after
-            # it (landing review 2026-12-04): the joins wait for the next run
-            log(f"! shape joins not written ({e}); asked again next run")
     if politics_additions and not dry:
-        _merge_series_file(imm.politics_auto_path(), politics_additions)
-        log(f"politics-enrolled {len(politics_additions)} Politics series "
-            f"({', '.join(sorted(politics_additions))}) -> {imm.politics_auto_path()}")
-        try:
-            politics_auto_notify(politics_additions)
-        except Exception as e:                       # noqa: BLE001
-            log(f"! politics auto enrollment email failed: {e!r}")
+        if _join("politics", _merge_series_file, imm.politics_auto_path(),
+                 politics_additions, enrolled, join_failed):
+            log(f"politics-enrolled {len(politics_additions)} Politics series "
+                f"({', '.join(sorted(politics_additions))}) -> {imm.politics_auto_path()}")
+            try:
+                politics_auto_notify(politics_additions)
+            except Exception as e:                       # noqa: BLE001
+                log(f"! politics auto enrollment email failed: {e!r}")
     return enrolled, review
+
+
+def _join(family: str, merge, path: str, additions, enrolled: list,
+          failed: Optional[list] = None) -> bool:
+    """merge(path, additions): one family's joins into its file; True once
+    written. A file that will not write stops only its own family (2026-12-05,
+    "Make the 6:45 enroller survive one failed step"): each of its series is
+    logged ENROLL FAILED with the error, comes out of `enrolled` -- it is not
+    enrolled, and the next run asks again -- and goes in `failed` as (series,
+    why, sample, family, error); then False, and the caller goes on to the next
+    family. Before, the first such file ended the pass, and with it the 6:45
+    task's release, call and broadcast phases."""
+    try:
+        merge(path, additions)
+        return True
+    except Exception as e:                                   # noqa: BLE001
+        err = f"{type(e).__name__}: {e}"
+        names = set(additions)
+        rows = {r[0]: r for r in enrolled}
+        for s in sorted(names):
+            _s, why, sample = rows.get(s, (s, "", ""))
+            log(f"! ENROLL FAILED {s} ({why}) e.g. {sample}: the {family} join did not "
+                f"write ({err}); not enrolled, asked again next run")
+            if failed is not None:
+                failed.append((s, why, sample, family, err))
+        enrolled[:] = [r for r in enrolled if r[0] not in names]
+        return False
 
 
 # THE POLITICS FAMILY BY KALSHI CATEGORY (Jack 2026-11-06: "go through the
@@ -1318,20 +1361,12 @@ def _merge_nfl_auto_file(path: str, additions: dict) -> None:
     """Add entries to incentive_mm.NFL_AUTO_FILE, atomically. An existing
     entry is never overwritten, so a hand-set "size" survives. The graduate
     families' file (GRADUATE_AUTO_FILE) has the same {"series": {S: entry}}
-    shape and is merged here too."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f) or {}
-    except (OSError, ValueError):
-        data = {}
-    cur = dict(data.get("series") or {})
+    shape and is merged here too. A file that is there but will not read, or
+    is not in that shape, raises and is left as it is (_read_json)."""
+    cur = dict(_read_json(path, {}, series=dict).get("series") or {})
     for s_, e in additions.items():
         cur.setdefault(s_, e)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"series": dict(sorted(cur.items()))}, f, indent=1)
-    os.replace(tmp, path)
+    _write_json(path, {"series": dict(sorted(cur.items()))}, indent=1)
 
 
 def nfl_auto_notify(additions: dict) -> None:
@@ -1612,19 +1647,12 @@ def carbon_arc_series(client, series: str) -> bool:
 
 
 def _merge_series_file(path: str, additions) -> None:
-    """Merge series into a {"series": [...]} json file, atomically."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f) or {}
-    except (OSError, ValueError):
-        data = {}
-    cur = set(data.get("series") or [])
+    """Merge series into a {"series": [...]} json file, atomically. A file
+    that is there but will not read, or is not in that shape, raises and is
+    left as it is (_read_json)."""
+    cur = set(_read_json(path, {}, series=list).get("series") or [])
     cur.update(additions)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"series": sorted(cur)}, f, indent=1)
-    os.replace(tmp, path)
+    _write_json(path, {"series": sorted(cur)}, indent=1)
 
 
 # ---- company-disclosure release-time cutoffs (Jack 2026-07-23) --------------
@@ -2117,20 +2145,78 @@ def auto_broadcast_start(client, ev: str, series: str):
     return None, None, None, title
 
 
-def load_file() -> dict:
+# A FAILED STEP DOES NOT WIPE A FILE (2026-12-05, "Make the 6:45 enroller survive
+# one failed step"). This task reads, changes and writes back whole every file it
+# keeps: the overrides (515 events on 12/05), their provenance sidecar, and the
+# family files the bot hot-reloads (election_extra_series.json: 413 series). So:
+#   - _read_json: a file that is there but will not read -- a sharing violation
+#     past ~10 s of retries, a hand edit that broke the JSON, the wrong shape --
+#     RAISES. It read as empty, and the write after it made that real: every
+#     enrolled series out of a family file, every hand --set out of the overrides
+#     (and the bot forgets an override the file drops). A file that is not
+#     there, or holds nothing, reads as empty.
+#   - _write_json: through a temp file of this process's own (the 6:45 task, the
+#     family watch and a hand --set write the same files, and one shared ".tmp"
+#     let one move the other's half-written file into place), swapped in by
+#     replace_retry: the bot holds these open every few seconds, and a bare
+#     os.replace fails while it does (Windows).
+_READ_TRIES = 40
+_READ_WAIT_S = 0.25
+
+
+def _read_json(path: str, default, series=None):
+    """The JSON in `path`: `default` when the file is not there, is empty or holds
+    null. Raises (OSError, ValueError) when it is there and will not read, or is
+    not of `default`'s type (or, given `series`, its "series" is not of that
+    type): never read as empty."""
+    txt = ""
+    for i in range(max(1, _READ_TRIES)):
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                txt = f.read()
+            break
+        except FileNotFoundError:
+            return default
+        except PermissionError:
+            if i >= _READ_TRIES - 1:
+                raise
+            time.sleep(_READ_WAIT_S)
+    data = json.loads(txt) if txt.strip() else None
+    if data is None:
+        return default
+    if not isinstance(data, type(default)):
+        raise ValueError(f"{path} holds a {type(data).__name__}, not a "
+                         f"{type(default).__name__}: left as it is")
+    if series is not None and not isinstance(data.get("series") or series(), series):
+        raise ValueError(f'{path}: its "series" is not a {series.__name__}: left as it is')
+    return data
+
+
+def _write_json(path: str, data, **dump_kw) -> None:
+    """`data` into `path` whole: a temp file of this process's own, swapped in by
+    replace_retry. A failed write removes its temp file and raises."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
     try:
-        with open(EVENT_OVERRIDES_FILE, encoding="utf-8") as f:
-            return json.load(f) or {}
-    except (OSError, ValueError):
-        return {}
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, **dump_kw)
+        replace_retry(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_file() -> dict:
+    """The overrides file, {event: ISO}; {} when it is not there. A file that is
+    there but will not read raises (_read_json): every caller writes it back whole."""
+    return _read_json(EVENT_OVERRIDES_FILE, {})
 
 
 def write_file(data: dict) -> None:
-    os.makedirs(os.path.dirname(EVENT_OVERRIDES_FILE), exist_ok=True)
-    tmp = EVENT_OVERRIDES_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=1, sort_keys=True)
-    os.replace(tmp, EVENT_OVERRIDES_FILE)
+    _write_json(EVENT_OVERRIDES_FILE, data, indent=1, sort_keys=True)
 
 
 # ---------------------------------------------------------------------------
@@ -2206,9 +2292,11 @@ def record_meta(resolutions, file_data: dict) -> None:
     the overrides file no longer has. `resolutions` is [(event, iso, label)].
 
     Never raises: the sidecar is advisory and must never be able to take down
-    the scheduled task that writes the real overrides."""
+    the scheduled task that writes the real overrides. A sidecar that is there
+    but will not read is left as it is (logged): written over, every guess on
+    it would have lost the record that re-checks it (provisional_events)."""
     try:
-        meta = load_meta()
+        meta = _read_json(OVERRIDE_META_FILE, {})
         stamp = datetime.now(timezone.utc).isoformat()
         for t in resolutions:
             try:
@@ -2219,11 +2307,7 @@ def record_meta(resolutions, file_data: dict) -> None:
                         "label": label, "asof": stamp}
         for ev in [e for e in meta if e not in file_data]:
             meta.pop(ev, None)
-        os.makedirs(os.path.dirname(OVERRIDE_META_FILE), exist_ok=True)
-        tmp = OVERRIDE_META_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=1, sort_keys=True)
-        os.replace(tmp, OVERRIDE_META_FILE)
+        _write_json(OVERRIDE_META_FILE, meta, indent=1, sort_keys=True)
     except Exception as e:                       # advisory only — never fatal
         log(f"! override provenance sidecar not written: {e}")
 
@@ -2280,7 +2364,12 @@ def main(argv=None) -> int:
         if parse_iso_utc(iso) is None:
             print(f"unparseable ISO datetime: {iso}")
             return 2
-        data = load_file()
+        try:
+            data = load_file()
+        except (OSError, ValueError) as e:       # never written over (load_file)
+            print(f"{EVENT_OVERRIDES_FILE} will not read ({type(e).__name__}: {e}); "
+                  f"nothing written")
+            return 1
         data[ev] = iso
         write_file(data)
         # A --set SUPERSEDES whatever the resolver guessed. Recording it is what
@@ -2293,63 +2382,101 @@ def main(argv=None) -> int:
 
     client = build_client()
     load_file_event_overrides()          # bring file entries into the dict
-    file_data = load_file()
+
+    # ONE FAILED STEP, NOT A FAILED RUN (2026-12-05, "Make the 6:45 enroller
+    # survive one failed step"). The first step to raise used to end the run: a
+    # Kalshi error in the enroll pass left every release, call, stale-ticker and
+    # broadcast cutoff of that run unresolved, and its summary and email unsent.
+    # Now each step runs whatever the steps before it did. One that raises is
+    # reported as the end of the run was -- "!" and its traceback in the task
+    # log, and exit 1 for Task Scheduler's last result (the daily review reads
+    # all three) -- and is named in the run summary the 7:20 email reads.
+    failed: List[Tuple[str, str]] = []              # (step, error)
+
+    def step_failed(step: str, e: BaseException) -> None:
+        err = f"{type(e).__name__}: {e}"
+        failed.append((step, err))
+        log(f"! {step} FAILED this run ({err}); the other steps still run")
+        traceback.print_exc()
+
+    # The overrides file is read whole and written back whole: one that is there
+    # but will not read stops the four cutoff steps and the write (read as
+    # empty, the write replaced every override on file with this run's few).
+    read_err = ""
+    try:
+        file_data = load_file()
+    except Exception as e:                           # noqa: BLE001
+        step_failed("reading the overrides file", e)
+        file_data, read_err = {}, f"{type(e).__name__}: {e}"
+    cutoffs = not read_err
 
     # Phase 1: enroll newly-programmed series that fit the strategy families.
-    enrolled, review = enroll_new_series(client, dry=args.dry)
+    # A family file that will not write leaves out only its own series (_join).
+    enrolled, review, join_failed = [], [], []
+    try:
+        enrolled, review = enroll_new_series(client, dry=args.dry, join_failed=join_failed)
+    except Exception as e:                           # noqa: BLE001
+        step_failed("enrolling new series (phase 1)", e)
     for s, why, sample in enrolled:
         log(f"ENROLLED {s} ({why}) e.g. {sample}")
     for s, why, sample in review:
         log(f"review: {s} ({why}) e.g. {sample}")
+    for fam in sorted({f for _s, _w, _x, f, _e in join_failed}):
+        rows = [(s, e) for s, _w, _x, f, e in join_failed if f == fam]
+        failed.append((f"the {fam} join", f"{rows[0][1]}; not enrolled: "
+                                          + ", ".join(s for s, _e in rows)))
 
     # Phase 3: company-disclosure RELEASE-time cutoffs. Parity with the call
     # check — scrape the settlement-source pages for the report date + after-
     # close/before-open timing, write the release override, flag the rest.
     now = datetime.now(timezone.utc)
-    disclosure = discover_company_disclosure(client, now)
     rel_resolved, rel_unresolved = [], []
-    for ev, occ_iso in disclosure:
-        occ = parse_iso_utc(occ_iso or "")
-        # Anchor for a year-less page date. Was `occ.year if occ else now.year`,
-        # which lands a year LATE when the page date and the anchor fall either
-        # side of Dec/Jan (a Dec 30 report read against a Jan occurrence).
-        release_ref = occ or parse_event_date(ev) or now
-        found = None
-        # (a) precise IR/press page, if Kalshi's settlement source is a real one
-        for url in source_urls(client, ev):
-            try:
-                page = requests.get(url, headers=UA, timeout=15).text
-            except Exception as e:
-                log(f"! fetch failed {url}: {e}")
-                continue
-            hit = parse_release_time(page, ref=release_ref)
-            if hit and ir_date_too_late(hit[0], release_ref):
-                log(f"! IR release date {hit[0].isoformat()} for {ev} is more than "
-                    f"{IR_LATE_GUARD_DAYS}d after the event date; not written "
-                    f"(fail closed) [{url}]")
-                hit = None
-            if hit:
-                found = (url, *hit)
-                break
-        # (b) fall back to the Nasdaq earnings calendar by ticker (overrides a
-        # useless fiscal.ai-style settlement source with the real report date)
-        if not found:
-            ticker = COMPANY_TICKERS.get(ev.split("-")[0])
-            if ticker:
-                hit = nasdaq_release_datetime(ticker, now, DISCLOSURE_LEAD_DAYS + 3)
+    try:
+        disclosure = discover_company_disclosure(client, now) if cutoffs else []
+        for ev, occ_iso in disclosure:
+            occ = parse_iso_utc(occ_iso or "")
+            # Anchor for a year-less page date. Was `occ.year if occ else now.year`,
+            # which lands a year LATE when the page date and the anchor fall either
+            # side of Dec/Jan (a Dec 30 report read against a Jan occurrence).
+            release_ref = occ or parse_event_date(ev) or now
+            found = None
+            # (a) precise IR/press page, if Kalshi's settlement source is a real one
+            for url in source_urls(client, ev):
+                try:
+                    page = requests.get(url, headers=UA, timeout=15).text
+                except Exception as e:
+                    log(f"! fetch failed {url}: {e}")
+                    continue
+                hit = parse_release_time(page, ref=release_ref)
+                if hit and ir_date_too_late(hit[0], release_ref):
+                    log(f"! IR release date {hit[0].isoformat()} for {ev} is more than "
+                        f"{IR_LATE_GUARD_DAYS}d after the event date; not written "
+                        f"(fail closed) [{url}]")
+                    hit = None
                 if hit:
-                    dt_et, label = hit
-                    found = (f"nasdaq:{ticker}", dt_et, label,
-                             f"Nasdaq earnings calendar ({ticker})")
-        if found:
-            url, dt_et, label, evidence = found
-            iso = dt_et.isoformat()
-            file_data[ev] = iso
-            rel_resolved.append((ev, iso, label, url, evidence))
-            log(f"RELEASE resolved {ev} = {iso} [{label}]  [{url}]")
-        else:
-            rel_unresolved.append((ev, occ_iso))
-            log(f"RELEASE UNRESOLVED: {ev} (kalshi occ={occ_iso})")
+                    found = (url, *hit)
+                    break
+            # (b) fall back to the Nasdaq earnings calendar by ticker (overrides a
+            # useless fiscal.ai-style settlement source with the real report date)
+            if not found:
+                ticker = COMPANY_TICKERS.get(ev.split("-")[0])
+                if ticker:
+                    hit = nasdaq_release_datetime(ticker, now, DISCLOSURE_LEAD_DAYS + 3)
+                    if hit:
+                        dt_et, label = hit
+                        found = (f"nasdaq:{ticker}", dt_et, label,
+                                 f"Nasdaq earnings calendar ({ticker})")
+            if found:
+                url, dt_et, label, evidence = found
+                iso = dt_et.isoformat()
+                file_data[ev] = iso
+                rel_resolved.append((ev, iso, label, url, evidence))
+                log(f"RELEASE resolved {ev} = {iso} [{label}]  [{url}]")
+            else:
+                rel_unresolved.append((ev, occ_iso))
+                log(f"RELEASE UNRESOLVED: {ev} (kalshi occ={occ_iso})")
+    except Exception as e:                       # noqa: BLE001
+        step_failed("release cutoffs (phase 3)", e)
 
     # Phase 2: earnings-CALL cutoffs. Jack 2026-07-23: set the call cutoff to
     # the earnings RELEASE time (Nasdaq-resolved), not the call itself. Safe by
@@ -2362,195 +2489,212 @@ def main(argv=None) -> int:
     # the release. Since 2026-09-27 the company's own announcement is read
     # FIRST (announced_release) and merged with Nasdaq, earlier wins; then the
     # IR call-time scrape, then --set on a miss.
-    events = discover_events(client)
-    log(f"active earnings events: {len(events)}")
-
     resolved, unresolved, covered = [], [], []
     conflicts = []           # (event, announced_release tuple) for the ACTION email
-    # PROVISIONAL RE-CHECK (Jack 2026-08-06, CELH). A fail-safe 7am guess is an
-    # ADMISSION that nobody knows the time, so it is the one class of override
-    # that must not be frozen by the `covered` short-circuit below. Everything
-    # else keeps the old write-once behaviour.
-    provisional = provisional_events(file_data)
     upgraded, provisional_open = [], []
-    for ev in events:
-        if ev in EVENT_START_OVERRIDES and ev not in provisional:
-            covered.append(ev)
-            continue
-        series = ev.split("-")[0]
-        tkr = (series[len(_EARNINGS_PREFIX):]
-               if series.startswith(_EARNINGS_PREFIX) else "")
-        rel = (nasdaq_release_datetime(tkr, now, DISCLOSURE_LEAD_DAYS + 3)
-               if tkr else None)
-        # The company's own notice first (see announced_release): it dates
-        # what Nasdaq cannot and carries the real release time.
-        ann = announced_release(client, ev, now, rel)
-        if ann and ann[3]:
-            conflicts.append((ev, ann))
-        if ev in provisional:
-            # ONLY a measured flag may replace a fail-safe guess. Anything else
-            # (Nasdaq still has no time, or has dropped the row) leaves the
-            # early cutoff exactly where it is — a re-check may push the bot's
-            # stand-down LATER only on evidence, never on a second guess. The
-            # company's own announcement is such evidence.
+    try:
+        events = discover_events(client) if cutoffs else []
+        if cutoffs:
+            log(f"active earnings events: {len(events)}")
+        # PROVISIONAL RE-CHECK (Jack 2026-08-06, CELH). A fail-safe 7am guess is an
+        # ADMISSION that nobody knows the time, so it is the one class of override
+        # that must not be frozen by the `covered` short-circuit below. Everything
+        # else keeps the old write-once behaviour.
+        provisional = provisional_events(file_data)
+        for ev in events:
+            if ev in EVENT_START_OVERRIDES and ev not in provisional:
+                covered.append(ev)
+                continue
+            series = ev.split("-")[0]
+            tkr = (series[len(_EARNINGS_PREFIX):]
+                   if series.startswith(_EARNINGS_PREFIX) else "")
+            rel = (nasdaq_release_datetime(tkr, now, DISCLOSURE_LEAD_DAYS + 3)
+                   if tkr else None)
+            # The company's own notice first (see announced_release): it dates
+            # what Nasdaq cannot and carries the real release time.
+            ann = announced_release(client, ev, now, rel)
+            if ann and ann[3]:
+                conflicts.append((ev, ann))
+            if ev in provisional:
+                # ONLY a measured flag may replace a fail-safe guess. Anything else
+                # (Nasdaq still has no time, or has dropped the row) leaves the
+                # early cutoff exactly where it is — a re-check may push the bot's
+                # stand-down LATER only on evidence, never on a second guess. The
+                # company's own announcement is such evidence.
+                if ann:
+                    was = file_data.get(ev)
+                    iso = ann[0].isoformat()
+                    file_data[ev] = iso
+                    upgraded.append((ev, was, iso, ann[1]))
+                    resolved.append((ev, iso, ann[2],
+                                     f"fail-safe guess {was} REPLACED by the "
+                                     f"company's announcement [{ann[1]}]"))
+                    log(f"PROVISIONAL UPGRADED {ev}: {was} -> {iso}  [{ann[1]}]  "
+                        f"{ann[2]}")
+                elif rel and provenance_of(rel[1]) == "read":
+                    was = file_data.get(ev)
+                    iso = rel[0].isoformat()
+                    file_data[ev] = iso
+                    upgraded.append((ev, was, iso, rel[1]))
+                    resolved.append((ev, iso, f"nasdaq:{tkr}",
+                                     f"fail-safe guess {was} REPLACED by a measured "
+                                     f"Nasdaq flag [{rel[1]}]"))
+                    log(f"PROVISIONAL UPGRADED {ev}: {was} -> {iso}  [{rel[1]}]")
+                else:
+                    provisional_open.append((ev, file_data.get(ev)))
+                    # Logged on EVERY run, deliberately. The worst detail of the
+                    # CELH post-mortem is not that the guess was wrong, it is that
+                    # thirteen consecutive runs looked straight at it and said
+                    # nothing, because `covered` is emailed and never logged.
+                    log(f"provisional (still unmeasured) {ev} = {file_data.get(ev)}"
+                        f"  [Nasdaq has no time flag; fail-safe cutoff stands]")
+                continue
             if ann:
-                was = file_data.get(ev)
                 iso = ann[0].isoformat()
                 file_data[ev] = iso
-                upgraded.append((ev, was, iso, ann[1]))
                 resolved.append((ev, iso, ann[2],
-                                 f"fail-safe guess {was} REPLACED by the "
-                                 f"company's announcement [{ann[1]}]"))
-                log(f"PROVISIONAL UPGRADED {ev}: {was} -> {iso}  [{ann[1]}]  "
-                    f"{ann[2]}")
-            elif rel and provenance_of(rel[1]) == "read":
-                was = file_data.get(ev)
-                iso = rel[0].isoformat()
-                file_data[ev] = iso
-                upgraded.append((ev, was, iso, rel[1]))
-                resolved.append((ev, iso, f"nasdaq:{tkr}",
-                                 f"fail-safe guess {was} REPLACED by a measured "
-                                 f"Nasdaq flag [{rel[1]}]"))
-                log(f"PROVISIONAL UPGRADED {ev}: {was} -> {iso}  [{rel[1]}]")
-            else:
-                provisional_open.append((ev, file_data.get(ev)))
-                # Logged on EVERY run, deliberately. The worst detail of the
-                # CELH post-mortem is not that the guess was wrong, it is that
-                # thirteen consecutive runs looked straight at it and said
-                # nothing, because `covered` is emailed and never logged.
-                log(f"provisional (still unmeasured) {ev} = {file_data.get(ev)}"
-                    f"  [Nasdaq has no time flag; fail-safe cutoff stands]")
-            continue
-        if ann:
-            iso = ann[0].isoformat()
-            file_data[ev] = iso
-            resolved.append((ev, iso, ann[2],
-                             f"call cutoff = earnings RELEASE per the company's "
-                             f"announcement [{ann[1]}]"))
-            log(f"call {ev} = {iso}  (company announcement [{ann[1]}]  {ann[2]})")
-            continue
-        if rel:
-            dt_et, label = rel
-            iso = dt_et.isoformat()
-            file_data[ev] = iso
-            resolved.append((ev, iso, f"nasdaq:{tkr}",
-                             f"call cutoff = earnings RELEASE [{label}] "
-                             f"(safe: call is at/after the release)"))
-            log(f"call {ev} = {iso}  (release proxy [{label}])")
-            # A brand-new guess belongs in the unverified section of TODAY's
-            # email, not only in tomorrow's digest: the morning it is written is
-            # the cheapest moment for a human to look the call time up.
-            if provenance_of(label) == "guess":
-                provisional_open.append((ev, iso))
-            continue
-        # Nasdaq had nothing -> try the IR page for the exact call time, else flag
-        found = None
-        for url in source_urls(client, ev):
-            try:
-                page = requests.get(url, headers=UA, timeout=15).text
-            except Exception as e:
-                log(f"! fetch failed {url}: {e}")
+                                 f"call cutoff = earnings RELEASE per the company's "
+                                 f"announcement [{ann[1]}]"))
+                log(f"call {ev} = {iso}  (company announcement [{ann[1]}]  {ann[2]})")
                 continue
-            call_ref = parse_event_date(ev) or now
-            hit = parse_call_time(page, ref=call_ref)
-            if hit and ir_date_too_late(hit[0], call_ref):
-                log(f"! IR call date {hit[0].isoformat()} for {ev} is more than "
-                    f"{IR_LATE_GUARD_DAYS}d after the event date; not written "
-                    f"(fail closed) [{url}]")
-                hit = None
-            if hit:
-                found = (url, *hit)
-                break
-        if found:
-            url, dt_et, evidence = found
-            iso = dt_et.isoformat()
-            file_data[ev] = iso
-            resolved.append((ev, iso, url, evidence))
-            log(f"resolved {ev} = {iso}  [{url}]")
-        else:
-            unresolved.append(ev)
-            log(f"UNRESOLVED: {ev}")
+            if rel:
+                dt_et, label = rel
+                iso = dt_et.isoformat()
+                file_data[ev] = iso
+                resolved.append((ev, iso, f"nasdaq:{tkr}",
+                                 f"call cutoff = earnings RELEASE [{label}] "
+                                 f"(safe: call is at/after the release)"))
+                log(f"call {ev} = {iso}  (release proxy [{label}])")
+                # A brand-new guess belongs in the unverified section of TODAY's
+                # email, not only in tomorrow's digest: the morning it is written is
+                # the cheapest moment for a human to look the call time up.
+                if provenance_of(label) == "guess":
+                    provisional_open.append((ev, iso))
+                continue
+            # Nasdaq had nothing -> try the IR page for the exact call time, else flag
+            found = None
+            for url in source_urls(client, ev):
+                try:
+                    page = requests.get(url, headers=UA, timeout=15).text
+                except Exception as e:
+                    log(f"! fetch failed {url}: {e}")
+                    continue
+                call_ref = parse_event_date(ev) or now
+                hit = parse_call_time(page, ref=call_ref)
+                if hit and ir_date_too_late(hit[0], call_ref):
+                    log(f"! IR call date {hit[0].isoformat()} for {ev} is more than "
+                        f"{IR_LATE_GUARD_DAYS}d after the event date; not written "
+                        f"(fail closed) [{url}]")
+                    hit = None
+                if hit:
+                    found = (url, *hit)
+                    break
+            if found:
+                url, dt_et, evidence = found
+                iso = dt_et.isoformat()
+                file_data[ev] = iso
+                resolved.append((ev, iso, url, evidence))
+                log(f"resolved {ev} = {iso}  [{url}]")
+            else:
+                unresolved.append(ev)
+                log(f"UNRESOLVED: {ev}")
+    except Exception as e:                       # noqa: BLE001
+        step_failed("earnings call cutoffs (phase 2)", e)
 
     # Phase 2b: STALE-TICKER TRAP autofix. These are already dead to the bot
     # (cutoff in the past) and will never self-heal, so they get a longer
     # Nasdaq horizon than the normal path and are reported with their cost.
     stale_fixed, stale_open = [], []
-    for ev, n_mkts, dpd, close in discover_stale_ticker_events(client, now):
-        if ev in file_data:
-            continue
-        series = ev.split("-")[0]
-        tkr = (series[len(_EARNINGS_PREFIX):]
-               if series.startswith(_EARNINGS_PREFIX) else "")
-        rel = (nasdaq_release_datetime(tkr, now, STALE_LOOKAHEAD_DAYS)
-               if tkr else None)
-        ann = announced_release(client, ev, now, rel)
-        if ann and ann[3]:
-            conflicts.append((ev, ann))
-        if ann:
-            iso = ann[0].isoformat()
-            file_data[ev] = iso
-            stale_fixed.append((ev, iso, n_mkts, dpd, f"{ann[2]} [{ann[1]}]"))
-            log(f"STALE-TICKER FIXED {ev} = {iso}  ({n_mkts} mkts, "
-                f"${dpd:,.0f}/day pool)  [{ann[1]}]  {ann[2]}")
-        elif rel:
-            dt_et, label = rel
-            iso = dt_et.isoformat()
-            file_data[ev] = iso
-            stale_fixed.append((ev, iso, n_mkts, dpd, f"nasdaq:{tkr} [{label}]"))
-            log(f"STALE-TICKER FIXED {ev} = {iso}  ({n_mkts} mkts, "
-                f"${dpd:,.0f}/day pool)  [nasdaq {tkr} {label}]")
-        else:
-            stale_open.append((ev, n_mkts, dpd, close))
-            log(f"STALE-TICKER UNRESOLVED {ev}: {n_mkts} mkts, ${dpd:,.0f}/day "
-                f"pool earning $0 (ticker date passed, market open until "
-                f"{close:%Y-%m-%d})")
+    try:
+        stale = discover_stale_ticker_events(client, now) if cutoffs else []
+        for ev, n_mkts, dpd, close in stale:
+            if ev in file_data:
+                continue
+            series = ev.split("-")[0]
+            tkr = (series[len(_EARNINGS_PREFIX):]
+                   if series.startswith(_EARNINGS_PREFIX) else "")
+            rel = (nasdaq_release_datetime(tkr, now, STALE_LOOKAHEAD_DAYS)
+                   if tkr else None)
+            ann = announced_release(client, ev, now, rel)
+            if ann and ann[3]:
+                conflicts.append((ev, ann))
+            if ann:
+                iso = ann[0].isoformat()
+                file_data[ev] = iso
+                stale_fixed.append((ev, iso, n_mkts, dpd, f"{ann[2]} [{ann[1]}]"))
+                log(f"STALE-TICKER FIXED {ev} = {iso}  ({n_mkts} mkts, "
+                    f"${dpd:,.0f}/day pool)  [{ann[1]}]  {ann[2]}")
+            elif rel:
+                dt_et, label = rel
+                iso = dt_et.isoformat()
+                file_data[ev] = iso
+                stale_fixed.append((ev, iso, n_mkts, dpd, f"nasdaq:{tkr} [{label}]"))
+                log(f"STALE-TICKER FIXED {ev} = {iso}  ({n_mkts} mkts, "
+                    f"${dpd:,.0f}/day pool)  [nasdaq {tkr} {label}]")
+            else:
+                stale_open.append((ev, n_mkts, dpd, close))
+                log(f"STALE-TICKER UNRESOLVED {ev}: {n_mkts} mkts, ${dpd:,.0f}/day "
+                    f"pool earning $0 (ticker date passed, market open until "
+                    f"{close:%Y-%m-%d})")
+    except Exception as e:                       # noqa: BLE001
+        step_failed("stale-ticker fixes (phase 2b)", e)
 
     # Phase 4: scheduled-broadcast mention events the bot cannot window.
     bc_resolved, bc_unresolved = [], []
-    # RNC -> WH upgrade (2026-10-06): an RNC rally page gives the EVENT's start
-    # (Grand Island: 4:30pm local), the WH schedule -- once it lists the rally,
-    # usually the day of -- Trump's remarks (6:00pm local), the time a mention
-    # market turns on. A start the RNC page set (and nothing has changed since)
-    # gives way to a WH match; hand-set values are never touched.
-    meta = load_meta()
-    for ev, iso in sorted(file_data.items()):
-        m_ev = meta.get(ev) or {}
-        if not ev.startswith(WH_SCHEDULE_SERIES) \
-                or "[RNC events]" not in str(m_ev.get("label") or "") \
-                or m_ev.get("iso") != iso:
-            continue
-        d = parse_event_date(ev)
-        if d is None or d.astimezone(ET).date() < now.astimezone(ET).date():
-            continue
-        try:
-            _e = ((client.get_event(ev) or {}).get("event") or {})
-        except Exception as e:
-            log(f"! event fetch failed {ev}: {e}")
-            continue
-        wh = wh_schedule_start(_e.get("title") or "", d.astimezone(ET).date(),
-                               _e.get("sub_title") or "")
-        if wh and wh[0].isoformat() != iso:
-            new = wh[0].isoformat()
-            file_data[ev] = new
-            bc_resolved.append((ev, new, "WH schedule",
-                                f"{wh[1][:60]} (was {iso} from the RNC page)"))
-            log(f"broadcast {ev} = {new}  [WH schedule over RNC {iso}]  {wh[1][:70]}")
-    for ev, series in discover_broadcast_mention_events(client, now):
-        if ev in EVENT_START_OVERRIDES or ev in file_data:
-            continue
-        iso, src, detail, title = auto_broadcast_start(client, ev, series)
-        if iso:
-            file_data[ev] = iso
-            bc_resolved.append((ev, iso, src, detail))
-            log(f"broadcast {ev} = {iso}  [{src}]  {detail[:70]}")
-        else:
-            bc_unresolved.append((ev, title))
-            log(f"BROADCAST UNRESOLVED: {ev}  {title[:90]}")
+    try:
+        # RNC -> WH upgrade (2026-10-06): an RNC rally page gives the EVENT's start
+        # (Grand Island: 4:30pm local), the WH schedule -- once it lists the rally,
+        # usually the day of -- Trump's remarks (6:00pm local), the time a mention
+        # market turns on. A start the RNC page set (and nothing has changed since)
+        # gives way to a WH match; hand-set values are never touched.
+        meta = load_meta()
+        for ev, iso in sorted(file_data.items()):
+            m_ev = meta.get(ev) or {}
+            if not ev.startswith(WH_SCHEDULE_SERIES) \
+                    or "[RNC events]" not in str(m_ev.get("label") or "") \
+                    or m_ev.get("iso") != iso:
+                continue
+            d = parse_event_date(ev)
+            if d is None or d.astimezone(ET).date() < now.astimezone(ET).date():
+                continue
+            try:
+                _e = ((client.get_event(ev) or {}).get("event") or {})
+            except Exception as e:
+                log(f"! event fetch failed {ev}: {e}")
+                continue
+            wh = wh_schedule_start(_e.get("title") or "", d.astimezone(ET).date(),
+                                   _e.get("sub_title") or "")
+            if wh and wh[0].isoformat() != iso:
+                new = wh[0].isoformat()
+                file_data[ev] = new
+                bc_resolved.append((ev, new, "WH schedule",
+                                    f"{wh[1][:60]} (was {iso} from the RNC page)"))
+                log(f"broadcast {ev} = {new}  [WH schedule over RNC {iso}]  {wh[1][:70]}")
+        broadcast = discover_broadcast_mention_events(client, now) if cutoffs else []
+        for ev, series in broadcast:
+            if ev in EVENT_START_OVERRIDES or ev in file_data:
+                continue
+            iso, src, detail, title = auto_broadcast_start(client, ev, series)
+            if iso:
+                file_data[ev] = iso
+                bc_resolved.append((ev, iso, src, detail))
+                log(f"broadcast {ev} = {iso}  [{src}]  {detail[:70]}")
+            else:
+                bc_unresolved.append((ev, title))
+                log(f"BROADCAST UNRESOLVED: {ev}  {title[:90]}")
+    except Exception as e:                       # noqa: BLE001
+        step_failed("broadcast starts (phase 4)", e)
 
-    if not args.dry and (resolved or rel_resolved or bc_resolved or stale_fixed):
-        write_file(file_data)
-        record_meta(provenance_batch(resolved, rel_resolved, stale_fixed,
-                                     bc_resolved), file_data)
+    # `cutoffs`: never a write over an overrides file that would not read. No
+    # step resolves anything then (each reads an empty file_data), and this
+    # keeps it so if a later step resolves from somewhere else
+    if cutoffs and not args.dry and (resolved or rel_resolved or bc_resolved or stale_fixed):
+        try:
+            write_file(file_data)
+            record_meta(provenance_batch(resolved, rel_resolved, stale_fixed,
+                                         bc_resolved), file_data)
+        except Exception as e:                   # noqa: BLE001
+            step_failed("writing the overrides file", e)
 
     # Split the run's findings into ACTION (needs Jack; the only thing that
     # can trigger this task's own email) and INFO (auto-handled; carried to
@@ -2558,6 +2702,16 @@ def main(argv=None) -> int:
     # file, never emailed alone).
     act = []
     inf = []
+    if read_err:
+        # the bot keeps the overrides it last read (incentive_mm.load_file_event_
+        # overrides) -- until it restarts, when an undated earnings event stands
+        # down IMM_EARNINGS_UNDATED_LEAD_DAYS before its ticker date
+        act.append(f"!! THE OVERRIDES FILE WILL NOT READ ({read_err}). This run "
+                   f"resolved and wrote no cutoff (release, call, stale-ticker, "
+                   f"broadcast) and left the file as it is. Fix or restore "
+                   f"{EVENT_OVERRIDES_FILE}; the bot keeps what it last read until "
+                   f"it restarts.")
+        act.append("")
     if stale_open:
         lost = sum(d for _e, _n, d, _c in stale_open)
         act.append(f"!! STALE-TICKER TRAP — {len(stale_open)} event(s) "
@@ -2698,6 +2852,8 @@ def main(argv=None) -> int:
                    f"{imm.EARNINGS_UNDATED_LEAD_DAYS:g} days before Kalshi's "
                    f"ticker date -- IMM_EARNINGS_UNDATED_LEAD_DAYS. Until "
                    f"2026-09-27 it quoted to the market's Dec 31 expiry.)")
+    for step, err in failed:
+        inf.append(f"{step} FAILED this run: {err}")
 
     # Feed-audit fold (Jack 2026-08-22 "isnt there a daily sweeper? fold into
     # that"): NEW findings — unearnable series (the KXTEMPMIAH class), an
@@ -2728,25 +2884,29 @@ def main(argv=None) -> int:
                + (f", {len(stale_fixed)} stale fixed" if stale_fixed else "")
                + (f", {len(stale_open)} STALE OPEN" if stale_open else "")
                + (f", audit {len(fa_act)} new" if fa_act else "")
-               + (f", {len(conflicts)} DATE CONFLICT" if conflicts else ""))
+               + (f", {len(conflicts)} DATE CONFLICT" if conflicts else "")
+               + (f", {len(failed)} step(s) FAILED" if failed else ""))
 
     # Run summary for the 7:20 combined email (kept for the last 8 runs, so
     # info from the midday/afternoon runs still reaches the next morning).
     if not args.dry:
-        runs = []
+        # this task's own record, not a file the bot reads: one that will not
+        # read (past _read_json's retries of a lock) is replaced by this run's,
+        # as before -- now logged, as it dropped the earlier runs' info lines
         try:
-            if os.path.exists(SUMMARY_FILE):
-                with open(SUMMARY_FILE, encoding="utf-8") as f:
-                    runs = json.load(f)
-                if not isinstance(runs, list):
-                    runs = []
-        except Exception:
+            runs = _read_json(SUMMARY_FILE, [])
+        except Exception as e:                       # noqa: BLE001
+            log(f"! run summary {SUMMARY_FILE} will not read ({type(e).__name__}: {e}); "
+                f"this run's replaces it")
             runs = []
         runs.append({"ts": now.isoformat(), "tallies": tallies,
                      "action_lines": act, "info": inf,
-                     "covered": len(covered)})
-        with open(SUMMARY_FILE, "w", encoding="utf-8") as f:
-            json.dump(runs[-8:], f, indent=1)
+                     "covered": len(covered),
+                     "failed": [list(x) for x in failed]})
+        try:
+            _write_json(SUMMARY_FILE, runs[-8:], indent=1)
+        except Exception as e:                       # noqa: BLE001
+            step_failed("writing the run summary", e)
 
     # This task emails on its own ONLY when something needs Jack; routine
     # auto-handled runs surface in the morning combined email instead.
@@ -2768,11 +2928,12 @@ def main(argv=None) -> int:
             log("alert credentials not configured; action summary not emailed")
             print("\n".join(lines))
     else:
-        log(f"no action needed ({tallies}); {len(covered)} covered, "
+        log(f"{'no action email' if failed else 'no action needed'} ({tallies}); "
+            f"{len(covered)} covered, "
             f"{len(provisional_open)} provisional, dry={args.dry}; "
             f"summary saved for the morning combined email")
 
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
