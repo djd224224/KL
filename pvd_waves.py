@@ -430,8 +430,20 @@ def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
     # ...AND PAST scan_max_mult UP TO $X A MARKET on the series in the wave's "scan_usd_max"
     # (Jack 2026-12-04: "democratic primaries quote up to $1k per market"; pvd_scan.py USD_MAX)
     for k in ("PVD_SCAN_MAX_MULT", "PVD_SCAN_MULT_BASE", "PVD_SCAN_MULT_FILE", "PVD_SCAN_CARRY",
-              "PVD_SCAN_USD_MAX", "PVD_SCAN_OFFS_FILE", "PVD_SCAN_KEEP_OFF"):
+              "PVD_SCAN_USD_MAX", "PVD_SCAN_OFFS_FILE", "PVD_SCAN_KEEP_OFF", "PVD_SCAN_CAP_FILE",
+              "PVD_SCAN_CAP_STEP"):
         env.pop(k, None)
+    # ...AND A MARKET ON THE WAVE'S HARD $ FILE AT THE LEVEL ITS TUNE LISTS IT AT (Jack 2026-12-06:
+    # "why deny them based on $1k when they step up to 2.5k in actuality", then "yes, build it";
+    # pvd_scan.py CAP_FILE): its file $ caps the $ step past scan_max_mult, its stepped level is
+    # where it is judged and carries into its next period. The main group; --cap-usd on, the file hard.
+    cu = _vals(tune, "--cap-usd")
+    if (group != "near" and _vals(tune, "--cap-usd-file") and "--cap-usd-file-hard" in tune
+            and cu and float(cu[-1]) > 0):
+        env["PVD_SCAN_CAP_FILE"] = _vals(tune, "--cap-usd-file")[-1]
+        st = _vals(tune, "--cap-usd-step")
+        if st and float(st[-1]) > 0:
+            env["PVD_SCAN_CAP_STEP"] = "1"
     # OFFS END AT THE RELIGHT (Jack 2026-12-04, "i thought every new wave is fresh" -> "Yes, do
     # both"; pvd_scan.py OFFS_END): a 0 in the main group's multiples file ends when the market is
     # listed for a new period, unless the wave's "keep_off" names the market or its series

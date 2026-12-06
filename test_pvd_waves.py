@@ -919,6 +919,32 @@ class ScanEnvTests(unittest.TestCase):
         _cmd, env = pw.scan_cmd(dict(w, tune=["--bank-size", "200", "--bank-max", "300"]), False)
         self.assertNotIn("PVD_SCAN_USD_MAX", env)
 
+    def test_the_hard_cap_file_reaches_the_scan(self):
+        """Jack 2026-12-06: "why deny them based on $1k when they step up to 2.5k in actuality", then
+        "yes, build it" -- the scan judges a hard-file market at the level its tune lists it at."""
+        base = ["--bank-size", "200", "--bank-max", "300", "--size-mult-file", "m.json", "--cap-usd", "1000",
+                "--cap-usd-file", "c.json"]
+        w = {"series": ["KXDPRESPRIMARY"], "near": ["KXN"], "since": "2026-11-11T00:00:00Z", "scan_size": 200,
+             "budget": 1000, "relight_carry": False, "tune": base + ["--cap-usd-file-hard", "--cap-usd-step", "500"]}
+        _cmd, env = pw.scan_cmd(w, False)
+        self.assertEqual((env.get("PVD_SCAN_CAP_FILE"), env.get("PVD_SCAN_CAP_STEP")), ("c.json", "1"))
+        # no step: the file, no levels
+        _cmd, env = pw.scan_cmd(dict(w, tune=base + ["--cap-usd-file-hard"]), False)
+        self.assertEqual((env.get("PVD_SCAN_CAP_FILE"), env.get("PVD_SCAN_CAP_STEP")), ("c.json", None))
+        _cmd, env = pw.scan_cmd(dict(w, tune=base + ["--cap-usd-file-hard", "--cap-usd-step", "0"]), False)
+        self.assertEqual(env.get("PVD_SCAN_CAP_STEP"), None)
+        # not hard, the $ cap off, or the NEAR group: nothing (and never inherited)
+        os.environ["PVD_SCAN_CAP_FILE"], os.environ["PVD_SCAN_CAP_STEP"] = "x.json", "1"
+        try:
+            for w2, grp in ((dict(w, tune=base + ["--cap-usd-step", "500"]), "main"),
+                            (dict(w, tune=[a if a != "1000" else "0" for a in w["tune"]]), "main"),
+                            (w, "near")):
+                _cmd, env = pw.scan_cmd(w2, False, group=grp)
+                self.assertNotIn("PVD_SCAN_CAP_FILE", env)
+                self.assertNotIn("PVD_SCAN_CAP_STEP", env)
+        finally:
+            del os.environ["PVD_SCAN_CAP_FILE"], os.environ["PVD_SCAN_CAP_STEP"]
+
     def test_the_side_and_cost_multiples_reach_the_scan(self):
         """Jack 2026-12-04: "the scan checks each wave at the size it actually quotes"."""
         w = {"series": ["KXDPRESPRIMARY", "KXRPRESPRIMARY"], "near": ["KXN"], "since": "2026-11-11T00:00:00Z",

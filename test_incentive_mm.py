@@ -54307,6 +54307,175 @@ class TestTwinCheck(unittest.TestCase):
                              for s in lines if "(2026-11-11)" not in s))
 
 
+class TestCheapRungPassesTheTwinCheck(unittest.TestCase):
+    """Jack 2026-12-06: "POPVOTEMOV-28NOV07 ^allow more quoting of these
+    markets on cheap books bot. why doesnt it ?". From 11/17 to 11/30 the REP
+    tails sat at 2x3 and the siblings' YES bids summed 100-104c at target/5, on
+    the 1-2c tick alone, so the twin check capped each 2c cheap rung at 0c or
+    under and nothing rested (1,138 of 2,084 listed hours, 11/12-12/06). A
+    cheap-side book's own rung now rests past the twin check
+    (CHEAP_TWIN_EXEMPT); every other quote stays under it."""
+
+    EV = "KXFOOMOV-99DEC31"
+    A, B, C = "KXFOOMOV-99DEC31-REP7", "KXFOOMOV-99DEC31-DEM9", "KXFOOMOV-99DEC31-DEM1"
+    # A, the long shot: 20,000 YES bid at 2c (the reward piles), NO bid 97c (YES ask 3c).
+    # B and C are bid 97c and 5c at target/5: 102c between them, so the twin
+    # check caps a bid on A at 100 - 102 + 2 = 0c -- out of 1-99c
+    BOOKS = {A: ([[2, 20000.0]], [[97, 5000.0]]),
+             B: ([[97, 3000.0]], [[2, 3000.0]]),
+             C: ([[5, 3000.0]], [[94, 3000.0]])}
+
+    def tearDown(self):
+        try:
+            os.remove(imm.cheap_path())
+        except FileNotFoundError:
+            pass
+        imm._pvd_state["mtime"] = 0.0
+        imm.load_pvd_markets()
+        _clean_persist()
+
+    def _cycle(self, exempt, listed=True, twin_mode="on"):
+        _clean_persist()
+        test = self
+        stop = (datetime.now(timezone.utc) + timedelta(days=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(imm.cheap_path(), "w", encoding="utf-8") as f:
+            json.dump({"stop": stop, "markets": {
+                self.A: {"side": "yes", "px": 2, "size": 4000}} if listed else {}}, f)
+        imm._pvd_state["mtime"] = 0.0
+        imm.load_pvd_markets()
+
+        class _EvClient(FakeClient):
+            def __init__(self_):
+                super().__init__()
+                now = datetime.now(timezone.utc)
+                start = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                end = (now + timedelta(days=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                far = (now + timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                self_.programs = [
+                    {"market_ticker": t, "incentive_type": "liquidity",
+                     "period_reward": 950000, "target_size_fp": "1000.00",
+                     "discount_factor_bps": 5000, "paid_out": False,
+                     "start_date": start, "end_date": end} for t in test.BOOKS]
+
+                def touch(yes, no):
+                    return f"{yes[0][0] / 100:.4f}", f"{(100 - no[0][0]) / 100:.4f}"
+                self_.markets = {t: {
+                    "ticker": t, "event_ticker": test.EV, "status": "active",
+                    "close_time": far, "yes_bid_dollars": touch(*b)[0],
+                    "yes_ask_dollars": touch(*b)[1], "volume_fp": "3000.00"}
+                    for t, b in test.BOOKS.items()}
+
+                def fp(yes, no):
+                    return {"orderbook_fp": {
+                        "yes_dollars": [[f"{px / 100:.2f}", str(qty)] for px, qty in yes],
+                        "no_dollars": [[f"{px / 100:.2f}", str(qty)] for px, qty in no]}}
+                self_.books = {t: fp(*b) for t, b in test.BOOKS.items()}
+
+            def get(self_, path, params=None):
+                if path == f"/events/{test.EV}":
+                    return {"event": {"mutually_exclusive": True, "markets": [
+                        {"ticker": t, "status": "active"} for t in test.BOOKS]}}
+                return super().get(path, params)
+
+        feed = _FakeFeed()
+        for t, (yes, no) in self.BOOKS.items():
+            feed.books[t] = ({round(px / 100.0, 4): float(q) for px, q in yes},
+                             {round(px / 100.0, 4): float(q) for px, q in no})
+        with mock.patch.object(imm, "LADDER_MODE", "atref"), \
+                mock.patch.object(imm, "COMP_LEAD_MODE", "off"), \
+                mock.patch.object(imm, "TWIN_CHECK_MODE", twin_mode), \
+                mock.patch.object(imm, "TWIN_CHECK_TOL_C", 2.0), \
+                mock.patch.object(imm, "CHEAP_TWIN_EXEMPT", exempt), \
+                mock.patch.object(imm, "CHEAP_MODE", "on"), \
+                mock.patch.object(imm, "LONE_REF_GUARD_MODE", "off"), \
+                mock.patch.object(imm, "LEVELS", [(0, 20)]), \
+                mock.patch.object(imm, "MAX_JOIN_SPREAD_CENTS", 99), \
+                mock.patch.object(imm, "JOIN_AHEAD_MODE", "off"):
+            bot = IncentiveMarketMaker(client=_EvClient(), live=False)
+            bot._ws = feed
+            lines = []
+            with mock.patch.object(imm, "log", lines.append):
+                bot.run_cycle()
+                bot.state.universe_at = time.time()
+                bot.run_cycle()
+                bot.run_cycle()
+        rest = sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                      for o in bot.state.sim_orders.values() if o["ticker"] == self.A)
+        return bot, rest, lines
+
+    def test_the_cheap_rung_rests_past_the_cap(self):
+        # under the check (IMM_CHEAP_TWIN_EXEMPT=off): the 11/17-11/30 book rests nothing
+        bot, rest, lines = self._cycle(exempt=False)
+        self.assertEqual(bot._comp_groups.get(self.A), tuple(sorted((self.A, self.B, self.C))))
+        self.assertEqual(rest, [], [x for x in lines if "cheap" in x or "twin" in x])
+        self.assertTrue(any(
+            f"twin check {self.A} bid: 2c -> out of 1-99c, not resting -- its 2 sibling(s) are "
+            f"bid 102c between them at target/5" in x for x in lines),
+            [x for x in lines if "twin" in x])
+        # exempt (the default): the listed rung rests, logged past the cap
+        self.assertTrue(imm.CHEAP_TWIN_EXEMPT)
+        bot, rest, lines = self._cycle(exempt=True)
+        self.assertEqual(rest, [("bid", 2, 4000.0)], [x for x in lines if "cheap" in x or "twin" in x])
+        self.assertTrue(any(
+            f"twin check {self.A} bid: cheap rung 2c x4000 rests past the cap (it would go "
+            f"2c -> out of 1-99c; its 2 sibling(s) are bid 102c between them at target/5)" in x
+            for x in lines), [x for x in lines if "twin" in x])
+        self.assertFalse(any(f"twin check {self.A} bid: 2c -> out" in x for x in lines),
+                         [x for x in lines if "twin" in x])
+        # logged once while the cap holds, not every cycle
+        self.assertEqual(sum(1 for x in lines if f"twin check {self.A} bid: cheap rung" in x), 1)
+
+    def test_only_the_cheap_rung_is_exempt(self):
+        # A off the cheap list: its plain quotes stay under the twin check (no bid rests)
+        bot, rest, lines = self._cycle(exempt=True, listed=False)
+        self.assertFalse(any(side == "bid" for side, _p, _n in rest), rest)
+        self.assertFalse(any("cheap rung" in x for x in lines), [x for x in lines if "twin" in x])
+        # the siblings' own quotes are still checked: B's bid stays at or under 100 - (2 + 5) + 2 = 95c
+        b_bids = [o["yes_price"] for o in bot.state.sim_orders.values()
+                  if o["ticker"] == self.B and o["book_side"] == "bid"
+                  and imm.PAD_BID_CENTS < o["yes_price"]]
+        self.assertTrue(all(p <= 95 for p in b_bids), b_bids)
+
+    def test_twin_check_off_or_dry_leaves_the_rung_alone(self):
+        for mode in ("off", "dry"):
+            bot, rest, lines = self._cycle(exempt=False, twin_mode=mode)
+            self.assertEqual(rest, [("bid", 2, 4000.0)], (mode, [x for x in lines if "twin" in x]))
+
+    def test_exempt_note_unit(self):
+        # _twin_check keeps the exempt rung as built, checks the rest, and says so once
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        q = imm.Quote
+        rung, other = q(self.A, "bid", 2, 4000), q(self.A, "ask", 3, 100)
+        bot._comp_groups = {self.A: tuple(sorted((self.A, self.B, self.C)))}
+        bot._comp_books = lambda ts: [(t, *self.BOOKS[t]) for t in ts]
+        meta = mock.Mock(target_size=1000.0, series="KXFOOMOV")
+        lines = []
+        with mock.patch.object(imm, "log", lines.append), \
+                mock.patch.object(imm, "TWIN_CHECK_MODE", "on"):
+            out = bot._twin_check(self.A, meta, [rung, other], 1.0, exempt=rung)
+            self.assertEqual(out, [rung, other])
+            out = bot._twin_check(self.A, meta, [rung, other], 2.0, exempt=rung)
+            self.assertEqual(out, [rung, other])
+            # not exempt: the rung goes, as before (and the note is dropped without a line)
+            out = bot._twin_check(self.A, meta, [rung, other], 3.0)
+            self.assertEqual(out, [other])
+            # exempt again past the cap: said again
+            out = bot._twin_check(self.A, meta, [rung, other], 4.0, exempt=rung)
+            self.assertEqual(out, [rung, other])
+            # the cap eases (B bid 50c): the rung is within it again, said once
+            bot._comp_books = lambda ts: [(t, [[50, 3000.0]] if t == self.B else self.BOOKS[t][0],
+                                           self.BOOKS[t][1]) for t in ts]
+            out = bot._twin_check(self.A, meta, [rung, other], 5.0, exempt=rung)
+            self.assertEqual(out, [rung, other])
+            out = bot._twin_check(self.A, meta, [rung, other], 6.0, exempt=rung)
+            self.assertEqual(out, [rung, other])
+        notes = [x for x in lines if "cheap rung" in x or "within its bounds" in x]
+        self.assertEqual(len(notes), 3, notes)
+        self.assertIn("rests past the cap", notes[0])
+        self.assertIn("rests past the cap", notes[1])
+        self.assertIn("the cheap rung is within its bounds again", notes[2])
+
+
 class TestNationalNomineeFloor(unittest.TestCase):
     """Jack 2026-11-16: "Yes, build it", to "Add a national-price floor on
     state-primary asks?", after a taker bought DeSantis YES at 13c in 30
