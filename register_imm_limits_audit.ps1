@@ -7,7 +7,9 @@
 # ALERTS, email only (no --text): a breach seen on 2 runs >= 120 s apart, once per breach
 # (a failed email is sent again next run); 6 failed runs in a row (30 min), once. A failed
 # run = a Kalshi read failing or still going at 150 s, a truncated read, or any crash.
-# COST: ~5 s and ~63 MB a run (measured 12/06); ~0.3 MB/day of rows (nothing prunes them).
+# COST: ~5 s and ~63 MB a run (measured 12/06); ~0.3 MB/day of rows, kept 60 days: after a
+# run, once a UTC day, older day files go, each recorded first in limits_audit\pruned.jsonl
+# (Jack 2026-12-06; IMM_LIMITS_AUDIT_KEEP_DAYS=0 keeps everything). No re-registration needed.
 #
 # WINDOWLESS via run_imm_limits_audit_hidden.vbs (wscript //B), which waits and passes the
 # exit code on. IgnoreNew so a slow run never stacks; the audit stops itself at 150 s, and the

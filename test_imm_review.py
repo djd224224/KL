@@ -51,6 +51,12 @@ class Base(unittest.TestCase):
                   mock.patch.object(imm_ideas, "BOT_SRC", os.path.join(self.root, "no_bot_here.py"))):
             p.start()
             self.addCleanup(p.stop)
+        # the day's email (section 6c) reads Jack's inbox: never from a test (2026-12-06). Every
+        # collect here runs with it off and its fetch replaced; EmailTests pass their own rows.
+        for p in (mock.patch.dict(os.environ, {"IMM_REVIEW_EMAIL": "0"}),
+                  mock.patch.object(rv, "imap_fetch", side_effect=AssertionError("no inbox reads in tests"))):
+            p.start()
+            self.addCleanup(p.stop)
         self._fam = (rv._FAM_FN, dict(rv._FAM_CACHE), rv._META)
         rv._FAM_CACHE.clear()
         rv._FAM_FN = lambda s: (("Fam " + s[:4]), s)
@@ -2615,6 +2621,581 @@ class FlagsTests(Base):
         with mock.patch.dict(os.environ, {"IMM_REVIEW_FLAGS": "0"}), \
                 mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
             self.assertNotIn("flags", rv.collect(DAY, bootstrap_days=0, only=["system", "flags"]))
+
+
+def _z(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class LimitsAuditTests(Base):
+    """Section 6b: the independent limits audit (imm_limits_audit.py, every 5 min; Jack
+    2026-12-06: "Yes, add it"). It emails its own breaches and blind spells; the review
+    keeps the record and raises the one failure the audit cannot report: that it stopped."""
+
+    K1, K2 = "past_stop|KXA-1|bid", "cheap_book|KXB-2|ask"
+
+    def audit_rows(self, rows, state=None):
+        by_day = defaultdict(list)
+        for r in rows:
+            by_day[r["ts"][:10]].append(r)
+        for u, rs in by_day.items():
+            self.jsonl(f"limits_audit/audit_{u}.jsonl", rs)
+        if state is not None:
+            self.write("limits_audit/state.json", json.dumps(state))
+
+    def pruned_today(self, now, **kw):
+        pl = {"day": datetime.fromtimestamp(now, timezone.utc).date().isoformat(), "keep_days": 60,
+              "deleted": [], "bytes": 0, "errors": []}
+        pl.update(kw)
+        self.write("limits_audit/prune_last.json", json.dumps(pl))
+
+    def day_rows(self):
+        """Every 5 min from 18:00 ET (the go-live) to 23:55 ET; none in 20:05-20:35 (a 40-min
+        gap); a deadline failure that sent the blind alert and a truncated read that still
+        saw K1; K1 confirmed at 21:05 (emailed); K2 confirmed at 22:00, its email failed,
+        so confirmed again at 22:05 and sent."""
+        out = []
+        t, end = _ts(DAY, 18, 0), rv.et_bounds(DAY)[1]
+        while t < end:
+            hm = datetime.fromtimestamp(t, rv.ET).strftime("%H:%M")
+            t0, t = t, t + 300
+            if "20:05" <= hm <= "20:35":
+                continue
+            r = {"ts": _z(t0), "ok": True, "err": None, "breaches": 0, "by_rule": {}, "findings": [],
+                 "warn_count": 1, "warns": [{"ticker": "KXC-3", "side": "ask", "rule": "held_over_cap",
+                                             "detail": "held short 375 past the entry's cap 250"}],
+                 "unwind_full": {"c": 50.0, "how": "default"}}
+            if hm == "19:00":
+                r.update(ok=False, err="read: TimeoutError: run deadline: 150 s passed before GET /portfolio/orders",
+                         fail_streak=6, blind_alert_rc=0)
+                for k in ("breaches", "by_rule", "findings", "warn_count", "warns"):
+                    r.pop(k)
+            if hm in ("21:00", "21:05", "21:10"):
+                r.update(breaches=1, by_rule={"past_stop": 1},
+                         findings=[{"key": self.K1, "rule": "past_stop", "detail": "bid 40 rests past the stop"}])
+            if hm == "21:10":
+                r.update(ok=False, truncated=True, err="read truncated: past the page cap, part of the book unchecked")
+            if hm == "21:05":
+                r.update(new_confirmed=[self.K1], alert_rc=0)
+            if hm in ("22:00", "22:05"):
+                r.update(breaches=1, by_rule={"cheap_book": 1},
+                         findings=[{"key": self.K2, "rule": "cheap_book", "detail": "ask 3 under the floor"}],
+                         new_confirmed=[self.K2], alert_rc=1 if hm == "22:00" else 0)
+            if hm == "23:00":
+                r["warn_count"] = 4
+            out.append(r)
+        return out
+
+    def test_not_live(self):
+        la = rv.sec_limits_audit(DAY)
+        self.assertEqual(la, {"live": False})
+        self.assertEqual(rv.limits_audit_flags(DAY, la, {"count": 3}), [])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        self.assertIn("Not live", "\n".join(L))
+        L = []
+        rv._ev_limits_audit({"limits_audit": {"error": "KeyError: 'x'"}}, L.append)
+        self.assertIn("- ERROR: KeyError: 'x'", "\n".join(L))
+        self.assertEqual(rv.limits_audit_flags(DAY, {"error": "x"}, {}), [])
+
+    def test_the_day_counts_gaps_breaches_and_now(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600                          # the 04:30 ET review
+        self.audit_rows(self.day_rows(), {"last_run": _z(now - 120), "last_ok": _z(now - 120), "fail_streak": 0,
+                                          "open": {}})
+        self.pruned_today(now)
+        la = rv.sec_limits_audit(DAY, now=now)
+        self.assertEqual((la["live"], la["since"], la["from"], la["to"]), (True, _ts(DAY, 18), _ts(DAY, 18), e))
+        self.assertEqual((la["runs"], la["expected"], la["ok"], la["failed"]), (65, 72, 63, 2))
+        self.assertEqual(la["failed_kinds"], {"read: TimeoutError": 1, "read truncated": 1})
+        self.assertEqual([(g["from"], g["to"], g["min"]) for g in la["gaps"]],
+                         [(round(_ts(DAY, 20, 0)), round(_ts(DAY, 20, 40)), 40.0)])
+        self.assertEqual(la["longest_gap_min"], 40.0)
+        # K1 on 3 runs (the truncated read's findings count), K2 on 2
+        self.assertEqual((la["breach_keys"], la["breach_runs"]), (2, 5))
+        self.assertEqual(la["by_rule"], {"past_stop": 3, "cheap_book": 2})
+        self.assertEqual([(b["key"], b["runs"]) for b in la["breaches"]], [(self.K1, 3), (self.K2, 2)])
+        # each breach confirmed once; K2's failed email (exit 1) then its resend (0)
+        self.assertEqual(la["confirmed_n"], 2)
+        self.assertEqual([(c["key"], c["at"], c["alert_rcs"]) for c in la["confirmed"]],
+                         [(self.K1, _ts(DAY, 21, 5), [0]), (self.K2, _ts(DAY, 22, 0), [1, 0])])
+        self.assertEqual([b["at"] for b in la["blind_alerts"]], [_ts(DAY, 19, 0)])
+        self.assertEqual((la["warn_count"], la["warn_peak"]), (1, 4))
+        self.assertEqual(la["unwind_full"], {"c": 50.0, "how": "default"})
+        self.assertEqual((la["last_run_ago_min"], la["fail_streak_now"], la["open_now"]), (2.0, 0, 0))
+
+        fl = {f["fingerprint"]: f for f in rv.limits_audit_flags(DAY, la, {})}
+        self.assertEqual(sorted(fl), ["incident:limits-breach-2026-11-24", "ops:limits-audit-failed-runs-2026-11-24",
+                                      "ops:limits-audit-gaps-2026-11-24"])        # running now: not stopped
+        b = fl["incident:limits-breach-2026-11-24"]
+        self.assertEqual(b["severity"], "P1")
+        self.assertIn("confirmed 2 breach(es) on the day (cheap_book, past_stop)", b["title"])
+        self.assertIn(f"{self.K2} confirmed 11-24 22:00 ET, email exit 1/0", "\n".join(b["evidence"]))
+        g = fl["ops:limits-audit-gaps-2026-11-24"]
+        self.assertEqual(g["severity"], "P2")
+        self.assertIn("did not run for 40 min of the day (1 gap(s) over 15 min; the longest 40.0 min)", g["title"])
+        f = fl["ops:limits-audit-failed-runs-2026-11-24"]
+        self.assertIn("failed 2 of its 65 runs on the day and sent 1 blind alert(s)", f["title"])
+
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        md = "\n".join(L)
+        for s in ("## 6b. Limits audit",
+                  "Runs in the day: 65 of ~72 expected (every 5 min from 11-24 18:00 ET (its go-live) to 11-25 00:00 ET); "
+                  "ok 63, failed 2 (read: TimeoutError x1; read truncated x1); longest gap 40.0 min.",
+                  "- gap 11-24 20:00 -> 11-24 20:40 ET: 40.0 min with no run",
+                  "Breaches: 2 distinct on 5 runs (breach-runs by rule: past_stop 3, cheap_book 2); confirmed and "
+                  "emailed: 2.",
+                  f"- CONFIRMED {self.K2} at 11-24 22:00 ET (email exit 1/0)",
+                  "- BLIND ALERT at 11-24 19:00 ET (email exit 0)",
+                  "1 at the day's last clean run, peak 4",
+                  "- KXC-3 [ask] held_over_cap: held short 375 past the entry's cap 250",
+                  "under 50c (default)",
+                  "last run 2 min ago", "failed runs in a row 0; open breaches 0, 0 of them confirmed."):
+            self.assertIn(s, md)
+        self.assertIn("| past_stop / KXA-1 / bid | 3 | 11-24 21:00 | 11-24 21:10 | bid 40 rests past the stop |", md)
+
+    def test_a_day_without_a_single_problem_raises_nothing(self):
+        s, e = rv.et_bounds(DAY)
+        # live since the evening before: the whole day is expected, 288 runs
+        rows = [{"ts": _z(t), "ok": True, "breaches": 0, "findings": [], "warn_count": 0}
+                for t in [int(s) - 3600] + list(range(int(s) + 60, int(e), 300))]
+        self.audit_rows(rows, {"last_run": _z(e + 4.5 * 3600 - 60), "fail_streak": 0, "open": {}})
+        self.pruned_today(e + 4.5 * 3600)
+        la = rv.sec_limits_audit(DAY, now=e + 4.5 * 3600)
+        self.assertEqual((la["since"], la["from"]), (s - 3600, s))
+        self.assertEqual((la["runs"], la["expected"], la["failed"], la["gaps"]), (288, 288, 0, []))
+        self.assertEqual(rv.limits_audit_flags(DAY, la, {}), [])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        self.assertIn("(every 5 min from 11-24 00:00 ET to 11-25 00:00 ET); ok 288, failed 0; longest gap 5.0 min.",
+                      "\n".join(L))
+
+    def test_stopped_is_p1_however_it_stopped(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        rows = [{"ts": _z(t), "ok": True, "breaches": 0, "findings": []} for t in range(int(_ts(DAY, 0, 1)), int(e), 300)]
+
+        def stopped(state, tasks=None, task_state=None):
+            shutil.rmtree(os.path.join(self.status, "limits_audit"), ignore_errors=True)
+            self.audit_rows(rows, state)
+            if task_state is not None:
+                os.makedirs(self.review, exist_ok=True)
+                with open(os.path.join(self.review, "task_state.json"), "w") as fh:
+                    json.dump(task_state, fh)
+            la = rv.sec_limits_audit(DAY, now=now)
+            return [f for f in rv.limits_audit_flags(DAY, la, tasks or {}) if f["fingerprint"] == "ops:limits-audit-stopped"]
+
+        fresh = {"last_run": _z(now - 60), "fail_streak": 0}
+        self.assertEqual(stopped(fresh), [])
+        s = stopped({"last_run": _z(now - 40 * 60), "fail_streak": 0})              # the box slept, the task stopped
+        self.assertEqual(s[0]["severity"], "P1")
+        self.assertIn("its last run was 40 min before this pack", s[0]["title"])
+        s = stopped({"last_run": _z(now - 60), "fail_streak": 6})                   # running, but blind
+        self.assertIn("its last 6 runs all failed", s[0]["title"])
+        self.assertEqual(stopped({"last_run": _z(now - 60), "fail_streak": 5}), [])
+        self.assertIn("no run is recorded", stopped(None)[0]["title"])              # rows, but no state
+        # the task itself, from the system section's read (task_state.json, which it just wrote)
+        others = {"KL imm other": {"s": "Ready", "r": 0, "l": ""}}
+        s = stopped(fresh, {"count": 2}, dict(others, **{rv.LIMITS_AUDIT_TASK: {"s": "Disabled", "r": 0, "l": ""}}))
+        self.assertIn('the task "KL imm limits-audit" is disabled', s[0]["title"])
+        self.assertIn('Task Scheduler: the task "KL imm limits-audit" is disabled', s[0]["evidence"])
+        s = stopped(fresh, {"count": 1}, others)
+        self.assertIn('the task "KL imm limits-audit" is missing', s[0]["title"])
+        # a task read that failed: its stale task_state.json is not trusted
+        self.assertEqual(stopped(fresh, {"error": "task query failed: x"}, others), [])
+        s = stopped({"last_run": _z(now - 40 * 60)}, {"count": 1}, others)          # both reasons, one flag
+        self.assertEqual(len(s), 1)
+        self.assertIn("missing; its last run was 40 min before this pack", s[0]["title"])
+
+    def test_open_confirmed_breaches_now(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        self.audit_rows([{"ts": _z(_ts(DAY, 12)), "ok": True, "breaches": 1, "findings": []}],
+                        {"last_run": _z(now - 60), "fail_streak": 0,
+                         "open": {self.K1: {"first_seen": now - 3600, "confirmed_at": now - 3000, "alerted_at": now - 3000,
+                                            "detail": "bid 40 rests past the stop"},
+                                  self.K2: {"first_seen": now - 600, "confirmed_at": now - 300, "detail": "ask 3"},
+                                  "x|KXD-4|bid": {"first_seen": now - 60, "detail": "seen once"}}})
+        la = rv.sec_limits_audit(DAY, now=now)
+        self.assertEqual(la["open_now"], 3)
+        self.assertEqual([(x["key"], x["alerted"]) for x in la["open_confirmed_now"]],
+                         [(self.K2, False), (self.K1, True)])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        md = "\n".join(L)
+        self.assertIn("open breaches 3, 2 of them confirmed:", md)
+        self.assertIn(f"- OPEN {self.K2} since 11-25 04:20 ET (NOT emailed yet): ask 3", md)
+        self.assertIn(f"- OPEN {self.K1} since 11-25 03:30 ET: bid 40 rests past the stop", md)
+
+    def test_live_only_after_the_day(self):
+        e = rv.et_bounds(DAY)[1]
+        self.audit_rows([{"ts": _z(e + 3600), "ok": True, "breaches": 0, "findings": []}],
+                        {"last_run": _z(e + 3600), "fail_streak": 0})
+        self.pruned_today(e + 3700)
+        la = rv.sec_limits_audit(DAY, now=e + 3700)
+        self.assertEqual((la["runs"], la["expected"], la["gaps"], la["longest_gap_min"]), (0, 0, [], 0.0))
+        self.assertEqual(rv.limits_audit_flags(DAY, la, {}), [])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        self.assertIn("Not running in the day: it went live 11-25 01:00 ET.", "\n".join(L))
+
+    def test_retention_the_prune_and_its_flag(self):
+        """The audit deletes its own day files past 60 days, once a UTC day (Jack 2026-12-06:
+        "Yes, add the 60-day retention prune"); the review shows what went and flags a prune
+        that fails, stops, or leaves files past the keep."""
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600                                    # 11-25 09:30Z
+        rows = [{"ts": _z(t), "ok": True, "breaches": 0, "findings": []} for t in range(int(e - 8 * 3600), int(e + 7200), 300)]   # 21:00Z 11-24 to 07:00Z 11-25: two day files
+        self.audit_rows(rows, {"last_run": _z(now - 60), "fail_streak": 0, "open": {}})
+        self.jsonl("limits_audit/pruned.jsonl", [
+            {"at": "2026-11-23T05:01:00Z", "file": "audit_2026-09-23.jsonl", "action": "delete", "rows": 288,
+             "bytes": 300000, "confirmed_n": 0},                 # the day before: not listed
+            {"at": "2026-11-24T05:01:00Z", "file": "audit_2026-09-24.jsonl", "action": "delete", "rows": 288,
+             "bytes": 345678, "confirmed_n": 1},
+            {"at": "2026-11-24T05:01:00Z", "file": "audit_2026-09-20.jsonl", "action": "delete FAILED",
+             "err": "audit_2026-09-20.jsonl: PermissionError: in use"}])
+        self.pruned_today(now, deleted=["audit_2026-09-25.jsonl"], bytes=345678)
+
+        def check(now_=now):
+            la = rv.sec_limits_audit(DAY, now=now_)
+            fl = [f for f in rv.limits_audit_flags(DAY, la, {}) if f["fingerprint"] == "ops:limits-audit-retention"]
+            L = []
+            rv._ev_limits_audit({"limits_audit": la}, L.append)
+            return la, fl, "\n".join(L)
+
+        la, fl, md = check()
+        rt = la["retention"]
+        self.assertEqual((rt["files"], rt["oldest_day"], rt["last"]["day"]), (2, "2026-11-24", "2026-11-25"))
+        self.assertEqual([(x["file"], x["action"]) for x in rt["pruned_in_day"]],
+                         [("audit_2026-09-24.jsonl", "delete"), ("audit_2026-09-20.jsonl", "delete FAILED")])
+        self.assertEqual(fl, [])
+        self.assertIn("oldest 2026-11-24; kept 60 days, pruned once a UTC day; last prune 2026-11-25: deleted 1 "
+                      "file(s), 345,678 bytes.", md)
+        self.assertIn("- pruned audit_2026-09-24.jsonl: 288 rows, 1 breach(es) confirmed that day, 345,678 bytes", md)
+        self.assertIn("- prune delete FAILED audit_2026-09-20.jsonl: audit_2026-09-20.jsonl: PermissionError: in use", md)
+
+        self.pruned_today(now, errors=["audit_2026-09-20.jsonl: PermissionError: in use"])
+        la, fl, md = check()
+        self.assertEqual((fl[0]["severity"], fl[0]["kind"]), ("P2", "ops"))
+        self.assertIn("its last prune (2026-11-25) could not delete 1 file(s)", fl[0]["title"])
+        self.assertIn(", 1 FAILED.", md)
+
+        self.write("limits_audit/prune_last.json", json.dumps({"day": "2026-11-23", "keep_days": 60, "errors": []}))
+        self.assertIn("it runs but its prune has not since 2026-11-23", check()[1][0]["title"])
+        os.remove(os.path.join(self.status, "limits_audit", "prune_last.json"))
+        la, fl, md = check()
+        self.assertIn("it runs but its prune has not run at all", fl[0]["title"])
+        self.assertIn("no prune recorded yet", md)
+        self.write("limits_audit/state.json", json.dumps({"last_run": _z(now - 40 * 60), "fail_streak": 0}))
+        self.assertEqual(check()[1], [])                        # stopped: the stopped flag says it, not this one
+
+        self.write("limits_audit/state.json", json.dumps({"last_run": _z(now - 60), "fail_streak": 0}))
+        self.jsonl("limits_audit/audit_2026-09-01.jsonl", [{"ts": "2026-09-01T00:00:00Z", "ok": True}])
+        self.pruned_today(now)
+        self.assertIn("its oldest day file is 85 days old, past the 60-day keep", check()[1][0]["title"])
+        self.pruned_today(now, keep_days=0)                     # pruning off: deliberate, shown, not flagged
+        la, fl, md = check()
+        self.assertEqual(fl, [])
+        self.assertIn("pruning OFF (keep everything; set 2026-11-25)", md)
+
+    def test_collect_renders_6b_and_flags_a_disabled_task(self):
+        self.audit_rows([{"ts": _z(_ts(DAY, h)), "ok": True, "breaches": 0, "findings": []} for h in range(24)],
+                        {"last_run": _z(rv.time.time() - 60), "fail_streak": 0, "open": {}})
+        tasks = [{"n": "KL imm limits-audit", "s": "Disabled", "r": 0, "l": "2026-11-24T23:55:00"},
+                 {"n": "KL imm other", "s": "Ready", "r": 0, "l": "2026-11-24T23:00:00"}]
+        with mock.patch.object(rv, "_ps_json", return_value=tasks), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system", "limits_audit", "flags"])
+        self.assertFalse(ev["limits_audit"].get("error"))
+        fl = {f["fingerprint"]: f for f in ev["flags"]["flags"]}
+        self.assertIn('the task "KL imm limits-audit" is disabled', fl["ops:limits-audit-stopped"]["title"])
+        self.assertIn("ops:limits-audit-gaps-2026-11-24", fl)      # hourly rows: 23 gaps of an hour
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertLess(md.index("## 6. System health"), md.index("## 6b. Limits audit"))
+        self.assertIn("Runs in the day: 24 of ~", md)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_LIMITS_AUDIT": "0"}), \
+                mock.patch.object(rv, "_ps_json", return_value=tasks), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system", "limits_audit", "flags"])
+        self.assertNotIn("limits_audit", ev)
+        self.assertFalse([f for f in ev["flags"]["flags"] if "limits" in f["fingerprint"]])
+
+
+_UIDS = iter(range(1, 10 ** 6))
+
+
+def _mrow(ts, subject, **kw):
+    """One header row as imm_review.imap_fetch returns it (a message from outside by default)."""
+    uid = str(next(_UIDS))
+    r = {"uid": uid, "thr": "", "ts": ts, "self": False, "from_dom": "example.com", "from_name": "Someone",
+         "noreply": False, "to_self": True, "to_phone": False, "to_other": False, "subject": subject,
+         "inbox": True, "sent": False, "starred": False, "seen": False, "cat": "", "list": False, "bulk": False,
+         "auto": False, "gh": ""}
+    r.update(kw)
+    if r["self"]:
+        r.update(from_dom="self", from_name="", sent=True)
+    r["thr"] = r["thr"] or uid
+    return r
+
+
+def _box(ts, subject, **kw):
+    """One of the box's own mails (from the account to itself unless told otherwise)."""
+    return _mrow(ts, subject, self=True, **kw)
+
+
+class EmailTests(Base):
+    """Section 6c: the day's email (Jack 2026-12-06: "daily review should also comb through
+    emails of the day and flag any that still need actioning"). The fetch is always replaced:
+    no test reads mail (imm_test_sandbox refuses IMAP too)."""
+
+    H = 3600
+
+    def fetch(self, rows, sent=None, capped=False):
+        def f(s, e, now):
+            self.asked = (s, e, now)
+            return {"rows": rows, "sent": sent or [], "capped": capped}
+        return f
+
+    def states(self, shard_open=True, release_items=None, runs=None):
+        self.write("imm_health_alert_state.json", json.dumps({"shard_cash": {"alerts": (
+            {"1": {"since": "2026-11-14T18:51:10Z", "sent_ts": 1.0}} if shard_open else {})}}))
+        self.write("family_watch_state.json", json.dumps({"release_cal": {"items": release_items or {}}}))
+        if runs is not None:
+            self.write("overrides_last_runs.json", json.dumps(runs))
+
+    def test_imap_parsing(self):
+        meta = (b'7 (X-GM-THRID 1849 X-GM-LABELS ("\\\\Inbox" "\\\\Sent" Work "My (x) label") UID 42 '
+                b'FLAGS (\\Seen) INTERNALDATE " 5-Dec-2026 23:45:01 -0500" BODY[HEADER.FIELDS (FROM)] {10}')
+        self.assertEqual(rv._imap_list(meta, b"X-GM-LABELS"), ["\\Inbox", "\\Sent", "Work", "My (x) label"])
+        self.assertEqual(rv._imap_list(meta, b"FLAGS"), ["\\Seen"])
+        self.assertEqual(rv._imap_list(meta, b"NOPE"), [])
+        self.assertEqual(rv._imap_date(meta), datetime(2026, 12, 6, 4, 45, 1, tzinfo=timezone.utc).timestamp())
+        self.assertIsNone(rv._imap_date(b'INTERNALDATE "garbage"'))
+
+    def test_a_row_never_keeps_the_address(self):
+        me = "owner@example.com"
+        meta = b'1 (X-GM-THRID 9 X-GM-LABELS ("\\\\Sent") UID 5 FLAGS () INTERNALDATE "24-Nov-2026 12:00:00 -0500"'
+        raw = (b"From: Owner <owner@example.com>\r\nTo: owner@example.com, 5551234567@tmomail.net\r\n"
+               b"Subject: IMM shutdown alert\r\n\r\n")
+        r = rv._mail_row(meta, raw, me, {"updates": {b"5"}})
+        self.assertTrue(r["self"] and r["to_self"] and r["to_phone"])
+        self.assertFalse(r["to_other"] or r["inbox"] or r["seen"])
+        self.assertEqual((r["from_dom"], r["from_name"], r["cat"], r["thr"], r["uid"], r["subject"]),
+                         ("self", "", "updates", "9", "5", "IMM shutdown alert"))
+        self.assertEqual(r["ts"], _ts(DAY, 12, 0))
+        self.assertNotIn("owner@", json.dumps(r))
+        self.assertNotIn("5551234567", json.dumps(r))
+        raw2 = (b"From: =?utf-8?q?Kalshi?= <no-reply@kalshi.com>\r\nTo: owner@example.com\r\n"
+                b"Subject: Bought 5 shares\r\nList-Unsubscribe: <mailto:x@kalshi.com>\r\n\r\n")
+        r2 = rv._mail_row(meta.replace(b"UID 5", b"UID 6"), raw2, me, {})
+        self.assertEqual((r2["self"], r2["from_dom"], r2["from_name"], r2["noreply"], r2["list"], r2["sent"]),
+                         (False, "kalshi.com", "Kalshi", True, True, True))
+        self.assertNotIn("no-reply@", json.dumps(r2))
+
+    def test_the_boxs_alerts_are_judged_by_the_state_behind_them(self):
+        s, e = rv.et_bounds(DAY)
+        h, now = self.H, e + 4.5 * self.H
+        self.states(shard_open=True, release_items={}, runs=[
+            {"ts": datetime.fromtimestamp(s + 7 * h, timezone.utc).isoformat(),
+             "action_lines": ["FEED AUDIT: KXNEW is not in the allowlist", "  KXNEW $700/day"]},
+            {"ts": datetime.fromtimestamp(s - h, timezone.utc).isoformat(), "action_lines": ["yesterday's ask"]}])
+        rows = ([_box(s + k * 6 * h + 60, "remote-control DOWN: claude login expired") for k in range(4)]
+                + [_box(s + 5 * h + k * 6 * h, "Kalshi shard 1 out of cash: $0.00", inbox=False) for k in range(3)]
+                + [_box(s + k * 2 * h, "IMM-WATCH release calendar: 1 report(s) with no upcoming date")
+                   for k in range(1, 5)]
+                + [_box(s + 8 * h + k * 600, "IMM shutdown alert", seen=True) for k in range(5)]
+                + [_box(s + 7 * h, "IMM overrides ACTION: audit 1 new")]
+                + [_box(s + 20 * h, "Widget pass ERROR: boom")]
+                + [_box(s + k * h, "Gizmo FAILED: x") for k in (1, 2, 3)]
+                + [_box(s + 9 * h, "Kalshi crypto MM digest 2026-11-24")]
+                + [_box(s + 10 * h, "")]                                          # a note to yourself
+                + [_box(s + 11 * h, "", to_self=False, to_phone=True)])           # a text to your phone
+        ev = {"system": {"remote_control": {"present": True, "login": "dead", "hours": 30.5,
+                                            "since": "2026-11-23 06:00:00"}}}
+        em = rv.sec_email(DAY, ev, fetch=self.fetch(rows), now=now)
+        self.assertEqual(self.asked[:2], (s, e))
+        by = {b["key"]: b for b in em["box"]}
+        rc = by["remote-control-login"]
+        self.assertEqual((rc["open"], rc["sev"], rc["fp"], rc["n"]), (True, "P1", "ops-remote-control-claude-login-dead", 4))
+        self.assertIn("DEAD, 30.5h", rc["status"])
+        sh = by["shard-cash-1"]
+        self.assertEqual((sh["open"], sh["fp"], sh["n"], sh["inbox"]), (True, "email:shard-cash-1", 3, 0))
+        self.assertIn("since 2026-11-14 18:51Z", sh["status"])
+        rel = by["release-calendar"]
+        self.assertFalse(rel["open"])
+        self.assertTrue(rel["status"].startswith("cleared"), rel["status"])
+        ov = by["overrides-action"]
+        self.assertTrue(ov["open"])
+        self.assertIn("KXNEW is not in the allowlist", ov["status"])
+        self.assertNotIn("yesterday", ov["status"])
+        self.assertEqual((by["bot-shutdown"]["status"], by["bot-shutdown"]["open"]), ("report", False))
+        w = by["~Widget pass ERROR: boom"]
+        self.assertEqual((w["open"], w["who"], w["sev"], w["status"]), (True, "check", "P3", "sent once"))
+        g = by["~Gizmo FAILED: x"]
+        self.assertFalse(g["open"])
+        self.assertTrue(g["status"].startswith("went quiet"), g["status"])
+        self.assertEqual(by["~Kalshi crypto MM digest #"]["status"], "report")
+        self.assertEqual((em["box_n"], em["notes"], em["texts_out"]), (len(rows) - 2, 1, 1))
+        fps = [x["fp"] for x in em["needs"]]
+        self.assertEqual(fps[0], "ops-remote-control-claude-login-dead")
+        self.assertEqual(set(fps), {"ops-remote-control-claude-login-dead", "email:shard-cash-1",
+                                    "email:overrides-action", "email:alert-widget-pass-error-boom"})
+        # the state wins over the firing: the same alerts with the release calendar still open
+        self.states(shard_open=False, release_items={"src:nass_cattle": {"first": 1.0}})
+        em = rv.sec_email(DAY, ev, fetch=self.fetch(rows), now=now)
+        by = {b["key"]: b for b in em["box"]}
+        self.assertTrue(by["release-calendar"]["open"])
+        self.assertIn("nass_cattle", by["release-calendar"]["status"])
+        self.assertEqual(by["release-calendar"]["fp"], "ops-release-calendar-feeds-without-dates")
+        self.assertFalse(by["shard-cash-1"]["open"])
+
+    def test_an_alert_with_no_state_is_open_while_it_keeps_firing(self):
+        s, e = rv.et_bounds(DAY)
+        h = self.H
+        subj = "IMM reward ledger 8d stale"
+        firing = [_box(s + 9 * h, subj), _box(s + 15 * h, subj), _box(e + 3 * h, subj)]
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(firing), now=e + 4.5 * h)
+        b = em["box"][0]
+        self.assertEqual((b["key"], b["n"], b["n_after"], b["open"]), ("reward-ledger-stale", 2, 1, True))
+        self.assertTrue(b["status"].startswith("still firing"), b["status"])
+        self.assertEqual(em["needs"][0]["sent"], "2 (+1 after)")
+        self.assertEqual(em["read"], {"day": 2, "after": 1, "sent": 0})
+        quiet = [_box(s + k * h, subj) for k in (1, 3, 5)]
+        b = rv.sec_email(DAY, {}, fetch=self.fetch(quiet), now=e + 4.5 * h)["box"][0]
+        self.assertFalse(b["open"])
+        self.assertIn("usual gap 2.0h", b["status"])
+        late = [_box(e - 3 * h, subj), _box(e - 1 * h, subj)]     # 2h apart, last 5.5h before the pack
+        b = rv.sec_email(DAY, {}, fetch=self.fetch(late), now=e + 0.5 * h)["box"][0]
+        self.assertTrue(b["open"])
+        self.assertTrue(b["status"].startswith("not due again yet"), b["status"])
+
+    def test_mail_from_outside(self):
+        s, e = rv.et_bounds(DAY)
+        h = self.H
+        gh = "[owner/KL] Run failed: MLB Bot - {b} ({sha})"
+        rows = [
+            _mrow(s + 8 * h, gh.format(b="main", sha="dfbf5ec"), from_dom="github.com", gh="ci_activity",
+                  list=True, inbox=False),
+            _mrow(s + 16 * h, gh.format(b="main", sha="e538765"), from_dom="github.com", gh="ci_activity", list=True),
+            _mrow(s + 9 * h, gh.format(b="feature-x", sha="abc1234"), from_dom="github.com", gh="ci_activity",
+                  list=True),
+            _mrow(s + 10 * h, "Bought 5 shares of Yes at 40c - X", from_dom="kalshi.com", from_name="Kalshi",
+                  noreply=True),
+            _mrow(s + 11 * h, "Action required: verify your identity", from_dom="kalshi.com", from_name="Kalshi"),
+            _mrow(s + 12 * h, "50% off everything", cat="promotions", from_name="Shop"),
+            _mrow(s + 12.5 * h, "Who blocked the bill?", list=True, from_name="A Newsletter"),
+            _mrow(s + 13 * h, "Unusual sign-in activity", from_dom="accounts.google.com", from_name="Google",
+                  noreply=True),
+            _mrow(s + 13.5 * h, "Suspicious login attempt", from_dom="bank.example", from_name="Bank", noreply=True,
+                  inbox=False),
+            _mrow(s + 14 * h, "You have logged into DraftKings.", from_dom="auth.draftkings.com",
+                  from_name="DraftKings", noreply=True),
+            _mrow(s + 15 * h, "lunch next week?", from_dom="friend.example", from_name="A Friend", thr="t-friend",
+                  seen=True),
+            _mrow(s + 15.5 * h, "contract draft", from_dom="law.example", from_name="A Lawyer", thr="t-law"),
+            _mrow(s + 16.5 * h, "Invitation: Sync @ Tue", from_dom="google.com", from_name="Google Calendar",
+                  noreply=True),
+            _mrow(s + 17 * h, "Notification: Collect Rent @ Sat", from_dom="google.com",
+                  from_name="Google Calendar", noreply=True),
+            _mrow(s + 18 * h, "Your payment failed", from_dom="power.example", from_name="Power Co", noreply=True),
+            _mrow(s + 18.5 * h, "Your receipt from X #1", from_dom="x.example", from_name="X", noreply=True),
+            _mrow(e + 1 * h, "Your payment failed again", from_dom="power2.example", from_name="Power 2",
+                  noreply=True),
+            _mrow(e + 2 * h, gh.format(b="main", sha="e538765"), from_dom="github.com", gh="ci_activity", list=True),
+        ]
+        sent = [_box(s + 16 * h, "Re: contract draft", thr="t-law", to_self=False, to_other=True),
+                _box(s + 17 * h, "", thr="t-friend", to_self=False, to_phone=True)]      # a text is no reply
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows, sent), now=e + 4.5 * h)
+        fps = {x["fp"]: x for x in em["needs"]}
+        g = fps["email:gh-failing-mlb-bot"]
+        self.assertEqual((g["sev"], g["sent"], g["src"]), ("P2", "2 (+1 after)", "github"))
+        self.assertFalse(any("feature-x" in x["what"] for x in em["needs"]))
+        got = {x["what"].split(": ", 1)[1]: x["sev"] for x in em["needs"] if x["src"] == "mail"}
+        self.assertEqual(got, {"Action required: verify your identity": "P2", "Unusual sign-in activity": "P1",
+                               "lunch next week?": "P3", "Invitation: Sync @ Tue": "P3",
+                               "Your payment failed": "P2"})
+        self.assertEqual(em["needs"][0]["what"], "Google: Unusual sign-in activity")
+        done = {t["subject"]: t["state"] for t in em["ext"] if not t["open"]}
+        self.assertEqual(done, {"Suspicious login attempt": "archived", "contract draft": "answered"})
+        fyi = em["fyi"]
+        self.assertEqual(fyi["kalshi-trade"], {"Kalshi": 1})
+        self.assertEqual(sum(fyi["bulk"].values()), 2)
+        self.assertEqual((fyi["signin"], fyi["calendar"], fyi["money-fyi"]),
+                         ({"DraftKings": 1}, {"Google Calendar": 1}, {"X": 1}))
+        self.assertEqual(em["ext_n"], len(rows) - 2)
+        L = []
+        rv._ev_email({"email": em}, L.append)
+        text = "\n".join(L)
+        self.assertIn("**Still needs action**", text)
+        self.assertIn("Unusual sign-in activity", text)
+        self.assertIn("handled (archived or answered)", text)
+        self.assertIn("newsletters and promotions, not itemized: 2", text)
+        self.assertNotIn("50% off everything", text)          # promotions are counts only
+        self.assertNotIn("Who blocked the bill", text)
+
+    def test_flags_and_a_failed_read(self):
+        s, e = rv.et_bounds(DAY)
+        self.states(shard_open=False)
+        rows = [_box(s + self.H * (k + 1), "Kalshi shard 1 out of cash: $0.00") for k in range(2)]
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=e + self.H)
+        self.assertEqual(em["needs"], [])                     # the health alert cleared it
+        self.assertEqual(rv.email_flags(DAY, em), [])
+        self.assertEqual(rv.email_flags(DAY, None), [])
+        L = []
+        rv._ev_email({"email": em}, L.append)
+        self.assertIn("Nothing in the day's email still needs action", "\n".join(L))
+
+        def boom(s, e, now):
+            raise RuntimeError("LOGIN failed for owner@example.com")
+        em2 = rv._section("email", rv.sec_email, DAY, {}, fetch=boom)
+        self.assertNotIn("owner@example.com", json.dumps(em2))
+        self.assertIn("<account>", em2["error"])
+        fl = rv.email_flags(DAY, em2)
+        self.assertEqual([(f["fingerprint"], f["severity"]) for f in fl], [("ops:email-pass-failed", "P2")])
+        L = []
+        rv._ev_email({"email": em2}, L.append)
+        self.assertIn("FAILED", "\n".join(L))
+        many = {"needs": [{"fp": f"email:x{i}", "sev": "P3", "title": "t", "detail": "d", "evidence": []}
+                          for i in range(rv.EMAIL_FLAGS_MAX + 3)]}
+        fl = rv.email_flags(DAY, many)
+        self.assertEqual(len(fl), rv.EMAIL_FLAGS_MAX)
+        self.assertIn("and 3 more in section 6c", fl[-1]["evidence"][-1])
+
+    def test_a_read_that_hangs_is_given_up_and_never_costs_the_other_flags(self):
+        import threading
+        gate = threading.Event()
+
+        def hang(s, e, now):
+            gate.wait(5)
+            return {"rows": []}
+        try:
+            with mock.patch.object(rv, "EMAIL_DEADLINE_S", 0.2):
+                em = rv._section("email", rv.sec_email, DAY, {}, fetch=hang)
+        finally:
+            gate.set()
+        self.assertIn("TimeoutError", em["error"])
+        self.assertLess(em["_secs"], 3)
+        self.assertEqual([f["fingerprint"] for f in rv.email_flags(DAY, em)], ["ops:email-pass-failed"])
+        # a bug in the email flags is a flag of its own: section 0 keeps the rest
+        with mock.patch.object(rv, "email_flags", side_effect=KeyError("boom")):
+            out = rv.sec_flags(DAY, {"email": {"needs": []}})
+        self.assertIn("ops:email-pass-failed", [f["fingerprint"] for f in out["flags"]])
+
+    def test_collect_reads_it_only_with_the_switch_on(self):
+        s, e = rv.et_bounds(DAY)
+        self.states()
+        rows = [_box(s + self.H, "Kalshi shard 1 out of cash: $0.00")]
+        with mock.patch.object(rv, "imap_fetch", self.fetch(rows)):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["email", "flags"])      # Base: IMM_REVIEW_EMAIL=0
+            self.assertNotIn("email", ev)
+            with mock.patch.dict(os.environ, {"IMM_REVIEW_EMAIL": "1"}):
+                ev = rv.collect(DAY, bootstrap_days=0, only=["email", "flags"])
+        self.assertEqual([b["key"] for b in ev["email"]["box"]], ["shard-cash-1"])
+        self.assertIn("email:shard-cash-1", [f["fingerprint"] for f in ev["flags"]["flags"]])
+        with open(os.path.join(rv.REVIEW_DIR, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            pack = fh.read()
+        self.assertIn("## 6c. Email", pack)
+        self.assertIn("Kalshi shard 1 out of cash", pack)
 
 
 class ConcentrationTests(Base):

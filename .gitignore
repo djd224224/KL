@@ -46,3 +46,8 @@ migration_export/
 
 # Polymarket IMM runtime logs + state (polymarket_imm.py) -- trading data, repo is public
 run-logs/polymarket-imm/
+
+# IMM runtime logs + state, and the daily review's packs (run-logs/incentive-mm/daily_review): since
+# 2026-12-06 a pack lists the day's email senders and subjects (imm_review.py section 6c) -- never
+# commit it, repo is public. Nothing under this folder is tracked.
+run-logs/incentive-mm/

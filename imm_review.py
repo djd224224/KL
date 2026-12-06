@@ -53,12 +53,17 @@ untracked, so the 30-min sync never touches it):
 
 Basis tags: every number is MEASURED (Kalshi fills / marks / settlements, logs,
 files) or MODELLED (the bot's reward estimator, one-reading estimates).
-Read-only on the bot: no Kalshi calls, no writes outside REVIEW_DIR.
+Read-only on the bot: no Kalshi calls, no writes outside REVIEW_DIR. Section 6c reads
+the day's email headers over IMAP, read-only, from the account the alerts go to
+(IMM_REVIEW_EMAIL=0 turns it off); the pack keeps senders and subjects, never a body.
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import email
+import email.header
+import email.utils
 import glob
 import gzip
 import hashlib
@@ -74,6 +79,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections import Counter, defaultdict
@@ -7321,6 +7327,810 @@ def code_flags(git: dict) -> List[dict]:
                   "commit.", ev)]
 
 
+# ---------------------------------------------------------------------------
+# 6b. The limits audit (imm_limits_audit.py; task "KL imm limits-audit", every 5 min)
+# ---------------------------------------------------------------------------
+
+LIMITS_AUDIT_TASK = "KL imm limits-audit"
+LIMITS_AUDIT_EVERY_MIN = 5.0
+LIMITS_AUDIT_STALE_MIN = 15.0     # no run for this long when the pack is built: stopped (P1)
+LIMITS_AUDIT_GAP_MIN = 15.0       # a gap this long inside the day: that long with no check (P2)
+LIMITS_AUDIT_FAILED_P2 = 3        # failed runs on the day that make a P2 flag
+LIMITS_AUDIT_BLIND_RUNS = 6       # failed runs in a row now that count as stopped (its blind alert's bar)
+LIMITS_AUDIT_KEEP_DAYS = 60       # its prune's default keep (imm_limits_audit.KEEP_DAYS)
+LIMITS_AUDIT_PRUNE_LATE_DAYS = 2  # running, but no prune for this many UTC days: the prune stopped (P2)
+
+
+def _la_err_kind(err) -> str:
+    """'read: TimeoutError: run deadline ...' -> 'read: TimeoutError'; 'read truncated: ...' -> 'read truncated'."""
+    parts = str(err or "?").split(":")
+    return f"{parts[0].strip()}: {parts[1].strip()}" if len(parts) > 2 else parts[0].strip()
+
+
+def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
+    """6b. The independent limits audit (imm_limits_audit.py: outside the bot, read-only, every
+    5 min; Jack 2026-12-06): its runs on the ET day, the breaches it saw and confirmed (each
+    confirmed one was emailed then), its failed runs and gaps, and whether it is still running
+    when the pack is built -- the one failure it cannot report itself."""
+    now = time.time() if now is None else float(now)
+    d = os.path.join(STATUS_DIR, "limits_audit")
+    files = sorted(glob.glob(os.path.join(d, "audit_*.jsonl")))
+    state = _load_json(os.path.join(d, "state.json"), None)
+    if not files and not isinstance(state, dict):
+        return {"live": False}
+    since = None                      # its first row ever: the go-live
+    for r in (_iter_jsonl(files[0]) if files else ()):
+        since = _ts_of(r.get("ts"))
+        break
+    s, e = et_bounds(day)
+    rows = []
+    for u in utc_dates(day):
+        for r in _iter_jsonl(os.path.join(d, f"audit_{u}.jsonl")):
+            ts = _ts_of(r.get("ts"))
+            if ts is not None and s <= ts < e:
+                rows.append((ts, r))
+    rows.sort(key=lambda x: x[0])
+    start = max(s, since) if since is not None else s
+    end = min(e, now)
+    out: dict = {"live": True, "since": since, "from": start, "to": end, "runs": len(rows),
+                 "expected": int((end - start) // (LIMITS_AUDIT_EVERY_MIN * 60)) if end > start else 0}
+    ok = [(ts, r) for ts, r in rows if r.get("ok")]
+    bad = [(ts, r) for ts, r in rows if not r.get("ok")]
+    out["ok"], out["failed"] = len(ok), len(bad)
+    out["failed_kinds"] = dict(Counter(_la_err_kind(r.get("err")) for _, r in bad).most_common(6))
+    # gaps: the window's start to the first run, run to run, the last run to the window's end
+    pts = [start] + [ts for ts, _ in rows] + [end] if end > start else []
+    steps = [(a_, b_) for a_, b_ in zip(pts, pts[1:]) if b_ > a_]
+    out["gaps"] = [{"from": round(a_), "to": round(b_), "min": round((b_ - a_) / 60.0, 1)}
+                   for a_, b_ in steps if b_ - a_ > LIMITS_AUDIT_GAP_MIN * 60][:20]
+    out["longest_gap_min"] = round(max((b_ - a_ for a_, b_ in steps), default=0.0) / 60.0, 1)
+    # breaches: every row that checked (a truncated read checked part of the book: its
+    # findings are real); by_rule counts breach-runs (one breach on 10 runs counts 10)
+    keys: Dict[str, dict] = {}
+    by_rule: Counter = Counter()
+    for ts, r in rows:
+        for f in r.get("findings") or []:
+            k = f.get("key")
+            if not k:
+                continue
+            v = keys.setdefault(k, {"key": k, "first": ts, "runs": 0, "detail": _one_line(f.get("detail"), 160)})
+            v["last"], v["runs"] = ts, v["runs"] + 1
+        for rule, n in (r.get("by_rule") or {}).items():
+            by_rule[rule] += int(_f(n))
+    out["breach_runs"] = sum(1 for _, r in rows if int(_f(r.get("breaches"))))
+    out["breach_keys"] = len(keys)
+    out["by_rule"] = dict(by_rule.most_common())
+    out["breaches"] = sorted(keys.values(), key=lambda v: (-v["runs"], v["key"]))[:15]
+    # confirmed: once per breach; a failed email un-confirms it, so the next run confirms it
+    # again and resends: its email exits are listed in order
+    conf: Dict[str, dict] = {}
+    for ts, r in rows:
+        for k in r.get("new_confirmed") or []:
+            c = conf.setdefault(k, {"key": k, "at": ts, "alert_rcs": [], "detail": (keys.get(k) or {}).get("detail")})
+            if "alert_rc" in r:
+                c["alert_rcs"].append(r.get("alert_rc"))
+    out["confirmed"] = sorted(conf.values(), key=lambda v: (v["at"], v["key"]))[:20]
+    out["confirmed_n"] = len(conf)
+    out["blind_alerts"] = [{"at": ts, "rc": r.get("blind_alert_rc"), "err": _one_line(r.get("err"), 160)}
+                           for ts, r in rows if "blind_alert_rc" in r][:10]
+    last = ok[-1][1] if ok else (rows[-1][1] if rows else {})
+    out["warn_count"] = last.get("warn_count")
+    out["warn_peak"] = max((int(_f(r.get("warn_count"))) for _, r in ok), default=0)
+    out["warns"] = [{"ticker": w.get("ticker"), "side": w.get("side"), "rule": w.get("rule"),
+                     "detail": _one_line(w.get("detail"), 120)} for w in (last.get("warns") or [])[:8]]
+    out["unwind_full"] = last.get("unwind_full")
+    # retention: the audit's own once-a-UTC-day prune (Jack 2026-12-06: "Yes, add the 60-day
+    # retention prune"): what is on file, its last run, and what it deleted in the day
+    sizes = []
+    for f in files:
+        try:
+            sizes.append(os.path.getsize(f))
+        except OSError:
+            pass
+    days_on_file = sorted(os.path.basename(f)[6:16] for f in files)
+    pl = _load_json(os.path.join(d, "prune_last.json"), None)
+    out["retention"] = {
+        "files": len(files), "mb": round(sum(sizes) / 1e6, 2),
+        "oldest_day": days_on_file[0] if days_on_file else None,
+        "last": pl if isinstance(pl, dict) else None,
+        "pruned_in_day": [{k: x.get(k) for k in ("file", "action", "rows", "bytes", "confirmed_n", "err")}
+                          for x in _iter_jsonl(os.path.join(d, "pruned.jsonl"))
+                          if s <= (_ts_of(x.get("at")) or 0.0) < e][:20]}
+    # now: state.json, which every run rewrites (a crash too, through main()'s net)
+    st = state if isinstance(state, dict) else {}
+    lr, lo = _ts_of(st.get("last_run")), _ts_of(st.get("last_ok"))
+    out["last_run"] = lr
+    out["last_run_ago_min"] = None if lr is None else round((now - lr) / 60.0, 1)
+    out["last_ok_ago_min"] = None if lo is None else round((now - lo) / 60.0, 1)
+    out["fail_streak_now"] = int(_f(st.get("fail_streak")))
+    op = st.get("open") if isinstance(st.get("open"), dict) else {}
+    out["open_now"] = len(op)
+    out["open_confirmed_now"] = sorted(
+        ({"key": k, "detail": _one_line(v.get("detail"), 160), "since": _ts_of(v.get("first_seen")),
+          "alerted": v.get("alerted_at") is not None}
+         for k, v in op.items() if isinstance(v, dict) and v.get("confirmed_at")), key=lambda v: v["key"])[:15]
+    out["now"] = now
+    return out
+
+
+def limits_audit_flags(day: date, la: dict, tasks: dict) -> List[dict]:
+    """Section 6b's flags. The audit emails its own confirmed breaches and its own blind
+    spells, but it cannot say that it stopped: that is the P1 here. `tasks` is the system
+    section's task read; only when it worked is the task's own state (task_state.json, which
+    that read just wrote) trusted."""
+    if not la or la.get("error") or not la.get("live"):
+        return []
+    out: List[dict] = []
+    why: List[str] = []
+    ts_state = (_load_json(os.path.join(REVIEW_DIR, "task_state.json"), {}) or {}) \
+        if tasks and not tasks.get("error") else {}
+    if ts_state:
+        t = ts_state.get(LIMITS_AUDIT_TASK)
+        if t is None:
+            why.append(f'the task "{LIMITS_AUDIT_TASK}" is missing')
+        elif t.get("s") == "Disabled":
+            why.append(f'the task "{LIMITS_AUDIT_TASK}" is disabled')
+    ago = la.get("last_run_ago_min")
+    if ago is None or ago > LIMITS_AUDIT_STALE_MIN:
+        why.append("no run is recorded" if ago is None else f"its last run was {ago:.0f} min before this pack")
+    elif int(_f(la.get("fail_streak_now"))) >= LIMITS_AUDIT_BLIND_RUNS:
+        why.append(f"its last {int(_f(la.get('fail_streak_now')))} runs all failed")
+    if why:
+        out.append(_flag("ops:limits-audit-stopped", "ops", "P1",
+                         "The limits audit is not checking the IMM's limits: " + "; ".join(why),
+                         "imm_limits_audit.py (task \"KL imm limits-audit\", every 5 min) is the only check outside "
+                         "the bot that its resting orders and positions stay inside the wave list, the cheap-side "
+                         "list, the switch files and the hand stops; while it is down nothing alerts on a breach. "
+                         "Find why (the task's last result, run-logs\\incentive-mm\\limits-audit-task.log, "
+                         "`python imm_limits_audit.py status`) and get it running again.",
+                         [f"state.json: last run {et_str(la.get('last_run'))} ET, failures in a row "
+                          f"{la.get('fail_streak_now')}"] + [f"Task Scheduler: {w}" for w in why if w.startswith("the task")]))
+    conf = la.get("confirmed") or []
+    if conf:
+        n = int(_f(la.get("confirmed_n"))) or len(conf)
+        rules = sorted({str(x["key"]).split("|")[0] for x in conf})
+        out.append(_flag(f"incident:limits-breach-{day.isoformat()}", "incident", "P1",
+                         f"The limits audit confirmed {n} breach(es) on the day ({', '.join(rules)})",
+                         "Each was seen on two runs 2+ minutes apart and emailed then. For each one: did the bot rest "
+                         "past a limit (a bot bug: what rested, for how long, what it cost) or did the audit misread "
+                         "a rule (fix the audit and its drift snippets in test_imm_limits_audit.py, never the bot to "
+                         "suit the audit)?",
+                         [f"{x['key']} confirmed {et_str(x['at'])} ET, email exit "
+                          f"{'/'.join(str(c) for c in x.get('alert_rcs') or []) or 'none (no --alert)'}: "
+                          f"{x.get('detail') or ''}" for x in conf]))
+    rt = la.get("retention") or {}
+    pl = rt.get("last") or {}
+    keep = int(_f(pl.get("keep_days"), LIMITS_AUDIT_KEEP_DAYS)) if pl else LIMITS_AUDIT_KEEP_DAYS
+    today = datetime.fromtimestamp(_f(la.get("now"), time.time()), timezone.utc).date()
+    rwhy: List[str] = []
+    if pl.get("errors"):
+        rwhy.append(f"its last prune ({pl.get('day')}) could not delete {len(pl['errors'])} file(s)")
+    running = la.get("last_run_ago_min") is not None and la["last_run_ago_min"] <= LIMITS_AUDIT_STALE_MIN
+    try:
+        late = (today - date.fromisoformat(str(pl.get("day")))).days if pl else None
+    except ValueError:
+        late = None
+    if running and (late is None or late >= LIMITS_AUDIT_PRUNE_LATE_DAYS):
+        rwhy.append("it runs but its prune has not" + (f" since {pl.get('day')}" if pl.get("day") else " run at all"))
+    try:
+        age = (today - date.fromisoformat(str(rt.get("oldest_day")))).days if rt.get("oldest_day") else None
+    except ValueError:
+        age = None
+    if keep > 0 and age is not None and age > keep + 3:
+        rwhy.append(f"its oldest day file is {age} days old, past the {keep}-day keep")
+    if rwhy:
+        out.append(_flag("ops:limits-audit-retention", "ops", "P2",
+                         f"The limits audit's {keep}-day prune is not working: " + "; ".join(rwhy),
+                         "imm_limits_audit.py deletes its own day files past the keep once a UTC day, after a run, "
+                         "recording each in limits_audit/pruned.jsonl first (Jack 2026-12-06). Stopped, its folder "
+                         "grows without bound (~0.3 MB a day, up to ~26 MB a day in a breach storm). Find why: "
+                         "limits_audit/prune_last.json's errors, run-logs\\incentive-mm\\limits-audit-task.log, "
+                         "`python imm_limits_audit.py prune --dry-run`.",
+                         [f"prune_last.json: {json.dumps({k: pl.get(k) for k in ('day', 'keep_days', 'deleted', 'errors', 'oldest_kept')}, default=str)[:300]}",
+                          f"on file: {rt.get('files')} day files, {rt.get('mb')} MB, oldest {rt.get('oldest_day')}"]))
+    gaps = la.get("gaps") or []
+    if gaps:
+        tot = sum(_f(g.get("min")) for g in gaps)
+        out.append(_flag(f"ops:limits-audit-gaps-{day.isoformat()}", "ops", "P2",
+                         f"The limits audit did not run for {tot:.0f} min of the day ({len(gaps)} gap(s) over "
+                         f"{LIMITS_AUDIT_GAP_MIN:.0f} min; the longest {la.get('longest_gap_min')} min)",
+                         "No run means no check. Say why each gap happened (the box asleep or rebooting, a run held "
+                         "past its slot, a crash that wrote nothing) and whether it can happen again.",
+                         [f"{et_str(g['from'])} -> {et_str(g['to'])} ET ({g['min']} min)" for g in gaps]))
+    if int(_f(la.get("failed"))) >= LIMITS_AUDIT_FAILED_P2 or la.get("blind_alerts"):
+        nb = len(la.get("blind_alerts") or [])
+        out.append(_flag(f"ops:limits-audit-failed-runs-{day.isoformat()}", "ops", "P2",
+                         f"The limits audit failed {la.get('failed')} of its {la.get('runs')} runs on the day"
+                         + (f" and sent {nb} blind alert(s)" if nb else ""),
+                         "A failed run checks nothing. Say what failed (a Kalshi read, the 150 s deadline, a "
+                         "truncated read, the check itself, a crash) and fix the cause if it is ours.",
+                         [f"{k} x{n}" for k, n in (la.get("failed_kinds") or {}).items()]))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 6c. The day's email (Jack 2026-12-06: "daily review should also comb through
+# emails of the day and flag any that still need actioning"). Read-only: the
+# headers, Gmail labels and flags of the mail dated in the ET day and after it, up
+# to the pack, in the account the box's alerts go to (ALERT_EMAIL_FROM: Jack's own
+# inbox, since the box mails itself). It never fetches a body, never marks a
+# message read (a read-only select and BODY.PEEK) and never sends. The address is
+# never written: the account's own mail is "self", a text gateway is "phone", any
+# other sender is a display name and a domain; newsletters and promotions are
+# counts only. The box's alerts are judged by the state behind them where one is
+# kept (a login, a shard's cash, the release calendar), else by whether they keep
+# firing; mail from outside by its kind, and by whether it is still in the inbox
+# unanswered (archiving is how Jack clears mail).
+# ---------------------------------------------------------------------------
+EMAIL_HOST, EMAIL_PORT, EMAIL_TIMEOUT_S = "imap.gmail.com", 993, 30
+EMAIL_DEADLINE_S = 180                   # the whole read; past it the section fails and collect goes on
+EMAIL_FOLDER = '"[Gmail]/All Mail"'      # every label but Spam and Trash
+EMAIL_MAX_MSGS = 3000                    # read at most this many (12/05: 91 in the day)
+EMAIL_CHUNK = 100                        # UIDs per FETCH
+EMAIL_HDRS = "FROM TO CC SUBJECT LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED X-GITHUB-REASON"
+EMAIL_QUIET_MULT = 1.5       # a repeating alert unseen for 1.5x its usual gap (and 2h+) has gone quiet
+EMAIL_QUIET_MIN_H = 2.0
+EMAIL_GH_REPEAT = 2          # a workflow that failed this often in the day, or again after it, is flagged
+EMAIL_FLAGS_MAX = 12         # this section's flags in section 0; any more are listed in 6c
+EMAIL_SHOW = 25              # rows per table
+EMAIL_CATS = ("promotions", "social", "updates", "forums")
+EMAIL_PHONE_DOMAINS = ("tmomail.net", "vtext.com", "vzwpix.com", "txt.att.net", "mms.att.net",
+                       "messaging.sprintpcs.com", "msg.fi.google.com")
+# The box's own alerts, by subject. who: "you" = only Jack can act (a login, money, a token);
+# "fix" = something broken; "decide" = a call waiting on him; "fyi" = a report; "review" =
+# this review's own email (its decisions live in the ledger). sev None = listed, never flagged.
+# probe = the state behind the alert, read when the pack is built. fp = a fingerprint the
+# ledger already files the issue under, so the flag lands on that finding.
+EMAIL_BOX_KINDS = (
+    {"kind": "remote-control-login", "rx": r"^remote-control DOWN\b", "who": "you", "sev": "P1",
+     "do": "run `claude auth login` on the box: only you can", "probe": "remote_control",
+     "fp": "ops-remote-control-claude-login-dead"},          # R-261127-01
+    {"kind": "shard-cash",
+     "rx": r"^Kalshi (?:shard (\d+)|an unknown shard)\b.*\b(?:out of cash|low on cash|refused for cash)",
+     "who": "you", "sev": "P2", "probe": "shard_cash",
+     "do": "fund the shard (the alert carries the transfer command) or lower its floor: only you move money"},
+    {"kind": "research-login", "rx": r"^IMM-WATCH (?:research DOWN|renew the research token)", "who": "you",
+     "sev": "P2", "do": "renew the research login (`claude setup-token`): only you can"},
+    {"kind": "release-calendar", "rx": r"^IMM-WATCH release calendar: \d+ report", "who": "fix", "sev": "P2",
+     "do": "give the report its next release date, or stop the alert repeating", "probe": "release_cal",
+     "fp": "ops-release-calendar-feeds-without-dates"},     # R-261124-18
+    {"kind": "watch-pass-failed", "rx": r"^IMM-WATCH .*\bpass FAILED\b", "who": "fix", "sev": "P2",
+     "do": "fix the family watch pass (run-logs\\incentive-mm\\family-watch.log)"},
+    {"kind": "overrides-action", "rx": r"^IMM overrides ACTION\b", "who": "decide", "sev": "P2",
+     "do": "act on its lines (each run's are in overrides_last_runs.json)", "probe": "overrides"},
+    {"kind": "reward-ledger-stale", "rx": r"^IMM reward ledger \d+d stale\b", "who": "fix", "sev": "P2",
+     "do": "find why the reward-credit ledger stopped updating"},
+    {"kind": "wave-your-call", "rx": r"^market-wave(?: \w+)?: .*\bYOUR CALL\b", "who": "decide", "sev": "P2",
+     "do": "a wave is held for your call: say \"run <SERIES>\" in a session, or leave it"},
+    {"kind": "family-watch-call",
+     "rx": r"^IMM watch: .*\|.*(?:(?<!DON'T )\bQUOTE(?: WITH CARE)? \d|FIX, THEN QUOTE \d|YOUR CALL \d)",
+     "who": "decide", "sev": "P3", "do": "the family watch called QUOTE / FIX / YOUR CALL: enrol, fix or decline"},
+    {"kind": "model-coverage", "rx": r"^IMM-WATCH model coverage:", "who": "fyi", "sev": None,
+     "do": "new markets with no fair sit dark (section 4 prices the miss)"},
+    {"kind": "review", "rx": r"^IMM review\b", "who": "review", "sev": None,
+     "do": "this review: its decisions are in the ledger"},
+    {"kind": "bot-shutdown", "rx": r"^IMM shutdown alert$", "who": "fyi", "sev": None,
+     "do": "a bot stop: every deploy restarts it (section 6 counts the starts)"},
+)
+_EMAIL_ACT_RX = re.compile(r"\b(?:FAILED|DOWN|ERROR|stale|ACTION|needs? (?:you|your)|renew|expired|refused|"
+                           r"out of cash|YOUR CALL)\b", re.I)
+_EMAIL_NOREPLY_RX = re.compile(r"^(?:no-?reply|do-?not-?reply|donotreply|notifications?|notify|alerts?|"
+                               r"mailer(?:-daemon)?|bounces?|news(?:letter)?|info|updates?|support|service|"
+                               r"accounts?|security|calendar-notification|receipts?|billing|marketing|hello|team)\b",
+                               re.I)
+_EMAIL_GH_FAIL_RX = re.compile(r"^\[(?P<repo>[^\]]+)\] Run (?P<what>failed|cancelled|timed out): (?P<wf>.+?) - "
+                               r"(?P<branch>\S+) \((?P<sha>[0-9a-f]{7,40})\)", re.I)
+_EMAIL_SEC_BAD_RX = re.compile(r"\b(?:suspicious|unusual|unrecogni[sz]ed|blocked|locked|suspended|compromised|"
+                               r"unauthori[sz]ed|failed (?:sign|log)|was this you|someone (?:has|tried))\b", re.I)
+_EMAIL_SEC_RX = re.compile(r"\b(?:sign(?:ed)?[- ]?in|log(?:ged)?[- ]?in(?:to)?|login|new device|password|passcode|"
+                           r"verification code|security (?:alert|code|notice)|2-step|two-factor|"
+                           r"successfully accessed)\b", re.I)
+_EMAIL_MONEY_RX = re.compile(r"\b(?:payment|invoice|bill|billing|statement|receipt|renew(?:al|s)?|subscriptions?|"
+                             r"subscribe|price (?:increase|change)|refund|charged?|deposit|withdrawal|tax|1099|w-?9)\b",
+                             re.I)
+_EMAIL_MONEY_HARD_RX = re.compile(r"\b(?:failed|declined|past due|overdue|unpaid|insufficient|returned|"
+                                  r"suspended|on hold)\b", re.I)
+_EMAIL_MONEY_SOFT_RX = re.compile(r"\b(?:expir\w*|price (?:increase|change)|cancel\w*|action (?:required|needed))\b",
+                                  re.I)
+_EMAIL_ACTION_RX = re.compile(r"\b(?:action (?:required|needed)|please (?:confirm|review|sign|complete|update|"
+                              r"verify|respond|reply)|confirm your|verify your|reply (?:needed|requested)|deadline|"
+                              r"due (?:today|tomorrow|by|on)|overdue|final notice|expir(?:es|ing|ed)|"
+                              r"will be (?:closed|suspended|deleted|cancel\w*)|tax document)\b", re.I)
+_IMAP_UID_RX = re.compile(rb"\bUID (\d+)")
+_IMAP_THR_RX = re.compile(rb"\bX-GM-THRID (\d+)")
+_IMAP_DATE_RX = re.compile(rb'\bINTERNALDATE "([^"]+)"')
+_IMAP_MON = {m: i + 1 for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep",
+                                               "Oct", "Nov", "Dec"))}
+
+
+def _imap_list(meta: bytes, key: bytes) -> List[str]:
+    """The parenthesized list after `key` in a FETCH response (X-GM-LABELS, FLAGS): its
+    atoms and quoted strings, a quoted one's backslash escapes undone."""
+    i = meta.find(key + b" (")
+    if i < 0:
+        return []
+    i += len(key) + 2
+    out: List[str] = []
+    n = len(meta)
+    while i < n:
+        c = meta[i:i + 1]
+        if c == b")":
+            break
+        if c == b" ":
+            i += 1
+        elif c == b'"':
+            j, buf = i + 1, bytearray()
+            while j < n and meta[j:j + 1] != b'"':
+                if meta[j:j + 1] == b"\\" and j + 1 < n:
+                    j += 1
+                buf += meta[j:j + 1]
+                j += 1
+            out.append(buf.decode("utf-8", "replace"))
+            i = j + 1
+        else:
+            j = i
+            while j < n and meta[j:j + 1] not in (b" ", b")"):
+                j += 1
+            out.append(meta[i:j].decode("utf-8", "replace"))
+            i = j
+    return out
+
+
+def _imap_date(meta: bytes) -> Optional[float]:
+    """INTERNALDATE ("05-Dec-2026 23:45:01 +0000": when Gmail received it) as epoch seconds."""
+    m = _IMAP_DATE_RX.search(meta)
+    if not m:
+        return None
+    try:
+        d, mon, rest = m.group(1).decode("ascii", "replace").strip().split("-", 2)
+        y, hms, tz = rest.split()
+        hh, mi, ss = (int(x) for x in hms.split(":"))
+        off = (-1 if tz.startswith("-") else 1) * (int(tz[1:3]) * 3600 + int(tz[3:5]) * 60)
+        return datetime(int(y), _IMAP_MON[mon], int(d), hh, mi, ss,
+                        tzinfo=timezone(timedelta(seconds=off))).timestamp()
+    except (ValueError, KeyError, IndexError):
+        return None
+
+
+def _mail_hdr(msg, name: str) -> str:
+    v = msg.get(name)
+    if not v:
+        return ""
+    try:
+        return str(email.header.make_header(email.header.decode_header(str(v))))
+    except Exception:                   # noqa: BLE001 -- a malformed header is kept as it came
+        return str(v)
+
+
+def _mail_row(meta: bytes, raw: bytes, me: str, cats: Dict[str, set]) -> Optional[dict]:
+    """One message as the section keeps it. The account's address never leaves this function."""
+    m = _IMAP_UID_RX.search(meta)
+    if not m:
+        return None
+    uid = m.group(1)
+    msg = email.message_from_bytes(raw or b"")
+    labels = set(_imap_list(meta, b"X-GM-LABELS"))
+    flags = set(_imap_list(meta, b"FLAGS"))
+
+    def dom_of(addr: str) -> str:
+        return addr.rsplit("@", 1)[-1] if "@" in addr else ""
+
+    fr = [(n, a.lower()) for n, a in email.utils.getaddresses([_mail_hdr(msg, "From")]) if a]
+    name, addr = fr[0] if fr else ("", "")
+    to = [a.lower() for _, a in email.utils.getaddresses([_mail_hdr(msg, "To"), _mail_hdr(msg, "Cc")]) if a]
+    is_self, dom = addr == me, dom_of(addr)
+    phone = dom in EMAIL_PHONE_DOMAINS
+    prec = _mail_hdr(msg, "Precedence").strip().lower()
+    auto = _mail_hdr(msg, "Auto-Submitted").strip().lower()
+    t = _IMAP_THR_RX.search(meta)
+    return {"uid": uid.decode(), "thr": t.group(1).decode() if t else "", "ts": _imap_date(meta),
+            "self": is_self, "from_dom": "self" if is_self else ("phone" if phone else dom),
+            "from_name": "" if (is_self or phone) else _one_line(name, 40),
+            "noreply": bool(_EMAIL_NOREPLY_RX.match(addr.split("@", 1)[0])) if addr else True,
+            "to_self": any(a == me for a in to),
+            "to_phone": any(dom_of(a) in EMAIL_PHONE_DOMAINS for a in to),
+            "to_other": any(a != me and dom_of(a) not in EMAIL_PHONE_DOMAINS for a in to),
+            "subject": _one_line(_mail_hdr(msg, "Subject"), 200),
+            "inbox": "\\Inbox" in labels, "sent": "\\Sent" in labels, "starred": "\\Starred" in labels,
+            "seen": "\\Seen" in flags, "cat": next((c for c in EMAIL_CATS if uid in cats.get(c, ())), ""),
+            "list": bool(msg.get("List-Id") or msg.get("List-Unsubscribe")),
+            "bulk": prec in ("bulk", "list", "junk"), "auto": bool(auto) and auto != "no",
+            "gh": _one_line(_mail_hdr(msg, "X-GitHub-Reason"), 40)}
+
+
+def _imap_rows(M, uids: List[bytes], me: str, cats: Dict[str, set]) -> List[dict]:
+    out: List[dict] = []
+    what = f"(X-GM-THRID X-GM-LABELS FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS ({EMAIL_HDRS})])"
+    for i in range(0, len(uids), EMAIL_CHUNK):
+        typ, data = M.uid("FETCH", b",".join(uids[i:i + EMAIL_CHUNK]).decode(), what)
+        if typ != "OK":
+            raise RuntimeError(f"FETCH refused ({typ})")
+        items = list(data or [])
+        for k, part in enumerate(items):
+            if not (isinstance(part, tuple) and len(part) >= 2):
+                continue
+            meta = part[0]
+            nxt = items[k + 1] if k + 1 < len(items) else b""
+            if isinstance(nxt, bytes) and nxt.strip() not in (b"", b")"):
+                meta = meta + b" " + nxt          # attributes Gmail put after the header literal
+            r = _mail_row(meta, part[1], me, cats)
+            if r:
+                out.append(r)
+    return out
+
+
+def imap_fetch(s: float, e: float, now: float) -> dict:
+    """Read-only: every message in All Mail received since s (the ET day and what came after
+    it, up to the pack) as header rows, and the account's own sent mail since s (to see
+    replies). The address is never returned. Tests never reach this (imm_test_sandbox refuses
+    the IMAP connection, and test_imm_review's Base replaces it)."""
+    import imaplib
+    import sms_alert                 # setting(): the env, else HKCU\Environment
+    user, pw = sms_alert.setting("ALERT_EMAIL_FROM"), sms_alert.setting("ALERT_EMAIL_PASSWORD")
+    if not user or not pw:
+        raise RuntimeError("ALERT_EMAIL_FROM / ALERT_EMAIL_PASSWORD are not set: the inbox was not read")
+    me = user.strip().lower()
+    M = imaplib.IMAP4_SSL(EMAIL_HOST, EMAIL_PORT, timeout=EMAIL_TIMEOUT_S)
+    try:
+        M.login(user, pw)
+        typ, _ = M.select(EMAIL_FOLDER, readonly=True)          # read-only: nothing is marked read
+        if typ != "OK":
+            raise RuntimeError(f"{EMAIL_FOLDER} could not be opened read-only ({typ})")
+
+        def search(q: str) -> List[bytes]:
+            typ, data = M.uid("SEARCH", "X-GM-RAW", '"' + q + '"')
+            if typ != "OK":
+                raise RuntimeError(f"search refused ({typ}): {q}")
+            return (data[0] or b"").split() if data else []
+
+        since = f"after:{int(s)}"
+        uids = search(since)
+        cats = {c: set(search(f"category:{c} {since}")) for c in EMAIL_CATS}
+        sent_uids = search(f"in:sent {since}")
+        rows = _imap_rows(M, uids[-EMAIL_MAX_MSGS:], me, cats)
+        sent = [r for r in _imap_rows(M, sent_uids[-EMAIL_MAX_MSGS:], me, {}) if r["self"]]
+        return {"rows": rows, "sent": sent, "capped": len(uids) > EMAIL_MAX_MSGS}
+    finally:
+        try:
+            M.logout()
+        except Exception:                 # noqa: BLE001 -- the read is done, or already failed
+            pass
+
+
+def _email_probe(probe: str, sub, s: float, ev: Optional[dict]) -> Tuple[str, str]:
+    """("open" | "closed" | "", what it shows): the state behind one of the box's alerts,
+    read when the pack is built."""
+    try:
+        if probe == "remote_control":
+            rc = ((ev or {}).get("system") or {}).get("remote_control") or remote_control_status()
+            if rc.get("login") == "dead":
+                return "open", (f"the Remote Control login is DEAD, {rc.get('hours', '?')}h now "
+                                f"(since {rc.get('since')} ET)")
+            if rc.get("login") == "ok":
+                return "closed", f"the Remote Control login is ok again (since {rc.get('since')} ET)"
+            return "", "no Remote Control verdict in its check logs"
+        if probe == "shard_cash":
+            st = _load_json(os.path.join(STATUS_DIR, "imm_health_alert_state.json"), None)
+            if not isinstance(st, dict) or not isinstance(st.get("shard_cash"), dict):
+                return "", "no shard-cash state in imm_health_alert_state.json"
+            k = "?" if sub is None else str(sub)
+            al = (st["shard_cash"].get("alerts") or {}).get(k)
+            if al:
+                return "open", (f"the health alert still holds shard {k} open, since "
+                                f"{str((al or {}).get('since') or '?')[:16].replace('T', ' ')}Z")
+            return "closed", f"the health alert holds nothing open for shard {k}: it is back over its floor"
+        if probe == "release_cal":
+            st = _load_json(os.path.join(STATUS_DIR, "family_watch_state.json"), None)
+            rc = st.get("release_cal") if isinstance(st, dict) else None
+            if not isinstance(rc, dict):
+                return "", "no release-calendar state in family_watch_state.json"
+            items = rc.get("items") or {}
+            if items:
+                names = sorted(str(k).split(":", 1)[-1] for k in items)
+                return "open", (f"{len(items)} report(s) still have no upcoming date: " + ", ".join(names[:5])
+                                + (f" and {len(names) - 5} more" if len(names) > 5 else ""))
+            return "closed", "every report has an upcoming date now"
+        if probe == "overrides":
+            # each run's action lines are what was NEW in that run, so a quiet run later clears
+            # nothing: this only shows what the day's runs asked for
+            runs = _load_json(os.path.join(STATUS_DIR, "overrides_last_runs.json"), None)
+            asks = []
+            for r in runs if isinstance(runs, list) else []:
+                ts = _ts_of((r or {}).get("ts")) if isinstance(r, dict) else None
+                act = [str(x).strip() for x in (r.get("action_lines") or [])] if isinstance(r, dict) else []
+                act = [x for x in act if x]
+                if ts is not None and ts >= s and act:
+                    asks.append(f"{et_str(ts, '%H:%M')} {_one_line(act[0], 110)} ({len(act)} lines)")
+            return "", ("the day's runs asked: " + "; ".join(asks[:3])) if asks else ""
+    except Exception as e:              # noqa: BLE001 -- a state that cannot be read leaves the alert open
+        return "", f"its state could not be read: {type(e).__name__}: {e}"[:200]
+    return "", ""
+
+
+def _box_entry(subject: str) -> Tuple[Optional[dict], Optional[str]]:
+    for ent in EMAIL_BOX_KINDS:
+        m = re.search(ent["rx"], subject, re.I)
+        if m:
+            return ent, next((g for g in m.groups() if g), None)
+    return None, None
+
+
+def _norm_subject(s: str) -> str:
+    """An alert's subject with its numbers taken out, so its repeats group together."""
+    s = re.sub(r"\d[\d,.:/-]*%?", "#", s or "")
+    return re.sub(r"\s+", " ", s).strip()[:90]
+
+
+def _span(ts: List[float]) -> str:
+    if not ts:
+        return "?"
+    a, b = et_str(min(ts), "%H:%M"), et_str(max(ts), "%H:%M")
+    return a if a == b else f"{a}-{b}"
+
+
+_EMAIL_WHO = {"you": "you only", "fix": "a fix (any session)", "decide": "your call", "check": "read it"}
+
+
+def _box_alerts(rows: List[dict], s: float, e: float, now: float, ev: Optional[dict]) -> List[dict]:
+    """The box's own alerts (from the account to itself, with a subject), grouped by kind."""
+    groups: Dict[str, dict] = {}
+    for r in sorted(rows, key=lambda x: x["ts"]):
+        if not (r["self"] and r["to_self"] and r["subject"]):
+            continue
+        ent, sub = _box_entry(r["subject"])
+        if ent:
+            key = ent["kind"] + ("" if ent["kind"] != "shard-cash" else f"-{sub if sub is not None else 'unknown'}")
+        else:
+            key = "~" + _norm_subject(r["subject"])
+        g = groups.setdefault(key, {"key": key, "ent": ent, "sub": sub, "ts": [], "n": 0, "n_after": 0,
+                                    "inbox": 0, "unread": 0, "subject": r["subject"]})
+        g["ts"].append(r["ts"])
+        g["n_after" if r["ts"] >= e else "n"] += 1
+        g["inbox"] += bool(r["inbox"])
+        g["unread"] += not r["seen"]
+        g["subject"] = r["subject"]                      # the latest
+    out = []
+    for g in groups.values():
+        ent = g.pop("ent") or {}
+        ts = g.pop("ts")
+        if ent:
+            who, sev, do, probe = ent["who"], ent.get("sev"), ent.get("do", ""), ent.get("probe")
+        elif _EMAIL_ACT_RX.search(g["subject"]):
+            who, sev, do, probe = "check", "P3", "read it: no rule here knows this alert yet", None
+        else:
+            who, sev, do, probe = "fyi", None, "", None
+        gaps = [b - a for a, b in zip(ts, ts[1:])]
+        gap = statistics.median(gaps) if gaps else None
+        quiet = bool(gap) and (now - ts[-1]) > max(EMAIL_QUIET_MULT * gap, EMAIL_QUIET_MIN_H * 3600)
+        st, note = _email_probe(probe, g["sub"], s, ev) if probe else ("", "")
+        if sev is None:
+            status, open_ = "report", False
+        elif st == "open":
+            status, open_ = "open: " + note, True
+        elif st == "closed":
+            status, open_ = "cleared: " + note, False
+        elif who == "decide":
+            status, open_ = "asked; nothing records an answer" + (f" ({note})" if note else ""), True
+        elif g["n_after"]:
+            status, open_ = f"still firing: sent again at {et_str(ts[-1], '%H:%M')} ET, after the day", True
+        elif quiet:
+            status, open_ = (f"went quiet: last sent {et_str(ts[-1], '%H:%M')} ET, its usual gap "
+                             f"{gap / 3600.0:.1f}h"), False
+        else:
+            status, open_ = ("sent once" if len(ts) == 1 else
+                             f"not due again yet (usual gap {(gap or 0) / 3600.0:.1f}h)"), True
+            if note:
+                status += f"; {note}"
+        title = ent.get("kind") if ent else g["key"][1:]
+        fp = ent.get("fp") or (f"email:{g['key']}" if ent else "email:alert-" + _slug(g["key"][1:])[:50])
+        out.append(dict(g, kind=title, who=who, sev=sev, do=do, open=open_, status=status, fp=fp,
+                        first=ts[0], last=ts[-1], gap_h=None if gap is None else round(gap / 3600.0, 2)))
+    order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    out.sort(key=lambda x: (not x["open"], order.get(x["sev"] or "", 9), -(x["n"] + x["n_after"])))
+    return out
+
+
+def _ext_class(r: dict) -> Tuple[str, str, Optional[str]]:
+    """(group, what it is, severity if it is still waiting) of one message from outside."""
+    subj, dom = r["subject"], r["from_dom"]
+    if dom == "phone":
+        return "text-in", "texts from your phone (the sms inbox answers them)", None
+    if dom == "github.com" or dom.endswith(".github.com"):
+        if _EMAIL_GH_FAIL_RX.match(subj):
+            return "gh-fail", "a GitHub workflow run failed", "P2"
+        if r.get("gh") == "security_alert" or re.search(r"\bsecurity\b|vulnerab|dependabot", subj, re.I):
+            return "github", "a GitHub security alert", "P2"
+        if r.get("gh") in ("review_requested", "mention", "team_mention", "assign"):
+            return "github", "GitHub asks for you", "P3"
+        return "github-fyi", "GitHub", None
+    if dom == "kalshi.com" or dom.endswith(".kalshi.com"):
+        if re.match(r"(?:Bought|Sold)\b", subj):
+            return "kalshi-trade", "Kalshi trade confirmations", None
+        if _EMAIL_SEC_BAD_RX.search(subj) or _EMAIL_MONEY_HARD_RX.search(subj) or _EMAIL_ACTION_RX.search(subj):
+            return "kalshi", "a Kalshi notice that asks for something", "P2"
+        return "kalshi-fyi", "Kalshi notices", None
+    if r["cat"] in ("promotions", "social", "forums"):
+        return "bulk", "newsletters and promotions", None
+    if (dom == "google.com" or dom.endswith(".google.com")) and re.match(r"(?:Updated )?Invitation:", subj, re.I):
+        return "invite", "a calendar invitation (RSVP)", "P3"
+    if (dom == "google.com" or dom.endswith(".google.com")) and subj.startswith("Notification:"):
+        return "calendar", "calendar reminders", None
+    # a mailing list before the word rules: a newsletter titled "Who blocked the bill?" is not
+    # a security warning (a bank's or exchange's own alerts carry no list headers)
+    if r["list"] or r["bulk"]:
+        return "bulk", "newsletters and promotions", None
+    if _EMAIL_SEC_BAD_RX.search(subj):
+        return "security", "a security warning", "P1"
+    if _EMAIL_SEC_RX.search(subj):
+        return "signin", "sign-in notices (act only if one was not you)", None
+    if _EMAIL_MONEY_RX.search(subj) or _EMAIL_MONEY_HARD_RX.search(subj):
+        if _EMAIL_MONEY_HARD_RX.search(subj):
+            return "money", "a payment problem", "P2"
+        if _EMAIL_MONEY_SOFT_RX.search(subj):
+            return "money", "a billing change", "P3"
+        return "money-fyi", "receipts and statements", None
+    if _EMAIL_ACTION_RX.search(subj):
+        return "action", "it asks for something", "P2"
+    if r["noreply"] or r["auto"] or r["cat"] == "updates":
+        return "notice", "automated notices", None
+    return "direct", "from a person, not answered", "P3"
+
+
+def _ext_mail(rows: List[dict], sent: List[dict], s: float, e: float) -> Tuple[List[dict], dict, List[dict]]:
+    """Mail from outside: (items that may still need action, FYI counts, workflow failures)."""
+    replies: Dict[str, List[float]] = defaultdict(list)      # thread -> when you wrote to someone in it
+    for r in sent:
+        if r["self"] and r["to_other"] and r.get("ts") is not None:
+            replies[r["thr"]].append(r["ts"])
+    threads: Dict[str, dict] = {}
+    fyi: Dict[str, Counter] = defaultdict(Counter)
+    fails: Dict[Tuple[str, str], dict] = {}
+    for r in sorted(rows, key=lambda x: x["ts"]):
+        if r["self"]:
+            continue
+        grp, what, sev = _ext_class(r)
+        who = r["from_name"] or r["from_dom"] or "?"
+        if grp == "gh-fail":
+            m = _EMAIL_GH_FAIL_RX.match(r["subject"])
+            f = fails.setdefault((m.group("wf"), m.group("branch")),
+                                 {"wf": m.group("wf"), "branch": m.group("branch"), "repo": m.group("repo"),
+                                  "runs": [], "n": 0, "n_after": 0})
+            f["runs"].append(f"{et_str(r['ts'], '%m-%d %H:%M')} {m.group('what').lower()} ({m.group('sha')[:7]})")
+            f["n_after" if r["ts"] >= e else "n"] += 1
+            continue
+        if sev is None:
+            if r["ts"] < e:
+                fyi[grp][r["from_name"] or r["from_dom"] or "?"] += 1
+            continue
+        t = threads.setdefault(r["thr"] or r["uid"], {"thr": r["thr"] or r["uid"], "group": grp, "what": what,
+                                                    "sev": sev, "from": who, "subject": r["subject"],
+                                                    "ts": [], "inbox": False, "seen": True})
+        t["ts"].append(r["ts"])
+        t["inbox"] = t["inbox"] or r["inbox"]
+        t["seen"] = t["seen"] and r["seen"]
+    items = []
+    for t in threads.values():
+        if min(t["ts"]) >= e:
+            continue                                   # tomorrow's mail is tomorrow's review
+        replied = any(x > min(t["ts"]) for x in replies.get(t["thr"], []))
+        t["replied"] = replied
+        t["open"] = t["inbox"] and not replied
+        t["state"] = ("answered" if replied else
+                      ("unread in the inbox" if not t["seen"] else "read, still in the inbox") if t["inbox"]
+                      else "archived")
+        items.append(t)
+    order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    items.sort(key=lambda x: (not x["open"], order.get(x["sev"], 9), min(x["ts"])))
+    return items, {k: dict(v) for k, v in fyi.items()}, list(fails.values())
+
+
+def _with_deadline(fn, secs: float, *a):
+    """fn(*a) on a daemon thread: its result, its exception, or TimeoutError after `secs`
+    (the socket timeout bounds each read, not a server that trickles; the thread is left behind)."""
+    out: dict = {}
+
+    def run():
+        try:
+            out["v"] = fn(*a)
+        except BaseException as x:      # noqa: BLE001 -- handed back to the caller
+            out["e"] = x
+    t = threading.Thread(target=run, name="imm-review-email", daemon=True)
+    t.start()
+    t.join(secs)
+    if t.is_alive():
+        raise TimeoutError(f"the inbox read took over {secs:g} s and was given up")
+    if "e" in out:
+        raise out["e"]
+    return out.get("v")
+
+
+def sec_email(day: date, ev: Optional[dict] = None, fetch=None, now: Optional[float] = None) -> dict:
+    s, e = et_bounds(day)
+    now = time.time() if now is None else now
+    try:
+        got = _with_deadline(fetch or imap_fetch, EMAIL_DEADLINE_S, s, e, now) or {}
+    except Exception as x:              # noqa: BLE001 -- reported without the account's address
+        raise RuntimeError(_EMAIL.sub("<account>", f"{type(x).__name__}: {x}")[:300]) from None
+    rows = [r for r in got.get("rows") or [] if r.get("ts") is not None and s <= r["ts"] <= now]
+    day_rows = [r for r in rows if r["ts"] < e]
+    box = _box_alerts(rows, s, e, now, ev)
+    ext, fyi, fails = _ext_mail(rows, got.get("sent") or [], s, e)
+    needs: List[dict] = []
+    for b in box:
+        if not (b["open"] and b["sev"]):
+            continue
+        sent_txt = f"{b['n']}" + (f" (+{b['n_after']} after)" if b["n_after"] else "")
+        needs.append({"fp": b["fp"], "sev": b["sev"], "src": "box", "what": b["subject"], "sent": sent_txt,
+                      "when": _span([b["first"], b["last"]]), "status": b["status"],
+                      "who": _EMAIL_WHO.get(b["who"], b["who"]), "do": b["do"],
+                      "title": f"Email: the box's \"{_one_line(b['subject'], 80)}\" still needs action",
+                      "detail": (f"The box sent it {sent_txt} time(s), {_span([b['first'], b['last']])} ET; "
+                                 f"{b['status']}. Who acts: {_EMAIL_WHO.get(b['who'], b['who'])}. "
+                                 f"To do: {b['do']}."),
+                      "evidence": [f"in the inbox {b['inbox']}, unread {b['unread']} of {b['n'] + b['n_after']}"]})
+    for f in fails:
+        if f["n"] + f["n_after"] < 1:
+            continue
+        main = f["branch"] in ("main", "master")
+        if not (f["n_after"] or f["n"] >= EMAIL_GH_REPEAT):
+            continue
+        needs.append({"fp": "email:gh-failing-" + _slug(f["wf"])[:40], "sev": "P2" if main else "P3",
+                      "src": "github", "what": f"GitHub workflow \"{f['wf']}\" failing on {f['branch']}",
+                      "sent": f"{f['n']}" + (f" (+{f['n_after']} after)" if f["n_after"] else ""),
+                      "when": ", ".join(x.split(" ")[1] for x in f["runs"][:4]),
+                      "status": f"failed {f['n'] + f['n_after']}x; GitHub mails failures only, so a later "
+                                "success would not show here",
+                      "who": "a fix (any session)",
+                      "do": f"read the run (`gh run list --workflow \"{f['wf']}\" -L 5`), then fix or disable it",
+                      "title": f"Email: GitHub workflow \"{f['wf']}\" failed {f['n'] + f['n_after']}x on {f['branch']}",
+                      "detail": (f"{f['repo']}: " + "; ".join(f["runs"][:6]) + ". GitHub emails only failures: "
+                                 "check its latest run before calling it fixed."),
+                      "evidence": f["runs"][:6]})
+    for t in ext:
+        if not t["open"]:
+            continue
+        needs.append({"fp": f"email:thr-{t['thr']}", "sev": t["sev"], "src": "mail",
+                      "what": f"{t['from']}: {t['subject']}", "sent": str(len(t["ts"])),
+                      "when": _span(t["ts"]), "status": f"{t['what']}; {t['state']}, no reply from you",
+                      "who": "you", "do": "answer it, act on it, or archive it",
+                      "title": f"Email from {_one_line(t['from'], 40)}: {_one_line(t['subject'], 90)}",
+                      "detail": (f"{t['what'].capitalize()}, received {_span(t['ts'])} ET; {t['state']}, "
+                                 "with no reply from you. Archive it once it is handled."),
+                      "evidence": []})
+    order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    needs.sort(key=lambda x: (order.get(x["sev"], 9), {"box": 0, "github": 1, "mail": 2}[x["src"]]))
+    box_day = [r for r in day_rows if r["self"] and r["to_self"] and r["subject"]]
+    return {"now": now, "window": [s, e], "capped": bool(got.get("capped")),
+            "read": {"day": len(day_rows), "after": len(rows) - len(day_rows), "sent": len(got.get("sent") or [])},
+            "inbox": sum(1 for r in day_rows if r["inbox"]), "unread": sum(1 for r in day_rows if not r["seen"]),
+            "box_n": len(box_day), "ext_n": sum(1 for r in day_rows if not r["self"]),
+            "box_out_unread": sum(1 for r in box_day if not r["inbox"] and not r["seen"]),
+            "texts_out": sum(1 for r in day_rows if r["self"] and r["to_phone"] and not r["to_other"]
+                             and not r["to_self"]),
+            "texts_in": sum(1 for r in day_rows if r["from_dom"] == "phone"),
+            "you_sent": sum(1 for r in day_rows if r["self"] and r["to_other"]),
+            "notes": sum(1 for r in day_rows if r["self"] and r["to_self"] and not r["subject"]),
+            "box": box, "ext": ext, "fyi": fyi, "gh_fails": fails, "needs": needs}
+
+
+def email_flags(day: date, em: Optional[dict]) -> List[dict]:
+    """Section 6c's flags: each email that still needs action, under a fingerprint that stays
+    the same while it stays open; a pass that could not read the inbox is a flag of its own."""
+    if em is None:
+        return []
+    if em.get("error"):
+        return [_flag("ops:email-pass-failed", "ops", "P2", "The day's email could not be read",
+                      f"Section 6c read nothing ({_one_line(em['error'], 200)}), so no email that still needs "
+                      "action is flagged today. Find why (the account's app password, IMAP, Gmail).",
+                      [_one_line(em.get("trace"), 300)] if em.get("trace") else [])]
+    needs = em.get("needs") or []
+    out = [_flag(x["fp"], "ops", x["sev"], x["title"], x["detail"], list(x.get("evidence") or []))
+           for x in needs[:EMAIL_FLAGS_MAX]]
+    if len(needs) > EMAIL_FLAGS_MAX and out:
+        out[-1]["evidence"] = (out[-1]["evidence"] + [f"and {len(needs) - EMAIL_FLAGS_MAX} more in section 6c"])[:6]
+    return out
+
+
 def sec_flags(day: date, ev: dict) -> dict:
     sy = ev.get("system") or {}
     raw = sy.get("incidents_raw") or {}
@@ -7335,6 +8145,12 @@ def sec_flags(day: date, ev: dict) -> dict:
     flags += memory_incident_flags(day, memory_notes(day))
     flags += code_flags(sy.get("git") or {})
     flags += book_flags(day, ev)           # section 1b: the tie-out, unmapped strategy keys, dark strategies
+    flags += limits_audit_flags(day, ev.get("limits_audit") or {}, sy.get("tasks") or {})   # 6b
+    try:                                             # 6c: each email that still needs action
+        flags += email_flags(day, ev.get("email"))
+    except Exception as x:              # noqa: BLE001 -- one bad pass never costs section 0 its other flags
+        flags.append(_flag("ops:email-pass-failed", "ops", "P2", "The day's email flags failed to build",
+                           _EMAIL.sub("<account>", f"{type(x).__name__}: {x}")[:300], []))
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     flags.sort(key=lambda f: (order.get(f["severity"], 9), f["kind"] != "incident"))
     return {"flags": flags, "fixture_hits": hits, "incident_lines": len(lines),
@@ -7370,6 +8186,166 @@ def _ev_flags(ev: dict, a) -> None:
             a(f"| {r['path']} | {r['kind']} | +{r['add']}/-{r['del']} | {age} |")
         if uc.get("n", 0) > 40:
             a(f"| and {uc['n'] - 40} more | | | |")
+
+
+def _ev_limits_audit(ev: dict, a) -> None:
+    # 6b. the independent limits audit (sec_limits_audit; its flags are in section 0)
+    la = ev.get("limits_audit")
+    if la is None:
+        return
+    a("\n## 6b. Limits audit (imm_limits_audit.py: read-only, outside the bot, every 5 min)")
+    if la.get("error"):
+        a(f"- ERROR: {la['error']}")
+        return
+    if not la.get("live"):
+        a("Not live: no rows or state in run-logs/incentive-mm/limits_audit.")
+        return
+    a("It emails a breach it sees on two runs 2+ min apart, and 6 failed runs in a row, when they happen. "
+      "This is the record, and the one thing it cannot email: that it stopped (flag ops:limits-audit-stopped). "
+      "Task exits: 0 clean, 1 a confirmed breach open, 3 a failed run, so section 6 lists it as failing while "
+      "either holds.")
+    since, s = la.get("since"), la.get("from")
+    if s is None or la.get("to") is None or la["to"] <= s:
+        a(f"Not running in the day: it went live {et_str(since)} ET.")
+    else:
+        live = " (its go-live)" if since is not None and abs(since - s) < 1 else ""
+        a(f"Runs in the day: {la.get('runs')} of ~{la.get('expected')} expected (every "
+          f"{LIMITS_AUDIT_EVERY_MIN:.0f} min from {et_str(s)} ET{live} to {et_str(la['to'])} ET); "
+          f"ok {la.get('ok')}, failed {la.get('failed')}"
+          + (" (" + "; ".join(f"{k} x{n}" for k, n in (la.get("failed_kinds") or {}).items()) + ")"
+             if la.get("failed_kinds") else "")
+          + f"; longest gap {la.get('longest_gap_min')} min.")
+        for g in la.get("gaps") or []:
+            a(f"- gap {et_str(g['from'])} -> {et_str(g['to'])} ET: {g['min']} min with no run")
+    br = la.get("by_rule") or {}
+    a(f"Breaches: {la.get('breach_keys') or 0} distinct on {la.get('breach_runs') or 0} runs"
+      + (" (breach-runs by rule: " + ", ".join(f"{k} {v}" for k, v in br.items()) + ")" if br else "")
+      + f"; confirmed and emailed: {la.get('confirmed_n') or 0}.")
+    if la.get("breaches"):
+        a("")
+        a("| Breach (rule / ticker / side) | Runs | First ET | Last ET | Detail |")
+        a("|---|---:|---:|---:|---|")
+        for b in la["breaches"]:
+            a(f"| {_cell(b['key'].replace('|', ' / '), 90)} | {b['runs']} | {et_str(b['first'])} | "
+              f"{et_str(b.get('last'))} | {_cell(b.get('detail'), 140)} |")
+        if (la.get("breach_keys") or 0) > len(la["breaches"]):
+            a(f"| and {la['breach_keys'] - len(la['breaches'])} more | | | | |")
+    for c in la.get("confirmed") or []:
+        rcs = "/".join(str(x) for x in c.get("alert_rcs") or []) or "none (no --alert)"
+        a(f"- CONFIRMED {c['key']} at {et_str(c['at'])} ET (email exit {rcs}): {_cell(c.get('detail'), 160)}")
+    for b in la.get("blind_alerts") or []:
+        a(f"- BLIND ALERT at {et_str(b['at'])} ET (email exit {b.get('rc')}): {_cell(b.get('err'), 160)}")
+    if la.get("warn_count") is not None or la.get("warn_peak"):
+        a(f"Warnings (not breaches: a position over a cut cap with only closes resting, and the like): "
+          f"{la.get('warn_count')} at the day's last clean run, peak {la.get('warn_peak')}.")
+        for w in la.get("warns") or []:
+            a(f"- {w.get('ticker')} [{w.get('side')}] {w.get('rule')}: {_cell(w.get('detail'), 120)}")
+    uf = la.get("unwind_full") or {}
+    if uf:
+        a("Wave unwind at full size, as the running bot has it: "
+          + (f"under {_f(uf.get('c')):g}c" if _f(uf.get("c")) > 0 else "off") + f" ({uf.get('how')}).")
+    rt = la.get("retention") or {}
+    if rt:
+        pl = rt.get("last") or {}
+        if not pl:
+            how = "no prune recorded yet"
+        elif not pl.get("keep_days"):
+            how = f"pruning OFF (keep everything; set {pl.get('day')})"
+        else:
+            how = (f"kept {pl['keep_days']} days, pruned once a UTC day; last prune {pl.get('day')}: deleted "
+                   f"{len(pl.get('deleted') or [])} file(s), {int(_f(pl.get('bytes'))):,} bytes"
+                   + (f", {len(pl['errors'])} FAILED" if pl.get("errors") else ""))
+        a(f"Retention: {rt.get('files')} day files on file ({rt.get('mb')} MB), oldest {rt.get('oldest_day')}; {how}.")
+        for x in rt.get("pruned_in_day") or []:
+            if x.get("action") == "delete":
+                a(f"- pruned {x.get('file')}: {x.get('rows')} rows, {x.get('confirmed_n')} breach(es) confirmed "
+                  f"that day, {int(_f(x.get('bytes'))):,} bytes (its summary stays in limits_audit/pruned.jsonl)")
+            else:
+                a(f"- prune {x.get('action')} {x.get('file')}: {_cell(x.get('err'), 160)}")
+    oc = la.get("open_confirmed_now") or []
+    a(f"Now ({et_str(la.get('now'))} ET, when this pack was built): last run "
+      + (f"{la['last_run_ago_min']:.0f} min ago ({et_str(la.get('last_run'))} ET)"
+         if la.get("last_run_ago_min") is not None else "never recorded")
+      + (f", last clean run {la['last_ok_ago_min']:.0f} min ago" if la.get("last_ok_ago_min") is not None else "")
+      + f"; failed runs in a row {la.get('fail_streak_now')}; open breaches {la.get('open_now')}, "
+      + f"{len(oc)} of them confirmed" + (":" if oc else "."))
+    for x in oc:
+        a(f"- OPEN {x['key']} since {et_str(x.get('since'))} ET"
+          + ("" if x.get("alerted") else " (NOT emailed yet)") + f": {_cell(x.get('detail'), 160)}")
+
+
+_EMAIL_FYI_NAMES = (("kalshi-trade", "Kalshi trade confirmations"), ("kalshi-fyi", "Kalshi notices"),
+                    ("signin", "sign-in notices (act only if one was not you)"),
+                    ("money-fyi", "receipts and statements"), ("calendar", "calendar reminders"),
+                    ("github-fyi", "GitHub"), ("notice", "automated notices"),
+                    ("text-in", "texts from your phone (the sms inbox answers them)"),
+                    ("bulk", "newsletters and promotions, not itemized"))
+
+
+def _ev_email(ev: dict, a) -> None:
+    # 6c. the day's email (sec_email; its flags are in section 0)
+    em = ev.get("email")
+    if em is None:
+        return
+    a("\n## 6c. Email: what still needs action (the day's inbox)")
+    if em.get("error"):
+        a(f"FAILED: {em['error']}. The inbox was not read, so nothing in it is flagged today "
+          "(flag ops:email-pass-failed).")
+        return
+    rd = em.get("read") or {}
+    a(f"Read {rd.get('day', 0)} messages received in the day and {rd.get('after', 0)} since, up to "
+      f"{et_str(em.get('now'))} ET, in the account the box's alerts go to (your inbox): read-only, headers only, "
+      "nothing marked read." + (f" CAPPED at {EMAIL_MAX_MSGS} messages." if em.get("capped") else ""))
+    a(f"In the day: {em.get('box_n', 0)} alerts from the box ({em.get('box_out_unread', 0)} of them out of the "
+      f"inbox unread), {em.get('ext_n', 0)} messages from outside, "
+      f"{em.get('texts_out', 0)} texts to your phone, {em.get('texts_in', 0)} from it, {em.get('you_sent', 0)} "
+      f"emails you sent, {em.get('notes', 0)} notes to yourself; {em.get('inbox', 0)} still in the inbox, "
+      f"{em.get('unread', 0)} unread. The box's alerts "
+      "are judged by the state behind them where it is kept, else by whether they keep firing; mail from outside "
+      "by its kind, and by whether it is still in the inbox unanswered (archived counts as handled).")
+    needs = em.get("needs") or []
+    if needs:
+        a("")
+        a("**Still needs action** (each is a section 0 flag under its fingerprint):")
+        a("| Sev | What | Sent | ET | Still open? | Who acts | To do |")
+        a("|---|---|---:|---|---|---|---|")
+        for x in needs[:EMAIL_SHOW]:
+            a(f"| {x['sev']} | {_cell(x['what'], 90)} | {x['sent']} | {x['when']} | {_cell(x['status'], 160)} | "
+              f"{x['who']} | {_cell(x['do'], 120)} |")
+        if len(needs) > EMAIL_SHOW:
+            a(f"| | and {len(needs) - EMAIL_SHOW} more | | | | | |")
+    else:
+        a("")
+        a("**Nothing in the day's email still needs action.**")
+    rest = [b for b in em.get("box") or [] if not (b["open"] and b["sev"])]
+    if rest:
+        a("")
+        a("The box's other alerts (cleared, gone quiet, or reports):")
+        a("| Alert | Sent | ET | Status |")
+        a("|---|---:|---|---|")
+        for b in rest[:EMAIL_SHOW]:
+            a(f"| {_cell(b['subject'], 90)} | {b['n']}" + (f" (+{b['n_after']})" if b["n_after"] else "")
+              + f" | {_span([b['first'], b['last']])} | {_cell(b['status'], 120)} |")
+        if len(rest) > EMAIL_SHOW:
+            a(f"| and {len(rest) - EMAIL_SHOW} more kinds | | | |")
+    done = [t for t in em.get("ext") or [] if not t["open"]]
+    if done:
+        a("")
+        a("From outside, handled (archived or answered): " + "; ".join(
+            f"{_cell(t['from'], 30)}: {_cell(t['subject'], 70)} ({t['state']})" for t in done[:10])
+          + (f"; and {len(done) - 10} more" if len(done) > 10 else ""))
+    fyi = em.get("fyi") or {}
+    lines = []
+    for k, name in _EMAIL_FYI_NAMES:
+        c = fyi.get(k) or {}
+        if c:
+            top = ", ".join(f"{_cell(n, 30)} {v}" for n, v in sorted(c.items(), key=lambda x: (-x[1], x[0]))[:5])
+            lines.append(f"- {name}: {sum(c.values())} ({top}" + (", ..." if len(c) > 5 else "") + ")")
+    if lines:
+        a("")
+        a("From outside, FYI only:")
+        for ln in lines:
+            a(ln)
 
 
 def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = None) -> dict:
@@ -7408,6 +8384,15 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
         ev["coverage"] = _section("coverage", sec_coverage, day)
     if want("system"):
         ev["system"] = _section("system", sec_system, day, bootstrap_days=bootstrap_days)
+    # 6b. the independent limits audit, every 5 min (Jack 2026-12-06: "Yes, add it"): its day
+    # and whether it is still running now; IMM_REVIEW_LIMITS_AUDIT=0 turns it off
+    if want("limits_audit") and os.environ.get("IMM_REVIEW_LIMITS_AUDIT", "1") != "0":
+        ev["limits_audit"] = _section("limits_audit", sec_limits_audit, day)
+    # 6c. the day's email (Jack 2026-12-06: "daily review should also comb through emails of the
+    # day and flag any that still need actioning"): read-only, headers only; after the system
+    # section, whose Remote Control read it reuses; IMM_REVIEW_EMAIL=0 turns it off
+    if want("email") and os.environ.get("IMM_REVIEW_EMAIL", "1") != "0":
+        ev["email"] = _section("email", sec_email, day, ev)
     if want("data"):
         ev["data"] = _section("data", sec_data, day)
     if want("changes"):
@@ -8082,6 +9067,8 @@ EV_SECTIONS = (
     ("4. Counterfactual", _ev_counterfactual),
     ("5. Coverage and uptime", _ev_coverage),
     ("6. System health", _ev_system),
+    ("6b. Limits audit", _ev_limits_audit),
+    ("6c. Email", _ev_email),
     ("7. Data health", _ev_data),
     ("8. Changes", _ev_changes),
     ("8b. What the rules did", _ev_rules),
