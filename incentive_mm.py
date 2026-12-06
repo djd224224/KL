@@ -33320,8 +33320,10 @@ NATNOM_NAMES_TTL_SECS = max(600.0, _env_float("IMM_NATNOM_NAMES_TTL_H", 6.0) * 3
 # most the national nominee market's YES ask + NATNOM_BID_CEIL_C (6c). Its YES
 # bid stands in when it has no ask.
 #   * A rung over the ceiling is RE-PRICED at it (twin_check_quotes).
-#   * A market where we are SHORT YES is left out: its bids buy the position
-#     back (as THE NAME BID CAP).
+#   * A market where we are SHORT YES is left out up to the short: those bids
+#     buy the position back (as THE NAME BID CAP). Since 2026-12-05 (WAVE UNWIND
+#     AT FULL SIZE) its bids past flat are re-priced at the ceiling like any
+#     bid (natnom_short_bids); until then the whole market was left out.
 #   * The buffer leaves room for home states, which trade well over national.
 #     On 11/19: Beshear KY 19/20 vs 3.8, Newsom CA 20/21 vs 11, Buttigieg NH
 #     25/26 vs 5.3, DeSantis FL 22/23 vs 16. Those were short positions, whose
@@ -33449,6 +33451,59 @@ def natnom_bid_ceiling(ticker: str, names: Dict[str, str],
     return None
 
 
+def natnom_short_bids(quotes: List["Quote"], ceiling: float, short_n: int
+                      ) -> Tuple[List["Quote"], int]:
+    """THE NATIONAL NOMINEE BID CEILING on a market where we are SHORT YES
+    (2026-12-05, with WAVE UNWIND AT FULL SIZE). Its bids over `ceiling` buy
+    the position back, so they keep their price up to `short_n` contracts,
+    best price first. Past the short they open a long, so they are re-priced
+    at the ceiling like any bid (twin_check_quotes); a rung landing on a
+    price already bid merges. A pad over the ceiling drops. Bids at or under
+    the ceiling, and asks, are untouched.
+
+    Until then a short market was left out whole, so a wave's full-size
+    buy-back (the side's whole size, past flat) would have rested over the
+    ceiling. Returns (quotes, contracts re-priced)."""
+    def px(q: "Quote") -> float:
+        return float(q.price_exact if q.price_exact is not None else q.price_cents)
+
+    over = sorted((i for i, q in enumerate(quotes)
+                   if q.book_side == "bid" and px(q) > float(ceiling) + 1e-9),
+                  key=lambda i: -px(quotes[i]))
+    if not over:
+        return quotes, 0
+    left = max(0, int(short_n))
+    keep: Dict[int, int] = {}
+    rest: List["Quote"] = []
+    for i in over:
+        q = quotes[i]
+        if q.is_pad:
+            keep[i] = 0                      # a pad over the ceiling drops
+            continue
+        k = min(int(q.count), left)
+        left -= k
+        keep[i] = k
+        if int(q.count) - k > 0:
+            rest.append(replace(q, count=int(q.count) - k))
+    out: List["Quote"] = []
+    for i, q in enumerate(quotes):
+        if i in keep:
+            if keep[i] > 0:
+                out.append(q if keep[i] == int(q.count) else replace(q, count=keep[i]))
+            continue
+        out.append(q)
+    moved = int(sum(int(r.count) for r in rest))
+    for r in twin_check_quotes(rest, float(ceiling), None)[0]:
+        for j, x in enumerate(out):
+            if (x.book_side, x.price_cents, x.price_exact, x.is_pad) == (
+                    r.book_side, r.price_cents, r.price_exact, r.is_pad):
+                out[j] = replace(x, count=int(x.count) + int(r.count))
+                break
+        else:
+            out.append(r)
+    return out, moved
+
+
 def natnom_ask_floor(ticker: str, names: Dict[str, str],
                      prices: Dict[str, Tuple[str, float]],
                      adj: Optional[float] = None,
@@ -33565,13 +33620,22 @@ NAME_BID_CAP_USD = max(0.0, _env_float("IMM_NAME_BID_CAP_USD", 100000.0))
 
 
 def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],
-                 exempt: Set[str], cap_usd: float
+                 exempt, cap_usd: float
                  ) -> Tuple[List["Quote"], Dict[Tuple[str, str], dict]]:
     """THE NAME BID CAP on a cycle's quotes.
 
     Inputs:
       * `value_per_day`: ticker -> modeled reward $/day.
-      * `exempt`: tickers left out (short YES).
+      * `exempt`: what is left out. Either a dict, ticker -> contracts left out
+        (a short YES market's bids up to its short buy the position back), or
+        a set of tickers left out whole.
+
+    THE SHORT'S BIDS PAST FLAT COUNT (2026-12-05, with WAVE UNWIND AT FULL
+    SIZE): a short market's bids are left out only up to the short, best
+    price first. Anything past it opens a long and counts like any bid. Left
+    out whole, a wave's full-size buy-back (90-145k contracts at 5-7c)
+    escaped the cap, and so did any short market quoting more than its short.
+    A trim never cuts into the part left out.
 
     Returns (quotes, report). In the quotes, the YES bids of every
     (series, name) whose bids cost over `cap_usd` are cut to fit; every other
@@ -33581,17 +33645,29 @@ def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],
     def px(q: "Quote") -> float:
         return float(q.price_exact if q.price_exact is not None else q.price_cents)
 
+    free_of: Dict[str, float] = (
+        {t: max(0.0, float(n)) for t, n in exempt.items()} if isinstance(exempt, dict)
+        else {t: math.inf for t in (exempt or ())})
     groups: Dict[Tuple[str, str], Dict[str, List[int]]] = {}
     for i, q in enumerate(quotes):
-        if q.book_side != "bid" or q.ticker in exempt:
+        if q.book_side != "bid" or free_of.get(q.ticker, 0.0) == math.inf:
             continue
         k = cand_key_of(q.ticker)
         if k is not None:
             groups.setdefault(k, {}).setdefault(q.ticker, []).append(i)
+    # each rung's contracts left out: its market's buy-back, best price first
+    free_n: Dict[int, int] = {}
+    for by_t in groups.values():
+        for t, idx in by_t.items():
+            left_free = free_of.get(t, 0.0)
+            for i in sorted(idx, key=lambda i: -px(quotes[i])):
+                f = int(math.floor(min(float(quotes[i].count), left_free) + 1e-9))
+                free_n[i] = f
+                left_free -= f
     new: Dict[int, Optional["Quote"]] = {}
     report: Dict[Tuple[str, str], dict] = {}
     for k, by_t in groups.items():
-        cost = {t: sum(px(quotes[i]) * quotes[i].count for i in idx) / 100.0
+        cost = {t: sum(px(quotes[i]) * (quotes[i].count - free_n[i]) for i in idx) / 100.0
                 for t, idx in by_t.items()}
         total = sum(cost.values())
         if total <= cap_usd + 1e-9:
@@ -33607,20 +33683,22 @@ def name_bid_cap(quotes: List["Quote"], value_per_day: Dict[str, float],
             part = False
             for i in sorted(by_t[t], key=lambda i: -px(quotes[i])):   # best rung first
                 q = quotes[i]
-                c = px(q) * q.count / 100.0
+                fr = free_n.get(i, 0)
+                c = px(q) * (q.count - fr) / 100.0
                 if c <= left + 1e-9:
                     left -= c
                     n_keep += 1
                     continue
                 n = int(math.floor(left * 100.0 / px(q) + 1e-9)) if px(q) > 0 else 0
-                if n >= 1:
-                    new[i] = replace(q, count=n)
+                n = max(n, 0)
+                if fr + n >= 1:
+                    new[i] = replace(q, count=fr + n)
                     left -= n * px(q) / 100.0
                     n_keep += 1
                 else:
                     new[i] = None
                 part = True
-                cut_ct += int(q.count) - max(n, 0)
+                cut_ct += int(q.count) - (fr + n)
             if n_keep == 0:
                 off += 1
             elif part:
@@ -35800,6 +35878,8 @@ class IncentiveMarketMaker:
         # and what it re-prices per market, last logged
         self._natnom_ask: Dict[str, Dict[str, Tuple[str, float]]] = {}
         self._natnom_bid_noted: Dict[str, tuple] = {}
+        # ...and on a short market, the contracts past flat it re-prices, last logged
+        self._natnom_short_noted: Dict[str, tuple] = {}
         # NAME BID CAP: (series, name) -> (kept, trimmed, off) last logged
         self._namecap_noted: Dict[Tuple[str, str], tuple] = {}
         # a flip-through entry's (bid, ask) rung as the quote loop sized it this
@@ -45213,13 +45293,14 @@ class IncentiveMarketMaker:
                       now_ts: float) -> List["Quote"]:
         """THE NAME BID CAP on the cycle's `desired` (name_bid_cap): states
         ranked by their modeled reward per $ of bids, the bot's short-YES
-        markets left out. "dry" logs what it would cut and returns `desired`
+        markets' bids left out up to the short (past it they count:
+        2026-12-05). "dry" logs what it would cut and returns `desired`
         as is. A name is logged (and sunk, name_bid_cap_<date>.jsonl) when
         its kept / trimmed / off state count changes, and "clear" once it is
         under the cap. Never raises: a failure leaves `desired` as is
         (logged once)."""
         try:
-            short = {t for t, p in self.pnl.pos.items() if p < -1e-9}
+            short = {t: -p for t, p in self.pnl.pos.items() if p < -1e-9}
             value = {t: float(getattr(m, "est_dollars_per_day", 0.0) or 0.0)
                      for t, m in managed.items()}
             out, rep = name_bid_cap(desired, value, short, NAME_BID_CAP_USD)
@@ -45354,7 +45435,20 @@ class IncentiveMarketMaker:
                   if floor_on else None)
             ce = (natnom_bid_ceiling(t, names, self._natnom_ask.get(meta.series) or {},
                                      self._natnom_px.get(meta.series) or {})
-                  if ceil_on and not (own_pos or 0.0) < 0 else None)
+                  if ceil_on else None)
+            # SHORT YES (2026-12-05): its bids keep their price over the ceiling up to
+            # the short (they buy it back); past flat they are re-priced at it
+            # (natnom_short_bids). The bids are then settled: the floor takes the asks.
+            short_n = int(math.floor(-float(own_pos or 0.0) + 1e-9)) \
+                if float(own_pos or 0.0) <= -1 else 0
+            if short_n and ce is not None:
+                _sq, _sn = natnom_short_bids(mq, ce[0], short_n)
+                self._natnom_short_note(t, _sn, ce, short_n)
+                if NATNOM_BID_CEIL_MODE == "on":
+                    mq = _sq
+                ce = None
+            elif t in self._natnom_short_noted:
+                self._natnom_short_note(t, 0, ce, short_n)
             _seen, moved = twin_check_quotes(mq, ce[0] if ce else None, fl[0] if fl else None)
             if floor_on:
                 self._natnom_note(t, moved, fl)
@@ -45427,6 +45521,34 @@ class IncentiveMarketMaker:
             "ts": round(time.time(), 3), "mode": NATNOM_BID_CEIL_MODE, "ticker": t,
             "side": "bid", "from": a, "to": b, "ceiling": round(ce[0], 2),
             "national": ce[1], "national_ref": ce[2], "ref": ce[3]})
+
+    def _natnom_short_note(self, t: str, n: int, ce: Optional[Tuple[float, str, float, str]],
+                           short_n: int) -> None:
+        """Log (and sink, natnom_floor_<date>.jsonl, side "bid", "short") THE
+        NATIONAL NOMINEE BID CEILING on a SHORT market when the contracts past
+        flat it re-prices change (natnom_short_bids), and "clear" once none."""
+        tag = "" if NATNOM_BID_CEIL_MODE == "on" else " (dry)"
+        key = (int(n), round(ce[0], 2)) if n and ce is not None else ()
+        prev = self._natnom_short_noted.get(t)
+        if not key:
+            if prev:
+                self._natnom_short_noted.pop(t, None)
+                why = ("no longer short" if not short_n else
+                       f"short {short_n:,}, no national price for a ceiling" if ce is None else
+                       f"short {short_n:,}, no bid past flat over the ceiling")
+                log(f"{self.tag} national nominee bid ceiling{tag} {t}: {why} (clear)")
+            return
+        if prev == key:
+            return
+        self._natnom_short_noted[t] = key
+        log(f"{self.tag} national nominee bid ceiling{tag} {t}: short {short_n:,} -- the "
+            f"buy-back keeps its price; {int(n):,} past flat re-priced at {ce[0]:g}c ({ce[1]} "
+            f"{ce[3]} {ce[2]:g}c +{NATNOM_BID_CEIL_C:g}c)")
+        self._sink("natnom_floor", {
+            "ts": round(time.time(), 3), "mode": NATNOM_BID_CEIL_MODE, "ticker": t,
+            "side": "bid", "short": int(short_n), "past_flat": int(n),
+            "ceiling": round(ce[0], 2), "national": ce[1], "national_ref": ce[2],
+            "ref": ce[3]})
 
     def _comp_lead(self, meta, yes_ext: List[List[float]], no_ext: List[List[float]]
                    ) -> Tuple[Optional[Tuple[int, int, int]],
@@ -56947,7 +57069,8 @@ class IncentiveMarketMaker:
                 f"{s} rests at most {e}'s YES ask for the same name"
                 for s, e in sorted(NATNOM_EVENTS.items()))
                + f" +{NATNOM_BID_CEIL_C:g}c (its YES bid when it has no ask); a market we "
-               f"are short YES is left out; a rung over it is re-priced at the ceiling"
+               f"are short YES is left out up to the short, its bids past flat re-priced at "
+               f"the ceiling (2026-12-05); a rung over it is re-priced at the ceiling"
                + ("" if NATNOM_BID_CEIL_MODE == "on" else " (dry: logged, nothing re-priced)")
                if NATNOM_BID_CEIL_MODE in ("on", "dry") and NATNOM_EVENTS
                else " (IMM_NATNOM_BID_CEIL=off)"))
@@ -56955,8 +57078,9 @@ class IncentiveMarketMaker:
             + (f" -- a candidate's YES bids across a per-state series' states (KXDPRESPRIMARY-"
                f"28AK-MKEL shape) cost at most ${NAME_BID_CAP_USD:,.0f}; over it the states "
                f"with the best modeled reward per $ keep theirs, the boundary state is "
-               f"trimmed from its deepest rung, the rest rest no bid; short-YES markets left "
-               f"out; asks untouched"
+               f"trimmed from its deepest rung, the rest rest no bid; a short-YES market's "
+               f"bids left out up to its short, past flat they count (2026-12-05); asks "
+               f"untouched"
                + ("" if NAME_BID_CAP_MODE == "on" else " (dry: logged, nothing cut)")
                if NAME_BID_CAP_MODE in ("on", "dry") else " (IMM_NAME_BID_CAP=off)"))
         log(f"unwind-only waves scope (2026-11-08): "

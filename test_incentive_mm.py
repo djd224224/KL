@@ -51805,6 +51805,67 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         bot._unwind_waves_only = False                                       # no waves switch
         self.assertFalse(bot._wave_unwind_full_ok(self.T))
 
+    def test_wave_unwind_full_size_meets_the_name_cap_and_the_nominee_ceiling(self):
+        """2026-12-05: WAVE UNWIND AT FULL SIZE's buy-back on a short candidate market --
+        the part past flat counts in THE NAME BID CAP and rests under THE NATIONAL
+        NOMINEE BID CEILING; the short itself stays exempt from both"""
+        T = "KXFOOPRIM-28AL-RDES"
+
+        def run(cap=100000.0, natnom=False):
+            _clean_persist()
+            self._write({T: {"bid_max": 12, "ask_min": 14, "size": 2000}})
+            c = FakeClient()
+            now_dt = datetime.now(timezone.utc)
+            fmt = "%Y-%m-%dT%H:%M:%SZ"
+            c.programs.append({
+                "market_ticker": T, "incentive_type": "liquidity", "period_reward": 7000000,
+                "target_size_fp": "1000.00", "discount_factor_bps": 5000, "paid_out": False,
+                "start_date": (now_dt - timedelta(days=1)).strftime(fmt),
+                "end_date": (now_dt + timedelta(days=6)).strftime(fmt)})
+            c.markets[T] = {"ticker": T, "event_ticker": "KXFOOPRIM-28AL", "status": "active",
+                            "close_time": (now_dt + timedelta(days=30)).strftime(fmt),
+                            "yes_bid_dollars": "0.1200", "yes_ask_dollars": "0.1300",
+                            "volume_fp": "3000.00"}
+            c.books[T] = {"orderbook_fp": {"yes_dollars": [["0.11", "2000"], ["0.12", "1500"]],
+                                           "no_dollars": [["0.86", "2000"], ["0.87", "1500"]]}}
+            bot = IncentiveMarketMaker(client=c, live=False)
+            bot.pnl.pos[T], bot.pnl.avg[T] = -300.0, 15.0
+            c.positions[T] = -300.0
+            now = time.time()
+            bot.state.pvd_usual[T] = [[now - 900 * (i + 1), 12.0, 13.0] for i in range(8)]
+            if natnom:            # Ron DeSantis's national market 3.4 / 3.5c: the ceiling 9.5c
+                bot._natnom_px_at["KXFOOPRIM"] = now
+                bot._natnom_try_at = now
+                bot._natnom_names["KXFOOPRIM"] = {"RDES": "rondesantis"}
+                bot._natnom_px["KXFOOPRIM"] = {"rondesantis": ("KXFOONOM-28-RDS", 3.4)}
+                bot._natnom_ask["KXFOOPRIM"] = {"rondesantis": ("KXFOONOM-28-RDS", 3.5)}
+            open(imm.UNWIND_WAVES_ONLY_FILE, "w").close()
+            lines = []
+            try:
+                with mock.patch.object(imm, "log", lines.append),                         mock.patch.object(imm, "PVD_FULL_EARN_MODE", "off"),                         mock.patch.object(imm, "NAME_BID_CAP_MODE", "on"),                         mock.patch.object(imm, "NAME_BID_CAP_USD", cap),                         mock.patch.object(imm, "NATNOM_EVENTS",
+                                          {"KXFOOPRIM": "KXFOONOM-28"} if natnom else {}),                         mock.patch.object(imm, "NATNOM_FLOOR_MODE", "off"),                         mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", "on"),                         mock.patch.object(imm, "NATNOM_BID_CEIL_C", 6.0):
+                    bot.run_cycle()
+            finally:
+                os.remove(imm.UNWIND_WAVES_ONLY_FILE)
+            return sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                          for o in bot.state.sim_orders.values() if o["ticker"] == T), lines
+
+        # the full size on its own: the side's 2,000 at the 12c touch, in place of the 300
+        got, lines = run()
+        self.assertEqual(got, [("bid", 12, 2000.0)])
+        # a $50 name cap: the 300 buy-back is exempt; the 1,700 past flat cost $204, so they
+        # keep $50 of it (416 at 12c)
+        got, lines = run(cap=50.0)
+        self.assertEqual(got, [("bid", 12, 716.0)])
+        self.assertTrue(any("name bid cap KXFOOPRIM RDES: bids $204 in 1 state(s) over $50" in x
+                            for x in lines), [x for x in lines if "bid cap" in x])
+        # the national ceiling 9.5c: the 300 keep 12c; the 1,700 past flat rest at 9c
+        got, lines = run(natnom=True)
+        self.assertEqual(got, [("bid", 9, 1700.0), ("bid", 12, 300.0)])
+        self.assertTrue(any(f"national nominee bid ceiling {T}: short 300 -- the buy-back keeps "
+                            f"its price; 1,700 past flat re-priced at 9.5c" in x for x in lines),
+                        [x for x in lines if "nominee" in x])
+
     def test_unwind_never_leads(self):
         """Jack 2026-11-08: "when unwinding, dont lead like in
         KXHOUSERACE-AR02-28-D" -- an unwind rests no better than the best
@@ -53776,7 +53837,8 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
     was swept twice while his national market (KXPRESNOMD-28-MK) sat at
     3.4/3.5c. A state primary's adding YES bid rests at most the national
     market's YES ask + 6c (its YES bid when it has no ask); a short-YES
-    market's bids are left alone. The floor's own tests run again here with
+    market's bids are left alone up to its short (past it they rest under
+    the ceiling since 2026-12-05). The floor's own tests run again here with
     the ceiling off."""
 
     def test_the_defaults(self):
@@ -53857,7 +53919,8 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
         self.assertEqual(rungs.get((self.T, "ask")), 13, rungs)
 
     def test_a_short_market_keeps_its_bids(self):
-        # short YES: the bid buys the position back, so the ceiling leaves it be
+        # short YES: the bid buys the position back, so the ceiling leaves it be (the
+        # 300 bid is all within the short 300)
         _clean_persist()
         q = imm.Quote
         meta = types.SimpleNamespace(series=self.SER)
@@ -53884,13 +53947,73 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
         self.assertEqual(px(long_, "bid"), [9])
         self.assertEqual(px(short, "ask") + px(flat, "ask") + px(long_, "ask"), [13, 13, 13])
 
+    def test_a_short_markets_bids_past_flat_rest_under_the_ceiling(self):
+        # 2026-12-05 (with WAVE UNWIND AT FULL SIZE): short 300 under a full-size 2,000
+        # bid at 12c -- the 300 buy it back at 12c; the 1,700 past flat open a long, so
+        # they rest under the ceiling (9.5c -> 9c), merging into a rung already there
+        q = imm.Quote
+        t = self.T
+        out, n = imm.natnom_short_bids(
+            [q(t, "bid", 12, 2000), q(t, "bid", 11, 500, is_pad=True), q(t, "bid", 9, 100),
+             q(t, "ask", 13, 300)], 9.5, 300)
+        self.assertEqual(n, 1700)
+        self.assertEqual(out, [q(t, "bid", 12, 300), q(t, "bid", 9, 1800), q(t, "ask", 13, 300)])
+        # the short covers every bid over the ceiling, or none is over it: as they were
+        mq = [q(t, "bid", 12, 200), q(t, "ask", 13, 300)]
+        self.assertEqual(imm.natnom_short_bids(mq, 9.5, 300), (mq, 0))
+        self.assertEqual(imm.natnom_short_bids([q(t, "bid", 9, 2000)], 9.5, 300),
+                         ([q(t, "bid", 9, 2000)], 0))
+        meta = types.SimpleNamespace(series=self.SER)
+
+        def floor(mode, pos, bot=None):
+            with mock.patch.object(imm, "NATNOM_FLOOR_MODE", "on"), \
+                    mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", mode), \
+                    mock.patch.object(imm, "NATNOM_BID_CEIL_C", 6.0), \
+                    mock.patch.object(imm, "NATNOM_EVENTS", {self.SER: self.NAT}):
+                if bot is None:
+                    _clean_persist()
+                    bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+                now = time.time()
+                bot._natnom_px_at[self.SER] = now
+                bot._natnom_try_at = now
+                bot._natnom_names[self.SER] = {"RDES": "rondesantis"}
+                bot._natnom_px[self.SER] = {"rondesantis": (f"{self.NAT}-RDS", 3.4)}
+                bot._natnom_ask[self.SER] = {"rondesantis": (f"{self.NAT}-RDS", 3.5)}
+                lines = []
+                with mock.patch.object(imm, "log", lines.append):
+                    out = bot._natnom_floor(t, meta, [q(t, "bid", 12, 2000), q(t, "ask", 13, 300)],
+                                            now, own_pos=pos)
+            return bot, sorted((x.book_side, x.price_cents, x.count) for x in out), lines
+
+        # in the cycle's floor: the same, logged once
+        bot, out, lines = floor("on", -300.0)
+        self.assertEqual(out, [("ask", 13, 300), ("bid", 9, 1700), ("bid", 12, 300)])
+        self.assertTrue(any(
+            f"national nominee bid ceiling {t}: short 300 -- the buy-back keeps its price; "
+            f"1,700 past flat re-priced at 9.5c ({self.NAT}-RDS ask 3.5c +6c)" in s
+            for s in lines), lines)
+        bot, out, lines = floor("on", -300.0, bot)
+        self.assertEqual(out, [("ask", 13, 300), ("bid", 9, 1700), ("bid", 12, 300)])
+        self.assertFalse(any("bid ceiling" in s for s in lines), lines)
+        # flat again: the whole bid under the ceiling, the short's note cleared
+        bot, out, lines = floor("on", 0.0, bot)
+        self.assertEqual(out, [("ask", 13, 300), ("bid", 9, 2000)])
+        self.assertTrue(any(f"bid ceiling {t}: no longer short (clear)" in s for s in lines),
+                        lines)
+        # "dry": logged, the bids as built
+        _b, out, lines = floor("dry", -300.0)
+        self.assertEqual(out, [("ask", 13, 300), ("bid", 12, 2000)])
+        self.assertTrue(any(f"national nominee bid ceiling (dry) {t}: short 300 --" in s
+                            for s in lines), lines)
+
 
 class TestNameBidCap(unittest.TestCase):
     """Jack 2026-11-16: "Bids-only $1.5k cap". A candidate's YES bids across
     a per-state series' states cost at most NAME_BID_CAP_USD: the states with
     the best modeled reward per $ keep theirs, the boundary state is trimmed
-    from its deepest rung, the rest rest no bid. Short-YES markets and asks
-    are untouched."""
+    from its deepest rung, the rest rest no bid. Asks are untouched, and so
+    are a short-YES market's bids up to its short (past it they count since
+    2026-12-05)."""
 
     def test_the_default_cap_is_100000(self):
         # Jack 2026-11-17: "raise the name bid cap to $3k", then "raise to $5K"
@@ -53953,6 +54076,41 @@ class TestNameBidCap(unittest.TestCase):
         # gets the last $8 = 363 at 2.2c
         self.assertEqual([(x.ticker[-7:], x.count) for x in out], [("AL-TMAS", 363), ("AK-TMAS", 1000)])
         self.assertEqual(rep[("KXRPRESPRIMARY", "TMAS")]["kept_usd"], 29.99)
+
+    def test_a_short_markets_bids_past_its_short_count(self):
+        # 2026-12-05 (with WAVE UNWIND AT FULL SIZE): a short market's bids are left out
+        # only up to the short, best price first; past flat they open a long and count
+        q = imm.Quote
+        KY, AL = "KXDPRESPRIMARY-28KY-ABES", "KXDPRESPRIMARY-28AL-ABES"
+        # short 150 in KY under a full-size 2,000 buy-back at 10c: 1,850 past flat ($185)
+        quotes = [q(KY, "bid", 10, 2000), q(AL, "bid", 5, 100), q(KY, "ask", 14, 200)]
+        capped = [q(KY, "bid", 10, 600), q(AL, "bid", 5, 100), q(KY, "ask", 14, 200)]
+        out, rep = imm.name_bid_cap(quotes, {}, {KY: 150.0}, 50.0)
+        # AL ($5) first, by cost; KY keeps its 150 and the last $45 (450 at 10c)
+        self.assertEqual(out, capped)
+        self.assertEqual(rep, {("KXDPRESPRIMARY", "ABES"): {
+            "usd": 190.0, "kept_usd": 50.0, "states": 2, "kept": 1, "trimmed": 1,
+            "off": 0, "cut_ct": 1400}})
+        # no room at all: the buy-back alone stays, every other bid goes
+        out, rep = imm.name_bid_cap(quotes, {}, {KY: 150.0}, 0.0)
+        self.assertEqual(out, [q(KY, "bid", 10, 150), q(KY, "ask", 14, 200)])
+        self.assertEqual((rep[("KXDPRESPRIMARY", "ABES")]["trimmed"],
+                          rep[("KXDPRESPRIMARY", "ABES")]["off"]), (1, 1))
+        # the part left out goes to the best price first: 100 at 10c, then 50 of the 8c
+        two = [q(KY, "bid", 10, 100), q(KY, "bid", 8, 500)]
+        out, rep = imm.name_bid_cap(two, {}, {KY: 150.0}, 20.0)
+        self.assertEqual(out, [q(KY, "bid", 10, 100), q(KY, "bid", 8, 300)])
+        self.assertEqual(rep[("KXDPRESPRIMARY", "ABES")]["usd"], 36.0)
+        # a short over every bid: nothing counts
+        self.assertEqual(imm.name_bid_cap(quotes, {}, {KY: 5000.0}, 10.0), (quotes, {}))
+        # the bot passes its shorts' sizes
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot.pnl.pos[KY] = -150.0
+        with mock.patch.object(imm, "NAME_BID_CAP_MODE", "on"), \
+                mock.patch.object(imm, "NAME_BID_CAP_USD", 50.0), \
+                mock.patch.object(imm, "log", lambda *a: None):
+            self.assertEqual(bot._name_bid_cap(quotes, {}, time.time()), capped)
 
     def _cycle(self, mode, cap):
         _clean_persist()
