@@ -73,9 +73,9 @@ as the bot's.
 CONFIRMATION. A breach is FLAGGED on the run that first sees it and CONFIRMED when a later
 run still sees it (--confirm-runs, default 2, at least --confirm-secs apart, default 120):
 the bot needs a cycle to act on a file change, a switch or a fill. Only a confirmed breach
-alerts (--alert) and sets exit 1. A run that can't finish its check (a read, the check
-itself, or any crash: main() catches it) is a FAILED run; failed runs in a row alert once at
---blind-runs. Never silent: an alert whose email fails (nonzero exit) is not marked sent,
+alerts (--alert) and sets exit 1. A run that can't finish its check (a read, a read still
+going at --deadline-secs, the check itself, or any crash: main() catches it) is a FAILED run,
+and so is a truncated read; failed runs in a row alert once at --blind-runs. Never silent: an alert whose email fails (nonzero exit) is not marked sent,
 so the next run sends it again.
 
 OUTPUT. OUT_DIR/state.json (open breaches, failures in a row) and
@@ -521,6 +521,20 @@ def kalshi_getter() -> Getter:
     def get(path: str, params: Dict[str, Any]) -> Any:
         return kalshi_reads.kalshi_get(path, params, prefer="signed")
     return get
+
+
+def with_deadline(get: Getter, secs: float, clock: Callable[[], float] = time.monotonic) -> Getter:
+    """`get`, refusing any call once `secs` have passed. A hung Kalshi (one signed GET can
+    take ~80 s: 3 tries of 5 s connect + 20 s read) is then a FAILED run the audit records
+    and counts toward the blind alert, never a run the task scheduler kills with nothing
+    written."""
+    end = clock() + secs
+
+    def g(path: str, params: Dict[str, Any]) -> Any:
+        if clock() > end:
+            raise TimeoutError(f"run deadline: {secs:g} s passed before GET {path}")
+        return get(path, params)
+    return g
 
 
 def _cents(v: Any) -> Optional[float]:
@@ -1006,7 +1020,7 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
     stage = "read"
     try:
         cfg = read_config(sd, k, now)
-        get = get or kalshi_getter()
+        get = with_deadline(get or kalshi_getter(), args.deadline_secs)
         orders, t1, unparsed = read_orders(get)
         positions, t2 = read_positions(get)
         truncated = t1 or t2
@@ -1153,6 +1167,8 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--tol", type=float, default=1.0, help="contracts of slack on every size check")
             p.add_argument("--blind-runs", type=int, default=6, help="failed runs in a row that alert")
             p.add_argument("--every-min", type=float, default=5.0, help="the schedule, for the blind alert's text")
+            p.add_argument("--deadline-secs", type=float, default=150.0,
+                           help="no Kalshi read starts after this; past it the run fails (and counts)")
             p.add_argument("--max-rows", type=int, default=300, help="findings kept per jsonl row")
             p.add_argument("--json", action="store_true")
     return ap

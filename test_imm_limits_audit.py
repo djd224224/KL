@@ -597,6 +597,20 @@ class TestRun(unittest.TestCase):
                                                endless=True), now=T0, sender=self.sender)
         self.assertEqual(rc, 3)
 
+    def test_deadline(self):
+        t = [0.0]
+        k = FakeKalshi([raw_order("KX-OK", "bid", "0.05", 1, oid=f"o{i}") for i in range(6)], [], page=1)
+
+        def slow(path, params):
+            t[0] += 10.0
+            return k(path, params)
+        with self.assertRaises(TimeoutError):
+            A.read_orders(A.with_deadline(slow, 25.0, clock=lambda: t[0]))
+        self.assertEqual(len(k.calls), 3)                          # at 0, 10, 20 s; refused at 30
+        rc = A.run(self.args("--deadline-secs", "-1"), get=FakeKalshi([], []), now=T0, sender=self.sender)
+        self.assertEqual(rc, 3)
+        self.assertTrue(self.rows()[0]["err"].startswith("read: TimeoutError: run deadline"), self.rows()[0])
+
     def test_truncated_reads_in_a_row_alert_blind(self):
         k = FakeKalshi([raw_order("KX-OK", "bid", "0.05", 1)] * 3, [], page=1, endless=True)
         rcs = [A.run(self.args("--alert", "--blind-runs", "2"), get=k, now=T0 + timedelta(minutes=5 * i),
