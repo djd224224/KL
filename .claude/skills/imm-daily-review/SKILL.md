@@ -22,7 +22,7 @@ Jack 2026-11-25: "create a skill that on a daily basis goes through IMM bot in i
 - expectations are written when a change goes live, before anyone sees its numbers;
 - where before/after can't settle a question that matters, the answer is a randomized holdout, not a longer stare at the same data.
 
-**And every run reviews the gap to the north star** (Jack 2026-12-06: "i want to build the next great trading firm, 100x'ing my current profit with robust risk controls and a bulletproof system to support it ... there should be daily progress and the daily review should be the place that you holistically review the gap between now and the ideal and suggest improvements"). The north star is the whole firm, every bot and account, not the IMM alone. Step 2b reads evidence section 0b, judges the gap workstream by workstream and sets the day's steps. The steps go in findings.json `northstar`, and their block leads the email under the flags.
+**And every run reviews the gap to the north star** (Jack 2026-12-06: "i want to build the next great trading firm, 100x'ing my current profit with robust risk controls and a bulletproof system to support it ... there should be daily progress and the daily review should be the place that you holistically review the gap between now and the ideal and suggest improvements"). Then the same day: "100x is aspirational, and it's ok to take time. just something for you to always keep in the back of your mind. can start with trying to 2x as a first milestone". So the working target is the milestone (2x the baseline first), and 100x is the direction, with no deadline. The north star is the whole firm, every bot and account, not the IMM alone. Step 2b reads evidence section 0b, judges the gap workstream by workstream and sets the day's steps. The steps go in findings.json `northstar`, and their block leads the email under the flags.
 
 The pieces: `imm_review.py` collects the evidence and holds the ledger (no judgment, no model). This skill judges and writes. `send_imm_review.py` sends. `run_imm_daily_review.ps1` runs the three every morning. Jack's choices on 11/25: fixes go to him as plans that he approves with one text ("Plan + your yes"); the email lands around 06:30 ET beside the existing IMM emails; after two weeks (from 12/09) the review proposes which of those to retire.
 
@@ -102,16 +102,18 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 **Step 2b. The north star** (Jack 2026-12-06; above). Read evidence section 0b, then judge the whole firm's gap to the ideal, one workstream at a time.
 - **The numbers are the firm's.** They come from the portfolio digest's 07:00 ET rows: every account, on Kalshi's own valuation, with deposits netted.
   - The IMM is one engine among several. Section 0b sets its 30 days beside the firm's.
-  - The multiple is the run-rate over the baseline in `moat/northstar.json`, both read over the same window: the baseline's `window_days`, 8 weeks by default. The target is 100x.
+  - The multiple is the run-rate over the baseline in `moat/northstar.json`, both read over the same window: the baseline's `window_days`, 8 weeks by default.
+  - **The working target is the milestone:** 2x the baseline first (`NORTHSTAR_MILESTONE`; the plan's `milestone_multiple` names the next). 100x is the aspirational direction with no deadline: keep it in mind when choosing between steps, never as a pace to hit.
+  - When section 0b says the milestone is **Reached**, propose the next one to Jack as a decision (the plan's stages list them). Only his word moves `milestone_multiple`.
   - Every firm rate is whole weeks. Most rewards land in one Sunday batch, so a 30-day window holds 4 or 5 of them and swings by a sixth on the count alone. Never compare a 30-day firm rate with a weekly one.
-  - Read the multiple on a log scale: each doubling is about 15% of the way.
-  - The pace compares the last 4 weeks with the 4 before them, beside the growth every 4 weeks that 100x in 1, 2 or 3 years needs.
+  - Read the multiple on a log scale: toward 2x, each 10% of growth is about 14% of the way; toward 100x, each doubling is about 15%.
+  - The pace compares the last 4 weeks with the 4 before them, beside the growth every 4 weeks that the milestone needs in 6, 12 or 24 months.
 - **Profit bought with blow-up risk doesn't count.** Read the risk line (drawdown from the peak, worst day, days green) and the capital line before the run-rate, and say what changed against the last 8 weeks.
 - **The plan lives in `daily_review/moat/northstar.json`:** the baseline, the target, and each workstream's ideal, where it is now, its metric and its milestones in order.
   - The file is private, like everything under run-logs.
   - Never copy its numbers into a tracked file: the repo is public.
-- **Judge each workstream against its ideal.** Name the one that binds the 100x most now, and say what would move it.
-  - Prefer work that raises the ceiling over polishing what is capped: new edge, capacity, capital efficiency, and automation that frees Jack's time.
+- **Judge each workstream against its ideal.** Name the one that binds the milestone most now, and say what would move it.
+  - Between steps that move the milestone alike, prefer the one that also raises the ceiling toward 100x over polishing what is capped: new edge, capacity, capital efficiency, and automation that frees Jack's time.
   - Never trade risk controls or reliability for speed.
 - **Set 1-3 steps a day** in findings.json `northstar` (section 4). Each step:
   - can be done in a day or less, by a Claude session on Jack's text, or by Jack where only he can act (money, keys, accounts, the repo's visibility);
@@ -666,7 +668,7 @@ Plain Markdown: headings, pipe tables, bullets (nesting allowed), **bold**, *ita
 Two or three sentences: the risk-adjusted result against the 7d/30d norm, and the one thing that matters most today.
 
 ## The north star
-Step 2b, in 4-8 bullets: the multiple and what moved it; the workstream that binds most and why; the steps the day before set (moved or not, and why); today's steps, a sentence each on why these. Open with "No step forward for N days" when section 0b says so. The email shows this section inside the north-star block at the top, under its numbers, so don't repeat them.
+Step 2b, in 4-8 bullets: the multiple against the milestone and what moved it; the workstream that binds most and why; the steps the day before set (moved or not, and why); today's steps, a sentence each on why these. Open with "No step forward for N days" when section 0b says so. The email shows this section inside the north-star block at the top, under its numbers, so don't repeat them.
 
 ## Decisions for you
 1. **[[fp:<fingerprint>]] <headline>**

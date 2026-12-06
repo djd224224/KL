@@ -605,6 +605,14 @@ def _ns_bar(frac) -> str:
             f'<div style="background:{GREEN};border-radius:4px;height:8px;width:{pct:.0f}%"></div></div>')
 
 
+def _ns_title(ns: dict) -> str:
+    """The block's heading: the working milestone first, 100x the direction
+    (Jack 2026-12-06: "100x is aspirational ... can start with trying to 2x as a
+    first milestone")."""
+    msm = rv._f(ns.get("milestone_multiple"), rv.NORTHSTAR_MILESTONE)
+    return f"The north star: {msm:g}x the firm's profit first, 100x in time"
+
+
 def _ns_lines(ns: dict) -> dict:
     """The block's sentences, shared by the page and the plain text."""
     f = ns.get("firm") or {}
@@ -612,17 +620,29 @@ def _ns_lines(ns: dict) -> dict:
     win = int(rv._f(ns.get("window_days"), rv.NORTHSTAR_WINDOW))
     rw, r7 = rates.get(f"{win}d") or {}, rates.get("7d") or {}
     base = ns.get("baseline") or {}
+    msm = rv._f(ns.get("milestone_multiple"), rv.NORTHSTAR_MILESTONE)
+    mi = ns.get("milestone") or {}
     out = {}
     if rw:
         mult = ns.get("multiple")
         out["mult"] = "n/a" if mult is None else f"{rv._f(mult):.2f}x"
         out["rate"] = (f"{money(rw.get('usd_day'))}/day over {rv._ns_span(win)}"
-                       + (f"; the target is {money(ns.get('target_usd_day'), False)}/day" if ns.get("target_usd_day") else "")
-                       + (f", 100x the baseline {money(base.get('usd_day'), False)}/day of {base.get('day')}"
+                       + (f"; the milestone is {money(mi.get('usd_day'), False)}/day" if mi.get("usd_day") else "")
+                       + (f", {msm:g}x the baseline {money(base.get('usd_day'), False)}/day of {base.get('day')}"
                           if base.get("usd_day") is not None else ""))
+        mlp = mi.get("log_progress")
         lp = ns.get("log_progress")
-        out["progress"] = (f"{max(0.0, rv._f(lp)) * 100:.0f}% of the way on a log scale"
-                           if lp is not None else "")
+        prog = []
+        if mi.get("reached"):
+            prog.append(f"{msm:g}x reached: the next milestone is Jack's call")
+        elif mlp is not None:
+            prog.append(f"{max(0.0, min(1.0, rv._f(mlp))) * 100:.0f}% of the way to {msm:g}x on a log scale")
+        if ns.get("target_usd_day"):
+            prog.append(f"{rv._f(ns.get('target_multiple')):.0f}x, the aspirational north star, is "
+                        f"{money(ns.get('target_usd_day'), False)}/day"
+                        + (f" ({max(0.0, rv._f(lp)) * 100:.0f}% of the way)" if lp is not None else ""))
+        out["progress"] = "; ".join(prog)
+        out["bar"] = 1.0 if mi.get("reached") else mlp
     risk = f.get("risk_window") or {}
     bits = []
     if f.get("profit") is not None:
@@ -641,8 +661,9 @@ def _ns_lines(ns: dict) -> dict:
     if pace.get("growth") is not None or nd:
         p = ("" if pace.get("growth") is None else
              f"The last {span} ran {rv._f(pace['growth']):.2f}x the {span} before them")
-        need = ("100x in 1 / 2 / 3 years needs " + " / ".join(f"{rv._f(nd[k]):.2f}x" for k in ("1", "2", "3") if k in nd)
-                + f" every {span}") if nd else ""
+        hz = [str(mo) for mo in rv.NORTHSTAR_MILESTONE_MONTHS if str(mo) in nd]
+        need = (f"{msm:g}x in " + " / ".join(hz) + " months needs "
+                + " / ".join(f"{rv._f(nd[k]):.2f}x" for k in hz) + f" every {span}") if hz else ""
         out["pace"] = "; ".join(x for x in (p, need) if x) + "."
     sy = ns.get("system") or {}
     if sy:
@@ -681,7 +702,7 @@ def render_northstar(ctx: dict, fallback: bool = False) -> str:
     if not ns:
         return ""
     steps = ctx.get("northstar") or []
-    P = [_h2("The north star: 100x the firm's profit")]
+    P = [_h2(_ns_title(ns))]
     if ns.get("error"):
         P.append(_card(f'<span style="color:{AMBER}">The north-star numbers failed to build '
                        f'({esc(_short(ns["error"], 160))}).</span>', AMBER))
@@ -692,7 +713,7 @@ def render_northstar(ctx: dict, fallback: bool = False) -> str:
         inner.append(f'<div><span style="font-size:26px;font-weight:700">{esc(s["mult"])}</span>'
                      f'<span style="color:{MUTED}"> of the baseline</span></div>')
         inner.append(f'<div style="font-size:14px">{inline(s["rate"])}</div>')
-        inner.append(_ns_bar(ns.get("log_progress")))
+        inner.append(_ns_bar(s.get("bar")))
         if s.get("progress"):
             inner.append(f'<div style="font-size:12px;color:{MUTED};margin-bottom:6px">{esc(s["progress"])}</div>')
     else:
@@ -756,7 +777,7 @@ def northstar_text(ctx: dict, fallback: bool = False) -> List[str]:
     ns = (ctx.get("ev") or {}).get("northstar")
     if not ns:
         return []
-    L = ["", "THE NORTH STAR: 100X THE FIRM'S PROFIT"]
+    L = ["", _ns_title(ns).upper()]
     if ns.get("error"):
         return L + ["The north-star numbers failed to build."]
     s = _ns_lines(ns)
@@ -1609,7 +1630,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         a(_card(f'<b style="color:{RED}">The analysis did not run</b> ({esc(fallback_reason)}). Below are the '
                 'numbers and the evidence pack exactly as the collector built them; nothing was judged.', RED))
         a(render_flags(ctx, fallback=True))   # deterministic: found by rule
-        a(render_northstar(ctx, fallback=True))   # deterministic: the firm against 100x (section 0b)
+        a(render_northstar(ctx, fallback=True))   # deterministic: the firm against its milestone (section 0b)
         a(render_cheap(ctx))          # deterministic: the cheap-side series for your OK (section 6d)
         a(render_books(ctx))          # deterministic: the collector's partition of the day
         a(render_changes(ctx))        # deterministic: the readouts stand without the analysis
@@ -1620,7 +1641,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
             a(f'<div style="margin:10px 0 0">{md_html(ctx["intro"])}</div>')
         # 1b. what the collector flagged by rule, raised or not (Jack 2026-11-29)
         a(render_flags(ctx))
-        # 1c. the north star: the firm against 100x, the gap and the day's steps (Jack 2026-12-06:
+        # 1c. the north star: the firm against its milestone, the gap and the day's steps (Jack 2026-12-06:
         # "the daily review should be the place that you holistically review the gap")
         a(render_northstar(ctx))
         # 2. decisions

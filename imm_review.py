@@ -8538,7 +8538,8 @@ def _ev_cheap(ev: dict, a) -> None:
 # - every account and engine as the portfolio digest records them at 07:00 ET
 #   (balance_history.csv: Kalshi's own valuation of the positions, the perps,
 #   the numbered subaccounts; deposits and withdrawals netted);
-# - the plan in moat/northstar.json: the baseline, the target, and each
+# - the plan in moat/northstar.json: the baseline, the target (100x, the
+#   direction), the working milestone (milestone_multiple, 2x first), and each
 #   workstream's ideal and milestones. It stays private like everything under
 #   run-logs, because the repo is public;
 # - the steps taken: ledger items of kind northstar, and milestone moves in
@@ -8546,7 +8547,12 @@ def _ev_cheap(ev: dict, a) -> None:
 # It judges nothing. The skill reads it, judges the gap by workstream and sets
 # the day's steps (step 2b). IMM_REVIEW_NORTHSTAR=0 turns it off.
 
-NORTHSTAR_TARGET = 100.0
+NORTHSTAR_TARGET = 100.0                  # the direction, with no deadline: "100x is aspirational"
+# The working target (Jack 2026-12-06: "100x is aspirational, and it's ok to take
+# time ... can start with trying to 2x as a first milestone"). The pace is read
+# against it; moat/northstar.json's milestone_multiple names the next one.
+NORTHSTAR_MILESTONE = 2.0
+NORTHSTAR_MILESTONE_MONTHS = (6, 12, 24)  # the growth the milestone needs, over these horizons
 NORTHSTAR_BASELINE_DAY = "2026-12-06"     # the day Jack set it; moat/northstar.json may restate the baseline
 # Every run-rate is read over whole weeks. Kalshi pays most rewards in one batch
 # that lands before the Sunday 07:00 ET row, so a 30-day window holds 4 or 5 of
@@ -8732,15 +8738,24 @@ def _northstar_progress(day: date, plan: Optional[dict]) -> dict:
             "n_moved_30d": len(within(30)), "set_yesterday": yday}
 
 
+def _ns_milestone(plan: Optional[dict], target: float) -> float:
+    """The working milestone: the plan's milestone_multiple (above 1, at most the
+    target), else NORTHSTAR_MILESTONE."""
+    ms = _f((plan or {}).get("milestone_multiple"), 0.0)
+    return ms if 1.0 < ms <= target else min(NORTHSTAR_MILESTONE, target)
+
+
 def sec_northstar(day: date, ev: dict) -> dict:
-    """0b. The north star: the firm's profit run-rate against 100x the baseline,
-    its risk and capital, the system's health today, the plan's workstreams and
-    the steps taken. It measures only; the skill judges the gap (step 2b)."""
+    """0b. The north star: the firm's profit run-rate against the first milestone
+    (2x the baseline) and the aspirational 100x, its risk and capital, the
+    system's health today, the plan's workstreams and the steps taken. It
+    measures only; the skill judges the gap (step 2b)."""
     iso = day.isoformat()
     plan, plan_err = _northstar_plan()
     target = _f((plan or {}).get("target_multiple"), NORTHSTAR_TARGET) or NORTHSTAR_TARGET
+    ms = _ns_milestone(plan, target)
     win = _ns_window(plan)
-    out: dict = {"csv": BALANCE_CSV, "target_multiple": target, "window_days": win,
+    out: dict = {"csv": BALANCE_CSV, "target_multiple": target, "milestone_multiple": ms, "window_days": win,
                  "basis": "MEASURED: the portfolio digest's 07:00 ET rows; the account on Kalshi's valuation; "
                           "profit = account - deposits + withdrawals. est adds the unpaid-rewards estimate "
                           "(MODELLED)"}
@@ -8796,8 +8811,10 @@ def sec_northstar(day: date, ev: dict) -> dict:
             out["multiple"] = round(mult, 3)
             out["target_usd_day"] = round(base["usd_day"] * target, 2)
             out["log_progress"] = round(math.log(mult) / math.log(target), 3) if mult > 0 and target > 1 else None
+            out["milestone"] = {"multiple": ms, "usd_day": round(base["usd_day"] * ms, 2), "reached": mult >= ms,
+                                "log_progress": round(math.log(mult) / math.log(ms), 3) if mult > 0 and ms > 1 else None}
         # the pace: the last 4 weeks against the 4 before them, beside the growth every
-        # 4 weeks that 100x needs to stay on, over 1, 2 and 3 years from the multiple now
+        # 4 weeks that the milestone needs, over 6, 12 and 24 months from the multiple now
         rp = rates.get(f"{NORTHSTAR_PACE_DAYS}d") or {}
         if rp:
             prior_end = (date.fromisoformat(rp["to"]) - timedelta(days=NORTHSTAR_PACE_DAYS)).isoformat()
@@ -8806,9 +8823,9 @@ def sec_northstar(day: date, ev: dict) -> dict:
             if pp and pp["usd_day"] > 0 and rp["usd_day"] > 0:
                 pace["growth"] = round(rp["usd_day"] / pp["usd_day"], 3)
             m = out.get("multiple")
-            if m and 0 < m < target:
-                pace["needs"] = {str(y): round((target / m) ** (NORTHSTAR_PACE_DAYS / (365.0 * y)), 3)
-                                 for y in (1, 2, 3)}
+            if m and 0 < m < ms:
+                pace["needs"] = {str(mo): round((ms / m) ** (NORTHSTAR_PACE_DAYS / (365.0 * mo / 12.0)), 3)
+                                 for mo in NORTHSTAR_MILESTONE_MONTHS}
             out["pace"] = pace
     # the IMM's own 30 days (section 1), beside the firm's
     w30 = (ev.get("scorecard") or {}).get("30d") or {}
@@ -8945,12 +8962,17 @@ def _ev_northstar(ev: dict, a) -> None:
     ns = ev.get("northstar")
     if ns is None:
         return
-    a("\n## 0b. The north star: 100x the firm's profit, with robust risk and a bulletproof system")
+    msm = _f(ns.get("milestone_multiple"), NORTHSTAR_MILESTONE)
+    a(f"\n## 0b. The north star: {msm:g}x the firm's profit first, 100x in time, with robust risk and a "
+      "bulletproof system")
     a("Jack 2026-12-06: \"i want to build the next great trading firm, 100x'ing my current profit with robust risk "
       "controls and a bulletproof system to support it ... the daily review should be the place that you "
-      "holistically review the gap between now and the ideal and suggest improvements.\" Judge the gap by "
-      "workstream and set the day's steps (skill step 2b). The firm is every account and engine as the portfolio "
-      "digest records them at 07:00 ET, on Kalshi's own valuation, deposits and withdrawals netted [M].")
+      "holistically review the gap between now and the ideal and suggest improvements.\" Then: \"100x is "
+      "aspirational, and it's ok to take time. just something for you to always keep in the back of your mind. "
+      "can start with trying to 2x as a first milestone.\" Judge the gap by workstream and set the day's steps "
+      "toward the milestone, preferring steps that also raise the ceiling (skill step 2b). The firm is every "
+      "account and engine as the portfolio digest records them at 07:00 ET, on Kalshi's own valuation, deposits "
+      "and withdrawals netted [M].")
     if ns.get("error"):
         a(f"FAILED: {ns['error']} -- a finding of kind review.")
         return
@@ -8980,16 +9002,24 @@ def _ev_northstar(ev: dict, a) -> None:
             mtxt = "n/a" if mult is None else f"{mult:.2f}x"
             lp = ns.get("log_progress")
             ltxt = "n/a" if lp is None else f"{lp * 100:.0f}%"
-            a(f"- **Against the target:** the baseline is {_usd(base['usd_day'])}/day ({base.get('window_days')} days "
-              f"to {base.get('day')}; {base.get('source')}). Now **{mtxt}** of it, over the {_ns_span(win)} to "
-              f"{f.get('as_of')}. The target, {_f(ns.get('target_multiple')):.0f}x, is "
-              f"{_usd(ns.get('target_usd_day'))}/day; on a log scale the firm is {ltxt} of the way.")
+            mi = ns.get("milestone") or {}
+            mlp = mi.get("log_progress")
+            mltxt = "n/a" if mlp is None else f"{max(0.0, min(1.0, mlp)) * 100:.0f}%"
+            a(f"- **The milestone, {msm:g}x:** the baseline is {_usd(base['usd_day'], False)}/day "
+              f"({base.get('window_days')} days to {base.get('day')}; {base.get('source')}). Now **{mtxt}** of it, "
+              f"over the {_ns_span(win)} to {f.get('as_of')}. {msm:g}x is {_usd(mi.get('usd_day'), False)}/day; "
+              f"on a log scale the firm is {mltxt} of the way"
+              + (". **Reached**: the next milestone is Jack's call (milestone_multiple in moat/northstar.json; "
+                 "the plan's stages), a decision for the email." if mi.get("reached") else "."))
+            a(f"- **The north star, {_f(ns.get('target_multiple')):.0f}x** (aspirational, no deadline): "
+              f"{_usd(ns.get('target_usd_day'), False)}/day; on a log scale the firm is {ltxt} of the way.")
         pace = ns.get("pace") or {}
         p = pace.get("prior") or {}
         nd = pace.get("needs") or {}
         span = _ns_span(pace.get("days") or NORTHSTAR_PACE_DAYS)
-        need = ("; 100x in 1 / 2 / 3 years needs " + " / ".join(f"{nd[k]:.2f}x" for k in ("1", "2", "3") if k in nd)
-                + f" every {span}, sustained") if nd else ""
+        hz = [str(mo) for mo in NORTHSTAR_MILESTONE_MONTHS if str(mo) in nd]
+        need = (f"; {msm:g}x in " + " / ".join(hz) + " months needs " + " / ".join(f"{nd[k]:.2f}x" for k in hz)
+                + f" every {span}, sustained") if hz else ""
         if pace.get("growth") is not None:
             a(f"- **Pace [M]:** the last {span} ran {pace['growth']:.2f}x the {span} before them "
               f"({_usd(p.get('usd_day'))}/day to {p.get('to')}){need}.")
@@ -9157,7 +9187,7 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # the system section, whose bot-log pass and git state they read
     if want("flags") and os.environ.get("IMM_REVIEW_FLAGS", "1") != "0":
         ev["flags"] = _section("flags", sec_flags, day, ev)
-    # 0b. the north star (Jack 2026-12-06): the whole firm against 100x its profit, the
+    # 0b. the north star (Jack 2026-12-06): the whole firm against its milestone (2x first), the
     # plan's workstreams and the steps taken; after the flags and the system section, whose
     # counts it reads; IMM_REVIEW_NORTHSTAR=0 turns it off
     if want("northstar") and os.environ.get("IMM_REVIEW_NORTHSTAR", "1") != "0":

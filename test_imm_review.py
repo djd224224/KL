@@ -4139,6 +4139,22 @@ class NorthStarTests(Base):
         self.assertIn("provisional: the 8 weeks", ns["baseline"]["source"])
         self.assertEqual((ns["baseline"]["usd_day"], ns["multiple"], ns["target_usd_day"], ns["log_progress"]),
                          (100.0, 1.0, 10000.0, 0.0))
+        # the working target is the first milestone, 2x (Jack 2026-12-06: "100x is aspirational
+        # ... can start with trying to 2x as a first milestone"); the pace is read against it
+        self.assertEqual(ns["milestone_multiple"], 2.0)
+        self.assertEqual(ns["milestone"], {"multiple": 2.0, "usd_day": 200.0, "reached": False, "log_progress": 0.0})
+        self.assertEqual(sorted(ns["pace"]["needs"]), ["12", "24", "6"])
+        self.assertAlmostEqual(ns["pace"]["needs"]["6"], 2 ** (28 / 182.5), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["12"], 2 ** (28 / 365), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["24"], 2 ** (28 / 730), places=3)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        self.assertIn("## 0b. The north star: 2x the firm's profit first, 100x in time", text)
+        self.assertIn("**The milestone, 2x:** the baseline is $100/day (56 days to 2026-12-06;", text)
+        self.assertIn("2x is $200/day; on a log scale the firm is 0% of the way.", text)
+        self.assertIn("**The north star, 100x** (aspirational, no deadline): $10,000/day", text)
+        self.assertIn("2x in 6 / 12 / 24 months needs 1.11x / 1.05x / 1.03x every 4 weeks, sustained", text)
 
     def test_whole_weeks_hold_every_sunday_batch_once_so_the_count_never_moves_the_rate(self):
         # Kalshi pays most rewards in one batch before the Sunday 07:00 ET row: $700 a week
@@ -4159,21 +4175,47 @@ class NorthStarTests(Base):
                          ["28d", "56d", "7d", "91d"])
 
     def test_the_multiple_and_the_pace_against_the_plan(self):
-        self.plan()                                         # a baseline of $50/day over its own 30 days
+        self.plan(milestone_multiple=5)                     # a baseline of $50/day over its own 30 days
         self.firm([100.0 * i for i in range(70)])           # $100/day in every window
         ns = rv.sec_northstar(self.END, {})
         self.assertEqual(ns["window_days"], 30)             # the plan's window, so both sides match
         self.assertEqual((ns["multiple"], ns["target_usd_day"]), (2.0, 5000.0))
         self.assertAlmostEqual(ns["log_progress"], math.log(2) / math.log(100), places=3)
+        # the plan names the next milestone, 5x: the pace is read against it, not 100x
+        self.assertEqual((ns["milestone_multiple"], ns["milestone"]["usd_day"], ns["milestone"]["reached"]),
+                         (5.0, 250.0, False))
+        self.assertAlmostEqual(ns["milestone"]["log_progress"], math.log(2) / math.log(5), places=3)
         self.assertEqual((ns["pace"]["days"], ns["pace"]["growth"]), (28, 1.0))
-        self.assertAlmostEqual(ns["pace"]["needs"]["1"], 50 ** (28 / 365), places=3)
-        self.assertAlmostEqual(ns["pace"]["needs"]["3"], 50 ** (28 / 1095), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["12"], 2.5 ** (28 / 365), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["24"], 2.5 ** (28 / 730), places=3)
         L = []
         rv._ev_northstar({"northstar": ns}, L.append)
         text = "\n".join(L)
+        self.assertIn("## 0b. The north star: 5x the firm's profit first", text)
         self.assertIn("Now **2.00x** of it, over the 30 days to 2026-12-10", text)
+        self.assertIn("5x is $250/day; on a log scale the firm is 43% of the way.", text)
         self.assertIn("the last 4 weeks ran 1.00x the 4 weeks before them", text)
+        self.assertIn("5x in 6 / 12 / 24 months needs", text)
         self.assertIn("every 4 weeks, sustained", text)
+
+    def test_reaching_the_milestone_asks_jack_for_the_next_and_a_bad_one_falls_back_to_2x(self):
+        self.plan()                                         # $50/day baseline; the firm runs $100/day
+        self.firm([100.0 * i for i in range(70)])
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["milestone"], {"multiple": 2.0, "usd_day": 100.0, "reached": True, "log_progress": 1.0})
+        self.assertNotIn("needs", ns["pace"])               # no pace to hold once it is reached
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        self.assertIn("**Reached**: the next milestone is Jack's call", "\n".join(L))
+        s = sr._ns_lines(ns)
+        self.assertEqual(s["bar"], 1.0)
+        self.assertIn("2x reached: the next milestone is Jack's call", s["progress"])
+        self.assertIn("100x, the aspirational north star, is $5,000/day", s["progress"])
+        self.assertIn("the milestone is $100/day, 2x the baseline $50/day of 2026-12-06", s["rate"])
+        # a milestone past the target, at or under 1x, or not a number reads as 2x
+        for bad in (500, 1, 0.5, "soon"):
+            self.plan(milestone_multiple=bad)
+            self.assertEqual(rv.sec_northstar(self.END, {})["milestone_multiple"], 2.0, bad)
 
     def test_a_missing_morning_breaks_no_window_and_rows_without_totals_count_nothing(self):
         rows = self.firm([100.0 * i for i in range(40)], totals_from=5)
@@ -4243,7 +4285,8 @@ class NorthStarTests(Base):
         self.assertLess(page.index("The gap is capacity"), page.index("Needs your OK"))
         self.assertEqual(page.count("The gap is capacity"), 1)  # not again among review.md's sections
         self.assertLess(page.index("Add one loss limit"), page.index("The sync is stuck"))
-        self.assertIn("THE NORTH STAR: 100X THE FIRM'S PROFIT", text)
+        self.assertIn("THE NORTH STAR: 2X THE FIRM'S PROFIT FIRST, 100X IN TIME", text)
+        self.assertIn("The north star: 2x the firm&#x27;s profit first, 100x in time", page)
         self.assertIn("2.00x of the baseline", text)
         self.assertIn(f'Do it: text "do {iid}"', text)
         # the next day it waits in the block's backlog, not in "Still waiting on you"
