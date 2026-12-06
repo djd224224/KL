@@ -105,19 +105,14 @@ class FakeClient:
 
 class TestRun(unittest.TestCase):
     NOW = datetime(2026, 10, 22, 21, 0, tzinfo=timezone.utc)
+    MAP = {"KXSDCATTLE": ["nass_cattle"], "KXMTCATTLE": ["nass_cattle"],
+           "KXILNUCLEAR": ["eia_epm"], "KXUTHOMEPRICE": ["fhfa_hpi"]}
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="imm_relcal_")
         self.cal = os.path.join(self.dir, "release_calendar.json")
-        with open(self.cal, "w", encoding="utf-8") as f:
-            json.dump({"sources": {
-                "nass_cattle": {"name": "USDA NASS Cattle", "note": "late January",
-                                "times_et": []},
-                "eia_epm": {"name": "EIA Electric Power Monthly", "times_et": ["2026-10-23 10:00"]},
-                "fhfa_hpi": {"name": "FHFA HPI", "times_et": ["2027-02-23 09:00"]}}}, f)
-        with open(os.path.join(self.dir, imm.RELEASE_PAUSE_MAP_FILE), "w", encoding="utf-8") as f:
-            json.dump({"series": {"KXSDCATTLE": ["nass_cattle"], "KXMTCATTLE": ["nass_cattle"],
-                                  "KXILNUCLEAR": ["eia_epm"], "KXUTHOMEPRICE": ["fhfa_hpi"]}}, f)
+        self.write_cal("late January")
+        self.write_map(self.MAP)
         for p in (mock.patch.object(imm, "STATUS_DIR", self.dir),
                   mock.patch.object(imm, "RELEASE_CALENDAR_FILE", self.cal),
                   mock.patch.dict(imm._release_cal, {"checked": 0.0, "files": {}, "sources": {}}),
@@ -127,6 +122,18 @@ class TestRun(unittest.TestCase):
             self.addCleanup(p.stop)
         self.pages = {}
         self.fetched = []
+
+    def write_cal(self, cattle_note):
+        with open(self.cal, "w", encoding="utf-8") as f:
+            json.dump({"sources": {
+                "nass_cattle": {"name": "USDA NASS Cattle", "note": cattle_note,
+                                "times_et": []},
+                "eia_epm": {"name": "EIA Electric Power Monthly", "times_et": ["2026-10-23 10:00"]},
+                "fhfa_hpi": {"name": "FHFA HPI", "times_et": ["2027-02-23 09:00"]}}}, f)
+
+    def write_map(self, series):
+        with open(os.path.join(self.dir, imm.RELEASE_PAUSE_MAP_FILE), "w", encoding="utf-8") as f:
+            json.dump({"series": series}, f)
 
     def fetch(self, url):
         self.fetched.append(url)
@@ -241,8 +248,123 @@ class TestRun(unittest.TestCase):
         self.assertIn("new:Y", st)                                       # remembered
         out, st = irc.due(st, {"src:a": items["src:a"]}, t0 + 7 * 86400 + 1)
         self.assertEqual([(k, new) for k, _it, new in out], [("src:a", False)])
-        out, st = irc.due(st, {}, t0 + 8 * 86400)                       # closed: leaves
+        # closed: kept, marked, for a week from its last send (R-261124-18) ...
+        out, st = irc.due(st, {}, t0 + 8 * 86400)
+        self.assertTrue(st["src:a"]["closed"])
+        out, st = irc.due(st, {"src:a": items["src:a"]}, t0 + 9 * 86400)   # ... so back inside it
+        self.assertEqual(out, [])                                           # is not news
+        self.assertNotIn("closed", st["src:a"])
+        out, st = irc.due(st, {}, t0 + 10 * 86400)
+        out, st = irc.due(st, {}, t0 + 14 * 86400 + 2)                    # its week is up: it leaves
         self.assertNotIn("src:a", st)
+        self.assertIn("new:Y", st)
+        out, st = irc.due(st, {"src:a": items["src:a"]}, t0 + 15 * 86400)  # a new episode is new
+        self.assertEqual([(k, new) for k, _it, new in out], [("src:a", True)])
+
+    def test_due_keeps_an_items_own_resend_period(self):
+        t0, d = 1_000_000.0, 86400
+        it = {"name": "A", "series": ["X"], "realert_hours": 30 * 24.0}  # waiting: monthly
+        out, st = irc.due({}, {"src:a": it}, t0)
+        self.assertEqual(len(out), 1)
+        out, st = irc.due(st, {"src:a": it}, t0 + 29 * d)
+        self.assertEqual(out, [])
+        out, st = irc.due(st, {}, t0 + 29 * d + 1)                       # closed: kept its 30 days
+        self.assertTrue(st["src:a"]["closed"])
+        out, st = irc.due(st, {"src:a": dict(it, realert_hours=None)}, t0 + 29 * d + 2)
+        self.assertEqual([(k, new) for k, _it, new in out], [("src:a", False)])  # weekly again: due
+
+    def test_a_report_that_leaves_the_map_and_comes_back_is_not_news(self):
+        # R-261124-18: the family watch's own build_meta rewrote the bot's map with its few
+        # series, so nass_cattle left and came back, and every return went out as NEW
+        st = {}
+        _line, mail = self.run_once(st)
+        self.assertIn("USDA NASS Cattle [NEW]", mail[1])
+        self.write_map({"KXILNUCLEAR": ["eia_epm"]})                      # a part-written map
+        line, mail = self.run_once(st, now=self.NOW + timedelta(hours=1))
+        self.assertIsNone(mail)
+        self.assertIn("1 without an upcoming date", line)                 # still in use: remembered
+        with mock.patch.object(irc, "IN_USE_KEEP_HOURS", 0):               # past the memory it closes,
+            line, mail = self.run_once(st, now=self.NOW + timedelta(hours=2))
+        self.assertIsNone(mail)
+        self.assertIn("0 without an upcoming date", line)
+        self.assertTrue(st["items"]["src:nass_cattle"]["closed"])          # but is kept
+        self.write_map(self.MAP)
+        _line, mail = self.run_once(st, now=self.NOW + timedelta(hours=3))
+        self.assertIsNone(mail)                                            # back: not news
+        self.assertNotIn("closed", st["items"]["src:nass_cattle"])
+        _line, mail = self.run_once(st, now=self.NOW + timedelta(days=7, hours=1))
+        self.assertIn("USDA NASS Cattle\n", mail[1])                       # weekly, as before
+
+    def test_a_report_waiting_on_its_publisher_is_sent_monthly(self):
+        # R-261124-18 (Jack 2026-12-06): checked lately, no date posted -- nothing to add yet
+        self.write_cal("late January; not on NASS's calendar yet (checked 2026-10-20)")
+        st = {}
+        line, mail = self.run_once(st)
+        subject, text = mail
+        self.assertEqual(subject, "IMM-WATCH release calendar: 1 report(s) with no upcoming date "
+                                  "(1 waiting on a publisher)")
+        self.assertIn("USDA NASS Cattle [NEW] [WAITING on its publisher: checked 2026-10-20, "
+                      "none posted]", text)
+        self.assertIn("(1 waiting on a publisher)", line)
+        self.assertEqual(st["items"]["src:nass_cattle"]["waiting"], "2026-10-20")   # for imm_review
+        for days in (7, 14, 21, 28):                                       # weekly would send these
+            _line, mail = self.run_once(st, now=self.NOW + timedelta(days=days, hours=1))
+            self.assertNotIn("USDA NASS Cattle", (mail or ("", ""))[1])
+        _line, mail = self.run_once(st, now=self.NOW + timedelta(days=30, hours=1))
+        self.assertIn("USDA NASS Cattle [WAITING", mail[1])                # monthly
+        _line, mail = self.run_once(st, now=self.NOW + timedelta(days=37, hours=2))
+        self.assertIn("USDA NASS Cattle\n", mail[1])                       # the check is 39 days old
+        self.assertNotIn("waiting", st["items"]["src:nass_cattle"])
+
+    def test_a_read_that_recognises_the_page_and_finds_none_is_waiting(self):
+        # every NASS month page lists some report: blank ones mean the page changed (as in
+        # 11/2026), and are never taken for "none posted"
+        self.pages[irc.NASS_URL.format(y=2026, m=11)] = (
+            "<div>Fri, 11/20/26</div><div>3:00 pm ET</div><div>Cattle on Feed</div>")
+        st = {}
+        _line, mail = self.run_once(st)
+        self.assertIn("USDA NASS Cattle [NEW] [WAITING on its publisher: checked 2026-10-22, "
+                      "none posted]", mail[1])
+        self.assertEqual(st["checked"]["nass_cattle"]["upcoming"], 0)
+        self.pages.clear()
+        st = {}
+        _line, mail = self.run_once(st)
+        self.assertNotIn("WAITING", mail[1])
+        self.assertIn("no report read off any month page", mail[1])        # Looked: says why
+        self.assertNotIn("nass_cattle", st.get("checked") or {})
+
+    def test_waiting_on(self):
+        d = 86400
+        now = datetime(2026, 12, 6, 15, 0, tzinfo=timezone.utc).timestamp()
+        st = {"checked": {"a": {"day": "2026-12-05", "ts": now - d, "upcoming": 0},
+                          "b": {"day": "2026-12-05", "ts": now - d, "upcoming": 2},
+                          "c": {"day": "2026-10-20", "ts": now - 47 * d, "upcoming": 0}}}
+        self.assertEqual(irc.waiting_on("a", st, None, now), "2026-12-05")
+        self.assertIsNone(irc.waiting_on("b", st, None, now))             # it read dates
+        self.assertIsNone(irc.waiting_on("c", st, None, now))             # 47 days old
+        self.assertEqual(irc.waiting_on("c", st, "still TBD when checked 2026-11-24", now), "2026-11-24")
+        self.assertEqual(irc.waiting_on("a", st, "checked 2026-11-24", now), "2026-12-05")  # the later
+        self.assertIsNone(irc.waiting_on("x", st, "checked 2026-10-01", now))   # 66 days
+        self.assertIsNone(irc.waiting_on("x", st, "checked 2026-13-01", now))   # not a date
+        with mock.patch.object(irc, "WAITING_DAYS", 0):                    # the off switch
+            self.assertIsNone(irc.waiting_on("a", st, "checked 2026-12-06", now))
+
+    def test_remember_in_use(self):
+        st, h = {}, 3600.0
+        self.assertEqual(irc.remember_in_use(st, {"a": {"X"}, "b": {"Y"}}, 0.0), {"a": {"X"}, "b": {"Y"}})
+        self.assertEqual(irc.remember_in_use(st, {"a": {"X", "Z"}}, 5 * h),
+                         {"a": {"X", "Z"}, "b": {"Y"}})                    # b: remembered
+        self.assertEqual(irc.remember_in_use(st, {}, 6 * h + 1), {"a": {"X", "Z"}})  # b's 6h are up
+        self.assertEqual(irc.remember_in_use(st, {}, 11 * h + 1), {})
+
+    def test_an_empty_read_counts_only_when_the_page_says_none_is_posted(self):
+        self.assertTrue(irc._recognised(irc.parse_eia_next, QCR, []))                 # "TBD"
+        self.assertFalse(irc._recognised(irc.parse_eia_next, "<html>moved</html>", []))
+        self.assertTrue(irc._recognised(irc.parse_census_popest,
+                                        POP.replace("December 17, 2026", "December 2026"), []))
+        self.assertFalse(irc._recognised(irc.parse_census_popest, "<p>moved</p>", []))
+        self.assertTrue(irc._recognised(irc.parse_bls, BLS, irc.parse_bls(BLS)))
+        self.assertFalse(irc._recognised(irc.parse_bls, "<html></html>", []))
 
 
 class TestUserAgent(unittest.TestCase):

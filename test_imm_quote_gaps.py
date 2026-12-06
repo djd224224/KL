@@ -1,11 +1,13 @@
 """Tests for imm_quote_gaps (the morning "IMM quotes and overrides" email).
 
 Its own file: importing imm_quote_gaps applies the live launcher's env."""
+import inspect
 import json
 import os
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
 import imm_quote_gaps as g
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
@@ -190,6 +192,39 @@ class TestBatchBooks(unittest.TestCase):
         rows = _rows(2)
         g.estimate_batched(_BatchClient(), _NoBot(), rows)
         self.assertEqual([r["reason"] for r in rows], ["book unreadable"] * 2)
+
+
+class TestReleaseMapIsTheBots(unittest.TestCase):
+    """R-261124-18 (2026-12-06): build_meta's cutoff call saved this process's few
+    series over the live bot's release_pause_map.json, so the family watch's pass 6 saw
+    reports leave and come back, and emailed each return as NEW. Only the bot writes it."""
+
+    RULES = {"rules_secondary": "USDA NASS's Cattle, Including Calves - Inventory estimate for "
+                                "South Dakota"}
+
+    def test_inside_the_block_the_map_fills_but_is_not_written(self):
+        imm = g.imm
+        real = imm.save_release_pause_map
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(imm, "STATUS_DIR", d), \
+                mock.patch.object(imm, "RELEASE_PAUSE", True), mock.patch.object(imm, "log"), \
+                mock.patch.dict(imm._SERIES_RELEASE_SOURCES, clear=True):
+            path = os.path.join(d, imm.RELEASE_PAUSE_MAP_FILE)
+            with g._no_release_map_write():
+                imm.note_release_sources("KXSDCATTLE", self.RULES)
+            self.assertEqual(imm._SERIES_RELEASE_SOURCES["KXSDCATTLE"], ("nass_cattle",))
+            self.assertFalse(os.path.exists(path))
+            self.assertIs(imm.save_release_pause_map, real)              # restored after it
+            with self.assertRaises(ValueError), g._no_release_map_write():
+                raise ValueError("boom")
+            self.assertIs(imm.save_release_pause_map, real)              # and after a raise
+            imm.note_release_sources("KXMTCATTLE", self.RULES)           # outside it, as before
+            self.assertTrue(os.path.exists(path))
+
+    def test_build_meta_makes_its_cutoff_call_inside_the_block(self):
+        src = inspect.getsource(g.build_meta)
+        self.assertRegex(src, r"with _no_release_map_write\(\):[^\n]*\n\s*cutoff = "
+                              r"imm\.apply_series_cutoff_adjustments\(")
+        self.assertEqual(src.count("apply_series_cutoff_adjustments("), 1)
 
 
 if __name__ == "__main__":

@@ -7732,8 +7732,9 @@ def imap_fetch(s: float, e: float, now: float) -> dict:
 
 
 def _email_probe(probe: str, sub, s: float, ev: Optional[dict]) -> Tuple[str, str]:
-    """("open" | "closed" | "", what it shows): the state behind one of the box's alerts,
-    read when the pack is built."""
+    """("open" | "closed" | "waiting" | "", what it shows): the state behind one of the box's
+    alerts, read when the pack is built. "waiting": open, but nobody can act until someone
+    else does (a release date its publisher has not posted)."""
     try:
         if probe == "remote_control":
             rc = ((ev or {}).get("system") or {}).get("remote_control") or remote_control_status()
@@ -7752,17 +7753,27 @@ def _email_probe(probe: str, sub, s: float, ev: Optional[dict]) -> Tuple[str, st
             if al:
                 return "open", (f"the health alert still holds shard {k} open, since "
                                 f"{str((al or {}).get('since') or '?')[:16].replace('T', ' ')}Z")
-            return "closed", f"the health alert holds nothing open for shard {k}: it is back over its floor"
+            # (a shard Jack retired closes its alert too: IMM_SHARD_CASH_RETIRED, 12/06)
+            return "closed", (f"the health alert holds nothing open for shard {k}: it is back over "
+                              f"its floor, or retired")
         if probe == "release_cal":
             st = _load_json(os.path.join(STATUS_DIR, "family_watch_state.json"), None)
             rc = st.get("release_cal") if isinstance(st, dict) else None
             if not isinstance(rc, dict):
                 return "", "no release-calendar state in family_watch_state.json"
-            items = rc.get("items") or {}
+            # reports only ("new:" series notices are sent once and remembered for good), and
+            # not the closed ones the watch keeps against a flap (R-261124-18, 12/06)
+            items = {str(k)[4:]: v for k, v in (rc.get("items") or {}).items()
+                     if str(k).startswith("src:") and not (isinstance(v, dict) and v.get("closed"))}
             if items:
-                names = sorted(str(k).split(":", 1)[-1] for k in items)
-                return "open", (f"{len(items)} report(s) still have no upcoming date: " + ", ".join(names[:5])
-                                + (f" and {len(names) - 5} more" if len(names) > 5 else ""))
+                names = sorted(items)
+                listed = ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+                wait = [n for n in names if isinstance(items[n], dict) and items[n].get("waiting")]
+                if len(wait) == len(names):
+                    return "waiting", (f"{len(names)} report(s) with no upcoming date, each waiting on its "
+                                       f"publisher (checked, none posted): {listed}; the alert re-sends monthly")
+                return "open", (f"{len(names)} report(s) still have no upcoming date: {listed}"
+                                + (f" ({len(wait)} of them waiting on a publisher)" if wait else ""))
             return "closed", "every report has an upcoming date now"
         if probe == "overrides":
             # each run's action lines are what was NEW in that run, so a quiet run later clears
@@ -7843,6 +7854,8 @@ def _box_alerts(rows: List[dict], s: float, e: float, now: float, ev: Optional[d
             status, open_ = "open: " + note, True
         elif st == "closed":
             status, open_ = "cleared: " + note, False
+        elif st == "waiting":
+            status, open_ = "waiting: " + note, False
         elif who == "decide":
             status, open_ = "asked; nothing records an answer" + (f" ({note})" if note else ""), True
         elif g["n_after"]:
@@ -8254,7 +8267,7 @@ def _ev_email(ev: dict, a) -> None:
     rest = [b for b in em.get("box") or [] if not (b["open"] and b["sev"])]
     if rest:
         a("")
-        a("The box's other alerts (cleared, gone quiet, or reports):")
+        a("The box's other alerts (cleared, waiting on a publisher, gone quiet, or reports):")
         a("| Alert | Sent | ET | Status |")
         a("|---|---:|---|---|")
         for b in rest[:EMAIL_SHOW]:
