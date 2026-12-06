@@ -82,15 +82,28 @@ OUTPUT. OUT_DIR/state.json (open breaches, failures in a row) and
 OUT_DIR/audit_<UTC day>.jsonl (one row per run, alert_rc = the email's exit). OUT_DIR
 defaults to STATUS_DIR/limits_audit.
 
+RETENTION (Jack 2026-12-06: "Yes, add the 60-day retention prune"). After every run --
+a failed one too -- and once a UTC day, the day files more than --keep-days old go
+(default 60; env IMM_LIMITS_AUDIT_KEEP_DAYS; 0 keeps everything; any other value under 7
+counts as 7). Deliberate, never silent: only audit_<YYYY-MM-DD>.jsonl[.gz] in OUT_DIR, by
+the day in its name; before a file goes, a line in OUT_DIR/pruned.jsonl records what it
+held (rows, failed runs, runs with a breach, the breaches confirmed, its first and last row,
+bytes, sha1). OUT_DIR/prune_last.json is the last prune (deleted, kept, oldest kept,
+errors); the daily review reads both. A prune never changes the run's exit code.
+
 usage:
   python imm_limits_audit.py run [--alert] [--text] [--status-dir D] [--out-dir D] [--json]
+                                 [--keep-days N]
   python imm_limits_audit.py status [--out-dir D]
+  python imm_limits_audit.py prune [--dry-run] [--keep-days N] [--out-dir D]
 exit: 0 clean, 1 a confirmed breach open, 3 a failed run (a read, the check, a crash) or a
-truncated read, 4 a crash that couldn't even be recorded.
+truncated read (prune: a file it could not delete), 4 a crash that couldn't even be recorded.
 """
 from __future__ import annotations
 
 import argparse
+import gzip
+import hashlib
 import json
 import math
 import os
@@ -100,7 +113,7 @@ import sys
 import time
 import traceback
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -134,6 +147,12 @@ UNWIND_FULL_RE = re.compile(
     r'^(WAVE_UNWIND_FULL_\w+)\s*=\s*max\(\s*0(?:\.0)?\s*,\s*_env_float\(\s*"(IMM_WAVE_UNWIND_FULL_\w+)"'
     r'\s*,\s*([0-9]+(?:\.[0-9]*)?)\s*\)\s*\)', re.M)
 UNWIND_FULL_ASSUMED_C = 50.0     # an unreadable or unrecognised source: assumed on (looser)
+# retention (RETENTION above): the day files, the prune's record and its last run
+KEEP_DAYS = 60
+KEEP_DAYS_FLOOR = 7                # a nonzero keep under this counts as this
+DAY_FILE_RE = re.compile(r"^audit_(\d{4}-\d{2}-\d{2})\.jsonl(\.gz)?$")
+PRUNED_LOG = "pruned.jsonl"        # one line per day file deleted (what it held), or failed
+PRUNE_LAST = "prune_last.json"     # the last prune: deleted, kept, oldest kept, errors
 
 # The bot's knobs this audit mirrors: env name -> the bot's own default (incentive_mm.py;
 # test_imm_limits_audit reads that file's source and fails when one moves).
@@ -1138,6 +1157,140 @@ def _append_row(od: str, now: datetime, row: dict) -> None:
         fh.write(json.dumps(row, sort_keys=True, default=str) + "\n")
 
 
+# ---------------------------------------------------------------------------------------
+# retention: the once-a-day prune (RETENTION in the docstring)
+# ---------------------------------------------------------------------------------------
+
+def keep_days_default() -> int:
+    try:
+        return int(os.environ.get("IMM_LIMITS_AUDIT_KEEP_DAYS", KEEP_DAYS))
+    except ValueError:
+        return KEEP_DAYS
+
+
+def effective_keep(keep_days: int) -> int:
+    """0 (or less) keeps everything; any other value is at least KEEP_DAYS_FLOOR, so the
+    review's read of the prior ET day, and a rerun of the last days, always finds its rows."""
+    return 0 if keep_days <= 0 else max(int(keep_days), KEEP_DAYS_FLOOR)
+
+
+def day_summary(path: str) -> Dict[str, Any]:
+    """What a day file held, for the line that records its deletion."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    data = gzip.decompress(raw) if path.endswith(".gz") else raw
+    rows = failed = breach_runs = 0
+    first = last = None
+    confirmed: List[str] = []
+    for line in data.decode("utf-8", "replace").splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        rows += 1
+        first = first or r.get("ts")
+        last = r.get("ts") or last
+        failed += 0 if r.get("ok") else 1
+        breach_runs += 1 if r.get("breaches") else 0
+        confirmed += [k for k in r.get("new_confirmed") or [] if k not in confirmed]
+    return {"bytes": len(raw), "sha1": hashlib.sha1(raw).hexdigest(), "rows": rows, "failed": failed,
+            "breach_runs": breach_runs, "confirmed": confirmed[:20], "confirmed_n": len(confirmed),
+            "first": first, "last": last}
+
+
+def _append_jsonl(path: str, obj: dict) -> None:
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, sort_keys=True, default=str) + "\n")
+
+
+def prune(od: str, keep_days: int, now: datetime, force: bool = False,
+          dry_run: bool = False) -> Dict[str, Any]:
+    """Delete the day files dated before today (UTC) - keep_days, once a UTC day (force:
+    again). Each file's line goes into pruned.jsonl BEFORE the file goes; a file that can't
+    be deleted gets a "delete FAILED" line and stays. dry_run writes and deletes nothing.
+    prune_last.json gets the run's record; nothing else in OUT_DIR is ever touched."""
+    keep = effective_keep(keep_days)
+    today = now.astimezone(timezone.utc).date()
+    last_path = os.path.join(od, PRUNE_LAST)
+    if not force and not dry_run:
+        try:
+            with open(last_path, encoding="utf-8") as fh:
+                if (json.load(fh) or {}).get("day") == today.isoformat():
+                    return {"skipped": True, "day": today.isoformat()}
+        except (OSError, ValueError, AttributeError):
+            pass
+    cutoff = today - timedelta(days=keep) if keep else None
+    out: Dict[str, Any] = {"day": today.isoformat(), "at": iso_z(now.timestamp()), "keep_days": keep,
+                           "cutoff": cutoff.isoformat() if cutoff else None, "dry_run": dry_run,
+                           "deleted": [], "bytes": 0, "errors": []}
+    days: List[Tuple[date, str]] = []
+    for name in (sorted(os.listdir(od)) if os.path.isdir(od) else []):
+        m = DAY_FILE_RE.match(name)
+        if not m:
+            continue
+        try:
+            days.append((date.fromisoformat(m.group(1)), name))
+        except ValueError:
+            continue
+    log = os.path.join(od, PRUNED_LOG)
+    for d, name in days:
+        if cutoff is None or d >= cutoff:
+            continue
+        path = os.path.join(od, name)
+        try:
+            line = dict(day_summary(path), file=name, day=d.isoformat(), at=out["at"],
+                        keep_days=keep, cutoff=cutoff.isoformat(), action="delete")
+            if not dry_run:
+                _append_jsonl(log, line)            # the record first: never a silent delete
+                os.remove(path)
+            out["deleted"].append(name)
+            out["bytes"] += line["bytes"]
+        except Exception as e:  # noqa: BLE001 -- recorded; the file stays
+            err = f"{name}: {type(e).__name__}: {str(e)[:200]}"
+            out["errors"].append(err)
+            if not dry_run:
+                try:
+                    _append_jsonl(log, {"at": out["at"], "file": name, "action": "delete FAILED",
+                                        "err": err})
+                except Exception:  # noqa: BLE001 -- prune_last.json still carries it
+                    pass
+    kept = [d for d, n in days if n not in out["deleted"]]
+    out["kept"] = len(kept)
+    out["oldest_kept"] = min(kept).isoformat() if kept else None
+    if not dry_run:
+        write_json_atomic(last_path, out)
+    return out
+
+
+def prune_after_run(args: argparse.Namespace) -> None:
+    """main() calls it after every run, a failed or crashed one too. It never changes the
+    run's exit code; one that fails says so in the task log (stderr), and the review sees
+    prune_last.json go stale."""
+    try:
+        od = args.out_dir or os.path.join(args.status_dir, "limits_audit")
+        r = prune(od, args.keep_days, utc_now())
+        if r.get("deleted") or r.get("errors"):
+            print(f"prune: {len(r['deleted'])} day file(s) past {r['keep_days']} days deleted "
+                  f"({r['bytes']:,} bytes)" + (f"; FAILED: {r['errors']}" if r["errors"] else ""))
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+
+
+def prune_cmd(args: argparse.Namespace) -> int:
+    od = args.out_dir or os.path.join(args.status_dir, "limits_audit")
+    r = prune(od, args.keep_days, utc_now(), force=True, dry_run=args.dry_run)
+    verb = "would delete" if args.dry_run else "deleted"
+    print(f"keep {r['keep_days'] or 'everything'} days (cutoff {r['cutoff']}): {verb} {len(r['deleted'])} "
+          f"day file(s), {r['bytes']:,} bytes; kept {r['kept']}, oldest {r['oldest_kept']}")
+    for n in r["deleted"]:
+        print(f"  {verb} {n}")
+    for e in r["errors"]:
+        print(f"  FAILED {e}")
+    return 3 if r["errors"] else 0
+
+
 def status(args: argparse.Namespace) -> int:
     od = args.out_dir or os.path.join(args.status_dir, "limits_audit")
     s = load_state(os.path.join(od, "state.json"))
@@ -1155,10 +1308,15 @@ def status(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "status"):
+    for name in ("run", "status", "prune"):
         p = sub.add_parser(name)
         p.add_argument("--status-dir", default=os.environ.get("IMM_STATUS_DIR", LIVE_STATUS_DIR))
         p.add_argument("--out-dir", default=None, help="default STATUS_DIR/limits_audit")
+        if name in ("run", "prune"):
+            p.add_argument("--keep-days", type=int, default=keep_days_default(),
+                           help=f"day files kept (default {KEEP_DAYS}, env IMM_LIMITS_AUDIT_KEEP_DAYS); 0 keeps all")
+        if name == "prune":
+            p.add_argument("--dry-run", action="store_true", help="list what would go; write nothing")
         if name == "run":
             p.add_argument("--alert", action="store_true", help="email newly confirmed breaches")
             p.add_argument("--text", action="store_true", help="text them too (sms_alert.py --long)")
@@ -1178,11 +1336,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "status":
         return status(args)
+    if args.cmd == "prune":
+        return prune_cmd(args)
     try:
-        return run(args)
+        rc = run(args)
     except Exception as e:  # noqa: BLE001 -- never die silently: a crash is a failed run
         traceback.print_exc()
-        return record_crash(args, e)
+        rc = record_crash(args, e)
+    prune_after_run(args)          # once a UTC day; never changes rc
+    return rc
 
 
 if __name__ == "__main__":

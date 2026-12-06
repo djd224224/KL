@@ -7265,6 +7265,8 @@ LIMITS_AUDIT_STALE_MIN = 15.0     # no run for this long when the pack is built:
 LIMITS_AUDIT_GAP_MIN = 15.0       # a gap this long inside the day: that long with no check (P2)
 LIMITS_AUDIT_FAILED_P2 = 3        # failed runs on the day that make a P2 flag
 LIMITS_AUDIT_BLIND_RUNS = 6       # failed runs in a row now that count as stopped (its blind alert's bar)
+LIMITS_AUDIT_KEEP_DAYS = 60       # its prune's default keep (imm_limits_audit.KEEP_DAYS)
+LIMITS_AUDIT_PRUNE_LATE_DAYS = 2  # running, but no prune for this many UTC days: the prune stopped (P2)
 
 
 def _la_err_kind(err) -> str:
@@ -7345,6 +7347,23 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
     out["warns"] = [{"ticker": w.get("ticker"), "side": w.get("side"), "rule": w.get("rule"),
                      "detail": _one_line(w.get("detail"), 120)} for w in (last.get("warns") or [])[:8]]
     out["unwind_full"] = last.get("unwind_full")
+    # retention: the audit's own once-a-UTC-day prune (Jack 2026-12-06: "Yes, add the 60-day
+    # retention prune"): what is on file, its last run, and what it deleted in the day
+    sizes = []
+    for f in files:
+        try:
+            sizes.append(os.path.getsize(f))
+        except OSError:
+            pass
+    days_on_file = sorted(os.path.basename(f)[6:16] for f in files)
+    pl = _load_json(os.path.join(d, "prune_last.json"), None)
+    out["retention"] = {
+        "files": len(files), "mb": round(sum(sizes) / 1e6, 2),
+        "oldest_day": days_on_file[0] if days_on_file else None,
+        "last": pl if isinstance(pl, dict) else None,
+        "pruned_in_day": [{k: x.get(k) for k in ("file", "action", "rows", "bytes", "confirmed_n", "err")}
+                          for x in _iter_jsonl(os.path.join(d, "pruned.jsonl"))
+                          if s <= (_ts_of(x.get("at")) or 0.0) < e][:20]}
     # now: state.json, which every run rewrites (a crash too, through main()'s net)
     st = state if isinstance(state, dict) else {}
     lr, lo = _ts_of(st.get("last_run")), _ts_of(st.get("last_ok"))
@@ -7407,6 +7426,36 @@ def limits_audit_flags(day: date, la: dict, tasks: dict) -> List[dict]:
                          [f"{x['key']} confirmed {et_str(x['at'])} ET, email exit "
                           f"{'/'.join(str(c) for c in x.get('alert_rcs') or []) or 'none (no --alert)'}: "
                           f"{x.get('detail') or ''}" for x in conf]))
+    rt = la.get("retention") or {}
+    pl = rt.get("last") or {}
+    keep = int(_f(pl.get("keep_days"), LIMITS_AUDIT_KEEP_DAYS)) if pl else LIMITS_AUDIT_KEEP_DAYS
+    today = datetime.fromtimestamp(_f(la.get("now"), time.time()), timezone.utc).date()
+    rwhy: List[str] = []
+    if pl.get("errors"):
+        rwhy.append(f"its last prune ({pl.get('day')}) could not delete {len(pl['errors'])} file(s)")
+    running = la.get("last_run_ago_min") is not None and la["last_run_ago_min"] <= LIMITS_AUDIT_STALE_MIN
+    try:
+        late = (today - date.fromisoformat(str(pl.get("day")))).days if pl else None
+    except ValueError:
+        late = None
+    if running and (late is None or late >= LIMITS_AUDIT_PRUNE_LATE_DAYS):
+        rwhy.append("it runs but its prune has not" + (f" since {pl.get('day')}" if pl.get("day") else " run at all"))
+    try:
+        age = (today - date.fromisoformat(str(rt.get("oldest_day")))).days if rt.get("oldest_day") else None
+    except ValueError:
+        age = None
+    if keep > 0 and age is not None and age > keep + 3:
+        rwhy.append(f"its oldest day file is {age} days old, past the {keep}-day keep")
+    if rwhy:
+        out.append(_flag("ops:limits-audit-retention", "ops", "P2",
+                         f"The limits audit's {keep}-day prune is not working: " + "; ".join(rwhy),
+                         "imm_limits_audit.py deletes its own day files past the keep once a UTC day, after a run, "
+                         "recording each in limits_audit/pruned.jsonl first (Jack 2026-12-06). Stopped, its folder "
+                         "grows without bound (~0.3 MB a day, up to ~26 MB a day in a breach storm). Find why: "
+                         "limits_audit/prune_last.json's errors, run-logs\\incentive-mm\\limits-audit-task.log, "
+                         "`python imm_limits_audit.py prune --dry-run`.",
+                         [f"prune_last.json: {json.dumps({k: pl.get(k) for k in ('day', 'keep_days', 'deleted', 'errors', 'oldest_kept')}, default=str)[:300]}",
+                          f"on file: {rt.get('files')} day files, {rt.get('mb')} MB, oldest {rt.get('oldest_day')}"]))
     gaps = la.get("gaps") or []
     if gaps:
         tot = sum(_f(g.get("min")) for g in gaps)
@@ -7535,6 +7584,24 @@ def _ev_limits_audit(ev: dict, a) -> None:
     if uf:
         a("Wave unwind at full size, as the running bot has it: "
           + (f"under {_f(uf.get('c')):g}c" if _f(uf.get("c")) > 0 else "off") + f" ({uf.get('how')}).")
+    rt = la.get("retention") or {}
+    if rt:
+        pl = rt.get("last") or {}
+        if not pl:
+            how = "no prune recorded yet"
+        elif not pl.get("keep_days"):
+            how = f"pruning OFF (keep everything; set {pl.get('day')})"
+        else:
+            how = (f"kept {pl['keep_days']} days, pruned once a UTC day; last prune {pl.get('day')}: deleted "
+                   f"{len(pl.get('deleted') or [])} file(s), {int(_f(pl.get('bytes'))):,} bytes"
+                   + (f", {len(pl['errors'])} FAILED" if pl.get("errors") else ""))
+        a(f"Retention: {rt.get('files')} day files on file ({rt.get('mb')} MB), oldest {rt.get('oldest_day')}; {how}.")
+        for x in rt.get("pruned_in_day") or []:
+            if x.get("action") == "delete":
+                a(f"- pruned {x.get('file')}: {x.get('rows')} rows, {x.get('confirmed_n')} breach(es) confirmed "
+                  f"that day, {int(_f(x.get('bytes'))):,} bytes (its summary stays in limits_audit/pruned.jsonl)")
+            else:
+                a(f"- prune {x.get('action')} {x.get('file')}: {_cell(x.get('err'), 160)}")
     oc = la.get("open_confirmed_now") or []
     a(f"Now ({et_str(la.get('now'))} ET, when this pack was built): last run "
       + (f"{la['last_run_ago_min']:.0f} min ago ({et_str(la.get('last_run'))} ET)"

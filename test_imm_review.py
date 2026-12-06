@@ -2637,6 +2637,12 @@ class LimitsAuditTests(Base):
         if state is not None:
             self.write("limits_audit/state.json", json.dumps(state))
 
+    def pruned_today(self, now, **kw):
+        pl = {"day": datetime.fromtimestamp(now, timezone.utc).date().isoformat(), "keep_days": 60,
+              "deleted": [], "bytes": 0, "errors": []}
+        pl.update(kw)
+        self.write("limits_audit/prune_last.json", json.dumps(pl))
+
     def day_rows(self):
         """Every 5 min from 18:00 ET (the go-live) to 23:55 ET; none in 20:05-20:35 (a 40-min
         gap); a deadline failure that sent the blind alert and a truncated read that still
@@ -2691,6 +2697,7 @@ class LimitsAuditTests(Base):
         now = e + 4.5 * 3600                          # the 04:30 ET review
         self.audit_rows(self.day_rows(), {"last_run": _z(now - 120), "last_ok": _z(now - 120), "fail_streak": 0,
                                           "open": {}})
+        self.pruned_today(now)
         la = rv.sec_limits_audit(DAY, now=now)
         self.assertEqual((la["live"], la["since"], la["from"], la["to"]), (True, _ts(DAY, 18), _ts(DAY, 18), e))
         self.assertEqual((la["runs"], la["expected"], la["ok"], la["failed"]), (65, 72, 63, 2))
@@ -2748,6 +2755,7 @@ class LimitsAuditTests(Base):
         rows = [{"ts": _z(t), "ok": True, "breaches": 0, "findings": [], "warn_count": 0}
                 for t in [int(s) - 3600] + list(range(int(s) + 60, int(e), 300))]
         self.audit_rows(rows, {"last_run": _z(e + 4.5 * 3600 - 60), "fail_streak": 0, "open": {}})
+        self.pruned_today(e + 4.5 * 3600)
         la = rv.sec_limits_audit(DAY, now=e + 4.5 * 3600)
         self.assertEqual((la["since"], la["from"]), (s - 3600, s))
         self.assertEqual((la["runs"], la["expected"], la["failed"], la["gaps"]), (288, 288, 0, []))
@@ -2818,12 +2826,72 @@ class LimitsAuditTests(Base):
         e = rv.et_bounds(DAY)[1]
         self.audit_rows([{"ts": _z(e + 3600), "ok": True, "breaches": 0, "findings": []}],
                         {"last_run": _z(e + 3600), "fail_streak": 0})
+        self.pruned_today(e + 3700)
         la = rv.sec_limits_audit(DAY, now=e + 3700)
         self.assertEqual((la["runs"], la["expected"], la["gaps"], la["longest_gap_min"]), (0, 0, [], 0.0))
         self.assertEqual(rv.limits_audit_flags(DAY, la, {}), [])
         L = []
         rv._ev_limits_audit({"limits_audit": la}, L.append)
         self.assertIn("Not running in the day: it went live 11-25 01:00 ET.", "\n".join(L))
+
+    def test_retention_the_prune_and_its_flag(self):
+        """The audit deletes its own day files past 60 days, once a UTC day (Jack 2026-12-06:
+        "Yes, add the 60-day retention prune"); the review shows what went and flags a prune
+        that fails, stops, or leaves files past the keep."""
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600                                    # 11-25 09:30Z
+        rows = [{"ts": _z(t), "ok": True, "breaches": 0, "findings": []} for t in range(int(e - 8 * 3600), int(e + 7200), 300)]   # 21:00Z 11-24 to 07:00Z 11-25: two day files
+        self.audit_rows(rows, {"last_run": _z(now - 60), "fail_streak": 0, "open": {}})
+        self.jsonl("limits_audit/pruned.jsonl", [
+            {"at": "2026-11-23T05:01:00Z", "file": "audit_2026-09-23.jsonl", "action": "delete", "rows": 288,
+             "bytes": 300000, "confirmed_n": 0},                 # the day before: not listed
+            {"at": "2026-11-24T05:01:00Z", "file": "audit_2026-09-24.jsonl", "action": "delete", "rows": 288,
+             "bytes": 345678, "confirmed_n": 1},
+            {"at": "2026-11-24T05:01:00Z", "file": "audit_2026-09-20.jsonl", "action": "delete FAILED",
+             "err": "audit_2026-09-20.jsonl: PermissionError: in use"}])
+        self.pruned_today(now, deleted=["audit_2026-09-25.jsonl"], bytes=345678)
+
+        def check(now_=now):
+            la = rv.sec_limits_audit(DAY, now=now_)
+            fl = [f for f in rv.limits_audit_flags(DAY, la, {}) if f["fingerprint"] == "ops:limits-audit-retention"]
+            L = []
+            rv._ev_limits_audit({"limits_audit": la}, L.append)
+            return la, fl, "\n".join(L)
+
+        la, fl, md = check()
+        rt = la["retention"]
+        self.assertEqual((rt["files"], rt["oldest_day"], rt["last"]["day"]), (2, "2026-11-24", "2026-11-25"))
+        self.assertEqual([(x["file"], x["action"]) for x in rt["pruned_in_day"]],
+                         [("audit_2026-09-24.jsonl", "delete"), ("audit_2026-09-20.jsonl", "delete FAILED")])
+        self.assertEqual(fl, [])
+        self.assertIn("oldest 2026-11-24; kept 60 days, pruned once a UTC day; last prune 2026-11-25: deleted 1 "
+                      "file(s), 345,678 bytes.", md)
+        self.assertIn("- pruned audit_2026-09-24.jsonl: 288 rows, 1 breach(es) confirmed that day, 345,678 bytes", md)
+        self.assertIn("- prune delete FAILED audit_2026-09-20.jsonl: audit_2026-09-20.jsonl: PermissionError: in use", md)
+
+        self.pruned_today(now, errors=["audit_2026-09-20.jsonl: PermissionError: in use"])
+        la, fl, md = check()
+        self.assertEqual((fl[0]["severity"], fl[0]["kind"]), ("P2", "ops"))
+        self.assertIn("its last prune (2026-11-25) could not delete 1 file(s)", fl[0]["title"])
+        self.assertIn(", 1 FAILED.", md)
+
+        self.write("limits_audit/prune_last.json", json.dumps({"day": "2026-11-23", "keep_days": 60, "errors": []}))
+        self.assertIn("it runs but its prune has not since 2026-11-23", check()[1][0]["title"])
+        os.remove(os.path.join(self.status, "limits_audit", "prune_last.json"))
+        la, fl, md = check()
+        self.assertIn("it runs but its prune has not run at all", fl[0]["title"])
+        self.assertIn("no prune recorded yet", md)
+        self.write("limits_audit/state.json", json.dumps({"last_run": _z(now - 40 * 60), "fail_streak": 0}))
+        self.assertEqual(check()[1], [])                        # stopped: the stopped flag says it, not this one
+
+        self.write("limits_audit/state.json", json.dumps({"last_run": _z(now - 60), "fail_streak": 0}))
+        self.jsonl("limits_audit/audit_2026-09-01.jsonl", [{"ts": "2026-09-01T00:00:00Z", "ok": True}])
+        self.pruned_today(now)
+        self.assertIn("its oldest day file is 85 days old, past the 60-day keep", check()[1][0]["title"])
+        self.pruned_today(now, keep_days=0)                     # pruning off: deliberate, shown, not flagged
+        la, fl, md = check()
+        self.assertEqual(fl, [])
+        self.assertIn("pruning OFF (keep everything; set 2026-11-25)", md)
 
     def test_collect_renders_6b_and_flags_a_disabled_task(self):
         self.audit_rows([{"ts": _z(_ts(DAY, h)), "ok": True, "breaches": 0, "findings": []} for h in range(24)],

@@ -7,6 +7,7 @@ sender, and subprocess.run is replaced so nothing can text or email. Nothing her
 incentive_mm; TestBotSourceDrift reads its source as text."""
 import contextlib
 import glob
+import gzip
 import io
 import json
 import os
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -709,6 +711,199 @@ class TestRun(unittest.TestCase):
                             {"ticker": "KX-C", "position": 0}], page=2)
         pos, trunc = A.read_positions(k)
         self.assertEqual((pos, trunc), ({"KX-A": -70.0, "KX-B": 5.0}, False))
+
+
+class TestPrune(unittest.TestCase):
+    """RETENTION (Jack 2026-12-06: "Yes, add the 60-day retention prune"): day files past
+    the keep go once a UTC day, each recorded before it goes; nothing else is touched."""
+
+    NOW = datetime(2026, 12, 6, 0, 2, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.od = tempfile.mkdtemp(dir=_TMP)
+
+    def day(self, d, rows=None, gz=False):
+        rows = rows if rows is not None else [{"ts": f"{d}T00:02:00Z", "ok": True, "breaches": 0}]
+        name = f"audit_{d}.jsonl" + (".gz" if gz else "")
+        data = "".join(json.dumps(r) + "\n" for r in rows).encode("utf-8")
+        with open(os.path.join(self.od, name), "wb") as fh:
+            fh.write(gzip.compress(data) if gz else data)
+        return name
+
+    def names(self):
+        return sorted(os.listdir(self.od))
+
+    def logged(self):
+        p = os.path.join(self.od, A.PRUNED_LOG)
+        if not os.path.exists(p):
+            return []
+        with open(p, encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh]
+
+    def last(self):
+        with open(os.path.join(self.od, A.PRUNE_LAST), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_keeps_60_days_and_records_each_file_before_it_goes(self):
+        self.day("2026-10-05", [{"ts": "2026-10-05T00:02:00Z", "ok": True, "breaches": 0},
+                                {"ts": "2026-10-05T00:07:00Z", "ok": False, "err": "read: x"},
+                                {"ts": "2026-10-05T00:12:00Z", "ok": True, "breaches": 1,
+                                 "new_confirmed": ["past_stop|KX-A|bid"]},
+                                {"ts": "2026-10-05T00:17:00Z", "ok": True, "breaches": 1}])
+        self.day("2026-10-06", gz=True)
+        self.day("2026-10-07")                                 # the cutoff day itself: kept
+        self.day("2026-12-06")
+        others = ["state.json", "audit_notes.txt", "audit_2026-13-01.jsonl", "audit_2026-10-05.jsonl.bak",
+                  "limits-x.log"]
+        for n in others:
+            with open(os.path.join(self.od, n), "w", encoding="utf-8") as fh:
+                fh.write("{}")
+        r = A.prune(self.od, 60, self.NOW)
+        self.assertEqual((r["cutoff"], r["deleted"], r["kept"], r["oldest_kept"], r["errors"]),
+                         ("2026-10-07", ["audit_2026-10-05.jsonl", "audit_2026-10-06.jsonl.gz"], 2, "2026-10-07", []))
+        self.assertEqual(self.names(), sorted(others + ["audit_2026-10-07.jsonl", "audit_2026-12-06.jsonl",
+                                                        A.PRUNED_LOG, A.PRUNE_LAST]))
+        lines = self.logged()
+        self.assertEqual([(x["file"], x["action"], x["rows"]) for x in lines],
+                         [("audit_2026-10-05.jsonl", "delete", 4), ("audit_2026-10-06.jsonl.gz", "delete", 1)])
+        x = lines[0]
+        self.assertEqual((x["day"], x["failed"], x["breach_runs"], x["confirmed"], x["first"], x["last"],
+                          x["keep_days"], x["cutoff"]),
+                         ("2026-10-05", 1, 2, ["past_stop|KX-A|bid"], "2026-10-05T00:02:00Z", "2026-10-05T00:17:00Z",
+                          60, "2026-10-07"))
+        self.assertEqual(len(x["sha1"]), 40)
+        last = self.last()
+        self.assertEqual((last["day"], last["deleted"], last["bytes"], last["errors"]),
+                         ("2026-12-06", r["deleted"], sum(y["bytes"] for y in lines), []))
+
+    def test_once_a_utc_day(self):
+        self.day("2026-10-01")
+        self.assertEqual(A.prune(self.od, 60, self.NOW)["deleted"], ["audit_2026-10-01.jsonl"])
+        self.day("2026-09-30")                                 # shows up later the same UTC day
+        self.assertTrue(A.prune(self.od, 60, self.NOW + timedelta(hours=23))["skipped"])
+        self.assertIn("audit_2026-09-30.jsonl", self.names())
+        self.assertEqual(A.prune(self.od, 60, self.NOW + timedelta(days=1))["deleted"], ["audit_2026-09-30.jsonl"])
+        self.assertEqual([x["file"] for x in self.logged()], ["audit_2026-10-01.jsonl", "audit_2026-09-30.jsonl"])
+
+    def test_keep_zero_keeps_everything_and_a_small_keep_counts_as_7(self):
+        self.day("2020-01-01")
+        r = A.prune(self.od, 0, self.NOW)
+        self.assertEqual((r["keep_days"], r["cutoff"], r["deleted"], r["kept"]), (0, None, [], 1))
+        self.assertEqual((self.logged(), self.last()["keep_days"]), ([], 0))
+        self.day("2026-12-01")
+        self.day("2026-11-28")
+        r = A.prune(self.od, 1, self.NOW + timedelta(days=1))
+        self.assertEqual((r["keep_days"], r["cutoff"]), (7, "2026-11-30"))
+        self.assertEqual(r["deleted"], ["audit_2020-01-01.jsonl", "audit_2026-11-28.jsonl"])
+        self.assertIn("audit_2026-12-01.jsonl", self.names())
+
+    def test_dry_run_changes_nothing(self):
+        self.day("2026-01-01")
+        before = self.names()
+        self.assertEqual(A.prune(self.od, 60, self.NOW, dry_run=True)["deleted"], ["audit_2026-01-01.jsonl"])
+        self.assertEqual(self.names(), before)                 # no record, no prune_last.json
+        self.assertEqual(A.prune(self.od, 60, self.NOW)["deleted"], ["audit_2026-01-01.jsonl"])
+
+    def test_a_file_that_wont_go_is_recorded_and_stays(self):
+        self.day("2026-01-01")
+        self.day("2026-01-02")
+        real = os.remove
+
+        def locked(path):
+            if path.endswith("audit_2026-01-01.jsonl"):
+                raise PermissionError(13, "in use")
+            return real(path)
+        with mock.patch.object(A.os, "remove", side_effect=locked):
+            r = A.prune(self.od, 60, self.NOW)
+        self.assertEqual(r["deleted"], ["audit_2026-01-02.jsonl"])
+        self.assertEqual(len(r["errors"]), 1)
+        self.assertTrue(r["errors"][0].startswith("audit_2026-01-01.jsonl: PermissionError"), r["errors"])
+        self.assertIn("audit_2026-01-01.jsonl", self.names())
+        self.assertEqual((r["kept"], r["oldest_kept"]), (1, "2026-01-01"))
+        self.assertEqual([(x["file"], x["action"]) for x in self.logged()],
+                         [("audit_2026-01-01.jsonl", "delete"), ("audit_2026-01-01.jsonl", "delete FAILED"),
+                          ("audit_2026-01-02.jsonl", "delete")])
+        self.assertEqual(self.last()["errors"], r["errors"])
+
+    def test_main_prunes_after_every_run_and_keeps_its_exit_code(self):
+        sd = tempfile.mkdtemp(dir=_TMP)
+        od = os.path.join(sd, "limits_audit")
+        os.makedirs(od)
+
+        def old_file(days):
+            n = f"audit_{(A.utc_now().date() - timedelta(days=days)).isoformat()}.jsonl"
+            with open(os.path.join(od, n), "w", encoding="utf-8") as fh:
+                fh.write('{"ok": true}\n')
+            return n
+        n1 = old_file(100)
+        old_run = A.run
+        A.run = lambda args, **kw: 1
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(A.main(["run", "--status-dir", sd]), 1)
+        finally:
+            A.run = old_run
+        self.assertNotIn(n1, os.listdir(od))
+        self.assertIn("1 day file(s) past 60 days deleted", out.getvalue())
+        # a crash: recorded as a failed run, and the day's prune still runs
+        os.remove(os.path.join(od, A.PRUNE_LAST))
+        n2 = old_file(101)
+
+        def boom(args, **kw):
+            raise RuntimeError("a bug in the audit")
+        A.run = boom
+        try:
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(A.main(["run", "--status-dir", sd]), 3)
+        finally:
+            A.run = old_run
+        self.assertNotIn(n2, os.listdir(od))
+        with open(os.path.join(od, "state.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["fail_streak"], 1)
+        # --keep-days 0 keeps everything
+        os.remove(os.path.join(od, A.PRUNE_LAST))
+        n3 = old_file(400)
+        A.run = lambda args, **kw: 0
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(A.main(["run", "--status-dir", sd, "--keep-days", "0"]), 0)
+        finally:
+            A.run = old_run
+        self.assertIn(n3, os.listdir(od))
+
+    def test_a_prune_that_raises_never_changes_the_exit_code(self):
+        sd = tempfile.mkdtemp(dir=_TMP)
+        old_run = A.run
+        A.run = lambda args, **kw: 0
+        try:
+            with mock.patch.object(A, "prune", side_effect=OSError("disk gone")), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(A.main(["run", "--status-dir", sd]), 0)
+        finally:
+            A.run = old_run
+        self.assertIn("disk gone", err.getvalue())             # the task log has it
+
+    def test_keep_days_default_and_env(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("IMM_LIMITS_AUDIT_KEEP_DAYS", None)
+            self.assertEqual(A.build_parser().parse_args(["run"]).keep_days, 60)
+            self.assertEqual(A.build_parser().parse_args(["prune"]).keep_days, 60)
+            os.environ["IMM_LIMITS_AUDIT_KEEP_DAYS"] = "90"
+            self.assertEqual(A.build_parser().parse_args(["run"]).keep_days, 90)
+            os.environ["IMM_LIMITS_AUDIT_KEEP_DAYS"] = "x"
+            self.assertEqual(A.build_parser().parse_args(["run"]).keep_days, 60)
+
+    def test_prune_command(self):
+        self.day("2026-01-01")
+        argv = ["prune", "--status-dir", self.od, "--out-dir", self.od]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(A.main(argv + ["--dry-run"]), 0)
+        self.assertIn("would delete 1 day file(s)", out.getvalue())
+        self.assertIn("audit_2026-01-01.jsonl", self.names())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(A.main(argv), 0)
+        self.assertIn("deleted 1 day file(s)", out.getvalue())
+        self.assertNotIn("audit_2026-01-01.jsonl", self.names())
 
 
 class TestIndependence(unittest.TestCase):
