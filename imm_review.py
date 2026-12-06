@@ -30,6 +30,7 @@ launcher (run_imm_daily_review.ps1) runs the three every morning.
     python imm_review.py changes add SHA | skip KEY --note "..." | verdict KEY worked|hurt|... --note "..."
     python imm_review.py changes scope KEY [--series A,B] [--family F] [--group G] [--event E] [--wave W]
                                  [--pattern RX] [--book] [--metric net|rew|pnl|...] [--expect "..."]
+                                 [--expect-usd-day N]
     python imm_review.py measure (--pattern REGEX | --family NAME) --split YYYY-MM-DD[THH:MM ET]
                                  [--before 7] [--after 7] [--split-day auto|after|out]
     python imm_review.py put findings.json|review.md --day D  < content   # the unattended run's writes
@@ -246,6 +247,19 @@ def _f(v, default: float = 0.0) -> float:
         return x if math.isfinite(x) else default
     except (TypeError, ValueError):
         return default
+
+
+def usd_day(v) -> Optional[float]:
+    """A registry change's expect_usd_day: its expected move in net $/day, as a size
+    (the larger end of a range, either way); None when absent or not a number.
+    Section 14 reads it (imm_allocation.gate, R-261205-10)."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        x = abs(float(v))
+    except (TypeError, ValueError):
+        return None
+    return round(x, 2) if math.isfinite(x) else None
 
 
 def _load_json(path: str, default=None):
@@ -5856,6 +5870,8 @@ def registry_state() -> Dict[str, dict]:
                 for x in ("metric", "expect"):
                     if ev.get(x):
                         it[x] = ev[x]
+                if usd_day(ev.get("expect_usd_day")) is not None:     # section 14's gate (R-261205-10)
+                    it["expect_usd_day"] = usd_day(ev["expect_usd_day"])
                 if ev.get("expect"):          # when it was written: before the readout = pre-registered
                     it["expect_day"] = ev.get("day") or str(ev.get("at") or "")[:10]
             elif op == "readout":
@@ -6824,10 +6840,15 @@ def registry_ingest(day: date, items: list, first_time=None) -> dict:
         if v is not None and v not in CHANGE_VERDICTS:
             res["rejected"].append({"keys": keys, "why": "verdict must be one of " + ", ".join(CHANGE_VERDICTS)})
             continue
-        if sc is not None or met or c.get("expect"):
+        eu = usd_day(c.get("expect_usd_day"))
+        if c.get("expect_usd_day") is not None and eu is None:
+            res["rejected"].append({"keys": keys, "why": "expect_usd_day must be a number ($/day)"})
+            continue
+        if sc is not None or met or c.get("expect") or eu is not None:
             for k in keys:
-                registry_append({"op": "scope", "key": k, "scope": sc or st[k].get("scope"), "metric": met,
-                                 "expect": str(c.get("expect") or "")[:300] or None, "by": "review", "day": iso})
+                registry_append(dict({"op": "scope", "key": k, "scope": sc or st[k].get("scope"), "metric": met,
+                                      "expect": str(c.get("expect") or "")[:300] or None},
+                                     **({"expect_usd_day": eu} if eu is not None else {}), by="review", day=iso))
             res["scoped"] += keys
         if v is not None:
             for k in keys:
@@ -9291,13 +9312,37 @@ def render_allocation(al: dict, a) -> None:
               f"x{_fmt(ca[0])} / x{_fmt(ca[1])} | {rec} |")
     props = al.get("proposals") or []
     a(f"PROPOSALS (p10 gain above zero, p50 at least {usd(ru.get('min_gain'))}/day, {ru.get('min_days')}+ days of "
-      f"data, no registered change in the last {ru.get('recent_days')} days):")
+      f"data, no registered change in the last {ru.get('recent_days')} days"
+      + (", or an add whose family's changes each have an expected move on file under its p10" if ru.get("holdout")
+         else "") + "):")
     if not props:
         a("- none clears the bar today")
     for p in props:
         a(f"- {p['kind'].upper()} {p['family']} x{_fmt(p['k'])} ({usd(p.get('capital'))} resting a day): "
           f"net {usd(p['p50'])}/day [{usd(p['p10'])}, {usd(p['p90'])}], P(gain) {_fmt(p.get('p_gain'), 2)}; "
-          f"net per $1k now {_fmt(p.get('net_per_1k'))}, t {_fmt(p.get('t'))}.")
+          f"net per $1k now {_fmt(p.get('net_per_1k'))}, t {_fmt(p.get('t'))}."
+          + (" Beside the family's changes in the last 7 days, each expected to move it less than this add's p10: "
+             + "; ".join(f"{c.get('key')} ({c.get('day')}, {usd(c.get('expect_usd_day'), False)}/day expected)"
+                         for c in p["beside"]) if p.get("beside") else ""))
+    hos = al.get("holdouts") or []
+    if hos:
+        a(f"ADD HOLDOUTS (R-261205-10: an add that clears the bar on a family a registered change touched in the "
+          f"last {ru.get('recent_days')} days, with no expected move on file under its p10 for each). Half the "
+          "family's series take the step and half stay as they are; both halves carry the changes, so the "
+          "difference in net per $1k resting between them is the step's alone (MODELLED below; the holdout "
+          "measures it):")
+        for h in hos:
+            fam = h["family"]
+            a(f"- HOLDOUT {fam} x{_fmt(h['k'])} on half its series for {h.get('read_days')} days: a series steps "
+              f"when sha256(\"{h.get('salt')}:{fam}:<series>\")'s first byte is odd (imm_allocation.holdout_arm; "
+              f"the bot's size split test hashes the same way with IMM_SIZE_TEST_SALT=\"{h.get('salt')}:{fam}\", "
+              "but it is book-wide today, so running this needs a family filter). Metric: net per $1k resting a "
+              "day, the step half minus the hold half. The whole step models net "
+              f"{usd(h['p50'])}/day [{usd(h['p10'])}, {usd(h['p90'])}], P(gain) {_fmt(h.get('p_gain'), 2)}; the step "
+              f"half rests about {usd(h.get('arm_capital'))} more a day. Both halves carry "
+              f"{len(h.get('carries') or [])} change(s) ({', '.join((h.get('carries') or [])[:6])}"
+              + (" ..." if len(h.get("carries") or []) > 6 else "")
+              + f"); {len(h.get('unknown') or [])} with no expected move on file under the p10.")
     ex = al.get("experiment")
     if ex:
         a(f"ADD EXPERIMENT (no add clears the bar; the best-measured family): {ex['family']} x{_fmt(ex['k'])} "
@@ -10071,10 +10116,14 @@ def _changes_cli(a, ap) -> int:
             sc, why = clean_scope(raw)
             if sc is None:
                 ap.error(why)
-        if sc is None and not a.metric and not a.expect:
-            ap.error("changes scope needs a scope flag, --metric or --expect")
-        registry_append({"op": "scope", "key": k, "scope": sc or it.get("scope"), "metric": a.metric,
-                         "expect": a.expect, "by": a.by, "day": day.isoformat()})
+        eu = usd_day(a.expect_usd_day)
+        if a.expect_usd_day is not None and eu is None:
+            ap.error("--expect-usd-day must be a finite number ($/day)")
+        if sc is None and not a.metric and not a.expect and eu is None:
+            ap.error("changes scope needs a scope flag, --metric, --expect or --expect-usd-day")
+        registry_append(dict({"op": "scope", "key": k, "scope": sc or it.get("scope"), "metric": a.metric,
+                              "expect": a.expect}, **({"expect_usd_day": eu} if eu is not None else {}),
+                             by=a.by, day=day.isoformat()))
     print(f"{a.action}: {k}")
     return 0
 
@@ -10117,6 +10166,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ch.add_argument("--" + f)
     ch.add_argument("--book", action="store_true")
     ch.add_argument("--metric", choices=CHANGE_METRICS)
+    ch.add_argument("--expect-usd-day", type=float, help="the change's expected move, net $/day (section 14)")
     pp = sub.add_parser("put", help="write findings.json or review.md from stdin into the day's folder; "
                                     "prints the plan checks on what it wrote")
     pp.add_argument("name", choices=PUT_NAMES)

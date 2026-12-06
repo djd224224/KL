@@ -45,11 +45,28 @@ section measures both and proposes only what clears the bar:
      in net $ a day.
 
 PROPOSALS (at most MAX_PROPOSALS): a CUT or an ADD whose p10 gain is above
-zero and whose p50 is MIN_GAIN $/day or more, on a family that no
-registered change touched in the last RECENT_DAYS (such a family waits for
-that change's readout). Where no add qualifies, the best-measured family
-(net per $1k p10 above zero, t >= EXP_MIN_T) is offered as an add
-EXPERIMENT: an EXP_STEP step, pre-registered, read out at 7 days.
+zero and whose p50 is MIN_GAIN $/day or more, on a family with 10+ days of
+data that no registered change touched in the last RECENT_DAYS. Where no add
+qualifies, the best-measured family (net per $1k p10 above zero, t >=
+EXP_MIN_T) is offered as an add EXPERIMENT: an EXP_STEP step,
+pre-registered, read out at 7 days.
+
+A FAMILY THAT CHANGED in the last RECENT_DAYS (review R-261205-10, Jack
+2026-12-06: "do ... R-261205-10 (what is it changing?)"). Until 12/06 it could
+only WAIT for that change's readout, and on 12/05 11 of the 14 families --
+99.3% of resting -- carried one. Every add that cleared the bar waited: Econ &
+rates and Rotten Tomatoes ($33-49/day, modelled) in all 10 runs from 11/26 to
+12/05. Now an add that clears the bar there is:
+  (a) a PROPOSAL as usual when every one of those changes has an expected move
+      on file (the registry's expect_usd_day, net $/day) under the add's p10,
+      the card naming each: the add gains even if each change moved the
+      family by all it was expected to;
+  (b) otherwise an ADD HOLDOUT: half the family's series (a stable hash,
+      holdout_arm) take the step and the other half stay as they are, so both
+      halves carry the recent changes and the difference in net per $1k
+      between them measures the step alone.
+A cut on a family that changed still waits. IMM_REVIEW_ALLOC_HOLDOUT=0 turns
+(a) and (b) off: the 7-day freeze as before.
 
 Every run appends what it proposed to moat/allocation.jsonl (kept forever,
 once a day; a "none" row when nothing clears the bar). The review files the
@@ -64,6 +81,7 @@ IMM_REVIEW_ALLOCATION=0 turns the section off. Read-only on the bot.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -98,6 +116,9 @@ MIN_GAIN = 5.0                # $/day
 MAX_PROPOSALS = 3
 RECENT_DAYS = 7
 ALLOC_LOG = "allocation.jsonl"
+HOLDOUT = os.environ.get("IMM_REVIEW_ALLOC_HOLDOUT", "1") != "0"
+HOLDOUT_SALT = "alloc-holdout"      # an arm is sha256("<salt>:<family>:<series>")[0] odd: the step
+HOLDOUT_DAYS = 7                    # read out like any registered change
 
 
 # ---------------------------------------------------------------------------
@@ -316,11 +337,13 @@ def gain(rew: float, pnl: float, share: Optional[float], k: float, c_rew: float,
 
 
 def recent_changes(day: date) -> Dict[str, List[dict]]:
-    """{family: [{"day", "key", "subject"}]}: registered changes that went live
-    in the RECENT_DAYS ET days to `day` and name the family or its series
-    (a83dab0, the 11/25 Carbon Arc unwinds, is scoped by family). Book-wide
-    changes are not counted: one lands almost every day, and counting them
-    would hold every family forever."""
+    """{family: [{"day", "key", "subject", "expect_usd_day"}]}: registered
+    changes that went live in the RECENT_DAYS ET days to `day` and name the
+    family or its series (a83dab0, the 11/25 Carbon Arc unwinds, is scoped by
+    family). Book-wide changes are not counted: one lands almost every day,
+    and counting them would hold every family forever. expect_usd_day is the
+    change's expected move in net $/day as its scope row gives it (None when
+    none does: the prose "expect" is not read for a number)."""
     s, _ = rv.et_bounds(day - timedelta(days=RECENT_DAYS - 1))
     _, e = rv.et_bounds(day)
     reg: Dict[str, dict] = {}
@@ -332,8 +355,11 @@ def recent_changes(day: date) -> Dict[str, List[dict]]:
             reg[k] = dict(r)
         elif k in reg and r.get("op") == "live" and r.get("live_at") is not None:
             reg[k]["live_at"] = r["live_at"]
-        elif k in reg and r.get("op") == "scope" and isinstance(r.get("scope"), dict):
-            reg[k]["scope"] = r["scope"]
+        elif k in reg and r.get("op") == "scope":
+            if isinstance(r.get("scope"), dict):
+                reg[k]["scope"] = r["scope"]
+            if rv.usd_day(r.get("expect_usd_day")) is not None:
+                reg[k]["expect_usd_day"] = rv.usd_day(r["expect_usd_day"])
     out: Dict[str, List[dict]] = defaultdict(list)
     for k, r in reg.items():
         ts = r.get("live_at")
@@ -343,8 +369,42 @@ def recent_changes(day: date) -> Dict[str, List[dict]]:
         fams = {rv.family_of(x)[0] for x in (sc.get("series") or [])} | {str(x) for x in (sc.get("families") or [])}
         for f in sorted(fams):
             out[f].append({"day": datetime.fromtimestamp(rv._f(ts), rv.ET).date().isoformat(), "key": k,
-                           "subject": str(r.get("subject") or "")[:110]})
+                           "subject": str(r.get("subject") or "")[:110],
+                           "expect_usd_day": rv.usd_day(r.get("expect_usd_day"))})
     return dict(out)
+
+
+def holdout_arm(family: str, series: str) -> str:
+    """"step" or "hold": a series' arm in an ADD HOLDOUT on its family, fixed by
+    a hash (the bot's size split test, size_test_arm, splits the same way)."""
+    return ("step" if hashlib.sha256(f"{HOLDOUT_SALT}:{family}:{series}".encode()).digest()[0] % 2
+            else "hold")
+
+
+def gate(cands: List[dict]) -> Tuple[List[dict], List[dict], List[dict]]:
+    """(proposals, holdouts, waits) from the candidates that clear the bar
+    (R-261205-10; see the module doc): a family no change touched in
+    RECENT_DAYS is proposed; an add on one that changed is proposed when
+    every change has an expected move under its p10, else held out; the rest
+    wait. All proposals then holdouts, best p50 first."""
+    props, holdouts, waits = [], [], []
+    for c in cands:
+        if not c["recent"]:
+            props.append(c)
+        elif not HOLDOUT or c["kind"] != "add":
+            waits.append(c)
+        else:
+            open_ = [r for r in c["recent"]
+                     if r.get("expect_usd_day") is None or r["expect_usd_day"] >= c["p10"]]
+            if not open_:
+                props.append(dict(c, beside=c["recent"]))
+            else:
+                holdouts.append(dict(c, kind="holdout", salt=HOLDOUT_SALT, read_days=HOLDOUT_DAYS,
+                                     arm_capital=round(c["capital"] / 2, 0),
+                                     carries=[r["key"] for r in c["recent"]],
+                                     unknown=[r["key"] for r in open_]))
+    best = lambda xs: sorted(xs, key=lambda c: -c["p50"])[:MAX_PROPOSALS]    # noqa: E731
+    return best(props), best(holdouts), waits
 
 
 def _pct(xs: List[float], q: float) -> float:
@@ -414,8 +474,7 @@ def sec_allocation(day: date, log: bool = True) -> dict:
                               "net_per_1k": st["net_per_1k"], "t": st["t"], "share": st["share"],
                               "days": st["days"], "recent": row["recent"],
                               "cal": {"rew": cal_pt[kind][f][0], "pnl": cal_pt[kind][f][1]}})
-    waits = [c for c in cands if c["recent"]]
-    props = sorted((c for c in cands if not c["recent"]), key=lambda c: -c["p50"])[:MAX_PROPOSALS]
+    props, holdouts, waits = gate(cands)
     experiment = None
     if not any(p["kind"] == "add" for p in props):
         best = [r for r in rows if r["days"] >= MIN_DAYS and not r["recent"] and r.get("net_per_1k_q")
@@ -437,9 +496,11 @@ def sec_allocation(day: date, log: bool = True) -> dict:
                     "rew_per_1k": (1000.0 * tot["rew"] / tot["rest"] if tot["rest"] > 0 else None)},
            "track": {"adds": adds, "cuts": cuts, "moves": len(moves)},
            "steps": {"cut": STEP_DOWN, "add": STEP_UP, "experiment": EXP_STEP},
-           "families": rows[:20], "proposals": props, "experiment": experiment, "waits": waits[:6],
+           "families": rows[:20], "proposals": props, "holdouts": holdouts, "experiment": experiment,
+           "waits": waits[:6],
            "rules": {"min_gain": MIN_GAIN, "recent_days": RECENT_DAYS, "min_days": MIN_DAYS,
-                     "move_min": MOVE_MIN, "supply_band": list(SUPPLY_BAND)}}
+                     "move_min": MOVE_MIN, "supply_band": list(SUPPLY_BAND), "holdout": HOLDOUT,
+                     "holdout_days": HOLDOUT_DAYS}}
     out["logged"] = log_day(day, out) if log else 0
     return out
 
@@ -453,7 +514,8 @@ def log_day(day: date, sec: dict) -> int:
         return 0
     book = {k: {x: sec["track"][k].get(x) for x in ("n", "calibrated", "pool_rew", "pool_pnl", "marginal_per_1k")}
             for k in ("adds", "cuts")}
-    rows = [dict({k: v for k, v in p.items() if k != "recent"}, day=iso, book_cal=book) for p in sec["proposals"]]
+    rows = [dict({k: v for k, v in p.items() if k != "recent"}, day=iso, book_cal=book)
+            for p in list(sec["proposals"]) + list(sec.get("holdouts") or [])]
     if sec.get("experiment"):
         rows.append(dict(sec["experiment"], day=iso, book_cal=book))
     if not rows:

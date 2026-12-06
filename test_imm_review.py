@@ -1868,6 +1868,28 @@ class RegistryTests(Base):
         self.assertFalse(rv._registry_due(it, self.S + timedelta(days=13)))
         self.assertTrue(rv._registry_due(it, self.S + timedelta(days=14)))
 
+    def test_an_expected_move_in_dollars_is_kept_for_section_14(self):
+        # R-261205-10: the allocation gate reads this number, never the prose
+        self._seed()
+        self._sec()
+        res = rv.registry_ingest(self.S, [{"sha": self.k1, "expect": "KXAA net up ~$20/day", "expect_usd_day": 20},
+                                          {"sha": self.k3, "expect_usd_day": "about 20"}])
+        self.assertEqual(res["scoped"], [self.k1])
+        self.assertEqual([r["why"] for r in res["rejected"]], ["expect_usd_day must be a number ($/day)"])
+        st = rv.registry_state()
+        self.assertEqual((st[self.k1]["expect_usd_day"], st[self.k1]["expect"]), (20.0, "KXAA net up ~$20/day"))
+        self.assertNotIn("expect_usd_day", st[self.k3])
+        # a later scope with no number keeps it; the CLI writes one, a size either way
+        rv.registry_ingest(self.S, [{"sha": self.k1, "metric": "rew"}])
+        self.assertEqual(rv.registry_state()[self.k1]["expect_usd_day"], 20.0)
+        self.assertEqual(rv.main(["changes", "scope", self.k3, "--expect-usd-day", "-7.5"]), 0)
+        self.assertEqual(rv.registry_state()[self.k3]["expect_usd_day"], 7.5)
+        for bad in (["--expect-usd-day", "nan"], []):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                rv.main(["changes", "scope", self.k3] + bad)
+        self.assertEqual((rv.usd_day(True), rv.usd_day("x"), rv.usd_day(float("inf")), rv.usd_day("-3.456")),
+                         (None, None, None, 3.46))
+
     def test_confounds_and_early_warning(self):
         self._seed()
         # a second change on KXAA three days after the first, and one that is crashing now

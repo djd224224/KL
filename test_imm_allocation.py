@@ -2,6 +2,7 @@
 size goes). A synthetic moat (family_daily.csv) and change registry
 (changes.jsonl) in a temp dir; nothing reads or writes the live tree."""
 
+import hashlib
 import json
 import os
 import random
@@ -163,7 +164,7 @@ class SectionTests(Base):
         "Steady": (30.0, -5.0, 20000.0, 3.0, 30, None),     # a cut loses money: nothing to do
     }
 
-    def setup_book(self):
+    def setup_book(self, extra=()):
         self.family_daily(self.FAMS)
         self.history([{"op": "register", "key": "rec1", "subject": "imm: Recent family re-tuned",
                        "scope": {"basis": "family in the subject", "families": ["Recent"]},
@@ -172,7 +173,106 @@ class SectionTests(Base):
                        "scope": {"families": ["Losers"]}, "live_at": et_noon(DAY - timedelta(days=20))},
                       {"op": "register", "key": "book1", "subject": "imm: a book-wide change",
                        "scope": {"basis": "names no series, wave or family"},
-                       "live_at": et_noon(DAY - timedelta(days=1))}])
+                       "live_at": et_noon(DAY - timedelta(days=1))}] + list(extra))
+
+    @staticmethod
+    def star_change(expect=None):
+        """A change to Stars (whose add clears the bar) live 2 days ago; `expect`
+        its expected move in net $/day, on a scope row the review wrote."""
+        rows = [{"op": "register", "key": "star1", "subject": "imm: Stars re-tuned",
+                 "scope": {"families": ["Stars"]}, "live_at": et_noon(DAY - timedelta(days=2))}]
+        if expect is not None:
+            rows.append({"op": "scope", "key": "star1", "scope": {"families": ["Stars"]}, "metric": "net",
+                         "expect": "Stars net moves a little", "expect_usd_day": expect, "by": "review",
+                         "day": (DAY - timedelta(days=2)).isoformat()})
+        return rows
+
+    def test_an_add_on_a_changed_family_is_a_holdout_and_a_cut_there_still_waits(self):
+        # R-261205-10: on 12/05 11 of 14 families (99.3% of resting) carried a change,
+        # and every add that cleared the bar waited
+        self.setup_book(self.star_change())
+        sec = al.sec_allocation(DAY)
+        self.assertEqual([(p["kind"], p["family"]) for p in sec["proposals"]], [("cut", "Losers")])
+        self.assertEqual([(w["kind"], w["family"]) for w in sec["waits"]], [("cut", "Recent")])
+        h, = sec["holdouts"]
+        self.assertEqual((h["kind"], h["family"], h["k"], h["salt"], h["read_days"]),
+                         ("holdout", "Stars", round(al.STEP_UP, 3), al.HOLDOUT_SALT, al.HOLDOUT_DAYS))
+        self.assertGreater(h["p10"], 0)
+        self.assertEqual((h["carries"], h["unknown"]), (["star1"], ["star1"]))
+        self.assertEqual(h["arm_capital"], round(h["capital"] / 2, 0))
+        self.assertTrue(sec["rules"]["holdout"])
+        # the add experiment still comes from a family no change touched
+        self.assertEqual(sec["experiment"]["family"], "Steady")
+        rows = list(rv._iter_jsonl(os.path.join(rv.MOAT_DIR, al.ALLOC_LOG)))
+        self.assertEqual([(r["kind"], r["family"]) for r in rows],
+                         [("cut", "Losers"), ("holdout", "Stars"), ("experiment", "Steady")])
+        self.assertEqual((rows[1]["carries"], rows[1]["salt"]), (["star1"], al.HOLDOUT_SALT))
+        self.assertNotIn("recent", rows[1])
+
+    def test_an_expected_move_under_the_adds_p10_makes_it_a_plain_proposal(self):
+        self.setup_book(self.star_change(expect=-0.5))            # a size, either way
+        sec = al.sec_allocation(DAY, log=False)
+        props = {p["family"]: p for p in sec["proposals"]}
+        self.assertEqual([p["family"] for p in sec["proposals"]], ["Stars", "Losers"])
+        self.assertEqual((sec["holdouts"], sec["experiment"]), ([], None))
+        self.assertEqual([(c["key"], c["expect_usd_day"]) for c in props["Stars"]["beside"]], [("star1", 0.5)])
+        L = []
+        rv.render_allocation(sec, L.append)
+        self.assertIn("Beside the family's changes in the last 7 days, each expected to move it less than this "
+                      "add's p10: star1 (2026-11-23, $0.50/day expected)", "\n".join(L))
+        # a change expected to move the family by the add's p10 or more could be all of its gain
+        p10 = props["Stars"]["p10"]
+        self.setup_book(self.star_change(expect=p10))
+        self.assertEqual([h["family"] for h in al.sec_allocation(DAY, log=False)["holdouts"]], ["Stars"])
+        # a later scope row with no number keeps the one on file; a value that is not a number is not read
+        self.setup_book(self.star_change(expect=0.5) + [{"op": "scope", "key": "star1", "metric": "rew"},
+                                                         {"op": "scope", "key": "star1", "expect_usd_day": "lots"}])
+        self.assertEqual(al.recent_changes(DAY)["Stars"][0]["expect_usd_day"], 0.5)
+        # IMM_REVIEW_ALLOC_HOLDOUT=0: both off, the 7-day freeze as before
+        with mock.patch.object(al, "HOLDOUT", False):
+            sec = al.sec_allocation(DAY, log=False)
+        self.assertEqual(sorted((w["kind"], w["family"]) for w in sec["waits"]), [("add", "Stars"), ("cut", "Recent")])
+        self.assertEqual(([p["family"] for p in sec["proposals"]], sec["holdouts"]), (["Losers"], []))
+        L = []
+        rv.render_allocation(sec, L.append)
+        self.assertNotIn("an expected move on file", "\n".join(L))
+        self.assertNotIn("ADD HOLDOUTS", "\n".join(L))
+
+    def test_a_holdout_splits_series_as_the_bots_size_test_does(self):
+        arms = [al.holdout_arm("Stars", f"KXS{i}") for i in range(400)]
+        self.assertEqual(arms, [al.holdout_arm("Stars", f"KXS{i}") for i in range(400)])     # fixed
+        self.assertTrue(160 <= arms.count("step") <= 240, arms.count("step"))
+        # incentive_mm.size_test_arm with IMM_SIZE_TEST_SALT="alloc-holdout:<family>": the hash's
+        # first byte, odd = the test half
+        for s in ("KXS0", "KXS1", "KXS2", "KXS3"):
+            b = hashlib.sha256(f"alloc-holdout:Stars:{s}".encode()).digest()[0]
+            self.assertEqual(al.holdout_arm("Stars", s), "step" if b % 2 else "hold")
+        self.assertNotEqual(arms, [al.holdout_arm("Losers", f"KXS{i}") for i in range(400)])
+
+    def test_render_and_chip_of_a_holdout(self):
+        self.setup_book(self.star_change())
+        sec = al.sec_allocation(DAY, log=False)
+        L = []
+        rv.render_allocation(sec, L.append)
+        text = "\n".join(L)
+        for s in ("or an add whose family's changes each have an expected move on file under its p10",
+                  "ADD HOLDOUTS (R-261205-10", "- HOLDOUT Stars x1.50 on half its series for 7 days",
+                  'sha256("alloc-holdout:Stars:<series>")', 'IMM_SIZE_TEST_SALT="alloc-holdout:Stars"',
+                  "needs a family filter", "the step half minus the hold half",
+                  "Both halves carry 1 change(s) (star1); 1 with no expected move on file under the p10."):
+            self.assertIn(s, text)
+        chips = dict(sr.health_checks({"allocation": sec}))
+        mv = [c for c in chips if c.startswith("Allocation: 1 move, +$")]
+        self.assertEqual(len(mv), 1)
+        self.assertTrue(mv[0].endswith("/day modelled; 1 add holdout"), mv[0])
+        self.assertEqual(chips[mv[0]], "green")
+        only = [(c, k) for c, k in sr.health_checks({"allocation": dict(sec, proposals=[])})
+                if c.startswith("Allocation")]
+        self.assertEqual(len(only), 1)
+        self.assertTrue(only[0][0].startswith("Allocation: no plain move; 1 add holdout (Stars first, the whole "
+                                              "step +$"), only[0])
+        self.assertTrue(only[0][0].endswith("/day modelled); Steady add experiment"), only[0])
+        self.assertEqual(only[0][1], "gray")
 
     def test_moves_use_each_familys_calibration_and_a_changed_family_waits(self):
         self.setup_book()
