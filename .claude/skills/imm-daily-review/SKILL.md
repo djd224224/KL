@@ -1,7 +1,7 @@
 ---
 name: imm-daily-review
 description: >-
-  Daily holistic review of the IMM (incentive_mm.py, Jack's Kalshi liquidity-rewards market maker): the prior ET day's risk-adjusted performance, losses and adverse selection, paying markets it should have quoted, trading ideas from the data (like the MLB nights pilot: a pool the bot skips, quoted only in the window its news avoids), bugs and errors anywhere in the system, data and logging gaps, and whether past fixes worked. It writes one morning email with at most three decisions for Jack and keeps a ledger that remembers every finding and re-measures every shipped fix. Runs unattended at 04:30 ET (Task Scheduler "KL imm daily-review" -> run_imm_daily_review.ps1). Use when Jack asks for the daily or morning review, "review yesterday", "how did the IMM do", "what did the review find", to re-run it for a day, about the ledger ("what's open", "status of R-..."), or to carry out an approved finding ("do R-261125-02", "/imm-daily-review apply R-...").
+  Daily holistic review of the IMM (incentive_mm.py, Jack's Kalshi liquidity-rewards market maker): the prior ET day's risk-adjusted performance, losses and adverse selection, paying markets it should have quoted, trading ideas from the data (like the MLB nights pilot: a pool the bot skips, quoted only in the window its news avoids), bugs and errors anywhere in the system, data and logging gaps, and whether past fixes worked. Every run also reviews the whole firm's gap to Jack's north star (100x profit, robust risk, a bulletproof system) and sets the day's steps toward it. It writes one morning email with at most three decisions for Jack and keeps a ledger that remembers every finding and re-measures every shipped fix. Runs unattended at 04:30 ET (Task Scheduler "KL imm daily-review" -> run_imm_daily_review.ps1). Use when Jack asks for the daily or morning review, "review yesterday", "how did the IMM do", "what did the review find", to re-run it for a day, about the ledger ("what's open", "status of R-..."), or to carry out an approved finding ("do R-261125-02", "/imm-daily-review apply R-...").
 ---
 
 # IMM daily review
@@ -21,6 +21,8 @@ Jack 2026-11-25: "create a skill that on a daily basis goes through IMM bot in i
 - a "no effect" states the smallest move the test could have seen, so it reads "can't tell below $X/day" rather than "no effect";
 - expectations are written when a change goes live, before anyone sees its numbers;
 - where before/after can't settle a question that matters, the answer is a randomized holdout, not a longer stare at the same data.
+
+**And every run reviews the gap to the north star** (Jack 2026-12-06: "i want to build the next great trading firm, 100x'ing my current profit with robust risk controls and a bulletproof system to support it ... there should be daily progress and the daily review should be the place that you holistically review the gap between now and the ideal and suggest improvements"). The north star is the whole firm, every bot and account, not the IMM alone. Step 2b reads evidence section 0b, judges the gap workstream by workstream and sets the day's steps. The steps go in findings.json `northstar`, and their block leads the email under the flags.
 
 The pieces: `imm_review.py` collects the evidence and holds the ledger (no judgment, no model). This skill judges and writes. `send_imm_review.py` sends. `run_imm_daily_review.ps1` runs the three every morning. Jack's choices on 11/25: fixes go to him as plans that he approves with one text ("Plan + your yes"); the email lands around 06:30 ET beside the existing IMM emails; after two weeks (from 12/09) the review proposes which of those to retire.
 
@@ -96,6 +98,37 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 - Run `python imm_review.py ledger list` and `python imm_review.py ledger due --day D`.
 - Read the last 60 lines of `run-logs/incentive-mm/daily_review/lessons.md` and all of `daily_review/moat/playbook.md` (rules that verified; apply them).
 - Read "Standing decisions" in `history.md` beside this file. Never re-suggest something Jack rejected unless the facts changed, and say what changed.
+
+**Step 2b. The north star** (Jack 2026-12-06; above). Read evidence section 0b, then judge the whole firm's gap to the ideal, one workstream at a time.
+- **The numbers are the firm's.** They come from the portfolio digest's 07:00 ET rows: every account, on Kalshi's own valuation, with deposits netted.
+  - The IMM is one engine among several. Section 0b sets its 30 days beside the firm's.
+  - The multiple is the 30-day run-rate over the baseline in `moat/northstar.json`; the target is 100x.
+  - Read the multiple on a log scale: each doubling is about 15% of the way.
+- **Profit bought with blow-up risk doesn't count.** Read the risk line (drawdown from the peak, worst day, days green) and the capital line before the run-rate, and say what changed against the last 30 days.
+- **The plan lives in `daily_review/moat/northstar.json`:** the baseline, the target, and each workstream's ideal, where it is now, its metric and its milestones in order.
+  - The file is private, like everything under run-logs.
+  - Never copy its numbers into a tracked file: the repo is public.
+- **Judge each workstream against its ideal.** Name the one that binds the 100x most now, and say what would move it.
+  - Prefer work that raises the ceiling over polishing what is capped: new edge, capacity, capital efficiency, and automation that frees Jack's time.
+  - Never trade risk controls or reliability for speed.
+- **Set 1-3 steps a day** in findings.json `northstar` (section 4). Each step:
+  - can be done in a day or less, by a Claude session on Jack's text, or by Jack where only he can act (money, keys, accounts, the repo's visibility);
+  - names its workstream and milestone;
+  - names the metric that will show it worked;
+  - states its impact as $/day with the basis (most are MODELLED: say so), or as what it unblocks.
+
+  A step that changes a bot follows the plan rules of any finding (section 4): files, tests, kill switch, revert, rollout. Every step waits on Jack's yes. Nothing runs without it.
+- **Check the steps the day before set, and every open one.** Section 0b lists them with their status. Say plainly which moved, which didn't, and why.
+  - When section 0b says **"No step forward for N days"**, the north-star section opens with that sentence and the reason. Don't bury it.
+  - A step waiting 3+ days for Jack's yes stays one line in the block's backlog. Don't re-propose it as new.
+- **Move the milestones, only on evidence,** in findings.json `northstar_milestones` (section 4):
+  - `in_progress` when work has started;
+  - `done` when its metric reads done, citing the sha or the readout;
+  - `blocked`, with what it needs;
+  - a new milestone when the map was missing a step.
+
+  Restate a workstream's `now` when it changed.
+- **Sundays:** re-read the whole map against the month's numbers. Are the workstreams still the right ones? Is the binding constraint still the same one? A change to the map itself is a `northstar` step for Jack.
 
 **Step 3. How the day went.**
 - Compare D with the 7-day and 30-day averages.
@@ -402,12 +435,12 @@ Give each the finding or lesson it guards (`why`). A FIRING watch is evidence li
 
 **Step 9. Prioritise.**
 - Score = expected $/day (risk-adjusted, after the realisation factor) x confidence. P0/P1 ops go first.
-- **Decisions for Jack: 3 at most.** Only what needs him: code or config changes, pushes, policy, money. Step 8's `compound` answers and step 5b's `ideas` sit outside the 3, each in its own block (ideas: no cap since 2026-11-30, Jack: "yes the review email should allow unlimited ideas").
+- **Decisions for Jack: 3 at most.** Only what needs him: code or config changes, pushes, policy, money. Step 8's `compound` answers, step 5b's `ideas` and step 2b's `northstar` steps sit outside the 3, each in its own block (ideas: no cap since 2026-11-30, Jack: "yes the review email should allow unlimited ideas").
 - A finding already in the ledger does not get repeated in the body. It reappears only if its severity rose, or as one line in "Still waiting on you" once it has waited 3+ days.
 - Everything else goes in the ledger only.
 
 **Step 10. Write and ingest.**
-1. Write findings.json (section 4) with `python imm_review.py put findings.json --day D` (a heredoc on stdin; it refuses anything that is not a JSON object). Every finding you raised or re-confirmed today goes in, decisions and FYIs alike, and so do the step 8 answers (`compound`) and any watches.
+1. Write findings.json (section 4) with `python imm_review.py put findings.json --day D` (a heredoc on stdin; it refuses anything that is not a JSON object). Every finding you raised or re-confirmed today goes in, decisions and FYIs alike. So do the step 8 answers (`compound`), the step 2b steps and milestone moves (`northstar`, `northstar_milestones`) and any watches.
    - `put` then prints a `PLAN CHECK <fingerprint> [<check id>]: ...` line for each way a plan would go wrong against the code (section 4, "Check the plan against the code"). Answer every one before you ingest: fix the plan and put again, or add `"checks_ok": {"<check id>": "why it does not apply"}` to that plan. One left unanswered shows in amber on its card in the email.
 2. Run `python imm_review.py ledger ingest --day D`. It prints `ids: {fingerprint: id}` and the watches it added, updated, retired or rejected. A rejected watch says why: fix it and ingest again (ingest is idempotent per fingerprint and per watch spec).
 3. Write review.md (section 5) with `python imm_review.py put review.md --day D`. Put `[[fp:<fingerprint>]]` wherever an id belongs; the sender substitutes it.
@@ -530,6 +563,17 @@ Finding-level extras: `"recheck_on": "2026-12-02"` on any finding that promises 
 
 **`ideas`** (step 5b) take the same fields as a finding. Ingest makes each a ledger item of kind `idea` that waits on Jack's yes (`decision_needed` defaults to true). Their block in the email, "Trading ideas", sits under the decision cards and is never one of the 3. Write `email.fix` as the pilot in one sentence and `email.value` as the floor-checked modelled net over what is left of the program.
 
+**`northstar`** (step 2b) take the same fields as a finding, plus `workstream` (an id in moat/northstar.json) and `milestone` (its id, when the step moves one).
+- Ingest makes each a ledger item of kind `northstar` that waits on Jack's yes (`decision_needed` defaults to true).
+- Their cards sit in the north-star block at the top of the email, under the flags, and never take one of the 3.
+- Write `email.fix` as the step in one sentence. Write `email.value` as what it moves: "+$40/day (modelled)", "unblocks a second venue", "caps a bad day".
+
+**`northstar_milestones`** move the plan's milestones: `[{"workstream": "risk", "milestone": "R2", "status": "done", "note": "live in <sha>; the readout shows ..."}]`.
+- Statuses: todo, in_progress, done, blocked, dropped.
+- A new milestone also has `title`, and may have `due`.
+- An entry with `now` and no `milestone` restates the workstream's now.
+- Ingest writes moat/northstar.json and logs each move once to moat/northstar_log.jsonl. It rejects an unknown workstream, a bad status, or a new milestone without a title, and says why (`ledger ingest` prints them under `northstar`).
+
 **Watch types** (all read-only; paths are relative to `run-logs`; bounds are `min` and/or `max`; one watch looks at one ET day):
 
 | type | fields | value |
@@ -552,7 +596,7 @@ At most 5 new watches a run and 60 active. A missing input fires (the file is go
 
 Ingest rejects an unknown key or a bad verdict and says why. The same entry ingested twice is written once. By hand: `python imm_review.py changes list | show KEY | readout KEY | scope KEY --series A,B --metric pnl | verdict KEY worked --note "..." | skip KEY --note "..." | add SHA`.
 
-**The top of the email comes from this file:** your `verdict` under the big number, up to 3 "Needs your OK" cards from the decision_needed findings (most severe first), the "Changes measured at 7 days" block (evidence section 12's readouts with your `changes` verdicts and notes, so write each note for a phone: at most 220 characters), the "Trading ideas" block from `ideas` (with section 15's one-line count of what was tested), the "Making the review better" block from `compound` (with the review's score from evidence section 11), and the "Everything found today" table of all findings. A day with no `compound` entry shows an amber "did not answer its daily question" card. The rest of the body is review.md (section 5); the numbers, edge watch and health checks come from evidence.json.
+**The top of the email comes from this file:** your `verdict` under the big number; the north-star block under the flags (section 0b's numbers, review.md's "The north star" section and the `northstar` step cards); up to 3 "Needs your OK" cards from the decision_needed findings (most severe first), the "Changes measured at 7 days" block (evidence section 12's readouts with your `changes` verdicts and notes, so write each note for a phone: at most 220 characters), the "Trading ideas" block from `ideas` (with section 15's one-line count of what was tested), the "Making the review better" block from `compound` (with the review's score from evidence section 11), and the "Everything found today" table of all findings. A day with no `compound` entry shows an amber "did not answer its daily question" card. The rest of the body is review.md (section 5); the numbers, edge watch and health checks come from evidence.json.
 
 So write the short fields for a phone:
 - **`verdict`:** one or two plain sentences, at most 240 characters. How the day went in risk-adjusted terms, and the one thing that matters.
@@ -612,6 +656,9 @@ Plain Markdown: headings, pipe tables, bullets (nesting allowed), **bold**, *ita
 ```
 # <Day>: <one-line verdict>
 Two or three sentences: the risk-adjusted result against the 7d/30d norm, and the one thing that matters most today.
+
+## The north star
+Step 2b, in 4-8 bullets: the multiple and what moved it; the workstream that binds most and why; the steps the day before set (moved or not, and why); today's steps, a sentence each on why these. Open with "No step forward for N days" when section 0b says so. The email shows this section inside the north-star block at the top, under its numbers, so don't repeat them.
 
 ## Decisions for you
 1. **[[fp:<fingerprint>]] <headline>**
@@ -711,6 +758,8 @@ The email's numbers card comes from evidence.json, so don't paste the scorecard.
 7. Reply in 3 lines: what changed, where it is, when it is measured.
 
 An sms_inbox text "do R-..." reaches this mode through its PLAN + YES-code flow. The plan text to propose is the item's `plan`, plus steps 1-7.
+
+A `northstar` step (step 2b) is applied the same way. Its ship counts as the north star's step forward. In the reply, name the workstream and milestone it moves; the next review moves the milestone once its metric shows it.
 
 ## 9. Talking to Jack
 

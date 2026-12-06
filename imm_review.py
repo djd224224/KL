@@ -110,6 +110,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Paths (configure() re-derives them; tests point them at a temp dir)
 # ---------------------------------------------------------------------------
 LIVE_REPO = STATUS_DIR = REVIEW_DIR = DASH_DIR = CACHE_DIR = ARCHIVE_DIR = RUN_LOGS = MOAT_DIR = ""
+BALANCE_CSV = ""              # the portfolio digest's 07:00 ET firm rows (section 0b)
 
 
 MEMORY_DIR = ""
@@ -126,7 +127,7 @@ _BOOK_MEMO: dict = {}          # sec_books: the config timeline, the wave lists,
 def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None,
               repo: Optional[str] = None, memory_dir: Optional[str] = None) -> None:
     global LIVE_REPO, STATUS_DIR, REVIEW_DIR, DASH_DIR, CACHE_DIR, ARCHIVE_DIR, RUN_LOGS, MOAT_DIR, MEMORY_DIR
-    global _BOT_MODULES
+    global _BOT_MODULES, BALANCE_CSV
     _REG_DAYS.clear()
     _HOURLY_RUNS.clear()
     _SUPPLY_CACHE.clear()
@@ -147,6 +148,9 @@ def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None
     ARCHIVE_DIR = os.path.join(CACHE_DIR, "day_archive")
     RUN_LOGS = os.path.dirname(os.path.normpath(STATUS_DIR))
     MOAT_DIR = os.path.join(REVIEW_DIR, "moat")
+    # the whole firm's 07:00 ET rows, every account and engine (section 0b, the north star)
+    BALANCE_CSV = os.environ.get("IMM_REVIEW_BALANCE_CSV") or os.path.join(
+        LIVE_REPO, "portfolio_daily", "balance_history.csv")
 
 
 configure()
@@ -234,7 +238,10 @@ STATUSES = ("open", "proposed", "approved", "rejected", "deferred", "shipped", "
 TERMINAL = {"rejected", "verified", "closed", "fixed-elsewhere", "wontfix", "reverted", "false-positive"}
 # "allocation" (11/26): a size move from evidence section 14, so its realised /
 # predicted ratio is calibrated apart (review_calibration groups by kind)
-KINDS = ("bug", "ops", "data", "missed", "loss", "strategy", "experiment", "review", "allocation", "idea")
+# "northstar" (2026-12-06): a step toward the north star (section 0b), tied to a
+# workstream of moat/northstar.json; its own block in the email, never a card
+KINDS = ("bug", "ops", "data", "missed", "loss", "strategy", "experiment", "review", "allocation", "idea",
+         "northstar")
 
 
 # ---------------------------------------------------------------------------
@@ -4224,7 +4231,7 @@ def ledger_state() -> Dict[str, dict]:
                 it["seen_days"].append(d)
             it["last_seen"] = d
             for k in ("severity", "title", "summary", "impact", "evidence", "ask", "plan", "metric", "email",
-                      "recheck_on", "compound", "self_apply", "idea"):
+                      "recheck_on", "compound", "self_apply", "idea", "northstar", "workstream", "milestone"):
                 if ev.get(k):
                     it[k] = ev[k]
             if ev.get("status"):
@@ -4299,6 +4306,10 @@ def _clean_finding(f: dict) -> dict:
                 f["metric"].get("recheck_on") if isinstance(f.get("metric"), dict) else None)),
             "compound": bool(f.get("compound")),
             "idea": bool(f.get("idea")),
+            # a north-star step (section 0b): the workstream and milestone of moat/northstar.json it moves
+            "northstar": bool(f.get("northstar")),
+            "workstream": _slug(str(f.get("workstream") or ""))[:40] or None,
+            "milestone": str(f.get("milestone") or "").strip()[:40] or None,
             "self_apply": f.get("self_apply") if f.get("self_apply") in SELF_APPLY else None,
             "ledger_id": f.get("ledger_id")}
 
@@ -4338,6 +4349,23 @@ def _clean_idea(c: dict) -> dict:
     return c
 
 
+def _clean_northstar(c: dict) -> dict:
+    """findings.json "northstar": the day's steps toward the north star (Jack
+    2026-12-06: "work step-by-step to do it ... there should be daily
+    progress"). Each becomes a ledger item of kind northstar, tied to a
+    workstream (and a milestone) of moat/northstar.json. It waits on Jack's
+    yes like any plan (decision_needed defaults to true), but never takes one
+    of the 3 decision cards: the north-star block at the top lists them."""
+    c = dict(c)
+    c["kind"] = "northstar"
+    c["northstar"] = True
+    if not str(c.get("fingerprint") or ""):
+        c["fingerprint"] = "northstar-" + str(c.get("title") or "untitled")
+    if "decision_needed" not in c:
+        c["decision_needed"] = True
+    return c
+
+
 def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     iso = day.isoformat()
     path = path or os.path.join(REVIEW_DIR, iso, "findings.json")
@@ -4357,13 +4385,14 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     raws = [r for r in data.get("findings") or [] if isinstance(r, dict)]
     raws += [_clean_compound(c) for c in data.get("compound") or [] if isinstance(c, dict)]
     raws += [_clean_idea(c) for c in data.get("ideas") or [] if isinstance(c, dict)]
+    raws += [_clean_northstar(c) for c in data.get("northstar") or [] if isinstance(c, dict)]
+    optional = ("recheck_on", "compound", "self_apply", "idea", "northstar", "workstream", "milestone")
     for raw in raws:
         f = _clean_finding(raw)
         iid = f["ledger_id"] if f["ledger_id"] in items else by_fp.get(f["fingerprint"])
         body = {k: f[k] for k in ("kind", "severity", "fingerprint", "title", "summary",
-                                  "evidence", "impact", "ask", "plan", "metric", "email",
-                                  "recheck_on", "compound", "self_apply", "idea")
-                if f[k] not in (None, False) or k not in ("recheck_on", "compound", "self_apply", "idea")}
+                                  "evidence", "impact", "ask", "plan", "metric", "email") + optional
+                if f[k] not in (None, False) or k not in optional}
         if iid:
             it = items[iid]
             if iso not in (it.get("seen_days") or []):
@@ -4416,6 +4445,8 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     wres = watches_ingest(day, data.get("watches") or [], data.get("retire_watches") or [])
     # the change registry: scopes for what went live, skips, readout verdicts
     cres = registry_ingest(day, data.get("changes") or [], first_time)
+    # the north star's milestones moved (or added) in moat/northstar.json (section 0b)
+    nres = northstar_ingest(day, data.get("northstar_milestones") or [], first_time)
     lessons = [str(x).strip() for x in data.get("lessons") or [] if str(x).strip()]
     lessons = [l for l in lessons[:5] if first_time("lessons", l)]
     if lessons:
@@ -4438,6 +4469,9 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
                  "changes": {k: (list(dict.fromkeys(((prev.get("changes") or {}).get(k) or []) + cres[k]))
                                  if k != "rejected" else cres[k])
                              for k in ("scoped", "judged", "skipped", "rejected")},
+                 "northstar": {k: (list(dict.fromkeys(((prev.get("northstar") or {}).get(k) or []) + nres[k]))
+                                   if k != "rejected" else nres[k])
+                               for k in ("updated", "added", "rejected")},
                  "done": {k: sorted(v) for k, v in done.items()}})
     if rules:
         os.makedirs(MOAT_DIR, exist_ok=True)
@@ -4450,7 +4484,7 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
                 fh.write(f"- {iso} [{str(p.get('evidence') or '')[:40]}] "
                          f"{str(p.get('applies_to') or 'all')[:80]}: {str(p['rule']).strip()[:400]}\n")
     return {"created": created, "seen": seen, "evals": evals, "closes": closes, "ids": ids,
-            "watches": wres, "changes": cres}
+            "watches": wres, "changes": cres, "northstar": nres}
 
 
 def ledger_due(day: date) -> List[dict]:
@@ -8316,6 +8350,530 @@ def _ev_email(ev: dict, a) -> None:
             a(ln)
 
 
+# ---------------------------------------------------------------------------
+# 0b. The north star (Jack 2026-12-06)
+# ---------------------------------------------------------------------------
+# Jack 2026-12-06: "i want to build the next great trading firm, 100x'ing my
+# current profit with robust risk controls and a bulletproof system to support
+# it ... map out and understand what that will entail to go from my current
+# PnL and system to get to that. and work step-by-step to do it ... there
+# should be daily progress and the daily review should be the place that you
+# holistically review the gap between now and the ideal and suggest
+# improvements."
+#
+# This section measures the whole firm, not the IMM alone:
+# - every account and engine as the portfolio digest records them at 07:00 ET
+#   (balance_history.csv: Kalshi's own valuation of the positions, the perps,
+#   the numbered subaccounts; deposits and withdrawals netted);
+# - the plan in moat/northstar.json: the baseline, the target, and each
+#   workstream's ideal and milestones. It stays private like everything under
+#   run-logs, because the repo is public;
+# - the steps taken: ledger items of kind northstar, and milestone moves in
+#   moat/northstar_log.jsonl.
+# It judges nothing. The skill reads it, judges the gap by workstream and sets
+# the day's steps (step 2b). IMM_REVIEW_NORTHSTAR=0 turns it off.
+
+NORTHSTAR_TARGET = 100.0
+NORTHSTAR_BASELINE_DAY = "2026-12-06"     # the day Jack set it; moat/northstar.json may restate the baseline
+NORTHSTAR_WINDOW = 30                     # days in the run-rate the multiple is read on
+NORTHSTAR_STALL_DAYS = 2                  # this many days without a step forward is said plainly
+NORTHSTAR_MS_STATUSES = ("todo", "in_progress", "done", "blocked", "dropped")
+_FIRM_COLS = ("cash", "positions_value", "equity", "kalshi_positions_value", "perps_equity",
+              "unpaid_rewards_est", "subs_equity", "deposited", "withdrawn")
+
+
+def northstar_path() -> str:
+    return os.path.join(MOAT_DIR, "northstar.json")
+
+
+def northstar_log_path() -> str:
+    return os.path.join(MOAT_DIR, "northstar_log.jsonl")
+
+
+def _num_or_none(v) -> Optional[float]:
+    if v is None or str(v).strip() == "":
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def firm_rows(upto: Optional[str] = None) -> List[dict]:
+    """The portfolio digest's 07:00 ET rows dated <= upto, one a day (the last
+    one written wins). Each carries its account value and profit on the digest's
+    own definitions:
+    - account value = send_portfolio_digest.history_account_value: cash +
+      Kalshi's valuation of the positions + the perps + the numbered
+      subaccounts. Kalshi's valuation nets the collateral it released early,
+      which is already in the cash. A row from before Kalshi's column falls
+      back to `equity`. `equity` itself is cash + our marks, so it counts the
+      released collateral twice and is never the profit;
+    - profit = profit_series' realized line: account value - every dollar
+      deposited + every dollar withdrawn, on rows that record both totals
+      (from 2026-10-05);
+    - est = profit + the unpaid-rewards estimate (MODELLED)."""
+    try:
+        with open(BALANCE_CSV, encoding="utf-8", newline="") as fh:
+            raw = list(csv.DictReader(fh))
+    except OSError:
+        return []
+    by_day: Dict[str, dict] = {}
+    for r in raw:
+        iso = _iso_day(r.get("date"))
+        if not iso or (upto and iso > upto):
+            continue
+        v = {k: _num_or_none(r.get(k)) for k in _FIRM_COLS}
+        if v["cash"] is not None and v["kalshi_positions_value"] is not None:
+            av = v["cash"] + v["kalshi_positions_value"]
+        elif v["equity"] is not None:
+            av = v["equity"]
+        else:
+            continue
+        av += (v["perps_equity"] or 0.0) + (v["subs_equity"] or 0.0)
+        profit = (av - v["deposited"] + v["withdrawn"]
+                  if v["deposited"] is not None and v["withdrawn"] is not None else None)
+        est = (profit + v["unpaid_rewards_est"]
+               if profit is not None and v["unpaid_rewards_est"] is not None else None)
+        by_day[iso] = {"d": iso, "av": round(av, 2), "cash": v["cash"], "deposited": v["deposited"],
+                       "withdrawn": v["withdrawn"], "unpaid": v["unpaid_rewards_est"],
+                       "profit": None if profit is None else round(profit, 2),
+                       "est": None if est is None else round(est, 2)}
+    return [by_day[k] for k in sorted(by_day)]
+
+
+def firm_daily(rows: List[dict], key: str = "profit") -> List[Tuple[str, float]]:
+    """[(day, change of `key` since the morning before)] over consecutive days
+    whose rows both carry it: the profit made from 07:00 ET the day before to
+    07:00 ET `day`, deposits and withdrawals netted."""
+    out = []
+    for x, y in zip(rows, rows[1:]):
+        if x.get(key) is None or y.get(key) is None:
+            continue
+        if (date.fromisoformat(y["d"]) - date.fromisoformat(x["d"])).days != 1:
+            continue
+        out.append((y["d"], round(y[key] - x[key], 2)))
+    return out
+
+
+def firm_rate(rows: List[dict], key: str, days: int, end: Optional[str] = None) -> Optional[dict]:
+    """$/day of `key` over the `days` days to the last row dated <= `end` (default
+    the last row): (value at the end - value `days` earlier) / days. Without a row
+    `days` back it reads from the first row inside the window, over the days that
+    spans ("full": false)."""
+    have = [r for r in rows if r.get(key) is not None and (end is None or r["d"] <= end)]
+    if len(have) < 2:
+        return None
+    last = have[-1]
+    t_end = date.fromisoformat(last["d"])
+    start = (t_end - timedelta(days=days)).isoformat()
+    first = next((r for r in have if r["d"] >= start), None)
+    if first is None or first is last:
+        return None
+    span = (t_end - date.fromisoformat(first["d"])).days
+    return {"usd_day": round((last[key] - first[key]) / span, 2), "days": span, "from": first["d"],
+            "to": last["d"], "full": span == days}
+
+
+def _northstar_plan() -> Tuple[Optional[dict], Optional[str]]:
+    p = northstar_path()
+    if not os.path.exists(p):
+        return None, None
+    plan = _load_json(p)
+    if not isinstance(plan, dict):
+        return None, "moat/northstar.json is not a JSON object"
+    return plan, None
+
+
+def _northstar_progress(day: date, plan: Optional[dict]) -> dict:
+    """The steps (ledger items of kind northstar) and milestone moves up to `day`:
+    counts, what moved forward in the last 1 / 7 / 30 days, the days since
+    anything did, and the steps the run before set. A step moves forward when it
+    ships or verifies; a milestone when it goes in progress or done."""
+    iso = day.isoformat()
+    items = {iid: it for iid, it in ledger_state().items() if it.get("kind") == "northstar"}
+    fwd: List[Tuple[str, str]] = []                      # (ET day, what moved)
+    for iid, it in items.items():
+        at = _ts_of((it.get("ship") or {}).get("at"))
+        if at is not None:
+            fwd.append((datetime.fromtimestamp(at, ET).date().isoformat(), f"{iid} shipped"))
+        for e in it.get("evals") or []:
+            if e.get("verdict") == "verified" and e.get("day"):
+                fwd.append((str(e["day"])[:10], f"{iid} verified"))
+        ct = _ts_of((it.get("closed") or {}).get("ts"))
+        if it.get("status") == "fixed-elsewhere" and ct is not None:
+            fwd.append((datetime.fromtimestamp(ct, ET).date().isoformat(), f"{iid} done elsewhere"))
+    for x in _iter_jsonl(northstar_log_path()):
+        if x.get("to") in ("in_progress", "done") and x.get("milestone") and x.get("day"):
+            fwd.append((str(x["day"])[:10], f"{x.get('workstream')}/{x['milestone']} {x['to']}"))
+    fwd = sorted(f for f in fwd if f[0] <= iso)
+    last = fwd[-1][0] if fwd else None
+    since = (day - date.fromisoformat(last)).days if last else None
+    created = _iso_day((plan or {}).get("created"))
+    age = (day - date.fromisoformat(created)).days if created else None
+    stalled = (since is not None and since >= NORTHSTAR_STALL_DAYS) or (
+        since is None and age is not None and age >= NORTHSTAR_STALL_DAYS)
+
+    def within(n: int) -> List[str]:
+        lo = (day - timedelta(days=n - 1)).isoformat()
+        return [w for d, w in fwd if d >= lo]
+
+    prev = (day - timedelta(days=1)).isoformat()
+    open_ = sorted(({"id": iid, "title": it.get("title"), "status": it.get("status"),
+                     "workstream": it.get("workstream"), "milestone": it.get("milestone"),
+                     "first_seen": it.get("first_seen")}
+                    for iid, it in items.items() if it.get("status") not in TERMINAL),
+                   key=lambda x: (x["first_seen"] or "", x["id"]))
+    yday = sorted(({"id": iid, "title": it.get("title"), "status": it.get("status"),
+                    "workstream": it.get("workstream")}
+                   for iid, it in items.items() if it.get("first_seen") == prev), key=lambda x: x["id"])
+    return {"n": len(items), "by_status": dict(Counter(it.get("status") for it in items.values())),
+            "n_open": len(open_), "open": open_[:30], "last_forward": last, "days_since": since,
+            "stalled": stalled, "plan_age_days": age, "moved_1d": within(1), "moved_7d": within(7),
+            "n_moved_30d": len(within(30)), "set_yesterday": yday}
+
+
+def sec_northstar(day: date, ev: dict) -> dict:
+    """0b. The north star: the firm's profit run-rate against 100x the baseline,
+    its risk and capital, the system's health today, the plan's workstreams and
+    the steps taken. It measures only; the skill judges the gap (step 2b)."""
+    iso = day.isoformat()
+    plan, plan_err = _northstar_plan()
+    target = _f((plan or {}).get("target_multiple"), NORTHSTAR_TARGET) or NORTHSTAR_TARGET
+    out: dict = {"csv": BALANCE_CSV, "target_multiple": target,
+                 "basis": "MEASURED: the portfolio digest's 07:00 ET rows; the account on Kalshi's valuation; "
+                          "profit = account - deposits + withdrawals. est adds the unpaid-rewards estimate "
+                          "(MODELLED)"}
+    if plan_err:
+        out["plan_error"] = plan_err
+    rows = firm_rows(iso)
+    firm: dict = {"rows": len(rows)}
+    out["firm"] = firm
+    if rows:
+        last = rows[-1]
+        firm.update({"as_of": last["d"], "stale_days": (day - date.fromisoformat(last["d"])).days,
+                     "account_value": last["av"], "cash": last["cash"], "deposited": last["deposited"],
+                     "withdrawn": last["withdrawn"], "profit": last["profit"], "est": last["est"],
+                     "unpaid": last["unpaid"]})
+        if last["deposited"] is not None and last["withdrawn"] is not None:
+            firm["net_invested"] = round(last["deposited"] - last["withdrawn"], 2)
+        rec = [r for r in rows if r["profit"] is not None]
+        firm["recorded_from"] = rec[0]["d"] if rec else None
+        daily = firm_daily(rows, "profit")
+        firm["daily"] = daily[-14:]
+        rates: dict = {}
+        for lab, n in (("7d", 7), ("30d", NORTHSTAR_WINDOW), ("90d", 90)):
+            rates[lab] = firm_rate(rows, "profit", n)
+            rates[lab + "_est"] = firm_rate(rows, "est", n)
+        firm["rates"] = rates
+        vals = [v for _, v in daily]
+        firm["risk_all"] = dict(window_stats(vals), **{"from": daily[0][0] if daily else None})
+        firm["risk_30d"] = window_stats(vals[-NORTHSTAR_WINDOW:])
+        if rec:
+            peak = max(rec, key=lambda r: r["profit"])
+            firm["peak"] = {"d": peak["d"], "profit": peak["profit"]}
+            firm["drawdown_now"] = round(rec[-1]["profit"] - peak["profit"], 2)
+        r30 = rates.get("30d") or {}
+        if r30 and last["av"]:
+            firm["return_on_account_yr"] = round(r30["usd_day"] * 365 / last["av"], 3)
+        # the collateral Kalshi released early: cash it takes back when the positions change or settle
+        snap = _load_json(os.path.join(os.path.dirname(BALANCE_CSV), f"pf_snapshot_{last['d']}.json"))
+        if isinstance(snap, dict) and snap.get("collateral_returned") is not None:
+            firm["collateral_returned"] = round(_f(snap.get("collateral_returned")), 2)
+        bl = (plan or {}).get("baseline")
+        if isinstance(bl, dict) and bl.get("usd_day") is not None:
+            base = {"usd_day": _f(bl.get("usd_day")), "day": bl.get("day"), "basis": bl.get("basis") or "profit",
+                    "window_days": bl.get("window_days"), "source": "moat/northstar.json"}
+        else:
+            b = firm_rate(rows, "profit", NORTHSTAR_WINDOW, end=NORTHSTAR_BASELINE_DAY)
+            base = ({"usd_day": b["usd_day"], "day": b["to"], "basis": "profit", "window_days": b["days"],
+                     "source": "provisional: the 30 days to the baseline day, until moat/northstar.json "
+                               "records it"} if b else {})
+        out["baseline"] = base
+        now = r30.get("usd_day") if r30 else None
+        if base.get("usd_day") and base["usd_day"] > 0 and now is not None:
+            mult = now / base["usd_day"]
+            out["multiple"] = round(mult, 3)
+            out["target_usd_day"] = round(base["usd_day"] * target, 2)
+            out["log_progress"] = round(math.log(mult) / math.log(target), 3) if mult > 0 and target > 1 else None
+        # the pace: this window's rate against the window before it, beside the growth
+        # every 30 days that 100x needs to stay on, over 1, 2 and 3 years from the multiple now
+        if r30:
+            prior_end = (date.fromisoformat(r30["to"]) - timedelta(days=NORTHSTAR_WINDOW)).isoformat()
+            p30 = firm_rate(rows, "profit", NORTHSTAR_WINDOW, end=prior_end)
+            pace: dict = {"prior": p30}
+            if p30 and p30["usd_day"] > 0 and now is not None and now > 0:
+                pace["growth_30d"] = round(now / p30["usd_day"], 3)
+            m = out.get("multiple")
+            if m and 0 < m < target:
+                pace["needs_30d"] = {str(y): round((target / m) ** (NORTHSTAR_WINDOW / (365.0 * y)), 3)
+                                     for y in (1, 2, 3)}
+            out["pace"] = pace
+    # the IMM's own 30 days (section 1), beside the firm's
+    w30 = (ev.get("scorecard") or {}).get("30d") or {}
+    if w30.get("n"):
+        imm = {"net_day_30d": w30.get("mean"), "rew_day_30d": w30.get("rew_mean"),
+               "pnl_day_30d": w30.get("pnl_mean"), "max_dd_30d": w30.get("max_dd"), "worst_30d": w30.get("worst"),
+               "tax_30d": w30.get("tax"), "sharpe_30d": w30.get("sharpe")}
+        f30 = ((firm.get("rates") or {}).get("30d") or {}).get("usd_day")
+        if f30 and f30 > 0 and w30.get("mean") is not None:
+            imm["share_of_firm_30d"] = round(_f(w30["mean"]) / f30, 3)
+        out["imm"] = imm
+    # the system today: what the flags, the failed sections, the scheduled tasks and git say
+    fl = (ev.get("flags") or {}).get("flags") or []
+    sy = ev.get("system") or {}
+    g_ = sy.get("git") or {}
+    tk = sy.get("tasks") or {}
+    out["system"] = {"flags": dict(Counter(str(x.get("severity")) for x in fl)),
+                     "failed_sections": sorted(k for k, v in ev.items() if isinstance(v, dict) and v.get("error")),
+                     "unpushed": g_.get("ahead"), "behind": g_.get("behind"), "dirty": g_.get("dirty_count"),
+                     "untracked": g_.get("untracked_count"),
+                     "tasks_failing": [x.get("task") for x in tk.get("failing") or []][:20],
+                     "tasks_chronic": sum(1 for x in tk.get("failing") or [] if x.get("chronic"))}
+    if plan:
+        wss = []
+        for w in plan.get("workstreams") or []:
+            if not isinstance(w, dict):
+                continue
+            ms = [x for x in w.get("milestones") or [] if isinstance(x, dict)]
+            open_ms = [x for x in ms if x.get("status") not in ("done", "dropped")]
+            nxt = open_ms[0] if open_ms else None
+            wss.append({"id": w.get("id"), "name": w.get("name") or w.get("id"), "ideal": w.get("ideal"),
+                        "now": w.get("now"), "now_on": w.get("now_on"), "metric": w.get("metric"),
+                        "done": sum(1 for x in ms if x.get("status") == "done"), "total": len(ms),
+                        "in_progress": [x.get("id") for x in ms if x.get("status") == "in_progress"],
+                        "blocked": [x.get("id") for x in ms if x.get("status") == "blocked"],
+                        "next": {k: nxt.get(k) for k in ("id", "title", "status", "due", "needs")} if nxt else None,
+                        "overdue": [x.get("id") for x in open_ms
+                                    if _iso_day(x.get("due")) and _iso_day(x.get("due")) < iso]})
+        out["plan"] = {"created": plan.get("created"), "updated": plan.get("updated"), "workstreams": wss,
+                       "principles": [str(p)[:200] for p in plan.get("principles") or []][:8]}
+    out["steps"] = _northstar_progress(day, plan)
+    return out
+
+
+def northstar_ingest(day: date, entries: list, first_time) -> dict:
+    """findings.json "northstar_milestones": milestones moved or added in
+    moat/northstar.json. An entry names its "workstream" and "milestone" and sets
+    any of "status" (todo, in_progress, done, blocked, dropped), "due" and
+    "note"; a new milestone also has a "title". An entry with no "milestone"
+    restates the workstream's "now". Each change goes once to
+    moat/northstar_log.jsonl; a bad entry is rejected with the reason."""
+    res: dict = {"updated": [], "added": [], "rejected": []}
+    entries = [e for e in entries or [] if isinstance(e, dict)][:20]
+    if not entries:
+        return res
+    plan, err = _northstar_plan()
+    if plan is None or not isinstance(plan.get("workstreams"), list):
+        res["rejected"] = [{"entry": e, "why": err or "no moat/northstar.json plan to update"} for e in entries]
+        return res
+    iso = day.isoformat()
+    ws_by = {str(w.get("id")): w for w in plan["workstreams"] if isinstance(w, dict) and w.get("id")}
+    log: List[dict] = []
+    for e in entries:
+        wid = str(e.get("workstream") or "")
+        w = ws_by.get(wid)
+        st = e.get("status")
+        mid = str(e.get("milestone") or "").strip()[:40]
+        if w is None:
+            res["rejected"].append({"entry": e, "why": f"unknown workstream {wid!r}: one of {sorted(ws_by)}"})
+            continue
+        if st is not None and st not in NORTHSTAR_MS_STATUSES:
+            res["rejected"].append({"entry": e, "why": f"status must be one of {', '.join(NORTHSTAR_MS_STATUSES)}"})
+            continue
+        if not mid and not e.get("now"):
+            res["rejected"].append({"entry": e, "why": "names no milestone and no now"})
+            continue
+        ms = w.setdefault("milestones", [])
+        m = next((x for x in ms if isinstance(x, dict) and str(x.get("id")) == mid), None) if mid else None
+        if mid and m is None and not e.get("title"):
+            res["rejected"].append({"entry": e, "why": f"no milestone {mid!r} in {wid}: a new one needs a title"})
+            continue
+        if not first_time("northstar_ms", e):
+            continue
+        note = str(e.get("note") or "")[:300]
+        if not mid:
+            old = w.get("now")
+            w["now"], w["now_on"] = str(e["now"])[:300], iso
+            log.append({"day": iso, "workstream": wid, "field": "now", "from": old, "to": w["now"], "note": note})
+            res["updated"].append(wid)
+            continue
+        if m is None:
+            m = {"id": mid, "title": str(e["title"])[:200], "status": st or "todo", "added": iso}
+            ms.append(m)
+            old = None
+            res["added"].append(f"{wid}/{mid}")
+        else:
+            old = m.get("status")
+            if e.get("title"):
+                m["title"] = str(e["title"])[:200]
+            if st:
+                m["status"] = st
+            res["updated"].append(f"{wid}/{mid}")
+        if m.get("status") == "done" and old != "done":
+            m["done_on"] = iso
+        if _iso_day(e.get("due")):
+            m["due"] = _iso_day(e.get("due"))
+        if note:
+            m["note"] = note
+        m["updated"] = iso
+        log.append({"day": iso, "workstream": wid, "milestone": mid, "from": old, "to": m.get("status"),
+                    "note": note})
+    if log:
+        plan["updated"] = iso
+        _write_json(northstar_path(), plan)
+        with open(northstar_log_path(), "a", encoding="utf-8") as fh:
+            for x in log:
+                fh.write(json.dumps(x, sort_keys=True, default=str) + "\n")
+    return res
+
+
+def _usd(v, signed: bool = True) -> str:
+    """Whole dollars: +$415, -$461; $875 unsigned; n/a for None."""
+    if v is None:
+        return "n/a"
+    x = _f(v)
+    s = f"${abs(x):,.0f}"
+    if signed:
+        return ("+" if x > 0 else "-" if x < 0 else "") + s
+    return ("-" if x < 0 else "") + s
+
+
+def _ev_northstar(ev: dict, a) -> None:
+    ns = ev.get("northstar")
+    if ns is None:
+        return
+    a("\n## 0b. The north star: 100x the firm's profit, with robust risk and a bulletproof system")
+    a("Jack 2026-12-06: \"i want to build the next great trading firm, 100x'ing my current profit with robust risk "
+      "controls and a bulletproof system to support it ... the daily review should be the place that you "
+      "holistically review the gap between now and the ideal and suggest improvements.\" Judge the gap by "
+      "workstream and set the day's steps (skill step 2b). The firm is every account and engine as the portfolio "
+      "digest records them at 07:00 ET, on Kalshi's own valuation, deposits and withdrawals netted [M].")
+    if ns.get("error"):
+        a(f"FAILED: {ns['error']} -- a finding of kind review.")
+        return
+    f = ns.get("firm") or {}
+    if not f.get("rows"):
+        a(f"**No firm history to read** ({ns.get('csv')}): a finding of kind data.")
+    else:
+        stale = f.get("stale_days") or 0
+        a(f"As of the {f.get('as_of')} 07:00 ET row"
+          + (f" (**{stale} days old**: the digest's rows stopped, a finding of kind data)" if stale > 1 else "") + ".")
+        r = f.get("rates") or {}
+
+        def rt(k: str) -> str:
+            x = r.get(k)
+            if not x:
+                return "n/a"
+            return f"{_usd(x['usd_day'])}/day" + ("" if x.get("full") else f" (only {x['days']} days)")
+
+        a(f"- **Profit run-rate [M]:** 30 days {rt('30d')}; 7 days {rt('7d')}; 90 days {rt('90d')}. With the "
+          f"unpaid-rewards estimate [MOD]: 30 days {rt('30d_est')}, 7 days {rt('7d_est')}.")
+        base = ns.get("baseline") or {}
+        if base.get("usd_day") is not None:
+            mult = ns.get("multiple")
+            mtxt = "n/a" if mult is None else f"{mult:.2f}x"
+            lp = ns.get("log_progress")
+            ltxt = "n/a" if lp is None else f"{lp * 100:.0f}%"
+            a(f"- **Against the target:** the baseline is {_usd(base['usd_day'])}/day ({base.get('window_days')} days "
+              f"to {base.get('day')}; {base.get('source')}). Now **{mtxt}** of it. The target, "
+              f"{_f(ns.get('target_multiple')):.0f}x, is {_usd(ns.get('target_usd_day'))}/day; on a log scale "
+              f"the firm is {ltxt} of the way.")
+        pace = ns.get("pace") or {}
+        p = pace.get("prior") or {}
+        nd = pace.get("needs_30d") or {}
+        need = ("; 100x in 1 / 2 / 3 years needs " + " / ".join(f"{nd[k]:.2f}x" for k in ("1", "2", "3") if k in nd)
+                + " every 30 days, sustained") if nd else ""
+        if pace.get("growth_30d") is not None:
+            a(f"- **Pace [M]:** the last 30 days ran {pace['growth_30d']:.2f}x the 30 before them "
+              f"({_usd(p.get('usd_day'))}/day to {p.get('to')}){need}.")
+        elif p or need:
+            a(f"- **Pace [M]:** the 30 days to {p.get('to')} ran {_usd(p.get('usd_day'))}/day{need}.")
+        a(f"- **Profit to date [M]:** {_usd(f.get('profit'))} (account {_usd(f.get('account_value'), False)} - "
+          f"deposits {_usd(f.get('deposited'), False)} + withdrawals {_usd(f.get('withdrawn'), False)}); "
+          f"{_usd(f.get('est'))} with the {_usd(f.get('unpaid'), False)} of rewards not yet paid [MOD].")
+        ra = f.get("risk_all") or {}
+        r30 = f.get("risk_30d") or {}
+        if ra.get("n"):
+            dd = f.get("drawdown_now")
+            pk = f.get("peak") or {}
+            ddtxt = "at a new peak" if not dd else f"{_usd(dd)} below the {pk.get('d')} peak"
+            a(f"- **Risk [M], {ra['n']} days from {ra.get('from')}:** Sharpe {_fmt(ra.get('sharpe'))}, Sortino "
+              f"{_fmt(ra.get('sortino'))}, worst day {_usd(ra.get('worst'))}, max drawdown {_usd(ra.get('max_dd'))}, "
+              f"{ra.get('green')} of {ra['n']} days green; now {ddtxt}. Last 30 days: Sharpe {_fmt(r30.get('sharpe'))}, "
+              f"worst day {_usd(r30.get('worst'))}, max drawdown {_usd(r30.get('max_dd'))}.")
+        roa = f.get("return_on_account_yr")
+        coll = f.get("collateral_returned")
+        cash = f.get("cash")
+        a(f"- **Capital [M]:** account {_usd(f.get('account_value'), False)}, net invested "
+          f"{_usd(f.get('net_invested'), False)}"
+          + (f"; the 30-day rate is {roa * 100:.0f}% a year on the account" if roa is not None else "")
+          + (f"; cash {_usd(cash, False)} counts {_usd(coll, False)} of collateral Kalshi released early and takes "
+             f"back as the positions change or settle (net of it {_usd(_f(cash) - _f(coll), False)})"
+             if coll is not None and cash is not None else "") + ".")
+        daily = f.get("daily") or []
+        if daily:
+            a("- **Day by day [M]** (07:00 to 07:00 ET): " + ", ".join(f"{d[5:]} {_usd(v)}" for d, v in daily[-10:]))
+    im = ns.get("imm") or {}
+    if im:
+        sh = im.get("share_of_firm_30d")
+        a(f"- **The IMM, 30 days:** net {_usd(im.get('net_day_30d'))}/day (rewards {_usd(im.get('rew_day_30d'))} "
+          f"[MOD] + trading {_usd(im.get('pnl_day_30d'))} [M]), max drawdown {_usd(im.get('max_dd_30d'))}"
+          + (f"; about {sh * 100:.0f}% of the firm's 30-day profit (the bases differ: its rewards are the bot's "
+             "model, the firm's are paid)" if sh is not None else "") + ".")
+    sy = ns.get("system") or {}
+    if sy:
+        fl = sy.get("flags") or {}
+        fs = sy.get("failed_sections") or []
+        git = (f"; the live tree {sy.get('unpushed')} commits ahead of origin/main, {sy.get('dirty')} tracked files "
+               f"modified, {sy.get('untracked')} untracked" if sy.get("unpushed") is not None else
+               "; git state not read (section 6)")
+        a("- **The system today:** flags " + (", ".join(f"{k} {fl[k]}" for k in sorted(fl)) or "none")
+          + f"; sections failed {len(fs)}" + (f" ({', '.join(fs)})" if fs else "")
+          + f"; scheduled tasks failing {len(sy.get('tasks_failing') or [])} ({sy.get('tasks_chronic') or 0} chronic)"
+          + git + ".")
+    if ns.get("plan_error"):
+        a(f"- **The plan:** {ns['plan_error']}: a finding of kind review.")
+    pl = ns.get("plan")
+    if not pl:
+        a("- **No plan yet** (moat/northstar.json is missing): write the gap map before setting steps.")
+    else:
+        a("")
+        a(f"Workstreams (moat/northstar.json, updated {pl.get('updated') or pl.get('created')}):")
+        a("")
+        a("| Workstream | Now | Ideal | Done | Next (due) |")
+        a("|---|---|---|---:|---|")
+        for w in pl.get("workstreams") or []:
+            nx = w.get("next") or {}
+            nxt = ((f"{nx.get('id')} {_cell(nx.get('title'), 70)} [{nx.get('status')}]"
+                    + (f" due {nx['due']}" if nx.get("due") else "")) if nx else "all done")
+            if w.get("overdue"):
+                nxt += f" **overdue: {', '.join(str(x) for x in w['overdue'])}**"
+            a(f"| {_cell(w.get('name'), 30)} | {_cell(w.get('now'), 90)} | {_cell(w.get('ideal'), 90)} | "
+              f"{w.get('done')}/{w.get('total')} | {nxt} |")
+        for p_ in pl.get("principles") or []:
+            a(f"- Principle: {p_}")
+    st = ns.get("steps") or {}
+    if st:
+        a("")
+        bs = st.get("by_status") or {}
+        a(f"Steps (ledger kind northstar): {st.get('n', 0)} in all, {st.get('n_open', 0)} open"
+          + (" (" + ", ".join(f"{k} {bs[k]}" for k in sorted(bs, key=str)) + ")" if bs else "")
+          + f". Moved forward on the day: {', '.join(st.get('moved_1d') or []) or 'nothing'}; in 7 days "
+          f"{len(st.get('moved_7d') or [])}; in 30 days {st.get('n_moved_30d', 0)}.")
+        if st.get("stalled"):
+            ds = st.get("days_since")
+            n = ds if ds is not None else st.get("plan_age_days")
+            a(f"**No step forward for {n} days.** Say so plainly at the top of the north-star section, and why.")
+        elif st.get("last_forward"):
+            a(f"Last step forward: {st['last_forward']} ({st.get('days_since')} days before the review day).")
+        for x in st.get("set_yesterday") or []:
+            a(f"- Set the day before: {x['id']} [{x.get('status')}] {_cell(x.get('title'), 90)}")
+        for x in (st.get("open") or [])[:12]:
+            a(f"- Open: {x['id']} [{x.get('status')}] {x.get('workstream') or '?'}: {_cell(x.get('title'), 90)}")
+
+
 def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = None) -> dict:
     t0 = time.time()
     os.makedirs(os.path.join(REVIEW_DIR, day.isoformat()), exist_ok=True)
@@ -8388,6 +8946,11 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # the system section, whose bot-log pass and git state they read
     if want("flags") and os.environ.get("IMM_REVIEW_FLAGS", "1") != "0":
         ev["flags"] = _section("flags", sec_flags, day, ev)
+    # 0b. the north star (Jack 2026-12-06): the whole firm against 100x its profit, the
+    # plan's workstreams and the steps taken; after the flags and the system section, whose
+    # counts it reads; IMM_REVIEW_NORTHSTAR=0 turns it off
+    if want("northstar") and os.environ.get("IMM_REVIEW_NORTHSTAR", "1") != "0":
+        ev["northstar"] = _section("northstar", sec_northstar, day, ev)
     if want("self"):          # last: it reads the other sections' times and the ledger
         ev["self"] = _section("self", sec_self, day, ev)
     ev["secs"] = round(time.time() - t0, 1)
@@ -8983,6 +9546,7 @@ def _ev_moat(ev: dict, a) -> None:
 # evidence.md at 0 bytes and collect exited 1, R-261127-05).
 EV_SECTIONS = (
     ("0. Flags", _ev_flags),
+    ("0b. North star", _ev_northstar),
     ("1. Scorecard", _ev_scorecard),
     ("1b. Every strategy", _ev_books),
     ("2. Attribution", _ev_attribution),
@@ -10006,13 +10570,13 @@ def _plan_text(f: dict) -> str:
 
 
 def plan_checks(obj: dict) -> List[dict]:
-    """Every plan in a findings.json object (findings, ideas, compound)
-    against the code: [{"fingerprint", "section", "id", "msg"}], less the ids
-    a plan answers in plan.checks_ok."""
+    """Every plan in a findings.json object (findings, ideas, compound,
+    northstar) against the code: [{"fingerprint", "section", "id", "msg"}],
+    less the ids a plan answers in plan.checks_ok."""
     knobs, defaults = _bot_knobs()
     cache: dict = {}
     out = []
-    for sec in ("findings", "ideas", "compound"):
+    for sec in ("findings", "ideas", "compound", "northstar"):
         for f in (obj or {}).get(sec) or []:
             if not isinstance(f, dict) or not isinstance(f.get("plan"), dict):
                 continue

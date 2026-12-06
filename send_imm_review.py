@@ -377,6 +377,9 @@ def load_ctx(day: date) -> dict:
     # the day's trading ideas (findings.json "ideas", Jack 2026-11-27): their
     # own block too, under the decision cards
     raws += [(rv._clean_idea(c), False) for c in findings.get("ideas") or [] if isinstance(c, dict)]
+    # the day's steps toward the north star (findings.json "northstar", Jack
+    # 2026-12-06): their own block at the top, under the flags
+    raws += [(rv._clean_northstar(c), False) for c in findings.get("northstar") or [] if isinstance(c, dict)]
     # each plan against the code (imm_review.plan_checks, 11/30): a check the
     # run left unanswered shows on its card, so a plan that would not work as
     # written never reaches Jack looking ready to approve
@@ -397,6 +400,7 @@ def load_ctx(day: date) -> dict:
                      "usd": abs(rv._f((f.get("impact") or {}).get("usd_day")))
                      if isinstance(f.get("impact"), dict) else 0.0,
                      "compound": comp, "idea": bool(f.get("idea")),
+                     "northstar": bool(f.get("northstar")), "workstream": str(f.get("workstream") or ""),
                      "self_apply": f.get("self_apply") if comp else None,
                      "applied": _short(f.get("applied") or "", 160) if comp else "",
                      "checks": checks.get(fp, []),
@@ -404,14 +408,15 @@ def load_ctx(day: date) -> dict:
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     rows.sort(key=lambda r: (order[r["sev"]], -r["usd"]))
     decisions = [r for r in rows if r["decision"] and not r["compound"] and not r["idea"]
-                 and r["status"] not in rv.TERMINAL][:MAX_DECISIONS]
+                 and not r["northstar"] and r["status"] not in rv.TERMINAL][:MAX_DECISIONS]
     compound = [r for r in rows if r["compound"]]
     ideas = [r for r in rows if r["idea"]]
+    northstar = [r for r in rows if r["northstar"]]
     today_ids = {r["id"] for r in rows}
     waiting = []
     for iid, it in sorted(ledger.items()):
-        if it.get("compound") or it.get("kind") == "idea":
-            continue          # the compound and ideas blocks list their own backlogs
+        if it.get("compound") or it.get("kind") in ("idea", "northstar"):
+            continue          # the compound, ideas and north-star blocks list their own backlogs
         if it.get("status") == "proposed" and iid not in today_ids and (it.get("first_seen") or "") < day.isoformat():
             age = (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0
             head = (it.get("email") or {}).get("headline") if isinstance(it.get("email"), dict) else None
@@ -421,6 +426,9 @@ def load_ctx(day: date) -> dict:
     fp_ids = {it.get("fingerprint"): iid for iid, it in sorted(ledger.items()) if it.get("fingerprint")}
     review_md = substitute_ids(_read(os.path.join(dd, "review.md")), {**fp_ids, **ids}).strip()
     title, intro, sections = split_review(review_md)
+    # review.md's "## The north star" reads inside the north-star block at the top, not with the rest
+    ns_section = "\n\n".join(b for h, b in sections if _is_ns_section(h) and b.strip())
+    sections = [(h, b) for h, b in sections if not _is_ns_section(h)]
     backlog = [{"id": iid, "headline": _short(((it.get("email") or {}).get("headline") if isinstance(
                     it.get("email"), dict) else None) or it.get("title"), 80),
                 "age": (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0}
@@ -431,7 +439,14 @@ def load_ctx(day: date) -> dict:
                      "age": (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0}
                     for iid, it in sorted(ledger.items())
                     if it.get("kind") == "idea" and it.get("status") == "proposed" and iid not in today_ids]
+    ns_backlog = [{"id": iid, "headline": _short(((it.get("email") or {}).get("headline") if isinstance(
+                      it.get("email"), dict) else None) or it.get("title"), 80),
+                   "age": (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0}
+                  for iid, it in sorted(ledger.items())
+                  if it.get("kind") == "northstar" and it.get("status") in ("proposed", "approved")
+                  and iid not in today_ids]
     return {"day": day, "ev": ev, "findings": findings, "rows": rows, "decisions": decisions,
+            "northstar": northstar, "northstar_backlog": ns_backlog[:8], "ns_section": ns_section,
             "compound": compound, "compound_backlog": backlog[:6], "change_rows": change_rows(day, ev),
             # every idea, today's and the ones still waiting: no cap since 2026-11-30 (Jack:
             # "yes the review email should allow unlimited ideas")
@@ -563,6 +578,211 @@ def flag_text(ctx: dict, fallback: bool = False) -> List[str]:
                                                         (f"{r['held']} open, not re-raised" if r["held"]
                                                          else "NOT RAISED by the review"))
         L.append(f"- [{r['sev']}] {r['title']} ({st})")
+    return L
+
+
+# ---------------------------------------------------------------------------
+# the north star (evidence section 0b; Jack 2026-12-06)
+# ---------------------------------------------------------------------------
+# Jack 2026-12-06: "the daily review should be the place that you holistically
+# review the gap between now and the ideal and suggest improvements". The
+# block sits at the top, under the flags. The code fills its numbers from the
+# collector, so they show even on a day the analysis did not run. The review
+# writes the gap (review.md "## The north star") and the day's steps
+# (findings.json "northstar", ledger kind northstar), each one a text to approve.
+
+NS_HEAD = "the north star"
+NS_WORKSTREAMS_SHOWN = 8
+
+
+def _is_ns_section(head: str) -> bool:
+    return str(head or "").strip().lower().startswith(NS_HEAD)
+
+
+def _ns_bar(frac) -> str:
+    pct = 0.0 if frac is None else max(0.0, min(1.0, rv._f(frac))) * 100
+    return (f'<div style="background:#e8eaed;border-radius:4px;height:8px;margin:8px 0 4px">'
+            f'<div style="background:{GREEN};border-radius:4px;height:8px;width:{pct:.0f}%"></div></div>')
+
+
+def _ns_lines(ns: dict) -> dict:
+    """The block's sentences, shared by the page and the plain text."""
+    f = ns.get("firm") or {}
+    rates = f.get("rates") or {}
+    r30, r7 = rates.get("30d") or {}, rates.get("7d") or {}
+    base = ns.get("baseline") or {}
+    out = {}
+    if r30:
+        mult = ns.get("multiple")
+        out["mult"] = "n/a" if mult is None else f"{rv._f(mult):.2f}x"
+        out["rate"] = (f"{money(r30.get('usd_day'))}/day over 30 days"
+                       + (f"; the target is {money(ns.get('target_usd_day'), False)}/day" if ns.get("target_usd_day") else "")
+                       + (f", 100x the baseline {money(base.get('usd_day'), False)}/day of {base.get('day')}"
+                          if base.get("usd_day") is not None else ""))
+        lp = ns.get("log_progress")
+        out["progress"] = (f"{max(0.0, rv._f(lp)) * 100:.0f}% of the way on a log scale"
+                           if lp is not None else "")
+    risk = f.get("risk_30d") or {}
+    bits = []
+    if f.get("profit") is not None:
+        bits.append(f"Profit to date {money(f.get('profit'))}")
+    if r7:
+        bits.append(f"7 days {money(r7.get('usd_day'))}/day")
+    if risk.get("n"):
+        bits.append(f"30 days: worst day {money(risk.get('worst'))}, max drawdown {money(risk.get('max_dd'))}, "
+                    f"{risk.get('green')} of {risk.get('n')} days green")
+    if f.get("account_value") is not None:
+        bits.append(f"account {money(f.get('account_value'), False)}")
+    out["risk"] = "; ".join(bits) + ("." if bits else "")
+    pace = ns.get("pace") or {}
+    nd = pace.get("needs_30d") or {}
+    if pace.get("growth_30d") is not None or nd:
+        p = ("" if pace.get("growth_30d") is None else
+             f"The last 30 days ran {rv._f(pace['growth_30d']):.2f}x the 30 before them")
+        need = ("100x in 1 / 2 / 3 years needs " + " / ".join(f"{rv._f(nd[k]):.2f}x" for k in ("1", "2", "3") if k in nd)
+                + " every 30 days") if nd else ""
+        out["pace"] = "; ".join(x for x in (p, need) if x) + "."
+    sy = ns.get("system") or {}
+    if sy:
+        fl = sy.get("flags") or {}
+        sb = []
+        hot = sum(int(rv._f(fl.get(k))) for k in ("P0", "P1"))
+        if hot:
+            sb.append(f"{hot} P0/P1 flag{'s' if hot != 1 else ''}")
+        if sy.get("failed_sections"):
+            sb.append(f"{len(sy['failed_sections'])} review section{'s' if len(sy['failed_sections']) != 1 else ''} failed")
+        if sy.get("tasks_failing"):
+            sb.append(f"{len(sy['tasks_failing'])} scheduled task{'s' if len(sy['tasks_failing']) != 1 else ''} failing")
+        if rv._f(sy.get("unpushed")) > 0:
+            sb.append(f"{int(rv._f(sy['unpushed']))} commits not pushed")
+        out["system"] = ("The system today: " + ", ".join(sb) + ".") if sb else "The system today: nothing failing."
+    ws = []
+    for w in ((ns.get("plan") or {}).get("workstreams") or [])[:NS_WORKSTREAMS_SHOWN]:
+        nx = w.get("next") or {}
+        ws.append({"name": str(w.get("name") or w.get("id") or ""), "done": w.get("done"), "total": w.get("total"),
+                   "next": (f"{nx.get('id')} {nx.get('title')}" if nx else "all done"),
+                   "due": nx.get("due") or "", "status": nx.get("status") or "",
+                   "overdue": [str(x) for x in w.get("overdue") or []], "blocked": [str(x) for x in w.get("blocked") or []]})
+    out["workstreams"] = ws
+    st = ns.get("steps") or {}
+    if st.get("stalled"):
+        n = st.get("days_since") if st.get("days_since") is not None else st.get("plan_age_days")
+        out["stall"] = f"No step forward for {n} days."
+    elif st.get("last_forward"):
+        out["moved"] = (f"Last step forward {st['last_forward']} ({st.get('days_since')} days before the review day); "
+                        f"{len(st.get('moved_7d') or [])} in 7 days.")
+    return out
+
+
+def render_northstar(ctx: dict, fallback: bool = False) -> str:
+    ns = (ctx.get("ev") or {}).get("northstar")
+    if not ns:
+        return ""
+    steps = ctx.get("northstar") or []
+    P = [_h2("The north star: 100x the firm's profit")]
+    if ns.get("error"):
+        P.append(_card(f'<span style="color:{AMBER}">The north-star numbers failed to build '
+                       f'({esc(_short(ns["error"], 160))}).</span>', AMBER))
+        return "".join(P)
+    s = _ns_lines(ns)
+    inner = []
+    if s.get("mult"):
+        inner.append(f'<div><span style="font-size:26px;font-weight:700">{esc(s["mult"])}</span>'
+                     f'<span style="color:{MUTED}"> of the baseline</span></div>')
+        inner.append(f'<div style="font-size:14px">{inline(s["rate"])}</div>')
+        inner.append(_ns_bar(ns.get("log_progress")))
+        if s.get("progress"):
+            inner.append(f'<div style="font-size:12px;color:{MUTED};margin-bottom:6px">{esc(s["progress"])}</div>')
+    else:
+        inner.append(f'<div style="color:{AMBER}">No firm profit run-rate: the portfolio digest\'s history did not '
+                     f'read ({esc(_short(ns.get("csv"), 120))}).</div>')
+    for k in ("risk", "pace", "system"):
+        if s.get(k):
+            inner.append(f'<div style="font-size:13px;color:{MUTED};margin-top:4px">{esc(s[k])}</div>')
+    if s.get("workstreams"):
+        rows = []
+        for w in s["workstreams"]:
+            late = (f' <b style="color:{RED}">overdue: {esc(", ".join(w["overdue"]))}</b>' if w["overdue"] else "")
+            blk = (f' <b style="color:{AMBER}">blocked: {esc(", ".join(w["blocked"]))}</b>' if w["blocked"] else "")
+            due = f' (due {esc(w["due"])})' if w["due"] else ""
+            rows.append(f'<div style="padding:3px 0;font-size:14px"><b>{esc(w["name"])}</b> '
+                        f'<span style="color:{MUTED}">{w["done"]}/{w["total"]}</span> &middot; next: '
+                        f'{esc(_short(w["next"], 90))}{due}{late}{blk}</div>')
+        inner.append(f'<div style="margin-top:10px;border-top:1px solid {LINE};padding-top:6px">' + "".join(rows) + '</div>')
+    elif not fallback:
+        inner.append(f'<div style="margin-top:8px;color:{AMBER}">No plan yet: the gap map '
+                     f'(daily_review/moat/northstar.json) is missing.</div>')
+    if s.get("stall"):
+        inner.append(f'<div style="margin-top:8px;font-weight:700;color:{RED}">{esc(s["stall"])}</div>')
+    elif s.get("moved"):
+        inner.append(f'<div style="margin-top:8px;font-size:13px;color:{MUTED}">{esc(s["moved"])}</div>')
+    if ctx.get("ns_section"):
+        inner.append(f'<div style="margin-top:10px">{md_html(ctx["ns_section"])}</div>')
+    elif not fallback:
+        inner.append(f'<div style="margin-top:8px;font-size:13px;color:{AMBER}">The review wrote no gap review '
+                     'today.</div>')
+    P.append(_card("".join(inner), RED if s.get("stall") else GREEN))
+    for r in steps:
+        idt = r["id"] or "(not filed)"
+        ws = f' <span style="font-size:12px;color:{MUTED}">{esc(r["workstream"])}</span>' if r.get("workstream") else ""
+        card = [f'<div style="font-size:15px;font-weight:700;margin-bottom:6px">{esc(r["headline"])}{ws}</div>']
+        if r["why"]:
+            card.append(f'<div style="margin-bottom:6px">{inline(r["why"])}</div>')
+        if r["fix"]:
+            card.append(f'<div style="margin-bottom:6px"><b>Step:</b> {inline(r["fix"])}</div>')
+        if r["value"]:
+            card.append(f'<div style="margin-bottom:8px"><b>Moves:</b> {esc(r["value"])}</div>')
+        card.append(plan_check_html(r))
+        if r["status"] in rv.TERMINAL:
+            card.append(f'<div style="font-size:13px;color:{MUTED}">{esc(r["status"])} {id_chip(r["id"]) if r["id"] else ""}</div>')
+        else:
+            card.append(f'<div style="font-size:14px;color:{BLUE}">Do it: text '
+                        f'<b style="white-space:nowrap">do {esc(idt)}</b></div>'
+                        f'<div style="font-size:12px;color:{MUTED}">or text '
+                        f'<span style="white-space:nowrap">no {esc(idt)}</span> to drop it</div>')
+        P.append(_card("".join(card), BLUE))
+    if not steps and not fallback:
+        P.append(_card(f'<span style="color:{AMBER}">The review set no step toward the north star today.</span>', AMBER))
+    if ctx.get("northstar_backlog"):
+        P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">Earlier steps still waiting: '
+                 + "; ".join(f'{esc(b["headline"])} ({esc(b["id"])}, {b["age"]}d)' for b in ctx["northstar_backlog"])
+                 + '</div>')
+    return "".join(P)
+
+
+def northstar_text(ctx: dict, fallback: bool = False) -> List[str]:
+    ns = (ctx.get("ev") or {}).get("northstar")
+    if not ns:
+        return []
+    L = ["", "THE NORTH STAR: 100X THE FIRM'S PROFIT"]
+    if ns.get("error"):
+        return L + ["The north-star numbers failed to build."]
+    s = _ns_lines(ns)
+    if s.get("mult"):
+        L.append(f"{s['mult']} of the baseline: {s['rate']}" + (f" ({s['progress']})" if s.get("progress") else "") + ".")
+    else:
+        L.append("No firm profit run-rate: the portfolio digest's history did not read.")
+    for k in ("risk", "pace", "system"):
+        if s.get(k):
+            L.append(s[k])
+    for w in s.get("workstreams") or []:
+        L.append(f"- {w['name']} {w['done']}/{w['total']}: next {w['next']}" + (f" (due {w['due']})" if w["due"] else "")
+                 + (f" OVERDUE {', '.join(w['overdue'])}" if w["overdue"] else "")
+                 + (f" BLOCKED {', '.join(w['blocked'])}" if w["blocked"] else ""))
+    if s.get("stall"):
+        L.append(s["stall"].upper())
+    elif s.get("moved"):
+        L.append(s["moved"])
+    steps = ctx.get("northstar") or []
+    if steps or not fallback:
+        L.append(f"Steps today ({len(steps)}):" if steps else "The review set no step toward the north star today.")
+    for r in steps:
+        L.append(f"- {r['headline']}" + (f" [{r['workstream']}]" if r.get("workstream") else ""))
+        for k, lab in (("why", ""), ("fix", "Step: "), ("value", "Moves: ")):
+            if r[k]:
+                L.append(f"   {lab}{r[k]}")
+        if r["status"] not in rv.TERMINAL:
+            L.append(f"   Do it: text \"do {r['id']}\"")
     return L
 
 
@@ -1239,6 +1459,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         a(_card(f'<b style="color:{RED}">The analysis did not run</b> ({esc(fallback_reason)}). Below are the '
                 'numbers and the evidence pack exactly as the collector built them; nothing was judged.', RED))
         a(render_flags(ctx, fallback=True))   # deterministic: found by rule
+        a(render_northstar(ctx, fallback=True))   # deterministic: the firm against 100x (section 0b)
         a(render_books(ctx))          # deterministic: the collector's partition of the day
         a(render_changes(ctx))        # deterministic: the readouts stand without the analysis
     else:
@@ -1248,6 +1469,9 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
             a(f'<div style="margin:10px 0 0">{md_html(ctx["intro"])}</div>')
         # 1b. what the collector flagged by rule, raised or not (Jack 2026-11-29)
         a(render_flags(ctx))
+        # 1c. the north star: the firm against 100x, the gap and the day's steps (Jack 2026-12-06:
+        # "the daily review should be the place that you holistically review the gap")
+        a(render_northstar(ctx))
         # 2. decisions
         dec = ctx["decisions"]
         a(_h2("Needs your OK", len(dec)))
@@ -1390,11 +1614,13 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
     if fallback_reason:
         L.append(f"The analysis did not run ({fallback_reason}). Numbers only; evidence attached.")
         L += flag_text(ctx, fallback=True)
+        L += northstar_text(ctx, fallback=True)
         L += books_text(ctx)
     else:
         if ctx["verdict"]:
             L.append(ctx["verdict"])
         L += flag_text(ctx)
+        L += northstar_text(ctx)
         L += ["", f"NEEDS YOUR OK ({len(ctx['decisions'])})"]
         for i, r in enumerate(ctx["decisions"], 1):
             L.append(f"{i}. {r['headline']} [{r['sev']}]")
