@@ -225,6 +225,61 @@ class TestEvaluate(unittest.TestCase):
         b, _, _ = A.evaluate(T0, c, knobs(exempt_new=False), [order("KX-NEW", "bid", 5, 50)], {})
         self.assertEqual(rules(b), [("waves_unwind", "bid")])
 
+    def test_wave_unwind_full_size(self):
+        """Jack 2026-12-05: "when unwinding market waves, if the new quote is <50c then can
+        rest full size, not just the size to unwind" -- under UNWIND_ONLY_WAVES the reducing
+        side may rest up to max(position, its size as pvd_side_sizes gives it) while every
+        order on it costs under the bot's line"""
+        sw = {A.UNWIND_WAVES_ONLY_FILE: (T0 - timedelta(days=20)).timestamp()}
+        e = dict(FULL, size=200)                     # 200 a side, k 1; no wave_added: covered
+        c = cfg(waves={"KX-W": e, "KX-F": dict(e, flip_through=True),
+                       "KX-FF": dict(e, flip_through=True, flip_to_flat=True),
+                       "KX-OFF": dict(e, bid_size=0)}, switches=sw)
+        on = knobs(unwind_full_c=50.0)
+
+        def ev(os_, pos, k=on, cc=c):
+            return A.evaluate(T0, cc, k, os_, pos)[0]
+        # long 150, its ask at 51c (the NO costs 49c): the side's 200 (+ tol)
+        self.assertEqual(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}), [])
+        b = ev([order("KX-W", "ask", 51, 202)], {"KX-W": 150})
+        self.assertEqual(rules(b), [("waves_unwind", "ask")])
+        self.assertIn("past the 200 its full size", b[0]["detail"])
+        # the rule off or not in the bot: the position alone
+        self.assertEqual(rules(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}, knobs())),
+                         [("waves_unwind", "ask")])
+        self.assertEqual(rules(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150},
+                                  knobs(unwind_full_c=0.0))), [("waves_unwind", "ask")])
+        # 50c is not under 50c
+        self.assertEqual(rules(ev([order("KX-W", "ask", 50, 200)], {"KX-W": 150})), [("waves_unwind", "ask")])
+        # a short buying back at 27c (KXDPRESPRIMARY-28FL-JOSS's shape): the bid side's size
+        self.assertEqual(ev([order("KX-W", "bid", 27, 200)], {"KX-W": -150}), [])
+        self.assertEqual(rules(ev([order("KX-W", "bid", 55, 200)], {"KX-W": -150})), [("waves_unwind", "bid")])
+        # the position bigger than the side: the position
+        self.assertEqual(ev([order("KX-W", "ask", 51, 250)], {"KX-W": 250}), [])
+        # flip_through: its size + the position; flip_to_flat: max(its size, the position)
+        self.assertEqual(ev([order("KX-F", "ask", 51, 350)], {"KX-F": 150}), [])
+        self.assertIn(("waves_unwind", "ask"), rules(ev([order("KX-F", "ask", 51, 352)], {"KX-F": 150})))
+        self.assertEqual(ev([order("KX-FF", "ask", 51, 200)], {"KX-FF": 150}), [])
+        self.assertEqual(rules(ev([order("KX-FF", "ask", 51, 350)], {"KX-FF": 150})), [("waves_unwind", "ask")])
+        # an OFF side never goes past flat
+        self.assertIn(("waves_unwind", "bid"), rules(ev([order("KX-OFF", "bid", 27, 200)], {"KX-OFF": -150})))
+        # one order over the line beside one under it: the position
+        self.assertEqual(rules(ev([order("KX-W", "ask", 51, 100), order("KX-W", "ask", 48, 100, oid="o2")],
+                                  {"KX-W": 150})), [("waves_unwind", "ask")])
+        # bot-wide UNWIND_ONLY: the position; with UNWIND_ONLY_EXCEPT_WAVES, full size again
+        c2 = cfg(waves={"KX-W": e}, switches=dict(sw, **{A.UNWIND_ONLY_FILE: 1.0}))
+        self.assertEqual(rules(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}, on, c2)),
+                         [("unwind_only", "ask"), ("waves_unwind", "ask")])
+        c2["switches"][A.UNWIND_WAVES_FILE] = 1.0
+        self.assertEqual(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}, on, c2), [])
+        # past its stop: closes at the position only
+        c3 = cfg(waves={"KX-W": dict(e, stop=PAST)}, switches=sw)
+        self.assertEqual(rules(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}, on, c3)),
+                         [("past_stop", "ask")])
+        # no waves switch: the market quotes, the position cap judges it
+        c4 = cfg(waves={"KX-W": e})
+        self.assertEqual(ev([order("KX-W", "ask", 51, 200)], {"KX-W": 150}, on, c4), [])
+
     def test_unwind_only(self):
         c = cfg(waves={"KX-W": FULL}, cheap={"KX-C": {"stop": AHEAD, "side": "yes", "px": 2, "size": 500}},
                 switches={A.UNWIND_ONLY_FILE: 1.0})
@@ -353,6 +408,53 @@ class TestEvaluate(unittest.TestCase):
         self.assertEqual((cover["plain_path"], cover["listed"]), (1, 0))
 
 
+class TestUnwindFullKnob(unittest.TestCase):
+    """WAVE UNWIND AT FULL SIZE's cost line, as the running bot has it. The two 2026-12-05
+    builds' definitions, verbatim."""
+    SRC_COST = ('PVD_SIZE = _env_int("IMM_PVD_SIZE", 40)\n'
+                'WAVE_UNWIND_FULL_COST_C = max(0.0, _env_float("IMM_WAVE_UNWIND_FULL_COST_C", 50.0))\n')
+    SRC_UNDER = ('# IMM_WAVE_UNWIND_FULL_UNDER_C=0 turns it off.\n'
+                 'WAVE_UNWIND_FULL_UNDER_C = max(0.0, _env_float("IMM_WAVE_UNWIND_FULL_UNDER_C", 50.0))\n'
+                 '    "WAVE_UNWIND_FULL_UNDER_C",   # ...its closing order at full size under this cost\n')
+
+    def test_the_bots_own_record_first(self):
+        c, how = A.unwind_full_knob({"WAVE_UNWIND_FULL_UNDER_C": "40.0", "UNWIND_WAVES_HELD": "True"},
+                                    {}, self.SRC_COST)
+        self.assertEqual(c, 40.0)
+        self.assertIn("code:WAVE_UNWIND_FULL_UNDER_C=40.0", how)
+        self.assertEqual(A.unwind_full_knob({"WAVE_UNWIND_FULL_UNDER_C": "0.0"}, {}, self.SRC_UNDER)[0], 0.0)
+
+    def test_else_the_source_with_the_launchers_env(self):
+        self.assertEqual(A.unwind_full_knob({}, {}, self.SRC_COST)[0], 50.0)
+        self.assertEqual(A.unwind_full_knob({}, {}, self.SRC_UNDER)[0], 50.0)
+        self.assertEqual(A.unwind_full_knob({}, {"IMM_WAVE_UNWIND_FULL_UNDER_C": "0"}, self.SRC_UNDER)[0], 0.0)
+        self.assertEqual(A.unwind_full_knob({}, {"IMM_WAVE_UNWIND_FULL_COST_C": "30"}, self.SRC_COST)[0], 30.0)
+        self.assertEqual(A.unwind_full_knob({}, {"IMM_WAVE_UNWIND_FULL_COST_C": "-5"}, self.SRC_COST)[0], 0.0)
+        # (the other build's name in the env does nothing)
+        self.assertEqual(A.unwind_full_knob({}, {"IMM_WAVE_UNWIND_FULL_UNDER_C": "0"}, self.SRC_COST)[0], 50.0)
+
+    def test_not_in_the_bot_unreadable_unrecognised(self):
+        c, how = A.unwind_full_knob({}, {}, self.SRC_COST.splitlines()[0])
+        self.assertEqual(c, 0.0)
+        self.assertIn("not in the bot", how)
+        self.assertEqual(A.unwind_full_knob({}, {}, None)[0], A.UNWIND_FULL_ASSUMED_C)
+        self.assertEqual(A.unwind_full_knob({}, {}, 'WAVE_UNWIND_FULL_X = float(os.environ["Y"])\n')[0],
+                         A.UNWIND_FULL_ASSUMED_C)
+
+    def test_code_knobs_from_the_bots_row(self):
+        p = os.path.join(_TMP, "config_history_2026-12-05.jsonl")
+        rows = [{"run_id": "aaa", "mode": "LIVE", "config": {"code:WAVE_UNWIND_FULL_UNDER_C": 50.0,
+                                                             "IMM_PVD": "1"}},
+                {"run_id": "bbb", "mode": "LIVE", "config": {"code:UNWIND_WAVES_HELD": True}}]
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(r) for r in rows) + "\n")
+        self.assertEqual(A.bot_code_knobs({"path": p, "run_id": "aaa"}), {"WAVE_UNWIND_FULL_UNDER_C": "50.0"})
+        self.assertEqual(A.bot_code_knobs({"path": p, "run_id": "bbb"}), {"UNWIND_WAVES_HELD": "True"})
+        self.assertEqual(A.bot_code_knobs({"path": p, "run_id": "zzz"}), {})
+        self.assertEqual(A.bot_code_knobs(None), {})
+        self.assertEqual(A.bot_code_knobs({"path": os.path.join(_TMP, "nope.jsonl"), "run_id": "aaa"}), {})
+
+
 class TestConfirmation(unittest.TestCase):
     def b(self, t="KX-A"):
         return {"key": f"no_limits|{t}|bid", "rule": "no_limits", "ticker": t, "side": "bid",
@@ -475,6 +577,24 @@ class TestRun(unittest.TestCase):
                                                endless=True), now=T0, sender=self.sender)
         self.assertEqual(rc, 3)
 
+    def test_unwind_full_knob_in_the_row(self):
+        src = os.path.join(self.sd, "bot_source.py")
+        with open(src, "w", encoding="utf-8") as fh:
+            fh.write(TestUnwindFullKnob.SRC_UNDER)
+        old = A.BOT_SOURCE
+        A.BOT_SOURCE = src
+        try:
+            A.run(self.args(), get=FakeKalshi([], []), now=T0, sender=self.sender)
+            A.BOT_SOURCE = os.path.join(self.sd, "missing.py")
+            A.run(self.args(), get=FakeKalshi([], []), now=T0 + timedelta(minutes=5), sender=self.sender)
+        finally:
+            A.BOT_SOURCE = old
+        with open(os.path.join(self.od, "audit_2026-12-04.jsonl"), encoding="utf-8") as fh:
+            rows = [json.loads(x) for x in fh]
+        self.assertEqual(rows[0]["unwind_full"]["c"], 50.0)
+        self.assertIn("IMM_WAVE_UNWIND_FULL_UNDER_C unset, default 50", rows[0]["unwind_full"]["how"])
+        self.assertIn("unreadable", rows[1]["unwind_full"]["how"])
+
     def test_positions_paged_and_fp(self):
         k = FakeKalshi([], [{"ticker": "KX-A", "position_fp": "-70.00"}, {"ticker": "KX-B", "position": 5},
                             {"ticker": "KX-C", "position": 0}], page=2)
@@ -589,6 +709,31 @@ class TestBotSourceDrift(unittest.TestCase):
                 'return abs(remaining - q.count) <= max(1.0, ATREF_COUNT_TOL_FRAC * q.count)',
                 'stale = age > order_refresh_secs(oid) or ('):
             self.has(s)
+
+    def test_wave_unwind_full_size(self):
+        # what a listed market's reducing side may rest: pvd_side_sizes (flip_through: + the
+        # position; flip_to_flat: max(size, position)), and the placement backstop refuses
+        # anything over that side's cap (raised to the position under an unwind)
+        for s in ('"flip": bool(raw.get("flip_through")),',
+                  '"to_flat": bool(raw.get("flip_to_flat")),',
+                  'if entry.get("flip") and abs(pos) >= 1:',
+                  'a = max(a, int(pos))',
+                  'a += int(pos)',
+                  'b += int(-pos)',
+                  'side_cap = max(side_cap, abs(_up))',
+                  'if have_side + q.count > side_cap + 0.01:'):
+            self.has(s)
+        # WAVE UNWIND AT FULL SIZE (2026-12-05): once the bot has it, the audit must read its
+        # knob, and the rule must still be one order costing under the line, reaching only
+        # a selected live wave market under the waves' own switch
+        if "WAVE_UNWIND_FULL_" not in self.src:
+            return
+        self.assertIsNotNone(A.UNWIND_FULL_RE.search(self.src),
+                             "the bot has WAVE UNWIND AT FULL SIZE but the audit can't read its knob")
+        self.assertRegex(self.src, r'cost = px if (?:\w+\.book_side|red) == "bid" else 100\.0 - px')
+        self.assertRegex(self.src, r'if not cost < float\(\w+\) - 1e-9:')
+        self.has("def _wave_unwind_full_ok(self, t: str) -> bool:")
+        self.has("if self._unwind_only and not self._unwind_waves:")
 
 
 if __name__ == "__main__":

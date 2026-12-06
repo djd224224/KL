@@ -42,6 +42,19 @@ config_history record (imm_launcher_env.bot_record), else the code's defaults (K
 "Closes only" allows, on the side that reduces the position, resting orders that come to
 no more than the position (+ --tol); nothing on the other side; nothing while flat.
 
+WAVE UNWIND AT FULL SIZE (Jack 2026-12-05: "when unwinding market waves, if the new quote
+is <50c then can rest full size, not just the size to unwind"). Under waves_unwind, when
+every order on the reducing side costs under the bot's cost line (a bid's YES price, an
+ask's 100 - YES; default 50c), that side may rest up to the larger of the position and
+the side's own size as pvd_side_sizes gives it (bid_size / ask_size; flip_through: + the
+position; flip_to_flat: max(size, position)). Never on an OFF side, never under bot-wide
+UNWIND_ONLY (without UNWIND_ONLY_EXCEPT_WAVES), never past the stop. The bot also requires
+the market to be in its selection and the price to pass the side's guard and fair caps;
+the audit can't see those, so it allows the size wherever the switch covers a live entry
+(looser there, never a false alarm). The cost line comes from what the RUNNING bot has:
+its config_history row's code:WAVE_UNWIND_FULL_*_C, else the knob in incentive_mm.py's
+source (the launcher's IMM_ value, else its default), else 0 = the rule is not in the bot.
+
 THE KEPT-RUNG BAND. The bot keeps a resting rung while its size is within ATREF_COUNT_TOL
 (0.2) of the size it now wants (diff_orders, atref ladder) and replaces it at its TTL
 refresh (ORDER_REFRESH_SECS: 1500 s live), so a list that cuts a side leaves the bigger
@@ -108,6 +121,14 @@ POSITION_PAGES = 40
 # a kept rung's band (count_band) holds while the order is younger than the bot's refresh
 # (ORDER_REFRESH_SECS, less jitter) plus this slack for the cycle that renews it
 REFRESH_SLACK_S = 300.0
+# the bot's source, read as text for WAVE UNWIND AT FULL SIZE's knob (never imported)
+BOT_SOURCE = os.path.join(HERE, "incentive_mm.py")
+# WAVE UNWIND AT FULL SIZE's cost line, as the bot's source defines it (2026-12-05: two
+# builds named it ..._COST_C and ..._UNDER_C)
+UNWIND_FULL_RE = re.compile(
+    r'^(WAVE_UNWIND_FULL_\w+)\s*=\s*max\(\s*0(?:\.0)?\s*,\s*_env_float\(\s*"(IMM_WAVE_UNWIND_FULL_\w+)"'
+    r'\s*,\s*([0-9]+(?:\.[0-9]*)?)\s*\)\s*\)', re.M)
+UNWIND_FULL_ASSUMED_C = 50.0     # an unreadable or unrecognised source: assumed on (looser)
 
 # The bot's knobs this audit mirrors: env name -> the bot's own default (incentive_mm.py;
 # test_imm_limits_audit reads that file's source and fails when one moves).
@@ -238,6 +259,69 @@ def bot_knob_record(status_dir: str) -> Tuple[Optional[dict], Dict[str, str]]:
         return {"error": f"{type(e).__name__}: {str(e)[:120]}"}, {}
 
 
+def bot_code_knobs(meta: Optional[dict]) -> Dict[str, str]:
+    """{NAME: value} of the code knobs (config key "code:<NAME>") in the running bot's own
+    config_history row, the one bot_record found (it keeps only the IMM_ env names)."""
+    path, rid = (meta or {}).get("path"), (meta or {}).get("run_id")
+    if not path or not rid:
+        return {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return {}
+    for ln in reversed(lines):
+        if str(rid) not in ln:
+            continue
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("run_id") != rid:
+            continue
+        c = row.get("config") if isinstance(row.get("config"), dict) else {}
+        return {str(n)[5:]: str(v) for n, v in c.items() if str(n).startswith("code:") and v is not None}
+    return {}
+
+
+def read_bot_source(path: Optional[str] = None) -> Optional[str]:
+    """incentive_mm.py's text (read, never imported); None when it can't be read."""
+    try:
+        with open(path or BOT_SOURCE, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def unwind_full_knob(code: Dict[str, str], record: Dict[str, str],
+                     source: Optional[str]) -> Tuple[float, str]:
+    """(cents, where from): WAVE UNWIND AT FULL SIZE's cost line as the running bot has it;
+    0 = off or not in the bot.
+      1. the bot's config_history row: code:WAVE_UNWIND_FULL_*_C, the value it started with;
+      2. else incentive_mm.py's source: the knob's IMM_ name in the bot's record (the
+         launcher's), else its default;
+      3. else 0: the rule is not in the bot.
+    A source that names the rule in a form this can't read counts as on at 50c (looser:
+    never a false alarm; TestBotSourceDrift fails until the audit is updated)."""
+    for n, v in sorted(code.items()):
+        if n.startswith("WAVE_UNWIND_FULL_") and n.endswith("_C"):
+            return max(0.0, _f(v, 0.0)), f"the running bot's record: code:{n}={v}"
+    if source is None:
+        return UNWIND_FULL_ASSUMED_C, (f"incentive_mm.py unreadable: assumed on at "
+                                       f"{UNWIND_FULL_ASSUMED_C:g}c (looser)")
+    m = UNWIND_FULL_RE.search(source)
+    if m is None:
+        if "WAVE_UNWIND_FULL_" in source:
+            return UNWIND_FULL_ASSUMED_C, (f"incentive_mm.py names WAVE_UNWIND_FULL_ in a form the "
+                                           f"audit can't read: assumed on at {UNWIND_FULL_ASSUMED_C:g}c")
+        return 0.0, "not in the bot (incentive_mm.py has no WAVE_UNWIND_FULL_*_C)"
+    const, env, dflt = m.group(1), m.group(2), float(m.group(3))
+    v = record.get(env)
+    val = max(0.0, dflt if v is None else _f(v, dflt))
+    return val, (f"incentive_mm.py {const}: {env} "
+                 + (f"{v} (the bot's record)" if v is not None else f"unset, default {dflt:g}"))
+
+
 # ---------------------------------------------------------------------------------------
 # the config files, read the way the bot reads them
 # ---------------------------------------------------------------------------------------
@@ -326,7 +410,10 @@ def load_wave_list(doc: Optional[dict], k: Dict[str, Any]
         wa = parse_iso_utc(raw.get("wave_added"))
         out[t] = {"stop": stop, "no_limits": no_limits, "off": off, "size": size,
                   "bsize": bsize, "asize": asize, "max_pos": max_pos,
-                  "wave_added": wa.timestamp() if wa else None}
+                  "wave_added": wa.timestamp() if wa else None,
+                  # pvd_side_sizes: the reducing side rests its size + the position
+                  # (flip_through), or max(its size, the position) (flip_to_flat too)
+                  "flip": bool(raw.get("flip_through")), "to_flat": bool(raw.get("flip_to_flat"))}
     return out, skipped
 
 
@@ -564,10 +651,12 @@ def _no_band(os_: List[dict]) -> float:
 
 def closes_only(rule: str, t: str, bids: List[dict], asks: List[dict], pos: float, tol: float,
                 band: Callable[[List[dict]], float] = _no_band,
-                sides: Iterable[str] = ("bid", "ask"), why: str = "") -> List[dict]:
+                sides: Iterable[str] = ("bid", "ask"), why: str = "",
+                allow: Optional[Dict[str, float]] = None, allow_why: str = "") -> List[dict]:
     """Breaches of "closes only" on `sides`: the side that reduces the position may rest
-    up to the position (+ tol, + the kept-rung band while young) in all; the other side,
-    and either side while flat, nothing."""
+    up to the position (+ tol, + the kept-rung band while young) in all -- or, where
+    `allow` names that side (WAVE UNWIND AT FULL SIZE), up to the larger of the position
+    and allow[side]; the other side, and either side while flat, nothing."""
     out = []
     for side in sides:
         os_ = bids if side == "bid" else asks
@@ -575,18 +664,49 @@ def closes_only(rule: str, t: str, bids: List[dict], asks: List[dict], pos: floa
         if n <= 1e-9:
             continue
         reduces = (side == "ask" and pos > 0) or (side == "bid" and pos < 0)
+        bound = abs(pos)
+        if reduces and allow and side in allow:
+            bound = max(bound, float(allow[side]))
         if not reduces:
             out.append(_finding(rule, t, side, os_, pos,
                                 f"{RULE_TEXT[rule]}{why}; {n:g} resting on the {side} "
                                 f"({_orders_brief(os_)}) "
                                 + ("while flat" if abs(pos) < 1e-9 else
                                    f"adds to a {'long' if pos > 0 else 'short'} {abs(pos):g}")))
-        elif n > abs(pos) * (1.0 + band(os_)) + tol:
+        elif n > bound * (1.0 + band(os_)) + tol:
             out.append(_finding(rule, t, side, os_, pos,
                                 f"{RULE_TEXT[rule]}{why}; {n:g} resting on the {side} "
                                 f"({_orders_brief(os_)}) closes {abs(pos):g} and goes "
-                                f"{n - abs(pos):g} past flat"))
+                                f"{n - abs(pos):g} past flat"
+                                + (f", past the {bound:g} {allow_why}" if bound > abs(pos) else "")))
     return out
+
+
+def unwind_full_allow(w: dict, k: Dict[str, Any], pos: float, bids: List[dict],
+                      asks: List[dict], bot_wide: bool) -> Tuple[Optional[Dict[str, float]], str]:
+    """WAVE UNWIND AT FULL SIZE (wave_unwind_full_quotes / _wave_unwind_full_ok, Jack
+    2026-12-05): ({reducing side: the most it may rest}, why) for a live wave entry under
+    the waves' switch, else (None, ""). It applies when the bot's cost line is on, bot-wide
+    UNWIND ONLY is not (`bot_wide`), the side is not OFF, and every order on the side
+    costs under the line (a bid's YES price, an ask's 100 - YES). The most: the side's
+    size as pvd_side_sizes gives it (flip_through: + the position; flip_to_flat: max(size,
+    position)); the caller keeps the position as the floor."""
+    c = float(k.get("unwind_full_c") or 0.0)
+    if c <= 0 or bot_wide or abs(pos) < 1:
+        return None, ""
+    red = "ask" if pos > 0 else "bid"
+    os_ = asks if red == "ask" else bids
+    if not os_ or red in w["off"]:
+        return None, ""
+
+    def cost(o: dict) -> float:
+        return o["yes_c"] if red == "bid" else 100.0 - o["yes_c"]
+    if any(not cost(o) < c - 1e-9 for o in os_):
+        return None, ""
+    s = int(w["bsize"] if red == "bid" else w["asize"])
+    if w.get("flip"):
+        s = max(s, int(abs(pos))) if w.get("to_flat") else s + int(abs(pos))
+    return {red: float(s)}, f"its full size (wave unwind at full size: costs under {c:g}c)"
 
 
 def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List[dict],
@@ -651,9 +771,11 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
             newer = k["exempt_new"] and w["wave_added"] is not None and w["wave_added"] > uow_since
             covered = (not newer) or (k["waves_held"] and abs(pos) >= k["wave_unwind_min"])
             if covered:
+                # WAVE UNWIND AT FULL SIZE: the reducing side may rest its full size
+                allow, allow_why = unwind_full_allow(w, k, pos, bids, asks, uo and not uo_except)
                 hit += closes_only("waves_unwind", t, bids, asks, pos, tol, band=band, why=(
                     f" (held {abs(pos):g} >= {k['wave_unwind_min']:g})" if newer else
-                    " (its wave was listed before the switch)"))
+                    " (its wave was listed before the switch)"), allow=allow, allow_why=allow_why)
         if t in cfg["skipped"] and t not in cheap:
             hit.append(_finding("skipped_entry", t, "*", allo, pos,
                                 f"{RULE_TEXT['skipped_entry']} ({cfg['skipped'][t]}); "
@@ -867,9 +989,13 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
     state = load_state(state_path)
     meta, record = bot_knob_record(sd)
     k = resolve_knobs(record, sd)
+    # WAVE UNWIND AT FULL SIZE's cost line, as the running bot has it
+    k["unwind_full_c"], k["unwind_full_how"] = unwind_full_knob(
+        bot_code_knobs(meta), record, read_bot_source())
     row: Dict[str, Any] = {"ts": iso_z(now_ts), "ok": False, "err": None,
                            "bot_config": (meta or {}).get("run_id"),
-                           "knobs_set": {n: record[n] for n in sorted(KNOBS) if n in record}}
+                           "knobs_set": {n: record[n] for n in sorted(KNOBS) if n in record},
+                           "unwind_full": {"c": k["unwind_full_c"], "how": k["unwind_full_how"]}}
     err = None
     truncated = False
     try:
@@ -930,6 +1056,9 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
         print(f"  breaches {len(breaches)} {_count(breaches) or ''}; confirmed {len(confirmed)} "
               f"(new {len(newly)}); cleared {len(cleared)}; warnings {len(warns)} "
               f"{_count(warns) or ''}")
+        print("  wave unwind at full size: "
+              + (f"under {k['unwind_full_c']:g}c" if k["unwind_full_c"] > 0 else "off")
+              + f" ({k['unwind_full_how']})")
         for b in breaches[:40]:
             st = state["open"].get(b["key"], {})
             tag = "CONFIRMED" if st.get("confirmed_at") else "flagged"
