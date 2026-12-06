@@ -278,6 +278,61 @@ class TestEvaluate(unittest.TestCase):
         b, _, _ = self.ev(c, [order("KX-Y", "ask", 50, 500)], {"KX-Y": 500})   # its unwind
         self.assertEqual(b, [])
 
+    def test_cheap_whole_cent_px_on_a_subpenny_book(self):
+        # (live 12/05: KXMOONMAN-31-E px 2 size 4,000 rested 2,962 @ 2.7c = its $80;
+        # KXSCOTUSPOWER-29-29JAN20-R8-1 px 1 size 15,000 rested 12,500 @ 1.2c = its $150)
+        c = cfg(cheap={"KX-Y": {"stop": AHEAD, "side": "yes", "px": 2, "size": 4000},
+                       "KX-N": {"stop": AHEAD, "side": "no", "px": 1, "size": 15000}})
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 2.7, 2962), order("KX-N", "ask", 98.8, 12500)])
+        self.assertEqual(b, [])
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 2.9, 2758)])          # 2,758 x 2.9c = $79.98
+        self.assertEqual(b, [])
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 2.7, 3000)])          # $81 > $80
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 2.7, 1500)], {"KX-Y": 1500})   # held counts
+        self.assertEqual(rules(b), [("cheap_book", "bid_size")])
+        b, _, _ = self.ev(c, [order("KX-Y", "bid", 3.0, 100), order("KX-N", "ask", 98.0, 100)])
+        self.assertEqual(rules(b), [("cheap_book", "ask"), ("cheap_book", "bid")])
+
+    def test_kept_rung_band(self):
+        # (live 12/05 23:37Z: KXPRESSTATE-MA-28-R's 22,115 bid kept after its bid size went
+        # 23,438 -> 20,000; the bot renews it at its TTL refresh, 1500 s)
+        kb = knobs(count_band=0.2, refresh_secs=1500)
+        c = cfg(waves={"KX-A": dict(FULL, size=250, bid_size=20000, ask_size=0)})
+
+        def bid(n, age_s):
+            o = order("KX-A", "bid", 5, n)
+            o["created"] = z(T0 - timedelta(seconds=age_s))
+            return o
+        b, _, _ = A.evaluate(T0, c, kb, [bid(22115, 14 * 60)], {})
+        self.assertEqual(b, [])                                   # young, inside 20%
+        b, _, _ = A.evaluate(T0, c, kb, [bid(24500, 14 * 60)], {})
+        self.assertEqual(rules(b), [("position_cap", "bid")])     # past the band
+        b, _, _ = A.evaluate(T0, c, kb, [bid(22115, 1500 + 301)], {})
+        self.assertEqual(rules(b), [("position_cap", "bid")])     # past its refresh
+        b, _, _ = A.evaluate(T0, c, knobs(), [bid(22115, 60)], {})
+        self.assertEqual(rules(b), [("position_cap", "bid")])     # offsets ladder: no band
+        # "past flat" on a close gets the same band
+        c = cfg(waves={"KX-W": STUB})
+        o = order("KX-W", "ask", 50, 115)
+        o["created"] = z(T0 - timedelta(minutes=3))
+        b, _, _ = A.evaluate(T0, c, kb, [o], {"KX-W": 100})
+        self.assertEqual(b, [])
+        o["n"] = 125.0
+        b, _, _ = A.evaluate(T0, c, kb, [o], {"KX-W": 100})
+        self.assertEqual(rules(b), [("no_limits", "ask")])
+
+    def test_knobs_from_the_bots_record(self):
+        k = A.resolve_knobs({"IMM_LADDER_MODE": "atref", "IMM_ORDER_REFRESH_SECS": "1500"}, _TMP)
+        self.assertEqual((k["count_band"], k["refresh_secs"]), (0.2, 1500))
+        k = A.resolve_knobs({}, _TMP)
+        self.assertEqual((k["count_band"], k["refresh_secs"]), (0.0, 420))
+
+    def test_off_side_held_is_no_warning(self):
+        c = cfg(waves={"KX-A": dict(FULL, ask_size=0)})
+        b, w, _ = self.ev(c, [order("KX-A", "bid", 5, 300)], {"KX-A": -300})   # the close
+        self.assertEqual((b, w), ([], []))
+
     def test_cheap_entry_bounds(self):
         c, bad = A.load_cheap({"markets": {
             "KX-1": {"stop": AHEAD, "side": "yes", "px": 3, "size": 10},       # px past max 2
@@ -470,14 +525,18 @@ class TestBotSourceDrift(unittest.TestCase):
                   'CHEAP_MAX_SIZE = max(1, _env_int("IMM_CHEAP_MAX_SIZE", 200000))',
                   'CHEAP_MAX_USD = _env_float("IMM_CHEAP_MAX_USD", 200.0)',
                   'CRYPTO_EVENT_FAIR = os.environ.get("IMM_CRYPTO_EVENT_FAIR", "1") == "1"',
-                  '"IMM_ENS_EVENTS", "").split(",")'):
+                  '"IMM_ENS_EVENTS", "").split(",")',
+                  'LADDER_MODE = os.environ.get("IMM_LADDER_MODE", "offsets").strip().lower()',
+                  'ATREF_COUNT_TOL_FRAC = _env_float("IMM_ATREF_COUNT_TOL", 0.2)',
+                  'ORDER_REFRESH_SECS = _env_int("IMM_ORDER_REFRESH_SECS", 420)'):
             self.has(s)
         self.assertEqual(set(A.KNOBS) - {"IMM_MARKET_STOP_FILE", "IMM_CRYPTO_EVENT_STOP_FILE"},
                          {"IMM_PVD", "IMM_PVD_SIZE", "IMM_PVD_MAX_POSITION", "IMM_PVD_ZERO_OFF",
                           "IMM_PVD_NO_LIMITS_OFF", "IMM_UNWIND_WAVES_EXEMPT_NEW", "IMM_UNWIND_WAVES_HELD",
                           "IMM_WAVE_UNWIND_MIN_CONTRACTS", "IMM_CHEAP_SIDE", "IMM_CHEAP_PX_MAX",
                           "IMM_CHEAP_PX_MIN", "IMM_CHEAP_MAX_SIZE", "IMM_CHEAP_MAX_USD",
-                          "IMM_CRYPTO_EVENT_FAIR", "IMM_ENS_EVENTS"})
+                          "IMM_CRYPTO_EVENT_FAIR", "IMM_ENS_EVENTS", "IMM_LADDER_MODE",
+                          "IMM_ATREF_COUNT_TOL", "IMM_ORDER_REFRESH_SECS"})
 
     def test_names_and_files(self):
         self.has('CLIENT_ORDER_PREFIX = "imm"')
@@ -519,8 +578,16 @@ class TestBotSourceDrift(unittest.TestCase):
                 # hand stops: nothing at all
                 'if market_stopped(meta.ticker, now_ts):',
                 'self.cancel_market_orders(t, resting)',
-                # cheap-side books: the bounds
-                'or not 1 <= size <= CHEAP_MAX_SIZE or size * px / 100.0 > CHEAP_MAX_USD + 1e-9:'):
+                # cheap-side books: the bounds, and a whole-cent px up inside its cent on a
+                # sub-penny book, keeping the entry's dollars
+                'or not 1 <= size <= CHEAP_MAX_SIZE or size * px / 100.0 > CHEAP_MAX_USD + 1e-9:',
+                'hi = float(p) + 1.0 if limit is None else min(float(p) + 1.0, float(limit))',
+                'n = int(max(0.0, min(float(n), math.floor(size * px / jp + 1e-9) - max(0.0, held))))',
+                # the kept-rung band: a resting rung within ATREF_COUNT_TOL of what is wanted
+                # stays until its TTL refresh
+                'tol = max(1.0, ATREF_COUNT_TOL_FRAC * q.count)',
+                'return abs(remaining - q.count) <= max(1.0, ATREF_COUNT_TOL_FRAC * q.count)',
+                'stale = age > order_refresh_secs(oid) or ('):
             self.has(s)
 
 

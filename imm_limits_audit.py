@@ -35,10 +35,20 @@ config_history record (imm_launcher_env.bot_record), else the code's defaults (K
   position_cap  a live wave entry: position + resting bids <= bid_size x k, and
                 -position + resting asks <= ask_size x k, where
                 k = max_position / max(size, bid_size, ask_size).
-  cheap_book    a live cheap-side book: its own side at its px or cheaper, with position
-                + resting <= its size; the other side closes only.
+  cheap_book    a live cheap-side book: its own side at its px or cheaper -- a whole-cent
+                px on a sub-penny book may move up inside its own cent (under px + 1c)
+                keeping the entry's dollars, (position + resting) x price <= size x px --
+                with position + resting <= its size; the other side closes only.
 "Closes only" allows, on the side that reduces the position, resting orders that come to
 no more than the position (+ --tol); nothing on the other side; nothing while flat.
+
+THE KEPT-RUNG BAND. The bot keeps a resting rung while its size is within ATREF_COUNT_TOL
+(0.2) of the size it now wants (diff_orders, atref ladder) and replaces it at its TTL
+refresh (ORDER_REFRESH_SECS: 1500 s live), so a list that cuts a side leaves the bigger
+order up to ~25 minutes (12/05 23:37Z: KXPRESSTATE-MA-28-R rested 22,115 after its bid size
+went to 20,000). While every order on a side is younger than the refresh + 5 minutes, the
+size bounds (position_cap, the cheap size, "past flat") stretch by that fraction of the
+room; an older order is held to the bound itself.
 
 NOT CHECKED (v1): wave entries' price limits (the bot moves them with the book:
 pvd_limits, the crypto / FX fair gates), the plain path's family caps, event caps, a
@@ -95,6 +105,9 @@ ORDER_PAGE = 1000                            # Kalshi's max (incentive_mm.RESTIN
 ORDER_PAGES = 40                             # incentive_mm.RESTING_READ_PAGES
 POSITION_PAGE = 200                          # incentive_mm.fetch_positions
 POSITION_PAGES = 40
+# a kept rung's band (count_band) holds while the order is younger than the bot's refresh
+# (ORDER_REFRESH_SECS, less jitter) plus this slack for the cycle that renews it
+REFRESH_SLACK_S = 300.0
 
 # The bot's knobs this audit mirrors: env name -> the bot's own default (incentive_mm.py;
 # test_imm_limits_audit reads that file's source and fails when one moves).
@@ -114,6 +127,9 @@ KNOBS: Dict[str, Optional[str]] = {
     "IMM_CHEAP_MAX_USD": "200.0",            # CHEAP_MAX_USD
     "IMM_CRYPTO_EVENT_FAIR": "1",            # CRYPTO_EVENT_FAIR: == "1"
     "IMM_ENS_EVENTS": "",                    # ENS_EVENTS: a comma list
+    "IMM_LADDER_MODE": "offsets",            # LADDER_MODE (the launcher runs "atref")
+    "IMM_ATREF_COUNT_TOL": "0.2",            # ATREF_COUNT_TOL_FRAC: diff_orders' kept-size band
+    "IMM_ORDER_REFRESH_SECS": "420",         # ORDER_REFRESH_SECS (the launcher runs 1500)
     "IMM_MARKET_STOP_FILE": None,            # MARKET_STOP_FILE: STATUS_DIR/market_stop.json
     "IMM_CRYPTO_EVENT_STOP_FILE": None,      # CRYPTO_EVENT_STOP_FILE: .../crypto_event_stop.json
 }
@@ -201,6 +217,11 @@ def resolve_knobs(record: Dict[str, str], status_dir: str) -> Dict[str, Any]:
         "crypto_event_fair": (raw("IMM_CRYPTO_EVENT_FAIR") or "") == "1",
         "ens_series": frozenset(e.strip().split("-")[0]
                                 for e in (raw("IMM_ENS_EVENTS") or "").split(",") if e.strip()),
+        # diff_orders keeps a resting rung (atref ladder) while its size is within this
+        # fraction of the size the bot now wants, until the order's TTL refresh
+        "count_band": (_f(raw("IMM_ATREF_COUNT_TOL"), 0.2)
+                       if (raw("IMM_LADDER_MODE") or "offsets").strip().lower() == "atref" else 0.0),
+        "refresh_secs": _i(raw("IMM_ORDER_REFRESH_SECS"), 420),
         "market_stop_file": raw("IMM_MARKET_STOP_FILE") or os.path.join(status_dir, "market_stop.json"),
         "crypto_stop_file": raw("IMM_CRYPTO_EVENT_STOP_FILE") or os.path.join(
             status_dir, "crypto_event_stop.json"),
@@ -537,10 +558,16 @@ def _finding(rule: str, t: str, side: str, os_: List[dict], pos: float, detail: 
     return f
 
 
+def _no_band(os_: List[dict]) -> float:
+    return 0.0
+
+
 def closes_only(rule: str, t: str, bids: List[dict], asks: List[dict], pos: float, tol: float,
+                band: Callable[[List[dict]], float] = _no_band,
                 sides: Iterable[str] = ("bid", "ask"), why: str = "") -> List[dict]:
     """Breaches of "closes only" on `sides`: the side that reduces the position may rest
-    up to the position (+ tol) in all; the other side, and either side while flat, nothing."""
+    up to the position (+ tol, + the kept-rung band while young) in all; the other side,
+    and either side while flat, nothing."""
     out = []
     for side in sides:
         os_ = bids if side == "bid" else asks
@@ -554,7 +581,7 @@ def closes_only(rule: str, t: str, bids: List[dict], asks: List[dict], pos: floa
                                 f"({_orders_brief(os_)}) "
                                 + ("while flat" if abs(pos) < 1e-9 else
                                    f"adds to a {'long' if pos > 0 else 'short'} {abs(pos):g}")))
-        elif n > abs(pos) + tol:
+        elif n > abs(pos) * (1.0 + band(os_)) + tol:
             out.append(_finding(rule, t, side, os_, pos,
                                 f"{RULE_TEXT[rule]}{why}; {n:g} resting on the {side} "
                                 f"({_orders_brief(os_)}) closes {abs(pos):g} and goes "
@@ -573,6 +600,22 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
     uow_since = sw.get(UNWIND_WAVES_ONLY_FILE)
     uow = uow_since is not None
     waves, cheap = cfg["waves"], cfg["cheap"]
+    cb = float(k.get("count_band") or 0.0)
+    young_s = float(k.get("refresh_secs") or 420) + REFRESH_SLACK_S
+
+    def band(os_: List[dict]) -> float:
+        """THE KEPT-RUNG BAND (diff_orders): the bot keeps a resting rung while its size is
+        within ATREF_COUNT_TOL of the size it now wants -- a list that cuts a side leaves the
+        old, bigger order up to its TTL refresh (ORDER_REFRESH_SECS). So while every order
+        on the side is younger than that (+ REFRESH_SLACK_S), a size bound stretches by the
+        band; an older one is held to the bound itself."""
+        if cb <= 0 or not os_:
+            return 0.0
+        for o in os_:
+            d = parse_iso_utc(o.get("created"))
+            if d is None or now_ts - d.timestamp() > young_s:
+                return 0.0
+        return cb
 
     by_t: Dict[str, Dict[str, List[dict]]] = defaultdict(lambda: {"bid": [], "ask": []})
     for o in orders:
@@ -602,13 +645,13 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
         c_live = c is not None and now_ts < c["stop"].timestamp()
         # UNWIND ONLY (_unwinds: unwind_only and not (EXCEPT_WAVES and a live wave entry))
         if uo and not (uo_except and w_live):
-            hit += closes_only("unwind_only", t, bids, asks, pos, tol)
+            hit += closes_only("unwind_only", t, bids, asks, pos, tol, band=band)
         # WAVES UNWIND ONLY (_waves_switch_covers)
         if uow and w_live:
             newer = k["exempt_new"] and w["wave_added"] is not None and w["wave_added"] > uow_since
             covered = (not newer) or (k["waves_held"] and abs(pos) >= k["wave_unwind_min"])
             if covered:
-                hit += closes_only("waves_unwind", t, bids, asks, pos, tol, why=(
+                hit += closes_only("waves_unwind", t, bids, asks, pos, tol, band=band, why=(
                     f" (held {abs(pos):g} >= {k['wave_unwind_min']:g})" if newer else
                     " (its wave was listed before the switch)"))
         if t in cfg["skipped"] and t not in cheap:
@@ -619,60 +662,80 @@ def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List
             # PAST ITS STOP: the list stop caps the cutoff of every listed market (the
             # cutoff code reads PVD_MARKETS, stop passed or not); only the held-wave unwind
             # (a close) rests past it
-            hit += closes_only("past_stop", t, bids, asks, pos, tol,
+            hit += closes_only("past_stop", t, bids, asks, pos, tol, band=band,
                                why=f" ({w['stop']:%Y-%m-%d %H:%MZ})")
         elif w_live:
             if w["no_limits"]:
-                hit += closes_only("no_limits", t, bids, asks, pos, tol)
+                hit += closes_only("no_limits", t, bids, asks, pos, tol, band=band)
             else:
-                hit += closes_only("side_off", t, bids, asks, pos, tol, sides=sorted(w["off"]))
+                hit += closes_only("side_off", t, bids, asks, pos, tol, band=band, sides=sorted(w["off"]))
             # POSITION CAP (the quote loop's pvd room: long to bid_size x k, short to
             # ask_size x k)
             kk = w["max_pos"] / max(w["size"], w["bsize"], w["asize"], 1)
-            for side, os_, cap, post in (
-                    ("bid", bids, w["bsize"] * kk, pos + sum(o["n"] for o in bids)),
-                    ("ask", asks, w["asize"] * kk, -pos + sum(o["n"] for o in asks))):
-                if not os_ or post <= cap + tol:
-                    continue
-                if side in w["off"]:
-                    continue                 # (side_off said it already)
+            for side, os_, cap, held in (("bid", bids, w["bsize"] * kk, pos),
+                                         ("ask", asks, w["asize"] * kk, -pos)):
+                if not os_ or side in w["off"]:
+                    continue                 # (an OFF side: side_off judged it)
                 n = sum(o["n"] for o in os_)
+                post = held + n
+                b = band(os_)
+                allowed = cap + max(0.0, cap - held) * b
+                if post <= allowed + tol:
+                    continue
                 hit.append(_finding("position_cap", t, side, os_, pos,
                                     f"{RULE_TEXT['position_cap']}: {'long' if side == 'bid' else 'short'} "
                                     f"after fills {post:g} > cap {cap:g} ({side} size "
-                                    f"{w['bsize'] if side == 'bid' else w['asize']} x {kk:g}); "
-                                    f"{n:g} resting ({_orders_brief(os_)}), held {pos:g}",
+                                    f"{w['bsize'] if side == 'bid' else w['asize']} x {kk:g})"
+                                    + (f", {allowed:g} with the kept-rung band" if b else "")
+                                    + f"; {n:g} resting ({_orders_brief(os_)}), held {pos:g}",
                                     cap=round(cap, 4), post=round(post, 4)))
             for side, cap, held in (("bid", w["bsize"] * kk, pos), ("ask", w["asize"] * kk, -pos)):
-                if held > cap + tol:
+                # (an OFF side's cap is the 1-lot floor that keeps it from adding: holding past
+                # it is how every side turned off with a position looks)
+                if held > cap + tol and side not in w["off"]:
                     warns.append({"key": f"held_over_cap|{t}|{side}", "rule": "held_over_cap",
                                   "ticker": t, "side": side, "pos": round(pos, 4),
                                   "detail": f"held {'long' if side == 'bid' else 'short'} "
                                             f"{held:g} past the entry's cap {cap:g}"})
         if c is not None and not c_live:
-            hit += closes_only("past_stop", t, bids, asks, pos, tol,
+            hit += closes_only("past_stop", t, bids, asks, pos, tol, band=band,
                                why=f" (cheap-side book, {c['stop']:%Y-%m-%d %H:%MZ})")
         elif c_live:
+            # (cheap_side_quote) the rung on its own side only; the side's position cap is its size
             own = "bid" if c["side"] == "yes" else "ask"
             other = "ask" if own == "bid" else "bid"
             os_ = bids if own == "bid" else asks
-            if own == "bid":
-                bad_px = [o for o in os_ if o["yes_c"] > c["px"] + 1e-6]
-                held = max(0.0, pos)
+            held = max(0.0, pos) if own == "bid" else max(0.0, -pos)
+            px = c["px"]
+
+            def cost(o: dict) -> float:     # the cheap side's own cents: YES bid, or NO bid
+                return o["yes_c"] if own == "bid" else 100.0 - o["yes_c"]
+            if px < 1.0 - 1e-9:
+                # a SUB-PENNY px rests at px or under it
+                bad_px = [o for o in os_ if cost(o) > px + 1e-6]
+                px_rule = f"at most {px:g}c"
             else:
-                bad_px = [o for o in os_ if o["yes_c"] < 100.0 - c["px"] - 1e-6]
-                held = max(0.0, -pos)
+                # a WHOLE-CENT px rests at px or under -- or, on a sub-penny book, up inside its
+                # own cent, under px + 1c (A WHOLE-CENT px ON A SUB-PENNY BOOK, Jack 2026-11-15)
+                bad_px = [o for o in os_ if cost(o) >= px + 1.0 - 1e-6]
+                px_rule = f"under {px + 1:g}c (its {px:g}c, or up inside that cent on a sub-penny book)"
             if bad_px:
                 hit.append(_finding("cheap_book", t, own, bad_px, pos,
                                     f"{RULE_TEXT['cheap_book']}: its {c['side'].upper()} rung may "
-                                    f"cost at most {c['px']:g}c; resting {_orders_brief(bad_px)}"))
+                                    f"cost {px_rule}; resting {_orders_brief(bad_px)}"))
             n = sum(o["n"] for o in os_)
-            if os_ and held + n > c["size"] + tol:
-                hit.append(_finding("cheap_book", t, own + "_size", os_, pos,
-                                    f"{RULE_TEXT['cheap_book']}: held {held:g} + resting {n:g} "
-                                    f"> its size {c['size']}", cap=c["size"],
-                                    post=round(held + n, 4)))
-            hit += closes_only("cheap_book", t, bids, asks, pos, tol, sides=(other,),
+            if os_:
+                # contracts: held + resting <= size; up inside its cent it keeps the entry's
+                # dollars too: (held + resting) x price <= size x px
+                top = max(cost(o) for o in os_)
+                cap_n = float(c["size"]) if top <= px + 1e-6 else min(float(c["size"]), c["size"] * px / top)
+                if held + n > cap_n + max(0.0, cap_n - held) * band(os_) + tol:
+                    hit.append(_finding("cheap_book", t, own + "_size", os_, pos,
+                                        f"{RULE_TEXT['cheap_book']}: held {held:g} + resting {n:g} > "
+                                        + (f"its size {c['size']}" if top <= px + 1e-6 else
+                                           f"{cap_n:.0f} (its ${c['size'] * px / 100:,.2f} at {top:g}c)"),
+                                        cap=round(cap_n, 2), post=round(held + n, 4)))
+            hit += closes_only("cheap_book", t, bids, asks, pos, tol, band=band, sides=(other,),
                                why=" (the other side of a cheap-side book)")
         if w is None and c is None and t not in cfg["skipped"]:
             unchecked += 1
