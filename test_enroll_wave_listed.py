@@ -142,6 +142,44 @@ class WaveListedElectionsEnroll(unittest.TestCase):
             self.assertEqual(json.load(f)["series"], ["KXFOOELECTIONZZ"])
         self.assertTrue(any("KXZZCOLLINSPICK" in m and "endorsement" in m for m in logs))
 
+    def test_a_family_file_that_will_not_write_stops_only_its_own_joins(self):
+        # 2026-12-05 ("Make the 6:45 enroller survive one failed step"): a family
+        # file cut short by a hand edit read as empty and was written over with
+        # this run's few series (election_extra_series.json held 413), and the
+        # first join to raise ended the pass with the families after it unwritten
+        broken = '{"series": ["KXKEEPME", "KXKEEPME2"'
+        with open(imm.election_extra_path(), "w", encoding="utf-8") as f:
+            f.write(broken)
+        tickers = ["KXFOOELECTIONZZ-26DEC06-A", "KXZZENROLLME-26DEC06-A"]
+
+        class _Client:
+            def get(self, path, params=None):
+                if path == "/incentive_programs":
+                    return {"incentive_programs": [{"market_ticker": t} for t in tickers]}
+                if path.startswith("/series/"):
+                    return {"series": {"category": "Elections" if "ELECTION" in path else ""}}
+                raise AssertionError(path)
+        real = ieo.classify_series
+        logs, failed = [], []
+        with mock.patch.dict(imm.PVD_MARKETS, {}, clear=True), \
+                mock.patch.object(ieo, "classify_series",
+                                  lambda s, t: (("enroll", "a test family") if s == "KXZZENROLLME"
+                                                else real(s, t))), \
+                mock.patch.object(ieo, "log", lambda m, *a, **k: logs.append(m)):
+            enrolled, review = ieo.enroll_new_series(_Client(), dry=False, join_failed=failed)
+        self.assertEqual([s for s, _w, _x in enrolled], ["KXZZENROLLME"])
+        with open(imm.election_extra_path(), encoding="utf-8") as f:
+            self.assertEqual(f.read(), broken)                      # left as it was
+        with open(imm.EXTRA_ALLOW_FILE, encoding="utf-8") as f:     # the join after it wrote
+            self.assertEqual(json.load(f)["series"], ["KXZZENROLLME"])
+        self.assertEqual([(s, why, fam) for s, why, _x, fam, _e in failed],
+                         [("KXFOOELECTIONZZ", ieo.ELECTION_ENROLL_WHY, "election")])
+        self.assertTrue(failed[0][4].startswith("JSONDecodeError"), failed)
+        self.assertTrue(any(m.startswith("! ENROLL FAILED KXFOOELECTIONZZ") for m in logs), logs)
+        self.assertFalse(any(m.startswith("election-enrolled") for m in logs), logs)
+        self.assertTrue(any(m.startswith("enrolled 1 new series") for m in logs), logs)
+        self.assertNotIn("KXFOOELECTIONZZ", {s for s, _w, _x in review})
+
     def test_dry_run_writes_nothing(self):
         with mock.patch.object(ieo, "log", lambda *a, **k: None):
             enrolled, _ = ieo.enroll_new_series(self.client([]), dry=True)
