@@ -241,7 +241,10 @@ def get_historical_markets_for_series(series_ticker: str) -> List[Dict[str, Any]
         out.extend(markets)
         print(f"  Historical page {page}: {len(markets)} markets (total: {len(out)})")
         cursor = resp.get("cursor")
-        if not cursor or not markets:
+        # Only a missing cursor ends the list: an empty page can arrive
+        # mid-stream (the 2026-07-03 fills audit, 4116470), and the page cap
+        # below raises rather than return a partial history.
+        if not cursor:
             return out
         time.sleep(SLEEP_BETWEEN_CALLS_SEC)
     raise RuntimeError(f"/historical/markets for {series_ticker}: still paging after "
