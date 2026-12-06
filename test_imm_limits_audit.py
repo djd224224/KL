@@ -420,6 +420,136 @@ class TestEvaluate(unittest.TestCase):
         self.assertEqual((cover["plain_path"], cover["listed"]), (1, 0))
 
 
+class TestWriteRace(unittest.TestCase):
+    """Review R-261205-07 (Jack 2026-12-06: "do ... R-261205-07"). The audit's first evening
+    recorded 4 breaches at 12/06 04:47:02Z, all one race: the wave tuner cut two bid sizes at
+    04:46:29Z (usd cap, $2,500), the bot's orders from 04:44:10Z still rested, and the bot
+    re-placed at 04:47:19Z. This replays that snapshot, as the live list and Kalshi had it."""
+
+    NOW = datetime(2026, 12, 6, 4, 47, 2, tzinfo=timezone.utc)
+    CUT = "2026-12-06T04:46:29Z"
+
+    def entry(self, size, bid_size, pre_bid):
+        return {"stop": "2026-12-11T05:00:00Z", "bid_max": 9, "ask_min": 5, "size": size,
+                "bid_size": bid_size, "ask_size": 0, "flip_through": True, "follow_book": True,
+                "kind": "live", "wave_added": "2026-11-11T12:13:09Z",
+                "bank": "2026-12-04T05:32:42Z: banked $0.00 this period -> 825 a side (wave w1111-elec2028)",
+                "cheap": "2026-12-04T05:32:42Z: touch 6.9x7 -> ask 0, bid 99000 (wave w1111-elec2028)",
+                "scaled": "2026-12-04T05:05:10Z: sizes x2.75 (now x2.75) -> 550 a side (wave w1111-elec2028)",
+                "scaled_at": "2026-12-04T05:05:10Z",
+                "usd_cap": {"flips": 1, "lvl": 2500.0, "period": "2026-12-04T05:00:00Z",
+                            "pre": {"bid_size": pre_bid}, "set": {"bid_size": bid_size},
+                            "rest_usd": 5850.79, "since": self.CUT, "steps": 3,
+                            "why": f"{self.CUT}: resting $5,851 on Kalshi; ... -> $2,500: bid {bid_size}"}}
+
+    def setUp(self):
+        self.k = knobs(count_band=0.2, refresh_secs=1500, unwind_full_c=50.0)
+        self.c = cfg(waves={"KXDPRESPRIMARY-28ID-PBUT": self.entry(825, 36231, 99000),
+                            "KXDPRESPRIMARY-28IN-RWAR": self.entry(600, 48076, 144000)},
+                     switches={A.UNWIND_WAVES_ONLY_FILE: datetime(2026, 11, 8, tzinfo=timezone.utc).timestamp()},
+                     k=self.k)
+        self.pos = {"KXDPRESPRIMARY-28ID-PBUT": -600.0, "KXDPRESPRIMARY-28IN-RWAR": -600.0}
+
+    def resting(self, made="2026-12-06T04:44:10.12064Z", pbut=85394):
+        a = order("KXDPRESPRIMARY-28ID-PBUT", "bid", 6.9, pbut, "01a249aa-a590-71b0")
+        b = order("KXDPRESPRIMARY-28IN-RWAR", "bid", 5.2, 113115, "01a249aa-a590-7948")
+        a["created"], b["created"] = made, "2026-12-06T04:44:10.204325Z"
+        return [a, b]
+
+    def ev(self, os_, now=None, grace=120.0, c=None):
+        return A.evaluate(now or self.NOW, c or self.c, self.k, os_, self.pos, write_grace=grace)
+
+    def test_the_entry_stamps(self):
+        w = self.c["waves"]["KXDPRESPRIMARY-28ID-PBUT"]
+        self.assertEqual(A.iso_z(w["written"]), self.CUT)             # the usd cap, the newest
+        self.assertEqual((w["bsize"], w["pre"]["bsize"]), (36231, 99000))
+        raw = self.entry(825, 36231, 99000)
+        raw["usd_cap"] = {"period": "p", "since": "2026-12-05T01:00:00Z", "released": "2026-12-05T03:00:00Z",
+                          "why": "2026-12-05T03:00:00Z: pacing $0.80 at the cut: its sizes back"}
+        ts, pre = A.entry_written(raw)
+        self.assertEqual((A.iso_z(ts), pre), ("2026-12-05T03:00:00Z", None))   # a release: no pre
+        raw["pinned"] = "2026-12-05T09:00:00Z: 300 a side (relight task)"
+        self.assertEqual(A.iso_z(A.entry_written(raw)[0]), "2026-12-05T09:00:00Z")
+        raw = {"pace_off": {"pre": {"ask_size": 0, "bid_size": 18000}, "set": {"ask_size": 0, "bid_size": 0},
+                            "since": "2026-12-05T00:16:28Z", "why": "2026-12-05T00:16:28Z: pacing $0.67"}}
+        self.assertEqual(A.entry_written(raw)[1], {"ask_size": 0, "bid_size": 18000})
+        self.assertEqual(A.entry_written({"size": 40}, 1234.0), (1234.0, None))   # no stamp: the file's
+        self.assertEqual(A.entry_written({"size": 40}), (None, None))
+
+    def test_the_12_06_04_47_snapshot_reads_as_four_races(self):
+        b, w, _ = self.ev(self.resting(), grace=0.0)                   # today's audit: 4 breaches
+        self.assertEqual(sorted((f["ticker"][-4:], f["rule"]) for f in b),
+                         [("PBUT", "position_cap"), ("PBUT", "waves_unwind"),
+                          ("RWAR", "position_cap"), ("RWAR", "waves_unwind")])
+        pc = [f for f in b if f["key"] == "position_cap|KXDPRESPRIMARY-28ID-PBUT|bid"][0]
+        self.assertIn("84794 > cap 36231", pc["detail"])
+        self.assertIn("43597.2 with the kept-rung band", pc["detail"])
+        wu = [f for f in b if f["key"] == "waves_unwind|KXDPRESPRIMARY-28ID-PBUT|bid"][0]
+        self.assertIn("past the 36831 its full size", wu["detail"])
+        b, w, _ = self.ev(self.resting())                              # with the grace: 4 races
+        self.assertEqual(b, [])
+        races = sorted((x["race_rule"], x["ticker"][-4:]) for x in w if x["rule"] == "write_race")
+        self.assertEqual(races, [("position_cap", "PBUT"), ("position_cap", "RWAR"),
+                                 ("waves_unwind", "PBUT"), ("waves_unwind", "RWAR")])
+        x = [x for x in w if x["key"] == "write_race|position_cap|KXDPRESPRIMARY-28ID-PBUT|bid"][0]
+        self.assertEqual(x["written"], self.CUT)
+        self.assertIn("rewritten at 2026-12-06T04:46:29Z, 33 s before this run", x["detail"])
+        # ...and the bot's re-place at 04:47:19Z is inside the new size: nothing at 04:52Z
+        b, w, _ = self.ev(self.resting(made="2026-12-06T04:47:19Z", pbut=34859)[:1],
+                          now=self.NOW + timedelta(minutes=5))
+        self.assertEqual((b, [x for x in w if x["rule"] == "write_race"]), ([], []))
+
+    def test_an_order_placed_after_the_write_still_breaches(self):
+        b, w, _ = self.ev(self.resting(made="2026-12-06T04:46:40Z")[:1])
+        self.assertEqual(rules(b), [("position_cap", "bid"), ("waves_unwind", "bid")])
+        self.assertEqual([x for x in w if x["rule"] == "write_race"], [])
+
+    def test_past_the_grace_it_breaches(self):
+        b, _, _ = self.ev(self.resting()[:1], now=datetime(2026, 12, 6, 4, 48, 29, tzinfo=timezone.utc))
+        self.assertEqual(rules(b), [("position_cap", "bid"), ("waves_unwind", "bid")])
+        b, _, _ = self.ev(self.resting()[:1], now=datetime(2026, 12, 6, 4, 48, 28, tzinfo=timezone.utc))
+        self.assertEqual(b, [])                                        # 119 s: still the race
+
+    def test_a_breach_at_the_old_sizes_too_stands(self):
+        # 85,394 resting would have broken a 60,000 bid size as well: not the write's doing
+        c = cfg(waves={"KXDPRESPRIMARY-28ID-PBUT": self.entry(825, 36231, 60000)},
+                switches={A.UNWIND_WAVES_ONLY_FILE: datetime(2026, 11, 8, tzinfo=timezone.utc).timestamp()},
+                k=self.k)
+        b, w, _ = self.ev(self.resting()[:1], c=c)
+        self.assertEqual(rules(b), [("position_cap", "bid"), ("waves_unwind", "bid")])
+
+    def test_other_rules_and_the_kill_switch(self):
+        # a past stop is not a size: it stands inside the grace
+        e = dict(self.entry(825, 36231, 99000), stop="2026-12-06T04:40:00Z")
+        c = cfg(waves={"KXDPRESPRIMARY-28ID-PBUT": e}, k=self.k)
+        b, _, _ = self.ev(self.resting()[:1], c=c)
+        self.assertEqual(rules(b), [("past_stop", "bid")])
+        # a side cut to 0 (OFF) by the write: side_off is a race too
+        e = dict(self.entry(825, 0, 99000))
+        c = cfg(waves={"KXDPRESPRIMARY-28ID-PBUT": e}, k=self.k)
+        b, w, _ = self.ev([dict(self.resting()[0], n=900.0)], c=c)
+        self.assertEqual(b, [])
+        self.assertEqual([x["race_rule"] for x in w if x["rule"] == "write_race"], ["side_off"])
+        b, _, _ = self.ev([dict(self.resting()[0], n=900.0)], c=c, grace=0.0)
+        self.assertEqual(rules(b), [("side_off", "bid")])
+        # an order with no readable time is never excused
+        b, _, _ = self.ev([dict(self.resting()[0], created="")])
+        self.assertEqual(rules(b), [("position_cap", "bid"), ("waves_unwind", "bid")])
+
+    def test_the_grace_knob(self):
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_WRITE_GRACE_SECS": "0"}):
+            self.assertEqual(A.write_grace_default(), 0.0)
+            self.assertEqual(A.build_parser().parse_args(["run"]).write_grace_secs, 0.0)
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_WRITE_GRACE_SECS": "x"}):
+            self.assertEqual(A.write_grace_default(), A.WRITE_GRACE_S)
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_WRITE_GRACE_SECS": "-5"}):
+            self.assertEqual(A.write_grace_default(), 0.0)
+        env = dict(os.environ)
+        env.pop("IMM_LIMITS_AUDIT_WRITE_GRACE_SECS", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(A.write_grace_default(), 120.0)
+
+
 class TestUnwindFullKnob(unittest.TestCase):
     """WAVE UNWIND AT FULL SIZE's cost line, as the running bot has it. The two 2026-12-05
     builds' definitions, verbatim."""
@@ -712,6 +842,25 @@ class TestRun(unittest.TestCase):
         self.assertEqual(rows[0]["unwind_full"]["c"], 50.0)
         self.assertIn("IMM_WAVE_UNWIND_FULL_UNDER_C unset, default 50", rows[0]["unwind_full"]["how"])
         self.assertIn("unreadable", rows[1]["unwind_full"]["how"])
+
+    def test_a_write_race_is_a_warning_in_the_row(self):
+        # the list's KX-OK cut to 100 a bid at 12:09:30Z; the bot's 300 from 12:07:58Z still
+        # rests 30 s later. With the grace: a warning; with --write-grace-secs 0: flagged.
+        with open(os.path.join(self.sd, A.PVD_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"stop": AHEAD, "markets": {"KX-OK": dict(
+                FULL, bid_size=100, ask_size=300,
+                usd_cap={"since": "2026-12-04T12:09:30Z", "pre": {"bid_size": 300},
+                         "why": "2026-12-04T12:09:30Z: cut"})}}, fh)
+        k = FakeKalshi([raw_order("KX-OK", "bid", "0.0500", 300, oid="b")], [])
+        A.run(self.args(), get=k, now=T0, sender=self.sender)
+        A.run(self.args("--write-grace-secs", "0"), get=k, now=T0 + timedelta(seconds=1),
+              sender=self.sender)
+        r = self.rows()
+        self.assertEqual((r[0]["breaches"], r[0]["warn_rules"], r[0]["write_grace"]),
+                         (0, {"write_race": 1}, 120.0))
+        self.assertEqual(r[0]["warns"][0]["race_rule"], "position_cap")
+        self.assertEqual((r[1]["breaches"], r[1]["by_rule"], r[1]["write_grace"]),
+                         (1, {"position_cap": 1}, 0.0))
 
     def test_positions_paged_and_fp(self):
         k = FakeKalshi([], [{"ticker": "KX-A", "position_fp": "-70.00"}, {"ticker": "KX-B", "position": 5},
@@ -1020,6 +1169,34 @@ class TestBotSourceDrift(unittest.TestCase):
                 'return abs(remaining - q.count) <= max(1.0, ATREF_COUNT_TOL_FRAC * q.count)',
                 'stale = age > order_refresh_secs(oid) or ('):
             self.has(s)
+
+    def test_entry_size_stamps(self):
+        """WRITE RACE reads the stamps the wave tuner writes when it changes an entry's sizes
+        (pvd_wave_tune.py, not the bot). A failure here means the tuner moved: re-read how it
+        stamps a size write and update STAMP_DICTS / STAMP_STRS / PRE_DICTS."""
+        p = os.path.join(HERE, "pvd_wave_tune.py")
+        if not os.path.exists(p):
+            self.skipTest("pvd_wave_tune.py not beside the test")
+        with open(p, encoding="utf-8") as fh:
+            tune = fh.read()
+        for s in ('stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")',
+                  'e["scaled"] = f"{stamp}: sizes x',
+                  'e["scaled_at"] = stamp',
+                  'e["bank"] = (f"{stamp}: banked $',
+                  'e["cheap"] = (f"{stamp}: touch ',
+                  'e["pinned"] = (f"{stamp}',
+                  'e["unpinned"] = f"{stamp}',
+                  'e["tpause"] = {"mode": want, "since": stamp',
+                  'rec_ = {"period": pk_, "since": since_}',
+                  'rec_.update({"pre": pre_, "set": set_, "usd": round(usd_, 2),',
+                  '"why": (f"{stamp}: "',
+                  'e["usd_cap"] = {"period": pk_, "since": since_, "released": stamp,',
+                  'rec_ = {"period": pk_, "since": stamp, "first": first_, "reads": reads_,'):
+            self.assertIn(s, tune, f"the wave tuner no longer says: {s}")
+        self.assertEqual((A.STAMP_DICTS, A.STAMP_STRS, A.PRE_DICTS),
+                         (("usd_cap", "pace_off", "tpause"),
+                          ("bank", "cheap", "scaled", "scaled_at", "pinned", "unpinned"),
+                          ("usd_cap", "pace_off")))
 
     def test_wave_unwind_full_size(self):
         # what a listed market's reducing side may rest: pvd_side_sizes (flip_through: + the
