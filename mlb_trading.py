@@ -213,6 +213,40 @@ def get_all_markets_for_series(series_ticker: str, status_filter: str = None) ->
 
     return all_markets
 
+
+# Kalshi moves a market to /historical/markets once it settles before its
+# historical cutoff (GET /historical/cutoff, market_settled_ts: about 60 days
+# back), and /markets stops returning it. Reading /markets alone shrank this
+# script's history to the last ~60 days, and to nothing once the series' last
+# settlement (2026-08-02) aged out: every run from 2026-10-08 to 12-06 then died
+# on the missing yes_rate column (12/06: /markets held 37 closed markets with no
+# result; /historical/markets held all 3,531 settled ones).
+HISTORICAL_MAX_PAGES = 100
+
+
+def get_historical_markets_for_series(series_ticker: str) -> List[Dict[str, Any]]:
+    """Every market of the series past Kalshi's historical cutoff (status
+    'finalized', with its result). Raises on a failed page: a partial history
+    would price from a truncated record and WRITE_TRUNCATE the results table
+    down to it."""
+    from urllib.parse import urlencode
+    out: List[Dict[str, Any]] = []
+    cursor = None
+    for page in range(1, HISTORICAL_MAX_PAGES + 1):
+        params = {"series_ticker": series_ticker, "limit": 1000}
+        if cursor:
+            params["cursor"] = cursor
+        resp = exchange_client.get("/historical/markets?" + urlencode(params))
+        markets = resp.get("markets") or []
+        out.extend(markets)
+        print(f"  Historical page {page}: {len(markets)} markets (total: {len(out)})")
+        cursor = resp.get("cursor")
+        if not cursor or not markets:
+            return out
+        time.sleep(SLEEP_BETWEEN_CALLS_SEC)
+    raise RuntimeError(f"/historical/markets for {series_ticker}: still paging after "
+                       f"{HISTORICAL_MAX_PAGES} pages ({len(out)} markets)")
+
 # =========================
 # PARSING
 # =========================
@@ -322,6 +356,15 @@ def main():
     all_markets = get_all_markets_for_series(SERIES_TICKER, status_filter=None)
     print(f"\n✓ Fetched {len(all_markets)} total markets")
 
+    print("\nFetching settled markets past Kalshi's historical cutoff...")
+    historical = get_historical_markets_for_series(SERIES_TICKER)
+    live_tickers = {m.get("ticker") for m in all_markets}
+    added = [dict(m, series_ticker=m.get("series_ticker") or SERIES_TICKER)
+             for m in historical if m.get("ticker") not in live_tickers]
+    all_markets = all_markets + added
+    print(f"✓ Added {len(added)} historical markets "
+          f"({len(historical) - len(added)} also live): {len(all_markets)} in all")
+
     if len(all_markets) == 0:
         print("⚠️  No markets found - returning empty dataframes")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
@@ -369,6 +412,9 @@ def main():
 
     if len(df_settled) == 0:
         print("⚠️  No settled markets found — cannot build historical data (expected for new series)")
+        alert("NO_SETTLED_HISTORY",
+              f"{SERIES_TICKER}: {len(df_results)} markets, none settled with a result "
+              f"(live + historical): no history to price from")
         df_results.loc[df_results['is_active'], 'market_status'] = 'active'
         return df_results, pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
@@ -3169,6 +3215,12 @@ PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "elite-contact-446323-q7")
 DATASET_ID = os.environ.get("GCP_DATASET_ID", "Kalshi")
 
 client = bigquery.Client(project=PROJECT_ID)
+
+# main() returns without a yes_rate column when no market is settled, and with
+# no columns at all when Kalshi lists none; every run from 2026-10-08 to 12-06
+# died here on KeyError 'yes_rate'. The column is only uploaded.
+if "yes_rate" not in df_results.columns:
+    df_results["yes_rate"] = np.nan
 
 df_results["yes_rate"] = pd.to_numeric(
     df_results["yes_rate"].replace("", np.nan),
