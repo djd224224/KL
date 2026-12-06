@@ -259,6 +259,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - **What only Jack can do** (a login, money, a token) goes in "Still waiting on you" every day it stays open, with the exact command.
   - **`ops:email-pass-failed` (P2):** the inbox could not be read (credentials, IMAP, Gmail). The section says why.
   - Never quote more of a personal email than its sender and subject. Newsletters and promotions are counts only. `IMM_REVIEW_EMAIL=0` turns the section off.
+- **(c4) The cheap-side books' series for Jack's OK** (section 6d, since 12/06; Jack: "bring 'cheap book suggestions for you to approve' into the daily review email so its centralized"). The daily check (`cheap_scan.py --discover`, 08:30 ET) lists the far-dated series outside the cheap-side list where a 1-2c rung would pay. The email shows them mechanically in their own block under the decisions, from evidence.json, and a real send marks them shown in `run-logs/cheap-scan/series.json`. Never make one a decision card or a finding. Do raise a STALE or missing check (the 08:30 task failed: `ops:cheap-discover-stale`, P3). Approving stays Jack's call: "approve <series> for the cheap-side books" (`cheap_scan.py --approve`). `IMM_REVIEW_CHEAP=0` turns the section off.
 - **(d)** Health-alert DOWN lines that coincide with bot restarts are a monitor bug, not an outage.
 - **(e)** Repo:
   - a sync failure streak above 2;

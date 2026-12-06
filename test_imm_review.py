@@ -3252,6 +3252,162 @@ class EmailTests(Base):
         self.assertIn("Kalshi shard 1 out of cash", pack)
 
 
+class CheapApprovalsTests(Base):
+    """Evidence section 6d (Jack 2026-12-06: "bring 'cheap book suggestions for
+    you to approve' into the daily review email so its centralized"): the
+    cheap-side check's far-dated series, in the review email, marked shown
+    after a real send."""
+    SERIES = {"approved": {"KXAPPR": {"at": "2026-12-06T20:00:00Z", "note": ""}},
+              "rejected": {"KXREJ": {"at": "2026-12-06T20:00:00Z", "why": "no"}},
+              "seen": {"KXOLD": {"first_seen": "2026-11-20", "emailed": "2026-11-21"},
+                       "KXOLDSUD": {"first_seen": "2026-11-20", "emailed": "2026-11-21"},
+                       "KXNEW": {"first_seen": "2026-12-06"}}}
+
+    def _c(self, s, usd=3.0, timing="scheduled", new=True):
+        return {"series": s, "title": f"{s} title", "category": "Politics", "first_seen": "2026-11-20T13:30:00Z",
+                "timing": timing, "timing_why": f"{s} why", "new": new, "n_list": 2, "yours": 1, "bot_more": 0,
+                "usd_day": usd, "risk": 100.0, "proj": 9.0, "horizon_min": "2028-11-07T15:00:00Z",
+                "horizon_max": "2028-11-07T15:00:00Z", "program_end": "2026-12-13T05:00:00Z",
+                "early": "This market will close early if the event occurs.",
+                "top": [{"ticker": f"{s}-28-A", "sub": "A", "side": "yes", "px": 1, "size": 5000,
+                         "share": 0.25, "usd_day": 2.0, "risk": 50.0}]}
+
+    def _cands(self):
+        unk = self._c("KXUNK", usd=1.0, timing=None)
+        unk["timing_err"] = "exit 1: Failed to authenticate"
+        # the check's own flags call every one new: series.json, read at collect, decides
+        return [self._c("KXNEW"), self._c("KXOLD", usd=5.0), self._c("KXPROOF", timing="sudden"),
+                self._c("KXOLDSUD", timing="soon"), unk, self._c("KXAPPR"), self._c("KXREJ")]
+
+    def _write(self, cands, hours_ago=20.0, series=None):
+        d = rv.cheap_dir()
+        self.assertTrue(d.startswith(self.root))              # never the live run-logs
+        os.makedirs(d, exist_ok=True)
+        at = (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(os.path.join(d, "discover.json"), "w", encoding="utf-8") as fh:
+            json.dump({"at": at, "bar": 1.1, "max_usd": 100, "books": 1234, "watching": ["A", "B"],
+                       "candidates": cands}, fh)
+        if series is not None:
+            with open(os.path.join(d, "series.json"), "w", encoding="utf-8") as fh:
+                fh.write(series if isinstance(series, str) else json.dumps(series))
+
+    def _series(self):
+        with open(os.path.join(rv.cheap_dir(), "series.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _collect(self):
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            return rv.collect(DAY, bootstrap_days=0, only=["cheap"])
+
+    def test_the_split_reads_new_and_decided_from_series_json_now(self):
+        self._write(self._cands(), series=self.SERIES)
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertEqual([c["series"] for c in ca["new"]], ["KXNEW", "KXUNK"])       # the biggest $/day first
+        self.assertEqual([c["series"] for c in ca["waiting"]], ["KXOLD"])            # emailed 11/21
+        self.assertEqual(ca["n_waiting"], 1)
+        self.assertEqual([c["series"] for c in ca["out_new"]], ["KXPROOF"])         # KXOLDSUD was named once
+        self.assertEqual(ca["out_seen"], ["KXOLDSUD"])
+        self.assertEqual(ca["decided"], ["KXAPPR", "KXREJ"])                        # approved / rejected since
+        self.assertEqual(ca["mark"], ["KXNEW", "KXUNK", "KXPROOF"])
+        self.assertFalse(ca["stale"])
+        self.assertEqual((ca["books"], ca["watching"]), (1234, 2))
+        self.assertEqual(ca["new"][0]["top"][0], {"ticker": "KXNEW-28-A", "sub": "A", "side": "yes", "px": 1,
+                                                  "size": 5000, "share": 0.25, "usd_day": 2.0})
+        self.assertNotIn("new", ca["new"][0])                                       # the check's flag is not kept
+
+    def test_an_unreadable_series_json_falls_back_and_is_never_written_over(self):
+        self._write([self._c("KXNEW"), self._c("KXOLD", new=False)], series="{not json")
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertTrue(ca["series_unreadable"])
+        self.assertEqual([c["series"] for c in ca["new"]], ["KXNEW"])
+        self.assertEqual([c["series"] for c in ca["waiting"]], ["KXOLD"])
+        self.assertIn("NOT marked", rv.mark_cheap_emailed(["KXNEW"], "2026-12-07"))
+        with open(os.path.join(rv.cheap_dir(), "series.json"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "{not json")
+        self.assertIn("none new", rv.mark_cheap_emailed([], "2026-12-07"))
+
+    def test_missing_stale_and_none(self):
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertTrue(ca["missing"])
+        self.assertIn("has not run", sr.render_cheap({"ev": {"cheap": ca}}))
+        self.assertIn("The daily check has not run", "\n".join(sr.cheap_text({"ev": {"cheap": ca}})))
+        self._write([], hours_ago=30)
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertTrue(ca["stale"])
+        h = sr.render_cheap({"ev": {"cheap": ca}})
+        self.assertIn("STALE, 30h old", h)
+        self.assertIn("None waiting", h)
+        self.assertIn("$1.10 by its program end at $100 a market", h)
+        self._write([self._c("KXOLDSUD", timing="soon")], series=self.SERIES)
+        h = sr.render_cheap({"ev": {"cheap": rv.sec_cheap_approvals(DAY)}})
+        self.assertIn("None waiting", h)
+        self.assertIn("and the timing check passes (1 left out in an earlier email: KXOLDSUD)", h)
+        self.assertEqual(sr.render_cheap({"ev": {}}), "")                 # not collected (IMM_REVIEW_CHEAP=0)
+        self.assertEqual(sr.cheap_text({"ev": {}}), [])
+        self.assertEqual(sr.cheap_counts({}), (0, 0, 0))
+
+    def test_the_pack_the_card_the_text_and_the_subject(self):
+        self._write(self._cands(), series=self.SERIES)
+        ev = self._collect()
+        self.assertEqual(len(ev["cheap"]["new"]), 2)
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## 6d. Cheap-side books", md)
+        self.assertIn("- NEW KXNEW -- KXNEW title [Politics]: 2 market(s) pay $3.00/day modelled", md)
+        self.assertIn("2 new, 1 waiting, 1 new left out by the timing check; 2 approved or rejected since the "
+                      "check (KXAPPR, KXREJ)", md)
+        self.assertIn("never make one of them a decision card", md)
+        self.assertIn("- waiting since 2026-11-20: KXOLD", md)
+        self.assertIn("- left out (sudden: KXPROOF why): KXPROOF", md)
+        md.encode("cp1252", errors="strict")
+        ctx = sr.load_ctx(DAY)
+        h = sr.render_cheap(ctx)
+        self.assertIn("Cheap-side books: series for your OK", h)
+        self.assertIn("approve KXNEW for the cheap-side books", h)
+        self.assertIn("reject KXNEW", h)
+        self.assertIn("KXNEW-28-A (A): YES bid 1c x 5,000, 25% of its side, $2.00 a day", h)
+        self.assertIn("Kalshi dates it Nov 7, 2028; 1 more with your orders there", h)
+        self.assertIn("SCHEDULED", h)
+        self.assertIn("Timing check: NOT CHECKED", h)
+        self.assertIn("Still waiting on you", h)
+        self.assertIn("Left out by the timing check", h)
+        self.assertIn("KXPROOF", h)
+        self.assertIn("2 approved or rejected since", h)
+        for s in ("KXOLDSUD", "KXAPPR", "KXREJ"):
+            self.assertNotIn(s, h)
+        text = "\n".join(sr.cheap_text(ctx))
+        self.assertIn("CHEAP-SIDE BOOKS: SERIES FOR YOUR OK (2 new, 1 waiting)", text)
+        self.assertIn('Approve: tell Claude "approve KXNEW for the cheap-side books"', text)
+        self.assertTrue(sr.subject_for(ctx).endswith("nothing needs you | 2 cheap-side series to approve"))
+        page = sr.render_html(ctx)
+        self.assertLess(page.index("Needs your OK"), page.index("Cheap-side books: series for your OK"))
+        subject, page, text, _ = sr.build(DAY)               # no review.md: the fallback email shows them too
+        self.assertTrue(subject.endswith("analysis did not run | 2 cheap-side series to approve"))
+        self.assertIn("approve KXNEW for the cheap-side books", page)
+        self.assertIn("CHEAP-SIDE BOOKS: SERIES FOR YOUR OK", text)
+
+    def test_only_a_real_send_marks_the_shown_series(self):
+        self._write(self._cands(), series=self.SERIES)
+        self._collect()
+        with mock.patch.object(sr, "send", return_value=True):
+            self.assertEqual(sr.main(["--day", DAY.isoformat(), "--dry"]), 0)
+            self.assertEqual(sr.main(["--day", DAY.isoformat(), "--test"]), 0)
+        with mock.patch.object(sr, "send", return_value=False):
+            self.assertEqual(sr.main(["--day", DAY.isoformat()]), 1)
+        self.assertEqual(self._series(), self.SERIES)                             # untouched
+        with mock.patch.object(sr, "send", return_value=True):
+            self.assertEqual(sr.main(["--day", DAY.isoformat()]), 0)
+        st, today = self._series(), datetime.now(rv.ET).date().isoformat()
+        for s in ("KXNEW", "KXUNK", "KXPROOF"):
+            self.assertEqual(st["seen"][s]["emailed"], today)
+        self.assertEqual(st["seen"]["KXNEW"]["first_seen"], "2026-12-06")         # kept
+        self.assertEqual(st["seen"]["KXOLD"], self.SERIES["seen"]["KXOLD"])        # not re-marked
+        self.assertEqual((st["approved"], st["rejected"]), (self.SERIES["approved"], self.SERIES["rejected"]))
+        ca = rv.sec_cheap_approvals(DAY)                                          # the next pack: all waiting
+        self.assertEqual((ca["new"], ca["out_new"]), ([], []))
+        self.assertEqual(sorted(c["series"] for c in ca["waiting"]), ["KXNEW", "KXOLD", "KXUNK"])
+
+
 class ConcentrationTests(Base):
     """R-261128-06: nothing showed a one-way book building inside a program
     that still paid (monthly rain at x15, 11/28: LA -1,611 net, 100% sold)."""
