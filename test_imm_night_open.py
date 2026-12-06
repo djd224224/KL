@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Tests for NIGHT FAMILY OPEN (Jack 2026-12-06: "evaluate markets only based
+on their night time behaviors, be open to all markets even if they're normally
+blocked given nighttime is different"): a live member of the night family
+(astest_family == "MLB") stands outside every block a series carries for how
+it trades by day -- the blocklist cuts, the series / event patterns, the
+company-KPI and Carbon Arc family blocks, the ended YouTube pilots,
+FREEZE_SERIES -- and answers only to another bot's book, a strike leg that
+pays nothing and an election night session's skips. The stop file, the
+pilot's end, a non-member or IMM_NIGHT_OPEN=0 put every block back.
+
+Run: python -m unittest test_imm_night_open
+"""
+
+import os
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module
+imm_test_sandbox.install()
+import incentive_mm as imm  # noqa: E402
+imm_test_sandbox.install(imm)
+import test_incentive_mm as tim                                     # noqa: E402
+from test_incentive_mm import FakeClient, _clean_persist             # noqa: E402
+
+IMM = imm.IncentiveMarketMaker
+
+
+def setUpModule():
+    tim.setUpModule()
+
+
+def tearDownModule():
+    tim.tearDownModule()
+
+
+MEMBER = "KXNIGHTTEST"                 # a night member carrying every day block
+OTHER = "KXDAYTEST"                    # the same blocks, not a member
+T = f"{MEMBER}-68DEC07-T5"
+T_OTHER = f"{OTHER}-68DEC07-T5"
+
+
+class NightOpenBase(unittest.TestCase):
+    def setUp(self):
+        stop = os.path.join(imm.STATUS_DIR, imm.ASTEST_MLB_STOP_FILE)
+        if os.path.exists(stop):
+            os.remove(stop)
+        self.addCleanup(lambda s=stop: os.path.exists(s) and os.remove(s))
+        for p in (mock.patch.dict(imm._astest_family_stop["MLB"],
+                                  {"checked": 0.0, "stopped": False}),
+                  mock.patch.object(imm, "ASTEST_ENABLE", True),
+                  mock.patch.object(imm, "ASTEST_MLB_ENABLE", True),
+                  mock.patch.object(imm, "ASTEST_MLB_UNTIL_TS", float("inf")),
+                  mock.patch.object(imm, "ASTEST_MLB_SERIES",
+                                    {"KXMLBNEXTTEAM", MEMBER, "KXBTCMAXMON", "KXMLBMENTION",
+                                     "KXB200WS", "KXHIGHNY", "KXETHY"}),
+                  mock.patch.object(imm, "NIGHT_OPEN", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _stop(self):
+        with open(os.path.join(imm.STATUS_DIR, imm.ASTEST_MLB_STOP_FILE), "w") as fh:
+            fh.write("stop")
+        imm._astest_family_stop["MLB"]["checked"] = 0.0
+
+    def day_blocks(self, kinds):
+        """Patch the named day blocks on for MEMBER and OTHER."""
+        both = {MEMBER, OTHER}
+        patches = {
+            "prefix": mock.patch.object(imm, "SERIES_BLOCKLIST_PREFIXES",
+                                        imm.SERIES_BLOCKLIST_PREFIXES
+                                        + (f"{MEMBER}-", f"{OTHER}-")),
+            "series_pattern": mock.patch.object(imm, "series_pattern_blocked",
+                                                lambda s: s in both),
+            "event_pattern": mock.patch.object(imm, "event_pattern_blocked",
+                                               lambda t: imm.series_of(t) in both),
+            "company_kpi": mock.patch.object(imm, "company_kpi_series", lambda s: s in both),
+            "ca_family": mock.patch.object(imm, "ca_family_blocked", lambda s: s in both),
+            "freeze": mock.patch.object(imm, "FREEZE_SERIES", frozenset(both)),
+            "yt2": mock.patch.multiple(imm, YT2_ENDED=True, yt2_series=lambda s: s in both),
+        }
+        for k in kinds:
+            p = patches[k]
+            p.start()
+            self.addCleanup(p.stop)
+
+
+class DayBlocksStandAside(NightOpenBase):
+    KINDS = ("prefix", "series_pattern", "event_pattern", "company_kpi",
+             "ca_family", "freeze", "yt2")
+
+    def test_each_day_block_alone_stands_aside_for_a_member_only(self):
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                self.doCleanups()
+                self.setUp()
+                self.day_blocks([kind])
+                self.assertTrue(imm.night_open_series(MEMBER))
+                self.assertFalse(IMM._blocked(T), kind)
+                self.assertFalse(IMM._blocked(f"{MEMBER}-X"), kind)      # the family probe
+                self.assertTrue(IMM._allowed(T), kind)
+                self.assertFalse(imm.night_open_series(OTHER))
+                self.assertTrue(IMM._blocked(T_OTHER), kind)
+                self.assertFalse(IMM._allowed(T_OTHER), kind)
+
+    def test_every_day_block_at_once(self):
+        self.day_blocks(self.KINDS)
+        self.assertFalse(IMM._blocked(T))
+        self.assertTrue(IMM._allowed(T))
+        self.assertTrue(IMM._blocked(T_OTHER))
+
+    def test_the_stop_file_the_end_and_the_switch_put_every_block_back(self):
+        self.day_blocks(self.KINDS)
+        self.assertFalse(IMM._blocked(T))
+        # the family's stop file
+        self._stop()
+        self.assertFalse(imm.night_open_series(MEMBER))
+        self.assertTrue(IMM._blocked(T))
+        os.remove(os.path.join(imm.STATUS_DIR, imm.ASTEST_MLB_STOP_FILE))
+        imm._astest_family_stop["MLB"]["checked"] = 0.0
+        self.assertFalse(IMM._blocked(T))
+        # the pilot's end
+        with mock.patch.object(imm, "ASTEST_MLB_UNTIL_TS", 0.0):
+            self.assertFalse(imm.night_open_series(MEMBER))
+            self.assertTrue(IMM._blocked(T))
+        # the family or every AS family off
+        with mock.patch.object(imm, "ASTEST_MLB_ENABLE", False):
+            self.assertTrue(IMM._blocked(T))
+        with mock.patch.object(imm, "ASTEST_ENABLE", False):
+            self.assertTrue(IMM._blocked(T))
+        # IMM_NIGHT_OPEN=0
+        with mock.patch.object(imm, "NIGHT_OPEN", False):
+            self.assertFalse(imm.night_open_series(MEMBER))
+            self.assertTrue(IMM._blocked(T))
+        self.assertFalse(IMM._blocked(T))
+
+    def test_a_member_with_no_day_block_is_unchanged(self):
+        self.assertFalse(IMM._blocked(T))
+        self.assertFalse(IMM._blocked("KXMLBNEXTTEAM-68GSPRINGER4-TOR"))
+
+
+class OtherBotsBooksStayBlocked(NightOpenBase):
+    def test_another_bots_book_stays_blocked_for_a_member(self):
+        for t in ("KXBTCMAXMON-BTC-68DEC31-12000000", "KXETHY-68DEC31-B5000",
+                  "KXMLBMENTION-68APR01NYYBOS-HR", "KXB200WS-68DEC11-T2.5",
+                  "KXHIGHNY-68DEC07-B45.5"):
+            with self.subTest(t=t):
+                self.assertTrue(imm.night_open_series(imm.series_of(t)), t)
+                self.assertTrue(imm.night_open_blocked(t), t)
+                self.assertTrue(IMM._blocked(t), t)
+                self.assertFalse(IMM._allowed(t), t)
+
+    def test_the_imms_own_high_family_is_not_another_bots(self):
+        with mock.patch.dict(imm._hight_state, {"series": {"KXHIGHNY": {}}}), \
+                mock.patch.object(imm, "HIGHT_ENABLE", True):
+            self.assertTrue(imm.hight_series("KXHIGHNY"))
+            self.assertFalse(imm.night_open_blocked("KXHIGHNY-68DEC07-B45.5"))
+            self.assertFalse(IMM._blocked("KXHIGHNY-68DEC07-B45.5"))
+
+    def test_a_leg_that_pays_nothing_and_an_ens_skip_stay_blocked(self):
+        self.day_blocks(("prefix",))
+        nqe = f"{MEMBER}-68DEC07-NQE"
+        self.assertIn("NQE", imm.MARKET_BLOCK_SUFFIXES)
+        self.assertTrue(IMM._blocked(nqe))
+        self.assertFalse(IMM._blocked(f"{MEMBER}-68DEC07"))         # the event: one dash
+        with mock.patch.object(imm, "ENS_SKIP_MARKETS", frozenset({T})):
+            self.assertTrue(IMM._blocked(T))
+
+    def test_every_owned_prefix_is_on_the_code_blocklist(self):
+        """The kept list mirrors ownership entries of SERIES_BLOCKLIST_PREFIXES:
+        a member never reaches past a block another bot's book relies on."""
+        for p in imm.OWNED_ELSEWHERE_PREFIXES:
+            self.assertTrue(any(p.startswith(q) for q in imm.SERIES_BLOCKLIST_PREFIXES), p)
+
+
+class CaFamilyUnwindSkipsAMember(NightOpenBase):
+    """A held market of a Carbon Arc family turned off unwinds at breakeven by
+    day -- not a night member's: the member is not off."""
+
+    def _want(self):
+        _clean_persist()
+        c = FakeClient()
+        close = c.markets["KXGOOD-99DEC31-A"]["close_time"]
+        for t in (T, T_OTHER):
+            c.markets[t] = {"ticker": t, "event_ticker": t.rsplit("-", 1)[0],
+                            "status": "active", "close_time": close,
+                            "yes_bid_dollars": "0.4000", "yes_ask_dollars": "0.5000",
+                            "volume_fp": "500.00"}
+            c.positions[t] = 120.0
+        bot = IMM(client=c, live=False)
+        for t in (T, T_OTHER):
+            bot.pnl.pos[t], bot.pnl.avg[t] = 120.0, 45.0
+        with mock.patch.object(imm, "log", lambda *_a, **_k: None):
+            bot._ca_family_unwind_manage({}, dict(c.positions))
+        return set(bot._ca_family_unwind)
+
+    def test_a_member_rides_a_non_member_unwinds(self):
+        self.day_blocks(("ca_family",))
+        self.assertEqual(self._want(), {T_OTHER})
+        with mock.patch.object(imm, "NIGHT_OPEN", False):
+            self.assertEqual(self._want(), {T, T_OTHER})
+
+
+class AMemberKeepsItsOwnBlackout(unittest.TestCase):
+    """The night family's override replaces a series' own; a member's own dark
+    window inside 00:00-07:00 ET (the gas monthly's AAA print, 03:05-04:00 ET)
+    is kept beside it (NIGHT_INNER_BLACKOUT)."""
+
+    @staticmethod
+    def et(h, mi=30, d=7):                                   # Mon 2026-12-07 ET
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        return datetime(2026, 12, d, h, mi, tzinfo=ZoneInfo("America/New_York")
+                        ).astimezone(timezone.utc)
+
+    def dark(self, series, d=7):
+        return "".join("D" if imm.series_in_blackout(series, self.et(h, d=d)) else "q"
+                       for h in range(24))
+
+    def test_the_kept_window_and_the_familys_both_hold(self):
+        ov = imm.SeriesOverride(blackout_et=("07:00", "00:00"))
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {MEMBER: ov}),                 mock.patch.dict(imm.NIGHT_INNER_BLACKOUT, {MEMBER: (("03:05", "04:00"), False)}):
+            self.assertEqual(self.dark(MEMBER), "qqqDqqq" + "D" * 17)
+            self.assertFalse(imm.series_in_blackout(MEMBER, self.et(3, 4)))
+            self.assertTrue(imm.series_in_blackout(MEMBER, self.et(3, 5)))
+            self.assertFalse(imm.series_in_blackout(MEMBER, self.et(4, 0)))
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {MEMBER: ov}),                 mock.patch.dict(imm.NIGHT_INNER_BLACKOUT, {MEMBER: (("03:05", "04:00"), True)}):
+            self.assertEqual(self.dark(MEMBER, d=12), "q" * 7 + "D" * 17)   # a Saturday
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {MEMBER: ov}):
+            self.assertEqual(self.dark(MEMBER), "q" * 7 + "D" * 17)
+
+    def test_a_malformed_window_is_never_inside(self):
+        with mock.patch.dict(imm.NIGHT_INNER_BLACKOUT, {MEMBER: (("3am", "4am"), False)}):
+            self.assertFalse(imm.series_in_blackout(MEMBER, self.et(3)))
+        with mock.patch.dict(imm.NIGHT_INNER_BLACKOUT, {MEMBER: (None, False)}):
+            self.assertFalse(imm.series_in_blackout(MEMBER, self.et(3)))
+
+    def test_the_gas_monthly_joining_keeps_the_aaa_print_blackout(self):
+        """A fresh import with KXAAAGASMAXM on the family: the AAA print
+        blackout is captured as the family's override replaces it."""
+        import subprocess
+        import json as _json
+        code = ("import json, sys; sys.path.insert(0, '.'); import imm_test_sandbox; "
+                "imm_test_sandbox.install(); import incentive_mm as imm; "
+                "imm_test_sandbox.install(imm); "
+                "print('RESULT ' + json.dumps({'inner': {s: list(w) for s, (w, _wd) in "
+                "imm.NIGHT_INNER_BLACKOUT.items()}, 'ov': list(imm.SERIES_OVERRIDES"
+                "['KXAAAGASMAXM'].blackout_et)}))")
+        env = dict(os.environ, IMM_ASTEST_MLB_SERIES="KXMLBNEXTTEAM,KXAAAGASMAXM")
+        env.pop("IMM_AAA_PRINT_SERIES", None)
+        env.pop("IMM_AAA_BLACKOUT_ET", None)
+        out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                             text=True, timeout=300,
+                             cwd=os.path.dirname(os.path.abspath(__file__)))
+        line = [x for x in out.stdout.splitlines() if x.startswith("RESULT ")]
+        self.assertTrue(line, out.stderr[-2000:])
+        got = _json.loads(line[-1][len("RESULT "):])
+        self.assertEqual(got["ov"], ["07:00", "00:00"])
+        self.assertEqual(got["inner"], {"KXAAAGASMAXM": ["03:05", "04:00"]})
+
+
+class TheSwitch(unittest.TestCase):
+    def test_on_by_default(self):
+        if "IMM_NIGHT_OPEN" not in os.environ:
+            self.assertTrue(imm.NIGHT_OPEN)
+
+
+if __name__ == "__main__":
+    unittest.main()
