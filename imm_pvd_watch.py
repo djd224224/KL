@@ -493,6 +493,32 @@ def latest_periods(rows: dict) -> set:
             or ({max(real_p)} if real_p else set()))
 
 
+# ONE RENEWAL, ONE START (Jack 2026-12-05 on the 8778 page: "Yes, merge them"). Kalshi starts
+# a renewal's programs seconds apart: 12/05 KXPRESSTATE's 100 markets began at 23:10:46, :47,
+# :48 and :49Z, and the page shows times to the minute, so the Latest relight header read
+# "3 from 12/5, 6:10 PM ET, 32 from 12/5, 6:10 PM ET, 34 from ..., 31 from ...".
+PERIOD_MERGE_SECS = 60
+
+
+def period_groups(periods: list) -> list:
+    """The latest block's program periods ([[start, markets], ...]) as the page names them:
+    a start within PERIOD_MERGE_SECS of its group's FIRST start joins that group, shown at
+    the first start with the markets added up -> [[first start, markets, [starts]], ...].
+    Only the names merge: the This relight filter still matches each market's exact period.
+    A start that does not parse stays a group of its own."""
+    out: list = []
+    first = None
+    for p, n in sorted(periods, key=lambda x: x[0]):
+        ts = _ts(p)
+        if out and ts is not None and first is not None and (ts - first).total_seconds() <= PERIOD_MERGE_SECS:
+            out[-1][1] += n
+            out[-1][2].append(p)
+        else:
+            out.append([p, n, [p]])
+            first = ts
+    return out
+
+
 def unwind_state(r: dict) -> str:
     """A page row's position state: "" (flat), "unwinding", "unwinding, nothing resting"
     or "holding + quoting" (see UNWINDING)."""
@@ -715,7 +741,8 @@ def poll(client, hist: dict) -> dict:
             else:
                 pre[t].append(fl)
         la = [rows[t] for t in lts if rows[t]["active"]]
-        latest = {"period": lp, "periods": [[p, sum(1 for t in lts if rows[t]["period"] == p)] for p in sorted(lps)],
+        lpn = [[p, sum(1 for t in lts if rows[t]["period"] == p)] for p in sorted(lps)]
+        latest = {"period": lp, "periods": lpn, "period_groups": period_groups(lpn),
                   "n": len(lts), "listed": len(la), "quoted": sum(1 for r in la if r["rest_ct"]),
                   "two_sided": sum(1 for r in la if r["sides"] == 2),
                   "both": sum(1 for r in la if our_sides(r) == "both sides"),
@@ -1093,7 +1120,7 @@ function render(){
   const L=d.latest;
   if(L){
     $('lhead').style.display='';$('thead').style.display='';
-    const LP=L.periods||[[L.period,L.n]];
+    const LP=L.period_groups||L.periods||[[L.period,L.n]];
     $('lhead').innerHTML=`Latest relight <span class="mut" style="font-weight:400;font-size:12px">(the ${L.n.toLocaleString()} markets on `+
       (LP.length>1?`the ${LP.length} program periods running now: `+LP.map(([p,n])=>`${n.toLocaleString()} from ${etS(p)} ET`).join(', ')
                   :`the program period from ${etS(LP[0][0])} ET`)+`: rewards banked this period, this period's fills only)</span>`;
@@ -1126,7 +1153,8 @@ function render(){
   $('scopebar').style.display=LPs.size?'':'none';
   if(LPs.size){$('sc_l').textContent=`This relight (${d.rows.filter(inL).length.toLocaleString()} markets)`;
     $('sc_w').textContent=`Whole wave (${d.rows.length.toLocaleString()})`;$('sc_l').className=useL?'on':'';$('sc_w').className=useL?'':'on'}
-  const scopeTxt=useL?'this relight: the markets on the program period'+(LPs.size>1?'s':'')+' from '+[...LPs].sort().map(p=>etS(p)+' ET').join(' and '):'';
+  const LG=(d.latest&&d.latest.period_groups)||[...LPs].sort().map(p=>[p]);
+  const scopeTxt=useL?'this relight: the markets on the program period'+(LG.length>1?'s':'')+' from '+LG.map(g=>etS(g[0])+' ET').join(' and '):'';
   $('sersub').textContent=useL?`(${scopeTxt}; trading and rewards are each market's since go-live)`:'(every period since go-live)';
   $('msub').innerHTML=useL?`<b>${RW.length.toLocaleString()} in this relight</b>`:`<b>whole wave, ${RW.length.toLocaleString()}</b>`;
   $('fsub').textContent=useL?'(this relight\'s markets, from the wave\'s last 40 fills)':'(the wave\'s last 40)';

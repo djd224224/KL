@@ -114,6 +114,26 @@ class TestTradingPL(unittest.TestCase):
         self.assertEqual(w.latest_periods(rows), {"2026-11-19T17:01:01Z"})
         self.assertEqual(w.latest_periods({"x": {"period": "wave-1104", "active": True}}), set())
 
+    def test_one_renewals_starts_seconds_apart_read_as_one_period(self):
+        # 12/05 on 8778: KXPRESSTATE's renewal began at 23:10:46-49Z and the header read
+        # "3 from 12/5, 6:10 PM ET, 32 from 12/5, 6:10 PM ET, ..." (Jack: "Yes, merge them")
+        lpn = [["2026-12-05T23:10:49Z", 31], ["2026-12-02T05:00:00Z", 255], ["2026-12-04T05:00:00Z", 560],
+               ["2026-12-05T23:10:46Z", 3], ["2026-12-05T23:10:47Z", 32], ["2026-12-05T23:10:48Z", 34]]
+        g = w.period_groups(lpn)
+        self.assertEqual([(p, n) for p, n, _ in g], [("2026-12-02T05:00:00Z", 255), ("2026-12-04T05:00:00Z", 560),
+                                                     ("2026-12-05T23:10:46Z", 100)])
+        self.assertEqual(g[2][2], ["2026-12-05T23:10:46Z", "2026-12-05T23:10:47Z",
+                                   "2026-12-05T23:10:48Z", "2026-12-05T23:10:49Z"])
+        # the window runs from the group's FIRST start: 60s joins, 61s starts a new group,
+        # and a chain of starts 50s apart does not walk one group across minutes
+        g = w.period_groups([["2026-12-05T23:10:00Z", 1], ["2026-12-05T23:10:50Z", 1],
+                             ["2026-12-05T23:11:00Z", 1], ["2026-12-05T23:11:01Z", 1], ["2026-12-05T23:11:40Z", 1]])
+        self.assertEqual([(p, n) for p, n, _ in g], [("2026-12-05T23:10:00Z", 3), ("2026-12-05T23:11:01Z", 2)])
+        # a start that does not parse stays alone; nothing in, nothing out
+        g = w.period_groups([["2026-12-05T23:10:00Z", 1], ["junk", 2]])
+        self.assertEqual([(p, n) for p, n, _ in g], [("2026-12-05T23:10:00Z", 1), ("junk", 2)])
+        self.assertEqual(w.period_groups([]), [])
+
 
 class TestCreditGap(unittest.TestCase):
     """2026-12-03: the crypto page (:8783) was off 11/27 to 12/04 (dash_off.txt);
