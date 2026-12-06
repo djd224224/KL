@@ -305,6 +305,33 @@ class CapTests(unittest.TestCase):
         L, _ = self.run_tune(extra=self._step_args(f))                         # lvl_at is old, the period's record new
         self.assertEqual(L[R1]["usd_cap"]["lvl"], 1300)
 
+    def test_a_level_the_scan_carries_onto_a_relit_entry_lists_there(self):
+        # Jack 2026-12-06 ("yes, build it"): the scan relists a market for its new period as a FRESH entry
+        # (its own sizes, no "pre"/"set"/"period"), carrying only the hard level's record
+        # (pvd_scan.LVL_KEYS). The tune lists it AT its level on its first run, its clock afresh.
+        f = os.path.join(self.d, "cap.json")
+        json.dump({R1: 800}, open(f, "w"))
+        self.proj[R1] = 0.60
+        self.dash_period = "2026-12-09T05:00:00Z"
+        old_at = (datetime.now(timezone.utc) - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rec = {"lvl": 1300.0, "lvl_at": old_at, "lvl_why": "x", "steps": 1, "cap": 800.0}
+        json.dump({"markets": {R1: entry(period_start="2026-12-09T05:00:00Z", usd_cap=dict(rec)),
+                               R2: entry(period_start="2026-12-09T05:00:00Z")}}, open(self.lst, "w"))
+        L, out = self.run_tune(extra=self._step_args(f))
+        uc = L[R1]["usd_cap"]
+        self.assertEqual((uc["lvl"], uc["period"], uc["steps"], uc["lvl_at"]),
+                         (1300, "2026-12-09T05:00:00Z", 1, old_at))           # carried, not stepped
+        self.assertEqual((L[R1]["bid_size"], L[R1]["ask_size"]), (1326, 1326))   # $980 sized UP to $1,300
+        # ...and its step clock starts with the period: no step in the period's first 30 min
+        L, _ = self.run_tune(extra=self._step_args(f))
+        self.assertEqual(L[R1]["usd_cap"]["lvl"], 1300)
+        # the same record without the step on: the level is dropped, the file's $800 cut
+        json.dump({"markets": {R1: entry(period_start="2026-12-09T05:00:00Z", usd_cap=dict(rec))}},
+                  open(self.lst, "w"))
+        L, _ = self.run_tune(extra=("--cap-usd", "500", "--cap-usd-file", f, "--cap-usd-file-hard"))
+        self.assertNotIn("lvl", L[R1]["usd_cap"])
+        self.assertEqual(L[R1]["bid_size"], 816)
+
     def test_idempotent_no_rewrite(self):
         L1, _ = self.run_tune()
         L2, out = self.run_tune()
