@@ -3,8 +3,9 @@
     python -m unittest test_imm_limits_audit
 
 Sandboxed: every file lives in a temp dir, Kalshi is a fake reader, alerts go to a fake
-sender, and subprocess.run is replaced so nothing can text or email. Nothing here imports
-incentive_mm; TestBotSourceDrift reads its source as text."""
+sender, and subprocess.run is replaced so nothing can text or email. imm_test_sandbox is
+installed before the audit is imported. Nothing here imports incentive_mm;
+TestBotSourceDrift reads its source as text."""
 import contextlib
 import glob
 import gzip
@@ -22,6 +23,12 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+
+# every test module installs the sandbox (test_imm_test_sandbox, rule of 12/03): the
+# audit's own live paths (LIVE_STATUS_DIR, the --status-dir default) point at a temp
+# folder before it is imported, and any write into the live run-logs is refused
+import imm_test_sandbox  # noqa: E402
+imm_test_sandbox.install()
 
 import imm_limits_audit as A  # noqa: E402
 
