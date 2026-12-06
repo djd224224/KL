@@ -265,5 +265,66 @@ class TestRelightCarriedLots(unittest.TestCase):
         self.assertEqual((void["real"], void["carried_real"], void["lots"]), (0.0, 0.0, []))
 
 
+class TestCarriedFromBeforeGoLive(unittest.TestCase):
+    """Jack 2026-12-05 on the 8778 page ("Yes, fix the page"): KXPRESSTATE-TX-28-R bought 675
+    YES @ 68c on 11/08, before the page's 11/11 go-live; the page showed it flat and quoting to
+    earn while the bot only rested its closing ask, and pvd_wave_tune judged it as an earner."""
+    GO = 1794399189.0                                    # 2026-11-11T12:13:09Z
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self._log_dir = w.LOG_DIR
+        w.LOG_DIR = self.tmp.name
+        w._pre_cache.clear()
+
+    def tearDown(self):
+        w.LOG_DIR = self._log_dir
+        w._pre_cache.clear()
+        self.tmp.cleanup()
+
+    def write(self, day, rows):
+        import json
+        with open(os.path.join(self.tmp.name, f"fills_{day}.jsonl"), "w", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+
+    def fill(self, t, ts, n, px, side):
+        return {"ticker": t, "ts": ts, "count": n, "yes_price_cents": px, "our_book_side": side}
+
+    def test_the_fills_before_the_go_live_carry_in_and_nothing_after(self):
+        tx, ms = "KXPRESSTATE-TX-28-R", "KXPRESSTATE-MS-28-R"
+        self.write("2026-11-08", [self.fill(tx, 1794104015, 675, 68.0, "bid"),
+                                  self.fill("KXOTHER-1", 1794104016, 5, 50.0, "bid")])
+        self.write("2026-11-11", [self.fill(ms, self.GO - 60, 100, 80.0, "ask"),     # the go-live day, before it
+                                  self.fill(ms, self.GO + 60, 40, 79.0, "bid")])     # after it: bot_fills'
+        self.write("2026-11-12", [self.fill(tx, self.GO + 86400, 10, 70.0, "bid")])
+        self.write("bad-name", [self.fill(tx, 1, 1, 1.0, "bid")])
+        pre = w.pre_golive_fills({tx, ms, "KXNONE"}, self.GO)
+        self.assertEqual(pre, {tx: [(675.0, 68.0)], ms: [(-100.0, 80.0)], "KXNONE": []})
+        # read once: the past days' logs are not read again for a ticker already read
+        for p in os.listdir(self.tmp.name):
+            os.remove(os.path.join(self.tmp.name, p))
+        self.assertEqual(w.pre_golive_fills({tx}, self.GO), {tx: [(675.0, 68.0)]})
+
+    def test_a_position_from_before_the_go_live_is_held_and_unwinding(self):
+        fx = w.fifo([], 62.0, carried=w.fifo([(675.0, 68.0)], None)["lots"])
+        held, cost = w.held_position(fx)
+        self.assertEqual((held, round(cost, 2)), (675.0, 459.0))           # Kalshi: 675, $459 exposure
+        self.assertEqual((fx["net"], fx["cost"], fx["open"], fx["real"]), (0, 0.0, 0.0, 0.0))   # not the page's trading
+        row = {"pos": round(held), "rest_ct": 675, "our_bid": None, "our_ask": 62}
+        self.assertEqual(w.unwind_state(row), "unwinding")
+        self.assertEqual(w.unwind_state({"pos": 0, "rest_ct": 675, "our_bid": None, "our_ask": 62}), "")
+
+    def test_its_close_is_a_close_not_a_new_short(self):
+        fx = w.fifo([(-675.0, 62.0)], 62.0, carried=[(675.0, 68.0)])
+        self.assertEqual((fx["closed"], fx["lots"], w.held_position(fx)), ([675.0], [], (0, 0.0)))
+        self.assertEqual((fx["carried_closed"], round(fx["carried_real"], 2), fx["real"]), (675.0, -40.5, 0.0))
+        part = w.fifo([(-200.0, 62.0), (50.0, 61.0)], 61.0, carried=[(675.0, 68.0)])
+        held, cost = w.held_position(part)
+        self.assertEqual((held, round(cost, 2)), (525.0, 353.5))           # 475 @ 68c carried + 50 @ 61c its own
+        self.assertEqual((part["net"], round(part["cost"], 2)), (50.0, 30.5))
+        self.assertEqual(part["carried_left"], [(475.0, 68.0)])
+
+
 if __name__ == "__main__":
     unittest.main()
