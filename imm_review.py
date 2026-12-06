@@ -7255,6 +7255,178 @@ def code_flags(git: dict) -> List[dict]:
                   "commit.", ev)]
 
 
+# ---------------------------------------------------------------------------
+# 6b. The limits audit (imm_limits_audit.py; task "KL imm limits-audit", every 5 min)
+# ---------------------------------------------------------------------------
+
+LIMITS_AUDIT_TASK = "KL imm limits-audit"
+LIMITS_AUDIT_EVERY_MIN = 5.0
+LIMITS_AUDIT_STALE_MIN = 15.0     # no run for this long when the pack is built: stopped (P1)
+LIMITS_AUDIT_GAP_MIN = 15.0       # a gap this long inside the day: that long with no check (P2)
+LIMITS_AUDIT_FAILED_P2 = 3        # failed runs on the day that make a P2 flag
+LIMITS_AUDIT_BLIND_RUNS = 6       # failed runs in a row now that count as stopped (its blind alert's bar)
+
+
+def _la_err_kind(err) -> str:
+    """'read: TimeoutError: run deadline ...' -> 'read: TimeoutError'; 'read truncated: ...' -> 'read truncated'."""
+    parts = str(err or "?").split(":")
+    return f"{parts[0].strip()}: {parts[1].strip()}" if len(parts) > 2 else parts[0].strip()
+
+
+def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
+    """6b. The independent limits audit (imm_limits_audit.py: outside the bot, read-only, every
+    5 min; Jack 2026-12-06): its runs on the ET day, the breaches it saw and confirmed (each
+    confirmed one was emailed then), its failed runs and gaps, and whether it is still running
+    when the pack is built -- the one failure it cannot report itself."""
+    now = time.time() if now is None else float(now)
+    d = os.path.join(STATUS_DIR, "limits_audit")
+    files = sorted(glob.glob(os.path.join(d, "audit_*.jsonl")))
+    state = _load_json(os.path.join(d, "state.json"), None)
+    if not files and not isinstance(state, dict):
+        return {"live": False}
+    since = None                      # its first row ever: the go-live
+    for r in (_iter_jsonl(files[0]) if files else ()):
+        since = _ts_of(r.get("ts"))
+        break
+    s, e = et_bounds(day)
+    rows = []
+    for u in utc_dates(day):
+        for r in _iter_jsonl(os.path.join(d, f"audit_{u}.jsonl")):
+            ts = _ts_of(r.get("ts"))
+            if ts is not None and s <= ts < e:
+                rows.append((ts, r))
+    rows.sort(key=lambda x: x[0])
+    start = max(s, since) if since is not None else s
+    end = min(e, now)
+    out: dict = {"live": True, "since": since, "from": start, "to": end, "runs": len(rows),
+                 "expected": int((end - start) // (LIMITS_AUDIT_EVERY_MIN * 60)) if end > start else 0}
+    ok = [(ts, r) for ts, r in rows if r.get("ok")]
+    bad = [(ts, r) for ts, r in rows if not r.get("ok")]
+    out["ok"], out["failed"] = len(ok), len(bad)
+    out["failed_kinds"] = dict(Counter(_la_err_kind(r.get("err")) for _, r in bad).most_common(6))
+    # gaps: the window's start to the first run, run to run, the last run to the window's end
+    pts = [start] + [ts for ts, _ in rows] + [end] if end > start else []
+    steps = [(a_, b_) for a_, b_ in zip(pts, pts[1:]) if b_ > a_]
+    out["gaps"] = [{"from": round(a_), "to": round(b_), "min": round((b_ - a_) / 60.0, 1)}
+                   for a_, b_ in steps if b_ - a_ > LIMITS_AUDIT_GAP_MIN * 60][:20]
+    out["longest_gap_min"] = round(max((b_ - a_ for a_, b_ in steps), default=0.0) / 60.0, 1)
+    # breaches: every row that checked (a truncated read checked part of the book: its
+    # findings are real); by_rule counts breach-runs (one breach on 10 runs counts 10)
+    keys: Dict[str, dict] = {}
+    by_rule: Counter = Counter()
+    for ts, r in rows:
+        for f in r.get("findings") or []:
+            k = f.get("key")
+            if not k:
+                continue
+            v = keys.setdefault(k, {"key": k, "first": ts, "runs": 0, "detail": _one_line(f.get("detail"), 160)})
+            v["last"], v["runs"] = ts, v["runs"] + 1
+        for rule, n in (r.get("by_rule") or {}).items():
+            by_rule[rule] += int(_f(n))
+    out["breach_runs"] = sum(1 for _, r in rows if int(_f(r.get("breaches"))))
+    out["breach_keys"] = len(keys)
+    out["by_rule"] = dict(by_rule.most_common())
+    out["breaches"] = sorted(keys.values(), key=lambda v: (-v["runs"], v["key"]))[:15]
+    # confirmed: once per breach; a failed email un-confirms it, so the next run confirms it
+    # again and resends: its email exits are listed in order
+    conf: Dict[str, dict] = {}
+    for ts, r in rows:
+        for k in r.get("new_confirmed") or []:
+            c = conf.setdefault(k, {"key": k, "at": ts, "alert_rcs": [], "detail": (keys.get(k) or {}).get("detail")})
+            if "alert_rc" in r:
+                c["alert_rcs"].append(r.get("alert_rc"))
+    out["confirmed"] = sorted(conf.values(), key=lambda v: (v["at"], v["key"]))[:20]
+    out["confirmed_n"] = len(conf)
+    out["blind_alerts"] = [{"at": ts, "rc": r.get("blind_alert_rc"), "err": _one_line(r.get("err"), 160)}
+                           for ts, r in rows if "blind_alert_rc" in r][:10]
+    last = ok[-1][1] if ok else (rows[-1][1] if rows else {})
+    out["warn_count"] = last.get("warn_count")
+    out["warn_peak"] = max((int(_f(r.get("warn_count"))) for _, r in ok), default=0)
+    out["warns"] = [{"ticker": w.get("ticker"), "side": w.get("side"), "rule": w.get("rule"),
+                     "detail": _one_line(w.get("detail"), 120)} for w in (last.get("warns") or [])[:8]]
+    out["unwind_full"] = last.get("unwind_full")
+    # now: state.json, which every run rewrites (a crash too, through main()'s net)
+    st = state if isinstance(state, dict) else {}
+    lr, lo = _ts_of(st.get("last_run")), _ts_of(st.get("last_ok"))
+    out["last_run"] = lr
+    out["last_run_ago_min"] = None if lr is None else round((now - lr) / 60.0, 1)
+    out["last_ok_ago_min"] = None if lo is None else round((now - lo) / 60.0, 1)
+    out["fail_streak_now"] = int(_f(st.get("fail_streak")))
+    op = st.get("open") if isinstance(st.get("open"), dict) else {}
+    out["open_now"] = len(op)
+    out["open_confirmed_now"] = sorted(
+        ({"key": k, "detail": _one_line(v.get("detail"), 160), "since": _ts_of(v.get("first_seen")),
+          "alerted": v.get("alerted_at") is not None}
+         for k, v in op.items() if isinstance(v, dict) and v.get("confirmed_at")), key=lambda v: v["key"])[:15]
+    out["now"] = now
+    return out
+
+
+def limits_audit_flags(day: date, la: dict, tasks: dict) -> List[dict]:
+    """Section 6b's flags. The audit emails its own confirmed breaches and its own blind
+    spells, but it cannot say that it stopped: that is the P1 here. `tasks` is the system
+    section's task read; only when it worked is the task's own state (task_state.json, which
+    that read just wrote) trusted."""
+    if not la or la.get("error") or not la.get("live"):
+        return []
+    out: List[dict] = []
+    why: List[str] = []
+    ts_state = (_load_json(os.path.join(REVIEW_DIR, "task_state.json"), {}) or {}) \
+        if tasks and not tasks.get("error") else {}
+    if ts_state:
+        t = ts_state.get(LIMITS_AUDIT_TASK)
+        if t is None:
+            why.append(f'the task "{LIMITS_AUDIT_TASK}" is missing')
+        elif t.get("s") == "Disabled":
+            why.append(f'the task "{LIMITS_AUDIT_TASK}" is disabled')
+    ago = la.get("last_run_ago_min")
+    if ago is None or ago > LIMITS_AUDIT_STALE_MIN:
+        why.append("no run is recorded" if ago is None else f"its last run was {ago:.0f} min before this pack")
+    elif int(_f(la.get("fail_streak_now"))) >= LIMITS_AUDIT_BLIND_RUNS:
+        why.append(f"its last {int(_f(la.get('fail_streak_now')))} runs all failed")
+    if why:
+        out.append(_flag("ops:limits-audit-stopped", "ops", "P1",
+                         "The limits audit is not checking the IMM's limits: " + "; ".join(why),
+                         "imm_limits_audit.py (task \"KL imm limits-audit\", every 5 min) is the only check outside "
+                         "the bot that its resting orders and positions stay inside the wave list, the cheap-side "
+                         "list, the switch files and the hand stops; while it is down nothing alerts on a breach. "
+                         "Find why (the task's last result, run-logs\\incentive-mm\\limits-audit-task.log, "
+                         "`python imm_limits_audit.py status`) and get it running again.",
+                         [f"state.json: last run {et_str(la.get('last_run'))} ET, failures in a row "
+                          f"{la.get('fail_streak_now')}"] + [f"Task Scheduler: {w}" for w in why if w.startswith("the task")]))
+    conf = la.get("confirmed") or []
+    if conf:
+        n = int(_f(la.get("confirmed_n"))) or len(conf)
+        rules = sorted({str(x["key"]).split("|")[0] for x in conf})
+        out.append(_flag(f"incident:limits-breach-{day.isoformat()}", "incident", "P1",
+                         f"The limits audit confirmed {n} breach(es) on the day ({', '.join(rules)})",
+                         "Each was seen on two runs 2+ minutes apart and emailed then. For each one: did the bot rest "
+                         "past a limit (a bot bug: what rested, for how long, what it cost) or did the audit misread "
+                         "a rule (fix the audit and its drift snippets in test_imm_limits_audit.py, never the bot to "
+                         "suit the audit)?",
+                         [f"{x['key']} confirmed {et_str(x['at'])} ET, email exit "
+                          f"{'/'.join(str(c) for c in x.get('alert_rcs') or []) or 'none (no --alert)'}: "
+                          f"{x.get('detail') or ''}" for x in conf]))
+    gaps = la.get("gaps") or []
+    if gaps:
+        tot = sum(_f(g.get("min")) for g in gaps)
+        out.append(_flag(f"ops:limits-audit-gaps-{day.isoformat()}", "ops", "P2",
+                         f"The limits audit did not run for {tot:.0f} min of the day ({len(gaps)} gap(s) over "
+                         f"{LIMITS_AUDIT_GAP_MIN:.0f} min; the longest {la.get('longest_gap_min')} min)",
+                         "No run means no check. Say why each gap happened (the box asleep or rebooting, a run held "
+                         "past its slot, a crash that wrote nothing) and whether it can happen again.",
+                         [f"{et_str(g['from'])} -> {et_str(g['to'])} ET ({g['min']} min)" for g in gaps]))
+    if int(_f(la.get("failed"))) >= LIMITS_AUDIT_FAILED_P2 or la.get("blind_alerts"):
+        nb = len(la.get("blind_alerts") or [])
+        out.append(_flag(f"ops:limits-audit-failed-runs-{day.isoformat()}", "ops", "P2",
+                         f"The limits audit failed {la.get('failed')} of its {la.get('runs')} runs on the day"
+                         + (f" and sent {nb} blind alert(s)" if nb else ""),
+                         "A failed run checks nothing. Say what failed (a Kalshi read, the 150 s deadline, a "
+                         "truncated read, the check itself, a crash) and fix the cause if it is ours.",
+                         [f"{k} x{n}" for k, n in (la.get("failed_kinds") or {}).items()]))
+    return out
+
+
 def sec_flags(day: date, ev: dict) -> dict:
     sy = ev.get("system") or {}
     raw = sy.get("incidents_raw") or {}
@@ -7269,6 +7441,7 @@ def sec_flags(day: date, ev: dict) -> dict:
     flags += memory_incident_flags(day, memory_notes(day))
     flags += code_flags(sy.get("git") or {})
     flags += book_flags(day, ev)           # section 1b: the tie-out, unmapped strategy keys, dark strategies
+    flags += limits_audit_flags(day, ev.get("limits_audit") or {}, sy.get("tasks") or {})   # 6b
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     flags.sort(key=lambda f: (order.get(f["severity"], 9), f["kind"] != "incident"))
     return {"flags": flags, "fixture_hits": hits, "incident_lines": len(lines),
@@ -7304,6 +7477,74 @@ def _ev_flags(ev: dict, a) -> None:
             a(f"| {r['path']} | {r['kind']} | +{r['add']}/-{r['del']} | {age} |")
         if uc.get("n", 0) > 40:
             a(f"| and {uc['n'] - 40} more | | | |")
+
+
+def _ev_limits_audit(ev: dict, a) -> None:
+    # 6b. the independent limits audit (sec_limits_audit; its flags are in section 0)
+    la = ev.get("limits_audit")
+    if la is None:
+        return
+    a("\n## 6b. Limits audit (imm_limits_audit.py: read-only, outside the bot, every 5 min)")
+    if la.get("error"):
+        a(f"- ERROR: {la['error']}")
+        return
+    if not la.get("live"):
+        a("Not live: no rows or state in run-logs/incentive-mm/limits_audit.")
+        return
+    a("It emails a breach it sees on two runs 2+ min apart, and 6 failed runs in a row, when they happen. "
+      "This is the record, and the one thing it cannot email: that it stopped (flag ops:limits-audit-stopped). "
+      "Task exits: 0 clean, 1 a confirmed breach open, 3 a failed run, so section 6 lists it as failing while "
+      "either holds.")
+    since, s = la.get("since"), la.get("from")
+    if s is None or la.get("to") is None or la["to"] <= s:
+        a(f"Not running in the day: it went live {et_str(since)} ET.")
+    else:
+        live = " (its go-live)" if since is not None and abs(since - s) < 1 else ""
+        a(f"Runs in the day: {la.get('runs')} of ~{la.get('expected')} expected (every "
+          f"{LIMITS_AUDIT_EVERY_MIN:.0f} min from {et_str(s)} ET{live} to {et_str(la['to'])} ET); "
+          f"ok {la.get('ok')}, failed {la.get('failed')}"
+          + (" (" + "; ".join(f"{k} x{n}" for k, n in (la.get("failed_kinds") or {}).items()) + ")"
+             if la.get("failed_kinds") else "")
+          + f"; longest gap {la.get('longest_gap_min')} min.")
+        for g in la.get("gaps") or []:
+            a(f"- gap {et_str(g['from'])} -> {et_str(g['to'])} ET: {g['min']} min with no run")
+    br = la.get("by_rule") or {}
+    a(f"Breaches: {la.get('breach_keys') or 0} distinct on {la.get('breach_runs') or 0} runs"
+      + (" (breach-runs by rule: " + ", ".join(f"{k} {v}" for k, v in br.items()) + ")" if br else "")
+      + f"; confirmed and emailed: {la.get('confirmed_n') or 0}.")
+    if la.get("breaches"):
+        a("")
+        a("| Breach (rule / ticker / side) | Runs | First ET | Last ET | Detail |")
+        a("|---|---:|---:|---:|---|")
+        for b in la["breaches"]:
+            a(f"| {_cell(b['key'].replace('|', ' / '), 90)} | {b['runs']} | {et_str(b['first'])} | "
+              f"{et_str(b.get('last'))} | {_cell(b.get('detail'), 140)} |")
+        if (la.get("breach_keys") or 0) > len(la["breaches"]):
+            a(f"| and {la['breach_keys'] - len(la['breaches'])} more | | | | |")
+    for c in la.get("confirmed") or []:
+        rcs = "/".join(str(x) for x in c.get("alert_rcs") or []) or "none (no --alert)"
+        a(f"- CONFIRMED {c['key']} at {et_str(c['at'])} ET (email exit {rcs}): {_cell(c.get('detail'), 160)}")
+    for b in la.get("blind_alerts") or []:
+        a(f"- BLIND ALERT at {et_str(b['at'])} ET (email exit {b.get('rc')}): {_cell(b.get('err'), 160)}")
+    if la.get("warn_count") is not None or la.get("warn_peak"):
+        a(f"Warnings (not breaches: a position over a cut cap with only closes resting, and the like): "
+          f"{la.get('warn_count')} at the day's last clean run, peak {la.get('warn_peak')}.")
+        for w in la.get("warns") or []:
+            a(f"- {w.get('ticker')} [{w.get('side')}] {w.get('rule')}: {_cell(w.get('detail'), 120)}")
+    uf = la.get("unwind_full") or {}
+    if uf:
+        a("Wave unwind at full size, as the running bot has it: "
+          + (f"under {_f(uf.get('c')):g}c" if _f(uf.get("c")) > 0 else "off") + f" ({uf.get('how')}).")
+    oc = la.get("open_confirmed_now") or []
+    a(f"Now ({et_str(la.get('now'))} ET, when this pack was built): last run "
+      + (f"{la['last_run_ago_min']:.0f} min ago ({et_str(la.get('last_run'))} ET)"
+         if la.get("last_run_ago_min") is not None else "never recorded")
+      + (f", last clean run {la['last_ok_ago_min']:.0f} min ago" if la.get("last_ok_ago_min") is not None else "")
+      + f"; failed runs in a row {la.get('fail_streak_now')}; open breaches {la.get('open_now')}, "
+      + f"{len(oc)} of them confirmed" + (":" if oc else "."))
+    for x in oc:
+        a(f"- OPEN {x['key']} since {et_str(x.get('since'))} ET"
+          + ("" if x.get("alerted") else " (NOT emailed yet)") + f": {_cell(x.get('detail'), 160)}")
 
 
 def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = None) -> dict:
@@ -7342,6 +7583,10 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
         ev["coverage"] = _section("coverage", sec_coverage, day)
     if want("system"):
         ev["system"] = _section("system", sec_system, day, bootstrap_days=bootstrap_days)
+    # 6b. the independent limits audit, every 5 min (Jack 2026-12-06: "Yes, add it"): its day
+    # and whether it is still running now; IMM_REVIEW_LIMITS_AUDIT=0 turns it off
+    if want("limits_audit") and os.environ.get("IMM_REVIEW_LIMITS_AUDIT", "1") != "0":
+        ev["limits_audit"] = _section("limits_audit", sec_limits_audit, day)
     if want("data"):
         ev["data"] = _section("data", sec_data, day)
     if want("changes"):
@@ -7972,6 +8217,7 @@ EV_SECTIONS = (
     ("4. Counterfactual", _ev_counterfactual),
     ("5. Coverage and uptime", _ev_coverage),
     ("6. System health", _ev_system),
+    ("6b. Limits audit", _ev_limits_audit),
     ("7. Data health", _ev_data),
     ("8. Changes", _ev_changes),
     ("9. Ledger", _ev_ledger),

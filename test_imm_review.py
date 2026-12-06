@@ -2617,6 +2617,236 @@ class FlagsTests(Base):
             self.assertNotIn("flags", rv.collect(DAY, bootstrap_days=0, only=["system", "flags"]))
 
 
+def _z(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class LimitsAuditTests(Base):
+    """Section 6b: the independent limits audit (imm_limits_audit.py, every 5 min; Jack
+    2026-12-06: "Yes, add it"). It emails its own breaches and blind spells; the review
+    keeps the record and raises the one failure the audit cannot report: that it stopped."""
+
+    K1, K2 = "past_stop|KXA-1|bid", "cheap_book|KXB-2|ask"
+
+    def audit_rows(self, rows, state=None):
+        by_day = defaultdict(list)
+        for r in rows:
+            by_day[r["ts"][:10]].append(r)
+        for u, rs in by_day.items():
+            self.jsonl(f"limits_audit/audit_{u}.jsonl", rs)
+        if state is not None:
+            self.write("limits_audit/state.json", json.dumps(state))
+
+    def day_rows(self):
+        """Every 5 min from 18:00 ET (the go-live) to 23:55 ET; none in 20:05-20:35 (a 40-min
+        gap); a deadline failure that sent the blind alert and a truncated read that still
+        saw K1; K1 confirmed at 21:05 (emailed); K2 confirmed at 22:00, its email failed,
+        so confirmed again at 22:05 and sent."""
+        out = []
+        t, end = _ts(DAY, 18, 0), rv.et_bounds(DAY)[1]
+        while t < end:
+            hm = datetime.fromtimestamp(t, rv.ET).strftime("%H:%M")
+            t0, t = t, t + 300
+            if "20:05" <= hm <= "20:35":
+                continue
+            r = {"ts": _z(t0), "ok": True, "err": None, "breaches": 0, "by_rule": {}, "findings": [],
+                 "warn_count": 1, "warns": [{"ticker": "KXC-3", "side": "ask", "rule": "held_over_cap",
+                                             "detail": "held short 375 past the entry's cap 250"}],
+                 "unwind_full": {"c": 50.0, "how": "default"}}
+            if hm == "19:00":
+                r.update(ok=False, err="read: TimeoutError: run deadline: 150 s passed before GET /portfolio/orders",
+                         fail_streak=6, blind_alert_rc=0)
+                for k in ("breaches", "by_rule", "findings", "warn_count", "warns"):
+                    r.pop(k)
+            if hm in ("21:00", "21:05", "21:10"):
+                r.update(breaches=1, by_rule={"past_stop": 1},
+                         findings=[{"key": self.K1, "rule": "past_stop", "detail": "bid 40 rests past the stop"}])
+            if hm == "21:10":
+                r.update(ok=False, truncated=True, err="read truncated: past the page cap, part of the book unchecked")
+            if hm == "21:05":
+                r.update(new_confirmed=[self.K1], alert_rc=0)
+            if hm in ("22:00", "22:05"):
+                r.update(breaches=1, by_rule={"cheap_book": 1},
+                         findings=[{"key": self.K2, "rule": "cheap_book", "detail": "ask 3 under the floor"}],
+                         new_confirmed=[self.K2], alert_rc=1 if hm == "22:00" else 0)
+            if hm == "23:00":
+                r["warn_count"] = 4
+            out.append(r)
+        return out
+
+    def test_not_live(self):
+        la = rv.sec_limits_audit(DAY)
+        self.assertEqual(la, {"live": False})
+        self.assertEqual(rv.limits_audit_flags(DAY, la, {"count": 3}), [])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        self.assertIn("Not live", "\n".join(L))
+        L = []
+        rv._ev_limits_audit({"limits_audit": {"error": "KeyError: 'x'"}}, L.append)
+        self.assertIn("- ERROR: KeyError: 'x'", "\n".join(L))
+        self.assertEqual(rv.limits_audit_flags(DAY, {"error": "x"}, {}), [])
+
+    def test_the_day_counts_gaps_breaches_and_now(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600                          # the 04:30 ET review
+        self.audit_rows(self.day_rows(), {"last_run": _z(now - 120), "last_ok": _z(now - 120), "fail_streak": 0,
+                                          "open": {}})
+        la = rv.sec_limits_audit(DAY, now=now)
+        self.assertEqual((la["live"], la["since"], la["from"], la["to"]), (True, _ts(DAY, 18), _ts(DAY, 18), e))
+        self.assertEqual((la["runs"], la["expected"], la["ok"], la["failed"]), (65, 72, 63, 2))
+        self.assertEqual(la["failed_kinds"], {"read: TimeoutError": 1, "read truncated": 1})
+        self.assertEqual([(g["from"], g["to"], g["min"]) for g in la["gaps"]],
+                         [(round(_ts(DAY, 20, 0)), round(_ts(DAY, 20, 40)), 40.0)])
+        self.assertEqual(la["longest_gap_min"], 40.0)
+        # K1 on 3 runs (the truncated read's findings count), K2 on 2
+        self.assertEqual((la["breach_keys"], la["breach_runs"]), (2, 5))
+        self.assertEqual(la["by_rule"], {"past_stop": 3, "cheap_book": 2})
+        self.assertEqual([(b["key"], b["runs"]) for b in la["breaches"]], [(self.K1, 3), (self.K2, 2)])
+        # each breach confirmed once; K2's failed email (exit 1) then its resend (0)
+        self.assertEqual(la["confirmed_n"], 2)
+        self.assertEqual([(c["key"], c["at"], c["alert_rcs"]) for c in la["confirmed"]],
+                         [(self.K1, _ts(DAY, 21, 5), [0]), (self.K2, _ts(DAY, 22, 0), [1, 0])])
+        self.assertEqual([b["at"] for b in la["blind_alerts"]], [_ts(DAY, 19, 0)])
+        self.assertEqual((la["warn_count"], la["warn_peak"]), (1, 4))
+        self.assertEqual(la["unwind_full"], {"c": 50.0, "how": "default"})
+        self.assertEqual((la["last_run_ago_min"], la["fail_streak_now"], la["open_now"]), (2.0, 0, 0))
+
+        fl = {f["fingerprint"]: f for f in rv.limits_audit_flags(DAY, la, {})}
+        self.assertEqual(sorted(fl), ["incident:limits-breach-2026-11-24", "ops:limits-audit-failed-runs-2026-11-24",
+                                      "ops:limits-audit-gaps-2026-11-24"])        # running now: not stopped
+        b = fl["incident:limits-breach-2026-11-24"]
+        self.assertEqual(b["severity"], "P1")
+        self.assertIn("confirmed 2 breach(es) on the day (cheap_book, past_stop)", b["title"])
+        self.assertIn(f"{self.K2} confirmed 11-24 22:00 ET, email exit 1/0", "\n".join(b["evidence"]))
+        g = fl["ops:limits-audit-gaps-2026-11-24"]
+        self.assertEqual(g["severity"], "P2")
+        self.assertIn("did not run for 40 min of the day (1 gap(s) over 15 min; the longest 40.0 min)", g["title"])
+        f = fl["ops:limits-audit-failed-runs-2026-11-24"]
+        self.assertIn("failed 2 of its 65 runs on the day and sent 1 blind alert(s)", f["title"])
+
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        md = "\n".join(L)
+        for s in ("## 6b. Limits audit",
+                  "Runs in the day: 65 of ~72 expected (every 5 min from 11-24 18:00 ET (its go-live) to 11-25 00:00 ET); "
+                  "ok 63, failed 2 (read: TimeoutError x1; read truncated x1); longest gap 40.0 min.",
+                  "- gap 11-24 20:00 -> 11-24 20:40 ET: 40.0 min with no run",
+                  "Breaches: 2 distinct on 5 runs (breach-runs by rule: past_stop 3, cheap_book 2); confirmed and "
+                  "emailed: 2.",
+                  f"- CONFIRMED {self.K2} at 11-24 22:00 ET (email exit 1/0)",
+                  "- BLIND ALERT at 11-24 19:00 ET (email exit 0)",
+                  "1 at the day's last clean run, peak 4",
+                  "- KXC-3 [ask] held_over_cap: held short 375 past the entry's cap 250",
+                  "under 50c (default)",
+                  "last run 2 min ago", "failed runs in a row 0; open breaches 0, 0 of them confirmed."):
+            self.assertIn(s, md)
+        self.assertIn("| past_stop / KXA-1 / bid | 3 | 11-24 21:00 | 11-24 21:10 | bid 40 rests past the stop |", md)
+
+    def test_a_day_without_a_single_problem_raises_nothing(self):
+        s, e = rv.et_bounds(DAY)
+        # live since the evening before: the whole day is expected, 288 runs
+        rows = [{"ts": _z(t), "ok": True, "breaches": 0, "findings": [], "warn_count": 0}
+                for t in [int(s) - 3600] + list(range(int(s) + 60, int(e), 300))]
+        self.audit_rows(rows, {"last_run": _z(e + 4.5 * 3600 - 60), "fail_streak": 0, "open": {}})
+        la = rv.sec_limits_audit(DAY, now=e + 4.5 * 3600)
+        self.assertEqual((la["since"], la["from"]), (s - 3600, s))
+        self.assertEqual((la["runs"], la["expected"], la["failed"], la["gaps"]), (288, 288, 0, []))
+        self.assertEqual(rv.limits_audit_flags(DAY, la, {}), [])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        self.assertIn("(every 5 min from 11-24 00:00 ET to 11-25 00:00 ET); ok 288, failed 0; longest gap 5.0 min.",
+                      "\n".join(L))
+
+    def test_stopped_is_p1_however_it_stopped(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        rows = [{"ts": _z(t), "ok": True, "breaches": 0, "findings": []} for t in range(int(_ts(DAY, 0, 1)), int(e), 300)]
+
+        def stopped(state, tasks=None, task_state=None):
+            shutil.rmtree(os.path.join(self.status, "limits_audit"), ignore_errors=True)
+            self.audit_rows(rows, state)
+            if task_state is not None:
+                os.makedirs(self.review, exist_ok=True)
+                with open(os.path.join(self.review, "task_state.json"), "w") as fh:
+                    json.dump(task_state, fh)
+            la = rv.sec_limits_audit(DAY, now=now)
+            return [f for f in rv.limits_audit_flags(DAY, la, tasks or {}) if f["fingerprint"] == "ops:limits-audit-stopped"]
+
+        fresh = {"last_run": _z(now - 60), "fail_streak": 0}
+        self.assertEqual(stopped(fresh), [])
+        s = stopped({"last_run": _z(now - 40 * 60), "fail_streak": 0})              # the box slept, the task stopped
+        self.assertEqual(s[0]["severity"], "P1")
+        self.assertIn("its last run was 40 min before this pack", s[0]["title"])
+        s = stopped({"last_run": _z(now - 60), "fail_streak": 6})                   # running, but blind
+        self.assertIn("its last 6 runs all failed", s[0]["title"])
+        self.assertEqual(stopped({"last_run": _z(now - 60), "fail_streak": 5}), [])
+        self.assertIn("no run is recorded", stopped(None)[0]["title"])              # rows, but no state
+        # the task itself, from the system section's read (task_state.json, which it just wrote)
+        others = {"KL imm other": {"s": "Ready", "r": 0, "l": ""}}
+        s = stopped(fresh, {"count": 2}, dict(others, **{rv.LIMITS_AUDIT_TASK: {"s": "Disabled", "r": 0, "l": ""}}))
+        self.assertIn('the task "KL imm limits-audit" is disabled', s[0]["title"])
+        self.assertIn('Task Scheduler: the task "KL imm limits-audit" is disabled', s[0]["evidence"])
+        s = stopped(fresh, {"count": 1}, others)
+        self.assertIn('the task "KL imm limits-audit" is missing', s[0]["title"])
+        # a task read that failed: its stale task_state.json is not trusted
+        self.assertEqual(stopped(fresh, {"error": "task query failed: x"}, others), [])
+        s = stopped({"last_run": _z(now - 40 * 60)}, {"count": 1}, others)          # both reasons, one flag
+        self.assertEqual(len(s), 1)
+        self.assertIn("missing; its last run was 40 min before this pack", s[0]["title"])
+
+    def test_open_confirmed_breaches_now(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        self.audit_rows([{"ts": _z(_ts(DAY, 12)), "ok": True, "breaches": 1, "findings": []}],
+                        {"last_run": _z(now - 60), "fail_streak": 0,
+                         "open": {self.K1: {"first_seen": now - 3600, "confirmed_at": now - 3000, "alerted_at": now - 3000,
+                                            "detail": "bid 40 rests past the stop"},
+                                  self.K2: {"first_seen": now - 600, "confirmed_at": now - 300, "detail": "ask 3"},
+                                  "x|KXD-4|bid": {"first_seen": now - 60, "detail": "seen once"}}})
+        la = rv.sec_limits_audit(DAY, now=now)
+        self.assertEqual(la["open_now"], 3)
+        self.assertEqual([(x["key"], x["alerted"]) for x in la["open_confirmed_now"]],
+                         [(self.K2, False), (self.K1, True)])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        md = "\n".join(L)
+        self.assertIn("open breaches 3, 2 of them confirmed:", md)
+        self.assertIn(f"- OPEN {self.K2} since 11-25 04:20 ET (NOT emailed yet): ask 3", md)
+        self.assertIn(f"- OPEN {self.K1} since 11-25 03:30 ET: bid 40 rests past the stop", md)
+
+    def test_live_only_after_the_day(self):
+        e = rv.et_bounds(DAY)[1]
+        self.audit_rows([{"ts": _z(e + 3600), "ok": True, "breaches": 0, "findings": []}],
+                        {"last_run": _z(e + 3600), "fail_streak": 0})
+        la = rv.sec_limits_audit(DAY, now=e + 3700)
+        self.assertEqual((la["runs"], la["expected"], la["gaps"], la["longest_gap_min"]), (0, 0, [], 0.0))
+        self.assertEqual(rv.limits_audit_flags(DAY, la, {}), [])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        self.assertIn("Not running in the day: it went live 11-25 01:00 ET.", "\n".join(L))
+
+    def test_collect_renders_6b_and_flags_a_disabled_task(self):
+        self.audit_rows([{"ts": _z(_ts(DAY, h)), "ok": True, "breaches": 0, "findings": []} for h in range(24)],
+                        {"last_run": _z(rv.time.time() - 60), "fail_streak": 0, "open": {}})
+        tasks = [{"n": "KL imm limits-audit", "s": "Disabled", "r": 0, "l": "2026-11-24T23:55:00"},
+                 {"n": "KL imm other", "s": "Ready", "r": 0, "l": "2026-11-24T23:00:00"}]
+        with mock.patch.object(rv, "_ps_json", return_value=tasks), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system", "limits_audit", "flags"])
+        self.assertFalse(ev["limits_audit"].get("error"))
+        fl = {f["fingerprint"]: f for f in ev["flags"]["flags"]}
+        self.assertIn('the task "KL imm limits-audit" is disabled', fl["ops:limits-audit-stopped"]["title"])
+        self.assertIn("ops:limits-audit-gaps-2026-11-24", fl)      # hourly rows: 23 gaps of an hour
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertLess(md.index("## 6. System health"), md.index("## 6b. Limits audit"))
+        self.assertIn("Runs in the day: 24 of ~", md)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_LIMITS_AUDIT": "0"}), \
+                mock.patch.object(rv, "_ps_json", return_value=tasks), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system", "limits_audit", "flags"])
+        self.assertNotIn("limits_audit", ev)
+        self.assertFalse([f for f in ev["flags"]["flags"] if "limits" in f["fingerprint"]])
+
+
 class ConcentrationTests(Base):
     """R-261128-06: nothing showed a one-way book building inside a program
     that still paid (monthly rain at x15, 11/28: LA -1,611 net, 100% sold)."""

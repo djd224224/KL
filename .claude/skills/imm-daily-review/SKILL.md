@@ -203,6 +203,12 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - On 11/27 the review filed "KL remote-control check 0x1 (chronic)" as P3 hygiene. Its log said the claude login had been dead since 11/10: the box had been unreachable from Jack's phone for 17 days.
   - A task for a finished experiment (it exits at its end date) gets disabled, not fixed. The q15 and temp shadow collectors ran every 10 minutes for a month after they ended, until 11/27.
   - A task Jack disabled is listed under "Disabled", not as failing. Leave it alone unless he asks.
+- **(c2) The limits audit** (section 6b): `imm_limits_audit.py`, task "KL imm limits-audit", every 5 min, read-only, live since 12/06 (Jack: "Yes, add it" to this check). It compares the bot's resting orders and positions with the wave list, the cheap-side list, the switch files and the hand stops, and emails its own confirmed breaches and blind spells as they happen. Section 0 carries its four flags:
+  - `ops:limits-audit-stopped` (P1): the task is missing or disabled, there was no run for 15+ min when the pack was built, or the last 6+ runs all failed. While it is down, nothing outside the bot checks the limits. Find why: the task's last result, `run-logs\incentive-mm\limits-audit-task.log` (tracebacks), `python imm_limits_audit.py status`.
+  - `incident:limits-breach-<day>` (P1): a breach seen on two runs 2+ min apart (emailed then). For each one, decide: did the bot rest past a limit (a bot bug: what rested, for how long, what it cost), or did the audit misread a rule? An audit false positive is fixed in the audit and its drift snippets (`test_imm_limits_audit.py`, TestBotSourceDrift), never in the bot to suit the audit.
+  - `ops:limits-audit-gaps-<day>` (P2): 15+ min with no run (the box asleep or rebooting, a run held past its slot).
+  - `ops:limits-audit-failed-runs-<day>` (P2): 3+ failed runs on the day, or a blind alert (a Kalshi read failing, the 150 s deadline, a truncated read, a crash).
+  - The task exits 1 while a confirmed breach is open and 3 after a failed run, so (c) lists it as failing then: that is the audit reporting, not the audit broken. Its warnings (a position over a cut cap with only closes resting) are not breaches.
 - **(d)** Health-alert DOWN lines that coincide with bot restarts are a monitor bug, not an outage.
 - **(e)** Repo:
   - a sync failure streak above 2;
