@@ -8375,7 +8375,13 @@ def _ev_email(ev: dict, a) -> None:
 
 NORTHSTAR_TARGET = 100.0
 NORTHSTAR_BASELINE_DAY = "2026-12-06"     # the day Jack set it; moat/northstar.json may restate the baseline
-NORTHSTAR_WINDOW = 30                     # days in the run-rate the multiple is read on
+# Every run-rate is read over whole weeks. Kalshi pays most rewards in one batch
+# that lands before the Sunday 07:00 ET row, so a 30-day window holds 4 or 5 of
+# them and its rate swings by a sixth on the count alone; 7 x n days always
+# holds n. The multiple compares the baseline and today over the same window.
+NORTHSTAR_WINDOW = 56                     # the multiple's window, unless the plan's baseline names its own
+NORTHSTAR_PACE_DAYS = 28                  # the pace: the last 4 weeks against the 4 before them
+NORTHSTAR_RATES = (7, 28, 56, 91)         # the run-rates the section shows, in days
 NORTHSTAR_STALL_DAYS = 2                  # this many days without a step forward is said plainly
 NORTHSTAR_MS_STATUSES = ("todo", "in_progress", "done", "blocked", "dropped")
 _FIRM_COLS = ("cash", "positions_value", "equity", "kalshi_positions_value", "perps_equity",
@@ -8476,6 +8482,25 @@ def firm_rate(rows: List[dict], key: str, days: int, end: Optional[str] = None) 
             "to": last["d"], "full": span == days}
 
 
+def _ns_window(plan: Optional[dict]) -> int:
+    """The days the multiple is read on: the plan's baseline window_days (7 to
+    364), else NORTHSTAR_WINDOW."""
+    bl = (plan or {}).get("baseline")
+    try:
+        n = int(bl.get("window_days") or 0) if isinstance(bl, dict) else 0
+    except (TypeError, ValueError):
+        n = 0
+    return n if 7 <= n <= 364 else NORTHSTAR_WINDOW
+
+
+def _ns_span(n) -> str:
+    """56 -> "8 weeks", 7 -> "1 week", 30 -> "30 days"."""
+    n = int(n or 0)
+    if n and n % 7 == 0:
+        return f"{n // 7} week" + ("s" if n != 7 else "")
+    return f"{n} days"
+
+
 def _northstar_plan() -> Tuple[Optional[dict], Optional[str]]:
     p = northstar_path()
     if not os.path.exists(p):
@@ -8541,7 +8566,8 @@ def sec_northstar(day: date, ev: dict) -> dict:
     iso = day.isoformat()
     plan, plan_err = _northstar_plan()
     target = _f((plan or {}).get("target_multiple"), NORTHSTAR_TARGET) or NORTHSTAR_TARGET
-    out: dict = {"csv": BALANCE_CSV, "target_multiple": target,
+    win = _ns_window(plan)
+    out: dict = {"csv": BALANCE_CSV, "target_multiple": target, "window_days": win,
                  "basis": "MEASURED: the portfolio digest's 07:00 ET rows; the account on Kalshi's valuation; "
                           "profit = account - deposits + withdrawals. est adds the unpaid-rewards estimate "
                           "(MODELLED)"}
@@ -8563,20 +8589,20 @@ def sec_northstar(day: date, ev: dict) -> dict:
         daily = firm_daily(rows, "profit")
         firm["daily"] = daily[-14:]
         rates: dict = {}
-        for lab, n in (("7d", 7), ("30d", NORTHSTAR_WINDOW), ("90d", 90)):
-            rates[lab] = firm_rate(rows, "profit", n)
-            rates[lab + "_est"] = firm_rate(rows, "est", n)
+        for n in sorted(set(NORTHSTAR_RATES) | {win}):
+            rates[f"{n}d"] = firm_rate(rows, "profit", n)
+            rates[f"{n}d_est"] = firm_rate(rows, "est", n)
         firm["rates"] = rates
         vals = [v for _, v in daily]
         firm["risk_all"] = dict(window_stats(vals), **{"from": daily[0][0] if daily else None})
-        firm["risk_30d"] = window_stats(vals[-NORTHSTAR_WINDOW:])
+        firm["risk_window"] = dict(window_stats(vals[-win:]), days=win)
         if rec:
             peak = max(rec, key=lambda r: r["profit"])
             firm["peak"] = {"d": peak["d"], "profit": peak["profit"]}
             firm["drawdown_now"] = round(rec[-1]["profit"] - peak["profit"], 2)
-        r30 = rates.get("30d") or {}
-        if r30 and last["av"]:
-            firm["return_on_account_yr"] = round(r30["usd_day"] * 365 / last["av"], 3)
+        rw = rates.get(f"{win}d") or {}
+        if rw and last["av"]:
+            firm["return_on_account_yr"] = round(rw["usd_day"] * 365 / last["av"], 3)
         # the collateral Kalshi released early: cash it takes back when the positions change or settle
         snap = _load_json(os.path.join(os.path.dirname(BALANCE_CSV), f"pf_snapshot_{last['d']}.json"))
         if isinstance(snap, dict) and snap.get("collateral_returned") is not None:
@@ -8586,29 +8612,30 @@ def sec_northstar(day: date, ev: dict) -> dict:
             base = {"usd_day": _f(bl.get("usd_day")), "day": bl.get("day"), "basis": bl.get("basis") or "profit",
                     "window_days": bl.get("window_days"), "source": "moat/northstar.json"}
         else:
-            b = firm_rate(rows, "profit", NORTHSTAR_WINDOW, end=NORTHSTAR_BASELINE_DAY)
+            b = firm_rate(rows, "profit", win, end=NORTHSTAR_BASELINE_DAY)
             base = ({"usd_day": b["usd_day"], "day": b["to"], "basis": "profit", "window_days": b["days"],
-                     "source": "provisional: the 30 days to the baseline day, until moat/northstar.json "
+                     "source": f"provisional: the {_ns_span(win)} to the baseline day, until moat/northstar.json "
                                "records it"} if b else {})
         out["baseline"] = base
-        now = r30.get("usd_day") if r30 else None
+        now = rw.get("usd_day") if rw else None
         if base.get("usd_day") and base["usd_day"] > 0 and now is not None:
             mult = now / base["usd_day"]
             out["multiple"] = round(mult, 3)
             out["target_usd_day"] = round(base["usd_day"] * target, 2)
             out["log_progress"] = round(math.log(mult) / math.log(target), 3) if mult > 0 and target > 1 else None
-        # the pace: this window's rate against the window before it, beside the growth
-        # every 30 days that 100x needs to stay on, over 1, 2 and 3 years from the multiple now
-        if r30:
-            prior_end = (date.fromisoformat(r30["to"]) - timedelta(days=NORTHSTAR_WINDOW)).isoformat()
-            p30 = firm_rate(rows, "profit", NORTHSTAR_WINDOW, end=prior_end)
-            pace: dict = {"prior": p30}
-            if p30 and p30["usd_day"] > 0 and now is not None and now > 0:
-                pace["growth_30d"] = round(now / p30["usd_day"], 3)
+        # the pace: the last 4 weeks against the 4 before them, beside the growth every
+        # 4 weeks that 100x needs to stay on, over 1, 2 and 3 years from the multiple now
+        rp = rates.get(f"{NORTHSTAR_PACE_DAYS}d") or {}
+        if rp:
+            prior_end = (date.fromisoformat(rp["to"]) - timedelta(days=NORTHSTAR_PACE_DAYS)).isoformat()
+            pp = firm_rate(rows, "profit", NORTHSTAR_PACE_DAYS, end=prior_end)
+            pace: dict = {"days": NORTHSTAR_PACE_DAYS, "prior": pp}
+            if pp and pp["usd_day"] > 0 and rp["usd_day"] > 0:
+                pace["growth"] = round(rp["usd_day"] / pp["usd_day"], 3)
             m = out.get("multiple")
             if m and 0 < m < target:
-                pace["needs_30d"] = {str(y): round((target / m) ** (NORTHSTAR_WINDOW / (365.0 * y)), 3)
-                                     for y in (1, 2, 3)}
+                pace["needs"] = {str(y): round((target / m) ** (NORTHSTAR_PACE_DAYS / (365.0 * y)), 3)
+                                 for y in (1, 2, 3)}
             out["pace"] = pace
     # the IMM's own 30 days (section 1), beside the firm's
     w30 = (ev.get("scorecard") or {}).get("30d") or {}
@@ -8616,7 +8643,8 @@ def sec_northstar(day: date, ev: dict) -> dict:
         imm = {"net_day_30d": w30.get("mean"), "rew_day_30d": w30.get("rew_mean"),
                "pnl_day_30d": w30.get("pnl_mean"), "max_dd_30d": w30.get("max_dd"), "worst_30d": w30.get("worst"),
                "tax_30d": w30.get("tax"), "sharpe_30d": w30.get("sharpe")}
-        f30 = ((firm.get("rates") or {}).get("30d") or {}).get("usd_day")
+        # like with like: the firm over the scorecard's own 30 days
+        f30 = (firm_rate(rows, "profit", 30) or {}).get("usd_day") if rows else None
         if f30 and f30 > 0 and w30.get("mean") is not None:
             imm["share_of_firm_30d"] = round(_f(w30["mean"]) / f30, 3)
         out["imm"] = imm
@@ -8768,8 +8796,11 @@ def _ev_northstar(ev: dict, a) -> None:
                 return "n/a"
             return f"{_usd(x['usd_day'])}/day" + ("" if x.get("full") else f" (only {x['days']} days)")
 
-        a(f"- **Profit run-rate [M]:** 30 days {rt('30d')}; 7 days {rt('7d')}; 90 days {rt('90d')}. With the "
-          f"unpaid-rewards estimate [MOD]: 30 days {rt('30d_est')}, 7 days {rt('7d_est')}.")
+        win = int(_f(ns.get("window_days"), NORTHSTAR_WINDOW))
+        a("- **Profit run-rate [M]:** " + "; ".join(f"{_ns_span(n)} {rt(f'{n}d')}"
+                                                     for n in [win] + [n for n in NORTHSTAR_RATES if n != win])
+          + f". With the unpaid-rewards estimate [MOD]: {_ns_span(win)} {rt(f'{win}d_est')}, 1 week "
+          f"{rt('7d_est')}. Whole weeks only: most rewards land in one Sunday batch.")
         base = ns.get("baseline") or {}
         if base.get("usd_day") is not None:
             mult = ns.get("multiple")
@@ -8777,38 +8808,40 @@ def _ev_northstar(ev: dict, a) -> None:
             lp = ns.get("log_progress")
             ltxt = "n/a" if lp is None else f"{lp * 100:.0f}%"
             a(f"- **Against the target:** the baseline is {_usd(base['usd_day'])}/day ({base.get('window_days')} days "
-              f"to {base.get('day')}; {base.get('source')}). Now **{mtxt}** of it. The target, "
-              f"{_f(ns.get('target_multiple')):.0f}x, is {_usd(ns.get('target_usd_day'))}/day; on a log scale "
-              f"the firm is {ltxt} of the way.")
+              f"to {base.get('day')}; {base.get('source')}). Now **{mtxt}** of it, over the {_ns_span(win)} to "
+              f"{f.get('as_of')}. The target, {_f(ns.get('target_multiple')):.0f}x, is "
+              f"{_usd(ns.get('target_usd_day'))}/day; on a log scale the firm is {ltxt} of the way.")
         pace = ns.get("pace") or {}
         p = pace.get("prior") or {}
-        nd = pace.get("needs_30d") or {}
+        nd = pace.get("needs") or {}
+        span = _ns_span(pace.get("days") or NORTHSTAR_PACE_DAYS)
         need = ("; 100x in 1 / 2 / 3 years needs " + " / ".join(f"{nd[k]:.2f}x" for k in ("1", "2", "3") if k in nd)
-                + " every 30 days, sustained") if nd else ""
-        if pace.get("growth_30d") is not None:
-            a(f"- **Pace [M]:** the last 30 days ran {pace['growth_30d']:.2f}x the 30 before them "
+                + f" every {span}, sustained") if nd else ""
+        if pace.get("growth") is not None:
+            a(f"- **Pace [M]:** the last {span} ran {pace['growth']:.2f}x the {span} before them "
               f"({_usd(p.get('usd_day'))}/day to {p.get('to')}){need}.")
         elif p or need:
-            a(f"- **Pace [M]:** the 30 days to {p.get('to')} ran {_usd(p.get('usd_day'))}/day{need}.")
+            a(f"- **Pace [M]:** the {span} to {p.get('to')} ran {_usd(p.get('usd_day'))}/day{need}.")
         a(f"- **Profit to date [M]:** {_usd(f.get('profit'))} (account {_usd(f.get('account_value'), False)} - "
           f"deposits {_usd(f.get('deposited'), False)} + withdrawals {_usd(f.get('withdrawn'), False)}); "
           f"{_usd(f.get('est'))} with the {_usd(f.get('unpaid'), False)} of rewards not yet paid [MOD].")
         ra = f.get("risk_all") or {}
-        r30 = f.get("risk_30d") or {}
+        rw = f.get("risk_window") or {}
         if ra.get("n"):
             dd = f.get("drawdown_now")
             pk = f.get("peak") or {}
             ddtxt = "at a new peak" if not dd else f"{_usd(dd)} below the {pk.get('d')} peak"
             a(f"- **Risk [M], {ra['n']} days from {ra.get('from')}:** Sharpe {_fmt(ra.get('sharpe'))}, Sortino "
               f"{_fmt(ra.get('sortino'))}, worst day {_usd(ra.get('worst'))}, max drawdown {_usd(ra.get('max_dd'))}, "
-              f"{ra.get('green')} of {ra['n']} days green; now {ddtxt}. Last 30 days: Sharpe {_fmt(r30.get('sharpe'))}, "
-              f"worst day {_usd(r30.get('worst'))}, max drawdown {_usd(r30.get('max_dd'))}.")
+              f"{ra.get('green')} of {ra['n']} days green; now {ddtxt}. Last {_ns_span(rw.get('days') or win)}: "
+              f"Sharpe {_fmt(rw.get('sharpe'))}, worst day {_usd(rw.get('worst'))}, max drawdown "
+              f"{_usd(rw.get('max_dd'))}.")
         roa = f.get("return_on_account_yr")
         coll = f.get("collateral_returned")
         cash = f.get("cash")
         a(f"- **Capital [M]:** account {_usd(f.get('account_value'), False)}, net invested "
           f"{_usd(f.get('net_invested'), False)}"
-          + (f"; the 30-day rate is {roa * 100:.0f}% a year on the account" if roa is not None else "")
+          + (f"; the run-rate over {_ns_span(win)} is {roa * 100:.0f}% a year on the account" if roa is not None else "")
           + (f"; cash {_usd(cash, False)} counts {_usd(coll, False)} of collateral Kalshi released early and takes "
              f"back as the positions change or settle (net of it {_usd(_f(cash) - _f(coll), False)})"
              if coll is not None and cash is not None else "") + ".")

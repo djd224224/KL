@@ -3961,7 +3961,7 @@ class NorthStarTests(Base):
         self.assertEqual(rows[-1]["est"], 3900.0 + 20.0 + 100.0)
         self.assertEqual({v for _, v in rv.firm_daily(rows)}, {100.0})   # the 5,000 deposit is not profit
         ns = rv.sec_northstar(self.END, {})
-        self.assertEqual(ns["firm"]["rates"]["30d"], {"usd_day": 100.0, "days": 30, "from": "2026-11-10",
+        self.assertEqual(ns["firm"]["rates"]["28d"], {"usd_day": 100.0, "days": 28, "from": "2026-11-12",
                                                       "to": "2026-12-10", "full": True})
         self.assertEqual(ns["firm"]["net_invested"], 15000.0)
         self.assertEqual(ns["firm"]["account_value"], 15000.0 + 3900.0 + 20.0)
@@ -3975,23 +3975,49 @@ class NorthStarTests(Base):
         got = [(x["d"], x["profit"], x["est"]) for x in rv.firm_rows(self.END.isoformat())]
         self.assertEqual(got, want)
 
-    def test_without_a_plan_the_baseline_is_the_30_days_to_the_day_jack_set_it(self):
-        self.firm([100.0 * i for i in range(45)])
+    def test_without_a_plan_the_baseline_is_the_8_weeks_to_the_day_jack_set_it(self):
+        self.firm([100.0 * i for i in range(70)])
         ns = rv.sec_northstar(self.END, {})
-        self.assertEqual(ns["baseline"]["day"], "2026-12-06")
-        self.assertIn("provisional", ns["baseline"]["source"])
+        self.assertEqual(ns["window_days"], 56)
+        self.assertEqual((ns["baseline"]["day"], ns["baseline"]["window_days"]), ("2026-12-06", 56))
+        self.assertIn("provisional: the 8 weeks", ns["baseline"]["source"])
         self.assertEqual((ns["baseline"]["usd_day"], ns["multiple"], ns["target_usd_day"], ns["log_progress"]),
                          (100.0, 1.0, 10000.0, 0.0))
 
-    def test_the_multiple_and_the_pace_against_the_plan(self):
-        self.plan()                                         # a baseline of $50/day
-        self.firm([100.0 * i for i in range(70)])           # $100/day in both 30-day windows
+    def test_whole_weeks_hold_every_sunday_batch_once_so_the_count_never_moves_the_rate(self):
+        # Kalshi pays most rewards in one batch before the Sunday 07:00 ET row: $700 a week
+        start, level, profits = self.END - timedelta(days=139), 0.0, []
+        for i in range(140):
+            level += 700.0 if (start + timedelta(days=i)).weekday() == 6 else 0.0
+            profits.append(level)
+        self.firm(profits)
+        rows = rv.firm_rows(self.END.isoformat())
+        ends = [(self.END - timedelta(days=k)).isoformat() for k in range(7)]
+        for n in (7, 28, 56, 91):
+            self.assertEqual({rv.firm_rate(rows, "profit", n, end=e)["usd_day"] for e in ends}, {100.0}, n)
+        # 30 days hold 4 or 5 batches: the same steady business reads $93 or $117 a day
+        self.assertEqual({rv.firm_rate(rows, "profit", 30, end=e)["usd_day"] for e in ends}, {93.33, 116.67})
         ns = rv.sec_northstar(self.END, {})
+        self.assertEqual((ns["multiple"], ns["firm"]["rates"]["56d"]["usd_day"]), (1.0, 100.0))
+        self.assertEqual(sorted(k for k in ns["firm"]["rates"] if not k.endswith("_est")),
+                         ["28d", "56d", "7d", "91d"])
+
+    def test_the_multiple_and_the_pace_against_the_plan(self):
+        self.plan()                                         # a baseline of $50/day over its own 30 days
+        self.firm([100.0 * i for i in range(70)])           # $100/day in every window
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["window_days"], 30)             # the plan's window, so both sides match
         self.assertEqual((ns["multiple"], ns["target_usd_day"]), (2.0, 5000.0))
         self.assertAlmostEqual(ns["log_progress"], math.log(2) / math.log(100), places=3)
-        self.assertEqual(ns["pace"]["growth_30d"], 1.0)
-        self.assertAlmostEqual(ns["pace"]["needs_30d"]["1"], 50 ** (30 / 365), places=3)
-        self.assertAlmostEqual(ns["pace"]["needs_30d"]["3"], 50 ** (30 / 1095), places=3)
+        self.assertEqual((ns["pace"]["days"], ns["pace"]["growth"]), (28, 1.0))
+        self.assertAlmostEqual(ns["pace"]["needs"]["1"], 50 ** (28 / 365), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["3"], 50 ** (28 / 1095), places=3)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        self.assertIn("Now **2.00x** of it, over the 30 days to 2026-12-10", text)
+        self.assertIn("the last 4 weeks ran 1.00x the 4 weeks before them", text)
+        self.assertIn("every 4 weeks, sustained", text)
 
     def test_a_missing_morning_breaks_no_window_and_rows_without_totals_count_nothing(self):
         rows = self.firm([100.0 * i for i in range(40)], totals_from=5)

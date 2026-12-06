@@ -102,9 +102,11 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 **Step 2b. The north star** (Jack 2026-12-06; above). Read evidence section 0b, then judge the whole firm's gap to the ideal, one workstream at a time.
 - **The numbers are the firm's.** They come from the portfolio digest's 07:00 ET rows: every account, on Kalshi's own valuation, with deposits netted.
   - The IMM is one engine among several. Section 0b sets its 30 days beside the firm's.
-  - The multiple is the 30-day run-rate over the baseline in `moat/northstar.json`; the target is 100x.
+  - The multiple is the run-rate over the baseline in `moat/northstar.json`, both read over the same window: the baseline's `window_days`, 8 weeks by default. The target is 100x.
+  - Every firm rate is whole weeks. Most rewards land in one Sunday batch, so a 30-day window holds 4 or 5 of them and swings by a sixth on the count alone. Never compare a 30-day firm rate with a weekly one.
   - Read the multiple on a log scale: each doubling is about 15% of the way.
-- **Profit bought with blow-up risk doesn't count.** Read the risk line (drawdown from the peak, worst day, days green) and the capital line before the run-rate, and say what changed against the last 30 days.
+  - The pace compares the last 4 weeks with the 4 before them, beside the growth every 4 weeks that 100x in 1, 2 or 3 years needs.
+- **Profit bought with blow-up risk doesn't count.** Read the risk line (drawdown from the peak, worst day, days green) and the capital line before the run-rate, and say what changed against the last 8 weeks.
 - **The plan lives in `daily_review/moat/northstar.json`:** the baseline, the target, and each workstream's ideal, where it is now, its metric and its milestones in order.
   - The file is private, like everything under run-logs.
   - Never copy its numbers into a tracked file: the repo is public.

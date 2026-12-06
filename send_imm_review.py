@@ -609,38 +609,40 @@ def _ns_lines(ns: dict) -> dict:
     """The block's sentences, shared by the page and the plain text."""
     f = ns.get("firm") or {}
     rates = f.get("rates") or {}
-    r30, r7 = rates.get("30d") or {}, rates.get("7d") or {}
+    win = int(rv._f(ns.get("window_days"), rv.NORTHSTAR_WINDOW))
+    rw, r7 = rates.get(f"{win}d") or {}, rates.get("7d") or {}
     base = ns.get("baseline") or {}
     out = {}
-    if r30:
+    if rw:
         mult = ns.get("multiple")
         out["mult"] = "n/a" if mult is None else f"{rv._f(mult):.2f}x"
-        out["rate"] = (f"{money(r30.get('usd_day'))}/day over 30 days"
+        out["rate"] = (f"{money(rw.get('usd_day'))}/day over {rv._ns_span(win)}"
                        + (f"; the target is {money(ns.get('target_usd_day'), False)}/day" if ns.get("target_usd_day") else "")
                        + (f", 100x the baseline {money(base.get('usd_day'), False)}/day of {base.get('day')}"
                           if base.get("usd_day") is not None else ""))
         lp = ns.get("log_progress")
         out["progress"] = (f"{max(0.0, rv._f(lp)) * 100:.0f}% of the way on a log scale"
                            if lp is not None else "")
-    risk = f.get("risk_30d") or {}
+    risk = f.get("risk_window") or {}
     bits = []
     if f.get("profit") is not None:
         bits.append(f"Profit to date {money(f.get('profit'))}")
     if r7:
-        bits.append(f"7 days {money(r7.get('usd_day'))}/day")
+        bits.append(f"last week {money(r7.get('usd_day'))}/day")
     if risk.get("n"):
-        bits.append(f"30 days: worst day {money(risk.get('worst'))}, max drawdown {money(risk.get('max_dd'))}, "
-                    f"{risk.get('green')} of {risk.get('n')} days green")
+        bits.append(f"{rv._ns_span(risk.get('days') or win)}: worst day {money(risk.get('worst'))}, max drawdown "
+                    f"{money(risk.get('max_dd'))}, {risk.get('green')} of {risk.get('n')} days green")
     if f.get("account_value") is not None:
         bits.append(f"account {money(f.get('account_value'), False)}")
     out["risk"] = "; ".join(bits) + ("." if bits else "")
     pace = ns.get("pace") or {}
-    nd = pace.get("needs_30d") or {}
-    if pace.get("growth_30d") is not None or nd:
-        p = ("" if pace.get("growth_30d") is None else
-             f"The last 30 days ran {rv._f(pace['growth_30d']):.2f}x the 30 before them")
+    nd = pace.get("needs") or {}
+    span = rv._ns_span(pace.get("days") or rv.NORTHSTAR_PACE_DAYS)
+    if pace.get("growth") is not None or nd:
+        p = ("" if pace.get("growth") is None else
+             f"The last {span} ran {rv._f(pace['growth']):.2f}x the {span} before them")
         need = ("100x in 1 / 2 / 3 years needs " + " / ".join(f"{rv._f(nd[k]):.2f}x" for k in ("1", "2", "3") if k in nd)
-                + " every 30 days") if nd else ""
+                + f" every {span}") if nd else ""
         out["pace"] = "; ".join(x for x in (p, need) if x) + "."
     sy = ns.get("system") or {}
     if sy:
