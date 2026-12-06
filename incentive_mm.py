@@ -33151,6 +33151,24 @@ TWIN_CHECK_MODE = os.environ.get("IMM_TWIN_CHECK", "on").strip().lower()
 if TWIN_CHECK_MODE not in ("on", "dry", "off"):
     TWIN_CHECK_MODE = "on"
 TWIN_CHECK_TOL_C = max(0.0, _env_float("IMM_TWIN_CHECK_TOL_C", 2.0))
+# CHEAP RUNGS PASS THE TWIN CHECK (Jack 2026-12-06: "POPVOTEMOV-28NOV07 ^allow
+# more quoting of these markets on cheap books bot. why doesnt it ?"). The bid
+# cap reads every sibling's YES bid as no more than that sibling is worth. In a
+# many-outcome event the long shots cannot bid under the 1c tick, and the
+# reward makers' piles hold them there (10k-470k at 1-2c on each POPVOTEMOV REP
+# tail), so the siblings' sum passes 100c on the tick alone: 100-104c from
+# 11/17 to 11/30, when the REP tails sat at 2x3. The cap then came out at 0c or
+# under and dropped every 2c cheap rung in the event, the very bid the
+# cheap-side books exist to rest, although the bot's own walk scored each at
+# 6-24% of its side. The hourly scan cannot see that, so its listed rungs rested
+# nothing, banked ~$0.01-0.04 a day, and the $1 floor took them off the list one
+# by one. A cheap rung is already bounded on its own terms: 1-2c (or 0.1-0.9c)
+# only, never crossing, its own size cap, the $100 stop and the at-cap unwind.
+# So the CHEAP RUNG (cheap_side_quote's one order on a listed market) rests past
+# the twin check's bounds. Logged "twin check T bid: cheap rung Xc rests past
+# the cap" when that happens. A cheap market's unwind and every other quote stay
+# under the check. IMM_CHEAP_TWIN_EXEMPT=off puts the cheap rungs back under it.
+CHEAP_TWIN_EXEMPT = os.environ.get("IMM_CHEAP_TWIN_EXEMPT", "on").strip().lower() != "off"
 
 
 def comp_group_series(series: str) -> bool:
@@ -45212,12 +45230,16 @@ class IncentiveMarketMaker:
             f"contracts on {c.get('far_markets', 0)} market(s) held off as no unwind "
             f"(over {EARN_ONLY_UNWIND_REACH_C:g}c behind their side's best)")
 
-    def _twin_check(self, t: str, meta, mq: List["Quote"], now_ts: float) -> List["Quote"]:
+    def _twin_check(self, t: str, meta, mq: List["Quote"], now_ts: float,
+                    exempt: Optional["Quote"] = None) -> List["Quote"]:
         """THE TWIN CHECK (TWIN_CHECK_MODE) on market `t`'s rungs as built:
         twin_bounds from its mutually exclusive group's siblings' EXTERNAL
         books on the WS feed (each read once a cycle), then twin_check_quotes;
-        "dry" logs what it would do and returns the rungs as built. Never
-        raises: a failure leaves them as built (logged once)."""
+        "dry" logs what it would do and returns the rungs as built. `exempt`,
+        a cheap-side book's own rung (CHEAP_TWIN_EXEMPT), rests as built: the
+        check runs on the other rungs, and a cap it would have put on the rung
+        is logged (_twin_exempt_note). Never raises: a failure leaves them as
+        built (logged once)."""
         if TWIN_CHECK_MODE not in ("on", "dry") or not mq:
             return mq
         grp = self._comp_groups.get(t)
@@ -45240,9 +45262,19 @@ class IncentiveMarketMaker:
             cap, floor = twin_bounds(books, float(meta.target_size or 0.0), pair)
             if cap is None and floor is None:
                 self._twin_note(t, {}, None, None, sibs)
+                self._twin_exempt_note(t, exempt if any(q is exempt for q in mq) else None,
+                                       {}, None, None, sibs)
                 return mq
-            out, moved = twin_check_quotes(mq, cap, floor)
+            keep = [q for q in mq if exempt is not None and q is exempt]
+            rest = [q for q in mq if not (exempt is not None and q is exempt)]
+            out, moved = twin_check_quotes(rest, cap, floor)
             self._twin_note(t, moved, cap, floor, sibs, n_books=len(books))
+            if keep:
+                _k, would = twin_check_quotes(keep, cap, floor)
+                self._twin_exempt_note(t, keep[0], would, cap, floor, sibs, n_books=len(books))
+                out = keep + out
+            else:
+                self._twin_exempt_note(t, None, {}, None, None, sibs)
             return out if TWIN_CHECK_MODE == "on" else mq
         except Exception as e:  # noqa: BLE001 -- a guard's failure never costs the cycle
             if not getattr(self, "_twin_err_logged", False):
@@ -45250,6 +45282,41 @@ class IncentiveMarketMaker:
                 log(f"{self.tag} ! twin check failed on {t} ({e!r}); its rungs rest "
                     f"as built (logged once)")
             return mq
+
+    def _twin_exempt_note(self, t: str, rung: Optional["Quote"],
+                          would: Dict[str, Tuple[float, Optional[float]]],
+                          cap: Optional[float], floor: Optional[float], sibs,
+                          n_books: int = 0) -> None:
+        """Log (and sink, twin_check_<date>.jsonl, "exempt": true) a CHEAP
+        RUNG resting past THE TWIN CHECK's bound (CHEAP_TWIN_EXEMPT) when that
+        starts or the bound it passes moves a cent, and "within it" once it
+        stops. With no cheap rung this cycle (off the list, standing aside or
+        unwinding) the note is dropped without a line."""
+        noted = self.__dict__.setdefault("_twin_exempt_noted", {})
+        if rung is None:
+            noted.pop(t, None)
+            return
+        if not would:
+            if noted.pop(t, None) is not None:
+                log(f"{self.tag} twin check {t}: the cheap rung is within its bounds again")
+            return
+        key = tuple(sorted((s, None if b is None else round(b)) for s, (_a, b) in would.items()))
+        if noted.get(t) == key:
+            return
+        noted[t] = key
+        tol = TWIN_CHECK_TOL_C
+        for side, (a, b) in sorted(would.items()):
+            to = "out of 1-99c" if b is None else f"{b:g}c"
+            why = (f"its {len(sibs)} sibling(s) are bid {100 - (cap - tol):g}c between them at "
+                   f"target/5" if side == "bid" and cap is not None else "its twin's book")
+            px = rung.price_exact if rung.price_exact is not None else rung.price_cents
+            log(f"{self.tag} twin check {t} {side}: cheap rung {float(px):g}c x{rung.count} rests "
+                f"past the cap (it would go {a:g}c -> {to}; {why}) -- cheap rungs pass the "
+                f"twin check (IMM_CHEAP_TWIN_EXEMPT)")
+            self._sink("twin_check", {
+                "ts": round(time.time(), 3), "mode": TWIN_CHECK_MODE, "ticker": t,
+                "side": side, "from": a, "to": b, "cap": cap, "floor": floor,
+                "sibs": len(sibs), "books": n_books, "exempt": True, "count": int(rung.count)})
 
     def _twin_note(self, t: str, moved: Dict[str, Tuple[float, Optional[float]]],
                    cap: Optional[float], floor: Optional[float], sibs,
@@ -50085,6 +50152,7 @@ class IncentiveMarketMaker:
             # below: its one rung (cheap_side_quote, after every other path)
             # judges its own price, crossing and earning
             cheap = cheap_entry(t, now_utc)
+            cheap_rung = None       # the cheap rung, which passes the twin check (CHEAP_TWIN_EXEMPT)
             # (a held wave market's unwind -- THE WAVES ALONE AT BREAKEVEN --
             # quotes on the whole 1-99c band: its one order is never priced
             # worse than the bot's average cost, and most of them are long
@@ -52109,6 +52177,7 @@ class IncentiveMarketMaker:
                         _cq, _ci = None, dict(_ci, why="reduce-only (out of the selection)")
                     self._cheap_side_note(t, _cq, _ci, meta)
                     mq = [_cq] if (_cq is not None and CHEAP_MODE == "on") else []
+                    cheap_rung = mq[0] if mq else None
             else:
                 self._cheap_unwind.pop(t, None)
             # BREAKEVEN OFFSET (a SELECTED market BE_OFFSET_DAYS out or
@@ -52306,7 +52375,9 @@ class IncentiveMarketMaker:
             # moves a rung -- in a mutually exclusive event no bid over what the
             # siblings' bids leave this market worth, and in a two-market
             # election pair no ask under what the twin's NO bids pay for it
-            mq = self._twin_check(t, meta, mq, now_ts)
+            # (a cheap-side book's own rung rests past it: CHEAP_TWIN_EXEMPT)
+            mq = self._twin_check(t, meta, mq, now_ts,
+                                  exempt=cheap_rung if CHEAP_TWIN_EXEMPT else None)
             # NATIONAL NOMINEE FLOOR (NATNOM_FLOOR_MODE): a state primary's
             # YES ask rests at least the national nominee market's YES bid;
             # and its BID CEILING (NATNOM_BID_CEIL_MODE): an adding YES bid at
@@ -57051,6 +57122,9 @@ class IncentiveMarketMaker:
                f"election pair an ask at least the twin's NO bid - {TWIN_CHECK_TOL_C:g}c, on books "
                f"without our own orders; a rung past it is re-priced at the bound"
                + ("" if TWIN_CHECK_MODE == "on" else " (dry: logged, nothing re-priced)")
+               + ("; a cheap-side book's own rung rests past it (2026-12-06, "
+                  "IMM_CHEAP_TWIN_EXEMPT)" if CHEAP_TWIN_EXEMPT else
+                  "; cheap rungs under it too (IMM_CHEAP_TWIN_EXEMPT=off)")
                if TWIN_CHECK_MODE in ("on", "dry") else " (IMM_TWIN_CHECK=off)"))
         log(f"national nominee floor (2026-11-16): {NATNOM_FLOOR_MODE}"
             + (f" -- a YES ask on " + ", ".join(
