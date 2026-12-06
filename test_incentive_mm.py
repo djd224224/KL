@@ -50907,9 +50907,11 @@ class TestPostVoteDeadBooks(unittest.TestCase):
                 bot.pnl.pos[self.T], bot.pnl.avg[self.T] = pos, 44.0
                 bot.client.positions[self.T] = pos
             # the 1-contract rule this test was written for (the 100-contract
-            # default since 2026-11-28: the next test)
+            # default since 2026-11-28: the next test); the close's own size
+            # (WAVE UNWIND AT FULL SIZE off, see test_wave_unwind_full_size_*)
             with mock.patch.object(imm, "UNWIND_WAVES_HELD", held_rule), \
                     mock.patch.object(imm, "WAVE_UNWIND_MIN_CONTRACTS", 1.0), \
+                    mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0), \
                     mock.patch.object(imm, "log", lambda *a: None):
                 bot.run_cycle()
                 unwinds = (bot._unwinds(self.T), bot._unwinds_at_breakeven(self.T))
@@ -50983,7 +50985,9 @@ class TestPostVoteDeadBooks(unittest.TestCase):
                 b.pnl.pos[self.T], b.pnl.avg[self.T] = held, 44.0
                 b.client.positions[self.T] = held
             knob = imm.WAVE_UNWIND_MIN_CONTRACTS if min_ct is None else min_ct
+            # (the close's own size: WAVE UNWIND AT FULL SIZE off, see test_wave_unwind_full_size_*)
             with mock.patch.object(imm, "WAVE_UNWIND_MIN_CONTRACTS", knob), \
+                    mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0), \
                     mock.patch.object(imm, "log", lambda *a: None):
                 b.run_cycle()
                 u = b._unwinds(self.T)
@@ -51476,7 +51480,9 @@ class TestPostVoteDeadBooks(unittest.TestCase):
                 open(f, "w").close()
             lines = []
             try:
-                with mock.patch.object(imm, "log", lines.append):
+                # (the close's own size: WAVE UNWIND AT FULL SIZE off, see test_wave_unwind_full_size_*)
+                with mock.patch.object(imm, "log", lines.append), \
+                        mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0):
                     bot.run_cycle()
             finally:
                 for f in flags:
@@ -51624,13 +51630,15 @@ class TestPostVoteDeadBooks(unittest.TestCase):
             by = lambda t: sorted((o["book_side"], o["yes_price"], o["remaining_count"])
                                   for o in bot.state.sim_orders.values() if o["ticker"] == t)
             return by(self.T), by(other), lines
-        # without it: bought at 70 over the 51c ask, it waits at 70 (as before)
+        # without it: bought at 70 over the 51c ask, it waits at 70 (as before) -- since
+        # 2026-12-05 the side's full 200 there (its NO costs 30c: WAVE UNWIND AT FULL SIZE)
         listed, rest, lines = orders(150.0, 70.0)
-        self.assertEqual((listed, rest), ([("ask", 70, 150.0)], [("ask", 70, 150.0)]))
+        self.assertEqual((listed, rest), ([("ask", 70, 200.0)], [("ask", 70, 200.0)]))
         self.assertFalse(any("UNWIND AT MARKET" in x or "unwind at market" in x for x in lines), lines)
-        # named: joins the 1,200-lot 51c ask; the other market still waits at 70
+        # named: joins the 1,200-lot 51c ask with the position alone (no full size at
+        # market); the other market still waits at 70
         listed, rest, lines = orders(150.0, 70.0, {self.T: {"by": "Jack 2026-11-19"}})
-        self.assertEqual((listed, rest), ([("ask", 51, 150.0)], [("ask", 70, 150.0)]))
+        self.assertEqual((listed, rest), ([("ask", 51, 150.0)], [("ask", 70, 200.0)]))
         self.assertTrue(any(f"UNWIND AT MARKET ({imm.UNWIND_AT_MARKET_FILE}): {self.T}" in x for x in lines), lines)
         self.assertTrue(any(f"unwind at market {self.T}: ask 150 @ 51c" in x for x in lines), lines)
         listed, _r, _l = orders(150.0, 70.0, {self.T: {"limit_c": 60}})        # its limit holds
@@ -51638,6 +51646,164 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         listed, _r, _l = orders(-80.0, 45.0, {self.T: {}})                       # short: joins the 49c bid
         self.assertEqual(listed, [("bid", 49, 80.0)])
         self.assertEqual(orders(0.0, None, {self.T: {}})[0], [])                 # flat: nothing
+
+    def test_wave_unwind_full_size_quotes(self):
+        """Jack 2026-12-05: "when unwinding market waves, if the new quote is <50c then can
+        rest full size, not just the size to unwind. because it doesnt tie up too much cash"
+        -- the unwind's one order rests the side's total as built when it costs under 50c
+        (a bid under 50c, an ask over 50c), at a price a normal rung could rest at"""
+        Q = imm.Quote
+        built = [Q(self.T, "bid", 40, 500), Q(self.T, "ask", 60, 200), Q(self.T, "ask", 62, 100),
+                 Q(self.T, "ask", 99, 5000, is_pad=True)]
+
+        def full(unwound, pos, cost_c=50.0, **k):
+            out, why = imm.wave_unwind_full_quotes(unwound, built, pos, cost_c, **k)
+            return [(q.book_side, q.price_cents, q.price_exact, q.count) for q in out], why
+        ask150 = [Q(self.T, "ask", 60, 150)]
+        self.assertEqual(full(ask150, 150.0), ([("ask", 60, None, 300)], "full"))   # the side's total, not the pad
+        self.assertEqual(full([Q(self.T, "ask", 45, 150)], 150.0), ([("ask", 45, None, 150)], "cost"))  # NO costs 55c
+        self.assertEqual(full([Q(self.T, "ask", 50, 150)], 150.0)[1], "cost")         # 50c is not under 50c
+        self.assertEqual(full([Q(self.T, "bid", 40, 120)], -120.0), ([("bid", 40, None, 500)], "full"))
+        self.assertEqual(full([Q(self.T, "bid", 55, 120)], -120.0)[1], "cost")
+        self.assertEqual(full([Q(self.T, "ask", 60, 400)], 400.0)[1], "size")         # the position is bigger
+        self.assertEqual(full(ask150, 150.0, cost_c=0.0)[1], "off")                    # IMM_WAVE_UNWIND_FULL_COST_C=0
+        self.assertEqual(full([], 150.0)[1], "off")
+        self.assertEqual(full(ask150, 0.4)[1], "flat")
+        sub = [Q(self.T, "ask", 51, 150, price_exact=50.6)]                             # a 0.1c book: its exact price
+        self.assertEqual(full(sub, 150.0), ([("ask", 51, 50.6, 300)], "full"))
+        # the part past flat opens a position: the wave's own side guard ...
+        self._write({self.T: {"bid_max": 49, "ask_min": 55, "size": 200},
+                     self.T2: {"bid_max": 49, "ask_min": 55, "size": 200, "ask_size": 0}})
+        e = imm.wave_entry(self.T)
+        self.assertEqual(full([Q(self.T, "ask", 56, 150)], 150.0, entry=e)[1], "full")
+        self.assertEqual(full([Q(self.T, "ask", 53, 150)], 150.0, entry=e), ([("ask", 53, None, 150)], "guard"))
+        self.assertEqual(full([Q(self.T2, "ask", 56, 150)], 150.0, entry=imm.wave_entry(self.T2))[1],
+                         "guard")                                                       # an OFF side never goes past flat
+        # ... and every fair cap the cycle applied, unmoved
+        self.assertEqual(full(ask150, 150.0, caps=[None, (None, 58)])[1], "full")     # ask floor 58: 60 passes
+        self.assertEqual(full(ask150, 150.0, caps=[(None, 61)]), ([("ask", 60, None, 150)], "cap"))
+        self.assertEqual(full(ask150, 150.0, caps=[(40, None)])[1], "cap")             # no ask side at all
+        # ... and OFF-USUAL SIZE at the order's own price: an ask more than 3c under its
+        # usual 64c keeps the base (100) past flat; 3c under is not off; far from a live
+        # fair, or no usual price (the side was judged cold as built), the whole side
+        self.assertEqual(full(ask150, 150.0, usual=64.0, base=100), ([("ask", 60, None, 250)], "full"))
+        self.assertEqual(full(ask150, 150.0, usual=63.0, base=100)[0], [("ask", 60, None, 300)])
+        self.assertEqual(full(ask150, 150.0, usual=64.0, base=100, far=True)[0], [("ask", 60, None, 300)])
+        self.assertEqual(full(ask150, 150.0, usual=None, base=100)[0], [("ask", 60, None, 300)])
+        # (40% of what one contract ties up at the usual price, when less: 0.4 x (100 - 97) = 1.2c)
+        cheap_ask = [Q(self.T, "ask", 95, 150)]
+        self.assertEqual(full(cheap_ask, 150.0, usual=97.0, base=100, frac=0.4)[0],
+                         [("ask", 95, None, 250)])
+        self.assertEqual(full(cheap_ask, 150.0, usual=97.0, base=100)[0], [("ask", 95, None, 300)])
+        bid120 = [Q(self.T, "bid", 40, 120)]                                            # a bid: over usual + 3
+        self.assertEqual(full(bid120, -120.0, usual=36.0, base=200)[0], [("bid", 40, None, 320)])
+        self.assertEqual(full(bid120, -120.0, usual=37.0, base=200)[0], [("bid", 40, None, 500)])
+        # ... and never past the placement backstop's side cap (else nothing would rest)
+        self.assertEqual(full(ask150, 150.0, max_n=250.0), ([("ask", 60, None, 250)], "full"))
+        self.assertEqual(full(ask150, 150.0, max_n=150.0), ([("ask", 60, None, 150)], "size"))
+
+    def test_wave_unwind_full_size_in_the_cycle(self):
+        """The waves' unwind under UNWIND_ONLY_WAVES rests the full side when its order costs
+        under 50c, the position when not; never under bot-wide UNWIND ONLY, nor with the
+        knob at 0"""
+        def run(pos, avg, book=None, knob=50.0, bot_wide=False, entry=None, usual=None):
+            _clean_persist()
+            self._write({self.T: entry or {"bid_max": 49, "ask_min": 51, "size": 200}})
+            c = FakeClient()
+            if book is not None:
+                c.markets[self.T] = dict(c.markets[self.T], yes_bid_dollars=book[0],
+                                         yes_ask_dollars=book[1])
+                c.books[self.T] = {"orderbook_fp": book[2]}
+            bot = IncentiveMarketMaker(client=c, live=False)
+            bot.pnl.pos[self.T], bot.pnl.avg[self.T] = pos, avg
+            c.positions[self.T] = pos
+            if usual is not None:                       # 2 h of 15-min samples: a usual price
+                now = time.time()
+                bot.state.pvd_usual[self.T] = [[now - 900 * (i + 1), usual[0], usual[1]]
+                                               for i in range(8)]
+            flags = [imm.UNWIND_WAVES_ONLY_FILE] + ([imm.UNWIND_ONLY_FILE] if bot_wide else [])
+            for f in flags:
+                open(f, "w").close()
+            lines = []
+            try:
+                with mock.patch.object(imm, "log", lines.append), \
+                        mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", knob):
+                    bot.run_cycle()
+            finally:
+                for f in flags:
+                    os.remove(f)
+            return sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                          for o in bot.state.sim_orders.values() if o["ticker"] == self.T), lines
+        # long 150 in a 49x51 book: the ask joins 51c, its NO costs 49c -> the full 200
+        got, lines = run(150.0, 40.0)
+        self.assertEqual(got, [("ask", 51, 200.0)])
+        self.assertTrue(any(f"wave unwind full size {self.T}: ask 200 @ 51c in place of the position 150"
+                            in x for x in lines), lines)
+        self.assertEqual(run(150.0, 40.0, knob=0.0)[0], [("ask", 51, 150.0)])        # off: the position
+        self.assertEqual(run(150.0, 40.0, bot_wide=True)[0], [("ask", 51, 150.0)])   # bot-wide UNWIND ONLY
+        self.assertEqual(run(250.0, 40.0)[0], [("ask", 51, 250.0)])                  # past the full size: the position
+        # a 60x62 book: short 150's bid at 60c costs 60c -> the position; long 150's ask
+        # at 62c costs 38c -> the full side
+        hi = ("0.6000", "0.6200", {"yes_dollars": [["0.59", "500"], ["0.60", "600"]],
+                                   "no_dollars": [["0.38", "1200"]]})
+        lim = {"bid_max": 60, "ask_min": 62, "size": 200}
+        self.assertEqual(run(-150.0, 70.0, book=hi, entry=lim)[0], [("bid", 60, 150.0)])
+        self.assertEqual(run(150.0, 40.0, book=hi, entry=lim)[0], [("ask", 62, 200.0)])
+        # a side sized past its base (ask_size 400, base 100): the whole side on its usual
+        # price; OFF-USUAL SIZE's base + the position when the order rests more than 3c
+        # under its usual ask, or with no usual price yet
+        big = {"bid_max": 49, "ask_min": 51, "size": 100, "ask_size": 400}
+        self.assertEqual(run(150.0, 40.0, entry=big, usual=(49.0, 51.0))[0], [("ask", 51, 400.0)])
+        self.assertEqual(run(150.0, 40.0, entry=big, usual=(49.0, 55.0))[0], [("ask", 51, 250.0)])
+        # (...judged at the unwind's own price: with the cut on the side as built out of
+        # the way, the full-size step alone holds it to base + position)
+        with mock.patch.object(imm, "pvd_off_usual_cut", lambda q, *a, **k: (q, {})):
+            self.assertEqual(run(150.0, 40.0, entry=big, usual=(49.0, 55.0))[0],
+                             [("ask", 51, 250.0)])
+            self.assertEqual(run(150.0, 40.0, entry=big, usual=(49.0, 51.0))[0],
+                             [("ask", 51, 400.0)])
+        with mock.patch.object(imm, "PVD_OFF_USUAL_COLD", True):     # (live: on; off in setUp)
+            self.assertEqual(run(150.0, 40.0, entry=big)[0], [("ask", 51, 250.0)])
+        # flip-through: the side's size + the position (the backstop's cap for it), so a full
+        # fill ends short 200, the wave's own limit; flip to flat: its size or the position,
+        # the larger
+        flip = {"bid_max": 49, "ask_min": 51, "size": 200, "flip_through": True}
+        self.assertEqual(run(150.0, 40.0, entry=flip)[0], [("ask", 51, 350.0)])
+        self.assertEqual(run(150.0, 40.0, entry=dict(flip, flip_to_flat=True))[0], [("ask", 51, 200.0)])
+        # a newer wave's market (wave_added after the switch): from 100 held it unwinds, at
+        # the full size too; under 100 it quotes as usual (40 held: both sides)
+        later = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        newer = {"bid_max": 49, "ask_min": 51, "size": 200, "wave_added": later}
+        self.assertEqual(run(150.0, 40.0, entry=newer)[0], [("ask", 51, 200.0)])
+        self.assertEqual({s for s, _p, _n in run(40.0, 40.0, entry=newer)[0]}, {"bid", "ask"})
+
+    def test_wave_unwind_full_size_reach(self):
+        """_wave_unwind_full_ok: a live, selected wave market under the waves' own switch;
+        not a held market off the selection, a Carbon Arc unwind, or bot-wide UNWIND ONLY"""
+        self._write({self.T: {"bid_max": 49, "ask_min": 51, "size": 200}})
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot.state.selected[self.T] = object()
+        bot._unwind_waves_only = True
+        self.assertTrue(bot._wave_unwind_full_ok(self.T))
+        self.assertFalse(bot._wave_unwind_full_ok(self.T2))                  # not listed
+        with mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0):
+            self.assertFalse(bot._wave_unwind_full_ok(self.T))
+        bot._unwind_only = True                                              # bot-wide UNWIND ONLY...
+        self.assertFalse(bot._wave_unwind_full_ok(self.T))
+        bot._unwind_waves = True                                             # ...except the waves
+        self.assertTrue(bot._wave_unwind_full_ok(self.T))
+        bot._unwind_only = bot._unwind_waves = False
+        bot._wave_unwind[self.T] = object()                                  # held off the selection
+        self.assertFalse(bot._wave_unwind_full_ok(self.T))
+        bot._wave_unwind.clear()
+        bot._ca_family_unwind[self.T] = object()
+        self.assertFalse(bot._wave_unwind_full_ok(self.T))
+        bot._ca_family_unwind.clear()
+        bot.state.selected.pop(self.T)                                       # not selected
+        self.assertFalse(bot._wave_unwind_full_ok(self.T))
+        bot.state.selected[self.T] = object()
+        bot._unwind_waves_only = False                                       # no waves switch
+        self.assertFalse(bot._wave_unwind_full_ok(self.T))
 
     def test_unwind_never_leads(self):
         """Jack 2026-11-08: "when unwinding, dont lead like in
@@ -51877,8 +52043,10 @@ class TestPostVoteDeadBooks(unittest.TestCase):
             open(imm.UNWIND_WAVES_ONLY_FILE, "w").close()
             lines = []
             try:
+                # (the close's own size: WAVE UNWIND AT FULL SIZE off, see test_wave_unwind_full_size_*)
                 with mock.patch.object(imm, "log", lines.append), \
-                        mock.patch.object(imm, "UNWIND_WAVES_AT_COST", at_cost):
+                        mock.patch.object(imm, "UNWIND_WAVES_AT_COST", at_cost), \
+                        mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0):
                     bot.run_cycle()
             finally:
                 os.remove(imm.UNWIND_WAVES_ONLY_FILE)

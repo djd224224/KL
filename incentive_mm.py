@@ -17061,6 +17061,84 @@ def unwind_only_quotes(quotes: List["Quote"], pos: float,
     return [q]
 
 
+# WAVE UNWIND AT FULL SIZE (Jack 2026-12-05: "when unwinding market waves, if the new quote
+# is <50c then can rest full size, not just the size to unwind. because it doesnt tie up too
+# much cash"). The waves' unwind (UNWIND_WAVES_ONLY_FILE) rests ONE order of the position on
+# the side that reduces it (unwind_only_quotes). When that order costs under
+# WAVE_UNWIND_FULL_COST_C cents a contract -- a bid under 50c, or an ask over 50c (its NO
+# under 50c) -- it rests the side's FULL size instead: the side's total as the quote loop
+# built it (for these markets the reduce-only clamp keeps the side's own room, so the wave's
+# listed size, flip-through, FULL-EARN SIZE, the event's share, the correlated groups and the
+# position room are all in it, and a fill ends no further past flat than the wave's own
+# position cap), never less than the position and never more than the placement backstop's
+# cap for the side (_pvd_side_cap: a refused order would leave nothing resting). Same price,
+# same one order. The part past flat opens a position, so it takes a normal rung's price
+# checks: the order's price must sit inside the wave entry's side guard (pvd_guard_quotes
+# without the closing exemption: its limits, its band, a decided side, an OFF side) and
+# inside every fair cap the cycle applied (crypto, FX, index, combo, ...) unmoved; where it
+# does not, the unwind rests the position as before. OFF-USUAL SIZE judges the order at its own price (the unwind moves it toward the
+# touch after the side was built): more than 3c, or 40% of its cost, past the side's usual
+# price toward the taker, it keeps at most the wave's base size past flat, as the reducing
+# side of a quoting wave does. The event's room is charged the side as built, so a market
+# whose unwind costs 50c+ charges its siblings for its full side (as when it quotes).
+# Only a live, SELECTED wave market unwinding under the waves' own switch
+# (_wave_unwind_full_ok): a held market off the selection or past its stop earns nothing
+# and keeps the position, as do bot-wide UNWIND ONLY, a Carbon Arc family unwind and UNWIND
+# AT MARKET. EARN ONLY still runs after it: a full-size order outside the program's walk is
+# cut back to the position there. IMM_WAVE_UNWIND_FULL_COST_C=0 turns it off.
+WAVE_UNWIND_FULL_COST_C = max(0.0, _env_float("IMM_WAVE_UNWIND_FULL_COST_C", 50.0))
+
+
+def wave_unwind_full_quotes(unwound: List["Quote"], built: List["Quote"], pos: float,
+                            max_cost_c: float, entry: Optional[dict] = None,
+                            last: Optional[float] = None,
+                            caps: Iterable[Optional[Tuple[Optional[int], Optional[int]]]] = (),
+                            ticker: Optional[str] = None, usual: Optional[float] = None,
+                            base: int = 0, frac: float = 0.0, far: bool = False,
+                            max_n: Optional[float] = None) -> Tuple[List["Quote"], str]:
+    """WAVE UNWIND AT FULL SIZE on unwind_only_quotes' order (`unwound`: one order of |pos|
+    on the side that reduces `pos`): ([that order at the total of `built`'s non-pad rungs on
+    its side], "full") when it costs under `max_cost_c` (a bid's YES price, an ask's 100 -
+    its YES price) and its price passes `entry`'s side guard (pvd_guard_quotes, no closing
+    exemption; None skips it) and every (bid_cap, ask_floor) in `caps` unmoved
+    (mort_cap_quotes; None skips one). OFF-USUAL SIZE on the order's own price: past the
+    side's `usual` price toward the taker by more than pvd_off_usual_line (3c, or `frac` of
+    its cost), the order keeps at most `base` + |pos|, as the reducing side of a quoting
+    wave does (`base` 0, `usual` None or `far` -- far from a live fair -- skip it). Never
+    more than `max_n` (the placement backstop's side cap, _pvd_side_cap; None: no bound).
+    Otherwise (`unwound` as it was, why): "off", "flat", "cost", "size" (the side as built,
+    so bounded, is no bigger than the position), "guard" or "cap"."""
+    if max_cost_c <= 0 or len(unwound) != 1:
+        return unwound, "off"
+    q = unwound[0]
+    if abs(pos) < 1 or q.is_pad:
+        return unwound, "flat"
+    px = float(q.price_exact if q.price_exact is not None else q.price_cents)
+    cost = px if q.book_side == "bid" else 100.0 - px
+    if not cost < float(max_cost_c) - 1e-9:
+        return unwound, "cost"
+    full = sum(int(x.count) for x in built if x.book_side == q.book_side and not x.is_pad)
+    if int(base) >= 1 and usual is not None and not far:
+        line = pvd_off_usual_line(q.book_side, float(usual), PVD_OFF_USUAL_C, frac)
+        if (px > float(usual) + line) if q.book_side == "bid" else (px < float(usual) - line):
+            full = min(full, int(base) + int(abs(pos)))
+    if max_n is not None:
+        full = min(full, int(max_n))
+    if full <= int(q.count):
+        return unwound, "size"
+    fq = replace(q, count=full)
+    if entry is not None and not pvd_guard_quotes([fq], entry, last, ticker=ticker):
+        return unwound, "guard"
+    for cp in caps:
+        if cp is None:
+            continue
+        moved = mort_cap_quotes([fq], *cp)
+        if len(moved) != 1 or moved[0].price_cents != fq.price_cents \
+                or moved[0].price_exact != fq.price_exact:
+            return unwound, "cap"
+    return [fq], "full"
+
+
 def load_unwind_at_market(path: str) -> Dict[str, dict]:
     """UNWIND AT MARKET: {ticker: spec} from `path`; a spec's "limit_c" a float or
     None. {} when the file is missing or unreadable (the unwind as before)."""
@@ -35682,6 +35760,7 @@ class IncentiveMarketMaker:
         self._unwind_waves_only_since = 0.0   # ...its mtime (UNWIND_WAVES_EXEMPT_NEW)
         self._unwind_nolead_noted: Dict[str, Any] = {}   # NO LEAD: last logged move per market
         self._unwind_past_cost_noted: Dict[str, Any] = {}  # a wave unwind resting past cost (2026-11-12)
+        self._unwind_full_noted: Dict[str, Any] = {}       # WAVE UNWIND AT FULL SIZE (2026-12-05)
         self._wave_unwind: Dict[str, "MarketMeta"] = {}   # ...held wave markets outside the selection
         self._pause_close: Dict[str, "MarketMeta"] = {}   # PAUSES REST THEIR CLOSE: held markets of paused series
         self._pause_close_noted: Optional[int] = None
@@ -46760,6 +46839,32 @@ class IncentiveMarketMaker:
         return (t in self._ca_family_unwind) or (
             self._unwind_waves_only and self._waves_switch_covers(t))
 
+    def _pvd_side_cap(self, t: str, side: str) -> Optional[float]:
+        """A listed market's per-side placement cap (place_with_caps' backstop, and WAVE
+        UNWIND AT FULL SIZE's bound): its bid_size / ask_size -- or, flip-through, the size +
+        position the quote loop rested this cycle, and on an OFF side the position it closes,
+        never the 1 floor (_pvd_side_n). None off the list."""
+        e = pvd_entry(t)
+        if e is None:
+            return None
+        n = self._pvd_side_n.get(t) if (e.get("flip") or e.get("off")) else None
+        if n is not None:
+            return float(n[0] if side == "bid" else n[1])
+        return float(e.get("bsize" if side == "bid" else "asize", e["size"]))
+
+    def _wave_unwind_full_ok(self, t: str) -> bool:
+        """Does WAVE UNWIND AT FULL SIZE (WAVE_UNWIND_FULL_COST_C) reach `t`: a live wave
+        entry the selection quotes, unwinding under the waves' own switch alone -- not a held
+        market off the selection or past its stop (_wave_unwind: it earns nothing), not
+        bot-wide UNWIND ONLY, not a Carbon Arc family unwind?"""
+        if WAVE_UNWIND_FULL_COST_C <= 0 or t in self._wave_unwind or t in self._ca_family_unwind:
+            return False
+        if wave_entry(t) is None or t not in self.state.selected:
+            return False
+        if self._unwind_only and not self._unwind_waves:
+            return False              # bot-wide UNWIND ONLY covers it too: never past flat
+        return self._unwind_waves_only and self._waves_switch_covers(t)
+
     def _cheap_unwind_note(self, t: str, q: Optional["Quote"], info: dict) -> None:
         """Log THE $100 STOP (or THE AT-CAP UNWIND) on a cheap market when its
         unwind starts, moves or stands aside."""
@@ -51207,12 +51312,25 @@ class IncentiveMarketMaker:
             if reduce_only:
                 # Only the reducing side, and never more than would flatten our
                 # OWN book (a +5 position must not sell 35 and flip short 30).
+                # WAVE UNWIND AT FULL SIZE (_wave_unwind_full_ok, Jack 2026-12-05): a
+                # live wave market unwinding under the waves' own switch keeps its
+                # reducing side's room as the wave quotes it -- the correlated
+                # groups' room past flat applied as above -- so that side is built
+                # at its full size; the unwind below still rests only the position
+                # unless its one order costs under WAVE_UNWIND_FULL_COST_C
+                _uf_room = abs(own_pos) >= 1 and self._wave_unwind_full_ok(t)
+                if _uf_room and corr_stress is not None and CORR_GROUPS_MODE == "on":
+                    _cb, _cs = corr_side_rooms(t, self._corr_mark(t, meta), corr_stress)
+                    room_buy = min(room_buy, max(_cb, -own_pos))
+                    room_sell = min(room_sell, max(_cs, own_pos))
                 if own_pos > 0:
                     room_buy = 0.0
-                    room_sell = min(room_sell, own_pos)
+                    if not _uf_room:
+                        room_sell = min(room_sell, own_pos)
                 elif own_pos < 0:
                     room_sell = 0.0
-                    room_buy = min(room_buy, -own_pos)
+                    if not _uf_room:
+                        room_buy = min(room_buy, -own_pos)
                 else:
                     room_buy = room_sell = 0.0
             # far-strike ask (QUAKE_ASK_STRIKES): QUAKE_ASK_MAX_CONTRACTS at
@@ -52023,6 +52141,40 @@ class IncentiveMarketMaker:
                                     f"{'-' if own_pos > 0 else '+'} {round(_u_rch, 2):g}c, "
                                     f"or cost), no lead {_u_nolead}c")
                             self._unwind_past_cost_noted[t] = _u_ck
+                    # WAVE UNWIND AT FULL SIZE (WAVE_UNWIND_FULL_COST_C, Jack 2026-12-05): an
+                    # order costing under 50c rests the side's full size as built (mq_built:
+                    # before the breakeven offset), at a price a normal rung of the wave could
+                    # rest at; logged when it starts, moves or ends
+                    if mq and self._wave_unwind_full_ok(t):
+                        _uf_n = int(mq[0].count)
+                        _uf_ent = pvd if pvd is not None else wave_entry(t)
+                        try:        # (far from a live fair: OFF-USUAL SIZE leaves the side be)
+                            _uf_far = mq[0].book_side in far_sides(t, mq, now_ts)
+                        except Exception:  # noqa: BLE001 -- the cut applies
+                            _uf_far = False
+                        mq, _uf_why = wave_unwind_full_quotes(
+                            mq, mq_built, own_pos, WAVE_UNWIND_FULL_COST_C, _uf_ent,
+                            PVD_LAST.get(t),
+                            (mort_caps, home_caps, cev_caps, fev_caps, itc_caps, lcv_caps,
+                             sd_caps, pd_caps, poke_caps), ticker=t,
+                            usual=_u_usual if PVD_OFF_USUAL_MODE == "on" else None,
+                            base=int((_uf_ent or {}).get("size") or 0),
+                            frac=pvd_off_usual_frac(t), far=_uf_far,
+                            max_n=self._pvd_side_cap(t, mq[0].book_side))
+                        _uf_k = ((mq[0].book_side, mq[0].price_cents, int(mq[0].count))
+                                 if _uf_why == "full" else None)
+                        if _uf_k != self._unwind_full_noted.get(t):
+                            if _uf_k is not None:
+                                log(f"{self.tag} wave unwind full size {t}: {_uf_k[0]} {_uf_k[2]} "
+                                    f"@ {_uf_k[1]}c in place of the position {_uf_n} (costs under "
+                                    f"{WAVE_UNWIND_FULL_COST_C:g}c a contract; past flat up to the "
+                                    f"wave's own cap)")
+                            else:
+                                log(f"{self.tag} wave unwind full size {t}: ended ({_uf_why}); "
+                                    f"rests the position {_uf_n}")
+                            self._unwind_full_noted[t] = _uf_k
+                    else:
+                        self._unwind_full_noted.pop(t, None)
             # LISTED COMBO GATE again, after every path that adds or replaces a rung since the
             # caps above (the cheap-side rung, the breakeven offset, the unwind): on a combo
             # nothing rests inside the fair band, whatever path built it
@@ -53209,16 +53361,12 @@ class IncentiveMarketMaker:
                     side_cap = max(side_cap, _fc)
                 max_level_size = max(max_level_size, _fc)
             # a POST-VOTE DEAD BOOK rests PVD_SIZE a side, never more (the
-            # quote loop sized it so, whatever the series ladder reads)
-            _pvq = pvd_entry(q.ticker)
-            if _pvq is not None:
-                side_cap = max_level_size = float(_pvq.get(
-                    "bsize" if q.book_side == "bid" else "asize", _pvq["size"]))
-                # ...or, flip-through, the size + position the quote loop rested
-                # (and on an OFF side the position it closes, never the 1 floor)
-                _pvn = self._pvd_side_n.get(q.ticker) if (_pvq.get("flip") or _pvq.get("off")) else None
-                if _pvn is not None:
-                    side_cap = max_level_size = float(_pvn[0] if q.book_side == "bid" else _pvn[1])
+            # quote loop sized it so, whatever the series ladder reads) -- or,
+            # flip-through, the size + position the quote loop rested (and on an
+            # OFF side the position it closes, never the 1 floor): _pvd_side_cap
+            _pvc = self._pvd_side_cap(q.ticker, q.book_side)
+            if _pvc is not None:
+                side_cap = max_level_size = _pvc
             # THE $100 STOP: a cheap market's unwind rests the whole position
             # on its reducing side (the quote loop sized it so this cycle)
             _cu = self._cheap_unwind.get(q.ticker)
