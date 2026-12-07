@@ -95,13 +95,24 @@ OUTPUT. OUT_DIR/state.json (open breaches, failures in a row) and
 OUT_DIR/audit_<UTC day>.jsonl (one row per run, alert_rc = the email's exit). OUT_DIR
 defaults to STATUS_DIR/limits_audit.
 
+THE RUN RECORD (review R-261206-03; Jack 2026-12-07: "do 3"). A day-file row is written
+only by a run that finishes, so a gap in the day file could not say why: on 12/06 the audit
+went 41 minutes without a row and nothing recorded a cause. Every `run` now appends to
+OUT_DIR/runs_<UTC day>.jsonl a start row as its first act -- {"ev": "start", "at", "pid",
+"avail_mb"} -- and an end row as its last, after the prune -- {"ev": "end", "at", "pid",
+"secs", "exit", "avail_mb"} (avail_mb: free physical memory, null where unread). Inside a
+gap, no start rows mean the task started no run (the scheduler, or IgnoreNew while one ran
+on); a start with no end means the run hung or was killed (the task's 10-minute limit). The
+record never raises and never changes the exit code.
+
 RETENTION (Jack 2026-12-06: "Yes, add the 60-day retention prune"). After every run --
 a failed one too -- and once a UTC day, the day files more than --keep-days old go
 (default 60; env IMM_LIMITS_AUDIT_KEEP_DAYS; 0 keeps everything; any other value under 7
-counts as 7). Deliberate, never silent: only audit_<YYYY-MM-DD>.jsonl[.gz] in OUT_DIR, by
-the day in its name; before a file goes, a line in OUT_DIR/pruned.jsonl records what it
-held (rows, failed runs, runs with a breach, the breaches confirmed, its first and last row,
-bytes, sha1). OUT_DIR/prune_last.json is the last prune (deleted, kept, oldest kept,
+counts as 7). Deliberate, never silent: only audit_<YYYY-MM-DD>.jsonl[.gz] and
+runs_<YYYY-MM-DD>.jsonl[.gz] in OUT_DIR, by the day in its name; before a file goes, a line
+in OUT_DIR/pruned.jsonl records what it held (a day file: rows, failed runs, runs with a
+breach, the breaches confirmed, its first and last row; a run record: rows, starts, ends;
+both: bytes, sha1). OUT_DIR/prune_last.json is the last prune (deleted, kept, oldest kept,
 errors); the daily review reads both. A prune never changes the run's exit code.
 
 usage:
@@ -164,6 +175,7 @@ UNWIND_FULL_ASSUMED_C = 50.0     # an unreadable or unrecognised source: assumed
 KEEP_DAYS = 60
 KEEP_DAYS_FLOOR = 7                # a nonzero keep under this counts as this
 DAY_FILE_RE = re.compile(r"^audit_(\d{4}-\d{2}-\d{2})\.jsonl(\.gz)?$")
+RUNS_FILE_RE = re.compile(r"^runs_(\d{4}-\d{2}-\d{2})\.jsonl(\.gz)?$")   # THE RUN RECORD
 PRUNED_LOG = "pruned.jsonl"        # one line per day file deleted (what it held), or failed
 PRUNE_LAST = "prune_last.json"     # the last prune: deleted, kept, oldest kept, errors
 # WRITE RACE (above): the grace after an entry's size write, the rules it covers, and the
@@ -1325,9 +1337,68 @@ def day_summary(path: str) -> Dict[str, Any]:
             "first": first, "last": last}
 
 
+def runs_summary(path: str) -> Dict[str, Any]:
+    """What a run record held, for the line that records its deletion."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    data = gzip.decompress(raw) if path.endswith(".gz") else raw
+    rows = starts = ends = 0
+    first = last = None
+    for line in data.decode("utf-8", "replace").splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        rows += 1
+        starts += 1 if r.get("ev") == "start" else 0
+        ends += 1 if r.get("ev") == "end" else 0
+        first = first or r.get("at")
+        last = r.get("at") or last
+    return {"bytes": len(raw), "sha1": hashlib.sha1(raw).hexdigest(), "rows": rows,
+            "starts": starts, "ends": ends, "first": first, "last": last}
+
+
 def _append_jsonl(path: str, obj: dict) -> None:
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(obj, sort_keys=True, default=str) + "\n")
+
+
+def avail_mb() -> Optional[int]:
+    """Free physical memory in MB (Windows' GlobalMemoryStatusEx), None where it can't be
+    read. Never raises."""
+    try:
+        import ctypes
+
+        class _MemStatus(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        ms = _MemStatus()
+        ms.dwLength = ctypes.sizeof(_MemStatus)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            return None
+        return int(ms.ullAvailPhys // (1024 * 1024))
+    except Exception:  # noqa: BLE001 -- not Windows, or the call failed: unread
+        return None
+
+
+def run_record(od: str, ev: str, **fields: Any) -> None:
+    """THE RUN RECORD (module doc): one row in OUT_DIR/runs_<UTC day>.jsonl. Never raises:
+    the record must never cost the run its check or change its exit code."""
+    try:
+        now = utc_now()
+        row: Dict[str, Any] = {"ev": ev, "at": iso_z(now.timestamp()), "pid": os.getpid(),
+                               "avail_mb": avail_mb()}
+        row.update(fields)
+        os.makedirs(od, exist_ok=True)
+        _append_jsonl(os.path.join(od, f"runs_{now.astimezone(timezone.utc).date().isoformat()}.jsonl"),
+                      row)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def prune(od: str, keep_days: int, now: datetime, force: bool = False,
@@ -1352,7 +1423,7 @@ def prune(od: str, keep_days: int, now: datetime, force: bool = False,
                            "deleted": [], "bytes": 0, "errors": []}
     days: List[Tuple[date, str]] = []
     for name in (sorted(os.listdir(od)) if os.path.isdir(od) else []):
-        m = DAY_FILE_RE.match(name)
+        m = DAY_FILE_RE.match(name) or RUNS_FILE_RE.match(name)
         if not m:
             continue
         try:
@@ -1365,7 +1436,8 @@ def prune(od: str, keep_days: int, now: datetime, force: bool = False,
             continue
         path = os.path.join(od, name)
         try:
-            line = dict(day_summary(path), file=name, day=d.isoformat(), at=out["at"],
+            held = runs_summary(path) if RUNS_FILE_RE.match(name) else day_summary(path)
+            line = dict(held, file=name, day=d.isoformat(), at=out["at"],
                         keep_days=keep, cutoff=cutoff.isoformat(), action="delete")
             if not dry_run:
                 _append_jsonl(log, line)            # the record first: never a silent delete
@@ -1466,12 +1538,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         return status(args)
     if args.cmd == "prune":
         return prune_cmd(args)
+    od = args.out_dir or os.path.join(args.status_dir, "limits_audit")
+    t0 = time.monotonic()
+    run_record(od, "start")        # THE RUN RECORD: the run's first act
     try:
         rc = run(args)
     except Exception as e:  # noqa: BLE001 -- never die silently: a crash is a failed run
         traceback.print_exc()
         rc = record_crash(args, e)
     prune_after_run(args)          # once a UTC day; never changes rc
+    run_record(od, "end", secs=round(time.monotonic() - t0, 2), exit=rc)   # ...and its last
     return rc
 
 
