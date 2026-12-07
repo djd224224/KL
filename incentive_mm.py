@@ -3051,11 +3051,15 @@ def market_max_position(ticker: str, now_utc: Optional[datetime] = None,
     (home_far_mult, THE FAR MONTHS), which scales its rungs too. `peak` on an
     S&P / Nasdaq-100 high-low market: index_market_room (its event's cap, at most
     INDEX_BOOST_MARKET_CAP), which a lead (200) or a boosted step (INDEX FLOOR BOOST)
-    may build to."""
+    may build to; on a boosted array's (ARRAY FLOOR BOOST, 2026-12-07) at least
+    CA_ARRAY_FLOOR_BOOST_SIDE_CAP, which its step may build to."""
     v = (series_max_position(series_of(ticker), now_utc, peak)
          * globals().get("home_far_mult", lambda t: 1.0)(ticker))
     if peak and globals().get("index_touch_series", lambda s: False)(series_of(ticker)):
         v = max(v, index_market_room(event_ticker_of(ticker)))
+    if peak and globals().get("ca_array_floor_boost_series",
+                              lambda s: False)(series_of(ticker)):
+        v = max(v, CA_ARRAY_FLOOR_BOOST_SIDE_CAP)
     return v
 
 
@@ -19470,6 +19474,8 @@ _CONFIG_CODE_KNOBS = (
     "RT_FLOOR_BOOST_MAX",         # RT up to x2.5 to clear the payout floor (2026-11-01)
     "INDEX_FLOOR_BOOST_MAX", "INDEX_FLOOR_BOOST_SIDE_CAP",   # INDEX FLOOR BOOST (2026-12-02)
     "INDEX_EVENT_CAP", "INDEX_BOOST_MARKET_CAP",             # INDEX EVENT ROOM (2026-12-03)
+    "CA_ARRAY_FLOOR_BOOST_SERIES", "CA_ARRAY_FLOOR_BOOST_SIDE_CAP",   # ARRAY FLOOR BOOST
+    "CA_ARRAY_FLOOR_BOOST_MAX",                                       # (2026-12-07)
     "EVENT_ROOM_SIZE", "EVENT_ROOM_CEILING", "SIZE_STEPS",   # P4: EVENT ROOM FOLLOWS SIZE, SIZE STEPS (2026-12-04)
     # RT locked strikes, 500 a side (2026-11-03)
     "RT_LOCKED_MODE", "RT_LOCKED_MIN_REVIEWS", "RT_LOCKED_MIN_GAP", "RT_LOCKED_P",
@@ -23864,7 +23870,11 @@ def index_boost_cap(maxpos: float, series: str, event_ticker: str, step: float) 
     """A market's position cap -- which also bounds each side's resting size
     (clamp_side_max_to_position_cap) -- on INDEX FLOOR BOOST step `step`: raised to
     INDEX_FLOOR_BOOST_SIDE_CAP, or with no cap (<= 0) to index_market_room (its event's
-    cap, at most INDEX_BOOST_MARKET_CAP); never lowered."""
+    cap, at most INDEX_BOOST_MARKET_CAP); never lowered. An ARRAY FLOOR BOOST step's
+    (2026-12-07) is raised to CA_ARRAY_FLOOR_BOOST_SIDE_CAP the same way: every reader
+    of the boosted cap calls this one function."""
+    if step > 1.0 and ca_array_floor_boost_series(series):
+        return max(maxpos, CA_ARRAY_FLOOR_BOOST_SIDE_CAP)
     if step <= 1.0 or not index_floor_boost_series(series):
         return maxpos
     cap = (INDEX_FLOOR_BOOST_SIDE_CAP if INDEX_FLOOR_BOOST_SIDE_CAP > 0
@@ -23872,17 +23882,81 @@ def index_boost_cap(maxpos: float, series: str, event_ticker: str, step: float) 
     return max(maxpos, cap)
 
 
+# ARRAY FLOOR BOOST (Jack 2026-12-07: "be ok going up to 250 if needed", after "dont
+# lead"). KXBIGBOXARRAY-10JAN27 / KXFASTARRAY-10JAN27 (16 markets, $90 a market
+# 12/07 01:11Z -> 12/13 05:00Z, $14.61/day) listed 12/06 00:26Z into 4-32k-lot walls:
+# 3c YES / 4c NO, outside the 5-93c band, on most sides, and 20c bids / 80c asks where
+# a side is in band. Joining at its own ~60-90 lots, an in-band side projected
+# $0.07-0.47 for the week against the $1.10 bar (02:00Z 12/07); on the bot's own size
+# steps Big Box T94P5 clears it at ~220 a side, the 80c-ask strikes need 660-990 and
+# the four with no in-band side cannot reach it by joining (modelled). A market of
+# CA_ARRAY_FLOOR_BOOST_SERIES short of the bar at its own size rests the smallest of
+# x1.5, x2 ... (the RT FLOOR BOOST's machinery, SIZE AIM first) whose larger side is
+# at most CA_ARRAY_FLOOR_BOOST_SIDE_CAP contracts -- the last step lands on the cap
+# itself -- and while boosted its position cap is that cap (index_boost_cap). It only
+# sizes the sides the bot already rests at their own prices: it never leads (both
+# series are on LEAD_OFF_SERIES, Jack's "dont lead") and never rests a side outside
+# the band. A market no step lifts stays out. Sticky until the period banks the
+# secure line or the market leaves the selection, like the RT boost.
+# IMM_CA_ARRAY_FLOOR_BOOST_SIDE_CAP=0 (or IMM_CA_ARRAY_FLOOR_BOOST_SERIES="") turns it
+# off; IMM_CA_ARRAY_FLOOR_BOOST_MAX bounds the multiple (the side cap binds first).
+CA_ARRAY_FLOOR_BOOST_SERIES: Tuple[str, ...] = tuple(sorted(
+    {s.strip() for s in os.environ.get(
+        "IMM_CA_ARRAY_FLOOR_BOOST_SERIES", "KXBIGBOXARRAY,KXFASTARRAY").split(",")
+     if s.strip()}))
+CA_ARRAY_FLOOR_BOOST_SIDE_CAP = _env_float("IMM_CA_ARRAY_FLOOR_BOOST_SIDE_CAP", 250.0)
+CA_ARRAY_FLOOR_BOOST_MAX = _env_float("IMM_CA_ARRAY_FLOOR_BOOST_MAX", 20.0)
+
+
+def ca_array_floor_boost_series(series: str) -> bool:
+    return (CA_ARRAY_FLOOR_BOOST_SIDE_CAP > 0 and CA_ARRAY_FLOOR_BOOST_MAX > 1.0
+            and series in CA_ARRAY_FLOOR_BOOST_SERIES)
+
+
+def ca_array_boost_steps() -> List[float]:
+    """x1.5, x2 ... CA_ARRAY_FLOOR_BOOST_MAX (empty when off)."""
+    if CA_ARRAY_FLOOR_BOOST_MAX <= 1.0:
+        return []
+    steps, m = [], 1.5
+    while m < CA_ARRAY_FLOOR_BOOST_MAX - 1e-9:
+        steps.append(m)
+        m += 0.5
+    steps.append(CA_ARRAY_FLOOR_BOOST_MAX)
+    return steps
+
+
+def ca_array_boost_steps_within_cap(steps: List[float], side_contracts: float,
+                                    cur_mult: float) -> List[float]:
+    """The ARRAY FLOOR BOOST steps whose larger side stays at most
+    CA_ARRAY_FLOOR_BOOST_SIDE_CAP -- `side_contracts` is the estimate's size on its
+    larger side at the market's current multiple `cur_mult`, so a step m rests
+    m x side_contracts / cur_mult -- plus the step that lands on the cap itself when
+    it falls between two of them. No size to scale: none."""
+    plain = side_contracts / cur_mult if cur_mult > 0 else 0.0
+    if plain <= 0 or not steps:
+        return []
+    top = CA_ARRAY_FLOOR_BOOST_SIDE_CAP / plain
+    out = [m for m in steps if m <= top + 1e-9]
+    if 1.0 + 1e-9 < top <= steps[-1] + 1e-9 and (not out or top > out[-1] + 1e-9):
+        out.append(top)
+    return out
+
+
 def floor_boost_steps(series: str) -> List[float]:
     """The floor-boost steps a series may take: KXRT's (x1.5 ...
-    RT_FLOOR_BOOST_MAX), the monthly rain's (MONTHLY RAIN FLOOR BOOST) or an index
+    RT_FLOOR_BOOST_MAX), the monthly rain's (MONTHLY RAIN FLOOR BOOST), an index
     touch market's (INDEX FLOOR BOOST, x1.5 ... INDEX_FLOOR_BOOST_MAX, cut to its side
-    cap at the call site); empty for every other series."""
+    cap at the call site) or a boosted array's (ARRAY FLOOR BOOST, x1.5 ...
+    CA_ARRAY_FLOOR_BOOST_MAX, cut to its side cap at the call site); empty for every
+    other series."""
     if rt_floor_boost_series(series):
         return rt_boost_steps()
     if rain_monthly_series(series):
         return rain_monthly_boost_steps()
     if index_floor_boost_series(series):
         return index_boost_steps()
+    if ca_array_floor_boost_series(series):
+        return ca_array_boost_steps()
     return []
 
 
@@ -34411,10 +34485,14 @@ COMP_LEAD_SKIP: Tuple[str, ...] = tuple(
 # keeps quoting.
 # IMM_LEAD_OFF_SERIES, when set, replaces the whole list (these included).
 LEAD_OFF_PULLED: Tuple[str, ...] = ("KXMOONVSPEND", "KXWEEKSNUM1")
+# ...and the two arrays the ARRAY FLOOR BOOST sizes (Jack 2026-12-07: "dont lead",
+# on leading ahead of their walls at 10c / 90c or 1c past an in-band wall): they
+# join, at up to 250 a side, and lead off neither a fair nor a sibling's book
+LEAD_OFF_ARRAYS: Tuple[str, ...] = ("KXBIGBOXARRAY", "KXFASTARRAY")
 LEAD_OFF_SERIES: Tuple[str, ...] = tuple(
     p.strip() for p in os.environ.get(
         "IMM_LEAD_OFF_SERIES", ",".join(["KXTOKENUSE", _DEFAULT_OR_SHARE_SERIES,
-                                         *LEAD_OFF_PULLED])).split(",")
+                                         *LEAD_OFF_PULLED, *LEAD_OFF_ARRAYS])).split(",")
     if p.strip())
 # LEAD STOP (Jack 2026-11-01: "stop Vercel leading 24 hours before the
 # measured day. Rain leads stop leading 24 hours before the measured day.
@@ -44137,7 +44215,8 @@ class IncentiveMarketMaker:
             or bool(getattr(meta, "near_cliff", False))
             or meta.ticker in self.state.vercel_floor_boost
             or (meta.ticker in self._rt_floor_boost
-                and index_floor_boost_series(meta.series)))) or (
+                and (index_floor_boost_series(meta.series)
+                     or ca_array_floor_boost_series(meta.series))))) or (
             rt_locked_size(meta.series, meta.ticker, meta.mid_cents, time.time()) > 0)
 
     def _near_cliff_size_mult(self, ticker: str) -> float:
@@ -44248,7 +44327,9 @@ class IncentiveMarketMaker:
                 del self._rt_floor_boost[t]
                 if banked >= line:
                     _which = ("rain-monthly" if rain_monthly_series(series_of(t))
-                              else "index" if index_floor_boost_series(series_of(t)) else "rt")
+                              else "index" if index_floor_boost_series(series_of(t))
+                              else "array" if ca_array_floor_boost_series(series_of(t))
+                              else "rt")
                     log(f"{self.tag} {_which} floor boost: {t} banked ${banked:.2f}, past the "
                         f"${line:.2f} line; ladder back to its own size")
 
@@ -45215,6 +45296,11 @@ class IncentiveMarketMaker:
                 _fb_steps = index_boost_steps_within_cap(
                     _fb_steps, meta.est_side_contracts,
                     self._market_size_mult(meta.ticker))
+            elif _fb_steps and ca_array_floor_boost_series(meta.series):
+                # (ARRAY FLOOR BOOST: no step past 250 a side, the last landing on it)
+                _fb_steps = ca_array_boost_steps_within_cap(
+                    _fb_steps, meta.est_side_contracts,
+                    self._market_size_mult(meta.ticker))
             if not reaches_min and _fb_steps:
                 _cur = self._market_size_mult(meta.ticker)
                 _plain = max(est_total, proj_peak) / _cur if _cur > 0 else 0.0
@@ -45235,6 +45321,14 @@ class IncentiveMarketMaker:
                                if INDEX_FLOOR_BOOST_SIDE_CAP > 0 else "")
                             + f") projects "
                             f"${projected_total:.2f} -- quoting at x{_m:g} until it banks "
+                            f"${_line:.2f}")
+                    elif ca_array_floor_boost_series(meta.series):
+                        _sd = meta.est_side_contracts / _cur if _cur > 0 else 0.0
+                        log(f"{self.tag} array floor boost: {meta.ticker} projects "
+                            f"${accrued + _plain:.2f} at its own size ({_sd:.0f} a side), "
+                            f"under the ${floor_bar:.2f} bar; x{_m:.3g} ({_m * _sd:.0f} a "
+                            f"side, at most {CA_ARRAY_FLOOR_BOOST_SIDE_CAP:g}) projects "
+                            f"${projected_total:.2f} -- quoting at x{_m:.3g} until it banks "
                             f"${_line:.2f}")
                     elif rain_monthly_series(meta.series):
                         _x = _m * RAIN_MONTHLY_SIZE_MULT
@@ -58559,6 +58653,14 @@ class IncentiveMarketMaker:
                f"the bar, until it banks "
                f"${max(NEAR_CLIFF_SECURE_DOLLARS, PAYOUT_FLOOR_DOLLARS):.2f}"
                if RT_FLOOR_BOOST_MAX > 1.0 else "off"))
+        log("array floor boost (2026-12-07): "
+            + (f"on -- a {', '.join(CA_ARRAY_FLOOR_BOOST_SERIES)} market short of the "
+               f"payout bar at its own size rests the smallest step that clears it, at "
+               f"most {CA_ARRAY_FLOOR_BOOST_SIDE_CAP:g} a side (its position cap while "
+               f"boosted), joining only -- no lead -- until it banks "
+               f"${max(NEAR_CLIFF_SECURE_DOLLARS, PAYOUT_FLOOR_DOLLARS):.2f}"
+               if CA_ARRAY_FLOOR_BOOST_SERIES and CA_ARRAY_FLOOR_BOOST_SIDE_CAP > 0
+               and CA_ARRAY_FLOOR_BOOST_MAX > 1.0 else "off"))
         log("vercel floor boost (2026-11-01): "
             + (f"on -- a Vercel market short of the payout bar over its life rests "
                f"the smallest of x1.5 to x{VERCEL_FLOOR_BOOST_MAX:g} of its size that "
