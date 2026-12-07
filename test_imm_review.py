@@ -4466,5 +4466,87 @@ class NorthStarTests(Base):
         self.assertIn("NO STEP FORWARD FOR 3 DAYS.", text)
 
 
+class TestClockSweepFlags(Base):
+    """The weekly clock-shift test sweep's report (clock_sweep/sweep.py,
+    2026-12-06) raises section 0 flags."""
+    NOW = datetime(2026, 12, 8, 9, 30, tzinfo=timezone.utc).timestamp()       # Tue 12/08 04:30 ET
+    BOMB = {"test": "test_x.TestY.test_z", "module": "test_x", "last_pass_shift": 3.0, "first_fail_shift": 4.0,
+            "fails_at": [7.0, 14.0, 35.0], "trips_after": "2026-12-10T03:00:00Z",
+            "trips_by": "2026-12-11T03:00:00Z", "detail": "AssertionError: 3 != 4"}
+
+    def rep(self, **kw):
+        r = {"run_id": "20261207T030000Z", "sha": "a" * 40, "status": "complete",
+             "started_at": "2026-12-07T03:00:00Z", "ended_at": "2026-12-07T05:40:00Z",
+             "modules_total": 194, "modules_done": 194, "bombs": [], "red_today": [], "summary": "s"}
+        r.update(kw)
+        return r
+
+    def test_no_report_or_a_clean_one_raises_nothing(self):
+        self.assertEqual(rv.clock_sweep_flags(DAY, rep={}, now=self.NOW), [])
+        self.assertEqual(rv.clock_sweep_flags(DAY, rep=self.rep(), now=self.NOW), [])
+        self.assertEqual(rv.clock_sweep_flags(DAY, now=self.NOW), [])           # no file: the task waits on Jack
+        os.makedirs(rv.MOAT_DIR, exist_ok=True)
+        with open(os.path.join(rv.MOAT_DIR, rv.CLOCK_SWEEP_FILE), "w") as fh:
+            fh.write("{not json")
+        self.assertEqual(rv.clock_sweep_flags(DAY, now=self.NOW), [])
+
+    def test_a_bomb_is_p1_within_a_week_p2_beyond_and_keeps_its_fingerprint(self):
+        far = dict(self.BOMB, test="test_x.TestY.test_far", trips_after="2027-01-05T03:00:00Z",
+                   trips_by="2027-01-06T03:00:00Z")
+        fl = rv.clock_sweep_flags(DAY, rep=self.rep(bombs=[self.BOMB, far]), now=self.NOW)
+        self.assertEqual([(f["kind"], f["severity"]) for f in fl], [("bug", "P1"), ("bug", "P2")])
+        self.assertIn("bug", rv.KINDS)
+        self.assertTrue(fl[0]["fingerprint"].startswith("tests:clock-bomb-test-x-testy-test-z-"), fl[0]["fingerprint"])
+        self.assertNotEqual(fl[0]["fingerprint"], fl[1]["fingerprint"])
+        self.assertIn("goes red between 2026-12-10T03:00 and 2026-12-11T03:00 UTC", fl[0]["title"])
+        self.assertIn("python -m clock_sweep.sweep bisect test_x.TestY.test_z 3 4", fl[0]["detail"])
+        self.assertEqual(fl[0]["evidence"], ["AssertionError: 3 != 4", "passes at +3d; fails at +7d, +14d, +35d"])
+        later = rv.clock_sweep_flags(DAY, rep=self.rep(bombs=[self.BOMB]), now=self.NOW + 7 * 86400)
+        self.assertEqual(later[0]["fingerprint"], fl[0]["fingerprint"])     # next week: the same ledger item
+        self.assertIn("is red now", later[0]["title"])
+        self.assertEqual(later[0]["severity"], "P1")
+
+    def test_red_today_is_one_flag_per_sweep(self):
+        red = [{"test": "test_a.T.test_1", "detail": "boom"},
+               {"test": "test_b", "detail": "the module's run ended rc timeout with no test result"}]
+        fl = rv.clock_sweep_flags(DAY, rep=self.rep(red_today=red), now=self.NOW)
+        self.assertEqual([(f["fingerprint"], f["kind"], f["severity"]) for f in fl],
+                         [("tests:red-on-main-20261207", "bug", "P2")])
+        self.assertIn("2 test(s) fail on main", fl[0]["title"])
+        self.assertEqual(fl[0]["evidence"][0], "test_a.T.test_1: boom")
+
+    def test_a_stale_stopped_or_failed_sweep_is_an_ops_flag_and_the_switch_turns_it_off(self):
+        fl = rv.clock_sweep_flags(DAY, rep=self.rep(ended_at="2026-11-25T05:00:00Z"), now=self.NOW)
+        self.assertEqual([(f["fingerprint"], f["severity"]) for f in fl], [("ops:clock-sweep-stale", "P2")])
+        self.assertIn("in 13 days", fl[0]["title"])
+        fl = rv.clock_sweep_flags(DAY, rep=self.rep(status="stopped", modules_done=12,
+                                                    stop_reason="the STOP file is there (x)"), now=self.NOW)
+        self.assertEqual([f["fingerprint"] for f in fl], ["ops:clock-sweep-stopped-20261207"])
+        self.assertIn("20261207 stopped: the STOP file is there", fl[0]["title"])
+        self.assertIn("12 of 194 test modules ran", fl[0]["detail"])
+        fl = rv.clock_sweep_flags(DAY, rep=self.rep(status="failed", error="Traceback (x)\nRuntimeError: the "
+                                                    "harness probe failed: y"), now=self.NOW)
+        self.assertEqual([f["fingerprint"] for f in fl], ["ops:clock-sweep-failed-20261207"])
+        self.assertIn("RuntimeError: the harness probe failed: y", fl[0]["title"])
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_CLOCK_SWEEP": "0"}):
+            self.assertEqual(rv.clock_sweep_flags(DAY, rep=self.rep(bombs=[self.BOMB]), now=self.NOW), [])
+
+    def test_section_0_reads_the_report_where_the_sweep_writes_it(self):
+        from clock_sweep import sweep
+        self.assertEqual(os.path.relpath(sweep.DEFAULT_REPORT, sweep.STATUS_DIR),
+                         os.path.join("daily_review", "moat", rv.CLOCK_SWEEP_FILE))
+        self.assertEqual(os.path.relpath(rv.MOAT_DIR, rv.STATUS_DIR), os.path.join("daily_review", "moat"))
+        os.makedirs(rv.MOAT_DIR, exist_ok=True)
+        ended = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(os.path.join(rv.MOAT_DIR, rv.CLOCK_SWEEP_FILE), "w") as fh:
+            json.dump(self.rep(ended_at=ended, red_today=[{"test": "test_a.T.test_1", "detail": "boom"}]), fh)
+        fps = [f["fingerprint"] for f in rv.sec_flags(DAY, {"system": {}})["flags"]]
+        self.assertIn("tests:red-on-main-20261207", fps)
+        with mock.patch.object(rv, "clock_sweep_flags", side_effect=ValueError("bad report")):
+            fl = rv.sec_flags(DAY, {"system": {}})["flags"]
+        self.assertEqual([(f["fingerprint"], f["title"]) for f in fl if "clock" in f["fingerprint"]],
+                         [("ops:clock-sweep-read-failed", "The clock-shift sweep's report could not be read")])
+
+
 if __name__ == "__main__":
     unittest.main()
