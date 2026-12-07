@@ -151,6 +151,10 @@ Standing decisions, then dated lessons, newest last. Sessions promote durable li
   - **Phone access (R-261127-01):** the dead claude login is closed at his word. Section 6's Remote Control line and the email's chip still show it, as status only: not a finding, not a decision. It is his to fix (`claude auth login` on the PC) whenever he wants phone access.
   - **The ended-program election book (R-261128-02):** it rides to settlement, with no exit test. That is the finding's own alternative. Report it as riding (99,628 contracts and $29.6k of collateral at cost on 11/28; the House races settle in Nov 2028), not as a book that cannot exit. Re-open it only if a program relists, collateral starts to bind, or the closes rest again.
   - **The name bid cap A/B (R-261124-02):** not run. The cap stays where Jack set it ($50k, 1632661, 11/27).
+- **12/07, P5's new-series loss halt kept (Jack: "Keep it").** From 12/14 (`IMM_P5_FROM`), a series first seen after P5's registry seed stands aside until the 5am-CT roll when its own fills that roll day, marked to market, reach -max($50, 20% x its average $ resting today). There is no cap. Positions ride, and every trip alerts (`p5_halt`).
+  - **Why, knowing the replay could not tell it from doing nothing:** the halt avoided trading losses and gave up rewards in about equal measure, and most of what it saved came from one series-day. On series in their first 14 days it moved about $0 either way. Jack keeps it as insurance on the series with no history.
+  - **The review does not propose turning it off because a trip gave up rewards:** that is its expected cost. It raises the halt again only with new facts, such as trips far more often than the replay's, or trips that give up more than they stop over several weeks.
+  - **Switches:** `IMM_P5_LOSS_HALT=0` turns it off and lifts a standing halt. The level is set by `IMM_P5_HALT_FLOOR`, `IMM_P5_HALT_FRAC` and `IMM_P5_HALT_CAP`.
 
 ## 2026-11-25: what the survey found before the first run (the baseline)
 
