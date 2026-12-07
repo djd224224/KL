@@ -1227,5 +1227,107 @@ class TestBotSourceDrift(unittest.TestCase):
         self.has("if self._unwind_only and not self._unwind_waves:")
 
 
+class TestRunRecord(unittest.TestCase):
+    """THE RUN RECORD (review R-261206-03; Jack 2026-12-07: "do 3"): a start row as a run's
+    first act and an end row as its last, in runs_<UTC day>.jsonl, so a gap in the day file
+    says why -- no start (the task started nothing) or a start with no end (hung or killed)."""
+
+    def setUp(self):
+        self.sd = tempfile.mkdtemp(dir=_TMP)
+        self.od = os.path.join(self.sd, "limits_audit")
+
+    def rows(self, od=None):
+        od = od or self.od
+        out = []
+        for n in sorted(os.listdir(od) if os.path.isdir(od) else []):
+            if A.RUNS_FILE_RE.match(n):
+                with open(os.path.join(od, n), encoding="utf-8") as fh:
+                    out += [json.loads(x) for x in fh]
+        return out
+
+    def main(self, fake_run, *extra):
+        old_run = A.run
+        A.run = fake_run
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return A.main(["run", "--status-dir", self.sd, *extra])
+        finally:
+            A.run = old_run
+
+    def test_a_start_row_first_and_an_end_row_last_with_the_exit(self):
+        seen = []
+
+        def check(args, **kw):
+            seen.append([r["ev"] for r in self.rows()])        # written before the check runs
+            return 1
+        self.assertEqual(self.main(check), 1)
+        self.assertEqual(seen, [["start"]])
+        start, end = self.rows()
+        self.assertEqual((start["ev"], end["ev"]), ("start", "end"))
+        self.assertEqual((start["pid"], end["pid"]), (os.getpid(), os.getpid()))
+        self.assertEqual(end["exit"], 1)
+        self.assertGreaterEqual(end["secs"], 0.0)
+        self.assertNotIn("exit", start)
+        for r in (start, end):
+            self.assertRegex(r["at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+            self.assertIn("avail_mb", r)
+            self.assertTrue(r["avail_mb"] is None or (isinstance(r["avail_mb"], int) and r["avail_mb"] > 0),
+                            r["avail_mb"])
+        self.assertEqual([n for n in os.listdir(self.od) if A.RUNS_FILE_RE.match(n)],
+                         [f"runs_{A.utc_now().date().isoformat()}.jsonl"])     # the UTC day's file
+
+    def test_a_crash_still_ends_with_its_exit_code(self):
+        def boom(args, **kw):
+            raise RuntimeError("a bug in the audit")
+        self.assertEqual(self.main(boom), 3)
+        self.assertEqual([(r["ev"], r.get("exit")) for r in self.rows()], [("start", None), ("end", 3)])
+
+    def test_out_dir_and_only_the_run_command(self):
+        od = tempfile.mkdtemp(dir=_TMP)
+        self.assertEqual(self.main(lambda args, **kw: 0, "--out-dir", od), 0)
+        self.assertEqual([r["ev"] for r in self.rows(od)], ["start", "end"])
+        self.assertEqual(self.rows(), [])                        # nothing in the default dir
+        with contextlib.redirect_stdout(io.StringIO()):
+            A.main(["status", "--out-dir", od])
+            A.main(["prune", "--status-dir", od, "--out-dir", od, "--dry-run"])
+        self.assertEqual(len(self.rows(od)), 2)                  # status and prune record no run
+
+    def test_the_record_never_costs_the_run_or_its_exit(self):
+        with mock.patch.object(A, "_append_jsonl", side_effect=OSError("disk gone")):
+            self.assertEqual(self.main(lambda args, **kw: 0), 0)
+            self.assertEqual(self.main(lambda args, **kw: 3), 3)
+        with mock.patch.object(A, "avail_mb", side_effect=RuntimeError("no")):
+            self.assertEqual(self.main(lambda args, **kw: 0), 0)
+        self.assertEqual(self.rows(), [])
+
+    def test_free_memory_reads_on_this_box(self):
+        mb = A.avail_mb()
+        if sys.platform == "win32":
+            self.assertIsInstance(mb, int)
+            self.assertGreater(mb, 0)
+        else:
+            self.assertIsNone(mb)
+
+    def test_the_prune_takes_old_run_records_and_says_what_they_held(self):
+        od = tempfile.mkdtemp(dir=_TMP)
+        now = datetime(2026, 12, 6, 0, 2, tzinfo=timezone.utc)
+        rows = [{"ev": "start", "at": "2026-10-05T00:02:00Z"}, {"ev": "end", "at": "2026-10-05T00:02:31Z"},
+                {"ev": "start", "at": "2026-10-05T00:07:00Z"}]
+        for name in ("runs_2026-10-05.jsonl", "runs_2026-12-05.jsonl", "runs_notes.txt"):
+            with open(os.path.join(od, name), "w", encoding="utf-8") as fh:
+                fh.write("".join(json.dumps(r) + "\n" for r in rows))
+        r = A.prune(od, 60, now)
+        self.assertEqual(r["deleted"], ["runs_2026-10-05.jsonl"])
+        self.assertEqual(sorted(os.listdir(od)), sorted(["runs_2026-12-05.jsonl", "runs_notes.txt",
+                                                         A.PRUNED_LOG, A.PRUNE_LAST]))
+        with open(os.path.join(od, A.PRUNED_LOG), encoding="utf-8") as fh:
+            (line,) = [json.loads(x) for x in fh]
+        self.assertEqual((line["file"], line["action"], line["rows"], line["starts"], line["ends"],
+                          line["first"], line["last"]),
+                         ("runs_2026-10-05.jsonl", "delete", 3, 2, 1, "2026-10-05T00:02:00Z",
+                          "2026-10-05T00:07:00Z"))
+        self.assertEqual(len(line["sha1"]), 40)
+
+
 if __name__ == "__main__":
     unittest.main()

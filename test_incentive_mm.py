@@ -41795,6 +41795,30 @@ class TestWxDayFillCap(unittest.TestCase):
                 self.assertEqual(("ask" in sides, "bid" in sides), (ask, bid),
                                  (cap, pos, sides))
 
+    def test_a_snow_day_count_event_stops_at_2500_filled(self):
+        # SNOW-DAY COUNT FILL CAP (Jack 2026-12-07: "do 2 but net cap of 2.5k",
+        # R-261206-02): the same cap on a snow-day COUNT event, on its own knob
+        self.assertEqual(imm.SNOW_DAYS_FILL_CAP, 2500.0)
+        self.assertIn("SNOW_DAYS_FILL_CAP", imm._CONFIG_CODE_KNOBS)
+        f, ev = imm.wx_day_cap_side, "KXSNOWDAYS-01DEC26-01APR27"
+        self.assertTrue(imm.snow_days_series("KXSNOWDAYS"))
+        self.assertFalse(imm.wx_day_auto_series("KXSNOWDAYS"))
+        self.assertEqual(imm.wx_fill_cap_of(ev), 2500.0)
+        self.assertEqual(f(ev, 2500.0), 1)
+        self.assertEqual(f(ev, 2499.0), 0)
+        self.assertEqual(f(ev, -2500.0), -1)
+        self.assertEqual(f(ev, 900.0), 0)            # 12/07 09:00 ET: +900, both sides rest
+        # its own switch, and the day series' switch leaves it alone
+        with mock.patch.object(imm, "SNOW_DAYS_FILL_CAP", 0.0):
+            self.assertEqual(f(ev, 5000.0), 0)
+            self.assertEqual(imm.wx_fill_cap_of(ev), 0.0)
+        with mock.patch.object(imm, "WX_DAY_FILL_CAP", 0.0):
+            self.assertEqual(f(ev, 2500.0), 1)
+        # the snow-day family off: nothing to cap
+        with mock.patch.object(imm, "SNOW_DAYS_ENABLE", False):
+            self.assertEqual(f(ev, 5000.0), 0)
+        # a series in neither family has no cap
+        self.assertEqual(imm.wx_fill_cap_of("KXHIGHNY-26DEC07"), 0.0)
 
     def test_the_event_room_is_240_a_programmed_market(self):
         # THE DAY SERIES' ROOM (Jack 2026-12-01: "Yes, raise it"): the 0-8 ET
@@ -58014,7 +58038,7 @@ class TestSnowDaysLoop(TestSnowDaysGate):
         # on; REST ON BOOK (2026-12-02) has its own tests, which re-pin
         self._pin(SNOW_DAYS_REST_ON_BOOK=False, SNOW_DAYS_TOL_CENTS=10, SNOW_DAYS_LEAD=True)
 
-    def _cycle(self, yes=(("0.01", "5000"),), no=(("0.01", "5000"),), p=0.44):
+    def _cycle(self, yes=(("0.01", "5000"),), no=(("0.01", "5000"),), p=0.44, pos=0.0):
         self._write(p=p)
         client = FakeClient()
         close = "2068-04-02T04:59:00Z"
@@ -58040,6 +58064,9 @@ class TestSnowDaysLoop(TestSnowDaysGate):
             p_.start()
             self.addCleanup(p_.stop)
         bot = IncentiveMarketMaker(client=client, live=False)
+        if pos:                                              # a held own-book position
+            bot.pnl.pos[self.T], bot.pnl.avg[self.T] = pos, 44.0
+            client.positions[self.T] = pos
         lines = []
         with mock.patch.object(imm, "log", lines.append):
             bot.run_cycle()
@@ -58051,6 +58078,25 @@ class TestSnowDaysLoop(TestSnowDaysGate):
                       for o in bot.state.sim_orders.values() if o["ticker"] == self.T
                       and imm.PAD_BID_CENTS < o["yes_price"] < imm.PAD_ASK_CENTS)
         return bot, rest, lines
+
+    def test_the_fill_cap_holds_the_adding_side(self):
+        # SNOW-DAY COUNT FILL CAP (Jack 2026-12-07: "do 2 but net cap of 2.5k"):
+        # long at the cap, no bid rests and the ask (the close) does; one under
+        # it, or the cap off, both sides rest; short at the cap, the ask stops.
+        # The cap is pinned to 100 so the event's resting room never binds first.
+        for cap, pos, bid, ask in ((100.0, 100.0, False, True), (100.0, 99.0, True, True),
+                                   (0.0, 100.0, True, True), (100.0, -100.0, True, False)):
+            with self.subTest(cap=cap, pos=pos), \
+                    mock.patch.object(imm, "SNOW_DAYS_FILL_CAP", cap):
+                _clean_persist()
+                imm._wx_day_cap_on.clear()
+                bot, rest, lines = self._cycle(pos=pos)
+                sides = {side for side, _px, _n in rest}
+                self.assertEqual(("bid" in sides, "ask" in sides), (bid, ask),
+                                 (cap, pos, rest))
+                capped = [s_ for s_ in lines if "snow-day count directional cap" in s_]
+                self.assertEqual(bool(capped), not (bid and ask), capped)
+        imm._wx_day_cap_on.clear()
 
     def test_both_sides_rest_clear_of_the_fair_and_lead(self):
         bot, rest, lines = self._cycle()

@@ -2381,6 +2381,26 @@ class IdeasTests(Base):
         for i in range(1, 15):
             self.assertIn(f"R-261129-{i:02d} proposed: idea {i}", line)
 
+    def test_the_record_column_carries_the_pick_offs(self):
+        # R-261129-06: every block prints its own 3-day pick-offs and 7-day 5-minute mark-out; a row
+        # scored before 12/07 has neither and prints as before
+        base = {"series": "KXGOOD", "block": "07-12", "net": 4.0, "windows_left": 5, "prize": 4.2, "trading": -0.2,
+                "markout": {"worst": -1.0, "settled": None}, "events": 4, "thin": False,
+                "jumps": {"in": 0.0, "rest": 0.0}, "q": 0.01, "stop": None, "own": None, "veto": None,
+                "pickoffs_3d": 0, "m5_7d": 1.5, "m5_7d_cts": 200.0, "pickoff_hours": "all day",
+                "pickoffs_all_day": None}
+        hot = dict(base, series="KXHOT", pickoffs_3d=5, m5_7d=-30.0, m5_7d_cts=80.0,
+                   veto="picked off in our own book: 5 pick-offs in 3 ET days and today (toxic-halts sink)")
+        old = {k: v for k, v in base.items() if k not in rv.IDEA_KEEP[-5:]}
+        self.assertEqual(rv.IDEA_KEEP[-5:], ("pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day"))
+        out = []
+        rv.render_ideas({"ideas": [base, dict(old, series="KXOLD")], "vetoed": [hot], "bar": {}}, out.append)
+        rows = {ln.split(" | ")[0][2:]: ln for ln in out if ln.startswith("| KX")}
+        self.assertTrue(rows["KXGOOD"].endswith("| never quoted; pick-offs 3d 0, m5 7d +1.50c on 200 cts |"))
+        self.assertTrue(rows["KXHOT"].endswith("| picked off in our own book: 5 pick-offs in 3 ET days and today "
+                                               "(toxic-halts sink); pick-offs 3d 5, m5 7d -30.00c on 80 cts |"))
+        self.assertTrue(rows["KXOLD"].endswith("|  | never quoted |"), rows["KXOLD"])   # no stop, no numbers
+
 
 
 CYCLE_HEADER = ("ts,ticker,ext_bid,ext_ask,yes_depth,no_depth,target,est_frac,qual_sides,acct_pos,own_pos,"

@@ -1,6 +1,7 @@
 """Tests for imm_ideas.py -- the floor screen, the tape's block scores, the bar,
 BH, and a run on a synthetic STATUS_DIR (dashboard caches, kept tapes) with
 the tape reads faked. No network, no incentive_mm."""
+import gzip
 import json
 import os
 import pickle
@@ -40,6 +41,21 @@ def tape_rows(series, events, night_mark, day_mark, ct=200.0):
 
 def jump_rows(series, night_jumps, day_jumps, pairs=1000.0):
     return [[series, "EV", h, pairs, night_jumps if h < 7 else day_jumps, 0.0, 0.0] for h in range(24)]
+
+
+def pickoff(ticker, fill_ts, kind="pickoff"):
+    """A toxic_halts row as the bot writes it: our fill at fill_ts, judged 5 minutes later."""
+    return {"kind": kind, "ts": fill_ts + 300.0, "ticker": ticker, "event": ticker.rsplit("-", 1)[0], "side": "ask",
+            "fill_px": 60.0, "fill_ts": fill_ts, "mark": 66.0, "exempt": False, "run_id": "r1", "config_hash": "c1"}
+
+
+def fill(fid, ticker, t, side, px, n=100.0, **kw):
+    """A fills_<utc>.jsonl row: our maker fill on the YES book's `side`."""
+    r = {"ts": t, "fill_id": fid, "ticker": ticker, "series": ticker.split("-")[0],
+         "event_ticker": ticker.rsplit("-", 1)[0], "side": "yes" if side == "bid" else "no", "action": "buy",
+         "count": n, "yes_price_cents": px, "is_taker": False, "is_pad": False, "our_book_side": side}
+    r.update(kw)
+    return r
 
 
 class TestFloorScreen(unittest.TestCase):
@@ -380,6 +396,201 @@ class TestRun(unittest.TestCase):
         res = ii.run(date(2026, 11, 27), now=now, tape=False, fetch=self.fake_fetch, members=set(), write=False)
         self.assertEqual(self.calls, [])
         self.assertEqual(res["series_scored"], 0)
+
+    # ---- picked off in our own book (R-261129-06) -----------------------------------------
+    # NOW is Fri 11/27 14:49 ET: the pick-off count opens Tue 11/24 00:00 ET (05:00Z), the
+    # 5-minute mark-out Fri 11/20 00:00 ET (05:00Z).
+
+    def _sink(self, name, day, rows, gz=False):
+        p = os.path.join(self.tmp, f"{name}_{day}.jsonl" + (".gz" if gz else ""))
+        data = "".join(json.dumps(r) + "\n" for r in rows)
+        with (gzip.open(p, "wt", encoding="utf-8") if gz else open(p, "w", encoding="utf-8")) as fh:
+            fh.write(data)
+
+    def _markouts(self, marks):
+        with open(os.path.join(ii.CACHE_DIR, "markouts_h.json"), "w", encoding="utf-8") as fh:
+            json.dump(marks, fh)
+
+    def _quiet_all_day(self, series):
+        """Every block of the series passes the bar: quiet all day, a -1c maker."""
+        self.tapes[series] = dict(self.tapes[series], rows=tape_rows(series, ["E1", "E2", "E3", "E4"], -1.0, -1.0),
+                                  jrows=jump_rows(series, 0.0, 0.0))
+
+    def _run_now(self):
+        return ii.run(date(2026, 11, 27), budget=1000, now=datetime.fromtimestamp(NOW, UTC), fetch=self.fake_fetch,
+                      members={"KXMEMBER"}, write=False)
+
+    def test_a_pass_on_a_series_picked_off_in_our_own_book_is_vetoed(self):
+        """R-261129-06: on 11/29 the scan's two best passes were KXOPENSOURCESHARE day blocks
+        while the bot was being picked off on it that same day. A pick-off row of ours in the
+        toxic-halts sink inside the last 3 ET days now vetoes the series' blocks; a row before
+        the window or after now, a halt row, or another series' row does not."""
+        self._quiet_all_day("KXGOOD")
+        self._markouts({})
+        res = self._run_now()
+        good = {sc["block"]: sc for sc in res["ideas"] if sc["series"] == "KXGOOD"}
+        self.assertEqual(sorted(good), ["00-07", "07-12", "12-17", "17-24"])     # all four pass the bar
+        self.assertTrue(all(sc["pickoffs_3d"] == 0 and sc["m5_7d"] is None and sc["veto"] is None
+                            for sc in good.values()))
+        self.assertIn("PASS KXGOOD 07-12 ET", "\n".join(ii.summary_lines(res)))
+        # Fri 10:00 ET: KXGOOD picked off by day; none of KXBLOCKED's rows counts
+        self._sink("toxic_halts", "2026-11-27", [
+            pickoff("KXGOOD-E1-T1", ts(2026, 11, 27, 15)),
+            pickoff("KXGOOD-E1-T1", ts(2026, 11, 27, 15, 1), kind="side_halt"),    # the halt, not a pick-off
+            pickoff("KXOTHER-E1-T1", ts(2026, 11, 27, 15)),                        # not a series scored
+            pickoff("KXBLOCKED-E1-T1", NOW + 600)])                                # after now
+        self._sink("toxic_halts", "2026-11-24", [pickoff("KXBLOCKED-E1-T1", ts(2026, 11, 24, 4, 30))])  # Mon 23:30 ET
+        self._sink("toxic_halts", "2026-11-23", [pickoff("KXBLOCKED-E1-T1", ts(2026, 11, 23, 15))])     # 4 days back
+        res = self._run_now()
+        vet = {(sc["series"], sc["block"]): sc["veto"] for sc in res["vetoed"]}
+        for b in ("07-12", "12-17", "17-24"):
+            self.assertEqual(vet[("KXGOOD", b)],
+                             "picked off in our own book: 1 pick-off in 3 ET days and today (toxic-halts sink)")
+        ideas = {(sc["series"], sc["block"]): sc for sc in res["ideas"]}
+        self.assertNotIn(("KXGOOD", "07-12"), ideas)
+        # the night block reads night evidence only (Jack 2026-12-06): a 10:00 ET pick-off is none
+        night = ideas[("KXGOOD", "00-07")]
+        self.assertEqual((night["pickoffs_3d"], night["pickoff_hours"], night["pickoffs_all_day"]["pickoffs_3d"]),
+                         (0, "00-07 ET", 1))
+        for b in ("00-07", "07-12", "12-17", "17-24"):
+            self.assertEqual(ideas[("KXBLOCKED", b)]["pickoffs_3d"], 0)
+        po = res["pickoffs"]
+        self.assertEqual((po["pickoffs"], po["toxic_files"], po["vetoed"], po["series_vetoed"], po["errors"]),
+                         (1, 2, 3, 1, []))
+        self.assertEqual((po["since_3d"], po["since_7d"]), ("2026-11-24T00:00:00-05:00", "2026-11-20T00:00:00-05:00"))
+        lines = "\n".join(ii.summary_lines(res))
+        self.assertIn("Picked off in our own book (R-261129-06): 3 blocks of 1 series vetoed", lines)
+        self.assertIn("VETOED KXGOOD 07-12 ET (net", lines)
+        self.assertIn("PASS KXGOOD 00-07 ET", lines)
+        self.assertIn("our own book: 00-07 ET: pick-offs 3d 0, m5 7d n/a (no marked fill); all day: pick-offs 3d 1, "
+                      "m5 7d n/a (no marked fill)", lines)
+        self.assertIn("our own book: pick-offs 3d 0, m5 7d n/a (no marked fill)", lines)    # every pass says so
+
+    def test_a_night_block_is_vetoed_on_a_pick_off_inside_its_hours(self):
+        self._quiet_all_day("KXGOOD")
+        self._markouts({})
+        self._sink("toxic_halts", "2026-11-26", [pickoff("KXGOOD-E2-T1", ts(2026, 11, 26, 7))])       # Thu 02:00 ET
+        res = self._run_now()
+        vet = {(sc["series"], sc["block"]): sc["veto"] for sc in res["vetoed"]}
+        self.assertEqual(vet[("KXGOOD", "00-07")],
+                         "picked off in our own book 00-07 ET: 1 pick-off in 3 ET days and today (toxic-halts sink)")
+        self.assertIn(("KXGOOD", "12-17"), vet)                       # all day it counts too
+        row = next(r for r in res["night_blocks"] if r["series"] == "KXGOOD")
+        self.assertEqual((row["pickoffs_3d"], row["passes"], row["offered"]), (1, True, False))
+        self.assertTrue(row["veto"].startswith("picked off in our own book 00-07 ET: "))
+
+    def test_the_5_minute_markout_vetoes_at_minus_5c_or_worse(self):
+        """Our maker fills over 7 ET days at the dashboard's own 5-minute marks (markouts_h.json):
+        KXGOOD's -5c vetoes, KXBLOCKED's -4.9c does not. A pad, a taker, a fill before the
+        window, a row written twice, and fills with no mark are left out of the mark-out."""
+        self._quiet_all_day("KXGOOD")
+        t = ts(2026, 11, 26, 15)                                       # Thu 10:00 ET
+        self._sink("fills", "2026-11-26", [
+            fill("g1", "KXGOOD-E1-T1", t, "bid", 50.0),                # bought at 50c, 45c at 5 min: -5c
+            fill("b1", "KXBLOCKED-E1-T1", t, "ask", 50.0),             # sold at 50c, 54.9c at 5 min: -4.9c
+            fill("b1", "KXBLOCKED-E1-T1", t, "ask", 50.0),             # the same fill written twice
+            fill("b2", "KXBLOCKED-E1-T1", t, "bid", 50.0, is_pad=True),
+            fill("b3", "KXBLOCKED-E1-T1", t, "bid", 50.0, is_taker=True),
+            fill("b4", "KXBLOCKED-E1-T1", t, "bid", 50.0),             # no mark came in time
+            fill("b5", "KXBLOCKED-E1-T1", t, "bid", 50.0)])            # not marked yet
+        self._sink("fills", "2026-11-20", [fill("b6", "KXBLOCKED-E1-T1", ts(2026, 11, 20, 4), "bid", 50.0)])  # 11/19 ET
+        self._markouts({"g1": {"m5": [45.0, t + 300], "m4": [40.0, t + 14400]}, "b1": {"m5": [54.9, t + 300]},
+                        "b2": {"m5": [1.0, t + 300]}, "b3": {"m5": [1.0, t + 300]}, "b4": {"m5": None},
+                        "b6": {"m5": [1.0, ts(2026, 11, 20, 4, 5)]}})
+        res = self._run_now()
+        vet = {(sc["series"], sc["block"]): sc["veto"] for sc in res["vetoed"]}
+        self.assertEqual(vet[("KXGOOD", "07-12")], "picked off in our own book: 5-minute mark-out -5.00c a contract on "
+                                                   "100 contracts over 7 ET days and today")
+        ideas = {(sc["series"], sc["block"]): sc for sc in res["ideas"]}
+        self.assertIn(("KXGOOD", "00-07"), ideas)                     # a 10:00 ET fill is no night evidence
+        b = ideas[("KXBLOCKED", "07-12")]
+        self.assertEqual((b["m5_7d"], b["m5_7d_cts"], b["pickoffs_3d"], b["veto"]), (-4.9, 100.0, 0, None))
+        po = res["pickoffs"]
+        self.assertEqual((po["fills"], po["marked"]), (4, 2))         # g1 b1 b4 b5: the maker fills in the window
+        self.assertIn("PASS KXBLOCKED 07-12 ET", "\n".join(ii.summary_lines(res)))
+        self.assertIn("our own book: pick-offs 3d 0, m5 7d -4.90c on 100 cts", "\n".join(ii.summary_lines(res)))
+
+    def test_the_kill_switch_shows_the_numbers_and_vetoes_nothing(self):
+        self._quiet_all_day("KXGOOD")
+        self._markouts({})
+        self._sink("toxic_halts", "2026-11-27", [pickoff("KXGOOD-E1-T1", ts(2026, 11, 27, 15))])
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_PICKOFF_VETO": "0"}):
+            res = self._run_now()
+        ideas = {(sc["series"], sc["block"]): sc for sc in res["ideas"]}
+        self.assertEqual((ideas[("KXGOOD", "07-12")]["pickoffs_3d"], ideas[("KXGOOD", "07-12")]["veto"]), (1, None))
+        self.assertEqual(res["vetoed"], [])
+        self.assertEqual((res["pickoffs"]["on"], res["pickoffs"]["vetoed"]), (False, 0))
+        self.assertIn("the veto is OFF (IMM_IDEAS_PICKOFF_VETO=0)", "\n".join(ii.summary_lines(res)))
+
+    def test_each_sink_is_read_once_a_run_and_a_gz_day_counts(self):
+        """The 04:30 collect's time budget: one read of each day file for every series scored,
+        not one per series or block; a day compressed by imm_log_retention still counts."""
+        import imm_logfiles
+        self._quiet_all_day("KXGOOD")
+        t = ts(2026, 11, 25, 15)                                       # Wed 10:00 ET
+        self._sink("toxic_halts", "2026-11-25", [pickoff("KXGOOD-E1-T1", t)], gz=True)
+        self._sink("fills", "2026-11-25", [fill("g1", "KXGOOD-E1-T1", t, "bid", 50.0),
+                                           fill("b1", "KXBLOCKED-E1-T1", t, "bid", 50.0)], gz=True)
+        self._markouts({"g1": {"m5": [49.0, t + 300]}, "b1": {"m5": [52.0, t + 300]}})
+        opened = []
+        real = imm_logfiles.open_text
+
+        def spy(path, *a, **kw):
+            fh = real(path, *a, **kw)
+            opened.append(os.path.basename(path))
+            return fh
+        with mock.patch.object(imm_logfiles, "open_text", side_effect=spy), \
+                mock.patch.object(ii, "own_pickoffs", wraps=ii.own_pickoffs) as reads, \
+                mock.patch.dict(os.environ, {"IMM_IDEAS_QUOTED": "0"}):
+            res = self._run_now()
+        self.assertEqual(reads.call_count, 1)                          # once for the whole run
+        self.assertEqual(sorted(opened), ["fills_2026-11-25.jsonl.gz", "toxic_halts_2026-11-25.jsonl.gz"])
+        vet = {(sc["series"], sc["block"]): sc for sc in res["vetoed"]}
+        self.assertEqual((vet[("KXGOOD", "07-12")]["pickoffs_3d"], vet[("KXGOOD", "07-12")]["m5_7d"]), (1, -1.0))
+        b = next(sc for sc in res["ideas"] if (sc["series"], sc["block"]) == ("KXBLOCKED", "07-12"))
+        self.assertEqual((b["pickoffs_3d"], b["m5_7d"], b["m5_7d_cts"]), (0, 2.0, 100.0))
+
+    def test_a_failed_read_vetoes_nothing_on_what_it_missed_and_says_so(self):
+        self._quiet_all_day("KXGOOD")
+        with open(os.path.join(ii.CACHE_DIR, "markouts_h.json"), "w", encoding="utf-8") as fh:
+            fh.write("{half a file")
+        self._sink("toxic_halts", "2026-11-27", [pickoff("KXGOOD-E1-T1", ts(2026, 11, 27, 15))])
+        with open(os.path.join(self.tmp, "toxic_halts_2026-11-26.jsonl.gz"), "wb") as fh:
+            fh.write(b"not gzip at all")
+        res = self._run_now()
+        po = res["pickoffs"]
+        self.assertEqual((po["ok_3d"], po["ok_7d"], len(po["errors"])), (False, False, 2))
+        self.assertTrue(po["errors"][0].startswith("toxic_halts_2026-11-26.jsonl.gz: "), po["errors"])
+        self.assertTrue(po["errors"][1].startswith("markouts_h.json (the dashboard's 5-minute marks): "), po["errors"])
+        vet = {(sc["series"], sc["block"]): sc for sc in res["vetoed"]}
+        self.assertEqual(vet[("KXGOOD", "07-12")]["pickoffs_3d"], 1)          # what was read still counts
+        b = next(sc for sc in res["ideas"] if (sc["series"], sc["block"]) == ("KXBLOCKED", "07-12"))
+        self.assertEqual((b["pickoffs_3d"], b["m5_7d"], b["m5_7d_cts"], b["veto"]), (None, None, None, None))
+        lines = "\n".join(ii.summary_lines(res))
+        self.assertIn("; reads FAILED, nothing vetoed on what they missed: toxic_halts_2026-11-26.jsonl.gz", lines)
+        self.assertIn("our own book: pick-offs 3d n/a (read failed), m5 7d n/a (read failed)", lines)
+
+
+class TestPickoffWords(unittest.TestCase):
+    """R-261129-06: the veto's line, and both numbers in the record column."""
+
+    def test_the_veto_and_the_record_words(self):
+        day = {"pickoffs_3d": 5, "m5_7d": -30.25, "m5_7d_cts": 80.0, "pickoff_hours": "all day"}
+        self.assertEqual(ii.pickoff_text(day), "pick-offs 3d 5, m5 7d -30.25c on 80 cts")
+        self.assertEqual(ii.pickoff_veto(day), "picked off in our own book: 5 pick-offs in 3 ET days and today "
+                                               "(toxic-halts sink), 5-minute mark-out -30.25c a contract on 80 "
+                                               "contracts over 7 ET days and today")
+        self.assertIsNone(ii.pickoff_veto(dict(day, pickoffs_3d=0, m5_7d=-4.99)))
+        self.assertIsNone(ii.pickoff_veto(dict(day, pickoffs_3d=None, m5_7d=None)))     # unread: no veto
+        self.assertEqual(ii.pickoff_veto(dict(day, pickoffs_3d=0, m5_7d=-5.0)),
+                         "picked off in our own book: 5-minute mark-out -5.00c a contract on 80 contracts over 7 ET "
+                         "days and today")
+        night = {"pickoffs_3d": 0, "m5_7d": None, "m5_7d_cts": 0.0, "pickoff_hours": "00-07 ET",
+                 "pickoffs_all_day": {"pickoffs_3d": 4, "m5_7d": -2.5, "m5_cts": 1500.0, "fills": 20}}
+        self.assertEqual(ii.pickoff_text(night), "00-07 ET: pick-offs 3d 0, m5 7d n/a (no marked fill); all day: "
+                                                  "pick-offs 3d 4, m5 7d -2.50c on 1,500 cts")
+        self.assertIsNone(ii.pickoff_veto(night))                      # the day's numbers do not veto a night
+        self.assertEqual(ii.pickoff_text({"series": "KXOLD"}), "")    # a row scored before 12/07
 
 
 FAKE_BOT = '''import os

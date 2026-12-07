@@ -10,7 +10,7 @@ from datetime import timedelta
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import padding, rsa, ed25519
 from cryptography.exceptions import InvalidSignature
 import time 
 import base64
@@ -217,6 +217,19 @@ class KalshiClient:
         # The hash is what we actually sign.
         # Convert the text to bytes
         message = text.encode('utf-8')
+        # ED25519 KEYS (2026-12-07, Jack's second account for the IMM mirror:
+        # Kalshi's account settings now make Ed25519 keys by default). They sign
+        # the same pre-sign text directly -- RFC 8032, no pre-hash, no padding --
+        # and the signature goes out base64-encoded in the same header:
+        # "Headers, pre-sign text, permissions and errors are identical for both
+        # types. Kalshi selects the verification algorithm from the registered
+        # public key" (docs.kalshi.com/getting_started/api_keys). The key's
+        # parsed type decides, never its PEM header: a PKCS#8 RSA key has the
+        # same "BEGIN PRIVATE KEY" header. Every RSA key signs exactly as before.
+        # The name stays sign_pss_text: every caller signs through it (the REST
+        # headers below and the bots' websocket handshakes).
+        if isinstance(self.private_key, ed25519.Ed25519PrivateKey):
+            return base64.b64encode(self.private_key.sign(message)).decode('utf-8')
         try:
             signature = self.private_key.sign(
                 message,

@@ -19337,6 +19337,7 @@ _CONFIG_CODE_KNOBS = (
     "SNOW_DAYS_TOL_CENTS", "SNOW_DAYS_RUNG_TOL_CENTS", "SNOW_DAYS_TTL_MIN",
     "SNOW_DAYS_SIZE_MULT", "SNOW_DAYS_IN_SEASON", "SNOW_DAYS_REST_ON_BOOK",
     "SNOW_DAYS_STOP_MONTHS",
+    "SNOW_DAYS_FILL_CAP",                        # filled net 2,500 an event (2026-12-07)
     # ...the weekday-precipitation counts (2026-11-29); model knobs in precip_days_fair.py
     "PRECIP_DAYS_ENABLE", "PRECIP_DAYS_SERIES", "PRECIP_DAYS_LEAD", "PRECIP_DAYS_TOL_CENTS",
     "PRECIP_DAYS_RUNG_TOL_CENTS", "PRECIP_DAYS_TTL_MIN", "PRECIP_DAYS_SIZE_MULT",
@@ -22666,6 +22667,18 @@ SNOW_DAYS_RUNG_TOL_CENTS = max(0, _env_int("IMM_SNOW_DAYS_RUNG_TOL_CENTS", 0))  
 SNOW_DAYS_TTL_MIN = _env_int("IMM_SNOW_DAYS_TTL_MIN", 60)
 SNOW_DAYS_REFRESH_SECS = _env_int("IMM_SNOW_DAYS_REFRESH_SECS", 900)
 SNOW_DAYS_SIZE_MULT = _env_float("IMM_SNOW_DAYS_SIZE_MULT", 2.0)
+# SNOW-DAY COUNT FILL CAP (Jack 2026-12-07: "do 2 but net cap of 2.5k", review
+# R-261206-02). The day series' directional cap (wx_day_cap_side, WX_DAY_FILL_CAP)
+# now covers a snow-day COUNT event too: once its FILLED own-book net -- long or
+# short YES summed over its cities -- reaches SNOW_DAYS_FILL_CAP one way, that
+# side rests nothing more anywhere in the event until the net is back under it.
+# The reducing side keeps resting; quote size, the 1-99c band and REST ON BOOK
+# are untouched. Why: no filled-net cap covered this family (the day series'
+# predicate is the weekend writer's), and on 12/06-07 its bids bought 1,200 YES
+# across Cleveland, Pittsburgh and Detroit with nothing sold, at x10 under an
+# event room that follows size. IMM_SNOW_DAYS_FILL_CAP=0 turns it off (an env
+# change: restart_imm.ps1 -Task).
+SNOW_DAYS_FILL_CAP = _env_float("IMM_SNOW_DAYS_FILL_CAP", 2500.0)
 # IN SEASON (2026-12-02): the window's last day is the event date; the writer
 # reads the same switch (env => task-level restart)
 SNOW_DAYS_IN_SEASON = os.environ.get("IMM_SNOW_DAYS_IN_SEASON", "1") == "1"
@@ -23483,12 +23496,25 @@ def wx_day_auto_series(series: str) -> bool:
     return RAIN_DAY_AUTO and series in _rain_wknd_state.get("day_series", {})
 
 
+def wx_fill_cap_of(event_ticker: str) -> float:
+    """The filled-net cap that holds an event's adding side: WX_DAY_FILL_CAP on
+    a day series the weekend writer found, SNOW_DAYS_FILL_CAP on a snow-day
+    count event (2026-12-07), else 0 (no cap)."""
+    series = series_of(event_ticker)
+    if wx_day_auto_series(series):
+        return WX_DAY_FILL_CAP
+    if snow_days_series(series):
+        return SNOW_DAYS_FILL_CAP
+    return 0.0
+
+
 def wx_day_cap_side(event_ticker: str, net: float) -> int:
     """+1 when a day series event's filled net is WX_DAY_FILL_CAP or more long
     (no bid rests anywhere in the event), -1 when it is that short (no ask
-    rests), else 0."""
-    cap = WX_DAY_FILL_CAP
-    if cap <= 0 or not wx_day_auto_series(series_of(event_ticker)):
+    rests), else 0. A snow-day count event takes SNOW_DAYS_FILL_CAP the same
+    way (wx_fill_cap_of)."""
+    cap = wx_fill_cap_of(event_ticker)
+    if cap <= 0:
         return 0
     return 1 if net >= cap else -1 if net <= -cap else 0
 
@@ -51769,7 +51795,8 @@ class IncentiveMarketMaker:
                     log(f"{self.tag} rain-monthly event cap: {e} net {n:+,.0f}, back under "
                         f"{RAIN_MONTHLY_EVENT_CAP:,.0f} -- both sides rest again")
         # DAY SERIES DIRECTIONAL CAP (wx_day_cap_side): the same on a rain /
-        # snow day event's filled net at WX_DAY_FILL_CAP
+        # snow day event's filled net at WX_DAY_FILL_CAP, and on a snow-day
+        # count event's at SNOW_DAYS_FILL_CAP (2026-12-07)
         for e, n in event_net.items():
             _wc = wx_day_cap_side(e, n)
             if _wc > 0:
@@ -51777,15 +51804,17 @@ class IncentiveMarketMaker:
             elif _wc < 0:
                 event_room_sell[e] = 0.0
             if _wc != _wx_day_cap_on.get(e, 0):
+                _wname = ("snow-day count" if snow_days_series(series_of(e))
+                          else "day-series")
                 if _wc:
                     _wx_day_cap_on[e] = _wc
-                    log(f"{self.tag} day-series directional cap: {e} net {n:+,.0f} is at the "
-                        f"{WX_DAY_FILL_CAP:,.0f} cap -- no "
+                    log(f"{self.tag} {_wname} directional cap: {e} net {n:+,.0f} is at the "
+                        f"{wx_fill_cap_of(e):,.0f} cap -- no "
                         f"{'bid' if _wc > 0 else 'ask'} rests in the event until it is back under")
                 else:
                     _wx_day_cap_on.pop(e, None)
-                    log(f"{self.tag} day-series directional cap: {e} net {n:+,.0f}, back under "
-                        f"{WX_DAY_FILL_CAP:,.0f} -- both sides rest again")
+                    log(f"{self.tag} {_wname} directional cap: {e} net {n:+,.0f}, back under "
+                        f"{wx_fill_cap_of(e):,.0f} -- both sides rest again")
         # A series' own side cut (SIDE_MULT_SERIES under 1) cuts that side's
         # event room by the same factor, as the quote loop cuts its position
         # room (side_cut_room): on a wide event the per-market share binds
