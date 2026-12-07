@@ -61,7 +61,12 @@ looks for the same move every day and scores each candidate honestly:
            (own_block_history: modelled rewards by hour, fills marked to
            date) over OWN_VETO_DAYS+ nights; the all-day record rides along
            as "own_all_day" and the live-feed call is not read. The scan's ADD calls go to "enroll" (all day,
-           the review's missed-markets step), not to a window.
+           the review's missed-markets step), not to a window. Since 12/07
+           (R-261129-06) also any block of a series the bot is being picked
+           off on in our own book: a pick-off row in the toxic-halts sink in
+           the last 3 ET days, or our fills' 5-minute mark-out over 7 ET days
+           at -5c or worse (own_pickoffs; a night block counts its own hours
+           only; IMM_IDEAS_PICKOFF_VETO=0 turns it off).
   STOPS    every block says what stopped its series, if anything (R-261127-06:
            on 11/27 six of ten passes were CPI, stopped by Jack on 11/11):
            blocked or frozen in the bot (the gap scan's verdict), the bot's
@@ -790,6 +795,192 @@ def veto_block(own: Optional[dict]) -> Optional[str]:
     return None
 
 
+# ---- picked off in our own book (R-261129-06) ----------------------------------------
+#
+# 11/29: the scan's two best passes were KXOPENSOURCESHARE 07-12 and 12-17 ET, on a 64-day
+# record of our own that was in profit, while the bot was being picked off on it that same
+# day (the event most picked off in the toxic-halts sink; its 5-minute mark-out that day far
+# past -5c a contract), and Jack stopped it that afternoon (fb547b9). A 64-day average hides
+# a pick-off run that is on now. So every scored series carries two numbers from our own
+# book (R-261129-06, approved by Jack 2026-12-07):
+#   pickoffs_3d  the bot's pick-off rows (toxic_halts_<utc>.jsonl, "kind": "pickoff": a
+#                fill of ours that its mark ran 5c+ against inside the bot's 5-minute
+#                confirm) whose fill falls in the PICKOFF_DAYS ET days before today or
+#                today so far. An exempt series' rows count: the exemption spares it the
+#                halt, not the pick-off;
+#   m5_7d        our fills' 5-minute mark-out, c a contract (+ = good for us), over the
+#                M5_DAYS ET days before today and today so far: every maker fill in
+#                fills_<utc>.jsonl (imm_quoted_windows.load_fills) at the dashboard's own
+#                5-minute mark (markouts_h.json, taken from the marks sink's position
+#                snapshots: the m5 of the day archive and of the review's since-live table,
+#                not derived again). Pads and takers are left out, as the dashboard leaves
+#                them; None with no marked fill.
+# A block whose series has pickoffs_3d > 0 or m5_7d <= M5_VETO_C is vetoed, "picked off in
+# our own book", ahead of any other veto it has. A 00-07 ET block counts both inside its own
+# hours only (Jack 2026-12-06: night evidence only); the all-day numbers ride along as
+# "pickoffs_all_day", for reading. Each sink is read once a run, through imm_logfiles (a .gz
+# day counts). A failed read vetoes nothing on what it could not read, and says so: the run's
+# "pickoffs" errors, and None in the rows. IMM_IDEAS_PICKOFF_VETO=0 turns the veto off; the
+# numbers are still read and shown.
+
+PICKOFF_DAYS = 3               # ET days of the bot's pick-off rows before today (and today so far)
+M5_DAYS = 7                    # ET days of our fills' 5-minute mark-out before today (and today so far)
+M5_VETO_C = -5.0               # c a contract at 5 minutes: this or worse is picked off
+PICKOFF_REASON = "picked off in our own book"
+PICKOFF_ALL_DAY = "all day"
+
+
+def _et_midnight_before(now_ts: float, days: int) -> float:
+    """ET midnight `days` days before now's ET date."""
+    d = datetime.fromtimestamp(now_ts, ET).date() - timedelta(days=days)
+    return datetime(d.year, d.month, d.day, tzinfo=ET).timestamp()
+
+
+def _jsonl_rows(path: str):
+    """The dict rows of a jsonl day file, plain or .gz (imm_logfiles)."""
+    import imm_logfiles
+    with imm_logfiles.open_text(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(r, dict):
+                yield r
+
+
+def own_pickoffs(series: set, now_ts: float, status_dir: str, cache_dir: str) -> Tuple[Dict[str, dict], dict]:
+    """Our own book on each series (see above), every sink read once for all of them:
+    ({series: {scope: {"pickoffs_3d", "m5_7d", "m5_cts", "fills"}}}, what was read), the
+    scopes "all day" and NIGHT_BLOCK (its hours only). A series with nothing in either
+    window is left out: pickoff_numbers() fills it in."""
+    import imm_logfiles
+    import imm_quoted_windows
+    t0 = time.time()
+    since3, since7 = _et_midnight_before(now_ts, PICKOFF_DAYS), _et_midnight_before(now_ts, M5_DAYS)
+    _nb, nh0, nh1 = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
+    meta = {"since_3d": datetime.fromtimestamp(since3, ET).isoformat(),
+            "since_7d": datetime.fromtimestamp(since7, ET).isoformat(),
+            "toxic_files": 0, "pickoffs": 0, "fills": 0, "marked": 0, "errors": [],
+            "ok_3d": True, "ok_7d": True}
+    acc: Dict[str, Dict[str, list]] = {}           # series -> scope -> [pick-offs, m5 $, m5 cts, fills]
+
+    def slots(s: str, t: float):
+        a = acc.setdefault(s, {})
+        yield a.setdefault(PICKOFF_ALL_DAY, [0, 0.0, 0.0, 0])
+        if nh0 <= datetime.fromtimestamp(t, ET).hour < nh1:
+            yield a.setdefault(NIGHT_BLOCK, [0, 0.0, 0.0, 0])
+
+    # the pick-offs: every toxic_halts day file from since3's UTC day to now's
+    u0 = datetime.fromtimestamp(since3, timezone.utc).date().isoformat()
+    u1 = datetime.fromtimestamp(now_ts, timezone.utc).date().isoformat()
+    for _d, p in imm_logfiles.day_files(status_dir, "toxic_halts", "jsonl", u0, u1):
+        meta["toxic_files"] += 1
+        try:
+            for r in _jsonl_rows(p):
+                if r.get("kind") != "pickoff":
+                    continue
+                t = _f(r.get("fill_ts")) or _f(r.get("ts"))
+                s = str(r.get("ticker") or r.get("event") or "").split("-")[0]
+                if s in series and since3 <= t <= now_ts:
+                    meta["pickoffs"] += 1
+                    for a in slots(s, t):
+                        a[0] += 1
+        except Exception as e:  # noqa: BLE001 -- a bad day file: said so, the rest still counts
+            meta["ok_3d"] = False
+            meta["errors"].append(f"{os.path.basename(p)}: {type(e).__name__}: {str(e)[:120]}")
+    # the 5-minute mark-out: our maker fills at the dashboard's own 5-minute marks
+    try:
+        with open(os.path.join(cache_dir, "markouts_h.json"), encoding="utf-8") as fh:
+            mkh = json.load(fh)
+        if not isinstance(mkh, dict):
+            raise ValueError(f"a {type(mkh).__name__}, not a dict")
+    except (OSError, ValueError) as e:
+        mkh = None
+        meta["ok_7d"] = False
+        meta["errors"].append(f"markouts_h.json (the dashboard's 5-minute marks): {type(e).__name__}: "
+                              f"{str(e)[:120]}")
+    if mkh is not None:
+        try:
+            fills = imm_quoted_windows.load_fills(status_dir, since7, now_ts)
+        except Exception as e:  # noqa: BLE001
+            fills = []
+            meta["ok_7d"] = False
+            meta["errors"].append(f"fills: {type(e).__name__}: {str(e)[:120]}")
+        for f in fills:
+            if f["s"] not in series or f["pad"] or f["taker"]:
+                continue
+            meta["fills"] += 1
+            mo = (mkh.get(f["id"]) or {}).get("m5")
+            mark = _f(mo[0], None) if isinstance(mo, (list, tuple)) and mo else None
+            if mark is not None:
+                meta["marked"] += 1
+            for a in slots(f["s"], f["ts"]):
+                a[3] += 1
+                if mark is not None:
+                    a[1] += (1.0 if f["side"] == "bid" else -1.0) * (mark - f["px"]) * f["n"] / 100.0
+                    a[2] += f["n"]
+    out: Dict[str, dict] = {}
+    for s, by in acc.items():
+        out[s] = {k: {"pickoffs_3d": a[0] if (a[0] or meta["ok_3d"]) else None,
+                      "m5_7d": round(a[1] / a[2] * 100.0, 2) if a[2] > 0 else None,
+                      "m5_cts": round(a[2], 1) if meta["ok_7d"] else None, "fills": a[3]}
+                  for k, a in by.items()}
+    meta["secs"] = round(time.time() - t0, 2)
+    return out, meta
+
+
+def pickoff_numbers(po: Dict[str, dict], meta: dict, series: str, scope: str) -> dict:
+    """A series' own-book numbers in one scope ("all day" or NIGHT_BLOCK): 0 pick-offs
+    and no mark-out when it has none, None for what a failed read could not see."""
+    got = (po.get(series) or {}).get(scope)
+    if got is not None:
+        return dict(got)
+    return {"pickoffs_3d": 0 if meta.get("ok_3d", True) else None, "m5_7d": None,
+            "m5_cts": 0.0 if meta.get("ok_7d", True) else None, "fills": 0}
+
+
+def pickoff_veto(sc: dict) -> Optional[str]:
+    """The block's pick-off veto (R-261129-06), or None: its series picked off in our own
+    book -- pickoffs_3d > 0 or m5_7d <= M5_VETO_C -- in the block's scope."""
+    n, m5 = sc.get("pickoffs_3d"), sc.get("m5_7d")
+    why = []
+    if n:
+        why.append(f"{n} pick-off{'' if n == 1 else 's'} in {PICKOFF_DAYS} ET days and today (toxic-halts sink)")
+    if m5 is not None and m5 <= M5_VETO_C:
+        why.append(f"5-minute mark-out {m5:+.2f}c a contract on {_f(sc.get('m5_7d_cts')):,.0f} contracts "
+                   f"over {M5_DAYS} ET days and today")
+    if not why:
+        return None
+    hours = sc.get("pickoff_hours")
+    return PICKOFF_REASON + (f" {hours}" if hours and hours != PICKOFF_ALL_DAY else "") + ": " + ", ".join(why)
+
+
+def _pickoff_words(n, m5, cts) -> str:
+    pk = "n/a (read failed)" if n is None else str(n)
+    if m5 is not None:
+        mk = f"{m5:+.2f}c on {_f(cts):,.0f} cts"
+    else:
+        mk = "n/a (read failed)" if cts is None else "n/a (no marked fill)"
+    return f"pick-offs 3d {pk}, m5 7d {mk}"
+
+
+def pickoff_text(sc: dict) -> str:
+    """The block's own-book numbers in a few words (the PASS line, the review's record
+    column); "" for a row scored before they existed."""
+    hours = sc.get("pickoff_hours")
+    if not hours:
+        return ""
+    txt = _pickoff_words(sc.get("pickoffs_3d"), sc.get("m5_7d"), sc.get("m5_7d_cts"))
+    if hours == PICKOFF_ALL_DAY:
+        return txt
+    a = sc.get("pickoffs_all_day") or {}
+    return f"{hours}: {txt}; all day: " + _pickoff_words(a.get("pickoffs_3d"), a.get("m5_7d"), a.get("m5_cts"))
+
+
 # ---- stops: the bot's own block, and Jack's dated word --------------------------
 #
 # 11/27 (R-261127-06): six of the ten blocks that passed were CPI markets, which
@@ -1129,7 +1320,7 @@ def _reads_used() -> int:
 NIGHT_ROW_KEYS = ("series", "title", "fam", "why_not_quoted", "call", "call_why", "passes", "bar", "veto",
                   "stop", "enroll_instead", "prize", "trading", "net", "net_total", "windows_left", "period_end",
                   "p", "q", "thin", "events", "jumps", "contracts_day", "fills_day", "own", "own_all_day", "n",
-                  "pool", "x3")
+                  "pool", "x3", "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day")
 
 
 def night_row(sc: dict, offered: bool) -> dict:
@@ -1241,15 +1432,33 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     night_def = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
     own_night = own_block_history({sc["series"] for sc in scored if sc["block"] == NIGHT_BLOCK},
                                   night_def, status_dir or STATUS_DIR)
+    # picked off in our own book (R-261129-06): every scored series, each sink read once a run
+    po_on = os.environ.get("IMM_IDEAS_PICKOFF_VETO", "1") != "0"
+    po, po_meta = (own_pickoffs({sc["series"] for sc in scored}, now_ts, status_dir or STATUS_DIR, CACHE_DIR)
+                   if scored else ({}, {}))
+    po_meta.update(on=po_on, vetoed=0, series_vetoed=0)
+    night_hours = f"{night_def[1]:02d}-{night_def[2]:02d} ET"
+    po_hit = set()
     for sc in scored:
-        if sc["block"] == NIGHT_BLOCK:
+        night = sc["block"] == NIGHT_BLOCK
+        if night:
             sc["own"] = own_night.get(sc["series"])
             sc["own_all_day"] = own.get(sc["series"])
             sc["veto"] = veto_block(sc["own"])
         else:
             sc["own"] = own.get(sc["series"])
             sc["veto"] = veto(rows[sc["series"]], sc["own"])
+        mine = pickoff_numbers(po, po_meta, sc["series"], NIGHT_BLOCK if night else PICKOFF_ALL_DAY)
+        sc.update(pickoffs_3d=mine["pickoffs_3d"], m5_7d=mine["m5_7d"], m5_7d_cts=mine["m5_cts"],
+                  pickoff_hours=night_hours if night else PICKOFF_ALL_DAY,
+                  pickoffs_all_day=pickoff_numbers(po, po_meta, sc["series"], PICKOFF_ALL_DAY) if night else None)
+        why = pickoff_veto(sc) if po_on else None
+        if why:                                   # ahead of any other veto the block has
+            sc["veto"] = why + (f"; {sc['veto']}" if sc["veto"] else "")
+            po_meta["vetoed"] += 1
+            po_hit.add(sc["series"])
         sc["enroll_instead"] = sc["call"] in ("ADD", "ADD WITH CARE")
+    po_meta["series_vetoed"] = len(po_hit)
     # what stopped each series, if anything (R-261127-06): only when there is a
     # block to show, so a run with nothing scored reads no git and no bot source
     facts, stops = (stop_facts({sc["series"]: sc["why_not_quoted"] for sc in scored}, cached_live_sources())
@@ -1287,7 +1496,8 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
                                      key=lambda s: -night_prize[s])[:20]}
     out = {"day": day.isoformat(), "generated": now.isoformat(), "inputs": {"cache_age_h": ages,
            "pool_series": len(rows), "night_family": sorted(members), "with_prize": len(cand)},
-           "reads": reads, "stops": stops, "series_scored": len(tapes), "blocks_tested": len(scored),
+           "reads": reads, "stops": stops, "pickoffs": po_meta, "series_scored": len(tapes),
+           "blocks_tested": len(scored),
            "with_p": sum(1 for sc in scored if sc["p"] is not None),
            "ideas": ideas, "vetoed": vetoed, "enroll": enroll, "near": near, "untested": untested,
            "night_blocks": night_blocks, "night_pool": night_pool,
@@ -1305,16 +1515,38 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     return out
 
 
+def pickoffs_line(po: Optional[dict]) -> Optional[str]:
+    """The run's own-book reads in one line (R-261129-06); None when nothing was scored."""
+    if not po or "since_3d" not in po:
+        return None
+    s3, s7 = (str(po[k])[5:16].replace("T", " ") for k in ("since_3d", "since_7d"))
+    line = (f"Picked off in our own book (R-261129-06): {po.get('vetoed', 0)} blocks of "
+            f"{po.get('series_vetoed', 0)} series vetoed (pick-offs 3d > 0, or m5 7d <= {M5_VETO_C:g}c); read "
+            f"{po.get('pickoffs')} pick-offs on the series scored in {po.get('toxic_files')} toxic-halts files since "
+            f"{s3} ET, and {po.get('fills')} maker fills since {s7} ET ({po.get('marked')} marked at 5 minutes), "
+            f"in {po.get('secs')}s")
+    if not po.get("on", True):
+        line += "; the veto is OFF (IMM_IDEAS_PICKOFF_VETO=0): the numbers are shown, nothing is vetoed on them"
+    if po.get("errors"):
+        line += "; reads FAILED, nothing vetoed on what they missed: " + "; ".join(po["errors"])
+    return line
+
+
 def summary_lines(res: dict) -> List[str]:
     """The run in a few plain lines (the CLI's and the evidence pack's)."""
     rd = res.get("reads") or {}
     L = [f"{res.get('series_scored', 0)} series scored from the tape ({len(rd.get('refreshed') or [])} refreshed, "
          f"{rd.get('used', 0)} of {rd.get('budget', 0)} reads), {res.get('blocks_tested', 0)} blocks tested, "
          f"{len(res.get('ideas') or [])} pass the bar"]
+    pl = pickoffs_line(res.get("pickoffs"))
+    if pl:
+        L.append(pl)
     for sc in res.get("ideas") or []:
+        po = pickoff_text(sc)
         L.append(f"  PASS {sc['series']} {sc['block']} ET: net {sc['net']:+.2f}/window x {sc['windows_left']} left "
                  f"(rewards {sc['prize']:.2f} floor-checked, trading {sc['trading']:+.2f}); worst mark-out "
                  f"{sc['markout']['worst']}c on {sc['events']} events{' THIN' if sc['thin'] else ''}; q {sc['q']}"
+                 + (f"; our own book: {po}" if po else "")
                  + (f"; STOPPED: {sc['stop']}" if sc.get("stop") else ""))
     for sc in res.get("vetoed") or []:
         L.append(f"  VETOED {sc['series']} {sc['block']} ET (net {sc['net']:+.2f}/window): {sc['veto']}"

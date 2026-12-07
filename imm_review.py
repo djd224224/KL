@@ -10470,7 +10470,7 @@ IDEA_KEEP = ("block", "series", "title", "fam", "source", "why_not_quoted", "cal
              "windows_left", "hours_left", "per_market_day", "window_accrual", "trading", "net", "net_total",
              "contracts_day", "fills_day", "markout", "events", "settled_events", "thin", "jumps", "p", "q",
              "confident", "zero_code", "period_end", "tape_at", "own", "veto", "pool", "x3", "x3_bar", "n", "bar",
-             "stop", "stopped")
+             "stop", "stopped", "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day")
 
 
 def sec_ideas(day: date) -> dict:
@@ -10478,7 +10478,9 @@ def sec_ideas(day: date) -> dict:
     bot skips, each ET block floor-checked on its hours left before the
     program ends, scored on the public tape kept in moat/ideas/tape/ against
     Jack's permissive bar, BH across every block tested, vetoed by our own
-    losing record or a live feed. It writes DIR/ideas.json; this keeps what
+    losing record, a live feed, or pick-offs in our own book (R-261129-06:
+    the toxic-halts sink's 3 ET days, our fills' 7-day 5-minute mark-out,
+    both in every row's record column). It writes DIR/ideas.json; this keeps what
     the skill reads, plus the open ideas in the ledger (never offer one
     twice)."""
     import imm_ideas
@@ -10499,7 +10501,7 @@ def sec_ideas(day: date) -> dict:
         pass
     return {"ideas": slim(res.get("ideas")), "vetoed": slim(res.get("vetoed")), "enroll": slim(res.get("enroll")),
             "near": slim(res.get("near")), "untested": res.get("untested") or [], "reads": res.get("reads") or {},
-            "stops": res.get("stops") or {},
+            "stops": res.get("stops") or {}, "pickoffs": res.get("pickoffs") or {},
             "series_scored": res.get("series_scored"), "blocks_tested": res.get("blocks_tested"),
             "with_p": res.get("with_p"), "inputs": res.get("inputs") or {}, "bar": res.get("bar") or {},
             "lines": imm_ideas.summary_lines(res), "open_ideas": open_ideas,
@@ -10532,6 +10534,8 @@ def render_ideas(idx: dict, a) -> None:
           + (f"; lookups failed: {'; '.join(st.get('errors') or [])}" if st.get("errors") else "")
           + "). A stopped block is a re-open question: name the stop and its date in the ask.")
 
+    import imm_ideas
+
     def tbl(title, xs, last):
         if not xs:
             return
@@ -10545,6 +10549,9 @@ def render_ideas(idx: dict, a) -> None:
             own = sc.get("own") or {}
             tail = sc.get("veto") or "" if last == "veto" else (
                 f"{own.get('days')}d, net {_f(own.get('net')):+.2f}" if own else "never quoted")
+            po = imm_ideas.pickoff_text(sc)       # R-261129-06: its 3-day pick-offs and 7-day 5-minute mark-out
+            if po:
+                tail = f"{tail}; {po}" if tail else po
             a(f"| {sc.get('series')} | {sc.get('block')} | {_f(sc.get('net')):+.2f} | {sc.get('windows_left')} | "
               f"{_f(sc.get('prize')):.2f} | {_f(sc.get('trading')):+.2f} | {mk.get('worst')} | {mk.get('settled')} | "
               f"{sc.get('events')}{' THIN' if sc.get('thin') else ''} | {j.get('in')}/{j.get('rest')} | "
