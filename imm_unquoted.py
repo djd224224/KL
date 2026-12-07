@@ -39,7 +39,9 @@ THE CALL (first rule that applies; Jack's rules -- "scheduled or slow public
 data", "one-off news is ok if it's not easy to be adversely selected
 against" -- and the family watch's quote_call words):
   DON'T QUOTE    blocklisted or kept out on purpose, or another of Jack's
-                 bots trades it (imm_family_watch.owner_of)
+                 bots trades it (imm_family_watch.owner_of), or Jack stopped
+                 it: his dated word in git, as the review reads it
+                 (imm_ideas.stop_facts; IMM_UNQUOTED_JACK_STOPS=0 turns it off)
   PASS           no market can quote now (no two-sided book with a mid in
                  5-90c, or past its cutoff); no market clears the payout bar
                  even at x3; someone decides or announces it (insiders know
@@ -537,6 +539,35 @@ def _watch_rules():
     return fw
 
 
+# JACK'S DATED STOPS (12/06, Jack: "Yes, add it"). The page called KXEIACRUDEW "ADD
+# WITH CARE" weeks after he stopped it (2d23c19, 11/19: "dont quote, realtime pickoff
+# risk?"): its calls read the family watch's owners and the series' own record, never
+# his word. A series with his dated stop in git -- the review's own reader, the
+# decision of imm_ideas.stop_facts -- is DON'T QUOTE, with his quote and the commit.
+# Re-opening it is his call, as everywhere else.
+JACK_STOPS = os.environ.get("IMM_UNQUOTED_JACK_STOPS", "1") != "0"
+
+
+def jack_stops(series) -> Tuple[Dict[str, str], List[str]]:
+    """({series: 'Jack stopped it DATE: "his words" (sha)'} for each series
+    with a dated stop, the lookups' errors). Never raises: a failed read
+    leaves every call as the other rules make it, and says why."""
+    series = sorted(set(series or []))
+    if not JACK_STOPS or not series:
+        return {}, []
+    try:
+        import imm_ideas
+        facts, info = imm_ideas.stop_facts({s: "" for s in series})
+    except Exception as e:  # noqa: BLE001
+        return {}, [f"{type(e).__name__}: {str(e)[:120]}"]
+    out: Dict[str, str] = {}
+    for s in series:
+        d = (facts.get(s) or {}).get("decision")
+        if d:
+            out[s] = f"Jack stopped it {d['said']}: \"{d['quote']}\" ({d['sha']})"
+    return out, list((info or {}).get("errors") or [])
+
+
 RECURRING = frozenset(("daily", "weekly", "monthly", "quarterly"))
 DATA_CATEGORIES = frozenset(("Economics", "Financials", "Climate and Weather"))
 # where "win" / "elected" mean a vote (Who will win Dancing with the Stars?
@@ -580,11 +611,13 @@ def one_off_kind(title: str, frequency: str, category: str = "") -> Tuple[str, s
 
 def call_for(row: dict) -> Tuple[str, str]:
     """(call, one-line why) for a scored series (see THE CALL). Reads
-    "owner", "quotable", "screens", "x3", "x3_bar", "bar", "title",
+    "owner", "stop", "quotable", "screens", "x3", "x3_bar", "bar", "title",
     "frequency", "category", "live", "tape" (None = not read)."""
     if row.get("owner"):
         return "DON'T QUOTE", (f"{row['owner']}: quoting it would cross that bot"
                                if row.get("owner_bot") else row["owner"])
+    if row.get("stop"):
+        return "DON'T QUOTE", row["stop"]
     if not row.get("scored") and not row.get("unread"):
         return "PASS", "no paying market is open now (its program ended or its markets closed)"
     if not row.get("quotable"):
@@ -814,10 +847,15 @@ def score_all(gap_rows, now: Optional[datetime] = None, imm=None, gaps_mod=None,
         r["sources"], r["live"] = meta.get("sources") or [], meta.get("live") or ""
         r["owner"], r["owner_bot"] = fw.owner_of(s)
         r["tape"] = None
+    stops, stop_errors = jack_stops(rows)
+    for e in stop_errors:
+        imm.log(f"[UNQUOTED] ! Jack's dated stops not read: {e}")
+    for s, r in rows.items():
+        r["stop"] = stops.get(s, "")
 
     def _settled_without_books(s: str) -> bool:
         r = rows[s]
-        return bool(r["owner"] or r["live"] or one_off_kind(
+        return bool(r["owner"] or r["stop"] or r["live"] or one_off_kind(
             r["title"], r["frequency"], r["category"])[0] == "insider")
 
     # estimates: the biggest pools first, each series' markets biggest first

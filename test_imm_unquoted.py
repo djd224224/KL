@@ -233,6 +233,45 @@ class CallTests(unittest.TestCase):
         self.assertEqual(iu.call_for(row(owner="blocklisted in incentive_mm.py")),
                          ("DON'T QUOTE", "blocklisted in incentive_mm.py"))
 
+    def test_jacks_dated_stop_is_dont_quote(self):
+        # 12/06 (Jack: "Yes, add it"): KXEIACRUDEW read ADD WITH CARE after his 11/19 stop
+        line = 'Jack stopped it 2026-11-19: "dont quote, realtime pickoff risk?" (2d23c19)'
+        self.assertEqual(iu.call_for(row(stop=line)), ("DON'T QUOTE", line))
+        self.assertEqual(iu.call_for(row(stop=line, owner="blocklisted in incentive_mm.py")),
+                         ("DON'T QUOTE", "blocklisted in incentive_mm.py"))        # the owner reads first
+        self.assertEqual(iu.call_for(row(stop=""))[0], "ADD")
+
+
+class JackStopsTests(unittest.TestCase):
+    """The page's read of Jack's dated stops: the review's own reader (imm_ideas.stop_facts)."""
+
+    def facts(self, reasons, live=None):
+        d = {"sha": "2d23c19", "date": "2026-11-18", "said": "2026-11-19",
+             "quote": "dont quote, realtime pickoff risk?", "how": "names it"}
+        return ({s: {"decision": d if s == "KXEIACRUDEW" else None} for s in reasons},
+                {"patterns": 1, "commits": 9, "errors": [], "stopped": 1})
+
+    def test_his_word_and_the_commit(self):
+        import imm_ideas
+        with mock.patch.object(imm_ideas, "stop_facts", side_effect=self.facts) as sf:
+            out, errs = iu.jack_stops(["KXTRUMPMEETM", "KXEIACRUDEW"])
+        self.assertEqual(out, {"KXEIACRUDEW": 'Jack stopped it 2026-11-19: "dont quote, realtime pickoff risk?" '
+                                              '(2d23c19)'})
+        self.assertEqual(errs, [])
+        self.assertEqual(sorted(sf.call_args[0][0]), ["KXEIACRUDEW", "KXTRUMPMEETM"])   # one read for all
+
+    def test_a_failed_read_changes_no_call(self):
+        import imm_ideas
+        with mock.patch.object(imm_ideas, "stop_facts", side_effect=RuntimeError("git gone")):
+            self.assertEqual(iu.jack_stops(["KXEIACRUDEW"]), ({}, ["RuntimeError: git gone"]))
+
+    def test_the_kill_switch_and_no_series(self):
+        import imm_ideas
+        with mock.patch.object(imm_ideas, "stop_facts", side_effect=AssertionError("read")):
+            with mock.patch.object(iu, "JACK_STOPS", False):
+                self.assertEqual(iu.jack_stops(["KXEIACRUDEW"]), ({}, []))
+            self.assertEqual(iu.jack_stops([]), ({}, []))
+
     def test_worth_adding_needs_a_dollar_a_day_at_x3(self):
         self.assertTrue(iu.promising(row(call="ADD WITH CARE", x3=1.0)))
         self.assertFalse(iu.promising(row(call="ADD WITH CARE", x3=0.24)))
@@ -433,7 +472,7 @@ class ScoreAllTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _run(self, **kw):
+    def _run(self, stops=None, **kw):
         info = {"dollars_per_day": 40.0, "start": NOW - timedelta(days=1),
                 "end": NOW + timedelta(days=4), "target": 100.0, "df": 0.5}
         progs = {t: dict(info) for t in ("KXZZW-26NOV20-A", "KXZZW-26NOV20-B", "KXZZS-26NOV20-A",
@@ -466,7 +505,17 @@ class ScoreAllTests(unittest.TestCase):
         args = dict(imm=imm, gaps_mod=gaps_mod, bot=bot, reads=reads, cache_path=self.cache,
                     watch_state_path=self.wstate, watch_log_path=self.wlog, build_meta=build_meta)
         args.update(kw)
-        return iu.score_all(rows, NOW, **args), reads
+        # Jack's dated stops come from git log: none here unless a test names them
+        with mock.patch.object(iu, "jack_stops", return_value=(dict(stops or {}), [])):
+            return iu.score_all(rows, NOW, **args), reads
+
+    def test_a_series_jack_stopped_is_dont_quote_and_reads_no_tape(self):
+        line = 'Jack stopped it 2026-11-19: "dont quote" (abc1234)'
+        res, reads = self._run(stops={"KXZZW": line})
+        w = {r["series"]: r for r in res["rows"]}["KXZZW"]
+        self.assertEqual((w["call"], w["why"], w["needs"], w["stop"]), ("DON'T QUOTE", line, "", line))
+        self.assertEqual(res["ctx"]["tape_reads"], 0)                  # its call can't turn on its tape
+        self.assertEqual(reads.trade_calls, [])
 
     def test_scores_calls_and_drops_the_enrolled(self):
         res, reads = self._run()
