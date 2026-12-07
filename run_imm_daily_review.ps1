@@ -283,6 +283,23 @@ if (-not $Reason) {
     }
 }
 
+# 1c. PILOT ENDS (2026-12-07): a pilot enrolled with an end (pilot_ends.json, written by hand at
+# enrolment) comes out of extra_allow_series.json once its cumulative net -- rewards modelled plus
+# trading marked, from the dashboard's day archive -- is at or under its end (imm_pilot_ends.py).
+# It reads the archive, not the evidence pack, so it runs even when collect failed. Exit 3 = it
+# ended a pilot: Jack gets an email saying which and at what net. Any other failure alerts and
+# the review goes on. Test runs and hand-named days dry-run it, as the size steps.
+$peArgs = "imm_pilot_ends.py"
+if ($NoEmail -or $SkipClaude -or $DayGiven -or ($CodeDir -ne $Repo)) { $peArgs += " --dry" }
+$pe = Invoke-Proc $Python $peArgs 5
+$peOut = ($pe.Out + $pe.Err).Trim()
+Log "pilot ends exit=$($pe.ExitCode) timedout=$($pe.TimedOut): $($peOut -replace '\s+', ' ')"
+if ($pe.ExitCode -eq 3 -and -not $pe.TimedOut) {
+    Send-Alert "IMM pilot ended (review $Day)" "$peOut`n`nThe series is out of extra_allow_series.json; to put it back, add it again by hand (the pilot stays marked ended in pilot_ends.json).`n`nLog: $LogPath"
+} elseif ($pe.ExitCode -ne 0 -or $pe.TimedOut) {
+    Send-Alert "IMM review ${Day}: pilot ends exit=$($pe.ExitCode)" "imm_pilot_ends.py exit=$($pe.ExitCode) timedout=$($pe.TimedOut)`n`n$peOut`n`nLog: $LogPath"
+}
+
 # 2. the analysis
 $Findings = Join-Path $Dir "findings.json"
 $Review = Join-Path $Dir "review.md"
