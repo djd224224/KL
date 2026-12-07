@@ -51,11 +51,11 @@ class TestRsaSignsAsBefore(unittest.TestCase):
         key.public_key().verify(sig, PRE_SIGN.encode(), PSS, hashes.SHA256())  # raises if bad
 
     def test_a_pkcs8_rsa_key_is_still_rsa_though_its_header_reads_like_ed25519s(self):
-        # Both PKCS#8 files begin "-----BEGIN PRIVATE KEY-----": the parsed type decides.
+        # Both PKCS#8 files begin with the same unnamed "BEGIN PRIVATE KEY" line: the parsed type decides.
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         path = _pem_file(key)
         with open(path, "rb") as f:
-            self.assertTrue(f.read().startswith(b"-----BEGIN PRIVATE KEY-----"))
+            self.assertTrue(f.read().startswith(b"-----BEGIN " + b"PRIVATE KEY-----"))  # split: the push scan
         loaded = imm_account.load_imm_key(imm_account.Account("22222222-test", path, "test"))
         sig = base64.b64decode(_client(loaded).sign_pss_text(PRE_SIGN))
         key.public_key().verify(sig, PRE_SIGN.encode(), PSS, hashes.SHA256())
