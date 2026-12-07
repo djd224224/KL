@@ -171,6 +171,9 @@ class PreflightTests(unittest.TestCase):
         w = {"series": ["KXGOOD"], "tune": list(pw.PRESETS["default"]), "near": [], "near_tune": pw.PRESETS["near"]}
         self.assertFalse(any("--side-cap" in pw.PRESETS[k] for k in ("default", "near", "2028")))
         self.assertTrue(all("--twin-block" in pw.PRESETS[k] for k in ("default", "near", "2028")))
+        # 500, the general rule since 2026-12-06 (Jack: "this should be a general rule"; was 200)
+        for k in ("default", "near", "2028"):
+            self.assertEqual(pw.PRESETS[k][pw.PRESETS[k].index("--twin-block") + 1], "500", k)
         cap = lambda *v: dict(w, tune=[x for c in v for x in ("--side-cap", c)] + list(pw.PRESETS["default"]))
         st = lambda ww, auto=True: statuses(pw.wave_checks("w", ww, auto=auto), "w main 90c+ side cap")
         self.assertEqual(st(w), [pw.PASS])                       # no cap: full size
