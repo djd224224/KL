@@ -459,6 +459,16 @@ class TestEveryStatusFileIsPlaced(unittest.TestCase):
         self.assertGreaterEqual(len(offs), 4)     # the scan still finds them
         self.assertEqual(sorted(offs - set(sib.INPUT_FILES)), [])
 
+    def test_p5_files_are_placed(self):
+        # P5 (2026-12-06) joins its files in imm_defense, which the scan above does not
+        # read: the weekly score's overrides are an input (a defense in logging only on
+        # the primary is so on the mirror), the new-series registry is each instance's
+        # own (each bot writes it)
+        import imm_defense
+        self.assertIn(imm_defense.OVERRIDES_FILE, sib.INPUT_FILES)
+        self.assertIn(imm_defense.REGISTRY_FILE, sib.OWN_FILES)
+        self.assertIn("fills_", sib.OWN_FILES)         # the sink the P5 loss halt reads back
+
     def test_keyed_fairs_are_inputs_for_skipped_refreshers(self):
         for f in ("lowt_fair.json", "lowt_period_fair.json", "hight_fair.json",
                   "carbon_arc_fair.json", "openrouter_fair.json", "gasbuddy_fair.json"):

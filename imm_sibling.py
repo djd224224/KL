@@ -116,6 +116,9 @@ INPUT_FILES: Tuple[str, ...] = (
     # the fairs of the keyed feeds (SKIP_REFRESHERS_DEFAULT)
     "lowt_fair.json", "lowt_period_fair.json", "hight_fair.json",
     "carbon_arc_fair.json", "openrouter_fair.json", "gasbuddy_fair.json",
+    # P5's weekly defense score (imm_defense_score.py, Sundays): a defense it puts in
+    # logging only is in logging only on the mirror too (imm_defense.OVERRIDES_FILE)
+    "defense_overrides.json",
 )
 
 # Each instance's own: its state and book, its sinks and commands, and the
@@ -134,6 +137,11 @@ OWN_FILES: Tuple[str, ...] = (
     # every such event anew -- MIRROR_RUNBOOK seeds it from the primary's) and
     # its programmed counts (the 7am digest reads the primary's)
     "cutoff_fallback_seen.json", "event_programmed_n.json",
+    # P5: its new-series registry (imm_defense.REGISTRY_FILE; seeded on its first
+    # cycle on or after IMM_P5_FROM, so MIRROR_RUNBOOK seeds a later mirror's from
+    # the primary's), and its own fills sink, which the P5 loss halt reads back
+    # after a restart
+    "defense_registry.json", "fills_",
     # one-shot commands about ONE account's book: write them into the dir of
     # the instance they are for
     "event_live_clear.txt", "own_book_flatten.txt",

@@ -136,6 +136,13 @@ says `b` and A has been restarted.
    ```powershell
    $s = 'C:\Users\jackd\Documents\KL\run-logs\incentive-mm\cutoff_fallback_seen.json'; $d = 'C:\Users\jackd\Documents\KL\run-logs\incentive-mm-b\cutoff_fallback_seen.json'; if ((Test-Path $s) -and -not (Test-Path $d)) { Copy-Item $s $d }
    ```
+   Likewise P5's new-series registry (2026-12-06), once A has one (A seeds it on its
+   first cycle on or after IMM_P5_FROM, 2026-12-14 ET). A series first seen after the
+   seed starts on its risk class's defenses and the P5 loss halt; a B seeded later
+   than A would count A's new series as old. Copy it once, before B's first start:
+   ```powershell
+   $s = 'C:\Users\jackd\Documents\KL\run-logs\incentive-mm\defense_registry.json'; $d = 'C:\Users\jackd\Documents\KL\run-logs\incentive-mm-b\defense_registry.json'; if ((Test-Path $s) -and -not (Test-Path $d)) { Copy-Item $s $d }
+   ```
 4. Arm A, then restart it with a task bounce (the launcher reads the file at
    start):
    ```powershell
