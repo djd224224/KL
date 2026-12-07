@@ -25,13 +25,30 @@
 # that bot's chain counts as alive (Get-ImmInstanceOf), so a live mirror
 # never blocks A's recovery, nor A B's. A mirror whose task is not
 # registered (before go-live, after the sunset) is skipped in silence.
+#
+# A RESTART HOLDS THE TASK (Jack 2026-12-06: "Yes, fix it"). restart_imm.ps1
+# -Task leaves the task Ready on purpose from its launcher-chain kill to its
+# own start, and one of these runs (:54:43) falls inside the :50-:54 landing
+# window: on 12/07 02:54:53Z this guard started the task 10 s after the
+# script had stopped it, and the script's sweep then found that chain and
+# refused to start a second (exit 1, a false PROBLEM in kl_ship's landing).
+# The script now holds the task with restart_in_progress.json in the bot's
+# status dir, and while that hold is believable (Get-RestartHold) a Ready
+# task is the script's to start, not this guard's.
+#
+# -LibraryOnly loads the functions and returns (test_watchdog_imm_guard.py
+# dot-sources the script that way; it never reaches a task or a process).
 param([string]$TaskName = '',
-      [ValidatePattern('^[a-z]$')][string]$Instance = 'a')
+      [ValidatePattern('^[a-z]$')][string]$Instance = 'a',
+      [switch]$LibraryOnly)
 
 $ErrorActionPreference = 'SilentlyContinue'
 $Instance = $Instance.ToLower()
 if (-not $TaskName) { $TaskName = 'KL incentive_mm' + $(if ($Instance -eq 'a') { '' } else { " $Instance" }) }
-$LogPath  = 'C:\Users\jackd\Documents\KL\run-logs\incentive-mm' + $(if ($Instance -eq 'a') { '' } else { "-$Instance" }) + '\watchdog-imm.log'
+$StatusDir = 'C:\Users\jackd\Documents\KL\run-logs\incentive-mm' + $(if ($Instance -eq 'a') { '' } else { "-$Instance" })
+$LogPath  = Join-Path $StatusDir 'watchdog-imm.log'
+# a hold older than this is never honoured, whatever deadline it carries
+$RestartHoldMaxSecs = 3600
 
 # LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs", then
 # "fix the other 29 scripts' logs too"). Add-Content's open is refused while
@@ -95,31 +112,76 @@ function Write-WdLog([string]$Message) {
     Add-LogLine $LogPath "$stamp $Message"
 }
 
-$task = Get-ScheduledTask -TaskName $TaskName
-if (-not $task -and $Instance -ne 'a') { exit 0 }  # no mirror registered: nothing to watch
-if (-not $task) { Write-WdLog "! task '$TaskName' not found"; exit 1 }
-if ($Instance -ne 'a') { New-Item -ItemType Directory -Force (Split-Path $LogPath) | Out-Null }
-if ($task.State -ne 'Ready') { exit 0 }          # Running/Disabled = nothing to do
-
-# Disabled stays the deliberate pause switch; State -ne 'Ready' already covers it.
-# Alive = ANY piece of the bot chain, not just python (2026-09-28): the task
-# now runs the launcher under a hidden wscript wrapper
-# (run_incentive_mm_hidden.vbs), so Ready can also mean only the wrapper
-# died while its launcher lives on -- and a launcher inside its 30s relaunch
-# sleep has no python yet, but will start one next to the task started here.
-$alive = @(Get-CimInstance Win32_Process -Filter ("Name like '%python%' or " +
-               "Name = 'powershell.exe' or Name = 'pwsh.exe' or Name = 'wscript.exe'") |
-           Where-Object { (Get-ImmInstanceOf $_.Name $_.CommandLine) -eq $Instance })
-
-if ($alive.Count -gt 0) {
-    # -f binds tighter than +, so formatting a CONCATENATED literal silently
-    # leaves {0}/{1} unexpanded in the first half. Build the string first.
-    $pids = ($alive.ProcessId) -join ','
-    Write-WdLog ("ORPHAN: task '$TaskName' Ready but $($alive.Count) incentive_mm chain process(es) " +
-                 "alive (pid $pids); NOT starting -- would duplicate the bot " +
-                 "on a live account")
-    exit 0
+function Get-RestartHold([string]$Dir) {
+    # A RESTART HOLDS THE TASK (above): the hold of a restart_imm.ps1 -Task
+    # run still under way, or $null. Believed only while its process is
+    # alive and is a PowerShell started before the hold was written (a pid
+    # Windows has since given to another process is not the script), and
+    # neither the script's own deadline ("until") nor RestartHoldMaxSecs has
+    # passed. No file, an unreadable one, a dead or reused pid, a hold past
+    # its time: no hold, and this guard acts as it always has.
+    $path = Join-Path $Dir 'restart_in_progress.json'
+    if (-not (Test-Path $path)) { return $null }
+    try {
+        $h = Get-Content -Path $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $holdPid = [int]$h.pid
+        $since = [double]$h.since
+        $until = [double]$h.until
+    } catch { return $null }
+    if ($holdPid -le 0) { return $null }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0
+    $age = $now - $since
+    if ($age -lt -60 -or $age -gt $RestartHoldMaxSecs -or $now -gt $until) { return $null }
+    $p = @(Get-CimInstance Win32_Process -Filter "ProcessId=$holdPid")
+    if ($p.Count -eq 0 -or $p[0].Name -notin @('powershell.exe', 'pwsh.exe') -or
+        -not $p[0].CreationDate) { return $null }
+    try { $created = ([DateTimeOffset]$p[0].CreationDate).ToUnixTimeSeconds() } catch { return $null }
+    if ($created -gt $since + 1) { return $null }
+    return [pscustomobject]@{ Pid = $holdPid; AgeSecs = [int][math]::Max(0, $age) }
 }
 
-Write-WdLog "task Ready and no bot process alive; starting '$TaskName'"
-Start-ScheduledTask -TaskName $TaskName
+function Invoke-WatchdogPass {
+    # One look at the bot's task; returns the exit code.
+    $task = Get-ScheduledTask -TaskName $TaskName
+    if (-not $task -and $Instance -ne 'a') { return 0 }  # no mirror registered: nothing to watch
+    if (-not $task) { Write-WdLog "! task '$TaskName' not found"; return 1 }
+    if ($Instance -ne 'a') { New-Item -ItemType Directory -Force (Split-Path $LogPath) | Out-Null }
+    if ($task.State -ne 'Ready') { return 0 }          # Running/Disabled = nothing to do
+
+    # Ready on purpose: a restart_imm.ps1 -Task run is bouncing the task and
+    # starts it itself (A RESTART HOLDS THE TASK, above).
+    $hold = Get-RestartHold $StatusDir
+    if ($hold) {
+        Write-WdLog ("task '$TaskName' Ready while restart_imm.ps1 (pid $($hold.Pid), " +
+                     "$($hold.AgeSecs) s in) restarts it; leaving the start to the script")
+        return 0
+    }
+
+    # Disabled stays the deliberate pause switch; State -ne 'Ready' already covers it.
+    # Alive = ANY piece of the bot chain, not just python (2026-09-28): the task
+    # now runs the launcher under a hidden wscript wrapper
+    # (run_incentive_mm_hidden.vbs), so Ready can also mean only the wrapper
+    # died while its launcher lives on -- and a launcher inside its 30s relaunch
+    # sleep has no python yet, but will start one next to the task started here.
+    $alive = @(Get-CimInstance Win32_Process -Filter ("Name like '%python%' or " +
+                   "Name = 'powershell.exe' or Name = 'pwsh.exe' or Name = 'wscript.exe'") |
+               Where-Object { (Get-ImmInstanceOf $_.Name $_.CommandLine) -eq $Instance })
+
+    if ($alive.Count -gt 0) {
+        # -f binds tighter than +, so formatting a CONCATENATED literal silently
+        # leaves {0}/{1} unexpanded in the first half. Build the string first.
+        $pids = ($alive.ProcessId) -join ','
+        Write-WdLog ("ORPHAN: task '$TaskName' Ready but $($alive.Count) incentive_mm chain process(es) " +
+                     "alive (pid $pids); NOT starting -- would duplicate the bot " +
+                     "on a live account")
+        return 0
+    }
+
+    Write-WdLog "task Ready and no bot process alive; starting '$TaskName'"
+    Start-ScheduledTask -TaskName $TaskName
+    if (-not $?) { return 1 }
+    return 0
+}
+
+if ($LibraryOnly) { return }
+exit (@(Invoke-WatchdogPass)[-1])

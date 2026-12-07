@@ -19,6 +19,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,25 +38,51 @@ $global:Events = New-Object System.Collections.ArrayList
 $global:SpawnOnTick = $null     # a bot the launcher starts at the next sleep, if it is alive
 $global:StopSpawns = $null      # a bot that appears when the task is stopped (the watchdog)
 $global:HandsOver = $true       # a bot hands over when asked
+$global:Unkillable = @()        # pids Stop-Process cannot end
+$global:OtherHold = $false      # a second restart writes its own hold when the task stops
+$global:Holds = New-Object System.Collections.ArrayList
+$global:HoldText = ''
+$HoldPath = Join-Path $Dir 'restart_in_progress.json'
+function Note-Hold([string]$Where) {
+    # who holds the task at this step, kept on disk too: an exit 1 ends the
+    # harness before it prints anything
+    $holder = 'none'
+    if (Test-Path $HoldPath) {
+        $global:HoldText = [System.IO.File]::ReadAllText($HoldPath)
+        try { $holder = [string]($global:HoldText | ConvertFrom-Json).pid } catch { $holder = 'bad' }
+    }
+    [void]$global:Holds.Add("$Where $holder")
+    [System.IO.File]::AppendAllText((Join-Path $Dir 'holds.txt'), "$Where $holder`r`n")
+}
 function P($id, $name, $rank) { [pscustomobject]@{ ProcessId = $id; Name = $name; Rank = $rank } }
 function Get-ImmChain { @($global:Procs | Sort-Object Rank) }
 function Get-BotProcs { @($global:Procs | Where-Object { $_.Rank -eq 3 }) }
 function Stop-Process {
     param([int]$Id, [switch]$Force)
+    Note-Hold 'kill'
     [void]$global:Events.Add("kill $Id")
+    if ($global:Unkillable -contains $Id) { return }
     foreach ($x in @($global:Procs | Where-Object { $_.ProcessId -eq $Id })) { $global:Procs.Remove($x) }
 }
 function Get-ScheduledTask { param($TaskName) [pscustomobject]@{ TaskName = $TaskName } }
 function Stop-ScheduledTask {
     param($TaskName)
+    Note-Hold 'stop-task'
     [void]$global:Events.Add("stop-task")
+    if ($global:OtherHold) {
+        [System.IO.File]::WriteAllText($HoldPath, '{"pid": 99999, "since": 1, "until": 2, "by": "restart_imm.ps1"}')
+    }
     if ($global:StopSpawns) {
         [void]$global:Procs.Add($global:StopSpawns)
         [void]$global:Events.Add("spawn $($global:StopSpawns.ProcessId)")
         $global:StopSpawns = $null
     }
 }
-function Start-ScheduledTask { param($TaskName) [void]$global:Events.Add("start-task") }
+function Start-ScheduledTask {
+    param($TaskName)
+    Note-Hold 'start-task'
+    [void]$global:Events.Add("start-task")
+}
 function Start-Sleep {
     param([int]$Seconds)
     if ($global:SpawnOnTick -and @($global:Procs | Where-Object { $_.Rank -eq 0 }).Count -gt 0) {
@@ -103,12 +130,24 @@ switch ($Scenario) {
         [void]$global:Procs.Add((P 100 'powershell.exe' 0))
         [void]$global:Procs.Add((P 200 'python.exe' 3))
     }
+    'stuck_launcher' {
+        # a launcher no kill ends: the sweep refuses to start the task (exit 1)
+        $global:Unkillable = @(100)
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+    }
+    'second_restart' {
+        $global:OtherHold = $true
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+    }
 }
 Invoke-TaskRestart
 $log = ''
 if (Test-Path $LogPath) { $log = [System.IO.File]::ReadAllText($LogPath) }
 @{ events = @($global:Events); left = @($global:Procs | ForEach-Object { $_.ProcessId });
-   handoff_file = (Test-Path (Join-Path $Dir 'restart_handoff.json')); log = $log } | ConvertTo-Json -Compress
+   handoff_file = (Test-Path (Join-Path $Dir 'restart_handoff.json')); log = $log;
+   holds = @($global:Holds); hold_text = $global:HoldText; hold_after = (Test-Path $HoldPath);
+   pid = $PID } | ConvertTo-Json -Compress
 '''
 
 
@@ -122,11 +161,14 @@ class TestTaskRestartHandover(unittest.TestCase):
         with open(self.harness, "w", encoding="utf-8") as f:
             f.write(HARNESS)
 
-    def run_case(self, scenario):
-        p = subprocess.run(
+    def run_raw(self, scenario):
+        return subprocess.run(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", self.harness,
              "-Script", SCRIPT, "-Dir", self.dir, "-Scenario", scenario],
             capture_output=True, text=True, timeout=120)
+
+    def run_case(self, scenario):
+        p = self.run_raw(scenario)
         lines = [ln for ln in p.stdout.splitlines() if ln.startswith("{")]
         self.assertTrue(lines, p.stdout + p.stderr)
         return json.loads(lines[-1])
@@ -175,6 +217,47 @@ class TestTaskRestartHandover(unittest.TestCase):
         self.assertEqual(r["left"], [])
         self.assertEqual(ev[-1], "start-task")
         self.assertEqual(r["log"].count("bot still running after 1 s"), 1)   # asked once
+
+    # THE RESTART HOLDS THE TASK (Jack 2026-12-06: "Yes, fix it"). 12/07
+    # 02:54:53Z: the watchdog started the task 10 s after this script stopped
+    # it, and the sweep refused the chain it found (exit 1); the health alert
+    # emailed DOWN from probes between the chain kill and the request.
+
+    def test_the_task_is_held_from_the_first_kill_to_the_start(self):
+        r = self.run_case("gap_spawned")
+        me = str(r["pid"])
+        self.assertEqual([h.split()[0] for h in r["holds"]],
+                         ["kill", "kill", "stop-task", "start-task"])
+        self.assertEqual({h.split()[1] for h in r["holds"]}, {me}, r["holds"])
+        self.assertFalse(r["hold_after"])                 # gone once the task is started
+        h = json.loads(r["hold_text"])
+        self.assertEqual((h["pid"], h["by"], h["task"]),
+                         (r["pid"], "restart_imm.ps1", "KL test task (simulated)"))
+        self.assertLess(abs(h["since"] - time.time()), 120)
+        self.assertAlmostEqual(h["until"] - h["since"], 600 + 300, places=2)
+
+    def test_the_hold_goes_when_the_sweep_refuses_to_start_the_task(self):
+        p = self.run_raw("stuck_launcher")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        with open(os.path.join(self.dir, "holds.txt"), encoding="utf-8") as f:
+            holds = [ln.split() for ln in f.read().splitlines() if ln.strip()]
+        kinds = [k for k, _ in holds]
+        self.assertIn("kill", kinds)
+        self.assertIn("stop-task", kinds)
+        self.assertNotIn("start-task", kinds)
+        holders = {who for _, who in holds}
+        self.assertEqual(len(holders), 1, holds)          # one holder throughout...
+        self.assertTrue(holders.pop().isdigit(), holds)   # ...this run's pid
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "restart_in_progress.json")))
+        with open(os.path.join(self.dir, "restart-imm.log"), encoding="utf-8") as f:
+            self.assertIn("NOT starting 'KL test task (simulated)'", f.read())
+
+    def test_a_hold_a_second_restart_wrote_since_stays(self):
+        r = self.run_case("second_restart")
+        self.assertEqual(r["events"][-1], "start-task")
+        self.assertTrue(r["hold_after"])
+        with open(os.path.join(self.dir, "restart_in_progress.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["pid"], 99999)
 
 
 if __name__ == "__main__":

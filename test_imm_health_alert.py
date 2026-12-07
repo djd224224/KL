@@ -58,7 +58,8 @@ class _ProbeFixture(unittest.TestCase):
         # would excuse the DOWN cases below
         d = tempfile.mkdtemp(prefix="imm_health_")
         for name, fn in (("RESTART_REQUEST_PATH", "restart_handoff_request.json"),
-                         ("RESTART_HANDOFF_PATH", "restart_handoff.json")):
+                         ("RESTART_HANDOFF_PATH", "restart_handoff.json"),
+                         ("RESTART_HOLD_PATH", "restart_in_progress.json")):
             pr = mock.patch.object(ha, name, os.path.join(d, fn))
             pr.start()
             self.addCleanup(pr.stop)
@@ -189,6 +190,34 @@ class ProbeRestartWindow(_ProbeFixture):
         ok, headline, _ = ha.probe()          # pid alive, task Running
         self.assertFalse(ok)
         self.assertIn("HEARTBEAT STALE", headline)
+
+    # THE RESTART HOLDS THE TASK (Jack 2026-12-06: "Yes, fix it"). 12/06
+    # 23:20:59Z "DOWN - task Ready - pid=158128 task=Ready heartbeat=0.3m
+    # (launcher exited)": restart_imm.ps1 -Task had killed the launcher chain
+    # 21 s before and wrote its request 7 s after (the same at 11/27 19:55:08Z
+    # and 11/30 14:46:00Z). Its hold, written before the kill, covers the gap.
+
+    def test_the_chain_kill_gap_reads_as_restarting(self):
+        self._touch("RESTART_HOLD_PATH", 21)
+        with self._ps_as("158128", "Ready"):
+            ok, headline, detail = ha.probe()
+        self.assertTrue(ok)
+        self.assertEqual(headline, "restarting")
+        self.assertIn("planned restart", detail)
+
+    def test_a_hold_past_the_restart_bound_alerts(self):
+        self._touch("RESTART_HOLD_PATH", ha.RESTARTING_MAX_SECS + 60)
+        with self._ps_as("158128", "Ready"):
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "task Ready")
+
+    def test_the_hold_is_the_file_the_restart_script_and_the_watchdog_use(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.assertEqual(os.path.basename(ha.RESTART_HOLD_PATH), ha.RESTART_HOLD_FILE)
+        for script in ("restart_imm.ps1", "watchdog_imm_guard.ps1"):
+            with open(os.path.join(here, script), encoding="utf-8-sig") as f:
+                self.assertIn(f"'{ha.RESTART_HOLD_FILE}'", f.read(), script)
 
 
 class ProbeDeployRestart(_ProbeFixture):

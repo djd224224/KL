@@ -77,6 +77,23 @@
 # counts the other's chain. A restart that names no bot is a restart of
 # both (THE MIRROR FOLLOWS, below): the mirror must stay A's copy, the same
 # code and the same launcher env.
+#
+# THE RESTART HOLDS THE TASK (Jack 2026-12-06: "Yes, fix it"). From the
+# moment -Task kills the launcher chain until it starts the task again, the
+# task reads Ready by design, and both monitors read Ready as a dead
+# launcher. The 15-minute watchdog (:09:43, :24:43, :39:43, :54:43 -- one run
+# inside the :50-:54 landing window) started the task 10 s after this script
+# stopped it (12/07 02:54:53Z, the mirror landing); the sweep then found that
+# fresh chain and refused to start a second (exit 1: a false PROBLEM in
+# kl_ship's landing). And imm_health_alert.py emailed "IMM DOWN: task Ready
+# (launcher exited)" when its 5-minute probe fell in the ~25 s between the
+# chain kill and the handoff request (11/27 19:55Z, 11/30 14:46Z, 12/06
+# 23:20Z). So -Task writes restart_in_progress.json in the bot's status dir
+# (its pid, when, and its deadline: the handoff wait plus
+# $RestartHoldSlackSecs) before it kills anything, and removes it however it
+# ends (finally: its exit 1 too). The watchdog leaves the task to the script
+# while that pid lives (Get-RestartHold); the health alert reads a fresh one
+# as a planned restart.
 
 param(
     [switch]$Task,
@@ -103,6 +120,9 @@ $SelfPath = $PSCommandPath
 $StatusDir = Join-Path $Repo ('run-logs\incentive-mm' + $(if ($Instance -eq 'a') { '' } else { "-$Instance" }))
 if ($Instance -ne 'a' -and -not $PSBoundParameters.ContainsKey('TaskName')) { $TaskName = "KL incentive_mm $Instance" }
 $LogPath = Join-Path $StatusDir 'restart-imm.log'
+# THE RESTART HOLDS THE TASK: the hold's deadline is the handoff wait plus
+# this, for the chain kill before it and the stop and sweep after it
+$RestartHoldSlackSecs = 300
 New-Item -ItemType Directory -Force $StatusDir | Out-Null
 
 # LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs", then
@@ -283,11 +303,50 @@ function Stop-SupervisorChain {
     return (@(Get-ImmChain | Where-Object { $_.Rank -lt 3 }).Count -eq 0)
 }
 
+function Set-RestartHold {
+    # THE RESTART HOLDS THE TASK (above). Written atomically (temp file +
+    # rename, like the handoff request); $true once it is there.
+    $hold = Join-Path $StatusDir 'restart_in_progress.json'
+    $tmp = "$hold.tmp"
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $since = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0
+    $until = $since + $HandoffWaitSecs + $RestartHoldSlackSecs
+    $taskJson = $TaskName.Replace('\', '\\').Replace('"', '\"')
+    Set-Content -Path $tmp -Encoding Ascii -Value ('{"pid": ' + $PID +
+        ', "since": ' + $since.ToString('F3', $inv) + ', "until": ' + $until.ToString('F3', $inv) +
+        ', "by": "restart_imm.ps1", "task": "' + $taskJson + '"}')
+    Move-Item -Path $tmp -Destination $hold -Force
+    return (Test-Path $hold)
+}
+
+function Clear-RestartHold {
+    # This run's hold goes; another run's (a second restart that wrote its
+    # own since) stays.
+    $hold = Join-Path $StatusDir 'restart_in_progress.json'
+    if (-not (Test-Path $hold)) { return }
+    try {
+        $h = Get-Content -Path $hold -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ([int]$h.pid -ne $PID) { return }
+    } catch { }
+    Remove-Item -Path $hold -Force -ErrorAction SilentlyContinue
+}
+
 function Invoke-TaskRestart {
     # -Task: bounce the scheduled task, the book handed over (see NO BOT IS
-    # KILLED BEFORE IT IS ASKED, above).
+    # KILLED BEFORE IT IS ASKED, above), with the task held for the whole
+    # bounce (THE RESTART HOLDS THE TASK); the hold goes however the bounce
+    # ends, its exit 1 included.
     $t = Get-ScheduledTask -TaskName $TaskName
     if (-not $t) { Write-RLog "! task '$TaskName' not found"; exit 1 }
+    if (-not (Set-RestartHold)) {
+        Write-RLog ("! could not write the restart hold (restart_in_progress.json); " +
+                    "the watchdog may start the task before this restart does")
+    }
+    try { Invoke-TaskBounce } finally { Clear-RestartHold }
+}
+
+function Invoke-TaskBounce {
+    # the bounce itself, under Invoke-TaskRestart's hold
     $asked = @()          # bot pids already asked to hand over (asked once)
     if (-not $NoHandoff) {
         # Launcher chain first and python left alone: the launcher would
