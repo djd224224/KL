@@ -4548,5 +4548,246 @@ class TestClockSweepFlags(Base):
                          [("ops:clock-sweep-read-failed", "The clock-shift sweep's report could not be read")])
 
 
+class TaxSplitTests(Base):
+    """Section 0b's trading tax, two ways: as measured, and without the losses the
+    review tagged as incidents (moat/incidents.json), with the incident rate and
+    the untagged losses to judge (a tax study, 2026-12-07)."""
+    END = date(2026, 12, 10)
+
+    def d(self, k: int) -> date:
+        return self.END - timedelta(days=k)
+
+    def registry(self, *incs):
+        rv._write_json(rv.incidents_path(), {"version": 1, "incidents": list(incs)})
+
+    def findings(self, obj):
+        d = os.path.join(self.review, self.END.isoformat())
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "findings.json"), "w") as fh:
+            json.dump(obj, fh)
+        return rv.ledger_ingest(self.END)["incidents"]
+
+    def book(self):
+        self.archive(self.d(28), {"KXBBB-26-Y": _row(pnl=-999)})            # the day before the window
+        self.archive(self.d(27), {"KXAAA-26-X": _row(rew=100, pnl=-50), "KXBBB-26-Y": _row(pnl=-400)})
+        self.archive(self.END, {"KXAAA-26-X": _row(rew=100, pnl=-50),
+                                "KXCCC-26DEC-T1": _row(rew=10, pnl=-300, cr=-100),
+                                "KXDDM-1-A": _row(pnl=-100), "KXEEEVENT-03DEC-T1": _row(pnl=-20),
+                                "KXBBB-26-Y": _row(pnl=-30)})
+        self.registry(
+            {"id": "INC-1", "title": "a wave re-mark", "status": "ruled", "rule": "wave defenses",
+             "rule_live": self.d(26).isoformat(),
+             "scope": {"series": ["KXBBB"], "from": self.d(27).isoformat(), "to": self.d(27).isoformat()}},
+            {"id": "INC-2", "title": "a one-way burst", "status": "open", "scope": {"series_re": "^KXD+M$"}},
+            {"id": "INC-3", "title": "judged ordinary", "status": "dropped", "scope": {"events": ["KXEEEVENT-03DEC"]}})
+
+    def test_the_tax_two_ways_the_incidents_and_the_losses_left_to_judge(self):
+        self.book()
+        tx = rv.tax_split(self.END)
+        self.assertEqual((tx["from"], tx["to"], tx["days_read"], len(tx["missing"]), tx["not_ok"]),
+                         ("2026-11-13", "2026-12-10", 2, 26, []))
+        # rewards 210 and trading -950 over the 2 days read; -500 of it inside the two incidents that tag
+        self.assertEqual((tx["rew_day"], tx["pnl_day"], tx["tax"]), (105.0, -475.0, 4.524))
+        self.assertEqual((tx["incident_usd"], tx["incident_usd_day"], tx["pnl_ex_day"], tx["tax_ex"]),
+                         (-500.0, -250.0, -225.0, 2.143))
+        self.assertEqual(tx["tax_ex_ruled"], 2.619)              # the open incident has no rule yet
+        inc = tx["incidents"]
+        self.assertEqual({k: inc[k] for k in ("n", "n_ruled", "n_open", "usd", "usd_ruled", "usd_open")},
+                         {"n": 2, "n_ruled": 1, "n_open": 1, "usd": -500.0, "usd_ruled": -400.0, "usd_open": -100.0})
+        self.assertEqual(inc["rows"][0], {"id": "INC-1", "title": "a wave re-mark", "status": "ruled",
+                                          "rule": "wave defenses", "rule_live": "2026-11-14", "usd": -400.0,
+                                          "rew": 0.0, "days": 1, "first": "2026-11-13", "last": "2026-11-13"})
+        self.assertEqual([r["id"] for r in inc["rows"]], ["INC-1", "INC-2"])
+        # the dropped incident tags nothing, and KXBBB after INC-1's scope is untagged again
+        self.assertEqual(tx["candidates"], [{"day": "2026-12-10", "series": "KXCCC", "usd": -300.0, "rew": 10.0,
+                                             "markets": 1, "new": -200.0, "carry": -100.0, "today": True,
+                                             "family": "Fam KXCC", "recurs": None}])
+        self.assertEqual((tx["n_candidates"], tx["n_today"], tx["candidates_usd"]), (1, 1, -300.0))
+        self.assertEqual(tx["registry"], {"exists": True, "n": 3, "tagging": 2, "errors": []})
+        L = []
+        rv._ev_tax_split(tx, L.append)
+        text = "\n".join(L)
+        self.assertIn("- **The IMM's trading tax, two ways** (2 days, 2026-11-13 to 2026-12-10; 26 of the 28 days "
+                      "unread): **4.52** as measured (trading -$475/day [M] against rewards $105/day [MOD]); "
+                      "**2.14** without the 2 tagged incidents, which cost -$500 in the window (-$250/day): 1 ruled, "
+                      "1 open with no rule yet (2.62 without only the ruled ones).", text)
+        self.assertIn("  - Incidents in the window: INC-1 a wave re-mark [ruled 2026-11-14: wave defenses] -$400; "
+                      "INC-2 a one-way burst [open] -$100.", text)
+        self.assertIn("  - **Untagged losses to judge** (1 in the window, -$300 in all; a series-day at -$250 or worse "
+                      "that lost over 1x its own rewards, in no incident). On 2026-12-10: KXCCC -$300 (rewards $10; "
+                      "new fills -$200, carry -$100). Judge the review day's: tag each", text)
+        self.assertNotIn("The window's largest before it", text)
+
+    def test_scope_selectors_and_day_bounds(self):
+        sc, err = rv._incident_scope({"scope": {"events": ["kxeur-03dec"], "from": "2026-11-28"},
+                                      "to": "2026-11-29"})
+        self.assertIsNone(err)
+        self.assertEqual(sc, {"events": ["KXEUR-03DEC"], "from": "2026-11-28", "to": "2026-11-29"})
+        t = rv._scope_test(sc)
+        self.assertTrue(t("2026-11-28", "KXEUR-03DEC-T1.16"))
+        self.assertTrue(t("2026-11-29", "KXEUR-03DEC-T1.16"))           # both bounds inclusive
+        self.assertFalse(t("2026-11-27", "KXEUR-03DEC-T1.16"))
+        self.assertFalse(t("2026-11-30", "KXEUR-03DEC-T1.16"))
+        self.assertFalse(t("2026-11-28", "KXEUR-03DEC2-T1"))            # another event, same letters
+        t = rv._scope_test(rv._incident_scope({"series_re": r"^KXRAIN[A-Z]+M$"})[0])
+        self.assertTrue(t("2020-01-01", "KXRAINNYCM-26DEC-T3"))         # no bounds: any day
+        self.assertFalse(t("2020-01-01", "KXRAINNYC-26DEC06-T1"))       # the day series, not the month
+        t = rv._scope_test(rv._incident_scope({"prefixes": ["KXHOUSE"], "series": "kxaprpotus"})[0])
+        self.assertTrue(t("2026-12-01", "KXHOUSERACE-28-X"))
+        self.assertTrue(t("2026-12-01", "KXAPRPOTUS-26DEC-A"))
+        self.assertFalse(t("2026-12-01", "KXSENATE-28-X"))
+        self.assertIsNone(rv._scope_test(rv._incident_scope({"from": "2026-12-01"})[0]))   # selects nothing
+        self.assertIn("is not a regex", rv._incident_scope({"series_re": "("})[1])
+        self.assertEqual(rv._incident_scope({"series": ["A"], "to": "12/05"})[1],
+                         "to '12/05' is not an ET day (YYYY-MM-DD)")
+        self.assertIn("is not an ET day", rv._incident_scope({"series": ["A"], "from": "2026-12-05T10:00"})[1])
+        self.assertEqual(rv._incident_scope({"series": ["A"], "to": None})[0], {"series": ["A"], "to": None})
+
+    def test_the_candidate_rule_its_cap_and_a_loss_that_recurs_after_a_rule(self):
+        self.registry({"id": "INC-R", "title": "r", "status": "ruled", "rule": "a cap",
+                       "rule_live": self.d(3).isoformat(), "scope": {"series": ["KXRRR"], "to": self.d(5).isoformat()}})
+        self.archive(self.d(10), {"KXRRR-1-A": _row(pnl=-500)})                # inside the incident
+        self.archive(self.d(4), {"KXRRR-1-A": _row(pnl=-500)})                 # after its scope, before its rule
+        self.archive(self.d(3), {"KXRRR-1-A": _row(pnl=-500, cr=-500)})        # after its rule, but all carry
+        self.archive(self.d(2), {f"KXZ{i:02d}-1-A": _row(pnl=-260) for i in range(12)})
+        self.archive(self.d(1), {"KXP-1-A": _row(pnl=-250), "KXQ-1-A": _row(pnl=-249),
+                                 "KXR-1-A": _row(rew=300, pnl=-300), "KXS-1-A": _row(rew=299, pnl=-300),
+                                 "KXT-1-A": _row(pnl=-200), "KXT-2-B": _row(pnl=-100), "KXRRR-1-A": _row(pnl=-500)})
+        self.archive(self.END, {"KXSMALL-1-A": _row(pnl=-251)})                # the review day's, smallest of all
+        tx = rv.tax_split(self.END)
+        self.assertEqual((tx["n_candidates"], tx["n_today"]), (19, 1))
+        got = [(c["day"], c["series"], c["usd"], c["markets"], c["recurs"]) for c in tx["candidates"]]
+        self.assertEqual(got[:7], [(self.END.isoformat(), "KXSMALL", -251.0, 1, None),   # never cut by the cap
+                                   (self.d(4).isoformat(), "KXRRR", -500.0, 1, None),
+                                   (self.d(3).isoformat(), "KXRRR", -500.0, 1, None),
+                                   (self.d(1).isoformat(), "KXRRR", -500.0, 1, "INC-R"),
+                                   (self.d(1).isoformat(), "KXS", -300.0, 1, None),
+                                   (self.d(1).isoformat(), "KXT", -300.0, 2, None),
+                                   (self.d(2).isoformat(), "KXZ00", -260.0, 1, None)])
+        self.assertEqual(len(got), 1 + rv.TAX_CANDIDATES_SHOWN)
+        self.assertNotIn("KXP", [c["series"] for c in tx["candidates"]])   # 10 before the day; it is 18th by size
+        self.assertEqual(tx["incidents"]["rows"][0]["usd"], -500.0)
+        L = []
+        rv._ev_tax_split(tx, L.append)
+        text = "\n".join(L)
+        self.assertIn(f"On {self.END.isoformat()}: KXSMALL -$251 (rewards $0; new fills -$251, carry $0). The window's "
+                      f"largest before it: {self.d(4).isoformat()} KXRRR -$500", text)
+        self.assertIn(f"{self.d(3).isoformat()} KXRRR -$500 (rewards $0; new fills $0, carry -$500); ", text)
+        self.assertIn(f"{self.d(1).isoformat()} KXRRR -$500 (rewards $0; new fills -$500, carry $0) **recurs after "
+                      "INC-R's rule**", text)
+        # exactly at the bar counts; a cent under it, or a loss within 1x its rewards, does not
+        self.registry()
+        series = {(c["day"], c["series"]) for c in rv.tax_split(self.END, days=2)["candidates"]}
+        self.assertEqual(series, {(self.END.isoformat(), "KXSMALL")}
+                         | {(self.d(1).isoformat(), s) for s in ("KXP", "KXS", "KXT", "KXRRR")})
+
+    def test_ingest_adds_updates_rejects_and_logs_each_change_once(self):
+        bad = [{"title": "no scope"},
+               {"title": "bad re", "series_re": "("},
+               {"title": "bad day", "series": ["A"], "to": "12/05"},
+               {"id": "INC-NOPE", "status": "ruled", "rule": "r"},
+               {"title": "t", "series": ["B"], "status": "fixed"},
+               {"title": "t", "series": ["B"], "status": "ruled"},
+               {"title": "t", "series": ["B"], "from": "2026-12-05", "to": "2026-12-01"},
+               {"title": "t", "series": ["B"], "rule_live": "soon"},
+               {"id": "bad id!", "title": "t", "series": ["B"]}]
+        entries = [{"title": "a public vote's final round", "mechanism": "voters move the book",
+                    "scope": {"series": ["kxgr"], "from": "2026-11-24", "to": "2026-12-05"}},
+                   {"id": "INC-X", "title": "x", "series_re": "^KXD+M$"}] + bad
+        res = self.findings({"incidents": entries})
+        self.assertEqual(res["added"], ["INC-261124-01", "INC-X"])
+        self.assertEqual([r["why"] for r in res["rejected"]], [
+            "its scope selects nothing: give series, series_re, events or prefixes",
+            "series_re '(' is not a regex: missing ), unterminated subpattern at position 0",
+            "to '12/05' is not an ET day (YYYY-MM-DD)",
+            "no incident 'INC-NOPE': a new one needs a title and a scope",
+            "status must be one of open, ruled, dropped",
+            "a ruled incident names its rule",
+            "from 2026-12-05 is after to 2026-12-01",
+            "rule_live 'soon' is not an ET day (YYYY-MM-DD)",
+            "id 'bad id!': letters, digits, '-', '_' and '.' only"])
+        reg = rv._load_json(rv.incidents_path())
+        self.assertEqual(reg["incidents"][0], {
+            "id": "INC-261124-01", "status": "open", "added": "2026-12-10", "source": "daily review 2026-12-10",
+            "title": "a public vote's final round", "mechanism": "voters move the book",
+            "scope": {"series": ["KXGR"], "from": "2026-11-24", "to": "2026-12-05"}})
+        self.assertEqual(reg["incidents"][1]["scope"], {"series_re": "^KXD+M$"})
+        self.assertEqual(self.findings({"incidents": entries})["added"], [])     # a second ingest adds nothing
+        self.assertEqual(len(list(rv._iter_jsonl(rv.incidents_log_path()))), 2)
+        # the rule goes live: ruled, with the rule, and the scope ends the day before
+        res = self.findings({"incidents": [
+            {"id": "INC-261124-01", "status": "ruled", "rule": "half size from the round's open",
+             "rule_live": "2026-12-12", "to": "2026-12-11", "note": "built abc"},
+            {"id": "INC-X", "status": "open"}]})                                  # changes nothing
+        self.assertEqual((res["added"], res["updated"], res["rejected"]), ([], ["INC-261124-01"], []))
+        inc = rv._load_json(rv.incidents_path())["incidents"][0]
+        self.assertEqual((inc["status"], inc["rule_live"], inc["updated"], inc["scope"]),
+                         ("ruled", "2026-12-12", "2026-12-10",
+                          {"series": ["KXGR"], "from": "2026-11-24", "to": "2026-12-11"}))
+        log = list(rv._iter_jsonl(rv.incidents_log_path()))
+        self.assertEqual(len(log), 3)
+        self.assertEqual((log[-1]["op"], log[-1]["from"]["status"], log[-1]["to"]["status"], log[-1]["note"]),
+                         ("update", "open", "ruled", "built abc"))
+        self.assertEqual(log[-1]["from"]["scope"]["to"], "2026-12-05")
+        ing = rv._load_json(os.path.join(self.review, self.END.isoformat(), "ingested.json"))
+        self.assertEqual(ing["incidents"], {"added": ["INC-261124-01", "INC-X"], "updated": ["INC-261124-01"],
+                                            "rejected": []})
+        # a registry this can't read is never overwritten
+        with open(rv.incidents_path(), "w") as fh:
+            fh.write("{not json")
+        res = self.findings({"incidents": [{"title": "new", "series": ["Z"]}]})
+        self.assertIn("is not a registry", res["rejected"][0]["why"])
+        with open(rv.incidents_path()) as fh:
+            self.assertEqual(fh.read(), "{not json")
+        tx = rv.tax_split(self.END)
+        self.assertTrue(tx["registry"]["exists"])
+        self.assertIn("is not a registry", tx["registry"]["errors"][0])
+
+    def test_hand_edits_the_scan_cannot_use_are_shown_not_raised(self):
+        self.archive(self.END, {"KXAAA-26-X": _row(rew=100, pnl=-50)}, ok=True)
+        self.archive(self.d(1), {"KXAAA-26-X": _row(rew=999, pnl=-999)}, ok=False)
+        self.registry({"id": "INC-A", "status": "fixed", "scope": {"series": ["KXAAA"]}},
+                      {"id": "INC-B", "status": "open", "scope": {"series_re": "("}},
+                      {"id": "INC-C", "scope": {"from": "2026-12-01"}})
+        tx = rv.tax_split(self.END)
+        self.assertEqual((tx["days_read"], tx["not_ok"], tx["tax"], tx["tax_ex"]), (1, ["2026-12-09"], 0.5, 0.5))
+        self.assertEqual(len(tx["registry"]["errors"]), 3)
+        self.assertIn("INC-A: status 'fixed' is not one of open, ruled, dropped", tx["registry"]["errors"])
+        self.assertIn("INC-C: its scope selects no market", tx["registry"]["errors"])
+        L = []
+        rv._ev_tax_split(tx, L.append)
+        text = "\n".join(L)
+        self.assertIn("**0.50** without the 0 tagged incidents", text)
+        self.assertIn("  - **The incident registry:** INC-A: status 'fixed'", text)
+        self.assertIn("  - No untagged loss to judge (a series-day at -$250 or worse", text)
+
+    def test_section_0b_reads_it_under_the_imm_line_and_the_switch_turns_it_off(self):
+        ev = {"scorecard": {"30d": {"n": 30, "mean": 10.0, "rew_mean": 20.0, "pnl_mean": -10.0, "max_dd": -5.0,
+                                    "worst": -5.0, "tax": 0.5, "sharpe": 1.0}}}
+        L = []
+        rv._ev_northstar({"northstar": rv.sec_northstar(self.END, ev)}, L.append)
+        self.assertIn("- **The IMM's trading tax, two ways:** no day archive to read in the 28 days to 2026-12-10: "
+                      "a finding of kind data.", "\n".join(L))
+        self.archive(self.END, {"KXAAA-26-X": _row(rew=100, pnl=-50), "KXCCC-1-A": _row(pnl=-300)})
+        ns = rv.sec_northstar(self.END, ev)
+        self.assertEqual((ns["tax"]["days_read"], ns["tax"]["tax"]), (1, 3.5))
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        self.assertLess(text.index("**The IMM, 30 days:**"), text.index("**The IMM's trading tax, two ways**"))
+        self.assertIn("No incident registry yet (moat/incidents.json): tag the first in findings.json `incidents`",
+                      text)
+        self.assertIn("On 2026-12-10: KXCCC -$300 (rewards $0; new fills -$300, carry $0).", text)   # all untagged
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_TAX_SPLIT": "0"}):
+            self.assertNotIn("tax", rv.sec_northstar(self.END, ev))
+        with mock.patch.object(rv, "tax_split", side_effect=ValueError("boom")):
+            ns = rv.sec_northstar(self.END, ev)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        self.assertIn("**The IMM's trading tax, two ways:** FAILED (ValueError: boom): a finding of kind review.",
+                      "\n".join(L))
+        self.assertIn("firm", ns)                                           # the rest of 0b stands
+
+
 if __name__ == "__main__":
     unittest.main()

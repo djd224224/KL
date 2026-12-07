@@ -4513,6 +4513,8 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     cres = registry_ingest(day, data.get("changes") or [], first_time)
     # the north star's milestones moved (or added) in moat/northstar.json (section 0b)
     nres = northstar_ingest(day, data.get("northstar_milestones") or [], first_time)
+    # the incident registry: losses tagged by their mechanism, for the tax read both ways (section 0b)
+    ires = incidents_ingest(day, data.get("incidents") or [], first_time)
     lessons = [str(x).strip() for x in data.get("lessons") or [] if str(x).strip()]
     lessons = [l for l in lessons[:5] if first_time("lessons", l)]
     if lessons:
@@ -4538,6 +4540,9 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
                  "northstar": {k: (list(dict.fromkeys(((prev.get("northstar") or {}).get(k) or []) + nres[k]))
                                    if k != "rejected" else nres[k])
                                for k in ("updated", "added", "rejected")},
+                 "incidents": {k: (list(dict.fromkeys(((prev.get("incidents") or {}).get(k) or []) + ires[k]))
+                                   if k != "rejected" else ires[k])
+                               for k in ("added", "updated", "rejected")},
                  "done": {k: sorted(v) for k, v in done.items()}})
     if rules:
         os.makedirs(MOAT_DIR, exist_ok=True)
@@ -4550,7 +4555,7 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
                 fh.write(f"- {iso} [{str(p.get('evidence') or '')[:40]}] "
                          f"{str(p.get('applies_to') or 'all')[:80]}: {str(p['rule']).strip()[:400]}\n")
     return {"created": created, "seen": seen, "evals": evals, "closes": closes, "ids": ids,
-            "watches": wres, "changes": cres, "northstar": nres}
+            "watches": wres, "changes": cres, "northstar": nres, "incidents": ires}
 
 
 def ledger_due(day: date) -> List[dict]:
@@ -8993,6 +8998,10 @@ def sec_northstar(day: date, ev: dict) -> dict:
         if f30 and f30 > 0 and w30.get("mean") is not None:
             imm["share_of_firm_30d"] = round(_f(w30["mean"]) / f30, 3)
         out["imm"] = imm
+    # the IMM's trading tax two ways: as measured, and without the losses tagged as
+    # incidents (moat/incidents.json); IMM_REVIEW_TAX_SPLIT=0 turns it off
+    if os.environ.get("IMM_REVIEW_TAX_SPLIT", "1") != "0":
+        out["tax"] = _section("tax_split", tax_split, day)
     # the system today: what the flags, the failed sections, the scheduled tasks and git say
     fl = (ev.get("flags") or {}).get("flags") or []
     sy = ev.get("system") or {}
@@ -9102,6 +9111,346 @@ def northstar_ingest(day: date, entries: list, first_time) -> dict:
     return res
 
 
+# ---------------------------------------------------------------------------
+# The trading tax, two ways (section 0b): as measured, and without the losses
+# the review tagged as incidents
+# ---------------------------------------------------------------------------
+# A study of four weeks of trading (2026-12-07) found much of the loss in a
+# few one-off incidents, each with a mechanism of its own (a wave's inventory
+# re-marked, a public vote's final round, a one-way burst at a size knob, one
+# order far through the mid) and by then a rule against it. Read as one number,
+# the tax mixes those with the steady cost of making markets: a fixed incident
+# reads as the tax improving, a new mechanism as drift. The registry
+# (moat/incidents.json, private) names each incident by its scope; section 0b
+# reads the tax both ways, the incident rate, and the losses no incident covers
+# yet, for the review to judge (skill step 4). IMM_REVIEW_TAX_SPLIT=0 turns it off.
+
+TAX_SPLIT_DAYS = 28                 # 4 whole weeks to the review day
+TAX_CANDIDATE_USD = 250.0           # an untagged series-day that lost at least this much ...
+TAX_CANDIDATE_REW_X = 1.0           # ... and more than this many times its own rewards that day
+TAX_CANDIDATES_SHOWN = 10
+INCIDENT_STATUSES = ("open", "ruled", "dropped")
+INCIDENT_TAGGING = ("open", "ruled")       # "dropped": judged ordinary after all; kept for the record
+_SCOPE_LISTS = ("series", "events", "prefixes")
+_SCOPE_KEYS = _SCOPE_LISTS + ("series_re", "from", "to")
+
+
+def incidents_path() -> str:
+    return os.path.join(MOAT_DIR, "incidents.json")
+
+
+def incidents_log_path() -> str:
+    return os.path.join(MOAT_DIR, "incidents_log.jsonl")
+
+
+def _et_day_arg(v) -> Optional[str]:
+    """An ET day written as YYYY-MM-DD, else None (a timestamp is not a day)."""
+    return _iso_day(v) if isinstance(v, str) and len(v.strip()) == 10 else None
+
+
+def _incident_scope(e: dict) -> Tuple[dict, Optional[str]]:
+    """(the scope keys an incident or a findings.json entry gives, an error or
+    None). The keys come from its "scope" object, or the same keys at its top
+    level: series, events and prefixes (lists; a market is in scope when its
+    series is listed, its ticker is a listed event's or starts with a listed
+    prefix), series_re (a regex searched in the series: anchor it), from and to
+    (ET days, inclusive; null for no bound). Only the keys given come back."""
+    src = dict(e["scope"]) if isinstance(e.get("scope"), dict) else {}
+    src.update({k: e[k] for k in _SCOPE_KEYS if k in e})
+    out: dict = {}
+    for k in _SCOPE_LISTS:
+        if k in src:
+            v = src[k]
+            v = [v] if isinstance(v, str) else v if isinstance(v, list) else []
+            out[k] = sorted({str(x).strip().upper() for x in v if str(x).strip()})[:200]
+    if "series_re" in src:
+        rx = str(src.get("series_re") or "").strip()[:200]
+        if rx:
+            try:
+                re.compile(rx)
+            except re.error as err:
+                return out, f"series_re {rx!r} is not a regex: {err}"
+        out["series_re"] = rx or None
+    for k in ("from", "to"):
+        if k in src:
+            raw = src[k]
+            if raw in (None, ""):
+                out[k] = None
+            elif _et_day_arg(raw):
+                out[k] = _et_day_arg(raw)
+            else:
+                return out, f"{k} {raw!r} is not an ET day (YYYY-MM-DD)"
+    return out, None
+
+
+def _scope_problem(sc: dict) -> Optional[str]:
+    if not any(sc.get(k) for k in _SCOPE_LISTS + ("series_re",)):
+        return "its scope selects nothing: give series, series_re, events or prefixes"
+    if sc.get("from") and sc.get("to") and sc["from"] > sc["to"]:
+        return f"from {sc['from']} is after to {sc['to']}"
+    return None
+
+
+def _scope_test(sc: dict):
+    """A test (ET day, ticker) -> bool for a scope, or None when it selects no market."""
+    series = frozenset(sc.get("series") or ())
+    events = frozenset(sc.get("events") or ())
+    ev_pre = tuple(x + "-" for x in events)
+    prefixes = tuple(sc.get("prefixes") or ())
+    rx = re.compile(sc["series_re"]) if sc.get("series_re") else None
+    if not (series or events or prefixes or rx):
+        return None
+    lo, hi = sc.get("from"), sc.get("to")
+
+    def test(iso: str, t: str) -> bool:
+        if (lo and iso < lo) or (hi and iso > hi):
+            return False
+        s = series_of(t)
+        return (s in series or (rx is not None and rx.search(s) is not None) or t in events
+                or t.startswith(ev_pre) or t.startswith(prefixes))
+    return test
+
+
+def _incident_registry() -> Tuple[Optional[dict], Optional[str]]:
+    """(moat/incidents.json, an error); (None, None) while there is none."""
+    p = incidents_path()
+    if not os.path.exists(p):
+        return None, None
+    reg = _load_json(p)
+    if not isinstance(reg, dict) or not isinstance(reg.get("incidents"), list):
+        return None, 'moat/incidents.json is not a registry ({"version": 1, "incidents": [...]})'
+    return reg, None
+
+
+def _tagging_incidents(reg: Optional[dict]) -> Tuple[List[Tuple[dict, Any, dict]], List[str]]:
+    """[(incident, its scope test, its scope)] for the incidents that tag losses
+    (open or ruled), in registry order, and why any other can't."""
+    out, errs = [], []
+    for x in (reg or {}).get("incidents") or []:
+        if not isinstance(x, dict):
+            continue
+        st = x.get("status") or "open"
+        if st not in INCIDENT_STATUSES:
+            errs.append(f"{x.get('id')}: status {st!r} is not one of {', '.join(INCIDENT_STATUSES)}")
+            continue
+        if st not in INCIDENT_TAGGING:
+            continue
+        sc, err = _incident_scope({"scope": x.get("scope") or {}})
+        test = None if err else _scope_test(sc)
+        if test is None:
+            errs.append(f"{x.get('id')}: {err or 'its scope selects no market'}")
+            continue
+        out.append((x, test, sc))
+    return out, errs
+
+
+def tax_split(day: date, days: int = TAX_SPLIT_DAYS) -> dict:
+    """The trading tax over the `days` ET days to `day`, two ways: as measured
+    (-trading / rewards), and without the market-days inside a tagged incident
+    (rewards kept whole: the incidents' markets earned them). Also each
+    incident's trading in the window, the count ruled and open, and the
+    untagged candidates: series-days outside every incident that lost
+    TAX_CANDIDATE_USD or more and over TAX_CANDIDATE_REW_X times their own
+    rewards, each split into new fills and carry (cr + cs). The review day's
+    candidates always show (up to TAX_CANDIDATES_SHOWN), then the window's
+    largest before it. One in a ruled incident's selectors after its rule
+    went live, whose new fills lost at least half of it, is marked "recurs":
+    the rule did not hold (a loss that is mostly carry is the old inventory
+    moving). A market-day counts in the first incident whose
+    scope holds it. Days whose archive is missing or not ok are left out, as in
+    the scorecard's windows."""
+    lo = day - timedelta(days=days - 1)
+    reg, reg_err = _incident_registry()
+    incs, errs = _tagging_incidents(reg)
+    if reg_err:
+        errs.insert(0, reg_err)
+    rew = pnl = 0.0
+    per: Dict[str, dict] = {}
+    # (day, series) -> [trading, rewards, markets that traded, carry: cr + cs, held from before the day]
+    sd: Dict[Tuple[str, str], list] = defaultdict(lambda: [0.0, 0.0, 0, 0.0])
+    read, missing, not_ok = [], [], []
+    for i in range(days):
+        iso = (lo + timedelta(days=i)).isoformat()
+        blob = load_archive(iso)
+        if blob is None:
+            missing.append(iso)
+            continue
+        if not blob.get("ok", True):
+            not_ok.append(iso)
+            continue
+        read.append(iso)
+        for t, v in market_rows(blob):
+            r, p = _f(v.get("rew")), _f(v.get("pnl"))
+            rew += r
+            pnl += p
+            hit = next((x for x, test, _ in incs if test(iso, t)), None)
+            if hit is not None:
+                a = per.setdefault(str(hit.get("id")), {"usd": 0.0, "rew": 0.0, "days": set()})
+                a["usd"] += p
+                a["rew"] += r
+                if p:
+                    a["days"].add(iso)
+            else:
+                a = sd[(iso, series_of(t))]
+                a[0] += p
+                a[1] += r
+                a[2] += 1 if p else 0
+                a[3] += _f(v.get("cr")) + _f(v.get("cs"))
+    n = len(read)
+    out: dict = {"days": days, "from": lo.isoformat(), "to": day.isoformat(), "days_read": n,
+                 "missing": missing, "not_ok": not_ok,
+                 "basis": "rewards MODELLED (the bot's estimator, before the payout floor); trading MEASURED, "
+                          "marked at the last trade (the day archive); $/day over the days read",
+                 "registry": {"exists": reg is not None or bool(reg_err),
+                              "n": len((reg or {}).get("incidents") or []),
+                              "tagging": len(incs), "errors": errs[:10]}}
+    if not n:
+        return out
+    by_id = {str(x.get("id")): x for x, _, _ in incs}
+    rows = []
+    for iid, a in per.items():
+        if abs(a["usd"]) < 1.0:
+            continue
+        x = by_id.get(iid) or {}
+        ds = sorted(a["days"])
+        rows.append({"id": iid, "title": x.get("title"), "status": x.get("status") or "open", "rule": x.get("rule"),
+                     "rule_live": x.get("rule_live"), "usd": round(a["usd"], 2), "rew": round(a["rew"], 2),
+                     "days": len(ds), "first": ds[0] if ds else None, "last": ds[-1] if ds else None})
+    rows.sort(key=lambda r: (r["usd"], r["id"]))
+    tagged = sum(a["usd"] for a in per.values())
+    ruled = sum(a["usd"] for iid, a in per.items() if (by_id.get(iid) or {}).get("status") == "ruled")
+
+    def tax(p: float) -> Optional[float]:
+        return round(-p / rew, 3) if rew > 0 else None
+
+    out.update({"rew_day": round(rew / n, 2), "pnl_day": round(pnl / n, 2), "tax": tax(pnl),
+                "incident_usd": round(tagged, 2), "incident_usd_day": round(tagged / n, 2),
+                "pnl_ex_day": round((pnl - tagged) / n, 2), "tax_ex": tax(pnl - tagged),
+                "tax_ex_ruled": tax(pnl - ruled)})
+    out["incidents"] = {"n": len(rows), "n_ruled": sum(1 for r in rows if r["status"] == "ruled"),
+                        "n_open": sum(1 for r in rows if r["status"] == "open"),
+                        "usd": round(sum(r["usd"] for r in rows), 2),
+                        "usd_ruled": round(sum(r["usd"] for r in rows if r["status"] == "ruled"), 2),
+                        "usd_open": round(sum(r["usd"] for r in rows if r["status"] == "open"), 2),
+                        "rows": rows[:20]}
+    # each with its split: new fills (a quoting question) and carry (a sizing or exit question)
+    cands = [{"day": d, "series": s, "usd": round(a[0], 2), "rew": round(a[1], 2), "markets": a[2],
+              "new": round(a[0] - a[3], 2), "carry": round(a[3], 2)}
+             for (d, s), a in sd.items() if a[0] <= -TAX_CANDIDATE_USD and -a[0] > TAX_CANDIDATE_REW_X * a[1]]
+    cands.sort(key=lambda c: (c["usd"], c["day"], c["series"]))
+    # a ruled incident's selectors, without its days: a loss there after the rule went live recurs
+    undated = []
+    for x, _, sc in incs:
+        since = _et_day_arg(x.get("rule_live")) or (
+            (date.fromisoformat(sc["to"]) + timedelta(days=1)).isoformat() if sc.get("to") else None)
+        if (x.get("status") or "open") == "ruled" and since:
+            undated.append((str(x.get("id")), since, _scope_test(dict(sc, **{"from": None, "to": None}))))
+    # the review day's always show; then the window's largest before it, judged on their own day
+    today = day.isoformat()
+    shown = ([c for c in cands if c["day"] == today][:TAX_CANDIDATES_SHOWN]
+             + [c for c in cands if c["day"] != today][:TAX_CANDIDATES_SHOWN])
+    for c in shown:
+        c["today"] = c["day"] == today
+        c["family"] = family_of(c["series"])[0]
+        c["recurs"] = next((iid for iid, since, test in undated
+                            if c["day"] >= since and c["new"] <= c["usd"] / 2 and test(c["day"], c["series"])), None)
+    out["candidates"] = shown
+    out["n_candidates"] = len(cands)
+    out["n_today"] = sum(1 for c in cands if c["day"] == today)
+    out["candidates_usd"] = round(sum(c["usd"] for c in cands), 2)
+    return out
+
+
+def _next_incident_id(iso: str, have) -> str:
+    pre = f"INC-{iso[2:4]}{iso[5:7]}{iso[8:10]}-"
+    n = 1
+    while f"{pre}{n:02d}" in have:
+        n += 1
+    return f"{pre}{n:02d}"
+
+
+def incidents_ingest(day: date, entries: list, first_time) -> dict:
+    """findings.json "incidents": tag a loss as an incident, or update one, in
+    moat/incidents.json. A new incident has a "title" and a scope (series,
+    series_re, events or prefixes; from and to), and may have an "id", a
+    "mechanism", a "status" (open, ruled, dropped; open by default), the "rule"
+    and the day it went live ("rule_live"), and a "source". An update names an
+    existing "id" and sets any of those, or scope keys (each replaces that key):
+    "to" ends the scope, the day before the rule went live. A ruled incident
+    names its rule. Each change goes once to moat/incidents_log.jsonl; a bad
+    entry is rejected with the reason."""
+    res: dict = {"added": [], "updated": [], "rejected": []}
+    entries = [e for e in entries or [] if isinstance(e, dict)][:20]
+    if not entries:
+        return res
+    reg, err = _incident_registry()
+    if err:                            # never overwrite a registry this can't read
+        res["rejected"] = [{"entry": e, "why": err} for e in entries]
+        return res
+    reg = reg if reg is not None else {"version": 1, "incidents": []}
+    iso = day.isoformat()
+    incs = reg["incidents"]
+    by_id = {str(x.get("id")): x for x in incs if isinstance(x, dict) and x.get("id")}
+    log: List[dict] = []
+    for e in entries:
+        iid = str(e.get("id") or "").strip()[:60]
+        st = e.get("status")
+        cur = by_id.get(iid) if iid else None
+        sc, why = _incident_scope(e)
+        new_sc = dict((cur or {}).get("scope") or {}, **sc)
+        rule = str(e.get("rule") or "").strip() or (cur or {}).get("rule")
+        if why is None and st is not None and st not in INCIDENT_STATUSES:
+            why = f"status must be one of {', '.join(INCIDENT_STATUSES)}"
+        if why is None and e.get("rule_live") not in (None, "") and not _et_day_arg(e.get("rule_live")):
+            why = f"rule_live {e.get('rule_live')!r} is not an ET day (YYYY-MM-DD)"
+        if why is None and iid and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", iid):
+            why = f"id {iid!r}: letters, digits, '-', '_' and '.' only"
+        if why is None and cur is None and not str(e.get("title") or "").strip():
+            why = f"no incident {iid!r}: a new one needs a title and a scope" if iid else "a new incident needs a title"
+        if why is None:
+            why = _scope_problem(new_sc)
+        if why is None and (st or (cur or {}).get("status")) == "ruled" and not rule:
+            why = "a ruled incident names its rule"
+        if why:
+            res["rejected"].append({"entry": e, "why": why})
+            continue
+        if not first_time("incidents", e):
+            continue
+        fields = {k: str(e[k]).strip()[:n] for k, n in (("title", 200), ("mechanism", 600), ("rule", 300),
+                                                         ("source", 200)) if str(e.get(k) or "").strip()}
+        if st:
+            fields["status"] = st
+        if e.get("rule_live"):
+            fields["rule_live"] = _et_day_arg(e.get("rule_live"))
+        note = str(e.get("note") or "")[:300]
+        if cur is None:
+            iid = iid or _next_incident_id(new_sc.get("from") or iso, by_id)
+            inc = dict({"id": iid, "status": "open", "added": iso, "source": f"daily review {iso}"}, **fields,
+                       scope=new_sc)
+            incs.append(inc)
+            by_id[iid] = inc
+            res["added"].append(iid)
+            log.append({"day": iso, "id": iid, "op": "add", "from": None,
+                        "to": json.loads(json.dumps(inc, default=str)), "note": note})
+            continue
+        changed = {k: v for k, v in dict(fields, scope=new_sc).items() if cur.get(k) != v}
+        if not changed:
+            continue
+        old = {k: cur.get(k) for k in changed}
+        cur.update(changed)
+        cur["updated"] = iso
+        res["updated"].append(iid)
+        log.append({"day": iso, "id": iid, "op": "update", "from": old, "to": changed, "note": note})
+    if log:
+        reg["updated"] = iso
+        reg.setdefault("version", 1)
+        _write_json(incidents_path(), reg)
+        with open(incidents_log_path(), "a", encoding="utf-8") as fh:
+            for x in log:
+                fh.write(json.dumps(x, sort_keys=True, default=str) + "\n")
+    return res
+
+
 def _usd(v, signed: bool = True) -> str:
     """Whole dollars: +$415, -$461; $875 unsigned; n/a for None."""
     if v is None:
@@ -9111,6 +9460,71 @@ def _usd(v, signed: bool = True) -> str:
     if signed:
         return ("+" if x > 0 else "-" if x < 0 else "") + s
     return ("-" if x < 0 else "") + s
+
+
+def _ev_tax_split(tx: Optional[dict], a) -> None:
+    """Section 0b's tax lines (tax_split): the tax both ways, the incidents in
+    the window, and the untagged losses for the review to judge (step 4)."""
+    if not tx:
+        return
+    head = "- **The IMM's trading tax, two ways"
+    if tx.get("error"):
+        a(f"{head}:** FAILED ({tx['error']}): a finding of kind review.")
+        return
+    n = int(tx.get("days_read") or 0)
+    if not n:
+        a(f"{head}:** no day archive to read in the {tx.get('days')} days to {tx.get('to')}: a finding of kind data.")
+        return
+
+    def tx_(v) -> str:
+        return "n/a" if v is None else f"{_f(v):.2f}"
+
+    gaps = len(tx.get("missing") or []) + len(tx.get("not_ok") or [])
+    inc = tx.get("incidents") or {}
+    reg = tx.get("registry") or {}
+    line = (f"{head}** ({_ns_span(n)}, {tx.get('from')} to {tx.get('to')}"
+            + (f"; {gaps} of the {tx.get('days')} days unread" if gaps else "")
+            + f"): **{tx_(tx.get('tax'))}** as measured (trading {_usd(tx.get('pnl_day'))}/day [M] against "
+            f"rewards {_usd(tx.get('rew_day'), False)}/day [MOD])")
+    if not reg.get("exists"):
+        a(line + ". No incident registry yet (moat/incidents.json): tag the first in findings.json `incidents` "
+                 "(skill step 4).")
+    else:
+        no = int(inc.get("n_open") or 0)
+        a(line + f"; **{tx_(tx.get('tax_ex'))}** without the {inc.get('n', 0)} tagged incidents, which cost "
+          f"{_usd(tx.get('incident_usd'))} in the window ({_usd(tx.get('incident_usd_day'))}/day): "
+          f"{inc.get('n_ruled', 0)} ruled, {no} open"
+          + (f" with no rule yet ({tx_(tx.get('tax_ex_ruled'))} without only the ruled ones)" if no else "") + ".")
+    rows = inc.get("rows") or []
+    if rows:
+        a("  - Incidents in the window: " + "; ".join(
+            f"{r['id']} {_cell(r.get('title'), 70)} [{r.get('status')}"
+            + (f" {r['rule_live']}: {_cell(r.get('rule'), 80)}" if r.get("status") == "ruled" and r.get("rule_live")
+               else "") + f"] {_usd(r.get('usd'))}" for r in rows[:8])
+          + (f"; and {len(rows) - 8} more" if len(rows) > 8 else "") + ".")
+    if reg.get("errors"):
+        a("  - **The incident registry:** " + "; ".join(str(x) for x in reg["errors"][:5])
+          + ": a finding of kind review.")
+    cs = tx.get("candidates") or []
+    bar = (f"a series-day at {_usd(-TAX_CANDIDATE_USD)} or worse that lost over {TAX_CANDIDATE_REW_X:g}x its own "
+           "rewards, in no incident")
+
+    def cand(c: dict, with_day: bool) -> str:
+        return ((f"{c['day']} " if with_day else "") + f"{c['series']} {_usd(c.get('usd'))} (rewards "
+                f"{_usd(c.get('rew'), False)}; new fills {_usd(c.get('new'))}, carry {_usd(c.get('carry'))})"
+                + (f" **recurs after {c['recurs']}'s rule**" if c.get("recurs") else ""))
+
+    if cs:
+        before = [c for c in cs if not c.get("today")]
+        a(f"  - **Untagged losses to judge** ({tx.get('n_candidates')} in the window, "
+          f"{_usd(tx.get('candidates_usd'))} in all; {bar}). On {tx.get('to')}: "
+          + ("; ".join(cand(c, False) for c in cs if c.get("today")) or "none") + "."
+          + (" The window's largest before it: " + "; ".join(cand(c, True) for c in before) + "." if before else "")
+          + " Judge the review day's: tag each with a mechanism of its own as an incident (findings.json "
+            "`incidents`), or say why it is the ordinary cost of the market. One marked recurs lost mostly in new "
+            "fills, in a ruled incident's selectors, after its rule went live: the rule did not hold, a finding.")
+    elif reg.get("exists"):
+        a(f"  - No untagged loss to judge ({bar}).")
 
 
 def _ev_northstar(ev: dict, a) -> None:
@@ -9213,6 +9627,7 @@ def _ev_northstar(ev: dict, a) -> None:
           f"[MOD] + trading {_usd(im.get('pnl_day_30d'))} [M]), max drawdown {_usd(im.get('max_dd_30d'))}"
           + (f"; about {sh * 100:.0f}% of the firm's 30-day profit (the bases differ: its rewards are the bot's "
              "model, the firm's are paid)" if sh is not None else "") + ".")
+    _ev_tax_split(ns.get("tax"), a)
     sy = ns.get("system") or {}
     if sy:
         fl = sy.get("flags") or {}
