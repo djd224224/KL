@@ -16,6 +16,13 @@ import time
 import base64
 import os
 
+try:
+    # which key id goes with a key, and Ed25519 signing (the 2026-12-07 key
+    # rotation, Jack: "rotate Kalshi API key ... make sure clean handover")
+    import kalshi_key as _kalshi_key
+except Exception:  # noqa: BLE001
+    _kalshi_key = None
+
 
 # Connect/read timeouts for every HTTP call. Without these, requests can hang
 # forever on a dead connection and stall a bot's whole loop with quotes resting.
@@ -202,6 +209,10 @@ class KalshiClient:
         return headers
     
     def sign_pss_text(self, text: str) -> str:
+        # An Ed25519 key (Kalshi's second key type; the fleet's key since the
+        # 2026-12-07 rotation) signs the message as it is; RSA keys sign PSS below.
+        if _kalshi_key is not None and _kalshi_key.key_type(self.private_key) == "ed25519":
+            return _kalshi_key.sign(self.private_key, text)
         # Before signing, we need to hash our message.
         # The hash is what we actually sign.
         # Convert the text to bytes
@@ -261,6 +272,10 @@ class ExchangeClient(KalshiClient):
             private_key,
         )
         self.key_id = key_id
+        if _kalshi_key is not None:
+            # the id the key's own source names wins over the caller's: the id
+            # travels with the key, so no process pairs a new key with an old id
+            self.key_id = _kalshi_key.key_id_for(private_key, key_id)
         self.private_key = private_key
         self.exchange_url = "/exchange"
         self.markets_url = "/markets"

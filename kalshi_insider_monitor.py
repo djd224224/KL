@@ -41,6 +41,12 @@ from typing import Optional
 
 import requests
 
+try:
+    # which key id goes with a key, and Ed25519 signing (the 2026-12-07 rotation)
+    import kalshi_key as _kalshi_key
+except Exception:  # noqa: BLE001
+    _kalshi_key = None
+
 # Optional imports — degrade gracefully
 try:
     from google.cloud import bigquery
@@ -150,8 +156,10 @@ class KalshiClient:
 
     def __init__(self):
         self.base_url = KALSHI_BASE_URL
-        self.api_key = API_KEY
         self.private_key = self._load_private_key()
+        # the id the key's own source names wins over KALSHI_API_KEY (kalshi_key)
+        self.api_key = (_kalshi_key.key_id_for(self.private_key, API_KEY)
+                        if _kalshi_key is not None else API_KEY)
         self.session = requests.Session()
         self.session.headers.update({"Content-Type": "application/json"})
 
@@ -172,6 +180,8 @@ class KalshiClient:
     def _sign_request(self, method: str, path: str, timestamp_ms: str) -> str:
         if not self.private_key:
             return ""
+        if _kalshi_key is not None and _kalshi_key.key_type(self.private_key) == "ed25519":
+            return _kalshi_key.sign(self.private_key, f"{timestamp_ms}{method}{path}")
         message = f"{timestamp_ms}{method}{path}".encode("utf-8")
         signature = self.private_key.sign(
             message,

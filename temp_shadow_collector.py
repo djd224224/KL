@@ -825,6 +825,13 @@ class Signer:
             try:
                 self._key = self._load()
                 self.error = ""
+                # the id the key's own source names wins (kalshi_key, the
+                # 2026-12-07 rotation): never a new key with an old id
+                try:
+                    import kalshi_key
+                    self.key_id = kalshi_key.key_id_for(self._key, self.key_id)
+                except Exception:  # noqa: BLE001
+                    pass
                 return True
             except Exception as e:
                 self.error = f"{type(e).__name__}: {str(e)[:120]}"
@@ -832,6 +839,12 @@ class Signer:
                 return False
 
     def sign(self, text: str) -> str:
+        try:
+            import kalshi_key
+            if kalshi_key.key_type(self._key) == "ed25519":
+                return kalshi_key.sign(self._key, text)
+        except ImportError:
+            pass
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.asymmetric import padding
         sig = self._key.sign(text.encode("utf-8"),

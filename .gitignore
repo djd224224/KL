@@ -1,4 +1,6 @@
 Lisa_Kalshi.txt
+# every Kalshi key file name (2026-12-07 rotation: Lisa_Kalshi_2.txt, Jack_Kalshi_2.txt)
+*Kalshi*.txt
 *.pem
 # private keys in any wrapper (2026-12-05, MIRROR_RUNBOOK.md: the second
 # account's key, and kalshi_daily/KALSHI_PRIVATE_KEY.b64.txt sat untracked)
