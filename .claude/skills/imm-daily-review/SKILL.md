@@ -132,6 +132,10 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - a new milestone when the map was missing a step.
 
   Restate a workstream's `now` when it changed.
+- **Say the IMM's trading tax both ways** (section 0b's tax line, since 2026-12-07): as measured, and without the losses tagged as incidents, with the incidents' count and $ in the window, ruled and open.
+  - Read the tax without the incidents as the run-rate of making markets, and the incident rate as the tax lever's remaining work.
+  - A new incident is a mechanism to fix (step 4), not drift in the tax.
+  - Never quote the measured tax alone as the run-rate when tagged incidents are a large part of it.
 - **Sundays:** re-read the whole map against the month's numbers. Are the workstreams still the right ones? Is the binding constraint still the same one? A change to the map itself is a `northstar` step for Jack.
 
 **Step 3. How the day went.**
@@ -162,6 +166,15 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   Evidence is in `fills_<utc>.jsonl`, `marks_<utc>.jsonl`, `toxic_halts_*` and book_depth around the fill (reference section 3).
 - **Check git log before calling a gap open:** `git log --since=<date> --format="%h %ad %s" | grep -i <word>`, then grep the code for the knob (lesson 11/24).
 - **Propose the rule that would have stopped it, with its cost:** the rewards it gives up, measured with `python imm_review.py measure --pattern <regex> --split <date>` or from the family table. Show "$/day saved vs $/day forgone". Before cutting size anywhere, state the $/day given up against the collateral freed (Jack, 11/19).
+- **Tag the incidents** (since 2026-12-07; the registry is `daily_review/moat/incidents.json`, private).
+  - A loss with a specific mechanism of its own is an incident, not the ordinary cost of making markets. Examples: a wave's inventory re-marked, a public vote's final round, a one-way burst at a size knob, one order far through the mid.
+  - Tag it in findings.json `incidents` (section 4) with its scope: the series, a series regex, the events or ticker prefixes, and the ET days it covers. Section 0b then reads the tax with and without it.
+  - When its rule goes live, mark it `ruled`, with the rule and the day it went live (`rule_live`), and end its scope the day before (`to`). A loss in the same selectors after that is untagged again, so a rule that fails comes back as a candidate marked "recurs".
+  - Mark one `dropped` when it turns out to be ordinary after all. It stays in the registry and tags nothing.
+- **Judge the review day's untagged losses** (section 0b's tax line). These are series-days at the bar (`TAX_CANDIDATE_USD`) or worse that lost more than their own rewards, in no incident, each split into new fills and carry. The window's largest earlier ones follow for context: they were judged on their own day.
+  - Tag each with its mechanism, or say in one line why it is the ordinary cost of the market.
+  - Carry is old inventory moving: an exit question, judged like the exit book.
+  - One marked "recurs after INC-...'s rule" lost mostly in new fills, in that incident's selectors, after its rule went live. The rule did not hold: a finding.
 - **How `measure` treats the split day** (R-261126-05). Since 11/27 it always prints that day on its own, under `split_day`.
   - A plain date holds the day out of both windows, because the change may have gone live mid-day.
   - The day counts as after when the scope had no market before (it began that day), when you pass `THH:MM` as 00:00, or with `--split-day after`. Pass the live time when you know it (`--split 2026-11-26T15:19`): a bare time is ET.
@@ -585,6 +598,35 @@ Finding-level extras: `"recheck_on": "2026-12-02"` on any finding that promises 
 - An entry with `now` and no `milestone` restates the workstream's now.
 - Ingest writes moat/northstar.json and logs each move once to moat/northstar_log.jsonl. It rejects an unknown workstream, a bad status, or a new milestone without a title, and says why (`ledger ingest` prints them under `northstar`).
 
+**`incidents`** tag losses with a mechanism of their own, or update one already tagged (step 4; section 0b reads the tax with and without them):
+```json
+"incidents": [
+  {"title": "<what happened>", "mechanism": "<why it lost>", "status": "open",
+   "scope": {"series": ["KXABC"], "from": "2026-11-02", "to": "2026-11-04"}},
+  {"id": "INC-261102-01", "status": "ruled", "rule": "<the rule>, <sha>", "rule_live": "2026-11-10", "to": "2026-11-09"}
+]
+```
+- **A new incident** needs a `title` and a scope. The scope takes any of:
+  - `series`, a list;
+  - `series_re`, a regex searched in the series (anchor it);
+  - `events`, a list: a market is in when its ticker is the event ticker plus a dash and its own suffix;
+  - `prefixes`, a list of ticker prefixes;
+  - `from` and `to`, ET days, both inclusive. Leave one out for no bound.
+
+  It gets an id (INC-yymmdd-nn, from its scope's `from` day, else the review day) unless it names one.
+- **An update** names the `id` and sets any of:
+  - `status`: open, ruled or dropped;
+  - `rule` and `rule_live`. A ruled incident names its rule;
+  - `mechanism` or `title`;
+  - any scope key, at the top level or under `scope`. Each replaces that key; `to` ends the scope.
+- A market-day counts in the first incident whose scope holds it, in registry order. `dropped` ones tag nothing.
+- Ingest writes moat/incidents.json and logs each change once to moat/incidents_log.jsonl. It rejects these and says why (`ledger ingest` prints them under `incidents`):
+  - a bad status, day, regex or id;
+  - a new incident without a title or a scope;
+  - a ruled one without a rule.
+
+  It never overwrites a registry it cannot read.
+
 **Watch types** (all read-only; paths are relative to `run-logs`; bounds are `min` and/or `max`; one watch looks at one ET day):
 
 | type | fields | value |
@@ -669,7 +711,7 @@ Plain Markdown: headings, pipe tables, bullets (nesting allowed), **bold**, *ita
 Two or three sentences: the risk-adjusted result against the 7d/30d norm, and the one thing that matters most today.
 
 ## The north star
-Step 2b, in 4-8 bullets: the multiple against the milestone and what moved it; the workstream that binds most and why; the steps the day before set (moved or not, and why); today's steps, a sentence each on why these. Open with "No step forward for N days" when section 0b says so. The email shows this section inside the north-star block at the top, under its numbers, so don't repeat them.
+Step 2b, in 4-8 bullets: the multiple against the milestone and what moved it; the IMM's trading tax both ways, with the incidents in the window; the workstream that binds most and why; the steps the day before set (moved or not, and why); today's steps, a sentence each on why these. Open with "No step forward for N days" when section 0b says so. The email shows this section inside the north-star block at the top, under its numbers, so don't repeat them.
 
 ## Decisions for you
 1. **[[fp:<fingerprint>]] <headline>**

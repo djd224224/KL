@@ -111,6 +111,9 @@ TASK_CMD = os.path.join(HERE, "run_pvd_scan_waves.cmd")
 PICK_STATE = os.environ.get("PVD_PICKOFF_STATE") or os.path.join(HERE, "run-logs", "pvd-scan", "pickoff_state.json")
 SCAN_LOCK = os.path.join(HERE, "run-logs", "pvd-scan", "scan.lock")     # shared with pvd_scan / the tasks
 
+# TWIN BLOCK, the general rule for every wave (Jack 2026-12-06: "raise threshold that once one leg holds 500+ contracts, the other leg stops quoting the side that adds to the same bet but otherwise can quote normally. this should be a general rule"): a D/R leg holding
+# 500+ contracts holds its twin's same-bet side at 0; under 500 both legs quote normally. Was 200 (11/08).
+TWIN_BLOCK_N = "500"
 PRESETS = {
     # an unknown wave: quote everything fast, keep the bot's breakers, size modestly.
     # The re-anchor cap is spelled out (pvd_wave_tune's defaults): toward the taker a
@@ -130,7 +133,8 @@ PRESETS = {
         "--cheap-tiers", "2:10,5:5",
         # no 90c+ side cap (Jack 2026-11-08: "dont preset that"): sides tying up
         # 90c+ quote like any other; --side-cap stays a tune lever
-        "--twin-block", "200",
+        # TWIN BLOCK at 500, the general rule (Jack 2026-12-06: "raise threshold that once one leg holds 500+ contracts, the other leg stops quoting the side that adds to the same bet but otherwise can quote normally. this should be a general rule"; it was 200)
+        "--twin-block", TWIN_BLOCK_N,
     ],
     # NEAR series (settle in 1-14 days) -- the 11/04 midterm treatment: the scanner's
     # dead/live kinds at 120 / 80 a side (300 on a decided side), the bot's kind cushions
@@ -138,7 +142,7 @@ PRESETS = {
     # or bank-early; flip-through for exits, untraded limits re-anchored (capped), no 90c+ side cap (11/08)
     "near": [
         "--flip-through", "--reanchor", "3", "--reanchor-step", "5", "--reanchor-jump", "10",
-        "--twin-block", "200",
+        "--twin-block", TWIN_BLOCK_N,
     ],
     # the 2028 election wave as of 11/07 18:00Z (long-dated, low adverse selection) --
     # JACK'S WORD ONLY: --no-halts + --size-mult + tiers up to x45 are what the 11/07
@@ -149,7 +153,7 @@ PRESETS = {
         "--bank-size", "200", "--bank-max", "300", "--bank-by-hrs", "6", "--bank-usd", "1.30",
         "--no-drop", "--hold-max", "--size-mult", "1.5",
         "--cheap-tiers", "2:45,5:15,15:11.25,30:6.75,50:5.0625,70:2.25",
-        "--twin-block", "200",
+        "--twin-block", TWIN_BLOCK_N,
     ],
 }
 ARG_NOTES = {
@@ -175,7 +179,9 @@ ARG_NOTES = {
     "--series-tier": "SERIES:SIDE:C:X -- a series' own tier list (restate the low tiers!)",
     "--cost-mult": "SERIES:SIDE:C:M -- that side, while its touch costs <= C c, rests as if its market's multiple were M",
     "--side-cap": "SERIES or ALL:C:N -- a side tying up >= C c a contract rests N (0 = off: only a closing order)",
-    "--twin-block": "N -- in a D/R pair, when one leg holds >= N, the other leg's same-bet side is off (0)",
+    "--twin-block": "N -- in a D/R pair, when one leg holds >= N, the other leg's same-bet side is off (0); "
+                    "every other side quotes normally (500 on every wave since 12/06, was 200)",
+    "--twin-skip": "T1,T2 (tickers or series) -- the twin block leaves these alone: both sides whatever the twin holds",
     "--pin": "TICKER:N[:flat] -- flat N a side, no multipliers",
     "--pin-series": "SERIES:N[:flat] -- --pin for a whole series",
     "--pause-at": "SERIES:C -- markets at C c+ quote nothing (or only their unwinding side)",
@@ -210,6 +216,7 @@ LEVERS = [
     ("--size-mult", True, "x1", "your yes"),
     ("--side-cap", True, "none: sides tying up 90c+ quote like any other", "you"),
     ("--twin-block", True, "off: both legs of a D/R pair may hold the same bet", "you"),
+    ("--twin-skip", True, "none: the twin block covers every D/R pair", "your yes"),
     ("--pin", True, "none", "the pick-off watch adds these; removing one is your yes"),
     ("--pin-series", True, "none", "the pick-off watch adds these; removing one is your yes"),
     ("--pause-at", True, "none", "you"),

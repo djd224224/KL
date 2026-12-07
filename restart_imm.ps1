@@ -69,6 +69,14 @@
 # task's stop left, or one the watchdog started meanwhile) to hand over
 # before it kills anything. -LibraryOnly loads the functions and stops (the
 # tests dot-source the script that way; it never touches the bot).
+#
+# TWO BOTS (the mirror, Jack 2026-12-05, MIRROR_RUNBOOK.md). -Instance b
+# restarts the mirror on the second account: task 'KL incentive_mm b',
+# status dir and log run-logs\incentive-mm-b. Every process is matched to
+# its bot (Get-ImmInstanceOf), so a restart of one never asks, kills or
+# counts the other's chain. A restart that names no bot is a restart of
+# both (THE MIRROR FOLLOWS, below): the mirror must stay A's copy, the same
+# code and the same launcher env.
 
 param(
     [switch]$Task,
@@ -82,12 +90,18 @@ param(
     [int]$HandoffWaitSecs = 600,
     # Parameterized ONLY so a throwaway task can exercise -Task safely;
     # production callers pass nothing (same convention as the watchdog).
-    [string]$TaskName = 'KL incentive_mm'
+    [string]$TaskName = 'KL incentive_mm',
+    # which bot (TWO BOTS, above): "a" today's, "b" the mirror
+    [ValidatePattern('^[a-z]$')]
+    [string]$Instance = 'a'
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
 $Repo = 'C:\Users\jackd\Documents\KL'
-$StatusDir = Join-Path $Repo 'run-logs\incentive-mm'
+$Instance = $Instance.ToLower()
+$SelfPath = $PSCommandPath
+$StatusDir = Join-Path $Repo ('run-logs\incentive-mm' + $(if ($Instance -eq 'a') { '' } else { "-$Instance" }))
+if ($Instance -ne 'a' -and -not $PSBoundParameters.ContainsKey('TaskName')) { $TaskName = "KL incentive_mm $Instance" }
 $LogPath = Join-Path $StatusDir 'restart-imm.log'
 New-Item -ItemType Directory -Force $StatusDir | Out-Null
 
@@ -130,9 +144,33 @@ function Write-RLog([string]$Message) {
     Write-Host $Message
 }
 
+# WHICH BOT A PROCESS IS (the mirror, 2026-12-05). Two IMM chains can run
+# side by side: "a", today's bot, whose command lines are unchanged, and a
+# mirror on its own account ("b"), whose launcher runs with "-Instance b",
+# its python with "--instance b", under run_incentive_mm_b_hidden.vbs.
+# Returns the bot's letter, or '' for a process of neither chain. Kept
+# identical in restart_imm.ps1 and watchdog_imm_guard.ps1 by
+# test_imm_chain_instance.py.
+function Get-ImmInstanceOf([string]$Name, [string]$CommandLine) {
+    $cl = [string]$CommandLine
+    if ($Name -like 'python*' -and $cl -like '*incentive_mm.py*') {
+        if ($cl -match '\s--instance[\s=]+([a-z])\b') { return $Matches[1].ToLower() }
+        return 'a'
+    }
+    if ($Name -in @('powershell.exe', 'pwsh.exe') -and $cl -like '*run_incentive_mm.ps1*') {
+        if ($cl -match '\s-Instance[\s:]+([a-z])\b') { return $Matches[1].ToLower() }
+        return 'a'
+    }
+    if ($Name -eq 'wscript.exe') {
+        if ($cl -like '*run_incentive_mm_hidden.vbs*') { return 'a' }
+        if ($cl -match 'run_incentive_mm_([a-z])_hidden\.vbs') { return $Matches[1].ToLower() }
+    }
+    return ''
+}
+
 function Get-BotProcs {
     @(Get-CimInstance Win32_Process -Filter "Name like '%python%'" |
-      Where-Object { $_.CommandLine -like '*incentive_mm.py*' })
+      Where-Object { (Get-ImmInstanceOf $_.Name $_.CommandLine) -eq $Instance })
 }
 
 function Get-ImmChain {
@@ -141,7 +179,8 @@ function Get-ImmChain {
     # shim it runs python through (1), the hidden wscript wrapper (2), the
     # bot python (3). Matched on command lines -- a launcher inside its 30s
     # relaunch sleep has no python child to walk up from -- plus each bot
-    # python's parent cmd. Never a process in this script's own ancestry.
+    # python's parent cmd. Never a process in this script's own ancestry,
+    # and never one of the other bot's chain (TWO BOTS).
     $procs = @(Get-CimInstance Win32_Process -Filter ("Name like '%python%' or " +
         "Name = 'cmd.exe' or Name = 'powershell.exe' or Name = 'pwsh.exe' or " +
         "Name = 'wscript.exe'"))
@@ -157,14 +196,14 @@ function Get-ImmChain {
     }
     $rank = @{}
     foreach ($p in $procs) {
-        $cl = [string]$p.CommandLine
-        if ($p.Name -like 'python*' -and $cl -like '*incentive_mm.py*') {
+        if ((Get-ImmInstanceOf $p.Name $p.CommandLine) -ne $Instance) { continue }
+        if ($p.Name -like 'python*') {
             $rank[[int]$p.ProcessId] = 3
             $parent = $byId[[int]$p.ParentProcessId]
             if ($parent -and $parent.Name -eq 'cmd.exe') { $rank[[int]$parent.ProcessId] = 1 }
-        } elseif ($p.Name -in @('powershell.exe', 'pwsh.exe') -and $cl -like '*run_incentive_mm.ps1*') {
+        } elseif ($p.Name -in @('powershell.exe', 'pwsh.exe')) {
             $rank[[int]$p.ProcessId] = 0
-        } elseif ($p.Name -eq 'wscript.exe' -and $cl -like '*run_incentive_mm_hidden.vbs*') {
+        } elseif ($p.Name -eq 'wscript.exe') {
             $rank[[int]$p.ProcessId] = 2
         }
     }
@@ -309,7 +348,44 @@ function Invoke-TaskRestart {
     Write-RLog "task restart: '$TaskName' started (fresh launcher env + code)"
 }
 
+function Start-MirrorRestarts {
+    # THE MIRROR FOLLOWS (2026-12-05). While the mirror runs it must stay
+    # A's copy -- the same code, the same launcher env ("full mirror") --
+    # so a restart that names no bot restarts both: this run handles A, and
+    # for each mirror whose task is registered and not Disabled the same
+    # script starts again, detached, with the same switches and -Instance
+    # <letter>: its own window wait, handover and log
+    # (run-logs\incentive-mm-<letter>\restart-imm.log). -Instance or
+    # -TaskName names one bot, and then nothing follows. Returns the
+    # letters started.
+    param($Bound)
+    $started = @()
+    if ($Instance -ne 'a' -or $Bound.ContainsKey('Instance') -or $Bound.ContainsKey('TaskName')) {
+        return $started
+    }
+    foreach ($m in @('b')) {
+        $mt = Get-ScheduledTask -TaskName "KL incentive_mm $m" -ErrorAction SilentlyContinue
+        if (-not $mt -or [string]$mt.State -eq 'Disabled') { continue }
+        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$SelfPath`"", '-Instance', $m)
+        if ($Task) { $argList += '-Task' }
+        if ($Now) { $argList += '-Now' }
+        if ($NoHandoff) { $argList += '-NoHandoff' }
+        if ($Bound.ContainsKey('HandoffWaitSecs')) { $argList += @('-HandoffWaitSecs', "$HandoffWaitSecs") }
+        $mp = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Hidden -PassThru
+        if ($mp) {
+            Write-RLog ("mirror ${m}: the same restart started for 'KL incentive_mm $m' " +
+                        "(pid $($mp.Id); log run-logs\incentive-mm-$m\restart-imm.log)")
+            $started += $m
+        } else {
+            Write-RLog "! mirror ${m}: could not start its restart; run restart_imm.ps1 -Instance $m"
+        }
+    }
+    return $started
+}
+
 if ($LibraryOnly) { return }
+
+[void](Start-MirrorRestarts -Bound $PSBoundParameters)
 
 $procs = Get-BotProcs
 if ($procs.Count -eq 0 -and -not $Task) {

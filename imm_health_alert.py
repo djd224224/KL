@@ -76,11 +76,20 @@ for _v in ("ALERT_EMAIL_FROM", "ALERT_EMAIL_PASSWORD"):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from incentive_mm import (STATUS_DIR, Alerter, log,  # noqa: E402
                           RESTART_HANDOFF_FILE, RESTART_HANDOFF_MAX_AGE_SECS,
-                          RESTART_REQUEST_FILE)
+                          RESTART_REQUEST_FILE, INSTANCE)
+import imm_sibling  # noqa: E402
 
 STATUS_PATH = os.path.join(STATUS_DIR, "status_incentive_mm.json")
 STATE_PATH = os.path.join(STATUS_DIR, "imm_health_alert_state.json")
-TASK = os.environ.get("IMM_HEALTH_TASK", "KL incentive_mm")
+# THE MIRROR (Jack 2026-12-05, MIRROR_RUNBOOK.md). Run with IMM_INSTANCE=b
+# (run_imm_health_alert_b_hidden.vbs, task 'KL imm health-alert b') this
+# watches the mirror instead: its status dir (incentive_mm's STATUS_DIR, so
+# its own state file and orders log), its task, its python (the one with
+# "--instance b"), its own account's shard cash (kalshi_reads signs as
+# IMM_INSTANCE's account) and "[mirror b]" before every subject. The
+# outside heartbeat stays A's run's: one box, one ping.
+TASK = os.environ.get("IMM_HEALTH_TASK", "KL incentive_mm" + (
+    "" if INSTANCE == imm_sibling.PRIMARY else f" {INSTANCE}"))
 # Cycles run about once a minute; 6 minutes is ~6 missed cycles, comfortably
 # past normal jitter (a restart's own startup takes ~60s) but well inside the
 # 23 minutes that went unnoticed.
@@ -140,11 +149,23 @@ def _ps(cmd: str) -> str:
         return ""
 
 
+def pid_query(instance: str) -> str:
+    """PowerShell printing the pid of `instance`'s bot python. THE MIRROR:
+    the other bot's python never counts -- A's command line has no
+    --instance (or --instance a), a mirror's has --instance <letter>: the
+    rule of restart_imm.ps1's Get-ImmInstanceOf (test_imm_chain_instance)."""
+    if instance == imm_sibling.PRIMARY:
+        which = "$_.CommandLine -notmatch '\\s--instance[\\s=]+[b-z]\\b'"
+    else:
+        which = f"$_.CommandLine -match '\\s--instance[\\s=]+{instance}\\b'"
+    return ("(Get-CimInstance Win32_Process -Filter \"Name like '%python%'\" | "
+            "Where-Object { $_.CommandLine -like '*incentive_mm.py*' -and " + which + " } | "
+            "Select-Object -First 1).ProcessId")
+
+
 def probe():
     """(ok, headline, detail) — read-only."""
-    pid = _ps("(Get-CimInstance Win32_Process -Filter \"Name like '%python%'\" | "
-              "Where-Object { $_.CommandLine -like '*incentive_mm.py*' } | "
-              "Select-Object -First 1).ProcessId")
+    pid = _ps(pid_query(INSTANCE))
     state = _ps(f"(Get-ScheduledTask -TaskName '{TASK}').State")
     # RETRY, don't cry wolf. The bot rewrites this file every ~11s via
     # os.replace(), and on Windows a reader landing inside that swap gets
@@ -425,11 +446,15 @@ def _event_shard(sc: dict, event: str, get, ticker: str = ""):
 
 def transfer_command(src: int, dst: int, dollars: float) -> str:
     """The one-liner Jack ran on 10/15 to move cash between shards
-    (amount in centicents: $1 = 10,000)."""
+    (amount in centicents: $1 = 10,000). For the mirror it pins
+    IMM_INSTANCE inside the python it runs, so it moves the MIRROR's cash
+    and leaves no IMM_INSTANCE behind in Jack's shell."""
     body = ("{'source': 'event_contract', 'destination': 'event_contract', "
             f"'amount': {int(round(dollars * 10000))}, "
             f"'source_exchange_shard': {src}, 'destination_exchange_shard': {dst}" + "}")
-    return ("python -c \"import sys, json; sys.path.insert(0, r'" + HERE + "'); "
+    pin = ("" if INSTANCE == imm_sibling.PRIMARY
+           else f"import os; os.environ['IMM_INSTANCE'] = '{INSTANCE}'; ")
+    return ("python -c \"import sys, json; " + pin + "sys.path.insert(0, r'" + HERE + "'); "
             "import kalshi_subaccount as ks; print(ks.client().post("
             "path='/portfolio/intra_exchange_instance_transfer', body=json.dumps("
             + body + ")))\"")
@@ -564,6 +589,21 @@ def check_shard_cash(alerter, state: dict, now: str, get=None,
     return out
 
 
+class MirrorSubjects:
+    """THE MIRROR: every email the mirror's run sends says which bot it is
+    about, "[mirror b] IMM DOWN: ..."; everything else is the Alerter's."""
+
+    def __init__(self, inner, label: str):
+        self._inner, self._label = inner, label
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def send_message(self, body, subject="", *args, **kwargs):
+        return self._inner.send_message(body, f"{self._label} {subject}".strip(),
+                                        *args, **kwargs)
+
+
 HEARTBEAT_ENV = "IMM_HEARTBEAT_URL"
 HEARTBEAT_TIMEOUT_SECS = 10
 
@@ -604,20 +644,24 @@ def main(argv=None) -> int:
         return 0
 
     scheduled = not (args.status or args.test or args.shards)
+    mirror = INSTANCE != imm_sibling.PRIMARY
+    ping = scheduled and not mirror        # one box, one ping: A's run's
     try:
         ok, headline, detail = probe()
     except Exception as e:
-        if scheduled:
+        if ping:
             heartbeat(f"probe failed: {e!r}")
         raise
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     log(f"[IMM-HEALTH] {'OK' if ok else 'DOWN'} — {headline} — {detail}")
-    if scheduled:
+    if ping:
         heartbeat(f"IMM {'OK' if ok else 'DOWN'} -- {headline} -- {detail}")
     if args.status:
         return 0
 
     alerter = Alerter("IMM-HEALTH", live=True)
+    if mirror:
+        alerter = MirrorSubjects(alerter, f"[mirror {INSTANCE}]")
     if args.test:
         alerter.send_message(f"IMM health test at {now}\n{headline} — {detail}",
                              subject="IMM health: test")
@@ -641,10 +685,11 @@ def main(argv=None) -> int:
         return 0                      # no transition, stay quiet
 
     if not ok:
-        body = (f"incentive_mm looks DOWN as of {now}.\n\n"
+        who = f" (the mirror, instance {INSTANCE})" if mirror else ""
+        body = (f"incentive_mm{who} looks DOWN as of {now}.\n\n"
                 f"  {headline}\n  {detail}\n\n"
                 f"Automatic recovery: run_watchdog_hidden.vbs runs every 15 "
-                f"minutes and restarts 'KL incentive_mm' when it sits in "
+                f"minutes and restarts '{TASK}' when it sits in "
                 f"Ready, so this should self-heal within ~15 min. If it does "
                 f"not, the launcher itself is wedged and needs a manual "
                 f"Start-ScheduledTask.\n\n"

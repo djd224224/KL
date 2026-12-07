@@ -610,5 +610,78 @@ class TestShardCash(unittest.TestCase):
         self.assertEqual(saved(), before)             # saved nothing
 
 
+class TestMirrorInstance(unittest.TestCase):
+    """THE MIRROR (Jack 2026-12-05). Run with IMM_INSTANCE=b the alerter
+    watches the second account's bot: only its python, its task, its own
+    account's shard cash, "[mirror b]" before every subject, and no outside
+    ping (A's run pings for the box). A's run is unchanged (the cases above)."""
+
+    def test_the_pid_query_counts_only_its_own_bots_python(self):
+        # the rule of restart_imm.ps1's Get-ImmInstanceOf, over the same
+        # command lines, run in PowerShell as the probe runs it
+        import subprocess
+        import test_imm_chain_instance as tc
+        if not tc.PS:
+            self.skipTest("needs Windows PowerShell")
+        rows = [r for r in tc.CHAIN + tc.OTHERS if "python" in r[2]]
+        d = tempfile.mkdtemp(prefix="imm_health_pid_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, True))
+        for inst in ("a", "b"):
+            q = ha.pid_query(inst)
+            self.assertIn("Win32_Process", q)         # the fixtures above key on it
+            clause = q[q.index("Where-Object {") + len("Where-Object {"):q.index("} | Select-Object")]
+            path = os.path.join(d, f"q_{inst}.ps1")
+            with open(path, "w", encoding="utf-8-sig") as f:
+                f.write("$rows = " + tc.procs_ps(rows) + "\n"
+                        "$rows | Where-Object {" + clause + "} | ForEach-Object { Write-Output $_.ProcessId }\n")
+            p = subprocess.run([tc.PS, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                "-File", path], capture_output=True, text=True, timeout=120)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(sorted(int(x) for x in p.stdout.split()),
+                             sorted(r[0] for r in rows if r[4] == inst), inst)
+
+    def test_a_transfer_for_the_mirror_moves_the_mirrors_cash(self):
+        a = ha.transfer_command(0, 3, 1000)
+        with mock.patch.object(ha, "INSTANCE", "b"):
+            b = ha.transfer_command(0, 3, 1000)
+        self.assertNotIn("IMM_INSTANCE", a)
+        self.assertEqual(b, a.replace("import sys, json; ",
+                                      "import sys, json; import os; os.environ['IMM_INSTANCE'] = 'b'; ", 1))
+
+    def test_the_mirrors_run_labels_every_email_and_never_pings(self):
+        sent, pings = [], []
+        d = tempfile.mkdtemp(prefix="imm_health_b_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, True))
+
+        class FakeAlerter:
+            enabled = True
+
+            def __init__(self, tag, live):
+                pass
+
+            def send_message(self, body, subject=None):
+                sent.append((subject, body))
+                return True
+
+        def cash(alerter, state, now, **kw):
+            alerter.send_message("cash", subject="Kalshi shard 3 out of cash: $0.00")
+        with mock.patch.object(ha, "INSTANCE", "b"), \
+                mock.patch.object(ha, "TASK", "KL incentive_mm b"), \
+                mock.patch.object(ha, "probe", lambda: (False, "PROCESS GONE", "pid=NONE")), \
+                mock.patch.object(ha, "Alerter", FakeAlerter), \
+                mock.patch.object(ha, "heartbeat", lambda body="": pings.append(body) or True), \
+                mock.patch.object(ha, "check_credit_staleness", lambda *a: None), \
+                mock.patch.object(ha, "check_shard_cash", cash), \
+                mock.patch.object(ha, "STATE_PATH", os.path.join(d, "state.json")):
+            self.assertEqual(ha.main([]), 0)
+            self.assertEqual(ha.main(["--test"]), 0)
+        self.assertEqual(pings, [])
+        self.assertEqual([s for s, _ in sent], ["[mirror b] Kalshi shard 3 out of cash: $0.00",
+                                                "[mirror b] IMM DOWN: PROCESS GONE",
+                                                "[mirror b] IMM health: test"])
+        self.assertIn("incentive_mm (the mirror, instance b) looks DOWN", sent[1][1])
+        self.assertIn("restarts 'KL incentive_mm b' when it sits in Ready", sent[1][1])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

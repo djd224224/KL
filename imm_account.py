@@ -22,6 +22,16 @@ stale environment must never mean a silent fall back to the fleet account.
 
 incentive_mm.py and kalshi_reads.py resolve this once, at import; every IMM
 report reaches Kalshi through one of the two. Read-only, no network.
+
+THE MIRROR (Jack 2026-12-05, imm_sibling.py): instance "b" is the IMM on a
+second account beside this one. resolve(instance="b") reads
+
+    IMM_B_KALSHI_API_KEY_ID        the mirror account's API key id
+    IMM_B_KALSHI_PRIVATE_KEY_PATH  that key's private key (PEM) file
+
+the same way (process env, then HKCU), with NO fallback: neither set, one
+set, or a key id that is the primary's or the fleet's is an error, and
+load_imm_key raises. The mirror never signs as anything but its own key.
 """
 
 import os
@@ -32,6 +42,16 @@ from typing import Callable, Dict, List, Mapping, Optional
 FLEET_KEY_ID_DEFAULT = "c3204983-77fc-491b-99f7-136600698178"
 KEY_ID_VAR = "IMM_KALSHI_API_KEY_ID"
 KEY_PATH_VAR = "IMM_KALSHI_PRIVATE_KEY_PATH"
+PRIMARY = "a"
+
+
+def instance_vars(instance: str):
+    """(key id var, key path var) of an instance: the primary's are the
+    IMM_KALSHI_* pair, instance "b"'s IMM_B_KALSHI_*."""
+    if instance == PRIMARY:
+        return KEY_ID_VAR, KEY_PATH_VAR
+    x = instance.upper()
+    return f"IMM_{x}_KALSHI_API_KEY_ID", f"IMM_{x}_KALSHI_PRIVATE_KEY_PATH"
 
 
 @dataclass(frozen=True)
@@ -73,11 +93,14 @@ def user_env(name: str) -> Optional[str]:
 
 
 def resolve(environ: Optional[Mapping[str, str]] = None,
-            read_user_env: Optional[Callable[[str], Optional[str]]] = None
-            ) -> Account:
-    """The account the IMM signs as (see the module docstring)."""
+            read_user_env: Optional[Callable[[str], Optional[str]]] = None,
+            instance: str = PRIMARY) -> Account:
+    """The account the IMM signs as (see the module docstring); `instance`
+    "b" is the mirror's, which never falls back."""
     env = os.environ if environ is None else environ
     read_user = user_env if read_user_env is None else read_user_env
+    if instance != PRIMARY:
+        return _resolve_mirror(env, read_user, instance)
     found: Dict[str, str] = {}
     origins: List[str] = []
     for name in (KEY_ID_VAR, KEY_PATH_VAR):
@@ -97,6 +120,36 @@ def resolve(environ: Optional[Mapping[str, str]] = None,
                              f"or neither")
     return Account(found[KEY_ID_VAR], found[KEY_PATH_VAR],
                    "IMM key from " + "+".join(sorted(set(origins))))
+
+
+def _resolve_mirror(env: Mapping[str, str], read_user: Callable[[str], Optional[str]],
+                    instance: str) -> Account:
+    """A mirror instance's account: both of its vars, or an error."""
+    id_var, path_var = instance_vars(instance)
+    found: Dict[str, str] = {}
+    origins: List[str] = []
+    for name in (id_var, path_var):
+        value, origin = (env.get(name) or "").strip(), "env"
+        if not value:
+            value, origin = (read_user(name) or "").strip(), "HKCU"
+        if value:
+            found[name] = value
+            origins.append(origin)
+    label = f"instance {instance} key"
+    if len(found) < 2:
+        missing = [n for n in (id_var, path_var) if n not in found]
+        return Account(found.get(id_var, ""), None, f"{label}, unset",
+                       error=f"instance {instance} needs both {id_var} and {path_var}; "
+                             f"{' and '.join(missing)} not set -- it never signs as "
+                             f"another account's key")
+    key_id = found[id_var]
+    primary = resolve(env, read_user)
+    if key_id in (primary.key_id, fleet_key_id(env)):
+        return Account(key_id, None, f"{label}, the primary's",
+                       error=f"{id_var} is the primary's or the fleet's key id "
+                             f"({key_id[:8]}...): the mirror needs its own account")
+    return Account(key_id, found[path_var],
+                   f"{label} from " + "+".join(sorted(set(origins))))
 
 
 def load_imm_key(account: Account):

@@ -214,6 +214,38 @@ class TestClientAndKey(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "misconfigured"):
                 kr.load_private_key()
 
+    def test_a_mirror_process_reads_as_the_mirrors_own_account(self):
+        # THE MIRROR (Jack 2026-12-05): IMM_INSTANCE=b in a process's env (the
+        # mirror's health alert, a shard transfer for it) signs as the mirror's
+        # own key, and with no key of its own fails closed, never the fleet's.
+        # A fresh interpreter each, since the account is read at import; the
+        # user registry is switched off in it, so the box's real keys never count.
+        import subprocess
+        import sys
+        d = tempfile.mkdtemp(prefix="kr_key_")
+        path = self._pem(d)
+        code = ("import imm_account; imm_account.user_env = lambda name: None; "
+                "import kalshi_reads as kr; print(kr.KEY_ID); print(kr.IMM_ACCOUNT.key_path); "
+                "print(kr.load_private_key().key_size)")
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("IMM_")}
+        here = os.path.dirname(os.path.abspath(kr.__file__))
+
+        def run(extra, src=code):
+            return subprocess.run([sys.executable, "-c", src], cwd=here, env={**env, **extra},
+                                  capture_output=True, text=True, timeout=120)
+        mirror = {"IMM_B_KALSHI_API_KEY_ID": "mirror-id", "IMM_B_KALSHI_PRIVATE_KEY_PATH": path}
+        p = run({"IMM_INSTANCE": "b", **mirror})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.split(), ["mirror-id", path, "2048"])
+        p = run({"IMM_INSTANCE": "b", "IMM_B_KALSHI_API_KEY_ID": "mirror-id"})
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("instance b needs both", p.stderr)
+        # without IMM_INSTANCE the mirror's vars are never read: the fleet key,
+        # exactly as before (its key is not loaded here)
+        p = run(mirror, src=code.rsplit(";", 1)[0])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.split(), [imm_account.fleet_key_id(env), "None"])
+
 
 class TestCli(_Base):
     def test_params_and_public_flag(self):

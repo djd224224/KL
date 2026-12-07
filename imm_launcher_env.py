@@ -63,8 +63,12 @@ LIVE_STATUS_DIR = _runlogs()
 # the launcher's own path: Join-Path $Repo "run-logs\incentive-mm\env_overrides.txt"
 OVERRIDES_PATH = os.path.join(LIVE_STATUS_DIR, "env_overrides.txt")
 # names the bot has from outside its launcher that no model reads: left out of
-# drift() (a URL from the user environment; the bot pings it, a mirror never does)
-DRIFT_IGNORE = frozenset({"IMM_HEARTBEAT_URL"})
+# drift() (a URL from the user environment; the bot pings it, a mirror never does).
+# THE MIRROR's wiring (2026-12-05: run_incentive_mm.ps1's Get-MirrorEnv) is not
+# config either: it says which bot and where its files are, and a model of the
+# live bot is always A, unguarded. A guarded A records IMM_SIBLING=b.
+DRIFT_IGNORE = frozenset({"IMM_HEARTBEAT_URL", "IMM_INSTANCE", "IMM_SIBLING",
+                          "IMM_SHARED_DIR"})
 REDACTED = "<redacted>"
 
 _ENV_LINE = re.compile(r'^\s*\$env:(IMM_[A-Za-z0-9_]+)\s*=\s*"([^"]*)"', re.M)

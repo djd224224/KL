@@ -42,8 +42,9 @@ rem 6. THE 200 FLOOR on the 11/04 election wave and every other listing outside 
 rem (Jack 2026-11-07), and since 2026-11-11 it STAMPS them (--wave-added): flat ones quote both
 rem sides and held ones unwind (the bot's held-markets-only rule, 470df6c); unstamped, the old-wave
 rem lock kept them dark.
+rem The twin block at 500 here as on every registry wave (Jack 2026-12-06: "this should be a general rule").
 echo ===== %date% %time% pass 6: 11/04 election wave 200 floor >> "%LOG%"
-"%PY%" "%KL%\pvd_wave_tune.py" --series ALL --exclude-series %W28%,%POL% --exclude-registry --since 2000-01-01T00:00:00Z --bank-size 200 --no-drop --bank-usd 1.30 --bank-url http://127.0.0.1:8774/data --side-cap ALL:90:0 --twin-block 200 --wave-added 2026-11-11T13:45:00Z --note "(relight task)" --write >> "%LOG%" 2>&1
+"%PY%" "%KL%\pvd_wave_tune.py" --series ALL --exclude-series %W28%,%POL% --exclude-registry --since 2000-01-01T00:00:00Z --bank-size 200 --no-drop --bank-usd 1.30 --bank-url http://127.0.0.1:8774/data --side-cap ALL:90:0 --twin-block 500 --wave-added 2026-11-11T13:45:00Z --note "(relight task)" --write >> "%LOG%" 2>&1
 rem 7. REGISTRY WAVES (pvd_waves.py, the market-wave playbook): each enabled wave in
 rem run-logs\pvd-scan\waves.json gets its scan (relit / new programs) and its tune pass.
 rem Adding a wave = "pvd_waves.py add ..."; this file never needs editing for one.

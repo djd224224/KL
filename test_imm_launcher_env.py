@@ -176,6 +176,15 @@ class TestDrift(unittest.TestCase):
         self.assertIn("no LIVE run", le.drift_text(None, {}))
         self.assertEqual(le.drift_text(None, {}), "could not be checked: no LIVE run of the bot in config_history")
 
+    def test_the_mirrors_wiring_is_not_drift(self):
+        # THE MIRROR (Jack 2026-12-05): a guarded A records IMM_SIBLING=b, and a
+        # model of the live bot is A unguarded: which bot and where its files
+        # are is not config, so no email reports it as a launcher edit
+        record = {"IMM_POLL_SECS": "10", "IMM_SIBLING": "b", "IMM_INSTANCE": "a",
+                  "IMM_SHARED_DIR": r"C:\x\run-logs\incentive-mm"}
+        self.assertEqual(le.drift(record, {"IMM_POLL_SECS": "10"}), {})
+        self.assertEqual(le.drift(record, {"IMM_POLL_SECS": "12"}), {"IMM_POLL_SECS": ("10", "12")})
+
 
 if __name__ == "__main__":
     unittest.main()

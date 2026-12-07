@@ -48,10 +48,14 @@ from typing import Any, Dict, List, Optional
 import requests
 
 import imm_account
+import imm_sibling
 
 BASE = os.environ.get("KALSHI_READS_BASE",
                       "https://api.elections.kalshi.com/trade-api/v2")
-IMM_ACCOUNT = imm_account.resolve()
+# THE MIRROR (2026-12-05, MIRROR_RUNBOOK.md): a process run with
+# IMM_INSTANCE=b reads as the mirror's own account (its health alert's
+# shard cash, a shard transfer for it); without it, exactly as before.
+IMM_ACCOUNT = imm_account.resolve(instance=imm_sibling.instance_from_env())
 KEY_ID = IMM_ACCOUNT.key_id
 LOCAL_KEY_DEFAULT = "C:/Users/jackd/Downloads/Lisa_Kalshi.txt"
 TIMEOUT = 20.0
