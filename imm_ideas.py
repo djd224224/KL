@@ -808,16 +808,90 @@ def veto_block(own: Optional[dict]) -> Optional[str]:
 #             block pattern's word -- and quotes Jack with a stop word inside
 #             his quote ("(Jack 2026-11-11: "stop quoting CPI")"): a test fix
 #             that says "ended", or a re-open that says "block", is not one.
+#
+# EVERY QUOTE OF JACK'S, NOT ONLY THE FIRST (12/06, Jack: "Yes, fix it"). Until
+# 12/06 only the quote right after "Jack DATE:" was read, and a subject often
+# gives his words in a run: "why is X quoting", then "Yes, take it off". So the
+# review offered KXEIACRUDEW as an add (2d23c19: "Build a fair, then list",
+# "dont quote, realtime pickoff risk?"), and KXONIONACT, KXNERIVISITS,
+# KXNEXTSPEAKER and four of the ten 12/02 one-off cuts had no dated decision. A
+# run goes on through a short joiner (", ", ", then ", "; ", " -> ", " / ",
+# " and ", " + ", and "; 2026-11-24: " for a later day). A string after ", on ",
+# ", to ", ", answering ", ", after " or " -- " is what he answered (a card,
+# Claude's question, his own earlier message) or the commit's own text: not read.
+# The first quote of a run speaks for every series the subject names, as before.
+# A later one names the market it means, or -- naming no ticker, since it often
+# answers for one part of a change ("Build a fair, then list" was KXINXEVENT's)
+# -- counts only where the commit's own words name the series itself (not one
+# of its events) in a clause that takes it out ("KXEIACRUDEW out of the graduate
+# family"; "named events -- KX30YMORTW-26DEC03 ... out two days before their end"
+# is an event's exit, not the series').
 
 BOT_SRC = os.environ.get("IMM_IDEAS_BOT_SRC",
                          os.path.join(os.path.dirname(os.path.abspath(__file__)), "incentive_mm.py"))
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 STOP_LOOKBACK_DAYS = 180
 _JACK_QUOTE = re.compile(r'Jack (\d{4}-\d{2}-\d{2}):\s*"([^"]+)"')
+_JACK_MORE = re.compile(r'\s*(?:,\s*then|;\s*then|,|;|->|/|\+|\band\b|\bthen\b)\s*'
+                        r'(?:(\d{4}-\d{2}-\d{2}):\s*)?"([^"]+)"')
 _STOP_WORDS = re.compile(
     r"\b(stop|stops|stopped|stopping|don'?t quote|do not quote|not quote|no longer|block|blocks|blocked|"
     r"blocklist|turn \w+ off|turn off|off|pause|paused|pull|pulled|kill|halt|halted|ended|retire|retired|"
     r"remove|removed|unwind|exit)\b", re.IGNORECASE)
+_TICKER = re.compile(r"(?<![A-Z0-9])KX[A-Z0-9]{2,}")
+_OUT_WORDS = re.compile(                            # the commit's own words for taking a series out
+    r"\b(?:block\w*|cut|out|drop\w*|dark|stop\w*|off|pause\w*|pull\w*|kill\w*|halt\w*|ended|retire\w*|"
+    r"remov\w*|exclud\w*|unwind\w*|exit\w*|no new orders)\b", re.IGNORECASE)
+
+
+def jack_quotes(subj: str) -> List[Tuple[str, str, int]]:
+    """Jack's quotes in a commit subject: (date said, words, k), k = 0 for the
+    quote right after "Jack DATE:" and 1, 2, ... for each that follows it in
+    the same run."""
+    out: List[Tuple[str, str, int]] = []
+    for m in _JACK_QUOTE.finditer(subj):
+        said, k, pos = m.group(1), 0, m.end()
+        out.append((said, m.group(2), 0))
+        while True:
+            n = _JACK_MORE.match(subj, pos)
+            if not n:
+                break
+            k += 1
+            said = n.group(1) or said
+            out.append((said, n.group(2), k))
+            pos = n.end()
+    return out
+
+
+def _clauses(subj: str) -> List[str]:
+    """The subject cut at every ";" outside quotes and parentheses."""
+    out: List[str] = []
+    cur: List[str] = []
+    depth, inq = 0, False
+    for ch in subj:
+        if ch == '"':
+            inq = not inq
+        elif not inq and ch == "(":
+            depth += 1
+        elif not inq and ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == ";" and not inq and depth == 0:
+            out.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
+def _says_out(subj: str, own: Callable[[str], bool]) -> bool:
+    """The commit's own words -- every quoted string taken out -- name the
+    series (`own`) in a clause that takes it out."""
+    for c in _clauses(subj):
+        words = re.sub(r'"[^"]*"', '""', c)
+        if own(words) and _OUT_WORDS.search(words):
+            return True
+    return False
 
 
 def bot_block_patterns(path: Optional[str] = None) -> Tuple[List[str], Optional[str]]:
@@ -880,18 +954,23 @@ def _stop_keyword(pattern: Optional[str], series: str) -> Optional[str]:
 
 def stop_decision(series: str, keyword: Optional[str], commits: List[Tuple[str, str, str]]) -> Optional[dict]:
     """The newest commit subject that names the series (else carries its block
-    pattern's word) and quotes Jack with a stop word in the quote."""
+    pattern's word) and quotes Jack with a stop word in the quote: the first
+    quote of a run, or a later one that names the series, or a later one that
+    names no ticker where the commit's own words take the series out."""
     tok = re.compile(rf"(?<![A-Z0-9]){re.escape(series)}(?![A-Z0-9])")
-    tries = [("names it", tok.search)]
+    itself = re.compile(rf"(?<![A-Z0-9]){re.escape(series)}(?![A-Z0-9-])")   # the series, not an event of it
+    tries = [("names it", tok.search, itself.search)]
     if keyword:
-        tries.append((f"its block's word {keyword}", lambda s: keyword in s))
-    for how, hit in tries:
+        tries.append((f"its block's word {keyword}", lambda s: keyword in s, lambda s: keyword in s))
+    for how, hit, own in tries:
         for sha, d, subj in commits:
             if not hit(subj):
                 continue
-            for m in _JACK_QUOTE.finditer(subj):
-                if _STOP_WORDS.search(m.group(2)):
-                    return {"sha": sha, "date": d, "said": m.group(1), "quote": m.group(2)[:160], "how": how}
+            for said, q, k in jack_quotes(subj):
+                if not _STOP_WORDS.search(q):
+                    continue
+                if k == 0 or hit(q) or (not _TICKER.search(q) and _says_out(subj, own)):
+                    return {"sha": sha, "date": d, "said": said, "quote": q[:160], "how": how}
     return None
 
 
