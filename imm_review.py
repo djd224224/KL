@@ -8199,6 +8199,89 @@ def email_flags(day: date, em: Optional[dict]) -> List[dict]:
     return out
 
 
+# The weekly clock-shift test sweep (clock_sweep/sweep.py, 2026-12-06).
+# It runs every test module by name with the box's clock moved +7, +14 and +35 days,
+# and writes moat/clock_sweep.json. These are section 0 flags:
+# - a date bomb it confirmed: a test that passes today and fails once the date moves;
+# - tests red on main today, from a plain run;
+# - a sweep that stopped or went stale.
+# With no report there is no flag: the weekly task waits on Jack's yes.
+# IMM_REVIEW_CLOCK_SWEEP=0 turns it off.
+CLOCK_SWEEP_FILE = "clock_sweep.json"
+CLOCK_SWEEP_STALE_DAYS = 9          # weekly, plus two days' slack
+CLOCK_BOMB_P1_DAYS = 7              # a bomb that trips within this many days (or has tripped) is P1
+_CLOCK_SWEEP_HOW = ("Run it by hand with `python -m clock_sweep.sweep run` (task \"KL clock-sweep\", "
+                    "Sundays 22:00 ET, register_clock_sweep.ps1); its last report: "
+                    "`python -m clock_sweep.sweep show`")
+
+
+def _utc_ts(v) -> Optional[float]:
+    try:
+        return datetime.strptime(str(v), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def clock_sweep_flags(day: date, rep: Optional[dict] = None, now: Optional[float] = None) -> List[dict]:
+    """Section 0 flags from the last clock-shift sweep's report (moat/clock_sweep.json)."""
+    if os.environ.get("IMM_REVIEW_CLOCK_SWEEP", "1").strip() == "0":
+        return []
+    if rep is None:
+        rep = _load_json(os.path.join(MOAT_DIR, CLOCK_SWEEP_FILE), None)
+    if not isinstance(rep, dict) or not rep.get("run_id"):
+        return []
+    now = time.time() if now is None else now
+    run = str(rep.get("run_id"))[:8]
+    sha = str(rep.get("sha") or "")[:10]
+    out: List[dict] = []
+    ended = _utc_ts(rep.get("ended_at"))
+    age = (now - ended) / 86400.0 if ended else None
+    if age is None or age > CLOCK_SWEEP_STALE_DAYS:
+        out.append(_flag("ops:clock-sweep-stale", "ops", "P2",
+                         "The weekly clock-shift test sweep has not finished in "
+                         + (f"{age:.0f} days" if age is not None else "any readable run"),
+                         "It runs every test module by name with the box's clock moved +7, +14 and +35 days, so a "
+                         "date bomb shows a week or more before it goes red. Check the task (is it registered? "
+                         "its last result) and run-logs\\clock-sweep\\sweep-task.log. " + _CLOCK_SWEEP_HOW + ".",
+                         [f"last report: run {rep.get('run_id')} ended {rep.get('ended_at')} ({rep.get('status')})"]))
+    elif rep.get("status") != "complete":
+        err = str(rep.get("error") or "").strip().splitlines()
+        why = rep.get("stop_reason") or (_one_line(err[-1], 160) if err else "no reason recorded")
+        out.append(_flag(f"ops:clock-sweep-{_slug(str(rep.get('status')))}-{run}", "ops", "P2",
+                         f"The clock-shift test sweep of {run} {rep.get('status')}: {why}",
+                         f"{rep.get('modules_done', 0)} of {rep.get('modules_total', 0)} test modules ran. A stop "
+                         "between runs is the STOP file (run-logs\\clock-sweep\\STOP), free RAM under the floor for "
+                         "30 min, or another test_incentive_mm run for an hour; a failure's error is in the report. "
+                         + _CLOCK_SWEEP_HOW + ".",
+                         [rep.get("summary") or ""]))
+    for b in rep.get("bombs") or []:
+        tid = str(b.get("test") or "?")
+        by = _utc_ts(b.get("trips_by"))
+        days = (by - now) / 86400.0 if by is not None else None
+        sev = "P1" if days is None or days <= CLOCK_BOMB_P1_DAYS else "P2"
+        when = f"between {str(b.get('trips_after') or '?')[:16]} and {str(b.get('trips_by') or '?')[:16]} UTC"
+        title = f"Date bomb: {tid} " + (f"is red now (it tripped {when})" if days is not None and days <= 0
+                                        else f"goes red {when}")
+        fails = ", ".join(f"+{_f(s):g}d" for s in (b.get("fails_at") or [b.get("first_fail_shift")]))
+        out.append(_flag(f"tests:clock-bomb-{_slug(tid)[:40]}-{hashlib.sha1(tid.encode()).hexdigest()[:6]}",
+                         "bug", sev, title,
+                         f"It passes at today's date and fails once the box's clock moves past a date its test or "
+                         f"code holds; the clock-shift sweep saw it fail twice (run {rep.get('run_id')} at {sha}). "
+                         "If the code is right, pin the test's clock (test_incentive_mm's pin_imm_clock); if it "
+                         "breaks as time passes, fix the code. Re-check: `python -m clock_sweep.sweep bisect "
+                         f"{tid} {_f(b.get('last_pass_shift')):g} {_f(b.get('first_fail_shift'), 35.0):g}`.",
+                         [x for x in (_one_line(b.get("detail") or "", 200),
+                                      f"passes at +{_f(b.get('last_pass_shift')):g}d; fails at {fails}") if x]))
+    red = rep.get("red_today") or []
+    if red:
+        out.append(_flag(f"tests:red-on-main-{run}", "bug", "P2",
+                         f"{len(red)} test(s) fail on main at today's date (the clock-shift sweep's plain runs, {run})",
+                         "A plain run (no harness, today's date) fails these, so they block any commit gated on "
+                         "their module's exit code. Each needs an owner: fix it, or name the commit that broke it.",
+                         [_one_line(f"{x.get('test')}: {x.get('detail') or ''}", 200) for x in red]))
+    return out
+
+
 def sec_flags(day: date, ev: dict) -> dict:
     sy = ev.get("system") or {}
     raw = sy.get("incidents_raw") or {}
@@ -8219,6 +8302,12 @@ def sec_flags(day: date, ev: dict) -> dict:
     except Exception as x:              # noqa: BLE001 -- one bad pass never costs section 0 its other flags
         flags.append(_flag("ops:email-pass-failed", "ops", "P2", "The day's email flags failed to build",
                            _EMAIL.sub("<account>", f"{type(x).__name__}: {x}")[:300], []))
+    try:                                             # the weekly clock-shift test sweep
+        flags += clock_sweep_flags(day)
+    except Exception as x:              # noqa: BLE001
+        flags.append(_flag("ops:clock-sweep-read-failed", "ops", "P2",
+                           "The clock-shift sweep's report could not be read",
+                           f"{type(x).__name__}: {x}"[:300], []))
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     flags.sort(key=lambda f: (order.get(f["severity"], 9), f["kind"] != "incident"))
     return {"flags": flags, "fixture_hits": hits, "incident_lines": len(lines),
@@ -8235,8 +8324,8 @@ def _ev_flags(ev: dict, a) -> None:
         return
     flags = fl.get("flags") or []
     if not flags:
-        a("None: no switch flip, HALT file, wave-list collapse, test rows in the live sinks, incident note or "
-          "uncommitted code.")
+        a("None: no switch flip, HALT file, wave-list collapse, test rows in the live sinks, incident note, "
+          "uncommitted code or clock-shift sweep finding.")
         return
     a("Every flag below gets a finding in findings.json under EXACTLY its fingerprint (an FYI, a decision, or a "
       "closure saying why it is not one). The email lists every flag and marks the ones the review did not raise.")
