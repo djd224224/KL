@@ -1726,6 +1726,42 @@ CONC_EVENT_BASE = 1000.0          # the launcher's IMM_MAX_EVENT, before any fam
 CONC_ONE_WAY = 0.8                # the day's fills on one side ...
 CONC_MIN_CTS = 500.0              # ... on at least this many contracts
 CONC_SHOW = 15
+# R-261129-05: monthly rain built a large book one way on the last day its pool paid, and
+# no section said the program was ending. Each flagged event now shows its program's
+# days left (the latest period end among its markets in Kalshi's program list, from the
+# end of the review day) and how many of its markets' programs had ended by then; a
+# flagged event whose program ends within CONC_END_DAYS of the day's end, or ended in
+# the day, is BUILDING INTO A PROGRAM END: its inventory outlives the pool that paid for it.
+# A rolling program (CONC_ROLLING+ periods back to back) is listed only a period or two
+# ahead and renews (12/06: all three such rows were daily or weekly rolls listed 2 days
+# out), so it counts only once its list ends inside the day: by the list's write, 8 hours
+# later, a renewal would be listed.
+CONC_END_DAYS = 2.0
+CONC_END_FLAG = "BUILDING INTO A PROGRAM END"
+CONC_ROLLING = 3                  # this many periods back to back: a rolling program that may renew
+CONC_ROLL_GAP_S = 3600.0          # a gap up to this long still counts as back to back
+
+
+def event_program(day_end: float, markets: Optional[Dict[str, list]]) -> dict:
+    """An event's program as of `day_end`, from its markets' periods
+    (program_events): days left to the latest period end (negative once it
+    ended), the markets with a program and those whose last period ended by
+    then, and the run of back-to-back periods that ends the market lasting
+    longest ("rolling" from CONC_ROLLING of them)."""
+    ends = {t: max(b for _a, b in ps) for t, ps in (markets or {}).items() if ps}
+    if not ends:
+        return {"markets": 0}
+    last = max(ends, key=lambda t: (ends[t], t))
+    end = ends[last]
+    ps = sorted(markets[last])
+    run = 1
+    for (_a0, b0), (a1, _b1) in zip(reversed(ps[:-1]), reversed(ps[1:])):
+        if abs(a1 - b0) > CONC_ROLL_GAP_S:
+            break
+        run += 1
+    return {"markets": len(ends), "ended": sum(1 for b in ends.values() if b <= day_end),
+            "end": end, "end_et": et_str(end), "days_left": round((end - day_end) / 86400.0, 2),
+            "rolling": run if run >= CONC_ROLLING else None}
 
 
 def sec_concentration(day: date) -> dict:
@@ -1794,8 +1830,26 @@ def sec_concentration(day: date) -> dict:
         if x["net"] or traded:
             rows.append(x)
     flagged = [x for x in rows if x["flag"]]
-    # a one-way build inside a paying program first, then by money at cost
-    flagged.sort(key=lambda x: (not x["paying"], not any("%" in w for w in x["flag"]), -x["cost"]))
+    # each flagged event's program: days left from the day's end, markets ended (R-261129-05)
+    prog_err = None
+    if flagged:
+        try:
+            pe = program_events({x["event"] for x in flagged}, {x["series"] for x in flagged})
+        except Exception as e:  # noqa: BLE001 -- the columns read n/a, never the section
+            pe = {"error": f"{type(e).__name__}: {e}"}
+        prog_err = pe.get("error")
+        day_end = et_bounds(day)[1]
+        for x in flagged:
+            p = {"error": prog_err} if prog_err else event_program(day_end, (pe.get("events") or {}).get(x["event"]))
+            x["program"] = p
+            dl = p.get("days_left")
+            x["end_flag"] = dl is not None and -1.0 < dl <= (0.0 if p.get("rolling") else CONC_END_DAYS)
+            if x["end_flag"]:
+                x["flag"].insert(0, CONC_END_FLAG)
+    # a build into a program's end first (never cut by CONC_SHOW), then a one-way build
+    # inside a paying program, then by money at cost
+    flagged.sort(key=lambda x: (not x.get("end_flag"), not x["paying"], not any("%" in w for w in x["flag"]),
+                                -x["cost"]))
     fam: Dict[str, dict] = {}
     for x in flagged:
         a = fam.setdefault(x["family"], {"events": 0, "net": 0.0, "cost": 0.0, "unrealized": 0.0})
@@ -1810,6 +1864,7 @@ def sec_concentration(day: date) -> dict:
             "past_base_paying": sum(1 for x in rows if abs(x["net"]) > CONC_EVENT_BASE and x["paying"]),
             "one_way": sum(1 for x in rows if any("%" in w for w in x["flag"])),
             "flagged": len(flagged), "by_family": dict(sorted(fam.items(), key=lambda kv: kv[1]["unrealized"])),
+            "into_end": sum(1 for x in flagged if x.get("end_flag")), "programs_error": prog_err,
             "rows": flagged[:CONC_SHOW]}
 
 
@@ -1831,16 +1886,38 @@ def _ev_concentration(ev: dict, a) -> None:
     if not rows:
         a("- none flagged")
         return
+    a(f"Program left: from the end of the review day to the latest period end among the event's markets in "
+      f"Kalshi's program list (reward_programs.json) [M]; rolling: {CONC_ROLLING}+ periods back to back, listed a "
+      f"period or two ahead as it renews. Ended: its markets whose program had ended by then. **{CONC_END_FLAG}** "
+      f"({cc.get('into_end', 0)} today): a flagged event whose program ends within {CONC_END_DAYS:g} days of the "
+      "day's end or ended in it (a rolling one: whose list ends inside the day, so it did not renew), so the "
+      "inventory outlives the pool that paid for it (R-261129-05): say what holds it after the program and what it "
+      "costs to carry or unwind."
+      + (f" The program list did not read ({cc['programs_error']}): the two columns read n/a."
+         if cc.get("programs_error") else ""))
     fam = cc.get("by_family") or {}
     if fam:
         a("By family: " + "; ".join(f"{k} {v['events']} events, net {v['net']:+,} ct, {usd0(v['cost'], False)} at "
                                      f"cost, {usd(v['unrealized'])} unrealized" for k, v in fam.items()))
-    a("| Event | Pays | Net | Gross | Strikes | At cost | Unrealized | Day bought / sold | Flag |")
-    a("|---|---|---:|---:|---:|---:|---:|---:|---|")
+    a("| Event | Pays | Program left | Ended | Net | Gross | Strikes | At cost | Unrealized | Day bought / sold | Flag |")
+    a("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
     for x in rows:
-        a(f"| {x['event']} | {'yes' if x['paying'] else 'no'} | {x['net']:+,.0f} | {x['gross']:,.0f} | "
-          f"{x['strikes']} | {usd0(x['cost'], False)} | {usd(x['unrealized'])} | "
+        left, ended = _conc_program_cells(x.get("program"))
+        a(f"| {x['event']} | {'yes' if x['paying'] else 'no'} | {left} | {ended} | {x['net']:+,.0f} | "
+          f"{x['gross']:,.0f} | {x['strikes']} | {usd0(x['cost'], False)} | {usd(x['unrealized'])} | "
           f"{x['bought']:,.0f} / {x['sold']:,.0f} | {', '.join(x['flag'])} |")
+
+
+def _conc_program_cells(p: Optional[dict]) -> Tuple[str, str]:
+    """Section 2b's Program left and Ended cells (event_program)."""
+    if not p or p.get("error"):
+        return "n/a", "n/a"
+    if not p.get("markets"):
+        return "no program", "-"
+    dl = _f(p.get("days_left"))
+    left = (f"{dl:.1f} d" if dl >= 0 else f"ended {p.get('end_et')}") + (
+        f" (rolling x{p['rolling']})" if p.get("rolling") else "")
+    return left, f"{p.get('ended', 0)} of {p['markets']}"
 
 
 def sec_adverse(day: date) -> dict:
@@ -9602,6 +9679,79 @@ def program_periods(rec: dict) -> Iterable[Tuple[float, float, float]]:
         yield a_, b_, usd_
 
 
+def _read_programs(path: str, pool: bool = True, events: Optional[set] = None,
+                   series: Optional[set] = None) -> dict:
+    """One streamed pass over reward_programs.json (stream_programs): the pool
+    by UTC day when `pool`, and, for the events in `events` (their markets
+    found by series prefix, then event_of), each market's periods:
+    {"events": {event: {ticker: [(start, end), ...]}}}. {"error": ...} when
+    the file cannot be read."""
+    t0 = time.time()
+    full: Dict[int, float] = defaultdict(float)
+    nper = [0]
+    want = set(events or ())
+    pre = set(series or ()) | {e.split("-", 1)[0] for e in want}
+    found: Dict[str, Dict[str, list]] = {}
+
+    def on(t: str, rec: dict) -> None:
+        ps = None
+        if pool:
+            ps = list(program_periods(rec))
+            for a_, b_, usd_ in ps:
+                nper[0] += 1
+                ln = b_ - a_
+                k = int(a_ // 86400)
+                while k * 86400 < b_:
+                    ov = min((k + 1) * 86400, b_) - max(k * 86400, a_)
+                    if ov > 0:
+                        full[k] += usd_ * ov / ln
+                    k += 1
+        if pre and t.split("-", 1)[0] in pre:
+            e = event_of(t)
+            if e in want:
+                if ps is None:
+                    ps = list(program_periods(rec))
+                found.setdefault(e, {})[t] = [(a_, b_) for a_, b_, _u in ps]
+
+    try:
+        n, bad = stream_programs(path, on)
+    except (OSError, ValueError) as e:
+        return {"error": f"reward_programs.json unreadable: {type(e).__name__}: {e}"}
+    if not n:
+        return {"error": "reward_programs.json: no program record read"}
+    out = {"records": n, "bad": bad, "secs": round(time.time() - t0, 1), "events": found,
+           "at": os.path.getmtime(path) if os.path.exists(path) else None}
+    if pool:
+        out["periods"] = nper[0]
+        out["days"] = {datetime.fromtimestamp(k * 86400, timezone.utc).date().isoformat(): round(v, 4)
+                       for k, v in sorted(full.items())}
+    return out
+
+
+def _pool_had(path: str, sig: str) -> Optional[dict]:
+    """The pool of this very file, from the process memo or the disk cache."""
+    key = (path, sig)
+    if key in _POOL_MEMO:
+        return _POOL_MEMO[key]
+    c = _load_json(os.path.join(REVIEW_DIR, "pool_cache.json"), None)
+    if isinstance(c, dict) and c.get("sig") == sig and c.get("method") == POOL_METHOD \
+            and isinstance(c.get("days"), dict):
+        _POOL_MEMO[key] = dict(c, cached=True)
+        return _POOL_MEMO[key]
+    return None
+
+
+def _pool_keep(path: str, sig: str, res: dict) -> dict:
+    out = {"sig": sig, "method": POOL_METHOD, "records": res["records"], "periods": res.get("periods"),
+           "bad": res["bad"], "at": res.get("at"), "secs": res["secs"], "days": res["days"]}
+    try:
+        _write_json(os.path.join(REVIEW_DIR, "pool_cache.json"), out)
+    except OSError:
+        pass
+    _POOL_MEMO[(path, sig)] = dict(out, cached=False)
+    return _POOL_MEMO[(path, sig)]
+
+
 def programs_pass() -> dict:
     """Kalshi's whole reward pool by UTC day, from every program in
     reward_programs.json: {"days": {iso: $}, "records", "periods", "bad", "at"
@@ -9612,48 +9762,29 @@ def programs_pass() -> dict:
     sig = _file_sig(path)
     if sig is None:
         return {"error": "reward_programs.json is missing"}
-    key = (path, sig)
-    if key in _POOL_MEMO:
-        return _POOL_MEMO[key]
-    cache_path = os.path.join(REVIEW_DIR, "pool_cache.json")
-    c = _load_json(cache_path, None)
-    if isinstance(c, dict) and c.get("sig") == sig and c.get("method") == POOL_METHOD \
-            and isinstance(c.get("days"), dict):
-        out = dict(c, cached=True)
-        _POOL_MEMO[key] = out
-        return out
-    t0 = time.time()
-    full: Dict[int, float] = defaultdict(float)
-    nper = [0]
+    had = _pool_had(path, sig)
+    if had is not None:
+        return had
+    res = _read_programs(path, pool=True)
+    return res if res.get("error") else _pool_keep(path, sig, res)
 
-    def on(_t: str, rec: dict) -> None:
-        for a_, b_, usd_ in program_periods(rec):
-            nper[0] += 1
-            ln = b_ - a_
-            k = int(a_ // 86400)
-            while k * 86400 < b_:
-                ov = min((k + 1) * 86400, b_) - max(k * 86400, a_)
-                if ov > 0:
-                    full[k] += usd_ * ov / ln
-                k += 1
 
-    try:
-        n, bad = stream_programs(path, on)
-    except (OSError, ValueError) as e:
-        return {"error": f"reward_programs.json unreadable: {type(e).__name__}: {e}"}
-    if not n:
-        return {"error": "reward_programs.json: no program record read"}
-    out = {"sig": sig, "method": POOL_METHOD, "records": n, "periods": nper[0], "bad": bad,
-           "at": os.path.getmtime(path) if os.path.exists(path) else None, "secs": round(time.time() - t0, 1),
-           "days": {datetime.fromtimestamp(k * 86400, timezone.utc).date().isoformat(): round(v, 4)
-                    for k, v in sorted(full.items())}}
-    try:
-        _write_json(cache_path, out)
-    except OSError:
-        pass
-    out = dict(out, cached=False)
-    _POOL_MEMO[key] = out
-    return out
+def program_events(events: set, series: Optional[set] = None) -> dict:
+    """Each wanted event's markets' program periods ({"events": {event:
+    {ticker: [(start, end), ...]}}, "at": the file's write time}), read in the
+    pass that also fills the pool's memo and cache when they are cold, so a
+    collect reads the ~90 MB once (section 2b first, then 0b)."""
+    path = programs_path()
+    sig = _file_sig(path)
+    if sig is None:
+        return {"error": "reward_programs.json is missing"}
+    had = _pool_had(path, sig)
+    res = _read_programs(path, pool=had is None, events=events, series=series)
+    if res.get("error"):
+        return res
+    if had is None:
+        _pool_keep(path, sig, res)
+    return {"events": res["events"], "at": res.get("at"), "records": res["records"], "secs": res["secs"]}
 
 
 def credit_days() -> dict:

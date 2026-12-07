@@ -3448,10 +3448,93 @@ class ConcentrationTests(Base):
         rv._ev_concentration({"concentration": cc}, L.append)
         md = "\n".join(L)
         self.assertIn("## 2b. Concentration", md)
-        self.assertIn("| KXRAINLAXM-26DEC | yes | -1,611 | 1,611 | 2 | $1,330 | -$68.22 | 0 / 1,611 | past 1,000 net, 100% sold |", md)
+        self.assertIn("| KXRAINLAXM-26DEC | yes | n/a | n/a | -1,611 | 1,611 | 2 | $1,330 | -$68.22 | 0 / 1,611 | "
+                      "past 1,000 net, 100% sold |", md)          # no program list on file: n/a, never a failure
+        self.assertIn("The program list did not read (reward_programs.json is missing)", md)
         with mock.patch.dict(os.environ, {"IMM_REVIEW_CONCENTRATION": "0"}), \
                 mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
             self.assertNotIn("concentration", rv.collect(DAY, bootstrap_days=0, only=["concentration"]))
+
+    def test_days_left_and_ended_beside_each_flagged_event_and_a_build_into_a_program_end(self):
+        """R-261129-05: monthly rain built one way on its pool's last day; nothing said the pool was ending."""
+        snap = [{"ts": "2026-11-25T09:00:00+00:00", "ticker": t, "series": t.split("-")[0], "pos": pos,
+                 "avg_cents": avg, "mark_cents": avg, "last_cents": avg}
+                for t, pos, avg in (("KXRAINLAXM-26DEC-3", -1200.0, 20.0), ("KXRAINLAXM-26DEC-4", -411.0, 10.0),
+                                    ("KXFAR-26-A", 1500.0, 40.0), ("KXROLL-26-A", 600.0, 50.0),
+                                    ("KXROLLEND-26-A", 1200.0, 50.0),
+                                    ("KXOLD-26-A", -1200.0, 30.0), ("KXNONE-1-A", 1100.0, 50.0))]
+        self.jsonl("marks_2026-11-25.jsonl", snap)
+        u = DAY.isoformat()
+        os.makedirs(os.path.dirname(rv.hourly_path(u)), exist_ok=True)
+        with open(rv.hourly_path(u), "w", encoding="utf-8", newline="") as fh:
+            fh.write("series,hour,rew,pool,rest_h,mkt_h,hour_mult\nKXRAINLAXM,9,1,40,100,1,1\n")
+        fills = [{"ts": _ts(DAY, 10), "fill_id": f"f{i}", "ticker": t, "series": t.split("-")[0],
+                  "event_ticker": t.rsplit("-", 1)[0], "our_book_side": side, "yes_price_cents": 20.0,
+                  "count": n, "is_taker": False, "is_pad": False}
+                 for i, (t, side, n) in enumerate((("KXRAINLAXM-26DEC-3", "ask", 900.0),
+                                                   ("KXRAINLAXM-26DEC-4", "ask", 711.0),
+                                                   ("KXFAR-26-A", "bid", 1500.0), ("KXROLL-26-A", "bid", 600.0)))]
+        for u2 in rv.utc_dates(DAY):
+            self.jsonl(f"fills_{u2}.jsonl", [f for f in fills
+                                             if datetime.fromtimestamp(f["ts"], timezone.utc).date().isoformat() == u2])
+
+        def per(a, b):
+            return [f"2026-{a}:00Z", f"2026-{b}:00Z", False]
+
+        # the review day 11/24 ends 11/25 05:00Z: the LA strike -3's program ended then, -4's runs 1.5 days more
+        self.write("reward_programs.json", json.dumps({
+            "KXRAINLAXM-26DEC-3": {"reward": 10000, "periods": [per("11-23T06:01", "11-25T05:00")]},
+            "KXRAINLAXM-26DEC-4": {"reward": 10000, "periods": [per("11-23T06:01", "11-26T17:00")]},
+            "KXRAINLAXM-26DEC-5": {"reward": 10000, "periods": [per("11-23T06:01", "11-25T05:00")]},  # not held
+            "KXFAR-26-A": {"reward": 10000, "periods": [per("11-01T05:00", "12-25T05:00")]},
+            # a rolling program is listed a period or two ahead as it renews: 1 day left is no end ...
+            "KXROLL-26-A": {"reward": 10000, "periods": [per(f"11-{d:02d}T05:00", f"11-{d + 1:02d}T05:00")
+                                                         for d in range(21, 26)]},
+            # ... but a list that stops at the day's end did not renew
+            "KXROLLEND-26-A": {"reward": 10000, "periods": [per(f"11-{d:02d}T05:00", f"11-{d + 1:02d}T05:00")
+                                                            for d in range(20, 25)]},
+            "KXOLD-26-A": {"reward": 10000, "periods": [per("11-10T05:00", "11-20T05:00")]},
+            "KXOTHER-26-A": {"reward": 10000, "periods": [per("11-10T05:00", "11-25T05:00")]}}))
+        now = datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc).timestamp()
+        with mock.patch.object(rv, "ensure_hourly", return_value={}), mock.patch.object(rv.time, "time", return_value=now):
+            cc = rv.sec_concentration(DAY)
+        self.assertEqual([r["event"] for r in cc["rows"]],
+                         ["KXRAINLAXM-26DEC", "KXROLLEND-26", "KXFAR-26", "KXROLL-26", "KXOLD-26", "KXNONE-1"])
+        self.assertEqual((cc["flagged"], cc["into_end"], cc["programs_error"]), (6, 2, None))
+        la, rend, far, roll, old, none = cc["rows"]
+        self.assertEqual(la["flag"], ["BUILDING INTO A PROGRAM END", "past 1,000 net", "100% sold"])
+        self.assertEqual({k: la["program"][k] for k in ("markets", "ended", "days_left", "rolling")},
+                         {"markets": 3, "ended": 2, "days_left": 1.5, "rolling": None})
+        self.assertEqual((rend["flag"], rend["program"]["days_left"], rend["program"]["rolling"]),
+                         (["BUILDING INTO A PROGRAM END", "past 1,000 net"], 0.0, 5))
+        self.assertEqual((roll["flag"], roll["program"]["days_left"], roll["program"]["rolling"]),
+                         (["100% bought"], 1.0, 5))
+        self.assertEqual((far["flag"], far["program"]["days_left"]), (["past 1,000 net", "100% bought"], 30.0))
+        self.assertEqual((old["flag"], old["program"]["days_left"]), (["past 1,000 net"], -5.0))   # long ended
+        self.assertEqual(none["program"], {"markets": 0})
+        L = []
+        rv._ev_concentration({"concentration": cc}, L.append)
+        md = "\n".join(L)
+        self.assertIn("| Event | Pays | Program left | Ended | Net |", md)
+        self.assertIn("| KXRAINLAXM-26DEC | yes | 1.5 d | 2 of 3 | -1,611 | 1,611 | 2 | $1,330 | +$0.00 | 0 / 1,611 | "
+                      "BUILDING INTO A PROGRAM END, past 1,000 net, 100% sold |", md)
+        self.assertIn("| KXROLLEND-26 | no | 0.0 d (rolling x5) | 1 of 1 | +1,200 |", md)
+        self.assertIn("| KXROLL-26 | no | 1.0 d (rolling x5) | 0 of 1 | +600 |", md)
+        self.assertIn("| KXFAR-26 | no | 30.0 d | 0 of 1 | +1,500 |", md)
+        self.assertIn("| KXOLD-26 | no | ended 11-20 00:00 | 1 of 1 | -1,200 |", md)
+        self.assertIn("| KXNONE-1 | no | no program | - | +1,100 |", md)
+        self.assertIn("**BUILDING INTO A PROGRAM END** (2 today)", md)
+        # a program end never falls off the table: the cut keeps the builds into an end
+        with mock.patch.object(rv, "CONC_SHOW", 2), mock.patch.object(rv, "ensure_hourly", return_value={}), \
+                mock.patch.object(rv.time, "time", return_value=now):
+            self.assertEqual([r["event"] for r in rv.sec_concentration(DAY)["rows"]],
+                             ["KXRAINLAXM-26DEC", "KXROLLEND-26"])
+        # a program list that fails to read leaves n/a cells and the rest of the section
+        with mock.patch.object(rv, "program_events", side_effect=ValueError("bad list")), \
+                mock.patch.object(rv, "ensure_hourly", return_value={}), mock.patch.object(rv.time, "time", return_value=now):
+            cc = rv.sec_concentration(DAY)
+        self.assertEqual((cc["programs_error"], cc["into_end"], cc["rows"][0]["flag"]),
+                         ("ValueError: bad list", 0, ["past 1,000 net", "100% sold"]))
 
 
 class BooksTests(Base):
