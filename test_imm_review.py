@@ -4789,5 +4789,178 @@ class TaxSplitTests(Base):
         self.assertIn("firm", ns)                                           # the rest of 0b stands
 
 
+class PoolShareTests(Base):
+    """Section 0b's pool-share line (R-261206-16): Kalshi's whole reward pool by pool_v2's
+    method, our credits over the same whole weeks, our share now and 4 weeks earlier, and
+    moat/pool_share.csv, a row a day, append-only."""
+    END = date(2026, 12, 10)
+
+    def programs(self, progs, text=None):
+        return self.write("reward_programs.json", text if text is not None else json.dumps(progs))
+
+    def credits(self, rows):
+        return self.write("reward_credits.csv", "credit_date,event_ticker,amount,kind\n"
+                          + "".join(f"{d},{e},{a},{k}\n" for d, e, a, k in rows))
+
+    SMALL = {
+        # $200 over two whole UTC days: $100 a day
+        "KXAAA-26-A": {"start": "2026-11-01T00:00:00Z", "end": "2026-11-03T00:00:00Z", "paid": False,
+                       "reward": 2000000, "periods": [["2026-11-01T00:00:00Z", "2026-11-03T00:00:00Z", False]]},
+        # each period's own reward wins over the program's: $1, then $3
+        "KXBBB-26-B": {"reward": 999, "period_rewards": [10000, 30000],
+                       "periods": [["2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z", True],
+                                   ["2026-11-02T00:00:00Z", "2026-11-03T00:00:00Z", False]]},
+        # 30 minutes counts its $5 in full (no 1-hour clamp)
+        "KXCCC-26-C": {"reward": 50000, "periods": [["2026-11-02T10:00:00Z", "2026-11-02T10:30:00Z", False]]},
+        "KXDDD-26-D": {"reward": 1000000},                                       # no periods: not counted
+        # $24 across UTC midnight: $12 a side
+        "KXEEE-26-E": {"reward": 240000, "periods": [["2026-11-01T12:00:00.000Z", "2026-11-02T12:00:00+00:00", 0]]},
+        "KXFFF-26-F": {"reward": 10000, "periods": [["2026-11-02T05:00:00Z", "2026-11-02T05:00:00Z", False]]},
+        # an offset the fast path does not read: 10:00Z to 11:00Z, $2
+        "KXGGG-26-G": {"reward": 20000, "periods": [["2026-11-02T05:00:00-05:00", "2026-11-02T06:00:00-05:00", 0]]},
+    }
+
+    def test_the_pool_is_pool_v2s_spread_streamed_from_any_chunking(self):
+        self.programs(self.SMALL)
+        pp = rv.programs_pass()
+        self.assertEqual(pp["days"], {"2026-11-01": 113.0, "2026-11-02": 122.0})
+        self.assertEqual((pp["records"], pp["periods"], pp["bad"], pp["cached"]), (7, 6, 0, False))
+        # 64-character chunks cut every record somewhere: the same pool; compact JSON and a bad record too
+        rv._POOL_MEMO.clear()
+        text = json.dumps(self.SMALL, separators=(",", ":"))[:-1] + ',"KXBAD-1-X":{"reward":oops}}'
+        self.programs(None, text=text)
+        with mock.patch.object(rv, "POOL_CHUNK", 64):
+            pp = rv.programs_pass()
+        self.assertEqual(pp["days"], {"2026-11-01": 113.0, "2026-11-02": 122.0})
+        self.assertEqual((pp["records"], pp["bad"]), (7, 1))
+        # a file that is not a program list: an error, never a pool of zero
+        rv._POOL_MEMO.clear()
+        self.programs(None, text="[" + "1," * 400 + "1]")
+        with mock.patch.object(rv, "POOL_CHUNK", 64):
+            self.assertIn("no program record in", rv.programs_pass()["error"])
+        os.remove(rv.programs_path())
+        self.assertEqual(rv.programs_pass(), {"error": "reward_programs.json is missing"})
+
+    def test_the_pass_is_cached_by_the_files_size_and_mtime(self):
+        p = self.programs(self.SMALL)
+        first = rv.programs_pass()
+        rv._POOL_MEMO.clear()                     # a new process: the disk cache answers
+        with mock.patch.object(rv, "stream_programs", side_effect=AssertionError("re-read")):
+            pp = rv.programs_pass()
+        self.assertTrue(pp["cached"])
+        self.assertEqual(pp["days"], first["days"])
+        rv._POOL_MEMO.clear()
+        progs = dict(self.SMALL, **{"KXHHH-26-H": {"reward": 10000,
+                                                    "periods": [["2026-11-03T00:00:00Z", "2026-11-04T00:00:00Z", 0]]}})
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(progs, fh)
+        pp = rv.programs_pass()                   # a new file: read again
+        self.assertFalse(pp["cached"])
+        self.assertEqual(pp["days"]["2026-11-03"], 1.0)
+
+    def book(self):
+        # $1,000 a day over both windows (56 days from 10/14), $500 more over the last 4 weeks
+        self.programs({"KXAAA-26-A": {"reward": 560000000,
+                                      "periods": [["2026-10-14T00:00:00Z", "2026-12-09T00:00:00Z", False]]},
+                       "KXBBB-26-B": {"reward": 140000000,
+                                      "periods": [["2026-11-11T00:00:00Z", "2026-12-09T00:00:00Z", False]]}})
+        self.credits([("2026-10-13", "KXAAA-26", "99", "Liquidity"),       # before both windows
+                      ("2026-10-20", "KXAAA-26", "140", "Liquidity"),
+                      ("2026-11-15", "KXAAA-26", "210", "Liquidity"),
+                      ("2026-12-08", "KXBBB-26", "210", "Liquidity"),
+                      ("2026-12-08", "KXBBB-26", "1000", "Volume")])       # not a liquidity reward
+
+    def test_share_over_whole_weeks_to_the_last_credit_and_four_weeks_earlier(self):
+        self.book()
+        ps = rv.pool_share(self.END, record=False)
+        self.assertEqual((ps["end"], ps["credits_through"], ps["credits_age_days"], ps["credits_from"]),
+                         ("2026-12-08", "2026-12-08", 2, "2026-10-13"))
+        self.assertEqual(ps["now"], {"from": "2026-11-11", "to": "2026-12-08", "pool_usd": 1500.0,
+                                     "credited_usd": 15.0, "share": 0.01, "pool_gaps": 0})
+        self.assertEqual(ps["prior"], {"from": "2026-10-14", "to": "2026-11-10", "pool_usd": 1000.0,
+                                       "credited_usd": 5.0, "share": 0.005, "pool_gaps": 0})
+        self.assertNotIn("recorded", ps)
+        self.assertFalse(os.path.exists(rv.pool_share_path()))
+        L = []
+        rv._ev_pool_share(ps, L.append)
+        self.assertEqual(L, ["- **Our share of Kalshi's reward pool [M]** (4 weeks, 2026-11-11 to 2026-12-08): "
+                             "Kalshi's whole pool $1,500/day, our credits $15/day, share **1.00%**; 4 weeks earlier "
+                             "(2026-10-14 to 2026-11-10) 0.50% of $1,000/day; the weeks end at the last credit on "
+                             "file, 2026-12-08, 2 days before the review day. A row a day in moat/pool_share.csv."])
+        # credits on file only from inside the window, and days the program list does not pay
+        self.credits([("2026-11-20", "KXAAA-26", "28", "Liquidity"), ("2026-12-12", "KXAAA-26", "1", "Liquidity")])
+        ps = rv.pool_share(self.END, record=False)
+        self.assertEqual((ps["end"], ps["credits_age_days"]), ("2026-12-10", -2))
+        self.assertEqual((ps["now"]["pool_gaps"], ps["now"]["credits_partial"], ps["now"]["credited_usd"]),
+                         (2, True, 1.0))
+        L = []
+        rv._ev_pool_share(ps, L.append)
+        self.assertIn("; the program list pays nothing on 2 of the current window's days; the credits on file start "
+                      "2026-11-20, inside the current window (its share reads low); the credits on file start "
+                      "2026-11-20, inside the earlier window (its share reads low).", L[0])
+        self.assertNotIn("the weeks end at the last credit", L[0])
+
+    def test_the_csv_gets_a_row_a_day_appended_and_never_rewritten(self):
+        self.book()
+        self.assertEqual(rv.pool_share(self.END)["recorded"], "appended")
+        p = rv.pool_share_path()
+        with open(p, encoding="utf-8", newline="") as fh:
+            first = fh.read()
+        lines = first.splitlines()
+        self.assertEqual(lines[0], "day,pool_usd,credited_usd,share,source")
+        self.assertTrue(lines[1].startswith("2026-12-10,1500.0,15.0,0.01,2026-11-11..2026-12-08; credits through "
+                                            "2026-12-08; programs 20"), lines[1])
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(rv.pool_share(self.END)["recorded"], "kept")          # a re-run adds nothing
+        self.assertEqual(rv.pool_share(self.END + timedelta(days=1))["recorded"], "appended")
+        with open(p, encoding="utf-8", newline="") as fh:
+            now = fh.read()
+        self.assertTrue(now.startswith(first))                                  # appended, never rewritten
+        self.assertEqual(len(now.splitlines()), 3)
+        # a failed read leaves a row saying why; a re-run that reads adds the numbers; a failed one adds nothing
+        day = self.END + timedelta(days=2)
+        os.remove(os.path.join(self.status, "reward_credits.csv"))
+        ps = rv.pool_share(day)
+        self.assertEqual((ps["error"], ps["recorded"]), ("reward_credits.csv unreadable", "appended"))
+        self.assertEqual(rv.pool_share(day)["recorded"], "kept")
+        self.book()
+        self.assertEqual(rv.pool_share(day)["recorded"], "appended")
+        self.assertEqual(rv.pool_share(day)["recorded"], "kept")
+        rows = rv._read_rows(p)
+        self.assertEqual([(r["day"], r["share"]) for r in rows],
+                         [("2026-12-10", "0.01"), ("2026-12-11", "0.01"), ("2026-12-12", ""),
+                          ("2026-12-12", "0.01")])
+        self.assertEqual(rows[2]["source"], "not read: reward_credits.csv unreadable")
+        # a last row cut short by a crash: the next row starts on a line of its own
+        with open(p, "a", encoding="utf-8", newline="") as fh:
+            fh.write("2026-12-13,1")
+        rv.pool_share(self.END + timedelta(days=4))
+        self.assertEqual([r["day"] for r in rv._read_rows(p)][-2:], ["2026-12-13", "2026-12-14"])
+
+    def test_section_0b_prints_it_before_the_tax_and_the_switch_turns_it_off(self):
+        self.book()
+        ev = {"scorecard": {"30d": {"n": 30, "mean": 10.0, "rew_mean": 20.0, "pnl_mean": -10.0, "max_dd": -5.0,
+                                    "worst": -5.0, "tax": 0.5, "sharpe": 1.0}}}
+        ns = rv.sec_northstar(self.END, ev)
+        self.assertEqual((ns["pool"]["now"]["share"], ns["pool"]["recorded"]), (0.01, "appended"))
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        i = text.index("- **Our share of Kalshi's reward pool [M]** (4 weeks, 2026-11-11 to 2026-12-08)")
+        self.assertLess(text.index("**The IMM, 30 days:**"), i)
+        self.assertLess(i, text.index("**The IMM's trading tax, two ways"))
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_POOL_SHARE": "0"}):
+            ns = rv.sec_northstar(self.END + timedelta(days=1), ev)
+        self.assertNotIn("pool", ns)
+        self.assertIn("tax", ns)
+        self.assertEqual(len(rv._read_rows(rv.pool_share_path())), 1)            # no row while it is off
+        with mock.patch.object(rv, "programs_pass", return_value={"error": "reward_programs.json is missing"}):
+            ns = rv.sec_northstar(self.END, ev)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        self.assertIn("- **Our share of Kalshi's reward pool:** not read (reward_programs.json is missing): a finding "
+                      "of kind data.", "\n".join(L))
+
+
 if __name__ == "__main__":
     unittest.main()

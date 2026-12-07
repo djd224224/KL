@@ -61,6 +61,7 @@ the day's email headers over IMAP, read-only, from the account the alerts go to
 from __future__ import annotations
 
 import argparse
+import calendar
 import csv
 import email
 import email.header
@@ -122,6 +123,7 @@ _SUPPLY_CACHE: dict = {}
 _SUPPLY_BASIS: dict = {}       # day -> "complete" | "capped": how that day's program_history read Kalshi's list
 _BOT_MODULES = None
 _BOOK_MEMO: dict = {}          # sec_books: the config timeline, the wave lists, each day's partition
+_POOL_MEMO: dict = {}          # pool_share: the program list's pass, by the file's size and mtime
 
 
 def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None,
@@ -133,6 +135,7 @@ def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None
     _SUPPLY_CACHE.clear()
     _SUPPLY_BASIS.clear()
     _BOOK_MEMO.clear()
+    _POOL_MEMO.clear()
     _BOT_MODULES = None
     LIVE_REPO =repo or os.environ.get("IMM_REVIEW_REPO") or r"C:\Users\jackd\Documents\KL"
     # Claude Code's project memory for the repo: the notes other sessions write
@@ -8998,6 +9001,10 @@ def sec_northstar(day: date, ev: dict) -> dict:
         if f30 and f30 > 0 and w30.get("mean") is not None:
             imm["share_of_firm_30d"] = round(_f(w30["mean"]) / f30, 3)
         out["imm"] = imm
+    # our share of Kalshi's whole reward pool over whole weeks, and the day's row in
+    # moat/pool_share.csv (R-261206-16); IMM_REVIEW_POOL_SHARE=0 turns it off
+    if os.environ.get("IMM_REVIEW_POOL_SHARE", "1") != "0":
+        out["pool"] = _section("pool_share", pool_share, day)
     # the IMM's trading tax two ways: as measured, and without the losses tagged as
     # incidents (moat/incidents.json); IMM_REVIEW_TAX_SPLIT=0 turns it off
     if os.environ.get("IMM_REVIEW_TAX_SPLIT", "1") != "0":
@@ -9451,6 +9458,277 @@ def incidents_ingest(day: date, entries: list, first_time) -> dict:
     return res
 
 
+# ---------------------------------------------------------------------------
+# 0b. Our share of Kalshi's whole reward pool (R-261206-16, Jack 2026-12-07).
+# The 2x plan rests on two numbers: the trading tax (tax_split, above) and our
+# share of the pool, which nothing read daily (the 12/06 pool_v2 rebuild read
+# it once). Both halves are MEASURED:
+#   - the pool: every program in reward_programs.json (imm_reward_recon's
+#     complete daily read of Kalshi's list), each period's full reward spread
+#     over the UTC days it overlaps in proportion to the overlap -- pool_v2's
+#     method, with no 1-hour clamp: a period under an hour counts in full. A
+#     period's reward is its period_rewards entry, else the program's reward,
+#     in units of 1e-4 $; a program with no periods is not counted;
+#   - our credits: reward_credits.csv's liquidity rows by ET credit date, read
+#     as credit_ledger reads them (Kalshi's statements, pasted by hand);
+#   - over whole weeks: the 4 weeks to the review day or to the last credit on
+#     file, whichever is earlier (so each holds 4 Sunday batches), and the same
+#     4 weeks one window back. Credits trail their periods by about a day.
+# The collect appends the review day's row to moat/pool_share.csv once; the
+# file is append-only and never rewritten. The program list's pass (~10 s over
+# ~90 MB, streamed) is memoised per process and cached on disk by the file's
+# size and mtime. IMM_REVIEW_POOL_SHARE=0 turns it off.
+# ---------------------------------------------------------------------------
+POOL_SHARE_DAYS = 28
+POOL_SHARE_COLS = ["day", "pool_usd", "credited_usd", "share", "source"]
+POOL_METHOD = 1                      # the disk cache's key: bump it when the pool's method changes
+POOL_CHUNK = 4 << 20                 # the streamed read's chunk, in characters
+_PROG_REC = re.compile(r'"([^"\\]+)"\s*:\s*\{([^{}]*)\}')
+_PROG_TS = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:Z|[+-]00:?00)?$")
+
+
+def pool_share_path() -> str:
+    return os.path.join(MOAT_DIR, "pool_share.csv")
+
+
+def programs_path() -> str:
+    return os.path.join(STATUS_DIR, "reward_programs.json")
+
+
+def _prog_epoch(v) -> Optional[float]:
+    """A period bound -> epoch seconds; a fast path for the file's own UTC form."""
+    if isinstance(v, str):
+        m = _PROG_TS.match(v)
+        if m:
+            y, mo, d, h, mi, se, fr = m.groups()
+            return float(calendar.timegm((int(y), int(mo), int(d), int(h), int(mi), int(se)))) + (
+                float(fr) if fr else 0.0)
+    return _ts_of(v)
+
+
+def _file_sig(path: str) -> Optional[str]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
+def stream_programs(path: str, on_record) -> Tuple[int, int]:
+    """Each record of reward_programs.json, streamed. The file is {"TICKER":
+    {...}, ...} (~90 MB) and a record holds no nested object, so a regex over
+    4 MB chunks finds each one whole and json.loads reads it alone: peak memory
+    is a chunk, not the file. Calls on_record(ticker, record); returns (records
+    read, records that did not parse). Raises ValueError when 4 chunks pass
+    with no record (the format changed): the buffer never grows past that."""
+    n = bad = 0
+    buf = ""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        while True:
+            ch = fh.read(POOL_CHUNK)
+            if not ch:
+                break
+            buf += ch
+            last = 0
+            for m in _PROG_REC.finditer(buf):
+                last = m.end()
+                try:
+                    rec = json.loads("{" + m.group(2) + "}")
+                except ValueError:
+                    bad += 1
+                    continue
+                n += 1
+                on_record(m.group(1), rec)
+            buf = buf[last:]
+            if len(buf) > 4 * POOL_CHUNK:
+                raise ValueError(f"{os.path.basename(path)}: no program record in {len(buf):,} characters "
+                                 "(its format changed?)")
+    return n, bad
+
+
+def program_periods(rec: dict) -> Iterable[Tuple[float, float, float]]:
+    """(start, end, reward $) for each period of a program with a reward and a
+    positive length, as pool_v2 reads them: the period's period_rewards entry,
+    else the program's reward, in units of 1e-4 $."""
+    pers = rec.get("periods")
+    if not isinstance(pers, list):
+        return
+    prs = rec.get("period_rewards")
+    prs = prs if isinstance(prs, list) else None
+    for i, p in enumerate(pers):
+        r = prs[i] if prs and i < len(prs) else rec.get("reward")
+        if r is None or not isinstance(p, (list, tuple)) or len(p) < 2:
+            continue
+        try:
+            usd_ = float(r) / 1e4
+        except (TypeError, ValueError):
+            continue
+        a_, b_ = _prog_epoch(p[0]), _prog_epoch(p[1])
+        if a_ is None or b_ is None or not math.isfinite(usd_) or b_ <= a_:
+            continue
+        yield a_, b_, usd_
+
+
+def programs_pass() -> dict:
+    """Kalshi's whole reward pool by UTC day, from every program in
+    reward_programs.json: {"days": {iso: $}, "records", "periods", "bad", "at"
+    (the file's write time), "secs", "cached"}; {"error": ...} when the file is
+    missing or unreadable. Memoised per process; cached on disk
+    (REVIEW_DIR/pool_cache.json) by the file's size and mtime."""
+    path = programs_path()
+    sig = _file_sig(path)
+    if sig is None:
+        return {"error": "reward_programs.json is missing"}
+    key = (path, sig)
+    if key in _POOL_MEMO:
+        return _POOL_MEMO[key]
+    cache_path = os.path.join(REVIEW_DIR, "pool_cache.json")
+    c = _load_json(cache_path, None)
+    if isinstance(c, dict) and c.get("sig") == sig and c.get("method") == POOL_METHOD \
+            and isinstance(c.get("days"), dict):
+        out = dict(c, cached=True)
+        _POOL_MEMO[key] = out
+        return out
+    t0 = time.time()
+    full: Dict[int, float] = defaultdict(float)
+    nper = [0]
+
+    def on(_t: str, rec: dict) -> None:
+        for a_, b_, usd_ in program_periods(rec):
+            nper[0] += 1
+            ln = b_ - a_
+            k = int(a_ // 86400)
+            while k * 86400 < b_:
+                ov = min((k + 1) * 86400, b_) - max(k * 86400, a_)
+                if ov > 0:
+                    full[k] += usd_ * ov / ln
+                k += 1
+
+    try:
+        n, bad = stream_programs(path, on)
+    except (OSError, ValueError) as e:
+        return {"error": f"reward_programs.json unreadable: {type(e).__name__}: {e}"}
+    if not n:
+        return {"error": "reward_programs.json: no program record read"}
+    out = {"sig": sig, "method": POOL_METHOD, "records": n, "periods": nper[0], "bad": bad,
+           "at": os.path.getmtime(path) if os.path.exists(path) else None, "secs": round(time.time() - t0, 1),
+           "days": {datetime.fromtimestamp(k * 86400, timezone.utc).date().isoformat(): round(v, 4)
+                    for k, v in sorted(full.items())}}
+    try:
+        _write_json(cache_path, out)
+    except OSError:
+        pass
+    out = dict(out, cached=False)
+    _POOL_MEMO[key] = out
+    return out
+
+
+def credit_days() -> dict:
+    """reward_credits.csv's liquidity credits by ET credit date, read as
+    credit_ledger reads them: {"days": {iso: $}, "first", "through"} (the
+    first and last credit date on file, any kind), or {"error": ...}."""
+    path = os.path.join(STATUS_DIR, "reward_credits.csv")
+    by_day: Dict[str, float] = defaultdict(float)
+    first = last = None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for r in csv.DictReader(fh):
+                cd = (r.get("credit_date") or "")[:10]
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cd):
+                    continue
+                first = cd if first is None or cd < first else first
+                last = cd if last is None or cd > last else last
+                if (r.get("kind") or "").lower().startswith("liq"):
+                    by_day[cd] += _f(r.get("amount"))
+    except OSError:
+        return {"error": "reward_credits.csv unreadable"}
+    return {"days": dict(by_day), "first": first, "through": last}
+
+
+def _pool_window(pool: Dict[str, float], cred: Dict[str, float], end: date, days: int,
+                 first: Optional[str]) -> dict:
+    isos = [(end - timedelta(days=days - 1 - i)).isoformat() for i in range(days)]
+    p = sum(_f(pool.get(d)) for d in isos)
+    c = sum(_f(cred.get(d)) for d in isos)
+    w = {"from": isos[0], "to": isos[-1], "pool_usd": round(p / days, 2), "credited_usd": round(c / days, 2),
+         "share": round(c / p, 6) if p > 0 else None,
+         "pool_gaps": sum(1 for d in isos if _f(pool.get(d)) <= 0)}
+    if first and isos[0] < first:
+        w["credits_partial"] = True          # the window starts before the first credit on file
+    return w
+
+
+def pool_share(day: date, days: int = POOL_SHARE_DAYS, record: bool = True) -> dict:
+    """Section 0b's pool-share line: Kalshi's whole reward pool in $/day, our
+    credited $/day and our share over the `days` (whole weeks) to the review day
+    or the last credit on file, whichever is earlier ("now"), and the same one
+    window back ("prior"). With record, appends the review day's row to
+    moat/pool_share.csv (pool_share_append)."""
+    out: dict = {"days": days,
+                 "basis": "MEASURED: Kalshi's program list (reward_programs.json; each period's reward spread "
+                          "over the UTC days it covers) and Kalshi's credits to us (reward_credits.csv, "
+                          "liquidity, by ET credit date)"}
+    cr = credit_days()
+    if cr.get("error"):
+        out["error"] = cr["error"]
+    elif not cr.get("through"):
+        out["error"] = "reward_credits.csv holds no credit"
+    else:
+        through = date.fromisoformat(cr["through"])
+        end = min(day, through)
+        out.update({"credits_from": cr.get("first"), "credits_through": cr["through"],
+                    "credits_age_days": (day - through).days, "end": end.isoformat()})
+        pp = programs_pass()
+        if pp.get("error"):
+            out["error"] = pp["error"]
+        else:
+            out["programs"] = {k: pp.get(k) for k in ("records", "periods", "bad", "at", "secs", "cached")}
+            out["now"] = _pool_window(pp["days"], cr["days"], end, days, cr.get("first"))
+            out["prior"] = _pool_window(pp["days"], cr["days"], end - timedelta(days=days), days, cr.get("first"))
+    if record:
+        try:
+            out["recorded"] = pool_share_append(day, out)
+        except OSError as e:
+            out["recorded"] = f"failed: {type(e).__name__}: {e}"
+    return out
+
+
+def pool_share_append(day: date, ps: dict) -> str:
+    """The review day's row in moat/pool_share.csv: appended once, never
+    rewritten. A day that has a row with a share keeps it ("kept"); a day whose
+    only row has none (a failed read) gets one when a re-run reads it, and a
+    failed re-run adds nothing. Returns "appended" or "kept"."""
+    path = pool_share_path()
+    iso = day.isoformat()
+    now = ps.get("now") or {}
+    share = now.get("share")
+    exists = os.path.exists(path) and os.path.getsize(path) > 0
+    mine = [r for r in _read_rows(path) if r.get("day") == iso] if exists else []
+    if any((r.get("share") or "").strip() for r in mine) or (mine and share is None):
+        return "kept"
+    if ps.get("error"):
+        src = f"not read: {ps['error']}"
+    else:
+        at = (ps.get("programs") or {}).get("at")
+        src = (f"{now.get('from')}..{now.get('to')}; credits through {ps.get('credits_through')}; "
+               f"programs {et_str(at, '%Y-%m-%d %H:%M')} ET")
+    row = {"day": iso, "pool_usd": now.get("pool_usd"), "credited_usd": now.get("credited_usd"),
+           "share": share, "source": src.replace(",", ";")}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lead = ""
+    if exists:                       # a row cut short by a crash: start ours on a line of its own
+        with open(path, "rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            lead = "" if fh.read(1) in (b"\n", b"\r") else "\r\n"
+    with open(path, "a", encoding="utf-8", newline="") as fh:
+        fh.write(lead)
+        w = csv.DictWriter(fh, fieldnames=POOL_SHARE_COLS)
+        if not exists:
+            w.writeheader()
+        w.writerow({k: ("" if row.get(k) is None else row.get(k)) for k in POOL_SHARE_COLS})
+    return "appended"
+
+
 def _usd(v, signed: bool = True) -> str:
     """Whole dollars: +$415, -$461; $875 unsigned; n/a for None."""
     if v is None:
@@ -9525,6 +9803,40 @@ def _ev_tax_split(tx: Optional[dict], a) -> None:
             "fills, in a ruled incident's selectors, after its rule went live: the rule did not hold, a finding.")
     elif reg.get("exists"):
         a(f"  - No untagged loss to judge ({bar}).")
+
+
+def _ev_pool_share(ps: Optional[dict], a) -> None:
+    """Section 0b's pool-share line (pool_share): the pool, our credits, our
+    share, and the share one window earlier."""
+    if not ps:
+        return
+    head = "- **Our share of Kalshi's reward pool"
+    if ps.get("error"):
+        a(f"{head}:** not read ({ps['error']}): a finding of kind data.")
+        return
+    now, pr = ps.get("now") or {}, ps.get("prior") or {}
+
+    def pct(v) -> str:
+        return "n/a" if v is None else f"{_f(v) * 100:.2f}%"
+
+    span = _ns_span(ps.get("days") or POOL_SHARE_DAYS)
+    age = int(_f(ps.get("credits_age_days")))
+    notes = []
+    if age > 0:
+        notes.append(f"the weeks end at the last credit on file, {ps.get('credits_through')}, {age} day"
+                     + ("s" if age != 1 else "") + " before the review day"
+                     + (" (paste the newest statements: imm_reward_recon.py --statement)" if age > 3 else ""))
+    for lab, w in (("current", now), ("earlier", pr)):
+        if w.get("pool_gaps"):
+            notes.append(f"the program list pays nothing on {w['pool_gaps']} of the {lab} window's days")
+        if w.get("credits_partial"):
+            notes.append(f"the credits on file start {ps.get('credits_from')}, inside the {lab} window "
+                         "(its share reads low)")
+    a(f"{head} [M]** ({span}, {now.get('from')} to {now.get('to')}): Kalshi's whole pool "
+      f"{_usd(now.get('pool_usd'), False)}/day, our credits {_usd(now.get('credited_usd'), False)}/day, "
+      f"share **{pct(now.get('share'))}**; {span} earlier ({pr.get('from')} to {pr.get('to')}) "
+      f"{pct(pr.get('share'))} of {_usd(pr.get('pool_usd'), False)}/day"
+      + ("; " + "; ".join(notes) if notes else "") + ". A row a day in moat/pool_share.csv.")
 
 
 def _ev_northstar(ev: dict, a) -> None:
@@ -9627,6 +9939,7 @@ def _ev_northstar(ev: dict, a) -> None:
           f"[MOD] + trading {_usd(im.get('pnl_day_30d'))} [M]), max drawdown {_usd(im.get('max_dd_30d'))}"
           + (f"; about {sh * 100:.0f}% of the firm's 30-day profit (the bases differ: its rewards are the bot's "
              "model, the firm's are paid)" if sh is not None else "") + ".")
+    _ev_pool_share(ns.get("pool"), a)
     _ev_tax_split(ns.get("tax"), a)
     sy = ns.get("system") or {}
     if sy:
