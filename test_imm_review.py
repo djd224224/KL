@@ -207,6 +207,25 @@ class AttributionTests(Base):
         self.assertEqual((ch["IMM_X"]["old"], ch["IMM_X"]["new"]), ("1", "2"))
         self.assertEqual((ch["code:T"]["old"], ch["code:T"]["new"]), ("", "+KXC"))
 
+    def test_worst_events_carry_a_tick_and_a_net_inside_it_is_labelled(self):
+        # R-261130-07: 166,940 contracts held at 1c move $166.94 on a 0.1c mark tick
+        self.archive(DAY, {"KXFRENCHPRES-27-X": _row(pnl=-150.0, pos0=166940, pos1=166940, mk0=1, mk1=1),
+                           "KXLOSE-26NOV-T1": _row(rew=1, pnl=-300, pos0=500, pos1=1000, mk1=40)})
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_SIDE_SPLIT": "0"}):
+            at = rv.sec_attribution(DAY)
+        we = {r["event"]: r for r in at["worst_events"]}
+        fr, lo = we["KXFRENCHPRES-27"], we["KXLOSE-26NOV"]
+        self.assertEqual((fr["held"], fr["tick"], fr["within_tick"]), (166940, 166.94, True))
+        self.assertEqual((lo["held"], lo["tick"], lo["within_tick"]), (1000, 1.0, False))  # the larger of start and end
+        L = []
+        rv._ev_attribution({"attribution": at}, L.append)
+        md = "\n".join(L)
+        self.assertIn("- KXFRENCHPRES-27: net -$150.00 (rew +$0.00, trading -$150.00, 0 fills / 0 cts, mark-out to "
+                      "date n/a; 0.1c tick $166.94 on 166,940 held): **WITHIN A TICK**", md)
+        line = next(x for x in L if x.startswith("- KXLOSE-26NOV:"))
+        self.assertIn("0.1c tick $1.00 on 1,000 held)", line)
+        self.assertNotIn("WITHIN A TICK", line)
+
     def test_event_of_prefers_markets_meta(self):
         rv._META = {"KXQ-26-T1.5": {"ev": "KXQ-26"}}
         self.assertEqual(rv.event_of("KXQ-26-T1.5"), "KXQ-26")
@@ -2226,6 +2245,35 @@ class SinceLiveTests(Base):
         self.assertIn(("1 new change(s) losing since live", "amber"),
                       sr.health_checks({"registry": {"since_live": sl}}))
 
+    def test_a_loss_inside_one_tick_is_never_losing(self):
+        # R-261130-07: a change read LOSING on one 0.1c mark move on 166,940 contracts at 1c
+        gr = self.run_it()["rows"][0]
+        self.assertEqual((gr["held"], gr["tick"], gr["within_tick"], gr["flags"]), (595, 0.595, False, ["losing"]))
+        self.archive(DAY, {"KXGR-26X-A": _row(pnl=-150.0, pos0=166940, pos1=166940, mk0=1, mk1=1, rest=4327),
+                           "KXRT-A-1": _row(rew=10, pnl=-30, rest=1000), "KXZZ-B-1": _row(rew=20, pnl=0)})
+        rv._REG_DAYS.clear()
+        sl = self.run_it()
+        gr = [r for r in sl["rows"] if r["keys"] == ["aaa1111", "bbb2222"]][0]
+        self.assertAlmostEqual(gr["net"], -150.0)
+        self.assertEqual((gr["held"], gr["tick"], gr["within_tick"], gr["flags"]), (166940, 166.94, True, []))
+        self.assertEqual(sl["flagged"], 0)
+        L = []
+        rv.render_since_live(sl, L.append)
+        md = "\n".join(L)
+        self.assertIn("-$150.00 (0.1c tick $166.94 on 166,940 held)", md)
+        row = next(x for x in L if x.startswith("| aaa1111, bbb2222 |"))
+        self.assertTrue(row.endswith("| WITHIN A TICK |"), row)
+        self.assertNotIn("LOSING", row)
+        self.assertEqual(sr.render_since_live(sl), "")                 # the email shows flagged rows only
+        self.assertFalse([c for c in sr.health_checks({"registry": {"since_live": sl}})
+                          if "losing since live" in c[0]])
+        # a loss past the tick still flags
+        self.archive(DAY, {"KXGR-26X-A": _row(pnl=-170, pos0=166940, pos1=166940, mk0=1, mk1=1),
+                           "KXRT-A-1": _row(rew=10, pnl=-30, rest=1000), "KXZZ-B-1": _row(rew=20, pnl=0)})
+        rv._REG_DAYS.clear()
+        gr = [r for r in self.run_it()["rows"] if r["keys"] == ["aaa1111", "bbb2222"]][0]
+        self.assertEqual((gr["within_tick"], gr["flags"]), (False, ["losing"]))
+
     def test_off_switch_and_errors_stay_inside_the_section(self):
         L = []
         rv.render_since_live({"error": "boom"}, L.append)
@@ -2796,6 +2844,82 @@ class LimitsAuditTests(Base):
                   "last run 2 min ago", "failed runs in a row 0; open breaches 0, 0 of them confirmed."):
             self.assertIn(s, md)
         self.assertIn("| past_stop / KXA-1 / bid | 3 | 11-24 21:00 | 11-24 21:10 | bid 40 rests past the stop |", md)
+
+    def run_record(self, rows, junk=()):
+        """limits_audit/runs_<UTC day>.jsonl (R-261206-03), by each row's own UTC day; `junk`
+        lines go into the first file as written."""
+        by_day = defaultdict(list)
+        for r in rows:
+            by_day[r["at"][:10]].append(json.dumps(r))
+        for i, (u, ls) in enumerate(sorted(by_day.items())):
+            self.write(f"limits_audit/runs_{u}.jsonl", "".join(x + "\n" for x in (list(junk) if i == 0 else []) + ls))
+
+    def test_each_gap_says_what_the_run_record_holds(self):
+        # R-261206-03: 12/06's 41-minute gap had no record of a run's time or exit
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        self.audit_rows(self.day_rows(), {"last_run": _z(now - 120), "fail_streak": 0, "open": {}})
+        self.pruned_today(now)
+        g0, g1 = _ts(DAY, 20, 0), _ts(DAY, 20, 40)
+
+        def start(t, pid, mb):
+            return {"ev": "start", "at": _z(t), "pid": pid, "avail_mb": mb}
+
+        def end(t, pid, secs, rc, mb=800):
+            return {"ev": "end", "at": _z(t), "pid": pid, "secs": secs, "exit": rc, "avail_mb": mb}
+
+        # no file for the gap's UTC day: said, never guessed
+        la = rv.sec_limits_audit(DAY, now=now)
+        self.assertEqual(la["gaps"][0]["record"], {"record": False, "missing": ["2026-11-25"]})
+        # the box choking: the run before finished; three started and never finished; one finished
+        # with no audit row; the run that ended the gap (a start 5 s before it) is not inside it
+        self.run_record([start(g0 - 305, 90, 950), end(g0 - 270, 90, 35.0, 0),
+                         start(g0 - 5, 101, 900), end(g0 + 25, 101, 30.2, 0),
+                         start(g0 + 300, 201, 150), start(g0 + 600, 202, 120), start(g0 + 900, 203, None),
+                         start(g0 + 1200, 204, 400), end(g0 + 1600, 204, 400.0, 3),
+                         start(g1 - 5, 301, 700), end(g1 + 30, 301, 35.0, 0)],
+                        junk=["not json", "[1, 2]", json.dumps({"ev": "start", "at": _z(g0 + 60)}),
+                              json.dumps({"ev": "other", "at": _z(g0 + 60), "pid": 7}),
+                              json.dumps({"ev": "start", "at": "yesterday", "pid": 8})])
+        la = rv.sec_limits_audit(DAY, now=now)
+        rec = la["gaps"][0]["record"]
+        self.assertEqual(rec["before"], {"at": g0 - 5, "pid": 101, "avail_mb": 900, "end": g0 + 25, "secs": 30.2,
+                                         "exit": 0, "end_avail_mb": 800})
+        self.assertEqual([x["pid"] for x in rec["unfinished"]], [201, 202, 203])
+        self.assertEqual([(x["pid"], x["secs"], x["exit"]) for x in rec["finished"]], [(204, 400.0, 3)])
+        txt = ("the run before it (started 19:59:55 ET, pid 101, 900 MB free) ran 30 s, exit 0; 3 run(s) started, "
+               "never finished (pids 201, 202, 203; free RAM at start 120-150 MB); 1 run(s) started and finished "
+               "with no audit row in the gap (20:20:00 ET, 400 s (6.7 min), exit 3)")
+        self.assertEqual(rv._la_gap_record_text(rec), txt)
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        i = L.index("- gap 11-24 20:00 -> 11-24 20:40 ET: 40.0 min with no run")
+        self.assertEqual(L[i + 1], "  - run record: " + txt)
+        g = {f["fingerprint"]: f for f in rv.limits_audit_flags(DAY, la, {})}["ops:limits-audit-gaps-2026-11-24"]
+        self.assertEqual(g["evidence"], ["11-24 20:00 -> 11-24 20:40 ET (40.0 min): " + txt])
+        # a run held past its slot: the task started nothing behind it
+        self.run_record([start(g0 - 5, 101, 900), end(g0 + 2475, 101, 2480.0, 0)])
+        rec = rv.sec_limits_audit(DAY, now=now)["gaps"][0]["record"]
+        self.assertEqual(rv._la_gap_record_text(rec), "the run before it (started 19:59:55 ET, pid 101, 900 MB free) "
+                                                      "ran 2,480 s (41.3 min), exit 0; the task started no run")
+        # the run before never finished, and a pid that comes back later is another run
+        self.run_record([start(g0 - 5, 101, None), start(g0 + 600, 101, 300), end(g0 + 630, 101, 30.0, 0)])
+        rec = rv.sec_limits_audit(DAY, now=now)["gaps"][0]["record"]
+        self.assertIsNone(rec["before"]["end"])
+        self.assertEqual(rv._la_gap_record_text(rec), "the run before it (started 19:59:55 ET, pid 101) never "
+                                                      "finished; 1 run(s) started and finished with no audit row in "
+                                                      "the gap (20:10:00 ET, 30 s, exit 0)")
+        # an empty file: on record, and nothing in it
+        self.run_record([])
+        self.write("limits_audit/runs_2026-11-25.jsonl", "")
+        rec = rv.sec_limits_audit(DAY, now=now)["gaps"][0]["record"]
+        self.assertEqual(rv._la_gap_record_text(rec), "no run on record before it; the task started no run")
+        # a record that cannot be read is the gap's own line, never the section's
+        with mock.patch.object(rv, "_la_runs_day", side_effect=OSError("disk")):
+            la = rv.sec_limits_audit(DAY, now=now)
+        self.assertEqual(la["gaps"][0]["record"], {"error": "OSError: disk"})
+        self.assertEqual(rv._la_gap_record_text(la["gaps"][0]["record"]), "run record not read (OSError: disk)")
+        self.assertEqual(la["runs"], 65)
 
     def test_a_day_without_a_single_problem_raises_nothing(self):
         s, e = rv.et_bounds(DAY)
@@ -3468,10 +3592,185 @@ class ConcentrationTests(Base):
         rv._ev_concentration({"concentration": cc}, L.append)
         md = "\n".join(L)
         self.assertIn("## 2b. Concentration", md)
-        self.assertIn("| KXRAINLAXM-26DEC | yes | -1,611 | 1,611 | 2 | $1,330 | -$68.22 | 0 / 1,611 | past 1,000 net, 100% sold |", md)
+        self.assertIn("| KXRAINLAXM-26DEC | yes | n/a | n/a | -1,611 | 1,611 | 2 | $1,330 | -$68.22 | 0 / 1,611 | "
+                      "past 1,000 net, 100% sold |", md)          # no program list on file: n/a, never a failure
+        self.assertIn("The program list did not read (reward_programs.json is missing)", md)
         with mock.patch.dict(os.environ, {"IMM_REVIEW_CONCENTRATION": "0"}), \
                 mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
             self.assertNotIn("concentration", rv.collect(DAY, bootstrap_days=0, only=["concentration"]))
+
+    def test_days_left_and_ended_beside_each_flagged_event_and_a_build_into_a_program_end(self):
+        """R-261129-05: monthly rain built one way on its pool's last day; nothing said the pool was ending."""
+        snap = [{"ts": "2026-11-25T09:00:00+00:00", "ticker": t, "series": t.split("-")[0], "pos": pos,
+                 "avg_cents": avg, "mark_cents": avg, "last_cents": avg}
+                for t, pos, avg in (("KXRAINLAXM-26DEC-3", -1200.0, 20.0), ("KXRAINLAXM-26DEC-4", -411.0, 10.0),
+                                    ("KXFAR-26-A", 1500.0, 40.0), ("KXROLL-26-A", 600.0, 50.0),
+                                    ("KXROLLEND-26-A", 1200.0, 50.0),
+                                    ("KXOLD-26-A", -1200.0, 30.0), ("KXNONE-1-A", 1100.0, 50.0))]
+        self.jsonl("marks_2026-11-25.jsonl", snap)
+        u = DAY.isoformat()
+        os.makedirs(os.path.dirname(rv.hourly_path(u)), exist_ok=True)
+        with open(rv.hourly_path(u), "w", encoding="utf-8", newline="") as fh:
+            fh.write("series,hour,rew,pool,rest_h,mkt_h,hour_mult\nKXRAINLAXM,9,1,40,100,1,1\n")
+        fills = [{"ts": _ts(DAY, 10), "fill_id": f"f{i}", "ticker": t, "series": t.split("-")[0],
+                  "event_ticker": t.rsplit("-", 1)[0], "our_book_side": side, "yes_price_cents": 20.0,
+                  "count": n, "is_taker": False, "is_pad": False}
+                 for i, (t, side, n) in enumerate((("KXRAINLAXM-26DEC-3", "ask", 900.0),
+                                                   ("KXRAINLAXM-26DEC-4", "ask", 711.0),
+                                                   ("KXFAR-26-A", "bid", 1500.0), ("KXROLL-26-A", "bid", 600.0)))]
+        for u2 in rv.utc_dates(DAY):
+            self.jsonl(f"fills_{u2}.jsonl", [f for f in fills
+                                             if datetime.fromtimestamp(f["ts"], timezone.utc).date().isoformat() == u2])
+
+        def per(a, b):
+            return [f"2026-{a}:00Z", f"2026-{b}:00Z", False]
+
+        # the review day 11/24 ends 11/25 05:00Z: the LA strike -3's program ended then, -4's runs 1.5 days more
+        self.write("reward_programs.json", json.dumps({
+            "KXRAINLAXM-26DEC-3": {"reward": 10000, "periods": [per("11-23T06:01", "11-25T05:00")]},
+            "KXRAINLAXM-26DEC-4": {"reward": 10000, "periods": [per("11-23T06:01", "11-26T17:00")]},
+            "KXRAINLAXM-26DEC-5": {"reward": 10000, "periods": [per("11-23T06:01", "11-25T05:00")]},  # not held
+            "KXFAR-26-A": {"reward": 10000, "periods": [per("11-01T05:00", "12-25T05:00")]},
+            # a rolling program is listed a period or two ahead as it renews: 1 day left is no end ...
+            "KXROLL-26-A": {"reward": 10000, "periods": [per(f"11-{d:02d}T05:00", f"11-{d + 1:02d}T05:00")
+                                                         for d in range(21, 26)]},
+            # ... but a list that stops at the day's end did not renew
+            "KXROLLEND-26-A": {"reward": 10000, "periods": [per(f"11-{d:02d}T05:00", f"11-{d + 1:02d}T05:00")
+                                                            for d in range(20, 25)]},
+            "KXOLD-26-A": {"reward": 10000, "periods": [per("11-10T05:00", "11-20T05:00")]},
+            "KXOTHER-26-A": {"reward": 10000, "periods": [per("11-10T05:00", "11-25T05:00")]}}))
+        now = datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc).timestamp()
+        with mock.patch.object(rv, "ensure_hourly", return_value={}), mock.patch.object(rv.time, "time", return_value=now):
+            cc = rv.sec_concentration(DAY)
+        self.assertEqual([r["event"] for r in cc["rows"]],
+                         ["KXRAINLAXM-26DEC", "KXROLLEND-26", "KXFAR-26", "KXROLL-26", "KXOLD-26", "KXNONE-1"])
+        self.assertEqual((cc["flagged"], cc["into_end"], cc["programs_error"]), (6, 2, None))
+        la, rend, far, roll, old, none = cc["rows"]
+        self.assertEqual(la["flag"], ["BUILDING INTO A PROGRAM END", "past 1,000 net", "100% sold"])
+        self.assertEqual({k: la["program"][k] for k in ("markets", "ended", "days_left", "rolling")},
+                         {"markets": 3, "ended": 2, "days_left": 1.5, "rolling": None})
+        self.assertEqual((rend["flag"], rend["program"]["days_left"], rend["program"]["rolling"]),
+                         (["BUILDING INTO A PROGRAM END", "past 1,000 net"], 0.0, 5))
+        self.assertEqual((roll["flag"], roll["program"]["days_left"], roll["program"]["rolling"]),
+                         (["100% bought"], 1.0, 5))
+        self.assertEqual((far["flag"], far["program"]["days_left"]), (["past 1,000 net", "100% bought"], 30.0))
+        self.assertEqual((old["flag"], old["program"]["days_left"]), (["past 1,000 net"], -5.0))   # long ended
+        self.assertEqual(none["program"], {"markets": 0})
+        L = []
+        rv._ev_concentration({"concentration": cc}, L.append)
+        md = "\n".join(L)
+        self.assertIn("| Event | Pays | Program left | Ended | Net |", md)
+        self.assertIn("| KXRAINLAXM-26DEC | yes | 1.5 d | 2 of 3 | -1,611 | 1,611 | 2 | $1,330 | +$0.00 | 0 / 1,611 | "
+                      "BUILDING INTO A PROGRAM END, past 1,000 net, 100% sold |", md)
+        self.assertIn("| KXROLLEND-26 | no | 0.0 d (rolling x5) | 1 of 1 | +1,200 |", md)
+        self.assertIn("| KXROLL-26 | no | 1.0 d (rolling x5) | 0 of 1 | +600 |", md)
+        self.assertIn("| KXFAR-26 | no | 30.0 d | 0 of 1 | +1,500 |", md)
+        self.assertIn("| KXOLD-26 | no | ended 11-20 00:00 | 1 of 1 | -1,200 |", md)
+        self.assertIn("| KXNONE-1 | no | no program | - | +1,100 |", md)
+        self.assertIn("**BUILDING INTO A PROGRAM END** (2 today)", md)
+        # a program end never falls off the table: the cut keeps the builds into an end
+        with mock.patch.object(rv, "CONC_SHOW", 2), mock.patch.object(rv, "ensure_hourly", return_value={}), \
+                mock.patch.object(rv.time, "time", return_value=now):
+            self.assertEqual([r["event"] for r in rv.sec_concentration(DAY)["rows"]],
+                             ["KXRAINLAXM-26DEC", "KXROLLEND-26"])
+        # a program list that fails to read leaves n/a cells and the rest of the section
+        with mock.patch.object(rv, "program_events", side_effect=ValueError("bad list")), \
+                mock.patch.object(rv, "ensure_hourly", return_value={}), mock.patch.object(rv.time, "time", return_value=now):
+            cc = rv.sec_concentration(DAY)
+        self.assertEqual((cc["programs_error"], cc["into_end"], cc["rows"][0]["flag"]),
+                         ("ValueError: bad list", 0, ["past 1,000 net", "100% sold"]))
+
+
+class SideSplitTests(Base):
+    """R-261130-06: the pack split losses by family, series and market, never by our bid against
+    our ask, so a one-sided leak took a hand script each time. A fixture whose bids lose and asks earn."""
+    NOW = datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc).timestamp()
+
+    def book(self):
+        for i in range(8):                        # two persistent losers in the day archive
+            self.archive(DAY - timedelta(days=i), {"KXMOON-26-A": _row(rew=1, pnl=-10),
+                                                   "KXTWO-26-A": _row(rew=1, pnl=-5)})
+        early = DAY - timedelta(days=10)
+        fills = [  # (day, hour, ticker, side, price, contracts, taker, pad)
+            (DAY, 10, "KXMOON-26-A", "bid", 60.0, 400.0, False, False),      # settled NO: -$240, mid band
+            (DAY, 11, "KXMOON-26-B", "ask", 30.0, 200.0, False, False),      # held at 20c: +$20, mid band
+            (DAY, 12, "KXMOON-26-A", "bid", 70.0, 50.0, True, False),        # a taker: left out
+            (DAY, 12, "KXMOON-26-B", "ask", 30.0, 10.0, False, True),        # a pad: left out
+            (DAY, 13, "KXMOON-26-C", "bid", 10.0, 25.0, False, False),       # no value now: left out
+            (early, 9, "KXMOON-26-A", "bid", 5.0, 100.0, False, False),      # 10 days back: -$5, the 30 days only
+            (DAY, 14, "KXTWO-26-A", "bid", 50.0, 100.0, False, False)]       # the market's value 30c: -$20
+        rows = [{"ts": _ts(d, h), "fill_id": f"f{i}", "ticker": t, "series": t.split("-")[0],
+                 "event_ticker": t.rsplit("-", 1)[0], "our_book_side": sd, "yes_price_cents": px, "count": n,
+                 "is_taker": tk, "is_pad": pd} for i, (d, h, t, sd, px, n, tk, pd) in enumerate(fills)]
+        by_u = defaultdict(list)
+        for r in rows:
+            by_u[datetime.fromtimestamp(r["ts"], timezone.utc).date().isoformat()].append(r)
+        for u, rr in by_u.items():
+            self.jsonl(f"fills_{u}.jsonl", rr)
+        self.jsonl(f"settlements_{DAY.isoformat()}.jsonl", [{"ticker": "KXMOON-26-A", "result": "no"}])
+        self.jsonl("marks_2026-11-25.jsonl", [{"ts": "2026-11-25T09:00:00+00:00", "ticker": "KXMOON-26-B",
+                                               "series": "KXMOON", "pos": -1500.0, "avg_cents": 30.0,
+                                               "mark_cents": 20.0, "last_cents": 20.0}])
+        rv._META = {"KXTWO-26-A": {"v": 30.0}}
+
+    MOON_30 = {"bid": {"fills": 2, "cts": 500.0, "usd": -245.0, "mid_cts": 400.0, "mid_usd": -240.0, "c": -49.0},
+               "ask": {"fills": 1, "cts": 200.0, "usd": 20.0, "mid_cts": 200.0, "mid_usd": 20.0, "c": 10.0},
+               "apart": {"fills": 2, "cts": 60.0}, "unvalued_cts": 25.0, "loss_share": 1.0, "one_sided": "bid"}
+
+    def test_the_persistent_losers_split_by_our_book_side_over_30_days(self):
+        self.book()
+        with mock.patch.object(rv.time, "time", return_value=self.NOW):
+            at = rv.sec_attribution(DAY)
+        self.assertEqual(at["side_split"], {"days": 30, "from": "2026-10-26", "to": "2026-11-24"})
+        lo = {r["series"]: r for r in at["persistent_losers"]}
+        self.assertEqual(lo["KXMOON"]["sides"], self.MOON_30)
+        two = lo["KXTWO"]["sides"]
+        self.assertEqual((two["bid"]["usd"], two["loss_share"], two["one_sided"]), (-20.0, 1.0, None))  # 100 ct only
+        L = []
+        rv._ev_attribution({"attribution": at}, L.append)
+        text = "\n".join(L)
+        self.assertIn("Fills by our book side, 2026-10-26 to 2026-11-24 (30 days) [M] (R-261130-06)", text)
+        self.assertIn("- KXMOON: bids 500 ct -$245.00 (-49.0c; mid band 400 ct -$240.00); asks 200 ct +$20.00 "
+                      "(+10.0c; mid band 200 ct +$20.00); 2 taker/pad fill(s), 60 ct, left out; 25 ct with no value "
+                      "now, left out. **ONE-SIDED: the bids carry 100% of the loss**.", text)
+        self.assertIn("- KXTWO: bids 100 ct -$20.00 (-20.0c; mid band 100 ct -$20.00); asks none.", text)
+        self.assertLess(text.index("Persistent losers"), text.index("Fills by our book side"))
+
+    def test_the_flagged_events_split_over_a_week_and_the_switch_turns_both_off(self):
+        self.book()
+        with mock.patch.object(rv, "ensure_hourly", return_value={}), \
+                mock.patch.object(rv.time, "time", return_value=self.NOW):
+            cc = rv.sec_concentration(DAY)
+        self.assertEqual(cc["side_split"], {"days": 7, "from": "2026-11-18", "to": "2026-11-24"})
+        x = cc["rows"][0]
+        self.assertEqual((x["event"], x["flag"]), ("KXMOON-26", ["past 1,000 net"]))
+        self.assertEqual((x["sides"]["bid"]["cts"], x["sides"]["bid"]["usd"], x["sides"]["one_sided"]),
+                         (400.0, -240.0, "bid"))                          # the fill 10 days back is out
+        L = []
+        rv._ev_concentration({"concentration": cc}, L.append)
+        text = "\n".join(L)
+        self.assertIn("Fills by our book side, 2026-11-18 to 2026-11-24 (1 week)", text)
+        self.assertIn("- KXMOON-26: bids 400 ct -$240.00 (-60.0c; mid band 400 ct -$240.00); asks 200 ct", text)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_SIDE_SPLIT": "0"}), \
+                mock.patch.object(rv, "ensure_hourly", return_value={}), \
+                mock.patch.object(rv.time, "time", return_value=self.NOW):
+            cc = rv.sec_concentration(DAY)
+            at = rv.sec_attribution(DAY)
+        self.assertEqual((cc["side_split"], "sides" in cc["rows"][0]), (None, False))
+        self.assertNotIn("side_split", at)
+        self.assertTrue(all("sides" not in r for r in at["persistent_losers"]))
+        L = []
+        rv._ev_attribution({"attribution": at}, L.append)
+        rv._ev_concentration({"concentration": cc}, L.append)
+        self.assertNotIn("Fills by our book side", "\n".join(L))
+        # a failed split is a line of its own, never the section
+        with mock.patch.object(rv, "fills_by_side", side_effect=ValueError("bad fills")), \
+                mock.patch.object(rv.time, "time", return_value=self.NOW):
+            at = rv.sec_attribution(DAY)
+        L = []
+        rv._ev_attribution({"attribution": at}, L.append)
+        self.assertIn("Fills by our book side: FAILED (ValueError: bad fills).", "\n".join(L))
+        self.assertEqual(at["persistent_losers"][0]["series"], "KXMOON")
 
 
 class BooksTests(Base):
@@ -3567,6 +3866,36 @@ class BooksTests(Base):
         self.assertIn("net +$17.25: the day's total exactly.", md)
         self.assertIn("| Nights pilot | live |", md)
         self.assertIn("+$3.00 since 11-23", md)
+
+    def test_a_sub_penny_book_shows_its_tick_and_the_cheap_split(self):
+        # R-261130-07: the cheap-side book held 166,940 contracts at about 1c, so a 0.1c re-mark of
+        # the carried inventory is $166.94 -- most of a strategy day that read as a loss
+        rows = dict(self.rows, **{"KXCHEAP-29-A": _row(rew=0.4, pnl=-180.4, cr=-166.94, fills=4, cts=400,
+                                                       pos0=166940, pos1=166940, mk0=1, mk1=1)})
+        self.archive(DAY, rows)
+        bk = self.books()
+        ch = {r["key"]: r for r in bk["strategies"]}["cheap"]["day"]
+        self.assertEqual((ch["net"], ch["held"], ch["tick"], ch["new_fills"]), (-180.0, 166940, 166.94, -13.46))
+        L = []
+        rv._ev_books({"books": bk}, L.append)
+        md = "\n".join(L)
+        row = next(x for x in L if x.startswith("| Cheap-side books |"))
+        self.assertIn("| **-$180.00** | $166.94 on 166,940 held |", row)          # past one tick: not labelled
+        self.assertIn("Cheap-side books, the day split: net -$180.00 = rewards +$0.40 and new fills -$13.46, against "
+                      "carry -$166.94 (the inventory held into the day, re-marked -$166.94 and settled +$0.00); "
+                      "166,940 contracts held, so one 0.1c tick is $166.94.", md)
+        nights = next(x for x in L if x.startswith("| Nights pilot |"))
+        self.assertIn("| none held |", nights)
+        # inside one tick: the row and the split say so
+        rows["KXCHEAP-29-A"] = _row(rew=0.4, pnl=-150.0, cr=-166.94, fills=4, cts=400, pos0=166940, pos1=166940,
+                                    mk0=1, mk1=1)
+        self.archive(DAY, rows)
+        L = []
+        rv._ev_books({"books": self.books()}, L.append)
+        md = "\n".join(L)
+        row = next(x for x in L if x.startswith("| Cheap-side books |"))
+        self.assertIn("| **-$149.60** | $166.94 on 166,940 held **WITHIN A TICK** |", row)
+        self.assertIn("so one 0.1c tick is $166.94: **WITHIN A TICK**.", md)
 
     def test_a_series_past_its_end_falls_to_its_family(self):
         self.config(dict(self.CFG, **{"code:ASTEST_MLB_UNTIL": "2026-11-24 05:00:00+00:00"}))   # ends at the day's start
@@ -4567,6 +4896,65 @@ class TestClockSweepFlags(Base):
         self.assertEqual([(f["fingerprint"], f["title"]) for f in fl if "clock" in f["fingerprint"]],
                          [("ops:clock-sweep-read-failed", "The clock-shift sweep's report could not be read")])
 
+    def write_rep(self, rep):
+        os.makedirs(rv.MOAT_DIR, exist_ok=True)
+        with open(os.path.join(rv.MOAT_DIR, rv.CLOCK_SWEEP_FILE), "w") as fh:
+            fh.write(rep if isinstance(rep, str) else json.dumps(rep))
+
+    HEAD = "Clock-shift test sweep (clock_sweep/sweep.py, R-261206-12): "
+
+    def test_section_6_prints_the_last_sweep_in_one_line_of_counts(self):
+        self.assertEqual(rv.clock_sweep_status(now=self.NOW), {"present": False})
+        self.assertEqual(rv._clock_sweep_line({"present": False}),
+                         self.HEAD + 'no sweep result on file (daily_review/moat/clock_sweep.json; task '
+                                     '"KL clock-sweep", Sundays 22:00 ET)')
+        self.write_rep(self.rep(shifts=[7.0], harness_only=[{"test": "a"}] * 4, unconfirmed=[], incomplete=[]))
+        cs = rv.clock_sweep_status(now=self.NOW)
+        self.assertEqual({k: cs[k] for k in ("present", "run_id", "status", "age_days", "stale", "shifts", "bombs",
+                                             "red_today", "harness_only", "sha", "flags_off")},
+                         {"present": True, "run_id": "20261207T030000Z", "status": "complete", "age_days": 1.2,
+                          "stale": False, "shifts": [7.0], "bombs": 0, "red_today": 0, "harness_only": 4,
+                          "sha": "a" * 10, "flags_off": False})
+        self.assertEqual(rv._clock_sweep_line(cs),
+                         self.HEAD + "last run 20261207T030000Z finished 12-07 00:40 ET (1.2 days before this pack), "
+                                     "complete at aaaaaaaaaa: 194 of 194 modules at +7d; 0 date bomb(s), 0 red today, "
+                                     "0 unconfirmed, 0 incomplete, 4 harness-only.")
+        # counts only: the bomb and the red test stay section 0's flags, named there
+        self.write_rep(self.rep(shifts=[7.0, 14.0], bombs=[self.BOMB], red_today=[{"test": "t", "detail": "x"}]))
+        line = rv._clock_sweep_line(rv.clock_sweep_status(now=self.NOW))
+        self.assertIn("modules at +7d, +14d; 1 date bomb(s), 1 red today,", line)
+        self.assertTrue(line.endswith(". Section 0 flags it."), line)
+        self.assertNotIn("test_x", line)
+        self.write_rep(self.rep(status="stopped", modules_done=12, stop_reason="the STOP file is there (x)",
+                                ended_at="2026-11-25T05:00:00Z"))
+        line = rv._clock_sweep_line(rv.clock_sweep_status(now=self.NOW))
+        self.assertIn("finished 11-25 00:00 ET (13.2 days before this pack), stopped (the STOP file is there (x)) "
+                      "at aaaaaaaaaa: 12 of 194 modules (no shift recorded); 0 date bomb(s),", line)
+        self.assertIn("; **STALE**: past the 9-day bar. Section 0 flags it.", line)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_CLOCK_SWEEP": "0"}):
+            line = rv._clock_sweep_line(rv.clock_sweep_status(now=self.NOW))
+        self.assertTrue(line.endswith("Its section 0 flags are OFF (IMM_REVIEW_CLOCK_SWEEP=0)."), line)
+        self.write_rep("{not json")
+        self.assertEqual(rv.clock_sweep_status(now=self.NOW), {"present": False})
+
+    def test_the_system_section_carries_it_beside_the_retention_line(self):
+        ended = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.write_rep(self.rep(ended_at=ended, shifts=[7.0]))
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system"])
+        self.assertEqual((ev["system"]["clock_sweep"]["present"], ev["system"]["clock_sweep"]["modules_done"]),
+                         (True, 194))
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read().splitlines()
+        i = next(n for n, x in enumerate(md) if x.startswith("Log retention"))
+        self.assertTrue(md[i + 1].startswith(self.HEAD + "last run 20261207T030000Z finished "), md[i + 1])
+        with mock.patch.object(rv, "clock_sweep_status", side_effect=OSError("disk")):
+            with mock.patch.object(rv, "_ps_json", return_value=[]), \
+                    mock.patch.object(rv, "_run", return_value=(0, "")):
+                ev = rv.collect(DAY, bootstrap_days=0, only=["system"])
+        self.assertNotIn("error", ev["system"])                       # never the whole section
+        self.assertEqual(rv._clock_sweep_line(ev["system"]["clock_sweep"]), self.HEAD + "report unreadable (OSError: disk)")
+
 
 class TaxSplitTests(Base):
     """Section 0b's trading tax, two ways: as measured, and without the losses the
@@ -4807,6 +5195,179 @@ class TaxSplitTests(Base):
         self.assertIn("**The IMM's trading tax, two ways:** FAILED (ValueError: boom): a finding of kind review.",
                       "\n".join(L))
         self.assertIn("firm", ns)                                           # the rest of 0b stands
+
+
+class PoolShareTests(Base):
+    """Section 0b's pool-share line (R-261206-16): Kalshi's whole reward pool by pool_v2's
+    method, our credits over the same whole weeks, our share now and 4 weeks earlier, and
+    moat/pool_share.csv, a row a day, append-only."""
+    END = date(2026, 12, 10)
+
+    def programs(self, progs, text=None):
+        return self.write("reward_programs.json", text if text is not None else json.dumps(progs))
+
+    def credits(self, rows):
+        return self.write("reward_credits.csv", "credit_date,event_ticker,amount,kind\n"
+                          + "".join(f"{d},{e},{a},{k}\n" for d, e, a, k in rows))
+
+    SMALL = {
+        # $200 over two whole UTC days: $100 a day
+        "KXAAA-26-A": {"start": "2026-11-01T00:00:00Z", "end": "2026-11-03T00:00:00Z", "paid": False,
+                       "reward": 2000000, "periods": [["2026-11-01T00:00:00Z", "2026-11-03T00:00:00Z", False]]},
+        # each period's own reward wins over the program's: $1, then $3
+        "KXBBB-26-B": {"reward": 999, "period_rewards": [10000, 30000],
+                       "periods": [["2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z", True],
+                                   ["2026-11-02T00:00:00Z", "2026-11-03T00:00:00Z", False]]},
+        # 30 minutes counts its $5 in full (no 1-hour clamp)
+        "KXCCC-26-C": {"reward": 50000, "periods": [["2026-11-02T10:00:00Z", "2026-11-02T10:30:00Z", False]]},
+        "KXDDD-26-D": {"reward": 1000000},                                       # no periods: not counted
+        # $24 across UTC midnight: $12 a side
+        "KXEEE-26-E": {"reward": 240000, "periods": [["2026-11-01T12:00:00.000Z", "2026-11-02T12:00:00+00:00", 0]]},
+        "KXFFF-26-F": {"reward": 10000, "periods": [["2026-11-02T05:00:00Z", "2026-11-02T05:00:00Z", False]]},
+        # an offset the fast path does not read: 10:00Z to 11:00Z, $2
+        "KXGGG-26-G": {"reward": 20000, "periods": [["2026-11-02T05:00:00-05:00", "2026-11-02T06:00:00-05:00", 0]]},
+    }
+
+    def test_the_pool_is_pool_v2s_spread_streamed_from_any_chunking(self):
+        self.programs(self.SMALL)
+        pp = rv.programs_pass()
+        self.assertEqual(pp["days"], {"2026-11-01": 113.0, "2026-11-02": 122.0})
+        self.assertEqual((pp["records"], pp["periods"], pp["bad"], pp["cached"]), (7, 6, 0, False))
+        # 64-character chunks cut every record somewhere: the same pool; compact JSON and a bad record too
+        rv._POOL_MEMO.clear()
+        text = json.dumps(self.SMALL, separators=(",", ":"))[:-1] + ',"KXBAD-1-X":{"reward":oops}}'
+        self.programs(None, text=text)
+        with mock.patch.object(rv, "POOL_CHUNK", 64):
+            pp = rv.programs_pass()
+        self.assertEqual(pp["days"], {"2026-11-01": 113.0, "2026-11-02": 122.0})
+        self.assertEqual((pp["records"], pp["bad"]), (7, 1))
+        # a file that is not a program list: an error, never a pool of zero
+        rv._POOL_MEMO.clear()
+        self.programs(None, text="[" + "1," * 400 + "1]")
+        with mock.patch.object(rv, "POOL_CHUNK", 64):
+            self.assertIn("no program record in", rv.programs_pass()["error"])
+        os.remove(rv.programs_path())
+        self.assertEqual(rv.programs_pass(), {"error": "reward_programs.json is missing"})
+
+    def test_the_pass_is_cached_by_the_files_size_and_mtime(self):
+        p = self.programs(self.SMALL)
+        first = rv.programs_pass()
+        rv._POOL_MEMO.clear()                     # a new process: the disk cache answers
+        with mock.patch.object(rv, "stream_programs", side_effect=AssertionError("re-read")):
+            pp = rv.programs_pass()
+        self.assertTrue(pp["cached"])
+        self.assertEqual(pp["days"], first["days"])
+        rv._POOL_MEMO.clear()
+        progs = dict(self.SMALL, **{"KXHHH-26-H": {"reward": 10000,
+                                                    "periods": [["2026-11-03T00:00:00Z", "2026-11-04T00:00:00Z", 0]]}})
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(progs, fh)
+        pp = rv.programs_pass()                   # a new file: read again
+        self.assertFalse(pp["cached"])
+        self.assertEqual(pp["days"]["2026-11-03"], 1.0)
+
+    def book(self):
+        # $1,000 a day over both windows (56 days from 10/14), $500 more over the last 4 weeks
+        self.programs({"KXAAA-26-A": {"reward": 560000000,
+                                      "periods": [["2026-10-14T00:00:00Z", "2026-12-09T00:00:00Z", False]]},
+                       "KXBBB-26-B": {"reward": 140000000,
+                                      "periods": [["2026-11-11T00:00:00Z", "2026-12-09T00:00:00Z", False]]}})
+        self.credits([("2026-10-13", "KXAAA-26", "99", "Liquidity"),       # before both windows
+                      ("2026-10-20", "KXAAA-26", "140", "Liquidity"),
+                      ("2026-11-15", "KXAAA-26", "210", "Liquidity"),
+                      ("2026-12-08", "KXBBB-26", "210", "Liquidity"),
+                      ("2026-12-08", "KXBBB-26", "1000", "Volume")])       # not a liquidity reward
+
+    def test_share_over_whole_weeks_to_the_last_credit_and_four_weeks_earlier(self):
+        self.book()
+        ps = rv.pool_share(self.END, record=False)
+        self.assertEqual((ps["end"], ps["credits_through"], ps["credits_age_days"], ps["credits_from"]),
+                         ("2026-12-08", "2026-12-08", 2, "2026-10-13"))
+        self.assertEqual(ps["now"], {"from": "2026-11-11", "to": "2026-12-08", "pool_usd": 1500.0,
+                                     "credited_usd": 15.0, "share": 0.01, "pool_gaps": 0})
+        self.assertEqual(ps["prior"], {"from": "2026-10-14", "to": "2026-11-10", "pool_usd": 1000.0,
+                                       "credited_usd": 5.0, "share": 0.005, "pool_gaps": 0})
+        self.assertNotIn("recorded", ps)
+        self.assertFalse(os.path.exists(rv.pool_share_path()))
+        L = []
+        rv._ev_pool_share(ps, L.append)
+        self.assertEqual(L, ["- **Our share of Kalshi's reward pool [M]** (4 weeks, 2026-11-11 to 2026-12-08): "
+                             "Kalshi's whole pool $1,500/day, our credits $15/day, share **1.00%**; 4 weeks earlier "
+                             "(2026-10-14 to 2026-11-10) 0.50% of $1,000/day; the weeks end at the last credit on "
+                             "file, 2026-12-08, 2 days before the review day. A row a day in moat/pool_share.csv."])
+        # credits on file only from inside the window, and days the program list does not pay
+        self.credits([("2026-11-20", "KXAAA-26", "28", "Liquidity"), ("2026-12-12", "KXAAA-26", "1", "Liquidity")])
+        ps = rv.pool_share(self.END, record=False)
+        self.assertEqual((ps["end"], ps["credits_age_days"]), ("2026-12-10", -2))
+        self.assertEqual((ps["now"]["pool_gaps"], ps["now"]["credits_partial"], ps["now"]["credited_usd"]),
+                         (2, True, 1.0))
+        L = []
+        rv._ev_pool_share(ps, L.append)
+        self.assertIn("; the program list pays nothing on 2 of the current window's days; the credits on file start "
+                      "2026-11-20, inside the current window (its share reads low); the credits on file start "
+                      "2026-11-20, inside the earlier window (its share reads low).", L[0])
+        self.assertNotIn("the weeks end at the last credit", L[0])
+
+    def test_the_csv_gets_a_row_a_day_appended_and_never_rewritten(self):
+        self.book()
+        self.assertEqual(rv.pool_share(self.END)["recorded"], "appended")
+        p = rv.pool_share_path()
+        with open(p, encoding="utf-8", newline="") as fh:
+            first = fh.read()
+        lines = first.splitlines()
+        self.assertEqual(lines[0], "day,pool_usd,credited_usd,share,source")
+        self.assertTrue(lines[1].startswith("2026-12-10,1500.0,15.0,0.01,2026-11-11..2026-12-08; credits through "
+                                            "2026-12-08; programs 20"), lines[1])
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(rv.pool_share(self.END)["recorded"], "kept")          # a re-run adds nothing
+        self.assertEqual(rv.pool_share(self.END + timedelta(days=1))["recorded"], "appended")
+        with open(p, encoding="utf-8", newline="") as fh:
+            now = fh.read()
+        self.assertTrue(now.startswith(first))                                  # appended, never rewritten
+        self.assertEqual(len(now.splitlines()), 3)
+        # a failed read leaves a row saying why; a re-run that reads adds the numbers; a failed one adds nothing
+        day = self.END + timedelta(days=2)
+        os.remove(os.path.join(self.status, "reward_credits.csv"))
+        ps = rv.pool_share(day)
+        self.assertEqual((ps["error"], ps["recorded"]), ("reward_credits.csv unreadable", "appended"))
+        self.assertEqual(rv.pool_share(day)["recorded"], "kept")
+        self.book()
+        self.assertEqual(rv.pool_share(day)["recorded"], "appended")
+        self.assertEqual(rv.pool_share(day)["recorded"], "kept")
+        rows = rv._read_rows(p)
+        self.assertEqual([(r["day"], r["share"]) for r in rows],
+                         [("2026-12-10", "0.01"), ("2026-12-11", "0.01"), ("2026-12-12", ""),
+                          ("2026-12-12", "0.01")])
+        self.assertEqual(rows[2]["source"], "not read: reward_credits.csv unreadable")
+        # a last row cut short by a crash: the next row starts on a line of its own
+        with open(p, "a", encoding="utf-8", newline="") as fh:
+            fh.write("2026-12-13,1")
+        rv.pool_share(self.END + timedelta(days=4))
+        self.assertEqual([r["day"] for r in rv._read_rows(p)][-2:], ["2026-12-13", "2026-12-14"])
+
+    def test_section_0b_prints_it_before_the_tax_and_the_switch_turns_it_off(self):
+        self.book()
+        ev = {"scorecard": {"30d": {"n": 30, "mean": 10.0, "rew_mean": 20.0, "pnl_mean": -10.0, "max_dd": -5.0,
+                                    "worst": -5.0, "tax": 0.5, "sharpe": 1.0}}}
+        ns = rv.sec_northstar(self.END, ev)
+        self.assertEqual((ns["pool"]["now"]["share"], ns["pool"]["recorded"]), (0.01, "appended"))
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        i = text.index("- **Our share of Kalshi's reward pool [M]** (4 weeks, 2026-11-11 to 2026-12-08)")
+        self.assertLess(text.index("**The IMM, 30 days:**"), i)
+        self.assertLess(i, text.index("**The IMM's trading tax, two ways"))
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_POOL_SHARE": "0"}):
+            ns = rv.sec_northstar(self.END + timedelta(days=1), ev)
+        self.assertNotIn("pool", ns)
+        self.assertIn("tax", ns)
+        self.assertEqual(len(rv._read_rows(rv.pool_share_path())), 1)            # no row while it is off
+        with mock.patch.object(rv, "programs_pass", return_value={"error": "reward_programs.json is missing"}):
+            ns = rv.sec_northstar(self.END, ev)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        self.assertIn("- **Our share of Kalshi's reward pool:** not read (reward_programs.json is missing): a finding "
+                      "of kind data.", "\n".join(L))
 
 
 if __name__ == "__main__":
