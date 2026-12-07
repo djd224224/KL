@@ -420,6 +420,35 @@ def utc(y, mo, d, h=0, mi=0):
     return datetime(y, mo, d, h, mi, tzinfo=timezone.utc)
 
 
+class _PinnedClock:
+    """incentive_mm's `time` with time() pinned at `ts`, every other attribute
+    the real module (2026-12-04). The bot asks time.time() for "now" wherever
+    no now is passed down -- applied_mention_mult's near_election_on(), the
+    awards reveal sequence -- so a test that holds a fixed date but reaches
+    such a read passes only until the box's date crosses the dated constant
+    behind it. Patched over imm.time, the bot reads `ts` instead, whatever
+    day the test runs; move it with .ts."""
+
+    def __init__(self, ts):
+        self.ts = ts
+
+    def time(self):
+        return self.ts
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def pin_imm_clock(test, when):
+    """incentive_mm's time.time() at `when` (a UTC datetime) for the rest of
+    `test`, undone at its cleanup; returns the clock."""
+    clock = _PinnedClock(when.timestamp())
+    p = mock.patch.object(imm, "time", clock)
+    p.start()
+    test.addCleanup(p.stop)
+    return clock
+
+
 def _without_cut(*series):
     """SERIES_BLOCKLIST_PREFIXES without the 2026-10-03 cut (the Fiscal.ai
     company KPIs, food-price trackers and AAA MAXM/MINM; all of it when no
@@ -2652,6 +2681,12 @@ class TestScreen(unittest.TestCase):
         # "no usable date"; the Grammy nominees are a series per category,
         # never admitted (KXGRAMMY is exact). Both: 3/event, safe-join, out
         # 15 days before the first narrowing. Market objects as on 10/07.
+        # The reveal sequence reads a pinned clock, not the box's date
+        # (2026-12-04): 12/02, the crafts' Nov 23 shortlist past and their Dec 4
+        # nominations ahead. Unpinned, this test fails from 12/07 05:00Z, when
+        # the NOM settling days are over and the Dec 4 row's "past its last
+        # reveal" gap appears.
+        pin_imm_clock(self, utc(2026, 12, 2, 12, 0))
         ccn = {"occurrence_datetime": "2027-01-03T15:00:00Z",
                "expected_expiration_time": "2027-01-04T15:00:00Z",
                "close_time": "2028-01-03T15:00:00Z"}
@@ -2695,7 +2730,7 @@ class TestScreen(unittest.TestCase):
             self.assertEqual(imm.series_override("KXCRITICSCHOICENOM").size_mult, 1.0)
             for c in crafts + rest:
                 ev = f"KXCRITICSCHOICENOM-{c}27"
-                # the crafts' Nov 23 shortlist is past (wall clock): out on
+                # the crafts' Nov 23 shortlist is past (pinned clock): out on
                 # their Dec 4 reveal day
                 want = utc(2026, 12, 4, 5, 0)
                 self.assertEqual(imm.apply_series_cutoff_adjustments(
@@ -2708,7 +2743,7 @@ class TestScreen(unittest.TestCase):
                     s, f"{s}-69", None, close_time=None, market=grn),
                     utc(2026, 11, 16, 5, 0), s)
                 # no "no usable date" gap; the past-reveal one once the Nov 16
-                # nominations' settling days are over (wall clock; 2026-11-27)
+                # nominations' settling days are over (pinned clock; 2026-11-27)
                 g = imm._config_gaps.get(f"{s}-69")
                 self.assertTrue(g is None or "past its last reveal on file (2026-11-16)"
                                 in g["msg"], s)
@@ -2735,7 +2770,7 @@ class TestScreen(unittest.TestCase):
                 "KXGRAMMYNOMBPVA", "KXGRAMMYNOMBPVA-69", None, close_time=None,
                 market=grn), utc(2026, 11, 16, 5, 0))
             # no "no usable date" gap (the past-reveal one once the Nov 16
-            # nominations' settling days are over: wall clock, 2026-11-27)
+            # nominations' settling days are over: pinned clock, 2026-11-27)
             g = imm._config_gaps.get("KXGRAMMYNOMBPVA-69")
             self.assertTrue(g is None or "past its last reveal" in g["msg"])
             # the count ladders get no awards override
@@ -2755,6 +2790,11 @@ class TestScreen(unittest.TestCase):
         # them on 9/25: occurrence is the close or the expiration on every
         # one, the expiration is the only real date -- except the Oscars,
         # whose expiration is the 2027-12-31 placeholder.
+        # The reveal sequence reads a pinned clock, not the box's date
+        # (2026-12-04): 12/02, after the Grammy nominations (Nov 16) and before
+        # the Oscar shortlist (Dec 15). Unpinned, this test fails from 12/16
+        # 05:00Z, when the shortlist categories move on to the Jan 21 nominations.
+        pin_imm_clock(self, utc(2026, 12, 2, 12, 0))
         gg = {"occurrence_datetime": "2027-12-08T15:00:00Z",
               "expected_expiration_time": "2026-12-09T15:00:00Z",
               "close_time": "2027-12-08T15:00:00Z"}
@@ -2829,8 +2869,8 @@ class TestScreen(unittest.TestCase):
                 # nominations Dec 7 -> out Dec 7 00:00 ET (the row)
                 ("KXGGNOM", "KXGGNOM-ANI26", gg, utc(2026, 12, 7, 5, 0)),
                 # nominations Nov 16, then the ceremony Feb 7 -> out Feb 7
-                # 00:00 ET from the end of the nominations' day (wall clock:
-                # this runs after 2026-11-17)
+                # 00:00 ET from the end of the nominations' day (pinned clock:
+                # after 2026-11-17)
                 ("KXGRAMMY", "KXGRAMMY-BAMP69", gr, utc(2027, 2, 7, 5, 0)),
                 # finalists Oct 6 (past, the last reveal) -> out Oct 6
                 ("KXNATBOOKAWARDS", "KXNATBOOKAWARDS-FIC26", nba,

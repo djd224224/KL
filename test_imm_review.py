@@ -3252,6 +3252,162 @@ class EmailTests(Base):
         self.assertIn("Kalshi shard 1 out of cash", pack)
 
 
+class CheapApprovalsTests(Base):
+    """Evidence section 6d (Jack 2026-12-06: "bring 'cheap book suggestions for
+    you to approve' into the daily review email so its centralized"): the
+    cheap-side check's far-dated series, in the review email, marked shown
+    after a real send."""
+    SERIES = {"approved": {"KXAPPR": {"at": "2026-12-06T20:00:00Z", "note": ""}},
+              "rejected": {"KXREJ": {"at": "2026-12-06T20:00:00Z", "why": "no"}},
+              "seen": {"KXOLD": {"first_seen": "2026-11-20", "emailed": "2026-11-21"},
+                       "KXOLDSUD": {"first_seen": "2026-11-20", "emailed": "2026-11-21"},
+                       "KXNEW": {"first_seen": "2026-12-06"}}}
+
+    def _c(self, s, usd=3.0, timing="scheduled", new=True):
+        return {"series": s, "title": f"{s} title", "category": "Politics", "first_seen": "2026-11-20T13:30:00Z",
+                "timing": timing, "timing_why": f"{s} why", "new": new, "n_list": 2, "yours": 1, "bot_more": 0,
+                "usd_day": usd, "risk": 100.0, "proj": 9.0, "horizon_min": "2028-11-07T15:00:00Z",
+                "horizon_max": "2028-11-07T15:00:00Z", "program_end": "2026-12-13T05:00:00Z",
+                "early": "This market will close early if the event occurs.",
+                "top": [{"ticker": f"{s}-28-A", "sub": "A", "side": "yes", "px": 1, "size": 5000,
+                         "share": 0.25, "usd_day": 2.0, "risk": 50.0}]}
+
+    def _cands(self):
+        unk = self._c("KXUNK", usd=1.0, timing=None)
+        unk["timing_err"] = "exit 1: Failed to authenticate"
+        # the check's own flags call every one new: series.json, read at collect, decides
+        return [self._c("KXNEW"), self._c("KXOLD", usd=5.0), self._c("KXPROOF", timing="sudden"),
+                self._c("KXOLDSUD", timing="soon"), unk, self._c("KXAPPR"), self._c("KXREJ")]
+
+    def _write(self, cands, hours_ago=20.0, series=None):
+        d = rv.cheap_dir()
+        self.assertTrue(d.startswith(self.root))              # never the live run-logs
+        os.makedirs(d, exist_ok=True)
+        at = (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(os.path.join(d, "discover.json"), "w", encoding="utf-8") as fh:
+            json.dump({"at": at, "bar": 1.1, "max_usd": 100, "books": 1234, "watching": ["A", "B"],
+                       "candidates": cands}, fh)
+        if series is not None:
+            with open(os.path.join(d, "series.json"), "w", encoding="utf-8") as fh:
+                fh.write(series if isinstance(series, str) else json.dumps(series))
+
+    def _series(self):
+        with open(os.path.join(rv.cheap_dir(), "series.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _collect(self):
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            return rv.collect(DAY, bootstrap_days=0, only=["cheap"])
+
+    def test_the_split_reads_new_and_decided_from_series_json_now(self):
+        self._write(self._cands(), series=self.SERIES)
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertEqual([c["series"] for c in ca["new"]], ["KXNEW", "KXUNK"])       # the biggest $/day first
+        self.assertEqual([c["series"] for c in ca["waiting"]], ["KXOLD"])            # emailed 11/21
+        self.assertEqual(ca["n_waiting"], 1)
+        self.assertEqual([c["series"] for c in ca["out_new"]], ["KXPROOF"])         # KXOLDSUD was named once
+        self.assertEqual(ca["out_seen"], ["KXOLDSUD"])
+        self.assertEqual(ca["decided"], ["KXAPPR", "KXREJ"])                        # approved / rejected since
+        self.assertEqual(ca["mark"], ["KXNEW", "KXUNK", "KXPROOF"])
+        self.assertFalse(ca["stale"])
+        self.assertEqual((ca["books"], ca["watching"]), (1234, 2))
+        self.assertEqual(ca["new"][0]["top"][0], {"ticker": "KXNEW-28-A", "sub": "A", "side": "yes", "px": 1,
+                                                  "size": 5000, "share": 0.25, "usd_day": 2.0})
+        self.assertNotIn("new", ca["new"][0])                                       # the check's flag is not kept
+
+    def test_an_unreadable_series_json_falls_back_and_is_never_written_over(self):
+        self._write([self._c("KXNEW"), self._c("KXOLD", new=False)], series="{not json")
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertTrue(ca["series_unreadable"])
+        self.assertEqual([c["series"] for c in ca["new"]], ["KXNEW"])
+        self.assertEqual([c["series"] for c in ca["waiting"]], ["KXOLD"])
+        self.assertIn("NOT marked", rv.mark_cheap_emailed(["KXNEW"], "2026-12-07"))
+        with open(os.path.join(rv.cheap_dir(), "series.json"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "{not json")
+        self.assertIn("none new", rv.mark_cheap_emailed([], "2026-12-07"))
+
+    def test_missing_stale_and_none(self):
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertTrue(ca["missing"])
+        self.assertIn("has not run", sr.render_cheap({"ev": {"cheap": ca}}))
+        self.assertIn("The daily check has not run", "\n".join(sr.cheap_text({"ev": {"cheap": ca}})))
+        self._write([], hours_ago=30)
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertTrue(ca["stale"])
+        h = sr.render_cheap({"ev": {"cheap": ca}})
+        self.assertIn("STALE, 30h old", h)
+        self.assertIn("None waiting", h)
+        self.assertIn("$1.10 by its program end at $100 a market", h)
+        self._write([self._c("KXOLDSUD", timing="soon")], series=self.SERIES)
+        h = sr.render_cheap({"ev": {"cheap": rv.sec_cheap_approvals(DAY)}})
+        self.assertIn("None waiting", h)
+        self.assertIn("and the timing check passes (1 left out in an earlier email: KXOLDSUD)", h)
+        self.assertEqual(sr.render_cheap({"ev": {}}), "")                 # not collected (IMM_REVIEW_CHEAP=0)
+        self.assertEqual(sr.cheap_text({"ev": {}}), [])
+        self.assertEqual(sr.cheap_counts({}), (0, 0, 0))
+
+    def test_the_pack_the_card_the_text_and_the_subject(self):
+        self._write(self._cands(), series=self.SERIES)
+        ev = self._collect()
+        self.assertEqual(len(ev["cheap"]["new"]), 2)
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## 6d. Cheap-side books", md)
+        self.assertIn("- NEW KXNEW -- KXNEW title [Politics]: 2 market(s) pay $3.00/day modelled", md)
+        self.assertIn("2 new, 1 waiting, 1 new left out by the timing check; 2 approved or rejected since the "
+                      "check (KXAPPR, KXREJ)", md)
+        self.assertIn("never make one of them a decision card", md)
+        self.assertIn("- waiting since 2026-11-20: KXOLD", md)
+        self.assertIn("- left out (sudden: KXPROOF why): KXPROOF", md)
+        md.encode("cp1252", errors="strict")
+        ctx = sr.load_ctx(DAY)
+        h = sr.render_cheap(ctx)
+        self.assertIn("Cheap-side books: series for your OK", h)
+        self.assertIn("approve KXNEW for the cheap-side books", h)
+        self.assertIn("reject KXNEW", h)
+        self.assertIn("KXNEW-28-A (A): YES bid 1c x 5,000, 25% of its side, $2.00 a day", h)
+        self.assertIn("Kalshi dates it Nov 7, 2028; 1 more with your orders there", h)
+        self.assertIn("SCHEDULED", h)
+        self.assertIn("Timing check: NOT CHECKED", h)
+        self.assertIn("Still waiting on you", h)
+        self.assertIn("Left out by the timing check", h)
+        self.assertIn("KXPROOF", h)
+        self.assertIn("2 approved or rejected since", h)
+        for s in ("KXOLDSUD", "KXAPPR", "KXREJ"):
+            self.assertNotIn(s, h)
+        text = "\n".join(sr.cheap_text(ctx))
+        self.assertIn("CHEAP-SIDE BOOKS: SERIES FOR YOUR OK (2 new, 1 waiting)", text)
+        self.assertIn('Approve: tell Claude "approve KXNEW for the cheap-side books"', text)
+        self.assertTrue(sr.subject_for(ctx).endswith("nothing needs you | 2 cheap-side series to approve"))
+        page = sr.render_html(ctx)
+        self.assertLess(page.index("Needs your OK"), page.index("Cheap-side books: series for your OK"))
+        subject, page, text, _ = sr.build(DAY)               # no review.md: the fallback email shows them too
+        self.assertTrue(subject.endswith("analysis did not run | 2 cheap-side series to approve"))
+        self.assertIn("approve KXNEW for the cheap-side books", page)
+        self.assertIn("CHEAP-SIDE BOOKS: SERIES FOR YOUR OK", text)
+
+    def test_only_a_real_send_marks_the_shown_series(self):
+        self._write(self._cands(), series=self.SERIES)
+        self._collect()
+        with mock.patch.object(sr, "send", return_value=True):
+            self.assertEqual(sr.main(["--day", DAY.isoformat(), "--dry"]), 0)
+            self.assertEqual(sr.main(["--day", DAY.isoformat(), "--test"]), 0)
+        with mock.patch.object(sr, "send", return_value=False):
+            self.assertEqual(sr.main(["--day", DAY.isoformat()]), 1)
+        self.assertEqual(self._series(), self.SERIES)                             # untouched
+        with mock.patch.object(sr, "send", return_value=True):
+            self.assertEqual(sr.main(["--day", DAY.isoformat()]), 0)
+        st, today = self._series(), datetime.now(rv.ET).date().isoformat()
+        for s in ("KXNEW", "KXUNK", "KXPROOF"):
+            self.assertEqual(st["seen"][s]["emailed"], today)
+        self.assertEqual(st["seen"]["KXNEW"]["first_seen"], "2026-12-06")         # kept
+        self.assertEqual(st["seen"]["KXOLD"], self.SERIES["seen"]["KXOLD"])        # not re-marked
+        self.assertEqual((st["approved"], st["rejected"]), (self.SERIES["approved"], self.SERIES["rejected"]))
+        ca = rv.sec_cheap_approvals(DAY)                                          # the next pack: all waiting
+        self.assertEqual((ca["new"], ca["out_new"]), ([], []))
+        self.assertEqual(sorted(c["series"] for c in ca["waiting"]), ["KXNEW", "KXOLD", "KXUNK"])
+
+
 class ConcentrationTests(Base):
     """R-261128-06: nothing showed a one-way book building inside a program
     that still paid (monthly rain at x15, 11/28: LA -1,611 net, 100% sold)."""
@@ -4084,6 +4240,22 @@ class NorthStarTests(Base):
         self.assertIn("provisional: the 8 weeks", ns["baseline"]["source"])
         self.assertEqual((ns["baseline"]["usd_day"], ns["multiple"], ns["target_usd_day"], ns["log_progress"]),
                          (100.0, 1.0, 10000.0, 0.0))
+        # the working target is the first milestone, 2x (Jack 2026-12-06: "100x is aspirational
+        # ... can start with trying to 2x as a first milestone"); the pace is read against it
+        self.assertEqual(ns["milestone_multiple"], 2.0)
+        self.assertEqual(ns["milestone"], {"multiple": 2.0, "usd_day": 200.0, "reached": False, "log_progress": 0.0})
+        self.assertEqual(sorted(ns["pace"]["needs"]), ["12", "24", "6"])
+        self.assertAlmostEqual(ns["pace"]["needs"]["6"], 2 ** (28 / 182.5), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["12"], 2 ** (28 / 365), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["24"], 2 ** (28 / 730), places=3)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        self.assertIn("## 0b. The north star: 2x the firm's profit first, 100x in time", text)
+        self.assertIn("**The milestone, 2x:** the baseline is $100/day (56 days to 2026-12-06;", text)
+        self.assertIn("2x is $200/day; on a log scale the firm is 0% of the way.", text)
+        self.assertIn("**The north star, 100x** (aspirational, no deadline): $10,000/day", text)
+        self.assertIn("2x in 6 / 12 / 24 months needs 1.11x / 1.05x / 1.03x every 4 weeks, sustained", text)
 
     def test_whole_weeks_hold_every_sunday_batch_once_so_the_count_never_moves_the_rate(self):
         # Kalshi pays most rewards in one batch before the Sunday 07:00 ET row: $700 a week
@@ -4104,21 +4276,47 @@ class NorthStarTests(Base):
                          ["28d", "56d", "7d", "91d"])
 
     def test_the_multiple_and_the_pace_against_the_plan(self):
-        self.plan()                                         # a baseline of $50/day over its own 30 days
+        self.plan(milestone_multiple=5)                     # a baseline of $50/day over its own 30 days
         self.firm([100.0 * i for i in range(70)])           # $100/day in every window
         ns = rv.sec_northstar(self.END, {})
         self.assertEqual(ns["window_days"], 30)             # the plan's window, so both sides match
         self.assertEqual((ns["multiple"], ns["target_usd_day"]), (2.0, 5000.0))
         self.assertAlmostEqual(ns["log_progress"], math.log(2) / math.log(100), places=3)
+        # the plan names the next milestone, 5x: the pace is read against it, not 100x
+        self.assertEqual((ns["milestone_multiple"], ns["milestone"]["usd_day"], ns["milestone"]["reached"]),
+                         (5.0, 250.0, False))
+        self.assertAlmostEqual(ns["milestone"]["log_progress"], math.log(2) / math.log(5), places=3)
         self.assertEqual((ns["pace"]["days"], ns["pace"]["growth"]), (28, 1.0))
-        self.assertAlmostEqual(ns["pace"]["needs"]["1"], 50 ** (28 / 365), places=3)
-        self.assertAlmostEqual(ns["pace"]["needs"]["3"], 50 ** (28 / 1095), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["12"], 2.5 ** (28 / 365), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["24"], 2.5 ** (28 / 730), places=3)
         L = []
         rv._ev_northstar({"northstar": ns}, L.append)
         text = "\n".join(L)
+        self.assertIn("## 0b. The north star: 5x the firm's profit first", text)
         self.assertIn("Now **2.00x** of it, over the 30 days to 2026-12-10", text)
+        self.assertIn("5x is $250/day; on a log scale the firm is 43% of the way.", text)
         self.assertIn("the last 4 weeks ran 1.00x the 4 weeks before them", text)
+        self.assertIn("5x in 6 / 12 / 24 months needs", text)
         self.assertIn("every 4 weeks, sustained", text)
+
+    def test_reaching_the_milestone_asks_jack_for_the_next_and_a_bad_one_falls_back_to_2x(self):
+        self.plan()                                         # $50/day baseline; the firm runs $100/day
+        self.firm([100.0 * i for i in range(70)])
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["milestone"], {"multiple": 2.0, "usd_day": 100.0, "reached": True, "log_progress": 1.0})
+        self.assertNotIn("needs", ns["pace"])               # no pace to hold once it is reached
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        self.assertIn("**Reached**: the next milestone is Jack's call", "\n".join(L))
+        s = sr._ns_lines(ns)
+        self.assertEqual(s["bar"], 1.0)
+        self.assertIn("2x reached: the next milestone is Jack's call", s["progress"])
+        self.assertIn("100x, the aspirational north star, is $5,000/day", s["progress"])
+        self.assertIn("the milestone is $100/day, 2x the baseline $50/day of 2026-12-06", s["rate"])
+        # a milestone past the target, at or under 1x, or not a number reads as 2x
+        for bad in (500, 1, 0.5, "soon"):
+            self.plan(milestone_multiple=bad)
+            self.assertEqual(rv.sec_northstar(self.END, {})["milestone_multiple"], 2.0, bad)
 
     def test_a_missing_morning_breaks_no_window_and_rows_without_totals_count_nothing(self):
         rows = self.firm([100.0 * i for i in range(40)], totals_from=5)
@@ -4188,7 +4386,8 @@ class NorthStarTests(Base):
         self.assertLess(page.index("The gap is capacity"), page.index("Needs your OK"))
         self.assertEqual(page.count("The gap is capacity"), 1)  # not again among review.md's sections
         self.assertLess(page.index("Add one loss limit"), page.index("The sync is stuck"))
-        self.assertIn("THE NORTH STAR: 100X THE FIRM'S PROFIT", text)
+        self.assertIn("THE NORTH STAR: 2X THE FIRM'S PROFIT FIRST, 100X IN TIME", text)
+        self.assertIn("The north star: 2x the firm&#x27;s profit first, 100x in time", page)
         self.assertIn("2.00x of the baseline", text)
         self.assertIn(f'Do it: text "do {iid}"', text)
         # the next day it waits in the block's backlog, not in "Still waiting on you"

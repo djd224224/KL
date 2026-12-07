@@ -1275,9 +1275,15 @@ def _y_ticks(lo: float, hi: float):
     return out
 
 
+X_STEPS = (900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 345600, 604800, 1209600)
+
+
 def _x_ticks(t0: float, t1: float):
+    """At most 7 ticks: the first step that fits, then whole weeks past 14 weeks.
+    (2026-12-04: the steps stopped at 2 days, so a P&L series longer than 14 days
+    raised StopIteration and the page never built.)"""
     span = max(t1 - t0, 60.0)
-    st = next(s for s in (900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800) if span / s <= 7)
+    st = next((s for s in X_STEPS if span / s <= 7), math.ceil(span / 7 / 604800) * 604800)
     off = et(t0).utcoffset() if et(t0).utcoffset() is not None else timedelta(0)
     loc = t0 + off.total_seconds()
     first = (loc // st + 1) * st - off.total_seconds()
@@ -1290,6 +1296,8 @@ def _x_ticks(t0: float, t1: float):
 
 def _x_label(ts: float, st: float) -> str:
     d = et(ts)
+    if st >= 345600:                      # steps of days: the date, "Nov 20"
+        return f"{d.strftime('%b')} {d.day}"
     s = d.strftime("%I:%M %p").lstrip("0")
     return (d.strftime("%a ") + s) if (st >= 21600 or (d.hour == 0 and d.minute == 0)) else s
 

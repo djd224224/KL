@@ -22,7 +22,7 @@ Jack 2026-11-25: "create a skill that on a daily basis goes through IMM bot in i
 - expectations are written when a change goes live, before anyone sees its numbers;
 - where before/after can't settle a question that matters, the answer is a randomized holdout, not a longer stare at the same data.
 
-**And every run reviews the gap to the north star** (Jack 2026-12-06: "i want to build the next great trading firm, 100x'ing my current profit with robust risk controls and a bulletproof system to support it ... there should be daily progress and the daily review should be the place that you holistically review the gap between now and the ideal and suggest improvements"). The north star is the whole firm, every bot and account, not the IMM alone. Step 2b reads evidence section 0b, judges the gap workstream by workstream and sets the day's steps. The steps go in findings.json `northstar`, and their block leads the email under the flags.
+**And every run reviews the gap to the north star** (Jack 2026-12-06: "i want to build the next great trading firm, 100x'ing my current profit with robust risk controls and a bulletproof system to support it ... there should be daily progress and the daily review should be the place that you holistically review the gap between now and the ideal and suggest improvements"). Then the same day: "100x is aspirational, and it's ok to take time. just something for you to always keep in the back of your mind. can start with trying to 2x as a first milestone". So the working target is the milestone (2x the baseline first), and 100x is the direction, with no deadline. The north star is the whole firm, every bot and account, not the IMM alone. Step 2b reads evidence section 0b, judges the gap workstream by workstream and sets the day's steps. The steps go in findings.json `northstar`, and their block leads the email under the flags.
 
 The pieces: `imm_review.py` collects the evidence and holds the ledger (no judgment, no model). This skill judges and writes. `send_imm_review.py` sends. `run_imm_daily_review.ps1` runs the three every morning. Jack's choices on 11/25: fixes go to him as plans that he approves with one text ("Plan + your yes"); the email lands around 06:30 ET beside the existing IMM emails; after two weeks (from 12/09) the review proposes which of those to retire.
 
@@ -102,16 +102,18 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 **Step 2b. The north star** (Jack 2026-12-06; above). Read evidence section 0b, then judge the whole firm's gap to the ideal, one workstream at a time.
 - **The numbers are the firm's.** They come from the portfolio digest's 07:00 ET rows: every account, on Kalshi's own valuation, with deposits netted.
   - The IMM is one engine among several. Section 0b sets its 30 days beside the firm's.
-  - The multiple is the run-rate over the baseline in `moat/northstar.json`, both read over the same window: the baseline's `window_days`, 8 weeks by default. The target is 100x.
+  - The multiple is the run-rate over the baseline in `moat/northstar.json`, both read over the same window: the baseline's `window_days`, 8 weeks by default.
+  - **The working target is the milestone:** 2x the baseline first (`NORTHSTAR_MILESTONE`; the plan's `milestone_multiple` names the next). 100x is the aspirational direction with no deadline: keep it in mind when choosing between steps, never as a pace to hit.
+  - When section 0b says the milestone is **Reached**, propose the next one to Jack as a decision (the plan's stages list them). Only his word moves `milestone_multiple`.
   - Every firm rate is whole weeks. Most rewards land in one Sunday batch, so a 30-day window holds 4 or 5 of them and swings by a sixth on the count alone. Never compare a 30-day firm rate with a weekly one.
-  - Read the multiple on a log scale: each doubling is about 15% of the way.
-  - The pace compares the last 4 weeks with the 4 before them, beside the growth every 4 weeks that 100x in 1, 2 or 3 years needs.
+  - Read the multiple on a log scale: toward 2x, each 10% of growth is about 14% of the way; toward 100x, each doubling is about 15%.
+  - The pace compares the last 4 weeks with the 4 before them, beside the growth every 4 weeks that the milestone needs in 6, 12 or 24 months.
 - **Profit bought with blow-up risk doesn't count.** Read the risk line (drawdown from the peak, worst day, days green) and the capital line before the run-rate, and say what changed against the last 8 weeks.
 - **The plan lives in `daily_review/moat/northstar.json`:** the baseline, the target, and each workstream's ideal, where it is now, its metric and its milestones in order.
   - The file is private, like everything under run-logs.
   - Never copy its numbers into a tracked file: the repo is public.
-- **Judge each workstream against its ideal.** Name the one that binds the 100x most now, and say what would move it.
-  - Prefer work that raises the ceiling over polishing what is capped: new edge, capacity, capital efficiency, and automation that frees Jack's time.
+- **Judge each workstream against its ideal.** Name the one that binds the milestone most now, and say what would move it.
+  - Between steps that move the milestone alike, prefer the one that also raises the ceiling toward 100x over polishing what is capped: new edge, capacity, capital efficiency, and automation that frees Jack's time.
   - Never trade risk controls or reliability for speed.
 - **Set 1-3 steps a day** in findings.json `northstar` (section 4). Each step:
   - can be done in a day or less, by a Claude session on Jack's text, or by Jack where only he can act (money, keys, accounts, the repo's visibility);
@@ -189,6 +191,11 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 - **Start from evidence section 15** (imm_ideas.py). It lists four things: the blocks that pass Jack's permissive bar; the vetoed ones; the series the scan says to enroll all day (step 5's job, not a window); and the near misses.
   - Every number there is MODELLED except "our own record" (the day archive, MEASURED).
   - Its rewards are an upper bound. The floor check takes the average market, while the bot decides market by market.
+- **A 00-07 ET block is judged on NIGHT evidence only** (Jack 2026-12-06: "evaluate markets only based on their night time behaviors, be open to all markets even if they're normally blocked given nighttime is different"):
+  - Its veto is our own record inside 00-07 ET (imm_ideas.own_block_history: rewards MODELLED by hour from reward_est_hourly_cache.json, our fills in those hours MEASURED, marked to date) over 3+ nights. The all-day record rides along as `own_all_day`, for reading only, and the live-feed veto is not read at night.
+  - A day block is not a bar. The bot's NIGHT_OPEN (ebda2e2) lets a live night member stand outside every day block: blocklist cuts, company-KPI, Carbon Arc family, name patterns, ended pilots, FREEZE_SERIES. Only another bot's book (crypto fleet monthly/annual, the high bot's KXHIGH, the cloud mention bots, GPU rental), a strike leg that pays nothing and ENS skips stay blocked. Still name the day stop in one line, so Jack sees what he opens at night.
+  - A member keeps its own blackout inside the window (NIGHT_INNER_BLACKOUT): the gas monthly's AAA print, 03:05-04:00 ET. If a candidate has a known release inside 00-07 ET that its series override does not black out, say so: the night tape's jumps carry it.
+  - Read a family's night total before offering one of its members on a few fills each. On 12/06 the 17 Carbon Arc *POS series at night came to rewards +$497 (modelled) against trading -$530 (about -14c/ct): 7 lost, 10 made money, on 1-16 fills each. Per-member wins of that size are noise.
 - **Check each candidate before offering it.** These are the 11/27 lessons, when the night test overstated 17 series about 4x:
   1. **The floor, by the bot itself.** If today's selection_snapshot has rows for the series (the bot weighs it), read their decisions and projected_total. "payout_floor" on most markets kills the idea. With no rows, say that the floor is the model's and that the pilot's first night is the check.
   2. **Why it is not quoted.** Read the scan's call and why, the reason, the "Standing decisions" in history.md, and `git log --grep <series>`. A deliberate block (Jack's stop, an ended pilot, a code blocklist) is re-opened only with what changed, in one line.
@@ -197,8 +204,8 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
      - "No dated decision" does not mean nobody decided: the bot has block rules the column cannot name (prefixes, company KPIs, Carbon Arc families). Check git log by hand before calling it an oversight.
   3. **The tape.** Give the events (THIN under 3), the worst mark-out and its settled part, the window's jumps against the rest of the day, and q.
      - A THIN idea is only a pilot to learn. Say so, and give the loss that ends it.
-     - A live feed that settles the market is vetoed: its watchers price it first.
-  4. **Our own record.** If we quoted the series before, that record outranks the tape: it is a measurement.
+     - A live feed that settles the market is vetoed in a DAY block: its watchers price it first. A night block is judged on its night tape (the window's jumps), and the live source shows in its stop line.
+  4. **Our own record.** If we quoted the series before, that record outranks the tape: it is a measurement. For a night block it is the night record alone (above).
 - **The quoted windows** (section 15's second half, imm_quoted_windows.py) look the other way: the groups the bot already quotes, block by block over 28 days, our own fills marked to date (MEASURED at the last trade) against the hours' rewards (MODELLED). This is how the RCP weekly's 08-12 ET stand-down (d4d28c2) was found by hand on 11/26.
   - **Only paying hours count** (11/28). At a $0 pool the bot is closing inventory: unwinds, or what rests after a program ended. That resting and those fills are left out of the tests and reported on the "left out" line, and a group is quoted now only when it rested on a paying pool in the last 2 days. On the 11/26 dry run the one STAND DOWN, Carbon Arc *POS mornings, was a family that had paid $0 since 11/12, while the bot rested breakeven unwinds there until 11/25. Before offering any call, read the group's pool history in moat/hourly/.
   - **What it calls:**
@@ -226,7 +233,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - Until 11/30 the cap was 2 a day, and the scan kept 10. On 11/28 its 10 (cut at the cap) held four night blocks. The review offered core CPI and KXTRUMPADMINLEAVE; KXCPIYOY (+$24 over its nights) and KXLUTNICKOUT (+$12) were never put to Jack.
   - An idea you drop after the checks still shows. The nights email lists every scored night block with the ledger's status: offered, answered, or not offered. So say in "Trading ideas" why you dropped it.
   - Each plan is a pilot that a fresh Claude can run: the window and size, the stops, the readout that judges it, the kill switch and the revert.
-  - A 00-07 ET pass joins the night family: IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1, then restart_imm.ps1 -Task (Jack's call). It takes the family's shared $100/day halt, its stop file and its end date.
+  - A 00-07 ET pass joins the night family: IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1, then restart_imm.ps1 -Task (Jack's call). It takes the family's shared $100/day halt, its stop file and its end date. A blocked series joins the same way: no code (NIGHT_OPEN).
   - Any other window needs a quote-window family in incentive_mm.py: say so, and size the work.
 - **None worth it?** Say so in "Trading ideas", with the best near miss and what would make it pass. Never pad.
 - **Never offer an idea twice.** Section 15 lists the open ideas in the ledger. Re-raise one only with new facts (reuse its fingerprint), and a "no R-..." stands.
@@ -255,6 +262,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - **What only Jack can do** (a login, money, a token) goes in "Still waiting on you" every day it stays open, with the exact command.
   - **`ops:email-pass-failed` (P2):** the inbox could not be read (credentials, IMAP, Gmail). The section says why.
   - Never quote more of a personal email than its sender and subject. Newsletters and promotions are counts only. `IMM_REVIEW_EMAIL=0` turns the section off.
+- **(c4) The cheap-side books' series for Jack's OK** (section 6d, since 12/06; Jack: "bring 'cheap book suggestions for you to approve' into the daily review email so its centralized"). The daily check (`cheap_scan.py --discover`, 08:30 ET) lists the far-dated series outside the cheap-side list where a 1-2c rung would pay. The email shows them mechanically in their own block under the decisions, from evidence.json, and a real send marks them shown in `run-logs/cheap-scan/series.json`. Never make one a decision card or a finding. Do raise a STALE or missing check (the 08:30 task failed: `ops:cheap-discover-stale`, P3). Approving stays Jack's call: "approve <series> for the cheap-side books" (`cheap_scan.py --approve`). `IMM_REVIEW_CHEAP=0` turns the section off.
 - **(d)** Health-alert DOWN lines that coincide with bot restarts are a monitor bug, not an outage.
 - **(e)** Repo:
   - a sync failure streak above 2;
@@ -661,7 +669,7 @@ Plain Markdown: headings, pipe tables, bullets (nesting allowed), **bold**, *ita
 Two or three sentences: the risk-adjusted result against the 7d/30d norm, and the one thing that matters most today.
 
 ## The north star
-Step 2b, in 4-8 bullets: the multiple and what moved it; the workstream that binds most and why; the steps the day before set (moved or not, and why); today's steps, a sentence each on why these. Open with "No step forward for N days" when section 0b says so. The email shows this section inside the north-star block at the top, under its numbers, so don't repeat them.
+Step 2b, in 4-8 bullets: the multiple against the milestone and what moved it; the workstream that binds most and why; the steps the day before set (moved or not, and why); today's steps, a sentence each on why these. Open with "No step forward for N days" when section 0b says so. The email shows this section inside the north-star block at the top, under its numbers, so don't repeat them.
 
 ## Decisions for you
 1. **[[fp:<fingerprint>]] <headline>**

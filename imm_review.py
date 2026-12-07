@@ -8417,6 +8417,179 @@ def _ev_email(ev: dict, a) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 6d. The cheap-side books: far-dated series for Jack's OK (Jack 2026-12-06)
+# ---------------------------------------------------------------------------
+# Jack 2026-12-06: "bring 'cheap book suggestions for you to approve' into the
+# daily review email so its centralized". The daily check (task KL cheap-report,
+# 08:30 ET: cheap_scan.py --discover) writes run-logs/cheap-scan/discover.json:
+# the series outside the cheap-side list where a 1-2c rung would pay, each with
+# a headless Claude's timing call. This section reads it, as the cheap-side
+# email did until 12/06, beside series.json (Jack's approvals and rejections):
+# - a series he approved or rejected since the check is dropped, and counted;
+# - a series is NEW until one review email has shown it: after a real send,
+#   send_imm_review marks the shown series emailed in series.json
+#   (mark_cheap_emailed, cheap_scan.mark_emailed's write), so the next check
+#   carries the mark;
+# - the timing check's sudden / soon calls are left out of the list, named
+#   once, in the email that first has them (cheap_scan.discover_split).
+# Importing cheap_scan imports the bot, so its timing labels are mirrored here;
+# a test in test_send_cheap_report.py holds them equal. The email shows the
+# series in their own block under the decisions, never as one of the 3 cards;
+# approving stays Jack's call ("approve <series> for the cheap-side books").
+# The check runs at 08:30 ET, so the 04:30 review reads it ~20 hours later.
+# IMM_REVIEW_CHEAP=0 turns the section off.
+
+CHEAP_TIMING_LABELS = ("scheduled", "slow", "sudden", "soon")     # = cheap_scan.TIMING_LABELS
+CHEAP_TIMING_PASS = ("scheduled", "slow")                        # = cheap_scan.TIMING_PASS
+CHEAP_STALE_HOURS = 26.0         # the check runs once a day; older than this, it missed a run
+CHEAP_WAITING_SHOW = 10          # the waiting series listed (the biggest $/day first)
+CHEAP_KEEP = ("series", "title", "category", "first_seen", "n_list", "yours", "bot_more", "usd_day", "risk",
+              "proj", "horizon_min", "horizon_max", "program_end", "early", "timing", "timing_why", "timing_err")
+CHEAP_TOP_KEEP = ("ticker", "sub", "side", "px", "size", "share", "usd_day")
+
+
+def cheap_dir() -> str:
+    return os.path.join(RUN_LOGS, "cheap-scan")
+
+
+def sec_cheap_approvals(day: date) -> dict:
+    """6d. The far-dated series waiting for Jack's OK for the cheap-side books:
+    the daily check's discover.json, split as cheap_scan.discover_split splits
+    it, with NEW and decided read from series.json now. `mark` is what a real
+    send marks emailed. A missing discover.json is `missing`, not an error."""
+    d = cheap_dir()
+    path = os.path.join(d, "discover.json")
+    now = time.time()
+    out: dict = {"path": path, "now": now}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            disc = json.load(fh)
+    except FileNotFoundError:
+        out["missing"] = True
+        return out
+    if not isinstance(disc, dict):
+        raise ValueError("discover.json is not a JSON object")
+    st = _load_json(os.path.join(d, "series.json"), None)
+    st_ok = isinstance(st, dict)
+    if not st_ok:
+        out["series_unreadable"] = True    # NEW falls back to the check's own flag
+        st = {}
+
+    def part(k) -> dict:
+        v = st.get(k)
+        return v if isinstance(v, dict) else {}
+
+    approved, rejected, seen = part("approved"), part("rejected"), part("seen")
+    try:
+        at = datetime.fromisoformat(str(disc.get("at")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        at = None
+    out.update(at=at, age_h=round((now - at) / 3600.0, 1) if at is not None else None,
+               books=int(_f(disc.get("books"))), watching=len(disc.get("watching") or []),
+               bar=_f(disc.get("bar"), 1.1), max_usd=_f(disc.get("max_usd"), 100.0),
+               timing_cost=_f(disc.get("timing_cost_usd")))
+    out["stale"] = at is None or out["age_h"] > CHEAP_STALE_HOURS
+    new, waiting, out_new, out_seen, decided = [], [], [], [], []
+    for c in disc.get("candidates") or []:
+        if not isinstance(c, dict) or not c.get("series"):
+            continue
+        s = str(c["series"])
+        if s in approved or s in rejected:
+            decided.append(s)
+            continue
+        e = seen.get(s)
+        is_new = not (e.get("emailed") if isinstance(e, dict) else None) if st_ok else bool(c.get("new"))
+        row = {k: c.get(k) for k in CHEAP_KEEP}
+        row["top"] = [{k: m.get(k) for k in CHEAP_TOP_KEEP} for m in (c.get("top") or [])[:3] if isinstance(m, dict)]
+        if c.get("timing") in CHEAP_TIMING_LABELS and c["timing"] not in CHEAP_TIMING_PASS:
+            if is_new:
+                out_new.append(row)        # named once; an emailed left-out is not shown again
+            else:
+                out_seen.append(s)
+        elif is_new:
+            new.append(row)
+        else:
+            waiting.append(row)
+    for L in (new, waiting, out_new):
+        L.sort(key=lambda r: -_f(r.get("usd_day")))
+    out.update(new=new, waiting=waiting[:CHEAP_WAITING_SHOW], n_waiting=len(waiting), out_new=out_new,
+               out_seen=sorted(out_seen), decided=sorted(decided), mark=[r["series"] for r in new + out_new])
+    return out
+
+
+def mark_cheap_emailed(series, day: str) -> str:
+    """After a real send of the review email: the series it showed NEW are NEW
+    no more (cheap_scan.mark_emailed's write: importing cheap_scan imports the
+    bot). An unreadable series.json is left as it is. Returns a log line."""
+    series = [s for s in series or [] if s]
+    if not series:
+        return "cheap-side series: none new to mark"
+    path = os.path.join(cheap_dir(), "series.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except FileNotFoundError:
+        st = {}
+    except (OSError, ValueError) as e:
+        return f"! cheap-side series NOT marked emailed: {path} unreadable ({e!r}); nothing written over it"
+    if not isinstance(st, dict):
+        return f"! cheap-side series NOT marked emailed: {path} is not a JSON object; nothing written over it"
+    for k in ("approved", "rejected", "seen"):
+        if not isinstance(st.get(k), dict):
+            st[k] = {}
+    for s in series:
+        e = st["seen"].setdefault(s, {"first_seen": day})
+        if isinstance(e, dict):
+            e.setdefault("emailed", day)
+    _write_json(path, st)
+    return f"cheap-side series marked emailed {day}: {', '.join(series)}"
+
+
+def _cheap_horizon(c: dict) -> str:
+    lo, hi = str(c.get("horizon_min") or "")[:10], str(c.get("horizon_max") or "")[:10]
+    return lo + (f" to {hi}" if hi and hi != lo else "")
+
+
+def _ev_cheap(ev: dict, a) -> None:
+    # 6d. the cheap-side books' series for Jack's OK (sec_cheap_approvals)
+    ca = ev.get("cheap")
+    if ca is None:
+        return
+    a("\n## 6d. Cheap-side books: far-dated series for Jack's OK (cheap_scan.py --discover, daily 08:30 ET)")
+    if ca.get("error"):
+        a(f"- ERROR: {ca['error']}")
+        return
+    if ca.get("missing"):
+        a("The daily check has not run: run-logs/cheap-scan/discover.json is missing (task KL cheap-report).")
+        return
+    new, waiting, out_new = ca.get("new") or [], ca.get("waiting") or [], ca.get("out_new") or []
+    a(f"Checked {et_str(ca.get('at'), '%m-%d %H:%M')} ET, {ca.get('age_h')}h before this pack"
+      + (" -- STALE: the daily check missed a run" if ca.get("stale") else "")
+      + f": {ca.get('books', 0):,} far books outside the list's {ca.get('watching', 0)} series. "
+      f"{len(new)} new, {ca.get('n_waiting', 0)} waiting, {len(out_new)} new left out by the timing check"
+      + (f"; {len(ca['decided'])} approved or rejected since the check ({', '.join(ca['decided'])})"
+         if ca.get("decided") else "") + "."
+      + (" series.json unreadable: NEW is the check's own flag." if ca.get("series_unreadable") else ""))
+    a("The email shows them in their own block under the decisions: never make one of them a decision card. "
+      "Approving is Jack's call (\"approve <series> for the cheap-side books\"; cheap_scan.py --approve).")
+    for c in new:
+        a(f"- NEW {c['series']} -- {_cell(c.get('title'), 90)} [{c.get('category') or '?'}]: {c.get('n_list')} "
+          f"market(s) pay ${_f(c.get('usd_day')):.2f}/day modelled, ${_f(c.get('proj')):.2f} by the program end "
+          f"{str(c.get('program_end') or '')[:10]}, ${_f(c.get('risk')):,.0f} if every rung fills; Kalshi dates it "
+          f"{_cheap_horizon(c)}; timing check "
+          + (f"{str(c['timing']).upper()} ({_cell(c.get('timing_why'), 100)})" if c.get("timing")
+             else f"NOT CHECKED ({_cell(c.get('timing_err') or 'no call', 80)})"))
+    for c in waiting:
+        a(f"- waiting since {str(c.get('first_seen') or '')[:10]}: {c['series']} -- {_cell(c.get('title'), 60)}: "
+          f"{c.get('n_list')} pay ${_f(c.get('usd_day')):.2f}/day")
+    if ca.get("n_waiting", 0) > len(waiting):
+        a(f"- and {ca['n_waiting'] - len(waiting)} more waiting (run-logs/cheap-scan/discover.json)")
+    for c in out_new:
+        a(f"- left out ({c.get('timing')}: {_cell(c.get('timing_why'), 100)}): {c['series']} -- "
+          f"{_cell(c.get('title'), 60)}, ${_f(c.get('usd_day')):.2f}/day")
+
+
+# ---------------------------------------------------------------------------
 # 0b. The north star (Jack 2026-12-06)
 # ---------------------------------------------------------------------------
 # Jack 2026-12-06: "i want to build the next great trading firm, 100x'ing my
@@ -8431,7 +8604,8 @@ def _ev_email(ev: dict, a) -> None:
 # - every account and engine as the portfolio digest records them at 07:00 ET
 #   (balance_history.csv: Kalshi's own valuation of the positions, the perps,
 #   the numbered subaccounts; deposits and withdrawals netted);
-# - the plan in moat/northstar.json: the baseline, the target, and each
+# - the plan in moat/northstar.json: the baseline, the target (100x, the
+#   direction), the working milestone (milestone_multiple, 2x first), and each
 #   workstream's ideal and milestones. It stays private like everything under
 #   run-logs, because the repo is public;
 # - the steps taken: ledger items of kind northstar, and milestone moves in
@@ -8439,7 +8613,12 @@ def _ev_email(ev: dict, a) -> None:
 # It judges nothing. The skill reads it, judges the gap by workstream and sets
 # the day's steps (step 2b). IMM_REVIEW_NORTHSTAR=0 turns it off.
 
-NORTHSTAR_TARGET = 100.0
+NORTHSTAR_TARGET = 100.0                  # the direction, with no deadline: "100x is aspirational"
+# The working target (Jack 2026-12-06: "100x is aspirational, and it's ok to take
+# time ... can start with trying to 2x as a first milestone"). The pace is read
+# against it; moat/northstar.json's milestone_multiple names the next one.
+NORTHSTAR_MILESTONE = 2.0
+NORTHSTAR_MILESTONE_MONTHS = (6, 12, 24)  # the growth the milestone needs, over these horizons
 NORTHSTAR_BASELINE_DAY = "2026-12-06"     # the day Jack set it; moat/northstar.json may restate the baseline
 # Every run-rate is read over whole weeks. Kalshi pays most rewards in one batch
 # that lands before the Sunday 07:00 ET row, so a 30-day window holds 4 or 5 of
@@ -8625,15 +8804,24 @@ def _northstar_progress(day: date, plan: Optional[dict]) -> dict:
             "n_moved_30d": len(within(30)), "set_yesterday": yday}
 
 
+def _ns_milestone(plan: Optional[dict], target: float) -> float:
+    """The working milestone: the plan's milestone_multiple (above 1, at most the
+    target), else NORTHSTAR_MILESTONE."""
+    ms = _f((plan or {}).get("milestone_multiple"), 0.0)
+    return ms if 1.0 < ms <= target else min(NORTHSTAR_MILESTONE, target)
+
+
 def sec_northstar(day: date, ev: dict) -> dict:
-    """0b. The north star: the firm's profit run-rate against 100x the baseline,
-    its risk and capital, the system's health today, the plan's workstreams and
-    the steps taken. It measures only; the skill judges the gap (step 2b)."""
+    """0b. The north star: the firm's profit run-rate against the first milestone
+    (2x the baseline) and the aspirational 100x, its risk and capital, the
+    system's health today, the plan's workstreams and the steps taken. It
+    measures only; the skill judges the gap (step 2b)."""
     iso = day.isoformat()
     plan, plan_err = _northstar_plan()
     target = _f((plan or {}).get("target_multiple"), NORTHSTAR_TARGET) or NORTHSTAR_TARGET
+    ms = _ns_milestone(plan, target)
     win = _ns_window(plan)
-    out: dict = {"csv": BALANCE_CSV, "target_multiple": target, "window_days": win,
+    out: dict = {"csv": BALANCE_CSV, "target_multiple": target, "milestone_multiple": ms, "window_days": win,
                  "basis": "MEASURED: the portfolio digest's 07:00 ET rows; the account on Kalshi's valuation; "
                           "profit = account - deposits + withdrawals. est adds the unpaid-rewards estimate "
                           "(MODELLED)"}
@@ -8689,8 +8877,10 @@ def sec_northstar(day: date, ev: dict) -> dict:
             out["multiple"] = round(mult, 3)
             out["target_usd_day"] = round(base["usd_day"] * target, 2)
             out["log_progress"] = round(math.log(mult) / math.log(target), 3) if mult > 0 and target > 1 else None
+            out["milestone"] = {"multiple": ms, "usd_day": round(base["usd_day"] * ms, 2), "reached": mult >= ms,
+                                "log_progress": round(math.log(mult) / math.log(ms), 3) if mult > 0 and ms > 1 else None}
         # the pace: the last 4 weeks against the 4 before them, beside the growth every
-        # 4 weeks that 100x needs to stay on, over 1, 2 and 3 years from the multiple now
+        # 4 weeks that the milestone needs, over 6, 12 and 24 months from the multiple now
         rp = rates.get(f"{NORTHSTAR_PACE_DAYS}d") or {}
         if rp:
             prior_end = (date.fromisoformat(rp["to"]) - timedelta(days=NORTHSTAR_PACE_DAYS)).isoformat()
@@ -8699,9 +8889,9 @@ def sec_northstar(day: date, ev: dict) -> dict:
             if pp and pp["usd_day"] > 0 and rp["usd_day"] > 0:
                 pace["growth"] = round(rp["usd_day"] / pp["usd_day"], 3)
             m = out.get("multiple")
-            if m and 0 < m < target:
-                pace["needs"] = {str(y): round((target / m) ** (NORTHSTAR_PACE_DAYS / (365.0 * y)), 3)
-                                 for y in (1, 2, 3)}
+            if m and 0 < m < ms:
+                pace["needs"] = {str(mo): round((ms / m) ** (NORTHSTAR_PACE_DAYS / (365.0 * mo / 12.0)), 3)
+                                 for mo in NORTHSTAR_MILESTONE_MONTHS}
             out["pace"] = pace
     # the IMM's own 30 days (section 1), beside the firm's
     w30 = (ev.get("scorecard") or {}).get("30d") or {}
@@ -8838,12 +9028,17 @@ def _ev_northstar(ev: dict, a) -> None:
     ns = ev.get("northstar")
     if ns is None:
         return
-    a("\n## 0b. The north star: 100x the firm's profit, with robust risk and a bulletproof system")
+    msm = _f(ns.get("milestone_multiple"), NORTHSTAR_MILESTONE)
+    a(f"\n## 0b. The north star: {msm:g}x the firm's profit first, 100x in time, with robust risk and a "
+      "bulletproof system")
     a("Jack 2026-12-06: \"i want to build the next great trading firm, 100x'ing my current profit with robust risk "
       "controls and a bulletproof system to support it ... the daily review should be the place that you "
-      "holistically review the gap between now and the ideal and suggest improvements.\" Judge the gap by "
-      "workstream and set the day's steps (skill step 2b). The firm is every account and engine as the portfolio "
-      "digest records them at 07:00 ET, on Kalshi's own valuation, deposits and withdrawals netted [M].")
+      "holistically review the gap between now and the ideal and suggest improvements.\" Then: \"100x is "
+      "aspirational, and it's ok to take time. just something for you to always keep in the back of your mind. "
+      "can start with trying to 2x as a first milestone.\" Judge the gap by workstream and set the day's steps "
+      "toward the milestone, preferring steps that also raise the ceiling (skill step 2b). The firm is every "
+      "account and engine as the portfolio digest records them at 07:00 ET, on Kalshi's own valuation, deposits "
+      "and withdrawals netted [M].")
     if ns.get("error"):
         a(f"FAILED: {ns['error']} -- a finding of kind review.")
         return
@@ -8873,16 +9068,24 @@ def _ev_northstar(ev: dict, a) -> None:
             mtxt = "n/a" if mult is None else f"{mult:.2f}x"
             lp = ns.get("log_progress")
             ltxt = "n/a" if lp is None else f"{lp * 100:.0f}%"
-            a(f"- **Against the target:** the baseline is {_usd(base['usd_day'])}/day ({base.get('window_days')} days "
-              f"to {base.get('day')}; {base.get('source')}). Now **{mtxt}** of it, over the {_ns_span(win)} to "
-              f"{f.get('as_of')}. The target, {_f(ns.get('target_multiple')):.0f}x, is "
-              f"{_usd(ns.get('target_usd_day'))}/day; on a log scale the firm is {ltxt} of the way.")
+            mi = ns.get("milestone") or {}
+            mlp = mi.get("log_progress")
+            mltxt = "n/a" if mlp is None else f"{max(0.0, min(1.0, mlp)) * 100:.0f}%"
+            a(f"- **The milestone, {msm:g}x:** the baseline is {_usd(base['usd_day'], False)}/day "
+              f"({base.get('window_days')} days to {base.get('day')}; {base.get('source')}). Now **{mtxt}** of it, "
+              f"over the {_ns_span(win)} to {f.get('as_of')}. {msm:g}x is {_usd(mi.get('usd_day'), False)}/day; "
+              f"on a log scale the firm is {mltxt} of the way"
+              + (". **Reached**: the next milestone is Jack's call (milestone_multiple in moat/northstar.json; "
+                 "the plan's stages), a decision for the email." if mi.get("reached") else "."))
+            a(f"- **The north star, {_f(ns.get('target_multiple')):.0f}x** (aspirational, no deadline): "
+              f"{_usd(ns.get('target_usd_day'), False)}/day; on a log scale the firm is {ltxt} of the way.")
         pace = ns.get("pace") or {}
         p = pace.get("prior") or {}
         nd = pace.get("needs") or {}
         span = _ns_span(pace.get("days") or NORTHSTAR_PACE_DAYS)
-        need = ("; 100x in 1 / 2 / 3 years needs " + " / ".join(f"{nd[k]:.2f}x" for k in ("1", "2", "3") if k in nd)
-                + f" every {span}, sustained") if nd else ""
+        hz = [str(mo) for mo in NORTHSTAR_MILESTONE_MONTHS if str(mo) in nd]
+        need = (f"; {msm:g}x in " + " / ".join(hz) + " months needs " + " / ".join(f"{nd[k]:.2f}x" for k in hz)
+                + f" every {span}, sustained") if hz else ""
         if pace.get("growth") is not None:
             a(f"- **Pace [M]:** the last {span} ran {pace['growth']:.2f}x the {span} before them "
               f"({_usd(p.get('usd_day'))}/day to {p.get('to')}){need}.")
@@ -9018,6 +9221,11 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # section, whose Remote Control read it reuses; IMM_REVIEW_EMAIL=0 turns it off
     if want("email") and os.environ.get("IMM_REVIEW_EMAIL", "1") != "0":
         ev["email"] = _section("email", sec_email, day, ev)
+    # 6d. the cheap-side books' far-dated series for Jack's OK (Jack 2026-12-06: "bring 'cheap book
+    # suggestions for you to approve' into the daily review email so its centralized");
+    # IMM_REVIEW_CHEAP=0 turns it off
+    if want("cheap") and os.environ.get("IMM_REVIEW_CHEAP", "1") != "0":
+        ev["cheap"] = _section("cheap", sec_cheap_approvals, day)
     if want("data"):
         ev["data"] = _section("data", sec_data, day)
     if want("changes"):
@@ -9049,7 +9257,7 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # the system section, whose bot-log pass and git state they read
     if want("flags") and os.environ.get("IMM_REVIEW_FLAGS", "1") != "0":
         ev["flags"] = _section("flags", sec_flags, day, ev)
-    # 0b. the north star (Jack 2026-12-06): the whole firm against 100x its profit, the
+    # 0b. the north star (Jack 2026-12-06): the whole firm against its milestone (2x first), the
     # plan's workstreams and the steps taken; after the flags and the system section, whose
     # counts it reads; IMM_REVIEW_NORTHSTAR=0 turns it off
     if want("northstar") and os.environ.get("IMM_REVIEW_NORTHSTAR", "1") != "0":
@@ -9700,6 +9908,7 @@ EV_SECTIONS = (
     ("6. System health", _ev_system),
     ("6b. Limits audit", _ev_limits_audit),
     ("6c. Email", _ev_email),
+    ("6d. Cheap-side approvals", _ev_cheap),
     ("7. Data health", _ev_data),
     ("8. Changes", _ev_changes),
     ("8b. What the rules did", _ev_rules),

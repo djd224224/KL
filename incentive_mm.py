@@ -3174,20 +3174,39 @@ def series_in_blackout(series: str, now_utc: datetime) -> bool:
     MONTHLY ones stay open straight through the print and were being picked
     off — hour 3 measured -14.4c/contract against a -2.3c book average."""
     ov = SERIES_OVERRIDES.get(series)
+    inner = NIGHT_INNER_BLACKOUT.get(series)
+    if inner is not None and _in_et_window(inner[0], inner[1], now_utc):
+        return True                       # a night member's own blackout (2026-12-06)
     if not ov or not ov.blackout_et:
         return False
+    return _in_et_window(ov.blackout_et, ov.blackout_weekdays_only, now_utc)
+
+
+def _in_et_window(window: Tuple[str, str], weekdays_only: bool, now_utc: datetime) -> bool:
+    """now_utc inside the daily ("HH:MM", "HH:MM") ET window (wrapping
+    midnight when start > end); a malformed window is never inside."""
     try:
-        start_s, end_s = ov.blackout_et
+        start_s, end_s = window
         sh, sm = (int(x) for x in start_s.split(":"))
         eh, em = (int(x) for x in end_s.split(":"))
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, TypeError):
         return False
     et = now_utc.astimezone(ET)
-    if ov.blackout_weekdays_only and et.weekday() >= 5:
+    if weekdays_only and et.weekday() >= 5:
         return False
     cur = et.hour * 60 + et.minute
     start, end = sh * 60 + sm, eh * 60 + em
     return start <= cur < end if start <= end else (cur >= start or cur < end)
+
+
+# A NIGHT MEMBER KEEPS ITS OWN BLACKOUT (2026-12-06). The night family's
+# override (its window's complement as blackout_et) replaces the series' own,
+# so a member's own dark window inside 00:00-07:00 ET would go: the gas
+# monthly KXAAAGASMAXM's AAA PRINT BLACKOUT (03:05-04:00 ET; AAA posts
+# 03:18-03:36 ET and hour 3 was measured at -14.4c/contract on the gas
+# weekly/monthly books, 2026-08-04). Filled where the family's override is
+# written: series -> (its own blackout_et, blackout_weekdays_only).
+NIGHT_INNER_BLACKOUT: Dict[str, Tuple[Tuple[str, str], bool]] = {}
 
 
 # STATE STATISTICS RELEASE PAUSE (Jack 2026-10-22: "Can you pause state
@@ -7257,6 +7276,56 @@ BLOCKLIST_WIND_DOWN_EVENTS = frozenset(
 MARKET_BLOCK_SUFFIXES = tuple(
     s.strip() for s in os.environ.get("IMM_BLOCK_MARKET_SUFFIXES", "NQE").split(",")
     if s.strip())
+
+
+# NIGHT FAMILY OPEN (Jack 2026-12-06: "evaluate markets only based on their
+# night time behaviors, be open to all markets even if they're normally blocked
+# given nighttime is different"). A live member of the night family
+# (astest_family == "MLB": on IMM_ASTEST_MLB_SERIES, before ASTEST_MLB_UNTIL,
+# no stop file) is judged on its 00-07 ET evidence alone, so every block a
+# series carries for how it trades BY DAY stands aside for it in _blocked: the
+# code and launcher blocklist cuts, the series / event pattern blocks, the
+# company-KPI block, the Carbon Arc family block, the ended YouTube pilots and
+# FREEZE_SERIES. Its window (blackout 07:00-00:00 ET) keeps it dark by day;
+# positions ride outside it as for every member. Three blocks stay, because
+# they are not about how the market trades:
+#   * ANOTHER BOT'S BOOK (OWNED_ELSEWHERE_PREFIXES): the crypto fleet's monthly
+#     and annual touch markets, high_temp_trading.py's KXHIGH, the cloud
+#     mention bots and the GPU rental book. Quoting them would trip same-account
+#     self-trade prevention and cancel that bot's orders;
+#   * a strike leg that pays nothing (MARKET_BLOCK_SUFFIXES, the -NQE "does
+#     not qualify" legs);
+#   * an election night session's hand skips (ENS_SKIP_MARKETS).
+# Jack's market_stop.json hand stops (market_stopped, in the cycle) and the
+# family's stop file act as before. Membership is the decision (the review offers a night add
+# on night evidence; Jack says yes; IMM_ASTEST_MLB_SERIES + restart). The stop
+# file or IMM_ASTEST_MLB_UNTIL passing puts every block back at once.
+# IMM_NIGHT_OPEN=0 turns it off (launcher env => task-level restart).
+NIGHT_OPEN = os.environ.get("IMM_NIGHT_OPEN", "1") != "0"
+OWNED_ELSEWHERE_PREFIXES = tuple(
+    [f"KX{a}MAXMON" for a in _CRYPTO_ASSETS] + [f"KX{a}MINMON" for a in _CRYPTO_ASSETS]
+    + [f"KX{a}MAXY" for a in _CRYPTO_ASSETS] + [f"KX{a}MINY" for a in _CRYPTO_ASSETS]
+    + ["KXBTCY", "KXETHY", "KXSOLD26", "KXXRPY", "KXDOGEY", "KXBNBY", "KXHYPEY", "KXZECY"]
+    + ["KXHIGH"]                                    # high_temp_trading.py (cloud)
+    + ["KXMLBMENTION", "KXNBAMENTION", "KXNCAABMENTION"]   # mlb/nba/ncaa (cloud)
+    + _GPU_RENTAL_PREFIXES)
+
+
+def night_open_series(series: str) -> bool:
+    """A live night-family member, open past the day blocks (NIGHT_OPEN)."""
+    return NIGHT_OPEN and astest_family(series) == "MLB"
+
+
+def night_open_blocked(ticker: str) -> bool:
+    """_blocked for a NIGHT_OPEN member's market: another bot's book (the
+    IMM's own KXHIGH family aside, as in _blocked) or a strike leg that pays
+    nothing (MARKET_BLOCK_SUFFIXES, market tickers only, as in _blocked)."""
+    series = series_of(ticker)
+    if (MARKET_BLOCK_SUFFIXES and ticker.count("-") >= 2
+            and ticker.rsplit("-", 1)[1] in MARKET_BLOCK_SUFFIXES):
+        return True
+    return any(ticker.startswith(p) for p in OWNED_ELSEWHERE_PREFIXES
+               if not (p == HIGHT_PREFIX and hight_series(series)))
 
 
 # SERIES-NAME PATTERN BLOCK (Jack 2026-09-14: "block the state daily family
@@ -16641,7 +16710,12 @@ SERIES_OVERRIDES.update({
     for s in ASTEST_VH_SERIES})
 # MLB next team (2026-11-26): the x3 rungs and 150 cap, its window's
 # complement as the blackout (00:00-07:00 -> ("07:00", "00:00"), every day),
-# and safe-join -- resting behind a thin touch when a signing lands
+# and safe-join -- resting behind a thin touch when a signing lands. A
+# member's own blackout is kept beside it (NIGHT_INNER_BLACKOUT, 2026-12-06).
+NIGHT_INNER_BLACKOUT.update({
+    s: (SERIES_OVERRIDES[s].blackout_et, SERIES_OVERRIDES[s].blackout_weekdays_only)
+    for s in ASTEST_MLB_SERIES
+    if s in SERIES_OVERRIDES and SERIES_OVERRIDES[s].blackout_et})
 SERIES_OVERRIDES.update({
     s: SeriesOverride(levels=_astest_levels("MLB"), max_position=ASTEST_MLB_MAX_POSITION,
                       blackout_et=astest_blackout(ASTEST_MLB_WINDOW_ET), safe_join=True)
@@ -43904,6 +43978,10 @@ class IncentiveMarketMaker:
     def _blocked(ticker: str) -> bool:
         if ticker in ENS_SKIP_MARKETS:
             return True                   # an election night session's skip
+        if night_open_series(series_of(ticker)):
+            # NIGHT FAMILY OPEN (2026-12-06): a live night member answers only
+            # to another bot's book
+            return night_open_blocked(ticker)
         prefixes = SERIES_BLOCKLIST_PREFIXES
         if ticker.startswith(HIGHT_PREFIX) and hight_series(series_of(ticker)):
             # the IMM's own high-temperature family (2026-10-23): the "KXHIGH"
@@ -49964,6 +50042,7 @@ class IncentiveMarketMaker:
         want = [t for t, p in self.pnl.pos.items()
                 if t not in managed and abs(p) >= REDUCE_ONLY_MIN_CONTRACTS
                 and ca_family_blocked(series_of(t))
+                and not night_open_series(series_of(t))      # a night member is not off
                 and abs(positions.get(t, 0.0) - p) < MANUAL_STANDOFF_CONTRACTS]
         keep = set(want)
         for t in [t for t in self._ca_family_unwind if t not in keep]:
@@ -57836,6 +57915,15 @@ class IncentiveMarketMaker:
                 f"{astest_knob(_f, 'BURST_PAUSE_MIN'):g}m"
                 + (f"; STOPPED ({_stop})" if astest_family_stopped(_f) else
                    f"; stop file {_stop}"))
+        if ASTEST_ENABLE and ASTEST_MLB_ENABLE:
+            log("night family open (2026-12-06): "
+                + ("ON -- a live member stands outside the day blocks; another bot's "
+                   "book, a no-reward leg and ENS skips stay blocked"
+                   if NIGHT_OPEN else "OFF (IMM_NIGHT_OPEN=0)")
+                + "; own blackouts kept: "
+                + (", ".join(f"{s} {'-'.join(w)} ET{' weekdays' if wd else ''}"
+                             for s, (w, wd) in sorted(NIGHT_INNER_BLACKOUT.items()))
+                   or "none"))
         if ALBUM_PRE_RELEASE_ENABLE and ALBUM_PRE_RELEASE_SIZE_MULT > 0:
             log(f"first-week streams before release (2026-12-02): "
                 f"{','.join(sorted(ALBUM_PRE_RELEASE_SERIES))} quoted at every hour at "

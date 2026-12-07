@@ -30,10 +30,12 @@ was listed since, is shown as a note, no reason to watch. Each run records
 the statuses it read under its day in cheap_report.json; the next email
 compares with the newest earlier day's record, and with none, every market
 resting nothing counts as new.
-Then NEW FAR-DATED SERIES FOR YOU TO APPROVE (Jack 2026-11-08: "Add it"): the
-series outside the list where a 1-2c rung would pay, from the morning's
-cheap_scan.py --discover (run-logs/cheap-scan/discover.json); NEW until one
-email has shown it (the subject counts them). Approving is Jack's call.
+Then one line on the new far-dated series for Jack to approve (the series
+outside the list where a 1-2c rung would pay, from the morning's cheap_scan.py
+--discover, run-logs/cheap-scan/discover.json): since 2026-12-06 the list
+itself is in the IMM daily review email (imm_review.py section 6d; Jack:
+"bring 'cheap book suggestions for you to approve' into the daily review
+email so its centralized"), which marks them shown. This email counts them.
 
 THE EMAIL IS HTML, laid out like the nights pilot's (send_mlb_nights_report.py;
 Jack 2026-11-29: "improve cheap side email to make it clearer and easier to
@@ -598,12 +600,11 @@ def build(day, now):
         pass
     disc_err = None
     try:
-        disc_lines, n_new = cs.render_discover(disc, now)
+        disc_line = discover_pointer(disc)
     except Exception as e:  # noqa: BLE001  (the money part still goes out)
-        disc_lines, n_new, disc = ["", f"NEW FAR-DATED SERIES: discover.json unreadable ({e!r})."], 0, None
         disc_err = repr(e)
-    return {"disc_lines": disc_lines, "n_new": n_new, "disc_err": disc_err,
-            "disc_series": [x["series"] for x in (disc or {}).get("candidates") or []],
+        disc_line, disc = discover_pointer(None, disc_err), None
+    return {"disc_line": disc_line, "disc_err": disc_err,
             "day": str(day), "lo": lo, "hi": hi_eff, "per": per, "pos": pos, "vals": vals,
             "day_rew": day_rew, "day_fill_cost": day_fill_cost, "day_fill_worth": day_fill_worth,
             "day_bought_usd": sum(x["fill_cost"] for x in per),
@@ -647,7 +648,8 @@ def render(c):
                      f"stopped resting.")
     if c.get("notes"):
         lines.append("Not a reason to watch: " + "; ".join(c["notes"]) + ".")
-    lines += c.get("disc_lines") or []
+    if c.get("disc_line"):
+        lines += ["", c["disc_line"]]
     lines += ["", "By market, yesterday (rewards, share of the day quoted, rung, fills; position since launch):"]
     for x in sorted(c["per"], key=lambda x: -x["usd"]):
         p = c["pos"].get(x["t"]) or {}
@@ -755,74 +757,19 @@ def _by_event(c, tickers):
     return ", ".join(f"{_esc(_ev_name(c, e))} {k}" for e, k in n.most_common())
 
 
-def discover_html(d, now, err=None):
-    """The new-series section of the HTML email (cheap_scan.discover_split:
-    the same series as the text's section)."""
+def discover_pointer(d, err=None) -> str:
+    """The line that stands where the approval list was: the list, and how to
+    approve, is in the IMM daily review email since 2026-12-06 (Jack: "bring
+    'cheap book suggestions for you to approve' into the daily review email so
+    its centralized"). NEW counts the series no review email has shown yet."""
     if err:
-        return f'<p style="{S_P}">The daily check could not be read ({_esc(err)}).</p>'
+        return f"New far-dated series for your OK: the daily check could not be read ({err})."
     if not d:
-        return (f'<p style="{S_P}">The daily check did not run (run-logs/cheap-scan/discover.json '
-                f'missing).</p>')
-    cands, new, old, out_new = cs.discover_split(d)
-    at = cs.ts(d["at"])
-    at_et = at.astimezone(imm.ET)
-    age_h = (now - at).total_seconds() / 3600
-    h = [f'<p style="{S_P}">{len(new)} new, {len(old)} waiting'
-         + (f", {len(out_new)} left out as able to settle soon" if out_new else "")
-         + f' (checked {at_et:%a %b} {at_et.day} {at_et:%H:%M} ET: {d.get("books", 0):,} far books outside '
-           f'the list\'s {len(d.get("watching") or [])} series)'
-         + (f' <b style="color:{BAD}">STALE, {age_h:.0f}h old</b>' if age_h > 26 else "") + ".</p>"]
-    if not cands:
-        h.append(f'<p style="{S_P}">None: no other series has a far-dated market where a 1-2c rung projects '
-                 f'{usd(d.get("bar", 1.1), False)} by its program end at {usd(d.get("max_usd", 50), False)} '
-                 f'a market' + (", and that the timing check passes" if out_new else "") + ".</p>")
-    rows = []
-    for x in new + old[:10]:
-        is_new = x in new
-        top = ""
-        if is_new:
-            top = "<br>".join(
-                f'{_esc(m["ticker"])} ({_esc(m["sub"])}): {m["side"].upper()} bid {_cents(m["px"])} x '
-                f'{m["size"]:,}, {m["share"] * 100:.0f}% of its side, {usd(m["usd_day"], False)} a day'
-                for m in (x.get("top") or [])[:3])
-            more = "; ".join(s for s in (
-                f'{x["yours"]} more with your orders there' if x.get("yours") else "",
-                f'{x["bot_more"]} more the bot already earns on' if x.get("bot_more") else "") if s)
-            top = "<br>".join(s for s in (top, _esc(more)) if s)
-        hz = _md(x["horizon_min"]) + f', {x["horizon_min"][:4]}'
-        if x["horizon_max"][:10] != x["horizon_min"][:10]:
-            hz += f' to {_md(x["horizon_max"])}, {x["horizon_max"][:4]}'
-        timing = (f'{_esc(x["timing"].upper())}' + _small(_esc(x.get("timing_why") or "-")) if x.get("timing")
-                  else "NOT CHECKED" + _small(_esc(x.get("timing_err") or "no call") + "; judge it yourself"))
-        rows.append([
-            (f'<b style="color:{GOOD}">NEW</b> ' if is_new else "") + _esc(x["series"])
-            + _small(_esc(x["title"]) + (f' [{_esc(x["category"])}]' if x.get("category") else "")
-                     + (f"<br>{top}" if top else "")),
-            f'{usd(x["usd_day"], False)} a day on {x["n_list"]} market{"s" if x["n_list"] != 1 else ""}'
-            + _small(f'{usd(x["proj"], False)} by the program end {_md(x["program_end"])}'),
-            usd(x["risk"], False),
-            hz + _small(_esc(f'Kalshi on an early close: "{x["early"]}"') if x.get("early") else ""),
-            timing,
-            ("new" if is_new else f'waiting since {_md(x["first_seen"])}')])
-    if rows:
-        h.append(_tbl(["series", "pays (modelled)", "if every rung fills", "decided (Kalshi's date)",
-                       "timing check", "seen"], rows))
-    if len(old) > 10:
-        h.append(f'<p style="{S_SMALL}">{len(old) - 10} more waiting: run-logs/cheap-scan/discover.json.</p>')
-    if out_new:
-        h.append(f'<p style="{S_P}">Left out by the timing check (it can settle before 6 months; say "approve '
-                 f'&lt;series&gt;" to overrule): ' + "; ".join(
-                     f'{_esc(x["series"])}, {_esc(x["title"][:60])} ({_esc(x["timing"])}: '
-                     f'{_esc(x.get("timing_why") or "-")}; {usd(x["usd_day"], False)} a day)' for x in out_new)
-                 + ".</p>")
-    if cands or out_new:
-        h.append(f'<p style="margin:0 0 10px 0;color:{MUTED};font-size:12px">Could it settle tomorrow: a proof, '
-                 f'an announcement, a signing, a transfer? Then it is not truly far (your 11/08 call on KXPNP, '
-                 f'P vs NP before 2028). A headless Claude makes that call first (scheduled and slow pass; '
-                 f'sudden and soon are left out); Kalshi\'s dates and its early-close flag cannot. To quote one, '
-                 f'tell Claude "approve &lt;series&gt; for the cheap-side books"; to stop seeing it, "reject '
-                 f'&lt;series&gt;" (cheap_scan.py --approve / --reject).</p>')
-    return "\n".join(h)
+        return ("New far-dated series for your OK: the daily check did not run "
+                "(run-logs/cheap-scan/discover.json missing).")
+    _cands, new, old, _out_new = cs.discover_split(d)
+    return (f"New far-dated series for your OK: {len(new)} new, {len(old)} waiting at the latest check. The list, "
+            f"and how to approve, is in the morning IMM daily review email now.")
 
 
 def render_html(c, now=None):
@@ -1058,8 +1005,8 @@ def render_html(c, now=None):
     if len(mk) > MAX_MARKET_ROWS:
         h.append(f'<p style="{S_SMALL}">{len(mk) - MAX_MARKET_ROWS} more markets not shown.</p>')
 
-    h.append(f'<h3 style="{S_H3}">New far-dated series for you to approve</h3>')
-    h.append(discover_html(c.get("disc"), now, c.get("disc_err")))
+    if c.get("disc_line"):
+        h.append(f'<p style="{S_P}">{_esc(c["disc_line"])}</p>')
     h.append(f'<p style="margin:12px 0 0 0;color:{MUTED};font-size:12px">Rewards are the bot\'s own share model '
              f'over the day (cycle log est_frac x pool, gaps capped at 15 min), not Kalshi\'s credit: Kalshi pays '
              f'a market only once it banks $1 in its program period, and it has paid ~1.15x the model. Fills are '
@@ -1076,8 +1023,7 @@ def subject(c):
     nf = c.get("n_fills_day") or 0
     fills = f"trading {usd(trading)} on {nf} fill{'s' if nf != 1 else ''}" if nf else "no fills"
     return (f"Cheap-side books, {d:%a %b} {d.day}: {usd(c['day_rew'] + trading)} net (rewards "
-            f"{usd(c['day_rew'], False)} modelled, {fills}) -- {c['verdict']}; since launch {usd(c['net_all'])}"
-            + (f" | {c['n_new']} new series to approve" if c.get("n_new") else ""))
+            f"{usd(c['day_rew'], False)} modelled, {fills}) -- {c['verdict']}; since launch {usd(c['net_all'])}")
 
 
 def main(argv=None) -> int:
@@ -1133,7 +1079,6 @@ def main(argv=None) -> int:
     if not ok:
         return 1
     if not (args.test or args.day):
-        cs.mark_emailed(c.get("disc_series") or [], str(today_et))   # NEW only in one email
         try:
             with open(marker, "w") as fh:
                 fh.write(now.isoformat())
