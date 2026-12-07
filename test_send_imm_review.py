@@ -263,5 +263,40 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(sr._teaser(""), "")
 
 
+class NorthstarPoolLineTests(unittest.TestCase):
+    """The north-star card says our share of Kalshi's reward pool every day (evidence 0b,
+    R-261206-16; Jack 2026-12-07: "Measure our share of Kalshi's reward pool every day"). Made-up
+    numbers: the repo is public."""
+    PS = {"days": 28, "credits_through": "2026-12-05", "credits_age_days": 1,
+          "now": {"from": "2026-11-08", "to": "2026-12-05", "pool_usd": 1000.0, "credited_usd": 25.0,
+                  "share": 0.025},
+          "prior": {"from": "2026-10-11", "to": "2026-11-07", "pool_usd": 800.0, "credited_usd": 16.0,
+                    "share": 0.02}}
+
+    def test_the_line_says_both_windows_measured(self):
+        line = sr._ns_pool_line(self.PS)
+        self.assertEqual(line, "Our share of Kalshi's reward pool [M]: 2.50% over the 4 weeks to 2026-12-05 "
+                               "(pool $1,000/day, our credits $25/day); 2.00% the 4 weeks before.")
+
+    def test_old_credits_say_so_and_a_failed_read_is_a_line(self):
+        ps = dict(self.PS, credits_age_days=6, prior={})
+        line = sr._ns_pool_line(ps)
+        self.assertNotIn("the 4 weeks before", line)
+        self.assertIn("the credits on file end 2026-12-05, 6 days back: paste the newest statements", line)
+        self.assertEqual(sr._ns_pool_line({"error": "reward_credits.csv holds no credit"}),
+                         "Our share of Kalshi's reward pool: not read (reward_credits.csv holds no credit).")
+        self.assertEqual(sr._ns_pool_line(None), "")
+        self.assertIn("no share", sr._ns_pool_line(dict(self.PS, now={"share": None})))
+
+    def test_the_card_and_the_text_carry_it(self):
+        ctx = {"ev": {"northstar": {"pool": self.PS}}}
+        self.assertIn("2.50% over the 4 weeks to 2026-12-05", sr.render_northstar(ctx, fallback=True))
+        self.assertTrue(any("2.50% over the 4 weeks" in ln for ln in sr.northstar_text(ctx, fallback=True)))
+        ctx = {"ev": {"northstar": {"window_days": 28}}}    # IMM_REVIEW_POOL_SHARE=0: no line at all
+        page = sr.render_northstar(ctx, fallback=True)
+        self.assertIn("The north star", page)
+        self.assertNotIn("reward pool", page)
+
+
 if __name__ == "__main__":
     unittest.main()

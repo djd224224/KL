@@ -61,6 +61,7 @@ the day's email headers over IMAP, read-only, from the account the alerts go to
 from __future__ import annotations
 
 import argparse
+import calendar
 import csv
 import email
 import email.header
@@ -122,6 +123,7 @@ _SUPPLY_CACHE: dict = {}
 _SUPPLY_BASIS: dict = {}       # day -> "complete" | "capped": how that day's program_history read Kalshi's list
 _BOT_MODULES = None
 _BOOK_MEMO: dict = {}          # sec_books: the config timeline, the wave lists, each day's partition
+_POOL_MEMO: dict = {}          # pool_share: the program list's pass, by the file's size and mtime
 
 
 def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None,
@@ -133,6 +135,7 @@ def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None
     _SUPPLY_CACHE.clear()
     _SUPPLY_BASIS.clear()
     _BOOK_MEMO.clear()
+    _POOL_MEMO.clear()
     _BOT_MODULES = None
     LIVE_REPO =repo or os.environ.get("IMM_REVIEW_REPO") or r"C:\Users\jackd\Documents\KL"
     # Claude Code's project memory for the repo: the notes other sessions write
@@ -1197,11 +1200,36 @@ def book_of(t: str, specs: List[dict]) -> Optional[str]:
 
 
 _BOOK_SUMS = ("rew", "pnl", "fills", "cts", "rest", "cr", "cs")
+# A 0.1c mark move is $0.001 a contract held (R-261130-07): the cheap-side book holds a
+# six-figure count of contracts near 1c, so one tick on its biggest event read as a
+# strategy's losing day and a since-live LOSING flag. Held: each market's larger of its
+# day-start and day-end position. A net at or under a tick on what is held is WITHIN A
+# TICK, never LOSING.
+TICK_USD = 0.001
+
+
+def _held(v: dict) -> float:
+    return max(abs(_f(v.get("pos0"))), abs(_f(v.get("pos1"))))
+
+
+def _tick(held) -> float:
+    return round(_f(held) * TICK_USD, 3)
+
+
+def _within_tick(net, held) -> bool:
+    t = _tick(held)
+    return t > 0 and abs(_f(net)) <= t
+
+
+def _tick_str(held) -> str:
+    """'$166.94 on 166,940 held': one 0.1c tick and the contracts it moves."""
+    return f"{usd(_tick(held), False)} on {_f(held):,.0f} held" if _tick(held) > 0 else "none held"
 
 
 def _book_add(acc: dict, v: dict) -> None:
     for k in _BOOK_SUMS:
         acc[k] = acc.get(k, 0.0) + _f(v.get(k))
+    acc["held"] = acc.get("held", 0.0) + _held(v)
     acc["markets"] = acc.get("markets", 0) + 1
     if _f(v.get("rew")) > 0:
         acc["markets_rew"] = acc.get("markets_rew", 0) + 1
@@ -1216,6 +1244,8 @@ def _book_round(a: Optional[dict]) -> dict:
     out["new_fills"] = round(_f(a.get("pnl")) - _f(a.get("cr")) - _f(a.get("cs")), 2)
     for k in ("markets", "markets_rew", "markets_filled"):
         out[k] = int(a.get(k, 0))
+    out["held"] = round(_f(a.get("held")))           # a day's rows only (_sum_days does not carry it)
+    out["tick"] = _tick(a.get("held"))
     return out
 
 
@@ -1483,16 +1513,30 @@ def _ev_books(ev: dict, a) -> None:
     a("A pilot is judged against its own stop rule; a wave or a family against its 7 days and its history. A "
       "series that joins a strategy counts as the strategy's for the whole day it joins.")
     a("")
-    a("| Strategy | Status | How it runs | Markets | Rewards | Trading | Net | 7 days | Since launch |")
-    a("|---|---|---|---:|---:|---:|---:|---:|---:|")
+    a("0.1c tick: a 0.1c mark move on the contracts the strategy held on the day (each market's larger of its "
+      "start and end position), $0.001 a contract; **WITHIN A TICK**: the day's net is no bigger than that, so "
+      "it says nothing either way (R-261130-07).")
+    a("")
+    a("| Strategy | Status | How it runs | Markets | Rewards | Trading | Net | 0.1c tick | 7 days | Since launch |")
+    a("|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
     for r in bk.get("strategies") or []:
         d, w, s = r.get("day") or {}, r.get("d7") or {}, r.get("since") or {}
         since = (f"{usd(s.get('net'))} since {r['since_from'][5:]}" if r.get("since_from") else "n/a")
         if r.get("capped"):
             since += f" (the last {BOOK_SINCE_MAX_DAYS} days)"
+        tick = _tick_str(d.get("held")) + (" **WITHIN A TICK**" if _within_tick(d.get("net"), d.get("held")) else "")
         a(f"| {r['label']} | {r.get('status') or '?'} | {_cell(r.get('how') or '', 70)} | {d.get('markets', 0)} | "
-          f"{usd(d.get('rew'))} | {usd(d.get('pnl'))} | **{usd(d.get('net'))}** | {usd(w.get('net'))} "
+          f"{usd(d.get('rew'))} | {usd(d.get('pnl'))} | **{usd(d.get('net'))}** | {tick} | {usd(w.get('net'))} "
           f"({w.get('days', 0)}d) | {since} |")
+    ch = next((r for r in bk.get("strategies") or [] if r.get("key") == "cheap" and r.get("day")), None)
+    if ch:
+        d = ch["day"]
+        carry = _f(d.get("cr")) + _f(d.get("cs"))
+        a(f"\n{ch['label']}, the day split: net {usd(d.get('net'))} = rewards {usd(d.get('rew'))} and new fills "
+          f"{usd(d.get('new_fills'))}, against carry {usd(carry)} (the inventory held into the day, re-marked "
+          f"{usd(d.get('cr'))} and settled {usd(d.get('cs'))}); {_f(d.get('held')):,.0f} contracts held, so one "
+          f"0.1c tick is {usd(d.get('tick'), False)}"
+          + (": **WITHIN A TICK**." if _within_tick(d.get("net"), d.get("held")) else "."))
     q = bk.get("quiet") or []
     if q:
         a("\nNot running and holding nothing in 7 days: "
@@ -1573,6 +1617,129 @@ def _round_row(a: dict, keys=("rew", "pnl", "net", "fills", "cts", "rest")) -> d
     return out
 
 
+# Fills by OUR book side (R-261130-06). The pack showed losses by family, series and
+# market, and fill edge and mark-outs by family, never our bid against our ask, so a
+# one-sided leak (11/30: a Vercel series that lost only on its bids) took a hand script
+# over weeks of fills each time. Under the persistent losers (section 2, 30 days) and the
+# flagged events (section 2b, 7 days): each side's fills valued to date, the mid band
+# (fills at 25-75c) apart. one_sided: one side carries SIDE_ONE_SIDED of the loss on
+# SIDE_ONE_SIDED_CTS+ contracts of its own. IMM_REVIEW_SIDE_SPLIT=0 turns it off.
+SIDE_SERIES_DAYS = 30
+SIDE_EVENT_DAYS = 7
+SIDE_ONE_SIDED = 0.8
+SIDE_ONE_SIDED_CTS = 300.0
+SIDE_MID = (25.0, 75.0)          # the mid band, by fill price in cents
+
+
+def side_split_on() -> bool:
+    return os.environ.get("IMM_REVIEW_SIDE_SPLIT", "1") != "0"
+
+
+def _markets_meta() -> dict:
+    global _META
+    if _META is None:
+        _META = _load_json(os.path.join(CACHE_DIR, "markets_meta.json"), {}) or {}
+    return _META
+
+
+def fills_by_side(keys: Iterable[str], by: str, day: date, days: int, now: Optional[float] = None) -> dict:
+    """Our fills on `keys` (series when by is "series", else events) over the
+    `days` ET days to `day`, split by OUR book side -- bid: we bought YES, ask:
+    we sold it -- each valued to date: the settlement, else the bot's newest
+    held mark, else the market record's value (imm_quoted_windows.now_values,
+    the dashboard's order), d * (value - price) * contracts. Taker and pad
+    fills are left out as the mark-outs leave them out, and counted apart; a
+    fill with no value now is counted apart too. MEASURED.
+    {"days", "from", "to", "keys": {key: {"bid": side, "ask": side, "apart",
+    "unvalued_cts", "loss_share", "one_sided"}}}; a key with no fill is absent."""
+    import imm_quoted_windows as qw
+    want = set(keys or ())
+    lo = day - timedelta(days=days - 1)
+    out: dict = {"days": days, "from": lo.isoformat(), "to": day.isoformat(), "keys": {}}
+    if not want:
+        return out
+    now = time.time() if now is None else float(now)
+    t0, t1 = et_bounds(lo)[0], et_bounds(day)[1]
+
+    def key(t: str) -> str:
+        return series_of(t) if by == "series" else event_of(t)
+
+    fills = [f for f in qw.load_fills(STATUS_DIR, t0, t1) if key(f["t"]) in want]
+    if not fills:
+        return out
+    held, _at = qw.latest_held_marks(STATUS_DIR, now)
+    vals = qw.now_values({f["t"] for f in fills}, qw.load_settlements(STATUS_DIR, t0, max(t1, now)), held,
+                         _markets_meta())
+
+    def side() -> dict:
+        return {"fills": 0, "cts": 0.0, "usd": 0.0, "mid_cts": 0.0, "mid_usd": 0.0}
+
+    acc: Dict[str, dict] = {}
+    for f in fills:
+        x = acc.setdefault(key(f["t"]), {"bid": side(), "ask": side(), "apart": {"fills": 0, "cts": 0.0},
+                                         "unvalued_cts": 0.0})
+        if f["taker"] or f["pad"]:
+            x["apart"]["fills"] += 1
+            x["apart"]["cts"] += f["n"]
+            continue
+        v = vals.get(f["t"])
+        if v is None:
+            x["unvalued_cts"] += f["n"]
+            continue
+        d = 1.0 if f["side"] == "bid" else -1.0
+        mt = d * (v[0] - f["px"]) * f["n"] / 100.0
+        s = x[f["side"]]
+        s["fills"] += 1
+        s["cts"] += f["n"]
+        s["usd"] += mt
+        if SIDE_MID[0] <= f["px"] <= SIDE_MID[1]:
+            s["mid_cts"] += f["n"]
+            s["mid_usd"] += mt
+    for x in acc.values():
+        for sd in ("bid", "ask"):
+            s = x[sd]
+            s["c"] = cpc(s["usd"], s["cts"])
+            for k in ("cts", "mid_cts"):
+                s[k] = round(s[k], 1)
+            for k in ("usd", "mid_usd"):
+                s[k] = round(s[k], 2)
+        x["apart"]["cts"] = round(x["apart"]["cts"], 1)
+        x["unvalued_cts"] = round(x["unvalued_cts"], 1)
+        loss = {sd: max(0.0, -x[sd]["usd"]) for sd in ("bid", "ask")}
+        tot = loss["bid"] + loss["ask"]
+        top = max(("bid", "ask"), key=lambda sd: loss[sd])
+        x["loss_share"] = round(loss[top] / tot, 3) if tot > 0 else None
+        x["one_sided"] = (top if tot > 0 and loss[top] / tot >= SIDE_ONE_SIDED
+                          and x[top]["cts"] >= SIDE_ONE_SIDED_CTS else None)
+    out["keys"] = acc
+    return out
+
+
+def _side_text(k: str, x: Optional[dict]) -> str:
+    """One key's line under a table: each side's contracts, $ to date, c a
+    contract and its mid band; what was left apart; ONE-SIDED in bold."""
+    if not x:
+        return f"- {k}: no fills in the window"
+
+    def one(lab: str, s: dict) -> str:
+        if not s.get("cts"):
+            return f"{lab} none"
+        return (f"{lab} {s['cts']:,.0f} ct {usd(s['usd'])} ({_c(s.get('c'))}; mid band {s['mid_cts']:,.0f} ct "
+                f"{usd(s['mid_usd'])})")
+
+    ap = x.get("apart") or {}
+    extra = []
+    if ap.get("fills"):
+        extra.append(f"{ap['fills']} taker/pad fill(s), {ap['cts']:,.0f} ct, left out")
+    if x.get("unvalued_cts"):
+        extra.append(f"{x['unvalued_cts']:,.0f} ct with no value now, left out")
+    sd = x.get("one_sided")
+    return (f"- {k}: " + one("bids", x["bid"]) + "; " + one("asks", x["ask"])
+            + ("; " + "; ".join(extra) if extra else "")
+            + (f". **ONE-SIDED: the {sd}s carry {_f(x.get('loss_share')) * 100:.0f}% of the loss**" if sd else "")
+            + ".")
+
+
 def sec_attribution(day: date) -> dict:
     iso = day.isoformat()
     days = [d for d in archive_days() if d <= iso]
@@ -1601,6 +1768,9 @@ def sec_attribution(day: date) -> dict:
         families.append({"family": f, "day": _round_row(a), "d7": _round_row(b),
                          "d30": _round_row(c)})
     ev_d = _agg(d_rows, event_of)
+    held_ev: Dict[str, float] = defaultdict(float)      # the contracts a 0.1c tick moves (R-261130-07)
+    for t, v in d_rows:
+        held_ev[event_of(t)] += _held(v)
     ser7, ser30 = _agg(rows7, series_of), _agg(rows30, series_of)
     worst_ev = sorted(ev_d.items(), key=lambda kv: kv[1]["net"])[:12]
     best_ev = sorted(ev_d.items(), key=lambda kv: -kv[1]["net"])[:8]
@@ -1613,9 +1783,10 @@ def sec_attribution(day: date) -> dict:
     losers.sort(key=lambda x: x[1]["net"])
     winners = sorted(((s, a) for s, a in ser30.items() if a["net"] > 0),
                      key=lambda x: -x[1]["net"])[:10]
-    return {
+    out = {
         "families": families,
-        "worst_events": [{"event": e, **_round_row(a)} for e, a in worst_ev],
+        "worst_events": [{"event": e, **_round_row(a), "held": round(held_ev[e]), "tick": _tick(held_ev[e]),
+                          "within_tick": _within_tick(a["net"], held_ev[e])} for e, a in worst_ev],
         "best_events": [{"event": e, **_round_row(a)} for e, a in best_ev],
         "worst_markets": [{"ticker": t, "pnl": round(_f(v.get("pnl")), 2),
                            "carry_remark": round(_f(v.get("cr")), 2),
@@ -1635,6 +1806,16 @@ def sec_attribution(day: date) -> dict:
                            for s, a in winners],
         "windows": {"d7_from": win7[0] if win7 else None, "d30_from": win30[0] if win30 else None},
     }
+    # the persistent losers' fills by our own book side (R-261130-06)
+    if side_split_on() and out["persistent_losers"]:
+        try:
+            ss = fills_by_side([r["series"] for r in out["persistent_losers"]], "series", day, SIDE_SERIES_DAYS)
+            out["side_split"] = {k: ss[k] for k in ("days", "from", "to")}
+            for r in out["persistent_losers"]:
+                r["sides"] = ss["keys"].get(r["series"])
+        except Exception as e:  # noqa: BLE001 -- a line of its own, never the section
+            out["side_split"] = {"error": f"{type(e).__name__}: {e}"}
+    return out
 
 
 EXIT_TOP = 25          # the exit book's rows in the pack, the largest losses first
@@ -1723,6 +1904,42 @@ CONC_EVENT_BASE = 1000.0          # the launcher's IMM_MAX_EVENT, before any fam
 CONC_ONE_WAY = 0.8                # the day's fills on one side ...
 CONC_MIN_CTS = 500.0              # ... on at least this many contracts
 CONC_SHOW = 15
+# R-261129-05: monthly rain built a large book one way on the last day its pool paid, and
+# no section said the program was ending. Each flagged event now shows its program's
+# days left (the latest period end among its markets in Kalshi's program list, from the
+# end of the review day) and how many of its markets' programs had ended by then; a
+# flagged event whose program ends within CONC_END_DAYS of the day's end, or ended in
+# the day, is BUILDING INTO A PROGRAM END: its inventory outlives the pool that paid for it.
+# A rolling program (CONC_ROLLING+ periods back to back) is listed only a period or two
+# ahead and renews (12/06: all three such rows were daily or weekly rolls listed 2 days
+# out), so it counts only once its list ends inside the day: by the list's write, 8 hours
+# later, a renewal would be listed.
+CONC_END_DAYS = 2.0
+CONC_END_FLAG = "BUILDING INTO A PROGRAM END"
+CONC_ROLLING = 3                  # this many periods back to back: a rolling program that may renew
+CONC_ROLL_GAP_S = 3600.0          # a gap up to this long still counts as back to back
+
+
+def event_program(day_end: float, markets: Optional[Dict[str, list]]) -> dict:
+    """An event's program as of `day_end`, from its markets' periods
+    (program_events): days left to the latest period end (negative once it
+    ended), the markets with a program and those whose last period ended by
+    then, and the run of back-to-back periods that ends the market lasting
+    longest ("rolling" from CONC_ROLLING of them)."""
+    ends = {t: max(b for _a, b in ps) for t, ps in (markets or {}).items() if ps}
+    if not ends:
+        return {"markets": 0}
+    last = max(ends, key=lambda t: (ends[t], t))
+    end = ends[last]
+    ps = sorted(markets[last])
+    run = 1
+    for (_a0, b0), (a1, _b1) in zip(reversed(ps[:-1]), reversed(ps[1:])):
+        if abs(a1 - b0) > CONC_ROLL_GAP_S:
+            break
+        run += 1
+    return {"markets": len(ends), "ended": sum(1 for b in ends.values() if b <= day_end),
+            "end": end, "end_et": et_str(end), "days_left": round((end - day_end) / 86400.0, 2),
+            "rolling": run if run >= CONC_ROLLING else None}
 
 
 def sec_concentration(day: date) -> dict:
@@ -1791,8 +2008,36 @@ def sec_concentration(day: date) -> dict:
         if x["net"] or traded:
             rows.append(x)
     flagged = [x for x in rows if x["flag"]]
-    # a one-way build inside a paying program first, then by money at cost
-    flagged.sort(key=lambda x: (not x["paying"], not any("%" in w for w in x["flag"]), -x["cost"]))
+    # each flagged event's program: days left from the day's end, markets ended (R-261129-05)
+    prog_err = None
+    if flagged:
+        try:
+            pe = program_events({x["event"] for x in flagged}, {x["series"] for x in flagged})
+        except Exception as e:  # noqa: BLE001 -- the columns read n/a, never the section
+            pe = {"error": f"{type(e).__name__}: {e}"}
+        prog_err = pe.get("error")
+        day_end = et_bounds(day)[1]
+        for x in flagged:
+            p = {"error": prog_err} if prog_err else event_program(day_end, (pe.get("events") or {}).get(x["event"]))
+            x["program"] = p
+            dl = p.get("days_left")
+            x["end_flag"] = dl is not None and -1.0 < dl <= (0.0 if p.get("rolling") else CONC_END_DAYS)
+            if x["end_flag"]:
+                x["flag"].insert(0, CONC_END_FLAG)
+    # a build into a program's end first (never cut by CONC_SHOW), then a one-way build
+    # inside a paying program, then by money at cost
+    flagged.sort(key=lambda x: (not x.get("end_flag"), not x["paying"], not any("%" in w for w in x["flag"]),
+                                -x["cost"]))
+    # the shown events' fills by our own book side over a week (R-261130-06)
+    side = None
+    if side_split_on() and flagged:
+        try:
+            ss = fills_by_side([x["event"] for x in flagged[:CONC_SHOW]], "event", day, SIDE_EVENT_DAYS)
+            side = {k: ss[k] for k in ("days", "from", "to")}
+            for x in flagged[:CONC_SHOW]:
+                x["sides"] = ss["keys"].get(x["event"])
+        except Exception as e:  # noqa: BLE001 -- a line of its own, never the section
+            side = {"error": f"{type(e).__name__}: {e}"}
     fam: Dict[str, dict] = {}
     for x in flagged:
         a = fam.setdefault(x["family"], {"events": 0, "net": 0.0, "cost": 0.0, "unrealized": 0.0})
@@ -1807,7 +2052,8 @@ def sec_concentration(day: date) -> dict:
             "past_base_paying": sum(1 for x in rows if abs(x["net"]) > CONC_EVENT_BASE and x["paying"]),
             "one_way": sum(1 for x in rows if any("%" in w for w in x["flag"])),
             "flagged": len(flagged), "by_family": dict(sorted(fam.items(), key=lambda kv: kv[1]["unrealized"])),
-            "rows": flagged[:CONC_SHOW]}
+            "into_end": sum(1 for x in flagged if x.get("end_flag")), "programs_error": prog_err,
+            "side_split": side, "rows": flagged[:CONC_SHOW]}
 
 
 def _ev_concentration(ev: dict, a) -> None:
@@ -1828,16 +2074,39 @@ def _ev_concentration(ev: dict, a) -> None:
     if not rows:
         a("- none flagged")
         return
+    a(f"Program left: from the end of the review day to the latest period end among the event's markets in "
+      f"Kalshi's program list (reward_programs.json) [M]; rolling: {CONC_ROLLING}+ periods back to back, listed a "
+      f"period or two ahead as it renews. Ended: its markets whose program had ended by then. **{CONC_END_FLAG}** "
+      f"({cc.get('into_end', 0)} today): a flagged event whose program ends within {CONC_END_DAYS:g} days of the "
+      "day's end or ended in it (a rolling one: whose list ends inside the day, so it did not renew), so the "
+      "inventory outlives the pool that paid for it (R-261129-05): say what holds it after the program and what it "
+      "costs to carry or unwind."
+      + (f" The program list did not read ({cc['programs_error']}): the two columns read n/a."
+         if cc.get("programs_error") else ""))
     fam = cc.get("by_family") or {}
     if fam:
         a("By family: " + "; ".join(f"{k} {v['events']} events, net {v['net']:+,} ct, {usd0(v['cost'], False)} at "
                                      f"cost, {usd(v['unrealized'])} unrealized" for k, v in fam.items()))
-    a("| Event | Pays | Net | Gross | Strikes | At cost | Unrealized | Day bought / sold | Flag |")
-    a("|---|---|---:|---:|---:|---:|---:|---:|---|")
+    a("| Event | Pays | Program left | Ended | Net | Gross | Strikes | At cost | Unrealized | Day bought / sold | Flag |")
+    a("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
     for x in rows:
-        a(f"| {x['event']} | {'yes' if x['paying'] else 'no'} | {x['net']:+,.0f} | {x['gross']:,.0f} | "
-          f"{x['strikes']} | {usd0(x['cost'], False)} | {usd(x['unrealized'])} | "
+        left, ended = _conc_program_cells(x.get("program"))
+        a(f"| {x['event']} | {'yes' if x['paying'] else 'no'} | {left} | {ended} | {x['net']:+,.0f} | "
+          f"{x['gross']:,.0f} | {x['strikes']} | {usd0(x['cost'], False)} | {usd(x['unrealized'])} | "
           f"{x['bought']:,.0f} / {x['sold']:,.0f} | {', '.join(x['flag'])} |")
+    _ev_side_split(cc.get("side_split"), [(x["event"], x.get("sides")) for x in rows], a)
+
+
+def _conc_program_cells(p: Optional[dict]) -> Tuple[str, str]:
+    """Section 2b's Program left and Ended cells (event_program)."""
+    if not p or p.get("error"):
+        return "n/a", "n/a"
+    if not p.get("markets"):
+        return "no program", "-"
+    dl = _f(p.get("days_left"))
+    left = (f"{dl:.1f} d" if dl >= 0 else f"ended {p.get('end_et')}") + (
+        f" (rolling x{p['rolling']})" if p.get("rolling") else "")
+    return left, f"{p.get('ended', 0)} of {p['markets']}"
 
 
 def sec_adverse(day: date) -> dict:
@@ -2854,6 +3123,10 @@ def sec_system(day: date, bootstrap_days: int = 14) -> dict:
         m.update(disk_runway(m, out["retention"], disk_history(m)))
     except Exception as e:      # never fail the system section over it
         out["machine"]["runway_error"] = f"{type(e).__name__}: {e}"
+    try:            # the last clock-shift test sweep, one line beside retention's (R-261206-12)
+        out["clock_sweep"] = clock_sweep_status()
+    except Exception as e:      # never fail the system section over it
+        out["clock_sweep"] = {"present": False, "error": f"{type(e).__name__}: {e}"}
     try:
         out["remote_control"] = remote_control_status()
     except Exception as e:      # never fail the system section over it
@@ -6533,9 +6806,13 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
             # (R-261128-05: "@ 3c ($195 at risk)" read as bought at 3c, for a long
             # bought at 11c that had lost $520)
             avg_of = _snapshot_avgs()
+        held = 0.0                  # the contracts a 0.1c tick moves (R-261130-07)
         for t, v in end_rows:
+            if not match(series_of(t), event_of(t)):
+                continue
+            held += _held(v)
             pos, mk = v.get("pos1"), v.get("mk1")
-            if pos in (None, 0) or mk is None or not match(series_of(t), event_of(t)):
+            if pos in (None, 0) or mk is None:
                 continue
             risk = _at_risk(_f(pos), _f(mk))
             if big is None or risk > big["at_risk"]:
@@ -6547,7 +6824,8 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
         s0, e0 = et_bounds(sp)
         flags = []
         excess = net - usual * n
-        if net <= -SINCE_LIVE_FLAG_USD and excess <= -SINCE_LIVE_FLAG_USD:
+        within = _within_tick(net, held)     # a mark tick on what it holds: never LOSING
+        if net <= -SINCE_LIVE_FLAG_USD and excess <= -SINCE_LIVE_FLAG_USD and not within:
             flags.append("losing")
         if mt_c is not None and mt_c <= SINCE_LIVE_FLAG_MT_C and mt_cts >= SINCE_LIVE_MIN_CTS:
             flags.append("picked off")
@@ -6562,6 +6840,7 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
             "m5_c": cpc(m5, m5_cts), "mt_c": mt_c, "mt_cts": round(mt_cts, 1),
             "rest_day": round(sum(r["rest"] for r in ra) / n, 0), "markets": int(max(r["markets"] for r in ra)),
             "series_hit": len(ha), "largest": big, "flags": flags,
+            "held": round(held), "tick": _tick(held), "within_tick": within,
             "subjects": [(st[k].get("subject") or "")[:120] for k in g["keys"]][:4],
             "ids": sorted({i for k in g["keys"] for i in st[k].get("ids") or []})})
     rows.sort(key=lambda r: (not r["flags"], r["vs_usual"]))
@@ -7407,6 +7686,147 @@ def _la_err_kind(err) -> str:
     return f"{parts[0].strip()}: {parts[1].strip()}" if len(parts) > 2 else parts[0].strip()
 
 
+# The audit's own run record (R-261206-03): limits_audit/runs_<UTC day>.jsonl, a "start" row
+# ({"ev", "at", "pid", "avail_mb"}) as each run starts and an "end" row ({"ev", "at", "pid",
+# "secs", "exit", "avail_mb"}) as it ends. 12/06's 41-minute gap could not name its cause: the
+# day file holds only the runs that got as far as a row. Each gap now says what the record
+# holds for the run before it and inside it. A run's start row comes before its audit row's ts
+# (taken once it is under way), so a start up to LIMITS_AUDIT_RUN_SLACK_S after the gap's first
+# row is that row's run, and one that close to the gap's end is the run that ended it.
+LIMITS_AUDIT_RUN_SLACK_S = 60.0
+LIMITS_AUDIT_RUN_BACK_S = 3600.0     # how far back the run before a gap is looked for
+LIMITS_AUDIT_RUN_LIST = 8            # pids listed for the runs inside a gap
+
+
+def _la_runs_day(d: str, u: str, cache: dict) -> Optional[List[dict]]:
+    """One UTC day's run record: its start and end rows, each with its time ("_at") and pid
+    ("_pid"); None when the day has no file. A line that does not parse, is not a row, or
+    lacks its event, time or pid is skipped. Read-only; memoised in `cache`."""
+    if u in cache:
+        return cache[u]
+    p = os.path.join(d, f"runs_{u}.jsonl")
+    rows: Optional[List[dict]] = None
+    if os.path.exists(imm_logfiles.resolve(p)):
+        rows = []
+        for r in _iter_jsonl(p):
+            if not isinstance(r, dict) or r.get("ev") not in ("start", "end") or r.get("pid") in (None, ""):
+                continue
+            at = _ts_of(r.get("at"))
+            if at is not None:
+                rows.append(dict(r, _at=at, _pid=str(r["pid"])))
+    cache[u] = rows
+    return rows
+
+
+def _la_int(v) -> Optional[int]:
+    try:
+        return None if v is None or isinstance(v, bool) else int(round(float(v)))
+    except (TypeError, ValueError):
+        return None
+
+
+def limits_audit_gap_record(d: str, frm: float, to: float, cache: Optional[dict] = None) -> dict:
+    """What the run record says about one gap: {"record": False, "missing": [days]} when none of
+    the gap's UTC days has a file; else "before", the last run started by the gap's first row
+    (its start, pid, free RAM, and its end, secs and exit, or end None: it never finished), and
+    the runs started inside the gap, split into "unfinished" and "finished" (a finished one
+    there wrote no audit row in the gap: a start-up slower than the slack, or an exit with no
+    row). A start inside LIMITS_AUDIT_RUN_SLACK_S of the gap's end is the run that ended it."""
+    cache = {} if cache is None else cache
+
+    def days(lo: float, hi: float) -> List[str]:
+        a_ = datetime.fromtimestamp(lo, timezone.utc).date()
+        b_ = datetime.fromtimestamp(hi, timezone.utc).date()
+        return [(a_ + timedelta(days=i)).isoformat() for i in range((b_ - a_).days + 1)]
+
+    gap_days = days(frm, to)
+    read = days(frm - LIMITS_AUDIT_RUN_BACK_S, to + LIMITS_AUDIT_RUN_BACK_S)   # ends land after the gap
+    rows = {u: _la_runs_day(d, u, cache) for u in read}
+    missing = [u for u in gap_days if rows.get(u) is None]
+    if len(missing) == len(gap_days):
+        return {"record": False, "missing": missing}
+    starts: List[dict] = []
+    ends: Dict[str, List[float]] = defaultdict(list)
+    end_rows: Dict[Tuple[str, float], dict] = {}
+    for rs in rows.values():
+        for r in rs or []:
+            if r["ev"] == "start":
+                starts.append(r)
+            else:
+                ends[r["_pid"]].append(r["_at"])
+                end_rows[(r["_pid"], r["_at"])] = r
+    starts.sort(key=lambda r: r["_at"])
+    by_pid: Dict[str, List[float]] = defaultdict(list)
+    for r in starts:
+        by_pid[r["_pid"]].append(r["_at"])
+
+    def run(r: dict) -> dict:
+        """A start with its end: the first end of its pid at or after it, before that pid's next start."""
+        nxt = next((t for t in by_pid[r["_pid"]] if t > r["_at"]), None)
+        e_at = min((t for t in ends.get(r["_pid"], []) if t >= r["_at"] - 1 and (nxt is None or t < nxt)),
+                   default=None)
+        e = end_rows.get((r["_pid"], e_at)) if e_at is not None else None
+        secs = None if e is None else _f(e.get("secs"), e_at - r["_at"])     # its own wall time, else the rows'
+        return {"at": r["_at"], "pid": r.get("pid"), "avail_mb": _la_int(r.get("avail_mb")),
+                "end": e_at, "secs": None if secs is None else round(secs, 1),
+                "exit": _la_int(e.get("exit")) if e is not None else None,
+                "end_avail_mb": _la_int(e.get("avail_mb")) if e is not None else None}
+
+    prior = [r for r in starts if frm - LIMITS_AUDIT_RUN_BACK_S <= r["_at"] <= frm + LIMITS_AUDIT_RUN_SLACK_S]
+    inside = [run(r) for r in starts if frm + LIMITS_AUDIT_RUN_SLACK_S < r["_at"] < to - LIMITS_AUDIT_RUN_SLACK_S]
+    return {"record": True, "missing": missing, "before": run(prior[-1]) if prior else None,
+            "unfinished": [x for x in inside if x["end"] is None],
+            "finished": [x for x in inside if x["end"] is not None]}
+
+
+def _la_mb(vals: List[Optional[int]]) -> str:
+    v = sorted(x for x in vals if x is not None)
+    if not v:
+        return "free RAM not recorded"
+    return f"free RAM at start {v[0]:,} MB" if v[0] == v[-1] else f"free RAM at start {v[0]:,}-{v[-1]:,} MB"
+
+
+def _la_secs(s) -> str:
+    s = _f(s)
+    return f"{s:,.0f} s" + (f" ({s / 60.0:.1f} min)" if s >= 120 else "")
+
+
+def _la_gap_record_text(rec: Optional[dict]) -> str:
+    """One gap's run record as one line: the run before it, then what started inside it."""
+    if not rec:
+        return "run record not read"
+    if rec.get("error"):
+        return f"run record not read ({rec['error']})"
+    if not rec.get("record"):
+        return ("no run record (" + ", ".join(f"limits_audit/runs_{u}.jsonl" for u in rec.get("missing") or [])
+                + " not on file)")
+    b = rec.get("before")
+    if b is None:
+        parts = ["no run on record before it"]
+    else:
+        mb = f", {b['avail_mb']:,} MB free" if b.get("avail_mb") is not None else ""
+        head = f"the run before it (started {et_str(b['at'], '%H:%M:%S')} ET, pid {b.get('pid')}{mb})"
+        if b.get("end") is None:
+            parts = [f"{head} never finished"]
+        else:
+            parts = [f"{head} ran {_la_secs(b.get('secs'))}, exit "
+                     + ("n/a" if b.get("exit") is None else str(b["exit"]))]
+    un, fin = rec.get("unfinished") or [], rec.get("finished") or []
+    if not un and not fin:
+        parts.append("the task started no run")
+    if un:
+        pids = ", ".join(str(x.get("pid")) for x in un[:LIMITS_AUDIT_RUN_LIST]) + (" ..." if len(un) > LIMITS_AUDIT_RUN_LIST else "")
+        parts.append(f"{len(un)} run(s) started, never finished (pids {pids}; {_la_mb([x.get('avail_mb') for x in un])})")
+    if fin:
+        parts.append(f"{len(fin)} run(s) started and finished with no audit row in the gap ("
+                     + "; ".join(f"{et_str(x['at'], '%H:%M:%S')} ET, {_la_secs(x.get('secs'))}, exit "
+                                 + ("n/a" if x.get("exit") is None else str(x["exit"]))
+                                 for x in fin[:LIMITS_AUDIT_RUN_LIST]) + ")")
+    if rec.get("missing"):
+        parts.append("no run record for " + ", ".join(rec["missing"]))
+    return "; ".join(parts)
+
+
 def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
     """6b. The independent limits audit (imm_limits_audit.py: outside the bot, read-only, every
     5 min; Jack 2026-12-06): its runs on the ET day, the breaches it saw and confirmed (each
@@ -7444,6 +7864,13 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
     out["gaps"] = [{"from": round(a_), "to": round(b_), "min": round((b_ - a_) / 60.0, 1)}
                    for a_, b_ in steps if b_ - a_ > LIMITS_AUDIT_GAP_MIN * 60][:20]
     out["longest_gap_min"] = round(max((b_ - a_ for a_, b_ in steps), default=0.0) / 60.0, 1)
+    # each gap's run record (R-261206-03): the run before it, and what started inside it
+    runs_cache: dict = {}
+    for g in out["gaps"]:
+        try:
+            g["record"] = limits_audit_gap_record(d, g["from"], g["to"], runs_cache)
+        except Exception as e_:  # noqa: BLE001 -- the gap's own line, never the section
+            g["record"] = {"error": f"{type(e_).__name__}: {e_}"}
     # breaches: every row that checked (a truncated read checked part of the book: its
     # findings are real); by_rule counts breach-runs (one breach on 10 runs counts 10)
     keys: Dict[str, dict] = {}
@@ -7595,8 +8022,10 @@ def limits_audit_flags(day: date, la: dict, tasks: dict) -> List[dict]:
                          f"The limits audit did not run for {tot:.0f} min of the day ({len(gaps)} gap(s) over "
                          f"{LIMITS_AUDIT_GAP_MIN:.0f} min; the longest {la.get('longest_gap_min')} min)",
                          "No run means no check. Say why each gap happened (the box asleep or rebooting, a run held "
-                         "past its slot, a crash that wrote nothing) and whether it can happen again.",
-                         [f"{et_str(g['from'])} -> {et_str(g['to'])} ET ({g['min']} min)" for g in gaps]))
+                         "past its slot, a crash that wrote nothing) and whether it can happen again; each gap's "
+                         "run record (limits_audit/runs_<UTC day>.jsonl) says what started and how it ended.",
+                         [f"{et_str(g['from'])} -> {et_str(g['to'])} ET ({g['min']} min)"
+                          + (f": {_la_gap_record_text(g['record'])}" if "record" in g else "") for g in gaps]))
     if int(_f(la.get("failed"))) >= LIMITS_AUDIT_FAILED_P2 or la.get("blind_alerts"):
         nb = len(la.get("blind_alerts") or [])
         out.append(_flag(f"ops:limits-audit-failed-runs-{day.isoformat()}", "ops", "P2",
@@ -8227,6 +8656,35 @@ def _utc_ts(v) -> Optional[float]:
         return None
 
 
+def clock_sweep_status(now: Optional[float] = None) -> dict:
+    """Section 6's one line on the last clock-shift sweep (R-261206-12): when it
+    finished, its shifts, the modules it ran, its failures and its bombs, as
+    counts. {"present": False} with no report on file. The flags stay with
+    clock_sweep_flags (section 0); this only says what the sweep last saw."""
+    rep = _load_json(os.path.join(MOAT_DIR, CLOCK_SWEEP_FILE), None)
+    if not isinstance(rep, dict) or not rep.get("run_id"):
+        return {"present": False}
+    now = time.time() if now is None else now
+    ended = _utc_ts(rep.get("ended_at"))
+    age = (now - ended) / 86400.0 if ended else None
+
+    def n(k: str) -> int:
+        v = rep.get(k)
+        return len(v) if isinstance(v, (list, dict)) else 0
+
+    err = str(rep.get("error") or "").strip().splitlines()
+    return {"present": True, "run_id": str(rep.get("run_id")), "status": rep.get("status"),
+            "why": rep.get("stop_reason") or (_one_line(err[-1], 160) if err else None),
+            "ended": ended, "age_days": None if age is None else round(age, 1),
+            "stale": age is None or age > CLOCK_SWEEP_STALE_DAYS,
+            "shifts": [_f(s) for s in rep.get("shifts") or [] if s is not None],
+            "modules_done": rep.get("modules_done"), "modules_total": rep.get("modules_total"),
+            "bombs": n("bombs"), "red_today": n("red_today"), "unconfirmed": n("unconfirmed"),
+            "incomplete": n("incomplete"), "harness_only": n("harness_only"),
+            "sha": str(rep.get("sha") or "")[:10], "secs": rep.get("secs"),
+            "flags_off": os.environ.get("IMM_REVIEW_CLOCK_SWEEP", "1").strip() == "0"}
+
+
 def clock_sweep_flags(day: date, rep: Optional[dict] = None, now: Optional[float] = None) -> List[dict]:
     """Section 0 flags from the last clock-shift sweep's report (moat/clock_sweep.json)."""
     if os.environ.get("IMM_REVIEW_CLOCK_SWEEP", "1").strip() == "0":
@@ -8379,6 +8837,8 @@ def _ev_limits_audit(ev: dict, a) -> None:
           + f"; longest gap {la.get('longest_gap_min')} min.")
         for g in la.get("gaps") or []:
             a(f"- gap {et_str(g['from'])} -> {et_str(g['to'])} ET: {g['min']} min with no run")
+            if "record" in g:      # the audit's run record (R-261206-03)
+                a(f"  - run record: {_la_gap_record_text(g['record'])}")
     br = la.get("by_rule") or {}
     a(f"Breaches: {la.get('breach_keys') or 0} distinct on {la.get('breach_runs') or 0} runs"
       + (" (breach-runs by rule: " + ", ".join(f"{k} {v}" for k, v in br.items()) + ")" if br else "")
@@ -8998,6 +9458,10 @@ def sec_northstar(day: date, ev: dict) -> dict:
         if f30 and f30 > 0 and w30.get("mean") is not None:
             imm["share_of_firm_30d"] = round(_f(w30["mean"]) / f30, 3)
         out["imm"] = imm
+    # our share of Kalshi's whole reward pool over whole weeks, and the day's row in
+    # moat/pool_share.csv (R-261206-16); IMM_REVIEW_POOL_SHARE=0 turns it off
+    if os.environ.get("IMM_REVIEW_POOL_SHARE", "1") != "0":
+        out["pool"] = _section("pool_share", pool_share, day)
     # the IMM's trading tax two ways: as measured, and without the losses tagged as
     # incidents (moat/incidents.json); IMM_REVIEW_TAX_SPLIT=0 turns it off
     if os.environ.get("IMM_REVIEW_TAX_SPLIT", "1") != "0":
@@ -9451,6 +9915,331 @@ def incidents_ingest(day: date, entries: list, first_time) -> dict:
     return res
 
 
+# ---------------------------------------------------------------------------
+# 0b. Our share of Kalshi's whole reward pool (R-261206-16, Jack 2026-12-07).
+# The 2x plan rests on two numbers: the trading tax (tax_split, above) and our
+# share of the pool, which nothing read daily (the 12/06 pool_v2 rebuild read
+# it once). Both halves are MEASURED:
+#   - the pool: every program in reward_programs.json (imm_reward_recon's
+#     complete daily read of Kalshi's list), each period's full reward spread
+#     over the UTC days it overlaps in proportion to the overlap -- pool_v2's
+#     method, with no 1-hour clamp: a period under an hour counts in full. A
+#     period's reward is its period_rewards entry, else the program's reward,
+#     in units of 1e-4 $; a program with no periods is not counted;
+#   - our credits: reward_credits.csv's liquidity rows by ET credit date, read
+#     as credit_ledger reads them (Kalshi's statements, pasted by hand);
+#   - over whole weeks: the 4 weeks to the review day or to the last credit on
+#     file, whichever is earlier (so each holds 4 Sunday batches), and the same
+#     4 weeks one window back. Credits trail their periods by about a day.
+# The collect appends the review day's row to moat/pool_share.csv once; the
+# file is append-only and never rewritten. The program list's pass (~10 s over
+# ~90 MB, streamed) is memoised per process and cached on disk by the file's
+# size and mtime. IMM_REVIEW_POOL_SHARE=0 turns it off.
+# ---------------------------------------------------------------------------
+POOL_SHARE_DAYS = 28
+POOL_SHARE_COLS = ["day", "pool_usd", "credited_usd", "share", "source"]
+POOL_METHOD = 1                      # the disk cache's key: bump it when the pool's method changes
+POOL_CHUNK = 4 << 20                 # the streamed read's chunk, in characters
+_PROG_REC = re.compile(r'"([^"\\]+)"\s*:\s*\{([^{}]*)\}')
+_PROG_TS = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:Z|[+-]00:?00)?$")
+
+
+def pool_share_path() -> str:
+    return os.path.join(MOAT_DIR, "pool_share.csv")
+
+
+def programs_path() -> str:
+    return os.path.join(STATUS_DIR, "reward_programs.json")
+
+
+def _prog_epoch(v) -> Optional[float]:
+    """A period bound -> epoch seconds; a fast path for the file's own UTC form."""
+    if isinstance(v, str):
+        m = _PROG_TS.match(v)
+        if m:
+            y, mo, d, h, mi, se, fr = m.groups()
+            return float(calendar.timegm((int(y), int(mo), int(d), int(h), int(mi), int(se)))) + (
+                float(fr) if fr else 0.0)
+    return _ts_of(v)
+
+
+def _file_sig(path: str) -> Optional[str]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
+def stream_programs(path: str, on_record) -> Tuple[int, int]:
+    """Each record of reward_programs.json, streamed. The file is {"TICKER":
+    {...}, ...} (~90 MB) and a record holds no nested object, so a regex over
+    4 MB chunks finds each one whole and json.loads reads it alone: peak memory
+    is a chunk, not the file. Calls on_record(ticker, record); returns (records
+    read, records that did not parse). Raises ValueError when 4 chunks pass
+    with no record (the format changed): the buffer never grows past that."""
+    n = bad = 0
+    buf = ""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        while True:
+            ch = fh.read(POOL_CHUNK)
+            if not ch:
+                break
+            buf += ch
+            last = 0
+            for m in _PROG_REC.finditer(buf):
+                last = m.end()
+                try:
+                    rec = json.loads("{" + m.group(2) + "}")
+                except ValueError:
+                    bad += 1
+                    continue
+                n += 1
+                on_record(m.group(1), rec)
+            buf = buf[last:]
+            if len(buf) > 4 * POOL_CHUNK:
+                raise ValueError(f"{os.path.basename(path)}: no program record in {len(buf):,} characters "
+                                 "(its format changed?)")
+    return n, bad
+
+
+def program_periods(rec: dict) -> Iterable[Tuple[float, float, float]]:
+    """(start, end, reward $) for each period of a program with a reward and a
+    positive length, as pool_v2 reads them: the period's period_rewards entry,
+    else the program's reward, in units of 1e-4 $."""
+    pers = rec.get("periods")
+    if not isinstance(pers, list):
+        return
+    prs = rec.get("period_rewards")
+    prs = prs if isinstance(prs, list) else None
+    for i, p in enumerate(pers):
+        r = prs[i] if prs and i < len(prs) else rec.get("reward")
+        if r is None or not isinstance(p, (list, tuple)) or len(p) < 2:
+            continue
+        try:
+            usd_ = float(r) / 1e4
+        except (TypeError, ValueError):
+            continue
+        a_, b_ = _prog_epoch(p[0]), _prog_epoch(p[1])
+        if a_ is None or b_ is None or not math.isfinite(usd_) or b_ <= a_:
+            continue
+        yield a_, b_, usd_
+
+
+def _read_programs(path: str, pool: bool = True, events: Optional[set] = None,
+                   series: Optional[set] = None) -> dict:
+    """One streamed pass over reward_programs.json (stream_programs): the pool
+    by UTC day when `pool`, and, for the events in `events` (their markets
+    found by series prefix, then event_of), each market's periods:
+    {"events": {event: {ticker: [(start, end), ...]}}}. {"error": ...} when
+    the file cannot be read."""
+    t0 = time.time()
+    full: Dict[int, float] = defaultdict(float)
+    nper = [0]
+    want = set(events or ())
+    pre = set(series or ()) | {e.split("-", 1)[0] for e in want}
+    found: Dict[str, Dict[str, list]] = {}
+
+    def on(t: str, rec: dict) -> None:
+        ps = None
+        if pool:
+            ps = list(program_periods(rec))
+            for a_, b_, usd_ in ps:
+                nper[0] += 1
+                ln = b_ - a_
+                k = int(a_ // 86400)
+                while k * 86400 < b_:
+                    ov = min((k + 1) * 86400, b_) - max(k * 86400, a_)
+                    if ov > 0:
+                        full[k] += usd_ * ov / ln
+                    k += 1
+        if pre and t.split("-", 1)[0] in pre:
+            e = event_of(t)
+            if e in want:
+                if ps is None:
+                    ps = list(program_periods(rec))
+                found.setdefault(e, {})[t] = [(a_, b_) for a_, b_, _u in ps]
+
+    try:
+        n, bad = stream_programs(path, on)
+    except (OSError, ValueError) as e:
+        return {"error": f"reward_programs.json unreadable: {type(e).__name__}: {e}"}
+    if not n:
+        return {"error": "reward_programs.json: no program record read"}
+    out = {"records": n, "bad": bad, "secs": round(time.time() - t0, 1), "events": found,
+           "at": os.path.getmtime(path) if os.path.exists(path) else None}
+    if pool:
+        out["periods"] = nper[0]
+        out["days"] = {datetime.fromtimestamp(k * 86400, timezone.utc).date().isoformat(): round(v, 4)
+                       for k, v in sorted(full.items())}
+    return out
+
+
+def _pool_had(path: str, sig: str) -> Optional[dict]:
+    """The pool of this very file, from the process memo or the disk cache."""
+    key = (path, sig)
+    if key in _POOL_MEMO:
+        return _POOL_MEMO[key]
+    c = _load_json(os.path.join(REVIEW_DIR, "pool_cache.json"), None)
+    if isinstance(c, dict) and c.get("sig") == sig and c.get("method") == POOL_METHOD \
+            and isinstance(c.get("days"), dict):
+        _POOL_MEMO[key] = dict(c, cached=True)
+        return _POOL_MEMO[key]
+    return None
+
+
+def _pool_keep(path: str, sig: str, res: dict) -> dict:
+    out = {"sig": sig, "method": POOL_METHOD, "records": res["records"], "periods": res.get("periods"),
+           "bad": res["bad"], "at": res.get("at"), "secs": res["secs"], "days": res["days"]}
+    try:
+        _write_json(os.path.join(REVIEW_DIR, "pool_cache.json"), out)
+    except OSError:
+        pass
+    _POOL_MEMO[(path, sig)] = dict(out, cached=False)
+    return _POOL_MEMO[(path, sig)]
+
+
+def programs_pass() -> dict:
+    """Kalshi's whole reward pool by UTC day, from every program in
+    reward_programs.json: {"days": {iso: $}, "records", "periods", "bad", "at"
+    (the file's write time), "secs", "cached"}; {"error": ...} when the file is
+    missing or unreadable. Memoised per process; cached on disk
+    (REVIEW_DIR/pool_cache.json) by the file's size and mtime."""
+    path = programs_path()
+    sig = _file_sig(path)
+    if sig is None:
+        return {"error": "reward_programs.json is missing"}
+    had = _pool_had(path, sig)
+    if had is not None:
+        return had
+    res = _read_programs(path, pool=True)
+    return res if res.get("error") else _pool_keep(path, sig, res)
+
+
+def program_events(events: set, series: Optional[set] = None) -> dict:
+    """Each wanted event's markets' program periods ({"events": {event:
+    {ticker: [(start, end), ...]}}, "at": the file's write time}), read in the
+    pass that also fills the pool's memo and cache when they are cold, so a
+    collect reads the ~90 MB once (section 2b first, then 0b)."""
+    path = programs_path()
+    sig = _file_sig(path)
+    if sig is None:
+        return {"error": "reward_programs.json is missing"}
+    had = _pool_had(path, sig)
+    res = _read_programs(path, pool=had is None, events=events, series=series)
+    if res.get("error"):
+        return res
+    if had is None:
+        _pool_keep(path, sig, res)
+    return {"events": res["events"], "at": res.get("at"), "records": res["records"], "secs": res["secs"]}
+
+
+def credit_days() -> dict:
+    """reward_credits.csv's liquidity credits by ET credit date, read as
+    credit_ledger reads them: {"days": {iso: $}, "first", "through"} (the
+    first and last credit date on file, any kind), or {"error": ...}."""
+    path = os.path.join(STATUS_DIR, "reward_credits.csv")
+    by_day: Dict[str, float] = defaultdict(float)
+    first = last = None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for r in csv.DictReader(fh):
+                cd = (r.get("credit_date") or "")[:10]
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cd):
+                    continue
+                first = cd if first is None or cd < first else first
+                last = cd if last is None or cd > last else last
+                if (r.get("kind") or "").lower().startswith("liq"):
+                    by_day[cd] += _f(r.get("amount"))
+    except OSError:
+        return {"error": "reward_credits.csv unreadable"}
+    return {"days": dict(by_day), "first": first, "through": last}
+
+
+def _pool_window(pool: Dict[str, float], cred: Dict[str, float], end: date, days: int,
+                 first: Optional[str]) -> dict:
+    isos = [(end - timedelta(days=days - 1 - i)).isoformat() for i in range(days)]
+    p = sum(_f(pool.get(d)) for d in isos)
+    c = sum(_f(cred.get(d)) for d in isos)
+    w = {"from": isos[0], "to": isos[-1], "pool_usd": round(p / days, 2), "credited_usd": round(c / days, 2),
+         "share": round(c / p, 6) if p > 0 else None,
+         "pool_gaps": sum(1 for d in isos if _f(pool.get(d)) <= 0)}
+    if first and isos[0] < first:
+        w["credits_partial"] = True          # the window starts before the first credit on file
+    return w
+
+
+def pool_share(day: date, days: int = POOL_SHARE_DAYS, record: bool = True) -> dict:
+    """Section 0b's pool-share line: Kalshi's whole reward pool in $/day, our
+    credited $/day and our share over the `days` (whole weeks) to the review day
+    or the last credit on file, whichever is earlier ("now"), and the same one
+    window back ("prior"). With record, appends the review day's row to
+    moat/pool_share.csv (pool_share_append)."""
+    out: dict = {"days": days,
+                 "basis": "MEASURED: Kalshi's program list (reward_programs.json; each period's reward spread "
+                          "over the UTC days it covers) and Kalshi's credits to us (reward_credits.csv, "
+                          "liquidity, by ET credit date)"}
+    cr = credit_days()
+    if cr.get("error"):
+        out["error"] = cr["error"]
+    elif not cr.get("through"):
+        out["error"] = "reward_credits.csv holds no credit"
+    else:
+        through = date.fromisoformat(cr["through"])
+        end = min(day, through)
+        out.update({"credits_from": cr.get("first"), "credits_through": cr["through"],
+                    "credits_age_days": (day - through).days, "end": end.isoformat()})
+        pp = programs_pass()
+        if pp.get("error"):
+            out["error"] = pp["error"]
+        else:
+            out["programs"] = {k: pp.get(k) for k in ("records", "periods", "bad", "at", "secs", "cached")}
+            out["now"] = _pool_window(pp["days"], cr["days"], end, days, cr.get("first"))
+            out["prior"] = _pool_window(pp["days"], cr["days"], end - timedelta(days=days), days, cr.get("first"))
+    if record:
+        try:
+            out["recorded"] = pool_share_append(day, out)
+        except OSError as e:
+            out["recorded"] = f"failed: {type(e).__name__}: {e}"
+    return out
+
+
+def pool_share_append(day: date, ps: dict) -> str:
+    """The review day's row in moat/pool_share.csv: appended once, never
+    rewritten. A day that has a row with a share keeps it ("kept"); a day whose
+    only row has none (a failed read) gets one when a re-run reads it, and a
+    failed re-run adds nothing. Returns "appended" or "kept"."""
+    path = pool_share_path()
+    iso = day.isoformat()
+    now = ps.get("now") or {}
+    share = now.get("share")
+    exists = os.path.exists(path) and os.path.getsize(path) > 0
+    mine = [r for r in _read_rows(path) if r.get("day") == iso] if exists else []
+    if any((r.get("share") or "").strip() for r in mine) or (mine and share is None):
+        return "kept"
+    if ps.get("error"):
+        src = f"not read: {ps['error']}"
+    else:
+        at = (ps.get("programs") or {}).get("at")
+        src = (f"{now.get('from')}..{now.get('to')}; credits through {ps.get('credits_through')}; "
+               f"programs {et_str(at, '%Y-%m-%d %H:%M')} ET")
+    row = {"day": iso, "pool_usd": now.get("pool_usd"), "credited_usd": now.get("credited_usd"),
+           "share": share, "source": src.replace(",", ";")}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lead = ""
+    if exists:                       # a row cut short by a crash: start ours on a line of its own
+        with open(path, "rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            lead = "" if fh.read(1) in (b"\n", b"\r") else "\r\n"
+    with open(path, "a", encoding="utf-8", newline="") as fh:
+        fh.write(lead)
+        w = csv.DictWriter(fh, fieldnames=POOL_SHARE_COLS)
+        if not exists:
+            w.writeheader()
+        w.writerow({k: ("" if row.get(k) is None else row.get(k)) for k in POOL_SHARE_COLS})
+    return "appended"
+
+
 def _usd(v, signed: bool = True) -> str:
     """Whole dollars: +$415, -$461; $875 unsigned; n/a for None."""
     if v is None:
@@ -9525,6 +10314,40 @@ def _ev_tax_split(tx: Optional[dict], a) -> None:
             "fills, in a ruled incident's selectors, after its rule went live: the rule did not hold, a finding.")
     elif reg.get("exists"):
         a(f"  - No untagged loss to judge ({bar}).")
+
+
+def _ev_pool_share(ps: Optional[dict], a) -> None:
+    """Section 0b's pool-share line (pool_share): the pool, our credits, our
+    share, and the share one window earlier."""
+    if not ps:
+        return
+    head = "- **Our share of Kalshi's reward pool"
+    if ps.get("error"):
+        a(f"{head}:** not read ({ps['error']}): a finding of kind data.")
+        return
+    now, pr = ps.get("now") or {}, ps.get("prior") or {}
+
+    def pct(v) -> str:
+        return "n/a" if v is None else f"{_f(v) * 100:.2f}%"
+
+    span = _ns_span(ps.get("days") or POOL_SHARE_DAYS)
+    age = int(_f(ps.get("credits_age_days")))
+    notes = []
+    if age > 0:
+        notes.append(f"the weeks end at the last credit on file, {ps.get('credits_through')}, {age} day"
+                     + ("s" if age != 1 else "") + " before the review day"
+                     + (" (paste the newest statements: imm_reward_recon.py --statement)" if age > 3 else ""))
+    for lab, w in (("current", now), ("earlier", pr)):
+        if w.get("pool_gaps"):
+            notes.append(f"the program list pays nothing on {w['pool_gaps']} of the {lab} window's days")
+        if w.get("credits_partial"):
+            notes.append(f"the credits on file start {ps.get('credits_from')}, inside the {lab} window "
+                         "(its share reads low)")
+    a(f"{head} [M]** ({span}, {now.get('from')} to {now.get('to')}): Kalshi's whole pool "
+      f"{_usd(now.get('pool_usd'), False)}/day, our credits {_usd(now.get('credited_usd'), False)}/day, "
+      f"share **{pct(now.get('share'))}**; {span} earlier ({pr.get('from')} to {pr.get('to')}) "
+      f"{pct(pr.get('share'))} of {_usd(pr.get('pool_usd'), False)}/day"
+      + ("; " + "; ".join(notes) if notes else "") + ". A row a day in moat/pool_share.csv.")
 
 
 def _ev_northstar(ev: dict, a) -> None:
@@ -9627,6 +10450,7 @@ def _ev_northstar(ev: dict, a) -> None:
           f"[MOD] + trading {_usd(im.get('pnl_day_30d'))} [M]), max drawdown {_usd(im.get('max_dd_30d'))}"
           + (f"; about {sh * 100:.0f}% of the firm's 30-day profit (the bases differ: its rewards are the bot's "
              "model, the firm's are paid)" if sh is not None else "") + ".")
+    _ev_pool_share(ns.get("pool"), a)
     _ev_tax_split(ns.get("tax"), a)
     sy = ns.get("system") or {}
     if sy:
@@ -9911,10 +10735,13 @@ def _ev_attribution(ev: dict, a) -> None:
             d, s7, s30 = f["day"], f["d7"], f["d30"]
             a(f"| {f['family']} | {usd(d['rew'])} | {usd(d['pnl'])} | {usd(d['net'])} | {usd(s7['net'])} | "
               f"{usd(s30['net'])} | {int(s30['fills'])} | {_c(s30.get('mt_c'))} | {_c(s30.get('m4_c'))} |")
-        a("\nWorst events (day):")
+        a("\nWorst events (day; the 0.1c tick is a 0.1c mark move on what the event held, and a net no bigger "
+          "than it is WITHIN A TICK, R-261130-07):")
         for r in at.get("worst_events") or []:
+            tick = f"; 0.1c tick {_tick_str(r.get('held'))}" if r.get("tick") else ""
             a(f"- {r['event']}: net {usd(r['net'])} (rew {usd(r['rew'])}, trading {usd(r['pnl'])}, "
-              f"{int(r['fills'])} fills / {r['cts']:,.0f} cts, mark-out to date {_c(r.get('mt_c'))})")
+              f"{int(r['fills'])} fills / {r['cts']:,.0f} cts, mark-out to date {_c(r.get('mt_c'))}{tick})"
+              + (": **WITHIN A TICK**" if r.get("within_tick") else ""))
         a("\nBest events (day):")
         for r in at.get("best_events") or []:
             a(f"- {r['event']}: net {usd(r['net'])} (rew {usd(r['rew'])}, trading {usd(r['pnl'])})")
@@ -9929,6 +10756,7 @@ def _ev_attribution(ev: dict, a) -> None:
             for r in at["persistent_losers"]:
                 a(f"- {r['series']} ({r['family']}): 30d {usd(r['net30'])} (rew {usd(r['rew30'])}, trading "
                   f"{usd(r['pnl30'])}), 7d {usd(r['net7'])}, mark-out {_c(r.get('mt_c30'))}")
+            _ev_side_split(at.get("side_split"), [(r["series"], r.get("sides")) for r in at["persistent_losers"]], a)
         if at.get("top_series_30d"):
             a("\nTop series 30d: " + ", ".join(f"{r['series']} {usd0(r['net30'])}" for r in at["top_series_30d"]))
     ex = ev.get("exits") or {}
@@ -9958,6 +10786,22 @@ def _ev_attribution(ev: dict, a) -> None:
                         else ("none closed" if x.get("managed") else "riding (no orders)"))
                 a(f"| {x['ticker']} | {_f(x['pos']):+,.0f} | {_cents(x.get('avg_c'))} | {_cents(x.get('mark_c'))} | "
                   f"{usd(x.get('unrealized'))} | {_f(x.get('closed_day')):,.0f} | {flat} |")
+
+
+def _ev_side_split(ss: Optional[dict], rows: List[Tuple[str, Optional[dict]]], a) -> None:
+    """The side-split lines under a table (fills_by_side): nothing when it is off."""
+    if not ss:
+        return
+    if ss.get("error"):
+        a(f"Fills by our book side: FAILED ({ss['error']}).")
+        return
+    a(f"Fills by our book side, {ss.get('from')} to {ss.get('to')} ({_ns_span(ss.get('days'))}) [M] (R-261130-06): "
+      "bids bought YES, asks sold it; each fill valued to date (the settlement, else the bot's newest mark, else "
+      f"the market's value); the mid band is fills at {SIDE_MID[0]:g}-{SIDE_MID[1]:g}c; taker and pad fills left "
+      f"out as the mark-outs leave them. ONE-SIDED: one side carries {SIDE_ONE_SIDED:.0%}+ of the loss on "
+      f"{SIDE_ONE_SIDED_CTS:,.0f}+ contracts, a leak to name by its side.")
+    for k, x in rows:
+        a(_side_text(k, x))
 
 
 def _cents(v) -> str:
@@ -10248,6 +11092,41 @@ def _ev_system(ev: dict, a) -> None:
               + "; ".join(f"{x.get('file')}: {x.get('reason')}" for x in bad[:10]))
     elif "retention" in sy:
         a("Log retention: no run yet (Task Scheduler 'KL imm log-retention', 02:40 ET)")
+    if "clock_sweep" in sy:
+        a(_clock_sweep_line(sy.get("clock_sweep") or {}))
+
+
+def _clock_sweep_line(cs: dict) -> str:
+    """Section 6's clock-sweep line (clock_sweep_status): what the last sweep
+    saw, in counts; section 0 carries its flags."""
+    head = "Clock-shift test sweep (clock_sweep/sweep.py, R-261206-12): "
+    if cs.get("error"):
+        return head + f"report unreadable ({cs['error']})"
+    if not cs.get("present"):
+        return head + ("no sweep result on file (daily_review/moat/clock_sweep.json; task \"KL clock-sweep\", "
+                       "Sundays 22:00 ET)")
+    age = cs.get("age_days")
+    when = (f"finished {et_str(cs.get('ended'))} ET ({age:.1f} days before this pack)" if age is not None
+            else "no finish time on file")
+    shifts = ", ".join(f"+{s:g}d" for s in cs.get("shifts") or [])
+    st = cs.get("status") or "?"
+    line = (head + f"last run {cs.get('run_id')} {when}, {st}"
+            + (f" ({cs['why']})" if st != "complete" and cs.get("why") else "")
+            + (f" at {cs['sha']}" if cs.get("sha") else "")
+            + f": {cs.get('modules_done')} of {cs.get('modules_total')} modules "
+            + (f"at {shifts}; " if shifts else "(no shift recorded); ") +
+            f"{cs.get('bombs', 0)} date bomb(s), {cs.get('red_today', 0)} red today, "
+            f"{cs.get('unconfirmed', 0)} unconfirmed, {cs.get('incomplete', 0)} incomplete, "
+            f"{cs.get('harness_only', 0)} harness-only")
+    if cs.get("stale"):
+        line += f"; **STALE**: past the {CLOCK_SWEEP_STALE_DAYS}-day bar"
+    if cs.get("flags_off"):
+        line += ". Its section 0 flags are OFF (IMM_REVIEW_CLOCK_SWEEP=0)."
+    elif cs.get("stale") or st != "complete" or cs.get("bombs") or cs.get("red_today"):
+        line += ". Section 0 flags it."
+    else:
+        line += "."
+    return line
 
 
 def _ev_data(ev: dict, a) -> None:
@@ -10946,7 +11825,9 @@ def render_since_live(sl: dict, a) -> None:
       f"whole ET days since it went live, the live day included (it also holds the hours before the change), "
       f"against its usual day (the {SINCE_LIVE_BASE} days before). LOSING: it lost "
       f"{usd0(SINCE_LIVE_FLAG_USD, False)}+ since live and did that much worse than usual. PICKED OFF: a to-date "
-      f"mark-out of {SINCE_LIVE_FLAG_MT_C:.0f}c or worse on {SINCE_LIVE_MIN_CTS:.0f}+ contracts. A live day mostly "
+      f"mark-out of {SINCE_LIVE_FLAG_MT_C:.0f}c or worse on {SINCE_LIVE_MIN_CTS:.0f}+ contracts. The tick beside the "
+      "net is a 0.1c mark move on the contracts the scope held on the review day; a net no bigger than it is "
+      "WITHIN A TICK and never LOSING (R-261130-07). A live day mostly "
       "before the change (a small share) dilutes its row; the next run adds the first full day. 'Outside' is the "
       "rest of the book: when it fell as much, the day fell, not the change. An early look, not a test: judge "
       "each flagged row today (step 7), and file the revert when the mechanism is clear.")
@@ -10959,11 +11840,15 @@ def render_since_live(sl: dict, a) -> None:
     a("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
     for r in rows:
         share = "" if r.get("live_share") in (None, 1.0) else f" (last {r['live_share']:.0%} of the day)"
+        tick = f" (0.1c tick {_tick_str(r.get('held'))})" if r.get("tick") else ""
+        flag = ", ".join(r["flags"]).upper()
+        if r.get("within_tick"):
+            flag = (flag + ", " if flag else "") + "WITHIN A TICK"
         a(f"| {', '.join(r['keys'])[:60]} | {r['live']}{share} | {_cell(r['scope'], 50)}{' (new)' if r.get('new') else ''} | "
-          f"{r['days']} | {usd(r['net'])} | {usd(r['usual_day'])} | {usd(r['vs_usual'])} | "
+          f"{r['days']} | {usd(r['net'])}{tick} | {usd(r['usual_day'])} | {usd(r['vs_usual'])} | "
           f"{usd(r['outside_vs_usual'])} | {r['fills']} / {r['cts']:,.0f} | {_c(r.get('m5_c'))} / {_c(r.get('mt_c'))} | "
           f"{usd0(r['rest_day'], False)} | {_cell(_pos_str(r.get('largest')), 70)} | "
-          f"{', '.join(r['flags']).upper() or 'ok'} |")
+          f"{flag or 'ok'} |")
     for r in rows:
         if r["flags"]:
             a(f"- {', '.join(r['keys'])}: {' / '.join(_cell(s, 100) for s in r.get('subjects') or [])}"
