@@ -30,6 +30,19 @@ bot_record() reads the newest LIVE row and drift() compares this process's
 env with it, so a launcher edit that is not live yet, or a new way the
 launcher sets env, shows up instead of passing silently.
 
+NEVER IN A TEST PROCESS (2026-12-07; Jack: "Do this task here", to "Test isolation:
+new-programs test loads the live launcher env"). imm_quote_gaps, send_imm_digest,
+imm_saturday_tracker, imm_why and imm_deploy_probe apply this env when they are
+imported, so the 37 test modules that import them (or a module that does) ran the
+bot's config on the box's live launcher: whatever $ProbeEnv held that day. On 12/07
+test_send_imm_new_programs then test_imm_scan_graduates failed at night: the live
+IMM_ASTEST_MLB_SERIES lists KXAAAGASMAXM, and a night-pilot member stands outside
+its day blocks after 20:00 ET. imm_test_sandbox keeps a test off the live run-logs,
+but the launcher is a repo file. So apply_launcher_env, with the sandbox installed,
+reads the launcher and returns its env but puts nothing into os.environ: a test's
+config is the code's defaults plus what the test sets. A child process a test
+starts has no sandbox of its own: it would still apply the env.
+
 Stdlib only: nothing here imports incentive_mm.
 """
 from __future__ import annotations
@@ -38,6 +51,7 @@ import glob
 import json
 import os
 import re
+import sys
 from typing import Dict, Iterable, MutableMapping, Optional, Tuple
 
 REPO = os.path.dirname(os.path.abspath(__file__))
@@ -154,10 +168,22 @@ def apply(env: Dict[str, Optional[str]], environ: Optional[MutableMapping[str, s
     return done
 
 
+def in_test_sandbox() -> bool:
+    """Is this a test process -- imm_test_sandbox installed? (No production module
+    imports it; every test module installs it before its first KL import.)"""
+    sb = sys.modules.get("imm_test_sandbox")
+    return bool(sb is not None and getattr(sb, "installed", lambda: False)())
+
+
 def apply_launcher_env(keep_existing: bool = False, launcher_path: Optional[str] = None,
                        overrides_path: Optional[str] = None) -> Dict[str, Optional[str]]:
-    """launcher_env() put into os.environ; call it BEFORE importing incentive_mm."""
-    return apply(launcher_env(launcher_path, overrides_path), keep_existing=keep_existing)
+    """launcher_env() put into os.environ; call it BEFORE importing incentive_mm.
+    Returns the env. In a test process (in_test_sandbox) it returns the env and puts
+    nothing into os.environ: a test never runs on the live launcher (2026-12-07)."""
+    env = launcher_env(launcher_path, overrides_path)
+    if in_test_sandbox():
+        return dict(env)
+    return apply(env, keep_existing=keep_existing)
 
 
 def set_values(env: Dict[str, Optional[str]], prefix: str = "") -> Dict[str, str]:

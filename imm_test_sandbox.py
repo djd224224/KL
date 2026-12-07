@@ -183,6 +183,12 @@ def _guard(event, args):
                                       f"(see imm_test_sandbox.py)", p)
 
 
+def installed() -> bool:
+    """Has install() run in this process? (imm_launcher_env reads it: a test never
+    takes the live launcher's env, 2026-12-07.)"""
+    return _state["tmp"] is not None
+
+
 def refused() -> list:
     """(event, path) for every live write, delete or rename the guard stopped, and
     (event, host:port) for every email it stopped."""
