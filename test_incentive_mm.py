@@ -154,15 +154,39 @@ _QUIET_RAIN_PERIOD_CODE_DEFAULT = imm.QUIET_RAIN_PERIOD
 _SIZE_TEST_FROM_CODE_DEFAULT = imm.SIZE_TEST_FROM
 
 
+# What setUpModule rebinds, put back by tearDownModule (2026-12-07): it turns
+# ALLOWLIST_ONLY off, points every file at a temp dir and resets ~100 knobs for
+# this module's fixtures, and a feature module that borrows it (tim.setUpModule)
+# left all of that on for whatever module ran next in the same process --
+# test_imm_night_open then test_imm_scan_graduates failed on the allowlist off.
+_MODULE_SAVED: dict = {}
+
+
 def tearDownModule():
     imm.SIZE_TEST_FROM = _SIZE_TEST_FROM_CODE_DEFAULT
     imm._size_test_cache.clear()
+    saved = dict(_MODULE_SAVED)
+    _MODULE_SAVED.clear()
+    if not saved:
+        return
+    paths = saved.pop("__class_paths__")
+    now = vars(imm)
+    for k, v in saved.items():
+        if now.get(k) is not v:
+            setattr(imm, k, v)
+    (imm.IncentiveMarketMaker.PERSIST_PATH,
+     imm.IncentiveMarketMaker.ORDER_JOURNAL_PATH) = paths
 
 
 def setUpModule():
     """Sandbox all file side effects (HALT file, persisted state, status
     heartbeat) away from the production run-logs directory — a test must
-    never delete a deliberately-placed live HALT file or pollute live state."""
+    never delete a deliberately-placed live HALT file or pollute live state.
+    Every module global it rebinds is put back by tearDownModule."""
+    _MODULE_SAVED.clear()
+    _MODULE_SAVED.update(vars(imm))
+    _MODULE_SAVED["__class_paths__"] = (imm.IncentiveMarketMaker.PERSIST_PATH,
+                                        imm.IncentiveMarketMaker.ORDER_JOURNAL_PATH)
     imm.SIZE_TEST_FROM = _SIZE_TEST_FROM_CODE_DEFAULT.replace(year=2099)
     imm._size_test_cache.clear()
     tmp = tempfile.mkdtemp(prefix="imm_test_")
