@@ -17,7 +17,17 @@ date quotes straight through it. The IMM family watch runs this as its pass 6:
    .release_calendar_found_path(), which the bot merges with the repo file (no
    restart, no edit to the live checkout).
 2. ALERT: a report in use with no future date after the lookup is emailed on
-   first sight and re-sent every REALERT_HOURS (weekly) while it stays so.
+   first sight and re-sent every REALERT_HOURS (weekly) while it stays so --
+   every WAITING_REALERT_DAYS (monthly) while it is WAITING on its publisher
+   (R-261124-18, Jack 2026-12-06): a read here that recognised its schedule
+   page found no next date posted, or release_calendar.json's note says
+   "checked YYYY-MM-DD", within WAITING_DAYS. Nothing can be added until the
+   publisher posts, so a weekly email is noise; a report whose page could not
+   be read, or that nobody has checked lately, stays weekly. A report that
+   leaves and comes back inside its re-send period is not news (due()), and
+   the in-use set keeps a report the bot's map held in the last
+   IN_USE_KEEP_HOURS (the bot writes the map series by series after a
+   restart, so a read then sees part of it).
 3. NEW SERIES: a series the watch enrolls into the state statistics family
    (graduate rules, econstate) is checked at once against its sample market's
    rules. A report it maps to with no upcoming date is looked up right then;
@@ -52,6 +62,16 @@ FETCH_TIMEOUT_SECS = 30
 FETCH_GAP_SECS = 0.5                       # between two pages of one lookup
 LOOKUP_DAYS = float(os.environ.get("IMM_RELEASE_CAL_LOOKUP_DAYS", "60"))
 REALERT_HOURS = float(os.environ.get("IMM_RELEASE_CAL_REALERT_HOURS", "168"))
+# WAITING (R-261124-18): a report whose publisher was checked within
+# WAITING_DAYS and had posted no next date waits on its publisher; its alert
+# re-sends every WAITING_REALERT_DAYS. IMM_RELEASE_CAL_WAITING_DAYS=0 turns it
+# off (every report weekly again).
+WAITING_DAYS = float(os.environ.get("IMM_RELEASE_CAL_WAITING_DAYS", "35"))
+WAITING_REALERT_DAYS = float(os.environ.get("IMM_RELEASE_CAL_WAITING_REALERT_DAYS", "30"))
+# A report the bot's map held this recently counts as in use: the family
+# watch's own STATE_GRACE_HOURS for a bot restart (R-261124-18).
+IN_USE_KEEP_HOURS = float(os.environ.get("IMM_RELEASE_CAL_IN_USE_KEEP_H", "6"))
+_CHECKED_RE = re.compile(r"\bchecked (\d{4}-\d{2}-\d{2})\b")
 NASS_MONTHS_AHEAD = 14
 NASS_URL = ("https://www.nass.usda.gov/Publications/Calendar/reports_by_date.php"
             "?view=l&js=1&month={m:02d}&year={y}")
@@ -292,10 +312,30 @@ def _host(url: str) -> str:
     return url.split("/")[2]
 
 
-def lookup(sources, now: datetime, fetcher: Optional[Callable[[str], str]] = None
+def _recognised(parser: Callable[[str], List[str]], page: str, dates: List[str]) -> bool:
+    """Whether a read saw `page`'s schedule: some date on it, past or future, or
+    the page's own word that none is posted (EIA's "Next Release Date: TBD",
+    Census's national row naming only a month). An empty read is otherwise
+    either "none posted" or a page that changed -- as NASS's did in 11/2026,
+    when the list parser read nothing from the new grid -- so it is never
+    taken for a publisher that has not posted (WAITING, R-261124-18)."""
+    if dates:
+        return True
+    if parser is parse_eia_next:
+        return bool(re.search(r"Next Release(?: Date)?:\s*TBD\b", " ".join(_lines(page)), re.I))
+    if parser is parse_census_popest:
+        return any(x.startswith("National and State population") for x in _lines(page))
+    return False
+
+
+def lookup(sources, now: datetime, fetcher: Optional[Callable[[str], str]] = None,
+           clean: Optional[Dict[str, bool]] = None
            ) -> Tuple[Dict[str, List[str]], Dict[str, str]]:
     """({source: dates read}, {source: what was read, or the failure}). A
-    page is read once however many sources it serves."""
+    page is read once however many sources it serves. `clean`, when given,
+    gets {source: True} for each read that recognised its schedule and
+    failed nowhere (_recognised; NASS: some report read off its month
+    pages, none of them failed)."""
     fetcher = fetcher or fetch
     pages: Dict[str, object] = {}
 
@@ -323,17 +363,24 @@ def lookup(sources, now: datetime, fetcher: Optional[Callable[[str], str]] = Non
 
     for src in sorted(sources):
         if src in NASS_SOURCES:
-            got, errs = [], []
+            got, errs, parsed = [], [], False
             for y, m in months:
                 p = page(NASS_URL.format(y=y, m=m))
                 if isinstance(p, Exception):
                     errs.append(f"{y}-{m:02d} {type(p).__name__}")
                 else:
-                    got += parse_nass(p).get(src, [])
+                    month = parse_nass(p)
+                    parsed = parsed or bool(month)
+                    got += month.get(src, [])
+            # every month NASS publishes something, so pages that yield no report at
+            # all mean the page changed (11/2026), not that none is posted
+            err = (f" ({len(errs)} month page(s) failed: {errs[0]})" if errs else
+                   "" if parsed else " (no report read off any month page: has the page changed?)")
             # the grid repeats its edge days on the neighbouring months' pages
             read(src, f"nass.usda.gov Reports by Date ({months[0][1]}/{months[0][0]}-"
-                      f"{months[-1][1]}/{months[-1][0]})", sorted(set(got)),
-                 f" ({len(errs)} month page(s) failed: {errs[0]})" if errs else "")
+                      f"{months[-1][1]}/{months[-1][0]})", sorted(set(got)), err)
+            if clean is not None:
+                clean[src] = not err
         elif src in LOOKUPS:
             url, parser = LOOKUPS[src]
             p = page(url)
@@ -341,9 +388,13 @@ def lookup(sources, now: datetime, fetcher: Optional[Callable[[str], str]] = Non
                 notes[src] = f"{_host(url)} failed on {et:%m/%d}: {type(p).__name__}: {str(p)[:120]}"
                 continue
             try:
-                read(src, _host(url), parser(p))
+                dates = parser(p)
+                read(src, _host(url), dates)
             except Exception as e:                   # noqa: BLE001 - a page that changed
                 notes[src] = f"{_host(url)} unreadable on {et:%m/%d}: {type(e).__name__}: {str(e)[:120]}"
+                continue
+            if clean is not None:
+                clean[src] = _recognised(parser, p, dates)
         else:
             notes[src] = "no schedule page known for it"
     return found, notes
@@ -411,6 +462,54 @@ def in_use() -> Dict[str, Set[str]]:
     return out
 
 
+def remember_in_use(st: dict, use: Dict[str, Set[str]], now_ts: float) -> Dict[str, Set[str]]:
+    """`use` plus each report the bot's map held in the last IN_USE_KEEP_HOURS,
+    kept in st["in_use"] ({source: {"series": [...], "ts": last seen}}; a
+    report in `use` takes its series from it). The map is the live bot's,
+    rewritten series by series as it maps them after a restart, so a read
+    then sees part of it; without this a report would leave and come back
+    (R-261124-18). Updates st in place."""
+    mem = st.get("in_use") if isinstance(st.get("in_use"), dict) else {}
+    out = {src: set(s) for src, s in use.items()}
+    keep = {src: {"series": sorted(s), "ts": now_ts} for src, s in use.items()}
+    for src, rec in mem.items():
+        if src in keep or not isinstance(rec, dict):
+            continue
+        try:
+            fresh = now_ts - float(rec["ts"]) < IN_USE_KEEP_HOURS * 3600
+        except (KeyError, TypeError, ValueError):
+            continue
+        if fresh:
+            keep[src] = rec
+            out[src] = set(rec.get("series") or [])
+    st["in_use"] = keep
+    return out
+
+
+def waiting_on(src: str, st: dict, note: Optional[str], now_ts: float) -> Optional[str]:
+    """The day `src`'s publisher was last seen with no next date posted, when
+    that is within WAITING_DAYS: a read here that recognised its schedule
+    and found none upcoming (st["checked"]), or release_calendar.json's note
+    "checked YYYY-MM-DD" (a hand check). None otherwise: missing, not
+    waiting (R-261124-18)."""
+    days = []
+    rec = (st.get("checked") or {}).get(src)
+    if isinstance(rec, dict) and not rec.get("upcoming"):
+        try:
+            if now_ts - float(rec["ts"]) < WAITING_DAYS * 86400:
+                days.append(str(rec["day"]))
+        except (KeyError, TypeError, ValueError):
+            pass
+    for d in _CHECKED_RE.findall(note or ""):
+        try:
+            t = datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            continue
+        if -86400 <= now_ts - t < WAITING_DAYS * 86400:
+            days.append(d)
+    return max(days) if days else None
+
+
 def _future(cal: Dict[str, tuple], src: str, now: datetime) -> List[datetime]:
     return [t for t in (cal.get(src) or ("", []))[1] if t > now]
 
@@ -443,33 +542,60 @@ def _repo_notes() -> Dict[str, dict]:
 def due(state: Dict[str, dict], items: Dict[str, dict], now_ts: float,
         realert_hours: float = REALERT_HOURS) -> Tuple[List[Tuple[str, dict, bool]], dict]:
     """(items to email [(key, item, new)], new state). An item is sent on
-    first sight and re-sent every realert_hours while open; a "once" item is
-    sent once and remembered. A closed item leaves the state."""
+    first sight and re-sent every realert_hours -- its own "realert_hours"
+    when it has one (a report waiting on its publisher) -- while open; a
+    "once" item is sent once and remembered. A closed report stays, marked
+    "closed", until its re-send period from its last send is over, so one
+    that comes back inside it is not news and is not sent again; then it
+    leaves. Before 12/06 a closed item left at once, and the family watch's
+    own writes of the bot's map made reports leave and come back several
+    times a day, each return sent as NEW (R-261124-18: 13 emails a day)."""
     out, new_state = [], {}
     for k, it in sorted(items.items()):
         st = dict(state.get(k) or {"first": now_ts})
+        st.pop("closed", None)
+        every = float(it.get("realert_hours") or realert_hours)
         last = st.get("sent")
-        if last is None or (not it.get("once") and now_ts - float(last) >= realert_hours * 3600):
+        if last is None or (not it.get("once") and now_ts - float(last) >= every * 3600):
             out.append((k, it, last is None))
             st["sent"] = now_ts
+        if not it.get("once"):
+            st["every_h"] = every
         new_state[k] = st
-    for k, st in state.items():                      # a "once" item stays remembered
-        if k not in new_state and k.startswith("new:"):
+    for k, st in state.items():
+        if k in new_state:
+            continue
+        if k.startswith("new:"):                     # a "once" item stays remembered
             new_state[k] = st
+            continue
+        try:
+            last, every = float(st["sent"]), float(st.get("every_h") or realert_hours)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if now_ts - last < every * 3600:
+            new_state[k] = dict(st, closed=st.get("closed") or now_ts)
     return out, new_state
 
 
 def body(due_items: List[Tuple[str, dict, bool]]) -> Tuple[str, str]:
     srcs = [d for d in due_items if d[0].startswith("src:")]
     news = [d for d in due_items if d[0].startswith("new:")]
-    parts = ([f"{len(srcs)} report(s) with no upcoming date"] if srcs else []) + \
+    n_wait = sum(1 for _k, it, _new in srcs if it.get("waiting"))
+    parts = ([f"{len(srcs)} report(s) with no upcoming date"
+              + (f" ({n_wait} waiting on a publisher)" if n_wait else "")] if srcs else []) + \
             ([f"{len(news)} new state series with no report on the calendar"] if news else [])
     lines = []
     if srcs:
         lines += ["These reports have no upcoming date on the release calendar, so the",
                   "series below quote straight through the next one.", ""]
+        if n_wait:
+            lines += ["WAITING: its publisher was checked lately and has posted no next date, so",
+                      "there is nothing to add until it does. The watch keeps reading its page",
+                      "daily and adds the date when it appears.", ""]
         for _k, it, new in srcs:
-            lines.append(it["name"] + (" [NEW]" if new else ""))
+            lines.append(it["name"] + (" [NEW]" if new else "")
+                         + (f" [WAITING on its publisher: checked {it['waiting']}, none posted]"
+                            if it.get("waiting") else ""))
             lines.append(f"  Series:  {', '.join(sorted(it['series']))}")
             lines.append(f"  Looked:  {it.get('looked') or 'not yet'}")
             if it.get("note"):
@@ -486,8 +612,9 @@ def body(due_items: List[Tuple[str, dict, bool]]) -> Tuple[str, str]:
             lines.append("")
     lines.append("The watch reads each agency's schedule once a day and adds dates as they "
                  "post (run-logs\\incentive-mm\\release_calendar_found.json). Re-sent "
-                 f"every {REALERT_HOURS / 24:g} days while open (imm_release_calendar.py, "
-                 "IMM family watch pass 6).")
+                 f"every {REALERT_HOURS / 24:g} days while open, every "
+                 f"{WAITING_REALERT_DAYS:g} while a report waits on its publisher "
+                 "(imm_release_calendar.py, IMM family watch pass 6).")
     return "IMM-WATCH release calendar: " + ", ".join(parts), "\n".join(lines)
 
 
@@ -506,8 +633,9 @@ def run(client, new_series: List[Tuple[str, str]], st: dict, dry: bool,
     """One pass: (summary, (subject, text) to email or None). `st` is the
     watch state's "release_cal" entry, updated in place."""
     now = now or datetime.now(timezone.utc)
+    now_ts = now.timestamp()
     cal = imm.load_release_calendar(force=True)
-    use = in_use()
+    use = remember_in_use(st, in_use(), now_ts)
     pending = {s: (sample, n) for s, sample, n in st.get("pending") or []}
     for s, sample in new_series:
         pending.setdefault(s, (sample, 0))
@@ -527,15 +655,24 @@ def run(client, new_series: List[Tuple[str, str]], st: dict, dry: bool,
              if not any(t > horizon for t in (cal.get(src) or ("", []))[1])}
     # a report that just lost its last date (EIA posts the next Electric Power
     # Monthly with this one) or a new series' is read before it is emailed
-    known = {k[4:] for k in st.get("items") or {} if k.startswith("src:")}
+    # (a closed report kept by due() is not open: one that lost its date again is read)
+    known = {k[4:] for k, v in (st.get("items") or {}).items()
+             if k.startswith("src:") and not (isinstance(v, dict) and v.get("closed"))}
     urgent = {src for src in use if not _future(cal, src, now)} - known
     targets = short if st.get("looked_day") != today else urgent
     added: Dict[str, List[str]] = {}
     if targets:
-        found, notes = lookup(targets, now, fetcher)
+        clean: Dict[str, bool] = {}
+        found, notes = lookup(targets, now, fetcher, clean=clean)
         added = new_dates(found, cal, now)
         st["looked_day"] = today
         st["notes"] = dict(st.get("notes") or {}, **notes)
+        checked = dict(st.get("checked") or {})      # the reads WAITING rests on
+        for src, ok in sorted(clean.items()):
+            if ok:
+                checked[src] = {"day": today, "ts": now_ts,
+                                "upcoming": sum(1 for t in found.get(src, []) if _utc(t) > now)}
+        st["checked"] = checked
         for src, ts in sorted(added.items()):
             log(f"[WATCH] release calendar: added {src} {', '.join(ts)} ({notes.get(src)})")
         if added and not dry:
@@ -548,14 +685,24 @@ def run(client, new_series: List[Tuple[str, str]], st: dict, dry: bool,
         if _future(cal, src, now) or src in added:
             continue
         rec = repo.get(src) or {}
+        wait = waiting_on(src, st, rec.get("note"), now_ts)
         items[f"src:{src}"] = {"name": (cal.get(src) or (src,))[0], "series": sorted(series),
-                               "looked": notes.get(src), "note": rec.get("note")}
+                               "looked": notes.get(src), "note": rec.get("note"), "waiting": wait,
+                               "realert_hours": WAITING_REALERT_DAYS * 24 if wait else None}
     for s, r in fresh.items():
         if r["sources"] == []:
             items[f"new:{s}"] = {"sample": r["sample"], "rules": r["rules"], "once": True}
-    due_items, st["items"] = due(st.get("items") or {}, items, now.timestamp())
+    due_items, st["items"] = due(st.get("items") or {}, items, now_ts)
+    for k, rec in st["items"].items():               # imm_review's email pass reads it
+        if k.startswith("src:") and k in items:
+            if items[k].get("waiting"):
+                rec["waiting"] = items[k]["waiting"]
+            else:
+                rec.pop("waiting", None)
+    n_wait = sum(1 for k, it in items.items() if k.startswith("src:") and it.get("waiting"))
     summary = (f"release calendar: {len(use)} report(s) in use, "
                f"{sum(1 for k in items if k.startswith('src:'))} without an upcoming date"
+               + (f" ({n_wait} waiting on a publisher)" if n_wait else "")
                + (f", added {sum(len(v) for v in added.values())} date(s)" if added else "")
                + (f", {len(fresh)} new series checked" if fresh else ""))
     return summary, (body(due_items) if due_items else None)

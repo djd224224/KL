@@ -14,10 +14,10 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
 import imm_review as rv
 import send_imm_review as sr
-import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
 
 DAY = date(2026, 11, 24)
 
@@ -49,6 +49,12 @@ class Base(unittest.TestCase):
                   # ... nor the stop labels' git log and bot source (R-261127-06)
                   mock.patch.object(imm_ideas, "git_subjects", return_value=([], None)),
                   mock.patch.object(imm_ideas, "BOT_SRC", os.path.join(self.root, "no_bot_here.py"))):
+            p.start()
+            self.addCleanup(p.stop)
+        # the day's email (section 6c) reads Jack's inbox: never from a test (2026-12-06). Every
+        # collect here runs with it off and its fetch replaced; EmailTests pass their own rows.
+        for p in (mock.patch.dict(os.environ, {"IMM_REVIEW_EMAIL": "0"}),
+                  mock.patch.object(rv, "imap_fetch", side_effect=AssertionError("no inbox reads in tests"))):
             p.start()
             self.addCleanup(p.stop)
         self._fam = (rv._FAM_FN, dict(rv._FAM_CACHE), rv._META)
@@ -1862,6 +1868,28 @@ class RegistryTests(Base):
         self.assertFalse(rv._registry_due(it, self.S + timedelta(days=13)))
         self.assertTrue(rv._registry_due(it, self.S + timedelta(days=14)))
 
+    def test_an_expected_move_in_dollars_is_kept_for_section_14(self):
+        # R-261205-10: the allocation gate reads this number, never the prose
+        self._seed()
+        self._sec()
+        res = rv.registry_ingest(self.S, [{"sha": self.k1, "expect": "KXAA net up ~$20/day", "expect_usd_day": 20},
+                                          {"sha": self.k3, "expect_usd_day": "about 20"}])
+        self.assertEqual(res["scoped"], [self.k1])
+        self.assertEqual([r["why"] for r in res["rejected"]], ["expect_usd_day must be a number ($/day)"])
+        st = rv.registry_state()
+        self.assertEqual((st[self.k1]["expect_usd_day"], st[self.k1]["expect"]), (20.0, "KXAA net up ~$20/day"))
+        self.assertNotIn("expect_usd_day", st[self.k3])
+        # a later scope with no number keeps it; the CLI writes one, a size either way
+        rv.registry_ingest(self.S, [{"sha": self.k1, "metric": "rew"}])
+        self.assertEqual(rv.registry_state()[self.k1]["expect_usd_day"], 20.0)
+        self.assertEqual(rv.main(["changes", "scope", self.k3, "--expect-usd-day", "-7.5"]), 0)
+        self.assertEqual(rv.registry_state()[self.k3]["expect_usd_day"], 7.5)
+        for bad in (["--expect-usd-day", "nan"], []):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                rv.main(["changes", "scope", self.k3] + bad)
+        self.assertEqual((rv.usd_day(True), rv.usd_day("x"), rv.usd_day(float("inf")), rv.usd_day("-3.456")),
+                         (None, None, None, 3.46))
+
     def test_confounds_and_early_warning(self):
         self._seed()
         # a second change on KXAA three days after the first, and one that is crashing now
@@ -2617,6 +2645,769 @@ class FlagsTests(Base):
             self.assertNotIn("flags", rv.collect(DAY, bootstrap_days=0, only=["system", "flags"]))
 
 
+def _z(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class LimitsAuditTests(Base):
+    """Section 6b: the independent limits audit (imm_limits_audit.py, every 5 min; Jack
+    2026-12-06: "Yes, add it"). It emails its own breaches and blind spells; the review
+    keeps the record and raises the one failure the audit cannot report: that it stopped."""
+
+    K1, K2 = "past_stop|KXA-1|bid", "cheap_book|KXB-2|ask"
+
+    def audit_rows(self, rows, state=None):
+        by_day = defaultdict(list)
+        for r in rows:
+            by_day[r["ts"][:10]].append(r)
+        for u, rs in by_day.items():
+            self.jsonl(f"limits_audit/audit_{u}.jsonl", rs)
+        if state is not None:
+            self.write("limits_audit/state.json", json.dumps(state))
+
+    def pruned_today(self, now, **kw):
+        pl = {"day": datetime.fromtimestamp(now, timezone.utc).date().isoformat(), "keep_days": 60,
+              "deleted": [], "bytes": 0, "errors": []}
+        pl.update(kw)
+        self.write("limits_audit/prune_last.json", json.dumps(pl))
+
+    def day_rows(self):
+        """Every 5 min from 18:00 ET (the go-live) to 23:55 ET; none in 20:05-20:35 (a 40-min
+        gap); a deadline failure that sent the blind alert and a truncated read that still
+        saw K1; K1 confirmed at 21:05 (emailed); K2 confirmed at 22:00, its email failed,
+        so confirmed again at 22:05 and sent."""
+        out = []
+        t, end = _ts(DAY, 18, 0), rv.et_bounds(DAY)[1]
+        while t < end:
+            hm = datetime.fromtimestamp(t, rv.ET).strftime("%H:%M")
+            t0, t = t, t + 300
+            if "20:05" <= hm <= "20:35":
+                continue
+            r = {"ts": _z(t0), "ok": True, "err": None, "breaches": 0, "by_rule": {}, "findings": [],
+                 "warn_count": 1, "warns": [{"ticker": "KXC-3", "side": "ask", "rule": "held_over_cap",
+                                             "detail": "held short 375 past the entry's cap 250"}],
+                 "unwind_full": {"c": 50.0, "how": "default"}}
+            if hm == "19:00":
+                r.update(ok=False, err="read: TimeoutError: run deadline: 150 s passed before GET /portfolio/orders",
+                         fail_streak=6, blind_alert_rc=0)
+                for k in ("breaches", "by_rule", "findings", "warn_count", "warns"):
+                    r.pop(k)
+            if hm in ("21:00", "21:05", "21:10"):
+                r.update(breaches=1, by_rule={"past_stop": 1},
+                         findings=[{"key": self.K1, "rule": "past_stop", "detail": "bid 40 rests past the stop"}])
+            if hm == "21:10":
+                r.update(ok=False, truncated=True, err="read truncated: past the page cap, part of the book unchecked")
+            if hm == "21:05":
+                r.update(new_confirmed=[self.K1], alert_rc=0)
+            if hm in ("22:00", "22:05"):
+                r.update(breaches=1, by_rule={"cheap_book": 1},
+                         findings=[{"key": self.K2, "rule": "cheap_book", "detail": "ask 3 under the floor"}],
+                         new_confirmed=[self.K2], alert_rc=1 if hm == "22:00" else 0)
+            if hm == "23:00":
+                r["warn_count"] = 4
+            out.append(r)
+        return out
+
+    def test_not_live(self):
+        la = rv.sec_limits_audit(DAY)
+        self.assertEqual(la, {"live": False})
+        self.assertEqual(rv.limits_audit_flags(DAY, la, {"count": 3}), [])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        self.assertIn("Not live", "\n".join(L))
+        L = []
+        rv._ev_limits_audit({"limits_audit": {"error": "KeyError: 'x'"}}, L.append)
+        self.assertIn("- ERROR: KeyError: 'x'", "\n".join(L))
+        self.assertEqual(rv.limits_audit_flags(DAY, {"error": "x"}, {}), [])
+
+    def test_the_day_counts_gaps_breaches_and_now(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600                          # the 04:30 ET review
+        self.audit_rows(self.day_rows(), {"last_run": _z(now - 120), "last_ok": _z(now - 120), "fail_streak": 0,
+                                          "open": {}})
+        self.pruned_today(now)
+        la = rv.sec_limits_audit(DAY, now=now)
+        self.assertEqual((la["live"], la["since"], la["from"], la["to"]), (True, _ts(DAY, 18), _ts(DAY, 18), e))
+        self.assertEqual((la["runs"], la["expected"], la["ok"], la["failed"]), (65, 72, 63, 2))
+        self.assertEqual(la["failed_kinds"], {"read: TimeoutError": 1, "read truncated": 1})
+        self.assertEqual([(g["from"], g["to"], g["min"]) for g in la["gaps"]],
+                         [(round(_ts(DAY, 20, 0)), round(_ts(DAY, 20, 40)), 40.0)])
+        self.assertEqual(la["longest_gap_min"], 40.0)
+        # K1 on 3 runs (the truncated read's findings count), K2 on 2
+        self.assertEqual((la["breach_keys"], la["breach_runs"]), (2, 5))
+        self.assertEqual(la["by_rule"], {"past_stop": 3, "cheap_book": 2})
+        self.assertEqual([(b["key"], b["runs"]) for b in la["breaches"]], [(self.K1, 3), (self.K2, 2)])
+        # each breach confirmed once; K2's failed email (exit 1) then its resend (0)
+        self.assertEqual(la["confirmed_n"], 2)
+        self.assertEqual([(c["key"], c["at"], c["alert_rcs"]) for c in la["confirmed"]],
+                         [(self.K1, _ts(DAY, 21, 5), [0]), (self.K2, _ts(DAY, 22, 0), [1, 0])])
+        self.assertEqual([b["at"] for b in la["blind_alerts"]], [_ts(DAY, 19, 0)])
+        self.assertEqual((la["warn_count"], la["warn_peak"]), (1, 4))
+        self.assertEqual(la["unwind_full"], {"c": 50.0, "how": "default"})
+        self.assertEqual((la["last_run_ago_min"], la["fail_streak_now"], la["open_now"]), (2.0, 0, 0))
+
+        fl = {f["fingerprint"]: f for f in rv.limits_audit_flags(DAY, la, {})}
+        self.assertEqual(sorted(fl), ["incident:limits-breach-2026-11-24", "ops:limits-audit-failed-runs-2026-11-24",
+                                      "ops:limits-audit-gaps-2026-11-24"])        # running now: not stopped
+        b = fl["incident:limits-breach-2026-11-24"]
+        self.assertEqual(b["severity"], "P1")
+        self.assertIn("confirmed 2 breach(es) on the day (cheap_book, past_stop)", b["title"])
+        self.assertIn(f"{self.K2} confirmed 11-24 22:00 ET, email exit 1/0", "\n".join(b["evidence"]))
+        g = fl["ops:limits-audit-gaps-2026-11-24"]
+        self.assertEqual(g["severity"], "P2")
+        self.assertIn("did not run for 40 min of the day (1 gap(s) over 15 min; the longest 40.0 min)", g["title"])
+        f = fl["ops:limits-audit-failed-runs-2026-11-24"]
+        self.assertIn("failed 2 of its 65 runs on the day and sent 1 blind alert(s)", f["title"])
+
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        md = "\n".join(L)
+        for s in ("## 6b. Limits audit",
+                  "Runs in the day: 65 of ~72 expected (every 5 min from 11-24 18:00 ET (its go-live) to 11-25 00:00 ET); "
+                  "ok 63, failed 2 (read: TimeoutError x1; read truncated x1); longest gap 40.0 min.",
+                  "- gap 11-24 20:00 -> 11-24 20:40 ET: 40.0 min with no run",
+                  "Breaches: 2 distinct on 5 runs (breach-runs by rule: past_stop 3, cheap_book 2); confirmed and "
+                  "emailed: 2.",
+                  f"- CONFIRMED {self.K2} at 11-24 22:00 ET (email exit 1/0)",
+                  "- BLIND ALERT at 11-24 19:00 ET (email exit 0)",
+                  "1 at the day's last clean run, peak 4",
+                  "- KXC-3 [ask] held_over_cap: held short 375 past the entry's cap 250",
+                  "under 50c (default)",
+                  "last run 2 min ago", "failed runs in a row 0; open breaches 0, 0 of them confirmed."):
+            self.assertIn(s, md)
+        self.assertIn("| past_stop / KXA-1 / bid | 3 | 11-24 21:00 | 11-24 21:10 | bid 40 rests past the stop |", md)
+
+    def test_a_day_without_a_single_problem_raises_nothing(self):
+        s, e = rv.et_bounds(DAY)
+        # live since the evening before: the whole day is expected, 288 runs
+        rows = [{"ts": _z(t), "ok": True, "breaches": 0, "findings": [], "warn_count": 0}
+                for t in [int(s) - 3600] + list(range(int(s) + 60, int(e), 300))]
+        self.audit_rows(rows, {"last_run": _z(e + 4.5 * 3600 - 60), "fail_streak": 0, "open": {}})
+        self.pruned_today(e + 4.5 * 3600)
+        la = rv.sec_limits_audit(DAY, now=e + 4.5 * 3600)
+        self.assertEqual((la["since"], la["from"]), (s - 3600, s))
+        self.assertEqual((la["runs"], la["expected"], la["failed"], la["gaps"]), (288, 288, 0, []))
+        self.assertEqual(rv.limits_audit_flags(DAY, la, {}), [])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        self.assertIn("(every 5 min from 11-24 00:00 ET to 11-25 00:00 ET); ok 288, failed 0; longest gap 5.0 min.",
+                      "\n".join(L))
+
+    def test_stopped_is_p1_however_it_stopped(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        rows = [{"ts": _z(t), "ok": True, "breaches": 0, "findings": []} for t in range(int(_ts(DAY, 0, 1)), int(e), 300)]
+
+        def stopped(state, tasks=None, task_state=None):
+            shutil.rmtree(os.path.join(self.status, "limits_audit"), ignore_errors=True)
+            self.audit_rows(rows, state)
+            if task_state is not None:
+                os.makedirs(self.review, exist_ok=True)
+                with open(os.path.join(self.review, "task_state.json"), "w") as fh:
+                    json.dump(task_state, fh)
+            la = rv.sec_limits_audit(DAY, now=now)
+            return [f for f in rv.limits_audit_flags(DAY, la, tasks or {}) if f["fingerprint"] == "ops:limits-audit-stopped"]
+
+        fresh = {"last_run": _z(now - 60), "fail_streak": 0}
+        self.assertEqual(stopped(fresh), [])
+        s = stopped({"last_run": _z(now - 40 * 60), "fail_streak": 0})              # the box slept, the task stopped
+        self.assertEqual(s[0]["severity"], "P1")
+        self.assertIn("its last run was 40 min before this pack", s[0]["title"])
+        s = stopped({"last_run": _z(now - 60), "fail_streak": 6})                   # running, but blind
+        self.assertIn("its last 6 runs all failed", s[0]["title"])
+        self.assertEqual(stopped({"last_run": _z(now - 60), "fail_streak": 5}), [])
+        self.assertIn("no run is recorded", stopped(None)[0]["title"])              # rows, but no state
+        # the task itself, from the system section's read (task_state.json, which it just wrote)
+        others = {"KL imm other": {"s": "Ready", "r": 0, "l": ""}}
+        s = stopped(fresh, {"count": 2}, dict(others, **{rv.LIMITS_AUDIT_TASK: {"s": "Disabled", "r": 0, "l": ""}}))
+        self.assertIn('the task "KL imm limits-audit" is disabled', s[0]["title"])
+        self.assertIn('Task Scheduler: the task "KL imm limits-audit" is disabled', s[0]["evidence"])
+        s = stopped(fresh, {"count": 1}, others)
+        self.assertIn('the task "KL imm limits-audit" is missing', s[0]["title"])
+        # a task read that failed: its stale task_state.json is not trusted
+        self.assertEqual(stopped(fresh, {"error": "task query failed: x"}, others), [])
+        s = stopped({"last_run": _z(now - 40 * 60)}, {"count": 1}, others)          # both reasons, one flag
+        self.assertEqual(len(s), 1)
+        self.assertIn("missing; its last run was 40 min before this pack", s[0]["title"])
+
+    def test_open_confirmed_breaches_now(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        self.audit_rows([{"ts": _z(_ts(DAY, 12)), "ok": True, "breaches": 1, "findings": []}],
+                        {"last_run": _z(now - 60), "fail_streak": 0,
+                         "open": {self.K1: {"first_seen": now - 3600, "confirmed_at": now - 3000, "alerted_at": now - 3000,
+                                            "detail": "bid 40 rests past the stop"},
+                                  self.K2: {"first_seen": now - 600, "confirmed_at": now - 300, "detail": "ask 3"},
+                                  "x|KXD-4|bid": {"first_seen": now - 60, "detail": "seen once"}}})
+        la = rv.sec_limits_audit(DAY, now=now)
+        self.assertEqual(la["open_now"], 3)
+        self.assertEqual([(x["key"], x["alerted"]) for x in la["open_confirmed_now"]],
+                         [(self.K2, False), (self.K1, True)])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        md = "\n".join(L)
+        self.assertIn("open breaches 3, 2 of them confirmed:", md)
+        self.assertIn(f"- OPEN {self.K2} since 11-25 04:20 ET (NOT emailed yet): ask 3", md)
+        self.assertIn(f"- OPEN {self.K1} since 11-25 03:30 ET: bid 40 rests past the stop", md)
+
+    def test_live_only_after_the_day(self):
+        e = rv.et_bounds(DAY)[1]
+        self.audit_rows([{"ts": _z(e + 3600), "ok": True, "breaches": 0, "findings": []}],
+                        {"last_run": _z(e + 3600), "fail_streak": 0})
+        self.pruned_today(e + 3700)
+        la = rv.sec_limits_audit(DAY, now=e + 3700)
+        self.assertEqual((la["runs"], la["expected"], la["gaps"], la["longest_gap_min"]), (0, 0, [], 0.0))
+        self.assertEqual(rv.limits_audit_flags(DAY, la, {}), [])
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        self.assertIn("Not running in the day: it went live 11-25 01:00 ET.", "\n".join(L))
+
+    def test_retention_the_prune_and_its_flag(self):
+        """The audit deletes its own day files past 60 days, once a UTC day (Jack 2026-12-06:
+        "Yes, add the 60-day retention prune"); the review shows what went and flags a prune
+        that fails, stops, or leaves files past the keep."""
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600                                    # 11-25 09:30Z
+        rows = [{"ts": _z(t), "ok": True, "breaches": 0, "findings": []} for t in range(int(e - 8 * 3600), int(e + 7200), 300)]   # 21:00Z 11-24 to 07:00Z 11-25: two day files
+        self.audit_rows(rows, {"last_run": _z(now - 60), "fail_streak": 0, "open": {}})
+        self.jsonl("limits_audit/pruned.jsonl", [
+            {"at": "2026-11-23T05:01:00Z", "file": "audit_2026-09-23.jsonl", "action": "delete", "rows": 288,
+             "bytes": 300000, "confirmed_n": 0},                 # the day before: not listed
+            {"at": "2026-11-24T05:01:00Z", "file": "audit_2026-09-24.jsonl", "action": "delete", "rows": 288,
+             "bytes": 345678, "confirmed_n": 1},
+            {"at": "2026-11-24T05:01:00Z", "file": "audit_2026-09-20.jsonl", "action": "delete FAILED",
+             "err": "audit_2026-09-20.jsonl: PermissionError: in use"}])
+        self.pruned_today(now, deleted=["audit_2026-09-25.jsonl"], bytes=345678)
+
+        def check(now_=now):
+            la = rv.sec_limits_audit(DAY, now=now_)
+            fl = [f for f in rv.limits_audit_flags(DAY, la, {}) if f["fingerprint"] == "ops:limits-audit-retention"]
+            L = []
+            rv._ev_limits_audit({"limits_audit": la}, L.append)
+            return la, fl, "\n".join(L)
+
+        la, fl, md = check()
+        rt = la["retention"]
+        self.assertEqual((rt["files"], rt["oldest_day"], rt["last"]["day"]), (2, "2026-11-24", "2026-11-25"))
+        self.assertEqual([(x["file"], x["action"]) for x in rt["pruned_in_day"]],
+                         [("audit_2026-09-24.jsonl", "delete"), ("audit_2026-09-20.jsonl", "delete FAILED")])
+        self.assertEqual(fl, [])
+        self.assertIn("oldest 2026-11-24; kept 60 days, pruned once a UTC day; last prune 2026-11-25: deleted 1 "
+                      "file(s), 345,678 bytes.", md)
+        self.assertIn("- pruned audit_2026-09-24.jsonl: 288 rows, 1 breach(es) confirmed that day, 345,678 bytes", md)
+        self.assertIn("- prune delete FAILED audit_2026-09-20.jsonl: audit_2026-09-20.jsonl: PermissionError: in use", md)
+
+        self.pruned_today(now, errors=["audit_2026-09-20.jsonl: PermissionError: in use"])
+        la, fl, md = check()
+        self.assertEqual((fl[0]["severity"], fl[0]["kind"]), ("P2", "ops"))
+        self.assertIn("its last prune (2026-11-25) could not delete 1 file(s)", fl[0]["title"])
+        self.assertIn(", 1 FAILED.", md)
+
+        self.write("limits_audit/prune_last.json", json.dumps({"day": "2026-11-23", "keep_days": 60, "errors": []}))
+        self.assertIn("it runs but its prune has not since 2026-11-23", check()[1][0]["title"])
+        os.remove(os.path.join(self.status, "limits_audit", "prune_last.json"))
+        la, fl, md = check()
+        self.assertIn("it runs but its prune has not run at all", fl[0]["title"])
+        self.assertIn("no prune recorded yet", md)
+        self.write("limits_audit/state.json", json.dumps({"last_run": _z(now - 40 * 60), "fail_streak": 0}))
+        self.assertEqual(check()[1], [])                        # stopped: the stopped flag says it, not this one
+
+        self.write("limits_audit/state.json", json.dumps({"last_run": _z(now - 60), "fail_streak": 0}))
+        self.jsonl("limits_audit/audit_2026-09-01.jsonl", [{"ts": "2026-09-01T00:00:00Z", "ok": True}])
+        self.pruned_today(now)
+        self.assertIn("its oldest day file is 85 days old, past the 60-day keep", check()[1][0]["title"])
+        self.pruned_today(now, keep_days=0)                     # pruning off: deliberate, shown, not flagged
+        la, fl, md = check()
+        self.assertEqual(fl, [])
+        self.assertIn("pruning OFF (keep everything; set 2026-11-25)", md)
+
+    def test_collect_renders_6b_and_flags_a_disabled_task(self):
+        self.audit_rows([{"ts": _z(_ts(DAY, h)), "ok": True, "breaches": 0, "findings": []} for h in range(24)],
+                        {"last_run": _z(rv.time.time() - 60), "fail_streak": 0, "open": {}})
+        tasks = [{"n": "KL imm limits-audit", "s": "Disabled", "r": 0, "l": "2026-11-24T23:55:00"},
+                 {"n": "KL imm other", "s": "Ready", "r": 0, "l": "2026-11-24T23:00:00"}]
+        with mock.patch.object(rv, "_ps_json", return_value=tasks), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system", "limits_audit", "flags"])
+        self.assertFalse(ev["limits_audit"].get("error"))
+        fl = {f["fingerprint"]: f for f in ev["flags"]["flags"]}
+        self.assertIn('the task "KL imm limits-audit" is disabled', fl["ops:limits-audit-stopped"]["title"])
+        self.assertIn("ops:limits-audit-gaps-2026-11-24", fl)      # hourly rows: 23 gaps of an hour
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertLess(md.index("## 6. System health"), md.index("## 6b. Limits audit"))
+        self.assertIn("Runs in the day: 24 of ~", md)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_LIMITS_AUDIT": "0"}), \
+                mock.patch.object(rv, "_ps_json", return_value=tasks), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system", "limits_audit", "flags"])
+        self.assertNotIn("limits_audit", ev)
+        self.assertFalse([f for f in ev["flags"]["flags"] if "limits" in f["fingerprint"]])
+
+
+_UIDS = iter(range(1, 10 ** 6))
+
+
+def _mrow(ts, subject, **kw):
+    """One header row as imm_review.imap_fetch returns it (a message from outside by default)."""
+    uid = str(next(_UIDS))
+    r = {"uid": uid, "thr": "", "ts": ts, "self": False, "from_dom": "example.com", "from_name": "Someone",
+         "noreply": False, "to_self": True, "to_phone": False, "to_other": False, "subject": subject,
+         "inbox": True, "sent": False, "starred": False, "seen": False, "cat": "", "list": False, "bulk": False,
+         "auto": False, "gh": ""}
+    r.update(kw)
+    if r["self"]:
+        r.update(from_dom="self", from_name="", sent=True)
+    r["thr"] = r["thr"] or uid
+    return r
+
+
+def _box(ts, subject, **kw):
+    """One of the box's own mails (from the account to itself unless told otherwise)."""
+    return _mrow(ts, subject, self=True, **kw)
+
+
+class EmailTests(Base):
+    """Section 6c: the day's email (Jack 2026-12-06: "daily review should also comb through
+    emails of the day and flag any that still need actioning"). The fetch is always replaced:
+    no test reads mail (imm_test_sandbox refuses IMAP too)."""
+
+    H = 3600
+
+    def fetch(self, rows, sent=None, capped=False):
+        def f(s, e, now):
+            self.asked = (s, e, now)
+            return {"rows": rows, "sent": sent or [], "capped": capped}
+        return f
+
+    def states(self, shard_open=True, release_items=None, runs=None):
+        self.write("imm_health_alert_state.json", json.dumps({"shard_cash": {"alerts": (
+            {"1": {"since": "2026-11-14T18:51:10Z", "sent_ts": 1.0}} if shard_open else {})}}))
+        self.write("family_watch_state.json", json.dumps({"release_cal": {"items": release_items or {}}}))
+        if runs is not None:
+            self.write("overrides_last_runs.json", json.dumps(runs))
+
+    def test_imap_parsing(self):
+        meta = (b'7 (X-GM-THRID 1849 X-GM-LABELS ("\\\\Inbox" "\\\\Sent" Work "My (x) label") UID 42 '
+                b'FLAGS (\\Seen) INTERNALDATE " 5-Dec-2026 23:45:01 -0500" BODY[HEADER.FIELDS (FROM)] {10}')
+        self.assertEqual(rv._imap_list(meta, b"X-GM-LABELS"), ["\\Inbox", "\\Sent", "Work", "My (x) label"])
+        self.assertEqual(rv._imap_list(meta, b"FLAGS"), ["\\Seen"])
+        self.assertEqual(rv._imap_list(meta, b"NOPE"), [])
+        self.assertEqual(rv._imap_date(meta), datetime(2026, 12, 6, 4, 45, 1, tzinfo=timezone.utc).timestamp())
+        self.assertIsNone(rv._imap_date(b'INTERNALDATE "garbage"'))
+
+    def test_a_row_never_keeps_the_address(self):
+        me = "owner@example.com"
+        meta = b'1 (X-GM-THRID 9 X-GM-LABELS ("\\\\Sent") UID 5 FLAGS () INTERNALDATE "24-Nov-2026 12:00:00 -0500"'
+        raw = (b"From: Owner <owner@example.com>\r\nTo: owner@example.com, 5551234567@tmomail.net\r\n"
+               b"Subject: IMM shutdown alert\r\n\r\n")
+        r = rv._mail_row(meta, raw, me, {"updates": {b"5"}})
+        self.assertTrue(r["self"] and r["to_self"] and r["to_phone"])
+        self.assertFalse(r["to_other"] or r["inbox"] or r["seen"])
+        self.assertEqual((r["from_dom"], r["from_name"], r["cat"], r["thr"], r["uid"], r["subject"]),
+                         ("self", "", "updates", "9", "5", "IMM shutdown alert"))
+        self.assertEqual(r["ts"], _ts(DAY, 12, 0))
+        self.assertNotIn("owner@", json.dumps(r))
+        self.assertNotIn("5551234567", json.dumps(r))
+        raw2 = (b"From: =?utf-8?q?Kalshi?= <no-reply@kalshi.com>\r\nTo: owner@example.com\r\n"
+                b"Subject: Bought 5 shares\r\nList-Unsubscribe: <mailto:x@kalshi.com>\r\n\r\n")
+        r2 = rv._mail_row(meta.replace(b"UID 5", b"UID 6"), raw2, me, {})
+        self.assertEqual((r2["self"], r2["from_dom"], r2["from_name"], r2["noreply"], r2["list"], r2["sent"]),
+                         (False, "kalshi.com", "Kalshi", True, True, True))
+        self.assertNotIn("no-reply@", json.dumps(r2))
+
+    def test_the_boxs_alerts_are_judged_by_the_state_behind_them(self):
+        s, e = rv.et_bounds(DAY)
+        h, now = self.H, e + 4.5 * self.H
+        self.states(shard_open=True, release_items={}, runs=[
+            {"ts": datetime.fromtimestamp(s + 7 * h, timezone.utc).isoformat(),
+             "action_lines": ["FEED AUDIT: KXNEW is not in the allowlist", "  KXNEW $700/day"]},
+            {"ts": datetime.fromtimestamp(s - h, timezone.utc).isoformat(), "action_lines": ["yesterday's ask"]}])
+        rows = ([_box(s + k * 6 * h + 60, "remote-control DOWN: claude login expired") for k in range(4)]
+                + [_box(s + 5 * h + k * 6 * h, "Kalshi shard 1 out of cash: $0.00", inbox=False) for k in range(3)]
+                + [_box(s + k * 2 * h, "IMM-WATCH release calendar: 1 report(s) with no upcoming date")
+                   for k in range(1, 5)]
+                + [_box(s + 8 * h + k * 600, "IMM shutdown alert", seen=True) for k in range(5)]
+                + [_box(s + 7 * h, "IMM overrides ACTION: audit 1 new")]
+                + [_box(s + 20 * h, "Widget pass ERROR: boom")]
+                + [_box(s + k * h, "Gizmo FAILED: x") for k in (1, 2, 3)]
+                + [_box(s + 9 * h, "Kalshi crypto MM digest 2026-11-24")]
+                + [_box(s + 10 * h, "")]                                          # a note to yourself
+                + [_box(s + 11 * h, "", to_self=False, to_phone=True)])           # a text to your phone
+        ev = {"system": {"remote_control": {"present": True, "login": "dead", "hours": 30.5,
+                                            "since": "2026-11-23 06:00:00"}}}
+        em = rv.sec_email(DAY, ev, fetch=self.fetch(rows), now=now)
+        self.assertEqual(self.asked[:2], (s, e))
+        by = {b["key"]: b for b in em["box"]}
+        rc = by["remote-control-login"]
+        self.assertEqual((rc["open"], rc["sev"], rc["fp"], rc["n"]), (True, "P1", "ops-remote-control-claude-login-dead", 4))
+        self.assertIn("DEAD, 30.5h", rc["status"])
+        sh = by["shard-cash-1"]
+        self.assertEqual((sh["open"], sh["fp"], sh["n"], sh["inbox"]), (True, "email:shard-cash-1", 3, 0))
+        self.assertIn("since 2026-11-14 18:51Z", sh["status"])
+        rel = by["release-calendar"]
+        self.assertFalse(rel["open"])
+        self.assertTrue(rel["status"].startswith("cleared"), rel["status"])
+        ov = by["overrides-action"]
+        self.assertTrue(ov["open"])
+        self.assertIn("KXNEW is not in the allowlist", ov["status"])
+        self.assertNotIn("yesterday", ov["status"])
+        self.assertEqual((by["bot-shutdown"]["status"], by["bot-shutdown"]["open"]), ("report", False))
+        w = by["~Widget pass ERROR: boom"]
+        self.assertEqual((w["open"], w["who"], w["sev"], w["status"]), (True, "check", "P3", "sent once"))
+        g = by["~Gizmo FAILED: x"]
+        self.assertFalse(g["open"])
+        self.assertTrue(g["status"].startswith("went quiet"), g["status"])
+        self.assertEqual(by["~Kalshi crypto MM digest #"]["status"], "report")
+        self.assertEqual((em["box_n"], em["notes"], em["texts_out"]), (len(rows) - 2, 1, 1))
+        fps = [x["fp"] for x in em["needs"]]
+        self.assertEqual(fps[0], "ops-remote-control-claude-login-dead")
+        self.assertEqual(set(fps), {"ops-remote-control-claude-login-dead", "email:shard-cash-1",
+                                    "email:overrides-action", "email:alert-widget-pass-error-boom"})
+        # the state wins over the firing: the same alerts with the release calendar still open
+        self.states(shard_open=False, release_items={"src:nass_cattle": {"first": 1.0}})
+        em = rv.sec_email(DAY, ev, fetch=self.fetch(rows), now=now)
+        by = {b["key"]: b for b in em["box"]}
+        self.assertTrue(by["release-calendar"]["open"])
+        self.assertIn("nass_cattle", by["release-calendar"]["status"])
+        self.assertEqual(by["release-calendar"]["fp"], "ops-release-calendar-feeds-without-dates")
+        self.assertFalse(by["shard-cash-1"]["open"])
+        self.assertIn("back over its floor, or retired", by["shard-cash-1"]["status"])   # 12/06
+
+    def test_the_release_calendar_reads_waiting_and_closed_reports(self):
+        # R-261124-18 (12/06): the watch keeps a closed report against a flap and marks one
+        # waiting on its publisher; neither needs action, and a "new:" series notice is no report
+        s, e = rv.et_bounds(DAY)
+        h, now = self.H, e + 4.5 * self.H
+        rows = [_box(s + k * 2 * h, "IMM-WATCH release calendar: 2 report(s) with no upcoming date")
+                for k in range(1, 3)]
+
+        def rel(items):
+            self.states(shard_open=False, release_items=items)
+            em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+            return {b["key"]: b for b in em["box"]}["release-calendar"], em
+
+        b, em = rel({"src:nass_cattle": {"first": 1.0, "waiting": "2026-12-04"},
+                     "src:eia_qcr": {"first": 1.0, "waiting": "2026-11-24"},
+                     "src:nass_milk": {"first": 1.0, "sent": 1.0, "closed": 2.0},
+                     "new:KXFOO": {"first": 1.0, "sent": 1.0}})
+        self.assertFalse(b["open"])
+        self.assertTrue(b["status"].startswith("waiting: 2 report(s)"), b["status"])
+        self.assertIn("eia_qcr, nass_cattle;", b["status"])
+        self.assertNotIn("nass_milk", b["status"])
+        self.assertNotIn("KXFOO", b["status"])
+        self.assertNotIn("ops-release-calendar-feeds-without-dates", [x["fp"] for x in em["needs"]])
+        b, _em = rel({"src:nass_cattle": {"first": 1.0, "waiting": "2026-12-04"}, "src:eia_qcr": {"first": 1.0}})
+        self.assertTrue(b["open"])
+        self.assertIn("2 report(s) still have no upcoming date: eia_qcr, nass_cattle (1 of them waiting "
+                      "on a publisher)", b["status"])
+        b, _em = rel({"src:nass_milk": {"first": 1.0, "sent": 1.0, "closed": 2.0}, "new:KXFOO": {"first": 1.0}})
+        self.assertFalse(b["open"])
+        self.assertTrue(b["status"].startswith("cleared"), b["status"])
+
+    def test_an_alert_with_no_state_is_open_while_it_keeps_firing(self):
+        s, e = rv.et_bounds(DAY)
+        h = self.H
+        subj = "IMM reward ledger 8d stale"
+        firing = [_box(s + 9 * h, subj), _box(s + 15 * h, subj), _box(e + 3 * h, subj)]
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(firing), now=e + 4.5 * h)
+        b = em["box"][0]
+        self.assertEqual((b["key"], b["n"], b["n_after"], b["open"]), ("reward-ledger-stale", 2, 1, True))
+        self.assertTrue(b["status"].startswith("still firing"), b["status"])
+        self.assertEqual(em["needs"][0]["sent"], "2 (+1 after)")
+        self.assertEqual(em["read"], {"day": 2, "after": 1, "sent": 0})
+        quiet = [_box(s + k * h, subj) for k in (1, 3, 5)]
+        b = rv.sec_email(DAY, {}, fetch=self.fetch(quiet), now=e + 4.5 * h)["box"][0]
+        self.assertFalse(b["open"])
+        self.assertIn("usual gap 2.0h", b["status"])
+        late = [_box(e - 3 * h, subj), _box(e - 1 * h, subj)]     # 2h apart, last 5.5h before the pack
+        b = rv.sec_email(DAY, {}, fetch=self.fetch(late), now=e + 0.5 * h)["box"][0]
+        self.assertTrue(b["open"])
+        self.assertTrue(b["status"].startswith("not due again yet"), b["status"])
+
+    def test_mail_from_outside(self):
+        s, e = rv.et_bounds(DAY)
+        h = self.H
+        gh = "[owner/KL] Run failed: MLB Bot - {b} ({sha})"
+        rows = [
+            _mrow(s + 8 * h, gh.format(b="main", sha="dfbf5ec"), from_dom="github.com", gh="ci_activity",
+                  list=True, inbox=False),
+            _mrow(s + 16 * h, gh.format(b="main", sha="e538765"), from_dom="github.com", gh="ci_activity", list=True),
+            _mrow(s + 9 * h, gh.format(b="feature-x", sha="abc1234"), from_dom="github.com", gh="ci_activity",
+                  list=True),
+            _mrow(s + 10 * h, "Bought 5 shares of Yes at 40c - X", from_dom="kalshi.com", from_name="Kalshi",
+                  noreply=True),
+            _mrow(s + 11 * h, "Action required: verify your identity", from_dom="kalshi.com", from_name="Kalshi"),
+            _mrow(s + 12 * h, "50% off everything", cat="promotions", from_name="Shop"),
+            _mrow(s + 12.5 * h, "Who blocked the bill?", list=True, from_name="A Newsletter"),
+            _mrow(s + 13 * h, "Unusual sign-in activity", from_dom="accounts.google.com", from_name="Google",
+                  noreply=True),
+            _mrow(s + 13.5 * h, "Suspicious login attempt", from_dom="bank.example", from_name="Bank", noreply=True,
+                  inbox=False),
+            _mrow(s + 14 * h, "You have logged into DraftKings.", from_dom="auth.draftkings.com",
+                  from_name="DraftKings", noreply=True),
+            _mrow(s + 15 * h, "lunch next week?", from_dom="friend.example", from_name="A Friend", thr="t-friend",
+                  seen=True),
+            _mrow(s + 15.5 * h, "contract draft", from_dom="law.example", from_name="A Lawyer", thr="t-law"),
+            _mrow(s + 16.5 * h, "Invitation: Sync @ Tue", from_dom="google.com", from_name="Google Calendar",
+                  noreply=True),
+            _mrow(s + 17 * h, "Notification: Collect Rent @ Sat", from_dom="google.com",
+                  from_name="Google Calendar", noreply=True),
+            _mrow(s + 18 * h, "Your payment failed", from_dom="power.example", from_name="Power Co", noreply=True),
+            _mrow(s + 18.5 * h, "Your receipt from X #1", from_dom="x.example", from_name="X", noreply=True),
+            _mrow(e + 1 * h, "Your payment failed again", from_dom="power2.example", from_name="Power 2",
+                  noreply=True),
+            _mrow(e + 2 * h, gh.format(b="main", sha="e538765"), from_dom="github.com", gh="ci_activity", list=True),
+        ]
+        sent = [_box(s + 16 * h, "Re: contract draft", thr="t-law", to_self=False, to_other=True),
+                _box(s + 17 * h, "", thr="t-friend", to_self=False, to_phone=True)]      # a text is no reply
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows, sent), now=e + 4.5 * h)
+        fps = {x["fp"]: x for x in em["needs"]}
+        g = fps["email:gh-failing-mlb-bot"]
+        self.assertEqual((g["sev"], g["sent"], g["src"]), ("P2", "2 (+1 after)", "github"))
+        self.assertFalse(any("feature-x" in x["what"] for x in em["needs"]))
+        got = {x["what"].split(": ", 1)[1]: x["sev"] for x in em["needs"] if x["src"] == "mail"}
+        self.assertEqual(got, {"Action required: verify your identity": "P2", "Unusual sign-in activity": "P1",
+                               "lunch next week?": "P3", "Invitation: Sync @ Tue": "P3",
+                               "Your payment failed": "P2"})
+        self.assertEqual(em["needs"][0]["what"], "Google: Unusual sign-in activity")
+        done = {t["subject"]: t["state"] for t in em["ext"] if not t["open"]}
+        self.assertEqual(done, {"Suspicious login attempt": "archived", "contract draft": "answered"})
+        fyi = em["fyi"]
+        self.assertEqual(fyi["kalshi-trade"], {"Kalshi": 1})
+        self.assertEqual(sum(fyi["bulk"].values()), 2)
+        self.assertEqual((fyi["signin"], fyi["calendar"], fyi["money-fyi"]),
+                         ({"DraftKings": 1}, {"Google Calendar": 1}, {"X": 1}))
+        self.assertEqual(em["ext_n"], len(rows) - 2)
+        L = []
+        rv._ev_email({"email": em}, L.append)
+        text = "\n".join(L)
+        self.assertIn("**Still needs action**", text)
+        self.assertIn("Unusual sign-in activity", text)
+        self.assertIn("handled (archived or answered)", text)
+        self.assertIn("newsletters and promotions, not itemized: 2", text)
+        self.assertNotIn("50% off everything", text)          # promotions are counts only
+        self.assertNotIn("Who blocked the bill", text)
+
+    def test_flags_and_a_failed_read(self):
+        s, e = rv.et_bounds(DAY)
+        self.states(shard_open=False)
+        rows = [_box(s + self.H * (k + 1), "Kalshi shard 1 out of cash: $0.00") for k in range(2)]
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=e + self.H)
+        self.assertEqual(em["needs"], [])                     # the health alert cleared it
+        self.assertEqual(rv.email_flags(DAY, em), [])
+        self.assertEqual(rv.email_flags(DAY, None), [])
+        L = []
+        rv._ev_email({"email": em}, L.append)
+        self.assertIn("Nothing in the day's email still needs action", "\n".join(L))
+
+        def boom(s, e, now):
+            raise RuntimeError("LOGIN failed for owner@example.com")
+        em2 = rv._section("email", rv.sec_email, DAY, {}, fetch=boom)
+        self.assertNotIn("owner@example.com", json.dumps(em2))
+        self.assertIn("<account>", em2["error"])
+        fl = rv.email_flags(DAY, em2)
+        self.assertEqual([(f["fingerprint"], f["severity"]) for f in fl], [("ops:email-pass-failed", "P2")])
+        L = []
+        rv._ev_email({"email": em2}, L.append)
+        self.assertIn("FAILED", "\n".join(L))
+        many = {"needs": [{"fp": f"email:x{i}", "sev": "P3", "title": "t", "detail": "d", "evidence": []}
+                          for i in range(rv.EMAIL_FLAGS_MAX + 3)]}
+        fl = rv.email_flags(DAY, many)
+        self.assertEqual(len(fl), rv.EMAIL_FLAGS_MAX)
+        self.assertIn("and 3 more in section 6c", fl[-1]["evidence"][-1])
+
+    def test_a_read_that_hangs_is_given_up_and_never_costs_the_other_flags(self):
+        import threading
+        gate = threading.Event()
+
+        def hang(s, e, now):
+            gate.wait(5)
+            return {"rows": []}
+        try:
+            with mock.patch.object(rv, "EMAIL_DEADLINE_S", 0.2):
+                em = rv._section("email", rv.sec_email, DAY, {}, fetch=hang)
+        finally:
+            gate.set()
+        self.assertIn("TimeoutError", em["error"])
+        self.assertLess(em["_secs"], 3)
+        self.assertEqual([f["fingerprint"] for f in rv.email_flags(DAY, em)], ["ops:email-pass-failed"])
+        # a bug in the email flags is a flag of its own: section 0 keeps the rest
+        with mock.patch.object(rv, "email_flags", side_effect=KeyError("boom")):
+            out = rv.sec_flags(DAY, {"email": {"needs": []}})
+        self.assertIn("ops:email-pass-failed", [f["fingerprint"] for f in out["flags"]])
+
+    def test_collect_reads_it_only_with_the_switch_on(self):
+        s, e = rv.et_bounds(DAY)
+        self.states()
+        rows = [_box(s + self.H, "Kalshi shard 1 out of cash: $0.00")]
+        with mock.patch.object(rv, "imap_fetch", self.fetch(rows)):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["email", "flags"])      # Base: IMM_REVIEW_EMAIL=0
+            self.assertNotIn("email", ev)
+            with mock.patch.dict(os.environ, {"IMM_REVIEW_EMAIL": "1"}):
+                ev = rv.collect(DAY, bootstrap_days=0, only=["email", "flags"])
+        self.assertEqual([b["key"] for b in ev["email"]["box"]], ["shard-cash-1"])
+        self.assertIn("email:shard-cash-1", [f["fingerprint"] for f in ev["flags"]["flags"]])
+        with open(os.path.join(rv.REVIEW_DIR, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            pack = fh.read()
+        self.assertIn("## 6c. Email", pack)
+        self.assertIn("Kalshi shard 1 out of cash", pack)
+
+
+class CheapApprovalsTests(Base):
+    """Evidence section 6d (Jack 2026-12-06: "bring 'cheap book suggestions for
+    you to approve' into the daily review email so its centralized"): the
+    cheap-side check's far-dated series, in the review email, marked shown
+    after a real send."""
+    SERIES = {"approved": {"KXAPPR": {"at": "2026-12-06T20:00:00Z", "note": ""}},
+              "rejected": {"KXREJ": {"at": "2026-12-06T20:00:00Z", "why": "no"}},
+              "seen": {"KXOLD": {"first_seen": "2026-11-20", "emailed": "2026-11-21"},
+                       "KXOLDSUD": {"first_seen": "2026-11-20", "emailed": "2026-11-21"},
+                       "KXNEW": {"first_seen": "2026-12-06"}}}
+
+    def _c(self, s, usd=3.0, timing="scheduled", new=True):
+        return {"series": s, "title": f"{s} title", "category": "Politics", "first_seen": "2026-11-20T13:30:00Z",
+                "timing": timing, "timing_why": f"{s} why", "new": new, "n_list": 2, "yours": 1, "bot_more": 0,
+                "usd_day": usd, "risk": 100.0, "proj": 9.0, "horizon_min": "2028-11-07T15:00:00Z",
+                "horizon_max": "2028-11-07T15:00:00Z", "program_end": "2026-12-13T05:00:00Z",
+                "early": "This market will close early if the event occurs.",
+                "top": [{"ticker": f"{s}-28-A", "sub": "A", "side": "yes", "px": 1, "size": 5000,
+                         "share": 0.25, "usd_day": 2.0, "risk": 50.0}]}
+
+    def _cands(self):
+        unk = self._c("KXUNK", usd=1.0, timing=None)
+        unk["timing_err"] = "exit 1: Failed to authenticate"
+        # the check's own flags call every one new: series.json, read at collect, decides
+        return [self._c("KXNEW"), self._c("KXOLD", usd=5.0), self._c("KXPROOF", timing="sudden"),
+                self._c("KXOLDSUD", timing="soon"), unk, self._c("KXAPPR"), self._c("KXREJ")]
+
+    def _write(self, cands, hours_ago=20.0, series=None):
+        d = rv.cheap_dir()
+        self.assertTrue(d.startswith(self.root))              # never the live run-logs
+        os.makedirs(d, exist_ok=True)
+        at = (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(os.path.join(d, "discover.json"), "w", encoding="utf-8") as fh:
+            json.dump({"at": at, "bar": 1.1, "max_usd": 100, "books": 1234, "watching": ["A", "B"],
+                       "candidates": cands}, fh)
+        if series is not None:
+            with open(os.path.join(d, "series.json"), "w", encoding="utf-8") as fh:
+                fh.write(series if isinstance(series, str) else json.dumps(series))
+
+    def _series(self):
+        with open(os.path.join(rv.cheap_dir(), "series.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _collect(self):
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            return rv.collect(DAY, bootstrap_days=0, only=["cheap"])
+
+    def test_the_split_reads_new_and_decided_from_series_json_now(self):
+        self._write(self._cands(), series=self.SERIES)
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertEqual([c["series"] for c in ca["new"]], ["KXNEW", "KXUNK"])       # the biggest $/day first
+        self.assertEqual([c["series"] for c in ca["waiting"]], ["KXOLD"])            # emailed 11/21
+        self.assertEqual(ca["n_waiting"], 1)
+        self.assertEqual([c["series"] for c in ca["out_new"]], ["KXPROOF"])         # KXOLDSUD was named once
+        self.assertEqual(ca["out_seen"], ["KXOLDSUD"])
+        self.assertEqual(ca["decided"], ["KXAPPR", "KXREJ"])                        # approved / rejected since
+        self.assertEqual(ca["mark"], ["KXNEW", "KXUNK", "KXPROOF"])
+        self.assertFalse(ca["stale"])
+        self.assertEqual((ca["books"], ca["watching"]), (1234, 2))
+        self.assertEqual(ca["new"][0]["top"][0], {"ticker": "KXNEW-28-A", "sub": "A", "side": "yes", "px": 1,
+                                                  "size": 5000, "share": 0.25, "usd_day": 2.0})
+        self.assertNotIn("new", ca["new"][0])                                       # the check's flag is not kept
+
+    def test_an_unreadable_series_json_falls_back_and_is_never_written_over(self):
+        self._write([self._c("KXNEW"), self._c("KXOLD", new=False)], series="{not json")
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertTrue(ca["series_unreadable"])
+        self.assertEqual([c["series"] for c in ca["new"]], ["KXNEW"])
+        self.assertEqual([c["series"] for c in ca["waiting"]], ["KXOLD"])
+        self.assertIn("NOT marked", rv.mark_cheap_emailed(["KXNEW"], "2026-12-07"))
+        with open(os.path.join(rv.cheap_dir(), "series.json"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "{not json")
+        self.assertIn("none new", rv.mark_cheap_emailed([], "2026-12-07"))
+
+    def test_missing_stale_and_none(self):
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertTrue(ca["missing"])
+        self.assertIn("has not run", sr.render_cheap({"ev": {"cheap": ca}}))
+        self.assertIn("The daily check has not run", "\n".join(sr.cheap_text({"ev": {"cheap": ca}})))
+        self._write([], hours_ago=30)
+        ca = rv.sec_cheap_approvals(DAY)
+        self.assertTrue(ca["stale"])
+        h = sr.render_cheap({"ev": {"cheap": ca}})
+        self.assertIn("STALE, 30h old", h)
+        self.assertIn("None waiting", h)
+        self.assertIn("$1.10 by its program end at $100 a market", h)
+        self._write([self._c("KXOLDSUD", timing="soon")], series=self.SERIES)
+        h = sr.render_cheap({"ev": {"cheap": rv.sec_cheap_approvals(DAY)}})
+        self.assertIn("None waiting", h)
+        self.assertIn("and the timing check passes (1 left out in an earlier email: KXOLDSUD)", h)
+        self.assertEqual(sr.render_cheap({"ev": {}}), "")                 # not collected (IMM_REVIEW_CHEAP=0)
+        self.assertEqual(sr.cheap_text({"ev": {}}), [])
+        self.assertEqual(sr.cheap_counts({}), (0, 0, 0))
+
+    def test_the_pack_the_card_the_text_and_the_subject(self):
+        self._write(self._cands(), series=self.SERIES)
+        ev = self._collect()
+        self.assertEqual(len(ev["cheap"]["new"]), 2)
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## 6d. Cheap-side books", md)
+        self.assertIn("- NEW KXNEW -- KXNEW title [Politics]: 2 market(s) pay $3.00/day modelled", md)
+        self.assertIn("2 new, 1 waiting, 1 new left out by the timing check; 2 approved or rejected since the "
+                      "check (KXAPPR, KXREJ)", md)
+        self.assertIn("never make one of them a decision card", md)
+        self.assertIn("- waiting since 2026-11-20: KXOLD", md)
+        self.assertIn("- left out (sudden: KXPROOF why): KXPROOF", md)
+        md.encode("cp1252", errors="strict")
+        ctx = sr.load_ctx(DAY)
+        h = sr.render_cheap(ctx)
+        self.assertIn("Cheap-side books: series for your OK", h)
+        self.assertIn("approve KXNEW for the cheap-side books", h)
+        self.assertIn("reject KXNEW", h)
+        self.assertIn("KXNEW-28-A (A): YES bid 1c x 5,000, 25% of its side, $2.00 a day", h)
+        self.assertIn("Kalshi dates it Nov 7, 2028; 1 more with your orders there", h)
+        self.assertIn("SCHEDULED", h)
+        self.assertIn("Timing check: NOT CHECKED", h)
+        self.assertIn("Still waiting on you", h)
+        self.assertIn("Left out by the timing check", h)
+        self.assertIn("KXPROOF", h)
+        self.assertIn("2 approved or rejected since", h)
+        for s in ("KXOLDSUD", "KXAPPR", "KXREJ"):
+            self.assertNotIn(s, h)
+        text = "\n".join(sr.cheap_text(ctx))
+        self.assertIn("CHEAP-SIDE BOOKS: SERIES FOR YOUR OK (2 new, 1 waiting)", text)
+        self.assertIn('Approve: tell Claude "approve KXNEW for the cheap-side books"', text)
+        self.assertTrue(sr.subject_for(ctx).endswith("nothing needs you | 2 cheap-side series to approve"))
+        page = sr.render_html(ctx)
+        self.assertLess(page.index("Needs your OK"), page.index("Cheap-side books: series for your OK"))
+        subject, page, text, _ = sr.build(DAY)               # no review.md: the fallback email shows them too
+        self.assertTrue(subject.endswith("analysis did not run | 2 cheap-side series to approve"))
+        self.assertIn("approve KXNEW for the cheap-side books", page)
+        self.assertIn("CHEAP-SIDE BOOKS: SERIES FOR YOUR OK", text)
+
+    def test_only_a_real_send_marks_the_shown_series(self):
+        self._write(self._cands(), series=self.SERIES)
+        self._collect()
+        with mock.patch.object(sr, "send", return_value=True):
+            self.assertEqual(sr.main(["--day", DAY.isoformat(), "--dry"]), 0)
+            self.assertEqual(sr.main(["--day", DAY.isoformat(), "--test"]), 0)
+        with mock.patch.object(sr, "send", return_value=False):
+            self.assertEqual(sr.main(["--day", DAY.isoformat()]), 1)
+        self.assertEqual(self._series(), self.SERIES)                             # untouched
+        with mock.patch.object(sr, "send", return_value=True):
+            self.assertEqual(sr.main(["--day", DAY.isoformat()]), 0)
+        st, today = self._series(), datetime.now(rv.ET).date().isoformat()
+        for s in ("KXNEW", "KXUNK", "KXPROOF"):
+            self.assertEqual(st["seen"][s]["emailed"], today)
+        self.assertEqual(st["seen"]["KXNEW"]["first_seen"], "2026-12-06")         # kept
+        self.assertEqual(st["seen"]["KXOLD"], self.SERIES["seen"]["KXOLD"])        # not re-marked
+        self.assertEqual((st["approved"], st["rejected"]), (self.SERIES["approved"], self.SERIES["rejected"]))
+        ca = rv.sec_cheap_approvals(DAY)                                          # the next pack: all waiting
+        self.assertEqual((ca["new"], ca["out_new"]), ([], []))
+        self.assertEqual(sorted(c["series"] for c in ca["waiting"]), ["KXNEW", "KXOLD", "KXUNK"])
+
+
 class ConcentrationTests(Base):
     """R-261128-06: nothing showed a one-way book building inside a program
     that still paid (monthly rain at x15, 11/28: LA -1,611 net, 100% sold)."""
@@ -3249,6 +4040,512 @@ class PlanCheckTests(Base):
         self.assertIn("Plan check:", page)
         self.assertIn("sets nothing: the bot reads IMM_RAIN_MONTHLY_SIZE_MULT", page)
         self.assertIn("and env_overrides.txt", page)
+
+
+class RulesActedTests(Base):
+    """Section 8b (P4; Jack 2026-12-03: the wave pacer "reports what it did instead of
+    asking"): every registry wave's pace-offs and every family size step in the ET day, read
+    from the rules' own records, and the email's chips for them."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ)
+        p.start()
+        self.addCleanup(p.stop)
+        for k in ("IMM_SIZE_STEPS_FILE", "IMM_SIZE_CEILINGS_FILE"):
+            os.environ.pop(k, None)
+        self.s, self.e = rv.et_bounds(DAY)
+
+    def iso(self, t, z=True):
+        d = datetime.fromtimestamp(t, timezone.utc)
+        return d.strftime("%Y-%m-%dT%H:%M:%SZ") if z else d.isoformat(timespec="seconds")
+
+    def poff(self, ticker, proj, t):
+        return {"at": self.iso(t), "wave": "(wave x)", "ticker": ticker, "proj": proj, "reads": 2,
+                "first": self.iso(t - 900), "period": "2026-11-23T05:00:00Z", "hours_in": 20.4, "under": 0.75,
+                "pre": {"bid_size": 200, "ask_size": 200}}
+
+    def test_pace_offs_and_steps_in_the_day_reported_not_asked(self):
+        s, e = self.s, self.e
+        self.write(os.path.join("..", "pvd-scan", "waves.json"), json.dumps({"waves": {
+            "w-a": {"series": ["KXA"], "dir": "pvd-watch-w-a", "enabled": True},
+            "w-b": {"series": ["KXB"], "dir": "pvd-watch-w-b", "enabled": True},
+            "w-c": {"series": ["KXC"], "dir": "pvd-watch-w-c", "enabled": True},       # nothing in the day
+            "w-nodir": {"series": ["KXD"], "enabled": True}}}))
+        self.jsonl(os.path.join("..", "pvd-watch-w-a", "pace_off.jsonl"), [
+            self.poff("KXA-1-B", 0.52, s + 3600), self.poff("KXA-1-A", 0.11, e - 60),
+            self.poff("KXA-1-C", 0.40, s - 60)])                                     # the day before
+        self.jsonl(os.path.join("..", "pvd-watch-w-b", "pace_off.jsonl"), [self.poff("KXB-1-A", 0.3, s + 7200)])
+        self.jsonl(os.path.join("..", "pvd-watch-w-c", "pace_off.jsonl"), [self.poff("KXC-1-A", 0.3, e)])
+        self.write("size_steps.json", json.dumps({"families": {
+            "Rotten Tomatoes": {"mult": 2.25, "history": [
+                {"at": self.iso(s - 86400, z=False), "from": 1.0, "to": 1.5, "dir": "up", "key": "step:rt@1",
+                 "why": "first step: the ceiling is set"},
+                {"at": self.iso(s + 34200, z=False), "from": 1.5, "to": 2.25, "dir": "up", "key": "step:rt@2",
+                 "why": "the last step's readout: net +$3.10/day after vs before, positive (better)"}]},
+            "Weather": {"mult": 1.0, "hold": "2026-11-20", "history": []}}}))
+        self.write("size_ceilings.json", json.dumps({"ceilings": {
+            "Rotten Tomatoes": {"size": 2.25, "event": 8000}, "Weather": {"size": 1.5}}}))
+        with mock.patch.object(rv, "RULES_LIST_MAX", 1):
+            sec = rv.sec_rules(DAY)
+        po = sec["pace_offs"]
+        self.assertEqual(po["n"], 3)
+        self.assertEqual([w["wave"] for w in po["waves"]], ["w-a", "w-b"])
+        self.assertEqual(po["waves"][0]["n"], 2)
+        self.assertEqual([m["ticker"] for m in po["waves"][0]["markets"]], ["KXA-1-A"])     # lowest pace first
+        ss = sec["size_steps"]
+        self.assertEqual([(m["key"], m["from"], m["to"], m["reg"]) for m in ss["moves"]],
+                         [("Rotten Tomatoes", 1.5, 2.25, "step:rt@2")])
+        self.assertEqual({f["key"]: f.get("hold") for f in ss["families"]},
+                         {"Rotten Tomatoes": None, "Weather": "2026-11-20"})
+        L = []
+        rv._ev_rules({"rules": sec}, L.append)
+        txt = "\n".join(L)
+        self.assertIn("## 8b. What the rules did on their own (reported, not asked)", txt)
+        self.assertIn("3 market(s) on 2 wave(s)", txt)
+        self.assertIn("- w-a: 2 off under $0.75: KXA-1-A $0.11 (20 h in), and 1 more", txt)
+        self.assertIn("Rotten Tomatoes: x1.5 -> x2.25 (up: the last step's readout", txt)
+        self.assertIn("Weather x1 HELD since 2026-11-20", txt)
+        self.assertIn("Rotten Tomatoes size x2.25 event 8,000", txt)
+        chips = sr.health_checks({"rules": sec})
+        self.assertIn(("Wave pace-offs: 3 markets on 2 waves", "gray"), chips)
+        self.assertIn(("Size step: Rotten Tomatoes x1.5 -> x2.25", "gray"), chips)
+        # two moves: counted by direction
+        sec2 = dict(sec, size_steps=dict(ss, moves=ss["moves"] + [dict(ss["moves"][0], dir="back")]))
+        self.assertIn(("Size steps: 2 (back 1, up 1)", "gray"), sr.health_checks({"rules": sec2}))
+        # in the pack: collect runs it, the pack renders it after section 8
+        ev = {"rules": rv._section("rules", rv.sec_rules, DAY)}
+        self.assertEqual(ev["rules"]["pace_offs"]["n"], 3)
+        self.assertIn(("8b. What the rules did", rv._ev_rules), rv.EV_SECTIONS)
+        labels = [x[0] for x in rv.EV_SECTIONS]
+        self.assertEqual(labels.index("8b. What the rules did"), labels.index("8. Changes") + 1)
+
+    def test_nothing_done_says_so_and_no_chip(self):
+        sec = rv.sec_rules(DAY)                 # no waves file, no steps, no ceilings
+        self.assertEqual(sec["pace_offs"], {"n": 0, "waves": []})
+        self.assertEqual(sec["size_steps"], {"moves": [], "families": [], "ceilings": []})
+        L = []
+        rv._ev_rules({"rules": sec}, L.append)
+        txt = "\n".join(L)
+        self.assertIn("none in the day", txt)
+        self.assertIn("no family has a ceiling", txt)
+        chips = [c for c, _ in sr.health_checks({"rules": sec})]
+        self.assertFalse([c for c in chips if c.startswith(("Wave pace-offs", "Size step"))])
+        # a failed section: FAILED in the pack, no chip
+        L = []
+        rv._ev_rules({"rules": {"error": "ValueError: x"}}, L.append)
+        self.assertIn("FAILED: ValueError: x", "\n".join(L))
+        self.assertFalse([c for c, _ in sr.health_checks({"rules": {"error": "x"}}) if c.startswith("Wave")])
+        # IMM_REVIEW_RULES=0: collect leaves it out
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_RULES": "0"}), \
+                mock.patch.object(rv, "sec_rules", side_effect=AssertionError("ran")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["rules"])
+        self.assertNotIn("rules", ev)
+
+
+class NorthStarTests(Base):
+    """Section 0b and the email's north-star block (Jack 2026-12-06: "100x'ing my current
+    profit with robust risk controls and a bulletproof system ... the daily review should be
+    the place that you holistically review the gap between now and the ideal")."""
+
+    COLS = ("date", "cash", "positions_value", "equity", "kalshi_positions_value", "perps_equity",
+            "unpaid_rewards_est", "subs_equity", "deposited", "withdrawn")
+    END = date(2026, 12, 10)
+
+    def balance(self, rows):
+        p = os.path.join(self.root, "portfolio_daily", "balance_history.csv")
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="") as fh:
+            fh.write(",".join(self.COLS) + "\n")
+            for r in rows:
+                fh.write(",".join("" if r.get(k) is None else str(r[k]) for k in self.COLS) + "\n")
+        return p
+
+    def firm(self, profits, deposits=None, totals_from=0):
+        """One row a day to END, each at the profit level given. Kalshi values the positions
+        at 50,000 and our marks at 70,000 (the collateral it released early, counted twice);
+        the perps hold $20; cash makes up the rest. `deposits` {row: $} adds money that is not
+        profit; rows before `totals_from` record no deposit totals (the history before 10/05)."""
+        n, dep, rows = len(profits), 10000.0, []
+        for i, p in enumerate(profits):
+            dep += (deposits or {}).get(i, 0.0)
+            cash = dep + p - 50000.0
+            rows.append({"date": (self.END - timedelta(days=n - 1 - i)).isoformat(), "cash": round(cash, 2),
+                         "positions_value": 70000.0, "equity": round(cash + 70000.0, 2),
+                         "kalshi_positions_value": 50000.0, "perps_equity": 20.0, "unpaid_rewards_est": 100.0,
+                         "subs_equity": 0.0, "deposited": dep if i >= totals_from else None,
+                         "withdrawn": 0.0 if i >= totals_from else None})
+        self.balance(rows)
+        return rows
+
+    def plan(self, **kw):
+        plan = {"created": "2026-12-06", "target_multiple": 100,
+                "baseline": {"day": "2026-12-06", "usd_day": 50.0, "basis": "profit", "window_days": 30},
+                "workstreams": [
+                    {"id": "edge", "name": "Edge", "ideal": "many engines", "now": "one engine",
+                     "milestones": [{"id": "E1", "title": "first", "status": "done"},
+                                    {"id": "E2", "title": "second", "status": "todo", "due": "2026-12-08"}]},
+                    {"id": "risk", "name": "Risk", "ideal": "firm-wide limits", "now": "per bot",
+                     "milestones": [{"id": "R1", "title": "a firm loss limit", "status": "todo"}]}]}
+        plan.update(kw)
+        rv._write_json(rv.northstar_path(), plan)
+        return plan
+
+    def _collect(self):
+        self.archive(self.END, {"KXAAA-1-T1": _row(rew=50, pnl=-10)})
+        self.write("status_incentive_mm.json", json.dumps({"updated_at": "2026-12-11T09:00:00Z"}))
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            return rv.collect(self.END, bootstrap_days=0)
+
+    def _build(self, findings, review_md="# V\n\n## The north star\nThe gap is capacity, not edge.\n\n"
+                                         "## What happened\n- fine\n"):
+        self._collect()
+        d = os.path.join(self.review, self.END.isoformat())
+        with open(os.path.join(d, "review.md"), "w", encoding="utf-8") as fh:
+            fh.write(review_md)
+        with open(os.path.join(d, "findings.json"), "w") as fh:
+            json.dump(findings, fh)
+        res = rv.ledger_ingest(self.END)
+        return res, sr.build(self.END)
+
+    def test_it_reads_the_test_tree_never_the_live_one(self):
+        self.assertTrue(rv.BALANCE_CSV.startswith(self.root))
+
+    def test_profit_is_kalshis_valuation_less_deposits_never_our_marks(self):
+        self.firm([100.0 * i for i in range(40)], deposits={20: 5000.0})
+        rows = rv.firm_rows(self.END.isoformat())
+        self.assertEqual(rows[-1]["profit"], 3900.0 + 20.0)        # not +20,000 of released collateral
+        self.assertEqual(rows[-1]["est"], 3900.0 + 20.0 + 100.0)
+        self.assertEqual({v for _, v in rv.firm_daily(rows)}, {100.0})   # the 5,000 deposit is not profit
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["firm"]["rates"]["28d"], {"usd_day": 100.0, "days": 28, "from": "2026-11-12",
+                                                      "to": "2026-12-10", "full": True})
+        self.assertEqual(ns["firm"]["net_invested"], 15000.0)
+        self.assertEqual(ns["firm"]["account_value"], 15000.0 + 3900.0 + 20.0)
+
+    def test_the_same_numbers_as_the_portfolio_digest(self):
+        import send_portfolio_digest as spd
+        rows = self.firm([0.0, 250.0, 180.0, 900.0], deposits={2: 1000.0})
+        hist = [{k: (r[k] if k == "date" else ("" if r[k] is None else float(r[k]))) for k in self.COLS}
+                for r in rows]
+        want = [(d.isoformat(), p, e) for d, p, e in spd.profit_series(hist, transfers=[])]
+        got = [(x["d"], x["profit"], x["est"]) for x in rv.firm_rows(self.END.isoformat())]
+        self.assertEqual(got, want)
+
+    def test_without_a_plan_the_baseline_is_the_8_weeks_to_the_day_jack_set_it(self):
+        self.firm([100.0 * i for i in range(70)])
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["window_days"], 56)
+        self.assertEqual((ns["baseline"]["day"], ns["baseline"]["window_days"]), ("2026-12-06", 56))
+        self.assertIn("provisional: the 8 weeks", ns["baseline"]["source"])
+        self.assertEqual((ns["baseline"]["usd_day"], ns["multiple"], ns["target_usd_day"], ns["log_progress"]),
+                         (100.0, 1.0, 10000.0, 0.0))
+        # the working target is the first milestone, 2x (Jack 2026-12-06: "100x is aspirational
+        # ... can start with trying to 2x as a first milestone"); the pace is read against it
+        self.assertEqual(ns["milestone_multiple"], 2.0)
+        self.assertEqual(ns["milestone"], {"multiple": 2.0, "usd_day": 200.0, "reached": False, "log_progress": 0.0})
+        self.assertEqual(sorted(ns["pace"]["needs"]), ["12", "24", "6"])
+        self.assertAlmostEqual(ns["pace"]["needs"]["6"], 2 ** (28 / 182.5), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["12"], 2 ** (28 / 365), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["24"], 2 ** (28 / 730), places=3)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        self.assertIn("## 0b. The north star: 2x the firm's profit first, 100x in time", text)
+        self.assertIn("**The milestone, 2x:** the baseline is $100/day (56 days to 2026-12-06;", text)
+        self.assertIn("2x is $200/day; on a log scale the firm is 0% of the way.", text)
+        self.assertIn("**The north star, 100x** (aspirational, no deadline): $10,000/day", text)
+        self.assertIn("2x in 6 / 12 / 24 months needs 1.11x / 1.05x / 1.03x every 4 weeks, sustained", text)
+
+    def test_whole_weeks_hold_every_sunday_batch_once_so_the_count_never_moves_the_rate(self):
+        # Kalshi pays most rewards in one batch before the Sunday 07:00 ET row: $700 a week
+        start, level, profits = self.END - timedelta(days=139), 0.0, []
+        for i in range(140):
+            level += 700.0 if (start + timedelta(days=i)).weekday() == 6 else 0.0
+            profits.append(level)
+        self.firm(profits)
+        rows = rv.firm_rows(self.END.isoformat())
+        ends = [(self.END - timedelta(days=k)).isoformat() for k in range(7)]
+        for n in (7, 28, 56, 91):
+            self.assertEqual({rv.firm_rate(rows, "profit", n, end=e)["usd_day"] for e in ends}, {100.0}, n)
+        # 30 days hold 4 or 5 batches: the same steady business reads $93 or $117 a day
+        self.assertEqual({rv.firm_rate(rows, "profit", 30, end=e)["usd_day"] for e in ends}, {93.33, 116.67})
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual((ns["multiple"], ns["firm"]["rates"]["56d"]["usd_day"]), (1.0, 100.0))
+        self.assertEqual(sorted(k for k in ns["firm"]["rates"] if not k.endswith("_est")),
+                         ["28d", "56d", "7d", "91d"])
+
+    def test_the_multiple_and_the_pace_against_the_plan(self):
+        self.plan(milestone_multiple=5)                     # a baseline of $50/day over its own 30 days
+        self.firm([100.0 * i for i in range(70)])           # $100/day in every window
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["window_days"], 30)             # the plan's window, so both sides match
+        self.assertEqual((ns["multiple"], ns["target_usd_day"]), (2.0, 5000.0))
+        self.assertAlmostEqual(ns["log_progress"], math.log(2) / math.log(100), places=3)
+        # the plan names the next milestone, 5x: the pace is read against it, not 100x
+        self.assertEqual((ns["milestone_multiple"], ns["milestone"]["usd_day"], ns["milestone"]["reached"]),
+                         (5.0, 250.0, False))
+        self.assertAlmostEqual(ns["milestone"]["log_progress"], math.log(2) / math.log(5), places=3)
+        self.assertEqual((ns["pace"]["days"], ns["pace"]["growth"]), (28, 1.0))
+        self.assertAlmostEqual(ns["pace"]["needs"]["12"], 2.5 ** (28 / 365), places=3)
+        self.assertAlmostEqual(ns["pace"]["needs"]["24"], 2.5 ** (28 / 730), places=3)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        self.assertIn("## 0b. The north star: 5x the firm's profit first", text)
+        self.assertIn("Now **2.00x** of it, over the 30 days to 2026-12-10", text)
+        self.assertIn("5x is $250/day; on a log scale the firm is 43% of the way.", text)
+        self.assertIn("the last 4 weeks ran 1.00x the 4 weeks before them", text)
+        self.assertIn("5x in 6 / 12 / 24 months needs", text)
+        self.assertIn("every 4 weeks, sustained", text)
+
+    def test_reaching_the_milestone_asks_jack_for_the_next_and_a_bad_one_falls_back_to_2x(self):
+        self.plan()                                         # $50/day baseline; the firm runs $100/day
+        self.firm([100.0 * i for i in range(70)])
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["milestone"], {"multiple": 2.0, "usd_day": 100.0, "reached": True, "log_progress": 1.0})
+        self.assertNotIn("needs", ns["pace"])               # no pace to hold once it is reached
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        self.assertIn("**Reached**: the next milestone is Jack's call", "\n".join(L))
+        s = sr._ns_lines(ns)
+        self.assertEqual(s["bar"], 1.0)
+        self.assertIn("2x reached: the next milestone is Jack's call", s["progress"])
+        self.assertIn("100x, the aspirational north star, is $5,000/day", s["progress"])
+        self.assertIn("the milestone is $100/day, 2x the baseline $50/day of 2026-12-06", s["rate"])
+        # a milestone past the target, at or under 1x, or not a number reads as 2x
+        for bad in (500, 1, 0.5, "soon"):
+            self.plan(milestone_multiple=bad)
+            self.assertEqual(rv.sec_northstar(self.END, {})["milestone_multiple"], 2.0, bad)
+
+    def test_a_missing_morning_breaks_no_window_and_rows_without_totals_count_nothing(self):
+        rows = self.firm([100.0 * i for i in range(40)], totals_from=5)
+        del rows[20]                                        # the digest missed a morning
+        self.balance(rows)
+        got = rv.firm_rows(self.END.isoformat())
+        self.assertIsNone(got[0]["profit"])
+        self.assertEqual(len(rv.firm_daily(got)), 32)       # 14 pairs before the gap, 18 after
+        self.assertEqual(rv.firm_rate(got, "profit", 30)["usd_day"], 100.0)
+        r = rv.firm_rate(got, "profit", 90)
+        self.assertEqual((r["usd_day"], r["days"], r["from"], r["full"]), (100.0, 34, got[5]["d"], False))
+        self.assertIsNone(rv.firm_rate(got[:1], "profit", 30))
+
+    def test_risk_reads_the_drawdown_from_the_peak_and_the_released_collateral(self):
+        self.firm([0, 500, 1000, 400, 700, 600])
+        with open(os.path.join(self.root, "portfolio_daily", f"pf_snapshot_{self.END.isoformat()}.json"), "w") as fh:
+            json.dump({"collateral_returned": 12345.67}, fh)
+        f = rv.sec_northstar(self.END, {})["firm"]
+        self.assertEqual((f["peak"], f["drawdown_now"]), ({"d": "2026-12-07", "profit": 1020.0}, -400.0))
+        self.assertEqual((f["risk_all"]["worst"], f["risk_all"]["max_dd"], f["risk_all"]["green"]), (-600.0, -600.0, 3))
+        self.assertEqual(f["collateral_returned"], 12345.67)
+        L = []
+        rv._ev_northstar({"northstar": rv.sec_northstar(self.END, {})}, L.append)
+        self.assertIn("counts $12,346 of collateral Kalshi released early", "\n".join(L))
+
+    def test_no_history_and_no_plan_say_so_and_never_raise(self):
+        ns = rv.sec_northstar(self.END, {})
+        self.assertEqual(ns["firm"]["rows"], 0)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        self.assertIn("No firm history to read", text)
+        self.assertIn("No plan yet", text)
+
+    def test_collect_puts_it_under_the_flags_and_the_switch_turns_it_off(self):
+        self.plan()
+        self.firm([100.0 * i for i in range(40)])
+        ev = self._collect()
+        self.assertNotIn("error", ev["northstar"])
+        with open(os.path.join(self.review, self.END.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertLess(md.index("## 0. Flags"), md.index("## 0b. The north star"))
+        self.assertLess(md.index("## 0b. The north star"), md.index("## 1. Scorecard"))
+        self.assertIn("Now **2.00x** of it", md)
+        self.assertIn("| Edge | one engine | many engines | 1/2 | E2 second [todo] due 2026-12-08 **overdue: E2** |", md)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_NORTHSTAR": "0"}):
+            ev = self._collect()
+        self.assertNotIn("northstar", ev)
+
+    def test_steps_file_as_northstar_items_and_lead_the_email_without_taking_a_card(self):
+        self.plan()
+        self.firm([100.0 * i for i in range(40)])
+        res, (subject, page, text, _) = self._build({"verdict": "ok", "findings": [
+            {"fingerprint": "ops:a", "kind": "ops", "severity": "P1", "title": "a", "decision_needed": True,
+             "email": {"headline": "The sync is stuck"}}],
+            "northstar": [{"fingerprint": "northstar:firm-loss-limit", "title": "a firm-wide loss limit",
+                           "workstream": "risk", "milestone": "R1",
+                           "email": {"headline": "Add one loss limit across every bot", "why": "each bot stops alone",
+                                     "fix": "a daily firm drawdown stop", "value": "caps a bad day"}}]})
+        iid = res["ids"]["northstar-firm-loss-limit"]
+        it = rv.ledger_state()[iid]
+        self.assertEqual((it["kind"], it["status"], it["workstream"], it["milestone"]),
+                         ("northstar", "proposed", "risk", "R1"))
+        self.assertIn("1 needs your OK", subject)              # the step is not one of the 3 cards
+        self.assertIn("Add one loss limit across every bot", page)
+        self.assertIn(f"do {iid}", page)
+        self.assertLess(page.index("The gap is capacity"), page.index("Needs your OK"))
+        self.assertEqual(page.count("The gap is capacity"), 1)  # not again among review.md's sections
+        self.assertLess(page.index("Add one loss limit"), page.index("The sync is stuck"))
+        self.assertIn("THE NORTH STAR: 2X THE FIRM'S PROFIT FIRST, 100X IN TIME", text)
+        self.assertIn("The north star: 2x the firm&#x27;s profit first, 100x in time", page)
+        self.assertIn("2.00x of the baseline", text)
+        self.assertIn(f'Do it: text "do {iid}"', text)
+        # the next day it waits in the block's backlog, not in "Still waiting on you"
+        ctx = sr.load_ctx(self.END + timedelta(days=1))
+        self.assertEqual([b["id"] for b in ctx["northstar_backlog"]], [iid])
+        self.assertNotIn(iid, [w["id"] for w in ctx["waiting"]])
+
+    def test_a_day_without_a_step_or_a_gap_review_says_so(self):
+        self.plan()
+        self.firm([100.0 * i for i in range(40)])
+        _, (_, page, text, _) = self._build({"verdict": "ok", "findings": []}, review_md="# V\n\n## What happened\n- x\n")
+        self.assertIn("The review set no step toward the north star today.", page)
+        self.assertIn("The review wrote no gap review today.", page)
+        self.assertIn("The review set no step toward the north star today.", text)
+
+    def test_milestones_move_once_and_count_as_progress(self):
+        self.plan()
+        self.firm([100.0 * i for i in range(40)])
+        d = os.path.join(self.review, self.END.isoformat())
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "findings.json"), "w") as fh:
+            json.dump({"verdict": "v", "northstar_milestones": [
+                {"workstream": "edge", "milestone": "E2", "status": "done", "note": "shipped abc123"},
+                {"workstream": "risk", "milestone": "R2", "title": "a stress test", "status": "in_progress",
+                 "due": "2026-12-20"},
+                {"workstream": "nope", "milestone": "X1", "status": "done"},
+                {"workstream": "risk", "milestone": "R1", "status": "finished"},
+                {"workstream": "risk", "milestone": "R9", "status": "todo"},
+                {"workstream": "edge", "now": "two engines"}]}, fh)
+        res = rv.ledger_ingest(self.END)["northstar"]
+        self.assertEqual((res["updated"], res["added"], len(res["rejected"])), (["edge/E2", "edge"], ["risk/R2"], 3))
+        rv.ledger_ingest(self.END)                           # a second ingest moves nothing twice
+        self.assertEqual(len(list(rv._iter_jsonl(rv.northstar_log_path()))), 3)
+        plan = rv._load_json(rv.northstar_path())
+        e2 = plan["workstreams"][0]["milestones"][1]
+        self.assertEqual((e2["status"], e2["done_on"], e2["note"]), ("done", "2026-12-10", "shipped abc123"))
+        self.assertEqual(plan["workstreams"][0]["now"], "two engines")
+        r2 = plan["workstreams"][1]["milestones"][1]
+        self.assertEqual((r2["id"], r2["status"], r2["due"]), ("R2", "in_progress", "2026-12-20"))
+        st = rv.sec_northstar(self.END, {})["steps"]
+        self.assertEqual((st["last_forward"], st["stalled"]), ("2026-12-10", False))
+        self.assertEqual(sorted(st["moved_1d"]), ["edge/E2 done", "risk/R2 in_progress"])
+
+    def test_milestones_without_a_plan_are_rejected_not_lost(self):
+        d = os.path.join(self.review, self.END.isoformat())
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "findings.json"), "w") as fh:
+            json.dump({"northstar_milestones": [{"workstream": "edge", "milestone": "E1", "status": "done"}]}, fh)
+        res = rv.ledger_ingest(self.END)["northstar"]
+        self.assertEqual(res["rejected"][0]["why"], "no moat/northstar.json plan to update")
+        self.assertFalse(os.path.exists(rv.northstar_log_path()))
+
+    def test_two_days_without_a_step_forward_is_said_plainly(self):
+        self.plan(created="2026-12-07")
+        self.firm([100.0 * i for i in range(40)])
+        st = rv.sec_northstar(self.END, {})["steps"]
+        self.assertEqual((st["stalled"], st["plan_age_days"], st["days_since"]), (True, 3, None))
+        rv.ledger_append({"op": "create", "id": "R-261209-01", "day": "2026-12-09", "first_seen": "2026-12-09",
+                          "status": "approved", "kind": "northstar", "fingerprint": "northstar-x", "title": "x",
+                          "workstream": "risk"})
+        rv.ledger_append({"op": "ship", "id": "R-261209-01", "ref": "abc", "at": "2026-12-09T20:00:00Z"})
+        st = rv.sec_northstar(self.END, {})["steps"]
+        self.assertEqual((st["stalled"], st["days_since"]), (False, 1))
+        self.assertEqual(st["set_yesterday"], [{"id": "R-261209-01", "title": "x", "status": "shipped",
+                                                "workstream": "risk"}])
+
+    def test_the_numbers_show_even_when_the_analysis_did_not_run(self):
+        self.plan(created="2026-12-07")
+        self.firm([100.0 * i for i in range(40)])
+        self._collect()
+        subject, page, text, _ = sr.build(self.END)          # no review.md: the fallback email
+        self.assertIn("analysis did not run", subject)
+        self.assertIn("2.00x", page)
+        self.assertIn("No step forward for 3 days.", page)
+        self.assertNotIn("set no step toward the north star", page)   # the analysis did not run: not its miss
+        self.assertIn("NO STEP FORWARD FOR 3 DAYS.", text)
+
+
+class TestClockSweepFlags(Base):
+    """The weekly clock-shift test sweep's report (clock_sweep/sweep.py,
+    2026-12-06) raises section 0 flags."""
+    NOW = datetime(2026, 12, 8, 9, 30, tzinfo=timezone.utc).timestamp()       # Tue 12/08 04:30 ET
+    BOMB = {"test": "test_x.TestY.test_z", "module": "test_x", "last_pass_shift": 3.0, "first_fail_shift": 4.0,
+            "fails_at": [7.0, 14.0, 35.0], "trips_after": "2026-12-10T03:00:00Z",
+            "trips_by": "2026-12-11T03:00:00Z", "detail": "AssertionError: 3 != 4"}
+
+    def rep(self, **kw):
+        r = {"run_id": "20261207T030000Z", "sha": "a" * 40, "status": "complete",
+             "started_at": "2026-12-07T03:00:00Z", "ended_at": "2026-12-07T05:40:00Z",
+             "modules_total": 194, "modules_done": 194, "bombs": [], "red_today": [], "summary": "s"}
+        r.update(kw)
+        return r
+
+    def test_no_report_or_a_clean_one_raises_nothing(self):
+        self.assertEqual(rv.clock_sweep_flags(DAY, rep={}, now=self.NOW), [])
+        self.assertEqual(rv.clock_sweep_flags(DAY, rep=self.rep(), now=self.NOW), [])
+        self.assertEqual(rv.clock_sweep_flags(DAY, now=self.NOW), [])           # no file: the task waits on Jack
+        os.makedirs(rv.MOAT_DIR, exist_ok=True)
+        with open(os.path.join(rv.MOAT_DIR, rv.CLOCK_SWEEP_FILE), "w") as fh:
+            fh.write("{not json")
+        self.assertEqual(rv.clock_sweep_flags(DAY, now=self.NOW), [])
+
+    def test_a_bomb_is_p1_within_a_week_p2_beyond_and_keeps_its_fingerprint(self):
+        far = dict(self.BOMB, test="test_x.TestY.test_far", trips_after="2027-01-05T03:00:00Z",
+                   trips_by="2027-01-06T03:00:00Z")
+        fl = rv.clock_sweep_flags(DAY, rep=self.rep(bombs=[self.BOMB, far]), now=self.NOW)
+        self.assertEqual([(f["kind"], f["severity"]) for f in fl], [("bug", "P1"), ("bug", "P2")])
+        self.assertIn("bug", rv.KINDS)
+        self.assertTrue(fl[0]["fingerprint"].startswith("tests:clock-bomb-test-x-testy-test-z-"), fl[0]["fingerprint"])
+        self.assertNotEqual(fl[0]["fingerprint"], fl[1]["fingerprint"])
+        self.assertIn("goes red between 2026-12-10T03:00 and 2026-12-11T03:00 UTC", fl[0]["title"])
+        self.assertIn("python -m clock_sweep.sweep bisect test_x.TestY.test_z 3 4", fl[0]["detail"])
+        self.assertEqual(fl[0]["evidence"], ["AssertionError: 3 != 4", "passes at +3d; fails at +7d, +14d, +35d"])
+        later = rv.clock_sweep_flags(DAY, rep=self.rep(bombs=[self.BOMB]), now=self.NOW + 7 * 86400)
+        self.assertEqual(later[0]["fingerprint"], fl[0]["fingerprint"])     # next week: the same ledger item
+        self.assertIn("is red now", later[0]["title"])
+        self.assertEqual(later[0]["severity"], "P1")
+
+    def test_red_today_is_one_flag_per_sweep(self):
+        red = [{"test": "test_a.T.test_1", "detail": "boom"},
+               {"test": "test_b", "detail": "the module's run ended rc timeout with no test result"}]
+        fl = rv.clock_sweep_flags(DAY, rep=self.rep(red_today=red), now=self.NOW)
+        self.assertEqual([(f["fingerprint"], f["kind"], f["severity"]) for f in fl],
+                         [("tests:red-on-main-20261207", "bug", "P2")])
+        self.assertIn("2 test(s) fail on main", fl[0]["title"])
+        self.assertEqual(fl[0]["evidence"][0], "test_a.T.test_1: boom")
+
+    def test_a_stale_stopped_or_failed_sweep_is_an_ops_flag_and_the_switch_turns_it_off(self):
+        fl = rv.clock_sweep_flags(DAY, rep=self.rep(ended_at="2026-11-25T05:00:00Z"), now=self.NOW)
+        self.assertEqual([(f["fingerprint"], f["severity"]) for f in fl], [("ops:clock-sweep-stale", "P2")])
+        self.assertIn("in 13 days", fl[0]["title"])
+        fl = rv.clock_sweep_flags(DAY, rep=self.rep(status="stopped", modules_done=12,
+                                                    stop_reason="the STOP file is there (x)"), now=self.NOW)
+        self.assertEqual([f["fingerprint"] for f in fl], ["ops:clock-sweep-stopped-20261207"])
+        self.assertIn("20261207 stopped: the STOP file is there", fl[0]["title"])
+        self.assertIn("12 of 194 test modules ran", fl[0]["detail"])
+        fl = rv.clock_sweep_flags(DAY, rep=self.rep(status="failed", error="Traceback (x)\nRuntimeError: the "
+                                                    "harness probe failed: y"), now=self.NOW)
+        self.assertEqual([f["fingerprint"] for f in fl], ["ops:clock-sweep-failed-20261207"])
+        self.assertIn("RuntimeError: the harness probe failed: y", fl[0]["title"])
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_CLOCK_SWEEP": "0"}):
+            self.assertEqual(rv.clock_sweep_flags(DAY, rep=self.rep(bombs=[self.BOMB]), now=self.NOW), [])
+
+    def test_section_0_reads_the_report_where_the_sweep_writes_it(self):
+        from clock_sweep import sweep
+        self.assertEqual(os.path.relpath(sweep.DEFAULT_REPORT, sweep.STATUS_DIR),
+                         os.path.join("daily_review", "moat", rv.CLOCK_SWEEP_FILE))
+        self.assertEqual(os.path.relpath(rv.MOAT_DIR, rv.STATUS_DIR), os.path.join("daily_review", "moat"))
+        os.makedirs(rv.MOAT_DIR, exist_ok=True)
+        ended = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(os.path.join(rv.MOAT_DIR, rv.CLOCK_SWEEP_FILE), "w") as fh:
+            json.dump(self.rep(ended_at=ended, red_today=[{"test": "test_a.T.test_1", "detail": "boom"}]), fh)
+        fps = [f["fingerprint"] for f in rv.sec_flags(DAY, {"system": {}})["flags"]]
+        self.assertIn("tests:red-on-main-20261207", fps)
+        with mock.patch.object(rv, "clock_sweep_flags", side_effect=ValueError("bad report")):
+            fl = rv.sec_flags(DAY, {"system": {}})["flags"]
+        self.assertEqual([(f["fingerprint"], f["title"]) for f in fl if "clock" in f["fingerprint"]],
+                         [("ops:clock-sweep-read-failed", "The clock-shift sweep's report could not be read")])
 
 
 if __name__ == "__main__":

@@ -580,6 +580,13 @@ if ($Probe) {
     # family loss halt, fill pause, stop file and a member's end on any night worse than -$15
     # stay as they were.
     # BACK OUT: drop the IMM_ASTEST_MLB_SIZE_MULT entry here (the code's x3), then restart_imm.ps1 -Task.
+    # NIGHTS PILOT x6 (Jack 2026-12-06: "step up to 6"): night window only, 10 nights to 12/06:
+    # rewards $192 modelled (Kalshi paid 0.99x of the model on the periods that closed), trading on
+    # the 44 night fills +$39.50 settled. The bot held a median 7% of each night pool at x4, so x6
+    # models +44% rewards. IMM_ASTEST_MLB_SIZE_MULT=6 scales the caps: 300 a market, 900 an event,
+    # the burst breaker at 600; the $100/night family loss halt, fill pause, stop file and a
+    # member's end on any night worse than -$15 are unchanged.
+    # BACK OUT: set the entry back to 4 (or drop it for the code's x3), then restart_imm.ps1 -Task.
     # KXLUTNICKOUT NIGHTS (Jack 2026-12-01: "do 2,3,4", the review's idea R-261130-08): the
     # Commerce Secretary departure market joins the same nights family. The bot passes on it
     # all day ($257/day pool, never quoted): the answer breaks as news with no public drip, so
@@ -591,7 +598,38 @@ if ($Probe) {
     # family halt, fill pause, burst breaker, stop file and 12/31 end as the family; end it on
     # any night worse than -$15.
     # BACK OUT: drop KXLUTNICKOUT from IMM_ASTEST_MLB_SERIES, then restart_imm.ps1 -Task.
-    $ProbeEnv = "set IMM_SCAN_TOP_N=0&& set IMM_ASTEST_MLB_SERIES=KXMLBNEXTTEAM,KXUSACOMPANYSTAKE,KXAIMILLENNIUM,KXHORMUZMAX,KXVOICERANK,KXGTA6UNITS,KXUSHOME,KXNFCI,KXPCEHEAD,KXNVDABOARDTESTIFY,KXMULLINANNOUNCEOUT,KXAGICO,KXHOUSECONTEMPTANY,KXCBDECISIONKOREA,KXDUFFYANNOUNCEOUT,KXNVDACHARGE,KXFAOFPI,KXALBUMSTREAMS,KXTRUMPADMINLEAVE,KXPNPDIR,KXLUTNICKOUT&& set IMM_FORCE_EVENTS=&&set IMM_BLOCKLIST=KXCRYPTOSTRUCTURE,KXAAAGASW,KXDIESELW&& set IMM_LEVELS=0:20&& set IMM_TEMP_LEVELS=0:20&& set IMM_MAX_POSITION=150&& set IMM_MAX_TOTAL_RESTING=12000&& set IMM_MAX_EVENT=1000&& set IMM_LADDER_MODE=atref&& set IMM_MAX_MARKETS=1000&& set IMM_COLLATERAL_BUDGET=3000000&& set IMM_ORDER_TTL_SECS=1800&& set IMM_ORDER_REFRESH_SECS=1500&& set KALSHI_RATE_LIMIT_MS=25&& set IMM_MAX_PLACEMENTS_PER_CYCLE=1500&& set IMM_HOUR_SIZE_MULT=0-9:2.0&& set IMM_HOUR_SIZE_MULT_NEXT=0-8:3.0&& set IMM_HOUR_SIZE_MULT_FROM=2026-10-05&& set IMM_EARNINGS_SIZE_MULT_NEXT=3.0&& set IMM_EARNINGS_SIZE_MULT_FROM=2026-10-11&& set IMM_SAT_SIZE_MULT=1.5&& set IMM_BENCH_COOLDOWN=3600&& set IMM_MAX_CANDIDATE_BOOKS=10000&& set IMM_DAILY_LOSS_LIMIT=8000&& set IMM_NET_LOSS_LIMIT=0&& set IMM_WS=on&& set IMM_SWEEP_BREAKER=on&& set IMM_SWEEP_HOLD_SECS=600&& set IMM_SWEEP_HOLDOUT=0&& set IMM_TAPE_TRIGGER=ab&& set IMM_TAPE_AB_FRAC=1&& set IMM_WS_CANDIDATES=on&& set IMM_WS_FAST_MIN_GAP_C=10&& set IMM_CA_UNWIND=0&& set IMM_CA_FAMILY_UNWIND=0&& set IMM_CPI_PILOT_UNTIL=2099-01-01T00:00:00+00:00&& set IMM_NATNOM_FLOOR_ADJ_C=-1.5&& set IMM_RAIN_MONTHLY_SIZE_MULT=2&& set IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX=2&& set IMM_ASTEST_MLB_UNTIL=2026-12-31T05:00:00+00:00&& set IMM_ASTEST_MLB_SIZE_MULT=4&&"
+    # KXPERFORMROLE007 NIGHTS (Jack 2026-12-06: "do R-261124-18, R-261205-07, R-261205-10 (what
+    # is it changing?), R-261205-12", the review's idea R-261205-12): the casting markets for
+    # the next James Bond film (6 events). The bot passes on them all day ($1,114/day pool,
+    # never quoted): a casting breaks as an announcement, and insiders know first. Its 00-07 ET
+    # block is the only quiet one on the tape: no 15c+ jumps in the window against 0.29 per 1k
+    # market-hours the rest of the day (17-24 ET is 0.52 against 0.07, so not the evening);
+    # modelled +$4.08 a window at x1, worst mark-out -0.88c over 5 events. Family membership
+    # alone admits it (astest_new_series), so it is NOT on extra_allow_series.json and never
+    # quotes outside the window. Same x4 (200 a market, 600 an event), $100/night family halt,
+    # fill pause, burst breaker, stop file and 12/31 end as the family; end it on any night
+    # worse than -$15. Its programs end 12/08 05:00Z (32 of 39) and 12/10 05:00Z (7, about
+    # $200/day): three nights, 12/07 with all 39, then 12/08 and 12/09 with the 7.
+    # BACK OUT: drop KXPERFORMROLE007 from IMM_ASTEST_MLB_SERIES, then restart_imm.ps1 -Task.
+    # NIGHT FAMILY OPEN + 7 NIGHT ADDS (Jack 2026-12-06: "step up to 6. evaluate markets only
+    # based on their night time behaviors, be open to all markets even if they're normally
+    # blocked given nighttime is different"). The bot side is NIGHT_OPEN in incentive_mm.py: a
+    # live member stands outside every day block (blocklist cuts, company-KPI, Carbon Arc family,
+    # name patterns, ended pilots, FREEZE_SERIES); another bot's book, a strike leg that pays
+    # nothing and ENS skips stay blocked; a member keeps its own blackout inside the window
+    # (NIGHT_INNER_BLACKOUT). Added on the 12/05 ideas scan's 00-07 ET blocks (modelled net a
+    # night at x1 on the public tape; our own night fills where we have any):
+    #   KXYTVIEWSHIGH       +$34.87 (286 markets, 14 events; out by day on the live-source rule)
+    #   KXORCLREV +$5.77, KXADBEEPS +$4.61, KXAVGOEPS +$3.18 (company-KPI block; we never filled)
+    #   KXAAAGASMAXM        +$5.11 (cut 10/03 on its all-day record, -19.4c/ct by day; our 4 night
+    #                       fills -$3.48). It keeps its AAA print blackout, 03:05-04:00 ET.
+    #   KXSURFCOMPETITION +$2.39, KXOAIPERSONALAGENT +$2.39 (never quoted; one or two events, THIN)
+    # Not added: the Carbon Arc *POS series. Our own night fills on them lost about -13c/ct.
+    # Same x6 caps (300 a market, 900 an event), $100/night family halt, fill pause, burst breaker,
+    # stop file, 12/31 end and -$15 member end as the family.
+    # BACK OUT: drop a series from IMM_ASTEST_MLB_SERIES, or add "set IMM_NIGHT_OPEN=0&&" to
+    # $ProbeEnv to put every day block back on every member; then restart_imm.ps1 -Task.
+    $ProbeEnv = "set IMM_SCAN_TOP_N=0&& set IMM_ASTEST_MLB_SERIES=KXMLBNEXTTEAM,KXUSACOMPANYSTAKE,KXAIMILLENNIUM,KXHORMUZMAX,KXVOICERANK,KXGTA6UNITS,KXUSHOME,KXNFCI,KXPCEHEAD,KXNVDABOARDTESTIFY,KXMULLINANNOUNCEOUT,KXAGICO,KXHOUSECONTEMPTANY,KXCBDECISIONKOREA,KXDUFFYANNOUNCEOUT,KXNVDACHARGE,KXFAOFPI,KXALBUMSTREAMS,KXTRUMPADMINLEAVE,KXPNPDIR,KXLUTNICKOUT,KXPERFORMROLE007,KXYTVIEWSHIGH,KXORCLREV,KXADBEEPS,KXAVGOEPS,KXAAAGASMAXM,KXSURFCOMPETITION,KXOAIPERSONALAGENT&& set IMM_FORCE_EVENTS=&&set IMM_BLOCKLIST=KXCRYPTOSTRUCTURE,KXAAAGASW,KXDIESELW&& set IMM_LEVELS=0:20&& set IMM_TEMP_LEVELS=0:20&& set IMM_MAX_POSITION=150&& set IMM_MAX_TOTAL_RESTING=12000&& set IMM_MAX_EVENT=1000&& set IMM_LADDER_MODE=atref&& set IMM_MAX_MARKETS=1000&& set IMM_COLLATERAL_BUDGET=3000000&& set IMM_ORDER_TTL_SECS=1800&& set IMM_ORDER_REFRESH_SECS=1500&& set KALSHI_RATE_LIMIT_MS=25&& set IMM_MAX_PLACEMENTS_PER_CYCLE=1500&& set IMM_HOUR_SIZE_MULT=0-9:2.0&& set IMM_HOUR_SIZE_MULT_NEXT=0-8:3.0&& set IMM_HOUR_SIZE_MULT_FROM=2026-10-05&& set IMM_EARNINGS_SIZE_MULT_NEXT=3.0&& set IMM_EARNINGS_SIZE_MULT_FROM=2026-10-11&& set IMM_SAT_SIZE_MULT=1.5&& set IMM_BENCH_COOLDOWN=3600&& set IMM_MAX_CANDIDATE_BOOKS=10000&& set IMM_DAILY_LOSS_LIMIT=8000&& set IMM_NET_LOSS_LIMIT=0&& set IMM_WS=on&& set IMM_SWEEP_BREAKER=on&& set IMM_SWEEP_HOLD_SECS=600&& set IMM_SWEEP_HOLDOUT=0&& set IMM_TAPE_TRIGGER=ab&& set IMM_TAPE_AB_FRAC=1&& set IMM_WS_CANDIDATES=on&& set IMM_WS_FAST_MIN_GAP_C=10&& set IMM_CA_UNWIND=0&& set IMM_CA_FAMILY_UNWIND=0&& set IMM_CPI_PILOT_UNTIL=2099-01-01T00:00:00+00:00&& set IMM_NATNOM_FLOOR_ADJ_C=-1.5&& set IMM_RAIN_MONTHLY_SIZE_MULT=2&& set IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX=2&& set IMM_ASTEST_MLB_UNTIL=2026-12-31T05:00:00+00:00&& set IMM_ASTEST_MLB_SIZE_MULT=6&&"
 }
 
 # SIZE OVERRIDES BY TEXT (Jack 2026-11-08: "allow sizing adjustments too", for

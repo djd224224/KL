@@ -16,6 +16,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import imm_test_sandbox  # noqa: E402
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
 import incentive_mm as imm  # noqa: E402
 imm_test_sandbox.install(imm)
 sb = imm_test_sandbox
@@ -29,6 +30,128 @@ class TestSandbox(unittest.TestCase):
         for p in (imm.UNWIND_WAVES_ONLY_FILE, imm.HALT_FILE, imm.pvd_path(),
                   imm.IncentiveMarketMaker.PERSIST_PATH, imm.IncentiveMarketMaker.ORDER_JOURNAL_PATH):
             self.assertFalse(sb.is_live(p), p)
+
+    def test_every_test_module_installs_it_before_any_kl_import(self):
+        """12/04: 70 test modules imported the code they test before install(), so its
+        import-time loads read the LIVE run-logs -- importing this module put 8,146 live
+        wave markets in PVD_MARKETS. In every test module an imm_test_sandbox.install()
+        call now comes before the first import of any other KL module (module level, into
+        if / try / with bodies)."""
+        mods = {os.path.splitext(os.path.basename(f))[0]
+                for f in glob.glob(os.path.join(HERE, "*.py"))}
+
+        def flat(body):
+            for node in body:
+                yield node
+                if isinstance(node, (ast.If, ast.With)):
+                    yield from flat(node.body)
+                    yield from flat(getattr(node, "orelse", None) or [])
+                elif isinstance(node, ast.Try):
+                    for part in (node.body, *[h.body for h in node.handlers],
+                                 node.orelse, node.finalbody):
+                        yield from flat(part)
+
+        def installs(node):
+            fn = node.value.func if isinstance(node, ast.Expr) \
+                and isinstance(node.value, ast.Call) else None
+            return isinstance(fn, ast.Attribute) and fn.attr == "install" \
+                and isinstance(fn.value, ast.Name) and fn.value.id == "imm_test_sandbox"
+
+        late = []
+        for f in sorted(glob.glob(os.path.join(HERE, "test_*.py"))):
+            for node in flat(ast.parse(open(f, encoding="utf-8").read()).body):
+                if installs(node):
+                    break
+                names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+                    [node.module] if isinstance(node, ast.ImportFrom) and node.module \
+                    and not node.level else []
+                kl = [n.split(".")[0] for n in names
+                      if n.split(".")[0] in mods and n.split(".")[0] != "imm_test_sandbox"]
+                if kl:
+                    late.append(f"{os.path.basename(f)}:{node.lineno} imports {kl[0]} first")
+                    break
+        self.assertEqual(late, [])
+
+    def test_the_early_kl_modules_in_words(self):
+        """_early_kl_modules: KL files only, never this module, __main__ or a test module."""
+        from types import SimpleNamespace as NS
+
+        def kl(n):
+            return NS(__file__=os.path.join(HERE, n + ".py"))
+        mods = {"incentive_mm": kl("incentive_mm"), "imm_rows": kl("imm_rows"),
+                "test_x": kl("test_x"), "__main__": kl("some_script"),
+                "imm_test_sandbox": kl("imm_test_sandbox"), "json": json, "builtin_like": NS(),
+                "elsewhere": NS(__file__=os.path.join(tempfile.gettempdir(), "elsewhere.py"))}
+        self.assertEqual(sb._early_kl_modules(mods), ["imm_rows", "incentive_mm"])
+        self.assertEqual(sb._early_kl_modules({}), [])
+
+    def test_kl_code_imported_before_the_sandbox_is_refused(self):
+        """12/04: install()'s first call raises when KL code was imported before it,
+        naming the module -- not a test module (its own first lines install it). A child
+        process; the probes are KL files for the run only, and touch no live path."""
+        import shutil
+        d = tempfile.mkdtemp(prefix="imm_sandbox_early_")
+        self.addCleanup(shutil.rmtree, d, True)
+        for name in ("early_kl_probe_mod", "test_early_kl_probe"):
+            with open(os.path.join(d, name + ".py"), "w", encoding="utf-8") as fh:
+                fh.write("X = 1\n")
+        code = textwrap.dedent('''
+            import os, sys
+            sys.path.insert(0, __HERE__)
+            sys.path.insert(0, __D__)
+            import imm_test_sandbox as sb
+            sb._KL_DIRS.add(os.path.normcase(__D__))
+            import test_early_kl_probe
+            print("EARLY A", sb._early_kl_modules())
+            import early_kl_probe_mod
+            print("EARLY B", sb._early_kl_modules())
+            try:
+                sb.install()
+                print("INSTALLED")
+            except RuntimeError as e:
+                print("REFUSED", "early_kl_probe_mod" in str(e), sb._state["tmp"] is None)
+        ''').replace("__HERE__", repr(HERE)).replace("__D__", repr(d))
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        out = subprocess.run([sys.executable, "-c", code], cwd=HERE, env=env,
+                             capture_output=True, text=True, timeout=120)
+        txt = (out.stdout or "") + (out.stderr or "")
+        self.assertIn("EARLY A []", txt, txt)
+        self.assertIn("EARLY B ['early_kl_probe_mod']", txt, txt)
+        self.assertIn("REFUSED True True", txt, txt)
+
+    def test_the_bot_imported_after_the_sandbox_reads_nothing_live(self):
+        """12/04: a test process that installs the sandbox first, then imports
+        incentive_mm, opens no file under the live run-logs -- each import-time loader
+        reads the sandbox -- and the state they fill is the sandbox's: empty. Imported
+        first (the old order), this module's import opened 15 live files. A child
+        process with no IMM_STATUS_DIR of its own (this process's points at its
+        sandbox), and an audit hook listing every open of a live path."""
+        code = textwrap.dedent('''
+            import os, sys
+            sys.path.insert(0, __HERE__)
+            import imm_test_sandbox as sb
+            opened = []
+            def rec(event, args):
+                if event == "open" and args and not isinstance(args[0], int):
+                    p = os.fsdecode(os.fspath(args[0]))
+                    if sb.is_live(p):
+                        opened.append(p)
+            sys.addaudithook(rec)
+            sb.install()
+            import incentive_mm as imm
+            sb.install(imm)
+            print("LIVE OPENS", len(opened), opened[:5])
+            print("STATE", len(imm.PVD_MARKETS), len(imm.ELECTION_EXTRA_SERIES),
+                  len(imm.FAMILY_VERDICTS), len(imm.POLITICS_NEWS_OUT), len(imm.ELECTION_DATES_EXTRA),
+                  len(imm.AWARDS_DATES_EXTRA), len(imm.INFO_RISK_HELD), imm.SAT_GATE_STATE["verdict"] == "")
+        ''').replace("__HERE__", repr(HERE))
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        env.pop("IMM_STATUS_DIR", None)
+        out = subprocess.run([sys.executable, "-W", "ignore", "-c", code], cwd=HERE, env=env,
+                             capture_output=True, text=True, timeout=600)
+        txt = (out.stdout or "") + (out.stderr or "")
+        self.assertIn("LIVE OPENS 0 []", txt, txt[-3000:])
+        self.assertIn("STATE 0 0 0 0 0 0 0 True", txt, txt[-3000:])
 
     def test_install_is_idempotent(self):
         self.assertEqual(sb.install(imm), sb.install(imm))
@@ -203,6 +326,31 @@ class TestSandbox(unittest.TestCase):
         self.assertIn(("smtplib.connect", f"{probe}:465"), got)
         self.assertIn(("socket.connect", "127.0.0.1:25"), got)
         self.assertTrue(any(e == "smtplib.send" for e, _ in got), got)
+
+    def test_no_test_reads_the_inbox(self):
+        """12/06 (imm_review's section 6c reads Jack's inbox over IMAP, and collect runs in
+        tests): an IMAP connection, and any socket to an IMAP port, raises PermissionError
+        before the network. The probes are safe with a broken guard too: an .invalid host
+        never resolves, and nothing listens on 127.0.0.1's IMAP ports."""
+        import imaplib
+        import socket
+        probe = "sandbox-probe.invalid"
+        with self.assertRaises(PermissionError):
+            imaplib.IMAP4_SSL(probe, 993, timeout=2)
+        with self.assertRaises(PermissionError):
+            imaplib.IMAP4(probe, 143, timeout=2)
+        for port in (143, 993):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(1)
+            try:
+                with self.assertRaises(PermissionError, msg=port):
+                    s.connect(("127.0.0.1", port))
+            finally:
+                s.close()
+        got = sb.refused()
+        self.assertIn(("imaplib.open", f"{probe}:993"), got)
+        self.assertIn(("imaplib.open", f"{probe}:143"), got)
+        self.assertIn(("socket.connect", "127.0.0.1:993"), got)
 
     def test_the_bots_alerter_is_stopped_and_the_test_runs_on(self):
         """The 12/02 path: the bot's Alerter with credentials and a recipient. Its

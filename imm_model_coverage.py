@@ -465,12 +465,12 @@ _ALLOW_BOT = None
 
 
 def _allowed(ticker: str) -> bool:
-    """The live bot's allow test (blocklist, allowlists, extra-allow file),
-    built once per process and only when a check needs it -- the feed
-    audit's own recipe."""
+    """The live bot's allow test (blocklist, allowlists and every file the bot
+    hot-loads: imm.reload_hot_files), built once per process and only when a
+    check needs it -- the feed audit's own recipe."""
     global _ALLOW_BOT
     if _ALLOW_BOT is None:
-        imm.load_extra_allow_series()
+        imm.reload_hot_files()
         _ALLOW_BOT = imm.IncentiveMarketMaker(client=None, live=False)
     return _ALLOW_BOT._allowed(ticker)
 

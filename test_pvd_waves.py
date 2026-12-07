@@ -14,13 +14,14 @@ import unittest
 import contextlib
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+from unittest import mock
 
 TMP = tempfile.mkdtemp(prefix="pvdw_test_")
 os.environ["PVD_WAVES_REGISTRY"] = os.path.join(TMP, "waves.json")
 os.environ["PVD_PICKOFF_STATE"] = os.path.join(TMP, "pickoff_state.json")
-import pvd_waves as pw  # noqa: E402
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import pvd_waves as pw  # noqa: E402
 
 INC = os.path.join(TMP, "inc")
 os.makedirs(INC, exist_ok=True)
@@ -203,6 +204,34 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("| close clamp | on -- the side that reduces a position ... |", txt)
         self.assertIn("| daily-loss halt ($ of P&L today) | 5000 |", txt)
         self.assertIn("| switch HALT | off |", txt)
+
+    def test_every_wave_paces_off_under_the_default(self):
+        """P4 (Jack 2026-12-03, "build P2, 4, 6"): "The wave pacer's rule (off after two reads
+        under $0.75) runs for every family paced against the $1 floor, and it reports what it
+        did instead of asking". A main group that names no --pace-off runs PACE_OFF_DEFAULT."""
+        w = {"series": ["KXGOOD"], "near": ["KXNEAR"], "since": "2026-11-09T00:00:00Z", "port": 8790,
+             "dir": "pvd-watch-w", "scan_size": 200, "budget": 50000, "stop_cap": None, "preset": "default",
+             "tune": list(pw.PRESETS["default"]), "near_tune": list(pw.PRESETS["near"]),
+             "near_scan": {"live": 80, "dead": 120, "decided": 300}, "enabled": True,
+             "added": "2026-11-09T01:00:00Z"}
+        val = lambda cmd: [cmd[i + 1] for i, x in enumerate(cmd) if x == "--pace-off"]
+        self.assertEqual(pw.PACE_OFF_DEFAULT, 0.75)
+        self.assertEqual(val(pw.tune_cmd("w", w, False)), ["0.75"])
+        self.assertEqual(val(pw.tune_cmd("w", w, True, group="near")), [])     # the near group: not paced
+        # a wave's own value wins, 0 keeps it out; the registry is not written
+        for own in ("0.5", "0"):
+            ww = dict(w, tune=list(w["tune"]) + ["--pace-off", own])
+            self.assertEqual(val(pw.tune_cmd("w", ww, False)), [own])
+        self.assertNotIn("--pace-off", w["tune"])
+        with mock.patch.object(pw, "PACE_OFF_DEFAULT", 0.0):
+            self.assertEqual(val(pw.tune_cmd("w", w, False)), [])
+        # the report says what each group runs
+        txt = "\n".join(pw.param_table("w", w))
+        self.assertIn("| `--pace-off` | not set: $0.75, every wave's default (PVD_PACE_OFF_DEFAULT; "
+                      "`setarg w pace-off 0` keeps this wave out) |", txt)
+        self.assertIn("| `--pace-off` | not set: off: the near group is not paced |", txt)
+        txt = "\n".join(pw.param_table("w", dict(w, tune=list(w["tune"]) + ["--pace-off", "0"])))
+        self.assertIn("| `--pace-off` | 0 |", txt)
 
     def test_scope(self):
         cs = pw.scope_checks(["KXGOOD", "KXONE", "KXCCLA", "KXTV", "KXNEW"], ["KXNEAR"], detect(), auto=True)
@@ -889,6 +918,32 @@ class ScanEnvTests(unittest.TestCase):
         # no multiples file: nowhere to put the multiple, so nothing
         _cmd, env = pw.scan_cmd(dict(w, tune=["--bank-size", "200", "--bank-max", "300"]), False)
         self.assertNotIn("PVD_SCAN_USD_MAX", env)
+
+    def test_the_hard_cap_file_reaches_the_scan(self):
+        """Jack 2026-12-06: "why deny them based on $1k when they step up to 2.5k in actuality", then
+        "yes, build it" -- the scan judges a hard-file market at the level its tune lists it at."""
+        base = ["--bank-size", "200", "--bank-max", "300", "--size-mult-file", "m.json", "--cap-usd", "1000",
+                "--cap-usd-file", "c.json"]
+        w = {"series": ["KXDPRESPRIMARY"], "near": ["KXN"], "since": "2026-11-11T00:00:00Z", "scan_size": 200,
+             "budget": 1000, "relight_carry": False, "tune": base + ["--cap-usd-file-hard", "--cap-usd-step", "500"]}
+        _cmd, env = pw.scan_cmd(w, False)
+        self.assertEqual((env.get("PVD_SCAN_CAP_FILE"), env.get("PVD_SCAN_CAP_STEP")), ("c.json", "1"))
+        # no step: the file, no levels
+        _cmd, env = pw.scan_cmd(dict(w, tune=base + ["--cap-usd-file-hard"]), False)
+        self.assertEqual((env.get("PVD_SCAN_CAP_FILE"), env.get("PVD_SCAN_CAP_STEP")), ("c.json", None))
+        _cmd, env = pw.scan_cmd(dict(w, tune=base + ["--cap-usd-file-hard", "--cap-usd-step", "0"]), False)
+        self.assertEqual(env.get("PVD_SCAN_CAP_STEP"), None)
+        # not hard, the $ cap off, or the NEAR group: nothing (and never inherited)
+        os.environ["PVD_SCAN_CAP_FILE"], os.environ["PVD_SCAN_CAP_STEP"] = "x.json", "1"
+        try:
+            for w2, grp in ((dict(w, tune=base + ["--cap-usd-step", "500"]), "main"),
+                            (dict(w, tune=[a if a != "1000" else "0" for a in w["tune"]]), "main"),
+                            (w, "near")):
+                _cmd, env = pw.scan_cmd(w2, False, group=grp)
+                self.assertNotIn("PVD_SCAN_CAP_FILE", env)
+                self.assertNotIn("PVD_SCAN_CAP_STEP", env)
+        finally:
+            del os.environ["PVD_SCAN_CAP_FILE"], os.environ["PVD_SCAN_CAP_STEP"]
 
     def test_the_side_and_cost_multiples_reach_the_scan(self):
         """Jack 2026-12-04: "the scan checks each wave at the size it actually quotes"."""

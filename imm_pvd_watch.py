@@ -20,6 +20,9 @@ a DECIDED market paid (settle_cents: its result, the bot's settlement rule),
 open on the rest marked at the LAST TRADE, as Kalshi values the account (a
 dead book's mid -- 1c x 99c -> 50c -- is no mark); with no last trade in the
 read, the bot's own P&L mark rule on the touch (mark_fn), never a wide mid.
+A position the bot opened BEFORE GO_LIVE is CARRIED IN (pre_golive_fills): the
+row's position and status count it and its closes are closes, but its trading
+stays out of the page's since-go-live numbers (the tiles say what it is).
 
     python imm_pvd_watch.py [--port 8771]
 
@@ -258,6 +261,60 @@ def bot_fills(tickers: set, start_ts: float) -> list:
     return sorted(rows, key=lambda r: _f(r.get("ts")))
 
 
+# CARRIED IN FROM BEFORE THE GO-LIVE (Jack 2026-12-05 on the 8778 page: "Yes, fix the page").
+# The page replayed each market's fills from GO_LIVE on, so a position the bot opened before
+# it read as flat: KXPRESSTATE-TX-28-R bought 675 YES @ 68c on 11/08 02:13Z, three days before
+# the w1111-elec2028 page went live (11/11 12:13Z), and the page showed it flat and "quoting
+# to earn" at $0.77 while the bot, holding 100+, rested only its closing ask. pvd_wave_tune
+# reads the row's "pos" and status, so its pace-off and size steps judged an unwind as an
+# earner; and a fill of that ask would have read as a new short. The fills before the go-live
+# enter fifo() as CARRIED lots, as the latest relight carries a period's: the row's position
+# and status count them, their closes are closes, and their trading stays apart (tot
+# carried_*). Past days' logs do not change, so each ticker's are read once (_pre_cache).
+_pre_cache: dict = {}         # ticker -> its fills before GO_LIVE: [(signed contracts, px)], oldest first
+
+
+def pre_golive_fills(tickers: set, start_ts: float) -> dict:
+    """{ticker: [(signed contracts, YES px cents), ...]}: the bot's fills on `tickers` BEFORE
+    `start_ts`, oldest first, from every daily log up to the go-live's UTC day. A ticker is
+    read once and then served from _pre_cache; a read that hit an unreadable log caches
+    nothing, so the next poll reads again."""
+    new = {t for t in tickers if t not in _pre_cache}
+    if new:
+        got: dict = {t: [] for t in new}
+        rows, ok = [], True
+        day0 = datetime.fromtimestamp(start_ts, timezone.utc).strftime("%Y-%m-%d")
+        for p in sorted(glob.glob(os.path.join(LOG_DIR, "fills_*.jsonl"))):
+            if os.path.basename(p)[6:16] > day0:
+                continue
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    for line in fh:
+                        try:
+                            r = json.loads(line)
+                        except ValueError:
+                            continue
+                        if r.get("ticker") in new and _f(r.get("ts")) < start_ts:
+                            rows.append(r)
+            except OSError:
+                ok = False
+        for r in sorted(rows, key=lambda r: _f(r.get("ts"))):
+            n = _f(r.get("count"))
+            got[r["ticker"]].append((n if r.get("our_book_side") == "bid" else -n, _f(r.get("yes_price_cents"))))
+        if not ok:
+            return {t: (_pre_cache[t] if t in _pre_cache else got[t]) for t in tickers}
+        _pre_cache.update(got)
+    return {t: _pre_cache[t] for t in tickers}
+
+
+def held_position(fx: dict) -> tuple:
+    """(contracts, $ at cost) a market holds after fifo(): its own lots and what is left of
+    the lots carried in."""
+    lots = list(fx["lots"]) + list(fx["carried_left"])
+    return (sum(q for q, _px in lots),
+            sum(abs(q) * (px if q > 0 else 100 - px) for q, px in lots) / 100.0)
+
+
 def fifo(fills: list, mark, settle=None, carried=None) -> dict:
     """[(yes_delta, px_cents)] -> realized $, open $ at `mark`, open contracts.
     `mark`: the YES mark in cents (None = at cost), or a function (net, avg cents) -> mark
@@ -493,6 +550,32 @@ def latest_periods(rows: dict) -> set:
             or ({max(real_p)} if real_p else set()))
 
 
+# ONE RENEWAL, ONE START (Jack 2026-12-05 on the 8778 page: "Yes, merge them"). Kalshi starts
+# a renewal's programs seconds apart: 12/05 KXPRESSTATE's 100 markets began at 23:10:46, :47,
+# :48 and :49Z, and the page shows times to the minute, so the Latest relight header read
+# "3 from 12/5, 6:10 PM ET, 32 from 12/5, 6:10 PM ET, 34 from ..., 31 from ...".
+PERIOD_MERGE_SECS = 60
+
+
+def period_groups(periods: list) -> list:
+    """The latest block's program periods ([[start, markets], ...]) as the page names them:
+    a start within PERIOD_MERGE_SECS of its group's FIRST start joins that group, shown at
+    the first start with the markets added up -> [[first start, markets, [starts]], ...].
+    Only the names merge: the This relight filter still matches each market's exact period.
+    A start that does not parse stays a group of its own."""
+    out: list = []
+    first = None
+    for p, n in sorted(periods, key=lambda x: x[0]):
+        ts = _ts(p)
+        if out and ts is not None and first is not None and (ts - first).total_seconds() <= PERIOD_MERGE_SECS:
+            out[-1][1] += n
+            out[-1][2].append(p)
+        else:
+            out.append([p, n, [p]])
+            first = ts
+    return out
+
+
 def unwind_state(r: dict) -> str:
     """A page row's position state: "" (flat), "unwinding", "unwinding, nothing resting"
     or "holding + quoting" (see UNWINDING)."""
@@ -623,6 +706,7 @@ def poll(client, hist: dict) -> dict:
 
     # trading: the bot's fills since the go-live, FIFO, marked at the last trade
     fills = bot_fills(set(tickers), GO_LIVE.timestamp())
+    pre_go = pre_golive_fills(set(tickers), GO_LIVE.timestamp())    # ...and what each carried in
     per: dict = {t: [] for t in tickers}
     per_cost: dict = {t: [] for t in tickers}     # what each fill ties up a contract (bands_fill)
     recent = []
@@ -654,17 +738,28 @@ def poll(client, hist: dict) -> dict:
                    "ask": [round(v, 1) for v in fb_ask]}
     tot = {"real": 0.0, "open": 0.0, "cost": 0.0, "fills": len(fills),
            "fill_ct": sum(_f(f.get("count")) for f in fills), "rest_coll": round(rest_coll, 2),
-           "cash0": _cash_cache.get("shard0"), "cash_all": _cash_cache.get("total"), "cash_at": _cash_cache.get("at")}
+           "cash0": _cash_cache.get("shard0"), "cash_all": _cash_cache.get("total"), "cash_at": _cash_cache.get("at"),
+           "carried_n": 0, "carried_ct": 0.0, "carried_cost": 0.0, "carried_closed": 0.0, "carried_real": 0.0}
     for t, r in rows.items():
-        fx = fifo(per[t], mark_fn(mk.get(t) or {}), r["settle"])
+        # (a position from before the go-live: carried lots, apart from this page's trading)
+        carried = fifo(pre_go[t], None)["lots"] if pre_go.get(t) else None
+        fx = fifo(per[t], mark_fn(mk.get(t) or {}), r["settle"], carried=carried)
         mark = fx["mark"]
+        held, held_cost = held_position(fx)
         r.update(real=round(fx["real"], 2), open=round(fx["open"], 2),
-                 trade=round(fx["real"] + fx["open"], 2), pos=round(fx["net"]),
+                 trade=round(fx["real"] + fx["open"], 2), pos=round(held),
+                 carried=round(sum(q for q, _px in fx["carried_left"])),
                  est=round(cum.get(t, 0.0), 2), n_fills=len(per[t]))
         r["net"] = round(r["trade"] + r["est"], 2)
-        # UNWINDING: the position's state and what it ties up at cost
-        r["pos_cost"] = round(fx["cost"], 2)
+        # UNWINDING: the position's state and what it ties up at cost (a carried lot too)
+        r["pos_cost"] = round(held_cost, 2)
         r["ustate"] = unwind_state(r)
+        if fx["carried_left"]:
+            tot["carried_n"] += 1
+            tot["carried_ct"] += abs(r["carried"])
+            tot["carried_cost"] += held_cost - fx["cost"]
+        tot["carried_closed"] += fx["carried_closed"]
+        tot["carried_real"] += fx["carried_real"]
         tot["real"] += fx["real"]
         tot["open"] += fx["open"]
         tot["cost"] += fx["cost"]
@@ -700,7 +795,8 @@ def poll(client, hist: dict) -> dict:
         p_ts = {p: _ts(p) for p in lps}
         lfills: dict = {t: [] for t in lts}
         lcost: dict = {t: [] for t in lts}
-        pre: dict = {t: [] for t in lts}         # its fills before its period: what it carried in
+        # its fills before its period, from before the go-live on: what it carried in
+        pre: dict = {t: list(pre_go.get(t) or ()) for t in lts}
         for f in fills:
             t = f["ticker"]
             if t not in lfills:
@@ -715,7 +811,8 @@ def poll(client, hist: dict) -> dict:
             else:
                 pre[t].append(fl)
         la = [rows[t] for t in lts if rows[t]["active"]]
-        latest = {"period": lp, "periods": [[p, sum(1 for t in lts if rows[t]["period"] == p)] for p in sorted(lps)],
+        lpn = [[p, sum(1 for t in lts if rows[t]["period"] == p)] for p in sorted(lps)]
+        latest = {"period": lp, "periods": lpn, "period_groups": period_groups(lpn),
                   "n": len(lts), "listed": len(la), "quoted": sum(1 for r in la if r["rest_ct"]),
                   "two_sided": sum(1 for r in la if r["sides"] == 2),
                   "both": sum(1 for r in la if our_sides(r) == "both sides"),
@@ -1082,18 +1179,20 @@ function render(){
   $('tiles').innerHTML=[
     ['big','Net (est rewards + trading)',`<span class="${cls(t.net)}">${money(t.net)}</span>`,''],
     ['big','Est rewards so far',`<span style="color:var(--est)">${money(t.est)}</span>`,`projected ${money(t.proj_est)} by the end at today's rate`],
-    ['big','Trading P&L',`<span class="${cls(t.trade)}">${money(t.trade)}</span>`,`realized ${money(t.real)} (a settled market at what it paid) &middot; open ${money(t.open)} at the last trade`],
+    ['big','Trading P&L',`<span class="${cls(t.trade)}">${money(t.trade)}</span>`,`realized ${money(t.real)} (a settled market at what it paid) &middot; open ${money(t.open)} at the last trade`+
+      (t.carried_n?` &middot; not in it: ${Math.round(t.carried_ct).toLocaleString()} contracts in ${t.carried_n} market${t.carried_n===1?'':'s'} bought before go-live, ${money(t.carried_cost||0)} at cost`:'')+
+      (t.carried_closed?` &middot; not in it: ${Math.round(t.carried_closed).toLocaleString()} contracts from before go-live closed since, ${money(t.carried_real||0)} vs their cost`:'')],
     ['','Est reward rate now',money(t.rate)+'/day',`raw model; Kalshi has paid ~1.15x`],
     ['','Markets quoting',`${t.quoted} / ${t.listed}`,`${t.two_sided} with both book sides qualifying &middot; ${t.rest_ct.toLocaleString()} contracts resting${t.ended?` &middot; ${t.ended} past their stop`:''}`],
     ['','This period vs $1',`<span class="up">${t.period_ok}</span> / <span class="dn">${t.period_short}</span>`,`active markets projected over / under $1 by their stop${t.period_short_unwind?` &middot; ${t.period_short_unwind} of the under are unwinding a position`:''}`],
     ['','Fills since go-live',`${t.fills}`,`${Math.round(t.fill_ct).toLocaleString()} contracts &middot; open cost ${money(t.cost)}`],
-    ['big','Cash held in positions',money(t.cost),`this page's fills since go-live, at cost &middot; free cash ${t.cash0!=null?money(t.cash0):'-'} (shard 0)${t.cash_all!=null?` / ${money(t.cash_all)} all shards`:''}`],
+    ['big','Cash held in positions',money(t.cost),`this page's fills since go-live, at cost${t.carried_cost?` (and ${money(t.carried_cost)} in positions bought before go-live)`:''} &middot; free cash ${t.cash0!=null?money(t.cash0):'-'} (shard 0)${t.cash_all!=null?` / ${money(t.cash_all)} all shards`:''}`],
     ['','If every resting order filled',money(t.rest_coll||0),`what this page's resting orders would tie up (Kalshi reserves nothing for them until a fill)`]
   ].map(([c,k,v,s])=>`<div class="tile ${c}"><span class="mut">${k}</span><b>${v}</b><small>${s}</small></div>`).join('');
   const L=d.latest;
   if(L){
     $('lhead').style.display='';$('thead').style.display='';
-    const LP=L.periods||[[L.period,L.n]];
+    const LP=L.period_groups||L.periods||[[L.period,L.n]];
     $('lhead').innerHTML=`Latest relight <span class="mut" style="font-weight:400;font-size:12px">(the ${L.n.toLocaleString()} markets on `+
       (LP.length>1?`the ${LP.length} program periods running now: `+LP.map(([p,n])=>`${n.toLocaleString()} from ${etS(p)} ET`).join(', ')
                   :`the program period from ${etS(LP[0][0])} ET`)+`: rewards banked this period, this period's fills only)</span>`;
@@ -1126,7 +1225,8 @@ function render(){
   $('scopebar').style.display=LPs.size?'':'none';
   if(LPs.size){$('sc_l').textContent=`This relight (${d.rows.filter(inL).length.toLocaleString()} markets)`;
     $('sc_w').textContent=`Whole wave (${d.rows.length.toLocaleString()})`;$('sc_l').className=useL?'on':'';$('sc_w').className=useL?'':'on'}
-  const scopeTxt=useL?'this relight: the markets on the program period'+(LPs.size>1?'s':'')+' from '+[...LPs].sort().map(p=>etS(p)+' ET').join(' and '):'';
+  const LG=(d.latest&&d.latest.period_groups)||[...LPs].sort().map(p=>[p]);
+  const scopeTxt=useL?'this relight: the markets on the program period'+(LG.length>1?'s':'')+' from '+LG.map(g=>etS(g[0])+' ET').join(' and '):'';
   $('sersub').textContent=useL?`(${scopeTxt}; trading and rewards are each market's since go-live)`:'(every period since go-live)';
   $('msub').innerHTML=useL?`<b>${RW.length.toLocaleString()} in this relight</b>`:`<b>whole wave, ${RW.length.toLocaleString()}</b>`;
   $('fsub').textContent=useL?'(this relight\'s markets, from the wave\'s last 40 fills)':'(the wave\'s last 40)';

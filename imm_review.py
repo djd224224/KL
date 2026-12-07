@@ -30,6 +30,7 @@ launcher (run_imm_daily_review.ps1) runs the three every morning.
     python imm_review.py changes add SHA | skip KEY --note "..." | verdict KEY worked|hurt|... --note "..."
     python imm_review.py changes scope KEY [--series A,B] [--family F] [--group G] [--event E] [--wave W]
                                  [--pattern RX] [--book] [--metric net|rew|pnl|...] [--expect "..."]
+                                 [--expect-usd-day N]
     python imm_review.py measure (--pattern REGEX | --family NAME) --split YYYY-MM-DD[THH:MM ET]
                                  [--before 7] [--after 7] [--split-day auto|after|out]
     python imm_review.py put findings.json|review.md --day D  < content   # the unattended run's writes
@@ -53,12 +54,17 @@ untracked, so the 30-min sync never touches it):
 
 Basis tags: every number is MEASURED (Kalshi fills / marks / settlements, logs,
 files) or MODELLED (the bot's reward estimator, one-reading estimates).
-Read-only on the bot: no Kalshi calls, no writes outside REVIEW_DIR.
+Read-only on the bot: no Kalshi calls, no writes outside REVIEW_DIR. Section 6c reads
+the day's email headers over IMAP, read-only, from the account the alerts go to
+(IMM_REVIEW_EMAIL=0 turns it off); the pack keeps senders and subjects, never a body.
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import email
+import email.header
+import email.utils
 import glob
 import gzip
 import hashlib
@@ -74,6 +80,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections import Counter, defaultdict
@@ -103,6 +110,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Paths (configure() re-derives them; tests point them at a temp dir)
 # ---------------------------------------------------------------------------
 LIVE_REPO = STATUS_DIR = REVIEW_DIR = DASH_DIR = CACHE_DIR = ARCHIVE_DIR = RUN_LOGS = MOAT_DIR = ""
+BALANCE_CSV = ""              # the portfolio digest's 07:00 ET firm rows (section 0b)
 
 
 MEMORY_DIR = ""
@@ -119,7 +127,7 @@ _BOOK_MEMO: dict = {}          # sec_books: the config timeline, the wave lists,
 def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None,
               repo: Optional[str] = None, memory_dir: Optional[str] = None) -> None:
     global LIVE_REPO, STATUS_DIR, REVIEW_DIR, DASH_DIR, CACHE_DIR, ARCHIVE_DIR, RUN_LOGS, MOAT_DIR, MEMORY_DIR
-    global _BOT_MODULES
+    global _BOT_MODULES, BALANCE_CSV
     _REG_DAYS.clear()
     _HOURLY_RUNS.clear()
     _SUPPLY_CACHE.clear()
@@ -140,6 +148,9 @@ def configure(status_dir: Optional[str] = None, review_dir: Optional[str] = None
     ARCHIVE_DIR = os.path.join(CACHE_DIR, "day_archive")
     RUN_LOGS = os.path.dirname(os.path.normpath(STATUS_DIR))
     MOAT_DIR = os.path.join(REVIEW_DIR, "moat")
+    # the whole firm's 07:00 ET rows, every account and engine (section 0b, the north star)
+    BALANCE_CSV = os.environ.get("IMM_REVIEW_BALANCE_CSV") or os.path.join(
+        LIVE_REPO, "portfolio_daily", "balance_history.csv")
 
 
 configure()
@@ -227,7 +238,10 @@ STATUSES = ("open", "proposed", "approved", "rejected", "deferred", "shipped", "
 TERMINAL = {"rejected", "verified", "closed", "fixed-elsewhere", "wontfix", "reverted", "false-positive"}
 # "allocation" (11/26): a size move from evidence section 14, so its realised /
 # predicted ratio is calibrated apart (review_calibration groups by kind)
-KINDS = ("bug", "ops", "data", "missed", "loss", "strategy", "experiment", "review", "allocation", "idea")
+# "northstar" (2026-12-06): a step toward the north star (section 0b), tied to a
+# workstream of moat/northstar.json; its own block in the email, never a card
+KINDS = ("bug", "ops", "data", "missed", "loss", "strategy", "experiment", "review", "allocation", "idea",
+         "northstar")
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +254,19 @@ def _f(v, default: float = 0.0) -> float:
         return x if math.isfinite(x) else default
     except (TypeError, ValueError):
         return default
+
+
+def usd_day(v) -> Optional[float]:
+    """A registry change's expect_usd_day: its expected move in net $/day, as a size
+    (the larger end of a range, either way); None when absent or not a number.
+    Section 14 reads it (imm_allocation.gate, R-261205-10)."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        x = abs(float(v))
+    except (TypeError, ValueError):
+        return None
+    return round(x, 2) if math.isfinite(x) else None
 
 
 def _load_json(path: str, default=None):
@@ -4162,6 +4189,72 @@ def sec_changes(day: date) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 8b. What the rules did on their own (P4)
+# ---------------------------------------------------------------------------
+
+RULES_LIST_MAX = 12          # markets named per wave; the rest are counted
+
+
+def _in_day_rows(path: str, s: float, e: float) -> List[dict]:
+    """The JSON lines of `path` whose "at" falls in [s, e)."""
+    out = []
+    for r in _iter_jsonl(path):
+        t = _ts_of(r.get("at")) if isinstance(r, dict) else None
+        if t is not None and s <= t < e:
+            out.append(r)
+    return out
+
+
+def sec_rules(day: date) -> dict:
+    """What the bot's rules did on their own in the ET day, reported rather than asked (P4;
+    Jack 2026-12-03, "build P2, 4, 6": the wave pacer "reports what it did instead of
+    asking"): every registry wave's pace-offs (pace_off.jsonl in the wave's dir, which
+    pvd_wave_tune --pace-off appends) and every family size step (size_steps.json's history,
+    which imm_size_steps.py keeps; it runs after collect, so a morning's step shows in the
+    next morning's pack), with the ceilings in force (size_ceilings.json)."""
+    s, e = et_bounds(day)
+    reg = _load_json(os.path.join(RUN_LOGS, "pvd-scan", "waves.json"), {}) or {}
+    reg = reg.get("waves") if isinstance(reg, dict) else None
+    waves, n_off = [], 0
+    for name, w in sorted(reg.items() if isinstance(reg, dict) else []):
+        if not isinstance(w, dict) or not w.get("dir"):
+            continue
+        rows = _in_day_rows(os.path.join(RUN_LOGS, str(w["dir"]), "pace_off.jsonl"), s, e)
+        if not rows:
+            continue
+        rows.sort(key=lambda r: (_f(r.get("proj")), str(r.get("ticker"))))
+        n_off += len(rows)
+        waves.append({"wave": name, "n": len(rows), "under": rows[0].get("under"),
+                      "markets": [{"ticker": r.get("ticker"), "proj": r.get("proj"), "reads": r.get("reads"),
+                                   "hours_in": r.get("hours_in"), "at": r.get("at")}
+                                  for r in rows[:RULES_LIST_MAX]]})
+    waves.sort(key=lambda w: (-w["n"], w["wave"]))
+    steps_p = os.environ.get("IMM_SIZE_STEPS_FILE") or os.path.join(STATUS_DIR, "size_steps.json")
+    ceil_p = os.environ.get("IMM_SIZE_CEILINGS_FILE") or os.path.join(STATUS_DIR, "size_ceilings.json")
+    st = _load_json(steps_p, {}) or {}
+    fams = st.get("families") if isinstance(st, dict) and isinstance(st.get("families"), dict) else {}
+    moves, stepped = [], []
+    for k, f in sorted(fams.items()):
+        if not isinstance(f, dict):
+            continue
+        for h in f.get("history") or []:
+            t = _ts_of(h.get("at")) if isinstance(h, dict) else None
+            if t is not None and s <= t < e:
+                moves.append({"key": k, "from": h.get("from"), "to": h.get("to"), "dir": h.get("dir"),
+                              "why": h.get("why"), "reg": h.get("key"), "at": h.get("at")})
+        stepped.append({"key": k, "mult": f.get("mult"), "hold": f.get("hold")})
+    moves.sort(key=lambda m: (_ts_of(m.get("at")) or 0.0, m["key"]))
+    ce = _load_json(ceil_p, {}) or {}
+    ce = ce.get("ceilings") if isinstance(ce, dict) and isinstance(ce.get("ceilings"), dict) else {}
+    ceilings = [{"key": k, "size": v.get("size"), "event": v.get("event")}
+                for k, v in sorted(ce.items()) if isinstance(v, dict)]
+    return {"pace_offs": {"n": n_off, "waves": waves},
+            "size_steps": {"moves": moves, "families": stepped, "ceilings": ceilings},
+            "basis": "the rules' own records: each registry wave's pace_off.jsonl, size_steps.json, "
+                     "size_ceilings.json"}
+
+
+# ---------------------------------------------------------------------------
 # Ledger (append-only findings memory)
 # ---------------------------------------------------------------------------
 
@@ -4204,7 +4297,7 @@ def ledger_state() -> Dict[str, dict]:
                 it["seen_days"].append(d)
             it["last_seen"] = d
             for k in ("severity", "title", "summary", "impact", "evidence", "ask", "plan", "metric", "email",
-                      "recheck_on", "compound", "self_apply", "idea"):
+                      "recheck_on", "compound", "self_apply", "idea", "northstar", "workstream", "milestone"):
                 if ev.get(k):
                     it[k] = ev[k]
             if ev.get("status"):
@@ -4279,6 +4372,10 @@ def _clean_finding(f: dict) -> dict:
                 f["metric"].get("recheck_on") if isinstance(f.get("metric"), dict) else None)),
             "compound": bool(f.get("compound")),
             "idea": bool(f.get("idea")),
+            # a north-star step (section 0b): the workstream and milestone of moat/northstar.json it moves
+            "northstar": bool(f.get("northstar")),
+            "workstream": _slug(str(f.get("workstream") or ""))[:40] or None,
+            "milestone": str(f.get("milestone") or "").strip()[:40] or None,
             "self_apply": f.get("self_apply") if f.get("self_apply") in SELF_APPLY else None,
             "ledger_id": f.get("ledger_id")}
 
@@ -4318,6 +4415,23 @@ def _clean_idea(c: dict) -> dict:
     return c
 
 
+def _clean_northstar(c: dict) -> dict:
+    """findings.json "northstar": the day's steps toward the north star (Jack
+    2026-12-06: "work step-by-step to do it ... there should be daily
+    progress"). Each becomes a ledger item of kind northstar, tied to a
+    workstream (and a milestone) of moat/northstar.json. It waits on Jack's
+    yes like any plan (decision_needed defaults to true), but never takes one
+    of the 3 decision cards: the north-star block at the top lists them."""
+    c = dict(c)
+    c["kind"] = "northstar"
+    c["northstar"] = True
+    if not str(c.get("fingerprint") or ""):
+        c["fingerprint"] = "northstar-" + str(c.get("title") or "untitled")
+    if "decision_needed" not in c:
+        c["decision_needed"] = True
+    return c
+
+
 def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     iso = day.isoformat()
     path = path or os.path.join(REVIEW_DIR, iso, "findings.json")
@@ -4337,13 +4451,14 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     raws = [r for r in data.get("findings") or [] if isinstance(r, dict)]
     raws += [_clean_compound(c) for c in data.get("compound") or [] if isinstance(c, dict)]
     raws += [_clean_idea(c) for c in data.get("ideas") or [] if isinstance(c, dict)]
+    raws += [_clean_northstar(c) for c in data.get("northstar") or [] if isinstance(c, dict)]
+    optional = ("recheck_on", "compound", "self_apply", "idea", "northstar", "workstream", "milestone")
     for raw in raws:
         f = _clean_finding(raw)
         iid = f["ledger_id"] if f["ledger_id"] in items else by_fp.get(f["fingerprint"])
         body = {k: f[k] for k in ("kind", "severity", "fingerprint", "title", "summary",
-                                  "evidence", "impact", "ask", "plan", "metric", "email",
-                                  "recheck_on", "compound", "self_apply", "idea")
-                if f[k] not in (None, False) or k not in ("recheck_on", "compound", "self_apply", "idea")}
+                                  "evidence", "impact", "ask", "plan", "metric", "email") + optional
+                if f[k] not in (None, False) or k not in optional}
         if iid:
             it = items[iid]
             if iso not in (it.get("seen_days") or []):
@@ -4396,6 +4511,8 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
     wres = watches_ingest(day, data.get("watches") or [], data.get("retire_watches") or [])
     # the change registry: scopes for what went live, skips, readout verdicts
     cres = registry_ingest(day, data.get("changes") or [], first_time)
+    # the north star's milestones moved (or added) in moat/northstar.json (section 0b)
+    nres = northstar_ingest(day, data.get("northstar_milestones") or [], first_time)
     lessons = [str(x).strip() for x in data.get("lessons") or [] if str(x).strip()]
     lessons = [l for l in lessons[:5] if first_time("lessons", l)]
     if lessons:
@@ -4418,6 +4535,9 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
                  "changes": {k: (list(dict.fromkeys(((prev.get("changes") or {}).get(k) or []) + cres[k]))
                                  if k != "rejected" else cres[k])
                              for k in ("scoped", "judged", "skipped", "rejected")},
+                 "northstar": {k: (list(dict.fromkeys(((prev.get("northstar") or {}).get(k) or []) + nres[k]))
+                                   if k != "rejected" else nres[k])
+                               for k in ("updated", "added", "rejected")},
                  "done": {k: sorted(v) for k, v in done.items()}})
     if rules:
         os.makedirs(MOAT_DIR, exist_ok=True)
@@ -4430,7 +4550,7 @@ def ledger_ingest(day: date, path: Optional[str] = None) -> dict:
                 fh.write(f"- {iso} [{str(p.get('evidence') or '')[:40]}] "
                          f"{str(p.get('applies_to') or 'all')[:80]}: {str(p['rule']).strip()[:400]}\n")
     return {"created": created, "seen": seen, "evals": evals, "closes": closes, "ids": ids,
-            "watches": wres, "changes": cres}
+            "watches": wres, "changes": cres, "northstar": nres}
 
 
 def ledger_due(day: date) -> List[dict]:
@@ -5850,6 +5970,8 @@ def registry_state() -> Dict[str, dict]:
                 for x in ("metric", "expect"):
                     if ev.get(x):
                         it[x] = ev[x]
+                if usd_day(ev.get("expect_usd_day")) is not None:     # section 14's gate (R-261205-10)
+                    it["expect_usd_day"] = usd_day(ev["expect_usd_day"])
                 if ev.get("expect"):          # when it was written: before the readout = pre-registered
                     it["expect_day"] = ev.get("day") or str(ev.get("at") or "")[:10]
             elif op == "readout":
@@ -6818,10 +6940,15 @@ def registry_ingest(day: date, items: list, first_time=None) -> dict:
         if v is not None and v not in CHANGE_VERDICTS:
             res["rejected"].append({"keys": keys, "why": "verdict must be one of " + ", ".join(CHANGE_VERDICTS)})
             continue
-        if sc is not None or met or c.get("expect"):
+        eu = usd_day(c.get("expect_usd_day"))
+        if c.get("expect_usd_day") is not None and eu is None:
+            res["rejected"].append({"keys": keys, "why": "expect_usd_day must be a number ($/day)"})
+            continue
+        if sc is not None or met or c.get("expect") or eu is not None:
             for k in keys:
-                registry_append({"op": "scope", "key": k, "scope": sc or st[k].get("scope"), "metric": met,
-                                 "expect": str(c.get("expect") or "")[:300] or None, "by": "review", "day": iso})
+                registry_append(dict({"op": "scope", "key": k, "scope": sc or st[k].get("scope"), "metric": met,
+                                      "expect": str(c.get("expect") or "")[:300] or None},
+                                     **({"expect_usd_day": eu} if eu is not None else {}), by="review", day=iso))
             res["scoped"] += keys
         if v is not None:
             for k in keys:
@@ -7255,6 +7382,906 @@ def code_flags(git: dict) -> List[dict]:
                   "commit.", ev)]
 
 
+# ---------------------------------------------------------------------------
+# 6b. The limits audit (imm_limits_audit.py; task "KL imm limits-audit", every 5 min)
+# ---------------------------------------------------------------------------
+
+LIMITS_AUDIT_TASK = "KL imm limits-audit"
+LIMITS_AUDIT_EVERY_MIN = 5.0
+LIMITS_AUDIT_STALE_MIN = 15.0     # no run for this long when the pack is built: stopped (P1)
+LIMITS_AUDIT_GAP_MIN = 15.0       # a gap this long inside the day: that long with no check (P2)
+LIMITS_AUDIT_FAILED_P2 = 3        # failed runs on the day that make a P2 flag
+LIMITS_AUDIT_BLIND_RUNS = 6       # failed runs in a row now that count as stopped (its blind alert's bar)
+LIMITS_AUDIT_KEEP_DAYS = 60       # its prune's default keep (imm_limits_audit.KEEP_DAYS)
+LIMITS_AUDIT_PRUNE_LATE_DAYS = 2  # running, but no prune for this many UTC days: the prune stopped (P2)
+
+
+def _la_err_kind(err) -> str:
+    """'read: TimeoutError: run deadline ...' -> 'read: TimeoutError'; 'read truncated: ...' -> 'read truncated'."""
+    parts = str(err or "?").split(":")
+    return f"{parts[0].strip()}: {parts[1].strip()}" if len(parts) > 2 else parts[0].strip()
+
+
+def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
+    """6b. The independent limits audit (imm_limits_audit.py: outside the bot, read-only, every
+    5 min; Jack 2026-12-06): its runs on the ET day, the breaches it saw and confirmed (each
+    confirmed one was emailed then), its failed runs and gaps, and whether it is still running
+    when the pack is built -- the one failure it cannot report itself."""
+    now = time.time() if now is None else float(now)
+    d = os.path.join(STATUS_DIR, "limits_audit")
+    files = sorted(glob.glob(os.path.join(d, "audit_*.jsonl")))
+    state = _load_json(os.path.join(d, "state.json"), None)
+    if not files and not isinstance(state, dict):
+        return {"live": False}
+    since = None                      # its first row ever: the go-live
+    for r in (_iter_jsonl(files[0]) if files else ()):
+        since = _ts_of(r.get("ts"))
+        break
+    s, e = et_bounds(day)
+    rows = []
+    for u in utc_dates(day):
+        for r in _iter_jsonl(os.path.join(d, f"audit_{u}.jsonl")):
+            ts = _ts_of(r.get("ts"))
+            if ts is not None and s <= ts < e:
+                rows.append((ts, r))
+    rows.sort(key=lambda x: x[0])
+    start = max(s, since) if since is not None else s
+    end = min(e, now)
+    out: dict = {"live": True, "since": since, "from": start, "to": end, "runs": len(rows),
+                 "expected": int((end - start) // (LIMITS_AUDIT_EVERY_MIN * 60)) if end > start else 0}
+    ok = [(ts, r) for ts, r in rows if r.get("ok")]
+    bad = [(ts, r) for ts, r in rows if not r.get("ok")]
+    out["ok"], out["failed"] = len(ok), len(bad)
+    out["failed_kinds"] = dict(Counter(_la_err_kind(r.get("err")) for _, r in bad).most_common(6))
+    # gaps: the window's start to the first run, run to run, the last run to the window's end
+    pts = [start] + [ts for ts, _ in rows] + [end] if end > start else []
+    steps = [(a_, b_) for a_, b_ in zip(pts, pts[1:]) if b_ > a_]
+    out["gaps"] = [{"from": round(a_), "to": round(b_), "min": round((b_ - a_) / 60.0, 1)}
+                   for a_, b_ in steps if b_ - a_ > LIMITS_AUDIT_GAP_MIN * 60][:20]
+    out["longest_gap_min"] = round(max((b_ - a_ for a_, b_ in steps), default=0.0) / 60.0, 1)
+    # breaches: every row that checked (a truncated read checked part of the book: its
+    # findings are real); by_rule counts breach-runs (one breach on 10 runs counts 10)
+    keys: Dict[str, dict] = {}
+    by_rule: Counter = Counter()
+    for ts, r in rows:
+        for f in r.get("findings") or []:
+            k = f.get("key")
+            if not k:
+                continue
+            v = keys.setdefault(k, {"key": k, "first": ts, "runs": 0, "detail": _one_line(f.get("detail"), 160)})
+            v["last"], v["runs"] = ts, v["runs"] + 1
+        for rule, n in (r.get("by_rule") or {}).items():
+            by_rule[rule] += int(_f(n))
+    out["breach_runs"] = sum(1 for _, r in rows if int(_f(r.get("breaches"))))
+    out["breach_keys"] = len(keys)
+    out["by_rule"] = dict(by_rule.most_common())
+    out["breaches"] = sorted(keys.values(), key=lambda v: (-v["runs"], v["key"]))[:15]
+    # confirmed: once per breach; a failed email un-confirms it, so the next run confirms it
+    # again and resends: its email exits are listed in order
+    conf: Dict[str, dict] = {}
+    for ts, r in rows:
+        for k in r.get("new_confirmed") or []:
+            c = conf.setdefault(k, {"key": k, "at": ts, "alert_rcs": [], "detail": (keys.get(k) or {}).get("detail")})
+            if "alert_rc" in r:
+                c["alert_rcs"].append(r.get("alert_rc"))
+    out["confirmed"] = sorted(conf.values(), key=lambda v: (v["at"], v["key"]))[:20]
+    out["confirmed_n"] = len(conf)
+    out["blind_alerts"] = [{"at": ts, "rc": r.get("blind_alert_rc"), "err": _one_line(r.get("err"), 160)}
+                           for ts, r in rows if "blind_alert_rc" in r][:10]
+    last = ok[-1][1] if ok else (rows[-1][1] if rows else {})
+    out["warn_count"] = last.get("warn_count")
+    out["warn_peak"] = max((int(_f(r.get("warn_count"))) for _, r in ok), default=0)
+    out["warns"] = [{"ticker": w.get("ticker"), "side": w.get("side"), "rule": w.get("rule"),
+                     "detail": _one_line(w.get("detail"), 120)} for w in (last.get("warns") or [])[:8]]
+    out["unwind_full"] = last.get("unwind_full")
+    # retention: the audit's own once-a-UTC-day prune (Jack 2026-12-06: "Yes, add the 60-day
+    # retention prune"): what is on file, its last run, and what it deleted in the day
+    sizes = []
+    for f in files:
+        try:
+            sizes.append(os.path.getsize(f))
+        except OSError:
+            pass
+    days_on_file = sorted(os.path.basename(f)[6:16] for f in files)
+    pl = _load_json(os.path.join(d, "prune_last.json"), None)
+    out["retention"] = {
+        "files": len(files), "mb": round(sum(sizes) / 1e6, 2),
+        "oldest_day": days_on_file[0] if days_on_file else None,
+        "last": pl if isinstance(pl, dict) else None,
+        "pruned_in_day": [{k: x.get(k) for k in ("file", "action", "rows", "bytes", "confirmed_n", "err")}
+                          for x in _iter_jsonl(os.path.join(d, "pruned.jsonl"))
+                          if s <= (_ts_of(x.get("at")) or 0.0) < e][:20]}
+    # now: state.json, which every run rewrites (a crash too, through main()'s net)
+    st = state if isinstance(state, dict) else {}
+    lr, lo = _ts_of(st.get("last_run")), _ts_of(st.get("last_ok"))
+    out["last_run"] = lr
+    out["last_run_ago_min"] = None if lr is None else round((now - lr) / 60.0, 1)
+    out["last_ok_ago_min"] = None if lo is None else round((now - lo) / 60.0, 1)
+    out["fail_streak_now"] = int(_f(st.get("fail_streak")))
+    op = st.get("open") if isinstance(st.get("open"), dict) else {}
+    out["open_now"] = len(op)
+    out["open_confirmed_now"] = sorted(
+        ({"key": k, "detail": _one_line(v.get("detail"), 160), "since": _ts_of(v.get("first_seen")),
+          "alerted": v.get("alerted_at") is not None}
+         for k, v in op.items() if isinstance(v, dict) and v.get("confirmed_at")), key=lambda v: v["key"])[:15]
+    out["now"] = now
+    return out
+
+
+def limits_audit_flags(day: date, la: dict, tasks: dict) -> List[dict]:
+    """Section 6b's flags. The audit emails its own confirmed breaches and its own blind
+    spells, but it cannot say that it stopped: that is the P1 here. `tasks` is the system
+    section's task read; only when it worked is the task's own state (task_state.json, which
+    that read just wrote) trusted."""
+    if not la or la.get("error") or not la.get("live"):
+        return []
+    out: List[dict] = []
+    why: List[str] = []
+    ts_state = (_load_json(os.path.join(REVIEW_DIR, "task_state.json"), {}) or {}) \
+        if tasks and not tasks.get("error") else {}
+    if ts_state:
+        t = ts_state.get(LIMITS_AUDIT_TASK)
+        if t is None:
+            why.append(f'the task "{LIMITS_AUDIT_TASK}" is missing')
+        elif t.get("s") == "Disabled":
+            why.append(f'the task "{LIMITS_AUDIT_TASK}" is disabled')
+    ago = la.get("last_run_ago_min")
+    if ago is None or ago > LIMITS_AUDIT_STALE_MIN:
+        why.append("no run is recorded" if ago is None else f"its last run was {ago:.0f} min before this pack")
+    elif int(_f(la.get("fail_streak_now"))) >= LIMITS_AUDIT_BLIND_RUNS:
+        why.append(f"its last {int(_f(la.get('fail_streak_now')))} runs all failed")
+    if why:
+        out.append(_flag("ops:limits-audit-stopped", "ops", "P1",
+                         "The limits audit is not checking the IMM's limits: " + "; ".join(why),
+                         "imm_limits_audit.py (task \"KL imm limits-audit\", every 5 min) is the only check outside "
+                         "the bot that its resting orders and positions stay inside the wave list, the cheap-side "
+                         "list, the switch files and the hand stops; while it is down nothing alerts on a breach. "
+                         "Find why (the task's last result, run-logs\\incentive-mm\\limits-audit-task.log, "
+                         "`python imm_limits_audit.py status`) and get it running again.",
+                         [f"state.json: last run {et_str(la.get('last_run'))} ET, failures in a row "
+                          f"{la.get('fail_streak_now')}"] + [f"Task Scheduler: {w}" for w in why if w.startswith("the task")]))
+    conf = la.get("confirmed") or []
+    if conf:
+        n = int(_f(la.get("confirmed_n"))) or len(conf)
+        rules = sorted({str(x["key"]).split("|")[0] for x in conf})
+        out.append(_flag(f"incident:limits-breach-{day.isoformat()}", "incident", "P1",
+                         f"The limits audit confirmed {n} breach(es) on the day ({', '.join(rules)})",
+                         "Each was seen on two runs 2+ minutes apart and emailed then. For each one: did the bot rest "
+                         "past a limit (a bot bug: what rested, for how long, what it cost) or did the audit misread "
+                         "a rule (fix the audit and its drift snippets in test_imm_limits_audit.py, never the bot to "
+                         "suit the audit)?",
+                         [f"{x['key']} confirmed {et_str(x['at'])} ET, email exit "
+                          f"{'/'.join(str(c) for c in x.get('alert_rcs') or []) or 'none (no --alert)'}: "
+                          f"{x.get('detail') or ''}" for x in conf]))
+    rt = la.get("retention") or {}
+    pl = rt.get("last") or {}
+    keep = int(_f(pl.get("keep_days"), LIMITS_AUDIT_KEEP_DAYS)) if pl else LIMITS_AUDIT_KEEP_DAYS
+    today = datetime.fromtimestamp(_f(la.get("now"), time.time()), timezone.utc).date()
+    rwhy: List[str] = []
+    if pl.get("errors"):
+        rwhy.append(f"its last prune ({pl.get('day')}) could not delete {len(pl['errors'])} file(s)")
+    running = la.get("last_run_ago_min") is not None and la["last_run_ago_min"] <= LIMITS_AUDIT_STALE_MIN
+    try:
+        late = (today - date.fromisoformat(str(pl.get("day")))).days if pl else None
+    except ValueError:
+        late = None
+    if running and (late is None or late >= LIMITS_AUDIT_PRUNE_LATE_DAYS):
+        rwhy.append("it runs but its prune has not" + (f" since {pl.get('day')}" if pl.get("day") else " run at all"))
+    try:
+        age = (today - date.fromisoformat(str(rt.get("oldest_day")))).days if rt.get("oldest_day") else None
+    except ValueError:
+        age = None
+    if keep > 0 and age is not None and age > keep + 3:
+        rwhy.append(f"its oldest day file is {age} days old, past the {keep}-day keep")
+    if rwhy:
+        out.append(_flag("ops:limits-audit-retention", "ops", "P2",
+                         f"The limits audit's {keep}-day prune is not working: " + "; ".join(rwhy),
+                         "imm_limits_audit.py deletes its own day files past the keep once a UTC day, after a run, "
+                         "recording each in limits_audit/pruned.jsonl first (Jack 2026-12-06). Stopped, its folder "
+                         "grows without bound (~0.3 MB a day, up to ~26 MB a day in a breach storm). Find why: "
+                         "limits_audit/prune_last.json's errors, run-logs\\incentive-mm\\limits-audit-task.log, "
+                         "`python imm_limits_audit.py prune --dry-run`.",
+                         [f"prune_last.json: {json.dumps({k: pl.get(k) for k in ('day', 'keep_days', 'deleted', 'errors', 'oldest_kept')}, default=str)[:300]}",
+                          f"on file: {rt.get('files')} day files, {rt.get('mb')} MB, oldest {rt.get('oldest_day')}"]))
+    gaps = la.get("gaps") or []
+    if gaps:
+        tot = sum(_f(g.get("min")) for g in gaps)
+        out.append(_flag(f"ops:limits-audit-gaps-{day.isoformat()}", "ops", "P2",
+                         f"The limits audit did not run for {tot:.0f} min of the day ({len(gaps)} gap(s) over "
+                         f"{LIMITS_AUDIT_GAP_MIN:.0f} min; the longest {la.get('longest_gap_min')} min)",
+                         "No run means no check. Say why each gap happened (the box asleep or rebooting, a run held "
+                         "past its slot, a crash that wrote nothing) and whether it can happen again.",
+                         [f"{et_str(g['from'])} -> {et_str(g['to'])} ET ({g['min']} min)" for g in gaps]))
+    if int(_f(la.get("failed"))) >= LIMITS_AUDIT_FAILED_P2 or la.get("blind_alerts"):
+        nb = len(la.get("blind_alerts") or [])
+        out.append(_flag(f"ops:limits-audit-failed-runs-{day.isoformat()}", "ops", "P2",
+                         f"The limits audit failed {la.get('failed')} of its {la.get('runs')} runs on the day"
+                         + (f" and sent {nb} blind alert(s)" if nb else ""),
+                         "A failed run checks nothing. Say what failed (a Kalshi read, the 150 s deadline, a "
+                         "truncated read, the check itself, a crash) and fix the cause if it is ours.",
+                         [f"{k} x{n}" for k, n in (la.get("failed_kinds") or {}).items()]))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 6c. The day's email (Jack 2026-12-06: "daily review should also comb through
+# emails of the day and flag any that still need actioning"). Read-only: the
+# headers, Gmail labels and flags of the mail dated in the ET day and after it, up
+# to the pack, in the account the box's alerts go to (ALERT_EMAIL_FROM: Jack's own
+# inbox, since the box mails itself). It never fetches a body, never marks a
+# message read (a read-only select and BODY.PEEK) and never sends. The address is
+# never written: the account's own mail is "self", a text gateway is "phone", any
+# other sender is a display name and a domain; newsletters and promotions are
+# counts only. The box's alerts are judged by the state behind them where one is
+# kept (a login, a shard's cash, the release calendar), else by whether they keep
+# firing; mail from outside by its kind, and by whether it is still in the inbox
+# unanswered (archiving is how Jack clears mail).
+# ---------------------------------------------------------------------------
+EMAIL_HOST, EMAIL_PORT, EMAIL_TIMEOUT_S = "imap.gmail.com", 993, 30
+EMAIL_DEADLINE_S = 180                   # the whole read; past it the section fails and collect goes on
+EMAIL_FOLDER = '"[Gmail]/All Mail"'      # every label but Spam and Trash
+EMAIL_MAX_MSGS = 3000                    # read at most this many (12/05: 91 in the day)
+EMAIL_CHUNK = 100                        # UIDs per FETCH
+EMAIL_HDRS = "FROM TO CC SUBJECT LIST-ID LIST-UNSUBSCRIBE PRECEDENCE AUTO-SUBMITTED X-GITHUB-REASON"
+EMAIL_QUIET_MULT = 1.5       # a repeating alert unseen for 1.5x its usual gap (and 2h+) has gone quiet
+EMAIL_QUIET_MIN_H = 2.0
+EMAIL_GH_REPEAT = 2          # a workflow that failed this often in the day, or again after it, is flagged
+EMAIL_FLAGS_MAX = 12         # this section's flags in section 0; any more are listed in 6c
+EMAIL_SHOW = 25              # rows per table
+EMAIL_CATS = ("promotions", "social", "updates", "forums")
+EMAIL_PHONE_DOMAINS = ("tmomail.net", "vtext.com", "vzwpix.com", "txt.att.net", "mms.att.net",
+                       "messaging.sprintpcs.com", "msg.fi.google.com")
+# The box's own alerts, by subject. who: "you" = only Jack can act (a login, money, a token);
+# "fix" = something broken; "decide" = a call waiting on him; "fyi" = a report; "review" =
+# this review's own email (its decisions live in the ledger). sev None = listed, never flagged.
+# probe = the state behind the alert, read when the pack is built. fp = a fingerprint the
+# ledger already files the issue under, so the flag lands on that finding.
+EMAIL_BOX_KINDS = (
+    {"kind": "remote-control-login", "rx": r"^remote-control DOWN\b", "who": "you", "sev": "P1",
+     "do": "run `claude auth login` on the box: only you can", "probe": "remote_control",
+     "fp": "ops-remote-control-claude-login-dead"},          # R-261127-01
+    {"kind": "shard-cash",
+     "rx": r"^Kalshi (?:shard (\d+)|an unknown shard)\b.*\b(?:out of cash|low on cash|refused for cash)",
+     "who": "you", "sev": "P2", "probe": "shard_cash",
+     "do": "fund the shard (the alert carries the transfer command) or lower its floor: only you move money"},
+    {"kind": "research-login", "rx": r"^IMM-WATCH (?:research DOWN|renew the research token)", "who": "you",
+     "sev": "P2", "do": "renew the research login (`claude setup-token`): only you can"},
+    {"kind": "release-calendar", "rx": r"^IMM-WATCH release calendar: \d+ report", "who": "fix", "sev": "P2",
+     "do": "give the report its next release date, or stop the alert repeating", "probe": "release_cal",
+     "fp": "ops-release-calendar-feeds-without-dates"},     # R-261124-18
+    {"kind": "watch-pass-failed", "rx": r"^IMM-WATCH .*\bpass FAILED\b", "who": "fix", "sev": "P2",
+     "do": "fix the family watch pass (run-logs\\incentive-mm\\family-watch.log)"},
+    {"kind": "overrides-action", "rx": r"^IMM overrides ACTION\b", "who": "decide", "sev": "P2",
+     "do": "act on its lines (each run's are in overrides_last_runs.json)", "probe": "overrides"},
+    {"kind": "reward-ledger-stale", "rx": r"^IMM reward ledger \d+d stale\b", "who": "fix", "sev": "P2",
+     "do": "find why the reward-credit ledger stopped updating"},
+    {"kind": "wave-your-call", "rx": r"^market-wave(?: \w+)?: .*\bYOUR CALL\b", "who": "decide", "sev": "P2",
+     "do": "a wave is held for your call: say \"run <SERIES>\" in a session, or leave it"},
+    {"kind": "family-watch-call",
+     "rx": r"^IMM watch: .*\|.*(?:(?<!DON'T )\bQUOTE(?: WITH CARE)? \d|FIX, THEN QUOTE \d|YOUR CALL \d)",
+     "who": "decide", "sev": "P3", "do": "the family watch called QUOTE / FIX / YOUR CALL: enrol, fix or decline"},
+    {"kind": "model-coverage", "rx": r"^IMM-WATCH model coverage:", "who": "fyi", "sev": None,
+     "do": "new markets with no fair sit dark (section 4 prices the miss)"},
+    {"kind": "review", "rx": r"^IMM review\b", "who": "review", "sev": None,
+     "do": "this review: its decisions are in the ledger"},
+    {"kind": "bot-shutdown", "rx": r"^IMM shutdown alert$", "who": "fyi", "sev": None,
+     "do": "a bot stop: every deploy restarts it (section 6 counts the starts)"},
+)
+_EMAIL_ACT_RX = re.compile(r"\b(?:FAILED|DOWN|ERROR|stale|ACTION|needs? (?:you|your)|renew|expired|refused|"
+                           r"out of cash|YOUR CALL)\b", re.I)
+_EMAIL_NOREPLY_RX = re.compile(r"^(?:no-?reply|do-?not-?reply|donotreply|notifications?|notify|alerts?|"
+                               r"mailer(?:-daemon)?|bounces?|news(?:letter)?|info|updates?|support|service|"
+                               r"accounts?|security|calendar-notification|receipts?|billing|marketing|hello|team)\b",
+                               re.I)
+_EMAIL_GH_FAIL_RX = re.compile(r"^\[(?P<repo>[^\]]+)\] Run (?P<what>failed|cancelled|timed out): (?P<wf>.+?) - "
+                               r"(?P<branch>\S+) \((?P<sha>[0-9a-f]{7,40})\)", re.I)
+_EMAIL_SEC_BAD_RX = re.compile(r"\b(?:suspicious|unusual|unrecogni[sz]ed|blocked|locked|suspended|compromised|"
+                               r"unauthori[sz]ed|failed (?:sign|log)|was this you|someone (?:has|tried))\b", re.I)
+_EMAIL_SEC_RX = re.compile(r"\b(?:sign(?:ed)?[- ]?in|log(?:ged)?[- ]?in(?:to)?|login|new device|password|passcode|"
+                           r"verification code|security (?:alert|code|notice)|2-step|two-factor|"
+                           r"successfully accessed)\b", re.I)
+_EMAIL_MONEY_RX = re.compile(r"\b(?:payment|invoice|bill|billing|statement|receipt|renew(?:al|s)?|subscriptions?|"
+                             r"subscribe|price (?:increase|change)|refund|charged?|deposit|withdrawal|tax|1099|w-?9)\b",
+                             re.I)
+_EMAIL_MONEY_HARD_RX = re.compile(r"\b(?:failed|declined|past due|overdue|unpaid|insufficient|returned|"
+                                  r"suspended|on hold)\b", re.I)
+_EMAIL_MONEY_SOFT_RX = re.compile(r"\b(?:expir\w*|price (?:increase|change)|cancel\w*|action (?:required|needed))\b",
+                                  re.I)
+_EMAIL_ACTION_RX = re.compile(r"\b(?:action (?:required|needed)|please (?:confirm|review|sign|complete|update|"
+                              r"verify|respond|reply)|confirm your|verify your|reply (?:needed|requested)|deadline|"
+                              r"due (?:today|tomorrow|by|on)|overdue|final notice|expir(?:es|ing|ed)|"
+                              r"will be (?:closed|suspended|deleted|cancel\w*)|tax document)\b", re.I)
+_IMAP_UID_RX = re.compile(rb"\bUID (\d+)")
+_IMAP_THR_RX = re.compile(rb"\bX-GM-THRID (\d+)")
+_IMAP_DATE_RX = re.compile(rb'\bINTERNALDATE "([^"]+)"')
+_IMAP_MON = {m: i + 1 for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep",
+                                               "Oct", "Nov", "Dec"))}
+
+
+def _imap_list(meta: bytes, key: bytes) -> List[str]:
+    """The parenthesized list after `key` in a FETCH response (X-GM-LABELS, FLAGS): its
+    atoms and quoted strings, a quoted one's backslash escapes undone."""
+    i = meta.find(key + b" (")
+    if i < 0:
+        return []
+    i += len(key) + 2
+    out: List[str] = []
+    n = len(meta)
+    while i < n:
+        c = meta[i:i + 1]
+        if c == b")":
+            break
+        if c == b" ":
+            i += 1
+        elif c == b'"':
+            j, buf = i + 1, bytearray()
+            while j < n and meta[j:j + 1] != b'"':
+                if meta[j:j + 1] == b"\\" and j + 1 < n:
+                    j += 1
+                buf += meta[j:j + 1]
+                j += 1
+            out.append(buf.decode("utf-8", "replace"))
+            i = j + 1
+        else:
+            j = i
+            while j < n and meta[j:j + 1] not in (b" ", b")"):
+                j += 1
+            out.append(meta[i:j].decode("utf-8", "replace"))
+            i = j
+    return out
+
+
+def _imap_date(meta: bytes) -> Optional[float]:
+    """INTERNALDATE ("05-Dec-2026 23:45:01 +0000": when Gmail received it) as epoch seconds."""
+    m = _IMAP_DATE_RX.search(meta)
+    if not m:
+        return None
+    try:
+        d, mon, rest = m.group(1).decode("ascii", "replace").strip().split("-", 2)
+        y, hms, tz = rest.split()
+        hh, mi, ss = (int(x) for x in hms.split(":"))
+        off = (-1 if tz.startswith("-") else 1) * (int(tz[1:3]) * 3600 + int(tz[3:5]) * 60)
+        return datetime(int(y), _IMAP_MON[mon], int(d), hh, mi, ss,
+                        tzinfo=timezone(timedelta(seconds=off))).timestamp()
+    except (ValueError, KeyError, IndexError):
+        return None
+
+
+def _mail_hdr(msg, name: str) -> str:
+    v = msg.get(name)
+    if not v:
+        return ""
+    try:
+        return str(email.header.make_header(email.header.decode_header(str(v))))
+    except Exception:                   # noqa: BLE001 -- a malformed header is kept as it came
+        return str(v)
+
+
+def _mail_row(meta: bytes, raw: bytes, me: str, cats: Dict[str, set]) -> Optional[dict]:
+    """One message as the section keeps it. The account's address never leaves this function."""
+    m = _IMAP_UID_RX.search(meta)
+    if not m:
+        return None
+    uid = m.group(1)
+    msg = email.message_from_bytes(raw or b"")
+    labels = set(_imap_list(meta, b"X-GM-LABELS"))
+    flags = set(_imap_list(meta, b"FLAGS"))
+
+    def dom_of(addr: str) -> str:
+        return addr.rsplit("@", 1)[-1] if "@" in addr else ""
+
+    fr = [(n, a.lower()) for n, a in email.utils.getaddresses([_mail_hdr(msg, "From")]) if a]
+    name, addr = fr[0] if fr else ("", "")
+    to = [a.lower() for _, a in email.utils.getaddresses([_mail_hdr(msg, "To"), _mail_hdr(msg, "Cc")]) if a]
+    is_self, dom = addr == me, dom_of(addr)
+    phone = dom in EMAIL_PHONE_DOMAINS
+    prec = _mail_hdr(msg, "Precedence").strip().lower()
+    auto = _mail_hdr(msg, "Auto-Submitted").strip().lower()
+    t = _IMAP_THR_RX.search(meta)
+    return {"uid": uid.decode(), "thr": t.group(1).decode() if t else "", "ts": _imap_date(meta),
+            "self": is_self, "from_dom": "self" if is_self else ("phone" if phone else dom),
+            "from_name": "" if (is_self or phone) else _one_line(name, 40),
+            "noreply": bool(_EMAIL_NOREPLY_RX.match(addr.split("@", 1)[0])) if addr else True,
+            "to_self": any(a == me for a in to),
+            "to_phone": any(dom_of(a) in EMAIL_PHONE_DOMAINS for a in to),
+            "to_other": any(a != me and dom_of(a) not in EMAIL_PHONE_DOMAINS for a in to),
+            "subject": _one_line(_mail_hdr(msg, "Subject"), 200),
+            "inbox": "\\Inbox" in labels, "sent": "\\Sent" in labels, "starred": "\\Starred" in labels,
+            "seen": "\\Seen" in flags, "cat": next((c for c in EMAIL_CATS if uid in cats.get(c, ())), ""),
+            "list": bool(msg.get("List-Id") or msg.get("List-Unsubscribe")),
+            "bulk": prec in ("bulk", "list", "junk"), "auto": bool(auto) and auto != "no",
+            "gh": _one_line(_mail_hdr(msg, "X-GitHub-Reason"), 40)}
+
+
+def _imap_rows(M, uids: List[bytes], me: str, cats: Dict[str, set]) -> List[dict]:
+    out: List[dict] = []
+    what = f"(X-GM-THRID X-GM-LABELS FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS ({EMAIL_HDRS})])"
+    for i in range(0, len(uids), EMAIL_CHUNK):
+        typ, data = M.uid("FETCH", b",".join(uids[i:i + EMAIL_CHUNK]).decode(), what)
+        if typ != "OK":
+            raise RuntimeError(f"FETCH refused ({typ})")
+        items = list(data or [])
+        for k, part in enumerate(items):
+            if not (isinstance(part, tuple) and len(part) >= 2):
+                continue
+            meta = part[0]
+            nxt = items[k + 1] if k + 1 < len(items) else b""
+            if isinstance(nxt, bytes) and nxt.strip() not in (b"", b")"):
+                meta = meta + b" " + nxt          # attributes Gmail put after the header literal
+            r = _mail_row(meta, part[1], me, cats)
+            if r:
+                out.append(r)
+    return out
+
+
+def imap_fetch(s: float, e: float, now: float) -> dict:
+    """Read-only: every message in All Mail received since s (the ET day and what came after
+    it, up to the pack) as header rows, and the account's own sent mail since s (to see
+    replies). The address is never returned. Tests never reach this (imm_test_sandbox refuses
+    the IMAP connection, and test_imm_review's Base replaces it)."""
+    import imaplib
+    import sms_alert                 # setting(): the env, else HKCU\Environment
+    user, pw = sms_alert.setting("ALERT_EMAIL_FROM"), sms_alert.setting("ALERT_EMAIL_PASSWORD")
+    if not user or not pw:
+        raise RuntimeError("ALERT_EMAIL_FROM / ALERT_EMAIL_PASSWORD are not set: the inbox was not read")
+    me = user.strip().lower()
+    M = imaplib.IMAP4_SSL(EMAIL_HOST, EMAIL_PORT, timeout=EMAIL_TIMEOUT_S)
+    try:
+        M.login(user, pw)
+        typ, _ = M.select(EMAIL_FOLDER, readonly=True)          # read-only: nothing is marked read
+        if typ != "OK":
+            raise RuntimeError(f"{EMAIL_FOLDER} could not be opened read-only ({typ})")
+
+        def search(q: str) -> List[bytes]:
+            typ, data = M.uid("SEARCH", "X-GM-RAW", '"' + q + '"')
+            if typ != "OK":
+                raise RuntimeError(f"search refused ({typ}): {q}")
+            return (data[0] or b"").split() if data else []
+
+        since = f"after:{int(s)}"
+        uids = search(since)
+        cats = {c: set(search(f"category:{c} {since}")) for c in EMAIL_CATS}
+        sent_uids = search(f"in:sent {since}")
+        rows = _imap_rows(M, uids[-EMAIL_MAX_MSGS:], me, cats)
+        sent = [r for r in _imap_rows(M, sent_uids[-EMAIL_MAX_MSGS:], me, {}) if r["self"]]
+        return {"rows": rows, "sent": sent, "capped": len(uids) > EMAIL_MAX_MSGS}
+    finally:
+        try:
+            M.logout()
+        except Exception:                 # noqa: BLE001 -- the read is done, or already failed
+            pass
+
+
+def _email_probe(probe: str, sub, s: float, ev: Optional[dict]) -> Tuple[str, str]:
+    """("open" | "closed" | "waiting" | "", what it shows): the state behind one of the box's
+    alerts, read when the pack is built. "waiting": open, but nobody can act until someone
+    else does (a release date its publisher has not posted)."""
+    try:
+        if probe == "remote_control":
+            rc = ((ev or {}).get("system") or {}).get("remote_control") or remote_control_status()
+            if rc.get("login") == "dead":
+                return "open", (f"the Remote Control login is DEAD, {rc.get('hours', '?')}h now "
+                                f"(since {rc.get('since')} ET)")
+            if rc.get("login") == "ok":
+                return "closed", f"the Remote Control login is ok again (since {rc.get('since')} ET)"
+            return "", "no Remote Control verdict in its check logs"
+        if probe == "shard_cash":
+            st = _load_json(os.path.join(STATUS_DIR, "imm_health_alert_state.json"), None)
+            if not isinstance(st, dict) or not isinstance(st.get("shard_cash"), dict):
+                return "", "no shard-cash state in imm_health_alert_state.json"
+            k = "?" if sub is None else str(sub)
+            al = (st["shard_cash"].get("alerts") or {}).get(k)
+            if al:
+                return "open", (f"the health alert still holds shard {k} open, since "
+                                f"{str((al or {}).get('since') or '?')[:16].replace('T', ' ')}Z")
+            # (a shard Jack retired closes its alert too: IMM_SHARD_CASH_RETIRED, 12/06)
+            return "closed", (f"the health alert holds nothing open for shard {k}: it is back over "
+                              f"its floor, or retired")
+        if probe == "release_cal":
+            st = _load_json(os.path.join(STATUS_DIR, "family_watch_state.json"), None)
+            rc = st.get("release_cal") if isinstance(st, dict) else None
+            if not isinstance(rc, dict):
+                return "", "no release-calendar state in family_watch_state.json"
+            # reports only ("new:" series notices are sent once and remembered for good), and
+            # not the closed ones the watch keeps against a flap (R-261124-18, 12/06)
+            items = {str(k)[4:]: v for k, v in (rc.get("items") or {}).items()
+                     if str(k).startswith("src:") and not (isinstance(v, dict) and v.get("closed"))}
+            if items:
+                names = sorted(items)
+                listed = ", ".join(names[:5]) + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+                wait = [n for n in names if isinstance(items[n], dict) and items[n].get("waiting")]
+                if len(wait) == len(names):
+                    return "waiting", (f"{len(names)} report(s) with no upcoming date, each waiting on its "
+                                       f"publisher (checked, none posted): {listed}; the alert re-sends monthly")
+                return "open", (f"{len(names)} report(s) still have no upcoming date: {listed}"
+                                + (f" ({len(wait)} of them waiting on a publisher)" if wait else ""))
+            return "closed", "every report has an upcoming date now"
+        if probe == "overrides":
+            # each run's action lines are what was NEW in that run, so a quiet run later clears
+            # nothing: this only shows what the day's runs asked for
+            runs = _load_json(os.path.join(STATUS_DIR, "overrides_last_runs.json"), None)
+            asks = []
+            for r in runs if isinstance(runs, list) else []:
+                ts = _ts_of((r or {}).get("ts")) if isinstance(r, dict) else None
+                act = [str(x).strip() for x in (r.get("action_lines") or [])] if isinstance(r, dict) else []
+                act = [x for x in act if x]
+                if ts is not None and ts >= s and act:
+                    asks.append(f"{et_str(ts, '%H:%M')} {_one_line(act[0], 110)} ({len(act)} lines)")
+            return "", ("the day's runs asked: " + "; ".join(asks[:3])) if asks else ""
+    except Exception as e:              # noqa: BLE001 -- a state that cannot be read leaves the alert open
+        return "", f"its state could not be read: {type(e).__name__}: {e}"[:200]
+    return "", ""
+
+
+def _box_entry(subject: str) -> Tuple[Optional[dict], Optional[str]]:
+    for ent in EMAIL_BOX_KINDS:
+        m = re.search(ent["rx"], subject, re.I)
+        if m:
+            return ent, next((g for g in m.groups() if g), None)
+    return None, None
+
+
+def _norm_subject(s: str) -> str:
+    """An alert's subject with its numbers taken out, so its repeats group together."""
+    s = re.sub(r"\d[\d,.:/-]*%?", "#", s or "")
+    return re.sub(r"\s+", " ", s).strip()[:90]
+
+
+def _span(ts: List[float]) -> str:
+    if not ts:
+        return "?"
+    a, b = et_str(min(ts), "%H:%M"), et_str(max(ts), "%H:%M")
+    return a if a == b else f"{a}-{b}"
+
+
+_EMAIL_WHO = {"you": "you only", "fix": "a fix (any session)", "decide": "your call", "check": "read it"}
+
+
+def _box_alerts(rows: List[dict], s: float, e: float, now: float, ev: Optional[dict]) -> List[dict]:
+    """The box's own alerts (from the account to itself, with a subject), grouped by kind."""
+    groups: Dict[str, dict] = {}
+    for r in sorted(rows, key=lambda x: x["ts"]):
+        if not (r["self"] and r["to_self"] and r["subject"]):
+            continue
+        ent, sub = _box_entry(r["subject"])
+        if ent:
+            key = ent["kind"] + ("" if ent["kind"] != "shard-cash" else f"-{sub if sub is not None else 'unknown'}")
+        else:
+            key = "~" + _norm_subject(r["subject"])
+        g = groups.setdefault(key, {"key": key, "ent": ent, "sub": sub, "ts": [], "n": 0, "n_after": 0,
+                                    "inbox": 0, "unread": 0, "subject": r["subject"]})
+        g["ts"].append(r["ts"])
+        g["n_after" if r["ts"] >= e else "n"] += 1
+        g["inbox"] += bool(r["inbox"])
+        g["unread"] += not r["seen"]
+        g["subject"] = r["subject"]                      # the latest
+    out = []
+    for g in groups.values():
+        ent = g.pop("ent") or {}
+        ts = g.pop("ts")
+        if ent:
+            who, sev, do, probe = ent["who"], ent.get("sev"), ent.get("do", ""), ent.get("probe")
+        elif _EMAIL_ACT_RX.search(g["subject"]):
+            who, sev, do, probe = "check", "P3", "read it: no rule here knows this alert yet", None
+        else:
+            who, sev, do, probe = "fyi", None, "", None
+        gaps = [b - a for a, b in zip(ts, ts[1:])]
+        gap = statistics.median(gaps) if gaps else None
+        quiet = bool(gap) and (now - ts[-1]) > max(EMAIL_QUIET_MULT * gap, EMAIL_QUIET_MIN_H * 3600)
+        st, note = _email_probe(probe, g["sub"], s, ev) if probe else ("", "")
+        if sev is None:
+            status, open_ = "report", False
+        elif st == "open":
+            status, open_ = "open: " + note, True
+        elif st == "closed":
+            status, open_ = "cleared: " + note, False
+        elif st == "waiting":
+            status, open_ = "waiting: " + note, False
+        elif who == "decide":
+            status, open_ = "asked; nothing records an answer" + (f" ({note})" if note else ""), True
+        elif g["n_after"]:
+            status, open_ = f"still firing: sent again at {et_str(ts[-1], '%H:%M')} ET, after the day", True
+        elif quiet:
+            status, open_ = (f"went quiet: last sent {et_str(ts[-1], '%H:%M')} ET, its usual gap "
+                             f"{gap / 3600.0:.1f}h"), False
+        else:
+            status, open_ = ("sent once" if len(ts) == 1 else
+                             f"not due again yet (usual gap {(gap or 0) / 3600.0:.1f}h)"), True
+            if note:
+                status += f"; {note}"
+        title = ent.get("kind") if ent else g["key"][1:]
+        fp = ent.get("fp") or (f"email:{g['key']}" if ent else "email:alert-" + _slug(g["key"][1:])[:50])
+        out.append(dict(g, kind=title, who=who, sev=sev, do=do, open=open_, status=status, fp=fp,
+                        first=ts[0], last=ts[-1], gap_h=None if gap is None else round(gap / 3600.0, 2)))
+    order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    out.sort(key=lambda x: (not x["open"], order.get(x["sev"] or "", 9), -(x["n"] + x["n_after"])))
+    return out
+
+
+def _ext_class(r: dict) -> Tuple[str, str, Optional[str]]:
+    """(group, what it is, severity if it is still waiting) of one message from outside."""
+    subj, dom = r["subject"], r["from_dom"]
+    if dom == "phone":
+        return "text-in", "texts from your phone (the sms inbox answers them)", None
+    if dom == "github.com" or dom.endswith(".github.com"):
+        if _EMAIL_GH_FAIL_RX.match(subj):
+            return "gh-fail", "a GitHub workflow run failed", "P2"
+        if r.get("gh") == "security_alert" or re.search(r"\bsecurity\b|vulnerab|dependabot", subj, re.I):
+            return "github", "a GitHub security alert", "P2"
+        if r.get("gh") in ("review_requested", "mention", "team_mention", "assign"):
+            return "github", "GitHub asks for you", "P3"
+        return "github-fyi", "GitHub", None
+    if dom == "kalshi.com" or dom.endswith(".kalshi.com"):
+        if re.match(r"(?:Bought|Sold)\b", subj):
+            return "kalshi-trade", "Kalshi trade confirmations", None
+        if _EMAIL_SEC_BAD_RX.search(subj) or _EMAIL_MONEY_HARD_RX.search(subj) or _EMAIL_ACTION_RX.search(subj):
+            return "kalshi", "a Kalshi notice that asks for something", "P2"
+        return "kalshi-fyi", "Kalshi notices", None
+    if r["cat"] in ("promotions", "social", "forums"):
+        return "bulk", "newsletters and promotions", None
+    if (dom == "google.com" or dom.endswith(".google.com")) and re.match(r"(?:Updated )?Invitation:", subj, re.I):
+        return "invite", "a calendar invitation (RSVP)", "P3"
+    if (dom == "google.com" or dom.endswith(".google.com")) and subj.startswith("Notification:"):
+        return "calendar", "calendar reminders", None
+    # a mailing list before the word rules: a newsletter titled "Who blocked the bill?" is not
+    # a security warning (a bank's or exchange's own alerts carry no list headers)
+    if r["list"] or r["bulk"]:
+        return "bulk", "newsletters and promotions", None
+    if _EMAIL_SEC_BAD_RX.search(subj):
+        return "security", "a security warning", "P1"
+    if _EMAIL_SEC_RX.search(subj):
+        return "signin", "sign-in notices (act only if one was not you)", None
+    if _EMAIL_MONEY_RX.search(subj) or _EMAIL_MONEY_HARD_RX.search(subj):
+        if _EMAIL_MONEY_HARD_RX.search(subj):
+            return "money", "a payment problem", "P2"
+        if _EMAIL_MONEY_SOFT_RX.search(subj):
+            return "money", "a billing change", "P3"
+        return "money-fyi", "receipts and statements", None
+    if _EMAIL_ACTION_RX.search(subj):
+        return "action", "it asks for something", "P2"
+    if r["noreply"] or r["auto"] or r["cat"] == "updates":
+        return "notice", "automated notices", None
+    return "direct", "from a person, not answered", "P3"
+
+
+def _ext_mail(rows: List[dict], sent: List[dict], s: float, e: float) -> Tuple[List[dict], dict, List[dict]]:
+    """Mail from outside: (items that may still need action, FYI counts, workflow failures)."""
+    replies: Dict[str, List[float]] = defaultdict(list)      # thread -> when you wrote to someone in it
+    for r in sent:
+        if r["self"] and r["to_other"] and r.get("ts") is not None:
+            replies[r["thr"]].append(r["ts"])
+    threads: Dict[str, dict] = {}
+    fyi: Dict[str, Counter] = defaultdict(Counter)
+    fails: Dict[Tuple[str, str], dict] = {}
+    for r in sorted(rows, key=lambda x: x["ts"]):
+        if r["self"]:
+            continue
+        grp, what, sev = _ext_class(r)
+        who = r["from_name"] or r["from_dom"] or "?"
+        if grp == "gh-fail":
+            m = _EMAIL_GH_FAIL_RX.match(r["subject"])
+            f = fails.setdefault((m.group("wf"), m.group("branch")),
+                                 {"wf": m.group("wf"), "branch": m.group("branch"), "repo": m.group("repo"),
+                                  "runs": [], "n": 0, "n_after": 0})
+            f["runs"].append(f"{et_str(r['ts'], '%m-%d %H:%M')} {m.group('what').lower()} ({m.group('sha')[:7]})")
+            f["n_after" if r["ts"] >= e else "n"] += 1
+            continue
+        if sev is None:
+            if r["ts"] < e:
+                fyi[grp][r["from_name"] or r["from_dom"] or "?"] += 1
+            continue
+        t = threads.setdefault(r["thr"] or r["uid"], {"thr": r["thr"] or r["uid"], "group": grp, "what": what,
+                                                    "sev": sev, "from": who, "subject": r["subject"],
+                                                    "ts": [], "inbox": False, "seen": True})
+        t["ts"].append(r["ts"])
+        t["inbox"] = t["inbox"] or r["inbox"]
+        t["seen"] = t["seen"] and r["seen"]
+    items = []
+    for t in threads.values():
+        if min(t["ts"]) >= e:
+            continue                                   # tomorrow's mail is tomorrow's review
+        replied = any(x > min(t["ts"]) for x in replies.get(t["thr"], []))
+        t["replied"] = replied
+        t["open"] = t["inbox"] and not replied
+        t["state"] = ("answered" if replied else
+                      ("unread in the inbox" if not t["seen"] else "read, still in the inbox") if t["inbox"]
+                      else "archived")
+        items.append(t)
+    order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    items.sort(key=lambda x: (not x["open"], order.get(x["sev"], 9), min(x["ts"])))
+    return items, {k: dict(v) for k, v in fyi.items()}, list(fails.values())
+
+
+def _with_deadline(fn, secs: float, *a):
+    """fn(*a) on a daemon thread: its result, its exception, or TimeoutError after `secs`
+    (the socket timeout bounds each read, not a server that trickles; the thread is left behind)."""
+    out: dict = {}
+
+    def run():
+        try:
+            out["v"] = fn(*a)
+        except BaseException as x:      # noqa: BLE001 -- handed back to the caller
+            out["e"] = x
+    t = threading.Thread(target=run, name="imm-review-email", daemon=True)
+    t.start()
+    t.join(secs)
+    if t.is_alive():
+        raise TimeoutError(f"the inbox read took over {secs:g} s and was given up")
+    if "e" in out:
+        raise out["e"]
+    return out.get("v")
+
+
+def sec_email(day: date, ev: Optional[dict] = None, fetch=None, now: Optional[float] = None) -> dict:
+    s, e = et_bounds(day)
+    now = time.time() if now is None else now
+    try:
+        got = _with_deadline(fetch or imap_fetch, EMAIL_DEADLINE_S, s, e, now) or {}
+    except Exception as x:              # noqa: BLE001 -- reported without the account's address
+        raise RuntimeError(_EMAIL.sub("<account>", f"{type(x).__name__}: {x}")[:300]) from None
+    rows = [r for r in got.get("rows") or [] if r.get("ts") is not None and s <= r["ts"] <= now]
+    day_rows = [r for r in rows if r["ts"] < e]
+    box = _box_alerts(rows, s, e, now, ev)
+    ext, fyi, fails = _ext_mail(rows, got.get("sent") or [], s, e)
+    needs: List[dict] = []
+    for b in box:
+        if not (b["open"] and b["sev"]):
+            continue
+        sent_txt = f"{b['n']}" + (f" (+{b['n_after']} after)" if b["n_after"] else "")
+        needs.append({"fp": b["fp"], "sev": b["sev"], "src": "box", "what": b["subject"], "sent": sent_txt,
+                      "when": _span([b["first"], b["last"]]), "status": b["status"],
+                      "who": _EMAIL_WHO.get(b["who"], b["who"]), "do": b["do"],
+                      "title": f"Email: the box's \"{_one_line(b['subject'], 80)}\" still needs action",
+                      "detail": (f"The box sent it {sent_txt} time(s), {_span([b['first'], b['last']])} ET; "
+                                 f"{b['status']}. Who acts: {_EMAIL_WHO.get(b['who'], b['who'])}. "
+                                 f"To do: {b['do']}."),
+                      "evidence": [f"in the inbox {b['inbox']}, unread {b['unread']} of {b['n'] + b['n_after']}"]})
+    for f in fails:
+        if f["n"] + f["n_after"] < 1:
+            continue
+        main = f["branch"] in ("main", "master")
+        if not (f["n_after"] or f["n"] >= EMAIL_GH_REPEAT):
+            continue
+        needs.append({"fp": "email:gh-failing-" + _slug(f["wf"])[:40], "sev": "P2" if main else "P3",
+                      "src": "github", "what": f"GitHub workflow \"{f['wf']}\" failing on {f['branch']}",
+                      "sent": f"{f['n']}" + (f" (+{f['n_after']} after)" if f["n_after"] else ""),
+                      "when": ", ".join(x.split(" ")[1] for x in f["runs"][:4]),
+                      "status": f"failed {f['n'] + f['n_after']}x; GitHub mails failures only, so a later "
+                                "success would not show here",
+                      "who": "a fix (any session)",
+                      "do": f"read the run (`gh run list --workflow \"{f['wf']}\" -L 5`), then fix or disable it",
+                      "title": f"Email: GitHub workflow \"{f['wf']}\" failed {f['n'] + f['n_after']}x on {f['branch']}",
+                      "detail": (f"{f['repo']}: " + "; ".join(f["runs"][:6]) + ". GitHub emails only failures: "
+                                 "check its latest run before calling it fixed."),
+                      "evidence": f["runs"][:6]})
+    for t in ext:
+        if not t["open"]:
+            continue
+        needs.append({"fp": f"email:thr-{t['thr']}", "sev": t["sev"], "src": "mail",
+                      "what": f"{t['from']}: {t['subject']}", "sent": str(len(t["ts"])),
+                      "when": _span(t["ts"]), "status": f"{t['what']}; {t['state']}, no reply from you",
+                      "who": "you", "do": "answer it, act on it, or archive it",
+                      "title": f"Email from {_one_line(t['from'], 40)}: {_one_line(t['subject'], 90)}",
+                      "detail": (f"{t['what'].capitalize()}, received {_span(t['ts'])} ET; {t['state']}, "
+                                 "with no reply from you. Archive it once it is handled."),
+                      "evidence": []})
+    order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
+    needs.sort(key=lambda x: (order.get(x["sev"], 9), {"box": 0, "github": 1, "mail": 2}[x["src"]]))
+    box_day = [r for r in day_rows if r["self"] and r["to_self"] and r["subject"]]
+    return {"now": now, "window": [s, e], "capped": bool(got.get("capped")),
+            "read": {"day": len(day_rows), "after": len(rows) - len(day_rows), "sent": len(got.get("sent") or [])},
+            "inbox": sum(1 for r in day_rows if r["inbox"]), "unread": sum(1 for r in day_rows if not r["seen"]),
+            "box_n": len(box_day), "ext_n": sum(1 for r in day_rows if not r["self"]),
+            "box_out_unread": sum(1 for r in box_day if not r["inbox"] and not r["seen"]),
+            "texts_out": sum(1 for r in day_rows if r["self"] and r["to_phone"] and not r["to_other"]
+                             and not r["to_self"]),
+            "texts_in": sum(1 for r in day_rows if r["from_dom"] == "phone"),
+            "you_sent": sum(1 for r in day_rows if r["self"] and r["to_other"]),
+            "notes": sum(1 for r in day_rows if r["self"] and r["to_self"] and not r["subject"]),
+            "box": box, "ext": ext, "fyi": fyi, "gh_fails": fails, "needs": needs}
+
+
+def email_flags(day: date, em: Optional[dict]) -> List[dict]:
+    """Section 6c's flags: each email that still needs action, under a fingerprint that stays
+    the same while it stays open; a pass that could not read the inbox is a flag of its own."""
+    if em is None:
+        return []
+    if em.get("error"):
+        return [_flag("ops:email-pass-failed", "ops", "P2", "The day's email could not be read",
+                      f"Section 6c read nothing ({_one_line(em['error'], 200)}), so no email that still needs "
+                      "action is flagged today. Find why (the account's app password, IMAP, Gmail).",
+                      [_one_line(em.get("trace"), 300)] if em.get("trace") else [])]
+    needs = em.get("needs") or []
+    out = [_flag(x["fp"], "ops", x["sev"], x["title"], x["detail"], list(x.get("evidence") or []))
+           for x in needs[:EMAIL_FLAGS_MAX]]
+    if len(needs) > EMAIL_FLAGS_MAX and out:
+        out[-1]["evidence"] = (out[-1]["evidence"] + [f"and {len(needs) - EMAIL_FLAGS_MAX} more in section 6c"])[:6]
+    return out
+
+
+# The weekly clock-shift test sweep (clock_sweep/sweep.py, 2026-12-06).
+# It runs every test module by name with the box's clock moved +7, +14 and +35 days,
+# and writes moat/clock_sweep.json. These are section 0 flags:
+# - a date bomb it confirmed: a test that passes today and fails once the date moves;
+# - tests red on main today, from a plain run;
+# - a sweep that stopped or went stale.
+# With no report there is no flag: the weekly task waits on Jack's yes.
+# IMM_REVIEW_CLOCK_SWEEP=0 turns it off.
+CLOCK_SWEEP_FILE = "clock_sweep.json"
+CLOCK_SWEEP_STALE_DAYS = 9          # weekly, plus two days' slack
+CLOCK_BOMB_P1_DAYS = 7              # a bomb that trips within this many days (or has tripped) is P1
+_CLOCK_SWEEP_HOW = ("Run it by hand with `python -m clock_sweep.sweep run` (task \"KL clock-sweep\", "
+                    "Sundays 22:00 ET, register_clock_sweep.ps1); its last report: "
+                    "`python -m clock_sweep.sweep show`")
+
+
+def _utc_ts(v) -> Optional[float]:
+    try:
+        return datetime.strptime(str(v), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def clock_sweep_flags(day: date, rep: Optional[dict] = None, now: Optional[float] = None) -> List[dict]:
+    """Section 0 flags from the last clock-shift sweep's report (moat/clock_sweep.json)."""
+    if os.environ.get("IMM_REVIEW_CLOCK_SWEEP", "1").strip() == "0":
+        return []
+    if rep is None:
+        rep = _load_json(os.path.join(MOAT_DIR, CLOCK_SWEEP_FILE), None)
+    if not isinstance(rep, dict) or not rep.get("run_id"):
+        return []
+    now = time.time() if now is None else now
+    run = str(rep.get("run_id"))[:8]
+    sha = str(rep.get("sha") or "")[:10]
+    out: List[dict] = []
+    ended = _utc_ts(rep.get("ended_at"))
+    age = (now - ended) / 86400.0 if ended else None
+    if age is None or age > CLOCK_SWEEP_STALE_DAYS:
+        out.append(_flag("ops:clock-sweep-stale", "ops", "P2",
+                         "The weekly clock-shift test sweep has not finished in "
+                         + (f"{age:.0f} days" if age is not None else "any readable run"),
+                         "It runs every test module by name with the box's clock moved +7, +14 and +35 days, so a "
+                         "date bomb shows a week or more before it goes red. Check the task (is it registered? "
+                         "its last result) and run-logs\\clock-sweep\\sweep-task.log. " + _CLOCK_SWEEP_HOW + ".",
+                         [f"last report: run {rep.get('run_id')} ended {rep.get('ended_at')} ({rep.get('status')})"]))
+    elif rep.get("status") != "complete":
+        err = str(rep.get("error") or "").strip().splitlines()
+        why = rep.get("stop_reason") or (_one_line(err[-1], 160) if err else "no reason recorded")
+        out.append(_flag(f"ops:clock-sweep-{_slug(str(rep.get('status')))}-{run}", "ops", "P2",
+                         f"The clock-shift test sweep of {run} {rep.get('status')}: {why}",
+                         f"{rep.get('modules_done', 0)} of {rep.get('modules_total', 0)} test modules ran. A stop "
+                         "between runs is the STOP file (run-logs\\clock-sweep\\STOP), free RAM under the floor for "
+                         "30 min, or another test_incentive_mm run for an hour; a failure's error is in the report. "
+                         + _CLOCK_SWEEP_HOW + ".",
+                         [rep.get("summary") or ""]))
+    for b in rep.get("bombs") or []:
+        tid = str(b.get("test") or "?")
+        by = _utc_ts(b.get("trips_by"))
+        days = (by - now) / 86400.0 if by is not None else None
+        sev = "P1" if days is None or days <= CLOCK_BOMB_P1_DAYS else "P2"
+        when = f"between {str(b.get('trips_after') or '?')[:16]} and {str(b.get('trips_by') or '?')[:16]} UTC"
+        title = f"Date bomb: {tid} " + (f"is red now (it tripped {when})" if days is not None and days <= 0
+                                        else f"goes red {when}")
+        fails = ", ".join(f"+{_f(s):g}d" for s in (b.get("fails_at") or [b.get("first_fail_shift")]))
+        out.append(_flag(f"tests:clock-bomb-{_slug(tid)[:40]}-{hashlib.sha1(tid.encode()).hexdigest()[:6]}",
+                         "bug", sev, title,
+                         f"It passes at today's date and fails once the box's clock moves past a date its test or "
+                         f"code holds; the clock-shift sweep saw it fail twice (run {rep.get('run_id')} at {sha}). "
+                         "If the code is right, pin the test's clock (test_incentive_mm's pin_imm_clock); if it "
+                         "breaks as time passes, fix the code. Re-check: `python -m clock_sweep.sweep bisect "
+                         f"{tid} {_f(b.get('last_pass_shift')):g} {_f(b.get('first_fail_shift'), 35.0):g}`.",
+                         [x for x in (_one_line(b.get("detail") or "", 200),
+                                      f"passes at +{_f(b.get('last_pass_shift')):g}d; fails at {fails}") if x]))
+    red = rep.get("red_today") or []
+    if red:
+        out.append(_flag(f"tests:red-on-main-{run}", "bug", "P2",
+                         f"{len(red)} test(s) fail on main at today's date (the clock-shift sweep's plain runs, {run})",
+                         "A plain run (no harness, today's date) fails these, so they block any commit gated on "
+                         "their module's exit code. Each needs an owner: fix it, or name the commit that broke it.",
+                         [_one_line(f"{x.get('test')}: {x.get('detail') or ''}", 200) for x in red]))
+    return out
+
+
 def sec_flags(day: date, ev: dict) -> dict:
     sy = ev.get("system") or {}
     raw = sy.get("incidents_raw") or {}
@@ -7269,6 +8296,18 @@ def sec_flags(day: date, ev: dict) -> dict:
     flags += memory_incident_flags(day, memory_notes(day))
     flags += code_flags(sy.get("git") or {})
     flags += book_flags(day, ev)           # section 1b: the tie-out, unmapped strategy keys, dark strategies
+    flags += limits_audit_flags(day, ev.get("limits_audit") or {}, sy.get("tasks") or {})   # 6b
+    try:                                             # 6c: each email that still needs action
+        flags += email_flags(day, ev.get("email"))
+    except Exception as x:              # noqa: BLE001 -- one bad pass never costs section 0 its other flags
+        flags.append(_flag("ops:email-pass-failed", "ops", "P2", "The day's email flags failed to build",
+                           _EMAIL.sub("<account>", f"{type(x).__name__}: {x}")[:300], []))
+    try:                                             # the weekly clock-shift test sweep
+        flags += clock_sweep_flags(day)
+    except Exception as x:              # noqa: BLE001
+        flags.append(_flag("ops:clock-sweep-read-failed", "ops", "P2",
+                           "The clock-shift sweep's report could not be read",
+                           f"{type(x).__name__}: {x}"[:300], []))
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     flags.sort(key=lambda f: (order.get(f["severity"], 9), f["kind"] != "incident"))
     return {"flags": flags, "fixture_hits": hits, "incident_lines": len(lines),
@@ -7285,8 +8324,8 @@ def _ev_flags(ev: dict, a) -> None:
         return
     flags = fl.get("flags") or []
     if not flags:
-        a("None: no switch flip, HALT file, wave-list collapse, test rows in the live sinks, incident note or "
-          "uncommitted code.")
+        a("None: no switch flip, HALT file, wave-list collapse, test rows in the live sinks, incident note, "
+          "uncommitted code or clock-shift sweep finding.")
         return
     a("Every flag below gets a finding in findings.json under EXACTLY its fingerprint (an FYI, a decision, or a "
       "closure saying why it is not one). The email lists every flag and marks the ones the review did not raise.")
@@ -7304,6 +8343,926 @@ def _ev_flags(ev: dict, a) -> None:
             a(f"| {r['path']} | {r['kind']} | +{r['add']}/-{r['del']} | {age} |")
         if uc.get("n", 0) > 40:
             a(f"| and {uc['n'] - 40} more | | | |")
+
+
+def _ev_limits_audit(ev: dict, a) -> None:
+    # 6b. the independent limits audit (sec_limits_audit; its flags are in section 0)
+    la = ev.get("limits_audit")
+    if la is None:
+        return
+    a("\n## 6b. Limits audit (imm_limits_audit.py: read-only, outside the bot, every 5 min)")
+    if la.get("error"):
+        a(f"- ERROR: {la['error']}")
+        return
+    if not la.get("live"):
+        a("Not live: no rows or state in run-logs/incentive-mm/limits_audit.")
+        return
+    a("It emails a breach it sees on two runs 2+ min apart, and 6 failed runs in a row, when they happen. "
+      "This is the record, and the one thing it cannot email: that it stopped (flag ops:limits-audit-stopped). "
+      "Task exits: 0 clean, 1 a confirmed breach open, 3 a failed run, so section 6 lists it as failing while "
+      "either holds.")
+    since, s = la.get("since"), la.get("from")
+    if s is None or la.get("to") is None or la["to"] <= s:
+        a(f"Not running in the day: it went live {et_str(since)} ET.")
+    else:
+        live = " (its go-live)" if since is not None and abs(since - s) < 1 else ""
+        a(f"Runs in the day: {la.get('runs')} of ~{la.get('expected')} expected (every "
+          f"{LIMITS_AUDIT_EVERY_MIN:.0f} min from {et_str(s)} ET{live} to {et_str(la['to'])} ET); "
+          f"ok {la.get('ok')}, failed {la.get('failed')}"
+          + (" (" + "; ".join(f"{k} x{n}" for k, n in (la.get("failed_kinds") or {}).items()) + ")"
+             if la.get("failed_kinds") else "")
+          + f"; longest gap {la.get('longest_gap_min')} min.")
+        for g in la.get("gaps") or []:
+            a(f"- gap {et_str(g['from'])} -> {et_str(g['to'])} ET: {g['min']} min with no run")
+    br = la.get("by_rule") or {}
+    a(f"Breaches: {la.get('breach_keys') or 0} distinct on {la.get('breach_runs') or 0} runs"
+      + (" (breach-runs by rule: " + ", ".join(f"{k} {v}" for k, v in br.items()) + ")" if br else "")
+      + f"; confirmed and emailed: {la.get('confirmed_n') or 0}.")
+    if la.get("breaches"):
+        a("")
+        a("| Breach (rule / ticker / side) | Runs | First ET | Last ET | Detail |")
+        a("|---|---:|---:|---:|---|")
+        for b in la["breaches"]:
+            a(f"| {_cell(b['key'].replace('|', ' / '), 90)} | {b['runs']} | {et_str(b['first'])} | "
+              f"{et_str(b.get('last'))} | {_cell(b.get('detail'), 140)} |")
+        if (la.get("breach_keys") or 0) > len(la["breaches"]):
+            a(f"| and {la['breach_keys'] - len(la['breaches'])} more | | | | |")
+    for c in la.get("confirmed") or []:
+        rcs = "/".join(str(x) for x in c.get("alert_rcs") or []) or "none (no --alert)"
+        a(f"- CONFIRMED {c['key']} at {et_str(c['at'])} ET (email exit {rcs}): {_cell(c.get('detail'), 160)}")
+    for b in la.get("blind_alerts") or []:
+        a(f"- BLIND ALERT at {et_str(b['at'])} ET (email exit {b.get('rc')}): {_cell(b.get('err'), 160)}")
+    if la.get("warn_count") is not None or la.get("warn_peak"):
+        a(f"Warnings (not breaches: a position over a cut cap with only closes resting, and the like): "
+          f"{la.get('warn_count')} at the day's last clean run, peak {la.get('warn_peak')}.")
+        for w in la.get("warns") or []:
+            a(f"- {w.get('ticker')} [{w.get('side')}] {w.get('rule')}: {_cell(w.get('detail'), 120)}")
+    uf = la.get("unwind_full") or {}
+    if uf:
+        a("Wave unwind at full size, as the running bot has it: "
+          + (f"under {_f(uf.get('c')):g}c" if _f(uf.get("c")) > 0 else "off") + f" ({uf.get('how')}).")
+    rt = la.get("retention") or {}
+    if rt:
+        pl = rt.get("last") or {}
+        if not pl:
+            how = "no prune recorded yet"
+        elif not pl.get("keep_days"):
+            how = f"pruning OFF (keep everything; set {pl.get('day')})"
+        else:
+            how = (f"kept {pl['keep_days']} days, pruned once a UTC day; last prune {pl.get('day')}: deleted "
+                   f"{len(pl.get('deleted') or [])} file(s), {int(_f(pl.get('bytes'))):,} bytes"
+                   + (f", {len(pl['errors'])} FAILED" if pl.get("errors") else ""))
+        a(f"Retention: {rt.get('files')} day files on file ({rt.get('mb')} MB), oldest {rt.get('oldest_day')}; {how}.")
+        for x in rt.get("pruned_in_day") or []:
+            if x.get("action") == "delete":
+                a(f"- pruned {x.get('file')}: {x.get('rows')} rows, {x.get('confirmed_n')} breach(es) confirmed "
+                  f"that day, {int(_f(x.get('bytes'))):,} bytes (its summary stays in limits_audit/pruned.jsonl)")
+            else:
+                a(f"- prune {x.get('action')} {x.get('file')}: {_cell(x.get('err'), 160)}")
+    oc = la.get("open_confirmed_now") or []
+    a(f"Now ({et_str(la.get('now'))} ET, when this pack was built): last run "
+      + (f"{la['last_run_ago_min']:.0f} min ago ({et_str(la.get('last_run'))} ET)"
+         if la.get("last_run_ago_min") is not None else "never recorded")
+      + (f", last clean run {la['last_ok_ago_min']:.0f} min ago" if la.get("last_ok_ago_min") is not None else "")
+      + f"; failed runs in a row {la.get('fail_streak_now')}; open breaches {la.get('open_now')}, "
+      + f"{len(oc)} of them confirmed" + (":" if oc else "."))
+    for x in oc:
+        a(f"- OPEN {x['key']} since {et_str(x.get('since'))} ET"
+          + ("" if x.get("alerted") else " (NOT emailed yet)") + f": {_cell(x.get('detail'), 160)}")
+
+
+_EMAIL_FYI_NAMES = (("kalshi-trade", "Kalshi trade confirmations"), ("kalshi-fyi", "Kalshi notices"),
+                    ("signin", "sign-in notices (act only if one was not you)"),
+                    ("money-fyi", "receipts and statements"), ("calendar", "calendar reminders"),
+                    ("github-fyi", "GitHub"), ("notice", "automated notices"),
+                    ("text-in", "texts from your phone (the sms inbox answers them)"),
+                    ("bulk", "newsletters and promotions, not itemized"))
+
+
+def _ev_email(ev: dict, a) -> None:
+    # 6c. the day's email (sec_email; its flags are in section 0)
+    em = ev.get("email")
+    if em is None:
+        return
+    a("\n## 6c. Email: what still needs action (the day's inbox)")
+    if em.get("error"):
+        a(f"FAILED: {em['error']}. The inbox was not read, so nothing in it is flagged today "
+          "(flag ops:email-pass-failed).")
+        return
+    rd = em.get("read") or {}
+    a(f"Read {rd.get('day', 0)} messages received in the day and {rd.get('after', 0)} since, up to "
+      f"{et_str(em.get('now'))} ET, in the account the box's alerts go to (your inbox): read-only, headers only, "
+      "nothing marked read." + (f" CAPPED at {EMAIL_MAX_MSGS} messages." if em.get("capped") else ""))
+    a(f"In the day: {em.get('box_n', 0)} alerts from the box ({em.get('box_out_unread', 0)} of them out of the "
+      f"inbox unread), {em.get('ext_n', 0)} messages from outside, "
+      f"{em.get('texts_out', 0)} texts to your phone, {em.get('texts_in', 0)} from it, {em.get('you_sent', 0)} "
+      f"emails you sent, {em.get('notes', 0)} notes to yourself; {em.get('inbox', 0)} still in the inbox, "
+      f"{em.get('unread', 0)} unread. The box's alerts "
+      "are judged by the state behind them where it is kept, else by whether they keep firing; mail from outside "
+      "by its kind, and by whether it is still in the inbox unanswered (archived counts as handled).")
+    needs = em.get("needs") or []
+    if needs:
+        a("")
+        a("**Still needs action** (each is a section 0 flag under its fingerprint):")
+        a("| Sev | What | Sent | ET | Still open? | Who acts | To do |")
+        a("|---|---|---:|---|---|---|---|")
+        for x in needs[:EMAIL_SHOW]:
+            a(f"| {x['sev']} | {_cell(x['what'], 90)} | {x['sent']} | {x['when']} | {_cell(x['status'], 160)} | "
+              f"{x['who']} | {_cell(x['do'], 120)} |")
+        if len(needs) > EMAIL_SHOW:
+            a(f"| | and {len(needs) - EMAIL_SHOW} more | | | | | |")
+    else:
+        a("")
+        a("**Nothing in the day's email still needs action.**")
+    rest = [b for b in em.get("box") or [] if not (b["open"] and b["sev"])]
+    if rest:
+        a("")
+        a("The box's other alerts (cleared, waiting on a publisher, gone quiet, or reports):")
+        a("| Alert | Sent | ET | Status |")
+        a("|---|---:|---|---|")
+        for b in rest[:EMAIL_SHOW]:
+            a(f"| {_cell(b['subject'], 90)} | {b['n']}" + (f" (+{b['n_after']})" if b["n_after"] else "")
+              + f" | {_span([b['first'], b['last']])} | {_cell(b['status'], 120)} |")
+        if len(rest) > EMAIL_SHOW:
+            a(f"| and {len(rest) - EMAIL_SHOW} more kinds | | | |")
+    done = [t for t in em.get("ext") or [] if not t["open"]]
+    if done:
+        a("")
+        a("From outside, handled (archived or answered): " + "; ".join(
+            f"{_cell(t['from'], 30)}: {_cell(t['subject'], 70)} ({t['state']})" for t in done[:10])
+          + (f"; and {len(done) - 10} more" if len(done) > 10 else ""))
+    fyi = em.get("fyi") or {}
+    lines = []
+    for k, name in _EMAIL_FYI_NAMES:
+        c = fyi.get(k) or {}
+        if c:
+            top = ", ".join(f"{_cell(n, 30)} {v}" for n, v in sorted(c.items(), key=lambda x: (-x[1], x[0]))[:5])
+            lines.append(f"- {name}: {sum(c.values())} ({top}" + (", ..." if len(c) > 5 else "") + ")")
+    if lines:
+        a("")
+        a("From outside, FYI only:")
+        for ln in lines:
+            a(ln)
+
+
+# ---------------------------------------------------------------------------
+# 6d. The cheap-side books: far-dated series for Jack's OK (Jack 2026-12-06)
+# ---------------------------------------------------------------------------
+# Jack 2026-12-06: "bring 'cheap book suggestions for you to approve' into the
+# daily review email so its centralized". The daily check (task KL cheap-report,
+# 08:30 ET: cheap_scan.py --discover) writes run-logs/cheap-scan/discover.json:
+# the series outside the cheap-side list where a 1-2c rung would pay, each with
+# a headless Claude's timing call. This section reads it, as the cheap-side
+# email did until 12/06, beside series.json (Jack's approvals and rejections):
+# - a series he approved or rejected since the check is dropped, and counted;
+# - a series is NEW until one review email has shown it: after a real send,
+#   send_imm_review marks the shown series emailed in series.json
+#   (mark_cheap_emailed, cheap_scan.mark_emailed's write), so the next check
+#   carries the mark;
+# - the timing check's sudden / soon calls are left out of the list, named
+#   once, in the email that first has them (cheap_scan.discover_split).
+# Importing cheap_scan imports the bot, so its timing labels are mirrored here;
+# a test in test_send_cheap_report.py holds them equal. The email shows the
+# series in their own block under the decisions, never as one of the 3 cards;
+# approving stays Jack's call ("approve <series> for the cheap-side books").
+# The check runs at 08:30 ET, so the 04:30 review reads it ~20 hours later.
+# IMM_REVIEW_CHEAP=0 turns the section off.
+
+CHEAP_TIMING_LABELS = ("scheduled", "slow", "sudden", "soon")     # = cheap_scan.TIMING_LABELS
+CHEAP_TIMING_PASS = ("scheduled", "slow")                        # = cheap_scan.TIMING_PASS
+CHEAP_STALE_HOURS = 26.0         # the check runs once a day; older than this, it missed a run
+CHEAP_WAITING_SHOW = 10          # the waiting series listed (the biggest $/day first)
+CHEAP_KEEP = ("series", "title", "category", "first_seen", "n_list", "yours", "bot_more", "usd_day", "risk",
+              "proj", "horizon_min", "horizon_max", "program_end", "early", "timing", "timing_why", "timing_err")
+CHEAP_TOP_KEEP = ("ticker", "sub", "side", "px", "size", "share", "usd_day")
+
+
+def cheap_dir() -> str:
+    return os.path.join(RUN_LOGS, "cheap-scan")
+
+
+def sec_cheap_approvals(day: date) -> dict:
+    """6d. The far-dated series waiting for Jack's OK for the cheap-side books:
+    the daily check's discover.json, split as cheap_scan.discover_split splits
+    it, with NEW and decided read from series.json now. `mark` is what a real
+    send marks emailed. A missing discover.json is `missing`, not an error."""
+    d = cheap_dir()
+    path = os.path.join(d, "discover.json")
+    now = time.time()
+    out: dict = {"path": path, "now": now}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            disc = json.load(fh)
+    except FileNotFoundError:
+        out["missing"] = True
+        return out
+    if not isinstance(disc, dict):
+        raise ValueError("discover.json is not a JSON object")
+    st = _load_json(os.path.join(d, "series.json"), None)
+    st_ok = isinstance(st, dict)
+    if not st_ok:
+        out["series_unreadable"] = True    # NEW falls back to the check's own flag
+        st = {}
+
+    def part(k) -> dict:
+        v = st.get(k)
+        return v if isinstance(v, dict) else {}
+
+    approved, rejected, seen = part("approved"), part("rejected"), part("seen")
+    try:
+        at = datetime.fromisoformat(str(disc.get("at")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        at = None
+    out.update(at=at, age_h=round((now - at) / 3600.0, 1) if at is not None else None,
+               books=int(_f(disc.get("books"))), watching=len(disc.get("watching") or []),
+               bar=_f(disc.get("bar"), 1.1), max_usd=_f(disc.get("max_usd"), 100.0),
+               timing_cost=_f(disc.get("timing_cost_usd")))
+    out["stale"] = at is None or out["age_h"] > CHEAP_STALE_HOURS
+    new, waiting, out_new, out_seen, decided = [], [], [], [], []
+    for c in disc.get("candidates") or []:
+        if not isinstance(c, dict) or not c.get("series"):
+            continue
+        s = str(c["series"])
+        if s in approved or s in rejected:
+            decided.append(s)
+            continue
+        e = seen.get(s)
+        is_new = not (e.get("emailed") if isinstance(e, dict) else None) if st_ok else bool(c.get("new"))
+        row = {k: c.get(k) for k in CHEAP_KEEP}
+        row["top"] = [{k: m.get(k) for k in CHEAP_TOP_KEEP} for m in (c.get("top") or [])[:3] if isinstance(m, dict)]
+        if c.get("timing") in CHEAP_TIMING_LABELS and c["timing"] not in CHEAP_TIMING_PASS:
+            if is_new:
+                out_new.append(row)        # named once; an emailed left-out is not shown again
+            else:
+                out_seen.append(s)
+        elif is_new:
+            new.append(row)
+        else:
+            waiting.append(row)
+    for L in (new, waiting, out_new):
+        L.sort(key=lambda r: -_f(r.get("usd_day")))
+    out.update(new=new, waiting=waiting[:CHEAP_WAITING_SHOW], n_waiting=len(waiting), out_new=out_new,
+               out_seen=sorted(out_seen), decided=sorted(decided), mark=[r["series"] for r in new + out_new])
+    return out
+
+
+def mark_cheap_emailed(series, day: str) -> str:
+    """After a real send of the review email: the series it showed NEW are NEW
+    no more (cheap_scan.mark_emailed's write: importing cheap_scan imports the
+    bot). An unreadable series.json is left as it is. Returns a log line."""
+    series = [s for s in series or [] if s]
+    if not series:
+        return "cheap-side series: none new to mark"
+    path = os.path.join(cheap_dir(), "series.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            st = json.load(fh)
+    except FileNotFoundError:
+        st = {}
+    except (OSError, ValueError) as e:
+        return f"! cheap-side series NOT marked emailed: {path} unreadable ({e!r}); nothing written over it"
+    if not isinstance(st, dict):
+        return f"! cheap-side series NOT marked emailed: {path} is not a JSON object; nothing written over it"
+    for k in ("approved", "rejected", "seen"):
+        if not isinstance(st.get(k), dict):
+            st[k] = {}
+    for s in series:
+        e = st["seen"].setdefault(s, {"first_seen": day})
+        if isinstance(e, dict):
+            e.setdefault("emailed", day)
+    _write_json(path, st)
+    return f"cheap-side series marked emailed {day}: {', '.join(series)}"
+
+
+def _cheap_horizon(c: dict) -> str:
+    lo, hi = str(c.get("horizon_min") or "")[:10], str(c.get("horizon_max") or "")[:10]
+    return lo + (f" to {hi}" if hi and hi != lo else "")
+
+
+def _ev_cheap(ev: dict, a) -> None:
+    # 6d. the cheap-side books' series for Jack's OK (sec_cheap_approvals)
+    ca = ev.get("cheap")
+    if ca is None:
+        return
+    a("\n## 6d. Cheap-side books: far-dated series for Jack's OK (cheap_scan.py --discover, daily 08:30 ET)")
+    if ca.get("error"):
+        a(f"- ERROR: {ca['error']}")
+        return
+    if ca.get("missing"):
+        a("The daily check has not run: run-logs/cheap-scan/discover.json is missing (task KL cheap-report).")
+        return
+    new, waiting, out_new = ca.get("new") or [], ca.get("waiting") or [], ca.get("out_new") or []
+    a(f"Checked {et_str(ca.get('at'), '%m-%d %H:%M')} ET, {ca.get('age_h')}h before this pack"
+      + (" -- STALE: the daily check missed a run" if ca.get("stale") else "")
+      + f": {ca.get('books', 0):,} far books outside the list's {ca.get('watching', 0)} series. "
+      f"{len(new)} new, {ca.get('n_waiting', 0)} waiting, {len(out_new)} new left out by the timing check"
+      + (f"; {len(ca['decided'])} approved or rejected since the check ({', '.join(ca['decided'])})"
+         if ca.get("decided") else "") + "."
+      + (" series.json unreadable: NEW is the check's own flag." if ca.get("series_unreadable") else ""))
+    a("The email shows them in their own block under the decisions: never make one of them a decision card. "
+      "Approving is Jack's call (\"approve <series> for the cheap-side books\"; cheap_scan.py --approve).")
+    for c in new:
+        a(f"- NEW {c['series']} -- {_cell(c.get('title'), 90)} [{c.get('category') or '?'}]: {c.get('n_list')} "
+          f"market(s) pay ${_f(c.get('usd_day')):.2f}/day modelled, ${_f(c.get('proj')):.2f} by the program end "
+          f"{str(c.get('program_end') or '')[:10]}, ${_f(c.get('risk')):,.0f} if every rung fills; Kalshi dates it "
+          f"{_cheap_horizon(c)}; timing check "
+          + (f"{str(c['timing']).upper()} ({_cell(c.get('timing_why'), 100)})" if c.get("timing")
+             else f"NOT CHECKED ({_cell(c.get('timing_err') or 'no call', 80)})"))
+    for c in waiting:
+        a(f"- waiting since {str(c.get('first_seen') or '')[:10]}: {c['series']} -- {_cell(c.get('title'), 60)}: "
+          f"{c.get('n_list')} pay ${_f(c.get('usd_day')):.2f}/day")
+    if ca.get("n_waiting", 0) > len(waiting):
+        a(f"- and {ca['n_waiting'] - len(waiting)} more waiting (run-logs/cheap-scan/discover.json)")
+    for c in out_new:
+        a(f"- left out ({c.get('timing')}: {_cell(c.get('timing_why'), 100)}): {c['series']} -- "
+          f"{_cell(c.get('title'), 60)}, ${_f(c.get('usd_day')):.2f}/day")
+
+
+# ---------------------------------------------------------------------------
+# 0b. The north star (Jack 2026-12-06)
+# ---------------------------------------------------------------------------
+# Jack 2026-12-06: "i want to build the next great trading firm, 100x'ing my
+# current profit with robust risk controls and a bulletproof system to support
+# it ... map out and understand what that will entail to go from my current
+# PnL and system to get to that. and work step-by-step to do it ... there
+# should be daily progress and the daily review should be the place that you
+# holistically review the gap between now and the ideal and suggest
+# improvements."
+#
+# This section measures the whole firm, not the IMM alone:
+# - every account and engine as the portfolio digest records them at 07:00 ET
+#   (balance_history.csv: Kalshi's own valuation of the positions, the perps,
+#   the numbered subaccounts; deposits and withdrawals netted);
+# - the plan in moat/northstar.json: the baseline, the target (100x, the
+#   direction), the working milestone (milestone_multiple, 2x first), and each
+#   workstream's ideal and milestones. It stays private like everything under
+#   run-logs, because the repo is public;
+# - the steps taken: ledger items of kind northstar, and milestone moves in
+#   moat/northstar_log.jsonl.
+# It judges nothing. The skill reads it, judges the gap by workstream and sets
+# the day's steps (step 2b). IMM_REVIEW_NORTHSTAR=0 turns it off.
+
+NORTHSTAR_TARGET = 100.0                  # the direction, with no deadline: "100x is aspirational"
+# The working target (Jack 2026-12-06: "100x is aspirational, and it's ok to take
+# time ... can start with trying to 2x as a first milestone"). The pace is read
+# against it; moat/northstar.json's milestone_multiple names the next one.
+NORTHSTAR_MILESTONE = 2.0
+NORTHSTAR_MILESTONE_MONTHS = (6, 12, 24)  # the growth the milestone needs, over these horizons
+NORTHSTAR_BASELINE_DAY = "2026-12-06"     # the day Jack set it; moat/northstar.json may restate the baseline
+# Every run-rate is read over whole weeks. Kalshi pays most rewards in one batch
+# that lands before the Sunday 07:00 ET row, so a 30-day window holds 4 or 5 of
+# them and its rate swings by a sixth on the count alone; 7 x n days always
+# holds n. The multiple compares the baseline and today over the same window.
+NORTHSTAR_WINDOW = 56                     # the multiple's window, unless the plan's baseline names its own
+NORTHSTAR_PACE_DAYS = 28                  # the pace: the last 4 weeks against the 4 before them
+NORTHSTAR_RATES = (7, 28, 56, 91)         # the run-rates the section shows, in days
+NORTHSTAR_STALL_DAYS = 2                  # this many days without a step forward is said plainly
+NORTHSTAR_MS_STATUSES = ("todo", "in_progress", "done", "blocked", "dropped")
+_FIRM_COLS = ("cash", "positions_value", "equity", "kalshi_positions_value", "perps_equity",
+              "unpaid_rewards_est", "subs_equity", "deposited", "withdrawn")
+
+
+def northstar_path() -> str:
+    return os.path.join(MOAT_DIR, "northstar.json")
+
+
+def northstar_log_path() -> str:
+    return os.path.join(MOAT_DIR, "northstar_log.jsonl")
+
+
+def _num_or_none(v) -> Optional[float]:
+    if v is None or str(v).strip() == "":
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def firm_rows(upto: Optional[str] = None) -> List[dict]:
+    """The portfolio digest's 07:00 ET rows dated <= upto, one a day (the last
+    one written wins). Each carries its account value and profit on the digest's
+    own definitions:
+    - account value = send_portfolio_digest.history_account_value: cash +
+      Kalshi's valuation of the positions + the perps + the numbered
+      subaccounts. Kalshi's valuation nets the collateral it released early,
+      which is already in the cash. A row from before Kalshi's column falls
+      back to `equity`. `equity` itself is cash + our marks, so it counts the
+      released collateral twice and is never the profit;
+    - profit = profit_series' realized line: account value - every dollar
+      deposited + every dollar withdrawn, on rows that record both totals
+      (from 2026-10-05);
+    - est = profit + the unpaid-rewards estimate (MODELLED)."""
+    try:
+        with open(BALANCE_CSV, encoding="utf-8", newline="") as fh:
+            raw = list(csv.DictReader(fh))
+    except OSError:
+        return []
+    by_day: Dict[str, dict] = {}
+    for r in raw:
+        iso = _iso_day(r.get("date"))
+        if not iso or (upto and iso > upto):
+            continue
+        v = {k: _num_or_none(r.get(k)) for k in _FIRM_COLS}
+        if v["cash"] is not None and v["kalshi_positions_value"] is not None:
+            av = v["cash"] + v["kalshi_positions_value"]
+        elif v["equity"] is not None:
+            av = v["equity"]
+        else:
+            continue
+        av += (v["perps_equity"] or 0.0) + (v["subs_equity"] or 0.0)
+        profit = (av - v["deposited"] + v["withdrawn"]
+                  if v["deposited"] is not None and v["withdrawn"] is not None else None)
+        est = (profit + v["unpaid_rewards_est"]
+               if profit is not None and v["unpaid_rewards_est"] is not None else None)
+        by_day[iso] = {"d": iso, "av": round(av, 2), "cash": v["cash"], "deposited": v["deposited"],
+                       "withdrawn": v["withdrawn"], "unpaid": v["unpaid_rewards_est"],
+                       "profit": None if profit is None else round(profit, 2),
+                       "est": None if est is None else round(est, 2)}
+    return [by_day[k] for k in sorted(by_day)]
+
+
+def firm_daily(rows: List[dict], key: str = "profit") -> List[Tuple[str, float]]:
+    """[(day, change of `key` since the morning before)] over consecutive days
+    whose rows both carry it: the profit made from 07:00 ET the day before to
+    07:00 ET `day`, deposits and withdrawals netted."""
+    out = []
+    for x, y in zip(rows, rows[1:]):
+        if x.get(key) is None or y.get(key) is None:
+            continue
+        if (date.fromisoformat(y["d"]) - date.fromisoformat(x["d"])).days != 1:
+            continue
+        out.append((y["d"], round(y[key] - x[key], 2)))
+    return out
+
+
+def firm_rate(rows: List[dict], key: str, days: int, end: Optional[str] = None) -> Optional[dict]:
+    """$/day of `key` over the `days` days to the last row dated <= `end` (default
+    the last row): (value at the end - value `days` earlier) / days. Without a row
+    `days` back it reads from the first row inside the window, over the days that
+    spans ("full": false)."""
+    have = [r for r in rows if r.get(key) is not None and (end is None or r["d"] <= end)]
+    if len(have) < 2:
+        return None
+    last = have[-1]
+    t_end = date.fromisoformat(last["d"])
+    start = (t_end - timedelta(days=days)).isoformat()
+    first = next((r for r in have if r["d"] >= start), None)
+    if first is None or first is last:
+        return None
+    span = (t_end - date.fromisoformat(first["d"])).days
+    return {"usd_day": round((last[key] - first[key]) / span, 2), "days": span, "from": first["d"],
+            "to": last["d"], "full": span == days}
+
+
+def _ns_window(plan: Optional[dict]) -> int:
+    """The days the multiple is read on: the plan's baseline window_days (7 to
+    364), else NORTHSTAR_WINDOW."""
+    bl = (plan or {}).get("baseline")
+    try:
+        n = int(bl.get("window_days") or 0) if isinstance(bl, dict) else 0
+    except (TypeError, ValueError):
+        n = 0
+    return n if 7 <= n <= 364 else NORTHSTAR_WINDOW
+
+
+def _ns_span(n) -> str:
+    """56 -> "8 weeks", 7 -> "1 week", 30 -> "30 days"."""
+    n = int(n or 0)
+    if n and n % 7 == 0:
+        return f"{n // 7} week" + ("s" if n != 7 else "")
+    return f"{n} days"
+
+
+def _northstar_plan() -> Tuple[Optional[dict], Optional[str]]:
+    p = northstar_path()
+    if not os.path.exists(p):
+        return None, None
+    plan = _load_json(p)
+    if not isinstance(plan, dict):
+        return None, "moat/northstar.json is not a JSON object"
+    return plan, None
+
+
+def _northstar_progress(day: date, plan: Optional[dict]) -> dict:
+    """The steps (ledger items of kind northstar) and milestone moves up to `day`:
+    counts, what moved forward in the last 1 / 7 / 30 days, the days since
+    anything did, and the steps the run before set. A step moves forward when it
+    ships or verifies; a milestone when it goes in progress or done."""
+    iso = day.isoformat()
+    items = {iid: it for iid, it in ledger_state().items() if it.get("kind") == "northstar"}
+    fwd: List[Tuple[str, str]] = []                      # (ET day, what moved)
+    for iid, it in items.items():
+        at = _ts_of((it.get("ship") or {}).get("at"))
+        if at is not None:
+            fwd.append((datetime.fromtimestamp(at, ET).date().isoformat(), f"{iid} shipped"))
+        for e in it.get("evals") or []:
+            if e.get("verdict") == "verified" and e.get("day"):
+                fwd.append((str(e["day"])[:10], f"{iid} verified"))
+        ct = _ts_of((it.get("closed") or {}).get("ts"))
+        if it.get("status") == "fixed-elsewhere" and ct is not None:
+            fwd.append((datetime.fromtimestamp(ct, ET).date().isoformat(), f"{iid} done elsewhere"))
+    for x in _iter_jsonl(northstar_log_path()):
+        if x.get("to") in ("in_progress", "done") and x.get("milestone") and x.get("day"):
+            fwd.append((str(x["day"])[:10], f"{x.get('workstream')}/{x['milestone']} {x['to']}"))
+    fwd = sorted(f for f in fwd if f[0] <= iso)
+    last = fwd[-1][0] if fwd else None
+    since = (day - date.fromisoformat(last)).days if last else None
+    created = _iso_day((plan or {}).get("created"))
+    age = (day - date.fromisoformat(created)).days if created else None
+    stalled = (since is not None and since >= NORTHSTAR_STALL_DAYS) or (
+        since is None and age is not None and age >= NORTHSTAR_STALL_DAYS)
+
+    def within(n: int) -> List[str]:
+        lo = (day - timedelta(days=n - 1)).isoformat()
+        return [w for d, w in fwd if d >= lo]
+
+    prev = (day - timedelta(days=1)).isoformat()
+    open_ = sorted(({"id": iid, "title": it.get("title"), "status": it.get("status"),
+                     "workstream": it.get("workstream"), "milestone": it.get("milestone"),
+                     "first_seen": it.get("first_seen")}
+                    for iid, it in items.items() if it.get("status") not in TERMINAL),
+                   key=lambda x: (x["first_seen"] or "", x["id"]))
+    yday = sorted(({"id": iid, "title": it.get("title"), "status": it.get("status"),
+                    "workstream": it.get("workstream")}
+                   for iid, it in items.items() if it.get("first_seen") == prev), key=lambda x: x["id"])
+    return {"n": len(items), "by_status": dict(Counter(it.get("status") for it in items.values())),
+            "n_open": len(open_), "open": open_[:30], "last_forward": last, "days_since": since,
+            "stalled": stalled, "plan_age_days": age, "moved_1d": within(1), "moved_7d": within(7),
+            "n_moved_30d": len(within(30)), "set_yesterday": yday}
+
+
+def _ns_milestone(plan: Optional[dict], target: float) -> float:
+    """The working milestone: the plan's milestone_multiple (above 1, at most the
+    target), else NORTHSTAR_MILESTONE."""
+    ms = _f((plan or {}).get("milestone_multiple"), 0.0)
+    return ms if 1.0 < ms <= target else min(NORTHSTAR_MILESTONE, target)
+
+
+def sec_northstar(day: date, ev: dict) -> dict:
+    """0b. The north star: the firm's profit run-rate against the first milestone
+    (2x the baseline) and the aspirational 100x, its risk and capital, the
+    system's health today, the plan's workstreams and the steps taken. It
+    measures only; the skill judges the gap (step 2b)."""
+    iso = day.isoformat()
+    plan, plan_err = _northstar_plan()
+    target = _f((plan or {}).get("target_multiple"), NORTHSTAR_TARGET) or NORTHSTAR_TARGET
+    ms = _ns_milestone(plan, target)
+    win = _ns_window(plan)
+    out: dict = {"csv": BALANCE_CSV, "target_multiple": target, "milestone_multiple": ms, "window_days": win,
+                 "basis": "MEASURED: the portfolio digest's 07:00 ET rows; the account on Kalshi's valuation; "
+                          "profit = account - deposits + withdrawals. est adds the unpaid-rewards estimate "
+                          "(MODELLED)"}
+    if plan_err:
+        out["plan_error"] = plan_err
+    rows = firm_rows(iso)
+    firm: dict = {"rows": len(rows)}
+    out["firm"] = firm
+    if rows:
+        last = rows[-1]
+        firm.update({"as_of": last["d"], "stale_days": (day - date.fromisoformat(last["d"])).days,
+                     "account_value": last["av"], "cash": last["cash"], "deposited": last["deposited"],
+                     "withdrawn": last["withdrawn"], "profit": last["profit"], "est": last["est"],
+                     "unpaid": last["unpaid"]})
+        if last["deposited"] is not None and last["withdrawn"] is not None:
+            firm["net_invested"] = round(last["deposited"] - last["withdrawn"], 2)
+        rec = [r for r in rows if r["profit"] is not None]
+        firm["recorded_from"] = rec[0]["d"] if rec else None
+        daily = firm_daily(rows, "profit")
+        firm["daily"] = daily[-14:]
+        rates: dict = {}
+        for n in sorted(set(NORTHSTAR_RATES) | {win}):
+            rates[f"{n}d"] = firm_rate(rows, "profit", n)
+            rates[f"{n}d_est"] = firm_rate(rows, "est", n)
+        firm["rates"] = rates
+        vals = [v for _, v in daily]
+        firm["risk_all"] = dict(window_stats(vals), **{"from": daily[0][0] if daily else None})
+        firm["risk_window"] = dict(window_stats(vals[-win:]), days=win)
+        if rec:
+            peak = max(rec, key=lambda r: r["profit"])
+            firm["peak"] = {"d": peak["d"], "profit": peak["profit"]}
+            firm["drawdown_now"] = round(rec[-1]["profit"] - peak["profit"], 2)
+        rw = rates.get(f"{win}d") or {}
+        if rw and last["av"]:
+            firm["return_on_account_yr"] = round(rw["usd_day"] * 365 / last["av"], 3)
+        # the collateral Kalshi released early: cash it takes back when the positions change or settle
+        snap = _load_json(os.path.join(os.path.dirname(BALANCE_CSV), f"pf_snapshot_{last['d']}.json"))
+        if isinstance(snap, dict) and snap.get("collateral_returned") is not None:
+            firm["collateral_returned"] = round(_f(snap.get("collateral_returned")), 2)
+        bl = (plan or {}).get("baseline")
+        if isinstance(bl, dict) and bl.get("usd_day") is not None:
+            base = {"usd_day": _f(bl.get("usd_day")), "day": bl.get("day"), "basis": bl.get("basis") or "profit",
+                    "window_days": bl.get("window_days"), "source": "moat/northstar.json"}
+        else:
+            b = firm_rate(rows, "profit", win, end=NORTHSTAR_BASELINE_DAY)
+            base = ({"usd_day": b["usd_day"], "day": b["to"], "basis": "profit", "window_days": b["days"],
+                     "source": f"provisional: the {_ns_span(win)} to the baseline day, until moat/northstar.json "
+                               "records it"} if b else {})
+        out["baseline"] = base
+        now = rw.get("usd_day") if rw else None
+        if base.get("usd_day") and base["usd_day"] > 0 and now is not None:
+            mult = now / base["usd_day"]
+            out["multiple"] = round(mult, 3)
+            out["target_usd_day"] = round(base["usd_day"] * target, 2)
+            out["log_progress"] = round(math.log(mult) / math.log(target), 3) if mult > 0 and target > 1 else None
+            out["milestone"] = {"multiple": ms, "usd_day": round(base["usd_day"] * ms, 2), "reached": mult >= ms,
+                                "log_progress": round(math.log(mult) / math.log(ms), 3) if mult > 0 and ms > 1 else None}
+        # the pace: the last 4 weeks against the 4 before them, beside the growth every
+        # 4 weeks that the milestone needs, over 6, 12 and 24 months from the multiple now
+        rp = rates.get(f"{NORTHSTAR_PACE_DAYS}d") or {}
+        if rp:
+            prior_end = (date.fromisoformat(rp["to"]) - timedelta(days=NORTHSTAR_PACE_DAYS)).isoformat()
+            pp = firm_rate(rows, "profit", NORTHSTAR_PACE_DAYS, end=prior_end)
+            pace: dict = {"days": NORTHSTAR_PACE_DAYS, "prior": pp}
+            if pp and pp["usd_day"] > 0 and rp["usd_day"] > 0:
+                pace["growth"] = round(rp["usd_day"] / pp["usd_day"], 3)
+            m = out.get("multiple")
+            if m and 0 < m < ms:
+                pace["needs"] = {str(mo): round((ms / m) ** (NORTHSTAR_PACE_DAYS / (365.0 * mo / 12.0)), 3)
+                                 for mo in NORTHSTAR_MILESTONE_MONTHS}
+            out["pace"] = pace
+    # the IMM's own 30 days (section 1), beside the firm's
+    w30 = (ev.get("scorecard") or {}).get("30d") or {}
+    if w30.get("n"):
+        imm = {"net_day_30d": w30.get("mean"), "rew_day_30d": w30.get("rew_mean"),
+               "pnl_day_30d": w30.get("pnl_mean"), "max_dd_30d": w30.get("max_dd"), "worst_30d": w30.get("worst"),
+               "tax_30d": w30.get("tax"), "sharpe_30d": w30.get("sharpe")}
+        # like with like: the firm over the scorecard's own 30 days
+        f30 = (firm_rate(rows, "profit", 30) or {}).get("usd_day") if rows else None
+        if f30 and f30 > 0 and w30.get("mean") is not None:
+            imm["share_of_firm_30d"] = round(_f(w30["mean"]) / f30, 3)
+        out["imm"] = imm
+    # the system today: what the flags, the failed sections, the scheduled tasks and git say
+    fl = (ev.get("flags") or {}).get("flags") or []
+    sy = ev.get("system") or {}
+    g_ = sy.get("git") or {}
+    tk = sy.get("tasks") or {}
+    out["system"] = {"flags": dict(Counter(str(x.get("severity")) for x in fl)),
+                     "failed_sections": sorted(k for k, v in ev.items() if isinstance(v, dict) and v.get("error")),
+                     "unpushed": g_.get("ahead"), "behind": g_.get("behind"), "dirty": g_.get("dirty_count"),
+                     "untracked": g_.get("untracked_count"),
+                     "tasks_failing": [x.get("task") for x in tk.get("failing") or []][:20],
+                     "tasks_chronic": sum(1 for x in tk.get("failing") or [] if x.get("chronic"))}
+    if plan:
+        wss = []
+        for w in plan.get("workstreams") or []:
+            if not isinstance(w, dict):
+                continue
+            ms = [x for x in w.get("milestones") or [] if isinstance(x, dict)]
+            open_ms = [x for x in ms if x.get("status") not in ("done", "dropped")]
+            nxt = open_ms[0] if open_ms else None
+            wss.append({"id": w.get("id"), "name": w.get("name") or w.get("id"), "ideal": w.get("ideal"),
+                        "now": w.get("now"), "now_on": w.get("now_on"), "metric": w.get("metric"),
+                        "done": sum(1 for x in ms if x.get("status") == "done"), "total": len(ms),
+                        "in_progress": [x.get("id") for x in ms if x.get("status") == "in_progress"],
+                        "blocked": [x.get("id") for x in ms if x.get("status") == "blocked"],
+                        "next": {k: nxt.get(k) for k in ("id", "title", "status", "due", "needs")} if nxt else None,
+                        "overdue": [x.get("id") for x in open_ms
+                                    if _iso_day(x.get("due")) and _iso_day(x.get("due")) < iso]})
+        out["plan"] = {"created": plan.get("created"), "updated": plan.get("updated"), "workstreams": wss,
+                       "principles": [str(p)[:200] for p in plan.get("principles") or []][:8]}
+    out["steps"] = _northstar_progress(day, plan)
+    return out
+
+
+def northstar_ingest(day: date, entries: list, first_time) -> dict:
+    """findings.json "northstar_milestones": milestones moved or added in
+    moat/northstar.json. An entry names its "workstream" and "milestone" and sets
+    any of "status" (todo, in_progress, done, blocked, dropped), "due" and
+    "note"; a new milestone also has a "title". An entry with no "milestone"
+    restates the workstream's "now". Each change goes once to
+    moat/northstar_log.jsonl; a bad entry is rejected with the reason."""
+    res: dict = {"updated": [], "added": [], "rejected": []}
+    entries = [e for e in entries or [] if isinstance(e, dict)][:20]
+    if not entries:
+        return res
+    plan, err = _northstar_plan()
+    if plan is None or not isinstance(plan.get("workstreams"), list):
+        res["rejected"] = [{"entry": e, "why": err or "no moat/northstar.json plan to update"} for e in entries]
+        return res
+    iso = day.isoformat()
+    ws_by = {str(w.get("id")): w for w in plan["workstreams"] if isinstance(w, dict) and w.get("id")}
+    log: List[dict] = []
+    for e in entries:
+        wid = str(e.get("workstream") or "")
+        w = ws_by.get(wid)
+        st = e.get("status")
+        mid = str(e.get("milestone") or "").strip()[:40]
+        if w is None:
+            res["rejected"].append({"entry": e, "why": f"unknown workstream {wid!r}: one of {sorted(ws_by)}"})
+            continue
+        if st is not None and st not in NORTHSTAR_MS_STATUSES:
+            res["rejected"].append({"entry": e, "why": f"status must be one of {', '.join(NORTHSTAR_MS_STATUSES)}"})
+            continue
+        if not mid and not e.get("now"):
+            res["rejected"].append({"entry": e, "why": "names no milestone and no now"})
+            continue
+        ms = w.setdefault("milestones", [])
+        m = next((x for x in ms if isinstance(x, dict) and str(x.get("id")) == mid), None) if mid else None
+        if mid and m is None and not e.get("title"):
+            res["rejected"].append({"entry": e, "why": f"no milestone {mid!r} in {wid}: a new one needs a title"})
+            continue
+        if not first_time("northstar_ms", e):
+            continue
+        note = str(e.get("note") or "")[:300]
+        if not mid:
+            old = w.get("now")
+            w["now"], w["now_on"] = str(e["now"])[:300], iso
+            log.append({"day": iso, "workstream": wid, "field": "now", "from": old, "to": w["now"], "note": note})
+            res["updated"].append(wid)
+            continue
+        if m is None:
+            m = {"id": mid, "title": str(e["title"])[:200], "status": st or "todo", "added": iso}
+            ms.append(m)
+            old = None
+            res["added"].append(f"{wid}/{mid}")
+        else:
+            old = m.get("status")
+            if e.get("title"):
+                m["title"] = str(e["title"])[:200]
+            if st:
+                m["status"] = st
+            res["updated"].append(f"{wid}/{mid}")
+        if m.get("status") == "done" and old != "done":
+            m["done_on"] = iso
+        if _iso_day(e.get("due")):
+            m["due"] = _iso_day(e.get("due"))
+        if note:
+            m["note"] = note
+        m["updated"] = iso
+        log.append({"day": iso, "workstream": wid, "milestone": mid, "from": old, "to": m.get("status"),
+                    "note": note})
+    if log:
+        plan["updated"] = iso
+        _write_json(northstar_path(), plan)
+        with open(northstar_log_path(), "a", encoding="utf-8") as fh:
+            for x in log:
+                fh.write(json.dumps(x, sort_keys=True, default=str) + "\n")
+    return res
+
+
+def _usd(v, signed: bool = True) -> str:
+    """Whole dollars: +$415, -$461; $875 unsigned; n/a for None."""
+    if v is None:
+        return "n/a"
+    x = _f(v)
+    s = f"${abs(x):,.0f}"
+    if signed:
+        return ("+" if x > 0 else "-" if x < 0 else "") + s
+    return ("-" if x < 0 else "") + s
+
+
+def _ev_northstar(ev: dict, a) -> None:
+    ns = ev.get("northstar")
+    if ns is None:
+        return
+    msm = _f(ns.get("milestone_multiple"), NORTHSTAR_MILESTONE)
+    a(f"\n## 0b. The north star: {msm:g}x the firm's profit first, 100x in time, with robust risk and a "
+      "bulletproof system")
+    a("Jack 2026-12-06: \"i want to build the next great trading firm, 100x'ing my current profit with robust risk "
+      "controls and a bulletproof system to support it ... the daily review should be the place that you "
+      "holistically review the gap between now and the ideal and suggest improvements.\" Then: \"100x is "
+      "aspirational, and it's ok to take time. just something for you to always keep in the back of your mind. "
+      "can start with trying to 2x as a first milestone.\" Judge the gap by workstream and set the day's steps "
+      "toward the milestone, preferring steps that also raise the ceiling (skill step 2b). The firm is every "
+      "account and engine as the portfolio digest records them at 07:00 ET, on Kalshi's own valuation, deposits "
+      "and withdrawals netted [M].")
+    if ns.get("error"):
+        a(f"FAILED: {ns['error']} -- a finding of kind review.")
+        return
+    f = ns.get("firm") or {}
+    if not f.get("rows"):
+        a(f"**No firm history to read** ({ns.get('csv')}): a finding of kind data.")
+    else:
+        stale = f.get("stale_days") or 0
+        a(f"As of the {f.get('as_of')} 07:00 ET row"
+          + (f" (**{stale} days old**: the digest's rows stopped, a finding of kind data)" if stale > 1 else "") + ".")
+        r = f.get("rates") or {}
+
+        def rt(k: str) -> str:
+            x = r.get(k)
+            if not x:
+                return "n/a"
+            return f"{_usd(x['usd_day'])}/day" + ("" if x.get("full") else f" (only {x['days']} days)")
+
+        win = int(_f(ns.get("window_days"), NORTHSTAR_WINDOW))
+        a("- **Profit run-rate [M]:** " + "; ".join(f"{_ns_span(n)} {rt(f'{n}d')}"
+                                                     for n in [win] + [n for n in NORTHSTAR_RATES if n != win])
+          + f". With the unpaid-rewards estimate [MOD]: {_ns_span(win)} {rt(f'{win}d_est')}, 1 week "
+          f"{rt('7d_est')}. Whole weeks only: most rewards land in one Sunday batch.")
+        base = ns.get("baseline") or {}
+        if base.get("usd_day") is not None:
+            mult = ns.get("multiple")
+            mtxt = "n/a" if mult is None else f"{mult:.2f}x"
+            lp = ns.get("log_progress")
+            ltxt = "n/a" if lp is None else f"{lp * 100:.0f}%"
+            mi = ns.get("milestone") or {}
+            mlp = mi.get("log_progress")
+            mltxt = "n/a" if mlp is None else f"{max(0.0, min(1.0, mlp)) * 100:.0f}%"
+            a(f"- **The milestone, {msm:g}x:** the baseline is {_usd(base['usd_day'], False)}/day "
+              f"({base.get('window_days')} days to {base.get('day')}; {base.get('source')}). Now **{mtxt}** of it, "
+              f"over the {_ns_span(win)} to {f.get('as_of')}. {msm:g}x is {_usd(mi.get('usd_day'), False)}/day; "
+              f"on a log scale the firm is {mltxt} of the way"
+              + (". **Reached**: the next milestone is Jack's call (milestone_multiple in moat/northstar.json; "
+                 "the plan's stages), a decision for the email." if mi.get("reached") else "."))
+            a(f"- **The north star, {_f(ns.get('target_multiple')):.0f}x** (aspirational, no deadline): "
+              f"{_usd(ns.get('target_usd_day'), False)}/day; on a log scale the firm is {ltxt} of the way.")
+        pace = ns.get("pace") or {}
+        p = pace.get("prior") or {}
+        nd = pace.get("needs") or {}
+        span = _ns_span(pace.get("days") or NORTHSTAR_PACE_DAYS)
+        hz = [str(mo) for mo in NORTHSTAR_MILESTONE_MONTHS if str(mo) in nd]
+        need = (f"; {msm:g}x in " + " / ".join(hz) + " months needs " + " / ".join(f"{nd[k]:.2f}x" for k in hz)
+                + f" every {span}, sustained") if hz else ""
+        if pace.get("growth") is not None:
+            a(f"- **Pace [M]:** the last {span} ran {pace['growth']:.2f}x the {span} before them "
+              f"({_usd(p.get('usd_day'))}/day to {p.get('to')}){need}.")
+        elif p or need:
+            a(f"- **Pace [M]:** the {span} to {p.get('to')} ran {_usd(p.get('usd_day'))}/day{need}.")
+        a(f"- **Profit to date [M]:** {_usd(f.get('profit'))} (account {_usd(f.get('account_value'), False)} - "
+          f"deposits {_usd(f.get('deposited'), False)} + withdrawals {_usd(f.get('withdrawn'), False)}); "
+          f"{_usd(f.get('est'))} with the {_usd(f.get('unpaid'), False)} of rewards not yet paid [MOD].")
+        ra = f.get("risk_all") or {}
+        rw = f.get("risk_window") or {}
+        if ra.get("n"):
+            dd = f.get("drawdown_now")
+            pk = f.get("peak") or {}
+            ddtxt = "at a new peak" if not dd else f"{_usd(dd)} below the {pk.get('d')} peak"
+            a(f"- **Risk [M], {ra['n']} days from {ra.get('from')}:** Sharpe {_fmt(ra.get('sharpe'))}, Sortino "
+              f"{_fmt(ra.get('sortino'))}, worst day {_usd(ra.get('worst'))}, max drawdown {_usd(ra.get('max_dd'))}, "
+              f"{ra.get('green')} of {ra['n']} days green; now {ddtxt}. Last {_ns_span(rw.get('days') or win)}: "
+              f"Sharpe {_fmt(rw.get('sharpe'))}, worst day {_usd(rw.get('worst'))}, max drawdown "
+              f"{_usd(rw.get('max_dd'))}.")
+        roa = f.get("return_on_account_yr")
+        coll = f.get("collateral_returned")
+        cash = f.get("cash")
+        a(f"- **Capital [M]:** account {_usd(f.get('account_value'), False)}, net invested "
+          f"{_usd(f.get('net_invested'), False)}"
+          + (f"; the run-rate over {_ns_span(win)} is {roa * 100:.0f}% a year on the account" if roa is not None else "")
+          + (f"; cash {_usd(cash, False)} counts {_usd(coll, False)} of collateral Kalshi released early and takes "
+             f"back as the positions change or settle (net of it {_usd(_f(cash) - _f(coll), False)})"
+             if coll is not None and cash is not None else "") + ".")
+        daily = f.get("daily") or []
+        if daily:
+            a("- **Day by day [M]** (07:00 to 07:00 ET): " + ", ".join(f"{d[5:]} {_usd(v)}" for d, v in daily[-10:]))
+    im = ns.get("imm") or {}
+    if im:
+        sh = im.get("share_of_firm_30d")
+        a(f"- **The IMM, 30 days:** net {_usd(im.get('net_day_30d'))}/day (rewards {_usd(im.get('rew_day_30d'))} "
+          f"[MOD] + trading {_usd(im.get('pnl_day_30d'))} [M]), max drawdown {_usd(im.get('max_dd_30d'))}"
+          + (f"; about {sh * 100:.0f}% of the firm's 30-day profit (the bases differ: its rewards are the bot's "
+             "model, the firm's are paid)" if sh is not None else "") + ".")
+    sy = ns.get("system") or {}
+    if sy:
+        fl = sy.get("flags") or {}
+        fs = sy.get("failed_sections") or []
+        git = (f"; the live tree {sy.get('unpushed')} commits ahead of origin/main, {sy.get('dirty')} tracked files "
+               f"modified, {sy.get('untracked')} untracked" if sy.get("unpushed") is not None else
+               "; git state not read (section 6)")
+        a("- **The system today:** flags " + (", ".join(f"{k} {fl[k]}" for k in sorted(fl)) or "none")
+          + f"; sections failed {len(fs)}" + (f" ({', '.join(fs)})" if fs else "")
+          + f"; scheduled tasks failing {len(sy.get('tasks_failing') or [])} ({sy.get('tasks_chronic') or 0} chronic)"
+          + git + ".")
+    if ns.get("plan_error"):
+        a(f"- **The plan:** {ns['plan_error']}: a finding of kind review.")
+    pl = ns.get("plan")
+    if not pl:
+        a("- **No plan yet** (moat/northstar.json is missing): write the gap map before setting steps.")
+    else:
+        a("")
+        a(f"Workstreams (moat/northstar.json, updated {pl.get('updated') or pl.get('created')}):")
+        a("")
+        a("| Workstream | Now | Ideal | Done | Next (due) |")
+        a("|---|---|---|---:|---|")
+        for w in pl.get("workstreams") or []:
+            nx = w.get("next") or {}
+            nxt = ((f"{nx.get('id')} {_cell(nx.get('title'), 70)} [{nx.get('status')}]"
+                    + (f" due {nx['due']}" if nx.get("due") else "")) if nx else "all done")
+            if w.get("overdue"):
+                nxt += f" **overdue: {', '.join(str(x) for x in w['overdue'])}**"
+            a(f"| {_cell(w.get('name'), 30)} | {_cell(w.get('now'), 90)} | {_cell(w.get('ideal'), 90)} | "
+              f"{w.get('done')}/{w.get('total')} | {nxt} |")
+        for p_ in pl.get("principles") or []:
+            a(f"- Principle: {p_}")
+    st = ns.get("steps") or {}
+    if st:
+        a("")
+        bs = st.get("by_status") or {}
+        a(f"Steps (ledger kind northstar): {st.get('n', 0)} in all, {st.get('n_open', 0)} open"
+          + (" (" + ", ".join(f"{k} {bs[k]}" for k in sorted(bs, key=str)) + ")" if bs else "")
+          + f". Moved forward on the day: {', '.join(st.get('moved_1d') or []) or 'nothing'}; in 7 days "
+          f"{len(st.get('moved_7d') or [])}; in 30 days {st.get('n_moved_30d', 0)}.")
+        if st.get("stalled"):
+            ds = st.get("days_since")
+            n = ds if ds is not None else st.get("plan_age_days")
+            a(f"**No step forward for {n} days.** Say so plainly at the top of the north-star section, and why.")
+        elif st.get("last_forward"):
+            a(f"Last step forward: {st['last_forward']} ({st.get('days_since')} days before the review day).")
+        for x in st.get("set_yesterday") or []:
+            a(f"- Set the day before: {x['id']} [{x.get('status')}] {_cell(x.get('title'), 90)}")
+        for x in (st.get("open") or [])[:12]:
+            a(f"- Open: {x['id']} [{x.get('status')}] {x.get('workstream') or '?'}: {_cell(x.get('title'), 90)}")
 
 
 def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = None) -> dict:
@@ -7342,10 +9301,28 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
         ev["coverage"] = _section("coverage", sec_coverage, day)
     if want("system"):
         ev["system"] = _section("system", sec_system, day, bootstrap_days=bootstrap_days)
+    # 6b. the independent limits audit, every 5 min (Jack 2026-12-06: "Yes, add it"): its day
+    # and whether it is still running now; IMM_REVIEW_LIMITS_AUDIT=0 turns it off
+    if want("limits_audit") and os.environ.get("IMM_REVIEW_LIMITS_AUDIT", "1") != "0":
+        ev["limits_audit"] = _section("limits_audit", sec_limits_audit, day)
+    # 6c. the day's email (Jack 2026-12-06: "daily review should also comb through emails of the
+    # day and flag any that still need actioning"): read-only, headers only; after the system
+    # section, whose Remote Control read it reuses; IMM_REVIEW_EMAIL=0 turns it off
+    if want("email") and os.environ.get("IMM_REVIEW_EMAIL", "1") != "0":
+        ev["email"] = _section("email", sec_email, day, ev)
+    # 6d. the cheap-side books' far-dated series for Jack's OK (Jack 2026-12-06: "bring 'cheap book
+    # suggestions for you to approve' into the daily review email so its centralized");
+    # IMM_REVIEW_CHEAP=0 turns it off
+    if want("cheap") and os.environ.get("IMM_REVIEW_CHEAP", "1") != "0":
+        ev["cheap"] = _section("cheap", sec_cheap_approvals, day)
     if want("data"):
         ev["data"] = _section("data", sec_data, day)
     if want("changes"):
         ev["changes"] = _section("changes", sec_changes, day)
+    # 8b. what the rules did on their own: the wave pace-offs and the family size steps (P4,
+    # 2026-12-04: "reports what it did instead of asking"); IMM_REVIEW_RULES=0 turns it off
+    if want("rules") and os.environ.get("IMM_REVIEW_RULES", "1") != "0":
+        ev["rules"] = _section("rules", sec_rules, day)
     commits = (ev.get("changes") or {}).get("commits") or []
     ev["ledger"] = _section("ledger", sec_ledger, day, commits)
     # every IMM change, measured at 7 days (Jack 2026-11-26); IMM_REVIEW_REGISTRY=0 turns it off
@@ -7369,6 +9346,11 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # the system section, whose bot-log pass and git state they read
     if want("flags") and os.environ.get("IMM_REVIEW_FLAGS", "1") != "0":
         ev["flags"] = _section("flags", sec_flags, day, ev)
+    # 0b. the north star (Jack 2026-12-06): the whole firm against its milestone (2x first), the
+    # plan's workstreams and the steps taken; after the flags and the system section, whose
+    # counts it reads; IMM_REVIEW_NORTHSTAR=0 turns it off
+    if want("northstar") and os.environ.get("IMM_REVIEW_NORTHSTAR", "1") != "0":
+        ev["northstar"] = _section("northstar", sec_northstar, day, ev)
     if want("self"):          # last: it reads the other sections' times and the ledger
         ev["self"] = _section("self", sec_self, day, ev)
     ev["secs"] = round(time.time() - t0, 1)
@@ -7881,6 +9863,46 @@ def _ev_changes(ev: dict, a) -> None:
       + ("; ".join(f"{x['file']} {x['change']}" for x in cfg.get("changes") or []) or "no changes"))
 
 
+def _ev_rules(ev: dict, a) -> None:
+    # 8b what the rules did on their own (P4)
+    ru = ev.get("rules")
+    if ru is None:
+        return
+    a("\n## 8b. What the rules did on their own (reported, not asked)")
+    if ru.get("error"):
+        a(f"FAILED: {ru['error']} -- a finding of kind review.")
+        return
+    a("Rules acting as built (P4, Jack 2026-12-03: the wave pacer \"reports what it did instead of asking\"): "
+      "report them; a decision card only where one acted where it should not have.")
+    po = ru.get("pace_offs") or {}
+    ws = po.get("waves") or []
+    a("Wave pace-offs (every wave's main group since P4: a market pacing under its wave's $ -- default $0.75 -- "
+      "on 2 reads 10+ min apart, 19+ h into its period, rests nothing until its next period): "
+      + (f"{po['n']} market(s) on {len(ws)} wave(s)." if po.get("n") else "none in the day."))
+    for w in ws:
+        ms = w.get("markets") or []
+        more = int(_f(w.get("n"))) - len(ms)
+        a(f"- {w['wave']}: {w['n']} off under ${_f(w.get('under')):.2f}: "
+          + ", ".join(f"{m.get('ticker')} ${_f(m.get('proj')):.2f} ({_f(m.get('hours_in')):.0f} h in)" for m in ms)
+          + (f", and {more} more" if more > 0 else ""))
+    ss = ru.get("size_steps") or {}
+    ce, mv, fams = ss.get("ceilings") or [], ss.get("moves") or [], ss.get("families") or []
+    if not ce and not fams:
+        a("Size steps: no family has a ceiling (size_ceilings.json in the bot's status dir), so nothing steps.")
+        return
+    a("Size steps (imm_size_steps.py: x1.5 toward a family's \"size\" ceiling while the last step's 7-day "
+      f"readout is positive; back x1/1.5 and held when it is not): {len(mv)} move(s) in the day.")
+    for m in mv:
+        a(f"- {m.get('at')} {m.get('key')}: x{_f(m.get('from')):g} -> x{_f(m.get('to')):g} "
+          f"({m.get('dir')}: {m.get('why')}) [{m.get('reg')}]")
+    now_ = "; ".join(f"{f['key']} x{_f(f.get('mult')) or 1:g}" + (f" HELD since {f['hold']}" if f.get("hold") else "")
+                     for f in fams)
+    cl = "; ".join(f"{c['key']}" + (f" size x{_f(c.get('size')):g}" if c.get("size") is not None else "")
+                   + (f" event {_f(c.get('event')):,.0f}" if c.get("event") is not None else "") for c in ce)
+    a(f"Now: {now_ or 'no family stepped'}. Ceilings: {cl or 'none'} (an event ceiling not set here is the "
+      "bot's IMM_EVENT_ROOM_CEILING).")
+
+
 def _ev_ledger(ev: dict, a) -> None:
     # 9 ledger
     lg2 = ev.get("ledger") or {}
@@ -7964,6 +9986,7 @@ def _ev_moat(ev: dict, a) -> None:
 # evidence.md at 0 bytes and collect exited 1, R-261127-05).
 EV_SECTIONS = (
     ("0. Flags", _ev_flags),
+    ("0b. North star", _ev_northstar),
     ("1. Scorecard", _ev_scorecard),
     ("1b. Every strategy", _ev_books),
     ("2. Attribution", _ev_attribution),
@@ -7972,8 +9995,12 @@ EV_SECTIONS = (
     ("4. Counterfactual", _ev_counterfactual),
     ("5. Coverage and uptime", _ev_coverage),
     ("6. System health", _ev_system),
+    ("6b. Limits audit", _ev_limits_audit),
+    ("6c. Email", _ev_email),
+    ("6d. Cheap-side approvals", _ev_cheap),
     ("7. Data health", _ev_data),
     ("8. Changes", _ev_changes),
+    ("8b. What the rules did", _ev_rules),
     ("9. Ledger", _ev_ledger),
     ("10. The moat", _ev_moat),
     ("11. The review itself", lambda ev, a: render_self(ev.get("self") or {}, a)),
@@ -8291,13 +10318,37 @@ def render_allocation(al: dict, a) -> None:
               f"x{_fmt(ca[0])} / x{_fmt(ca[1])} | {rec} |")
     props = al.get("proposals") or []
     a(f"PROPOSALS (p10 gain above zero, p50 at least {usd(ru.get('min_gain'))}/day, {ru.get('min_days')}+ days of "
-      f"data, no registered change in the last {ru.get('recent_days')} days):")
+      f"data, no registered change in the last {ru.get('recent_days')} days"
+      + (", or an add whose family's changes each have an expected move on file under its p10" if ru.get("holdout")
+         else "") + "):")
     if not props:
         a("- none clears the bar today")
     for p in props:
         a(f"- {p['kind'].upper()} {p['family']} x{_fmt(p['k'])} ({usd(p.get('capital'))} resting a day): "
           f"net {usd(p['p50'])}/day [{usd(p['p10'])}, {usd(p['p90'])}], P(gain) {_fmt(p.get('p_gain'), 2)}; "
-          f"net per $1k now {_fmt(p.get('net_per_1k'))}, t {_fmt(p.get('t'))}.")
+          f"net per $1k now {_fmt(p.get('net_per_1k'))}, t {_fmt(p.get('t'))}."
+          + (" Beside the family's changes in the last 7 days, each expected to move it less than this add's p10: "
+             + "; ".join(f"{c.get('key')} ({c.get('day')}, {usd(c.get('expect_usd_day'), False)}/day expected)"
+                         for c in p["beside"]) if p.get("beside") else ""))
+    hos = al.get("holdouts") or []
+    if hos:
+        a(f"ADD HOLDOUTS (R-261205-10: an add that clears the bar on a family a registered change touched in the "
+          f"last {ru.get('recent_days')} days, with no expected move on file under its p10 for each). Half the "
+          "family's series take the step and half stay as they are; both halves carry the changes, so the "
+          "difference in net per $1k resting between them is the step's alone (MODELLED below; the holdout "
+          "measures it):")
+        for h in hos:
+            fam = h["family"]
+            a(f"- HOLDOUT {fam} x{_fmt(h['k'])} on half its series for {h.get('read_days')} days: a series steps "
+              f"when sha256(\"{h.get('salt')}:{fam}:<series>\")'s first byte is odd (imm_allocation.holdout_arm; "
+              f"the bot's size split test hashes the same way with IMM_SIZE_TEST_SALT=\"{h.get('salt')}:{fam}\", "
+              "but it is book-wide today, so running this needs a family filter). Metric: net per $1k resting a "
+              "day, the step half minus the hold half. The whole step models net "
+              f"{usd(h['p50'])}/day [{usd(h['p10'])}, {usd(h['p90'])}], P(gain) {_fmt(h.get('p_gain'), 2)}; the step "
+              f"half rests about {usd(h.get('arm_capital'))} more a day. Both halves carry "
+              f"{len(h.get('carries') or [])} change(s) ({', '.join((h.get('carries') or [])[:6])}"
+              + (" ..." if len(h.get("carries") or []) > 6 else "")
+              + f"); {len(h.get('unknown') or [])} with no expected move on file under the p10.")
     ex = al.get("experiment")
     if ex:
         a(f"ADD EXPERIMENT (no add clears the bar; the best-measured family): {ex['family']} x{_fmt(ex['k'])} "
@@ -8961,13 +11012,13 @@ def _plan_text(f: dict) -> str:
 
 
 def plan_checks(obj: dict) -> List[dict]:
-    """Every plan in a findings.json object (findings, ideas, compound)
-    against the code: [{"fingerprint", "section", "id", "msg"}], less the ids
-    a plan answers in plan.checks_ok."""
+    """Every plan in a findings.json object (findings, ideas, compound,
+    northstar) against the code: [{"fingerprint", "section", "id", "msg"}],
+    less the ids a plan answers in plan.checks_ok."""
     knobs, defaults = _bot_knobs()
     cache: dict = {}
     out = []
-    for sec in ("findings", "ideas", "compound"):
+    for sec in ("findings", "ideas", "compound", "northstar"):
         for f in (obj or {}).get(sec) or []:
             if not isinstance(f, dict) or not isinstance(f.get("plan"), dict):
                 continue
@@ -9071,10 +11122,14 @@ def _changes_cli(a, ap) -> int:
             sc, why = clean_scope(raw)
             if sc is None:
                 ap.error(why)
-        if sc is None and not a.metric and not a.expect:
-            ap.error("changes scope needs a scope flag, --metric or --expect")
-        registry_append({"op": "scope", "key": k, "scope": sc or it.get("scope"), "metric": a.metric,
-                         "expect": a.expect, "by": a.by, "day": day.isoformat()})
+        eu = usd_day(a.expect_usd_day)
+        if a.expect_usd_day is not None and eu is None:
+            ap.error("--expect-usd-day must be a finite number ($/day)")
+        if sc is None and not a.metric and not a.expect and eu is None:
+            ap.error("changes scope needs a scope flag, --metric, --expect or --expect-usd-day")
+        registry_append(dict({"op": "scope", "key": k, "scope": sc or it.get("scope"), "metric": a.metric,
+                              "expect": a.expect}, **({"expect_usd_day": eu} if eu is not None else {}),
+                             by=a.by, day=day.isoformat()))
     print(f"{a.action}: {k}")
     return 0
 
@@ -9117,6 +11172,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ch.add_argument("--" + f)
     ch.add_argument("--book", action="store_true")
     ch.add_argument("--metric", choices=CHANGE_METRICS)
+    ch.add_argument("--expect-usd-day", type=float, help="the change's expected move, net $/day (section 14)")
     pp = sub.add_parser("put", help="write findings.json or review.md from stdin into the day's folder; "
                                     "prints the plan checks on what it wrote")
     pp.add_argument("name", choices=PUT_NAMES)

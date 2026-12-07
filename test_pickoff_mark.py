@@ -13,11 +13,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
 import test_pvd_waves as base     # noqa: F401 -- its temp paths, before pvd_waves loads
 import kalshi_reads               # test_pvd_waves' stand-in
 import pvd_waves as pw
-import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
 
 assert "pvdw_test_" in pw.REGISTRY and "pvdw_test_" in pw.PICK_STATE, (pw.REGISTRY, pw.PICK_STATE)
 

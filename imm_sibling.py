@@ -84,7 +84,16 @@ INPUT_FILES: Tuple[str, ...] = (
     "size_test_stop.txt",
     "astest_stop.txt", "astest_bb_stop.txt", "astest_vh_stop.txt",
     "astest_pick_stop.txt", "astest_mlb_stop.txt",
-    # the lists the tools write: waves, enrollments, cutoffs, news stand-downs
+    # the OFF FILES (off_file_present): a feature's switch, by hand
+    "quote_trials_off.txt", "shape_auto_off.txt", "info_risk_gate_off.txt",
+    "fallback_cutoff_rule_off.txt",
+    # the family ceilings (by hand) and the size steps (imm_size_steps.py)
+    "size_ceilings.json", "size_steps.json",
+    # the info-risk gate's verdicts (imm_info_risk.py) and Jack's keeps
+    "info_risk_verdicts.json", "info_risk_keep.json",
+    # the lists the tools write: waves, enrollments, cutoffs, news stand-downs,
+    # quote trials (imm_quote_trials.py), shape joins (imm_shape_join.py)
+    "quote_trials.json", "shape_auto_series.json",
     "post_vote_dead_books.json",
     "cheap_side_books.json",
     "astest_picks.json",
@@ -121,6 +130,10 @@ OWN_FILES: Tuple[str, ...] = (
     "politics_news_fills.json", "book_lead_usual.json",
     "crypto_series.json", "vercel_series.json", "pokemon_products_auto.json",
     "listed_combo_seen.json", "zillow_home_cache.json",
+    # its fallback-cutoff clock (first sightings: a mirror's first start meets
+    # every such event anew -- MIRROR_RUNBOOK seeds it from the primary's) and
+    # its programmed counts (the 7am digest reads the primary's)
+    "cutoff_fallback_seen.json", "event_programmed_n.json",
     # one-shot commands about ONE account's book: write them into the dir of
     # the instance they are for
     "event_live_clear.txt", "own_book_flatten.txt",

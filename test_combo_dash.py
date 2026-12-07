@@ -942,5 +942,40 @@ class Guards(unittest.TestCase):
         self.assertNotIn("Guard on:", page)
 
 
+class TimeAxis(unittest.TestCase):
+    """2026-12-04: the time axis had no step past 2 days, so once the P&L series
+    ran longer than 14 days the page build raised StopIteration and every
+    request got a 500. The series ends at the box's now, so Dash, PageCacheTests
+    and Task failed from 11/20 (about 00:30-01:10Z), 14 days after this file's
+    11/06 fills."""
+
+    def test_spans_up_to_14_days_keep_their_steps(self):
+        self.assertEqual(cd._x_ticks(NOW, NOW + 86400)[1], 21600)
+        self.assertEqual(cd._x_ticks(NOW, NOW + 14 * 86400)[1], 172800)
+
+    def test_every_longer_span_gets_a_step_and_at_most_7_ticks(self):
+        last = 0
+        for days in (14.5, 20, 28, 29, 49, 60, 98, 99, 400, 3650):
+            xs, st = cd._x_ticks(NOW, NOW + days * 86400)
+            self.assertTrue(1 <= len(xs) <= 7, (days, len(xs), st))
+            self.assertGreaterEqual(st, last, days)
+            last = st
+        self.assertEqual(cd._x_ticks(NOW, NOW + 99 * 86400)[1], 3 * 604800)   # whole weeks
+
+    def test_steps_of_days_are_labelled_by_date(self):
+        xs, st = cd._x_ticks(NOW, NOW + 30 * 86400)
+        self.assertEqual(st, 604800)
+        self.assertEqual([cd._x_label(x, st) for x in xs], ["Nov 12", "Nov 19", "Nov 26", "Dec 3"])
+        xs, st = cd._x_ticks(NOW, NOW + 14 * 86400)                            # unchanged
+        self.assertEqual(cd._x_label(xs[0], st), "Sat 12:00 AM")
+
+    def test_a_month_of_pnl_draws(self):
+        pts = [{"t": NOW + i * 86400, "total": float(i), "premium": i / 2, "trading": i / 2, "fees": 0.0}
+               for i in range(31)]
+        svg = cd.chart_pnl(pts)
+        self.assertIn("<svg", svg)
+        self.assertIn(">Nov 12<", svg)
+
+
 if __name__ == "__main__":
     unittest.main()

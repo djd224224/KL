@@ -36,9 +36,13 @@ says `b` and A has been restarted.
 
 1. **A's HALT stops both.** B also has its own HALT, which stops B only.
 2. **Inputs come from A.** Each cycle B copies the files that Jack and the
-   tools write into A's dir (stops, wave lists, unwind switches, cutoff
-   overrides, and the keyed feeds' fairs). See `imm_sibling.INPUT_FILES`.
-   B does not run the paid-key refreshers itself (one key, one caller).
+   tools write into A's dir (stops, wave lists, unwind switches, the
+   features' off files, family ceilings and size steps, the info-risk
+   verdicts and keeps, quote trials, cutoff overrides, and the keyed feeds'
+   fairs). See `imm_sibling.INPUT_FILES`. B does not run the paid-key
+   refreshers itself (one key, one caller). What a bot works out for itself
+   stays its own (`OWN_FILES`), such as its fallback-cutoff clock: B starts
+   that clock from A's once (go-live step 3).
 3. **B quotes only while A is guarded or down.** If A runs unguarded, B
    cancels its book and idles. A, unarmed, refuses to start while B still
    quotes. If A is down (its status is stale), B keeps going.
@@ -123,6 +127,15 @@ says `b` and A has been restarted.
    A runs these at 1,000 events, $3,000,000, 12,000, 1,500, 150 per market,
    1,000 per event, $8,000 and 25 ms. B otherwise launches with A's launcher
    settings (`-Probe`), and these lines override them.
+
+   Then start B's fallback-cutoff clock from A's. A bot quotes an event whose
+   only date is the ticker's for one refresh after it first sees it, then
+   stands it down until research dates it. Without A's sightings, B's first
+   refresh would quote every event A already stands down. Copy it once,
+   before B's first start (it never overwrites a file B already has):
+   ```powershell
+   $s = 'C:\Users\jackd\Documents\KL\run-logs\incentive-mm\cutoff_fallback_seen.json'; $d = 'C:\Users\jackd\Documents\KL\run-logs\incentive-mm-b\cutoff_fallback_seen.json'; if ((Test-Path $s) -and -not (Test-Path $d)) { Copy-Item $s $d }
+   ```
 4. Arm A, then restart it with a task bounce (the launcher reads the file at
    start):
    ```powershell

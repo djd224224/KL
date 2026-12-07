@@ -11,10 +11,11 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
 import imm_family_watch as fw
 import imm_rows
 import incentive_mm as imm
-import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
 imm_test_sandbox.install(imm)
 
 US = {"category": "Elections", "tags": ["Other US Elections"]}
@@ -2540,6 +2541,63 @@ class TestOnePersonDecides(unittest.TestCase):
             out = imm_rows.lookup(self.RINER)
         self.assertIn('ONE PERSON DECIDES ("drop out"): never a not-a-vote row', out.splitlines()[1])
 
+class TestFallbackDateResearch(unittest.TestCase):
+    """P6 FALLBACK CUTOFFS (Jack 2026-12-04: "no market keeps a fallback cutoff
+    past one refresh"): the bot records a config gap for an event cut off on a
+    ticker date nothing corroborates and stands it down from its next
+    refresh; the watch researches it (kind "date") until a start is on file."""
+
+    EV = "KXBELGRADEMAYOR-28JUN30"
+
+    def setUp(self):
+        p = mock.patch.object(fw, "DATE_RESEARCH", True)    # off by default (the landing review)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _gaps(self):
+        with mock.patch.dict(imm._config_gaps, clear=True), \
+                mock.patch.object(imm, "_write_config_gaps", lambda: None):
+            imm._release_guard_warned.discard(self.EV)
+            try:
+                fb = imm.FallbackCutoffs()
+                fb.begin()
+                fb.gate("KXBELGRADEMAYOR", self.EV, imm.parse_event_date(self.EV),
+                        datetime(2029, 6, 30, 14, tzinfo=timezone.utc), 1000.0)
+                return dict(imm._config_gaps)
+            finally:
+                imm._release_guard_warned.discard(self.EV)
+
+    def test_the_bots_gap_is_a_date_target_until_a_start_is_on_file(self):
+        gaps = self._gaps()
+        self.assertEqual(fw.gap_kind(gaps[self.EV]["msg"]), "date")
+        with mock.patch.object(fw.ieo, "discover_broadcast_mention_events", lambda c, now: []), \
+                mock.patch.object(fw.imm, "load_file_event_overrides", lambda: 0), \
+                mock.patch.dict(fw.imm.EVENT_START_OVERRIDES, {}, clear=True):
+            self.assertEqual(sorted(fw.live_gaps(gaps)), [self.EV])
+            t = fw.research_targets(None, gaps, datetime.now(timezone.utc), dry=True)
+            tgt = t[f"gap:{self.EV}"]
+            self.assertEqual((tgt["kind"], tgt["series"]), ("date", "KXBELGRADEMAYOR"))
+            self.assertFalse(fw.target_fixed(tgt))
+            fw.imm.EVENT_START_OVERRIDES[self.EV] = datetime(2028, 6, 1, 18, tzinfo=timezone.utc)
+            self.assertEqual(fw.live_gaps(gaps), {})
+            self.assertTrue(fw.target_fixed(tgt))
+
+    def test_off_by_default_the_gap_alerts_instead(self):
+        # the landing review (12/04): research's answer is a start on file, which
+        # wins over the rules a ticker date carries -- off until it writes a date
+        gaps = self._gaps()
+        with mock.patch.object(fw, "DATE_RESEARCH", False), \
+                mock.patch.object(fw.ieo, "discover_broadcast_mention_events", lambda c, now: []), \
+                mock.patch.object(fw.imm, "load_file_event_overrides", lambda: 0), \
+                mock.patch.dict(fw.imm.EVENT_START_OVERRIDES, {}, clear=True):
+            t = fw.research_targets(None, gaps, datetime.now(timezone.utc), dry=True,
+                                    date_events={self.EV: {"series": "KXBELGRADEMAYOR"}})
+            self.assertNotIn(f"gap:{self.EV}", t)
+            self.assertEqual(sorted(fw.live_gaps(gaps)), [self.EV])     # it stays a live gap
+        src = open(fw.__file__, encoding="utf-8").read()
+        self.assertIn('DATE_RESEARCH = os.environ.get("IMM_WATCH_DATE_RESEARCH", "0") == "1"', src)
+
+
 class TestUpcomingAlerts(unittest.TestCase):
     """Jack 2026-11-18 ("any other checks/watches that i currently do, that
     should be applied to upcoming programs?" -> "Yes, build them"): the dark
@@ -2608,6 +2666,57 @@ class TestUpcomingAlerts(unittest.TestCase):
         self.assertTrue(self._items(rows, targets=starts)["upcoming:KXPOWERSLAPMATCH"]["hold"])
         one = {"start:KXPOWERSLAPMATCH-26NOV19AAABBB": {"kind": "powerslap"}}
         self.assertFalse(self._items(rows, targets=one)["upcoming:KXPOWERSLAPMATCH"]["hold"])
+
+    def test_an_undated_dark_upcoming_event_is_researched_before_it_alerts(self):
+        # P6 (Jack 2026-12-04; the proposal: "a cutoff at or before its program
+        # start triggers research instead of an email"); off by default since
+        # the landing review (12/04), on here
+        p = mock.patch.object(fw, "DATE_RESEARCH", True)
+        p.start()
+        self.addCleanup(p.stop)
+        ev = "KXTWNOMKMT-27DEC31"
+        rows = [dict(self._row(ev + "-HYH", "no", "cutoff at or before the start"),
+                     cutoff_src="ticker?"),
+                dict(self._row("KXBAR-26NOV20-T1", "no", "cutoff at or before the start"),
+                     cutoff_src="unknown:no verified election day")]
+        state = {"research": {}}            # (an empty dict would be replaced by _items)
+        items = self._items(rows, state=state)
+        q = state["date_research"]
+        self.assertEqual(sorted(q), [ev])                        # a date would fix it
+        self.assertEqual((q[ev]["series"], q[ev]["src"], q[ev]["seen"]),
+                         ("KXTWNOMKMT", "ticker?", self.NOW.timestamp()))
+        self.assertIn("would start dark", q[ev]["msg"])
+        # its item waits for research; the fail-closed one alerts as before
+        self.assertEqual((items["upcoming:KXTWNOMKMT"]["hold"],
+                          items["upcoming:KXTWNOMKMT"]["researched"]), (True, True))
+        self.assertFalse(items["upcoming:KXBAR"]["hold"])
+        # the next run's research pass targets it (kind "date")
+        with mock.patch.object(fw.ieo, "discover_broadcast_mention_events", lambda c, now: []), \
+                mock.patch.object(fw.imm, "load_file_event_overrides", lambda: 0), \
+                mock.patch.dict(fw.imm.EVENT_START_OVERRIDES, {}, clear=True):
+            evs = fw.date_research_events(state, self.NOW.timestamp() + 1800)
+            t = fw.research_targets(None, {}, self.NOW, dry=True, date_events=evs)
+            tgt = t[f"gap:{ev}"]
+            self.assertEqual((tgt["kind"], tgt["event"], tgt["series"], tgt["upcoming"]),
+                             ("date", ev, "KXTWNOMKMT", True))
+            self.assertFalse(fw.target_fixed(tgt))
+            prompt = fw.research_prompt([(f"gap:{ev}", tgt, "")])
+            self.assertIn("the EARLIEST moment this market's OUTCOME can be known", prompt)
+            self.assertIn(f'imm_earnings_overrides.py --set {ev} "YYYY-MM-DDTHH:MM:00-05:00"',
+                          prompt)
+            # a give-up alerts it (researched, no longer held)
+            st = dict(state, research={f"gap:{ev}": {"status": "judgment", "attempts": 1}})
+            it = self._items(rows, targets=t, state=st)["upcoming:KXTWNOMKMT"]
+            self.assertEqual((it["hold"], it["researched"]), (False, True))
+            # dated: no target, fixed
+            fw.imm.EVENT_START_OVERRIDES[ev] = datetime(2027, 6, 1, 2, tzinfo=timezone.utc)
+            self.assertTrue(fw.target_fixed(tgt))
+            self.assertEqual(fw.research_targets(None, {}, self.NOW, dry=True, date_events=evs),
+                             {})
+        # an entry lapses DATE_RESEARCH_KEEP_H after the pass last saw it dark
+        later = self.NOW.timestamp() + fw.DATE_RESEARCH_KEEP_H * 3600 + 1
+        self.assertEqual(fw.date_research_events(state, later), {})
+        self.assertEqual(state["date_research"], {})
 
     def test_the_email_says_when_it_starts_and_why_it_would_be_dark(self):
         rows = [self._row("KXGRAMMY-BAMA69-LOS", "no", "cutoff at or before the start"),
@@ -2710,3 +2819,562 @@ class TestUpcomingAlerts(unittest.TestCase):
                                  "w2": {"series": ["KXOFFEVENT"], "enabled": False}}}, f)
         self.assertEqual(fw.wave_listed_series(path), {"KXGOLDEVENT", "KXUSDJPYEVENT"})
         self.assertEqual(fw.wave_listed_series(os.path.join(tmp, "absent.json")), set())
+
+
+class TestInfoRiskGate(unittest.TestCase):
+    """THE INFO-RISK GATE (Jack 2026-12-03, "Build P1 and P3"): a series one
+    person or office decides, when it chooses, is held out of every automatic
+    path. The watch calls it DON'T QUOTE, pages nobody about it and lists it
+    on Monday; a list Jack makes by hand, or his keep, wins."""
+    HELD = {"verdict": "hold", "kind": "runs or quits", "word": "run for",
+            "why": "one person or office decides it, when it chooses (\"run for\")",
+            "title": "Will X run for Senate?", "first_held": "2026-12-03T15:44:45Z"}
+    MONDAY = datetime(2026, 12, 7, 12, 30, tzinfo=timezone.utc).timestamp()   # 07:30 ET
+    IT = {"category": "Elections", "est": 9.0, "est_total": 500.0}
+
+    def setUp(self):
+        for p in (mock.patch.object(imm, "INFO_RISK_HELD", {"KXZZRUN": dict(self.HELD)}),
+                  mock.patch.object(imm, "INFO_RISK_KEEP", set()),
+                  mock.patch.object(imm, "INFO_RISK_KEEP_ENV", frozenset()),
+                  mock.patch.object(imm, "INFO_RISK_GATE", True),
+                  mock.patch.object(fw, "family_name", lambda s, c="": "")):
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertIsNone(imm.info_risk_hand_listed("KXZZRUN"))
+
+    def test_a_held_series_is_dont_quote(self):
+        call, why = fw.quote_call("new:KXZZRUN", self.IT, {})
+        self.assertEqual(call, "DON'T QUOTE")
+        self.assertIn('the info-risk gate holds it (runs or quits: "run for")', why)
+        self.assertIn('"keep KXZZRUN" quotes it anyway', why)
+        # an event's key and an upcoming program's read their series the same way
+        self.assertEqual(fw.quote_call("gap:KXZZRUN-28", self.IT, {})[0], "DON'T QUOTE")
+        self.assertEqual(fw.quote_call("upcoming:KXZZRUN", self.IT, {})[0], "DON'T QUOTE")
+        # an open series is called as before
+        self.assertNotEqual(fw.quote_call("new:KXZZOPEN", self.IT, {})[0], "DON'T QUOTE")
+
+    def test_jacks_hand_list_or_keep_wins(self):
+        with mock.patch.object(imm, "ALLOW_SERIES", imm.ALLOW_SERIES | {"KXZZRUN"}):
+            self.assertIsNone(fw.info_risk_hold("KXZZRUN"))
+            self.assertNotEqual(fw.quote_call("new:KXZZRUN", self.IT, {})[0], "DON'T QUOTE")
+        self.assertIsNotNone(fw.info_risk_hold("KXZZRUN"))
+        imm.INFO_RISK_KEEP.add("KXZZRUN")                       # "keep KXZZRUN"
+        self.assertIsNone(fw.info_risk_hold("KXZZRUN"))
+        self.assertNotEqual(fw.quote_call("new:KXZZRUN", self.IT, {})[0], "DON'T QUOTE")
+        imm.INFO_RISK_KEEP.clear()
+        with mock.patch.object(imm, "INFO_RISK_GATE", False):   # IMM_INFO_RISK_GATE=0
+            self.assertIsNone(fw.info_risk_hold("KXZZRUN"))
+
+    def test_a_held_series_pages_nobody(self):
+        items = {"new:KXZZRUN": {}, "upcoming:KXZZRUN": {}, "gap:KXZZRUN-28": {},
+                 "new:KXZZOPEN": {}, "gap:KXZZOPEN-26DEC": {}}
+        taken = fw.drop_info_risk_held(items)
+        self.assertEqual(sorted(taken), ["gap:KXZZRUN-28", "new:KXZZRUN", "upcoming:KXZZRUN"])
+        self.assertEqual(sorted(items), ["gap:KXZZOPEN-26DEC", "new:KXZZOPEN"])
+
+    def test_the_monday_list_goes_once_a_week(self):
+        sent = []
+
+        class _Alerter:
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject):
+                sent.append((subject, body))
+                return True
+        verdicts = {"KXZZRUN": dict(self.HELD), "KXZZOPEN": {"verdict": "open", "kind": "measure"}}
+        progs = {"KXZZRUN-28-X": {}}
+        with mock.patch.object(fw.imm_info_risk, "load_verdicts", lambda *a, **k: verdicts), \
+                mock.patch.object(fw.imm_info_risk, "load_keeps", lambda *a, **k: {}), \
+                mock.patch.object(fw.imm_info_risk, "pools_per_day", lambda p: {"KXZZRUN": 40.0}), \
+                mock.patch.object(imm, "Alerter", _Alerter), \
+                mock.patch.object(fw, "log", lambda *a, **k: None):
+            state = {}
+            self.assertIsNone(fw.info_risk_weekly(progs, state, False, self.MONDAY - 3600))   # 06:30 ET
+            self.assertIsNone(fw.info_risk_weekly(progs, state, False, self.MONDAY - 86400))  # Sunday
+            subject = fw.info_risk_weekly(progs, state, True, self.MONDAY)                     # dry
+            self.assertEqual((sent, state), ([], {}))
+            self.assertIn("1 newly held this week, 1 held (1 paying $40/day in pools)", subject)
+            self.assertEqual(fw.info_risk_weekly(progs, state, False, self.MONDAY), subject)
+            self.assertEqual(len(sent), 1)
+            self.assertIn('- KXZZRUN: Will X run for Senate? -- runs or quits: "run for"; '
+                          'programs pay $40/day', sent[0][1])
+            self.assertNotIn("KXZZOPEN", sent[0][1])
+            self.assertTrue(state["info_risk_weekly_at"].startswith("2026-12-07T12:30"))
+            self.assertIsNone(fw.info_risk_weekly(progs, state, False, self.MONDAY + 3600))
+            self.assertEqual(len(sent), 1)                       # once that week
+            self.assertTrue(fw.info_risk_weekly(progs, state, False, self.MONDAY + 7 * 86400))
+            self.assertEqual(len(sent), 2)                       # and again the next Monday
+
+    def test_a_monday_list_that_did_not_send_goes_next_run(self):
+        sent, ok, logs = [], [False], []
+
+        class _Alerter:
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject):
+                sent.append(subject)
+                return ok[0]
+        with mock.patch.object(fw.imm_info_risk, "load_verdicts",
+                               lambda *a, **k: {"KXZZRUN": dict(self.HELD)}), \
+                mock.patch.object(fw.imm_info_risk, "load_keeps", lambda *a, **k: {}), \
+                mock.patch.object(fw.imm_info_risk, "pools_per_day", lambda p: {}), \
+                mock.patch.object(imm, "Alerter", _Alerter), \
+                mock.patch.object(fw, "log", logs.append):
+            state = {}
+            self.assertIsNone(fw.info_risk_weekly({}, state, False, self.MONDAY))
+            self.assertEqual((len(sent), state), (1, {}))           # no mail went: not stamped
+            self.assertIn("[WATCH] ! info-risk Monday list did not send; the next run tries "
+                          "again", logs)
+            ok[0] = True
+            self.assertTrue(fw.info_risk_weekly({}, state, False, self.MONDAY + 600))
+            self.assertEqual(len(sent), 2)
+            self.assertTrue(state["info_risk_weekly_at"].startswith("2026-12-07T12:40"))
+
+    def test_an_event_jack_listed_by_hand_still_pages(self):
+        # _allowed admits a named event, or a market on a wave list, before it
+        # asks the gate: the watch keeps that event's items and calls it as before
+        far = datetime.now(timezone.utc) + timedelta(days=30)
+        items = {"gap:KXZZRUN-28": {}, "start:KXZZRUN-29": {}, "gap:KXZZRUN-30": {},
+                 "new:KXZZRUN": {}}
+        with mock.patch.object(imm, "PVD_ENABLE", True), \
+                mock.patch.dict(imm.PVD_MARKETS, {"KXZZRUN-28-X": {"stop": far}}), \
+                mock.patch.object(imm, "named_event_of",
+                                  lambda t: "KXZZRUN-29" if t.startswith("KXZZRUN-29") else None):
+            self.assertEqual(sorted(fw.drop_info_risk_held(items)), ["gap:KXZZRUN-30", "new:KXZZRUN"])
+            self.assertEqual(sorted(items), ["gap:KXZZRUN-28", "start:KXZZRUN-29"])
+            self.assertNotEqual(fw.quote_call("gap:KXZZRUN-28", self.IT, {})[0], "DON'T QUOTE")
+            self.assertEqual(fw.quote_call("gap:KXZZRUN-30", self.IT, {})[0], "DON'T QUOTE")
+            self.assertEqual(fw.quote_call("new:KXZZRUN", self.IT, {})[0], "DON'T QUOTE")
+        # off the wave list: held again
+        self.assertEqual(fw.quote_call("gap:KXZZRUN-28", self.IT, {})[0], "DON'T QUOTE")
+
+
+class TestQuoteTrials(unittest.TestCase):
+    """QUOTE TRIALS (P2, Jack 2026-12-03: "a QUOTE or QUOTE WITH CARE call that
+    passes P1 is enrolled at x1. It gets its own loss budget and a 14-day
+    readout in the morning email"; "YOUR CALL items come to you as one weekly
+    list"). The pass on fakes: Kalshi's series and markets, the bot's
+    programs, the dashboard."""
+    NOW = datetime(2026, 12, 4, 17, tzinfo=timezone.utc).timestamp()     # Fri 12:00 ET
+    SRC = {"KXZQDATED": [{"name": "Zq Agency", "url": "https://zq.gov/"}],
+           "KXZQUNDATED": [{"name": "Zq Agency", "url": "https://zq.gov/"}],
+           "KXZQLIVE": [{"name": "ESPN", "url": "https://www.espn.com/"}]}
+    TICK = {"KXZQDATED": "KXZQDATED-27JAN31-T5", "KXZQUNDATED": "KXZQUNDATED-27-T5",
+            "KXZQLIVE": "KXZQLIVE-27JAN31-T5"}
+    POOL = {"KXZQDATED": 300.0, "KXZQUNDATED": 200.0, "KXZQLIVE": 100.0}
+
+    def setUp(self):
+        import imm_info_risk as ir
+        import imm_quote_trials as qtr
+        self.ir, self.qtr = ir, qtr
+        self.assertNotIn(os.path.join("Documents", "KL"),
+                         os.path.abspath(qtr.path(imm.STATUS_DIR)))   # the sandbox's
+        now = datetime.fromtimestamp(self.NOW, timezone.utc)
+        start, end = now - timedelta(days=3), now + timedelta(days=60)
+        self.programs = {t: {"dollars_per_day": self.POOL[s], "start": start, "end": end,
+                             "target": 1000.0, "df": 0.5} for s, t in self.TICK.items()}
+        # Kalshi's expiration backs each ticker date (a trial quotes only on a
+        # corroborated ticker date, a row or a start: the landing review 12/04)
+        self.markets = {s: [{"ticker": t, "event_ticker": t.rsplit("-", 1)[0], "status": "active",
+                             "open_time": (now - timedelta(days=3)).isoformat(),
+                             "close_time": (now + timedelta(days=60)).isoformat(),
+                             "expected_expiration_time": "2027-01-31T20:00:00Z",
+                             "yes_bid_dollars": "0.40", "yes_ask_dollars": "0.44"}]
+                        for s, t in self.TICK.items()}
+        self.verdicts = {s: {"v": ir.VERSION, "rules": ir.RULES, "shape": {}, "title": s,
+                             "verdict": "open", "kind": "measure",
+                             "at": ir._iso(self.NOW - 3600)} for s in self.TICK}
+        self.reads = []
+        test = self
+
+        class _Client:
+            def get(self, path, params=None):
+                test.reads.append(path)
+                if path.startswith("/series/"):
+                    s_ = path[len("/series/"):]
+                    return {"series": {"title": s_, "category": "Economics",
+                                       "frequency": "monthly",
+                                       "settlement_sources": test.SRC.get(s_, [])}}
+                if path == "/markets":
+                    return {"markets": test.markets.get((params or {}).get("series_ticker"), [])}
+                raise AssertionError(path)
+
+        class _Bot:
+            resolver = type("R", (), {"resolve": staticmethod(lambda s, e: None)})()
+
+            def fetch_programs(self):
+                return test.programs
+        self.client, self.bot = _Client(), _Bot()
+        self.calls = {}
+        for p in (mock.patch.object(fw.imm_info_risk, "load_verdicts", lambda *a, **k: self.verdicts),
+                  mock.patch.object(fw, "family_track", lambda D: {}),
+                  mock.patch.object(fw, "quote_call",
+                                    lambda key, it, track: self.calls.get(key[4:], ("QUOTE", "it would join Zq"))),
+                  mock.patch.object(fw, "trial_admits", lambda s_, t: True),
+                  mock.patch.object(fw, "log", lambda *a, **k: None),
+                  mock.patch.object(imm, "INFO_RISK_HELD", {}),
+                  mock.patch.object(imm, "QUOTE_TRIALS", True),
+                  mock.patch.object(fw.qtr, "ENABLED", True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self._clean()
+        self.addCleanup(self._clean)
+
+    def _clean(self):
+        for p in (self.qtr.path(imm.STATUS_DIR),):
+            if os.path.exists(p):
+                os.remove(p)
+        imm.QUOTE_TRIAL_SERIES.clear()
+        imm.QUOTE_TRIAL_UNCHECKED.clear()
+        imm._quote_trials_state["mtime"] = 0.0
+        imm._quote_trials_state["checked_at"] = 0.0
+
+    EMPTY = {"day_fields": ["rew", "pnl", "cr", "cs"], "days": {}, "generated": NOW - 600}
+
+    def _pass(self, state, dry=False, D=None, now=None, na=None, **kw):
+        self.dash_reads = 0
+
+        def dash_get():
+            self.dash_reads += 1
+            return self.EMPTY if D is None else D
+        progs = {t: {} for t in self.TICK.values()}
+        return fw.trial_pass(self.client, dict(self.POOL if na is None else na), state, dry,
+                             dash_get,
+                             now_ts=now or self.NOW, progs=progs, make_bot=lambda c: self.bot,
+                             **kw)
+
+    def test_a_quote_call_with_a_guarded_market_is_trialled(self):
+        state = {}
+        on, notes = self._pass(state)
+        self.assertEqual(on, {"KXZQDATED"})
+        trials = self.qtr.load(imm.STATUS_DIR)
+        e = trials["KXZQDATED"]
+        self.assertEqual((e["call"], e["state"], e["budget"]), ("QUOTE", "on", self.qtr.LOSS_USD))
+        self.assertEqual(e["sources"], ["zq agency https://zq.gov/"])  # what the bot screens on
+        self.assertTrue(e["since"].startswith("2026-12-04T17:00"))
+        # the bot's own trial screens kept the other two out
+        self.assertIn("QUOTE trial not started KXZQUNDATED: none of its paying markets passes "
+                      "the trial's realtime screens (1 trial_undated)", notes)
+        self.assertIn("QUOTE trial not started KXZQLIVE: none of its paying markets passes the "
+                      "trial's realtime screens (1 trial_live_source)", notes)
+        self.assertEqual({k: v["call"] for k, v in state["trial_calls"].items()},
+                         {"KXZQDATED": "QUOTE", "KXZQUNDATED": "OUT", "KXZQLIVE": "OUT"})
+        self.assertEqual(set(imm.QUOTE_TRIAL_SERIES), {"KXZQDATED"})   # the bot's copy, reloaded
+        # a day later nothing is asked again before its recall
+        n = len(self.reads)
+        self.assertEqual(self._pass(state, now=self.NOW + 3600)[0], {"KXZQDATED"})
+        self.assertEqual(len(self.reads), n)
+
+    def test_an_unreadable_trial_file_changes_nothing(self):
+        # the landing review (12/04): read as empty, this run's save would write
+        # over every trial's record
+        p = self.qtr.path(imm.STATUS_DIR)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write('{"series": [1, 2]}')
+        on, notes = self._pass({})
+        self.assertEqual(on, set())
+        self.assertTrue(any("will not read" in n for n in notes), notes)
+        with open(p, encoding="utf-8") as f:
+            self.assertEqual(f.read(), '{"series": [1, 2]}')
+
+    def test_a_stale_dashboard_checks_no_budget_and_a_day_unchecked_pauses(self):
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": {
+            "call": "QUOTE", "since": "2026-12-01T17:00:00+00:00", "budget": 100.0,
+            "state": "on", "title": "Zq"}})
+        state = {"trial_budget_at": self.NOW - 30 * 3600}
+        stale = dict(self.EMPTY, generated=self.NOW - 5 * 3600)
+        on, notes = self._pass(state, D=stale, na={})
+        self.assertTrue(any("5.0h old" in n for n in notes), notes)
+        e = self.qtr.load(imm.STATUS_DIR)["KXZQDATED"]
+        self.assertEqual(e["state"], "paused")             # 30h unchecked > 24h
+        self.assertEqual(on, set())
+        # a fresh dashboard checks it again: back on its budget
+        on, notes = self._pass(state, na={})
+        self.assertEqual(self.qtr.load(imm.STATUS_DIR)["KXZQDATED"]["state"], "on")
+        self.assertIn("QUOTE trial resumed KXZQDATED: its budget is checked again", notes)
+        self.assertEqual(state["trial_budget_at"], self.NOW)
+
+    def test_a_failed_budget_check_still_pauses(self):
+        # r3 2026-12-05: a raise in the budget check skipped the pause after
+        # it, and the trials quoted unchecked with no end
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": {
+            "call": "QUOTE", "since": "2026-12-01T17:00:00+00:00", "budget": 100.0,
+            "state": "on", "title": "Zq"}})
+        state = {"trial_budget_at": self.NOW - 30 * 3600}
+
+        def boom(*a, **k):
+            raise ValueError("a day row that is no number")
+        with mock.patch.object(self.qtr, "budget_stops", boom):
+            on, notes = self._pass(state, na={})
+        self.assertTrue(any("the budget check failed" in n for n in notes), notes)
+        self.assertEqual(self.qtr.load(imm.STATUS_DIR)["KXZQDATED"]["state"], "paused")
+        self.assertEqual(state["trial_budget_at"], self.NOW - 30 * 3600)   # not checked
+        self.assertEqual(on, set())
+
+    OLD_ON = {"call": "QUOTE", "since": "2026-12-01T17:00:00+00:00", "budget": 100.0,
+              "state": "on", "title": "Zq"}
+
+    def test_a_check_goes_on_file_and_into_state_once_saved(self):
+        # r4 2026-12-05: the bot reads the check off the file (its own
+        # QUOTE_TRIAL_UNCHECKED_MAX_H), and state took the check before the
+        # save: a failed save left a check the bot could not see
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": dict(self.OLD_ON)})
+        self.assertEqual(self.qtr.checked_at(imm.STATUS_DIR), 0.0)
+        state = {"trial_budget_at": self.NOW - 3 * 3600}
+
+        def no_disk(*a, **k):
+            raise OSError("disk full")
+        with mock.patch.object(self.qtr, "save", no_disk):
+            with self.assertRaises(OSError):
+                self._pass(state, na={})
+        self.assertEqual(state["trial_budget_at"], self.NOW - 3 * 3600)    # not saved: not checked
+        self._pass(state, na={})
+        self.assertEqual(state["trial_budget_at"], self.NOW)
+        self.assertEqual(self.qtr.checked_at(imm.STATUS_DIR), self.NOW)    # what the bot reads
+        self.assertEqual(imm._quote_trials_state["checked_at"], self.NOW)  # ... and has read
+
+    def test_a_save_with_no_check_keeps_the_last_one_on_file(self):
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": dict(self.OLD_ON)},
+                      checked=self.NOW - 30 * 3600)
+        state = {"trial_budget_at": self.NOW - 30 * 3600}
+        stale = dict(self.EMPTY, generated=self.NOW - 5 * 3600)
+        self._pass(state, D=stale, na={})                               # no check: paused
+        self.assertEqual(self.qtr.load(imm.STATUS_DIR)["KXZQDATED"]["state"], "paused")
+        self.assertEqual(self.qtr.checked_at(imm.STATUS_DIR), self.NOW - 30 * 3600)
+
+    def test_a_lost_state_takes_the_files_check(self):
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": dict(self.OLD_ON)}, checked=self.NOW - 3600)
+        on, notes = self._pass({}, na={})                               # state lost
+        self.assertEqual(self.dash_reads, 0)                            # checked 1h ago: not due
+        self.assertEqual(on, {"KXZQDATED"})                             # and not paused
+        self.assertEqual(self.qtr.load(imm.STATUS_DIR)["KXZQDATED"]["state"], "on")
+
+    def test_budget_only_checks_and_calls_nothing(self):
+        # what a run whose audit failed does (main)
+        self.qtr.save(imm.STATUS_DIR, {"KXZQDATED": dict(self.OLD_ON)})
+        calls = {"KXZQOTHER": {"call": "OUT", "at": self.NOW - 3600}}
+        state = {"trial_budget_at": self.NOW - 3 * 3600, "trial_calls": dict(calls),
+                 "trial_meta": {"KXZQOTHER": {"at": self.NOW}}}
+        on, notes = self._pass(state, na={}, budget_only=True)
+        self.assertEqual(on, {"KXZQDATED"})
+        self.assertEqual(state["trial_budget_at"], self.NOW)              # checked
+        self.assertEqual(state["trial_calls"], calls)                     # nothing pruned
+        self.assertIn("KXZQOTHER", state["trial_meta"])
+        self.assertEqual(self.reads, [])                                  # nothing asked
+        # ... and with a pool to call, still no call
+        state = {"trial_budget_at": self.NOW}
+        on, notes = self._pass(state, budget_only=True)
+        self.assertEqual(self.reads, [])
+        self.assertFalse(state.get("trial_calls"))
+
+    def test_a_failed_audit_still_checks_the_budgets(self):
+        # r4 2026-12-05: the trial pass ran only after the audit read
+        seen = []
+
+        def tp(client, na, state, dry, dash_get, **kw):
+            seen.append((dict(na), kw.get("budget_only", False), dry))
+            return set(), []
+
+        def no_audit(client, progs):
+            raise RuntimeError("Kalshi down")
+        flags = ["--dry", "--no-enroll", "--no-date", "--no-research", "--no-model",
+                 "--no-calendar", "--no-size-test", "--no-ca-settled"]
+        with mock.patch.object(fw.ieo, "build_client", lambda: self.client), \
+                mock.patch.object(fw.ifa, "fetch_active_programs", lambda c: {}), \
+                mock.patch.object(fw, "fetch_upcoming", lambda c: []), \
+                mock.patch.object(fw, "load_event_map", lambda c, p, s: 0), \
+                mock.patch.object(fw, "trial_pass", tp), \
+                mock.patch.object(fw, "info_risk_weekly", lambda *a: False), \
+                mock.patch.object(fw, "load_dashboard", lambda: None):
+            with mock.patch.object(fw.ifa, "run_audit", no_audit):
+                self.assertEqual(fw.main(flags), 0)
+            self.assertEqual(seen, [({}, True, True)])
+            # an audit that reads: the full pass once, whatever fails after it
+            seen.clear()
+            with mock.patch.object(fw.ifa, "run_audit",
+                                   lambda c, p: {"not_allowed": {"KXZQDATED": 1.0}}), \
+                    mock.patch.object(fw, "gap_items", mock.Mock(side_effect=RuntimeError("x"))):
+                self.assertEqual(fw.main(flags), 0)
+            self.assertEqual(seen, [({"KXZQDATED": 1.0}, False, True)])
+
+    def test_a_stale_dashboard_starts_no_trial(self):
+        # r3 2026-12-05: new calls went ahead while no budget could be checked
+        state = {}
+        on, notes = self._pass(state, D=dict(self.EMPTY, generated=self.NOW - 5 * 3600))
+        self.assertEqual(on, set())
+        self.assertIn("! QUOTE trials: the dashboard is 5.0h old, no calls this run", notes)
+        self.assertEqual(self.qtr.load(imm.STATUS_DIR), {})
+        self.assertFalse(state.get("trial_calls"))
+
+    def test_the_off_file_stops_every_trial_pass(self):
+        off = os.path.join(imm.STATUS_DIR, imm.QUOTE_TRIALS_OFF_NAME)
+        with open(off, "w", encoding="utf-8") as f:
+            f.write("off")
+        self.addCleanup(os.remove, off)
+        with mock.patch.object(imm, "OFF_FILE_TTL_S", 0.0):
+            self.assertEqual(self._pass({}), (set(), []))
+        self.assertEqual(self.reads, [])                 # nothing asked of Kalshi
+
+    def test_a_series_another_guard_set_would_take_is_not_trialled(self):
+        with mock.patch.object(imm, "trial_guard_conflict",
+                               lambda s_: "KXSUEZWEEKLY" if s_ == "KXZQDATED" else None):
+            on, notes = self._pass({})
+        self.assertEqual(on, set())
+        self.assertTrue(any(n.startswith("QUOTE trial not started KXZQDATED: another guard set "
+                                         "would take it (KXSUEZWEEKLY)") for n in notes), notes)
+
+    def test_a_series_the_bot_quoted_before_is_not_trialled(self):
+        # no rule admits it now because a decision took it out (KXEIACRUDEW,
+        # cut by Jack 11/19): a trial does not undo it
+        D = {"day_fields": ["rew", "pnl", "rest"], "generated": self.NOW - 600,
+             "days": {"2026-11-18": {"m": {"KXZQDATED-26NOV18-T5": [0.4, 0.0, 6.0]}}}}
+        state = {}
+        on, notes = self._pass(state, D=D, na={"KXZQDATED": 300.0})
+        self.assertEqual(on, set())
+        self.assertEqual(state["trial_calls"]["KXZQDATED"]["call"], "OUT")
+        self.assertIn("QUOTE trial not started KXZQDATED: the bot quoted it before (to "
+                      "2026-11-18) and no rule admits it now: a decision took it out, which "
+                      "this does not undo", notes)
+        self.assertFalse(os.path.exists(self.qtr.path(imm.STATUS_DIR)))
+
+    def test_dry_writes_nothing(self):
+        on, _notes = self._pass({}, dry=True)
+        self.assertEqual(on, {"KXZQDATED"})                  # what it would trial
+        self.assertFalse(os.path.exists(self.qtr.path(imm.STATUS_DIR)))
+        self.assertEqual(imm.QUOTE_TRIAL_SERIES, {})
+
+    def test_the_cap_counts_the_trials_inside_their_read(self):
+        old = dict(call="QUOTE", why="x", title="x", category="Economics", budget=100.0,
+                   sources=[], state="on")
+        with mock.patch.object(fw, "TRIAL_MAX_ON", 1):
+            self.qtr.save(imm.STATUS_DIR, {"KXZQOLD": dict(old, since="2026-12-01T15:00:00+00:00")})
+            on, notes = self._pass({"trial_budget_at": self.NOW})   # budgets read just now
+            self.assertEqual(on, {"KXZQOLD"})
+            self.assertIn("QUOTE trials: 1 inside their 14-day read (max 1); 3 series wait to "
+                          "be called", notes)
+            self.assertEqual(self.dash_reads, 0)                 # nothing called, nothing read
+            # past its read it keeps quoting, and its slot goes to the biggest pool
+            self.qtr.save(imm.STATUS_DIR, {"KXZQOLD": dict(old, since="2026-11-15T15:00:00+00:00")})
+            state = {"trial_budget_at": self.NOW}
+            on, notes = self._pass(state)
+            self.assertEqual(on, {"KXZQOLD", "KXZQDATED"})
+            self.assertIn("QUOTE trials: 1 inside their read; the rest wait", notes)
+            self.assertEqual(set(state["trial_calls"]), {"KXZQDATED"})   # the rest: not called
+
+    def test_the_budget_stops_a_trial(self):
+        self.qtr.save(imm.STATUS_DIR, {"KXZQOLD": dict(
+            call="QUOTE", why="x", title="x", category="Economics", budget=100.0, sources=[],
+            state="on", since="2026-12-01T15:00:00+00:00")})
+        D = {"day_fields": ["rew", "pnl", "cr", "cs"], "generated": self.NOW - 600,
+             "days": {"2026-12-02": {"m": {"KXZQOLD-27JAN31-T5": [2.0, -103.0, 0, 0]}}}}
+        state = {}
+        on, notes = self._pass(state, D=D, na={})
+        self.assertEqual(on, set())
+        self.assertEqual(self.qtr.load(imm.STATUS_DIR)["KXZQOLD"]["state"], "stopped")
+        self.assertIn("QUOTE trial stopped KXZQOLD: lost $101.00 since 2026-12-01 (budget $100)",
+                      notes)
+        self.assertEqual(state["trial_budget_at"], self.NOW)
+        # never re-enrolled by itself, however much its programs pay
+        self.assertEqual(self._pass(state, D=D, na={"KXZQOLD": 500.0})[0], set())
+        self.assertNotIn("KXZQOLD", state["trial_calls"])
+
+    def test_a_trial_needs_p1s_current_read(self):
+        # read under other rules: read now, and held -- DON'T QUOTE
+        self.verdicts["KXZQDATED"] = dict(self.verdicts["KXZQDATED"], rules="0123456789ab")
+        held = dict(self.verdicts["KXZQUNDATED"], verdict="hold", kind="a company's or an "
+                    "artist's call", word="raise the price of", rules=self.ir.RULES)
+        sweeps = []
+
+        def run_sweep(client, series, dry, log):
+            sweeps.append((list(series), dry))
+            return {series[0]: dict(held)}, [series[0]], []
+        with mock.patch.object(fw.imm_info_risk, "run_sweep", run_sweep):
+            state = {}
+            on, notes = self._pass(state, na={"KXZQDATED": 300.0})
+        self.assertEqual(sweeps, [(["KXZQDATED"], False)])
+        self.assertEqual(on, set())
+        self.assertEqual(state["trial_calls"]["KXZQDATED"]["call"], "DON'T QUOTE")
+        self.assertIn("KXZQDATED", imm.INFO_RISK_HELD)
+        # a read that fails: not called, asked again next run
+        imm.INFO_RISK_HELD.clear()
+        self.verdicts["KXZQDATED"] = dict(self.verdicts["KXZQDATED"], rules="0123456789ab")
+
+        def broken(client, series, dry, log):
+            raise RuntimeError("Kalshi down")
+        with mock.patch.object(fw.imm_info_risk, "run_sweep", broken):
+            state = {}
+            self.assertEqual(self._pass(state, na={"KXZQDATED": 300.0})[0], set())
+        self.assertNotIn("KXZQDATED", state.get("trial_calls", {}))
+
+    def test_as_trial_puts_the_bot_back(self):
+        before = (dict(imm.QUOTE_TRIAL_SERIES), "KXZQDATED" in imm.SERIES_OVERRIDES)
+        with fw.as_trial("KXZQDATED", {"state": "on", "sources": []}):
+            self.assertTrue(imm.quote_trial_series("KXZQDATED"))
+            imm.ensure_family_override("KXZQDATED")
+            self.assertIn("KXZQDATED", imm.SERIES_OVERRIDES)
+        self.assertEqual((dict(imm.QUOTE_TRIAL_SERIES), "KXZQDATED" in imm.SERIES_OVERRIDES),
+                         before)
+
+
+class TestYourCallsWeekly(unittest.TestCase):
+    """P2: "What stays yours: YOUR CALL items come to you as one weekly list"."""
+    NOW = datetime(2026, 12, 4, 17, tzinfo=timezone.utc).timestamp()
+
+    def test_a_new_familys_your_call_waits_for_monday(self):
+        due = [("new:KXZQMINE", {"title": "Zq mine", "est": 3.0}, 0.0),
+               ("new:KXZQWX", {"title": "Zq rain", "always": True}, 0.0),
+               ("new:KXZQTRIAL", {"title": "Zq trial"}, 0.0),
+               ("gap:KXZQGAP-27", {"title": "a gap"}, 0.0)]
+        state = {}
+        with mock.patch.object(fw, "quote_call", lambda key, it, track: ("YOUR CALL", "no record")):
+            keep, notes = fw.park_new_calls(due, {"KXZQTRIAL"}, {}, state, now_ts=self.NOW)
+            self.assertEqual([k for k, _it, _d in keep], ["new:KXZQWX", "gap:KXZQGAP-27"])
+            self.assertEqual(list(state["your_calls"]), ["KXZQMINE"])
+            self.assertIn("KXZQTRIAL: on a QUOTE trial, not emailed (its card is in the 7am "
+                          "email)", notes)
+            # no family records read: nothing parked as YOUR CALL
+            state2 = {}
+            keep, _n = fw.park_new_calls(due, set(), {}, state2, calls_ok=False, now_ts=self.NOW)
+            self.assertEqual(state2["your_calls"], {})
+            self.assertEqual(len(keep), 4)
+        text = fw.your_calls_text({"KXZQB": {"title": "B", "why": "no record"},
+                                   "KXZQA": {"title": "A", "why": "a one-off"}},
+                                  {"KXZQA": 40.0})
+        self.assertIn("YOUR CALL (2): new paying families", text)
+        self.assertLess(text.index("KXZQA: A -- a one-off; programs pay $40/day"),
+                        text.index("KXZQB: B -- no record; no program running now"))
+
+    def test_the_monday_list_carries_them_and_clears_them(self):
+        sent = []
+
+        class _Alerter:
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject):
+                sent.append((subject, body))
+                return True
+        monday = datetime(2026, 12, 7, 12, 30, tzinfo=timezone.utc).timestamp()
+        state = {"your_calls": {"KXZQMINE": {"title": "Zq mine", "why": "no record"}}}
+        with mock.patch.object(fw.imm_info_risk, "load_verdicts", lambda *a, **k: {}), \
+                mock.patch.object(fw.imm_info_risk, "load_keeps", lambda *a, **k: {}), \
+                mock.patch.object(fw.imm_info_risk, "pools_per_day", lambda p: {}), \
+                mock.patch.object(imm, "Alerter", _Alerter), \
+                mock.patch.object(fw, "log", lambda *a, **k: None):
+            subject = fw.info_risk_weekly({}, state, False, monday)
+        self.assertTrue(subject.endswith("; YOUR CALL 1"))
+        self.assertIn("- KXZQMINE: Zq mine -- no record; no program running now", sent[0][1])
+        self.assertEqual(state["your_calls"], {})
+
+
+class TestOwnerSeesTheBotsOwnBlock(unittest.TestCase):
+
+    def test_a_pattern_blocked_series_is_kept_out(self):
+        # KXCPI is .*CPI.*: the bot's pattern keeps it out, so the watch's
+        # call does too (the QUOTE trials' dry run called it QUOTE, 12/04)
+        self.assertTrue(imm.IncentiveMarketMaker._blocked("KXCPIZQ-X"))
+        self.assertFalse(imm.series_blocklisted("KXCPIZQ"))
+        self.assertEqual(fw.owner_of("KXCPIZQ"), ("blocklisted in incentive_mm.py", False))
+        self.assertEqual(fw.owner_of("KXZQNOTHING"), ("", False))

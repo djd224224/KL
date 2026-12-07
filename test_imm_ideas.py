@@ -10,9 +10,9 @@ import unittest
 from datetime import date, datetime, timezone
 from unittest import mock
 
-import imm_ideas as ii
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import imm_ideas as ii
 
 UTC = timezone.utc
 
@@ -267,7 +267,11 @@ class TestRun(unittest.TestCase):
         self.assertEqual(res["ideas"], [])
 
     def test_vetoes_and_enrolment(self):
-        # KXGOOD was quoted 3 days and lost; a live-feed PASS and an ADD pass too
+        """A night block reads night evidence only (Jack 2026-12-06: "evaluate markets only based
+        on their night time behaviors"): KXGOOD lost 3 whole days and a live feed settles it, yet
+        its 00-07 block is still offered -- no night record; KXNOISY lost on 3 nights inside
+        00-07 ET and is vetoed; an ADD pass goes to enrolment. The all-day veto stays for the
+        day blocks (veto())."""
         adir = os.path.join(ii.CACHE_DIR, "day_archive")
         os.makedirs(adir)
         f = ["rew", "pnl", "real", "fills"]
@@ -278,11 +282,37 @@ class TestRun(unittest.TestCase):
         self.assertEqual(own["KXGOOD"]["days"], 3)
         self.assertAlmostEqual(own["KXGOOD"]["net"], 3 * (2.0 - 9.0), places=6)
         self.assertEqual((own["KXGOOD"]["first"], own["KXGOOD"]["last"]), ("2026-10-01", "2026-10-03"))
+        # KXNOISY's own nights: $1 modelled in the 02:00 ET hour of 3 nights (and $50 at 11:00 ET,
+        # not read); a night fill bought 100 at 60c, marked 20c; a day fill, not read
+        hourly = {}
+        for d in (1, 2, 3):
+            hourly[int(ts(2026, 10, d, 6) // 3600)] = 1.0             # 02:00 EDT
+            hourly[int(ts(2026, 10, d, 15) // 3600)] = 50.0           # 11:00 EDT
+        with open(os.path.join(ii.STATUS_DIR, "reward_est_hourly_cache.json"), "w", encoding="utf-8") as fh:
+            json.dump({"cycle_log_2026-10-01.csv": {"sig": "x", "markets": {
+                "KXNOISY-E1-T1": {str(h): x for h, x in hourly.items()}}}}, fh)
+        fills = [{"ts": ts(2026, 10, 2, 6, 30), "ticker": "KXNOISY-E1-T1", "series": "KXNOISY",
+                  "yes_price_cents": 60.0, "pos_before": 0.0, "pos_after": 100.0},
+                 {"ts": ts(2026, 10, 2, 15, 30), "ticker": "KXNOISY-E1-T1", "series": "KXNOISY",
+                  "yes_price_cents": 60.0, "pos_before": 100.0, "pos_after": 500.0}]
+        with open(os.path.join(ii.STATUS_DIR, "fills_2026-10-02.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(x) for x in fills) + "\n")
+        with open(os.path.join(adir, "2026-11-20.json"), "w", encoding="utf-8") as fh:
+            json.dump({"f": ["rew", "pnl", "real", "fills", "mk1"], "m": {"KXNOISY-E1-T1": [0, 0, 0, 0, 20.0]}}, fh)
+        night = ii.own_block_history({"KXNOISY", "KXGOOD"}, ii.BLOCKS[0], ii.STATUS_DIR)
+        self.assertNotIn("KXGOOD", night)                              # never quoted at night
+        n = night["KXNOISY"]
+        self.assertEqual((n["days"], n["first"], n["last"]), (3, "2026-10-01", "2026-10-03"))
+        self.assertEqual((n["rew"], n["pnl"], n["net"], n["fills"], n["unmarked"]), (3.0, -40.0, -37.0, 1, 0))
+        self.assertEqual(n["hours"], "00-07 ET")
+        # the day blocks keep the all-day veto
+        self.assertIn("we quoted it 3 days", ii.veto({"call": "WATCH"}, own["KXGOOD"]))
+        self.assertIn("live feed", ii.veto({"call": "PASS", "why": "a live feed settles it (X)"}, None))
         u = os.path.join(ii.CACHE_DIR, "api_unquoted.pkl")
         with open(u, "rb") as fh:
             blob = pickle.load(fh)
         for r in blob["val"]["rows"]:
-            if r["series"] == "KXNOISY":          # now quiet, but settled by a live feed
+            if r["series"] in ("KXGOOD", "KXNOISY"):      # both settled by a live feed
                 r.update(call="PASS", why="a live feed settles it (YouTube Charts): whoever watches it prices first")
         blob["val"]["rows"].append({"series": "KXADDME", "pool": 480.0, "x1": 16.0, "x3": 48.0, "x3_bar": 4, "n": 4,
                                     "end": ts(2026, 12, 3, 5), "reason": "not in allowlist", "call": "ADD",
@@ -296,16 +326,24 @@ class TestRun(unittest.TestCase):
         now = datetime.fromtimestamp(NOW, UTC)
         res = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"},
                      write=False)
-        idea_series = {sc["series"] for sc in res["ideas"]}
-        self.assertNotIn("KXGOOD", idea_series)
-        self.assertNotIn("KXNOISY", idea_series)
-        self.assertNotIn("KXADDME", idea_series)
+        ideas = {(sc["series"], sc["block"]): sc for sc in res["ideas"]}
+        self.assertIn(("KXGOOD", "00-07"), ideas)
+        good = ideas[("KXGOOD", "00-07")]
+        self.assertIsNone(good["veto"])
+        self.assertIsNone(good["own"])
+        self.assertAlmostEqual(good["own_all_day"]["net"], -21.0, places=6)
+        self.assertNotIn("KXNOISY", {s for s, _b in ideas})
+        self.assertNotIn("KXADDME", {s for s, _b in ideas})
         vet = {sc["series"]: sc["veto"] for sc in res["vetoed"]}
-        self.assertIn("we quoted it 3 days (2026-10-01 to 2026-10-03): net -21.00", vet["KXGOOD"])
-        self.assertIn("live feed", vet["KXNOISY"])
+        self.assertIn("we quoted it 3 nights 00-07 ET (2026-10-01 to 2026-10-03): net -37.00", vet["KXNOISY"])
+        self.assertNotIn("live feed", vet["KXNOISY"])
+        self.assertNotIn("KXGOOD", vet)
         self.assertEqual({sc["series"] for sc in res["enroll"]}, {"KXADDME"})
+        rows = {r["series"]: r for r in res["night_blocks"]}
+        self.assertEqual(rows["KXNOISY"]["own"]["net"], -37.0)
+        self.assertEqual(rows["KXNOISY"]["own_all_day"]["days"], 0)        # on the archive, never quoted
         lines = "\n".join(ii.summary_lines(res))
-        self.assertIn("VETOED KXGOOD", lines)
+        self.assertIn("VETOED KXNOISY", lines)
         self.assertIn("ENROLL KXADDME", lines)
 
     def test_a_stopped_series_is_labelled_and_sorted_after_the_clean_ones(self):

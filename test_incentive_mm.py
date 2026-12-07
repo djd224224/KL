@@ -14,9 +14,10 @@ import unittest
 from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
 import imm_account
 import incentive_mm as imm
-import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
 imm_test_sandbox.install(imm)
 
 # The Saturday step-up verdict is a LIVE runtime file (run-logs/incentive-mm/
@@ -41,6 +42,16 @@ imm.HOURLY_ACTIVATION_WINDOW_SECS = 0
 # IMM_ADMIT_SUSTAIN_SECS=0 turns it off live; TestAdmissionClock re-arms it.
 _ADMIT_SUSTAIN_CODE_DEFAULT = imm.ADMIT_SUSTAIN_SECS
 imm.ADMIT_SUSTAIN_SECS = 0
+
+# FALLBACK CUTOFFS (P6, 2026-12-04) stand an event down from the second
+# universe refresh that meets it on a ticker date nothing corroborates --
+# which is every fixture market here (KXGOOD-99DEC31, KXWIDE-99DEC31: no
+# expected expiration). The suite's multi-refresh tests are about other
+# rules, so the stand-down is off by default, exactly as
+# IMM_FALLBACK_CUTOFF_RULE=0 turns it off live (the source tag and the gap
+# still run); TestFallbackCutoffs and TestFallbackCutoffsRefresh arm it.
+_FALLBACK_RULE_CODE_DEFAULT = imm.FALLBACK_CUTOFF_RULE
+imm.FALLBACK_CUTOFF_RULE = False
 
 # Placement pacing and renewal jitter (2026-10-01) are wall-clock features:
 # the pacer SLEEPS between live writes and the jitter moves each order's
@@ -409,6 +420,35 @@ def utc(y, mo, d, h=0, mi=0):
     return datetime(y, mo, d, h, mi, tzinfo=timezone.utc)
 
 
+class _PinnedClock:
+    """incentive_mm's `time` with time() pinned at `ts`, every other attribute
+    the real module (2026-12-04). The bot asks time.time() for "now" wherever
+    no now is passed down -- applied_mention_mult's near_election_on(), the
+    awards reveal sequence -- so a test that holds a fixed date but reaches
+    such a read passes only until the box's date crosses the dated constant
+    behind it. Patched over imm.time, the bot reads `ts` instead, whatever
+    day the test runs; move it with .ts."""
+
+    def __init__(self, ts):
+        self.ts = ts
+
+    def time(self):
+        return self.ts
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def pin_imm_clock(test, when):
+    """incentive_mm's time.time() at `when` (a UTC datetime) for the rest of
+    `test`, undone at its cleanup; returns the clock."""
+    clock = _PinnedClock(when.timestamp())
+    p = mock.patch.object(imm, "time", clock)
+    p.start()
+    test.addCleanup(p.stop)
+    return clock
+
+
 def _without_cut(*series):
     """SERIES_BLOCKLIST_PREFIXES without the 2026-10-03 cut (the Fiscal.ai
     company KPIs, food-price trackers and AAA MAXM/MINM; all of it when no
@@ -634,6 +674,398 @@ class TestListingDatedMentionSelection(unittest.TestCase):
         bot.run_cycle()
         self.assertIn(t, bot.state.selected)
         self.assertEqual(bot.state.selected[t].cutoff, imm.parse_iso_utc(exp))
+
+
+class TestCutoffSource(unittest.TestCase):
+    """P6 (Jack 2026-12-04, "build P2, 4, 6"): every cutoff says where it came
+    from (CUTOFF SOURCE), so the fallback rule, the upcoming-programs check
+    and the family watch act on the CLASS of a cutoff, not a list of rules.
+    trade_cutoff_utc is unchanged: it is trade_cutoff_source's [0]."""
+
+    def _both(self, ev, occ, exp):
+        cut, src = imm.trade_cutoff_source(ev, occ, exp)
+        self.assertEqual(cut, trade_cutoff_utc(ev, occ, exp), ev)
+        return cut, src
+
+    def test_the_corroboration_window_is_the_measured_one(self):
+        # 2026-12-04 on the live selection: the day's own events expire
+        # -0.6..+1.4 days from their ticker date, the data releases Kalshi
+        # expires a week after their release-date ticker +7.0..+7.9993 (23:59
+        # ET on day +7; +8.04 across a DST change), and the scatter (elections,
+        # deadlines, listing dates) starts at +10.4
+        self.assertEqual(_FALLBACK_RULE_CODE_DEFAULT, True)
+        self.assertEqual(imm.TICKER_DATE_CORROBORATE_DAYS, 9.0)
+        td = utc(2026, 12, 10, 5)
+        for gap_h, want in ((-24, "ticker"), (11, "ticker"), (7.9993 * 24, "ticker"),
+                            (8.04 * 24, "ticker"), (9 * 24, "ticker"),
+                            (-25, "ticker?"), (9 * 24 + 1, "ticker?"),
+                            (10.42 * 24, "ticker?"), (365 * 24, "ticker?"), (-152 * 24, "ticker?")):
+            self.assertEqual(imm.ticker_date_source(td, td + timedelta(hours=gap_h)), want, gap_h)
+        self.assertEqual(imm.ticker_date_source(td, None), "ticker?")   # nothing corroborates
+
+    def test_each_base_reading_is_named(self):
+        ev = "KXDEBATE-26SEP15"
+        td = parse_event_date(ev)
+        # a ticker date Kalshi's expiration corroborates, and one it does not
+        self.assertEqual(self._both(ev, None, td + timedelta(hours=20)), (td, "ticker"))
+        self.assertEqual(self._both(ev, None, utc(2026, 10, 15)), (td, "ticker?"))
+        self.assertEqual(self._both(ev, None, None), (td, "ticker?"))
+        # Kalshi's occurrence ahead of the date wins the min() and names it
+        occ = td - timedelta(hours=3)
+        self.assertEqual(self._both(ev, occ, utc(2026, 10, 15)), (occ, "occurrence"))
+        # a mention's listing date reads to its expiration
+        exp = utc(2026, 9, 4, 14)
+        self.assertEqual(self._both("KXMAMDANIMENTION-26AUG14", None, exp), (exp, "expiration"))
+        # an undated earnings call: its ticker date less the lead; a dated one: its row
+        ev = "KXEARNINGSMENTIONARITZIA-26OCT14"
+        lead = parse_event_date(ev) - timedelta(days=imm.EARNINGS_UNDATED_LEAD_DAYS)
+        self.assertEqual(self._both(ev, None, utc(2026, 12, 31, 15)), (lead, "earnings lead"))
+        start = utc(2026, 10, 15, 11)
+        with mock.patch.dict(imm.EVENT_START_OVERRIDES, {ev: start}):
+            self.assertEqual(self._both(ev, None, utc(2026, 12, 31, 15)),
+                             (start - timedelta(minutes=imm.OVERRIDE_BUFFER_MIN), "start:row"))
+        # no date anywhere
+        self.assertEqual(self._both("KXMARATHON-NYC26", None, None), (None, "none"))
+
+    def test_a_stop_the_ticker_parser_returns_is_named_a_stop(self):
+        # the snow-day counts' reader returns a stop in place of the event's day
+        cut, src = self._both("KXSNOWDAYS-01DEC26-01APR27", None, utc(2027, 4, 2, 15))
+        self.assertIsNotNone(cut)
+        self.assertTrue(src.startswith("stop:the snow-day"), src)
+        self.assertEqual(imm.cutoff_src_kind(src), "stop")
+        self.assertIsNone(imm.ticker_date_rule("KXDEBATE-26SEP15"))
+
+    def test_the_rule_that_moves_a_cutoff_names_it(self):
+        ev, td = "KXDEBATE-26SEP15", parse_event_date("KXDEBATE-26SEP15")
+        stop = td - timedelta(hours=6)
+        why = []
+        with mock.patch.dict(imm.TWK_SAY_EVENT_STOPS, {ev: stop}):
+            cut = imm.apply_series_cutoff_adjustments("KXDEBATE", ev, td, moved_by=why)
+            # the tag changes nothing about the cutoff itself
+            self.assertEqual(imm.apply_series_cutoff_adjustments("KXDEBATE", ev, td), cut)
+        self.assertEqual(cut, stop)
+        self.assertEqual(why, [("stop", "its event's say stop")])
+        self.assertEqual(imm.cutoff_source_after("ticker?", why, cut),
+                         "stop:its event's say stop")
+        # a stop later than the cutoff moves nothing: the base reading stands
+        why = []
+        with mock.patch.dict(imm.TWK_SAY_EVENT_STOPS, {ev: td + timedelta(hours=6)}):
+            self.assertEqual(imm.apply_series_cutoff_adjustments("KXDEBATE", ev, td,
+                                                                 moved_by=why), td)
+        self.assertEqual(why, [])
+        self.assertEqual(imm.cutoff_source_after("ticker?", why, td), "ticker?")
+
+    def test_a_date_on_file_is_a_row_and_none_on_file_is_unknown(self):
+        ev = "KXMARATHON-NYC26"
+        start = utc(2026, 11, 1, 14, 5)
+        why = []
+        with mock.patch.dict(imm.EVENT_START_OVERRIDES, {ev: start}):
+            cut = imm.apply_series_cutoff_adjustments("KXMARATHON", ev, None, moved_by=why)
+        self.assertEqual(cut, start - timedelta(minutes=imm.OVERRIDE_BUFFER_MIN))
+        self.assertEqual(imm.cutoff_source_after("none", why, cut), "row:its race start on file")
+        why = []
+        try:
+            with mock.patch.dict(imm.EVENT_START_OVERRIDES, clear=True), \
+                    mock.patch.object(imm, "_write_config_gaps", lambda: None):
+                cut = imm.apply_series_cutoff_adjustments("KXMARATHON", ev, None,
+                                                          moved_by=why)
+        finally:
+            imm._release_guard_warned.discard(ev)
+            imm._config_gaps.pop(ev, None)
+        self.assertEqual(cut, imm.RELEASE_GUARD_UNKNOWN)            # stood down
+        self.assertEqual(why, [("unknown", "no race start on file")])
+        self.assertEqual(imm.cutoff_source_after("none", why, cut),
+                         "unknown:no race start on file")
+
+    def test_a_verified_election_row_on_the_ticker_date_is_its_source(self):
+        # r3 2026-12-05: a verified row that gives exactly the cutoff that came
+        # in moved nothing, so the source stayed the uncorroborated ticker date
+        # and FALLBACK CUTOFFS stood the event down (KXECMOVD-28NOV07 on its
+        # Nov 7 2028 row; five events on term-end rows)
+        ev = "KXFOOMAYOR-26OCT26"
+        td = parse_event_date(ev)
+        why = []
+        with mock.patch.object(imm, "ELECTION_DATES", imm._parse_election_dates(f"{ev}*=2026-10-26")):
+            cut = imm.apply_series_cutoff_adjustments("KXFOOMAYOR", ev, td, moved_by=why)
+            self.assertEqual(imm.apply_series_cutoff_adjustments("KXFOOMAYOR", ev, td), cut)
+        self.assertEqual(cut, td)
+        self.assertEqual(why, [("row", "its verified election day")])
+        self.assertEqual(imm.cutoff_source_after("ticker?", why, cut), "row:its verified election day")
+        # a row that moves it still names it once
+        why = []
+        with mock.patch.object(imm, "ELECTION_DATES", imm._parse_election_dates(f"{ev}*=2026-10-25")):
+            cut = imm.apply_series_cutoff_adjustments("KXFOOMAYOR", ev, td, moved_by=why)
+        self.assertEqual(cut, td - timedelta(days=1))
+        self.assertEqual(why, [("row", "its verified election day")])
+        # a stop that lands on the cutoff names nothing (its date may be the ticker's own)
+        dev, dtd = "KXDEBATE-26SEP15", parse_event_date("KXDEBATE-26SEP15")
+        why = []
+        with mock.patch.dict(imm.TWK_SAY_EVENT_STOPS, {dev: dtd}):
+            self.assertEqual(imm.apply_series_cutoff_adjustments("KXDEBATE", dev, dtd, moved_by=why), dtd)
+        self.assertEqual(why, [])
+
+    def test_a_row_on_the_cutoff_names_its_rule(self):
+        # the class of the election fix: every "row" rule's date that IS the
+        # cutoff names it, moved or not; one a min() leaves behind an earlier
+        # cutoff names nothing
+        buf = timedelta(minutes=imm.OVERRIDE_BUFFER_MIN)
+        start = utc(2026, 12, 12, 1)
+        for series, ev, rule, cut in (
+                (imm.POWERSLAP_SERIES, "KXPOWERSLAPMATCH-26DEC11AB", "its card's start on file",
+                 start - buf),
+                ("KXMARATHONNYC", "KXMARATHONNYC-26DEC11M", "its race start on file", start - buf),
+                ("KXART", "KXART-SOT10111DEC26", "its auction sale day", utc(2026, 12, 11, 5))):
+            with mock.patch.dict(imm.EVENT_START_OVERRIDES, {ev: start}), \
+                    mock.patch.object(imm, "AUCTION_DATE_SERIES", frozenset({"KXART"})):
+                why = []
+                imm.apply_series_cutoff_adjustments(series, ev, cut, moved_by=why)
+                self.assertIn(("row", rule), why, series)
+                if series != imm.POWERSLAP_SERIES:          # the card's start replaces
+                    why = []
+                    imm.apply_series_cutoff_adjustments(series, ev, cut - timedelta(days=1),
+                                                        moved_by=why)
+                    self.assertNotIn(("row", rule), why, series)
+
+    def test_the_trump_pilots_ticker_date_is_a_stop(self):
+        # r3 2026-12-05: the pilot quotes KXEOWEEK to 00:00 ET of its count
+        # week's last day by Jack's choice (10/11); FALLBACK CUTOFFS read that
+        # as a date nothing corroborates and stood it down after one refresh.
+        # The monthly TRUMPSAY join stops at its ticker date on the same terms.
+        ev, exp = "KXEOWEEK-26DEC12", utc(2026, 12, 26, 15)
+        name = "the Trump pilot's ticker-date stop"
+        with mock.patch.object(imm, "twk_series", lambda s: s in ("KXEOWEEK", "KXTRUMPSAYMONTH")):
+            self.assertEqual(imm.ticker_date_rule(ev), name)
+            self.assertEqual(imm.trade_cutoff_source(ev, None, exp),
+                             (parse_event_date(ev), "stop:" + name))
+            self.assertEqual(imm.ticker_date_rule("KXTRUMPSAYMONTH-27JAN01"), name)
+            self.assertIsNone(imm.ticker_date_rule("KXTRUMPSAYCOMPANY-27JAN01"))   # not on the pilot
+            self.assertIsNone(imm.ticker_date_rule("KXTRUMPACT-26DEC12"))
+        with mock.patch.object(imm, "twk_series", lambda s: False):          # the pilot off
+            self.assertIsNone(imm.ticker_date_rule(ev))
+            self.assertEqual(imm.trade_cutoff_source(ev, None, exp), (parse_event_date(ev), "ticker?"))
+
+    def test_the_last_mover_names_the_source(self):
+        why = [("stop", "a"), ("row", "b")]
+        self.assertEqual(imm.cutoff_source_after("ticker", why, utc(2026, 12, 1)), "row:b")
+        self.assertEqual(imm.cutoff_source_after("ticker", why, imm.RELEASE_GUARD_UNKNOWN),
+                         "unknown:b")
+        self.assertEqual(imm.cutoff_source_after("ticker?", [], imm.RELEASE_GUARD_UNKNOWN),
+                         "unknown:ticker?")
+        self.assertEqual(imm.cutoff_source_after("close", [], None), "close")
+        for src, kind in (("stop:x", "stop"), ("row:y", "row"), ("unknown:z", "unknown"),
+                          ("ticker?", "ticker?"), ("start:row", "start:row"), ("", "none")):
+            self.assertEqual(imm.cutoff_src_kind(src), kind, src)
+
+    def test_a_held_position_keeps_its_cutoff(self):
+        # the reduce-only unwind of a held market is never stood down by the
+        # fallback rule (it would be stranded): it keeps the ticker date
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        m = dict(FakeClient().markets["KXGOOD-99DEC31-A"])
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", True):
+            for _ in range(2):
+                meta = bot._held_meta(m)
+        self.assertEqual(meta.cutoff, parse_event_date("KXGOOD-99DEC31"))
+        self.assertEqual(meta.cutoff_src, "ticker?")
+
+
+class TestFallbackCutoffs(unittest.TestCase):
+    """P6 FALLBACK CUTOFFS (Jack 2026-12-04: "no market keeps a fallback
+    cutoff past one refresh"): the refresh that first meets an event on a
+    ticker date nothing corroborates keeps its cutoff and records the gap the
+    family watch researches; from the next refresh it stands down until a
+    start is on file or another source dates it."""
+
+    EV, S = "KXFOO-27FEB01", "KXFOO"
+
+    def setUp(self):
+        for p in (mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", True),
+                  mock.patch.dict(imm._config_gaps, clear=True),
+                  mock.patch.object(imm, "_write_config_gaps", lambda: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        imm._release_guard_warned.discard(self.EV)
+        self.addCleanup(imm._release_guard_warned.discard, self.EV)
+        self.cut = parse_event_date(self.EV)
+
+    def test_kept_at_the_first_refresh_stood_down_from_the_next(self):
+        fb = imm.FallbackCutoffs()
+        fb.begin()
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 1000.0), self.cut)
+        # another market of the event in the same refresh: still its own
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 1000.0), self.cut)
+        fb.end(True)
+        msg = imm._config_gaps[self.EV]["msg"]
+        self.assertIn(imm.FALLBACK_GAP_MARK, msg)
+        self.assertIn("2027-02-01 00:00 ET", msg)
+        self.assertIn("expected expiration none", msg)
+        fb.begin()
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 1600.0),
+                         imm.RELEASE_GUARD_UNKNOWN)
+        fb.end(True)
+        fb.begin()
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, utc(2027, 3, 1), 2200.0),
+                         imm.RELEASE_GUARD_UNKNOWN)
+        fb.end(True)
+        self.assertEqual(fb.seen, {self.EV: 1000.0})            # the clock never restarts
+
+    def test_a_dated_event_is_forgotten_and_a_failed_refresh_forgets_nothing(self):
+        fb = imm.FallbackCutoffs()
+        fb.begin()
+        fb.gate(self.S, self.EV, self.cut, None, 1000.0)
+        fb.end(True)
+        fb.begin()
+        fb.end(False)                       # a failed read met nothing
+        self.assertIn(self.EV, fb.seen)
+        fb.begin()
+        fb.end(True)                        # dated since (a start on file), or gone
+        self.assertEqual(fb.seen, {})
+        fb.begin()                          # undated again later: a new first sight
+        self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, 5000.0), self.cut)
+
+    def test_the_kill_switch_keeps_the_cutoff_and_the_gap(self):
+        fb = imm.FallbackCutoffs()
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", False):
+            for ts in (1000.0, 1600.0, 2200.0):
+                fb.begin()
+                self.assertEqual(fb.gate(self.S, self.EV, self.cut, None, ts), self.cut)
+                fb.end(True)
+        self.assertIn(imm.FALLBACK_GAP_MARK, imm._config_gaps[self.EV]["msg"])
+
+    def test_the_first_sight_survives_a_restart(self):
+        # a real time: the file's reader drops a sighting that is no time (r3:
+        # 1000.0 read as none since the landing review's filter)
+        t0 = float(int(time.time())) - 3600.0
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cutoff_fallback_seen.json")
+            a = imm.FallbackCutoffs(path)
+            a.begin()
+            a.gate(self.S, self.EV, self.cut, None, t0)
+            a.end(True)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["events"], {self.EV: t0})
+            b = imm.FallbackCutoffs(path)          # the restarted bot
+            b.begin()
+            self.assertEqual(b.gate(self.S, self.EV, self.cut, None, t0 + 300.0),
+                             imm.RELEASE_GUARD_UNKNOWN)
+            b.end(True)
+            b.begin()
+            b.end(True)                            # dated: off the file
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["events"], {})
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{not json")
+            self.assertEqual(imm.FallbackCutoffs(path).seen, {})   # unreadable: none seen
+        # an imported bot (the tests, the offline tools) keeps it in memory only
+        self.assertFalse(imm._FALLBACK_FILE_IO)
+        _clean_persist()
+        self.assertIsNone(IncentiveMarketMaker(client=None, live=False)._fallback.path)
+
+
+class TestFallbackCutoffsRefresh(unittest.TestCase):
+    """FALLBACK CUTOFFS through the universe refresh: the fixture markets
+    (KXGOOD-99DEC31-A, no expected expiration) are ticker-date fallbacks."""
+
+    T = "KXGOOD-99DEC31-A"
+
+    def setUp(self):
+        _clean_persist()
+        for p in (mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", True),
+                  mock.patch.dict(imm._config_gaps, clear=True),
+                  mock.patch.object(imm, "_write_config_gaps", lambda: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        for ev in ("KXGOOD-99DEC31", "KXWIDE-99DEC31"):
+            imm._release_guard_warned.discard(ev)
+            self.addCleanup(imm._release_guard_warned.discard, ev)
+        self.client = FakeClient()
+        self.rows = []
+
+    def _bot(self):
+        bot = IncentiveMarketMaker(client=self.client, live=False)
+        bot._sink = lambda name, rec: self.rows.append((name, dict(rec)))
+        return bot
+
+    def _refresh(self, bot):
+        self.rows.clear()
+        bot.state.universe_at = 0
+        bot._selection_snap_at = 0
+        bot.run_cycle()
+        return {r["ticker"]: r for n, r in self.rows if n == "selection_snapshot"}
+
+    def test_selected_at_its_first_refresh_then_stood_down(self):
+        bot = self._bot()
+        snap = self._refresh(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(bot.state.selected[self.T].cutoff_src, "ticker?")
+        self.assertEqual(snap[self.T]["cutoff_src"], "ticker?")
+        self.assertIn(imm.FALLBACK_GAP_MARK, imm._config_gaps["KXGOOD-99DEC31"]["msg"])
+        snap = self._refresh(bot)
+        self.assertNotIn(self.T, bot.state.selected)
+        self.assertEqual(snap[self.T]["decision"], "cutoff")
+        self.assertEqual(snap[self.T]["cutoff_src"], imm.FALLBACK_STOOD_DOWN_SRC)
+        self.assertEqual(snap[self.T]["cutoff"], imm.RELEASE_GUARD_UNKNOWN.isoformat())
+
+    def test_a_market_in_a_window_jack_set_keeps_its_ticker_date(self):
+        # r4 2026-12-05 (A7): a wave list's market, a named event, a session,
+        # a Trump say event -- each with its own window -- stood down too
+        bot = self._bot()
+        with mock.patch.object(imm, "fallback_hand_listed",
+                               lambda t, ev: "its wave list" if t == self.T else None):
+            self._refresh(bot)
+            snap = self._refresh(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(snap[self.T]["cutoff_src"], "ticker?")
+        self.assertNotIn("KXGOOD-99DEC31", imm._config_gaps)          # nothing to research
+        self.assertNotIn("KXGOOD-99DEC31", bot._fallback.seen)
+
+    def test_which_windows_are_jacks(self):
+        far = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        f = imm.fallback_hand_listed
+        self.assertIsNone(f(self.T, "KXGOOD-99DEC31"))
+        with mock.patch.dict(imm.PVD_MARKETS, {self.T: {"stop": far}}),                 mock.patch.object(imm, "PVD_ENABLE", True):
+            self.assertEqual(f(self.T, "KXGOOD-99DEC31"), "its wave list")
+            with mock.patch.object(imm, "PVD_ENABLE", False):
+                self.assertIsNone(f(self.T, "KXGOOD-99DEC31"))
+        with mock.patch.dict(imm.NAMED_EVENTS, {"KXGOOD-99DEC31": (1.0, far, 0, 0)}),                 mock.patch.object(imm, "NAMED_EVENTS_ENABLE", True):
+            self.assertEqual(f(self.T, "KXGOOD-99DEC31"), "its named event")
+            with mock.patch.object(imm, "NAMED_EVENTS_ENABLE", False):
+                self.assertIsNone(f(self.T, "KXGOOD-99DEC31"))
+        with mock.patch.object(imm, "ENS_EVENTS", frozenset({"KXGOOD-99DEC31"})):
+            self.assertEqual(f(self.T, "KXGOOD-99DEC31"), "its election night session")
+        with mock.patch.object(imm, "TWK_SAY_EVENTS", frozenset({"KXGOOD-99DEC31"})):
+            self.assertEqual(f(self.T, "KXGOOD-99DEC31"), "its Trump say stop")
+        self.assertIsNone(f(self.T, "KXGOOD-99DEC31"))
+
+    def test_the_kill_switch_keeps_it_quoting(self):
+        bot = self._bot()
+        with mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", False):
+            self._refresh(bot)
+            snap = self._refresh(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(snap[self.T]["cutoff_src"], "ticker?")
+
+    def test_a_corroborated_or_researched_date_is_never_stood_down(self):
+        # Kalshi's expiration the day of the ticker date corroborates it
+        self.client.markets[self.T]["expected_expiration_time"] = "2099-12-31T15:00:00Z"
+        bot = self._bot()
+        self._refresh(bot)
+        snap = self._refresh(bot)
+        self.assertIn(self.T, bot.state.selected)
+        self.assertEqual(snap[self.T]["cutoff_src"], "ticker")
+        self.assertNotIn("KXGOOD-99DEC31", imm._config_gaps)
+        # an uncorroborated one stood down, then researched (a start on file)
+        del self.client.markets[self.T]["expected_expiration_time"]
+        bot = self._bot()
+        self._refresh(bot)
+        self._refresh(bot)
+        self.assertNotIn(self.T, bot.state.selected)
+        start = utc(2099, 12, 31, 18)
+        with mock.patch.dict(imm.EVENT_START_OVERRIDES, {"KXGOOD-99DEC31": start}):
+            snap = self._refresh(bot)
+            self.assertIn(self.T, bot.state.selected)
+            self.assertEqual(snap[self.T]["cutoff_src"], "start:row")
+            self.assertNotIn("KXGOOD-99DEC31", bot._fallback.seen)
 
 
 # ----------------------------------------------------------------------------
@@ -2323,6 +2755,12 @@ class TestScreen(unittest.TestCase):
         # "no usable date"; the Grammy nominees are a series per category,
         # never admitted (KXGRAMMY is exact). Both: 3/event, safe-join, out
         # 15 days before the first narrowing. Market objects as on 10/07.
+        # The reveal sequence reads a pinned clock, not the box's date
+        # (2026-12-04): 12/02, the crafts' Nov 23 shortlist past and their Dec 4
+        # nominations ahead. Unpinned, this test fails from 12/07 05:00Z, when
+        # the NOM settling days are over and the Dec 4 row's "past its last
+        # reveal" gap appears.
+        pin_imm_clock(self, utc(2026, 12, 2, 12, 0))
         ccn = {"occurrence_datetime": "2027-01-03T15:00:00Z",
                "expected_expiration_time": "2027-01-04T15:00:00Z",
                "close_time": "2028-01-03T15:00:00Z"}
@@ -2366,7 +2804,7 @@ class TestScreen(unittest.TestCase):
             self.assertEqual(imm.series_override("KXCRITICSCHOICENOM").size_mult, 1.0)
             for c in crafts + rest:
                 ev = f"KXCRITICSCHOICENOM-{c}27"
-                # the crafts' Nov 23 shortlist is past (wall clock): out on
+                # the crafts' Nov 23 shortlist is past (pinned clock): out on
                 # their Dec 4 reveal day
                 want = utc(2026, 12, 4, 5, 0)
                 self.assertEqual(imm.apply_series_cutoff_adjustments(
@@ -2379,7 +2817,7 @@ class TestScreen(unittest.TestCase):
                     s, f"{s}-69", None, close_time=None, market=grn),
                     utc(2026, 11, 16, 5, 0), s)
                 # no "no usable date" gap; the past-reveal one once the Nov 16
-                # nominations' settling days are over (wall clock; 2026-11-27)
+                # nominations' settling days are over (pinned clock; 2026-11-27)
                 g = imm._config_gaps.get(f"{s}-69")
                 self.assertTrue(g is None or "past its last reveal on file (2026-11-16)"
                                 in g["msg"], s)
@@ -2406,7 +2844,7 @@ class TestScreen(unittest.TestCase):
                 "KXGRAMMYNOMBPVA", "KXGRAMMYNOMBPVA-69", None, close_time=None,
                 market=grn), utc(2026, 11, 16, 5, 0))
             # no "no usable date" gap (the past-reveal one once the Nov 16
-            # nominations' settling days are over: wall clock, 2026-11-27)
+            # nominations' settling days are over: pinned clock, 2026-11-27)
             g = imm._config_gaps.get("KXGRAMMYNOMBPVA-69")
             self.assertTrue(g is None or "past its last reveal" in g["msg"])
             # the count ladders get no awards override
@@ -2426,6 +2864,11 @@ class TestScreen(unittest.TestCase):
         # them on 9/25: occurrence is the close or the expiration on every
         # one, the expiration is the only real date -- except the Oscars,
         # whose expiration is the 2027-12-31 placeholder.
+        # The reveal sequence reads a pinned clock, not the box's date
+        # (2026-12-04): 12/02, after the Grammy nominations (Nov 16) and before
+        # the Oscar shortlist (Dec 15). Unpinned, this test fails from 12/16
+        # 05:00Z, when the shortlist categories move on to the Jan 21 nominations.
+        pin_imm_clock(self, utc(2026, 12, 2, 12, 0))
         gg = {"occurrence_datetime": "2027-12-08T15:00:00Z",
               "expected_expiration_time": "2026-12-09T15:00:00Z",
               "close_time": "2027-12-08T15:00:00Z"}
@@ -2500,8 +2943,8 @@ class TestScreen(unittest.TestCase):
                 # nominations Dec 7 -> out Dec 7 00:00 ET (the row)
                 ("KXGGNOM", "KXGGNOM-ANI26", gg, utc(2026, 12, 7, 5, 0)),
                 # nominations Nov 16, then the ceremony Feb 7 -> out Feb 7
-                # 00:00 ET from the end of the nominations' day (wall clock:
-                # this runs after 2026-11-17)
+                # 00:00 ET from the end of the nominations' day (pinned clock:
+                # after 2026-11-17)
                 ("KXGRAMMY", "KXGRAMMY-BAMP69", gr, utc(2027, 2, 7, 5, 0)),
                 # finalists Oct 6 (past, the last reveal) -> out Oct 6
                 ("KXNATBOOKAWARDS", "KXNATBOOKAWARDS-FIC26", nba,
@@ -32475,8 +32918,11 @@ class TestNearCliffRoomPriority(unittest.TestCase):
     def _bids_after_boost(self, priority):
         _clean_persist()
         bot = IncentiveMarketMaker(client=self._client(), live=False)
+        # (a binding 100 cap: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would raise it to
+        # the four markets' side ladders, so nothing would compete for the room)
         with mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 100.0), \
-                mock.patch.object(imm, "NEAR_CLIFF_ROOM_PRIORITY", priority):
+                mock.patch.object(imm, "NEAR_CLIFF_ROOM_PRIORITY", priority), \
+                mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
             bot.run_cycle()
             self.assertEqual(set(bot.state.selected), set(self.TICKERS))
             boosted = self.TICKERS[2]
@@ -40135,8 +40581,11 @@ class TestFairLead(unittest.TestCase):
                 + [f"{self.EV}-{c}" for c in cities[:35]]
                 + [f"KXOPENVREQ-02NOV26-T{19.8 + i:.1f}" for i in range(9)]
                 + ["KXGOOD-99DEC31-A"])
+        # (the static rule: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would raise the dry
+        # run's flat 1,000 to the 49 cities' side ladders -- TestEventRoomFollowsSize)
         with mock.patch.dict(imm.EVENT_PROGRAMMED_N, clear=True), \
-                mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1000.0):
+                mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1000.0), \
+                mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
             imm.note_programmed(feed)
             self.assertEqual(imm.EVENT_PROGRAMMED_N["KXRAINELECTION-03NOV26"], 49)
             self.assertEqual(imm.EVENT_PROGRAMMED_N["KXOPENVREQ-02NOV26"], 9)
@@ -41360,10 +41809,13 @@ class TestWxDayFillCap(unittest.TestCase):
         pads = (imm.PAD_BID_CENTS, imm.PAD_ASK_CENTS)
         rested = {}
         for per in (0.0, 240.0):
+            # (the static rules: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would give the
+            # one city its full rungs either way -- TestEventRoomFollowsSize)
             with mock.patch.object(imm, "WX_DAY_EVENT_PER_MARKET", per), \
                     mock.patch.object(imm, "FAIR_LEAD_EVENT_PER_MARKET", 10.0), \
                     mock.patch.object(imm, "FAIR_LEAD_EVENT_CAP", 0.0), \
-                    mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1.0):
+                    mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1.0), \
+                    mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
                 _clean_persist()
                 bot = self._bot()
                 with mock.patch.object(imm, "log", lambda *a, **k: None):
@@ -41547,7 +41999,10 @@ class TestIndexTouchLead(unittest.TestCase):
                 self.assertFalse(imm.fair_lead_series(s_), s_)
             # ...and the event's room is no lead room: the INDEX EVENT ROOM's (Jack
             # 2026-12-03: "raise the event room to 5000 for these"), the plain cap without it
-            with mock.patch.dict(imm.EVENT_PROGRAMMED_N, {self.EV: 26}):
+            # (the static rule: EVENT ROOM FOLLOWS SIZE, P4 2026-12-04, would raise the
+            # plain cap to the 26 strikes' side ladders -- TestEventRoomFollowsSize)
+            with mock.patch.dict(imm.EVENT_PROGRAMMED_N, {self.EV: 26}), \
+                    mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
                 self.assertEqual(imm.event_cap_contracts(self.EV),
                                  max(imm.INDEX_EVENT_CAP, imm.MAX_EVENT_CONTRACTS))
                 with mock.patch.object(imm, "INDEX_EVENT_CAP", 0.0):
@@ -42066,6 +42521,263 @@ class TestIndexEventRoom(unittest.TestCase):
             self.assertEqual(imm.index_market_room(ev), 5000.0)
         with mock.patch.object(imm, "INDEX_FLOOR_BOOST_SIDE_CAP", 400.0):     # a side cap wins
             self.assertEqual(c(150.0, "KXNASDAQ100MINMON", ev, 4.5), 400.0)
+
+class TestEventRoomFollowsSize(unittest.TestCase):
+    """P4 (Jack 2026-12-03, "build P2, 4, 6"): "Every event cap = programmed strikes x side
+    size at the current hour, overnight and Saturday included, up to a ceiling per family.
+    album_event_room already does this for one family; this does it for all". EVENT ROOM
+    FOLLOWS SIZE: event_cap_contracts = max(the family's cap, min(the event's size room, its
+    ceiling)) -- never lower; a pilot's, a wave's or a session's own cap stays as it is."""
+
+    S = "KXPFOURROOM"
+    EV = "KXPFOURROOM-26DEC31"
+
+    def setUp(self):
+        saved = dict(imm.EVENT_PROGRAMMED_N)
+        self.addCleanup(lambda: (imm.EVENT_PROGRAMMED_N.clear(),
+                                 imm.EVENT_PROGRAMMED_N.update(saved)))
+        imm._event_room_memo.clear()
+        self.addCleanup(imm._event_room_memo.clear)
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ceil_file = os.path.join(td.name, "size_ceilings.json")
+        self._bump = 0
+        for p in (mock.patch.object(imm, "SIZE_CEILINGS_FILE", self.ceil_file),
+                  mock.patch.object(imm, "EVENT_ROOM_SIZE", True),
+                  mock.patch.object(imm, "EVENT_ROOM_CEILING", 5000.0),
+                  mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 1000.0),
+                  mock.patch.object(imm, "series_family", lambda s_: "P4 room family"),
+                  mock.patch.object(imm, "series_side_mults", lambda s_: (1.0, 1.0))):
+            p.start()
+            self.addCleanup(p.stop)
+        TestEventRoomFollowsSize._fresh()
+        self.addCleanup(TestEventRoomFollowsSize._fresh)
+
+    @staticmethod
+    def _fresh():
+        imm._size_ceilings.update(mtime=None, checked=float("-inf"), data={})
+
+    @staticmethod
+    def _ladder(series, now_utc, ticker=None):
+        return [(1, 100.0), (2, 100.0), (3, 100.0)]                 # 300 a side
+
+    def _ceilings(self, body):
+        with open(self.ceil_file, "w", encoding="utf-8") as f:
+            f.write(body if isinstance(body, str) else json.dumps({"ceilings": body}))
+        self._bump += 1
+        os.utime(self.ceil_file, (time.time(), time.time() + self._bump))
+        imm._size_ceilings["checked"] = float("-inf")
+
+    def _n(self, n, ev=None):
+        imm.EVENT_PROGRAMMED_N[ev or self.EV] = n
+        imm._event_room_memo.clear()
+
+    def test_every_strikes_side_up_to_the_ceiling_never_lower(self):
+        for k in ("EVENT_ROOM_SIZE", "EVENT_ROOM_CEILING", "SIZE_STEPS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        static = imm.event_cap_static(self.EV)
+        self.assertEqual(static, 1000.0 * imm.applied_mention_mult(self.S))
+        with mock.patch.object(imm, "hour_scaled_levels", self._ladder):
+            for n, want in ((0, static), (2, max(static, 600.0)), (12, max(static, 3600.0)),
+                            (40, 5000.0)):
+                self._n(n)
+                self.assertEqual(imm.event_size_room(self.EV), 300.0 * n, n)
+                self.assertEqual(imm.event_cap_contracts(self.EV), want, n)
+            # the family's larger side lean counts (an asks x1.5 family)
+            self._n(10)
+            with mock.patch.object(imm, "series_side_mults", lambda s_: (0.75, 1.5)):
+                self.assertEqual(imm.event_size_room(self.EV), 4500.0)
+                self.assertEqual(imm.event_cap_contracts(self.EV), 4500.0)
+            # a cap at or over the ceiling stands as it is (KXRT's and the index events' 5,000)
+            self._n(40)
+            with mock.patch.object(imm, "MAX_EVENT_CONTRACTS", 8000.0):
+                self.assertEqual(imm.event_cap_contracts(self.EV),
+                                 8000.0 * imm.applied_mention_mult(self.S))
+            # the switch: the cap as before
+            with mock.patch.object(imm, "EVENT_ROOM_SIZE", False):
+                self.assertEqual(imm.event_cap_contracts(self.EV), static)
+
+    def test_the_room_moves_with_the_hour_and_saturday(self):
+        def lv(series, now_utc, ticker=None):
+            et = now_utc.astimezone(imm.ET)
+            m = (3.0 if et.hour < 8 else 1.0) * (1.5 if et.weekday() == 5 else 1.0)
+            return [(1, 100.0 * m)] * 3
+        self._n(10)
+        thu_noon = datetime(2026, 12, 3, 17, tzinfo=timezone.utc)
+        thu_night = datetime(2026, 12, 3, 8, tzinfo=timezone.utc)          # 03:00 ET
+        sat_noon = datetime(2026, 12, 5, 17, tzinfo=timezone.utc)
+        sat_night = datetime(2026, 12, 5, 8, tzinfo=timezone.utc)
+        with mock.patch.object(imm, "hour_scaled_levels", lv):
+            self.assertEqual(imm.event_size_room(self.EV, thu_noon), 3000.0)
+            self.assertEqual(imm.event_size_room(self.EV, thu_night), 9000.0)
+            self.assertEqual(imm.event_size_room(self.EV, sat_noon), 4500.0)
+            self.assertEqual(imm.event_size_room(self.EV, sat_night), 13500.0)
+        # the real ladder: what hour_scaled_levels rests at the hour, no stub
+        for now in (thu_noon, thu_night, sat_noon):
+            for s_ in (self.S, "KXRAINNYCM"):
+                ev = f"{s_}-26DEC31"
+                self._n(7, ev)
+                want = 7 * sum(sz for _t, sz in imm.hour_scaled_levels(s_, now))
+                self.assertEqual(imm.event_size_room(ev, now), float(want), (s_, now))
+
+    def test_a_family_or_series_ceiling(self):
+        with mock.patch.object(imm, "hour_scaled_levels", self._ladder):
+            self._n(40)                                                   # room 12,000
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)    # no file: the default
+            self._ceilings({"P4 room family": {"event": 2000}})
+            self.assertEqual(imm.event_room_ceiling(self.S), 2000.0)
+            self.assertEqual(imm.event_cap_contracts(self.EV), 2000.0)
+            # the series' own entry wins over its family's
+            self._ceilings({"P4 room family": {"event": 2000}, self.S: {"event": 9000}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), 9000.0)
+            # a ceiling under the family's cap: the cap stands (never lower)
+            self._ceilings({self.S: {"event": 500}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), imm.event_cap_static(self.EV))
+            # an entry with no "event" (a size ceiling alone): the default
+            self._ceilings({self.S: {"size": 2.25}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
+            # "event": 0 = no rise for the family (not the default)
+            self._ceilings({"P4 room family": {"event": 0}})
+            self.assertEqual(imm.event_room_ceiling(self.S), 0.0)
+            self.assertEqual(imm.event_cap_contracts(self.EV), imm.event_cap_static(self.EV))
+            # an unreadable file keeps the last good read; a file gone sets none
+            self._ceilings({"P4 room family": {"event": 3000}})
+            self.assertEqual(imm.event_cap_contracts(self.EV), 3000.0)
+            self._ceilings("{not json")
+            self.assertEqual(imm.event_cap_contracts(self.EV), 3000.0)
+            os.remove(self.ceil_file)
+            imm._size_ceilings["checked"] = float("-inf")
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
+
+    def test_a_pilots_a_waves_or_a_sessions_own_cap_stays(self):
+        with mock.patch.object(imm, "hour_scaled_levels", self._ladder):
+            self._n(40)
+            # the OpenRouter share events' 100 (one bet)
+            with mock.patch.object(imm, "_share_x1", lambda s_: s_ == self.S):
+                self.assertEqual(imm.event_cap_contracts(self.EV), imm.SHARE_EVENT_CAP)
+            # a wave's post-vote dead-book event
+            with mock.patch.object(imm, "PVD_EVENT_STOPS",
+                                   {self.EV: datetime.now(timezone.utc) + timedelta(hours=1)},
+                                   create=True), \
+                    mock.patch.object(imm, "PVD_EVENT_CAP", 3000.0, create=True):
+                self.assertEqual(imm.event_cap_contracts(self.EV), 3000.0)
+            # an AS-test family's (its album room is its own)
+            with mock.patch.object(imm, "astest_family", lambda s_: "gas" if s_ == self.S else None), \
+                    mock.patch.object(imm, "astest_knob", lambda f_, k_: 250.0), \
+                    mock.patch.object(imm, "album_event_room", lambda e_: 0.0):
+                self.assertEqual(imm.event_cap_contracts(self.EV), 250.0)
+            self.assertEqual(imm.event_cap_contracts(self.EV), 5000.0)
+
+    def test_the_room_is_kept_a_minute_per_event(self):
+        calls = []
+
+        def lv(series, now_utc, ticker=None):
+            calls.append(series)
+            return [(1, 100.0)] * 3
+        with mock.patch.object(imm, "hour_scaled_levels", lv):
+            self._n(10)
+            for _ in range(5):
+                self.assertEqual(imm.event_size_room(self.EV), 3000.0)
+            self.assertLessEqual(len(calls), 2)                       # (a minute may turn)
+            imm.EVENT_PROGRAMMED_N[self.EV] = 11                      # a programs read: afresh
+            self.assertEqual(imm.event_size_room(self.EV), 3300.0)
+            n0 = len(calls)
+            now = datetime.now(timezone.utc)
+            imm.event_size_room(self.EV, now)
+            imm.event_size_room(self.EV, now)
+            self.assertEqual(len(calls), n0 + 2)                      # an explicit clock: never kept
+
+
+class TestSizeSteps(unittest.TestCase):
+    """P4 (Jack 2026-12-03): "You set a ceiling per family. The bot steps toward it by x1.5
+    only while the change registry's 7-day readout of the last step is positive, and steps
+    back when it isn't". The bot's half: size_step_mult reads size_steps.json (written by
+    imm_size_steps.py: {"families": {key: {"mult": m, ...}}}) and rides it on
+    applied_mention_mult -- rungs, caps and skew knees together -- never above the key's
+    "size" ceiling in size_ceilings.json."""
+
+    S = "KXPFOURSTEP"
+    T = datetime(2026, 12, 3, 17, tzinfo=timezone.utc)
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ceil_file = os.path.join(td.name, "size_ceilings.json")
+        self.steps_file = os.path.join(td.name, "size_steps.json")
+        self._bump = 0
+        for p in (mock.patch.object(imm, "SIZE_CEILINGS_FILE", self.ceil_file),
+                  mock.patch.object(imm, "SIZE_STEPS_FILE", self.steps_file),
+                  mock.patch.object(imm, "SIZE_STEPS", True),
+                  mock.patch.object(imm, "series_family",
+                                    lambda s_: "P4 step family" if s_.startswith("KXPFOUR") else "")):
+            p.start()
+            self.addCleanup(p.stop)
+        TestSizeSteps._fresh()
+        self.addCleanup(TestSizeSteps._fresh)
+
+    @staticmethod
+    def _fresh():
+        for c in (imm._size_ceilings, imm._size_steps):
+            c.update(mtime=None, checked=float("-inf"), data={})
+
+    def _write(self, path, body):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body if isinstance(body, str) else json.dumps(body))
+        self._bump += 1
+        os.utime(path, (time.time(), time.time() + self._bump))
+        for c in (imm._size_ceilings, imm._size_steps):
+            c["checked"] = float("-inf")
+
+    def test_the_step_rides_the_family_wire_up_to_the_ceiling(self):
+        ev = f"{self.S}-26DEC31"
+        base = imm.applied_mention_mult(self.S)
+        base_lv = imm.hour_scaled_levels(self.S, self.T)
+        base_cap = imm.event_cap_static(ev)
+        self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        self._write(self.steps_file, {"families": {"P4 step family": {
+            "mult": 2.25, "since": "2026-12-13T09:40:00+00:00", "key": "step:p4-step-family@x",
+            "history": []}}})
+        # a step with no ceiling: nothing (the ceiling is the go-ahead)
+        self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": 2.25}}})
+        self.assertEqual(imm.size_step_mult(self.S), 2.25)
+        self.assertAlmostEqual(imm.applied_mention_mult(self.S), base * 2.25)
+        lv = imm.hour_scaled_levels(self.S, self.T)
+        self.assertEqual([t for t, _s in lv], [t for t, _s in base_lv])
+        self.assertTrue(all(s2 >= s1 for (_a, s1), (_b, s2) in zip(base_lv, lv)))
+        self.assertGreater(sum(s for _t, s in lv), sum(s for _t, s in base_lv))
+        self.assertAlmostEqual(imm.event_cap_static(ev), base_cap * 2.25)
+        # a lowered ceiling takes the step down at once; a deleted one takes it off; one at
+        # or under x1 is no step, never a cut
+        self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": 1.5}}})
+        self.assertEqual(imm.size_step_mult(self.S), 1.5)
+        for c_ in (1.0, 0.5, 0):
+            self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": c_}}})
+            self.assertEqual(imm.size_step_mult(self.S), 1.0, c_)
+        self._write(self.ceil_file, {"ceilings": {}})
+        self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        self.assertAlmostEqual(imm.applied_mention_mult(self.S), base)
+
+    def test_a_series_entry_the_switch_and_hand_ladders(self):
+        self._write(self.ceil_file, {"ceilings": {"P4 step family": {"size": 3.0}}})
+        self._write(self.steps_file, {"families": {"P4 step family": {"mult": 1.5},
+                                                   self.S: {"mult": 2.25}}})
+        self.assertEqual(imm.size_step_mult(self.S), 2.25)              # its own entry
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.5)         # its family's
+        self.assertEqual(imm.size_step_mult("KXNOTPFOUR"), 1.0)
+        with mock.patch.object(imm, "SIZE_STEPS", False):
+            self.assertEqual(imm.size_step_mult(self.S), 1.0)
+        # a hand-tuned ladder stays literal (Jack 2026-07-12), step or no step
+        with mock.patch.dict(imm.SERIES_OVERRIDES, {self.S: imm.SeriesOverride(levels=[(1, 5)])}):
+            self.assertEqual(imm.applied_mention_mult(self.S), 1.0)
+        # a step at 1 or under is none; an unreadable file keeps the last good read
+        self._write(self.steps_file, {"families": {"P4 step family": {"mult": 0.5}}})
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.0)
+        self._write(self.steps_file, {"families": {"P4 step family": {"mult": 1.5}}})
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.5)
+        self._write(self.steps_file, "{oops")
+        self.assertEqual(imm.size_step_mult("KXPFOURSIB"), 1.5)
+
 
 class TestOpenRouterFairLead(unittest.TestCase):
     """Jack 2026-10-30: "Yes, add it", on "Add the OpenRouter weekly ladder to
@@ -50100,6 +50812,21 @@ class TestAwardsRevealHalfSize(unittest.TestCase):
             # the event ticker reads the same as its markets
             self.assertEqual(m("KXGGNOM-CACTO26", utc(2026, 12, 5, 12)), 0.5)
 
+    def test_the_event_room_halves_with_the_ladder(self):
+        # r4 2026-12-05 (P4 x 791daa6): the room read the full ladder, so an
+        # award event's cap rose past what the half size is there to hold
+        ev = "KXGGNOM-CACTO26"
+        now = utc(2026, 12, 5, 17)                               # Sat noon ET: inside
+        with self._table("KXGGNOM-*26=2026-12-07"),                 mock.patch.dict(imm.EVENT_PROGRAMMED_N, {ev: 6}):
+            with mock.patch.object(imm, "AWARDS_REVEAL_SIZE_MULT", 1.0):
+                full = imm.event_size_room(ev, now)
+            self.assertGreater(full, 0)
+            self.assertEqual(imm.event_size_room(ev, now), full * 0.5)
+            before = utc(2026, 12, 4, 17)                        # Fri noon ET: outside
+            with mock.patch.object(imm, "AWARDS_REVEAL_SIZE_MULT", 1.0):
+                full_before = imm.event_size_room(ev, before)
+            self.assertEqual(imm.event_size_room(ev, before), full_before)
+
     def test_every_awards_family_not_other_markets(self):
         now = utc(2027, 1, 2, 12)
         with self._table("KXCRITICS-27=2027-01-04,KXGRAMMY-*69=2027-01-04,"
@@ -50982,9 +51709,11 @@ class TestPostVoteDeadBooks(unittest.TestCase):
                 bot.pnl.pos[self.T], bot.pnl.avg[self.T] = pos, 44.0
                 bot.client.positions[self.T] = pos
             # the 1-contract rule this test was written for (the 100-contract
-            # default since 2026-11-28: the next test)
+            # default since 2026-11-28: the next test); the close's own size
+            # (WAVE UNWIND AT FULL SIZE off, see test_wave_unwind_full_size_*)
             with mock.patch.object(imm, "UNWIND_WAVES_HELD", held_rule), \
                     mock.patch.object(imm, "WAVE_UNWIND_MIN_CONTRACTS", 1.0), \
+                    mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0), \
                     mock.patch.object(imm, "log", lambda *a: None):
                 bot.run_cycle()
                 unwinds = (bot._unwinds(self.T), bot._unwinds_at_breakeven(self.T))
@@ -51058,7 +51787,9 @@ class TestPostVoteDeadBooks(unittest.TestCase):
                 b.pnl.pos[self.T], b.pnl.avg[self.T] = held, 44.0
                 b.client.positions[self.T] = held
             knob = imm.WAVE_UNWIND_MIN_CONTRACTS if min_ct is None else min_ct
+            # (the close's own size: WAVE UNWIND AT FULL SIZE off, see test_wave_unwind_full_size_*)
             with mock.patch.object(imm, "WAVE_UNWIND_MIN_CONTRACTS", knob), \
+                    mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0), \
                     mock.patch.object(imm, "log", lambda *a: None):
                 b.run_cycle()
                 u = b._unwinds(self.T)
@@ -51551,7 +52282,9 @@ class TestPostVoteDeadBooks(unittest.TestCase):
                 open(f, "w").close()
             lines = []
             try:
-                with mock.patch.object(imm, "log", lines.append):
+                # (the close's own size: WAVE UNWIND AT FULL SIZE off, see test_wave_unwind_full_size_*)
+                with mock.patch.object(imm, "log", lines.append), \
+                        mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0):
                     bot.run_cycle()
             finally:
                 for f in flags:
@@ -51699,13 +52432,15 @@ class TestPostVoteDeadBooks(unittest.TestCase):
             by = lambda t: sorted((o["book_side"], o["yes_price"], o["remaining_count"])
                                   for o in bot.state.sim_orders.values() if o["ticker"] == t)
             return by(self.T), by(other), lines
-        # without it: bought at 70 over the 51c ask, it waits at 70 (as before)
+        # without it: bought at 70 over the 51c ask, it waits at 70 (as before) -- since
+        # 2026-12-05 the side's full 200 there (its NO costs 30c: WAVE UNWIND AT FULL SIZE)
         listed, rest, lines = orders(150.0, 70.0)
-        self.assertEqual((listed, rest), ([("ask", 70, 150.0)], [("ask", 70, 150.0)]))
+        self.assertEqual((listed, rest), ([("ask", 70, 200.0)], [("ask", 70, 200.0)]))
         self.assertFalse(any("UNWIND AT MARKET" in x or "unwind at market" in x for x in lines), lines)
-        # named: joins the 1,200-lot 51c ask; the other market still waits at 70
+        # named: joins the 1,200-lot 51c ask with the position alone (no full size at
+        # market); the other market still waits at 70
         listed, rest, lines = orders(150.0, 70.0, {self.T: {"by": "Jack 2026-11-19"}})
-        self.assertEqual((listed, rest), ([("ask", 51, 150.0)], [("ask", 70, 150.0)]))
+        self.assertEqual((listed, rest), ([("ask", 51, 150.0)], [("ask", 70, 200.0)]))
         self.assertTrue(any(f"UNWIND AT MARKET ({imm.UNWIND_AT_MARKET_FILE}): {self.T}" in x for x in lines), lines)
         self.assertTrue(any(f"unwind at market {self.T}: ask 150 @ 51c" in x for x in lines), lines)
         listed, _r, _l = orders(150.0, 70.0, {self.T: {"limit_c": 60}})        # its limit holds
@@ -51713,6 +52448,225 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         listed, _r, _l = orders(-80.0, 45.0, {self.T: {}})                       # short: joins the 49c bid
         self.assertEqual(listed, [("bid", 49, 80.0)])
         self.assertEqual(orders(0.0, None, {self.T: {}})[0], [])                 # flat: nothing
+
+    def test_wave_unwind_full_size_quotes(self):
+        """Jack 2026-12-05: "when unwinding market waves, if the new quote is <50c then can
+        rest full size, not just the size to unwind. because it doesnt tie up too much cash"
+        -- the unwind's one order rests the side's total as built when it costs under 50c
+        (a bid under 50c, an ask over 50c), at a price a normal rung could rest at"""
+        Q = imm.Quote
+        built = [Q(self.T, "bid", 40, 500), Q(self.T, "ask", 60, 200), Q(self.T, "ask", 62, 100),
+                 Q(self.T, "ask", 99, 5000, is_pad=True)]
+
+        def full(unwound, pos, cost_c=50.0, **k):
+            out, why = imm.wave_unwind_full_quotes(unwound, built, pos, cost_c, **k)
+            return [(q.book_side, q.price_cents, q.price_exact, q.count) for q in out], why
+        ask150 = [Q(self.T, "ask", 60, 150)]
+        self.assertEqual(full(ask150, 150.0), ([("ask", 60, None, 300)], "full"))   # the side's total, not the pad
+        self.assertEqual(full([Q(self.T, "ask", 45, 150)], 150.0), ([("ask", 45, None, 150)], "cost"))  # NO costs 55c
+        self.assertEqual(full([Q(self.T, "ask", 50, 150)], 150.0)[1], "cost")         # 50c is not under 50c
+        self.assertEqual(full([Q(self.T, "bid", 40, 120)], -120.0), ([("bid", 40, None, 500)], "full"))
+        self.assertEqual(full([Q(self.T, "bid", 55, 120)], -120.0)[1], "cost")
+        self.assertEqual(full([Q(self.T, "ask", 60, 400)], 400.0)[1], "size")         # the position is bigger
+        self.assertEqual(full(ask150, 150.0, cost_c=0.0)[1], "off")                    # IMM_WAVE_UNWIND_FULL_COST_C=0
+        self.assertEqual(full([], 150.0)[1], "off")
+        self.assertEqual(full(ask150, 0.4)[1], "flat")
+        sub = [Q(self.T, "ask", 51, 150, price_exact=50.6)]                             # a 0.1c book: its exact price
+        self.assertEqual(full(sub, 150.0), ([("ask", 51, 50.6, 300)], "full"))
+        # the part past flat opens a position: the wave's own side guard ...
+        self._write({self.T: {"bid_max": 49, "ask_min": 55, "size": 200},
+                     self.T2: {"bid_max": 49, "ask_min": 55, "size": 200, "ask_size": 0}})
+        e = imm.wave_entry(self.T)
+        self.assertEqual(full([Q(self.T, "ask", 56, 150)], 150.0, entry=e)[1], "full")
+        self.assertEqual(full([Q(self.T, "ask", 53, 150)], 150.0, entry=e), ([("ask", 53, None, 150)], "guard"))
+        self.assertEqual(full([Q(self.T2, "ask", 56, 150)], 150.0, entry=imm.wave_entry(self.T2))[1],
+                         "guard")                                                       # an OFF side never goes past flat
+        # ... and every fair cap the cycle applied, unmoved
+        self.assertEqual(full(ask150, 150.0, caps=[None, (None, 58)])[1], "full")     # ask floor 58: 60 passes
+        self.assertEqual(full(ask150, 150.0, caps=[(None, 61)]), ([("ask", 60, None, 150)], "cap"))
+        self.assertEqual(full(ask150, 150.0, caps=[(40, None)])[1], "cap")             # no ask side at all
+        # ... and OFF-USUAL SIZE at the order's own price: an ask more than 3c under its
+        # usual 64c keeps the base (100) past flat; 3c under is not off; far from a live
+        # fair, or no usual price (the side was judged cold as built), the whole side
+        self.assertEqual(full(ask150, 150.0, usual=64.0, base=100), ([("ask", 60, None, 250)], "full"))
+        self.assertEqual(full(ask150, 150.0, usual=63.0, base=100)[0], [("ask", 60, None, 300)])
+        self.assertEqual(full(ask150, 150.0, usual=64.0, base=100, far=True)[0], [("ask", 60, None, 300)])
+        self.assertEqual(full(ask150, 150.0, usual=None, base=100)[0], [("ask", 60, None, 300)])
+        # (40% of what one contract ties up at the usual price, when less: 0.4 x (100 - 97) = 1.2c)
+        cheap_ask = [Q(self.T, "ask", 95, 150)]
+        self.assertEqual(full(cheap_ask, 150.0, usual=97.0, base=100, frac=0.4)[0],
+                         [("ask", 95, None, 250)])
+        self.assertEqual(full(cheap_ask, 150.0, usual=97.0, base=100)[0], [("ask", 95, None, 300)])
+        bid120 = [Q(self.T, "bid", 40, 120)]                                            # a bid: over usual + 3
+        self.assertEqual(full(bid120, -120.0, usual=36.0, base=200)[0], [("bid", 40, None, 320)])
+        self.assertEqual(full(bid120, -120.0, usual=37.0, base=200)[0], [("bid", 40, None, 500)])
+        # ... and never past the placement backstop's side cap (else nothing would rest)
+        self.assertEqual(full(ask150, 150.0, max_n=250.0), ([("ask", 60, None, 250)], "full"))
+        self.assertEqual(full(ask150, 150.0, max_n=150.0), ([("ask", 60, None, 150)], "size"))
+
+    def test_wave_unwind_full_size_in_the_cycle(self):
+        """The waves' unwind under UNWIND_ONLY_WAVES rests the full side when its order costs
+        under 50c, the position when not; never under bot-wide UNWIND ONLY, nor with the
+        knob at 0"""
+        def run(pos, avg, book=None, knob=50.0, bot_wide=False, entry=None, usual=None):
+            _clean_persist()
+            self._write({self.T: entry or {"bid_max": 49, "ask_min": 51, "size": 200}})
+            c = FakeClient()
+            if book is not None:
+                c.markets[self.T] = dict(c.markets[self.T], yes_bid_dollars=book[0],
+                                         yes_ask_dollars=book[1])
+                c.books[self.T] = {"orderbook_fp": book[2]}
+            bot = IncentiveMarketMaker(client=c, live=False)
+            bot.pnl.pos[self.T], bot.pnl.avg[self.T] = pos, avg
+            c.positions[self.T] = pos
+            if usual is not None:                       # 2 h of 15-min samples: a usual price
+                now = time.time()
+                bot.state.pvd_usual[self.T] = [[now - 900 * (i + 1), usual[0], usual[1]]
+                                               for i in range(8)]
+            flags = [imm.UNWIND_WAVES_ONLY_FILE] + ([imm.UNWIND_ONLY_FILE] if bot_wide else [])
+            for f in flags:
+                open(f, "w").close()
+            lines = []
+            try:
+                with mock.patch.object(imm, "log", lines.append), \
+                        mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", knob):
+                    bot.run_cycle()
+            finally:
+                for f in flags:
+                    os.remove(f)
+            return sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                          for o in bot.state.sim_orders.values() if o["ticker"] == self.T), lines
+        # long 150 in a 49x51 book: the ask joins 51c, its NO costs 49c -> the full 200
+        got, lines = run(150.0, 40.0)
+        self.assertEqual(got, [("ask", 51, 200.0)])
+        self.assertTrue(any(f"wave unwind full size {self.T}: ask 200 @ 51c in place of the position 150"
+                            in x for x in lines), lines)
+        self.assertEqual(run(150.0, 40.0, knob=0.0)[0], [("ask", 51, 150.0)])        # off: the position
+        self.assertEqual(run(150.0, 40.0, bot_wide=True)[0], [("ask", 51, 150.0)])   # bot-wide UNWIND ONLY
+        self.assertEqual(run(250.0, 40.0)[0], [("ask", 51, 250.0)])                  # past the full size: the position
+        # a 60x62 book: short 150's bid at 60c costs 60c -> the position; long 150's ask
+        # at 62c costs 38c -> the full side
+        hi = ("0.6000", "0.6200", {"yes_dollars": [["0.59", "500"], ["0.60", "600"]],
+                                   "no_dollars": [["0.38", "1200"]]})
+        lim = {"bid_max": 60, "ask_min": 62, "size": 200}
+        self.assertEqual(run(-150.0, 70.0, book=hi, entry=lim)[0], [("bid", 60, 150.0)])
+        self.assertEqual(run(150.0, 40.0, book=hi, entry=lim)[0], [("ask", 62, 200.0)])
+        # a side sized past its base (ask_size 400, base 100): the whole side on its usual
+        # price; OFF-USUAL SIZE's base + the position when the order rests more than 3c
+        # under its usual ask, or with no usual price yet
+        big = {"bid_max": 49, "ask_min": 51, "size": 100, "ask_size": 400}
+        self.assertEqual(run(150.0, 40.0, entry=big, usual=(49.0, 51.0))[0], [("ask", 51, 400.0)])
+        self.assertEqual(run(150.0, 40.0, entry=big, usual=(49.0, 55.0))[0], [("ask", 51, 250.0)])
+        # (...judged at the unwind's own price: with the cut on the side as built out of
+        # the way, the full-size step alone holds it to base + position)
+        with mock.patch.object(imm, "pvd_off_usual_cut", lambda q, *a, **k: (q, {})):
+            self.assertEqual(run(150.0, 40.0, entry=big, usual=(49.0, 55.0))[0],
+                             [("ask", 51, 250.0)])
+            self.assertEqual(run(150.0, 40.0, entry=big, usual=(49.0, 51.0))[0],
+                             [("ask", 51, 400.0)])
+        with mock.patch.object(imm, "PVD_OFF_USUAL_COLD", True):     # (live: on; off in setUp)
+            self.assertEqual(run(150.0, 40.0, entry=big)[0], [("ask", 51, 250.0)])
+        # flip-through: the side's size + the position (the backstop's cap for it), so a full
+        # fill ends short 200, the wave's own limit; flip to flat: its size or the position,
+        # the larger
+        flip = {"bid_max": 49, "ask_min": 51, "size": 200, "flip_through": True}
+        self.assertEqual(run(150.0, 40.0, entry=flip)[0], [("ask", 51, 350.0)])
+        self.assertEqual(run(150.0, 40.0, entry=dict(flip, flip_to_flat=True))[0], [("ask", 51, 200.0)])
+        # a newer wave's market (wave_added after the switch): from 100 held it unwinds, at
+        # the full size too; under 100 it quotes as usual (40 held: both sides)
+        later = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        newer = {"bid_max": 49, "ask_min": 51, "size": 200, "wave_added": later}
+        self.assertEqual(run(150.0, 40.0, entry=newer)[0], [("ask", 51, 200.0)])
+        self.assertEqual({s for s, _p, _n in run(40.0, 40.0, entry=newer)[0]}, {"bid", "ask"})
+
+    def test_wave_unwind_full_size_reach(self):
+        """_wave_unwind_full_ok: a live, selected wave market under the waves' own switch;
+        not a held market off the selection, a Carbon Arc unwind, or bot-wide UNWIND ONLY"""
+        self._write({self.T: {"bid_max": 49, "ask_min": 51, "size": 200}})
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot.state.selected[self.T] = object()
+        bot._unwind_waves_only = True
+        self.assertTrue(bot._wave_unwind_full_ok(self.T))
+        self.assertFalse(bot._wave_unwind_full_ok(self.T2))                  # not listed
+        with mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0):
+            self.assertFalse(bot._wave_unwind_full_ok(self.T))
+        bot._unwind_only = True                                              # bot-wide UNWIND ONLY...
+        self.assertFalse(bot._wave_unwind_full_ok(self.T))
+        bot._unwind_waves = True                                             # ...except the waves
+        self.assertTrue(bot._wave_unwind_full_ok(self.T))
+        bot._unwind_only = bot._unwind_waves = False
+        bot._wave_unwind[self.T] = object()                                  # held off the selection
+        self.assertFalse(bot._wave_unwind_full_ok(self.T))
+        bot._wave_unwind.clear()
+        bot._ca_family_unwind[self.T] = object()
+        self.assertFalse(bot._wave_unwind_full_ok(self.T))
+        bot._ca_family_unwind.clear()
+        bot.state.selected.pop(self.T)                                       # not selected
+        self.assertFalse(bot._wave_unwind_full_ok(self.T))
+        bot.state.selected[self.T] = object()
+        bot._unwind_waves_only = False                                       # no waves switch
+        self.assertFalse(bot._wave_unwind_full_ok(self.T))
+
+    def test_wave_unwind_full_size_meets_the_name_cap_and_the_nominee_ceiling(self):
+        """2026-12-05: WAVE UNWIND AT FULL SIZE's buy-back on a short candidate market --
+        the part past flat counts in THE NAME BID CAP and rests under THE NATIONAL
+        NOMINEE BID CEILING; the short itself stays exempt from both"""
+        T = "KXFOOPRIM-28AL-RDES"
+
+        def run(cap=100000.0, natnom=False):
+            _clean_persist()
+            self._write({T: {"bid_max": 12, "ask_min": 14, "size": 2000}})
+            c = FakeClient()
+            now_dt = datetime.now(timezone.utc)
+            fmt = "%Y-%m-%dT%H:%M:%SZ"
+            c.programs.append({
+                "market_ticker": T, "incentive_type": "liquidity", "period_reward": 7000000,
+                "target_size_fp": "1000.00", "discount_factor_bps": 5000, "paid_out": False,
+                "start_date": (now_dt - timedelta(days=1)).strftime(fmt),
+                "end_date": (now_dt + timedelta(days=6)).strftime(fmt)})
+            c.markets[T] = {"ticker": T, "event_ticker": "KXFOOPRIM-28AL", "status": "active",
+                            "close_time": (now_dt + timedelta(days=30)).strftime(fmt),
+                            "yes_bid_dollars": "0.1200", "yes_ask_dollars": "0.1300",
+                            "volume_fp": "3000.00"}
+            c.books[T] = {"orderbook_fp": {"yes_dollars": [["0.11", "2000"], ["0.12", "1500"]],
+                                           "no_dollars": [["0.86", "2000"], ["0.87", "1500"]]}}
+            bot = IncentiveMarketMaker(client=c, live=False)
+            bot.pnl.pos[T], bot.pnl.avg[T] = -300.0, 15.0
+            c.positions[T] = -300.0
+            now = time.time()
+            bot.state.pvd_usual[T] = [[now - 900 * (i + 1), 12.0, 13.0] for i in range(8)]
+            if natnom:            # Ron DeSantis's national market 3.4 / 3.5c: the ceiling 9.5c
+                bot._natnom_px_at["KXFOOPRIM"] = now
+                bot._natnom_try_at = now
+                bot._natnom_names["KXFOOPRIM"] = {"RDES": "rondesantis"}
+                bot._natnom_px["KXFOOPRIM"] = {"rondesantis": ("KXFOONOM-28-RDS", 3.4)}
+                bot._natnom_ask["KXFOOPRIM"] = {"rondesantis": ("KXFOONOM-28-RDS", 3.5)}
+            open(imm.UNWIND_WAVES_ONLY_FILE, "w").close()
+            lines = []
+            try:
+                with mock.patch.object(imm, "log", lines.append),                         mock.patch.object(imm, "PVD_FULL_EARN_MODE", "off"),                         mock.patch.object(imm, "NAME_BID_CAP_MODE", "on"),                         mock.patch.object(imm, "NAME_BID_CAP_USD", cap),                         mock.patch.object(imm, "NATNOM_EVENTS",
+                                          {"KXFOOPRIM": "KXFOONOM-28"} if natnom else {}),                         mock.patch.object(imm, "NATNOM_FLOOR_MODE", "off"),                         mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", "on"),                         mock.patch.object(imm, "NATNOM_BID_CEIL_C", 6.0):
+                    bot.run_cycle()
+            finally:
+                os.remove(imm.UNWIND_WAVES_ONLY_FILE)
+            return sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                          for o in bot.state.sim_orders.values() if o["ticker"] == T), lines
+
+        # the full size on its own: the side's 2,000 at the 12c touch, in place of the 300
+        got, lines = run()
+        self.assertEqual(got, [("bid", 12, 2000.0)])
+        # a $50 name cap: the 300 buy-back is exempt; the 1,700 past flat cost $204, so they
+        # keep $50 of it (416 at 12c)
+        got, lines = run(cap=50.0)
+        self.assertEqual(got, [("bid", 12, 716.0)])
+        self.assertTrue(any("name bid cap KXFOOPRIM RDES: bids $204 in 1 state(s) over $50" in x
+                            for x in lines), [x for x in lines if "bid cap" in x])
+        # the national ceiling 9.5c: the 300 keep 12c; the 1,700 past flat rest at 9c
+        got, lines = run(natnom=True)
+        self.assertEqual(got, [("bid", 9, 1700.0), ("bid", 12, 300.0)])
+        self.assertTrue(any(f"national nominee bid ceiling {T}: short 300 -- the buy-back keeps "
+                            f"its price; 1,700 past flat re-priced at 9.5c" in x for x in lines),
+                        [x for x in lines if "nominee" in x])
 
     def test_unwind_never_leads(self):
         """Jack 2026-11-08: "when unwinding, dont lead like in
@@ -51952,8 +52906,10 @@ class TestPostVoteDeadBooks(unittest.TestCase):
             open(imm.UNWIND_WAVES_ONLY_FILE, "w").close()
             lines = []
             try:
+                # (the close's own size: WAVE UNWIND AT FULL SIZE off, see test_wave_unwind_full_size_*)
                 with mock.patch.object(imm, "log", lines.append), \
-                        mock.patch.object(imm, "UNWIND_WAVES_AT_COST", at_cost):
+                        mock.patch.object(imm, "UNWIND_WAVES_AT_COST", at_cost), \
+                        mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0):
                     bot.run_cycle()
             finally:
                 os.remove(imm.UNWIND_WAVES_ONLY_FILE)
@@ -53466,6 +54422,175 @@ class TestTwinCheck(unittest.TestCase):
                              for s in lines if "(2026-11-11)" not in s))
 
 
+class TestCheapRungPassesTheTwinCheck(unittest.TestCase):
+    """Jack 2026-12-06: "POPVOTEMOV-28NOV07 ^allow more quoting of these
+    markets on cheap books bot. why doesnt it ?". From 11/17 to 11/30 the REP
+    tails sat at 2x3 and the siblings' YES bids summed 100-104c at target/5, on
+    the 1-2c tick alone, so the twin check capped each 2c cheap rung at 0c or
+    under and nothing rested (1,138 of 2,084 listed hours, 11/12-12/06). A
+    cheap-side book's own rung now rests past the twin check
+    (CHEAP_TWIN_EXEMPT); every other quote stays under it."""
+
+    EV = "KXFOOMOV-99DEC31"
+    A, B, C = "KXFOOMOV-99DEC31-REP7", "KXFOOMOV-99DEC31-DEM9", "KXFOOMOV-99DEC31-DEM1"
+    # A, the long shot: 20,000 YES bid at 2c (the reward piles), NO bid 97c (YES ask 3c).
+    # B and C are bid 97c and 5c at target/5: 102c between them, so the twin
+    # check caps a bid on A at 100 - 102 + 2 = 0c -- out of 1-99c
+    BOOKS = {A: ([[2, 20000.0]], [[97, 5000.0]]),
+             B: ([[97, 3000.0]], [[2, 3000.0]]),
+             C: ([[5, 3000.0]], [[94, 3000.0]])}
+
+    def tearDown(self):
+        try:
+            os.remove(imm.cheap_path())
+        except FileNotFoundError:
+            pass
+        imm._pvd_state["mtime"] = 0.0
+        imm.load_pvd_markets()
+        _clean_persist()
+
+    def _cycle(self, exempt, listed=True, twin_mode="on"):
+        _clean_persist()
+        test = self
+        stop = (datetime.now(timezone.utc) + timedelta(days=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(imm.cheap_path(), "w", encoding="utf-8") as f:
+            json.dump({"stop": stop, "markets": {
+                self.A: {"side": "yes", "px": 2, "size": 4000}} if listed else {}}, f)
+        imm._pvd_state["mtime"] = 0.0
+        imm.load_pvd_markets()
+
+        class _EvClient(FakeClient):
+            def __init__(self_):
+                super().__init__()
+                now = datetime.now(timezone.utc)
+                start = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                end = (now + timedelta(days=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                far = (now + timedelta(days=400)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                self_.programs = [
+                    {"market_ticker": t, "incentive_type": "liquidity",
+                     "period_reward": 950000, "target_size_fp": "1000.00",
+                     "discount_factor_bps": 5000, "paid_out": False,
+                     "start_date": start, "end_date": end} for t in test.BOOKS]
+
+                def touch(yes, no):
+                    return f"{yes[0][0] / 100:.4f}", f"{(100 - no[0][0]) / 100:.4f}"
+                self_.markets = {t: {
+                    "ticker": t, "event_ticker": test.EV, "status": "active",
+                    "close_time": far, "yes_bid_dollars": touch(*b)[0],
+                    "yes_ask_dollars": touch(*b)[1], "volume_fp": "3000.00"}
+                    for t, b in test.BOOKS.items()}
+
+                def fp(yes, no):
+                    return {"orderbook_fp": {
+                        "yes_dollars": [[f"{px / 100:.2f}", str(qty)] for px, qty in yes],
+                        "no_dollars": [[f"{px / 100:.2f}", str(qty)] for px, qty in no]}}
+                self_.books = {t: fp(*b) for t, b in test.BOOKS.items()}
+
+            def get(self_, path, params=None):
+                if path == f"/events/{test.EV}":
+                    return {"event": {"mutually_exclusive": True, "markets": [
+                        {"ticker": t, "status": "active"} for t in test.BOOKS]}}
+                return super().get(path, params)
+
+        feed = _FakeFeed()
+        for t, (yes, no) in self.BOOKS.items():
+            feed.books[t] = ({round(px / 100.0, 4): float(q) for px, q in yes},
+                             {round(px / 100.0, 4): float(q) for px, q in no})
+        with mock.patch.object(imm, "LADDER_MODE", "atref"), \
+                mock.patch.object(imm, "COMP_LEAD_MODE", "off"), \
+                mock.patch.object(imm, "TWIN_CHECK_MODE", twin_mode), \
+                mock.patch.object(imm, "TWIN_CHECK_TOL_C", 2.0), \
+                mock.patch.object(imm, "CHEAP_TWIN_EXEMPT", exempt), \
+                mock.patch.object(imm, "CHEAP_MODE", "on"), \
+                mock.patch.object(imm, "LONE_REF_GUARD_MODE", "off"), \
+                mock.patch.object(imm, "LEVELS", [(0, 20)]), \
+                mock.patch.object(imm, "MAX_JOIN_SPREAD_CENTS", 99), \
+                mock.patch.object(imm, "JOIN_AHEAD_MODE", "off"):
+            bot = IncentiveMarketMaker(client=_EvClient(), live=False)
+            bot._ws = feed
+            lines = []
+            with mock.patch.object(imm, "log", lines.append):
+                bot.run_cycle()
+                bot.state.universe_at = time.time()
+                bot.run_cycle()
+                bot.run_cycle()
+        rest = sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                      for o in bot.state.sim_orders.values() if o["ticker"] == self.A)
+        return bot, rest, lines
+
+    def test_the_cheap_rung_rests_past_the_cap(self):
+        # under the check (IMM_CHEAP_TWIN_EXEMPT=off): the 11/17-11/30 book rests nothing
+        bot, rest, lines = self._cycle(exempt=False)
+        self.assertEqual(bot._comp_groups.get(self.A), tuple(sorted((self.A, self.B, self.C))))
+        self.assertEqual(rest, [], [x for x in lines if "cheap" in x or "twin" in x])
+        self.assertTrue(any(
+            f"twin check {self.A} bid: 2c -> out of 1-99c, not resting -- its 2 sibling(s) are "
+            f"bid 102c between them at target/5" in x for x in lines),
+            [x for x in lines if "twin" in x])
+        # exempt (the default): the listed rung rests, logged past the cap
+        self.assertTrue(imm.CHEAP_TWIN_EXEMPT)
+        bot, rest, lines = self._cycle(exempt=True)
+        self.assertEqual(rest, [("bid", 2, 4000.0)], [x for x in lines if "cheap" in x or "twin" in x])
+        self.assertTrue(any(
+            f"twin check {self.A} bid: cheap rung 2c x4000 rests past the cap (it would go "
+            f"2c -> out of 1-99c; its 2 sibling(s) are bid 102c between them at target/5)" in x
+            for x in lines), [x for x in lines if "twin" in x])
+        self.assertFalse(any(f"twin check {self.A} bid: 2c -> out" in x for x in lines),
+                         [x for x in lines if "twin" in x])
+        # logged once while the cap holds, not every cycle
+        self.assertEqual(sum(1 for x in lines if f"twin check {self.A} bid: cheap rung" in x), 1)
+
+    def test_only_the_cheap_rung_is_exempt(self):
+        # A off the cheap list: its plain quotes stay under the twin check (no bid rests)
+        bot, rest, lines = self._cycle(exempt=True, listed=False)
+        self.assertFalse(any(side == "bid" for side, _p, _n in rest), rest)
+        self.assertFalse(any("cheap rung" in x for x in lines), [x for x in lines if "twin" in x])
+        # the siblings' own quotes are still checked: B's bid stays at or under 100 - (2 + 5) + 2 = 95c
+        b_bids = [o["yes_price"] for o in bot.state.sim_orders.values()
+                  if o["ticker"] == self.B and o["book_side"] == "bid"
+                  and imm.PAD_BID_CENTS < o["yes_price"]]
+        self.assertTrue(all(p <= 95 for p in b_bids), b_bids)
+
+    def test_twin_check_off_or_dry_leaves_the_rung_alone(self):
+        for mode in ("off", "dry"):
+            bot, rest, lines = self._cycle(exempt=False, twin_mode=mode)
+            self.assertEqual(rest, [("bid", 2, 4000.0)], (mode, [x for x in lines if "twin" in x]))
+
+    def test_exempt_note_unit(self):
+        # _twin_check keeps the exempt rung as built, checks the rest, and says so once
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        q = imm.Quote
+        rung, other = q(self.A, "bid", 2, 4000), q(self.A, "ask", 3, 100)
+        bot._comp_groups = {self.A: tuple(sorted((self.A, self.B, self.C)))}
+        bot._comp_books = lambda ts: [(t, *self.BOOKS[t]) for t in ts]
+        meta = mock.Mock(target_size=1000.0, series="KXFOOMOV")
+        lines = []
+        with mock.patch.object(imm, "log", lines.append), \
+                mock.patch.object(imm, "TWIN_CHECK_MODE", "on"):
+            out = bot._twin_check(self.A, meta, [rung, other], 1.0, exempt=rung)
+            self.assertEqual(out, [rung, other])
+            out = bot._twin_check(self.A, meta, [rung, other], 2.0, exempt=rung)
+            self.assertEqual(out, [rung, other])
+            # not exempt: the rung goes, as before (and the note is dropped without a line)
+            out = bot._twin_check(self.A, meta, [rung, other], 3.0)
+            self.assertEqual(out, [other])
+            # exempt again past the cap: said again
+            out = bot._twin_check(self.A, meta, [rung, other], 4.0, exempt=rung)
+            self.assertEqual(out, [rung, other])
+            # the cap eases (B bid 50c): the rung is within it again, said once
+            bot._comp_books = lambda ts: [(t, [[50, 3000.0]] if t == self.B else self.BOOKS[t][0],
+                                           self.BOOKS[t][1]) for t in ts]
+            out = bot._twin_check(self.A, meta, [rung, other], 5.0, exempt=rung)
+            self.assertEqual(out, [rung, other])
+            out = bot._twin_check(self.A, meta, [rung, other], 6.0, exempt=rung)
+            self.assertEqual(out, [rung, other])
+        notes = [x for x in lines if "cheap rung" in x or "within its bounds" in x]
+        self.assertEqual(len(notes), 3, notes)
+        self.assertIn("rests past the cap", notes[0])
+        self.assertIn("rests past the cap", notes[1])
+        self.assertIn("the cheap rung is within its bounds again", notes[2])
+
+
 class TestNationalNomineeFloor(unittest.TestCase):
     """Jack 2026-11-16: "Yes, build it", to "Add a national-price floor on
     state-primary asks?", after a taker bought DeSantis YES at 13c in 30
@@ -53683,7 +54808,8 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
     was swept twice while his national market (KXPRESNOMD-28-MK) sat at
     3.4/3.5c. A state primary's adding YES bid rests at most the national
     market's YES ask + 6c (its YES bid when it has no ask); a short-YES
-    market's bids are left alone. The floor's own tests run again here with
+    market's bids are left alone up to its short (past it they rest under
+    the ceiling since 2026-12-05). The floor's own tests run again here with
     the ceiling off."""
 
     def test_the_defaults(self):
@@ -53764,7 +54890,8 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
         self.assertEqual(rungs.get((self.T, "ask")), 13, rungs)
 
     def test_a_short_market_keeps_its_bids(self):
-        # short YES: the bid buys the position back, so the ceiling leaves it be
+        # short YES: the bid buys the position back, so the ceiling leaves it be (the
+        # 300 bid is all within the short 300)
         _clean_persist()
         q = imm.Quote
         meta = types.SimpleNamespace(series=self.SER)
@@ -53791,13 +54918,73 @@ class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
         self.assertEqual(px(long_, "bid"), [9])
         self.assertEqual(px(short, "ask") + px(flat, "ask") + px(long_, "ask"), [13, 13, 13])
 
+    def test_a_short_markets_bids_past_flat_rest_under_the_ceiling(self):
+        # 2026-12-05 (with WAVE UNWIND AT FULL SIZE): short 300 under a full-size 2,000
+        # bid at 12c -- the 300 buy it back at 12c; the 1,700 past flat open a long, so
+        # they rest under the ceiling (9.5c -> 9c), merging into a rung already there
+        q = imm.Quote
+        t = self.T
+        out, n = imm.natnom_short_bids(
+            [q(t, "bid", 12, 2000), q(t, "bid", 11, 500, is_pad=True), q(t, "bid", 9, 100),
+             q(t, "ask", 13, 300)], 9.5, 300)
+        self.assertEqual(n, 1700)
+        self.assertEqual(out, [q(t, "bid", 12, 300), q(t, "bid", 9, 1800), q(t, "ask", 13, 300)])
+        # the short covers every bid over the ceiling, or none is over it: as they were
+        mq = [q(t, "bid", 12, 200), q(t, "ask", 13, 300)]
+        self.assertEqual(imm.natnom_short_bids(mq, 9.5, 300), (mq, 0))
+        self.assertEqual(imm.natnom_short_bids([q(t, "bid", 9, 2000)], 9.5, 300),
+                         ([q(t, "bid", 9, 2000)], 0))
+        meta = types.SimpleNamespace(series=self.SER)
+
+        def floor(mode, pos, bot=None):
+            with mock.patch.object(imm, "NATNOM_FLOOR_MODE", "on"), \
+                    mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", mode), \
+                    mock.patch.object(imm, "NATNOM_BID_CEIL_C", 6.0), \
+                    mock.patch.object(imm, "NATNOM_EVENTS", {self.SER: self.NAT}):
+                if bot is None:
+                    _clean_persist()
+                    bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+                now = time.time()
+                bot._natnom_px_at[self.SER] = now
+                bot._natnom_try_at = now
+                bot._natnom_names[self.SER] = {"RDES": "rondesantis"}
+                bot._natnom_px[self.SER] = {"rondesantis": (f"{self.NAT}-RDS", 3.4)}
+                bot._natnom_ask[self.SER] = {"rondesantis": (f"{self.NAT}-RDS", 3.5)}
+                lines = []
+                with mock.patch.object(imm, "log", lines.append):
+                    out = bot._natnom_floor(t, meta, [q(t, "bid", 12, 2000), q(t, "ask", 13, 300)],
+                                            now, own_pos=pos)
+            return bot, sorted((x.book_side, x.price_cents, x.count) for x in out), lines
+
+        # in the cycle's floor: the same, logged once
+        bot, out, lines = floor("on", -300.0)
+        self.assertEqual(out, [("ask", 13, 300), ("bid", 9, 1700), ("bid", 12, 300)])
+        self.assertTrue(any(
+            f"national nominee bid ceiling {t}: short 300 -- the buy-back keeps its price; "
+            f"1,700 past flat re-priced at 9.5c ({self.NAT}-RDS ask 3.5c +6c)" in s
+            for s in lines), lines)
+        bot, out, lines = floor("on", -300.0, bot)
+        self.assertEqual(out, [("ask", 13, 300), ("bid", 9, 1700), ("bid", 12, 300)])
+        self.assertFalse(any("bid ceiling" in s for s in lines), lines)
+        # flat again: the whole bid under the ceiling, the short's note cleared
+        bot, out, lines = floor("on", 0.0, bot)
+        self.assertEqual(out, [("ask", 13, 300), ("bid", 9, 2000)])
+        self.assertTrue(any(f"bid ceiling {t}: no longer short (clear)" in s for s in lines),
+                        lines)
+        # "dry": logged, the bids as built
+        _b, out, lines = floor("dry", -300.0)
+        self.assertEqual(out, [("ask", 13, 300), ("bid", 12, 2000)])
+        self.assertTrue(any(f"national nominee bid ceiling (dry) {t}: short 300 --" in s
+                            for s in lines), lines)
+
 
 class TestNameBidCap(unittest.TestCase):
     """Jack 2026-11-16: "Bids-only $1.5k cap". A candidate's YES bids across
     a per-state series' states cost at most NAME_BID_CAP_USD: the states with
     the best modeled reward per $ keep theirs, the boundary state is trimmed
-    from its deepest rung, the rest rest no bid. Short-YES markets and asks
-    are untouched."""
+    from its deepest rung, the rest rest no bid. Asks are untouched, and so
+    are a short-YES market's bids up to its short (past it they count since
+    2026-12-05)."""
 
     def test_the_default_cap_is_100000(self):
         # Jack 2026-11-17: "raise the name bid cap to $3k", then "raise to $5K"
@@ -53860,6 +55047,41 @@ class TestNameBidCap(unittest.TestCase):
         # gets the last $8 = 363 at 2.2c
         self.assertEqual([(x.ticker[-7:], x.count) for x in out], [("AL-TMAS", 363), ("AK-TMAS", 1000)])
         self.assertEqual(rep[("KXRPRESPRIMARY", "TMAS")]["kept_usd"], 29.99)
+
+    def test_a_short_markets_bids_past_its_short_count(self):
+        # 2026-12-05 (with WAVE UNWIND AT FULL SIZE): a short market's bids are left out
+        # only up to the short, best price first; past flat they open a long and count
+        q = imm.Quote
+        KY, AL = "KXDPRESPRIMARY-28KY-ABES", "KXDPRESPRIMARY-28AL-ABES"
+        # short 150 in KY under a full-size 2,000 buy-back at 10c: 1,850 past flat ($185)
+        quotes = [q(KY, "bid", 10, 2000), q(AL, "bid", 5, 100), q(KY, "ask", 14, 200)]
+        capped = [q(KY, "bid", 10, 600), q(AL, "bid", 5, 100), q(KY, "ask", 14, 200)]
+        out, rep = imm.name_bid_cap(quotes, {}, {KY: 150.0}, 50.0)
+        # AL ($5) first, by cost; KY keeps its 150 and the last $45 (450 at 10c)
+        self.assertEqual(out, capped)
+        self.assertEqual(rep, {("KXDPRESPRIMARY", "ABES"): {
+            "usd": 190.0, "kept_usd": 50.0, "states": 2, "kept": 1, "trimmed": 1,
+            "off": 0, "cut_ct": 1400}})
+        # no room at all: the buy-back alone stays, every other bid goes
+        out, rep = imm.name_bid_cap(quotes, {}, {KY: 150.0}, 0.0)
+        self.assertEqual(out, [q(KY, "bid", 10, 150), q(KY, "ask", 14, 200)])
+        self.assertEqual((rep[("KXDPRESPRIMARY", "ABES")]["trimmed"],
+                          rep[("KXDPRESPRIMARY", "ABES")]["off"]), (1, 1))
+        # the part left out goes to the best price first: 100 at 10c, then 50 of the 8c
+        two = [q(KY, "bid", 10, 100), q(KY, "bid", 8, 500)]
+        out, rep = imm.name_bid_cap(two, {}, {KY: 150.0}, 20.0)
+        self.assertEqual(out, [q(KY, "bid", 10, 100), q(KY, "bid", 8, 300)])
+        self.assertEqual(rep[("KXDPRESPRIMARY", "ABES")]["usd"], 36.0)
+        # a short over every bid: nothing counts
+        self.assertEqual(imm.name_bid_cap(quotes, {}, {KY: 5000.0}, 10.0), (quotes, {}))
+        # the bot passes its shorts' sizes
+        _clean_persist()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot.pnl.pos[KY] = -150.0
+        with mock.patch.object(imm, "NAME_BID_CAP_MODE", "on"), \
+                mock.patch.object(imm, "NAME_BID_CAP_USD", 50.0), \
+                mock.patch.object(imm, "log", lambda *a: None):
+            self.assertEqual(bot._name_bid_cap(quotes, {}, time.time()), capped)
 
     def _cycle(self, mode, cap):
         _clean_persist()
@@ -58064,3 +59286,215 @@ class TestEndorsementBlock(unittest.TestCase):
         with mock.patch.object(imm, "ENDORSE_BLOCK", False):
             self.assertFalse(imm.endorsement_series("KXMACRONENDORSE27"))
             self.assertFalse(imm.endorsement_title("Politics", "Will Trump endorse Netanyahu?"))
+
+
+class TestQuoteTrialsAndShapeJoin(unittest.TestCase):
+    """P2 of the hand-intervention study (Jack 2026-12-03, "build P2, 4, 6").
+    QUOTE TRIALS: a series the family watch calls QUOTE / QUOTE WITH CARE is
+    quoted at x1 on the open-scan graduates' guard set, behind the open scan's
+    two realtime-risk rules. ENROLL BY SHAPE: a series of a listed family's
+    exact shape takes that sibling's guard set while the sibling is listed."""
+
+    T = "KXQTRIALA-27JAN31-T5"
+
+    def setUp(self):
+        overrides = dict(imm.SERIES_OVERRIDES)
+
+        def reset():
+            imm.SERIES_OVERRIDES.clear()
+            imm.SERIES_OVERRIDES.update(overrides)
+            imm.QUOTE_TRIAL_SERIES.clear()
+            imm.QUOTE_TRIAL_UNCHECKED.clear()
+            imm._quote_trials_state["mtime"] = 0.0
+            imm._quote_trials_state["checked_at"] = 0.0
+            imm.SHAPE_AUTO_SERIES.clear()
+            imm._shape_auto_state["mtime"] = 0.0
+            for p in (imm.quote_trials_path(), imm.shape_auto_path()):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        reset()
+        self.addCleanup(reset)
+
+    NOW_ISO = object()                      # _trials: a budget check just now
+    NO_CHECK = object()                     # _trials: no check on file
+
+    @staticmethod
+    def _iso(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
+
+    def _trials(self, series, checked=NOW_ISO):
+        """Write the trial file (with a budget check just now unless said
+        otherwise: the watch writes one at each check) and load it."""
+        data = {"series": series}
+        if checked is self.NOW_ISO:
+            data["budget_checked_at"] = self._iso(time.time())
+        elif checked is not self.NO_CHECK:
+            data["budget_checked_at"] = checked
+        with open(imm.quote_trials_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        imm._quote_trials_state["mtime"] = 0.0
+        return imm.load_quote_trials()
+
+    def test_a_trial_with_no_budget_check_on_file_for_a_day_is_out(self):
+        # r4 2026-12-05: the family watch's pause ran only on a run that
+        # reached its trial pass (after its audit read), so a watch failing
+        # earlier on every run left the trials quoting unchecked with no end.
+        # The bot now reads the check off the file itself.
+        a = IncentiveMarketMaker._allowed
+        now = time.time()
+        old = {"call": "QUOTE", "state": "on", "sources": [], "since": self._iso(now - 3 * 86400)}
+        self._trials({"KXQTRIALA": old}, checked=self.NO_CHECK)
+        self.assertEqual(set(imm.QUOTE_TRIAL_SERIES), {"KXQTRIALA"})   # still on file
+        self.assertEqual(imm.QUOTE_TRIAL_UNCHECKED, {"KXQTRIALA"})
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertFalse(imm.quote_trial_series("KXQTRIALA"))
+            self.assertFalse(a(self.T))
+            self.assertNotIn("QUOTE trial (quote_trials.json)",
+                             IncentiveMarketMaker.admission_paths(self.T))
+        self._trials({"KXQTRIALA": old}, checked=self._iso(now - 25 * 3600))
+        self.assertFalse(imm.quote_trial_series("KXQTRIALA"))
+        self._trials({"KXQTRIALA": old}, checked=self._iso(now - 2 * 3600))
+        self.assertTrue(imm.quote_trial_series("KXQTRIALA"))
+        self.assertEqual(imm.QUOTE_TRIAL_UNCHECKED, set())
+        # a new trial is checked at its start
+        self._trials({"KXQTRIALA": dict(old, since=self._iso(now - 3600))}, checked=self.NO_CHECK)
+        self.assertTrue(imm.quote_trial_series("KXQTRIALA"))
+        # a check or a start ahead of now is none
+        ahead = self._iso(now + 86400)
+        self._trials({"KXQTRIALA": dict(old, since=ahead)}, checked=ahead)
+        self.assertFalse(imm.quote_trial_series("KXQTRIALA"))
+        # a check that is no time is none, and never a raise (this runs at import)
+        for bad in (12, None, "soon", "99999-01-01", [1], {"a": 1}, "0001-01-01T00:00:00"):
+            self._trials({"KXQTRIALA": old}, checked=bad)
+            self.assertFalse(imm.quote_trial_series("KXQTRIALA"), bad)
+        # the clock alone takes a member out at the next refresh (the file unchanged)
+        self._trials({"KXQTRIALA": old}, checked=self._iso(now - 2 * 3600))
+        self.assertTrue(imm.quote_trial_series("KXQTRIALA"))
+        with mock.patch.object(imm.time, "time", return_value=now + 23 * 3600):
+            self.assertEqual(imm.load_quote_trials(), 0)                 # no file change
+        self.assertFalse(imm.quote_trial_series("KXQTRIALA"))
+        # ... and a check on file brings it back
+        self._trials({"KXQTRIALA": old})
+        self.assertTrue(imm.quote_trial_series("KXQTRIALA"))
+        # the file gone: no member, no check
+        os.remove(imm.quote_trials_path())
+        imm.load_quote_trials()
+        self.assertEqual((imm.QUOTE_TRIAL_SERIES, imm.QUOTE_TRIAL_UNCHECKED), ({}, set()))
+        self.assertEqual(imm._quote_trials_state["checked_at"], 0.0)
+
+    def _shapes(self, series):
+        with open(imm.shape_auto_path(), "w", encoding="utf-8") as f:
+            json.dump({"series": series}, f)
+        imm._shape_auto_state["mtime"] = 0.0
+        return imm.load_shape_auto_series()
+
+    def test_an_on_trial_is_quoted_at_x1_on_the_trial_guard_set(self):
+        a = IncentiveMarketMaker._allowed
+        self.assertNotIn("run-logs", imm.quote_trials_path())          # the sandbox's file
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertFalse(a(self.T))
+        n = self._trials({"KXQTRIALA": {"call": "QUOTE", "state": "on", "sources": []},
+                          "KXQTRIALB": {"call": "QUOTE", "state": "stopped"},
+                          "KXQTRIALMENTION": {"state": "on"},           # a mention book
+                          "KXCPIQTRIAL": {"state": "on"},               # the .*CPI.* pattern
+                          "notaseries": {"state": "on"}})
+        self.assertEqual(n, 1)
+        self.assertEqual(set(imm.QUOTE_TRIAL_SERIES), {"KXQTRIALA"})
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertTrue(a(self.T))
+            self.assertFalse(a("KXQTRIALB-27JAN31-T5"))
+            self.assertIn("QUOTE trial (quote_trials.json)", IncentiveMarketMaker.admission_paths(self.T))
+        imm.ensure_family_override("KXQTRIALA")
+        arch = imm.SERIES_OVERRIDES[imm.SCAN_GRADUATE_ARCHETYPE]
+        # the graduates' guard set, never the archetype's family size
+        self.assertEqual(imm.series_override("KXQTRIALA"), dataclasses.replace(arch, size_mult=None))
+        self.assertTrue(imm.quote_trial_rules("KXQTRIALA"))
+        self.assertEqual(imm.event_top_n_for("KXQTRIALA"),
+                         imm._scaled_top_n(imm.SCAN_GRADUATE_EVENT_TOP_N))
+        # x1: every hour of a week, a Saturday, and out of the base size split test
+        for h in range(24 * 7):
+            self.assertEqual(imm._hour_window_mult("KXQTRIALA", utc(2026, 11, 30) + timedelta(hours=h)),
+                             1.0, h)
+        sat = utc(2026, 12, 5, 17)                                     # Saturday noon ET
+        with mock.patch.object(imm, "SAT_SIZE_MULT", 2.0):
+            self.assertEqual(imm.saturday_size_mult("KXQTRIALA", sat), 1.0)
+            self.assertEqual(imm.saturday_size_mult("KXQTRIALB", sat), 2.0)   # not a member
+        self.assertIsNone(imm.size_test_arm("KXQTRIALA"))
+        self.assertEqual(imm.load_quote_trials(), 0)                    # mtime-gated
+        with mock.patch.object(imm, "QUOTE_TRIALS", False), \
+                mock.patch.object(imm, "ALLOWLIST_ONLY", True):         # the kill switch
+            self.assertFalse(a(self.T))
+            self.assertFalse(imm.quote_trial_rules("KXQTRIALA"))
+
+    def test_a_trial_market_takes_the_open_scans_realtime_rules(self):
+        self._trials({"KXQTRIALA": {"state": "on", "sources": ["kalshi https://kalshi.com/"]}})
+        live = {"state": "on", "sources": ["espn https://www.espn.com/"]}
+        dated = _meta(ticker=self.T, event_ticker="KXQTRIALA-27JAN31", series="KXQTRIALA",
+                      cutoff=utc(2027, 1, 31, 5), open_time=utc(2026, 12, 1),
+                      close_time=utc(2027, 2, 1), program_start=utc(2026, 12, 1),
+                      program_end=utc(2027, 2, 1))
+        self.assertIsNone(imm.quote_trial_screen(dated))
+        undated = dataclasses.replace(dated, cutoff=None)
+        self.assertEqual(imm.quote_trial_screen(undated), "trial_undated")
+        with mock.patch.object(imm, "SCAN_REQUIRE_DATED", False):     # the scan's own knob
+            self.assertIsNone(imm.quote_trial_screen(undated))
+        self.assertEqual(imm.quote_trial_screen(dated, {"state": "on"}), "trial_sources_unknown")
+        # a live feed: out while the reward window covers the resolution (prong B)
+        self.assertEqual(imm.quote_trial_screen(dated, live), "trial_live_source")
+        early = dataclasses.replace(dated, program_end=utc(2026, 12, 5))
+        self.assertIsNone(imm.quote_trial_screen(early, live))
+        # ... and on a categorical, whatever its window: the open scan's 'shape'
+        # rule kept those out of it (KXLLM1's leaderboard, 12/04)
+        cat = dataclasses.replace(early, ticker="KXQTRIALA-27JAN31-GOOG")
+        self.assertEqual(imm.quote_trial_screen(cat, live), "trial_live_source")
+        self.assertIsNone(imm.quote_trial_screen(cat))                 # no live feed: quotable
+        with mock.patch.object(imm, "SCAN_REQUIRE_NUMERIC", False):    # the scan's own knob
+            self.assertIsNone(imm.quote_trial_screen(cat, live))
+        self.assertTrue(imm.scan_numeric_strike(self.T))
+        self.assertFalse(imm.scan_numeric_strike("KXQTRIALA-27JAN31-GOOG"))
+        self.assertTrue(imm.scan_numeric_strike("KXQTRIALA-27JAN31-GOOG", "greater"))
+        self.assertEqual(imm.scan_shape_reason("KXQTRIALA-27JAN31-GOOG"), "shape")
+        self.assertIsNone(imm.scan_shape_reason(self.T))
+        # _screen reads them for a trial market only, and a member is not kept on them
+        bot = IncentiveMarketMaker(client=None, live=False)
+        now = utc(2026, 12, 4, 15)
+        self.assertIsNone(bot._screen(dated, now))
+        self.assertEqual(bot._screen(undated, now), "trial_undated")
+        self.assertEqual(bot._screen(undated, now, member=True), "trial_undated")
+        for r in ("trial_undated", "trial_live_source", "trial_sources_unknown"):
+            self.assertIn(r, imm.STICKY_DEATH_REASONS)
+        other = dataclasses.replace(undated, ticker="KXQTRIALC-27JAN31-T5",
+                                    event_ticker="KXQTRIALC-27JAN31", series="KXQTRIALC")
+        self.assertIsNone(bot._screen(other, now))
+
+    def test_a_series_joined_by_its_shape_takes_its_listed_siblings_guard_set(self):
+        a = IncentiveMarketMaker._allowed
+        sib, new = "KXQSHAPESIB", "KXQSHAPENEW"
+        sib_ov = imm.SeriesOverride(safe_join=True, min_est_per_day=0.0, max_position=123.0)
+        imm.SERIES_OVERRIDES[sib] = sib_ov
+        self.assertNotIn("run-logs", imm.shape_auto_path())
+        with mock.patch.object(imm, "EXTRA_ALLOW_SERIES", set(imm.EXTRA_ALLOW_SERIES) | {sib}), \
+                mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertFalse(a(new + "-27JAN31-T5"))
+            n = self._shapes({new: {"sibling": sib},
+                              "KXQSHAPENOSIB": {},                       # no sibling
+                              "KXQSHAPESELF": {"sibling": "KXQSHAPESELF"},
+                              "KXQSHAPECHAIN": {"sibling": new},         # a member as sibling
+                              "KXQSHAPEMENTION": {"sibling": sib},       # a mention book
+                              "KXQSHAPEX": {"sibling": "KXCPIQ"}})       # a blocked sibling
+            self.assertEqual(n, 1)
+            self.assertEqual(imm.SHAPE_AUTO_SERIES, {new: sib})
+            self.assertTrue(a(new + "-27JAN31-T5"))
+            self.assertIn("shape join (shape_auto_series.json)",
+                          IncentiveMarketMaker.admission_paths(new + "-27JAN31-T5"))
+            imm.ensure_family_override(new)
+            self.assertIs(imm.SERIES_OVERRIDES[new], sib_ov)             # the sibling's own
+            self.assertEqual(self._shapes({new: {"sibling": sib}}), 0)   # the same members
+            with mock.patch.object(imm, "SHAPE_AUTO", False):           # the kill switch
+                self.assertFalse(a(new + "-27JAN31-T5"))
+        # the sibling's list no longer takes it: neither is the member taken
+        with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
+            self.assertFalse(imm.shape_auto_series(new))
+            self.assertFalse(a(new + "-27JAN31-T5"))

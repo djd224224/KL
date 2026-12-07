@@ -21,9 +21,9 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import imm_health_alert as ha  # noqa: E402
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import imm_health_alert as ha  # noqa: E402
 
 
 def _status(age_min: float = 0.1) -> str:
@@ -472,6 +472,47 @@ class TestShardCash(unittest.TestCase):
         self.cash[0] = 1300.0                         # >= 1.25 x $1,000
         self.run_check(hours=5 / 60)
         self.assertEqual(self.sent[-1][0], "Kalshi shard 0 cash OK again: $1,300.00")
+
+    def test_a_retired_shard_stays_quiet_and_its_open_alert_closes_without_an_email(self):
+        """Jack 2026-12-06 on shard 1 (combos, $0 since 11/14): "its retired."
+        Its LOW alert had re-sent 4 times a day for three weeks. A retired
+        shard sends no LOW alert, and the one still open closes without an
+        all-clear: the cash did not come back."""
+        self.cash[1] = 500.0
+        with mock.patch.dict(os.environ, {"IMM_SHARD_CASH_RETIRED": ""}):
+            self.run_check()                              # shard 1 funded at $500
+            self.cash[1] = 0.0
+            self.run_check(hours=5 / 60)
+        self.assertEqual(self.sent[-1][0], "Kalshi shard 1 out of cash: $0.00")
+        self.assertIn("1", self.state["shard_cash"]["alerts"])
+        n = len(self.sent)
+        self.assertEqual(ha.shard_retired(), {1})         # the default retires shard 1
+        self.run_check(hours=ha.SHARD_REALERT_HOURS)      # a reminder would be due
+        self.assertEqual(len(self.sent), n)               # no reminder, no all-clear
+        self.assertEqual(self.state["shard_cash"]["alerts"], {})
+        self.run_check(hours=ha.SHARD_REALERT_HOURS)
+        self.assertEqual(len(self.sent), n)
+        self.assertIn(1, self.state["shard_cash"]["funded"])
+
+    def test_orders_refused_on_a_retired_shard_still_alert_then_close_quietly(self):
+        self.events["KXCOMBO-26"] = 1
+        self.run_check()
+        self.write([self.reject(f"KXCOMBO-26-P{i}", "KXCOMBO") for i in range(3)])
+        self.run_check(hours=5 / 60)
+        subj, body = self.sent[-1]
+        self.assertEqual(subj, "Kalshi shard 1 is retired, but 3 bot orders were refused "
+                               "for cash on it")
+        self.assertIn("which bot still places orders on it", body)
+        self.run_check(hours=1)                           # quiet, inside the window
+        self.assertIn("1", self.state["shard_cash"]["alerts"])
+        self.run_check(hours=ha.SHARD_REALERT_HOURS)      # quiet for the window
+        self.assertEqual(self.state["shard_cash"]["alerts"], {})
+        self.assertEqual(len(self.sent), 1)               # closed without an email
+
+    def test_shard_retired_parses_the_env_list(self):
+        self.assertEqual(ha.shard_retired("1,3"), {1, 3})
+        self.assertEqual(ha.shard_retired(""), set())
+        self.assertEqual(ha.shard_retired(" 2 ,x"), {2})
 
     def test_post_only_crosses_and_too_few_refusals_stay_quiet(self):
         self.run_check()

@@ -776,16 +776,10 @@ def enrich_titles(client, recs) -> None:
 def build_report(now_utc: datetime, since_hours=None, include_ended=False):
     """(text, html, subject, events, seen_next). Raises on an empty feed so
     the caller's retry loop treats it as the API glitch it is."""
-    imm.load_file_event_overrides()
-    imm.load_extra_allow_series()
-    try:
-        imm.load_finecon_extra_series()
-    except Exception as e:            # a missing extension file is not fatal
-        log(f"! finecon extension load failed ({e!r}); allowlist may be narrow")
-    if hasattr(imm, "load_vercel_series"):
-        imm.load_vercel_series()      # the discovered Vercel series (2026-11-13)
-        if hasattr(imm, "load_crypto_open_series"):
-            imm.load_crypto_open_series()   # the crypto open family (2026-11-13)
+    try:                              # every file the bot hot-loads, by its own list
+        imm.reload_hot_files(now_utc)     # (2026-12-03; this was a hand copy of it)
+    except Exception as e:            # a bad file is not fatal
+        log(f"! reload_hot_files failed ({e!r}); allowlist may be narrow")
 
     client = imm.build_client()
     statuses = ("active",) + (ENDED_STATUSES if include_ended else ())

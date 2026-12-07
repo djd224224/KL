@@ -377,6 +377,9 @@ def load_ctx(day: date) -> dict:
     # the day's trading ideas (findings.json "ideas", Jack 2026-11-27): their
     # own block too, under the decision cards
     raws += [(rv._clean_idea(c), False) for c in findings.get("ideas") or [] if isinstance(c, dict)]
+    # the day's steps toward the north star (findings.json "northstar", Jack
+    # 2026-12-06): their own block at the top, under the flags
+    raws += [(rv._clean_northstar(c), False) for c in findings.get("northstar") or [] if isinstance(c, dict)]
     # each plan against the code (imm_review.plan_checks, 11/30): a check the
     # run left unanswered shows on its card, so a plan that would not work as
     # written never reaches Jack looking ready to approve
@@ -397,6 +400,7 @@ def load_ctx(day: date) -> dict:
                      "usd": abs(rv._f((f.get("impact") or {}).get("usd_day")))
                      if isinstance(f.get("impact"), dict) else 0.0,
                      "compound": comp, "idea": bool(f.get("idea")),
+                     "northstar": bool(f.get("northstar")), "workstream": str(f.get("workstream") or ""),
                      "self_apply": f.get("self_apply") if comp else None,
                      "applied": _short(f.get("applied") or "", 160) if comp else "",
                      "checks": checks.get(fp, []),
@@ -404,14 +408,15 @@ def load_ctx(day: date) -> dict:
     order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     rows.sort(key=lambda r: (order[r["sev"]], -r["usd"]))
     decisions = [r for r in rows if r["decision"] and not r["compound"] and not r["idea"]
-                 and r["status"] not in rv.TERMINAL][:MAX_DECISIONS]
+                 and not r["northstar"] and r["status"] not in rv.TERMINAL][:MAX_DECISIONS]
     compound = [r for r in rows if r["compound"]]
     ideas = [r for r in rows if r["idea"]]
+    northstar = [r for r in rows if r["northstar"]]
     today_ids = {r["id"] for r in rows}
     waiting = []
     for iid, it in sorted(ledger.items()):
-        if it.get("compound") or it.get("kind") == "idea":
-            continue          # the compound and ideas blocks list their own backlogs
+        if it.get("compound") or it.get("kind") in ("idea", "northstar"):
+            continue          # the compound, ideas and north-star blocks list their own backlogs
         if it.get("status") == "proposed" and iid not in today_ids and (it.get("first_seen") or "") < day.isoformat():
             age = (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0
             head = (it.get("email") or {}).get("headline") if isinstance(it.get("email"), dict) else None
@@ -421,6 +426,9 @@ def load_ctx(day: date) -> dict:
     fp_ids = {it.get("fingerprint"): iid for iid, it in sorted(ledger.items()) if it.get("fingerprint")}
     review_md = substitute_ids(_read(os.path.join(dd, "review.md")), {**fp_ids, **ids}).strip()
     title, intro, sections = split_review(review_md)
+    # review.md's "## The north star" reads inside the north-star block at the top, not with the rest
+    ns_section = "\n\n".join(b for h, b in sections if _is_ns_section(h) and b.strip())
+    sections = [(h, b) for h, b in sections if not _is_ns_section(h)]
     backlog = [{"id": iid, "headline": _short(((it.get("email") or {}).get("headline") if isinstance(
                     it.get("email"), dict) else None) or it.get("title"), 80),
                 "age": (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0}
@@ -431,7 +439,14 @@ def load_ctx(day: date) -> dict:
                      "age": (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0}
                     for iid, it in sorted(ledger.items())
                     if it.get("kind") == "idea" and it.get("status") == "proposed" and iid not in today_ids]
+    ns_backlog = [{"id": iid, "headline": _short(((it.get("email") or {}).get("headline") if isinstance(
+                      it.get("email"), dict) else None) or it.get("title"), 80),
+                   "age": (day - date.fromisoformat(it["first_seen"])).days if it.get("first_seen") else 0}
+                  for iid, it in sorted(ledger.items())
+                  if it.get("kind") == "northstar" and it.get("status") in ("proposed", "approved")
+                  and iid not in today_ids]
     return {"day": day, "ev": ev, "findings": findings, "rows": rows, "decisions": decisions,
+            "northstar": northstar, "northstar_backlog": ns_backlog[:8], "ns_section": ns_section,
             "compound": compound, "compound_backlog": backlog[:6], "change_rows": change_rows(day, ev),
             # every idea, today's and the ones still waiting: no cap since 2026-11-30 (Jack:
             # "yes the review email should allow unlimited ideas")
@@ -563,6 +578,234 @@ def flag_text(ctx: dict, fallback: bool = False) -> List[str]:
                                                         (f"{r['held']} open, not re-raised" if r["held"]
                                                          else "NOT RAISED by the review"))
         L.append(f"- [{r['sev']}] {r['title']} ({st})")
+    return L
+
+
+# ---------------------------------------------------------------------------
+# the north star (evidence section 0b; Jack 2026-12-06)
+# ---------------------------------------------------------------------------
+# Jack 2026-12-06: "the daily review should be the place that you holistically
+# review the gap between now and the ideal and suggest improvements". The
+# block sits at the top, under the flags. The code fills its numbers from the
+# collector, so they show even on a day the analysis did not run. The review
+# writes the gap (review.md "## The north star") and the day's steps
+# (findings.json "northstar", ledger kind northstar), each one a text to approve.
+
+NS_HEAD = "the north star"
+NS_WORKSTREAMS_SHOWN = 8
+
+
+def _is_ns_section(head: str) -> bool:
+    return str(head or "").strip().lower().startswith(NS_HEAD)
+
+
+def _ns_bar(frac) -> str:
+    pct = 0.0 if frac is None else max(0.0, min(1.0, rv._f(frac))) * 100
+    return (f'<div style="background:#e8eaed;border-radius:4px;height:8px;margin:8px 0 4px">'
+            f'<div style="background:{GREEN};border-radius:4px;height:8px;width:{pct:.0f}%"></div></div>')
+
+
+def _ns_title(ns: dict) -> str:
+    """The block's heading: the working milestone first, 100x the direction
+    (Jack 2026-12-06: "100x is aspirational ... can start with trying to 2x as a
+    first milestone")."""
+    msm = rv._f(ns.get("milestone_multiple"), rv.NORTHSTAR_MILESTONE)
+    return f"The north star: {msm:g}x the firm's profit first, 100x in time"
+
+
+def _ns_lines(ns: dict) -> dict:
+    """The block's sentences, shared by the page and the plain text."""
+    f = ns.get("firm") or {}
+    rates = f.get("rates") or {}
+    win = int(rv._f(ns.get("window_days"), rv.NORTHSTAR_WINDOW))
+    rw, r7 = rates.get(f"{win}d") or {}, rates.get("7d") or {}
+    base = ns.get("baseline") or {}
+    msm = rv._f(ns.get("milestone_multiple"), rv.NORTHSTAR_MILESTONE)
+    mi = ns.get("milestone") or {}
+    out = {}
+    if rw:
+        mult = ns.get("multiple")
+        out["mult"] = "n/a" if mult is None else f"{rv._f(mult):.2f}x"
+        out["rate"] = (f"{money(rw.get('usd_day'))}/day over {rv._ns_span(win)}"
+                       + (f"; the milestone is {money(mi.get('usd_day'), False)}/day" if mi.get("usd_day") else "")
+                       + (f", {msm:g}x the baseline {money(base.get('usd_day'), False)}/day of {base.get('day')}"
+                          if base.get("usd_day") is not None else ""))
+        mlp = mi.get("log_progress")
+        lp = ns.get("log_progress")
+        prog = []
+        if mi.get("reached"):
+            prog.append(f"{msm:g}x reached: the next milestone is Jack's call")
+        elif mlp is not None:
+            prog.append(f"{max(0.0, min(1.0, rv._f(mlp))) * 100:.0f}% of the way to {msm:g}x on a log scale")
+        if ns.get("target_usd_day"):
+            prog.append(f"{rv._f(ns.get('target_multiple')):.0f}x, the aspirational north star, is "
+                        f"{money(ns.get('target_usd_day'), False)}/day"
+                        + (f" ({max(0.0, rv._f(lp)) * 100:.0f}% of the way)" if lp is not None else ""))
+        out["progress"] = "; ".join(prog)
+        out["bar"] = 1.0 if mi.get("reached") else mlp
+    risk = f.get("risk_window") or {}
+    bits = []
+    if f.get("profit") is not None:
+        bits.append(f"Profit to date {money(f.get('profit'))}")
+    if r7:
+        bits.append(f"last week {money(r7.get('usd_day'))}/day")
+    if risk.get("n"):
+        bits.append(f"{rv._ns_span(risk.get('days') or win)}: worst day {money(risk.get('worst'))}, max drawdown "
+                    f"{money(risk.get('max_dd'))}, {risk.get('green')} of {risk.get('n')} days green")
+    if f.get("account_value") is not None:
+        bits.append(f"account {money(f.get('account_value'), False)}")
+    out["risk"] = "; ".join(bits) + ("." if bits else "")
+    pace = ns.get("pace") or {}
+    nd = pace.get("needs") or {}
+    span = rv._ns_span(pace.get("days") or rv.NORTHSTAR_PACE_DAYS)
+    if pace.get("growth") is not None or nd:
+        p = ("" if pace.get("growth") is None else
+             f"The last {span} ran {rv._f(pace['growth']):.2f}x the {span} before them")
+        hz = [str(mo) for mo in rv.NORTHSTAR_MILESTONE_MONTHS if str(mo) in nd]
+        need = (f"{msm:g}x in " + " / ".join(hz) + " months needs "
+                + " / ".join(f"{rv._f(nd[k]):.2f}x" for k in hz) + f" every {span}") if hz else ""
+        out["pace"] = "; ".join(x for x in (p, need) if x) + "."
+    sy = ns.get("system") or {}
+    if sy:
+        fl = sy.get("flags") or {}
+        sb = []
+        hot = sum(int(rv._f(fl.get(k))) for k in ("P0", "P1"))
+        if hot:
+            sb.append(f"{hot} P0/P1 flag{'s' if hot != 1 else ''}")
+        if sy.get("failed_sections"):
+            sb.append(f"{len(sy['failed_sections'])} review section{'s' if len(sy['failed_sections']) != 1 else ''} failed")
+        if sy.get("tasks_failing"):
+            sb.append(f"{len(sy['tasks_failing'])} scheduled task{'s' if len(sy['tasks_failing']) != 1 else ''} failing")
+        if rv._f(sy.get("unpushed")) > 0:
+            sb.append(f"{int(rv._f(sy['unpushed']))} commits not pushed")
+        out["system"] = ("The system today: " + ", ".join(sb) + ".") if sb else "The system today: nothing failing."
+    ws = []
+    for w in ((ns.get("plan") or {}).get("workstreams") or [])[:NS_WORKSTREAMS_SHOWN]:
+        nx = w.get("next") or {}
+        ws.append({"name": str(w.get("name") or w.get("id") or ""), "done": w.get("done"), "total": w.get("total"),
+                   "next": (f"{nx.get('id')} {nx.get('title')}" if nx else "all done"),
+                   "due": nx.get("due") or "", "status": nx.get("status") or "",
+                   "overdue": [str(x) for x in w.get("overdue") or []], "blocked": [str(x) for x in w.get("blocked") or []]})
+    out["workstreams"] = ws
+    st = ns.get("steps") or {}
+    if st.get("stalled"):
+        n = st.get("days_since") if st.get("days_since") is not None else st.get("plan_age_days")
+        out["stall"] = f"No step forward for {n} days."
+    elif st.get("last_forward"):
+        out["moved"] = (f"Last step forward {st['last_forward']} ({st.get('days_since')} days before the review day); "
+                        f"{len(st.get('moved_7d') or [])} in 7 days.")
+    return out
+
+
+def render_northstar(ctx: dict, fallback: bool = False) -> str:
+    ns = (ctx.get("ev") or {}).get("northstar")
+    if not ns:
+        return ""
+    steps = ctx.get("northstar") or []
+    P = [_h2(_ns_title(ns))]
+    if ns.get("error"):
+        P.append(_card(f'<span style="color:{AMBER}">The north-star numbers failed to build '
+                       f'({esc(_short(ns["error"], 160))}).</span>', AMBER))
+        return "".join(P)
+    s = _ns_lines(ns)
+    inner = []
+    if s.get("mult"):
+        inner.append(f'<div><span style="font-size:26px;font-weight:700">{esc(s["mult"])}</span>'
+                     f'<span style="color:{MUTED}"> of the baseline</span></div>')
+        inner.append(f'<div style="font-size:14px">{inline(s["rate"])}</div>')
+        inner.append(_ns_bar(s.get("bar")))
+        if s.get("progress"):
+            inner.append(f'<div style="font-size:12px;color:{MUTED};margin-bottom:6px">{esc(s["progress"])}</div>')
+    else:
+        inner.append(f'<div style="color:{AMBER}">No firm profit run-rate: the portfolio digest\'s history did not '
+                     f'read ({esc(_short(ns.get("csv"), 120))}).</div>')
+    for k in ("risk", "pace", "system"):
+        if s.get(k):
+            inner.append(f'<div style="font-size:13px;color:{MUTED};margin-top:4px">{esc(s[k])}</div>')
+    if s.get("workstreams"):
+        rows = []
+        for w in s["workstreams"]:
+            late = (f' <b style="color:{RED}">overdue: {esc(", ".join(w["overdue"]))}</b>' if w["overdue"] else "")
+            blk = (f' <b style="color:{AMBER}">blocked: {esc(", ".join(w["blocked"]))}</b>' if w["blocked"] else "")
+            due = f' (due {esc(w["due"])})' if w["due"] else ""
+            rows.append(f'<div style="padding:3px 0;font-size:14px"><b>{esc(w["name"])}</b> '
+                        f'<span style="color:{MUTED}">{w["done"]}/{w["total"]}</span> &middot; next: '
+                        f'{esc(_short(w["next"], 90))}{due}{late}{blk}</div>')
+        inner.append(f'<div style="margin-top:10px;border-top:1px solid {LINE};padding-top:6px">' + "".join(rows) + '</div>')
+    elif not fallback:
+        inner.append(f'<div style="margin-top:8px;color:{AMBER}">No plan yet: the gap map '
+                     f'(daily_review/moat/northstar.json) is missing.</div>')
+    if s.get("stall"):
+        inner.append(f'<div style="margin-top:8px;font-weight:700;color:{RED}">{esc(s["stall"])}</div>')
+    elif s.get("moved"):
+        inner.append(f'<div style="margin-top:8px;font-size:13px;color:{MUTED}">{esc(s["moved"])}</div>')
+    if ctx.get("ns_section"):
+        inner.append(f'<div style="margin-top:10px">{md_html(ctx["ns_section"])}</div>')
+    elif not fallback:
+        inner.append(f'<div style="margin-top:8px;font-size:13px;color:{AMBER}">The review wrote no gap review '
+                     'today.</div>')
+    P.append(_card("".join(inner), RED if s.get("stall") else GREEN))
+    for r in steps:
+        idt = r["id"] or "(not filed)"
+        ws = f' <span style="font-size:12px;color:{MUTED}">{esc(r["workstream"])}</span>' if r.get("workstream") else ""
+        card = [f'<div style="font-size:15px;font-weight:700;margin-bottom:6px">{esc(r["headline"])}{ws}</div>']
+        if r["why"]:
+            card.append(f'<div style="margin-bottom:6px">{inline(r["why"])}</div>')
+        if r["fix"]:
+            card.append(f'<div style="margin-bottom:6px"><b>Step:</b> {inline(r["fix"])}</div>')
+        if r["value"]:
+            card.append(f'<div style="margin-bottom:8px"><b>Moves:</b> {esc(r["value"])}</div>')
+        card.append(plan_check_html(r))
+        if r["status"] in rv.TERMINAL:
+            card.append(f'<div style="font-size:13px;color:{MUTED}">{esc(r["status"])} {id_chip(r["id"]) if r["id"] else ""}</div>')
+        else:
+            card.append(f'<div style="font-size:14px;color:{BLUE}">Do it: text '
+                        f'<b style="white-space:nowrap">do {esc(idt)}</b></div>'
+                        f'<div style="font-size:12px;color:{MUTED}">or text '
+                        f'<span style="white-space:nowrap">no {esc(idt)}</span> to drop it</div>')
+        P.append(_card("".join(card), BLUE))
+    if not steps and not fallback:
+        P.append(_card(f'<span style="color:{AMBER}">The review set no step toward the north star today.</span>', AMBER))
+    if ctx.get("northstar_backlog"):
+        P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">Earlier steps still waiting: '
+                 + "; ".join(f'{esc(b["headline"])} ({esc(b["id"])}, {b["age"]}d)' for b in ctx["northstar_backlog"])
+                 + '</div>')
+    return "".join(P)
+
+
+def northstar_text(ctx: dict, fallback: bool = False) -> List[str]:
+    ns = (ctx.get("ev") or {}).get("northstar")
+    if not ns:
+        return []
+    L = ["", _ns_title(ns).upper()]
+    if ns.get("error"):
+        return L + ["The north-star numbers failed to build."]
+    s = _ns_lines(ns)
+    if s.get("mult"):
+        L.append(f"{s['mult']} of the baseline: {s['rate']}" + (f" ({s['progress']})" if s.get("progress") else "") + ".")
+    else:
+        L.append("No firm profit run-rate: the portfolio digest's history did not read.")
+    for k in ("risk", "pace", "system"):
+        if s.get(k):
+            L.append(s[k])
+    for w in s.get("workstreams") or []:
+        L.append(f"- {w['name']} {w['done']}/{w['total']}: next {w['next']}" + (f" (due {w['due']})" if w["due"] else "")
+                 + (f" OVERDUE {', '.join(w['overdue'])}" if w["overdue"] else "")
+                 + (f" BLOCKED {', '.join(w['blocked'])}" if w["blocked"] else ""))
+    if s.get("stall"):
+        L.append(s["stall"].upper())
+    elif s.get("moved"):
+        L.append(s["moved"])
+    steps = ctx.get("northstar") or []
+    if steps or not fallback:
+        L.append(f"Steps today ({len(steps)}):" if steps else "The review set no step toward the north star today.")
+    for r in steps:
+        L.append(f"- {r['headline']}" + (f" [{r['workstream']}]" if r.get("workstream") else ""))
+        for k, lab in (("why", ""), ("fix", "Step: "), ("value", "Moves: ")):
+            if r[k]:
+                L.append(f"   {lab}{r[k]}")
+        if r["status"] not in rv.TERMINAL:
+            L.append(f"   Do it: text \"do {r['id']}\"")
     return L
 
 
@@ -844,15 +1087,40 @@ def health_checks(ev: dict) -> List[Tuple[str, str]]:
             out.append(("Model scorecard accumulating", "gray"))
     al = ev.get("allocation") or {}
     if al and not al.get("error"):   # where the next dollar of size goes (imm_allocation.py)
-        ps = al.get("proposals") or []
+        ps, hs = al.get("proposals") or [], al.get("holdouts") or []
+        hn = f"{len(hs)} add holdout{'s' if len(hs) != 1 else ''}"     # R-261205-10
         if ps:
             out.append((f"Allocation: {len(ps)} move{'s' if len(ps) != 1 else ''}, "
-                        f"+${sum(rv._f(p.get('p50')) for p in ps):,.0f}/day modelled", "green"))
+                        f"+${sum(rv._f(p.get('p50')) for p in ps):,.0f}/day modelled"
+                        + (f"; {hn}" if hs else ""), "green"))
+        elif hs:
+            ex = al.get("experiment")
+            out.append((f"Allocation: no plain move; {hn} ({hs[0]['family']} first, the whole step "
+                        f"+${rv._f(hs[0].get('p50')):,.0f}/day modelled)"
+                        + (f"; {ex['family']} add experiment" if ex else ""), "gray"))
         elif al.get("experiment"):
             out.append((f"Allocation: no move clears the bar; {al['experiment']['family']} add experiment",
                         "gray"))
         else:
             out.append(("Allocation: no move clears the bar", "gray"))
+    ru = ev.get("rules") or {}
+    if ru and not ru.get("error"):   # what the rules did on their own (P4, 2026-12-04): reported, not asked
+        po = ru.get("pace_offs") or {}
+        n = int(rv._f(po.get("n")))
+        if n:
+            nw = len(po.get("waves") or [])
+            out.append((f"Wave pace-offs: {n} market{'s' if n != 1 else ''} on {nw} wave{'s' if nw != 1 else ''}",
+                        "gray"))
+        mv = (ru.get("size_steps") or {}).get("moves") or []
+        if len(mv) == 1:
+            m = mv[0]
+            out.append((f"Size step: {m.get('key')} x{rv._f(m.get('from')):g} -> x{rv._f(m.get('to')):g}", "gray"))
+        elif mv:
+            dirs: dict = {}
+            for m in mv:
+                dirs[m.get("dir") or "?"] = dirs.get(m.get("dir") or "?", 0) + 1
+            out.append((f"Size steps: {len(mv)} ("
+                        + ", ".join(f"{k} {v}" for k, v in sorted(dirs.items())) + ")", "gray"))
     bk = ((ev.get("moat") or {}).get("backup")) or {}
     if bk.get("state"):           # the moat's BigQuery copy (R-261124-20)
         s = bk["state"]
@@ -1073,6 +1341,154 @@ def render_ideas(ctx: dict) -> str:
     return "".join(P)
 
 
+def _cheap_day(iso) -> str:
+    """'Nov 7, 2028' from an ISO time; '?' when it does not parse."""
+    try:
+        d = date.fromisoformat(str(iso)[:10])
+    except ValueError:
+        return "?"
+    return f"{d:%b} {d.day}, {d.year}"
+
+
+def _cheap_hz(c: dict) -> str:
+    lo, hi = _cheap_day(c.get("horizon_min")), _cheap_day(c.get("horizon_max"))
+    return lo + (f" to {hi}" if hi != lo else "")
+
+
+CHEAP_HOW = ("Could it settle tomorrow: a proof, an announcement, a signing, a transfer? Then it is not truly "
+             "far (your 11/08 call on KXPNP, P vs NP before 2028). A headless Claude makes that call first "
+             "(scheduled and slow pass; sudden and soon are left out); Kalshi's dates and its early-close flag "
+             "cannot.")
+
+
+def _cheap_at(ts) -> str:
+    """'Sun Dec 6 08:30' (ET) from a timestamp; '?' without one."""
+    if ts is None:
+        return "?"
+    d = datetime.fromtimestamp(rv._f(ts), rv.ET)
+    return f"{d:%a %b} {d.day} {d:%H:%M}"
+
+
+def cheap_counts(ev: dict) -> Tuple[int, int, int]:
+    """(new, waiting, new left out) in evidence section 6d; zeros when it is not there."""
+    ca = (ev or {}).get("cheap") or {}
+    return len(ca.get("new") or []), int(rv._f(ca.get("n_waiting"))), len(ca.get("out_new") or [])
+
+
+def render_cheap(ctx: dict) -> str:
+    """The cheap-side books' far-dated series for Jack's OK (evidence section
+    6d; Jack 2026-12-06: "bring 'cheap book suggestions for you to approve'
+    into the daily review email so its centralized"), as the cheap-side email
+    showed them until 12/06. Mechanical, from evidence.json: never one of the
+    3 decision cards. Nothing when the section was not collected."""
+    ca = (ctx.get("ev") or {}).get("cheap")
+    if ca is None:
+        return ""
+    new, waiting, out_new = ca.get("new") or [], ca.get("waiting") or [], ca.get("out_new") or []
+    P = [_h2("Cheap-side books: series for your OK", len(new))]
+    if ca.get("error"):
+        P.append(_card(f'<span style="color:{AMBER}">The daily check could not be read ({esc(ca["error"])}).</span>',
+                       AMBER))
+        return "".join(P)
+    if ca.get("missing"):
+        P.append(_card(f'<span style="color:{AMBER}">The daily check has not run: run-logs/cheap-scan/discover.json '
+                       f'is missing (task KL cheap-report, 08:30 ET).</span>', AMBER))
+        return "".join(P)
+    head = (f'{len(new)} new, {int(rv._f(ca.get("n_waiting")))} waiting'
+            + (f', {len(out_new)} left out as able to settle soon' if out_new else "")
+            + f' &middot; checked {esc(_cheap_at(ca.get("at")))} ET, {int(rv._f(ca.get("books"))):,} '
+              f'far books outside the list\'s {int(rv._f(ca.get("watching")))} series'
+            + (f' &middot; <b style="color:{RED}">STALE, {rv._f(ca.get("age_h")):.0f}h old</b>' if ca.get("stale") else "")
+            + (f' &middot; {len(ca["decided"])} approved or rejected since' if ca.get("decided") else ""))
+    P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">{head}</div>')
+    if not (new or waiting or out_new):
+        seen = ca.get("out_seen") or []
+        P.append(_card(f'<span style="color:{MUTED}">None waiting: no other series has a far-dated market where a '
+                       f'1-2c rung projects ${rv._f(ca.get("bar"), 1.1):.2f} by its program end at '
+                       f'${rv._f(ca.get("max_usd"), 100):,.0f} a market'
+                       + (f' and the timing check passes ({len(seen)} left out in an earlier email: '
+                          f'{esc(", ".join(seen))})' if seen else "") + '.</span>', LINE))
+        return "".join(P)
+    for c in new:
+        s = esc(c.get("series"))
+        inner = [f'<div style="font-size:15px;font-weight:700;margin-bottom:2px"><span style="color:{GREEN}">NEW</span> '
+                 f'{s}</div>',
+                 f'<div style="font-size:13px;color:{MUTED};margin-bottom:6px">{esc(c.get("title"))}'
+                 + (f' [{esc(c["category"])}]' if c.get("category") else "") + '</div>',
+                 f'<div style="margin-bottom:4px">{c.get("n_list")} market{"s" if c.get("n_list") != 1 else ""} pay '
+                 f'<b>${rv._f(c.get("usd_day")):.2f} a day</b> (modelled), ${rv._f(c.get("proj")):.2f} by the program '
+                 f'end {esc(_cheap_day(c.get("program_end")))}; ${rv._f(c.get("risk")):,.0f} if every rung fills</div>',
+                 f'<div style="margin-bottom:4px">Kalshi dates it {esc(_cheap_hz(c))}'
+                 + "".join(f"; {esc(x)}" for x in (
+                     f'{c["yours"]} more with your orders there' if c.get("yours") else "",
+                     f'{c["bot_more"]} more the bot already earns on' if c.get("bot_more") else "") if x) + '</div>']
+        if c.get("timing"):
+            inner.append(f'<div style="margin-bottom:4px"><b>Timing check:</b> {esc(str(c["timing"]).upper())} '
+                         f'&middot; {esc(c.get("timing_why") or "-")}</div>')
+        else:
+            inner.append(f'<div style="margin-bottom:4px;color:{AMBER}"><b>Timing check: NOT CHECKED</b> '
+                         f'({esc(c.get("timing_err") or "no call")}): judge it yourself</div>')
+        if c.get("early"):
+            inner.append(f'<div style="font-size:13px;color:{MUTED};margin-bottom:4px">Kalshi on an early close: '
+                         f'"{esc(c["early"])}"</div>')
+        for m in c.get("top") or []:
+            inner.append(f'<div style="font-size:13px;color:{MUTED}">{esc(m.get("ticker"))} ({esc(m.get("sub"))}): '
+                         f'{esc(str(m.get("side") or "").upper())} bid {esc(m.get("px"))}c x {int(rv._f(m.get("size"))):,}, '
+                         f'{rv._f(m.get("share")) * 100:.0f}% of its side, ${rv._f(m.get("usd_day")):.2f} a day</div>')
+        inner.append(f'<div style="font-size:14px;color:{BLUE};margin-top:8px">Approve: tell Claude '
+                     f'<b style="white-space:nowrap">approve {s} for the cheap-side books</b></div>'
+                     f'<div style="font-size:12px;color:{MUTED}">or <span style="white-space:nowrap">reject {s}</span> '
+                     f'to stop seeing it</div>')
+        P.append(_card("".join(inner), BLUE))
+    if waiting:
+        more = int(rv._f(ca.get("n_waiting"))) - len(waiting)
+        P.append(_card(f'<div style="font-size:13px;font-weight:600;margin-bottom:4px">Still waiting on you</div>'
+                       + "".join(f'<div style="padding:2px 0">{esc(c.get("series"))} <span style="color:{MUTED};'
+                                 f'font-size:13px">{esc(_short(c.get("title"), 60))}: {c.get("n_list")} pay '
+                                 f'${rv._f(c.get("usd_day")):.2f} a day; since {esc(_cheap_day(c.get("first_seen")))}'
+                                 f'</span></div>' for c in waiting)
+                       + (f'<div style="font-size:12px;color:{MUTED}">and {more} more '
+                          f'(run-logs/cheap-scan/discover.json)</div>' if more > 0 else "")))
+    if out_new:
+        P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">Left out by the timing check (it can '
+                 f'settle before 6 months; say "approve &lt;series&gt;" to overrule): ' + "; ".join(
+                     f'{esc(c.get("series"))}, {esc(_short(c.get("title"), 60))} ({esc(c.get("timing"))}: '
+                     f'{esc(c.get("timing_why") or "-")}; ${rv._f(c.get("usd_day")):.2f} a day)' for c in out_new)
+                 + '.</div>')
+    P.append(f'<div style="margin:0 0 8px;font-size:12px;color:{MUTED}">{esc(CHEAP_HOW)}</div>')
+    return "".join(P)
+
+
+def cheap_text(ctx: dict) -> List[str]:
+    """render_cheap as plain text."""
+    ca = (ctx.get("ev") or {}).get("cheap")
+    if ca is None:
+        return []
+    new, waiting, out_new = ca.get("new") or [], ca.get("waiting") or [], ca.get("out_new") or []
+    L = ["", f"CHEAP-SIDE BOOKS: SERIES FOR YOUR OK ({len(new)} new, {int(rv._f(ca.get('n_waiting')))} waiting)"]
+    if ca.get("error"):
+        return L + [f"The daily check could not be read ({ca['error']})."]
+    if ca.get("missing"):
+        return L + ["The daily check has not run: run-logs/cheap-scan/discover.json is missing."]
+    if ca.get("stale"):
+        L.append(f"STALE: the check is {rv._f(ca.get('age_h')):.0f}h old.")
+    if not (new or waiting or out_new):
+        L.append("None waiting.")
+    for c in new:
+        L.append(f"- NEW {c.get('series')} -- {c.get('title')}: {c.get('n_list')} pay ${rv._f(c.get('usd_day')):.2f}/day "
+                 f"(modelled), ${rv._f(c.get('risk')):,.0f} if every rung fills; Kalshi dates it {_cheap_hz(c)}; timing "
+                 + (f"{str(c['timing']).upper()} ({c.get('timing_why') or '-'})" if c.get("timing")
+                    else f"NOT CHECKED ({c.get('timing_err') or 'no call'})"))
+        L.append(f"   Approve: tell Claude \"approve {c.get('series')} for the cheap-side books\"")
+    for c in waiting:
+        L.append(f"- waiting since {_cheap_day(c.get('first_seen'))}: {c.get('series')} -- "
+                 f"{_short(c.get('title'), 60)}: ${rv._f(c.get('usd_day')):.2f}/day")
+    for c in out_new:
+        L.append(f"- left out ({c.get('timing')}: {c.get('timing_why') or '-'}): {c.get('series')}; "
+                 f"say \"approve {c.get('series')}\" to overrule")
+    return L
+
+
 CHANGE_SHOW = 8
 CHANGE_SHOW_WORSE = 5        # on a day with more readouts than fit: 5 that look worse, then 3 better
 _CALL_COLOUR = {"better": GREEN, "new, better": GREEN, "worse": RED, "new, worse": RED}
@@ -1232,6 +1648,8 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         a(_card(f'<b style="color:{RED}">The analysis did not run</b> ({esc(fallback_reason)}). Below are the '
                 'numbers and the evidence pack exactly as the collector built them; nothing was judged.', RED))
         a(render_flags(ctx, fallback=True))   # deterministic: found by rule
+        a(render_northstar(ctx, fallback=True))   # deterministic: the firm against its milestone (section 0b)
+        a(render_cheap(ctx))          # deterministic: the cheap-side series for your OK (section 6d)
         a(render_books(ctx))          # deterministic: the collector's partition of the day
         a(render_changes(ctx))        # deterministic: the readouts stand without the analysis
     else:
@@ -1241,6 +1659,9 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
             a(f'<div style="margin:10px 0 0">{md_html(ctx["intro"])}</div>')
         # 1b. what the collector flagged by rule, raised or not (Jack 2026-11-29)
         a(render_flags(ctx))
+        # 1c. the north star: the firm against its milestone, the gap and the day's steps (Jack 2026-12-06:
+        # "the daily review should be the place that you holistically review the gap")
+        a(render_northstar(ctx))
         # 2. decisions
         dec = ctx["decisions"]
         a(_h2("Needs your OK", len(dec)))
@@ -1262,6 +1683,10 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
                          f'<span style="white-space:nowrap">no {esc(idt)}</span> to drop it '
                          f'&middot; details below</div>')
             a(_card("".join(inner), SEV_STYLE[r["sev"]][1]))
+        # 2. the cheap-side books' far-dated series for your OK (evidence section 6d; Jack
+        # 2026-12-06: "bring 'cheap book suggestions for you to approve' into the daily review
+        # email so its centralized"): their own block, never one of the 3 cards
+        a(render_cheap(ctx))
         # 2. every strategy, then every family, then the hours (evidence section 1b; Jack
         # 2026-11-29: "it should ideally capture the entire IMM bot")
         a(render_books(ctx))
@@ -1383,11 +1808,14 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
     if fallback_reason:
         L.append(f"The analysis did not run ({fallback_reason}). Numbers only; evidence attached.")
         L += flag_text(ctx, fallback=True)
+        L += northstar_text(ctx, fallback=True)
+        L += cheap_text(ctx)
         L += books_text(ctx)
     else:
         if ctx["verdict"]:
             L.append(ctx["verdict"])
         L += flag_text(ctx)
+        L += northstar_text(ctx)
         L += ["", f"NEEDS YOUR OK ({len(ctx['decisions'])})"]
         for i, r in enumerate(ctx["decisions"], 1):
             L.append(f"{i}. {r['headline']} [{r['sev']}]")
@@ -1397,6 +1825,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
             L.append(f"   Approve: text \"do {r['id']}\"")
         if not ctx["decisions"]:
             L.append("Nothing today.")
+        L += cheap_text(ctx)
         L += books_text(ctx)
         crs = ctx.get("change_rows") or []
         if crs:
@@ -1450,10 +1879,13 @@ def subject_for(ctx: dict, fallback_reason: str = "") -> str:
     day: date = ctx["day"]
     d = ((ctx["ev"].get("scorecard") or {}).get("day_totals") or {})
     net = f"{money(d.get('net'))} net" if d else "no numbers"
+    nc = cheap_counts(ctx["ev"])[0]
+    cheap = f" | {nc} cheap-side series to approve" if nc else ""
     if fallback_reason:
-        return f"IMM review {_dow(day)}: {net} | numbers only, analysis did not run"
+        return f"IMM review {_dow(day)}: {net} | numbers only, analysis did not run" + cheap
     n = len(ctx["decisions"])
     s = f"IMM review {_dow(day)}: {net} | " + (f"{n} need{'s' if n == 1 else ''} your OK" if n else "nothing needs you")
+    s += cheap
     missed = [r for r in flag_rows(ctx) if not r["today"] and not r["held"]]
     if missed:
         s += f" | {len(missed)} flag{'s' if len(missed) != 1 else ''} not raised"
@@ -1553,6 +1985,12 @@ def main(argv: Optional[list] = None) -> int:
     if not a.test:
         with open(marker, "w", encoding="utf-8") as fh:
             fh.write(datetime.now().isoformat() + " " + subject + "\n")
+        # the cheap-side series this email showed NEW are NEW no more (evidence section 6d)
+        try:
+            ca = (rv._load_json(os.path.join(dd, "evidence.json"), {}) or {}).get("cheap") or {}
+            print(rv.mark_cheap_emailed(ca.get("mark") or [], datetime.now(rv.ET).date().isoformat()))
+        except Exception as e:      # noqa: BLE001 -- the email went; the next one shows them again
+            print(f"! cheap-side series not marked emailed: {type(e).__name__}: {e}")
     return 0
 
 

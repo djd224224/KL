@@ -205,6 +205,27 @@ USD_MAX = {s.strip(): float(u) for s, u in (
     p.split(":") for p in os.environ.get("PVD_SCAN_USD_MAX", "").split(",") if p.count(":") == 1)
     if s.strip() and float(u) > 0} if MULT_FILE else {}
 USD_MULT_CEIL = float(os.environ.get("PVD_SCAN_USD_MULT_CEIL", "40") or 40)
+# ...AND A MARKET ON THE WAVE'S HARD $ FILE AT THE LEVEL ITS TUNE LISTS IT AT (Jack 2026-12-06, on the
+# 2028 wave's D primaries the 12/11 renewal would leave dark -- judged at no more than the $1,000
+# scan_usd_max while the tune lists them at $1,500 and steps them to $2,500: "why deny them based on
+# $1k when they step up to 2.5k in actuality", then "yes, build it. raise to 1.5k"). The tune's
+# --cap-usd-file-hard cuts a market on the file to its file $ every run, and with --cap-usd-step lists
+# a stepped one AT its level ("lvl" in its usd_cap), a level that carries into the next period. So:
+#   * its $ step past scan_max_mult (USD_MAX above) goes up to the larger of its series' scan_usd_max
+#     and its file $ (a ticker's over its series', as the tune reads the file);
+#   * a market with a hard level of its own is judged AT that level, both sides in proportion as the
+#     tune sizes it, whatever a smaller size would do: the tune lists it there;
+#   * listed for a new period on that judgment, its entry keeps the level (lvl, lvl_at, lvl_why,
+#     steps, cap). Until now the scan wrote a relit market a fresh entry without it, so no stepped
+#     level ever reached its next period. A held market relisted under the bar does not keep it.
+# PVD_SCAN_CAP_FILE = the wave's --cap-usd-file when its tune has --cap-usd > 0 and
+# --cap-usd-file-hard, PVD_SCAN_CAP_STEP=1 when it steps (--cap-usd-step > 0; levels count only
+# then), both from pvd_waves.py scan_cmd. Off: PVD_SCAN_CAP_LEVEL=0, or the tune's PVD_CAP_USD=0.
+CAP_FILE = (os.environ.get("PVD_SCAN_CAP_FILE", "").strip() or None) if (
+    os.environ.get("PVD_SCAN_CAP_LEVEL", "1").strip() != "0"
+    and os.environ.get("PVD_CAP_USD", "1").strip().lower() not in ("0", "off", "false", "no")) else None
+CAP_STEP = os.environ.get("PVD_SCAN_CAP_STEP", "").strip() == "1"
+LVL_KEYS = ("lvl", "lvl_at", "lvl_why", "steps", "cap")      # what the tune carries of a hard level
 # ...WITH EACH SIDE AT THE SIZE THE TUNE RESTS IT (Jack 2026-12-04: "the scan checks each wave at
 # the size it actually quotes"). Two of the tune's per-side multiples sit on top of the tiers and
 # the market's multiple, and the scan judged without them:
@@ -390,6 +411,37 @@ def cap_for(t: str, cost):
         if (s in ("ALL", "*") or t.split("-")[0] == s) and cost >= c:
             return n
     return None
+
+
+def load_cap_file(path=None) -> dict:
+    """The wave's hard $ file, {TICKER or SERIES: $X}, read as the tune reads it; {} off or unreadable."""
+    path = CAP_FILE if path is None else path
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return {str(k): float(v) for k, v in (json.load(fh) or {}).items() if float(v) > 0}
+    except (OSError, ValueError, TypeError, AttributeError) as ex:
+        log(f"! $ cap file {path} unreadable ({ex}): markets judged without their file $ or level")
+        return {}
+
+
+def hard_level(t: str, caps: dict, old) -> tuple:
+    """(file $, level, record) for a market on the wave's hard $ file: its file $ (a ticker's over its
+    series'), the level the tune lists it AT -- max(file $, the hard level its entry holds), when the
+    wave steps -- or None, and that level's record as the tune carries it. (None, None, None) off it."""
+    f = caps.get(t, caps.get(t.split("-")[0]))
+    if f is None:
+        return None, None, None
+    uc = (old or {}).get("usd_cap")
+    if not (CAP_STEP and isinstance(uc, dict) and uc.get("lvl") is not None
+            and (uc.get("hard") or uc.get("cap") is not None)):
+        return f, None, None                   # (an own-size or paced level ends with its period)
+    try:
+        lv = max(f, float(uc["lvl"]))
+    except (TypeError, ValueError):
+        return f, None, None
+    return f, lv, {k: uc[k] for k in LVL_KEYS if k in uc}
 
 
 def touch_costs(ob: dict, yb: int, nb: int) -> tuple:
@@ -625,7 +677,9 @@ def scan(write: bool) -> int:
                 e["bid_size"] = x["bs"]
             if x["as_"] != x["size"]:
                 e["ask_size"] = x["as_"]
-            if x.get("carried"):
+            if x.get("lvl") is not None:
+                keep_level(e, x, stamp)
+            elif x.get("carried"):
                 e["relight_carry"] = (f"scan {stamp}: x{x['mult']:g} of the bank max {MULT_BASE} -> "
                                       f"{x['sized'][0]}/{x['sized'][1]}: {x['carried']} (the multiples file holds it)")
             elif x.get("sized"):
@@ -810,6 +864,25 @@ def own_live_collateral(L: dict, now, past) -> float:
                and ts(e["stop"]) > now and t not in past)
 
 
+def keep_level(e: dict, x: dict, stamp: str) -> None:
+    """(HARD LEVEL) a market listed for a new period on its hard $ level: the note, and the level
+    itself, which carries into the period as the tune carries it -- with no "period", so the tune
+    takes it as the period's start: listed AT it, its step clock afresh. A held market relisted
+    under the bar for its unwind does not keep it."""
+    held = x.get("held") is not None
+    e["scan_level"] = (f"scan {stamp}: judged at its hard $ level ${x['lvl']:,.0f} -> {x['sized'][0]}/"
+                       f"{x['sized'][1]}, ${x['proj']:.2f} projected"
+                       + (": under the bar, relisted for its unwind WITHOUT its level" if held
+                          else " (the tune lists it there)"))
+    if not held and x.get("lvl_rec"):
+        e["usd_cap"] = dict(x["lvl_rec"])
+
+
+def _mult_sized(x: dict) -> bool:
+    """Listed at a multiple of the bank max the scan found (not carried, not past it in $, not at a level)."""
+    return bool(x.get("sized")) and not x.get("carried") and not x.get("usd") and x.get("lvl") is None
+
+
 def pick_within_budget(scored: list, live_scan: float, live_own: float) -> tuple:
     """(taken, n taken on the wave's own budget). Best ROI first; an extended entry
     (exposure already resting) is never charged. A market fits under the shared
@@ -902,7 +975,7 @@ def score_and_pick(client, cands, L, now, summary):
         books = dict(ex.map(book, sorted(past)))
 
     scored, why = [], {"no book": 0, "no quotable side": 0, "under bar": 0}
-    n_held, held_nobook = 0, []
+    n_held, held_nobook, n_lvl_under = 0, [], 0
     mults, carry_tab = {}, {}
     if CARRY and MULT_FILE:
         try:
@@ -914,6 +987,7 @@ def score_and_pick(client, cands, L, now, summary):
         summary["relight_carry"] = {s: {"stop": r["stop"], "all": r["all"],
                                         "b": {f"{k:g}": v for k, v in sorted(r["b"].items())}}
                                     for s, r in sorted(carry_tab.items())}
+    caps = load_cap_file() if CAP_FILE else {}       # (HARD $ FILE)
     for t, m in past.items():
         ob = books.get(t)
         if not ob:
@@ -1035,12 +1109,16 @@ def score_and_pick(client, cands, L, now, summary):
                 if r3 * hrs / 24 >= BAR:
                     r, sized, mult = r3, (sb, sa), x_
                     break
+        def usd_at(sb, sa):
+            return ((sb * tb_c / 100 if ok_b else 0.0) + (sa * ta_c / 100 if ok_a else 0.0))
         usd_max, usd_sized = USD_MAX.get(ser), None
-        if r * hrs / 24 < BAR and usd_max:
+        # (HARD $ FILE) the most the tune lets it list at, and the level it lists it AT
+        cap_f, cap_lv, lvl_rec = hard_level(t, caps, L.get(t)) if caps else (None, None, None)
+        if cap_f is not None and MULT_FILE:
+            usd_max = max(usd_max or 0.0, cap_f)
+        if r * hrs / 24 < BAR and usd_max and cap_lv is None:
             # ...AND PAST IT, while the market costs at most $usd_max at the touch (Jack
             # 2026-12-04: "democratic primaries quote up to $1k per market")
-            def usd_at(sb, sa):
-                return ((sb * tb_c / 100 if ok_b else 0.0) + (sa * ta_c / 100 if ok_a else 0.0))
             k1 = int(math.floor(max(MAX_MULT, mult) / MULT_STEP + 1e-9)) + 1
             for k in range(k1, int(round(USD_MULT_CEIL / MULT_STEP + 1e-9)) + 1):
                 x_ = k * MULT_STEP
@@ -1051,8 +1129,22 @@ def score_and_pick(client, cands, L, now, summary):
                 if r3 * hrs / 24 >= BAR:
                     r, sized, mult, usd_sized = r3, (sb, sa), x_, round(usd_at(sb, sa), 2)
                     break
+        lvl_ = None
+        if cap_lv is not None:
+            # (HARD LEVEL) judged AT the level the tune lists it at: the sides at its multiple, then
+            # both in proportion to the level, as the tune sizes a stepped market (a side never
+            # under 2, a 0 stays 0). The multiple stays as it was: the tune sizes it to the level.
+            sb0, sa0 = size_at(max(mult, 1.0))
+            u0 = usd_at(sb0, sa0)
+            if u0 > 0:
+                f_ = cap_lv / u0
+                sb_ = max(min(sb0, 2), int(math.floor(sb0 * f_))) if ok_b and sb0 >= 1 and tb_c > 0 else sb0
+                sa_ = max(min(sa0, 2), int(math.floor(sa0 * f_))) if ok_a and sa0 >= 1 and ta_c > 0 else sa0
+                r, sized, tiered, lvl_ = rate(sb_, sa_), (sb_, sa_), None, cap_lv
+                usd_sized = None
         held_ = None
         if r * hrs / 24 < BAR:
+            n_lvl_under += lvl_ is not None
             if not (HELD_RELIST and t in HELD):
                 why["under bar"] += 1         # can't clear $1.30 by its program end even at full size
                 continue
@@ -1061,6 +1153,7 @@ def score_and_pick(client, cands, L, now, summary):
         cb, ca = sized or tiered or capped(fb, fa)
         coll = (cb * qb / 100 if ok_b else 0) + (ca * (100 - qa) / 100 if ok_a else 0)
         scored.append(dict(tiered=tiered, sized=sized, mult=mult, carried=carried, held=held_, usd=usd_sized,
+                           lvl=lvl_, lvl_rec=lvl_rec if lvl_ is not None else None,
                            t=t, ev=m.get("event_ticker"), kind=kind, dec=dec, last=last, size=s, bs=bs, as_=as_,
                            rate=r, proj=r * hrs / 24, coll=coll, roi=r / coll if coll else 0.0, pd=pr["pd"],
                            start=pr["start"], end=pr["end"], ext=bool(pr.get("extend")),
@@ -1104,18 +1197,27 @@ def score_and_pick(client, cands, L, now, summary):
            + "".join(f"; {s} {sd} {','.join(f'{c:g}:{x:g}' for c, x in v)}"
                      for (s, sd), v in sorted(SERIES_TIERS.items())) + ")"
            if CHEAP_TIERS or SERIES_TIERS else "")
-        + (f"; {sum(1 for x in taken if x.get('sized') and not x.get('carried') and not x.get('usd'))} only at the bank max "
+        + (f"; {sum(1 for x in taken if _mult_sized(x))} only at the bank max "
            f"{MULT_BASE} x up to {MAX_MULT:g} (" + ", ".join(f"x{m:g} {n}" for m, n in sorted(collections.Counter(
-               x['mult'] for x in taken if x.get('sized') and not x.get('carried') and not x.get('usd')).items())) + ")"
+               x['mult'] for x in taken if _mult_sized(x)).items())) + ")"
            if MAX_MULT > 1.0 else "")
         + (f"; {sum(1 for x in taken if x.get('usd'))} only past that, up to "
-           + ", ".join(f"${u:,.0f} a market on {s}" for s, u in sorted(USD_MAX.items())) + " ("
+           + ", ".join(f"${u:,.0f} a market on {s}" for s, u in sorted(USD_MAX.items()))
+           + (" or " if USD_MAX and caps else "") + ("a hard-file market's file $" if caps else "") + " ("
            + ", ".join(f"x{m:g} {n}" for m, n in sorted(collections.Counter(
                x['mult'] for x in taken if x.get('usd')).items())) + ")"
-           if USD_MAX else ""))
+           if USD_MAX or (caps and MULT_FILE) else "")
+        + (f"; {sum(1 for x in taken if x.get('lvl') is not None)} judged at the hard $ level the tune lists "
+           f"them at (" + ", ".join(f"${v:,.0f} {n}" for v, n in sorted(collections.Counter(
+               x['lvl'] for x in taken if x.get('lvl') is not None).items())) + "; "
+           f"{sum(1 for x in scored if x.get('lvl') is not None and id(x) not in {id(y) for y in taken})} more over budget, "
+           f"{n_lvl_under} under the bar even there)"
+           if CAP_STEP and caps else ""))
     summary["usd_sized_taken"] = sum(1 for x in taken if x.get("usd"))
+    summary["lvl_taken"] = sum(1 for x in taken if x.get("lvl") is not None)
+    summary["lvl_under_bar"] = n_lvl_under
     summary["tiered_taken"] = sum(1 for x in taken if x.get("tiered"))
-    summary["sized_taken"] = sum(1 for x in taken if x.get("sized") and not x.get("carried") and not x.get("usd"))
+    summary["sized_taken"] = sum(1 for x in taken if _mult_sized(x))
     summary["carried_taken"] = sum(1 for x in taken if x.get("carried"))
     if CARRY and MULT_FILE:
         _c = [x for x in taken if x.get("carried")]

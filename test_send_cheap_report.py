@@ -12,8 +12,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-import incentive_mm as imm
 import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import incentive_mm as imm
 imm_test_sandbox.install(imm)
 import send_cheap_report as rep
 
@@ -249,8 +250,10 @@ class TestHtmlEmail(_Live):
         self.assertIn("+$1.34", page)                            # yesterday's net
         self.assertIn("$1.50", page)                             # a day over the 7 before
         self.assertIn("Sat 28 $0.84</b>", page)
-        self.assertIn("New far-dated series for you to approve", page)
-        self.assertIn("None: no other series", page)
+        # the approval list is in the IMM daily review email since 12/06: one line here
+        self.assertIn("New far-dated series for your OK: 0 new, 0 waiting at the latest check", page)
+        self.assertIn("morning IMM daily review email", page)
+        self.assertNotIn("None: no other series", page)
 
     def test_subject_and_text(self):
         c = rep.build(self.DAY, self.NOW)
@@ -526,43 +529,35 @@ class TestRestingSplit(unittest.TestCase):
         self.assertEqual(rep.rest_n(None, "Y"), 0.0)
 
 
-class TestDiscoverHtml(unittest.TestCase):
-    NOW = datetime(2026, 11, 9, 13, 40, tzinfo=timezone.utc)
+class TestDiscoverPointer(unittest.TestCase):
+    """Jack 2026-12-06: "bring 'cheap book suggestions for you to approve' into
+    the daily review email so its centralized" -- the list is in the review
+    (imm_review.py section 6d); this email keeps one line, and marks nothing."""
 
     def _c(self, s, new, timing="scheduled"):
-        return {"series": s, "title": f"{s} & co", "category": "Politics", "first_seen": "2026-11-09T13:30:00Z",
-                "timing": timing, "timing_why": f"{s} why", "new": new, "n_list": 2, "yours": 1, "bot_more": 0,
-                "usd_day": 3.0, "risk": 100.0, "proj": 9.0, "horizon_min": "2028-11-07T15:00:00Z",
-                "horizon_max": "2028-11-07T15:00:00Z", "program_end": "2026-11-15T05:00:00Z",
-                "early": "This market will close early if the event occurs.",
-                "top": [{"ticker": f"{s}-28-A", "sub": "A", "side": "yes", "px": 1, "size": 5000,
-                         "share": 0.25, "usd_day": 2.0}]}
+        return {"series": s, "title": f"{s} & co", "timing": timing, "new": new, "usd_day": 3.0}
 
-    def test_missing_unreadable_none_and_stale(self):
-        self.assertIn("did not run", rep.discover_html(None, self.NOW))
-        self.assertIn("could not be read", rep.discover_html(None, self.NOW, "ValueError('x')"))
-        d = {"at": "2026-11-09T13:30:00Z", "books": 300, "watching": ["A", "B"], "candidates": []}
-        self.assertIn("None: no other series", rep.discover_html(d, self.NOW))
-        self.assertNotIn("STALE", rep.discover_html(d, self.NOW))
-        self.assertIn("STALE, 48h old", rep.discover_html(d, self.NOW + timedelta(days=2)))
-
-    def test_new_waiting_and_left_out(self):
+    def test_counts_and_where_the_list_is(self):
+        self.assertIn("did not run", rep.discover_pointer(None))
+        self.assertIn("could not be read (ValueError('x'))", rep.discover_pointer(None, "ValueError('x')"))
         d = {"at": "2026-11-09T13:30:00Z", "books": 300, "watching": ["A"],
              "candidates": [self._c("KXNEW", True), self._c("KXOLD", False),
                             self._c("KXPROOF", True, timing="sudden"), self._c("KXOLDSUD", False, timing="soon")]}
-        h = rep.discover_html(d, self.NOW)
-        self.assertIn("1 new, 1 waiting, 1 left out as able to settle soon", h)
-        self.assertIn('NEW</b> KXNEW', h)
-        self.assertIn("KXNEW &amp; co", h)
-        self.assertIn("KXNEW-28-A (A): YES bid 1c x 5,000, 25% of its side, $2.00 a day", h)
-        self.assertIn("1 more with your orders there", h)
-        self.assertIn("waiting since Nov 9", h)
-        self.assertIn("Nov 7, 2028", h)
-        self.assertIn("SCHEDULED", h)
-        self.assertIn("Left out by the timing check", h)
-        self.assertIn("KXPROOF", h)
-        self.assertNotIn("KXOLDSUD", h)                          # named once, already emailed
-        self.assertIn("approve &lt;series&gt; for the cheap-side books", h)
+        line = rep.discover_pointer(d)
+        self.assertIn("1 new, 1 waiting at the latest check", line)
+        self.assertIn("morning IMM daily review email", line)
+        self.assertNotIn("KXNEW", line)
+
+    def test_the_review_mirrors_the_timing_labels(self):
+        # imm_review cannot import cheap_scan (it imports the bot): it mirrors these
+        import imm_review as rv
+        self.assertEqual(rv.CHEAP_TIMING_LABELS, rep.cs.TIMING_LABELS)
+        self.assertEqual(rv.CHEAP_TIMING_PASS, rep.cs.TIMING_PASS)
+
+    def test_the_email_no_longer_marks_series_emailed(self):
+        # the review's real send marks them (send_imm_review.main -> imm_review.mark_cheap_emailed)
+        with open(rep.__file__, encoding="utf-8") as fh:
+            self.assertNotIn("mark_emailed(", fh.read())
 
 
 if __name__ == "__main__":

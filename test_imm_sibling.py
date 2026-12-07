@@ -408,6 +408,18 @@ def _status_dir_names(src):
     for m in re.finditer(r'^(ASTEST_[A-Z]+_STOP_FILE|ASTEST_STOP_FILE|ASTEST_PICK_FILE)\s*=\s*"([^"]+)"',
                          src, re.M):
         names.add(m.group(2))
+    names.update(_off_file_names(src))
+    return names
+
+
+def _off_file_names(src):
+    """The OFF FILES: names off_file_present joins under STATUS_DIR (a literal or
+    a constant). The joins above miss them -- the helper joins its argument."""
+    names = set(re.findall(r'off_file_present\(\s*"([^"]+)"', src))
+    for const in re.findall(r'off_file_present\(\s*([A-Z_]+)', src):
+        m = re.search(r'^%s\s*=\s*"([^"]+)"' % const, src, re.M)
+        if m:
+            names.add(m.group(1))
     return names
 
 
@@ -437,6 +449,15 @@ class TestEveryStatusFileIsPlaced(unittest.TestCase):
         stops = set(re.findall(r'^ASTEST_[A-Z]+_STOP_FILE\s*=\s*"([^"]+)"', src, re.M))
         self.assertTrue(stops)
         self.assertEqual(sorted(stops - set(sib.INPUT_FILES)), [])
+
+    def test_the_off_files_are_inputs(self):
+        # a switch Jack drops in the primary's dir turns the feature off on the
+        # mirror too (merge of main 8de2ef8, 2026-12-06: four came in unplaced)
+        with open(os.path.join(HERE, "incentive_mm.py"), encoding="utf-8") as f:
+            src = f.read()
+        offs = _off_file_names(src)
+        self.assertGreaterEqual(len(offs), 4)     # the scan still finds them
+        self.assertEqual(sorted(offs - set(sib.INPUT_FILES)), [])
 
     def test_keyed_fairs_are_inputs_for_skipped_refreshers(self):
         for f in ("lowt_fair.json", "lowt_period_fair.json", "hight_fair.json",

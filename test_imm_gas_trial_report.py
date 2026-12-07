@@ -6,9 +6,9 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 
-import imm_gas_trial_report as g
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import imm_gas_trial_report as g
 
 START = datetime(2026, 10, 1, 17, 30, tzinfo=timezone.utc)      # 13:30 ET
 

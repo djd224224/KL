@@ -20,7 +20,8 @@ from unittest import mock
 
 import imm_sibling as sib
 import incentive_mm as imm
-from incentive_mm import HttpError, IncentiveMarketMaker, Quote
+imm_test_sandbox.install(imm)
+from incentive_mm import HttpError, IncentiveMarketMaker, Quote  # noqa: E402
 
 T = "KXGOOD-99DEC31-A"
 

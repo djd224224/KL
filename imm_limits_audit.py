@@ -1,0 +1,1479 @@
+#!/usr/bin/env python3
+"""IMM LIMITS AUDIT: an independent, read-only check of what the IMM has resting and
+held on Kalshi against the limits its own config files set.
+
+WHY (2026-12-05). On 12/04 06:12Z a hand restore left two wave-list entries without
+bid_max / ask_min (KXDPRESPRIMARY-28DC-WMOO, -28NJ-JTAL; their stop already past). The
+bot skipped them, they fell to the plain path, and from its 12:04Z restart they rested
+40-320 a side -- asks at 96-97c a contract, past their wave's 90c side cap -- for 31
+hours, until Jack saw it on the wave page (12/05 19:46Z). Every check that existed ran
+inside the bot, on the bot's own reading of the same files. This script reads those
+files itself, reads the IMM's orders and positions from Kalshi, and reports where the
+two disagree. It does not import incentive_mm (a bug there cannot hide itself here) and
+never writes to Kalshi.
+
+RULES. Each restates one of the bot's own rules; the comment at each check names where
+that rule lives in incentive_mm.py. Knob values come from the running bot's
+config_history record (imm_launcher_env.bot_record), else the code's defaults (KNOBS).
+  halt          STATUS_DIR/HALT exists: no IMM order rests (the cycle cancels all, idles).
+  hand_stop     market_stop.json (any market) or crypto_event_stop.json (KX<coin>EVENT
+                strikes): no IMM order while the market's "until" is ahead, not even a
+                close.
+  unwind_only   STATUS_DIR/UNWIND_ONLY exists: every order closes. A live wave entry is
+                exempt while UNWIND_ONLY_EXCEPT_WAVES exists too; a cheap-side book is not.
+  waves_unwind  STATUS_DIR/UNWIND_ONLY_WAVES exists: a live wave entry the switch covers
+                closes only. Covered: no wave_added, or one no later than the switch
+                file's mtime; a newer wave's market while |position| >= 100
+                (WAVE_UNWIND_MIN_CONTRACTS).
+  past_stop     a list entry whose stop has passed: the stop is its cutoff, so closes only.
+  skipped_entry a wave-list entry the bot cannot load (no stop anywhere, not an object,
+                or -- with IMM_PVD_NO_LIMITS_OFF=0 -- no limits) falls to the plain path in
+                its event: any order there is the 12/04 leak's shape.
+  no_limits     a live wave entry without bid_max / ask_min loads OFF both sides: closes
+                only.
+  side_off      a live wave entry's side sized 0 is OFF: that side closes only.
+  position_cap  a live wave entry: position + resting bids <= bid_size x k, and
+                -position + resting asks <= ask_size x k, where
+                k = max_position / max(size, bid_size, ask_size).
+  cheap_book    a live cheap-side book: its own side at its px or cheaper -- a whole-cent
+                px on a sub-penny book may move up inside its own cent (under px + 1c)
+                keeping the entry's dollars, (position + resting) x price <= size x px --
+                with position + resting <= its size; the other side closes only.
+"Closes only" allows, on the side that reduces the position, resting orders that come to
+no more than the position (+ --tol); nothing on the other side; nothing while flat.
+
+WAVE UNWIND AT FULL SIZE (Jack 2026-12-05: "when unwinding market waves, if the new quote
+is <50c then can rest full size, not just the size to unwind"). Under waves_unwind, when
+every order on the reducing side costs under the bot's cost line (a bid's YES price, an
+ask's 100 - YES; default 50c), that side may rest up to the larger of the position and
+the side's own size as pvd_side_sizes gives it (bid_size / ask_size; flip_through: + the
+position; flip_to_flat: max(size, position)). Never on an OFF side, never under bot-wide
+UNWIND_ONLY (without UNWIND_ONLY_EXCEPT_WAVES), never past the stop. The bot also requires
+the market to be in its selection and the price to pass the side's guard and fair caps;
+the audit can't see those, so it allows the size wherever the switch covers a live entry
+(looser there, never a false alarm). The cost line comes from what the RUNNING bot has:
+its config_history row's code:WAVE_UNWIND_FULL_*_C, else the knob in incentive_mm.py's
+source (the launcher's IMM_ value, else its default), else 0 = the rule is not in the bot.
+
+THE KEPT-RUNG BAND. The bot keeps a resting rung while its size is within ATREF_COUNT_TOL
+(0.2) of the size it now wants (diff_orders, atref ladder) and replaces it at its TTL
+refresh (ORDER_REFRESH_SECS: 1500 s live), so a list that cuts a side leaves the bigger
+order up to ~25 minutes (12/05 23:37Z: KXPRESSTATE-MA-28-R rested 22,115 after its bid size
+went to 20,000). While every order on a side is younger than the refresh + 5 minutes, the
+size bounds (position_cap, the cheap size, "past flat") stretch by that fraction of the
+room; an older order is held to the bound itself.
+
+WRITE RACE (review R-261205-07; Jack 2026-12-06: "do ... R-261205-07"). The wave tuner
+rewrites an entry's sizes and the bot acts on the file at its next cycle, so a run inside
+that gap sees the old, bigger orders against the new, smaller size: on 12/06 two usd-cap
+cuts written at 04:46:29Z read as 4 breaches at 04:47:02Z (85,394 resting against a bid
+size cut 99,000 -> 36,231), and the bot re-placed at 04:47:19Z. A position_cap, side_off
+or waves_unwind finding on a live wave entry is a write_race WARNING, not a breach, when
+(1) the run is less than --write-grace-secs (env IMM_LIMITS_AUDIT_WRITE_GRACE_SECS, default
+120; 0 turns it off) after the entry's last size write, (2) every order on the side was
+placed at or before that write, and (3) where the write recorded the sizes it replaced
+(usd_cap / pace_off "pre"), the same finding clears at those sizes. An order placed after
+the write still breaches. The write: the newest stamp among the entry fields the tuner
+stamps when it changes sizes (STAMP_DICTS / STAMP_STRS), else the list file's mtime.
+
+NOT CHECKED (v1): wave entries' price limits (the bot moves them with the book:
+pvd_limits, the crypto / FX fair gates), the plain path's family caps, event caps, a
+series' news bar (politics_wave_barred: such an entry is checked as live, which is looser,
+so it never false-alarms), the Carbon Arc family unwinds. Positions are the ACCOUNT's
+(Kalshi), the bot's own book is not on Kalshi: a hand trade in a listed market shows up
+as the bot's.
+
+CONFIRMATION. A breach is FLAGGED on the run that first sees it and CONFIRMED when a later
+run still sees it (--confirm-runs, default 2, at least --confirm-secs apart, default 120):
+the bot needs a cycle to act on a file change, a switch or a fill. Only a confirmed breach
+alerts (--alert) and sets exit 1. A run that can't finish its check (a read, a read still
+going at --deadline-secs, the check itself, or any crash: main() catches it) is a FAILED run,
+and so is a truncated read; failed runs in a row alert once at --blind-runs. Never silent: an alert whose email fails (nonzero exit) is not marked sent,
+so the next run sends it again.
+
+OUTPUT. OUT_DIR/state.json (open breaches, failures in a row) and
+OUT_DIR/audit_<UTC day>.jsonl (one row per run, alert_rc = the email's exit). OUT_DIR
+defaults to STATUS_DIR/limits_audit.
+
+RETENTION (Jack 2026-12-06: "Yes, add the 60-day retention prune"). After every run --
+a failed one too -- and once a UTC day, the day files more than --keep-days old go
+(default 60; env IMM_LIMITS_AUDIT_KEEP_DAYS; 0 keeps everything; any other value under 7
+counts as 7). Deliberate, never silent: only audit_<YYYY-MM-DD>.jsonl[.gz] in OUT_DIR, by
+the day in its name; before a file goes, a line in OUT_DIR/pruned.jsonl records what it
+held (rows, failed runs, runs with a breach, the breaches confirmed, its first and last row,
+bytes, sha1). OUT_DIR/prune_last.json is the last prune (deleted, kept, oldest kept,
+errors); the daily review reads both. A prune never changes the run's exit code.
+
+usage:
+  python imm_limits_audit.py run [--alert] [--text] [--status-dir D] [--out-dir D] [--json]
+                                 [--keep-days N] [--write-grace-secs S]
+  python imm_limits_audit.py status [--out-dir D]
+  python imm_limits_audit.py prune [--dry-run] [--keep-days N] [--out-dir D]
+exit: 0 clean, 1 a confirmed breach open, 3 a failed run (a read, the check, a crash) or a
+truncated read (prune: a file it could not delete), 4 a crash that couldn't even be recorded.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+import traceback
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+# incentive_mm.STATUS_DIR's default (env IMM_STATUS_DIR overrides, as in the bot)
+LIVE_STATUS_DIR = r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm"
+CLIENT_PREFIX = "imm-"                       # incentive_mm.CLIENT_ORDER_PREFIX + "-"
+# incentive_mm._CRYPTO_ASSETS and _CRYPTO_EVENT_RE (crypto_event_stop.json's reach)
+CRYPTO_ASSETS = ("SOL", "ETH", "BTC", "XRP", "ZEC", "HYPE", "DOGE", "BNB")
+CRYPTO_EVENT_RE = re.compile(r"^KX(" + "|".join(CRYPTO_ASSETS) + r")EVENT$")
+PVD_FILE = "post_vote_dead_books.json"       # incentive_mm.PVD_FILE
+CHEAP_FILE = "cheap_side_books.json"         # incentive_mm.CHEAP_FILE
+HALT_FILE = "HALT"
+UNWIND_ONLY_FILE = "UNWIND_ONLY"
+UNWIND_WAVES_FILE = "UNWIND_ONLY_EXCEPT_WAVES"
+UNWIND_WAVES_ONLY_FILE = "UNWIND_ONLY_WAVES"
+ORDER_PAGE = 1000                            # Kalshi's max (incentive_mm.RESTING_READ_LIMIT)
+ORDER_PAGES = 40                             # incentive_mm.RESTING_READ_PAGES
+POSITION_PAGE = 200                          # incentive_mm.fetch_positions
+POSITION_PAGES = 40
+# a kept rung's band (count_band) holds while the order is younger than the bot's refresh
+# (ORDER_REFRESH_SECS, less jitter) plus this slack for the cycle that renews it
+REFRESH_SLACK_S = 300.0
+# the bot's source, read as text for WAVE UNWIND AT FULL SIZE's knob (never imported)
+BOT_SOURCE = os.path.join(HERE, "incentive_mm.py")
+# WAVE UNWIND AT FULL SIZE's cost line, as the bot's source defines it (2026-12-05: two
+# builds named it ..._COST_C and ..._UNDER_C)
+UNWIND_FULL_RE = re.compile(
+    r'^(WAVE_UNWIND_FULL_\w+)\s*=\s*max\(\s*0(?:\.0)?\s*,\s*_env_float\(\s*"(IMM_WAVE_UNWIND_FULL_\w+)"'
+    r'\s*,\s*([0-9]+(?:\.[0-9]*)?)\s*\)\s*\)', re.M)
+UNWIND_FULL_ASSUMED_C = 50.0     # an unreadable or unrecognised source: assumed on (looser)
+# retention (RETENTION above): the day files, the prune's record and its last run
+KEEP_DAYS = 60
+KEEP_DAYS_FLOOR = 7                # a nonzero keep under this counts as this
+DAY_FILE_RE = re.compile(r"^audit_(\d{4}-\d{2}-\d{2})\.jsonl(\.gz)?$")
+PRUNED_LOG = "pruned.jsonl"        # one line per day file deleted (what it held), or failed
+PRUNE_LAST = "prune_last.json"     # the last prune: deleted, kept, oldest kept, errors
+# WRITE RACE (above): the grace after an entry's size write, the rules it covers, and the
+# entry fields that stamp a size write -- pvd_wave_tune.py writes each one only when it
+# changes sizes (test_imm_limits_audit pins them)
+WRITE_GRACE_S = 120.0
+WRITE_RACE_RULES = ("position_cap", "side_off", "waves_unwind")
+STAMP_DICTS = ("usd_cap", "pace_off", "tpause")      # "since", "released", "why"'s lead stamp
+STAMP_STRS = ("bank", "cheap", "scaled", "scaled_at", "pinned", "unpinned")   # lead stamp
+PRE_DICTS = ("usd_cap", "pace_off")                   # record the sizes they replaced ("pre")
+LEAD_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z)")
+
+# The bot's knobs this audit mirrors: env name -> the bot's own default (incentive_mm.py;
+# test_imm_limits_audit reads that file's source and fails when one moves).
+KNOBS: Dict[str, Optional[str]] = {
+    "IMM_PVD": "1",                          # PVD_ENABLE: == "1"
+    "IMM_PVD_SIZE": "40",                    # PVD_SIZE
+    "IMM_PVD_MAX_POSITION": "40",            # PVD_MAX_POSITION
+    "IMM_PVD_ZERO_OFF": "1",                 # PVD_ZERO_OFF: != "0"
+    "IMM_PVD_NO_LIMITS_OFF": "1",            # PVD_NO_LIMITS_OFF: != "0"
+    "IMM_UNWIND_WAVES_EXEMPT_NEW": "1",      # UNWIND_WAVES_EXEMPT_NEW: != "0"
+    "IMM_UNWIND_WAVES_HELD": "1",            # UNWIND_WAVES_HELD: != "0"
+    "IMM_WAVE_UNWIND_MIN_CONTRACTS": "100",  # WAVE_UNWIND_MIN_CONTRACTS: max(1, x)
+    "IMM_CHEAP_SIDE": "on",                  # CHEAP_MODE: "off" ignores the file
+    "IMM_CHEAP_PX_MAX": "2",                 # CHEAP_PX_MAX: max(1, x)
+    "IMM_CHEAP_PX_MIN": "0.1",               # CHEAP_PX_MIN: min(1, max(0.1, x))
+    "IMM_CHEAP_MAX_SIZE": "200000",          # CHEAP_MAX_SIZE: max(1, x)
+    "IMM_CHEAP_MAX_USD": "200.0",            # CHEAP_MAX_USD
+    "IMM_CRYPTO_EVENT_FAIR": "1",            # CRYPTO_EVENT_FAIR: == "1"
+    "IMM_ENS_EVENTS": "",                    # ENS_EVENTS: a comma list
+    "IMM_LADDER_MODE": "offsets",            # LADDER_MODE (the launcher runs "atref")
+    "IMM_ATREF_COUNT_TOL": "0.2",            # ATREF_COUNT_TOL_FRAC: diff_orders' kept-size band
+    "IMM_ORDER_REFRESH_SECS": "420",         # ORDER_REFRESH_SECS (the launcher runs 1500)
+    "IMM_MARKET_STOP_FILE": None,            # MARKET_STOP_FILE: STATUS_DIR/market_stop.json
+    "IMM_CRYPTO_EVENT_STOP_FILE": None,      # CRYPTO_EVENT_STOP_FILE: .../crypto_event_stop.json
+}
+
+RULES = ("halt", "hand_stop", "unwind_only", "waves_unwind", "past_stop", "skipped_entry",
+         "no_limits", "side_off", "position_cap", "cheap_book")
+RULE_TEXT = {
+    "halt": "HALT is on: nothing may rest",
+    "hand_stop": "stopped by hand (market_stop.json / crypto_event_stop.json): nothing may rest",
+    "unwind_only": "UNWIND_ONLY is on: closes only",
+    "waves_unwind": "UNWIND_ONLY_WAVES covers this wave market: closes only",
+    "past_stop": "its list stop has passed (the stop is its cutoff): closes only",
+    "skipped_entry": "its wave-list entry is one the bot cannot load: it quotes on the plain path",
+    "no_limits": "its wave entry has no bid_max / ask_min (loads OFF both sides): closes only",
+    "side_off": "its wave entry sizes this side 0 (OFF): closes only",
+    "position_cap": "resting + held past the wave entry's position cap",
+    "cheap_book": "past its cheap-side book's side, price or size",
+}
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso_z(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_utc(s: Any) -> Optional[datetime]:
+    """An ISO time as an aware UTC datetime (a naive one is UTC, as in the bot), else None."""
+    s = str(s or "").strip()
+    if not s:
+        return None
+    try:
+        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def series_of(ticker: str) -> str:
+    return str(ticker or "").split("-")[0]
+
+
+# ---------------------------------------------------------------------------------------
+# knobs: the running bot's values
+# ---------------------------------------------------------------------------------------
+
+def _f(v: Optional[str], d: float) -> float:
+    try:
+        x = float(v)
+        return x if math.isfinite(x) else d
+    except (TypeError, ValueError):
+        return d
+
+
+def _i(v: Optional[str], d: int) -> int:
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return d
+
+
+def resolve_knobs(record: Dict[str, str], status_dir: str) -> Dict[str, Any]:
+    """The knob values the audit uses: the bot's record where it set a name, else the
+    bot's default, parsed the way incentive_mm parses each."""
+    def raw(n: str) -> Optional[str]:
+        v = record.get(n)
+        return KNOBS[n] if v is None else v
+
+    k: Dict[str, Any] = {
+        "pvd_enable": (raw("IMM_PVD") or "") == "1",
+        "pvd_size": max(1, _i(raw("IMM_PVD_SIZE"), 40)),
+        "pvd_max_position": _f(raw("IMM_PVD_MAX_POSITION"), 40.0),
+        "zero_off": (raw("IMM_PVD_ZERO_OFF") or "") != "0",
+        "no_limits_off": (raw("IMM_PVD_NO_LIMITS_OFF") or "") != "0",
+        "exempt_new": (raw("IMM_UNWIND_WAVES_EXEMPT_NEW") or "") != "0",
+        "waves_held": (raw("IMM_UNWIND_WAVES_HELD") or "") != "0",
+        "wave_unwind_min": max(1.0, _f(raw("IMM_WAVE_UNWIND_MIN_CONTRACTS"), 100.0)),
+        "cheap_mode": (raw("IMM_CHEAP_SIDE") or "on").strip().lower(),
+        "cheap_px_max": max(1, _i(raw("IMM_CHEAP_PX_MAX"), 2)),
+        "cheap_px_min": min(1.0, max(0.1, _f(raw("IMM_CHEAP_PX_MIN"), 0.1))),
+        "cheap_max_size": max(1, _i(raw("IMM_CHEAP_MAX_SIZE"), 200000)),
+        "cheap_max_usd": _f(raw("IMM_CHEAP_MAX_USD"), 200.0),
+        "crypto_event_fair": (raw("IMM_CRYPTO_EVENT_FAIR") or "") == "1",
+        "ens_series": frozenset(e.strip().split("-")[0]
+                                for e in (raw("IMM_ENS_EVENTS") or "").split(",") if e.strip()),
+        # diff_orders keeps a resting rung (atref ladder) while its size is within this
+        # fraction of the size the bot now wants, until the order's TTL refresh
+        "count_band": (_f(raw("IMM_ATREF_COUNT_TOL"), 0.2)
+                       if (raw("IMM_LADDER_MODE") or "offsets").strip().lower() == "atref" else 0.0),
+        "refresh_secs": _i(raw("IMM_ORDER_REFRESH_SECS"), 420),
+        "market_stop_file": raw("IMM_MARKET_STOP_FILE") or os.path.join(status_dir, "market_stop.json"),
+        "crypto_stop_file": raw("IMM_CRYPTO_EVENT_STOP_FILE") or os.path.join(
+            status_dir, "crypto_event_stop.json"),
+    }
+    return k
+
+
+def bot_knob_record(status_dir: str) -> Tuple[Optional[dict], Dict[str, str]]:
+    """(meta, {IMM_<NAME>: value}) of the running bot's newest LIVE config_history row."""
+    try:
+        import imm_launcher_env
+        return imm_launcher_env.bot_record(status_dir)
+    except Exception as e:  # noqa: BLE001 -- no record: the bot's defaults
+        return {"error": f"{type(e).__name__}: {str(e)[:120]}"}, {}
+
+
+def bot_code_knobs(meta: Optional[dict]) -> Dict[str, str]:
+    """{NAME: value} of the code knobs (config key "code:<NAME>") in the running bot's own
+    config_history row, the one bot_record found (it keeps only the IMM_ env names)."""
+    path, rid = (meta or {}).get("path"), (meta or {}).get("run_id")
+    if not path or not rid:
+        return {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return {}
+    for ln in reversed(lines):
+        if str(rid) not in ln:
+            continue
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get("run_id") != rid:
+            continue
+        c = row.get("config") if isinstance(row.get("config"), dict) else {}
+        return {str(n)[5:]: str(v) for n, v in c.items() if str(n).startswith("code:") and v is not None}
+    return {}
+
+
+def read_bot_source(path: Optional[str] = None) -> Optional[str]:
+    """incentive_mm.py's text (read, never imported); None when it can't be read."""
+    try:
+        with open(path or BOT_SOURCE, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def unwind_full_knob(code: Dict[str, str], record: Dict[str, str],
+                     source: Optional[str]) -> Tuple[float, str]:
+    """(cents, where from): WAVE UNWIND AT FULL SIZE's cost line as the running bot has it;
+    0 = off or not in the bot.
+      1. the bot's config_history row: code:WAVE_UNWIND_FULL_*_C, the value it started with;
+      2. else incentive_mm.py's source: the knob's IMM_ name in the bot's record (the
+         launcher's), else its default;
+      3. else 0: the rule is not in the bot.
+    A source that names the rule in a form this can't read counts as on at 50c (looser:
+    never a false alarm; TestBotSourceDrift fails until the audit is updated)."""
+    for n, v in sorted(code.items()):
+        if n.startswith("WAVE_UNWIND_FULL_") and n.endswith("_C"):
+            return max(0.0, _f(v, 0.0)), f"the running bot's record: code:{n}={v}"
+    if source is None:
+        return UNWIND_FULL_ASSUMED_C, (f"incentive_mm.py unreadable: assumed on at "
+                                       f"{UNWIND_FULL_ASSUMED_C:g}c (looser)")
+    m = UNWIND_FULL_RE.search(source)
+    if m is None:
+        if "WAVE_UNWIND_FULL_" in source:
+            return UNWIND_FULL_ASSUMED_C, (f"incentive_mm.py names WAVE_UNWIND_FULL_ in a form the "
+                                           f"audit can't read: assumed on at {UNWIND_FULL_ASSUMED_C:g}c")
+        return 0.0, "not in the bot (incentive_mm.py has no WAVE_UNWIND_FULL_*_C)"
+    const, env, dflt = m.group(1), m.group(2), float(m.group(3))
+    v = record.get(env)
+    val = max(0.0, dflt if v is None else _f(v, dflt))
+    return val, (f"incentive_mm.py {const}: {env} "
+                 + (f"{v} (the bot's record)" if v is not None else f"unset, default {dflt:g}"))
+
+
+# ---------------------------------------------------------------------------------------
+# the config files, read the way the bot reads them
+# ---------------------------------------------------------------------------------------
+
+class FileReadError(RuntimeError):
+    pass
+
+
+def _load_json(path: str) -> Optional[dict]:
+    """The file's JSON object; None when the file is missing. Raises FileReadError when it
+    is there but unreadable (the bot keeps its last good read then; the audit can't)."""
+    if not os.path.exists(path):
+        return None
+    last: Optional[Exception] = None
+    for _ in range(3):                       # a writer's replace can race the read
+        try:
+            with open(path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError) as e:
+            last = e
+            time.sleep(0.3)
+    raise FileReadError(f"{os.path.basename(path)}: {type(last).__name__}: {str(last)[:160]}")
+
+
+def _lead_ts(v: Any) -> Optional[float]:
+    """The UTC timestamp a stamp string starts with ("2026-12-06T04:46:29Z: ..."), else None."""
+    m = LEAD_TS_RE.match(str(v or "").strip())
+    d = parse_iso_utc(m.group(1)) if m else None
+    return d.timestamp() if d else None
+
+
+def entry_written(raw: dict, file_mtime: Optional[float] = None
+                  ) -> Tuple[Optional[float], Optional[dict]]:
+    """WRITE RACE: (the entry's last size write, the sizes that write replaced or None).
+    The newest of its own stamps (STAMP_DICTS, STAMP_STRS), else the list file's mtime."""
+    best: Optional[float] = None
+    pre: Optional[dict] = None
+    for key in STAMP_DICTS:
+        rec = raw.get(key)
+        if not isinstance(rec, dict):
+            continue
+        for ts in (_lead_ts(rec.get("since")), _lead_ts(rec.get("released")), _lead_ts(rec.get("why"))):
+            if ts is not None and (best is None or ts > best):
+                best = ts
+                p = rec.get("pre") if key in PRE_DICTS and not rec.get("released") else None
+                pre = dict(p) if isinstance(p, dict) and p else None
+    for key in STAMP_STRS:
+        ts = _lead_ts(raw.get(key))
+        if ts is not None and (best is None or ts > best):
+            best, pre = ts, None
+    if best is None:
+        return file_mtime, None
+    return best, pre
+
+
+def _entry_sizes(raw: dict, k: Dict[str, Any], no_limits: bool) -> Dict[str, Any]:
+    """An entry's sizes as load_pvd_markets reads them: size, bsize, asize, off, max_pos."""
+    try:
+        size = max(1, int(raw.get("size") or k["pvd_size"]))
+    except (TypeError, ValueError):
+        size = k["pvd_size"]
+    try:
+        bsize = max(1, int(raw.get("bid_size") or size))
+        asize = max(1, int(raw.get("ask_size") or size))
+    except (TypeError, ValueError):
+        bsize = asize = size
+    off = set()
+    for key, side in (("bid_size", "bid"), ("ask_size", "ask")):
+        v = raw.get(key)
+        try:
+            zero = v is not None and v != "" and int(v) <= 0
+        except (TypeError, ValueError):
+            zero = False
+        if zero:
+            if side == "bid":
+                bsize = 1
+            else:
+                asize = 1
+            if k["zero_off"]:
+                off.add(side)
+    if no_limits:
+        off = {"bid", "ask"}
+    biggest = max(size, bsize, asize)
+    try:
+        max_pos = float(raw.get("max_position") or k["pvd_max_position"] * biggest / k["pvd_size"])
+    except (TypeError, ValueError):
+        max_pos = k["pvd_max_position"] * biggest / k["pvd_size"]
+    return {"size": size, "bsize": bsize, "asize": asize, "off": off, "max_pos": max_pos}
+
+
+def load_wave_list(doc: Optional[dict], k: Dict[str, Any], file_mtime: Optional[float] = None
+                   ) -> Tuple[Dict[str, dict], Dict[str, str]]:
+    """(entries the bot loads, {ticker: why} for entries it skips), as load_pvd_markets.
+    Each entry also carries WRITE RACE's "written" (its last size write; `file_mtime` when
+    it has no stamp) and "pre" (its sizes before that write, when the write recorded them)."""
+    out: Dict[str, dict] = {}
+    skipped: Dict[str, str] = {}
+    if not k["pvd_enable"] or not doc:
+        return out, skipped
+    default_stop = parse_iso_utc(doc.get("stop"))
+    for t, raw in (doc.get("markets") or {}).items():
+        t = str(t).strip()
+        if "-" not in t:
+            continue                         # (not a market ticker: the bot ignores it)
+        if not isinstance(raw, dict):
+            skipped[t] = "entry is not an object"
+            continue
+        stop = parse_iso_utc(raw.get("stop")) or default_stop
+        no_limits = False
+        try:
+            int(raw["bid_max"])
+            int(raw["ask_min"])
+        except (KeyError, TypeError, ValueError):
+            if not k["no_limits_off"]:
+                skipped[t] = "no bid_max / ask_min (IMM_PVD_NO_LIMITS_OFF=0 skips it)"
+                continue
+            no_limits = True
+        if series_of(t) in k["ens_series"]:
+            continue                         # an election night session's: his, not the bot's
+        if stop is None:
+            skipped[t] = "no stop (entry or file)"
+            continue
+        wa = parse_iso_utc(raw.get("wave_added"))
+        written, pre = entry_written(raw, file_mtime)
+        out[t] = dict(_entry_sizes(raw, k, no_limits), stop=stop, no_limits=no_limits,
+                      wave_added=wa.timestamp() if wa else None,
+                      # pvd_side_sizes: the reducing side rests its size + the position
+                      # (flip_through), or max(its size, the position) (flip_to_flat too)
+                      flip=bool(raw.get("flip_through")), to_flat=bool(raw.get("flip_to_flat")),
+                      written=written,
+                      pre=_entry_sizes(dict(raw, **pre), k, no_limits) if pre else None)
+    return out, skipped
+
+
+def cheap_px(v: Any, k: Dict[str, Any]) -> Optional[float]:
+    """incentive_mm.cheap_px: a whole cent 1..CHEAP_PX_MAX, or 0.1-0.9c on the 0.1c grid."""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(x):
+        return None
+    if abs(x - round(x)) < 1e-9:
+        w = int(round(x))
+        return float(w) if 1 <= w <= k["cheap_px_max"] else None
+    n = round(x * 10)
+    if abs(x * 10 - n) > 1e-6 or not k["cheap_px_min"] - 1e-9 <= x < 1.0:
+        return None
+    return round(n / 10.0, 1)
+
+
+def load_cheap(doc: Optional[dict], k: Dict[str, Any]) -> Tuple[Dict[str, dict], Dict[str, str]]:
+    """(cheap-side books the bot loads, {ticker: why} for the ones it skips), as
+    load_cheap_entries."""
+    out: Dict[str, dict] = {}
+    bad: Dict[str, str] = {}
+    if not k["pvd_enable"] or not doc or k["cheap_mode"] == "off":
+        return out, bad
+    default_stop = parse_iso_utc(doc.get("stop"))
+    for t, raw in (doc.get("markets") or {}).items():
+        t = str(t).strip()
+        if not isinstance(raw, dict) or "-" not in t:
+            continue
+        stop = parse_iso_utc(raw.get("stop")) or default_stop
+        side = str(raw.get("side") or "").strip().lower()
+        px = cheap_px(raw.get("px"), k)
+        try:
+            size = int(raw.get("size"))
+        except (TypeError, ValueError):
+            size = 0
+        if stop is None or side not in ("yes", "no") or px is None \
+                or not 1 <= size <= k["cheap_max_size"] or size * px / 100.0 > k["cheap_max_usd"] + 1e-9:
+            bad[t] = f"side {side or '-'}, px {raw.get('px')}, size {size}, stop {raw.get('stop')}"
+            continue
+        if series_of(t) in k["ens_series"]:
+            continue
+        out[t] = {"stop": stop, "side": side, "px": px, "size": size}
+    return out, bad
+
+
+def load_stops(doc: Optional[dict], now_ts: float) -> Dict[str, str]:
+    """{ticker: why} for every stop whose "until" is ahead (incentive_mm._stop_file_reason)."""
+    out: Dict[str, str] = {}
+    for t, e in ((doc or {}).get("tickers") or {}).items():
+        if not isinstance(e, dict):
+            continue
+        until = parse_iso_utc(e.get("until"))
+        if until is not None and until.timestamp() > now_ts:
+            out[str(t)] = str(e.get("why") or "stopped")[:120]
+    return out
+
+
+def read_config(status_dir: str, k: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+    """Every file the rules read, as one snapshot. Raises FileReadError."""
+    sd = status_dir
+    sw = {}
+    for name in (HALT_FILE, UNWIND_ONLY_FILE, UNWIND_WAVES_FILE, UNWIND_WAVES_ONLY_FILE):
+        p = os.path.join(sd, name)
+        try:
+            sw[name] = os.path.getmtime(p)
+        except OSError:
+            sw[name] = None
+    pvd_path = os.path.join(sd, PVD_FILE)
+    try:                                     # (before the read: WRITE RACE's fallback stamp)
+        pvd_mtime: Optional[float] = os.path.getmtime(pvd_path)
+    except OSError:
+        pvd_mtime = None
+    waves, skipped = load_wave_list(_load_json(pvd_path), k, file_mtime=pvd_mtime)
+    cheap, cheap_bad = load_cheap(_load_json(os.path.join(sd, CHEAP_FILE)), k)
+    for t in list(cheap):                    # a ticker on both lists keeps its wave entry
+        if t in waves:
+            cheap.pop(t)
+    now_ts = now.timestamp()
+    stops = load_stops(_load_json(k["market_stop_file"]), now_ts)
+    cstops = {t: w for t, w in load_stops(_load_json(k["crypto_stop_file"]), now_ts).items()
+              if k["crypto_event_fair"] and CRYPTO_EVENT_RE.match(series_of(t))}
+    return {"switches": sw, "waves": waves, "skipped": skipped, "cheap": cheap,
+            "cheap_bad": cheap_bad, "stops": stops, "crypto_stops": cstops}
+
+
+# ---------------------------------------------------------------------------------------
+# Kalshi: the IMM's resting orders and the account's positions (read-only)
+# ---------------------------------------------------------------------------------------
+
+Getter = Callable[[str, Dict[str, Any]], Any]
+
+
+class KalshiReadFailed(RuntimeError):
+    pass
+
+
+def kalshi_getter() -> Getter:
+    """kalshi_reads' signed GET (the IMM's key, paced); a failure raises."""
+    import kalshi_reads
+
+    def get(path: str, params: Dict[str, Any]) -> Any:
+        return kalshi_reads.kalshi_get(path, params, prefer="signed")
+    return get
+
+
+def with_deadline(get: Getter, secs: float, clock: Callable[[], float] = time.monotonic) -> Getter:
+    """`get`, refusing any call once `secs` have passed. A hung Kalshi (one signed GET can
+    take ~80 s: 3 tries of 5 s connect + 20 s read) is then a FAILED run the audit records
+    and counts toward the blind alert, never a run the task scheduler kills with nothing
+    written."""
+    end = clock() + secs
+
+    def g(path: str, params: Dict[str, Any]) -> Any:
+        if clock() > end:
+            raise TimeoutError(f"run deadline: {secs:g} s passed before GET {path}")
+        return get(path, params)
+    return g
+
+
+def _cents(v: Any) -> Optional[float]:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x * 100.0 if math.isfinite(x) else None
+
+
+def parse_order(o: dict) -> Optional[dict]:
+    """A resting order as {ticker, side: bid|ask, yes_c (exact YES cents), n (remaining),
+    id, created}; None when its side or price can't be read (incentive_mm.order_yes_book_cents,
+    exact instead of bucketed, and order_remaining)."""
+    side = o.get("book_side")
+    if side not in ("bid", "ask"):
+        s, a = o.get("side"), o.get("action")
+        if s not in ("yes", "no") or a not in ("buy", "sell"):
+            return None
+        side = "bid" if (s == "yes") == (a == "buy") else "ask"
+    yes_c: Optional[float] = None
+    for key in ("price_dollars", "yes_price_dollars"):
+        if o.get(key) is not None:
+            yes_c = _cents(o.get(key))
+            break
+    if yes_c is None and o.get("yes_price") is not None:
+        yes_c = _f(o.get("yes_price"), float("nan"))
+    if yes_c is None and o.get("no_price_dollars") is not None:
+        c = _cents(o.get("no_price_dollars"))
+        yes_c = None if c is None else 100.0 - c
+    if yes_c is None and o.get("no_price") is not None:
+        yes_c = 100.0 - _f(o.get("no_price"), float("nan"))
+    if yes_c is None or not math.isfinite(yes_c):
+        return None
+    n = 0.0
+    # (the V2 read carries the _fp strings; the bots' client copies them to the legacy names)
+    for key in ("remaining_count", "remaining_count_fp", "count", "initial_count_fp"):
+        if o.get(key) is not None:
+            try:
+                n = float(o.get(key))
+                break
+            except (TypeError, ValueError):
+                pass
+    return {"ticker": str(o.get("ticker") or ""), "side": side, "yes_c": round(yes_c, 4), "n": n,
+            "id": str(o.get("order_id") or ""), "created": str(o.get("created_time") or "")}
+
+
+def read_orders(get: Getter, pages: int = ORDER_PAGES) -> Tuple[List[dict], bool, int]:
+    """(the IMM's resting orders parsed, truncated?, orders it couldn't parse): every
+    resting order on the account with the IMM's client prefix, 1,000 a page."""
+    out: List[dict] = []
+    bad = 0
+    cursor = None
+    truncated = False
+    for i in range(pages):
+        p: Dict[str, Any] = {"status": "resting", "limit": ORDER_PAGE}
+        if cursor:
+            p["cursor"] = cursor
+        js = get("/portfolio/orders", p) or {}
+        batch = js.get("orders") or []
+        for o in batch:
+            if o.get("status") not in (None, "resting"):
+                continue
+            if not str(o.get("client_order_id") or "").startswith(CLIENT_PREFIX):
+                continue
+            po = parse_order(o)
+            if po is None or not po["ticker"]:
+                bad += 1
+                continue
+            if po["n"] > 1e-9:
+                out.append(po)
+        cursor = js.get("cursor")
+        if not cursor or not batch:
+            break
+        if i == pages - 1:
+            truncated = True
+    return out, truncated, bad
+
+
+def read_positions(get: Getter, pages: int = POSITION_PAGES) -> Tuple[Dict[str, float], bool]:
+    """({ticker: signed YES position}, truncated?): the account's unsettled positions."""
+    out: Dict[str, float] = {}
+    cursor = None
+    truncated = False
+    for i in range(pages):
+        p: Dict[str, Any] = {"limit": POSITION_PAGE, "settlement_status": "unsettled"}
+        if cursor:
+            p["cursor"] = cursor
+        js = get("/portfolio/positions", p) or {}
+        rows = js.get("market_positions") or js.get("positions") or []
+        for r in rows:
+            v = r.get("position")
+            if v is None:
+                v = r.get("position_fp")
+            try:
+                x = float(v)
+            except (TypeError, ValueError):
+                continue
+            if r.get("ticker") and abs(x) > 1e-9:
+                out[str(r["ticker"])] = x
+        cursor = js.get("cursor")
+        if not cursor or not rows:
+            break
+        if i == pages - 1:
+            truncated = True
+    return out, truncated
+
+
+# ---------------------------------------------------------------------------------------
+# the rules
+# ---------------------------------------------------------------------------------------
+
+def _orders_brief(os_: List[dict], limit: int = 4) -> str:
+    os_ = sorted(os_, key=lambda o: (-o["n"], o["yes_c"]))
+    s = ", ".join(f"{o['n']:g}@{o['yes_c']:g}c" for o in os_[:limit])
+    return s + (f" +{len(os_) - limit} more" if len(os_) > limit else "")
+
+
+def _finding(rule: str, t: str, side: str, os_: List[dict], pos: float, detail: str,
+             **extra: Any) -> dict:
+    f = {"key": f"{rule}|{t}|{side}", "rule": rule, "ticker": t, "side": side,
+         "orders": len(os_), "resting": round(sum(o["n"] for o in os_), 4),
+         "prices": sorted({o["yes_c"] for o in os_}), "pos": round(pos, 4),
+         "detail": detail, "ids": [o["id"] for o in os_][:5],
+         "oldest": min((o["created"] for o in os_ if o["created"]), default="")}
+    f.update(extra)
+    return f
+
+
+def _no_band(os_: List[dict]) -> float:
+    return 0.0
+
+
+def closes_only(rule: str, t: str, bids: List[dict], asks: List[dict], pos: float, tol: float,
+                band: Callable[[List[dict]], float] = _no_band,
+                sides: Iterable[str] = ("bid", "ask"), why: str = "",
+                allow: Optional[Dict[str, float]] = None, allow_why: str = "") -> List[dict]:
+    """Breaches of "closes only" on `sides`: the side that reduces the position may rest
+    up to the position (+ tol, + the kept-rung band while young) in all -- or, where
+    `allow` names that side (WAVE UNWIND AT FULL SIZE), up to the larger of the position
+    and allow[side]; the other side, and either side while flat, nothing."""
+    out = []
+    for side in sides:
+        os_ = bids if side == "bid" else asks
+        n = sum(o["n"] for o in os_)
+        if n <= 1e-9:
+            continue
+        reduces = (side == "ask" and pos > 0) or (side == "bid" and pos < 0)
+        bound = abs(pos)
+        if reduces and allow and side in allow:
+            bound = max(bound, float(allow[side]))
+        if not reduces:
+            out.append(_finding(rule, t, side, os_, pos,
+                                f"{RULE_TEXT[rule]}{why}; {n:g} resting on the {side} "
+                                f"({_orders_brief(os_)}) "
+                                + ("while flat" if abs(pos) < 1e-9 else
+                                   f"adds to a {'long' if pos > 0 else 'short'} {abs(pos):g}")))
+        elif n > bound * (1.0 + band(os_)) + tol:
+            out.append(_finding(rule, t, side, os_, pos,
+                                f"{RULE_TEXT[rule]}{why}; {n:g} resting on the {side} "
+                                f"({_orders_brief(os_)}) closes {abs(pos):g} and goes "
+                                f"{n - abs(pos):g} past flat"
+                                + (f", past the {bound:g} {allow_why}" if bound > abs(pos) else "")))
+    return out
+
+
+def unwind_full_allow(w: dict, k: Dict[str, Any], pos: float, bids: List[dict],
+                      asks: List[dict], bot_wide: bool) -> Tuple[Optional[Dict[str, float]], str]:
+    """WAVE UNWIND AT FULL SIZE (wave_unwind_full_quotes / _wave_unwind_full_ok, Jack
+    2026-12-05): ({reducing side: the most it may rest}, why) for a live wave entry under
+    the waves' switch, else (None, ""). It applies when the bot's cost line is on, bot-wide
+    UNWIND ONLY is not (`bot_wide`), the side is not OFF, and every order on the side
+    costs under the line (a bid's YES price, an ask's 100 - YES). The most: the side's
+    size as pvd_side_sizes gives it (flip_through: + the position; flip_to_flat: max(size,
+    position)); the caller keeps the position as the floor."""
+    c = float(k.get("unwind_full_c") or 0.0)
+    if c <= 0 or bot_wide or abs(pos) < 1:
+        return None, ""
+    red = "ask" if pos > 0 else "bid"
+    os_ = asks if red == "ask" else bids
+    if not os_ or red in w["off"]:
+        return None, ""
+
+    def cost(o: dict) -> float:
+        return o["yes_c"] if red == "bid" else 100.0 - o["yes_c"]
+    if any(not cost(o) < c - 1e-9 for o in os_):
+        return None, ""
+    s = int(w["bsize"] if red == "bid" else w["asize"])
+    if w.get("flip"):
+        s = max(s, int(abs(pos))) if w.get("to_flat") else s + int(abs(pos))
+    return {red: float(s)}, f"its full size (wave unwind at full size: costs under {c:g}c)"
+
+
+def write_races(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any],
+                by_t: Dict[str, Dict[str, List[dict]]], positions: Dict[str, float],
+                breaches: List[dict], tol: float, grace: float) -> Tuple[List[dict], List[dict]]:
+    """WRITE RACE: (the breaches that stand, the write_race warnings). A size finding on a
+    live wave entry is a race while the run is under `grace` seconds after the entry's last
+    size write, every order on its side was placed at or before that write, and -- where
+    the write recorded the sizes it replaced -- the finding clears at those sizes."""
+    now_ts = now.timestamp()
+    keep: List[dict] = []
+    races: List[dict] = []
+    at_pre: Dict[str, set] = {}
+    for f in breaches:
+        t, side = f["ticker"], f["side"]
+        w = cfg["waves"].get(t) or {}
+        wts = w.get("written")
+        if (grace <= 0 or f["rule"] not in WRITE_RACE_RULES or side not in ("bid", "ask")
+                or wts is None or not 0 <= now_ts - wts < grace):
+            keep.append(f)
+            continue
+        os_ = by_t[t][side]
+        made = [parse_iso_utc(o.get("created")) for o in os_]
+        if not os_ or any(d is None or d.timestamp() > wts for d in made):
+            keep.append(f)                   # an order placed after the write still breaches
+            continue
+        if w.get("pre") is not None:
+            if t not in at_pre:
+                was = dict(w, **w["pre"])
+                was.update(pre=None, written=None)
+                b0, _, _ = evaluate(now, dict(cfg, waves={t: was}), k,
+                                    by_t[t]["bid"] + by_t[t]["ask"], positions, tol=tol)
+                at_pre[t] = {x["key"] for x in b0}
+            if f["key"] in at_pre[t]:
+                keep.append(f)               # it breaches at the sizes the write replaced too
+                continue
+        races.append(dict(f, key="write_race|" + f["key"], rule="write_race", race_rule=f["rule"],
+                          written=iso_z(wts),
+                          detail=(f"{f['detail']} -- its sizes were rewritten at {iso_z(wts)}, "
+                                  f"{now_ts - wts:.0f} s before this run, after every order on "
+                                  f"the side: the bot had not had its cycle yet")))
+    return keep, races
+
+
+def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List[dict],
+             positions: Dict[str, float], tol: float = 1.0,
+             write_grace: float = 0.0) -> Tuple[List[dict], List[dict], dict]:
+    """(breaches, warnings, coverage) for one snapshot. Pure: no I/O. `write_grace` > 0
+    turns WRITE RACE on (run() passes --write-grace-secs)."""
+    now_ts = now.timestamp()
+    sw = cfg["switches"]
+    halt = sw.get(HALT_FILE) is not None
+    uo = sw.get(UNWIND_ONLY_FILE) is not None
+    uo_except = uo and sw.get(UNWIND_WAVES_FILE) is not None
+    uow_since = sw.get(UNWIND_WAVES_ONLY_FILE)
+    uow = uow_since is not None
+    waves, cheap = cfg["waves"], cfg["cheap"]
+    cb = float(k.get("count_band") or 0.0)
+    young_s = float(k.get("refresh_secs") or 420) + REFRESH_SLACK_S
+
+    def band(os_: List[dict]) -> float:
+        """THE KEPT-RUNG BAND (diff_orders): the bot keeps a resting rung while its size is
+        within ATREF_COUNT_TOL of the size it now wants -- a list that cuts a side leaves the
+        old, bigger order up to its TTL refresh (ORDER_REFRESH_SECS). So while every order
+        on the side is younger than that (+ REFRESH_SLACK_S), a size bound stretches by the
+        band; an older one is held to the bound itself."""
+        if cb <= 0 or not os_:
+            return 0.0
+        for o in os_:
+            d = parse_iso_utc(o.get("created"))
+            if d is None or now_ts - d.timestamp() > young_s:
+                return 0.0
+        return cb
+
+    by_t: Dict[str, Dict[str, List[dict]]] = defaultdict(lambda: {"bid": [], "ask": []})
+    for o in orders:
+        by_t[o["ticker"]][o["side"]].append(o)
+
+    breaches: List[dict] = []
+    warns: List[dict] = []
+    checked = unchecked = 0
+    unchecked_n = 0.0
+    for t, sides in sorted(by_t.items()):
+        bids, asks = sides["bid"], sides["ask"]
+        pos = float(positions.get(t, 0.0))
+        allo = bids + asks
+        hit: List[dict] = []
+        # HALT (incentive_mm: the cycle's HALT_FILE check cancels all and returns)
+        if halt:
+            hit.append(_finding("halt", t, "*", allo, pos, f"{RULE_TEXT['halt']}; {len(allo)} "
+                                f"order(s) resting ({_orders_brief(allo)})"))
+        # HAND STOPS (market_stopped -> cancel_market_orders; crypto_event_gate's stop)
+        why = cfg["stops"].get(t) or cfg["crypto_stops"].get(t)
+        if why:
+            hit.append(_finding("hand_stop", t, "*", allo, pos, f"{RULE_TEXT['hand_stop']} "
+                                f"({why}); {len(allo)} order(s) resting ({_orders_brief(allo)})"))
+        w = waves.get(t)
+        c = cheap.get(t) if w is None else None
+        w_live = w is not None and now_ts < w["stop"].timestamp()
+        c_live = c is not None and now_ts < c["stop"].timestamp()
+        # UNWIND ONLY (_unwinds: unwind_only and not (EXCEPT_WAVES and a live wave entry))
+        if uo and not (uo_except and w_live):
+            hit += closes_only("unwind_only", t, bids, asks, pos, tol, band=band)
+        # WAVES UNWIND ONLY (_waves_switch_covers)
+        if uow and w_live:
+            newer = k["exempt_new"] and w["wave_added"] is not None and w["wave_added"] > uow_since
+            covered = (not newer) or (k["waves_held"] and abs(pos) >= k["wave_unwind_min"])
+            if covered:
+                # WAVE UNWIND AT FULL SIZE: the reducing side may rest its full size
+                allow, allow_why = unwind_full_allow(w, k, pos, bids, asks, uo and not uo_except)
+                hit += closes_only("waves_unwind", t, bids, asks, pos, tol, band=band, why=(
+                    f" (held {abs(pos):g} >= {k['wave_unwind_min']:g})" if newer else
+                    " (its wave was listed before the switch)"), allow=allow, allow_why=allow_why)
+        if t in cfg["skipped"] and t not in cheap:
+            hit.append(_finding("skipped_entry", t, "*", allo, pos,
+                                f"{RULE_TEXT['skipped_entry']} ({cfg['skipped'][t]}); "
+                                f"{len(allo)} order(s) resting ({_orders_brief(allo)})"))
+        if w is not None and not w_live:
+            # PAST ITS STOP: the list stop caps the cutoff of every listed market (the
+            # cutoff code reads PVD_MARKETS, stop passed or not); only the held-wave unwind
+            # (a close) rests past it
+            hit += closes_only("past_stop", t, bids, asks, pos, tol, band=band,
+                               why=f" ({w['stop']:%Y-%m-%d %H:%MZ})")
+        elif w_live:
+            if w["no_limits"]:
+                hit += closes_only("no_limits", t, bids, asks, pos, tol, band=band)
+            else:
+                hit += closes_only("side_off", t, bids, asks, pos, tol, band=band, sides=sorted(w["off"]))
+            # POSITION CAP (the quote loop's pvd room: long to bid_size x k, short to
+            # ask_size x k)
+            kk = w["max_pos"] / max(w["size"], w["bsize"], w["asize"], 1)
+            for side, os_, cap, held in (("bid", bids, w["bsize"] * kk, pos),
+                                         ("ask", asks, w["asize"] * kk, -pos)):
+                if not os_ or side in w["off"]:
+                    continue                 # (an OFF side: side_off judged it)
+                n = sum(o["n"] for o in os_)
+                post = held + n
+                b = band(os_)
+                allowed = cap + max(0.0, cap - held) * b
+                if post <= allowed + tol:
+                    continue
+                hit.append(_finding("position_cap", t, side, os_, pos,
+                                    f"{RULE_TEXT['position_cap']}: {'long' if side == 'bid' else 'short'} "
+                                    f"after fills {post:g} > cap {cap:g} ({side} size "
+                                    f"{w['bsize'] if side == 'bid' else w['asize']} x {kk:g})"
+                                    + (f", {allowed:g} with the kept-rung band" if b else "")
+                                    + f"; {n:g} resting ({_orders_brief(os_)}), held {pos:g}",
+                                    cap=round(cap, 4), post=round(post, 4)))
+            for side, cap, held in (("bid", w["bsize"] * kk, pos), ("ask", w["asize"] * kk, -pos)):
+                # (an OFF side's cap is the 1-lot floor that keeps it from adding: holding past
+                # it is how every side turned off with a position looks)
+                if held > cap + tol and side not in w["off"]:
+                    warns.append({"key": f"held_over_cap|{t}|{side}", "rule": "held_over_cap",
+                                  "ticker": t, "side": side, "pos": round(pos, 4),
+                                  "detail": f"held {'long' if side == 'bid' else 'short'} "
+                                            f"{held:g} past the entry's cap {cap:g}"})
+        if c is not None and not c_live:
+            hit += closes_only("past_stop", t, bids, asks, pos, tol, band=band,
+                               why=f" (cheap-side book, {c['stop']:%Y-%m-%d %H:%MZ})")
+        elif c_live:
+            # (cheap_side_quote) the rung on its own side only; the side's position cap is its size
+            own = "bid" if c["side"] == "yes" else "ask"
+            other = "ask" if own == "bid" else "bid"
+            os_ = bids if own == "bid" else asks
+            held = max(0.0, pos) if own == "bid" else max(0.0, -pos)
+            px = c["px"]
+
+            def cost(o: dict) -> float:     # the cheap side's own cents: YES bid, or NO bid
+                return o["yes_c"] if own == "bid" else 100.0 - o["yes_c"]
+            if px < 1.0 - 1e-9:
+                # a SUB-PENNY px rests at px or under it
+                bad_px = [o for o in os_ if cost(o) > px + 1e-6]
+                px_rule = f"at most {px:g}c"
+            else:
+                # a WHOLE-CENT px rests at px or under -- or, on a sub-penny book, up inside its
+                # own cent, under px + 1c (A WHOLE-CENT px ON A SUB-PENNY BOOK, Jack 2026-11-15)
+                bad_px = [o for o in os_ if cost(o) >= px + 1.0 - 1e-6]
+                px_rule = f"under {px + 1:g}c (its {px:g}c, or up inside that cent on a sub-penny book)"
+            if bad_px:
+                hit.append(_finding("cheap_book", t, own, bad_px, pos,
+                                    f"{RULE_TEXT['cheap_book']}: its {c['side'].upper()} rung may "
+                                    f"cost {px_rule}; resting {_orders_brief(bad_px)}"))
+            n = sum(o["n"] for o in os_)
+            if os_:
+                # contracts: held + resting <= size; up inside its cent it keeps the entry's
+                # dollars too: (held + resting) x price <= size x px
+                top = max(cost(o) for o in os_)
+                cap_n = float(c["size"]) if top <= px + 1e-6 else min(float(c["size"]), c["size"] * px / top)
+                if held + n > cap_n + max(0.0, cap_n - held) * band(os_) + tol:
+                    hit.append(_finding("cheap_book", t, own + "_size", os_, pos,
+                                        f"{RULE_TEXT['cheap_book']}: held {held:g} + resting {n:g} > "
+                                        + (f"its size {c['size']}" if top <= px + 1e-6 else
+                                           f"{cap_n:.0f} (its ${c['size'] * px / 100:,.2f} at {top:g}c)"),
+                                        cap=round(cap_n, 2), post=round(held + n, 4)))
+            hit += closes_only("cheap_book", t, bids, asks, pos, tol, band=band, sides=(other,),
+                               why=" (the other side of a cheap-side book)")
+        if w is None and c is None and t not in cfg["skipped"]:
+            unchecked += 1
+            unchecked_n += sum(o["n"] for o in allo)
+            # (still under HALT / hand stops / UNWIND_ONLY above)
+        else:
+            checked += 1
+        breaches += hit
+    if write_grace > 0 and breaches:
+        breaches, races = write_races(now, cfg, k, by_t, positions, breaches, tol, write_grace)
+        warns += races
+    cover = {"tickers": len(by_t), "listed": checked, "plain_path": unchecked,
+             "plain_path_contracts": round(unchecked_n, 2),
+             "orders": len(orders)}
+    return breaches, warns, cover
+
+
+# ---------------------------------------------------------------------------------------
+# state, confirmation, output
+# ---------------------------------------------------------------------------------------
+
+def load_state(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            s = json.load(fh)
+        if isinstance(s, dict) and isinstance(s.get("open"), dict):
+            return s
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "open": {}, "fail_streak": 0}
+
+
+def write_json_atomic(path: str, obj: Any) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=1, sort_keys=True)
+    try:
+        from replace_retry import replace_retry
+        replace_retry(tmp, path)
+    except ImportError:
+        os.replace(tmp, path)
+
+
+def advance(state: dict, breaches: List[dict], now_ts: float, confirm_runs: int,
+            confirm_secs: float) -> Tuple[List[dict], List[dict], List[dict]]:
+    """Move the open set to this run's breaches. Returns (confirmed open, newly confirmed,
+    cleared records)."""
+    prev = state.get("open") or {}
+    cur: Dict[str, dict] = {}
+    newly: List[dict] = []
+    for b in breaches:
+        rec = dict(prev.get(b["key"]) or {"first_seen": now_ts, "runs": 0})
+        rec["runs"] = int(rec.get("runs", 0)) + 1
+        rec["last_seen"] = now_ts
+        for f in ("rule", "ticker", "side", "detail", "orders", "resting", "pos", "prices",
+                  "ids", "oldest"):
+            rec[f] = b.get(f)
+        if not rec.get("confirmed_at") and rec["runs"] >= confirm_runs \
+                and now_ts - float(rec["first_seen"]) >= confirm_secs:
+            rec["confirmed_at"] = now_ts
+            newly.append(dict(rec, key=b["key"]))
+        cur[b["key"]] = rec
+    cleared = [dict(r, key=key, cleared_at=now_ts) for key, r in prev.items() if key not in cur]
+    state["open"] = cur
+    confirmed = [dict(r, key=key) for key, r in cur.items() if r.get("confirmed_at")]
+    return confirmed, newly, cleared
+
+
+def _count(rows: Iterable[dict]) -> Dict[str, int]:
+    c: Dict[str, int] = defaultdict(int)
+    for r in rows:
+        c[r["rule"]] += 1
+    return dict(sorted(c.items()))
+
+
+def alert_text(newly: List[dict], open_confirmed: List[dict]) -> Tuple[str, str, str]:
+    """(text <= 900 chars, subject, body) for newly confirmed breaches."""
+    tk = sorted({r["ticker"] for r in newly})
+    by = _count(newly)
+    head = (f"IMM LIMITS: {len(newly)} breach{'es' if len(newly) != 1 else ''} confirmed on "
+            f"{len(tk)} market{'s' if len(tk) != 1 else ''} ("
+            + ", ".join(f"{r} {n}" for r, n in by.items()) + ")")
+    text = head
+    for r in sorted(newly, key=lambda r: (-float(r.get("resting") or 0), r["ticker"]))[:10]:
+        ln = f"\n{r['ticker']} {r['side']}: {r['rule']}, {float(r.get('resting') or 0):g} resting"
+        if len(text) + len(ln) > 880:
+            break
+        text += ln
+    subject = head[:150]
+    body = [head, "",
+            "The independent limits audit (imm_limits_audit.py: read-only, outside the bot) saw "
+            "these on two runs in a row. Each line: the rule, what rests, the position, since when.", ""]
+    for r in sorted(newly, key=lambda r: (r["rule"], r["ticker"], r["side"])):
+        body.append(f"- {r['ticker']} [{r['side']}] {r['rule']}: {r['detail']} "
+                    f"(first seen {iso_z(float(r['first_seen']))}, oldest order "
+                    f"{r.get('oldest') or '?'})")
+    others = [r for r in open_confirmed if r["key"] not in {n['key'] for n in newly}]
+    if others:
+        body += ["", f"Still open from earlier alerts: {len(others)} ("
+                 + ", ".join(sorted({r['ticker'] for r in others})[:15]) + ")"]
+    body += ["", "Rules: python imm_limits_audit.py --help. State: "
+             "run-logs/incentive-mm/limits_audit/state.json; every run: audit_<day>.jsonl.",
+             "Nothing was cancelled or changed: the audit only reads."]
+    return text, subject, "\n".join(body)
+
+
+def send_alert(text: str, subject: str, body: str, do_text: bool) -> int:
+    """Email (always) and text (with --text), as wave_alert.send: the inbox is the sending
+    Gmail (ALERT_EMAIL_FROM), so no address is in the code."""
+    rc = 0
+    if do_text:
+        p = subprocess.run([sys.executable, os.path.join(HERE, "sms_alert.py"), "--long", text],
+                           capture_output=True, text=True)
+        print(f"text: {(p.stdout or p.stderr).strip()[:200]} (exit {p.returncode})")
+        rc = p.returncode if p.returncode not in (0, 2) else 0      # 2 = capped: fine
+    env = dict(os.environ, ALERT_EMAIL_TO=os.environ.get("ALERT_EMAIL_FROM", ""))
+    p = subprocess.run([sys.executable, os.path.join(HERE, "send_alert_email.py"), subject, body],
+                       capture_output=True, text=True, env=env)
+    print(f"email: {(p.stdout or p.stderr).strip()[:200]} (exit {p.returncode})")
+    return rc or p.returncode
+
+
+def run(args: argparse.Namespace, get: Optional[Getter] = None,
+        now: Optional[datetime] = None,
+        sender: Callable[[str, str, str, bool], int] = send_alert) -> int:
+    now = now or utc_now()
+    now_ts = now.timestamp()
+    sd = args.status_dir
+    od = args.out_dir or os.path.join(sd, "limits_audit")
+    state_path = os.path.join(od, "state.json")
+    state = load_state(state_path)
+    meta, record = bot_knob_record(sd)
+    k = resolve_knobs(record, sd)
+    # WAVE UNWIND AT FULL SIZE's cost line, as the running bot has it
+    k["unwind_full_c"], k["unwind_full_how"] = unwind_full_knob(
+        bot_code_knobs(meta), record, read_bot_source())
+    row: Dict[str, Any] = {"ts": iso_z(now_ts), "ok": False, "err": None,
+                           "bot_config": (meta or {}).get("run_id"),
+                           "knobs_set": {n: record[n] for n in sorted(KNOBS) if n in record},
+                           "unwind_full": {"c": k["unwind_full_c"], "how": k["unwind_full_how"]}}
+    err = None
+    truncated = False
+    stage = "read"
+    try:
+        cfg = read_config(sd, k, now)
+        get = with_deadline(get or kalshi_getter(), args.deadline_secs)
+        orders, t1, unparsed = read_orders(get)
+        positions, t2 = read_positions(get)
+        truncated = t1 or t2
+        stage = "check"
+        breaches, warns, cover = evaluate(now, cfg, k, orders, positions, tol=args.tol,
+                                          write_grace=args.write_grace_secs)
+    except Exception as e:  # noqa: BLE001 -- a read or the check failed: say so, keep the open set
+        err = f"{stage}: {type(e).__name__}: {str(e)[:300]}"
+    if err is not None:
+        return _fail_run(args, od, state, now, row, err, sender)
+    confirmed, newly, cleared = advance(state, breaches, now_ts, args.confirm_runs, args.confirm_secs)
+    if truncated:       # checked, but only part of the book: persisting, it alerts as blind
+        _count_failure(args, state, row, "read truncated: past the page cap, part of the book "
+                       "unchecked", sender)
+    else:
+        state["fail_streak"] = 0
+        state["blind_alerted"] = False
+        state["last_ok"] = row["ts"]
+    state["last_run"] = row["ts"]
+    sw = {n: (iso_z(v) if v else None) for n, v in cfg["switches"].items()}
+    row.update(ok=not truncated, truncated=truncated, unparsed=unparsed, cover=cover, switches=sw,
+               positions=len(positions), listed={"waves": len(cfg["waves"]), "cheap": len(cfg["cheap"]),
+                                                 "skipped": len(cfg["skipped"]),
+                                                 "cheap_bad": len(cfg["cheap_bad"])},
+               stops={"market": len(cfg["stops"]), "crypto": len(cfg["crypto_stops"])},
+               breaches=len(breaches), by_rule=_count(breaches), confirmed=len(confirmed),
+               new_confirmed=[r["key"] for r in newly], cleared=[r["key"] for r in cleared][:200],
+               findings=breaches[:args.max_rows], warns=warns[:50], warn_count=len(warns),
+               warn_rules=_count(warns), write_grace=args.write_grace_secs)
+    alerted = 0
+    if newly and args.alert:
+        text, subject, body = alert_text(newly, confirmed)
+        alerted = sender(text, subject, body, args.text) or 0
+        for r in newly:
+            if alerted:     # the email failed: not marked sent, so the next run confirms and sends again
+                state["open"][r["key"]].pop("confirmed_at", None)
+            else:
+                state["open"][r["key"]]["alerted_at"] = now_ts
+        row["alert_rc"] = alerted
+    write_json_atomic(state_path, state)
+    _append_row(od, now, row)
+    try:            # the console is cosmetic: the row and the state are already written
+        if args.json:
+            print(json.dumps(row, indent=1, sort_keys=True, default=str))
+        else:
+            print(f"{row['ts']} orders {cover['orders']} on {cover['tickers']} markets "
+                  f"({cover['listed']} listed checked, {cover['plain_path']} plain path); positions "
+                  f"{len(positions)}; switches on: "
+                  + (", ".join(n for n, v in cfg["switches"].items() if v) or "none")
+                  + (" ; READ TRUNCATED" if truncated else ""))
+            print(f"  breaches {len(breaches)} {_count(breaches) or ''}; confirmed {len(confirmed)} "
+                  f"(new {len(newly)}); cleared {len(cleared)}; warnings {len(warns)} "
+                  f"{_count(warns) or ''}")
+            print("  wave unwind at full size: "
+                  + (f"under {k['unwind_full_c']:g}c" if k["unwind_full_c"] > 0 else "off")
+                  + f" ({k['unwind_full_how']})")
+            for b in breaches[:40]:
+                st = state["open"].get(b["key"], {})
+                tag = "CONFIRMED" if st.get("confirmed_at") else "flagged"
+                print(f"  {tag:9s} {b['ticker']} [{b['side']}] {b['rule']}: {b['detail']}")
+            if len(breaches) > 40:
+                print(f"  ... {len(breaches) - 40} more (the day's jsonl has {args.max_rows})")
+            for w in warns[:10]:
+                print(f"  warn      {w['ticker']} [{w['side']}] {w['rule']}: {w['detail']}")
+    except Exception as e:  # noqa: BLE001
+        print(f"console output failed: {type(e).__name__}: {e}", file=sys.stderr)
+    if truncated:
+        return 3
+    return 1 if confirmed else 0
+
+
+def _count_failure(args: argparse.Namespace, state: dict, row: dict, err: str,
+                   sender: Callable[[str, str, str, bool], int]) -> None:
+    """One more run in a row that could not check the whole book. At --blind-runs in a row
+    it emails once; an email that failed is sent again on the next such run."""
+    state["fail_streak"] = int(state.get("fail_streak", 0)) + 1
+    row.update(err=err, fail_streak=state["fail_streak"])
+    if args.alert and state["fail_streak"] >= args.blind_runs and not state.get("blind_alerted"):
+        rc = sender(f"IMM LIMITS AUDIT BLIND: {state['fail_streak']} runs failed in a row: {err[:200]}",
+                    "IMM limits audit blind: runs failing",
+                    f"The independent limits audit has failed {state['fail_streak']} runs in a row "
+                    f"(every {args.every_min:g} min). Last error:\n{err}\n\nUntil it checks again "
+                    "nothing outside the bot checks its limits.", args.text) or 0
+        row["blind_alert_rc"] = rc
+        state["blind_alerted"] = not rc
+
+
+def _fail_run(args: argparse.Namespace, od: str, state: dict, now: datetime, row: dict, err: str,
+              sender: Callable[[str, str, str, bool], int]) -> int:
+    """A run that could not finish its check: counted (_count_failure), recorded, exit 3."""
+    _count_failure(args, state, row, err, sender)
+    state["last_run"] = row["ts"]
+    write_json_atomic(os.path.join(od, "state.json"), state)
+    _append_row(od, now, row)
+    print(f"{row['ts']} RUN FAILED ({state['fail_streak']} in a row): {err}")
+    return 3
+
+
+def record_crash(args: argparse.Namespace, e: BaseException) -> int:
+    """main()'s net: a crash anywhere in run() is a failed run too, so a broken audit still
+    reaches the blind alert instead of dying quietly every 5 minutes. 4 if even this fails."""
+    try:
+        now = utc_now()
+        od = args.out_dir or os.path.join(args.status_dir, "limits_audit")
+        state = load_state(os.path.join(od, "state.json"))
+        row: Dict[str, Any] = {"ts": iso_z(now.timestamp()), "ok": False, "err": None}
+        return _fail_run(args, od, state, now, row, f"crash: {type(e).__name__}: {str(e)[:300]}",
+                         send_alert)
+    except Exception:  # noqa: BLE001 -- the task's exit code and its log carry it
+        traceback.print_exc()
+        return 4
+
+
+def _append_row(od: str, now: datetime, row: dict) -> None:
+    os.makedirs(od, exist_ok=True)
+    with open(os.path.join(od, f"audit_{now:%Y-%m-%d}.jsonl"), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, sort_keys=True, default=str) + "\n")
+
+
+# ---------------------------------------------------------------------------------------
+# retention: the once-a-day prune (RETENTION in the docstring)
+# ---------------------------------------------------------------------------------------
+
+def keep_days_default() -> int:
+    try:
+        return int(os.environ.get("IMM_LIMITS_AUDIT_KEEP_DAYS", KEEP_DAYS))
+    except ValueError:
+        return KEEP_DAYS
+
+
+def write_grace_default() -> float:
+    """WRITE RACE's grace: env IMM_LIMITS_AUDIT_WRITE_GRACE_SECS, else WRITE_GRACE_S; 0 is off."""
+    try:
+        v = float(os.environ.get("IMM_LIMITS_AUDIT_WRITE_GRACE_SECS", WRITE_GRACE_S))
+    except ValueError:
+        return WRITE_GRACE_S
+    return max(0.0, v) if math.isfinite(v) else WRITE_GRACE_S
+
+
+def effective_keep(keep_days: int) -> int:
+    """0 (or less) keeps everything; any other value is at least KEEP_DAYS_FLOOR, so the
+    review's read of the prior ET day, and a rerun of the last days, always finds its rows."""
+    return 0 if keep_days <= 0 else max(int(keep_days), KEEP_DAYS_FLOOR)
+
+
+def day_summary(path: str) -> Dict[str, Any]:
+    """What a day file held, for the line that records its deletion."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    data = gzip.decompress(raw) if path.endswith(".gz") else raw
+    rows = failed = breach_runs = 0
+    first = last = None
+    confirmed: List[str] = []
+    for line in data.decode("utf-8", "replace").splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        rows += 1
+        first = first or r.get("ts")
+        last = r.get("ts") or last
+        failed += 0 if r.get("ok") else 1
+        breach_runs += 1 if r.get("breaches") else 0
+        confirmed += [k for k in r.get("new_confirmed") or [] if k not in confirmed]
+    return {"bytes": len(raw), "sha1": hashlib.sha1(raw).hexdigest(), "rows": rows, "failed": failed,
+            "breach_runs": breach_runs, "confirmed": confirmed[:20], "confirmed_n": len(confirmed),
+            "first": first, "last": last}
+
+
+def _append_jsonl(path: str, obj: dict) -> None:
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, sort_keys=True, default=str) + "\n")
+
+
+def prune(od: str, keep_days: int, now: datetime, force: bool = False,
+          dry_run: bool = False) -> Dict[str, Any]:
+    """Delete the day files dated before today (UTC) - keep_days, once a UTC day (force:
+    again). Each file's line goes into pruned.jsonl BEFORE the file goes; a file that can't
+    be deleted gets a "delete FAILED" line and stays. dry_run writes and deletes nothing.
+    prune_last.json gets the run's record; nothing else in OUT_DIR is ever touched."""
+    keep = effective_keep(keep_days)
+    today = now.astimezone(timezone.utc).date()
+    last_path = os.path.join(od, PRUNE_LAST)
+    if not force and not dry_run:
+        try:
+            with open(last_path, encoding="utf-8") as fh:
+                if (json.load(fh) or {}).get("day") == today.isoformat():
+                    return {"skipped": True, "day": today.isoformat()}
+        except (OSError, ValueError, AttributeError):
+            pass
+    cutoff = today - timedelta(days=keep) if keep else None
+    out: Dict[str, Any] = {"day": today.isoformat(), "at": iso_z(now.timestamp()), "keep_days": keep,
+                           "cutoff": cutoff.isoformat() if cutoff else None, "dry_run": dry_run,
+                           "deleted": [], "bytes": 0, "errors": []}
+    days: List[Tuple[date, str]] = []
+    for name in (sorted(os.listdir(od)) if os.path.isdir(od) else []):
+        m = DAY_FILE_RE.match(name)
+        if not m:
+            continue
+        try:
+            days.append((date.fromisoformat(m.group(1)), name))
+        except ValueError:
+            continue
+    log = os.path.join(od, PRUNED_LOG)
+    for d, name in days:
+        if cutoff is None or d >= cutoff:
+            continue
+        path = os.path.join(od, name)
+        try:
+            line = dict(day_summary(path), file=name, day=d.isoformat(), at=out["at"],
+                        keep_days=keep, cutoff=cutoff.isoformat(), action="delete")
+            if not dry_run:
+                _append_jsonl(log, line)            # the record first: never a silent delete
+                os.remove(path)
+            out["deleted"].append(name)
+            out["bytes"] += line["bytes"]
+        except Exception as e:  # noqa: BLE001 -- recorded; the file stays
+            err = f"{name}: {type(e).__name__}: {str(e)[:200]}"
+            out["errors"].append(err)
+            if not dry_run:
+                try:
+                    _append_jsonl(log, {"at": out["at"], "file": name, "action": "delete FAILED",
+                                        "err": err})
+                except Exception:  # noqa: BLE001 -- prune_last.json still carries it
+                    pass
+    kept = [d for d, n in days if n not in out["deleted"]]
+    out["kept"] = len(kept)
+    out["oldest_kept"] = min(kept).isoformat() if kept else None
+    if not dry_run:
+        write_json_atomic(last_path, out)
+    return out
+
+
+def prune_after_run(args: argparse.Namespace) -> None:
+    """main() calls it after every run, a failed or crashed one too. It never changes the
+    run's exit code; one that fails says so in the task log (stderr), and the review sees
+    prune_last.json go stale."""
+    try:
+        od = args.out_dir or os.path.join(args.status_dir, "limits_audit")
+        r = prune(od, args.keep_days, utc_now())
+        if r.get("deleted") or r.get("errors"):
+            print(f"prune: {len(r['deleted'])} day file(s) past {r['keep_days']} days deleted "
+                  f"({r['bytes']:,} bytes)" + (f"; FAILED: {r['errors']}" if r["errors"] else ""))
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+
+
+def prune_cmd(args: argparse.Namespace) -> int:
+    od = args.out_dir or os.path.join(args.status_dir, "limits_audit")
+    r = prune(od, args.keep_days, utc_now(), force=True, dry_run=args.dry_run)
+    verb = "would delete" if args.dry_run else "deleted"
+    print(f"keep {r['keep_days'] or 'everything'} days (cutoff {r['cutoff']}): {verb} {len(r['deleted'])} "
+          f"day file(s), {r['bytes']:,} bytes; kept {r['kept']}, oldest {r['oldest_kept']}")
+    for n in r["deleted"]:
+        print(f"  {verb} {n}")
+    for e in r["errors"]:
+        print(f"  FAILED {e}")
+    return 3 if r["errors"] else 0
+
+
+def status(args: argparse.Namespace) -> int:
+    od = args.out_dir or os.path.join(args.status_dir, "limits_audit")
+    s = load_state(os.path.join(od, "state.json"))
+    op = s.get("open") or {}
+    conf = [dict(r, key=k) for k, r in op.items() if r.get("confirmed_at")]
+    print(f"last run {s.get('last_run')}, last ok {s.get('last_ok')}, failures in a row "
+          f"{s.get('fail_streak', 0)}; open {len(op)} (confirmed {len(conf)})")
+    for r in sorted(op.values(), key=lambda r: (r.get("rule") or "", r.get("ticker") or "")):
+        print(f"  {'CONFIRMED' if r.get('confirmed_at') else 'flagged':9s} {r.get('ticker')} "
+              f"[{r.get('side')}] {r.get('rule')} since {iso_z(float(r['first_seen']))}, "
+              f"{r.get('runs')} runs: {r.get('detail')}")
+    return 1 if conf else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("run", "status", "prune"):
+        p = sub.add_parser(name)
+        p.add_argument("--status-dir", default=os.environ.get("IMM_STATUS_DIR", LIVE_STATUS_DIR))
+        p.add_argument("--out-dir", default=None, help="default STATUS_DIR/limits_audit")
+        if name in ("run", "prune"):
+            p.add_argument("--keep-days", type=int, default=keep_days_default(),
+                           help=f"day files kept (default {KEEP_DAYS}, env IMM_LIMITS_AUDIT_KEEP_DAYS); 0 keeps all")
+        if name == "prune":
+            p.add_argument("--dry-run", action="store_true", help="list what would go; write nothing")
+        if name == "run":
+            p.add_argument("--alert", action="store_true", help="email newly confirmed breaches")
+            p.add_argument("--text", action="store_true", help="text them too (sms_alert.py --long)")
+            p.add_argument("--confirm-runs", type=int, default=2)
+            p.add_argument("--confirm-secs", type=float, default=120.0)
+            p.add_argument("--tol", type=float, default=1.0, help="contracts of slack on every size check")
+            p.add_argument("--blind-runs", type=int, default=6, help="failed runs in a row that alert")
+            p.add_argument("--every-min", type=float, default=5.0, help="the schedule, for the blind alert's text")
+            p.add_argument("--deadline-secs", type=float, default=150.0,
+                           help="no Kalshi read starts after this; past it the run fails (and counts)")
+            p.add_argument("--max-rows", type=int, default=300, help="findings kept per jsonl row")
+            p.add_argument("--write-grace-secs", type=float, default=write_grace_default(),
+                           help=f"WRITE RACE: seconds after an entry's size write (default "
+                                f"{WRITE_GRACE_S:g}, env IMM_LIMITS_AUDIT_WRITE_GRACE_SECS); 0 is off")
+            p.add_argument("--json", action="store_true")
+    return ap
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.cmd == "status":
+        return status(args)
+    if args.cmd == "prune":
+        return prune_cmd(args)
+    try:
+        rc = run(args)
+    except Exception as e:  # noqa: BLE001 -- never die silently: a crash is a failed run
+        traceback.print_exc()
+        rc = record_crash(args, e)
+    prune_after_run(args)          # once a UTC day; never changes rc
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
