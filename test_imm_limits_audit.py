@@ -1128,7 +1128,10 @@ class TestBotSourceDrift(unittest.TestCase):
             self.has(f'os.path.join(STATUS_DIR, "{n}")')
         self.has('os.path.join(STATUS_DIR, "market_stop.json")')
         self.has('os.path.join(STATUS_DIR, "crypto_event_stop.json")')
-        self.has(r'"IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")')
+        # the primary's default; a mirror instance adds "-<letter>" (THE MIRROR, 2026-12-05,
+        # MIRROR_RUNBOOK.md) -- this audit reads the primary's dir and account only
+        self.has(r'"IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm"')
+        self.has('+ ("" if INSTANCE == imm_sibling.PRIMARY else f"-{INSTANCE}"))')
 
     def test_rules_restated(self):
         for s in (

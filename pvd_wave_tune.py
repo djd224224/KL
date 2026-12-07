@@ -444,6 +444,10 @@ def main() -> int:
                     help="N: in a two-leg D/R event, when one leg holds >= N contracts (Kalshi position), the "
                          "other leg's side that makes the same bet rests 0 -- off: the bot rests only an order that closes a "
                          "position there (long YES on D -> R's ask; short -> R's bid)")
+    ap.add_argument("--twin-skip", default="",
+                    help="T1,T2 (tickers or series): the twin block leaves these markets alone -- each quotes "
+                         "both sides whatever its twin holds (Jack 2026-12-06: \"KXPRESSTATE-NC-28-R should quote "
+                         "even though its sibling has fills\")")
     ap.add_argument("--side-cap", action="append", default=[],
                     help="SERIES:C:N -- a side of SERIES whose fill ties up >= C c a contract rests N "
                          "(0 = off: the bot rests only an order that closes a position, 1b58188)")
@@ -682,6 +686,11 @@ def main() -> int:
     # TWIN BLOCK: the account's positions (Kalshi, so fills from before any dashboard's
     # history count) and the two-leg D/R events on the list
     acct_pos, twin_of = {}, {}
+    # TWIN SKIP (Jack 2026-12-06: "KXPRESSTATE-NC-28-R should quote even though its sibling has fills"):
+    # NC-D short 300 held NC-R's bid at 0; quoting its ask alone NC-R paced $0.35 and the pace-off took it
+    # off for the week. A market (or series) named here keeps both sides whatever its twin holds.
+    twin_skip = {x_.strip() for x_ in str(a.twin_skip or "").split(",") if x_.strip()}
+    twin_skipped: set = set()
     if a.twin_block:
         try:
             from kalshi_reads import kalshi_get_all
@@ -769,7 +778,10 @@ def main() -> int:
             # the twin leg holds the same bet: block that side here -- 0, OFF (Jack
             # 2026-11-08: "why even have a probe?"; it was a 1-lot, which the sweeps
             # took; the bot rests only an order that closes a position there, 1b58188)
-            if a.twin_block and acct_pos is not None and t in twin_of:
+            if a.twin_block and acct_pos is not None and t in twin_of and (t in twin_skip or t.split("-")[0] in twin_skip):
+                if abs(acct_pos.get(twin_of[t], 0.0)) >= a.twin_block:
+                    twin_skipped.add(t)             # (TWIN SKIP) it would have blocked a side here
+            elif a.twin_block and acct_pos is not None and t in twin_of:
                 p_tw = acct_pos.get(twin_of[t], 0.0)
                 if p_tw >= a.twin_block:
                     out["ask_size"], capwhy["ask_size"] = 0, f"twin {twin_of[t].rsplit('-', 1)[1]} long {p_tw:.0f}"
@@ -1732,6 +1744,9 @@ def main() -> int:
                     f"{a.reanchor_step}c a run, held on a {a.reanchor_jump}c+ jump): {n_anch} re-anchored, "
                     f"{n_capped} capped or held, "
                     f"{n_traded} traded (guard follows the trade), {missed} missed by the read")
+        if twin_skip:
+            msg += (f"; twin skip ({','.join(sorted(twin_skip))}): {len(twin_skipped)} market(s) quote both sides "
+                    f"though their twin holds {a.twin_block:g}+" + (f" ({', '.join(sorted(twin_skipped))})" if twin_skipped else ""))
         if a.cost_mult:
             msg += ("; cost multiple (--cost-mult "
                     + ", ".join(f"{s_}:{k_.split('_')[0]}:<={c_:g}c:x{m_:g}" for (s_, k_), (c_, m_) in sorted(cmults.items()))
