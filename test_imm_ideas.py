@@ -436,6 +436,47 @@ class TestStops(unittest.TestCase):
         self.assertEqual(ii._stop_keyword("(?!.*PARTYCOMBO$).*CPI.*", "KXCPIYOY"), "CPI")
         self.assertEqual(ii._stop_keyword("KX[A-Z0-9]+HEADCOUNT", "KXMETAHEADCOUNT"), "HEADCOUNT")
 
+    def test_a_run_of_quotes_is_read_whole(self):
+        # 12/06 (Jack: "Yes, fix it"): only the quote right after "Jack DATE:" was read, so
+        # the review offered KXEIACRUDEW, which his second quote had stopped on 11/19
+        self.assertEqual(ii.jack_quotes('x (Jack 2026-11-19: "a", then "b"; 2026-11-20: "c" -> "d", on "e")'),
+                         [("2026-11-19", "a", 0), ("2026-11-19", "b", 1), ("2026-11-20", "c", 2),
+                          ("2026-11-20", "d", 3)])                     # "e" is what he answered: not read
+        self.assertEqual(ii.jack_quotes('x (Jack 2026-11-19: "a" -- the commit\'s "b")'), [("2026-11-19", "a", 0)])
+        self.assertEqual(ii.jack_quotes("no quote here"), [])
+
+    def test_a_later_quote_stops_the_series_it_means(self):
+        runs = [
+            ("2d23c19", "2026-11-18", 'imm: an S&P 500 fair for KXINXEVENT on the FX event gate; KXEIACRUDEW out of '
+                                      'the graduate family (Jack 2026-11-19: "Build a fair, then list", "dont quote, '
+                                      'realtime pickoff risk?")'),
+            ("ec7b262", "2026-12-02", 'imm: KXONIONACT cut -- the Onion Futures Act repeal ladder is blocked as an exact '
+                                      'series (Jack 2026-12-02: "why is KXONIONACT-30JAN01 quoting", then "Yes, take '
+                                      'it off")'),
+            ("01ecb6b", "2026-11-26", 'imm: named events -- KX30YMORTW-26DEC03 and KXNBAFRANCHISECOST-31DEC26LV quote '
+                                      'at x3, out two days before their end (12/01 16:59Z; 00:00 ET 12/30) (Jack '
+                                      '2026-11-26: "quote KX30YMORTW-26DEC03 at 3x", "stop 2 days before end (so '
+                                      '12/1)", "same for KXNBAFRANCHISECOST-31DEC26LV")'),
+            ("89b956f", "2026-11-01", 'imm: KXTOKENUSE leads hold at any share (Jack 2026-11-01: "Yes, hold always", '
+                                      'on "Stop fighting, and hold leads at any share?")'),
+            ("aaaa001", "2026-11-20", 'imm: KXFOO and KXBAR (Jack 2026-11-20: "keep KXFOO", "stop KXBAR")'),
+            ("aaaa002", "2026-11-24", 'imm: KXZED off (Jack 2026-11-23: "keep KXZED for now"; 2026-11-24: "stop it")'),
+        ]
+        d = ii.stop_decision("KXEIACRUDEW", None, runs)
+        self.assertEqual((d["sha"], d["said"], d["quote"], d["how"]),
+                         ("2d23c19", "2026-11-19", "dont quote, realtime pickoff risk?", "names it"))
+        self.assertIsNone(ii.stop_decision("KXINXEVENT", None, runs))   # "Build a fair, then list" was its quote
+        self.assertEqual(ii.stop_decision("KXONIONACT", None, runs)["quote"], "Yes, take it off")
+        self.assertIsNone(ii.stop_decision("KX30YMORTW", None, runs))   # one event's exit, not the series'
+        self.assertIsNone(ii.stop_decision("KXNBAFRANCHISECOST", None, runs))
+        self.assertIsNone(ii.stop_decision("KXTOKENUSE", None, runs))   # the question he answered is not his word
+        self.assertEqual(ii.stop_decision("KXBAR", None, runs)["quote"], "stop KXBAR")
+        self.assertIsNone(ii.stop_decision("KXFOO", None, runs))        # the later quote names another market
+        d = ii.stop_decision("KXZED", None, runs)
+        self.assertEqual((d["said"], d["quote"]), ("2026-11-24", "stop it"))
+        # the first quote of a run still speaks for every series the subject names (CPI above)
+        self.assertEqual(ii.stop_decision("KXCPICOREYOY", "CPI", COMMITS + runs)["sha"], "4a2d4eb")
+
     def test_stop_facts(self):
         with mock.patch.object(ii, "bot_block_patterns", return_value=(["(?!.*PARTYCOMBO$).*CPI.*"], None)), \
                 mock.patch.object(ii, "git_subjects", return_value=(COMMITS, None)), \
