@@ -1576,6 +1576,129 @@ def _round_row(a: dict, keys=("rew", "pnl", "net", "fills", "cts", "rest")) -> d
     return out
 
 
+# Fills by OUR book side (R-261130-06). The pack showed losses by family, series and
+# market, and fill edge and mark-outs by family, never our bid against our ask, so a
+# one-sided leak (11/30: a Vercel series that lost only on its bids) took a hand script
+# over weeks of fills each time. Under the persistent losers (section 2, 30 days) and the
+# flagged events (section 2b, 7 days): each side's fills valued to date, the mid band
+# (fills at 25-75c) apart. one_sided: one side carries SIDE_ONE_SIDED of the loss on
+# SIDE_ONE_SIDED_CTS+ contracts of its own. IMM_REVIEW_SIDE_SPLIT=0 turns it off.
+SIDE_SERIES_DAYS = 30
+SIDE_EVENT_DAYS = 7
+SIDE_ONE_SIDED = 0.8
+SIDE_ONE_SIDED_CTS = 300.0
+SIDE_MID = (25.0, 75.0)          # the mid band, by fill price in cents
+
+
+def side_split_on() -> bool:
+    return os.environ.get("IMM_REVIEW_SIDE_SPLIT", "1") != "0"
+
+
+def _markets_meta() -> dict:
+    global _META
+    if _META is None:
+        _META = _load_json(os.path.join(CACHE_DIR, "markets_meta.json"), {}) or {}
+    return _META
+
+
+def fills_by_side(keys: Iterable[str], by: str, day: date, days: int, now: Optional[float] = None) -> dict:
+    """Our fills on `keys` (series when by is "series", else events) over the
+    `days` ET days to `day`, split by OUR book side -- bid: we bought YES, ask:
+    we sold it -- each valued to date: the settlement, else the bot's newest
+    held mark, else the market record's value (imm_quoted_windows.now_values,
+    the dashboard's order), d * (value - price) * contracts. Taker and pad
+    fills are left out as the mark-outs leave them out, and counted apart; a
+    fill with no value now is counted apart too. MEASURED.
+    {"days", "from", "to", "keys": {key: {"bid": side, "ask": side, "apart",
+    "unvalued_cts", "loss_share", "one_sided"}}}; a key with no fill is absent."""
+    import imm_quoted_windows as qw
+    want = set(keys or ())
+    lo = day - timedelta(days=days - 1)
+    out: dict = {"days": days, "from": lo.isoformat(), "to": day.isoformat(), "keys": {}}
+    if not want:
+        return out
+    now = time.time() if now is None else float(now)
+    t0, t1 = et_bounds(lo)[0], et_bounds(day)[1]
+
+    def key(t: str) -> str:
+        return series_of(t) if by == "series" else event_of(t)
+
+    fills = [f for f in qw.load_fills(STATUS_DIR, t0, t1) if key(f["t"]) in want]
+    if not fills:
+        return out
+    held, _at = qw.latest_held_marks(STATUS_DIR, now)
+    vals = qw.now_values({f["t"] for f in fills}, qw.load_settlements(STATUS_DIR, t0, max(t1, now)), held,
+                         _markets_meta())
+
+    def side() -> dict:
+        return {"fills": 0, "cts": 0.0, "usd": 0.0, "mid_cts": 0.0, "mid_usd": 0.0}
+
+    acc: Dict[str, dict] = {}
+    for f in fills:
+        x = acc.setdefault(key(f["t"]), {"bid": side(), "ask": side(), "apart": {"fills": 0, "cts": 0.0},
+                                         "unvalued_cts": 0.0})
+        if f["taker"] or f["pad"]:
+            x["apart"]["fills"] += 1
+            x["apart"]["cts"] += f["n"]
+            continue
+        v = vals.get(f["t"])
+        if v is None:
+            x["unvalued_cts"] += f["n"]
+            continue
+        d = 1.0 if f["side"] == "bid" else -1.0
+        mt = d * (v[0] - f["px"]) * f["n"] / 100.0
+        s = x[f["side"]]
+        s["fills"] += 1
+        s["cts"] += f["n"]
+        s["usd"] += mt
+        if SIDE_MID[0] <= f["px"] <= SIDE_MID[1]:
+            s["mid_cts"] += f["n"]
+            s["mid_usd"] += mt
+    for x in acc.values():
+        for sd in ("bid", "ask"):
+            s = x[sd]
+            s["c"] = cpc(s["usd"], s["cts"])
+            for k in ("cts", "mid_cts"):
+                s[k] = round(s[k], 1)
+            for k in ("usd", "mid_usd"):
+                s[k] = round(s[k], 2)
+        x["apart"]["cts"] = round(x["apart"]["cts"], 1)
+        x["unvalued_cts"] = round(x["unvalued_cts"], 1)
+        loss = {sd: max(0.0, -x[sd]["usd"]) for sd in ("bid", "ask")}
+        tot = loss["bid"] + loss["ask"]
+        top = max(("bid", "ask"), key=lambda sd: loss[sd])
+        x["loss_share"] = round(loss[top] / tot, 3) if tot > 0 else None
+        x["one_sided"] = (top if tot > 0 and loss[top] / tot >= SIDE_ONE_SIDED
+                          and x[top]["cts"] >= SIDE_ONE_SIDED_CTS else None)
+    out["keys"] = acc
+    return out
+
+
+def _side_text(k: str, x: Optional[dict]) -> str:
+    """One key's line under a table: each side's contracts, $ to date, c a
+    contract and its mid band; what was left apart; ONE-SIDED in bold."""
+    if not x:
+        return f"- {k}: no fills in the window"
+
+    def one(lab: str, s: dict) -> str:
+        if not s.get("cts"):
+            return f"{lab} none"
+        return (f"{lab} {s['cts']:,.0f} ct {usd(s['usd'])} ({_c(s.get('c'))}; mid band {s['mid_cts']:,.0f} ct "
+                f"{usd(s['mid_usd'])})")
+
+    ap = x.get("apart") or {}
+    extra = []
+    if ap.get("fills"):
+        extra.append(f"{ap['fills']} taker/pad fill(s), {ap['cts']:,.0f} ct, left out")
+    if x.get("unvalued_cts"):
+        extra.append(f"{x['unvalued_cts']:,.0f} ct with no value now, left out")
+    sd = x.get("one_sided")
+    return (f"- {k}: " + one("bids", x["bid"]) + "; " + one("asks", x["ask"])
+            + ("; " + "; ".join(extra) if extra else "")
+            + (f". **ONE-SIDED: the {sd}s carry {_f(x.get('loss_share')) * 100:.0f}% of the loss**" if sd else "")
+            + ".")
+
+
 def sec_attribution(day: date) -> dict:
     iso = day.isoformat()
     days = [d for d in archive_days() if d <= iso]
@@ -1616,7 +1739,7 @@ def sec_attribution(day: date) -> dict:
     losers.sort(key=lambda x: x[1]["net"])
     winners = sorted(((s, a) for s, a in ser30.items() if a["net"] > 0),
                      key=lambda x: -x[1]["net"])[:10]
-    return {
+    out = {
         "families": families,
         "worst_events": [{"event": e, **_round_row(a)} for e, a in worst_ev],
         "best_events": [{"event": e, **_round_row(a)} for e, a in best_ev],
@@ -1638,6 +1761,16 @@ def sec_attribution(day: date) -> dict:
                            for s, a in winners],
         "windows": {"d7_from": win7[0] if win7 else None, "d30_from": win30[0] if win30 else None},
     }
+    # the persistent losers' fills by our own book side (R-261130-06)
+    if side_split_on() and out["persistent_losers"]:
+        try:
+            ss = fills_by_side([r["series"] for r in out["persistent_losers"]], "series", day, SIDE_SERIES_DAYS)
+            out["side_split"] = {k: ss[k] for k in ("days", "from", "to")}
+            for r in out["persistent_losers"]:
+                r["sides"] = ss["keys"].get(r["series"])
+        except Exception as e:  # noqa: BLE001 -- a line of its own, never the section
+            out["side_split"] = {"error": f"{type(e).__name__}: {e}"}
+    return out
 
 
 EXIT_TOP = 25          # the exit book's rows in the pack, the largest losses first
@@ -1850,6 +1983,16 @@ def sec_concentration(day: date) -> dict:
     # inside a paying program, then by money at cost
     flagged.sort(key=lambda x: (not x.get("end_flag"), not x["paying"], not any("%" in w for w in x["flag"]),
                                 -x["cost"]))
+    # the shown events' fills by our own book side over a week (R-261130-06)
+    side = None
+    if side_split_on() and flagged:
+        try:
+            ss = fills_by_side([x["event"] for x in flagged[:CONC_SHOW]], "event", day, SIDE_EVENT_DAYS)
+            side = {k: ss[k] for k in ("days", "from", "to")}
+            for x in flagged[:CONC_SHOW]:
+                x["sides"] = ss["keys"].get(x["event"])
+        except Exception as e:  # noqa: BLE001 -- a line of its own, never the section
+            side = {"error": f"{type(e).__name__}: {e}"}
     fam: Dict[str, dict] = {}
     for x in flagged:
         a = fam.setdefault(x["family"], {"events": 0, "net": 0.0, "cost": 0.0, "unrealized": 0.0})
@@ -1865,7 +2008,7 @@ def sec_concentration(day: date) -> dict:
             "one_way": sum(1 for x in rows if any("%" in w for w in x["flag"])),
             "flagged": len(flagged), "by_family": dict(sorted(fam.items(), key=lambda kv: kv[1]["unrealized"])),
             "into_end": sum(1 for x in flagged if x.get("end_flag")), "programs_error": prog_err,
-            "rows": flagged[:CONC_SHOW]}
+            "side_split": side, "rows": flagged[:CONC_SHOW]}
 
 
 def _ev_concentration(ev: dict, a) -> None:
@@ -1906,6 +2049,7 @@ def _ev_concentration(ev: dict, a) -> None:
         a(f"| {x['event']} | {'yes' if x['paying'] else 'no'} | {left} | {ended} | {x['net']:+,.0f} | "
           f"{x['gross']:,.0f} | {x['strikes']} | {usd0(x['cost'], False)} | {usd(x['unrealized'])} | "
           f"{x['bought']:,.0f} / {x['sold']:,.0f} | {', '.join(x['flag'])} |")
+    _ev_side_split(cc.get("side_split"), [(x["event"], x.get("sides")) for x in rows], a)
 
 
 def _conc_program_cells(p: Optional[dict]) -> Tuple[str, str]:
@@ -10406,6 +10550,7 @@ def _ev_attribution(ev: dict, a) -> None:
             for r in at["persistent_losers"]:
                 a(f"- {r['series']} ({r['family']}): 30d {usd(r['net30'])} (rew {usd(r['rew30'])}, trading "
                   f"{usd(r['pnl30'])}), 7d {usd(r['net7'])}, mark-out {_c(r.get('mt_c30'))}")
+            _ev_side_split(at.get("side_split"), [(r["series"], r.get("sides")) for r in at["persistent_losers"]], a)
         if at.get("top_series_30d"):
             a("\nTop series 30d: " + ", ".join(f"{r['series']} {usd0(r['net30'])}" for r in at["top_series_30d"]))
     ex = ev.get("exits") or {}
@@ -10435,6 +10580,22 @@ def _ev_attribution(ev: dict, a) -> None:
                         else ("none closed" if x.get("managed") else "riding (no orders)"))
                 a(f"| {x['ticker']} | {_f(x['pos']):+,.0f} | {_cents(x.get('avg_c'))} | {_cents(x.get('mark_c'))} | "
                   f"{usd(x.get('unrealized'))} | {_f(x.get('closed_day')):,.0f} | {flat} |")
+
+
+def _ev_side_split(ss: Optional[dict], rows: List[Tuple[str, Optional[dict]]], a) -> None:
+    """The side-split lines under a table (fills_by_side): nothing when it is off."""
+    if not ss:
+        return
+    if ss.get("error"):
+        a(f"Fills by our book side: FAILED ({ss['error']}).")
+        return
+    a(f"Fills by our book side, {ss.get('from')} to {ss.get('to')} ({_ns_span(ss.get('days'))}) [M] (R-261130-06): "
+      "bids bought YES, asks sold it; each fill valued to date (the settlement, else the bot's newest mark, else "
+      f"the market's value); the mid band is fills at {SIDE_MID[0]:g}-{SIDE_MID[1]:g}c; taker and pad fills left "
+      f"out as the mark-outs leave them. ONE-SIDED: one side carries {SIDE_ONE_SIDED:.0%}+ of the loss on "
+      f"{SIDE_ONE_SIDED_CTS:,.0f}+ contracts, a leak to name by its side.")
+    for k, x in rows:
+        a(_side_text(k, x))
 
 
 def _cents(v) -> str:

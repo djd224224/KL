@@ -3537,6 +3537,98 @@ class ConcentrationTests(Base):
                          ("ValueError: bad list", 0, ["past 1,000 net", "100% sold"]))
 
 
+class SideSplitTests(Base):
+    """R-261130-06: the pack split losses by family, series and market, never by our bid against
+    our ask, so a one-sided leak took a hand script each time. A fixture whose bids lose and asks earn."""
+    NOW = datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc).timestamp()
+
+    def book(self):
+        for i in range(8):                        # two persistent losers in the day archive
+            self.archive(DAY - timedelta(days=i), {"KXMOON-26-A": _row(rew=1, pnl=-10),
+                                                   "KXTWO-26-A": _row(rew=1, pnl=-5)})
+        early = DAY - timedelta(days=10)
+        fills = [  # (day, hour, ticker, side, price, contracts, taker, pad)
+            (DAY, 10, "KXMOON-26-A", "bid", 60.0, 400.0, False, False),      # settled NO: -$240, mid band
+            (DAY, 11, "KXMOON-26-B", "ask", 30.0, 200.0, False, False),      # held at 20c: +$20, mid band
+            (DAY, 12, "KXMOON-26-A", "bid", 70.0, 50.0, True, False),        # a taker: left out
+            (DAY, 12, "KXMOON-26-B", "ask", 30.0, 10.0, False, True),        # a pad: left out
+            (DAY, 13, "KXMOON-26-C", "bid", 10.0, 25.0, False, False),       # no value now: left out
+            (early, 9, "KXMOON-26-A", "bid", 5.0, 100.0, False, False),      # 10 days back: -$5, the 30 days only
+            (DAY, 14, "KXTWO-26-A", "bid", 50.0, 100.0, False, False)]       # the market's value 30c: -$20
+        rows = [{"ts": _ts(d, h), "fill_id": f"f{i}", "ticker": t, "series": t.split("-")[0],
+                 "event_ticker": t.rsplit("-", 1)[0], "our_book_side": sd, "yes_price_cents": px, "count": n,
+                 "is_taker": tk, "is_pad": pd} for i, (d, h, t, sd, px, n, tk, pd) in enumerate(fills)]
+        by_u = defaultdict(list)
+        for r in rows:
+            by_u[datetime.fromtimestamp(r["ts"], timezone.utc).date().isoformat()].append(r)
+        for u, rr in by_u.items():
+            self.jsonl(f"fills_{u}.jsonl", rr)
+        self.jsonl(f"settlements_{DAY.isoformat()}.jsonl", [{"ticker": "KXMOON-26-A", "result": "no"}])
+        self.jsonl("marks_2026-11-25.jsonl", [{"ts": "2026-11-25T09:00:00+00:00", "ticker": "KXMOON-26-B",
+                                               "series": "KXMOON", "pos": -1500.0, "avg_cents": 30.0,
+                                               "mark_cents": 20.0, "last_cents": 20.0}])
+        rv._META = {"KXTWO-26-A": {"v": 30.0}}
+
+    MOON_30 = {"bid": {"fills": 2, "cts": 500.0, "usd": -245.0, "mid_cts": 400.0, "mid_usd": -240.0, "c": -49.0},
+               "ask": {"fills": 1, "cts": 200.0, "usd": 20.0, "mid_cts": 200.0, "mid_usd": 20.0, "c": 10.0},
+               "apart": {"fills": 2, "cts": 60.0}, "unvalued_cts": 25.0, "loss_share": 1.0, "one_sided": "bid"}
+
+    def test_the_persistent_losers_split_by_our_book_side_over_30_days(self):
+        self.book()
+        with mock.patch.object(rv.time, "time", return_value=self.NOW):
+            at = rv.sec_attribution(DAY)
+        self.assertEqual(at["side_split"], {"days": 30, "from": "2026-10-26", "to": "2026-11-24"})
+        lo = {r["series"]: r for r in at["persistent_losers"]}
+        self.assertEqual(lo["KXMOON"]["sides"], self.MOON_30)
+        two = lo["KXTWO"]["sides"]
+        self.assertEqual((two["bid"]["usd"], two["loss_share"], two["one_sided"]), (-20.0, 1.0, None))  # 100 ct only
+        L = []
+        rv._ev_attribution({"attribution": at}, L.append)
+        text = "\n".join(L)
+        self.assertIn("Fills by our book side, 2026-10-26 to 2026-11-24 (30 days) [M] (R-261130-06)", text)
+        self.assertIn("- KXMOON: bids 500 ct -$245.00 (-49.0c; mid band 400 ct -$240.00); asks 200 ct +$20.00 "
+                      "(+10.0c; mid band 200 ct +$20.00); 2 taker/pad fill(s), 60 ct, left out; 25 ct with no value "
+                      "now, left out. **ONE-SIDED: the bids carry 100% of the loss**.", text)
+        self.assertIn("- KXTWO: bids 100 ct -$20.00 (-20.0c; mid band 100 ct -$20.00); asks none.", text)
+        self.assertLess(text.index("Persistent losers"), text.index("Fills by our book side"))
+
+    def test_the_flagged_events_split_over_a_week_and_the_switch_turns_both_off(self):
+        self.book()
+        with mock.patch.object(rv, "ensure_hourly", return_value={}), \
+                mock.patch.object(rv.time, "time", return_value=self.NOW):
+            cc = rv.sec_concentration(DAY)
+        self.assertEqual(cc["side_split"], {"days": 7, "from": "2026-11-18", "to": "2026-11-24"})
+        x = cc["rows"][0]
+        self.assertEqual((x["event"], x["flag"]), ("KXMOON-26", ["past 1,000 net"]))
+        self.assertEqual((x["sides"]["bid"]["cts"], x["sides"]["bid"]["usd"], x["sides"]["one_sided"]),
+                         (400.0, -240.0, "bid"))                          # the fill 10 days back is out
+        L = []
+        rv._ev_concentration({"concentration": cc}, L.append)
+        text = "\n".join(L)
+        self.assertIn("Fills by our book side, 2026-11-18 to 2026-11-24 (1 week)", text)
+        self.assertIn("- KXMOON-26: bids 400 ct -$240.00 (-60.0c; mid band 400 ct -$240.00); asks 200 ct", text)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_SIDE_SPLIT": "0"}), \
+                mock.patch.object(rv, "ensure_hourly", return_value={}), \
+                mock.patch.object(rv.time, "time", return_value=self.NOW):
+            cc = rv.sec_concentration(DAY)
+            at = rv.sec_attribution(DAY)
+        self.assertEqual((cc["side_split"], "sides" in cc["rows"][0]), (None, False))
+        self.assertNotIn("side_split", at)
+        self.assertTrue(all("sides" not in r for r in at["persistent_losers"]))
+        L = []
+        rv._ev_attribution({"attribution": at}, L.append)
+        rv._ev_concentration({"concentration": cc}, L.append)
+        self.assertNotIn("Fills by our book side", "\n".join(L))
+        # a failed split is a line of its own, never the section
+        with mock.patch.object(rv, "fills_by_side", side_effect=ValueError("bad fills")), \
+                mock.patch.object(rv.time, "time", return_value=self.NOW):
+            at = rv.sec_attribution(DAY)
+        L = []
+        rv._ev_attribution({"attribution": at}, L.append)
+        self.assertIn("Fills by our book side: FAILED (ValueError: bad fills).", "\n".join(L))
+        self.assertEqual(at["persistent_losers"][0]["series"], "KXMOON")
+
+
 class BooksTests(Base):
     """Section 1b (Jack 2026-11-29: "does the review email summarize perf of
     overnight quotes, cheap sides, etc? it should ideally capture the entire
