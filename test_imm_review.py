@@ -2825,6 +2825,82 @@ class LimitsAuditTests(Base):
             self.assertIn(s, md)
         self.assertIn("| past_stop / KXA-1 / bid | 3 | 11-24 21:00 | 11-24 21:10 | bid 40 rests past the stop |", md)
 
+    def run_record(self, rows, junk=()):
+        """limits_audit/runs_<UTC day>.jsonl (R-261206-03), by each row's own UTC day; `junk`
+        lines go into the first file as written."""
+        by_day = defaultdict(list)
+        for r in rows:
+            by_day[r["at"][:10]].append(json.dumps(r))
+        for i, (u, ls) in enumerate(sorted(by_day.items())):
+            self.write(f"limits_audit/runs_{u}.jsonl", "".join(x + "\n" for x in (list(junk) if i == 0 else []) + ls))
+
+    def test_each_gap_says_what_the_run_record_holds(self):
+        # R-261206-03: 12/06's 41-minute gap had no record of a run's time or exit
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        self.audit_rows(self.day_rows(), {"last_run": _z(now - 120), "fail_streak": 0, "open": {}})
+        self.pruned_today(now)
+        g0, g1 = _ts(DAY, 20, 0), _ts(DAY, 20, 40)
+
+        def start(t, pid, mb):
+            return {"ev": "start", "at": _z(t), "pid": pid, "avail_mb": mb}
+
+        def end(t, pid, secs, rc, mb=800):
+            return {"ev": "end", "at": _z(t), "pid": pid, "secs": secs, "exit": rc, "avail_mb": mb}
+
+        # no file for the gap's UTC day: said, never guessed
+        la = rv.sec_limits_audit(DAY, now=now)
+        self.assertEqual(la["gaps"][0]["record"], {"record": False, "missing": ["2026-11-25"]})
+        # the box choking: the run before finished; three started and never finished; one finished
+        # with no audit row; the run that ended the gap (a start 5 s before it) is not inside it
+        self.run_record([start(g0 - 305, 90, 950), end(g0 - 270, 90, 35.0, 0),
+                         start(g0 - 5, 101, 900), end(g0 + 25, 101, 30.2, 0),
+                         start(g0 + 300, 201, 150), start(g0 + 600, 202, 120), start(g0 + 900, 203, None),
+                         start(g0 + 1200, 204, 400), end(g0 + 1600, 204, 400.0, 3),
+                         start(g1 - 5, 301, 700), end(g1 + 30, 301, 35.0, 0)],
+                        junk=["not json", "[1, 2]", json.dumps({"ev": "start", "at": _z(g0 + 60)}),
+                              json.dumps({"ev": "other", "at": _z(g0 + 60), "pid": 7}),
+                              json.dumps({"ev": "start", "at": "yesterday", "pid": 8})])
+        la = rv.sec_limits_audit(DAY, now=now)
+        rec = la["gaps"][0]["record"]
+        self.assertEqual(rec["before"], {"at": g0 - 5, "pid": 101, "avail_mb": 900, "end": g0 + 25, "secs": 30.2,
+                                         "exit": 0, "end_avail_mb": 800})
+        self.assertEqual([x["pid"] for x in rec["unfinished"]], [201, 202, 203])
+        self.assertEqual([(x["pid"], x["secs"], x["exit"]) for x in rec["finished"]], [(204, 400.0, 3)])
+        txt = ("the run before it (started 19:59:55 ET, pid 101, 900 MB free) ran 30 s, exit 0; 3 run(s) started, "
+               "never finished (pids 201, 202, 203; free RAM at start 120-150 MB); 1 run(s) started and finished "
+               "with no audit row in the gap (20:20:00 ET, 400 s (6.7 min), exit 3)")
+        self.assertEqual(rv._la_gap_record_text(rec), txt)
+        L = []
+        rv._ev_limits_audit({"limits_audit": la}, L.append)
+        i = L.index("- gap 11-24 20:00 -> 11-24 20:40 ET: 40.0 min with no run")
+        self.assertEqual(L[i + 1], "  - run record: " + txt)
+        g = {f["fingerprint"]: f for f in rv.limits_audit_flags(DAY, la, {})}["ops:limits-audit-gaps-2026-11-24"]
+        self.assertEqual(g["evidence"], ["11-24 20:00 -> 11-24 20:40 ET (40.0 min): " + txt])
+        # a run held past its slot: the task started nothing behind it
+        self.run_record([start(g0 - 5, 101, 900), end(g0 + 2475, 101, 2480.0, 0)])
+        rec = rv.sec_limits_audit(DAY, now=now)["gaps"][0]["record"]
+        self.assertEqual(rv._la_gap_record_text(rec), "the run before it (started 19:59:55 ET, pid 101, 900 MB free) "
+                                                      "ran 2,480 s (41.3 min), exit 0; the task started no run")
+        # the run before never finished, and a pid that comes back later is another run
+        self.run_record([start(g0 - 5, 101, None), start(g0 + 600, 101, 300), end(g0 + 630, 101, 30.0, 0)])
+        rec = rv.sec_limits_audit(DAY, now=now)["gaps"][0]["record"]
+        self.assertIsNone(rec["before"]["end"])
+        self.assertEqual(rv._la_gap_record_text(rec), "the run before it (started 19:59:55 ET, pid 101) never "
+                                                      "finished; 1 run(s) started and finished with no audit row in "
+                                                      "the gap (20:10:00 ET, 30 s, exit 0)")
+        # an empty file: on record, and nothing in it
+        self.run_record([])
+        self.write("limits_audit/runs_2026-11-25.jsonl", "")
+        rec = rv.sec_limits_audit(DAY, now=now)["gaps"][0]["record"]
+        self.assertEqual(rv._la_gap_record_text(rec), "no run on record before it; the task started no run")
+        # a record that cannot be read is the gap's own line, never the section's
+        with mock.patch.object(rv, "_la_runs_day", side_effect=OSError("disk")):
+            la = rv.sec_limits_audit(DAY, now=now)
+        self.assertEqual(la["gaps"][0]["record"], {"error": "OSError: disk"})
+        self.assertEqual(rv._la_gap_record_text(la["gaps"][0]["record"]), "run record not read (OSError: disk)")
+        self.assertEqual(la["runs"], 65)
+
     def test_a_day_without_a_single_problem_raises_nothing(self):
         s, e = rv.et_bounds(DAY)
         # live since the evening before: the whole day is expected, 288 runs

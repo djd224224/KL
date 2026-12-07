@@ -7686,6 +7686,147 @@ def _la_err_kind(err) -> str:
     return f"{parts[0].strip()}: {parts[1].strip()}" if len(parts) > 2 else parts[0].strip()
 
 
+# The audit's own run record (R-261206-03): limits_audit/runs_<UTC day>.jsonl, a "start" row
+# ({"ev", "at", "pid", "avail_mb"}) as each run starts and an "end" row ({"ev", "at", "pid",
+# "secs", "exit", "avail_mb"}) as it ends. 12/06's 41-minute gap could not name its cause: the
+# day file holds only the runs that got as far as a row. Each gap now says what the record
+# holds for the run before it and inside it. A run's start row comes before its audit row's ts
+# (taken once it is under way), so a start up to LIMITS_AUDIT_RUN_SLACK_S after the gap's first
+# row is that row's run, and one that close to the gap's end is the run that ended it.
+LIMITS_AUDIT_RUN_SLACK_S = 60.0
+LIMITS_AUDIT_RUN_BACK_S = 3600.0     # how far back the run before a gap is looked for
+LIMITS_AUDIT_RUN_LIST = 8            # pids listed for the runs inside a gap
+
+
+def _la_runs_day(d: str, u: str, cache: dict) -> Optional[List[dict]]:
+    """One UTC day's run record: its start and end rows, each with its time ("_at") and pid
+    ("_pid"); None when the day has no file. A line that does not parse, is not a row, or
+    lacks its event, time or pid is skipped. Read-only; memoised in `cache`."""
+    if u in cache:
+        return cache[u]
+    p = os.path.join(d, f"runs_{u}.jsonl")
+    rows: Optional[List[dict]] = None
+    if os.path.exists(imm_logfiles.resolve(p)):
+        rows = []
+        for r in _iter_jsonl(p):
+            if not isinstance(r, dict) or r.get("ev") not in ("start", "end") or r.get("pid") in (None, ""):
+                continue
+            at = _ts_of(r.get("at"))
+            if at is not None:
+                rows.append(dict(r, _at=at, _pid=str(r["pid"])))
+    cache[u] = rows
+    return rows
+
+
+def _la_int(v) -> Optional[int]:
+    try:
+        return None if v is None or isinstance(v, bool) else int(round(float(v)))
+    except (TypeError, ValueError):
+        return None
+
+
+def limits_audit_gap_record(d: str, frm: float, to: float, cache: Optional[dict] = None) -> dict:
+    """What the run record says about one gap: {"record": False, "missing": [days]} when none of
+    the gap's UTC days has a file; else "before", the last run started by the gap's first row
+    (its start, pid, free RAM, and its end, secs and exit, or end None: it never finished), and
+    the runs started inside the gap, split into "unfinished" and "finished" (a finished one
+    there wrote no audit row in the gap: a start-up slower than the slack, or an exit with no
+    row). A start inside LIMITS_AUDIT_RUN_SLACK_S of the gap's end is the run that ended it."""
+    cache = {} if cache is None else cache
+
+    def days(lo: float, hi: float) -> List[str]:
+        a_ = datetime.fromtimestamp(lo, timezone.utc).date()
+        b_ = datetime.fromtimestamp(hi, timezone.utc).date()
+        return [(a_ + timedelta(days=i)).isoformat() for i in range((b_ - a_).days + 1)]
+
+    gap_days = days(frm, to)
+    read = days(frm - LIMITS_AUDIT_RUN_BACK_S, to + LIMITS_AUDIT_RUN_BACK_S)   # ends land after the gap
+    rows = {u: _la_runs_day(d, u, cache) for u in read}
+    missing = [u for u in gap_days if rows.get(u) is None]
+    if len(missing) == len(gap_days):
+        return {"record": False, "missing": missing}
+    starts: List[dict] = []
+    ends: Dict[str, List[float]] = defaultdict(list)
+    end_rows: Dict[Tuple[str, float], dict] = {}
+    for rs in rows.values():
+        for r in rs or []:
+            if r["ev"] == "start":
+                starts.append(r)
+            else:
+                ends[r["_pid"]].append(r["_at"])
+                end_rows[(r["_pid"], r["_at"])] = r
+    starts.sort(key=lambda r: r["_at"])
+    by_pid: Dict[str, List[float]] = defaultdict(list)
+    for r in starts:
+        by_pid[r["_pid"]].append(r["_at"])
+
+    def run(r: dict) -> dict:
+        """A start with its end: the first end of its pid at or after it, before that pid's next start."""
+        nxt = next((t for t in by_pid[r["_pid"]] if t > r["_at"]), None)
+        e_at = min((t for t in ends.get(r["_pid"], []) if t >= r["_at"] - 1 and (nxt is None or t < nxt)),
+                   default=None)
+        e = end_rows.get((r["_pid"], e_at)) if e_at is not None else None
+        secs = None if e is None else _f(e.get("secs"), e_at - r["_at"])     # its own wall time, else the rows'
+        return {"at": r["_at"], "pid": r.get("pid"), "avail_mb": _la_int(r.get("avail_mb")),
+                "end": e_at, "secs": None if secs is None else round(secs, 1),
+                "exit": _la_int(e.get("exit")) if e is not None else None,
+                "end_avail_mb": _la_int(e.get("avail_mb")) if e is not None else None}
+
+    prior = [r for r in starts if frm - LIMITS_AUDIT_RUN_BACK_S <= r["_at"] <= frm + LIMITS_AUDIT_RUN_SLACK_S]
+    inside = [run(r) for r in starts if frm + LIMITS_AUDIT_RUN_SLACK_S < r["_at"] < to - LIMITS_AUDIT_RUN_SLACK_S]
+    return {"record": True, "missing": missing, "before": run(prior[-1]) if prior else None,
+            "unfinished": [x for x in inside if x["end"] is None],
+            "finished": [x for x in inside if x["end"] is not None]}
+
+
+def _la_mb(vals: List[Optional[int]]) -> str:
+    v = sorted(x for x in vals if x is not None)
+    if not v:
+        return "free RAM not recorded"
+    return f"free RAM at start {v[0]:,} MB" if v[0] == v[-1] else f"free RAM at start {v[0]:,}-{v[-1]:,} MB"
+
+
+def _la_secs(s) -> str:
+    s = _f(s)
+    return f"{s:,.0f} s" + (f" ({s / 60.0:.1f} min)" if s >= 120 else "")
+
+
+def _la_gap_record_text(rec: Optional[dict]) -> str:
+    """One gap's run record as one line: the run before it, then what started inside it."""
+    if not rec:
+        return "run record not read"
+    if rec.get("error"):
+        return f"run record not read ({rec['error']})"
+    if not rec.get("record"):
+        return ("no run record (" + ", ".join(f"limits_audit/runs_{u}.jsonl" for u in rec.get("missing") or [])
+                + " not on file)")
+    b = rec.get("before")
+    if b is None:
+        parts = ["no run on record before it"]
+    else:
+        mb = f", {b['avail_mb']:,} MB free" if b.get("avail_mb") is not None else ""
+        head = f"the run before it (started {et_str(b['at'], '%H:%M:%S')} ET, pid {b.get('pid')}{mb})"
+        if b.get("end") is None:
+            parts = [f"{head} never finished"]
+        else:
+            parts = [f"{head} ran {_la_secs(b.get('secs'))}, exit "
+                     + ("n/a" if b.get("exit") is None else str(b["exit"]))]
+    un, fin = rec.get("unfinished") or [], rec.get("finished") or []
+    if not un and not fin:
+        parts.append("the task started no run")
+    if un:
+        pids = ", ".join(str(x.get("pid")) for x in un[:LIMITS_AUDIT_RUN_LIST]) + (" ..." if len(un) > LIMITS_AUDIT_RUN_LIST else "")
+        parts.append(f"{len(un)} run(s) started, never finished (pids {pids}; {_la_mb([x.get('avail_mb') for x in un])})")
+    if fin:
+        parts.append(f"{len(fin)} run(s) started and finished with no audit row in the gap ("
+                     + "; ".join(f"{et_str(x['at'], '%H:%M:%S')} ET, {_la_secs(x.get('secs'))}, exit "
+                                 + ("n/a" if x.get("exit") is None else str(x["exit"]))
+                                 for x in fin[:LIMITS_AUDIT_RUN_LIST]) + ")")
+    if rec.get("missing"):
+        parts.append("no run record for " + ", ".join(rec["missing"]))
+    return "; ".join(parts)
+
+
 def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
     """6b. The independent limits audit (imm_limits_audit.py: outside the bot, read-only, every
     5 min; Jack 2026-12-06): its runs on the ET day, the breaches it saw and confirmed (each
@@ -7723,6 +7864,13 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
     out["gaps"] = [{"from": round(a_), "to": round(b_), "min": round((b_ - a_) / 60.0, 1)}
                    for a_, b_ in steps if b_ - a_ > LIMITS_AUDIT_GAP_MIN * 60][:20]
     out["longest_gap_min"] = round(max((b_ - a_ for a_, b_ in steps), default=0.0) / 60.0, 1)
+    # each gap's run record (R-261206-03): the run before it, and what started inside it
+    runs_cache: dict = {}
+    for g in out["gaps"]:
+        try:
+            g["record"] = limits_audit_gap_record(d, g["from"], g["to"], runs_cache)
+        except Exception as e_:  # noqa: BLE001 -- the gap's own line, never the section
+            g["record"] = {"error": f"{type(e_).__name__}: {e_}"}
     # breaches: every row that checked (a truncated read checked part of the book: its
     # findings are real); by_rule counts breach-runs (one breach on 10 runs counts 10)
     keys: Dict[str, dict] = {}
@@ -7874,8 +8022,10 @@ def limits_audit_flags(day: date, la: dict, tasks: dict) -> List[dict]:
                          f"The limits audit did not run for {tot:.0f} min of the day ({len(gaps)} gap(s) over "
                          f"{LIMITS_AUDIT_GAP_MIN:.0f} min; the longest {la.get('longest_gap_min')} min)",
                          "No run means no check. Say why each gap happened (the box asleep or rebooting, a run held "
-                         "past its slot, a crash that wrote nothing) and whether it can happen again.",
-                         [f"{et_str(g['from'])} -> {et_str(g['to'])} ET ({g['min']} min)" for g in gaps]))
+                         "past its slot, a crash that wrote nothing) and whether it can happen again; each gap's "
+                         "run record (limits_audit/runs_<UTC day>.jsonl) says what started and how it ended.",
+                         [f"{et_str(g['from'])} -> {et_str(g['to'])} ET ({g['min']} min)"
+                          + (f": {_la_gap_record_text(g['record'])}" if "record" in g else "") for g in gaps]))
     if int(_f(la.get("failed"))) >= LIMITS_AUDIT_FAILED_P2 or la.get("blind_alerts"):
         nb = len(la.get("blind_alerts") or [])
         out.append(_flag(f"ops:limits-audit-failed-runs-{day.isoformat()}", "ops", "P2",
@@ -8687,6 +8837,8 @@ def _ev_limits_audit(ev: dict, a) -> None:
           + f"; longest gap {la.get('longest_gap_min')} min.")
         for g in la.get("gaps") or []:
             a(f"- gap {et_str(g['from'])} -> {et_str(g['to'])} ET: {g['min']} min with no run")
+            if "record" in g:      # the audit's run record (R-261206-03)
+                a(f"  - run record: {_la_gap_record_text(g['record'])}")
     br = la.get("by_rule") or {}
     a(f"Breaches: {la.get('breach_keys') or 0} distinct on {la.get('breach_runs') or 0} runs"
       + (" (breach-runs by rule: " + ", ".join(f"{k} {v}" for k, v in br.items()) + ")" if br else "")
