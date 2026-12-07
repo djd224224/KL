@@ -132,6 +132,27 @@ class TwinTests(unittest.TestCase):
         self.assertIn("(cap: twin R long 300)", L[D]["cheap"])
         self.assertIn(f"twin skip ({R}): 0 market(s) quote both sides", out)
 
+    def test_at_500_a_leg_under_500_leaves_its_twin_quoting_normally(self):
+        # Jack 2026-12-06: "raise threshold that once one leg holds 500+ contracts, the other leg stops quoting
+        # the side that adds to the same bet but otherwise can quote normally. this should be a general rule"
+        self.pos = {D: -300.0, D2: -499.0}
+        self.setUp_keep()
+        L, _out = self.run_tune()                                   # at 200: both R bids held
+        self.assertEqual((L[R]["bid_size"], L[R2]["bid_size"]), (0, 0))
+        L, _out = self.run_tune(extra=("--twin-block", "500"))      # the same list at 500: both come back
+        for t in (R, R2):
+            self.assertNotIn("bid_size", L[t], t)
+            self.assertNotIn("ask_size", L[t], t)
+            self.assertNotIn("cheap_sides", L[t], t)
+        self.pos = {D: -500.0, D2: 600.0}
+        self.setUp_keep()
+        L, _out = self.run_tune(extra=("--twin-block", "500"))
+        self.assertEqual(L[R]["bid_size"], 0)                       # 500 short: R's bid (the same bet) held
+        self.assertNotIn("ask_size", L[R])                          # its other side quotes normally
+        self.assertIn("(cap: twin D short 500)", L[R]["cheap"])
+        self.assertEqual(L[R2]["ask_size"], 0)                      # 600 long: R's ask held
+        self.assertNotIn("bid_size", L[R2])
+
     def test_no_skip_no_line_and_a_failed_position_read_blocks_nothing(self):
         _L, out = self.run_tune()
         self.assertNotIn("twin skip", out)
