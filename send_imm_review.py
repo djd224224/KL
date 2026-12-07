@@ -622,6 +622,27 @@ def _ns_title(ns: dict) -> str:
     return f"The north star: {msm:g}x the firm's profit first, 100x in time"
 
 
+def _ns_pool_line(ps: Optional[dict]) -> str:
+    """Our share of Kalshi's whole reward pool (evidence 0b, R-261206-16; Jack 2026-12-07: "Measure our
+    share of Kalshi's reward pool every day"): the 2x milestone rests on it, so the card says it every
+    day, MEASURED both sides. "" when the collector did not read it (IMM_REVIEW_POOL_SHARE=0)."""
+    if not ps:
+        return ""
+    if ps.get("error"):
+        return f"Our share of Kalshi's reward pool: not read ({_short(ps['error'], 100)})."
+    now, pr = ps.get("now") or {}, ps.get("prior") or {}
+    if now.get("share") is None:
+        return "Our share of Kalshi's reward pool: no share (the pool paid nothing in the window)."
+    span = rv._ns_span(ps.get("days") or rv.POOL_SHARE_DAYS)
+    late = int(rv._f(ps.get("credits_age_days")))
+    return (f"Our share of Kalshi's reward pool [M]: {rv._f(now['share']) * 100:.2f}% over the {span} to "
+            f"{now.get('to')} (pool {money(now.get('pool_usd'), False)}/day, our credits "
+            f"{money(now.get('credited_usd'), False)}/day)"
+            + (f"; {rv._f(pr['share']) * 100:.2f}% the {span} before" if pr.get("share") is not None else "")
+            + (f"; the credits on file end {ps.get('credits_through')}, {late} days back: paste the newest "
+               "statements" if late > 3 else "") + ".")
+
+
 def _ns_lines(ns: dict) -> dict:
     """The block's sentences, shared by the page and the plain text."""
     f = ns.get("firm") or {}
@@ -674,6 +695,7 @@ def _ns_lines(ns: dict) -> dict:
         need = (f"{msm:g}x in " + " / ".join(hz) + " months needs "
                 + " / ".join(f"{rv._f(nd[k]):.2f}x" for k in hz) + f" every {span}") if hz else ""
         out["pace"] = "; ".join(x for x in (p, need) if x) + "."
+    out["pool"] = _ns_pool_line(ns.get("pool"))
     sy = ns.get("system") or {}
     if sy:
         fl = sy.get("flags") or {}
@@ -728,7 +750,7 @@ def render_northstar(ctx: dict, fallback: bool = False) -> str:
     else:
         inner.append(f'<div style="color:{AMBER}">No firm profit run-rate: the portfolio digest\'s history did not '
                      f'read ({esc(_short(ns.get("csv"), 120))}).</div>')
-    for k in ("risk", "pace", "system"):
+    for k in ("risk", "pace", "pool", "system"):
         if s.get(k):
             inner.append(f'<div style="font-size:13px;color:{MUTED};margin-top:4px">{esc(s[k])}</div>')
     if s.get("workstreams"):
@@ -798,7 +820,7 @@ def northstar_text(ctx: dict, fallback: bool = False) -> List[str]:
         L.append(f"{s['mult']} of the baseline: {s['rate']}" + (f" ({s['progress']})" if s.get("progress") else "") + ".")
     else:
         L.append("No firm profit run-rate: the portfolio digest's history did not read.")
-    for k in ("risk", "pace", "system"):
+    for k in ("risk", "pace", "pool", "system"):
         if s.get(k):
             L.append(s[k])
     for w in s.get("workstreams") or []:
