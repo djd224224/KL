@@ -133,7 +133,8 @@ class TestWhichBot(_PS):
                       text)
         self.assertNotIn("-like '*incentive_mm.py*') -or", text)    # the old any-bot match
         # no mirror registered: silence, never the "task not found" error
-        self.assertIn("if (-not $task -and $Instance -ne 'a') { exit 0 }", text)
+        # (run, not just read, in test_watchdog_imm_guard)
+        self.assertIn("if (-not $task -and $Instance -ne 'a') { return 0 }", text)
 
 
 class TestRestartScript(_PS):

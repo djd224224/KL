@@ -112,6 +112,16 @@ READ_RETRY_SECS = float(os.environ.get("IMM_HEALTH_READ_RETRY_SECS", "1.0"))
 RESTART_REQUEST_PATH = os.path.join(STATUS_DIR, RESTART_REQUEST_FILE)
 RESTART_HANDOFF_PATH = os.path.join(STATUS_DIR, RESTART_HANDOFF_FILE)
 RESTARTING_MAX_SECS = float(os.environ.get("IMM_HEALTH_RESTARTING_MAX_SECS", "660"))
+# THE RESTART HOLDS THE TASK (Jack 2026-12-06: "Yes, fix it"). -Task kills the
+# launcher chain (task Ready) ~25 s before it writes the request, and a probe
+# in that gap emailed "IMM DOWN: task Ready (launcher exited)" and then the
+# recovery (11/27 19:55Z, 11/30 14:46Z, 12/06 23:20Z). The script now writes
+# this hold before it kills anything and removes it when it ends (the
+# watchdog honours it too); a fresh one reads as restarting, bounded by
+# RESTARTING_MAX_SECS like the request. Named here, not in incentive_mm: the
+# bot never reads it.
+RESTART_HOLD_FILE = "restart_in_progress.json"
+RESTART_HOLD_PATH = os.path.join(STATUS_DIR, RESTART_HOLD_FILE)
 # A DEPLOY RESTART IS NOT AN OUTAGE EITHER (2026-11-25, review R-261124-04;
 # Jack: "also fix the 'worth knowing' issues"). The bot exits on its own when
 # its source changes (a synced deploy) and the launcher -- still Running --
@@ -127,10 +137,11 @@ RESTART_GRACE_MIN = float(os.environ.get("IMM_HEALTH_RESTART_GRACE_MIN", "3"))
 
 
 def restart_in_progress(now_ts=None) -> bool:
-    """A planned restart's request or handoff file, fresh enough to explain
-    a missing process or a task that is not Running."""
+    """A planned restart's hold, request or handoff file, fresh enough to
+    explain a missing process or a task that is not Running."""
     now_ts = time.time() if now_ts is None else now_ts
-    for path, limit in ((RESTART_REQUEST_PATH, RESTARTING_MAX_SECS),
+    for path, limit in ((RESTART_HOLD_PATH, RESTARTING_MAX_SECS),
+                        (RESTART_REQUEST_PATH, RESTARTING_MAX_SECS),
                         (RESTART_HANDOFF_PATH, RESTART_HANDOFF_MAX_AGE_SECS)):
         try:
             if 0 <= now_ts - os.path.getmtime(path) <= limit:
