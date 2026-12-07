@@ -6,8 +6,8 @@ Reads the model the 10-minute build embeds in imm_dashboard.html (const D)
 and adds it up exactly as the page does (aggregate / addM / derive /
 baseline in imm_dashboard_template.html): per window, the hero, the tiles,
 the cumulative curve and one row per family; as the dashboard's header box,
-the whole account (account()); and the dashboard's Cash section, per window
-(cash()). Writes imm_pocket.json and
+the whole account (account()); the dashboard's Cash section, per window
+(cash()); and its Dark markets section (dark()). Writes imm_pocket.json and
 imm_pocket.html (imm_pocket_template.html with the data embedded) beside the
 dashboard.
 
@@ -65,6 +65,10 @@ CASH_KINDS = ["buy", "sell", "settle", "reward", "transfer", "collateral"]   # t
 CASH_LINE_MAX = 160          # cash-line points per window (gap markers always kept)
 CASH_SRC_TOP = 12            # sources listed per window, the rest summed in one row
 CASH_TIED_TOP = 10           # events under "where the cash is tied up", biggest first
+# Dark markets (P3 of the hand-intervention study, 2026-12-03: "every dark
+# market says why"): the dashboard's D.dark (imm_why.dark_list), compacted.
+DARK_GROUPS = 10             # reasons listed: every one that needs a decision, then the biggest by design
+DARK_TOP = 3                 # markets under each reason, the bot's biggest estimate first
 
 
 def num(v):
@@ -395,6 +399,71 @@ def cash(D):
     return out
 
 
+def _epoch(iso):
+    """An ISO time (Z, an offset, or none = UTC) as epoch seconds, else None:
+    the page reads epoch seconds only (a phone browser may refuse six-digit
+    fractions)."""
+    if not iso:
+        return None
+    try:
+        d = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return int(d.timestamp())
+
+
+def dark(D):
+    """The dashboard's Dark markets section (D.dark: imm_why.dark_list, built
+    with the dashboard), for the phone: the counts, then each reason that
+    binds -- every one that needs a decision, then the biggest by design,
+    DARK_GROUPS in all, the rest summed in `more` [reasons, markets, $/day] --
+    with its fix, its market count and $/day by the bot's own estimate, and
+    its DARK_TOP biggest markets [ticker, $/day, why]. Whatever the window.
+    {"err"} when the build tried and failed; None when it has no section."""
+    K = D.get("dark")
+    if not K:
+        return {"err": str(D["dark_err"])} if D.get("dark_err") else None
+    groups = sorted(K.get("by_reason") or [],
+                    key=lambda g: (bool(g.get("deliberate")), -num(g.get("est_per_day"))))
+    need = sum(1 for g in groups if not g.get("deliberate"))
+    keep, rest = groups[:max(DARK_GROUPS, need)], groups[max(DARK_GROUPS, need):]
+    n_look = K.get("n_look")
+    if n_look is None:                    # a build from before imm_why counted it: its kept markets
+        n_look = sum(1 for g in groups if not g.get("deliberate")
+                     for m in g.get("markets") or [] if num(m.get("est_per_day")) >= 1)
+    return {"at": _epoch(K.get("at")), "snap": _epoch(K.get("snapshot")),
+            "cycle": _epoch(K.get("cycle_newest")), "minutes": K.get("minutes"),
+            "n_screened": K.get("n_screened") or 0, "n_dark": K.get("n_dark") or 0,
+            "n_look": n_look, "look_usd": K.get("look_usd") or 1.0,
+            "groups": [{"code": g.get("code"), "label": g.get("label") or g.get("code"),
+                        "fix": g.get("fix") or "", "deliberate": bool(g.get("deliberate")),
+                        "n": g.get("n") or 0, "est": _r(g.get("est_per_day")),
+                        "pool": _r(g.get("pool_per_day")),
+                        "top": [[m.get("ticker"), _r(m.get("est_per_day")), m.get("why") or ""]
+                                for m in (g.get("markets") or [])[:DARK_TOP]]}
+                       for g in keep],
+            "more": ([len(rest), sum(g.get("n") or 0 for g in rest),
+                      round(sum(num(g.get("est_per_day")) for g in rest), 2)] if rest else None)}
+
+
+def dark_line(dk):
+    """The dark markets for the refresh summary: how many rest nothing, how
+    many are worth a look, then each reason that needs a decision."""
+    if not dk:
+        return None
+    if dk.get("err"):
+        return f"dark markets n/a ({dk['err']})"
+    out = (f"dark: {dk['n_dark']:,} of the {dk['n_screened']:,} markets screened rest nothing for "
+           f"{num(dk.get('minutes')):.0f}+ min; {dk['n_look']:,} worth a look")
+    need = [g for g in dk.get("groups") or [] if not g["deliberate"]]
+    if need:
+        out += "; needs a look: " + ", ".join(
+            f"{g['label']} {g['n']:,} (${num(g['est']):,.2f}/day; {g['fix']})" for g in need)
+    return out
+
+
 CASH_LBL = {"buy": "bought", "sell": "sold", "settle": "settled", "reward": "reward credits",
             "transfer": "deposits & transfers", "collateral": "collateral"}
 
@@ -525,6 +594,7 @@ def build(D, fetch_titles=True):
         if best:
             out["ystd"] = {"rew": round(num(best[1]), 2), "pnl": round(num(best[2]), 2)}
     out["cash"] = cash(D)
+    out["dark"] = dark(D)
     # the tied-up events' titles come from the same caches (the dashboard's tied
     # list carries a title only for events it has one for)
     tied_ev = [r["ev"] for r in ((out["cash"] or {}).get("tied") or {}).get("ev") or [] if not r["title"]]
@@ -608,6 +678,7 @@ def main(argv=None):
         print(f"build {data.get('generated_et')}")
         print(f"  {account_line(data.get('acct')) or 'account n/a (no account read in this build)'}")
         print(f"  {cash_line(data.get('cash')) or 'cash n/a (no cash data in this build)'}")
+        print(f"  {dark_line(data.get('dark')) or 'dark markets n/a (not in this build)'}")
         for k, w in data["windows"].items():
             t = w["tot"]
             # trading = the window's new fills + the inventory carried into it

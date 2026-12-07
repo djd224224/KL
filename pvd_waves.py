@@ -179,6 +179,8 @@ ARG_NOTES = {
     "--pin": "TICKER:N[:flat] -- flat N a side, no multipliers",
     "--pin-series": "SERIES:N[:flat] -- --pin for a whole series",
     "--pause-at": "SERIES:C -- markets at C c+ quote nothing (or only their unwinding side)",
+    "--pace-off": "C -- a market pacing under $C this period on 2 reads 10+ min apart, 19+ h in, rests "
+                  "nothing for the rest of the period; each off is one line in the wave's pace_off.jsonl",
     "--wave-added": "the wave's creation time, written on its entries (UNWIND_ONLY_WAVES covers only waves added before it)",
 }
 
@@ -211,6 +213,8 @@ LEVERS = [
     ("--pin", True, "none", "the pick-off watch adds these; removing one is your yes"),
     ("--pin-series", True, "none", "the pick-off watch adds these; removing one is your yes"),
     ("--pause-at", True, "none", "you"),
+    # (not set: every wave's main group runs PACE_OFF_DEFAULT, below; param_table says so)
+    ("--pace-off", True, "the wave default", "you"),
     ("--no-halts", False, "off: sweep breaker, tape trigger and toxic halts on", "your yes"),
 ]
 REPEATABLE = {"--series-tier", "--cost-mult", "--side-cap", "--pin", "--pin-series", "--pause-at"}
@@ -274,8 +278,22 @@ def all_series(w: dict) -> list:
     return list(w.get("series") or []) + [s for s in (w.get("near") or []) if s not in (w.get("series") or [])]
 
 
+# PACE OFF ON EVERY WAVE (P4; Jack 2026-12-03, "build P2, 4, 6": "The wave pacer's rule (off
+# after two reads under $0.75) runs for every family paced against the $1 floor, and it reports
+# what it did instead of asking"). His 12/03 "Standing rule" ran on w1111-elec2028 alone (its
+# --pace-off 0.75); a wave's main group that names no --pace-off now runs it at
+# PVD_PACE_OFF_DEFAULT ($0.75): its markets are the ones the bot forces past the payout floor
+# and the hopeless exit, so nothing else stops one that cannot pay. The near group (the kind
+# sizes, no bank-early) is not paced. `setarg NAME pace-off 0` keeps one wave out;
+# PVD_PACE_OFF_DEFAULT=0 is the old opt-in; PVD_PACE_OFF=0 stops every off. Each off is
+# recorded (pace_off.jsonl in the wave's dir) and counted on the tune's line.
+PACE_OFF_DEFAULT = float(os.environ.get("PVD_PACE_OFF_DEFAULT", "0.75") or 0)
+
+
 def tune_cmd(name: str, w: dict, write: bool, group: str = "main") -> list:
     series, args = (w["near"], w.get("near_tune") or PRESETS["near"]) if group == "near" else (w["series"], w["tune"])
+    if group != "near" and PACE_OFF_DEFAULT > 0 and "--pace-off" not in args:
+        args = list(args) + ["--pace-off", f"{PACE_OFF_DEFAULT:g}"]
     cmd = [PY, os.path.join(HERE, "pvd_wave_tune.py"), "--series", ",".join(series),
            "--since", w["since"], *args,
            "--bank-url", f"http://127.0.0.1:{w['port']}/data",
@@ -964,6 +982,11 @@ def param_table(name: str, w: dict) -> list:
         r("|---|---|---|---|---|")
         g = " --group near" if group == "near" else ""
         for flag, val, absent, who in LEVERS:
+            if flag == "--pace-off":
+                absent = ("off: the near group is not paced" if group == "near" else
+                          f"${PACE_OFF_DEFAULT:g}, every wave's default (PVD_PACE_OFF_DEFAULT; "
+                          f"`setarg {name} pace-off 0` keeps this wave out)" if PACE_OFF_DEFAULT > 0
+                          else "off (PVD_PACE_OFF_DEFAULT=0)")
             if val:
                 vs = _vals(tune, flag)
                 now = ", ".join(vs) if vs else f"not set: {absent}"

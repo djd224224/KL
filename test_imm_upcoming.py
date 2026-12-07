@@ -12,6 +12,7 @@ market paying now is a renewal and not listed, the ranking is by estimate,
 and an extreme-mid strike neither earns nor inherits its series' capture.
 """
 
+import inspect
 import json
 import os
 import sys
@@ -22,9 +23,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
 import imm_upcoming as up                                            # noqa: E402
 import incentive_mm as imm                                           # noqa: E402
-import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
 imm_test_sandbox.install(imm)
 import send_imm_new_programs as np                                   # noqa: E402
 
@@ -196,13 +198,25 @@ class Verdicts(unittest.TestCase):
         self.assertGreater(run(rows, FakeBot(allowed={"KXGOODS"},
                                              est={"KXGOODS-26DEC01-T1": 5.0}))["books"], 0)
 
-    def test_every_reload_is_a_bot_loader_and_the_writers_series_lists_load(self):
+    def test_hot_reload_runs_the_bots_own_loader_list(self):
         # 2026-11-20: KXSNOWTHANKSGIVING read "not allowlisted" here while the
-        # bot had it from the weekend writer's day_series
-        for name in up._RELOADS:
-            self.assertTrue(callable(getattr(imm, name, None)), name)
-        for name in ("load_rain_wknd", "load_snow_days", "load_resort_snow", "load_hight_fair"):
-            self.assertIn(name, up._RELOADS)
+        # bot had it from the weekend writer's day_series; 2026-12-03 this
+        # module's own copy of the list lacked load_precip_days. One list now:
+        # the bot's reload_hot_files, which refresh_universe runs
+        with mock.patch.object(imm, "reload_hot_files") as r:
+            up.hot_reload()
+        r.assert_called_once_with()
+        src = inspect.getsource(imm.reload_hot_files)
+        for name in ("load_rain_wknd", "load_snow_days", "load_precip_days", "load_resort_snow",
+                     "load_hight_fair", "load_extra_allow_series", "load_info_risk",
+                     "load_named_event_news", "load_politics_auto_series"):
+            self.assertIn(name + "(", src)
+        self.assertIn("reload_hot_files(now_utc, self.client, self.tag)",
+                      inspect.getsource(imm.IncentiveMarketMaker.refresh_universe))
+
+    def test_hot_reload_survives_a_loader_failure(self):
+        with mock.patch.object(imm, "reload_hot_files", side_effect=OSError("x")):
+            up.hot_reload()                  # logged, not raised
 
 
 class WaveRelight(unittest.TestCase):
@@ -404,6 +418,60 @@ class RuleStops(unittest.TestCase):
         self.assertIsNone(up.rule_stop("KXFOO", "KXFOO-26NOV20", None, None))
         self.assertEqual(up._span(10), "10 min")
         self.assertEqual(up._span(120), "2h")
+
+
+class SourceStops(unittest.TestCase):
+    """P6 (Jack 2026-12-04: "build P2, 4, 6"; the proposal: "a cutoff at or
+    before its program start triggers research instead of an email"): the
+    bot's meta says where every cutoff came from (incentive_mm CUTOFF SOURCE),
+    so a deliberate stop or a verified date is known by its CLASS, with no
+    list entry; a cutoff neither explains reads "cutoff at or before the
+    start" and carries its source to the family watch, which researches the
+    ones a date would fix."""
+
+    SAT = datetime(2026, 11, 14, tzinfo=timezone.utc)
+
+    def _run(self, src, t="KXFOO-26NOV20-T1"):
+        def meta(bot, tk, info, m, at):
+            mt = _meta(bot, tk, info, m, at)
+            mt.cutoff, mt.cutoff_src = self.SAT, src
+            return mt
+        bot = RuleStops.CutoffBot({t: self.SAT}, allowed={imm.series_of(t)})
+        mk = {"ticker": t, "status": "active", "event_ticker": t.rsplit("-", 1)[0]}
+        start = self.SAT + timedelta(hours=8)
+        res = run([prog(t, start=start, end=start + timedelta(days=2))], bot,
+                  max_books=0, markets={t: mk}, meta=meta)
+        r = res["markets"][t]
+        return r["kind"], r["why"], r.get("rule_stop"), r.get("cutoff_src")
+
+    def test_a_stop_is_out_by_rule_whatever_rule_it_is(self):
+        self.assertEqual(self._run("stop:its named event's stop"),
+                         ("no", "out by rule: its named event's stop", self.SAT,
+                          "stop:its named event's stop"))
+        self.assertEqual(self._run("close")[:3],
+                         ("no", "out by rule: its series' stop before the close", self.SAT))
+
+    def test_a_verified_date_is_out_by_its_date(self):
+        import imm_family_watch as fw
+        for src, why in (("row:its verified election day", "its verified election day"),
+                         ("row:its award reveal on file less its stand-down days",
+                          "its award reveal on file less its stand-down days"),
+                         ("start:row", "its start on file"),
+                         ("start:feed", "its schedule's start")):
+            got = self._run(src)
+            self.assertEqual(got[:3], ("no", f"{up.DATED_WHY}: {why}", self.SAT), src)
+            self.assertNotIn(got[1], fw.UPCOMING_DARK_WHYS, src)   # no FIX item
+
+    def test_a_cutoff_nothing_explains_keeps_its_source_for_research(self):
+        for src in ("ticker", "ticker?", "occurrence", "expiration", "earnings lead",
+                    "unknown:no verified election day"):
+            got = self._run(src)
+            self.assertEqual(got[:3], ("no", "cutoff at or before the start", None), src)
+            self.assertEqual(got[3], src)
+        self.assertEqual(set(up.RESEARCH_SOURCES),
+                         {"ticker", "ticker?", "occurrence", "expiration", "earnings lead"})
+        # a meta with no source (the backstop): rule_stop decides, as before
+        self.assertIsNone(up.source_stop(SimpleNamespace(cutoff=self.SAT)))
 
 
 class EmailSection(unittest.TestCase):

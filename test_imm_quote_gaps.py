@@ -9,9 +9,9 @@ import unittest
 from datetime import datetime, timezone
 from unittest import mock
 
-import imm_quote_gaps as g
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import imm_quote_gaps as g
 
 NOW = datetime(2026, 10, 7, 11, 20, tzinfo=timezone.utc)
 
@@ -108,6 +108,101 @@ class _Bot:
 def _rows(n, start=0):
     return [{"ticker": f"KXT-{i}", "meta": _Meta(f"KXT-{i}"), "reason": None, "est": None}
             for i in range(start, start + n)]
+
+
+class TestFallbackMirror(unittest.TestCase):
+    """P6 FALLBACK CUTOFFS (Jack 2026-12-04): build_meta, the offline mirror of
+    the bot's cutoffs, names each cutoff's source and reads the live bot's
+    fallback file (read-only), so a market the bot stood down reads stood down
+    in the gap scans and the dashboard too, with its reason -- never as a gap
+    nobody can explain."""
+
+    T, EV = "KXFOO-27FEB01-T1", "KXFOO-27FEB01"
+
+    class _Resolver:
+        def resolve(self, series, ev):
+            return None
+
+    def setUp(self):
+        imm = g.imm
+        self.tmp = tempfile.mkdtemp(prefix="imm_fallback_mirror_")
+        self._saved = (imm.FALLBACK_CUTOFF_FILE, dict(imm._fallback_file_state))
+        imm.FALLBACK_CUTOFF_FILE = os.path.join(self.tmp, "cutoff_fallback_seen.json")
+        imm._fallback_file_state.update(mtime=None, events={})
+        self.bot = _Bot()
+        self.bot.resolver = self._Resolver()
+        # the off file is looked up at most every OFF_FILE_TTL_S: every call here
+        for p in (mock.patch.object(imm, "OFF_FILE_TTL_S", 0.0),
+                  mock.patch.object(imm, "_off_files", {})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        imm = g.imm
+        imm.FALLBACK_CUTOFF_FILE = self._saved[0]
+        imm._fallback_file_state.clear()
+        imm._fallback_file_state.update(self._saved[1])
+
+    def _meta(self, exp=None):
+        m = {"ticker": self.T, "event_ticker": self.EV, "status": "active",
+             "close_time": "2027-02-02T00:00:00Z"}
+        if exp:
+            m["expected_expiration_time"] = exp
+        info = {"start": NOW, "end": datetime(2026, 10, 14, tzinfo=timezone.utc),
+                "dollars_per_day": 10.0, "target": 100.0, "df": 0.5}
+        return g.build_meta(self.bot, self.T, info, m, NOW)
+
+    def test_the_bots_stand_down_is_mirrored(self):
+        imm = g.imm
+        td = imm.parse_event_date(self.EV)
+        meta = self._meta()
+        self.assertEqual((meta.cutoff, meta.cutoff_src), (td, "ticker?"))   # not met yet
+        with open(imm.FALLBACK_CUTOFF_FILE, "w", encoding="utf-8") as f:
+            json.dump({"events": {self.EV: NOW.timestamp() - 600}}, f)
+        meta = self._meta()
+        self.assertEqual((meta.cutoff, meta.cutoff_src),
+                         (imm.RELEASE_GUARD_UNKNOWN, imm.FALLBACK_STOOD_DOWN_SRC))
+        old = imm.FALLBACK_CUTOFF_RULE
+        imm.FALLBACK_CUTOFF_RULE = False                      # the kill switch
+        try:
+            self.assertEqual(self._meta().cutoff, td)
+        finally:
+            imm.FALLBACK_CUTOFF_RULE = old
+        # ...and its file (landing review P6-4): this process reads it too
+        off = os.path.join(imm.STATUS_DIR, imm.FALLBACK_RULE_OFF_NAME)
+        with open(off, "w", encoding="utf-8") as f:
+            f.write("off")
+        try:
+            self.assertEqual(self._meta().cutoff, td)
+        finally:
+            os.remove(off)
+        self.assertEqual(self._meta().cutoff, imm.RELEASE_GUARD_UNKNOWN)   # back on
+        # Kalshi's expiration corroborates the date: never a fallback
+        meta = self._meta(exp="2027-02-01T15:00:00Z")
+        self.assertEqual((meta.cutoff, meta.cutoff_src), (td, "ticker"))
+        os.remove(imm.FALLBACK_CUTOFF_FILE)
+        self.assertIsNone(imm.fallback_first_seen(self.EV))
+
+
+    def test_the_breaker_and_the_next_refresh_are_mirrored(self):
+        # r4 2026-12-05: the mirror stood down what the bot did not -- while
+        # its BREAKER held, and from the minute of the first sighting
+        imm = g.imm
+        td = imm.parse_event_date(self.EV)
+
+        def put(d):
+            with open(imm.FALLBACK_CUTOFF_FILE, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+            imm._fallback_file_state["mtime"] = None          # (a write in the same second)
+        put({"tripped": True, "events": {self.EV: NOW.timestamp() - 3600}})
+        self.assertEqual(self._meta().cutoff, td)              # the breaker holds
+        put({"tripped": False, "events": {self.EV: NOW.timestamp() - 60}})
+        self.assertEqual(self._meta().cutoff, td)              # met a minute ago: not yet
+        put({"events": {self.EV: NOW.timestamp() - imm.UNIVERSE_REFRESH_SECS}})
+        self.assertEqual(self._meta().cutoff, imm.RELEASE_GUARD_UNKNOWN)
+        # a market in a window Jack set by hand (r4, A7): as the bot, not stood down
+        with mock.patch.object(imm, "fallback_hand_listed", lambda t, ev: "its wave list"):
+            self.assertEqual(self._meta().cutoff, td)
 
 
 class TestScanArchive(unittest.TestCase):

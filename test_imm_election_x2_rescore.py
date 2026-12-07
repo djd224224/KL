@@ -1,9 +1,9 @@
 """Tests for imm_election_x2_rescore.py (hermetic: a synthetic dashboard model)."""
 import unittest
 
-import imm_election_x2_rescore as R
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import imm_election_x2_rescore as R
 
 FIELDS = ["rew", "pnl", "real", "du", "xfer", "fills", "cts", "usd", "mk", "mk_n",
           "mk_cts", "rest", "pos0", "pos1", "mk0", "mk1", "settled", "cr", "cs", "fx"]

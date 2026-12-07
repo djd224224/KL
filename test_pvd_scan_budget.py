@@ -10,9 +10,9 @@ from datetime import datetime, timedelta, timezone
 # the real ones here, and put the stand-ins back after (as test_pvd_scan_tiers does)
 _stubs = {m: sys.modules.pop(m) for m in ("incentive_mm", "kalshi_reads")
           if m in sys.modules and not getattr(sys.modules[m], "__file__", None)}
-import pvd_scan as ps  # noqa: E402
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import pvd_scan as ps  # noqa: E402
 sys.modules.update(_stubs)
 
 

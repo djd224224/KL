@@ -2051,6 +2051,9 @@ def _hour_window_mult(series: str, now_utc: datetime) -> float:
     # MULT=1 restores the global window for them.
     if not SCAN_HOUR_MULT and series in SCAN_GUARDED_SERIES:
         return 1.0
+    # ...nor a QUOTE trial (2026-12-04): x1, with no measurement behind it yet
+    if globals().get("quote_trial_series", lambda s: False)(series):
+        return 1.0
     mults = global_hour_mults(et.date())
     evening = evening_hour_mults(et.date())
     if not mults and not evening:
@@ -2438,6 +2441,8 @@ def saturday_size_mult(series: str, now_utc: datetime) -> float:
         return 1.0
     if is_daily_series(series) or any(series.startswith(p) for p in SAT_MULT_EXCLUDE):
         return 1.0
+    if globals().get("quote_trial_series", lambda s: False)(series):
+        return 1.0                       # a QUOTE trial is x1 (2026-12-04)
     return gated_sat_mult(et.date()) or SAT_SIZE_MULT
 
 
@@ -2745,6 +2750,9 @@ def size_test_arm(series: str) -> Optional[str]:
     # ...and the international rain dailies, sized by hand (2026-10-31)
     if rain_daily_intl_series(series):
         return None
+    # ...and a QUOTE trial, which is x1 (2026-12-04)
+    if globals().get("quote_trial_series", lambda s: False)(series):
+        return None
     key = (SIZE_TEST_SALT, series)
     if key not in _size_test_cache:
         _size_test_cache[key] = hashlib.sha256(f"{SIZE_TEST_SALT}:{series}".encode()).digest()[0] % 2
@@ -2909,6 +2917,9 @@ def applied_mention_mult(series: str) -> float:
     m *= globals().get("poke_size_boost", lambda s, n=None: 1.0)(series)
     # ...an international rain daily's base (RAIN_DAILY_INTL_BASE, 2026-10-31)
     m *= rain_daily_intl_base_mult(series)
+    # ...the family's size step (SIZE STEPS, P4 2026-12-04: x1, x1.5, x2.25 ... up
+    # to its ceiling)
+    m *= globals().get("size_step_mult", lambda s_: 1.0)(series)
     # ...and the base size split test's half (SIZE_TEST_MULT, 2026-10-26)
     return m * size_test_mult(series)
 
@@ -3796,10 +3807,294 @@ def note_programmed(tickers) -> None:
     EVENT_PROGRAMMED_SUFFIXES.update({k: frozenset(v) for k, v in sufs.items()})
 
 
+# THE COUNTS ON FILE (r4 2026-12-05): the live bot writes EVENT_PROGRAMMED_N to
+# PROGRAMMED_N_FILE when the counts change (and at least hourly), so a process
+# with no programs feed -- the 7am digest's event-cap check -- computes the event
+# rooms the bot does (load_programmed_counts, event_cap_peak). Before, it read 0
+# programmed strikes and judged every event against the most its cap could be.
+PROGRAMMED_N_FILE = "event_programmed_n.json"           # in STATUS_DIR
+PROGRAMMED_N_MAX_AGE_H = 6.0                            # older: not loaded
+_PROGRAMMED_FILE_IO = __name__ == "__main__"            # only the live bot writes it
+_programmed_saved: Dict[str, object] = {"counts": None, "at": 0.0}
+
+
+def save_programmed_counts(now_ts: Optional[float] = None) -> bool:
+    """The live bot's EVENT_PROGRAMMED_N to PROGRAMMED_N_FILE, when they changed
+    since its last write or that write is an hour old; True when written. A
+    failed write is logged and tried again at the next refresh."""
+    if not _PROGRAMMED_FILE_IO:
+        return False
+    now_ts = time.time() if now_ts is None else now_ts
+    if (_programmed_saved["counts"] == EVENT_PROGRAMMED_N
+            and now_ts - float(_programmed_saved["at"] or 0.0) < 3600.0):
+        return False
+    path = os.path.join(STATUS_DIR, PROGRAMMED_N_FILE)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"at": datetime.fromtimestamp(now_ts, timezone.utc).isoformat(
+                           timespec="seconds"),
+                       "events": dict(sorted(EVENT_PROGRAMMED_N.items()))},
+                      f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError as e:
+        log(f"[IMM] ! {PROGRAMMED_N_FILE} write failed ({e}); tried again next refresh")
+        return False
+    _programmed_saved.update(counts=dict(EVENT_PROGRAMMED_N), at=now_ts)
+    return True
+
+
+def load_programmed_counts(max_age_h: float = PROGRAMMED_N_MAX_AGE_H,
+                           now_ts: Optional[float] = None) -> Optional[int]:
+    """For a process with no programs feed: the live bot's counts from
+    PROGRAMMED_N_FILE into EVENT_PROGRAMMED_N; how many events, or None --
+    nothing loaded -- when the file is missing, will not read, or is older
+    than `max_age_h`."""
+    try:
+        with open(os.path.join(STATUS_DIR, PROGRAMMED_N_FILE), encoding="utf-8") as f:
+            data = json.load(f)
+        at = datetime.fromisoformat(str(data["at"]).replace("Z", "+00:00"))
+        at_ts = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).timestamp()
+        counts = {str(k): int(v) for k, v in data["events"].items()}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return None
+    now_ts = time.time() if now_ts is None else now_ts
+    if not now_ts - max_age_h * 3600.0 <= at_ts <= now_ts + 300.0:
+        return None
+    EVENT_PROGRAMMED_N.clear()
+    EVENT_PROGRAMMED_N.update({k: v for k, v in counts.items() if v > 0})
+    return len(EVENT_PROGRAMMED_N)
+
+
+# FAMILY CEILINGS (P4, 2026-12-04): SIZE_CEILINGS_FILE (STATUS_DIR/size_ceilings.json),
+# written by hand -- {"ceilings": {"<series, or a dashboard family>": {"event": N, "size": M}}}:
+# "event" the most EVENT ROOM FOLLOWS SIZE raises an event's net cap to (contracts; 0 = no rise),
+# "size" the most SIZE STEPS may grow the family over its size today (2.25 = two x1.5 steps; x1
+# or under = no step, never a cut). A series' own
+# entry wins over its family's (the dashboard's families: imm_dashboard.family_of, as the family
+# side leans read them). Hot-loaded by mtime (checked every HOT_FILE_CHECK_SECS); a bad read
+# keeps the last good one; no file = no ceilings set (event rooms up to EVENT_ROOM_CEILING, no
+# size steps).
+HOT_FILE_CHECK_SECS = 5.0
+_size_ceilings: dict = {"mtime": None, "checked": float("-inf"), "data": {}}
+_size_steps: dict = {"mtime": None, "checked": float("-inf"), "data": {}}
+
+
+def _hot_json(path: Optional[str], cache: dict) -> dict:
+    """The JSON object at `path`, re-read when its mtime moves (looked at most every
+    HOT_FILE_CHECK_SECS); {} with no file; a read that fails keeps the last good one.
+    cache["unread"]: the file is there and no good read of it stands (none since the
+    start, or since it was last gone)."""
+    if not path:
+        return {}
+    mono = time.monotonic()
+    if mono - cache["checked"] < HOT_FILE_CHECK_SECS:
+        return cache["data"]
+    cache["checked"] = mono
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        if cache["mtime"] is not None:
+            log(f"[IMM] {os.path.basename(path)}: gone, nothing set")
+        cache.update(mtime=None, data={}, good=False, unread=False)
+        return cache["data"]
+    if mt != cache["mtime"]:
+        cache["mtime"] = mt
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            if not isinstance(d, dict):
+                raise ValueError("not a JSON object")
+            cache.update(data=d, good=True, unread=False)
+            log(f"[IMM] {os.path.basename(path)}: read ({len(d.get('ceilings') or d.get('families') or {})} entries)")
+        except Exception as e:
+            cache["unread"] = not cache.get("good")
+            log(f"[IMM] ! {os.path.basename(path)}: unreadable ({type(e).__name__}: {e}); "
+                + ("the last good read stands" if cache.get("good") else
+                   "none has read since the start: nothing it could raise rises"))
+    return cache["data"]
+
+
+def _ceiling_entry(table: dict, series: str) -> Optional[dict]:
+    """A series' own entry in a family-keyed table, else its dashboard family's."""
+    e = table.get(series)
+    if isinstance(e, dict):
+        return e
+    fam = globals().get("series_family", lambda s_: "")(series)
+    e = table.get(fam) if fam else None
+    return e if isinstance(e, dict) else None
+
+
+def size_ceiling(series: str, key: str) -> Optional[float]:
+    """The family ceiling `key` ("event" or "size") that SIZE_CEILINGS_FILE sets for
+    `series` (its own entry, else its family's), None when none is set. 0 is a ceiling
+    ("event": 0 = no room over the family's cap); a negative or non-number is none."""
+    table = _hot_json(globals().get("SIZE_CEILINGS_FILE"), _size_ceilings).get("ceilings") or {}
+    if not isinstance(table, dict) or not table:
+        return None
+    e = _ceiling_entry(table, series)
+    if e is None or e.get(key) is None:
+        return None
+    try:
+        v = float(e[key])
+    except (TypeError, ValueError, OverflowError):     # (an int past a float: r4 2026-12-05)
+        return None
+    return v if math.isfinite(v) and v >= 0 else None
+
+
+# SIZE STEPS (P4; Jack 2026-12-03, "build P2, 4, 6": "You set a ceiling per family. The bot
+# steps toward it by x1.5 only while the change registry's 7-day readout of the last step is
+# positive, and steps back when it isn't"). imm_size_steps.py, run after the daily review's
+# registry pass, keeps SIZE_STEPS_FILE (STATUS_DIR/size_steps.json) -- {"families": {family:
+# {"mult": m, ...}}}, m 1, 1.5, 2.25 ... -- and registers every step in the change registry,
+# which reads it out at 7 days. The step rides applied_mention_mult, the family-size wire: the
+# rungs, the per-market and per-event caps and the skew knees step together, and the estimator
+# projects the stepped ladder against the payout floor. The family's "size" ceiling in
+# SIZE_CEILINGS_FILE bounds it here too, so lowering or deleting a ceiling takes the step back
+# within seconds. A hand-tuned ladder (a series with its own levels or cap) stays literal, as
+# the family multiple does. IMM_SIZE_STEPS=0: no step anywhere.
+SIZE_STEPS = os.environ.get("IMM_SIZE_STEPS", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def size_step_mult(series: str) -> float:
+    """The family size step `series` rests at (SIZE STEPS): its family's "mult" in
+    SIZE_STEPS_FILE, at most its "size" ceiling; 1.0 with no step, no ceiling or the switch off."""
+    if not SIZE_STEPS:
+        return 1.0
+    if globals().get("quote_trial_series", lambda s_: False)(series):
+        return 1.0      # a QUOTE trial is x1: no family step (landing review 2026-12-04)
+    fams = _hot_json(globals().get("SIZE_STEPS_FILE"), _size_steps).get("families") or {}
+    if not isinstance(fams, dict) or not fams:
+        return 1.0
+    e = _ceiling_entry(fams, series)
+    if e is None:
+        return 1.0
+    try:
+        m = float(e.get("mult") or 1.0)
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+    if not math.isfinite(m) or m <= 1.0:
+        return 1.0
+    # (a ceiling at or under x1 is no step -- never a cut: "size" bounds growth)
+    c = size_ceiling(series, "size")
+    return 1.0 if c is None or c <= 1.0 else min(m, c)
+
+
+# EVENT ROOM FOLLOWS SIZE (P4; Jack 2026-12-03, "build P2, 4, 6": "Every event cap =
+# programmed strikes x side size at the current hour, overnight and Saturday included, up to a
+# ceiling per family. album_event_room already does this for one family; this does it for
+# all"). THE CLASS: an event whose programmed strikes' one-side ladders at this hour's size -- the
+# family multiple and its size step, the quiet-hours and evening windows, the Saturday step, the
+# family's side lean -- add up to more than its net cap, which then splits each strike to cap /
+# strikes a side. Fixed one family at a time so far, each by name: KXRT 5,000 (11/10), the
+# precipitation counts 7,000 "so the 180 can sit overnight" (11/30), the rain / snow days 240 a
+# market (12/01), the index highs / lows 5,000 (12/03), the album's every strike at the hour
+# (12/03). Now every family's cap is at least that room (event_size_room), up to its ceiling:
+# its own "event" in SIZE_CEILINGS_FILE, else EVENT_ROOM_CEILING -- 5,000, what Jack chose for
+# KXRT, the index events and the GTA VI album. It never lowers a cap. A cap that is a pilot's or
+# a session's own risk term is its own ceiling and stays as it is: a wave's, the OpenRouter share
+# events' (one bet), an election night session's, the YouTube and Trump weekly pilots', the art
+# lots' and the AS-test families' (whose album room is their own). The room moves with the hour,
+# the album's way: a position built overnight past the day's room stops adding by day (nothing
+# is unwound). IMM_EVENT_ROOM_SIZE=0: the caps as before.
+EVENT_ROOM_SIZE = os.environ.get("IMM_EVENT_ROOM_SIZE", "1").strip().lower() not in (
+    "0", "off", "false", "no")
+EVENT_ROOM_CEILING = _env_float("IMM_EVENT_ROOM_CEILING", 5000.0)
+# event -> (minute, programmed strikes, room): the cap is read per market several times a cycle
+_event_room_memo: Dict[str, Tuple[int, int, float]] = {}
+
+
+def event_room_ceiling(series: str) -> float:
+    """The most EVENT ROOM FOLLOWS SIZE raises an event cap of `series` to: its family's
+    "event" ceiling (SIZE_CEILINGS_FILE), else EVENT_ROOM_CEILING -- and 0 (no rise) while
+    the file is there but has not read since the start: a ceiling of 0 in it would
+    otherwise read as 5,000 (r4 2026-12-05)."""
+    c = size_ceiling(series, "event")
+    if c is None and _size_ceilings.get("unread"):
+        return 0.0
+    return EVENT_ROOM_CEILING if c is None else c
+
+
+def event_size_room(event_ticker: str, now_utc: Optional[datetime] = None) -> float:
+    """Every programmed strike's one-side ladder at this hour (EVENT ROOM FOLLOWS SIZE):
+    EVENT_PROGRAMMED_N x the series' hour-scaled side (hour_scaled_levels: the family multiple
+    and step, the hour and Saturday windows) x its larger side lean x an award event's half
+    size before its reveal (awards_reveal_size_mult). 0 with no programmed strike. Kept a
+    minute per event when read at the live clock."""
+    n = EVENT_PROGRAMMED_N.get(event_ticker, 0)
+    if n <= 0:
+        return 0.0
+    now = now_utc or datetime.now(timezone.utc)
+    minute = int(now.timestamp() // 60)
+    if now_utc is None:
+        hit = _event_room_memo.get(event_ticker)
+        if hit is not None and hit[0] == minute and hit[1] == n:
+            return hit[2]
+    series = series_of(event_ticker)
+    side = float(sum(sz for _t, sz in hour_scaled_levels(series, now)))
+    lean = globals().get("series_side_mults", lambda s_: (1.0, 1.0))(series)
+    # an award event rests half its ladder in the days before its reveal: so
+    # does its room (r4 2026-12-05: it read the full ladder, and the cap rose
+    # past what the half size is there to hold). The per-market size-ups
+    # (yield, near-cliff, the floor boosts) stay out of it: the room is the
+    # smaller.
+    room = n * side * max(1.0, *lean) * awards_reveal_size_mult(f"{event_ticker}-X", now)
+    if now_utc is None:
+        if len(_event_room_memo) > 50000:
+            _event_room_memo.clear()
+        _event_room_memo[event_ticker] = (minute, n, room)
+    return room
+
+
 def event_cap_contracts(event_ticker: str) -> float:
-    """Per-event net cap, scaled commensurately with the family ladder
+    """Per-event net cap: the family's (event_cap_static), raised to the event's size
+    room up to its ceiling (EVENT ROOM FOLLOWS SIZE) unless it is a pilot's or a
+    session's own (event_cap_static's own=True)."""
+    return event_cap_at(event_ticker)
+
+
+def event_cap_at(event_ticker: str, now_utc: Optional[datetime] = None) -> float:
+    """event_cap_contracts with the room at `now_utc` (None: the live clock)."""
+    cap, own = _event_cap_static(event_ticker)
+    if own or not EVENT_ROOM_SIZE:
+        return cap
+    ceil_ = event_room_ceiling(series_of(event_ticker))
+    if ceil_ <= cap:
+        return cap
+    return max(cap, min(event_size_room(event_ticker, now_utc), ceil_))
+
+
+def event_cap_peak(event_ticker: str, now_utc: datetime, hours: int = 24) -> float:
+    """The most event_cap_contracts gave `event_ticker` over the last `hours`,
+    sampled each hour at the counts in EVENT_PROGRAMMED_N: what a position built
+    in that time may hold (the room moves with the hour, and nothing unwinds).
+    For an offline reader with the live bot's counts loaded
+    (load_programmed_counts)."""
+    return max(event_cap_at(event_ticker, now_utc - timedelta(hours=h))
+               for h in range(hours + 1))
+
+
+def event_cap_most(event_ticker: str) -> float:
+    """The most event_cap_contracts can give `event_ticker`: the room at its
+    ceiling. What an offline reader (no programmed strikes: the room reads 0)
+    judges a position against -- one built while the room was up holds past
+    the family's cap by design (landing review 2026-12-04)."""
+    cap, own = _event_cap_static(event_ticker)
+    if own or not EVENT_ROOM_SIZE:
+        return cap
+    return max(cap, event_room_ceiling(series_of(event_ticker)))
+
+
+def event_cap_static(event_ticker: str) -> float:
+    """The per-event net cap before EVENT ROOM FOLLOWS SIZE."""
+    return _event_cap_static(event_ticker)[0]
+
+
+def _event_cap_static(event_ticker: str) -> Tuple[float, bool]:
+    """(cap, own): the per-event net cap, scaled commensurately with the family ladder
     multiplier (mention x1.5 -> event cap 750; Jack 2026-07-28); the
-    OpenRouter market-share family's is SHARE_EVENT_CAP (_share_x1)."""
+    OpenRouter market-share family's is SHARE_EVENT_CAP (_share_x1). own = a
+    pilot's or a session's own risk term, which EVENT ROOM FOLLOWS SIZE leaves as it is."""
     # an event with a LIVE post-vote dead-book entry (Jack 2026-11-07: "cap at
     # 3k contracts per event", then "remove event cap"): PVD_EVENT_CAP. At the bot's 1,000 a 12-candidate
     # 2028 primary (KXDPRESPRIMARY-28NY) split it ~166 a side, under the list's
@@ -3808,19 +4103,19 @@ def event_cap_contracts(event_ticker: str) -> float:
     if _pvs and globals().get("PVD_EVENT_CAP", 0) > 0:
         _st = _pvs.get(event_ticker)
         if _st is not None and _st > datetime.now(timezone.utc):
-            return globals()["PVD_EVENT_CAP"]
+            return globals()["PVD_EVENT_CAP"], True
     series = series_of(event_ticker)
     if _share_x1(series):
-        return SHARE_EVENT_CAP
+        return SHARE_EVENT_CAP, True
     # an art lot (ART FLOOR BOOST, 2026-11-11): ART_EVENT_CAP
     if globals().get("art_boost_series", lambda s: False)(series):
-        return globals()["ART_EVENT_CAP"]
+        return globals()["ART_EVENT_CAP"], True
     # an election night session (2026-11-04): ENS_EVENT_CAP
     if series in globals().get("ENS_SERIES", ()):
-        return globals()["ENS_EVENT_CAP"]
+        return globals()["ENS_EVENT_CAP"], True
     # the YouTube #2 pilot (2026-10-05): YT2_EVENT_CAP net per event
     if series in globals().get("YT2_SERIES", ()) and globals().get("YT2_ENABLE"):
-        return globals()["YT2_EVENT_CAP"]
+        return globals()["YT2_EVENT_CAP"], True
     # the opportunistic AS test's families (gas 2026-10-25; Billboard and
     # VoteHub 2026-10-27)
     _asf = astest_family(series)
@@ -3828,13 +4123,13 @@ def event_cap_contracts(event_ticker: str) -> float:
         # (a first-week streams event before release: room for every
         # programmed strike's whole ladder, album_event_room, 2026-12-03)
         return max(astest_knob(_asf, "EVENT_CAP"),
-                   globals().get("album_event_room", lambda e: 0.0)(event_ticker))
+                   globals().get("album_event_room", lambda e: 0.0)(event_ticker)), True
     # the YouTube #1 leader-bid pilot (2026-10-14): YT1_EVENT_CAP net per event
     if series == globals().get("YT1_SERIES") and globals().get("YT1_ENABLE"):
-        return globals()["YT1_EVENT_CAP"]
+        return globals()["YT1_EVENT_CAP"], True
     # the YouTube weekly pilot (2026-10-06): YTW_EVENT_CAP net per event
     if series == globals().get("YTW_SERIES") and globals().get("YTW_ENABLE"):
-        return globals()["YTW_EVENT_CAP"]
+        return globals()["YTW_EVENT_CAP"], True
     # the Trump weekly pilots (2026-10-11): TWK_EVENT_CAP net per event --
     # TWK_SAY_EVENT_CAP for the TRUMPSAY group (2026-11-01): their RESTING cap;
     # TWK_SAY_FILL_CAP bounds their filled net in the quote loop
@@ -3842,21 +4137,21 @@ def event_cap_contracts(event_ticker: str) -> float:
         if series in globals().get("TWK_SAY_SERIES", ()):
             # (a group event's own resting cap: the GTA VI album's 5,000)
             return globals()["TWK_SAY_EVENT_RESTING_CAP"].get(
-                event_ticker_of(event_ticker), globals()["TWK_SAY_EVENT_CAP"])
-        return globals()["TWK_EVENT_CAP"]
+                event_ticker_of(event_ticker), globals()["TWK_SAY_EVENT_CAP"]), True
+        return globals()["TWK_EVENT_CAP"], True
     # the NFL auto families (2026-10-12) and the league auto families
     # (2026-10-15): the ladders' / escalators' event cap
     if nfl_auto_entry(series) is not None or league_auto_entry(series) is not None:
-        return MAX_EVENT_CONTRACTS * applied_mention_mult("KXNFLLADDERREC")
+        return MAX_EVENT_CONTRACTS * applied_mention_mult("KXNFLLADDERREC"), False
     # Rotten Tomatoes (Jack 2026-11-10: "increase per-event cap to 5k"):
     # RT_EVENT_CAP net per film event, in place of 1,000 x the family's x3
     if series == "KXRT" and globals().get("RT_EVENT_CAP", 0) > 0:
-        return globals()["RT_EVENT_CAP"]
+        return globals()["RT_EVENT_CAP"], False
     # the weekday-precipitation counts (Jack 2026-11-30: "5000 net across all
     # 33 cities, since they are one event", then "increase 5000 to 7000 so the
     # 180 can sit overnight"): PRECIP_DAYS_EVENT_CAP, ahead of FAIR LEAD's room
     if globals().get("precip_days_series", lambda s: False)(series):
-        return globals()["PRECIP_DAYS_EVENT_CAP"]
+        return globals()["PRECIP_DAYS_EVENT_CAP"], False
     # a rain / snow day series (THE DAY SERIES' ROOM, 2026-12-01):
     # WX_DAY_EVENT_PER_MARKET for each of the event's programmed markets, never
     # under what the rules below give it
@@ -3883,11 +4178,11 @@ def event_cap_contracts(event_ticker: str) -> float:
                    globals()["FAIR_LEAD_EVENT_PER_MARKET"]
                    * EVENT_PROGRAMMED_N.get(event_ticker, 0),
                    MAX_EVENT_CONTRACTS * applied_mention_mult(series),
-                   wx_room, idx_room)
+                   wx_room, idx_room), False
     # (a Zillow far month's x5 too: THE FAR MONTHS, home_far_mult)
     return max(MAX_EVENT_CONTRACTS * applied_mention_mult(series)
                * globals().get("home_far_mult", lambda t: 1.0)(event_ticker),
-               wx_room, idx_room)
+               wx_room, idx_room), False
 
 
 # CORRELATED EXPOSURE GROUPS (Jack 2026-11-29: "build a mechanism more generally
@@ -4644,6 +4939,9 @@ def event_top_n_for(series: str) -> int:
     if graduate_auto_rules(series):
         # a graduate family member by Kalshi metadata (2026-10-12): the
         # graduates' 3 per event
+        return _scaled_top_n(SCAN_GRADUATE_EVENT_TOP_N)
+    if globals().get("quote_trial_rules", lambda s: False)(series):
+        # a QUOTE trial (2026-12-04): the graduates' 3 per event too
         return _scaled_top_n(SCAN_GRADUATE_EVENT_TOP_N)
     if awards_auto_rules(series):
         if series == GOODREADS_SERIES:
@@ -10915,6 +11213,11 @@ def scan_universe_reason(ticker: str) -> Optional[str]:
     if IncentiveMarketMaker._allowed(ticker):
         return "allowed"
     series = series_of(ticker)
+    # the INFO-RISK GATE (2026-12-03) holds a series out of every automatic
+    # path, the scan's too: one the normal book refuses for it is no scan
+    # candidate either
+    if info_risk_held(series) is not None:
+        return "info_risk"
     # A family-suffix series with no source verdict yet (2026-09-22, see
     # ALLOW_FAMILY_SUFFIXES) is the normal book's to judge, not the scan's:
     # next refresh it resolves into `allowed` (Carbon Arc) or, verdict
@@ -10925,6 +11228,16 @@ def scan_universe_reason(ticker: str) -> Optional[str]:
     if any(series.startswith(p) for p in SCAN_EXCLUDE_PREFIXES):
         return "excluded_family"
     return None
+
+
+def scan_numeric_strike(ticker: str, strike_type: Optional[str] = None) -> bool:
+    """A numeric threshold strike: Kalshi's strike_type is one of the
+    threshold kinds, or the ticker's strike segment reads T286 / B90 / 4.1400
+    / T1.2M (scan_shape_reason's 'shape' test; the QUOTE trials' live-feed
+    screen too)."""
+    parts = ticker.split("-")
+    return strike_type in SCAN_NUMERIC_STRIKE_TYPES or (
+        len(parts) >= 3 and bool(_SCAN_STRIKE_RE.match(parts[-1])))
 
 
 def scan_shape_reason(ticker: str, strike_type: Optional[str] = None,
@@ -10965,12 +11278,8 @@ def scan_shape_reason(ticker: str, strike_type: Optional[str] = None,
         if not (fiscal and parse_event_month(ticker) is not None) \
                 and not cutoff_known:
             return "undated"
-    if SCAN_REQUIRE_NUMERIC:
-        parts = ticker.split("-")
-        by_type = strike_type in SCAN_NUMERIC_STRIKE_TYPES
-        by_ticker = len(parts) >= 3 and bool(_SCAN_STRIKE_RE.match(parts[-1]))
-        if not (by_type or by_ticker):
-            return "shape"
+    if SCAN_REQUIRE_NUMERIC and not scan_numeric_strike(ticker, strike_type):
+        return "shape"
     return None
 
 
@@ -14273,6 +14582,383 @@ def graduate_auto_rules(series: str) -> bool:
         ov is None or ov == SERIES_OVERRIDES.get(GRADUATE_AUTO_PARENT))
 
 
+# OFF FILES (r3, 2026-12-05). An env kill switch reaches only the process
+# whose own launcher sets it -- the bot's, not the family watch's, the
+# enroller's, imm_why's or the emails', which import this module under their
+# own env. So each P1-P6 switch also reads a file in STATUS_DIR: while it is
+# there the feature is off in every process that reads this module, within
+# OFF_FILE_TTL_S, with no launcher edit and no restart. Create the file to
+# turn the feature off; delete it to turn it back on.
+#   info_risk_gate_off.txt        THE INFO-RISK GATE (P1)  or IMM_INFO_RISK_GATE=0
+#   quote_trials_off.txt          QUOTE TRIALS (P2)        or IMM_QUOTE_TRIALS=0
+#   shape_auto_off.txt            ENROLL BY SHAPE (P2)     or IMM_SHAPE_AUTO=0
+#   fallback_cutoff_rule_off.txt  FALLBACK CUTOFFS (P6)    or IMM_FALLBACK_CUTOFF_RULE=0
+OFF_FILE_TTL_S = 30.0               # each file is looked up at most this often
+_off_files: Dict[str, Tuple[float, bool]] = {}      # path -> (looked up at, there)
+
+
+def off_file_present(name: str, what: str) -> bool:
+    """STATUS_DIR holds the off file `name` (OFF FILES; looked up at most every
+    OFF_FILE_TTL_S). Logs when that changes; `what` names the feature."""
+    path = os.path.join(STATUS_DIR, name)
+    now = time.time()
+    at, there = _off_files.get(path, (float("-inf"), False))
+    if now - at >= OFF_FILE_TTL_S:
+        was, there = there, os.path.exists(path)
+        if there != was:
+            log(f"[IMM] {what} {'OFF' if there else 'back ON'}: {name} "
+                f"{'found' if there else 'gone'} in {STATUS_DIR}")
+        _off_files[path] = (now, there)
+    return there
+
+
+# QUOTE TRIALS (2026-12-04, P2 of the hand-intervention study; Jack 2026-12-03
+# "build P2, 4, 6": "a QUOTE or QUOTE WITH CARE call that passes P1 is
+# enrolled at x1. It gets its own loss budget and a 14-day readout in the
+# morning email"). The family watch calls each paying series no rule admits
+# (imm_family_watch.quote_call, where the info-risk gate's DON'T QUOTE comes
+# first) and writes each QUOTE / QUOTE WITH CARE call here: {"series": {S:
+# {"call", "why", "title", "category", "since", "budget", "sources" (its
+# settlement sources as the open scan reads them), "state": "on" |
+# "stopped", "stopped_at", "stopped_why"}}}. Hot-reloaded by mtime at import
+# and every universe refresh. A member "on" is admitted (ADMISSION_PATHS) on
+# the trial guard set -- QUOTE_TRIAL_PARENT, a copy of the open-scan
+# graduates' (safe-join, the scan ladder and caps, no rate bar) at x1, never
+# a family size -- with the graduates' SCAN_GRADUATE_EVENT_TOP_N markets per
+# event, and none of the size-ups: no quiet-hours, evening or Saturday
+# multiplier, out of the base size split test (a series' own stand-down hours
+# still apply). Each of its markets also passes the open scan's
+# realtime-risk rules (quote_trial_screen, in _screen): it has a stand-down
+# guard, and no live settlement feed covers its resolution or settles it as a
+# categorical. The watch never trials a series the bot quoted before (a
+# decision took it out: imm_quote_trials.quoted_series). The watch stops a
+# trial whose loss since its start reaches its budget (imm_quote_trials
+# .LOSS_USD, IMM_QUOTE_TRIAL_LOSS_USD: rewards + fills, marked):
+# it leaves the book and its positions ride; a stopped trial is never
+# enrolled again by the watch. A member with no budget check on file for
+# QUOTE_TRIAL_UNCHECKED_MAX_H is out too (below). IMM_QUOTE_TRIALS=0 takes
+# every trial out (positions ride).
+QUOTE_TRIALS = os.environ.get("IMM_QUOTE_TRIALS", "1") == "1"
+QUOTE_TRIALS_OFF_NAME = "quote_trials_off.txt"          # (OFF FILES)
+QUOTE_TRIALS_FILE = "quote_trials.json"                 # in STATUS_DIR
+# the members' guard set: a key only, no such Kalshi series
+QUOTE_TRIAL_PARENT = "KXQUOTETRIAL"
+SERIES_OVERRIDES[QUOTE_TRIAL_PARENT] = replace(
+    SERIES_OVERRIDES[SCAN_GRADUATE_ARCHETYPE], size_mult=None)
+QUOTE_TRIAL_SERIES: Dict[str, dict] = {}                # series -> its "on" entry
+# the cutoff sources a trial market is never quoted on (quote_trial_screen)
+QUOTE_TRIAL_UNBUFFERED_SRCS = ("occurrence", "expiration", "ticker?", "earnings lead", "none")
+# An unreadable trial file stands its members this long at most: while it will
+# not read nothing checks their budgets (the family watch saves nothing over
+# it), so then they go out, positions riding, until it reads (r3 2026-12-05;
+# the watch's own pause on an unchecked budget is 24 h too).
+QUOTE_TRIAL_UNREADABLE_MAX_H = 24.0
+# A trial quotes only while its budget is checked (r4 2026-12-05): the family
+# watch writes "budget_checked_at" into the file at each check, and a member
+# whose last check -- or its start, when later -- is older than
+# QUOTE_TRIAL_UNCHECKED_MAX_H is out, positions riding, until a check is on
+# file. The watch pauses such a trial as well, but only on a run that reaches
+# its trial pass; before this, a watch failing earlier on every run left the
+# trials quoting unchecked with no end.
+QUOTE_TRIAL_UNCHECKED_MAX_H = 24.0
+QUOTE_TRIAL_UNCHECKED: set = set()                      # members out on that rule
+_quote_trials_state: Dict[str, Optional[float]] = {"mtime": 0.0, "bad_since": None,
+                                                   "checked_at": 0.0}
+
+
+def quote_trials_path() -> str:
+    return os.path.join(STATUS_DIR, QUOTE_TRIALS_FILE)
+
+
+def _quote_trials_unreadable_expire() -> int:
+    """QUOTE_TRIAL_UNREADABLE_MAX_H after the trial file stopped reading, the
+    members go out; how many went."""
+    bad = _quote_trials_state.get("bad_since")
+    if (bad is None or not QUOTE_TRIAL_SERIES
+            or time.time() - bad < QUOTE_TRIAL_UNREADABLE_MAX_H * 3600.0):
+        return 0
+    n = len(QUOTE_TRIAL_SERIES)
+    QUOTE_TRIAL_SERIES.clear()
+    log(f"[IMM] ! quote trials file unreadable for {QUOTE_TRIAL_UNREADABLE_MAX_H:g}h: {n} "
+        f"trial(s) out, positions riding, until it reads")
+    return n
+
+
+def _trial_epoch(iso) -> float:
+    """A time on the trial file (ISO; no zone reads as UTC) as epoch seconds,
+    0.0 when it does not parse."""
+    try:
+        t = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return 0.0
+
+
+def _quote_trials_unchecked() -> int:
+    """Judge again which members have no budget check on file for
+    QUOTE_TRIAL_UNCHECKED_MAX_H (QUOTE_TRIAL_UNCHECKED); how many changed. A
+    check or a start ahead of now counts as none: either would keep a trial in
+    the book unchecked."""
+    now = time.time()
+
+    def _past(ts: float) -> float:
+        return ts if ts <= now + 300.0 else 0.0
+    checked = _past(float(_quote_trials_state.get("checked_at") or 0.0))
+    stale = {s for s, e in QUOTE_TRIAL_SERIES.items()
+             if now - max(checked, _past(_trial_epoch(e.get("since"))))
+             > QUOTE_TRIAL_UNCHECKED_MAX_H * 3600.0}
+    went, back = stale - QUOTE_TRIAL_UNCHECKED, (QUOTE_TRIAL_UNCHECKED - stale) & set(
+        QUOTE_TRIAL_SERIES)
+    if went:
+        log(f"[IMM] ! quote trials: no budget check on file for "
+            f"{QUOTE_TRIAL_UNCHECKED_MAX_H:g}h: {', '.join(sorted(went))} out, positions "
+            f"riding, until one is")
+    if back:
+        log(f"[IMM] quote trials: budget checked again: {', '.join(sorted(back))} back")
+    QUOTE_TRIAL_UNCHECKED.clear()
+    QUOTE_TRIAL_UNCHECKED.update(stale)
+    return len(went) + len(back)
+
+
+def load_quote_trials() -> int:
+    """Re-read QUOTE_TRIALS_FILE when it changed, and judge the members'
+    budget checks again (QUOTE_TRIAL_UNCHECKED_MAX_H, logged when one
+    changes); the file's members changed, else 0."""
+    n = _load_quote_trials_file()
+    _quote_trials_unchecked()
+    return n
+
+
+def _load_quote_trials_file() -> int:
+    """Re-read QUOTE_TRIALS_FILE when it changed; members changed, else 0.
+    Only an entry in state "on" is a member. Refuses mention books and
+    blocklisted series. No file, no member (as at a start: a deleted file
+    left its members quoting until a restart, r3 2026-12-05)."""
+    try:
+        mtime = os.path.getmtime(quote_trials_path())
+    except FileNotFoundError:
+        _quote_trials_state["mtime"], _quote_trials_state["bad_since"] = 0.0, None
+        _quote_trials_state["checked_at"] = 0.0
+        n = len(QUOTE_TRIAL_SERIES)
+        if n:
+            QUOTE_TRIAL_SERIES.clear()
+            log(f"[IMM] ! quote trials file gone: {n} trial(s) out, positions riding")
+        return n
+    except OSError:
+        return 0
+    if mtime == _quote_trials_state["mtime"]:
+        return _quote_trials_unreadable_expire()
+    _quote_trials_state["mtime"] = mtime
+    try:
+        with open(quote_trials_path(), encoding="utf-8") as f:
+            data = json.load(f) or {}
+        if not isinstance(data, dict) or not isinstance(data.get("series") or {}, dict):
+            raise ValueError('not {"series": {...}}')
+    except (OSError, ValueError) as e:
+        # a file that will not read or is not in its shape (a hand edit): the
+        # members stand as they were, read again when it changes. Never a
+        # raise: this runs at import, where one stops the bot starting
+        # (landing review 2026-12-04)
+        if _quote_trials_state.get("bad_since") is None:
+            _quote_trials_state["bad_since"] = time.time()
+        log(f"[IMM] ! quote trials file unreadable: {e}; the members stand "
+            f"{QUOTE_TRIAL_UNREADABLE_MAX_H:g}h at most")
+        return _quote_trials_unreadable_expire()
+    _quote_trials_state["bad_since"] = None
+    _quote_trials_state["checked_at"] = _trial_epoch(data.get("budget_checked_at"))
+    fresh: Dict[str, dict] = {}
+    for s, e in (data.get("series") or {}).items():
+        s = str(s).strip()
+        if not isinstance(e, dict) or str(e.get("state") or "") != "on":
+            continue
+        if not s.startswith("KX") or "MENTION" in s:
+            continue
+        if any(s.startswith(p) for p in SERIES_BLOCKLIST_PREFIXES) \
+                or series_pattern_blocked(s):
+            log(f"[IMM] ! refused blocklisted series in quote trials: {s}")
+            continue
+        fresh[s] = dict(e)
+    changed = len(set(fresh) ^ set(QUOTE_TRIAL_SERIES))
+    QUOTE_TRIAL_SERIES.clear()
+    QUOTE_TRIAL_SERIES.update(fresh)
+    if changed:
+        log(f"[IMM] quote trials: {len(fresh)} on ({changed} changed)")
+    return changed
+
+
+def quote_trials_on() -> bool:
+    """QUOTE TRIALS are on: IMM_QUOTE_TRIALS is "1" (the default) in this
+    process and STATUS_DIR holds no QUOTE_TRIALS_OFF_NAME (OFF FILES)."""
+    return QUOTE_TRIALS and not off_file_present(QUOTE_TRIALS_OFF_NAME, "QUOTE trials")
+
+
+def quote_trial_series(series: str) -> bool:
+    """A QUOTE trial member (QUOTE_TRIALS_FILE, state "on") with its budget
+    checked (QUOTE_TRIAL_UNCHECKED_MAX_H); nothing while the trials are off
+    (quote_trials_on)."""
+    return (series in QUOTE_TRIAL_SERIES and series not in QUOTE_TRIAL_UNCHECKED
+            and quote_trials_on())
+
+
+def quote_trial_rules(series: str) -> bool:
+    """A trial member on the trial guard set (or not yet inherited, before
+    the refresh's ensure_family_override)."""
+    ov = SERIES_OVERRIDES.get(series)
+    return quote_trial_series(series) and (
+        ov is None or ov == SERIES_OVERRIDES.get(QUOTE_TRIAL_PARENT))
+
+
+def quote_trial_screen(meta, entry: Optional[dict] = None) -> Optional[str]:
+    """THE TRIALS' REALTIME SCREENS (2026-12-04): the open scan's rules for
+    realtime risk (NO CATEGORY BAN, Jack 2026-09-06: "watch out for adverse
+    selection and realtime risk") on a trial market, which is quoted as a scan
+    candidate is: on no fair model and no hand dating. None = quotable; else
+    _screen's reason:
+      trial_undated          no stand-down guard -- no cutoff from its ticker's
+                             day, Kalshi's occurrence or a start on file -- so
+                             quoting it would quote straight through whatever
+                             resolves it (scan_shape_reason's 'undated';
+                             IMM_SCAN_REQUIRE_DATED=0 waives it for both)
+      trial_sources_unknown  the entry names no settlement sources (the family
+                             watch reads them at enrollment): fail closed
+      trial_live_source      a settlement source is a live feed
+                             (SCAN_LIVE_SOURCE_KEYWORDS) and either the reward
+                             window covers the market's resolution
+                             (live_reward_overlaps: the live-feed rule's prongs
+                             A and B, Jack 2026-09-24) or the strike is no
+                             numeric threshold (scan_numeric_strike): a
+                             categorical on a live feed -- a leaderboard --
+                             jumps on every update, which the scan's 'shape'
+                             rule kept out of it (KXLLM1: LM Arena, makers
+                             -24.7c/ct in the 2 min after an update, 9/27)
+    `entry`: the series' QUOTE_TRIAL_SERIES entry by default; the family watch
+    passes the one it is about to write."""
+    e = entry if entry is not None else (QUOTE_TRIAL_SERIES.get(meta.series) or {})
+    if SCAN_REQUIRE_DATED and meta.cutoff is None:
+        return "trial_undated"
+    if getattr(meta, "cutoff_src", None) in QUOTE_TRIAL_UNBUFFERED_SRCS:
+        # trial_unbuffered: a cutoff AT Kalshi's occurrence or expiration (no
+        # buffer: orders rest to the release minute), an uncorroborated ticker
+        # date or an undated call's lead -- an unreviewed series quotes only
+        # on its ticker's day, a row or a start (landing review 2026-12-04)
+        return "trial_unbuffered"
+    sources = e.get("sources")
+    if not isinstance(sources, list) or not all(isinstance(b, str) for b in sources):
+        # (a number in the list raised in sources_are_live, in _screen: r4 2026-12-05)
+        return "trial_sources_unknown"
+    if sources_are_live(sources) and (live_reward_overlaps(meta) or (
+            SCAN_REQUIRE_NUMERIC and not scan_numeric_strike(meta.ticker))):
+        return "trial_live_source"
+    return None
+
+
+# ENROLL BY SHAPE (2026-12-04, P2: "a new series whose category, settlement
+# source and strike structure match an enrolled family joins it. It inherits
+# the family's fair value, dating, size, caps, release pause and correlated
+# group"). The new-series pass (imm_earnings_overrides.enroll_new_series ->
+# imm_shape_join) writes here a paying series no rule takes whose SHAPE --
+# Kalshi's category, contract, settlement sources, frequency and strike
+# types, as the info-risk sweep reads them -- is exactly that of a family
+# admitted by a LIST (the hand list, the enroller file, the hand prefixes):
+# every listed sibling of that shape on one guard set, no sibling admitted by
+# a RULE (a rule that left the series out decided it), and none of the
+# sibling's name-keyed rules missing for the series (imm_shape_join.rule_gaps:
+# every *_series predicate and series set, the hour and Saturday sizes, a
+# correlated group -- such a family needs its rule widened instead). The file:
+# {"series": {S: {"sibling", "shape", "title", "since"}}}, hot-reloaded by
+# mtime at import and every refresh. A member is admitted while its sibling's
+# list still admits the sibling, and takes the sibling's own guard set
+# (ensure_family_override): its size, caps, price band, cutoff and release
+# guard rules. The release pause follows its rules' sources, as for any
+# series. A finecon sibling's match joins the finecon group's file instead.
+# IMM_SHAPE_AUTO=0 takes every member out (positions ride).
+# A finecon join is a row of the finecon file (its group's own admission):
+# the switch stops new ones; one already joined stays until its row goes.
+SHAPE_AUTO = os.environ.get("IMM_SHAPE_AUTO", "1") == "1"
+SHAPE_AUTO_OFF_NAME = "shape_auto_off.txt"              # (OFF FILES)
+SHAPE_AUTO_FILE = "shape_auto_series.json"              # in STATUS_DIR
+SHAPE_AUTO_SERIES: Dict[str, str] = {}                  # series -> its sibling
+_shape_auto_state = {"mtime": 0.0}
+
+
+def shape_auto_path() -> str:
+    return os.path.join(STATUS_DIR, SHAPE_AUTO_FILE)
+
+
+def shape_auto_on() -> bool:
+    """ENROLL BY SHAPE is on: IMM_SHAPE_AUTO is "1" (the default) in this
+    process and STATUS_DIR holds no SHAPE_AUTO_OFF_NAME (OFF FILES)."""
+    return SHAPE_AUTO and not off_file_present(SHAPE_AUTO_OFF_NAME, "enroll by shape")
+
+
+def _shape_ok_name(s: str) -> bool:
+    return s.startswith("KX") and "MENTION" not in s \
+        and not any(s.startswith(p) for p in SERIES_BLOCKLIST_PREFIXES) \
+        and not series_pattern_blocked(s)
+
+
+def load_shape_auto_series() -> int:
+    """Re-read SHAPE_AUTO_FILE when it changed; members changed, else 0.
+    Refuses mention books, blocklisted names (either side), a sibling that is
+    itself a member, and an entry without a sibling. No file, no member (as at
+    a start; r4 2026-12-05: a deleted file left its members joined until a
+    restart, as the trials' did before r3)."""
+    try:
+        mtime = os.path.getmtime(shape_auto_path())
+    except FileNotFoundError:
+        _shape_auto_state["mtime"] = 0.0
+        n = len(SHAPE_AUTO_SERIES)
+        if n:
+            SHAPE_AUTO_SERIES.clear()
+            log(f"[IMM] ! shape auto file gone: {n} join(s) out, positions riding")
+        return n
+    except OSError:
+        return 0
+    if mtime == _shape_auto_state["mtime"]:
+        return 0
+    _shape_auto_state["mtime"] = mtime
+    try:
+        with open(shape_auto_path(), encoding="utf-8") as f:
+            data = json.load(f) or {}
+        if not isinstance(data, dict) or not isinstance(data.get("series") or {}, dict):
+            raise ValueError('not {"series": {...}}')
+    except (OSError, ValueError) as e:
+        # (never a raise: this runs at import -- see load_quote_trials)
+        log(f"[IMM] ! shape auto file unreadable: {e}; the members stand")
+        return 0
+    rows = data.get("series") or {}
+    fresh: Dict[str, str] = {}
+    for s, e in rows.items():
+        s = str(s).strip()
+        sib = str((e or {}).get("sibling") or "").strip() if isinstance(e, dict) else ""
+        if not sib or sib == s or sib in rows or not _shape_ok_name(s) \
+                or not _shape_ok_name(sib):
+            log(f"[IMM] ! shape auto {s}: refused (sibling {sib!r})")
+            continue
+        fresh[s] = sib
+    changed = sum(1 for s in set(fresh) | set(SHAPE_AUTO_SERIES)
+                  if fresh.get(s) != SHAPE_AUTO_SERIES.get(s))
+    SHAPE_AUTO_SERIES.clear()
+    SHAPE_AUTO_SERIES.update(fresh)
+    if changed:
+        log(f"[IMM] shape auto series: {len(fresh)} joined ({changed} changed)")
+    return changed
+
+
+def shape_sibling_listed(sibling: str) -> bool:
+    """The sibling is admitted by a list still: the hand list, the enroller
+    file or a hand prefix."""
+    return sibling in ALLOW_SERIES or sibling in EXTRA_ALLOW_SERIES \
+        or any(sibling.startswith(p) for p in ALLOW_SERIES_PREFIXES)
+
+
+def shape_auto_series(series: str) -> bool:
+    """A member joined by its shape whose sibling's list still admits it;
+    nothing while enroll by shape is off (shape_auto_on)."""
+    sib = SHAPE_AUTO_SERIES.get(series)
+    return bool(sib) and shape_sibling_listed(sib) and shape_auto_on()
+
+
 # MENTIONS BY KALSHI CATEGORY (Jack 2026-10-13: "build 3 Mentions as
 # auto-family (but dont include things like KXTRUMPSAY / -COMPANY / -MONTH
 # that require it's own rules and run a week or month with no broadcast to
@@ -14956,6 +15642,317 @@ def load_named_event_news() -> int:
             + ("; ".join(f"{e} dark to {fresh[e].get('until')}" for e in running)
                or "none running"))
     return changed
+
+
+# INFO-RISK GATE (Jack 2026-12-03: "Build P1 and P3", P1 of the hand-intervention
+# study). Who decides the outcome, and when? A series ONE PERSON OR ONE OFFICE
+# DECIDES, AT A TIME OF ITS OWN CHOOSING -- a run or a drop-out, an endorsement, a
+# pick for a post, an executive act, a court's ruling, a company's launch, a
+# player's next team, an appearance -- is known first by whoever decides it and
+# lands as one jump. No AUTOMATIC path admits it: every family file, every name
+# pattern and every rule in _allowed is refused it, and it goes on Jack's weekly
+# list instead. imm_info_risk.py reads Kalshi's terms (every paying market's
+# rules, the events' titles, the strike shape) and writes the verdicts; each
+# class it holds is one Jack already decided (its source is in that file). Open
+# stays open: a number someone publishes, a public vote or a legislature's
+# process (his 11/06 rule and 11/30 "Yes keep quoting" of five bills under the
+# 3h news pause), a game, a ceremony, a broadcast, a decision at a set time.
+# Before this, five word lists answered the question five ways on part of the
+# text (study 2026-12-03: their union flagged 2 of the 18 series stopped or
+# questioned as news-driven since July); they still run behind this gate.
+# What Jack listed by hand wins: the code allowlists (ALLOW_SERIES,
+# ALLOW_SERIES_PREFIXES), the named events, a wave list's markets, and his
+# keeps -- INFO_RISK_KEEP_FILE ({"series": {S: {"at", "why"}}}) or
+# IMM_INFO_RISK_KEEP=S1,S2. A held series' positions ride, as under every other
+# out. No verdict on file = open (the watch reads a new series within its run,
+# and the enrollment writers ask before they enroll). Hot-reloaded by mtime at
+# every universe refresh. IMM_INFO_RISK_GATE=0 turns it off (the files stay).
+INFO_RISK_GATE = os.environ.get("IMM_INFO_RISK_GATE", "1") != "0"
+# THE SWITCH FILE (landing review P1-5, 2026-12-05): the env var reaches only
+# the process whose own launcher sets it, so with the bot's gate off the family
+# watch kept its DON'T QUOTE calls and drops, and the Monday list kept saying
+# "held". A file named INFO_RISK_OFF_NAME in STATUS_DIR turns the gate off for
+# every process that asks info_risk_held (the bot, the family watch, imm_why,
+# the wave enrollers) with no launcher edit and no restart (OFF FILES): create
+# it to turn the gate off, delete it to turn the gate back on. The sweep still
+# reads and files verdicts while it is off (P2's shape join reads their shapes).
+INFO_RISK_OFF_NAME = "info_risk_gate_off.txt"
+
+
+def info_risk_gate_on() -> bool:
+    """The info-risk gate is on: IMM_INFO_RISK_GATE is not "0" in this process
+    and STATUS_DIR holds no INFO_RISK_OFF_NAME (OFF FILES)."""
+    return INFO_RISK_GATE and not off_file_present(INFO_RISK_OFF_NAME, "info-risk gate")
+INFO_RISK_VERDICTS_FILE = "info_risk_verdicts.json"   # in STATUS_DIR: imm_info_risk.py writes it
+INFO_RISK_KEEP_FILE = "info_risk_keep.json"           # in STATUS_DIR: Jack's keeps
+INFO_RISK_KEEP_ENV = frozenset(
+    s.strip() for s in os.environ.get("IMM_INFO_RISK_KEEP", "").split(",") if s.strip())
+INFO_RISK_HELD: Dict[str, dict] = {}
+INFO_RISK_KEEP: Set[str] = set()
+_info_risk_state = {"mtimes": (None, None)}
+
+
+def info_risk_paths() -> Tuple[str, str]:
+    """(the verdict file, Jack's keep file), in STATUS_DIR."""
+    return (os.path.join(STATUS_DIR, INFO_RISK_VERDICTS_FILE),
+            os.path.join(STATUS_DIR, INFO_RISK_KEEP_FILE))
+
+
+def _info_risk_read(path: str) -> Optional[Dict[str, dict]]:
+    """A file's {"series": {...}}: {} when it is missing or names no series
+    ({} or null: as imm_info_risk._read_series reads it, r4 2026-12-05 -- the
+    bot read an empty keep file as broken, the enroller as no keeps), None
+    when it is there but will not read (a hand edit gone wrong): the caller
+    keeps what it had and reads it again once it changes."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    ser = data.get("series") or {}
+    if not isinstance(ser, dict):
+        return None
+    return {str(k): (v if isinstance(v, dict) else {}) for k, v in ser.items()}
+
+
+def load_info_risk(verdicts_in: Optional[Dict[str, dict]] = None) -> int:
+    """Re-read the verdicts and the keeps when either changed; the series
+    whose standing changed, else 0. A missing verdict file holds nothing
+    (open); a file that is there but will not read keeps the last verdicts
+    and keeps, and is read again next refresh. `verdicts_in`: a dry enroll's
+    own verdicts, read in place of the file's under the same rules (Jack's
+    keeps; no keep file, no gate), so a dry run holds what the real run would
+    (r3 2026-12-05: it held what the real run let through); the next plain
+    call reads the files again."""
+    paths = info_risk_paths()
+    mt = []
+    for p in paths:
+        try:
+            mt.append(os.path.getmtime(p))
+        except OSError:
+            mt.append(None)
+    mt = tuple(mt)
+    if verdicts_in is None and mt == _info_risk_state["mtimes"]:
+        return 0
+    verdicts = (_info_risk_read(paths[0]) if verdicts_in is None
+                else {str(k): (v if isinstance(v, dict) else {}) for k, v in verdicts_in.items()})
+    keeps = _info_risk_read(paths[1])
+    if verdicts is None or keeps is None:
+        if verdicts_in is None:
+            # read again once either file changes, not at every refresh (r4
+            # 2026-12-05: re-read and logged every 10 minutes)
+            _info_risk_state["mtimes"] = mt
+        stand = ("the last verdicts and keeps stand" if _info_risk_state.get("read") else
+                 "nothing is held until it reads (none has read since the start)")
+        log(f"[IMM] ! info-risk gate: {paths[0] if verdicts is None else paths[1]} "
+            f"will not read; {stand}")
+        return 0
+    _info_risk_state["read"] = True
+    if verdicts and mt[1] is None:
+        # NO KEEP FILE, NO GATE (landing review 2026-12-04): Jack's keeps live
+        # only there (KXPRESRUN, KXPRESRUNBOTH2, KXUSSENRUN, 12/03), and the
+        # sweep writes verdicts, never keeps -- a verdict file without them (a
+        # run-logs reset, a deploy that copied the verdicts first) would pull
+        # his pilots. Nothing is held until the keep file is there.
+        if not _info_risk_state.get("unarmed"):
+            log(f"[IMM] ! info-risk gate NOT ARMED: {paths[1]} is missing (Jack's "
+                f"keeps); nothing is held until it is there")
+        _info_risk_state["unarmed"] = True
+        verdicts = {}
+    else:
+        _info_risk_state["unarmed"] = False
+    _info_risk_state["mtimes"] = mt if verdicts_in is None else ("in memory", mt)
+    held = {s: v for s, v in verdicts.items() if str(v.get("verdict") or "") == "hold"}
+    keep = set(keeps)
+    before = {s for s in INFO_RISK_HELD if s not in INFO_RISK_KEEP}
+    INFO_RISK_HELD.clear()
+    INFO_RISK_HELD.update(held)
+    INFO_RISK_KEEP.clear()
+    INFO_RISK_KEEP.update(keep)
+    after = {s for s in INFO_RISK_HELD if s not in INFO_RISK_KEEP}
+    changed = len(before ^ after)
+    if changed:
+        _off = "" if info_risk_gate_on() else " -- the gate is OFF, so none is held"
+        log(f"[IMM] info-risk gate: {len(after)} series held out of automatic admission "
+            f"({changed} changed; {len(keep | set(INFO_RISK_KEEP_ENV))} kept by Jack){_off}")
+    return changed
+
+
+def info_risk_held(series: str) -> Optional[dict]:
+    """The verdict that holds `series` out of automatic admission, else None:
+    open, unread, kept by Jack, or the gate off (IMM_INFO_RISK_GATE=0, or
+    INFO_RISK_OFF_NAME in STATUS_DIR)."""
+    held = INFO_RISK_HELD.get(series)
+    if (held is None or series in INFO_RISK_KEEP or series in INFO_RISK_KEEP_ENV
+            or not info_risk_gate_on()):
+        return None
+    return held
+
+
+def info_risk_hand_listed(series: str) -> Optional[str]:
+    """The list of Jack's own picks that names `series`, or None. His pick is a
+    keep: the gate holds only what a rule admits on its own. The lists are the
+    allowlist sets and prefixes, the AS-test families named by hand (Billboard,
+    VoteHub, MLB next team and the nights family -- not the daily picks, which
+    imm_astest_picks.py makes), the Trump weekly pilot (KXEOWEEK bids only
+    2026-10-11, the monthly TRUMPSAY series 11/01), the YouTube weekly pilot,
+    the CPI pilot and the MLB MVP rounds. (The replay of 2026-12-03 found the
+    gate holding four of his pilots when it read the allowlist alone.)"""
+    if series in ALLOW_SERIES or any(series.startswith(p) for p in ALLOW_SERIES_PREFIXES):
+        return "hand list"
+    fam = astest_member_family(series)
+    if fam in ("BB", "VH", "MLB"):
+        return f"AS test {fam} family"
+    if twk_series(series):
+        return "Trump weekly pilot"
+    if YTW_ENABLE and series == YTW_SERIES:
+        return "YouTube weekly pilot"
+    if series in CPI_PILOT_SERIES:
+        return "CPI pilot"
+    if mlb_mvp_series(series):
+        return "MLB MVP rounds"
+    return None
+
+
+# ADMISSION PATHS (2026-12-03, P3 of the hand-intervention study: "every dark
+# market says why"). The family clauses IncentiveMarketMaker._allowed ORs, by
+# name, in its old order -- one table, so imm_why.py can say WHICH list or rule
+# admits a market and can never drift from what the bot does. Each check reads
+# the module's names when it runs (refreshes rebind them, tests patch them).
+# A new admission rule is a new row here.
+ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
+    ("hand list (ALLOW_SERIES)", lambda s, t: s in ALLOW_SERIES),
+    ("enroller file (extra_allow_series.json)", lambda s, t: s in EXTRA_ALLOW_SERIES),
+    ("finecon group (FINECON_SERIES)", lambda s, t: s in FINECON_SERIES),
+    ("Vercel family", lambda s, t: bool(vercel_series(s))),
+    ("crypto open family", lambda s, t: bool(crypto_open_series(s))),
+    ("name suffix (ALLOW_SERIES_SUFFIXES)",
+     lambda s, t: any(s.endswith(suf) for suf in ALLOW_SERIES_SUFFIXES)),
+    ("family suffix, source-verified (ALLOW_FAMILY_SUFFIXES)",
+     lambda s, t: bool(family_series_allowed(s))),
+    ("name pattern (ALLOW_SERIES_PATTERNS)", lambda s, t: bool(series_pattern_allowed(s))),
+    ("election family", lambda s, t: bool(election_series(s))),
+    ("datacenter family", lambda s, t: bool(datacenter_series(s))),
+    ("rainstorm span", lambda s, t: bool(rainstorm_span_allowed(t))),
+    ("rain period", lambda s, t: bool(rain_period_gated(t))),
+    ("rain monthly", lambda s, t: bool(rain_monthly_auto(s)) and not rain_period_ticker(t)),
+    ("YouTube weekly pilot", lambda s, t: bool(ytw_pilot_ticker(t))),
+    ("TWK event", lambda s, t: bool(twk_event_ticker(t))),
+    ("snow monthly", lambda s, t: bool(snow_monthly_series(s))),
+    ("snow days", lambda s, t: bool(snow_days_series(s))),
+    ("precipitation days", lambda s, t: bool(precip_days_series(s))),
+    ("big sky", lambda s, t: bool(bigsky_series(s))),
+    ("temperature threshold", lambda s, t: bool(temp_threshold_series(s))),
+    ("rain daily city", lambda s, t: bool(rain_daily_city_ticker(t))),
+    ("rain day", lambda s, t: bool(rain_day_series(s))),
+    ("resort snow", lambda s, t: bool(resort_snow_series(s))),
+    ("Broadway fair", lambda s, t: bool(bway_fair_series(s))),
+    ("Broadway season", lambda s, t: bool(bway_season_series(s))),
+    ("ERCOT fair", lambda s, t: bool(ercot_fair_series(s))),
+    ("low temperature family", lambda s, t: bool(lowt_series(s))),
+    ("high temperature family", lambda s, t: bool(hight_series(s))),
+    ("CPI pilot", lambda s, t: bool(cpi_pilot_active(t))),
+    ("NFL head-to-head", lambda s, t: bool(nfl_h2h_series(s))),
+    ("NFL auto (nfl_auto_series.json)", lambda s, t: nfl_auto_entry(s) is not None),
+    ("league auto (league_auto_series.json)", lambda s, t: league_auto_entry(s) is not None),
+    ("awards auto (awards_extra_series.json)", lambda s, t: bool(awards_extra_series(s))),
+    ("MLB MVP", lambda s, t: bool(mlb_mvp_series(s))),
+    ("graduate auto (graduate_auto_series.json)", lambda s, t: bool(graduate_auto_series(s))),
+    ("mention auto (mention_auto_series.json)", lambda s, t: bool(mention_auto_series(s))),
+    ("Politics auto (politics_auto_series.json)", lambda s, t: bool(politics_auto_series(s))),
+    ("listed combo", lambda s, t: bool(listed_combo_admitted(s))),
+    ("AS test", lambda s, t: bool(astest_new_series(s)) and bool(astest_pick_event_ok(t))),
+    ("road race", lambda s, t: bool(marathon_series(s))),
+    ("Zillow home auto", lambda s, t: bool(home_auto_allowed(s))),
+    ("QUOTE trial (quote_trials.json)", lambda s, t: bool(quote_trial_series(s))),
+    ("shape join (shape_auto_series.json)", lambda s, t: bool(shape_auto_series(s))),
+    ("hand prefix (ALLOW_SERIES_PREFIXES)",
+     lambda s, t: any(s.startswith(p) for p in ALLOW_SERIES_PREFIXES)),
+)
+
+
+def reload_hot_files(now_utc: Optional[datetime] = None, client=None,
+                     tag: str = "[IMM]") -> None:
+    """Every file the bot hot-reloads, in its order: the call-time overrides
+    and auto-enrolled series written since the last refresh (daily tasks, hand
+    edits), the gates' files and the fairs' -- cheap mtime checks, no restart
+    needed. The bot runs it at the top of every refresh_universe. An offline
+    tool that judges what the bot admits or quotes (imm_why, imm_upcoming,
+    imm_feed_audit, imm_model_coverage) runs this same one, so a new loader is
+    added once and no hand-kept copy drifts (2026-12-03: imm_upcoming's copy
+    lacked load_precip_days, and the dark list called 33 KXPRECIPNIGHTSWEEKENDS
+    markets "no family" while the bot quoted them). `client` lets the crypto
+    open family re-read Kalshi's category (None: its file only -- an offline
+    tool never writes it)."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    load_file_event_overrides()
+    load_extra_allow_series()
+    load_astest_picks(now_utc)    # the AS test's daily picks (2026-10-27)
+    load_finecon_extra_series()
+    load_vercel_series()          # discovered Vercel series (2026-11-13)
+    refresh_crypto_open_series(client)   # crypto open family (2026-11-13)
+    load_election_extra_series()
+    load_pvd_markets()            # post-vote dead books (2026-11-04)
+    load_nfl_auto_series()        # NFL auto families (2026-10-12)
+    load_league_auto_series()     # NBA / WNBA / MLB auto families (2026-10-15)
+    load_awards_extra_series()    # awards by Kalshi tag (2026-10-12)
+    load_graduate_auto_series()   # graduate families by metadata (2026-10-12)
+    load_mention_auto_series()    # single-event mentions by category (2026-10-13)
+    load_politics_auto_series()   # the politics family by category (2026-11-06)
+    load_quote_trials()           # the family watch's QUOTE trials (2026-12-04)
+    load_shape_auto_series()      # series joined by their shape (2026-12-04)
+    load_named_event_news()       # named events' news stand-downs (2026-12-02)
+    load_info_risk()              # the info-risk gate's verdicts + keeps (2026-12-03)
+    load_election_dates_extra()   # hot-reloaded rows (2026-10-07)
+    load_awards_dates_extra()
+    load_family_verdicts()
+    load_sat_gate()
+    load_rain_fair()
+    load_lowt_fair()              # low-temperature fair (2026-10-23)
+    load_lowt_period_fair()       # ... and its period events (2026-11-13)
+    load_hight_fair()             # high-temperature fair (2026-10-23)
+    _ca_n, _ca_moved = load_ca_fair()
+    if _ca_moved:
+        log(f"{tag} ca-fair reloaded: {_ca_n} series, "
+            f"{_ca_moved} with a new read")
+    _or_n, _or_moved = load_or_fair()
+    if _or_moved:
+        log(f"{tag} or-fair reloaded: {_or_n} events, "
+            f"{_or_moved} with a new day")
+    load_rain_monthly()
+    load_snow_monthly()
+    load_cpi_fair()
+    load_rain_wknd()
+    load_snow_days()              # snow-day counts (2026-11-14)
+    load_precip_days()            # weekday-precipitation counts (2026-11-29)
+    load_resort_snow()
+    load_bway_fair()              # Broadway weekly attendance (2026-10-25)
+    load_approve_fair()           # RCP approval (2026-10-26)
+    load_tmention_fair()          # Trump mention base rates (2026-10-26)
+    load_ercot_fair()             # ERCOT daily peak (2026-10-26)
+    load_rt_fair()
+    _sh_n, _sh_moved = load_share_fair()
+    if _sh_moved:
+        log(f"{tag} share-fair reloaded: {_sh_n} events, "
+            f"{_sh_moved} with a new day")
+    _vc_n, _vc_moved = load_vercel_fair()
+    if _vc_moved:
+        log(f"{tag} vercel-fair reloaded: {_vc_n} events, "
+            f"{_vc_moved} with a new anchor")
+    _vb_n = load_vercel_blend()        # VERCEL FAIR BLEND weights (2026-11-25)
+    if _vb_n > 0:
+        log(f"{tag} vercel blend weights reloaded (fit "
+            f"{_vercel_blend_state['at']}): {vercel_blend_desc()}")
+    if YTW_ENABLE:
+        load_ytw_fair()
+    if YT1_ENABLE:
+        load_yt1_fair()
+    load_gb_fair()
+    load_dc_fair()
 
 
 # PAUSES REST THEIR CLOSE (Jack 2026-12-01: "On pauses, should it only pause the
@@ -16124,12 +17121,59 @@ FAMILY_OVERRIDE_PARENTS = (
     # awards by Kalshi tag (2026-10-12): the awards rule set, see
     # AWARDS_EXTRA_FILE; last, so a family named above keeps its own
     ("predicate", awards_extra_series, AWARDS_AUTO_PARENT),
+    # QUOTE trials (2026-12-04): the graduates' guard set at x1, see
+    # QUOTE_TRIALS_FILE
+    ("predicate", quote_trial_series, QUOTE_TRIAL_PARENT),
 )
 _family_override_warned: Set[str] = set()
 
 
+def trial_guard_conflict(series: str) -> Optional[str]:
+    """The guard set other than the trial's that `series` would take as a QUOTE
+    trial member (ensure_family_override's order), else None. On another
+    family's guard set a trial skips its own screens and its markets-an-event
+    limit and takes that family's size (quote_trial_rules), so the family
+    watch starts no such trial (landing review 2026-12-04)."""
+    ov = SERIES_OVERRIDES.get(series)
+    if ov is not None and ov != SERIES_OVERRIDES.get(QUOTE_TRIAL_PARENT):
+        return "its own guard set"
+    if SHAPE_AUTO_SERIES.get(series) and shape_auto_on():
+        return f"its shape sibling {SHAPE_AUTO_SERIES[series]}"
+    for kind, pat, parent in FAMILY_OVERRIDE_PARENTS:
+        if parent == QUOTE_TRIAL_PARENT:
+            return None
+        try:
+            if kind == "prefix":
+                hit = series.startswith(pat)
+            elif kind == "pattern":
+                hit = bool(pat.fullmatch(series))
+            elif kind == "family_suffix":
+                hit = series.endswith(pat) and not (
+                    FAMILY_SOURCE_CHECK and family_verdict(series) is False)
+            elif kind == "predicate":
+                hit = bool(pat(series))
+            else:
+                hit = series.endswith(pat) and (series in ALLOW_SERIES
+                                                or series in EXTRA_ALLOW_SERIES)
+        except Exception:       # noqa: BLE001 -- a rule that cannot say claims it
+            hit = True
+        if hit:
+            return parent
+    return None
+
+
 def ensure_family_override(series: str) -> None:
     if series in SERIES_OVERRIDES:
+        return
+    sib = SHAPE_AUTO_SERIES.get(series)
+    if sib and shape_sibling_listed(sib) and shape_auto_on():
+        # ENROLL BY SHAPE (2026-12-04): the sibling's own guard set -- its
+        # own entry, or the one its family gave it; none when it has none
+        ensure_family_override(sib)
+        ov = SERIES_OVERRIDES.get(sib)
+        if ov is not None:
+            SERIES_OVERRIDES[series] = ov
+            log(f"[IMM] {series}: family override inherited from {sib} (its shape)")
         return
     for kind, pat, parent in FAMILY_OVERRIDE_PARENTS:
         if kind == "prefix":
@@ -16741,6 +17785,8 @@ def yield_size_eligible(series: str) -> bool:
         return False       # the OpenRouter share family stays x1 (2026-10-03)
     if scan_graduate_series(series):
         return False       # open-scan graduates keep the scan's size (2026-10-03)
+    if globals().get("quote_trial_series", lambda s_: False)(series):
+        return False       # a QUOTE trial stays x1 (landing review 2026-12-04)
     if series in FINECON_SERIES or series in FINECON_FAMILY:
         return False
     # a family multiplier, or a hand-tuned ladder / cap / quote-all spec
@@ -16915,7 +17961,13 @@ STICKY_DEATH_REASONS = frozenset(
      # OpenRouter market share (2026-10-01): the same, for its 3 per event
      "share_no_read", "share_fair",
      # a HAND STOP (MARKET_STOP_FILE, 2026-12-03): out until its "until"
-     "hand_stop"})
+     "hand_stop",
+     # a QUOTE trial's realtime screens (quote_trial_screen, 2026-12-04): no
+     # guard, a live feed over its resolution or on a categorical, or its
+     # sources unread -- or its cutoff unbuffered (r3 2026-12-05: a market
+     # quoted last refresh was waived past it, to the release minute)
+     "trial_undated", "trial_live_source", "trial_sources_unknown",
+     "trial_unbuffered"})
 
 # THE BOT YIELDS TO THE HUMAN (user decision 2026-07-11). Jack trades some
 # mention markets by hand on the same account. If the account's position on a
@@ -17004,6 +18056,10 @@ EVENT_LEVEL_STANDOFF = os.environ.get("IMM_EVENT_STANDOFF", "1") == "1"
 STATUS_DIR = os.environ.get(
     "IMM_STATUS_DIR", r"C:\Users\jackd\Documents\KL\run-logs\incentive-mm")
 HALT_FILE = os.path.join(STATUS_DIR, "HALT")
+# FAMILY CEILINGS (hand-written) and SIZE STEPS (imm_size_steps.py), P4 2026-12-04
+SIZE_CEILINGS_FILE = os.environ.get("IMM_SIZE_CEILINGS_FILE",
+                                    os.path.join(STATUS_DIR, "size_ceilings.json"))
+SIZE_STEPS_FILE = os.environ.get("IMM_SIZE_STEPS_FILE", os.path.join(STATUS_DIR, "size_steps.json"))
 # UNWIND ONLY (Jack 2026-11-08: "Turn it back on only for unwinding
 # positions", after the 2028 wave's pick-offs and "Turn off bot"). While this
 # file exists every market the bot manages quotes only the side that reduces
@@ -18502,6 +19558,7 @@ _CONFIG_CODE_KNOBS = (
     "RT_FLOOR_BOOST_MAX",         # RT up to x2.5 to clear the payout floor (2026-11-01)
     "INDEX_FLOOR_BOOST_MAX", "INDEX_FLOOR_BOOST_SIDE_CAP",   # INDEX FLOOR BOOST (2026-12-02)
     "INDEX_EVENT_CAP", "INDEX_BOOST_MARKET_CAP",             # INDEX EVENT ROOM (2026-12-03)
+    "EVENT_ROOM_SIZE", "EVENT_ROOM_CEILING", "SIZE_STEPS",   # P4: EVENT ROOM FOLLOWS SIZE, SIZE STEPS (2026-12-04)
     # RT locked strikes, 500 a side (2026-11-03)
     "RT_LOCKED_MODE", "RT_LOCKED_MIN_REVIEWS", "RT_LOCKED_MIN_GAP", "RT_LOCKED_P",
     "RT_LOCKED_MAX_DAYS", "RT_LOCKED_SIDE",
@@ -19589,6 +20646,9 @@ load_awards_extra_series()     # awards by Kalshi tag (beside the election file)
 load_graduate_auto_series()    # graduate families by Kalshi metadata (ditto)
 load_mention_auto_series()     # single-event mentions by Kalshi category (ditto)
 load_politics_auto_series()    # the politics family by Kalshi category (ditto)
+load_quote_trials()            # the family watch's QUOTE trials (2026-12-04)
+load_shape_auto_series()       # series joined by their shape (2026-12-04)
+load_info_risk()               # the info-risk gate's verdicts + keeps (2026-12-03)
 
 
 # ----------------------------------------------------------------------------
@@ -24065,6 +25125,10 @@ def series_side_mults(series: str) -> Tuple[float, float]:
     (1.0, 1.0)."""
     if series in SIDE_MULT_SERIES:
         return SIDE_MULT_SERIES[series]
+    if globals().get("quote_trial_series", lambda s_: False)(series):
+        # a QUOTE trial is x1 a side: no family lean -- its family's record is
+        # the call's evidence, not its size (landing review 2026-12-04)
+        return (1.0, 1.0)
     # the TRUMPSAY group quotes flat (Jack 2026-11-01: "Flat 20 a side", over
     # Other mentions' 0.75 / 1.5 lean; see TWK_SAY_SERIES) -- and so does an
     # election night session (ENS_SERIES, Jack 2026-11-03: "Yes, all at 20")
@@ -30895,6 +31959,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                                     close_time: Optional[datetime] = None,
                                     market: Optional[dict] = None,
                                     pvd_stop: bool = True,
+                                    moved_by: Optional[List[Tuple[str, str]]] = None,
                                     ) -> Optional[datetime]:
     """Series-level tighteners every cutoff PRODUCER must run: the
     CLOSE-ANCHORED rule (cutoff_from_close_min, e.g. hourly temp close-10),
@@ -30918,9 +31983,35 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
     parseable month -- no object passed, or text without "for <Month>
     <Year>" -- gets RELEASE_GUARD_UNKNOWN, a cutoff already in the past: a
     producer that forgets the object stands the market down rather than
-    quoting it through the print on the ticker-date fallback."""
+    quoting it through the print on the ticker-date fallback.
+
+    `moved_by` (CUTOFF SOURCE, 2026-12-04): a list each rule that moves the
+    cutoff appends (kind, rule) to -- kind "stop" for a deliberate stop,
+    "row" for a date a verified row gives, "unknown" when it stands the
+    market down for want of a date; cutoff_source_after reads it."""
     note_release_sources(series, market)       # the release pause's map (2026-10-22)
     ov = SERIES_OVERRIDES.get(series)
+    _was = [cutoff]
+
+    def _moved(kind: str, rule: str, unknown: Optional[str] = None,
+               row: Optional[datetime] = None) -> None:
+        # CUTOFF SOURCE: the rule that just moved the cutoff, if one did -- or
+        # a "row" rule whose date (`row`: a start, sale day, reveal or voting
+        # day on file) IS the cutoff, moved or not (r3 2026-12-05: KXECMOVD-
+        # 28NOV07's verified Nov 7 2028 row equals its ticker date, so it moved
+        # nothing, the source stayed the uncorroborated ticker date, and
+        # FALLBACK CUTOFFS stood it down -- 33 markets in 6 election-family
+        # events; every row rule passes its date, the class of that one). A
+        # row a min() leaves behind an earlier cutoff names nothing, and a stop
+        # that lands on the cutoff names nothing: its date may be the ticker's
+        # own.
+        if moved_by is not None and (
+                cutoff != _was[0]
+                or (row is not None and cutoff is not None and cutoff == row
+                    and cutoff != RELEASE_GUARD_UNKNOWN)):
+            moved_by.append(("unknown", unknown or rule) if cutoff == RELEASE_GUARD_UNKNOWN
+                            else (kind, rule))
+        _was[0] = cutoff
     # POWER SLAP (Jack 2026-10-23: "Powerslap bot should stop before match
     # start, not at midnight et"). Kalshi gives no start time before a card:
     # each match's market closes when the match begins (10/23's closed one
@@ -30935,23 +32026,29 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
     _say_stop = TWK_SAY_EVENT_STOPS.get(event_ticker)
     if _say_stop is not None:
         cutoff = _say_stop if cutoff is None else min(cutoff, _say_stop)
+    _moved("stop", "its event's say stop")
     # a NAMED EVENT's stop (NAMED_EVENTS, 2026-11-26), the earlier one winning
     _named_stop = named_event_stop(event_ticker)
     if _named_stop is not None:
         cutoff = _named_stop if cutoff is None else min(cutoff, _named_stop)
+    _moved("stop", "its named event's stop")
     # a WEEKEND WEEKLY event's Monday stop (WEEKEND_WEEKLY, 2026-12-05:
     # KX30YMORTW out at 07:00 ET on the Monday of its print week)
     _ww_stop = weekend_weekly_stop(event_ticker)
     if _ww_stop is not None:
         cutoff = _ww_stop if cutoff is None else min(cutoff, _ww_stop)
+    _moved("stop", "its weekend weekly's Monday stop")
+    _row: Optional[datetime] = None
     if series == POWERSLAP_SERIES:
         start = EVENT_START_OVERRIDES.get(event_ticker)
         if start is not None:
-            cutoff = start - timedelta(minutes=OVERRIDE_BUFFER_MIN)
+            cutoff = _row = start - timedelta(minutes=OVERRIDE_BUFFER_MIN)
+    _moved("row", "its card's start on file", row=_row)
     # MARATHONS (2026-10-30, see MARATHON_PREFIX): out before the division's
     # start on file -- here as well as in the resolver, since the orphan-
     # restore producer never asks the resolver -- and with none on file,
     # stood down.
+    _row = None
     if marathon_series(series):
         start = EVENT_START_OVERRIDES.get(event_ticker)
         if start is None:
@@ -30962,8 +32059,9 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"until research or imm_earnings_overrides.py --set adds "
                         f"its division's start")
         else:
-            early = start - timedelta(minutes=OVERRIDE_BUFFER_MIN)
+            early = _row = start - timedelta(minutes=OVERRIDE_BUFFER_MIN)
             cutoff = early if cutoff is None else min(cutoff, early)
+    _moved("row", "its race start on file", "no race start on file", row=_row)
     # NOTE the event-day EXTENDER (event_day_cutoff_et) deliberately does NOT
     # live here — it shifts the ticker-date CANDIDATE inside trade_cutoff_utc,
     # before min() runs, so an occurrence-based cutoff still wins. Applying it
@@ -30974,11 +32072,13 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         mins = rt_settled_close_min(series, ov.cutoff_from_close_min, market)
         anchored = close_time - timedelta(minutes=mins)
         cutoff = anchored if cutoff is None else min(cutoff, anchored)
+    _moved("stop", "its series' stop before the close")
     if ov and ov.cutoff_before_event_min is not None:
         td = parse_event_date(event_ticker)
         if td is not None:
             early = td - timedelta(minutes=ov.cutoff_before_event_min)
             cutoff = early if cutoff is None else min(cutoff, early)
+    _moved("stop", "its series' stop before the event day")
     if hight_series(series):
         # HIGH-TEMPERATURE FAMILY (2026-10-23, see HIGHT_ENABLE): out at 20:45
         # ET the evening before the market day, ahead of high_temp_trading's
@@ -30987,6 +32087,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         # it too; no date in the ticker -> stood down (fail closed).
         stop = hight_stop_utc(event_ticker)
         cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", "the high-temperature evening stop", "no date in its ticker")
     if bigsky_series(series):
         # BIG SKY (2026-10-13): out BIGSKY_STOP_DAYS before its month starts;
         # no month in the ticker -> stood down (fail closed), logged once
@@ -30996,6 +32097,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"Big Sky stop needs the month in {event_ticker} "
                         f"(<YYMON>) -- standing it down (fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", "Big Sky's stop before its month", "no month in its ticker")
     if rain_daily_city_series(series) and note_rain_daily_station(series, market) is None:
         # PER-CITY RAIN DAILIES (2026-10-30): quoted once a market's rules
         # name a US station, "(Kxxx)" -- or (2026-10-31) a non-US one
@@ -31011,6 +32113,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                             f"non-US one like LFPG) -- a per-city rain daily stands "
                             f"down (fail closed)")
             cutoff = RELEASE_GUARD_UNKNOWN
+    _moved("stop", "a non-US rain daily's stop", "no station in its rules")
     if temp_threshold_series(series):
         # MONTHLY COLD THRESHOLDS (2026-10-30): out TEMP_THRESHOLD_STOP_DAYS
         # before the period's first day; unreadable -> stood down (fail
@@ -31022,6 +32125,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"{event_ticker}'s rules or ticker -- standing it down "
                         f"(fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", "the cold-threshold stop", "no period start in its rules or ticker")
     if STRAIT_WEEKLY_STOP_DAYS > 0 and strait_weekly_member(series, market):
         # STRAIT WEEKLIES (2026-11-08, see STRAIT_WEEKLY_STOP_DAYS): out at
         # 00:00 UTC two days before the week ends (Friday 7 PM ET) through
@@ -31035,6 +32139,8 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"{event_ticker}'s rules or ticker -- standing it down "
                         f"(fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", f"the strait weekly's last {STRAIT_WEEKLY_STOP_DAYS:g} days",
+           "the week's last day unreadable")
     first = same_day_first_start(event_ticker) if same_day_speaker(series) else None
     if first is not None:
         # SAME-DAY SECOND EVENT (2026-10-15): out once the speaker's earlier
@@ -31050,6 +32156,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                 f"({first[0].astimezone(ET):%H:%M} ET) -- the speaker's first "
                 f"event of the day reveals the second's words")
         cutoff = early if cutoff is None else min(cutoff, early)
+    _moved("stop", "its speaker's earlier event that day")
     if mention_auto_series(series) and cutoff is None \
             and event_ticker not in EVENT_START_OVERRIDES:
         # MENTION AUTO WITH NO EVENT WINDOW (2026-10-13): no start on file and
@@ -31058,6 +32165,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         # event keeps 00:00 ET of its ticker's day; a start on file, the
         # resolver's start - OVERRIDE_BUFFER_MIN.
         cutoff = RELEASE_GUARD_UNKNOWN
+    _moved("unknown", "no event window or start on file")
     if ov and ov.release_guard_day is not None:
         ym = market_data_month(market)
         if ym is None:
@@ -31069,6 +32177,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         else:
             guard = release_guard_cutoff(ym[0], ym[1], ov.release_guard_day)
         cutoff = guard if cutoff is None else min(cutoff, guard)
+    _moved("stop", "its data release guard", "no data month in its text")
     if series in AUCTION_DATE_SERIES:
         # AUCTION-DAY CUTOFF (2026-09-25, see AUCTION_DATE_SERIES): out at
         # 00:00 ET on the earliest sale day the rules, a hand row, the
@@ -31082,6 +32191,8 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"{event_ticker}'s rules or an event_start_overrides "
                         f"row -- standing it down (fail closed)")
         cutoff = ad if cutoff is None else min(cutoff, ad)
+    _moved("row", "its auction sale day", "no sale date in its rules or on file",
+           row=ad if series in AUCTION_DATE_SERIES else None)
     if ov and ov.pre_event_days is not None:
         # AWARDS PRE-EVENT STAND-DOWN (2026-09-25, see AWARDS_SERIES): out
         # pre_event_days before the event's start; a table-only family's
@@ -31142,6 +32253,8 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
             if ov.pre_event_dates_only and occ is not None and cutoff == occ:
                 cutoff = None
         cutoff = pre if cutoff is None else min(cutoff, pre)
+    _moved("row", "its award reveal on file less its stand-down days",
+           "no award date on file", row=pre if ov and ov.pre_event_days is not None else None)
     if election_series(series):
         # ELECTION DAY (see ELECTION_DATES): out at the start of the VERIFIED
         # voting day. It REPLACES what came in -- trade_cutoff_utc built that
@@ -31167,10 +32280,15 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         if hand is not None:
             eday = min(eday, hand - timedelta(minutes=OVERRIDE_BUFFER_MIN))
         cutoff = eday
+    # (the family's rows -- a voting day, a term end -- are its own research,
+    # never Kalshi's dates: one that gives the cutoff names it, moved or not)
+    _moved("row", "its verified election day", "no verified election day",
+           row=cutoff if election_series(series) else None)
     if event_ticker in ENS_EVENTS:
         # an election night session ends at ENS_END, in place of whatever
         # came in (its start is the series' blackout_et)
         cutoff = ENS_END
+    _moved("stop", "its election night session's end")
     # ...and a post-vote dead book at its listed stop, per MARKET (the event's
     # other bands keep the voting-day cutoff). The stop REPLACES the cutoff only
     # for an election series -- lifting the voting-day stand-down is what the
@@ -31187,9 +32305,11 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
             cutoff = _pvd["stop"]
         else:
             cutoff = min(cutoff, _pvd["stop"])
+    _moved("stop", "its wave list's stop")
     hard = series_hard_expiry_utc(series, event_ticker)
     if hard is not None:
         cutoff = hard if cutoff is None else min(cutoff, hard)
+    _moved("stop", "its series' hard expiry")
     if vercel_series(series):
         # VERCEL PRE-D CUTOFF (2026-09-27, see VERCEL_ENABLE): out
         # VERCEL_CUTOFF_BEFORE_D_MIN before the measured UTC day starts --
@@ -31204,6 +32324,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         else:
             pre = d0 - timedelta(minutes=VERCEL_CUTOFF_BEFORE_D_MIN)
         cutoff = pre if cutoff is None else min(cutoff, pre)
+    _moved("stop", "Vercel's stop before the measured day", "no measured day in its ticker")
     if yt2_series(series):
         # YOUTUBE #2 PILOT CUTOFF (2026-10-05, see YT2_ENABLE): the close
         # anchor above (YT2_CUTOFF_FROM_CLOSE_MIN before the close) is the
@@ -31222,16 +32343,19 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
             end = d0 + timedelta(days=1,
                                  minutes=-YT2_CUTOFF_BEFORE_DAY_END_MIN)
             cutoff = end if cutoff is None else min(cutoff, end)
+    _moved("stop", "its chart day's end", "no chart day in its ticker")
     if yt1_series(series):
         # YOUTUBE #1 LEADER-BID PILOT (2026-10-14, see YT1_MODE): out at the
         # end of the UTC chart day; unparseable -> stood down
         d0 = yt2_chart_day(event_ticker)
         end = RELEASE_GUARD_UNKNOWN if d0 is None else d0 + timedelta(days=1)
         cutoff = end if cutoff is None else min(cutoff, end)
+    _moved("stop", "its chart day's end", "no chart day in its ticker")
     if ytw_series(series) and ytw_event_code(event_ticker) is None:
         # YOUTUBE WEEKLY PILOT (2026-10-06): the close anchor above is the
         # cutoff; an event whose artist code does not parse stands down
         cutoff = RELEASE_GUARD_UNKNOWN
+    _moved("unknown", "no artist code in its ticker")
     if mort_series(series):
         # LONG-DATED MORTGAGE CUTOFF (2026-09-28, see MORT_ENABLE): out
         # MORT_CUTOFF_BUFFER_DAYS before the measurement week of the first
@@ -31245,6 +32369,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"mortgage shape (year-end / how-high-in-a-year) -- "
                         f"standing it down (fail closed)")
         cutoff = mc if cutoff is None else min(cutoff, mc)
+    _moved("stop", "the mortgage measurement-week stop", "not a modelled mortgage shape")
     if home_series(series):
         # ZILLOW HOME VALUE CUTOFF (2026-11-12, see HOME_ENABLE): the end of
         # the 3rd of the next month since 2026-11-25 (QUOTE THROUGH THE 3RD)
@@ -31257,6 +32382,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"{event_ticker} has no DDMMMYY day to cut off at -- "
                         f"standing it down (fail closed)")
         cutoff = hc if cutoff is None else min(cutoff, hc)
+    _moved("stop", "Zillow's stop after the 3rd", "no day in its ticker")
     # CARBON ARC LATE-MONTH STOP (Jack 2026-09-24 pm, see CA_LATE_STOP_DAYS):
     # keyed on the bot's own source verdict, not the name, so a *FT that is
     # not Carbon Arc (the Taylor Swift charts) keeps its ordinary cutoff.
@@ -31264,6 +32390,7 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         stop = ca_stop_utc(event_ticker)
         if stop is not None:
             cutoff = stop if cutoff is None else min(cutoff, stop)
+    _moved("stop", f"the Carbon Arc month's last {CA_LATE_STOP_DAYS:g} days")
     return cutoff
 
 
@@ -31316,30 +32443,142 @@ def ticker_date_is_listing_date(event_ticker: str, td: datetime,
             and expected_expiration - td > timedelta(days=MENTION_LISTING_GAP_DAYS))
 
 
-def trade_cutoff_utc(event_ticker: str, occurrence: Optional[datetime],
-                     expected_expiration: Optional[datetime]) -> Optional[datetime]:
-    """When we must be OUT of this market. Ticker-embedded event dates cut off
-    at ET midnight day-of (most conservative reading — kickoff hour isn't in
-    the API), EXCEPT mention-family tickers whose expiration proves the date
-    is a listing date (see ticker_date_is_listing_date) — those quote the
-    whole listing window and cut off at expiration. An occurrence_datetime
-    meaningfully before expiration marks a scheduled underlying event
-    (earnings report, game) — cut off there too.
-    None = no known event start; breakers are the only protection.
+# CUTOFF SOURCE (P6, Jack 2026-12-04: "build P2, 4, 6" -- "no market keeps a
+# fallback cutoff past one refresh, and a cutoff at or before its program
+# start triggers research instead of an email"). Every cutoff says where it
+# came from, so a check acts on the CLASS of a cutoff instead of a list of the
+# rules it knows: imm_upcoming.rule_stop named three deliberate stops, and each
+# new one (the strait weeklies 11/28, the snow-day season 12/02) was first
+# reported as a fault to fix. The base readings, before any series rule:
+CUTOFF_SRC_CLOSE = "close"             # a close-anchored series: its close less its buffer
+CUTOFF_SRC_START_ROW = "start:row"     # a start on file (EVENT_START_OVERRIDES: research,
+#                                        the overrides task, a hand --set)
+CUTOFF_SRC_START_FEED = "start:feed"   # a schedule feed's start (statsapi, ESPN, a fixed hour)
+CUTOFF_SRC_OCCURRENCE = "occurrence"   # Kalshi's occurrence time
+CUTOFF_SRC_EXPIRATION = "expiration"   # a listing-dated family read to its expiration
+#                                        (mentions, politics windows, league seasons)
+CUTOFF_SRC_EARNINGS_LEAD = "earnings lead"  # an undated earnings call: its ticker date
+#                                        less EARNINGS_UNDATED_LEAD_DAYS
+CUTOFF_SRC_TICKER = "ticker"           # the ticker's date, Kalshi's own expiration
+#                                        corroborating it (TICKER_DATE_CORROBORATE_DAYS)
+CUTOFF_SRC_FALLBACK = "ticker?"        # the ticker's date and nothing corroborating it
+CUTOFF_SRC_NONE = "none"               # no cutoff at all
+# ...and once a series rule moves it (apply_series_cutoff_adjustments' moved_by,
+# a wave's list stop, the open scan's report month), "<kind>:<rule>":
+#   stop:<rule>     a deliberate stop (the strait weeklies' last days, Carbon
+#                   Arc's late month, a release guard, a wave's list stop ...)
+#   row:<rule>      a date a verified row gives (an election day, an award
+#                   reveal, a race or card start, an auction day)
+#   unknown:<rule>  stood down for want of a date (RELEASE_GUARD_UNKNOWN)
+# THE CORROBORATION TEST: a ticker date is the event's day when Kalshi's own
+# expected expiration lands from a day before it to this many days after it.
+# Measured 2026-12-04 on the 15:23Z selection (5,345 candidates, 2,399 of
+# them dated from their ticker before any series rule), the gaps fall in two
+# clusters and a scatter:
+#   -0.6 .. +1.4 days   810 rows, 31 series: the day's own event (approval
+#                       readings, crypto and index prices, Treasury yields)
+#   +7.0 .. +7.9993     1,397 rows, 161 series: the data releases Kalshi
+#                       expires a week after their release-date ticker (state
+#                       jobs, permits, home prices, crop yields, port TEUs, the
+#                       Carbon Arc arrays), 23:59 ET on day +7 at the latest
+#   the scatter         the strait weeklies at +2..+5 (their own stop moves
+#                       them), elections and referendums from +10.4
+#                       (KXNEUQUENGOV, dated by its election row) to +365, and
+#                       51 rows that expire BEFORE their ticker date (the
+#                       Zillow home values, KXTWNOMDPP at -153)
+# Nine days takes both clusters with a day to spare (a DST change inside the
+# week moves 23:59 ET on day +7 to +8.04) and nothing of the scatter. Further
+# out, or no expiration at all, and nothing says the date is the event's: a
+# listing date (KXMAMDANIMENTION-26AUG06 expired 21 days later), the start of
+# a window, or a deadline that hides a scheduled vote (the 8/14 sweep's
+# KXEOWEEK, KXHOUSERUSSIASANCTION, KXTRUMPACT). What a corroborated date does
+# NOT say: that nothing decides the outcome before it -- a "by" deadline
+# (KXTRUMPADMINLEAVE, KXFEIJOOPM) is corroborated and still decided whenever
+# someone chooses. That is the information-risk gate's question (P1), not
+# the date's.
+TICKER_DATE_CORROBORATE_DAYS = _env_float("IMM_TICKER_DATE_CORROBORATE_DAYS", 9.0)
 
-    Earnings mentions: the override when one exists (the orphan-restore path
-    calls this without consulting the resolver, and its reduce-only wind-down
-    must run to the real call, not stop 14 days early), else the ticker date
-    minus EARNINGS_UNDATED_LEAD_DAYS."""
-    candidates = []
+
+def ticker_date_source(td: datetime, expected_expiration: Optional[datetime]) -> str:
+    """CUTOFF_SRC_TICKER when Kalshi's expected expiration corroborates the
+    ticker date `td` (00:00 ET of its day, as parse_event_date reads it),
+    else CUTOFF_SRC_FALLBACK."""
+    if expected_expiration is None:
+        return CUTOFF_SRC_FALLBACK
+    gap = expected_expiration - td
+    return (CUTOFF_SRC_TICKER
+            if timedelta(days=-1) <= gap <= timedelta(days=TICKER_DATE_CORROBORATE_DAYS)
+            else CUTOFF_SRC_FALLBACK)
+
+
+def cutoff_source_after(base: str, why: List[Tuple[str, str]],
+                        cutoff: Optional[datetime]) -> str:
+    """The source of a cutoff after the series rules: the last rule that
+    moved it (`why`, as apply_series_cutoff_adjustments' moved_by fills it: every move
+    after the first takes the earlier of the two or replaces it outright, so
+    the last mover set the value), else `base`. A fail-closed stand-down
+    (RELEASE_GUARD_UNKNOWN) reads unknown:<the rule that stood it down>."""
+    if cutoff is not None and cutoff == RELEASE_GUARD_UNKNOWN:
+        return "unknown:" + (why[-1][1] if why else base)
+    if why:
+        return f"{why[-1][0]}:{why[-1][1]}"
+    return base
+
+
+def cutoff_src_kind(src: str) -> str:
+    """'stop' / 'row' / 'unknown' for a rule's source, else the base reading
+    itself (CUTOFF_SRC_*)."""
+    head = (src or "").split(":", 1)[0]
+    return head if head in ("stop", "row", "unknown") else (src or CUTOFF_SRC_NONE)
+
+
+def ticker_date_rule(event_ticker: str) -> Optional[str]:
+    """The deliberate stop parse_event_date returns IN PLACE of the event's
+    own day, named -- None when the date it reads is the event's (CUTOFF
+    SOURCE). A family reader in parse_event_date that returns a stop must be
+    named here, or its markets read as ticker dates nothing corroborates.
+    So must a pilot whose terms stop it at its ticker date. Today two: the
+    snow-day counts (their window's first day with the in-season layer off,
+    else SNOW_DAYS_STOP_MONTHS before its last day), and the Trump pilots on
+    the ticker-date cutoff by their terms -- KXEOWEEK (TRUMP WEEKLY PILOTS,
+    Jack 2026-10-11: "the normal ticker-date cutoff (00:00 ET on the week's
+    last day) applies", its strikes closing ~2 weeks after the week) and the
+    monthly TRUMPSAY join (2026-11-01: to the ticker-date cutoff, 00:00 ET on
+    the event's day). r3 2026-12-05: FALLBACK CUTOFFS stood KXEOWEEK down
+    after one refresh."""
+    if (series_of(event_ticker) in ("KXEOWEEK", "KXTRUMPSAYCOMPANY", "KXTRUMPSAYMONTH")
+            and twk_series(series_of(event_ticker))):
+        return "the Trump pilot's ticker-date stop"
+    if snow_days_series(series_of(event_ticker)):
+        if not SNOW_DAYS_IN_SEASON:
+            return "the snow-day season's start"
+        n = SNOW_DAYS_STOP_MONTHS
+        return ("the snow-day window's last day" if n <= 0 else
+                "the snow-day season's last month" if n == 1 else
+                f"the snow-day season's last {n} months")
+    return None
+
+
+def trade_cutoff_source(event_ticker: str, occurrence: Optional[datetime],
+                        expected_expiration: Optional[datetime]
+                        ) -> Tuple[Optional[datetime], str]:
+    """trade_cutoff_utc's cutoff and where it came from (CUTOFF SOURCE):
+    the candidate that wins the min() names it."""
+    candidates: List[Tuple[datetime, str]] = []
     td = parse_event_date(event_ticker)
+    td_src = ticker_date_source(td, expected_expiration) if td is not None else None
+    _rule = ticker_date_rule(event_ticker) if td is not None else None
+    if _rule is not None:
+        td_src = "stop:" + _rule
     if series_of(event_ticker).startswith(_EARNINGS_PREFIX):
         start = EVENT_START_OVERRIDES.get(event_ticker)
         if start is not None:
-            candidates.append(start - timedelta(minutes=OVERRIDE_BUFFER_MIN))
+            candidates.append((start - timedelta(minutes=OVERRIDE_BUFFER_MIN),
+                               CUTOFF_SRC_START_ROW))
             td = None
         elif td is not None:
             td = td - timedelta(days=EARNINGS_UNDATED_LEAD_DAYS)
+            td_src = CUTOFF_SRC_EARNINGS_LEAD
     if td is not None and ticker_date_is_listing_date(event_ticker, td,
                                                       expected_expiration):
         # The whole listing window is the quotable period: be out at
@@ -31349,19 +32588,19 @@ def trade_cutoff_utc(event_ticker: str, occurrence: Optional[datetime],
         # exactly where the 26AUG13/26AUG14 events landed on the first
         # post-fix cycle. An occurrence, if Kalshi ever sets one, still
         # wins the min() below.
-        candidates.append(expected_expiration)
+        candidates.append((expected_expiration, CUTOFF_SRC_EXPIRATION))
         td = None
     if td is not None and politics_window_start(event_ticker, td, expected_expiration):
         # a politics member's ticker date that OPENS its window (2026-11-06:
         # KXFBUSTER-26JAN01, "Before Jan 1, 2027" .. "Before Jan 1, 2030")
         # is no day to be out before; the market's expiration bounds it
-        candidates.append(expected_expiration)
+        candidates.append((expected_expiration, CUTOFF_SRC_EXPIRATION))
         td = None
     if td is not None and league_season_listing_date(event_ticker, td, expected_expiration):
         # a league season member's listing date (2026-11-18:
         # KXNBA30PTSTREAK-26NOV10LDONCIC77, see LEAGUE_SEASON_LISTING_GAP_DAYS):
         # quoted to its expiration, the season hold standing it aside in games
-        candidates.append(expected_expiration)
+        candidates.append((expected_expiration, CUTOFF_SRC_EXPIRATION))
         td = None
     if td is not None:
         # EVENT-DAY EXTENDER (Jack 2026-08-04: "quote treasuries until 7:30am
@@ -31383,13 +32622,290 @@ def trade_cutoff_utc(event_ticker: str, occurrence: Optional[datetime],
             td = td + timedelta(hours=hh, minutes=mm)
             if expected_expiration is not None:
                 td = min(td, expected_expiration)
-        candidates.append(td)
+        candidates.append((td, td_src))
     if (occurrence is not None and expected_expiration is not None
             and occurrence < expected_expiration - timedelta(minutes=60)):
-        candidates.append(occurrence)
+        candidates.append((occurrence, CUTOFF_SRC_OCCURRENCE))
     elif occurrence is not None and expected_expiration is None:
-        candidates.append(occurrence)
-    return min(candidates) if candidates else None
+        candidates.append((occurrence, CUTOFF_SRC_OCCURRENCE))
+    if not candidates:
+        return None, CUTOFF_SRC_NONE
+    return min(candidates, key=lambda c: c[0])   # the first of equals, as min() kept
+
+
+def trade_cutoff_utc(event_ticker: str, occurrence: Optional[datetime],
+                     expected_expiration: Optional[datetime]) -> Optional[datetime]:
+    """When we must be OUT of this market. Ticker-embedded event dates cut off
+    at ET midnight day-of (most conservative reading — kickoff hour isn't in
+    the API), EXCEPT mention-family tickers whose expiration proves the date
+    is a listing date (see ticker_date_is_listing_date) — those quote the
+    whole listing window and cut off at expiration. An occurrence_datetime
+    meaningfully before expiration marks a scheduled underlying event
+    (earnings report, game) — cut off there too.
+    None = no known event start; breakers are the only protection.
+
+    Earnings mentions: the override when one exists (the orphan-restore path
+    calls this without consulting the resolver, and its reduce-only wind-down
+    must run to the real call, not stop 14 days early), else the ticker date
+    minus EARNINGS_UNDATED_LEAD_DAYS. trade_cutoff_source says which."""
+    return trade_cutoff_source(event_ticker, occurrence, expected_expiration)[0]
+
+
+# FALLBACK CUTOFFS (P6, Jack 2026-12-04, see CUTOFF SOURCE): "no market keeps
+# a fallback cutoff past one refresh". An event whose cutoff is its ticker's
+# date with nothing corroborating it (CUTOFF_SRC_FALLBACK) quotes on a guess
+# that can be wrong both ways: the 8/14 mention listing dates cut 21-day
+# programs to two hours, and a deadline can hide a scheduled vote. The
+# refresh that first meets an event on one keeps its cutoff and records a
+# config gap, which the family watch researches (kind "date": when its
+# outcome becomes known, written as a start on file); from the NEXT refresh
+# the event stands down (fail closed, RELEASE_GUARD_UNKNOWN) until a start is
+# on file or another source dates it. The first sight is kept on disk
+# (FALLBACK_CUTOFF_FILE), so a restart does not restart the clock (the 12/04
+# restarts re-stamped every config gap's "since"). Only the selection
+# (refresh_universe) applies it: a held position's reduce-only unwind
+# (_held_meta) keeps its cutoff, or the position would be stranded.
+# IMM_FALLBACK_CUTOFF_RULE=0 turns the stand-down off; the source tag, the
+# gap and the research stay. So does a file named FALLBACK_RULE_OFF_NAME in
+# STATUS_DIR (landing review P6-4, 2026-12-05), which the bot and the
+# quote-gaps email both read at every refresh -- no launcher edit, no restart
+# (the env var reached only the process whose own launcher set it) -- and
+# while the rule is off its gap says NOT standing it down.
+FALLBACK_CUTOFF_RULE = os.environ.get("IMM_FALLBACK_CUTOFF_RULE", "1") == "1"
+FALLBACK_RULE_OFF_NAME = "fallback_cutoff_rule_off.txt"
+
+
+def fallback_hand_listed(ticker: str, event_ticker: str) -> Optional[str]:
+    """The window Jack set by hand for this market, which FALLBACK CUTOFFS leaves
+    on its ticker date, else None: a wave list's market (its stop), a named
+    event (its stop and dark hours), an election night session's event, a Trump
+    say event (its stop on file). (r4 2026-12-05, A7: one refresh after it was
+    met, an uncorroborated ticker date stood these down too.)"""
+    if PVD_ENABLE and ticker in PVD_MARKETS:
+        return "its wave list"
+    if named_event_of(event_ticker) is not None:
+        return "its named event"
+    if ens_ticker(event_ticker):
+        return "its election night session"
+    if event_ticker in TWK_SAY_EVENTS:
+        return "its Trump say stop"
+    return None
+
+
+def fallback_cutoff_rule_on() -> bool:
+    """FALLBACK CUTOFFS stand events down: IMM_FALLBACK_CUTOFF_RULE is "1" (the
+    default) in this process and STATUS_DIR holds no FALLBACK_RULE_OFF_NAME
+    (OFF FILES)."""
+    return FALLBACK_CUTOFF_RULE and not off_file_present(FALLBACK_RULE_OFF_NAME,
+                                                         "FALLBACK CUTOFFS")
+FALLBACK_CUTOFF_FILE = os.path.join(STATUS_DIR, "cutoff_fallback_seen.json")
+FALLBACK_GAP_MARK = "is its ticker-date fallback"   # imm_family_watch.gap_kind: "date"
+FALLBACK_STOOD_DOWN_SRC = "unknown:its ticker-date fallback, unverified past one refresh"
+# THE BREAKER (landing review 2026-12-04): Kalshi's expected expiration is what
+# corroborates a ticker date. If it goes missing for many events at once (a
+# field renamed or dropped), every ticker-dated event would read
+# uncorroborated and stand down after one refresh (the 12/04 selection: 425
+# markets in 89 events). A refresh where at least FALLBACK_BREAKER_MIN dated
+# events and more than FALLBACK_BREAKER_SHARE of all of them read
+# uncorroborated is a data fault: the next refresh stands none down (the
+# ticker dates rule, as before P6) and says so, until the share falls back.
+FALLBACK_BREAKER_SHARE = _env_float("IMM_FALLBACK_BREAKER_SHARE", 0.25)
+FALLBACK_BREAKER_MIN = int(_env_float("IMM_FALLBACK_BREAKER_MIN", 20))
+_FALLBACK_FILE_IO = __name__ == "__main__"   # only the live bot reads and writes the file
+
+
+class FallbackCutoffs:
+    """FALLBACK CUTOFFS' memory, one per bot: event -> the refresh (epoch)
+    that first met it on a ticker-date fallback, kept on disk at `path`
+    (the live bot's FALLBACK_CUTOFF_FILE; None = memory only, as the tests
+    and the offline tools have it)."""
+
+    def __init__(self, path: Optional[str] = None):
+        self.path = path
+        self.seen: Dict[str, float] = {}
+        self.met: Set[str] = set()
+        self.dirty = False
+        self.dated: Set[str] = set()      # this refresh: events on a corroborated ticker date
+        self.undated: Set[str] = set()    # ... and on an uncorroborated one (THE BREAKER)
+        self.tripped = False
+        self.rule_on = True               # the switch as the last refresh read it (its log)
+        if path:
+            data = _fallback_file_read(path)
+            self.seen.update(data["events"])
+            # THE BREAKER as the last refresh left it: across a restart too (r4
+            # 2026-12-05: a restart during a data fault cleared it, and the first
+            # refresh stood down every event first met while it held)
+            self.tripped = data["tripped"]
+
+    def begin(self) -> None:
+        """A universe refresh starts: no event met yet."""
+        self.met.clear()
+        self.dated.clear()
+        self.undated.clear()
+        on = fallback_cutoff_rule_on()
+        if on != self.rule_on:
+            log(f"[IMM] FALLBACK CUTOFFS {'back ON: stand-downs resume' if on else 'OFF: none stands down'}"
+                f" (IMM_FALLBACK_CUTOFF_RULE / {FALLBACK_RULE_OFF_NAME} in STATUS_DIR)")
+            self.rule_on = on
+
+    def saw(self, event_ticker: str, src: str) -> None:
+        """THE BREAKER's count: an event this refresh read on a ticker date,
+        corroborated (CUTOFF_SRC_TICKER) or not (CUTOFF_SRC_FALLBACK)."""
+        if src == CUTOFF_SRC_TICKER:
+            self.dated.add(event_ticker)
+        elif src == CUTOFF_SRC_FALLBACK:
+            self.undated.add(event_ticker)
+
+    def end(self, ok: bool) -> None:
+        """A refresh that built candidates is done: forget the events it did
+        not meet on a fallback (dated since, or gone) and keep the rest on
+        disk. A refresh that failed forgets nothing."""
+        if not ok:
+            return
+        n_un = len(self.undated)
+        n_all = len(self.dated | self.undated)
+        trip = (n_un >= FALLBACK_BREAKER_MIN and n_all > 0
+                and n_un > FALLBACK_BREAKER_SHARE * n_all)
+        if trip:
+            log(f"[IMM] ! FALLBACK CUTOFFS BREAKER: {n_un} of {n_all} ticker-dated events "
+                f"read no Kalshi expiration that backs their date -- a data fault, not "
+                f"{n_un} bad dates; none stands down while it lasts")
+        elif self.tripped:
+            log(f"[IMM] FALLBACK CUTOFFS BREAKER reset: {n_un} of {n_all} uncorroborated")
+        if trip != self.tripped:
+            self.dirty = True             # kept on disk with the sightings
+        self.tripped = trip
+        for ev in [ev for ev in self.seen if ev not in self.met]:
+            del self.seen[ev]
+            self.dirty = True
+        if not (self.dirty and self.path):
+            return
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"updated_at": datetime.now(timezone.utc).strftime(
+                               "%Y-%m-%dT%H:%M:%SZ"),
+                           "tripped": self.tripped,
+                           "events": dict(sorted(self.seen.items()))}, f, indent=1)
+            os.replace(tmp, self.path)
+            self.dirty = False
+        except OSError as e:
+            log(f"[IMM] fallback cutoffs write failed: {e}")
+
+    def gate(self, series: str, event_ticker: str, cutoff: Optional[datetime],
+             expected_expiration: Optional[datetime],
+             refresh_ts: float) -> Optional[datetime]:
+        """The cutoff an event on a ticker-date fallback keeps at the refresh
+        that started at `refresh_ts`: its own at the first refresh that meets
+        it, RELEASE_GUARD_UNKNOWN (stood down) from the next while the rule is
+        on (fallback_cutoff_rule_on) -- after recording the sighting and the
+        gap, which says whether it stands the event down."""
+        self.met.add(event_ticker)
+        first = self.seen.get(event_ticker)
+        if first is None:
+            first = self.seen[event_ticker] = float(refresh_ts)
+            self.dirty = True
+        on = fallback_cutoff_rule_on()
+        try:
+            self._gap(series, event_ticker, first, expected_expiration,
+                      None if on and not self.tripped else
+                      "THE BREAKER holds (a data fault)" if on else
+                      f"the rule is off (IMM_FALLBACK_CUTOFF_RULE=0 or "
+                      f"{FALLBACK_RULE_OFF_NAME} in STATUS_DIR)")
+        except Exception as e:      # noqa: BLE001 -- a message never stops the refresh
+            log(f"[IMM] ! fallback cutoff note for {event_ticker} failed: {e!r}")
+        if on and not self.tripped and first < float(refresh_ts):
+            return RELEASE_GUARD_UNKNOWN
+        return cutoff
+
+    def _gap(self, series: str, event_ticker: str, first: float,
+             expected_expiration: Optional[datetime],
+             not_why: Optional[str] = None) -> None:
+        td = parse_event_date(event_ticker)
+        exp = (f"{expected_expiration:%Y-%m-%d %H:%MZ}" if expected_expiration is not None
+               else "none")
+        since = datetime.fromtimestamp(first, timezone.utc)
+        act = (f"standing it down (fail closed) from the refresh after "
+               f"{since:%m-%d %H:%MZ} until then" if not_why is None
+               else f"NOT standing it down: {not_why}")
+        msg = (f"{event_ticker}'s cutoff {FALLBACK_GAP_MARK} "
+               f"({td.astimezone(ET):%Y-%m-%d} 00:00 ET) and nothing corroborates "
+               f"it (Kalshi's expected expiration {exp}) -- research dates it (a "
+               f"start on file: imm_earnings_overrides.py --set); {act}"
+               if td is not None else
+               f"{event_ticker}'s cutoff {FALLBACK_GAP_MARK} and nothing "
+               f"corroborates it -- research dates it; {act}")
+        rec = _config_gaps.get(event_ticker)
+        if (rec is not None and event_ticker in _release_guard_warned
+                and rec.get("msg") != msg):
+            # the switch or the breaker flipped since the gap was recorded:
+            # it says what the bot does now, from its first "since" (r3
+            # 2026-12-05: it kept saying "standing it down" with the rule off)
+            _config_gaps_seen.add(event_ticker)
+            rec["msg"] = msg
+            log(f"[IMM] ! {series}: {msg}")
+            _write_config_gaps()
+            return
+        _config_gap(series, event_ticker, msg)
+
+
+def _fallback_file_read(path: str) -> dict:
+    """FALLBACK_CUTOFF_FILE as {"events": {event: first sighting (epoch)},
+    "tripped": THE BREAKER}; {} / False for what does not read. A sighting
+    that is no time (NaN, inf, a typo, an int past a float) is none, and only
+    it: gate() formats it, and a raise there would stop every refresh (landing
+    review 2026-12-04; r4 2026-12-05: one bad entry dropped the rest)."""
+    out: dict = {"events": {}, "tripped": False}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return out
+    if not isinstance(data, dict):
+        return out
+    out["tripped"] = data.get("tripped") is True
+    evs = data.get("events")
+    lo, hi = 1.5e9, time.time() + 86400.0
+    for ev, ts in (evs.items() if isinstance(evs, dict) else ()):
+        try:
+            ts = float(ts)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(ts) and lo <= ts <= hi:
+            out["events"][str(ev)] = ts
+    return out
+
+
+_fallback_file_state: Dict[str, object] = {"mtime": None, "events": {}, "tripped": False}
+
+
+def _fallback_file_cached() -> dict:
+    """The live bot's FALLBACK_CUTOFF_FILE, read-only, cached by mtime (a file
+    that will not read is cached as empty too: no re-read for every market)."""
+    try:
+        mtime = os.path.getmtime(FALLBACK_CUTOFF_FILE)
+    except OSError:
+        _fallback_file_state.update(mtime=None, events={}, tripped=False)
+        return _fallback_file_state
+    if mtime != _fallback_file_state["mtime"]:
+        _fallback_file_state.update(mtime=mtime, **_fallback_file_read(FALLBACK_CUTOFF_FILE))
+    return _fallback_file_state
+
+
+def fallback_breaker_tripped() -> bool:
+    """THE BREAKER as the LIVE bot's last refresh left it (its file, read-only):
+    while it holds the bot stands no event down."""
+    return bool(_fallback_file_cached()["tripped"])
+
+
+def fallback_first_seen(event_ticker: str) -> Optional[float]:
+    """When the LIVE bot first met `event_ticker` on a ticker-date fallback
+    (epoch), read-only from its FALLBACK_CUTOFF_FILE (cached by mtime); None
+    when it has not, or the file is absent or unreadable. For the offline
+    mirrors of its cutoffs (imm_quote_gaps.build_meta: the gap scans, the
+    dashboard, the upcoming check), so a market the bot stood down reads
+    stood down there too, with its reason, not as an unexplained gap."""
+    return _fallback_file_cached()["events"].get(event_ticker)  # type: ignore[union-attr]
 
 
 # ----------------------------------------------------------------------------
@@ -35510,6 +37026,7 @@ class MarketMeta:
     cutoff: Optional[datetime]          # never trade at/after this
     close_time: Optional[datetime]
     mid_cents: Optional[float] = None
+    cutoff_src: str = ""                # where the cutoff came from (CUTOFF SOURCE)
     spread_cents: Optional[int] = None
     volume: float = 0.0
     status: str = ""
@@ -35901,6 +37418,8 @@ class IncentiveMarketMaker:
         self._near_cliff_noted: Dict[str, float] = {}   # ticker -> ts of the last verdict log
         # event -> the trimmed pool window end last logged (trimmed_pool_rate)
         self._trimmed_pool_noted: Dict[str, datetime] = {}
+        # FALLBACK CUTOFFS: the events met on a ticker-date fallback, and since when
+        self._fallback = FallbackCutoffs(FALLBACK_CUTOFF_FILE if _FALLBACK_FILE_IO else None)
         # yield size mode (2026-10-05): ticker -> armed ts; sticky with
         # hysteresis until the yield falls under YIELD_SIZE_EXIT_FRAC of the
         # bar or the market leaves the selection
@@ -39829,16 +41348,45 @@ class IncentiveMarketMaker:
         paused (_xp_shard_paused): its pads and amends are held, so a side
         another maker thins can't be topped back up (Jack 2026-10-29: "Yes,
         ship it" -- the 10/29 Thursday pause paged 13 markets 07:05-07:38Z,
-        10/22's 17, every one two-sided again from the 09:00Z reopen)."""
-        return (self.toxic_market_halted(ticker, now_ts)
-                or self.sweep_held(self._event_of(ticker), now_ts)
-                or self.group_held(ticker, "bid", now_ts)
-                or self.group_held(ticker, "ask", now_ts)
-                or self.cand_held(ticker, "bid", now_ts)
-                or self.cand_held(ticker, "ask", now_ts)
-                or self.fair_held(ticker, now_ts)
-                or self.wave_any_held(ticker, now_ts)
-                or self._xp_shard_paused(ticker))
+        10/22's 17, every one two-sided again from the 09:00Z reopen). Every
+        such hold is one of hold_reason's, which also names a side a bait
+        stop pulled (2026-12-03)."""
+        return self.hold_reason(ticker, now_ts) is not None
+
+    def hold_reason(self, ticker: str, now_ts: float) -> Optional[str]:
+        """Which of the bot's own deliberate holds stands `ticker` (or a side of
+        it) down now, in words, else None: the toxic-flow halt, the sweep
+        breaker (its event), the cross-event or candidate breaker (a side), a
+        live fair's hold, the wave breaker, a shard Kalshi paused, a bait stop
+        (a side). The coverage alert pages none of them (coverage_exempt), and
+        imm_why.py names them: they pull orders after the quote loop, so the
+        cycle log shows a market that wants size and rests nothing (P3
+        2026-12-03: the sweep-held KXRT-DUNE event read "placement failing")."""
+        if self.toxic_market_halted(ticker, now_ts):
+            return "the toxic-flow halt"
+        ev = self._event_of(ticker)
+        if self.sweep_held(ev, now_ts):
+            key = sweep_hold_key(ev)
+            until = datetime.fromtimestamp(self._sweep_hold.get(key, now_ts), timezone.utc)
+            n = int((self._sweep_esc.get(key) or {}).get("n") or 0)
+            return (f"the sweep breaker holds its event to {until:%H:%M}Z"
+                    + (f" (trip {n} of a chain)" if n > 1 else ""))
+        for side in ("bid", "ask"):
+            if self.group_held(ticker, side, now_ts):
+                return f"the cross-event breaker holds its {side} side"
+        for side in ("bid", "ask"):
+            if self.cand_held(ticker, side, now_ts):
+                return f"the candidate breaker holds its {side} side"
+        if self.fair_held(ticker, now_ts):
+            return "its live fair's underlying stands aside (a fair hold)"
+        if self.wave_any_held(ticker, now_ts):
+            return "the wave breaker holds a side of its series"
+        if self._xp_shard_paused(ticker):
+            return "Kalshi paused its exchange shard"
+        for side in ("bid", "ask"):
+            if self.bait_side_stopped(ticker, side, now_ts):
+                return f"a bait stop holds its {side} side"
+        return None
 
     def _group_note_fill(self, t: str, oid: str, side: str, px: float,
                          n: float, fts: float, now_ts: float,
@@ -42609,49 +44157,24 @@ class IncentiveMarketMaker:
             # ELECTION HEADCOUNT VOTES (2026-11-30): paused on a news move,
             # whichever list would admit it; its positions ride
             return False
-        # FINECON_SERIES checked live (not just via the import-time
-        # ALLOW_SERIES merge): task-appended Carbon Arc extensions must
-        # be allowed the same refresh they join the group.
-        return series in ALLOW_SERIES or series in EXTRA_ALLOW_SERIES or \
-            series in FINECON_SERIES or vercel_series(series) or \
-            crypto_open_series(series) or \
-            any(series.endswith(suf) for suf in ALLOW_SERIES_SUFFIXES) or \
-            family_series_allowed(series) or \
-            series_pattern_allowed(series) or \
-            election_series(series) or \
-            datacenter_series(series) or \
-            rainstorm_span_allowed(ticker) or \
-            rain_period_gated(ticker) or \
-            (rain_monthly_auto(series) and not rain_period_ticker(ticker)) or \
-            ytw_pilot_ticker(ticker) or \
-            twk_event_ticker(ticker) or \
-            snow_monthly_series(series) or \
-            snow_days_series(series) or \
-            precip_days_series(series) or \
-            bigsky_series(series) or \
-            temp_threshold_series(series) or \
-            rain_daily_city_ticker(ticker) or \
-            rain_day_series(series) or \
-            resort_snow_series(series) or \
-            bway_fair_series(series) or \
-            bway_season_series(series) or \
-            ercot_fair_series(series) or \
-            lowt_series(series) or \
-            hight_series(series) or \
-            cpi_pilot_active(ticker) or \
-            nfl_h2h_series(series) or \
-            nfl_auto_entry(series) is not None or \
-            league_auto_entry(series) is not None or \
-            awards_extra_series(series) or \
-            mlb_mvp_series(series) or \
-            graduate_auto_series(series) or \
-            mention_auto_series(series) or \
-            politics_auto_series(series) or \
-            listed_combo_admitted(series) or \
-            (astest_new_series(series) and astest_pick_event_ok(ticker)) or \
-            marathon_series(series) or \
-            home_auto_allowed(series) or \
-            any(series.startswith(p) for p in ALLOW_SERIES_PREFIXES)
+        if info_risk_held(series) is not None and not info_risk_hand_listed(series):
+            # INFO-RISK GATE (2026-12-03): one person or office decides it, when
+            # it chooses -- no automatic path admits it; its positions ride
+            return False
+        # the family clauses, one table (ADMISSION_PATHS); FINECON_SERIES is
+        # checked live there (not just via the import-time ALLOW_SERIES
+        # merge): task-appended Carbon Arc extensions must be allowed the
+        # same refresh they join the group.
+        return any(ok(series, ticker) for _name, ok in ADMISSION_PATHS)
+
+    @classmethod
+    def admission_paths(cls, ticker: str) -> List[str]:
+        """The names of every family clause (ADMISSION_PATHS) that admits
+        `ticker` -- the clauses alone: blocks, named events, wave lists, the
+        headcount pauses and the info-risk gate aside (imm_why.py reads them
+        separately)."""
+        series = ticker.split("-")[0]
+        return [name for name, ok in ADMISSION_PATHS if ok(series, ticker)]
 
     def period_accrued(self, ticker: str) -> float:
         """The floor credit: THIS program period's estimated accrual
@@ -42726,6 +44249,10 @@ class IncentiveMarketMaker:
             return 1.0
         # a Carbon Arc market is 1x while its data lands (CA_LANDING_WINDOWS)
         if ca_landing_window(series_of(ticker), datetime.now(timezone.utc)):
+            return 1.0
+        # a QUOTE trial rests x1 (P2: "enrolled at x1"; r3 2026-12-05, as no
+        # yield mode, side lean or size step takes it)
+        if quote_trial_series(series_of(ticker)):
             return 1.0
         return NEAR_CLIFF_SIZE_MULT
 
@@ -42941,68 +44468,9 @@ class IncentiveMarketMaker:
         now_ts = now_utc.timestamp()
         # Pick up call-time overrides and auto-enrolled series written since
         # the last refresh (daily task / hand edits) — cheap mtime checks,
-        # no restart needed.
-        load_file_event_overrides()
-        load_extra_allow_series()
-        load_astest_picks(now_utc)    # the AS test's daily picks (2026-10-27)
-        load_finecon_extra_series()
-        load_vercel_series()          # discovered Vercel series (2026-11-13)
-        refresh_crypto_open_series(self.client)   # crypto open family (2026-11-13)
-        load_election_extra_series()
-        load_pvd_markets()            # post-vote dead books (2026-11-04)
-        load_nfl_auto_series()        # NFL auto families (2026-10-12)
-        load_league_auto_series()     # NBA / WNBA / MLB auto families (2026-10-15)
-        load_awards_extra_series()    # awards by Kalshi tag (2026-10-12)
-        load_graduate_auto_series()   # graduate families by metadata (2026-10-12)
-        load_mention_auto_series()    # single-event mentions by category (2026-10-13)
-        load_politics_auto_series()   # the politics family by category (2026-11-06)
-        load_named_event_news()       # named events' news stand-downs (2026-12-02)
-        load_election_dates_extra()   # hot-reloaded rows (2026-10-07)
-        load_awards_dates_extra()
-        load_family_verdicts()
-        load_sat_gate()
-        load_rain_fair()
-        load_lowt_fair()              # low-temperature fair (2026-10-23)
-        load_lowt_period_fair()       # ... and its period events (2026-11-13)
-        load_hight_fair()             # high-temperature fair (2026-10-23)
-        _ca_n, _ca_moved = load_ca_fair()
-        if _ca_moved:
-            log(f"{self.tag} ca-fair reloaded: {_ca_n} series, "
-                f"{_ca_moved} with a new read")
-        _or_n, _or_moved = load_or_fair()
-        if _or_moved:
-            log(f"{self.tag} or-fair reloaded: {_or_n} events, "
-                f"{_or_moved} with a new day")
-        load_rain_monthly()
-        load_snow_monthly()
-        load_cpi_fair()
-        load_rain_wknd()
-        load_snow_days()              # snow-day counts (2026-11-14)
-        load_precip_days()            # weekday-precipitation counts (2026-11-29)
-        load_resort_snow()
-        load_bway_fair()              # Broadway weekly attendance (2026-10-25)
-        load_approve_fair()           # RCP approval (2026-10-26)
-        load_tmention_fair()          # Trump mention base rates (2026-10-26)
-        load_ercot_fair()             # ERCOT daily peak (2026-10-26)
-        load_rt_fair()
-        _sh_n, _sh_moved = load_share_fair()
-        if _sh_moved:
-            log(f"{self.tag} share-fair reloaded: {_sh_n} events, "
-                f"{_sh_moved} with a new day")
-        _vc_n, _vc_moved = load_vercel_fair()
-        if _vc_moved:
-            log(f"{self.tag} vercel-fair reloaded: {_vc_n} events, "
-                f"{_vc_moved} with a new anchor")
-        _vb_n = load_vercel_blend()        # VERCEL FAIR BLEND weights (2026-11-25)
-        if _vb_n > 0:
-            log(f"{self.tag} vercel blend weights reloaded (fit "
-                f"{_vercel_blend_state['at']}): {vercel_blend_desc()}")
-        if YTW_ENABLE:
-            load_ytw_fair()
-        if YT1_ENABLE:
-            load_yt1_fair()
-        load_gb_fair()
-        load_dc_fair()
+        # no restart needed. One function (reload_hot_files), so the offline
+        # tools that judge what the bot admits load exactly what it loads.
+        reload_hot_files(now_utc, self.client, self.tag)
         # Hourly program families (KXTEMP) activate at the TOP OF THE HOUR —
         # but LATE (absent ~hh:01, present ~hh:11): a single hour-crossed
         # refresh reliably fires before Kalshi publishes now that keep-alive
@@ -43047,6 +44515,7 @@ class IncentiveMarketMaker:
                     f"{now_ts - since:.0f}s deferred")
             self._universe_deferred_since = None
         _config_gaps_prune()          # gaps fixed since the last refresh
+        self._fallback.begin()        # FALLBACK CUTOFFS: none met yet
         try:
             by_market = self.fetch_programs()
         except Exception as e:
@@ -43063,6 +44532,7 @@ class IncentiveMarketMaker:
         if by_market:
             self.state.programmed = set(by_market)
             note_programmed(by_market)    # the fair-lead event room (2026-10-31)
+            save_programmed_counts()      # ... on file, for the readers (r4 2026-12-05)
             # ANY ZILLOW SERIES (2026-11-13, HOME_AUTO): the HOME series on
             # the feed, active and upcoming, for the home refresher to probe
             home_note_programs(list(by_market)
@@ -43321,6 +44791,7 @@ class IncentiveMarketMaker:
             event_ticker = m.get("event_ticker") or t.rsplit("-", 1)[0]
             series = t.split("-")[0]
             close_time = parse_iso_utc(m.get("close_time", ""))
+            _exp = None
             # Close-anchored series (hourly weather): the whole life is the
             # event, so the cutoff is close_time minus a toxicity buffer and
             # the event-start machinery below doesn't apply.
@@ -43331,6 +44802,7 @@ class IncentiveMarketMaker:
                 cutoff = (close_time - timedelta(minutes=rt_settled_close_min(
                     series, ov_close.cutoff_from_close_min, m))
                           if close_time is not None else None)
+                _csrc = CUTOFF_SRC_CLOSE if cutoff is not None else CUTOFF_SRC_NONE
             else:
                 # Real event start (statsapi / ESPN / fixed broadcast hour) beats
                 # the midnight-ET ticker-date fallback: mention programs run
@@ -43347,10 +44819,13 @@ class IncentiveMarketMaker:
                     else:
                         buffer_min = EVENT_START_BUFFER_MIN
                     cutoff = resolved - timedelta(minutes=buffer_min)
+                    _csrc = (CUTOFF_SRC_START_ROW if event_ticker in EVENT_START_OVERRIDES
+                             else CUTOFF_SRC_START_FEED)
                 else:
                     _occ = parse_iso_utc(m.get("occurrence_datetime", ""))
                     _exp = parse_iso_utc(m.get("expected_expiration_time", ""))
-                    cutoff = trade_cutoff_utc(event_ticker, _occ, _exp)
+                    cutoff, _csrc = trade_cutoff_source(event_ticker, _occ, _exp)
+                    self._fallback.saw(event_ticker, _csrc)       # THE BREAKER's count
                     # NO-CUTOFF MENTION CLASS (see MENTION_NO_CUTOFF_GATE):
                     # this branch IS "no derivable start" — the resolver had
                     # nothing and the cutoff above is the ticker-date
@@ -43366,9 +44841,11 @@ class IncentiveMarketMaker:
                             f"stands down on thin depth")
             # Series tighteners (early-stop + hard floor) — shared with the
             # orphan-restore path via apply_series_cutoff_adjustments.
+            _cwhy: List[Tuple[str, str]] = []
             cutoff = apply_series_cutoff_adjustments(series, event_ticker, cutoff,
                                                      close_time=close_time,
-                                                     market=m)
+                                                     market=m, moved_by=_cwhy)
+            _csrc = cutoff_source_after(_csrc, _cwhy, cutoff)
             if PVD_ENABLE and t in PVD_MARKETS:
                 # a post-vote dead book's guard follows its last trade (PVD_LAST)
                 _lp = dollars_to_cents(m.get("last_price_dollars"))
@@ -43379,12 +44856,21 @@ class IncentiveMarketMaker:
                 # 00:00 ET on the first of the report month, unless Kalshi's
                 # published report date lands after the paying window (then
                 # the window is release-free — see scan_report_month_cutoff)
+                _c0 = cutoff
                 cutoff = scan_report_month_cutoff(
                     event_ticker, cutoff,
                     report=scan_report_date(
                         parse_iso_utc(m.get("occurrence_datetime", "")),
                         parse_iso_utc(m.get("expected_expiration_time", ""))),
                     program_end=info["end"])
+                if cutoff != _c0:
+                    _csrc = "stop:its report month"
+            if _csrc == CUTOFF_SRC_FALLBACK and not fallback_hand_listed(t, event_ticker):
+                # FALLBACK CUTOFFS: researched now, stood down from the next refresh
+                # (not a market in a window Jack set by hand)
+                cutoff = self._fallback.gate(series, event_ticker, cutoff, _exp, now_ts)
+                if cutoff == RELEASE_GUARD_UNKNOWN:
+                    _csrc = FALLBACK_STOOD_DOWN_SRC
             bid = market_cents(m, "yes_bid")
             ask = market_cents(m, "yes_ask")
             _mid = (bid + ask) / 2.0 if bid and ask else None
@@ -43424,7 +44910,7 @@ class IncentiveMarketMaker:
                 ticker=t, event_ticker=event_ticker, series=series,
                 dollars_per_day=_dpd, program_end=info["end"],
                 target_size=info["target"], discount_factor=info["df"],
-                cutoff=cutoff, close_time=close_time,
+                cutoff=cutoff, close_time=close_time, cutoff_src=_csrc,
                 mid_cents=_mid,
                 spread_cents=_spr,
                 volume=volume, status=m.get("status", ""),
@@ -44396,6 +45882,7 @@ class IncentiveMarketMaker:
                             round(mt.floor_realized_ratio, 4)
                             if mt.floor_realized_ratio is not None else None),
                         "cutoff": mt.cutoff.isoformat() if mt.cutoff else None,
+                        "cutoff_src": getattr(mt, "cutoff_src", "") or None,
                         "program_end": (mt.program_end.isoformat()
                                         if mt.program_end else None),
                         "screen_waived": screen_waived.get(mt.ticker),
@@ -44523,6 +46010,7 @@ class IncentiveMarketMaker:
                 + (", HALTED today" if self.state.scan_halt_day == _halt_day_key(now_utc) else "")
                 + f"); rejects {dict(sorted(scan_skips.items()))}")
         _config_gaps_window_done(bool(metas))
+        self._fallback.end(bool(metas))
 
     # ---- Carbon Arc name-pattern families (2026-09-22) ---------------------
 
@@ -48783,28 +50271,31 @@ class IncentiveMarketMaker:
         t = m.get("ticker", "")
         self._note_shard(t, m.get("exchange_index"))
         event_ticker = m.get("event_ticker") or t.rsplit("-", 1)[0]
-        raw = trade_cutoff_utc(
+        raw, src = trade_cutoff_source(
             event_ticker,
             parse_iso_utc(m.get("occurrence_datetime", "")),
             parse_iso_utc(m.get("expected_expiration_time", "")))
+        why: List[Tuple[str, str]] = []
         cutoff = apply_series_cutoff_adjustments(
             t.split("-")[0], event_ticker, raw,
             # close_time is what makes the close-anchored rule
             # (temp close-10) work on THIS producer too; market
             # is what makes the data-month release guard work here
             close_time=parse_iso_utc(m.get("close_time", "")),
-            market=m, pvd_stop=pvd_stop)
+            market=m, pvd_stop=pvd_stop, moved_by=why)
+        src = cutoff_source_after(src, why, cutoff)
         if not pvd_stop and cutoff == RELEASE_GUARD_UNKNOWN and raw is not None:
             # THE WAVES ALONE AT BREAKEVEN, past three guards: a held wave
             # market's fail-closed cutoff (no verified date) is a day before
             # Kalshi's own date for its unwind
             cutoff = raw - timedelta(days=1)
+            src = "stop:its unwind, a day before Kalshi's date"
             log(f"{self.tag} wave unwind {t}: no verified date -- its unwind "
                 f"stops a day before Kalshi's ({cutoff:%Y-%m-%d %H:%MZ})")
         return MarketMeta(
             ticker=t, event_ticker=event_ticker, series=t.split("-")[0],
             dollars_per_day=0.0, program_end=None, target_size=0.0,
-            discount_factor=0.5, cutoff=cutoff,
+            discount_factor=0.5, cutoff=cutoff, cutoff_src=src,
             close_time=parse_iso_utc(m.get("close_time", "")),
             price_step=market_price_step(m))
 
@@ -49017,6 +50508,11 @@ class IncentiveMarketMaker:
         if meta.cutoff is None and \
                 any(meta.series.endswith(suf) for suf in ALLOW_SERIES_SUFFIXES):
             return "no_event_window"
+        # a QUOTE TRIAL market (2026-12-04): the open scan's realtime-risk rules
+        if quote_trial_rules(meta.series):
+            _trial_why = quote_trial_screen(meta)
+            if _trial_why:
+                return _trial_why
         ov = series_override(meta.series)
         if ov and ov.cutoff_from_close_min is not None and meta.close_time is None:
             return "no_event_window"   # close-anchored series with no close time

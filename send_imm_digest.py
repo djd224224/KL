@@ -393,6 +393,25 @@ def live_tests_section(now_utc: datetime):
 _UNIVERSE_RE = risk.UNIVERSE_RE
 
 
+def event_cap_judge(now_utc: datetime):
+    """The cap each event's net position is judged against. EVENT ROOM FOLLOWS
+    SIZE (P4) moves the cap with the programmed strikes and the hour, and a
+    position built while the room was up holds past the family's cap by design
+    (nothing unwinds). With the live bot's counts on file (fresh): the most the
+    cap was over the last day (event_cap_peak). Without them this process reads
+    no programmed strike: the most the cap can be, never a false breach (landing
+    review 2026-12-04) -- which hid a real one (r4 2026-12-05)."""
+    try:
+        loaded = imm.load_programmed_counts()
+    except Exception as e:                                  # noqa: BLE001
+        log(f"risk controls: programmed counts failed ({e!r}); caps at their most")
+        loaded = None
+    if loaded is not None:
+        return lambda ev: imm.event_cap_peak(ev, now_utc)
+    log("risk controls: no fresh programmed counts on file; event caps at their most")
+    return getattr(imm, "event_cap_most", imm.event_cap_contracts)
+
+
 def risk_context(client, state, status, resting):
     """What imm_risk_controls needs from the live bot: its limits (the
     mirrored launcher env, see _apply_launcher_env), where it stands now, and
@@ -417,7 +436,8 @@ def risk_context(client, state, status, resting):
                           imm.series_max_position(series, peak=True)))
         ev = _event_of(t)
         by_ev[ev] = by_ev.get(ev, 0.0) + p
-    events = [(ev, n, imm.event_cap_contracts(ev)) for ev, n in by_ev.items()]
+    _cap = event_cap_judge(datetime.now(timezone.utc))
+    events = [(ev, n, _cap(ev)) for ev, n in by_ev.items()]
     try:
         value = imm.account_value_dollars(client.get_balance())
     except Exception as e:                                  # noqa: BLE001

@@ -1103,6 +1103,24 @@ def health_checks(ev: dict) -> List[Tuple[str, str]]:
                         "gray"))
         else:
             out.append(("Allocation: no move clears the bar", "gray"))
+    ru = ev.get("rules") or {}
+    if ru and not ru.get("error"):   # what the rules did on their own (P4, 2026-12-04): reported, not asked
+        po = ru.get("pace_offs") or {}
+        n = int(rv._f(po.get("n")))
+        if n:
+            nw = len(po.get("waves") or [])
+            out.append((f"Wave pace-offs: {n} market{'s' if n != 1 else ''} on {nw} wave{'s' if nw != 1 else ''}",
+                        "gray"))
+        mv = (ru.get("size_steps") or {}).get("moves") or []
+        if len(mv) == 1:
+            m = mv[0]
+            out.append((f"Size step: {m.get('key')} x{rv._f(m.get('from')):g} -> x{rv._f(m.get('to')):g}", "gray"))
+        elif mv:
+            dirs: dict = {}
+            for m in mv:
+                dirs[m.get("dir") or "?"] = dirs.get(m.get("dir") or "?", 0) + 1
+            out.append((f"Size steps: {len(mv)} ("
+                        + ", ".join(f"{k} {v}" for k, v in sorted(dirs.items())) + ")", "gray"))
     bk = ((ev.get("moat") or {}).get("backup")) or {}
     if bk.get("state"):           # the moat's BigQuery copy (R-261124-20)
         s = bk["state"]

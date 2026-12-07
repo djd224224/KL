@@ -16,9 +16,9 @@ if "kalshi_reads" not in sys.modules:
     _m.kalshi_get = lambda *a, **k: {}
     _m.kalshi_get_all = lambda *a, **k: []
     sys.modules["kalshi_reads"] = _m
-import wave_detect as wd  # noqa: E402
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import wave_detect as wd  # noqa: E402
 
 NOW = datetime(2026, 11, 14, 18, 0, tzinfo=timezone.utc)      # Sat 1:00 PM ET
 START = datetime(2026, 11, 15, 5, 0, tzinfo=timezone.utc)     # the daily roll, Sun 12:00 AM ET

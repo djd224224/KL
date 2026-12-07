@@ -97,12 +97,19 @@ META_TTL_DAYS = 7.0
 TAPE_CACHE_NAME = "unquoted_tape.json"
 
 # the bot's screens that mean "cannot quote it now" (imm_quote_gaps.DEAD_REASONS)
-_DEAD = frozenset(("cutoff", "no_event_window", "closing", "program_over", "no_target"))
+_DEAD = frozenset(("cutoff", "no_event_window", "closing", "program_over", "no_target",
+                   "trial_undated", "trial_live_source", "trial_sources_unknown",
+                   "trial_unbuffered"))
 _SCREEN_WORDS = {
     "cutoff": "past its cutoff", "closing": "closing within the hour",
     "program_over": "its program is over", "no_event_window": "no event window",
     "one_sided": "a one-sided book", "wide": "a spread too wide to join",
     "extreme_mid": "a mid outside 5-90c", "no_target": "no reward target",
+    "trial_undated": "a QUOTE trial with no stand-down guard",
+    "trial_live_source": "a QUOTE trial on a live feed (over its resolution, or a categorical)",
+    "trial_sources_unknown": "a QUOTE trial with its sources unread",
+    "trial_unbuffered": ("a QUOTE trial whose cutoff has no buffer (Kalshi's occurrence or "
+                         "expiration minute, an uncorroborated ticker date)"),
 }
 
 

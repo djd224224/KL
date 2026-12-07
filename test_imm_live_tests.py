@@ -9,9 +9,9 @@ from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
-import imm_live_tests as lt
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
-imm_test_sandbox.install()
+imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+import imm_live_tests as lt
 
 NOW = datetime(2026, 11, 5, 12, 0, tzinfo=timezone.utc)      # the 7:00 ET run
 T_1104 = datetime(2026, 11, 4, 15, 0, tzinfo=timezone.utc).timestamp()
@@ -97,6 +97,13 @@ class TapeCardTests(unittest.TestCase):
         self.assertIn("near the stop line: Tape trigger A/B", words)
         words, col = lt.summary([tape(tape_ctx(short=-160.0, verdict="STOP"))])
         self.assertEqual((col, words), (lt.RED, "1 test; Tape trigger A/B STOP"))
+
+    def test_a_trial_not_quoting_shows_in_the_header(self):
+        # r3 2026-12-05: a paused or switched-off trial read RUNNING
+        c = {"name": "QUOTE trial: KXQT", "status": "PAUSED", "stop_frac": 0.0}
+        words, col = lt.summary([c])
+        self.assertEqual((col, words), (lt.AMBER, "1 test; not quoting: QUOTE trial: KXQT PAUSED"))
+        self.assertEqual(lt._pill("OFF").count("#555"), 1)
 
     def test_a_day_without_windows(self):
         ctx = tape_ctx()
