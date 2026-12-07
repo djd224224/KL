@@ -793,6 +793,99 @@ def weekly_body(verdicts: Dict[str, dict], keeps: Dict[str, dict], per_day: Dict
     return subject, "\n".join(lines)
 
 
+# THE MONDAY LIST AS A PAGE (Jack 2026-12-07: "format this email better", of
+# "IMM info-risk gate: 155 newly held this week, 155 held (37 paying $7,246/day
+# in pools)" -- 155 bullet lines, the paying ones and the idle ones mixed). The
+# HTML part leads with the counts, then one table of the paying series (the
+# money a keep could earn), then the idle new ones folded by kind, then how to
+# keep one; the text part (weekly_body) stays the plain fallback.
+PAYING_ROWS = 40            # paying series shown as table rows; the rest are counted
+
+
+def kind_label(kind) -> str:
+    """'a pick for a post' -> 'Pick for a post' (the class, without its article)."""
+    k = str(kind or "held").strip()
+    for art in ("a ", "an "):
+        if k.lower().startswith(art):
+            k = k[len(art):]
+            break
+    return k[:1].upper() + k[1:]
+
+
+def _word(v: dict) -> str:
+    """The words that put a series in its class, when they read as words
+    (a strike id such as 'company = 4a6deca3-...' does not)."""
+    w = str(v.get("word") or "").strip()
+    # a local pattern, not a module one: _rules_id hashes every module
+    # pattern, and this one is display only (it must not outdate a verdict)
+    uuidish = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-", w, re.I)
+    return "" if not w or uuidish or len(w) > 48 else w
+
+
+def weekly_html(verdicts: Dict[str, dict], keeps: Dict[str, dict], per_day: Dict[str, float],
+                now: Optional[float] = None, extra_html: str = "") -> str:
+    """The HTML part of the Monday list (weekly_body's subject and series):
+    counts, the paying series in one table (biggest pool first, NEW marked),
+    the new series with no program running folded by class, the keeps, then
+    how to keep one. `extra_html` (the family watch's YOUR CALL table) goes
+    before the fine print."""
+    import alert_html as ah
+    now = time.time() if now is None else now
+    held = held_now(verdicts, keeps)
+    new = {s for s, v in held.items() if (_ts(v.get("first_held")) or 0) >= now - 7 * 86400}
+    paying = sorted((s for s in held if per_day.get(s, 0.0) > 0), key=lambda s: (-per_day[s], s))
+    pool = sum(per_day[s] for s in paying)
+    idle_new = sorted(s for s in new if per_day.get(s, 0.0) <= 0)
+    parts = [ah.headline(f"{len(held):,} series held out of automatic quoting",
+                         tone="amber" if paying else "ink",
+                         sub_html=ah.esc(f"{len(paying)} of them have programs paying {ah.money(pool)} in pools "
+                                         f"(the whole pool, not our share); {len(new)} newly held this week")),
+             ah.tiles([("Held", f"{len(held):,}", "ink"),
+                       ("Paying now", f"{len(paying):,}", "amber" if paying else "muted", ah.money(pool)),
+                       ("New this week", f"{len(new):,}", "ink"),
+                       ("Kept by you", f"{len(keeps):,}", "good" if keeps else "muted")])]
+    if paying:
+        rows = []
+        mark_new = not set(paying) <= new          # all new (the gate's first week): no mark says more
+        for s in paying[:PAYING_ROWS]:
+            v = held[s]
+            w = _word(v)
+            rows.append([f"<b>{ah.money(per_day[s])}</b>",
+                         f"<b>{ah.esc(s)}</b>" + (" " + ah.pill("NEW", "blue") if mark_new and s in new else ""),
+                         ah.esc(v.get("title") or ""),
+                         ah.esc(kind_label(v.get("kind"))) + (ah.small("&ldquo;" + ah.esc(w) + "&rdquo;") if w else "")])
+        parts += [ah.h("Paying now, held", len(paying)), ah.table(["Pools", "Series", "Market", "Why held"], rows,
+                                                                   right={0}, widths={0: "70px"})]
+        if len(paying) > PAYING_ROWS:
+            parts.append(ah.note(f"+{len(paying) - PAYING_ROWS} more paying: "
+                                 + ah.code("python imm_info_risk.py --held")))
+    if idle_new:
+        by: Dict[str, List[str]] = {}
+        for s in idle_new:
+            by.setdefault(kind_label(held[s].get("kind")), []).append(s)
+        rows = [[f"<b>{ah.esc(k)}</b>" + ah.small(f"{len(ss)} series"),
+                 ah.chips(f"<b>{ah.esc(s)}</b> <span style=\"color:{ah.MUTED}\">"
+                          f"{ah.esc(held[s].get('title') or '')}</span>" for s in ss)]
+                for k, ss in sorted(by.items(), key=lambda kv: (-len(kv[1]), kv[0]))]
+        parts += [ah.h("Newly held, no program running now", len(idle_new)),
+                  ah.note("Nothing to earn on these today; they are listed so you see what the gate caught."),
+                  ah.table(["Class", "Series"], rows, widths={0: "150px"})]
+    if keeps:
+        parts += [ah.h("Kept by you (quoted whatever the gate says)", len(keeps)),
+                  ah.p(ah.chips(f"<b>{ah.esc(s)}</b>" for s in sorted(keeps)))]
+    parts.append(extra_html)
+    parts += [ah.h("To quote one anyway"),
+              ah.p(f"Tell Claude {ah.code('keep KXFOO')} (it runs "
+                   f"{ah.code('python imm_info_risk.py --keep KXFOO --why ...')}). A series a family already holds "
+                   f"quotes from the bot's next refresh; any other from the next family-watch run (every 30 min) "
+                   f"that enrolls it."),
+              ah.note("Why these are held: one person or office decides each of them, at a time of its choosing, so "
+                      "whoever decides knows first (your calls: ONE PERSON DECIDES 12/02, endorsements 11/26, the "
+                      "Politics rule's picks / executive acts / rulings 11/06, the custom insider test 10/25). Their "
+                      "positions ride. A bill, a vote, a number, a game or a broadcast is never held.")]
+    return ah.page(*parts)
+
+
 def pools_per_day(progs: Dict[str, dict]) -> Dict[str, float]:
     """series -> what its active programs pay a day, the whole pool (the feed
     audit's own arithmetic: imm_feed_audit._dollars_per_day)."""

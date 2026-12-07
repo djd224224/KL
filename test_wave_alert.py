@@ -459,5 +459,96 @@ class BaitDigestTests(unittest.TestCase):
         self.assertEqual([r["at"] for r in self._rows()], ["2026-12-01T00:00:00Z", "2026-12-06T21:00:00Z"])
 
 
+class HtmlPartTests(unittest.TestCase):
+    """Jack 2026-12-07: "format this email better", of the WAVE? and RELIGHT
+    emails: each now carries an HTML part (alert_html); the text is unchanged."""
+
+    IR = 'info-risk gate: a pick for a post ("Coaches Out"): one person or office decides it, when it chooses'
+
+    def test_the_wave_page_tables_the_held_and_the_denied(self):
+        d = dict(DETECT, series=DETECT["series"] + [series("KXCOACH", "CHECK", 1, 486.0, [self.IR])],
+                 new_check_series=["KXNFLX", "KXCOACH"])
+        plain = wa.wave_msg(d, "needs-you", "", "", None, None, fetch_titles=False)
+        text, push, subject, body, page = wa.wave_msg(d, "needs-you", "", "", None, None, fetch_titles=False,
+                                                      want_html=True)
+        self.assertEqual((text, push, subject, body), plain)          # the text part is as it was
+        self.assertIn("Your call: 7 events held for you", page)
+        self.assertIn("checked 12:10 AM ET for programs since 11:30 PM ET: 120 new programs", page)
+        start = page.index("Held for your call")
+        held = page[start:page.index(">Denied", start)]                # up to the Denied heading (a tile says Denied too)
+        self.assertLess(held.index("KXCOACH"), held.index("KXNFLX"))   # richest pool first
+        self.assertIn("Info-risk: Pick for a post", held)                # the long sentence, folded
+        self.assertIn("&ldquo;Coaches Out&rdquo;", held)
+        self.assertNotIn("one person or office decides it, when it chooses</td>", held)
+        self.assertIn("white-space:nowrap", held)                        # the settle dates stay on a line
+        self.assertIn("KXONE (1)", page)                                 # denied, by reason
+        self.assertIn("Already handled", page)
+        self.assertIn(wa.TUNE_NOTE, page)
+        for outcome in ("live", "not-live", "error"):
+            pg = wa.wave_msg(DETECT, outcome, "w1108-x", "no cash", 12, 40.0, fetch_titles=False, want_html=True)[4]
+            self.assertTrue(pg.startswith("<div"), outcome)
+        self.assertIn("is live: 12 events greenlit", wa.wave_msg(DETECT, "live", "w1108-x", "", 12, 40.0,
+                                                                 fetch_titles=False, want_html=True)[4])
+        self.assertEqual(wa.why_cell("under 5 events in their series"), "Under 5 events in their series")
+
+    def test_the_relight_page_says_why_in_rows_not_a_dict(self):
+        fx = {"ts": "2026-12-07 00:01:14Z", "where": "waves task / wave w1111-elec2028 main", "taken": 14,
+              "new": 0, "relit": 14, "extended": 0, "usd_day": 4.0, "bar": 1.10,
+              "skipped": {"no book": 1, "no quotable side": 0, "under bar": 44}}
+        r = {"listed": 14, "usd_day": 4.0, "programs_before": 7000, "programs_now": 7000, "programs_jump": 0,
+             "passes": [fx]}
+        plain = wa.relight_msg(r)
+        out = wa.relight_msg(r, want_html=True)
+        self.assertEqual(out[:5], plain)
+        page = out[5]
+        self.assertIn("Relit 14 markets, ~$4/day", page)
+        self.assertIn("Under the $1.10 bar", page)
+        self.assertIn("Their share of the pool at the wave", page)
+        self.assertIn("No book to judge", page)
+        self.assertIn("An empty side, or no book read", page)
+        self.assertIn("w1111-elec2028", page)
+        self.assertIn("no book 1, under bar 44", page)                  # the pass's skips, in words
+        self.assertNotIn("{'", page)
+        self.assertNotIn("No quotable side", page)                      # a zero count is no row
+        # over budget, and a jump with nothing listed
+        held = wa.relight_msg(dict(r, listed=0, held={"waves task / wave w1111-elec2028 main": 94}),
+                              want_html=True)[5]
+        self.assertIn("94 markets held over the scan budget, none listed", held)
+        self.assertIn("pvd_waves.py set NAME budget N", held)
+
+    def test_send_hands_the_page_to_the_mailer_and_removes_it(self):
+        import os
+        import tempfile
+        from unittest import mock
+        seen = []
+
+        def run(args, **kw):
+            seen.append(list(args))
+            if len(args) > 4:
+                with open(args[4], encoding="utf-8") as fh:
+                    seen.append(fh.read())
+
+            class P:
+                returncode, stdout, stderr = 0, "alert sent", ""
+            return P()
+        d = tempfile.mkdtemp()
+        with mock.patch.object(wa, "ALERTS_LOG", os.path.join(d, "alerts.jsonl")),                 mock.patch.object(wa.subprocess, "run", run):
+            self.assertEqual(wa.send("t", "subj", "body", False, html="<div>page</div>"), 0)
+            self.assertEqual(wa.send("t", "subj", "body", False), 0)
+        self.assertTrue(seen[0][1].endswith("send_alert_email.py"))
+        self.assertEqual(seen[0][2:4], ["subj", "body"])
+        self.assertEqual(seen[1], "<div>page</div>")
+        self.assertFalse(os.path.exists(seen[0][4]))                    # the page file is gone
+        self.assertEqual(len(seen[2]), 4)                               # no page: subject + body only
+
+    def test_the_mailer_sends_plain_or_plain_and_html(self):
+        import send_alert_email as sae
+        m = sae.build("s", "plain body")
+        self.assertEqual((m.get_content_type(), m["Subject"]), ("text/plain", "s"))
+        m = sae.build("s", "plain body", "<div>page</div>")
+        self.assertEqual(m.get_content_type(), "multipart/alternative")
+        self.assertEqual([p.get_content_type() for p in m.get_payload()], ["text/plain", "text/html"])
+
+
 if __name__ == "__main__":
     unittest.main()

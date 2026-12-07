@@ -346,7 +346,7 @@ class StepUpWatchTests(unittest.TestCase):
             st = sat.evaluate_stepup(_x2(n), AFTER_X2, "2026-10-18", 1.5, 2.0)
             self.assertEqual(st["status"], "WATCHING")
             self.assertEqual(st["prev_saturdays"], ["2026-09-19"])
-            self.assertIn(f"{n} of 3 Saturdays at x2 judged, none degrading", st["reason"])
+            self.assertIn(f"{n} of 3 Saturdays at x2 judged (", st["reason"])
             self.assertEqual(sat.stepup_subject(st), f" - x2 watch {n}/3")
 
     def test_raise_after_three_clean_x2_saturdays_earning_pro_rata(self):
@@ -356,8 +356,13 @@ class StepUpWatchTests(unittest.TestCase):
         self.assertEqual((st["prev_mult"], st["next_mult"]), (1.5, 2.5))
         self.assertAlmostEqual(st["d_net"], 3 * 146.6, delta=0.6)        # D1 in dollars over x1.5
         self.assertEqual(len(st["dollars"]), 3)
-        self.assertIn("made +$440 together against x1.5", st["reason"])
-        self.assertIn("x2.5 is worth trying", st["reason"])
+        # Jack's 12/01 rule: the newest two both beat their weekdays with fills within 2c
+        self.assertEqual(st["deciding"], ["2026-10-10", "2026-10-17"])
+        self.assertEqual(st["reason"],
+                         "the newest two Saturdays at x2 both beat their weekdays with fills within 2c of theirs "
+                         "(10/10 passed (+$581 against +$130 a weekday); 10/17 passed (+$581 against +$130 a "
+                         "weekday)): x2.5 is worth trying, back to x2 after any Saturday whose fills cost over 2c "
+                         "more than its weekdays'")
         self.assertIn("IMM_SAT_SIZE_MULT_GATED=2.5", sat.stepup_how(st))
         self.assertEqual(sat.stepup_subject(st), " - step-up: x2.5 worth trying")
         # D1's sensitivity to its mark-out reference (x1.5 fills at 0.52x
@@ -368,31 +373,60 @@ class StepUpWatchTests(unittest.TestCase):
                          "0.52x their weekdays' and the rent ran 1.57x. With the x1.5 fills costing what their "
                          "weekdays' did (1x), the same 3 Saturdays made +$754 against x1.5 instead of +$440.")
 
-    def test_hold_when_the_extra_size_earns_nothing(self):
+    def test_the_modelled_d1_no_longer_decides(self):
+        # Jack 2026-12-07: "why is this recommending lower it when Saturday has been performing
+        # well" -- the 12/07 email said DEGRADED on D1 alone (7 of its 8 failing Saturdays).
+        # The extra size earning what x1.5 did (D1 $0), or less (D1 -$100), with the boosted
+        # book beating its weekdays and fills within 2c: Jack's rule passes it
         st = sat.evaluate_stepup(_x2(**X2_DILUTED), AFTER_X2, "2026-10-18", 1.5, 2.0)
-        self.assertEqual(st["status"], "HOLD", st["reason"])
         self.assertAlmostEqual(st["d_net"], 0.0, delta=0.01)              # x2 made what x1.5 would have
-        self.assertIn("the step bought nothing", st["reason"])
-        self.assertTrue(all(c["ok"] is not False for c in st["checks"]))  # nothing lost either
-        self.assertEqual(sat.stepup_how(st), "")
+        self.assertEqual(st["status"], "RAISE", st["reason"])
+        bad_d1 = dict(sat_quiet=dict(ct_h=800_000, rent_usd=387, fills=2_400, mark=0.7),
+                      sat_day=dict(ct_h=787_000, rent_usd=100, fills=5_300, mark=-3.2, hm=1.98))
+        st = sat.evaluate_stepup(_x2(3, **bad_d1), AFTER_X2, "2026-10-18", 1.5, 2.0)
+        self.assertEqual([c["ok"] for c in st["checks"] if c["check"].startswith("D1")], [False] * 3)
+        self.assertEqual(st["status"], "RAISE", st["reason"])
+        self.assertIn("10/17 passed (+$334 against +$130 a weekday)", st["reason"])
+        # one such Saturday alone: still watching, never DEGRADED on a model
+        self.assertEqual(sat.evaluate_stepup(_x2(1, **bad_d1), AFTER_X2, "2026-10-18", 1.5, 2.0)["status"],
+                         "WATCHING")
 
-    def test_degraded_on_any_failed_x2_check_even_early(self):
-        bad = dict(sat_quiet=dict(ct_h=800_000, rent_usd=387, fills=2_400, mark=0.7),
-                   sat_day=dict(ct_h=787_000, rent_usd=100, fills=5_300, mark=-3.2, hm=1.98))
-        st = sat.evaluate_stepup(_x2(1, **bad), AFTER_X2, "2026-10-18", 1.5, 2.0)
-        self.assertEqual(st["status"], "DEGRADED")
-        self.assertIn("D1 dollars vs x1.5", st["reason"])
-        self.assertIn("-$100 against x1.5", st["reason"])
+    def test_degraded_only_when_the_newest_two_both_fall_short(self):
+        trail = dict(sat_quiet=dict(ct_h=800_000, rent_usd=10, fills=1_800, mark=-9.0),
+                     sat_day=dict(ct_h=787_000, rent_usd=10, fills=4_000, mark=-9.0, hm=1.98))
+        rows = pd.concat([_x2(1)] + [_week(sat_date=d, weekdays=wk, **trail) for d, wk in X2_WEEKS[1:]],
+                         ignore_index=True)
+        st = sat.evaluate_stepup(rows, AFTER_X2, "2026-10-18", 1.5, 2.0)
+        self.assertEqual(st["status"], "DEGRADED", st["reason"])
+        self.assertEqual(st["deciding"], ["2026-10-10", "2026-10-17"])
+        self.assertIn("the newest two Saturdays at x2 both fell short (10/10 fell short: made -$502 against +$130 "
+                      "a weekday, fills cost over 2c more than its weekdays' (G3: ", st["reason"])
+        self.assertTrue(st["reason"].endswith(" -- consider x1.5 back"), st["reason"])
         self.assertIn('"verdict": "FAIL"', sat.stepup_how(st))
         self.assertEqual(sat.stepup_subject(st), " - x2 DEGRADED: consider x1.5")
-        # the verdict in a few words; the step-up's status line a count, the
-        # full reason (every failed check) in the Details
-        self.assertEqual(sat._verdict_head(dict(stepup=st, gate={}, level_last=2.0)),
-                         "x2 DEGRADED by the step-up rules - consider x1.5 back")
-        self.assertEqual(sat.failed_summary(st), "1 of 1 judged Saturdays failed a check: D1 on 1")
-        self.assertEqual(sat.stepup_status_line(st),
-                         "1 of 1 judged Saturdays failed a check: D1 on 1 -- the checks table in Details lists them")
-        self.assertIn("— the checks table in Details lists them", sat.stepup_status_line(st, html=True))
+        self.assertTrue(sat._verdict_head(dict(stepup=st, gate={}, level_last=2.0)).startswith(
+            "x2 DEGRADED by your 12/01 rule - consider x1.5 back (10/10 fell short: "))
+        self.assertEqual(sat.stepup_status_line(st), st["reason"])
+        # the newest one passing again: HOLD, not DEGRADED (an older failure does not decide)
+        rows = pd.concat([_x2(1), _week(sat_date=X2_WEEKS[1][0], weekdays=X2_WEEKS[1][1], **trail),
+                          _week(sat_date=X2_WEEKS[2][0], weekdays=X2_WEEKS[2][1], **X2_PRO_RATA)], ignore_index=True)
+        st = sat.evaluate_stepup(rows, AFTER_X2, "2026-10-18", 1.5, 2.0)
+        self.assertEqual(st["status"], "HOLD", st["reason"])
+        self.assertIn("of the newest two Saturdays at x2, one passed and one fell short (10/10 fell short", st["reason"])
+        self.assertTrue(st["reason"].endswith("10/17 passed (+$581 against +$130 a weekday)): hold x2"), st["reason"])
+        self.assertEqual(sat.stepup_subject(st), " - x2 holds, no further step")
+        self.assertEqual(sat.stepup_how(st), "")
+        # fills over 2c worse alone (the book still beat its weekdays) is short too: G3
+        g3 = dict(sat_quiet=dict(ct_h=600_000, rent_usd=900, fills=1_800, mark=-6.5),
+                  sat_day=dict(ct_h=590_000, rent_usd=900, fills=4_000, mark=-6.5, hm=1.98))
+        rows = pd.concat([_x2(1)] + [_week(sat_date=d, weekdays=wk, **g3) for d, wk in X2_WEEKS[1:]],
+                         ignore_index=True)
+        st = sat.evaluate_stepup(rows, AFTER_X2, "2026-10-18", 1.5, 2.0)
+        self.assertEqual(st["status"], "DEGRADED", st["reason"])
+        self.assertEqual([(m["beat"], m["g3_ok"]) for m in st["measured"]], [(True, True), (True, False), (True, False)])
+        text = "\n".join(sat.measured_lines(st))
+        self.assertIn("*", text)
+        self.assertIn("G3 FAIL  -> SHORT", text)
 
     def test_levels_and_mixed_saturdays(self):
         # a Saturday configured x2 that ran part x1.5, part x2 (1.75) is
@@ -1024,35 +1058,39 @@ class HtmlSizeTests(unittest.TestCase):
             self.assertIn(f">{r['saturday']}<", top)
         self.assertEqual(top.count("KXFAMILY0"), 3)                 # the drivers, three Saturdays
 
-    def test_the_verdict_is_three_short_lines_and_the_status_a_count(self):
+    def test_the_verdict_is_three_short_lines_and_names_the_deciding_saturdays(self):
         # coordinator 2026-11-30: Verdict / Measured / Modelled, then Since
-        # last week; the step-up status line a count, the full reason in Details
+        # last week. Since 2026-12-07 the verdict is Jack's 12/01 rule: the
+        # window's three D1 failures (10/10, 10/31, 11/21) decide nothing; the
+        # newest two (11/21, 11/28) beat their weekdays with fills within 2c
         self.assertEqual([lab for lab, _t in self.rep["takeaway"]],
                          ["Verdict", "Measured", "Modelled", "Since last week"])
+        self.assertEqual(self.st["status"], "RAISE", self.st["reason"])
+        self.assertEqual(sum(1 for c in self.st["checks"] if c["ok"] is False and c["check"].startswith("D1")), 3)
         html = sat.render_html(self.g, "2026-11-29", self.gate, False, self.st, self.rep)
         top = html[:html.find(">Details<")]
-        self.assertIn("<b>Verdict: x2 DEGRADED by the step-up rules - consider x1.5 back.</b><br><b>Measured:</b> "
-                      "on the series that carried x2, the 9 Saturdays since 10/03 netted", top)
-        self.assertIn("<br><b>Modelled:</b> D1 says the 9 x2 Saturdays made", top)
-        self.assertIn("— 3 of 9 judged Saturdays failed a check: D1 on 3 — the checks table in Details lists them", top)
-        full = sat._esc(self.st["reason"])
-        self.assertNotIn(full, top)
-        self.assertIn(full, html[html.find(">Details<"):])
+        self.assertIn("<b>Verdict: x2 holds, and your 12/01 rule says x2.5 is worth trying (RAISE: 11/21 passed "
+                      "(+$334 against +$130 a weekday); 11/28 passed (+$581 against +$130 a weekday)).</b><br>"
+                      "<b>Measured:</b> on the series that carried x2, the 9 Saturdays since 10/03 netted", top)
+        self.assertIn("<br><b>Modelled:</b> D1 (shown, not judged) says the 9 x2 Saturdays made", top)
+        self.assertIn(sat._esc(self.st["reason"]), top)               # the status line names the two
+        self.assertIn("Your 12/01 rule, newest first", top)
+        self.assertIn("decides", top)
         self.assertLess(len(html.encode("utf-8")), sat.HTML_MAX_BYTES)
         text = sat.render(self.g, "2026-11-29", self.gate, False, self.st, self.rep)
         t_top, t_det = text.split("DETAILS", 1)
-        for s in ("VERDICT: x2 DEGRADED by the step-up rules - consider x1.5 back.", "\nMEASURED: on the series",
-                  "\nMODELLED: D1 says", "\nSince last week: ",
-                  "status: DEGRADED - 3 of 9 judged Saturdays failed a check: D1 on 3 -- the checks table in Details"):
+        for s in ("VERDICT: x2 holds, and your 12/01 rule says x2.5 is worth trying (RAISE: 11/21 passed",
+                  "\nMEASURED: on the series", "\nMODELLED: D1 (shown, not judged) says", "\nSince last week: ",
+                  "status: RAISE - the newest two Saturdays at x2 both beat their weekdays",
+                  "  * 2026-11-28  Sat +$581  weekday +$130  beat  G3 ok  -> pass"):
             self.assertIn(s, t_top)
-        self.assertNotIn(self.st["reason"], t_top)
-        self.assertIn(self.st["reason"], t_det)
 
     def test_modelled_says_when_the_sign_rests_on_the_reference(self):
         st = dict(status="DEGRADED", cur_mult=2.0, prev_mult=1.5, d_net=-1236.0, d_net_mo1=343.0,
                   dollars=[{}] * 9)
         self.assertEqual(sat._modelled_line(dict(stepup=st)),
-                         "D1 says the 9 x2 Saturdays made -$1,236 together against what x1.5 would have; with x1.5 "
+                         "D1 (shown, not judged) says the 9 x2 Saturdays made -$1,236 together against what x1.5 "
+                         "would have; with x1.5 "
                          "fills costing what weekday fills cost it is +$343 - the step's value is not settled.")
         self.assertTrue(sat._modelled_line(dict(stepup=dict(st, d_net_mo1=-80.0))).endswith(
             "it is -$80 - the sign holds either way."))

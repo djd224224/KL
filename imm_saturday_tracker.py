@@ -1253,20 +1253,43 @@ def write_gate_verdict(gate: dict, now_utc: datetime, through_et: str, base_mult
 # their weekdays say x1.5 would have -- a MODELLED counterfactual; it
 # replaced, 2026-10-26, a DILUTION test of rent per resting contract-hour,
 # which falls whenever size rises).
+# THE VERDICT IS JACK'S 12/01 RULE (2026-12-07: "why is this recommending
+# lower it when Saturday has been performing well", of "IMM Saturday x2
+# tracker - through 2026-12-06 - x2 DEGRADED: consider x1.5"). It used to
+# say DEGRADED on ANY failed check of ANY step-up Saturday since the step:
+# once a Saturday failed, every later email said "consider x1.5" for good,
+# and 7 of the 8 failing Saturdays that day had failed only D1 -- the
+# modelled x1.5 counterfactual, built from the two September x1.5
+# Saturdays' ratios (rent 1.84x, fills costing 0.45x their weekdays'), which
+# a x2 Saturday earning anything under 1.84x its weekdays' rent fails. The
+# measured book said the opposite: +$900 a Saturday against +$329 a weekday
+# on the same series. Jack's rule ("Yes", 2026-12-01, to hold x2 through
+# 12/05 and 12/12): a Saturday PASSES when its boosted book beat the same
+# series on its weekdays (rent + 24h mark-out, measured) AND its fills cost
+# within 2c of the weekdays' (G3). The NEWEST TWO judged Saturdays at the
+# level decide: both pass -> RAISE (the next rung, back down after any
+# Saturday whose fills cost over 2c more than its weekdays'); both fail ->
+# DEGRADED (consider the level below back); else HOLD. D1, G2 and G4 are
+# still computed and shown -- modelled or context -- and no longer judged.
 # Verdicts: OFF (no step-up in force), WATCHING (fewer than
-# STEP_MIN_SATURDAYS judged step-up Saturdays, none failing), PENDING (the
-# newest not yet a day + 24h old), DEGRADED (a step-up Saturday failed a
-# check, D1 included: consider the base back), UNMEASURED (the newest
-# step-up Saturdays could not be judged -- a boosted book too thin, or a
-# level off its configuration -- so no RAISE / HOLD rests on older
-# Saturdays alone), HOLD (all pass but together they made nothing over the
-# level below, or nothing to compare against), RAISE (STEP_MIN_SATURDAYS
-# pass and made money over the level below: the next rung,
-# +STEP_NEXT_DELTA, is worth trying). The Saturday mult stacks on the quiet
-# hours (0-8 ET x3 since 10/05: x6 at x2, x7.5 at x2.5, x9 at x3);
-# TOTAL_SIZE_MULT_CAP trims only the deep-reference boost, never that.
+# STEP_MIN_SATURDAYS judged step-up Saturdays), PENDING (the newest not yet
+# a day + 24h old), DEGRADED (the newest two both failed), UNMEASURED (the
+# newest step-up Saturdays could not be judged -- a boosted book too thin,
+# or a level off its configuration -- so no RAISE / HOLD rests on older
+# Saturdays alone), HOLD (one of the newest two failed), RAISE (both
+# passed: the next rung, +STEP_NEXT_DELTA, is worth trying). The Saturday
+# mult stacks on the quiet hours (0-8 ET x3 since 10/05: x6 at x2, x7.5 at
+# x2.5, x9 at x3); TOTAL_SIZE_MULT_CAP trims only the deep-reference boost,
+# never that.
 # ---------------------------------------------------------------------------
 
+STEP_DECIDING = 2           # the newest judged Saturdays at the level that decide
+VERDICT_RULE_FROM = "2026-12-08"   # emails sent before it said the old rule's verdict
+STEP_RULE_TEXT = ("Jack's rule (12/01): a Saturday passes when its boosted book beat the same series on its "
+                  "weekdays (rent + 24h mark-out, measured) and its fills cost within 2c of theirs (G3). The newest "
+                  "two judged Saturdays decide: both pass = RAISE (back down after any Saturday whose fills cost "
+                  "over 2c more than its weekdays'); both fail = DEGRADED, consider the level below; else HOLD. "
+                  "RAISE needs 3+ judged Saturdays at the level. D1 (modelled), G2 and G4 are shown, not judged.")
 STEP_MIN_SATURDAYS = 3
 STEP_NEXT_DELTA = 0.5
 STEP_RULE = ('Jack 2026-09-28: "keep an eye on if i should increase it even further, '
@@ -1296,6 +1319,7 @@ def evaluate_stepup(blocks: pd.DataFrame, now_utc: datetime, through_et: str, ba
     out = dict(status="OFF", reason="", base_mult=base_mult, cur_mult=cur_mult, prev_mult=base_mult,
                next_mult=round(cur_mult + STEP_NEXT_DELTA, 2) if cur_mult else 0.0,
                saturdays=[], mature=[], prev_saturdays=[], at_level=[], unmeasured=[], rows=[], checks=[],
+               measured=[], deciding=[],
                dollars=[], d_net=None, d_rent=None, d_mo=None)
     if not cur_mult or cur_mult <= base_mult:
         out["reason"] = "no step-up in force"
@@ -1339,19 +1363,33 @@ def evaluate_stepup(blocks: pd.DataFrame, now_utc: datetime, through_et: str, ba
     out["d_net_mo1"] = (_nan_none(sum(r["d_rent"] + r["mo"] - r["w_mo"] for r in d_rows)) if d_rows else None)
     x, xp, xn = f"x{cur_mult:g}", f"x{prev_lv:g}", f"x{out['next_mult']:g}"
     n, need = len(out["mature"]), STEP_MIN_SATURDAYS
-    failed = [c for c in out["checks"] if c["ok"] is False]
+    # Jack's 12/01 rule, each mature judged Saturday: its boosted book beat its
+    # weekdays (measured) and its fills cost within 2c of theirs (G3)
+    out["measured"] = measured = []
+    for s in out["mature"]:
+        u = saturday_usd(blocks, s)
+        if u is None:
+            continue
+        g3 = [c for c in out["checks"] if c["saturday"] == s and c["check"].startswith("G3")]
+        bad3 = [c for c in g3 if c["ok"] is False]
+        net, w_net = u["rent"] + u["mo"], u["w_rent"] + u["w_mo"]
+        measured.append(dict(saturday=s, net=net, w_net=w_net, beat=net > w_net, g3_ok=not bad3,
+                             g3=(bad3[0]["detail"] if bad3 else (g3[0]["detail"] if g3 else "")),
+                             ok=net > w_net and not bad3))
+    deciding = measured[-STEP_DECIDING:]
+    out["deciding"] = [m["saturday"] for m in deciding]
     um = {u["saturday"]: u["why"] for u in out["unmeasured"]}
     trailing = []                                   # the newest Saturdays at cur that could not be judged
     for s in reversed(cur_sats):
         if s not in um:
             break
         trailing.insert(0, s)
+    two = "; ".join(measured_words(m) for m in deciding)
     if not cur_sats:
         out["status"], out["reason"] = "WATCHING", f"no Saturday at {x} yet"
-    elif failed:
+    elif len(deciding) == STEP_DECIDING and not any(m["ok"] for m in deciding):
         out["status"] = "DEGRADED"
-        out["reason"] = ("; ".join(f"{c['saturday']} {c['check']} ({c['detail']})" for c in failed)
-                         + f" -- consider {xp} back")
+        out["reason"] = f"the newest two Saturdays at {x} both fell short ({two}) -- consider {xp} back"
     elif trailing:
         before = (f"the {n} judged before ({_span(out['mature'])}) made {_usd(out['d_net'])} together "
                   f"against {xp} (modelled)" if n and out["d_net"] is not None else
@@ -1364,24 +1402,40 @@ def evaluate_stepup(blocks: pd.DataFrame, now_utc: datetime, through_et: str, ba
         out["status"], out["reason"] = "WATCHING", f"no Saturday at {x} measured yet"
     elif n < need:
         out["status"] = "WATCHING"
-        out["reason"] = (f"{n} of {need} Saturdays at {x} judged, none degrading"
+        out["reason"] = (f"{n} of {need} Saturdays at {x} judged"
+                         + (f" ({two})" if two else "")
                          + (f"; {g['reason']}" if g["status"] == "PENDING" and g.get("reason") else ""))
     elif g["status"] == "PENDING":
         out["status"], out["reason"] = "PENDING", g["reason"]
-    elif out["d_net"] is None:
+    elif len(deciding) < STEP_DECIDING:
         out["status"] = "HOLD"
-        out["reason"] = f"{n} Saturdays at {x} pass G2-G4, but no {xp} Saturday ran to measure the step in dollars"
-    elif out["d_net"] <= D1_TOL_USD:
-        out["status"] = "HOLD"
-        out["reason"] = (f"{n} Saturdays at {x} pass, but together they made {_usd(out['d_net'])} against {xp} "
-                         f"(modelled): the step bought nothing")
-    else:
+        out["reason"] = f"fewer than {STEP_DECIDING} Saturdays at {x} measured on the boosted book: hold {x}"
+    elif all(m["ok"] for m in deciding):
         out["status"] = "RAISE"
-        out["reason"] = (f"{n} Saturdays at {x} pass G2-G4 and made {_usd(out['d_net'])} together against {xp} "
-                         f"(modelled; rent {_usd(out['d_rent'])}, mark-out {_usd(out['d_mo'])}): {xn} is worth trying")
+        out["reason"] = (f"the newest two Saturdays at {x} both beat their weekdays with fills within 2c of theirs "
+                         f"({two}): {xn} is worth trying, back to {x} after any Saturday whose fills cost over 2c "
+                         f"more than its weekdays'")
+    else:
+        out["status"] = "HOLD"
+        out["reason"] = f"of the newest two Saturdays at {x}, one passed and one fell short ({two}): hold {x}"
     if um and not trailing:
         out["reason"] += "; not measured: " + "; ".join(f"{_md(s)} {w}" for s, w in sorted(um.items()))
     return out
+
+
+def measured_words(m: dict) -> str:
+    """One deciding Saturday under Jack's 12/01 rule, ASCII: '12/05 passed
+    (+$1,079 against +$456 a weekday)', '11/28 fell short: fills cost over 2c
+    more (G3: mark-out -3.63c/fill vs weekdays -0.70c (tolerance 2c))'."""
+    nets = f"{_usd(m['net'])} against {_usd(m['w_net'])} a weekday"
+    if m["ok"]:
+        return f"{_md(m['saturday'])} passed ({nets})"
+    why = []
+    if not m["beat"]:
+        why.append(f"made {nets}")
+    if not m["g3_ok"]:
+        why.append(f"fills cost over 2c more than its weekdays' (G3: {m['g3']})")
+    return f"{_md(m['saturday'])} fell short: " + ", ".join(why) + ("" if not m["beat"] else f" ({nets})")
 
 
 def stepup_how(st: dict) -> str:
@@ -1779,13 +1833,45 @@ def failed_summary(st: dict) -> str:
 
 
 def stepup_status_line(st: dict, html: bool = False) -> str:
-    """The step-up section's status line: a DEGRADED verdict's failures as a
-    count (the checks table in Details lists them), any other verdict's own
-    one-line reason."""
-    if st.get("status") == "DEGRADED":
-        dash = "—" if html else "--"
-        return f"{failed_summary(st)} {dash} the checks table in Details lists them"
+    """The step-up section's status line: the verdict's own one-line reason
+    (Jack's 12/01 rule names the two deciding Saturdays; since 2026-12-07 a
+    failed check outside them no longer decides, so no count of them)."""
     return st.get("reason") or ""
+
+
+def measured_lines(st: dict) -> list:
+    """ASCII: every judged Saturday at the level under Jack's 12/01 rule, the
+    deciding two marked."""
+    ms = (st or {}).get("measured") or []
+    if not ms:
+        return []
+    dec = set(st.get("deciding") or [])
+    out = [f"  Jack's rule, each judged x{st['cur_mult']:g} Saturday (boosted book vs the same series on its weekdays; "
+           f"G3 = fills within 2c of theirs), * = the two that decide:"]
+    for m in ms:
+        out.append(f"   {'*' if m['saturday'] in dec else ' '} {m['saturday']}  Sat {_usd(m['net'])}  weekday "
+                   f"{_usd(m['w_net'])}  {'beat' if m['beat'] else 'TRAILED'}  G3 {'ok' if m['g3_ok'] else 'FAIL'}"
+                   f"  -> {'pass' if m['ok'] else 'SHORT'}")
+    return out
+
+
+def _measured_html(st: dict) -> str:
+    """The judged Saturdays under Jack's 12/01 rule, the deciding two first in bold."""
+    ms = (st or {}).get("measured") or []
+    if not ms:
+        return ""
+    dec = set(st.get("deciding") or [])
+    rows = []
+    for m in reversed(ms):
+        b = m["saturday"] in dec
+        rows.append([(f"<b>{_md(m['saturday'])}</b>" if b else _md(m["saturday"]))
+                     + (_small("decides") if b else ""),
+                     _col(m["net"], True), _col(m["w_net"], True),
+                     "beat" if m["beat"] else f'<span style="color:{BAD}">trailed</span>',
+                     "ok" if m["g3_ok"] else f'<span style="color:{BAD}">over 2c</span>' + _small(_esc(m["g3"])),
+                     f'<b style="color:{GOOD}">pass</b>' if m["ok"] else f'<b style="color:{BAD}">short</b>'])
+    return _tbl(["Saturday", "Saturday net", "weekday net", "vs weekdays", "fills vs weekdays (G3)", "result"],
+                rows, right={1, 2})
 
 
 def _verdict_head(rep) -> str:
@@ -1793,12 +1879,13 @@ def _verdict_head(rep) -> str:
     st, gate = rep["stepup"], rep["gate"]
     x = f"x{rep['level_last']:g}"
     s = st.get("status") or "OFF"
+    two = "; ".join(measured_words(m) for m in st.get("measured") or [] if m["saturday"] in (st.get("deciding") or []))
     if s == "RAISE":
-        return f"{x} holds, and the step-up rules say x{st['next_mult']:g} is worth trying (RAISE)"
+        return f"{x} holds, and your 12/01 rule says x{st['next_mult']:g} is worth trying (RAISE: {two})"
     if s == "HOLD":
-        return f"{x} holds, no further step (HOLD by the step-up rules)"
+        return f"{x} holds, no further step (HOLD by your 12/01 rule" + (f": {two})" if two else ")")
     if s == "DEGRADED":
-        return f"{x} DEGRADED by the step-up rules - consider x{st['prev_mult']:g} back"
+        return f"{x} DEGRADED by your 12/01 rule - consider x{st['prev_mult']:g} back ({two})"
     if s == "UNMEASURED":
         first = st.get("since")
         why = next((u["why"] for u in st.get("unmeasured") or [] if u["saturday"] == first), "")
@@ -1842,7 +1929,8 @@ def _modelled_line(rep) -> str:
     if d is None or not rows:
         return ""
     xp = f"x{st['prev_mult']:g}"
-    out = (f"D1 says the {len(rows)} x{st['cur_mult']:g} Saturday{'s' if len(rows) != 1 else ''} made {_usd(d)} "
+    out = (f"D1 (shown, not judged) says the {len(rows)} x{st['cur_mult']:g} Saturday{'s' if len(rows) != 1 else ''} "
+           f"made {_usd(d)} "
            f"together against what {xp} would have")
     if d1 is not None:
         flips = (d <= -D1_TOL_USD < D1_TOL_USD <= d1) or (d1 <= -D1_TOL_USD < D1_TOL_USD <= d)
@@ -1885,7 +1973,10 @@ def takeaway(rep) -> list:
         words = subj.split(" - ", 2)[-1] if subj.count(" - ") >= 2 else subj
         two.append(f"last week's email said \"{words}\""
                    + (" on the old whole-group read, which filed the November x2 Saturdays as x1.25 / x1.5"
-                      if sent < METHOD_FROM else ""))
+                      if sent < METHOD_FROM else
+                      " on the old rule (DEGRADED on any failed check of any Saturday since the step, the modelled "
+                      "D1 included)" if sent < VERDICT_RULE_FROM and words != verdict_words(st, None, st.get("cur_mult") or 0.0)
+                      else ""))
     if two:
         lines.append(("Since last week", "; ".join(two) + "."))
     return lines
@@ -2017,10 +2108,8 @@ def render(g: pd.DataFrame, through_et: str, gate: dict = None, written: bool = 
         if drv:
             lines.append("  the worst families on the Saturdays that failed a check (24h mark-out on the boosted book):")
             lines += ["  " + x for x in drv]
-        lines.append(f"  RAISE needs {STEP_MIN_SATURDAYS}+ judged x{stepup['cur_mult']:g} Saturdays, none failing "
-                     f"G2-G4 or D1, that together made more than x{stepup['prev_mult']:g} would have (D1, modelled); "
-                     f"HOLD when they pass but made nothing over it; DEGRADED on any failed check; UNMEASURED when the "
-                     f"newest could not be judged.")
+        lines += measured_lines(stepup)
+        lines.append(f"  {STEP_RULE_TEXT} UNMEASURED when the newest could not be judged.")
         how = stepup_how(stepup)
         if how:
             lines.append(f"  {how}")
@@ -2311,10 +2400,13 @@ def _stepup_html(st: dict) -> str:
          + (f' — {_esc(stepup_status_line(st, html=True))}' if stepup_status_line(st) else "") + "</p>"]
     d = st.get("d_net")
     h.append(f'<p style="{S_P}">Saturdays judged at {x}: {_esc(_span(st["saturdays"]))} '
-             f'({len(st["saturdays"])} of {len(st.get("at_level") or [])} configured); against {xb}: '
-             f'{_esc(_span(st["prev_saturdays"]))}. Made over {xb}, together: '
-             + ("not judged yet" if d is None else f'{_col(d, True)} (rent {_col(st["d_rent"])}, mark-out '
-                                                   f'{_col(st["d_mo"])})') + ".</p>")
+             f'({len(st["saturdays"])} of {len(st.get("at_level") or [])} configured). Your 12/01 rule, newest first '
+             f'(the two in bold decide):</p>')
+    h.append(_measured_html(st))
+    h.append(f'<h4 style="{S_H4}">Modelled, not judged: D1, each {x} Saturday against what {xb} would have made</h4>'
+             f'<p style="{S_P}">Against {xb}: {_esc(_span(st["prev_saturdays"]))}. Made over {xb}, together: '
+             + ("not computed" if d is None else f'{_col(d, True)} (rent {_col(st["d_rent"])}, mark-out '
+                                                 f'{_col(st["d_mo"])})') + ".</p>")
     if st.get("dollars"):
         h.append(_dollars_html(st["dollars"], d))
     drv = [(s, rows) for s, rows in sorted((st.get("drivers") or {}).items()) if rows]
@@ -2329,10 +2421,8 @@ def _stepup_html(st: dict) -> str:
         h.append(f'<p style="{S_P}">{_esc(sens)}</p>')
     h.append(f'<p style="{S_NOTE}">D1 is a modelled counterfactual: the {xb} Saturdays\' rent and mark-out against '
              f'their own weekdays, applied to each {x} Saturday\'s weekdays, is what {xb} would have made that day. '
-             f'RAISE needs {STEP_MIN_SATURDAYS}+ judged {x} Saturdays, none failing G2–G4 or D1, that together made '
-             f'more than {xb} would have; HOLD when they pass but made nothing over it; DEGRADED on any failed check; '
-             f'UNMEASURED when the newest could not be judged. Report only: the bot\'s multiplier never moves on '
-             f'this.</p>')
+             f'{_esc(STEP_RULE_TEXT)} UNMEASURED when the newest could not be judged. Report only: the bot\'s '
+             f'multiplier never moves on this.</p>')
     how = stepup_how(st)
     if how:
         h.append(f'<p style="{S_P};font-weight:600">{_esc(how)}</p>')

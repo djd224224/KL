@@ -443,6 +443,47 @@ class TestMondayList(unittest.TestCase):
         for s in ("KXIDLE:", "KXHAND", "KXOPEN"):           # held, no program: counted, not listed
             self.assertNotIn(s, body)
 
+    def test_the_page_leads_with_counts_then_the_paying_table(self):
+        # Jack 2026-12-07: "format this email better" -- 155 bullet lines, paying and idle mixed
+        t = self.MON_0730
+        V = {"KXNEW": {"verdict": "hold", "kind": "runs or quits", "word": "run for",
+                       "title": "Will X <run>?", "first_held": ir._iso(t - 86400)},
+             "KXOLD": {"verdict": "hold", "kind": "a pick for a post", "word": "next coach",
+                       "title": "Next coach", "first_held": ir._iso(t - 30 * 86400)},
+             "KXIDLENEW": {"verdict": "hold", "kind": "an executive act", "word": "pardon",
+                           "title": "Pardons", "first_held": ir._iso(t - 3600)},
+             "KXUUID": {"verdict": "hold", "kind": "a pick", "title": "Starships dock",
+                        "word": "company = 4a6deca3-9680-5f78-8703-c4d3cba47513", "first_held": ir._iso(t - 3600)},
+             "KXKEPT": {"verdict": "hold", "kind": "runs or quits", "word": "run for",
+                        "title": "Kept", "first_held": ir._iso(t - 86400)}}
+        keeps = {"KXKEPT": {"at": ir._iso(t), "why": "Jack"}}
+        per_day = {"KXNEW": 12.0, "KXOLD": 40.0, "KXUUID": 14.0}
+        with mock.patch.object(imm, "INFO_RISK_KEEP_ENV", frozenset()):
+            page = ir.weekly_html(V, keeps, per_day, t)
+        self.assertIn("4 series held out of automatic quoting", page)
+        self.assertIn("3 of them have programs paying $66/day in pools", page)
+        paying = page[page.index("Paying now, held"):page.index("Newly held, no program running now")]
+        self.assertLess(paying.index("KXOLD"), paying.index("KXUUID"))            # biggest pool first
+        self.assertLess(paying.index("KXUUID"), paying.index("KXNEW"))
+        self.assertIn("Pick for a post", paying)                                   # the class, no article
+        self.assertIn("&ldquo;next coach&rdquo;", paying)
+        self.assertNotIn("4a6deca3", page)                                         # a strike id is not words
+        self.assertIn("Will X &lt;run&gt;?", page)                                 # titles escaped
+        self.assertEqual(paying.count(">NEW<"), 2)                                 # old and new mixed: marked
+        idle = page[page.index("Newly held, no program running now"):]
+        self.assertIn("Executive act", idle)
+        self.assertIn("<b>KXIDLENEW</b>", idle)
+        self.assertNotIn("KXOLD", idle)
+        self.assertIn("Kept by you", page)
+        self.assertIn("keep KXFOO", page)
+        self.assertNotIn(">nan<", page)
+        # all new (the gate's first week): no NEW marks
+        with mock.patch.object(imm, "INFO_RISK_KEEP_ENV", frozenset()):
+            page = ir.weekly_html({k: v for k, v in V.items() if k != "KXOLD"}, keeps, per_day, t)
+        self.assertNotIn(">NEW<", page)
+        self.assertEqual(ir.kind_label("an impeachment"), "Impeachment")
+        self.assertEqual(ir.kind_label("endorsement"), "Endorsement")
+
 
 class _Zero(int):
     """A loader's "nothing changed": 0, and (0, 0) where a pair is unpacked."""

@@ -2873,14 +2873,15 @@ class TestInfoRiskGate(unittest.TestCase):
         self.assertEqual(sorted(items), ["gap:KXZZOPEN-26DEC", "new:KXZZOPEN"])
 
     def test_the_monday_list_goes_once_a_week(self):
-        sent = []
+        sent, htmls = [], []
 
         class _Alerter:
             def __init__(self, *a, **k):
                 pass
 
-            def send_message(self, body, subject):
+            def send_message(self, body, subject, html=None):
                 sent.append((subject, body))
+                htmls.append(html)
                 return True
         verdicts = {"KXZZRUN": dict(self.HELD), "KXZZOPEN": {"verdict": "open", "kind": "measure"}}
         progs = {"KXZZRUN-28-X": {}}
@@ -2900,6 +2901,10 @@ class TestInfoRiskGate(unittest.TestCase):
             self.assertIn('- KXZZRUN: Will X run for Senate? -- runs or quits: "run for"; '
                           'programs pay $40/day', sent[0][1])
             self.assertNotIn("KXZZOPEN", sent[0][1])
+            # the HTML part (Jack 2026-12-07: "format this email better"): the paying table
+            self.assertIn("<b>KXZZRUN</b>", htmls[0])
+            self.assertIn("$40/day", htmls[0])
+            self.assertIn("Paying now, held", htmls[0])
             self.assertTrue(state["info_risk_weekly_at"].startswith("2026-12-07T12:30"))
             self.assertIsNone(fw.info_risk_weekly(progs, state, False, self.MONDAY + 3600))
             self.assertEqual(len(sent), 1)                       # once that week
@@ -2913,7 +2918,7 @@ class TestInfoRiskGate(unittest.TestCase):
             def __init__(self, *a, **k):
                 pass
 
-            def send_message(self, body, subject):
+            def send_message(self, body, subject, html=None):
                 sent.append(subject)
                 return ok[0]
         with mock.patch.object(fw.imm_info_risk, "load_verdicts",
@@ -3347,14 +3352,15 @@ class TestYourCallsWeekly(unittest.TestCase):
                         text.index("KXZQB: B -- no record; no program running now"))
 
     def test_the_monday_list_carries_them_and_clears_them(self):
-        sent = []
+        sent, htmls = [], []
 
         class _Alerter:
             def __init__(self, *a, **k):
                 pass
 
-            def send_message(self, body, subject):
+            def send_message(self, body, subject, html=None):
                 sent.append((subject, body))
+                htmls.append(html)
                 return True
         monday = datetime(2026, 12, 7, 12, 30, tzinfo=timezone.utc).timestamp()
         state = {"your_calls": {"KXZQMINE": {"title": "Zq mine", "why": "no record"}}}
@@ -3366,7 +3372,35 @@ class TestYourCallsWeekly(unittest.TestCase):
             subject = fw.info_risk_weekly({}, state, False, monday)
         self.assertTrue(subject.endswith("; YOUR CALL 1"))
         self.assertIn("- KXZQMINE: Zq mine -- no record; no program running now", sent[0][1])
+        self.assertIn("Your call: new paying families", htmls[0])          # the HTML part's table
+        self.assertIn("<b>KXZQMINE</b>", htmls[0])
         self.assertEqual(state["your_calls"], {})
+
+    def test_a_page_that_fails_to_build_sends_the_text(self):
+        sent = []
+
+        class _Alerter:
+            def __init__(self, *a, **k):
+                pass
+
+            def send_message(self, body, subject, html=None):
+                sent.append((subject, html))
+                return True
+
+        def boom(*a, **k):
+            raise ValueError("bad page")
+        monday = datetime(2026, 12, 7, 12, 30, tzinfo=timezone.utc).timestamp()
+        logs = []
+        with mock.patch.object(fw.imm_info_risk, "load_verdicts", lambda *a, **k: {}), \
+                mock.patch.object(fw.imm_info_risk, "load_keeps", lambda *a, **k: {}), \
+                mock.patch.object(fw.imm_info_risk, "pools_per_day", lambda p: {}), \
+                mock.patch.object(fw.imm_info_risk, "weekly_html", boom), \
+                mock.patch.object(imm, "Alerter", _Alerter), \
+                mock.patch.object(fw, "log", logs.append):
+            subject = fw.info_risk_weekly({}, {}, False, monday)
+        self.assertTrue(subject)
+        self.assertEqual(sent, [(subject, None)])                          # text only, still sent
+        self.assertTrue(any("HTML not built" in x for x in logs), logs)
 
 
 class TestOwnerSeesTheBotsOwnBlock(unittest.TestCase):

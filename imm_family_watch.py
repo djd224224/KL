@@ -910,9 +910,19 @@ def info_risk_weekly(progs: Dict[str, dict], state: dict, dry: bool,
     if not imm_info_risk.weekly_due(state.get("info_risk_weekly_at"), now_ts):
         return None
     per_day = imm_info_risk.pools_per_day(progs)
+    yc = state.get("your_calls") or {}
+    html = None
     if imm.info_risk_gate_on():
-        subject, body = imm_info_risk.weekly_body(imm_info_risk.load_verdicts(),
-                                                  imm_info_risk.load_keeps(), per_day, now_ts)
+        verdicts, keeps = imm_info_risk.load_verdicts(), imm_info_risk.load_keeps()
+        subject, body = imm_info_risk.weekly_body(verdicts, keeps, per_day, now_ts)
+        # the email's HTML part (Jack 2026-12-07: "format this email better");
+        # a page that fails to build never holds the list back: text only
+        try:
+            html = imm_info_risk.weekly_html(verdicts, keeps, per_day, now_ts,
+                                             extra_html=your_calls_html(yc, per_day) if yc else "")
+        except Exception as e:                                  # noqa: BLE001
+            log(f"[WATCH] ! info-risk Monday list HTML not built ({e!r}); sending the text")
+            html = None
     else:
         # THE GATE IS OFF (IMM_INFO_RISK_GATE=0 here, or the switch file): nothing
         # is held, so the list says that, not "held" (landing review P1-5, 12/05)
@@ -922,13 +932,12 @@ def info_risk_weekly(progs: Dict[str, dict], state: dict, dry: bool,
                 f"automatic quoting. Delete the file to turn the gate back on.")
     # THE WEEK'S YOUR CALL ITEMS (P2, 2026-12-03: "What stays yours: YOUR CALL
     # items come to you as one weekly list"): parked by park_new_calls
-    yc = state.get("your_calls") or {}
     if yc:
         subject += f"; YOUR CALL {len(yc)}"
         body += "\n\n" + your_calls_text(yc, per_day)
     log("[WATCH] info-risk Monday list:\n" + body)
     if not dry:
-        if imm.Alerter("IMM-INFORISK", live=True).send_message(body, subject) is False:
+        if imm.Alerter("IMM-INFORISK", live=True).send_message(body, subject, html=html) is False:
             # no recipient took it: not stamped, so the next run sends it
             log("[WATCH] ! info-risk Monday list did not send; the next run tries again")
             return None
@@ -951,6 +960,20 @@ def your_calls_text(yc: Dict[str, dict], per_day: Dict[str, float]) -> str:
                      + (f"; programs pay ${pd:,.0f}/day" if pd > 0
                         else "; no program running now"))
     return "\n".join(lines)
+
+
+def your_calls_html(yc: Dict[str, dict], per_day: Dict[str, float]) -> str:
+    """your_calls_text as a table, for the Monday list's HTML part."""
+    import alert_html as ah
+    rows = []
+    for s_ in sorted(yc, key=lambda x: (-per_day.get(x, 0.0), x)):
+        e, pd = yc[s_], per_day.get(s_, 0.0)
+        rows.append([f"<b>{ah.money(pd)}</b>" if pd > 0 else ah.small("none now"), f"<b>{ah.esc(s_)}</b>",
+                     ah.esc(e.get("title") or ""), ah.esc(e.get("why") or "")])
+    return (ah.h("Your call: new paying families", len(yc), tone="blue")
+            + ah.note(f"The watch could not call these for you this week (they come here once a week instead of "
+                      f"one email each). Tell Claude {ah.code('enroll KXFOO')} or {ah.code('leave KXFOO out')}.")
+            + ah.table(["Pools", "Series", "Market", "Why it is yours"], rows, right={0}, widths={0: "70px"}))
 
 
 def quote_call(key: str, it: dict, track: Dict[str, dict]) -> Tuple[str, str]:

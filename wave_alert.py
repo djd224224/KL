@@ -43,6 +43,7 @@ import argparse
 import collections
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -200,7 +201,10 @@ def names_of(rows, mark: str):
     return sorted(out, key=lambda x: -x["pool_day"])
 
 
-def wave_msg(d: dict, outcome: str, wave: str, why_not: str, listed, est_day, fetch_titles: bool = True):
+def wave_msg(d: dict, outcome: str, wave: str, why_not: str, listed, est_day, fetch_titles: bool = True,
+             want_html: bool = False):
+    """(text, push, subject, body) of a wave alert; with want_html, the email's
+    HTML part follows (_wave_html)."""
     rows = d.get("series") or []
     new_q = set(d.get("new_fit_series") or []) | set(d.get("new_near_series") or [])
     new_ask = set(d.get("new_check_series") or [])
@@ -328,7 +332,110 @@ def wave_msg(d: dict, outcome: str, wave: str, why_not: str, listed, est_day, fe
         for n in rest[:N_NAMES]:
             b.append(f"    x {ascii_text(n['name'])}  [{n['event']}, {n['series']}]")
     subject = "market-wave: " + push
-    return text, push, subject, "\n".join(x for x in b if x is not None)
+    body = "\n".join(x for x in b if x is not None)
+    if not want_html:
+        return text, push, subject, body
+    page = _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, already, by,
+                      first + rest, shape)
+    return text, push, subject, body, page
+
+
+# THE WAVE EMAIL AS A PAGE (Jack 2026-12-07: "format this email better", of "market-wave:
+# WAVE? Your call: 7 events held for you, 0 greenlit, 23 denied" -- the held reason repeated
+# six times in one run-on line, each row repeating it again, and the 10 names repeating the
+# rows). The HTML part: the outcome and its counts, one table per group (greenlit, held for
+# you), the denied by reason, then the fine print; the text part above stays as it was.
+_INFO_RISK_WHY = re.compile(r'^info-risk gate: (.+?) \("(.*?)"\)(?::\s*(.*))?$')
+
+
+def why_cell(reason: str) -> str:
+    """A held / denied reason for a table cell: the info-risk gate's long
+    sentence as its class and the words that put it there."""
+    import alert_html as ah
+    m = _INFO_RISK_WHY.match(reason or "")
+    if m:
+        k = m.group(1).strip()
+        k = k[2:] if k.startswith("a ") else k[3:] if k.startswith("an ") else k
+        return (f"Info-risk: {ah.esc(k[:1].upper() + k[1:])}"
+                + ah.small("&ldquo;" + ah.esc(m.group(2)) + "&rdquo;"))
+    return ah.esc(reason[:1].upper() + reason[1:]) if reason else ""
+
+
+def _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, already, by, names, shape) -> str:
+    import alert_html as ah
+    g_ev, g_mk, g_pool = (sum(r[k] for r in green) for k in ("events", "markets", "pool_day"))
+    h_ev, h_mk, h_pool = (sum(r[k] for r in held) for k in ("events", "markets", "pool_day"))
+    d_ev = sum(r["events"] for r in denied)
+    if outcome == "live":
+        head, tone = f"Wave {name} is live: {plural(g_ev, 'event')} greenlit", "good"
+    elif outcome == "not-live":
+        head, tone = f"Wave {name} is NOT live: {plural(g_ev, 'event')} passed but are not quoting", "bad"
+    elif outcome == "needs-you":
+        head, tone = (f"Your call{', a new shape' if shape else ''}: {plural(h_ev, 'event')} held for you", "amber")
+    else:
+        head, tone = f"Wave check error: {why_not or 'see below'}", "bad"
+    sub = []
+    if outcome == "not-live" and why_not:
+        sub.append(f"not live because: {why_not}")
+    at, since = _iso(d.get("at")), _iso(d.get("since"))
+    if at:
+        sub.append(f"checked {et_clock(to_et(at))} ET"
+                   + (f" for programs since {et_clock(to_et(since))} ET" if since else "")
+                   + f": {plural(d.get('programs') or 0, 'new program')}")
+    parts = [ah.headline(ah.esc(head), tone=tone, sub_html=ah.esc(" · ".join(sub)))]
+    t = [("Greenlit", f"{g_ev:,}", "good" if g_ev else "muted",
+          (f"{listed:,} mkts listed" if listed is not None else f"{g_mk:,} mkts")
+          + (f", ~${est_day:,.0f}/day est" if est_day is not None else f", {ah.money(g_pool)} pools") if g_ev else ""),
+         ("Held for you", f"{h_ev:,}", "amber" if h_ev else "muted",
+          f"{h_mk:,} mkts, {ah.money(h_pool)} pools" if h_ev else ""),
+         ("Denied", f"{d_ev:,}", "muted", plural(len(denied), "series") if denied else "")]
+    parts.append(ah.tiles(t))
+    ev_of = collections.defaultdict(list)
+    for n in names:
+        ev_of[n["series"]].append(n)
+
+    def group(rows, title, tone_):
+        out = []
+        for r in sorted(rows, key=lambda r: -r["pool_day"]):
+            evs = ev_of.get(r["series"]) or []
+            ev = (ah.esc(evs[0]["name"]) + (ah.small(f"+{len(evs) - 1} more events") if len(evs) > 1 else "")
+                  if evs else ah.esc(r.get("title") or ""))
+            rule = ("5+ events, settles 14d+ out, a shape you've run" if r["verdict"] == "FIT" else
+                    "settles in 1-14d: base size, no multipliers" if r["verdict"] == "NEAR" else deny_reason(r))
+            cell = why_cell(rule)
+            if r["verdict"] == "NEW":
+                cell += "".join(ah.small(ah.esc(ascii_text(x))) for x in (r.get("why") or []))
+            out.append([f"<b>{ah.money(r['pool_day'])}</b>",
+                        f"<b>{ah.esc(r['series'])}</b>" + ah.small(ah.esc(short(r.get("title") or "", 60))),
+                        ev, f"{r['markets']:,}", ah.esc((r.get("median_settle") or "?")[:10]), cell])
+        return [ah.h(title, sum(r["events"] for r in rows), tone=tone_),
+                ah.table(["Pools", "Series", "Event", "Mkts", "Settles", "Why"], out, right={0, 3},
+                         widths={0: "70px"}, nowrap={0, 4})]
+    if green:
+        parts += group(green, {"live": "Greenlit, quoting now", "not-live": "Passed, not live"}.get(
+            outcome, "Greenlit"), "good" if outcome == "live" else "bad")
+    if held:
+        parts += group(held, "Held for your call", "amber")
+        if any(r["verdict"] == "NEW" for r in held):
+            parts.append(ah.note(ah.esc(NEW_SHAPE_NOTE)))
+        if any(_INFO_RISK_WHY.match(deny_reason(r)) for r in held):
+            parts.append(ah.note("Info-risk: one person or office decides it, when it chooses, so whoever decides "
+                                 "knows first. To quote one anyway, tell Claude " + ah.code("keep KXFOO") + "."))
+    if denied:
+        rows = []
+        for why, n in by.most_common():
+            ss = sorted((r for r in denied if deny_reason(r) == why), key=lambda r: -r["pool_day"])
+            rows.append([why_cell(why), f"{n:,}", ah.chips(f"{ah.esc(r['series'])} ({r['events']})" for r in ss)])
+        parts += [ah.h("Denied", d_ev), ah.table(["Why", "Events", "Series (events)"], rows, right={1},
+                                                  widths={0: "190px"})]
+    if already:
+        parts.append(ah.note("<b>Already handled</b> (not counted): " + ah.chips(
+            f"{ah.esc(r['series'])} {r['verdict'].lower()}" for r in already)))
+    parts.append(ah.note(ah.esc(f"Checked {d.get('at')} for programs since {d.get('since')}: "
+                                f"{plural(d.get('programs') or 0, 'new program')}, "
+                                f"{plural(len(d.get('series') or []), 'series')}.")))
+    parts.append(ah.note(ah.esc(TUNE_NOTE)))
+    return ah.page(*parts)
 
 
 def relight_names(r: dict):
@@ -384,7 +491,9 @@ def deny_reason_text(reason: str, n: int, bar: float, cap=None, bank_max=None) -
     return f"{n:,} {reason}"
 
 
-def relight_msg(r: dict):
+def relight_msg(r: dict, want_html: bool = False):
+    """(text, push, subject, body, big) of a relight alert; with want_html, the
+    email's HTML part follows (_relight_html)."""
     n_mk, usd = r.get("listed") or 0, r.get("usd_day") or 0
     p0, p1, jump = r.get("programs_before"), r.get("programs_now"), r.get("programs_jump") or 0
     evs = relight_names(r)
@@ -495,7 +604,116 @@ def relight_msg(r: dict):
                                for p in r.get("passes") or []]
     # a jump that is a new wave the check added was texted by its own WAVE alert
     big = n_mk >= 100 or held_n >= 100 or (jump >= 1000 and not auto)
-    return text, short(head, 150), "market-wave relight: " + short(head, 150), "\n".join(body), big
+    out = (text, short(head, 150), "market-wave relight: " + short(head, 150), "\n".join(body), big)
+    if not want_html:
+        return out
+    page = _relight_html(r, dict(n_mk=n_mk, usd=usd, evs=evs, named=named, skipped=skipped, d_mk=d_mk, bar=bar,
+                                 ub_up=ub_up, up=up, n_sized=n_sized, held=held, held_n=held_n, budget=budget,
+                                 nw=nw, auto=auto, jump=jump, p0=p0, p1=p1, tot=tot, where=where))
+    return out + (page,)
+
+
+def _wave_of(where: str) -> str:
+    """'waves task / wave w1111-elec2028 main' -> 'w1111-elec2028' (a pass's list, short)."""
+    w = str(where or "").split(" / ", 1)[-1]
+    return w[5:].replace(" main", "") if w.startswith("wave ") else w
+
+
+# THE RELIGHT EMAIL AS A PAGE (Jack 2026-12-07: "format this email better", of "market-wave
+# relight: RELIGHT: 14 events (14 mkts) listed (~$4/day), 45 mkts denied" -- the reasons as
+# run-on sentences and each pass's skips as a Python dict). The HTML part: what was listed and
+# its $/day, the events, the denied by reason, the held over budget, then the passes.
+def _relight_html(r: dict, x: dict) -> str:
+    import alert_html as ah
+    n_mk, evs, bar = x["n_mk"], x["evs"], x["bar"]
+    if n_mk:
+        head = (f"Relit {plural(n_mk, 'market')}" + (f" in {plural(len(evs), 'event')}" if evs else "")
+                + f", ~${x['usd']:,.0f}/day")
+        tone = "good"
+    elif x["held_n"] and not x["nw"]:
+        head, tone = f"{x['held_n']:,} markets held over the scan budget, none listed", "amber"
+    elif x["nw"]:
+        head, tone = ("New wave " + ", ".join(w["name"] for w in x["nw"]) + " listed by the wave check", "blue")
+    else:
+        head, tone = f"Programs {x['p0']} -> {x['p1']} (+{x['jump']:,}), none listed by the relight tasks", "ink"
+    waves = [w for w, n in x["where"].most_common() if n]
+    sub = [f"{x['d_mk']:,} denied"] + ([f"{x['held_n']:,} held over budget"] if x["held_n"] else []) \
+        + ([f"by wave: " + ", ".join(f"{w} {x['where'][w]:,}" for w in waves)] if n_mk and waves else []) \
+        + ([f"programs {x['p0']} -> {x['p1']} (+{x['jump']:,})"] if x["jump"] else [])
+    tot = x["tot"]
+    parts = [ah.headline(ah.esc(head), tone=tone, sub_html=ah.esc(" · ".join(sub))),
+             ah.tiles([("Listed", f"{n_mk:,}", "good" if n_mk else "muted",
+                        (f"{plural(len(evs), 'event')}, ~${x['usd']:,.0f}/day" if n_mk else "")),
+                       ("Relit / new / extended", f"{tot['relit']} / {tot['new']} / {tot['extended']}", "ink"),
+                       ("Denied", f"{x['d_mk']:,}", "muted"),
+                       ("Held over budget", f"{x['held_n']:,}", "amber" if x["held_n"] else "muted")])]
+    if evs:
+        rows = [[ah.esc(e["name"]), ah.esc(e["event"]), f"{e['markets']:,}"] for e in evs[:30]]
+        parts += [ah.h("Listed", len(evs)), ah.table(["Event", "Kalshi event", "Mkts"], rows, right={2})]
+        if len(evs) > 30:
+            parts.append(ah.note(f"+{len(evs) - 30} more events"))
+        if x["named"] < n_mk:
+            parts.append(ah.note(f"+{n_mk - x['named']} listed markets no longer on the list"))
+    if n_mk:
+        parts.append(ah.note(
+            ah.esc(f"Listed because their share of the pool projects over the ${bar:.2f} bar by the period end")
+            + (ah.esc(f"; {x['n_sized']:,} of them only sized up, to at most {x['up']['sized_cap']:g}x the wave's "
+                      f"bank size") if x["n_sized"] and x["up"] else "")
+            + ". Quoting is checked on Kalshi 20 min after listing: a DARK alert follows if they rest nothing."))
+    if x["d_mk"]:
+        rows = []
+
+        def meaning(expl: str) -> str:
+            # deny_reason_text's sentence after its count: the part after ": ", else its brackets
+            if ": " in expl:
+                return expl.split(": ", 1)[1]
+            return expl[expl.index("(") + 1:].rstrip(")") if "(" in expl else ""
+        for k, v in x["skipped"].most_common():
+            if not v:
+                continue
+            label = {"under bar": f"Under the ${bar:.2f} bar", "no book": "No book to judge",
+                     "no quotable side": "No quotable side"}.get(k, k[:1].upper() + k[1:])
+            if k == "under bar" and x["ub_up"]:
+                if v - x["ub_up"]:
+                    rows.append([f"<b>{ah.esc(label)}</b>", f"{v - x['ub_up']:,}",
+                                 ah.esc(meaning(deny_reason_text(k, v - x["ub_up"], bar)))])
+                rows.append([f"<b>{ah.esc(label)}</b>" + ah.small("even sized up"), f"{x['ub_up']:,}",
+                             ah.esc(meaning(deny_reason_text(k, x["ub_up"], bar, x["up"].get("sized_cap"),
+                                                             x["up"].get("bank_max"))))])
+                continue
+            rows.append([f"<b>{ah.esc(label)}</b>", f"{v:,}", ah.esc(meaning(deny_reason_text(k, v, bar)))])
+        for r_ in rows:                                    # the sentence starts the cell
+            r_[2] = r_[2][:1].upper() + r_[2][1:]
+        parts += [ah.h("Denied", x["d_mk"]), ah.table(["Why", "Mkts", "What it means"], rows, right={1},
+                                                       widths={0: "160px"})]
+    if x["held_n"]:
+        rows = [[ah.esc(_wave_of(w)), f"{n:,}"] for w, n in sorted(x["held"].items(), key=lambda kv: -kv[1])]
+        parts += [ah.h("Held over the scan budget", x["held_n"], tone="amber"),
+                  ah.note(ah.esc("Over the scan budget" + (f" (${x['budget']:,.0f})" if x["budget"] else "")
+                                 + ": the scan takes the best ROI first and stops at it; the rest wait for room "
+                                   "(an ending period frees it, or raise it: ")
+                          + ah.code("pvd_waves.py set NAME budget N") + ")."),
+                  ah.table(["Wave", "Mkts"], rows, right={1})]
+    if x["nw"]:
+        rows = [[f"<b>{ah.esc(w['name'])}</b>", ah.esc(str(w.get("added") or "")[11:16] + "Z"),
+                 "by the 24/7 wave check (its own WAVE alert sent)" if w in x["auto"] else "by hand (/market-wave)",
+                 f"{w.get('markets') or 0:,}", f"{len(w.get('series') or [])}"] for w in x["nw"]]
+        parts += [ah.h("New waves", len(x["nw"]), tone="blue"),
+                  ah.table(["Wave", "Added", "By", "Mkts", "Series"], rows, right={3, 4})]
+    ps = r.get("passes") or []
+    if ps:
+        rows = []
+        for p_ in ps:
+            sk = p_.get("skipped") or {}
+            rows.append([ah.esc(str(p_.get("ts") or "")[5:16].replace("T", " ") + "Z"), ah.esc(_wave_of(p_["where"])),
+                         f"{p_['taken']:,}", f"{p_['relit']} / {p_['new']} / {p_['extended']}"
+                         + (f" / ? {p_['unsplit']}" if p_.get("unsplit") else ""),
+                         f"~${p_['usd_day']:,.0f}",
+                         ah.esc(", ".join(f"{k} {v:,}" for k, v in sk.items() if v) or "none")])
+        parts += [ah.h("Passes", len(ps)),
+                  ah.table(["When (UTC)", "List", "Listed", "Relit / new / ext", "$/day", "Skipped"], rows,
+                           right={2, 4})]
+    return ah.page(*parts)
 
 
 # text a pick-off alert at $25+ new, a series trip or a stand-down (Jack 2026-11-20: "lower
@@ -1009,7 +1227,14 @@ def upcoming_msg(u: dict, fetch_titles: bool = True):
     return text, push, "market-wave upcoming: " + push, "\n".join(body), any(p["loud"] for p in built)
 
 
-def send(text, subject, body, do_text: bool) -> int:
+def with_report(page: str, report_md: str) -> str:
+    """The wave report (markdown) under the page, rendered (md_report_email)."""
+    import md_report_email as mre
+    return page[:-len("</div>")] + ('<hr style="border:0;border-top:1px solid #d1d9e0;margin:20px 0">'
+                                    + mre.render(report_md) + "</div>")
+
+
+def send(text, subject, body, do_text: bool, html: str = None) -> int:
     # the log a text reply reads for context (sms_inbox.py / phone_actions.py alerts)
     try:
         with open(ALERTS_LOG, "a", encoding="utf-8") as fh:
@@ -1025,8 +1250,24 @@ def send(text, subject, body, do_text: bool) -> int:
         print(f"text: {(p.stdout or p.stderr).strip()} (exit {p.returncode})")
         rc = p.returncode if p.returncode not in (0, 2) else 0   # 2 = capped: fine
     env = dict(os.environ, ALERT_EMAIL_TO=ALERT_TO)
-    p = subprocess.run([sys.executable, os.path.join(HERE, "send_alert_email.py"), subject, body],
-                       capture_output=True, text=True, env=env)
+    args = [sys.executable, os.path.join(HERE, "send_alert_email.py"), subject, body]
+    page = None
+    if html:
+        # the HTML part (Jack 2026-12-07: "format this email better"): send_alert_email.py's
+        # third argument, a file; the text body stays the plain part
+        import tempfile
+        fd, page = tempfile.mkstemp(prefix="wave_alert_", suffix=".html")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        args.append(page)
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, env=env)
+    finally:
+        if page:
+            try:
+                os.remove(page)
+            except OSError:
+                pass
     print(f"email: {(p.stdout or p.stderr).strip()} (exit {p.returncode})")
     return rc or p.returncode
 
@@ -1044,9 +1285,11 @@ def main() -> int:
     w.add_argument("--report", help="the wave report (markdown), appended to the email")
     w.add_argument("--send", action="store_true")
     w.add_argument("--no-titles", action="store_true", help="skip the event-title reads (tests)")
+    w.add_argument("--html-out", help="also write the email's HTML part here (a preview)")
     rl = sub.add_parser("relight")
     rl.add_argument("--relight", required=True)
     rl.add_argument("--send", action="store_true")
+    rl.add_argument("--html-out", help="also write the email's HTML part here (a preview)")
     po = sub.add_parser("pickoff", help="from pvd_waves.py pickoffs --json: texts at $25+ new (pick-offs or "
                                         "round trips), a series trip or a stand-down")
     po.add_argument("--pickoffs", required=True)
@@ -1063,21 +1306,31 @@ def main() -> int:
     up.add_argument("--send", action="store_true")
     up.add_argument("--no-titles", action="store_true", help="skip the event-title reads (tests)")
     a = ap.parse_args()
+    html = None
 
     if a.kind == "wave":
         try:
             d = load(a.detect)
         except (OSError, ValueError) as ex:
             d, a.outcome, a.why_not = {}, "error", a.why_not or f"no detector output ({ex})"
-        text, push, subject, body = wave_msg(d, a.outcome, a.wave, a.why_not, a.listed, a.est_day,
-                                             fetch_titles=not a.no_titles)
+        try:
+            text, push, subject, body, html = wave_msg(d, a.outcome, a.wave, a.why_not, a.listed, a.est_day,
+                                                       fetch_titles=not a.no_titles, want_html=True)
+        except Exception as ex:  # noqa: BLE001  (the page never holds the alert back: text only)
+            print(f"(no HTML part: {ex!r})")
+            text, push, subject, body = wave_msg(d, a.outcome, a.wave, a.why_not, a.listed, a.est_day,
+                                                 fetch_titles=not a.no_titles)
+        report = None
         if a.report:
             try:
                 with open(a.report, encoding="utf-8") as fh:
-                    body += "\n\n----- WAVE REPORT -----\n" + fh.read()
+                    report = fh.read()
+                body += "\n\n----- WAVE REPORT -----\n" + report
             except OSError as ex:
                 body += f"\n\n(report not readable: {ex})"
         body += "\n\n" + TUNE_NOTE
+        if html and report:
+            html = with_report(html, report)
         do_text = wave_do_text(a.outcome, d)
     elif a.kind == "pickoff":
         text, push, subject, body, do_text = pickoff_msg(load(a.pickoffs))
@@ -1089,13 +1342,22 @@ def main() -> int:
     elif a.kind == "upcoming":
         text, push, subject, body, do_text = upcoming_msg(load(a.upcoming), fetch_titles=not a.no_titles)
     else:
-        text, push, subject, body, do_text = relight_msg(load(a.relight))
+        rr = load(a.relight)
+        try:
+            text, push, subject, body, do_text, html = relight_msg(rr, want_html=True)
+        except Exception as ex:  # noqa: BLE001  (the page never holds the alert back: text only)
+            print(f"(no HTML part: {ex!r})")
+            text, push, subject, body, do_text = relight_msg(rr)
 
     print("TEXT" + ("" if do_text else " (not sent: texts are for waves / big relights only)")
           + f" [{len(text)} chars]:\n" + text)
     print("\nPUSH:\n" + push)
     print("\nSUBJECT:\n" + subject)
     print("\nBODY:\n" + body)
+    if html and getattr(a, "html_out", None):
+        with open(a.html_out, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        print(f"\nHTML: {a.html_out} ({len(html):,} chars)")
     if a.send:
         if a.kind == "bait" and not bait_email_on():
             n = record_bait_digest(bait_r)
@@ -1104,7 +1366,7 @@ def main() -> int:
                   f"BAIT_ALERTS_EMAIL=1 emails them.")
             return 0
         print("\n--- sending ---")
-        return send(text, subject, body, do_text)
+        return send(text, subject, body, do_text, html=html)
     return 0
 
 
