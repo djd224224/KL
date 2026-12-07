@@ -207,6 +207,25 @@ class AttributionTests(Base):
         self.assertEqual((ch["IMM_X"]["old"], ch["IMM_X"]["new"]), ("1", "2"))
         self.assertEqual((ch["code:T"]["old"], ch["code:T"]["new"]), ("", "+KXC"))
 
+    def test_worst_events_carry_a_tick_and_a_net_inside_it_is_labelled(self):
+        # R-261130-07: 166,940 contracts held at 1c move $166.94 on a 0.1c mark tick
+        self.archive(DAY, {"KXFRENCHPRES-27-X": _row(pnl=-150.0, pos0=166940, pos1=166940, mk0=1, mk1=1),
+                           "KXLOSE-26NOV-T1": _row(rew=1, pnl=-300, pos0=500, pos1=1000, mk1=40)})
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_SIDE_SPLIT": "0"}):
+            at = rv.sec_attribution(DAY)
+        we = {r["event"]: r for r in at["worst_events"]}
+        fr, lo = we["KXFRENCHPRES-27"], we["KXLOSE-26NOV"]
+        self.assertEqual((fr["held"], fr["tick"], fr["within_tick"]), (166940, 166.94, True))
+        self.assertEqual((lo["held"], lo["tick"], lo["within_tick"]), (1000, 1.0, False))  # the larger of start and end
+        L = []
+        rv._ev_attribution({"attribution": at}, L.append)
+        md = "\n".join(L)
+        self.assertIn("- KXFRENCHPRES-27: net -$150.00 (rew +$0.00, trading -$150.00, 0 fills / 0 cts, mark-out to "
+                      "date n/a; 0.1c tick $166.94 on 166,940 held): **WITHIN A TICK**", md)
+        line = next(x for x in L if x.startswith("- KXLOSE-26NOV:"))
+        self.assertIn("0.1c tick $1.00 on 1,000 held)", line)
+        self.assertNotIn("WITHIN A TICK", line)
+
     def test_event_of_prefers_markets_meta(self):
         rv._META = {"KXQ-26-T1.5": {"ev": "KXQ-26"}}
         self.assertEqual(rv.event_of("KXQ-26-T1.5"), "KXQ-26")
@@ -2226,6 +2245,35 @@ class SinceLiveTests(Base):
         self.assertIn(("1 new change(s) losing since live", "amber"),
                       sr.health_checks({"registry": {"since_live": sl}}))
 
+    def test_a_loss_inside_one_tick_is_never_losing(self):
+        # R-261130-07: a change read LOSING on one 0.1c mark move on 166,940 contracts at 1c
+        gr = self.run_it()["rows"][0]
+        self.assertEqual((gr["held"], gr["tick"], gr["within_tick"], gr["flags"]), (595, 0.595, False, ["losing"]))
+        self.archive(DAY, {"KXGR-26X-A": _row(pnl=-150.0, pos0=166940, pos1=166940, mk0=1, mk1=1, rest=4327),
+                           "KXRT-A-1": _row(rew=10, pnl=-30, rest=1000), "KXZZ-B-1": _row(rew=20, pnl=0)})
+        rv._REG_DAYS.clear()
+        sl = self.run_it()
+        gr = [r for r in sl["rows"] if r["keys"] == ["aaa1111", "bbb2222"]][0]
+        self.assertAlmostEqual(gr["net"], -150.0)
+        self.assertEqual((gr["held"], gr["tick"], gr["within_tick"], gr["flags"]), (166940, 166.94, True, []))
+        self.assertEqual(sl["flagged"], 0)
+        L = []
+        rv.render_since_live(sl, L.append)
+        md = "\n".join(L)
+        self.assertIn("-$150.00 (0.1c tick $166.94 on 166,940 held)", md)
+        row = next(x for x in L if x.startswith("| aaa1111, bbb2222 |"))
+        self.assertTrue(row.endswith("| WITHIN A TICK |"), row)
+        self.assertNotIn("LOSING", row)
+        self.assertEqual(sr.render_since_live(sl), "")                 # the email shows flagged rows only
+        self.assertFalse([c for c in sr.health_checks({"registry": {"since_live": sl}})
+                          if "losing since live" in c[0]])
+        # a loss past the tick still flags
+        self.archive(DAY, {"KXGR-26X-A": _row(pnl=-170, pos0=166940, pos1=166940, mk0=1, mk1=1),
+                           "KXRT-A-1": _row(rew=10, pnl=-30, rest=1000), "KXZZ-B-1": _row(rew=20, pnl=0)})
+        rv._REG_DAYS.clear()
+        gr = [r for r in self.run_it()["rows"] if r["keys"] == ["aaa1111", "bbb2222"]][0]
+        self.assertEqual((gr["within_tick"], gr["flags"]), (False, ["losing"]))
+
     def test_off_switch_and_errors_stay_inside_the_section(self):
         L = []
         rv.render_since_live({"error": "boom"}, L.append)
@@ -3722,6 +3770,36 @@ class BooksTests(Base):
         self.assertIn("net +$17.25: the day's total exactly.", md)
         self.assertIn("| Nights pilot | live |", md)
         self.assertIn("+$3.00 since 11-23", md)
+
+    def test_a_sub_penny_book_shows_its_tick_and_the_cheap_split(self):
+        # R-261130-07: the cheap-side book held 166,940 contracts at about 1c, so a 0.1c re-mark of
+        # the carried inventory is $166.94 -- most of a strategy day that read as a loss
+        rows = dict(self.rows, **{"KXCHEAP-29-A": _row(rew=0.4, pnl=-180.4, cr=-166.94, fills=4, cts=400,
+                                                       pos0=166940, pos1=166940, mk0=1, mk1=1)})
+        self.archive(DAY, rows)
+        bk = self.books()
+        ch = {r["key"]: r for r in bk["strategies"]}["cheap"]["day"]
+        self.assertEqual((ch["net"], ch["held"], ch["tick"], ch["new_fills"]), (-180.0, 166940, 166.94, -13.46))
+        L = []
+        rv._ev_books({"books": bk}, L.append)
+        md = "\n".join(L)
+        row = next(x for x in L if x.startswith("| Cheap-side books |"))
+        self.assertIn("| **-$180.00** | $166.94 on 166,940 held |", row)          # past one tick: not labelled
+        self.assertIn("Cheap-side books, the day split: net -$180.00 = rewards +$0.40 and new fills -$13.46, against "
+                      "carry -$166.94 (the inventory held into the day, re-marked -$166.94 and settled +$0.00); "
+                      "166,940 contracts held, so one 0.1c tick is $166.94.", md)
+        nights = next(x for x in L if x.startswith("| Nights pilot |"))
+        self.assertIn("| none held |", nights)
+        # inside one tick: the row and the split say so
+        rows["KXCHEAP-29-A"] = _row(rew=0.4, pnl=-150.0, cr=-166.94, fills=4, cts=400, pos0=166940, pos1=166940,
+                                    mk0=1, mk1=1)
+        self.archive(DAY, rows)
+        L = []
+        rv._ev_books({"books": self.books()}, L.append)
+        md = "\n".join(L)
+        row = next(x for x in L if x.startswith("| Cheap-side books |"))
+        self.assertIn("| **-$149.60** | $166.94 on 166,940 held **WITHIN A TICK** |", row)
+        self.assertIn("so one 0.1c tick is $166.94: **WITHIN A TICK**.", md)
 
     def test_a_series_past_its_end_falls_to_its_family(self):
         self.config(dict(self.CFG, **{"code:ASTEST_MLB_UNTIL": "2026-11-24 05:00:00+00:00"}))   # ends at the day's start

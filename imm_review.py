@@ -1200,11 +1200,36 @@ def book_of(t: str, specs: List[dict]) -> Optional[str]:
 
 
 _BOOK_SUMS = ("rew", "pnl", "fills", "cts", "rest", "cr", "cs")
+# A 0.1c mark move is $0.001 a contract held (R-261130-07): the cheap-side book holds a
+# six-figure count of contracts near 1c, so one tick on its biggest event read as a
+# strategy's losing day and a since-live LOSING flag. Held: each market's larger of its
+# day-start and day-end position. A net at or under a tick on what is held is WITHIN A
+# TICK, never LOSING.
+TICK_USD = 0.001
+
+
+def _held(v: dict) -> float:
+    return max(abs(_f(v.get("pos0"))), abs(_f(v.get("pos1"))))
+
+
+def _tick(held) -> float:
+    return round(_f(held) * TICK_USD, 3)
+
+
+def _within_tick(net, held) -> bool:
+    t = _tick(held)
+    return t > 0 and abs(_f(net)) <= t
+
+
+def _tick_str(held) -> str:
+    """'$166.94 on 166,940 held': one 0.1c tick and the contracts it moves."""
+    return f"{usd(_tick(held), False)} on {_f(held):,.0f} held" if _tick(held) > 0 else "none held"
 
 
 def _book_add(acc: dict, v: dict) -> None:
     for k in _BOOK_SUMS:
         acc[k] = acc.get(k, 0.0) + _f(v.get(k))
+    acc["held"] = acc.get("held", 0.0) + _held(v)
     acc["markets"] = acc.get("markets", 0) + 1
     if _f(v.get("rew")) > 0:
         acc["markets_rew"] = acc.get("markets_rew", 0) + 1
@@ -1219,6 +1244,8 @@ def _book_round(a: Optional[dict]) -> dict:
     out["new_fills"] = round(_f(a.get("pnl")) - _f(a.get("cr")) - _f(a.get("cs")), 2)
     for k in ("markets", "markets_rew", "markets_filled"):
         out[k] = int(a.get(k, 0))
+    out["held"] = round(_f(a.get("held")))           # a day's rows only (_sum_days does not carry it)
+    out["tick"] = _tick(a.get("held"))
     return out
 
 
@@ -1486,16 +1513,30 @@ def _ev_books(ev: dict, a) -> None:
     a("A pilot is judged against its own stop rule; a wave or a family against its 7 days and its history. A "
       "series that joins a strategy counts as the strategy's for the whole day it joins.")
     a("")
-    a("| Strategy | Status | How it runs | Markets | Rewards | Trading | Net | 7 days | Since launch |")
-    a("|---|---|---|---:|---:|---:|---:|---:|---:|")
+    a("0.1c tick: a 0.1c mark move on the contracts the strategy held on the day (each market's larger of its "
+      "start and end position), $0.001 a contract; **WITHIN A TICK**: the day's net is no bigger than that, so "
+      "it says nothing either way (R-261130-07).")
+    a("")
+    a("| Strategy | Status | How it runs | Markets | Rewards | Trading | Net | 0.1c tick | 7 days | Since launch |")
+    a("|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
     for r in bk.get("strategies") or []:
         d, w, s = r.get("day") or {}, r.get("d7") or {}, r.get("since") or {}
         since = (f"{usd(s.get('net'))} since {r['since_from'][5:]}" if r.get("since_from") else "n/a")
         if r.get("capped"):
             since += f" (the last {BOOK_SINCE_MAX_DAYS} days)"
+        tick = _tick_str(d.get("held")) + (" **WITHIN A TICK**" if _within_tick(d.get("net"), d.get("held")) else "")
         a(f"| {r['label']} | {r.get('status') or '?'} | {_cell(r.get('how') or '', 70)} | {d.get('markets', 0)} | "
-          f"{usd(d.get('rew'))} | {usd(d.get('pnl'))} | **{usd(d.get('net'))}** | {usd(w.get('net'))} "
+          f"{usd(d.get('rew'))} | {usd(d.get('pnl'))} | **{usd(d.get('net'))}** | {tick} | {usd(w.get('net'))} "
           f"({w.get('days', 0)}d) | {since} |")
+    ch = next((r for r in bk.get("strategies") or [] if r.get("key") == "cheap" and r.get("day")), None)
+    if ch:
+        d = ch["day"]
+        carry = _f(d.get("cr")) + _f(d.get("cs"))
+        a(f"\n{ch['label']}, the day split: net {usd(d.get('net'))} = rewards {usd(d.get('rew'))} and new fills "
+          f"{usd(d.get('new_fills'))}, against carry {usd(carry)} (the inventory held into the day, re-marked "
+          f"{usd(d.get('cr'))} and settled {usd(d.get('cs'))}); {_f(d.get('held')):,.0f} contracts held, so one "
+          f"0.1c tick is {usd(d.get('tick'), False)}"
+          + (": **WITHIN A TICK**." if _within_tick(d.get("net"), d.get("held")) else "."))
     q = bk.get("quiet") or []
     if q:
         a("\nNot running and holding nothing in 7 days: "
@@ -1727,6 +1768,9 @@ def sec_attribution(day: date) -> dict:
         families.append({"family": f, "day": _round_row(a), "d7": _round_row(b),
                          "d30": _round_row(c)})
     ev_d = _agg(d_rows, event_of)
+    held_ev: Dict[str, float] = defaultdict(float)      # the contracts a 0.1c tick moves (R-261130-07)
+    for t, v in d_rows:
+        held_ev[event_of(t)] += _held(v)
     ser7, ser30 = _agg(rows7, series_of), _agg(rows30, series_of)
     worst_ev = sorted(ev_d.items(), key=lambda kv: kv[1]["net"])[:12]
     best_ev = sorted(ev_d.items(), key=lambda kv: -kv[1]["net"])[:8]
@@ -1741,7 +1785,8 @@ def sec_attribution(day: date) -> dict:
                      key=lambda x: -x[1]["net"])[:10]
     out = {
         "families": families,
-        "worst_events": [{"event": e, **_round_row(a)} for e, a in worst_ev],
+        "worst_events": [{"event": e, **_round_row(a), "held": round(held_ev[e]), "tick": _tick(held_ev[e]),
+                          "within_tick": _within_tick(a["net"], held_ev[e])} for e, a in worst_ev],
         "best_events": [{"event": e, **_round_row(a)} for e, a in best_ev],
         "worst_markets": [{"ticker": t, "pnl": round(_f(v.get("pnl")), 2),
                            "carry_remark": round(_f(v.get("cr")), 2),
@@ -6761,9 +6806,13 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
             # (R-261128-05: "@ 3c ($195 at risk)" read as bought at 3c, for a long
             # bought at 11c that had lost $520)
             avg_of = _snapshot_avgs()
+        held = 0.0                  # the contracts a 0.1c tick moves (R-261130-07)
         for t, v in end_rows:
+            if not match(series_of(t), event_of(t)):
+                continue
+            held += _held(v)
             pos, mk = v.get("pos1"), v.get("mk1")
-            if pos in (None, 0) or mk is None or not match(series_of(t), event_of(t)):
+            if pos in (None, 0) or mk is None:
                 continue
             risk = _at_risk(_f(pos), _f(mk))
             if big is None or risk > big["at_risk"]:
@@ -6775,7 +6824,8 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
         s0, e0 = et_bounds(sp)
         flags = []
         excess = net - usual * n
-        if net <= -SINCE_LIVE_FLAG_USD and excess <= -SINCE_LIVE_FLAG_USD:
+        within = _within_tick(net, held)     # a mark tick on what it holds: never LOSING
+        if net <= -SINCE_LIVE_FLAG_USD and excess <= -SINCE_LIVE_FLAG_USD and not within:
             flags.append("losing")
         if mt_c is not None and mt_c <= SINCE_LIVE_FLAG_MT_C and mt_cts >= SINCE_LIVE_MIN_CTS:
             flags.append("picked off")
@@ -6790,6 +6840,7 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
             "m5_c": cpc(m5, m5_cts), "mt_c": mt_c, "mt_cts": round(mt_cts, 1),
             "rest_day": round(sum(r["rest"] for r in ra) / n, 0), "markets": int(max(r["markets"] for r in ra)),
             "series_hit": len(ha), "largest": big, "flags": flags,
+            "held": round(held), "tick": _tick(held), "within_tick": within,
             "subjects": [(st[k].get("subject") or "")[:120] for k in g["keys"]][:4],
             "ids": sorted({i for k in g["keys"] for i in st[k].get("ids") or []})})
     rows.sort(key=lambda r: (not r["flags"], r["vs_usual"]))
@@ -10532,10 +10583,13 @@ def _ev_attribution(ev: dict, a) -> None:
             d, s7, s30 = f["day"], f["d7"], f["d30"]
             a(f"| {f['family']} | {usd(d['rew'])} | {usd(d['pnl'])} | {usd(d['net'])} | {usd(s7['net'])} | "
               f"{usd(s30['net'])} | {int(s30['fills'])} | {_c(s30.get('mt_c'))} | {_c(s30.get('m4_c'))} |")
-        a("\nWorst events (day):")
+        a("\nWorst events (day; the 0.1c tick is a 0.1c mark move on what the event held, and a net no bigger "
+          "than it is WITHIN A TICK, R-261130-07):")
         for r in at.get("worst_events") or []:
+            tick = f"; 0.1c tick {_tick_str(r.get('held'))}" if r.get("tick") else ""
             a(f"- {r['event']}: net {usd(r['net'])} (rew {usd(r['rew'])}, trading {usd(r['pnl'])}, "
-              f"{int(r['fills'])} fills / {r['cts']:,.0f} cts, mark-out to date {_c(r.get('mt_c'))})")
+              f"{int(r['fills'])} fills / {r['cts']:,.0f} cts, mark-out to date {_c(r.get('mt_c'))}{tick})"
+              + (": **WITHIN A TICK**" if r.get("within_tick") else ""))
         a("\nBest events (day):")
         for r in at.get("best_events") or []:
             a(f"- {r['event']}: net {usd(r['net'])} (rew {usd(r['rew'])}, trading {usd(r['pnl'])})")
@@ -11612,7 +11666,9 @@ def render_since_live(sl: dict, a) -> None:
       f"whole ET days since it went live, the live day included (it also holds the hours before the change), "
       f"against its usual day (the {SINCE_LIVE_BASE} days before). LOSING: it lost "
       f"{usd0(SINCE_LIVE_FLAG_USD, False)}+ since live and did that much worse than usual. PICKED OFF: a to-date "
-      f"mark-out of {SINCE_LIVE_FLAG_MT_C:.0f}c or worse on {SINCE_LIVE_MIN_CTS:.0f}+ contracts. A live day mostly "
+      f"mark-out of {SINCE_LIVE_FLAG_MT_C:.0f}c or worse on {SINCE_LIVE_MIN_CTS:.0f}+ contracts. The tick beside the "
+      "net is a 0.1c mark move on the contracts the scope held on the review day; a net no bigger than it is "
+      "WITHIN A TICK and never LOSING (R-261130-07). A live day mostly "
       "before the change (a small share) dilutes its row; the next run adds the first full day. 'Outside' is the "
       "rest of the book: when it fell as much, the day fell, not the change. An early look, not a test: judge "
       "each flagged row today (step 7), and file the revert when the mechanism is clear.")
@@ -11625,11 +11681,15 @@ def render_since_live(sl: dict, a) -> None:
     a("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
     for r in rows:
         share = "" if r.get("live_share") in (None, 1.0) else f" (last {r['live_share']:.0%} of the day)"
+        tick = f" (0.1c tick {_tick_str(r.get('held'))})" if r.get("tick") else ""
+        flag = ", ".join(r["flags"]).upper()
+        if r.get("within_tick"):
+            flag = (flag + ", " if flag else "") + "WITHIN A TICK"
         a(f"| {', '.join(r['keys'])[:60]} | {r['live']}{share} | {_cell(r['scope'], 50)}{' (new)' if r.get('new') else ''} | "
-          f"{r['days']} | {usd(r['net'])} | {usd(r['usual_day'])} | {usd(r['vs_usual'])} | "
+          f"{r['days']} | {usd(r['net'])}{tick} | {usd(r['usual_day'])} | {usd(r['vs_usual'])} | "
           f"{usd(r['outside_vs_usual'])} | {r['fills']} / {r['cts']:,.0f} | {_c(r.get('m5_c'))} / {_c(r.get('mt_c'))} | "
           f"{usd0(r['rest_day'], False)} | {_cell(_pos_str(r.get('largest')), 70)} | "
-          f"{', '.join(r['flags']).upper() or 'ok'} |")
+          f"{flag or 'ok'} |")
     for r in rows:
         if r["flags"]:
             a(f"- {', '.join(r['keys'])}: {' / '.join(_cell(s, 100) for s in r.get('subjects') or [])}"
