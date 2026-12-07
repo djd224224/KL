@@ -24,6 +24,15 @@ THE EMAIL carries the whole review, laid out to be read on a phone:
 The numbers in 1 and 5 come from evidence.json, never from the model. The
 evidence pack rides along as an attachment for deep dives.
 
+THE BUDGET (2026-12-07; the review's emails of 12/05 and 12/06 were 112-113 KB of
+HTML, past where Gmail clips a message). The body may be at most EMAIL_BUDGET
+bytes of UTF-8 HTML; a page over it folds parts in a fixed order (FOLD ORDER,
+below) until it fits, and every folded part rides along whole in a second
+attachment, IMM-review-full-<D>.html (the page before any fold). A line under
+the verdict names what was folded. Never folded: the header and verdict, the
+flags, the decision cards and every "do R-..." line, the cheap-side series for
+an OK, and the waiting lines.
+
 Reads run-logs/incentive-mm/daily_review/<D>/: evidence.json, evidence.md,
 findings.json, review.md, ids.json, ingested.json, and the ledger. Writes
 <D>/email.html and, once sent, <D>/sent.marker.
@@ -739,7 +748,11 @@ def render_northstar(ctx: dict, fallback: bool = False) -> str:
         inner.append(f'<div style="margin-top:8px;font-weight:700;color:{RED}">{esc(s["stall"])}</div>')
     elif s.get("moved"):
         inner.append(f'<div style="margin-top:8px;font-size:13px;color:{MUTED}">{esc(s["moved"])}</div>')
-    if ctx.get("ns_section"):
+    fold = bool(ctx.get("fold_northstar"))      # THE BUDGET: the gap review's first sentence, the steps' asks
+    if ctx.get("ns_section") and fold:
+        inner.append(f'<div style="margin-top:10px">{inline(_teaser(ctx["ns_section"], 240))} '
+                     f'<span style="font-size:12px;color:{MUTED}">(the rest: the attached full review)</span></div>')
+    elif ctx.get("ns_section"):
         inner.append(f'<div style="margin-top:10px">{md_html(ctx["ns_section"])}</div>')
     elif not fallback:
         inner.append(f'<div style="margin-top:8px;font-size:13px;color:{AMBER}">The review wrote no gap review '
@@ -749,11 +762,11 @@ def render_northstar(ctx: dict, fallback: bool = False) -> str:
         idt = r["id"] or "(not filed)"
         ws = f' <span style="font-size:12px;color:{MUTED}">{esc(r["workstream"])}</span>' if r.get("workstream") else ""
         card = [f'<div style="font-size:15px;font-weight:700;margin-bottom:6px">{esc(r["headline"])}{ws}</div>']
-        if r["why"]:
+        if r["why"] and not fold:
             card.append(f'<div style="margin-bottom:6px">{inline(r["why"])}</div>')
-        if r["fix"]:
+        if r["fix"] and not fold:
             card.append(f'<div style="margin-bottom:6px"><b>Step:</b> {inline(r["fix"])}</div>')
-        if r["value"]:
+        if r["value"] and not fold:
             card.append(f'<div style="margin-bottom:8px"><b>Moves:</b> {esc(r["value"])}</div>')
         card.append(plan_check_html(r))
         if r["status"] in rv.TERMINAL:
@@ -818,10 +831,13 @@ def northstar_text(ctx: dict, fallback: bool = False) -> List[str]:
 # strategy depends on the analysis choosing to write about it; its rows sum to
 # the day's net, and the card says whether they do. Kept small (short inline
 # styles, no zebra): Gmail clips a message past ~100 KB, the 11/27 email was
-# 92 KB without it, and build() drops the card's family and hour tables when a
-# page would pass the clip anyway (ctx "books_compact").
+# 92 KB without it, and the budget's first fold drops the card's family and hour
+# tables (ctx "books_compact"; THE BUDGET, below).
 BOOK_FAMILY_SHOW = 6          # families in the card; the rest fold into one row
-GMAIL_CLIP = 100_000          # bytes of HTML past which Gmail clips the message
+# Gmail clips a message whose HTML passes ~102 KB: the decoded HTML source, by community testing
+# (no Google spec; the base64 transfer encoding does not count against it). The budget keeps a margin.
+GMAIL_CLIP = 102_000          # bytes of UTF-8 HTML past which Gmail clips the message
+EMAIL_BUDGET = 95_000         # THE BUDGET: build() folds parts until the page is at most this
 _BK_TABLE = '<table style="width:100%;border-collapse:collapse;font-size:13px">'
 _BK_TD = f"padding:3px 5px;border-top:1px solid {LINE}"
 _BK_SUB = f"font-size:11px;color:{MUTED}"
@@ -1234,13 +1250,14 @@ def render_compound(ctx: dict) -> str:
     if not comp:
         P.append(_card(f'<span style="color:{AMBER}">The review did not answer its daily question today '
                        '(what else it should be doing to compound and improve itself).</span>', AMBER))
+    fold = bool(ctx.get("fold_compound"))       # THE BUDGET: headlines and asks only
     for r in comp:
         inner = [f'<div style="font-size:15px;font-weight:700;margin-bottom:6px">{esc(r["headline"])}</div>']
-        if r["why"]:
+        if r["why"] and not fold:
             inner.append(f'<div style="margin-bottom:6px">{inline(r["why"])}</div>')
-        if r["fix"]:
+        if r["fix"] and not fold:
             inner.append(f'<div style="margin-bottom:6px"><b>Change:</b> {inline(r["fix"])}</div>')
-        if r["value"]:
+        if r["value"] and not fold:
             inner.append(f'<div style="margin-bottom:8px"><b>Worth:</b> {esc(r["value"])}</div>')
         if r.get("self_apply") and not r["decision"]:
             did = r.get("applied") or {"watch": "added a read-only check", "lesson": "filed a lesson",
@@ -1319,14 +1336,15 @@ def render_ideas(ctx: dict) -> str:
         P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">{esc(line)}</div>')
     if not ideas:
         P.append(_card(f'<span style="color:{MUTED}">No trading idea worth a pilot today.</span>', LINE))
+    fold = bool(ctx.get("fold_ideas"))          # THE BUDGET: headlines, plan checks and asks only
     for r in ideas:
         idt = r["id"] or "(not filed)"
         inner = [f'<div style="font-size:15px;font-weight:700;margin-bottom:6px">{esc(r["headline"])}</div>']
-        if r["why"]:
+        if r["why"] and not fold:
             inner.append(f'<div style="margin-bottom:6px">{inline(r["why"])}</div>')
-        if r["fix"]:
+        if r["fix"] and not fold:
             inner.append(f'<div style="margin-bottom:6px"><b>The pilot:</b> {inline(r["fix"])}</div>')
-        if r["value"]:
+        if r["value"] and not fold:
             inner.append(f'<div style="margin-bottom:8px"><b>Worth:</b> {esc(r["value"])}</div>')
         inner.append(plan_check_html(r))
         inner.append(f'<div style="font-size:14px;color:{BLUE}">Run the pilot: text '
@@ -1516,6 +1534,18 @@ def pick_changes(rows: List[dict], n: int = CHANGE_SHOW) -> List[dict]:
     return [r for r in rows if any(r is p for p in pick)]
 
 
+CHANGE_SHOW_FOLDED = 3      # THE BUDGET: the readouts that look worse, no more than this
+
+
+def changes_shown(ctx: dict) -> List[dict]:
+    """The readouts the card shows: pick_changes, or once the budget folds the card
+    (ctx "fold_changes") only the ones that look worse, at most CHANGE_SHOW_FOLDED."""
+    rows = ctx.get("change_rows") or []
+    if ctx.get("fold_changes"):
+        return [r for r in rows if _change_side(r) == "worse"][:CHANGE_SHOW_FOLDED]
+    return pick_changes(rows)
+
+
 def _short_day(iso: str) -> str:
     try:
         return _dow(date.fromisoformat(iso))
@@ -1548,7 +1578,8 @@ def render_changes(ctx: dict) -> str:
     P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">{esc(line)}</div>')
     if rows:
         inner = []
-        for i, r in enumerate(pick_changes(rows)):
+        shown = changes_shown(ctx)
+        for i, r in enumerate(shown):
             top = "" if i == 0 else f"border-top:1px solid {LINE};padding-top:10px;"
             d = r["delta"] or {}
             more = f' <span style="color:{MUTED};font-size:12px">(+{r["more"]} more)</span>' if r["more"] else ""
@@ -1577,7 +1608,10 @@ def render_changes(ctx: dict) -> str:
                 f'{_num(d.get("pnl"))}{sup_t}</div>'
                 f'<div style="font-size:13px;font-weight:600;color:{call_col}">{esc(r["call"])}{metric}</div>'
                 f'{verdict}</div>')
-        if n > CHANGE_SHOW:
+        if ctx.get("fold_changes") and n > len(shown):
+            inner.append(f'<div style="font-size:12px;color:{MUTED}">and {n - len(shown)} more: the attached '
+                         'full review and the evidence pack (section 12)</div>')
+        elif n > CHANGE_SHOW:
             inner.append(f'<div style="font-size:12px;color:{MUTED}">and {n - CHANGE_SHOW} more in the '
                          'evidence pack (section 12)</div>')
         P.append(_card("".join(inner)))
@@ -1624,6 +1658,241 @@ def render_since_live(sl: dict) -> str:
                  f'(changes from the last {rv.SINCE_LIVE_DAYS} days)</div>' + "".join(lines), AMBER)
 
 
+# ---------------------------------------------------------------------------
+# THE BUDGET (module doc): the page fits under Gmail's clip, and nothing it
+# folds is lost
+# ---------------------------------------------------------------------------
+# The 12/05 and 12/06 emails were 112-113 KB of HTML; Gmail hides a message's
+# tail past ~102 KB behind "[Message clipped]". The only guard was one fold
+# (the strategy card's tables) tried at 100,000 characters. Now every page is
+# measured in UTF-8 bytes against EMAIL_BUDGET and folds, in this order, until
+# it fits -- the parts a phone read needs least first, each folded part whole in
+# the attached full review:
+#   1. the strategy card's family and hour tables (also in the evidence pack, 1b)
+#   2. the green health checks, as one chip
+#   3. the found-today rows already shipped, fixed or closed
+#   4. the edge-watch table, as one line
+#   5. the 7-day readouts, to the ones that look worse (at most 3)
+#   6. the review's sections, one at a time, as their first sentence:
+#      FOLD_SECTIONS_FIRST, then any other by size, then FOLD_SECTIONS_LAST
+#   7. the why / change / worth lines of the review-improvement items, then of
+#      the trading ideas, then of the north-star steps (with the gap review cut
+#      to its first sentence) -- every headline and "do R-..." line stays
+#   8. last, "Decisions for you" -- the decision cards above keep every decision
+# A fallback page (no analysis) first folds the evidence pack's sections from
+# the end: the pack is attached whole anyway. Never folded: the header and
+# verdict, the flags, the decision cards, the cheap-side series for an OK and
+# the waiting lines ("Still waiting on you"). A page still over the budget after
+# every fold says so in red at the top.
+FOLD_SECTIONS_FIRST = ("the moat", "data and logging", "how the review gets better", "did past changes work",
+                       "trading ideas", "this week", "missed markets", "bugs and system health")
+FOLD_SECTIONS_LAST = ("what happened",)
+FOLD_SECTIONS_NEVER = ("waiting",)             # a heading holding this never folds
+FOLD_SECTIONS_DECISIONS = ("decision",)        # ...and these only at the very end
+FOUND_KEPT = ("needs your OK", "open")         # the found-today rows the fold keeps
+
+
+def page_bytes(page: str) -> int:
+    """What Gmail's clip counts: bytes of the HTML as sent (UTF-8), not characters."""
+    return len(page.encode("utf-8"))
+
+
+def _teaser(md: str, n: int = 160) -> str:
+    """A folded section's first sentence: its first line of prose (not a table,
+    a heading, a fence or a rule), list markers off."""
+    for line in str(md or "").replace("\r\n", "\n").split("\n"):
+        s = line.strip()
+        if not s or s.startswith(("|", "#", "```")) or _RULE.match(s):
+            continue
+        m = _LIST.match(s)
+        return _first_sentence(m.group(3) if m else s, n)
+    return ""
+
+
+def evidence_sections(ctx: dict) -> List[Tuple[str, str]]:
+    """The fallback page's evidence pack, (heading, rendered block) per section,
+    rendered once per build (the budget re-renders the page)."""
+    if ctx.get("_ev_secs") is None:
+        _t, _i, secs = split_review(_read(os.path.join(day_dir(ctx["day"]), "evidence.md")))
+        ctx["_ev_secs"] = [(h, _h2(h) + _card(md_html(b))) for h, b in secs]
+    return ctx["_ev_secs"]
+
+
+def render_fold_note(ctx: dict) -> str:
+    """The line under the verdict that names what the budget folded, and the
+    red one when the page is still over it."""
+    labels = ctx.get("fold_labels") or {}
+    out = ""
+    if labels:
+        full = any(k != "evidence" for k in labels)
+        out += (f'<div style="margin:10px 0 0;font-size:13px;color:{MUTED}">Shortened to stay under Gmail\'s '
+                f'size clip: {esc("; ".join(labels.values()))}.'
+                + (" Everything is in the attached full review." if full else "") + '</div>')
+    if ctx.get("over_budget"):
+        out += (f'<div style="margin:6px 0 0;font-size:13px;font-weight:700;color:{RED}">Still past the email\'s '
+                f'size budget after every fold: if Gmail cuts it off, the attached full review has all of it.</div>')
+    return out
+
+
+def _section_key(head: str) -> str:
+    return str(head or "").strip().lower()
+
+
+def _fold_section_order(ctx: dict) -> List[str]:
+    """The review sections the budget may fold, in its order (FOLD ORDER 6 and 8)."""
+    secs = [(h, b) for h, b in ctx.get("sections") or [] if b.strip()
+            and not any(w in _section_key(h) for w in FOLD_SECTIONS_NEVER)]
+    dec = [h for h, _b in secs if any(w in _section_key(h) for w in FOLD_SECTIONS_DECISIONS)]
+    secs = [(h, b) for h, b in secs if h not in dec]
+    first = [h for p in FOLD_SECTIONS_FIRST for h, _b in secs if _section_key(h).startswith(p)]
+    last = [h for p in FOLD_SECTIONS_LAST for h, _b in secs if _section_key(h).startswith(p)]
+    rest = sorted((x for x in secs if x[0] not in first + last), key=lambda x: -len(x[1]))
+    order = []
+    for h in first + [h for h, _b in rest] + last + dec:
+        if h not in order:
+            order.append(h)
+    return order
+
+
+def _fold(ctx: dict, key: str, label: str) -> bool:
+    ctx.setdefault("fold_labels", {})[key] = label
+    return True
+
+
+def _fold_books(ctx: dict) -> bool:
+    bk = (ctx.get("ev") or {}).get("books") or {}
+    if ctx.get("books_compact") or bk.get("error") or not (
+            bk.get("families") or (bk.get("time_of_day") or {}).get("blocks")):
+        return False
+    ctx["books_compact"] = True
+    return _fold(ctx, "books", "the strategy card's family and hour tables")
+
+
+def _fold_health(ctx: dict) -> bool:
+    greens = sum(1 for _t, c in health_checks(ctx.get("ev") or {}) if c == "green")
+    if ctx.get("fold_health") or greens < 2:
+        return False
+    ctx["fold_health"] = True
+    return _fold(ctx, "health", f"the {greens} green health checks")
+
+
+def _fold_found(ctx: dict) -> bool:
+    n = sum(1 for r in ctx.get("rows") or [] if _standing(r)[0] not in FOUND_KEPT)
+    if ctx.get("fold_found") or not n:
+        return False
+    ctx["fold_found"] = True
+    return _fold(ctx, "found", f"{n} finding{'s' if n != 1 else ''} already shipped, fixed or closed")
+
+
+def _fold_edge(ctx: dict) -> bool:
+    ev = ctx.get("ev") or {}
+    if (ctx.get("fold_edge") or not (ev.get("moat") or {}).get("edge")
+            or not (ev.get("scorecard") or {}).get("day_totals")):       # the table shows only beside the numbers
+        return False
+    ctx["fold_edge"] = True
+    return _fold(ctx, "edge", "the edge-watch table")
+
+
+def _fold_changes(ctx: dict) -> bool:
+    if ctx.get("fold_changes"):
+        return False
+    before = len(changes_shown(ctx))
+    ctx["fold_changes"] = True
+    n = before - len(changes_shown(ctx))
+    if n <= 0:
+        ctx["fold_changes"] = False
+        return False
+    return _fold(ctx, "changes", f"{n} of the {rv.REGISTRY_DAYS}-day change readouts")
+
+
+def _fold_section(ctx: dict, head: str) -> bool:
+    fs = ctx.setdefault("fold_sections", [])
+    if head in fs:
+        return False
+    fs.append(head)
+    names = [SECTION_RENAME.get(_section_key(h), h) for h in fs]
+    return _fold(ctx, "sections", f"{len(fs)} of the review's sections ({', '.join(names)})")
+
+
+def _fold_detail(ctx: dict, key: str, what: str) -> bool:
+    rows = ctx.get(key) or []
+    if ctx.get(f"fold_{key}") or not any(r.get("why") or r.get("fix") or r.get("value") for r in rows):
+        return False
+    ctx[f"fold_{key}"] = True
+    return _fold(ctx, key, what)
+
+
+def _fold_northstar(ctx: dict) -> bool:
+    steps = ctx.get("northstar") or []
+    if ctx.get("fold_northstar") or not (ctx.get("ns_section") or any(
+            r.get("why") or r.get("fix") or r.get("value") for r in steps)):
+        return False
+    ctx["fold_northstar"] = True
+    return _fold(ctx, "northstar", "the north-star gap review past its first sentence and its steps' detail")
+
+
+def _fold_evidence(ctx: dict) -> bool:
+    n, secs = int(ctx.get("fold_evidence") or 0), evidence_sections(ctx)
+    if n >= len(secs):
+        return False
+    ctx["fold_evidence"] = n + 1
+    return _fold(ctx, "evidence", f"the evidence pack's last {n + 1} section{'s' if n else ''} (attached)")
+
+
+def fold_steps(ctx: dict, fallback: bool):
+    """THE BUDGET's folds, in order; each changes ctx and says whether it did."""
+    if fallback:              # the numbers-only page: the pack's dump, then the cards it shares
+        for _ in range(len(evidence_sections(ctx))):
+            yield _fold_evidence
+        yield _fold_books
+        yield _fold_health
+        yield _fold_edge
+        yield _fold_changes
+        yield _fold_northstar
+        return
+    yield _fold_books
+    yield _fold_health
+    yield _fold_found
+    yield _fold_edge
+    yield _fold_changes
+    order = _fold_section_order(ctx)
+    dec = [h for h in order if any(w in _section_key(h) for w in FOLD_SECTIONS_DECISIONS)]
+    for h in order:
+        if h not in dec:
+            yield lambda c, h=h: _fold_section(c, h)
+    yield lambda c: _fold_detail(c, "compound", "the review-improvement items' why, change and worth lines")
+    yield lambda c: _fold_detail(c, "ideas", "the trading ideas' why, pilot and worth lines")
+    yield _fold_northstar
+    for h in dec:
+        yield lambda c, h=h: _fold_section(c, h)
+
+
+def fit_page(ctx: dict, why: str = "", budget: int = EMAIL_BUDGET) -> Tuple[str, str]:
+    """(the page to send, the page before any fold). Folds in THE BUDGET's order
+    until the page is at most `budget` bytes; the fold line under the verdict is
+    part of what it measures."""
+    full = render_html(ctx, why)
+    page = full
+    for step in fold_steps(ctx, bool(why)):
+        if page_bytes(page) <= budget:
+            break
+        if step(ctx):
+            page = render_html(ctx, why)
+    ctx["over_budget"] = page_bytes(page) > budget
+    if ctx["over_budget"]:
+        page = render_html(ctx, why)
+    return page, full
+
+
+def full_attachment(day: date, page: str) -> Tuple[str, str]:
+    """The page before any fold, as a file a phone or browser opens on its own."""
+    return (f"IMM-review-full-{day.isoformat()}.html",
+            '<!DOCTYPE html><html><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>IMM daily review {day.isoformat()} (full)</title></head><body style="margin:0">'
+            f'{page}</body></html>')
+
+
 def render_html(ctx: dict, fallback_reason: str = "") -> str:
     day: date = ctx["day"]
     ev = ctx["ev"]
@@ -1647,6 +1916,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
     if fallback_reason:
         a(_card(f'<b style="color:{RED}">The analysis did not run</b> ({esc(fallback_reason)}). Below are the '
                 'numbers and the evidence pack exactly as the collector built them; nothing was judged.', RED))
+        a(render_fold_note(ctx))              # THE BUDGET: what this page left to the attachments
         a(render_flags(ctx, fallback=True))   # deterministic: found by rule
         a(render_northstar(ctx, fallback=True))   # deterministic: the firm against its milestone (section 0b)
         a(render_cheap(ctx))          # deterministic: the cheap-side series for your OK (section 6d)
@@ -1657,6 +1927,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
             a(f'<div style="margin:12px 0 0;font-size:17px;font-weight:600;line-height:1.4">{inline(ctx["verdict"])}</div>')
         if ctx["intro"]:
             a(f'<div style="margin:10px 0 0">{md_html(ctx["intro"])}</div>')
+        a(render_fold_note(ctx))              # THE BUDGET: what this page left to the attachments
         # 1b. what the collector flagged by rule, raised or not (Jack 2026-11-29)
         a(render_flags(ctx))
         # 1c. the north star: the firm against its milestone, the gap and the day's steps (Jack 2026-12-06:
@@ -1696,12 +1967,22 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         a(render_changes(ctx))
         # 2c. the review's answer to its own daily question
         a(render_compound(ctx))
-        # 3. the full review, section by section
+        # 3. the full review, section by section; the ones the budget folded, by their first
+        # sentence in one card after the rest (THE BUDGET)
+        folded_secs = []
         for head, body in ctx["sections"]:
             if not body.strip():
                 continue
+            if head in (ctx.get("fold_sections") or ()):
+                folded_secs.append((head, body))
+                continue
             a(_h2(SECTION_RENAME.get(head.strip().lower(), head)))
             a(_card(md_html(body)))
+        if folded_secs:
+            a(_h2("In the attached full review", len(folded_secs)))
+            a(_card("".join(f'<div style="padding:3px 0"><b>{esc(SECTION_RENAME.get(h.strip().lower(), h))}</b>'
+                            + (f': {inline(_teaser(b))}' if _teaser(b) else "") + '</div>'
+                            for h, b in folded_secs)))
         if ctx["waiting"] and not any("waiting" in h.lower() for h, _ in ctx["sections"]):
             a(_h2("Still waiting on you", len(ctx["waiting"])))
             a(_card("".join(f'<div style="padding:4px 0">{id_chip(w["id"])} {esc(w["headline"])} '
@@ -1712,8 +1993,9 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
             a(_h2("Everything found today", len(ctx["rows"])))
             t = [f'<table style="width:100%;border-collapse:collapse">'
                  f'<tr><th style="{S_TH};text-align:left">Finding</th><th style="{S_TH};text-align:right">Status</th></tr>']
-            for n, r in enumerate(sorted(ctx["rows"], key=lambda r: (_STAND_ORDER[_standing(r)[0]],
-                                                                    {"P0": 0, "P1": 1, "P2": 2}.get(r["sev"], 3)))):
+            found = [r for r in ctx["rows"] if not ctx.get("fold_found") or _standing(r)[0] in FOUND_KEPT]
+            for n, r in enumerate(sorted(found, key=lambda r: (_STAND_ORDER[_standing(r)[0]],
+                                                              {"P0": 0, "P1": 1, "P2": 2}.get(r["sev"], 3)))):
                 bg = f"background:{ZEBRA};" if n % 2 else ""
                 label, col = _standing(r)
                 age = "new today" if r["new"] else f'seen {r["seen"]} days'
@@ -1723,6 +2005,9 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
                          f'<div style="font-size:12px;font-weight:600;color:{col}">{label}</div>'
                          f'{id_chip(r["id"]) if r["id"] else ""}</td></tr>')
             t.append("</table>")
+            if len(found) < len(ctx["rows"]):
+                t.append(f'<div style="margin-top:6px;font-size:12px;color:{MUTED}">and {len(ctx["rows"]) - len(found)} '
+                         f'shipped, fixed or closed: the attached full review</div>')
             a(_card("".join(t)))
     # 5. numbers
     if d:
@@ -1756,7 +2041,10 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
                 extra.append(f'<div><b style="color:{RED}">Worst:</b> {inline(", ".join(worst))}</div>')
         a(_card("".join(t) + "".join(extra)))
         edge = (ev.get("moat") or {}).get("edge") or []
-        if edge:
+        if edge and ctx.get("fold_edge"):     # THE BUDGET: the table as one line
+            a(_h2("Edge watch (last 7 days vs the 21 before)"))
+            a(f'<div style="font-size:14px">{esc(edge_line(ev, n=6))}</div>')
+        elif edge:
             a(_h2("Edge watch (last 7 days vs the 21 before)"))
             et = [f'<table style="width:100%;border-collapse:collapse"><tr>'
                   f'<th style="{S_TH};text-align:left">Family</th><th style="{S_TH};text-align:right">Rewards per $1k resting</th>'
@@ -1776,13 +2064,19 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
     checks = health_checks(ev)
     if checks:
         a(_h2("Health checks"))
+        if ctx.get("fold_health"):            # THE BUDGET: the green ones as one chip
+            greens = sum(1 for _t, c in checks if c == "green")
+            checks = [(t, c) for t, c in checks if c != "green"] + [(f"{greens} more OK", "green")]
         a('<div>' + "".join(_chip(t, c) for t, c in checks) + '</div>')
     if fallback_reason:
-        evmd = _read(os.path.join(day_dir(day), "evidence.md"))
-        _t, _i, secs = split_review(evmd)
-        for head, body in secs:
-            a(_h2(head))
-            a(_card(md_html(body)))
+        secs = evidence_sections(ctx)
+        keep = len(secs) - int(ctx.get("fold_evidence") or 0)
+        for _head, block in secs[:keep]:
+            a(block)
+        if keep < len(secs):
+            a(_card(f'<span style="color:{MUTED}">{len(secs) - keep} more evidence section'
+                    f'{"s" if len(secs) - keep != 1 else ""} ({esc(", ".join(h for h, _b in secs[keep:]))}): '
+                    f'the attached evidence pack.</span>'))
     foot = [f'{ctx["open"]} open item(s) in the ledger.'] if ctx.get("open") else []
     foot.append("The evidence pack is attached.")
     foot.append("Approve by text (do R-...) or in any Claude session (/imm-daily-review apply R-...).")
@@ -1901,6 +2195,9 @@ def evidence_attachment(day: date) -> Tuple[str, str]:
     return f"IMM-evidence-{day.isoformat()}.html", mdr.page(f"IMM evidence pack {day.isoformat()}", [mdr.render(md)])
 
 
+BUILT: Dict[str, object] = {}     # the last build's fit (bytes, full_bytes, folded, over), for main()'s log
+
+
 def build(day: date, fallback: bool = False, reason: str = "") -> Tuple[str, str, str, List[Tuple[str, str]]]:
     dd = day_dir(day)
     os.makedirs(dd, exist_ok=True)
@@ -1909,15 +2206,19 @@ def build(day: date, fallback: bool = False, reason: str = "") -> Tuple[str, str
     why = ""
     if fallback or not has_review:
         why = reason or ("no review was written" if not has_review else "fallback requested")
-    page = render_html(ctx, why)
-    if len(page) > GMAIL_CLIP and ctx["ev"].get("books"):
-        ctx["books_compact"] = True     # Gmail clips past ~100 KB: the strategy card drops its
-        page = render_html(ctx, why)    # family and hour tables (the evidence pack keeps them)
+    page, full = fit_page(ctx, why)     # THE BUDGET: under Gmail's clip, nothing folded lost
     text = render_text(ctx, why)
     subject = subject_for(ctx, why)
     with open(os.path.join(dd, "email.html"), "w", encoding="utf-8") as fh:
         fh.write(page)
-    return subject, page, text, [evidence_attachment(day)]
+    attach = [evidence_attachment(day)]
+    if any(k != "evidence" for k in ctx.get("fold_labels") or {}):
+        attach.append(full_attachment(day, full))
+    ctx_fit = {"bytes": page_bytes(page), "full_bytes": page_bytes(full),
+               "folded": list((ctx.get("fold_labels") or {}).values()), "over": bool(ctx.get("over_budget"))}
+    BUILT.clear()
+    BUILT.update(ctx_fit)
+    return subject, page, text, attach
 
 
 def send(subject: str, html: str, text: str, attachments: Optional[List[Tuple[str, str]]] = None) -> bool:
@@ -1974,10 +2275,17 @@ def main(argv: Optional[list] = None) -> int:
     if a.test:
         subject = "[TEST] " + subject
     print("subject: " + subject)
-    print(f"html: {os.path.join(dd, 'email.html')} ({len(page):,} bytes); attachments: "
-          + ", ".join(f"{n} ({len(c):,} bytes)" for n, c in attach))
-    if len(page) > 100_000:
-        print("warning: over ~100 KB of HTML -- Gmail clips the message there")
+    print(f"html: {os.path.join(dd, 'email.html')} ({page_bytes(page):,} bytes); attachments: "
+          + ", ".join(f"{n} ({len(c.encode('utf-8')):,} bytes)" for n, c in attach))
+    if BUILT.get("folded"):
+        print(f"budget: {BUILT['full_bytes']:,} -> {BUILT['bytes']:,} bytes (budget {EMAIL_BUDGET:,}); folded: "
+              + "; ".join(str(x) for x in BUILT["folded"]))
+    if page_bytes(page) > GMAIL_CLIP:
+        print(f"warning: {page_bytes(page):,} bytes of HTML after every fold -- past Gmail's ~{GMAIL_CLIP:,}-byte "
+              "clip; the full review is attached")
+    elif BUILT.get("over"):
+        print(f"warning: {page_bytes(page):,} bytes after every fold -- over the {EMAIL_BUDGET:,}-byte budget, "
+              f"under Gmail's ~{GMAIL_CLIP:,}-byte clip")
     if a.dry:
         return 0
     if not send(subject, page, text, attach):

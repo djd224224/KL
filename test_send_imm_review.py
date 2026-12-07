@@ -1,0 +1,267 @@
+"""Tests for send_imm_review.py's budget (THE BUDGET, 2026-12-07): every review email
+fits under Gmail's clip, folds its parts in a fixed order, and loses no decision,
+flag or waiting line -- each folded part rides along whole in the attached full
+review. A synthetic review tree in a temp dir; nothing reads or writes the live
+tree, and nothing sends mail."""
+
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import date
+from unittest import mock
+
+import imm_test_sandbox  # noqa: E402  never the live run-logs
+imm_test_sandbox.install()  # before any KL import
+import imm_review as rv  # noqa: E402
+import send_imm_review as sr  # noqa: E402
+
+DAY = date(2026, 11, 24)
+PREV = date(2026, 11, 23)
+SECTIONS = ["Decisions for you", "What happened", "Bugs and system health", "Missed markets", "Trading ideas",
+            "Did past changes work?", "The moat", "How the review gets better", "Data and logging",
+            "Mystery section", "Still waiting on you"]
+WAITING_LINE = "- R-261123-01 The repo sync is still stuck (1d; text do R-261123-01)"
+
+
+def _prose(tag: str, kb: float, char: str = "") -> str:
+    """A section body of about kb KB: '<tag> opens here.' then paragraphs."""
+    para = (f"The {tag} line says what moved{char} and by how much, with $12 and KXTEST-26DEC07 in it. ") * 6
+    out = [f"{tag} opens here. " + para]
+    while len("\n\n".join(out)) < kb * 1024:
+        out.append(para)
+    return "\n\n".join(out)
+
+
+def _evidence() -> dict:
+    fams = [{"family": f"Fam {i}", "day": {"net": i}, "d7": {"net": 7 * i}, "d30": {"net": 30 * i}} for i in range(10)]
+    reads = [{"keys": [f"k{i}"], "subjects": [f"imm: change number {i}"], "split": "2026-11-17", "scope": "family X",
+              "call": "worse" if i < 2 else "better", "before": {"net": 10}, "after": {"net": 5 if i < 2 else 15},
+              "delta": {"net": -5 if i < 2 else 5, "rew": 0, "pnl": 0}} for i in range(10)]
+    return {
+        "day": DAY.isoformat(),
+        "scorecard": {"day_totals": {"net": 40, "rew": 55, "pnl": -15, "fills": 3, "cts": 120},
+                      "7d": {"mean": 30, "rew_mean": 40, "pnl_mean": -10},
+                      "30d": {"mean": 25, "rew_mean": 30, "pnl_mean": -5, "n": 30, "worst": -90, "max_dd": -150,
+                              "green": 20, "tax": 0.3}},
+        "flags": {"flags": [{"fingerprint": "incident:switch-flipped", "title": "A switch file flipped OFF and back ON",
+                             "severity": "P1", "kind": "incident"},
+                            {"fingerprint": "ops:uncommitted-live-code", "title": "Uncommitted code the box runs",
+                             "severity": "P2", "kind": "ops"}]},
+        "books": {"strategies": [{"label": "Nights pilot", "status": "live", "since_from": "2026-11-01",
+                                  "day": {"markets": 3, "net": 5, "rew": 6, "pnl": -1}, "d7": {"net": 20},
+                                  "since": {"net": 50}}],
+                  "families": fams,
+                  "time_of_day": {"blocks": [{"block": "00-07", "rew": 5, "trading": -1, "net": 4, "size": 2.0},
+                                             {"block": "07-24", "rew": 50, "trading": -14, "net": 36}],
+                                  "carry": 0, "unplaced": 0, "have_hours": True},
+                  "tie": {"ok": True, "net": 40, "day_net": 40}},
+        "moat": {"edge": [{"family": f"Fam {i}", "verdict": "eroding", "lead": 0.7, "recent": {"rew_per_1k": 1.0},
+                           "base": {"rew_per_1k": 1.4}} for i in range(4)]},
+        "coverage": {"cycles": 100, "dark_minutes": 0},
+        "system": {"log": {"by_severity": {}, "new": []}, "tasks": {"failing": []}},
+        "data": {"alerts": []},
+        "registry": {"n_readouts": 10, "n_merged": 0, "readouts": reads},
+        "northstar": {"plan": {"workstreams": []}},
+    }
+
+
+def _findings() -> dict:
+    dec = [{"fingerprint": f"loss:decision-{i}", "kind": "loss", "severity": "P1", "title": f"Decision {i}",
+            "decision_needed": True,
+            "email": {"headline": f"Decision number {i} needs you", "why": "Why it matters. " * 6,
+                      "fix": "What the fix does. " * 5, "value": "~$10/day (modelled)"}} for i in range(3)]
+    rest = [{"fingerprint": f"bug:finding-{i}", "kind": "bug", "severity": "P2",
+             "title": f"Finding {i}: a long technical title " + "x" * 60, "summary": "It breaks. " * 4}
+            for i in range(20)]
+    comp = [{"fingerprint": "review:make-it-better", "title": "Make the review better", "needs_jack": True,
+             "email": {"headline": "A review build for your yes", "why": "Because. " * 20,
+                       "fix": "The change. " * 20, "value": "saves an hour a week"}}]
+    ideas = [{"fingerprint": "idea:pilot-one", "title": "Pilot one",
+              "email": {"headline": "A pilot worth a week", "why": "The tape says so. " * 20,
+                        "fix": "Quote it at night. " * 15, "value": "~$5/day (modelled)"}}]
+    ns = [{"fingerprint": "northstar:step-one", "title": "Step one", "workstream": "W1",
+           "email": {"headline": "The day's step toward the north star", "why": "The gap. " * 20,
+                     "fix": "Do this. " * 20, "value": "moves the milestone"}}]
+    return {"verdict": "A test day; three things need you.", "findings": dec + rest, "compound": comp,
+            "ideas": ideas, "northstar": ns}
+
+
+class BudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.status = os.path.join(self.root, "run-logs", "incentive-mm")
+        self.review = os.path.join(self.status, "daily_review")
+        os.makedirs(self.review)
+        rv.configure(status_dir=self.status, review_dir=self.review, repo=self.root)
+        # an earlier day's decision, still proposed: the waiting line R-261123-01
+        self._day(PREV, {"verdict": "v", "findings": [{
+            "fingerprint": "ops:sync-stuck", "kind": "ops", "severity": "P2", "title": "The repo sync is stuck",
+            "decision_needed": True, "email": {"headline": "The repo sync is still stuck"}}]}, "# Verdict\n", {})
+
+    def tearDown(self):
+        rv.configure()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _day(self, day, findings, review_md, ev):
+        d = os.path.join(self.review, day.isoformat())
+        os.makedirs(d, exist_ok=True)
+        for name, body in (("findings.json", json.dumps(findings)), ("review.md", review_md),
+                           ("evidence.json", json.dumps(ev))):
+            with open(os.path.join(d, name), "w", encoding="utf-8") as fh:
+                fh.write(body)
+        rv.ledger_ingest(day)
+        return d
+
+    def _review(self, kb=12.0, waiting=True, char="", ns=True):
+        md = ["# Verdict", "", "The opening paragraph of the review.", ""]
+        if ns:
+            md += ["## The north star", "", _prose("North star", 3), ""]
+        for h in SECTIONS:
+            if h == "Still waiting on you":
+                if waiting:
+                    md += [f"## {h}", "", WAITING_LINE, ""]
+            elif h == "Decisions for you":
+                md += [f"## {h}", "", "1. Decision number 0 [[fp:loss:decision-0]]: " + _prose("Decisions", kb / 2), ""]
+            else:
+                md += [f"## {h}", "", _prose(h, kb * (1.5 if h == "Mystery section" else 1), char), ""]
+        return self._day(DAY, _findings(), "\n".join(md), _evidence())
+
+    def _ids(self):
+        with open(os.path.join(self.review, DAY.isoformat(), "ids.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def assertNothingLost(self, page):
+        ids = self._ids()
+        for i in range(3):                                  # every decision card and its text to approve
+            self.assertIn(f"Decision number {i} needs you", page)
+            self.assertIn(f"do {ids['loss-decision-' + str(i)]}</b>", page)
+        for rid in (ids["review-make-it-better"], ids["idea-pilot-one"], ids["northstar-step-one"]):
+            self.assertIn(f"do {rid}</b>", page)            # ...and every other ask
+        self.assertIn("A switch file flipped OFF and back ON", page)    # every flag
+        self.assertIn("Uncommitted code the box runs", page)
+        self.assertIn("Still waiting on you", page)                     # every waiting line
+        self.assertIn("The repo sync is still stuck", page)
+        self.assertIn("R-261123-01", page)
+
+    def test_a_page_past_the_budget_folds_to_fit_and_loses_nothing(self):
+        self._review()
+        subject, page, text, attach = sr.build(DAY)
+        full = attach[1][1]
+        self.assertGreater(sr.page_bytes(full), sr.EMAIL_BUDGET)          # it needed the budget
+        self.assertLessEqual(sr.page_bytes(page), sr.EMAIL_BUDGET)
+        self.assertNothingLost(page)
+        self.assertIn("Shortened to stay under Gmail", page)
+        self.assertIn("Everything is in the attached full review.", page)
+        self.assertEqual([n for n, _c in attach], ["IMM-evidence-2026-11-24.html", "IMM-review-full-2026-11-24.html"])
+        self.assertTrue(full.startswith("<!DOCTYPE html>") and '<meta charset="utf-8">' in full)
+        self.assertIn("The moat opens here.", page)                       # a folded section's first sentence...
+        self.assertEqual(page.count("The The moat line says"), 0)          # ...not its body
+        self.assertGreater(full.count("The The moat line says"), 10)       # the attachment holds all of it
+        self.assertFalse(sr.BUILT["over"])
+        with open(os.path.join(self.review, DAY.isoformat(), "email.html"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), page)                              # email.html is what was sent
+
+    def test_the_folds_go_in_order_and_never_take_the_protected_parts(self):
+        self._review()
+        ctx = sr.load_ctx(DAY)
+        for r in ctx["rows"][5:9]:
+            r["status"] = "shipped"                         # rows the found-today fold may take
+        page, full = sr.fit_page(ctx, "", budget=1)        # no page fits: every fold runs
+        self.assertEqual(list(ctx["fold_labels"]), ["books", "health", "found", "edge", "changes", "sections",
+                                                    "compound", "ideas", "northstar"])
+        self.assertEqual(ctx["fold_sections"],
+                         ["The moat", "Data and logging", "How the review gets better", "Did past changes work?",
+                          "Trading ideas", "Missed markets", "Bugs and system health", "Mystery section",
+                          "What happened", "Decisions for you"])
+        self.assertNotIn("Still waiting on you", ctx["fold_sections"])
+        self.assertTrue(ctx["over_budget"])
+        self.assertIn("Still past the email", page)
+        self.assertNothingLost(page)
+        self.assertIn("4 finding", ctx["fold_labels"]["found"])
+        self.assertIn("6 of the 7-day change readouts", ctx["fold_labels"]["changes"])   # 8 shown -> the 2 worse
+        self.assertIn("and 8 more: the attached full review", page)
+        greens = [t for t, c in sr.health_checks(ctx["ev"]) if c == "green"]
+        self.assertGreaterEqual(len(greens), 2)
+        self.assertIn(f"{len(greens)} more OK", page)                       # one chip for the green checks...
+        self.assertNotIn(greens[0], page)
+        self.assertIn("1 incident(s) flagged", page)                       # ...the red one still its own
+
+    def test_the_ladder_stops_as_soon_as_the_page_fits(self):
+        self._review()
+        ctx = sr.load_ctx(DAY)
+        full = sr.render_html(ctx)
+        page, full2 = sr.fit_page(ctx, "", budget=sr.page_bytes(full) - 1)
+        self.assertEqual(full2, full)
+        self.assertEqual(list(ctx["fold_labels"]), ["books"])               # one fold was enough
+        self.assertFalse(ctx["over_budget"])
+        self.assertIn("Everything else, by family", full)
+        self.assertNotIn("Everything else, by family", page)
+
+    def test_a_page_under_the_budget_is_untouched(self):
+        self._review(kb=1)
+        subject, page, text, attach = sr.build(DAY)
+        self.assertLessEqual(sr.page_bytes(page), sr.EMAIL_BUDGET)
+        self.assertNotIn("Shortened to stay", page)
+        self.assertEqual([n for n, _c in attach], ["IMM-evidence-2026-11-24.html"])
+        self.assertEqual(page, sr.render_html(sr.load_ctx(DAY)))
+        self.assertNothingLost(page)
+
+    def test_the_budget_counts_bytes_not_characters(self):
+        self._review(kb=3, char="→")                   # an arrow: 1 character, 3 bytes
+        ctx = sr.load_ctx(DAY)
+        full = sr.render_html(ctx)
+        self.assertGreater(sr.page_bytes(full), len(full))
+        page, _f = sr.fit_page(ctx, "", budget=len(full))    # fits in characters, not in bytes
+        self.assertTrue(ctx.get("fold_labels"))
+        self.assertLessEqual(sr.page_bytes(page), len(full))
+
+    def test_the_waiting_block_stays_when_the_review_wrote_no_waiting_section(self):
+        self._review(waiting=False)
+        ctx = sr.load_ctx(DAY)
+        self.assertEqual([w["id"] for w in ctx["waiting"]], ["R-261123-01"])
+        page, _f = sr.fit_page(ctx, "", budget=1)
+        self.assertIn("Still waiting on you", page)
+        self.assertIn("The repo sync is still stuck", page)
+        self.assertIn("text do R-261123-01", page)
+
+    def test_the_fallback_page_folds_the_evidence_pack_from_the_end(self):
+        d = self._review()
+        pack = ["# IMM evidence pack", ""] + [f"## {i}. Section {i}\n\n" + _prose(f"Evidence {i}", 6) + "\n"
+                                               for i in range(20)]
+        with open(os.path.join(d, "evidence.md"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(pack))
+        subject, page, text, attach = sr.build(DAY, fallback=True, reason="claude exit 1")
+        self.assertLessEqual(sr.page_bytes(page), sr.EMAIL_BUDGET)
+        self.assertIn("The analysis did not run", page)
+        self.assertIn("0. Section 0", page)                 # the pack's head stays...
+        self.assertNotIn("19. Section 19</div>", page)      # ...its tail folds to the attachment
+        self.assertIn("the attached evidence pack", page)
+        self.assertIn("A switch file flipped OFF and back ON", page)
+        self.assertIn("evidence pack", sr.BUILT["folded"][0])                # the pack folds first: it is attached
+        self.assertIn("IMM-evidence-2026-11-24.html", [n for n, _c in attach])
+
+    def test_the_send_log_says_what_folded(self):
+        self._review()
+        out = io.StringIO()
+        with mock.patch.object(sr, "send") as snd, redirect_stdout(out):
+            self.assertEqual(sr.main(["--day", DAY.isoformat(), "--dry"]), 0)
+        snd.assert_not_called()
+        log = out.getvalue()
+        self.assertIn("budget: ", log)
+        self.assertIn("folded: the strategy card", log)
+        self.assertNotIn("warning:", log)
+        self.assertIn("IMM-review-full-2026-11-24.html", log)
+
+    def test_a_teaser_is_the_first_line_of_prose(self):
+        self.assertEqual(sr._teaser("| a | b |\n|---|---|\n| 1 | 2 |\n\n- First point. Second point."),
+                         "First point.")
+        self.assertEqual(sr._teaser("### Heading\n\n---\n\nPlain words here! More."), "Plain words here!")
+        self.assertEqual(sr._teaser(""), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
