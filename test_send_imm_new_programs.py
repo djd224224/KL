@@ -34,9 +34,25 @@ imm_test_sandbox.install(imm)
 NOW = datetime(2026, 9, 13, 11, 30, tzinfo=timezone.utc)            # 7:30 AM ET
 
 
+# The incentive_mm globals setUpModule rebinds, put back by tearDownModule
+# (2026-12-07): ALLOWLIST_ONLY off leaked into the next module run in the same
+# process (test_imm_scan_graduates failed two allowlist tests after this one).
+_IMM_REBOUND = ("STATUS_DIR", "ALERT_RECIPIENTS", "EVENT_OVERRIDES_FILE",
+                "EXTRA_ALLOW_FILE", "FINECON_EXTRA_FILE", "ALLOWLIST_ONLY")
+_IMM_SAVED: dict = {}
+
+
+def tearDownModule():
+    for k, v in _IMM_SAVED.items():
+        setattr(imm, k, v)
+    _IMM_SAVED.clear()
+
+
 def setUpModule():
     """Sandbox every file path away from the live run-logs directory, and make
-    sure no test can SMTP the user (the trading box has live creds in env)."""
+    sure no test can SMTP the user (the trading box has live creds in env).
+    The incentive_mm globals it rebinds are put back by tearDownModule."""
+    _IMM_SAVED.update({k: getattr(imm, k) for k in _IMM_REBOUND})
     tmp = tempfile.mkdtemp(prefix="imm_newprog_test_")
     imm.STATUS_DIR = tmp
     imm.ALERT_RECIPIENTS = []
