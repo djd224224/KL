@@ -3,6 +3,8 @@
 on $1k when they step up to 2.5k in actuality", then "yes, build it. raise to 1.5k"): the file $ caps
 the $ step past scan_max_mult, a stepped market is judged AT its level, and a relit entry keeps the
 level. No network: the reads are stubbed."""
+import imm_test_sandbox  # never the live run-logs, however the tests run: BEFORE any KL import
+imm_test_sandbox.install()
 import json
 import os
 import sys
@@ -16,8 +18,7 @@ from unittest import mock
 _stubs = {m: sys.modules.pop(m) for m in ("incentive_mm", "kalshi_reads")
           if m in sys.modules and not getattr(sys.modules[m], "__file__", None)}
 import incentive_mm as imm  # noqa: E402
-import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module
-imm_test_sandbox.install(imm)
+imm_test_sandbox.install(imm)   # idempotent: checks the real module's STATUS_DIR is the sandbox's
 import pvd_scan as ps  # noqa: E402
 sys.modules.update(_stubs)
 
