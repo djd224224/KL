@@ -4547,6 +4547,65 @@ class TestClockSweepFlags(Base):
         self.assertEqual([(f["fingerprint"], f["title"]) for f in fl if "clock" in f["fingerprint"]],
                          [("ops:clock-sweep-read-failed", "The clock-shift sweep's report could not be read")])
 
+    def write_rep(self, rep):
+        os.makedirs(rv.MOAT_DIR, exist_ok=True)
+        with open(os.path.join(rv.MOAT_DIR, rv.CLOCK_SWEEP_FILE), "w") as fh:
+            fh.write(rep if isinstance(rep, str) else json.dumps(rep))
+
+    HEAD = "Clock-shift test sweep (clock_sweep/sweep.py, R-261206-12): "
+
+    def test_section_6_prints_the_last_sweep_in_one_line_of_counts(self):
+        self.assertEqual(rv.clock_sweep_status(now=self.NOW), {"present": False})
+        self.assertEqual(rv._clock_sweep_line({"present": False}),
+                         self.HEAD + 'no sweep result on file (daily_review/moat/clock_sweep.json; task '
+                                     '"KL clock-sweep", Sundays 22:00 ET)')
+        self.write_rep(self.rep(shifts=[7.0], harness_only=[{"test": "a"}] * 4, unconfirmed=[], incomplete=[]))
+        cs = rv.clock_sweep_status(now=self.NOW)
+        self.assertEqual({k: cs[k] for k in ("present", "run_id", "status", "age_days", "stale", "shifts", "bombs",
+                                             "red_today", "harness_only", "sha", "flags_off")},
+                         {"present": True, "run_id": "20261207T030000Z", "status": "complete", "age_days": 1.2,
+                          "stale": False, "shifts": [7.0], "bombs": 0, "red_today": 0, "harness_only": 4,
+                          "sha": "a" * 10, "flags_off": False})
+        self.assertEqual(rv._clock_sweep_line(cs),
+                         self.HEAD + "last run 20261207T030000Z finished 12-07 00:40 ET (1.2 days before this pack), "
+                                     "complete at aaaaaaaaaa: 194 of 194 modules at +7d; 0 date bomb(s), 0 red today, "
+                                     "0 unconfirmed, 0 incomplete, 4 harness-only.")
+        # counts only: the bomb and the red test stay section 0's flags, named there
+        self.write_rep(self.rep(shifts=[7.0, 14.0], bombs=[self.BOMB], red_today=[{"test": "t", "detail": "x"}]))
+        line = rv._clock_sweep_line(rv.clock_sweep_status(now=self.NOW))
+        self.assertIn("modules at +7d, +14d; 1 date bomb(s), 1 red today,", line)
+        self.assertTrue(line.endswith(". Section 0 flags it."), line)
+        self.assertNotIn("test_x", line)
+        self.write_rep(self.rep(status="stopped", modules_done=12, stop_reason="the STOP file is there (x)",
+                                ended_at="2026-11-25T05:00:00Z"))
+        line = rv._clock_sweep_line(rv.clock_sweep_status(now=self.NOW))
+        self.assertIn("finished 11-25 00:00 ET (13.2 days before this pack), stopped (the STOP file is there (x)) "
+                      "at aaaaaaaaaa: 12 of 194 modules (no shift recorded); 0 date bomb(s),", line)
+        self.assertIn("; **STALE**: past the 9-day bar. Section 0 flags it.", line)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_CLOCK_SWEEP": "0"}):
+            line = rv._clock_sweep_line(rv.clock_sweep_status(now=self.NOW))
+        self.assertTrue(line.endswith("Its section 0 flags are OFF (IMM_REVIEW_CLOCK_SWEEP=0)."), line)
+        self.write_rep("{not json")
+        self.assertEqual(rv.clock_sweep_status(now=self.NOW), {"present": False})
+
+    def test_the_system_section_carries_it_beside_the_retention_line(self):
+        ended = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.write_rep(self.rep(ended_at=ended, shifts=[7.0]))
+        with mock.patch.object(rv, "_ps_json", return_value=[]), mock.patch.object(rv, "_run", return_value=(0, "")):
+            ev = rv.collect(DAY, bootstrap_days=0, only=["system"])
+        self.assertEqual((ev["system"]["clock_sweep"]["present"], ev["system"]["clock_sweep"]["modules_done"]),
+                         (True, 194))
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read().splitlines()
+        i = next(n for n, x in enumerate(md) if x.startswith("Log retention"))
+        self.assertTrue(md[i + 1].startswith(self.HEAD + "last run 20261207T030000Z finished "), md[i + 1])
+        with mock.patch.object(rv, "clock_sweep_status", side_effect=OSError("disk")):
+            with mock.patch.object(rv, "_ps_json", return_value=[]), \
+                    mock.patch.object(rv, "_run", return_value=(0, "")):
+                ev = rv.collect(DAY, bootstrap_days=0, only=["system"])
+        self.assertNotIn("error", ev["system"])                       # never the whole section
+        self.assertEqual(rv._clock_sweep_line(ev["system"]["clock_sweep"]), self.HEAD + "report unreadable (OSError: disk)")
+
 
 class TaxSplitTests(Base):
     """Section 0b's trading tax, two ways: as measured, and without the losses the

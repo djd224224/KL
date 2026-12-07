@@ -2857,6 +2857,10 @@ def sec_system(day: date, bootstrap_days: int = 14) -> dict:
         m.update(disk_runway(m, out["retention"], disk_history(m)))
     except Exception as e:      # never fail the system section over it
         out["machine"]["runway_error"] = f"{type(e).__name__}: {e}"
+    try:            # the last clock-shift test sweep, one line beside retention's (R-261206-12)
+        out["clock_sweep"] = clock_sweep_status()
+    except Exception as e:      # never fail the system section over it
+        out["clock_sweep"] = {"present": False, "error": f"{type(e).__name__}: {e}"}
     try:
         out["remote_control"] = remote_control_status()
     except Exception as e:      # never fail the system section over it
@@ -8230,6 +8234,35 @@ def _utc_ts(v) -> Optional[float]:
         return None
 
 
+def clock_sweep_status(now: Optional[float] = None) -> dict:
+    """Section 6's one line on the last clock-shift sweep (R-261206-12): when it
+    finished, its shifts, the modules it ran, its failures and its bombs, as
+    counts. {"present": False} with no report on file. The flags stay with
+    clock_sweep_flags (section 0); this only says what the sweep last saw."""
+    rep = _load_json(os.path.join(MOAT_DIR, CLOCK_SWEEP_FILE), None)
+    if not isinstance(rep, dict) or not rep.get("run_id"):
+        return {"present": False}
+    now = time.time() if now is None else now
+    ended = _utc_ts(rep.get("ended_at"))
+    age = (now - ended) / 86400.0 if ended else None
+
+    def n(k: str) -> int:
+        v = rep.get(k)
+        return len(v) if isinstance(v, (list, dict)) else 0
+
+    err = str(rep.get("error") or "").strip().splitlines()
+    return {"present": True, "run_id": str(rep.get("run_id")), "status": rep.get("status"),
+            "why": rep.get("stop_reason") or (_one_line(err[-1], 160) if err else None),
+            "ended": ended, "age_days": None if age is None else round(age, 1),
+            "stale": age is None or age > CLOCK_SWEEP_STALE_DAYS,
+            "shifts": [_f(s) for s in rep.get("shifts") or [] if s is not None],
+            "modules_done": rep.get("modules_done"), "modules_total": rep.get("modules_total"),
+            "bombs": n("bombs"), "red_today": n("red_today"), "unconfirmed": n("unconfirmed"),
+            "incomplete": n("incomplete"), "harness_only": n("harness_only"),
+            "sha": str(rep.get("sha") or "")[:10], "secs": rep.get("secs"),
+            "flags_off": os.environ.get("IMM_REVIEW_CLOCK_SWEEP", "1").strip() == "0"}
+
+
 def clock_sweep_flags(day: date, rep: Optional[dict] = None, now: Optional[float] = None) -> List[dict]:
     """Section 0 flags from the last clock-shift sweep's report (moat/clock_sweep.json)."""
     if os.environ.get("IMM_REVIEW_CLOCK_SWEEP", "1").strip() == "0":
@@ -10561,6 +10594,41 @@ def _ev_system(ev: dict, a) -> None:
               + "; ".join(f"{x.get('file')}: {x.get('reason')}" for x in bad[:10]))
     elif "retention" in sy:
         a("Log retention: no run yet (Task Scheduler 'KL imm log-retention', 02:40 ET)")
+    if "clock_sweep" in sy:
+        a(_clock_sweep_line(sy.get("clock_sweep") or {}))
+
+
+def _clock_sweep_line(cs: dict) -> str:
+    """Section 6's clock-sweep line (clock_sweep_status): what the last sweep
+    saw, in counts; section 0 carries its flags."""
+    head = "Clock-shift test sweep (clock_sweep/sweep.py, R-261206-12): "
+    if cs.get("error"):
+        return head + f"report unreadable ({cs['error']})"
+    if not cs.get("present"):
+        return head + ("no sweep result on file (daily_review/moat/clock_sweep.json; task \"KL clock-sweep\", "
+                       "Sundays 22:00 ET)")
+    age = cs.get("age_days")
+    when = (f"finished {et_str(cs.get('ended'))} ET ({age:.1f} days before this pack)" if age is not None
+            else "no finish time on file")
+    shifts = ", ".join(f"+{s:g}d" for s in cs.get("shifts") or [])
+    st = cs.get("status") or "?"
+    line = (head + f"last run {cs.get('run_id')} {when}, {st}"
+            + (f" ({cs['why']})" if st != "complete" and cs.get("why") else "")
+            + (f" at {cs['sha']}" if cs.get("sha") else "")
+            + f": {cs.get('modules_done')} of {cs.get('modules_total')} modules "
+            + (f"at {shifts}; " if shifts else "(no shift recorded); ") +
+            f"{cs.get('bombs', 0)} date bomb(s), {cs.get('red_today', 0)} red today, "
+            f"{cs.get('unconfirmed', 0)} unconfirmed, {cs.get('incomplete', 0)} incomplete, "
+            f"{cs.get('harness_only', 0)} harness-only")
+    if cs.get("stale"):
+        line += f"; **STALE**: past the {CLOCK_SWEEP_STALE_DAYS}-day bar"
+    if cs.get("flags_off"):
+        line += ". Its section 0 flags are OFF (IMM_REVIEW_CLOCK_SWEEP=0)."
+    elif cs.get("stale") or st != "complete" or cs.get("bombs") or cs.get("red_today"):
+        line += ". Section 0 flags it."
+    else:
+        line += "."
+    return line
 
 
 def _ev_data(ev: dict, a) -> None:
