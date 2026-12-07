@@ -61,6 +61,17 @@ $Dash += @{ Port = 8783; Dir = 'crypto-event-watch'; GoLive = '2026-11-14T01:09:
 # Registry waves (pvd_waves.py add, the market-wave playbook): one dashboard each, and their
 # series kept off the catch-all (Exclude) dashboards.
 $RegFile = Join-Path $KL 'run-logs\pvd-scan\waves.json'
+function ConvertTo-IsoUtc($v) {
+    # A wave's go_live as imm_pvd_watch reads it (ISO UTC, Z). PowerShell 7's ConvertFrom-Json
+    # turns '2026-11-11T12:13:09Z' into a [datetime] that [string] prints in the culture's format
+    # ('11/11/2026 12:13:09'); the watch died on it (2026-12-07, a keepalive run from pwsh took
+    # down :8778 and :8782). Windows PowerShell 5.1 keeps the text, which passes as it is.
+    if ($v -is [datetime]) {
+        $u = if ($v.Kind -eq [DateTimeKind]::Unspecified) { [datetime]::SpecifyKind($v, [DateTimeKind]::Utc) } else { $v.ToUniversalTime() }
+        return $u.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+    }
+    return [string]$v
+}
 $RegSeries = @()
 if (Test-Path $RegFile) {
     try {
@@ -73,7 +84,7 @@ if (Test-Path $RegFile) {
             # a port a fixed entry above already serves keeps that entry's page (w1114-cryptoev
             # banks off the crypto page on 8783)
             if (@($Dash | Where-Object { $_.Port -eq [int]$w.port }).Count) { continue }
-            $Dash += @{ Port = [int]$w.port; Dir = [string]$w.dir; GoLive = [string]$w.go_live; Series = ($all -join ',') }
+            $Dash += @{ Port = [int]$w.port; Dir = [string]$w.dir; GoLive = (ConvertTo-IsoUtc $w.go_live); Series = ($all -join ',') }
         }
     } catch { }
 }
