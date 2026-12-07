@@ -7,7 +7,13 @@ the bot and the list.
 
   python bait_watch.py [--since "YYYY-MM-DD HH:MM:SS"] [--update-state] [--json OUT]
 
-What counts, and how loud (wave_alert.py bait sends it):
+SINCE P5 (Jack 2026-12-06: "build p5 and 7"; "Bait-watch emails would shrink to one line in
+the daily digest, unless a loss limit trips") nothing below is sent: wave_alert.py bait keeps
+each new sign in run-logs/pvd-scan/bait_digest.jsonl and the 7am IMM digest gives the day one
+line ("Bait watch (wave markets)"). The loss limit is the pick-off watch's (pass 8): $25+ of
+wave-market losses still texts and emails at once. BAIT_ALERTS_EMAIL=1 sends them as below.
+
+What counts, and how loud (wave_alert.py bait sent it until P5):
   TEXT + email
     bait stop     the bot's bait-fingerprint stop fired: a taker of exactly our size took
                   our whole rung on a thin top our quote had jumped to (that side is out

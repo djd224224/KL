@@ -147,7 +147,8 @@ CUTOFF_GUARDS = ("closing", "cutoff_passed", "cutoff_extra")
 # the mid-move breaker guards rain and temperatures even with IMM_BREAKERS=0
 BREAKER_GUARDS = ("move_breaker", "fill_burst", "one_sided_breaker",
                   "breaker_cooldown")
-HALT_GUARDS = ("twk_halt", "yt2_halt", "ytw_halt", "astest_fill_pause", "yt2_fill_pause")
+HALT_GUARDS = ("twk_halt", "yt2_halt", "ytw_halt", "astest_fill_pause", "yt2_fill_pause",
+               "p5_halt")
 MANUAL_GUARDS = ("manual_yield", "manual_grace")
 SCAN_TRIP_GUARDS = ("scan_fill_tripwire", "scan_mid_tripwire", "scan_evicted")
 QUOTING_RULES = ("band_both_out", "cannot_qualify", "wide_spread",    # not risk
@@ -179,7 +180,7 @@ GUARD_LABELS = {
     "fill_burst": "fill burst", "one_sided_breaker": "one-sided",
     "twk_halt": "Trump weekly halt", "yt2_halt": "YouTube #2 halt",
     "ytw_halt": "YouTube weekly halt", "astest_fill_pause": "AS-test fill pause",
-    "yt2_fill_pause": "YouTube #2 fill pause"}
+    "yt2_fill_pause": "YouTube #2 fill pause", "p5_halt": "P5 series loss halt"}
 
 
 def _num(s) -> float:
@@ -200,7 +201,8 @@ def _empty_evidence(since: float, until: float) -> dict:
             "failsafe": [], "idle": [], "halt_file": [], "sweeps": [], "locks": {},
             "toxic": {"pickoffs": 0, "pick_markets": set(), "side_halts": [],
                       "event_halts": [], "idled_reward": 0.0, "read": False},
-            "guards": defaultdict(set), "guards_read": False}
+            "guards": defaultdict(set), "guards_read": False,
+            "bait": [], "defense_score": None}
 
 
 def scan_log_lines(lines, ev: dict) -> None:
@@ -410,7 +412,49 @@ def gather(status_dir: str, now_ts: float, window_secs: float = WINDOW_SECS) -> 
     # locks outlive the window: a position locked days ago still sits there
     for path in _day_files(status_dir, "comp_hedge", now_ts - LOCK_LOOKBACK_SECS, now_ts):
         scan_locks(_iter_jsonl(path), ev)
+    ev["bait"] = read_bait_digest(ev["since"], ev["until"])
+    ev["defense_score"] = read_defense_score(status_dir)
     return ev
+
+
+# P5 (Jack 2026-12-06: "build p5 and 7"). The bait watch's signs on wave markets come
+# here as ONE line instead of an email each (wave_alert.py bait keeps them in
+# BAIT_DIGEST; P5: "Bait-watch emails would shrink to one line in the daily digest,
+# unless a loss limit trips" -- the loss alert is the pick-off watch's, $25+). And the
+# weekly defense score (imm_defense_score.py, DEFENSE_SCORE_FILE in the bot's status
+# folder) shows its last read and any defense it switched to logging only.
+BAIT_DIGEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run-logs",
+                           "pvd-scan", "bait_digest.jsonl")
+DEFENSE_SCORE_FILE = "defense_score.json"
+BAIT_ORDER = ("bait stop", "swept 3x", "toxic halt", "swept 2x", "flash")
+
+
+def read_bait_digest(since: float, until: float, path: str = "") -> list:
+    """The bait signs kept in [since, until] (their "at", when the watch saw them)."""
+    out = []
+    try:
+        with open(path or BAIT_DIGEST, encoding="utf-8") as f:
+            for ln in f:
+                try:
+                    r = json.loads(ln)
+                    at = datetime.strptime(str(r.get("at", "")), "%Y-%m-%dT%H:%M:%SZ").replace(
+                        tzinfo=timezone.utc).timestamp()
+                except ValueError:
+                    continue
+                if since <= at <= until:
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def read_defense_score(status_dir: str):
+    try:
+        with open(os.path.join(status_dir, DEFENSE_SCORE_FILE), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 # ---- rows ----------------------------------------------------------------------
@@ -1185,6 +1229,38 @@ def guard_rows(ev: dict, ctx: dict, tz) -> list:
         rows.append(_row("GUARD", "Open-scan tripwires (fill / mid jump / drift)", "OFF",
                          "", "", "", "off: IMM_SCAN_FILL_HALT / MID_JUMP / DRIFT = 0",
                          short="open-scan tripwires"))
+
+    # P5: the bait watch's signs, one line (they used to be an email each)
+    bait = ev.get("bait") or []
+    kinds = defaultdict(int)
+    for b in bait:
+        kinds[b.get("kind") or "?"] += 1
+    n_mk = len({b.get("ticker") for b in bait})
+    parts = [f"{kinds[k]} {k}" for k in BAIT_ORDER if kinds.get(k)]
+    parts += [f"{v} {k}" for k, v in sorted(kinds.items()) if k not in BAIT_ORDER]
+    line = (f"{len(bait):,} sign{_s(len(bait))}{{usual}} on {n_mk:,} wave market{_s(n_mk)}: "
+            + ", ".join(parts) + "; losses alert at once through the pick-off watch ($25+)"
+            ) if bait else ""
+    rows.append(_row("GUARD", "Bait watch (wave markets)", "FIRED" if bait else "QUIET", "", "", "",
+                     line.replace("{usual}", "") or "no bait signs", title="Bait watch",
+                     short="bait watch", show=bool(bait), line=line, usual_key="bait",
+                     metric={"bait": len(bait)}, count=len(bait), unit="sign",
+                     detail=", ".join(parts)))
+
+    # P5: the weekly defense score -- its last read, and what it switched to logging only
+    sc = ev.get("defense_score")
+    if sc:
+        acts = sc.get("active") or []
+        try:
+            age_d = (ev["until"] - datetime.fromisoformat(str(sc.get("at", "")).replace(
+                "Z", "+00:00")).timestamp()) / 86400.0
+        except ValueError:
+            age_d = 99.0
+        line = str(sc.get("line") or "")
+        rows.append(_row("GUARD", "Defense score (weekly)", "FIRED" if acts else "QUIET", "", "", "",
+                         line or "no score yet", title="Defense score", short="defense score",
+                         show=bool(acts) or age_d < 1.5, line=line, metric={"defense_dry": len(acts)},
+                         count=len(acts), unit="defense", detail=line))
 
     # everything else the bot stood down, under its own name, so nothing is hidden
     named = set(GATE_GUARDS + BLACKOUT_GUARDS + LIVE_GUARDS + DEPTH_GUARDS + CUTOFF_GUARDS

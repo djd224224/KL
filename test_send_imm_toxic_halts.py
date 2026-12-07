@@ -395,5 +395,23 @@ class TestProfitPieces(unittest.TestCase):
                          [(41.0, 25.0), (38.0, 5.0), (38.0, 5.0), (60.0, 3.0)])
 
 
+class P5ClassNetTests(unittest.TestCase):
+    """P5 (Jack 2026-12-06: "build p5 and 7"): the stored day keeps the halts' net by
+    risk class, for the weekly defense score."""
+
+    def test_by_class_sums_to_the_day_net(self):
+        rows = [dict(ticker="KXRAINNYCM-26DEC-T4", net=-3.5, blocked=1.0, blocked_ct=10.0,
+                     forgone_eff=2.5, quotes=[("KXRAINNYCM-26DEC-T4", "bid")]),
+                dict(event="KXRAINCHIM-26DEC", net=-1.0, blocked=0.0, blocked_ct=0.0,
+                     forgone_eff=1.0, quotes=[("KXRAINCHIM-26DEC-T3", "ask")]),
+                dict(ticker="KXEURUSD-26DEC08-T1.17", net=2.0, blocked=-2.5, blocked_ct=5.0,
+                     forgone_eff=0.5, quotes=[("KXEURUSD-26DEC08-T1.17", "ask")]),
+                dict(ticker="KXUNPRICED-1", net=None, blocked=None, blocked_ct=0.0,
+                     forgone_eff=0.0, quotes=[])]
+        p = th.profit_totals(rows, [], True)
+        self.assertEqual(p["by_class"], {"live_price": 2.0, "weather": -4.5})
+        self.assertAlmostEqual(sum(p["by_class"].values()), p["halts_net"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -441,5 +441,20 @@ class TestHtml(unittest.TestCase):
         self.assertIsNone(al.return_value.send_message.call_args.kwargs["html"])
 
 
+class P5ClassNetTests(unittest.TestCase):
+    """P5 (Jack 2026-12-06: "build p5 and 7"): the stored day keeps the join wait's net
+    by risk class -- kept out + better fills - reward given up -- for the weekly score."""
+
+    def test_class_nets(self):
+        eps = [{"ticker": "KXRAINNYCM-26DEC-T4", "kept": 5.0, "better": 1.0, "cost": 0.5},
+               {"ticker": "KXRAINLAXM-26DEC-T2", "kept": -2.0, "cost": 0.25},
+               {"ticker": "KXGOODREADS-26DEC-X", "cost": 0.75}]
+        got = jw.class_nets(eps)
+        self.assertEqual(got["weather"], {"kept": 3.0, "better": 1.0, "cost": 0.75, "net": 3.25})
+        # the Goodreads wait's class comes from the series' Kalshi category (series_meta),
+        # which a sandbox may not have: whatever its class, it is its own row
+        self.assertEqual([v["net"] for c, v in got.items() if c != "weather"], [-0.75])
+
+
 if __name__ == "__main__":
     unittest.main()

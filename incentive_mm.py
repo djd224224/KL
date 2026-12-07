@@ -5081,12 +5081,97 @@ TOXIC_EXEMPT_WORDS = tuple(w.strip().upper() for w in os.environ.get(
     "IMM_TOXIC_EXEMPT", "MENTION").split(",") if w.strip())
 
 
+# ----------------------------------------------------------------------------
+# P5: DEFAULT DEFENSES PER RISK CLASS, SCORED WEEKLY (Jack 2026-12-06: "build p5 and 7";
+# P5: "Every new family would start with the standard set for its risk type: a join wait,
+# a side halt, a sweep breaker, and a loss halt sized to the family. ... A defense that
+# costs more than it saves would be narrowed or switched to logging only.").
+# imm_defense.py holds the classes, the standard sets, the registry and the overrides;
+# imm_defense_score.py is the weekly score. The bot's side:
+#  1. NEW SERIES. defense_registry.json (status folder) is seeded on the first cycle on
+#     or after P5_FROM with every series the bot knows then (positions, realized P&L,
+#     the selection, and fills in the last P5_SEED_FILL_DAYS days): those keep exactly
+#     what they have. A series first seen after it is NEW and runs on its class's
+#     standard set: every defense on, except the mention class's side halt and sweep
+#     breaker (Jack's IMM_TOXIC_EXEMPT / IMM_SWEEP_EXEMPT "MENTION", carried to a mention
+#     family whose ticker lacks the word).
+#  2. THE LOSS HALT SIZED TO THE SERIES. A new series' own fills on the 5am-CT roll day,
+#     marked to market (imm_defense.new_fill_pnl: carry from before the day never
+#     counts), at or under -max(P5_HALT_FLOOR, P5_HALT_FRAC x its average $ resting
+#     today -- both sides, all its markets, over the roll day's full cycles so far), at
+#     most P5_HALT_CAP, stand the series aside until the roll; positions ride. A series
+#     under a pilot budget (pilot_budget_key) keeps the pilot's. THE LEVEL is the
+#     replay's least costly (scratchpad replay 2026-12-06, roll days 10/15-12/05, 2,968
+#     series-days, every series): halts save trading losses (MEASURED) but stop every
+#     market of the series, and on the series' own reward estimates (MODELLED) no level
+#     beat doing nothing; max($50, 20% x $ resting) came closest, about +$2/day with an
+#     interval across zero, 54 trips in 52 days, biggest save $383. A tail stop, not an
+#     edge: Jack's call (IMM_P5_HALT_FRAC / _FLOOR / _CAP; IMM_P5_LOSS_HALT=0 off).
+#  3. THE WEEKLY SCORE'S OVERRIDES (defense_overrides.json): the toxic side halt or the
+#     join wait in logging only for a class, or for the book, until the action expires.
+# NOTHING CHANGES BEFORE P5_FROM: 2026-12-14 ET, after the ~12/13 first read of the
+# 12/06 release, so P5 does not muddy it. IMM_P5_FROM=off: never. One part off:
+# IMM_P5_CLASS_DEFAULTS=0, IMM_P5_LOSS_HALT=0, IMM_DEFENSE_OVERRIDES=0.
+try:
+    import imm_defense as _p5d
+except Exception:                                   # pragma: no cover -- P5 just stays off
+    _p5d = None
+P5_FROM = os.environ.get("IMM_P5_FROM", "2026-12-14").strip()
+P5_CLASS_DEFAULTS = os.environ.get("IMM_P5_CLASS_DEFAULTS", "1").strip() != "0"
+P5_LOSS_HALT = os.environ.get("IMM_P5_LOSS_HALT", "1").strip() != "0"
+P5_OVERRIDES = os.environ.get("IMM_DEFENSE_OVERRIDES", "1").strip() != "0"
+P5_HALT_FRAC = _env_float("IMM_P5_HALT_FRAC", 0.20)
+P5_HALT_FLOOR = _env_float("IMM_P5_HALT_FLOOR", 50.0)
+P5_HALT_CAP = _env_float("IMM_P5_HALT_CAP", 0.0)
+P5_SEED_FILL_DAYS = 30
+P5_OVERRIDES_RECHECK_SECS = 600.0
+# the bot's P5 view, refreshed each full cycle (Bot._p5_refresh); the exemption tests
+# below are module functions, so they read it here
+_P5: Dict[str, object] = {"on": False, "reg": {}, "ov": {}}
+
+
+def p5_from_ok(now_utc: datetime) -> bool:
+    """P5 is live: its module loaded and the ET date is on or after P5_FROM."""
+    if _p5d is None or not P5_FROM or P5_FROM.lower() in ("off", "0", "never", "no"):
+        return False
+    try:
+        start = date.fromisoformat(P5_FROM)
+    except ValueError:
+        return False
+    return now_utc.astimezone(ET).date() >= start
+
+
+def p5_new_series(series: str) -> bool:
+    """A series first seen after the registry's seed (P5 is live)."""
+    return bool(_P5["on"]) and _p5d is not None and _p5d.is_new(_P5["reg"], series)
+
+
+def p5_exempt(defense: str, series: str) -> bool:
+    """P5: `defense` is off for this series -- by its class's standard set (a NEW
+    series) or by the weekly score's logging-only override (every series of the class,
+    or the book). Never raises; off while P5 is not live."""
+    if not _P5["on"] or _p5d is None:
+        return False
+    try:
+        cls = _p5d.defense_class(series)
+        if P5_CLASS_DEFAULTS and p5_new_series(series) \
+                and _p5d.class_default(cls, defense) == "exempt":
+            return True
+        if P5_OVERRIDES and _p5d.override_mode(_P5["ov"], defense, cls) == "dry":
+            return True
+    except Exception:                               # noqa: BLE001
+        return False
+    return False
+
+
 def toxic_exempt(series: str) -> bool:
     # ... and an election night session (ENS_SERIES, 2026-11-03: no halting),
     # and a list entry's "no_halts" series (PVD_NO_HALT_SERIES, 2026-11-07)
+    # ... and P5: a new series' class standard set, the weekly score's override
     return (any(w in series for w in TOXIC_EXEMPT_WORDS)
             or series in globals().get("ENS_SERIES", ())
-            or series in globals().get("PVD_NO_HALT_SERIES", ()))
+            or series in globals().get("PVD_NO_HALT_SERIES", ())
+            or p5_exempt("toxic", series))
 
 
 # DROPPED MARKETS CARRY NO ORDERS (Jack 2026-09-07: "fine for market to get
@@ -5706,9 +5791,11 @@ SWEEP_HOLD_BY_PREFIX = _parse_hold_by_series(
 def sweep_exempt(series: str) -> bool:
     # ... and an election night session (ENS_SERIES, 2026-11-03: no halting),
     # and a list entry's "no_halts" series (PVD_NO_HALT_SERIES, 2026-11-07)
+    # ... and P5: a new series' class standard set (the mention class)
     return (any(w in series for w in SWEEP_EXEMPT_WORDS)
             or series in globals().get("ENS_SERIES", ())
-            or series in globals().get("PVD_NO_HALT_SERIES", ()))
+            or series in globals().get("PVD_NO_HALT_SERIES", ())
+            or p5_exempt("sweep", series))
 
 
 def tape_exempt(series: str) -> bool:
@@ -5718,7 +5805,8 @@ def tape_exempt(series: str) -> bool:
     and toxic halts stay off; mention words and an election night session stay
     exempt."""
     return (any(w in series for w in SWEEP_EXEMPT_WORDS)
-            or series in globals().get("ENS_SERIES", ()))
+            or series in globals().get("ENS_SERIES", ())
+            or p5_exempt("sweep", series))
 
 
 def sweep_linked_series(series: str) -> Tuple[str, ...]:
@@ -35662,6 +35750,10 @@ class BotState:
     twk_pnl_baseline: Dict[str, float] = field(default_factory=dict)   # NOT persisted
     twk_pnl_carry: Dict[str, float] = field(default_factory=dict)
     twk_pnl_today_last: Dict[str, float] = field(default_factory=dict)
+    # P5's loss halt sized to each new series (2026-12-06, see P5_FROM): series -> the
+    # roll day it tripped (persisted) / its new-fill P&L today (NOT persisted)
+    p5_halt_day: Dict[str, str] = field(default_factory=dict)
+    p5_pnl_today_last: Dict[str, float] = field(default_factory=dict)
     programmed: Set[str] = field(default_factory=set)   # markets with a LIVE incentive
     #   program at the last universe refresh — the no-rent freeze (Jack 2026-07-26,
     #   KXRT: "why still quoting when the rewards have expired") keys off this
@@ -36845,6 +36937,9 @@ class IncentiveMarketMaker:
 
         `pos_*`   inventory before and after, so a fill can be classified as
                   opening, adding or reducing without replaying the tape."""
+        # P5: a new series' own fills, for its loss halt -- first, so a failed row
+        # never hides one from it (never raises)
+        self._p5_note_fill(f, tkr, pos_before, px_cents)
         try:
             oid = str(f.get("order_id") or "")
             book_side = our_px = rem = left = coid = placed = src = None
@@ -37571,6 +37666,8 @@ class IncentiveMarketMaker:
             self.state.ytw_halt_day = str(data.get("ytw_halt_day") or "")
             self.state.twk_halt_day = {
                 str(k): str(v) for k, v in (data.get("twk_halt_day") or {}).items()}
+            self.state.p5_halt_day = {
+                str(k): str(v) for k, v in (data.get("p5_halt_day") or {}).items()}
             for _t in sorted(self.state.scan_book):
                 ensure_scan_override(series_of(_t))
             # MIGRATION (2026-08-04, first load after the paid-basis counters
@@ -38045,6 +38142,7 @@ class IncentiveMarketMaker:
                            "ytw_halt_day": self.state.ytw_halt_day,
                            "ytw_pnl_carry": round(self.state.ytw_pnl_today_last, 2),
                            "twk_halt_day": dict(self.state.twk_halt_day),
+                           "p5_halt_day": dict(self.state.p5_halt_day),
                            "twk_pnl_carry": {k: round(v, 2) for k, v in
                                              self.state.twk_pnl_today_last.items()},
                            # live-event depth halts (pruned with the same 7d
@@ -44991,7 +45089,7 @@ class IncentiveMarketMaker:
                 if ev is not None:
                     self._join_wait_note(t, side, ev, st, want, rest, float(room),
                                          held_s, now_ts)
-                if JOIN_WAIT_MODE == "on":
+                if JOIN_WAIT_MODE == "on" and not p5_exempt("join_wait", series_of(t)):
                     px = rest if side == "bid" else 100 - rest
                 out.append(px)
             except Exception as e:      # never costs the cycle: where it wants
@@ -45016,7 +45114,8 @@ class IncentiveMarketMaker:
         def yes(p: int) -> int:
             return p if side == "bid" else 100 - p
 
-        tag = "" if JOIN_WAIT_MODE == "on" else " (dry)"
+        tag = "" if (JOIN_WAIT_MODE == "on"
+                     and not p5_exempt("join_wait", series_of(t))) else " (dry)"
         if ev == "hold":
             anchor = min(join_wait_anchor(st, now_ts), rest)
             need = join_wait_needed_secs(room, want - anchor)
@@ -47013,6 +47112,218 @@ class IncentiveMarketMaker:
             return (f"{slug or 'a LoL'} match live {(now_ts - last) / 60:.0f}m ago "
                     f"(cooldown {LEAGUE_LIVE_COOLDOWN_MIN}m)")
         return ""
+
+    # ---- P5: new series, their loss halt, the weekly score's overrides ---------
+
+    def _p5_init(self) -> None:
+        if not hasattr(self, "_p5_fills"):
+            self._p5_reg: Optional[dict] = None
+            self._p5_day = ""
+            self._p5_fills: Dict[str, List[Tuple[str, float, float]]] = {}
+            self._p5_fill_ids: Set[str] = set()
+            # series -> [sum of its $ resting over the roll day's full cycles, cycles]
+            self._p5_size: Dict[str, List[float]] = {}
+            self._p5_ov_mtime: Optional[float] = None
+            self._p5_ov_checked = 0.0
+            self._p5_ov_sig = ""
+
+    def _p5_recent_fill_series(self, days: int, now_utc: datetime) -> Set[str]:
+        """The series of every fill in the last `days` UTC days' fills sinks."""
+        out: Set[str] = set()
+        for k in range(days + 1):
+            d = (now_utc - timedelta(days=k)).strftime("%Y-%m-%d")
+            try:
+                with open(os.path.join(STATUS_DIR, f"fills_{d}.jsonl"), encoding="utf-8") as fh:
+                    for ln in fh:
+                        i = ln.find('"series": "')
+                        if i >= 0:
+                            j = ln.find('"', i + 11)
+                            out.add(ln[i + 11:j])
+            except OSError:
+                continue
+        return {s for s in out if s}
+
+    def _p5_refresh(self, now_utc: datetime, now_ts: float) -> None:
+        """P5's view for this cycle: live or not, the registry (seeded once; a series
+        first selected after the seed is noted as new), and the overrides (re-read when
+        the file changes, and every P5_OVERRIDES_RECHECK_SECS so an action expires on
+        time). Never raises: a failure leaves P5 as it was."""
+        try:
+            self._p5_init()
+            if not p5_from_ok(now_utc):
+                _P5["on"] = False
+                return
+            today = now_utc.astimezone(ET).date().isoformat()
+            if self._p5_reg is None:
+                reg = _p5d.load_registry(STATUS_DIR)
+                if not reg:
+                    known = {series_of(t) for t in (set(self.pnl.pos) | set(self.pnl.realized)
+                                                    | set(self.state.selected))}
+                    known |= self._p5_recent_fill_series(P5_SEED_FILL_DAYS, now_utc)
+                    reg = _p5d.seed_registry(known, today)
+                    _p5d.save_registry(STATUS_DIR, reg)
+                    log(f"{self.tag} P5 live: registry seeded with {len(reg['series'])} series "
+                        f"(they keep their defenses as they are); a series first seen from "
+                        f"now runs on its risk class's standard set with a loss halt sized to it")
+                self._p5_reg = reg
+            reg = self._p5_reg
+            new = [s for s in sorted({series_of(t) for t in self.state.selected})
+                   if _p5d.note_series(reg, s, today)]
+            if new:
+                _p5d.save_registry(STATUS_DIR, reg)
+                if self._p5_day == _halt_day_key(now_utc):
+                    # fills a new series took before this cycle noted it (fill_id dedupes)
+                    _P5.update(on=True, reg=reg)
+                    self._p5_load_fills(now_utc)
+                for s in new:
+                    cls = reg["series"][s]["class"]
+                    ex = [d for d in ("toxic", "sweep") if _p5d.class_default(cls, d) == "exempt"]
+                    log(f"{self.tag} P5 new series {s} (class {cls}): its standard set"
+                        + (f", {' and '.join(ex)} exempt by class" if ex else "")
+                        + f"; loss halt max(${P5_HALT_FLOOR:g}, {P5_HALT_FRAC:.0%} x its average "
+                          f"$ resting today)"
+                        + (f", cap ${P5_HALT_CAP:g}" if P5_HALT_CAP > 0 else ""))
+            ov = _P5.get("ov") or {}
+            if P5_OVERRIDES:
+                path = os.path.join(STATUS_DIR, _p5d.OVERRIDES_FILE)
+                try:
+                    mt: Optional[float] = os.path.getmtime(path)
+                except OSError:
+                    mt = None
+                if mt != self._p5_ov_mtime or now_ts - self._p5_ov_checked >= P5_OVERRIDES_RECHECK_SECS:
+                    self._p5_ov_mtime, self._p5_ov_checked = mt, now_ts
+                    ov = _p5d.load_overrides(STATUS_DIR, now_ts) if mt is not None else {}
+                    sig = "; ".join(
+                        f"{d} {'all' if v.get('all') else ','.join(sorted(v['classes']))}"
+                        for d, v in sorted(ov.items()))
+                    if sig != self._p5_ov_sig:
+                        self._p5_ov_sig = sig
+                        log(f"{self.tag} P5 overrides (weekly defense score): "
+                            + (f"logging only -- {sig}" if sig else "none"))
+            else:
+                ov = {}
+            _P5.update(on=True, reg=reg, ov=ov)
+        except Exception as e:                       # noqa: BLE001
+            if not getattr(self, "_p5_err_logged", False):
+                self._p5_err_logged = True
+                log(f"{self.tag} ! P5 refresh failed ({e!r}); P5 left as it was (logged once)")
+
+    def _p5_roll_start(self, now_utc: datetime) -> datetime:
+        d = date.fromisoformat(_halt_day_key(now_utc))
+        return CT.localize(datetime(d.year, d.month, d.day, SUMMARY_HOUR_CT)).astimezone(timezone.utc)
+
+    def _p5_load_fills(self, now_utc: datetime) -> None:
+        """The roll day's fills of new series, from the fills sinks (a restart, or the
+        first cycle of a new roll day)."""
+        start = self._p5_roll_start(now_utc)
+        a = start.timestamp()
+        for d in sorted({start.strftime("%Y-%m-%d"), now_utc.strftime("%Y-%m-%d")}):
+            try:
+                with open(os.path.join(STATUS_DIR, f"fills_{d}.jsonl"), encoding="utf-8") as fh:
+                    for ln in fh:
+                        try:
+                            r = json.loads(ln)
+                        except ValueError:
+                            continue
+                        if float(r.get("ts") or 0.0) < a:
+                            continue
+                        self._p5_add_fill(r.get("fill_id"), str(r.get("ticker") or ""),
+                                          float(r.get("pos_before") or 0.0),
+                                          float(r.get("pos_after") or 0.0),
+                                          float(r.get("yes_price_cents") or 0.0))
+            except OSError:
+                continue
+
+    def _p5_add_fill(self, fid, tkr: str, pos_before: float, pos_after: float,
+                     px: float) -> None:
+        s = series_of(tkr)
+        if not tkr or not p5_new_series(s):
+            return
+        if fid:
+            if str(fid) in self._p5_fill_ids:
+                return
+            self._p5_fill_ids.add(str(fid))
+        n = pos_after - pos_before
+        if abs(n) > 1e-9:
+            self._p5_fills.setdefault(s, []).append((tkr, n, px))
+
+    def _p5_note_fill(self, f: dict, tkr: str, pos_before: float, px_cents: float) -> None:
+        """A fill as _log_fill sinks it: kept when its series is new (P5 live)."""
+        try:
+            self._p5_init()
+            if not _P5["on"] or not self._p5_day:
+                return
+            self._p5_add_fill(f.get("trade_id") or f.get("fill_id"), tkr, float(pos_before),
+                              float(self.pnl.pos.get(tkr, 0.0)), float(px_cents))
+        except Exception:                            # noqa: BLE001
+            pass
+
+    def _p5_loss_halts(self, now_utc: datetime, resting: List[dict], desired: list,
+                       fast_only: bool) -> list:
+        """P5's loss halt sized to each new series (see P5_FROM): judge each new
+        series' own fills today against its limit, trip once per roll day, and keep a
+        tripped series out of `desired`. Never raises."""
+        try:
+            self._p5_init()
+            roll = _halt_day_key(now_utc)
+            if self._p5_day != roll:
+                self._p5_day = roll
+                self._p5_fills, self._p5_fill_ids, self._p5_size = {}, set(), {}
+                self._p5_load_fills(now_utc)
+            if not fast_only:
+                # the size: each new series' $ resting, both sides, all its markets,
+                # averaged over the roll day's full cycles that had any (the replay's rest$)
+                cur: Dict[str, float] = {}
+                for o in resting:
+                    t = str(o.get("ticker", ""))
+                    s = series_of(t)
+                    if not p5_new_series(s):
+                        continue
+                    bp = order_yes_book_cents(o)
+                    if not bp:
+                        continue
+                    side, px = bp
+                    cur[s] = cur.get(s, 0.0) + order_remaining(o) * (
+                        px if side == "bid" else 100 - px) / 100.0
+                for s, usd in cur.items():
+                    acc = self._p5_size.setdefault(s, [0.0, 0.0])
+                    acc[0] += usd
+                    acc[1] += 1.0
+                for s, fl in sorted(self._p5_fills.items()):
+                    if not fl or pilot_budget_key(fl[0][0]) is not None:
+                        continue                     # a pilot's own budget rules it
+                    pnl = _p5d.new_fill_pnl(fl, self.state.last_mark)
+                    self.state.p5_pnl_today_last[s] = pnl
+                    acc = self._p5_size.get(s) or [0.0, 0.0]
+                    size = acc[0] / acc[1] if acc[1] else 0.0
+                    lim = _p5d.loss_limit(size, P5_HALT_FRAC, P5_HALT_FLOOR, P5_HALT_CAP)
+                    if pnl <= -lim and self.state.p5_halt_day.get(s) != roll:
+                        self.state.p5_halt_day[s] = roll
+                        ids = sorted({str(o.get("ticker", "")) for o in resting
+                                      if series_of(str(o.get("ticker", ""))) == s})
+                        n_cx = sum(self.cancel_market_orders(t, resting) for t in ids)
+                        self.alerter.alert(
+                            "p5_halt",
+                            f"P5 loss halt: new series {s} ({_p5d.defense_class(s)}) own fills "
+                            f"today ${pnl:+.2f} <= -${lim:,.0f} (max(${P5_HALT_FLOOR:g}, "
+                            f"{P5_HALT_FRAC:.0%} x ${size:,.0f} average resting today)"
+                            + (f", cap ${P5_HALT_CAP:g}" if P5_HALT_CAP > 0 else "")
+                            + f"); cancelled {n_cx} orders on {len(ids)} market(s) and stood "
+                            f"{s} aside until the {SUMMARY_HOUR_CT}am CT roll (positions ride)",
+                            key=f"p5_halt:{s}")
+                        self._save_persist()
+            halted = {s for s, d in self.state.p5_halt_day.items() if d == roll}
+            if halted:
+                desired = [q for q in desired if series_of(q.ticker) not in halted]
+            if len(self.state.p5_halt_day) > 500:
+                self.state.p5_halt_day = {s: d for s, d in self.state.p5_halt_day.items()
+                                          if d == roll}
+        except Exception as e:                       # noqa: BLE001
+            if not getattr(self, "_p5_halt_err_logged", False):
+                self._p5_halt_err_logged = True
+                log(f"{self.tag} ! P5 loss halt failed ({e!r}); nothing halted by it "
+                    f"(logged once)")
+        return desired
 
     def _twk_pnl(self, key: str) -> float:
         """One pilot budget's realized + mark-to-market (pilot_halt_key: a
@@ -50813,6 +51124,19 @@ class IncentiveMarketMaker:
                 self._gskip(t, "twk_halt", lambda: twk_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
                 continue
 
+            # P5 LOSS HALT (Jack 2026-12-06: "build p5 and 7", see P5_FROM): a new
+            # series whose own fills today lost its limit stands aside until the
+            # 5am-CT roll; positions ride. (Not _P5["on"]: a restart's first cycle reads
+            # the persisted halt before P5's refresh; IMM_P5_LOSS_HALT=0 lifts it.)
+            if self.state.p5_halt_day and P5_LOSS_HALT \
+                    and self.state.p5_halt_day.get(meta.series) == _halt_day_key(now_utc) \
+                    and p5_from_ok(now_utc):
+                self.cancel_market_orders(t, resting)
+                p5_in = {"pnl_today": round(self.state.p5_pnl_today_last.get(meta.series, 0.0), 2),
+                         "series": meta.series}
+                self._gskip(t, "p5_halt", lambda: p5_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
+                continue
+
             # TREASURY GATE (Jack 2026-10-01, see TREASURY_GATE_ENABLE; every
             # Treasury series since 2026-10-02, TREASURY_GATE_ALL): quoted
             # only against the live CNBC yield's fair; fails CLOSED without a
@@ -52951,6 +53275,14 @@ class IncentiveMarketMaker:
                         f"until the {SUMMARY_HOUR_CT}am CT roll (positions ride)",
                         key=f"twk_halt:{tw_s}")
                     self._save_persist()
+
+        # P5 (Jack 2026-12-06: "build p5 and 7", see P5_FROM): the registry of new
+        # series, the weekly score's overrides, and the loss halt sized to each new
+        # series -- nothing before P5_FROM
+        if not fast_only:
+            self._p5_refresh(now_utc, now_ts)
+        if _P5["on"] and P5_LOSS_HALT:
+            desired = self._p5_loss_halts(now_utc, resting, desired, fast_only)
 
         # TOXIC-FLOW SIDE HALT (Jack 2026-09-29, see TOXIC_HALT): judge the
         # fills that came due against this cycle's marks (quoted markets were

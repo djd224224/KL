@@ -381,5 +381,83 @@ class DarkAndRelightWordingTests(unittest.TestCase):
         self.assertFalse(wa.dark_msg(dict(r, alert=False))[4])
 
 
+class BaitDigestTests(unittest.TestCase):
+    """P5 (Jack 2026-12-06: "build p5 and 7"): bait notices go to the 7am digest's one
+    line, not an email each; BAIT_ALERTS_EMAIL=1 restores the email."""
+
+    def setUp(self):
+        import json
+        import os
+        import tempfile
+        self.json, self.os = json, os
+        self.dir = tempfile.mkdtemp(prefix="bait_digest_")
+        self.digest = os.path.join(self.dir, "bait_digest.jsonl")
+        self.bait = os.path.join(self.dir, "bait_watch_last.json")
+        items = [{"kind": "flash", "level": "email", "ts": "2026-12-06 20:00:00", "ticker": "KXA-1",
+                  "side": "bid", "times": 3, "first": "2026-12-06 19:10:00", "wave": "w1",
+                  "key": "flash|KXA-1|bid"},
+                 {"kind": "swept 3x", "level": "text", "ts": "2026-12-06 20:05:00", "ticker": "KXB-2",
+                  "side": "ask", "px": 41.0, "n": 300.0, "event": "KXB", "pulled": 4, "hold_min": 60,
+                  "trip": 3, "wave": "w1", "key": "sweep|KXB|2026-12-06 20:05:00"}]
+        with open(self.bait, "w", encoding="utf-8") as f:
+            json.dump({"new": items, "items": items, "text": True}, f)
+        self._old = (wa.BAIT_DIGEST, wa.send, os.environ.pop("BAIT_ALERTS_EMAIL", None))
+        wa.BAIT_DIGEST = self.digest
+        self.sent = []
+        wa.send = lambda *a, **k: self.sent.append(a) or 0
+
+    def tearDown(self):
+        wa.BAIT_DIGEST, wa.send, env = self._old
+        if env is None:
+            self.os.environ.pop("BAIT_ALERTS_EMAIL", None)
+        else:
+            self.os.environ["BAIT_ALERTS_EMAIL"] = env
+
+    def _main(self, *extra):
+        import contextlib
+        import io
+        import sys
+        old = sys.argv
+        sys.argv = ["wave_alert.py", "bait", "--bait", self.bait, *extra]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                return wa.main()
+        finally:
+            sys.argv = old
+
+    def _rows(self):
+        with open(self.digest, encoding="utf-8") as f:
+            return [self.json.loads(x) for x in f]
+
+    def test_send_keeps_the_signs_for_the_digest_and_sends_nothing(self):
+        self.assertEqual(self._main("--send"), 0)
+        self.assertEqual(self.sent, [])                      # no email, no text -- the swept 3x too
+        rows = self._rows()
+        self.assertEqual([r["kind"] for r in rows], ["flash", "swept 3x"])
+        self.assertTrue(all("at" in r and "key" not in r for r in rows))
+
+    def test_without_send_nothing_is_kept(self):
+        self.assertEqual(self._main(), 0)
+        self.assertFalse(self.os.path.exists(self.digest))
+
+    def test_bait_alerts_email_sends_as_before(self):
+        self.os.environ["BAIT_ALERTS_EMAIL"] = "1"
+        self._main("--send")
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0][3])                     # the swept 3x still texts
+        self.assertFalse(self.os.path.exists(self.digest))
+
+    def test_the_digest_keeps_30_days(self):
+        from datetime import datetime, timezone
+        with open(self.digest, "w", encoding="utf-8") as f:
+            f.write(self.json.dumps({"kind": "flash", "at": "2026-10-01T00:00:00Z"}) + "\n")
+            f.write(self.json.dumps({"kind": "flash", "at": "2026-12-01T00:00:00Z"}) + "\n")
+            f.write("not json\n")
+        n = wa.record_bait_digest({"new": [{"kind": "flash", "key": "k"}]}, self.digest,
+                                  now=datetime(2026, 12, 6, 21, 0, tzinfo=timezone.utc))
+        self.assertEqual(n, 1)
+        self.assertEqual([r["at"] for r in self._rows()], ["2026-12-01T00:00:00Z", "2026-12-06T21:00:00Z"])
+
+
 if __name__ == "__main__":
     unittest.main()

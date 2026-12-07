@@ -546,7 +546,29 @@ def profit_totals(halt_rows: list, picks: list, ok: bool) -> dict:
         picks_5m=round(sum(p["usd5"] for p in matched), 4),
         n_marked=len(marked), picks_now=round(sum(p["now"] for p in marked), 4),
         n_exempt=len(ex), exempt_now=round(sum(p["now"] for p in ex), 4),
+        by_class=class_nets(priced),
         marked_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+
+def class_nets(priced: list) -> dict:
+    """The halts' net by P5 risk class (Jack 2026-12-06: "build p5 and 7"), so the
+    weekly defense score (imm_defense_score.py) can narrow the side halt to the
+    classes where it costs instead of switching it off everywhere. A side halt
+    counts under its market's series, an event halt under its event's."""
+    out = defaultdict(float)
+    for r in priced:
+        out[_defense_class(r.get("ticker") or r.get("event") or "")] += float(r["net"])
+    return {c: round(v, 4) for c, v in sorted(out.items())}
+
+
+def _defense_class(ticker: str) -> str:
+    """The P5 risk class of a market's series (imm_defense.defense_class); "other"
+    when it cannot be read -- a class never costs the email."""
+    try:
+        import imm_defense
+        return imm_defense.defense_class(str(ticker or "").split("-")[0])
+    except Exception:
+        return "other"
 
 
 # ---- the 7-day line -----------------------------------------------------------------

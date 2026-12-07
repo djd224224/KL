@@ -11645,3 +11645,52 @@ Jack: "fix the other 29 scripts' logs too".
   - A relative path, and a native pipe that keeps its exit code.
   - Each script's own log function: Write-RLog, Write-WdLog, the Log functions, Log-Line, Write-Log, Write-GuardLog, Say.
   - Every case runs under Windows PowerShell and again under pwsh 7.
+
+### 2026-12-06 — P5: a new series starts on its risk class's defenses, with a loss halt sized to it; a weekly defense score; bait watch into the digest
+
+Jack 2026-12-06: "build p5 and 7". P5 as the 12/03 intervention study put it: "Every new family would start with the standard set for its risk type: a join wait, a side halt, a sweep breaker, and a loss halt sized to the family. Once a week, each defense would be scored by comparing live results with a replay run without it. A defense that costs more than it saves would be narrowed or switched to logging only. Bait-watch emails would shrink to one line in the daily digest, unless a loss limit trips."
+
+- **Live from `IMM_P5_FROM`, 2026-12-14 ET.** That is after the ~12/13 first read of the 12/06 release, so P5 does not muddy it. Before that date the bot changes nothing; `IMM_P5_FROM=off` never turns it on.
+- **Risk classes** (`imm_defense.defense_class`, from the dashboard's family, `imm_dashboard.family_of`): mention, live_price (FX, metals, crypto, index and yield ladders), weather, data_print, politics, sports_awards, other.
+- **New series:**
+  - `defense_registry.json` in the status folder is seeded on the first cycle on or after P5_FROM. It holds every series the bot knows then: positions, realized P&L, the selection, and fills in the last 30 days. Those series keep exactly the defenses they have.
+  - A series first selected after the seed is NEW. It runs on its class's standard set: the join wait, the toxic side halt, the sweep breaker (and tape trigger), and the loss halt.
+  - The mention class is the exception: its side halt and sweep breaker are exempt. These are Jack's MENTION word exemptions, carried by class to a mention family whose ticker lacks the word.
+- **The loss halt** (`_p5_loss_halts`; guard and alert `p5_halt`):
+  - **What it measures:** a new series' own fills on the 5am-CT roll day, marked to market (`imm_defense.new_fill_pnl`). Carry from before the day never counts. A ticker the bot has not marked yet is marked at its own last fill.
+  - **When it trips:** at or under -max(`IMM_P5_HALT_FLOOR` $50, `IMM_P5_HALT_FRAC` 20% x the series' average $ resting today). Resting counts both sides and all its markets, averaged over the roll day's full cycles. `IMM_P5_HALT_CAP` caps it (none by default).
+  - **What it does:** cancels the series' orders and stands it aside until the roll; positions ride. It trips once a roll day.
+  - The trip persists in `p5_halt_day`, so a restart's first cycle keeps the series aside.
+  - A series under a pilot budget keeps the pilot's.
+- **The level is the replay's best**, but that replay found no edge. It ran 27 rules and doing nothing on roll days 10/15-12/05, 2,968 series-days, every series.
+  - Halts save trading losses (MEASURED), but a halt stops every market of the series.
+  - On each series' own reward estimate (MODELLED), max($50, 20% x its $ resting) was best: about +$2/day, with an interval across zero. It made 54 trips in 52 days; its biggest save was $383.
+  - The other 26 ranged from break-even to -$73/day.
+  - New series gained no more from a halt than old ones.
+  - So it is a tail stop, not an edge, and the level is Jack's call.
+- **The weekly score** (`imm_defense_score.py`; task "KL imm defense-score", Sundays 09:30, registered by register_imm_defense_score.ps1):
+  - **What it reads:** the daily nets that the toxic halt, join wait and lone-ref reports already store, each their own replay without the defense. The toxic halt and the join wait also keep them by class.
+  - **When it acts:** for a defense that is on, when over 14 ET days (7 at least) the net is under -$50, the last 7 days are under 0, and the net without its worst day is under -$50.
+  - **What it does:** the defense goes to logging only for 28 days, book-wide when the whole defense fails the test, else per failing class. The action is renewed weekly while the test fires, otherwise it expires.
+  - It writes `defense_overrides.json`. The bot re-reads it when it changes and every 10 min.
+  - It acts only on the toxic halt and the join wait. It never touches a tail defense or a mode Jack set. The lone-ref guard, dry by Jack since 10/22, is scored and shown only.
+  - **Replay, 10/18-12/06:** it fires only on the lone-ref guard (10/25, 11/15). Without the worst-day clause it would also have fired on the toxic halt (10/25, 11/01) and switched the join wait off on 11/15; the join wait then saved +$142 in the week of 11/30.
+  - **Writes:** `defense_score.json` (the digest's line) and `defense_score_log.jsonl`. It emails only when an action starts.
+- **Bait watch:** `wave_alert.py bait` no longer emails; `BAIT_ALERTS_EMAIL=1` turns the emails back on.
+  - Each new sign goes to `run-logs/pvd-scan/bait_digest.jsonl`, kept 30 days.
+  - The 7am digest gives the day one line.
+  - Losses still alert at once through the pick-off watch (pass 8, $25+).
+- **The 7am digest** (imm_risk_controls) gains the rows "Bait watch (wave markets)" and "Defense score (weekly)", and "P5 series loss halt" among the halts.
+- **Tests:**
+  - test_incentive_mm: `TestP5Defenses` (11) and the guard count (69).
+  - test_imm_defense and test_imm_defense_score.
+  - The P5 cases in test_wave_alert, test_imm_risk_controls, test_send_imm_toxic_halts and test_send_join_wait_report.
+  - The suite pins P5 off, because P5_FROM is a dated code default.
+- **Off:**
+  - Everything: `IMM_P5_FROM=off`.
+  - One part each: `IMM_P5_CLASS_DEFAULTS=0`, `IMM_P5_LOSS_HALT=0` (it also lifts a standing halt), `IMM_DEFENSE_OVERRIDES=0`.
+  - The score reports only while `defense_score_off.txt` is in the status folder.
+  - Bot env changes take a task-level restart.
+- **What it does not do:**
+  - It never changes an existing series' defenses. Only the weekly score's overrides touch them, and only to put an edge defense into logging only.
+  - The replay did not test a size cut instead of a stop, or a stop on adverse selection instead of P&L.

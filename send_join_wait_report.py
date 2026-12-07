@@ -403,6 +403,34 @@ def better_fills(eps: list, fills: list) -> dict:
     return res
 
 
+def class_nets(eps: list) -> dict:
+    """The day's net by P5 risk class (Jack 2026-12-06: "build p5 and 7"): each class's
+    kept out, better fills and reward given up, and their net, so the weekly defense
+    score (imm_defense_score.py) can narrow the join wait to the classes where it
+    costs instead of switching it off everywhere."""
+    out = {}
+    for e in eps:
+        v = out.setdefault(_defense_class(e["ticker"]), {"kept": 0.0, "better": 0.0, "cost": 0.0})
+        v["kept"] += float(e.get("kept") or 0.0)
+        v["better"] += float(e.get("better") or 0.0)
+        v["cost"] += float(e.get("cost") or 0.0)
+    for v in out.values():
+        v["net"] = v["kept"] + v["better"] - v["cost"]
+        for k in list(v):
+            v[k] = round(v[k], 4)
+    return dict(sorted(out.items()))
+
+
+def _defense_class(ticker: str) -> str:
+    """The P5 risk class of a market's series (imm_defense.defense_class); "other"
+    when it cannot be read -- a class never costs the email."""
+    try:
+        import imm_defense
+        return imm_defense.defense_class(str(ticker or "").split("-")[0])
+    except Exception:
+        return "other"
+
+
 # ---- the report ------------------------------------------------------------------
 
 def load_store() -> dict:
@@ -445,6 +473,14 @@ def rescore_cut_short(store: dict, skip_day: str, now: datetime) -> list:
                      kept_contracts=kept["contracts"], tape_read=True, tape_done=True,
                      rescored=now.isoformat())
             v["net"] = v["saved"] + v.get("better", 0.0) - v.get("cost", 0.0)
+            if isinstance(v.get("by_class"), dict):
+                # the re-read replaces each class's kept out; its reward and better
+                # fills stay as stored, as the day's do
+                new_kept = {c: x["kept"] for c, x in class_nets(eps).items()}
+                for c in set(v["by_class"]) | set(new_kept):
+                    x = v["by_class"].setdefault(c, {"kept": 0.0, "better": 0.0, "cost": 0.0})
+                    x["kept"] = new_kept.get(c, 0.0)
+                    x["net"] = round(x["kept"] + x.get("better", 0.0) - x.get("cost", 0.0), 4)
         log(f"join-wait report: re-read {k}'s public trades "
             f"({'finished' if kept['done'] else 'cut short again; kept as stored'}): "
             f"net {money(old)} -> {money(v['net'])}")
@@ -536,6 +572,7 @@ def build_report(day, with_tape: bool = True, now=None, rows=None, rescore: bool
              better=better["usd"], better_fills=better["fills"],
              tape_done=kept["done"], tape_read=bool(with_tape))
     d["net"] = d["saved"] + d["better"] - d["cost"]
+    d["by_class"] = class_nets(eps)
     store = load_store()
     rescored = rescore_cut_short(store, d["day"], now) if (with_tape and rescore) else []
     store[d["day"]] = d

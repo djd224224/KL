@@ -26,6 +26,10 @@ it now runs this, so every alert reads the same:
     # wave's relight (texted when its preflight now FAILs)
     python wave_alert.py upcoming --upcoming run-logs/pvd-scan/wave_upcoming_last.json [--send]
 
+    # bait signs (bait_watch.py --json): since P5 (12/06) --send keeps them for the 7am IMM
+    # digest's one line instead of an email each (BAIT_ALERTS_EMAIL=1: email as before)
+    python wave_alert.py bait --bait run-logs/pvd-scan/bait_watch_last.json [--send]
+
 Without --send it prints TEXT, PUSH, SUBJECT and BODY. With --send it texts
 (sms_alert.py, capped; only for a live / not-live wave, a NEW shape held for your
 call -- Jack 2026-11-14: "for upcoming new shapes, notify me and it's my call so dont
@@ -650,6 +654,52 @@ def dark_msg(r: dict):
 
 ALERTS_LOG = os.path.join(HERE, "run-logs", "pvd-scan", "alerts_sent.jsonl")
 
+# BAIT NOTICES GO TO THE DIGEST (P5; Jack 2026-12-06: "build p5 and 7", P5: "Bait-watch
+# emails would shrink to one line in the daily digest, unless a loss limit trips"). With
+# --send a bait notice is no longer emailed or texted: each new sign is kept in
+# BAIT_DIGEST and the 7am IMM digest (send_imm_digest.py, its risk-controls block,
+# imm_risk_controls "Bait watch") gives the day one line. The loss limit is the pick-off
+# watch's (the wave task's pass 8, run just before the bait watch's pass 10): $25+ of
+# wave-market losses in 24 h still texts and emails at once. Why: 192 of the 336 wave
+# alerts 11/08-12/06 were bait notices, 176 of them flash only, 1 texted; most only said
+# a defense had acted. BAIT_ALERTS_EMAIL=1 sends them as before.
+BAIT_DIGEST = os.path.join(HERE, "run-logs", "pvd-scan", "bait_digest.jsonl")
+BAIT_DIGEST_KEEP_DAYS = 30
+
+
+def bait_email_on() -> bool:
+    return os.environ.get("BAIT_ALERTS_EMAIL", "").strip() == "1"
+
+
+def record_bait_digest(r: dict, path: str = "", now: datetime = None) -> int:
+    """Keep the run's new bait signs (bait_watch.py --json "new") for the digest's one
+    line, one row each with the time kept ("at"); rows older than BAIT_DIGEST_KEEP_DAYS
+    go. Returns the rows added."""
+    path = path or BAIT_DIGEST
+    now = now or datetime.now(timezone.utc)
+    at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    cut = (now - timedelta(days=BAIT_DIGEST_KEEP_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    new = [dict({k: v for k, v in it.items() if k != "key"}, at=at) for it in (r.get("new") or [])]
+    keep = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for ln in fh:
+                try:
+                    row = json.loads(ln)
+                except ValueError:
+                    continue
+                if str(row.get("at", "")) >= cut:
+                    keep.append(row)
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for row in keep + new:
+            fh.write(json.dumps(row) + "\n")
+    os.replace(tmp, path)
+    return len(new)
+
 
 def bait_line(it: dict) -> str:
     """One bait-watch item in plain words (bait_watch.py)."""
@@ -1034,7 +1084,8 @@ def main() -> int:
     elif a.kind == "dark":
         text, push, subject, body, do_text = dark_msg(load(a.dark))
     elif a.kind == "bait":
-        text, push, subject, body, do_text = bait_msg(load(a.bait))
+        bait_r = load(a.bait)
+        text, push, subject, body, do_text = bait_msg(bait_r)
     elif a.kind == "upcoming":
         text, push, subject, body, do_text = upcoming_msg(load(a.upcoming), fetch_titles=not a.no_titles)
     else:
@@ -1046,6 +1097,12 @@ def main() -> int:
     print("\nSUBJECT:\n" + subject)
     print("\nBODY:\n" + body)
     if a.send:
+        if a.kind == "bait" and not bait_email_on():
+            n = record_bait_digest(bait_r)
+            print(f"\n--- not sent (P5): {n} new bait sign(s) kept for the 7am IMM digest's one line "
+                  f"({BAIT_DIGEST}); losses alert through the pick-off watch. "
+                  f"BAIT_ALERTS_EMAIL=1 emails them.")
+            return 0
         print("\n--- sending ---")
         return send(text, subject, body, do_text)
     return 0

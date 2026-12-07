@@ -65,6 +65,12 @@ imm.HOUR_SIZE_MULT_FROM = None
 imm.EARNINGS_SIZE_MULT_NEXT = 0.0
 imm.EARNINGS_SIZE_MULT_FROM = None
 imm.EARNINGS_SIZE_MULT_FROM_TS = None
+# ...and P5 (2026-12-06), live from IMM_P5_FROM (2026-12-14 ET): from that day
+# every cycle would seed a defense registry and give each series a later test
+# adds its risk class's set and the loss halt. TestP5Defenses arms it and
+# checks the code default.
+_P5_FROM_CODE_DEFAULT = imm.P5_FROM
+imm.P5_FROM = "off"
 # ...and the two dated code defaults of 2026-10-05: the evening window (an
 # hour-of-day size change on every real-clock cycle from 10/5) and the yield
 # size mode (a per-market size change). TestEveningWindow and
@@ -31057,7 +31063,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # + a hand stop (MARKET_STOP_FILE, 2026-12-03)
         # + legislation's election week (LAWMAKING_ELECTION_DARK, 2026-12-04)
         # + a weekend weekly event before its weekend (WEEKEND_WEEKLY, 2026-12-05)
-        self.assertEqual(len(conts), 68)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # + a new series' P5 loss halt (P5_FROM, 2026-12-06)
+        self.assertEqual(len(conts), 69)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 
@@ -58524,3 +58531,315 @@ class TestEndorsementBlock(unittest.TestCase):
         with mock.patch.object(imm, "ENDORSE_BLOCK", False):
             self.assertFalse(imm.endorsement_series("KXMACRONENDORSE27"))
             self.assertFalse(imm.endorsement_title("Politics", "Will Trump endorse Netanyahu?"))
+
+
+class TestP5Defenses(unittest.TestCase):
+    """P5 (Jack 2026-12-06: "build p5 and 7"): a series first seen after the
+    registry's seed runs on its risk class's standard set, with a loss halt sized
+    to it, and the weekly score's overrides put an edge defense in logging only.
+    Nothing before IMM_P5_FROM, a dated code default the suite pins off (top of
+    this module); these tests arm it on a date long past, in a status folder of
+    their own."""
+
+    NEW = "KXPFIVE-99DEC31-A"
+    GOOD = "KXGOOD-99DEC31-A"
+    NOW = datetime(2026, 12, 15, 18, 0, tzinfo=timezone.utc)     # 12:00 CST, roll day 12/15
+
+    def setUp(self):
+        _clean_persist()
+        self.sd = tempfile.mkdtemp(prefix="p5_bot_")
+        self.enterContext(mock.patch.object(imm, "STATUS_DIR", self.sd))
+        self.enterContext(mock.patch.object(imm, "P5_FROM", "2000-01-01"))
+        self.enterContext(mock.patch.dict(imm._P5, {"on": False, "reg": {}, "ov": {}}))
+        self.D = imm._p5d
+
+    def tearDown(self):
+        _clean_persist()
+
+    def _seed(self, *series):
+        self.D.save_registry(self.sd, self.D.seed_registry(series, "2000-01-01"))
+
+    def _reg_new(self):
+        reg = self.D.seed_registry([self.GOOD.split("-")[0]], "2000-01-01")
+        self.D.note_series(reg, "KXPFIVE", "2026-12-15")
+        return reg
+
+    def _bot(self, new=True):
+        client = FakeClient()
+        if new:
+            self._add(client)
+        return IncentiveMarketMaker(client=client, live=False)
+
+    def _add(self, client):
+        client.programs.append(dict(client.programs[0], market_ticker=self.NEW))
+        client.markets[self.NEW] = dict(client.markets[self.GOOD], ticker=self.NEW,
+                                        event_ticker=self.NEW.rsplit("-", 1)[0])
+        client.books[self.NEW] = client.books[self.GOOD]
+
+    @staticmethod
+    def _sides(bot, t):
+        return {o["book_side"] for o in bot.state.sim_orders.values() if o["ticker"] == t}
+
+    @staticmethod
+    def _today_et():
+        return datetime.now(timezone.utc).astimezone(imm.ET).date().isoformat()
+
+    def test_off_until_its_date(self):
+        self.assertEqual(_P5_FROM_CODE_DEFAULT, "2026-12-14")
+        # the ET date decides: 00:00 ET 12/14 is 05:00Z
+        with mock.patch.object(imm, "P5_FROM", "2026-12-14"):
+            self.assertFalse(imm.p5_from_ok(datetime(2026, 12, 14, 4, 59, tzinfo=timezone.utc)))
+            self.assertTrue(imm.p5_from_ok(datetime(2026, 12, 14, 5, 0, tzinfo=timezone.utc)))
+        for off in ("off", "", "0", "never", "not-a-date"):
+            with mock.patch.object(imm, "P5_FROM", off):
+                self.assertFalse(imm.p5_from_ok(self.NOW), off)
+        # before its date a cycle does nothing: no registry, nothing new
+        with mock.patch.object(imm, "P5_FROM", "2999-01-01"):
+            bot = self._bot()
+            bot.run_cycle()
+            self.assertFalse(imm._P5["on"])
+            self.assertFalse(os.path.exists(os.path.join(self.sd, self.D.REGISTRY_FILE)))
+            self.assertFalse(imm.p5_new_series("KXPFIVE"))
+            self.assertTrue(self._sides(bot, self.NEW))
+            self.assertEqual(bot.state.p5_halt_day, {})
+
+    def test_the_seed_keeps_every_known_series_as_it_is(self):
+        # quoted, or filled in the last 30 days: existing, whatever comes later
+        with open(os.path.join(self.sd, f"fills_{datetime.now(timezone.utc):%Y-%m-%d}.jsonl"),
+                  "w", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.time() - 60, "ticker": "KXOLDFILL-99DEC31-A",
+                                "series": "KXOLDFILL"}) + "\n")
+        bot = self._bot()
+        before = self._today_et()
+        bot.run_cycle()
+        self.assertTrue(imm._P5["on"])
+        reg = self.D.load_registry(self.sd)
+        self.assertIn(reg["seeded"], {before, self._today_et()})
+        for s in ("KXGOOD", "KXPFIVE", "KXOLDFILL"):
+            self.assertEqual(reg["series"].get(s, {}).get("first"), "seed", s)
+            self.assertFalse(imm.p5_new_series(s), s)
+        # a restart reads the registry; it never seeds again
+        imm._P5.update(on=False, reg={}, ov={})
+        self.D.save_registry(self.sd, dict(reg, seeded="2000-01-01"))
+        IncentiveMarketMaker(client=bot.client, live=False).run_cycle()
+        self.assertEqual(self.D.load_registry(self.sd)["seeded"], "2000-01-01")
+
+    def test_a_series_first_seen_after_the_seed_is_new(self):
+        self._seed("KXGOOD")
+        bot = self._bot()
+        before = self._today_et()
+        bot.run_cycle()
+        reg = self.D.load_registry(self.sd)
+        self.assertEqual(reg["seeded"], "2000-01-01")
+        self.assertIn(reg["series"]["KXPFIVE"]["first"], {before, self._today_et()})
+        self.assertTrue(imm.p5_new_series("KXPFIVE"))
+        self.assertFalse(imm.p5_new_series("KXGOOD"))
+        first = reg["series"]["KXPFIVE"]["first"]
+        # a restart keeps it new, with its first day
+        imm._P5.update(on=False, reg={}, ov={})
+        IncentiveMarketMaker(client=bot.client, live=False).run_cycle()
+        self.assertTrue(imm.p5_new_series("KXPFIVE"))
+        self.assertEqual(self.D.load_registry(self.sd)["series"]["KXPFIVE"]["first"], first)
+
+    def test_a_new_series_fills_before_it_was_noted_still_count(self):
+        # it can fill in the cycle that first quotes it, before P5 notes it: the
+        # roll day's fills are read again from the sink when it is noted
+        self._seed("KXGOOD")
+        bot = self._bot(new=False)
+        bot.run_cycle()
+        self.assertEqual(bot._p5_fills, {})
+        with open(os.path.join(self.sd, f"fills_{datetime.now(timezone.utc):%Y-%m-%d}.jsonl"),
+                  "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.time() - 1, "fill_id": "early", "ticker": self.NEW,
+                                "series": "KXPFIVE", "pos_before": 0.0, "pos_after": 40.0,
+                                "yes_price_cents": 51.0}) + "\n")
+        self._add(bot.client)
+        bot.state.universe_at = 0.0
+        bot.run_cycle()
+        self.assertTrue(imm.p5_new_series("KXPFIVE"))
+        self.assertEqual(bot._p5_fills.get("KXPFIVE"), [(self.NEW, 40.0, 51.0)])
+
+    def test_class_sets_and_the_weekly_overrides(self):
+        cls = {"KXOLDTALK": "mention", "KXOLDWX": "weather",
+               "KXNEWTALK": "mention", "KXNEWWX": "weather"}
+        self.enterContext(mock.patch.object(self.D, "defense_class",
+                                            lambda s: cls.get(s, "other")))
+        reg = self.D.seed_registry(["KXOLDTALK", "KXOLDWX"], "2026-12-14")
+        self.D.note_series(reg, "KXNEWTALK", "2026-12-15")
+        self.D.note_series(reg, "KXNEWWX", "2026-12-15")
+        imm._P5.update(on=True, reg=reg, ov={})
+        # a new mention-class series: side halt and sweep breaker exempt by class
+        # (Jack's MENTION word exemptions, carried to a ticker without the word)
+        self.assertTrue(imm.toxic_exempt("KXNEWTALK"))
+        self.assertTrue(imm.sweep_exempt("KXNEWTALK"))
+        self.assertTrue(imm.tape_exempt("KXNEWTALK"))
+        self.assertFalse(imm.p5_exempt("join_wait", "KXNEWTALK"))
+        # an existing series keeps exactly what it had; a new weather series: all on
+        for s in ("KXOLDTALK", "KXOLDWX", "KXNEWWX"):
+            self.assertFalse(imm.toxic_exempt(s), s)
+            self.assertFalse(imm.sweep_exempt(s), s)
+        # the weekly score's override: the side halt in logging only for weather,
+        # existing and new alike; never a tail defense
+        until = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+        imm._P5["ov"] = {"toxic": {"all": None, "classes": {
+            "weather": {"mode": "dry", "until": until}}}}
+        self.assertTrue(imm.toxic_exempt("KXOLDWX"))
+        self.assertTrue(imm.toxic_exempt("KXNEWWX"))
+        self.assertFalse(imm.toxic_exempt("KXOLDTALK"))
+        self.assertFalse(imm.sweep_exempt("KXOLDWX"))
+        # the kill switches, and P5 not live
+        with mock.patch.object(imm, "P5_OVERRIDES", False):
+            self.assertFalse(imm.toxic_exempt("KXOLDWX"))
+        with mock.patch.object(imm, "P5_CLASS_DEFAULTS", False):
+            self.assertFalse(imm.toxic_exempt("KXNEWTALK"))
+        imm._P5["on"] = False
+        self.assertFalse(imm.toxic_exempt("KXNEWTALK"))
+        self.assertFalse(imm.toxic_exempt("KXOLDWX"))
+
+    def test_the_bot_reads_the_overrides_file_and_its_expiry(self):
+        self._seed("KXGOOD")
+        self.enterContext(mock.patch.object(self.D, "defense_class", lambda s: "weather"))
+        until = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        with open(os.path.join(self.sd, self.D.OVERRIDES_FILE), "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "defenses": {"toxic": {"all": None, "classes": {
+                "weather": {"mode": "dry", "until": until}}}}}, f)
+        bot = self._bot(new=False)
+        bot.run_cycle()
+        self.assertTrue(imm.toxic_exempt("KXGOOD"))
+        # past its expiry (re-read on the clock): the side halt is back on
+        bot._p5_refresh(datetime.now(timezone.utc), time.time() + 2 * 3600)
+        self.assertFalse(imm.toxic_exempt("KXGOOD"))
+        # IMM_DEFENSE_OVERRIDES=0: the file is not read
+        with mock.patch.object(imm, "P5_OVERRIDES", False):
+            bot._p5_refresh(datetime.now(timezone.utc), time.time())
+            self.assertEqual(imm._P5["ov"], {})
+
+    def test_the_loss_halt_stands_a_new_series_aside_until_the_roll(self):
+        self._seed("KXGOOD")
+        bot = self._bot()
+        bot.run_cycle()
+        quoted = self._sides(bot, self.GOOD)
+        self.assertTrue(quoted)
+        self.assertEqual(self._sides(bot, self.NEW), quoted)
+        # a new-series fill far through its mark: bought 1,000 at 99c
+        bot.pnl.pos[self.NEW] = 1000.0
+        bot._p5_note_fill({"trade_id": "p5-1"}, self.NEW, 0.0, 99.0)
+        bot.run_cycle()
+        roll = imm._halt_day_key(datetime.now(timezone.utc))
+        self.assertEqual(bot.state.p5_halt_day.get("KXPFIVE"), roll)
+        self.assertLess(bot.state.p5_pnl_today_last["KXPFIVE"], -imm.P5_HALT_FLOOR)
+        self.assertNotIn("KXGOOD", bot.state.p5_halt_day)            # an existing series: never
+        self.assertEqual(self._sides(bot, self.NEW), set())
+        self.assertEqual(self._sides(bot, self.GOOD), quoted)
+        self.assertEqual(bot.state.halted_until, 0.0)                # the book untouched
+        self.assertEqual([c for c, _m in bot.alerter.today].count("p5_halt"), 1)
+        # once a roll day
+        bot.run_cycle()
+        self.assertEqual([c for c, _m in bot.alerter.today].count("p5_halt"), 1)
+        self.assertEqual(self._sides(bot, self.NEW), set())
+        # a restart keeps it: the first cycle stands it aside before P5's refresh
+        bot._save_persist()
+        imm._P5.update(on=False, reg={}, ov={})
+        bot2 = IncentiveMarketMaker(client=bot.client, live=False)
+        self.assertEqual(bot2.state.p5_halt_day.get("KXPFIVE"), roll)
+        bot2.run_cycle()
+        self.assertEqual(self._sides(bot2, self.NEW), set())
+        # IMM_P5_LOSS_HALT=0 lifts it
+        with mock.patch.object(imm, "P5_LOSS_HALT", False):
+            bot2.run_cycle()
+            self.assertTrue(self._sides(bot2, self.NEW))
+        # the next roll day: it quotes again, on that day's fills only
+        bot2.state.p5_halt_day = {"KXPFIVE": "2000-01-01"}
+        bot2._p5_day = "2000-01-01"
+        bot2.run_cycle()
+        self.assertTrue(self._sides(bot2, self.NEW))
+        self.assertEqual(bot2.state.p5_halt_day.get("KXPFIVE"), "2000-01-01")
+
+    def test_the_limit_is_sized_to_its_average_resting(self):
+        imm._P5.update(on=True, reg=self._reg_new(), ov={})
+        bot = self._bot(new=False)
+        bot._p5_init()
+
+        def rest(usd):              # a bid at 40c and an ask at 60c (40c of NO), $usd each
+            return [{"order_id": "b", "ticker": self.NEW, "book_side": "bid",
+                     "yes_price": 40, "remaining_count": usd / 0.40},
+                    {"order_id": "a", "ticker": self.NEW, "book_side": "ask",
+                     "yes_price": 60, "remaining_count": usd / 0.40},
+                    {"order_id": "g", "ticker": self.GOOD, "book_side": "bid",
+                     "yes_price": 40, "remaining_count": 10000}]
+        for usd in (100.0, 400.0, 1000.0):           # $200, $800, $2,000: average $1,000
+            bot._p5_loss_halts(self.NOW, rest(usd), [], False)
+        self.assertEqual(bot._p5_size["KXPFIVE"], [3000.0, 3.0])
+        self.assertNotIn("KXGOOD", bot._p5_size)                    # existing: not sized
+        bot._p5_loss_halts(self.NOW, rest(5000.0), [], True)        # a fast cycle: no
+        self.assertEqual(bot._p5_size["KXPFIVE"], [3000.0, 3.0])
+        self.assertEqual(self.D.loss_limit(1000.0, imm.P5_HALT_FRAC, imm.P5_HALT_FLOOR,
+                                           imm.P5_HALT_CAP), 200.0)  # max($50, 20% x $1,000)
+        bot.state.last_mark[self.NEW] = 50.0
+        keep = [types.SimpleNamespace(ticker=self.NEW), types.SimpleNamespace(ticker=self.GOOD)]
+        bot._p5_add_fill("f1", self.NEW, 0.0, 1000.0, 69.0)          # -$190: holds
+        self.assertEqual(len(bot._p5_loss_halts(self.NOW, [], keep, False)), 2)
+        self.assertNotIn("KXPFIVE", bot.state.p5_halt_day)
+        bot._p5_add_fill("f2", self.NEW, 1000.0, 1100.0, 70.0)       # -$20 more: -$210
+        out = bot._p5_loss_halts(self.NOW, [], keep, False)
+        self.assertEqual([q.ticker for q in out], [self.GOOD])
+        self.assertEqual(bot.state.p5_halt_day["KXPFIVE"], "2026-12-15")
+        self.assertAlmostEqual(bot.state.p5_pnl_today_last["KXPFIVE"], -210.0)
+
+    def test_the_roll_days_fills_reload_from_the_sink_once(self):
+        imm._P5.update(on=True, reg=self._reg_new(), ov={})
+        bot = self._bot(new=False)
+        bot._p5_init()
+        start = bot._p5_roll_start(self.NOW)
+        self.assertEqual(start, datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc))  # 05:00 CST
+        rows = [{"ts": start.timestamp() - 60, "fill_id": "before", "ticker": self.NEW,
+                 "pos_before": 0, "pos_after": 10, "yes_price_cents": 50},
+                {"ts": start.timestamp() + 60, "fill_id": "s1", "ticker": self.NEW,
+                 "pos_before": 0, "pos_after": 100, "yes_price_cents": 60},
+                {"ts": start.timestamp() + 90, "fill_id": "s2", "ticker": self.GOOD,
+                 "pos_before": 0, "pos_after": 100, "yes_price_cents": 60}]
+        with open(os.path.join(self.sd, "fills_2026-12-15.jsonl"), "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+            f.write("{broken\n")
+        bot._p5_load_fills(self.NOW)
+        bot._p5_load_fills(self.NOW)                                  # again: no doubles
+        bot._p5_day = "2026-12-15"
+        bot.pnl.pos[self.NEW] = 100.0
+        bot._p5_note_fill({"trade_id": "s1"}, self.NEW, 0.0, 60.0)    # the live note of it
+        self.assertEqual(bot._p5_fills, {"KXPFIVE": [(self.NEW, 100.0, 60.0)]})
+
+    def test_a_pilot_keeps_its_own_budget(self):
+        imm._P5.update(on=True, reg=self._reg_new(), ov={})
+        bot = self._bot(new=False)
+        bot.state.last_mark[self.NEW] = 50.0
+        bot._p5_loss_halts(self.NOW, [], [], False)                   # the roll day starts
+        bot._p5_add_fill("f1", self.NEW, 0.0, 1000.0, 99.0)           # -$490
+        with mock.patch.object(imm, "pilot_budget_key", lambda t: "PILOT"):
+            bot._p5_loss_halts(self.NOW, [], [], False)
+        self.assertNotIn("KXPFIVE", bot.state.p5_halt_day)
+        bot._p5_loss_halts(self.NOW, [], [], False)
+        self.assertEqual(bot.state.p5_halt_day.get("KXPFIVE"), "2026-12-15")
+
+    def test_a_join_wait_in_logging_only_rests_where_it_wants(self):
+        t = "KXPLAINJW-99DEC31-A"
+        self.enterContext(mock.patch.object(self.D, "defense_class", lambda s: "weather"))
+        until = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+
+        def run():
+            bot = types.SimpleNamespace(
+                tag="[IMM]", state=types.SimpleNamespace(join_wait={}, join_wait_last={}),
+                _toxic_key=imm.IncentiveMarketMaker._toxic_key,
+                _join_wait_note=lambda *a, **k: None)
+            b, _a = imm.IncentiveMarketMaker._join_wait(
+                bot, t, 13, None, 3375, 0, [("bid", 9, 3375)], time.time())
+            return b, bot
+        with mock.patch.object(imm, "JOIN_WAIT_MODE", "on"):
+            b, _bot = run()
+            self.assertLess(b, 13)                                    # it waits
+            imm._P5.update(on=True, reg={"seeded": "2000-01-01", "series": {}}, ov={
+                "join_wait": {"all": None, "classes": {"weather": {"mode": "dry",
+                                                                   "until": until}}}})
+            b, bot = run()
+            self.assertEqual(b, 13)                                   # logging only: joins
+            self.assertTrue(bot.state.join_wait)                      # ... its clock still kept

@@ -531,5 +531,47 @@ class BotRiskLineContractTests(unittest.TestCase):
         self.assertTrue(line.startswith("risk: P&L today $-5.00"))
 
 
+class P5DigestRowTests(unittest.TestCase):
+    """P5 (Jack 2026-12-06: "build p5 and 7"): the bait watch's signs as one digest line,
+    and the weekly defense score's line."""
+
+    def test_bait_signs_read_as_one_line(self):
+        ev = _ev()
+        ev["bait"] = [{"kind": "flash", "ticker": "A"}, {"kind": "toxic halt", "ticker": "B"},
+                      {"kind": "flash", "ticker": "A"}]
+        row = _by(rc.build_rows(ev, _ctx()))["Bait watch (wave markets)"]
+        self.assertEqual(row["status"], "FIRED")
+        self.assertTrue(row["show"])
+        self.assertEqual(row["impact"], "3 signs on 2 wave markets: 1 toxic halt, 2 flash; "
+                                        "losses alert at once through the pick-off watch ($25+)")
+        quiet = _by(rc.build_rows(_ev(), _ctx()))["Bait watch (wave markets)"]
+        self.assertEqual((quiet["status"], quiet["impact"], quiet["show"]),
+                         ("QUIET", "no bait signs", False))
+
+    def test_the_bait_digest_is_read_for_the_window(self):
+        import json
+        import tempfile
+        p = os.path.join(tempfile.mkdtemp(prefix="bait_rc_"), "bait_digest.jsonl")
+        with open(p, "w", encoding="utf-8") as f:
+            for at in ("2026-10-02T10:59:00Z", "2026-10-02T11:01:00Z", "2026-10-03T10:00:00Z",
+                       "2026-10-03T11:30:00Z", "junk"):
+                f.write(json.dumps({"kind": "flash", "ticker": "A", "at": at}) + "\n")
+        got = rc.read_bait_digest(SINCE, T0, p)
+        self.assertEqual([r["at"] for r in got], ["2026-10-02T11:01:00Z", "2026-10-03T10:00:00Z"])
+
+    def test_the_defense_score_line(self):
+        ev = _ev()
+        self.assertNotIn("Defense score (weekly)", _by(rc.build_rows(ev, _ctx())))
+        ev["defense_score"] = {"at": "2026-10-02T13:00:00Z", "active": [],
+                               "line": "14 d: toxic halts -$24, join wait +$104; nothing changed"}
+        row = _by(rc.build_rows(ev, _ctx()))["Defense score (weekly)"]
+        self.assertEqual((row["status"], row["show"]), ("QUIET", True))     # scored < 1.5 d ago
+        ev["defense_score"]["at"] = "2026-09-28T13:00:00Z"
+        self.assertFalse(_by(rc.build_rows(ev, _ctx()))["Defense score (weekly)"]["show"])
+        ev["defense_score"]["active"] = [{"defense": "toxic", "scope": "weather"}]
+        row = _by(rc.build_rows(ev, _ctx()))["Defense score (weekly)"]
+        self.assertEqual((row["status"], row["show"]), ("FIRED", True))
+
+
 if __name__ == "__main__":
     unittest.main()
