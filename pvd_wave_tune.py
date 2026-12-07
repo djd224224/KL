@@ -253,6 +253,7 @@ import argparse
 import json
 import math
 import os
+import re
 
 # A reader (the bot, a wave dashboard) holding the target makes os.replace fail on Windows;
 # 40 wave passes lost their list write that way by 11/25 (Jack 2026-11-25: "Yes, add the retry").
@@ -743,7 +744,7 @@ def main() -> int:
             bank_msg = f"; bank sizing SKIPPED: {ex}"
     try:
         cur = json.load(open(LIST, encoding="utf-8"))
-        n_room = n_band = n_seen = n_up = n_down = n_banked = n_cush = n_anch = n_traded = n_max = n_flip = n_nohalt = n_cheap = n_follow = n_scaled = n_pin = n_capped = n_touch = n_wadd = 0
+        n_room = n_band = n_seen = n_up = n_down = n_banked = n_cush = n_anch = n_traded = n_max = n_flip = n_nohalt = n_cheap = n_cheap_note = n_follow = n_scaled = n_pin = n_capped = n_touch = n_wadd = 0
         n_reach_sides, reach_mk = 0, set()
         n_pause = n_pause_off = n_pause_unw = 0
         n_fair = n_fair_none = 0
@@ -1174,8 +1175,22 @@ def main() -> int:
                     e["cheap_sides"] = sorted(now_c)
                 else:
                     e.pop("cheap_sides", None)
-                if ch:
-                    n_cheap += 1
+                # STALE NOTE (Jack 2026-12-06: "fix the stale twin note too"): a side held at the same size for a
+                # NEW reason changes no size, so the note kept the old one -- at the 500 twin block AL-D's ask stayed
+                # 0 under the 90c+ side cap while its note still said "cap: twin R long 200". Re-state the note when
+                # a held side's reason differs from the note's: the twin text, or a side cap (its c a contract
+                # moves with the touch every run, so only that it is one counts).
+                restate = False
+                if not ch and (capk or "(cap: " in str(e.get("cheap") or "")):
+                    want_ = {k: (capwhy[k] if k in capwhy else "side cap") for k in capk}
+                    have_ = {f"{m_.group(1)}_size": (m_.group(2) or "side cap") for m_ in
+                             re.finditer(r"\b(bid|ask) \S+ \(cap: (twin [^)]*)?", str(e.get("cheap") or ""))}
+                    restate = want_ != have_
+                if ch or restate:
+                    if ch:
+                        n_cheap += 1
+                    else:
+                        n_cheap_note += 1
                     e["cheap"] = (f"{stamp}: touch {yb:g}x{ya:g} -> "
                                   + (", ".join(f"{k.split('_')[0]} {e.get(k, e.get('size'))} "
                                                + ((f"(cap: {capwhy[k]})" if k in capwhy else
@@ -1717,6 +1732,8 @@ def main() -> int:
             msg += (f"; cheap sides ({', '.join(f'<= {c:g}c x{m:g}' for c, m in tiers)}"
                     + "".join(f"; {ss} {sd.split('_')[0]} " + ", ".join(f"<= {c:g}c x{m:g}" for c, m in v)
                               for (ss, sd), v in sorted(stiers.items())) + f"): {n_cheap} re-sized")
+        if n_cheap_note:
+            msg += f"; {n_cheap_note} cheap-side note(s) re-stated (a side held at the same size for a new reason)"
         if a.tier_file:
             msg += (f"; tier reach (--tier-file): {len(tier_ext)} markets"
                     + (f" out to {next(iter(tier_ext.values())):g}c" if tier_ext else "")
@@ -1800,7 +1817,7 @@ def main() -> int:
         elif n_poff_lift or poff_why:
             msg += (poff_why or "; pace off: off") + f": {n_poff_lift} offs undone"
         msg += bank_msg
-        if a.write and (n_room or n_band or n_up or n_down or n_cush or n_anch or n_touch or n_flip or n_nohalt or n_cheap or n_follow or n_scaled or n_pin or n_pause or n_wadd or n_fair or n_ucap_chg or n_poff_chg):
+        if a.write and (n_room or n_band or n_up or n_down or n_cush or n_anch or n_touch or n_flip or n_nohalt or n_cheap or n_cheap_note or n_follow or n_scaled or n_pin or n_pause or n_wadd or n_fair or n_ucap_chg or n_poff_chg):
             cur["tune_last"] = msg          # one key, overwritten (this runs every 15 min)
             tmp = LIST + ".tune.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:

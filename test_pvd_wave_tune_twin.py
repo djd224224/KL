@@ -153,6 +153,49 @@ class TwinTests(unittest.TestCase):
         self.assertEqual(L[R2]["ask_size"], 0)                      # 600 long: R's ask held
         self.assertNotIn("bid_size", L[R2])
 
+    def test_a_side_held_for_a_new_reason_gets_its_note_restated(self):
+        # Jack 2026-12-06: "fix the stale twin note too" -- at the 500 block AL-D's ask stayed 0 under the 90c+
+        # side cap, and its note still said "cap: twin R long 200"
+        self.touch[R] = (93.0, 94.0, 0.0)                           # R's bid ties up 93c a contract
+        cap = ("--side-cap", "ALL:90.01:0")
+        L, _out = self.run_tune(extra=cap)                          # at 200: the twin holds R's bid
+        self.assertEqual(L[R]["bid_size"], 0)
+        self.assertIn("bid 0 (cap: twin D short 300)", L[R]["cheap"])
+        L, out = self.run_tune(extra=cap + ("--twin-block", "500"))  # at 500: the side cap holds it, same 0
+        self.assertEqual((L[R]["bid_size"], L[R]["cheap_sides"]), (0, ["bid_size"]))
+        self.assertNotIn("twin", L[R]["cheap"])
+        self.assertIn("bid 0 (cap: 93c a contract)", L[R]["cheap"])
+        self.assertIn("1 cheap-side note(s) re-stated (a side held at the same size for a new reason)", out)
+        # the same reason on a moved touch: the note stands (a side cap's c a contract is not re-stated)
+        note = L[R]["cheap"]
+        self.touch[R] = (92.0, 93.0, 0.0)
+        L, out = self.run_tune(extra=cap + ("--twin-block", "500"))
+        self.assertEqual(L[R]["cheap"], note)
+        self.assertNotIn("re-stated", out)
+        # the twin's position moves: the twin text is re-stated
+        self.pos = {D: -650.0, D2: -300.0}
+        self.fake.kalshi_get_all = lambda path, params=None, items_key=None: [
+            {"ticker": t, "position_fp": str(v)} for t, v in self.pos.items()]
+        self.touch[R] = (37.0, 38.0, 0.0)
+        L, _out = self.run_tune(extra=("--twin-block", "500"))
+        self.assertIn("bid 0 (cap: twin D short 650)", L[R]["cheap"])
+        self.pos[D] = -700.0
+        L, out = self.run_tune(extra=("--twin-block", "500"))
+        self.assertIn("bid 0 (cap: twin D short 700)", L[R]["cheap"])
+        self.assertIn("1 cheap-side note(s) re-stated", out)
+
+    def test_a_held_side_with_no_note_gets_one(self):
+        # ME-28-R on 12/07: bid 0 under the twin block (D short 1,883), "cheap" missing
+        self.markets[R] = entry(bid_size=0, cheap_sides=["bid_size"])
+        self.pos = {D: -1883.0}
+        self.setUp_keep()
+        self.markets[R] = entry(bid_size=0, cheap_sides=["bid_size"])
+        L, out = self.run_tune(extra=("--twin-block", "500"))
+        self.assertIn("bid 0 (cap: twin D short 1883)", L[R]["cheap"])
+        self.assertIn("1 cheap-side note(s) re-stated", out)
+        L, out = self.run_tune(extra=("--twin-block", "500"))      # then it stands
+        self.assertNotIn("re-stated", out)
+
     def test_no_skip_no_line_and_a_failed_position_read_blocks_nothing(self):
         _L, out = self.run_tune()
         self.assertNotIn("twin skip", out)
