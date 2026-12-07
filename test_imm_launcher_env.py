@@ -136,6 +136,45 @@ class TestApply(_Tmp):
                                                       "IMM_NEW": "7"})
 
 
+class TestNeverInATestProcess(_Tmp):
+    """2026-12-07 (Jack: "Do this task here", to "Test isolation: new-programs test loads
+    the live launcher env"): with the sandbox installed, apply_launcher_env reads the
+    launcher and returns its env but puts nothing into os.environ; outside a test
+    process it applies it as before."""
+
+    PROBE = LAUNCHER.replace("set IMM_SCAN_TOP_N=0&& ", "set IMM_LENV_PIN_TEST=7&& ")
+
+    def test_this_is_a_test_process(self):
+        self.assertTrue(imm_test_sandbox.installed())
+        self.assertTrue(le.in_test_sandbox())
+
+    def test_it_reads_the_launcher_and_applies_nothing(self):
+        lp = self.write("run_incentive_mm.ps1", self.PROBE)
+        ov = self.write("env_overrides.txt", OVERRIDES)
+        with mock.patch.dict(os.environ, {"IMM_FORCE_EVENTS": "kept"}):
+            before = dict(os.environ)
+            got = le.apply_launcher_env(launcher_path=lp, overrides_path=ov)
+            self.assertEqual(got, le.launcher_env(lp, ov))
+            self.assertEqual(got["IMM_LENV_PIN_TEST"], "7")
+            self.assertIsNone(got["IMM_FORCE_EVENTS"])               # an unset, not applied
+            self.assertEqual(dict(os.environ), before)
+
+    def test_outside_a_test_process_it_applies(self):
+        lp = self.write("run_incentive_mm.ps1", self.PROBE)
+        ov = self.write("env_overrides.txt", OVERRIDES)
+        with mock.patch.dict(os.environ, {"IMM_FORCE_EVENTS": "x"}),                 mock.patch.object(le, "in_test_sandbox", return_value=False):
+            got = le.apply_launcher_env(launcher_path=lp, overrides_path=ov)
+            self.assertEqual(os.environ.get("IMM_LENV_PIN_TEST"), "7")
+            self.assertEqual(os.environ.get("IMM_X_SIZE_MULT"), "3")   # the override wins
+            self.assertNotIn("IMM_FORCE_EVENTS", os.environ)           # cmd's `set NAME=`
+            self.assertEqual(got["IMM_LENV_PIN_TEST"], "7")
+        self.assertNotIn("IMM_LENV_PIN_TEST", os.environ)
+
+    def test_no_sandbox_module_no_sandbox(self):
+        with mock.patch.dict("sys.modules", {"imm_test_sandbox": None}):
+            self.assertFalse(le.in_test_sandbox())
+
+
 class TestBotRecord(_Tmp):
     def row(self, ts, run_id, mode="LIVE", **env):
         cfg = {"code:POLL_SECS": 10, "KALSHI_PRIVATE_KEY_PATH": "<redacted>",

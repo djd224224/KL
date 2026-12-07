@@ -27,6 +27,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-11-29)
 imm_test_sandbox.install()  # before any KL import: no import-time loader reads the live run-logs (2026-12-04)
+_ENV_BEFORE_IMPORT = dict(os.environ)    # (TestNoLiveLauncherEnv, 2026-12-07)
 import send_imm_new_programs as np                                  # noqa: E402
 import incentive_mm as imm                                          # noqa: E402
 imm_test_sandbox.install(imm)
@@ -82,6 +83,22 @@ def prog(ticker, start, end, reward=1000000, target=1000, itype="liquidity",
             "period_reward": reward, "target_size_fp": target,
             "discount_factor_bps": 5000, "incentive_type": itype,
             "paid_out": paid}
+
+
+class TestNoLiveLauncherEnv(unittest.TestCase):
+    """2026-12-07: importing this email (-> imm_quote_gaps) put the box's live launcher
+    env into the test's process before incentive_mm read its config, so the bot's
+    blocks here were the live day's: after this module, test_imm_scan_graduates failed
+    at night (the live night pilot lists KXAAAGASMAXM). Now the import changes no name
+    the launcher sets."""
+
+    def test_the_import_left_every_launcher_name_as_it_was(self):
+        import imm_launcher_env as le
+        env = le.launcher_env()
+        self.assertGreater(len(env), 10)                    # the repo's launcher was read
+        moved = {k: (_ENV_BEFORE_IMPORT.get(k), os.environ.get(k)) for k in env
+                 if os.environ.get(k) != _ENV_BEFORE_IMPORT.get(k)}
+        self.assertEqual(moved, {})
 
 
 class FakeClient:
