@@ -209,10 +209,6 @@ class KalshiClient:
         return headers
     
     def sign_pss_text(self, text: str) -> str:
-        # An Ed25519 key (Kalshi's second key type; the fleet's key since the
-        # 2026-12-07 rotation) signs the message as it is; RSA keys sign PSS below.
-        if _kalshi_key is not None and _kalshi_key.key_type(self.private_key) == "ed25519":
-            return _kalshi_key.sign(self.private_key, text)
         # Before signing, we need to hash our message.
         # The hash is what we actually sign.
         # Convert the text to bytes
