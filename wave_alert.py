@@ -55,6 +55,26 @@ N_NAMES = 10
 NAME_CHARS = 60          # one name in the text
 TEXT_CHARS = 900         # sms_alert.py --long (T-Mobile delivers a long one as MMS)
 DENIED = ("FEW", "CHECK", "SOON")
+# NOT A WAVE (Jack 2026-12-08, of a "WAVE? Your call" email whose "Denied because: 13 under 5 events
+# in their series" listed KXPERFORMROLE007 (3), KXHORMUZMAX (1), ...: "why is 'under 5 events'
+# grounds for denial?", then "yes fix both"). A series with under 5 events is not a wave: the wave
+# check auto-lists only waves (Jack 2026-11-08: "market WAVES autoquoting overnight should only enroll
+# WAVES, meaning 5+ more events in the same family"), and nothing about the series was judged bad;
+# the bot's own selection decides it. So FEW is its own group, not "denied", in the wave and
+# upcoming emails.
+NOT_A_WAVE_LINE = ("the wave check only auto-lists a series with 5+ events (your 11/08 rule); the bot's own "
+                   "selection decides these, and you can name one to list it")
+NOT_A_WAVE_TEXT = "under 5 events in their series (the bot's own selection decides these)"   # the text's line
+
+
+def split_few(denied: list) -> tuple:
+    """(denied, not a wave): the FEW series out of the denied."""
+    return [r for r in denied if r["verdict"] != "FEW"], [r for r in denied if r["verdict"] == "FEW"]
+
+
+def names_legend(green, held, rest_x, rest_few) -> str:
+    return ", ".join(x for x, on in (("+ greenlit", green), ("? held", held), ("x denied", rest_x),
+                                     ("- not a wave", rest_few)) if on)
 LADDER_WHY = "live-price ladder"     # wave_detect.py's why for the after-economic-events ladders
 TUNE_NOTE = "Reply in a Claude session to tune: the tune menu is at the end of the report."
 NEW_SHAPE_NOTE = ("A new shape is your call: say \"run <SERIES>\" in a Claude session to list it (it then lists "
@@ -158,7 +178,7 @@ def deny_reason(r: dict) -> str:
     """One short reason per denied (or held) series, as the detector decided it."""
     v = r["verdict"]
     if v == "FEW":
-        return "under 5 events in their series"
+        return "not a wave: under 5 events in its series"
     if v == "SOON":
         return "settles within a day"
     if v == "NEW":
@@ -215,26 +235,28 @@ def wave_msg(d: dict, outcome: str, wave: str, why_not: str, listed, est_day, fe
         green = [r for r in rows if r["series"] in new_q]
         held = held_new(rows, new_ask) if outcome in ("live", "not-live") else []   # new shapes beside a wave
     shape = d.get("new_shape_over_bar") and outcome == "needs-you"
-    denied = [r for r in rows if r["verdict"] in DENIED and r not in held]
+    denied, few = split_few([r for r in rows if r["verdict"] in DENIED and r not in held])
     already = [r for r in rows if r["verdict"] in ("LISTED", "QUOTED", "MEMBER")]
     g_ev = sum(r["events"] for r in green)
     g_mk = sum(r["markets"] for r in green)
     g_pool = sum(r["pool_day"] for r in green)
     h_ev = sum(r["events"] for r in held)
     d_ev = sum(r["events"] for r in denied)
+    f_ev = sum(r["events"] for r in few)
+    nw = f", {f_ev:,} not a wave" if few else ""
     name = wave or "(unnamed)"
 
     # line 1
     if outcome == "live":
-        head = f"WAVE {name} LIVE: {plural(g_ev, 'event')} greenlit, {d_ev:,} denied"
+        head = f"WAVE {name} LIVE: {plural(g_ev, 'event')} greenlit, {d_ev:,} denied{nw}"
     elif outcome == "not-live":
-        head = f"WAVE {name} NOT LIVE: {plural(g_ev, 'event')} passed but not quoted, {d_ev:,} denied"
+        head = f"WAVE {name} NOT LIVE: {plural(g_ev, 'event')} passed but not quoted, {d_ev:,} denied{nw}"
     elif outcome == "needs-you" and shape:
         hm, hp = sum(r["markets"] for r in held), sum(r["pool_day"] for r in held)
         head = (f"WAVE? Your call, new shape: {plural(h_ev, 'event')} held for you ({hm:,} mkts, ${hp:,.0f}/day "
-                f"pools), 0 greenlit, {d_ev:,} denied")
+                f"pools), 0 greenlit, {d_ev:,} denied{nw}")
     elif outcome == "needs-you":
-        head = f"WAVE? Your call: {plural(h_ev, 'event')} held for you, 0 greenlit, {d_ev:,} denied"
+        head = f"WAVE? Your call: {plural(h_ev, 'event')} held for you, 0 greenlit, {d_ev:,} denied{nw}"
     else:
         head = f"WAVE check ERROR: {why_not or 'see the email'}"
     size = (f"{listed:,} mkts listed" if listed is not None else f"{g_mk:,} mkts") \
@@ -266,12 +288,15 @@ def wave_msg(d: dict, outcome: str, wave: str, why_not: str, listed, est_day, fe
         why_lines.append("Held for you because: " + "; ".join(hw))
     if dw:
         why_lines.append("Denied because: " + "; ".join(dw))
+    if few:
+        why_lines.append(f"Not a wave: {f_ev:,} {NOT_A_WAVE_TEXT}")
     if not why_lines:
         why_lines.append("Why: nothing new cleared the bar")
 
-    # the 10 names: greenlit first, then held, then denied
+    # the 10 names: greenlit first, then held, then denied, then not a wave
     first = (names_of(green, "+") + names_of(held, "?")) if green else names_of(held, "?")
-    rest = names_of(denied, "x")
+    rest_x, rest_few = names_of(denied, "x"), names_of(few, "-")
+    rest = rest_x + rest_few
     names = (first + rest)[:N_NAMES]
     shown = names + (rest[:N_NAMES] if len(first) >= N_NAMES else [])
     titles = event_titles([n["event"] for n in shown]) if fetch_titles else {}
@@ -318,17 +343,24 @@ def wave_msg(d: dict, outcome: str, wave: str, why_not: str, listed, est_day, fe
             b.append(f"  {n} {why}: " + ", ".join(f"{r['series']} ({r['events']})" for r in ss[:12])
                      + (f", +{len(ss) - 12} more" if len(ss) > 12 else ""))
         b.append("")
+    if few:
+        b.append(f"NOT A WAVE (under 5 events in their series): {plural(f_ev, 'event')} in "
+                 f"{plural(len(few), 'series')}, ${sum(r['pool_day'] for r in few):,.0f}/day of pools")
+        b.append(f"  {NOT_A_WAVE_LINE[:1].upper() + NOT_A_WAVE_LINE[1:]}.")
+        b.append("  " + ", ".join(f"{r['series']} ({r['events']}, ${r['pool_day']:,.0f}/day)"
+                                  for r in sorted(few, key=lambda r: -r["pool_day"])[:15])
+                 + (f", +{len(few) - 15} more" if len(few) > 15 else ""))
+        b.append("")
     if already:
         b.append("ALREADY HANDLED (not counted): " + ", ".join(
             f"{r['series']} {r['verdict'].lower()}" for r in already[:15])
             + (f", +{len(already) - 15} more" if len(already) > 15 else ""))
         b.append("")
-    b.append(f"{N_NAMES} NAMES ({', '.join(x for x, on in (('+ greenlit', green), ('? held', held)) if on)}"
-             f"{', x denied' if rest else ''}, richest pools first)")
+    b.append(f"{N_NAMES} NAMES ({names_legend(green, held, rest_x, rest_few)}, richest pools first)")
     for i, n in enumerate(names, 1):
         b.append(f"  {n['mark']}{i}. {ascii_text(n['name'])}  [{n['event']}, ${n['pool_day']:,.0f}/day]")
     if rest and len(first) >= N_NAMES:
-        b.append("  Denied, top names:")
+        b.append("  Denied and not a wave, top names:")
         for n in rest[:N_NAMES]:
             b.append(f"    x {ascii_text(n['name'])}  [{n['event']}, {n['series']}]")
     subject = "market-wave: " + push
@@ -336,7 +368,7 @@ def wave_msg(d: dict, outcome: str, wave: str, why_not: str, listed, est_day, fe
     if not want_html:
         return text, push, subject, body
     page = _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, already, by,
-                      first + rest, shape)
+                      first + rest, shape, few)
     return text, push, subject, body, page
 
 
@@ -361,7 +393,8 @@ def why_cell(reason: str) -> str:
     return ah.esc(reason[:1].upper() + reason[1:]) if reason else ""
 
 
-def _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, already, by, names, shape) -> str:
+def _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, already, by, names, shape,
+               few=()) -> str:
     import alert_html as ah
     g_ev, g_mk, g_pool = (sum(r[k] for r in green) for k in ("events", "markets", "pool_day"))
     h_ev, h_mk, h_pool = (sum(r[k] for r in held) for k in ("events", "markets", "pool_day"))
@@ -389,6 +422,9 @@ def _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, 
          ("Held for you", f"{h_ev:,}", "amber" if h_ev else "muted",
           f"{h_mk:,} mkts, {ah.money(h_pool)} pools" if h_ev else ""),
          ("Denied", f"{d_ev:,}", "muted", plural(len(denied), "series") if denied else "")]
+    if few:
+        t.append(("Not a wave", f"{sum(r['events'] for r in few):,}", "muted",
+                  f"{plural(len(few), 'series')} under 5 events"))
     parts.append(ah.tiles(t))
     ev_of = collections.defaultdict(list)
     for n in names:
@@ -428,6 +464,11 @@ def _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, 
             rows.append([why_cell(why), f"{n:,}", ah.chips(f"{ah.esc(r['series'])} ({r['events']})" for r in ss)])
         parts += [ah.h("Denied", d_ev), ah.table(["Why", "Events", "Series (events)"], rows, right={1},
                                                   widths={0: "190px"})]
+    if few:
+        parts += [ah.h("Not a wave: under 5 events in their series", sum(r["events"] for r in few)),
+                  ah.note(ah.esc(NOT_A_WAVE_LINE[:1].upper() + NOT_A_WAVE_LINE[1:] + ".")),
+                  ah.p(ah.chips(f"{ah.esc(r['series'])} ({r['events']}, {ah.money(r['pool_day'])})"
+                                for r in sorted(few, key=lambda r: -r["pool_day"])))]
     if already:
         parts.append(ah.note("<b>Already handled</b> (not counted): " + ah.chips(
             f"{ah.esc(r['series'])} {r['verdict'].lower()}" for r in already)))
@@ -467,8 +508,20 @@ def relight_names(r: dict):
     for t in tick:
         m = recs.get(t) or {}
         e = m.get("event_ticker") or t.rsplit("-", 1)[0]
-        g = ev.setdefault(e, {"event": e, "name": (m.get("title") or "").strip() or e, "markets": 0})
+        g = ev.setdefault(e, {"event": e, "name": (m.get("title") or "").strip() or e, "markets": 0,
+                              "late": 0, "since": None, "stop": None})
         g["markets"] += 1
+        # MID-PERIOD (Jack 2026-12-08: "why do i get a new relight email if they've been lit for a
+        # while already?"): listed an hour or more after its program period started = a market left
+        # off at the period's start that cleared the bar on a later pass, not a new period
+        en = mk.get(t) or {}
+        ps, at = _iso(en.get("period_start")), _iso(str(en.get("added") or "")[5:21] + ":00")
+        if ps and at and at - ps >= timedelta(minutes=MID_PERIOD_MIN):
+            g["late"] += 1
+            g["since"] = min(g["since"] or ps, ps)
+            st_ = _iso(en.get("stop"))
+            if st_:
+                g["stop"] = max(g["stop"] or st_, st_)
     out = sorted(ev.values(), key=lambda g: -g["markets"])
     titles = event_titles([g["event"] for g in out[:N_NAMES]])
     for g in out:
@@ -481,14 +534,131 @@ def deny_reason_text(reason: str, n: int, bar: float, cap=None, bank_max=None) -
     "why denied" of "211 mkts denied ... Denied because: 211 under bar")."""
     if reason == "under bar":
         at = (f"even sized up to {cap:g}x the wave's bank size ({bank_max:,} a side, cheap tiers on top)"
-              if cap and bank_max else "at the wave's size")
+              if cap and bank_max else "at the most the wave would list them at")
         return (f"{n:,} under the ${bar:.2f} bar: their share of the pool {at} projects under ${bar:.2f} "
-                f"by the period end (Kalshi pays nothing under $1 a market per period)")
+                f"in the hours left in their period (Kalshi pays nothing under $1 a market per period)")
     if reason == "no book":
         return f"{n:,} with no book to judge (an empty side, or no book read)"
     if reason == "no quotable side":
         return f"{n:,} with no quotable side (both sides outside the wave's price band)"
+    if reason == "off on purpose":
+        return f"{n:,} off on purpose (the wave's own caps rest nothing on them; not counted as denied)"
     return f"{n:,} {reason}"
+
+
+# LEFT OUT, BY NAME (Jack 2026-12-08, of "RELIGHT: 1 event (2 mkts) listed (~$1/day), 43 mkts denied":
+# "which 43 denied? says 42 under the bar...is that based on previous resting size? whats needed to
+# get it over the bar?", then "yes fix both"). Each registry wave's scan writes the markets it left
+# out (pvd_scan.py LEFT_OUT), relight_watch.py attaches them, and the alert names them: the most the
+# wave would list each at (not what it rested before), what that projects in the hours LEFT in its
+# period, the orders ahead of it, and what would clear the bar. A market every side of which the
+# wave's own caps hold at 0 (KXJEFFRIESFIRST) is "off on purpose", not counted as denied.
+MID_PERIOD_MIN = 60      # listed this long after its period started = listed mid-period
+N_DENIED_TEXT = 5        # denied names in the text
+N_DENIED_BODY = 200      # ...and in the email (a crypto / FX relight can leave thousands out)
+
+
+def left_out_of(r: dict) -> tuple:
+    """(skips by reason, the named left-out markets) of each list's latest pass in the window:
+    from the wave's left-out file where relight_watch found one, else the log line's counts."""
+    last_pass = {}
+    for p in r.get("passes") or []:
+        if p.get("skipped") is not None:
+            last_pass[p["where"]] = p
+    lo = r.get("left_out") or {}
+    skipped, recs = collections.Counter(), []
+    for w, p in last_pass.items():
+        doc = lo.get(w)
+        if isinstance(doc, dict):
+            skipped.update({str(k): int(v) for k, v in (doc.get("skipped") or {}).items()})
+            recs += [dict(x, wave=_wave_of(w)) for x in doc.get("markets") or [] if isinstance(x, dict)]
+        else:
+            skipped.update(p["skipped"])
+    return skipped, recs
+
+
+def _span(vals, fmt) -> str:
+    a, b = fmt(min(vals)), fmt(max(vals))
+    return a if a == b else f"{a}-{b}"
+
+
+def _usd0(v) -> str:
+    return f"${v:,.0f}"
+
+
+def _usd2(v) -> str:
+    return f"${v:,.2f}"
+
+
+def _ctr(v) -> str:
+    return f"{v / 1000:,.0f}k" if v >= 10000 else f"{v:,.0f}"
+
+
+def _hrs(h) -> str:
+    return f"{h:.0f} h" if h >= 2 else f"{h * 60:.0f} min"
+
+
+def _et_day(t) -> str:
+    """'Thu 12/11 12:00 AM ET' for an aware UTC time."""
+    return f"{to_et(t).strftime('%a %m/%d')} {et_clock(t)} ET"
+
+
+def under_bar_named(recs: list, bar: float) -> str:
+    """The named under-bar markets in one sentence (after "N under the $1.10 bar: ")."""
+    tr = [x for x in recs if x.get("tried")]
+    if not tr:
+        return deny_reason_text("under bar", len(recs), bar).split(": ", 1)[1]
+    ends = [t for t in sorted({_iso(x["end"]) for x in tr if x.get("end")} - {None})]
+    end_s = (_et_day(ends[0]) if len(ends) == 1 else f"{_et_day(ends[0])} to {_et_day(ends[-1])}") if ends else ""
+    s = (f"at the most the wave would list each at now ({_span([x['tried']['usd'] for x in tr], _usd0)} of orders "
+         f"at the touch, its size-ups and $ ceiling included; not what it rested before) they project "
+         f"{_span([x['tried']['proj'] for x in tr], _usd2)} in the "
+         f"{_span([x['hrs'] for x in tr if x.get('hrs') is not None] or [0], _hrs)} left in their period"
+         + (f" ({'it ends' if len(ends) == 1 else 'they end'} {end_s})" if end_s else "")
+         + ". Left off the list, they banked nothing this period, so the bar has to come from the hours left "
+           "(Kalshi pays nothing under $1 a market per period)")
+    cl = [x["clears"] for x in tr if (x.get("clears") or {}).get("x")]
+    if cl:
+        s += (f". Clearing it would take {_span([c['usd'] for c in cl], _usd0)} of orders each "
+              f"({_span([c['bid'] + c['ask'] for c in cl], _ctr)} contracts), "
+              f"{_usd0(sum(c['usd'] for c in cl))} in all" + (f" for the {len(cl)} that can" if len(cl) < len(tr) else ""))
+    never = [x for x in tr if x.get("clears") and not x["clears"].get("x")]
+    if never:
+        s += f"; {len(never)} can't clear it at any size"
+    return s
+
+
+def left_line(x: dict) -> str:
+    """One left-out market for the email."""
+    t, why = x.get("t"), x.get("why")
+    if why == "no book":
+        b = x.get("book")
+        return f"{t}  no book to judge: " + ("no book read" if b in (None, "", "no read") else f"an empty side (book {b})")
+    if why == "no quotable side":
+        return f"{t}  book {x.get('book')}: no side inside the wave's price band"
+    if why == "off on purpose":
+        return f"{t}  book {x.get('book')}: off on purpose (the wave's caps rest nothing on it)"
+    tr, c = x.get("tried") or {}, x.get("clears") or {}
+    sides = [sd for sd in ("bid", "ask") if (tr.get(sd) or 0) > 0]
+    quotes = "both sides" if len(sides) == 2 else f"{sides[0]} only" if sides else "sized 0"
+    ahead = sum((x.get("ahead") or {}).get(sd) or 0 for sd in sides)
+    s = (f"{t}  book {x.get('book')}, {quotes}, {_ctr(ahead)} ahead: {_usd2(tr.get('proj') or 0)} at "
+         f"{_usd0(tr.get('usd') or 0)} ({_ctr((tr.get('bid') or 0) + (tr.get('ask') or 0))}) "
+         f"in {_hrs(x.get('hrs') or 0)}")
+    if c.get("x"):
+        s += f"; clears at {_usd0(c['usd'])} ({_ctr(c['bid'] + c['ask'])})"
+    elif c:
+        s += f"; no size clears it (tops out at {_usd2(c.get('proj') or 0)})"
+    return s
+
+
+def left_short(x: dict) -> str:
+    """A denied market for the text: '28AR-WMOO $0.71 at $1,500, clears $2,340'."""
+    tr, c = x.get("tried") or {}, x.get("clears") or {}
+    if x.get("why") != "under bar":
+        return f"{x.get('t')}: {x.get('why')}"
+    return (f"{x.get('t')}: {_usd2(tr.get('proj') or 0)} at {_usd0(tr.get('usd') or 0)}"
+            + (f", clears {_usd0(c['usd'])}" if c.get("x") else ", no size clears" if c else ""))
 
 
 def relight_msg(r: dict, want_html: bool = False):
@@ -502,10 +672,11 @@ def relight_msg(r: dict, want_html: bool = False):
     for p in r.get("passes") or []:
         if p.get("skipped") is not None:
             last_pass[p["where"]] = p
-    skipped = collections.Counter()
-    for p in last_pass.values():
-        skipped.update(p["skipped"])
+    skipped, left = left_out_of(r)
+    off_n = skipped.pop("off on purpose", 0)
     d_mk = sum(skipped.values())
+    named_ub = [x for x in left if x.get("why") == "under bar"]
+    late_n = sum(e.get("late") or 0 for e in evs)
     # the bar the scan judged against, and the size-up it judged with (relight_watch reads
     # both): a wave with the size-up judged its "under bar" ones at up to its cap
     ps_ = r.get("passes") or []
@@ -531,7 +702,11 @@ def relight_msg(r: dict, want_html: bool = False):
     nw = r.get("new_waves") or []
     nw_mk, nw_usd = sum(w.get("markets") or 0 for w in nw), sum(w.get("usd_day") or 0 for w in nw)
     nw_names = ", ".join(w["name"] for w in nw)
-    if n_mk:
+    mid = bool(n_mk) and late_n >= n_mk          # every listed market came mid-period
+    if mid:
+        head = (f"MID-PERIOD LISTING: {g} cleared the bar (~${usd:,.0f}/day), {d_mk:,} mkts still denied"
+                + (f", {held_n:,} held over budget" if held_n else ""))
+    elif n_mk:
         # the $/day is the LISTED markets' (it read as the denied ones' after "denied")
         head = (f"RELIGHT: {g} listed (~${usd:,.0f}/day), {d_mk:,} mkts denied"
                 + (f", {held_n:,} held over budget" if held_n else ""))
@@ -558,16 +733,37 @@ def relight_msg(r: dict, want_html: bool = False):
             "By wave: " + ", ".join(f"{w} {n:,}" for w, n in where.most_common()),
             "Quoting checked on Kalshi 20 min after listing: a DARK alert follows if they rest nothing"
             ] if n_mk else []
+    if late_n:
+        ls = [e for e in evs if e.get("late")]
+        since = min(e["since"] for e in ls if e.get("since"))
+        stops = [e["stop"] for e in ls if e.get("stop")]
+        whys.append(("Not a new period" if mid else f"{late_n:,} of them listed mid-period")
+                    + f": their programs have run since {_et_day(since)}"
+                    + (f" (to {_et_day(max(stops))})" if stops else "")
+                    + ". A market left off the list is judged again every 15 min; "
+                    + ("these" if mid else "those") + " cleared the bar on this pass")
+    den_text = ""      # the text's denied line: the named sentence is the email's (900 chars)
     if d_mk:
-        parts = []
+        parts, parts_t = [], []
         for k, v in skipped.most_common():
-            if k == "under bar" and ub_up:
+            if k == "under bar" and named_ub and len(named_ub) == v:
+                parts.append(f"{v:,} under the ${bar:.2f} bar: " + under_bar_named(named_ub, bar))
+                parts_t.append(deny_reason_text(k, v, bar))
+            elif k == "under bar" and ub_up:
                 if v - ub_up:
                     parts.append(deny_reason_text(k, v - ub_up, bar))
+                    parts_t.append(parts[-1])
                 parts.append(deny_reason_text(k, ub_up, bar, up.get("sized_cap"), up.get("bank_max")))
+                parts_t.append(parts[-1])
             elif v:
                 parts.append(deny_reason_text(k, v, bar))
+                parts_t.append(parts[-1])
         whys.append("Denied because: " + "; ".join(parts))
+        den_text = "Denied because: " + "; ".join(parts_t)
+    offs = [x for x in left if x.get("why") == "off on purpose"]
+    if off_n:
+        whys.append(f"Not counted: {off_n:,} off on purpose (the wave's own caps rest nothing on them)"
+                    + (": " + ", ".join(x["t"] for x in offs[:5]) if offs else ""))
     if held_n:
         whys.append(f"Held because: over the scan budget{f' (${budget:,.0f})' if budget else ''} -- the scan takes the "
                     f"best ROI first and stops at it; the rest wait for room (an ending period frees it, or raise "
@@ -585,9 +781,16 @@ def relight_msg(r: dict, want_html: bool = False):
     if jump:
         whys.append(f"Programs {p0} -> {p1} (+{jump:,})")
     why = "\n".join(whys)
-    lines = [head] + whys + [f"+{i}. {text_name(e['name'])}" for i, e in enumerate(evs[:N_NAMES], 1)]
+    lines = ([head] + [den_text if den_text and w.startswith("Denied because: ") else w for w in whys]
+             + [f"+{i}. {text_name(e['name'])}" for i, e in enumerate(evs[:N_NAMES], 1)])
     if evs and named < n_mk:
         lines.append(f"(+{n_mk - named} mkts no longer on the list)")
+    denied_named = [x for x in left if x.get("why") != "off on purpose"]
+    if denied_named:
+        lines.append("Denied, closest to the bar:")
+        lines += [f"x{i}. {left_short(x)}" for i, x in enumerate(denied_named[:N_DENIED_TEXT], 1)]
+        if len(denied_named) > N_DENIED_TEXT:
+            lines.append(f"(+{len(denied_named) - N_DENIED_TEXT} more in the email)")
     text = "\n".join(lines)
     if len(text) > TEXT_CHARS:
         text = text[: TEXT_CHARS - 3] + "..."
@@ -596,6 +799,14 @@ def relight_msg(r: dict, want_html: bool = False):
              for i, e in enumerate(evs[:N_NAMES], 1)]
     if len(evs) > N_NAMES:
         body.append(f"  +{len(evs) - N_NAMES} more events")
+    if denied_named:
+        body += ["", f"DENIED, BY NAME ({len(denied_named):,}; judged again every pass, closest to the bar first)"]
+        body += [f"  x {left_line(x)}" for x in denied_named[:N_DENIED_BODY]]
+        if len(denied_named) > N_DENIED_BODY:
+            body.append(f"  +{len(denied_named) - N_DENIED_BODY:,} more, further from the bar")
+    if offs:
+        body += ["", "NOT COUNTED, off on purpose (the wave's caps rest nothing on them):"]
+        body += [f"  - {left_line(x)}" for x in offs]
     body += ["", "Passes:"] + [f"  {p['ts']} {p['where']}: {p['taken']} listed (relit {p['relit']}, new {p['new']}, "
                                f"extended {p['extended']}"
                                + (f", split unknown {p['unsplit']}" if p.get("unsplit") else "")
@@ -609,7 +820,11 @@ def relight_msg(r: dict, want_html: bool = False):
         return out
     page = _relight_html(r, dict(n_mk=n_mk, usd=usd, evs=evs, named=named, skipped=skipped, d_mk=d_mk, bar=bar,
                                  ub_up=ub_up, up=up, n_sized=n_sized, held=held, held_n=held_n, budget=budget,
-                                 nw=nw, auto=auto, jump=jump, p0=p0, p1=p1, tot=tot, where=where))
+                                 nw=nw, auto=auto, jump=jump, p0=p0, p1=p1, tot=tot, where=where,
+                                 left=left, named_ub=named_ub, offs=offs, off_n=off_n, mid=mid, late_n=late_n,
+                                 late_line=next((w for w in whys if w.startswith(("Not a new period",
+                                                                                  f"{late_n:,} of them listed"))), "")
+                                 if late_n else ""))
     return out + (page,)
 
 
@@ -626,7 +841,11 @@ def _wave_of(where: str) -> str:
 def _relight_html(r: dict, x: dict) -> str:
     import alert_html as ah
     n_mk, evs, bar = x["n_mk"], x["evs"], x["bar"]
-    if n_mk:
+    if n_mk and x.get("mid"):
+        head = (f"Listed mid-period: {plural(n_mk, 'market')}" + (f" in {plural(len(evs), 'event')}" if evs else "")
+                + f", ~${x['usd']:,.0f}/day")
+        tone = "ink"
+    elif n_mk:
         head = (f"Relit {plural(n_mk, 'market')}" + (f" in {plural(len(evs), 'event')}" if evs else "")
                 + f", ~${x['usd']:,.0f}/day")
         tone = "good"
@@ -637,7 +856,10 @@ def _relight_html(r: dict, x: dict) -> str:
     else:
         head, tone = f"Programs {x['p0']} -> {x['p1']} (+{x['jump']:,}), none listed by the relight tasks", "ink"
     waves = [w for w, n in x["where"].most_common() if n]
-    sub = [f"{x['d_mk']:,} denied"] + ([f"{x['held_n']:,} held over budget"] if x["held_n"] else []) \
+    sub = ([x["late_line"].split(". ", 1)[0][:1].lower() + x["late_line"].split(". ", 1)[0][1:]]
+           if x.get("late_line") else []) \
+        + [f"{x['d_mk']:,} denied"] + ([f"{x['off_n']:,} off on purpose"] if x.get("off_n") else []) \
+        + ([f"{x['held_n']:,} held over budget"] if x["held_n"] else []) \
         + ([f"by wave: " + ", ".join(f"{w} {x['where'][w]:,}" for w in waves)] if n_mk and waves else []) \
         + ([f"programs {x['p0']} -> {x['p1']} (+{x['jump']:,})"] if x["jump"] else [])
     tot = x["tot"]
@@ -673,6 +895,9 @@ def _relight_html(r: dict, x: dict) -> str:
                 continue
             label = {"under bar": f"Under the ${bar:.2f} bar", "no book": "No book to judge",
                      "no quotable side": "No quotable side"}.get(k, k[:1].upper() + k[1:])
+            if k == "under bar" and x.get("named_ub") and len(x["named_ub"]) == v:
+                rows.append([f"<b>{ah.esc(label)}</b>", f"{v:,}", ah.esc(under_bar_named(x["named_ub"], bar))])
+                continue
             if k == "under bar" and x["ub_up"]:
                 if v - x["ub_up"]:
                     rows.append([f"<b>{ah.esc(label)}</b>", f"{v - x['ub_up']:,}",
@@ -686,6 +911,36 @@ def _relight_html(r: dict, x: dict) -> str:
             r_[2] = r_[2][:1].upper() + r_[2][1:]
         parts += [ah.h("Denied", x["d_mk"]), ah.table(["Why", "Mkts", "What it means"], rows, right={1},
                                                        widths={0: "160px"})]
+        dn = [y for y in x.get("left") or [] if y.get("why") != "off on purpose"]
+        if dn:
+            rows = []
+            for y in dn[:60]:
+                tr, c = y.get("tried") or {}, y.get("clears") or {}
+                sides = [sd for sd in ("bid", "ask") if (tr.get(sd) or 0) > 0]
+                if y.get("why") != "under bar":
+                    rows.append([f"<b>{ah.esc(y.get('t'))}</b>", ah.esc(y.get("book") or ""), "", "",
+                                 ah.esc(y.get("why") or ""), "", ""])
+                    continue
+                rows.append([
+                    f"<b>{ah.esc(y.get('t'))}</b>", ah.esc(y.get("book") or ""),
+                    ("both" if len(sides) == 2 else sides[0] if sides else "none")
+                    + ah.small(f"{_ctr(sum((y.get('ahead') or {}).get(sd) or 0 for sd in sides))} ahead"),
+                    f"{_usd0(tr.get('usd') or 0)}" + ah.small(f"{_ctr((tr.get('bid') or 0) + (tr.get('ask') or 0))} ctr"),
+                    f"<b>{_usd2(tr.get('proj') or 0)}</b>" + ah.small(f"in {_hrs(y.get('hrs') or 0)}"),
+                    (f"{_usd0(c['usd'])}" + ah.small(f"{_ctr(c['bid'] + c['ask'])} ctr") if c.get("x")
+                     else "no size" if c else ""),
+                    ah.esc(y.get("wave") or "")])
+            parts += [ah.h("Denied, by market", len(dn)),
+                      ah.note(ah.esc("Each judged at the most the wave would list it at now (its size-ups and $ "
+                                     "ceiling included, not what it rested before), over the hours left in its "
+                                     "period. Closest to the bar first; judged again every pass.")),
+                      ah.table(["Market", "Book", "Quotes", "Most it lists at", "Projects", "Clears at", "Wave"],
+                               rows, right={3, 4, 5})]
+            if len(dn) > 60:
+                parts.append(ah.note(f"+{len(dn) - 60} more in the text part of this email"))
+    if x.get("offs"):
+        parts.append(ah.note("<b>Not counted, off on purpose</b> (the wave's own caps rest nothing on them): "
+                             + ah.chips(ah.esc(y["t"]) for y in x["offs"])))
     if x["held_n"]:
         rows = [[ah.esc(_wave_of(w)), f"{n:,}"] for w, n in sorted(x["held"].items(), key=lambda kv: -kv[1])]
         parts += [ah.h("Held over the scan budget", x["held_n"], tone="amber"),
@@ -982,24 +1237,26 @@ def _upcoming_window(w: dict, now: datetime, fetch_titles: bool) -> dict:
     else:
         green, held = [], [r for r in rows if r["series"] in ask_s]
     shape = w.get("notice") == "needs-you" and bool(w.get("new_shape_over_bar"))
-    denied = [r for r in rows if r["verdict"] in DENIED and r not in held]
+    denied, few = split_few([r for r in rows if r["verdict"] in DENIED and r not in held])
     before = [r for r in rows if r.get("alerted_before") and r["verdict"] in ("FIT", "NEAR", "NEW")]
     already = [r for r in rows if r["verdict"] in ("LISTED", "QUOTED", "MEMBER")]
     g_ev, g_mk = sum(r["events"] for r in green), sum(r["markets"] for r in green)
     g_pool = sum(r["pool_day"] for r in green)
     h_ev, d_ev = sum(r["events"] for r in held), sum(r["events"] for r in denied)
+    f_ev = sum(r["events"] for r in few)
+    nw = f", {f_ev:,} not a wave" if few else ""
     if green:
-        head = f"UPCOMING WAVE {when}: {plural(g_ev, 'event')} would be greenlit, {d_ev:,} denied"
+        head = f"UPCOMING WAVE {when}: {plural(g_ev, 'event')} would be greenlit, {d_ev:,} denied{nw}"
         size = f"{g_mk:,} mkts, ${g_pool:,.0f}/day pools"
         short_head = f"{when}: {plural(g_ev, 'event')} would be greenlit"
     elif shape:
         head = (f"UPCOMING, YOUR CALL (new shape) {when}: {plural(h_ev, 'event')} would be held for you, "
-                f"0 greenlit, {d_ev:,} denied")
+                f"0 greenlit, {d_ev:,} denied{nw}")
         size = f"{sum(r['markets'] for r in held):,} mkts, ${sum(r['pool_day'] for r in held):,.0f}/day pools"
         short_head = f"{when}: {plural(h_ev, 'event')} new shape, held for you"
     else:
         head = (f"UPCOMING, YOUR CALL {when}: {plural(h_ev, 'event')} would be held for you, 0 greenlit, "
-                f"{d_ev:,} denied")
+                f"{d_ev:,} denied{nw}")
         size = ""
         short_head = f"{when}: {plural(h_ev, 'event')} held for you"
 
@@ -1024,6 +1281,8 @@ def _upcoming_window(w: dict, now: datetime, fetch_titles: bool) -> dict:
         by[upcoming_reason(r)] += r["events"]
     if by:
         whys.append("Denied because: " + "; ".join(f"{n} {why}" for why, n in by.most_common()))
+    if few:
+        whys.append(f"Not a wave: {f_ev:,} {NOT_A_WAVE_TEXT}")
 
     pf = w.get("preflight")
     if not green and shape:
@@ -1050,7 +1309,8 @@ def _upcoming_window(w: dict, now: datetime, fetch_titles: bool) -> dict:
         status = "At the start auto mode lists it on the default preset if preflight passes then."
 
     first = (names_of(green, "+") + names_of(held, "?")) if green else names_of(held, "?")
-    rest = names_of(denied, "x")
+    rest_x, rest_few = names_of(denied, "x"), names_of(few, "-")
+    rest = rest_x + rest_few
     names = (first + rest)[:N_NAMES]
     titles = event_titles([n["event"] for n in names]) if fetch_titles else {}
     for n in first + rest:
@@ -1092,6 +1352,13 @@ def _upcoming_window(w: dict, now: datetime, fetch_titles: bool) -> dict:
             ss = sorted((r for r in denied if upcoming_reason(r) == why), key=lambda r: -r["pool_day"])
             b.append(f"  {n} {why}: " + ", ".join(f"{r['series']} ({r['events']})" for r in ss[:12])
                      + (f", +{len(ss) - 12} more" if len(ss) > 12 else ""))
+    if few:
+        b += ["", f"NOT A WAVE (under 5 events in their series): {plural(f_ev, 'event')} in "
+                  f"{plural(len(few), 'series')}, ${sum(r['pool_day'] for r in few):,.0f}/day of pools",
+              f"  {NOT_A_WAVE_LINE[:1].upper() + NOT_A_WAVE_LINE[1:]}.",
+              "  " + ", ".join(f"{r['series']} ({r['events']}, ${r['pool_day']:,.0f}/day)"
+                               for r in sorted(few, key=lambda r: -r["pool_day"])[:15])
+              + (f", +{len(few) - 15} more" if len(few) > 15 else "")]
     if before:
         b += ["", "ALERTED BEFORE (the start won't re-trigger them): " + ", ".join(
             f"{r['series']} {r['verdict']} ({str(r['alerted_before'])[:10]})" for r in before)]
@@ -1099,8 +1366,7 @@ def _upcoming_window(w: dict, now: datetime, fetch_titles: bool) -> dict:
         b += ["", "ALREADY HANDLED (not counted): " + ", ".join(
             f"{r['series']} {r['verdict'].lower()}" for r in already[:15])
             + (f", +{len(already) - 15} more" if len(already) > 15 else "")]
-    b += ["", f"{N_NAMES} NAMES ({', '.join(x for x, on in (('+ greenlit', green), ('? held', held)) if on)}"
-              f"{', x denied' if rest else ''}, richest pools first)"]
+    b += ["", f"{N_NAMES} NAMES ({names_legend(green, held, rest_x, rest_few)}, richest pools first)"]
     b += [f"  {n['mark']}{i}. {ascii_text(n['name'])}  [{n['event']}, ${n['pool_day']:,.0f}/day]"
           for i, n in enumerate(names, 1)]
     return {"head": head, "size": size, "short": short_head, "whys": whys, "status": status,

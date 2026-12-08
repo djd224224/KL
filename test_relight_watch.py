@@ -64,6 +64,37 @@ ELEC_NEW = ELEC_OLD.replace(
     "    2026-11-18 05:07:10Z   RELIT  KXRPRESPRIMARY-28CO-MRUB")
 
 
+class LeftOutFiles(unittest.TestCase):
+    """Jack 2026-12-08 ("which 43 denied?", then "yes fix both"): a registry wave's pass names the
+    markets it left out in left_out_<wave>_<group>.json; the watch attaches the file of each wave
+    pass in the window, and not one older than the pass (a pass that did not write it)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="relight-left-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def put(self, name, group, at):
+        doc = {"at": at, "bar": 1.1, "skipped": {"under bar": 1}, "markets": [{"t": "KXA-1", "why": "under bar"}]}
+        json.dump(doc, open(os.path.join(self.tmp, f"left_out_{name}_{group}.json"), "w", encoding="utf-8"))
+
+    def test_each_wave_pass_gets_its_fresh_file(self):
+        self.put("w1111-elec2028", "main", "2026-12-08T13:17:30Z")
+        self.put("w1114-cryptoev", "main", "2026-12-08T11:00:00Z")         # an older pass's: not this one
+        takes = [{"ts": "2026-12-08 13:02:10Z", "where": "waves task / wave w1111-elec2028 main"},
+                 {"ts": "2026-12-08 13:17:40Z", "where": "waves task / wave w1111-elec2028 main"},
+                 {"ts": "2026-12-08 13:17:50Z", "where": "waves task / wave w1114-cryptoev main"},
+                 {"ts": "2026-12-08 13:18:00Z", "where": "waves task / wave w1111-statenom near"},   # no file
+                 {"ts": "2026-12-08 13:19:00Z", "where": "election scan / pass 1: 2028"}]           # not a wave
+        got = rw.left_out_for(takes, self.tmp)
+        self.assertEqual(list(got), ["waves task / wave w1111-elec2028 main"])
+        self.assertEqual(got["waves task / wave w1111-elec2028 main"]["markets"][0]["t"], "KXA-1")
+        self.assertEqual(rw._minus_min("2026-12-08 00:05:00Z", 15), "2026-12-07 23:50:00Z")
+        # judged against the wave's LATEST pass: a file from the 13:02 pass is older than the 13:47 one
+        self.put("w1111-elec2028", "main", "2026-12-08T13:02:00Z")
+        later = takes[:1] + [dict(takes[1], ts="2026-12-08 13:47:40Z")]
+        self.assertEqual(rw.left_out_for(later, self.tmp), {})
+
+
 class ScanCounts(unittest.TestCase):
     """Jack 2026-11-18: "i didnt get an email and text confirming the relight" -- the
     05:28Z alert said "4 markets listed" for the 976-market w1111-elec2028 relight."""

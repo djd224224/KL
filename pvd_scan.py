@@ -94,6 +94,18 @@ SERIES_PREFIXES = None   # --series KXFOO,KXBAR: membership by series prefix, no
 VOTE_CHECK = True        # --no-vote-check: don't require a verified voting day in the past
 STOP_CAP = None          # --stop-cap ISO: no entry stops later than this (e.g. before a game / release)
 REPORT = None            # --report PATH: every scored market + skip counts, JSON + CSV
+# LEFT OUT, BY NAME (Jack 2026-12-08, of "RELIGHT: 1 event (2 mkts) listed (~$1/day), 43 mkts denied":
+# "which 43 denied? says 42 under the bar...is that based on previous resting size? whats needed to
+# get it over the bar?", then "yes fix both"). The alert had only the scan's counts. A registry
+# wave's --write pass (pvd_waves.py sets PVD_SCAN_LEFT_OUT) now writes every market it left out to
+# that file each pass -- why, its book, the most the wave would list it at and what that projects in
+# the hours LEFT in its period, the orders ahead of it, and the size that would clear the bar (or
+# that none does) -- for relight_watch.py and wave_alert.py to name them. "Off on purpose" (every
+# side it could quote capped at 0 by the wave's own --side-cap, e.g. KXJEFFRIESFIRST:0:0) is its own
+# reason now, not "under bar": no size changes it.
+LEFT_OUT = os.environ.get("PVD_SCAN_LEFT_OUT", "").strip() or None
+LEFT_OUT_CLEARS_SEC = float(os.environ.get("PVD_SCAN_LEFT_OUT_SEC", "20") or 20)   # "what clears": a pass's time
+LEFT_OUT_TOP_MULT = 4096.0   # ...searched up to this multiple of the bank max; past it "no size clears it"
 GO_LIVE = "2026-11-04T13:49:12Z"   # the 11/04 list went live: entries without period_start date from it
 DEAD_SIZE = int(os.environ.get("PVD_SCAN_DEAD_SIZE", "120"))       # a side, dead books
 LIVE_SIZE = int(os.environ.get("PVD_SCAN_LIVE_SIZE", "80"))        # a side, live books
@@ -638,6 +650,12 @@ def scan(write: bool) -> int:
     taken = []
     if cands:
         taken = score_and_pick(client, cands, L, now, summary)
+    left = summary.pop("_left_out", [])
+    if LEFT_OUT:
+        try:
+            write_left_out(left, summary.get("skipped") or {}, now)
+        except OSError as e:
+            log(f"! left-out file not written ({LEFT_OUT}): {e}")
     summary["taken"] = [{k: (zs(v) if isinstance(v, datetime) else v) for k, v in x.items()} for x in taken]
     if write and taken:
         stamp = now.strftime("%Y-%m-%dT%H:%MZ")
@@ -864,6 +882,53 @@ def own_live_collateral(L: dict, now, past) -> float:
                and ts(e["stop"]) > now and t not in past)
 
 
+def clears_at(rate, size_at, usd_at, hrs: float, x0: float = 1.0, top: float = None) -> dict:
+    """(LEFT OUT) the smallest quarter-step multiple of the bank max whose size projects the bar in
+    `hrs`: `top` x first (one read settles a market no size clears), then doubling from x0 and
+    bisection (~25 share reads). {"x", "bid", "ask", "usd", "proj"}; with "x" None when even `top` x
+    doesn't (its size and projection then). Call it with the market's own rate / size_at / usd_at
+    while they are bound: they read the scan loop's variables."""
+    top = top or LEFT_OUT_TOP_MULT
+    step = MULT_STEP
+
+    def proj(x):
+        sb, sa = size_at(x)
+        return rate(sb, sa) * hrs / 24, (sb, sa)
+
+    def rec(x, p, sz):
+        return {"x": x, "bid": sz[0], "ask": sz[1], "usd": round(usd_at(*sz), 2), "proj": round(p, 3)}
+    p_top, sz_top = proj(top)
+    if p_top < BAR:
+        return rec(None, p_top, sz_top)     # one read: no size clears it
+    lo, x = 0.0, max(x0, step)
+    while True:
+        p, sz = proj(x)
+        if p >= BAR:
+            break
+        if x >= top:
+            return rec(None, p, sz)
+        lo, x = x, min(x * 2, top)
+    k_lo, k_hi = int(math.floor(lo / step + 1e-9)), int(math.ceil(x / step - 1e-9))   # x cleared: k_hi does
+    while k_hi - k_lo > 1:
+        mid = (k_lo + k_hi) // 2
+        if proj(mid * step)[0] >= BAR:
+            k_hi = mid
+        else:
+            k_lo = mid
+    p, sz = proj(k_hi * step)
+    return rec(k_hi * step, p, sz)
+
+
+def write_left_out(left: list, why: dict, now) -> None:
+    """(LEFT OUT) this pass's left-out markets to LEFT_OUT, swapped in whole."""
+    doc = {"at": zs(now), "bar": BAR, "series": list(SERIES_PREFIXES or []), "skipped": why,
+           "markets": left}
+    tmp = LEFT_OUT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=1, default=str)
+    replace_retry(tmp, LEFT_OUT)
+
+
 def keep_level(e: dict, x: dict, stamp: str) -> None:
     """(HARD LEVEL) a market listed for a new period on its hard $ level: the note, and the level
     itself, which carries into the period as the tune carries it -- with no "period", so the tune
@@ -975,6 +1040,8 @@ def score_and_pick(client, cands, L, now, summary):
         books = dict(ex.map(book, sorted(past)))
 
     scored, why = [], {"no book": 0, "no quotable side": 0, "under bar": 0}
+    left = []                                   # (LEFT OUT) every market left out, by name
+    clears_s, clears_skip = 0.0, 0              # ...the time "what clears" took, and the ones past it
     n_held, held_nobook, n_lvl_under = 0, [], 0
     mults, carry_tab = {}, {}
     if CARRY and MULT_FILE:
@@ -992,6 +1059,7 @@ def score_and_pick(client, cands, L, now, summary):
         ob = books.get(t)
         if not ob:
             why["no book"] += 1
+            left.append({"t": t, "ev": m.get("event_ticker"), "why": "no book", "book": "no read"})
             continue
         pr = cands[t]
         y0, n0 = imm.orderbook_levels(ob)
@@ -1000,6 +1068,8 @@ def score_and_pick(client, cands, L, now, summary):
         n = {int(p): float(q) for p, q in n0 if q > 0}
         if not y or not n:
             why["no book"] += 1
+            left.append({"t": t, "ev": m.get("event_ticker"), "why": "no book",
+                         "book": f"{max(y) if y else '-'}x{100 - max(n) if n else '-'}"})
             if HELD_RELIST and t in HELD:
                 held_nobook.append(t)
             continue
@@ -1036,6 +1106,8 @@ def score_and_pick(client, cands, L, now, summary):
                 n_held += 1
                 continue
             why["no quotable side"] += 1
+            left.append({"t": t, "ev": m.get("event_ticker"), "why": "no quotable side", "book": f"{bb}x{ba}",
+                         "last": last})
             continue
 
         def rate(bs, as_):
@@ -1068,6 +1140,7 @@ def score_and_pick(client, cands, L, now, summary):
         fb = int(round(bs * cmb)) if ok_b and cmb > 1.0 else bs
         fa = int(round(as_ * cma)) if ok_a and cma > 1.0 else as_
         r = rate(*capped(fb, fa))
+        tried = capped(fb, fa)                  # (LEFT OUT) the most it was judged at, so far
         tiered = None
         tiers_on = ((bool(CHEAP_TIERS) or any(k[0] == ser for k in SERIES_TIERS))
                     and t not in TIER_SKIP and ser not in TIER_SKIP)
@@ -1088,6 +1161,7 @@ def score_and_pick(client, cands, L, now, summary):
                 # events ended")
                 sized = size_at(cx)
                 r, mult, carried = rate(*sized), cx, cwhy
+                tried = sized
         if r * hrs / 24 < BAR and tiers_on and not carried:
             # CHEAP SIDES AT THE WAVE'S SIZE: judged again with each cheap side at the
             # tier size the wave's tune will rest it at (the entry keeps the flat size)
@@ -1096,6 +1170,7 @@ def score_and_pick(client, cands, L, now, summary):
             tb, ta = capped(tb, ta)
             if (tb, ta) != capped(fb, fa):
                 r2 = rate(tb, ta)
+                tried = (tb, ta)
                 if r2 * hrs / 24 >= BAR:
                     r, tiered = r2, (tb, ta)
         if r * hrs / 24 < BAR and MAX_MULT > mult:
@@ -1106,6 +1181,7 @@ def score_and_pick(client, cands, L, now, summary):
                 x_ = k * MULT_STEP
                 sb, sa = size_at(x_)
                 r3 = rate(sb, sa)
+                tried = (sb, sa)
                 if r3 * hrs / 24 >= BAR:
                     r, sized, mult = r3, (sb, sa), x_
                     break
@@ -1126,6 +1202,7 @@ def score_and_pick(client, cands, L, now, summary):
                 if usd_at(sb, sa) > usd_max + 1e-9:
                     break
                 r3 = rate(sb, sa)
+                tried = (sb, sa)
                 if r3 * hrs / 24 >= BAR:
                     r, sized, mult, usd_sized = r3, (sb, sa), x_, round(usd_at(sb, sa), 2)
                     break
@@ -1141,12 +1218,46 @@ def score_and_pick(client, cands, L, now, summary):
                 sb_ = max(min(sb0, 2), int(math.floor(sb0 * f_))) if ok_b and sb0 >= 1 and tb_c > 0 else sb0
                 sa_ = max(min(sa0, 2), int(math.floor(sa0 * f_))) if ok_a and sa0 >= 1 and ta_c > 0 else sa0
                 r, sized, tiered, lvl_ = rate(sb_, sa_), (sb_, sa_), None, cap_lv
+                tried = (sb_, sa_)
                 usd_sized = None
         held_ = None
         if r * hrs / 24 < BAR:
             n_lvl_under += lvl_ is not None
             if not (HELD_RELIST and t in HELD):
-                why["under bar"] += 1         # can't clear $1.30 by its program end even at full size
+                # OFF ON PURPOSE: every side it could quote capped at 0 by the wave's own side caps
+                # (no size changes that); else under the bar
+                off = all(c == 0 for c, ok in ((cap_b, ok_b), (cap_a, ok_a)) if ok)
+                if off:
+                    why["off on purpose"] = why.get("off on purpose", 0) + 1
+                else:
+                    why["under bar"] += 1     # can't clear $1.10 in the hours left, even at the most it lists at
+                if LEFT_OUT:
+                    pt = rate(*tried) * hrs / 24 if not off else 0.0
+                    rec_ = {
+                        "t": t, "ev": m.get("event_ticker"), "why": "off on purpose" if off else "under bar",
+                        "book": f"{bb}x{ba}", "last": last,
+                        "sides": [sd for sd, ok in (("bid", ok_b), ("ask", ok_a)) if ok],
+                        "cost": {"bid": tb_c if ok_b else None, "ask": ta_c if ok_a else None},
+                        "caps": {"bid": cap_b, "ask": cap_a},
+                        "ahead": {"bid": sum(q for p_, q in y.items() if p_ >= qb) if ok_b else None,
+                                  "ask": sum(q for p_, q in n.items() if p_ >= 100 - qa) if ok_a else None},
+                        "hrs": round(hrs, 2), "end": zs(pr["end"]), "pool_day": round(pr["pd"], 2),
+                        "pool_left": round(pr["pd"] * hrs / 24, 2),
+                        "tried": {"bid": tried[0], "ask": tried[1], "usd": round(usd_at(*tried), 2),
+                                  "proj": round(pt, 3)},
+                        "carried": carried, "usd_max": usd_max, "lvl": lvl_}
+                    # what clears, HERE: rate / size_at / usd_at read this market's loop variables
+                    # (after the loop they would read the last market's)
+                    if not off and clears_s < LEFT_OUT_CLEARS_SEC:
+                        t0_ = time.monotonic()
+                        try:
+                            rec_["clears"] = clears_at(rate, size_at, usd_at, hrs, max(mult, 1.0))
+                        except Exception as e:  # noqa: BLE001 -- a name without "what clears" still helps
+                            rec_["clears_error"] = str(e)[:120]
+                        clears_s += time.monotonic() - t0_
+                    elif not off:
+                        clears_skip += 1
+                    left.append(rec_)
                 continue
             # HELD MARKETS RELIST: listed for its unwind, under the bar, at the size it was judged at
             held_, n_held = HELD[t], n_held + 1
@@ -1158,6 +1269,11 @@ def score_and_pick(client, cands, L, now, summary):
                            rate=r, proj=r * hrs / 24, coll=coll, roi=r / coll if coll else 0.0, pd=pr["pd"],
                            start=pr["start"], end=pr["end"], ext=bool(pr.get("extend")),
                            relit=t in L and not pr.get("extend"), book=f"{bb}x{ba}", qb=qb, qa=qa, c=c))
+    if LEFT_OUT:
+        left.sort(key=lambda x: (x["why"] != "under bar", -((x.get("tried") or {}).get("proj") or 0.0)))
+        summary["_left_out"] = left
+        log(f"left out {len(left)} named; what clears took {clears_s:.1f}s"
+            + (f", {clears_skip} past the {LEFT_OUT_CLEARS_SEC:g}s budget" if clears_skip else ""))
     scored.sort(key=lambda x: -x["roi"])
     if REPORT:
         import csv

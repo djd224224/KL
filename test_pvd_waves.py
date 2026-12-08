@@ -1076,5 +1076,24 @@ class RunLinesTests(unittest.TestCase):
         self.assertEqual(pw.run_lines(["    WROTE 2026-11-18T05:07:12Z 4 series since ...", "x"], 1), ["x"])
 
 
+class LeftOutFile(unittest.TestCase):
+    """Jack 2026-12-08 ("which 43 denied?", then "yes fix both"): a wave's --write scan names the
+    markets it left out in its own file, beside the registry; a dry run writes none."""
+
+    def test_a_write_pass_hands_each_group_its_file(self):
+        seen = []
+        a = argparse.Namespace(write=True)
+        with mock.patch.object(pw, "scan_cmd", lambda w, write, group="main": (["scan", group], {"X": "1"})),                 mock.patch.object(pw, "tune_cmd", lambda *a_, **k: ["tune"]),                 mock.patch.object(pw, "run_one", lambda cmd, env=None, tail=4: seen.append((cmd, env)) or 0),                 redirect_stdout(io.StringIO()):
+            pw._run_wave("w1111-elec2028", {"series": ["KXA"], "near": ["KXB"]}, a)
+            scans = [env for cmd, env in seen if cmd[0] == "scan"]
+            self.assertEqual([e["PVD_SCAN_LEFT_OUT"] for e in scans],
+                             [pw.left_out_path("w1111-elec2028", "main"), pw.left_out_path("w1111-elec2028", "near")])
+            self.assertEqual(os.path.basename(scans[1]["PVD_SCAN_LEFT_OUT"]), "left_out_w1111-elec2028_near.json")
+            self.assertEqual(os.path.dirname(scans[0]["PVD_SCAN_LEFT_OUT"]), os.path.dirname(pw.REGISTRY))
+            seen.clear()
+            pw._run_wave("w1111-elec2028", {"series": ["KXA"]}, argparse.Namespace(write=False))
+            self.assertNotIn("PVD_SCAN_LEFT_OUT", [e for c, e in seen if c[0] == "scan"][0])
+
+
 if __name__ == "__main__":
     unittest.main()
