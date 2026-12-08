@@ -31,11 +31,15 @@ class WaveAlertTests(unittest.TestCase):
     def test_live_counts_reasons_and_ten_names(self):
         text, push, subject, body = self.msg("live", listed=12, est_day=40)
         lines = text.splitlines()
-        self.assertEqual(lines[0], "WAVE w1108-x LIVE: 12 events greenlit, 7 denied (12 mkts listed, ~$40/day est)")
+        # Jack 2026-12-08 ("why is 'under 5 events' grounds for denial?", then "yes fix both"): a
+        # series under 5 events is not a wave, not denied
+        self.assertEqual(lines[0], "WAVE w1108-x LIVE: 12 events greenlit, 6 denied, 1 not a wave "
+                                   "(12 mkts listed, ~$40/day est)")
         self.assertTrue(lines[1].startswith("Greenlit because: 8 have 5+ events in one series"))
         self.assertIn("4 settle in 1-14d", lines[1])
-        self.assertEqual(lines[2], "Denied because: 6 Sports; 1 under 5 events in their series")
-        names = lines[3:]
+        self.assertEqual(lines[2], "Denied because: 6 Sports")
+        self.assertEqual(lines[3], "Not a wave: 1 under 5 events in their series (the bot's own selection decides these)")
+        names = lines[4:]
         self.assertEqual(len(names), 10)
         self.assertTrue(all(n.startswith("+") for n in names))   # 12 greenlit fill all 10
         self.assertTrue(names[0].startswith("+1. KXGOOD event 0 happen?"))   # "Will " dropped
@@ -45,27 +49,35 @@ class WaveAlertTests(unittest.TestCase):
         self.assertEqual(push, lines[0])
         self.assertTrue(subject.startswith("market-wave: WAVE w1108-x LIVE"))
         self.assertIn("ALREADY HANDLED (not counted): KXRT member", body)
-        self.assertIn("Denied, top names:", body)
+        self.assertIn("Denied and not a wave, top names:", body)
+        self.assertIn("NOT A WAVE (under 5 events in their series): 1 event in 1 series, $186/day of pools", body)
+        self.assertIn("The wave check only auto-lists a series with 5+ events (your 11/08 rule); the bot's own "
+                      "selection decides these", body)
+        self.assertIn("KXONE (1, $186/day)", body)
+        self.assertNotIn("under 5 events in their series", body.split("DENIED")[1].split("NOT A WAVE")[0])
+        self.assertIn("(+ greenlit, x denied, - not a wave, richest pools first)", body)
 
     def test_denied_names_fill_the_ten_when_few_greenlit(self):
         d = dict(DETECT, new_near_series=[], series=[series("KXGOOD", "FIT", 3, 400.0)] + DETECT["series"][2:])
         text, *_ = wa.wave_msg(d, "live", "w", "", None, None, fetch_titles=False)
-        names = text.splitlines()[3:]
-        self.assertEqual([n[0] for n in names], ["+"] * 3 + ["x"] * 7)
+        names = text.splitlines()[4:]
+        self.assertEqual([n[0] for n in names], ["+"] * 3 + ["x"] * 6 + ["-"])   # not a wave last
 
     def test_not_live_says_why_first(self):
         text, *_ = self.msg("not-live", why_not="shard-0 cash $3.2k < $5k")
         lines = text.splitlines()
-        self.assertTrue(lines[0].startswith("WAVE w1108-x NOT LIVE: 12 events passed but not quoted, 7 denied"))
+        self.assertTrue(lines[0].startswith("WAVE w1108-x NOT LIVE: 12 events passed but not quoted, 6 denied, "
+                                            "1 not a wave"), lines[0])
         self.assertEqual(lines[1], "Not live because: shard-0 cash $3.2k < $5k")
         self.assertTrue(lines[2].startswith("Passed because: "))
 
     def test_needs_you_holds_the_check_series(self):
         text, *_ = self.msg("needs-you")
         lines = text.splitlines()
-        self.assertEqual(lines[0], "WAVE? Your call: 6 events held for you, 0 greenlit, 1 denied")
+        self.assertEqual(lines[0], "WAVE? Your call: 6 events held for you, 0 greenlit, 0 denied, 1 not a wave")
         self.assertEqual(lines[1], "Held for you because: 6 Sports")
-        self.assertTrue(all(n.startswith("?") or n.startswith("x") for n in lines[3:]))
+        self.assertEqual(lines[2], "Not a wave: 1 under 5 events in their series (the bot's own selection decides these)")
+        self.assertEqual([n[0] for n in lines[3:]], ["?"] * 6 + ["-"])
 
     def test_names_fold_to_ascii_and_drop_the_date_when_long(self):
         self.assertEqual(wa.text_name("Will New York City’s rent rise?"), "New York City's rent rise?")
@@ -86,7 +98,7 @@ class WaveAlertTests(unittest.TestCase):
         text, push, subject, body = wa.wave_msg(d, "needs-you", "", "", None, None, fetch_titles=False)
         lines = text.splitlines()
         self.assertEqual(lines[0], "WAVE? Your call, new shape: 16 events held for you (16 mkts, $1,000/day pools), "
-                                   "0 greenlit, 1 denied")
+                                   "0 greenlit, 0 denied, 1 not a wave")
         self.assertEqual(lines[1], "Held for you because: 16 new shape (Entertainment): no wave has run one")
         self.assertIn(wa.NEW_SHAPE_NOTE, body)
         self.assertTrue(wa.wave_do_text("needs-you", d))
@@ -99,7 +111,8 @@ class WaveAlertTests(unittest.TestCase):
         d = dict(DETECT, series=DETECT["series"] + [yt], new_check_series=["KXNFLX", "KXSHOW"])
         text, push, subject, body = wa.wave_msg(d, "live", "w1108-x", "", 12, 40, fetch_titles=False)
         lines = text.splitlines()
-        self.assertEqual(lines[0], "WAVE w1108-x LIVE: 12 events greenlit, 7 denied (12 mkts listed, ~$40/day est)")
+        self.assertEqual(lines[0], "WAVE w1108-x LIVE: 12 events greenlit, 6 denied, 1 not a wave "
+                                   "(12 mkts listed, ~$40/day est)")
         self.assertIn("Held for you because: 6 new shape (Entertainment): no wave has run one", lines)
         self.assertIn("HELD FOR YOUR CALL: 6 events in 1 series", body)
 
@@ -238,9 +251,11 @@ class DarkAndRelightWordingTests(unittest.TestCase):
         self.assertEqual(lines[1], "Listed because: their share of the pool projects over the $1.10 bar by the "
                                    "period end (new 125, relit 0, extended 0)")
         den = [ln for ln in lines if ln.startswith("Denied because: ")]
-        self.assertEqual(den, ["Denied because: 211 under the $1.10 bar: their share of the pool at the wave's size "
-                               "projects under $1.10 by the period end (Kalshi pays nothing under $1 a market per "
-                               "period)"])
+        # Jack 2026-12-08: "is that based on previous resting size?" -- no: the most the wave would
+        # list them at, over the hours LEFT in their period
+        self.assertEqual(den, ["Denied because: 211 under the $1.10 bar: their share of the pool at the most the "
+                               "wave would list them at projects under $1.10 in the hours left in their period "
+                               "(Kalshi pays nothing under $1 a market per period)"])
         # with the size-up (Jack: "1.5-3x the size"), and a second wave without it in the window
         sized = dict(fx, ts="2026-11-18 20:02:29Z", taken=201, new=201, usd_day=76.0, sized=189, bank_max=300,
                      sized_cap=2.0, skipped={"no book": 2, "no quotable side": 0, "under bar": 1})
@@ -249,12 +264,12 @@ class DarkAndRelightWordingTests(unittest.TestCase):
         lines = wa.relight_msg(dict(r, listed=202, usd_day=78.0, passes=[sized, other]))[0].splitlines()
         self.assertTrue(lines[1].endswith("; 189 of them only sized up, to at most 2x the wave's bank size"), lines[1])
         den = [ln for ln in lines if ln.startswith("Denied because: ")][0]
-        self.assertEqual(den, "Denied because: 3 under the $1.10 bar: their share of the pool at the wave's size "
-                              "projects under $1.10 by the period end (Kalshi pays nothing under $1 a market per "
-                              "period); 1 under the $1.10 bar: their share of the pool even sized up to 2x the "
-                              "wave's bank size (300 a side, cheap tiers on top) projects under $1.10 by the period "
-                              "end (Kalshi pays nothing under $1 a market per period); 2 with no book to judge "
-                              "(an empty side, or no book read)")
+        self.assertEqual(den, "Denied because: 3 under the $1.10 bar: their share of the pool at the most the wave "
+                              "would list them at projects under $1.10 in the hours left in their period (Kalshi "
+                              "pays nothing under $1 a market per period); 1 under the $1.10 bar: their share of the "
+                              "pool even sized up to 2x the wave's bank size (300 a side, cheap tiers on top) "
+                              "projects under $1.10 in the hours left in their period (Kalshi pays nothing under $1 "
+                              "a market per period); 2 with no book to judge (an empty side, or no book read)")
 
     def test_markets_held_over_budget_are_said(self):
         # Jack 2026-12-02: "Yes, both", after "why didnt i get email for relight of the upcoming US elections markets?": 11/25 05:07Z said "162 mkts listed, 0 mkts denied" with 94 held
@@ -475,13 +490,16 @@ class HtmlPartTests(unittest.TestCase):
         self.assertIn("Your call: 7 events held for you", page)
         self.assertIn("checked 12:10 AM ET for programs since 11:30 PM ET: 120 new programs", page)
         start = page.index("Held for your call")
-        held = page[start:page.index(">Denied", start)]                # up to the Denied heading (a tile says Denied too)
+        held = page[start:page.index(">Not a wave", start)]            # up to the Not a wave heading (a tile says it too)
         self.assertLess(held.index("KXCOACH"), held.index("KXNFLX"))   # richest pool first
         self.assertIn("Info-risk: Pick for a post", held)                # the long sentence, folded
         self.assertIn("&ldquo;Coaches Out&rdquo;", held)
         self.assertNotIn("one person or office decides it, when it chooses</td>", held)
         self.assertIn("white-space:nowrap", held)                        # the settle dates stay on a line
-        self.assertIn("KXONE (1)", page)                                 # denied, by reason
+        nw = page[page.index(">Not a wave: under 5 events in their series"):]   # not denied: its own section
+        self.assertIn("KXONE (1, $186", nw)
+        self.assertIn("the bot&#x27;s own selection decides these", nw.replace("&#39;", "&#x27;"))
+        self.assertNotIn(">Denied <span", page)                           # no denied series: no Denied section
         self.assertIn("Already handled", page)
         self.assertIn(wa.TUNE_NOTE, page)
         for outcome in ("live", "not-live", "error"):
@@ -503,7 +521,8 @@ class HtmlPartTests(unittest.TestCase):
         page = out[5]
         self.assertIn("Relit 14 markets, ~$4/day", page)
         self.assertIn("Under the $1.10 bar", page)
-        self.assertIn("Their share of the pool at the wave", page)
+        self.assertIn("Their share of the pool at the most the wave would list them at projects under $1.10 in the "
+                      "hours left in their period", page)
         self.assertIn("No book to judge", page)
         self.assertIn("An empty side, or no book read", page)
         self.assertIn("w1111-elec2028", page)
@@ -548,6 +567,137 @@ class HtmlPartTests(unittest.TestCase):
         m = sae.build("s", "plain body", "<div>page</div>")
         self.assertEqual(m.get_content_type(), "multipart/alternative")
         self.assertEqual([p.get_content_type() for p in m.get_payload()], ["text/plain", "text/html"])
+
+
+class LeftOutByNameTests(unittest.TestCase):
+    """Jack 2026-12-08, of "RELIGHT: 1 event (2 mkts) listed (~$1/day), 43 mkts denied": "which 43
+    denied? says 42 under the bar...is that based on previous resting size? whats needed to get it
+    over the bar?", then "yes fix both. and why do i get a new relight email if they've been lit for
+    a while already?" The alert names the denied (the scan's left-out file), judges them at the most
+    the wave would list them at over the hours LEFT, leaves a market off on purpose out of the count,
+    and heads a mid-period listing as one."""
+
+    W = "waves task / wave w1111-elec2028 main"
+
+    @staticmethod
+    def ub(t, proj, usd, clears_usd):
+        return {"t": t, "ev": t.rsplit("-", 1)[0], "why": "under bar", "book": "3/4", "hrs": 63.7,
+                "end": "2026-12-11T05:00:00Z", "ahead": {"bid": 20000, "ask": 5000},
+                "tried": {"bid": 300, "ask": 300, "usd": usd, "proj": proj},
+                "clears": ({"x": 2.5, "bid": 700, "ask": 700, "usd": clears_usd, "proj": 1.12} if clears_usd
+                           else {"x": None, "proj": 0.4})}
+
+    def relight(self, with_file=True):
+        recs = [self.ub("KXDPRESPRIMARY-28NY-MKEL", 1.08, 1500, 1640),
+                self.ub("KXDPRESPRIMARY-28LA-JTAL", 0.92, 1200, 2100),
+                self.ub("KXRPRESPRIMARY-28IA-NHAL", 0.31, 900, None),
+                {"t": "KXJEFFRIESFIRST-27", "why": "off on purpose", "book": "1/2"},
+                {"t": "KXDPRESPRIMARY-28SC-MOBA", "why": "no book", "book": None}]
+        sk = {"no book": 1, "under bar": 3, "off on purpose": 1}
+        r = {"since": "2026-12-08 13:10:00Z", "until": "2026-12-08 13:21:00Z", "listed": 2, "usd_day": 1.0,
+             "programs_before": 7000, "programs_now": 7000, "programs_jump": 0,
+             "passes": [{"ts": "2026-12-08 13:17:40Z", "where": self.W, "taken": 2, "new": 0, "relit": 2,
+                         "extended": 0, "usd_day": 1.0, "bar": 1.10, "skipped": dict(sk)}]}
+        if with_file:
+            r["left_out"] = {self.W: {"at": "2026-12-08T13:17:30Z", "bar": 1.1, "skipped": dict(sk),
+                                      "markets": recs}}
+        return r
+
+    EV = [{"event": "KXDPRESPRIMARY-28CO", "name": "Colorado Democratic primary", "markets": 2, "late": 2,
+           "since": wa._iso("2026-12-04T05:00:00Z"), "stop": wa._iso("2026-12-11T05:00:00Z")}]
+
+    def msg(self, r, ev=None, **kw):
+        from unittest import mock
+        with mock.patch.object(wa, "relight_names", return_value=self.EV if ev is None else ev):
+            return wa.relight_msg(r, **kw)
+
+    def test_a_mid_period_listing_says_so_and_names_the_denied(self):
+        text, push, subject, body, big, page = self.msg(self.relight(), want_html=True)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "MID-PERIOD LISTING: 1 event (2 mkts) cleared the bar (~$1/day), 4 mkts still denied")
+        self.assertIn("Not a new period: their programs have run since Fri 12/04 12:00 AM ET (to Fri 12/11 12:00 AM "
+                      "ET). A market left off the list is judged again every 15 min; these cleared the bar on this "
+                      "pass", lines)
+        # the text keeps the short reason; the email says the size, the hours left and what clears
+        self.assertIn("Denied because: 3 under the $1.10 bar: their share of the pool at the most the wave would list "
+                      "them at projects under $1.10 in the hours left in their period (Kalshi pays nothing under $1 a "
+                      "market per period); 1 with no book to judge (an empty side, or no book read)", lines)
+        self.assertIn("at the most the wave would list each at now ($900-$1,500 of orders at the touch, its size-ups "
+                      "and $ ceiling included; not what it rested before) they project $0.31-$1.08 in the 64 h left "
+                      "in their period (it ends Fri 12/11 12:00 AM ET)", body)
+        self.assertIn("Clearing it would take $1,640-$2,100 of orders each (1,400 contracts), $3,740 in all for the 2 "
+                      "that can; 1 can't clear it at any size", body)
+        self.assertIn("DENIED, BY NAME (4; judged again every pass, closest to the bar first)", body)
+        self.assertIn("  x KXDPRESPRIMARY-28NY-MKEL  book 3/4, both sides, 25k ahead: $1.08 at $1,500 (600) in 64 h; "
+                      "clears at $1,640 (1,400)", body)
+        self.assertIn("no size clears it (tops out at $0.40)", body)
+        self.assertIn("  x KXDPRESPRIMARY-28SC-MOBA  no book to judge: no book read", body)
+        self.assertEqual(wa.left_line({"t": "KXA-1", "why": "no book", "book": "-x1"}),
+                         "KXA-1  no book to judge: an empty side (book -x1)")
+        # off on purpose: named, not counted as denied
+        self.assertIn("Not counted: 1 off on purpose (the wave's own caps rest nothing on them): KXJEFFRIESFIRST-27",
+                      lines)
+        self.assertNotIn("KXJEFFRIESFIRST-27", body.split("DENIED, BY NAME")[1].split("NOT COUNTED")[0])
+        # the text (sent only for a big relight) names the closest when it has room: the email always does
+        self.assertEqual(wa.left_short(self.ub("KXDPRESPRIMARY-28NY-MKEL", 1.08, 1500, 1640)),
+                         "KXDPRESPRIMARY-28NY-MKEL: $1.08 at $1,500, clears $1,640")
+        self.assertEqual(wa.left_short(self.ub("KXRPRESPRIMARY-28IA-NHAL", 0.31, 900, None)),
+                         "KXRPRESPRIMARY-28IA-NHAL: $0.31 at $900, no size clears")
+        self.assertTrue(text.isascii())
+        self.assertLessEqual(len(text), wa.TEXT_CHARS)
+        self.assertEqual(push, lines[0])
+        self.assertFalse(big)
+        self.assertIn("Listed mid-period: 2 markets in 1 event, ~$1/day", page)
+        self.assertIn("Denied, by market", page)
+        self.assertIn("KXRPRESPRIMARY-28IA-NHAL", page)
+        self.assertIn("Not counted, off on purpose", page)
+
+    def test_a_new_period_listing_is_still_a_relight(self):
+        ev = [dict(self.EV[0], late=0, since=None, stop=None)]
+        text = self.msg(self.relight(), ev=ev)[0]
+        self.assertTrue(text.startswith("RELIGHT: 1 event (2 mkts) listed (~$1/day), 4 mkts denied"), text)
+        self.assertNotIn("Not a new period", text)
+        mixed = [dict(self.EV[0], late=1)]
+        self.assertIn("1 of them listed mid-period: their programs have run since", self.msg(self.relight(), ev=mixed)[0])
+
+    def test_without_a_left_out_file_the_log_counts_still_count(self):
+        # a wave whose scan wrote no file (or a stale one): the pass's own counts, off on purpose aside
+        text, push, subject, body, big = self.msg(self.relight(with_file=False))
+        self.assertTrue(text.startswith("MID-PERIOD LISTING: 1 event (2 mkts) cleared the bar (~$1/day), 4 mkts "
+                                        "still denied"), text)
+        self.assertIn("Not counted: 1 off on purpose (the wave's own caps rest nothing on them)", text)
+        self.assertNotIn("DENIED, BY NAME", body)
+
+    def test_relight_names_marks_a_listing_an_hour_into_its_period_as_late(self):
+        import sys
+        import types
+        from unittest import mock
+        doc = {"markets": {
+            "KXDPRESPRIMARY-28CO-RWAR": {"added": "scan 2026-12-08T13:15Z (relit)", "period_start": "2026-12-04T05:00:00Z",
+                                         "stop": "2026-12-11T05:00:00Z"},
+            "KXDPRESPRIMARY-28CO-KHAR": {"added": "scan 2026-12-08T13:15Z (relit)", "period_start": "2026-12-04T05:00:00Z",
+                                         "stop": "2026-12-11T05:00:00Z"},
+            "KXDPRESPRIMARY-28NV-PBUT": {"added": "scan 2026-12-08T13:15Z (relit)", "period_start": "2026-12-08T13:00:00Z"},
+            "KXDPRESPRIMARY-28NV-OLD": {"added": "scan 2026-12-07T05:00Z (relit)", "period_start": "2026-12-04T05:00:00Z"}}}
+        fake = types.ModuleType("kalshi_reads")
+        fake.kalshi_get = lambda *a, **k: {"markets": []}
+        with mock.patch.object(wa, "load", return_value=doc), mock.patch.object(wa, "event_titles", return_value={}), \
+                mock.patch.dict(sys.modules, {"kalshi_reads": fake}):
+            evs = wa.relight_names({"since": "2026-12-08 13:10:00Z", "until": "2026-12-08 13:21:00Z"})
+        by = {e["event"]: e for e in evs}
+        self.assertEqual(set(by), {"KXDPRESPRIMARY-28CO", "KXDPRESPRIMARY-28NV"})   # the 12/07 one is out of the window
+        self.assertEqual((by["KXDPRESPRIMARY-28CO"]["markets"], by["KXDPRESPRIMARY-28CO"]["late"]), (2, 2))
+        self.assertEqual(by["KXDPRESPRIMARY-28CO"]["since"], wa._iso("2026-12-04T05:00:00Z"))
+        self.assertEqual(by["KXDPRESPRIMARY-28CO"]["stop"], wa._iso("2026-12-11T05:00:00Z"))
+        self.assertEqual(by["KXDPRESPRIMARY-28NV"]["late"], 0)                     # 15 min in: its period's start
+
+    def test_the_under_bar_reason_says_hours_left_not_the_last_size(self):
+        self.assertEqual(wa.deny_reason_text("under bar", 42, 1.10),
+                         "42 under the $1.10 bar: their share of the pool at the most the wave would list them at "
+                         "projects under $1.10 in the hours left in their period (Kalshi pays nothing under $1 a "
+                         "market per period)")
+        self.assertEqual(wa.deny_reason_text("off on purpose", 1, 1.10),
+                         "1 off on purpose (the wave's own caps rest nothing on them; not counted as denied)")
 
 
 if __name__ == "__main__":

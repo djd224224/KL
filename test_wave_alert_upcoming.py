@@ -38,17 +38,19 @@ class UpcomingAlertTests(unittest.TestCase):
     def test_a_greenlit_wave_leads_and_texts(self):
         text, push, subject, body, do_text = wa.upcoming_msg(UP, fetch_titles=False)
         lines = text.splitlines()
-        self.assertEqual(lines[0], "UPCOMING WAVE Sun 12:00 AM ET (in 11 h): 6 events would be greenlit, 7 denied "
-                                   "(6 mkts, $600/day pools)")
+        # Jack 2026-12-08 ("why is 'under 5 events' grounds for denial?", then "yes fix both")
+        self.assertEqual(lines[0], "UPCOMING WAVE Sun 12:00 AM ET (in 11 h): 6 events would be greenlit, 6 denied, "
+                                   "1 not a wave (6 mkts, $600/day pools)")
         self.assertEqual(lines[1], "Greenlit because: 6 have 5+ events in one series, settle 14d+ out, a shape "
                                    "you've run (Politics)")
-        self.assertEqual(lines[2], "Denied because: 6 Sports; 1 under 5 events in their series")
-        self.assertTrue(lines[3].startswith("Preflight now: FAIL shard-0 cash: $3,200 free"))
-        self.assertTrue(lines[3].endswith("-- fix it before the start, or nothing lists."))
-        self.assertEqual(lines[4], "Also: Sun 11:00 AM ET (in 22 h): 6 events held for you")
-        names = lines[5:]
+        self.assertEqual(lines[2], "Denied because: 6 Sports")
+        self.assertEqual(lines[3], "Not a wave: 1 under 5 events in their series (the bot's own selection decides these)")
+        self.assertTrue(lines[4].startswith("Preflight now: FAIL shard-0 cash: $3,200 free"))
+        self.assertTrue(lines[4].endswith("-- fix it before the start, or nothing lists."))
+        self.assertEqual(lines[5], "Also: Sun 11:00 AM ET (in 22 h): 6 events held for you")
+        names = lines[6:]
         self.assertTrue(5 <= len(names) <= 10, names)        # whole names, as many as fit in 900
-        self.assertEqual([n[0] for n in names], (["+"] * 6 + ["x"] * 4)[:len(names)])
+        self.assertEqual([n[0] for n in names], (["+"] * 6 + ["x"] * 6 + ["-"])[:len(names)])
         self.assertTrue(all(n.endswith("(Before Jun 1, 2027)") for n in names))   # none cut mid-line
         self.assertTrue(do_text)
         self.assertTrue(text.isascii())
@@ -57,6 +59,7 @@ class UpcomingAlertTests(unittest.TestCase):
         self.assertTrue(subject.startswith("market-wave upcoming: UPCOMING WAVE Sun 12:00 AM ET"))
         self.assertIn("ALERTED BEFORE (the start won't re-trigger them): KXOLD FIT (2026-11-08)", body)
         self.assertIn("ALREADY HANDLED (not counted): KXRT member", body)
+        self.assertIn("NOT A WAVE (under 5 events in their series): 1 event in 1 series, $80/day of pools", body)
         self.assertIn("PREFLIGHT NOW (pvd_waves.py preflight --auto, 2026-11-14T18:00:00Z): FAIL, 14 pass, 1 fail",
                       body)
         self.assertIn("Held for you because: 6 live-price ladders (type B: a fair first)", body)
@@ -113,8 +116,8 @@ class UpcomingAlertTests(unittest.TestCase):
         g = dict(GREEN, series=GREEN["series"] + [yt], new_check_series=["KXSPORT", "KXSHOW"])
         text, *_ = wa.upcoming_msg(dict(UP, windows=[g]), fetch_titles=False)
         lines = text.splitlines()
-        self.assertEqual(lines[0], "UPCOMING WAVE Sun 12:00 AM ET (in 11 h): 6 events would be greenlit, 7 denied "
-                                   "(6 mkts, $600/day pools)")
+        self.assertEqual(lines[0], "UPCOMING WAVE Sun 12:00 AM ET (in 11 h): 6 events would be greenlit, 6 denied, "
+                                   "1 not a wave (6 mkts, $600/day pools)")
         self.assertIn("Held for you because: 6 new shape (Entertainment): no wave has run one", lines)
 
     def test_a_relight_emails_and_texts_only_on_a_preflight_fail(self):

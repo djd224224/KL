@@ -219,7 +219,9 @@ class TheTunesSizes(SizeUpToTheBar):
         taken, _s = self.score(pd, **self.WAVE)
         self.assertEqual(len(taken), 1)
         taken, s = self.score(pd, SIDE_CAPS=[("KXFOOPRIMARY", 0.0, 0)], MAX_MULT=5.0, MULT_BASE=300, **self.WAVE)
-        self.assertEqual((taken, s["skipped"]["under bar"]), ([], 1))
+        # counted "off on purpose", not "under bar": no size changes it (Jack 2026-12-08, "which 43
+        # denied?", then "yes fix both": KXJEFFRIESFIRST, capped 0:0, read as a denial)
+        self.assertEqual((taken, s["skipped"]["under bar"], s["skipped"]["off on purpose"]), ([], 0, 1))
 
 
 class RelightCarry(unittest.TestCase):

@@ -111,6 +111,12 @@ TASK_CMD = os.path.join(HERE, "run_pvd_scan_waves.cmd")
 PICK_STATE = os.environ.get("PVD_PICKOFF_STATE") or os.path.join(HERE, "run-logs", "pvd-scan", "pickoff_state.json")
 SCAN_LOCK = os.path.join(HERE, "run-logs", "pvd-scan", "scan.lock")     # shared with pvd_scan / the tasks
 
+
+def left_out_path(name: str, group: str = "main") -> str:
+    """(LEFT OUT, Jack 2026-12-08: "which 43 denied?") the file a wave's --write scan writes its
+    left-out markets to each pass; relight_watch.py reads it to name them in the relight alert."""
+    return os.path.join(os.path.dirname(REGISTRY), f"left_out_{name}_{group}.json")
+
 # TWIN BLOCK, the general rule for every wave (Jack 2026-12-06: "raise threshold that once one leg holds 500+ contracts, the other leg stops quoting the side that adds to the same bet but otherwise can quote normally. this should be a general rule"): a D/R leg holding
 # 500+ contracts holds its twin's same-bet side at 0; under 500 both legs quote normally. Was 200 (11/08).
 TWIN_BLOCK_N = "500"
@@ -692,6 +698,8 @@ def _run_wave(name: str, w: dict, a, lk=None) -> int:
             continue
         print(f"== wave {name} {group} {now_z()}: scan ({'write' if a.write else 'dry run'})")
         cmd, env = scan_cmd(w, a.write, group)
+        if a.write and isinstance(env, dict):
+            env["PVD_SCAN_LEFT_OUT"] = left_out_path(name, group)
         rc |= run_one(cmd, env, tail=3)
         if lk:
             lk.touch()

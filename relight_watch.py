@@ -45,6 +45,42 @@ RX_SIZED = re.compile(r"; (\d+) only at the bank max (\d+) x up to ([\d.]+)")
 # ... 94 over budget" was never read, so the alert said "0 mkts denied")
 RX_OVER = re.compile(r"; (\d+) over budget")
 RX_BUDGET = re.compile(r"\(budget \$([\d,]+)\)")
+# LEFT OUT, BY NAME (Jack 2026-12-08, of "RELIGHT: 1 event (2 mkts) listed (~$1/day), 43 mkts denied":
+# "which 43 denied? ... is that based on previous resting size? whats needed to get it over the bar?",
+# then "yes fix both"): a registry wave's scan writes every market it left out each pass
+# (pvd_waves.left_out_path); the alert names them from it
+PVD_DIR = os.path.join(HERE, "run-logs", "pvd-scan")
+RX_WHERE_WAVE = re.compile(r"^waves task / wave (\S+) (main|near)$")
+LEFT_STALE_MIN = 15      # a file written this long before the pass's own line is an older pass's
+
+
+def left_out_for(takes: list, pvd_dir: str = "") -> dict:
+    """{where: the left-out file of that wave pass} for each registry-wave pass in `takes`: the
+    file holds its LATEST pass, which is what the alert reports (the 15-min passes judge the same
+    markets again); skipped when it predates the pass (a pass that did not write it)."""
+    out, seen = {}, set()
+    for p in sorted(takes, key=lambda p: p["ts"], reverse=True):      # each wave's latest pass only
+        m = RX_WHERE_WAVE.match(str(p.get("where") or ""))
+        if not m or p["where"] in seen:
+            continue
+        seen.add(p["where"])
+        path = os.path.join(pvd_dir or PVD_DIR, f"left_out_{m.group(1)}_{m.group(2)}.json")
+        try:
+            doc = json.load(open(path, encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        at = str(doc.get("at") or "").replace("T", " ")
+        if not at or at < _minus_min(p["ts"], LEFT_STALE_MIN):
+            continue
+        out[p["where"]] = doc
+    return out
+
+
+def _minus_min(ts: str, mins: int) -> str:
+    """'2026-12-08 13:17:13Z' minus `mins` minutes, in the same form."""
+    from datetime import datetime, timedelta
+    t = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S") - timedelta(minutes=mins)
+    return t.strftime("%Y-%m-%d %H:%M:%SZ")
 
 
 def scan(since: str, held: Optional[dict] = None):
@@ -190,7 +226,8 @@ def main() -> int:
               f"(~${w['usd_day']:,.0f}/day), {len(w['series'])} series")
     out = {"since": since, "until": last_ts, "listed": n, "usd_day": round(usd, 2), "passes": takes,
            "programs_before": p0, "programs_now": p_now, "programs_jump": jump, "new_waves": waves,
-           "held": {w: n_ for w, n_ in held_now.items() if n_}, "held_new": held_new}
+           "held": {w: n_ for w, n_ in held_now.items() if n_}, "held_new": held_new,
+           "left_out": left_out_for(takes)}
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump(out, f, indent=1)
