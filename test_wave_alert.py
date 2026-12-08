@@ -394,6 +394,11 @@ class DarkAndRelightWordingTests(unittest.TestCase):
         r2 = dict(r, acted=[])
         self.assertIn("Did: nothing (darkcheck ran without --act): needs you", wa.dark_msg(r2)[0])
         self.assertFalse(wa.dark_msg(dict(r, alert=False))[4])
+        # 12/08: wave-wide darkness that outlived a breaker hold or Kalshi's pause says so
+        ww = wa.dark_msg(dict(r, wave_wide=True, after_hold=11))[0]
+        self.assertIn("11 were under a breaker hold or Kalshi's pause at the last check and are still "
+                      "dark after it ended", ww)
+        self.assertNotIn("breaker hold", wa.dark_msg(dict(r, after_hold=11))[0])   # the lock text: not
 
 
 class BaitDigestTests(unittest.TestCase):

@@ -1086,6 +1086,11 @@ def dark_msg(r: dict):
             f"after the auto-fix {tail}")
     reasons = collections.Counter(x.get("reason") for x in new)
     whys = ["Why: " + "; ".join(f"{n} {short(k, 70)}" for k, n in reasons.most_common(3))]
+    if r.get("wave_wide") and r.get("after_hold"):
+        # (12/08: a breaker hold or Kalshi's pause is never WAVE-WIDE by itself; these
+        # were under one at the last check and are still dark after it ended)
+        whys.append(f"{r['after_hold']} were under a breaker hold or Kalshi's pause at the last check "
+                    f"and are still dark after it ended")
     acted = r.get("acted") or []
     if acted:
         whys.append("Did: " + "; ".join(

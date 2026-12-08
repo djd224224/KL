@@ -633,7 +633,7 @@ class DarkcheckTests(unittest.TestCase):
         a = argparse.Namespace(min_age=20.0)
         args = dict(now=self.now, resting=self.resting, own_pos={"KXBBB-28-E": 40.0},
                     selection={"KXCCC-28-C": "payout_floor"}, bot=self.bot, guards={}, statuses={},
-                    holds={})
+                    holds={}, pauses={})
         args.update(kw)
         return pw.dark_scan(a, pw.load(), **args)
 
@@ -679,8 +679,107 @@ class DarkcheckTests(unittest.TestCase):
         self.assertIsNone(pw.hold_for("KXEEE-28-A", holds))
         res = self.scan(selection={"KXCCC-28-C": "selected"}, holds=holds)
         got = {r["ticker"]: (r["kind"], r["reason"]) for r in res["dark_rows"]}
-        self.assertEqual(got["KXCCC-28-C"][0], "bot")
+        self.assertEqual(got["KXCCC-28-C"][0], pw.HOLD_KIND)
         self.assertTrue(got["KXCCC-28-C"][1].startswith("the bot's sweep_esc hold on its event"))
+
+    def test_group_and_candidate_breaker_holds_explain_dark_markets(self):
+        """Jack 2026-12-08: "Yes, build it". 18:45Z the group breaker held every bid of
+        "US general elections" 20 min; 669 bid-only wave markets went dark, read as
+        "selected, resting nothing" (its "GROUP\\tside" key never matched a ticker) and the
+        19:03Z check texted DARK, WAVE-WIDE. The candidate breaker's holds were not read."""
+        nts = self.now.timestamp()
+        os.remove(os.path.join(INC, "UNWIND_ONLY_WAVES"))
+        st = {"grp_hold": {"US general elections\tbid": nts + 600},
+              "cand_hold": {"KXBBB\tI\task": nts - 60, "KXOLD\tX\tbid": nts - 3600}}
+        holds = pw.active_holds(st, nts)
+        self.assertEqual(sorted(holds), ["KXBBB\tI\task", "US general elections\tbid"])  # an hour-old one is gone
+        group_of = lambda t: "US general elections" if t.startswith("KXAAA") else None
+        cand_of = lambda t: ("KXBBB", "I") if t == "KXBBB-28-I" else None
+        # the lookups map a ticker onto the bot's keys; nothing else matches them
+        self.assertEqual(pw.hold_for("KXAAA-28-A", holds, group_of, cand_of)[2], "US general elections bids")
+        self.assertEqual(pw.hold_for("KXBBB-28-I", holds, group_of, cand_of)[2], "I asks in KXBBB")
+        self.assertIsNone(pw.hold_for("KXAAA-28-A", holds))
+        self.assertIsNone(pw.hold_for("KXCCC-28-C", holds, group_of, cand_of))
+        sel = {"KXAAA-28-A": "selected", "KXBBB-28-I": "selected", "KXCCC-28-C": "selected"}
+        orig = pw.bot_hold_keys
+        pw.bot_hold_keys = lambda: (group_of, cand_of)
+        try:
+            res = self.scan(selection=sel, holds=holds)
+        finally:
+            pw.bot_hold_keys = orig
+        got = {r["ticker"]: (r["kind"], r["reason"]) for r in res["dark_rows"]}
+        self.assertEqual(got["KXAAA-28-A"], (pw.HOLD_KIND, "the group breaker's hold on US general elections "
+                                             "bids to " + datetime.fromtimestamp(nts + 600, timezone.utc)
+                                             .strftime("%H:%MZ") + " (re-quotes when it ends)"))
+        self.assertEqual(got["KXBBB-28-I"][0], pw.HOLD_KIND)                  # ended 1 min ago: re-placing
+        self.assertTrue(got["KXBBB-28-I"][1].startswith("the candidate breaker's hold on I asks in KXBBB"))
+        self.assertEqual(got["KXCCC-28-C"][0], "unexplained")                 # not in the group
+        self.assertEqual(res["holds_now"], ["candidate breaker KXBBB I ask",
+                                            "group breaker US general elections bid"])
+        # the lookups come from the caller, else the bot -- loaded only when such a hold runs
+        calls = []
+        pw.bot_hold_keys = lambda: calls.append(1) or (None, None)
+        try:
+            self.scan(selection=sel, holds=pw.active_holds({"sweep_esc": {"KXCCC-28": nts + 60}}, nts))
+            self.assertEqual(calls, [])
+            res = self.scan(selection=sel, holds=holds)
+            self.assertEqual(calls, [1])
+            # a failed load leaves them unexplained, never explained
+            self.assertEqual({r["kind"] for r in res["dark_rows"] if r["ticker"] in sel}, {"unexplained"})
+            self.scan(selection=sel, holds=holds, hold_keys=(group_of, cand_of))
+            self.assertEqual(calls, [1])
+        finally:
+            pw.bot_hold_keys = orig
+
+    def test_kalshis_trading_pause_explains_dark_markets(self):
+        """Jack 2026-12-08: "Yes, build it". Kalshi pauses trading every Thursday 03:00-05:00
+        ET; the dark check texted DARK, WAVE-WIDE through it 8 times 11/12-12/03."""
+        nts = self.now.timestamp()
+        js = lambda overall, *off: {"trading_active": overall, "exchange_active": True,
+                                    "exchange_index_statuses": [
+                                        {"exchange_index": i, "trading_active": i not in off,
+                                         "exchange_active": True} for i in range(4)]}
+        self.assertEqual(pw.status_paused(js(True)), set())
+        self.assertEqual(pw.status_paused(js(False)), {-1})
+        self.assertEqual(pw.status_paused(js(True, 0, 1, 2, 3)), {-1})        # every shard off
+        self.assertEqual(pw.status_paused(js(True, 3)), {3})
+        self.assertIsNone(pw.status_paused(None))
+        self.assertEqual(pw.exchange_pauses(nts, status=js(False)),
+                         {-1: ("trading paused now (GET /exchange/status)", float("inf"))})
+        self.assertEqual(pw.exchange_pauses(nts, status=None), {})           # unreadable: explains nothing
+        # after the reopen, the bot's log of the pause covers DARK_HOLD_GRACE_MIN
+        day = self.now.strftime("%Y-%m-%d")
+        path = os.path.join(INC, f"exchange_pauses_{day}.jsonl")
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                for rec in ({"shard": 0, "ended": nts - 120, "closure": [nts - 7320, nts - 120]},
+                            {"shard": 3, "ended": nts - 90, "closure": None},
+                            {"shard": 2, "ended": nts - 3600, "closure": None}):
+                    fh.write(json.dumps(rec) + "\n")
+            got = pw.exchange_pauses(nts, status=js(True))
+            self.assertEqual(sorted(got), [-1, 3])                             # a closure = the exchange
+            self.assertTrue(got[-1][0].startswith("trading paused, resumed "))
+            os.remove(path)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"shard": 3, "ended": nts - 90, "closure": None}) + "\n")
+            self.assertEqual(sorted(pw.exchange_pauses(nts, status=js(True))), [3])
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+        os.remove(os.path.join(INC, "UNWIND_ONLY_WAVES"))
+        sel = {"KXAAA-28-A": "selected", "KXBBB-28-I": "selected", "KXCCC-28-C": "payout_floor"}
+        res = self.scan(selection=sel, pauses={-1: ("trading paused now (GET /exchange/status)", float("inf"))})
+        got = {r["ticker"]: (r["kind"], r["reason"]) for r in res["dark_rows"]}
+        self.assertEqual(got["KXAAA-28-A"], (pw.HOLD_KIND, "Kalshi's trading paused now (GET /exchange/status)"))
+        self.assertEqual(got["KXCCC-28-C"][0], pw.HOLD_KIND)
+        self.assertEqual(got["KXAAA-28-D"][0], "off")                         # on purpose stays on purpose
+        self.assertEqual(got["KXBBB-28-E"][0], "held")
+        # one shard: only its markets, and only where the market's shard was read
+        res = self.scan(selection=sel, pauses={3: ("trading paused now", float("inf"))},
+                        shards={"KXAAA-28-A": 3, "KXBBB-28-I": 0})
+        got = {r["ticker"]: r["kind"] for r in res["dark_rows"]}
+        self.assertEqual((got["KXAAA-28-A"], got["KXBBB-28-I"], got["KXCCC-28-C"]),
+                         (pw.HOLD_KIND, "unexplained", "bot"))
 
     def test_no_verdict_right_after_a_restart_or_with_the_bot_down(self):
         res = self.scan(bot={"started": self.now.timestamp() - 120, "cycled": self.now.timestamp() - 10})
@@ -814,6 +913,21 @@ class DarkcheckTests(unittest.TestCase):
         self.assertIn("WAVE-WIDE", out)
         # ...but not when the second check found them quoting
         self.assertEqual(self._twice(res(big, 724), res([], 724))[1], 0)
+        # 12/08 (Jack: "Yes, build it"): a breaker hold or Kalshi's pause is never WAVE-WIDE,
+        # however many and however long (11/26: 788 dark at three checks in the pause)
+        held = [dict(row(i, pw.HOLD_KIND), reason="the group breaker's hold on G bids") for i in range(723)]
+        rc1, rc2, out = self._twice(res(held, 724))
+        self.assertEqual((rc1, rc2), (0, 0), out)
+        self.assertIn("723 under a breaker hold or Kalshi's pause (not counted)", out)
+        self.assertNotIn("WAVE-WIDE", out)
+        # ...but still dark at the first check after the hold (and its grace) ended, it counts
+        # as seen twice: held at the last check, unexplained now
+        rc1, rc2, out = self._twice(res(held, 724), res(big, 724))
+        self.assertEqual((rc1, rc2), (0, 3), out)
+        self.assertIn("(723 after a hold or pause ended)", out)
+        self.assertIn("WAVE-WIDE", out)
+        # ...and re-placed by then: quiet
+        self.assertEqual(self._twice(res(held, 724), res([], 724))[1], 0)
 
 
 class ScanEnvTests(unittest.TestCase):

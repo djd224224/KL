@@ -2655,7 +2655,9 @@ DARK_REALERT_H = 24.0       # the same market + reason alerts again after this l
 #   * under the OLD-WAVE LOCK both times (the 11/11 failure, which --act tries to fix
 #     the first time: still dark = the fix did not take), or
 #   * WAVE-WIDE: DARK_SYS_MIN+ markets AND DARK_SYS_FRAC of those checked dark both
-#     times, whatever the reason (11/11: 723 of 724).
+#     times, whatever the reason (11/11: 723 of 724) -- except a breaker hold (event,
+#     group or candidate) or Kalshi's trading pause, running or ended within
+#     DARK_HOLD_GRACE_MIN (HOLD_KIND, 12/08); still dark at a check after that, it counts.
 # Nothing else alerts (a breaker or tape pause, a restart, one event, a dead book, a
 # settled market, the payout floor): it stays in darkcheck_last.json.
 DARK_SYS_MIN = 100
@@ -2663,9 +2665,13 @@ DARK_SYS_FRAC = 0.25
 DARK_PERSIST_GAP_MIN = (10.0, 45.0)   # the previous check counts if it ran this long ago
 DARK_HOLD_GRACE_MIN = 5.0   # a hold that ended this recently still explains a dark market (re-placing)
 # the bot's breaker / halt holds in imm_state.json: {key: until epoch, or {"hold_until": ..}};
-# a key is an event, a ticker, or "ticker|side"
-HOLD_KEYS = ("sweep_until", "sweep_hold", "sweep_esc", "wave_hold", "grp_hold", "breaker_until",
-             "toxic_halt_until", "toxic_event_halt_until", "event_live_halt", "event_depth_halt")
+# a key is an event, a ticker, or "ticker|side" -- except the group breaker's (grp_hold:
+# "GROUP\tside") and the candidate breaker's (cand_hold: "SERIES\tNAME\tside"), which
+# hold_for matches through the bot's own breaker_group_of / cand_key_of
+HOLD_KEYS = ("sweep_until", "sweep_hold", "sweep_esc", "wave_hold", "grp_hold", "cand_hold",
+             "breaker_until", "toxic_halt_until", "toxic_event_halt_until", "event_live_halt",
+             "event_depth_halt")
+HOLD_KIND = "hold"   # a dark row a breaker hold or Kalshi's pause explains: never WAVE-WIDE
 
 
 def active_holds(state: dict, nts: float) -> dict:
@@ -2686,13 +2692,145 @@ def active_holds(state: dict, nts: float) -> dict:
     return out
 
 
-def hold_for(t: str, holds: dict):
-    """The hold covering market `t` (its ticker, its event, or "ticker|side"), else None."""
+_BOT_KEYS: dict = {}
+
+
+def bot_hold_keys():
+    """(breaker_group_of, cand_key_of) from the bot -- the group and candidate breakers'
+    own lookups, so a hold matches the markets the bot holds -- else (None, None). The
+    bot is imported (~10 s) only when a darkcheck finds such a hold running; a failed
+    import leaves those markets unexplained (judged as before), never explained."""
+    if "f" not in _BOT_KEYS:
+        try:
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):
+                import incentive_mm as imm          # noqa: E402  (reads only)
+            _BOT_KEYS["f"] = (imm.breaker_group_of, imm.cand_key_of)
+        except Exception as ex:                     # noqa: BLE001  (a label only)
+            print(f"! the bot's breaker lookups failed to load ({ex}); group / candidate holds "
+                  f"left unmatched", file=sys.stderr)
+            _BOT_KEYS["f"] = (None, None)
+    return _BOT_KEYS["f"]
+
+
+def hold_for(t: str, holds: dict, group_of=None, cand_of=None):
+    """The hold covering market `t` (its ticker, its event, or "ticker|side"; with
+    `group_of` / `cand_of`, a group breaker's hold on its group's side or a candidate
+    breaker's on its name's side), else None. A group or candidate hold comes back as
+    (name, until, what it holds: "US general elections bids")."""
     ev = t.rsplit("-", 1)[0]
     for k in (t, ev, f"{t}|bid", f"{t}|ask"):
         if k in holds:
             return holds[k]
+    if group_of is not None:
+        try:
+            g = group_of(t)
+        except Exception:                           # noqa: BLE001
+            g = None
+        if g:
+            for side in ("bid", "ask"):
+                h = holds.get(f"{g}\t{side}")
+                if h and h[0] == "grp_hold":
+                    return (h[0], h[1], f"{g} {side}s")
+    if cand_of is not None:
+        try:
+            ck = cand_of(t)
+        except Exception:                           # noqa: BLE001
+            ck = None
+        if ck:
+            for side in ("bid", "ask"):
+                h = holds.get(f"{ck[0]}\t{ck[1]}\t{side}")
+                if h and h[0] == "cand_hold":
+                    return (h[0], h[1], f"{ck[1]} {side}s in {ck[0]}")
     return None
+
+
+def hold_why(hold) -> str:
+    """A dark row's reason for a hold from hold_for."""
+    until = hold[1]
+    at = (datetime.fromtimestamp(until, timezone.utc).strftime("%H:%MZ")
+          if until != float("inf") else None)
+    if hold[0] == "grp_hold":
+        return (f"the group breaker's hold on {hold[2]}" + (f" to {at}" if at else "")
+                + " (re-quotes when it ends)")
+    if hold[0] == "cand_hold":
+        return (f"the candidate breaker's hold on {hold[2]}" + (f" to {at}" if at else "")
+                + " (re-quotes when it ends)")
+    return f"the bot's {hold[0]} hold on its event (a breaker / halt; re-quotes when it ends)"
+
+
+# KALSHI'S TRADING PAUSE (Jack 2026-12-08: "Yes, build it"). Kalshi stops trading every
+# Thursday 03:00-05:00 ET, and the dark check texted "DARK, WAVE-WIDE" through it 8 times
+# 11/12-12/03. A pause explains a dark market while GET /exchange/status shows trading off
+# (the whole exchange, or the market's shard), and for DARK_HOLD_GRACE_MIN after the bot
+# logged it ending (exchange_pauses_<date>.jsonl), while the book is re-placed.
+EXCH_PAUSE_FILE = "exchange_pauses_{}.jsonl"   # in INC (read at call time: tests move INC)
+
+
+def status_paused(js) -> "set | None":
+    """What GET /exchange/status shows not trading: {-1} for the whole exchange (off
+    overall, or every shard it lists off), else the shards off (empty: all trading);
+    None when unreadable. incentive_mm.exchange_status_paused's rule."""
+    if not isinstance(js, dict) or "trading_active" not in js:
+        return None
+    if js.get("trading_active") is False or js.get("exchange_active") is False:
+        return {-1}
+    out, n = set(), 0
+    for s in js.get("exchange_index_statuses") or []:
+        try:
+            n += 1
+            if s.get("trading_active") is False or s.get("exchange_active") is False:
+                out.add(int(s["exchange_index"]))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return {-1} if n and len(out) == n else out
+
+
+def exchange_pauses(nts: float, status="read") -> dict:
+    """{shard (-1 = the whole exchange): (what, until)} for Kalshi's trading pause now,
+    or one the bot logged ending within DARK_HOLD_GRACE_MIN (a scheduled closure ending
+    counts for the whole exchange). `status`: the /exchange/status answer, "read" to
+    read it now; a failed read explains nothing (judged as before)."""
+    out: dict = {}
+    if status == "read":
+        try:
+            sys.path.insert(0, HERE)
+            from kalshi_reads import kalshi_get
+            status = kalshi_get("/exchange/status", prefer="public")
+        except Exception as ex:                     # noqa: BLE001
+            print(f"! exchange status read failed ({ex}); dark markets judged without it",
+                  file=sys.stderr)
+            status = None
+    for s in sorted(status_paused(status) or ()):
+        out[s] = ("trading paused now (GET /exchange/status)", float("inf"))
+    days = {datetime.fromtimestamp(nts - h * 3600, timezone.utc).strftime("%Y-%m-%d") for h in (0, 24)}
+    for d in sorted(days):
+        try:
+            with open(os.path.join(INC, EXCH_PAUSE_FILE.format(d)), encoding="utf-8") as fh:
+                lines = fh.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                rec = json.loads(line)
+                ended = float(rec["ended"])
+                s = -1 if rec.get("closure") else int(rec.get("shard", -1))
+            except (ValueError, KeyError, TypeError):
+                continue
+            if nts - DARK_HOLD_GRACE_MIN * 60 <= ended <= nts + 60 and s not in out:
+                out[s] = (f"trading paused, resumed {datetime.fromtimestamp(ended, timezone.utc):%H:%MZ}"
+                          f" (orders re-placing)", ended)
+    return out
+
+
+def pause_for(t: str, pauses: dict, shards: dict):
+    """The pause covering market `t`: the whole exchange's, or its shard's (when its
+    shard was read), else None."""
+    if -1 in pauses:
+        return pauses[-1]
+    s = shards.get(t)
+    return pauses.get(s) if s is not None else None
 DARK_BOT_SETTLE_MIN = 10.0  # right after a bot restart orders are being re-placed: no verdict
 DARK_CYCLE_STALE_MIN = 10.0  # no cycle line this long: the bot is down (its health alert's job)
 LOCK_REASON = "old-wave lock"
@@ -2808,9 +2946,10 @@ def latest_selection(tickers, now: datetime) -> dict:
     return out
 
 
-def market_statuses(tickers) -> dict:
+def market_statuses(tickers, shards: "dict | None" = None) -> dict:
     """{ticker: Kalshi market status} for `tickers` (signed /markets reads, 50 a
-    call); a failed read leaves those out (judged as before)."""
+    call); a failed read leaves those out (judged as before). `shards`, when given,
+    gets {ticker: exchange_index} from the same read."""
     out: dict = {}
     tickers = list(tickers)
     if not tickers:
@@ -2824,6 +2963,11 @@ def market_statuses(tickers) -> dict:
                                     items_key="markets", max_pages=2):
                 if m.get("ticker"):
                     out[m["ticker"]] = str(m.get("status") or "").lower()
+                    if shards is not None and m.get("exchange_index") is not None:
+                        try:
+                            shards[m["ticker"]] = int(m["exchange_index"])
+                        except (TypeError, ValueError):
+                            pass
     except Exception as ex:  # noqa: BLE001
         print(f"! market status read failed ({ex}); dark markets judged without it", file=sys.stderr)
     return out
@@ -2902,11 +3046,14 @@ def bot_status(now: datetime) -> dict:
 
 
 def dark_scan(a, reg: dict, now: "datetime | None" = None, resting=None, own_pos=None,
-              selection=None, bot=None, guards=None, statuses=None, holds=None) -> dict:
+              selection=None, bot=None, guards=None, statuses=None, holds=None,
+              pauses=None, shards=None, hold_keys=None) -> dict:
     """Every listed wave market (a live entry of the list file) at least
     --min-age minutes into its listing: two-sided / one-sided / dark on Kalshi,
     and each dark one's reason. `resting` {ticker: {side}} / `own_pos` /
-    `selection` / `bot` are read live when None (tests pass them)."""
+    `selection` / `bot` / `pauses` (exchange_pauses) are read live when None, and
+    `hold_keys` (breaker_group_of, cand_key_of) from the bot when a group or
+    candidate hold runs (tests pass them)."""
     now = now or datetime.now(timezone.utc)
     nts = now.timestamp()
     res = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "min_age_min": a.min_age, "deferred": None,
@@ -2975,8 +3122,24 @@ def dark_scan(a, reg: dict, now: "datetime | None" = None, resting=None, own_pos
         selection = latest_selection(dark, now) if dark else {}
     if guards is None:
         guards = latest_guard(dark, now) if dark else {}
+    if shards is None:
+        shards = {}
     if statuses is None:
-        statuses = market_statuses(dark) if dark else {}
+        statuses = market_statuses(dark, shards) if dark else {}
+    if pauses is None:
+        pauses = exchange_pauses(nts) if dark else {}
+    # the group / candidate breakers' holds are keyed by group or name: match them through
+    # the bot's own lookups, loaded only when one runs (Jack 2026-12-08: "Yes, build it";
+    # 12/08 18:45Z the group breaker held every election bid 20 min and 669 bid-only markets
+    # went dark, read as "selected, resting nothing" and texted WAVE-WIDE)
+    group_of = cand_of = None
+    if dark and any(v[0] in ("grp_hold", "cand_hold") for v in holds.values()):
+        group_of, cand_of = hold_keys if hold_keys is not None else bot_hold_keys()
+    res["holds_now"] = sorted({
+        (f"group breaker {k.replace(chr(9), ' ')}" if v[0] == "grp_hold" else
+         f"candidate breaker {k.replace(chr(9), ' ')}" if v[0] == "cand_hold" else None)
+        for k, v in holds.items() if v[0] in ("grp_hold", "cand_hold")} - {None})
+    res["pauses_now"] = [f"{'exchange' if s == -1 else f'shard {s}'}: {w}" for s, (w, _u) in sorted(pauses.items())]
     reasons = {}
     for t, (e, since) in sorted(aged.items()):
         sides = resting.get(t) or set()
@@ -3010,13 +3173,18 @@ def dark_scan(a, reg: dict, now: "datetime | None" = None, resting=None, own_pos
             # book's depth gate, a cutoff, the payout floor ...), "unexplained" = selected
             # with no guard on record, or no record at all
             g, dec = guards.get(t), selection.get(t)
-            hold = hold_for(t, holds)
-            if hold:
-                # a breaker / halt hold on its event (imm_state): the bot pulled it on
-                # purpose and re-quotes when the hold ends (11/11 15:21Z: the sweep breaker
-                # held KXDPRESPRIMARY-28KY 600 s after ABES's 200 ask filled)
-                why = (f"the bot's {hold[0]} hold on its event (a breaker / halt; re-quotes when it ends)")
-                kind = "bot"
+            hold = hold_for(t, holds, group_of, cand_of)
+            pause = pause_for(t, pauses, shards)
+            if pause:
+                # Kalshi's trading pause (the Thursday 03:00-05:00 ET closure): nothing rests
+                # anywhere until it resumes
+                why, kind = f"Kalshi's {pause[0]}", HOLD_KIND
+            elif hold:
+                # a breaker / halt hold (imm_state): the bot pulled it on purpose and
+                # re-quotes when the hold ends (11/11 15:21Z: the sweep breaker held
+                # KXDPRESPRIMARY-28KY 600 s after ABES's 200 ask filled); one that ended
+                # within DARK_HOLD_GRACE_MIN still explains it while the bot re-places
+                why, kind = hold_why(hold), HOLD_KIND
             elif g:
                 why, kind = GUARD_WHY.get(g, f"the bot's {g} guard"), "bot"
             elif dec and dec != "selected":
@@ -3144,8 +3312,15 @@ def cmd_darkcheck(a) -> int:
     gap = (nts - prev_at) / 60 if prev_at else None
     prev = (st.get("prev") or {}) if gap is not None and \
         DARK_PERSIST_GAP_MIN[0] <= gap <= DARK_PERSIST_GAP_MIN[1] else {}
-    live_rows = [r for r in res["dark_rows"] if r["kind"] not in ("off", "held")]
+    # a market a breaker hold or Kalshi's pause explains (HOLD_KIND) never counts toward
+    # WAVE-WIDE (Jack 2026-12-08: "Yes, build it" -- all 10 WAVE-WIDE texts 11/12-12/08 were
+    # Thursday pauses or group-breaker holds); it is kept as the previous check's, so one
+    # still dark at the first check DARK_HOLD_GRACE_MIN+ after its hold ended counts as
+    # seen twice
+    hold_rows = [r for r in res["dark_rows"] if r["kind"] == HOLD_KIND]
+    live_rows = [r for r in res["dark_rows"] if r["kind"] not in ("off", "held", HOLD_KIND)]
     persist = [r for r in live_rows if r["ticker"] in prev]
+    res["after_hold"] = sum(1 for r in persist if prev.get(r["ticker"]) == HOLD_KIND)
     p_lock = [r for r in persist if r["kind"] == "lock" and prev.get(r["ticker"]) == "lock"]
     wave_wide = len(persist) >= max(DARK_SYS_MIN, DARK_SYS_FRAC * max(res["checked"], 1))
     cand = {r["ticker"]: r for r in (persist if wave_wide else p_lock)}
@@ -3166,9 +3341,13 @@ def cmd_darkcheck(a) -> int:
             f"({res['too_new']} under {a.min_age:g} min), {res['two_sided']} two-sided, "
             f"{res['one_sided']} one-sided, {res['dark']} dark ({n_lock} under the old-wave lock); "
             f"{len(persist)} dark at the last check too"
+            + (f" ({res['after_hold']} after a hold or pause ended)" if res["after_hold"] else "")
+            + (f"; {len(hold_rows)} under a breaker hold or Kalshi's pause (not counted)" if hold_rows else "")
             + (f" -- WAVE-WIDE" if wave_wide else "")
             + (f"; ALERT {len(new)}" if alert else "; no alert"))
     print(head)
+    for x in (res.get("holds_now") or []) + (res.get("pauses_now") or []):
+        print(f"   hold: {x}")
     for why, n in res["by_reason"].items():
         print(f"   {n:5d}  {why}")
     for x in res["acted"]:
@@ -3182,7 +3361,7 @@ def cmd_darkcheck(a) -> int:
             alerted[r["ticker"]] = {"reason": r["reason"], "at": res["at"]}
         live_t = {r["ticker"] for r in res["dark_rows"]}
         st["alerted"] = {t: v for t, v in alerted.items() if t in live_t}
-        st["prev"] = {r["ticker"]: r["kind"] for r in live_rows}
+        st["prev"] = {r["ticker"]: r["kind"] for r in live_rows + hold_rows}
         st["prev_at"] = res["at"]
         st["at"] = res["at"]
         os.makedirs(os.path.dirname(DARK_STATE), exist_ok=True)
