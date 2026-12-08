@@ -3650,6 +3650,61 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
             self.assertEqual(imm.applied_mention_mult("KXGTEMP"), 3.0)
         self.assertIn("GTEMP_SIZE_MULT", imm._CONFIG_CODE_KNOBS)
 
+    def test_first_snow_and_coachella_join_the_weather_family(self):
+        # Jack 2026-12-07: "quote" KXFIRSTSNOWCHI and KXRAINCOACHELLA (the family
+        # watch's "a weather series no family takes"): exact series, safe-join
+        a, b = IncentiveMarketMaker._allowed, IncentiveMarketMaker._blocked
+        for t in ("KXFIRSTSNOWCHI-2026-13DEC26", "KXFIRSTSNOWCHI-2026-01JAN27",
+                  "KXRAINCOACHELLA-2027-W1", "KXRAINCOACHELLA-2027-W2"):
+            self.assertFalse(b(t), t)
+            self.assertTrue(a(t), t)
+            self.assertTrue(imm.series_override(imm.series_of(t)).safe_join, t)
+        self.assertFalse(a("KXFIRSTSNOWNYC-2026-13DEC26"))     # exact series only
+        self.assertFalse(a("KXRAINCOACHELLAX-2027-W1"))
+        self.assertTrue(imm.first_snow_series("KXFIRSTSNOWCHI"))
+        self.assertFalse(imm.first_snow_series("KXRAINCOACHELLA"))
+
+    def test_coachella_out_the_night_before_its_weekend(self):
+        # "2027-W1" carries no day: the close-anchored stop takes it out at
+        # 23:59 ET the night before its weekend (Apr 9-11 / Apr 16-18, 2027)
+        ev = "KXRAINCOACHELLA-2027"
+        self.assertIsNone(imm.parse_event_date(ev))
+        for close, out in ((datetime(2027, 4, 12, 7, 59, tzinfo=timezone.utc),
+                            datetime(2027, 4, 9, 3, 59, tzinfo=timezone.utc)),
+                           (datetime(2027, 4, 19, 7, 59, tzinfo=timezone.utc),
+                            datetime(2027, 4, 16, 3, 59, tzinfo=timezone.utc))):
+            cut = imm.apply_series_cutoff_adjustments(
+                "KXRAINCOACHELLA", ev, imm.trade_cutoff_utc(ev, None, close), close_time=close)
+            self.assertEqual(cut, out)
+
+    def test_first_snow_guard_quotes_only_while_the_station_row_is_fresh(self):
+        # FIRST SNOW GUARD: the snow-day writer's in-season Chicago row (KORD)
+        # exists only while its snow guard holds; no row, a stale row, a
+        # pre-season row or another city's row stands the ladder aside
+        t = "KXFIRSTSNOWCHI-2026-13DEC26"
+        now = datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc).timestamp()
+        row = {"p": 0.24, "event": "KXSNOWDAYS-01DEC26-01APR27", "boundary": False,
+               "ts": now - 600}
+        cases = (
+            ({"KXSNOWDAYS-01DEC26-01APR27-CHI": row}, True),
+            ({}, False),
+            ({"KXSNOWDAYS-01DEC26-01APR27-CHI": dict(row, ts=now - 2 * 3600)}, False),
+            ({"KXSNOWDAYS-01JAN27-01APR27-CHI": dict(row, event="KXSNOWDAYS-01JAN27-01APR27")},
+             False),
+            ({"KXSNOWDAYS-01DEC26-01APR27-DTW": row}, False),
+        )
+        for markets, ok in cases:
+            with mock.patch.dict(imm._snow_days_state, {"markets": markets}),                     mock.patch.object(imm, "FIRST_SNOW_GUARD", True):
+                why, inputs = imm.first_snow_gate(t, now)
+            self.assertEqual(why == "", ok, (markets, why))
+            if not ok:
+                self.assertEqual(inputs["reason"], "snow_guard")
+                self.assertIn("CHI snow guard not holding", why)
+        with mock.patch.dict(imm._snow_days_state, {"markets": {}}),                 mock.patch.object(imm, "FIRST_SNOW_GUARD", False):
+            self.assertEqual(imm.first_snow_gate(t, now), ("", {"guard": "off"}))
+        # a series the guard does not cover is never stood aside by it
+        self.assertEqual(imm.first_snow_gate("KXRAINCOACHELLA-2027-W1", now), ("", {}))
+
     def test_controls_rests_at_three_times_the_election_family_size(self):
         # Jack 2026-11-24: "Yes, x3" for CONTROLS-2028 under the $1 bar --
         # size_mult 6 in place of the family x2, on the election guard set;
@@ -31566,7 +31621,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # + a weekend weekly event before its weekend (WEEKEND_WEEKLY, 2026-12-05)
         # + the mirror in a coexist event (MIRROR_COEXIST_OUT, 2026-12-05)
         # + a new series' P5 loss halt (P5_FROM, 2026-12-06)
-        self.assertEqual(len(conts), 70)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # +1 2026-12-07: the first-snow guard's stand-aside (KXFIRSTSNOWCHI)
+        self.assertEqual(len(conts), 71)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 

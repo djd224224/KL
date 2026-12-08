@@ -9889,8 +9889,36 @@ register_close_cutoff_days(CPI_PILOT_CUTOFF_BEFORE_CLOSE_DAYS,
 # (~10th-15th of each month) is what moves it, none falls inside this
 # program, and the band, safe-join and the toxic-halt / sweep breakers stand
 # between it and a pick-off. Exact series, no prefix.
+# CHICAGO'S FIRST SNOW + RAIN AT COACHELLA (Jack 2026-12-07: "quote", to each
+# of the family watch's 12/08 02:22Z "a weather series no family takes" items;
+# the weekend and snow-day writers both passed on them). Exact series, no
+# prefix; each takes the family's safe-join set as KXHURCAT and KXGTEMP did.
+# KXFIRSTSNOWCHI-2026-<DDMONYY>, "Before Dec 29": YES once Chicago O'Hare
+# (KORD) records any snowfall this winter before that day, a trace counting
+# (The Weather Company, NWS backup). Ten paying markets (13DEC26 .. 01JAN27,
+# $85-90 each, 12/09 02:25Z - 12/15 05:00Z, target 1,000), ONE outcome: the
+# first trace settles every one of them at once, and every day of the window
+# is decided live -- so FIRST SNOW GUARD below: it quotes only while the
+# snow-day writer's in-season KXSNOWDAYS Chicago row (the same station) is
+# fresh, which that writer drops while snow is forecast (NBS / NBE) or
+# reported (ASOS) today -- the in-season snow rule (Jack 2026-12-03: "stand
+# aside if snow is forecast on the current day"). No fair: the book prices
+# the days ahead, and safe-join keeps it behind the other maker.
+# KXRAINCOACHELLA-2027-W1 / -W2: more than 0 inches at Thermal (KTRM) over
+# Coachella's weekend (Apr 9-11 / Apr 16-18, 2027, fixed by the rules); two
+# paying markets ($85 each, the same week). "2027-W1" carries no day, so
+# trade_cutoff_utc is None; COACHELLA_CUTOFF_FROM_CLOSE_MIN takes it out at
+# 23:59 ET the night before its weekend's first day (each market closes
+# 07:59Z the day after its weekend), the weekend rain family's 00:00 ET rule.
+# Its KXRAIN prefix is the scan's exclusion (the 7/26 rain removal), which the
+# watch read as "kept out on purpose"; naming the series here admits it.
 _DEFAULT_WEATHER_SERIES = ",".join(["KXRAINWKND", *sorted(RAIN_DAY_SERIES), "KXHURCAT",
-                                    "KXGTEMP"])
+                                    "KXGTEMP", "KXFIRSTSNOWCHI", "KXRAINCOACHELLA"])
+COACHELLA_CUTOFF_FROM_CLOSE_MIN = _env_int("IMM_COACHELLA_CUTOFF_FROM_CLOSE_MIN",
+                                           3 * 1440 + 4 * 60)
+SERIES_OVERRIDES["KXFIRSTSNOWCHI"] = SeriesOverride(safe_join=True)
+SERIES_OVERRIDES["KXRAINCOACHELLA"] = SeriesOverride(
+    safe_join=True, cutoff_from_close_min=COACHELLA_CUTOFF_FROM_CLOSE_MIN)
 # SPORTS series allowed IN CODE (Jack 2026-09-11 pm: "allowlist
 # KXMLBPLAYOFFS into IMM", then "allowlist KXMLBSEASONGAMES"). First sports
 # entries in the normal book -- the 9/6 open-scan category lift already
@@ -22767,6 +22795,54 @@ def snow_days_fair_c(ticker: str, now_ts: float) -> Optional[float]:
     test apart), else None: FAIR LEAD's view of the family."""
     why, inputs, _caps = snow_days_gate(ticker, now_ts, None, None)
     return None if why else float(inputs["fair"])
+
+
+# FIRST SNOW GUARD (Jack 2026-12-07: "quote" KXFIRSTSNOWCHI; see
+# _DEFAULT_WEATHER_SERIES). A first-snow ladder settles on the first trace at
+# its station, so it quotes only while that station's snow guard holds: the
+# snow-day writer (snow_days_fair.py) writes an in-season KXSNOWDAYS row for a
+# city only while no snow is forecast (NBS 6h / NBE 12h chance >= its
+# GUARD_P, 5%, or any amount) or reported (ASOS) there today, and drops it
+# otherwise. Fresh = within SNOW_DAYS_TTL_MIN (the writer refreshes every 15
+# min). In season = the row's window has started (a pre-season row is
+# climatology, no guard). Fails CLOSED: no row, a stale row, or a row before
+# its season stands the whole ladder aside (cancel). The map is series -> the
+# KXSNOWDAYS city whose rules name the same station (CHI = KORD, checked
+# 12/07 on both rules). IMM_FIRST_SNOW_GUARD=0 quotes it on safe-join alone
+# (env change: restart_imm.ps1 -Task).
+FIRST_SNOW_GUARD = os.environ.get("IMM_FIRST_SNOW_GUARD", "1") == "1"
+FIRST_SNOW_CITY = {"KXFIRSTSNOWCHI": "CHI"}
+
+
+def first_snow_series(series: str) -> bool:
+    """A first-snow ladder the guard covers."""
+    return series in FIRST_SNOW_CITY
+
+
+def first_snow_gate(ticker: str, now_ts: float) -> Tuple[str, dict]:
+    """('', inputs) while a first-snow market may quote, else (why, guard-skip
+    inputs). Fails CLOSED (FIRST SNOW GUARD)."""
+    city = FIRST_SNOW_CITY.get(series_of(ticker))
+    if city is None:
+        return "", {}
+    if not FIRST_SNOW_GUARD:
+        return "", {"guard": "off"}
+    today = datetime.fromtimestamp(now_ts, tz=timezone.utc).date()
+    best = None
+    for t, e in _snow_days_state["markets"].items():
+        if not (t.startswith(SNOW_DAYS_ARCHETYPE + "-") and t.endswith("-" + city)):
+            continue
+        first = snow_days_event_date(str(e.get("event") or ""))
+        age = now_ts - float(e["ts"])
+        if first is None or first > today or age > SNOW_DAYS_TTL_MIN * 60:
+            continue
+        if best is None or age < best[1]:
+            best = (t, age)
+    if best is None:
+        return (f"{city} snow guard not holding: no fresh in-season {SNOW_DAYS_ARCHETYPE} "
+                f"{city} row (snow forecast or reported there today, or its writer is down)",
+                {"reason": "snow_guard", "city": city})
+    return "", {"guard_row": best[0], "age_s": round(best[1])}
 
 
 def snow_days_event_date(event_ticker: str, last: bool = False) -> Optional[date]:
@@ -37671,6 +37747,7 @@ class IncentiveMarketMaker:
         self._lcv_stood: Set[str] = set()         # listed combo gate stand-asides
         self._lcombo_seen: Set[str] = set()       # listed combo markets with a live program
         self._sd_stood: Set[str] = set()          # snow-day gate stand-asides
+        self._fs_stood: Set[str] = set()          # first-snow guard stand-asides
         self._pd_stood: Set[str] = set()          # weekday-precipitation gate stand-asides
         self._pd_side: Dict[str, str] = {}        # ...and its one-side markets (EDGE SIDE): side out
         # EARN ONLY (EARN_ONLY_MODE): each market's last-logged dropped set,
@@ -50035,6 +50112,10 @@ class IncentiveMarketMaker:
                 # SNOW_DAYS_RUNG_TOL_CENTS clear (0: up to the fair)
                 _sw, _si, _sc = snow_days_gate(meta.ticker, _now.timestamp(), eb, ea)
                 out = [] if (_sw or _sc is None) else mort_cap_quotes(out, *_sc)
+            if first_snow_series(meta.series):
+                # first-snow guard: nothing while its station's snow guard is not holding
+                _fw, _fi = first_snow_gate(meta.ticker, _now.timestamp())
+                out = [] if _fw else out
             if precip_days_series(meta.series):
                 # weekday-precipitation gate: the same, PRECIP_DAYS_RUNG_TOL_CENTS clear
                 # (SIZED TOUCH, as the quote loop reads it)
@@ -53370,6 +53451,20 @@ class IncentiveMarketMaker:
             if t in self._sd_stood:
                 self._sd_stood.discard(t)
                 log(f"{self.tag} snow-days resume {t}")
+            # FIRST SNOW GUARD (Jack 2026-12-07): a first-snow ladder stands aside
+            # (cancel) while its station's snow guard is not holding
+            if first_snow_series(meta.series):
+                fs_why, fs_in = first_snow_gate(t, now_ts)
+                if fs_why:
+                    if t not in self._fs_stood:
+                        self._fs_stood.add(t)
+                        log(f"{self.tag} first-snow stand-aside {t}: {fs_why}")
+                    self.cancel_market_orders(t, resting)
+                    self._gskip(t, "first_snow_guard", lambda: fs_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
+                    continue
+            if t in self._fs_stood:
+                self._fs_stood.discard(t)
+                log(f"{self.tag} first-snow resume {t}")
             # WEEKDAY-PRECIPITATION GATE (Jack 2026-11-29, see PRECIP_DAYS_ENABLE):
             # stand aside (cancel) without a fresh fair, in a weekday's window
             # until it is counted, or when the touch fights the fair; otherwise
