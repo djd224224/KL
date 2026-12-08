@@ -61,6 +61,18 @@ says `b` and A has been restarted.
    account, B refuses to start. If the two bots ever see the same order id
    (one account under both), an `ACCOUNT_CLASH` file is written, an alert
    goes out, and the bot idles until the file is removed by hand.
+   **The two key lists (12/07):** each bot's live start reads its own
+   account's API keys (`GET /api_keys`) and compares them with what the other
+   bot published in the registry: the key it signs with and its account's
+   list. A key id belongs to one account for good, so any shared id means one
+   account, and the start is refused. A bot that passes publishes its own
+   (the registry's `accounts` table); a refused start publishes nothing. B
+   does not start if it cannot read its list. A, whose quoting must not hang
+   on one read, publishes its signing key alone; B's check still finds that
+   key if B is on A's account. A counts B's row only while B's heartbeat is
+   fresh. Why: since the 12/07 rotation A signs with its second key
+   (`Lisa_Kalshi_2`) while its configured id stays the first, the old check
+   looked for the configured id only, and the first key was revoked on 12/08.
 
 ## What has to be true before go-live (Jack's steps)
 
@@ -128,6 +140,16 @@ says `b` and A has been restarted.
    1,000 per event, $8,000 and 25 ms. B otherwise launches with A's launcher
    settings (`-Probe`), and these lines override them.
 
+   **These knobs do not make orders small.** They only lower defaults, and
+   the family sizes, multipliers, pads and 1c rungs outrank them: the 12/07
+   token probe (5 a market, `IMM_LEVELS=0:2`, $100 budget) rested 2 to 7,500
+   contracts an order, $1,479 at once. For a token run add
+   `IMM_HARD_ORDER_MAX=5`: no order B sends (a placement, an amend, a hedge
+   leg, a rain take) rests more than 5 contracts. Orders that small earn
+   almost nothing: a qualifying order scores pro-rata by its size, and a side
+   counts only once the whole book reaches the target (usually 1,000). The
+   1c and 99c pads that lift a thin side to the target are cut too.
+
    Then start B's fallback-cutoff clock from A's. A bot quotes an event whose
    only date is the ticker's for one refresh after it first sees it, then
    stands it down until research dates it. Without A's sightings, B's first
@@ -166,7 +188,15 @@ says `b` and A has been restarted.
      ```powershell
      python -c "import sqlite3; db=sqlite3.connect('file:run-logs/incentive-mm/mirror/registry.sqlite?mode=ro', uri=True); print(db.execute('SELECT instance, COUNT(*) FROM orders GROUP BY instance').fetchall()); print(db.execute('SELECT instance, key_id, guard, note, ts FROM beats').fetchall())"
      ```
-   * No `[mirror b] ... DOWN` email arrives.
+   * Both bots published their accounts (key prefixes and list sizes only):
+     ```powershell
+     python -c "import sqlite3; db=sqlite3.connect('file:run-logs/incentive-mm/mirror/registry.sqlite?mode=ro', uri=True); print(db.execute('SELECT instance, substr(sign_key,1,8), json_array_length(keys), ts FROM accounts').fetchall())"
+     ```
+   * No `[mirror b] ... DOWN` email arrives. Since 12/07 the health alert
+     reads a fresh task start with no status file (or only a previous run's)
+     as `starting` for 10 minutes (`IMM_HEALTH_START_GRACE_MIN`). B wrote its
+     first status 3.4 minutes after its start. Past the 10 minutes it alerts
+     as before.
    * After a day, match B's fills against A's: same market, opposite side,
      same price, within a second. Kalshi does not name counterparties, so
      every match is a possible trade between the two accounts. There should be

@@ -200,6 +200,19 @@ def _parse_levels(spec: str) -> List[Tuple[int, int]]:
 
 LEVELS = _parse_levels(os.environ.get("IMM_LEVELS", "0:5,1:10,2:20"))
 SIDE_MAX_CONTRACTS = sum(s for _t, s in LEVELS)      # 35 with the default spec
+# HARD ORDER CAP (Jack 2026-12-07: "Yes, build them", after the mirror's first
+# live run). IMM_HARD_ORDER_MAX > 0: no order this process sends rests more
+# than that many contracts -- a placement, an amend's new size, a hedge leg, a
+# rain take -- whatever the family sizes, multipliers, pads or 1c rungs want.
+# IMM_MAX_POSITION / IMM_LEVELS / IMM_COLLATERAL_BUDGET only lower defaults
+# that those rules outrank: the mirror's 12/07 "token" env (5 a market, levels
+# 0:2) still rested 2-7,500 contracts an order. The cycle cuts its quotes last,
+# just before the diff (a quote cut only at the send would be amended back up
+# every cycle); each send cuts again, the backstop for a path the cycle does
+# not see. An amend's cap is on the order's new resting size (a partly filled
+# order may be refilled up to it, as any requote). 0 (the default) = off: the
+# mirror's token run sets it in its mirror_env.txt, the primary never.
+HARD_ORDER_MAX = max(0, _env_int("IMM_HARD_ORDER_MAX", 0))
 # Ladder placement mode (2026-08-01, post-amendment shape sim v2):
 #   offsets — legacy: rungs at fixed tick offsets behind the join anchor.
 #   atref   — collapse the side's total size to ONE rung at the book's
@@ -36766,6 +36779,24 @@ def skewed_side_room(base_room: float, pos: float, accumulating: bool,
     return base_room
 
 
+def hard_order_cap(quotes: List[Quote], cap: Optional[int] = None
+                   ) -> Tuple[List[Quote], int, float]:
+    """Every quote cut to `cap` contracts (HARD_ORDER_MAX when None; 0 = off):
+    (the quotes, how many were cut, the largest size wanted)."""
+    cap = HARD_ORDER_MAX if cap is None else int(cap)
+    if cap <= 0:
+        return list(quotes), 0, 0.0
+    out: List[Quote] = []
+    cut, top = 0, 0.0
+    for q in quotes:
+        if q.count > cap:
+            cut += 1
+            top = max(top, float(q.count))
+            q = replace(q, count=cap)
+        out.append(q)
+    return out, cut, top
+
+
 def diff_orders(desired: List[Quote], resting: List[dict],
                 order_ages: Dict[str, float], now_ts: float,
                 preserve_tickers: Set[str] = frozenset(),
@@ -38124,7 +38155,9 @@ class IncentiveMarketMaker:
                      "no_position": 0, "front": 0, "would_requeue": 0,
                      "requeued": 0, "amend_fails": 0, "restored": 0,
                      "restore_fails": 0, "capped": 0, "budget_stops": 0,
-                     "steps": 0, "stale": 0, "unfinished": 0}
+                     "steps": 0, "stale": 0, "unfinished": 0, "order_cap": 0}
+        # HARD ORDER CAP (IMM_HARD_ORDER_MAX): when the cycle last logged its cuts
+        self._hard_cap_logged = 0.0
         # our WS fills (exchange time, order id, contracts) and when the cycle
         # last read its resting orders: the view rebuild subtracts the fills
         # that landed after that read, which the read cannot hold
@@ -38290,25 +38323,45 @@ class IncentiveMarketMaker:
     def _sib_account_probe(self, reg: "imm_sibling.Registry") -> Optional[str]:
         """Why this account is the sibling's, or None. The mirror's key is
         never the primary's or the fleet's (imm_account checks it too); Kalshi's
-        list of this account's API keys must not hold them; and no resting
-        order of this account may be one the sibling registered."""
+        list of this account's API keys must not hold them; no resting order
+        of this account may be one the sibling registered; and THE TWO KEY
+        LISTS share no id (Jack 2026-12-07: "Yes, build them"): this account's
+        list, with the key id this process signs with, against what the other
+        instance published (imm_sibling.account_refusal) -- then this
+        instance publishes its own. The signing key is the client's: since the
+        12/07 rotation the primary signs with a key whose id is not KEY_ID
+        (KEY_ID stays the account's label for imm_state.json's owner check).
+        The mirror does not start without its own list; the primary, whose
+        quoting must not hang on one read, publishes its signing key alone
+        when the read fails (the mirror's check still finds that key in its
+        own account's list if the two are one)."""
+        sign_key = str(getattr(self.client, "key_id", "") or KEY_ID)
+        others: Set[str] = set()
         if INSTANCE != imm_sibling.PRIMARY:
             others = {imm_account.resolve().key_id, imm_account.fleet_key_id()}
-            if KEY_ID in others:
+            mine_ids = {KEY_ID, sign_key} & others
+            if mine_ids:
                 return (f"instance {INSTANCE} signs with the primary's or the "
-                        f"fleet's key ({KEY_ID[:8]}...)")
-            try:
-                ids = _api_key_ids(self.client.get("/api_keys"))
-                hit = ids & others
-                if hit:
-                    return (f"the Kalshi account of key {KEY_ID[:8]}... also holds "
-                            f"key(s) {', '.join(sorted(h[:8] + '...' for h in hit))}: "
-                            f"the mirror's account IS the primary's")
-                log(f"{self.tag} mirror account check: this account holds "
-                    f"{len(ids)} API key(s), none of them the primary's or the fleet's")
-            except Exception as e:
-                log(f"{self.tag} ! mirror account check: GET /api_keys failed "
-                    f"({type(e).__name__}: {e}); the order-id check decides")
+                        f"fleet's key ({sorted(mine_ids)[0][:8]}...)")
+        ids: Set[str] = set()
+        try:
+            ids = _api_key_ids(self.client.get("/api_keys"))
+        except Exception as e:
+            if INSTANCE != imm_sibling.PRIMARY:
+                return (f"the account check could not read this account's API keys "
+                        f"(GET /api_keys: {type(e).__name__}: {e}): the mirror does "
+                        f"not start without them")
+            log(f"{self.tag} ! mirror account check: GET /api_keys failed "
+                f"({type(e).__name__}: {e}); only the signing key is checked and published")
+        hit = ids & others
+        if hit:
+            return (f"the Kalshi account of key {sign_key[:8]}... also holds "
+                    f"key(s) {', '.join(sorted(h[:8] + '...' for h in hit))}: "
+                    f"the mirror's account IS the primary's")
+        why = imm_sibling.account_refusal(reg, sign_key, ids, MIRROR_FRESH_SECS,
+                                          running_only=INSTANCE == imm_sibling.PRIMARY)
+        if why:
+            return why
         try:
             mine = {str(o.get("order_id")) for o in self._get_resting_orders_global()
                     if o.get("order_id")}
@@ -38319,6 +38372,11 @@ class IncentiveMarketMaker:
             return (f"{len(shared)} of this account's resting orders are orders "
                     f"instance {SIBLING} registered (e.g. {sorted(shared)[0]}): "
                     f"both instances sign into ONE account")
+        published = reg.publish_account(sign_key, ids)
+        log(f"{self.tag} mirror account check: this account holds {len(ids)} API "
+            f"key(s), signing with {sign_key[:8]}...; none of them another "
+            f"instance's" + ("" if published else " -- ! NOT published to the registry "
+                             f"({reg.last_error})"))
         return None
 
     def _sib_note(self, kind: str, text: str, every: float = 30.0) -> None:
@@ -40171,8 +40229,19 @@ class IncentiveMarketMaker:
 
     # ---- exchange wrappers (writes gated on self.live) ----------------------
 
+    def _hard_cap(self, q: Quote, kind: str) -> Quote:
+        """HARD_ORDER_MAX at a send, the backstop: the cycle cuts its quotes
+        before the diff, so a quote cut here came by a path the cycle does not
+        see (a renewal, a later addition). Cut, logged, sent at the cap."""
+        if HARD_ORDER_MAX > 0 and q.count > HARD_ORDER_MAX:
+            log(f"{self.tag} hard order cap: {kind} {q.ticker} {q.book_side} "
+                f"{q.count:g} cut to {HARD_ORDER_MAX}")
+            return replace(q, count=HARD_ORDER_MAX)
+        return q
+
     def place_order(self, q: Quote, now_ts: float) -> bool:
         self._heartbeat = time.time()      # see cancel_order heartbeat note
+        q = self._hard_cap(q, "place")     # IMM_HARD_ORDER_MAX (0 = off)
         client_order_id = f"{CLIENT_ORDER_PREFIX}-{RUN_ID}-{uuid.uuid4().hex[:12]}"
         expiration_ts = int(time.time() + ORDER_TTL_SECS)   # stamped per-send
         # Never let an order outlive the market's event-start cutoff: the
@@ -40389,6 +40458,7 @@ class IncentiveMarketMaker:
         exchange-side expiration, so the 25-min TTL refresh must still
         rewrite the order for real."""
         self._heartbeat = time.time()
+        q = self._hard_cap(q, "amend")     # IMM_HARD_ORDER_MAX: the new resting size
         oid = o.get("order_id", "")
         try:
             filled = float(o.get("fill_count_fp") or o.get("fill_count") or 0)
@@ -42924,6 +42994,13 @@ class IncentiveMarketMaker:
                "ext": round(m["ext"], 2), "behind": round(m["behind"], 2),
                "bumps": self._bol_bumps.get(oid, 0),
                "plan_age_s": round(now_ts - p["at"], 1)}
+        if BACK_OF_LINE == "on" and HARD_ORDER_MAX > 0 \
+                and order_remaining(m["ro"]) + 1.0 > HARD_ORDER_MAX:
+            # IMM_HARD_ORDER_MAX: the +1 bump would be cut back to the order's
+            # own size -- two amends that move nothing, so none is sent
+            st["order_cap"] += 1
+            self._bol_last[oid] = now_ts
+            return
         did = False
         if BACK_OF_LINE == "on":
             if self._bol_pacer is None:
@@ -43948,6 +44025,9 @@ class IncentiveMarketMaker:
             log(f"{self.tag} rain-DIR skip {t}: 24h cap "
                 f"({taken_24h}/{RAIN_DIR_MAX_PER_DAY} contracts)")
             return
+        # IMM_HARD_ORDER_MAX (0 = off) cuts the take too; the 24h cap above
+        # keeps counting the full size (it can only stop takes sooner)
+        size = min(RAIN_DIR_SIZE, HARD_ORDER_MAX) if HARD_ORDER_MAX > 0 else RAIN_DIR_SIZE
         if ask_bad and ext_ask is not None:
             take_side, px, kwargs = "yes", int(ext_ask), dict(
                 side="yes", action="buy", yes_price=int(ext_ask))
@@ -43982,7 +44062,7 @@ class IncentiveMarketMaker:
             try:
                 resp = self.client.create_order(
                     ticker=t, client_order_id=client_order_id,
-                    count=RAIN_DIR_SIZE, type="limit", post_only=False,
+                    count=size, type="limit", post_only=False,
                     expiration_ts=expiration_ts,
                     self_trade_prevention_type=STP_TYPE, **kwargs)
                 oid = ((resp.get("order") or {}).get("order_id")
@@ -44008,13 +44088,13 @@ class IncentiveMarketMaker:
                 if new:
                     f.write(RAIN_DIR_LEDGER_HEADER)
                 f.write(f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')},"
-                        f"{t},{take_side},{RAIN_DIR_SIZE},{px},{fair_c:.0f},"
+                        f"{t},{take_side},{size},{px},{fair_c:.0f},"
                         f"{ext_bid if ext_bid is not None else ''},"
                         f"{ext_ask if ext_ask is not None else ''},"
                         f"{edge:.0f},{oid}\n")
         except OSError as e:
             log(f"{self.tag} ! rain-DIR ledger write failed: {e}")
-        log(f"{self.tag} rain-DIR TAKE {t}: {take_side.upper()} {RAIN_DIR_SIZE}x @ "
+        log(f"{self.tag} rain-DIR TAKE {t}: {take_side.upper()} {size}x @ "
             f"{px}c vs fair {fair_c:.0f}c (edge {edge:+.0f}c)"
             f"{'' if self.live else ' [DRY]'}")
 
@@ -48449,6 +48529,11 @@ class IncentiveMarketMaker:
         watch and the market's cutoff bound it too). Its fills are ours. A job
         in dry mode only logs; a dry run credits the leg in full. Returns the
         order id."""
+        if HARD_ORDER_MAX > 0 and count > HARD_ORDER_MAX:
+            # IMM_HARD_ORDER_MAX: the leg rests at the cap
+            log(f"{self.tag} hard order cap: comp hedge {ticker} {book_side} "
+                f"{count:g} cut to {HARD_ORDER_MAX}")
+            count = HARD_ORDER_MAX
         what = "buy" if book_side == "bid" else "sell"
         label = f"{ticker} {what} {count} YES @ {px}c (maker)"
         row = {"ts": datetime.now(timezone.utc).isoformat(), "kind": "send",
@@ -55373,6 +55458,15 @@ class IncentiveMarketMaker:
         # sized to its shard's free cash instead of refused every 5 min
         if SHARD_CASH_FIT > 0 and self._shard_cash:
             desired = self._shard_cash_fit(desired, resting, now_ts)
+        # HARD ORDER CAP (IMM_HARD_ORDER_MAX, Jack 2026-12-07): last, after every
+        # rule that sizes a quote, so the diff matches the orders that rest
+        if HARD_ORDER_MAX > 0:
+            desired, n_cut, top_cut = hard_order_cap(desired)
+            if n_cut and now_ts - self._hard_cap_logged >= 300.0:
+                self._hard_cap_logged = now_ts
+                log(f"{self.tag} hard order cap: {n_cut} quote(s) cut to "
+                    f"{HARD_ORDER_MAX} contracts this cycle (largest wanted "
+                    f"{top_cut:g}; IMM_HARD_ORDER_MAX)")
 
         # Fast tick: non-fast managed markets built no `desired` this tick —
         # preserve their resting orders through the diff or it would cancel

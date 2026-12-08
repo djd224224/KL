@@ -151,6 +151,52 @@ def restart_in_progress(now_ts=None) -> bool:
     return False
 
 
+# A FRESH START IS NOT AN OUTAGE (Jack 2026-12-07: "Yes, build them"). The
+# mirror's first live start emailed "IMM DOWN: heartbeat unreadable" at
+# 09:59:35 ET with its task Running and its python up: the bot writes its
+# status file after each cycle, and its first cycle ended at 10:01:39, 3.4
+# minutes after the task started (the recovery email followed at 10:04).
+# Within START_GRACE_MIN of the TASK's last start, a task that is Running
+# with no status file, or one written before that start (a previous run's),
+# reads as "starting", not DOWN. The task's start, not python's: a launcher
+# that relaunches a crashing python keeps its task's start, so a crash loop
+# still alerts once the grace is over. A status file this run wrote is judged
+# as before; a task that is not Running still alerts at once. 0 turns it off.
+START_GRACE_MIN = float(os.environ.get("IMM_HEALTH_START_GRACE_MIN", "10"))
+
+
+def task_start_query(task: str) -> str:
+    """PowerShell printing when `task` last started, as unix seconds."""
+    return (f"$i = Get-ScheduledTaskInfo -TaskName '{task}' -ErrorAction SilentlyContinue; "
+            "if ($i -and $i.LastRunTime) { "
+            "([DateTimeOffset]$i.LastRunTime).ToUnixTimeSeconds() }")
+
+
+def task_started_at():
+    """When the bot's task last started (unix seconds), or None unread."""
+    out = _ps(task_start_query(TASK))
+    try:
+        return float(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return None
+
+
+def start_grace(state: str, hb_ts, now_ts=None):
+    """" (task started Xm ago; ...)" while a fresh task start explains a
+    missing or previous-run heartbeat (hb_ts None or older than the start),
+    else None (see START_GRACE_MIN)."""
+    if START_GRACE_MIN <= 0 or state != "Running":
+        return None
+    now_ts = time.time() if now_ts is None else now_ts
+    started = task_started_at()
+    if started is None or not 0 <= now_ts - started <= START_GRACE_MIN * 60.0:
+        return None
+    if hb_ts is not None and hb_ts >= started:
+        return None                    # this run's own heartbeat: judged as usual
+    return (f" (task started {(now_ts - started) / 60.0:.1f}m ago; its first "
+            f"status not written yet)")
+
+
 def _ps(cmd: str) -> str:
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-Command", cmd],
@@ -198,6 +244,11 @@ def probe():
             if attempt < READ_TRIES - 1:
                 time.sleep(READ_RETRY_SECS)
     else:
+        # a fresh task start has no status file until its first cycle ends
+        g = start_grace(state, None) if isinstance(err, FileNotFoundError) else None
+        if g:
+            return (True, "starting", f"no status file yet; task={state} "
+                    f"pid={pid or 'NONE'}" + g)
         return (False, "heartbeat unreadable",
                 f"{type(err).__name__} reading {STATUS_PATH} on "
                 f"{READ_TRIES} attempts; task={state or '?'} "
@@ -211,6 +262,11 @@ def probe():
         return True, "restarting", base + " (deploy restart: launcher up, python coming back)"
     if not state and fresh:
         return True, "alive" if pid else "restarting", base + " (task state unread; heartbeat fresh)"
+    if (not pid or age > STALE_MIN) and state == "Running":
+        # a fresh task start: the status file is a previous run's
+        g = start_grace(state, hb.timestamp())
+        if g:
+            return True, "starting", base + g
     if not pid:
         return False, "PROCESS GONE", base
     if state != "Running":

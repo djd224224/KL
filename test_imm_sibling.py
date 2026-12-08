@@ -266,6 +266,77 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(self.a.sibling_order_ids(), {"o1"})
         self.assertEqual(self.b.sibling_order_ids(), set())
 
+    # THE TWO ACCOUNTS' KEY LISTS (Jack 2026-12-07: "Yes, build them")
+
+    def test_published_accounts_are_the_other_instances(self):
+        self.assertTrue(self.a.publish_account("sign-a2", ["sign-a2", "label-a", ""]))
+        self.assertEqual(self.a.accounts(), {})                 # never its own
+        got = self.b.accounts()
+        self.assertEqual(set(got), {"a"})
+        self.assertEqual((got["a"]["sign_key"], got["a"]["keys"], got["a"]["ts"]),
+                         ("sign-a2", {"sign-a2", "label-a"}, self.clock.t))
+        self.clock.t += 5
+        self.a.publish_account("sign-a2", [])                   # a failed read: replaced
+        self.assertEqual(self.b.accounts()["a"]["keys"], set())
+
+    def test_same_account_keys(self):
+        f = sib.same_account_keys
+        self.assertEqual(f("k1", ["k1", "k2"], "k3", ["k3"]), set())        # two accounts
+        self.assertEqual(f("k1", ["k1", "k2"], "k2", ["k2", "k1"]), {"k1", "k2"})
+        self.assertEqual(f("k1", [], "k2", ["k2", "k1"]), {"k1"})    # my list unread
+        self.assertEqual(f("k1", [], "k1", []), {"k1"})              # both unread, one key
+        self.assertEqual(f("k1", [], "k2", []), set())
+        self.assertEqual(f("", [""], "", [""]), set())               # nothing known
+
+    def test_the_rotation_case_the_label_check_missed(self):
+        """12/07: the primary's account signs with its second key while KEY_ID
+        stays the first (the label). Once the first is revoked, a mirror set
+        up by mistake with the second key shares no id with the label, but
+        its account's list holds the key the primary signs with."""
+        self.a.beat()                                             # beats its label, key-a
+        self.a.publish_account("key-a2", ["key-a2"])              # after the revoke
+        self.assertIsNone(sib.start_refusal(self.b, "b", "a", "key-a2"))   # the label check
+        why = sib.account_refusal(self.b, "key-a2", ["key-a2"])
+        self.assertIn("ONE Kalshi account", why)
+        self.assertIn("key-a2"[:8], why)
+        self.assertIsNone(sib.account_refusal(self.b, "key-b", ["key-b", "key-b2"]))
+
+    def test_the_mirror_counts_an_old_row_of_the_primarys(self):
+        self.a.publish_account("key-a", ["key-a", "key-a2"])
+        self.clock.t += 30 * 86400                                # the primary long down
+        self.assertIsNotNone(sib.account_refusal(self.b, "key-a2", ["key-a2"]))
+
+    def test_the_primary_counts_only_a_running_mirror(self):
+        self.b.publish_account("key-x", ["key-x"])                # a misconfigured run...
+        self.assertIsNone(sib.account_refusal(self.a, "key-a", ["key-a", "key-x"],
+                                              running_only=True))   # ...that never beat
+        self.b.beat()
+        why = sib.account_refusal(self.a, "key-a", ["key-a", "key-x"], running_only=True)
+        self.assertIn("instance b", why)
+        self.clock.t += 1000                                      # stopped since
+        self.assertIsNone(sib.account_refusal(self.a, "key-a", ["key-a", "key-x"],
+                                              running_only=True))
+        self.assertIsNone(sib.account_refusal(None, "key-a", ["key-a"]))
+
+    def test_an_existing_registry_gains_the_accounts_table(self):
+        """The live registry predates the table: opening it adds the table and
+        keeps every row."""
+        self.b.sync_live([("imm-b-1", "o1", "T", "ask", 50.0, None)])
+        db = sqlite3.connect(self.path)
+        try:
+            db.execute("DROP TABLE accounts")
+            db.commit()
+        finally:
+            db.close()
+        again = _reg(self.path, "a", self.clock)
+        try:
+            self.assertEqual(again.sibling_order_ids(), {"o1"})
+            self.assertEqual(again.accounts(), {})
+            self.assertTrue(self.b.publish_account("key-b", ["key-b"]))
+            self.assertEqual(set(again.accounts()), {"b"})
+        finally:
+            again.close()
+
 
 # ---- two processes on one registry -------------------------------------------
 

@@ -277,6 +277,120 @@ class ProbeDeployRestart(_ProbeFixture):
         self.assertFalse(ok)
         self.assertEqual(headline, "PROCESS GONE")
 
+
+class ProbeStartGrace(_ProbeFixture):
+    """Jack 2026-12-07 ("Yes, build them"): the mirror's first live start
+    emailed "IMM DOWN: heartbeat unreadable" at 09:59:35 ET -- task Running,
+    python up -- because the bot writes its status file after each cycle and
+    its first cycle ended at 10:01:39, 3.4 minutes after the task started.
+    Within START_GRACE_MIN of the task's start, no status file (or a previous
+    run's) reads as "starting"; the task's start, so a crash loop under one
+    launcher still alerts."""
+
+    def _ps_as(self, pid, state, started_ago_secs):
+        def ps(c):
+            if "Win32_Process" in c:
+                return pid
+            if "Get-ScheduledTaskInfo" in c:
+                return "" if started_ago_secs is None else str(int(time.time() - started_ago_secs))
+            return state
+        return mock.patch.object(ha, "_ps", side_effect=ps)
+
+    def _age(self, minutes):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(_status(age_min=minutes))
+
+    def test_the_12_07_first_start_reads_as_starting(self):
+        os.remove(self.path)                  # no status file yet
+        with self._ps_as("165276", "Running", 80):
+            ok, headline, detail = ha.probe()
+        self.assertTrue(ok)
+        self.assertEqual(headline, "starting")
+        self.assertIn("task started 1.3m ago", detail)
+
+    def test_no_python_yet_reads_as_starting(self):
+        os.remove(self.path)
+        with self._ps_as("", "Running", 20):
+            ok, headline, _ = ha.probe()
+        self.assertEqual((ok, headline), (True, "starting"))
+
+    def test_a_previous_runs_status_reads_as_starting(self):
+        self._age(600)                        # B stopped hours ago, started again
+        for pid in ("165276", ""):
+            with self._ps_as(pid, "Running", 120):
+                ok, headline, _ = ha.probe()
+            self.assertEqual((ok, headline), (True, "starting"), pid)
+
+    def test_no_status_past_the_grace_alerts(self):
+        os.remove(self.path)
+        with self._ps_as("165276", "Running", ha.START_GRACE_MIN * 60 + 30):
+            ok, headline, _ = ha.probe()
+        self.assertEqual((ok, headline), (False, "heartbeat unreadable"))
+
+    def test_a_crash_loop_alerts_once_the_tasks_grace_is_over(self):
+        """The launcher relaunches python (a new pid each time) but the task's
+        start stays: past the grace, a previous run's status is stale."""
+        self._age(ha.START_GRACE_MIN + 3)
+        with self._ps_as("170001", "Running", ha.START_GRACE_MIN * 60 + 60):
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertIn("HEARTBEAT STALE", headline)
+
+    def test_this_runs_stale_heartbeat_still_alerts(self):
+        """A status written after the start is this run's: judged as before."""
+        self._age(ha.STALE_MIN + 1)           # written after a start 9 minutes ago
+        with self._ps_as("165276", "Running", (ha.STALE_MIN + 2) * 60):
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertIn("HEARTBEAT STALE", headline)
+
+    def test_a_task_not_running_is_not_excused(self):
+        os.remove(self.path)
+        with self._ps_as("", "Ready", 30):
+            ok, headline, _ = ha.probe()
+        self.assertEqual((ok, headline), (False, "heartbeat unreadable"))
+
+    def test_an_unreadable_file_is_not_excused(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        with self._ps_as("165276", "Running", 30):
+            ok, headline, _ = ha.probe()
+        self.assertEqual((ok, headline), (False, "heartbeat unreadable"))
+
+    def test_an_unread_task_start_is_no_grace(self):
+        os.remove(self.path)
+        with self._ps_as("165276", "Running", None):
+            ok, headline, _ = ha.probe()
+        self.assertEqual((ok, headline), (False, "heartbeat unreadable"))
+
+    def test_grace_off_restores_the_old_reading(self):
+        os.remove(self.path)
+        with self._ps_as("165276", "Running", 30), \
+                mock.patch.object(ha, "START_GRACE_MIN", 0.0):
+            ok, headline, _ = ha.probe()
+        self.assertEqual((ok, headline), (False, "heartbeat unreadable"))
+
+    def test_a_healthy_probe_reads_no_task_start(self):
+        """The usual path costs no third PowerShell call."""
+        calls = []
+        with mock.patch.object(ha, "_ps", side_effect=lambda c: calls.append(c) or (
+                "10972" if "Win32_Process" in c else "Running")):
+            ok, headline, _ = ha.probe()
+        self.assertEqual((ok, headline), (True, "alive"))
+        self.assertFalse(any("Get-ScheduledTaskInfo" in c for c in calls))
+
+    def test_the_task_start_query_runs_in_powershell(self):
+        """The query as PowerShell runs it: a task that does not exist prints
+        nothing and no error (the task's own start is read the same way)."""
+        import subprocess
+        q = ha.task_start_query("KL no such task -- test_imm_health_alert")
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", q],
+                               capture_output=True, text=True, timeout=60)
+        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+            self.skipTest(f"no Windows PowerShell here ({type(e).__name__})")
+        self.assertEqual((r.stdout.strip(), r.stderr.strip()), ("", ""))
+
 class TestHeartbeat(unittest.TestCase):
     """Jack 2026-10-12: an outside heartbeat (healthchecks.io), so a restart
     that leaves the box at the sign-in screen is noticed from outside. No test

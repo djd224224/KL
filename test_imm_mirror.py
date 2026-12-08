@@ -401,6 +401,7 @@ class TestAttach(unittest.TestCase):
 
     def test_a_shared_order_id_refuses_the_start(self):
         self._other("a", "key-a").sync_live([("imm-x", "o-77", T, "bid", 40.0, None)])
+        self.client.api_keys = {"api_keys": [{"api_key_id": "key-b"}]}
         self.client.orders = [{"order_id": "o-77", "client_order_id": "imm-x", "ticker": T,
                                "status": "resting", "side": "yes", "action": "buy",
                                "yes_price": 40}]
@@ -416,6 +417,77 @@ class TestAttach(unittest.TestCase):
                                return_value=mock.Mock(key_id="key-a")):
             why = self._attach(*self._env("b", "a", self.own, "key-b"))
         self.assertIn(sib.CLASH_FILE, why)
+
+    # THE TWO ACCOUNTS' KEY LISTS (Jack 2026-12-07: "Yes, build them"). Since
+    # the 12/07 rotation the primary's client signs with the account's second
+    # key (key-a2 here) while KEY_ID stays the first, the account's label.
+
+    def _published(self):
+        return self._other("z", "key-z").accounts()
+
+    def _as_b(self, key="key-b"):
+        with mock.patch.object(imm.imm_account, "resolve",
+                               return_value=mock.Mock(key_id="key-a")):
+            return self._attach(*self._env("b", "a", self.own, key))
+
+    def test_the_mirror_does_not_start_without_its_own_key_list(self):
+        why = self._as_b()                          # GET /api_keys fails
+        self.assertIn("could not read this account's API keys", why)
+        self.assertIsNone(self.bot._sib)
+        self.assertEqual(self._published(), {})
+
+    def test_the_mirror_refuses_an_account_that_holds_the_primarys_signing_key(self):
+        """After the first key's revoke, a mirror set up by mistake with the
+        primary's second key: no label matches, the key lists do."""
+        self._other("a", "key-a").publish_account("key-a2", ["key-a2"])
+        self.client.key_id = "key-a2"
+        self.client.api_keys = {"api_keys": [{"api_key_id": "key-a2"}]}
+        why = self._as_b("key-a2")
+        self.assertIn("ONE Kalshi account", why)
+        self.assertNotIn("b", self._published())    # a refused start publishes nothing
+
+    def test_the_mirror_on_its_own_account_starts_and_publishes(self):
+        self._other("a", "key-a").publish_account("key-a2", ["key-a", "key-a2"])
+        self.client.api_keys = {"api_keys": [{"api_key_id": "key-b"},
+                                             {"api_key_id": "key-b2"}]}
+        self.assertIsNone(self._as_b())
+        b = self._published()["b"]
+        self.assertEqual((b["sign_key"], b["keys"]), ("key-b", {"key-b", "key-b2"}))
+
+    def test_the_primary_publishes_its_signing_key_and_its_list(self):
+        self.client.key_id = "key-a2"
+        self.client.api_keys = {"api_keys": [{"api_key_id": "key-a"},
+                                             {"api_key_id": "key-a2"}]}
+        self.assertIsNone(self._attach(*self._env("a", "b", self.shared, "key-a")))
+        a = self._published()["a"]
+        self.assertEqual((a["sign_key"], a["keys"]), ("key-a2", {"key-a", "key-a2"}))
+
+    def test_the_primary_starts_when_its_list_cannot_be_read(self):
+        """Its quoting must not hang on one read: the signing key alone is
+        published, and still names its account to the mirror's check."""
+        self.client.key_id = "key-a2"
+        self.assertIsNone(self._attach(*self._env("a", "b", self.shared, "key-a")))
+        a = self._published()["a"]
+        self.assertEqual((a["sign_key"], a["keys"]), ("key-a2", set()))
+
+    def test_the_primary_refuses_a_running_mirror_on_its_account(self):
+        b = self._other("b", "key-x")
+        b.publish_account("key-x", ["key-x"])
+        b.beat()
+        self.client.api_keys = {"api_keys": [{"api_key_id": "key-a"},
+                                             {"api_key_id": "key-x"}]}
+        why = self._attach(*self._env("a", "b", self.shared, "key-a"))
+        self.assertIn("ONE Kalshi account", why)
+
+    def test_the_primary_ignores_a_stopped_mirrors_row(self):
+        b = sib.Registry(sib.registry_path(self.shared), "b", key_id="key-x",
+                         clock=lambda: time.time() - 3600).open()
+        self.addCleanup(b.close)
+        b.publish_account("key-x", ["key-x"])
+        b.beat()                                    # an hour ago
+        self.client.api_keys = {"api_keys": [{"api_key_id": "key-a"},
+                                             {"api_key_id": "key-x"}]}
+        self.assertIsNone(self._attach(*self._env("a", "b", self.shared, "key-a")))
 
 
 class TestMain(unittest.TestCase):

@@ -43,6 +43,18 @@ unwind flags, cutoff overrides, the fairs from keyed feeds) into the
 mirror's own dir; primary_state, by which the mirror quotes only while the
 primary is guarded or down.
 
+THE TWO ACCOUNTS' KEY LISTS (Jack 2026-12-07: "Yes, build them", after the
+first live run of the mirror). Each instance's live start reads its own
+account's API keys (GET /api_keys) and checks them against what the other
+instance published here (the accounts table): the key id it signs with and
+its account's key list. A key id belongs to one account for good, and every
+key that signs for an account is in that account's list, so the two share an
+id exactly when both instances sign into ONE account. The check this
+replaced looked for the primary's configured key id only: the primary's
+account now signs with a second key (the 12/07 rotation kept the first id as
+the account's label), and with the first key revoked (12/08 ~02:30Z) a
+mirror set up by mistake with the second key would have passed it.
+
 Stdlib only; nothing here imports incentive_mm.
 """
 from __future__ import annotations
@@ -274,6 +286,12 @@ CREATE TABLE IF NOT EXISTS footprint (
     instance TEXT PRIMARY KEY,
     ts       REAL NOT NULL,
     events   TEXT NOT NULL       -- JSON list of event tickers
+);
+CREATE TABLE IF NOT EXISTS accounts (
+    instance TEXT PRIMARY KEY,
+    ts       REAL NOT NULL,      -- the live start that passed its account check
+    sign_key TEXT NOT NULL,      -- the key id it signs with (KALSHI-ACCESS-KEY)
+    keys     TEXT NOT NULL       -- JSON list: its account's API key ids; [] unread
 );
 """
 
@@ -627,6 +645,33 @@ class Registry:
                          "note": note or ""}
         return out
 
+    def publish_account(self, sign_key: str, keys: Iterable[str]) -> bool:
+        """This instance's account, for the other instance's start check: the
+        key id it signs with and its account's API key ids (empty when the
+        read failed: the signing key still names the account)."""
+        try:
+            self._q("INSERT OR REPLACE INTO accounts (instance, ts, sign_key, keys) "
+                    "VALUES (?, ?, ?, ?)",
+                    (self.me, self.clock(), sign_key or "",
+                     json.dumps(sorted({str(k) for k in keys if k}))))
+            return True
+        except Exception as e:
+            self._fail(e)
+            return False
+
+    def accounts(self) -> Dict[str, dict]:
+        """Every OTHER instance's published account, by instance."""
+        out: Dict[str, dict] = {}
+        for inst, ts, sign_key, keys in self._q(
+                "SELECT instance, ts, sign_key, keys FROM accounts WHERE instance != ?",
+                (self.me,)):
+            try:
+                ks = {str(k) for k in (json.loads(keys or "[]") or []) if k}
+            except (TypeError, ValueError):
+                ks = set()
+            out[inst] = {"ts": float(ts or 0.0), "sign_key": sign_key or "", "keys": ks}
+        return out
+
     def sibling_live_rows(self, now: Optional[float] = None) -> int:
         """How many orders of other instances the registry holds that have
         not expired."""
@@ -742,6 +787,48 @@ def start_refusal(reg: Optional[Registry], instance: str, sibling: str,
         if b["key_id"] and key_id and b["key_id"] == key_id:
             return (f"instance {inst} signs with the same Kalshi key ({key_id[:8]}...): "
                     f"two instances on one account would trade each other's book")
+    return None
+
+
+def same_account_keys(sign_key: str, keys: Iterable[str],
+                      their_sign_key: str, their_keys: Iterable[str]) -> Set[str]:
+    """The key ids two accounts share -- none unless they are ONE account: a
+    key id belongs to one account for good, and every key that signs for an
+    account is in that account's list. Each side's signing key is added to
+    its list, so a list that could not be read still counts its own key."""
+    mine = {str(k) for k in keys if k} | ({sign_key} if sign_key else set())
+    theirs = {str(k) for k in their_keys if k} | ({their_sign_key} if their_sign_key else set())
+    return mine & theirs
+
+
+def account_refusal(reg: Optional[Registry], sign_key: str, keys: Iterable[str],
+                    fresh_secs: float = 180.0, running_only: bool = False
+                    ) -> Optional[str]:
+    """Why this instance's account is another instance's, from the accounts
+    the others published (Registry.publish_account), or None.
+
+    running_only (the primary's start): another instance's account counts
+    only while its heartbeat is fresh -- a stopped mirror cannot trade, and
+    its row may be from a run fixed since. The mirror's start counts every
+    row: a key id never moves to another account, so even an old row of the
+    primary's names the primary's account. No row (an instance that never
+    passed this check) cannot refuse: that instance's own start checks this
+    pair when it starts."""
+    if reg is None:
+        return None
+    keys = [str(k) for k in keys if k]
+    now = reg.clock()
+    beats = reg.beats() if running_only else {}
+    for inst, acct in sorted(reg.accounts().items()):
+        if running_only:
+            b = beats.get(inst)
+            if b is None or now - float(b["ts"] or 0) > fresh_secs:
+                continue
+        hit = same_account_keys(sign_key, keys, acct["sign_key"], acct["keys"])
+        if hit:
+            return (f"this account's API keys and instance {inst}'s share "
+                    f"{', '.join(sorted(h[:8] + '...' for h in hit))}: both instances "
+                    f"sign into ONE Kalshi account and would trade each other's book")
     return None
 
 

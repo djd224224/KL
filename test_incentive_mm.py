@@ -45603,6 +45603,22 @@ class TestBackOfLine(unittest.TestCase):
                    if name == "orders" and r.get("kind") == "amend"]
         self.assertEqual(reasons, ["back_of_line", "back_of_line_restore"])
 
+    def test_an_order_at_the_hard_cap_is_not_bumped(self):
+        """IMM_HARD_ORDER_MAX (Jack 2026-12-07): the +1 would be cut back to
+        the order's own size, so neither amend is sent; under the cap the
+        move is as before."""
+        with mock.patch.object(imm, "BACK_OF_LINE", "on"), \
+                mock.patch.object(imm, "HARD_ORDER_MAX", 60):
+            self._pass()
+        self.assertEqual((self.amends, self._rows(), self.bot._bol["order_cap"]),
+                         ([], [], 1))
+        self.assertIn("o1", self.bot._bol_last)          # its cooldown starts
+        self.bot._bol_last.clear()
+        with mock.patch.object(imm, "BACK_OF_LINE", "on"), \
+                mock.patch.object(imm, "HARD_ORDER_MAX", 61):
+            self._pass(dt=imm.BACK_OF_LINE_EVERY_SECS + 1.0)
+        self.assertEqual([a["total_count"] for a in self.amends], [66.0, 65.0])
+
     def test_a_fractional_size_comes_back_exactly(self):
         self.resting[0]["remaining_count"] = 37.5
         self.view_order["rem"] = 37.5
