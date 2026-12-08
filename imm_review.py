@@ -726,6 +726,9 @@ BOOK_KEYS_KNOWN = {
     "CPI_PILOT_BLACKOUT_ET": "cpi-pilot", "CPI_PILOT_CUTOFF_BEFORE_CLOSE_DAYS": "cpi-pilot",
     "CPI_PILOT_EVENTS": "cpi-pilot", "CPI_PILOT_FAMILIES": "cpi-pilot", "CPI_PILOT_UNTIL": "cpi-pilot",
     "NEAR_ELECTION_UNTIL": "not a strategy: the Elections family's x3 sizing until its end date (its family row)",
+    # R-261207-04: the Pokemon family's dated x2 step for the December listing (POKE_SIZE_BOOST,
+    # ended 2026-12-06 05:00Z): a size knob with an end date, read on the family's own row
+    "POKE_SIZE_BOOST_UNTIL": "not a strategy: the Pokemon family's dated x2 step until its end date (its family row)",
 }
 _BOOK_CFG_EXTRA = frozenset((
     "code:ASTEST_ENABLE", "code:ASTEST_MLB_SERIES", "code:ASTEST_VH_SERIES", "code:ASTEST_BB_SERIES",
@@ -2300,6 +2303,179 @@ def sec_adverse(day: date) -> dict:
             "sweeps": dict(sweeps)}
 
 
+# ---------------------------------------------------------------------------
+# 3b. Fills before the decision (review R-261207-10, Jack 2026-12-08)
+# ---------------------------------------------------------------------------
+# Section 3 reads adverse selection by family over 30 days and section 2 by day;
+# neither reads a market's own clock, so a pick-off in the hours before a market
+# decides took a hand pass over the fills sink (12/07: the AI request ladders the
+# evening before their measured day, and the KXTRUMPVH run).
+
+EVE_HOURS = 24.0              # a fill this close to its market's clock is an eve fill
+EVE_DAYS = 8                  # the day and the 7 before it
+EVE_FLAG_C = -5.0             # a family's eve fills marked this far against us (c a contract) ...
+EVE_FLAG_CTS = 50.0           # ... on at least this many contracts: flagged (the day's or the window's)
+EVE_BUCKETS = ((0.0, 2.0), (2.0, 6.0), (6.0, 12.0), (12.0, 24.0))     # hours to the clock
+_SNAP_TICKER = re.compile(rb'"ticker": "([^"]+)"')
+_SNAP_CUTOFF = re.compile(rb'"cutoff": "([^"]+)"')
+
+
+def snapshot_cutoffs(tickers: Iterable[str], days: Iterable[date]) -> Dict[str, float]:
+    """{ticker: cutoff ts}: the newest cutoff the bot's selection snapshot recorded
+    for each of `tickers` on the UTC days of the ET `days` (a byte search, then two
+    regexes on the matching lines, no full parse: ~0.4 s for a 128 MB day). A null
+    cutoff is no clock."""
+    want = {t.encode() for t in tickers}
+    out: Dict[str, float] = {}
+    if not want:
+        return out
+    for u in sorted({u for d in days for u in utc_dates(d)}):
+        try:
+            fh = imm_logfiles.open_bin(imm_logfiles.resolve(os.path.join(STATUS_DIR, f"selection_snapshot_{u}.jsonl")))
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if b'"cutoff": "' not in line:
+                    continue
+                m = _SNAP_TICKER.search(line)
+                if not m or m.group(1) not in want:
+                    continue
+                c = _SNAP_CUTOFF.search(line)
+                ts = _ts_of(c.group(1).decode("ascii", "replace")) if c else None
+                if ts is not None:
+                    out[m.group(1).decode("ascii", "replace")] = ts
+    return out
+
+
+def measured_day_clock(ticker: str) -> Optional[float]:
+    """The Vercel families' own clock where the snapshot records none: 00:00Z of
+    the UTC day the event measures (vercel_fair.measured_day; the bot cuts each
+    market IMM_VERCEL_CUTOFF_BEFORE_D_MIN before it). None for any other series."""
+    try:
+        import vercel_fair
+        d = vercel_fair.measured_day(event_of(ticker))
+    except Exception:
+        return None
+    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() if d else None
+
+
+def sec_eve_fills(day: date, now: Optional[float] = None) -> dict:
+    """Section 3b (R-261207-10): every fill of the day and the EVE_DAYS - 1 days
+    before it, timed against its own market's clock -- the cutoff the bot's
+    selection snapshot records, else (the Vercel families) 00:00Z of the measured
+    day -- and the maker fills inside EVE_HOURS of it ("eve fills"), by family:
+    contracts, $ to date (the settlement, else the bot's held mark, else the
+    market record: the dashboard's to-date mark), the 5-min and 4-h mark-outs
+    (the dashboard's per-fill marks), the hours to the clock and the ET hours.
+    A family whose eve fills, the day's or the window's, mark at EVE_FLAG_C
+    a contract or worse on EVE_FLAG_CTS+ valued contracts is flagged. Taker
+    and pad fills, fills after their clock and fills with none are counted
+    apart. MEASURED; read-only (IMM_REVIEW_EVEFILLS=0 turns it off)."""
+    import imm_quoted_windows as qw
+    now = time.time() if now is None else float(now)
+    lo = day - timedelta(days=EVE_DAYS - 1)
+    t0, t1 = et_bounds(lo)[0], et_bounds(day)[1]
+    d0, d1 = et_bounds(day)
+    fills = qw.load_fills(STATUS_DIR, t0, t1)
+    out: dict = {"days": EVE_DAYS, "from": lo.isoformat(), "to": day.isoformat(), "hours": EVE_HOURS,
+                 "flag_c": EVE_FLAG_C, "flag_cts": EVE_FLAG_CTS, "buckets": [list(b) for b in EVE_BUCKETS],
+                 "fills": len(fills), "families": [], "flagged": [], "total": {}, "apart": {}, "clocks": {}}
+    if not fills:
+        return out
+    tickers = {f["t"] for f in fills}
+    clock = snapshot_cutoffs(tickers, [lo - timedelta(days=1)] + [lo + timedelta(days=i) for i in range(EVE_DAYS)])
+    src = Counter({"snapshot": len(clock)})
+    for t in tickers - set(clock):
+        c = measured_day_clock(t)
+        if c is not None:
+            clock[t] = c
+            src["measured day"] += 1
+    held, _at = qw.latest_held_marks(STATUS_DIR, now)
+    vals = qw.now_values(tickers, qw.load_settlements(STATUS_DIR, t0, max(t1, now)), held, _markets_meta())
+    mkh = _load_json(os.path.join(CACHE_DIR, "markouts_h.json"), {}) or {}
+
+    def acc() -> dict:
+        return {"fills": 0, "cts": 0.0, "usd": 0.0, "val_cts": 0.0, "m5": 0.0, "m5_cts": 0.0, "m4": 0.0,
+                "m4_cts": 0.0, "day_fills": 0, "day_cts": 0.0, "day_usd": 0.0, "day_val_cts": 0.0,
+                "h": [0.0] * len(EVE_BUCKETS), "et": Counter(), "ev": {}}
+
+    fams: Dict[str, dict] = {}
+    tot = acc()
+    apart = {k: {"fills": 0, "cts": 0.0, "fam": Counter()} for k in ("taker_pad", "after", "no_clock")}
+    outside = 0
+    for f in fills:
+        fam = family_of(f["s"])[0]
+        c = clock.get(f["t"])
+        if c is None:
+            ap = apart["no_clock"]
+        else:
+            h = (c - f["ts"]) / 3600.0
+            if h >= EVE_HOURS:
+                outside += 1
+                continue
+            ap = apart["after"] if h < 0 else (apart["taker_pad"] if f["taker"] or f["pad"] else None)
+        if ap is not None:
+            ap["fills"] += 1
+            ap["cts"] += f["n"]
+            ap["fam"][fam] += f["n"]
+            continue
+        d = 1.0 if f["side"] == "bid" else -1.0
+        v = vals.get(f["t"])
+        usd_ = d * (v[0] - f["px"]) * f["n"] / 100.0 if v is not None else None
+        today = d0 <= f["ts"] < d1
+        mk = mkh.get(f["id"]) or {}
+        for x in (tot, fams.setdefault(fam, acc())):
+            x["fills"] += 1
+            x["cts"] += f["n"]
+            if usd_ is not None:
+                x["usd"] += usd_
+                x["val_cts"] += f["n"]
+            for hk in ("m5", "m4"):
+                if mk.get(hk):
+                    x[hk] += d * (_f(mk[hk][0]) - f["px"]) * f["n"] / 100.0
+                    x[hk + "_cts"] += f["n"]
+            if today:
+                x["day_fills"] += 1
+                x["day_cts"] += f["n"]
+                if usd_ is not None:
+                    x["day_usd"] += usd_
+                    x["day_val_cts"] += f["n"]
+            x["h"][next(i for i, (a, b) in enumerate(EVE_BUCKETS) if a <= h < b or i == len(EVE_BUCKETS) - 1)] += f["n"]
+            x["et"][datetime.fromtimestamp(f["ts"], ET).hour] += f["n"]
+            e = x["ev"].setdefault(f["ev"], {"event": f["ev"], "cts": 0.0, "usd": 0.0, "val_cts": 0.0,
+                                             "h_min": h, "h_max": h, "day": None})
+            e["cts"] += f["n"]
+            if usd_ is not None:
+                e["usd"] += usd_
+                e["val_cts"] += f["n"]
+            e["h_min"], e["h_max"] = min(e["h_min"], h), max(e["h_max"], h)
+            e["day"] = datetime.fromtimestamp(f["ts"], ET).date().isoformat()
+
+    def row(name: str, x: dict) -> dict:
+        r = {"family": name, "fills": x["fills"], "cts": round(x["cts"], 1), "usd": round(x["usd"], 2),
+             "val_cts": round(x["val_cts"], 1), "c": cpc(x["usd"], x["val_cts"]),
+             "m5_c": cpc(x["m5"], x["m5_cts"]), "m4_c": cpc(x["m4"], x["m4_cts"]),
+             "day_fills": x["day_fills"], "day_cts": round(x["day_cts"], 1), "day_usd": round(x["day_usd"], 2),
+             "day_c": cpc(x["day_usd"], x["day_val_cts"]), "hours": [round(v, 1) for v in x["h"]],
+             "et_hours": [[hr, round(n, 1)] for hr, n in x["et"].most_common(3)]}
+        flag = [w for w, (c_, n_) in (("day", (r["day_c"], x["day_val_cts"])), ("window", (r["c"], x["val_cts"])))
+                if c_ is not None and c_ <= EVE_FLAG_C and n_ >= EVE_FLAG_CTS]
+        r["flag"] = "+".join(flag) or None
+        r["events"] = [dict(e, usd=round(e["usd"], 2), cts=round(e["cts"], 1), c=cpc(e["usd"], e["val_cts"]),
+                            h_min=round(e["h_min"], 1), h_max=round(e["h_max"], 1))
+                       for e in sorted(x["ev"].values(), key=lambda e: e["usd"])[:3]]
+        return r
+
+    rows = sorted((row(k, x) for k, x in fams.items()), key=lambda r: (r["flag"] is None, r["usd"]))
+    out.update(families=rows[:15], families_n=len(rows), flagged=[r["family"] for r in rows if r["flag"]],
+               total=row("all", tot), outside=outside, clocks=dict(src), tickers=len(tickers),
+               apart={k: {"fills": v["fills"], "cts": round(v["cts"], 1),
+                          "top": [[f_, round(n, 1)] for f_, n in v["fam"].most_common(3)]}
+                      for k, v in apart.items()})
+    return out
+
+
 def sec_monitors(day: date) -> dict:
     iso = day.isoformat()
     out = []
@@ -3069,11 +3245,37 @@ _FP_SUBS = (
 )
 
 
+# ORDER IDS (R-261203-06): a Kalshi order id is a UUID (8-4-4-4-12 hex). The rules above
+# took only its first 8 hex and folded its digits, so each cancel that failed in an
+# exchange flap kept a signature of its own: 2,074 "cancel failed" lines over 997 ids on
+# 12/03 (3,283 on 11/19) filled the NEW list with one sentence. The id is masked first;
+# the HTTP reason after it stays, so a 503 and a 500 are still two signatures.
+_FP_UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+# ...and the same id as the old template stored it ("<ID>-N-NfN-acN-cfNcNdNdN"): folded
+# when the history is loaded (fold_signature_keys), so the stored keys collapse too
+_FP_FOLDED_ID = re.compile(r"<ID>(?:-[0-9a-fN]+){4}(?![\w<])")
+
+
+def _mask_ids(text: str) -> str:
+    """`text` with every order id (a UUID) read as <ID>."""
+    return _FP_UUID.sub("<ID>", text)
+
+
 def fingerprint(msg: str) -> str:
-    s = msg
+    s = _mask_ids(msg)
     for rx, rep in _FP_SUBS:
         s = rx.sub(rep, s)
     return s.strip()[:180]
+
+
+# A NEW signature's line, for grouping its variants in section 6 (R-261203-06): an
+# id-like run the masks above did not catch (8+ hex letters mixed with folded digits)
+# reads <V>, so a new class of id still shows as one line with its count.
+_SIG_HEXRUN = re.compile(r"(?<![\w<>])(?=[0-9a-fN]*N)(?=[0-9a-fN]*[a-f])[0-9a-fN]{8,}(?![\w<>])")
+
+
+def sig_template(fp: str) -> str:
+    return _SIG_HEXRUN.sub("<V>", _FP_FOLDED_ID.sub("<ID>", fp or ""))
 
 
 def _bot_log_files(day: date) -> List[str]:
@@ -3196,7 +3398,7 @@ def fold_signature_keys(db: dict) -> dict:
     rules a stored key can still meet are re-run: the rest already did."""
     out: dict = {}
     for fp, rec in db.items():
-        k = _FP_CODE_LIST.sub("(...)", fp)
+        k = _FP_FOLDED_ID.sub("<ID>", _FP_CODE_LIST.sub("(...)", fp))      # R-261125-05, R-261203-06
         cur = out.get(k)
         if cur is None:
             out[k] = rec
@@ -3233,6 +3435,9 @@ def update_signatures(scanned: Dict[str, dict]) -> dict:
     return db
 
 
+SIG_NEW_GROUPS_SHOW = 10      # NEW lines shown in section 6, each with its variants counted
+
+
 def classify_signatures(db: dict, day: date) -> dict:
     iso = day.isoformat()
     lo = (day - timedelta(days=14)).isoformat()
@@ -3254,7 +3459,17 @@ def classify_signatures(db: dict, day: date) -> dict:
     sev_rank = {"TB": 0, "!!": 1, "ALERT": 2, "!": 3}
     top.sort(key=lambda x: (sev_rank.get(x[2], 9), -x[1]))
     new.sort(key=lambda x: (sev_rank.get(x["sev"], 9), -x["n"]))
-    return {"new": new[:25], "spikes": spikes[:15], "top": top[:30], "gone": gone[:15]}
+    # every NEW signature grouped by its line (R-261203-06), before the list's cap: one row a
+    # line, its most frequent variant shown, the rest counted
+    groups: Dict[str, dict] = {}
+    for x in new:
+        g = groups.setdefault(sig_template(x["fp"]), {"template": sig_template(x["fp"]), "top": x,
+                                                      "variants": 0, "n": 0})
+        g["variants"] += 1
+        g["n"] += x["n"]
+    new_groups = sorted(groups.values(), key=lambda g: (sev_rank.get(g["top"]["sev"], 9), -g["n"]))
+    return {"new": new[:25], "new_groups": new_groups[:SIG_NEW_GROUPS_SHOW],
+            "new_groups_n": len(new_groups), "spikes": spikes[:15], "top": top[:30], "gone": gone[:15]}
 
 
 def sec_system(day: date, bootstrap_days: int = 14) -> dict:
@@ -4228,6 +4443,9 @@ EVENT_SINK_MARKERS = {
                  "group-breaker trips"),
     "ws_sweep": (b"sweep breaker (", re.compile(rb"sweep breaker \((?:on|dry|control|exempt)\): "),
                  "sweep-breaker trips"),
+    # the fair hold pull (an episode sink: one row a pull, each logged as "fair hold pull: <u>
+    # (<why>) -> ..."). 12/07 read it MISSING on a day with no fair hold (the review's data note)
+    "fair_hold": (b"fair hold pull: ", re.compile(rb"\bfair hold pull: \S"), "fair-hold pulls"),
 }
 
 # ACTIVITY SINKS (R-261127-04): sinks whose size follows the day's activity, not
@@ -6175,7 +6393,8 @@ NOT_BOT_FILES = ("imm_dashboard.py", "imm_review.py", "send_imm_review.py")
 CHANGE_VERDICTS = ("worked", "hurt", "no-effect", "inconclusive", "extend")
 CHANGE_METRICS = ("net", "rew", "pnl", "fills", "cts", "rest")
 _MONEY = ("net", "rew", "pnl")
-_AGG_KEYS = ("rew", "pnl", "fills", "cts", "rest", "mt", "mt_cts", "m5", "m5_cts")   # append only: readers index 0-4
+_AGG_KEYS = ("rew", "pnl", "fills", "cts", "rest", "mt", "mt_cts", "m5", "m5_cts",   # append only: readers
+             "cr", "cs")                                                            # index 0-4
 
 # SINCE IT WENT LIVE (R-261126-07; Jack 2026-11-27: "fix these"): the readouts
 # above wait 7 full days, and the early warnings need 2 days after the live
@@ -6929,11 +7148,14 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
     usual day: the mean of the SINCE_LIVE_BASE days before. Changes live the
     same ET day on the same scope share a row, whatever their metric (the day
     archive cannot tell them apart). Whole-book changes are counted, not read.
-    Flagged "losing" when the scope lost SINCE_LIVE_FLAG_USD+ since live AND
-    did that much worse than its usual: a big family's daily swing alone does
-    not flag. Flagged "picked off" on a to-date mark-out of SINCE_LIVE_FLAG_MT_C
-    or worse. Rewards MODELLED, trading MEASURED at the last trade. An early
-    look for step 7, not a test: no p. Read-only."""
+    Flagged "losing" when the scope's rewards plus its new fills (its trading
+    less the carry: what it held into each day re-marked or settled, R-261202-06)
+    lost SINCE_LIVE_FLAG_USD+ since live AND did that much worse than its usual
+    on the same basis: a big family's daily swing alone does not flag, nor old
+    inventory re-marking ("inventory", not a flag, names it). Flagged "picked
+    off" on a to-date mark-out of SINCE_LIVE_FLAG_MT_C or worse whose new fills
+    lost more than the rewards paid. Rewards MODELLED, trading MEASURED at the
+    last trade. An early look for step 7, not a test: no p. Read-only."""
     lo = day - timedelta(days=SINCE_LIVE_DAYS - 1)
     groups: Dict[str, dict] = {}
     for k, it in live.items():
@@ -6963,6 +7185,16 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
         usual = (sum(r["net"] for r in rb) / len(rb)) if rb else 0.0
         usual_out = (sum(r["book_net"] - r["net"] for r in rb) / len(rb)) if rb else 0.0
         net = sum(r["net"] for r in ra)
+        # THE CHANGE'S OWN P&L (R-261202-06): 11 of 11 rows flagged on 12/03-12/04 were old
+        # inventory re-marking (2c419dd: a release pause flagged LOSING on one 73-lot long
+        # bought before it). The trading splits into the fills since live and the carry: the
+        # positions held into each day re-marked (cr) or settled (cs). LOSING reads rewards
+        # plus the new fills, against the scope's usual day on the same basis.
+        rew, pnl = sum(r["rew"] for r in ra), sum(r["pnl"] for r in ra)
+        cr, cs = sum(r["cr"] for r in ra), sum(r["cs"] for r in ra)
+        new_fills = pnl - cr - cs
+        net_new = rew + new_fills
+        usual_new = (sum(r["net"] - r["cr"] - r["cs"] for r in rb) / len(rb)) if rb else 0.0
         out_net = sum(r["book_net"] - r["net"] for r in ra)
         mt, mt_cts = sum(r["mt"] for r in ra), sum(r["mt_cts"] for r in ra)
         m5, m5_cts = sum(r["m5"] for r in ra), sum(r["m5_cts"] for r in ra)
@@ -6993,17 +7225,28 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
         s0, e0 = et_bounds(sp)
         flags = []
         excess = net - usual * n
-        within = _within_tick(net, held)     # a mark tick on what it holds: never LOSING
-        if net <= -SINCE_LIVE_FLAG_USD and excess <= -SINCE_LIVE_FLAG_USD and not within:
+        excess_new = net_new - usual_new * n
+        within = _within_tick(net_new, held)     # a mark tick on what it holds: never LOSING
+        if net_new <= -SINCE_LIVE_FLAG_USD and excess_new <= -SINCE_LIVE_FLAG_USD and not within:
             flags.append("losing")
-        if mt_c is not None and mt_c <= SINCE_LIVE_FLAG_MT_C and mt_cts >= SINCE_LIVE_MIN_CTS:
+        # PICKED OFF: the fills since live marked against, AND (R-261202-06) their trading lost
+        # more than the rewards paid (b319d8b+d02ddd7 read -10.1c on 125 contracts while +$44 net)
+        if (mt_c is not None and mt_c <= SINCE_LIVE_FLAG_MT_C and mt_cts >= SINCE_LIVE_MIN_CTS
+                and -new_fills > rew):
             flags.append("picked off")
+        # what the whole-net test would have called LOSING, when the carry and not the new
+        # fills made the loss: not a flag; its largest position is the row's exit question
+        inventory = bool("losing" not in flags and cr + cs < 0 and net <= -SINCE_LIVE_FLAG_USD
+                         and excess <= -SINCE_LIVE_FLAG_USD and not _within_tick(net, held))
         rows.append({
             "keys": g["keys"], "live": et_str(live_at), "split": sp.isoformat(),
             "live_share": round(max(0.0, min(1.0, (e0 - live_at) / max(1.0, e0 - s0))), 2),
             "scope": scope_label(sc), "metric": g["metric"], "days": n, "new": not any(r["markets"] for r in rb),
-            "net": round(net, 2), "rew": round(sum(r["rew"] for r in ra), 2),
-            "pnl": round(sum(r["pnl"] for r in ra), 2), "usual_day": round(usual, 2),
+            "net": round(net, 2), "rew": round(rew, 2),
+            "pnl": round(pnl, 2), "usual_day": round(usual, 2),
+            "new_fills": round(new_fills, 2), "carry_remark": round(cr, 2), "carry_settled": round(cs, 2),
+            "net_new": round(net_new, 2), "usual_new_day": round(usual_new, 2),
+            "vs_usual_new": round(excess_new, 2), "inventory": inventory,
             "vs_usual": round(excess, 2), "outside_vs_usual": round(out_net - usual_out * n, 2),
             "fills": int(sum(r["fills"] for r in ra)), "cts": round(sum(r["cts"] for r in ra), 1),
             "m5_c": cpc(m5, m5_cts), "mt_c": mt_c, "mt_cts": round(mt_cts, 1),
@@ -7012,8 +7255,9 @@ def since_live(day: date, st: Dict[str, dict], live: Dict[str, dict], universe: 
             "held": round(held), "tick": _tick(held), "within_tick": within,
             "subjects": [(st[k].get("subject") or "")[:120] for k in g["keys"]][:4],
             "ids": sorted({i for k in g["keys"] for i in st[k].get("ids") or []})})
-    rows.sort(key=lambda r: (not r["flags"], r["vs_usual"]))
+    rows.sort(key=lambda r: (not r["flags"], not r["inventory"], r["vs_usual"]))
     return {"rows": rows[:SINCE_LIVE_SHOW], "n": len(rows), "flagged": sum(1 for r in rows if r["flags"]),
+            "inventory": sum(1 for r in rows if r["inventory"]),
             "book_wide": n_book, "days": SINCE_LIVE_DAYS, "from": lo.isoformat()}
 
 
@@ -7452,6 +7696,65 @@ def _supply(day_iso: str, series_rx) -> float:
 
 
 MEASURE_SPLIT_DAY = ("auto", "after", "out")
+
+
+SERIES_SUMS = ("rew", "pnl", "cr", "cs", "rest", "fills", "cts")
+
+
+def series_days(pattern: str, days: int = 7, end: Optional[date] = None,
+                split: Optional[str] = None) -> dict:
+    """`imm_review.py series` (R-261202-06): one row an ET day for the markets whose
+    series matches `pattern` (a regex), from the day archive read through its own
+    field index: rewards (MODELLED), the trading (MEASURED at the last trade) split into
+    new fills, carry re-marked and carry settled, $ resting, fills and contracts. Four
+    runs in a row wrote this as a python snippet by hand. With `split` (YYYY-MM-DD), the
+    days before it and from it on are summed too. Read-only."""
+    rx = re.compile(pattern)
+    end = end or prior_et_day()
+    rows = []
+    for i in range(max(1, int(days)) - 1, -1, -1):
+        d = (end - timedelta(days=i)).isoformat()
+        blob = load_archive(d)
+        if not blob:
+            rows.append({"day": d, "missing": True})
+            continue
+        r = {"day": d, "markets": 0, **{k: 0.0 for k in SERIES_SUMS}}
+        for t, v in market_rows(blob):
+            if rx.search(series_of(t)):
+                r["markets"] += 1
+                for k in SERIES_SUMS:
+                    r[k] += _f(v.get(k))
+        r["new_fills"] = r["pnl"] - r["cr"] - r["cs"]
+        r["net"] = r["rew"] + r["pnl"]
+        rows.append({k: round(x, 2) if isinstance(x, float) else x for k, x in r.items()})
+    out = {"pattern": pattern, "days": rows}
+    if split:
+        sp = date.fromisoformat(split).isoformat()
+        for name, sel in (("before", [r for r in rows if r["day"] < sp and not r.get("missing")]),
+                          ("after", [r for r in rows if r["day"] >= sp and not r.get("missing")])):
+            tot = {k: round(sum(r[k] for r in sel), 2) for k in SERIES_SUMS + ("new_fills", "net")}
+            out[name] = dict(tot, n_days=len(sel), net_day=round(tot["net"] / len(sel), 2) if sel else None)
+    return out
+
+
+def series_text(res: dict) -> str:
+    """series_days as a table: one line a day, then the before / after sums."""
+    L = [f"series ~ /{res['pattern']}/: rewards MODELLED, trading MEASURED at the last trade "
+         "(new fills + carry re-marked + carry settled)",
+         f"{'ET day':<10} {'rewards':>10} {'trading':>10} {'new fills':>10} {'carry re-m':>10} "
+         f"{'carry sett':>10} {'net':>10} {'$ resting':>11} {'fills':>6} {'contracts':>10} {'mkts':>5}"]
+
+    def line(label, r):
+        return (f"{label:<10} {r['rew']:>10,.2f} {r['pnl']:>10,.2f} {r['new_fills']:>10,.2f} {r['cr']:>10,.2f} "
+                f"{r['cs']:>10,.2f} {r['net']:>10,.2f} {r['rest']:>11,.0f} {r['fills']:>6,.0f} {r['cts']:>10,.0f}")
+    for r in res["days"]:
+        L.append(f"{r['day']:<10} (no day archive)" if r.get("missing") else line(r["day"], r) + f" {r['markets']:>5}")
+    for name in ("before", "after"):
+        if name in res:
+            s = res[name]
+            per = "n/a" if s["net_day"] is None else f"{s['net_day']:,.2f}"
+            L.append(line(name, s) + f"  ({s['n_days']} days, net/day {per})")
+    return "\n".join(L)
 
 
 def measure(pattern: Optional[str], family: Optional[str], split: str,
@@ -8245,8 +8548,18 @@ EMAIL_BOX_KINDS = (
      "fp": "ops-remote-control-claude-login-dead"},          # R-261127-01
     {"kind": "shard-cash",
      "rx": r"^Kalshi (?:shard (\d+)|an unknown shard)\b.*\b(?:out of cash|low on cash|refused for cash)",
-     "who": "you", "sev": "P2", "probe": "shard_cash",
+     "who": "you", "sev": "P2", "probe": "shard_cash", "per_sub": "unknown",
      "do": "fund the shard (the alert carries the transfer command) or lower its floor: only you move money"},
+    # the bot's own health alert (imm_health_alert.py): "IMM DOWN: <why>" when it goes down and
+    # "IMM recovered" when it is back, the mirror's with "[mirror <x>] " in front (R-261207-05: the
+    # mirror's first start read "no rule here knows this alert yet" on 12/07, the primary's
+    # "IMM DOWN: task Ready" on 12/06). One group an instance, DOWN and recovered together; its
+    # state is the alert's own (imm_health_alert_state.json in that instance's status dir), so
+    # an outage the recovered mail closed reads cleared and one still down reads open.
+    {"kind": "imm-health", "rx": r"^(?:\[mirror ([a-z])\] )?IMM (?:DOWN\b|recovered\b)", "who": "fix",
+     "sev": "P2", "probe": "imm_health", "per_sub": "a",
+     "do": "the bot is down: check its task and log (the watchdog restarts a launcher left Ready within "
+           "~15 min)"},
     {"kind": "research-login", "rx": r"^IMM-WATCH (?:research DOWN|renew the research token)", "who": "you",
      "sev": "P2", "do": "renew the research login (`claude setup-token`): only you can"},
     {"kind": "release-calendar", "rx": r"^IMM-WATCH release calendar: \d+ report", "who": "fix", "sev": "P2",
@@ -8480,6 +8793,20 @@ def _email_probe(probe: str, sub, s: float, ev: Optional[dict]) -> Tuple[str, st
             # (a shard Jack retired closes its alert too: IMM_SHARD_CASH_RETIRED, 12/06)
             return "closed", (f"the health alert holds nothing open for shard {k}: it is back over "
                               f"its floor, or retired")
+        if probe == "imm_health":
+            # the instance's own health-alert state: the primary's in STATUS_DIR, a mirror's
+            # in its own dir beside it (incentive_mm: run-logs\incentive-mm-<x>)
+            inst = str(sub or "a")
+            d = STATUS_DIR if inst == "a" else STATUS_DIR.rstrip("\\/") + f"-{inst}"
+            who = "the bot" if inst == "a" else f"mirror {inst}"
+            st = _load_json(os.path.join(d, "imm_health_alert_state.json"), None)
+            if not isinstance(st, dict) or not isinstance(st.get("ok"), bool):
+                return "", f"no up/down state in {who}'s imm_health_alert_state.json"
+            since = str(st.get("since") or "?")[:16].replace("T", " ")
+            if st["ok"]:
+                return "closed", f"its health alert reads {who} up again (since {since}Z)"
+            return "open", (f"its health alert still reads {who} DOWN, since {since}Z: "
+                            f"{_one_line(str(st.get('headline') or '?'), 80)}")
         if probe == "release_cal":
             st = _load_json(os.path.join(STATUS_DIR, "family_watch_state.json"), None)
             rc = st.get("release_cal") if isinstance(st, dict) else None
@@ -8548,7 +8875,8 @@ def _box_alerts(rows: List[dict], s: float, e: float, now: float, ev: Optional[d
             continue
         ent, sub = _box_entry(r["subject"])
         if ent:
-            key = ent["kind"] + ("" if ent["kind"] != "shard-cash" else f"-{sub if sub is not None else 'unknown'}")
+            # one group per shard / bot instance; "per_sub" names the one an alert leaves unnamed
+            key = ent["kind"] + ("" if not ent.get("per_sub") else f"-{sub if sub is not None else ent['per_sub']}")
         else:
             key = "~" + _norm_subject(r["subject"])
         g = groups.setdefault(key, {"key": key, "ent": ent, "sub": sub, "ts": [], "n": 0, "n_after": 0,
@@ -10689,6 +11017,10 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
         ev["attribution"] = _section("attribution", sec_attribution, day)
     if want("adverse"):
         ev["adverse"] = _section("adverse", sec_adverse, day)
+    # 3b. the fills in the last 24 h before each market's own clock (R-261207-10);
+    # IMM_REVIEW_EVEFILLS=0 turns it off
+    if want("eve_fills") and os.environ.get("IMM_REVIEW_EVEFILLS", "1") != "0":
+        ev["eve_fills"] = _section("eve_fills", sec_eve_fills, day)
     if want("monitors"):
         ev["monitors"] = _section("monitors", sec_monitors, day)
     if want("exits"):         # the exit book (R-261125-07)
@@ -11001,6 +11333,68 @@ def _ev_adverse(ev: dict, a) -> None:
               f"{json.dumps(m.get('fields') or {}, sort_keys=True)[:300]}")
 
 
+def _ev_eve_fills(ev: dict, a) -> None:
+    # 3b the fills before each market's own decision (R-261207-10)
+    ef = ev.get("eve_fills")
+    a("\n## 3b. Fills before the decision (the last 24 h before each market's own clock) [MEASURED]")
+    if not ef:
+        a("- not collected (IMM_REVIEW_EVEFILLS=0 turns it off)")
+        return
+    if ef.get("error"):
+        a(f"- ERROR: {ef['error']}")
+        return
+    if not ef.get("fills"):
+        a(f"- no fills in the {ef.get('days')} ET days {ef.get('from')} to {ef.get('to')}")
+        return
+    t, ap, ck = ef.get("total") or {}, ef.get("apart") or {}, ef.get("clocks") or {}
+    hrs = " / ".join(f"{_fmt(_f(lo), 0)}-{_fmt(_f(hi), 0)}" for lo, hi in ef.get("buckets") or [])
+    a(f"Every fill of the {ef['days']} ET days {ef['from']} to {ef['to']} ({ef['fills']:,} fills on "
+      f"{ef.get('tickers', 0):,} markets), timed against its market's own clock: the cutoff the bot's selection "
+      f"snapshot records ({ck.get('snapshot', 0):,} markets), else the Vercel families' measured day 00:00Z "
+      f"({ck.get('measured day', 0):,}). Eve fills = maker fills inside {_fmt(_f(ef.get('hours')), 0)} h of it: "
+      f"{t.get('fills', 0):,} fills, {_f(t.get('cts')):,.0f} contracts, {usd(t.get('usd'))} to date "
+      f"({_c(t.get('c'))} a contract); the day {t.get('day_fills', 0):,} fills, {_f(t.get('day_cts')):,.0f} "
+      f"contracts, {usd(t.get('day_usd'))} ({_c(t.get('day_c'))}). To date = the settlement, else the bot's held "
+      "mark, else the market record (the dashboard's to-date mark); the 5-min and 4-h mark-outs are the "
+      f"dashboard's per-fill marks. FLAG: a family whose eve fills, the day's or the window's, mark at "
+      f"{_c(ef.get('flag_c'))} a contract or worse on {_f(ef.get('flag_cts')):,.0f}+ contracts.")
+    rows = ef.get("families") or []
+    if rows:
+        a(f"| Family | Day: contracts, $ to date (c/ct) | {ef['days']} days: fills, contracts, $ to date (c/ct) | "
+          f"5 min / 4 h (c/ct) | Contracts by hours to the clock ({hrs}) | ET hours (most contracts) | Flag |")
+        a("|---|---:|---:|---:|---:|---|---|")
+        for r in rows:
+            day_cell = (f"{_f(r.get('day_cts')):,.0f}, {usd(r.get('day_usd'))} ({_c(r.get('day_c'))})"
+                        if r.get("day_cts") else "none")
+            a(f"| {r['family']} | {day_cell} | {r['fills']:,}, {_f(r['cts']):,.0f}, {usd(r['usd'])} "
+              f"({_c(r.get('c'))}) | {_c(r.get('m5_c'))} / {_c(r.get('m4_c'))} | "
+              + " / ".join(f"{_f(x):,.0f}" for x in r.get("hours") or []) + " | "
+              + ", ".join(f"{int(hr):02d}h {_f(n):,.0f}" for hr, n in r.get("et_hours") or [])
+              + f" | {('**' + r['flag'].upper() + '**') if r.get('flag') else ''} |")
+        if (ef.get("families_n") or 0) > len(rows):
+            a(f"- and {ef['families_n'] - len(rows)} more families with eve fills")
+    for r in rows:
+        if not r.get("flag"):
+            continue
+        a(f"- FLAG {r['family']} ({r['flag'].replace('+', ' and ')}): "
+          + "; ".join(f"{e['event']} {_f(e['cts']):,.0f} ct {usd(e['usd'])} ({_c(e.get('c'))}), "
+                      f"{_fmt(_f(e.get('h_min')), 1)}-{_fmt(_f(e.get('h_max')), 1)} h before its clock, last fill "
+                      f"{e.get('day')}" for e in r.get("events") or [])
+          + ". Read the fills against the book before calling it a pick-off: news the cutoff missed, a sweep, "
+            "or carry into the decision.")
+    def part(k: str, label: str) -> str:
+        x = ap.get(k) or {}
+        if not x.get("fills"):
+            return ""
+        top = ", ".join(f"{f_} {_f(n):,.0f}" for f_, n in x.get("top") or [])
+        return f"{x['fills']:,} {label} ({_f(x.get('cts')):,.0f} ct; most: {top})"
+    rest = [p for p in (part("taker_pad", "taker or pad fills inside the window"),
+                        part("after", "fills after their market's clock"),
+                        part("no_clock", "fills on markets with no clock")) if p]
+    if rest:
+        a("Counted apart: " + "; ".join(rest) + ".")
+
+
 def _stop_txt(x: dict) -> str:
     """A miss's stop facts (attach_stops), as the line's tail."""
     return f" -- STOPPED BY THE BOT OR JACK: {x['stop']}" if x.get("stop") else ""
@@ -11144,7 +11538,19 @@ def _ev_system(ev: dict, a) -> None:
         a(f"Bot log files {lg.get('files')}: by severity {lg.get('by_severity')}; process starts {lg.get('starts')}; exits {lg.get('exits')}")
         if sy.get("signatures_backfilled_days"):
             a(f"(signature history back-filled for {sy['signatures_backfilled_days']} prior days)")
-        if lg.get("new"):
+        if lg.get("new_groups"):
+            # one row a line (R-261203-06): on 12/03 one 7-minute exchange flap printed 25 NEW
+            # signatures, all the same sentence over different order ids
+            ng = lg["new_groups"]
+            a(f"NEW signatures (not seen in the prior 14 days): {lg.get('new_groups_n', len(ng))} line(s)")
+            for g in ng:
+                x = g["top"]
+                more = (f" -- and {g['variants'] - 1} more variant(s) of the same line, x{g['n']:,} in all"
+                        if g["variants"] > 1 else "")
+                a(f"- [{x['sev']}] x{x['n']}: {x['fp']}{more}\n  e.g. {x.get('example')}")
+            if lg.get("new_groups_n", 0) > len(ng):
+                a(f"- and {lg['new_groups_n'] - len(ng)} more NEW line(s)")
+        elif lg.get("new"):
             a("NEW signatures (not seen in the prior 14 days):")
             for x in lg["new"]:
                 a(f"- [{x['sev']}] x{x['n']}: {x['fp']}\n  e.g. {x.get('example')}")
@@ -11455,6 +11861,7 @@ EV_SECTIONS = (
     ("2. Attribution", _ev_attribution),
     ("2b. Concentration", _ev_concentration),
     ("3. Adverse selection", _ev_adverse),
+    ("3b. Fills before the decision", _ev_eve_fills),
     ("4. Counterfactual", _ev_counterfactual),
     ("5. Coverage and uptime", _ev_coverage),
     ("6. System health", _ev_system),
@@ -11775,14 +12182,18 @@ def render_allocation(al: dict, a) -> None:
       "change, p50 [p10, p90]:")
     rows = al.get("families") or []
     if rows:
-        a("| Family | Resting share | Net per $1k (p10 to p90) | t | Pool share | Trading c/ct | "
+        nl = ru.get("live_days") or 3
+        a(f"| Family | Resting share | Resting $/day, last {nl} days | Fills, last {nl} days | "
+          "Net per $1k (p10 to p90) | t | Pool share | Trading c/ct | "
           "Cut: net $/day | Add: net $/day | Add calibration (rewards / trading) | Changed in 7 days |")
-        a("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        a("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
         for r in rows:
             nq = r.get("net_per_1k_q") or {}
             ca = ((r.get("cal") or {}).get("add")) or (None, None)
             rec = "; ".join(f"{c['day'][5:]} {c['key']}" for c in (r.get("recent") or [])[:2])
-            a(f"| {r['family']} | {_fmt((r.get('rest_share') or 0) * 100, 1)}% | {_fmt(r.get('net_per_1k'))} "
+            a(f"| {r['family']} | {_fmt((r.get('rest_share') or 0) * 100, 1)}% | "
+              f"{usd0(r.get('rest3'), False) if r.get('rest3') is not None else 'n/a'} | "
+              f"{_fmt(r.get('fills3'), 0)} | {_fmt(r.get('net_per_1k'))} "
               f"({_fmt(nq.get('p10'))} to {_fmt(nq.get('p90'))}) | {_fmt(r.get('t'))} | {_fmt(r.get('share'), 3)} | "
               f"{_fmt(r.get('trade_c'))} | {_q_str(r.get('cut'))} | {_q_str(r.get('add'))} | "
               f"x{_fmt(ca[0])} / x{_fmt(ca[1])} | {rec} |")
@@ -11790,6 +12201,9 @@ def render_allocation(al: dict, a) -> None:
     a(f"PROPOSALS (p10 gain above zero, p50 at least {usd(ru.get('min_gain'))}/day, {ru.get('min_days')}+ days of "
       f"data, no registered change in the last {ru.get('recent_days')} days"
       + (", or an add whose family's changes each have an expected move on file under its p10" if ru.get("holdout")
+         else "")
+      + (f"; and a live book: the window's last {ru.get('live_days')} days rest at least "
+         f"{_fmt(_f(ru.get('live_rest_frac')) * 100, 0)}% of its average and took a fill" if ru.get("live_guard")
          else "") + "):")
     if not props:
         a("- none clears the bar today")
@@ -11827,6 +12241,20 @@ def render_allocation(al: dict, a) -> None:
           f"if the next dollar earned the average, {usd(ex.get('calibrated'))}/day at the adds' measured "
           "calibration. Only as a pre-registered experiment with a stop rule.")
     for c in al.get("waits") or []:
+        lv = c.get("live")
+        if lv:          # R-261203-07: the family's live book is gone
+            nd = lv.get("days") or ru.get("live_days")
+            fl = "fills unknown" if lv.get("fills3") is None else f"{lv['fills3']:,} fills"
+            book = (f"its live book is {usd0(lv.get('rest3'), False)}/day over the last {nd} days against a "
+                    f"{usd0(lv.get('rest30'), False)}/day {w.get('days')}-day average and {fl}")
+            gs, more = lv.get("groups") or [], (lv.get("groups_n") or 0) - len(lv.get("groups") or [])
+            a(f"- WAITS: {c['kind']} {c['family']} would clear the bar ({usd(c['p50'])}/day), but {book}: "
+              + ("nothing to resize." if lv.get("low") else
+                 "the window it was priced on traded and these days did not; read why before resizing.")
+              + (" Its groups resting in those days ($/day): "
+                 + ", ".join(f"{g} {usd0(x, False)}" for g, x in gs) + (f" and {more} more" if more > 0 else "") + "."
+                 if gs else " None of its groups rested anything in those days."))
+            continue
         r0 = (c.get("recent") or [{}])[0]
         a(f"- WAITS: {c['kind']} {c['family']} would clear the bar ({usd(c['p50'])}/day), but "
           f"{r0.get('key')} ({r0.get('day')}: {r0.get('subject')}) changed it: read that change out first.")
@@ -11990,12 +12418,16 @@ def render_since_live(sl: dict, a) -> None:
         a(f"**Since it went live:** ERROR {sl['error']}")
         return
     a(f"**Since it went live** ({sl.get('n')} changes live since {sl.get('from')}, read from their live day; "
-      f"{sl.get('flagged')} flagged; {sl.get('book_wide')} whole-book changes not read). Each row is the scope's "
+      f"{sl.get('flagged')} flagged; {sl.get('inventory') or 0} losing on inventory; "
+      f"{sl.get('book_wide')} whole-book changes not read). Each row is the scope's "
       f"whole ET days since it went live, the live day included (it also holds the hours before the change), "
-      f"against its usual day (the {SINCE_LIVE_BASE} days before). LOSING: it lost "
-      f"{usd0(SINCE_LIVE_FLAG_USD, False)}+ since live and did that much worse than usual. PICKED OFF: a to-date "
-      f"mark-out of {SINCE_LIVE_FLAG_MT_C:.0f}c or worse on {SINCE_LIVE_MIN_CTS:.0f}+ contracts. The tick beside the "
-      "net is a 0.1c mark move on the contracts the scope held on the review day; a net no bigger than it is "
+      f"against its usual day (the {SINCE_LIVE_BASE} days before). The trading splits into the new fills (since "
+      "live) and the carry: what the scope held into each day, re-marked or settled (R-261202-06). LOSING: its "
+      f"rewards plus new fills lost {usd0(SINCE_LIVE_FLAG_USD, False)}+ since live and did that much worse than "
+      f"usual on the same basis. PICKED OFF: a to-date mark-out of {SINCE_LIVE_FLAG_MT_C:.0f}c or worse on "
+      f"{SINCE_LIVE_MIN_CTS:.0f}+ contracts whose new fills lost more than the rewards paid. INVENTORY (not a "
+      "flag): a loss the carry made, not the change; its largest position is the exit question. The tick beside "
+      "the net is a 0.1c mark move on the contracts the scope held on the review day; a net no bigger than it is "
       "WITHIN A TICK and never LOSING (R-261130-07). A live day mostly "
       "before the change (a small share) dilutes its row; the next run adds the first full day. 'Outside' is the "
       "rest of the book: when it fell as much, the day fell, not the change. An early look, not a test: judge "
@@ -12004,25 +12436,32 @@ def render_since_live(sl: dict, a) -> None:
     if not rows:
         a("- none")
         return
-    a("| Keys | Live (ET) | Scope | Days | Net since | Usual/day | vs usual | Outside vs usual | Fills / cts | "
-      "Mark-out 5m / to date | $ resting/day | Largest position | Flag |")
-    a("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
+    a("| Keys | Live (ET) | Scope | Days | Net since | Rewards / new fills / carry | Usual/day | vs usual | "
+      "Outside vs usual | Fills / cts | Mark-out 5m / to date | $ resting/day | Largest position | Flag |")
+    a("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|")
     for r in rows:
         share = "" if r.get("live_share") in (None, 1.0) else f" (last {r['live_share']:.0%} of the day)"
         tick = f" (0.1c tick {_tick_str(r.get('held'))})" if r.get("tick") else ""
         flag = ", ".join(r["flags"]).upper()
-        if r.get("within_tick"):
+        if r.get("inventory"):
+            flag = (flag + ", " if flag else "") + "INVENTORY (carry)"
+        elif r.get("within_tick"):
             flag = (flag + ", " if flag else "") + "WITHIN A TICK"
+        split = (f"{usd(r['rew'])} / {usd(r.get('new_fills'))} / "
+                 f"{usd(_f(r.get('carry_remark')) + _f(r.get('carry_settled')))}" if "new_fills" in r else "n/a")
         a(f"| {', '.join(r['keys'])[:60]} | {r['live']}{share} | {_cell(r['scope'], 50)}{' (new)' if r.get('new') else ''} | "
-          f"{r['days']} | {usd(r['net'])}{tick} | {usd(r['usual_day'])} | {usd(r['vs_usual'])} | "
+          f"{r['days']} | {usd(r['net'])}{tick} | {split} | {usd(r['usual_day'])} | {usd(r['vs_usual'])} | "
           f"{usd(r['outside_vs_usual'])} | {r['fills']} / {r['cts']:,.0f} | {_c(r.get('m5_c'))} / {_c(r.get('mt_c'))} | "
           f"{usd0(r['rest_day'], False)} | {_cell(_pos_str(r.get('largest')), 70)} | "
           f"{flag or 'ok'} |")
     for r in rows:
-        if r["flags"]:
-            a(f"- {', '.join(r['keys'])}: {' / '.join(_cell(s, 100) for s in r.get('subjects') or [])}"
+        if r["flags"] or r.get("inventory"):
+            carry = (f" (new fills {usd(r.get('new_fills'))}; carry re-marked {usd(r.get('carry_remark'))}, "
+                     f"settled {usd(r.get('carry_settled'))})" if "new_fills" in r else "")
+            what = "" if r["flags"] else "INVENTORY, the carry and not the change: "
+            a(f"- {what}{', '.join(r['keys'])}: {' / '.join(_cell(s, 100) for s in r.get('subjects') or [])}"
               f"{' (ledger ' + ', '.join(r['ids']) + ')' if r.get('ids') else ''}; rewards {usd(r['rew'])}, trading "
-              f"{usd(r['pnl'])} since live")
+              f"{usd(r['pnl'])} since live{carry}")
 
 
 def render_registry(rg: dict, a) -> None:
@@ -12660,6 +13099,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                                        "the day and the days before it (one cycle-log pass, ~45 s, a day)")
     hp.add_argument("--day")
     hp.add_argument("--days", type=int, default=HOURLY_DAYS)
+    se = sub.add_parser("series", help="one row an ET day for the series matching --pattern: rewards, trading "
+                                       "split into new fills / carry re-marked / carry settled, resting, fills")
+    se.add_argument("--pattern", required=True, help="a regex on the ticker's series, e.g. ^KXRT$")
+    se.add_argument("--days", type=int, default=7)
+    se.add_argument("--day", help="the last ET day (default: yesterday)")
+    se.add_argument("--split", help="YYYY-MM-DD: sum the days before it and from it on")
+    se.add_argument("--json", action="store_true")
     m = sub.add_parser("measure")
     m.add_argument("--pattern")
     m.add_argument("--family")
@@ -12697,6 +13143,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
     if a.cmd == "hourly":
         print(json.dumps(ensure_hourly(_day_arg(a.day), days=a.days, budget=a.days)))
+        return 0
+    if a.cmd == "series":
+        res = series_days(a.pattern, a.days, _day_arg(a.day), a.split)
+        print(json.dumps(res, indent=1) if a.json else series_text(res))
         return 0
     if a.cmd == "measure":
         if not a.pattern and not a.family:

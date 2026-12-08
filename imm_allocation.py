@@ -68,6 +68,16 @@ rates and Rotten Tomatoes ($33-49/day, modelled) in all 10 runs from 11/26 to
 A cut on a family that changed still waits. IMM_REVIEW_ALLOC_HOLDOUT=0 turns
 (a) and (b) off: the 7-day freeze as before.
 
+A FAMILY WHOSE LIVE BOOK IS GONE (review R-261203-07, Jack 2026-12-08). The
+window prices a step on 30 days, and a family can stop resting long before
+they roll off: on 12/03 and again on 12/04 the section's only proposal was a
+cut to a family whose losing books had rested nothing for six days. A move,
+holdout included, whose family rested under LIVE_REST_FRAC of its window
+average over the window's last LIVE_DAYS days, or took no fill in them, now
+WAITS, naming the groups that still rest (the dashboard's groups, as
+imm_quoted_windows splits a family; from the day archive). The add experiment
+skips such a family. IMM_REVIEW_ALLOC_LIVE_GUARD=0 turns the guard off.
+
 Every run appends what it proposed to moat/allocation.jsonl (kept forever,
 once a day; a "none" row when nothing clears the bar). The review files the
 proposals it takes as "allocation" findings, and Jack approves by text. The
@@ -119,6 +129,9 @@ ALLOC_LOG = "allocation.jsonl"
 HOLDOUT = os.environ.get("IMM_REVIEW_ALLOC_HOLDOUT", "1") != "0"
 HOLDOUT_SALT = "alloc-holdout"      # an arm is sha256("<salt>:<family>:<series>")[0] odd: the step
 HOLDOUT_DAYS = 7                    # read out like any registered change
+LIVE_DAYS = 3                       # the live book: the window's last 3 ET days (R-261203-07) ...
+LIVE_REST_FRAC = 0.25               # ... resting under this share of the window's mean, or no fill: WAITS
+LIVE_GUARD = os.environ.get("IMM_REVIEW_ALLOC_LIVE_GUARD", "1") != "0"
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +139,7 @@ HOLDOUT_DAYS = 7                    # read out like any registered change
 # ---------------------------------------------------------------------------
 
 def window_days(day: date) -> Tuple[List[str], Dict[str, Dict[str, List[float]]]]:
-    """(the window's ET days, {family: {"rew", "pnl", "rest", "share", "cts"}:
+    """(the window's ET days, {family: {"rew", "pnl", "rest", "share", "cts", "fills"}:
     one value per window day, 0 where the family was absent, share None}).
     The days are the book's: a family present on 10 of 30 days is averaged
     over 30, so its $/day is per calendar day."""
@@ -140,9 +153,9 @@ def window_days(day: date) -> Tuple[List[str], Dict[str, Dict[str, List[float]]]
     for r in rows:
         f = fams.setdefault(r["family"], {"rew": [0.0] * len(days), "pnl": [0.0] * len(days),
                                           "rest": [0.0] * len(days), "cts": [0.0] * len(days),
-                                          "share": [None] * len(days)})
+                                          "fills": [0.0] * len(days), "share": [None] * len(days)})
         i = pos[r["day"]]
-        for k in ("rew", "pnl", "rest", "cts"):
+        for k in ("rew", "pnl", "rest", "cts", "fills"):
             f[k][i] = rv._f(r.get(k))
         if r.get("share") not in (None, ""):
             f["share"][i] = rv._f(r.get("share"))
@@ -156,6 +169,7 @@ def _per1k(rew: float, pnl: float, rest: float) -> Optional[float]:
 def family_stats(days: List[str], fams: Dict[str, dict]) -> Dict[str, dict]:
     n = len(days) or 1
     tot_rest = sum(sum(v["rest"]) for v in fams.values())
+    live = list(range(max(0, len(days) - LIVE_DAYS), len(days)))      # the window's last LIVE_DAYS days
     out = {}
     for f, v in fams.items():
         present = sum(1 for x in v["rest"] if x > 0)
@@ -172,8 +186,47 @@ def family_stats(days: List[str], fams: Dict[str, dict]) -> Dict[str, dict]:
                   "trade_c": rv.cpc(sum(v["pnl"]), sum(v["cts"])),
                   "t": round(mean / (sd / n ** 0.5), 2) if sd > 0 else None,
                   "share": round(sum(s * r for s, r in sh) / w, 5) if w > 0 else None,
-                  "share_days": len(sh)}
+                  "share_days": len(sh),
+                  "rest3": sum(v["rest"][i] for i in live) / len(live) if live else 0.0,
+                  "fills3": sum(v["fills"][i] for i in live) if "fills" in v else None}
     return out
+
+
+def live_book(st: dict) -> Optional[dict]:
+    """R-261203-07: the family's live book when a step would resize nothing it
+    rests now -- the window's last LIVE_DAYS days rest under LIVE_REST_FRAC of
+    the window's mean ("low"), or took no fill ("no_fills") -- else None (and
+    None with IMM_REVIEW_ALLOC_LIVE_GUARD=0)."""
+    if not LIVE_GUARD:
+        return None
+    low = st.get("rest3", 0.0) < LIVE_REST_FRAC * st.get("rest", 0.0)
+    no_fills = st.get("fills3") is not None and st["fills3"] <= 0       # None: no fill count to read
+    if not (low or no_fills):
+        return None
+    return {"rest3": round(st.get("rest3", 0.0), 0), "rest30": round(st.get("rest", 0.0), 0),
+            "fills3": None if st.get("fills3") is None else int(st["fills3"]), "low": low, "no_fills": no_fills}
+
+
+def live_groups(days: List[str], families) -> Dict[str, List[Tuple[str, float]]]:
+    """{family: [(group, $ resting a day)]}: the dashboard's groups
+    (imm_dashboard.family_of, as imm_quoted_windows splits a family) that rested
+    anything on `days`, from the day archive; a day missing from the archive
+    counts as nothing; biggest first."""
+    want = set(families)
+    acc: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    for d in days:
+        blob = rv.load_archive(d)
+        if not blob:
+            continue
+        for t, v in rv.market_rows(blob):
+            rest = rv._f(v.get("rest"))
+            if rest > 0:
+                fam, grp = rv.family_of(rv.series_of(t))
+                if fam in want:
+                    acc[fam][grp] += rest
+    n = len(days) or 1
+    return {f: sorted(((g, round(x / n, 0)) for g, x in gs.items()), key=lambda kv: -kv[1])
+            for f, gs in acc.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -474,11 +527,22 @@ def sec_allocation(day: date, log: bool = True) -> dict:
                               "net_per_1k": st["net_per_1k"], "t": st["t"], "share": st["share"],
                               "days": st["days"], "recent": row["recent"],
                               "cal": {"rew": cal_pt[kind][f][0], "pnl": cal_pt[kind][f][1]}})
+    # R-261203-07: a move on a family whose live book is gone resizes nothing: it waits, naming
+    # the groups that still rest (before the gate, so no proposal or holdout is priced on it)
+    live_days = days[-LIVE_DAYS:]
+    live_waits = [dict(c, live=live_book(stats[c["family"]])) for c in cands if live_book(stats[c["family"]])]
+    cands = [c for c in cands if not live_book(stats[c["family"]])]
+    if live_waits:
+        grp = live_groups(live_days, {c["family"] for c in live_waits})
+        for c in live_waits:
+            c["live"].update(days=len(live_days), groups=(grp.get(c["family"]) or [])[:6],
+                             groups_n=len(grp.get(c["family"]) or []))
     props, holdouts, waits = gate(cands)
+    waits = sorted(live_waits, key=lambda c: -c["p50"]) + waits
     experiment = None
     if not any(p["kind"] == "add" for p in props):
         best = [r for r in rows if r["days"] >= MIN_DAYS and not r["recent"] and r.get("net_per_1k_q")
-                and r["net_per_1k_q"]["p10"] > 0 and (r.get("t") or 0) >= EXP_MIN_T]
+                and r["net_per_1k_q"]["p10"] > 0 and (r.get("t") or 0) >= EXP_MIN_T and not live_book(r)]
         if best:
             r = max(best, key=lambda r: r["net_per_1k_q"]["p10"])
             ca, cp = cal_pt["add"][r["family"]]
@@ -490,7 +554,8 @@ def sec_allocation(day: date, log: bool = True) -> dict:
                           "proportional": round(gain(r["rew"], r["pnl"], r["share"], EXP_STEP, 1.0, 1.0), 2),
                           "calibrated": round(gain(r["rew"], r["pnl"], r["share"], EXP_STEP, ca, cp), 2)}
     tot = {k: sum(r[k] for r in rows) for k in ("rest", "rew", "pnl")}
-    out = {"window": {"days": n, "from": days[0] if days else None, "to": days[-1] if days else None},
+    out = {"window": {"days": n, "from": days[0] if days else None, "to": days[-1] if days else None,
+                      "live_days": live_days},
            "book": {"rest": round(tot["rest"], 0), "net": round(tot["rew"] + tot["pnl"], 2),
                     "net_per_1k": _per1k(tot["rew"], tot["pnl"], tot["rest"]),
                     "rew_per_1k": (1000.0 * tot["rew"] / tot["rest"] if tot["rest"] > 0 else None)},
@@ -500,7 +565,8 @@ def sec_allocation(day: date, log: bool = True) -> dict:
            "waits": waits[:6],
            "rules": {"min_gain": MIN_GAIN, "recent_days": RECENT_DAYS, "min_days": MIN_DAYS,
                      "move_min": MOVE_MIN, "supply_band": list(SUPPLY_BAND), "holdout": HOLDOUT,
-                     "holdout_days": HOLDOUT_DAYS}}
+                     "holdout_days": HOLDOUT_DAYS, "live_guard": LIVE_GUARD, "live_days": LIVE_DAYS,
+                     "live_rest_frac": LIVE_REST_FRAC}}
     out["logged"] = log_day(day, out) if log else 0
     return out
 

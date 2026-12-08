@@ -43,8 +43,9 @@ class Base(unittest.TestCase):
         rv.configure()
         shutil.rmtree(self.root, ignore_errors=True)
 
-    def family_daily(self, fams, days=30, seed=7):
-        """fams: {name: (rew, pnl, rest, noise, n_days, share)} -> 30 ET days to DAY."""
+    def family_daily(self, fams, days=30, seed=7, last=None):
+        """fams: {name: (rew, pnl, rest, noise, n_days, share)} -> 30 ET days to DAY;
+        last: {name: ($ resting, fills)} on the window's last al.LIVE_DAYS days (a live book that moved)."""
         rnd = random.Random(seed)
         rows = []
         for i in range(days):
@@ -52,9 +53,10 @@ class Base(unittest.TestCase):
             for f, (rew, pnl, rest, noise, n_days, share) in fams.items():
                 if i < days - n_days:
                     continue
+                rest_i, fills_i = (last[f] if last and f in last and i >= days - al.LIVE_DAYS else (rest, 10))
                 rows.append({"day": d, "family": f, "rew": round(rew + rnd.uniform(-noise, noise), 4),
-                             "pnl": round(pnl + rnd.uniform(-noise, noise), 4), "rest": rest, "cts": 100.0,
-                             "fills": 10, "share": share if share is not None and i >= days - 8 else None})
+                             "pnl": round(pnl + rnd.uniform(-noise, noise), 4), "rest": rest_i, "cts": 100.0,
+                             "fills": fills_i, "share": share if share is not None and i >= days - 8 else None})
         for r in rows:
             r["net"] = round(r["rew"] + r["pnl"], 4)
         rv._write_rows(os.path.join(rv.MOAT_DIR, "family_daily.csv"), rows, rv.FAMILY_DAILY_COLS)
@@ -164,8 +166,8 @@ class SectionTests(Base):
         "Steady": (30.0, -5.0, 20000.0, 3.0, 30, None),     # a cut loses money: nothing to do
     }
 
-    def setup_book(self, extra=()):
-        self.family_daily(self.FAMS)
+    def setup_book(self, extra=(), last=None):
+        self.family_daily(self.FAMS, last=last)
         self.history([{"op": "register", "key": "rec1", "subject": "imm: Recent family re-tuned",
                        "scope": {"basis": "family in the subject", "families": ["Recent"]},
                        "live_at": et_noon(DAY - timedelta(days=2))},
@@ -332,6 +334,104 @@ class SectionTests(Base):
         # uncalibrated, a profitable family's add clears the bar on the proportional model
         self.assertEqual([(p["kind"], p["family"]) for p in sec["proposals"]], [("add", "Stars")])
         self.assertIsNone(sec["experiment"])
+
+    def live_archive(self, resting):
+        """The day archive on the window's last al.LIVE_DAYS days: {series: $ resting} each day."""
+        ix = list(rv.DAY_FIELDS).index("rest")
+        os.makedirs(rv.ARCHIVE_DIR, exist_ok=True)
+        for k in range(al.LIVE_DAYS):
+            d = DAY - timedelta(days=k)
+            s, e = rv.et_bounds(d)
+            m = {}
+            for ser, rest in resting.items():
+                row = [0] * len(rv.DAY_FIELDS)
+                row[ix] = rest
+                m[f"{ser}-26DEC31"] = row
+            with open(os.path.join(rv.ARCHIVE_DIR, d.isoformat() + ".json"), "w") as fh:
+                json.dump({"v": 1, "s": s, "e": e, "ok": True, "f": list(rv.DAY_FIELDS), "fx": list(rv.FX_KEYS),
+                           "m": m}, fh)
+
+    def groups(self):
+        """Losers in two of the dashboard's groups (Base maps every other series)."""
+        base = rv.family_of
+        grp = {"KXLOSA": ("Losers", "Losers A"), "KXLOSB": ("Losers", "Losers B"), "KXSTAR": ("Stars", "Stars")}
+        return mock.patch.object(rv, "family_of", side_effect=lambda s: grp.get(s) or base(s))
+
+    def test_a_move_on_a_family_whose_live_book_is_gone_waits_naming_what_still_rests(self):
+        # R-261203-07: on 12/03 and 12/04 the only proposal was a cut to a family whose
+        # losing books had rested nothing for six days
+        self.setup_book(last={"Losers": (500.0, 0)})          # 10% of its resting, no fill
+        self.live_archive({"KXLOSA": 500.0, "KXLOSB": 0.0, "KXSTAR": 4000.0})
+        with self.groups():
+            sec = al.sec_allocation(DAY, log=False)
+        self.assertEqual([(p["kind"], p["family"]) for p in sec["proposals"]], [("add", "Stars")])   # steady: kept
+        self.assertEqual([(w["kind"], w["family"]) for w in sec["waits"]], [("cut", "Losers"), ("cut", "Recent")])
+        self.assertEqual(sec["waits"][0]["live"],
+                         {"rest3": 500.0, "rest30": 4550.0, "fills3": 0, "low": True, "no_fills": True, "days": 3,
+                          "groups": [("Losers A", 500.0)], "groups_n": 1})
+        self.assertEqual(sec["window"]["live_days"], [(DAY - timedelta(days=k)).isoformat() for k in (2, 1, 0)])
+        fam = {r["family"]: r for r in sec["families"]}
+        self.assertEqual((fam["Losers"]["rest3"], fam["Losers"]["fills3"]), (500.0, 0.0))
+        self.assertEqual((fam["Stars"]["rest3"], fam["Stars"]["fills3"]), (4000.0, 30.0))
+        L = []
+        rv.render_allocation(sec, L.append)
+        text = "\n".join(L)
+        self.assertIn("but its live book is $500/day over the last 3 days against a $4,550/day 30-day average and "
+                      "0 fills: nothing to resize. Its groups resting in those days ($/day): Losers A $500.", text)
+        self.assertIn("- WAITS: cut Losers would clear the bar (+$", text)
+        self.assertIn("; and a live book: the window's last 3 days rest at least 25% of its average and took a fill",
+                      text)
+        self.assertIn("| Resting $/day, last 3 days | Fills, last 3 days |", text)
+        self.assertIn("| $500 | 0 |", [l for l in L if l.startswith("| Losers |")][0])
+        self.assertIn("| $4,000 | 30 |", [l for l in L if l.startswith("| Stars |")][0])
+        self.assertNotIn("- CUT Losers", text)
+        # still resting but no fill: it waits too, worded for that, naming each group that rests
+        self.setup_book(last={"Losers": (5000.0, 0)})
+        self.live_archive({"KXLOSA": 3000.0, "KXLOSB": 2000.0})
+        with self.groups():
+            sec = al.sec_allocation(DAY, log=False)
+        w = sec["waits"][0]
+        self.assertEqual((w["family"], w["live"]["low"], w["live"]["no_fills"]), ("Losers", False, True))
+        L = []
+        rv.render_allocation(sec, L.append)
+        self.assertIn("but its live book is $5,000/day over the last 3 days against a $5,000/day 30-day average and "
+                      "0 fills: the window it was priced on traded and these days did not; read why before "
+                      "resizing. Its groups resting in those days ($/day): Losers A $3,000, Losers B $2,000.",
+                      "\n".join(L))
+        # a family that rested nothing at all: no group to name
+        self.setup_book(last={"Losers": (0.0, 0)})
+        self.live_archive({})
+        with self.groups():
+            sec = al.sec_allocation(DAY, log=False)
+        L = []
+        rv.render_allocation(sec, L.append)
+        self.assertIn("and 0 fills: nothing to resize. None of its groups rested anything in those days.", "\n".join(L))
+        # a quarter or more of its resting with a fill: the proposal stands
+        self.setup_book(last={"Losers": (1200.0, 1)})        # 1,200 >= 0.25 x 4,620
+        with self.groups():
+            sec = al.sec_allocation(DAY, log=False)
+        self.assertEqual([p["family"] for p in sec["proposals"]], ["Stars", "Losers"])
+        # IMM_REVIEW_ALLOC_LIVE_GUARD=0: as before
+        self.setup_book(last={"Losers": (500.0, 0)})
+        with mock.patch.object(al, "LIVE_GUARD", False), self.groups():
+            sec = al.sec_allocation(DAY, log=False)
+        self.assertEqual([p["family"] for p in sec["proposals"]], ["Stars", "Losers"])
+        L = []
+        rv.render_allocation(sec, L.append)
+        self.assertNotIn("and a live book", "\n".join(L))
+
+    def test_the_live_guard_holds_a_holdout_and_the_experiment_too(self):
+        # an add holdout on a family whose live book is gone: it waits, like a plain move
+        self.setup_book(self.star_change(), last={"Stars": (400.0, 0)})
+        sec = al.sec_allocation(DAY, log=False)
+        self.assertEqual(sec["holdouts"], [])
+        self.assertIn(("add", "Stars"), [(w["kind"], w["family"]) for w in sec["waits"]])
+        # the add experiment skips it for the next best-measured family
+        self.family_daily(self.FAMS, last={"Stars": (400.0, 0)})
+        self.history(good_pays=False)
+        self.assertEqual(al.sec_allocation(DAY, log=False)["experiment"]["family"], "Steady")
+        with mock.patch.object(al, "LIVE_GUARD", False):
+            self.assertEqual(al.sec_allocation(DAY, log=False)["experiment"]["family"], "Stars")
 
     def test_render_chip_and_the_switch(self):
         self.setup_book()

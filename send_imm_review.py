@@ -1074,7 +1074,8 @@ def health_checks(ev: dict) -> List[Tuple[str, str]]:
     if lg:
         sev = lg.get("by_severity") or {}
         crashes = int(rv._f(sev.get("TB"))) + int(rv._f(sev.get("!!")))
-        new = len(lg.get("new") or [])
+        # NEW lines, an id's variants counted once (R-261203-06); an older pack has no groups
+        new = int(rv._f(lg.get("new_groups_n"))) if "new_groups_n" in lg else len(lg.get("new") or [])
         out.append(("No crashes" if not crashes else f"{crashes} crash line(s)", "green" if not crashes else "red"))
         out.append(("No new errors" if not new else f"{new} new error type(s)", "green" if not new else "amber"))
     tk = sy.get("tasks") or {}

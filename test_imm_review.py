@@ -263,6 +263,64 @@ class FingerprintAndLogTests(Base):
         self.assertEqual(out[k]["days"], {"2026-11-20": 2, "2026-11-21": 5, "2026-11-23": 1})
         self.assertEqual((out[k]["first"], out[k]["last"]), ("2026-11-20", "2026-11-23"))
 
+    def test_order_ids_fold_into_one_signature(self):
+        # R-261203-06: 2,074 cancel-failed lines over 997 order ids made 25 NEW signatures on 12/03
+        import uuid
+        rnd = __import__("random").Random(7)
+        line = "[IMM] ! cancel failed {}: HttpError({} {})"
+        ids = [str(uuid.UUID(int=rnd.getrandbits(128))) for _ in range(997)]
+        fps = {rv.fingerprint(line.format(i, 503, "Service Unavailable")) for i in ids}
+        self.assertEqual(fps, {"[IMM] ! cancel failed <ID>: HttpError(N Service Unavailable)"})
+        self.assertEqual(rv.fingerprint(line.format(ids[0].upper(), 503, "Service Unavailable")), next(iter(fps)))
+        # the reason after the id still tells a 503 from a 502
+        self.assertNotEqual(rv.fingerprint(line.format(ids[0], 503, "Service Unavailable")),
+                            rv.fingerprint(line.format(ids[1], 502, "Bad Gateway")))
+        # the market-code fold and the 8-hex run id are as they were
+        self.assertIn("(...)", rv.fingerprint("x picked off on 3 markets (DSM, ORD) -- halting"))
+        self.assertEqual(rv.fingerprint("run 6cd78c33 started"), "run <ID> started")
+        # the history the old template stored folds on load: one key, the days summed
+        old = ("[IMM] ! cancel failed <ID>-N-NfN-acN-cfNcNdNdN: HttpError(N Service Unavailable)",
+               "[IMM] ! cancel failed <ID>-eNbN-NcNf-NfdN-bNfNdNa: HttpError(N Service Unavailable)",
+               "[IMM] ! cancel failed <ID>-N-N-abea-fNaNfNeN: HttpError(N Internal Server Error)")
+        db = {old[0]: {"days": {"2026-12-03": 1}, "first": "2026-12-03", "last": "2026-12-03", "sev": "!"},
+              old[1]: {"days": {"2026-11-19": 2, "2026-12-03": 1}, "first": "2026-11-19", "last": "2026-12-03",
+                       "sev": "!"},
+              old[2]: {"days": {"2026-12-03": 4}, "first": "2026-12-03", "last": "2026-12-03", "sev": "!"}}
+        out = rv.fold_signature_keys(db)
+        k503 = "[IMM] ! cancel failed <ID>: HttpError(N Service Unavailable)"
+        k500 = "[IMM] ! cancel failed <ID>: HttpError(N Internal Server Error)"
+        self.assertEqual(sorted(out), sorted([k503, k500]))
+        self.assertEqual(out[k503]["days"], {"2026-11-19": 2, "2026-12-03": 2})
+        self.assertEqual(out[k503]["first"], "2026-11-19")
+        self.assertEqual(out[k500]["days"], {"2026-12-03": 4})
+
+    def test_new_lines_group_their_variants(self):
+        # R-261203-06: a class of id the masks miss still shows as one line with its count
+        db = {f"[IMM] ! hold failed for {v}: timeout": {"days": {DAY.isoformat(): n}, "sev": "!",
+                                                         "first": DAY.isoformat(), "example": f"e{n}"}
+              for v, n in (("abNcdNefNa", 5), ("NbbNcNdaNf", 3), ("fNNeNcNbNd", 1))}
+        db["[IMM] ! other new thing"] = {"days": {DAY.isoformat(): 2}, "sev": "!", "first": DAY.isoformat()}
+        c = rv.classify_signatures(db, DAY)
+        self.assertEqual(len(c["new"]), 4)
+        self.assertEqual(c["new_groups_n"], 2)
+        g = c["new_groups"][0]
+        self.assertEqual((g["template"], g["variants"], g["n"], g["top"]["n"]),
+                         ("[IMM] ! hold failed for <V>: timeout", 3, 9, 5))
+        md = rv.render_evidence({"day": DAY.isoformat(), "window_et": ["a", "b"], "generated": 0,
+                                 "system": {"log": {"files": 1, "by_severity": {}, "starts": 0, "exits": {},
+                                                    **c}}})
+        self.assertIn("NEW signatures (not seen in the prior 14 days): 2 line(s)", md)
+        self.assertIn("x5: [IMM] ! hold failed for abNcdNefNa: timeout -- and 2 more variant(s) of the "
+                      "same line, x9 in all", md)
+        new_block = md[md.index("NEW signatures"):md.index("Top signatures")]
+        self.assertEqual(new_block.count("hold failed"), 1)
+        # words are not ids: "Need" and a ticker stay as they are
+        self.assertEqual(rv.sig_template("Need <T> fNa"), "Need <T> fNa")
+        # the email counts lines, not variants
+        self.assertIn(("2 new error type(s)", "amber"), sr.health_checks({"system": {"log": {"by_severity": {}, **c}}}))
+        self.assertIn(("4 new error type(s)", "amber"),                  # an older pack: no groups
+                      sr.health_checks({"system": {"log": {"by_severity": {}, "new": c["new"]}}}))
+
     def _log(self, day, lines):
         name = f"incentive-mm-{day.isoformat()}.log"
         p = self.write(name, "\n".join(lines) + "\n")
@@ -2092,6 +2150,20 @@ class EventSinkTests(Base):
                 self.assertEqual(rv.event_log_counts(self.u, ["ws_cand", "ws_sweep"]),
                                  {"ws_cand": 3, "ws_sweep": 0})
 
+    def test_fair_hold_reads_its_pull_lines(self):
+        # the 12/07 review's data note: an episode sink, quiet on a day with no fair hold
+        for i in range(1, 15):
+            self.write(f"fair_hold_{(DAY - timedelta(days=i)).isoformat()}.jsonl", '{"ev": "pull"}\n')
+        pull = ("{d} 14:02:11Z [IMM] fair hold pull: crypto BTC (jump 2.1% in 60s) -> 12 of 12 order(s) "
+                "on 6 market(s) pulled in 0.4s\n")
+        self.write(f"incentive-mm-{self.u}.log", self.BANNER.format(d=self.u))
+        r = self.sink_rows()["fair_hold"]
+        self.assertEqual((r["status"], r["events_logged"]), ("quiet", 0))
+        self.assertIn("no fair-hold pulls", r["note"])
+        self.write(f"incentive-mm-{self.u}.log", self.BANNER.format(d=self.u) + pull.format(d=self.u) * 2)
+        r = self.sink_rows()["fair_hold"]
+        self.assertEqual((r["status"], r["events_logged"]), ("MISSING", 2))
+
     def test_a_sink_without_a_marker_keeps_the_plain_rule(self):
         for i in range(1, 15):
             self.write(f"orders_{(DAY - timedelta(days=i)).isoformat()}.jsonl", "x" * 1000)
@@ -2182,6 +2254,99 @@ class TaskReasonTests(Base):
         self.assertFalse(rv.remote_control_status(now=now)["since_known"])
 
 
+class EveFillsTests(Base):
+    """Section 3b (R-261207-10): the fills in the last 24 h before each market's own clock."""
+
+    def setUp(self):
+        super().setUp()
+        d0, d1 = rv.et_bounds(DAY)
+        self.d0, self.d1 = d0, d1
+        cut_a = d1 - 3600                                          # 23:00 ET on the day
+        cut_b = rv.et_bounds(DAY - timedelta(days=3))[1] - 7200    # 22:00 ET three days before
+        iso = lambda ts: datetime.fromtimestamp(ts, timezone.utc).isoformat()   # noqa: E731
+        snap = [{"ts": iso(d0 + 60), "ticker": t, "decision": "selected", "cutoff": c, "series": t.split("-")[0]}
+                for t, c in (("KXAAAA-E1-T1", iso(cut_a)), ("KXAAAA-E1-T2", iso(d1 + 5 * 86400)),
+                             ("KXBBBB-E2-T1", iso(cut_b)), ("KXCCCC-E3-T1", None))]
+        self.jsonl(f"selection_snapshot_{datetime.fromtimestamp(d0, timezone.utc).date()}.jsonl", snap)
+        # the Vercel ladder measures the UTC day after DAY and has no snapshot row: its clock is 00:00Z of that day
+        vd = DAY + timedelta(days=1)
+        self.vt = f"KXOPENVREQ-{vd.day:02d}{vd.strftime('%b').upper()}{vd.year % 100:02d}-T20P0"
+        v_clock = datetime(vd.year, vd.month, vd.day, tzinfo=timezone.utc).timestamp()
+
+        def fill(fid, t, ts, side, px, n, taker=False):
+            return {"ts": ts, "ticker": t, "series": t.split("-")[0], "event_ticker": t.rsplit("-", 1)[0],
+                    "count": n, "yes_price_cents": px, "our_book_side": side, "is_taker": taker, "fill_id": fid}
+
+        fills = [fill("f1", "KXAAAA-E1-T1", cut_a - 1.5 * 3600, "bid", 60, 100),   # 21:30 ET, settles NO
+                 fill("f2", "KXAAAA-E1-T1", cut_a - 8 * 3600, "ask", 30, 20),      # 15:00 ET
+                 fill("f3", "KXAAAA-E1-T1", cut_a + 1800, "bid", 50, 10),          # after its clock
+                 fill("f4", "KXAAAA-E1-T1", cut_a - 3600, "bid", 50, 5, taker=True),
+                 fill("f5", "KXAAAA-E1-T2", d0 + 10 * 3600, "bid", 50, 40),        # days from its clock
+                 fill("f6", "KXBBBB-E2-T1", cut_b - 3 * 3600, "bid", 50, 30),      # settles YES
+                 fill("f7", "KXCCCC-E3-T1", d0 + 12 * 3600, "bid", 50, 7),         # no clock
+                 fill("f8", self.vt, v_clock - 5 * 3600, "bid", 40, 60)]           # no value yet
+        by_u = defaultdict(list)
+        for f in fills:
+            by_u[datetime.fromtimestamp(f["ts"], timezone.utc).date().isoformat()].append(f)
+        for u, rows in by_u.items():
+            self.jsonl(f"fills_{u}.jsonl", rows)
+        self.jsonl(f"settlements_{datetime.fromtimestamp(d1, timezone.utc).date()}.jsonl",
+                   [{"ticker": "KXAAAA-E1-T1", "result": "no"}, {"ticker": "KXBBBB-E2-T1", "result": "yes"}])
+        self.write("dashboard/cache/markouts_h.json",
+                   json.dumps({"f1": {"m5": [55, cut_a - 1.4 * 3600], "m4": [40, cut_a + 3600]}}))
+
+    def test_eve_fills_by_family_flags_and_counts_apart(self):
+        ef = rv.sec_eve_fills(DAY, now=self.d1 + 7200)
+        self.assertEqual((ef["fills"], ef["tickers"], ef["outside"]), (8, 5, 1))
+        self.assertEqual(ef["clocks"], {"snapshot": 3, "measured day": 1})
+        self.assertEqual([r["family"] for r in ef["families"]], ["Fam KXAA", "Fam KXOP", "Fam KXBB"])
+        self.assertEqual(ef["flagged"], ["Fam KXAA"])
+        a = ef["families"][0]
+        self.assertEqual({k: a[k] for k in ("fills", "cts", "usd", "c", "m5_c", "m4_c", "day_cts", "day_usd", "day_c",
+                                            "hours", "et_hours", "flag")},
+                         {"fills": 2, "cts": 120.0, "usd": -54.0, "c": -45.0, "m5_c": -5.0, "m4_c": -20.0,
+                          "day_cts": 120.0, "day_usd": -54.0, "day_c": -45.0, "hours": [100.0, 0.0, 20.0, 0.0],
+                          "et_hours": [[21, 100.0], [15, 20.0]], "flag": "day+window"})
+        self.assertEqual({k: a["events"][0][k] for k in ("event", "cts", "usd", "c", "h_min", "h_max", "day")},
+                         {"event": "KXAAAA-E1", "cts": 120.0, "usd": -54.0, "c": -45.0, "h_min": 1.5, "h_max": 8.0,
+                          "day": DAY.isoformat()})
+        op, bb = ef["families"][1], ef["families"][2]
+        self.assertEqual((op["cts"], op["c"], op["hours"], op["flag"]), (60.0, None, [0.0, 60.0, 0.0, 0.0], None))
+        self.assertEqual((bb["usd"], bb["c"], bb["day_cts"], bb["flag"]), (15.0, 50.0, 0.0, None))
+        self.assertEqual((ef["total"]["fills"], ef["total"]["cts"], ef["total"]["usd"], ef["total"]["c"]),
+                         (4, 210.0, -39.0, -26.0))
+        self.assertEqual(ef["apart"], {"taker_pad": {"fills": 1, "cts": 5.0, "top": [["Fam KXAA", 5.0]]},
+                                       "after": {"fills": 1, "cts": 10.0, "top": [["Fam KXAA", 10.0]]},
+                                       "no_clock": {"fills": 1, "cts": 7.0, "top": [["Fam KXCC", 7.0]]}})
+        L = []
+        rv._ev_eve_fills({"eve_fills": ef}, L.append)
+        text = "\n".join(L)
+        for s in ("## 3b. Fills before the decision", "(8 fills on 5 markets)",
+                  "the cutoff the bot's selection snapshot records (3 markets), else the Vercel families' measured "
+                  "day 00:00Z (1)", "at -5.0c a contract or worse on 50+ contracts",
+                  "| Fam KXAA | 120, -$54.00 (-45.0c) | 2, 120, -$54.00 (-45.0c) | -5.0c / -20.0c | 100 / 0 / 20 / 0 | "
+                  "21h 100, 15h 20 | **DAY+WINDOW** |",
+                  "| Fam KXBB | none | 1, 30, +$15.00 (+50.0c) |",
+                  "- FLAG Fam KXAA (day and window): KXAAAA-E1 120 ct -$54.00 (-45.0c), 1.5-8.0 h before its clock, "
+                  "last fill " + DAY.isoformat(),
+                  "Counted apart: 1 taker or pad fills inside the window (5 ct; most: Fam KXAA 5); 1 fills after "
+                  "their market's clock (10 ct; most: Fam KXAA 10); 1 fills on markets with no clock (7 ct; most: "
+                  "Fam KXCC 7)."):
+            self.assertIn(s, text)
+        self.assertNotIn("FLAG Fam KXBB", text)
+        # under 50 valued contracts is no flag, however bad the mark
+        with mock.patch.object(rv, "EVE_FLAG_CTS", 121.0):
+            self.assertEqual(rv.sec_eve_fills(DAY, now=self.d1 + 7200)["flagged"], [])
+        # the pack runs it after section 3; IMM_REVIEW_EVEFILLS=0 turns it off
+        self.assertIn(("3b. Fills before the decision", rv._ev_eve_fills), rv.EV_SECTIONS)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_EVEFILLS": "0"}):
+            self.assertNotIn("eve_fills", rv.collect(DAY, only=["eve_fills"]))
+        L = []
+        rv._ev_eve_fills({}, L.append)
+        self.assertIn("IMM_REVIEW_EVEFILLS=0", "\n".join(L))
+        self.assertEqual(rv.collect(DAY, only=["eve_fills"])["eve_fills"]["fills"], 8)
+
+
 class SinceLiveTests(Base):
     """R-261126-07: the registry read a change only at day 7 (early warnings from
     day 2); a change's own first day went unread."""
@@ -2228,7 +2393,14 @@ class SinceLiveTests(Base):
         self.assertAlmostEqual(rt["vs_usual"], -45.0)
 
     def test_picked_off_and_render(self):
+        # R-261202-06: rewards above the fills' trading loss is not a pick-off (b319d8b+d02ddd7
+        # read PICKED OFF at -10.1c on 125 contracts while +$44 net)...
         self.archive(DAY, {"KXRT-A-1": _row(rew=10, pnl=5, fills=3, cts=50, fx=[0, 0, 0, 0, 0, 0, -7.5, 50])})
+        rv._REG_DAYS.clear()
+        rt = [r for r in self.run_it()["rows"] if r["keys"] == ["ccc3333"]][0]
+        self.assertEqual((rt["mt_c"], rt["flags"]), (-15.0, []))
+        # ...a trading loss above them is
+        self.archive(DAY, {"KXRT-A-1": _row(rew=10, pnl=-15, fills=3, cts=50, fx=[0, 0, 0, 0, 0, 0, -7.5, 50])})
         rv._REG_DAYS.clear()
         sl = self.run_it()
         rt = [r for r in sl["rows"] if r["keys"] == ["ccc3333"]][0]
@@ -2273,6 +2445,71 @@ class SinceLiveTests(Base):
         rv._REG_DAYS.clear()
         gr = [r for r in self.run_it()["rows"] if r["keys"] == ["aaa1111", "bbb2222"]][0]
         self.assertEqual((gr["within_tick"], gr["flags"]), (False, ["losing"]))
+
+    def test_old_inventory_re_marking_is_not_losing(self):
+        # R-261202-06: 2c419dd, a release pause, read LOSING on one 73-lot long bought before it
+        self.archive(DAY, {"KXRT-A-1": _row(rew=10, pnl=-80, cr=-80, rest=1000, pos1=73, mk1=21),
+                           "KXZZ-B-1": _row(rew=20, pnl=0)})
+        rv._REG_DAYS.clear()
+        sl = self.run_it()
+        rt = [r for r in sl["rows"] if r["keys"] == ["ccc3333"]][0]
+        self.assertEqual((rt["net"], rt["new_fills"], rt["carry_remark"], rt["net_new"]), (-70.0, 0.0, -80.0, 10.0))
+        self.assertAlmostEqual(rt["vs_usual"], -95.0)                         # the old test would flag it
+        self.assertEqual((rt["flags"], rt["inventory"]), ([], True))
+        self.assertEqual((sl["flagged"], sl["inventory"]), (0, 1))             # inventory is not a flag
+        L = []
+        rv.render_since_live(sl, L.append)
+        md = "\n".join(L)
+        row = next(x for x in L if x.startswith("| ccc3333 |"))
+        self.assertTrue(row.endswith("| INVENTORY (carry) |"), row)
+        self.assertIn("| +$10.00 / +$0.00 / -$80.00 |", row)
+        self.assertIn("- INVENTORY, the carry and not the change: ccc3333: imm: RT lean; rewards +$10.00, "
+                      "trading -$80.00 since live (new fills +$0.00; carry re-marked -$80.00, settled +$0.00)", md)
+        self.assertIn("1 losing on inventory", md)
+        self.assertNotIn("RT lean", sr.render_since_live(sl))                 # the email: flagged rows only
+        # the same loss made by new fills is LOSING
+        self.archive(DAY, {"KXRT-A-1": _row(rew=0, pnl=-60, rest=1000), "KXZZ-B-1": _row(rew=20, pnl=0)})
+        rv._REG_DAYS.clear()
+        rt = [r for r in self.run_it()["rows"] if r["keys"] == ["ccc3333"]][0]
+        self.assertEqual((rt["new_fills"], rt["flags"], rt["inventory"]), (-60.0, ["losing"], False))
+        self.assertAlmostEqual(rt["vs_usual_new"], -85.0)
+        # carry settled counts as carry too
+        self.archive(DAY, {"KXRT-A-1": _row(rew=10, pnl=-80, cs=-80, rest=1000), "KXZZ-B-1": _row(rew=20, pnl=0)})
+        rv._REG_DAYS.clear()
+        rt = [r for r in self.run_it()["rows"] if r["keys"] == ["ccc3333"]][0]
+        self.assertEqual((rt["carry_settled"], rt["flags"], rt["inventory"]), (-80.0, [], True))
+
+    def test_series_command_splits_the_days(self):
+        # R-261202-06: the day-archive snippet four runs wrote by hand
+        for i, (rew, pnl, cr, cs) in enumerate(((5, -2, -1, 0), (7, 3, 4, -2), (1, -9, -3, -1))):
+            self.archive(DAY - timedelta(days=2 - i), {
+                "KXFOO-26X-A": _row(rew=rew, pnl=pnl, cr=cr, cs=cs, rest=100 * (i + 1), fills=i, cts=10 * i),
+                "KXFOOBAR-26X-A": _row(rew=100, pnl=100),                    # ^KXFOO$ is not KXFOOBAR
+                "KXBAR-26X-A": _row(rew=50)})
+        res = rv.series_days("^KXFOO$", 3, DAY, split=(DAY - timedelta(days=1)).isoformat())
+        d = res["days"]
+        self.assertEqual([r["day"] for r in d], [(DAY - timedelta(days=k)).isoformat() for k in (2, 1, 0)])
+        self.assertEqual([(r["rew"], r["pnl"], r["new_fills"], r["cr"], r["cs"], r["net"]) for r in d],
+                         [(5, -2, -1, -1, 0, 3), (7, 3, 1, 4, -2, 10), (1, -9, -5, -3, -1, -8)])
+        self.assertEqual([(r["rest"], r["fills"], r["cts"], r["markets"]) for r in d],
+                         [(100, 0, 0, 1), (200, 1, 10, 1), (300, 2, 20, 1)])
+        self.assertEqual((res["before"]["n_days"], res["before"]["net"]), (1, 3))
+        self.assertEqual((res["after"]["n_days"], res["after"]["net"], res["after"]["net_day"],
+                          res["after"]["new_fills"]), (2, 2, 1.0, -4))
+        txt = rv.series_text(res)
+        self.assertIn("new fills", txt)
+        self.assertIn("(2 days, net/day 1.00)", txt)
+        # a day with no archive says so; the CLI prints the table
+        res = rv.series_days("^KXFOO$", 9, DAY)                     # setUp archives the 7 days before DAY
+        self.assertTrue(res["days"][0].get("missing"))
+        self.assertIn("(no day archive)", rv.series_text(res))
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(rv.main(["series", "--pattern", "^KXFOO$", "--days", "3", "--day", DAY.isoformat(),
+                                      "--json"]), 0)
+        self.assertEqual(json.loads(buf.getvalue())["days"][2]["pnl"], -9)
 
     def test_off_switch_and_errors_stay_inside_the_section(self):
         L = []
@@ -3216,6 +3453,47 @@ class EmailTests(Base):
         self.assertFalse(by["shard-cash-1"]["open"])
         self.assertIn("back over its floor, or retired", by["shard-cash-1"]["status"])   # 12/06
 
+    def test_the_bots_health_alert_is_one_kind_per_instance(self):
+        # R-261207-05: "[mirror b] IMM DOWN: ..." (12/07) and the primary's "IMM DOWN: ..." (12/06)
+        # read "no rule here knows this alert yet"; each now reads its own instance's
+        # health-alert state, and the recovered mail joins its group
+        s, e = rv.et_bounds(DAY)
+        h, now = self.H, e + 4.5 * self.H
+        self.write("imm_health_alert_state.json",
+                   json.dumps({"ok": True, "since": "2026-11-24T23:25:14Z", "headline": "alive"}))
+        mirror = self.status + "-b"
+        os.makedirs(mirror)
+        with open(os.path.join(mirror, "imm_health_alert_state.json"), "w") as fh:
+            json.dump({"ok": False, "since": "2026-11-24T15:00:00Z", "headline": "heartbeat unreadable"}, fh)
+        rows = [_box(s + 9 * h, "[mirror b] IMM DOWN: heartbeat unreadable"),
+                _box(s + 10 * h, "IMM DOWN: task Ready (launcher exited)"),
+                _box(s + 10 * h + 240, "IMM recovered"),
+                _box(s + 11 * h, "IMM shutdown alert")]                       # still its own kind
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+        by = {b["key"]: b for b in em["box"]}
+        self.assertEqual(set(by), {"imm-health-a", "imm-health-b", "bot-shutdown"})
+        a, b = by["imm-health-a"], by["imm-health-b"]
+        self.assertEqual((a["n"], a["open"], a["fp"]), (2, False, "email:imm-health-a"))
+        self.assertTrue(a["status"].startswith("cleared: its health alert reads the bot up again"), a["status"])
+        self.assertEqual((b["n"], b["open"], b["sev"], b["fp"]), (1, True, "P2", "email:imm-health-b"))
+        self.assertIn("mirror b DOWN, since 2026-11-24 15:00Z: heartbeat unreadable", b["status"])
+        self.assertEqual([x["fp"] for x in em["needs"]], ["email:imm-health-b"])
+        # the mirror back up: cleared, nothing needs action
+        with open(os.path.join(mirror, "imm_health_alert_state.json"), "w") as fh:
+            json.dump({"ok": True, "since": "2026-11-24T15:04:31Z", "headline": "alive"}, fh)
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+        b = {x["key"]: x for x in em["box"]}["imm-health-b"]
+        self.assertFalse(b["open"])
+        self.assertIn("reads mirror b up again (since 2026-11-24 15:04Z)", b["status"])
+        self.assertEqual(em["needs"], [])
+        # no state to read: the timing rules, and it says why
+        os.remove(os.path.join(mirror, "imm_health_alert_state.json"))
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+        b = {x["key"]: x for x in em["box"]}["imm-health-b"]
+        self.assertTrue(b["open"])
+        self.assertIn("no up/down state in mirror b's imm_health_alert_state.json", b["status"])
+        self.assertNotIn("no rule here knows", b["do"])
+
     def test_the_release_calendar_reads_waiting_and_closed_reports(self):
         # R-261124-18 (12/06): the watch keeps a closed report against a flap and marks one
         # waiting on its publisher; neither needs action, and a "new:" series notice is no report
@@ -3788,6 +4066,7 @@ class BooksTests(Base):
                              "tzinfo=datetime.timezone.utc), 1, 99)}",
         "code:SCAN_TOP_N": 0, "code:SCAN_DAILY_OPENINGS": 0,
         "code:NEAR_ELECTION_UNTIL": "2026-12-04 05:00:00+00:00",     # mapped: not a strategy of its own
+        "code:POKE_SIZE_BOOST_UNTIL": "2026-12-06 05:00:00+00:00",   # mapped too (R-261207-04)
         "code:SOME_SIZE_MULT": 2.0}                                    # not strategy-shaped
 
     def setUp(self):
