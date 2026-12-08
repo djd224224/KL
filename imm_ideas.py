@@ -41,9 +41,13 @@ looks for the same move every day and scores each candidate honestly:
                       net > 0 with the trading at the WORSE of the +24h and
                       settlement marks less the bot's BOT_WORSE_C handicap, at
                       FILL_SHARE of its modelled share of the fills (the 11/26
-                      bot-vs-tape measurement);
+                      bot-vs-tape measurement); a DAY block's net is also the
+                      worse of that and rewards x (1 - its family's measured
+                      trading tax), and it ranks on it (R-261202-05, 12/08);
              quiet    the window's 15c+ jumps <= QUIET_ABS per 1,000
-                      market-hours, or <= QUIET_REL of the rest of the day's;
+                      market-hours and no more than the rest of the day's, or
+                      <= QUIET_REL of the rest's (R-261201-12, 12/08: before,
+                      either bound alone);
              live     a window left before the program ends;
              data     >= MIN_CONTRACTS window contracts in the tape.
            The trading uses the WORST of the +24h mark, the end mark and the
@@ -132,8 +136,16 @@ FILL_SHARE = 0.3               # bot_vs_tape 11/26: ~0.3x its modelled reward sh
 BOT_WORSE_C = 2.0              # ... and ~2c a contract worse than the tape's average maker
 MIN_REWARD = 2.0               # $ a window, floor-checked
 MIN_CONTRACTS = 500            # window contracts in the tape
-QUIET_ABS = 1.0                # 15c+ jumps per 1,000 market-hours
+QUIET_ABS = 1.0                # 15c+ jumps per 1,000 market-hours, and no more than the rest of the day's ...
 QUIET_REL = 0.5                # ... or this share of the rest of the day's
+# R-261201-12 (Jack 2026-12-08: "yes build all five"): the absolute bound alone let a window
+# 7x noisier than the rest of its day pass (KXPERFORMROLE007 17-24 ET on 12/01: 0.52 jumps per
+# 1k market-hours inside, 0.07 outside). A block is quiet with at most QUIET_ABS AND no more
+# than the rest of the day's, or with at most QUIET_REL of the rest's; with no jump outside
+# (or no hours outside) only a window with none is. A window at NEWS_RATIO x the rest or more
+# is named "the news lands in this window". IMM_IDEAS_JUMP_RATIO=0 restores the old OR (at
+# most QUIET_ABS, or at most QUIET_REL of the rest).
+NEWS_RATIO = 2.0
 Q_MAX = 0.10                   # an idea at q above this is a pilot to learn, said so
 UNKNOWN_END_DAYS = 7           # a program with no end date: the next week's windows
 TAPE_DAYS = 45
@@ -533,6 +545,26 @@ def jump_rates(jrows: List[list], hours: set) -> Tuple[Optional[float], Optional
     return rate(a), rate(b)
 
 
+def quiet_test(jr_in: Optional[float], jr_out: Optional[float], ratio_rule: Optional[bool] = None) -> bool:
+    """The quiet check on a window's 15c+ jump rate and the rest of the day's
+    (R-261201-12, above); ratio_rule None reads IMM_IDEAS_JUMP_RATIO."""
+    if jr_in is None:
+        return False
+    if ratio_rule is None:
+        ratio_rule = os.environ.get("IMM_IDEAS_JUMP_RATIO", "1") != "0"
+    if not ratio_rule:
+        return jr_in <= QUIET_ABS or (jr_out not in (None, 0) and jr_in <= QUIET_REL * jr_out)
+    rest = jr_out or 0.0
+    return (jr_in <= QUIET_ABS and jr_in <= rest) or (rest > 0 and jr_in <= QUIET_REL * rest)
+
+
+def jump_ratio(jr_in: Optional[float], jr_out: Optional[float]) -> Optional[float]:
+    """The window's 15c+ jump rate over the rest of the day's; None with no jump outside."""
+    if jr_in is None or not jr_out:
+        return None
+    return jr_in / jr_out
+
+
 def _worst(*pairs: float) -> Optional[float]:
     """The worst (lowest) of the contract-weighted marks given as (c, p) pairs."""
     xs = [pairs[i + 1] / pairs[i] for i in range(0, len(pairs), 2) if pairs[i]]
@@ -571,7 +603,8 @@ def score_block(row: dict, tape: dict, block: tuple, now_ts: float, rng: random.
             p = sum(1 for x in nets if x <= 0) / len(nets)
             wv.sort()
             ci = [round(wv[int(0.05 * len(wv))], 2), round(wv[min(len(wv) - 1, int(0.95 * len(wv)))], 2)]
-    quiet = jr_in is not None and (jr_in <= QUIET_ABS or (jr_out not in (None, 0) and jr_in <= QUIET_REL * jr_out))
+    quiet = quiet_test(jr_in, jr_out)
+    ratio = jump_ratio(jr_in, jr_out)
     bar = {"rewards": pz["prize"] >= MIN_REWARD and net > 0, "quiet": bool(quiet),
            "live": pz["windows_left"] >= 1, "data": st["ct"] >= MIN_CONTRACTS}
     return {"block": name, "zero_code": name == NIGHT_BLOCK, **pz,
@@ -581,8 +614,45 @@ def score_block(row: dict, tape: dict, block: tuple, now_ts: float, rng: random.
                         "end": _r(st["mk"]["end"]), "settled": _r(st["mk"]["settled"]),
                         "worst": _r(worst), "ci90": ci},
             "events": st["events"], "settled_events": st["settled_events"], "thin": st["events"] < 3,
-            "jumps": {"in": _r(jr_in), "rest": _r(jr_out)}, "p": None if p is None else round(p, 4),
-            "bar": bar, "passes": all(bar.values())}
+            "jumps": {"in": _r(jr_in), "rest": _r(jr_out), "ratio": _r(ratio)},
+            # the window the news lands in (R-261201-12), and what the old OR called it
+            "news_in_window": ratio is not None and ratio >= NEWS_RATIO,
+            "quiet_or": quiet_test(jr_in, jr_out, ratio_rule=False),
+            "p": None if p is None else round(p, 4), "bar": bar, "passes": all(bar.values())}
+
+
+# NET AFTER THE FAMILY'S TAX (R-261202-05; Jack 2026-12-08: "yes build all five", DAYTIME
+# windows only: a night block is judged on its own night record and the pilot's). The scan
+# ranked on the tape's net, so on 12/02 twelve of its 23 clean passes were Politics & approval
+# blocks, a family whose fills give back 1.25 of its rewards. A day block's figure is now the
+# WORSE of its rewards x (1 - its family's measured 30-day trading tax: the review's
+# moat/priors.json, the counterfactual's netting) and the tape's net (rewards + the tape's
+# trading): the tax already is that family's fills' give-back, so adding the tape's trading on
+# top of it would count trading twice. Day blocks rank on it, and one whose figure is not above
+# 0 fails the rewards check; the tape's net stays beside it. IMM_IDEAS_TAX_NET=0 ranks on the
+# tape's net alone.
+
+def net_kept(sc: dict, tax: Optional[float], on: bool = True) -> None:
+    """A scored block's net_kept / net_kept_total / kept_basis (R-261202-05, above);
+    a day block whose figure is not above 0 fails the rewards check."""
+    sc["net_kept"], sc["net_kept_total"], sc["kept_basis"] = sc["net"], sc["net_total"], "tape"
+    sc["rewards_tape"] = sc["bar"]["rewards"]
+    if sc["block"] == NIGHT_BLOCK:
+        sc["kept_basis"] = "tape (a night block)"
+        return
+    if not on or tax is None:
+        sc["kept_basis"] = "tape (IMM_IDEAS_TAX_NET=0)" if not on else "tape (no tax)"
+        return
+    kept = sc["prize"] * (1.0 - tax)
+    if kept < sc["net"]:
+        sc["net_kept"] = round(kept, 2)
+        sc["net_kept_total"] = round(kept * sc["windows_left"], 2)
+        sc["kept_basis"] = "tax"
+    if sc["bar"]["rewards"] and sc["net_kept"] <= 0:
+        sc["bar"]["rewards"] = False
+        sc["passes"] = False
+        sc["rewards_why"] = (f"its family ({sc.get('family') or '?'}) gives back {tax:.2f} of its rewards in "
+                             f"trading: rewards x (1 - tax) {kept:+.2f} a window")
 
 
 def _r(x, n: int = 2):
@@ -1338,12 +1408,15 @@ def night_row(sc: dict, offered: bool) -> dict:
 def run(day: date, budget: Optional[int] = None, now: Optional[datetime] = None, tape: bool = True,
         fetch: Optional[Callable] = None, members: Optional[set] = None, write: bool = True,
         status_dir: Optional[str] = None, cache_dir: Optional[str] = None,
-        review_dir: Optional[str] = None, family_fn: Optional[Callable] = None) -> dict:
+        review_dir: Optional[str] = None, family_fn: Optional[Callable] = None,
+        tax_fn: Optional[Callable] = None) -> dict:
     """Score the pool, refresh the best prizes' tapes within the read budget,
     run the quoted-windows scan, and write daily_review/D/ideas.json. The
     dirs default to this module's; the review passes its own (so its tests
-    stay inside their temp dirs), and its family_of. `fetch(series, now_ts)`
-    replaces fetch_tape (tests); it may return (tape, reads)."""
+    stay inside their temp dirs), its family_of and its family_tax_fn
+    (`tax_fn(series) -> (family, tax)`, R-261202-05: without one a block keeps
+    the tape's net). `fetch(series, now_ts)` replaces fetch_tape (tests); it
+    may return (tape, reads)."""
     global CACHE_DIR, REVIEW_DIR, TAPE_DIR
     saved = (CACHE_DIR, REVIEW_DIR, TAPE_DIR)
     if cache_dir:
@@ -1354,7 +1427,7 @@ def run(day: date, budget: Optional[int] = None, now: Optional[datetime] = None,
     try:
         if members is None:
             members = night_members(status_dir)
-        return _run(day, budget, now, tape, fetch, members, write, status_dir or STATUS_DIR, family_fn)
+        return _run(day, budget, now, tape, fetch, members, write, status_dir or STATUS_DIR, family_fn, tax_fn)
     finally:
         CACHE_DIR, REVIEW_DIR, TAPE_DIR = saved
 
@@ -1374,7 +1447,7 @@ def quoted_windows(day: date, now: datetime, status_dir: str, family_fn: Optiona
 
 def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
          fetch: Optional[Callable], members: set, write: bool, status_dir: Optional[str] = None,
-         family_fn: Optional[Callable] = None) -> dict:
+         family_fn: Optional[Callable] = None, tax_fn: Optional[Callable] = None) -> dict:
     now = now or datetime.now(timezone.utc)
     now_ts = now.timestamp()
     budget = READ_BUDGET if budget is None else budget
@@ -1468,8 +1541,21 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
         f = facts.get(sc["series"]) or {}
         sc["stop"] = f.get("line")
         sc["stopped"] = {k: f.get(k) for k in ("blocked", "pattern", "decision")} if f.get("line") else None
+    # R-261202-05: each block's family and its measured trading tax; a day block ranks (and
+    # passes the rewards check) on the worse of rewards x (1 - tax) and the tape's net
+    tax_on = os.environ.get("IMM_IDEAS_TAX_NET", "1") != "0"
+    for sc in scored:
+        fam, tax = None, None
+        if tax_fn is not None:
+            try:
+                fam, tax = tax_fn(sc["series"])
+            except Exception:  # noqa: BLE001 -- no tax: the block keeps the tape's net, said so
+                fam, tax = None, None
+        sc["family"], sc["tax"] = fam, (None if tax is None else round(float(tax), 3))
+        sc["not_enrolled_call"] = (f"{sc['call']}: {sc['call_why']}" if sc.get("call") else "")[:160]
+        net_kept(sc, sc["tax"], tax_on)
     # the clean blocks first, then the stopped ones (a re-open question each)
-    by_total = lambda sc: (bool(sc.get("stop")), -sc["net_total"], -sc["net"])
+    by_total = lambda sc: (bool(sc.get("stop")), -sc["net_kept_total"], -sc["net_kept"])
     passing = [sc for sc in scored if sc["passes"]]
     ideas = sorted((sc for sc in passing if not sc["veto"] and not sc["enroll_instead"]), key=by_total)
     if MAX_IDEAS is not None:
@@ -1477,7 +1563,16 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     vetoed = sorted((sc for sc in passing if sc["veto"]), key=by_total)[:MAX_NEAR]
     enroll = sorted((sc for sc in passing if sc["enroll_instead"] and not sc["veto"]), key=by_total)[:MAX_NEAR]
     near = sorted((sc for sc in scored if not sc["passes"] and not sc["veto"] and sum(sc["bar"].values()) == 3
-                   and sc["prize"] > 0), key=lambda sc: -sc["net_total"])[:MAX_NEAR]
+                   and sc["prize"] > 0), key=lambda sc: -sc["net_kept_total"])[:MAX_NEAR]
+    # R-261201-12: every block the old OR called quiet that is noisier inside its window than
+    # outside, and passes the rest of the bar on the tape, is shown in the near misses with its
+    # ratio -- past the cap and vetoed or not -- so the moves can be checked
+    moved = [sc for sc in scored if sc.get("quiet_or") and not sc["bar"]["quiet"] and sc["bar"]["live"]
+             and sc["bar"]["data"] and sc.get("rewards_tape") and sc["prize"] > 0]
+    for sc in moved:
+        sc["moved_by_ratio"] = True
+    shown = {id(sc) for sc in near}
+    near += sorted((sc for sc in moved if id(sc) not in shown), key=lambda sc: -sc["net_kept_total"])
     untested = [{"series": s, "best_block": best[s][0], "prize": best[s][1]["prize"],
                  "total": best[s][1]["total"]} for s in cand if s not in tapes][:10]
     # EVERY night block, whatever it scored, for the nights pilot's morning email (Jack
@@ -1501,9 +1596,14 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
            "with_p": sum(1 for sc in scored if sc["p"] is not None),
            "ideas": ideas, "vetoed": vetoed, "enroll": enroll, "near": near, "untested": untested,
            "night_blocks": night_blocks, "night_pool": night_pool,
+           "quiet_moved": len(moved),
+           "tax_cut": sum(1 for sc in scored if sc.get("rewards_why")),
            "bar": {"bar_usd": BAR_USD, "fill_share": FILL_SHARE, "bot_worse_c": BOT_WORSE_C,
                    "min_reward": MIN_REWARD, "min_contracts": MIN_CONTRACTS, "quiet_abs": QUIET_ABS,
-                   "quiet_rel": QUIET_REL, "q_max": Q_MAX, "tape_days": TAPE_DAYS, "blocks": [b[0] for b in BLOCKS]}}
+                   "quiet_rel": QUIET_REL, "news_ratio": NEWS_RATIO,
+                   "quiet_rule": "and" if os.environ.get("IMM_IDEAS_JUMP_RATIO", "1") != "0" else "or",
+                   "tax_net": bool(tax_on and tax_fn is not None),
+                   "q_max": Q_MAX, "tape_days": TAPE_DAYS, "blocks": [b[0] for b in BLOCKS]}}
     # the second generator: windows on the groups the bot already quotes
     out["quoted"] = quoted_windows(day, now, status_dir or STATUS_DIR, family_fn)
     if write:
@@ -1532,6 +1632,31 @@ def pickoffs_line(po: Optional[dict]) -> Optional[str]:
     return line
 
 
+def kept_text(sc: dict) -> str:
+    """'; kept +1.20 (Politics & approval, tax 1.18)' for a day block the family's tax
+    nets (R-261202-05); '' when it keeps the tape's net."""
+    if sc.get("kept_basis") != "tax":
+        return ""
+    return f"; kept {_f(sc.get('net_kept')):+.2f}/window after its family's tax ({sc.get('family')}, tax {sc.get('tax')})"
+
+
+def miss_text(sc: dict) -> str:
+    """Why a near miss misses: the jump ratio (R-261201-12) and the family's tax (R-261202-05)."""
+    out = ""
+    j = sc.get("jumps") or {}
+    if not (sc.get("bar") or {}).get("quiet", True):
+        r = j.get("ratio")
+        out += (f"; jumps {j.get('in')} in / {j.get('rest')} rest per 1k market-hours"
+                + (f" ({r:g}x)" if r is not None else ""))
+        if sc.get("news_in_window"):
+            out += ": the news lands in this window"
+        if sc.get("moved_by_ratio"):
+            out += " (quiet under the old OR)"
+    if sc.get("rewards_why"):
+        out += f"; {sc['rewards_why']}"
+    return out
+
+
 def summary_lines(res: dict) -> List[str]:
     """The run in a few plain lines (the CLI's and the evidence pack's)."""
     rd = res.get("reads") or {}
@@ -1544,7 +1669,8 @@ def summary_lines(res: dict) -> List[str]:
     for sc in res.get("ideas") or []:
         po = pickoff_text(sc)
         L.append(f"  PASS {sc['series']} {sc['block']} ET: net {sc['net']:+.2f}/window x {sc['windows_left']} left "
-                 f"(rewards {sc['prize']:.2f} floor-checked, trading {sc['trading']:+.2f}); worst mark-out "
+                 f"(rewards {sc['prize']:.2f} floor-checked, trading {sc['trading']:+.2f})"
+                 + kept_text(sc) + f"; worst mark-out "
                  f"{sc['markout']['worst']}c on {sc['events']} events{' THIN' if sc['thin'] else ''}; q {sc['q']}"
                  + (f"; our own book: {po}" if po else "")
                  + (f"; STOPPED: {sc['stop']}" if sc.get("stop") else ""))
@@ -1555,7 +1681,15 @@ def summary_lines(res: dict) -> List[str]:
         L.append(f"  ENROLL {sc['series']}: the unquoted scan says {sc['call']} all day ({sc['call_why'][:80]})")
     for sc in res.get("near") or []:
         miss = "/".join(k for k, v in sc["bar"].items() if not v)
-        L.append(f"  near {sc['series']} {sc['block']} ET: misses {miss}; net {sc['net']:+.2f}/window")
+        L.append(f"  near {sc['series']} {sc['block']} ET: misses {miss}; net {sc['net']:+.2f}/window"
+                 + kept_text(sc) + miss_text(sc)
+                 + (f"; vetoed: {sc['veto']}" if sc.get("veto") else ""))
+    if res.get("quiet_moved"):
+        L.append(f"Quiet needs both bounds (R-261201-12): {res['quiet_moved']} blocks the old OR called quiet are "
+                 "noisier inside their window than outside, each in the near misses with its ratio")
+    if res.get("tax_cut"):
+        L.append(f"Net after the family's tax (R-261202-05): {res['tax_cut']} day blocks fail the rewards check on "
+                 "rewards x (1 - tax)")
     qw = res.get("quoted") or {}
     if qw.get("error"):
         L.append(f"quoted windows FAILED: {qw['error']}")
@@ -1572,7 +1706,13 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--budget", type=int, default=None, help=f"read budget (default {READ_BUDGET})")
     a = ap.parse_args(argv)
     day = date.fromisoformat(a.day) if a.day else datetime.now(ET).date() - timedelta(days=1)
-    res = run(day, budget=a.budget, tape=not a.no_tape)
+    tax_fn = None
+    try:                                  # the review's own family tax (R-261202-05), as its collect passes it
+        import imm_review
+        tax_fn = imm_review.family_tax_fn()
+    except Exception as e:  # noqa: BLE001
+        print(f"family tax not read ({type(e).__name__}): day blocks keep the tape's net")
+    res = run(day, budget=a.budget, tape=not a.no_tape, tax_fn=tax_fn)
     print("\n".join(summary_lines(res)).encode("ascii", "replace").decode("ascii"))
     return 0
 

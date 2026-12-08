@@ -6,8 +6,10 @@
 #
 # A run, for ET day D = yesterday:
 #  1. Snapshots the live tree's dirty/untracked files (the tripwire's "before").
-#  2. python imm_review.py collect --day D: the evidence pack, no model, no
-#     Kalshi calls, writes only run-logs\incentive-mm\daily_review\D\ (DIR).
+#  2. python imm_review.py collect --day D: the evidence pack, no model. Its
+#     Kalshi reads are read-only: the ideas scan's tapes, and once a day the
+#     account's fills for the per-contract scoreboard (R-261207-14). Writes
+#     only under run-logs\incentive-mm\daily_review\ (DIR and the moat).
 #  3. claude -p (opus) runs the imm-daily-review skill in SCHEDULED mode in
 #     the live tree, so it sees the code that is running and the project
 #     memory. bypassPermissions + a deny list, the sms_inbox.py pattern (deny

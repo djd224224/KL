@@ -22,6 +22,11 @@ import send_imm_review as sr
 DAY = date(2026, 11, 24)
 
 
+class LiveRead(BaseException):
+    """A Kalshi read from a test. A BaseException, so no `except Exception` in
+    the review can swallow it: the test errors instead."""
+
+
 def _ts(day: date, hh=12, mm=0) -> float:
     return datetime(day.year, day.month, day.day, hh, mm, tzinfo=rv.ET).timestamp()
 
@@ -55,6 +60,13 @@ class Base(unittest.TestCase):
         # collect here runs with it off and its fetch replaced; EmailTests pass their own rows.
         for p in (mock.patch.dict(os.environ, {"IMM_REVIEW_EMAIL": "0"}),
                   mock.patch.object(rv, "imap_fetch", side_effect=AssertionError("no inbox reads in tests"))):
+            p.start()
+            self.addCleanup(p.stop)
+        # the per-contract scoreboard reads the account's fills from Kalshi (R-261207-14): never
+        # from a test. Every collect here runs with the account part off and Kalshi replaced;
+        # PerContractTests turn it on with their own reader.
+        for p in (mock.patch.dict(os.environ, {"IMM_REVIEW_PERCONTRACT_ACCOUNT": "0"}),
+                  mock.patch.object(rv, "_kalshi_get", side_effect=LiveRead("no Kalshi reads in tests"))):
             p.start()
             self.addCleanup(p.stop)
         self._fam = (rv._FAM_FN, dict(rv._FAM_CACHE), rv._META)
@@ -1677,6 +1689,82 @@ class RegistryTests(Base):
         self.assertIsNone(rv.change_kind(["email_mod.py"]))
         self.assertIsNone(rv.change_kind(["imm_dashboard.py", "imm_review.py"]))
         self.assertIsNone(rv.change_kind(["README.md", ".claude/skills/x/SKILL.md"]))
+
+    def _crypto_repo(self):
+        # the live shape: the IMM's crypto fair imports the fleet's modules for their price helpers
+        self.repo_file("incentive_mm.py", "import crypto_event_fair\nimport kalshi_lib\nimport high_temp_model\n")
+        self.repo_file("crypto_event_fair.py", "import crypto_touch_mm as ctm\n")
+        self.repo_file("crypto_touch_mm.py", "import crypto_risk\n")
+        self.repo_file("crypto_risk.py", "import crypto_updown_mm\nimport crypto_annual_mm\n")
+        for n in ("crypto_updown_mm.py", "crypto_annual_mm.py", "kalshi_lib.py", "high_temp_model.py",
+                  "crypto_touch_mm_weekly.py", "send_portfolio_digest.py"):
+            self.repo_file(n)
+
+    def test_other_bots_files_are_not_the_imm(self):
+        """R-261201-11: 12/01's 34a220d, a74c290 and 1195c59 (the crypto fleet's monthly
+        touch programs) registered as IMM inputs and read LOSING against its Crypto family."""
+        self._crypto_repo()
+        self.assertTrue({"crypto_touch_mm.py", "crypto_risk.py", "crypto_updown_mm.py",
+                         "crypto_annual_mm.py"} <= rv.bot_modules())
+        self.assertEqual(rv.change_kind(["crypto_touch_mm.py"]), "input")      # a change still, but not the IMM's
+        self.assertEqual(rv.not_the_imm(["crypto_touch_mm.py", "crypto_touch_mm_weekly.py", "test_crypto_touch_mm.py"]),
+                         "not the IMM: the crypto fleet's crypto_touch_mm.py")                        # 34a220d
+        self.assertEqual(rv.not_the_imm(["crypto_risk.py", "crypto_touch_mm.py", "test_crypto_risk.py"]),
+                         "not the IMM: the crypto fleet's crypto_risk.py, crypto_touch_mm.py")        # a74c290
+        self.assertIsNone(rv.not_the_imm(["incentive_mm.py", "test_imm_shard_cash_fit.py"]))        # d8ff57a
+        self.assertIsNone(rv.not_the_imm(["incentive_mm.py", "test_incentive_mm.py"]))              # 6073855
+        # the IMM's own crypto fair, a shared module, the launcher and the wave tooling stay the IMM's
+        self.assertIsNone(rv.not_the_imm(["crypto_event_fair.py"]))
+        self.assertIsNone(rv.not_the_imm(["crypto_touch_mm.py", "kalshi_lib.py"]))
+        self.assertIsNone(rv.not_the_imm(["crypto_touch_mm.py", "run_incentive_mm.ps1"]))
+        self.assertIsNone(rv.not_the_imm(["crypto_touch_mm.py", "pvd_waves.py"]))
+        # the weather bots' and the portfolio digest's files are other bots' too
+        self.assertEqual(rv.not_the_imm(["high_temp_model.py", "crypto_annual_mm.py"]),
+                         "not the IMM: the weather bots' high_temp_model.py; the crypto fleet's crypto_annual_mm.py")
+        self.assertEqual(rv.other_bot_of("send_portfolio_digest.py"), "the portfolio digest")
+        self.assertEqual(rv.other_bot_of("kxhigh_orderbook_logger.py"), "the weather bots")
+        self.assertIsNone(rv.other_bot_of("hight_fair.py"))           # the IMM's KXHIGH fair
+        self.assertIsNone(rv.other_bot_of("lowt_fair.py"))
+        self.assertIsNone(rv.not_the_imm(["send_portfolio_digest.py"]))      # not a bot change at all
+
+    def test_sync_registers_other_bots_commits_skipped(self):
+        self._crypto_repo()
+        mk = lambda c, ct, subj, files: {"full": c * 40, "ct": ct, "subject": subj, "body": "", "files": files}
+        commits = [mk("a", 1000, "crypto monthly: x2.5 ladder (8 -> 20 a level)", ["crypto_touch_mm.py"]),
+                   mk("b", 1001, "imm: shard cash fit", ["incentive_mm.py"])]
+        pats = [mock.patch.object(rv, "registry_commits", side_effect=lambda since: list(commits)),
+                mock.patch.object(rv, "bot_runs", return_value=[]),
+                mock.patch.object(rv, "_recent_series", return_value=[]),
+                mock.patch.object(rv, "registry_dag", return_value=([], {})),
+                mock.patch.object(rv, "registry_reflog", return_value=[]),
+                mock.patch.object(rv, "resolve_live", return_value={})]
+        for p in pats:
+            p.start()
+            self.addCleanup(p.stop)
+        res = rv.registry_sync(DAY, now=_ts(DAY))
+        self.assertEqual(res["registered"], ["aaaaaaa", "bbbbbbb"])
+        self.assertEqual(res["other_bots"], ["aaaaaaa"])
+        st = rv.registry_state()
+        self.assertTrue(st["aaaaaaa"]["other_bot"])
+        self.assertEqual(st["aaaaaaa"]["skipped"], "not the IMM: the crypto fleet's crypto_touch_mm.py")
+        self.assertFalse(rv._registry_due(dict(st["aaaaaaa"], live_at=1000.0), DAY + timedelta(days=30)))
+        self.assertNotIn("skipped", st["bbbbbbb"])
+        # the kill switch: registered and measured, as before
+        commits.append(mk("c", 1002, "crypto monthly: caps x2.5", ["crypto_risk.py"]))
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_BOT_FILTER": "0"}):
+            self.assertEqual(rv.registry_sync(DAY, now=_ts(DAY))["other_bots"], [])
+        self.assertNotIn("skipped", rv.registry_state()["ccccccc"])
+        # the section lists other bots' commits apart from the went-live table
+        lines = []
+        rv.render_registry({"board": {}, "sync": {"registered": ["aaaaaaa"], "env": 0, "other_bots": ["aaaaaaa"]},
+                            "went_live": [], "n_went_live": 0,
+                            "went_live_other": [{"key": "aaaaaaa", "at": "2026-11-24 09:00",
+                                                 "subject": "crypto monthly",
+                                                 "why": "not the IMM: the crypto fleet's crypto_touch_mm.py"}]},
+                           lines.append)
+        text = "\n".join(lines)
+        self.assertIn("1 of them other bots' commits, skipped", text)
+        self.assertIn("aaaaaaa 2026-11-24 09:00 (the crypto fleet's crypto_touch_mm.py)", text)
 
     def test_scope_from_what_the_commit_names(self):
         al = rv._family_aliases(["KXVERA", "KXVERB", "KXSPA"])
@@ -5712,6 +5800,238 @@ class PoolShareTests(Base):
         rv._ev_northstar({"northstar": ns}, L.append)
         self.assertIn("- **Our share of Kalshi's reward pool:** not read (reward_programs.json is missing): a finding "
                       "of kind data.", "\n".join(L))
+
+
+class PerContractTests(Base):
+    """Section 0b's per-contract scoreboard (R-261207-14; Jack 2026-12-08: "yes build all five"):
+    trading cents a contract filled by engine, family and Kalshi category; the IMM from its sink
+    at 5 min, 4 h and to date, the account's other fills read once a day and marked at the
+    settlement or the last trade."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = _ts(DAY + timedelta(days=1), 4, 30)
+
+        def fill(fid, t, ts, side, px, n):
+            return {"ts": ts, "ticker": t, "series": t.split("-")[0], "event_ticker": t.rsplit("-", 1)[0],
+                    "count": n, "yes_price_cents": px, "our_book_side": side, "is_taker": False, "fill_id": fid}
+
+        fills = [fill("f1", "KXAAA-1-T1", _ts(DAY - timedelta(days=1)), "bid", 40, 10),     # settles YES
+                 fill("f2", "KXAAA-1-T1", _ts(DAY - timedelta(days=10)), "ask", 70, 20),    # 30 days only
+                 fill("f3", "KXBBB-1-T1", _ts(DAY, 9), "ask", 50, 5),                       # the record: 40
+                 fill("f0", "KXAAA-1-T1", _ts(DAY - timedelta(days=31)), "bid", 10, 99)]    # before the window
+        by_u = defaultdict(list)
+        for f in fills:
+            by_u[datetime.fromtimestamp(f["ts"], timezone.utc).date().isoformat()].append(f)
+        for u, rows in by_u.items():
+            self.jsonl(f"fills_{u}.jsonl", rows)
+        self.jsonl(f"settlements_{datetime.fromtimestamp(_ts(DAY), timezone.utc).date()}.jsonl",
+                   [{"ticker": "KXAAA-1-T1", "result": "yes"}])
+        self.write("dashboard/cache/markouts_h.json", json.dumps({"f1": {"m5": [45, 0], "m4": [50, 0]},
+                                                                  "f2": {"m5": [68, 0]}}))
+        # Kalshi's category: the dashboard's series cache, else the bot's scan_series_meta
+        self.write("dashboard/cache/series_meta.json", json.dumps({"series": {"KXAAA": {"c": "Economics"}}}))
+        self.write("imm_state.json", json.dumps({"scan_series_meta": {"KXBBB": {"category": "Politics"}}}))
+        rv._META = {"KXBBB-1-T1": {"v": 40}}
+
+    @staticmethod
+    def af(fid, t, side, action, yes_c, n, fee="0.000000", ts=None):
+        """A /portfolio/fills record as Kalshi returns it (12/07's shape)."""
+        return {"fill_id": fid, "trade_id": fid, "order_id": "o-" + fid, "ticker": t, "market_ticker": t,
+                "side": side, "action": action, "yes_price_dollars": f"{yes_c / 100:.4f}",
+                "no_price_dollars": f"{1 - yes_c / 100:.4f}", "count_fp": f"{n:.2f}", "fee_cost": fee,
+                "is_taker": False, "subaccount_number": 0,
+                "ts": int(ts if ts is not None else _ts(DAY - timedelta(days=1), 15))}
+
+    def reader(self, by_day, markets, calls, fail_day=None):
+        """A fake Kalshi: /portfolio/fills two to a page, /markets by ticker; every call logged."""
+        def get(path, params):
+            calls.append((path, dict(params)))
+            if path == "/portfolio/fills":
+                day = datetime.fromtimestamp(params["min_ts"], rv.ET).date()
+                if day == fail_day:
+                    raise RuntimeError("HTTP 503")
+                rows = by_day.get(day, [])
+                if params.get("cursor") == "p2":
+                    return {"fills": rows[2:], "cursor": ""}
+                return {"fills": rows[:2], "cursor": "p2" if len(rows) > 2 else ""}
+            if path == "/markets":
+                want = params["tickers"].split(",")
+                return {"markets": [m for m in markets if m["ticker"] in want]}
+            raise AssertionError(path)
+        return get
+
+    def row(self, pc, w, engine, family, category):
+        return next(r for r in pc["windows"][str(w)]
+                    if (r["engine"], r["family"], r["category"]) == (engine, family, category))
+
+    def test_imm_rows_by_family_and_category_at_5_min_4_h_and_to_date(self):
+        pc = rv.per_contract(DAY, now=self.now)
+        self.assertEqual((pc["from"], pc["to"], pc["account"]), ("2026-10-26", "2026-11-24", {"off": True}))
+        t = self.row(pc, 30, "IMM", "*", "*")
+        # to date: f1 +$6.00 (settled YES), f2 -$6.00, f3 +$0.50 (the record's 40c): +$0.50 on 35
+        self.assertEqual({k: t[k] for k in ("fills", "contracts", "m5_cts", "c_m5", "m4_cts", "c_m4", "val_cts",
+                                            "c_to_date", "usd_to_date", "fee_cts", "c_fee")},
+                         {"fills": 3, "contracts": 35.0, "m5_cts": 30.0, "c_m5": 3.0, "m4_cts": 10.0, "c_m4": 10.0,
+                          "val_cts": 35.0, "c_to_date": 1.43, "usd_to_date": 0.5, "fee_cts": 0.0, "c_fee": None})
+        s = self.row(pc, 7, "IMM", "*", "*")
+        self.assertEqual((s["contracts"], s["c_to_date"], s["c_m5"], s["c_m4"]), (15.0, 43.33, 5.0, 10.0))
+        self.assertEqual([(r["family"], r["category"], r["contracts"], r["c_to_date"]) for r in pc["windows"]["30"]],
+                         [("*", "*", 35.0, 1.43), ("*", "Economics", 30.0, 0.0), ("*", "Politics", 5.0, 10.0),
+                          ("Fam KXAA", "Economics", 30.0, 0.0), ("Fam KXBB", "Politics", 5.0, 10.0)])
+        # the busiest categories, closest to zero or past it first
+        self.assertEqual(pc["busy"], ["Economics", "Politics"])
+        self.assertEqual(pc["flip"], [{"category": "Politics", "contracts": 5.0, "c_to_date": 10.0, "c_short": 10.0},
+                                      {"category": "Economics", "contracts": 30.0, "c_to_date": 0.0, "c_short": 60.0}])
+        L = []
+        rv._ev_per_contract(pc, L.append)
+        text = "\n".join(L)
+        for x in ("- **Per contract filled, by engine, family and Kalshi category [M]** (trading only, before fees; "
+                  "30 days, 2026-10-26 to 2026-11-24, marked 11-25 04:30 ET): IMM 35 contracts **+1.4c** to date "
+                  "(5 min +3.0c, 4 h +10.0c), +$0.50; 7 days +43.3c on 15.",
+                  "  - The account's other fills: not read (IMM_REVIEW_PERCONTRACT_ACCOUNT=0); the IMM's rows only.",
+                  "  - **Closest to the flip** (of the IMM's 2 busiest categories over 30 days, the 2 with the most "
+                  "cents a contract to date): Politics +10.0c on 5 contracts (7 days +10.0c) **past zero**; Economics "
+                  "+0.0c on 30 contracts (7 days +60.0c).",
+                  "| engine | family | category | contracts 30d | 5 min | 4 h | to date | $ to date | contracts 7d | "
+                  "to date 7d |",
+                  "| IMM | Fam KXAA | Economics | 30 | +3.0c | +10.0c | +0.0c | $0.00 | 10 | +60.0c |",
+                  "| IMM | Fam KXBB | Politics | 5 | n/a | n/a | +10.0c | +$0.50 | 5 | +10.0c |"):
+            self.assertIn(x, text)
+
+    def test_account_fills_are_read_once_kept_and_marked_at_settlement_or_last_trade(self):
+        y = DAY - timedelta(days=1)
+        by_day = {y: [self.af("f1", "KXAAA-1-T1", "yes", "buy", 40, 10, fee="0.070000"),   # the IMM's own fill
+                      self.af("c1", "KXBTCD-26NOV23-T100", "yes", "buy", 30, 10),           # crypto, settles YES
+                      self.af("w1", "KXHIGHNY-26NOV23-B50", "yes", "sell", 60, 4),          # weather, last 55c
+                      self.af("o1", "KXCHESS-26-X", "no", "buy", 20, 3)]}                   # other, no mark
+        markets = [{"ticker": "KXBTCD-26NOV23-T100", "status": "finalized", "result": "yes",
+                    "settlement_value_dollars": "1.0000", "last_price_dollars": "0.9900"},
+                   {"ticker": "KXHIGHNY-26NOV23-B50", "status": "active", "result": "", "last_price_dollars": "0.5500"}]
+        calls = []
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_PERCONTRACT_ACCOUNT": "1"}):
+            pc = rv.per_contract(DAY, now=self.now, get=self.reader(by_day, markets, calls))
+        ac = pc["account"]
+        self.assertEqual({k: ac[k] for k in ("days", "on_file", "failed", "not_over", "days_covered", "imm_matched",
+                                             "imm_lacking", "others", "unmarked_cts")},
+                         {"days": 30, "on_file": 0, "failed": {}, "not_over": [], "days_covered": 30, "imm_matched": 1,
+                          "imm_lacking": 2, "others": 3, "unmarked_cts": 3.0})
+        self.assertEqual(len(ac["read"]), 30)
+        self.assertEqual([c[0] for c in calls].count("/portfolio/fills"), 31)         # 30 days, one second page
+        self.assertEqual([c[1]["tickers"] for c in calls if c[0] == "/markets"],
+                         ["KXBTCD-26NOV23-T100,KXCHESS-26-X,KXHIGHNY-26NOV23-B50"])
+        cr, we, ot = (self.row(pc, 30, e, "*", "*") for e in ("Crypto", "Weather", "Other"))
+        self.assertEqual((cr["contracts"], cr["c_to_date"], cr["usd_to_date"], cr["c_m5"]), (10.0, 70.0, 7.0, None))
+        self.assertEqual((we["contracts"], we["c_to_date"], we["usd_to_date"]), (4.0, 5.0, 0.2))
+        self.assertEqual((ot["contracts"], ot["val_cts"], ot["c_to_date"]), (3.0, 0.0, None))
+        self.assertEqual(self.row(pc, 30, "Crypto", "Fam KXBT", "?")["contracts"], 10.0)
+        imm = self.row(pc, 30, "IMM", "*", "*")
+        self.assertEqual((imm["contracts"], imm["fee_cts"], imm["c_fee"]), (35.0, 10.0, 0.7))   # f1's fee, by fill id
+        p = os.path.join(rv.per_contract_dir(), f"acct_fills_{y.isoformat()}.jsonl")
+        self.assertEqual([r["id"] for r in rv._iter_jsonl(p)], ["f1", "c1", "w1", "o1"])
+        self.assertEqual(rv._load_json(os.path.join(rv.per_contract_dir(), "settled.json")),
+                         {"KXBTCD-26NOV23-T100": 100.0})
+        # the next run reads no day again, and no settled market: only the ones still open
+        calls.clear()
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_PERCONTRACT_ACCOUNT": "1"}):
+            pc2 = rv.per_contract(DAY, now=self.now, get=self.reader(by_day, markets, calls))
+        self.assertEqual((pc2["account"]["on_file"], pc2["account"]["read"]), (30, []))
+        self.assertEqual([(c[0], c[1].get("tickers")) for c in calls],
+                         [("/markets", "KXCHESS-26-X,KXHIGHNY-26NOV23-B50")])
+        self.assertEqual(self.row(pc2, 30, "Crypto", "*", "*")["c_to_date"], 70.0)
+        L = []
+        rv._ev_per_contract(pc, L.append)
+        text = "\n".join(L)
+        for x in ("Crypto 10 contracts **+70.0c** to date, +$7.00; 7 days +70.0c on 10",
+                  "Weather 4 contracts **+5.0c** to date, +$0.20",
+                  "Other 3 contracts **n/a** to date, $0.00",
+                  "; Kalshi's fees 0.70c a contract on the 10 read",
+                  "  - The account's other fills [M] (read-only, as the 07:00 ET digest reads them; to date at the "
+                  "settlement or Kalshi's last trade; no 5 min or 4 h marks): 30 of the 30 days on file (30 read this "
+                  "run); 1 of the account's fills were the IMM's by fill id; **2 of the IMM's sink fills on those days "
+                  "are not among the account's**: a finding of kind data; 3 contracts with no mark.",
+                  "| Crypto | Fam KXBT | ? | 10 | - | - | +70.0c | +$7.00 | 10 | +70.0c |"):
+            self.assertIn(x, text)
+        # the engines by the 07:00 ET digest's rule
+        self.assertEqual([rv.pc_engine(s) for s in ("KXBTCD", "KXETH15M", "KXHIGHNY", "KXLOWTCHI", "KXTEMPMIAH",
+                                                    "KXRAINNYCM", "KXCHESS")],
+                         ["Crypto", "Crypto", "Weather", "Weather", "Weather", "Other", "Other"])
+
+    def test_a_failed_read_keeps_nothing_for_that_day_and_the_next_run_reads_it(self):
+        bad = DAY - timedelta(days=5)
+        calls = []
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_PERCONTRACT_ACCOUNT": "1"}):
+            pc = rv.per_contract(DAY, now=self.now, get=self.reader({}, [], calls, fail_day=bad))
+        ac = pc["account"]
+        self.assertEqual(sorted(ac["failed"]), [(bad + timedelta(days=i)).isoformat() for i in range(6)])
+        self.assertEqual(ac["failed"][bad.isoformat()], "RuntimeError: HTTP 503")
+        self.assertEqual((len(ac["read"]), ac["days_covered"]), (24, 24))
+        self.assertFalse(os.path.exists(os.path.join(rv.per_contract_dir(), f"acct_fills_{bad.isoformat()}.jsonl")))
+        self.assertEqual(self.row(pc, 30, "IMM", "*", "*")["contracts"], 35.0)       # the IMM's rows stand
+        L = []
+        rv._ev_per_contract(pc, L.append)
+        self.assertIn(f"24 of the 30 days on file (24 read this run); **6 not read** ({bad.isoformat()} to "
+                      f"{DAY.isoformat()}: RuntimeError: HTTP 503); the next run tries them again", "\n".join(L))
+        calls.clear()
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_PERCONTRACT_ACCOUNT": "1"}):
+            pc = rv.per_contract(DAY, now=self.now, get=self.reader({}, [], calls))
+        self.assertEqual((pc["account"]["on_file"], len(pc["account"]["read"]), pc["account"]["failed"]),
+                         (24, 6, {}))
+        # a day not over yet is never kept
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_PERCONTRACT_ACCOUNT": "1"}):
+            pc = rv.per_contract(DAY + timedelta(days=1), now=self.now, get=self.reader({}, [], calls))
+        self.assertEqual(pc["account"]["not_over"], [(DAY + timedelta(days=1)).isoformat()])
+        self.assertFalse(os.path.exists(os.path.join(rv.per_contract_dir(),
+                                                     f"acct_fills_{(DAY + timedelta(days=1)).isoformat()}.jsonl")))
+
+    def test_the_days_rows_replace_its_earlier_ones_in_the_csv(self):
+        p = rv.per_contract_path()
+        rv._write_rows(p, [{"day": "2026-11-01", "window": "7", "engine": "IMM", "family": "*", "category": "*",
+                            "contracts": 1}], rv.PER_CONTRACT_COLS)
+        pc = rv.per_contract(DAY, now=self.now)
+        n = len(pc["windows"]["7"]) + len(pc["windows"]["30"])
+        self.assertEqual(pc["recorded"], f"{n} rows")
+        rv.per_contract(DAY, now=self.now + 3600)
+        rows = rv._read_rows(p)
+        self.assertEqual([r["day"] for r in rows], ["2026-11-01"] + [DAY.isoformat()] * n)
+        t = next(r for r in rows if (r["day"], r["window"], r["engine"], r["family"], r["category"])
+                 == (DAY.isoformat(), "30", "IMM", "*", "*"))
+        self.assertEqual((t["from"], t["contracts"], t["c_to_date"], t["marked_at"]),
+                         ("2026-10-26", "35.0", "1.43", "2026-11-25 05:30"))
+        self.assertEqual(rv.per_contract(DAY, now=self.now, record=False).get("recorded"), None)
+
+    def test_section_0b_shows_it_after_the_plan_and_the_switch_turns_it_off(self):
+        ns = rv.sec_northstar(DAY, {})
+        self.assertEqual(ns["per_contract"]["windows"]["30"][0]["contracts"], 35.0)
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        text = "\n".join(L)
+        self.assertLess(text.index("No plan yet"), text.index("- **Per contract filled, by engine, family and Kalshi"))
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_PERCONTRACT": "0"}):
+            self.assertNotIn("per_contract", rv.sec_northstar(DAY, {}))
+        with mock.patch.object(rv, "per_contract", side_effect=ValueError("bad row")):
+            ns = rv.sec_northstar(DAY, {})
+        L = []
+        rv._ev_northstar({"northstar": ns}, L.append)
+        self.assertIn("- **Per contract filled, by engine, family and Kalshi category:** FAILED (ValueError: bad row): "
+                      "a finding of kind review.", "\n".join(L))
+
+    def test_an_account_record_reads_as_the_digest_reads_it(self):
+        r = rv._acct_row({"ts": 1796705970, "count_fp": "22.00", "yes_price_dollars": "0.8000", "fee_cost": "0.000000",
+                          "side": "no", "action": "sell", "is_taker": False, "fill_id": "x1", "order_id": "o1",
+                          "ticker": "KXHIGHLAX-26DEC07-B69.5"})
+        self.assertEqual(r, {"id": "x1", "oid": "o1", "ts": 1796705970.0, "t": "KXHIGHLAX-26DEC07-B69.5", "side": "bid",
+                             "px": 80.0, "n": 22.0, "taker": False, "fee": 0.0})
+        r = rv._acct_row({"created_time": "2026-12-08T04:59:30Z", "count": 3, "yes_price": 12, "side": "yes",
+                          "action": "sell", "trade_id": "t9", "market_ticker": "KXA-1"})
+        self.assertEqual((r["id"], r["ts"], r["t"], r["side"], r["px"], r["n"], r["fee"]),
+                         ("t9", datetime(2026, 12, 8, 4, 59, 30, tzinfo=timezone.utc).timestamp(), "KXA-1", "ask",
+                          12.0, 3.0, None))
+        self.assertIsNone(rv._acct_row({"ticker": "KXA-1", "ts": 1, "count_fp": "0.00", "yes_price_dollars": "0.5"}))
+        self.assertEqual([rv._market_value(m) for m in (
+            {"result": "no", "last_price_dollars": "0.9"}, {"status": "finalized", "settlement_value_dollars": "0.4200"},
+            {"status": "active", "last_price_dollars": "0.3100"}, {"status": "active", "last_price_dollars": "0.0000"})],
+            [(0.0, "settled"), (42.0, "settled"), (31.0, "last"), (None, "")])
 
 
 if __name__ == "__main__":

@@ -150,6 +150,29 @@ class TestBlockScore(unittest.TestCase):
         self.assertAlmostEqual(q[4], 0.5, places=6)
 
 
+class TestQuietRule(unittest.TestCase):
+    """R-261201-12 (Jack 2026-12-08: "yes build all five"): at most 1 jump per 1k market-hours
+    AND no noisier than the rest of the day, or at most half the rest of the day's."""
+
+    def test_both_bounds_or_half_the_rest(self):
+        q = ii.quiet_test
+        self.assertFalse(q(0.52, 0.07))                     # KXPERFORMROLE007 17-24 ET, 12/01: 7x the rest
+        self.assertTrue(q(0.52, 0.07, ratio_rule=False))    # ... which the old OR passed
+        self.assertTrue(q(0.5, 0.6))                        # under 1 and no noisier than the rest
+        self.assertTrue(q(1.64, 5.75))                      # KXNCAAFNEXTCOACH's night, 12/07: under half the rest
+        self.assertFalse(q(1.5, 2.0))                       # over 1 and over half the rest
+        self.assertTrue(q(0.0, 0.0))                        # no jump anywhere
+        self.assertFalse(q(0.3, 0.0))                       # jumps inside the window only
+        self.assertFalse(q(0.3, None))                      # no hours outside: only a window with none
+        self.assertTrue(q(0.0, None))
+        self.assertFalse(q(None, 1.0))
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_JUMP_RATIO": "0"}):
+            self.assertTrue(q(0.52, 0.07))                  # the kill switch: the old OR
+        self.assertAlmostEqual(ii.jump_ratio(0.52, 0.07), 7.4286, places=3)
+        self.assertIsNone(ii.jump_ratio(0.3, 0.0))
+        self.assertIsNone(ii.jump_ratio(None, 1.0))
+
+
 class TestRun(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="ideas_")
@@ -266,6 +289,83 @@ class TestRun(unittest.TestCase):
         passing = [r for r in res["night_blocks"] if r["passes"]]
         self.assertEqual(len(passing), 12)
         self.assertTrue(all(r["offered"] for r in passing))           # on the list, every one
+
+    def _only(self, specs):
+        """The pool becomes `specs` [(series, tape)], each row priced as KXGOOD's."""
+        end = ts(2026, 12, 3, 5)
+        rows = [{"series": s, "pool": 480.0, "x1": 16.0, "x3": 48.0, "x3_bar": 4, "n": 4, "end": end,
+                 "reason": "not in allowlist", "call": "WATCH", "why": "news by day", "title": s, "fam": "Other"}
+                for s, _ in specs]
+        with open(os.path.join(ii.CACHE_DIR, "api_unquoted.pkl"), "wb") as fh:
+            pickle.dump({"at": NOW - 1800, "val": {"rows": rows}}, fh)
+        with open(os.path.join(ii.CACHE_DIR, "api_gaps.pkl"), "wb") as fh:
+            pickle.dump({"at": NOW - 900, "val": {"rows": []}}, fh)
+        for s, t in specs:
+            self.tapes[s] = dict(t, series=s, at=NOW, days=45, meta={"markets": 4})
+
+    def test_a_window_noisier_than_its_day_is_a_near_miss_with_its_ratio(self):
+        """R-261201-12 (Jack 2026-12-08: "yes build all five"): KXPERFORMROLE007 17-24 ET
+        passed on 12/01 at 0.52 jumps per 1k market-hours inside its window against 0.07
+        outside, on the absolute bound alone."""
+        jr = [["KXEVE", "EV", h, 1000.0, 0.52 if h >= 17 else 0.07, 0.0, 0.0] for h in range(24)]
+        self._only([("KXEVE", {"rows": tape_rows("KXEVE", ["E1", "E2", "E3", "E4"], -1.0, -1.0), "jrows": jr})])
+        now = datetime.fromtimestamp(NOW, UTC)
+        run = lambda: ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members=set(),
+                             write=False)
+        res = run()
+        names = {(sc["series"], sc["block"]) for sc in res["ideas"]}
+        self.assertEqual(names, {("KXEVE", "00-07"), ("KXEVE", "07-12"), ("KXEVE", "12-17")})
+        eve = next(sc for sc in res["near"] if sc["block"] == "17-24")
+        self.assertTrue(eve["moved_by_ratio"] and eve["news_in_window"])
+        self.assertEqual(eve["jumps"], {"in": 0.52, "rest": 0.07, "ratio": 7.43})
+        self.assertEqual((res["quiet_moved"], res["bar"]["quiet_rule"]), (1, "and"))
+        lines = ii.summary_lines(res)
+        self.assertTrue(any("near KXEVE 17-24 ET: misses quiet" in ln and
+                            "(7.43x): the news lands in this window (quiet under the old OR)" in ln for ln in lines))
+        self.assertTrue(any("1 blocks the old OR called quiet" in ln for ln in lines))
+        # the kill switch: the old OR passes it on the absolute bound
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_JUMP_RATIO": "0"}):
+            res = run()
+        self.assertIn(("KXEVE", "17-24"), {(sc["series"], sc["block"]) for sc in res["ideas"]})
+        self.assertEqual((res["quiet_moved"], res["bar"]["quiet_rule"]), (0, "or"))
+
+    def test_day_blocks_rank_and_pass_on_the_net_after_their_familys_tax(self):
+        """R-261202-05 (Jack 2026-12-08: "yes build all five", daytime windows only): 12 of
+        12/02's 23 clean passes were Politics & approval blocks, a family whose fills gave
+        back 1.25 of its rewards."""
+        quiet = lambda s: [[s, "EV", h, 1000.0, 0.0, 0.0, 0.0] for h in range(24)]
+        self._only([(s, {"rows": tape_rows(s, ["E1", "E2", "E3", "E4"], -1.0, -1.0), "jrows": quiet(s)})
+                    for s in ("KXPOL", "KXAI")])
+        taxes = {"KXPOL": ("Politics & approval", 1.25), "KXAI": ("AI & tech", 0.03)}
+        now = datetime.fromtimestamp(NOW, UTC)
+        run = lambda **kw: ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members=set(),
+                                  write=False, **kw)
+        res = run(tax_fn=taxes.get)
+        ideas = {(sc["series"], sc["block"]): sc for sc in res["ideas"]}
+        # the politics day blocks give back more than they earn: out, each a near miss saying why
+        self.assertEqual(sorted(b for s, b in ideas if s == "KXPOL"), ["00-07"])
+        pols = [sc for sc in res["near"] if sc["series"] == "KXPOL"]
+        self.assertEqual(sorted(sc["block"] for sc in pols), ["07-12", "12-17", "17-24"])
+        self.assertTrue(all("gives back 1.25" in sc["rewards_why"] and sc["net_kept"] < 0 < sc["net"] for sc in pols))
+        self.assertEqual(res["tax_cut"], 3)
+        # a night block keeps the tape's net (it is judged on its own night record)
+        night = ideas[("KXPOL", "00-07")]
+        self.assertEqual((night["net_kept"], night["kept_basis"]), (night["net"], "tape (a night block)"))
+        # AI & tech keeps 97% of its rewards: the worse of that and the tape's net
+        ai = ideas[("KXAI", "07-12")]
+        self.assertEqual((ai["family"], ai["tax"], ai["kept_basis"]), ("AI & tech", 0.03, "tax"))
+        self.assertAlmostEqual(ai["net_kept"], min(round(ai["prize"] * 0.97, 2), ai["net"]), places=2)
+        kept = [sc["net_kept_total"] for sc in res["ideas"]]
+        self.assertEqual(kept, sorted(kept, reverse=True))           # ranked on what is kept
+        self.assertTrue(any("kept +" in ln and "(AI & tech, tax 0.03)" in ln for ln in ii.summary_lines(res)))
+        self.assertEqual(ai["not_enrolled_call"], "WATCH: news by day")
+        # the kill switch, and a run with no tax: the tape's net, as before
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_TAX_NET": "0"}):
+            self.assertIn(("KXPOL", "07-12"), {(sc["series"], sc["block"]) for sc in run(tax_fn=taxes.get)["ideas"]})
+        plain = run()
+        self.assertIn(("KXPOL", "07-12"), {(sc["series"], sc["block"]) for sc in plain["ideas"]})
+        self.assertFalse(plain["bar"]["tax_net"])
+        self.assertTrue(res["bar"]["tax_net"])
 
     def test_the_read_budget_and_a_failed_read(self):
         now = datetime.fromtimestamp(NOW, UTC)

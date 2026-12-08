@@ -86,7 +86,7 @@ import time
 import traceback
 from collections import Counter, defaultdict
 from datetime import date, datetime, time as dtime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 # Day files older than 35 days are .gz (imm_log_retention, R-261124-03): a
 # re-run for an old day finds and opens them through imm_logfiles.
@@ -2515,6 +2515,24 @@ def reason_class(reason: str) -> str:
     return "other"
 
 
+def family_tax_fn(pri: Optional[dict] = None) -> Callable[[str], Tuple[str, Optional[float]]]:
+    """series -> (family, tax): the share of its rewards the series' family gave back
+    in trading over 30 days (moat/priors.json, shrunk toward the book; the book's own
+    for a family with no prior), clamped to [-0.5, 1.5]. The counterfactual nets a
+    missed market by it, and the ideas scan a day block (R-261202-05)."""
+    if pri is None:
+        pri = _load_json(os.path.join(MOAT_DIR, "priors.json"), {}) or {}
+    book_tax = (pri.get("book") or {}).get("tax")
+    fams = pri.get("families") or {}
+
+    def fn(series: str) -> Tuple[str, Optional[float]]:
+        fam = family_of(series)[0]
+        t = ((fams.get(fam) or {}).get("prior") or {}).get("tax")
+        t = book_tax if t is None else t
+        return fam, (None if t is None else min(max(float(t), -0.5), 1.5))
+    return fn
+
+
 def realisation_factor() -> Tuple[float, str]:
     cal = _load_json(os.path.join(REVIEW_DIR, "counterfactual_calibration.json"), {}) or {}
     if _f(cal.get("n")) >= 15 and _f(cal.get("factor")) > 0:
@@ -2618,12 +2636,10 @@ def sec_counterfactual(day: date) -> dict:
     # shrunk toward the book; the book's own for a family never quoted).
     pri = _load_json(os.path.join(MOAT_DIR, "priors.json"), {}) or {}
     book_tax = ((pri.get("book") or {}).get("tax"))
+    fam_tax = family_tax_fn(pri)
 
     def tax_of(r):
-        fam = family_of(r.get("series") or series_of(r.get("event") or ""))[0]
-        t = (((pri.get("families") or {}).get(fam) or {}).get("prior") or {}).get("tax")
-        t = book_tax if t is None else t
-        return fam, (None if t is None else min(max(float(t), -0.5), 1.5))
+        return fam_tax(r.get("series") or series_of(r.get("event") or ""))
 
     gaps = _load_pickle(os.path.join(CACHE_DIR, "api_gaps.pkl")) or {}
     val = gaps.get("val") if isinstance(gaps, dict) else None
@@ -6390,6 +6406,19 @@ INPUT_FILES = ("pvd_scan.py", "pvd_waves.py", "pvd_wave_pace.py", "pvd_wave_tune
 # imported by the bot, but a change there is display or the review itself; a
 # family-rule change in imm_dashboard is registered by hand (`changes add SHA`)
 NOT_BOT_FILES = ("imm_dashboard.py", "imm_review.py", "send_imm_review.py")
+# OTHER BOTS' FILES (R-261201-11; Jack 2026-12-08: "yes build all five"). The crypto
+# fleet's own modules reach the bot's import list only through crypto_event_fair's
+# price helpers, so a commit to them alone registered as an IMM input and was read
+# against the IMM's Crypto family: on 12/01 34a220d, a74c290 and 1195c59 read LOSING
+# -$71.75 since live on a day that family took no fill. A commit whose bot files are
+# all other bots' -- these four modules, the weather bots' and the portfolio digest's
+# -- is registered skipped, "not the IMM". The wave tooling and crypto_event_fair.py
+# (the IMM's own crypto fair) stay the IMM's. IMM_REVIEW_BOT_FILTER=0 turns it off.
+OTHER_BOT_FILES = {"crypto_touch_mm.py": "the crypto fleet", "crypto_risk.py": "the crypto fleet",
+                   "crypto_updown_mm.py": "the crypto fleet", "crypto_annual_mm.py": "the crypto fleet"}
+OTHER_BOT_PREFIXES = (("high_temp_", "the weather bots"), ("low_temp_", "the weather bots"),
+                      ("lowtemp_", "the weather bots"), ("kxhigh_", "the weather bots"),
+                      ("weather_pnl", "the weather bots"), ("send_portfolio_digest", "the portfolio digest"))
 CHANGE_VERDICTS = ("worked", "hurt", "no-effect", "inconclusive", "extend")
 CHANGE_METRICS = ("net", "rew", "pnl", "fills", "cts", "rest")
 _MONEY = ("net", "rew", "pnl")
@@ -6462,6 +6491,34 @@ def change_kind(files: Iterable[str]) -> Optional[str]:
     if any(n in mods or n in INPUT_FILES for n in names):
         return "input"
     return None
+
+
+def other_bot_of(name: str) -> Optional[str]:
+    """The other bot a repo file belongs to (OTHER_BOT_FILES / OTHER_BOT_PREFIXES), else None."""
+    n = str(name).replace("\\", "/")
+    if n in OTHER_BOT_FILES:
+        return OTHER_BOT_FILES[n]
+    return next((who for p, who in OTHER_BOT_PREFIXES if n.startswith(p)), None)
+
+
+def not_the_imm(files: Iterable[str]) -> Optional[str]:
+    """Why a bot change is another bot's (R-261201-11), else None: every file that
+    makes it a change (change_kind's) is another bot's. A commit with any IMM file
+    in it -- the bot, its launcher, an input writer, a module only the IMM uses, a
+    shared one -- stays the IMM's."""
+    names = [str(f).replace("\\", "/") for f in files]
+    mods = bot_modules()
+    counted = [n for n in names if n == BOT_FILE or n in LAUNCHER_FILES or n in mods or n in INPUT_FILES]
+    if not counted:
+        return None
+    owners: Dict[str, List[str]] = {}
+    for n in counted:
+        who = other_bot_of(n)
+        if who is None:
+            return None
+        owners.setdefault(who, []).append(n)
+    return "not the IMM: " + "; ".join(f"{who}'{'' if who.endswith('s') else 's'} {', '.join(fs)}"
+                                       for who, fs in owners.items())
 
 
 def _family_aliases(series: Iterable[str]) -> Dict[str, Tuple[str, str]]:
@@ -6650,8 +6707,11 @@ def registry_state() -> Dict[str, dict]:
                     it["horizon"] = REGISTRY_EXTEND_DAYS
             elif op == "skip":
                 it["skipped"] = str(ev.get("note") or "skipped")
+                if ev.get("other_bot"):         # R-261201-11: another bot's commit, skipped on registering
+                    it["other_bot"] = True
             elif op == "unskip":
                 it.pop("skipped", None)
+                it.pop("other_bot", None)
     return st
 
 
@@ -7313,7 +7373,8 @@ def registry_sync(day: date, now: Optional[float] = None) -> dict:
             reg.append(c)
     aliases = _family_aliases(_recent_series(day)) if reg else {}
     used = set(st)
-    new = []
+    new, other = [], []
+    bot_filter = os.environ.get("IMM_REVIEW_BOT_FILTER", "1") != "0"
     for c in sorted(reg, key=lambda c: c["ct"]):
         key = c["full"][:7] if c["full"][:7] not in used else c["full"][:10]
         used.add(key)
@@ -7322,6 +7383,11 @@ def registry_sync(day: date, now: Optional[float] = None) -> dict:
                          "ids": subject_ids(c["subject"]), "scope": infer_scope(c["subject"], c["body"], aliases),
                          "registered": day.isoformat()})
         new.append(key)
+        # another bot's commit (R-261201-11): registered, then skipped -- no readout, no since-live row
+        why = not_the_imm(c["files"]) if bot_filter else None
+        if why:
+            registry_append({"op": "skip", "key": key, "by": "registry", "other_bot": True, "note": why[:300]})
+            other.append(key)
     st = registry_state()
     runs = bot_runs(since)
     pending = [it for it in st.values() if it.get("full") and not it.get("live_at") and not it.get("skipped")]
@@ -7358,7 +7424,7 @@ def registry_sync(day: date, now: Optional[float] = None) -> dict:
                              "note": f"measured with launcher commit {lk} (the same bot run)"})
         new.append(e["key"])
         n_env += 1
-    return {"first": first, "registered": new, "env": n_env, "resolved": resolved,
+    return {"first": first, "registered": new, "env": n_env, "resolved": resolved, "other_bots": other,
             "commits_read": len(commits), "runs_read": len(runs), "since": et_str(since, "%Y-%m-%d")}
 
 
@@ -7572,8 +7638,12 @@ def sec_registry(day: date, now: Optional[float] = None) -> dict:
             sl = since_live(day, st, live, universe, we)
         except Exception as e_:      # never cost the registry section its readouts
             sl = {"error": f"{type(e_).__name__}: {e_}"}
-    went = sorted((it for it in st.values() if it.get("live_at") and s <= it["live_at"] < e),
-                  key=lambda it: it["live_at"])
+    went_all = sorted((it for it in st.values() if it.get("live_at") and s <= it["live_at"] < e),
+                      key=lambda it: it["live_at"])
+    # another bot's commits (R-261201-11) are listed apart: nothing in them to scope or judge
+    went = [it for it in went_all if not it.get("other_bot")]
+    went_other = [{"key": it["key"], "at": et_str(it["live_at"]), "subject": it.get("subject"),
+                   "why": it.get("skipped")} for it in went_all if it.get("other_bot")]
     went_rows = [{"key": it["key"], "at": et_str(it["live_at"]), "kind": it.get("kind"),
                   "scope": scope_label(it.get("scope")), "scope_by": it.get("scope_by"),
                   "basis": (it.get("scope") or {}).get("basis"), "subject": it.get("subject"),
@@ -7586,7 +7656,7 @@ def sec_registry(day: date, now: Optional[float] = None) -> dict:
     for k in window:
         nxt[(_split_day(live[k]) + timedelta(days=_horizon(live[k]))).isoformat()] += 1
     return {"sync": sync, "board": registry_board(registry_state()),
-            "went_live": went_rows[:40], "n_went_live": len(went_rows),
+            "went_live": went_rows[:40], "n_went_live": len(went_rows), "went_live_other": went_other[:20],
             "readouts": readouts[:REGISTRY_SHOW], "n_readouts": len(readouts),
             # one call per cluster: a readout of the same money as another is listed, not counted
             "readout_calls": dict(Counter(r["call"] for r in readouts if not r.get("same_money_as"))),
@@ -9963,6 +10033,10 @@ def sec_northstar(day: date, ev: dict) -> dict:
     # incidents (moat/incidents.json); IMM_REVIEW_TAX_SPLIT=0 turns it off
     if os.environ.get("IMM_REVIEW_TAX_SPLIT", "1") != "0":
         out["tax"] = _section("tax_split", tax_split, day)
+    # trading cents a contract filled by engine, family and Kalshi category, and the day's
+    # rows in moat/per_contract.csv (R-261207-14); IMM_REVIEW_PERCONTRACT=0 turns it off
+    if os.environ.get("IMM_REVIEW_PERCONTRACT", "1") != "0":
+        out["per_contract"] = _section("per_contract", per_contract, day)
     # the system today: what the flags, the failed sections, the scheduled tasks and git say
     fl = (ev.get("flags") or {}).get("flags") or []
     sy = ev.get("system") or {}
@@ -10737,6 +10811,359 @@ def pool_share_append(day: date, ps: dict) -> str:
     return "appended"
 
 
+# ---------------------------------------------------------------------------
+# 0b. Per contract filled, by engine, family and Kalshi category (R-261207-14)
+# ---------------------------------------------------------------------------
+# Jack 2026-12-08: "yes build all five". The edge workstream's first measurement: the
+# trading result per contract filled, never the rewards. The IMM's rows come from its
+# own fills sink, marked at 5 minutes and 4 hours (the dashboard's mark-out cache, as
+# section 3b reads it) and to date (the settlement, else the bot's held mark, else the
+# market record: imm_quoted_windows.now_values). The crypto fleet's, the weather bots'
+# and the account's other fills come from the account itself, read-only, as the 07:00 ET
+# portfolio digest reads them (GET /portfolio/fills): each whole ET day is read once and
+# kept under moat/per_contract/, and each market is marked at its settlement or Kalshi's
+# last trade (GET /markets?tickers=; a settled value is kept in settled.json and never
+# read again). An account fill whose id is in the IMM's sink is the IMM's (12/07: all
+# 151 of the sink's fills matched). The 5 min and 4 h marks are the IMM's only.
+# IMM_REVIEW_PERCONTRACT=0 turns it off; IMM_REVIEW_PERCONTRACT_ACCOUNT=0 keeps the
+# IMM's rows and reads nothing from Kalshi.
+PER_CONTRACT_WINDOWS = (7, 30)
+PC_ENGINES = ("IMM", "Crypto", "Weather", "Other")       # the 07:00 ET digest's bots
+PC_CRYPTO_ASSETS = ("BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE", "ZEC")   # send_portfolio_digest's
+PC_WEATHER_PREFIXES = ("KXHIGH", "KXLOWT", "KXTEMP")                             # its WEATHER_PREFIXES
+PC_PAGES = 100           # 200 fills a page: a day past 20,000 fills is not kept (read again next run)
+PC_MARKET_READS = 400    # /markets reads a run, 50 tickers each; past it the rest stay unmarked
+PC_ROWS = 30             # the IMM's rows in the table; the CSV keeps every row
+PC_BUSY = 6              # the flip line: the IMM's 6 busiest categories over the long window...
+PC_FLIP = 3              # ...and the 3 of them closest to zero or past it
+PER_CONTRACT_COLS = ["day", "window", "from", "engine", "family", "category", "fills", "contracts",
+                     "m5_cts", "c_m5", "m4_cts", "c_m4", "val_cts", "c_to_date", "usd_to_date",
+                     "fee_cts", "c_fee", "marked_at"]
+
+
+def per_contract_dir() -> str:
+    return os.path.join(MOAT_DIR, "per_contract")
+
+
+def per_contract_path() -> str:
+    return os.path.join(MOAT_DIR, "per_contract.csv")
+
+
+def _pc_num(v) -> Optional[float]:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def pc_engine(series: str) -> str:
+    """The engine of an account fill that is not the IMM's, by the 07:00 ET
+    digest's rule (send_portfolio_digest.bot_of_event)."""
+    if any(series.startswith("KX" + a) for a in PC_CRYPTO_ASSETS):
+        return "Crypto"
+    if series.startswith(PC_WEATHER_PREFIXES):
+        return "Weather"
+    return "Other"
+
+
+def _kalshi_get(path: str, params: dict) -> Any:
+    """One read-only GET through kalshi_reads (signed first, paced): the
+    scoreboard's account reads, the review's only signed ones."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from kalshi_reads import kalshi_get
+    return kalshi_get(path, params)
+
+
+def _acct_row(f: dict) -> Optional[dict]:
+    """A /portfolio/fills record as the scoreboard keeps it: our book side (bid:
+    long YES), the YES price in cents, contracts, Kalshi's fee in dollars."""
+    t = f.get("ticker") or f.get("market_ticker")
+    ts = _pc_num(f.get("ts"))
+    if ts is None:
+        ts = _ts_of(f.get("created_time"))
+    n = _pc_num(f.get("count_fp"))
+    n = _pc_num(f.get("count")) if n is None else n
+    px = _pc_num(f.get("yes_price_dollars"))
+    px = _pc_num(f.get("yes_price")) if px is None else px * 100.0
+    if not t or ts is None or not n or px is None:
+        return None
+    sa = (f.get("side"), f.get("action"))
+    return {"id": f.get("fill_id") or f.get("trade_id"), "oid": f.get("order_id"), "ts": ts, "t": t,
+            "side": "bid" if sa in (("yes", "buy"), ("no", "sell")) else "ask", "px": round(px, 4), "n": n,
+            "taker": bool(f.get("is_taker")), "fee": _pc_num(f.get("fee_cost"))}
+
+
+def _acct_read_day(d: date, get) -> List[dict]:
+    """Every account fill on ET day d, every page; raises on a failed page or
+    past PC_PAGES pages."""
+    s, e = et_bounds(d)
+    raw, cursor = [], None
+    for _ in range(PC_PAGES):
+        p = {"min_ts": int(s), "max_ts": int(e), "limit": 200}
+        if cursor:
+            p["cursor"] = cursor
+        js = get("/portfolio/fills", p) or {}
+        raw += js.get("fills") or []
+        cursor = js.get("cursor") or None
+        if not cursor:
+            break
+    else:
+        raise RuntimeError(f"over {PC_PAGES} pages")
+    out, seen = [], set()
+    for f in raw:
+        r = _acct_row(f)
+        if r is None or not (s <= r["ts"] < e) or (r["id"] and r["id"] in seen):
+            continue
+        seen.add(r["id"])
+        out.append(r)
+    return out
+
+
+def acct_fills(days: List[date], get=None, now: Optional[float] = None) -> dict:
+    """The account's fills on each ET day given: from moat/per_contract/ when
+    kept, else read once (read-only) and kept, whole days only. After a failed
+    read the run tries no more days (the next run picks them up).
+    {"days": {iso: [rows]}, "read": [iso], "on_file": n, "failed": {iso: why},
+    "not_over": [iso]}."""
+    get = get or _kalshi_get
+    now = time.time() if now is None else float(now)
+    today = datetime.fromtimestamp(now, ET).date()
+    base = per_contract_dir()
+    res: dict = {"days": {}, "read": [], "on_file": 0, "failed": {}, "not_over": []}
+    for d in days:
+        iso = d.isoformat()
+        path = os.path.join(base, f"acct_fills_{iso}.jsonl")
+        if os.path.exists(path):
+            res["days"][iso] = list(_iter_jsonl(path))
+            res["on_file"] += 1
+            continue
+        if d >= today:
+            res["not_over"].append(iso)
+            continue
+        if res["failed"]:
+            res["failed"][iso] = "not tried after an earlier day's read failed"
+            continue
+        try:
+            rows = _acct_read_day(d, get)
+        except Exception as e:
+            res["failed"][iso] = f"{type(e).__name__}: {e}"[:200]
+            continue
+        _write_text(path, "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
+        res["days"][iso] = rows
+        res["read"].append(iso)
+    return res
+
+
+def _market_value(m: dict) -> Tuple[Optional[float], str]:
+    """(YES value in cents, "settled" | "last") of a /markets record: its result
+    or settlement value once settled, else Kalshi's last trade."""
+    res = str(m.get("result") or "").lower()
+    if res in ("yes", "no"):
+        return (100.0 if res == "yes" else 0.0), "settled"
+    sv = _pc_num(m.get("settlement_value_dollars"))
+    if sv is not None and str(m.get("status") or "").lower() in ("settled", "finalized"):
+        return sv * 100.0, "settled"
+    lp = _pc_num(m.get("last_price_dollars"))
+    if lp is not None and lp > 0:
+        return lp * 100.0, "last"
+    return None, ""
+
+
+def acct_marks(tickers: Iterable[str], get=None) -> Tuple[Dict[str, Tuple[float, str]], dict]:
+    """{ticker: (YES value in cents, "settled" | "last")}: a settled value from
+    moat/per_contract/settled.json, else one /markets read per 50 tickers (at
+    most PC_MARKET_READS; two failed reads in a row end the reads)."""
+    get = get or _kalshi_get
+    path = os.path.join(per_contract_dir(), "settled.json")
+    settled = _load_json(path, {}) or {}
+    settled = settled if isinstance(settled, dict) else {}
+    want = sorted(set(tickers))
+    out = {t: (float(settled[t]), "settled") for t in want if _pc_num(settled.get(t)) is not None}
+    need = [t for t in want if t not in out]
+    info: dict = {"kept": len(out), "asked": len(need), "reads": 0, "unread": 0, "settled_new": 0}
+    fails = 0
+    for i in range(0, len(need), 50):
+        chunk = need[i:i + 50]
+        if info["reads"] >= PC_MARKET_READS or fails >= 2:
+            info["unread"] += len(need) - i
+            info.setdefault("error", f"stopped after {PC_MARKET_READS} reads")
+            break
+        info["reads"] += 1
+        try:
+            js = get("/markets", {"tickers": ",".join(chunk), "limit": len(chunk)}) or {}
+        except Exception as e:
+            fails += 1
+            info["unread"] += len(chunk)
+            info["error"] = f"{type(e).__name__}: {e}"[:200]
+            continue
+        fails = 0
+        mine = set(chunk)
+        for m in js.get("markets") or []:
+            t = m.get("ticker")
+            v, src = _market_value(m) if t in mine else (None, "")
+            if v is None:
+                continue
+            out[t] = (round(v, 4), src)
+            if src == "settled":
+                settled[t] = round(v, 4)
+                info["settled_new"] += 1
+    if info["settled_new"]:
+        _write_json(path, settled)
+    return out, info
+
+
+def _series_categories(series: Iterable[str]) -> Dict[str, str]:
+    """series -> Kalshi's category: the dashboard's series cache
+    (series_meta.json), else the bot's scan_series_meta (imm_state.json)."""
+    want = set(series)
+    sm = ((_load_json(os.path.join(CACHE_DIR, "series_meta.json"), {}) or {}).get("series") or {})
+    out = {s: str(((sm.get(s) or {}) if isinstance(sm.get(s), dict) else {}).get("c") or "") for s in want}
+    miss = [s for s, c in out.items() if not c]
+    if miss:
+        meta = ((_load_json(os.path.join(STATUS_DIR, "imm_state.json"), {}) or {}).get("scan_series_meta") or {})
+        for s in miss:
+            r = meta.get(s)
+            if isinstance(r, dict) and r.get("category"):
+                out[s] = str(r["category"])
+    return {s: c for s, c in out.items() if c}
+
+
+def per_contract(day: date, now: Optional[float] = None, get=None, record: bool = True) -> dict:
+    """Section 0b's per-contract scoreboard: every fill over the longest
+    window to the review day, by engine, family and Kalshi category, in cents a
+    contract d x (mark - price), d = +1 for a bid, -1 for an ask; rows for each
+    window in PER_CONTRACT_WINDOWS, with each engine's total ("*", "*") and the
+    engine's categories ("*", category). With record, the day's rows replace any
+    earlier ones in moat/per_contract.csv."""
+    import imm_quoted_windows as qw
+    now = time.time() if now is None else float(now)
+    wl = max(PER_CONTRACT_WINDOWS)
+    lo = day - timedelta(days=wl - 1)
+    t0, t1 = et_bounds(lo)[0], et_bounds(day)[1]
+    out: dict = {"from": lo.isoformat(), "to": day.isoformat(), "windows_days": list(PER_CONTRACT_WINDOWS),
+                 "marked_at": now,
+                 "basis": "MEASURED: trading only, before fees; the IMM from its fills sink (5 min and 4 h from the "
+                          "dashboard's mark-out cache, to date at the settlement, the bot's held mark or the market "
+                          "record), the account's other fills from Kalshi (to date at the settlement or the last trade)"}
+    fills = qw.load_fills(STATUS_DIR, t0, t1)
+    held, _at = qw.latest_held_marks(STATUS_DIR, now)
+    vals = qw.now_values({f["t"] for f in fills}, qw.load_settlements(STATUS_DIR, t0, max(t1, now)), held,
+                         _markets_meta())
+    mkh = _load_json(os.path.join(CACHE_DIR, "markouts_h.json"), {}) or {}
+    recs: List[dict] = []
+    for f in fills:
+        mk = mkh.get(f["id"]) or {}
+        v = vals.get(f["t"])
+        recs.append({"e": "IMM", "id": f["id"], "s": f["s"], "ts": f["ts"], "d": 1.0 if f["side"] == "bid" else -1.0,
+                     "px": f["px"], "n": f["n"], "v": v[0] if v else None,
+                     "m5": _pc_num(mk["m5"][0]) if mk.get("m5") else None,
+                     "m4": _pc_num(mk["m4"][0]) if mk.get("m4") else None, "fee": None})
+    if os.environ.get("IMM_REVIEW_PERCONTRACT_ACCOUNT", "1") != "0":
+        acct = acct_fills([lo + timedelta(days=i) for i in range(wl)], get=get, now=now)
+        imm_ids = {f["id"] for f in fills}
+        fee_of: Dict[str, Optional[float]] = {}
+        others: List[dict] = []
+        for rows in acct["days"].values():
+            for r in rows:
+                if r.get("id") in imm_ids:
+                    fee_of[r["id"]] = _pc_num(r.get("fee"))
+                else:
+                    others.append(r)
+        # the IMM's sink fills on the days the account covers that the account lacks: a
+        # count over zero means the sink and the account disagree (a finding of kind data)
+        have = set(acct["days"])
+        lacking = sum(1 for f in fills if f["id"] not in fee_of and et_str(f["ts"], "%Y-%m-%d") in have)
+        marks, minfo = acct_marks({r["t"] for r in others}, get=get) if others else ({}, {"asked": 0})
+        for r in others:
+            s = series_of(r["t"])
+            v = marks.get(r["t"])
+            recs.append({"e": pc_engine(s), "id": r.get("id"), "s": s, "ts": _f(r.get("ts")),
+                         "d": 1.0 if r.get("side") == "bid" else -1.0, "px": _f(r.get("px")), "n": _f(r.get("n")),
+                         "v": v[0] if v else None, "m5": None, "m4": None, "fee": _pc_num(r.get("fee"))})
+        for x in recs:
+            if x["e"] == "IMM":
+                x["fee"] = fee_of.get(x["id"])
+        out["account"] = {"days": wl, "on_file": acct["on_file"], "read": acct["read"], "failed": acct["failed"],
+                          "not_over": acct["not_over"], "days_covered": len(acct["days"]),
+                          "imm_matched": len(fee_of), "imm_lacking": lacking, "others": len(others),
+                          "marks": minfo,
+                          "unmarked_cts": round(sum(_f(r.get("n")) for r in others if r["t"] not in marks), 1)}
+    else:
+        out["account"] = {"off": True}
+    cats = _series_categories({x["s"] for x in recs})
+
+    def acc() -> dict:
+        return {"fills": 0, "cts": 0.0, "m5": 0.0, "m5_cts": 0.0, "m4": 0.0, "m4_cts": 0.0, "usd": 0.0,
+                "val_cts": 0.0, "fee": 0.0, "fee_cts": 0.0}
+
+    windows: Dict[str, List[dict]] = {}
+    for w in PER_CONTRACT_WINDOWS:
+        ws = et_bounds(day - timedelta(days=w - 1))[0]
+        groups: Dict[Tuple[str, str, str], dict] = defaultdict(acc)
+        for x in recs:
+            if x["ts"] < ws:
+                continue
+            fam, cat = family_of(x["s"])[0], cats.get(x["s"]) or "?"
+            for key in ((x["e"], fam, cat), (x["e"], "*", "*"), (x["e"], "*", cat)):
+                g = groups[key]
+                g["fills"] += 1
+                g["cts"] += x["n"]
+                if x["v"] is not None:
+                    g["usd"] += x["d"] * (x["v"] - x["px"]) * x["n"] / 100.0
+                    g["val_cts"] += x["n"]
+                for k in ("m5", "m4"):
+                    if x[k] is not None:
+                        g[k] += x["d"] * (x[k] - x["px"]) * x["n"] / 100.0
+                        g[k + "_cts"] += x["n"]
+                if x["fee"] is not None:
+                    g["fee"] += x["fee"]
+                    g["fee_cts"] += x["n"]
+        rows = []
+        for (e, fam, cat), g in groups.items():
+            rows.append({"engine": e, "family": fam, "category": cat, "fills": g["fills"],
+                         "contracts": round(g["cts"], 1), "m5_cts": round(g["m5_cts"], 1), "c_m5": cpc(g["m5"], g["m5_cts"]),
+                         "m4_cts": round(g["m4_cts"], 1), "c_m4": cpc(g["m4"], g["m4_cts"]),
+                         "val_cts": round(g["val_cts"], 1), "c_to_date": cpc(g["usd"], g["val_cts"]),
+                         "usd_to_date": round(g["usd"], 2), "fee_cts": round(g["fee_cts"], 1),
+                         "c_fee": cpc(g["fee"], g["fee_cts"])})
+        rows.sort(key=lambda r: (PC_ENGINES.index(r["engine"]) if r["engine"] in PC_ENGINES else 9,
+                                 r["family"] != "*", r["category"] != "*", -r["contracts"], r["family"], r["category"]))
+        windows[str(w)] = rows
+    out["windows"] = windows
+    imm_cats = [r for r in windows[str(wl)] if r["engine"] == "IMM" and r["family"] == "*" and r["category"] != "*"]
+    busy = sorted(imm_cats, key=lambda r: -r["contracts"])[:PC_BUSY]
+    short = {r["category"]: r for r in windows[str(min(PER_CONTRACT_WINDOWS))]
+             if r["engine"] == "IMM" and r["family"] == "*" and r["category"] != "*"}
+    flip = sorted((r for r in busy if r["c_to_date"] is not None), key=lambda r: -r["c_to_date"])[:PC_FLIP]
+    out["flip"] = [{"category": r["category"], "contracts": r["contracts"], "c_to_date": r["c_to_date"],
+                    "c_short": (short.get(r["category"]) or {}).get("c_to_date")} for r in flip]
+    out["busy"] = [r["category"] for r in busy]
+    if record:
+        try:
+            out["recorded"] = per_contract_record(day, out)
+        except OSError as e:
+            out["recorded"] = f"failed: {type(e).__name__}: {e}"
+    return out
+
+
+def per_contract_record(day: date, pc: dict) -> str:
+    """The review day's rows in moat/per_contract.csv, a row per window, engine,
+    family and category: they replace the day's earlier rows (a re-run marks
+    again to date) and leave every other day's. Returns "N rows"."""
+    path = per_contract_path()
+    iso = day.isoformat()
+    keep = [r for r in _read_rows(path) if r.get("day") != iso]
+    at = et_str(pc.get("marked_at"), "%Y-%m-%d %H:%M")
+    new = []
+    for w, rows in (pc.get("windows") or {}).items():
+        frm = (day - timedelta(days=int(w) - 1)).isoformat()
+        new += [dict(r, day=iso, window=w, marked_at=at, **{"from": frm}) for r in rows]
+    _write_rows(path, sorted(keep + new, key=lambda r: str(r.get("day") or "")), PER_CONTRACT_COLS)
+    return f"{len(new)} rows"
+
+
 def _usd(v, signed: bool = True) -> str:
     """Whole dollars: +$415, -$461; $875 unsigned; n/a for None."""
     if v is None:
@@ -10845,6 +11272,98 @@ def _ev_pool_share(ps: Optional[dict], a) -> None:
       f"share **{pct(now.get('share'))}**; {span} earlier ({pr.get('from')} to {pr.get('to')}) "
       f"{pct(pr.get('share'))} of {_usd(pr.get('pool_usd'), False)}/day"
       + ("; " + "; ".join(notes) if notes else "") + ". A row a day in moat/pool_share.csv.")
+
+
+def _pc_usd(v) -> str:
+    """Dollars to date: cents under $100 (+$0.50), whole dollars past it."""
+    if v is None:
+        return "n/a"
+    x = _f(v)
+    sign = "+" if x > 0 else "-" if x < 0 else ""
+    return sign + (f"${abs(x):,.2f}" if abs(x) < 100 else f"${abs(x):,.0f}")
+
+
+def _ev_per_contract(pc: Optional[dict], a) -> None:
+    """Section 0b's per-contract scoreboard (per_contract): each engine's cents a
+    contract, the IMM's busiest categories closest to the flip, and the rows."""
+    if not pc:
+        return
+    head = "- **Per contract filled, by engine, family and Kalshi category"
+    if pc.get("error"):
+        a(f"{head}:** FAILED ({pc['error']}): a finding of kind review.")
+        return
+    ws = pc.get("windows") or {}
+    wl, wsh = max(PER_CONTRACT_WINDOWS), min(PER_CONTRACT_WINDOWS)
+    L, S = ws.get(str(wl)) or [], ws.get(str(wsh)) or []
+
+    def tot(rows: List[dict]) -> Dict[str, dict]:
+        return {r["engine"]: r for r in rows if r["family"] == "*" and r["category"] == "*"}
+
+    tl, tsh = tot(L), tot(S)
+    parts = []
+    for e in PC_ENGINES:
+        t = tl.get(e)
+        if not t:
+            continue
+        s = tsh.get(e) or {}
+        txt = f"{e} {_f(t['contracts']):,.0f} contracts **{_c(t['c_to_date'])}** to date"
+        if e == "IMM":
+            txt += f" (5 min {_c(t['c_m5'])}, 4 h {_c(t['c_m4'])})"
+        txt += f", {_pc_usd(t['usd_to_date'])}; {wsh} days {_c(s.get('c_to_date'))} on {_f(s.get('contracts')):,.0f}"
+        if t.get("c_fee") is not None:
+            txt += f"; Kalshi's fees {_f(t['c_fee']):.2f}c a contract on the {_f(t['fee_cts']):,.0f} read"
+        parts.append(txt)
+    a(f"{head} [M]** (trading only, before fees; {wl} days, {pc.get('from')} to {pc.get('to')}, marked "
+      f"{et_str(pc.get('marked_at'), '%m-%d %H:%M')} ET): " + ("; ".join(parts) or "no fill in the window") + ".")
+    ac = pc.get("account") or {}
+    if ac.get("off"):
+        a("  - The account's other fills: not read (IMM_REVIEW_PERCONTRACT_ACCOUNT=0); the IMM's rows only.")
+    elif ac:
+        bits = [f"{ac.get('days_covered')} of the {ac.get('days')} days on file ({len(ac.get('read') or [])} read "
+                "this run)"]
+        fd = sorted(ac.get("failed") or {})
+        if fd:
+            bits.append(f"**{len(fd)} not read** ({fd[0]}" + (f" to {fd[-1]}" if len(fd) > 1 else "")
+                        + f": {ac['failed'][fd[0]]}); the next run tries them again")
+        if ac.get("not_over"):
+            bits.append(f"{', '.join(ac['not_over'])} not over yet, so not read")
+        bits.append(f"{ac.get('imm_matched')} of the account's fills were the IMM's by fill id")
+        if ac.get("imm_lacking"):
+            bits.append(f"**{ac['imm_lacking']} of the IMM's sink fills on those days are not among the account's**: "
+                        "a finding of kind data")
+        mk = ac.get("marks") or {}
+        if ac.get("unmarked_cts"):
+            bits.append(f"{_f(ac['unmarked_cts']):,.0f} contracts with no mark"
+                        + (f" ({mk['error']})" if mk.get("error") else ""))
+        a("  - The account's other fills [M] (read-only, as the 07:00 ET digest reads them; to date at the "
+          "settlement or Kalshi's last trade; no 5 min or 4 h marks): " + "; ".join(bits) + ".")
+    fl = pc.get("flip") or []
+    if fl:
+        a(f"  - **Closest to the flip** (of the IMM's {len(pc.get('busy') or [])} busiest categories over {wl} days, "
+          f"the {len(fl)} with the most cents a contract to date): " + "; ".join(
+              f"{x['category']} {_c(x['c_to_date'])} on {_f(x['contracts']):,.0f} contracts ({wsh} days "
+              f"{_c(x.get('c_short'))})" + (" **past zero**" if _f(x["c_to_date"]) > 0 else "") for x in fl) + ".")
+    imm = sorted((r for r in L if r["engine"] == "IMM" and r["family"] != "*"), key=lambda r: -r["contracts"])
+    rest = [r for r in L if r["engine"] != "IMM" and r["family"] != "*"]
+    shown = imm[:PC_ROWS] + rest
+    if shown:
+        sm = {(r["engine"], r["family"], r["category"]): r for r in S}
+        a("")
+        a(f"| engine | family | category | contracts {wl}d | 5 min | 4 h | to date | $ to date | contracts {wsh}d "
+          f"| to date {wsh}d |")
+        a("|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
+        for r in shown:
+            s = sm.get((r["engine"], r["family"], r["category"])) or {}
+            im = r["engine"] == "IMM"
+            a(f"| {r['engine']} | {_cell(r['family'], 30)} | {_cell(r['category'], 30)} | {_f(r['contracts']):,.0f} | "
+              f"{_c(r['c_m5']) if im else '-'} | {_c(r['c_m4']) if im else '-'} | {_c(r['c_to_date'])} | "
+              f"{_pc_usd(r['usd_to_date'])} | {_f(s.get('contracts')):,.0f} | {_c(s.get('c_to_date'))} |")
+        a("")
+        if len(imm) > PC_ROWS:
+            a(f"{len(imm) - PC_ROWS} more IMM rows in moat/per_contract.csv.")
+    rec = str(pc.get("recorded") or "")
+    if rec.startswith("failed"):
+        a(f"**moat/per_contract.csv not written** ({rec}): a finding of kind review.")
 
 
 def _ev_northstar(ev: dict, a) -> None:
@@ -10981,6 +11500,7 @@ def _ev_northstar(ev: dict, a) -> None:
               f"{w.get('done')}/{w.get('total')} | {nxt} |")
         for p_ in pl.get("principles") or []:
             a(f"- Principle: {p_}")
+    _ev_per_contract(ns.get("per_contract"), a)
     st = ns.get("steps") or {}
     if st:
         a("")
@@ -11925,7 +12445,11 @@ IDEA_KEEP = ("block", "series", "title", "fam", "source", "why_not_quoted", "cal
              "windows_left", "hours_left", "per_market_day", "window_accrual", "trading", "net", "net_total",
              "contracts_day", "fills_day", "markout", "events", "settled_events", "thin", "jumps", "p", "q",
              "confident", "zero_code", "period_end", "tape_at", "own", "veto", "pool", "x3", "x3_bar", "n", "bar",
-             "stop", "stopped", "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day")
+             "stop", "stopped",
+             # R-261202-05 / R-261201-12 (2026-12-08)
+             "family", "tax", "net_kept", "net_kept_total", "kept_basis", "rewards_why", "not_enrolled_call",
+             "news_in_window", "moved_by_ratio",
+             "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day")
 
 
 def sec_ideas(day: date) -> dict:
@@ -11944,7 +12468,7 @@ def sec_ideas(day: date) -> dict:
     hourly = ensure_hourly(day)
     # the review's own dirs and grouping, so a configured run (the tests) stays inside them
     res = imm_ideas.run(day, status_dir=STATUS_DIR, cache_dir=CACHE_DIR, review_dir=REVIEW_DIR,
-                        family_fn=family_of)
+                        family_fn=family_of, tax_fn=family_tax_fn())
     slim = lambda xs: [{k: sc.get(k) for k in IDEA_KEEP} for sc in xs or []]
     open_ideas = []
     try:
@@ -11958,6 +12482,7 @@ def sec_ideas(day: date) -> dict:
             "near": slim(res.get("near")), "untested": res.get("untested") or [], "reads": res.get("reads") or {},
             "stops": res.get("stops") or {}, "pickoffs": res.get("pickoffs") or {},
             "series_scored": res.get("series_scored"), "blocks_tested": res.get("blocks_tested"),
+            "quiet_moved": res.get("quiet_moved"), "tax_cut": res.get("tax_cut"),
             "with_p": res.get("with_p"), "inputs": res.get("inputs") or {}, "bar": res.get("bar") or {},
             "lines": imm_ideas.summary_lines(res), "open_ideas": open_ideas,
             "quoted": res.get("quoted") or {}, "hourly": hourly}
@@ -11978,8 +12503,16 @@ def render_ideas(idx: dict, a) -> None:
       f"hours left before the program ends: an upper bound, the bot's floor check decides per market); trading "
       f"MODELLED from the tape's makers at the worst of +24h / end / settled less {_f(b.get('bot_worse_c')):g}c, "
       f"at {_f(b.get('fill_share')):g}x the modelled share; quiet = 15c+ jumps <= {_f(b.get('quiet_abs')):g} per "
-      f"1k market-hours or <= {_f(b.get('quiet_rel')):g}x the rest of the day; >= "
-      f"{int(_f(b.get('min_contracts')))} window contracts; q = BH across every block tested.")
+      + (f"1k market-hours AND no more than the rest of the day's, or <= {_f(b.get('quiet_rel')):g}x the rest's "
+         f"(R-261201-12; 'x' is the window's rate over the rest's, {_f(b.get('news_ratio'), 2):g}x+ = the news "
+         "lands in it)"
+         if b.get("quiet_rule") == "and" else
+         f"1k market-hours or <= {_f(b.get('quiet_rel')):g}x the rest of the day"
+         + (" (the old OR: IMM_IDEAS_JUMP_RATIO=0)" if b.get("quiet_rule") == "or" else ""))
+      + f"; >= {int(_f(b.get('min_contracts')))} window contracts; q = BH across every block tested. "
+      + ("A DAY block ranks, and passes the rewards check, on 'kept': the worse of rewards x (1 - its family's "
+         "measured 30-day trading tax, MEASURED) and the tape's net (R-261202-05); a night block keeps the tape's "
+         "net." if b.get("tax_net") else "Blocks rank on the tape's net (no family tax netting)."))
     for ln in idx.get("lines") or []:
         a(ln)
     st = idx.get("stops") or {}
@@ -11995,9 +12528,9 @@ def render_ideas(idx: dict, a) -> None:
         if not xs:
             return
         a(f"\n{title}:")
-        a(f"| series | block ET | net/window | windows left | rewards | trading | worst c/ct | settled c/ct | "
-          f"events | jumps in/rest | q | stopped | {last} |")
-        a("|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---|")
+        a(f"| series | block ET | kept/window | net/window (tape) | windows left | rewards | trading | family (tax) | "
+          f"worst c/ct | settled c/ct | events | jumps in/rest (x) | q | scan call | stopped | {last} |")
+        a("|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---|---:|---|---|---|")
         for sc in xs:
             mk = sc.get("markout") or {}
             j = sc.get("jumps") or {}
@@ -12007,10 +12540,24 @@ def render_ideas(idx: dict, a) -> None:
             po = imm_ideas.pickoff_text(sc)       # R-261129-06: its 3-day pick-offs and 7-day 5-minute mark-out
             if po:
                 tail = f"{tail}; {po}" if tail else po
-            a(f"| {sc.get('series')} | {sc.get('block')} | {_f(sc.get('net')):+.2f} | {sc.get('windows_left')} | "
-              f"{_f(sc.get('prize')):.2f} | {_f(sc.get('trading')):+.2f} | {mk.get('worst')} | {mk.get('settled')} | "
-              f"{sc.get('events')}{' THIN' if sc.get('thin') else ''} | {j.get('in')}/{j.get('rest')} | "
-              f"{sc.get('q')} | {_cell(sc.get('stop') or '', 160)} | {tail} |")
+            if last != "veto" and sc.get("veto"):
+                tail = f"{tail}; VETOED: {sc['veto']}"
+            miss = imm_ideas.miss_text(sc).lstrip("; ")
+            if miss and last != "veto":
+                tail = f"{tail}; {miss}"
+            ratio = j.get("ratio")
+            jx = f"{j.get('in')}/{j.get('rest')}" + (f" ({ratio:g}x)" if ratio is not None else "")
+            kept = sc.get("net_kept")
+            kept_txt = "" if kept is None else f"{_f(kept):+.2f}" + (" (tax)" if sc.get("kept_basis") == "tax" else "")
+            tx = sc.get("tax")
+            fam = _cell(sc.get("family") or sc.get("fam") or "", 30) + ("" if tx is None else f" ({tx})")
+            a(f"| {sc.get('series')} | {sc.get('block')} | {kept_txt} | "
+              f"{_f(sc.get('net')):+.2f} | {sc.get('windows_left')} | "
+              f"{_f(sc.get('prize')):.2f} | {_f(sc.get('trading')):+.2f} | {fam} | "
+              f"{mk.get('worst')} | {mk.get('settled')} | "
+              f"{sc.get('events')}{' THIN' if sc.get('thin') else ''} | {jx} | "
+              f"{sc.get('q')} | {_cell(sc.get('not_enrolled_call') or '', 90)} | {_cell(sc.get('stop') or '', 160)} | "
+              f"{_cell(tail, 220)} |")
 
     tbl("Passing, not vetoed", idx.get("ideas"), "our own record")
     tbl("Vetoed (they pass the bar, but)", idx.get("vetoed"), "veto")
@@ -12494,7 +13041,9 @@ def render_registry(rg: dict, a) -> None:
         a(f"**First run:** registered {len(sy.get('registered') or [])} changes since {sy.get('since')}; every "
           f"one past its {REGISTRY_DAYS} days is read out today, so only the {REGISTRY_SHOW} biggest are listed.")
     elif sy.get("registered"):
-        a(f"Registered since the last run: {len(sy['registered'])} ({sy.get('env')} env).")
+        a(f"Registered since the last run: {len(sy['registered'])} ({sy.get('env')} env"
+          + (f"; {len(sy['other_bots'])} of them other bots' commits, skipped" if sy.get("other_bots") else "")
+          + ").")
     wl = rg.get("went_live") or []
     a(f"**Went live on the day** ({rg.get('n_went_live')}). Scope each one whose guess is wrong, and skip what "
       "cannot move P&L, in findings.json `changes` (SKILL.md step 7):")
@@ -12508,6 +13057,11 @@ def render_registry(rg: dict, a) -> None:
               f"{_cell(w['subject'], 120)}{_cell(skip, 80)} |")
     else:
         a("- none")
+    wo = rg.get("went_live_other") or []
+    if wo:
+        a(f"Other bots' commits live on the day, registered skipped (R-261201-11; nothing to scope or judge): "
+          + "; ".join(f"{w['key']} {w['at']} ({_cell(str(w.get('why') or '').removeprefix('not the IMM: '), 80)})"
+                      for w in wo) + ".")
     ro = rg.get("readouts") or []
     rc = ", ".join(f"{n} {c}" for c, n in sorted((rg.get("readout_calls") or {}).items(), key=lambda x: -x[1]))
     if rg.get("n_merged"):

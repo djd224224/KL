@@ -136,6 +136,10 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - Read the tax without the incidents as the run-rate of making markets, and the incident rate as the tax lever's remaining work.
   - A new incident is a mechanism to fix (step 4), not drift in the tax.
   - Never quote the measured tax alone as the run-rate when tagged incidents are a large part of it.
+- **Read the per-contract scoreboard** (section 0b, since 2026-12-09, R-261207-14): trading cents a contract filled, by engine, family and Kalshi category, over 7 and 30 days, before fees. The IMM is marked at 5 min, 4 h and to date. The crypto fleet, the weather bots and the account's other fills are marked to date only: they are read from the account once a day, read-only.
+  - Restate the edge workstream's `now` from these numbers, never from memory.
+  - "Closest to the flip" names the IMM's busiest categories nearest zero. One past zero over both windows is where the edge workstream's next step starts.
+  - The IMM's sink fills missing from the account's, or account days not read, are data findings.
 - **Sundays:** re-read the whole map against the month's numbers. Are the workstreams still the right ones? Is the binding constraint still the same one? A change to the map itself is a `northstar` step for Jack.
 
 **Step 3. How the day went.**
@@ -206,6 +210,8 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 - **Start from evidence section 15** (imm_ideas.py). It lists four things: the blocks that pass Jack's permissive bar; the vetoed ones; the series the scan says to enroll all day (step 5's job, not a window); and the near misses.
   - Every number there is MODELLED except "our own record" (the day archive, MEASURED).
   - Its rewards are an upper bound. The floor check takes the average market, while the bot decides market by market.
+  - **Quiet** (since 2026-12-09, R-261201-12): at most 1 jump per 1k market-hours AND no noisier than the rest of the day, or at most half the rest of the day's rate. A near miss that was quiet only under the old OR says so, with its ratio; at 2x or more, the news lands in that window.
+  - **Ranked on what it keeps** (R-261202-05): a day block ranks and passes on the worse of rewards x (1 - its family's tax) and its tape net (the "kept/window" column). A night block keeps the tape.
 - **A 00-07 ET block is judged on NIGHT evidence only** (Jack 2026-12-06: "evaluate markets only based on their night time behaviors, be open to all markets even if they're normally blocked given nighttime is different"):
   - Its veto is our own record inside 00-07 ET (imm_ideas.own_block_history: rewards MODELLED by hour from reward_est_hourly_cache.json, our fills in those hours MEASURED, marked to date) over 3+ nights. The all-day record rides along as `own_all_day`, for reading only, and the live-feed veto is not read at night.
   - A day block is not a bar. The bot's NIGHT_OPEN (ebda2e2) lets a live night member stand outside every day block: blocklist cuts, company-KPI, Carbon Arc family, name patterns, ended pilots, FREEZE_SERIES. Only another bot's book (crypto fleet monthly/annual, the high bot's KXHIGH, the cloud mention bots, GPU rental), a strike leg that pays nothing and ENS skips stay blocked. Still name the day stop in one line, so Jack sees what he opens at night.
@@ -336,6 +342,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 
   Beside it, `expect_usd_day`: the same expected move as a number, net $/day for the change's whole scope. Give the larger end of a range, either way. Leave it out when you cannot put a number on it. Section 14 reads only this number, never the prose (R-261205-10): a family whose changes in the last 7 days all have one under an add's p10 can take that add as a plain proposal; otherwise the add is a holdout.
 - **Skip what cannot move P&L** (`skip`: the reason): emails, dashboards, logging, tests, docs. An env entry whose launcher commit went live in the same bot run is skipped already.
+- **Other bots' commits register skipped** (since 2026-12-09, R-261201-11): those whose every changed file belongs to the crypto fleet (crypto_touch_mm, crypto_risk, crypto_updown_mm, crypto_annual_mm), the weather bots or the portfolio digest. Section 12 lists them apart, with nothing to scope or judge. A commit that also touches an IMM file, a shared module, the launcher or the wave tooling stays the IMM's. IMM_REVIEW_BOT_FILTER=0 turns it off.
 - **Judge every readout listed** ("Read out today") with a `verdict` (worked / hurt / no-effect / inconclusive / extend) and a one-line `note` citing the numbers. The call column is a before/after, not causal.
   - **better / worse** means p <= 0.05 by an exact permutation test, a q <= 0.10 after Benjamini-Hochberg across everything read out that day, and a move of at least $5/day and 15%.
   - **A call that misses q** may still be real. It is not evidence on its own. Say so, and give the q.
