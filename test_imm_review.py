@@ -5835,10 +5835,14 @@ class PerContractTests(Base):
         rv._META = {"KXBBB-1-T1": {"v": 40}}
 
     @staticmethod
-    def af(fid, t, side, action, yes_c, n, fee="0.000000", ts=None):
-        """A /portfolio/fills record as Kalshi returns it (12/07's shape)."""
+    def af(fid, t, book_side, yes_c, n, fee="0.000000", ts=None, labels=None):
+        """A /portfolio/fills record as Kalshi returns it (12/08's raw shapes: a bid reads
+        ("yes", "buy"), an ask ("no", "sell") -- a taker's ask can read ("no", "buy") -- and
+        only book_side says which)."""
+        side, action = labels or (("yes", "buy") if book_side == "bid" else ("no", "sell"))
         return {"fill_id": fid, "trade_id": fid, "order_id": "o-" + fid, "ticker": t, "market_ticker": t,
-                "side": side, "action": action, "yes_price_dollars": f"{yes_c / 100:.4f}",
+                "side": side, "action": action, "book_side": book_side, "outcome_side": side,
+                "yes_price_dollars": f"{yes_c / 100:.4f}",
                 "no_price_dollars": f"{1 - yes_c / 100:.4f}", "count_fp": f"{n:.2f}", "fee_cost": fee,
                 "is_taker": False, "subaccount_number": 0,
                 "ts": int(ts if ts is not None else _ts(DAY - timedelta(days=1), 15))}
@@ -5901,10 +5905,10 @@ class PerContractTests(Base):
 
     def test_account_fills_are_read_once_kept_and_marked_at_settlement_or_last_trade(self):
         y = DAY - timedelta(days=1)
-        by_day = {y: [self.af("f1", "KXAAA-1-T1", "yes", "buy", 40, 10, fee="0.070000"),   # the IMM's own fill
-                      self.af("c1", "KXBTCD-26NOV23-T100", "yes", "buy", 30, 10),           # crypto, settles YES
-                      self.af("w1", "KXHIGHNY-26NOV23-B50", "yes", "sell", 60, 4),          # weather, last 55c
-                      self.af("o1", "KXCHESS-26-X", "no", "buy", 20, 3)]}                   # other, no mark
+        by_day = {y: [self.af("f1", "KXAAA-1-T1", "bid", 40, 10, fee="0.070000"),          # the IMM's own fill
+                      self.af("c1", "KXBTCD-26NOV23-T100", "bid", 30, 10),                  # crypto, settles YES
+                      self.af("w1", "KXHIGHNY-26NOV23-B50", "ask", 60, 4),                  # weather, last 55c
+                      self.af("o1", "KXCHESS-26-X", "ask", 20, 3, labels=("no", "buy"))]}   # other, no mark
         markets = [{"ticker": "KXBTCD-26NOV23-T100", "status": "finalized", "result": "yes",
                     "settlement_value_dollars": "1.0000", "last_price_dollars": "0.9900"},
                    {"ticker": "KXHIGHNY-26NOV23-B50", "status": "active", "result": "", "last_price_dollars": "0.5500"}]
@@ -5984,6 +5988,36 @@ class PerContractTests(Base):
         self.assertFalse(os.path.exists(os.path.join(rv.per_contract_dir(),
                                                      f"acct_fills_{(DAY + timedelta(days=1)).isoformat()}.jsonl")))
 
+    def test_a_sold_touch_that_settles_yes_is_a_loss_and_no_side_is_ever_guessed(self):
+        # Jack 2026-12-08: "how is crypto positive cents per contract if ovrall its been down"
+        y = DAY - timedelta(days=1)
+        # the 12/04 shape: a MIN touch sold at 10c touched and settled YES; a buyback at 95c
+        by_day = {y: [self.af("s1", "KXBTCMINMON-26NOV-T40", "ask", 10, 5),
+                      self.af("b1", "KXBTCMINMON-26NOV-T40", "bid", 95, 2)]}
+        markets = [{"ticker": "KXBTCMINMON-26NOV-T40", "status": "finalized", "result": "yes",
+                    "settlement_value_dollars": "1.0000"}]
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_PERCONTRACT_ACCOUNT": "1"}):
+            pc = rv.per_contract(DAY, now=self.now, get=self.reader(by_day, markets, []))
+        cr = self.row(pc, 30, "Crypto", "*", "*")
+        # sold 5 at 10c: -$4.50; bought 2 at 95c: +$0.10. The labels read both as buys: +$4.60
+        self.assertEqual((cr["contracts"], cr["usd_to_date"], cr["c_to_date"]), (7.0, -4.4, -62.86))
+        self.assertEqual(pc["account"]["stale"], [])
+        # a day kept before the fix (no side_from: its sides came from the labels) is read again
+        p = os.path.join(rv.per_contract_dir(), f"acct_fills_{y.isoformat()}.jsonl")
+        kept = list(rv._iter_jsonl(p))
+        self.assertEqual(sorted((r["id"], r["side"], r["side_from"]) for r in kept),
+                         [("b1", "bid", "book_side"), ("s1", "ask", "book_side")])
+        rv._write_text(p, "".join(json.dumps({k: v for k, v in dict(r, side="bid").items() if k != "side_from"}) + "\n"
+                                  for r in kept))
+        res = rv.acct_fills([y], get=self.reader(by_day, markets, []), now=self.now)
+        self.assertEqual((res["stale"], res["read"], res["on_file"]), ([y.isoformat()], [y.isoformat()], 0))
+        self.assertEqual(sorted(r["side"] for r in rv._iter_jsonl(p)), ["ask", "bid"])
+        # a fill with no book_side: the day is not read (never guessed from the labels), and says why
+        nb = self.af("n1", "KXBTCD-26NOV22-T1", "bid", 50, 1)
+        del nb["book_side"]
+        with self.assertRaisesRegex(RuntimeError, r"^1 fill\(s\) without Kalshi's book_side$"):
+            rv._acct_read_day(y, self.reader({y: [nb, self.af("n2", "KXBTCD-26NOV22-T1", "ask", 50, 1)]}, [], []))
+
     def test_the_days_rows_replace_its_earlier_ones_in_the_csv(self):
         p = rv.per_contract_path()
         rv._write_rows(p, [{"day": "2026-11-01", "window": "7", "engine": "IMM", "family": "*", "category": "*",
@@ -6016,18 +6050,26 @@ class PerContractTests(Base):
         self.assertIn("- **Per contract filled, by engine, family and Kalshi category:** FAILED (ValueError: bad row): "
                       "a finding of kind review.", "\n".join(L))
 
-    def test_an_account_record_reads_as_the_digest_reads_it(self):
+    def test_an_account_record_takes_its_side_from_book_side_never_the_labels(self):
+        # 12/08: the raw feed's ask reads ("no", "sell"), and the bot's table called it a bid
         r = rv._acct_row({"ts": 1796705970, "count_fp": "22.00", "yes_price_dollars": "0.8000", "fee_cost": "0.000000",
-                          "side": "no", "action": "sell", "is_taker": False, "fill_id": "x1", "order_id": "o1",
-                          "ticker": "KXHIGHLAX-26DEC07-B69.5"})
-        self.assertEqual(r, {"id": "x1", "oid": "o1", "ts": 1796705970.0, "t": "KXHIGHLAX-26DEC07-B69.5", "side": "bid",
-                             "px": 80.0, "n": 22.0, "taker": False, "fee": 0.0})
+                          "side": "no", "action": "sell", "book_side": "ask", "outcome_side": "no", "is_taker": False,
+                          "fill_id": "x1", "order_id": "o1", "ticker": "KXHIGHLAX-26DEC07-B69.5"})
+        self.assertEqual(r, {"id": "x1", "oid": "o1", "ts": 1796705970.0, "t": "KXHIGHLAX-26DEC07-B69.5", "side": "ask",
+                             "side_from": "book_side", "px": 80.0, "n": 22.0, "taker": False, "fee": 0.0})
+        # every shape the feed sends: book_side alone decides
+        for side, action, bs in (("yes", "buy", "bid"), ("no", "sell", "ask"), ("no", "buy", "ask")):
+            self.assertEqual(rv._acct_row(self.af("y1", "KXA-1", bs, 50, 1, labels=(side, action)))["side"], bs)
         r = rv._acct_row({"created_time": "2026-12-08T04:59:30Z", "count": 3, "yes_price": 12, "side": "yes",
-                          "action": "sell", "trade_id": "t9", "market_ticker": "KXA-1"})
+                          "action": "sell", "book_side": "ask", "trade_id": "t9", "market_ticker": "KXA-1"})
         self.assertEqual((r["id"], r["ts"], r["t"], r["side"], r["px"], r["n"], r["fee"]),
                          ("t9", datetime(2026, 12, 8, 4, 59, 30, tzinfo=timezone.utc).timestamp(), "KXA-1", "ask",
                           12.0, 3.0, None))
-        self.assertIsNone(rv._acct_row({"ticker": "KXA-1", "ts": 1, "count_fp": "0.00", "yes_price_dollars": "0.5"}))
+        # no book_side: no row, whatever the labels say
+        self.assertIsNone(rv._acct_row({"ticker": "KXA-1", "ts": 1, "count_fp": "1.00", "yes_price_dollars": "0.5",
+                                        "side": "yes", "action": "buy"}))
+        self.assertIsNone(rv._acct_row({"ticker": "KXA-1", "ts": 1, "count_fp": "0.00", "yes_price_dollars": "0.5",
+                                        "book_side": "bid"}))
         self.assertEqual([rv._market_value(m) for m in (
             {"result": "no", "last_price_dollars": "0.9"}, {"status": "finalized", "settlement_value_dollars": "0.4200"},
             {"status": "active", "last_price_dollars": "0.3100"}, {"status": "active", "last_price_dollars": "0.0000"})],
