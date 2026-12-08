@@ -1,0 +1,286 @@
+"""Tests for cpi_far_fair (the far CPI wave's fair writer, 2026-12-08)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run (review R-261201-01, 2026-12-03)
+imm_test_sandbox.install()
+import json
+import os
+import tempfile
+import unittest
+import unittest.mock
+from datetime import datetime, timedelta, timezone
+
+import cpi_far_fair as c
+
+NOW = datetime(2026, 12, 8, 23, 0, tzinfo=timezone.utc)
+
+
+def steady(end="2026-10", months=40, level=330.0, mom=0.25):
+    """A headline index rising `mom`% a month, ending at `end`."""
+    out, m = {}, c.month_add(end, -(months - 1))
+    v = level
+    for _ in range(months):
+        out[m] = round(v, 3)
+        v *= 1 + mom / 100.0
+        m = c.month_add(m, 1)
+    return out
+
+
+def mk(ticker, event, strike, st="greater", close="2027-12-10T13:29:00Z", rules=""):
+    d = {"ticker": ticker, "event_ticker": event, "strike_type": st,
+         "floor_strike": strike, "close_time": close, "rules_primary": rules}
+    if st == "between":
+        d["cap_strike"] = strike
+    return d
+
+
+MARKETS = {
+    "KXCPI": [mk("KXCPI-27NOV-T0.2", "KXCPI-27NOV", 0.2),
+              mk("KXCPI-27NOV-T-0.1", "KXCPI-27NOV", -0.1),
+              mk("KXCPI-26NOV-T0.2", "KXCPI-26NOV", 0.2, close="2026-12-10T13:29:00Z"),
+              mk("KXCPI-27JAN-T0.2", "KXCPI-27JAN", 0.2, close="2027-02-10T13:29:00Z")],
+    "KXECONSTATCPI": [mk(f"KXECONSTATCPI-27AUG11-E{k:.1f}", "KXECONSTATCPI-27AUG11", k,
+                         st="between", close="2027-08-11T12:29:00Z",
+                         rules=f"If the CPI month-over-month for Jul 2027 is exactly {k:.1f}%, ...")
+                      for k in [x / 10 for x in range(-5, 10)]],
+}
+
+
+def get_all(path, params):
+    return MARKETS.get(params["series_ticker"], [])
+
+
+class TestModel(unittest.TestCase):
+    def test_t_cdf(self):
+        # scipy.stats.t.cdf(z, 4.7) at these points
+        for z, want in ((-5, 0.00243318), (-1, 0.18298776), (0, 0.5),
+                        (0.4, 0.64665826), (3, 0.98373036)):
+            self.assertAlmostEqual(c.t_cdf(z, 4.7), want, places=7)
+        self.assertAlmostEqual(c.t_cdf(1.96, 1e6), 0.9750021, places=5)   # ~normal
+
+    def test_greater_and_exact(self):
+        mu = 0.25
+        self.assertAlmostEqual(c.p_market("greater", 0.2, mu),
+                               1 - c.cdf(0.25, mu), places=12)
+        bins = [c.p_market("exact", k / 10, mu) for k in range(-30, 40)]
+        self.assertAlmostEqual(sum(bins), 1.0, places=3)
+        # "above K" = the sum of the exact bins past K
+        self.assertAlmostEqual(c.p_market("greater", 0.2, mu),
+                               sum(c.p_market("exact", k / 10, mu) for k in range(3, 200)), places=4)
+        # fat tails: the t's 1% tail is further out than a normal with its spread
+        self.assertGreater(1 - c.cdf(mu + 0.75, mu), 0.009)
+
+    def test_trend(self):
+        last, mu = c.trend(steady(mom=0.25))
+        self.assertEqual(last, "2026-10")
+        self.assertAlmostEqual(mu, 0.25, places=3)
+        sa = steady(mom=0.25)
+        del sa["2023-10"]                       # the base month missing: borrow the one before
+        self.assertAlmostEqual(c.trend(sa)[1], 0.25, places=3)
+        self.assertEqual(c.trend({}), (None, None))
+
+    def test_data_month(self):
+        self.assertEqual(c.data_month("KXCPI", "KXCPI-27NOV"), "2027-11")
+        self.assertEqual(c.data_month("KXECONSTATCPI", "KXECONSTATCPI-27AUG11",
+                                      "If the CPI month-over-month for Jul 2027 is exactly 0.1%"),
+                         "2027-07")
+        self.assertEqual(c.data_month("KXECONSTATCPI", "KXECONSTATCPI-27JAN13"), "2026-12")
+        # rules that disagree with the ticker price nothing
+        self.assertIsNone(c.data_month("KXECONSTATCPI", "KXECONSTATCPI-27AUG11",
+                                       "CPI month-over-month for Jun 2027"))
+        self.assertIsNone(c.data_month("KXCPI", "KXCPI-27NOV11"))
+        self.assertIsNone(c.data_month("KXECONSTATCPI", "KXECONSTATCPI-27AUG"))
+
+
+class TestWrite(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.out = os.path.join(self.dir, "cpi_far_fair.json")
+        self.wave = os.path.join(self.dir, "wave_fair.json")
+        self.calls = 0
+
+    def bls(self, now):
+        self.calls += 1
+        return steady(mom=0.25)
+
+    def run_at(self, now, bls=None):
+        return c.write_files(self.out, self.wave, get_all, now=now, bls_fn=bls or self.bls)
+
+    def test_scope_files_and_cache(self):
+        n_ev, n_mk, why = self.run_at(NOW)
+        self.assertEqual(why, "")
+        d = json.load(open(self.out))
+        # 3M+: the November 2027 and the July 2027 events; not KXCPI-26NOV (2 days)
+        # nor KXCPI-27JAN (64 days)
+        self.assertEqual(sorted(d["events"]), ["KXCPI-27NOV", "KXECONSTATCPI-27AUG11"])
+        self.assertEqual((n_ev, n_mk), (2, 17))
+        self.assertEqual(d["events"]["KXECONSTATCPI-27AUG11"]["month"], "2027-07")
+        m = d["markets"]["KXCPI-27NOV-T0.2"]
+        self.assertEqual(m["event"], "KXCPI-27NOV")
+        self.assertAlmostEqual(m["p"], c.p_market("greater", 0.2, d["mu36"]), places=3)
+        self.assertGreater(d["markets"]["KXCPI-27NOV-T-0.1"]["p"], 0.85)
+        w = json.load(open(self.wave))
+        self.assertEqual(w["floor"], c.FLOOR_C)
+        self.assertEqual((c.MARGIN_C, c.FLOOR_C), (0.0, 0))
+        self.assertEqual(d["months"], ["2027-07", "2027-11"])
+        self.assertEqual(w["margin"], {"KXCPI": c.MARGIN_C, "KXECONSTATCPI": c.MARGIN_C})
+        self.assertAlmostEqual(w["fair"]["KXCPI-27NOV-T0.2"], m["p"] * 100, places=1)
+        self.assertGreater(w["valid_until"], w["at"])
+        self.assertIn("2026-12-10T13:30:00+00:00", d["releases"])
+        # the BLS read is cached: a run an hour later reads nothing
+        self.run_at(NOW + timedelta(hours=1))
+        self.assertEqual(self.calls, 1)
+        self.run_at(NOW + timedelta(hours=c.BLS_REFRESH_HOURS + 0.1))
+        self.assertEqual(self.calls, 2)
+
+    def test_release_stand_aside(self):
+        rel = datetime(2026, 12, 10, 13, 30, tzinfo=timezone.utc)
+        self.run_at(rel - timedelta(minutes=c.PAUSE_BEFORE_MIN + 1))
+        self.assertTrue(json.load(open(self.out))["markets"])
+        for at in (rel - timedelta(minutes=c.PAUSE_BEFORE_MIN - 1),
+                   rel + timedelta(minutes=c.PAUSE_AFTER_MIN - 1)):
+            n_ev, n_mk, why = self.run_at(at)
+            self.assertEqual((n_ev, n_mk), (0, 0))
+            self.assertIn("release stand-aside", why)
+            self.assertEqual(json.load(open(self.wave))["fair"], {})
+            self.assertEqual(json.load(open(self.out))["markets"], {})
+
+    def test_a_release_needs_its_month_in_the_read(self):
+        # after the 12/10 release (November 2026's print), with KXCPI-26NOV still
+        # listed, a read that ends in October prices nothing and is retried
+        after = datetime(2026, 12, 10, 13, 30, tzinfo=timezone.utc) + timedelta(
+            minutes=c.PAUSE_AFTER_MIN + 5)
+        self.run_at(after - timedelta(days=1, minutes=1))      # cached October read
+        calls = self.calls
+        n_ev, n_mk, why = self.run_at(after)
+        self.assertEqual(n_mk, 0)
+        self.assertIn("2026-11 print is out", why)
+        self.assertEqual(self.calls, calls + 1)                 # retried
+        n_ev, n_mk, why = self.run_at(after + timedelta(minutes=c.BLS_RETRY_MIN + 1),
+                                      bls=lambda now: steady(end="2026-11"))
+        self.assertEqual(why, "")
+        self.assertGreater(n_mk, 0)
+
+    def test_no_bls_no_fair(self):
+        def boom(now):
+            raise RuntimeError("down")
+        n_ev, n_mk, why = self.run_at(NOW, bls=boom)
+        self.assertEqual((n_mk, why), (0, "no BLS trend"))
+        self.assertEqual(json.load(open(self.wave))["fair"], {})
+
+
+def bins(event, close, month_words, ks=range(-5, 10)):
+    return [mk(f"{event}-E{k / 10:.1f}", event, k / 10, st="between", close=close,
+               rules=f"If the CPI month-over-month for {month_words} is exactly {k / 10:.1f}%, ...")
+            for k in ks]
+
+
+def ladder(event, close, ks=range(-5, 10)):
+    return [mk(f"{event}-T{k / 10:.1f}", event, k / 10, close=close) for k in ks]
+
+
+# July and August 2027 in both series (KXCPI-27JUL = KXECONSTATCPI-27AUG11, released
+# together), and a February 2027 pair split across the 90-day line on purpose
+SURFACE = {
+    "KXCPI": (ladder("KXCPI-27JUL", "2027-08-11T12:29:00Z")
+              + ladder("KXCPI-27AUG", "2027-09-14T12:29:00Z")
+              + ladder("KXCPI-27FEB", "2027-02-26T13:29:00Z")),          # 80 days
+    "KXECONSTATCPI": (bins("KXECONSTATCPI-27AUG11", "2027-08-11T12:29:00Z", "Jul 2027")
+                      + bins("KXECONSTATCPI-27SEP14", "2027-09-14T12:29:00Z", "Aug 2027")
+                      + bins("KXECONSTATCPI-27MAR10", "2027-03-20T13:29:00Z", "Feb 2027")),  # 101
+}
+
+
+class TestOneSurface(unittest.TestCase):
+    """Jack 2026-12-08: "they should all also have awareness of each other such
+    that neighboring months shouldnt be out of sync. or two markets on the same
+    month should be internally consistent\""""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.out = os.path.join(self.dir, "cpi_far_fair.json")
+        self.wave = os.path.join(self.dir, "wave_fair.json")
+
+    def run_it(self):
+        r = c.write_files(self.out, self.wave,
+                          lambda path, params: SURFACE.get(params["series_ticker"], []),
+                          now=NOW, bls_fn=lambda now: steady(mom=0.25))
+        with open(self.out) as f:
+            return r, json.load(f)
+
+    @staticmethod
+    def surf(d):
+        out = {}
+        for t, x in d["markets"].items():
+            i = d["events"][x["event"]]
+            out.setdefault((i["month"], i["kind"]), {})[round(x["strike"], 1)] = x["p"]
+        return out
+
+    def test_a_month_is_one_distribution_for_both_series(self):
+        (n_ev, n_mk, why), d = self.run_it()
+        self.assertEqual(why, "")
+        self.assertEqual(d["months"], ["2027-07", "2027-08"])
+        S = self.surf(d)
+        for m in ("2027-07", "2027-08"):
+            L, B = S[(m, "greater")], S[(m, "exact")]
+            n = 0
+            for k, p in B.items():
+                if round(k - 0.1, 1) in L and k in L:
+                    self.assertAlmostEqual(p, L[round(k - 0.1, 1)] - L[k], delta=0.0002)
+                    n += 1
+            self.assertEqual(n, 14)
+            self.assertLessEqual(sum(B.values()), 1.0)
+            ks = sorted(L)
+            self.assertTrue(all(L[a] >= L[b] for a, b in zip(ks, ks[1:])))
+        # neighbors: the same strike, the same fair (the trend carries no month signal)
+        for kind in ("greater", "exact"):
+            self.assertEqual(S[("2027-07", kind)], S[("2027-08", kind)])
+        # the wave file: no floor lifting a bid over its fair
+        with open(self.wave) as f:
+            w = json.load(f)
+        self.assertEqual(w["floor"], 0)
+        self.assertLess(w["fair"]["KXECONSTATCPI-27AUG11-E-0.5"], 1.0)
+
+    def test_a_month_is_in_or_out_as_one(self):
+        # KXCPI-27FEB is 80 days out, its twin KXECONSTATCPI-27MAR10 101: the
+        # month's release is the earlier close, so both are out
+        (n_ev, n_mk, why), d = self.run_it()
+        self.assertNotIn("2027-02", d["months"])
+        self.assertFalse([t for t in d["markets"] if "27FEB" in t or "27MAR10" in t])
+        self.assertEqual(n_ev, 4)
+
+    def test_an_inconsistent_surface_prices_nothing(self):
+        # a model that moved August 0.1 point off July: neighbors 4c+ apart
+        real = c.month_mu
+        with unittest.mock.patch.object(c, "month_mu",
+                                        lambda m, mu: real(m, mu) + (0.1 if m == "2027-08" else 0)):
+            (n_ev, n_mk, why), d = self.run_it()
+        self.assertEqual((n_ev, n_mk), (0, 0))
+        self.assertTrue(why.startswith("surface check:"), why)
+        self.assertIn("2027-07", why)
+        with open(self.wave) as f:
+            self.assertEqual(json.load(f)["fair"], {})
+        # inside NEIGHBOR_MAX_C it prices
+        with unittest.mock.patch.object(c, "month_mu",
+                                        lambda m, mu: real(m, mu) + (0.005 if m == "2027-08" else 0)):
+            (n_ev, n_mk, why), d = self.run_it()
+        self.assertEqual(why, "")
+        self.assertEqual(n_mk, 60)
+
+    def test_the_checks(self):
+        info = {"L": {"month": "2027-07", "kind": "greater"},
+                "B": {"month": "2027-07", "kind": "exact"}}
+
+        def m(ev, k, p):
+            return (f"{ev}{k}", {"event": ev, "strike": k, "p": p})
+        ok = dict([m("L", 0.1, 0.70), m("L", 0.2, 0.54), m("B", 0.2, 0.16)])
+        self.assertEqual(c.surface_check(ok, info), [])
+        bad = dict(ok, **dict([m("B", 0.2, 0.20)]))              # a bin off its ladder difference
+        self.assertIn("exactly 0.2", c.surface_check(bad, info)[0])
+        bad = dict(ok, **dict([m("L", 0.2, 0.71)]))              # the ladder rising
+        self.assertTrue(any("above 0.2" in x for x in c.surface_check(bad, info)))
+        bad = dict([m("B", 0.1, 0.6), m("B", 0.2, 0.5)])         # bins over 1
+        self.assertIn("sum", c.surface_check(bad, info)[0])
+        self.assertTrue(c.surface_check(dict([m("L", 0.1, 1.2)]), info))
+
+
+if __name__ == "__main__":
+    unittest.main()
