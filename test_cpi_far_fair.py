@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 
 import cpi_far_fair as c
@@ -118,7 +119,8 @@ class TestWrite(unittest.TestCase):
         self.assertGreater(d["markets"]["KXCPI-27NOV-T-0.1"]["p"], 0.85)
         w = json.load(open(self.wave))
         self.assertEqual(w["floor"], c.FLOOR_C)
-        self.assertEqual((c.MARGIN_C, c.FLOOR_C), (0.0, 1))
+        self.assertEqual((c.MARGIN_C, c.FLOOR_C), (0.0, 0))
+        self.assertEqual(d["months"], ["2027-07", "2027-11"])
         self.assertEqual(w["margin"], {"KXCPI": c.MARGIN_C, "KXECONSTATCPI": c.MARGIN_C})
         self.assertAlmostEqual(w["fair"]["KXCPI-27NOV-T0.2"], m["p"] * 100, places=1)
         self.assertGreater(w["valid_until"], w["at"])
@@ -163,6 +165,121 @@ class TestWrite(unittest.TestCase):
         n_ev, n_mk, why = self.run_at(NOW, bls=boom)
         self.assertEqual((n_mk, why), (0, "no BLS trend"))
         self.assertEqual(json.load(open(self.wave))["fair"], {})
+
+
+def bins(event, close, month_words, ks=range(-5, 10)):
+    return [mk(f"{event}-E{k / 10:.1f}", event, k / 10, st="between", close=close,
+               rules=f"If the CPI month-over-month for {month_words} is exactly {k / 10:.1f}%, ...")
+            for k in ks]
+
+
+def ladder(event, close, ks=range(-5, 10)):
+    return [mk(f"{event}-T{k / 10:.1f}", event, k / 10, close=close) for k in ks]
+
+
+# July and August 2027 in both series (KXCPI-27JUL = KXECONSTATCPI-27AUG11, released
+# together), and a February 2027 pair split across the 90-day line on purpose
+SURFACE = {
+    "KXCPI": (ladder("KXCPI-27JUL", "2027-08-11T12:29:00Z")
+              + ladder("KXCPI-27AUG", "2027-09-14T12:29:00Z")
+              + ladder("KXCPI-27FEB", "2027-02-26T13:29:00Z")),          # 80 days
+    "KXECONSTATCPI": (bins("KXECONSTATCPI-27AUG11", "2027-08-11T12:29:00Z", "Jul 2027")
+                      + bins("KXECONSTATCPI-27SEP14", "2027-09-14T12:29:00Z", "Aug 2027")
+                      + bins("KXECONSTATCPI-27MAR10", "2027-03-20T13:29:00Z", "Feb 2027")),  # 101
+}
+
+
+class TestOneSurface(unittest.TestCase):
+    """Jack 2026-12-08: "they should all also have awareness of each other such
+    that neighboring months shouldnt be out of sync. or two markets on the same
+    month should be internally consistent\""""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.out = os.path.join(self.dir, "cpi_far_fair.json")
+        self.wave = os.path.join(self.dir, "wave_fair.json")
+
+    def run_it(self):
+        r = c.write_files(self.out, self.wave,
+                          lambda path, params: SURFACE.get(params["series_ticker"], []),
+                          now=NOW, bls_fn=lambda now: steady(mom=0.25))
+        with open(self.out) as f:
+            return r, json.load(f)
+
+    @staticmethod
+    def surf(d):
+        out = {}
+        for t, x in d["markets"].items():
+            i = d["events"][x["event"]]
+            out.setdefault((i["month"], i["kind"]), {})[round(x["strike"], 1)] = x["p"]
+        return out
+
+    def test_a_month_is_one_distribution_for_both_series(self):
+        (n_ev, n_mk, why), d = self.run_it()
+        self.assertEqual(why, "")
+        self.assertEqual(d["months"], ["2027-07", "2027-08"])
+        S = self.surf(d)
+        for m in ("2027-07", "2027-08"):
+            L, B = S[(m, "greater")], S[(m, "exact")]
+            n = 0
+            for k, p in B.items():
+                if round(k - 0.1, 1) in L and k in L:
+                    self.assertAlmostEqual(p, L[round(k - 0.1, 1)] - L[k], delta=0.0002)
+                    n += 1
+            self.assertEqual(n, 14)
+            self.assertLessEqual(sum(B.values()), 1.0)
+            ks = sorted(L)
+            self.assertTrue(all(L[a] >= L[b] for a, b in zip(ks, ks[1:])))
+        # neighbors: the same strike, the same fair (the trend carries no month signal)
+        for kind in ("greater", "exact"):
+            self.assertEqual(S[("2027-07", kind)], S[("2027-08", kind)])
+        # the wave file: no floor lifting a bid over its fair
+        with open(self.wave) as f:
+            w = json.load(f)
+        self.assertEqual(w["floor"], 0)
+        self.assertLess(w["fair"]["KXECONSTATCPI-27AUG11-E-0.5"], 1.0)
+
+    def test_a_month_is_in_or_out_as_one(self):
+        # KXCPI-27FEB is 80 days out, its twin KXECONSTATCPI-27MAR10 101: the
+        # month's release is the earlier close, so both are out
+        (n_ev, n_mk, why), d = self.run_it()
+        self.assertNotIn("2027-02", d["months"])
+        self.assertFalse([t for t in d["markets"] if "27FEB" in t or "27MAR10" in t])
+        self.assertEqual(n_ev, 4)
+
+    def test_an_inconsistent_surface_prices_nothing(self):
+        # a model that moved August 0.1 point off July: neighbors 4c+ apart
+        real = c.month_mu
+        with unittest.mock.patch.object(c, "month_mu",
+                                        lambda m, mu: real(m, mu) + (0.1 if m == "2027-08" else 0)):
+            (n_ev, n_mk, why), d = self.run_it()
+        self.assertEqual((n_ev, n_mk), (0, 0))
+        self.assertTrue(why.startswith("surface check:"), why)
+        self.assertIn("2027-07", why)
+        with open(self.wave) as f:
+            self.assertEqual(json.load(f)["fair"], {})
+        # inside NEIGHBOR_MAX_C it prices
+        with unittest.mock.patch.object(c, "month_mu",
+                                        lambda m, mu: real(m, mu) + (0.005 if m == "2027-08" else 0)):
+            (n_ev, n_mk, why), d = self.run_it()
+        self.assertEqual(why, "")
+        self.assertEqual(n_mk, 60)
+
+    def test_the_checks(self):
+        info = {"L": {"month": "2027-07", "kind": "greater"},
+                "B": {"month": "2027-07", "kind": "exact"}}
+
+        def m(ev, k, p):
+            return (f"{ev}{k}", {"event": ev, "strike": k, "p": p})
+        ok = dict([m("L", 0.1, 0.70), m("L", 0.2, 0.54), m("B", 0.2, 0.16)])
+        self.assertEqual(c.surface_check(ok, info), [])
+        bad = dict(ok, **dict([m("B", 0.2, 0.20)]))              # a bin off its ladder difference
+        self.assertIn("exactly 0.2", c.surface_check(bad, info)[0])
+        bad = dict(ok, **dict([m("L", 0.2, 0.71)]))              # the ladder rising
+        self.assertTrue(any("above 0.2" in x for x in c.surface_check(bad, info)))
+        bad = dict([m("B", 0.1, 0.6), m("B", 0.2, 0.5)])         # bins over 1
+        self.assertIn("sum", c.surface_check(bad, info)[0])
+        self.assertTrue(c.surface_check(dict([m("L", 0.1, 1.2)]), info))
 
 
 if __name__ == "__main__":

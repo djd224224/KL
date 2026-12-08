@@ -17084,6 +17084,71 @@ class TestCpiFarWave(unittest.TestCase):
         bot.run_cycle()
         self.assertEqual(self._quotes(bot), [])
 
+    def test_one_surface_bounds(self):
+        """Jack 2026-12-08: "two markets on the same month should be internally
+        consistent" -- no bid over floor(fair), no ask under ceil(fair)"""
+        now = time.time()
+        self.assertTrue(imm.CPI_FAR_CLAMP)
+        self.assertIn("CPI_FAR_CLAMP", imm._CONFIG_CODE_KNOBS)
+        self.assertEqual(imm.cpi_far_bounds(self.T, now), (None, None))        # no fair: nothing
+        for p, want in ((0.543, (54, 55)), (0.54, (54, 54)), (0.003, (None, 1)),
+                        (0.997, (99, None)), (0.01, (1, 1))):
+            self._fair([self.T], p=p)
+            self.assertEqual(imm.cpi_far_bounds(self.T, time.time()), want, p)
+        self._fair([self.T], p=0.5, age_secs=imm.CPI_FAR_TTL_MIN * 60 + 5)
+        self.assertEqual(imm.cpi_far_bounds(self.T, time.time()), (None, None))  # stale
+        Q = imm.Quote
+        qs = [Q(self.T, "bid", 56, 300), Q(self.T, "ask", 52, 40)]
+        self.assertEqual([(q.book_side, q.price_cents) for q in imm.mort_cap_quotes(qs, 54, 55)],
+                         [("bid", 54), ("ask", 55)])
+        self.assertEqual([(q.book_side, q.price_cents) for q in imm.mort_cap_quotes(qs, None, 1)],
+                         [("ask", 52)])
+
+    def _exit_bid(self, fair_p):
+        """Short 40 with limits that shut the bid (bid_max 40): the guard's closing
+        exemption rests the buy-back at the book's 49 (its usual price)."""
+        _clean_persist()
+        stop = datetime.now(timezone.utc) + timedelta(hours=6)
+        with open(imm_test_sandbox.refuse_live(imm.pvd_path()), "w", encoding="utf-8") as f:
+            json.dump({"stop": stop.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       "markets": {self.T: {"bid_max": 40, "ask_min": 60, "cushion": 0,
+                                            "size": 200}}}, f)
+        imm._pvd_state["mtime"] = 0.0
+        imm.load_pvd_markets()
+        self._fair([self.T], p=fair_p)
+        bot = self._bot()
+        now = time.time()
+        bot.state.pvd_usual[self.T] = [[now - 900 * (i + 1), 49.0, 51.0] for i in range(8)]
+        bot.pnl.pos[self.T], bot.pnl.avg[self.T] = -40.0, 51.0
+        bot.client.positions[self.T] = -40.0
+        bot.run_cycle()
+        return sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                      for o in bot.state.sim_orders.values() if o["ticker"] == self.T)
+
+    def test_an_exit_rests_on_the_surface_too(self):
+        """the closing exemption would buy back at 49 on a 47.4 fair (inside the
+        gate's 3c); the surface holds the exit at floor(fair) = 47"""
+        self.assertEqual(self._exit_bid(0.474), [("bid", 47, 40.0)])
+        with mock.patch.object(imm, "CPI_FAR_CLAMP", False):
+            self.assertEqual(self._exit_bid(0.474), [("bid", 49, 40.0)])
+        # a fair at or over the book: the exit is untouched
+        self.assertEqual(self._exit_bid(0.50), [("bid", 49, 40.0)])
+
+    def test_a_resting_order_past_the_surface_is_amended_to_it(self):
+        """diff_orders keeps a rung MORE aggressive than desired only on a series
+        with an at-ref tolerance; the far CPI series have none (0), so an order
+        resting past the clamp is amended onto it, never kept (ONE SURFACE)"""
+        for s in imm.CPI_FAR_SERIES:
+            self.assertEqual(imm.series_atref_price_tol(s), 0)
+        with mock.patch.object(imm, "LADDER_MODE", "atref"):
+            place, cancel, amend = imm.diff_orders(
+                [imm.Quote(self.T, "bid", 47, 40)],
+                [{"order_id": "o1", "ticker": self.T, "book_side": "bid", "yes_price": 49,
+                  "remaining_count": 40, "status": "resting"}],
+                {}, 0.0, touch_by_ticker={self.T: (49, 51)})
+        self.assertEqual((place, cancel), ([], []))
+        self.assertEqual([(o["order_id"], q.price_cents) for o, q in amend], [("o1", 47)])
+
 
 class TestCpiPilotEnded(unittest.TestCase):
     """The shipped default since 2026-11-11 01:48Z (Jack: "stop quoting CPI",

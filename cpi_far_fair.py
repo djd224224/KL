@@ -49,8 +49,27 @@ Writes, every run (the wave's fair_cmd, pass 7, every 15 minutes):
       loader's shape; the bot admits a far CPI market only while it is on
       the wave list AND has an entry here under CPI_FAR_TTL_MIN old.
   --wave (pvd_wave_tune's --fair-file): {"fair": {ticker: cents}, "margin":
-      {series: c}, "valid_until", "floor": 1} -- a bid rests at or under the
-      fair and an ask at or over it, never inside 1c / 99c (MARGIN_C, FLOOR_C).
+      {series: c}, "valid_until", "floor": 0} -- a bid rests at or under the
+      fair and an ask at or over it (MARGIN_C, FLOOR_C); a fair under 1c rests
+      no bid, over 99c no ask.
+
+ONE SURFACE (Jack 2026-12-08: "they should all also have awareness of each
+other such that neighboring months shouldnt be out of sync. or two markets on
+the same month should be internally consistent"). Events are grouped by DATA
+MONTH (KXCPI-27JUL and KXECONSTATCPI-27AUG11 are both July 2027): a month is in
+or out of scope as one (its release = the earliest close of its events), and
+both series of a month are priced off the month's one distribution, so
+"exactly K" = "above K-0.1" - "above K" to the rounding. Before anything is
+written surface_check must pass -- every fair in 0..1, each month's "above"
+ladder non-increasing, each "exactly" bin equal to its ladder difference within
+SURFACE_TOL_C, a month's bins summing to at most 1, and the same strike on
+neighboring months within NEIGHBOR_MAX_C -- else NO market is priced (the bot
+then quotes none of them). Today every month reads the same distribution (the
+trend carries no month signal), so neighbors are equal; the check holds the
+line for any later model that varies by month. The bot keeps every far CPI
+rung, an exit included, at or under floor(fair) / at or over ceil(fair)
+(incentive_mm CPI_FAR_CLAMP), so no mix of our own quotes on one month can be
+traded against us.
 The BLS read (one keyless query, CUSR0000SA0 for this year and the three
 before) is cached in --out and refreshed every BLS_REFRESH_HOURS, or every
 BLS_RETRY_MIN once a release has passed without its month in the read
@@ -92,7 +111,12 @@ PAUSE_AFTER_MIN = float(os.environ.get("IMM_CPI_FAR_PAUSE_AFTER_MIN", "360"))
 # at 0c: 174 two-sided, 75 bid-only, 51 ask-only, 0 dark. The bot's own gate still stands a
 # side aside 3c past the fair (IMM_CPI_FAR_TOL_CENTS).
 MARGIN_C = 0.0
-FLOOR_C = 1                     # the tune's floor: bids from 1c, asks to 99c (a 0.4c tail fair bids 1c)
+# The tune's floor: 0, so a bid never rests over the fair nor an ask under it. A floor
+# of 1 bid 1c on bins priced 0.3c (and asked 99c on rungs priced 99.7c) -- with the
+# ladder's bid on the same month, a free option against us (ONE SURFACE above).
+FLOOR_C = 0
+SURFACE_TOL_C = 0.1             # a bin vs its ladder difference (the 4-decimal rounding is 0.02c)
+NEIGHBOR_MAX_C = float(os.environ.get("IMM_CPI_FAR_NEIGHBOR_MAX_C", "3"))
 WAVE_VALID_MIN = 45             # the tune file's life (pass 7 rewrites it every 15 min)
 BLS_REFRESH_HOURS = 12.0
 BLS_RETRY_MIN = 30.0
@@ -315,6 +339,53 @@ def month_of_release(events: Dict[str, dict], release_ts: float) -> Optional[str
     return None
 
 
+def month_mu(month: str, mu: float) -> float:
+    """The data month's distribution centre: today the trend for every month
+    (no month signal beyond it in the 2010-2026 backtest). Both series of a
+    month read this one value (ONE SURFACE)."""
+    return mu
+
+
+def surface_check(markets: Dict[str, dict], info: Dict[str, dict]) -> List[str]:
+    """ONE SURFACE's checks on what build priced: [] when consistent, else the
+    problems (nothing is then published)."""
+    bad: List[str] = []
+    lad: Dict[str, Dict[float, float]] = {}
+    bins: Dict[str, Dict[float, float]] = {}
+    for t, x in markets.items():
+        i = info.get(x["event"]) or {}
+        p, k, m = x["p"], round(float(x["strike"]), 1), i.get("month")
+        if m is None or not 0.0 <= p <= 1.0:
+            bad.append(f"{t} fair {p} / month {m}")
+            continue
+        (lad if i.get("kind") == "greater" else bins).setdefault(m, {})[k] = p
+    tol = SURFACE_TOL_C / 100.0
+    for m, L in sorted(lad.items()):
+        ks = sorted(L)
+        for a, b in zip(ks, ks[1:]):
+            if L[b] > L[a] + tol:
+                bad.append(f"{m} above {b:g} {L[b]:.4f} > above {a:g} {L[a]:.4f}")
+    for m, B in sorted(bins.items()):
+        if sum(B.values()) > 1.0 + tol:
+            bad.append(f"{m} exact bins sum {sum(B.values()):.4f}")
+        L = lad.get(m) or {}
+        for k, p in sorted(B.items()):
+            lo, hi = L.get(round(k - 0.1, 1)), L.get(k)
+            if lo is not None and hi is not None and abs(p - (lo - hi)) > tol:
+                bad.append(f"{m} exactly {k:g} {p:.4f} vs above {k - 0.1:g} - above {k:g} "
+                           f"= {lo - hi:.4f}")
+    nmax = NEIGHBOR_MAX_C / 100.0
+    for side, surf in (("above", lad), ("exactly", bins)):
+        for m in sorted(surf):
+            n = month_add(m, 1)
+            if n not in surf:
+                continue
+            for k in sorted(set(surf[m]) & set(surf[n])):
+                if abs(surf[m][k] - surf[n][k]) > nmax:
+                    bad.append(f"{side} {k:g}: {m} {surf[m][k]:.4f} vs {n} {surf[n][k]:.4f}")
+    return bad
+
+
 def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict]
           ) -> Tuple[Dict[str, dict], Dict[str, dict], str]:
     """(markets, per-event info, why none) for the far events now."""
@@ -341,19 +412,27 @@ def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict]
         return {}, {}, f"BLS read ends {last}: too old"
     markets: Dict[str, dict] = {}
     info: Dict[str, dict] = {}
+    by_month: Dict[str, List[str]] = {}         # ONE SURFACE: a data month is in or out as one
     for ev, e in events.items():
-        close = _ts(e.get("close"))
-        if close is None:
-            continue
-        days = (close - ts) / 86400.0
+        if _ts(e.get("close")) is not None and e.get("month"):
+            by_month.setdefault(e["month"], []).append(ev)
+    for m, evs in sorted(by_month.items()):
+        days = (min(_ts(events[ev]["close"]) for ev in evs) - ts) / 86400.0
         if days < FAR_DAYS:
             continue
-        info[ev] = {"series": e["series"], "kind": e["kind"], "month": e["month"],
-                    "close": e["close"], "days": round(days, 1), "last_print": last,
-                    "mu": round(mu, 4)}
-        for t, k in e["strikes"].items():
-            markets[t] = {"p": round(p_market(e["kind"], k, mu), 4), "event": ev,
-                          "strike": k, "fetched_at": stamp}
+        mu_m = month_mu(m, mu)
+        for ev in sorted(evs):
+            e = events[ev]
+            info[ev] = {"series": e["series"], "kind": e["kind"], "month": m,
+                        "close": e["close"], "days": round(days, 1), "last_print": last,
+                        "mu": round(mu_m, 4)}
+            for t, k in e["strikes"].items():
+                markets[t] = {"p": round(p_market(e["kind"], k, mu_m), 4), "event": ev,
+                              "strike": k, "fetched_at": stamp}
+    bad = surface_check(markets, info)
+    if bad:
+        return {}, {}, (f"surface check: {len(bad)} problem(s), nothing priced -- "
+                        + "; ".join(bad[:4]) + (" ..." if len(bad) > 4 else ""))
     return markets, info, ""
 
 
@@ -414,7 +493,9 @@ def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
                "bls": sa, "last_print": last, "mu36": None if mu is None else round(mu, 4),
                "model": {"trend_months": TREND_MONTHS, "loc": LOC, "scale": SCALE, "df": DF,
                          "far_days": FAR_DAYS, "pause_before_min": PAUSE_BEFORE_MIN,
-                         "pause_after_min": PAUSE_AFTER_MIN},
+                         "pause_after_min": PAUSE_AFTER_MIN, "surface_tol_c": SURFACE_TOL_C,
+                         "neighbor_max_c": NEIGHBOR_MAX_C},
+               "months": sorted({i["month"] for i in info.values()}),
                "releases": [datetime.fromtimestamp(r, timezone.utc).isoformat()
                             for r in release_times(events)],
                "why_none": why, "events": info, "markets": markets}

@@ -19391,6 +19391,7 @@ _CONFIG_CODE_KNOBS = (
     "CPI_FAIR_ENABLE", "CPI_FAIR_TOL_CENTS", "CPI_FAIR_TTL_MIN", "CPI_FAIR_CAP",
     # the far CPI wave (2026-12-08): its series, fair life, band and cutoff
     "CPI_FAR_SERIES", "CPI_FAR_TTL_MIN", "CPI_FAR_TOL_CENTS", "CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS",
+    "CPI_FAR_CLAMP",                                        # one surface in the quotes (2026-12-08)
     # the weekend rain gate (2026-10-11); model knobs in rain_wknd_fair.py
     "RAIN_WKND_ENABLE", "RAIN_WKND_TOL_CENTS", "RAIN_WKND_TTL_MIN", "RAIN_WKND_CAP",
     # the ski-resort snowfall gate (2026-10-22); model knobs in resort_snow_fair.py
@@ -23470,6 +23471,34 @@ def cpi_far_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     return simple_fair_gate(_cpi_far_state, ticker, now_ts, ext_bid, ext_ask,
                             tol=CPI_FAR_TOL_CENTS, ttl_min=CPI_FAR_TTL_MIN,
                             label="CPI-far", cap=True)
+
+
+# ONE SURFACE IN THE QUOTES (Jack 2026-12-08: "they should all also have awareness
+# of each other such that neighboring months shouldnt be out of sync. or two
+# markets on the same month should be internally consistent"). cpi_far_fair.py
+# publishes one consistent surface (both series of a data month off one
+# distribution, neighbors checked) or nothing. Here, LAST in the quote loop and past
+# the wave guard's closing exemption and close clamp, every far CPI rung rests at
+# or under floor(fair) as a bid and at or over ceil(fair) as an ask -- the side
+# that reduces a position too. Then no mix of our own quotes on one month can be
+# traded against us (an exit ask on "above 0.2" at 52 under a 54.3 fair, while we
+# bid 37 on "above 0.3" and 17 on "exactly 0.3" of the same month, was a locked 2c
+# for the taker), and on two months the same strike never has our bid over our ask.
+# A rung past its bound moves to it; a fair under 1c rests no bid, over 99c no ask;
+# no fresh fair, nothing. Off: IMM_CPI_FAR_CLAMP=0 (env = task restart).
+CPI_FAR_CLAMP = os.environ.get("IMM_CPI_FAR_CLAMP", "1") != "0"
+
+
+def cpi_far_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[int]]:
+    """(bid cap, ask floor) on the far CPI surface: floor(fair) / ceil(fair) in
+    cents, None for a side with no room (a bid under 1c, an ask over 99c) and for
+    both with no fresh fair (mort_cap_quotes then drops that side)."""
+    e = _cpi_far_state["markets"].get(ticker)
+    if e is None or now_ts - e["ts"] > CPI_FAR_TTL_MIN * 60:
+        return None, None
+    f = e["p"] * 100.0
+    b, a = int(math.floor(f + 1e-9)), int(math.ceil(f - 1e-9))
+    return (b if b >= 1 else None), (a if a <= 99 else None)
 
 
 # WEEKEND RAIN FAIR GATE (Jack 2026-10-11, the build above; the family is
@@ -54501,6 +54530,20 @@ class IncentiveMarketMaker:
                     else:
                         log(f"{self.tag} pvd guard {t}: clear")
                     self._pvd_out[t] = _pv_out
+            # far CPI wave: LAST, and past the guard's closing exemption -- no rung
+            # past the one fair, an exit included (ONE SURFACE IN THE QUOTES)
+            if CPI_FAR_CLAMP and cpi_far_series(meta.series):
+                _cf_b = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _cf_lim = cpi_far_bounds(t, now_ts)
+                mq = mort_cap_quotes(mq, *_cf_lim)
+                _cf_a = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _cf_notes = self.__dict__.setdefault("_cpi_far_clamp_note", {})
+                _cf_key = (_cf_b, _cf_a) if _cf_a != _cf_b else None
+                if _cf_key != _cf_notes.get(t):
+                    if _cf_key is not None:
+                        log(f"{self.tag} cpi-far surface {t}: {list(_cf_b)} -> {list(_cf_a)} "
+                            f"(bid<={_cf_lim[0]} ask>={_cf_lim[1]}, position {own_pos:+.0f})")
+                    _cf_notes[t] = _cf_key
             # mortgage gate: LAST, after pads and the sub-penny snap, so
             # nothing rests within MORT_FAIR_TOL_CENTS of the fair
             if mort_caps is not None:
@@ -59075,7 +59118,9 @@ class IncentiveMarketMaker:
                 f"{CPI_FAR_TTL_MIN}m old ({_nf} priced now; cpi_far_fair.py: releases "
                 f"90+ d out, none from 8h before to 6h after a CPI release), out "
                 f"{CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS:g} d before close, a side "
-                f"{CPI_FAR_TOL_CENTS}c past the fair stands aside")
+                f"{CPI_FAR_TOL_CENTS}c past the fair stands aside; one surface: "
+                + ("every rung, an exit too, at or inside floor/ceil of the fair"
+                   if CPI_FAR_CLAMP else "OFF (IMM_CPI_FAR_CLAMP=0)"))
         if RELEASE_PAUSE:
             _cal = load_release_calendar(force=True)
             _now = datetime.now(timezone.utc)
