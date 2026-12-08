@@ -332,23 +332,38 @@ _acct: dict = {"fills": {}, "loaded": set(), "max_ts": 0.0}
 
 
 def _acct_row(f: dict) -> tuple:
+    """(ts, ticker, YES contracts signed by our book side, YES cents) for one
+    /portfolio/fills record. The sign is Kalshi's book_side (bid: we bought
+    YES, ask: we sold it), as the 07:00 ET digest reads it, never the side /
+    action labels: client.get returns this feed raw, and it labels a resting
+    ask ("no", "sell"), which the old rule (action == "buy") == (side == "yes")
+    read as a buy, so every resting sell showed as a buy and each market's
+    start position and P&L came out wrong. (The bot's client rewrites the
+    labels in get_fills only.) Jack 2026-12-08: "Yes, fix it". A fill without
+    a book_side raises rather than guess: the page keeps its last data and
+    shows the error."""
     ts = f.get("ts")
     if not isinstance(ts, (int, float)) or ts < 1e9:
         ts = datetime.fromisoformat(str(f.get("created_time")).replace("Z", "+00:00")).timestamp()
     n = _f(f.get("count_fp") or f.get("count"))
-    d = n if (f.get("action") == "buy") == (f.get("side") == "yes") else -n
+    side = f.get("book_side")
+    if side not in ("bid", "ask"):
+        raise ValueError(f"account fill {f.get('fill_id') or f.get('trade_id')} has no Kalshi book_side")
+    d = n if side == "bid" else -n
     return (float(ts), f.get("ticker") or f.get("market_ticker"), d, _f(f.get("yes_price_dollars")) * 100.0)
 
 
 def load_acct_fills(client, event: str, tickers: list, st: float) -> None:
     """Each market's account fills since `st` once, then the account's new
-    fills since the last seen (one read), the event's kept."""
+    fills since the last seen (one read), the event's kept. Only the event's
+    own fills become rows, so another market's record never stops the page."""
     def add(f):
         fid = f.get("fill_id") or f.get("trade_id")
+        if not fid or not str(f.get("ticker") or f.get("market_ticker")).startswith(event + "-"):
+            return
         row = _acct_row(f)
-        if fid and str(row[1]).startswith(event + "-"):
-            _acct["fills"][fid] = row
-            _acct["max_ts"] = max(_acct["max_ts"], row[0])
+        _acct["fills"][fid] = row
+        _acct["max_ts"] = max(_acct["max_ts"], row[0])
     for t in tickers:
         if t not in _acct["loaded"]:
             for f in paged(client, "/portfolio/fills", "fills", {"ticker": t, "min_ts": int(st), "limit": 200}):
