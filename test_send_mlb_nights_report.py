@@ -213,6 +213,79 @@ class TestMlbNightsReport(_Base):
             self.assertEqual(mr.main(["--day", "2026-11-29"]), 1)       # a failed send: rc 1
             self.assertFalse(os.path.exists(os.path.join(mr.OUT_DIR, "sent_2026-11-29.marker")))
 
+    def records(self):
+        p = os.path.join(mr.OUT_DIR, mr.RECORD)
+        if not os.path.exists(p):
+            return []
+        with open(p, encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh if x.strip()]
+
+    def test_a_real_send_records_its_night_and_only_a_real_send(self):
+        # Jack 2026-12-08: "Yes, build it" -- the next email re-marks this night against what this one said
+        sent = []
+        with mock.patch.object(mr, "send", lambda s, p, t: sent.append(s) or True), \
+                mock.patch.object(mr, "fetch_marks", lambda ts: self.marks):
+            for argv in (["--dry"], ["--test"], ["--series", "KXMLBNEXTTEAM"]):
+                self.assertEqual(mr.main(["--day", "2026-11-27"] + argv, now=self.now), 0)
+            self.assertEqual(self.records(), [])                    # checks and tests never write it
+            self.assertEqual(mr.main(["--day", "2026-11-27"], now=self.now), 0)
+            self.assertEqual(mr.main(["--day", "2026-11-27", "--force", "--window", "00:00-06:00"], now=self.now), 0)
+            recs = self.records()                                   # nor does a send on another window
+            self.assertEqual(len(recs), 1)
+            r = recs[0]
+            self.assertEqual((r["night"], r["at"], r["pnl"]), ("2026-11-27", self.now.isoformat(), 8.6))
+            self.assertAlmostEqual(r["net"], r["rew"] + r["pnl"], places=3)
+            self.assertEqual(r["series"]["KXMLBNEXTTEAM"]["pnl"], 8.6)
+            self.assertEqual([(f["key"], f["mark"], f["pnl"]) for f in r["fills"]],
+                             [(f"{A}|00:10|12|60", 25.0, 7.8), (f"{B}|01:30|48|20", 44.0, 0.8)])
+            # a forced resend later appends; the night's record stays the first (the email that went out)
+            later = utc(2026, 11, 27, 18, 0)
+            self.assertEqual(mr.main(["--day", "2026-11-27", "--force"], now=later), 0)
+            self.assertEqual(len(self.records()), 2)
+            self.assertEqual(mr.night_record(self.DAY)["at"], self.now.isoformat())
+            self.assertIsNone(mr.night_record(date(2026, 11, 26)))
+
+    def test_the_night_before_is_re_marked_against_its_own_email(self):
+        with mock.patch.object(mr, "send", lambda s, p, t: True), \
+                mock.patch.object(mr, "fetch_marks", lambda ts: self.marks):
+            self.assertEqual(mr.main(["--day", "2026-11-27"], now=self.now), 0)   # said +8.60 of trading
+        first = mr.build(self.DAY, self.now, marks=self.marks)
+        self.assertIsNone(first[3]["prev"])                          # the first night has none before it
+        self.assertNotIn("re-marked", first[0] + first[1])
+        # by the next morning A settled NO (bought 60 at 12c) and B YES (sold 20 at 48c)
+        marks = {A: {"bid": None, "ask": None, "last": 1.0, "status": "finalized", "result": "no"},
+                 B: {"bid": None, "ask": None, "last": 99.0, "status": "finalized", "result": "yes"}}
+        nxt = utc(2026, 11, 28, 12, 15)
+        subject, page, text, ctx = mr.build(date(2026, 11, 28), nxt, marks=marks)
+        p = ctx["prev"]
+        self.assertEqual(p["day"], self.DAY)
+        self.assertAlmostEqual(p["now"]["pnl"], -7.2 - 10.4, places=9)
+        self.assertAlmostEqual(p["moved"], -17.6 - 8.6, places=9)
+        self.assertAlmostEqual(p["now"]["rew"], ctx["since"]["rew"], places=9)   # its rewards are the window's
+        self.assertEqual([(m["ticker"], m["then"], m["now"]) for m in p["movers"]], [(A, 25.0, 0.0), (B, 44.0, 100.0)])
+        self.assertAlmostEqual(p["movers"][0]["moved"], -15.0, places=9)
+        self.assertEqual([s for s, _ in p["past_bar"]], ["KXMLBNEXTTEAM"])   # -17.60 + its rewards < -15
+        self.assertIn(f"Fri's night re-marked {mr.usd(p['now']['net'])}", subject)
+        self.assertIn("Night of Fri Nov 27, re-marked now", page)
+        sentence = mr.prev_sentence(p)
+        self.assertIn(sentence.replace("'", "&#x27;"), page)
+        self.assertIn(sentence, text)
+        self.assertIn("Its own email (07:15 ET Nov 27) said", sentence)
+        self.assertIn("(trading +$8.60 at its marks): its fills have moved -$26.20 since.", sentence)
+        self.assertIn("Most: KXMLBNEXTTEAM GSPRINGER to TOR bought 60 at 12c, 25c then, 0c now (-$15.00)", sentence)
+        self.assertIn("Past the -$15.00 night bar now: KXMLBNEXTTEAM", sentence)
+        self.assertTrue(all(ord(c) < 128 for c in subject + page + text))   # the task console is cp1252
+        # no record of the night before: said plainly, and the re-mark still shows
+        os.remove(os.path.join(mr.OUT_DIR, mr.RECORD))
+        p2 = mr.build(date(2026, 11, 28), nxt, marks=marks)[3]["prev"]
+        self.assertIsNone(p2["moved"])
+        self.assertEqual(p2["movers"], [])
+        self.assertIn("is not on record", mr.prev_sentence(p2))
+        # a quiet morning after: no member past the bar
+        calm = mr.build(date(2026, 11, 28), nxt, marks=self.marks)[3]["prev"]
+        self.assertEqual(calm["past_bar"], [])
+        self.assertIn("No member is past the -$15.00 night bar now.", mr.prev_sentence(calm))
+
 
 class TestNightFamily(_Base):
     """Every series in the family: members from the bot's run config, one

@@ -898,6 +898,34 @@ def book_rows(ev: dict) -> Tuple[List[dict], List[dict], List[dict]]:
     return now, resting, bk.get("quiet") or []
 
 
+def nights_split_line(r: dict) -> str:
+    """The nights row's day in parts, in one short line (Jack 2026-12-08: "Yes,
+    build it"): the row is the ET day at midnight marks, so the card says what
+    the night's own 07:15 email read, how far its fills moved after, the
+    earlier nights' positions, and any member past the night bar on these
+    marks. '' when the row has no split."""
+    sp = r.get("split") or {}
+    if not sp:
+        return ""
+    if sp.get("error"):
+        return f"the day split did not build ({sp['error']})"
+    em = sp.get("email")
+    bits = ["the ET day at midnight marks, not the night"]
+    if em:
+        bits.append(f"the night's 07:15 email {money(em.get('net'))}")
+        bits.append(f"its fills after {money(sp.get('moved_after'))}")
+    else:
+        bits.append(f"the window's fills {money(sp.get('night_fills'))}")
+    if abs(rv._f(sp.get("day_fills"))) >= 0.5:
+        bits.append(f"fills outside the window {money(sp.get('day_fills'))}")
+    bits.append(f"earlier nights {money(sp.get('carry'))}")
+    pb = sp.get("past_bar") or []
+    if pb:
+        bits.append(f"past the {money(sp.get('bar'))} night bar: "
+                    + ", ".join(f"{m['series']} {money(m['night_net'])}" for m in pb))
+    return "; ".join(bits)
+
+
 def _bk_head(*cols: str) -> str:
     return (f'<tr style="{_BK_SUB}">' + "".join(f'<td style="padding:2px 5px"{"" if i == 0 else " align=right"}>'
                                                  f'{esc(c)}</td>' for i, c in enumerate(cols)) + "</tr>")
@@ -926,8 +954,10 @@ def render_books(ctx: dict) -> str:
             sub += f' &middot; rew {esc(money(d.get("rew")))} &middot; trd {esc(money(d.get("pnl")))}'
         if r.get("since_from"):
             sub += f' &middot; since {esc(_bk_md(r["since_from"]))}'
+        ns = nights_split_line(r)
         label = (f'<b>{esc(r["label"])}</b>' + ("" if st == "live" else f' <span style="{_BK_SUB}">({esc(st)})</span>')
-                 + f'<div style="{_BK_SUB}">{sub}</div>')
+                 + f'<div style="{_BK_SUB}">{sub}</div>'
+                 + (f'<div style="{_BK_SUB}">{esc(ns)}</div>' if ns else ""))
         t.append(_bk_cells(label, _bk_num(d.get("net"), True), _bk_num(w.get("net")),
                            _bk_num(s.get("net")) if r.get("since_from") else "n/a"))
     t.append("</table>")
@@ -997,6 +1027,9 @@ def books_text(ctx: dict) -> List[str]:
                  + (f"{money(s.get('net'))} since {_bk_md(r['since_from'])}" if r.get("since_from") else "n/a")
                  + f" ({int(d.get('markets') or 0)} markets; rewards {money(d.get('rew'))}, "
                    f"trading {money(d.get('pnl'))})")
+        ns = nights_split_line(r)
+        if ns:
+            L.append(f"  {ns}")
     if resting:
         L.append("  Nothing yesterday (between periods or stopped): " + "; ".join(
             f"{r['label']} {money((r.get('since') or {}).get('net'))} since {_bk_md(r.get('since_from'))}"

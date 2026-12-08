@@ -1361,6 +1361,165 @@ def time_of_day(day: date, rows: Dict[str, dict]) -> dict:
             "fills": len(fills)}
 
 
+# THE NIGHTS ROW, SPLIT (Jack 2026-12-08: "Yes, build it"). The nights row
+# is the family's whole ET day marked at midnight, and the 12/07 review called
+# it "the night" (-$27.55) while the night's own 07:15 email read +$34.70 for
+# the same 6 fills and the same $42.11 of rewards: the window's fills moved
+# -$48.20 after 07:15 (KXHORMUZMAX-26DEC13-DEC07 sold at 17c, 49c by
+# midnight) and earlier nights' positions -$14.05. It also said "no member
+# hit its -$15 bar" on the email's marks while KXHORMUZMAX read -$37 on the
+# row's. nights_split says which part is which, from the same archive rows
+# and the same end-of-day marks as time_of_day, next to the night's own email
+# (its record, mlb_nights/nights.jsonl), and holds every member's night
+# against the bar on those same marks.
+NIGHTS_BAR = -15.0                 # a member's own bar: end it on any night worse than this (P vs NP)
+NIGHTS_WINDOW = ("00:00", "07:00")
+
+
+def nights_record(iso: str) -> Optional[dict]:
+    """The first record the nights email wrote for the night of `iso` (what
+    the email that went out said), else None."""
+    try:
+        with open(os.path.join(STATUS_DIR, "mlb_nights", "nights.jsonl"), encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("night") == iso:
+                    return r
+    except OSError:
+        pass
+    return None
+
+
+def nights_window(day: date) -> Tuple[float, float, Tuple[str, str]]:
+    """The family's quote window on `day` (code:ASTEST_MLB_WINDOW_ET in the
+    day's newest run that logged one), as (start_ts, end_ts, (HH:MM, HH:MM))."""
+    win = next((w for w in (_cfg_tuple(c.get("code:ASTEST_MLB_WINDOW_ET")) for c in reversed(day_configs(day)))
+                if len(w) == 2), NIGHTS_WINDOW)
+    base = datetime.combine(day, dtime(0), tzinfo=ET)
+
+    def at(hm: str) -> float:
+        h, m = (int(x) for x in hm.split(":"))
+        return (base + timedelta(hours=h, minutes=m)).timestamp()
+
+    return at(win[0]), at(win[1]), win
+
+
+def nights_split(day: date, rows: Dict[str, dict], specs: List[dict]) -> dict:
+    """The nights row's day in parts: rewards, the window's fills and the
+    day's other fills on its markets (each marked like time_of_day: the
+    settlement, else the market's end-of-day mark, else its last fill), the
+    positions carried in (cr + cs), and what the fills do not explain; the
+    night's own email beside it; each member's night (its day's rewards plus
+    its window fills, at these marks) against NIGHTS_BAR."""
+    import imm_quoted_windows as qw
+    s, e = et_bounds(day)
+    ws, we, win = nights_window(day)
+    mine = {t: v for t, v in rows.items() if book_of(t, specs) == "nights"}
+    settle = qw.load_settlements(STATUS_DIR, s, e)
+    fills = [f for f in qw.load_fills(STATUS_DIR, s, e) if f["t"] in mine]
+    last_px: Dict[str, float] = {}
+    for f in fills:
+        last_px[f["t"]] = f["px"]
+    per: Dict[str, dict] = defaultdict(lambda: {"rew": 0.0, "pnl": 0.0, "carry": 0.0, "night": 0.0,
+                                                "day": 0.0, "n_night": 0, "n_day": 0})
+    for t, v in mine.items():
+        p = per[series_of(t)]
+        p["rew"] += _f(v.get("rew"))
+        p["pnl"] += _f(v.get("pnl"))
+        p["carry"] += _f(v.get("cr")) + _f(v.get("cs"))
+    for f in fills:
+        v = mine[f["t"]]
+        end = settle.get(f["t"])
+        if end is None:
+            end = _cfg_num(v.get("mk1"))
+        if end is None:
+            end = last_px.get(f["t"], f["px"])
+        x = (1.0 if f["side"] == "bid" else -1.0) * f["n"] * (end - f["px"]) / 100.0
+        p = per[series_of(f["t"])]
+        if ws <= f["ts"] < we:
+            p["night"] += x
+            p["n_night"] += 1
+        else:
+            p["day"] += x
+            p["n_day"] += 1
+    tot = {k: sum(p[k] for p in per.values()) for k in ("rew", "pnl", "carry", "night", "day", "n_night", "n_day")}
+    rec = nights_record(day.isoformat())
+    email = ({"at": rec.get("at"), "rew": round(_f(rec.get("rew")), 2), "pnl": round(_f(rec.get("pnl")), 2),
+              "net": round(_f(rec.get("net")), 2), "fills": len(rec.get("fills") or [])} if rec else None)
+    members = []
+    for sname, p in per.items():
+        night_net = p["rew"] + p["night"]
+        if abs(night_net) < 0.005 and abs(p["carry"]) < 0.005 and abs(p["day"]) < 0.005:
+            continue
+        members.append({"series": sname, "rew": round(p["rew"], 2), "night_fills": round(p["night"], 2),
+                        "n_night": p["n_night"], "night_net": round(night_net, 2), "day_fills": round(p["day"], 2),
+                        "carry": round(p["carry"], 2), "day_net": round(p["rew"] + p["pnl"], 2)})
+    members.sort(key=lambda m: m["night_net"])
+    return {"window": f"{win[0]}-{win[1]}", "rew": round(tot["rew"], 2), "night_fills": round(tot["night"], 2),
+            "n_night": tot["n_night"], "day_fills": round(tot["day"], 2), "n_day": tot["n_day"],
+            "carry": round(tot["carry"], 2),
+            "unplaced": round(tot["pnl"] - tot["carry"] - tot["night"] - tot["day"], 2),
+            "net": round(tot["rew"] + tot["pnl"], 2), "email": email,
+            "moved_after": round(tot["night"] - email["pnl"], 2) if email else None,
+            "rew_outside": round(tot["rew"] - email["rew"], 2) if email else None,
+            "bar": NIGHTS_BAR, "members": members,
+            "past_bar": [m for m in members if m["night_net"] < NIGHTS_BAR],
+            "carry_past_bar": sorted((m for m in members if m["carry"] < NIGHTS_BAR), key=lambda m: m["carry"])}
+
+
+def nights_split_text(sp: dict) -> str:
+    """The split in one paragraph (evidence 1b and the email's text part)."""
+    if sp.get("error"):
+        return f"Nights pilot, the day split: FAILED ({sp['error']})."
+    em = sp.get("email")
+    parts = [f"Nights pilot, the day split: this row is the ET DAY marked at midnight, not the night. Net "
+             f"{usd(sp.get('net'))} = rewards {usd(sp.get('rew'))} + the {sp.get('window')} ET window's "
+             f"{sp.get('n_night', 0)} fill{'s' if sp.get('n_night') != 1 else ''} at midnight marks "
+             f"{usd(sp.get('night_fills'))} + {sp.get('n_day', 0)} fill{'s' if sp.get('n_day') != 1 else ''} "
+             f"outside the window {usd(sp.get('day_fills'))} + earlier nights' positions re-marked "
+             f"{usd(sp.get('carry'))}"
+             + (f" + not placed by fill (fees, closed-out marks) {usd(sp.get('unplaced'))}"
+                if abs(_f(sp.get("unplaced"))) >= 0.01 else "") + "."]
+    if em:
+        at = _ts_any(em.get("at"))
+        parts.append(f"The night's own email ({et_str(at, '%H:%M') if at else '?'} ET) said {usd(em.get('net'))} "
+                     f"(rewards {usd(em.get('rew'))}, trading {usd(em.get('pnl'))} at its marks); the window's fills "
+                     f"moved {usd(sp.get('moved_after'))} after it"
+                     + (f", and {usd(sp.get('rew_outside'))} of the day's rewards came outside the window"
+                        if abs(_f(sp.get("rew_outside"))) >= 0.01 else "") + ".")
+    else:
+        parts.append("The night's own email left no record (mlb_nights/nights.jsonl), so the window's result "
+                     "as it read at 07:15 is not split out.")
+    bar = usd(sp.get("bar"))
+    pb = sp.get("past_bar") or []
+    parts.append(f"Night bar ({bar}: a member's day rewards plus that night's fills, at these midnight marks): "
+                 + (", ".join(f"**{m['series']} {usd(m['night_net'])} PAST**" for m in pb) if pb else
+                    "no member past it") + ".")
+    cb = sp.get("carry_past_bar") or []
+    if cb:
+        parts.append(f"Earlier nights' positions that lost more than {usd(-_f(sp.get('bar')), False)} on the day "
+                     f"(carry, not this night): " + ", ".join(f"{m['series']} {usd(m['carry'])}" for m in cb) + ".")
+    return " ".join(parts)
+
+
+def _ts_any(v) -> Optional[float]:
+    """An ISO time or epoch seconds as epoch seconds, else None."""
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        pass
+    try:
+        d = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp()
+    except ValueError:
+        return None
+
+
 def unmapped_book_keys(day: date) -> List[dict]:
     """Strategy-shaped config keys (BOOK_KEY_RX) in the day's bot runs that
     BOOK_KEYS_KNOWN does not map: a strategy the table may not name."""
@@ -1450,6 +1609,13 @@ def sec_books(day: date) -> dict:
     cheap_check = ({"rewards": round(_f(crow.get("rewards")), 2), "fill_cost": round(_f(crow.get("fill_cost")), 2),
                     "markets": crow.get("markets")} if crow else None)
     live = [r for r in rows if not r.get("quiet")]
+    # the nights row in parts, beside the night's own email (Jack 2026-12-08)
+    for r in live:
+        if r.get("key") == "nights" and (r.get("day") or {}).get("markets"):
+            try:
+                r["split"] = nights_split(day, mrows, specs)
+            except Exception as ex:          # noqa: BLE001 -- a report line, never the section
+                r["split"] = {"error": f"{type(ex).__name__}: {ex}"}
     dark = [r["key"] for r in live if r.get("status") == "live" and not (r.get("day") or {}).get("markets")]
     return {"day": iso, "strategies": live, "quiet": [r for r in rows if r.get("quiet")], "families": frows,
             "tie": tie, "time_of_day": tod, "cheap_report": cheap_check, "dark": dark,
@@ -1537,6 +1703,9 @@ def _ev_books(ev: dict, a) -> None:
           f"{usd(d.get('cr'))} and settled {usd(d.get('cs'))}); {_f(d.get('held')):,.0f} contracts held, so one "
           f"0.1c tick is {usd(d.get('tick'), False)}"
           + (": **WITHIN A TICK**." if _within_tick(d.get("net"), d.get("held")) else "."))
+    nt = next((r for r in bk.get("strategies") or [] if r.get("key") == "nights" and r.get("split")), None)
+    if nt:
+        a("\n" + nights_split_text(nt["split"]))
     q = bk.get("quiet") or []
     if q:
         a("\nNot running and holding nothing in 7 days: "

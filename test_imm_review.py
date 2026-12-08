@@ -3949,6 +3949,71 @@ class BooksTests(Base):
         self.assertEqual((b["07-12"]["fills"], b["17-24"]["rew"]), (0, 0.0))
         self.assertEqual((td["carry"], td["unplaced"], td["rew_hours"], td["rew_archive"]), (0.3, 0.0, 5.0, 5.0))
 
+    def test_the_nights_row_split_beside_its_own_email(self):
+        # Jack 2026-12-08: "Yes, build it". The row is the family's ET day at midnight marks; the 12/07
+        # review called it "the night" (-$27.55) while the night's 07:15 email read +$34.70
+        rows = dict(self.rows)
+        rows["KXNIGHT-26X-A"] = _row(rew=2, pnl=0.2, cr=-0.5, mk1=45)     # bought 10 at 40c in the window,
+        rows["KXNIGHT-26X-B"] = _row(rew=1, pnl=-60, cr=-20, mk1=60)      # sold 4 at 50c by day; sold 100 at 20c
+        self.archive(DAY, rows)
+        fills = [{"ts": _ts(DAY, 2), "fill_id": "a", "ticker": "KXNIGHT-26X-A", "our_book_side": "bid",
+                  "yes_price_cents": 40.0, "count": 10.0},
+                 {"ts": _ts(DAY, 13), "fill_id": "b", "ticker": "KXNIGHT-26X-A", "our_book_side": "ask",
+                  "yes_price_cents": 50.0, "count": 4.0},
+                 {"ts": _ts(DAY, 3), "fill_id": "c", "ticker": "KXNIGHT-26X-B", "our_book_side": "ask",
+                  "yes_price_cents": 20.0, "count": 100.0},
+                 {"ts": _ts(DAY, 3), "fill_id": "c", "ticker": "KXNIGHT-26X-B", "our_book_side": "ask",
+                  "yes_price_cents": 20.0, "count": 100.0},                 # the sink's double write: once
+                 {"ts": _ts(DAY, 4), "fill_id": "d", "ticker": "KXOTHER-1-T1", "our_book_side": "bid",
+                  "yes_price_cents": 10.0, "count": 50.0}]                  # not the family's
+        for u in rv.utc_dates(DAY):
+            self.jsonl(f"fills_{u}.jsonl", [f for f in fills if
+                                            datetime.fromtimestamp(f["ts"], timezone.utc).date().isoformat() == u])
+        bk = self.books()
+        n = next(r for r in bk["strategies"] if r["key"] == "nights")
+        sp = n["split"]
+        self.assertEqual((sp["window"], sp["rew"], sp["net"]), ("00:00-07:00", 3.0, n["day"]["net"]))
+        self.assertEqual((sp["night_fills"], sp["n_night"]), (-39.5, 2))        # +0.50 and -40.00 at midnight
+        self.assertEqual((sp["day_fills"], sp["n_day"], sp["carry"], sp["unplaced"]), (0.2, 1, -20.5, 0.0))
+        self.assertIsNone(sp["email"])                                       # the email left no record
+        self.assertEqual([(m["series"], m["night_net"]) for m in sp["past_bar"]], [("KXNIGHT", -36.5)])
+        self.assertEqual([(m["series"], m["carry"]) for m in sp["carry_past_bar"]], [("KXNIGHT", -20.5)])
+        txt = rv.nights_split_text(sp)
+        self.assertIn("this row is the ET DAY marked at midnight, not the night", txt)
+        self.assertIn("the 00:00-07:00 ET window's 2 fills at midnight marks -$39.50", txt)
+        self.assertIn("left no record", txt)
+        self.assertIn("**KXNIGHT -$36.50 PAST**", txt)
+        self.assertIn("(carry, not this night): KXNIGHT -$20.50", txt)
+        # the night's own email: its first record (a forced resend appends a second)
+        self.jsonl(os.path.join("mlb_nights", "nights.jsonl"), [
+            {"night": DAY.isoformat(), "at": "2026-11-24T12:15:03+00:00", "rew": 2.5, "pnl": -2.0, "net": 0.5,
+             "fills": [{}, {}]},
+            {"night": DAY.isoformat(), "at": "2026-11-24T18:00:00+00:00", "rew": 2.5, "pnl": -9.0, "net": -6.5},
+            {"night": (DAY - timedelta(days=1)).isoformat(), "rew": 9, "pnl": 9, "net": 18}])
+        sp = next(r for r in self.books()["strategies"] if r["key"] == "nights")["split"]
+        self.assertEqual(sp["email"], {"at": "2026-11-24T12:15:03+00:00", "rew": 2.5, "pnl": -2.0, "net": 0.5,
+                                       "fills": 2})
+        self.assertEqual((sp["moved_after"], sp["rew_outside"]), (-37.5, 0.5))
+        txt = rv.nights_split_text(sp)
+        self.assertIn("The night's own email (07:15 ET) said +$0.50 (rewards +$2.50, trading -$2.00 at its "
+                      "marks); the window's fills moved -$37.50 after it, and +$0.50 of the day's rewards came "
+                      "outside the window.", txt)
+        L = []
+        rv._ev_books({"books": self.books()}, L.append)
+        self.assertIn("Nights pilot, the day split:", "\n".join(L))
+        # the email card and its text part carry it in one line
+        ctx = {"day": DAY, "ev": {"books": self.books()}}
+        line = ("the ET day at midnight marks, not the night; the night's 07:15 email +$0; its fills after -$38; "
+                "earlier nights -$20; past the -$15 night bar: KXNIGHT -$36")
+        self.assertIn(sr.esc(line), sr.render_books(ctx))
+        self.assertIn("  " + line, "\n".join(sr.books_text(ctx)))
+        # no split on another row, and a failed split is a line, never the section
+        self.assertEqual(sr.nights_split_line({"key": "cheap"}), "")
+        with mock.patch.object(rv, "nights_split", side_effect=ValueError("bad")):
+            sp = next(r for r in self.books()["strategies"] if r["key"] == "nights")["split"]
+        self.assertEqual(sp, {"error": "ValueError: bad"})
+        self.assertIn("FAILED (ValueError: bad)", rv.nights_split_text(sp))
+
     def test_the_email_card_and_its_compact_form(self):
         bk = self.books()
         ctx = {"day": DAY, "ev": {"books": bk}}

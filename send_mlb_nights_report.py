@@ -45,6 +45,12 @@ prices and the active reward programs; nothing here imports incentive_mm.
     stop, a veto, a failed test of the bar, or waiting on your yes) and what a
     night would have made, MODELLED: floor-checked rewards, and trading from
     the public tape's makers at our fill share.
+  - THE NIGHT BEFORE, RE-MARKED (2026-12-08, Jack: "Yes, build it"): the
+    previous night at this run's marks, next to what its own email said
+    (OUT_DIR/nights.jsonl, one record per night a real send writes), the
+    fills that moved most since, and any member past NIGHT_BAR now; the
+    subject carries its net. The morning review splits its ET-day row the
+    same way, from the same record.
 The "night" of day D is D 00:00-07:00 ET; "since start" runs from a series'
 first night to the run. A sent-marker per day keeps it to one email; --force
 resends, --dry builds and prints without sending, --test prefixes the
@@ -98,6 +104,18 @@ MOVE_CENTS = 15.0
 PROGRAM_PAGES = 30
 MAX_ROWS = 25
 SEND_TRIES, SEND_WAIT = 3, 20
+# THE NIGHT BEFORE, RE-MARKED (Jack 2026-12-08: "Yes, build it"). This email
+# marks a night's fills at about 07:15 and never revises them; the morning
+# review marks the same fills at midnight a day later, with the positions of
+# earlier nights. On 12/07 the email read +$34.70 and the review -$27.55 for
+# the same 6 fills and the same $42.11 of rewards: KXHORMUZMAX-26DEC13-DEC07,
+# sold at 17c at 03:09 ET, was 23c at 07:15 and 49c by midnight. So each
+# email also re-marks the night before at its own marks now, next to what the
+# night's own email said (RECORD: one line a night, written when the email
+# goes out), and names the fills that moved and any member past NIGHT_BAR.
+RECORD = "nights.jsonl"
+NIGHT_BAR = -15.0                  # a member's own bar: end it on any night worse than this (P vs NP)
+MOVERS = 3
 
 # What each series was expected to make a night when it went live, written
 # before its first night (MODELLED). KXMLBNEXTTEAM: the bot's floor projection
@@ -779,9 +797,10 @@ def summarize(fills: List[dict], cyc: Dict[str, dict], marks: Dict[str, dict]) -
         pnl += p
         pos[t][0] += s * n
         pos[t][1] += s * n * px
-        rows.append({"ts": _ts(r.get("ts")), "ticker": t, "side": "bought" if s > 0 else "sold",
+        ts = _ts(r.get("ts"))
+        rows.append({"ts": ts, "ticker": t, "side": "bought" if s > 0 else "sold",
                      "px": px, "n": n, "mark": mk, "basis": basis, "pnl": p,
-                     "taker": bool(r.get("is_taker"))})
+                     "taker": bool(r.get("is_taker")), "key": fill_key(t, ts, px, n)})
     positions = []
     for t, (net, cost) in pos.items():
         if abs(net) < 1e-9:
@@ -811,6 +830,104 @@ def merge(parts: List[dict]) -> dict:
     out["fills"].sort(key=lambda x: x["ts"] or 0)
     out["positions"].sort(key=lambda x: x["mtm"])
     return out
+
+
+# ---- the night before, re-marked (Jack 2026-12-08) ---------------------------
+
+def fill_key(t: str, ts: Optional[float], px: float, n: float) -> str:
+    """One fill as the record and the email's own table both name it: the
+    market, the ET minute, the price and the size."""
+    hm = datetime.fromtimestamp(ts, ET).strftime("%H:%M") if ts else "--:--"
+    return f"{t}|{hm}|{px:.0f}|{n:.0f}"
+
+
+def record_night(day: date, now: datetime, ctx: dict) -> None:
+    """Append what this email said about its night to OUT_DIR/RECORD: the
+    totals, each series and each fill at this run's marks. Written by a real
+    send only (main), so a later email can set the night re-marked against it."""
+    n = ctx["night"]
+    rec = {"night": day.isoformat(), "at": now.astimezone(timezone.utc).isoformat(),
+           "rew": round(n["rew"], 4), "pnl": round(n["pnl"], 4), "net": round(n["net"], 4),
+           "series": {r["series"]: {"rew": round(r["night"]["rew"], 4), "pnl": round(r["night"]["pnl"], 4),
+                                    "net": round(r["night"]["net"], 4)} for r in ctx["rows"] if r["member"]},
+           "fills": [{"key": f["key"], "mark": f["mark"], "pnl": round(f["pnl"], 4)} for f in n["fills"]]}
+    with open(os.path.join(OUT_DIR, RECORD), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+
+
+def night_record(day: date) -> Optional[dict]:
+    """The first record of `day`'s night: what its own email said (a later
+    --force resend appends; the first is the one that went out)."""
+    try:
+        with open(os.path.join(OUT_DIR, RECORD), encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("night") == day.isoformat():
+                    return r
+    except OSError:
+        pass
+    return None
+
+
+def remark(prev_day: date, parts: Dict[str, dict], members: Set[str]) -> dict:
+    """The night of `prev_day` at this run's marks (`parts`: each member's
+    summarize over that window), set against its own email's record: how
+    far its fills moved since, the fills that moved most, and the members
+    whose night now reads worse than NIGHT_BAR."""
+    now_ = merge(list(parts.values()))
+    rec = night_record(prev_day)
+    then: Dict[str, List[float]] = defaultdict(list)
+    for f in (rec or {}).get("fills") or []:
+        then[f.get("key")].append(_num(f.get("pnl")))
+    movers = []
+    if rec is not None:
+        for f in now_["fills"]:
+            was = then.get(f["key"])
+            if not was:
+                continue
+            p0 = was.pop(0)
+            m0 = next((x.get("mark") for x in rec["fills"] if x.get("key") == f["key"]), None)
+            movers.append({"ticker": f["ticker"], "side": f["side"], "px": f["px"], "n": f["n"],
+                           "then": m0, "now": f["mark"], "moved": f["pnl"] - p0})
+        movers.sort(key=lambda x: -abs(x["moved"]))
+    past = sorted(((s, p["net"]) for s, p in parts.items() if p["net"] < NIGHT_BAR), key=lambda x: x[1])
+    return {"day": prev_day, "now": now_, "then": rec, "members": len(members),
+            "series_quoted": sum(1 for p in parts.values() if p["quoted"]),
+            "moved": (now_["pnl"] - _num(rec.get("pnl"))) if rec is not None else None,
+            "movers": [m for m in movers if abs(m["moved"]) >= 0.005][:MOVERS], "past_bar": past}
+
+
+def prev_sentence(prev: dict) -> str:
+    """The night before in words (ASCII: the task console is cp1252)."""
+    d, n, rec = prev["day"], prev["now"], prev["then"]
+    out = [f"The night of {d:%a %b} {d.day}, re-marked now: {usd(n['net'])} (rewards {usd(n['rew'], False)} "
+           f"modelled, trading {usd(n['pnl'])} on {len(n['fills'])} fill{'s' if len(n['fills']) != 1 else ''} "
+           f"at the last trade now)."]
+    if rec is None:
+        out.append(f"What its own email said is not on record ({RECORD} keeps each email's night from 12/08).")
+    else:
+        at = _ts(rec.get("at"))
+        when = f" ({_et(at, '%H:%M')} ET {_et(at, '%b')} {datetime.fromtimestamp(at, ET).day})" if at else ""
+        if n["fills"]:
+            out.append(f"Its own email{when} said {usd(_num(rec.get('net')))} (trading "
+                       f"{usd(_num(rec.get('pnl')))} at its marks): its fills have moved {usd(prev['moved'])} since.")
+        else:
+            out.append(f"Its own email{when} said {usd(_num(rec.get('net')))}; no fills, so nothing to re-mark.")
+        if prev["movers"]:
+            out.append("Most: " + "; ".join(
+                f"{series_of(m['ticker'])} {short(m['ticker'])} {m['side']} {m['n']:,.0f} at {m['px']:.0f}c, "
+                + (f"{m['then']:.0f}c then, " if m.get("then") is not None else "")
+                + (f"{m['now']:.0f}c now" if m.get("now") is not None else "no mark now")
+                + f" ({usd(m['moved'])})" for m in prev["movers"]) + ".")
+    out.append((f"Past the {usd(NIGHT_BAR)} night bar now: "
+                + ", ".join(f"{s} {usd(v)}" for s, v in prev["past_bar"]) + ".") if prev["past_bar"] else
+               f"No member is past the {usd(NIGHT_BAR)} night bar now.")
+    out.append("The morning review reads the whole ET day at midnight marks, with the positions of earlier "
+               "nights; the since-start row marks every position now.")
+    return " ".join(out)
 
 
 def moves(cyc: Dict[str, dict], marks: Dict[str, dict]) -> List[dict]:
@@ -1155,6 +1272,19 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
     rows.sort(key=lambda r: (not r["member"], -r["night"]["net"], -(r["expected"] or (0, 0))[0], r["series"]))
     night, since = merge(n_parts), merge(s_parts)
     mv.sort(key=lambda x: -abs(x["to"] - x["from"]))
+    # the night before, re-marked now (Jack 2026-12-08: "Yes, build it")
+    prev_day = max((d for d in fam["nights"] if d < day and fam["members"].get(d)), default=None)
+    prev = None
+    if prev_day is not None:
+        ps, pe = night_bounds(prev_day, window)
+        pmem = fam["members"][prev_day]
+        parts = {}
+        for s in sorted(pmem):
+            if s not in spans:
+                continue
+            pf = [r for r in fills_by.get(s, []) if ps.timestamp() <= (_ts(r.get("ts")) or 0) < pe.timestamp()]
+            parts[s] = summarize(pf, agg_cycles(hours.get(s, {}), ps, pe), marks)
+        prev = remark(prev_day, parts, pmem)
 
     last_night = (until - timedelta(minutes=1)).astimezone(ET).date()
     nights_done = max(0, (min(day, last_night) - FIRST_NIGHT).days + 1)
@@ -1174,12 +1304,14 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
            "status": status, "nights_done": nights_done, "nights_left": nights_left,
            "members_tonight": sorted(tonight), "series_quoted": quoted_series, "floor": fam_floor,
            "source": fam["source"], "window": window, "until": until.isoformat(),
-           "programs_read": programs is not None, "timing": timing}
+           "programs_read": programs is not None, "timing": timing, "prev": prev}
     wd = f"{day:%a %b} {day.day}"
     nf_ = len(night["fills"])
     subject = (f"{LABEL}, {wd}: {usd(night['net'])} net (rewards {usd(night['rew'], False)} modelled, "
                f"trading {usd(night['pnl'])}), {nf_} fill{'s' if nf_ != 1 else ''}, "
-               f"{quoted_series} of {len(tonight)} series quoted; since start {usd(since['net'])}")
+               f"{quoted_series} of {len(tonight)} series quoted; "
+               + (f"{prev['day']:%a}'s night re-marked {usd(prev['now']['net'])}; " if prev else "")
+               + f"since start {usd(since['net'])}")
 
     def block(lbl, s, n_series):
         return [lbl, n_series, f"{len(s['quoted'])} / {len(s['events'])}", f"{len(s['fills'])}",
@@ -1197,8 +1329,12 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
          f'{nights_done + nights_left}; {nights_left} left.</p>',
          _tbl(["", "series quoted", "markets / events quoted", "fills", "bought / sold ct",
                "rewards (modelled)", "trading (at last trade)", "net"],
-              [block("This night", night, f"{quoted_series} of {len(tonight)}"),
-               block("Since start", since, f"{sum(1 for r in rows if r['since']['quoted'])} of {len(rows)}")])]
+              [block("This night", night, f"{quoted_series} of {len(tonight)}")]
+              + ([block(f"Night of {prev['day']:%a %b} {prev['day'].day}, re-marked now", prev["now"],
+                        f"{prev['series_quoted']} of {prev['members']}")] if prev else [])
+              + [block("Since start", since, f"{sum(1 for r in rows if r['since']['quoted'])} of {len(rows)}")])]
+    if prev:
+        h.append(f'<p style="margin:0 0 10px 0;font-size:13px">{_html.escape(prev_sentence(prev))}</p>')
     if fam_floor:
         h.append(f'<p style="margin:0 0 10px 0;font-size:13px">Payout floor (modelled: Kalshi pays a '
                  f'market\'s period only once it accrues $1): in the periods still open, '
@@ -1337,6 +1473,8 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
              f"{nf_} fills, rewards {usd(night['rew'], False)} (modelled), trading {usd(night['pnl'])}, "
              f"net {usd(night['net'])}.",
              f"Since start: rewards {usd(since['rew'], False)}, trading {usd(since['pnl'])}, net {usd(since['net'])}."]
+    if prev:
+        lines.insert(3, prev_sentence(prev))
     for r in rows:
         n = r["night"]
         lines.append(f"  {r['series']}: " + (
@@ -1431,6 +1569,8 @@ def main(argv: Optional[list] = None, now: Optional[datetime] = None) -> int:
     if not (a.test or series):
         with open(marker, "w", encoding="utf-8") as fh:
             fh.write(now.isoformat())
+        if not a.window:
+            record_night(day, now, ctx)  # what this email said: the next one re-marks it (Jack 2026-12-08)
     return 0
 
 
