@@ -2,6 +2,8 @@
 STATUS_DIR (fills, cycle log, guard sink, selection snapshot, run config, bot
 state), marks and reward programs handed in. No network: the Kalshi reads are
 stubbed in every test."""
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -60,7 +62,8 @@ class _Base(unittest.TestCase):
                   mock.patch.object(mr, "OUT_DIR", os.path.join(self.tmp, "mlb_nights")),
                   # never the network: the API reads are stubbed (a test may hand its own in)
                   mock.patch.object(mr, "fetch_marks", lambda ts: {}),
-                  mock.patch.object(mr, "fetch_programs", lambda ts, now: {})):
+                  mock.patch.object(mr, "fetch_programs", lambda ts, now: {}),
+                  mock.patch.object(mr, "fetch_series_programs", lambda s, now: {})):
             p.start()
             self.addCleanup(p.stop)
 
@@ -481,6 +484,131 @@ class TestNightFamily(_Base):
         sel = mr.load_selection({NEW}, *mr.night_bounds(date(2026, 11, 28)))
         self.assertEqual(sel[NEW][N2], Counter({"payout_floor": 2}))
         self.assertNotIn("KXMLBNEXTTEAM", sel)
+
+    def test_each_member_shows_its_reward_program(self):
+        # Jack 2026-12-08: "Yes, add it" -- a member with no program earns nothing, and the "sat
+        # out" reasons cannot say why: a market with none never reaches the bot's selection
+        seen = []
+        live_end = utc(2026, 12, 3, 4, 59).timestamp()
+        sp = {"KXMLBNEXTTEAM": {"live": 2, "live_lo": live_end, "live_hi": live_end, "next_n": 0,
+                                "next_start": None, "last_end": None},
+              NEW: {"live": 0, "live_lo": None, "live_hi": None, "next_n": 0, "next_start": None,
+                    "last_end": utc(2026, 11, 28, 5).timestamp()}}
+        with mock.patch.object(mr, "fetch_series_programs", lambda s, now: seen.append(sorted(s)) or sp):
+            subject, page, text, ctx = mr.build(date(2026, 11, 28), self.now, marks=self.marks)
+        self.assertEqual(seen, [["KXMLBNEXTTEAM", NEW]])          # tonight's members, one read a run
+        rows = {r["series"]: r for r in ctx["rows"]}
+        self.assertEqual(rows[NEW]["program"], sp[NEW])
+        self.assertIs(ctx["series_programs"], sp)
+        self.assertIn("reward program (Kalshi, now)", page)
+        self.assertIn("live on 2 markets to Dec 2 23:59 ET", page)
+        self.assertIn("<b>none since Nov 28 00:00 ET</b>", page)
+        self.assertEqual(ctx["program_summary"],
+                         "Reward programs on Kalshi now: 1 of 2 members has one live; 1 has none and none "
+                         f"coming (none since Nov 28 00:00 ET: {NEW}). The bot quotes only markets with a "
+                         "live program, so a member with none earns nothing until Kalshi lists a new one.")
+        self.assertIn(ctx["program_summary"], page)
+        self.assertIn(ctx["program_summary"], text)
+        self.assertIn(f"  {NEW}: 1 of 2 markets, 1 fills", text)
+        self.assertIn("; program: none since Nov 28 00:00 ET", text)
+        self.assertIn("; program: live on 2 markets to Dec 2 23:59 ET", text)
+        self.assertTrue(all(ord(c) < 128 for c in subject + page + text))
+
+    def test_a_failed_members_read_says_not_read(self):
+        with mock.patch.object(mr, "fetch_series_programs", lambda s, now: None):
+            page, text = mr.build(date(2026, 11, 28), self.now, marks=self.marks)[1:3]
+        self.assertIn("Reward programs: not read (kalshi_reads unavailable).", page)
+        self.assertIn("; program: not read", text)
+
+    def test_handed_programs_skip_the_members_read(self):
+        with mock.patch.object(mr, "fetch_series_programs", side_effect=AssertionError("read")):
+            _, page, text, ctx = mr.build(date(2026, 11, 28), self.now, marks=self.marks,
+                                          programs=self.programs)
+        self.assertIsNone(ctx["series_programs"])
+        self.assertEqual(ctx["program_summary"], "")
+        self.assertNotIn("program:", text)
+        self.assertNotIn("Reward programs", page)
+
+
+def prog(t, start, end, paid=False, kind="liquidity"):
+    z = lambda d: d.isoformat().replace("+00:00", "Z")  # noqa: E731
+    return {"market_ticker": t, "start_date": z(start), "end_date": z(end), "paid_out": paid,
+            "incentive_type": kind}
+
+
+class TestSeriesPrograms(unittest.TestCase):
+    """Each member's programs from one per-series read (Jack 2026-12-08: "Yes, add it")."""
+    NOW = utc(2026, 12, 8, 21)
+
+    def test_view_sorts_live_coming_and_ended(self):
+        ps = [prog("KXA-1", utc(2026, 12, 1, 5), utc(2026, 12, 13, 5)),
+              prog("KXA-1", utc(2026, 12, 5, 5), utc(2026, 12, 15, 5)),     # overlapping: the later end
+              prog("KXA-2", utc(2026, 12, 1, 5), utc(2026, 12, 10, 5)),
+              prog("KXA-3", utc(2026, 12, 9, 5), utc(2026, 12, 12, 5)),     # not started
+              prog("KXA-3", utc(2026, 12, 10, 5), utc(2026, 12, 12, 5)),
+              prog("KXA-4", utc(2026, 11, 26, 5), utc(2026, 11, 29, 5)),    # ended
+              prog("KXA-4", utc(2026, 11, 20, 5), utc(2026, 11, 23, 5)),
+              prog("KXA-5", utc(2026, 12, 1, 5), utc(2026, 12, 13, 5), paid=True),   # paid out: not live
+              prog("KXA-6", utc(2026, 12, 1, 5), utc(2026, 12, 13, 5), kind="volume"),
+              prog("KXAB-1", utc(2026, 12, 1, 5), utc(2026, 12, 13, 5))]    # another series
+        v = mr.series_program_view(ps, "KXA", self.NOW.timestamp())
+        self.assertEqual(v, {"live": 2, "live_lo": utc(2026, 12, 10, 5).timestamp(),
+                             "live_hi": utc(2026, 12, 15, 5).timestamp(), "next_n": 1,
+                             "next_start": utc(2026, 12, 9, 5).timestamp(),
+                             "last_end": utc(2026, 11, 29, 5).timestamp()})
+        self.assertEqual(mr.program_words(v), "live on 2 markets to Dec 10 00:00 ET - Dec 15 00:00 ET; "
+                                              "next on 1 market from Dec 9 00:00 ET")
+
+    def test_words(self):
+        e = utc(2026, 11, 29, 5).timestamp()
+        one = utc(2026, 12, 13, 5).timestamp()
+        self.assertEqual(mr.program_words(None), "not read")
+        self.assertEqual(mr.program_words(mr.series_program_view([], "KXA", self.NOW.timestamp())),
+                         "none on Kalshi")
+        self.assertEqual(mr.program_words({"live": 0, "next_n": 0, "last_end": e}), "none since Nov 29 00:00 ET")
+        self.assertEqual(mr.program_words({"live": 0, "next_n": 9, "next_start": utc(2026, 12, 9, 5).timestamp(),
+                                           "last_end": e}),
+                         "none live; next on 9 markets from Dec 9 00:00 ET (last ended Nov 29 00:00 ET)")
+        self.assertEqual(mr.program_words({"live": 1, "live_lo": one, "live_hi": one, "next_n": 0}),
+                         "live on 1 market to Dec 13 00:00 ET")
+
+    def test_summary_groups_the_members_with_none(self):
+        e1, e2 = utc(2026, 11, 29, 5).timestamp(), utc(2026, 12, 3, 5).timestamp()
+        sp = {"KXL": {"live": 3, "live_lo": e2, "live_hi": e2, "next_n": 0},
+              "KXN1": {"live": 0, "next_n": 0, "last_end": e2},
+              "KXN2": {"live": 0, "next_n": 0, "last_end": e1},
+              "KXN3": {"live": 0, "next_n": 0, "last_end": e1},
+              "KXN4": {"live": 0, "next_n": 0, "last_end": None},
+              "KXC": {"live": 0, "next_n": 2, "next_start": e2, "last_end": None}}
+        self.assertEqual(
+            mr.program_summary(["KXL", "KXN1", "KXN2", "KXN3", "KXN4", "KXC", "KXU"], sp),
+            "Reward programs on Kalshi now: 1 of 7 members has one live; 1 has none live but one coming "
+            "(KXC); 4 have none and none coming (none on Kalshi: KXN4; none since Nov 29 00:00 ET: KXN2, "
+            "KXN3; none since Dec 3 00:00 ET: KXN1); 1 not read (KXU). The bot quotes only markets with a "
+            "live program, so a member with none earns nothing until Kalshi lists a new one.")
+        self.assertEqual(mr.program_summary([], sp), "")
+        self.assertEqual(mr.program_summary(["KXL"], None), "Reward programs: not read (kalshi_reads unavailable).")
+        self.assertEqual(mr.program_summary(["KXL"], sp), "Reward programs on Kalshi now: 1 of 1 members has one live.")
+
+    def test_fetch_reads_each_series_and_leaves_out_a_failed_one(self):
+        calls = []
+
+        def fake(path, params=None, items_key="markets", **kw):
+            calls.append((path, dict(params), items_key))
+            if params["series_ticker"] == "KXBAD":
+                raise RuntimeError("429")
+            return [prog("KXA-1", utc(2026, 12, 1, 5), utc(2026, 12, 13, 5))]
+
+        with mock.patch("kalshi_reads.kalshi_get_all", fake), contextlib.redirect_stdout(io.StringIO()) as out:
+            got = mr.fetch_series_programs({"KXA", "KXBAD"}, self.NOW)
+        self.assertEqual([c[1]["series_ticker"] for c in calls], ["KXA", "KXBAD"])
+        self.assertEqual({c[0] for c in calls}, {"/incentive_programs"})
+        self.assertEqual({c[2] for c in calls}, {"incentive_programs"})
+        self.assertNotIn("status", calls[0][1])                     # every status, one read
+        self.assertEqual(got["KXA"]["live"], 1)
+        self.assertNotIn("KXBAD", got)                              # its cell says "not read"
+        self.assertIn("KXBAD read failed", out.getvalue())
+        self.assertEqual(mr.fetch_series_programs([], self.NOW), {})
 
 
 class TestConsidered(_Base):
