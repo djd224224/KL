@@ -721,6 +721,126 @@ def fetch_programs(tickers: Set[str], now: datetime) -> Optional[Dict[str, Tuple
     return out
 
 
+# ---- each member's reward program on Kalshi (Jack 2026-12-08: "Yes, add it") --
+# The bot quotes only markets with a live liquidity program, and a market with
+# none never reaches its selection, so the "sat out" reasons cannot say why a
+# member earns nothing. On 12/08 14 of the 30 members had no program live or
+# coming (KXNFCI, KXUSHOME, KXPCEHEAD, KXHOUSECONTEMPTANY and KXNVDACHARGE had
+# none since Nov 29 00:00 ET, one night into the pilot).
+
+def series_program_view(programs: Iterable[dict], series: str, now_ts: float) -> dict:
+    """One series' liquidity programs, as the email shows them: "live" = the
+    markets with a program running now (not paid out; overlapping programs
+    unioned, the bot's fetch_programs), "live_lo" / "live_hi" = the earliest
+    and latest of their ends, "next_n" / "next_start" = the markets with one
+    not started yet and the first start, "last_end" = the newest end of one
+    that has finished."""
+    live: Dict[str, float] = {}
+    nxt: Dict[str, float] = {}
+    last_end: Optional[float] = None
+    for p in programs:
+        t = str(p.get("market_ticker") or "")
+        if p.get("incentive_type") != "liquidity" or series_of(t) != series:
+            continue
+        a, b = _ts(p.get("start_date")), _ts(p.get("end_date"))
+        if a is None or b is None:
+            continue
+        if b <= now_ts:
+            last_end = b if last_end is None else max(last_end, b)
+        elif a > now_ts:
+            nxt[t] = min(nxt.get(t, a), a)
+        elif not p.get("paid_out"):
+            live[t] = max(live.get(t, b), b)
+    ends = sorted(live.values())
+    return {"live": len(live), "live_lo": ends[0] if ends else None, "live_hi": ends[-1] if ends else None,
+            "next_n": len(nxt), "next_start": min(nxt.values()) if nxt else None, "last_end": last_end}
+
+
+def fetch_series_programs(series: Iterable[str], now: datetime) -> Optional[Dict[str, dict]]:
+    """{series: series_program_view(...)}: one GET /incentive_programs?
+    series_ticker=<series> per series, every status (live, upcoming and ended
+    come back together, ~0.1-1 s a series), paged by next_cursor
+    (kalshi_reads). A series whose read fails is left out (its cell says "not
+    read"); None when kalshi_reads is unavailable."""
+    want = sorted(_as_set(series))
+    if not want:
+        return {}
+    try:
+        from kalshi_reads import kalshi_get_all
+    except Exception as e:  # noqa: BLE001
+        print(f"series programs: kalshi_reads unavailable ({type(e).__name__})")
+        return None
+    out: Dict[str, dict] = {}
+    now_ts = now.timestamp()
+    for s in want:
+        try:
+            ps = kalshi_get_all("/incentive_programs", {"series_ticker": s, "limit": 1000},
+                                items_key="incentive_programs", max_pages=PROGRAM_PAGES)
+        except Exception as e:  # noqa: BLE001
+            print(f"series programs: {s} read failed ({type(e).__name__}: {str(e)[:80]})")
+            continue
+        out[s] = series_program_view(ps, s, now_ts)
+    return out
+
+
+def _when(ts: float) -> str:
+    d = datetime.fromtimestamp(ts, ET)
+    return f"{d:%b} {d.day} {d:%H:%M} ET"
+
+
+def program_words(v: Optional[dict]) -> str:
+    """A member's program in words: "live on 12 markets to Dec 13 00:00 ET",
+    "none live; next on 9 markets from ...", "none since Nov 29 00:00 ET",
+    "none on Kalshi", or "not read"."""
+    if v is None:
+        return "not read"
+
+    def mk(n):
+        return f"{n} market{'s' if n != 1 else ''}"
+
+    nxt = f"next on {mk(v['next_n'])} from {_when(v['next_start'])}" if v.get("next_n") else ""
+    if v.get("live"):
+        lo, hi = v["live_lo"], v["live_hi"]
+        to = _when(hi) if hi - lo < 60 else f"{_when(lo)} - {_when(hi)}"
+        return f"live on {mk(v['live'])} to {to}" + (f"; {nxt}" if nxt else "")
+    if nxt:
+        return f"none live; {nxt}" + (f" (last ended {_when(v['last_end'])})" if v.get("last_end") else "")
+    return f"none since {_when(v['last_end'])}" if v.get("last_end") else "none on Kalshi"
+
+
+def program_summary(members: Iterable[str], sp: Optional[Dict[str, dict]]) -> str:
+    """One sentence on the members' programs: how many have one live, and
+    which have none, grouped by the day their last one ended."""
+    mem = sorted(members)
+    if not mem:
+        return ""
+    if sp is None:
+        return "Reward programs: not read (kalshi_reads unavailable)."
+    live = [s for s in mem if (sp.get(s) or {}).get("live")]
+    nxt = [s for s in mem if s in sp and not sp[s].get("live") and sp[s].get("next_n")]
+    unread = [s for s in mem if s not in sp]
+    none = [s for s in mem if s in sp and not sp[s].get("live") and not sp[s].get("next_n")]
+    def have(n):
+        return f"{n} {'has' if n == 1 else 'have'}"
+
+    parts = [f"{len(live)} of {len(mem)} members {'has' if len(live) == 1 else 'have'} one live"]
+    if nxt:
+        parts.append(f"{have(len(nxt))} none live but one coming ({', '.join(nxt)})")
+    if none:
+        by: Dict[str, List[str]] = defaultdict(list)
+        for s in none:
+            le = sp[s].get("last_end")
+            by[f"none since {_when(le)}" if le else "none on Kalshi"].append(s)
+        groups = "; ".join(f"{k}: {', '.join(v)}" for k, v in
+                           sorted(by.items(), key=lambda kv: min((sp[s].get("last_end") or 0) for s in kv[1])))
+        parts.append(f"{have(len(none))} none and none coming ({groups})")
+    if unread:
+        parts.append(f"{len(unread)} not read ({', '.join(unread)})")
+    tail = (" The bot quotes only markets with a live program, so a member with none earns nothing "
+            "until Kalshi lists a new one." if none or nxt else "")
+    return "Reward programs on Kalshi now: " + "; ".join(parts) + "." + tail
+
+
 def program_reads(now: datetime, current: Optional[Dict[str, Tuple[float, float]]]) -> List[tuple]:
     """[(read_ts, {ticker: (start, end)})], oldest first: every read kept in
     OUT_DIR/programs_seen.jsonl, then this run's."""
@@ -1195,10 +1315,12 @@ def _own_cell(own, all_day=None) -> str:
 
 def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, dict]] = None,
           series: Optional[Iterable[str]] = None, window: Optional[Tuple[str, str]] = None,
-          programs: Optional[Dict[str, Tuple[float, float]]] = None) -> Tuple[str, str, str, dict]:
+          programs: Optional[Dict[str, Tuple[float, float]]] = None,
+          series_programs: Optional[Dict[str, dict]] = None) -> Tuple[str, str, str, dict]:
     """(subject, html, text, ctx) for the night of `day`, over every series
-    in the night family (or `series`, for checks). `marks` and `programs`
-    skip the Kalshi reads (tests)."""
+    in the night family (or `series`, for checks). `marks`, `programs` and
+    `series_programs` skip the Kalshi reads (tests); given `programs` alone,
+    the members' programs are not read either."""
     now = now or datetime.now(timezone.utc)
     timing, t0 = {}, time.time()
 
@@ -1239,6 +1361,10 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
             keep_programs(now, programs)
     reads = program_reads(now, programs) if fetched else ([(now.timestamp(), programs)] if programs is not None else [])
     lap("programs")
+    sp_read = series_programs is not None or fetched
+    if series_programs is None and fetched:
+        series_programs = fetch_series_programs(tonight, now)
+    lap("series_programs")
     guards = load_guards(set(tonight), n_start, n_end) if tonight else {}
     sel = load_selection(set(tonight), n_start, n_end) if tonight else {}
     lap("guards_selection")
@@ -1268,7 +1394,8 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
         rows.append({"series": s, "first": fam["first"][s], "member": s in tonight,
                      "nights": len(member_nights), "night": night, "since": since,
                      "candidates": len(set(cands) | night["quoted"]), "reasons": reasons,
-                     "floor": fv, "guards": guards.get(s, {}), "expected": EXPECTED.get(s)})
+                     "floor": fv, "guards": guards.get(s, {}), "expected": EXPECTED.get(s),
+                     "program": (series_programs or {}).get(s)})
     rows.sort(key=lambda r: (not r["member"], -r["night"]["net"], -(r["expected"] or (0, 0))[0], r["series"]))
     night, since = merge(n_parts), merge(s_parts)
     mv.sort(key=lambda x: -abs(x["to"] - x["from"]))
@@ -1304,7 +1431,9 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
            "status": status, "nights_done": nights_done, "nights_left": nights_left,
            "members_tonight": sorted(tonight), "series_quoted": quoted_series, "floor": fam_floor,
            "source": fam["source"], "window": window, "until": until.isoformat(),
-           "programs_read": programs is not None, "timing": timing, "prev": prev}
+           "programs_read": programs is not None, "timing": timing, "prev": prev,
+           "series_programs": series_programs if sp_read else None,
+           "program_summary": program_summary(tonight, series_programs) if sp_read else ""}
     wd = f"{day:%a %b} {day.day}"
     nf_ = len(night["fills"])
     subject = (f"{LABEL}, {wd}: {usd(night['net'])} net (rewards {usd(night['rew'], False)} modelled, "
@@ -1349,6 +1478,14 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
     else:
         h.append(f'<p style="margin:0 0 10px 0;font-size:13px">Payout floor: not checked (the reward '
                  f'program read failed).</p>')
+    if ctx["program_summary"]:
+        h.append(f'<p style="margin:0 0 10px 0;font-size:13px">{_html.escape(ctx["program_summary"])}</p>')
+
+    def program_cell(r):
+        if not r["member"] or not sp_read:
+            return "-"
+        w = _html.escape(program_words(r["program"]))
+        return f"<b>{w}</b>" if w.startswith("none") else w
 
     srows = []
     for r in rows:
@@ -1359,6 +1496,7 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
             tag = (tag + "; " if tag else "") + f"from {r['first']:%b} {r['first'].day}"
         srows.append([
             _html.escape(r["series"]) + _small(tag),
+            program_cell(r),
             (f"{len(n['quoted'])} of {r['candidates']}" + _small(f"sat out: {why}" if why else "")) if r["member"] else "-",
             (f"{len(n['fills'])}" + _small(f"{n['bought']:,.0f} / {n['sold']:,.0f} ct" if n["fills"] else "")) if r["member"] else "-",
             usd(n["rew"], False) if r["member"] else "-",
@@ -1368,7 +1506,8 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
             _expected_cell(r["series"]),
             _floor_cell(r["floor"]) if r["floor"] else "-"])
     h.append('<h3 style="margin:8px 0 2px 0;font-size:15px">By series</h3>')
-    h.append(_tbl(["series", "markets quoted", "fills", "rewards (modelled)", "trading", "net",
+    h.append(_tbl(["series", "reward program (Kalshi, now)", "markets quoted", "fills", "rewards (modelled)",
+                   "trading", "net",
                    "since start", "expected a night (go-live model)", "payout floor"], srows))
     # considered for the family, not added (Jack 2026-11-30)
     scan, scan_day = latest_scan(now)
@@ -1463,6 +1602,10 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
              f'expected to make a night when it went live: for the series added 11/27, the night tape test, '
              f'which counted every market\'s night accrual as paid without holding the $1 floor against the '
              f'nights left in each period, so it overstates the series whose period ends after one night. '
+             f'"Reward program" is Kalshi\'s liquidity programs on the series when this email was built '
+             f'(GET /incentive_programs?series_ticker=, every status): the bot quotes only markets with a '
+             f'live program, so a member with none earns nothing until Kalshi lists a new one, and a new one '
+             f'is quoted at night with no change here. '
              f'Members come from {fam["source"]}: a series added to IMM_ASTEST_MLB_SERIES shows up here on '
              f'its first night. Stop the whole family: create run-logs\\incentive-mm\\{STOP_FILE} (positions '
              f'ride). Drop one series: take it out of IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1, then '
@@ -1475,12 +1618,15 @@ def build(day: date, now: Optional[datetime] = None, marks: Optional[Dict[str, d
              f"Since start: rewards {usd(since['rew'], False)}, trading {usd(since['pnl'])}, net {usd(since['net'])}."]
     if prev:
         lines.insert(3, prev_sentence(prev))
+    if ctx["program_summary"]:
+        lines.append(ctx["program_summary"])
     for r in rows:
         n = r["night"]
         lines.append(f"  {r['series']}: " + (
             f"{len(n['quoted'])} of {r['candidates']} markets, {len(n['fills'])} fills, rewards "
             f"{usd(n['rew'], False)}, trading {usd(n['pnl'])}, net {usd(n['net'])}" if r["member"] else
-            "not in the family tonight") + f"; since start {usd(r['since']['net'])}")
+            "not in the family tonight") + f"; since start {usd(r['since']['net'])}"
+            + (f"; program: {program_words(r['program'])}" if r["member"] and sp_read else ""))
     if cons["scan_day"] is None:
         lines.append(f"Considered, not added: no ideas scan in the last {IDEAS_MAX_AGE_H} hours.")
     else:
