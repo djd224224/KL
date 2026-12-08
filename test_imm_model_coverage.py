@@ -137,6 +137,66 @@ class TestCoverage(unittest.TestCase):
             g = mc.find_gaps(stopped, now, [mc.check_carbon_arc])[idle_key]
             self.assertIn("restart if needed", g["fix"])
 
+    def test_the_ended_feed_is_sent_once_as_jacks_call(self):
+        """12/06-12/08: after the Carbon Arc subscription ended (Jack 12/06), the
+        stale file re-sent "1 gap(s), 571 market(s)" daily with a fix to make a new
+        token, though Jack had kept the family quoting (12/07: "Keep as is"). A
+        file that froze at the lapse is sent once under its own key, saying so; one
+        written after it (the feed back), one frozen well before it, the mark off
+        or a bad mark alert as before."""
+        _write(self.ca, {"generated_at": "2026-12-05T19:33:45.704269+00:00",
+                         "series_map": {"KXTGTFT": {}}})
+        with open(os.path.join(self.dir, "incentive-mm-2026-12-08.log"), "w",
+                  encoding="utf-8") as f:
+            f.write("2026-12-08 01:47:31Z [IMM] ! ca-fair refresh failed: 401 Client "
+                    "Error: Unauthorized for url: https://api.carbonarc.co/v2/prisms\n")
+        quoted, stopped = f"KXTGTFT-{CA_EV}-T90", "KXTGTFT-26NOV08-T90"
+        key = "Carbon Arc (carbon_arc_fair)|(fair file)|ended"
+        verdict = {"KXTGTFT": True}.get
+        with mock.patch.object(imm, "family_verdict", verdict),                 mock.patch.object(imm, "CA_LATE_STOP_DAYS", 5),                 mock.patch.object(imm, "STATUS_DIR", self.dir),                 mock.patch.object(mc, "CA_FEED_ENDED", "2026-12-06"):
+            gaps = mc.find_gaps({quoted: {}, stopped: {}}, self.now, [mc.check_carbon_arc])
+            self.assertEqual(list(gaps), [key])
+            g = gaps[key]
+            self.assertTrue(g["once"] and g["ended"])
+            self.assertEqual(g["markets"], [quoted])
+            self.assertIn("the Carbon Arc subscription ended 2026-12-06 (Jack), so "
+                          "carbon_arc_fair.json has not been written since 2026-12-05 "
+                          "19:33Z; 1 market(s) quote without Carbon Arc reads", g["why"])
+            self.assertIn('kept the family quoting ("Keep as is"), so this is sent once',
+                          g["fix"])
+            self.assertNotIn("make a new one", g["fix"])
+            # sent once: the first pass emails it; a day, a week later nothing
+            due, st = mc.due({}, gaps, self.now)
+            self.assertEqual([d[0] for d in due], [key])
+            # the footer no longer promises a daily re-send
+            text = mc.body(due)[1]
+            self.assertIn("Sent once; not re-sent while open (imm_model_coverage.py", text)
+            self.assertNotIn("Re-sent every", text)
+            rain = mc._gap("Daily rain (rain_fair)", "ZZZ", ["KXRAIN-26DEC09-ZZZ"], "open",
+                           "no station", "add a row")
+            self.assertIn(f"Re-sent every {mc.REALERT_HOURS:g}h while open (1 marked sent "
+                          f"once are not)", mc.body(due + [(rain["key"], rain, self.now,
+                                                            True)])[1])
+            for days in (1, 7):
+                again, st = mc.due(st, gaps, self.now + days * 86400)
+                self.assertEqual(again, [])
+            # every market past its stop: the same key, so still nothing more
+            g = mc.find_gaps({stopped: {}}, self.now, [mc.check_carbon_arc])[key]
+            self.assertIn("nothing is quoted on it now: all 1 Carbon Arc markets still in "
+                          "a program are past the bot's stop", g["why"])
+            # the feed back, a file frozen before the lapse, the mark off, a bad mark
+            for stamp, mark in (("2026-12-07T00:00:00+00:00", "2026-12-06"),
+                                ("2026-12-03T23:59:00+00:00", "2026-12-06"),
+                                ("2026-12-05T19:33:45+00:00", ""),
+                                ("2026-12-05T19:33:45+00:00", "12/06/2026")):
+                _write(self.ca, {"generated_at": stamp, "series_map": {"KXTGTFT": {}}})
+                with mock.patch.object(mc, "CA_FEED_ENDED", mark):
+                    gaps = mc.find_gaps({quoted: {}}, self.now, [mc.check_carbon_arc])
+                was = "Carbon Arc (carbon_arc_fair)|(fair file)|quoted"
+                self.assertEqual(list(gaps), [was], (stamp, mark))
+                self.assertFalse(gaps[was].get("once"), (stamp, mark))
+                self.assertIn("rejects the API token", gaps[was]["fix"], (stamp, mark))
+
     def test_an_unmapped_sector_array_is_a_known_gap_reported_once(self):
         # Jack 2026-10-16: "mark the ARRAY series as a known coverage gap"
         progs = {f"KXRIDEARRAY-{CA_EV}-T100": {}, f"KXDPZFT-{CA_EV}-T50": {}}

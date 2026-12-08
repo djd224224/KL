@@ -1130,7 +1130,11 @@ def model_gap_call(g: dict, track: Dict[str, dict]) -> Tuple[str, str]:
     model has it; FAIL-OPEN is quoted now without the model's protection --
     unless the gap is idle (imm_model_coverage: a stale Carbon Arc file once
     every market is past its stop, Jack 2026-11-01), which wants the fix
-    before new markets join."""
+    before new markets join. An ended feed (imm_model_coverage.CA_FEED_ENDED)
+    is Jack's own call (2026-12-07: "Keep as is")."""
+    if g.get("ended"):
+        return ("KEEP AS IS", "Jack 2026-12-07 kept the family quoting without "
+                              "Carbon Arc reads; nothing to do")
     if g.get("idle"):
         return ("FIX, THEN QUOTE", "nothing is quoted on it now; make the fix before "
                                    "new markets join, or they quote without the "

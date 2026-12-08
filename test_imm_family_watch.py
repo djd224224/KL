@@ -1686,6 +1686,9 @@ class TestQuoteCalls(unittest.TestCase):
                              ("FIX, THEN QUOTE", "nothing is quoted on it now; make the fix "
                               "before new markets join, or they quote without the model's "
                               "protection"))
+            # 12/08: the ended Carbon Arc feed is Jack's own call (12/07 "Keep as is")
+            self.assertEqual(fw.model_gap_call(dict(idle, ended=True), self.TRACK)[0],
+                             "KEEP AS IS")
             _s, text = mcov.body([(shut["key"], shut, 0.0, True)],
                                  call=lambda g: fw.model_gap_call(g, self.TRACK))
         self.assertIn("      call: QUOTE ONCE MODELED -- it sits dark until the model has it",

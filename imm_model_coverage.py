@@ -33,7 +33,7 @@ import re
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, Iterable, List, Optional
 
 # imm_quote_gaps FIRST: it mirrors the launcher's env before incentive_mm reads
@@ -115,6 +115,37 @@ def _bot_log_last(needle: str, days: int = 2) -> Optional[str]:
             return data[data.rfind(b"\n", 0, i) + 1:end if end >= 0 else None] \
                 .decode("utf-8", "replace").strip()
     return None
+
+
+# Carbon Arc's feed ENDED (Jack 2026-12-06: "carbon arc subscription ended";
+# 12/07: "Keep as is" -- the family keeps quoting without its reads). The
+# stale file is that decision, not a fault: it is reported ONCE under its own
+# key, saying so, instead of every REALERT_HOURS with a fix to make a new
+# token (12/06-12/08: "IMM-WATCH model coverage: 1 gap(s), 571 market(s)",
+# daily). The mark covers only a file that froze AT the lapse: last written
+# from CA_FEED_ENDED_LEAD_DAYS before that date to the end of it (the file
+# froze 2026-12-05 19:33Z). A file written later means the feed came back,
+# and one frozen earlier stopped for another reason, so either alerts as
+# before. IMM_CA_FEED_ENDED="" turns the mark off.
+CA_FEED_ENDED = os.environ.get("IMM_CA_FEED_ENDED", "2026-12-06").strip()
+CA_FEED_ENDED_LEAD_DAYS = 2
+
+
+def _ca_feed_ended(data: dict) -> Optional[str]:
+    """CA_FEED_ENDED when the fair file froze at the lapse, else None -- no
+    mark, a bad mark, a file with no readable stamp, or one last written
+    outside the lapse's window alert as before."""
+    if not CA_FEED_ENDED:
+        return None
+    try:
+        end = datetime.strptime(CA_FEED_ENDED, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    wrote = imm.parse_iso_utc(str(data.get("generated_at") or ""))
+    if wrote is None or not (end - timedelta(days=CA_FEED_ENDED_LEAD_DAYS)
+                             <= wrote < end + timedelta(days=1)):
+        return None
+    return CA_FEED_ENDED
 
 
 def _ca_refresh_fix() -> Optional[str]:
@@ -209,7 +240,26 @@ def check_carbon_arc(progs: Dict[str, dict], now_ts: float) -> List[dict]:
     quoted = [t for ts in by_ser.values() for t in ts]
     out = _stale_gap("Carbon Arc (carbon_arc_fair)", imm.CA_FAIR_FILE, data,
                      "generated_at", now_ts, quoted)
+    ended = _ca_feed_ended(data) if out else None
     for g in out:
+        if ended:
+            import carbon_arc_fair
+            every = f"{max(30, imm.CA_FAIR_REFRESH_SECS) / 60:g} min"
+            g["key"] += "|ended"
+            g["once"] = g["ended"] = True
+            g["why"] = (f"the Carbon Arc subscription ended {ended} (Jack), so "
+                        f"{os.path.basename(imm.CA_FAIR_FILE)} has not been written since "
+                        f"{str(data.get('generated_at'))[:16].replace('T', ' ')}Z; "
+                        + (f"{len(quoted)} market(s) quote without Carbon Arc reads"
+                           if quoted else
+                           f"nothing is quoted on it now: all {stopped} Carbon Arc markets "
+                           f"still in a program are past the bot's stop"))
+            g["fix"] = (f"none: Jack 2026-12-07 kept the family quoting (\"Keep as is\"), "
+                        f"so this is sent once. If the subscription is renewed, save the "
+                        f"new token in {carbon_arc_fair.CA_FEED_CONFIG} as "
+                        f"{{\"token\": \"...\"}}: the refresher re-reads it every {every}, "
+                        f"and the file's next write ends this mark")
+            continue
         g["fix"] = _ca_refresh_fix() or g["fix"]
         if quoted:
             g["key"] += "|quoted"
@@ -717,8 +767,13 @@ def body(items, call=None) -> tuple:
                 except Exception:                    # advice never costs the email
                     pass
         lines.append("")
-    lines.append(f"Re-sent every {REALERT_HOURS:g}h while open "
-                 "(imm_model_coverage.py, IMM family watch pass 5).")
+    # a gap marked "once" (a known exclusion, the ended Carbon Arc feed) is
+    # never re-sent: the footer says so rather than promising a daily re-send
+    once = sum(1 for _k, g, _f, _n in items if g.get("once"))
+    lines.append(("Sent once; not re-sent while open" if once == len(items) else
+                  f"Re-sent every {REALERT_HOURS:g}h while open"
+                  + (f" ({once} marked sent once are not)" if once else ""))
+                 + " (imm_model_coverage.py, IMM family watch pass 5).")
     return subject, "\n".join(lines)
 
 
