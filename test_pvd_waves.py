@@ -587,6 +587,87 @@ class StopTests(unittest.TestCase):
         self.assertFalse(os.path.exists(pw.SCAN_LOCK))
 
 
+class PagesTests(unittest.TestCase):
+    """Jack 2026-12-08, of "Build the keepalive change so a wave's page comes up by itself
+    while that wave has a live period?": "Yes, build it". w1119-inx's page (:8784) was on
+    the keepalive's off list from 11/27 and its $1-floor resize failed every pass; `pages`
+    tells the keepalive which waves have list entries in a running period (stop's test)."""
+
+    REG = {"waves": {
+        "w-a": {"series": ["KXA"], "near": ["KXN"], "port": 8784, "enabled": True},
+        "w-b": {"series": ["KXB"], "port": 8781, "enabled": False},
+        "w-c": {"series": ["KXC"], "port": 8790},
+        "w-d": {"series": ["KXD"], "port": 8779, "enabled": True}}}
+    MARKETS = {"KXA-26DEC09-T1": {"stop": "2026-12-10T05:00:00Z"},
+               "KXA-26DEC09-T2": {"stop": "2026-12-11T05:00:00Z"},
+               "KXN-26DEC09-X": {"stop": "2026-12-09T05:00:00Z"},
+               "KXA-26NOV22-T1": {"stop": "2026-11-22T05:00:00Z"},    # an ended period
+               "KXC-1-X": {"size": 300},                               # no stop: not a period
+               "KXB-1-X": {"stop": "2026-12-10T05:00:00Z"},            # a disabled wave's
+               "KXD-1-X": {"stop": "2026-12-08T23:00:00Z"},            # ended an hour ago
+               "KXZ-1-X": {"stop": "2026-12-10T05:00:00Z"},            # no wave's series
+               "KXAB-1-X": {"stop": "2026-12-10T05:00:00Z"},           # a longer series, not KXA
+               "KXA-junk": "not an entry"}
+    NOW = "2026-12-09T00:00:00Z"
+
+    def test_live_counts_are_the_waves_entries_whose_stop_is_ahead(self):
+        rows = pw.live_counts(self.REG, self.MARKETS, self.NOW)
+        self.assertEqual(rows, {"w-a": (8784, 3, "2026-12-11T05:00:00Z"),
+                                "w-c": (8790, 0, ""),
+                                "w-d": (8779, 0, "")})
+        # a stop exactly now has ended (stop's own test: stop > now)
+        self.assertEqual(pw.live_counts(self.REG, {"KXD-1-X": {"stop": self.NOW}}, self.NOW)["w-d"][1], 0)
+        self.assertEqual(pw.live_counts({"waves": {}}, self.MARKETS, self.NOW), {})
+
+    def _write(self, markets):
+        with open(os.environ["PVD_WAVES_REGISTRY"], "w", encoding="utf-8") as fh:
+            json.dump(self.REG, fh)
+        with open(pw.LIST, "w", encoding="utf-8") as fh:
+            if isinstance(markets, str):
+                fh.write(markets)
+            else:
+                json.dump({"markets": markets}, fh)
+
+    def test_pages_prints_one_line_a_wave_by_port(self):
+        self._write(self.MARKETS)
+        with mock.patch.object(pw, "now_z", return_value=self.NOW), \
+                redirect_stdout(io.StringIO()) as out:
+            rc = pw.cmd_pages(argparse.Namespace())
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue().splitlines(),
+                         ["8779 w-d 0 -", "8784 w-a 3 2026-12-11T05:00:00Z", "8790 w-c 0 -"])
+        # the keepalive's own parse of a line
+        import re
+        for line in out.getvalue().splitlines():
+            self.assertRegex(line, r"^(\d+)\s+(\S+)\s+(\d+)\s+(\S+)$")
+        self.assertIsNone(re.search(r"\s{2,}", out.getvalue()))
+
+    def test_an_unreadable_list_exits_2_and_prints_no_lines(self):
+        for bad in ("{not json", None):
+            with self.subTest(bad=bad):
+                if bad is None:
+                    if os.path.exists(pw.LIST):
+                        os.remove(pw.LIST)
+                    with open(os.environ["PVD_WAVES_REGISTRY"], "w", encoding="utf-8") as fh:
+                        json.dump(self.REG, fh)
+                else:
+                    self._write(bad)
+                with redirect_stdout(io.StringIO()) as out, \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    rc = pw.cmd_pages(argparse.Namespace())
+                self.assertEqual(rc, 2)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("cannot read the wave list", err.getvalue())
+
+    def test_pages_is_a_command(self):
+        self._write(self.MARKETS)
+        with mock.patch.object(sys, "argv", ["pvd_waves.py", "pages"]), \
+                mock.patch.object(pw, "now_z", return_value=self.NOW), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(pw.main(), 0)
+        self.assertIn("8784 w-a 3 2026-12-11T05:00:00Z", out.getvalue())
+
+
 class DarkcheckTests(unittest.TestCase):
     """Jack 2026-11-11: "ELI5 why market-wave didnt autoquote last night, and what
     needs to be fixed so that never happens again" -> "yes build all 3. make no
