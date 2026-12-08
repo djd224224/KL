@@ -599,6 +599,8 @@ def scan(write: bool) -> int:
     cands, series_ok = {}, {}
     n_listed_cur = n_old_wave = n_stopped = 0
     news_out = []                   # series out of the Politics family as news-driven
+    pattern_out = []                # series the bot blocks by name pattern
+    n_cpi_unpriced = 0              # far CPI markets with no far fair (under 3 months, a release window)
     # markets Jack stopped by hand ("stopped": {ticker: {"at", "reason", "entry"}},
     # which the bot never reads): left alone until a program period starting
     # after the stop relights them
@@ -609,6 +611,14 @@ def scan(write: bool) -> int:
             member = (any(s.startswith(x) for x in SERIES_PREFIXES) if SERIES_PREFIXES
                       else imm.election_series(s))
             series_ok[s] = member and not imm.series_blocklisted(s)
+            # ...nor a series the bot blocks by NAME PATTERN (".*CPI.*" ...): listed, it would
+            # rest nothing. --series matches by prefix, so "KXCPI" alone reached KXCPIYOY,
+            # KXCPICORE and the core pilot's KXCPICOREYOY. The far CPI wave's own series
+            # (incentive_mm.CPI_FAR_SERIES, 2026-12-08) are the exception: each of their
+            # markets lists only while the bot's far CPI fair prices it (below)
+            if series_ok[s] and imm.series_pattern_blocked(s) and not imm.cpi_far_series(s):
+                series_ok[s] = False
+                pattern_out.append(s)
             if series_ok[s] and news_driven_out(s):
                 series_ok[s] = False
                 news_out.append(s)
@@ -631,10 +641,19 @@ def scan(write: bool) -> int:
         elif pr["start"] < NEW_SINCE:
             n_old_wave += 1
             continue                        # the 11/04 wave, already judged by hand
+        if imm.cpi_far_series(s) and not imm.cpi_far_priced(t):
+            n_cpi_unpriced += 1
+            continue                        # the far CPI wave: no fair, no listing
         hrs = SIM_HOURS or (pr["end"] - max(now, pr["start"])).total_seconds() / 3600
         if not pool_clears(t, pr, hrs):
             continue                        # can't reach the bar even with the whole pool
         cands[t] = pr
+    if pattern_out:
+        log(f"blocked in the bot by name pattern: {len(pattern_out)} series not listed "
+            f"({', '.join(sorted(pattern_out)[:10])}{' ...' if len(pattern_out) > 10 else ''})")
+    if n_cpi_unpriced:
+        log(f"far CPI: {n_cpi_unpriced} market(s) not listed, no far fair for them "
+            f"(release under {imm.CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS:g} days out, or a release window)")
     if news_out:
         log(f"news-driven, the Politics news rule (off every wave): {len(news_out)} series not listed "
             f"({', '.join(sorted(news_out)[:10])}{' ...' if len(news_out) > 10 else ''})")

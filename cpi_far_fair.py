@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Headline-CPI fair values for the far-dated CPI wave (releases 3+ months out).
+
+Jack 2026-12-08, on the KXECONSTATCPI batch the wave check held for him:
+"build a CPI fair value and quote far-out CPI markets (3M+) like the
+KXECONSTATCPI-27AUG11, KXCPI-27NOV waves that launched recently".
+
+Two series, both settled on the BLS FIRST PRINT of the seasonally adjusted
+headline CPI-U one-month change, published to one decimal:
+  KXCPI-<YYMON>-T<K>            "above K%" for the month YYMON (strike_type
+                                greater; settled history: KXCPI / CPI events
+                                2021-2026 carry that print as expiration_value)
+  KXECONSTATCPI-<YYMONDD>-E<K>  "exactly K%" for the month BEFORE the release
+                                day YYMONDD (strike_type between, floor = cap
+                                = K; "CPI month-over-month for Jul 2027")
+The print P (one decimal) is above K iff the unrounded change X >= K + 0.05,
+and equals K iff K - 0.05 <= X < K + 0.05.
+
+MODEL (backtest 2026-12-08 on BLS CUSR0000SA0: target months 2010-01 to
+2026-10, information through 3-13 months earlier, 2,102 pooled cases):
+    X = MU36 + LOC + SCALE * t(DF)
+  MU36: the 36-month geometric-average adjusted change through the latest
+    print. The trailing averages all score alike (rmse 0.26-0.29 points at
+    every horizon for 12, 24 and 36 months, and for a flat 2%-a-year); the
+    36-month one did best past 6 months on 2023+ (0.25-0.26 vs 0.28-0.29).
+  LOC 0.016, SCALE 0.215, DF 4.7: the Student-t fit of the pooled errors.
+    A normal with the same sd misses the tails (its 1% / 99% are -0.62 /
+    +0.67 against the errors' -0.77 / +0.82; the t gives -0.73 / +0.76).
+  The horizon barely matters past 3 months (rmse 0.263 at 3, 0.288 at 13),
+  so one distribution serves every far event. Residual seasonality by
+  calendar month is within +-0.07 and noisy: left out.
+On 2026-12-08 (latest print October 2026, MU36 0.257) the market's own
+center sat at ~0.25 (KXCPI-27NOV T0.2 48x53, T0.3 28x37), close to this.
+
+SCOPE: an event is priced only while its release (Kalshi's close, 8:29 ET)
+is FAR_DAYS (90) or more away -- "3M+". Inside that the incentive_mm cutoff
+(close - 90 d) takes it out too.
+
+RELEASE STAND-ASIDE: no far fair from PAUSE_BEFORE_MIN (480) before to
+PAUSE_AFTER_MIN (360) after each CPI release -- the IMM's global release
+window (Jack 2026-12-03: "8h before / 6h after"). The release instants are
+the open KXCPI events' closes + 1 minute (8:30 ET), Kalshi's own calendar
+a year ahead. After a release a fair also needs a BLS read that carries the
+released month (else no fair: the read is retried every BLS_RETRY_MIN).
+
+Writes, every run (the wave's fair_cmd, pass 7, every 15 minutes):
+  --out (incentive_mm's CPI_FAR_FILE, run-logs/incentive-mm/cpi_far_fair.json):
+      markets {ticker: {p, event, strike, fetched_at}} -- the fair-file
+      loader's shape; the bot admits a far CPI market only while it is on
+      the wave list AND has an entry here under CPI_FAR_TTL_MIN old.
+  --wave (pvd_wave_tune's --fair-file): {"fair": {ticker: cents}, "margin":
+      {series: c}, "valid_until", "floor": 1} -- a bid rests at or under the
+      fair and an ask at or over it, never inside 1c / 99c (MARGIN_C, FLOOR_C).
+The BLS read (one keyless query, CUSR0000SA0 for this year and the three
+before) is cached in --out and refreshed every BLS_REFRESH_HOURS, or every
+BLS_RETRY_MIN once a release has passed without its month in the read
+(BLS allows 25 keyless queries a day per address; cpi_fair.py uses ~8).
+
+Standalone:  python cpi_far_fair.py [--out PATH] [--wave PATH]
+"""
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from typing import Callable, Dict, List, Optional, Tuple
+
+import requests
+
+from replace_retry import replace_retry
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATUS_DIR = os.environ.get(
+    "IMM_STATUS_DIR", os.path.join(HERE, "run-logs", "incentive-mm"))
+DEFAULT_OUT = os.path.join(STATUS_DIR, "cpi_far_fair.json")
+BLS_URL = os.environ.get("IMM_CPI_BLS_URL",
+                         "https://api.bls.gov/publicAPI/v2/timeseries/data/")
+HEADLINE_SA = "CUSR0000SA0"
+# series -> how a market settles on the change
+SERIES = {"KXCPI": "greater", "KXECONSTATCPI": "exact"}
+TREND_MONTHS = 36
+LOC, SCALE, DF = 0.016, 0.215, 4.7
+FAR_DAYS = float(os.environ.get("IMM_CPI_FAR_DAYS", "90"))
+PAUSE_BEFORE_MIN = float(os.environ.get("IMM_CPI_FAR_PAUSE_BEFORE_MIN", "480"))
+PAUSE_AFTER_MIN = float(os.environ.get("IMM_CPI_FAR_PAUSE_AFTER_MIN", "360"))
+# The tune's edge a side: 0c, so a bid rests at floor(fair) and an ask at ceil(fair) (the wave
+# also runs --fair-vol-err 0). A 3c margin + the default vol error left 230 of the 300 far
+# markets with no side on the 12/08 books (the fair sits within ~2c of the mid on most);
+# at 0c: 174 two-sided, 75 bid-only, 51 ask-only, 0 dark. The bot's own gate still stands a
+# side aside 3c past the fair (IMM_CPI_FAR_TOL_CENTS).
+MARGIN_C = 0.0
+FLOOR_C = 1                     # the tune's floor: bids from 1c, asks to 99c (a 0.4c tail fair bids 1c)
+WAVE_VALID_MIN = 45             # the tune file's life (pass 7 rewrites it every 15 min)
+BLS_REFRESH_HOURS = 12.0
+BLS_RETRY_MIN = 30.0
+ROUND_HALF = 0.05
+HTTP_TIMEOUT = 30
+USER_AGENT = "KL-IMM-cpi-far-fair/1.0"
+_MON = {m: i + 1 for i, m in enumerate(
+    "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split())}
+_RULE_MONTH_RE = re.compile(
+    r"\bfor\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(20\d\d)\b", re.I)
+
+
+def _log(msg: str) -> None:
+    print(f"{datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S}Z [cpi-far-fair] {msg}",
+          flush=True)
+
+
+def month_add(m: str, k: int) -> str:
+    y, mo = map(int, m.split("-"))
+    t = y * 12 + mo - 1 + k
+    return f"{t // 12}-{t % 12 + 1:02d}"
+
+
+# ---- the Student-t CDF (no scipy in the bot's imports) ----------------------
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """The incomplete beta's continued fraction (modified Lentz)."""
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 300):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        de = d * c
+        h *= de
+        if abs(de - 1.0) < 1e-14:
+            break
+    return h
+
+
+def _betai(a: float, b: float, x: float) -> float:
+    """The regularized incomplete beta I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    lbt = (math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+           + a * math.log(x) + b * math.log(1.0 - x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return math.exp(lbt) * _betacf(a, b, x) / a
+    return 1.0 - math.exp(lbt) * _betacf(b, a, 1.0 - x) / b
+
+
+def t_cdf(z: float, df: float) -> float:
+    """P(T <= z) for Student's t with df degrees of freedom."""
+    tail = 0.5 * _betai(df / 2.0, 0.5, df / (df + z * z))
+    return 1.0 - tail if z > 0 else tail
+
+
+def cdf(x: float, mu: float) -> float:
+    """P(X <= x) under the model, X = mu + LOC + SCALE * t(DF)."""
+    return t_cdf((x - mu - LOC) / SCALE, DF)
+
+
+def p_market(kind: str, strike: float, mu: float) -> float:
+    """P(YES): 'greater' K -> X >= K + 0.05; 'exact' K -> K - 0.05 <= X < K + 0.05."""
+    if kind == "greater":
+        return 1.0 - cdf(strike + ROUND_HALF, mu)
+    return cdf(strike + ROUND_HALF, mu) - cdf(strike - ROUND_HALF, mu)
+
+
+# ---- inputs -----------------------------------------------------------------
+
+def parse_bls(payload: dict) -> Dict[str, float]:
+    """{'YYYY-MM': index} of HEADLINE_SA from a BLS v2 response."""
+    out: Dict[str, float] = {}
+    for s in ((payload or {}).get("Results") or {}).get("series") or []:
+        if str(s.get("seriesID") or "") != HEADLINE_SA:
+            continue
+        for row in s.get("data") or []:
+            per = str(row.get("period") or "")
+            if not per.startswith("M") or per == "M13":
+                continue
+            try:
+                out[f"{int(row['year'])}-{int(per[1:]):02d}"] = float(row["value"])
+            except (KeyError, TypeError, ValueError):
+                continue
+    return out
+
+
+def fetch_bls(now: datetime) -> Dict[str, float]:
+    body = {"seriesid": [HEADLINE_SA],
+            "startyear": str(now.year - 3), "endyear": str(now.year)}
+    r = requests.post(BLS_URL, json=body, timeout=HTTP_TIMEOUT,
+                      headers={"User-Agent": USER_AGENT})
+    r.raise_for_status()
+    js = r.json() or {}
+    if str(js.get("status") or "") != "REQUEST_SUCCEEDED":
+        raise RuntimeError(f"BLS: {js.get('status')} {js.get('message')}")
+    out = parse_bls(js)
+    if len(out) < TREND_MONTHS + 1:
+        raise RuntimeError(f"BLS: {HEADLINE_SA} came back with {len(out)} months")
+    return out
+
+
+def trend(sa: Dict[str, float]) -> Tuple[Optional[str], Optional[float]]:
+    """(latest month, MU36): the geometric-average change over the last
+    TREND_MONTHS (a missing base month borrows the next earlier one, scaled
+    -- October 2025 was never published)."""
+    if not sa:
+        return None, None
+    last = max(sa)
+    for back in (TREND_MONTHS, TREND_MONTHS + 1, TREND_MONTHS + 2):
+        base = month_add(last, -back)
+        if sa.get(base):
+            return last, ((sa[last] / sa[base]) ** (1.0 / back) - 1.0) * 100.0
+    return last, None
+
+
+def data_month(series: str, event: str, rules: str = "") -> Optional[str]:
+    """The CPI month an event settles on: KXCPI-27NOV -> 2027-11;
+    KXECONSTATCPI-27AUG11 -> 2027-07 (the month before its release day),
+    checked against its rules' "for Jul 2027" when they name one (a
+    disagreement prices nothing)."""
+    seg = (event.split("-") + [""])[1]
+    mon = _MON.get(seg[2:5].upper())
+    if mon is None or not seg[:2].isdigit():
+        return None
+    ym = f"20{seg[:2]}-{mon:02d}"
+    if SERIES.get(series) == "exact":
+        if len(seg) != 7 or not seg[5:7].isdigit():
+            return None
+        ym = month_add(ym, -1)
+    elif len(seg) != 5:
+        return None
+    m = _RULE_MONTH_RE.search(rules or "")
+    if m:
+        ruled = f"{m.group(2)}-{_MON[m.group(1)[:3].upper()]:02d}"
+        if ruled != ym:
+            return None
+    return ym
+
+
+def fetch_events(get_all: Callable) -> Dict[str, dict]:
+    """Open events of SERIES: event -> {series, kind, month, close, strikes
+    {ticker: K}}. get_all(path, params) -> the paged list of markets."""
+    out: Dict[str, dict] = {}
+    for s, kind in SERIES.items():
+        for m in get_all("/markets", {"series_ticker": s, "status": "open"}) or []:
+            ev = str(m.get("event_ticker") or "")
+            t = str(m.get("ticker") or "")
+            st = str(m.get("strike_type") or "")
+            try:
+                k = float(m.get("floor_strike"))
+            except (TypeError, ValueError):
+                continue
+            if kind == "greater" and st != "greater":
+                continue
+            if kind == "exact":
+                try:
+                    if st != "between" or float(m.get("cap_strike")) != k:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            month = data_month(s, ev, str(m.get("rules_primary") or ""))
+            if not ev or not t or month is None or not m.get("close_time"):
+                continue
+            e = out.setdefault(ev, {"series": s, "kind": kind, "month": month,
+                                    "close": m.get("close_time"), "strikes": {}})
+            e["strikes"][t] = k
+    return out
+
+
+def _ts(s: Optional[str]) -> Optional[float]:
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def release_times(events: Dict[str, dict]) -> List[float]:
+    """The CPI release instants: each KXCPI event's close (8:29 ET) + 1 min."""
+    out = set()
+    for e in events.values():
+        if e.get("series") == "KXCPI":
+            c = _ts(e.get("close"))
+            if c is not None:
+                out.add(c + 60.0)
+    return sorted(out)
+
+
+def pause_now(now_ts: float, releases: List[float]) -> Optional[float]:
+    """The release whose stand-aside window holds now_ts, else None."""
+    for r in releases:
+        if r - PAUSE_BEFORE_MIN * 60 <= now_ts < r + PAUSE_AFTER_MIN * 60:
+            return r
+    return None
+
+
+def month_of_release(events: Dict[str, dict], release_ts: float) -> Optional[str]:
+    """The CPI month a release publishes (the KXCPI event that closes then)."""
+    for e in events.values():
+        c = _ts(e.get("close"))
+        if e.get("series") == "KXCPI" and c is not None and abs(c + 60.0 - release_ts) < 1.0:
+            return e.get("month")
+    return None
+
+
+def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict]
+          ) -> Tuple[Dict[str, dict], Dict[str, dict], str]:
+    """(markets, per-event info, why none) for the far events now."""
+    stamp = now.isoformat()
+    ts = now.timestamp()
+    last, mu = trend(sa)
+    if mu is None:
+        return {}, {}, "no BLS trend"
+    rels = release_times(events)
+    held = pause_now(ts, rels)
+    if held is not None:
+        return {}, {}, (f"release stand-aside: {PAUSE_BEFORE_MIN / 60:g}h before to "
+                        f"{PAUSE_AFTER_MIN / 60:g}h after the "
+                        f"{datetime.fromtimestamp(held, timezone.utc):%Y-%m-%d %H:%MZ} release")
+    past = [r for r in rels if r <= ts]
+    # a release since the read must be in it: the read must carry the month the
+    # latest PAST release published (that month is only known while its KXCPI
+    # event is still listed; otherwise the latest print must be within 2 months)
+    if past:
+        want = month_of_release(events, past[-1])
+        if want and last < want:
+            return {}, {}, f"BLS read ends {last}; the {want} print is out"
+    if last < month_add(f"{now.year}-{now.month:02d}", -2):
+        return {}, {}, f"BLS read ends {last}: too old"
+    markets: Dict[str, dict] = {}
+    info: Dict[str, dict] = {}
+    for ev, e in events.items():
+        close = _ts(e.get("close"))
+        if close is None:
+            continue
+        days = (close - ts) / 86400.0
+        if days < FAR_DAYS:
+            continue
+        info[ev] = {"series": e["series"], "kind": e["kind"], "month": e["month"],
+                    "close": e["close"], "days": round(days, 1), "last_print": last,
+                    "mu": round(mu, 4)}
+        for t, k in e["strikes"].items():
+            markets[t] = {"p": round(p_market(e["kind"], k, mu), 4), "event": ev,
+                          "strike": k, "fetched_at": stamp}
+    return markets, info, ""
+
+
+def _read_json(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json(path: str, payload: dict) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=1)
+    replace_retry(tmp, path)
+
+
+def need_bls(now_ts: float, sa: Dict[str, float], bls_at: float, bls_try: float,
+             events: Dict[str, dict]) -> bool:
+    """A BLS read is due: none yet, the read is BLS_REFRESH_HOURS old, or the
+    latest past release's month is not in it -- each at most every BLS_RETRY_MIN."""
+    retry_ok = now_ts - bls_try >= BLS_RETRY_MIN * 60
+    if not sa or now_ts - bls_at >= BLS_REFRESH_HOURS * 3600:
+        return retry_ok
+    past = [r for r in release_times(events) if r <= now_ts]
+    if past:
+        want = month_of_release(events, past[-1])
+        if want and max(sa) < want:
+            return retry_ok
+    return False
+
+
+def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
+                now: Optional[datetime] = None,
+                bls_fn: Callable = fetch_bls) -> Tuple[int, int, str]:
+    """Build and write both files; (events priced, markets priced, why none)."""
+    now = now or datetime.now(timezone.utc)
+    ts = now.timestamp()
+    old = _read_json(out_path)
+    sa = {k: float(v) for k, v in (old.get("bls") or {}).items()}
+    bls_at = float(old.get("bls_at") or 0.0)
+    bls_try = float(old.get("bls_try") or 0.0)
+    events = fetch_events(get_all)          # a failed read raises: no new file
+    if need_bls(ts, sa, bls_at, bls_try, events):
+        bls_try = ts
+        try:
+            sa = bls_fn(now)
+            bls_at = ts
+        except Exception as e:  # noqa: BLE001
+            _log(f"BLS read failed ({type(e).__name__}: {str(e)[:100]}); "
+                 + (f"keeping the {(ts - bls_at) / 3600:.1f}h-old read" if sa else "no read"))
+    markets, info, why = build(now, sa, events)
+    last, mu = trend(sa)
+    payload = {"generated_at": now.isoformat(), "bls_at": bls_at, "bls_try": bls_try,
+               "bls": sa, "last_print": last, "mu36": None if mu is None else round(mu, 4),
+               "model": {"trend_months": TREND_MONTHS, "loc": LOC, "scale": SCALE, "df": DF,
+                         "far_days": FAR_DAYS, "pause_before_min": PAUSE_BEFORE_MIN,
+                         "pause_after_min": PAUSE_AFTER_MIN},
+               "releases": [datetime.fromtimestamp(r, timezone.utc).isoformat()
+                            for r in release_times(events)],
+               "why_none": why, "events": info, "markets": markets}
+    _write_json(out_path, payload)
+    if wave_path:
+        _write_json(wave_path, {
+            "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "valid_until": (now + timedelta(minutes=WAVE_VALID_MIN)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "floor": FLOOR_C,
+            "margin": {s: MARGIN_C for s in SERIES},
+            "fair": {t: round(m["p"] * 100.0, 2) for t, m in markets.items()},
+            "why_none": why, "source": os.path.basename(out_path)})
+    return len(info), len(markets), why
+
+
+def _get_all_default(path: str, params: dict) -> list:
+    sys.path.insert(0, HERE)
+    from kalshi_reads import kalshi_get_all          # noqa: E402
+    return kalshi_get_all(path, dict(params, limit=1000), items_key="markets")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--out", default=DEFAULT_OUT)
+    ap.add_argument("--wave", default="", help="also write pvd_wave_tune's --fair-file here")
+    a = ap.parse_args(argv)
+    n_ev, n_mk, why = write_files(a.out, a.wave or None, _get_all_default)
+    d = _read_json(a.out)
+    _log(f"{n_ev} far events priced ({n_mk} markets); latest print {d.get('last_print')}, "
+         f"mu36 {d.get('mu36')}" + (f"; none: {why}" if why else ""))
+    for ev, e in sorted((d.get("events") or {}).items(), key=lambda kv: kv[1]["close"]):
+        ps = sorted((m["strike"], m["p"]) for m in (d.get("markets") or {}).values()
+                    if m["event"] == ev)
+        _log(f"  {ev} ({e['month']}, {e['days']:.0f}d): "
+             + " ".join(f"{k:g}:{p * 100:.0f}" for k, p in ps))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
