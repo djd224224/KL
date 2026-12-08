@@ -18,6 +18,7 @@ dashboard leave registry series alone. Adding a wave never edits the task.
     python pvd_waves.py set NAME KEY VALUE                # scan_size / budget / stop_cap / window / enabled / ...
     python pvd_waves.py list | remove NAME
     python pvd_waves.py stop NAME [--reason TEXT] [--dry-run]   # disable + its live entries -> "stopped"
+    python pvd_waves.py pages                             # PORT NAME LIVE LAST-STOP a wave (the keepalive, 12/08)
     python pvd_waves.py preflight [NAME] [--series A,B --near C] [--detect detect.json] [--auto]
     python pvd_waves.py pickoffs [NAME|all] [--hours 6] [--act] [--update-state] [--json OUT]
     python pvd_waves.py darkcheck [--min-age 20] [--act] [--update-state] [--json OUT]
@@ -1595,6 +1596,46 @@ def cmd_remove(a) -> int:
     reg["waves"].pop(a.name, None)
     save(reg)
     print(f"removed {a.name} from the registry (its list entries stay; stop them on the list)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# A PAGE ON THE OFF LIST RUNS WHILE ITS WAVE HAS A PERIOD (Jack 2026-12-08, of "Build the
+# keepalive change so a wave's page comes up by itself while that wave has a live period?":
+# "Yes, build it"). Jack cut the wave pages to two on 11/27 (the box out of RAM;
+# run-logs/pvd-scan/dash_off.txt), and a wave whose page is off runs a new period blind:
+# its $1-floor resize reads the page's /data (w1119-inx logged "resize failed:
+# URLError(ConnectionRefusedError ...)" every pass, 1,696 times 11/27-12/08) and its tune's
+# bank sizing the page's history.json. The keepalive asks `pages` which registry waves have
+# list entries in a running period -- `stop`'s test: the wave's series, stop still ahead --
+# and runs an off-list page while its wave has any; the first pass with none stops it again.
+# ---------------------------------------------------------------------------
+def live_counts(reg: dict, markets: dict, now: str) -> dict:
+    """{name: (port, entries in a running period, the latest of their stops)} for every
+    enabled registry wave, the waves with none included (0, "")."""
+    out = {}
+    for name, w in (reg.get("waves") or {}).items():
+        if w.get("enabled") is False:
+            continue
+        mine = set(all_series(w))
+        stops = [e.get("stop") for t, e in markets.items()
+                 if isinstance(e, dict) and t.split("-")[0] in mine and (e.get("stop") or "") > now]
+        out[name] = (int(w.get("port") or 0), len(stops), max(stops) if stops else "")
+    return out
+
+
+def cmd_pages(a) -> int:
+    """One line a wave for the keepalive: PORT NAME LIVE LATEST-STOP ('-' with none).
+    Exit 2 when the wave list can't be read: the keepalive then keeps off-list pages off."""
+    try:
+        with open(LIST, encoding="utf-8") as fh:
+            markets = (json.load(fh) or {}).get("markets") or {}
+    except (OSError, ValueError) as e:
+        print(f"pages: cannot read the wave list: {e!r}", file=sys.stderr)
+        return 2
+    rows = live_counts(load(), markets, now_z())
+    for name, (port, n, last) in sorted(rows.items(), key=lambda kv: (kv[1][0], kv[0])):
+        print(f"{port} {name} {n} {last or '-'}")
     return 0
 
 
@@ -3516,6 +3557,9 @@ def main() -> int:
     x.add_argument("--reason", default="turned off")
     x.add_argument("--dry-run", action="store_true")
     x.set_defaults(fn=cmd_stop)
+    x = sub.add_parser("pages", help="each enabled wave's port and its list entries in a running period "
+                                     "(the keepalive runs an off-list page while there are any; read-only)")
+    x.set_defaults(fn=cmd_pages)
     a = ap.parse_args()
     return a.fn(a)
 

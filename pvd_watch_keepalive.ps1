@@ -10,6 +10,11 @@
 # A dashboard is (re)started when its port isn't listening, or when it listens
 # but its history.json hasn't been written for $StaleMin minutes (a hung poller).
 # Add a wave: one more entry in $Dash (port, history dir, go-live, exact series).
+#
+# -AutoOnly (the task's last pass, after pass 7 has relit what it relit): only starts an
+# off-list page whose wave now has a running period and whose port isn't listening; it
+# logs nothing else and never stops or restarts a page (Jack 2026-12-08: "Yes, build it").
+param([switch]$AutoOnly)
 
 # LOG LINES A READER CANNOT BLOCK (Jack 2026-12-05: "Yes, fix the logs", then
 # "fix the other 29 scripts' logs too"). Add-Content's open is refused while
@@ -102,8 +107,8 @@ $LogFile = Join-Path $KL 'run-logs\pvd-scan\waves-task.log'
 function Say($m) { Add-LogLine $LogFile "$m"; $m }
 # THE OFF LIST (Jack 2026-11-27, the box out of RAM: "the only wave dashboards i need are
 # http://localhost:8778/, http://127.0.0.1:8782/"). A port in run-logs\pvd-scan\dash_off.txt
-# (one per line, # starts a comment) is never (re)started here, and a dashboard still running
-# on it is stopped. Its wave's tune pass then logs "bank sizing SKIPPED" and leaves sizes as
+# (one per line, # starts a comment) is not (re)started here, and a dashboard still running
+# on it is stopped -- except while its wave has a running period (A WAVE'S PERIOD, below). Its wave's tune pass then logs "bank sizing SKIPPED" and leaves sizes as
 # they are, and the $1-floor resize skips on the dead read. Delete the port's line to bring
 # its dashboard back at the next pass (every 15 min).
 # A DATED ON-WINDOW (Jack 2026-12-03, the crypto relight 12/04-12/06: "Yes, turn it on for
@@ -114,16 +119,27 @@ function Say($m) { Add-LogLine $LogFile "$m"; $m }
 # parse (no Z, a bad date) keeps the port off. Open the window before the period's first
 # quotes: a page back after days off credits nothing for the gap (imm_pvd_watch
 # GAP_MAX_SECS) and banks from its first read on.
+# A WAVE'S PERIOD BRINGS ITS PAGE BACK (Jack 2026-12-08, of "Build the keepalive change so a
+# wave's page comes up by itself while that wave has a live period?": "Yes, build it"). An
+# off-list port whose registry wave has list entries in a running period (`pvd_waves.py
+# pages`: the wave's series, stop still ahead) runs its page like any other, and the first
+# pass with none stops it again: a relit wave's $1-floor resize and bank sizing read its page
+# (w1119-inx's page was off from 11/27 and its resize failed every pass, 1,696 times by
+# 12/08). "<port> off" keeps a port off even then. The task's last pass runs this again with
+# -AutoOnly, so a page whose wave pass 7 just relit starts that pass, not 15 min later. If
+# `pages` fails, off-list pages are left as they are (none started, none stopped).
 $OffFile = Join-Path $KL 'run-logs\pvd-scan\dash_off.txt'
 $NowU = (Get-Date).ToUniversalTime()
 # -- off list parse --
 $OffPorts = @()
+$HardOff = @()
 $OnWindow = @{}
 if (Test-Path $OffFile) {
     foreach ($raw in @(Get-Content $OffFile)) {
         $l = ($raw -replace '#.*$', '').Trim()
         if ($l -notmatch '^(\d+)(\s|$)') { continue }
         $wp = [int]$Matches[1]
+        if ($l -match '^\d+\s+off$') { $HardOff += $wp; $OffPorts += $wp; continue }
         if ($l -match '^\d+\s+on\s+(\S+Z)\s+(\S+Z)$') {
             $wf = $Matches[1]; $wt = $Matches[2]; $from = $null; $to = $null
             try { $from = [DateTimeOffset]::Parse($wf, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } catch {}
@@ -133,21 +149,65 @@ if (Test-Path $OffFile) {
         $OffPorts += $wp
     }
 }
+# which off-list ports a wave's running period brings back ($AutoOn: port -> why)
+$AutoOn = @{}
+$PortWave = @{}
+$PagesKnown = $true
+$soft = @($OffPorts | Where-Object { $HardOff -notcontains $_ })
+if ($soft.Count) {
+    $rows = @(); $rc = -1
+    try { $rows = @(& $Py (Join-Path $KL 'pvd_waves.py') pages 2>$null); $rc = $LASTEXITCODE } catch { $rc = -1 }
+    if ($rc -eq 0) {
+        foreach ($r in $rows) {
+            if ("$r" -notmatch '^(\d+)\s+(\S+)\s+(\d+)\s+(\S+)$') { continue }
+            $pp = [int]$Matches[1]
+            $PortWave[$pp] = $Matches[2]
+            if ([int]$Matches[3] -gt 0 -and $soft -contains $pp) {
+                $AutoOn[$pp] = "$($Matches[2]) has $($Matches[3]) market(s) in a running period, to $($Matches[4])"
+            }
+        }
+    } else {
+        $PagesKnown = $false
+        Say "$stamp keepalive: pvd_waves.py pages exited $rc -- off-list pages left as they are this pass"
+    }
+}
+function Get-PageAction([int]$Port) {
+    # auto = an off-list page its wave's period brings back; run = a page kept up; off = stopped;
+    # hold = off-list, its wave's period unknown this pass (left as it is); skip = not -AutoOnly's
+    if ($AutoOn.ContainsKey($Port)) { return 'auto' }
+    if ($AutoOnly) { return 'skip' }
+    if ($OffPorts -contains $Port) {
+        if (-not $PagesKnown -and $HardOff -notcontains $Port) { return 'hold' }
+        return 'off'
+    }
+    return 'run'
+}
 # -- end off list parse --
 foreach ($d in $Dash) {
-    if ($OffPorts -contains [int]$d.Port) {
+    $port = [int]$d.Port
+    $act = Get-PageAction $port
+    if ($act -eq 'skip') { continue }
+    if ($act -eq 'hold') {
+        Say "$stamp keepalive :$port left as it is (dash_off.txt; its wave's period unknown this pass)"
+        continue
+    }
+    if ($act -eq 'off') {
         $offScript = if ($d.Script) { $d.Script } else { 'imm_pvd_watch.py' }
         $running = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
             Where-Object { $_.CommandLine -like "*$([IO.Path]::GetFileNameWithoutExtension($offScript))*" -and $_.CommandLine -like "*--port*$($d.Port)*" })
         foreach ($x in $running) { Stop-Process -Id $x.ProcessId -Force -Confirm:$false -ErrorAction SilentlyContinue }
         $stopped = if ($running.Count) { " -> stopped pid $(($running | ForEach-Object { $_.ProcessId }) -join ',')" } else { '' }
-        Say "$stamp keepalive :$($d.Port) off (dash_off.txt)$stopped"
+        $again = if ($PortWave.ContainsKey($port) -and $HardOff -notcontains $port) { "; on again while $($PortWave[$port]) has a running period" } else { '' }
+        Say "$stamp keepalive :$($d.Port) off (dash_off.txt$again)$stopped"
         continue
     }
-    if ($OnWindow.ContainsKey([int]$d.Port)) { Say "$stamp keepalive :$($d.Port) on window $($OnWindow[[int]$d.Port]) (dash_off.txt)" }
+    if ($OnWindow.ContainsKey($port)) { Say "$stamp keepalive :$($d.Port) on window $($OnWindow[$port]) (dash_off.txt)" }
     $dir = Join-Path $KL ('run-logs\' + $d.Dir)
     $hist = Join-Path $dir 'history.json'
     $listening = [bool](Get-NetTCPConnection -LocalPort $d.Port -State Listen -ErrorAction SilentlyContinue)
+    # -AutoOnly starts a page that is down and nothing else: pass 0 judges a hung one
+    if ($AutoOnly -and $listening) { continue }
+    if ($act -eq 'auto') { Say "$stamp keepalive :$($d.Port) on: $($AutoOn[$port]) (dash_off.txt: on while its wave has a period)" }
     $ageMin = if (Test-Path $hist) { ((Get-Date) - (Get-Item $hist).LastWriteTime).TotalMinutes } else { 1e9 }
     if ($listening -and $ageMin -le $StaleMin) {
         Say "$stamp keepalive :$($d.Port) ok (history $([math]::Round($ageMin)) min old)"

@@ -89,3 +89,11 @@ rem email), 4 = only your-call series over the bar (email) -> wave_alert.py upco
 echo ===== %date% %time% pass 11: upcoming waves (advance notice) >> "%LOG%"
 "%PY%" "%KL%\wave_detect.py" --upcoming --preflight --update-state --json "%KL%\run-logs\pvd-scan\wave_upcoming_last.json" >> "%LOG%" 2>&1
 if errorlevel 3 "%PY%" "%KL%\wave_alert.py" upcoming --upcoming "%KL%\run-logs\pvd-scan\wave_upcoming_last.json" --send >> "%LOG%" 2>&1
+rem 12. PAGES FOR WAVES PASS 7 JUST RELIT (Jack 2026-12-08: "Yes, build it"): an off-list page
+rem (dash_off.txt) runs while its wave has a running period; pass 0 starts it before pass 7
+rem has relit anything, so this second keepalive run (-AutoOnly: starts a page that is down and
+rem does nothing else) starts a just-relit wave's page now, for the next pass's $1-floor resize
+rem and bank sizing. Kept LAST: lines added at the end leave every earlier line's place in
+rem this file as it was, which a running pass of this task reads on from.
+echo ===== %date% %time% pass 12: pages for waves just relit (keepalive -AutoOnly) >> "%LOG%"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%KL%\pvd_watch_keepalive.ps1" -AutoOnly > nul 2>&1
