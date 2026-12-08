@@ -10820,7 +10820,8 @@ def pool_share_append(day: date, ps: dict) -> str:
 # section 3b reads it) and to date (the settlement, else the bot's held mark, else the
 # market record: imm_quoted_windows.now_values). The crypto fleet's, the weather bots'
 # and the account's other fills come from the account itself, read-only, as the 07:00 ET
-# portfolio digest reads them (GET /portfolio/fills): each whole ET day is read once and
+# portfolio digest reads them (GET /portfolio/fills, each fill's side from Kalshi's book_side,
+# never its side / action labels: _acct_row): each whole ET day is read once and
 # kept under moat/per_contract/, and each market is marked at its settlement or Kalshi's
 # last trade (GET /markets?tickers=; a settled value is kept in settled.json and never
 # read again). An account fill whose id is in the IMM's sink is the IMM's (12/07: all
@@ -10876,9 +10877,22 @@ def _kalshi_get(path: str, params: dict) -> Any:
     return kalshi_get(path, params)
 
 
+PC_SIDE_FROM = "book_side"   # a kept row's side came from Kalshi's book_side (rows from before 12/08's fix lack it)
+
+
 def _acct_row(f: dict) -> Optional[dict]:
     """A /portfolio/fills record as the scoreboard keeps it: our book side (bid:
-    long YES), the YES price in cents, contracts, Kalshi's fee in dollars."""
+    long YES), the YES price in cents, contracts, Kalshi's fee in dollars.
+
+    The side is Kalshi's `book_side`, as the 07:00 ET digest reads it
+    (send_portfolio_digest.replay_day), never the side / action labels. This raw
+    feed labels every ask fill ("no", "sell", book_side "ask"); the bot's own fills
+    sink labels the same fill ("no", "buy"), so the bot's table (("no", "sell") =
+    bid) read every sell here as a buy. 12/08 (Jack: "how is crypto positive cents
+    per contract if ovrall its been down"): nearly every crypto, weather and other
+    sell had read as a buy, so their rows came out with the wrong sign. (The bot's
+    client rewrites the labels in get_fills, _normalize_fill; this feed is raw.) None
+    without a book_side (_acct_read_day refuses such a day rather than guess)."""
     t = f.get("ticker") or f.get("market_ticker")
     ts = _pc_num(f.get("ts"))
     if ts is None:
@@ -10887,11 +10901,11 @@ def _acct_row(f: dict) -> Optional[dict]:
     n = _pc_num(f.get("count")) if n is None else n
     px = _pc_num(f.get("yes_price_dollars"))
     px = _pc_num(f.get("yes_price")) if px is None else px * 100.0
-    if not t or ts is None or not n or px is None:
+    side = f.get("book_side")
+    if not t or ts is None or not n or px is None or side not in ("bid", "ask"):
         return None
-    sa = (f.get("side"), f.get("action"))
     return {"id": f.get("fill_id") or f.get("trade_id"), "oid": f.get("order_id"), "ts": ts, "t": t,
-            "side": "bid" if sa in (("yes", "buy"), ("no", "sell")) else "ask", "px": round(px, 4), "n": n,
+            "side": side, "side_from": PC_SIDE_FROM, "px": round(px, 4), "n": n,
             "taker": bool(f.get("is_taker")), "fee": _pc_num(f.get("fee_cost"))}
 
 
@@ -10911,6 +10925,10 @@ def _acct_read_day(d: date, get) -> List[dict]:
             break
     else:
         raise RuntimeError(f"over {PC_PAGES} pages")
+    nobs = sum(1 for f in raw if f.get("book_side") not in ("bid", "ask"))
+    if nobs:
+        # never guess a side from the labels (_acct_row): the day stays unread, and says why
+        raise RuntimeError(f"{nobs} fill(s) without Kalshi's book_side")
     out, seen = [], set()
     for f in raw:
         r = _acct_row(f)
@@ -10926,19 +10944,23 @@ def acct_fills(days: List[date], get=None, now: Optional[float] = None) -> dict:
     kept, else read once (read-only) and kept, whole days only. After a failed
     read the run tries no more days (the next run picks them up).
     {"days": {iso: [rows]}, "read": [iso], "on_file": n, "failed": {iso: why},
-    "not_over": [iso]}."""
+    "not_over": [iso], "stale": [iso]}. A kept day whose rows did not take their
+    side from Kalshi's book_side (kept before 12/08's fix) is read again."""
     get = get or _kalshi_get
     now = time.time() if now is None else float(now)
     today = datetime.fromtimestamp(now, ET).date()
     base = per_contract_dir()
-    res: dict = {"days": {}, "read": [], "on_file": 0, "failed": {}, "not_over": []}
+    res: dict = {"days": {}, "read": [], "on_file": 0, "failed": {}, "not_over": [], "stale": []}
     for d in days:
         iso = d.isoformat()
         path = os.path.join(base, f"acct_fills_{iso}.jsonl")
         if os.path.exists(path):
-            res["days"][iso] = list(_iter_jsonl(path))
-            res["on_file"] += 1
-            continue
+            kept = list(_iter_jsonl(path))
+            if all(r.get("side_from") == PC_SIDE_FROM for r in kept):
+                res["days"][iso] = kept
+                res["on_file"] += 1
+                continue
+            res["stale"].append(iso)
         if d >= today:
             res["not_over"].append(iso)
             continue
@@ -11086,7 +11108,7 @@ def per_contract(day: date, now: Optional[float] = None, get=None, record: bool 
             if x["e"] == "IMM":
                 x["fee"] = fee_of.get(x["id"])
         out["account"] = {"days": wl, "on_file": acct["on_file"], "read": acct["read"], "failed": acct["failed"],
-                          "not_over": acct["not_over"], "days_covered": len(acct["days"]),
+                          "not_over": acct["not_over"], "stale": acct["stale"], "days_covered": len(acct["days"]),
                           "imm_matched": len(fee_of), "imm_lacking": lacking, "others": len(others),
                           "marks": minfo,
                           "unmarked_cts": round(sum(_f(r.get("n")) for r in others if r["t"] not in marks), 1)}
