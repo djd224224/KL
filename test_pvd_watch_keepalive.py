@@ -10,11 +10,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module (2026-12-08)
+imm_test_sandbox.install()  # before any KL import (test_imm_test_sandbox: every test module)
 SCRIPT = os.path.join(HERE, "pvd_watch_keepalive.ps1")
 GO_LIVE = "2026-11-11T12:13:09Z"
 
