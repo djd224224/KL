@@ -13721,6 +13721,21 @@ def load_pvd_markets() -> int:
 # stands down, it does not move inward
 PVD_PRICE_MIN = _env_int("IMM_PVD_PRICE_MIN", 3)
 PVD_PRICE_MAX = _env_int("IMM_PVD_PRICE_MAX", 97)
+# WAVE SUB-CENT REFERENCE (Jack 2026-12-08, of "Build it: a 0.1c wave floor on
+# 0.1c-tick markets, bot + scan, so these bids rest at their reference?": "Yes,
+# build it"). On a market priced in tenths of a cent under 10c and over 90c
+# (tapered_deci_cent), a listed side whose band reaches 1c (a bid) or 99c (an
+# ask) rests AT Kalshi's reference when that reference is under 1c / over 99c,
+# at its exact price (pvd_subcent_ref_quotes), and the side guard admits it,
+# down to PVD_SUBCENT_TICK (0.1c) / up to 99.9c (pvd_subcent_ok). Before, the
+# whole-cent reference read 0c (every level under 1c is one bucket) and the
+# rung rested at the 1c top: the 2028 wave's 47 new D-primary markets of
+# 12/08 (1,000 at 0.1c, 100 at 0.2c under a 100-lot 1c top) earn about the
+# same side share at their 0.2c reference as at 1c (the bot's own share
+# model) for a fifth of the cash a contract. "off" (IMM_PVD_SUBCENT_REF=off)
+# keeps the whole-cent band.
+PVD_SUBCENT_REF_MODE = os.environ.get("IMM_PVD_SUBCENT_REF", "on").strip().lower()
+PVD_SUBCENT_TICK = 0.1
 # ...and the limits follow the market (2026-11-04 14:45Z: limits fixed at
 # listing left GOVPARTYMA-26MMIN-36's bid at 31c over a 27c last trade, and
 # HOUSENC1-26LBUC-40's ask at 93c under a 94c one): each universe refresh
@@ -14381,6 +14396,94 @@ def pvd_clamp_at(q: "Quote", bound: float) -> Optional["Quote"]:
     return replace(q, price_cents=int(round(new)), price_exact=None)
 
 
+def exact_side_reference(levels: List[List[float]], target: float) -> Optional[float]:
+    """side_reference_level on EXACT prices (orderbook_exact_levels: cents,
+    2 dp; YES cents for the bid side, NO cents for the ask side): the first
+    price, best first, where the cumulative size reaches target/5. None if
+    the walk never gets there."""
+    if target <= 0:
+        return None
+    by: Dict[float, float] = {}
+    for px, q in levels:
+        k = round(float(px), 2)
+        by[k] = by.get(k, 0.0) + float(q)
+    cum = 0.0
+    for px in sorted(by, reverse=True):
+        cum += by[px]
+        if cum >= target / 5.0:
+            return px
+    return None
+
+
+def pvd_subcent_ok(q: "Quote", lo: float, hi: float) -> bool:
+    """WAVE SUB-CENT REFERENCE: may a listed market's side guard admit `q`
+    past its band's whole-cent edge (`lo` / `hi`)? Only a rung sent at an
+    exact price (price_exact), never a pad: a bid at PVD_SUBCENT_TICK up to
+    under 1c where the band reaches 1c, an ask over 99c up to
+    100 - PVD_SUBCENT_TICK where it reaches 99c."""
+    if PVD_SUBCENT_REF_MODE != "on" or q.price_exact is None or q.is_pad:
+        return False
+    px = float(q.price_exact)
+    if q.book_side == "bid":
+        return lo <= 1 and PVD_SUBCENT_TICK - 1e-9 <= px < 1.0
+    return hi >= 99 and 99.0 < px <= 100.0 - PVD_SUBCENT_TICK + 1e-9
+
+
+def pvd_subcent_ref_quotes(quotes: List["Quote"], yes_exact: List[List[float]],
+                           no_exact: List[List[float]], target: float,
+                           ref_bid_px: Optional[int], ref_ask_px: Optional[int],
+                           entry: dict, skip: Tuple[str, ...] = ()) -> List["Quote"]:
+    """WAVE SUB-CENT REFERENCE (PVD_SUBCENT_REF_MODE): a listed market's side
+    whose whole-cent reference is the 0c bucket (a bid: `ref_bid_px` 0) or
+    100c (an ask: `ref_ask_px` 100) has Kalshi's reference under 1c / over
+    99c, inside a bucket the whole-cent ladder cannot price. Its rungs rest
+    as ONE rung at that exact reference (exact_side_reference on `yes_exact`
+    / `no_exact`, the raw book as ladder_reference_prices reads it), its size
+    the side's rungs together. Only where the entry's band reaches 1c
+    (pmin <= 1) / 99c (pmax >= 99), at a price the guard admits
+    (pvd_subcent_ok), and never at or past the other side's best price.
+    Pads, and the sides in `skip` (a lead or a close rests its own price),
+    stay as they were."""
+    if PVD_SUBCENT_REF_MODE != "on" or not quotes or target <= 0:
+        return quotes
+    lo = entry.get("pmin", PVD_PRICE_MIN)
+    hi = entry.get("pmax", PVD_PRICE_MAX)
+    best_bid = max((float(p) for p, q in yes_exact if float(q) > 1e-9), default=None)
+    best_no = max((float(p) for p, q in no_exact if float(q) > 1e-9), default=None)
+    best_ask = round(100.0 - best_no, 2) if best_no is not None else None
+    out = list(quotes)
+    for side in ("bid", "ask"):
+        if side in skip:
+            continue
+        if side == "bid":
+            if ref_bid_px != 0 or lo > 1:
+                continue
+            r = exact_side_reference(yes_exact, target)
+            if r is None or (best_ask is not None and r >= best_ask - 1e-9):
+                continue
+            bucket = 0
+        else:
+            if ref_ask_px != 100 or hi < 99:
+                continue
+            rn = exact_side_reference(no_exact, target)
+            if rn is None:
+                continue
+            r = round(100.0 - rn, 2)
+            if best_bid is not None and r <= best_bid + 1e-9:
+                continue
+            bucket = 100
+        idx = [i for i, q in enumerate(out) if q.book_side == side and not q.is_pad]
+        if not idx:
+            continue
+        rung = replace(out[idx[0]], price_cents=bucket, price_exact=r,
+                       count=int(sum(int(out[i].count) for i in idx)))
+        if not pvd_subcent_ok(rung, lo, hi):
+            continue
+        drop = set(idx[1:])
+        out = [rung if i == idx[0] else q for i, q in enumerate(out) if i not in drop]
+    return out
+
+
 def pvd_guard_quotes(quotes: List["Quote"], entry: dict,
                      last: Optional[float] = None,
                      close_side: Optional[str] = None,
@@ -14459,7 +14562,7 @@ def pvd_guard_quotes(quotes: List["Quote"], entry: dict,
             if PVD_DECIDED_MIN <= px <= PVD_DECIDED_MAX:
                 out.append(q)
             continue
-        if not (lo <= px <= hi):
+        if not (lo <= px <= hi) and not pvd_subcent_ok(q, lo, hi):
             continue
         inside = (px <= bmax if q.book_side == "bid" else px >= amin)
         if inside:
@@ -19718,6 +19821,7 @@ _CONFIG_CODE_KNOBS = (
     "UNWIND_WAVES_HELD",          # a newer wave's held markets unwind (2026-11-11)
     "WAVE_UNWIND_MIN_CONTRACTS",  # ...from 100 contracts held (2026-11-28)
     "UNWIND_WAVES_AT_COST",       # the waves' unwind at the close clamp's bound, not cost (2026-11-12)
+    "PVD_SUBCENT_REF_MODE", "PVD_SUBCENT_TICK",   # a listed side at its sub-cent reference (2026-12-08)
     # the twin check in mutually exclusive events (2026-11-11)
     "TWIN_CHECK_MODE", "TWIN_CHECK_TOL_C",
     # the national nominee floor on state-primary asks (2026-11-16)
@@ -54481,6 +54585,20 @@ class IncentiveMarketMaker:
                               if (lv_bid and "bid" not in _has) else 0),
                     ask_size=(int(min(side_max_ask, room_sell))
                               if (lv_ask and "ask" not in _has) else 0)))
+            # WAVE SUB-CENT REFERENCE (PVD_SUBCENT_REF_MODE, Jack 2026-12-08): a
+            # listed side whose reference sits under 1c / over 99c on a market
+            # priced in tenths of a cent rests at that exact reference, which
+            # the side guard below admits (a lead or a close keeps its price;
+            # a wave unwind at breakeven skips this as it skips the guard)
+            if (pvd is not None and PVD_SUBCENT_REF_MODE == "on" and mq
+                    and meta.price_step < 0.01 and LADDER_MODE == "atref"
+                    and (ref_bid_px == 0 or ref_ask_px == 100)
+                    and not (self._unwinds_at_breakeven(t) and abs(own_pos) >= 1)):
+                _sy, _sn = orderbook_exact_levels(ob)
+                mq = pvd_subcent_ref_quotes(
+                    mq, _sy, _sn, meta.target_size, ref_bid_px, ref_ask_px, pvd,
+                    skip=tuple(s for s, on_ in (("bid", lead_on_b or close_on_b),
+                                                ("ask", lead_on_a or close_on_a)) if on_))
             # post-vote dead-book side guard: LAST with the fair gates -- no
             # pads, no bid over bid_max, no ask under ask_min (pvd_guard_quotes)
             # (a wave unwind skips it: its one order carries the close clamp's

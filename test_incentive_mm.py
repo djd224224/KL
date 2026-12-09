@@ -53475,6 +53475,108 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual((imm.PVD_MARKETS[self.T]["no_losing"], imm.PVD_MARKETS[self.T2]["no_losing"]), (True, False))
 
 
+    # WAVE SUB-CENT REFERENCE (Jack 2026-12-08: "Yes, build it"): the 2028
+    # relight's new D-primary books, KXDPRESPRIMARY-28AR-JPRI at 22:2xZ 12/08
+    JPRI_YES = [["0.0010", "1000.00"], ["0.0020", "100.00"], ["0.0100", "100.01"]]
+    JPRI_NO = [["0.0100", "30101.01"], ["0.0300", "500.00"], ["0.1200", "125.00"],
+               ["0.1500", "5000.00"], ["0.1600", "100.00"], ["0.1700", "1548.00"],
+               ["0.5900", "4.00"], ["0.9220", "5000.00"]]
+
+    def test_exact_side_reference(self):
+        for k in ("PVD_SUBCENT_REF_MODE", "PVD_SUBCENT_TICK"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)          # in the config hash
+        f = imm.exact_side_reference
+        y = [[0.1, 1000.0], [0.2, 100.0], [1.0, 100.01]]
+        self.assertEqual(f(y, 1000), 0.2)              # 100.01 + 100 reaches 200 at 0.2c
+        self.assertEqual(f(y, 500), 1.0)               # 100.01 alone reaches 100
+        self.assertIsNone(f([[0.1, 50.0]], 1000))      # never reaches 200
+        self.assertIsNone(f(y, 0))
+        self.assertEqual(f([[0.2, 60.0], [0.2, 60.0], [0.5, 90.0]], 1000), 0.2)   # a price twice: summed
+
+    def test_subcent_ref_quotes(self):
+        Q, f = imm.Quote, imm.pvd_subcent_ref_quotes
+        y = [[0.1, 1000.0], [0.2, 100.0], [1.0, 100.01]]
+        n = [[1.0, 30101.01], [92.2, 5000.0]]          # best NO 92.2c: the YES ask 7.8c
+        e = {"pmin": 1, "pmax": 99}
+        bid = [Q(self.T, "bid", 1, 3000)]
+        X = lambda qs: [(q.book_side, q.price_cents, q.price_exact, q.count) for q in qs]
+        self.assertEqual(X(f(bid, y, n, 1000, 0, 8, e)), [("bid", 0, 0.2, 3000)])
+        # two rungs on the side: one rung at the reference, their size together; the ask untouched
+        two = [Q(self.T, "bid", 1, 2000), Q(self.T, "ask", 8, 40), Q(self.T, "bid", 1, 1000)]
+        self.assertEqual(X(f(two, y, n, 1000, 0, 8, e)), [("bid", 0, 0.2, 3000), ("ask", 8, None, 40)])
+        # a pad stays a pad
+        pad = [Q(self.T, "bid", 1, 5, is_pad=True), Q(self.T, "bid", 1, 3000)]
+        self.assertEqual(X(f(pad, y, n, 1000, 0, 8, e)), [("bid", 1, None, 5), ("bid", 0, 0.2, 3000)])
+        # unchanged: a whole-cent reference, a band that stops above 1c, a lead / close side,
+        # the switch off
+        self.assertEqual(X(f(bid, y, n, 1000, 1, 8, e)), X(bid))
+        self.assertEqual(X(f(bid, y, n, 1000, 0, 8, {"pmin": 2, "pmax": 99})), X(bid))
+        self.assertEqual(X(f(bid, y, n, 1000, 0, 8, {})), X(bid))           # the 3-97c default
+        self.assertEqual(X(f(bid, y, n, 1000, 0, 8, e, skip=("bid",))), X(bid))
+        with mock.patch.object(imm, "PVD_SUBCENT_REF_MODE", "off"):
+            self.assertEqual(X(f(bid, y, n, 1000, 0, 8, e)), X(bid))
+        # the ask's mirror: NO 0.2c x 100 under a 100-lot NO 1c -> the YES ask at 99.8c
+        ny = [[50.0, 5000.0]]
+        nn = [[0.1, 1000.0], [0.2, 100.0], [1.0, 100.01]]
+        ask = [Q(self.T, "ask", 99, 3000)]
+        self.assertEqual(X(f(ask, ny, nn, 1000, 50, 100, e)), [("ask", 100, 99.8, 3000)])
+        self.assertEqual(X(f(ask, ny, nn, 1000, 50, 100, {"pmin": 1, "pmax": 98})), X(ask))
+        # never at or past the other side's best price
+        self.assertEqual(X(f(ask, [[99.8, 10.0]], nn, 1000, 99, 100, e)), X(ask))
+
+    def test_guard_admits_a_subcent_reference(self):
+        Q, g = imm.Quote, imm.pvd_guard_quotes
+        e = {"bid_max": 4, "ask_min": 99, "cushion": 0, "pmin": 1, "pmax": 99}
+        P = lambda qs: [(q.book_side, q.price_exact) for q in qs]
+        self.assertEqual(P(g([Q(self.T, "bid", 0, 3000, price_exact=0.2)], e, None)), [("bid", 0.2)])
+        self.assertEqual(P(g([Q(self.T, "ask", 100, 3000, price_exact=99.8)], e, None)), [("ask", 99.8)])
+        self.assertEqual(g([Q(self.T, "bid", 0, 3000, price_exact=0.05)], e, None), [])    # under the 0.1c tick
+        self.assertEqual(g([Q(self.T, "bid", 0, 3000)], e, None), [])                      # a whole 0c: never
+        self.assertEqual(g([Q(self.T, "ask", 1, 3000, price_exact=0.5)], e, None), [])     # an ask under 1c: never
+        self.assertEqual(g([Q(self.T, "bid", 0, 3000, price_exact=0.2)],
+                           dict(e, pmin=2), None), [])                                      # the band stops at 2c
+        self.assertEqual(g([Q(self.T, "bid", 0, 3000, price_exact=0.2)],
+                           dict(e, bid_max=0), None), [])                                   # the limit still holds
+        with mock.patch.object(imm, "PVD_SUBCENT_REF_MODE", "off"):
+            self.assertEqual(g([Q(self.T, "bid", 0, 3000, price_exact=0.2)], e, None), [])
+
+    def _jpri_cycle(self, mode="on", cycles=1):
+        c = FakeClient()
+        c.markets[self.T] = dict(c.markets[self.T], yes_bid_dollars="0.0100", yes_ask_dollars="0.0780",
+                                 price_level_structure="tapered_deci_cent",
+                                 price_ranges=[{"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+                                               {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+                                               {"start": "0.9000", "end": "1.0000", "step": "0.0010"}])
+        c.books[self.T] = {"orderbook_fp": {"yes_dollars": [list(x) for x in self.JPRI_YES],
+                                            "no_dollars": [list(x) for x in self.JPRI_NO]}}
+        self._write({self.T: {"bid_max": 4, "ask_min": 5, "follow_book": True, "price_min": 1,
+                              "price_max": 99, "cushion": 0, "bid_size": 3000, "ask_size": 0,
+                              "size": 200}})
+        bot = IncentiveMarketMaker(client=c, live=False)
+        ids = []
+        with mock.patch.object(imm, "log", lambda *a: None), \
+                mock.patch.object(imm, "LADDER_MODE", "atref"), \
+                mock.patch.object(imm, "PVD_SUBCENT_REF_MODE", mode):
+            for _ in range(cycles):
+                bot.state.universe_at = 0.0
+                bot.run_cycle()
+                ids.append(sorted(o["order_id"] for o in bot.state.sim_orders.values()
+                                  if o["ticker"] == self.T))
+        rest = sorted((o["book_side"], o["yes_price"], o.get("yes_price_exact"), o["remaining_count"])
+                      for o in bot.state.sim_orders.values() if o["ticker"] == self.T)
+        return rest, ids
+
+    def test_dry_cycle_rests_the_subcent_reference(self):
+        """28AR-JPRI's book, listed 1-99c with a 3,000 bid and the ask off: the
+        bid rests at the 0.2c reference, cut to what keeps 95% of its share
+        (1,629: 1,629 / 1,829 of the walk), and stays put the next cycle; with
+        the switch off it rests at the 1c top as before (1,141 / 1,241)"""
+        rest, ids = self._jpri_cycle(cycles=2)
+        self.assertEqual(rest, [("bid", 0, 0.2, 1629.0)])
+        self.assertEqual(ids[0], ids[1])
+        rest, _ = self._jpri_cycle(mode="off")
+        self.assertEqual(rest, [("bid", 1, None, 1141.0)])
+
 class TestCheapSideBooks(unittest.TestCase):
     """Jack 2026-11-08: "scan incentive rewards markets, with far out settle
     dates (6M+) where i can place 1-2c quotes with little fill risk but can
