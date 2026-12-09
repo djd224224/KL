@@ -2793,7 +2793,8 @@ class IdeasTests(Base):
                           "own size: it does not bind the step",
               "family": {"gain_night": 6.1, "p": 0.0, "members": 4, "thin": 2, "losing": ["KXLOSE"],
                          "gain_without_losing": 6.6, "call": "SIZE UP"},
-              "rows": [{"series": "KXUP", "call": "SIZE UP", "nights": 6, "nights_at_size": 6, "first": "2026-12-02",
+              "rows": [{"series": "KXUP", "call": "SIZE UP", "program": "pays now, to 12/12 00:00 ET",
+                        "nights": 6, "nights_at_size": 6, "first": "2026-12-02",
                         "last": "2026-12-07", "rew_night": 40.0, "trading_night": 0.0, "net_night": 40.0, "tax": 0.0,
                         "gain_night": 6.86, "fills": 6, "unmarked": 0},
                        {"series": "KXNEVER", "call": "THIN", "nights": 0, "nights_at_size": 0, "first": None,
@@ -2811,12 +2812,12 @@ class IdeasTests(Base):
         self.assertIn("Politics (0.9)", rows["KXDAY"])
         self.assertIn("Night blocks are priced at the family's size, x6", text)
         self.assertIn("Nights members' size (THE NIGHTS FIXES, 12/09", text)
-        self.assertIn("SIZE UP: the step adds +6.10 a night over 4 members", text)
+        self.assertIn("SIZE UP: the step adds +6.10 a night over 4 paid members", text)
         self.assertIn("losing KXLOSE, without them +6.60", text)
-        self.assertIn("it does not bind the step", text)
-        self.assertTrue(rows["KXUP"].startswith("| KXUP | SIZE UP | 6 (6) | 2026-12-02 | 2026-12-07 | 40.0 | 0.0 |"),
-                        rows["KXUP"])
-        self.assertTrue(rows["KXNEVER"].startswith("| KXNEVER | THIN | 0 (0) |  |  | n/a |"), rows["KXNEVER"])
+        self.assertIn("(reward_programs.json). The night total-size cap (x6.67)", text)
+        self.assertTrue(rows["KXUP"].startswith("| KXUP | SIZE UP | pays now, to 12/12 00:00 ET | 6 (6) | 2026-12-02 | "
+                                                "2026-12-07 | 40.0 | 0.0 |"), rows["KXUP"])
+        self.assertTrue(rows["KXNEVER"].startswith("| KXNEVER | THIN | unknown | 0 (0) |  |  | n/a |"), rows["KXNEVER"])
         self.assertIn("size", rv.IDEA_KEEP)
         # a failed check says so; none at all prints nothing
         out = []

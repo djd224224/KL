@@ -12845,17 +12845,21 @@ def render_night_members(nm: dict, a) -> None:
         a(ln)
     if not nm.get("rows"):
         return
+    cap_note = nm.get("cap_note") or ""
+    cap_note = cap_note[:1].upper() + cap_note[1:]
     a(f"Rewards MODELLED by hour, fills MEASURED and marked to date; each night re-priced to today's x{_f(nm.get('size')):g} "
       f"(MODELLED). The step x{_f(nm.get('size')):g} -> x{_f(nm.get('step')):g} adds rewards x {nm.get('rewards_x')} - 1 "
       f"and trading x {nm.get('fills_x')} - 1. THIN under {nm.get('min_nights')} nights; LOSING = its own nights net "
       f"below zero; SIZE UP = the step adds ${_f(nm.get('min_gain')):.2f}+ a night; else HOLD. The family's step is "
       f"one knob (IMM_ASTEST_MLB_SIZE_MULT): offered when it adds ${_f(nm.get('family_min_gain')):.2f}+ a night at "
-      f"p <= 0.10. {nm.get('cap_note') or ''}.")
-    a("| series | call | nights (at today's size) | first | last | rewards/night | trading/night | net/night | "
-      "tax | the step/night | fills | unmarked |")
-    a("|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|")
+      f"p <= 0.10. Only a member a program pays now (or within a day) is priced: NO PROGRAM = never quoted, "
+      f"so a step adds nothing there (reward_programs.json). {cap_note}.")
+    a("| series | call | program | nights (at today's size) | first | last | rewards/night | trading/night | "
+      "net/night | tax | the step/night | fills | unmarked |")
+    a("|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|")
     for r in nm["rows"]:
-        a(f"| {r['series']} | {r['call']} | {r['nights']} ({r['nights_at_size']}) | {r.get('first') or ''} | "
+        a(f"| {r['series']} | {r['call']} | {_cell(r.get('program') or 'unknown', 40)} | "
+          f"{r['nights']} ({r['nights_at_size']}) | {r.get('first') or ''} | "
           f"{r.get('last') or ''} | {_na(r.get('rew_night'))} | {_na(r.get('trading_night'))} | "
           f"{_na(r.get('net_night'))} | {_na(r.get('tax'))} | {_na(r.get('gain_night'))} | {r.get('fills')} | "
           f"{r.get('unmarked')} |")

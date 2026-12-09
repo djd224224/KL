@@ -299,6 +299,7 @@ class TestRun(unittest.TestCase):
         self.assertEqual((nm["size"], nm["step"]), (6.0, 8.0))
         self.assertEqual([(r["series"], r["call"], r["nights"]) for r in nm["rows"]], [("KXMEMBER", "THIN", 0)])
         self.assertIsNone(nm["family"])
+        self.assertEqual(nm["programs"], {"error": "reward_programs.json missing"})
         self.assertIn("does not bind the step", nm["cap_note"])
         self.assertIn("Nights members' size", "\n".join(ii.summary_lines(res)))
 
@@ -904,8 +905,9 @@ class TestMemberSizes(unittest.TestCase):
         own = {"KXUP": self.nights(new, 40.0, 0.0), "KXLOSE": self.nights(new, 1.0, -3.0),
                "KXHOLD": self.nights(new, 1.0, 0.0), "KXTHIN": self.nights(new[:2], 50.0, 0.0),
                "KXOLD": self.nights(old, 2.0, -1.0)}
+        paid = ({s: "pays now" for s in own} | {"KXNEVER": "pays now"}, None)
         nm = ii.member_sizes(set(own) | {"KXNEVER"}, 6.0, self.tmp, date(2026, 12, 8), own=own,
-                             rng=random.Random(5))
+                             rng=random.Random(5), programs=paid)
         rs, fs = ii.size_scales(8.0, 6.0)
         self.assertEqual((nm["step"], nm["rewards_x"], nm["fills_x"]), (8.0, round(rs, 3), round(fs, 3)))
         rows = {r["series"]: r for r in nm["rows"]}
@@ -935,15 +937,54 @@ class TestMemberSizes(unittest.TestCase):
         self.assertIn("SIZE UP KXUP", lines)
         self.assertIn("LOSING KXLOSE", lines)
         # a night outside the 28 days is not read; a smaller family does not clear $5
-        small = ii.member_sizes({"KXHOLD", "KXLOSE"}, 6.0, self.tmp, date(2026, 12, 8), own=own)
+        self.assertEqual(nm["programs"], {"paid": 6, "none": 0})
+        small = ii.member_sizes({"KXHOLD", "KXLOSE"}, 6.0, self.tmp, date(2026, 12, 8), own=own, programs=paid)
         self.assertEqual(small["family"]["call"], "HOLD")
-        late = ii.member_sizes({"KXOLD"}, 6.0, self.tmp, date(2027, 1, 30), own=own)
+        late = ii.member_sizes({"KXOLD"}, 6.0, self.tmp, date(2027, 1, 30), own=own, programs=paid)
         self.assertEqual(late["rows"][0]["nights"], 0)
+        # ONLY A PAID MEMBER COUNTS (12/09): KXUP's program ended, so the family's step is HOLD
+        ended = ({s: v for s, v in paid[0].items() if s != "KXUP"}, None)
+        nm2 = ii.member_sizes(set(own), 6.0, self.tmp, date(2026, 12, 8), own=own, rng=random.Random(5),
+                              programs=ended)
+        rows2 = {r["series"]: r for r in nm2["rows"]}
+        self.assertEqual((rows2["KXUP"]["call"], rows2["KXUP"]["program"]), ("NO PROGRAM", "none now"))
+        self.assertEqual(nm2["rows"][-1]["series"], "KXUP")             # sorted last
+        self.assertEqual((nm2["family"]["call"], nm2["family"]["members"], nm2["family"]["no_program"]),
+                         ("HOLD", 3, 1))
+        self.assertAlmostEqual(nm2["family"]["gain_night"], sum(gains) - gains[0], delta=0.01)
+        self.assertEqual(nm2["programs"], {"paid": 4, "none": 1})
+        self.assertIn("1 with no program", "\n".join(ii.member_lines(nm2)))
+        # the file unreadable: unknown, every member priced, and the lines say so
+        unk = ii.member_sizes(set(own), 6.0, self.tmp, date(2026, 12, 8), own=own, rng=random.Random(5),
+                              programs=({}, "reward_programs.json missing"))
+        self.assertEqual(unk["family"]["call"], "SIZE UP")
+        self.assertIsNone(unk["rows"][0]["program"])
+        self.assertIn("Programs UNKNOWN (reward_programs.json missing)", "\n".join(ii.member_lines(unk)))
+        self.assertEqual(ii.member_programs({"KXUP"}, self.tmp, ts(2026, 12, 8)), ({}, "reward_programs.json missing"))
         # the step by its knob; no size, no check
         with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_STEP": "9"}):
-            self.assertEqual(ii.member_sizes({"KXUP"}, 6.0, self.tmp, date(2026, 12, 8), own=own)["step"], 9.0)
+            self.assertEqual(ii.member_sizes({"KXUP"}, 6.0, self.tmp, date(2026, 12, 8), own=own,
+                                             programs=paid)["step"], 9.0)
         self.assertEqual(ii.member_sizes({"KXUP"}, None, self.tmp, date(2026, 12, 8), own=own)["rows"], [])
         self.assertEqual(ii.member_sizes(set(), 6.0, self.tmp, date(2026, 12, 8), own=own)["rows"], [])
+
+    def test_member_programs_read_the_program_file(self):
+        # reward_programs.json as the hourly job writes it: market ticker -> its periods
+        now = ts(2026, 12, 8, 12)
+        iso = lambda x: datetime.fromtimestamp(x, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rec = lambda a, b: {"start": iso(a), "end": iso(b), "paid": False, "reward": 2000000,
+                            "periods": [[iso(a), iso(b), False]], "period_rewards": [2000000]}
+        progs = {"KXNOW-26DEC-T1": rec(now - 86400, now + 3 * 86400),
+                 "KXSOON-26DEC-T1": rec(now + 6 * 3600, now + 4 * 86400),
+                 "KXGONE-26DEC-T1": rec(now - 9 * 86400, now - 5 * 86400)}
+        with open(os.path.join(self.tmp, "reward_programs.json"), "w", encoding="utf-8") as fh:
+            json.dump(progs, fh)
+        got, err = ii.member_programs({"KXNOW", "KXSOON", "KXGONE", "KXNEVER"}, self.tmp, now)
+        self.assertIsNone(err)
+        self.assertTrue(got["KXNOW"].startswith("pays now, to "))
+        self.assertTrue(got["KXSOON"].startswith("next from "))
+        self.assertIsNone(got["KXGONE"])
+        self.assertIsNone(got["KXNEVER"])
 
     def test_the_run_configs_size(self):
         self.assertEqual(ii.night_size(self.tmp), 6.0)

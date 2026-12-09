@@ -1704,11 +1704,45 @@ NIGHT_ROW_KEYS = ("series", "title", "fam", "why_not_quoted", "call", "call_why"
 # gains sum to FAMILY_MIN_GAIN+ a night with p <= Q_MAX (nights resampled within each member).
 # The bot's night total-size cap (NIGHT_TOTAL_SIZE_MULT_CAP, x6.67) trims only the deep-book
 # multiplier, never the family's own size: it does not bind the step, and is reported as such.
+# ONLY A PAID MEMBER COUNTS (12/09, the live check of the first build): a member no program pays
+# is never quoted (no selection rows, no orders), so a step adds nothing there; the first build's
+# family SIZE UP (+$9.29 a night) came mostly from KXMLBNEXTTEAM, KXALBUMSTREAMS and KXGTA6UNITS,
+# whose programs ended 12/03-12/06. Each member's programs are read from reward_programs.json
+# (imm_program_life, by key): one paying now, or starting within PROGRAM_SOON_H, is priced; one
+# with neither is NO PROGRAM and left out of the family's step. The file unreadable = unknown:
+# every member is priced, and the lines say so.
+PROGRAM_SOON_H = 24.0
+
+def member_programs(members: set, status_dir: str, now_ts: float
+                    ) -> Tuple[Dict[str, Optional[str]], Optional[str]]:
+    """({series: "pays now ..." / "next ..." / None (no program now)}, error) from
+    reward_programs.json; on an error ({}, why): unknown, never "no program"."""
+    import imm_program_life as pl
+    path = os.path.join(status_dir, pl.FILE_NAME)
+    if not os.path.exists(path):
+        return {}, f"{pl.FILE_NAME} missing"
+    lives, err = pl.life_for(sorted(members), path, now_ts)
+    if err:
+        return {}, err
+    out: Dict[str, Optional[str]] = {}
+    for s in members:
+        life = lives.get(s) or {}
+        now, nxt = life.get("now"), life.get("next_start")
+        if now:
+            out[s] = f"pays now, to {pl.et(now.get('ends_last'))}"
+        elif nxt and nxt - now_ts <= PROGRAM_SOON_H * 3600:
+            out[s] = f"next from {pl.et(nxt)}"
+        else:
+            out[s] = None
+    return out, None
+
 
 def member_sizes(members: set, size: Optional[float], status_dir: str, day: date,
-                 own: Optional[Dict[str, dict]] = None, rng: Optional[random.Random] = None) -> dict:
+                 own: Optional[Dict[str, dict]] = None, rng: Optional[random.Random] = None,
+                 now_ts: Optional[float] = None, programs: Optional[Tuple[dict, Optional[str]]] = None) -> dict:
     """The nights members' size check (above): {"size", "step", "rows", "family"}; `own` is
-    own_block_history(..., by_day=True) on the members when the caller has it."""
+    own_block_history(..., by_day=True) on the members when the caller has it; `programs` is
+    member_programs(...) when the caller has it (tests)."""
     if not members:
         return {"size": size, "rows": [], "family": None, "why": "no nights family in the run config"}
     if not size:
@@ -1724,6 +1758,8 @@ def member_sizes(members: set, size: Optional[float], status_dir: str, day: date
         night = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
         own = own_block_history(set(members), night, status_dir, by_day=True)
     rng = rng or random.Random(11)
+    now_ts = time.time() if now_ts is None else now_ts
+    progs, perr = programs if programs is not None else member_programs(set(members), status_dir, now_ts)
     rows, per = [], {}
     for s in sorted(members):
         nights = {d: v for d, v in ((own.get(s) or {}).get("by_day") or {}).items() if first <= d <= last}
@@ -1743,8 +1779,11 @@ def member_sizes(members: set, size: Optional[float], status_dir: str, day: date
                "rew_night": round(rew / n, 2) if n else None, "trading_night": round(trd / n, 2) if n else None,
                "net_night": round((rew + trd) / n, 2) if n else None,
                "tax": round(-trd / rew, 2) if rew > 0 else None,
-               "gain_night": round(sum(gains) / n, 2) if n else None, "fills": fills, "unmarked": unmarked}
-        if n < MEMBER_MIN_NIGHTS:
+               "gain_night": round(sum(gains) / n, 2) if n else None, "fills": fills, "unmarked": unmarked,
+               "program": None if perr else (progs.get(s) or "none now")}
+        if not perr and not progs.get(s):
+            row["call"] = "NO PROGRAM"
+        elif n < MEMBER_MIN_NIGHTS:
             row["call"] = "THIN"
         elif row["net_night"] < 0:
             row["call"] = "LOSING"
@@ -1753,9 +1792,9 @@ def member_sizes(members: set, size: Optional[float], status_dir: str, day: date
         else:
             row["call"] = "HOLD"
         rows.append(row)
-        if n >= MEMBER_MIN_NIGHTS:
+        if n >= MEMBER_MIN_NIGHTS and row["call"] != "NO PROGRAM":
             per[s] = gains
-    rows.sort(key=lambda r: (r["call"] == "THIN", -(r["gain_night"] or 0.0)))
+    rows.sort(key=lambda r: (r["call"] == "NO PROGRAM", r["call"] == "THIN", -(r["gain_night"] or 0.0)))
     fam = None
     if per:
         total = sum(sum(g) / len(g) for g in per.values())
@@ -1766,6 +1805,7 @@ def member_sizes(members: set, size: Optional[float], status_dir: str, day: date
         call = "SIZE UP" if total >= FAMILY_MIN_GAIN and p <= Q_MAX else "HOLD"
         fam = {"gain_night": round(total, 2), "p": round(p, 4), "members": len(per),
                "thin": sum(1 for r in rows if r["call"] == "THIN"),
+               "no_program": sum(1 for r in rows if r["call"] == "NO PROGRAM"),
                "losing": [r["series"] for r in rows if r["call"] == "LOSING"],
                "gain_without_losing": round(sum(sum(g) / len(g) for s, g in per.items()
                                                 if s not in {r["series"] for r in rows if r["call"] == "LOSING"}), 2),
@@ -1783,6 +1823,9 @@ def member_sizes(members: set, size: Optional[float], status_dir: str, day: date
     return {"size": size, "step": step, "rewards_x": round(rs, 3), "fills_x": round(fs, 3),
             "window": [first, last], "min_nights": MEMBER_MIN_NIGHTS, "min_gain": MEMBER_MIN_GAIN,
             "family_min_gain": FAMILY_MIN_GAIN, "rows": rows, "family": fam,
+            "programs": {"error": perr} if perr else
+            {"paid": sum(1 for r in rows if r["call"] != "NO PROGRAM"),
+             "none": sum(1 for r in rows if r["call"] == "NO PROGRAM")},
             "cap": cap and round(cap, 2), "daily_loss": loss, "cap_note": "; ".join(note)}
 
 
@@ -1795,13 +1838,18 @@ def member_lines(nm: Optional[dict]) -> List[str]:
     fam = nm.get("family")
     head = (f"Nights members' size (x{nm['size']:g} -> x{nm['step']:g}, rewards x{nm['rewards_x']} / fills "
             f"x{nm['fills_x']}, MODELLED; their own nights {nm['window'][0]} to {nm['window'][1]}): ")
+    pg = nm.get("programs") or {}
     if fam:
-        head += (f"{fam['call']}: the step adds {fam['gain_night']:+.2f} a night over {fam['members']} members with "
-                 f"{nm['min_nights']}+ nights (p {fam['p']}; {fam['thin']} thin"
+        head += (f"{fam['call']}: the step adds {fam['gain_night']:+.2f} a night over {fam['members']} paid members with "
+                 f"{nm['min_nights']}+ nights (p {fam['p']}; {fam['thin']} thin; {fam.get('no_program', 0)} with no program"
                  + (f"; losing {', '.join(fam['losing'])}, without them {fam['gain_without_losing']:+.2f}"
                     if fam["losing"] else "") + ")")
     else:
-        head += f"THIN: no member has {nm['min_nights']}+ nights"
+        head += f"THIN: no paid member has {nm['min_nights']}+ nights"
+    if pg.get("error"):
+        head += f". Programs UNKNOWN ({pg['error']}): every member priced, paid or not"
+    elif pg:
+        head += f". {pg.get('paid')} of {len(nm['rows'])} members paid now or within {PROGRAM_SOON_H:g} h"
     out = [head]
     for r in nm["rows"]:
         if r["call"] in ("SIZE UP", "LOSING"):
@@ -1851,10 +1899,10 @@ def run(day: date, budget: Optional[int] = None, now: Optional[datetime] = None,
 
 
 def _members_or_error(members: set, size: Optional[float], status_dir: str, day: date,
-                      own: Dict[str, dict]) -> dict:
+                      own: Dict[str, dict], now_ts: Optional[float] = None) -> dict:
     """member_sizes, a failure reported, never raised (the pool's ideas stand on their own)."""
     try:
-        return member_sizes(members, size, status_dir, day, own=own)
+        return member_sizes(members, size, status_dir, day, own=own, now_ts=now_ts)
     except Exception as e:  # noqa: BLE001
         return {"error": f"{type(e).__name__}: {str(e)[:300]}", "rows": []}
 
@@ -2029,7 +2077,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
            "with_p": sum(1 for sc in scored if sc["p"] is not None),
            "ideas": ideas, "vetoed": vetoed, "enroll": enroll, "near": near, "untested": untested,
            "night_blocks": night_blocks, "night_pool": night_pool,
-           "night_members": _members_or_error(members, nsize, status_dir or STATUS_DIR, day, own_night),
+           "night_members": _members_or_error(members, nsize, status_dir or STATUS_DIR, day, own_night, now_ts),
            "quiet_moved": len(moved),
            "tax_cut": sum(1 for sc in scored if sc.get("rewards_why")),
            "bar": {"bar_usd": BAR_USD, "fill_share": FILL_SHARE, "bot_worse_c": BOT_WORSE_C,
