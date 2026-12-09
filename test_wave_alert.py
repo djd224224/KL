@@ -931,5 +931,144 @@ class NotListedTests(unittest.TestCase):
             self.assertEqual(wa.event_market_counts(["KXAUDUSDEVENT-14DEC262200"], doc["markets"]), {})
 
 
+class NotListedWaveDarkTests(unittest.TestCase):
+    """NOT LISTED in the WAVE and DARK alerts too (Jack 2026-12-09, after the relight's: "do the same
+    for the DARK and WAVE alert emails"): the events an alert counts, and how many of their open
+    markets on Kalshi are not on the list."""
+
+    def row(self, s, verdict, evs, per_mk=3, pool=50.0, why=(), complete=True):
+        el = [{"event": e, "name": f"{e} name", "pool_day": pool - i * 0.01, "markets": per_mk}
+              for i, e in enumerate(evs)]
+        r = {"series": s, "title": s, "category": "Elections", "verdict": verdict, "why": list(why),
+             "markets": per_mk * len(evs), "events": len(evs), "pool_day": pool * len(evs),
+             "median_settle": "2028-11-07T15:00:00Z", "event_list": el[:25]}
+        if complete:
+            r["event_tickers"] = list(evs)
+        return r
+
+    def detect(self, rows, fit=(), check=()):
+        return {"at": "2026-12-09T22:00:00Z", "since": "2026-12-09T21:00:00Z", "programs": 40, "series": rows,
+                "new_fit_series": list(fit), "new_near_series": [], "new_check_series": list(check)}
+
+    def wave(self, d, outcome, counts, listed=None, est=None, html=False):
+        from unittest import mock
+        seen = []
+
+        def emc(evs, on_list):
+            seen.append(list(evs))
+            return {e: counts[e] for e in evs if e in counts}
+        with mock.patch.object(wa, "event_titles", return_value={}), \
+                mock.patch.object(wa, "event_market_counts", side_effect=emc), \
+                mock.patch.object(wa, "load", return_value={"markets": {}}):
+            out = wa.wave_msg(d, outcome, "w1209-x", "", listed, est, want_html=html)
+        return out, seen
+
+    def test_a_live_wave_says_how_many_of_its_events_markets_are_not_listed(self):
+        evs = [f"KXGOV-28E{i}" for i in range(30)]                   # past the detector's 25 names
+        d = self.detect([self.row("KXGOV", "FIT", evs),
+                         self.row("KXNFLX", "CHECK", ["KXNFLX-1"], why=["category Sports"])], fit=["KXGOV"])
+        counts = {e: (4, 1 if i < 3 else 0) for i, e in enumerate(evs)}
+        (text, push, subject, body, page), seen = self.wave(d, "live", counts, listed=90, est=40.0, html=True)
+        head = "WAVE w1209-x LIVE: 30 events greenlit, 3 of their mkts not listed, 1 denied"
+        self.assertEqual(text.splitlines()[0], head + " (90 mkts listed, ~$40/day est)")
+        self.assertEqual(subject, "market-wave: " + head + " (90 mkts listed, ~$40/day est)")
+        self.assertEqual(seen, [evs])                                 # every event, the denied not read
+        self.assertIn("GREENLIT (quoting now): 30 events in 1 series, 90 markets, $1,500/day of pools; "
+                      "on Kalshi now 120 open: 117 listed, 3 not listed", body)
+        self.assertIn("KXGOV (FIT): 30 events, 90 mkts (3 of 120 open not listed), $1,500/day", body)
+        self.assertIn("  +1. KXGOV-28E0 name  [KXGOV-28E0, $50/day, 3 listed, 1 not listed (4 open)]", body)
+        self.assertIn("Not listed", page)
+        self.assertIn("3 not listed", page)
+
+    def test_a_held_wave_counts_its_held_events(self):
+        d = self.detect([self.row("KXENDORSE", "CHECK", ["KXENDORSE-A", "KXENDORSE-B"],
+                                  why=['info-risk gate: endorsement ("endorse"): one person decides'])],
+                        check=["KXENDORSE"])
+        (text, push, subject, body), seen = self.wave(d, "needs-you", {"KXENDORSE-A": (5, 5), "KXENDORSE-B": (2, 2)})
+        self.assertEqual(text.splitlines()[0], "WAVE? Your call: 2 events held for you, 7 of their mkts not "
+                                               "listed, 0 greenlit, 0 denied")
+        self.assertIn("HELD FOR YOUR CALL: 2 events in 1 series, 6 markets, $100/day of pools; on Kalshi now "
+                      "7 open: 0 listed, 7 not listed", body)
+
+    def test_an_unread_or_unnamed_event_leaves_the_count_out(self):
+        evs = [f"KXGOV-28E{i}" for i in range(30)]
+        counts = {e: (4, 0) for e in evs}
+        # one event's read failed: unknown, never 0
+        d = self.detect([self.row("KXGOV", "FIT", evs)], fit=["KXGOV"])
+        (text, *_), _ = self.wave(d, "live", {e: c for e, c in counts.items() if e != evs[7]})
+        self.assertEqual(text.splitlines()[0], "WAVE w1209-x LIVE: 30 events greenlit, 0 denied (90 mkts, "
+                                               "$1,500/day pools)")
+        # an older detector file names only 25 of the 30 events
+        d = self.detect([self.row("KXGOV", "FIT", evs, complete=False)], fit=["KXGOV"])
+        (text, *_), _ = self.wave(d, "live", counts)
+        self.assertNotIn("not listed", text)
+        # no reads at all (fetch_titles=False, as the other tests run)
+        d = self.detect([self.row("KXGOV", "FIT", evs)], fit=["KXGOV"])
+        self.assertNotIn("not listed", wa.wave_msg(d, "live", "w", "", None, None, fetch_titles=False)[0])
+
+    def dark(self, new, counts, events=None, **kw):
+        from unittest import mock
+        r = {"listed": 900, "checked": 880, "two_sided": 860, "one_sided": 7, "dark": len(new),
+             "dark_rows": new, "one_rows": [], "new": new, "alert": True, "acted": []}
+        r.update(kw)
+        ev_of = events or {x["ticker"]: x["ticker"].rsplit("-", 1)[0] for x in new}
+        with mock.patch.object(wa, "ticker_events", return_value=ev_of), \
+                mock.patch.object(wa, "event_market_counts",
+                                  side_effect=lambda evs, on: {e: counts[e] for e in evs if e in counts}), \
+                mock.patch.object(wa, "load", return_value={"markets": {}}):
+            return wa.dark_msg(r, fetch=True)
+
+    def dark_rows(self):
+        return [{"ticker": f"KXDPRESPRIMARY-28AK-{c}", "series": "KXDPRESPRIMARY", "wave": "w1111-elec2028",
+                 "kind": "unexplained", "reason": "selected, resting nothing", "pos": 0.0,
+                 "listed_at": "2026-12-08T18:30Z"} for c in ("AOC", "PBUT", "JSHA")] + \
+               [{"ticker": "KXDPRESPRIMARY-28AL-GNEW", "series": "KXDPRESPRIMARY", "wave": "w1111-elec2028",
+                 "kind": "unexplained", "reason": "selected, resting nothing", "pos": 0.0,
+                 "listed_at": "2026-12-08T18:30Z"}]
+
+    def test_a_dark_alert_says_how_many_of_its_events_markets_are_not_listed(self):
+        counts = {"KXDPRESPRIMARY-28AK": (9, 2), "KXDPRESPRIMARY-28AL": (5, 0)}
+        text, push, subject, body, do_text = self.dark(self.dark_rows(), counts, wave_wide=True)
+        head = ("DARK, WAVE-WIDE: 4 listed mkts in 2 events rest nothing on Kalshi at two checks in a row "
+                "(860 of 880 checked are two-sided), 2 other mkts in those events not listed")
+        self.assertEqual(text.splitlines()[0], head)
+        self.assertEqual(subject, "market-wave dark: " + head)          # the whole head, past 150 chars
+        self.assertIn("THEIR EVENTS (2; open on Kalshi, on the list, dark, not listed):", body)
+        self.assertIn("  KXDPRESPRIMARY-28AK: 9 open, 7 listed (3 dark), 2 not listed", body)
+        self.assertIn("  KXDPRESPRIMARY-28AL: 5 open, 5 listed (1 dark), 0 not listed", body)
+        lock = self.dark(self.dark_rows(), counts)[0].splitlines()[0]
+        self.assertEqual(lock, "DARK: 4 listed mkts in 2 events still rest nothing under the old-wave lock after "
+                               "the auto-fix (860 of 880 checked are two-sided), 2 other mkts in those events "
+                               "not listed")
+
+    def test_a_dark_alert_with_an_unread_event_reads_as_before(self):
+        text, push, subject, body, do_text = self.dark(self.dark_rows(), {"KXDPRESPRIMARY-28AK": (9, 2)},
+                                                       wave_wide=True)
+        self.assertEqual(text.splitlines()[0], "DARK, WAVE-WIDE: 4 listed mkts rest nothing on Kalshi at two checks "
+                                               "in a row (860 of 880 checked are two-sided)")
+        self.assertNotIn("THEIR EVENTS", body)
+        # without fetch (the other tests): no reads, the old head
+        r = {"listed": 900, "checked": 880, "two_sided": 860, "new": self.dark_rows(), "dark_rows": [],
+             "alert": True}
+        self.assertNotIn("events", wa.dark_msg(r)[0].splitlines()[0])
+
+    def test_ticker_events_reads_kalshis_event_and_falls_back_to_the_prefix(self):
+        import sys
+        import types
+        from unittest import mock
+        reads = []
+
+        def kalshi_get(path, params=None):
+            reads.append(params)
+            return {"markets": [{"ticker": "KXJEFFRIESFIRST-27", "event_ticker": "KXJEFFRIESFIRST-27"}]}
+        fake = types.ModuleType("kalshi_reads")
+        fake.kalshi_get = kalshi_get
+        with mock.patch.dict(sys.modules, {"kalshi_reads": fake}):
+            got = wa.ticker_events(["KXJEFFRIESFIRST-27", "KXDPRESPRIMARY-28AK-AOC"])
+        self.assertEqual(got, {"KXJEFFRIESFIRST-27": "KXJEFFRIESFIRST-27",
+                               "KXDPRESPRIMARY-28AK-AOC": "KXDPRESPRIMARY-28AK"})
+        self.assertEqual(reads, [{"tickers": "KXJEFFRIESFIRST-27,KXDPRESPRIMARY-28AK-AOC"}])
+
+
 if __name__ == "__main__":
     unittest.main()

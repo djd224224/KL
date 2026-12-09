@@ -67,6 +67,13 @@ class ShapeTests(unittest.TestCase):
         g, ms = rows(s, **kw)
         return wd.judge(s, g, ms, meta, self.ctx, Args(), at)
 
+    def test_every_event_is_named_past_the_25_names(self):
+        # the alerts' NOT LISTED count (Jack 2026-12-09: "do the same for the DARK and WAVE alert
+        # emails") reads every event a wave counts; event_list keeps the richest 25 for the names
+        r = self.judge("KXMAYORRACE", {"category": "Elections"}, n_events=30, per=2)
+        self.assertEqual((r["events"], len(r["event_list"])), (30, 25))
+        self.assertEqual(sorted(r["event_tickers"]), sorted(f"KXMAYORRACE-E{i}" for i in range(30)))
+
     def test_elections_and_politics_are_known_shapes(self):
         self.assertEqual(self.judge("KXMAYORRACE", {"category": "Elections", "settlement_sources": NEWS})["verdict"],
                          "FIT")
