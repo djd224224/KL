@@ -188,7 +188,21 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - On 11/26 it printed "after: days 0" for the day Goodreads lost -$236.
 
 **Step 5. Missed markets** (counterfactual; every estimate is MODELLED). Rank by the NET estimate: reward x realisation x (1 - the family's trading tax, from the priors). A $10/day miss in a family that gives back 80% of its rewards is worth $2; quote it as such.
-- **Not enrolled with a real pool:** read the imm_unquoted call. An ADD or ADD WITH CARE whose tape makers are at or above zero and whose x1 clears $5/day is an enrollment suggestion. Name the file (extra_allow_series.json) and the cutoff rule it needs.
+- **Not enrolled with a real pool:** read the imm_unquoted call. An ADD or ADD WITH CARE whose tape makers are at or above zero and whose x1 over the NEXT 90 DAYS (`x1 90d` on the line) clears $5/day is an enrollment suggestion. Name the series by the Kalshi title the line gives, the file (extra_allow_series.json) and the cutoff rule it needs.
+  - **Price an enrolment over the program's life, never today's $/day** (12/05). The scan's x1 prices today's pool. Since 12/05 every not-enrolled line also carries a `program:` line, all MODELLED:
+    - what pays the series now and until when, in ET and UTC;
+    - the pool left, and the x1 share of it;
+    - its programs over the last 90 days: how many, the share of days one paid, and the listed pool averaged over the days since its first program, at least 30 and at most 90. A series that first paid 3 days ago is averaged over 30 and marked new, so a listing wave does not average at its own rate;
+    - `x1 90d`: x1 now times the series' listed pool over the next 90 days (what pays now at its own rate until it ends, then the series' average) over what pays it now. Both pools come from the `program:` line, which prints the ratio, so a stale reward in reward_programs.json or an event the scan doesn't price cancels out. `x1 avg` takes the average alone. The list ranks by x1 90d, plus the top few by x1 now.
+  - Value the enrolment on x1 90d, and say what carries it: what is left of the program now, or the series coming back.
+  - A **SHORT-LIVED** line is not a $/day to enrol on. It means one of:
+    - nothing pays the series now;
+    - what pays ends within 48h and nothing says it re-lists: the series is new, or paid on under half its days. A ladder that paid on every day is not short-lived for ending tomorrow;
+    - today's pool is a short boost: the next 90 days' pool comes to under half of today's.
+  - Offer a SHORT-LIVED series only with a reason it will keep paying, such as a recurring program on its calendar, and put that reason in the plan's `checks_ok` for `program-ends`.
+  - On 12/04 the review asked a yes for KXUSISMSERV at "+$18/day" off a $206/day pool. That pool was a listing boost ending 12/06 05:00Z, the series' 2nd program since 10/05 (10% of days paid; x1 90d about $4/day against x1 now $30).
+  - Never name a series from its ticker: the 12/01 review called KXSATRADEBAL "Saudi", and it is South Africa's trade balance.
+  - `top_estimated` lines carry the event's end and its series' programs the same way.
 - **Config gaps** (fail-closed, missing verified dates): list them. If two sources settle the date in minutes, put both in the plan; the row is written in apply mode with `imm_rows.py`.
 - **Capacity / economics / deliberate with a sizeable estimate:** ask whether the rule still earns its keep. Deliberate blocks get re-litigated only weekly, or when a new pool is large.
 - **"STOPPED BY THE BOT OR JACK" on a section 4 line is a decision, not a miss** (12/03). Since 12/03 the lists carry the stop facts (imm_ideas.stop_facts): the bot's default block pattern, its open-scan exclusion list (`SCAN_EXCLUDE_PREFIXES`), a live settlement source (Jack 2026-09-24: never quote a market a live feed settles), Jack's newest dated stop in git, and the bot's own code note on the series or its prefix. The gap scan also reads "excluded family (open-scan)" for an excluded series while the scan tier is off; before 12/03 it said "not in allowlist". Such a series is a re-open question at most: name the stop and say what changed, or leave it out.
@@ -227,6 +241,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
      - A THIN idea is only a pilot to learn. Say so, and give the loss that ends it.
      - A live feed that settles the market is vetoed in a DAY block: its watchers price it first. A night block is judged on its night tape (the window's jumps), and the live source shows in its stop line.
   4. **Our own record.** If we quoted the series before, that record outranks the tape: it is a measurement. For a night block it is the night record alone (above).
+  5. **Whether it comes back** (12/05). The tables' "program (MODELLED)" column gives when what pays the series now ends (ET and UTC), its programs over the last 90 days and its listed pool over the next 90 (what pays now, then its average). "Windows left" already stops at this program's end. An idea worth more than the windows left needs the series to pay again: say whether it does. A SHORT-LIVED series is a one-program pilot at most.
 - **The quoted windows** (section 15's second half, imm_quoted_windows.py) look the other way: the groups the bot already quotes, block by block over 28 days, our own fills marked to date (MEASURED at the last trade) against the hours' rewards (MODELLED). This is how the RCP weekly's 08-12 ET stand-down (d4d28c2) was found by hand on 11/26.
   - **Only paying hours count** (11/28). At a $0 pool the bot is closing inventory: unwinds, or what rests after a program ended. That resting and those fills are left out of the tests and reported on the "left out" line, and a group is quoted now only when it rested on a paying pool in the last 2 days. On the 11/26 dry run the one STAND DOWN, Carbon Arc *POS mornings, was a family that had paid $0 since 11/12, while the bot rested breakeven unwinds there until 11/25. Before offering any call, read the group's pool history in moat/hourly/.
   - **What it calls:**
@@ -692,7 +707,16 @@ The `plan` must be executable by a fresh Claude with no other context:
 
 `put findings.json` runs the cheap versions of these checks itself (env names against the code and the launcher's filter, floor boosts on a size cut, sinks already gzipped, plain-name readers) and prints what it finds. Since 12/03 it also checks targets:
 - **`stopped:<series>`**: a plan that would enrol, allow, re-open or unblock a series that carries a stop fact (the block pattern, the exclusion list, a live source, a dated stop or a code note). Answer it with what changed since the stop, or drop the plan.
-- **`named-event:<series>`**: a plan about the NAMED_EVENTS table whose series has no row there (unless the plan adds one), or whose every row stops within 24 h. It also says when the bot's block pattern keeps the series out whatever the row says. `python imm_review.py plancheck --day D` runs them again. A passing check does not make a plan right. It means the review found none of the mistakes it already knows.
+- **`named-event:<series>`**: a plan about the NAMED_EVENTS table whose series has no row there (unless the plan adds one), or whose every row stops within 24 h. It also says when the bot's block pattern keeps the series out whatever the row says.
+- **`program-ends:<series>`** (12/05): a plan that puts a series in (add, enrol, re-open, unblock), but not one that takes it out, when any of these holds:
+  - no program of it is on record;
+  - nothing pays the series now;
+  - everything paying it ends within 48 h, and nothing says it re-lists: it is new (under 30 days since its first program) or paid on under half of its days;
+  - today's pool is a short boost: the next 90 days' listed pool (what pays now until it ends, then the series' average) comes to under half of today's.
+
+  The record is reward_programs.json, rewritten daily at 07:50 ET, plus the hourly scans for what listed since. Price the plan on the next 90 days' pool the message gives, or say in `checks_ok` why it will keep paying. With the file missing or unreadable there is no check.
+
+`python imm_review.py plancheck --day D` runs them again. A passing check does not make a plan right. It means the review found none of the mistakes it already knows.
 
 The `metric.recipe` must be a command or a precise evidence-pack reading.
 
