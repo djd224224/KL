@@ -322,7 +322,7 @@ Auto mode adds `--auto --detect <file> --budget 50000`.
 | Setting | Value | Why |
 |---|---|---|
 | Listing size | 200 a side | Bank \$1.30 early; the scan's $/day is optimistic |
-| Band | 1-99c | All prices quotable (a listed market quotes its own band: 38f07e9 + 0f12693) |
+| Band | 1-99c | All prices quotable (a listed market quotes its own band: 38f07e9 + 0f12693). On a market priced in tenths of a cent, a side whose reference sits under 1c / over 99c rests AT that exact reference, 0.1-0.9c / 99.1-99.9c (WAVE SUB-CENT REFERENCE, 12/08: the 2028 relight's 47 new D primaries, 1,000 at 0.1c and 100 at 0.2c under a 100-lot 1c top, read 0c and were "off on purpose"; the bid rests at 0.2c, about the 1c share for a fifth of the cash a contract). Off: `IMM_PVD_SUBCENT_REF=off` in the bot's launcher (restart; the bid then rests at the 1c top); the scan reads the same variable from the waves task's environment |
 | Limits | Follow the book: touch +-3c every run, cushion 0, CAPPED: <= 5c a run toward the taker, held a run after a 10c+ jump or an empty side | Static limits went stale in minutes; uncapped, they followed the baits |
 | `--flip-through` | On | After a fill, the reducing side rests size + position |
 | Bank early | 200 until \$1.30 banked; 300 where 200 won't bank 6 h before the stop; no drop; hold the max | Kalshi pays a period only from \$1 |
