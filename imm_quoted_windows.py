@@ -109,7 +109,14 @@ LEAN_RATIO = 1.5              # net per $1k-day resting vs the group's other hou
 QUIET_RATIO = 0.5             # fills per $ resting vs the group's other hours
 LEAN_MARKOUT_C = 2.0          # 4h mark-out at most this much worse (c a contract)
 LEAN_STEP = 1.5               # the size step a lean-in is priced at
-SIZE_CAP = 5.0                # incentive_mm TOTAL_SIZE_MULT_CAP: no lean-in at the cap
+# incentive_mm TOTAL_SIZE_MULT_CAP. It is no bar to a lean-in (12/09, Jack: "Yes, fix it"): the bot
+# trims only the deep-reference size with it (capped_ref_mult: hour x ref <= the cap, the ref
+# lever never below x1, "so an hour mult alone can still exceed the cap"), never the hour
+# multiple a lean-in sets. Until 12/09 classify() refused any block whose hour_mult x LEAN_STEP
+# passed it ("near the cap"); a replay of the 12 review days 11/27-12/08 found it decided no
+# cell, but 14 of the 17 earning cells past the relative test sat above x3.33. Past it, a
+# lean-in's deep rungs do not grow, so its prize is an upper bound and says so (prize()).
+SIZE_CAP = 5.0
 ONE_EVENT = 0.6               # the worst event's share of the trading loss
 RECENT_DAYS = 2
 RECENT_FELL = 0.3             # the block's resting fell under this share of its usual
@@ -792,8 +799,6 @@ def classify(r: dict) -> Tuple[Optional[str], Optional[str]]:
         return None, "earns, but its fills per $ resting are not quiet"
     if r["m4_c"] is not None and r["m4_c_rest"] is not None and r["m4_c"] < r["m4_c_rest"] - LEAN_MARKOUT_C:
         return None, "earns, but its 4h mark-out is worse"
-    if r["hour_mult"] is not None and r["hour_mult"] * LEAN_STEP > SIZE_CAP:
-        return None, f"earns, but its size multiple x{r['hour_mult']} is near the cap"
     if thin:
         return None, f"THIN: its fills fall in {r['events']} event(s)"
     r["basis"] = "against the group's other hours"
@@ -812,9 +817,14 @@ def prize(r: dict) -> Tuple[Optional[float], Optional[str]]:
         if g is None:
             return None, None
         extra = r["rew"] * (g - 1.0) + r["trading"] * (LEAN_STEP - 1.0)
+        hm = r.get("hour_mult")
+        past = hm is not None and hm * LEAN_STEP > SIZE_CAP
         return (round(extra / n, 2),
                 f"MODELLED: x{LEAN_STEP:g} size at pool share {r['share']:.2%} adds {g - 1:.0%} to rewards "
-                f"{r['rew']:.2f}, trading {r['trading']:+.2f} scales x{LEAN_STEP:g}, over {n} days")
+                f"{r['rew']:.2f}, trading {r['trading']:+.2f} scales x{LEAN_STEP:g}, over {n} days"
+                + (f"; an upper bound: at x{hm * LEAN_STEP:.3g} it passes the bot's x{SIZE_CAP:g} total-size cap, "
+                   "which holds its deep-book rungs where they are (the cap trims only that size, never the "
+                   "hour multiple)" if past else ""))
     return None, None
 
 
