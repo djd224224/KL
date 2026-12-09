@@ -1749,8 +1749,14 @@ def discover_company_disclosure(client, now):
         m = (client.get_market(sample) or {}).get("market") or {}
         occ_iso = m.get("occurrence_datetime")
         occ = parse_iso_utc(occ_iso or "")
+        # Kalshi's EXPECTED expiration counts too (2026-12-09): the results
+        # series carry their close as the occurrence (KXAVGOEPS-26Q4: occurrence
+        # 2027-03-01 = its close, expected 2026-12-09T21:15Z, the report), so an
+        # occurrence-only horizon never surfaced a release 6 hours out.
+        exp = parse_iso_utc(m.get("expected_expiration_time") or "")
+        dates = [d for d in (occ, exp) if d is not None]
         # imminent (or undated -> surface it, cutoff source is unknown)
-        if occ is None or occ <= horizon:
+        if not dates or min(dates) <= horizon:
             out.append((ev, occ_iso))
     return out
 

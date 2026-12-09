@@ -1009,6 +1009,18 @@ class NightCompanyMembers(unittest.TestCase):
         with mock.patch.object(ieo, "night_company_series", lambda: {"KXAVGOEPS"}):
             self.assertEqual(ieo.discover_company_disclosure(_C(), now),
                              [("KXAVGOEPS-26Q4", None)])
+        # Kalshi's shape: the occurrence is the March close, the expected
+        # expiration the report -- surfaced on the expectation; both far: not yet
+        for occ, exp, want in (("2027-03-01T15:00:00Z", "2026-12-09T21:15:00Z", True),
+                               ("2027-03-01T15:00:00Z", "2027-02-26T21:15:00Z", False),
+                               ("2026-12-10T21:00:00Z", None, True)):
+            class _D(_C):
+                def get_market(self, t, occ=occ, exp=exp):
+                    return {"market": {"occurrence_datetime": occ,
+                                       "expected_expiration_time": exp}}
+            with mock.patch.object(ieo, "night_company_series", lambda: {"KXAVGOEPS"}):
+                got = ieo.discover_company_disclosure(_D(), now)
+            self.assertEqual(got, [("KXAVGOEPS-26Q4", occ)] if want else [], (occ, exp))
         ieo.EVENT_START_OVERRIDES["KXAVGOEPS-26Q4"] = now             # dated: not again
         with mock.patch.object(ieo, "night_company_series", lambda: {"KXAVGOEPS"}):
             self.assertEqual(ieo.discover_company_disclosure(_C(), now), [])
