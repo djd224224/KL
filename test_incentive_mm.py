@@ -47306,7 +47306,11 @@ class TestCandidateBreaker(unittest.TestCase):
                         ("SWEEP_ESCALATE", "off"), ("SWEEP_GROUP", "off"),
                         ("WAVE_BREAKER", "off"), ("TAPE_TRIGGER", "off"),
                         ("CAND_BREAKER", "on"), ("CAND_MIN_CT", 200.0),
-                        ("CAND_HOLD_SECS", 600.0)):
+                        ("CAND_HOLD_SECS", 600.0),
+                        # the flat 10 min here; the cash-cost hold has its
+                        # own tests below (test_a_trip_holds_by_its_cash_cost)
+                        ("CAND_HOLD_BY_COST", False), ("CAND_HOLD_USD", 50.0),
+                        ("CAND_HOLD_MAX_SECS", 3600.0)):
             p = mock.patch.object(imm, name, v)
             p.start()
             self.addCleanup(p.stop)
@@ -47410,11 +47414,83 @@ class TestCandidateBreaker(unittest.TestCase):
                                               self.now + 1),
                          ["x2", "x1", "x3", "x4", "zz"])
 
+    # -- the cash-cost hold (Jack 2026-12-08: "returning after pickoffs should
+    # be size-aware", "the bot's cash cost is what's important", "Yes" to a
+    # 1 h cap): 10 min per $50 of the tripping fill's cash cost, 10 min-1 h
+
+    def test_cash_cost_is_count_x_px_for_a_bid_and_100_minus_px_for_an_ask(self):
+        f = imm.cand_fill_cost
+        self.assertAlmostEqual(f("bid", 14.0, 5080.0), 711.2)      # 12/08 NV-AOC
+        self.assertAlmostEqual(f("bid", 7.8, 5608.0), 437.424)     # 12/08 MD-AOC
+        self.assertAlmostEqual(f("ask", 2.0, 250.0), 245.0)        # YES sold at 2c
+        self.assertAlmostEqual(f("ask", 96.0, 1450.0), 58.0)
+        self.assertEqual((f("bid", 0.0, 500.0), f("ask", 100.0, 500.0),
+                          f("bid", 5.0, 0.0), f("bid", None, 300.0),
+                          f("bid", "x", 300.0)), (0.0, 0.0, 0.0, 0.0, 0.0))
+
+    def test_the_hold_is_10_min_per_50_dollars_from_10_min_to_1_h(self):
+        h = imm.cand_hold_secs
+        with mock.patch.object(imm, "CAND_HOLD_BY_COST", True):
+            self.assertEqual(h("bid", 5.0, 200.0), 600.0)            # $10: the floor
+            self.assertEqual(h("ask", 98.0, 1000.0), 600.0)          # $20 (2c NO)
+            self.assertAlmostEqual(h("bid", 10.0, 750.0), 900.0)     # $75: 15 min
+            self.assertAlmostEqual(h("bid", 20.0, 1000.0), 2400.0)   # $200: 40 min
+            self.assertAlmostEqual(h("ask", 2.0, 250.0), 2940.0)     # $245: 49 min
+            self.assertEqual(h("bid", 14.0, 5080.0), 3600.0)         # $711: the cap
+            with mock.patch.object(imm, "CAND_HOLD_USD", 0.0):       # no $ step: flat
+                self.assertEqual(h("bid", 14.0, 5080.0), 600.0)
+        self.assertEqual(h("bid", 14.0, 5080.0), 600.0)              # off: flat
+
+    def test_a_trip_holds_by_its_cash_cost(self):
+        with mock.patch.object(imm, "CAND_HOLD_BY_COST", True):
+            self._fill(0, "ak-a1")                   # 250 YES sold at 2c = $245
+            trip, = self._lines("trip")
+            self.assertEqual((trip["hold_s"], trip["cost_usd"], trip["by_cost"]),
+                             (2940.0, 245.0, True))
+            for tk in (self.AK, self.CA, self.CO):
+                self.assertTrue(self.bot.cand_held(tk, "ask", self.now + 2939), tk)
+                self.assertFalse(self.bot.cand_held(tk, "ask", self.now + 2941), tk)
+            self.assertFalse(self.bot.cand_held(self.CO, "bid", self.now + 1))
+            # a fill the pull missed, 30 min in: a held_fill that neither
+            # re-trips nor stretches the hold, however big
+            self._fill(1800, "ca-a", count=300.0)
+            self.assertEqual((len(self._lines("trip")), len(self._lines("held_fill"))),
+                             (1, 1))
+            self.assertFalse(self.bot.cand_held(self.CO, "ask", self.now + 2941))
+            # after it ends, the next 200+ fill trips again, by its own cost
+            self.bot._resting_view[self.CO] = [
+                {"order_id": "co-a2", "side": "ask", "px": 98.0, "rem": 300.0,
+                 "placed": self.now, "pad": False}]
+            self._fill(3000, "co-a2", count=250.0)   # 250 YES sold at 98c = $5
+            self.assertEqual([r["hold_s"] for r in self._lines("trip")],
+                             [2940.0, 600.0])
+            self.assertTrue(self.bot.cand_held(self.AK, "ask", self.now + 3599))
+            self.assertFalse(self.bot.cand_held(self.AK, "ask", self.now + 3601))
+
+    def test_a_big_trip_holds_one_hour_and_survives_a_restart(self):
+        self.bot._resting_view[self.AK].append(
+            {"order_id": "ak-b2", "side": "bid", "px": 14.0, "rem": 6000.0,
+             "placed": self.now - 60, "pad": False})
+        with mock.patch.object(imm, "CAND_HOLD_BY_COST", True):
+            self._fill(0, "ak-b2", count=5080.0)     # the 12/08 NV-AOC fill: $711
+        trip, = self._lines("trip")
+        self.assertEqual((trip["side"], trip["hold_s"], trip["cost_usd"]),
+                         ("bid", 3600.0, 711.2))
+        self.assertIn(("ca-b", "cand_breaker"), self.cancelled)
+        payload = self.bot._guard_holds_payload()
+        bot2 = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot2._restore_guard_holds(json.loads(json.dumps(payload)))
+        self.assertTrue(bot2.cand_held(self.CO, "bid", self.now + 3599))
+        self.assertFalse(bot2.cand_held(self.CO, "bid", self.now + 3601))
+
     def test_live_defaults_are_on_200_up_10_min(self):
         src = open(imm.__file__, encoding="utf-8").read()
         for want in ('os.environ.get("IMM_CAND_BREAKER", "on")',
                      '_env_float("IMM_CAND_MIN_CT", 200.0)',
                      '_env_float("IMM_CAND_HOLD_MIN", 10.0)',
+                     'os.environ.get("IMM_CAND_HOLD_BY_COST", "on")',
+                     '_env_float("IMM_CAND_HOLD_USD", 50.0)',
+                     '_env_float("IMM_CAND_HOLD_MAX_MIN", 60.0)',
                      '_env_int("IMM_PULL_BATCH", 20)',
                      '_env_float("IMM_PULL_TOKENS_PER_SEC", 200.0)',
                      '_env_float("IMM_PULL_BURST_TOKENS", 300.0)',
