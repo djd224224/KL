@@ -16009,6 +16009,7 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("low temperature family", lambda s, t: bool(lowt_series(s))),
     ("high temperature family", lambda s, t: bool(hight_series(s))),
     ("CPI pilot", lambda s, t: bool(cpi_pilot_active(t))),
+    ("far CPI (cpi_far_fair.json)", lambda s, t: bool(cpi_far_priced(t))),
     ("NFL head-to-head", lambda s, t: bool(nfl_h2h_series(s))),
     ("NFL auto (nfl_auto_series.json)", lambda s, t: nfl_auto_entry(s) is not None),
     ("league auto (league_auto_series.json)", lambda s, t: league_auto_entry(s) is not None),
@@ -16079,7 +16080,7 @@ def reload_hot_files(now_utc: Optional[datetime] = None, client=None,
     load_rain_monthly()
     load_snow_monthly()
     load_cpi_fair()
-    load_cpi_far_fair()           # the far CPI wave (2026-12-08)
+    load_cpi_far_fair()           # far CPI (2026-12-08)
     load_rain_wknd()
     load_snow_days()              # snow-day counts (2026-11-14)
     load_precip_days()            # weekday-precipitation counts (2026-11-29)
@@ -19492,8 +19493,9 @@ _CONFIG_CODE_KNOBS = (
     "PRECIP_DAYS_AUTO", "PRECIP_DAYS_ASIDE_LEAD_MIN",      # auto-enroll + each contract's window (2026-12-01)
     # the CPI pilot's fair gate (2026-10-11); model knobs in cpi_fair.py
     "CPI_FAIR_ENABLE", "CPI_FAIR_TOL_CENTS", "CPI_FAIR_TTL_MIN", "CPI_FAIR_CAP",
-    # the far CPI wave (2026-12-08): its series, fair life, band and cutoff
+    # far CPI (2026-12-08): its series, fair life, band, cutoff and refresh
     "CPI_FAR_SERIES", "CPI_FAR_TTL_MIN", "CPI_FAR_TOL_CENTS", "CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS",
+    "CPI_FAR_REFRESH_SECS",
     "CPI_FAR_CLAMP",                                        # one surface in the quotes (2026-12-08)
     # the weekend rain gate (2026-10-11); model knobs in rain_wknd_fair.py
     "RAIN_WKND_ENABLE", "RAIN_WKND_TOL_CENTS", "RAIN_WKND_TTL_MIN", "RAIN_WKND_CAP",
@@ -23510,30 +23512,34 @@ def cpi_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
                             label="CPI", cap=CPI_FAIR_CAP)
 
 
-# FAR CPI WAVE (Jack 2026-12-08, of the 11 KXECONSTATCPI events the wave check
-# held for him: "build a CPI fair value and quote far-out CPI markets (3M+) like
-# the KXECONSTATCPI-27AUG11, KXCPI-27NOV waves that launched recently"). Two
-# headline series, both settled on the BLS first print of the adjusted one-month
-# change: KXCPI ("above K%") and KXECONSTATCPI ("exactly K%"). ".*CPI.*" still
-# blocks them (SERIES_BLOCK_PATTERNS) EXCEPT a market that is (1) on the wave
-# list (pvd_entry) and (2) priced in CPI_FAR_FILE within CPI_FAR_TTL_MIN.
-# cpi_far_fair.py writes that file -- the wave's fair_cmd, every 15 min -- only
-# for events whose release is 90+ days out, and with NO fairs from 8 h before to
-# 6 h after each CPI release (the global release window, Jack 2026-12-03), so a
-# market leaves at either: its quotes are cancelled and a position rides (the
-# blocklist's own semantics). The model: the 36-month average adjusted change +
-# 0.215 x t(4.7), from the 2010-2026 backtest (cpi_far_fair.py's docstring).
-# Also out CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS before close (the release), so the
-# bot's own cutoff holds the 3M+ line whatever the file says. In the quote loop
-# the gate (fair_file_gate) stands a side aside past the fair by more than
-# CPI_FAR_TOL_CENTS -- a backstop to the wave tune's 0c fair limits. Not in
-# fair_gate_of on purpose: the lone-ref guard stays on for these wave books.
-# Off: IMM_CPI_FAR_SERIES="" (env = task restart); the wave's `stop` unlists them.
+# FAR CPI (Jack 2026-12-08, of the 11 KXECONSTATCPI events the wave check held
+# for him: "build a CPI fair value and quote far-out CPI markets (3M+) like the
+# KXECONSTATCPI-27AUG11, KXCPI-27NOV waves that launched recently"; then, of the
+# first build's wave w1208-cpi: "sorry it shouldnt be using the wave skill. can
+# quote at normal sizes"). Two headline series, both settled on the BLS first
+# print of the adjusted one-month change: KXCPI ("above K%") and KXECONSTATCPI
+# ("exactly K%"). ".*CPI.*" still blocks them (SERIES_BLOCK_PATTERNS) EXCEPT a
+# MARKET priced in CPI_FAR_FILE within CPI_FAR_TTL_MIN (cpi_far_priced): such a
+# market is admitted (ADMISSION_PATHS "far CPI") and quoted in the normal path at
+# the bot's normal sizes -- no wave list, no wave sizing; pvd_scan never lists a
+# CPI series. The bot's own thread "cpi-far-fair" runs cpi_far_fair.write_files
+# every CPI_FAR_REFRESH_SECS. It prices only events whose release is 90+ days
+# out, and NOTHING from 8 h before to 6 h after each CPI release (the global
+# release window, Jack 2026-12-03), so a market leaves at either: its quotes are
+# cancelled and a position rides (the blocklist's own semantics). The model: the
+# 36-month average adjusted change + 0.215 x t(4.7), from the 2010-2026
+# backtest (cpi_far_fair.py's docstring). Also out CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS
+# before close (the release), so the bot's own cutoff holds the 3M+ line whatever
+# the file says. In the quote loop the gate (fair_file_gate) stands a side aside
+# when the book is past the fair by more than CPI_FAR_TOL_CENTS, and the one-
+# surface clamp below keeps every rung at or inside the fair. Not in fair_gate_of.
+# Off: IMM_CPI_FAR_SERIES="" (env = task restart).
 CPI_FAR_SERIES = tuple(sorted({s.strip() for s in os.environ.get(
     "IMM_CPI_FAR_SERIES", "KXCPI,KXECONSTATCPI").split(",") if s.strip()}))
 CPI_FAR_TTL_MIN = _env_int("IMM_CPI_FAR_TTL_MIN", 90)
 CPI_FAR_TOL_CENTS = _env_int("IMM_CPI_FAR_TOL_CENTS", 3)
 CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS = _env_float("IMM_CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS", 90.0)
+CPI_FAR_REFRESH_SECS = _env_int("IMM_CPI_FAR_REFRESH_SECS", 900)
 CPI_FAR_FILE = os.environ.get(
     "IMM_CPI_FAR_FILE", os.path.join(STATUS_DIR, "cpi_far_fair.json"))
 _cpi_far_state: dict = {"mtime": 0.0, "markets": {}, "events": {}}
@@ -23551,8 +23557,8 @@ def load_cpi_far_fair() -> int:
 
 def cpi_far_priced(ticker: str, now_ts: Optional[float] = None) -> bool:
     """True if `ticker` is a far CPI MARKET (not its event or the family probe)
-    with a fair in CPI_FAR_FILE under CPI_FAR_TTL_MIN old. pvd_scan lists such
-    a market only while this holds."""
+    with a fair in CPI_FAR_FILE under CPI_FAR_TTL_MIN old: the one exception to
+    the CPI block for these series, and their admission path."""
     if not CPI_FAR_SERIES or ticker.count("-") < 2 or series_of(ticker) not in CPI_FAR_SERIES:
         return False
     if _cpi_far_state["mtime"] == 0.0:
@@ -23561,12 +23567,6 @@ def cpi_far_priced(ticker: str, now_ts: Optional[float] = None) -> bool:
     if e is None:
         return False
     return (time.time() if now_ts is None else now_ts) - e["ts"] <= CPI_FAR_TTL_MIN * 60
-
-
-def cpi_far_active(ticker: str, now_ts: Optional[float] = None) -> bool:
-    """cpi_far_priced AND listed on the wave: the one exception to the CPI
-    block for these series."""
-    return cpi_far_priced(ticker, now_ts) and pvd_entry(ticker) is not None
 
 
 def cpi_far_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
@@ -23581,10 +23581,11 @@ def cpi_far_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 # of each other such that neighboring months shouldnt be out of sync. or two
 # markets on the same month should be internally consistent"). cpi_far_fair.py
 # publishes one consistent surface (both series of a data month off one
-# distribution, neighbors checked) or nothing. Here, LAST in the quote loop and past
-# the wave guard's closing exemption and close clamp, every far CPI rung rests at
-# or under floor(fair) as a bid and at or over ceil(fair) as an ask -- the side
-# that reduces a position too. Then no mix of our own quotes on one month can be
+# distribution, neighbors checked) or nothing. Here, at the end of the quote loop
+# (after every path that adds or moves a rung: an exit, the unwind, the cheap-side
+# rung, the breakeven offset; before EARN ONLY, which only drops), every far CPI
+# rung rests at or under floor(fair) as a bid and at or over ceil(fair) as an
+# ask -- the side that reduces a position too. Then no mix of our own quotes on one month can be
 # traded against us (an exit ask on "above 0.2" at 52 under a 54.3 fair, while we
 # bid 37 on "above 0.3" and 17 on "exactly 0.3" of the same month, was a locked 2c
 # for the taker), and on two months the same strike never has our bid over our ask.
@@ -44943,7 +44944,7 @@ class IncentiveMarketMaker:
             # the same way while its window is open (cpi_pilot_active).
             if ticker not in BLOCKLIST_WIND_DOWN_EVENTS and \
                     ticker.rsplit("-", 1)[0] not in BLOCKLIST_WIND_DOWN_EVENTS \
-                    and not cpi_pilot_active(ticker) and not cpi_far_active(ticker):
+                    and not cpi_pilot_active(ticker) and not cpi_far_priced(ticker):
                 return True
         # the YouTube #2 pilot, ended 2026-10-22 (YT2_ENDED)
         if YT2_ENDED and yt2_series(series_of(ticker)):
@@ -54648,20 +54649,6 @@ class IncentiveMarketMaker:
                     else:
                         log(f"{self.tag} pvd guard {t}: clear")
                     self._pvd_out[t] = _pv_out
-            # far CPI wave: LAST, and past the guard's closing exemption -- no rung
-            # past the one fair, an exit included (ONE SURFACE IN THE QUOTES)
-            if CPI_FAR_CLAMP and cpi_far_series(meta.series):
-                _cf_b = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
-                _cf_lim = cpi_far_bounds(t, now_ts)
-                mq = mort_cap_quotes(mq, *_cf_lim)
-                _cf_a = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
-                _cf_notes = self.__dict__.setdefault("_cpi_far_clamp_note", {})
-                _cf_key = (_cf_b, _cf_a) if _cf_a != _cf_b else None
-                if _cf_key != _cf_notes.get(t):
-                    if _cf_key is not None:
-                        log(f"{self.tag} cpi-far surface {t}: {list(_cf_b)} -> {list(_cf_a)} "
-                            f"(bid<={_cf_lim[0]} ask>={_cf_lim[1]}, position {own_pos:+.0f})")
-                    _cf_notes[t] = _cf_key
             # mortgage gate: LAST, after pads and the sub-penny snap, so
             # nothing rests within MORT_FAIR_TOL_CENTS of the fair
             if mort_caps is not None:
@@ -55233,6 +55220,22 @@ class IncentiveMarketMaker:
             if mq and meta.series == GOODREADS_BAND_SERIES and \
                     GOODREADS_CHEAP_ASK_MODE in ("on", "dry"):
                 mq = self._goodreads_cheap_ask(t, mq, own_pos, ext_bid, ext_ask)
+            # FAR CPI, ONE SURFACE IN THE QUOTES (see CPI_FAR_CLAMP): after every
+            # path that adds or moves a rung (an exit, the unwind, the cheap-side
+            # rung, the breakeven offset), before EARN ONLY (which only drops
+            # rungs) -- no far CPI rung rests past the one fair
+            if CPI_FAR_CLAMP and cpi_far_series(meta.series):
+                _cf_b = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _cf_lim = cpi_far_bounds(t, now_ts)
+                mq = mort_cap_quotes(mq, *_cf_lim)
+                _cf_a = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _cf_notes = self.__dict__.setdefault("_cpi_far_clamp_note", {})
+                _cf_key = (_cf_b, _cf_a) if _cf_a != _cf_b else None
+                if _cf_key != _cf_notes.get(t):
+                    if _cf_key is not None:
+                        log(f"{self.tag} cpi-far surface {t}: {list(_cf_b)} -> {list(_cf_a)} "
+                            f"(bid<={_cf_lim[0]} ask>={_cf_lim[1]}, position {own_pos:+.0f})")
+                    _cf_notes[t] = _cf_key
             # EARN ONLY (EARN_ONLY_MODE): the very last step -- no rung the
             # program's walk would not pay rests, but for the unwind -- a
             # purposeful one (UNWIND REACH: reduce-only, the cheap at-cap
@@ -57711,6 +57714,43 @@ class IncentiveMarketMaker:
                     time.sleep(delay)
             threading.Thread(target=_cpi_fair_refresh, daemon=True,
                              name="cpi-fair").start()
+        if CPI_FAR_SERIES and not once:
+            # FAR CPI fair refresher (2026-12-08, Jack: "it shouldnt be using the
+            # wave skill"): cpi_far_fair.write_files on CPI_FAR_FILE every
+            # CPI_FAR_REFRESH_SECS -- Kalshi's open KXCPI / KXECONSTATCPI markets
+            # through this thread's own signed reader, the BLS read cached in the
+            # file (every 12 h; retried every 30 min after a release until its
+            # month is in). A failed pass keeps the last file, which goes stale at
+            # CPI_FAR_TTL_MIN: the markets then leave (fail closed).
+            def _cpi_far_refresh():
+                try:
+                    import cpi_far_fair
+                except Exception as e:
+                    log(f"{self.tag} ! cpi-far-fair refresher disabled: {e}")
+                    return
+                reader = fair_reader()
+                get_all = (cpi_far_fair.paged(reader) if reader is not None
+                           else cpi_far_fair._get_all_default)
+                last = None
+                while True:
+                    delay = max(60, CPI_FAR_REFRESH_SECS)
+                    try:
+                        n_ev, n_mk, why = cpi_far_fair.write_files(CPI_FAR_FILE, None, get_all)
+                        now_ = (n_ev, n_mk, why)
+                        if last != now_:
+                            log(f"{self.tag} cpi-far-fair refresh: {n_ev} far events, "
+                                f"{n_mk} markets priced" + (f"; none: {why}" if why else ""))
+                        last = now_
+                    except Exception as e:
+                        err = f"err:{type(e).__name__}:{str(e)[:80]}"
+                        if last != err:
+                            log(f"{self.tag} ! cpi-far-fair refresh failed: "
+                                f"{type(e).__name__}: {str(e)[:120]}")
+                        last = err
+                        delay = min(delay, 300)
+                    time.sleep(delay)
+            threading.Thread(target=_cpi_far_refresh, daemon=True,
+                             name="cpi-far-fair").start()
         if RAIN_WKND_ENABLE and not once:
             # weekend rain fair refresher (2026-10-11): the CPI refresher's
             # contract on rain_wknd_fair.py and RAIN_WKND_FILE -- Kalshi's
@@ -59231,10 +59271,11 @@ class IncentiveMarketMaker:
         if CPI_FAR_SERIES:
             load_cpi_far_fair()
             _nf = len(_cpi_far_state["markets"])
-            log(f"far CPI wave (2026-12-08): {','.join(CPI_FAR_SERIES)} quote only while "
-                f"listed on the wave with a fair in {os.path.basename(CPI_FAR_FILE)} under "
-                f"{CPI_FAR_TTL_MIN}m old ({_nf} priced now; cpi_far_fair.py: releases "
-                f"90+ d out, none from 8h before to 6h after a CPI release), out "
+            log(f"far CPI (2026-12-08): {','.join(CPI_FAR_SERIES)} quote in the normal path, "
+                f"normal sizes, while {os.path.basename(CPI_FAR_FILE)} prices them under "
+                f"{CPI_FAR_TTL_MIN}m old ({_nf} priced now; thread cpi-far-fair every "
+                f"{CPI_FAR_REFRESH_SECS}s: releases 90+ d out, none from 8h before to 6h "
+                f"after a CPI release), out "
                 f"{CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS:g} d before close, a side "
                 f"{CPI_FAR_TOL_CENTS}c past the fair stands aside; one surface: "
                 + ("every rung, an exit too, at or inside floor/ceil of the fair"

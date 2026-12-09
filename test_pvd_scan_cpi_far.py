@@ -1,7 +1,8 @@
-"""pvd_scan.py and the far CPI wave (Jack 2026-12-08: "build a CPI fair value and quote far-out CPI markets
-(3M+)"): --series matches by PREFIX, so "KXCPI" alone reached KXCPIYOY, KXCPICORE and the core pilot's
-KXCPICOREYOY -- series the bot's ".*CPI.*" pattern blocks. Now a pattern-blocked series never lists, except the
-far CPI wave's own (incentive_mm.CPI_FAR_SERIES), whose markets list only while the far fair prices them.
+"""pvd_scan.py and far CPI (Jack 2026-12-08: "build a CPI fair value and quote far-out CPI markets (3M+)",
+then "sorry it shouldnt be using the wave skill. can quote at normal sizes"): --series matches by PREFIX, so
+"KXCPI" alone reached KXCPIYOY, KXCPICORE and the core pilot's KXCPICOREYOY -- series the bot's ".*CPI.*"
+pattern blocks. A pattern-blocked series never lists, the far CPI series included, priced or not: the bot
+quotes those in its normal path while its far fair prices them, never on a wave.
 No network: the reads are stubbed."""
 import sys
 import time
@@ -57,18 +58,18 @@ class CpiFarScan(unittest.TestCase):
                 pass
         return set(got), lines
 
-    def test_only_priced_far_markets_and_unblocked_series_list(self):
-        got, lines = self.cands({FAR, BIN})
-        self.assertEqual(got, {FAR, BIN, OTHER})
-        self.assertTrue(any("blocked in the bot by name pattern: 2 series" in x
-                            and "KXCPICOREYOY" in x and "KXCPIYOY" in x for x in lines), lines)
-        self.assertTrue(any("far CPI: 1 market(s) not listed" in x for x in lines), lines)
+    def test_a_priced_far_cpi_market_never_lists(self):
+        got, lines = self.cands({FAR, NEAR, BIN})
+        self.assertEqual(got, {OTHER})
+        self.assertTrue(any("blocked in the bot by name pattern: 4 series" in x
+                            and all(s in x for s in ("KXCPI,", "KXCPICOREYOY", "KXCPIYOY",
+                                                     "KXECONSTATCPI")) for x in lines), lines)
 
     def test_no_far_fair_lists_no_cpi(self):
         got, _ = self.cands(set())
         self.assertEqual(got, {OTHER})
 
-    def test_kill_switch(self):
+    def test_far_cpi_off_lists_no_cpi_either(self):
         with mock.patch.object(imm, "CPI_FAR_SERIES", ()):
             got, _ = self.cands({FAR, BIN})
         self.assertEqual(got, {OTHER})

@@ -16928,12 +16928,14 @@ class TestCpiFairGate(unittest.TestCase):
         self.assertEqual(bot._rain_period_unearning[self.T], {"bid"})
 
 
-class TestCpiFarWave(unittest.TestCase):
-    """The far CPI wave (Jack 2026-12-08: "build a CPI fair value and quote
-    far-out CPI markets (3M+) like the KXECONSTATCPI-27AUG11, KXCPI-27NOV
-    waves"): the .*CPI.* block stands aside for a KXCPI / KXECONSTATCPI MARKET
-    only while it is on the wave list AND cpi_far_fair.json prices it within
-    CPI_FAR_TTL_MIN; everything else CPI stays blocked. Out 90 d before close."""
+class TestCpiFar(unittest.TestCase):
+    """Far CPI (Jack 2026-12-08: "build a CPI fair value and quote far-out CPI
+    markets (3M+) like the KXECONSTATCPI-27AUG11, KXCPI-27NOV waves", then "sorry
+    it shouldnt be using the wave skill. can quote at normal sizes"): the .*CPI.*
+    block stands aside for a KXCPI / KXECONSTATCPI MARKET while cpi_far_fair.json
+    prices it within CPI_FAR_TTL_MIN, and the market is admitted to the normal
+    path (ADMISSION_PATHS "far CPI") -- no wave list; everything else CPI stays
+    blocked. Out 90 d before close."""
 
     T = "KXCPI-68NOV-T0.2"
     EV = "KXCPI-68NOV"
@@ -16965,8 +16967,8 @@ class TestCpiFarWave(unittest.TestCase):
         with open(imm_test_sandbox.refuse_live(imm.CPI_FAR_FILE), "w", encoding="utf-8") as f:
             json.dump({"markets": {t: {"event": imm.event_ticker_of(t), "p": p,
                                        "fetched_at": at.isoformat()} for t in tickers}}, f)
-        os.utime(imm.CPI_FAR_FILE, (time.time(), time.time() + TestCpiFarWave._bump))
-        TestCpiFarWave._bump += 1
+        os.utime(imm.CPI_FAR_FILE, (time.time(), time.time() + TestCpiFar._bump))
+        TestCpiFar._bump += 1
         return imm.load_cpi_far_fair()
 
     def _list(self, tickers):
@@ -16988,30 +16990,40 @@ class TestCpiFarWave(unittest.TestCase):
             self.assertFalse(imm.cpi_far_series(s))
         self.assertEqual(imm.fair_file_gate("KXCPI", self.T, time.time(), 49, 51)[0], "cpi-far")
         for k in ("CPI_FAR_SERIES", "CPI_FAR_TTL_MIN", "CPI_FAR_TOL_CENTS",
-                  "CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS"):
+                  "CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS", "CPI_FAR_REFRESH_SECS"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        self.assertEqual(imm.CPI_FAR_REFRESH_SECS, 900)
         import imm_risk_controls
         self.assertIn("cpi_far", imm_risk_controls.GATE_GUARDS)
-        # not a fair_gate_of series: the lone-ref guard stays on for the wave books
         self.assertEqual(imm.fair_gate_of("KXCPI"), "")
+        self.assertFalse(hasattr(imm, "cpi_far_active"))   # no wave condition left
+        # the bot runs the fair itself (no wave fair_cmd): thread cpi-far-fair
+        import inspect
+        src = inspect.getsource(IncentiveMarketMaker)
+        self.assertIn('name="cpi-far-fair"', src)
+        self.assertIn("cpi_far_fair.write_files(CPI_FAR_FILE, None, get_all)", src)
 
-    def test_listed_and_priced_is_the_only_way_in(self):
-        B = IncentiveMarketMaker._blocked
-        self.assertTrue(B(self.T))                         # neither
+    def test_priced_is_the_only_way_in(self):
+        B, A = IncentiveMarketMaker._blocked, IncentiveMarketMaker._allowed
+        self.assertTrue(B(self.T))                         # no fair
+        self.assertFalse(A(self.T))
         self._fair([self.T, self.E])
-        self.assertTrue(B(self.T))                         # priced, not listed
-        self._list([self.T, self.E])
-        self.assertFalse(B(self.T))                        # listed + priced
+        self.assertIsNone(imm.pvd_entry(self.T))           # on no wave list
+        self.assertFalse(B(self.T))                        # priced: in
         self.assertFalse(B(self.E))                        # a negative bin too
-        self.assertTrue(IncentiveMarketMaker._allowed(self.T))
+        self.assertTrue(A(self.T))
+        self.assertTrue(A(self.E))
+        self.assertEqual(IncentiveMarketMaker.admission_paths(self.T),
+                         ["far CPI (cpi_far_fair.json)"])
         for t in (self.EV, "KXCPI-X", "KXECONSTATCPI-68DEC10"):
             self.assertTrue(B(t), t)                       # never an event or the probe
-        # another CPI series, listed and in the file, stays blocked
+        # another CPI series, in the file (and even listed), stays blocked
         other = "KXCPIYOY-68NOV-T3.0"
         self._fair([self.T, other])
-        self._list([self.T, other])
+        self._list([other])
         self.assertFalse(B(self.T))
         self.assertTrue(B(other))
+        self.assertFalse(A(other))
         # a stale file: blocked again (its quotes cancelled, a position rides)
         self._fair([self.T], age_secs=imm.CPI_FAR_TTL_MIN * 60 + 5)
         self.assertTrue(B(self.T))
@@ -17059,17 +17071,21 @@ class TestCpiFarWave(unittest.TestCase):
         return sorted((o["book_side"], o["yes_price"]) for o in bot.state.sim_orders.values()
                       if o["ticker"] == self.T)
 
-    def test_the_bot_quotes_only_listed_and_priced(self):
-        self._list([self.T])
+    def test_the_bot_quotes_priced_markets_in_its_normal_path(self):
         bot = self._bot()
-        bot.run_cycle()                                   # listed, no fair: blocked
+        bot.run_cycle()                                   # no fair: blocked
         self.assertEqual(self._quotes(bot), [])
         self.assertNotIn(self.T, bot.state.selected)
         self._fair([self.T], p=0.50)
         bot = self._bot()
-        bot.run_cycle()
+        bot.run_cycle()                                   # no wave list at all
+        self.assertIsNone(imm.pvd_entry(self.T))
         self.assertIn(self.T, bot.state.selected)
-        self.assertTrue(self._quotes(bot))
+        q = self._quotes(bot)
+        self.assertTrue(q)
+        # one surface: every bid at or under 50, every ask at or over 50
+        self.assertTrue(all(p <= 50 for s, p in q if s == "bid"), q)
+        self.assertTrue(all(p >= 50 for s, p in q if s == "ask"), q)
         # the fair goes (a release window): the next refresh drops it, quotes cancelled
         self._fair([])
         bot.run_cycle()
@@ -17078,7 +17094,6 @@ class TestCpiFarWave(unittest.TestCase):
         self.assertEqual(self._quotes(bot), [])
 
     def test_inside_90_days_is_out(self):
-        self._list([self.T])
         self._fair([self.T], p=0.50)
         bot = self._bot(close_days=60)
         bot.run_cycle()
@@ -17104,35 +17119,26 @@ class TestCpiFarWave(unittest.TestCase):
         self.assertEqual([(q.book_side, q.price_cents) for q in imm.mort_cap_quotes(qs, None, 1)],
                          [("ask", 52)])
 
-    def _exit_bid(self, fair_p):
-        """Short 40 with limits that shut the bid (bid_max 40): the guard's closing
-        exemption rests the buy-back at the book's 49 (its usual price)."""
+    def _short_bids(self, fair_p):
+        """Short 40 on the 49 x 51 book, no wave list: the bids, the side that
+        reduces the position (the buy-back) included."""
         _clean_persist()
-        stop = datetime.now(timezone.utc) + timedelta(hours=6)
-        with open(imm_test_sandbox.refuse_live(imm.pvd_path()), "w", encoding="utf-8") as f:
-            json.dump({"stop": stop.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                       "markets": {self.T: {"bid_max": 40, "ask_min": 60, "cushion": 0,
-                                            "size": 200}}}, f)
-        imm._pvd_state["mtime"] = 0.0
-        imm.load_pvd_markets()
         self._fair([self.T], p=fair_p)
         bot = self._bot()
-        now = time.time()
-        bot.state.pvd_usual[self.T] = [[now - 900 * (i + 1), 49.0, 51.0] for i in range(8)]
         bot.pnl.pos[self.T], bot.pnl.avg[self.T] = -40.0, 51.0
         bot.client.positions[self.T] = -40.0
         bot.run_cycle()
-        return sorted((o["book_side"], o["yes_price"], o["remaining_count"])
-                      for o in bot.state.sim_orders.values() if o["ticker"] == self.T)
+        return sorted(o["yes_price"] for o in bot.state.sim_orders.values()
+                      if o["ticker"] == self.T and o["book_side"] == "bid")
 
     def test_an_exit_rests_on_the_surface_too(self):
-        """the closing exemption would buy back at 49 on a 47.4 fair (inside the
-        gate's 3c); the surface holds the exit at floor(fair) = 47"""
-        self.assertEqual(self._exit_bid(0.474), [("bid", 47, 40.0)])
+        """the normal path bids the 49 touch on a 47.4 fair (inside the gate's
+        3c); the surface holds every bid, the buy-back too, at floor(fair) = 47"""
+        bids = self._short_bids(0.474)
+        self.assertTrue(bids)
+        self.assertLessEqual(max(bids), 47, bids)
         with mock.patch.object(imm, "CPI_FAR_CLAMP", False):
-            self.assertEqual(self._exit_bid(0.474), [("bid", 49, 40.0)])
-        # a fair at or over the book: the exit is untouched
-        self.assertEqual(self._exit_bid(0.50), [("bid", 49, 40.0)])
+            self.assertGreater(max(self._short_bids(0.474)), 47)
 
     def test_a_resting_order_past_the_surface_is_amended_to_it(self):
         """diff_orders keeps a rung MORE aggressive than desired only on a series
