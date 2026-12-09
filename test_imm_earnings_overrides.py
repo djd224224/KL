@@ -956,5 +956,92 @@ class TestMainSurvivesOneFailedStep(unittest.TestCase):
                          {self.OLD: "2026-12-01T07:00:00-05:00", self.EV: self.ISO})
 
 
+class NightCompanyMembers(unittest.TestCase):
+    """The release pass covers the night family's company members (Jack
+    2026-12-09: "Yes, build it", after "why am i quoting broadcom eps"):
+    KXAVGOEPS, KXADBEEPS and KXORCLREV joined the night family on 12/06 and
+    were outside COMPANY_DISCLOSURE_SERIES, so no release was ever dated."""
+
+    def setUp(self):
+        for p in (mock.patch.object(ieo.imm, "company_kpi_tagged", lambda: frozenset()),
+                  mock.patch.dict(ieo.EVENT_START_OVERRIDES)):
+            p.start()
+            self.addCleanup(p.stop)
+        ieo.EVENT_START_OVERRIDES.pop("KXAVGOEPS-26Q4", None)
+
+    def test_company_ticker(self):
+        self.assertEqual(ieo.company_ticker("KXAVGOEPS"), "AVGO")
+        self.assertEqual(ieo.company_ticker("KXADBEEPS"), "ADBE")
+        self.assertEqual(ieo.company_ticker("KXORCLREV"), "ORCL")
+        self.assertEqual(ieo.company_ticker("KXGOOG"), "GOOGL")      # the map wins
+        self.assertIsNone(ieo.company_ticker("KXGPT"))
+        self.assertIsNone(ieo.company_ticker("KXBASEDAPPREV"))
+
+    def test_the_members_come_from_the_launcher(self):
+        env = {"IMM_ASTEST_MLB_SERIES": "KXMLBNEXTTEAM,KXAVGOEPS, KXGPT,KXORCLREV,KXDKS"}
+        with mock.patch("imm_launcher_env.launcher_env", lambda: env):
+            self.assertEqual(ieo.night_company_series(), {"KXAVGOEPS", "KXORCLREV", "KXDKS"})
+        with mock.patch("imm_launcher_env.launcher_env", lambda: {}):
+            self.assertEqual(ieo.night_company_series(), set())
+
+        def gone():
+            raise OSError("launcher gone")
+        logs = []
+        with mock.patch("imm_launcher_env.launcher_env", gone), \
+                mock.patch.object(ieo, "log", logs.append):
+            self.assertEqual(ieo.night_company_series(), set())
+        self.assertTrue(any("unreadable" in m for m in logs), logs)
+
+    def test_the_sweep_covers_a_night_member(self):
+        class _C:
+            def get(self, path, params=None):
+                assert path == "/incentive_programs", path
+                return {"incentive_programs": [
+                    {"market_ticker": "KXAVGOEPS-26Q4-335"},
+                    {"market_ticker": "KXAVGOEPS-26Q4-355"},
+                    {"market_ticker": "KXGPT-26DEC31-X"}]}
+
+            def get_market(self, t):
+                return {"market": {"occurrence_datetime": None}}
+        now = datetime(2026, 12, 9, 13, 0, tzinfo=ieo.timezone.utc)
+        with mock.patch.object(ieo, "night_company_series", lambda: set()):
+            self.assertEqual(ieo.discover_company_disclosure(_C(), now), [])
+        with mock.patch.object(ieo, "night_company_series", lambda: {"KXAVGOEPS"}):
+            self.assertEqual(ieo.discover_company_disclosure(_C(), now),
+                             [("KXAVGOEPS-26Q4", None)])
+        ieo.EVENT_START_OVERRIDES["KXAVGOEPS-26Q4"] = now             # dated: not again
+        with mock.patch.object(ieo, "night_company_series", lambda: {"KXAVGOEPS"}):
+            self.assertEqual(ieo.discover_company_disclosure(_C(), now), [])
+
+
+class NightMemberReleaseWritten(unittest.TestCase):
+    """The run writes a night member's release from Nasdaq by its ticker,
+    read off the series name (no COMPANY_TICKERS entry)."""
+
+    EV = "KXEARNINGSMENTIONFOO-26DEC10"
+    ISO = "2026-12-10T16:00:00-05:00"
+    setUp = TestMainSurvivesOneFailedStep.setUp
+    _run = TestMainSurvivesOneFailedStep._run
+    _overrides = TestMainSurvivesOneFailedStep._overrides
+
+    def test_a_night_members_release_is_written(self):
+        asked = []
+        rel = (ieo.ET.localize(datetime(2026, 12, 9, 16, 0)), "after close (4pm ET, Nasdaq)")
+
+        def nasdaq(tkr, now, days):
+            asked.append(tkr)
+            return rel
+        with mock.patch.object(ieo, "discover_company_disclosure",
+                               lambda client, now: [("KXAVGOEPS-26Q4", None)]), \
+                mock.patch.object(ieo, "discover_events", lambda client: []), \
+                mock.patch.object(ieo, "source_urls", lambda client, ev: []), \
+                mock.patch.object(ieo, "nasdaq_release_datetime", nasdaq):
+            rc, last = self._run()
+        self.assertEqual(rc, 0)
+        self.assertIn("AVGO", asked)
+        self.assertEqual(self._overrides(), {"KXAVGOEPS-26Q4": "2026-12-09T16:00:00-05:00"})
+        self.assertTrue(any(m.startswith("RELEASE resolved KXAVGOEPS-26Q4") for m in self.logs))
+
+
 if __name__ == "__main__":
     unittest.main()

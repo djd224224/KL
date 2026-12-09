@@ -1692,10 +1692,41 @@ COMPANY_DISCLOSURE_SERIES = {
 DISCLOSURE_LEAD_DAYS = int(os.environ.get("IMM_DISCLOSURE_LEAD_DAYS", "12"))
 
 
+# NIGHT COMPANY MEMBERS (Jack 2026-12-09: "Yes, build it"; see the bot's NIGHT
+# COMPANY RELEASE CUTOFF). The night family (IMM_ASTEST_MLB_SERIES in the
+# launcher) quotes company results series its day block keeps out --
+# KXAVGOEPS, KXADBEEPS, KXORCLREV since 12/06 -- and none was in
+# COMPANY_DISCLOSURE_SERIES, so this pass never dated their releases. It now
+# covers every member of the company class too. The members come from the
+# launcher (this task does not run under the bot's env); an unreadable
+# launcher covers none, and the bot's own cutoff (Kalshi's expected time, or
+# stood down) still holds them.
+def night_company_series() -> set:
+    """The night family's company members, from the live launcher."""
+    try:
+        import imm_launcher_env
+        raw = imm_launcher_env.launcher_env().get("IMM_ASTEST_MLB_SERIES") or ""
+    except Exception as e:                       # noqa: BLE001
+        log(f"! night family members unreadable ({e!r:.80}); none covered")
+        return set()
+    return {s.strip() for s in raw.split(",")
+            if s.strip() and imm.company_release_class(s.strip())}
+
+
+def company_ticker(series: str) -> Optional[str]:
+    """The stock ticker of a company series: COMPANY_TICKERS, else the
+    KX<ticker>EPS / KX<ticker>REV name (KXAVGOEPS -> AVGO)."""
+    if series in COMPANY_TICKERS:
+        return COMPANY_TICKERS[series]
+    m = imm.COMPANY_RESULT_SERIES_RE.fullmatch(series)
+    return m.group(1) if m else None
+
+
 def discover_company_disclosure(client, now):
     """Active company-disclosure events lacking a release override, whose
     Kalshi occurrence is within DISCLOSURE_LEAD_DAYS. -> [(event, occ_iso)]."""
     from datetime import timedelta
+    covered = set(COMPANY_DISCLOSURE_SERIES) | night_company_series()
     seen = {}
     cursor = None
     while True:
@@ -1705,7 +1736,7 @@ def discover_company_disclosure(client, now):
         resp = client.get("/incentive_programs", params=params)
         for p in resp.get("incentive_programs") or []:
             t = p.get("market_ticker", "")
-            if t.split("-")[0] in COMPANY_DISCLOSURE_SERIES:
+            if t.split("-")[0] in covered:
                 seen.setdefault(t.rsplit("-", 1)[0], t)
         cursor = resp.get("next_cursor")
         if not cursor:
@@ -2459,7 +2490,7 @@ def main(argv=None) -> int:
             # (b) fall back to the Nasdaq earnings calendar by ticker (overrides a
             # useless fiscal.ai-style settlement source with the real report date)
             if not found:
-                ticker = COMPANY_TICKERS.get(ev.split("-")[0])
+                ticker = company_ticker(ev.split("-")[0])
                 if ticker:
                     hit = nasdaq_release_datetime(ticker, now, DISCLOSURE_LEAD_DAYS + 3)
                     if hit:

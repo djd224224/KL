@@ -7482,6 +7482,80 @@ def night_open_blocked(ticker: str) -> bool:
                if not (p == HIGHT_PREFIX and hight_series(series)))
 
 
+# NIGHT COMPANY RELEASE CUTOFF (Jack 2026-12-09: "Yes, build it", to "Each
+# company market in the night pilot gets a cutoff at its release time ... the
+# earlier of Nasdaq's report date and Kalshi's expected time. A market with
+# neither date doesn't quote"). Asked after "why am i quoting broadcom eps":
+# KXAVGOEPS, KXADBEEPS and KXORCLREV joined the night family on 12/06 under
+# NIGHT_OPEN. By day the company-KPI block keeps them out, and that block was
+# their only guard: the release cutoffs come from imm_earnings_overrides'
+# disclosure pass, which covered only the company series the bot quotes by day
+# (COMPANY_DISCLOSURE_SERIES). Every one of their 27 markets read cutoff None
+# ("none"). Broadcom and Adobe report 12/09 after the close (Nasdaq 16:00 ET;
+# Kalshi expects 21:15Z / 21:05Z) and Kalshi lists both open to March, so the
+# 12/10 00:00 ET window opened 8 hours after the results were public:
+# Broadcom's program pays to 12/11 05:00Z, Adobe's to 12/16 05:00Z (6 nights).
+# A live night member of the company class (company_release_class) is out at
+# the earlier of its release on file (EVENT_START_OVERRIDES: the overrides
+# task's Nasdaq / IR date) and Kalshi's expected expiration (not the year-end
+# placeholder), less OVERRIDE_BUFFER_MIN. A release before the open (09:30 ET)
+# takes that whole night: out at 00:00 ET of its day. Pre-market reports land
+# anywhere from ~06:00 to 08:30 ET, Nasdaq says only "before open" (anchored
+# at 7am, nasdaq_release_datetime) and Kalshi's expected time can be later
+# than the release, so no time inside the 00:00-07:00 ET window is safe.
+# Neither date -> stood down (fail closed, RELEASE_GUARD_UNKNOWN). In
+# apply_series_cutoff_adjustments, so the selection, the held-position restore
+# and imm_quote_gaps all read it. IMM_NIGHT_RELEASE_CUTOFF=0 turns it off.
+NIGHT_RELEASE_CUTOFF = os.environ.get("IMM_NIGHT_RELEASE_CUTOFF", "1").strip().lower() \
+    not in ("0", "off", "false", "no")
+# Kalshi's per-company results series: KX<stock ticker>EPS / KX<stock ticker>REV
+# (KXAVGOEPS, KXADBEEPS, KXORCLREV ...), counted even with no dashboard cache.
+COMPANY_RESULT_SERIES_RE = re.compile(r"KX([A-Z]{1,5})(EPS|REV)")
+NIGHT_RELEASE_PRE_OPEN_ET = (9, 30)   # a release before this ET time takes its whole night
+
+
+def company_kpi_class(series: str) -> bool:
+    """A company-KPI series (the snapshot or Kalshi's KPIs tag in a company
+    category), whether or not COMPANY_KPI_BLOCK freezes it."""
+    return series in _COMPANY_KPI_SNAPSHOT or series in company_kpi_tagged()
+
+
+def company_release_class(series: str) -> bool:
+    """A series a company's report decides: the company-KPI class, or Kalshi's
+    KX<ticker>EPS / KX<ticker>REV results series."""
+    return company_kpi_class(series) or bool(COMPANY_RESULT_SERIES_RE.fullmatch(series))
+
+
+def night_release_series(series: str) -> bool:
+    """A live night-family member (NIGHT_OPEN) of the company class: on the
+    NIGHT COMPANY RELEASE CUTOFF."""
+    return (NIGHT_RELEASE_CUTOFF and night_open_series(series)
+            and company_release_class(series))
+
+
+def night_release_cutoff(event_ticker: str, market: Optional[dict]) -> Optional[datetime]:
+    """When a night company member must be out: the earlier of its release on
+    file and Kalshi's expected expiration, less OVERRIDE_BUFFER_MIN; 00:00 ET
+    of the release day when the release comes before NIGHT_RELEASE_PRE_OPEN_ET.
+    None when neither date is known (the caller stands it down)."""
+    dates = []
+    start = EVENT_START_OVERRIDES.get(event_ticker)
+    if start is not None:
+        dates.append(start)
+    exp = (parse_iso_utc(market.get("expected_expiration_time", "") or "")
+           if isinstance(market, dict) else None)
+    if exp is not None and not (exp.month == 12 and exp.day == 31):
+        dates.append(exp)                 # Dec 31 = Kalshi's year-end placeholder
+    if not dates:
+        return None
+    release = min(dates)
+    local = release.astimezone(ET)
+    if (local.hour, local.minute) < NIGHT_RELEASE_PRE_OPEN_ET:
+        day0 = ET.localize(datetime(local.year, local.month, local.day))
+        return day0.astimezone(timezone.utc)
+    return release - timedelta(minutes=OVERRIDE_BUFFER_MIN)
+
+
 # SERIES-NAME PATTERN BLOCK (Jack 2026-09-14: "block the state daily family
 # (including any future ones). keep monthlies."): freeze a family by the SHAPE
 # of its series name rather than by a prefix. Written for the AAA per-state gas
@@ -19871,6 +19945,7 @@ _CONFIG_CODE_KNOBS = (
     "UNWIND_WAVES_AT_COST",       # the waves' unwind at the close clamp's bound, not cost (2026-11-12)
     "PVD_SUBCENT_REF_MODE", "PVD_SUBCENT_TICK",   # a listed side at its sub-cent reference (2026-12-08)
     "PRICE_GRID_SNAP",            # every rung on its market's own price grid (2026-12-08)
+    "NIGHT_RELEASE_CUTOFF",       # a night company member out at its report (2026-12-09)
     # the twin check in mutually exclusive events (2026-11-11)
     "TWIN_CHECK_MODE", "TWIN_CHECK_TOL_C",
     # the national nominee floor on state-primary asks (2026-11-16)
@@ -32983,6 +33058,18 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         if stop is not None:
             cutoff = stop if cutoff is None else min(cutoff, stop)
     _moved("stop", f"the Carbon Arc month's last {CA_LATE_STOP_DAYS:g} days")
+    if night_release_series(series):
+        # NIGHT COMPANY RELEASE CUTOFF (2026-12-09): a night member of the
+        # company class is out at its report; no date -> stood down
+        rel = night_release_cutoff(event_ticker, market)
+        if rel is None:
+            rel = RELEASE_GUARD_UNKNOWN
+            _config_gap(series, event_ticker,
+                        f"night company member {event_ticker} has no release "
+                        f"on file and no Kalshi expected expiration -- "
+                        f"standing it down (fail closed)")
+        cutoff = rel if cutoff is None else min(cutoff, rel)
+    _moved("stop", "its company release (night family)", "no release date on file or from Kalshi")
     return cutoff
 
 

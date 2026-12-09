@@ -261,6 +261,172 @@ class AMemberKeepsItsOwnBlackout(unittest.TestCase):
         self.assertEqual(got["inner"], {"KXAAAGASMAXM": ["03:05", "04:00"]})
 
 
+EPS = "KXZZZZEPS"                      # a company results series (KX<ticker>EPS), a member
+EV_EPS = f"{EPS}-26Q4"
+EPS_OUT = "KXYYYYEPS"                  # the same class, not a member
+
+
+def _utc(s):
+    return imm.parse_iso_utc(s)
+
+
+class NightReleaseCutoff(NightOpenBase):
+    """NIGHT COMPANY RELEASE CUTOFF (Jack 2026-12-09: "Yes, build it", after
+    "why am i quoting broadcom eps"): a live night member of the company class
+    is out at the earlier of its release on file and Kalshi's expected
+    expiration, less OVERRIDE_BUFFER_MIN; a release before the open takes the
+    whole night; no date -> stood down. KXAVGOEPS-26Q4 read cutoff None with
+    the results due 12/09 21:15Z and its program paying to 12/11 05:00Z."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(imm, "ASTEST_MLB_SERIES", imm.ASTEST_MLB_SERIES | {EPS}),
+                  mock.patch.object(imm, "NIGHT_RELEASE_CUTOFF", True),
+                  mock.patch.dict(imm.EVENT_START_OVERRIDES),
+                  mock.patch.dict(imm._config_gaps, clear=True),
+                  mock.patch.object(imm, "_write_config_gaps", lambda: None),
+                  mock.patch.object(imm, "company_kpi_tagged", lambda: frozenset())):
+            p.start()
+            self.addCleanup(p.stop)
+        imm.EVENT_START_OVERRIDES.pop(EV_EPS, None)
+        imm._release_guard_warned.discard(EV_EPS)
+        self.addCleanup(imm._release_guard_warned.discard, EV_EPS)
+
+    def adj(self, market, series=EPS, ev=EV_EPS, cutoff=None):
+        why = []
+        c = imm.apply_series_cutoff_adjustments(series, ev, cutoff, market=market,
+                                                moved_by=why)
+        return c, imm.cutoff_source_after(imm.CUTOFF_SRC_NONE, why, c)
+
+    SRC = "stop:its company release (night family)"
+
+    def test_broadcoms_shape_is_out_before_kalshis_expected_release(self):
+        c, src = self.adj({"expected_expiration_time": "2026-12-09T21:15:00Z"})
+        self.assertEqual(c, _utc("2026-12-09T21:05:00Z"))        # 16:15 ET less 10 min
+        self.assertEqual(src, self.SRC)
+        self.assertEqual(imm.cutoff_src_kind(src), "stop")
+
+    def test_the_earlier_of_the_release_on_file_and_kalshis_wins(self):
+        mkt = {"expected_expiration_time": "2026-12-09T21:15:00Z"}
+        imm.EVENT_START_OVERRIDES[EV_EPS] = _utc("2026-12-09T21:00:00Z")   # Nasdaq 4pm
+        self.assertEqual(self.adj(mkt)[0], _utc("2026-12-09T20:50:00Z"))
+        imm.EVENT_START_OVERRIDES[EV_EPS] = _utc("2026-12-09T22:00:00Z")   # later on file
+        self.assertEqual(self.adj(mkt)[0], _utc("2026-12-09T21:05:00Z"))
+        self.assertEqual(self.adj({})[0], _utc("2026-12-09T21:50:00Z"))    # the file alone
+
+    def test_a_release_before_the_open_takes_its_whole_night(self):
+        # Nasdaq's "before open" anchor (7am ET) and an 08:30 ET expectation:
+        # out at 00:00 ET that day, not 06:50 / 08:20 inside the window
+        for exp in ("2026-12-10T12:00:00Z", "2026-12-10T13:30:00Z", "2026-12-10T11:00:00Z"):
+            self.assertEqual(self.adj({"expected_expiration_time": exp})[0],
+                             _utc("2026-12-10T05:00:00Z"), exp)
+        # 09:30 ET on is after the open: release less the buffer
+        self.assertEqual(self.adj({"expected_expiration_time": "2026-12-10T14:30:00Z"})[0],
+                         _utc("2026-12-10T14:20:00Z"))
+        # a summer day: 00:00 EDT is 04:00Z
+        self.assertEqual(self.adj({"expected_expiration_time": "2027-07-20T11:00:00Z"})[0],
+                         _utc("2027-07-20T04:00:00Z"))
+
+    def test_no_date_stands_it_down(self):
+        for mkt in ({}, {"expected_expiration_time": ""}, None,
+                    {"expected_expiration_time": "2026-12-31T23:59:00Z"}):  # the placeholder
+            imm._release_guard_warned.discard(EV_EPS)
+            c, src = self.adj(mkt)
+            self.assertEqual(c, imm.RELEASE_GUARD_UNKNOWN, mkt)
+            self.assertEqual(src, "unknown:no release date on file or from Kalshi")
+        self.assertIn("fail closed", imm._config_gaps[EV_EPS]["msg"])
+
+    def test_an_earlier_cutoff_stays(self):
+        early = _utc("2026-12-08T05:00:00Z")
+        c, src = self.adj({"expected_expiration_time": "2026-12-09T21:15:00Z"}, cutoff=early)
+        self.assertEqual((c, src), (early, imm.CUTOFF_SRC_NONE))
+
+    def test_only_a_live_company_member(self):
+        mkt = {"expected_expiration_time": "2026-12-09T21:15:00Z"}
+        self.assertIsNone(self.adj(mkt, series=EPS_OUT, ev=f"{EPS_OUT}-26Q4")[0])  # not a member
+        self.assertIsNone(self.adj(mkt, series=MEMBER, ev=f"{MEMBER}-68DEC07")[0])  # not company
+        with mock.patch.object(imm, "NIGHT_RELEASE_CUTOFF", False):
+            self.assertIsNone(self.adj(mkt)[0])
+        with mock.patch.object(imm, "NIGHT_OPEN", False):
+            self.assertIsNone(self.adj(mkt)[0])
+        self._stop()
+        self.assertIsNone(self.adj(mkt)[0])
+
+    def test_the_company_class(self):
+        for s in ("KXAVGOEPS", "KXADBEEPS", "KXORCLREV", "KXDKS"):    # name / snapshot
+            self.assertTrue(imm.company_release_class(s), s)
+        for s in ("KXGPT", "KXMLBNEXTTEAM", "KXBASEDAPPREV", "KXNVDACHARGE", "KXAVGOEPSX"):
+            self.assertFalse(imm.company_release_class(s), s)
+        with mock.patch.object(imm, "company_kpi_tagged", lambda: frozenset({"KXNEWKPI"})):
+            self.assertTrue(imm.company_release_class("KXNEWKPI"))           # Kalshi's tag
+        with mock.patch.object(imm, "COMPANY_KPI_BLOCK", False):
+            self.assertFalse(imm.company_kpi_series("KXDKS"))
+            self.assertTrue(imm.company_release_class("KXDKS"))              # block off: still the class
+
+    def test_a_config_knob_on_by_default(self):
+        self.assertIn("NIGHT_RELEASE_CUTOFF", imm._CONFIG_CODE_KNOBS)
+        with open(imm.__file__, encoding="utf-8") as fh:
+            line = [ln for ln in fh if ln.startswith("NIGHT_RELEASE_CUTOFF = ")][0]
+        self.assertIn('"IMM_NIGHT_RELEASE_CUTOFF", "1"', line)
+
+
+class NightReleaseCutoffRefresh(unittest.TestCase):
+    """The rule through the universe refresh: the fixture market as a night
+    company member, dated by Kalshi's expected expiration alone."""
+
+    T = "KXGOOD-99DEC31-A"
+    EV = "KXGOOD-99DEC31"
+
+    def setUp(self):
+        _clean_persist()
+        stop = os.path.join(imm.STATUS_DIR, imm.ASTEST_MLB_STOP_FILE)
+        if os.path.exists(stop):
+            os.remove(stop)
+        for p in (mock.patch.dict(imm._astest_family_stop["MLB"],
+                                  {"checked": 0.0, "stopped": False}),
+                  mock.patch.object(imm, "ASTEST_ENABLE", True),
+                  mock.patch.object(imm, "ASTEST_MLB_ENABLE", True),
+                  mock.patch.object(imm, "ASTEST_MLB_UNTIL_TS", float("inf")),
+                  mock.patch.object(imm, "ASTEST_MLB_SERIES", {"KXGOOD"}),
+                  mock.patch.object(imm, "NIGHT_OPEN", True),
+                  mock.patch.object(imm, "NIGHT_RELEASE_CUTOFF", True),
+                  mock.patch.object(imm, "company_release_class", lambda s: s == "KXGOOD"),
+                  mock.patch.dict(imm._config_gaps, clear=True),
+                  mock.patch.object(imm, "_write_config_gaps", lambda: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        imm._release_guard_warned.discard(self.EV)
+        self.addCleanup(imm._release_guard_warned.discard, self.EV)
+        self.client = FakeClient()
+        self.rows = []
+
+    def _snap(self, exp):
+        self.client.markets[self.T]["expected_expiration_time"] = exp
+        bot = IMM(client=self.client, live=False)
+        bot._sink = lambda name, rec: self.rows.append((name, dict(rec)))
+        bot.state.universe_at = 0
+        bot._selection_snap_at = 0
+        bot.run_cycle()
+        snap = {r["ticker"]: r for n, r in self.rows if n == "selection_snapshot"}
+        return bot, snap[self.T]
+
+    def test_selected_to_its_release(self):
+        # an afternoon release a month out (after 09:30 ET whatever the DST)
+        day = (imm.datetime.now(imm.timezone.utc) + imm.timedelta(days=30)).date()
+        exp = imm.ET.localize(imm.datetime(day.year, day.month, day.day, 16, 15))
+        bot, row = self._snap(exp.astimezone(imm.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.assertIn(self.T, bot.state.selected)
+        want = exp.astimezone(imm.timezone.utc) - imm.timedelta(minutes=imm.OVERRIDE_BUFFER_MIN)
+        self.assertEqual(bot.state.selected[self.T].cutoff, want)
+        self.assertEqual(row["cutoff_src"], "stop:its company release (night family)")
+
+    def test_past_its_release_it_is_out(self):
+        past = (imm.datetime.now(imm.timezone.utc) - imm.timedelta(hours=8))
+        bot, row = self._snap(past.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.assertNotIn(self.T, bot.state.selected)
+        self.assertEqual(row["decision"], "cutoff")
+
+
 class TheSwitch(unittest.TestCase):
     def test_on_by_default(self):
         if "IMM_NIGHT_OPEN" not in os.environ:
