@@ -758,12 +758,17 @@ Written by the bot's candidate breaker (`_cand_note_fill`, CAND_BREAKER,
 default `on`; Jack 2026-11-15: "build both", after the Mark Kelly run). A maker
 fill of 200+ on a candidate market of a per-state series
 (KXDPRESPRIMARY-28AK-MKEL: series + name code) holds that name's same side in
-every state for 10 min and pulls those orders at once. `ev` is one of:
+every state and pulls those orders at once. Since 2026-12-08 the hold scales
+with the tripping fill's cash cost (CAND_HOLD_BY_COST; Jack: "the bot's cash
+cost is what's important"): 10 min per $50 of count x px for a bid, or count x
+(100 - px) for an ask, at least 10 min and at most 1 h. Before that every trip
+held 10 min. `ev` is one of:
 
 - `trip`: `mode` (`on` / `dry`), `series`, `name`, `side`, `ticker`, `event`,
   `order_id`, `px`, `count`, `fill_ts`, `trade_id` (the fill that tripped it),
-  `hold_s`, `states` (how many other states' events the pull covers) and
-  `pull` ([ticker, order_id, px, remaining]);
+  `hold_s` (this trip's hold), `cost_usd` (the fill's cash cost) and `by_cost`
+  (the cash-cost hold on; both since 2026-12-08), `states` (how many other
+  states' events the pull covers) and `pull` ([ticker, order_id, px, remaining]);
 - `held_fill`: a fill of ours on that name and side inside the hold:
   `series`, `name`, `side`, `ticker`, `order_id`, `px`, `count`, `fill_ts`,
   `trade_id`.

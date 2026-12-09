@@ -6520,6 +6520,50 @@ if CAND_BREAKER not in ("off", "dry", "on"):
     CAND_BREAKER = "off"
 CAND_MIN_CT = max(0.0, _env_float("IMM_CAND_MIN_CT", 200.0))
 CAND_HOLD_SECS = max(0.0, _env_float("IMM_CAND_HOLD_MIN", 10.0)) * 60.0
+# CASH-COST HOLD (Jack 2026-12-08: "returning after pickoffs should be
+# size-aware. if it's $500 fill, should be much more careful than if it's
+# $10", "the bot's cash cost is what's important", then "Yes" to a 1 h cap).
+# On 12/08 NV-AOC's 5,080 @ 14c bid fill ($711) tripped the flat 10-min
+# hold; the bot came back at full size into a falling book and MD's
+# 5,608 @ 7.8c bid filled 34 min after it (-$297 at the evening mid). A trip
+# now holds CAND_HOLD_SECS per CAND_HOLD_USD of the tripping fill's CASH COST
+# (cand_fill_cost: count x px for a bid, count x (100 - px) for an ask), at
+# least CAND_HOLD_SECS and at most CAND_HOLD_MAX_SECS: 10 min per $50, from
+# 10 min to 1 h. Replayed on all 148 trips 11/15-12/08 against the flat
+# 10 min: +$504 (trading MEASURED at the 12/08 evening mid, rewards given up
+# MODELLED at $19); a 2 h cap +$545 (a tie: one fill), a 30 min cap +$179.
+#    IMM_CAND_HOLD_BY_COST=on (default) / off (every trip CAND_HOLD_SECS)
+#    IMM_CAND_HOLD_USD=50 ($ of cash cost per CAND_HOLD_SECS of hold)
+#    IMM_CAND_HOLD_MAX_MIN=60
+CAND_HOLD_BY_COST = os.environ.get("IMM_CAND_HOLD_BY_COST", "on").strip().lower() \
+    not in ("off", "0", "false", "no")
+CAND_HOLD_USD = max(0.0, _env_float("IMM_CAND_HOLD_USD", 50.0))
+CAND_HOLD_MAX_SECS = max(CAND_HOLD_SECS,
+                         _env_float("IMM_CAND_HOLD_MAX_MIN", 60.0) * 60.0)
+
+
+def cand_fill_cost(side: str, px: float, n: float) -> float:
+    """The bot's cash cost of one maker fill, in $: count x px for a bid
+    (YES bought at px), count x (100 - px) for an ask (YES sold at px, which
+    costs 100 - px a contract). px in cents."""
+    try:
+        p, c = float(px or 0.0), max(0.0, float(n or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+    per = p if side == "bid" else 100.0 - p
+    return c * min(100.0, max(0.0, per)) / 100.0
+
+
+def cand_hold_secs(side: str, px: float, n: float) -> float:
+    """How long a candidate-breaker trip on this fill holds the name's side
+    (CAND_HOLD_BY_COST): CAND_HOLD_SECS per CAND_HOLD_USD of its cash cost,
+    from CAND_HOLD_SECS to CAND_HOLD_MAX_SECS; off -> CAND_HOLD_SECS."""
+    if not CAND_HOLD_BY_COST or CAND_HOLD_USD <= 0:
+        return CAND_HOLD_SECS
+    s = CAND_HOLD_SECS * cand_fill_cost(side, px, n) / CAND_HOLD_USD
+    return min(max(CAND_HOLD_SECS, s), CAND_HOLD_MAX_SECS)
+
+
 _CAND_STATE_CODES = frozenset((
     "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS "
     "MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV "
@@ -19892,6 +19936,8 @@ _CONFIG_CODE_KNOBS = (
     "EXCH_PAUSE_OVERRUN_MIN",
     # candidate breaker + fast pull (2026-11-15)
     "CAND_BREAKER", "CAND_MIN_CT", "CAND_HOLD_SECS", "PULL_BATCH",
+    # ...its hold by the tripping fill's cash cost (2026-12-08)
+    "CAND_HOLD_BY_COST", "CAND_HOLD_USD", "CAND_HOLD_MAX_SECS",
     "PULL_TOKENS_PER_SEC", "PULL_BURST_TOKENS", "PULL_MAX_SECS",
     "CYCLE_CANCEL_BATCH",
     # fair hold pull + wave series groups (2026-11-15)
@@ -41843,9 +41889,10 @@ class IncentiveMarketMaker:
         """The CANDIDATE BREAKER (CAND_BREAKER) on one of our maker fills,
         from _sweep_note_fill: a fill of CAND_MIN_CT+ on a candidate market of
         a per-state series (cand_key_of) holds that name's `side` in every
-        state of the series CAND_HOLD_SECS and pulls those orders at once
-        (on), or logs that it would (dry). A fill inside a trip's window is a
-        `held_fill` line."""
+        state of the series for cand_hold_secs (10 min per $50 of the fill's
+        cash cost, 10 min to 1 h; CAND_HOLD_BY_COST) and pulls those orders at
+        once (on), or logs that it would (dry). A fill inside a trip's window
+        is a `held_fill` line: it never re-trips or lengthens the hold."""
         ck = cand_key_of(t)
         if ck is None or side not in ("bid", "ask"):
             return
@@ -41868,7 +41915,9 @@ class IncentiveMarketMaker:
             for k_old in [k for k, u in d.items() if u < now_ts - 3600]:
                 del d[k_old]
         live = CAND_BREAKER == "on"
-        until = now_ts + CAND_HOLD_SECS
+        cost = cand_fill_cost(side, px, n)
+        hold_s = cand_hold_secs(side, px, n)
+        until = now_ts + hold_s
         self._cand_win[key] = until
         st["trips"] += 1
         if live:
@@ -41904,12 +41953,14 @@ class IncentiveMarketMaker:
             "ev": "trip", "ts": round(now_ts, 3), "mode": mode, "series": s,
             "name": name, "side": side, "ticker": t, "event": ev,
             "order_id": oid, "px": px, "count": n, "fill_ts": fts,
-            "trade_id": trade_id, "hold_s": CAND_HOLD_SECS,
+            "trade_id": trade_id, "hold_s": round(hold_s, 1),
+            "cost_usd": round(cost, 2), "by_cost": CAND_HOLD_BY_COST,
             "states": len(others),
             "pull": [[tk, o["order_id"], o["px"], o["rem"]] for tk, o in pull]})
         log(f"{self.tag} candidate breaker ({mode}): {t} {side.upper()} @ "
-            f"{px:g}c hit ({n:g}) -> {'holding' if live else 'would hold'} "
-            f"{name} {side.upper()}s across {s} {CAND_HOLD_SECS / 60:.0f} min: "
+            f"{px:g}c hit ({n:g}, ${cost:,.0f} cash cost) -> "
+            f"{'holding' if live else 'would hold'} "
+            f"{name} {side.upper()}s across {s} {hold_s / 60:.0f} min: "
             f"{len(pull)} order(s) in {len(others)} other state(s)")
         if not live:
             return
@@ -56804,7 +56855,8 @@ class IncentiveMarketMaker:
             # the candidate breaker and the fast pull (2026-11-15)
             out["cand_breaker"] = dict(
                 self._cand_st, mode=CAND_BREAKER, min_ct=CAND_MIN_CT,
-                hold_min=CAND_HOLD_SECS / 60,
+                hold_min=CAND_HOLD_SECS / 60, hold_by_cost=CAND_HOLD_BY_COST,
+                hold_usd=CAND_HOLD_USD, hold_max_min=CAND_HOLD_MAX_SECS / 60,
                 held_now=sum(1 for u in self._cand_hold.values() if u > now))
             out["fast_pull"] = dict(
                 self._pull_st, batch=PULL_BATCH,
@@ -59859,6 +59911,9 @@ class IncentiveMarketMaker:
                f" -- a maker fill of {CAND_MIN_CT:g}+ on a name in a per-state "
                f"series (KXDPRESPRIMARY-28AK-MKEL) holds that name's side in "
                f"every state {CAND_HOLD_SECS / 60:g} min"
+               + (f" per ${CAND_HOLD_USD:g} of the fill's cash cost (that "
+                  f"at least), up to {CAND_HOLD_MAX_SECS / 60:g} min (2026-12-08)"
+                  if CAND_HOLD_BY_COST and CAND_HOLD_USD > 0 else "")
                + (" -- LOGGED only (ws_cand_<date>.jsonl), nothing pulled"
                   if CAND_BREAKER == "dry" else "")
                + ("" if SWEEP_BREAKER != "off" else
