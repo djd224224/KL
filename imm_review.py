@@ -2684,12 +2684,14 @@ def sec_counterfactual(day: date) -> dict:
         urows = [r for r in uval.get("rows") or [] if isinstance(r, dict)]
         out["not_enrolled_as_of"] = unq.get("at")
         out["not_enrolled_calls"] = (uval.get("ctx") or {}).get("calls")
-        top = sorted(urows, key=lambda r: -_f(r.get("x1")))[:12]
-        out["not_enrolled_top"] = [{"series": r.get("series"), "title": (r.get("title") or "")[:60],
-                                    "fam": r.get("fam"), "pool": r.get("pool"), "x1": r.get("x1"),
-                                    "x3": r.get("x3"), "call": r.get("call"),
-                                    "why": (r.get("why") or "")[:90], "tape_c": r.get("tape_c")}
-                                   for r in top]
+    # each miss priced over its programs' life, and the not-enrolled list ranked so (12/05)
+    try:
+        out["program_life"] = attach_program_life(out, rows, urows if isinstance(uval, dict) else None)
+    except Exception as ex:                      # a report line, never a crash
+        out["program_life"] = {"error": f"{type(ex).__name__}: {ex}", "ranked_by": "x1"}
+        if isinstance(uval, dict):
+            out["not_enrolled_top"] = [_not_enrolled_row(r, None, 0.0) for r in
+                                       sorted(urows, key=lambda r: -_f(r.get("x1")))[:NOT_ENROLLED_TOP_AVG]]
     if rows:
         um = unmeasured_pool(rows, urows, latest, (out.get("universe") or {}).get("unest_pool"))
         out["unmeasured"] = um
@@ -2742,6 +2744,130 @@ def attach_stops(cf: dict) -> dict:
             s = x.get("series") or series_of(x.get("event") or "")
             x["stop"] = (facts.get(s) or {}).get("line")
     return {"series": len(reasons), "stopped": info.get("stopped"), "errors": info.get("errors") or []}
+
+
+# ---- program life (12/05) ------------------------------------------------------------
+NOT_ENROLLED_TOP_AVG = 12    # the not-enrolled list: the top by x1 over the next 90 days (x1_90d) ...
+NOT_ENROLLED_TOP_NOW = 5     # ... plus the top by today's x1, so a short boost shows beside its 90 days
+
+
+def program_lives(series: Iterable[str], now_ts: float) -> Tuple[Dict[str, dict], dict]:
+    """imm_program_life over STATUS_DIR's reward_programs.json: ({series: life},
+    meta). meta has the file's write time, or the error when it is missing or
+    unreadable; then the lives are {} -- unknown, which no caller reads as "no
+    program"."""
+    import imm_program_life as pl
+    path = os.path.join(STATUS_DIR, pl.FILE_NAME)
+    meta: dict = {"as_of": now_ts}
+    try:
+        meta["file_at"] = os.path.getmtime(path)
+    except OSError:
+        meta["error"] = f"{pl.FILE_NAME} missing"
+        return {}, meta
+    lives, err = pl.life_for(series, path, now_ts)
+    if err:
+        meta["error"] = err
+    return lives, meta
+
+
+def scan_programs(gap_rows: Optional[List[dict]] = None, unq_rows: Optional[List[dict]] = None) -> Dict[str, dict]:
+    """{series: {"pool", "end", "title"}} from the dashboard's hourly scans, for
+    imm_program_life.with_scan: the not-enrolled scan's row (its pool $/day, its
+    last quotable end, Kalshi's series title), else the gap scan's events of the
+    series, pools summed and ends maxed. Rows not given are read from the cache."""
+    def rows_of(name):
+        d = _load_pickle(os.path.join(CACHE_DIR, name)) or {}
+        val = d.get("val") if isinstance(d, dict) else None
+        return [r for r in (val.get("rows") or []) if isinstance(r, dict)] if isinstance(val, dict) else []
+
+    gap_rows = rows_of("api_gaps.pkl") if gap_rows is None else gap_rows
+    unq_rows = rows_of("api_unquoted.pkl") if unq_rows is None else unq_rows
+    out: Dict[str, dict] = {}
+    for r in gap_rows:
+        if not r.get("series"):
+            continue
+        x = out.setdefault(r["series"], {"pool": 0.0, "end": None, "title": ""})
+        x["pool"] += _f(r.get("pool"))
+        e = _ts_of(r.get("end"))
+        if e is not None and (x["end"] is None or e > x["end"]):
+            x["end"] = e
+    for r in unq_rows:
+        if r.get("series"):
+            out[r["series"]] = {"pool": _f(r.get("pool")), "end": _ts_of(r.get("end")),
+                                "title": str(r.get("title") or "")}
+    return out
+
+
+def _not_enrolled_row(r: dict, life: Optional[dict], now_ts: float) -> dict:
+    """A not-enrolled scan row as the pack keeps it, with its program life when known."""
+    x = {"series": r.get("series"), "title": (r.get("title") or "")[:60], "fam": r.get("fam"),
+         "pool": r.get("pool"), "x1": r.get("x1"), "x3": r.get("x3"), "call": r.get("call"),
+         "why": (r.get("why") or "")[:90], "tape_c": r.get("tape_c"), "end": _ts_of(r.get("end")),
+         "frequency": r.get("frequency")}
+    if life is not None:
+        import imm_program_life as pl            # here: the fallback without a life needs no import
+        x.update(pl.value(r.get("x1"), r.get("pool"), life, now_ts))
+        x["life"] = life
+        x["life_txt"] = pl.text(life, now_ts, r.get("x1"), r.get("pool"))
+        x["life_flags"] = pl.reasons(life, now_ts)
+    return x
+
+
+def attach_program_life(cf: dict, gap_rows: List[dict], urows: Optional[List[dict]],
+                        now_ts: Optional[float] = None) -> dict:
+    """THE MISSES PRICED OVER THEIR PROGRAMS' LIFE (12/05; Jack: "Do this task here",
+    on "Review: price enrolment ideas over the program's life"). The 12/04 review
+    asked a yes for KXUSISMSERV at "+$18/day" off a $206/day pool that was a $300
+    listing boost ending 12/06 05:00Z, the series' 2nd program since 10/05; the
+    12/01 review offered South Africa's trade balance as "Saudi" off a $183/day
+    program ending that same night, its 2nd since 9/30. The scans price today's
+    pool only. Now:
+      - not_enrolled_top (built here; urows None = the scan is missing, no list):
+        each row carries Kalshi's series title, what pays it now and until when
+        (ET and UTC), its programs over the last 90 days (imm_program_life, from
+        reward_programs.json and the hourly scans), and the scan's x1 carried
+        over that life: x1 times the life's own ratio of what is left (x1_left,
+        $), of the series' average (x1_avg) and of the next 90 days' pool (x1_90d:
+        what pays now until it ends, then the average) to what pays now, all
+        MODELLED. It ranks by x1_90d, plus the top by today's x1 so a boost shows
+        beside its 90 days;
+      - top_estimated / top_unestimated_pool: the series' history beside each
+        event's own end.
+    No readable file: the list ranks by today's x1 as before, and the meta says
+    why. Returns the meta, for cf["program_life"]."""
+    import imm_program_life as pl
+    now_ts = time.time() if now_ts is None else now_ts
+    gap_lists = [cf.get("top_estimated") or [], cf.get("top_unestimated_pool") or []]
+    want = [r.get("series") for r in urows or []] + [x.get("series") for lst in gap_lists for x in lst]
+    want = [s for s in dict.fromkeys(want) if s]
+    lives, meta = program_lives(want, now_ts)
+    if lives:
+        scan = scan_programs(gap_rows, urows or [])
+        for s in want:
+            sc = scan.get(s) or {}
+            lives[s] = pl.with_scan(lives.get(s), sc.get("pool"), sc.get("end"), now_ts)
+        for lst in gap_lists:
+            for x in lst:
+                hist = pl.history_short(lives.get(x.get("series")))
+                x["series_programs"] = hist or "none on record"
+    if urows is None:
+        return meta
+    rows = [_not_enrolled_row(r, lives.get(r.get("series")) if lives else None, now_ts) for r in urows]
+    by_now = sorted(rows, key=lambda x: -_f(x.get("x1")))
+    if not lives:
+        cf["not_enrolled_top"] = by_now[:NOT_ENROLLED_TOP_AVG]
+        meta["ranked_by"] = "x1"
+        return meta
+    rank = lambda x: (-_f(x.get("x1_90d")), -_f(x.get("x1")))
+    top_fwd = sorted(rows, key=rank)[:NOT_ENROLLED_TOP_AVG]
+    in_fwd = {id(x) for x in top_fwd}
+    top = top_fwd + [x for x in by_now[:NOT_ENROLLED_TOP_NOW] if id(x) not in in_fwd]
+    for x in top:
+        x["listed_for"] = "x1 90d" if id(x) in in_fwd else "x1 now"
+    cf["not_enrolled_top"] = sorted(top, key=rank)
+    meta.update({"ranked_by": "x1_90d", "series": len(rows),
+                 "flagged": sum(1 for x in rows if x.get("life_flags"))})
+    return meta
 
 
 WHOLE_DAY_GAP_CAP_S = 2 * 3600       # a scan stands for at most 2h after it
@@ -11942,6 +12068,19 @@ def _stop_txt(x: dict) -> str:
     return f" -- STOPPED BY THE BOT OR JACK: {x['stop']}" if x.get("stop") else ""
 
 
+def _ends_txt(x: dict, as_of: float) -> str:
+    """A gap row's end (the earliest of the bot's cutoff, the close and the program
+    end over its markets) and its series' program history (attach_program_life)."""
+    import imm_program_life as pl
+    e = _ts_of(x.get("end"))
+    parts = []
+    if e is not None:
+        parts.append(f"ends {pl.both(e)}, {pl.dur(e - as_of)} left" if e > as_of else f"ended {pl.et(e)}")
+    if x.get("series_programs"):
+        parts.append(f"series' programs {x['series_programs']}")
+    return f" [{'; '.join(parts)}]" if parts else ""
+
+
 def _ev_counterfactual(ev: dict, a) -> None:
     # 4 counterfactual
     cf = ev.get("counterfactual") or {}
@@ -12007,22 +12146,59 @@ def _ev_counterfactual(ev: dict, a) -> None:
         a("|---|---:|---:|---:|---:|")
         for k, v in cf["by_class"].items():
             a(f"| {k} | {v['rows']} | {usd0(v['pool'], False)} | {usd(v['est'], False)} | {usd(v['est_adj'], False)} |")
+    pm = cf.get("program_life") or {}
+    as_of = _f(pm.get("as_of")) or time.time()
+    if pm:
+        age = (f"written {(as_of - _f(pm['file_at'])) / 3600.0:.0f}h before this pack" if pm.get("file_at")
+               else "")
+        a("\nProgram life (12/05): every miss below shows when it stops (ET and UTC: the earliest of the bot's "
+          "cutoff, the close and the program end) and its series' programs over the last 90 days -- how many, the "
+          "share of days one paid, the listed pool averaged over the days (reward_programs.json"
+          + (f", {age}" if age else "") + ", plus the hourly scans for what listed since). A $/day off a program "
+          "that ends tomorrow, or a series that pays a few days a quarter, is not a $/day to enrol on [MODELLED]"
+          + (f". UNKNOWN this run: {pm['error']}" if pm.get("error") else "") + ".")
     if cf.get("top_estimated"):
         a(f"\nTop estimated misses, ranked by NET ({cf.get('net_basis')}):")
         for x in cf["top_estimated"]:
             a(f"- {x['event']} [{x['class']}: {x['reason']}] pool {usd0(x['pool'], False)}/day, est "
               f"{usd(x['est'], False)} -> adj {usd(x['est_adj'], False)} -> net {usd(x.get('est_net'), False)} "
-              f"({x.get('family')}, tax {x.get('tax')}), {x['n_est']}/{x['n']} mkts read - {x['title']}{_stop_txt(x)}")
+              f"({x.get('family')}, tax {x.get('tax')}), {x['n_est']}/{x['n']} mkts read - {x['title']}"
+              f"{_ends_txt(x, as_of)}{_stop_txt(x)}")
     if cf.get("top_unestimated_pool"):
         a("\nBiggest pools the gap scan left unread (with who measures them instead):")
         for x in cf["top_unestimated_pool"]:
             a(f"- {x['event']} [{x['class']}: {x['reason']}; {x.get('measured_by') or '?'}] pool "
-              f"{usd0(x['pool'], False)}/day, {x['n']} mkts - {x['title']}{_stop_txt(x)}")
+              f"{usd0(x['pool'], False)}/day, {x['n']} mkts - {x['title']}{_ends_txt(x, as_of)}{_stop_txt(x)}")
     if cf.get("not_enrolled_top"):
-        a(f"\nNot-enrolled series (imm_unquoted calls {cf.get('not_enrolled_calls')}):")
+        if pm.get("ranked_by") == "x1_90d":
+            a(f"\nNot-enrolled series (imm_unquoted calls {cf.get('not_enrolled_calls')}), ranked by x1 over the NEXT "
+              f"90 DAYS (12/05): 'x1 now' is the scan's $/day for us at x1 on today's pool; 'x1 90d' is x1 now times "
+              f"the series' listed pool over the next 90 days -- what pays now until it ends, then its average over "
+              f"its days since its first program, 30 to 90 -- over what pays it now, both from its program: line "
+              f"(which prints the ratio; 'x1 avg' takes the average alone). All MODELLED. "
+              f"Step 5's $5/day bar is on x1 90d. The top {NOT_ENROLLED_TOP_AVG} by x1 90d, plus the top "
+              f"{NOT_ENROLLED_TOP_NOW} by x1 now; {pm.get('flagged')} of the {pm.get('series')} series scanned are "
+              f"SHORT-LIVED (nothing pays now; what pays ends within 48h and nothing says it re-lists -- new, or "
+              f"paid on under half its days; or today's pool is a short boost: the next 90 days come to under half "
+              f"of it):")
+        else:
+            a(f"\nNot-enrolled series (imm_unquoted calls {cf.get('not_enrolled_calls')}), ranked by x1 on TODAY's "
+              f"pool -- each series' program life is unknown this run ({pm.get('error') or 'not read'}), so no x1 "
+              f"here is a $/day to enrol on:")
         for x in cf["not_enrolled_top"]:
-            a(f"- {x['series']} ({x.get('fam')}): pool {usd0(x.get('pool'), False)}/day, x1 {x.get('x1')} x3 {x.get('x3')} "
-              f"$/day, call {x.get('call')} - {x.get('why')}{_stop_txt(x)}")
+            title = f' "{x["title"]}"' if x.get("title") else ""
+            avg = (f"avg {usd(x['x1_avg'], False)}" if x.get("x1_avg") is not None
+                   else "no history to average")          # a program only the hourly scan has seen
+            fwd = f", x1 90d {usd(x['x1_90d'], False)}/day ({avg})" if x.get("x1_90d") is not None else ""
+            why_in = " [listed for x1 now]" if x.get("listed_for") == "x1 now" else ""
+            a(f"- {x['series']}{title} ({x.get('fam')}): pool {usd0(x.get('pool'), False)}/day, x1 now {x.get('x1')} "
+              f"x3 {x.get('x3')} $/day{fwd}, call {x.get('call')} - {x.get('why')}{why_in}{_stop_txt(x)}")
+            if x.get("life_txt"):
+                a(f"  - program: {x['life_txt']}")
+            elif x.get("end"):
+                a(f"  - program:{_ends_txt({'end': x['end']}, as_of)} (its history is unknown)")
+            if x.get("life_flags"):
+                a(f"  - SHORT-LIVED: {'; '.join(x['life_flags'])}")
     if cf.get("config_gaps"):
         a("\nConfig gaps (standing down, fail closed):")
         for x in cf["config_gaps"]:
@@ -12500,14 +12676,48 @@ def sec_ideas(day: date) -> dict:
                                    "first_seen": it.get("first_seen")})
     except Exception:  # noqa: BLE001 -- the ledger section reports a bad ledger itself
         pass
-    return {"ideas": slim(res.get("ideas")), "vetoed": slim(res.get("vetoed")), "enroll": slim(res.get("enroll")),
-            "near": slim(res.get("near")), "untested": res.get("untested") or [], "reads": res.get("reads") or {},
-            "stops": res.get("stops") or {}, "pickoffs": res.get("pickoffs") or {},
-            "series_scored": res.get("series_scored"), "blocks_tested": res.get("blocks_tested"),
-            "quiet_moved": res.get("quiet_moved"), "tax_cut": res.get("tax_cut"),
-            "with_p": res.get("with_p"), "inputs": res.get("inputs") or {}, "bar": res.get("bar") or {},
-            "lines": imm_ideas.summary_lines(res), "open_ideas": open_ideas,
-            "quoted": res.get("quoted") or {}, "hourly": hourly}
+    out = {"ideas": slim(res.get("ideas")), "vetoed": slim(res.get("vetoed")), "enroll": slim(res.get("enroll")),
+           "near": slim(res.get("near")), "untested": res.get("untested") or [], "reads": res.get("reads") or {},
+           "stops": res.get("stops") or {}, "pickoffs": res.get("pickoffs") or {},
+           "series_scored": res.get("series_scored"), "blocks_tested": res.get("blocks_tested"),
+           "quiet_moved": res.get("quiet_moved"), "tax_cut": res.get("tax_cut"),
+           "with_p": res.get("with_p"), "inputs": res.get("inputs") or {}, "bar": res.get("bar") or {},
+           "lines": imm_ideas.summary_lines(res), "open_ideas": open_ideas,
+           "quoted": res.get("quoted") or {}, "hourly": hourly}
+    try:
+        out["program_life"] = attach_idea_life(out)
+    except Exception as ex:                      # a report column, never a crash
+        out["program_life"] = {"error": f"{type(ex).__name__}: {ex}"}
+    return out
+
+
+def attach_idea_life(idx: dict, now_ts: Optional[float] = None) -> dict:
+    """Section 15's rows with their series' program life (12/05; see
+    attach_program_life): "life", a cell -- when what pays the series now ends
+    (ET and UTC) and its last 90 days of programs, MODELLED, led by SHORT-LIVED
+    when imm_program_life.reasons finds one -- and Kalshi's series title from the
+    not-enrolled scan where the row has none. A block's windows already stop at
+    the program's end; this says whether the series comes back. Returns the meta."""
+    import imm_program_life as pl
+    now_ts = time.time() if now_ts is None else now_ts
+    lists = [idx.get(k) or [] for k in ("ideas", "vetoed", "enroll", "near")]
+    want = [s for s in dict.fromkeys(sc.get("series") for lst in lists for sc in lst) if s]
+    if not want:
+        return {"as_of": now_ts, "series": 0}
+    lives, meta = program_lives(want, now_ts)
+    scan = scan_programs()
+    for lst in lists:
+        for sc in lst:
+            sn = scan.get(sc.get("series")) or {}
+            if not sc.get("title") and sn.get("title"):
+                sc["title"] = sn["title"]
+            if lives:
+                life = pl.with_scan(lives.get(sc.get("series")), sc.get("pool") or sn.get("pool"),
+                                    sc.get("period_end") or sn.get("end"), now_ts)
+                sc["life_flags"] = pl.reasons(life, now_ts)
+                sc["life"] = ("SHORT-LIVED: " if sc["life_flags"] else "") + pl.short(life, now_ts)
+    meta["series"] = len(want)
+    return meta
 
 
 def render_ideas(idx: dict, a) -> None:
@@ -12544,15 +12754,25 @@ def render_ideas(idx: dict, a) -> None:
           + (f"; lookups failed: {'; '.join(st.get('errors') or [])}" if st.get("errors") else "")
           + "). A stopped block is a re-open question: name the stop and its date in the ask.")
 
+    pm = idx.get("program_life") or {}
+    if pm.get("series"):
+        a("Program (12/05): when what pays each series now ends (ET and UTC), its programs over the last 90 days "
+          "and its listed pool over the next 90 (what pays now, then its average), from reward_programs.json plus "
+          "the hourly scans, MODELLED; SHORT-LIVED = nothing pays it now, what pays ends within 48h and nothing says "
+          "it re-lists, or today's pool is a short boost (the next 90 days under half of it). Windows left already "
+          "stop at the program's end; "
+          "this says whether the series comes back" + (f". UNKNOWN this run: {pm['error']}" if pm.get("error")
+                                                         else "") + ".")
     import imm_ideas
 
     def tbl(title, xs, last):
         if not xs:
             return
         a(f"\n{title}:")
-        a(f"| series | block ET | kept/window | net/window (tape) | windows left | rewards | trading | family (tax) | "
-          f"worst c/ct | settled c/ct | events | jumps in/rest (x) | q | scan call | stopped | {last} |")
-        a("|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---|---:|---|---|---|")
+        a(f"| series | title | block ET | kept/window | net/window (tape) | windows left | rewards | trading | "
+          f"family (tax) | worst c/ct | settled c/ct | events | jumps in/rest (x) | q | scan call | stopped | "
+          f"program (MODELLED) | {last} |")
+        a("|---|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---|---:|---|---|---|---|")
         for sc in xs:
             mk = sc.get("markout") or {}
             j = sc.get("jumps") or {}
@@ -12573,13 +12793,13 @@ def render_ideas(idx: dict, a) -> None:
             kept_txt = "" if kept is None else f"{_f(kept):+.2f}" + (" (tax)" if sc.get("kept_basis") == "tax" else "")
             tx = sc.get("tax")
             fam = _cell(sc.get("family") or sc.get("fam") or "", 30) + ("" if tx is None else f" ({tx})")
-            a(f"| {sc.get('series')} | {sc.get('block')} | {kept_txt} | "
+            a(f"| {sc.get('series')} | {_cell(sc.get('title') or '', 50)} | {sc.get('block')} | {kept_txt} | "
               f"{_f(sc.get('net')):+.2f} | {sc.get('windows_left')} | "
               f"{_f(sc.get('prize')):.2f} | {_f(sc.get('trading')):+.2f} | {fam} | "
               f"{mk.get('worst')} | {mk.get('settled')} | "
               f"{sc.get('events')}{' THIN' if sc.get('thin') else ''} | {jx} | "
               f"{sc.get('q')} | {_cell(sc.get('not_enrolled_call') or '', 90)} | {_cell(sc.get('stop') or '', 160)} | "
-              f"{_cell(tail, 220)} |")
+              f"{_cell(sc.get('life') or 'unknown', 140)} | {_cell(tail, 220)} |")
 
     tbl("Passing, not vetoed", idx.get("ideas"), "our own record")
     tbl("Vetoed (they pass the bar, but)", idx.get("vetoed"), "veto")
@@ -13403,9 +13623,19 @@ def sink_checks(text: str, cache: Optional[dict] = None) -> List[dict]:
 #                (imm_ideas.stop_facts: its block pattern, exclusion list, a live source,
 #                Jack's dated word in git, its code notes);
 # named-event:S  a plan on the NAMED_EVENTS table for S whose rows are missing, or all
-#                stop within NAMED_EVENT_SOON_H hours.
+#                stop within NAMED_EVENT_SOON_H hours;
+# program-ends:S (12/05; the 12/04 review asked a yes for KXUSISMSERV at "+$18/day" off a
+#                $300 listing boost ending 12/06 05:00Z, its 2nd program since 10/05) a
+#                plan that puts S in (adds, enrols, re-opens, unblocks) when nothing pays S
+#                now, everything paying it ends within imm_program_life.SOON_H hours and
+#                nothing says it re-lists (new, or paid on under RECUR_SHARE of its days),
+#                today's pool is a short boost (the next 90 days' pool, what pays now then
+#                the series' average, under BOOST_RATIO of today's), or no program of it is
+#                on record (reward_programs.json plus the hourly scans; no file, no check).
 _TICKER_RX = re.compile(r"(?<![A-Za-z0-9_])(KX[A-Z0-9]{2,})(?![a-z0-9_])")
 _ENROL_WORDS = re.compile(r"extra_allow|allow ?list|enrol|re-?open|unblock|start quoting|quote it\b", re.I)
+# program-ends: only a plan that puts a series in ("Remove KXA from extra_allow_series.json" is not one)
+_ADD_WORDS = re.compile(r"\badd(s|ed|ing)?\b|(?<!un)(?<!un-)enrol|re-?open|unblock|start quoting|quote it\b", re.I)
 _NAMED_WORDS = re.compile(r"NAMED_EVENTS|named[- ]events?\b", re.I)
 _NAMED_ROW_RX = re.compile(r'"(KX[A-Z0-9][A-Z0-9.\-]*)"\s*:\s*\(\s*([0-9.]+)\s*,\s*datetime\(\s*(\d{4})\s*,\s*(\d{1,2})'
                            r'\s*,\s*(\d{1,2})(?:\s*,\s*(\d{1,2}))?(?:\s*,\s*(\d{1,2}))?')
@@ -13454,6 +13684,12 @@ def target_checks(text: str, cache: Optional[dict] = None, now: Optional[datetim
             if line:
                 out.append({"id": f"stopped:{s}", "msg": f"{s} was stopped -- {line}. The plan would re-open it: "
                             "say what changed since (and quote the stop), or drop it"})
+        if _ADD_WORDS.search(text):          # not a plan that takes a series out
+            try:
+                out += program_end_checks(series, cache, now)
+            except Exception as ex:          # noqa: BLE001 -- its own line; the other checks stand
+                out.append({"id": "program-ends:error", "msg": f"the program-ends check failed ({type(ex).__name__}: "
+                            f"{ex}): price the plan over the program's life by hand"})
     if named:
         if "named" not in cache:
             src, _err = imm_ideas._bot_src(BOT_FILE if os.path.isabs(BOT_FILE) else os.path.join(LIVE_REPO, BOT_FILE))
@@ -13478,6 +13714,33 @@ def target_checks(text: str, cache: Optional[dict] = None, now: Optional[datetim
                 out.append({"id": f"named-event:{s}", "msg": f"{s}'s named row{'s' if len(rows) > 1 else ''} "
                             f"{desc}, within {NAMED_EVENT_SOON_H:g} h: after that the table quotes nothing of "
                             f"{s}{blocked}. Check what the plan would still change"})
+    return out
+
+
+def program_end_checks(series: List[str], cache: dict, now: datetime) -> List[dict]:
+    """program-ends:S for an enrolment plan's series (see above). The lives load
+    once a plan's new series (the file runs ~34 MB); a missing or unreadable
+    file checks nothing, as unknown is not "no program"."""
+    import imm_program_life as pl
+    now_ts = now.timestamp()
+    todo = [s for s in series if ("life", s) not in cache]
+    if todo:
+        lives, meta = program_lives(todo, now_ts)
+        if meta.get("error"):
+            lives = {}
+        elif "scan" not in cache:
+            cache["scan"] = scan_programs()
+        for s in todo:
+            sc = (cache.get("scan") or {}).get(s) or {}
+            cache[("life", s)] = pl.with_scan(lives[s], sc.get("pool"), sc.get("end"), now_ts) if s in lives else None
+    out = []
+    for s in series:
+        life = cache.get(("life", s))
+        if life is None:
+            continue
+        msg = pl.check(s, life, now_ts, title=((cache.get("scan") or {}).get(s) or {}).get("title") or "")
+        if msg:
+            out.append({"id": f"program-ends:{s}", "msg": msg})
     return out
 
 

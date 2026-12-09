@@ -9,6 +9,7 @@ import os
 import pickle
 import shutil
 import tempfile
+import time
 import unittest
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -2670,7 +2671,9 @@ class IdeasTests(Base):
         with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
             md = fh.read()
         self.assertIn("## 15. Trading ideas", md)
-        self.assertIn("| KXGOOD | 00-07 |", md)
+        self.assertIn("| KXGOOD | Good | 00-07 |", md)                  # the series' Kalshi title beside it (12/05)
+        self.assertEqual(idx["program_life"]["error"], "reward_programs.json missing")
+        self.assertIn("| unknown |", md)                                 # no program file: the column says so
         # off by switch
         with mock.patch.dict(os.environ, {"IMM_REVIEW_IDEAS": "0"}):
             self.assertNotIn("ideas", rv.collect(DAY, bootstrap_days=0, only=["ideas"]))
@@ -2772,7 +2775,8 @@ class IdeasTests(Base):
         self.assertTrue(rows["KXGOOD"].endswith("| never quoted; pick-offs 3d 0, m5 7d +1.50c on 200 cts |"))
         self.assertTrue(rows["KXHOT"].endswith("| picked off in our own book: 5 pick-offs in 3 ET days and today "
                                                "(toxic-halts sink); pick-offs 3d 5, m5 7d -30.00c on 80 cts |"))
-        self.assertTrue(rows["KXOLD"].endswith("|  | never quoted |"), rows["KXOLD"])   # no stop, no numbers
+        # no stop, no numbers; the program (MODELLED) cell sits between (unknown: not read here)
+        self.assertTrue(rows["KXOLD"].endswith("|  | unknown | never quoted |"), rows["KXOLD"])
 
 
 
@@ -4732,6 +4736,243 @@ class TargetCheckTests(Base):
         self.assertIn("live source (Ornn)", cf["whole_day"]["top"][0]["stop"])
         self.assertIn("STOPPED BY THE BOT OR JACK", rv._stop_txt(cf["top_estimated"][0]))
         self.assertEqual(rv._stop_txt(cf["top_estimated"][1]), "")
+
+
+PL_NOW = datetime(2026, 12, 5, 9, 30, tzinfo=timezone.utc).timestamp()      # 04:30 ET 12/05, the 12/04 review
+PL_END = datetime(2026, 12, 6, 5, 0, tzinfo=timezone.utc).timestamp()       # the ISM boost's end, 12-06 00:00 ET
+
+
+def _programs_1205(shift: float = 0.0) -> dict:
+    """reward_programs.json for the 12/05 cases as the live file held them (ISM's and South Africa's
+    records as written, to the second; OpenAI's ladder simplified), moved by `shift` seconds."""
+    iso = lambda t: datetime.fromtimestamp(t + shift, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ts = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+
+    def rec(periods, reward):
+        ps = [[iso(ts(a) if isinstance(a, str) else a), iso(ts(b) if isinstance(b, str) else b), False]
+              for a, b in periods]
+        return {"start": ps[0][0], "end": ps[-1][1], "paid": False, "reward": reward, "periods": ps}
+
+    out = {}
+    for i in range(15):          # ISM services: a $300 listing boost, after one $1,500 October program
+        out[f"KXUSISMSERV-27JAN07-T5{i:02d}"] = rec([("2026-12-04T18:01:19Z", "2026-12-06T05:00:00Z")], 200000)
+        out[f"KXUSISMSERV-26NOV04-T5{i:02d}"] = rec([("2026-10-05T16:02:27.76729Z", "2026-10-11T03:59:59.999999Z")],
+                                                   1000000)
+    for i in range(10):          # South Africa's trade balance: its 2nd program since 9/30
+        out[f"KXSATRADEBAL-26DEC31-T{i}"] = rec([("2026-12-01T20:00:52Z", "2026-12-06T05:00:00Z")], 800000)
+        out[f"KXSATRADEBAL-26OCT30-T{i}"] = rec([("2026-09-30T17:02:12.98372Z", "2026-10-04T03:59:59.999999Z")],
+                                                600000)
+    weeks = [(PL_END + 3 * 86400 - (k + 1) * 7 * 86400, PL_END + 3 * 86400 - k * 7 * 86400) for k in reversed(range(10))]
+    for m in ("27FEB01", "27APR01"):   # OpenAI's agent ladder, simplified: a program every week since 9/30
+        out[f"KXOAIPERSONALAGENT-27JAN01-{m}"] = rec(weeks, 950000)
+    return out
+
+
+def _unquoted_1205(shift: float = 0.0) -> list:
+    """The not-enrolled scan's rows for the same series (12/05's pools and x1)."""
+    return [{"series": "KXUSISMSERV", "title": "United States ISM Services PMI", "fam": "Econ & rates",
+             "pool": 205.84, "x1": 30.28, "x3": 67.04, "call": "ADD", "why": "monthly public data, makers +19.4c/ct",
+             "end": PL_END + shift, "frequency": "monthly", "reason": "not in allowlist"},
+            {"series": "KXSATRADEBAL", "title": "South Africa Trade Balance", "fam": "Econ & rates",
+             "pool": 182.88, "x1": 7.46, "x3": 19.04, "call": "ADD WITH CARE", "why": "public data, thin tape",
+             "end": PL_END + shift, "frequency": "monthly", "reason": "not in allowlist"},
+            {"series": "KXOAIPERSONALAGENT", "title": "OpenAI personal agent", "fam": "Tech", "pool": 27.14,
+             "x1": 6.2, "x3": 15.0, "call": "ADD", "why": "weekly, makers held up", "end": PL_END + 3 * 86400 + shift,
+             "frequency": "weekly", "reason": "not in allowlist"}]
+
+
+class ProgramLifeTests(Base):
+    """12/05 (Jack: "Do this task here", on "Review: price enrolment ideas over the program's
+    life"). The 12/04 review asked a yes for KXUSISMSERV at "+$18/day" off a $300 listing
+    boost ending 12/06 05:00Z, its 2nd program since 10/05; the 12/01 review called
+    KXSATRADEBAL "Saudi" (it is South Africa). The scans price today's pool only."""
+
+    def seed(self, shift: float = 0.0, programs: bool = True):
+        if programs:
+            self.write("reward_programs.json", json.dumps(_programs_1205(shift)))
+        with open(os.path.join(rv.CACHE_DIR, "api_unquoted.pkl"), "wb") as fh:
+            pickle.dump({"at": PL_NOW + shift, "val": {"rows": _unquoted_1205(shift), "ctx": {"calls": {"ADD": 2}}}}, fh)
+        return _unquoted_1205(shift)
+
+    def md(self, cf):
+        return rv.render_evidence({"day": DAY.isoformat(), "window_et": ["a", "b"], "generated": 0,
+                                   "counterfactual": cf})
+
+    def test_the_not_enrolled_list_ranks_by_x1_over_the_next_90_days(self):
+        rows = self.seed()
+        cf = {}
+        cf["program_life"] = meta = rv.attach_program_life(cf, [], rows, now_ts=PL_NOW)
+        top = cf["not_enrolled_top"]
+        self.assertEqual([x["series"] for x in top], ["KXOAIPERSONALAGENT", "KXUSISMSERV", "KXSATRADEBAL"])
+        self.assertEqual((meta["ranked_by"], meta["series"], meta["flagged"]), ("x1_90d", 3, 2))
+        oai, ism, sa = top
+        self.assertEqual((oai["x1_90d"], oai["x1_avg"], oai["life_flags"]), (6.2, 6.2, []))   # pays every day
+        self.assertEqual((ism["x1_90d"], ism["x1_avg"]), (4.19, 3.96))         # $30.28/day today, under the bar
+        self.assertEqual(sa["x1_90d"], 0.84)                                   # $7.46/day today
+        self.assertAlmostEqual(ism["x1_left"], 30.28 * 19.5 / 24, delta=0.05)
+        self.assertEqual(len(ism["life_flags"]), 2)                            # ends in 20h, paid 10%; a boost
+        self.assertEqual(ism["life"]["history"]["programs"], 2)
+        md = self.md(cf)
+        self.assertIn('- KXSATRADEBAL "South Africa Trade Balance" (Econ & rates): pool $183/day, x1 now 7.46', md)
+        self.assertNotIn("Saudi", md)
+        self.assertIn("ranked by x1 over the NEXT 90 DAYS (12/05)", md)
+        self.assertIn("Step 5's $5/day bar is on x1 90d", md)
+        self.assertIn("x1 now 30.28 x3 67.04 $/day, x1 90d $4.19/day (avg $3.96), call ADD", md)
+        self.assertIn("  - program: pays $206/day now until 12-06 00:00 ET (12-06 05:00Z), 20h left", md)
+        self.assertIn("  - SHORT-LIVED: everything paying it now ends by 12-06 00:00 ET (12-06 05:00Z), 20h from now, "
+                      "and it paid on only 10% of its last 61 days; today's $206/day is a short boost (~$28.51/day "
+                      "over the next 90 days)", md)
+        self.assertIn("Program life (12/05)", md)
+        self.assertLess(md.index("KXOAIPERSONALAGENT \"OpenAI"), md.index("KXUSISMSERV \"United"))
+
+    def test_a_boost_with_the_top_x1_today_still_shows_beside_its_90_days(self):
+        rows = self.seed()
+        cf = {}
+        with mock.patch.object(rv, "NOT_ENROLLED_TOP_AVG", 1), mock.patch.object(rv, "NOT_ENROLLED_TOP_NOW", 1):
+            cf["program_life"] = rv.attach_program_life(cf, [], rows, now_ts=PL_NOW)
+        self.assertEqual([(x["series"], x["listed_for"]) for x in cf["not_enrolled_top"]],
+                         [("KXOAIPERSONALAGENT", "x1 90d"), ("KXUSISMSERV", "x1 now")])
+        self.assertIn("[listed for x1 now]", self.md(cf))
+
+    def test_no_program_file_ranks_by_today_and_says_life_is_unknown(self):
+        rows = self.seed(programs=False)
+        cf = {}
+        cf["program_life"] = meta = rv.attach_program_life(cf, [], rows, now_ts=PL_NOW)
+        self.assertEqual((meta["error"], meta["ranked_by"]), ("reward_programs.json missing", "x1"))
+        self.assertEqual([x["series"] for x in cf["not_enrolled_top"]],
+                         ["KXUSISMSERV", "KXSATRADEBAL", "KXOAIPERSONALAGENT"])
+        self.assertNotIn("life_txt", cf["not_enrolled_top"][0])
+        md = self.md(cf)
+        self.assertIn("ranked by x1 on TODAY's pool -- each series' program life is unknown this run "
+                      "(reward_programs.json missing)", md)
+        self.assertIn("  - program: [ends 12-06 00:00 ET (12-06 05:00Z), 20h left] (its history is unknown)", md)
+        self.assertIn("UNKNOWN this run: reward_programs.json missing", md)
+        # an unreadable file is the same: unknown, never "no program"
+        self.write("reward_programs.json", "[]")
+        meta = rv.attach_program_life({}, [], rows, now_ts=PL_NOW)
+        self.assertEqual(meta["error"], "reward_programs.json is not a JSON object")
+
+    def test_the_gap_lines_carry_their_end_and_the_series_history(self):
+        self.seed()
+        cf = {"top_estimated": [{"event": "KXUSISMSERV-27JAN07", "series": "KXUSISMSERV", "reason": "not in allowlist",
+                                 "class": "not enrolled", "pool": 205.84, "est": 30.0, "est_adj": 21.6, "est_net": 18.0,
+                                 "family": "Econ", "tax": 0.17, "n": 15, "n_est": 15, "title": "ISM services",
+                                 "end": PL_END - 1800}],
+              "top_unestimated_pool": [{"event": "KXNEW-1", "series": "KXNEW", "reason": "not in allowlist",
+                                        "class": "not enrolled", "pool": 40.0, "n": 2, "title": "new", "end": None}]}
+        cf["program_life"] = rv.attach_program_life(cf, [], None, now_ts=PL_NOW)
+        self.assertNotIn("not_enrolled_top", cf)                              # no not-enrolled scan: no list
+        self.assertTrue(cf["top_estimated"][0]["series_programs"].startswith("61d: 2 progs, 10% paid, $"))
+        self.assertEqual(cf["top_unestimated_pool"][0]["series_programs"], "none on record")
+        md = self.md(cf)
+        self.assertIn("15/15 mkts read - ISM services [ends 12-05 23:30 ET (12-06 04:30Z), 19h left; series' programs "
+                      "61d: 2 progs, 10% paid, $", md)
+        self.assertIn("2 mkts - new [series' programs none on record]", md)
+
+    def test_a_program_listed_since_the_file_was_written_comes_from_the_scan(self):
+        rows = self.seed()
+        rows.append({"series": "KXNEWBOOST", "title": "A new boost", "fam": "Other", "pool": 100.0, "x1": 9.0,
+                     "x3": 20.0, "call": "ADD", "why": "w", "end": PL_NOW + 30 * 3600})
+        cf = {}
+        cf["program_life"] = rv.attach_program_life(cf, [], rows, now_ts=PL_NOW)
+        new = next(x for x in cf["not_enrolled_top"] if x["series"] == "KXNEWBOOST")
+        self.assertTrue(new["life"]["now"]["from_scan"])
+        self.assertIn("(from the hourly scan: listed after reward_programs.json was written)", new["life_txt"])
+        self.assertTrue(new["life_flags"][0].startswith("everything paying it now ends by"))
+        self.assertNotIn("x1_avg", new)                                       # no history to average
+        self.assertEqual(new["x1_90d"], 0.13)                                 # $9/day for 30h, then nothing known
+        self.assertIn("x1 now 9.0 x3 20.0 $/day, x1 90d $0.13/day (no history to average), call ADD", self.md(cf))
+
+    def test_the_counterfactual_section_carries_it(self):
+        shift = time.time() - PL_NOW                                          # the cases, moved to now
+        self.seed(shift)
+        with open(os.path.join(rv.CACHE_DIR, "api_gaps.pkl"), "wb") as fh:
+            pickle.dump({"at": 1.0, "val": {"rows": [
+                {"event": "KXUSISMSERV-27JAN07", "series": "KXUSISMSERV", "pool": 205.84, "est": 30.0, "n": 15,
+                 "n_est": 15, "reason": "not in allowlist", "title": "ISM services", "end": PL_END + shift}],
+                "ctx": {"programs": 1}}}, fh)
+        cf = rv.sec_counterfactual(DAY)
+        self.assertEqual(cf["program_life"]["ranked_by"], "x1_90d")
+        self.assertEqual(cf["not_enrolled_top"][0]["series"], "KXOAIPERSONALAGENT")
+        self.assertTrue(cf["top_estimated"][0]["series_programs"].startswith("61d: 2 progs"))
+        json.dumps(cf)                                                        # evidence.json keeps it
+        md = self.md(cf)
+        self.assertIn('KXUSISMSERV "United States ISM Services PMI"', md)
+        self.assertIn("SHORT-LIVED", md)
+
+    def test_ideas_rows_carry_the_title_and_the_program(self):
+        self.seed()
+        idx = {"enroll": [{"series": "KXUSISMSERV", "title": "", "block": "all day", "pool": 205.84,
+                           "period_end": datetime.fromtimestamp(PL_END, timezone.utc).isoformat()}],
+               "ideas": [{"series": "KXOAIPERSONALAGENT", "title": "OpenAI personal agent", "block": "00-07",
+                          "pool": 27.14}]}
+        meta = rv.attach_idea_life(idx, now_ts=PL_NOW)
+        self.assertEqual(meta["series"], 2)
+        ism = idx["enroll"][0]
+        self.assertEqual(ism["title"], "United States ISM Services PMI")       # from the not-enrolled scan
+        self.assertTrue(ism["life"].startswith("SHORT-LIVED: to 12-06 00:00 ET (12-06 05:00Z), 20h; 61d: 2 progs"))
+        self.assertEqual(idx["ideas"][0]["life_flags"], [])
+        idx["program_life"] = meta
+        out = []
+        rv.render_ideas(idx, out.append)
+        md = "\n".join(out)
+        self.assertIn("| series | title | block ET |", md)
+        self.assertIn("| program (MODELLED) |", md)
+        self.assertIn("| KXUSISMSERV | United States ISM Services PMI | all day |", md)
+        self.assertIn("| SHORT-LIVED: to 12-06 00:00 ET (12-06 05:00Z), 20h; 61d: 2 progs", md)
+        self.assertIn("Program (12/05):", md)
+        self.assertEqual(rv.attach_idea_life({}, now_ts=PL_NOW), {"as_of": PL_NOW, "series": 0})
+
+    def test_the_plan_check_prices_an_enrolment_over_the_program_life(self):
+        self.seed()
+        now = datetime.fromtimestamp(PL_NOW, timezone.utc)
+        ids = lambda t: [c["id"] for c in rv.target_checks(t, {}, now)]
+        checks = rv.target_checks("Add KXUSISMSERV to extra_allow_series.json at x1", {}, now)
+        self.assertEqual([c["id"] for c in checks], ["program-ends:KXUSISMSERV"])
+        msg = checks[0]["msg"]
+        self.assertEqual(msg, "KXUSISMSERV (United States ISM Services PMI): everything paying it now ends by 12-06 "
+                              "00:00 ET (12-06 05:00Z), 20h from now, and it paid on only 10% of its last 61 days; "
+                              "today's $206/day is a short boost (~$28.51/day over the next 90 days). Price the plan "
+                              "on the next 90 days -- ~$28.51/day of listed pool: what pays now until it ends, then its "
+                              "61-day average of $26.89/day -- not today's $/day, or say why it will keep paying")
+        self.assertEqual(ids("Add KXOAIPERSONALAGENT to extra_allow_series.json at x1"), [])   # pays every day
+        self.assertEqual(ids("Enrol KXSATRADEBAL at x1 with a release pause"), ["program-ends:KXSATRADEBAL"])
+        self.assertEqual(ids("Remove KXUSISMSERV from extra_allow_series.json"), [])           # takes it out
+        self.assertEqual(ids("Add KXNOSUCH to extra_allow_series.json"), ["program-ends:KXNOSUCH"])
+        self.assertEqual(ids("Size KXUSISMSERV down by half"), [])                             # not an enrolment
+        # two days on the boost has ended: nothing pays it now, and it is still flagged
+        later = datetime.fromtimestamp(PL_NOW + 2 * 86400, timezone.utc)
+        self.assertEqual([c["id"] for c in rv.target_checks("Add KXUSISMSERV to extra_allow_series.json", {}, later)],
+                         ["program-ends:KXUSISMSERV"])
+
+    def test_a_failure_is_its_own_line_and_never_takes_the_rest(self):
+        self.seed()
+        now = datetime.fromtimestamp(PL_NOW, timezone.utc)
+        with mock.patch.object(rv, "program_end_checks", side_effect=RuntimeError("boom")):
+            checks = rv.target_checks("Add KXUSISMSERV to extra_allow_series.json", {}, now)
+        self.assertEqual([c["id"] for c in checks], ["program-ends:error"])
+        self.assertIn("(RuntimeError: boom)", checks[0]["msg"])
+        with open(os.path.join(rv.CACHE_DIR, "api_gaps.pkl"), "wb") as fh:
+            pickle.dump({"at": 1.0, "val": {"rows": [], "ctx": {}}}, fh)
+        with mock.patch.object(rv, "attach_program_life", side_effect=RuntimeError("boom")):
+            cf = rv.sec_counterfactual(DAY)                                   # the section stands
+        self.assertEqual(cf["program_life"], {"error": "RuntimeError: boom", "ranked_by": "x1"})
+        self.assertEqual([x["series"] for x in cf["not_enrolled_top"]],
+                         ["KXUSISMSERV", "KXSATRADEBAL", "KXOAIPERSONALAGENT"])   # today's x1, as before 12/05
+        self.assertNotIn("life_txt", cf["not_enrolled_top"][0])
+        self.assertIn("ranked by x1 on TODAY's pool -- each series' program life is unknown this run "
+                      "(RuntimeError: boom)", self.md(cf))
+
+    def test_no_program_file_no_check_and_checks_ok_answers_it(self):
+        self.seed(programs=False)
+        now = datetime.fromtimestamp(PL_NOW, timezone.utc)
+        self.assertEqual(rv.target_checks("Add KXUSISMSERV to extra_allow_series.json", {}, now), [])
+        shift = time.time() - PL_NOW                                          # plan_checks runs at the clock's now
+        self.seed(shift)
+        f = {"fingerprint": "missed:ism", "plan": {"change": "Add KXUSISMSERV to extra_allow_series.json at x1"}}
+        self.assertEqual([c["id"] for c in rv.plan_checks({"findings": [f]})], ["program-ends:KXUSISMSERV"])
+        f["plan"]["checks_ok"] = {"program-ends:KXUSISMSERV": "the January print lists its own program"}
+        self.assertEqual(rv.plan_checks({"findings": [f]}), [])
 
 
 class PlanCheckTests(Base):
