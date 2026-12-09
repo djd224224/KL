@@ -117,7 +117,8 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="memguard_test_")
         for p in (mock.patch.object(M, "OUT_DIR", self.tmp),
                   mock.patch.object(M, "_read_field", no_reads),
-                  mock.patch.dict(os.environ, {"MEMGUARD_KEEP_DAYS": ""})):
+                  mock.patch.object(M, "IMM_STATUS", os.path.join(self.tmp, "no_status.json")),
+                  mock.patch.dict(os.environ, {"MEMGUARD_KEEP_DAYS": "", "MEMGUARD_HURT_MIN": ""})):
             p.start()
             self.addCleanup(p.stop)
 
@@ -148,6 +149,13 @@ class TestThePlanAsStated(unittest.TestCase):
         self.assertEqual(M.ELIGIBLE, ("session",))
         self.assertIn("incentive_mm.py", M.NEVER_TOUCH)
         self.assertIn("memguard.py", M.NEVER_TOUCH)
+
+    def test_the_bot_hurt_email_as_recommended(self):
+        # Jack 2026-12-09 "do 1" (R-261208-01 as recommended): email when the bot is hurt
+        # -- its heartbeat 5+ min old while free RAM is under the trigger -- at most one an
+        # hour, naming the Claude sessions; it acts on nothing
+        self.assertEqual((M.HURT_MIN, M.HURT_EVERY_MIN), (5.0, 60))
+        self.assertTrue(M.IMM_STATUS.endswith(os.path.join("incentive-mm", "status_incentive_mm.json")))
 
 
 class TestScriptOf(unittest.TestCase):
@@ -342,6 +350,138 @@ class TestWatchMode(Base):
         self.assertEqual(M.load_state()["watch_since"], "2026-12-07T03:00:00Z")
         _, _, mail = self.run1(box(), free=3000, now=T0 + timedelta(days=7))
         self.assertEqual(len(mail.sent), 1)
+
+
+def hb_at(dt):
+    """A heartbeat reader: the IMM's last heartbeat at `dt`."""
+    return lambda: dt.timestamp()
+
+
+def sessions(*sizes):
+    """Claude Code session processes (claude.exe under \\claude-code\\) of these sizes."""
+    return [P(170000 + i, 164632, "claude.exe", ct=T0.timestamp() - 3600 * (i + 1), priv=mb, exe=SESS)
+            for i, mb in enumerate(sizes)]
+
+
+class TestBotHurt(Base):
+    def hurt(self, mail):
+        return [(s, b) for s, b in mail.sent if s.startswith("IMM stalled")]
+
+    def test_a_stalled_imm_with_ram_short_emails_once_naming_the_sessions(self):
+        t = box(*sessions(700, 650, 600), py(500, 160192, "replay.py", 1500))
+        quiet = T0 - timedelta(minutes=7)
+        row, act, mail = self.run1(t, free=300, heartbeat=hb_at(quiet))
+        self.assertEqual(row["imm_stall_s"], 420.0)
+        self.assertEqual(row["claude"], [6, 1980])        # 3 app/session in box() + 3 sessions
+        sent = self.hurt(mail)
+        self.assertEqual(len(sent), 1, mail.sent)
+        subj, body = sent[0]
+        self.assertTrue(subj.startswith("IMM stalled 7 min with 300 MB free -- Claude sessions hold "), subj)
+        self.assertIn("Claude Code sessions: 4 processes", body)   # box()'s one + three
+        self.assertIn("The Claude app itself: 2 processes", body)
+        self.assertIn("replay.py (pid 500", body)
+        self.assertIn("The IMM (pid 179164)", body)
+        self.assertIn("close the Claude Code sessions you are not using", body)
+        self.assertEqual(act.calls, [])                            # it acts on nothing
+        self.assertEqual(row["hurt"]["rc"], 0)
+        # the same stall a minute later: no second email
+        row2, _, mail2 = self.run1(t, free=250, now=T0 + timedelta(minutes=1), heartbeat=hb_at(quiet))
+        self.assertEqual(self.hurt(mail2), [])
+        self.assertIn("already", row2["hurt"]["sent"])
+        s = self.rows(f"samples_{T0:%Y-%m-%d}.jsonl")
+        self.assertEqual([r.get("imm_stall_s") for r in s], [420.0, 480.0])
+
+    def test_a_fresh_heartbeat_or_spare_ram_sends_nothing(self):
+        for free, mins in ((300, 4), (1500, 20)):     # healthy; a wedge with RAM to spare
+            row, _, mail = self.run1(box(*sessions(700)), free=free,
+                                     heartbeat=hb_at(T0 - timedelta(minutes=mins)))
+            self.assertEqual(self.hurt(mail), [], (free, mins))
+            self.assertNotIn("hurt", row)
+
+    def test_a_restarted_bot_gets_its_minutes_from_its_start(self):
+        t = box(*sessions(700))
+        t[179164]["ct"] = (T0 - timedelta(minutes=2)).timestamp()   # the IMM started 2 min ago
+        row, _, mail = self.run1(t, free=200, heartbeat=hb_at(T0 - timedelta(minutes=30)))
+        self.assertEqual(row["imm_stall_s"], 120.0)
+        self.assertEqual(self.hurt(mail), [])
+        # still no first heartbeat 6 min after its start: that is a stall
+        row, _, mail = self.run1(t, free=200, now=T0 + timedelta(minutes=4),
+                                 heartbeat=hb_at(T0 - timedelta(minutes=30)))
+        self.assertEqual(len(self.hurt(mail)), 1)
+
+    def test_a_new_stall_inside_the_hour_waits_then_emails(self):
+        t = box(*sessions(700))
+        _, _, mail = self.run1(t, free=300, heartbeat=hb_at(T0 - timedelta(minutes=6)))
+        self.assertEqual(len(self.hurt(mail)), 1)
+        # recovered at T0+10, stalled again from T0+20
+        row, _, mail = self.run1(t, free=300, now=T0 + timedelta(minutes=10), heartbeat=hb_at(T0 + timedelta(minutes=10)))
+        self.assertNotIn("hurt", row)
+        row, _, mail = self.run1(t, free=300, now=T0 + timedelta(minutes=30), heartbeat=hb_at(T0 + timedelta(minutes=20)))
+        self.assertEqual(self.hurt(mail), [])
+        self.assertIn("at most one an hour", row["hurt"]["sent"])
+        row, _, mail = self.run1(t, free=300, now=T0 + timedelta(minutes=61), heartbeat=hb_at(T0 + timedelta(minutes=20)))
+        self.assertEqual(len(self.hurt(mail)), 1)
+        self.assertEqual(row["hurt"]["stall_min"], 41.0)
+
+    def test_a_failed_send_is_tried_again_next_minute(self):
+        t = box(*sessions(700))
+        quiet = T0 - timedelta(minutes=6)
+        _, _, mail = self.run1(t, free=300, heartbeat=hb_at(quiet), mail=FakeMail(rc=1))
+        self.assertEqual(len(self.hurt(mail)), 1)
+        _, _, mail = self.run1(t, free=300, now=T0 + timedelta(minutes=1), heartbeat=hb_at(quiet))
+        self.assertEqual(len(self.hurt(mail)), 1)
+
+    def test_its_off_switches_and_modes(self):
+        quiet = hb_at(T0 - timedelta(minutes=8))
+        with open(os.path.join(self.tmp, "HURT_OFF"), "w") as fh:
+            fh.write("x")
+        row, _, mail = self.run1(box(), free=300, heartbeat=quiet)
+        self.assertEqual(self.hurt(mail), [])
+        self.assertEqual(row["imm_stall_s"], 480.0)                 # still measured
+        os.remove(os.path.join(self.tmp, "HURT_OFF"))
+        with mock.patch.dict(os.environ, {"MEMGUARD_HURT_MIN": "0"}):
+            _, _, mail = self.run1(box(), free=300, heartbeat=quiet)
+        self.assertEqual(self.hurt(mail), [])
+        with open(os.path.join(self.tmp, "OFF"), "w") as fh:     # the whole guard off
+            fh.write("x")
+        _, _, mail = self.run1(box(), free=300, heartbeat=quiet)
+        self.assertEqual(self.hurt(mail), [])
+        os.remove(os.path.join(self.tmp, "OFF"))
+        row, _, mail = self.run1(box(), free=300, heartbeat=quiet, dry_run=True)
+        self.assertEqual((self.hurt(mail), row["hurt"]["sent"]), ([], "would email"))
+        _, act, mail = self.run1(box(), free=300, heartbeat=quiet, mode="armed")
+        self.assertEqual((len(self.hurt(mail)), act.calls), (1, []))
+
+    def test_no_imm_or_no_heartbeat_reads_nothing(self):
+        t = box()
+        del t[179164]
+        row, _, mail = self.run1(t, free=200, heartbeat=hb_at(T0 - timedelta(hours=2)))
+        self.assertNotIn("imm_stall_s", row)
+        row, _, mail = self.run1(box(), free=200, heartbeat=lambda: None)
+        self.assertNotIn("imm_stall_s", row)
+        self.assertEqual(self.hurt(mail), [])
+
+    def test_the_real_heartbeat_reader(self):
+        p = os.path.join(self.tmp, "status.json")
+        with mock.patch.object(M, "IMM_STATUS", p):
+            self.assertIsNone(M.read_imm_heartbeat())                     # no file
+            with open(p, "w") as fh:
+                json.dump({"updated_at": "2026-12-09T12:14:26Z"}, fh)
+            self.assertEqual(M.read_imm_heartbeat(),
+                             datetime(2026, 12, 9, 12, 14, 26, tzinfo=timezone.utc).timestamp())
+            with open(p, "w") as fh:
+                fh.write("{broken")
+            self.assertIsNone(M.read_imm_heartbeat())
+
+    def test_the_report_counts_stalls_and_the_claude_app(self):
+        for i in range(10):
+            self.run1(box(*sessions(700, 600)), free=300, now=T0 + timedelta(minutes=i),
+                      heartbeat=hb_at(T0 - timedelta(minutes=2)), mail=FakeMail())
+        out = []
+        self.assertEqual(M.report(days=1, end=T0 + timedelta(minutes=20), out=out.append), 0)
+        text = "\n".join(out)
+        self.assertIn("Claude app (claude.exe): median 5 processes", text)
+        self.assertIn("IMM heartbeat 5+ min old: 7 runs (7 with free RAM under 1024 MB); bot-hurt emails 1", text)
 
 
 class TestArmed(Base):
