@@ -237,6 +237,23 @@ CAP_FILE = (os.environ.get("PVD_SCAN_CAP_FILE", "").strip() or None) if (
     os.environ.get("PVD_SCAN_CAP_LEVEL", "1").strip() != "0"
     and os.environ.get("PVD_CAP_USD", "1").strip().lower() not in ("0", "off", "false", "no")) else None
 CAP_STEP = os.environ.get("PVD_SCAN_CAP_STEP", "").strip() == "1"
+# ...AND A MARKET WITH NO LEVEL OF ITS OWN AT ITS FILE $ (HARD $ FILE, AT THE CUT; Jack 2026-12-08:
+# "Fix the scan"). The tune cuts every market on the hard file to its file $ by the touch on every
+# run (min(its listing, file $); a stepped one lists AT its level, above). The scan judged and
+# counted such a market at the size above that -- its relight carry or size-up -- so at the 12/08
+# 20:01 ET crypto relight 136 new BTC strikes were judged at 7,500 a side (x5 the 1,500 base), ~$6.5k
+# each: 61 filled the wave's own $400k budget and 75 were held over budget, while the tune listed
+# the 61 at ~2,600 a side ($2,250, ~$137k). Now:
+#   * a market on the hard file with no hard level is judged and counted at most at its file $, both
+#     sides cut in proportion by the touch as the tune cuts it (never under 2; a 0 stays 0). The
+#     multiple it was carried or sized to is written as before: the tune multiplies, then cuts;
+#   * a live entry the tune cuts by its listing (usd_cap "hard", with its file $ "cap") counts toward
+#     the budgets at no more than that $ (or its stepped level where higher): entry_coll. An entry
+#     written before this holds the size it was judged at.
+# Off: PVD_SCAN_HARD_CUT=0 (also off with PVD_SCAN_CAP_LEVEL=0 or the tune's PVD_CAP_USD=0).
+HARD_CUT = (os.environ.get("PVD_SCAN_HARD_CUT", "1").strip() != "0"
+            and os.environ.get("PVD_SCAN_CAP_LEVEL", "1").strip() != "0"
+            and os.environ.get("PVD_CAP_USD", "1").strip().lower() not in ("0", "off", "false", "no"))
 LVL_KEYS = ("lvl", "lvl_at", "lvl_why", "steps", "cap")      # what the tune carries of a hard level
 # ...WITH EACH SIDE AT THE SIZE THE TUNE RESTS IT (Jack 2026-12-04: "the scan checks each wave at
 # the size it actually quotes"). Two of the tune's per-side multiples sit on top of the tiers and
@@ -636,7 +653,6 @@ def scan(write: bool) -> int:
     n_listed_cur = n_old_wave = n_stopped = 0
     news_out = []                   # series out of the Politics family as news-driven
     pattern_out = []                # series the bot blocks by name pattern
-    n_cpi_unpriced = 0              # far CPI markets with no far fair (under 3 months, a release window)
     # markets Jack stopped by hand ("stopped": {ticker: {"at", "reason", "entry"}},
     # which the bot never reads): left alone until a program period starting
     # after the stop relights them
@@ -649,10 +665,11 @@ def scan(write: bool) -> int:
             series_ok[s] = member and not imm.series_blocklisted(s)
             # ...nor a series the bot blocks by NAME PATTERN (".*CPI.*" ...): listed, it would
             # rest nothing. --series matches by prefix, so "KXCPI" alone reached KXCPIYOY,
-            # KXCPICORE and the core pilot's KXCPICOREYOY. The far CPI wave's own series
-            # (incentive_mm.CPI_FAR_SERIES, 2026-12-08) are the exception: each of their
-            # markets lists only while the bot's far CPI fair prices it (below)
-            if series_ok[s] and imm.series_pattern_blocked(s) and not imm.cpi_far_series(s):
+            # KXCPICORE and the core pilot's KXCPICOREYOY. No exception: the far CPI markets
+            # (incentive_mm.CPI_FAR_SERIES) quote in the bot's normal path while its far fair
+            # prices them, never on a wave (Jack 2026-12-08: "sorry it shouldnt be using the
+            # wave skill. can quote at normal sizes")
+            if series_ok[s] and imm.series_pattern_blocked(s):
                 series_ok[s] = False
                 pattern_out.append(s)
             if series_ok[s] and news_driven_out(s):
@@ -677,9 +694,6 @@ def scan(write: bool) -> int:
         elif pr["start"] < NEW_SINCE:
             n_old_wave += 1
             continue                        # the 11/04 wave, already judged by hand
-        if imm.cpi_far_series(s) and not imm.cpi_far_priced(t):
-            n_cpi_unpriced += 1
-            continue                        # the far CPI wave: no fair, no listing
         hrs = SIM_HOURS or (pr["end"] - max(now, pr["start"])).total_seconds() / 3600
         if not pool_clears(t, pr, hrs):
             continue                        # can't reach the bar even with the whole pool
@@ -687,9 +701,6 @@ def scan(write: bool) -> int:
     if pattern_out:
         log(f"blocked in the bot by name pattern: {len(pattern_out)} series not listed "
             f"({', '.join(sorted(pattern_out)[:10])}{' ...' if len(pattern_out) > 10 else ''})")
-    if n_cpi_unpriced:
-        log(f"far CPI: {n_cpi_unpriced} market(s) not listed, no far fair for them "
-            f"(release under {imm.CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS:g} days out, or a release window)")
     if news_out:
         log(f"news-driven, the Politics news rule (off every wave): {len(news_out)} series not listed "
             f"({', '.join(sorted(news_out)[:10])}{' ...' if len(news_out) > 10 else ''})")
@@ -750,6 +761,11 @@ def scan(write: bool) -> int:
                 e["bid_size"] = x["bs"]
             if x["as_"] != x["size"]:
                 e["ask_size"] = x["as_"]
+            if x.get("cut"):
+                e["scan_cut"] = (f"scan {stamp}: judged and counted at its hard file ${x['cut_usd']:,.0f} -> "
+                                 f"{x['cut'][0]}/{x['cut'][1]} (${x['coll']:,.0f} at risk, ${x['proj']:.2f} projected), "
+                                 f"not the {x['cut_from'][0]}/{x['cut_from'][1]} (${x['cut_from'][2]:,.0f}) above it: "
+                                 f"the tune cuts it there")
             if x.get("lvl") is not None:
                 keep_level(e, x, stamp)
             elif x.get("carried"):
@@ -926,13 +942,31 @@ def pool_clears(t: str, pr: dict, hrs: float) -> bool:
     return pr["pd"] * hrs / 24 >= BAR or (HELD_RELIST and t in HELD)
 
 
+def entry_coll(e: dict) -> float:
+    """A live entry's scan collateral for the budgets: its coll_usd -- or, for a market the tune cuts
+    by its listing every run (HARD $ FILE, AT THE CUT: usd_cap "hard" with its file $ "cap"), no more
+    than that $, or its stepped level where higher, the $ the tune lists it at."""
+    try:
+        c = float(e.get("coll_usd") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    uc = e.get("usd_cap")
+    if not (HARD_CUT and isinstance(uc, dict) and uc.get("hard")):
+        return c
+    try:
+        lv = max(float(uc["cap"]), float(uc.get("lvl") or 0))
+    except (KeyError, TypeError, ValueError):
+        return c
+    return min(c, lv) if lv > 0 else c
+
+
 def own_live_collateral(L: dict, now, past) -> float:
     """The scan-added collateral still live on THIS wave's series (OWN_SERIES, else the
     scan's --series prefixes); 0 outside a registry wave's scan."""
     pref = OWN_SERIES or SERIES_PREFIXES or ()
     if not pref:
         return 0.0
-    return sum(float(e.get("coll_usd") or 0) for t, e in L.items()
+    return sum(entry_coll(e) for t, e in L.items()
                if t.split("-")[0].startswith(pref) and str(e.get("added", "")).startswith("scan 20")
                and ts(e["stop"]) > now and t not in past)
 
@@ -1082,7 +1116,7 @@ def score_and_pick(client, cands, L, now, summary):
             break
     rest_pvd = sum((px if sd == "bid" else 100 - px) / 100 * q
                    for t, os_ in own.items() if t in L for sd, px, q in os_)
-    live_scan = sum(float(e.get("coll_usd") or 0) for t, e in L.items()
+    live_scan = sum(entry_coll(e) for t, e in L.items()
                     if str(e.get("added", "")).startswith("scan 20") and ts(e["stop"]) > now and t not in past)
     live_own = own_live_collateral(L, now, past)
     summary["pvd_resting_collateral"] = round(rest_pvd, 2)
@@ -1101,6 +1135,7 @@ def score_and_pick(client, cands, L, now, summary):
     left = []                                   # (LEFT OUT) every market left out, by name
     clears_s, clears_skip = 0.0, 0              # ...the time "what clears" took, and the ones past it
     n_held, held_nobook, n_lvl_under = 0, [], 0
+    n_cut_under = 0                             # (HARD $ FILE, AT THE CUT) under the bar only once cut
     n_sub = 0                                   # (WAVE SUB-CENT REFERENCE) sides judged at one
     mults, carry_tab = {}, {}
     if CARRY and MULT_FILE:
@@ -1292,9 +1327,24 @@ def score_and_pick(client, cands, L, now, summary):
                 r, sized, tiered, lvl_ = rate(sb_, sa_), (sb_, sa_), None, cap_lv
                 tried = (sb_, sa_)
                 usd_sized = None
+        cut_, cut_from, r_uncut = None, None, r
+        if cap_lv is None and cap_f is not None and HARD_CUT:
+            # (HARD $ FILE, AT THE CUT) no level of its own: the tune lists it at most at its file $,
+            # cut by the touch every run, both sides in proportion (a side never under 2, a 0 stays
+            # 0). Judged and counted there, not at the carried or sized-up size above it; `sized` and
+            # the multiple stay as they were (the tune multiplies, then cuts)
+            sb0, sa0 = sized or tiered or capped(fb, fa)
+            u0 = usd_at(sb0, sa0)
+            if u0 > cap_f + 1e-9:
+                f_ = cap_f / u0
+                sb_ = max(min(sb0, 2), int(math.floor(sb0 * f_))) if ok_b and sb0 >= 1 and tb_c > 0 else sb0
+                sa_ = max(min(sa0, 2), int(math.floor(sa0 * f_))) if ok_a and sa0 >= 1 and ta_c > 0 else sa0
+                r, cut_, cut_from = rate(sb_, sa_), (sb_, sa_), (sb0, sa0, round(u0, 2))
+                tried = (sb_, sa_)
         held_ = None
         if r * hrs / 24 < BAR:
             n_lvl_under += lvl_ is not None
+            n_cut_under += cut_ is not None and r_uncut * hrs / 24 >= BAR
             if not (HELD_RELIST and t in HELD):
                 # OFF ON PURPOSE: every side it could quote capped at 0 by the wave's own side caps
                 # (no size changes that); else under the bar
@@ -1317,7 +1367,8 @@ def score_and_pick(client, cands, L, now, summary):
                         "pool_left": round(pr["pd"] * hrs / 24, 2),
                         "tried": {"bid": tried[0], "ask": tried[1], "usd": round(usd_at(*tried), 2),
                                   "proj": round(pt, 3)},
-                        "carried": carried, "usd_max": usd_max, "lvl": lvl_}
+                        "carried": carried, "usd_max": usd_max, "lvl": lvl_,
+                        "cut_usd": cap_f if cut_ is not None else None}
                     # what clears, HERE: rate / size_at / usd_at read this market's loop variables
                     # (after the loop they would read the last market's)
                     if not off and clears_s < LEFT_OUT_CLEARS_SEC:
@@ -1333,11 +1384,12 @@ def score_and_pick(client, cands, L, now, summary):
                 continue
             # HELD MARKETS RELIST: listed for its unwind, under the bar, at the size it was judged at
             held_, n_held = HELD[t], n_held + 1
-        cb, ca = sized or tiered or capped(fb, fa)
+        cb, ca = cut_ or sized or tiered or capped(fb, fa)
         coll = (cb * qb / 100 if ok_b else 0) + (ca * (100 - qa) / 100 if ok_a else 0)
         n_sub += int(sub_b and ok_b) + int(sub_a and ok_a)
         scored.append(dict(tiered=tiered, sized=sized, mult=mult, carried=carried, held=held_, usd=usd_sized,
                            lvl=lvl_, lvl_rec=lvl_rec if lvl_ is not None else None,
+                           cut=cut_, cut_from=cut_from, cut_usd=cap_f if cut_ is not None else None,
                            t=t, ev=m.get("event_ticker"), kind=kind, dec=dec, last=last, size=s, bs=bs, as_=as_,
                            rate=r, proj=r * hrs / 24, coll=coll, roi=r / coll if coll else 0.0, pd=pr["pd"],
                            start=pr["start"], end=pr["end"], ext=bool(pr.get("extend")),
@@ -1404,7 +1456,16 @@ def score_and_pick(client, cands, L, now, summary):
                x['lvl'] for x in taken if x.get('lvl') is not None).items())) + "; "
            f"{sum(1 for x in scored if x.get('lvl') is not None and id(x) not in {id(y) for y in taken})} more over budget, "
            f"{n_lvl_under} under the bar even there)"
-           if CAP_STEP and caps else ""))
+           if CAP_STEP and caps else "")
+        + (f"; {sum(1 for x in taken if x.get('cut'))} taken at the hard file $ the tune cuts them to ("
+           + ", ".join(f"${v:,.0f} {n}" for v, n in sorted(collections.Counter(
+               x['cut_usd'] for x in taken if x.get('cut')).items()))
+           + f"; ${sum(x['cut_from'][2] for x in taken if x.get('cut')):,.0f} at the size above it -> "
+           f"${sum(x['coll'] for x in taken if x.get('cut')):,.0f} at risk; "
+           f"{n_cut_under} under the bar only once cut)"
+           if HARD_CUT and caps else ""))
+    summary["cut_taken"] = sum(1 for x in taken if x.get("cut"))
+    summary["cut_under_bar"] = n_cut_under
     summary["usd_sized_taken"] = sum(1 for x in taken if x.get("usd"))
     summary["lvl_taken"] = sum(1 for x in taken if x.get("lvl") is not None)
     summary["lvl_under_bar"] = n_lvl_under
@@ -1428,6 +1489,7 @@ def score_and_pick(client, cands, L, now, summary):
                if x.get("carried") else
                f" (sized up to the bar: x{x['mult']:g} of the bank max -> {x['sized'][0]}/{x['sized'][1]})"
                if x.get("sized") else "")
+            + (f" (cut to its hard file ${x['cut_usd']:,.0f}: {x['cut'][0]}/{x['cut'][1]})" if x.get("cut") else "")
             + f" ${x['rate']:.2f}/day proj ${x['proj']:.2f} "
             f"ROI {x['roi'] * 100:.1f}%/day {zs(x['start'])[5:16]}->{zs(x['end'])[5:16]}")
     return taken
