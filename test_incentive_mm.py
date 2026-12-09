@@ -56928,41 +56928,51 @@ class TestCryptoEventFair(unittest.TestCase):
             self.assertEqual(r(b=None, a=None), "decided")
 
     # ---- NEAR SPOT (Jack 2026-12-05: "crypto bot should not quote strikes too close to the real
-    # value", then "Within 3%": 15 HYPE strikes within 3% of its $56.8 spot at 16:35Z)
-    def _near(self, t, lo=71500.0, hi=None, kind="greater", spot=68238.6, hold=None):
+    # value", then "Within 3%": 15 HYPE strikes within 3% of its $56.8 spot at 16:35Z; Jack
+    # 2026-12-08: 2%, and "only apply the 2% holdout if the event datetime is within 24 hours")
+    def _near(self, t, lo=71500.0, hi=None, kind="greater", spot=68238.6, hold=None, hours=12.0):
         now = time.time()
         imm._crypto_event_state["snap"] = {
             "checked_ts": now,
             "assets": {"BTC": {"spot": spot, "hold_until": None}},
             "markets": {t: {"asset": "BTC", "kind": kind, "lo": lo, "hi": hi, "p": 0.312,
                             "p_lo": 0.241, "p_hi": 0.367, "spot": spot, "spot_ts": now - 5.0,
-                            "sigma": 0.0211, "t_days": 40.0, "hold_until": hold}}}
+                            "close_ts": None if hours is None else now + 3600.0 * hours,
+                            "sigma": 0.0211, "t_days": 40.0 if hours is None else hours / 24.0,
+                            "hold_until": hold}}}
         self.addCleanup(imm._crypto_event_state.update, snap=None)
 
-    def test_near_spot_a_strike_within_3pct_of_spot_stands_aside(self):
+    def test_near_spot_a_strike_within_2pct_of_spot_stands_aside(self):
         t, _d = self._t()
         now = time.time()
-        self.assertEqual(imm.CRYPTO_EVENT_NEAR_PCT, 0.03)            # Jack's 3%
+        self.assertEqual(imm.CRYPTO_EVENT_NEAR_PCT, 0.02)            # Jack's 2% (12/08; was 3%)
         # the fixture's $71.5k strike on a $68,238.6 spot: 4.8% away, quotes as before
         self._near(t)
         self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
-        # spot within 3% of the strike, from below and from above: stands aside, both sides
-        for sp in (69500.0, 73600.0, 71500.0):
+        # 2.9% away (stood aside under the 3% line): quotes now
+        for sp in (69500.0, 73600.0):
+            self._near(t, spot=sp)
+            self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
+        # spot within 2% of the strike, from below and from above: stands aside, both sides
+        for sp in (70500.0, 72800.0, 71500.0):
             self._near(t, spot=sp)
             why, inputs, caps = imm.crypto_event_gate(t, now, 5, 92)
             self.assertIsNone(caps)
             self.assertEqual(inputs["reason"], "near_spot")
-            self.assertIn("within 3% of spot", why)
+            self.assertIn("within 2% of spot", why)
+            self.assertIn("its event 12.0 h out", why)
             self.assertAlmostEqual(inputs["dist_pct"], round(100 * abs(71500.0 / sp - 1), 2))
             self.assertIsNone(imm.crypto_event_wave_limits(t, now))
             self.assertIsNone(imm.crypto_event_fair_c(t, now))
         # just past the line quotes; just inside does not
-        self._near(t, spot=71500.0 / 1.0301)
+        self._near(t, spot=71500.0 / 1.0201)
         self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
-        self._near(t, spot=71500.0 / 1.0299)
+        self._near(t, spot=71500.0 / 1.0199)
         self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[1]["reason"], "near_spot")
         # a 'between' bucket: its nearer edge counts
         self._near(t, lo=60000.0, hi=70000.0, kind="between")      # hi edge 2.6% over spot
+        self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
+        self._near(t, lo=60000.0, hi=69500.0, kind="between")      # hi edge 1.8% over spot
         self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[1]["reason"], "near_spot")
         self._near(t, lo=50000.0, hi=80000.0, kind="between")      # both edges 17%+ away
         self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
@@ -56983,6 +56993,57 @@ class TestCryptoEventFair(unittest.TestCase):
             self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
             self.assertIsNone(imm.crypto_event_near_spot({"spot": None, "lo": 1.0}))
         self.assertIn("CRYPTO_EVENT_NEAR_PCT", imm._CONFIG_CODE_KNOBS)
+
+    def test_near_spot_holds_out_only_within_24h_of_the_event(self):
+        # Jack 2026-12-08: "only apply the 2% holdout if the event datetime is within 24 hours,
+        # otherwise no holdout" -- the event = the market's close_time
+        t, _d = self._t()
+        now = time.time()
+        self.assertEqual(imm.CRYPTO_EVENT_NEAR_HOURS, 24.0)
+        self.assertIn("CRYPTO_EVENT_NEAR_HOURS", imm._CONFIG_CODE_KNOBS)
+        # at the money (0% away): over 24 h out quotes, at most 24 h out stands aside
+        for h in (24.05, 48.0, 24.0 * 56):
+            self._near(t, spot=71500.0, hours=h)
+            self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "", h)
+            self.assertIsNotNone(imm.crypto_event_fair_c(t, now), h)
+        for h in (23.9, 6.0, 0.5):
+            self._near(t, spot=71500.0, hours=h)
+            why, inputs, caps = imm.crypto_event_gate(t, now, 5, 92)
+            self.assertIsNone(caps)
+            self.assertEqual(inputs["reason"], "near_spot", h)
+            self.assertAlmostEqual(inputs["hours_left"], h, delta=0.02)
+            self.assertEqual(inputs["near_hours"], 24.0)
+            self.assertIn(f"its event {h:.1f} h out", why)
+            self.assertIsNone(imm.crypto_event_fair_c(t, now))
+        # past its close: 0 h left, still held out
+        self._near(t, spot=71500.0, hours=-1.0)
+        self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[1]["hours_left"], 0.0)
+        # a close time it cannot read: the holdout applies (fails closed)
+        self._near(t, spot=71500.0, hours=None)
+        why, inputs, _c = imm.crypto_event_gate(t, now, 5, 92)
+        self.assertEqual(inputs["reason"], "near_spot")
+        self.assertIsNone(inputs["hours_left"])
+        self.assertIn("time unread", why)
+        for bad in ("x", float("nan")):
+            self.assertIsNone(imm.crypto_event_near_hours({"close_ts": bad}, now))
+        self.assertEqual(imm.crypto_event_near_spot(
+            {"spot": 68000.0, "lo": 68100.0, "close_ts": "x"}, now), 68100.0 / 68000.0 - 1)
+        # the direct read: far event -> None, near event -> the distance
+        e = {"spot": 68000.0, "lo": 68100.0}
+        self.assertIsNone(imm.crypto_event_near_spot(dict(e, close_ts=now + 48 * 3600.0), now))
+        self.assertAlmostEqual(imm.crypto_event_near_spot(dict(e, close_ts=now + 2 * 3600.0), now),
+                               68100.0 / 68000.0 - 1)
+        # far from spot and inside 24 h: quotes (the time window never adds a holdout)
+        self._near(t, hours=1.0)
+        self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
+        # IMM_CRYPTO_EVENT_NEAR_HOURS=0: any time to the event, as 12/05-12/08
+        self._near(t, spot=71500.0, hours=24.0 * 56)
+        with mock.patch.object(imm, "CRYPTO_EVENT_NEAR_HOURS", 0.0):
+            self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[1]["reason"], "near_spot")
+        # IMM_CRYPTO_EVENT_NEAR_PCT=0 still turns the whole rule off, inside 24 h too
+        self._near(t, spot=71500.0, hours=1.0)
+        with mock.patch.object(imm, "CRYPTO_EVENT_NEAR_PCT", 0.0):
+            self.assertEqual(imm.crypto_event_gate(t, now, 5, 92)[0], "")
 
     # ---- PER-STRIKE HOLD (Jack 2026-12-05: "Yes, build it", on "why go dark at all if fair
     # reprices in realtime?" -- BTC's holds kept its 85 listed strikes, $55-78k on a $41.9k
