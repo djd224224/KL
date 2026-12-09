@@ -57893,12 +57893,12 @@ class TestFxEventFair(unittest.TestCase):
         return f"KXGOLDEVENT-{seg}-T388000", d
 
     def _snap(self, t, p=0.48, bid_max=46, ask_min=50, spot_age=5.0, hold=None, s_hold=None,
-              err=None, cut=False):
+              err=None, cut=False, hours=72.0, spot=3884.1, strike=3880.0):
         now = time.time()
         e = ({"series": "KXGOLDEVENT", "err": err, **({"cut": True} if cut else {})} if err else
-             {"series": "KXGOLDEVENT", "strike": 3880.0, "p": p, "margin": 2.0, "bid_max": bid_max,
-              "ask_min": ask_min, "spot": 3884.1, "spot_ts": now - spot_age, "t_days": 3.0,
-              "hold_until": hold})
+             {"series": "KXGOLDEVENT", "strike": strike, "p": p, "margin": 2.0, "bid_max": bid_max,
+              "ask_min": ask_min, "spot": spot, "spot_ts": now - spot_age, "t_days": 3.0,
+              "hold_until": hold, "close_ts": None if hours is None else now + hours * 3600})
         imm._fx_event_state["snap"] = {
             "checked_ts": now, "mode": "weekend", "close_at": "2026-11-13T22:00Z",
             "series": {"KXGOLDEVENT": {"spot": 3884.1, "hold_until": s_hold, "err": None}},
@@ -57947,6 +57947,107 @@ class TestFxEventFair(unittest.TestCase):
         self.assertEqual(imm.fx_event_gate(t, now)[2], (None, 3))
         self._snap(t, bid_max=97, ask_min=100)                      # deep in: bids only
         self.assertEqual(imm.fx_event_gate(t, now)[2], (97, None))
+
+    def test_near_spot_holdout_in_the_last_24h(self):
+        """FX NEAR SPOT (Jack 2026-12-09: "also apply the 2% holdout within 24h for wave skill on
+        markets with a fair e.g. metals/fx"): within 2% of its source price AND 24 h or less from
+        its measurement -> stand aside; either one alone -> quote."""
+        t, _d = self._t()
+        now = time.time()
+        gate = lambda: imm.fx_event_gate(t, now)
+        self.assertEqual((imm.FX_EVENT_NEAR_PCT, imm.FX_EVENT_NEAR_HOURS), (0.02, 24.0))
+        self.assertIn("FX_EVENT_NEAR_PCT", imm._CONFIG_CODE_KNOBS)
+        self.assertIn("FX_EVENT_NEAR_HOURS", imm._CONFIG_CODE_KNOBS)
+        self._snap(t, hours=72.0)                                  # 0.1% away, 3 days out: quotes
+        self.assertEqual(gate()[0], "")
+        self._snap(t, hours=23.5)                                  # 0.1% away, 23.5 h out: aside
+        why, inputs, caps = gate()
+        self.assertIsNone(caps)
+        self.assertEqual(inputs["reason"], "near_spot")
+        self.assertEqual((inputs["dist_pct"], inputs["hours_left"]), (0.11, 23.5))
+        self.assertEqual(why, "KXGOLDEVENT strike 3880 within 2% of spot 3884.1 (0.1% away), "
+                              "its measurement 23.5 h out")
+        self._snap(t, hours=24.5)                                  # just past the window: quotes
+        self.assertEqual(gate()[0], "")
+        sp = 4000.0                                                # the 2% line, both sides
+        for strike, near in ((sp * 1.0199, True), (sp * 1.0201, False),
+                             (sp * 0.9801, True), (sp * 0.9799, False)):
+            self._snap(t, hours=6.0, spot=sp, strike=strike)
+            self.assertEqual(gate()[1].get("reason") == "near_spot", near, strike)
+        # fails closed: a measurement time unread keeps the holdout; a bad price inside it is near
+        self._snap(t, hours=None)
+        self.assertEqual(gate()[1]["reason"], "near_spot")
+        self.assertIn("its measurement time unread", gate()[0])
+        self._snap(t, hours=None, spot=3884.1 * 1.5)               # unread time, 50% away: quotes
+        self.assertEqual(gate()[0], "")
+        self._snap(t, hours=2.0, spot=float("nan"))
+        self.assertEqual(gate()[1]["reason"], "near_spot")
+        self._snap(t, hours=2.0, spot=None)
+        self.assertEqual(gate()[1]["reason"], "near_spot")
+        self._snap(t, hours=48.0, spot=None)                       # outside the window: not this rule
+        self.assertNotEqual(gate()[1].get("reason"), "near_spot")
+        # a stale price is the stale reason, as before; a near strike skips the jump hold's note
+        self._snap(t, hours=2.0, spot_age=imm.FX_EVENT_TTL_SECS + 5)
+        self.assertEqual(gate()[1]["reason"], "stale")
+        self._snap(t, hours=2.0, hold=now + 300)
+        self.assertEqual(gate()[1]["reason"], "near_spot")
+        # no live fair while it stands aside: the far-from-fair exemption and the list's limits
+        self._snap(t, hours=2.0)
+        self.assertIsNone(imm.live_wave_fair_c(t, now))
+        self.assertIsNone(imm.fx_event_wave_limits(t, now))
+        # the switches: IMM_FX_EVENT_NEAR_PCT=0 off; IMM_FX_EVENT_NEAR_HOURS=0 any time
+        with mock.patch.object(imm, "FX_EVENT_NEAR_PCT", 0.0):
+            self.assertEqual(gate()[0], "")
+        self._snap(t, hours=500.0)
+        self.assertEqual(gate()[0], "")
+        with mock.patch.object(imm, "FX_EVENT_NEAR_HOURS", 0.0):
+            self.assertEqual(gate()[1]["reason"], "near_spot")
+            self.assertIn("its measurement 500.0 h out", gate()[0])
+        with mock.patch.object(imm, "FX_EVENT_NEAR_PCT", 0.0005):  # a 0.05% line: 0.11% is far
+            self._snap(t, hours=2.0)
+            self.assertEqual(gate()[0], "")
+
+    def test_near_spot_the_s_and_p_and_fx_pairs_too(self):
+        now = time.time()
+        for series, spot, strike in (("KXEURUSDEVENT", 1.1650, 1.1700), ("KXINXEVENT", 6850.0, 6900.0),
+                                     ("KXUSDJPYEVENT", 155.20, 153.00)):
+            t = f"{series}-11DEC261000-T{strike}"
+            imm._fx_event_state["snap"] = {
+                "checked_ts": now, "mode": "weekend", "series": {series: {"hold_until": None}},
+                "markets": {t: {"series": series, "strike": strike, "p": 0.5, "margin": 0.0,
+                                "bid_max": 49, "ask_min": 51, "spot": spot, "spot_ts": now - 3,
+                                "close_ts": now + 20 * 3600, "hold_until": None}}}
+            self.addCleanup(imm._fx_event_state.update, snap=None)
+            self.assertTrue(imm.fx_event_series(series))
+            self.assertEqual(imm.fx_event_gate(t, now)[1]["reason"], "near_spot", series)
+            imm._fx_event_state["snap"]["markets"][t]["close_ts"] = now + 30 * 3600
+            self.assertEqual(imm.fx_event_gate(t, now)[0], "", series)
+
+    def test_near_spot_stands_aside_in_the_quote_loop(self):
+        """The holdout reaches the quote loop through the fx_event_fair guard: orders cancelled,
+        the stand-aside logged once with its reason, resumed when the price moves away."""
+        bot, t, rest, lines = self._cycle()                        # 72 h out: quotes both sides
+        self.assertEqual({side for side, _px in rest}, {"bid", "ask"}, rest)
+        live = lambda: [o for o in bot.state.sim_orders.values() if o["ticker"] == t
+                        and imm.PAD_BID_CENTS < o["yes_price"] < imm.PAD_ASK_CENTS]
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            self._snap(t, hours=10.0)                              # 10 h out, 0.1% from spot
+            bot.run_cycle()
+            self._snap(t, hours=10.0)
+            bot.run_cycle()
+        self.assertEqual(live(), [])
+        self.assertIn(t, bot._fev_stood)
+        stood = [s_ for s_ in lines if f"fx-event stand-aside {t}:" in s_]
+        self.assertEqual(len(stood), 1, stood)                     # logged once, not every cycle
+        self.assertIn("KXGOLDEVENT strike 3880 within 2% of spot 3884.1 (0.1% away), "
+                      "its measurement 10.0 h out", stood[0])
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            self._snap(t, hours=10.0, spot=3880.0 * 1.03)          # the price moves 3% away
+            bot.run_cycle()
+        self.assertNotIn(t, bot._fev_stood)
+        self.assertTrue(any(f"fx-event resume {t}" in s_ for s_ in lines))
 
     def test_a_listed_strike_takes_its_limits_from_the_live_fair(self):
         t, _d = self._t()

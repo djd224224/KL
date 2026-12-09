@@ -19734,6 +19734,8 @@ _CONFIG_CODE_KNOBS = (
     "CRYPTO_EVENT_NEAR_PCT", "CRYPTO_EVENT_NEAR_HOURS",
     # crypto open family near-spot holdout: touch markets at any time (2026-12-09)
     "CRYPTO_TOUCH_NEAR", "CRYPTO_TOUCH_NEAR_HOURS",
+    # FX NEAR SPOT: the 2% / 24 h holdout on the FX event fair's strikes (2026-12-09)
+    "FX_EVENT_NEAR_PCT", "FX_EVENT_NEAR_HOURS",
     # upcoming programs (2026-11-12)
     "UPCOMING_ENABLE", "UPCOMING_REFRESH_SECS", "UPCOMING_RETRY_SECS",
     "UPCOMING_GRACE_SECS", "UPCOMING_MIN_GAP_SECS", "UPCOMING_VERIFY_HOURS",
@@ -27204,7 +27206,8 @@ def crypto_event_fair_c(ticker: str, now_ts: float) -> Optional[float]:
 #   STAND ASIDE (cancel, fail closed): no read; a series with no kept close or no source
 #     price; a source read older than FX_EVENT_TTL_SECS; a series in its jump hold (its source
 #     moved > 0.35 daily sigma inside 5 min: 5 min out); a weekday strike within 12 h of its
-#     measurement (the release it settles one minute after); a strike the model does not price;
+#     measurement (the release it settles one minute after); a strike within 2% of its source
+#     price in its last 24 h (FX NEAR SPOT, 2026-12-09); a strike the model does not price;
 #     no side left.
 #   LIMITS: bids at most bid_max, asks at least ask_min -- fair -/+ fx_event_fair.EDGE_C (0c since
 #     2026-11-18, Jack: "also 1c of edge is enough", then "0c edge is ok": a bid at or under the
@@ -27227,12 +27230,74 @@ FX_EVENT_SERIES = frozenset(s_.strip().upper() for s_ in os.environ.get(
     "IMM_FX_EVENT_SERIES",
     "KXGOLDEVENT,KXSILVEREVENT,KXCOPPEREVENT,KXUSDJPYEVENT,KXEURUSDEVENT,KXAUDUSDEVENT,"
     "KXUSDMXNEVENT,KXUSDCADEVENT,KXGBPUSDEVENT,KXINXEVENT").split(",") if s_.strip())
+# FX NEAR SPOT (Jack 2026-12-09: "also apply the 2% holdout within 24h for wave skill on markets
+#   with a fair e.g. metals/fx"). The crypto ladders' NEAR SPOT rule (CRYPTO_EVENT_NEAR_PCT /
+#   CRYPTO_EVENT_NEAR_HOURS) on the FX event fair's strikes: a strike of any FX_EVENT_SERIES
+#   series (the six FX pairs, gold / silver / copper, the S&P 500) within FX_EVENT_NEAR_PCT (2%)
+#   of its series' live source price stands aside -- both sides cancelled, every cycle, listed on
+#   a wave or not, the fx_event_fair guard -- while its measurement (the read's close_ts, the
+#   minute it settles on) is FX_EVENT_NEAR_HOURS (24) or fewer hours away; further out, no
+#   holdout. It quotes again once the price moves 2% away. On weekdays the fair's 12 h cutoff
+#   (fx_event_fair.CUTOFF_H) already stands every strike aside in its last 12 h, so this adds hours
+#   12-24; on a weekend (no cutoff) it is the whole last 24 h. A measurement time it cannot read
+#   keeps the holdout, and so does a price or strike it cannot read inside the window (fails
+#   closed). The source price is live: fx_event_fair re-reads it every FX_EVENT_REFRESH_SECS (15 s)
+#   and the gate fails closed past FX_EVENT_TTL_SECS.
+#   Scale: a day of wave_fair's own vol is 0.27-0.42% on EUR/USD, GBP/USD, USD/CAD, USD/JPY and
+#   AUD/USD, 0.76% on USD/MXN, 1.1-1.9% on the metals and 1.25% on the S&P, so on the FX pairs
+#   2% is five or more days of moves and takes in nearly every strike the ladder prices near
+#   money. At 13:25Z 12/09 (weekday mode) the read priced 2,034 strikes and 1,072 of them were
+#   within 2% of spot, but only 1 (gold) was 12-24 h from its measurement, and that one was not
+#   within 2%: 0 stand aside today.
+#   IMM_FX_EVENT_NEAR_PCT=0 turns it off; IMM_FX_EVENT_NEAR_HOURS=0 holds a near strike out at
+#   any time to its measurement.
+FX_EVENT_NEAR_PCT = _env_float("IMM_FX_EVENT_NEAR_PCT", 0.02)
+FX_EVENT_NEAR_HOURS = _env_float("IMM_FX_EVENT_NEAR_HOURS", 24.0)
 _fx_event_state: dict = {"snap": None}
 
 
 def fx_event_series(series: str) -> bool:
     """An FX / metals "after economic events" series, quoted off the live FX event fair."""
     return FX_EVENT_FAIR and (series or "") in FX_EVENT_SERIES
+
+
+def fx_event_hours_left(e: dict, now_ts: float) -> Optional[float]:
+    """Hours from now to the FX event read `e`'s measurement (close_ts), None when unread."""
+    try:
+        h = (float(e.get("close_ts")) - float(now_ts)) / 3600.0
+    except (TypeError, ValueError):
+        return None
+    return h if math.isfinite(h) else None
+
+
+def _fx_num(v) -> str:
+    try:
+        return f"{float(v):.6g}"
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def fx_event_near_spot(e: dict, now_ts: float) -> Optional[float]:
+    """FX NEAR SPOT: the distance from the FX event read `e`'s source price to its strike (a
+    fraction of the price) when that is under FX_EVENT_NEAR_PCT AND its measurement is at most
+    FX_EVENT_NEAR_HOURS away (Jack 2026-12-09), else None -- the rule off (FX_EVENT_NEAR_PCT
+    <= 0), the measurement further out, or the strike far enough. A measurement time it cannot
+    read keeps the holdout; a price or strike it cannot read then reads 0.0: near (fails
+    closed)."""
+    if FX_EVENT_NEAR_PCT <= 0:
+        return None
+    if FX_EVENT_NEAR_HOURS > 0:
+        h = fx_event_hours_left(e, now_ts)
+        if h is not None and h > FX_EVENT_NEAR_HOURS:
+            return None
+    try:
+        sp, k = float(e.get("spot")), float(e.get("strike"))
+    except (TypeError, ValueError):
+        return 0.0
+    if not (math.isfinite(sp) and math.isfinite(k)) or sp <= 0 or k <= 0:
+        return 0.0
+    d = abs(k / sp - 1.0)
+    return d if d < FX_EVENT_NEAR_PCT else None
 
 
 def fx_event_gate(ticker: str, now_ts: float
@@ -27253,6 +27318,19 @@ def fx_event_gate(ticker: str, now_ts: float
     if age > FX_EVENT_TTL_SECS:
         return (f"{e.get('series')} source price is {age:.0f}s old",
                 {"reason": "stale", "age_s": round(age)}, None)
+    near = fx_event_near_spot(e, now_ts)
+    if near is not None:
+        # FX NEAR SPOT (Jack 2026-12-09): a strike within FX_EVENT_NEAR_PCT of its source price,
+        # its measurement FX_EVENT_NEAR_HOURS or fewer away, stands aside
+        h = fx_event_hours_left(e, now_ts)
+        return (f"{e.get('series')} strike {_fx_num(e.get('strike'))} within "
+                f"{100 * FX_EVENT_NEAR_PCT:g}% of spot {_fx_num(e.get('spot'))} "
+                f"({100 * near:.1f}% away), its measurement "
+                + (f"{h:.1f} h out" if h is not None else "time unread"),
+                {"reason": "near_spot", "dist_pct": round(100 * near, 2), "spot": e.get("spot"),
+                 "strike": e.get("strike"), "near_pct": 100 * FX_EVENT_NEAR_PCT,
+                 "hours_left": None if h is None else round(h, 2),
+                 "near_hours": FX_EVENT_NEAR_HOURS}, None)
     hold = float(e.get("hold_until") or 0.0)
     s_hold = ((snap.get("series") or {}).get(e.get("series")) or {}).get("hold_until")
     hold = max(hold, float(s_hold or 0.0))
@@ -54096,7 +54174,8 @@ class IncentiveMarketMaker:
 
             # FX EVENT GATE (Jack 2026-11-14, see FX_EVENT_FAIR): stand aside (cancel)
             # without a fresh source price or kept close, in a series' jump hold, on a
-            # weekday strike within 12 h of its measurement, or on a strike the model does
+            # weekday strike within 12 h of its measurement, on a strike within 2% of its
+            # source price in its last 24 h (FX NEAR SPOT), or on a strike the model does
             # not price; otherwise every rung below stays inside the live limits.
             fev_caps: Optional[Tuple[Optional[int], Optional[int]]] = None
             if fx_event_series(meta.series):
