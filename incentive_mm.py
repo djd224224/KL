@@ -19822,6 +19822,7 @@ _CONFIG_CODE_KNOBS = (
     "WAVE_UNWIND_MIN_CONTRACTS",  # ...from 100 contracts held (2026-11-28)
     "UNWIND_WAVES_AT_COST",       # the waves' unwind at the close clamp's bound, not cost (2026-11-12)
     "PVD_SUBCENT_REF_MODE", "PVD_SUBCENT_TICK",   # a listed side at its sub-cent reference (2026-12-08)
+    "PRICE_GRID_SNAP",            # every rung on its market's own price grid (2026-12-08)
     # the twin check in mutually exclusive events (2026-11-11)
     "TWIN_CHECK_MODE", "TWIN_CHECK_TOL_C",
     # the national nominee floor on state-primary asks (2026-11-16)
@@ -33646,6 +33647,121 @@ def market_price_step(m: Optional[dict]) -> float:
     return 0.01
 
 
+# PRICE GRID SNAP (Jack 2026-12-08: "Do this task here", on fixing the 10.80c
+# invalid_price asks). Why: a Kalshi market accepts a price only on its own
+# grid, `price_ranges` (start, end, step) in dollars. A tapered_deci_cent
+# market ticks 0.1c under 10c and over 90c and whole cents in between. The bot
+# kept only the finest step (MarketMeta.price_step), so each path that
+# re-prices a rung assumed a sub-penny market takes a tenth anywhere:
+#   * from 08:16 ET 12/08 THE NATIONAL NOMINEE FLOOR (12c national bid less
+#     its 10% slack = 10.8c) re-priced our 9.9c wave-unwind asks on
+#     KXDPRESPRIMARY-28PA-GNEW (769 held) and -28KY-GNEW (4,040 held) to
+#     10.80c through pvd_clamp_at. Kalshi refused every one (invalid_price):
+#     1,277 rejects to 01:19Z 12/09; PA's close last rested 12:53Z 12/08, KY's
+#     only on cycles whose input was a whole cent (then 11c).
+#   * the same class twice before, each fixed on its own path:
+#     breakeven_whole_cent (11/08, 206 rejects) and unwind_only_quotes'
+#     price_step (11/25, 14).
+# The rule, one place for every path: the LAST re-pricing step of each
+# market's quotes (after the twin check and the nominee floor, before EARN
+# ONLY judges them) moves a rung whose price is off its market's grid to the
+# nearest price on it AWAY from the taker (a bid down, an ask up). Rungs
+# landing on one price merge; a rung with no price left on the grid
+# (a bid under the first tick) drops. A rung already on the grid is never
+# touched. A market with no `price_ranges` is judged on its price_step: the
+# penny grid when it is a cent, else left as built (its layout is unknown).
+# Logged when what it moves on a market changes ("price grid snap T: ...").
+# IMM_PRICE_GRID_SNAP=off = as before (each path's own price goes out).
+PRICE_GRID_SNAP = os.environ.get("IMM_PRICE_GRID_SNAP", "on").strip().lower() != "off"
+
+
+def market_price_ranges(m: Optional[dict]) -> Tuple[Tuple[int, int, int], ...]:
+    """A market object's price grid, `price_ranges`, as (start, end, step) in
+    hundredths of a cent (0.0001 dollars): tapered_deci_cent reads
+    ((0, 1000, 10), (1000, 9000, 100), (9000, 10000, 10)). () when the
+    market has none or one does not parse."""
+    out: List[Tuple[int, int, int]] = []
+    for r in (m or {}).get("price_ranges") or []:
+        try:
+            s = int(round(float((r or {}).get("start")) * 10000))
+            e = int(round(float((r or {}).get("end")) * 10000))
+            st = int(round(float((r or {}).get("step")) * 10000))
+        except (TypeError, ValueError, AttributeError):
+            return ()
+        if st <= 0 or e < s:
+            return ()
+        out.append((s, e, st))
+    return tuple(out)
+
+
+def grid_snap_price(px: float, side: str, ranges, price_step: float = 0.01
+                    ) -> Optional[float]:
+    """PRICE GRID SNAP on one price (YES cents): `px` itself when its market's
+    grid (`ranges`, market_price_ranges) has it, else the nearest price on the
+    grid away from the taker -- a bid down, an ask up. None when no price
+    0 < p < 100 is left that way. With no `ranges`, the penny grid when
+    `price_step` is a cent, else `px` as it is (the layout is unknown)."""
+    rs = [tuple(int(v) for v in r) for r in (ranges or ())]
+    if not rs:
+        if float(price_step) < 0.01 - 1e-12:
+            return float(px)
+        rs = [(0, 10000, 100)]
+    u = int(round(float(px) * 100))
+    if any(s <= u <= e and (u - s) % st == 0 for s, e, st in rs):
+        new_u: Optional[int] = u
+    elif side == "bid":
+        c = [s + ((min(u, e) - s) // st) * st for s, e, st in rs if u >= s]
+        new_u = max(c) if c else None
+    else:
+        c = []
+        for s, e, st in rs:
+            base = max(u, s)
+            x = s + -(-(base - s) // st) * st      # the first tick at or over it
+            if x <= e:
+                c.append(x)
+        new_u = min(c) if c else None
+    if new_u is None or not 0 < new_u < 10000:
+        return None
+    return new_u / 100.0
+
+
+def grid_snap_quotes(quotes: List["Quote"], ranges, price_step: float = 0.01
+                     ) -> Tuple[List["Quote"], List[Tuple[str, float, Optional[float]]]]:
+    """PRICE GRID SNAP on one market's rungs (see PRICE_GRID_SNAP): each rung
+    off its market's grid re-priced at grid_snap_price, two landing on one
+    price merged, one with no price left dropped. Returns (quotes, moved):
+    moved = [(side, price before, after -- None when it dropped)], [] when
+    every rung was on the grid (the quotes come back as they were)."""
+    snapped: List["Quote"] = []
+    moved: List[Tuple[str, float, Optional[float]]] = []
+    for q in quotes:
+        px = float(q.price_exact if q.price_exact is not None else q.price_cents)
+        new = grid_snap_price(px, q.book_side, ranges, price_step)
+        if new is not None and abs(new - px) < 1e-9:
+            snapped.append(q)
+            continue
+        moved.append((q.book_side, round(px, 2), None if new is None else round(new, 2)))
+        if new is None:
+            continue
+        if abs(new - round(new)) < 1e-9:
+            snapped.append(replace(q, price_cents=int(round(new)), price_exact=None))
+        else:
+            bucket = math.floor(new) if q.book_side == "bid" else math.ceil(new)
+            snapped.append(replace(q, price_cents=int(bucket), price_exact=round(new, 2)))
+    if not moved:
+        return list(quotes), []
+    out: List["Quote"] = []
+    for q in snapped:                        # two rungs on one price: one rung
+        for i, x in enumerate(out):
+            if (x.book_side, x.price_cents, x.price_exact, x.is_pad) == (
+                    q.book_side, q.price_cents, q.price_exact, q.is_pad):
+                out[i] = replace(x, count=int(x.count) + int(q.count))
+                break
+        else:
+            out.append(q)
+    return out, moved
+
+
 def orderbook_exact_levels(orderbook_response: dict
                            ) -> Tuple[List[List[float]], List[List[float]]]:
     """(yes_levels, no_levels) as [price_cents_2dp, qty], ascending, keeping
@@ -37577,6 +37693,9 @@ class MarketMeta:
     # Kalshi price granularity in dollars (0.01 = the penny grid; the sports
     # ladders / escalators trade in 0.0001 steps -- see subpenny_snap)
     price_step: float = 0.01
+    # ...and its whole grid, market_price_ranges: (start, end, step) in 0.0001
+    # dollars; () = unknown (PRICE GRID SNAP then reads price_step)
+    price_ranges: Tuple[Tuple[int, int, int], ...] = ()
 
 
 @dataclass
@@ -38070,6 +38189,7 @@ class IncentiveMarketMaker:
         self._natnom_try_at = 0.0
         self._natnom_missing: Dict[str, Set[str]] = {}
         self._natnom_noted: Dict[str, tuple] = {}
+        self._grid_snap_noted: Dict[str, tuple] = {}   # PRICE GRID SNAP's last note per market
         self._natnom_summary: Optional[tuple] = None
         # NATIONAL NOMINEE BID CEILING: the national YES asks per paired series,
         # and what it re-prices per market, last logged
@@ -45756,7 +45876,8 @@ class IncentiveMarketMaker:
                 volume=volume, status=m.get("status", ""),
                 open_time=parse_iso_utc(m.get("open_time", "")),
                 program_start=info.get("start"),
-                price_step=market_price_step(m))
+                price_step=market_price_step(m),
+                price_ranges=market_price_ranges(m))
             # BOOK LEAD: the quiet test (its own copy of Kalshi's 24h volume:
             # meta.volume_24h stays as the callers that set it leave it) and
             # the time to the decision
@@ -51170,7 +51291,8 @@ class IncentiveMarketMaker:
             dollars_per_day=0.0, program_end=None, target_size=0.0,
             discount_factor=0.5, cutoff=cutoff, cutoff_src=src,
             close_time=parse_iso_utc(m.get("close_time", "")),
-            price_step=market_price_step(m))
+            price_step=market_price_step(m),
+            price_ranges=market_price_ranges(m))
 
     def _pause_close_manage(self, managed: Dict[str, "MarketMeta"],
                             positions: Dict[str, float]) -> None:
@@ -55226,6 +55348,25 @@ class IncentiveMarketMaker:
             # and its BID CEILING (NATNOM_BID_CEIL_MODE): an adding YES bid at
             # most the national YES ask + NATNOM_BID_CEIL_C
             mq = self._natnom_floor(t, meta, mq, now_ts, own_pos)
+            # PRICE GRID SNAP (PRICE_GRID_SNAP): the last step that re-prices a
+            # rung -- each one off its market's grid goes to the nearest price
+            # on it away from the taker, so no path's price is refused
+            # invalid_price (EARN ONLY then judges the price that will rest)
+            if mq and PRICE_GRID_SNAP:
+                mq, _gs_moved = grid_snap_quotes(mq, meta.price_ranges, meta.price_step)
+                _gs_key = tuple(sorted(_gs_moved, key=str))
+                if _gs_key != self._grid_snap_noted.get(t, ()):
+                    if _gs_key:
+                        log(f"{self.tag} price grid snap {t}: " + "; ".join(
+                            f"{sd} {a:g}c -> " + ("dropped" if b is None else f"{b:g}c")
+                            for sd, a, b in _gs_key)
+                            + " (off the market's price grid: "
+                            + (", ".join(f"{s_ / 100:g}-{e_ / 100:g}c by {st_ / 100:g}c"
+                                         for s_, e_, st_ in meta.price_ranges)
+                               or f"step {meta.price_step * 100:g}c") + ")")
+                        self._grid_snap_noted[t] = _gs_key
+                    else:
+                        self._grid_snap_noted.pop(t, None)
             # GOODREADS CHEAP-ASK BLOCK (GOODREADS_CHEAP_ASK_MODE): no KXGOODREADS
             # YES ask at 10c or under (a side tying up 90c+) rests, but the close
             # of a long, up to the position -- after every path that builds a

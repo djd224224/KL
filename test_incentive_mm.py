@@ -55252,6 +55252,199 @@ class TestNationalNomineeFloor(unittest.TestCase):
         self.assertEqual(sum("! national nominee floor: read" in s for s in lines), 1, lines[-20:])
 
 
+class TestPriceGridSnap(unittest.TestCase):
+    """PRICE GRID SNAP (Jack 2026-12-08: "Do this task here", on fixing the
+    10.80c invalid_price asks). From 08:16 ET 12/08 the national nominee floor
+    (12c national bid less its 10% slack) re-priced our 9.9c wave-unwind asks
+    on KXDPRESPRIMARY-28PA-GNEW / -28KY-GNEW to 10.80c, a price Kalshi's
+    tapered_deci_cent grid has no tick for (0.1c only under 10c and over 90c):
+    1,277 rejects, PA's close resting nowhere. Every rung now goes out on its
+    market's own grid, the nearest price away from the taker."""
+
+    TAPERED = [{"end": "0.1000", "start": "0.0000", "step": "0.0010"},
+               {"end": "0.9000", "start": "0.1000", "step": "0.0100"},
+               {"end": "1.0000", "start": "0.9000", "step": "0.0010"}]
+    TAP = ((0, 1000, 10), (1000, 9000, 100), (9000, 10000, 10))
+    CENT = ((0, 10000, 100),)
+
+    def test_market_price_ranges(self):
+        f = imm.market_price_ranges
+        self.assertEqual(f({"price_level_structure": "tapered_deci_cent",
+                            "price_ranges": self.TAPERED}), self.TAP)
+        self.assertEqual(f({"price_ranges": [{"start": "0.0000", "end": "1.0000",
+                                              "step": "0.0100"}]}), self.CENT)
+        self.assertEqual(f({"price_ranges": [{"start": "0", "end": "1",
+                                              "step": "0.0001"}]}), ((0, 10000, 1),))
+        # none, or one that does not parse: unknown
+        self.assertEqual(f({}), ())
+        self.assertEqual(f(None), ())
+        self.assertEqual(f({"price_ranges": [{"start": "0", "end": "1", "step": "x"}]}), ())
+        self.assertEqual(f({"price_ranges": [{"start": "0", "end": "1", "step": "0"}]}), ())
+
+    def test_grid_snap_price(self):
+        g = imm.grid_snap_price
+        # the GNEW asks: 10.8c is in the whole-cent middle -> 11c (a bid: 10c)
+        self.assertEqual(g(10.8, "ask", self.TAP), 11.0)
+        self.assertEqual(g(10.8, "bid", self.TAP), 10.0)
+        # prices on the grid stay, both tenths ends and whole cents
+        for px in (9.9, 0.1, 0.2, 10.0, 11.0, 90.0, 90.1, 99.9, 55.0):
+            for sd in ("bid", "ask"):
+                self.assertEqual(g(px, sd, self.TAP), px, (px, sd))
+        self.assertEqual(g(89.5, "ask", self.TAP), 90.0)
+        self.assertEqual(g(89.5, "bid", self.TAP), 89.0)
+        # under the first tick: a bid has no price left, an ask goes to 0.1c
+        self.assertIsNone(g(0.05, "bid", self.TAP))
+        self.assertEqual(g(0.05, "ask", self.TAP), 0.1)
+        self.assertIsNone(g(99.95, "ask", self.TAP))
+        # a whole-cent book: the 11/25 half cents (bids down, the ask up)
+        self.assertEqual(g(16.5, "bid", self.CENT), 16.0)
+        self.assertEqual(g(91.5, "bid", self.CENT), 91.0)
+        self.assertEqual(g(67.5, "ask", self.CENT), 68.0)
+        self.assertIsNone(g(99.5, "ask", self.CENT))
+        # a centi grid (0.0001 dollars) has every 2-dp price
+        self.assertEqual(g(19.15, "bid", ((0, 10000, 1),)), 19.15)
+        # no ranges: the penny grid for a penny step, else as built
+        self.assertEqual(g(10.8, "ask", (), 0.01), 11.0)
+        self.assertEqual(g(10.8, "ask", (), 0.001), 10.8)
+        # float noise in the price is read to the hundredth of a cent
+        self.assertEqual(g(10.799999999, "ask", self.TAP), 11.0)
+        self.assertEqual(g(9.900000001, "ask", self.TAP), 9.9)
+
+    def test_grid_snap_quotes(self):
+        q = imm.Quote
+        T = "KXDPRESPRIMARY-28PA-GNEW"
+        # the GNEW unwind ask: 769 @ 10.8c goes out at 11c, a whole cent
+        out, moved = imm.grid_snap_quotes([q(T, "ask", 11, 769, price_exact=10.8)],
+                                          self.TAP, 0.001)
+        self.assertEqual([(x.book_side, x.price_cents, x.price_exact, x.count) for x in out],
+                         [("ask", 11, None, 769)])
+        self.assertEqual(moved, [("ask", 10.8, 11.0)])
+        # on the grid: the very same quotes back, nothing moved
+        ok = [q(T, "bid", 6, 500, price_exact=6.9), q(T, "ask", 10, 300, price_exact=9.9),
+              q(T, "ask", 12, 200), q(T, "ask", 99, 5000, is_pad=True),
+              q(T, "bid", 0, 1600, price_exact=0.2)]
+        out, moved = imm.grid_snap_quotes(ok, self.TAP, 0.001)
+        self.assertEqual(moved, [])
+        self.assertEqual(len(out), len(ok))
+        self.assertTrue(all(a is b for a, b in zip(out, ok)))
+        # two rungs landing on one price merge (either order); a pad keeps its own
+        out, moved = imm.grid_snap_quotes(
+            [q(T, "ask", 11, 50), q(T, "ask", 11, 100, price_exact=10.8),
+             q(T, "ask", 11, 7, is_pad=True)], self.TAP, 0.001)
+        self.assertEqual(sorted((x.price_cents, x.price_exact, x.count, x.is_pad) for x in out),
+                         [(11, None, 7, True), (11, None, 150, False)])
+        # a sub-tick bid has no price left: dropped, and said so
+        out, moved = imm.grid_snap_quotes([q(T, "bid", 0, 900, price_exact=0.05),
+                                           q(T, "bid", 6, 10, price_exact=6.9)], self.TAP, 0.001)
+        self.assertEqual([(x.price_cents, x.price_exact) for x in out], [(6, 6.9)])
+        self.assertEqual(moved, [("bid", 0.05, None)])
+        # a 0.1c rung over 10c on a whole-cent middle, a bid: down to the cent
+        out, _m = imm.grid_snap_quotes([q(T, "bid", 16, 10, price_exact=16.5)], self.CENT)
+        self.assertEqual((out[0].price_cents, out[0].price_exact), (16, None))
+        # the knob is in the config hash
+        self.assertIn("PRICE_GRID_SNAP", imm._CONFIG_CODE_KNOBS)
+
+    def test_market_meta_carries_the_grid(self):
+        m = {"ticker": "KXFOO-1", "price_level_structure": "tapered_deci_cent",
+             "price_ranges": self.TAPERED}
+        meta = imm.MarketMeta(ticker="KXFOO-1", event_ticker="KXFOO", series="KXFOO",
+                              dollars_per_day=1.0, program_end=None, target_size=1000,
+                              discount_factor=0.5, cutoff=None, close_time=None,
+                              price_step=imm.market_price_step(m),
+                              price_ranges=imm.market_price_ranges(m))
+        self.assertEqual((meta.price_step, meta.price_ranges), (0.001, self.TAP))
+        # a meta built without one keeps the old behaviour
+        self.assertEqual(imm.MarketMeta(
+            ticker="KXFOO-1", event_ticker="KXFOO", series="KXFOO", dollars_per_day=1.0,
+            program_end=None, target_size=1000, discount_factor=0.5, cutoff=None,
+            close_time=None).price_ranges, ())
+
+    SER, NAT = "KXFOOPRIM", "KXFOONOM-28"
+    EV = "KXFOOPRIM-28PA"
+    T = "KXFOOPRIM-28PA-GNEW"
+
+    def _cycle(self, snap):
+        """A dry cycle on 28PA-GNEW's shape: a tapered_deci_cent state primary
+        whose YES ask sits at 9.9c, the national nominee market bid 12c, the
+        launcher's -1.5c slack capped at 10% (1.2c): the floor is 10.8c."""
+        _clean_persist()
+        test = self
+
+        class _TapClient(FakeClient):
+            def __init__(self_):
+                super().__init__()
+                now = datetime.now(timezone.utc)
+                start = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                end = (now + timedelta(days=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                far = (now + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                self_.programs = [
+                    {"market_ticker": test.T, "incentive_type": "liquidity",
+                     "period_reward": 7000000, "target_size_fp": "1000.00",
+                     "discount_factor_bps": 5000, "paid_out": False,
+                     "start_date": start, "end_date": end}]
+                self_.markets = {test.T: {
+                    "ticker": test.T, "event_ticker": test.EV, "status": "active",
+                    "close_time": far, "yes_bid_dollars": "0.0690",
+                    "yes_ask_dollars": "0.0990", "volume_fp": "3000.00",
+                    "price_level_structure": "tapered_deci_cent",
+                    "price_ranges": test.TAPERED}}
+                self_.books = {test.T: {"orderbook_fp": {
+                    "yes_dollars": [["0.0550", "2000"], ["0.0690", "1500"]],
+                    "no_dollars": [["0.9000", "2000"], ["0.9010", "1500"]]}}}
+
+            def get(self_, path, params=None):
+                if path == "/events" and (params or {}).get("series_ticker") == test.SER:
+                    return {"events": [{"event_ticker": test.EV, "markets": [
+                        {"ticker": test.T, "yes_sub_title": "Gavin Newsom"}]}], "cursor": ""}
+                if path == f"/events/{test.NAT}":
+                    return {"event": {"markets": [
+                        {"ticker": f"{test.NAT}-GN", "yes_sub_title": "Gavin Newsom",
+                         "status": "active", "yes_bid_dollars": "0.1200"}]}}
+                return super().get(path, params)
+
+        with mock.patch.object(imm, "LADDER_MODE", "atref"), \
+                mock.patch.object(imm, "PRICE_GRID_SNAP", snap), \
+                mock.patch.object(imm, "NATNOM_FLOOR_MODE", "on"), \
+                mock.patch.object(imm, "NATNOM_BID_CEIL_MODE", "off"), \
+                mock.patch.object(imm, "NATNOM_EVENTS", {self.SER: self.NAT}), \
+                mock.patch.object(imm, "NATNOM_FLOOR_ADJ_C", -1.5), \
+                mock.patch.object(imm, "NATNOM_FLOOR_SLACK_FRAC", 0.10), \
+                mock.patch.object(imm, "LONE_REF_GUARD_MODE", "off"), \
+                mock.patch.object(imm, "LEVELS", [(0, 20)]), \
+                mock.patch.object(imm, "MAX_JOIN_SPREAD_CENTS", 99), \
+                mock.patch.object(imm, "JOIN_AHEAD_MODE", "off"):
+            bot = IncentiveMarketMaker(client=_TapClient(), live=False)
+            lines = []
+            with mock.patch.object(imm, "log", lines.append):
+                bot.run_cycle()
+                bot.state.universe_at = time.time()
+                bot.run_cycle()
+                bot.run_cycle()
+        asks = sorted((o["yes_price"], o["yes_price_exact"])
+                      for o in bot.state.sim_orders.values()
+                      if o["ticker"] == self.T and o["book_side"] == "ask"
+                      and o["yes_price"] < imm.PAD_ASK_CENTS)
+        return asks, lines
+
+    def test_the_nominee_floor_on_a_tapered_book_rests_on_the_grid(self):
+        asks, lines = self._cycle(True)
+        self.assertEqual(asks, [(11, None)],
+                         (asks, [s for s in lines if "nominee" in s or "grid" in s]))
+        self.assertTrue(any(
+            f"price grid snap {self.T}: ask 10.8c -> 11c (off the market's price grid: "
+            "0-10c by 0.1c, 10-90c by 1c, 90-100c by 0.1c)" in s for s in lines),
+            [s for s in lines if "grid" in s])
+        # logged once while it holds, not every cycle
+        self.assertEqual(sum(f"price grid snap {self.T}" in s for s in lines), 1)
+
+    def test_off_the_old_off_grid_price_goes_out(self):
+        # the bug, kept behind the switch: the 10.8c that Kalshi refused
+        asks, lines = self._cycle(False)
+        self.assertEqual(asks, [(11, 10.8)],
+                         (asks, [s for s in lines if "nominee" in s or "grid" in s]))
+        self.assertFalse(any("price grid snap" in s for s in lines))
+
+
 class TestNationalNomineeBidCeiling(TestNationalNomineeFloor):
     """Jack 2026-11-19: "build it, with a 6c buffer", to "Build the national
     price ceiling for state-primary bids?", after Mark Kelly's Arizona book
