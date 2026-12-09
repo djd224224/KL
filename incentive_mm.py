@@ -33664,8 +33664,9 @@ def market_price_step(m: Optional[dict]) -> float:
 #     breakeven_whole_cent (11/08, 206 rejects) and unwind_only_quotes'
 #     price_step (11/25, 14).
 # The rule, one place for every path: the LAST re-pricing step of each
-# market's quotes (after the twin check and the nominee floor, before EARN
-# ONLY judges them) moves a rung whose price is off its market's grid to the
+# market's quotes (after the twin check, the nominee floor and the far CPI
+# surface, before EARN ONLY judges them) moves a rung whose price is off its
+# market's grid to the
 # nearest price on it AWAY from the taker (a bid down, an ask up). Rungs
 # landing on one price merge; a rung with no price left on the grid
 # (a bid under the first tick) drops. A rung already on the grid is never
@@ -55335,25 +55336,6 @@ class IncentiveMarketMaker:
             # and its BID CEILING (NATNOM_BID_CEIL_MODE): an adding YES bid at
             # most the national YES ask + NATNOM_BID_CEIL_C
             mq = self._natnom_floor(t, meta, mq, now_ts, own_pos)
-            # PRICE GRID SNAP (PRICE_GRID_SNAP): the last step that re-prices a
-            # rung -- each one off its market's grid goes to the nearest price
-            # on it away from the taker, so no path's price is refused
-            # invalid_price (EARN ONLY then judges the price that will rest)
-            if mq and PRICE_GRID_SNAP:
-                mq, _gs_moved = grid_snap_quotes(mq, meta.price_ranges, meta.price_step)
-                _gs_key = tuple(sorted(_gs_moved, key=str))
-                if _gs_key != self._grid_snap_noted.get(t, ()):
-                    if _gs_key:
-                        log(f"{self.tag} price grid snap {t}: " + "; ".join(
-                            f"{sd} {a:g}c -> " + ("dropped" if b is None else f"{b:g}c")
-                            for sd, a, b in _gs_key)
-                            + " (off the market's price grid: "
-                            + (", ".join(f"{s_ / 100:g}-{e_ / 100:g}c by {st_ / 100:g}c"
-                                         for s_, e_, st_ in meta.price_ranges)
-                               or f"step {meta.price_step * 100:g}c") + ")")
-                        self._grid_snap_noted[t] = _gs_key
-                    else:
-                        self._grid_snap_noted.pop(t, None)
             # GOODREADS CHEAP-ASK BLOCK (GOODREADS_CHEAP_ASK_MODE): no KXGOODREADS
             # YES ask at 10c or under (a side tying up 90c+) rests, but the close
             # of a long, up to the position -- after every path that builds a
@@ -55377,6 +55359,26 @@ class IncentiveMarketMaker:
                         log(f"{self.tag} cpi-far surface {t}: {list(_cf_b)} -> {list(_cf_a)} "
                             f"(bid<={_cf_lim[0]} ask>={_cf_lim[1]}, position {own_pos:+.0f})")
                     _cf_notes[t] = _cf_key
+            # PRICE GRID SNAP (PRICE_GRID_SNAP): the last step that re-prices a
+            # rung (after the nominee floor and the far CPI surface) -- each one
+            # off its market's grid goes to the nearest price on it away from
+            # the taker, so no path's price is refused invalid_price (EARN ONLY
+            # then judges the price that will rest)
+            if mq and PRICE_GRID_SNAP:
+                mq, _gs_moved = grid_snap_quotes(mq, meta.price_ranges, meta.price_step)
+                _gs_key = tuple(sorted(_gs_moved, key=str))
+                if _gs_key != self._grid_snap_noted.get(t, ()):
+                    if _gs_key:
+                        log(f"{self.tag} price grid snap {t}: " + "; ".join(
+                            f"{sd} {a:g}c -> " + ("dropped" if b is None else f"{b:g}c")
+                            for sd, a, b in _gs_key)
+                            + " (off the market's price grid: "
+                            + (", ".join(f"{s_ / 100:g}-{e_ / 100:g}c by {st_ / 100:g}c"
+                                         for s_, e_, st_ in meta.price_ranges)
+                               or f"step {meta.price_step * 100:g}c") + ")")
+                        self._grid_snap_noted[t] = _gs_key
+                    else:
+                        self._grid_snap_noted.pop(t, None)
             # EARN ONLY (EARN_ONLY_MODE): the very last step -- no rung the
             # program's walk would not pay rests, but for the unwind -- a
             # purposeful one (UNWIND REACH: reduce-only, the cheap at-cap
