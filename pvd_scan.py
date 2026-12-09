@@ -530,6 +530,42 @@ def ref_px(levels: dict):
     return None
 
 
+def ref_limits(qb, qa):
+    """A new entry's limits off its references when it has no last trade: whole cents, as the bot
+    reads them (int()), so a sub-cent bid reference's limit is 1c (0.2c -> 1, never 0) and a sub-cent
+    ask's 99c (99.8c -> 99)."""
+    return int(math.ceil(qb - 1e-9)), int(math.floor(qa + 1e-9))
+
+
+def subcent_ref(ob: dict, own_x: list, side: str, target: float):
+    """(WAVE SUB-CENT REFERENCE, Jack 2026-12-08: "Yes, build it") a side's exact reference on a
+    book priced in tenths of a cent, our own orders netted out, for a side whose whole-cent
+    reference is the 0c bucket (a bid) or 100c (an ask): the bid's YES price, or the ask's
+    (100 - the NO side's reference), where the bot rests it (imm.pvd_subcent_ref_quotes). None
+    with the bot's switch off (IMM_PVD_SUBCENT_REF) or at a price its guard does not admit
+    (imm.pvd_subcent_ok: a bid 0.1c up to under 1c, an ask over 99c up to 99.9c)."""
+    if imm.PVD_SUBCENT_REF_MODE != "on":
+        return None
+    yx, nx = imm.orderbook_exact_levels(ob)
+    lv = {}
+    for px, q in (yx if side == "bid" else nx):
+        k = round(float(px), 2)
+        lv[k] = lv.get(k, 0.0) + float(q)
+    for sd, ypx, rem in own_x:
+        if sd == side:
+            k = round(float(ypx) if side == "bid" else 100.0 - float(ypx), 2)
+            if k in lv:
+                lv[k] = max(0.0, lv[k] - float(rem))
+    r = imm.exact_side_reference([[p, q] for p, q in lv.items() if q > 1e-9], target)
+    if r is None:
+        return None
+    px = r if side == "bid" else round(100.0 - r, 2)
+    tick = imm.PVD_SUBCENT_TICK
+    if side == "bid":
+        return px if tick - 1e-9 <= px < 1.0 else None
+    return px if 99.0 < px <= 100.0 - tick + 1e-9 else None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--write", action="store_true")
@@ -703,7 +739,7 @@ def scan(write: bool) -> int:
             if x["last"]:
                 e["bid_max"], e["ask_min"] = math.floor(x["last"] - x["c"]), math.ceil(x["last"] + x["c"])
             else:
-                e["bid_max"], e["ask_min"] = x["qb"], x["qa"]
+                e["bid_max"], e["ask_min"] = ref_limits(x["qb"], x["qa"])
             if x["bs"] != x["size"]:
                 e["bid_size"] = x["bs"]
             if x["as_"] != x["size"]:
@@ -1020,7 +1056,7 @@ def score_and_pick(client, cands, L, now, summary):
     if not past:
         return []
     # our resting orders: netted out of the books; and the PVD collateral now resting
-    own, cursor = {}, None
+    own, own_x, cursor = {}, {}, None          # (own_x: exact prices, for WAVE SUB-CENT REFERENCE)
     for _ in range(40):
         q = {"status": "resting", "limit": 1000}
         if cursor:
@@ -1032,6 +1068,9 @@ def score_and_pick(client, cands, L, now, summary):
             bp = imm.order_yes_book_cents(o)
             if bp:
                 own.setdefault(o["ticker"], []).append((bp[0], bp[1], imm.order_remaining(o)))
+                ox_ = imm.order_yes_exact_cents(o)
+                own_x.setdefault(o["ticker"], []).append(
+                    (bp[0], ox_ if ox_ is not None else float(bp[1]), imm.order_remaining(o)))
         cursor = r.get("cursor")
         if not cursor or not r.get("orders"):
             break
@@ -1056,6 +1095,7 @@ def score_and_pick(client, cands, L, now, summary):
     left = []                                   # (LEFT OUT) every market left out, by name
     clears_s, clears_skip = 0.0, 0              # ...the time "what clears" took, and the ones past it
     n_held, held_nobook, n_lvl_under = 0, [], 0
+    n_sub = 0                                   # (WAVE SUB-CENT REFERENCE) sides judged at one
     mults, carry_tab = {}, {}
     if CARRY and MULT_FILE:
         try:
@@ -1090,6 +1130,19 @@ def score_and_pick(client, cands, L, now, summary):
         kind = "dead" if ba - bb >= 30 else "live"
         qb = ref_px(y) or min(y)
         qa = 100 - (ref_px(n) or min(n))
+        # (WAVE SUB-CENT REFERENCE) a side whose whole-cent reference is the 0c bucket (a bid) or
+        # 100c (an ask), on a wave whose band reaches 1c / 99c, is judged at the exact reference
+        # the bot rests it at (KXDPRESPRIMARY-28AR-JPRI 12/08: 1,000 at 0.1c, 100 at 0.2c under a
+        # 100-lot 1c top read 0c, below the band: "off on purpose", where the bot rests at 0.2c)
+        sub_b = sub_a = False
+        if qb == 0 and BAND_LO <= 1:
+            x_ = subcent_ref(ob, own_x.get(t, []), "bid", pr["target"])
+            if x_ is not None:
+                qb, sub_b = x_, True
+        if qa == 100 and BAND_HI >= 99:
+            x_ = subcent_ref(ob, own_x.get(t, []), "ask", pr["target"])
+            if x_ is not None:
+                qa, sub_a = x_, True
         tb_c, ta_c = touch_costs(ob, bb, 100 - ba)      # the tune's tier / cap prices
         cap_b, cap_a = cap_for(t, tb_c), cap_for(t, ta_c)
         last = float(m.get("last_price_dollars") or 0) * 100 or None
@@ -1100,9 +1153,9 @@ def score_and_pick(client, cands, L, now, summary):
         near_last_b = WAVE_FOLLOW_BOOK or last is None or qb <= math.floor(last - c)
         near_last_a = WAVE_FOLLOW_BOOK or last is None or qa >= math.ceil(last + c)
         ok_b = (2 <= qb <= 99) if dec == "bid" else \
-            (BAND_LO <= qb <= BAND_HI and near_last_b and not (no_losing and dec == "ask"))
+            ((BAND_LO <= qb <= BAND_HI or sub_b) and near_last_b and not (no_losing and dec == "ask"))
         ok_a = (2 <= qa <= 99) if dec == "ask" else \
-            (BAND_LO <= qa <= BAND_HI and near_last_a and not (no_losing and dec == "bid"))
+            ((BAND_LO <= qa <= BAND_HI or sub_a) and near_last_a and not (no_losing and dec == "bid"))
         t_from = max(now, pr["start"])
         hrs = SIM_HOURS or (pr["end"] - t_from).total_seconds() / 3600
         if not (ok_b or ok_a):
@@ -1276,12 +1329,16 @@ def score_and_pick(client, cands, L, now, summary):
             held_, n_held = HELD[t], n_held + 1
         cb, ca = sized or tiered or capped(fb, fa)
         coll = (cb * qb / 100 if ok_b else 0) + (ca * (100 - qa) / 100 if ok_a else 0)
+        n_sub += int(sub_b and ok_b) + int(sub_a and ok_a)
         scored.append(dict(tiered=tiered, sized=sized, mult=mult, carried=carried, held=held_, usd=usd_sized,
                            lvl=lvl_, lvl_rec=lvl_rec if lvl_ is not None else None,
                            t=t, ev=m.get("event_ticker"), kind=kind, dec=dec, last=last, size=s, bs=bs, as_=as_,
                            rate=r, proj=r * hrs / 24, coll=coll, roi=r / coll if coll else 0.0, pd=pr["pd"],
                            start=pr["start"], end=pr["end"], ext=bool(pr.get("extend")),
                            relit=t in L and not pr.get("extend"), book=f"{bb}x{ba}", qb=qb, qa=qa, c=c))
+    summary["subcent_ref_sides"] = n_sub
+    if n_sub:
+        log(f"judged at a sub-cent reference (WAVE SUB-CENT REFERENCE): {n_sub} sides")
     if LEFT_OUT:
         left.sort(key=lambda x: (x["why"] != "under bar", -((x.get("tried") or {}).get("proj") or 0.0)))
         summary["_left_out"] = left
