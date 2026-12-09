@@ -2778,6 +2778,54 @@ class IdeasTests(Base):
         # no stop, no numbers; the program (MODELLED) cell sits between (unknown: not read here)
         self.assertTrue(rows["KXOLD"].endswith("|  | unknown | never quoted |"), rows["KXOLD"])
 
+    def test_a_night_row_at_the_familys_size_and_the_members_table(self):
+        # THE NIGHTS FIXES (2026-12-09): a night block says its size and takes no family tax; the
+        # members' size check prints whole, its family line first
+        night = {"series": "KXNIGHT", "block": "00-07", "net": 3.0, "windows_left": 6, "prize": 3.5,
+                 "trading": -0.5, "markout": {"worst": -1.0, "settled": None}, "events": 4, "thin": False,
+                 "jumps": {"in": 0.0, "rest": 1.0}, "q": 0.02, "stop": None, "own": None, "veto": None,
+                 "family": "Politics", "tax": 0.9, "call": "ADD", "not_enrolled_call": "ADD: weekly data",
+                 "size": {"mult": 6.0, "rewards_x": 1.464, "fills_x": 1.66}}
+        day = dict(night, series="KXDAY", block="07-12", size=None)
+        nm = {"size": 6.0, "step": 8.0, "rewards_x": 1.171, "fills_x": 1.234, "window": ["2026-11-11", "2026-12-08"],
+              "min_nights": 5, "min_gain": 0.5, "family_min_gain": 5.0, "cap": 6.67, "daily_loss": 100.0,
+              "cap_note": "the night total-size cap (x6.67) trims only the deep-book multiplier, never the family's "
+                          "own size: it does not bind the step",
+              "family": {"gain_night": 6.1, "p": 0.0, "members": 4, "thin": 2, "losing": ["KXLOSE"],
+                         "gain_without_losing": 6.6, "call": "SIZE UP"},
+              "rows": [{"series": "KXUP", "call": "SIZE UP", "nights": 6, "nights_at_size": 6, "first": "2026-12-02",
+                        "last": "2026-12-07", "rew_night": 40.0, "trading_night": 0.0, "net_night": 40.0, "tax": 0.0,
+                        "gain_night": 6.86, "fills": 6, "unmarked": 0},
+                       {"series": "KXNEVER", "call": "THIN", "nights": 0, "nights_at_size": 0, "first": None,
+                        "last": None, "rew_night": None, "trading_night": None, "net_night": None, "tax": None,
+                        "gain_night": None, "fills": 0, "unmarked": 0}]}
+        out = []
+        rv.render_ideas({"ideas": [night, day], "bar": {"night_size": 6.0, "night_keep": True,
+                                                        "size_model": {"rewards": 0.55, "fills": 0.731}},
+                         "night_members": nm}, out.append)
+        text = "\n".join(out)
+        rows = {ln.split(" | ")[0][2:]: ln for ln in out if ln.startswith("| KX")}
+        self.assertIn("| 00-07 at x6 |", rows["KXNIGHT"])
+        self.assertIn("Politics (tax n/a: a night keeps the tape's net)", rows["KXNIGHT"])
+        self.assertIn("| 07-12 |", rows["KXDAY"])
+        self.assertIn("Politics (0.9)", rows["KXDAY"])
+        self.assertIn("Night blocks are priced at the family's size, x6", text)
+        self.assertIn("Nights members' size (THE NIGHTS FIXES, 12/09", text)
+        self.assertIn("SIZE UP: the step adds +6.10 a night over 4 members", text)
+        self.assertIn("losing KXLOSE, without them +6.60", text)
+        self.assertIn("it does not bind the step", text)
+        self.assertTrue(rows["KXUP"].startswith("| KXUP | SIZE UP | 6 (6) | 2026-12-02 | 2026-12-07 | 40.0 | 0.0 |"),
+                        rows["KXUP"])
+        self.assertTrue(rows["KXNEVER"].startswith("| KXNEVER | THIN | 0 (0) |  |  | n/a |"), rows["KXNEVER"])
+        self.assertIn("size", rv.IDEA_KEEP)
+        # a failed check says so; none at all prints nothing
+        out = []
+        rv.render_night_members({"error": "ValueError: x", "rows": []}, out.append)
+        self.assertIn("FAILED: ValueError: x", "\n".join(out))
+        out = []
+        rv.render_night_members({}, out.append)
+        self.assertEqual(out, [])
+
 
 
 CYCLE_HEADER = ("ts,ticker,ext_bid,ext_ask,yes_depth,no_depth,target,est_frac,qual_sides,acct_pos,own_pos,"

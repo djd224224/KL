@@ -12647,6 +12647,8 @@ IDEA_KEEP = ("block", "series", "title", "fam", "source", "why_not_quoted", "cal
              # R-261202-05 / R-261201-12 (2026-12-08)
              "family", "tax", "net_kept", "net_kept_total", "kept_basis", "rewards_why", "not_enrolled_call",
              "news_in_window", "moved_by_ratio",
+             # THE NIGHTS FIXES (2026-12-09): a night block priced at the family's size
+             "size",
              "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day")
 
 
@@ -12683,7 +12685,8 @@ def sec_ideas(day: date) -> dict:
            "quiet_moved": res.get("quiet_moved"), "tax_cut": res.get("tax_cut"),
            "with_p": res.get("with_p"), "inputs": res.get("inputs") or {}, "bar": res.get("bar") or {},
            "lines": imm_ideas.summary_lines(res), "open_ideas": open_ideas,
-           "quoted": res.get("quoted") or {}, "hourly": hourly}
+           "quoted": res.get("quoted") or {}, "hourly": hourly,
+           "night_members": res.get("night_members") or {}}
     try:
         out["program_life"] = attach_idea_life(out)
     except Exception as ex:                      # a report column, never a crash
@@ -12750,7 +12753,9 @@ def render_ideas(idx: dict, a) -> None:
     st = idx.get("stops") or {}
     if st.get("stopped") or st.get("errors") or st.get("commits"):     # the lookups ran (something was scored)
         a(f"Stops (R-261127-06): {st.get('stopped')} of the series scored are blocked in the bot or carry a dated "
-          f"stop of Jack's (from {st.get('patterns')} default block patterns and {st.get('commits')} commit subjects"
+          f"stop of Jack's (from {st.get('patterns')} default block patterns, {st.get('commits')} commit subjects"
+          + (f" and the bot's {st.get('hand_cuts')} hand-cut names (_CUT_* lists, inline blocklist entries, with "
+             "Jack's quote in the comment above)" if st.get("hand_cuts") is not None else "")
           + (f"; lookups failed: {'; '.join(st.get('errors') or [])}" if st.get("errors") else "")
           + "). A stopped block is a re-open question: name the stop and its date in the ask.")
 
@@ -12792,8 +12797,12 @@ def render_ideas(idx: dict, a) -> None:
             kept = sc.get("net_kept")
             kept_txt = "" if kept is None else f"{_f(kept):+.2f}" + (" (tax)" if sc.get("kept_basis") == "tax" else "")
             tx = sc.get("tax")
-            fam = _cell(sc.get("family") or sc.get("fam") or "", 30) + ("" if tx is None else f" ({tx})")
-            a(f"| {sc.get('series')} | {_cell(sc.get('title') or '', 50)} | {sc.get('block')} | {kept_txt} | "
+            night = sc.get("block") == imm_ideas.NIGHT_BLOCK
+            fam = _cell(sc.get("family") or sc.get("fam") or "", 30) + (
+                " (tax n/a: a night keeps the tape's net)" if night else ("" if tx is None else f" ({tx})"))
+            sz = sc.get("size") or {}
+            blk = f"{sc.get('block')}" + (f" at x{_f(sz.get('mult')):g}" if sz.get("mult") else "")
+            a(f"| {sc.get('series')} | {_cell(sc.get('title') or '', 50)} | {blk} | {kept_txt} | "
               f"{_f(sc.get('net')):+.2f} | {sc.get('windows_left')} | "
               f"{_f(sc.get('prize')):.2f} | {_f(sc.get('trading')):+.2f} | {fam} | "
               f"{mk.get('worst')} | {mk.get('settled')} | "
@@ -12801,10 +12810,18 @@ def render_ideas(idx: dict, a) -> None:
               f"{sc.get('q')} | {_cell(sc.get('not_enrolled_call') or '', 90)} | {_cell(sc.get('stop') or '', 160)} | "
               f"{_cell(sc.get('life') or 'unknown', 140)} | {_cell(tail, 220)} |")
 
+    if b.get("night_size"):
+        sm = b.get("size_model") or {}
+        a(f"Night blocks are priced at the family's size, x{_f(b.get('night_size')):g} (THE NIGHTS FIXES, 12/09): "
+          f"the pool's x3 rewards x (size/3)^{sm.get('rewards')} and our fills x (size/3)^{sm.get('fills')}, "
+          "MODELLED (the 12/06 size study); the floor check takes the same rewards. A night pass stays a night idea "
+          "whatever the all-day call (the scan call column says ADD where it would also enrol all day)"
+          + ("" if b.get("night_keep", True) else " -- OFF this run (IMM_IDEAS_NIGHT_KEEP=0)") + ".")
     tbl("Passing, not vetoed", idx.get("ideas"), "our own record")
     tbl("Vetoed (they pass the bar, but)", idx.get("vetoed"), "veto")
     tbl("The scan says ADD all day: enrolment (step 5), not a window", idx.get("enroll"), "our own record")
     tbl("Near misses (one of the four checks)", idx.get("near"), "our own record")
+    render_night_members(idx.get("night_members") or {}, a)
     if idx.get("untested"):
         a("Not on the tape yet (the read budget ran out): " + ", ".join(
             f"{u.get('series')} ({u.get('best_block')}, ${_f(u.get('total')):.0f} over the period)"
@@ -12813,6 +12830,35 @@ def render_ideas(idx: dict, a) -> None:
         a("Open ideas in the ledger (never offer one twice): " + "; ".join(
             f"{x['id']} {x['status']}: {x['title']}" for x in idx["open_ideas"]))
     render_quoted(idx.get("quoted") or {}, a)
+
+
+def render_night_members(nm: dict, a) -> None:
+    """The nights members' size check (imm_ideas.member_sizes; THE NIGHTS FIXES, 12/09)."""
+    if not nm:
+        return
+    import imm_ideas
+    a("\nNights members' size (THE NIGHTS FIXES, 12/09; the skill's step 5b): every member on its own nights")
+    if nm.get("error"):
+        a(f"FAILED: {nm['error']}")
+        return
+    for ln in imm_ideas.member_lines(nm)[:1]:
+        a(ln)
+    if not nm.get("rows"):
+        return
+    a(f"Rewards MODELLED by hour, fills MEASURED and marked to date; each night re-priced to today's x{_f(nm.get('size')):g} "
+      f"(MODELLED). The step x{_f(nm.get('size')):g} -> x{_f(nm.get('step')):g} adds rewards x {nm.get('rewards_x')} - 1 "
+      f"and trading x {nm.get('fills_x')} - 1. THIN under {nm.get('min_nights')} nights; LOSING = its own nights net "
+      f"below zero; SIZE UP = the step adds ${_f(nm.get('min_gain')):.2f}+ a night; else HOLD. The family's step is "
+      f"one knob (IMM_ASTEST_MLB_SIZE_MULT): offered when it adds ${_f(nm.get('family_min_gain')):.2f}+ a night at "
+      f"p <= 0.10. {nm.get('cap_note') or ''}.")
+    a("| series | call | nights (at today's size) | first | last | rewards/night | trading/night | net/night | "
+      "tax | the step/night | fills | unmarked |")
+    a("|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    for r in nm["rows"]:
+        a(f"| {r['series']} | {r['call']} | {r['nights']} ({r['nights_at_size']}) | {r.get('first') or ''} | "
+          f"{r.get('last') or ''} | {_na(r.get('rew_night'))} | {_na(r.get('trading_night'))} | "
+          f"{_na(r.get('net_night'))} | {_na(r.get('tax'))} | {_na(r.get('gain_night'))} | {r.get('fills')} | "
+          f"{r.get('unmarked')} |")
 
 
 def _na(v) -> str:

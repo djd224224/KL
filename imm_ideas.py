@@ -87,6 +87,19 @@ A pass in the 00-07 ET block needs no code: the series joins the night family
 too: the bot's NIGHT_OPEN (2026-12-06) lets a live member stand outside its day
 blocks, so a stop line is information for Jack's call, not a bar. Another block needs a new
 quote-window family in incentive_mm.py.
+THE NIGHTS FIXES (Jack 2026-12-09: "Yes, build them"). The 12/08 review offered no nights
+idea and the scan has never sized a member:
+  * a night pass stays a night idea whatever the all-day call: three night passes on series
+    the scan calls ADD all day were routed to "enroll" and never shown (KXISRAELCONFDATE
+    +$7.22 a night). The all-day ADD rides along (IMM_IDEAS_NIGHT_KEEP=0: the old routing);
+  * a night window is priced at the family's own size (the bot's run config, x6 since 12/06),
+    not the pool's x3: rewards x (size/3)^0.55, our fills x (size/3)^0.73 (MODELLED: the
+    12/06 size study's rewards elasticity and the 11/08 randomized test's fills x1.66 a
+    doubling); the floor check takes the same rewards (IMM_IDEAS_NIGHT_SIZE=0: x3);
+  * the members are sized on their own nights ("night_members", member_sizes);
+  * the stop column reads the bot's hand cuts (hand_cuts: each _CUT_* list and the
+    blocklist's inline entries, with Jack's quote in the comment above): the gas monthly
+    minimum read "no dated decision" under his 11/16 "turn off gas and diesel markets".
 EVERY 00-07 block scored, pass or fail, is also kept whole in ideas.json
 "night_blocks" (with "night_pool": the pool behind it), for the nights
 pilot's morning email, which shows each series considered and not added
@@ -158,6 +171,18 @@ BOOT_N = 2000
 # unlimited ideas"; it was 10 here, and the review wrote 2 a day of them)
 MAX_IDEAS = None
 MAX_NEAR = 6
+# THE NIGHTS FIXES (Jack 2026-12-09, above). The size model (MODELLED): rewards rise with size
+# at REWARD_ELASTICITY (the 12/06 size study: the 11/08 randomized size test 0.56, the 11/27
+# wave bid raise 0.55, RT Saturdays 0.55) and our fills at FILL_ELASTICITY (the 11/08 test:
+# x1.66 a doubling). SCAN_SIZE is the pool's x3 figure.
+SCAN_SIZE = 3.0
+REWARD_ELASTICITY = 0.55
+FILL_ELASTICITY = math.log2(1.66)
+MEMBER_MIN_NIGHTS = 5          # a member's own nights before its step is called
+MEMBER_MIN_GAIN = 0.50         # $ a night a member's step adds before it is a SIZE UP
+FAMILY_MIN_GAIN = 5.0          # $ a night the family's step adds before it is offered
+MEMBER_LOOKBACK_DAYS = 28      # the members' nights read (normalised to today's size)
+MEMBER_STEP = 4.0 / 3.0        # the step priced: x6 -> x8 (advised 12/06); IMM_IDEAS_NIGHT_STEP sets the size
 
 # tape rows (tape_open.py's): the key, then 14 sums
 KEY_COLS = ("series", "event", "et_hour", "wk", "hb", "pc", "st")
@@ -203,17 +228,15 @@ def ts_of(s) -> Optional[float]:
 
 # ---- the pool ------------------------------------------------------------
 
-def night_members(status_dir: Optional[str] = None) -> set:
-    """The night family's members in the bot's latest run config (they are
-    quoted already): the last row of the newest config_history file in
-    `status_dir` (code:ASTEST_MLB_SERIES, a frozenset repr, while
-    code:ASTEST_MLB_ENABLE is True)."""
+def run_config(status_dir: Optional[str] = None) -> Optional[dict]:
+    """The bot's latest run config: the last row of the newest config_history file in
+    `status_dir` (None when there is none)."""
     status_dir = status_dir or STATUS_DIR
     try:
         names = sorted(n for n in os.listdir(status_dir)
                        if n.startswith("config_history_") and n.endswith(".jsonl"))
     except OSError:
-        return set()
+        return None
     for n in reversed(names[-3:]):
         try:
             with open(os.path.join(status_dir, n), encoding="utf-8", errors="replace") as fh:
@@ -225,12 +248,100 @@ def night_members(status_dir: Optional[str] = None) -> set:
                 c = json.loads(line).get("config") or {}
             except (ValueError, AttributeError):
                 continue
-            v = c.get("code:ASTEST_MLB_SERIES")
-            if v is None or str(c.get("code:ASTEST_MLB_ENABLE")) != "True":
-                return set()
-            s = str(v)
-            return set(re.findall(r"'([^']+)'", s)) if "'" in s else {x.strip() for x in s.split(",") if x.strip()}
-    return set()
+            return c if isinstance(c, dict) else {}
+    return None
+
+
+def night_members(status_dir: Optional[str] = None) -> set:
+    """The night family's members in the bot's latest run config (they are
+    quoted already): code:ASTEST_MLB_SERIES, a frozenset repr, while
+    code:ASTEST_MLB_ENABLE is True."""
+    c = run_config(status_dir) or {}
+    v = c.get("code:ASTEST_MLB_SERIES")
+    if v is None or str(c.get("code:ASTEST_MLB_ENABLE")) != "True":
+        return set()
+    s = str(v)
+    return set(re.findall(r"'([^']+)'", s)) if "'" in s else {x.strip() for x in s.split(",") if x.strip()}
+
+
+def night_size(status_dir: Optional[str] = None) -> Optional[float]:
+    """The size a night window is priced at (THE NIGHTS FIXES): IMM_IDEAS_NIGHT_SIZE when set
+    (0 = the pool's x3, the old pricing), else the family's own size in the bot's run config
+    (code:ASTEST_MLB_SIZE_MULT while the family is on); None = x3."""
+    v = (os.environ.get("IMM_IDEAS_NIGHT_SIZE") or "").strip()
+    if v:
+        try:
+            x = float(v)
+            return x if x > 0 else None
+        except ValueError:
+            pass
+    c = run_config(status_dir) or {}
+    if str(c.get("code:ASTEST_MLB_ENABLE")) != "True":
+        return None
+    x = _f(c.get("code:ASTEST_MLB_SIZE_MULT"))
+    return x if x > 0 else None
+
+
+def size_scales(to: float, frm: float = SCAN_SIZE) -> Tuple[float, float]:
+    """(rewards, fills) multipliers from size `frm` to `to` (MODELLED: REWARD_ELASTICITY,
+    FILL_ELASTICITY)."""
+    k = to / frm if frm else 1.0
+    return k ** REWARD_ELASTICITY, k ** FILL_ELASTICITY
+
+
+def at_size(row: dict, block: tuple, size: Optional[float]) -> dict:
+    """The pool row as the block would be quoted: a night block at the family's size (its x3
+    rewards scaled), any other block as the scan prices it."""
+    if block[0] != NIGHT_BLOCK or not size or size == SCAN_SIZE:
+        return row
+    return dict(row, x3=_f(row.get("x3")) * size_scales(size)[0])
+
+
+_SIZE_RX = re.compile(r'"code:ASTEST_MLB_SIZE_MULT":\s*"([^"]*)"')
+_TS_RX = re.compile(r'"ts":\s*"([^"]+)"')
+
+
+def night_size_history(status_dir: str, since_day: Optional[date] = None) -> List[Tuple[float, float]]:
+    """[(ts, size)] each time the family's size changed in the run config history (oldest
+    first), from the files dated `since_day` on (a week before it, for the size in force).
+    The two fields are read by pattern: the rows are large and many."""
+    try:
+        names = sorted(n for n in os.listdir(status_dir)
+                       if n.startswith("config_history_") and n.endswith(".jsonl"))
+    except OSError:
+        return []
+    if since_day is not None:
+        lo = (since_day - timedelta(days=7)).isoformat()
+        names = [n for n in names if n[len("config_history_"):-len(".jsonl")] >= lo]
+    out: List[Tuple[float, float]] = []
+    prev = None
+    for n in names:
+        try:
+            with open(os.path.join(status_dir, n), encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    m = _SIZE_RX.search(line)
+                    t = _TS_RX.search(line)
+                    if not m or not t:
+                        continue
+                    x, when = _f(m.group(1)), ts_of(t.group(1))
+                    if x > 0 and when is not None and x != prev:
+                        out.append((when, x))
+                        prev = x
+        except OSError:
+            continue
+    return out
+
+
+def size_at(hist: List[Tuple[float, float]], ts: float) -> Optional[float]:
+    """The family's size in force at `ts` (the first known before any change)."""
+    if not hist:
+        return None
+    x = hist[0][1]
+    for t, v in hist:
+        if t > ts:
+            break
+        x = v
+    return x
 
 
 def pool_rows() -> Tuple[Dict[str, dict], dict]:
@@ -571,11 +682,15 @@ def _worst(*pairs: float) -> Optional[float]:
     return min(xs) if xs else None
 
 
-def score_block(row: dict, tape: dict, block: tuple, now_ts: float, rng: random.Random) -> dict:
-    """One series x block against the bar."""
+def score_block(row: dict, tape: dict, block: tuple, now_ts: float, rng: random.Random,
+                size: Optional[float] = None) -> dict:
+    """One series x block against the bar; a night block at the family's `size` (THE NIGHTS
+    FIXES: its rewards, floor check and our fills scaled from the pool's x3)."""
     name, h0, h1 = block
     hours = set(range(h0, h1))
-    pz = window_prize(row, block, now_ts)
+    sized = size if (name == NIGHT_BLOCK and size and size != SCAN_SIZE) else None
+    rs, fs = size_scales(sized) if sized else (1.0, 1.0)
+    pz = window_prize(at_size(row, block, sized), block, now_ts)
     st = block_stats(tape.get("rows") or [], hours)
     jr_in, jr_out = jump_rates(tape.get("jrows") or [], hours)
     days = _f(tape.get("days"), TAPE_DAYS) or TAPE_DAYS
@@ -584,7 +699,7 @@ def score_block(row: dict, tape: dict, block: tuple, now_ts: float, rng: random.
     ct_day = st["ct"] / days
     marks = [m for m in (st["mk"]["24h"], st["mk"]["end"], st["mk"]["settled"]) if m is not None]
     worst = min(marks) if marks else None
-    fills_day = FILL_SHARE * share * ct_day
+    fills_day = FILL_SHARE * share * ct_day * fs
     trading = fills_day * ((worst if worst is not None else 0.0) - BOT_WORSE_C) / 100.0
     net = pz["prize"] + trading
     p, ci = None, None
@@ -608,6 +723,7 @@ def score_block(row: dict, tape: dict, block: tuple, now_ts: float, rng: random.
     bar = {"rewards": pz["prize"] >= MIN_REWARD and net > 0, "quiet": bool(quiet),
            "live": pz["windows_left"] >= 1, "data": st["ct"] >= MIN_CONTRACTS}
     return {"block": name, "zero_code": name == NIGHT_BLOCK, **pz,
+            "size": ({"mult": sized, "rewards_x": round(rs, 3), "fills_x": round(fs, 3)} if sized else None),
             "trading": round(trading, 2), "net": round(net, 2), "net_total": round(net * pz["windows_left"], 2),
             "contracts_day": round(ct_day, 1), "fills_day": round(fills_day, 1),
             "markout": {"edge": _r(st["mk"]["edge"]), "1h": _r(st["mk"]["1h"]), "24h": _r(st["mk"]["24h"]),
@@ -778,10 +894,12 @@ def _archive_marks(tickers: set) -> Dict[str, float]:
     return out
 
 
-def own_block_history(series: set, block: Tuple[str, int, int], status_dir: str) -> Dict[str, dict]:
+def own_block_history(series: set, block: Tuple[str, int, int], status_dir: str,
+                      by_day: bool = False) -> Dict[str, dict]:
     """Our own record on each series inside the block's ET hours only (see above):
     {"days" (nights), "first", "last", "rew", "pnl", "net", "fills", "contracts",
-    "unmarked", "hours"}; a series we never quoted in those hours is left out."""
+    "unmarked", "hours"}; a series we never quoted in those hours is left out.
+    by_day adds "by_day": {ET date: [rew, pnl, fills, unmarked]} (member_sizes)."""
     _name, h0, h1 = block
     hours = f"{h0:02d}-{h1:02d} ET"
 
@@ -809,12 +927,17 @@ def own_block_history(series: set, block: Tuple[str, int, int], status_dir: str)
     def slot(s: str) -> dict:
         return out.setdefault(s, {"days": 0, "first": None, "last": None, "rew": 0.0, "pnl": 0.0,
                                   "fills": 0, "contracts": 0.0, "unmarked": 0, "hours": hours})
+
+    def day_of(o: dict, d: str) -> list:
+        return o.setdefault("by_day", {}).setdefault(d, [0.0, 0.0, 0, 0])
     for (t, h), x in rew.items():
         d = inside(h * 3600 + 1800)
         if d is not None and x > 0:
             s = t.split("-")[0]
             slot(s)["rew"] += x
             days[s].add(d)
+            if by_day:
+                day_of(out[s], d)[0] += x
     fills = []
     for path in sorted(glob.glob(os.path.join(status_dir, "fills_*.jsonl"))):
         try:
@@ -840,10 +963,17 @@ def own_block_history(series: set, block: Tuple[str, int, int], status_dir: str)
         o["fills"] += 1
         o["contracts"] += abs(dq)
         days[s].add(d)
+        bd = day_of(o, d) if by_day else None
+        if bd is not None:
+            bd[2] += 1
         if t in marks:
             o["pnl"] += dq * (marks[t] - px) / 100.0
+            if bd is not None:
+                bd[1] += dq * (marks[t] - px) / 100.0
         else:
             o["unmarked"] += 1
+            if bd is not None:
+                bd[3] += 1
     for s, o in out.items():
         ds = sorted(days[s])
         o["days"] = len(ds)
@@ -1318,6 +1448,165 @@ def bot_rejections(series: List[str], live: Optional[Dict[str, str]] = None,
     return out, err
 
 
+# THE BOT'S HAND CUTS (THE NIGHTS FIXES, 12/09). The 12/08 night scan read the gas monthly
+# minimum as "blocked in the bot; no dated decision in 180 days of git log", under Jack's
+# 11/16 "turn off gas and diesel markets from IMM": that commit names no series, and the cut
+# is a prefix list (_CUT_FUEL_PREFIXES) with his words in the comment above it. Every hand cut
+# of the bot is written that way: a module-level _CUT_* list of names (a *_PREFIXES list cuts
+# by prefix, any other the exact series) or an inline + ["..."] entry of the blocklist
+# (SERIES_BLOCKLIST_PREFIXES: a name ending in a dash is that series, else a prefix), with the
+# comment block above it quoting Jack. A comment inside a list speaks for the names after it
+# (the McDonald's pair in _CUT_FOOD_SERIES, 12/04). Read as text, never imported. The quote is
+# the first with a stop word, else the first; its date is the quote's, else the comment's.
+# The Carbon Arc family block (CA_FAMILY_BLOCK, Jack 2026-11-08: "turn off POS + Apps") cuts by
+# category, not by name: its default categories map back to the bot's own ticker-suffix map
+# (_CA_SUFFIX_CATEGORY, the bot's fallback when a series has no read), the sector arrays left
+# out as the bot leaves them. A suffix cut names only a series the gap scan already calls
+# blocked (hand_cut_for(..., blocked=True)): the suffix alone does not prove Carbon Arc settles it.
+_CUT_STMT = re.compile(r"^(_CUT_[A-Z0-9_]+)\s*=")
+_JACK_ANY = re.compile(r'Jack(?: (\d{4}-\d{2}-\d{2}))?[^":()]{0,40}:\s*"([^"]+)"')
+_THEN_Q = re.compile(r'\s*,?\s*(?:and then|then|and)\s+"([^"]+)"')
+_A_DATE = re.compile(r"\b(20\d\d-\d\d-\d\d)\b")
+_NAME_LIT = re.compile(r'"([A-Z0-9][A-Z0-9_-]*)"')
+
+
+def _cut_quote(cmt: str) -> dict:
+    """{"said", "quote"} from a comment's text (None, None when it quotes nobody)."""
+    best = None
+    for m in _JACK_ANY.finditer(cmt):
+        d = m.group(1)
+        if not d:
+            before = _A_DATE.findall(cmt[:m.start()])
+            anyd = _A_DATE.search(cmt)
+            d = before[-1] if before else (anyd.group(1) if anyd else None)
+        said = [m.group(2)]
+        k = m.end()
+        while True:                      # 'Jack: "why is X quoting", then "Yes, take it off"'
+            t = _THEN_Q.match(cmt, k)
+            if not t:
+                break
+            said.append(t.group(1))
+            k = t.end()
+        for q in said:
+            if _STOP_WORDS.search(q):
+                return {"said": d, "quote": q}
+        best = best or {"said": d, "quote": said[0]}
+    if best:
+        return best
+    d = _A_DATE.search(cmt)
+    return {"said": d.group(1) if d else None, "quote": None}
+
+
+def _comment_above(lines: List[str], i: int, skip: List[Tuple[int, int]]) -> Tuple[int, str]:
+    """(1-based first line, text) of the comment block right above line index i, stepping
+    over blank lines and the hand-cut statements in `skip` (index ranges) that sit between
+    (three cuts of 10/03 share one comment)."""
+    j = i - 1
+    moved = True
+    while moved and j >= 0:
+        moved = False
+        if not lines[j].strip():
+            j, moved = j - 1, True
+            continue
+        for a, b in skip:
+            if a <= j <= b:
+                j, moved = a - 1, True
+                break
+    out = []
+    while j >= 0 and lines[j].strip().startswith("#"):
+        out.append(lines[j].strip().lstrip("#").strip())
+        j -= 1
+    out.reverse()
+    return j + 2, " ".join(out)
+
+
+def _stmt_end(lines: List[str], i: int) -> int:
+    """The index of the line where the statement starting at i closes its brackets."""
+    depth = 0
+    for j in range(i, min(len(lines), i + 400)):
+        code = lines[j].split("#", 1)[0]
+        depth += code.count("(") + code.count("[") - code.count(")") - code.count("]")
+        if depth <= 0:
+            return j
+    return i
+
+
+def hand_cuts(src: str) -> List[dict]:
+    """The bot's hand cuts (above): [{"name", "line", "prefix", "entry", "said", "quote",
+    "comment_line"}], one per name."""
+    lines = src.splitlines()
+    stmts = []
+    for i, ln in enumerate(lines):
+        m = _CUT_STMT.match(ln)
+        if m:
+            stmts.append((m.group(1), i, _stmt_end(lines, i)))
+    ranges = [(a, b) for _n, a, b in stmts]
+    out: List[dict] = []
+    for name, a, b in stmts:
+        first, cmt = _comment_above(lines, a, ranges)
+        outer = dict(_cut_quote(cmt), comment_line=first)
+        cur = outer
+        inner: List[str] = []
+        for k in range(a, b + 1):
+            ln = lines[k]
+            if k > a and ln.strip().startswith("#"):
+                inner.append(ln.strip().lstrip("#").strip())
+                continue
+            if inner:
+                q = _cut_quote(" ".join(inner))
+                cur = dict(q, comment_line=k - len(inner) + 1) if q.get("quote") else outer
+                inner = []
+            for e in _NAME_LIT.findall(ln.split("#", 1)[0]):
+                out.append(dict(cur, name=name, line=a + 1, prefix=name.endswith("_PREFIXES"), entry=e))
+    # the Carbon Arc family block, by the bot's suffix map
+    sfx = re.search(r"^_CA_SUFFIX_CATEGORY\s*=\s*\((.*?)\)\s*$", src, re.M | re.S)
+    blk = next((i for i, ln in enumerate(lines) if ln.startswith("_CA_FAMILY_BLOCK_RAW")), None)
+    if sfx and blk is not None:
+        m = re.search(r'"IMM_CA_FAMILY_BLOCK",\s*"([^"]*)"', lines[blk])
+        cats = {c.strip().lower() for c in (m.group(1) if m else "").split(",") if c.strip()}
+        first, cmt = _comment_above(lines, blk, [])
+        q = _cut_quote(cmt)
+        for suf, cat in re.findall(r'\(\s*"([A-Z]+)"\s*,\s*"([^"]+)"\s*\)', sfx.group(1)):
+            if cat in cats and not suf.endswith("ARRAY") and q.get("quote"):
+                out.append(dict(q, comment_line=first, name=f"CA_FAMILY_BLOCK ({cat})", line=blk + 1,
+                                prefix=False, suffix=True, entry=suf))
+    # the blocklist's inline entries, each under its own comment
+    m0 = next((i for i, ln in enumerate(lines) if ln.startswith("SERIES_BLOCKLIST_PREFIXES")), None)
+    if m0 is not None:
+        for k in range(m0, _stmt_end(lines, m0) + 1):
+            m = re.match(r'^\s*\+\s*\[((?:\s*"[A-Z0-9][A-Z0-9_-]*"\s*,?)+)\]', lines[k])
+            if not m:
+                continue
+            first, cmt = _comment_above(lines, k, [])
+            q = _cut_quote(cmt)
+            if not q.get("quote"):
+                continue                     # an entry with no word of Jack's is not his cut
+            for e in _NAME_LIT.findall(m.group(1)):
+                out.append(dict(q, comment_line=first, name="SERIES_BLOCKLIST_PREFIXES", line=k + 1,
+                                prefix=not e.endswith("-"), entry=e.rstrip("-")))
+    return out
+
+
+def bot_hand_cuts(path: Optional[str] = None) -> Tuple[List[dict], Optional[str]]:
+    src, err = _bot_src(path)
+    return (hand_cuts(src) if src else []), err
+
+
+def _cut_takes(c: dict, series: str, blocked: bool) -> bool:
+    if c.get("suffix"):
+        return blocked and series.endswith(c["entry"]) and not series.endswith("ARRAY")
+    return series.startswith(c["entry"]) if c["prefix"] else series == c["entry"]
+
+
+def hand_cut_for(series: str, cuts: List[dict], blocked: bool = False) -> Optional[dict]:
+    """The newest hand cut that takes the series (prefix, exact, or -- for a series the gap
+    scan calls blocked -- a family block's suffix), or None."""
+    hits = [c for c in cuts if _cut_takes(c, series, blocked)]
+    if not hits:
+        return None
+    return max(hits, key=lambda c: (c.get("said") or "", bool(c.get("quote"))))
+
+
 UNQUOTED_TAPE_CACHE = "unquoted_tape.json"         # imm_unquoted.TAPE_CACHE_NAME, in CACHE_DIR
 
 
@@ -1342,6 +1631,7 @@ def stop_facts(reasons: Dict[str, str], live: Optional[Dict[str, str]] = None
     pats, perr = bot_block_patterns()
     commits, gerr = git_subjects()
     rej, rerr = bot_rejections(list(reasons), live)
+    cuts, cerr = bot_hand_cuts()
     comp = []
     for p in pats:
         try:
@@ -1356,24 +1646,33 @@ def stop_facts(reasons: Dict[str, str], live: Optional[Dict[str, str]] = None
         rj = rej.get(s) or {}
         excl, lv, notes = rj.get("excluded"), rj.get("live"), rj.get("notes") or []
         dec = stop_decision(s, _stop_keyword(pat, s) or excl, commits)
+        cut = hand_cut_for(s, cuts, blocked=bool(blocked))
+        if cut and cut.get("quote") and (dec is None or (cut.get("said") or "") > (dec.get("said") or "")):
+            dec = {"sha": f"incentive_mm.py:{cut['comment_line']}", "date": cut.get("said"), "said": cut.get("said"),
+                   "quote": cut["quote"][:160], "how": f"the bot's hand cut {cut['name']}"}
         parts = []
         if blocked:
             parts.append(("frozen in the bot" if blocked == "frozen" else "blocked in the bot")
                          + (f" (pattern {pat})" if pat else ""))
+        if cut:
+            how = "prefix " if cut["prefix"] else ("suffix " if cut.get("suffix") else "")
+            parts.append(f"cut by hand in the bot ({cut['name']} {how}{cut['entry']}, incentive_mm.py:{cut['line']})")
         if excl:
             parts.append(f"on the bot's scan exclusion list ({excl})")
         if lv:
             parts.append(f"settles on a live source ({lv}): the bot's live-source rule (Jack 2026-09-24)")
         if dec:
             parts.append(f"Jack {dec['said']}: \"{dec['quote']}\" ({dec['sha']}, {dec['date']})")
-        elif blocked or excl:
+        elif blocked or excl or cut:
             parts.append(f"no dated decision in {STOP_LOOKBACK_DAYS} days of git log")
         if notes and parts:
             parts.append("bot note " + " | ".join(f"incentive_mm.py:{n}: {t}" for n, t in notes))
         facts[s] = {"blocked": blocked, "pattern": pat, "decision": dec, "excluded": excl, "live": lv,
-                    "notes": notes, "line": "; ".join(parts) or None}
-    return facts, {"patterns": len(pats), "commits": len(commits),
-                   "errors": list(dict.fromkeys(e for e in (perr, gerr, rerr) if e)),
+                    "notes": notes, "cut": cut and {k: cut.get(k) for k in ("name", "entry", "prefix", "line",
+                                                                          "said", "quote")},
+                    "line": "; ".join(parts) or None}
+    return facts, {"patterns": len(pats), "commits": len(commits), "hand_cuts": len(cuts),
+                   "errors": list(dict.fromkeys(e for e in (perr, gerr, rerr, cerr) if e)),
                    "stopped": sum(1 for f in facts.values() if f["line"])}
 
 
@@ -1390,7 +1689,126 @@ def _reads_used() -> int:
 NIGHT_ROW_KEYS = ("series", "title", "fam", "why_not_quoted", "call", "call_why", "passes", "bar", "veto",
                   "stop", "enroll_instead", "prize", "trading", "net", "net_total", "windows_left", "period_end",
                   "p", "q", "thin", "events", "jumps", "contracts_day", "fills_day", "own", "own_all_day", "n",
-                  "pool", "x3", "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day")
+                  "pool", "x3", "pickoffs_3d", "m5_7d", "m5_7d_cts", "pickoff_hours", "pickoffs_all_day", "size")
+
+
+# THE MEMBERS' SIZE (THE NIGHTS FIXES). Nothing sized the members: they are out of the pool
+# scan, and the quoted-windows lean-in pairs a block with the group's other hours (a night-only
+# member has none). So each run reads every member's own nights over MEMBER_LOOKBACK_DAYS
+# (own_block_history: rewards MODELLED by hour, fills MEASURED, marked to date), normalises each
+# night to today's size (a night at x3 or x4 scaled by size_scales, MODELLED), and prices the
+# next step (MEMBER_STEP, x6 -> x8): what it adds a night = rewards x (k^0.55 - 1) + trading x
+# (k^0.73 - 1), k = step / size. A member is THIN under MEMBER_MIN_NIGHTS nights, LOSING when
+# its own nights net below zero, SIZE UP when the step adds MEMBER_MIN_GAIN+ a night, else
+# HOLD. The family's step (one knob, IMM_ASTEST_MLB_SIZE_MULT) is SIZE UP when the members'
+# gains sum to FAMILY_MIN_GAIN+ a night with p <= Q_MAX (nights resampled within each member).
+# The bot's night total-size cap (NIGHT_TOTAL_SIZE_MULT_CAP, x6.67) trims only the deep-book
+# multiplier, never the family's own size: it does not bind the step, and is reported as such.
+
+def member_sizes(members: set, size: Optional[float], status_dir: str, day: date,
+                 own: Optional[Dict[str, dict]] = None, rng: Optional[random.Random] = None) -> dict:
+    """The nights members' size check (above): {"size", "step", "rows", "family"}; `own` is
+    own_block_history(..., by_day=True) on the members when the caller has it."""
+    if not members:
+        return {"size": size, "rows": [], "family": None, "why": "no nights family in the run config"}
+    if not size:
+        return {"size": None, "rows": [], "family": None, "why": "no family size in the run config"}
+    v = (os.environ.get("IMM_IDEAS_NIGHT_STEP") or "").strip()
+    step = _f(v) if v else 0.0
+    step = step if step > size else round(size * MEMBER_STEP, 2)
+    rs, fs = size_scales(step, size)
+    first = (day - timedelta(days=MEMBER_LOOKBACK_DAYS - 1)).isoformat()
+    last = day.isoformat()
+    hist = night_size_history(status_dir, day - timedelta(days=MEMBER_LOOKBACK_DAYS))
+    if own is None:
+        night = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
+        own = own_block_history(set(members), night, status_dir, by_day=True)
+    rng = rng or random.Random(11)
+    rows, per = [], {}
+    for s in sorted(members):
+        nights = {d: v for d, v in ((own.get(s) or {}).get("by_day") or {}).items() if first <= d <= last}
+        gains, rew, trd, at_now, fills, unmarked = [], 0.0, 0.0, 0, 0, 0
+        for d, (rw, pn, nf, nu) in sorted(nights.items()):
+            mid = datetime.fromisoformat(d).replace(hour=3, minute=30, tzinfo=ET).timestamp()
+            m = size_at(hist, mid) or size
+            at_now += m == size
+            r_s, f_s = size_scales(size, m)                 # that night at today's size
+            r1, t1 = rw * r_s, pn * f_s
+            rew, trd = rew + r1, trd + t1
+            gains.append(r1 * (rs - 1.0) + t1 * (fs - 1.0))
+            fills, unmarked = fills + nf, unmarked + nu
+        n = len(gains)
+        row = {"series": s, "nights": n, "nights_at_size": at_now,
+               "first": min(nights) if nights else None, "last": max(nights) if nights else None,
+               "rew_night": round(rew / n, 2) if n else None, "trading_night": round(trd / n, 2) if n else None,
+               "net_night": round((rew + trd) / n, 2) if n else None,
+               "tax": round(-trd / rew, 2) if rew > 0 else None,
+               "gain_night": round(sum(gains) / n, 2) if n else None, "fills": fills, "unmarked": unmarked}
+        if n < MEMBER_MIN_NIGHTS:
+            row["call"] = "THIN"
+        elif row["net_night"] < 0:
+            row["call"] = "LOSING"
+        elif row["gain_night"] >= MEMBER_MIN_GAIN:
+            row["call"] = "SIZE UP"
+        else:
+            row["call"] = "HOLD"
+        rows.append(row)
+        if n >= MEMBER_MIN_NIGHTS:
+            per[s] = gains
+    rows.sort(key=lambda r: (r["call"] == "THIN", -(r["gain_night"] or 0.0)))
+    fam = None
+    if per:
+        total = sum(sum(g) / len(g) for g in per.values())
+        boots = []
+        for _ in range(BOOT_N):
+            boots.append(sum(sum(rng.choice(g) for _k in g) / len(g) for g in per.values()))
+        p = sum(1 for b in boots if b <= 0) / len(boots)
+        call = "SIZE UP" if total >= FAMILY_MIN_GAIN and p <= Q_MAX else "HOLD"
+        fam = {"gain_night": round(total, 2), "p": round(p, 4), "members": len(per),
+               "thin": sum(1 for r in rows if r["call"] == "THIN"),
+               "losing": [r["series"] for r in rows if r["call"] == "LOSING"],
+               "gain_without_losing": round(sum(sum(g) / len(g) for s, g in per.items()
+                                                if s not in {r["series"] for r in rows if r["call"] == "LOSING"}), 2),
+               "call": call}
+    cfg = run_config(status_dir) or {}
+    cap = _f(cfg.get("code:NIGHT_TOTAL_SIZE_MULT_CAP")) or None
+    loss = _f(cfg.get("code:ASTEST_MLB_DAILY_LOSS")) or None
+    note = []
+    if cap:
+        note.append(f"the night total-size cap (x{cap:.2f}) trims only the deep-book multiplier, never the "
+                    "family's own size: it does not bind the step")
+    note.append("the per-market and per-event position caps scale with the size (50 and 150 a size)")
+    if loss:
+        note.append(f"the family's daily loss stop (${loss:.0f}) does not")
+    return {"size": size, "step": step, "rewards_x": round(rs, 3), "fills_x": round(fs, 3),
+            "window": [first, last], "min_nights": MEMBER_MIN_NIGHTS, "min_gain": MEMBER_MIN_GAIN,
+            "family_min_gain": FAMILY_MIN_GAIN, "rows": rows, "family": fam,
+            "cap": cap and round(cap, 2), "daily_loss": loss, "cap_note": "; ".join(note)}
+
+
+def member_lines(nm: Optional[dict]) -> List[str]:
+    """The members' size check in a few lines (summary_lines, the evidence pack)."""
+    if not nm:
+        return []
+    if not nm.get("rows"):
+        return [f"Nights members' size: not read ({nm.get('why') or 'no members'})"] if nm.get("why") else []
+    fam = nm.get("family")
+    head = (f"Nights members' size (x{nm['size']:g} -> x{nm['step']:g}, rewards x{nm['rewards_x']} / fills "
+            f"x{nm['fills_x']}, MODELLED; their own nights {nm['window'][0]} to {nm['window'][1]}): ")
+    if fam:
+        head += (f"{fam['call']}: the step adds {fam['gain_night']:+.2f} a night over {fam['members']} members with "
+                 f"{nm['min_nights']}+ nights (p {fam['p']}; {fam['thin']} thin"
+                 + (f"; losing {', '.join(fam['losing'])}, without them {fam['gain_without_losing']:+.2f}"
+                    if fam["losing"] else "") + ")")
+    else:
+        head += f"THIN: no member has {nm['min_nights']}+ nights"
+    out = [head]
+    for r in nm["rows"]:
+        if r["call"] in ("SIZE UP", "LOSING"):
+            out.append(f"  {r['call']} {r['series']}: {r['nights']} nights ({r['nights_at_size']} at x{nm['size']:g}), "
+                       f"net {r['net_night']:+.2f}/night (rewards {r['rew_night']:.2f}, trading "
+                       f"{r['trading_night']:+.2f}), the step {r['gain_night']:+.2f}/night")
+    return out
 
 
 def night_row(sc: dict, offered: bool) -> dict:
@@ -1432,6 +1850,15 @@ def run(day: date, budget: Optional[int] = None, now: Optional[datetime] = None,
         CACHE_DIR, REVIEW_DIR, TAPE_DIR = saved
 
 
+def _members_or_error(members: set, size: Optional[float], status_dir: str, day: date,
+                      own: Dict[str, dict]) -> dict:
+    """member_sizes, a failure reported, never raised (the pool's ideas stand on their own)."""
+    try:
+        return member_sizes(members, size, status_dir, day, own=own)
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: {str(e)[:300]}", "rows": []}
+
+
 def quoted_windows(day: date, now: datetime, status_dir: str, family_fn: Optional[Callable]) -> dict:
     """imm_quoted_windows.scan on this run's dirs; a failure is reported, never
     raised (the pool's ideas stand on their own)."""
@@ -1456,8 +1883,11 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     for s in list(rows):
         if s in members:
             del rows[s]
+    nsize = night_size(status_dir)                     # THE NIGHTS FIXES: a night at the family's size
+    night_keep = os.environ.get("IMM_IDEAS_NIGHT_KEEP", "1") != "0"
     # the best floor-checked prize of each series, before any tape: (block, prize)
-    best = {s: max(((b[0], window_prize(r, b, now_ts)) for b in BLOCKS), key=lambda z: z[1]["total"])
+    best = {s: max(((b[0], window_prize(at_size(r, b, nsize), b, now_ts)) for b in BLOCKS),
+                   key=lambda z: z[1]["total"])
             for s, r in rows.items()}
     cand = sorted((s for s in rows if best[s][1]["prize"] >= MIN_REWARD), key=lambda s: -best[s][1]["total"])
     reads = {"budget": budget, "used": 0, "refreshed": [], "failed": {}}
@@ -1487,7 +1917,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
         if s not in tapes:
             continue
         for b in BLOCKS:
-            sc = score_block(rows[s], tapes[s], b, now_ts, rng)
+            sc = score_block(rows[s], tapes[s], b, now_ts, rng, size=nsize)
             sc.update({"series": s, "title": rows[s]["title"], "fam": rows[s]["fam"], "source": rows[s]["source"],
                        "why_not_quoted": rows[s]["reason"], "call": rows[s]["call"], "call_why": rows[s]["why"],
                        "pool": round(_f(rows[s]["pool"]), 2), "x3": round(_f(rows[s]["x3"]), 2),
@@ -1503,8 +1933,10 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     own = own_history({sc["series"] for sc in scored})
     # a night block is judged on our own record in its hours alone (Jack 2026-12-06)
     night_def = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
-    own_night = own_block_history({sc["series"] for sc in scored if sc["block"] == NIGHT_BLOCK},
-                                  night_def, status_dir or STATUS_DIR)
+    # one read for the scored night blocks and the members' size check (the hourly cache is large)
+    own_night = own_block_history({sc["series"] for sc in scored if sc["block"] == NIGHT_BLOCK} | set(members),
+                                  night_def, status_dir or STATUS_DIR, by_day=True)
+    strip = lambda o: None if o is None else {k: v for k, v in o.items() if k != "by_day"}
     # picked off in our own book (R-261129-06): every scored series, each sink read once a run
     po_on = os.environ.get("IMM_IDEAS_PICKOFF_VETO", "1") != "0"
     po, po_meta = (own_pickoffs({sc["series"] for sc in scored}, now_ts, status_dir or STATUS_DIR, CACHE_DIR)
@@ -1515,7 +1947,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     for sc in scored:
         night = sc["block"] == NIGHT_BLOCK
         if night:
-            sc["own"] = own_night.get(sc["series"])
+            sc["own"] = strip(own_night.get(sc["series"]))
             sc["own_all_day"] = own.get(sc["series"])
             sc["veto"] = veto_block(sc["own"])
         else:
@@ -1530,7 +1962,8 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
             sc["veto"] = why + (f"; {sc['veto']}" if sc["veto"] else "")
             po_meta["vetoed"] += 1
             po_hit.add(sc["series"])
-        sc["enroll_instead"] = sc["call"] in ("ADD", "ADD WITH CARE")
+        # an all-day ADD goes to enrolment; a night pass stays a night idea (THE NIGHTS FIXES)
+        sc["enroll_instead"] = sc["call"] in ("ADD", "ADD WITH CARE") and not (night and night_keep)
     po_meta["series_vetoed"] = len(po_hit)
     # what stopped each series, if anything (R-261127-06): only when there is a
     # block to show, so a run with nothing scored reads no git and no bot source
@@ -1583,7 +2016,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
     night_blocks = sorted((night_row(sc, sc["series"] in offered) for sc in scored if sc["block"] == NIGHT_BLOCK),
                           key=lambda r: (not r["passes"], bool(r["stop"]), bool(r["veto"]), -r["net"]))
     night = next(b for b in BLOCKS if b[0] == NIGHT_BLOCK)
-    night_prize = {s: window_prize(r, night, now_ts)["prize"] for s, r in rows.items()}
+    night_prize = {s: window_prize(at_size(r, night, nsize), night, now_ts)["prize"] for s, r in rows.items()}
     night_pool = {"pool_series": len(rows),
                   "night_prize_ok": sum(1 for v in night_prize.values() if v >= MIN_REWARD),
                   "tested": len(night_blocks),
@@ -1596,6 +2029,7 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
            "with_p": sum(1 for sc in scored if sc["p"] is not None),
            "ideas": ideas, "vetoed": vetoed, "enroll": enroll, "near": near, "untested": untested,
            "night_blocks": night_blocks, "night_pool": night_pool,
+           "night_members": _members_or_error(members, nsize, status_dir or STATUS_DIR, day, own_night),
            "quiet_moved": len(moved),
            "tax_cut": sum(1 for sc in scored if sc.get("rewards_why")),
            "bar": {"bar_usd": BAR_USD, "fill_share": FILL_SHARE, "bot_worse_c": BOT_WORSE_C,
@@ -1603,6 +2037,8 @@ def _run(day: date, budget: Optional[int], now: Optional[datetime], tape: bool,
                    "quiet_rel": QUIET_REL, "news_ratio": NEWS_RATIO,
                    "quiet_rule": "and" if os.environ.get("IMM_IDEAS_JUMP_RATIO", "1") != "0" else "or",
                    "tax_net": bool(tax_on and tax_fn is not None),
+                   "night_size": nsize, "night_keep": night_keep,
+                   "size_model": {"rewards": REWARD_ELASTICITY, "fills": round(FILL_ELASTICITY, 3)},
                    "q_max": Q_MAX, "tape_days": TAPE_DAYS, "blocks": [b[0] for b in BLOCKS]}}
     # the second generator: windows on the groups the bot already quotes
     out["quoted"] = quoted_windows(day, now, status_dir or STATUS_DIR, family_fn)
@@ -1669,6 +2105,10 @@ def summary_lines(res: dict) -> List[str]:
     for sc in res.get("ideas") or []:
         po = pickoff_text(sc)
         L.append(f"  PASS {sc['series']} {sc['block']} ET: net {sc['net']:+.2f}/window x {sc['windows_left']} left "
+                 + (f"at x{sc['size']['mult']:g} " if sc.get("size") else "")
+                 + (f"[all day: {sc['call']}] " if sc["block"] == NIGHT_BLOCK and sc.get("call") in ("ADD", "ADD WITH CARE")
+                    else "")
+                 +
                  f"(rewards {sc['prize']:.2f} floor-checked, trading {sc['trading']:+.2f})"
                  + kept_text(sc) + f"; worst mark-out "
                  f"{sc['markout']['worst']}c on {sc['events']} events{' THIN' if sc['thin'] else ''}; q {sc['q']}"
@@ -1679,6 +2119,11 @@ def summary_lines(res: dict) -> List[str]:
                  + (f"; STOPPED: {sc['stop']}" if sc.get("stop") else ""))
     for sc in res.get("enroll") or []:
         L.append(f"  ENROLL {sc['series']}: the unquoted scan says {sc['call']} all day ({sc['call_why'][:80]})")
+    nm = res.get("night_members") or {}
+    if nm.get("error"):
+        L.append(f"nights members' size FAILED: {nm['error']}")
+    else:
+        L.extend(member_lines(nm))
     for sc in res.get("near") or []:
         miss = "/".join(k for k, v in sc["bar"].items() if not v)
         L.append(f"  near {sc['series']} {sc['block']} ET: misses {miss}; net {sc['net']:+.2f}/window"
