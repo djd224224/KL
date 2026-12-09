@@ -298,6 +298,51 @@ class TestWatchMode(Base):
         row, act, mail = self.run1(box(py(500, 160192, "replay.py", 9200)), free=1500)
         self.assertEqual((row["acts"], act.calls), ([], []))
 
+    def test_still_in_watch_mode_after_the_week_says_so_once(self):
+        t = box()
+        due = T0 + timedelta(days=M.WATCH_REMIND_DAYS)
+        _, _, mail = self.run1(t, free=3000)
+        self.assertEqual([s for s, _ in mail.sent],
+                         ["Memory guard is measuring (watch mode: it acts on nothing)"])
+        _, _, mail = self.run1(t, free=3000, now=due - timedelta(minutes=1))
+        self.assertEqual(mail.sent, [])
+        _, _, mail = self.run1(t, free=3000, now=due)
+        self.assertEqual(len(mail.sent), 1)
+        subj, body = mail.sent[0]
+        self.assertIn(f"still in watch mode after {M.WATCH_REMIND_DAYS} days", subj)
+        self.assertIn("MEMORY GUARD", body)                 # the last week's report rides along
+        _, _, mail = self.run1(t, free=3000, now=due + timedelta(days=1))
+        self.assertEqual(mail.sent, [])
+
+    def test_a_failed_reminder_is_tried_again_6_hours_later(self):
+        t = box()
+        self.run1(t, free=3000)
+        due = T0 + timedelta(days=M.WATCH_REMIND_DAYS)
+        tries = [len(self.run1(t, free=3000, now=due + timedelta(minutes=m), mail=FakeMail(rc=rc))[2].sent)
+                 for m, rc in ((0, 1), (1, 1), (360, 1), (420, 0), (720, 0), (721, 0))]
+        self.assertEqual(tries, [1, 0, 1, 0, 1, 0])
+
+    def test_no_reminder_when_armed_or_off(self):
+        t = box()
+        self.run1(t, free=3000, mode="armed")
+        _, _, mail = self.run1(t, free=3000, mode="armed", now=T0 + timedelta(days=10))
+        self.assertEqual(mail.sent, [])
+        open(os.path.join(self.tmp, "OFF"), "w").close()
+        _, _, mail = self.run1(t, free=3000, now=T0 + timedelta(days=11))
+        self.assertEqual([s for s, _ in mail.sent], ["Memory guard is OFF"])
+
+    def test_the_week_counts_from_the_oldest_sample(self):
+        # the live guard measured before this code was added: its first sample starts the clock
+        with open(os.path.join(self.tmp, "samples_2026-12-07.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write("\n" + json.dumps({"at": "2026-12-07T03:00:00Z"}) + "\n")
+        with open(os.path.join(self.tmp, "state.json"), "w", encoding="utf-8") as fh:
+            json.dump({"announced": M.announce_key("watch")}, fh)
+        _, _, mail = self.run1(box(), free=3000, now=T0 + timedelta(days=7, minutes=-1))
+        self.assertEqual(mail.sent, [])
+        self.assertEqual(M.load_state()["watch_since"], "2026-12-07T03:00:00Z")
+        _, _, mail = self.run1(box(), free=3000, now=T0 + timedelta(days=7))
+        self.assertEqual(len(mail.sent), 1)
+
 
 class TestArmed(Base):
     def test_stops_the_job_children_first_and_emails(self):
@@ -470,6 +515,31 @@ class TestReport(Base):
     def test_no_samples(self):
         out = []
         self.assertEqual(M.report(days=7, end=T0, out=out.append), 1)
+
+    def test_report_by_email_with_a_note(self):
+        self.run1(box(py(500, 160192, "replay.py", 3000)), free=600, mail=FakeMail())
+        note = os.path.join(self.tmp, "note.txt")
+        with open(note, "w", encoding="utf-8") as fh:
+            fh.write("Switched on: free < 768 MB, demote > 2 GB, stop > 5 GB.\n")
+        sent = []
+        with mock.patch.object(M, "send_email", side_effect=lambda s, b: sent.append((s, b)) or 0), \
+                mock.patch.object(M, "utc_now", return_value=T0 + timedelta(minutes=5)), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(M.main(["report", "--days", "1"]), 0)
+            self.assertEqual(sent, [])                          # no --email: printed only
+            self.assertIn("replay.py", out.getvalue())
+            self.assertEqual(M.main(["report", "--days", "1", "--email", "--note-file", note,
+                                     "--subject", "Memory guard: switched on"]), 0)
+            self.assertEqual(M.main(["report", "--days", "1", "--email"]), 0)
+        self.assertEqual(sent[0][0], "Memory guard: switched on")
+        self.assertTrue(sent[0][1].startswith("Switched on: free < 768 MB"))
+        self.assertIn("MEMORY GUARD", sent[0][1])
+        self.assertEqual(sent[1][0], "Memory guard: 1-day measurement (watch mode)")
+        self.assertTrue(sent[1][1].startswith("MEMORY GUARD"))
+        with mock.patch.object(M, "send_email", return_value=1), \
+                mock.patch.object(M, "utc_now", return_value=T0 + timedelta(minutes=5)), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(M.main(["report", "--days", "1", "--email"]), 5)
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows only")

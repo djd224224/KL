@@ -54,16 +54,22 @@ FILES (run-logs/memguard/, gitignored):
 Samples are kept KEEP_DAYS days (MEMGUARD_KEEP_DAYS=0 keeps all), pruned once a UTC day.
 
 EMAILS (send_alert_email.py, the ALERT_EMAIL_* env): every stop; a change of mode or
-limits (the first run included), so switching it on or off is never silent; and
-FAIL_ALERT_RUNS failed runs in a row, once. At most MAX_EMAILS_PER_DAY a UTC day.
+limits (the first run included), so switching it on or off is never silent;
+FAIL_ALERT_RUNS failed runs in a row, once; and, still in watch mode WATCH_REMIND_DAYS
+days after its first sample, once, that it has not been switched on, with the last 7
+days' report (the plan's last step must not be dropped silently). At most
+MAX_EMAILS_PER_DAY a UTC day.
 
   python memguard.py run [--dry-run]   one check (the task); --dry-run never acts or emails
   python memguard.py status            mode, limits, last run, recent actions
   python memguard.py report [--days 7] the measurement: free RAM, the IMM, session jobs by
-                                       size, what the rule would have done at other limits
+                                       size, what the rule would have done at other limits;
+                                       --email sends it too (--subject S; --note TEXT and/or
+                                       --note-file F go above it, e.g. a switch-on decision)
   python memguard.py prune [--dry-run] the retention prune by hand
 
-Exit codes (run): 0 done, 3 the process read failed, 4 a crash it could not record."""
+Exit codes: run 0 done, 3 the process read failed, 4 a crash it could not record;
+report 0 done, 1 no samples, 5 its email failed."""
 from __future__ import annotations
 
 import argparse
@@ -86,6 +92,7 @@ DETAIL_MB = 100             # Python processes / session jobs this size or more 
 KEEP_DAYS = 30              # sample files kept; MEMGUARD_KEEP_DAYS overrides (0 = keep all)
 FAIL_ALERT_RUNS = 30        # failed runs in a row before one email
 MAX_EMAILS_PER_DAY = 12
+WATCH_REMIND_DAYS = 9       # still in watch mode this long after the first sample: one email
 ELIGIBLE = ("session",)
 
 PY_NAMES = ("python.exe", "pythonw.exe", "py.exe")
@@ -664,6 +671,67 @@ def _top_names(procs: dict, n: int = 8) -> list:
     return rows[:n]
 
 
+def _first_sample_at():
+    """The time of the oldest sample row on disk, or None."""
+    try:
+        names = sorted(n for n in os.listdir(OUT_DIR)
+                       if n.startswith("samples_") and n.endswith(".jsonl"))
+    except OSError:
+        return None
+    for nm in names:
+        try:
+            with open(path(nm), encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        return parse_iso(json.loads(line)["at"])
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        except OSError:
+            continue
+    return None
+
+
+def _watch_reminder(st: dict, now: datetime, sender, row: dict) -> None:
+    """Still in watch mode WATCH_REMIND_DAYS after the first sample: one email, with the
+    last 7 days' report. A failed send is tried again 6 hours later."""
+    since = st.get("watch_since")
+    try:
+        start = parse_iso(since) if since else None
+    except (TypeError, ValueError):
+        start = None
+    if start is None:
+        start = _first_sample_at() or now
+        since = st["watch_since"] = iso(start)
+    if now - start < timedelta(days=WATCH_REMIND_DAYS) or st.get("watch_reminded") == since:
+        return
+    try:
+        if now - parse_iso(st.get("watch_remind_try") or "") < timedelta(hours=6):
+            return
+    except (TypeError, ValueError):
+        pass
+    st["watch_remind_try"] = iso(now)
+    lines = []
+    try:
+        report(days=7, end=now, out=lines.append)
+    except Exception as e:  # noqa: BLE001
+        lines = [f"(the report failed: {type(e).__name__}: {e})"]
+    rc = _email(st, now, sender,
+                f"Memory guard: still in watch mode after {(now - start).days} days -- not switched on",
+                f"The memory guard has measured since {et(start)} and acts on nothing. The 12/08 "
+                f"plan was to set its limits from a week of measured job sizes and then switch it "
+                f"on. It is not on: the one-time Claude run scheduled to do that did not run, or "
+                f"chose not to (it emails its reasons when it does)."
+                + "\n\n" +
+                "To switch it on: ask a Claude Code session to set the memory guard's limits from "
+                "its measurement and switch it on (memory note project_memguard has the steps). "
+                "To keep it measuring: nothing to do; this email is sent once. "
+                f"Off switch: create {path('OFF')}."
+                + "\n\n" + "\n".join(lines))
+    row["remind_rc"] = rc
+    if rc == 0:
+        st["watch_reminded"] = since
+
+
 def announce_key(mode: str) -> str:
     lim = limits()
     return f"{mode}|{lim['free_mb']}|{lim['demote_mb']}|{lim['stop_mb']}|{','.join(ELIGIBLE)}"
@@ -838,6 +906,12 @@ def run_once(now=None, snapshot=take_snapshot, memory=read_memory, actuator=None
         row["announce_rc"] = rc
         if rc == 0:
             st["announced"] = key
+    # the plan's last step is switching it on, with limits set from a week of measurement:
+    # still in watch mode WATCH_REMIND_DAYS after its first sample, it says so once
+    if mode == "armed":
+        st.pop("watch_since", None)
+    elif mode == "watch" and not dry_run:
+        _watch_reminder(st, now, sender, row)
     st["demoted"] = demoted
     st["would"] = would
     st["last_run"] = iso(now)
@@ -1070,14 +1144,36 @@ def status(out=print) -> int:
 
 # ---------------------------------------------------------------- command line
 
+def report_cmd(a) -> int:
+    """`report`: print it; with --email, send it too, the note (if any) on top."""
+    lines = []
+    rc = report(a.days, out=lines.append)
+    print("\n".join(lines))
+    if not a.email:
+        return rc
+    note = a.note.strip()
+    if a.note_file:
+        with open(a.note_file, encoding="utf-8") as fh:
+            extra = fh.read().strip()
+        note = (note + "\n\n" + extra).strip()
+    subj = a.subject.strip() or (f"Memory guard: {a.days:g}-day measurement "
+                                 f"({'off' if is_off() else MODE} mode)")
+    erc = send_email(subj, (note + "\n\n" if note else "") + "\n".join(lines))
+    return rc if erc == 0 else 5
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="The box's memory guard (see the module docstring).")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="one check (the scheduled task runs this every minute)")
     r.add_argument("--dry-run", action="store_true", help="never act, email or save state")
     sub.add_parser("status")
-    rp = sub.add_parser("report")
+    rp = sub.add_parser("report", help="the measurement (print; --email sends it too)")
     rp.add_argument("--days", type=float, default=7.0)
+    rp.add_argument("--email", action="store_true", help="email it too (send_alert_email.py)")
+    rp.add_argument("--subject", default="", help="the email's subject")
+    rp.add_argument("--note", default="", help="text above the report in the email")
+    rp.add_argument("--note-file", default="", help="a file whose text goes above the report")
     pp = sub.add_parser("prune")
     pp.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
@@ -1101,7 +1197,7 @@ def main(argv=None) -> int:
     if a.cmd == "status":
         return status()
     if a.cmd == "report":
-        return report(a.days)
+        return report_cmd(a)
     if a.cmd == "prune":
         for rec in prune(dry_run=a.dry_run):
             print(json.dumps(rec))
