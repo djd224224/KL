@@ -1,0 +1,1113 @@
+#!/usr/bin/env python3
+"""memguard.py -- the box's memory guard: keep a big session job from starving the bots.
+
+Jack 2026-12-08: "Yes, build it", to: "a watchdog that checks every minute. When free
+memory falls under about 1 GB, any Python job other than the bots that holds over about
+2 GB drops to low priority. Windows then takes memory from it before the bot. Past about
+4 GB it gets stopped, and you get an email. ... Those limits are guesses for now. I'd set
+them from a week of measured job sizes before switching it on, and it would have an off
+switch."
+
+WHY. On 12/08 evening the box ran short of RAM twice over (free RAM down to 76 MB): the
+IMM's cycles ran at about half speed for 20 minutes, and a bot restart took 14 minutes
+to its first cycle instead of 2. A session's replay job held 9.2 GB private until its own
+timeout ended it. The 600 MB check sessions run before a heavy job is a START gate: it
+cannot see a job that grows after it starts, and nothing protected the bot from one.
+
+THE RULE (one check a minute, Task Scheduler "KL memguard" -> run_memguard_hidden.vbs):
+  - while free RAM is under FREE_TRIGGER_MB,
+  - a Python job started by a Claude Code session (lineage "session", below) that holds
+    over DEMOTE_MB (private bytes, summed over the job's Python processes) drops to low
+    priority: idle CPU class, very low I/O priority, very low memory priority (1 of 0-5;
+    the IMM raises itself to 5). Windows trims and reuses lower-priority pages first
+    (MEMORY_PRIORITY_INFORMATION); on this box on 11/28 a job at very low memory priority
+    was trimmed to 18 MB of 660 MB while the IMM kept its pages. Demotion is one-way;
+  - one past STOP_MB is stopped (its Python children first), largest first; free RAM is
+    read again before each further stop, and the stops end once it is back over the
+    trigger. Every stop is emailed.
+MODE "watch" (the first week, from 2026-12-08) measures and records what the rule WOULD
+do, and never acts. Switching it on = MODE "armed" plus the three limits set from the
+week's measurement (`python memguard.py report --days 7`), as a reviewed change.
+
+WHAT IT NEVER TOUCHES. Only lineage "session" is eligible: a process whose nearest
+claude.exe ancestor is a Claude Code session of the desktop app (exe under
+...\\claude-code\\...). Everything else is protected: the bots and every scheduled job
+(started by Task Scheduler: "task"), the scheduled `claude -p` runs and the Remote
+Control host ("cli", WinGet's claude.exe), the app's own terminal panel ("app"), Jack's
+own terminals ("user"), and a process whose parent is gone ("orphan"). Belt and braces:
+a job running a bot script (NEVER_TOUCH, or a name ending "_mm.py") is never touched,
+and a kl_ship.py job (a land in progress) is demoted at most, never stopped. Itself never.
+
+OFF SWITCH. Create run-logs/memguard/OFF (any content): no demotion and no stop; one
+email says it is off, and it still writes its one-line sample. Delete the file to turn it
+back on. Full stop: Disable-ScheduledTask -TaskName 'KL memguard'.
+
+FILES (run-logs/memguard/, gitignored):
+  samples_<UTC day>.jsonl  one row a run: free RAM and commit, every Python process of
+                           DETAIL_MB+ (lineage, job, size, peak), every session job, the
+                           IMM, the biggest owners by process name, what it did or would do
+  actions.jsonl            every demotion and stop (and, in watch mode, the first would-act
+                           of each job); kept for good
+  state.json               failures in a row, demoted processes, emails sent today
+  pruned.jsonl             each sample file the retention prune deleted, recorded first
+  memguard-last.txt / memguard-task.log   the task's console / tracebacks
+Samples are kept KEEP_DAYS days (MEMGUARD_KEEP_DAYS=0 keeps all), pruned once a UTC day.
+
+EMAILS (send_alert_email.py, the ALERT_EMAIL_* env): every stop; a change of mode or
+limits (the first run included), so switching it on or off is never silent; and
+FAIL_ALERT_RUNS failed runs in a row, once. At most MAX_EMAILS_PER_DAY a UTC day.
+
+  python memguard.py run [--dry-run]   one check (the task); --dry-run never acts or emails
+  python memguard.py status            mode, limits, last run, recent actions
+  python memguard.py report [--days 7] the measurement: free RAM, the IMM, session jobs by
+                                       size, what the rule would have done at other limits
+  python memguard.py prune [--dry-run] the retention prune by hand
+
+Exit codes (run): 0 done, 3 the process read failed, 4 a crash it could not record."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT_DIR = os.path.join(HERE, "run-logs", "memguard")
+
+MODE = "watch"              # "watch": measure, record what it would do, never act. "armed": act.
+FREE_TRIGGER_MB = 1024      # act only while free RAM is under this
+DEMOTE_MB = 2048            # a session job holding more (private, summed) drops to low priority
+STOP_MB = 4096              # ...and past this it is stopped
+DETAIL_MB = 100             # Python processes / session jobs this size or more are recorded one by one
+KEEP_DAYS = 30              # sample files kept; MEMGUARD_KEEP_DAYS overrides (0 = keep all)
+FAIL_ALERT_RUNS = 30        # failed runs in a row before one email
+MAX_EMAILS_PER_DAY = 12
+ELIGIBLE = ("session",)
+
+PY_NAMES = ("python.exe", "pythonw.exe", "py.exe")
+NEVER_TOUCH = ("incentive_mm.py", "memguard.py", "imm_ens_watch.py", "imm_pvd_watch.py",
+               "imm_crypto_event_watch.py", "imm_dashboard_serve.py", "combo_rfq_logger.py")
+NEVER_STOP = ("kl_ship.py",)
+MB = 1024 * 1024
+ET_NAME = "America/New_York"
+
+
+# ---------------------------------------------------------------- small helpers
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(s: str) -> datetime:
+    return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def et(dt: datetime) -> str:
+    """'12-08 21:05 ET' (UTC when the tz database is missing)."""
+    try:
+        from zoneinfo import ZoneInfo
+        return dt.astimezone(ZoneInfo(ET_NAME)).strftime("%m-%d %H:%M ET")
+    except Exception:  # noqa: BLE001
+        return dt.astimezone(timezone.utc).strftime("%m-%d %H:%MZ")
+
+
+def gb(mb: float) -> str:
+    return f"{mb / 1024:.1f} GB"
+
+
+def keep_days() -> int:
+    v = os.environ.get("MEMGUARD_KEEP_DAYS")
+    if v is None or v.strip() == "":
+        return KEEP_DAYS
+    try:
+        n = int(v)
+    except ValueError:
+        return KEEP_DAYS
+    return 0 if n <= 0 else max(n, 7)
+
+
+def path(*parts: str) -> str:
+    return os.path.join(OUT_DIR, *parts)
+
+
+def append_jsonl(fn: str, row: dict) -> None:
+    os.makedirs(os.path.dirname(fn), exist_ok=True)
+    with open(fn, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, separators=(",", ":"), sort_keys=True) + "\n")
+
+
+def read_jsonl(fn: str) -> list:
+    out = []
+    try:
+        with open(fn, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return out
+
+
+def load_state() -> dict:
+    try:
+        with open(path("state.json"), encoding="utf-8") as fh:
+            st = json.load(fh)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st: dict) -> None:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    tmp = path("state.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(st, fh, indent=1, sort_keys=True)
+    os.replace(tmp, path("state.json"))
+
+
+def is_off() -> bool:
+    return os.path.exists(path("OFF"))
+
+
+def limits() -> dict:
+    return {"free_mb": FREE_TRIGGER_MB, "demote_mb": DEMOTE_MB, "stop_mb": STOP_MB}
+
+
+# ---------------------------------------------------------------- reading the box
+
+def read_memory() -> dict:
+    """{free_mb, total_mb, commit_mb, limit_mb} from GlobalMemoryStatusEx (the numbers the
+    IMM's own 'memory: LOW' line uses); psutil when that fails."""
+    try:
+        import ctypes
+
+        class _MSX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+        m = _MSX()
+        m.dwLength = ctypes.sizeof(m)
+        if k32.GlobalMemoryStatusEx(ctypes.byref(m)):
+            return {"free_mb": int(m.ullAvailPhys // MB), "total_mb": int(m.ullTotalPhys // MB),
+                    "commit_mb": int((m.ullTotalPageFile - m.ullAvailPageFile) // MB),
+                    "limit_mb": int(m.ullTotalPageFile // MB)}
+    except Exception:  # noqa: BLE001
+        pass
+    import psutil
+    vm = psutil.virtual_memory()
+    return {"free_mb": int(vm.available // MB), "total_mb": int(vm.total // MB),
+            "commit_mb": None, "limit_mb": None}
+
+
+_EPOCH_AS_FILETIME = 116444736000000000
+
+
+def take_snapshot() -> dict:
+    """{pid: {pid, ppid, name, ct, priv, peak, ws}} for every process, from ONE
+    NtQuerySystemInformation(SystemProcessInformation) read: priv = private bytes (the
+    commit charge, psutil's 'private'), peak = the process's peak of it, ws = working set,
+    all MB; ct = create time, epoch seconds. exe / cmd / pc (CPU priority class) are read
+    on demand through _field(), for the few processes that need them.
+
+    Why not psutil.process_iter: on 12/08 at 602 MB free it took 71 s for one pass, since
+    every process it can't open falls back to a whole-system snapshot of its own (~65 ms
+    each under paging). This read took 63 ms for 633 processes, and matched psutil on
+    parent, create time and name for all 624 psutil could open (the sizes too, but for 20
+    that moved during psutil's own 40 s pass)."""
+    import ctypes
+    import struct
+    nt = ctypes.WinDLL("ntdll")
+    nt.NtQuerySystemInformation.argtypes = [ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+                                            ctypes.POINTER(ctypes.c_ulong)]
+    nt.NtQuerySystemInformation.restype = ctypes.c_long
+    size = 1 << 20
+    for _ in range(8):
+        buf = ctypes.create_string_buffer(size)
+        ret = ctypes.c_ulong(0)
+        status = nt.NtQuerySystemInformation(5, buf, size, ctypes.byref(ret))  # SystemProcessInformation
+        if status == 0:
+            break
+        if (status & 0xFFFFFFFF) == 0xC0000004:                                # STATUS_INFO_LENGTH_MISMATCH
+            size = max(size * 2, ret.value + (1 << 16))
+            continue
+        raise OSError(f"NtQuerySystemInformation status {status & 0xFFFFFFFF:#x}")
+    else:
+        raise OSError("NtQuerySystemInformation: the process list kept outgrowing the buffer")
+    raw = buf.raw
+    procs = {}
+    off = 0
+    for _ in range(100000):
+        # SYSTEM_PROCESS_INFORMATION, x64: NextEntryOffset @0, CreateTime @32, ImageName
+        # (UNICODE_STRING: Length @56, Buffer @64), UniqueProcessId @80,
+        # InheritedFromUniqueProcessId @88, WorkingSetSize @144,
+        # PagefileUsage @184, PeakPagefileUsage @192
+        nxt = struct.unpack_from("<I", raw, off)[0]
+        ct_ft = struct.unpack_from("<q", raw, off + 32)[0]
+        name_len = struct.unpack_from("<H", raw, off + 56)[0]
+        name_ptr = struct.unpack_from("<Q", raw, off + 64)[0]
+        pid, ppid = struct.unpack_from("<QQ", raw, off + 80)
+        ws = struct.unpack_from("<Q", raw, off + 144)[0]
+        pagefile, peak_pagefile = struct.unpack_from("<QQ", raw, off + 184)
+        name = ctypes.wstring_at(name_ptr, name_len // 2) if (name_ptr and name_len) else ""
+        procs[int(pid)] = {"pid": int(pid), "ppid": int(ppid), "name": name.lower(),
+                           "ct": (ct_ft - _EPOCH_AS_FILETIME) / 1e7 if ct_ft > 0 else 0.0,
+                           "priv": round(pagefile / MB, 1), "peak": round(peak_pagefile / MB, 1),
+                           "ws": round(ws / MB, 1)}
+        if nxt == 0:
+            break
+        off += nxt
+    return procs
+
+
+def _read_field(pid: int, ct: float, field: str):
+    """exe / cmd / pc of one process through psutil; '' (None for pc) when it can't be
+    read or the PID now names another process."""
+    try:
+        import psutil
+        p = psutil.Process(pid)
+        if ct and abs(p.create_time() - ct) > 1.0:
+            return None if field == "pc" else ""
+        if field == "exe":
+            return p.exe() or ""
+        if field == "cmd":
+            return subprocess.list2cmdline(p.cmdline())[:400]
+        if field == "pc":
+            return int(p.nice())
+    except Exception:  # noqa: BLE001
+        pass
+    return None if field == "pc" else ""
+
+
+def _field(rec: dict, field: str):
+    """rec[field], read once on demand (a test's records carry it already)."""
+    if field not in rec:
+        rec[field] = _read_field(rec["pid"], rec.get("ct") or 0.0, field)
+    return rec[field]
+
+
+# ---------------------------------------------------------------- what a process is
+
+def script_of(cmd: str) -> str:
+    """The script a Python command line runs: 'replay.py', '-m unittest', '-c', 'stdin',
+    or the program's own name when there is none."""
+    if not cmd:
+        return "?"
+    try:
+        toks = shlex.split(cmd, posix=False)
+    except ValueError:
+        toks = cmd.split()
+    toks = [t.strip('"') for t in toks]
+    if not toks:
+        return "?"
+    i = 1
+    while i < len(toks):
+        t = toks[i]
+        if t == "-m" and i + 1 < len(toks):
+            return "-m " + toks[i + 1]
+        if t == "-c":
+            return "-c"
+        if t == "-":
+            return "stdin"
+        if t in ("-W", "-X") and i + 1 < len(toks):
+            i += 2
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        return os.path.basename(t)
+    return os.path.basename(toks[0])
+
+
+def _parent(rec: dict, procs: dict):
+    """The live parent record, or None when the parent is gone or its PID was reused
+    (a parent can't start after its child)."""
+    ppid = rec.get("ppid")
+    if ppid in (None, 0) or ppid == rec.get("pid"):
+        return None
+    par = procs.get(ppid)
+    if par is None:
+        return None
+    if par.get("ct") and rec.get("ct") and par["ct"] > rec["ct"] + 1.0:
+        return None
+    return par
+
+
+def classify(pid: int, procs: dict) -> str:
+    """Where a process comes from, by its nearest claude.exe ancestor, else by how its
+    chain ends:
+      session  a Claude Code session of the desktop app (claude.exe under \\claude-code\\)
+      app      the desktop app itself (its terminal panel, its preview servers)
+      cli      another claude.exe: WinGet's CLI (scheduled `claude -p`, Remote Control)
+      task     Task Scheduler (the chain reaches svchost.exe, no desktop shell)
+      user     a desktop shell (explorer.exe / sihost.exe): Jack's own terminal
+      orphan   the chain ends at a parent that is gone before any of these
+      system   anything else"""
+    rec = procs.get(pid)
+    if rec is None:
+        return "orphan"
+    names = []
+    seen = {pid}
+    cur = rec
+    for _ in range(64):
+        par = _parent(cur, procs)
+        if par is None or par["pid"] in seen:
+            break
+        seen.add(par["pid"])
+        nm = par.get("name") or ""
+        if nm == "claude.exe":
+            exe = (_field(par, "exe") or "").lower().replace("/", "\\")
+            if "\\claude-code\\" in exe:
+                return "session"
+            if "\\windowsapps\\" in exe:
+                return "app"
+            return "cli"
+        names.append(nm)
+        cur = par
+    if "explorer.exe" in names or "sihost.exe" in names:
+        return "user"
+    if "svchost.exe" in names:
+        return "task"
+    if not names or names[-1] not in ("services.exe", "wininit.exe", "svchost.exe", "smss.exe"):
+        return "orphan"
+    return "system"
+
+
+def job_root(pid: int, procs: dict) -> int:
+    """The topmost Python process in an unbroken Python parent chain: the job."""
+    cur = procs[pid]
+    for _ in range(64):
+        par = _parent(cur, procs)
+        if par is None or par.get("name") not in PY_NAMES:
+            return cur["pid"]
+        cur = par
+    return cur["pid"]
+
+
+def protection(scripts) -> str:
+    """'never' (a bot or this guard), 'no_stop' (a land in progress), or ''."""
+    lows = [s.lower() for s in scripts]
+    for s in lows:
+        if s in NEVER_TOUCH or (s.endswith("_mm.py") and not s.startswith("test_")):
+            return "never"
+    for s in lows:
+        if s in NEVER_STOP:
+            return "no_stop"
+    return ""
+
+
+def build_jobs(procs: dict, own_pid: int):
+    """(python, jobs): python = every Python process with its lineage and job root, and
+    its script where it was read; jobs = one entry per job (a root Python process and its
+    Python descendants), with its members and sums. Command lines are read only for the
+    members of eligible jobs and for processes of DETAIL_MB+ (the rest stay '')."""
+    python = {}
+    for pid, rec in procs.items():
+        if rec.get("name") not in PY_NAMES:
+            continue
+        python[pid] = {"pid": pid, "lin": classify(pid, procs), "job": job_root(pid, procs),
+                       "scr": ""}
+    jobs = {}
+    for pid, info in python.items():
+        root = info["job"]
+        jobs.setdefault(root, []).append(pid)
+    out = []
+    for root, members in jobs.items():
+        lin = python[root]["lin"] if root in python else "orphan"
+        rrec = procs[root]
+        members = sorted(members, key=lambda p: (procs[p]["ct"], p))
+        for p in members:
+            if lin in ELIGIBLE or procs[p]["priv"] >= DETAIL_MB:
+                python[p]["scr"] = script_of(_field(procs[p], "cmd") or "")
+        scripts = [python[p]["scr"] for p in members]
+        out.append({
+            "root": root, "ct": rrec["ct"], "lin": lin, "scr": python[root]["scr"],
+            "cmd": (rrec.get("cmd") or "")[:160],
+            "members": [(p, procs[p]["ct"]) for p in members],
+            "priv": round(sum(procs[p]["priv"] for p in members), 1),
+            "ws": round(sum(procs[p]["ws"] for p in members), 1),
+            "peak": round(max(procs[p]["peak"] for p in members), 1),
+            "prot": protection(scripts),
+            "self": any(p == own_pid for p in members),
+        })
+    out.sort(key=lambda j: -j["priv"])
+    return python, out
+
+
+def key_of(pid: int, ct: float) -> str:
+    return f"{pid}:{int(ct)}"
+
+
+def _alive(d, procs: dict) -> dict:
+    """The entries of a {'pid:ct': ...} state map whose process still exists (a malformed
+    key is dropped, never fatal)."""
+    out = {}
+    for k, v in (d or {}).items() if isinstance(d, dict) else ():
+        try:
+            pid, ct = (int(x) for x in str(k).split(":"))
+        except ValueError:
+            continue
+        if pid in procs and int(procs[pid]["ct"]) == ct:
+            out[k] = v
+    return out
+
+
+def decide(free_mb: float, jobs: list, lim: dict, demoted: dict) -> list:
+    """The rule. [{'act': 'stop'|'demote', 'job': job, 'members': [(pid, ct), ...]}],
+    stops first, each list largest job first. Nothing while free RAM is at or over the
+    trigger; only eligible, unprotected jobs other than this guard's own."""
+    if free_mb is None or free_mb >= lim["free_mb"]:
+        return []
+    stops, demotes = [], []
+    for j in jobs:
+        if j["lin"] not in ELIGIBLE or j["prot"] == "never" or j["self"]:
+            continue
+        if j["priv"] >= lim["stop_mb"] and j["prot"] != "no_stop":
+            stops.append({"act": "stop", "job": j, "members": list(j["members"])})
+        elif j["priv"] >= lim["demote_mb"]:
+            todo = [m for m in j["members"] if key_of(*m) not in demoted]
+            if todo:
+                demotes.append({"act": "demote", "job": j, "members": todo})
+    return stops + demotes
+
+
+# ---------------------------------------------------------------- acting
+
+class WinActuator:
+    """Demotes and stops processes. Every call checks the PID still names the process
+    that was read (its create time), so a reused PID is never touched."""
+
+    def _proc(self, pid: int, ct: float):
+        import psutil
+        p = psutil.Process(pid)
+        if abs(p.create_time() - ct) > 1.0:
+            raise LookupError(f"pid {pid} is another process now")
+        return p
+
+    def demote(self, pid: int, ct: float):
+        """(ok, detail): idle CPU class, very low I/O, very low memory priority."""
+        import psutil
+        try:
+            p = self._proc(pid, ct)
+        except (LookupError, psutil.Error) as e:
+            return False, f"gone: {type(e).__name__}"
+        done, failed = [], []
+        try:
+            p.nice(psutil.IDLE_PRIORITY_CLASS)
+            done.append("cpu idle")
+        except (psutil.Error, OSError) as e:
+            failed.append(f"cpu {type(e).__name__}")
+        try:
+            p.ionice(psutil.IOPRIO_VERYLOW)
+            done.append("io very low")
+        except (psutil.Error, OSError, ValueError, AttributeError) as e:
+            failed.append(f"io {type(e).__name__}")
+        ok, err = set_memory_priority(pid, 1)
+        (done if ok else failed).append("memory 1" if ok else f"memory {err}")
+        return (not failed), ", ".join(done + failed)
+
+    def stop(self, pid: int, ct: float):
+        """(ok, detail): TerminateProcess, then wait up to 10 s for it to go. A process
+        that is already gone counts as stopped; a PID that now names another process is
+        left alone (and the one that was read is gone)."""
+        import psutil
+        try:
+            p = self._proc(pid, ct)
+        except psutil.NoSuchProcess:
+            return True, "already gone"
+        except LookupError:
+            return True, "already gone (its pid now names another process, left alone)"
+        except psutil.Error as e:
+            return False, f"{type(e).__name__}"
+        try:
+            p.kill()
+            p.wait(timeout=10)
+            return True, "stopped"
+        except psutil.NoSuchProcess:
+            return True, "stopped"
+        except (psutil.Error, OSError) as e:
+            return False, f"{type(e).__name__}: {e}"[:200]
+
+
+def set_memory_priority(pid: int, level: int):
+    """SetProcessInformation(ProcessMemoryPriority) on another process. (ok, error)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                              wintypes.DWORD]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        h = k32.OpenProcess(0x0200, False, int(pid))      # PROCESS_SET_INFORMATION
+        if not h:
+            return False, f"open error {ctypes.get_last_error()}"
+        try:
+            v = wintypes.ULONG(int(level))
+            if not k32.SetProcessInformation(h, 0, ctypes.byref(v), 4):   # ProcessMemoryPriority
+                return False, f"set error {ctypes.get_last_error()}"
+            return True, ""
+        finally:
+            k32.CloseHandle(h)
+    except Exception as e:  # noqa: BLE001
+        return False, type(e).__name__
+
+
+def raise_own_priority() -> None:
+    """Task Scheduler starts a task below normal (CPU, memory 2, I/O 1). The guard must
+    not starve when the box is short of RAM, so it raises itself to normal, as the IMM
+    does. Raise-only; best effort."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        H = wintypes.HANDLE
+        k32, nt = ctypes.WinDLL("kernel32"), ctypes.WinDLL("ntdll")
+        k32.GetCurrentProcess.restype = H
+        k32.GetPriorityClass.argtypes = [H]
+        k32.GetPriorityClass.restype = wintypes.DWORD
+        k32.SetPriorityClass.argtypes = [H, wintypes.DWORD]
+        k32.SetPriorityClass.restype = wintypes.BOOL
+        for f in (k32.GetProcessInformation, k32.SetProcessInformation):
+            f.argtypes = [H, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            f.restype = wintypes.BOOL
+        nt.NtQueryInformationProcess.argtypes = [H, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
+                                                 ctypes.c_void_p]
+        nt.NtQueryInformationProcess.restype = ctypes.c_long
+        nt.NtSetInformationProcess.argtypes = [H, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG]
+        nt.NtSetInformationProcess.restype = ctypes.c_long
+        me = k32.GetCurrentProcess()
+        if int(k32.GetPriorityClass(me)) in (0x40, 0x4000):
+            k32.SetPriorityClass(me, 0x20)
+        v = wintypes.ULONG(0)
+        if k32.GetProcessInformation(me, 0, ctypes.byref(v), 4) and v.value < 5:
+            v = wintypes.ULONG(5)
+            k32.SetProcessInformation(me, 0, ctypes.byref(v), 4)
+        v = wintypes.ULONG(9)
+        if nt.NtQueryInformationProcess(me, 33, ctypes.byref(v), 4, None) == 0 and v.value < 2:
+            v = wintypes.ULONG(2)
+            nt.NtSetInformationProcess(me, 33, ctypes.byref(v), 4)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def send_email(subject: str, body: str) -> int:
+    """send_alert_email.py SUBJECT BODY; its exit code (99 when it could not run)."""
+    try:
+        p = subprocess.run([sys.executable, os.path.join(HERE, "send_alert_email.py"), subject, body],
+                           capture_output=True, text=True, timeout=90)
+        print(f"email: {(p.stdout or p.stderr or '').strip()[:200]} (exit {p.returncode})")
+        return p.returncode
+    except Exception as e:  # noqa: BLE001
+        print(f"email: could not run ({type(e).__name__})")
+        return 99
+
+
+# ---------------------------------------------------------------- one run
+
+def _email(st: dict, now: datetime, sender, subject: str, body: str) -> int:
+    """Send unless today's cap is reached. Returns the exit code, or -1 when capped."""
+    day = now.strftime("%Y-%m-%d")
+    em = st.get("emails") or {}
+    if em.get("day") != day:
+        em = {"day": day, "n": 0}
+    if em["n"] >= MAX_EMAILS_PER_DAY:
+        st["emails"] = em
+        return -1
+    rc = sender(subject, body)
+    em["n"] += 1
+    st["emails"] = em
+    return rc
+
+
+def _job_line(j: dict) -> str:
+    return (f"{j['scr']} (pid {j['root']}, {len(j['members'])} Python process"
+            f"{'es' if len(j['members']) != 1 else ''}, {gb(j['priv'])} private, "
+            f"{gb(j['ws'])} in RAM, started {et(datetime.fromtimestamp(j['ct'], timezone.utc))})")
+
+
+def _imm(procs: dict, python: dict):
+    for pid, info in python.items():
+        if info["scr"] == "incentive_mm.py" and "--live" in (procs[pid].get("cmd") or ""):
+            r = procs[pid]
+            return {"pid": pid, "priv": r["priv"], "ws": r["ws"], "pc": _field(r, "pc")}
+    return None
+
+
+def _top_names(procs: dict, n: int = 8) -> list:
+    agg = {}
+    for r in procs.values():
+        a = agg.setdefault(r.get("name") or "?", [0, 0.0])
+        a[0] += 1
+        a[1] += r.get("priv") or 0.0
+    rows = sorted(([k, v[0], round(v[1])] for k, v in agg.items()), key=lambda x: -x[2])
+    return rows[:n]
+
+
+def announce_key(mode: str) -> str:
+    lim = limits()
+    return f"{mode}|{lim['free_mb']}|{lim['demote_mb']}|{lim['stop_mb']}|{','.join(ELIGIBLE)}"
+
+
+def announce_text(mode: str):
+    lim = limits()
+    if mode == "off":
+        return ("Memory guard is OFF",
+                f"The memory guard found {path('OFF')} and will not demote or stop anything "
+                f"until that file is deleted. It still records one sample a minute.")
+    rule = (f"while free RAM is under {lim['free_mb']} MB, a Python job started by a Claude Code "
+            f"session that holds over {gb(lim['demote_mb'])} drops to low priority (Windows trims "
+            f"its memory before the bots'), and one past {gb(lim['stop_mb'])} is stopped, with an "
+            f"email for every stop. The bots, scheduled jobs, the scheduled claude runs, Remote "
+            f"Control and your own terminals are never touched.")
+    if mode == "armed":
+        subj = (f"Memory guard is ARMED: free RAM under {lim['free_mb']} MB -> demote over "
+                f"{gb(lim['demote_mb'])}, stop over {gb(lim['stop_mb'])}")
+        what = "is ARMED and acts on its rule"
+    else:
+        subj = "Memory guard is measuring (watch mode: it acts on nothing)"
+        what = ("is measuring: it records what its rule would do and acts on nothing, until the "
+                "limits are set from a week of measured job sizes and it is switched on")
+    return (subj,
+            f"The memory guard (memguard.py, task 'KL memguard', one check a minute) {what}."
+            + "\n\n" +
+            f"The rule: {rule}"
+            + "\n\n" +
+            f"Off switch: create {path('OFF')} (no action; samples go on). "
+            f"Status: python memguard.py status. Measurement: python memguard.py report --days 7.")
+
+
+def run_once(now=None, snapshot=take_snapshot, memory=read_memory, actuator=None,
+             sender=send_email, dry_run=False, own_pid=None, sleep=time.sleep) -> dict:
+    """One check: read, decide, act (armed) or record (watch), write the sample row.
+    Returns the row. Raises only when the row itself can't be written."""
+    now = now or utc_now()
+    t0 = time.monotonic()
+    own_pid = os.getpid() if own_pid is None else own_pid
+    st = load_state()
+    mode = "off" if is_off() else MODE
+    row = {"at": iso(now), "v": 1, "mode": mode, "dry": bool(dry_run), "lim": limits()}
+    lim = limits()
+    try:
+        mem = memory()
+        procs = snapshot()
+        python, jobs = build_jobs(procs, own_pid)
+    except Exception as e:  # noqa: BLE001
+        row["err"] = f"{type(e).__name__}: {e}"[:300]
+        st["fail_run"] = int(st.get("fail_run") or 0) + 1
+        if st["fail_run"] >= FAIL_ALERT_RUNS and not st.get("fail_alerted") and not dry_run \
+                and mode != "off":
+            rc = _email(st, now, sender, f"Memory guard: {st['fail_run']} failed runs in a row",
+                        f"memguard.py could not read the box's processes {st['fail_run']} times "
+                        f"in a row (one run a minute), so it is neither measuring nor guarding.\n"
+                        f"Last error: {row['err']}\nLog: {path('memguard-task.log')}")
+            row["fail_email_rc"] = rc
+            if rc == 0:
+                st["fail_alerted"] = True
+        row["fail_run"] = st["fail_run"]
+        row["secs"] = round(time.monotonic() - t0, 2)
+        if not dry_run:
+            append_jsonl(path(f"samples_{now.strftime('%Y-%m-%d')}.jsonl"), row)
+            save_state(st)
+        return row
+    st["fail_run"] = 0
+    st["fail_alerted"] = False
+    row.update(mem)
+    row["py"] = []
+    rest = [0, 0.0]
+    for pid, info in sorted(python.items(), key=lambda kv: -procs[kv[0]]["priv"]):
+        r = procs[pid]
+        if r["priv"] >= DETAIL_MB:
+            d = {"pid": pid, "ct": int(r["ct"]), "lin": info["lin"], "job": info["job"],
+                 "scr": info["scr"], "priv": r["priv"], "peak": r["peak"], "ws": r["ws"],
+                 "pc": _field(r, "pc")}
+            if info["lin"] != "task":
+                d["cmd"] = (r.get("cmd") or "")[:100]
+            row["py"].append(d)
+        else:
+            rest[0] += 1
+            rest[1] += r["priv"]
+    row["py_rest"] = [rest[0], round(rest[1])]
+    row["jobs"] = [{"root": j["root"], "ct": int(j["ct"]), "lin": j["lin"], "scr": j["scr"],
+                    "n": len(j["members"]), "priv": j["priv"], "ws": j["ws"], "peak": j["peak"],
+                    "prot": j["prot"]}
+                   for j in jobs if j["lin"] in ELIGIBLE and j["priv"] >= DETAIL_MB]
+    row["imm"] = _imm(procs, python)
+    row["top"] = _top_names(procs)
+
+    # the demoted / would sets only hold processes that still exist
+    demoted = _alive(st.get("demoted"), procs)
+    acts = decide(mem["free_mb"], jobs, lim, demoted)
+    row["acts"] = []
+    would = _alive(st.get("would"), procs)
+    stopped = []
+    free_now = mem["free_mb"]
+    act_live = (mode == "armed" and not dry_run)
+    for a in acts:
+        j = a["job"]
+        rec = {"act": a["act"] if act_live else "would_" + a["act"], "job": j["root"],
+               "ct": int(j["ct"]), "scr": j["scr"], "priv": j["priv"], "n": len(a["members"])}
+        if act_live:
+            if a["act"] == "stop":
+                if stopped:          # free RAM again before a further stop
+                    sleep(2)
+                    try:
+                        free_now = memory()["free_mb"]
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if free_now >= lim["free_mb"]:
+                        rec["act"] = "stop_skipped"
+                        rec["why"] = f"free RAM back to {free_now} MB"
+                        row["acts"].append(rec)
+                        continue
+                results = []
+                for pid, ct in sorted(a["members"], key=lambda m: -m[1]):   # children first
+                    results.append(actuator.stop(pid, ct))
+                ok = all(r[0] for r in results)
+                rec["ok"] = ok
+                rec["detail"] = "; ".join(sorted({r[1] for r in results}))[:200]
+                if not ok:       # could not stop all of it: at least demote what is left
+                    for pid, ct in a["members"]:
+                        if actuator.demote(pid, ct)[0]:
+                            demoted[key_of(pid, ct)] = iso(now)
+                stopped.append((j, rec))
+            else:
+                results = [actuator.demote(pid, ct) for pid, ct in a["members"]]
+                rec["ok"] = all(r[0] for r in results)
+                rec["detail"] = "; ".join(sorted({r[1] for r in results}))[:200]
+                for pid, ct in a["members"]:
+                    demoted[key_of(pid, ct)] = iso(now)
+        row["acts"].append(rec)
+        first = act_live or would.get(key_of(j["root"], j["ct"])) != a["act"]
+        if first and not dry_run:
+            append_jsonl(path("actions.jsonl"), dict(rec, at=iso(now), mode=mode, lin=j["lin"],
+                                                     cmd=j["cmd"], ws=j["ws"],
+                                                     free_mb=mem["free_mb"],
+                                                     members=[m[0] for m in a["members"]]))
+        if not act_live:
+            would[key_of(j["root"], j["ct"])] = a["act"]
+    if stopped and not dry_run:
+        try:
+            after = memory()["free_mb"]
+        except Exception:  # noqa: BLE001
+            after = None
+        row["free_after_mb"] = after
+        imm = row["imm"]
+        lines = [f"While free RAM was {mem['free_mb']} MB (under {lim['free_mb']} MB), the memory "
+                 f"guard stopped {len(stopped)} Python job{'s' if len(stopped) != 1 else ''} "
+                 f"a Claude Code session started:", ""]
+        for j, rec in stopped:
+            lines.append(f"- {_job_line(j)}: {'stopped' if rec.get('ok') else 'NOT fully stopped (' + rec.get('detail', '') + '); demoted instead'}")
+            lines.append(f"  {j['cmd']}")
+        lines += ["", f"Free RAM after: {after} MB." if after is not None else "",
+                  (f"The IMM (pid {imm['pid']}): {gb(imm['priv'])} private, {gb(imm['ws'])} in RAM."
+                   if imm else "The IMM process was not found in this read."),
+                  "Biggest owners: " + ", ".join(f"{n} x{c} {gb(m)}" for n, c, m in row["top"][:5]),
+                  "",
+                  f"Log: {path('actions.jsonl')}. Off switch: create {path('OFF')}."]
+        top = stopped[0][0]
+        rc = _email(st, now, sender,
+                    f"Memory guard stopped {top['scr']} ({gb(top['priv'])}) -- free RAM "
+                    f"{mem['free_mb']} MB", "\n".join(x for x in lines if x is not None))
+        row["stop_email_rc"] = rc
+    # a change of mode or limits (the first run too) is announced once
+    key = announce_key(mode)
+    if not dry_run and st.get("announced") != key:
+        subj, body = announce_text(mode)
+        rc = _email(st, now, sender, subj, body)
+        row["announce_rc"] = rc
+        if rc == 0:
+            st["announced"] = key
+    st["demoted"] = demoted
+    st["would"] = would
+    st["last_run"] = iso(now)
+    row["secs"] = round(time.monotonic() - t0, 2)
+    me = procs.get(own_pid)
+    if me:
+        row["self_mb"] = me["priv"]
+    if not dry_run:
+        append_jsonl(path(f"samples_{now.strftime('%Y-%m-%d')}.jsonl"), row)
+        save_state(st)
+    return row
+
+
+# ---------------------------------------------------------------- retention
+
+def prune(now=None, dry_run=False) -> list:
+    """Delete samples_<day>.jsonl dated before today - keep_days(), each recorded in
+    pruned.jsonl first (a failed delete too, and the file stays). Nothing else, ever."""
+    now = now or utc_now()
+    keep = keep_days()
+    out = []
+    if keep <= 0:
+        return out
+    cutoff = (now - timedelta(days=keep)).strftime("%Y-%m-%d")
+    try:
+        names = sorted(os.listdir(OUT_DIR))
+    except OSError:
+        return out
+    for nm in names:
+        if not (nm.startswith("samples_") and nm.endswith(".jsonl")):
+            continue
+        day = nm[len("samples_"):-len(".jsonl")]
+        if len(day) != 10 or day >= cutoff:
+            continue
+        fn = path(nm)
+        rows = read_jsonl(fn)
+        rec = {"at": iso(now), "file": nm, "rows": len(rows), "bytes": os.path.getsize(fn),
+               "first": rows[0].get("at") if rows else None,
+               "last": rows[-1].get("at") if rows else None, "keep_days": keep}
+        if dry_run:
+            rec["dry"] = True
+            out.append(rec)
+            continue
+        try:
+            append_jsonl(path("pruned.jsonl"), rec)
+            os.remove(fn)
+        except OSError as e:
+            rec["error"] = f"delete FAILED: {type(e).__name__}"
+            append_jsonl(path("pruned.jsonl"), rec)
+        out.append(rec)
+    return out
+
+
+def prune_daily(now=None) -> None:
+    now = now or utc_now()
+    st = load_state()
+    day = now.strftime("%Y-%m-%d")
+    if st.get("pruned_day") == day:
+        return
+    prune(now)
+    st = load_state()
+    st["pruned_day"] = day
+    save_state(st)
+
+
+# ---------------------------------------------------------------- reading it back
+
+def load_rows(days: float, end=None) -> list:
+    end = end or utc_now()
+    start = end - timedelta(days=days)
+    rows = []
+    d = start.date()
+    while d <= end.date():
+        for r in read_jsonl(path(f"samples_{d.strftime('%Y-%m-%d')}.jsonl")):
+            try:
+                at = parse_iso(r["at"])
+            except (KeyError, ValueError):
+                continue
+            if start <= at <= end:
+                r["_at"] = at
+                rows.append(r)
+        d += timedelta(days=1)
+    rows.sort(key=lambda r: r["_at"])
+    return rows
+
+
+def pct(vals: list, q: float):
+    if not vals:
+        return None
+    s = sorted(vals)
+    i = min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))
+    return s[i]
+
+
+def job_table(rows: list) -> list:
+    """One entry per session job seen: first/last seen, minutes, max private (job sum),
+    max in RAM, max member peak, and the free RAM at each sample (for what-ifs)."""
+    jobs = {}
+    for r in rows:
+        if r.get("err") or "jobs" not in r:
+            continue
+        for j in r["jobs"]:
+            k = (j["root"], j["ct"])
+            e = jobs.setdefault(k, {"root": j["root"], "ct": j["ct"], "scr": j["scr"],
+                                    "lin": j["lin"], "prot": j.get("prot", ""),
+                                    "first": r["_at"], "last": r["_at"], "n": 0,
+                                    "priv": 0.0, "ws": 0.0, "peak": 0.0, "obs": []})
+            e["last"] = r["_at"]
+            e["n"] += 1
+            e["priv"] = max(e["priv"], j["priv"])
+            e["ws"] = max(e["ws"], j["ws"])
+            e["peak"] = max(e["peak"], j.get("peak") or 0.0)
+            e["obs"].append((r.get("free_mb"), j["priv"]))
+    return sorted(jobs.values(), key=lambda e: -e["priv"])
+
+
+def what_if(jobs: list, free_mb: int, demote_mb: int, stop_mb: int):
+    """(jobs demoted, jobs stopped) had the rule run at these limits over the samples."""
+    dem = stp = 0
+    for e in jobs:
+        if e["prot"] == "never" or e["lin"] not in ELIGIBLE:
+            continue
+        hit = [p for f, p in e["obs"] if f is not None and f < free_mb]
+        if not hit:
+            continue
+        if e["prot"] != "no_stop" and max(hit) >= stop_mb:
+            stp += 1
+        elif max(hit) >= demote_mb:
+            dem += 1
+    return dem, stp
+
+
+def report(days: float = 7.0, end=None, out=print) -> int:
+    rows = load_rows(days, end)
+    if not rows:
+        out(f"No samples in the last {days:g} days under {OUT_DIR}.")
+        return 1
+    ok = [r for r in rows if not r.get("err")]
+    out(f"MEMORY GUARD -- {len(rows)} runs, {et(rows[0]['_at'])} to {et(rows[-1]['_at'])} "
+        f"(mode now: {'off' if is_off() else MODE}; limits free<{FREE_TRIGGER_MB} MB, "
+        f"demote>{DEMOTE_MB} MB, stop>{STOP_MB} MB)")
+    span = (rows[-1]["_at"] - rows[0]["_at"]).total_seconds() / 60.0 + 1
+    gaps = [(b["_at"] - a["_at"]).total_seconds() / 60.0 for a, b in zip(rows, rows[1:])]
+    big = [g for g in gaps if g > 3]
+    out(f"Coverage: {len(rows)} of ~{span:.0f} minutes; {len(rows) - len(ok)} failed runs; "
+        f"{len(big)} gaps over 3 min (longest {max(big):.0f} min)" if big else
+        f"Coverage: {len(rows)} of ~{span:.0f} minutes; {len(rows) - len(ok)} failed runs; no gap over 3 min")
+    free = [r["free_mb"] for r in ok if r.get("free_mb") is not None]
+    if free:
+        n = len(free)
+        out(f"Free RAM (MB): p5 {pct(free, .05)}, p25 {pct(free, .25)}, median {pct(free, .5)}, "
+            f"p75 {pct(free, .75)}; under 1024 in {sum(f < 1024 for f in free) / n:.0%} of runs, "
+            f"under 512 {sum(f < 512 for f in free) / n:.0%}, under 256 {sum(f < 256 for f in free) / n:.0%}")
+    imm = [r["imm"] for r in ok if r.get("imm")]
+    if imm:
+        out(f"The IMM: private median {gb(pct([i['priv'] for i in imm], .5))}, max "
+            f"{gb(max(i['priv'] for i in imm))}; in RAM median {gb(pct([i['ws'] for i in imm], .5))}, "
+            f"min {gb(min(i['ws'] for i in imm))}")
+    names = {}
+    for r in ok:
+        for nm, c, m in r.get("top") or []:
+            names.setdefault(nm, []).append(m)
+    if names:
+        tops = sorted(names.items(), key=lambda kv: -pct(kv[1], .5))[:8]
+        out("Biggest owners (median private): " +
+            ", ".join(f"{nm} {gb(pct(v, .5))}" for nm, v in tops))
+    jobs = job_table(rows)
+    out("")
+    out(f"Session jobs of {DETAIL_MB} MB+ seen: {len(jobs)}")
+    by = {}
+    for e in jobs:
+        by.setdefault(e["scr"], []).append(e["priv"])
+    for scr, v in sorted(by.items(), key=lambda kv: -max(kv[1]))[:15]:
+        out(f"  {scr:<34} jobs {len(v):>3}  max private: median {gb(pct(v, .5))}, "
+            f"p90 {gb(pct(v, .9))}, max {gb(max(v))}")
+    out("")
+    out("Biggest session jobs:")
+    for e in jobs[:20]:
+        low = [p for f, p in e["obs"] if f is not None and f < FREE_TRIGGER_MB]
+        out(f"  {et(e['first'])}  {e['scr']:<30} {gb(e['priv']):>8} private (peak member "
+            f"{gb(e['peak'])}), {gb(e['ws'])} in RAM, {e['n']} min; "
+            f"{len(low)} min with free RAM under the trigger{' [' + e['prot'] + ']' if e['prot'] else ''}")
+    out("")
+    out("What the rule would have done (jobs demoted / stopped), by limits:")
+    for fmb in (512, 768, 1024, 1536):
+        cells = []
+        for dmb, smb in ((1536, 3072), (2048, 4096), (3072, 6144), (4096, 8192)):
+            d, s = what_if(jobs, fmb, dmb, smb)
+            cells.append(f"{dmb / 1024:g}/{smb / 1024:g} GB: {d}/{s}")
+        out(f"  free < {fmb:>4} MB   " + "   ".join(cells))
+    prot = {}
+    for r in ok:
+        for d in r.get("py") or []:
+            if d["lin"] not in ELIGIBLE and d["priv"] >= 1024:
+                k = (d["scr"], d["lin"])
+                prot[k] = max(prot.get(k, 0.0), d["priv"])
+    out("")
+    out("Protected Python processes of 1 GB+ (not session jobs; the guard never touches these):")
+    if not prot:
+        out("  none")
+    for (scr, lin), m in sorted(prot.items(), key=lambda kv: -kv[1])[:15]:
+        out(f"  {scr:<34} {lin:<7} max {gb(m)}")
+    acts = [a for a in read_jsonl(path("actions.jsonl"))
+            if a.get("at") and parse_iso(a["at"]) >= rows[0]["_at"]]
+    out("")
+    out(f"Actions recorded in the window: {len(acts)}")
+    for a in acts[-15:]:
+        out(f"  {et(parse_iso(a['at']))}  {a['act']:<13} {a.get('scr')} {gb(a.get('priv') or 0)} "
+            f"(free {a.get('free_mb')} MB){' ' + a.get('detail', '') if a.get('detail') else ''}")
+    return 0
+
+
+def status(out=print) -> int:
+    st = load_state()
+    out(f"mode: {'off (OFF file)' if is_off() else MODE}; limits: free < {FREE_TRIGGER_MB} MB, "
+        f"demote > {DEMOTE_MB} MB, stop > {STOP_MB} MB; eligible: {', '.join(ELIGIBLE)}")
+    out(f"last run: {st.get('last_run')}; failed runs in a row: {st.get('fail_run', 0)}; "
+        f"emails today: {(st.get('emails') or {}).get('n', 0)}; demoted now: {len(st.get('demoted') or {})}")
+    rows = load_rows(0.05)
+    if rows:
+        r = rows[-1]
+        out(f"latest sample {et(r['_at'])}: free {r.get('free_mb')} MB, "
+            f"{len(r.get('jobs') or [])} session jobs of {DETAIL_MB} MB+, acts: "
+            f"{', '.join(a['act'] + ' ' + a['scr'] for a in r.get('acts') or []) or 'none'}"
+            f"{', ERROR ' + r['err'] if r.get('err') else ''}")
+    for a in read_jsonl(path("actions.jsonl"))[-5:]:
+        out(f"  {a.get('at')} {a.get('act')} {a.get('scr')} {gb(a.get('priv') or 0)}")
+    return 0
+
+
+# ---------------------------------------------------------------- command line
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="The box's memory guard (see the module docstring).")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="one check (the scheduled task runs this every minute)")
+    r.add_argument("--dry-run", action="store_true", help="never act, email or save state")
+    sub.add_parser("status")
+    rp = sub.add_parser("report")
+    rp.add_argument("--days", type=float, default=7.0)
+    pp = sub.add_parser("prune")
+    pp.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    if a.cmd == "run":
+        raise_own_priority()
+        try:
+            row = run_once(actuator=WinActuator(), dry_run=a.dry_run)
+        except Exception as e:  # noqa: BLE001
+            print(f"memguard: crash: {type(e).__name__}: {e}", file=sys.stderr)
+            return 4
+        if not a.dry_run:
+            try:
+                prune_daily()
+            except Exception as e:  # noqa: BLE001
+                print(f"memguard: prune failed: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"{row['at']} mode {row['mode']} free {row.get('free_mb')} MB; "
+              f"session jobs {len(row.get('jobs') or [])}; acts "
+              f"{', '.join(x['act'] + ' ' + x['scr'] for x in row.get('acts') or []) or 'none'}"
+              f"{'; ERROR ' + row['err'] if row.get('err') else ''}")
+        return 3 if row.get("err") else 0
+    if a.cmd == "status":
+        return status()
+    if a.cmd == "report":
+        return report(a.days)
+    if a.cmd == "prune":
+        for rec in prune(dry_run=a.dry_run):
+            print(json.dumps(rec))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
