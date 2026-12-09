@@ -132,6 +132,71 @@ class LeftOut(unittest.TestCase):
             got = ps.clears_at(flat, size_at, usd_at, 24.0, top=64.0)
             self.assertEqual((got["x"], got["proj"], got["bid"]), (None, 0.5, 19200))
 
+    def test_held_over_budget_are_named_with_the_raise_that_lists_them(self):
+        # Jack 2026-12-09, of "... 13 mkts denied, 2 held over budget": "why 15 not quoting", then "yes fix
+        # both": the pass names the markets that cleared the bar but found no room, best ROI first, at the
+        # size it judged them at, and the smallest raise of the wave's budget that lists them all
+        pds = {T: 50.0, T2: 20.0}
+        taken, s = self.score(pds, OWN_BUDGET=0.0)
+        self.assertEqual(len(taken), 2)
+        best = [x["t"] for x in sorted(taken, key=lambda x: -x["roi"])]
+        self.assertEqual(best, [T2, T])       # T2 clears only at its cheap tier (2,000 on the 1c bid): better ROI
+        c = {x["t"]: x["coll"] for x in taken}
+        j = {x["t"]: x["judged"] for x in taken}
+        self.assertEqual((s["_held_out"], s["_budget"]["more"]), ([], 0.0))
+        b = min(c.values()) - 1.0                     # room for neither
+        taken, s = self.score(pds, BUDGET=b, OWN_BUDGET=0.0)
+        self.assertEqual(taken, [])
+        h = s["_held_out"]
+        self.assertEqual([x["t"] for x in h], best)
+        self.assertEqual((h[0]["usd"], (h[0]["bid"], h[0]["ask"])), (round(c[T2], 2), j[T2]))
+        self.assertEqual(j[T2], (2000, 200))                                  # the size judged, not the x1 base
+        self.assertEqual((h[1]["hrs"], h[1]["relit"]), (24.0, False))
+        self.assertGreater(h[0]["usd_day"] / h[0]["usd"], h[1]["usd_day"] / h[1]["usd"])
+        bud = s["_budget"]
+        self.assertAlmostEqual(bud["more"], c[T] + c[T2] - b, places=2)
+        self.assertAlmostEqual(bud["held_usd"], c[T] + c[T2], places=2)
+        # the raise is exact: that much more lists both, a little less leaves one held
+        taken, s = self.score(pds, BUDGET=b + bud["more"] + 0.01, OWN_BUDGET=0.0)
+        self.assertEqual((len(taken), s["_held_out"]), (2, []))
+        taken, s = self.score(pds, BUDGET=b + bud["more"] - 0.05, OWN_BUDGET=0.0)
+        self.assertEqual(len(s["_held_out"]), 1)
+        # room for the best only: it is taken, the other named, and the raise counts what this pass took
+        taken, s = self.score(pds, BUDGET=c[T2] + 1.0, OWN_BUDGET=0.0)
+        self.assertEqual(([x["t"] for x in taken], [x["t"] for x in s["_held_out"]]), ([T2], [T]))
+        self.assertAlmostEqual(s["_budget"]["more"], c[T] - 1.0, places=2)
+        self.assertAlmostEqual(s["_budget"]["used"], c[T2], places=2)
+        # under the wave's OWN budget (the shared one full): a raise moves both by the same $
+        o = c[T] - 1.0
+        taken, s = self.score(pds, BUDGET=0.0, OWN_BUDGET=o)
+        more = s["_budget"]["more"]
+        self.assertAlmostEqual(more, c[T] + c[T2] - o, places=2)
+        taken, s = self.score(pds, BUDGET=more + 0.01, OWN_BUDGET=o + more + 0.01)
+        self.assertEqual((len(taken), s["_held_out"]), (2, []))
+        # no file: nothing named
+        taken, s = self.score(pds, BUDGET=b, OWN_BUDGET=0.0, LEFT_OUT=None)
+        self.assertNotIn("_held_out", s)
+
+    def test_the_file_carries_the_held_and_the_budget(self):
+        now = datetime(2026, 12, 9, 6, 46, 40, tzinfo=timezone.utc)
+        with mock.patch.multiple(ps, LEFT_OUT=self.out, SERIES_PREFIXES=["KXRPRESPRIMARY"]):
+            ps.write_left_out([], {"under bar": 0}, now, [{"t": "KXA-1", "usd": 10.0}], {"more": 5.0})
+        doc = json.load(open(self.out, encoding="utf-8"))
+        self.assertEqual((doc["held"], doc["budget"]), ([{"t": "KXA-1", "usd": 10.0}], {"more": 5.0}))
+        # the scan's own step: the names leave the summary (last_scan.json) and go to the file
+        summary = {"skipped": {"under bar": 1}, "_left_out": [{"t": "KXB-1", "why": "under bar"}],
+                   "_held_out": [{"t": "KXC-1", "usd": 20.0}], "_budget": {"more": 7.0}}
+        with mock.patch.multiple(ps, LEFT_OUT=self.out, SERIES_PREFIXES=["KXRPRESPRIMARY"]):
+            ps.left_out_file(summary, now)
+        doc = json.load(open(self.out, encoding="utf-8"))
+        self.assertEqual((doc["markets"], doc["held"], doc["budget"]),
+                         ([{"t": "KXB-1", "why": "under bar"}], [{"t": "KXC-1", "usd": 20.0}], {"more": 7.0}))
+        self.assertEqual(summary, {"skipped": {"under bar": 1}})
+        summary = {"_held_out": [{"t": "KXC-1"}], "_budget": {}}
+        with mock.patch.object(ps, "LEFT_OUT", None):
+            ps.left_out_file(summary, now)
+        self.assertEqual(summary, {})
+
     def test_the_file_is_swapped_in_whole(self):
         now = datetime(2026, 12, 8, 13, 17, 30, tzinfo=timezone.utc)
         with mock.patch.multiple(ps, LEFT_OUT=self.out, SERIES_PREFIXES=["KXDPRESPRIMARY"]):

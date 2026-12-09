@@ -661,6 +661,72 @@ def left_short(x: dict) -> str:
             + (f", clears {_usd0(c['usd'])}" if c.get("x") else ", no size clears" if c else ""))
 
 
+# HELD, BY NAME (Jack 2026-12-09, of "RELIGHT: 50 events (242 mkts) listed (~$293/day), 13 mkts denied,
+# 2 held over budget": "why 15 not quoting", then "yes fix both"): the email named the denied, not the
+# held. Each registry wave's left-out file now carries the markets its pass held over budget (best ROI
+# first: the next to list when room frees) and the smallest raise of its budget that lists them all.
+# And a pass that only held markets, an hour or more into their period, is not headed RELIGHT
+# (06:46Z 12/09: "RELIGHT: 4 mkts held over budget, none listed" was a mid-period pass).
+N_HELD_TEXT = 3          # held names in the text
+N_HELD_BODY = 200        # ...and in the email
+
+
+def held_out_of(r: dict) -> tuple:
+    """(the markets held over budget in each list's latest pass, best ROI first; {wave: that pass's
+    budget numbers}): from the left-out files relight_watch found, for lists still holding some."""
+    held = {w: n for w, n in (r.get("held") or {}).items() if n}
+    recs, budgets = [], {}
+    for w, doc in (r.get("left_out") or {}).items():
+        if not (held.get(w) and isinstance(doc, dict)):
+            continue
+        hs = [dict(x, wave=_wave_of(w), at=doc.get("at")) for x in doc.get("held") or [] if isinstance(x, dict)]
+        if hs:
+            recs += hs
+            if isinstance(doc.get("budget"), dict):
+                budgets[_wave_of(w)] = doc["budget"]
+    recs.sort(key=lambda x: -((x.get("usd_day") or 0) / x["usd"] if x.get("usd") else 0.0))
+    return recs, budgets
+
+
+def held_mid_period(recs: list):
+    """True: every held market's period started MID_PERIOD_MIN+ before its pass (not a new period);
+    False: some period just started; None: no named held market to tell by."""
+    if not recs:
+        return None
+    for x in recs:
+        st, at = _iso(x.get("start")), _iso(x.get("at"))
+        if not (st and at) or at - st < timedelta(minutes=MID_PERIOD_MIN):
+            return False
+    return True
+
+
+def _quotes(bid, ask) -> str:
+    return "both sides" if bid and ask else "bid only" if bid else "ask only" if ask else "sized 0"
+
+
+def held_line(x: dict) -> str:
+    """One held-over-budget market for the email."""
+    b, a = x.get("bid") or 0, x.get("ask") or 0
+    return (f"{x.get('t')}  book {x.get('book')}, {_quotes(b, a)}: {_usd2(x.get('usd_day') or 0)}/day, "
+            f"{_usd2(x.get('proj') or 0)} in {_hrs(x.get('hrs') or 0)}, at {_usd0(x.get('usd') or 0)} "
+            f"({_ctr(b + a)})")
+
+
+def held_short(x: dict) -> str:
+    """A held market for the text: '28MS-TMAS: $1.06/day at $12,375'."""
+    return f"{x.get('t')}: {_usd2(x.get('usd_day') or 0)}/day at {_usd0(x.get('usd') or 0)}"
+
+
+def held_more(budgets: dict, recs: list) -> str:
+    """'w1111-elec2028 +$29,194 ($29,194 at risk if every side fills, ~$2.65/day)', per wave."""
+    out = []
+    for w, b in sorted(budgets.items()):
+        mine = [x for x in recs if x.get("wave") == w]
+        out.append(f"{w} +{_usd0(b.get('more') or 0)} (they put {_usd0(b.get('held_usd') or 0)} at risk if every "
+                   f"side fills, ~{_usd2(sum(x.get('usd_day') or 0 for x in mine))}/day)")
+    return "; ".join(out)
+
+
 def relight_msg(r: dict, want_html: bool = False):
     """(text, push, subject, body, big) of a relight alert; with want_html, the
     email's HTML part follows (_relight_html)."""
@@ -703,6 +769,8 @@ def relight_msg(r: dict, want_html: bool = False):
     nw_mk, nw_usd = sum(w.get("markets") or 0 for w in nw), sum(w.get("usd_day") or 0 for w in nw)
     nw_names = ", ".join(w["name"] for w in nw)
     mid = bool(n_mk) and late_n >= n_mk          # every listed market came mid-period
+    held_recs, held_bud = held_out_of(r)
+    held_mid = held_mid_period(held_recs)
     if mid:
         head = (f"MID-PERIOD LISTING: {g} cleared the bar (~${usd:,.0f}/day), {d_mk:,} mkts still denied"
                 + (f", {held_n:,} held over budget" if held_n else ""))
@@ -711,7 +779,12 @@ def relight_msg(r: dict, want_html: bool = False):
         head = (f"RELIGHT: {g} listed (~${usd:,.0f}/day), {d_mk:,} mkts denied"
                 + (f", {held_n:,} held over budget" if held_n else ""))
     elif held_n and not nw:
-        head = f"RELIGHT: {held_n:,} mkts held over budget, none listed: the scan budget is used up"
+        # a pass that only held markets: a relight only if their period just started
+        if held_mid is None:      # no named held market to tell the period by
+            head = f"HELD: {held_n:,} mkts over budget, none listed: the scan budget is used up"
+        else:
+            head = (f"{'MID-PERIOD' if held_mid else 'RELIGHT'}: {held_n:,} mkts held over budget, none listed: "
+                    f"the scan budget is used up")
     elif nw:
         head = (f"RELIGHT: programs {p0} -> {p1} (+{jump:,}) = new wave {nw_names}, "
                 f"{nw_mk:,} mkts listed (~${nw_usd:,.0f}/day)")
@@ -742,6 +815,13 @@ def relight_msg(r: dict, want_html: bool = False):
                     + (f" (to {_et_day(max(stops))})" if stops else "")
                     + ". A market left off the list is judged again every 15 min; "
                     + ("these" if mid else "those") + " cleared the bar on this pass")
+    held_late = ""
+    if held_n and not n_mk and not nw and held_mid:
+        held_late = (f"Not a new period: their programs have run since "
+                     f"{_et_day(min(_iso(x['start']) for x in held_recs))} (to "
+                     f"{_et_day(max(_iso(x['end']) for x in held_recs))}). A market left off the list is judged "
+                     f"again every 15 min; these cleared the bar on this pass, but the budget has no room")
+        whys.append(held_late)
     den_text = ""      # the text's denied line: the named sentence is the email's (900 chars)
     if d_mk:
         parts, parts_t = [], []
@@ -769,7 +849,8 @@ def relight_msg(r: dict, want_html: bool = False):
                     f"best ROI first and stops at it; the rest wait for room (an ending period frees it, or raise "
                     f"it: pvd_waves.py set NAME budget N). Held by wave: "
                     + ", ".join(f"{(w.split(' / ', 1)[-1][5:].replace(' main', '') if w.split(' / ', 1)[-1].startswith('wave ') else w)} {n:,}"
-                                for w, n in sorted(held.items(), key=lambda kv: -kv[1])))
+                                for w, n in sorted(held.items(), key=lambda kv: -kv[1]))
+                    + (f". To list them all: {held_more(held_bud, held_recs)}" if held_bud else ""))
     auto = [w for w in nw if str(w.get("note") or "").startswith("auto")]   # the check's own adds
     for w in nw:
         by = ("by the 24/7 wave check, its own WAVE alert sent" if w in auto
@@ -781,10 +862,21 @@ def relight_msg(r: dict, want_html: bool = False):
     if jump:
         whys.append(f"Programs {p0} -> {p1} (+{jump:,})")
     why = "\n".join(whys)
-    lines = ([head] + [den_text if den_text and w.startswith("Denied because: ") else w for w in whys]
+    # the text's held line, short too: the wave, its count and the raise that lists them (the names follow)
+    held_text = ("Held because: over the scan budget" + (f" (${budget:,.0f})" if budget else "") + ": "
+                 + ", ".join(f"{_wave_of(w)} {n:,}" + (f" (+{_usd0(held_bud[_wave_of(w)].get('more') or 0)} lists "
+                                                       f"them all)" if _wave_of(w) in held_bud else "")
+                             for w, n in sorted(held.items(), key=lambda kv: -kv[1]))) if held_n else ""
+    lines = ([head] + [den_text if den_text and w.startswith("Denied because: ")
+                       else held_text if held_text and w.startswith("Held because: ") else w for w in whys]
              + [f"+{i}. {text_name(e['name'])}" for i, e in enumerate(evs[:N_NAMES], 1)])
     if evs and named < n_mk:
         lines.append(f"(+{n_mk - named} mkts no longer on the list)")
+    if held_recs:          # before the denied: the text is cut at 900 chars, and these clear the bar
+        lines.append("Held over budget, best ROI first:")
+        lines += [f"h{i}. {held_short(x)}" for i, x in enumerate(held_recs[:N_HELD_TEXT], 1)]
+        if len(held_recs) > N_HELD_TEXT:
+            lines.append(f"(+{len(held_recs) - N_HELD_TEXT} more in the email)")
     denied_named = [x for x in left if x.get("why") != "off on purpose"]
     if denied_named:
         lines.append("Denied, closest to the bar:")
@@ -807,6 +899,12 @@ def relight_msg(r: dict, want_html: bool = False):
     if offs:
         body += ["", "NOT COUNTED, off on purpose (the wave's caps rest nothing on them):"]
         body += [f"  - {left_line(x)}" for x in offs]
+    if held_recs:
+        body += ["", f"HELD OVER BUDGET, BY NAME ({len(held_recs):,}; cleared the bar, best ROI first: the next to "
+                     f"list when room frees)"]
+        body += [f"  h {held_line(x)}" for x in held_recs[:N_HELD_BODY]]
+        if len(held_recs) > N_HELD_BODY:
+            body.append(f"  +{len(held_recs) - N_HELD_BODY:,} more, lower ROI")
     body += ["", "Passes:"] + [f"  {p['ts']} {p['where']}: {p['taken']} listed (relit {p['relit']}, new {p['new']}, "
                                f"extended {p['extended']}"
                                + (f", split unknown {p['unsplit']}" if p.get("unsplit") else "")
@@ -824,7 +922,8 @@ def relight_msg(r: dict, want_html: bool = False):
                                  left=left, named_ub=named_ub, offs=offs, off_n=off_n, mid=mid, late_n=late_n,
                                  late_line=next((w for w in whys if w.startswith(("Not a new period",
                                                                                   f"{late_n:,} of them listed"))), "")
-                                 if late_n else ""))
+                                 if late_n else held_late, held_recs=held_recs, held_bud=held_bud,
+                                 held_mid=held_mid))
     return out + (page,)
 
 
@@ -850,7 +949,8 @@ def _relight_html(r: dict, x: dict) -> str:
                 + f", ~${x['usd']:,.0f}/day")
         tone = "good"
     elif x["held_n"] and not x["nw"]:
-        head, tone = f"{x['held_n']:,} markets held over the scan budget, none listed", "amber"
+        head, tone = (("Mid-period: " if x.get("held_mid") else "")
+                      + f"{x['held_n']:,} markets held over the scan budget, none listed"), "amber"
     elif x["nw"]:
         head, tone = ("New wave " + ", ".join(w["name"] for w in x["nw"]) + " listed by the wave check", "blue")
     else:
@@ -949,6 +1049,23 @@ def _relight_html(r: dict, x: dict) -> str:
                                    "(an ending period frees it, or raise it: ")
                           + ah.code("pvd_waves.py set NAME budget N") + ")."),
                   ah.table(["Wave", "Mkts"], rows, right={1})]
+        hr = x.get("held_recs") or []
+        if x.get("held_bud"):
+            parts.append(ah.note(ah.esc("To list them all: " + held_more(x["held_bud"], hr) + ".")))
+        if hr:
+            rows = [[f"<b>{ah.esc(y.get('t'))}</b>", ah.esc(y.get("book") or ""),
+                     _quotes(y.get("bid") or 0, y.get("ask") or 0)
+                     + ah.small(f"{_ctr((y.get('bid') or 0) + (y.get('ask') or 0))} ctr"),
+                     _usd0(y.get("usd") or 0), f"<b>{_usd2(y.get('usd_day') or 0)}</b>",
+                     _usd2(y.get("proj") or 0) + ah.small(f"in {_hrs(y.get('hrs') or 0)}"), ah.esc(y.get("wave") or "")]
+                    for y in hr[:60]]
+            parts += [ah.h("Held, by market", len(hr), tone="amber"),
+                      ah.note(ah.esc("Each cleared the bar at the size shown; best ROI first, the next to list "
+                                     "when room frees.")),
+                      ah.table(["Market", "Book", "Quotes", "At risk", "$/day", "Projects", "Wave"], rows,
+                               right={3, 4, 5})]
+            if len(hr) > 60:
+                parts.append(ah.note(f"+{len(hr) - 60} more in the text part of this email"))
     if x["nw"]:
         rows = [[f"<b>{ah.esc(w['name'])}</b>", ah.esc(str(w.get("added") or "")[11:16] + "Z"),
                  "by the 24/7 wave check (its own WAVE alert sent)" if w in x["auto"] else "by hand (/market-wave)",

@@ -716,12 +716,7 @@ def scan(write: bool) -> int:
     taken = []
     if cands:
         taken = score_and_pick(client, cands, L, now, summary)
-    left = summary.pop("_left_out", [])
-    if LEFT_OUT:
-        try:
-            write_left_out(left, summary.get("skipped") or {}, now)
-        except OSError as e:
-            log(f"! left-out file not written ({LEFT_OUT}): {e}")
+    left_out_file(summary, now)
     summary["taken"] = [{k: (zs(v) if isinstance(v, datetime) else v) for k, v in x.items()} for x in taken]
     if write and taken:
         stamp = now.strftime("%Y-%m-%dT%H:%MZ")
@@ -1008,14 +1003,31 @@ def clears_at(rate, size_at, usd_at, hrs: float, x0: float = 1.0, top: float = N
     return rec(k_hi * step, p, sz)
 
 
-def write_left_out(left: list, why: dict, now) -> None:
-    """(LEFT OUT) this pass's left-out markets to LEFT_OUT, swapped in whole."""
+def write_left_out(left: list, why: dict, now, held: "list | None" = None, budget: "dict | None" = None) -> None:
+    """(LEFT OUT) this pass's left-out markets to LEFT_OUT, swapped in whole; with them the markets
+    it held over budget (HELD, BY NAME) and its budget numbers."""
     doc = {"at": zs(now), "bar": BAR, "series": list(SERIES_PREFIXES or []), "skipped": why,
            "markets": left}
+    if held is not None:
+        doc["held"] = held
+    if budget is not None:
+        doc["budget"] = budget
     tmp = LEFT_OUT + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=1, default=str)
     replace_retry(tmp, LEFT_OUT)
+
+
+def left_out_file(summary: dict, now) -> None:
+    """Takes the pass's left-out and held names out of `summary` (never into last_scan.json) and,
+    on a wave pass (LEFT_OUT set), writes them."""
+    left = summary.pop("_left_out", [])
+    held, budget = summary.pop("_held_out", []), summary.pop("_budget", None)
+    if LEFT_OUT:
+        try:
+            write_left_out(left, summary.get("skipped") or {}, now, held, budget)
+        except OSError as e:
+            log(f"! left-out file not written ({LEFT_OUT}): {e}")
 
 
 def keep_level(e: dict, x: dict, stamp: str) -> None:
@@ -1035,6 +1047,36 @@ def keep_level(e: dict, x: dict, stamp: str) -> None:
 def _mult_sized(x: dict) -> bool:
     """Listed at a multiple of the bank max the scan found (not carried, not past it in $, not at a level)."""
     return bool(x.get("sized")) and not x.get("carried") and not x.get("usd") and x.get("lvl") is None
+
+
+# HELD, BY NAME (Jack 2026-12-09, of "RELIGHT: 50 events (242 mkts) listed (~$293/day), 13 mkts denied,
+# 2 held over budget": "why 15 not quoting", then "yes fix both"): the email named the 13 denied, not
+# the 2 held. The pass writes the markets that cleared the bar but found no budget room -- best ROI
+# first, the next to list when room frees -- with the size each was judged at, and `more`: the
+# smallest raise of the wave's budget that lists them all. A raise moves both rules by the same $
+# (pvd_waves.py: the shared PVD_SCAN_BUDGET = the global + the wave's budget; the own = the wave's),
+# and a market fits under either: so all fit once the last of them fits under one, at the totals.
+def held_out(scored: list, taken: list, live_scan: float, live_own: float, now) -> tuple:
+    """(the markets held over budget, best ROI first; the pass's budget numbers)."""
+    took = {id(x) for x in taken}
+    held = [x for x in sorted(scored, key=lambda x: -x["roi"]) if id(x) not in took]
+    charged = sum(x["coll"] for x in taken if not (x["ext"] or x.get("held")))
+    used, used_own = live_scan + charged, live_own + charged
+    s = sum(x["coll"] for x in held)
+    more = used + s - BUDGET
+    if OWN_BUDGET > 0:
+        more = min(more, used_own + s - OWN_BUDGET)
+    recs = []
+    for x in held:
+        jb, ja = x.get("judged") or (0, 0)
+        recs.append({"t": x["t"], "ev": x.get("ev"), "book": x.get("book"), "bid": jb, "ask": ja,
+                     "usd": round(x["coll"], 2), "usd_day": round(x["rate"], 3), "proj": round(x["proj"], 3),
+                     "hrs": round(max(0.0, (x["end"] - now).total_seconds() / 3600), 2),
+                     "start": zs(x["start"]), "end": zs(x["end"]), "relit": bool(x.get("relit")),
+                     "carried": x.get("carried")})
+    budget = {"shared": BUDGET, "own": OWN_BUDGET, "used": round(used, 2), "used_own": round(used_own, 2),
+              "held_usd": round(s, 2), "more": round(max(0.0, more), 2) if held else 0.0}
+    return recs, budget
 
 
 def pick_within_budget(scored: list, live_scan: float, live_own: float) -> tuple:
@@ -1388,6 +1430,7 @@ def score_and_pick(client, cands, L, now, summary):
         coll = (cb * qb / 100 if ok_b else 0) + (ca * (100 - qa) / 100 if ok_a else 0)
         n_sub += int(sub_b and ok_b) + int(sub_a and ok_a)
         scored.append(dict(tiered=tiered, sized=sized, mult=mult, carried=carried, held=held_, usd=usd_sized,
+                           judged=(cb if ok_b else 0, ca if ok_a else 0),
                            lvl=lvl_, lvl_rec=lvl_rec if lvl_ is not None else None,
                            cut=cut_, cut_from=cut_from, cut_usd=cap_f if cut_ is not None else None,
                            t=t, ev=m.get("event_ticker"), kind=kind, dec=dec, last=last, size=s, bs=bs, as_=as_,
@@ -1418,6 +1461,8 @@ def score_and_pick(client, cands, L, now, summary):
         with open(os.path.join(OUT_DIR, "sim_scored.json"), "w", encoding="utf-8") as fh:
             json.dump(scored, fh, default=str)
     taken, n_own = pick_within_budget(scored, live_scan, live_own)
+    if LEFT_OUT:
+        summary["_held_out"], summary["_budget"] = held_out(scored, taken, live_scan, live_own, now)
     summary["held_relisted"] = n_held
     if n_held or held_nobook:
         log(f"held markets relist: {n_held} held market(s) listed under the bar or with no quotable side, "
