@@ -3652,41 +3652,109 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
 
     def test_first_snow_and_coachella_join_the_weather_family(self):
         # Jack 2026-12-07: "quote" KXFIRSTSNOWCHI and KXRAINCOACHELLA (the family
-        # watch's "a weather series no family takes"): exact series, safe-join
+        # watch's "a weather series no family takes"): safe-join (first snow by name since 12/09)
         a, b = IncentiveMarketMaker._allowed, IncentiveMarketMaker._blocked
         for t in ("KXFIRSTSNOWCHI-2026-13DEC26", "KXFIRSTSNOWCHI-2026-01JAN27",
                   "KXRAINCOACHELLA-2027-W1", "KXRAINCOACHELLA-2027-W2"):
             self.assertFalse(b(t), t)
             self.assertTrue(a(t), t)
             self.assertTrue(imm.series_override(imm.series_of(t)).safe_join, t)
-        self.assertFalse(a("KXFIRSTSNOWNYC-2026-13DEC26"))     # exact series only
         self.assertFalse(a("KXRAINCOACHELLAX-2027-W1"))
         self.assertTrue(imm.first_snow_series("KXFIRSTSNOWCHI"))
         self.assertFalse(imm.first_snow_series("KXRAINCOACHELLA"))
 
-    def test_minneapolis_first_snow_joins_the_weather_family_under_its_own_guard(self):
-        # Jack 2026-12-09: "this should quote under weather" (KXFIRSTSNOWMSP, the
-        # family watch's "1 not quoted ~$5/day | QUOTE 1"): exact series, safe-join,
-        # and the first-snow guard on the MSP snow-day row (KMSP), never Chicago's
+    def test_every_first_snow_ladder_joins_the_weather_family_by_name(self):
+        # Jack 2026-12-09: "this should quote under weather" (KXFIRSTSNOWMSP), then
+        # "quote KXFIRSTSNOWCLE too, and all shaped like this": every
+        # KXFIRSTSNOW<city> joins on its name, safe-join; the hand list names none
         a, b = IncentiveMarketMaker._allowed, IncentiveMarketMaker._blocked
-        for t in ("KXFIRSTSNOWMSP-2026-10DEC26", "KXFIRSTSNOWMSP-2026-01JAN27"):
+        for t in ("KXFIRSTSNOWCHI-2026-13DEC26", "KXFIRSTSNOWMSP-2026-10DEC26",
+                  "KXFIRSTSNOWMSP-2026-01JAN27", "KXFIRSTSNOWCLE-2026-16DEC26"):
             self.assertFalse(b(t), t)
             self.assertTrue(a(t), t)
             self.assertTrue(imm.series_override(imm.series_of(t)).safe_join, t)
-        self.assertFalse(a("KXFIRSTSNOWMSPX-2026-10DEC26"))     # exact series only
-        self.assertEqual(imm.FIRST_SNOW_CITY["KXFIRSTSNOWMSP"], "MSP")
-        t = "KXFIRSTSNOWMSP-2026-13DEC26"
+            self.assertEqual(IncentiveMarketMaker.admission_paths(t), ["first snow (weather)"], t)
+            self.assertNotIn(imm.series_of(t), imm.ALLOW_SERIES)
+        self.assertEqual(imm.FIRST_SNOW_STATION["KXFIRSTSNOWCLE"], "KCLE")
+        self.assertEqual(imm.FIRST_SNOW_STATION["KXFIRSTSNOWMSP"], "KMSP")
+        # a city no one has listed yet joins on sight, and takes safe-join then
+        new = "KXFIRSTSNOWBOS"
+        with mock.patch.dict(imm.SERIES_OVERRIDES):
+            imm.SERIES_OVERRIDES.pop(new, None)
+            self.assertTrue(a(new + "-2026-20DEC26"))
+            self.assertTrue(imm.series_override(new).safe_join)
+        self.assertNotIn(new, imm.SERIES_OVERRIDES)
+        # not the shape: no city, a digit, a longer prefix
+        for t in ("KXFIRSTSNOW-2026-13DEC26", "KXFIRSTSNOWCHI2-2026-13DEC26",
+                  "KXFIRSTSNOWFALLTOTAL-2026-13DEC26"):
+            self.assertFalse(imm.first_snow_series(imm.series_of(t)), t)
+            self.assertNotIn("first snow (weather)", IncentiveMarketMaker.admission_paths(t), t)
+        # IMM_FIRST_SNOW_FAMILY=0 admits none, Chicago's included
+        with mock.patch.object(imm, "FIRST_SNOW_FAMILY", False):
+            for t in ("KXFIRSTSNOWCHI-2026-13DEC26", "KXFIRSTSNOWCLE-2026-16DEC26"):
+                self.assertFalse(a(t), t)
+
+    def test_first_snow_guard_finds_its_row_by_the_station_its_rules_name(self):
+        # Kalshi's city codes differ between families (DET vs DTW), the stations
+        # do not: a ladder's guard is the snow-day row at ITS station, never
+        # another city's, and a ladder with no station on file stays dark
         now = datetime(2026, 12, 9, 21, 0, tzinfo=timezone.utc).timestamp()
-        row = {"p": 0.24, "event": "KXSNOWDAYS-01DEC26-01APR27", "boundary": False, "ts": now - 600}
-        for markets, ok in (({"KXSNOWDAYS-01DEC26-01APR27-MSP": row}, True),
-                            ({"KXSNOWDAYS-01DEC26-01APR27-CHI": row}, False),   # Chicago's holds, not ours
-                            ({"KXSNOWDAYS-01DEC26-01APR27-MSP": dict(row, ts=now - 2 * 3600)}, False),
-                            ({}, False)):
-            with mock.patch.dict(imm._snow_days_state, {"markets": markets}),                     mock.patch.object(imm, "FIRST_SNOW_GUARD", True):
-                why, inputs = imm.first_snow_gate(t, now)
-            self.assertEqual(why == "", ok, (markets, why))
-            if not ok:
-                self.assertIn("MSP snow guard not holding", why)
+        row = {"p": 0.24, "event": "KXSNOWDAYS-01DEC26-01APR27", "boundary": False,
+               "ts": now - 600}
+        msp = {"KXSNOWDAYS-01DEC26-01APR27-MSP": dict(row, station="KMSP")}
+        chi = {"KXSNOWDAYS-01DEC26-01APR27-CHI": dict(row, station="KORD")}
+        dtw = {"KXSNOWDAYS-01DEC26-01APR27-DTW": dict(row, station="KDTW")}
+        with mock.patch.dict(imm.FIRST_SNOW_STATION), \
+                mock.patch.object(imm, "FIRST_SNOW_GUARD", True):
+            for t, markets, ok in (
+                    ("KXFIRSTSNOWMSP-2026-13DEC26", msp, True),
+                    ("KXFIRSTSNOWMSP-2026-13DEC26", chi, False),   # Chicago's holds, not ours
+                    ("KXFIRSTSNOWCLE-2026-13DEC26", {**msp, **chi}, False),
+                    ("KXFIRSTSNOWMSP-2026-13DEC26",
+                     {"KXSNOWDAYS-01DEC26-01APR27-MSP": dict(row, station="KMSP", ts=now - 7200)},
+                     False),
+                    ("KXFIRSTSNOWDET-2026-13DEC26", dtw, False)):  # no station on file yet
+                with mock.patch.dict(imm._snow_days_state, {"markets": markets}):
+                    why, inputs = imm.first_snow_gate(t, now)
+                self.assertEqual(why == "", ok, (t, markets, why))
+                if not ok:
+                    self.assertEqual(inputs["reason"], "snow_guard")
+                    self.assertIn("snow guard not holding", why)
+            with mock.patch.dict(imm._snow_days_state, {"markets": msp}):
+                self.assertEqual(imm.first_snow_gate("KXFIRSTSNOWMSP-2026-13DEC26", now)[1]["station"],
+                                 "KMSP")
+                self.assertIn("KCLE snow guard not holding",
+                              imm.first_snow_gate("KXFIRSTSNOWCLE-2026-13DEC26", now)[0])
+            # Detroit's ladder (DET) reads its station from its rules, then
+            # takes the snow-day DTW row: the same station, KDTW
+            ev = "KXFIRSTSNOWDET-2026"
+            close = datetime(2026, 12, 13, 5, 59, tzinfo=timezone.utc)
+            m = {"ticker": ev + "-13DEC26", "rules_primary":
+                 "If Detroit Metropolitan Wayne County Airport (KDTW) records any snowfall "
+                 "before December 13, 2026 this winter, the market resolves to Yes."}
+            imm.apply_series_cutoff_adjustments("KXFIRSTSNOWDET", ev,
+                                                imm.trade_cutoff_utc(ev + "-13DEC26", None, close),
+                                                close_time=close, market=m)
+            self.assertEqual(imm.FIRST_SNOW_STATION["KXFIRSTSNOWDET"], "KDTW")
+            with mock.patch.dict(imm._snow_days_state, {"markets": dtw}):
+                self.assertEqual(imm.first_snow_gate("KXFIRSTSNOWDET-2026-13DEC26", now)[0], "")
+        self.assertNotIn("KXFIRSTSNOWDET", imm.FIRST_SNOW_STATION)
+
+    def test_the_weather_loader_keeps_the_writers_station(self):
+        # the guard matches on the station the snow-day writer stamps on its row
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "snow_days_fair.json")
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"markets": {
+                "KXSNOWDAYS-01DEC26-01APR27-MSP": {"p": 0.2, "event": "KXSNOWDAYS-01DEC26-01APR27",
+                                                    "fetched_at": "2026-12-09T20:23:21+00:00",
+                                                    "station": "KMSP"},
+                "KXRAINNYCM-26DEC-4": {"p": 0.5, "event": "KXRAINNYCM-26DEC",
+                                       "fetched_at": "2026-12-09T20:23:21+00:00"}}}, f)
+        state = {"mtime": 0.0, "markets": {}, "events": {}}
+        self.assertEqual(imm._load_weather_fair(p, state, "test"), 2)
+        self.assertEqual(state["markets"]["KXSNOWDAYS-01DEC26-01APR27-MSP"]["station"], "KMSP")
+        self.assertEqual(state["markets"]["KXRAINNYCM-26DEC-4"]["station"], "")
 
     def test_coachella_out_the_night_before_its_weekend(self):
         # "2027-W1" carries no day: the close-anchored stop takes it out at
@@ -3708,23 +3776,25 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
         t = "KXFIRSTSNOWCHI-2026-13DEC26"
         now = datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc).timestamp()
         row = {"p": 0.24, "event": "KXSNOWDAYS-01DEC26-01APR27", "boundary": False,
-               "ts": now - 600}
+               "ts": now - 600, "station": "KORD"}
         cases = (
             ({"KXSNOWDAYS-01DEC26-01APR27-CHI": row}, True),
             ({}, False),
             ({"KXSNOWDAYS-01DEC26-01APR27-CHI": dict(row, ts=now - 2 * 3600)}, False),
             ({"KXSNOWDAYS-01JAN27-01APR27-CHI": dict(row, event="KXSNOWDAYS-01JAN27-01APR27")},
              False),
-            ({"KXSNOWDAYS-01DEC26-01APR27-DTW": row}, False),
+            ({"KXSNOWDAYS-01DEC26-01APR27-DTW": dict(row, station="KDTW")}, False),
         )
         for markets, ok in cases:
-            with mock.patch.dict(imm._snow_days_state, {"markets": markets}),                     mock.patch.object(imm, "FIRST_SNOW_GUARD", True):
+            with mock.patch.dict(imm._snow_days_state, {"markets": markets}), \
+                    mock.patch.object(imm, "FIRST_SNOW_GUARD", True):
                 why, inputs = imm.first_snow_gate(t, now)
             self.assertEqual(why == "", ok, (markets, why))
             if not ok:
                 self.assertEqual(inputs["reason"], "snow_guard")
-                self.assertIn("CHI snow guard not holding", why)
-        with mock.patch.dict(imm._snow_days_state, {"markets": {}}),                 mock.patch.object(imm, "FIRST_SNOW_GUARD", False):
+                self.assertIn("KORD snow guard not holding", why)
+        with mock.patch.dict(imm._snow_days_state, {"markets": {}}), \
+                mock.patch.object(imm, "FIRST_SNOW_GUARD", False):
             self.assertEqual(imm.first_snow_gate(t, now), ("", {"guard": "off"}))
         # a series the guard does not cover is never stood aside by it
         self.assertEqual(imm.first_snow_gate("KXRAINCOACHELLA-2027-W1", now), ("", {}))
