@@ -16990,7 +16990,8 @@ class TestCpiFar(unittest.TestCase):
             self.assertFalse(imm.cpi_far_series(s))
         self.assertEqual(imm.fair_file_gate("KXCPI", self.T, time.time(), 49, 51)[0], "cpi-far")
         for k in ("CPI_FAR_SERIES", "CPI_FAR_TTL_MIN", "CPI_FAR_TOL_CENTS",
-                  "CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS", "CPI_FAR_REFRESH_SECS"):
+                  "CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS", "CPI_FAR_REFRESH_SECS",
+                  "CPI_FAR_REACH_CENTS"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         self.assertEqual(imm.CPI_FAR_REFRESH_SECS, 900)
         import imm_risk_controls
@@ -17041,11 +17042,16 @@ class TestCpiFar(unittest.TestCase):
         why, inp, caps = g(self.T, time.time(), 49, 51)
         self.assertEqual((why, inp["reason"]), ("no CPI-far fair for this market", "no_read"))
         self._fair([self.T], p=0.50)
+        self.assertEqual(imm.CPI_FAR_TOL_CENTS, 10)          # 3 until 2026-12-09 (TEN CENTS)
         self.assertEqual(g(self.T, time.time(), 49, 51), ("", {}, None))
-        self.assertEqual(g(self.T, time.time(), 53, 56), ("", {}, None))   # 53 = 50 + 3: quotes
-        why, inp, caps = g(self.T, time.time(), 54, 56)                   # 54 > 50 + 3
+        self.assertEqual(g(self.T, time.time(), 60, 62), ("", {}, None))   # 60 = 50 + 10: quotes
+        self.assertEqual(g(self.T, time.time(), 38, 40), ("", {}, None))   # 40 = 50 - 10: quotes
+        why, inp, caps = g(self.T, time.time(), 61, 63)                   # 61 > 50 + 10
         self.assertTrue(inp["bid_bad"])
-        self.assertIsNotNone(caps)
+        self.assertEqual(caps, (60, 40))                                  # capped at fair +/- 10
+        why, inp, caps = g(self.T, time.time(), 37, 39)                   # 39 < 50 - 10
+        self.assertTrue(inp["ask_bad"])
+        self.assertEqual(caps, (60, 40))
         self._fair([self.T], age_secs=imm.CPI_FAR_TTL_MIN * 60 + 5)
         self.assertEqual(g(self.T, time.time(), 49, 51)[1]["reason"], "stale")
 
@@ -17088,7 +17094,8 @@ class TestCpiFar(unittest.TestCase):
         self.assertIn(self.T, bot.state.selected)
         q = self._quotes(bot)
         self.assertTrue(q)
-        # one surface: every bid at or under 50, every ask at or over 50
+        # the 49 x 51 book on a 50 fair: every bid at or under 50, every ask at
+        # or over 50 (the book itself, well inside the 10c reach)
         self.assertTrue(all(p <= 50 for s, p in q if s == "bid"), q)
         self.assertTrue(all(p >= 50 for s, p in q if s == "ask"), q)
         # the fair goes (a release window): the next refresh drops it, quotes cancelled
@@ -17106,13 +17113,22 @@ class TestCpiFar(unittest.TestCase):
 
     def test_one_surface_bounds(self):
         """Jack 2026-12-08: "two markets on the same month should be internally
-        consistent" -- no bid over floor(fair), no ask under ceil(fair)"""
+        consistent" -- at reach 0 (the 12/08 surface) no bid over floor(fair), no
+        ask under ceil(fair); since 2026-12-09 ("as long as it's within 10c of
+        fair") no bid over floor(fair + 10), no ask under ceil(fair - 10)"""
         now = time.time()
         self.assertTrue(imm.CPI_FAR_CLAMP)
         self.assertIn("CPI_FAR_CLAMP", imm._CONFIG_CODE_KNOBS)
+        self.assertEqual(imm.CPI_FAR_REACH_CENTS, 10)
         self.assertEqual(imm.cpi_far_bounds(self.T, now), (None, None))        # no fair: nothing
-        for p, want in ((0.543, (54, 55)), (0.54, (54, 54)), (0.003, (None, 1)),
-                        (0.997, (99, None)), (0.01, (1, 1))):
+        with mock.patch.object(imm, "CPI_FAR_REACH_CENTS", 0):
+            for p, want in ((0.543, (54, 55)), (0.54, (54, 54)), (0.003, (None, 1)),
+                            (0.997, (99, None)), (0.01, (1, 1))):
+                self._fair([self.T], p=p)
+                self.assertEqual(imm.cpi_far_bounds(self.T, time.time()), want, p)
+        for p, want in ((0.543, (64, 45)), (0.54, (64, 44)), (0.003, (10, 0)),
+                        (0.997, (109, 90)), (0.10, (20, 0)), (0.095, (19, 0)),
+                        (0.105, (20, 1))):
             self._fair([self.T], p=p)
             self.assertEqual(imm.cpi_far_bounds(self.T, time.time()), want, p)
         self._fair([self.T], p=0.5, age_secs=imm.CPI_FAR_TTL_MIN * 60 + 5)
@@ -17137,12 +17153,22 @@ class TestCpiFar(unittest.TestCase):
                       if o["ticker"] == self.T and o["book_side"] == "bid")
 
     def test_an_exit_rests_on_the_surface_too(self):
-        """the normal path bids the 49 touch on a 47.4 fair (inside the gate's
-        3c); the surface holds every bid, the buy-back too, at floor(fair) = 47"""
+        """the normal path bids the 49 touch on a 47.4 fair: within 10c, so the
+        bids, the buy-back too, follow the book to 49 (Jack 2026-12-09); at
+        reach 0 (the 12/08 surface, gate 3c) they rest at floor(fair) = 47; on a
+        37.4 fair the 49 touch is 11.6c past it, and no bid rests over 47"""
         bids = self._short_bids(0.474)
         self.assertTrue(bids)
-        self.assertLessEqual(max(bids), 47, bids)
-        with mock.patch.object(imm, "CPI_FAR_CLAMP", False):
+        self.assertEqual(max(bids), 49, bids)
+        with mock.patch.object(imm, "CPI_FAR_REACH_CENTS", 0), \
+                mock.patch.object(imm, "CPI_FAR_TOL_CENTS", 3):
+            bids = self._short_bids(0.474)
+            self.assertTrue(bids)
+            self.assertLessEqual(max(bids), 47, bids)
+        bids = self._short_bids(0.374)
+        self.assertTrue(all(b <= 47 for b in bids), bids)
+        with mock.patch.object(imm, "CPI_FAR_CLAMP", False), \
+                mock.patch.object(imm, "CPI_FAR_TOL_CENTS", 3):
             self.assertGreater(max(self._short_bids(0.474)), 47)
 
     def _sides(self, bot):
@@ -17211,8 +17237,8 @@ class TestCpiFar(unittest.TestCase):
 
     def test_a_tail_strike_quotes_inside_the_fair(self):
         """a 96.8% strike on a 96 x 98 book and a 2.5% one on a 2 x 3 book were
-        screened extreme_mid at 5-90c; on 1-99c they quote, every bid at or
-        under floor(fair) and every ask at or over ceil(fair)"""
+        screened extreme_mid at 5-90c; on 1-99c they quote, here at or inside
+        the fair (their books are)"""
         for p, bid, ask, lo, hi in ((0.968, 96, 98, 96, 97), (0.025, 2, 3, 2, 3)):
             _clean_persist()
             with self._x1_band_5_90():
@@ -17227,6 +17253,32 @@ class TestCpiFar(unittest.TestCase):
             self.assertTrue(sides, p)
             self.assertTrue(all(px <= lo for px in sides.get("bid", (0, []))[1]), (p, sides))
             self.assertTrue(all(px >= hi for px in sides.get("ask", (0, []))[1]), (p, sides))
+
+    def test_follows_the_book_within_ten_cents(self):
+        """Jack 2026-12-09: "since it's 3M out be ok resting based on the
+        orderbook instead of using fair, as long as it's within 10c of fair".
+        KXCPI-27FEB-T0.9 at 12:05Z: a 1.4% fair under a 3c bid -- the bid joins
+        the 3c touch (12/08: floor(1.4) = 1c at most); a 47.4% fair under a
+        49 x 51 book bids the 49 touch (12/08: 47); a 30% fair under the same
+        book (the touch 19c past it) bids no higher than 40, and asks the 51
+        touch as before"""
+        for p, bid, ask, want_bid, old_max in ((0.014, 3, 4, 3, 1), (0.474, 49, 51, 49, 47)):
+            _clean_persist()
+            bot = self._tail(p, bid, ask)
+            sides = self._sides(bot)
+            self.assertIn("bid", sides, (p, sides, bot._selection_prev.get(self.T)))
+            self.assertEqual(max(sides["bid"][1]), want_bid, (p, sides))
+            self.assertTrue(all(px >= ask for px in sides.get("ask", (0, []))[1]), (p, sides))
+            _clean_persist()
+            with mock.patch.object(imm, "CPI_FAR_REACH_CENTS", 0), \
+                    mock.patch.object(imm, "CPI_FAR_TOL_CENTS", 3):
+                sides = self._sides(self._tail(p, bid, ask))
+            self.assertTrue(all(px <= old_max for px in sides.get("bid", (0, []))[1]), (p, sides))
+        _clean_persist()
+        sides = self._sides(self._tail(0.30, 49, 51))
+        self.assertTrue(all(px <= 40 for px in sides.get("bid", (0, []))[1]), sides)
+        self.assertIn("ask", sides, sides)
+        self.assertEqual(min(sides["ask"][1]), 51, sides)
 
     def test_a_resting_order_past_the_surface_is_amended_to_it(self):
         """diff_orders keeps a rung MORE aggressive than desired only on a series

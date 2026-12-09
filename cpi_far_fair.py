@@ -110,8 +110,9 @@ PAUSE_AFTER_MIN = float(os.environ.get("IMM_CPI_FAR_PAUSE_AFTER_MIN", "360"))
 # The tune's edge a side: 0c, so a bid rests at floor(fair) and an ask at ceil(fair) (the wave
 # also runs --fair-vol-err 0). A 3c margin + the default vol error left 230 of the 300 far
 # markets with no side on the 12/08 books (the fair sits within ~2c of the mid on most);
-# at 0c: 174 two-sided, 75 bid-only, 51 ask-only, 0 dark. The bot's own gate still stands a
-# side aside 3c past the fair (IMM_CPI_FAR_TOL_CENTS).
+# at 0c: 174 two-sided, 75 bid-only, 51 ask-only, 0 dark. (The wave is gone: the bot quotes
+# these in its normal path; since 2026-12-09 within 10c of the fair, IMM_CPI_FAR_TOL_CENTS /
+# IMM_CPI_FAR_REACH_CENTS.)
 MARGIN_C = 0.0
 # The tune's floor: 0, so a bid never rests over the fair nor an ask under it. A floor
 # of 1 bid 1c on bins priced 0.3c (and asked 99c on rungs priced 99.7c) -- with the
