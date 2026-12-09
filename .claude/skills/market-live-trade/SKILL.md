@@ -2,6 +2,7 @@
 name: market-live-trade
 description: Playbook for a hand-specified LIVE trading session on one event while the information is landing (election night results, a debate, a game, a hearing) -- Jack's window, ladder, anchor and caps; the bot ignores his manual trades; no halts; a live P&L page; changes made live during the session; then end it cleanly and reconcile. Built from the 11/03 KXSENATESEATSD-27 election night session (ENS). Use when Jack wants the IMM to trade an event live for a few hours, mentions an "election night session" / "live session" / trading an event as it happens, or invokes /market-live-trade.
 ---
+<!-- Dollar amounts in this file are escaped: a backslash before each dollar sign that precedes a digit. When a skill is loaded with arguments, Claude Code replaces every unescaped dollar sign followed by a number with one of the arguments (on 12/05 the daily review's five-dollar bar read as words of the arguments). The loader drops the backslash, so the amount survives. Keep the backslash on any amount you add here; write amounts plainly in what you produce. -->
 
 # Live event trading session playbook
 
@@ -98,14 +99,14 @@ The asks that came up on 11/03, and what fixed them:
 ## Phase 4 -- end and reconcile
 
 - At END the cutoff cancels everything; positions ride to settlement.
-- **Next morning:** reconcile the bot's book against the account per market. The dashboards' carry and worst case use the BOT's book. On 56 the bot was -505 (avg 20.9) while his 38 hand fills were +504, so the account was -1.26, yet carry showed -$330 to -$380. Use the cycle log's `acct_pos` vs `own_pos`, or Kalshi fills split by the bot's order ids (sign by `book_side`). Propose a flatten-file entry where the account is flat but the bot's book isn't.
+- **Next morning:** reconcile the bot's book against the account per market. The dashboards' carry and worst case use the BOT's book. On 56 the bot was -505 (avg 20.9) while his 38 hand fills were +504, so the account was -1.26, yet carry showed -\$330 to -\$380. Use the cycle log's `acct_pos` vs `own_pos`, or Kalshi fills split by the bot's order ids (sign by `book_side`). Propose a flatten-file entry where the account is flat but the bot's book isn't.
 - **End the session** (`IMM_ENS_EVENTS=""`, the default, plus a task restart), so the series goes back to its family rules. Check that nothing else in the series inherited the override.
 - **Post-mortem:** realized vs open P&L by market, matched profit/loss/flat contracts, rewards earned, which live changes paid. Update the session's memory and this playbook.
 
 ## 11/03 reference
 
-- **Live:** 00:00:45Z 11/04 (run b9eab0de). By 10 PM ET +$160.94 ($126.86 realized).
-- **No-loss close cost:** with the close on, market 55 sat short 179 at an average of 47.3 against a 53/66 market (-$20 open).
+- **Live:** 00:00:45Z 11/04 (run b9eab0de). By 10 PM ET +\$160.94 (\$126.86 realized).
+- **No-loss close cost:** with the close on, market 55 sat short 179 at an average of 47.3 against a 53/66 market (-\$20 open).
 - **Where it hurt:**
   - The rules that capped exposure on the account position also flipped the bot one-sided when his hand position was large.
   - The series-wide override outlived the night.

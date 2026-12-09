@@ -3,6 +3,7 @@ name: imm-daily-review
 description: >-
   Daily holistic review of the IMM (incentive_mm.py, Jack's Kalshi liquidity-rewards market maker): the prior ET day's risk-adjusted performance, losses and adverse selection, paying markets it should have quoted, trading ideas from the data (like the MLB nights pilot: a pool the bot skips, quoted only in the window its news avoids), bugs and errors anywhere in the system, data and logging gaps, and whether past fixes worked. Every run also reviews the whole firm's gap to Jack's north star (100x profit, robust risk, a bulletproof system) and sets the day's steps toward it. It writes one morning email with at most three decisions for Jack and keeps a ledger that remembers every finding and re-measures every shipped fix. Runs unattended at 04:30 ET (Task Scheduler "KL imm daily-review" -> run_imm_daily_review.ps1). Use when Jack asks for the daily or morning review, "review yesterday", "how did the IMM do", "what did the review find", to re-run it for a day, about the ledger ("what's open", "status of R-..."), or to carry out an approved finding ("do R-261125-02", "/imm-daily-review apply R-...").
 ---
+<!-- Dollar amounts in this file are escaped: a backslash before each dollar sign that precedes a digit. When a skill is loaded with arguments, Claude Code replaces every unescaped dollar sign followed by a number with one of the arguments (on 12/05 the daily review's five-dollar bar read as words of the arguments). The loader drops the backslash, so the amount survives. Keep the backslash on any amount you add here; write amounts plainly in what you produce. -->
 
 # IMM daily review
 
@@ -35,10 +36,10 @@ Other makers can copy a quote. They cannot copy months of our own measured outco
 | Moat | What compounds | Where | How a run uses it |
 |---|---|---|---|
 | Data | One row per family per day, kept forever: rewards, trading, net, fills, $ resting, mark-outs, and our **share of the reward pool** (from the cycle log). Plus every prediction, finding, verdict, config version and error signature, and every change to the bot with its scope, its 7-day readout and its verdict. | family_daily.csv, counterfactual.jsonl, ledger.jsonl, changes.jsonl, config_manifest.jsonl, error_signatures.json | The base for every measurement. Never delete. Backed up to BigQuery `imm_review` every morning after the email (imm_review_backup.py, R-261124-20); section 10 shows the last run |
-| Analysis | Family priors shrunk toward the book (rewards and net per $1k resting, trading tax, mark-out, share). The edge watch (7 days vs the 21 before). Missed-market estimates netted by family tax. The review's own calibration. | priors.json, evidence section 10 | Rank by net, not by modelled reward; discount claims by the review's calibration; see erosion early |
+| Analysis | Family priors shrunk toward the book (rewards and net per \$1k resting, trading tax, mark-out, share). The edge watch (7 days vs the 21 before). Missed-market estimates netted by family tax. The review's own calibration. | priors.json, evidence section 10 | Rank by net, not by modelled reward; discount claims by the review's calibration; see erosion early |
 | Process | Verified fixes become playbook rules. Every bug class becomes a collector check. Rejections stand. Lessons get promoted into this skill. | playbook.md, history.md, imm_review.py | Apply proven rules to new families and waves before they cost money |
 
-**The competition lens.** When the edge watch shows a family eroding (pool share or rewards per $1k resting down 25%+ against its own last 3 weeks), work out why before proposing anything:
+**The competition lens.** When the edge watch shows a family eroding (pool share or rewards per \$1k resting down 25%+ against its own last 3 weeks), work out why before proposing anything:
 - **more makers in the same books:** share down at steady size;
 - **we are sized past target:** share steady, reward per $ down;
 - **toxic flow:** mark-outs worse.
@@ -48,7 +49,7 @@ Then, cheapest first:
 2. Size to target, not past it.
 3. Tighten protection only when mark-outs moved.
 4. Move capital to strengthening families.
-5. Retire a family whose net per $1k stays under the book for 3 straight weeks. That is a decision for Jack.
+5. Retire a family whose net per \$1k stays under the book for 3 straight weeks. That is a decision for Jack.
 
 Always look for edges others can't copy: families where our own fair, data feed or speed cuts the trading tax, and new programs we can enroll first. The pool nothing reads (`counterfactual.unmeasured`, outside the blocks) is where those hide.
 
@@ -145,23 +146,23 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 **Step 3. How the day went.**
 - Compare D with the 7-day and 30-day averages.
 - Name the families that moved it, and the regime: waves starting or ending, program supply, weekend or overnight multipliers.
-- Give the risk numbers: Sharpe, drawdown, worst day, the trading/rewards "tax", net per $1k resting.
+- Give the risk numbers: Sharpe, drawdown, worst day, the trading/rewards "tax", net per \$1k resting.
 - A dashboard tie-out MISMATCH is a P1 data finding.
 - Today-so-far and the live status line are context only, never the verdict.
 - Read evidence section 10 (the moat). An eroding family in the edge watch gets the competition-lens treatment above. A strengthening one is a candidate for more capital.
 - **Every strategy (section 1b, since 11/29; Jack: "it should ideally capture the entire IMM bot").** The pack splits the day by the bot's own strategies, then by family for the rest, tied to the day's net to the cent. The strategies are the nights pilot and the other AS families, the CPI pilot, the named events, the cheap-side book, each registry wave, and the open-scan tier and its graduates. The email prints that table as it is, so don't copy its numbers into review.md; use them.
   - A strategy whose day or 7 days moved the book belongs in "What happened".
-  - A pilot is judged against its own stop rule every day: the nights family's $100/day halt, and a member's own bar (P vs NP: end it on any night worse than -$15).
-  - **The nights row is the ET DAY at midnight marks, never "the night" (Jack 2026-12-08: "Yes, build it").** On 12/07 the review called the row's -$27.55 "the worst night of the week" while the night's own 07:15 email read +$34.70 for the same fills and rewards. Section 1b prints the split under the table ("Nights pilot, the day split"): the night as its own email read it, how far the window's fills moved after, fills outside the window, and earlier nights' positions. Write the night with the email's figure and the move after it (e.g. "the night read +$34.70 at 07:15; its fills lost $48 by midnight, so the day closed -$27.55"). Judge the -$15 bar only from the split's "Night bar" line (midnight marks, the same as the row): never say no member hit it when the line names one, and carry past -$15 is an earlier night's position, not a bar breach of this night.
+  - A pilot is judged against its own stop rule every day: the nights family's \$100/day halt, and a member's own bar (P vs NP: end it on any night worse than -\$15).
+  - **The nights row is the ET DAY at midnight marks, never "the night" (Jack 2026-12-08: "Yes, build it").** On 12/07 the review called the row's -\$27.55 "the worst night of the week" while the night's own 07:15 email read +\$34.70 for the same fills and rewards. Section 1b prints the split under the table ("Nights pilot, the day split"): the night as its own email read it, how far the window's fills moved after, fills outside the window, and earlier nights' positions. Write the night with the email's figure and the move after it (e.g. "the night read +\$34.70 at 07:15; its fills lost \$48 by midnight, so the day closed -\$27.55"). Judge the -\$15 bar only from the split's "Night bar" line (midnight marks, the same as the row): never say no member hit it when the line names one, and carry past -\$15 is an earlier night's position, not a bar breach of this night.
   - A strategy past its end that still holds positions is an exit question.
   - The time-of-day block is the whole bot's overnight: compare 00-07 ET (quoted at the hour size multiple, x2-x3) with the rest of the day.
   - A flag on 1b (a tie-out gap, an unmapped strategy key, a live strategy that rested nothing) gets its finding like any section 0 flag.
-- **What the rules did (section 8b, since 12/04; P4, Jack: the wave pacer "reports what it did instead of asking").** Every wave's pace-offs (a market pacing under $0.75 on 2 reads from hour 19, off until its next period) and every family size step (x1.5 toward the ceiling Jack set in size_ceilings.json, back and held on a readout that is not positive). Report them in "What happened" in a line; the email's health chips count them. They are not decisions: a card only when one acted where it should not have (a market off that was pacing over its floor, a step past its ceiling, a step that rode a readout the registry calls incomplete).
+- **What the rules did (section 8b, since 12/04; P4, Jack: the wave pacer "reports what it did instead of asking").** Every wave's pace-offs (a market pacing under \$0.75 on 2 reads from hour 19, off until its next period) and every family size step (x1.5 toward the ceiling Jack set in size_ceilings.json, back and held on a readout that is not positive). Report them in "What happened" in a line; the email's health chips count them. They are not decisions: a card only when one acted where it should not have (a market off that was pacing over its floor, a step past its ceiling, a step that rode a readout the registry calls incomplete).
 
 **Step 4. Losses and adverse selection.** Take the 3 largest losers by |net| (events or series), plus any persistent loser not yet in the ledger.
 - **Split the loss:** carry re-marked (cr), carry settled (cs) or new fills. Old inventory moving is a sizing or exit question; new fills losing is a quoting question.
 - **The concentration table** (section 2b, since 11/29, R-261128-06) answers the sizing question while a program still pays: every event's net, cost, unrealized and the day's bought / sold, flagged past 1,000 net (the launcher's per-event cap, so only a family multiplier or a wave list's own cap lets an event past it) or 80%+ one way on 500+ contracts. A paying one-way build is the one to judge first: say whether its size was chosen (Jack) or came along with a size knob. On 11/28 monthly rain at x15 sold 12,508 of 13,147 contracts one way and four city events passed 1,000 net short (LA -1,611).
-- **The exit book** (section 2, since 11/28, R-261125-07) answers the exit question: every held market whose program no longer pays, with its position, cost, mark, the contracts the day closed and the days to flat at that pace. "None closed" means the bot's exit orders rest but nothing filled; "riding" means no orders at all. On 11/27 it held 1,029 such markets (140,970 contracts, -$10,394 at the bot's marks) and closed 569 contracts. A position that will take months to flat at today's pace is a finding: the exit price or size, or a choice to ride to settlement, is Jack's call.
+- **The exit book** (section 2, since 11/28, R-261125-07) answers the exit question: every held market whose program no longer pays, with its position, cost, mark, the contracts the day closed and the days to flat at that pace. "None closed" means the bot's exit orders rest but nothing filled; "riding" means no orders at all. On 11/27 it held 1,029 such markets (140,970 contracts, -\$10,394 at the bot's marks) and closed 569 contracts. A position that will take months to flat at today's pace is a finding: the exit price or size, or a choice to ride to settlement, is Jack's call.
 - **The eve window** (section 3b, since 12/09, R-261207-10) reads each fill against its own market's clock: the cutoff the selection snapshot records, else the Vercel families' measured day. It shows the maker fills in the last 24 h before it, by family, with $ to date, the 5-min and 4-h mark-outs, hours to the clock and ET hours, and FLAGs a family at -5c a contract or worse on 50+ contracts (the day's or the 8 days'). A FLAG is the place to start a pick-off read: on 12/07 two losses in the hours before a decision took a hand pass over the fills sink. Read the flagged events' fills against the book before naming the cause.
 - **Find the pattern:**
   - pick-off: a maker fill marked 5c+ against within 5 min (toxic_halts sink);
@@ -185,10 +186,10 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - A plain date holds the day out of both windows, because the change may have gone live mid-day.
   - The day counts as after when the scope had no market before (it began that day), when you pass `THH:MM` as 00:00, or with `--split-day after`. Pass the live time when you know it (`--split 2026-11-26T15:19`): a bare time is ET.
   - A window whose days hold no market of the scope says so in `note`. Read its zeros as no exposure.
-  - On 11/26 it printed "after: days 0" for the day Goodreads lost -$236.
+  - On 11/26 it printed "after: days 0" for the day Goodreads lost -\$236.
 
-**Step 5. Missed markets** (counterfactual; every estimate is MODELLED). Rank by the NET estimate: reward x realisation x (1 - the family's trading tax, from the priors). A $10/day miss in a family that gives back 80% of its rewards is worth $2; quote it as such.
-- **Not enrolled with a real pool:** read the imm_unquoted call. An ADD or ADD WITH CARE whose tape makers are at or above zero and whose x1 over the NEXT 90 DAYS (`x1 90d` on the line) clears $5/day is an enrollment suggestion. Name the series by the Kalshi title the line gives, the file (extra_allow_series.json) and the cutoff rule it needs.
+**Step 5. Missed markets** (counterfactual; every estimate is MODELLED). Rank by the NET estimate: reward x realisation x (1 - the family's trading tax, from the priors). A \$10/day miss in a family that gives back 80% of its rewards is worth \$2; quote it as such.
+- **Not enrolled with a real pool:** read the imm_unquoted call. An ADD or ADD WITH CARE whose tape makers are at or above zero and whose x1 over the NEXT 90 DAYS (`x1 90d` on the line) clears \$5/day is an enrollment suggestion. Name the series by the Kalshi title the line gives, the file (extra_allow_series.json) and the cutoff rule it needs.
   - **Price an enrolment over the program's life, never today's $/day** (12/05). The scan's x1 prices today's pool. Since 12/05 every not-enrolled line also carries a `program:` line, all MODELLED:
     - what pays the series now and until when, in ET and UTC;
     - the pool left, and the x1 share of it;
@@ -200,7 +201,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
     - what pays ends within 48h and nothing says it re-lists: the series is new, or paid on under half its days. A ladder that paid on every day is not short-lived for ending tomorrow;
     - today's pool is a short boost: the next 90 days' pool comes to under half of today's.
   - Offer a SHORT-LIVED series only with a reason it will keep paying, such as a recurring program on its calendar, and put that reason in the plan's `checks_ok` for `program-ends`.
-  - On 12/04 the review asked a yes for KXUSISMSERV at "+$18/day" off a $206/day pool. That pool was a listing boost ending 12/06 05:00Z, the series' 2nd program since 10/05 (10% of days paid; x1 90d about $4/day against x1 now $30).
+  - On 12/04 the review asked a yes for KXUSISMSERV at "+\$18/day" off a \$206/day pool. That pool was a listing boost ending 12/06 05:00Z, the series' 2nd program since 10/05 (10% of days paid; x1 90d about \$4/day against x1 now \$30).
   - Never name a series from its ticker: the 12/01 review called KXSATRADEBAL "Saudi", and it is South Africa's trade balance.
   - `top_estimated` lines carry the event's end and its series' programs the same way.
 - **Config gaps** (fail-closed, missing verified dates): list them. If two sources settle the date in minutes, put both in the plan; the row is written in apply mode with `imm_rows.py`.
@@ -212,15 +213,15 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - The archive starts 11/25, so the first full day is in the 11/27 review.
 - **Unmeasured pool:** use `counterfactual.unmeasured` (R-261124-21), never the gap scan's raw `unest_pool`. Most of what the gap scan leaves unread is estimated elsewhere: the not-enrolled scan scores each series outside the allowlist, and the bot estimates every allowed candidate each hour. Report only what nothing reads, with the part blocked on purpose split out. Putting a price on a block is Jack's decision to make, not a blind spot.
 - **Before calling anything "dark", "misread" or "not quoted", confirm it in the bot's own sinks.** Check that the market or event is absent from `selection_snapshot_<utc>.jsonl` (or decided `cutoff` there), and that it earned nothing in `dashboard/cache/day_archive` while it was live. A local import of incentive_mm does NOT reproduce the running bot: family rules register at runtime through `globals().get(...)` hooks and reload files (crypto-open / FX-event / Vercel / rain-day series). The first run (11/25) called 13 events "dark" from an offline sweep. The live bot had quoted all of them, and 12 were already finalized (R-261124-01, closed as a false positive).
-- **Floor misses** (periods that closed under $1 of accrual): use `floor_misses.split`, `wave_forced`, `cost_7d` and `size_needed` (R-261124-23).
+- **Floor misses** (periods that closed under \$1 of accrual): use `floor_misses.split`, `wave_forced`, `cost_7d` and `size_needed` (R-261124-23).
   - "Quoted to the end" misses are usually forced by a wave; they cost trading as well as accrual. "Dropped" ones are accrual left over after the floor logic stood them down.
   - Lead with the trading cost, not "$X earned nothing".
   - Sizing up is rarely the fix; check `size_needed` and the pick-offs first.
-  - Book the $0.90-1.00 band as uncertain (paid/est is about 1.1).
+  - Book the \$0.90-1.00 band as uncertain (paid/est is about 1.1).
 - Don't propose chasing tail share with size (11/17 competitor study: tails are a size race). Mid-price books are where reward per dollar at risk is.
 
 **Step 5b. Trading ideas** (Jack 2026-11-27: "IMM review should investigate and bring trading ideas like the 'mlb overnight' one based on looking at the data"). Every run brings ideas, or says plainly that none cleared the bar.
-- **The pattern** is the MLB nights pilot (d032033, 11/26): a paying pool the bot skips on purpose, whose tape shows its news landing outside one window of the day, quoted in that window only, at x3, under tight stops. Night 1 made +$16.58 (rewards modelled, trading measured).
+- **The pattern** is the MLB nights pilot (d032033, 11/26): a paying pool the bot skips on purpose, whose tape shows its news landing outside one window of the day, quoted in that window only, at x3, under tight stops. Night 1 made +\$16.58 (rewards modelled, trading measured).
 - **Start from evidence section 15** (imm_ideas.py). It lists four things: the blocks that pass Jack's permissive bar; the vetoed ones; the series the scan says to enroll all day (step 5's job, not a window); and the near misses.
   - Every number there is MODELLED except "our own record" (the day archive, MEASURED).
   - Its rewards are an upper bound. The floor check takes the average market, while the bot decides market by market.
@@ -230,7 +231,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - Its veto is our own record inside 00-07 ET (imm_ideas.own_block_history: rewards MODELLED by hour from reward_est_hourly_cache.json, our fills in those hours MEASURED, marked to date) over 3+ nights. The all-day record rides along as `own_all_day`, for reading only, and the live-feed veto is not read at night.
   - A day block is not a bar. The bot's NIGHT_OPEN (ebda2e2) lets a live night member stand outside every day block: blocklist cuts, company-KPI, Carbon Arc family, name patterns, ended pilots, FREEZE_SERIES. Only another bot's book (crypto fleet monthly/annual, the high bot's KXHIGH, the cloud mention bots, GPU rental), a strike leg that pays nothing and ENS skips stay blocked. Still name the day stop in one line, so Jack sees what he opens at night.
   - A member keeps its own blackout inside the window (NIGHT_INNER_BLACKOUT): the gas monthly's AAA print, 03:05-04:00 ET. If a candidate has a known release inside 00-07 ET that its series override does not black out, say so: the night tape's jumps carry it.
-  - Read a family's night total before offering one of its members on a few fills each. On 12/06 the 17 Carbon Arc *POS series at night came to rewards +$497 (modelled) against trading -$530 (about -14c/ct): 7 lost, 10 made money, on 1-16 fills each. Per-member wins of that size are noise.
+  - Read a family's night total before offering one of its members on a few fills each. On 12/06 the 17 Carbon Arc *POS series at night came to rewards +\$497 (modelled) against trading -\$530 (about -14c/ct): 7 lost, 10 made money, on 1-16 fills each. Per-member wins of that size are noise.
 - **Check each candidate before offering it.** These are the 11/27 lessons, when the night test overstated 17 series about 4x:
   1. **The floor, by the bot itself.** If today's selection_snapshot has rows for the series (the bot weighs it), read their decisions and projected_total. "payout_floor" on most markets kills the idea. With no rows, say that the floor is the model's and that the pilot's first night is the check.
   2. **Why it is not quoted.** Read the scan's call and why, the reason, the "Standing decisions" in history.md, and `git log --grep <series>`. A deliberate block (Jack's stop, an ended pilot, a code blocklist) is re-opened only with what changed, in one line.
@@ -243,15 +244,15 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   4. **Our own record.** If we quoted the series before, that record outranks the tape: it is a measurement. For a night block it is the night record alone (above).
   5. **Whether it comes back** (12/05). The tables' "program (MODELLED)" column gives when what pays the series now ends (ET and UTC), its programs over the last 90 days and its listed pool over the next 90 (what pays now, then its average). "Windows left" already stops at this program's end. An idea worth more than the windows left needs the series to pay again: say whether it does. A SHORT-LIVED series is a one-program pilot at most.
 - **The quoted windows** (section 15's second half, imm_quoted_windows.py) look the other way: the groups the bot already quotes, block by block over 28 days, our own fills marked to date (MEASURED at the last trade) against the hours' rewards (MODELLED). This is how the RCP weekly's 08-12 ET stand-down (d4d28c2) was found by hand on 11/26.
-  - **Only paying hours count** (11/28). At a $0 pool the bot is closing inventory: unwinds, or what rests after a program ended. That resting and those fills are left out of the tests and reported on the "left out" line, and a group is quoted now only when it rested on a paying pool in the last 2 days. On the 11/26 dry run the one STAND DOWN, Carbon Arc *POS mornings, was a family that had paid $0 since 11/12, while the bot rested breakeven unwinds there until 11/25. Before offering any call, read the group's pool history in moat/hourly/.
+  - **Only paying hours count** (11/28). At a \$0 pool the bot is closing inventory: unwinds, or what rests after a program ended. That resting and those fills are left out of the tests and reported on the "left out" line, and a group is quoted now only when it rested on a paying pool in the last 2 days. On the 11/26 dry run the one STAND DOWN, Carbon Arc *POS mornings, was a family that had paid \$0 since 11/12, while the bot rested breakeven unwinds there until 11/25. Before offering any call, read the group's pool history in moat/hourly/.
   - **What it calls:**
     - STAND DOWN: a block that loses and clears either test (the daily net against zero, or the block per $ resting against the group's other hours).
     - LEAN IN: a block that beats the group's other hours per $ resting, with quiet fills and its 4h mark-out no worse.
-    - Every call is worth $2+ a day and survives BH across every test of the run.
+    - Every call is worth \$2+ a day and survives BH across every test of the run.
   - **The losers list** holds big losing blocks that clear neither test. Treat each as a question, not a call:
     - Look at its events and ONE EVENT flag, its pick-off against its carry, and its weekday/weekend split.
     - The rewards a stand-down gives up are often small next to the loss. If so, a stand-down can be offered as a pilot to learn, saying how weak the evidence is (q, mde).
-    - On 11/26 the RCP mornings sat there: -$356 over 20 days, the group's only losing block, q 0.62. Four events carried the loss.
+    - On 11/26 the RCP mornings sat there: -\$356 over 20 days, the group's only losing block, q 0.62. Four events carried the loss.
   - **Check each one before offering it:**
     1. `git log --grep <series>` and the memory notes: is it already standing down? The scan flags a block whose quoting fell away over the last 2 days.
     2. The hours: "net by hour" names the exact window, which can be narrower than the block (RCP: 08-12 inside 07-12).
@@ -266,10 +267,10 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - an upcoming program in a family where our measured margin is good (enroll first: the moat).
   Each idea cites its numbers.
 - **Write every idea that clears the bar and your checks: there is no cap** (Jack 2026-11-30: "yes the review email should allow unlimited ideas"). Each goes in findings.json "ideas" (section 4), best first by floor-checked net over what is left of the program.
-  - Until 11/30 the cap was 2 a day, and the scan kept 10. On 11/28 its 10 (cut at the cap) held four night blocks. The review offered core CPI and KXTRUMPADMINLEAVE; KXCPIYOY (+$24 over its nights) and KXLUTNICKOUT (+$12) were never put to Jack.
+  - Until 11/30 the cap was 2 a day, and the scan kept 10. On 11/28 its 10 (cut at the cap) held four night blocks. The review offered core CPI and KXTRUMPADMINLEAVE; KXCPIYOY (+\$24 over its nights) and KXLUTNICKOUT (+\$12) were never put to Jack.
   - An idea you drop after the checks still shows. The nights email lists every scored night block with the ledger's status: offered, answered, or not offered. So say in "Trading ideas" why you dropped it.
   - Each plan is a pilot that a fresh Claude can run: the window and size, the stops, the readout that judges it, the kill switch and the revert.
-  - A 00-07 ET pass joins the night family: IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1, then restart_imm.ps1 -Task (Jack's call). It takes the family's shared $100/day halt, its stop file and its end date. A blocked series joins the same way: no code (NIGHT_OPEN).
+  - A 00-07 ET pass joins the night family: IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1, then restart_imm.ps1 -Task (Jack's call). It takes the family's shared \$100/day halt, its stop file and its end date. A blocked series joins the same way: no code (NIGHT_OPEN).
   - Any other window needs a quote-window family in incentive_mm.py: say so, and size the work.
 - **None worth it?** Say so in "Trading ideas", with the best near miss and what would make it pass. Never pad.
 - **Never offer an idea twice.** Section 15 lists the open ideas in the ledger. Re-raise one only with new facts (reuse its fingerprint), and a "no R-..." stands.
@@ -309,7 +310,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   **Uncommitted code is always reported** (flag `ops:uncommitted-live-code`, section 0, with every file, its kind, +/- lines and age). incentive_mm.py redeploys on every save, so a dirty copy is the running bot: code no commit holds, which the change registry cannot measure, no revert can undo, and the sync or another session's checkout can lose. Until 11/29 this rule raised only files untouched for 24h+, which hid 33 of the 37 files on 11/28, the bot's own source among them.
   - **Age decides who commits, never whether it is reported.** An edit under 24h old is probably a session at work: committing it would sweep up that session's in-flight hunks (the 9/09 incident), so name its owner (the memory note or the commit message that describes it) and leave the commit to them. A file untouched for 24h+ (`dirty_stale_24h`) gets a plan: commit exactly those paths in the live tree after their own tests pass, then push at once.
   - An untracked module that changed code imports (`untracked_imported`) must land with it, or the commit will not run elsewhere (imm_test_sandbox.py, imported by 27 test modules on 11/29).
-- **Check the claim, not the label.** The first run called the 429 balance skip a "$1 payout floor" check when it is the account-value halt (`_check_balance_floor`). Read the emitting code before naming what a log line means.
+- **Check the claim, not the label.** The first run called the 429 balance skip a "\$1 payout floor" check when it is the account-value halt (`_check_balance_floor`). Read the emitting code before naming what a log line means.
 - **(f)** Machine: days-to-full under 60 is P1, under 21 is P0; research token older than 330 days is P1; memory pressure.
   - **Remote Control** (the evidence's "Remote Control" line, from the hourly check's own logs; their stamps are local ET despite the Z). A claude login DEAD for over 6 hours is P1, kind `ops`: the box can't be reached from Jack's phone (Jack 10/12: "ensure that im never in a position where i cant access").
   - Only Jack can fix it, by running `claude auth login` in a terminal on the PC. The fix goes in the decision card's text as that command; the review can't run it.
@@ -359,7 +360,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 - **Skip what cannot move P&L** (`skip`: the reason): emails, dashboards, logging, tests, docs. An env entry whose launcher commit went live in the same bot run is skipped already.
 - **Other bots' commits register skipped** (since 2026-12-09, R-261201-11): those whose every changed file belongs to the crypto fleet (crypto_touch_mm, crypto_risk, crypto_updown_mm, crypto_annual_mm), the weather bots or the portfolio digest. Section 12 lists them apart, with nothing to scope or judge. A commit that also touches an IMM file, a shared module, the launcher or the wave tooling stays the IMM's. IMM_REVIEW_BOT_FILTER=0 turns it off.
 - **Judge every readout listed** ("Read out today") with a `verdict` (worked / hurt / no-effect / inconclusive / extend) and a one-line `note` citing the numbers. The call column is a before/after, not causal.
-  - **better / worse** means p <= 0.05 by an exact permutation test, a q <= 0.10 after Benjamini-Hochberg across everything read out that day, and a move of at least $5/day and 15%.
+  - **better / worse** means p <= 0.05 by an exact permutation test, a q <= 0.10 after Benjamini-Hochberg across everything read out that day, and a move of at least \$5/day and 15%.
   - **A call that misses q** may still be real. It is not evidence on its own. Say so, and give the q.
   - **"no clear change"** with a "can see" (the smallest move the test detects 80% of the time) above the expected move is can't-tell: `inconclusive`, never `no-effect`. If the change matters (the expected $/day is worth Jack's attention), file an `experiment` finding for a randomized holdout (hash-split series or a control arm: reference section 7) instead of waiting longer.
   - `no-effect` needs a "can see" under the move that would have mattered.
@@ -373,12 +374,12 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 - **A change that hurt** (a `hurt` verdict with a mechanism you can name) becomes a finding (kind `loss`) whose plan is the revert: `git revert <sha>` or the change's kill switch, the $/day at stake (measured), and the readout as evidence. Put that finding's fingerprint in the verdict's `finding`. It competes for a decision card like any finding.
 - **Early warnings** (a change down hard after 2+ days): look now. When the mechanism is clear, file the revert finding today rather than on day 7.
 - **Since it went live** (R-261126-07): every change live in the last 3 ET days, read from its live day. A row is its scope's whole days since (the live day included), against the scope's usual day.
-  - **LOSING:** it lost $50+ since live and did $50+ worse than usual.
+  - **LOSING:** it lost \$50+ since live and did \$50+ worse than usual.
   - **PICKED OFF:** a to-date mark-out of -10c or worse on 20+ contracts.
   - Judge every flagged row in this run, using the mechanism from the fills, marks and orders. Open a `loss` finding with the revert or the kill switch when it is the change; if it is the day, say so in a line.
   - **The outside column** falling as much means the whole book moved: a holiday, a wave ending.
   - **A small live-day share** (live late in the day) dilutes the row; the next run adds the first full day.
-  - The 11/26 Goodreads loss (-$236 on the afternoon its four changes went live) is the row this exists for. It was found by hand on 11/27; run on that morning's data, the block flags it LOSING. IMM_REVIEW_SINCE_LIVE=0 turns it off.
+  - The 11/26 Goodreads loss (-\$236 on the afternoon its four changes went live) is the row this exists for. It was found by hand on 11/27; run on that morning's data, the block flags it LOSING. IMM_REVIEW_SINCE_LIVE=0 turns it off.
 - **A change that names a ledger id** (the `ids` in its details): evaluate that item above with these numbers. The registry verdict and the ledger evaluation must agree.
 - **The first run** back-fills 30 days at once and lists 15: the calls first, then the most suggestive by p. Judge those; the rest keep their provisional call.
   - On 11/25's data, 23 of 164 testable readouts passed |t| >= 2, where chance alone gives about 8.
@@ -400,12 +401,12 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 - **The margin** comes from the change registry: every readout in which a scope's resting capital moved 1.3x or more with steady supply. Adds and cuts are taken apart, and each readout is attributed to a family by its series.
 - **The model** is a step per family: cut x0.67 or add x1.5. Rewards follow the share model and trading moves in proportion. Each is calibrated on the FAMILY's own readouts (each readout one vote), shrunk toward the other families' by 5 readouts, and the result is bootstrapped.
 - **Read the measured margin first, by family.** The 11/26 back-fill:
-  - **Election-wave adds (8 readouts)** earned -$612/day of rewards against +$1,586 predicted. Not a program ending: on 11/27 the big readouts' after windows sat inside active primary programs (program_history `n_active`). The cause is unmeasured: other makers matching our size (the size race), or the added size scoring little. These rewards are the dashboard's modelled estimate, not credits. Treat election adds as unproven at the margin until a split test measures them.
+  - **Election-wave adds (8 readouts)** earned -\$612/day of rewards against +\$1,586 predicted. Not a program ending: on 11/27 the big readouts' after windows sat inside active primary programs (program_history `n_active`). The cause is unmeasured: other makers matching our size (the size race), or the added size scoring little. These rewards are the dashboard's modelled estimate, not credits. Treat election adds as unproven at the margin until a split test measures them.
   - **Every other family's adds (12)** earned x0.47 of the predicted rewards and x0.37 of the trading: about 57% of their average rate at the margin.
   - **Cuts** moved about as predicted.
 
   The first build (186f8da) pooled adds by dollars, so the election waves zeroed every family. Quote the section's own per-family numbers, which move as readouts accrue. A family's own ratio near 0 on a handful of readouts is a hint about that family, not a law.
-- **A PROPOSAL** clears the bar when P10 gain > 0, P50 >= $5/day, the family has 10+ days of data and no change touched it in 7 days. Since 12/06 (R-261205-10) an ADD also clears it on a family that changed, when every one of those changes has an `expect_usd_day` under the add's P10; the card names each. Before filing one, check:
+- **A PROPOSAL** clears the bar when P10 gain > 0, P50 >= \$5/day, the family has 10+ days of data and no change touched it in 7 days. Since 12/06 (R-261205-10) an ADD also clears it on a family that changed, when every one of those changes has an `expect_usd_day` under the add's P10; the card names each. Before filing one, check:
   1. **The family's recent history:** section 12's changes, the memory notes and git log. A regime change makes the 30-day history the wrong guide. On 11/25, for example, the Carbon Arc unwinds were turned off (a83dab0).
   2. **Jack's sizing rules:** size to target, not past it. On 11/19, trimming FX cost more than it freed.
   3. **What the step is in the bot:** the knob that sets the family's size. That is SERIES_OVERRIDES `size_mult` through the launcher's `IMM_*_SIZE_MULT`. `env_overrides.txt` takes `*_SIZE_MULT` only, and there are the family's own caps.
@@ -416,16 +417,16 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - `expect`, pre-registering the 7-day readout (the family's net $/day change).
 
   At most one allocation decision a day. It competes for the 3 cards on $/day x confidence like any other finding.
-- **An ADD EXPERIMENT** is offered when no add clears the bar. It is an x1.25 step on the best-measured family (net per $1k p10 > 0, t >= 2, unchanged for 7 days). File it as kind `experiment`, with:
-  - a stop rule: revert if the family's net per $1k is under its p10 for 3 straight days;
+- **An ADD EXPERIMENT** is offered when no add clears the bar. It is an x1.25 step on the best-measured family (net per \$1k p10 > 0, t >= 2, unchanged for 7 days). File it as kind `experiment`, with:
+  - a stop rule: revert if the family's net per \$1k is under its p10 for 3 straight days;
   - its expectation stated as a range;
   - the family's own add calibration, and how many readouts it rests on.
 - **Election and wave families:** before/after readouts cannot tell "size didn't pay" from "others sized up too" or from a program's start or end. R-261124-02's split test (half the names at one bid cap) is the clean measurement there. Prefer such a split to a before/after move.
 - **The supply check's blind spot:** program_history's `total_reward_raw` is the series' listed program total. It stays the same through a period and stays listed after the programs end (11/09: no active market, the full total still there; KXPRESPARTY: none active from 11/12, still listed). It is also per PERIOD, not per day: the bot divides `period_reward` by the period's days, and periods differ in length (the Democratic primary: about 11/06-11/08, then about 11/10-11/25, so its daily pool fell while the listed total rose 2.6x). A readout that spans a program's start, end or period change can therefore read as steady supply. Check `n_active` and the period dates around the split before naming a cause. From the first day refresh_programs reads Kalshi's whole program list (the page-cap fix, 12/05: until then each list stopped at 200 pages and no program started before ~09/26 was counted), program_history rows say `"read": "complete"` and most series' totals step up, 147 of 624 active series by 1.5x or more. A readout or `measure` whose days mix the two reads shows no supply ratio and says why (`supply_note`): that is the read changing, not supply.
-- **An ADD HOLDOUT** (since 12/06, R-261205-10; Jack: "do R-261205-10") is an add that clears the bar on a family a registered change touched in the last 7 days, where some change has no `expect_usd_day` under the add's P10. Until 12/06 these were WAITS. On 12/05, 11 of the 14 families (99.3% of resting) carried a change. Every add that cleared the bar waited: Econ & rates and Rotten Tomatoes ($33-49/day, modelled) in all 10 runs from 11/26 to 12/05. Half the family's series take the step (a series steps when `sha256("alloc-holdout:<family>:<series>")`'s first byte is odd: `imm_allocation.holdout_arm`) and half stay as they are. Both halves carry the change, so the difference in net per $1k resting between them is the step's alone: the randomized test that before/after cannot give. File the best one as kind `experiment` with:
+- **An ADD HOLDOUT** (since 12/06, R-261205-10; Jack: "do R-261205-10") is an add that clears the bar on a family a registered change touched in the last 7 days, where some change has no `expect_usd_day` under the add's P10. Until 12/06 these were WAITS. On 12/05, 11 of the 14 families (99.3% of resting) carried a change. Every add that cleared the bar waited: Econ & rates and Rotten Tomatoes (\$33-49/day, modelled) in all 10 runs from 11/26 to 12/05. Half the family's series take the step (a series steps when `sha256("alloc-holdout:<family>:<series>")`'s first byte is odd: `imm_allocation.holdout_arm`) and half stay as they are. Both halves carry the change, so the difference in net per \$1k resting between them is the step's alone: the randomized test that before/after cannot give. File the best one as kind `experiment` with:
   - its `plan`: the bot's base size split test (`size_test_arm`, `IMM_SIZE_TEST_*`) hashes series the same way with `IMM_SIZE_TEST_SALT="alloc-holdout:<family>"`, but it is book-wide, so the plan must add a family filter (a bot change, Jack's call);
-  - the metric (the step half's net per $1k minus the hold half's, read at 7 days);
-  - a stop rule in dollars, checked daily on the step half's net minus the hold half's (as the pilots carry one: the nights pilot's $100/day halt);
+  - the metric (the step half's net per \$1k minus the hold half's, read at 7 days);
+  - a stop rule in dollars, checked daily on the step half's net minus the hold half's (as the pilots carry one: the nights pilot's \$100/day halt);
   - `expect` as a range, from the card's modelled p50 [p10, p90].
 
   It competes for the cards like any finding, and at most one allocation decision a day still holds. IMM_REVIEW_ALLOC_HOLDOUT=0 turns holdouts and the expected-move proposals off (the 7-day freeze as before).
@@ -445,7 +446,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
    - still open: say why.
 
    A different diagnosis is the most valuable lesson there is. On 11/26, R-261125-01 blamed the weekly approval ladder's x5 size. Jack asked "any adjustments i can make besides size?", and the session that shipped d4d28c2 measured more carefully:
-   - the loss was carry to settlement built on weekday mornings (08-12 ET, -$308), while 5-minute mark-outs barely moved;
+   - the loss was carry to settlement built on weekday mornings (08-12 ET, -\$308), while 5-minute mark-outs barely moved;
    - the review's "fills fell 8.3 to 2.7 a day" was one election-week event leaving the window.
 
    It stood the mornings down instead.
@@ -614,7 +615,7 @@ Finding-level extras: `"recheck_on": "2026-12-02"` on any finding that promises 
 **`northstar`** (step 2b) take the same fields as a finding, plus `workstream` (an id in moat/northstar.json) and `milestone` (its id, when the step moves one).
 - Ingest makes each a ledger item of kind `northstar` that waits on Jack's yes (`decision_needed` defaults to true).
 - Their cards sit in the north-star block at the top of the email, under the flags, and never take one of the 3.
-- Write `email.fix` as the step in one sentence. Write `email.value` as what it moves: "+$40/day (modelled)", "unblocks a second venue", "caps a bad day".
+- Write `email.fix` as the step in one sentence. Write `email.value` as what it moves: "+\$40/day (modelled)", "unblocks a second venue", "caps a bad day".
 
 **`northstar_milestones`** move the plan's milestones: `[{"workstream": "risk", "milestone": "R2", "status": "done", "note": "live in <sha>; the readout shows ..."}]`.
 - Statuses: todo, in_progress, done, blocked, dropped.
@@ -680,7 +681,7 @@ So write the short fields for a phone:
 - **`email.headline`:** at most 80 characters, plain English, the problem or opportunity. No tickers unless the ticker is the point, no internal names (est_frac, cr/cs, fingerprint, MTM).
 - **`email.why`:** one or two short sentences, at most 220 characters: what is wrong and what it costs, in dollars per day where you can.
 - **`email.fix`:** one short sentence, at most 160 characters: what changes.
-- **`email.value`:** at most 40 characters, e.g. "+$25/day (modelled)", "-$235/day leak (measured)" or "avoids a full disk Jan 11".
+- **`email.value`:** at most 40 characters, e.g. "+\$25/day (modelled)", "-\$235/day leak (measured)" or "avoids a full disk Jan 11".
 
 Round to whole dollars. Write "modelled" or "measured" once per number, not per sentence.
 
@@ -698,7 +699,7 @@ The `plan` must be executable by a fresh Claude with no other context:
 
 **Check the plan against the code before you write it** (11/30). Two of the three plans in the 11/29 email were wrong as written, and 4 of the 8 Jack approved on 11/28 had been. Each one read well and would have done nothing, or broken something:
 - **Env lines.** Grep the name in the code. The bot reads `IMM_<NAME>`, so a bare `RAIN_MONTHLY_SIZE_MULT=2` sets nothing. `env_overrides.txt` takes only `IMM_<NAME>_SIZE_MULT=<number>` lines (run_incentive_mm.ps1 skips anything else without a word). Every other name goes in the launcher's `$ProbeEnv`.
-- **Size changes.** List every multiplier that can resize the family, and say what each does at the new size. Check floor boosts (`*_FLOOR_BOOST_MAX`), hour and day multipliers, event top-N and series overrides. On 11/29, "hold monthly rain at x2" left `IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX` at x30. That boost lifts every strike under the $1 floor back up, and at x2 nearly every strike is under it.
+- **Size changes.** List every multiplier that can resize the family, and say what each does at the new size. Check floor boosts (`*_FLOOR_BOOST_MAX`), hour and day multipliers, event top-N and series overrides. On 11/29, "hold monthly rain at x2" left `IMM_RAIN_MONTHLY_FLOOR_BOOST_MAX` at x30. That boost lifts every strike under the \$1 floor back up, and at x2 nearly every strike is under it.
 - **Retention, compression or file-format changes.** List every reader of the sink and whether it reads `.gz` (through imm_logfiles). Check whether the sink is already gzipped when written. On 11/29, book_depth was already .gz, and eight scripts open `orders_` / `selection_` files by their plain names.
 - **Any number the plan quotes from the code.** Read it in the code: a default, a cap, a cutoff.
 - **The target.** Check that the thing the plan acts on exists and is still open (12/03). Two of the three 12/02 cards failed this:
@@ -731,7 +732,7 @@ So review.md carries the whole analysis, written to be read on a phone.
 - **One idea per bullet.** Start each bullet with a **bold claim**, then at most two short sentences.
 - **Short paragraphs.** At most 3 sentences or about 60 words. No line over about 300 characters.
 - **Tables for numbers.** Use a table once there are more than 3 numbers to compare: markets, losses, before/after. Right-align number columns (`---:`).
-- **Signed dollars.** Write signed dollars (+$46, -$88) so the email can colour them. Write the basis once per claim ("modelled", "measured").
+- **Signed dollars.** Write signed dollars (+\$46, -\$88) so the email can colour them. Write the basis once per claim ("modelled", "measured").
 - **Ledger ids, never fingerprints.** Use `[[fp:<fingerprint>]]` where an id belongs; it becomes a small tag. Tickers go in `code` only when the ticker is the point; otherwise name the thing ("the Hormuz weekly").
 - **No walls of tickers.** List at most 5, then "and N more". No emoji.
 
@@ -791,8 +792,8 @@ The email's numbers card comes from evidence.json, so don't paste the scorecard.
 | | Meaning |
 |---|---|
 | P0 | Money at risk now, the bot down or blind, a risk control broken, data loss within 7 days |
-| P1 | A leak of more than $50/day, an ops risk within 30 days (disk, token, sync), a wrong number in a report Jack acts on |
-| P2 | $10-50/day, a degraded monitor, a misleading email |
+| P1 | A leak of more than \$50/day, an ops risk within 30 days (disk, token, sync), a wrong number in a report Jack acts on |
+| P2 | \$10-50/day, a degraded monitor, a misleading email |
 | P3 | Hygiene, docs, small inefficiencies |
 
 ## 7. Weekly pass (Sundays, after the daily runbook)
@@ -816,7 +817,7 @@ The email's numbers card comes from evidence.json, so don't paste the scorecard.
 - **Experiments:** at most 2 proposals with a control arm and a pre-registered metric, aimed at the biggest uncertainty in this week's numbers.
 - **The moat review:**
   - **Asset growth:** family-days, share days, predictions, playbook rules, findings.
-  - **Priors drift:** families whose net per $1k moved most in 3 weeks.
+  - **Priors drift:** families whose net per \$1k moved most in 3 weeks.
   - **The edge watch:** the 3-week trend and what the competition lens says to do.
   - **The review's calibration:** if a kind runs 2x high, say so and tighten.
   - **Durability:** the moat is backed up to BigQuery `imm_review` every morning after the email (imm_review_backup.py, R-261124-20, since 11/26).
