@@ -10043,11 +10043,28 @@ register_close_cutoff_days(CPI_PILOT_CUTOFF_BEFORE_CLOSE_DAYS,
 # 07:59Z the day after its weekend), the weekend rain family's 00:00 ET rule.
 # Its KXRAIN prefix is the scan's exclusion (the 7/26 rain removal), which the
 # watch read as "kept out on purpose"; naming the series here admits it.
+# EVERY FIRST-SNOW LADDER (Jack 2026-12-09: "this should quote under weather" of
+# KXFIRSTSNOWMSP, then "quote KXFIRSTSNOWCLE too, and all shaped like this"):
+# KXFIRSTSNOW<city>-<season>-<DDMONYY>, "Before Dec 10": YES once the city's
+# station records any snowfall this winter before that day. Chicago (KORD),
+# Cleveland (KCLE) and Minneapolis (KMSP) list now, 12-14 markets each. They
+# join by NAME (the "first snow" admission path, first_snow_admit -- no longer
+# this exact list), each with safe-join, under the FIRST SNOW GUARD on the
+# snow-day row of the station its own rules name (FIRST_SNOW_STATION; a new
+# city's station is read from its rules). IMM_FIRST_SNOW_FAMILY=0 admits none.
 _DEFAULT_WEATHER_SERIES = ",".join(["KXRAINWKND", *sorted(RAIN_DAY_SERIES), "KXHURCAT",
-                                    "KXGTEMP", "KXFIRSTSNOWCHI", "KXRAINCOACHELLA"])
+                                    "KXGTEMP", "KXRAINCOACHELLA"])
 COACHELLA_CUTOFF_FROM_CLOSE_MIN = _env_int("IMM_COACHELLA_CUTOFF_FROM_CLOSE_MIN",
                                            3 * 1440 + 4 * 60)
-SERIES_OVERRIDES["KXFIRSTSNOWCHI"] = SeriesOverride(safe_join=True)
+# The first-snow ladders' stations, read from each one's rules by hand (CHI
+# 12/07; CLE + MSP 12/09: each the same station as the snow-day writer's
+# row for that city). note_first_snow_station adds a new city's from its
+# rules and follows a change.
+FIRST_SNOW_STATION: Dict[str, str] = {"KXFIRSTSNOWCHI": "KORD",
+                                      "KXFIRSTSNOWCLE": "KCLE",
+                                      "KXFIRSTSNOWMSP": "KMSP"}
+for _s in FIRST_SNOW_STATION:
+    SERIES_OVERRIDES[_s] = SeriesOverride(safe_join=True)
 SERIES_OVERRIDES["KXRAINCOACHELLA"] = SeriesOverride(
     safe_join=True, cutoff_from_close_min=COACHELLA_CUTOFF_FROM_CLOSE_MIN)
 # SPORTS series allowed IN CODE (Jack 2026-09-11 pm: "allowlist
@@ -16115,6 +16132,7 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("TWK event", lambda s, t: bool(twk_event_ticker(t))),
     ("snow monthly", lambda s, t: bool(snow_monthly_series(s))),
     ("snow days", lambda s, t: bool(snow_days_series(s))),
+    ("first snow (weather)", lambda s, t: first_snow_admit(s)),
     ("precipitation days", lambda s, t: bool(precip_days_series(s))),
     ("big sky", lambda s, t: bool(bigsky_series(s))),
     ("temperature threshold", lambda s, t: bool(temp_threshold_series(s))),
@@ -22616,7 +22634,7 @@ def _load_weather_fair(path: str, state: dict, label: str) -> int:
         if ts is None or not 0.0 <= p <= 1.0:
             continue
         markets[str(t)] = {"p": p, "event": ev, "boundary": bool(e.get("boundary")),
-                           "ts": ts.timestamp()}
+                           "ts": ts.timestamp(), "station": str(e.get("station") or "")}
     events: Dict[str, dict] = {}
     for ev, st in (data.get("event_state") or {}).items():
         if not isinstance(st, dict):
@@ -23049,40 +23067,72 @@ def snow_days_fair_c(ticker: str, now_ts: float) -> Optional[float]:
     return None if why else float(inputs["fair"])
 
 
-# FIRST SNOW GUARD (Jack 2026-12-07: "quote" KXFIRSTSNOWCHI; see
-# _DEFAULT_WEATHER_SERIES). A first-snow ladder settles on the first trace at
-# its station, so it quotes only while that station's snow guard holds: the
-# snow-day writer (snow_days_fair.py) writes an in-season KXSNOWDAYS row for a
-# city only while no snow is forecast (NBS 6h / NBE 12h chance >= its
-# GUARD_P, 5%, or any amount) or reported (ASOS) there today, and drops it
-# otherwise. Fresh = within SNOW_DAYS_TTL_MIN (the writer refreshes every 15
-# min). In season = the row's window has started (a pre-season row is
-# climatology, no guard). Fails CLOSED: no row, a stale row, or a row before
-# its season stands the whole ladder aside (cancel). The map is series -> the
-# KXSNOWDAYS city whose rules name the same station (CHI = KORD, checked
-# 12/07 on both rules). IMM_FIRST_SNOW_GUARD=0 quotes it on safe-join alone
-# (env change: restart_imm.ps1 -Task).
+# FIRST SNOW GUARD (Jack 2026-12-07: "quote" KXFIRSTSNOWCHI; 2026-12-09: every
+# first-snow ladder, see _DEFAULT_WEATHER_SERIES). A first-snow ladder settles
+# on the first trace at its station, so it quotes only while that station's
+# snow guard holds: the snow-day writer (snow_days_fair.py) writes an
+# in-season KXSNOWDAYS row for a city only while no snow is forecast (NBS 6h /
+# NBE 12h chance >= its GUARD_P, 5%, or any amount) or reported (ASOS) there
+# today, and drops it otherwise. Fresh = within SNOW_DAYS_TTL_MIN (the writer
+# refreshes every 15 min). In season = the row's window has started (a
+# pre-season row is climatology, no guard). The row is found by STATION: the
+# one the ladder's own rules name (FIRST_SNOW_STATION) against the station
+# the writer stamps on each row -- Kalshi's city codes differ between
+# families (Detroit is DET on its Christmas series, DTW on snow days), the
+# stations do not. Fails CLOSED: no station on file, no row at that station,
+# a stale row, or a row before its season stands the whole ladder aside
+# (cancel). The guard covers every first-snow name whichever path admitted
+# it. IMM_FIRST_SNOW_GUARD=0 quotes it on safe-join alone (env change:
+# restart_imm.ps1 -Task).
 FIRST_SNOW_GUARD = os.environ.get("IMM_FIRST_SNOW_GUARD", "1") == "1"
-FIRST_SNOW_CITY = {"KXFIRSTSNOWCHI": "CHI"}
+FIRST_SNOW_FAMILY = os.environ.get("IMM_FIRST_SNOW_FAMILY", "1") == "1"
+_FIRST_SNOW_RE = re.compile(r"KXFIRSTSNOW[A-Z]{2,6}")
+_FIRST_SNOW_STATION_RE = re.compile(r"\((K[A-Z0-9]{3})\)")
 
 
 def first_snow_series(series: str) -> bool:
-    """A first-snow ladder the guard covers."""
-    return series in FIRST_SNOW_CITY
+    """A first-snow ladder, KXFIRSTSNOW<city>: the guard covers every one."""
+    return bool(_FIRST_SNOW_RE.fullmatch(series or ""))
+
+
+def first_snow_admit(series: str) -> bool:
+    """The "first snow" admission path: a first-snow ladder while the family
+    is on (IMM_FIRST_SNOW_FAMILY). A new city takes safe-join on first sight."""
+    if not (FIRST_SNOW_FAMILY and first_snow_series(series)):
+        return False
+    if series not in SERIES_OVERRIDES:
+        SERIES_OVERRIDES[series] = SeriesOverride(safe_join=True)
+        log(f"[IMM] first snow {series}: joins the weather family on its name (safe-join)")
+    return True
+
+
+def note_first_snow_station(series: str, market: Optional[dict]) -> Optional[str]:
+    """The station a first-snow ladder's rules name, "(KCLE)" -> "KCLE",
+    noted from `market` when it names one; else the one on file, or None."""
+    if isinstance(market, dict):
+        hit = _FIRST_SNOW_STATION_RE.search(str(market.get("rules_primary") or ""))
+        if hit and FIRST_SNOW_STATION.get(series) != hit.group(1):
+            FIRST_SNOW_STATION[series] = hit.group(1)
+            log(f"[IMM] first snow {series}: station {hit.group(1)}, from its rules")
+    return FIRST_SNOW_STATION.get(series)
 
 
 def first_snow_gate(ticker: str, now_ts: float) -> Tuple[str, dict]:
     """('', inputs) while a first-snow market may quote, else (why, guard-skip
     inputs). Fails CLOSED (FIRST SNOW GUARD)."""
-    city = FIRST_SNOW_CITY.get(series_of(ticker))
-    if city is None:
+    series = series_of(ticker)
+    if not first_snow_series(series):
         return "", {}
     if not FIRST_SNOW_GUARD:
         return "", {"guard": "off"}
+    station = FIRST_SNOW_STATION.get(series)
+    if not station:
+        return (f"{series} snow guard not holding: no station on file (its rules "
+                f"not read yet)", {"reason": "snow_guard", "station": None})
     today = datetime.fromtimestamp(now_ts, tz=timezone.utc).date()
     best = None
     for t, e in _snow_days_state["markets"].items():
-        if not (t.startswith(SNOW_DAYS_ARCHETYPE + "-") and t.endswith("-" + city)):
+        if not (t.startswith(SNOW_DAYS_ARCHETYPE + "-") and e.get("station") == station):
             continue
         first = snow_days_event_date(str(e.get("event") or ""))
         age = now_ts - float(e["ts"])
@@ -23091,10 +23141,11 @@ def first_snow_gate(ticker: str, now_ts: float) -> Tuple[str, dict]:
         if best is None or age < best[1]:
             best = (t, age)
     if best is None:
-        return (f"{city} snow guard not holding: no fresh in-season {SNOW_DAYS_ARCHETYPE} "
-                f"{city} row (snow forecast or reported there today, or its writer is down)",
-                {"reason": "snow_guard", "city": city})
-    return "", {"guard_row": best[0], "age_s": round(best[1])}
+        return (f"{station} snow guard not holding: no fresh in-season {SNOW_DAYS_ARCHETYPE} "
+                f"row at {station} (snow forecast or reported there today, the writer "
+                f"has no row for it, or it is down)",
+                {"reason": "snow_guard", "station": station})
+    return "", {"guard_row": best[0], "age_s": round(best[1]), "station": station}
 
 
 def snow_days_event_date(event_ticker: str, last: bool = False) -> Optional[date]:
@@ -33186,6 +33237,9 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
                         f"(<YYMON>) -- standing it down (fail closed)")
         cutoff = stop if cutoff is None else min(cutoff, stop)
     _moved("stop", "Big Sky's stop before its month", "no month in its ticker")
+    if first_snow_series(series):
+        # FIRST SNOW (2026-12-09): the guard's station, from the ladder's rules
+        note_first_snow_station(series, market)
     if rain_daily_city_series(series) and note_rain_daily_station(series, market) is None:
         # PER-CITY RAIN DAILIES (2026-10-30): quoted once a market's rules
         # name a US station, "(Kxxx)" -- or (2026-10-31) a non-US one
