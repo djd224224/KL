@@ -19808,7 +19808,8 @@ _CONFIG_CODE_KNOBS = (
     # near-spot stand-aside (2026-12-05; 2% and only within 24 h of the event 2026-12-08)
     "CRYPTO_EVENT_NEAR_PCT", "CRYPTO_EVENT_NEAR_HOURS",
     # crypto open family near-spot holdout: touch markets at any time (2026-12-09)
-    "CRYPTO_TOUCH_NEAR", "CRYPTO_TOUCH_NEAR_HOURS",
+    "CRYPTO_TOUCH_NEAR", "CRYPTO_TOUCH_NEAR_HOURS", "CRYPTO_OPEN_FAIR", "CRYPTO_OPEN_FAIR_TOL_CENTS",
+    "CRYPTO_OPEN_FAIR_SIGMA",
     # FX NEAR SPOT: the 2% / 24 h holdout on the FX event fair's strikes (2026-12-09)
     "FX_EVENT_NEAR_PCT", "FX_EVENT_NEAR_HOURS",
     # upcoming programs (2026-11-12)
@@ -26842,6 +26843,58 @@ CRYPTO_EVENT_NEAR_HOURS = _env_float("IMM_CRYPTO_EVENT_NEAR_HOURS", 24.0)
 #   IMM_CRYPTO_TOUCH_NEAR_HOURS=24 holds a touch market only in its last 24 h (option A).
 CRYPTO_TOUCH_NEAR = os.environ.get("IMM_CRYPTO_TOUCH_NEAR", "1").strip() != "0"
 CRYPTO_TOUCH_NEAR_HOURS = _env_float("IMM_CRYPTO_TOUCH_NEAR_HOURS", 0.0)
+# CRYPTO OPEN FAIR (Jack 2026-12-09: "yes build it, all crypto should have fair"). Every CRYPTO
+#   OPEN FAMILY market but the *EVENT ladders (which have their own fair) quotes only off a model
+#   fair, as the ladders do: crypto_event_fair.open_shape reads its shape from its /markets row
+#   where the bot builds its meta (crypto_near_note_market), and the crypto event refresher
+#   prices it every CRYPTO_EVENT_REFRESH_SECS on its coin's Kraken spot (Coinbase fallback) and
+#   daily sigma (CRYPTO_OPEN_FAIR_SIGMA below; open_price_band). EVERY COIN the family quotes has
+#   a feed: the fleet's eight plus crypto_event_fair.OPEN_PAIRS (STRK, NEAR, SHIB, BCH, AVAX, DOT,
+#   LINK, LTC, ADA, SUI, XLM, TON; the series' coin by its ticker, KXSHIBA -> SHIB):
+#   - TOUCH (KXBTCPRICE, KXBTCHITBY, KXBTCHIT60K/85K/90K/95K, KXETHABOVE*BY, KXSOLABOVEBY,
+#     KXBTC2026200: an early close and a greater / less strike): the crypto touch fleet's
+#     one-touch probability to the deadline (the earlier of close and expected expiration);
+#   - RACE (KXBTC45VS50, KXBTC25VS100, ...: "hit $45,000 before $50,000"): the two-barrier
+#     first-passage probability with the deadline (neither by then = NO, as the rules say);
+#   - TERMINAL (a 60-second CF Benchmarks average at one time: KXSOL26500, the daily ladders
+#     KXBTC / KXETH / KXSOLE / KXDOGE / KXSHIBA (custom strikes), the 15-minute up/downs once
+#     their start average is the strike): the ladders' model.
+#   A touch Kalshi sets no early-close flag on is read from its rules ("in any sixty second
+#   period", KXDOGEMAX1).
+#   BAND as the ladders': the fair's extremes over spot x (1 +- CRYPTO_EVENT_SPOT_BAND) and sigma
+#   x CRYPTO_EVENT_VOL_LO / _HI. The family stays NO SIDE ONLY: every YES ask at least p_hi +
+#   CRYPTO_OPEN_FAIR_TOL_CENTS (a bid, were one built, at most p_lo - it; mort_cap_quotes, LAST).
+#   STAND ASIDE (cancel, fail closed): no read; a market the read does not price ("all crypto
+#   should have fair": a market not on its coin's USD price -- mining difficulty, halvings,
+#   Satoshi wallets, FDVs, token launches, highest return -- or rules that never name the coin, a
+#   15-minute market before its start average, a coin with no feed); a spot older than
+#   CRYPTO_EVENT_TTL_SECS; its coin's JUMP HOLD; a book whose bid sits
+#   over p_hi + the tolerance or whose ask under p_lo - it (the book knows something the read
+#   does not); no ask left at 99c or under. The NEAR SPOT holdout (CRYPTO TOUCH NEAR SPOT) runs
+#   first and is unchanged.
+#   Why: on 12/09 the family sold 1,741 YES on six $50k touch markets (KXBTCPRICE-50000 Dec 9 -
+#   Jan 1, KXBTCHITBY Dec 25) from 07:08Z at 46-93c with no fair; BTC crossed $50k at 14:39Z
+#   and they settled YES (-$486). Replayed on this gate (the rules' deadline, the max sigma):
+#   the 11:41Z sale of 300 KXBTCPRICE-50000-26DEC09 at 46c had a fair of 42c (BTC $48,640, sigma
+#   4.09%/day, 0.72 days to Dec 10 04:59Z) and an ask floor over 46c -- blocked; on the shrunk
+#   sigma (2.70%) the fair was 23c and only the book (a 45c bid over the band) stood it aside.
+#   Over 11/13-12/09 the gate blocks 33 of the family's 34 fills (their P&L at settle / mark
+#   -$103.10; the one it keeps +$32.35) and gives up an estimated $88 of the family's $139 of
+#   rewards (MODELLED: the day's estimate spread over its hours, hours lost when it stands aside
+#   or its floor sits over the best ask).
+#   Logs "crypto open-fair stand-aside T: ..." and "crypto open-fair resume T".
+#   IMM_CRYPTO_OPEN_FAIR=0 takes it off (the family quotes off the book, as before).
+#   SIGMA (CRYPTO_OPEN_FAIR_SIGMA): "max" -- the higher of the fleet's shrunk sigma and its raw
+#   (unshrunk 0.6 EWMA / 0.4 90-day) blend. The family only SELLS YES, so the higher sigma is the
+#   safe side, and in a trend the shrink toward the long-run median under-prices every touch:
+#   at 21:20Z 12/09 BTC's shrunk sigma read 2.70%/day, its raw 4.09%, its realized 10-day sd
+#   6.55% (30-day 4.17%; BTC $82.6k 60 days before, $47.3k at the 12/08 close). "shrunk" and
+#   "raw" pick one. The *EVENT ladders keep the shrunk sigma.
+CRYPTO_OPEN_FAIR = os.environ.get("IMM_CRYPTO_OPEN_FAIR", "1").strip() != "0"
+CRYPTO_OPEN_FAIR_TOL_CENTS = max(0, _env_int("IMM_CRYPTO_OPEN_FAIR_TOL_CENTS", 2))
+CRYPTO_OPEN_FAIR_SIGMA = (os.environ.get("IMM_CRYPTO_OPEN_FAIR_SIGMA", "max").strip().lower()
+                          if os.environ.get("IMM_CRYPTO_OPEN_FAIR_SIGMA", "max").strip().lower()
+                          in ("shrunk", "raw", "max") else "max")
 CRYPTO_EVENT_FAIR_FILE = os.environ.get(
     "IMM_CRYPTO_EVENT_FAIR_FILE", os.path.join(STATUS_DIR, "crypto_event_fair.json"))
 _CRYPTO_EVENT_RE = re.compile(r"^KX(" + "|".join(_CRYPTO_ASSETS) + r")EVENT$")
@@ -27032,12 +27085,19 @@ def crypto_event_near_spot(e: dict, now_ts: Optional[float] = None) -> Optional[
 
 _crypto_open_strikes: Dict[str, dict] = {}   # ticker -> {asset, kind, lo, hi, touch, close_ts}
 _crypto_touch_through: Dict[str, Tuple[float, float]] = {}   # ticker -> (read through, its close)
+_crypto_open_shapes: Dict[str, dict] = {}    # ticker -> open_shape(...) + {asset} (CRYPTO OPEN FAIR)
 
 
 def crypto_touch_near_series(series: str) -> bool:
     """A crypto open family series the TOUCH near-spot holdout watches: every one but the
     *EVENT ladders, which carry their own NEAR SPOT (crypto_event_gate)."""
     return CRYPTO_TOUCH_NEAR and crypto_open_series(series) and not crypto_event_series(series)
+
+
+def crypto_open_fair_series(series: str) -> bool:
+    """A crypto open family series quoted only off the CRYPTO OPEN FAIR: every one but the
+    *EVENT ladders, which have their own fair (crypto_event_gate)."""
+    return CRYPTO_OPEN_FAIR and crypto_open_series(series) and not crypto_event_series(series)
 
 
 def crypto_series_asset(series: str) -> Optional[str]:
@@ -27071,15 +27131,52 @@ def crypto_strike_shape(m: dict) -> Tuple[Optional[str], Optional[float], Option
     return None, None, None
 
 
+def _crypto_note_open_shape(t: str, a: Optional[str], sh: Optional[dict]) -> None:
+    """Keep `t`'s CRYPTO OPEN FAIR shape (open_shape + its coin) for the refresher to price."""
+    ent = dict(sh) if isinstance(sh, dict) and sh else {"err": "shape unread"}
+    ent["asset"] = a
+    if a is None and not ent.get("err"):
+        ent = {"asset": None, "err": "no coin for its series"}
+    if len(_crypto_open_shapes) > 5000:
+        now_ = time.time()
+        for k in [k for k, v in _crypto_open_shapes.items()
+                  if (v.get("deadline_ts") or now_) < now_ - 86400]:
+            del _crypto_open_shapes[k]
+    _crypto_open_shapes[t] = ent
+
+
+def crypto_open_fair_markets() -> Dict[str, dict]:
+    """The CRYPTO OPEN FAIR's markets for the refresher (CryptoEventWatch open_markets): every
+    noted open family market, its shape or why it has none."""
+    if not CRYPTO_OPEN_FAIR:
+        return {}
+    return {t: dict(v) for t, v in list(_crypto_open_shapes.items())}
+
+
 def crypto_near_note_market(t: str, series: str, m: dict) -> None:
     """Keep `t`'s strike for the TOUCH near-spot holdout from its /markets row: a crypto open
-    family market with a numeric strike -- its coin, kind and strikes, whether it is a touch
-    market (anything not a terminal index-average strike) and its close. Never raises."""
+    family market with a numeric strike (or a race's two thresholds) -- its coin, kind and
+    strikes, whether it is a touch market (anything not a terminal index-average strike) and its
+    close; and its CRYPTO OPEN FAIR shape. Never raises."""
     try:
-        if not crypto_touch_near_series(series):
+        fair_on = crypto_open_fair_series(series)
+        if not (fair_on or crypto_touch_near_series(series)):
             return
         a = crypto_series_asset(series)
+        sh: Optional[dict] = None
+        try:
+            import crypto_event_fair as _cef
+            a = a or _cef.open_asset(series)      # STRK / NEAR / SHIB ...: the open coins' feeds
+            sh = _cef.open_shape(m, a)
+        except Exception as e:  # noqa: BLE001 -- no shape: the fair gate stands it aside
+            sh = {"err": f"shape: {type(e).__name__}: {str(e)[:80]}"}
+        if fair_on:
+            _crypto_note_open_shape(t, a, sh)
+        if not crypto_touch_near_series(series):
+            return
         kind, lo, hi = crypto_strike_shape(m)
+        if kind is None and isinstance(sh, dict) and sh.get("kind") == "race":
+            kind, lo, hi = "race", sh.get("lo"), sh.get("hi")
         if a is None or kind is None:
             _crypto_open_strikes.pop(t, None)
             return
@@ -27144,11 +27241,16 @@ def crypto_touch_near_gate(ticker: str, now_ts: float) -> Tuple[str, dict]:
     if age > CRYPTO_EVENT_TTL_SECS:
         return f"{a} spot is {age:.0f}s old", {"reason": "stale", "asset": a, "age_s": round(age)}
     kind, lo, hi = info.get("kind"), info.get("lo"), info.get("hi")
-    if touch and ((kind == "greater" and lo and sp >= lo) or (kind == "less" and hi and sp <= hi)):
+    k_thr = None
+    if touch and kind in ("greater", "race") and lo and (sp >= lo if kind == "greater" else sp <= lo):
+        k_thr = lo
+    elif touch and kind in ("less", "race") and hi and (sp <= hi if kind == "less" else sp >= hi):
+        k_thr = hi
+    if k_thr is not None:
+        # (a race is decided at either threshold, 2026-12-09)
         _crypto_touch_through[ticker] = (now_ts, float(ct) if ct is not None else now_ts + 86400.0)
-        k = lo if kind == "greater" else hi
-        return (f"{a} spot {sp:g} through the strike {k:g}: out to its close",
-                {"reason": "through", "spot": sp, "strike": k})
+        return (f"{a} spot {sp:g} through the strike {k_thr:g}: out to its close",
+                {"reason": "through", "spot": sp, "strike": k_thr})
     ks = [float(k) for k in (lo, hi) if k]
     if not ks:
         return "", {}
@@ -27163,6 +27265,82 @@ def crypto_touch_near_gate(ticker: str, now_ts: float) -> Tuple[str, dict]:
             {"reason": "near_spot", "dist_pct": round(100 * d, 2), "spot": sp,
              "near_pct": 100 * CRYPTO_EVENT_NEAR_PCT, "touch": touch,
              "hours_left": None if h is None else round(h, 2), "near_hours": win})
+
+
+def crypto_open_fair_inline(ticker: str, snap: dict) -> Optional[dict]:
+    """A read for a market noted since the refresher's last pass (a new listing, the first
+    selection after a restart): its shape priced on its coin's spot and sigma in `snap`, as the
+    refresher would -- else None (no note, an unpriced shape, no spot or sigma there: the gate
+    stands it aside until the refresher's next pass, ~15 s)."""
+    sh = _crypto_open_shapes.get(ticker)
+    if not sh or sh.get("err"):
+        return None
+    a = sh.get("asset")
+    av = (snap.get("assets") or {}).get(a) or {}
+    try:
+        import crypto_event_fair as _cef
+        sp, sts = float(av["spot"]), float(av["spot_ts"])
+        sg = float(_cef.open_sigma(CRYPTO_OPEN_FAIR_SIGMA, av.get("sigma"), av.get("sigma_raw")))
+        t_days = max(0.0, (float(sh["deadline_ts"]) - sts) / 86400.0)
+        p, p_lo, p_hi = _cef.open_price_band(sh, sp, sg, t_days, CRYPTO_EVENT_SPOT_BAND,
+                                             CRYPTO_EVENT_VOL_LO, CRYPTO_EVENT_VOL_HI)
+    except Exception:  # noqa: BLE001 -- not priceable here: the refresher's pass decides
+        return None
+    return {"asset": a, "family": "open", "kind": sh.get("kind"), "p": p, "p_lo": p_lo,
+            "p_hi": p_hi, "spot": sp, "spot_ts": sts, "sigma": sg, "t_days": round(t_days, 4),
+            "hold_until": av.get("hold_until"), "inline": True}
+
+
+def crypto_open_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
+                          ext_ask: Optional[float]
+                          ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
+    """CRYPTO OPEN FAIR: ('', inputs, (bid_cap, ask_floor)) when a crypto open family market may
+    quote -- bids at most bid_cap, asks at least ask_floor, None = that side not at all -- else
+    (why, guard-skip inputs, None). Fails CLOSED: no read, a market the read does not price, a
+    stale spot, a jump hold, a book fighting the band, no side left."""
+    snap = _crypto_event_state.get("snap")
+    if snap is None:
+        return "no crypto fair read yet", {"reason": "no_read"}, None
+    e = (snap.get("markets") or {}).get(ticker)
+    if e is None:
+        e = crypto_open_fair_inline(ticker, snap)
+    if e is None:
+        return "market not in the crypto fair read", {"reason": "no_market"}, None
+    if e.get("err") or e.get("p") is None:
+        why = str(e.get("err") or "no fair")[:160]
+        return f"no fair: {why}", {"reason": "model", "why": why}, None
+    try:
+        age = now_ts - float(e.get("spot_ts") or 0.0)
+        fair = float(e["p"]) * 100.0
+        lo_c, hi_c = float(e["p_lo"]) * 100.0, float(e["p_hi"]) * 100.0
+    except (TypeError, ValueError, KeyError):
+        return "crypto fair read unreadable", {"reason": "model", "why": "unreadable"}, None
+    if age > CRYPTO_EVENT_TTL_SECS:
+        return (f"{e.get('asset')} spot is {age:.0f}s old",
+                {"reason": "stale", "age_s": round(age)}, None)
+    asset_hold = ((snap.get("assets") or {}).get(e.get("asset")) or {}).get("hold_until")
+    hold = max(float(e.get("hold_until") or 0.0), float(asset_hold or 0.0))
+    if hold > now_ts:
+        return (f"{e.get('asset')} jump hold ({(hold - now_ts) / 60:.0f}m left)",
+                {"reason": "jump_hold", "left_s": round(hold - now_ts)}, None)
+    tol = CRYPTO_OPEN_FAIR_TOL_CENTS
+    inputs = {"fair": round(fair, 2), "band": [round(lo_c, 2), round(hi_c, 2)],
+              "kind": e.get("kind"), "spot": e.get("spot"), "sigma": e.get("sigma"),
+              "t_days": e.get("t_days"), "tol": tol}
+    bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, lo_c, tol, hi_c)
+    if bid_bad or ask_bad:
+        return (f"book {ext_bid}x{ext_ask} vs fair {fair:.1f}c (band {lo_c:.1f}-{hi_c:.1f}, "
+                f"tol {tol}c, {'bid' if bid_bad else 'ask'} side; {e.get('kind')}, spot "
+                f"{e.get('spot')})",
+                dict(inputs, reason="band", bid_bad=bid_bad, ask_bad=ask_bad), None)
+    bid_cap = int(math.floor(lo_c - tol + 1e-9))
+    ask_floor = int(math.ceil(hi_c + tol - 1e-9))
+    caps = (bid_cap if bid_cap >= 1 else None, ask_floor if ask_floor <= 99 else None)
+    if caps[1] is None:
+        # NO SIDE ONLY: the family rests asks alone, so no ask left is no side left
+        return (f"no ask {tol}c over the band {lo_c:.1f}-{hi_c:.1f}c at 99c or under",
+                dict(inputs, reason="decided"), None)
+    return "", dict(inputs, bid_cap=caps[0], ask_floor=caps[1]), caps
 
 
 def crypto_event_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
@@ -38557,6 +38735,7 @@ class IncentiveMarketMaker:
         self._home_pre_x1 = False                      # ...and its pre-release window
         self._cev_stood: Set[str] = set()         # crypto event gate stand-asides
         self._ctn_stood: Set[str] = set()         # crypto touch near-spot stand-asides
+        self._cof_stood: Set[str] = set()         # crypto open fair stand-asides
         self._cev_one: Dict[str, str] = {}        # ...and its ONE SIDE markets (the side quoting)
         self._fev_stood: Set[str] = set()         # FX event gate stand-asides
         self._itc_stood: Set[str] = set()         # index touch gate stand-asides
@@ -50964,6 +51143,10 @@ class IncentiveMarketMaker:
             if crypto_touch_near_series(meta.series) \
                     and crypto_touch_near_gate(meta.ticker, _now.timestamp())[0]:
                 out = []        # CRYPTO TOUCH NEAR SPOT: nothing rests while it stands aside
+            if crypto_open_fair_series(meta.series):
+                # CRYPTO OPEN FAIR: nothing while it stands aside, else the asks over the band
+                _ow, _oi, _oc = crypto_open_fair_gate(meta.ticker, _now.timestamp(), eb, ea)
+                out = [] if (_ow or _oc is None) else mort_cap_quotes(out, *_oc)
             if index_touch_series(meta.series):
                 # INDEX TOUCH GATE, as the quote loop rests it (Jack 2026-12-03: "Yes, fix
                 # it"): nothing while it stands aside, else every rung inside the live
@@ -54278,6 +54461,24 @@ class IncentiveMarketMaker:
                 self._ctn_stood.discard(t)
                 log(f"{self.tag} crypto near-spot resume {t}")
 
+            # CRYPTO OPEN FAIR (Jack 2026-12-09, see CRYPTO_OPEN_FAIR): a crypto open family
+            # market quotes only off its model fair -- stand aside (cancel) with no fair, a
+            # stale spot, a jump hold or a book fighting the band; otherwise every ask stays
+            # CRYPTO_OPEN_FAIR_TOL_CENTS over the band (asks >= p_hi + tol)
+            cof_caps: Optional[Tuple[Optional[int], Optional[int]]] = None
+            if crypto_open_fair_series(meta.series):
+                co_why, co_in, cof_caps = crypto_open_fair_gate(t, now_ts, ext_bid, ext_ask)
+                if co_why or cof_caps is None:
+                    if t not in self._cof_stood:
+                        self._cof_stood.add(t)
+                        log(f"{self.tag} crypto open-fair stand-aside {t}: {co_why}")
+                    self.cancel_market_orders(t, resting)
+                    self._gskip(t, "crypto_open_fair", lambda: co_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
+                    continue
+            if t in self._cof_stood:
+                self._cof_stood.discard(t)
+                log(f"{self.tag} crypto open-fair resume {t}")
+
             # FX EVENT GATE (Jack 2026-11-14, see FX_EVENT_FAIR): stand aside (cancel)
             # without a fresh source price or kept close, in a series' jump hold, on a
             # weekday strike within 12 h of its measurement, on a strike within 2% of its
@@ -55268,6 +55469,9 @@ class IncentiveMarketMaker:
             # crypto event gate: likewise last, outside the band by the tolerance
             if cev_caps is not None:
                 mq = mort_cap_quotes(mq, *cev_caps)
+            # crypto open fair: likewise last, asks over the band by the tolerance
+            if cof_caps is not None:
+                mq = mort_cap_quotes(mq, *cof_caps)
             # FX event gate: likewise last, inside the live limits
             if fev_caps is not None:
                 mq = mort_cap_quotes(mq, *fev_caps)
@@ -55786,7 +55990,7 @@ class IncentiveMarketMaker:
                             mq, mq_built, own_pos, WAVE_UNWIND_FULL_COST_C, _uf_ent,
                             PVD_LAST.get(t),
                             (mort_caps, home_caps, cev_caps, fev_caps, itc_caps, lcv_caps,
-                             sd_caps, pd_caps, poke_caps), ticker=t,
+                             sd_caps, pd_caps, poke_caps, cof_caps), ticker=t,
                             usual=_u_usual if PVD_OFF_USUAL_MODE == "on" else None,
                             base=int((_uf_ent or {}).get("size") or 0),
                             frac=pvd_off_usual_frac(t), far=_uf_far,
@@ -59139,7 +59343,16 @@ class IncentiveMarketMaker:
                      "(IMM_CRYPTO_TOUCH_NEAR=0 turns it off)"
                    if CRYPTO_TOUCH_NEAR and CRYPTO_EVENT_NEAR_PCT > 0
                    else "off (IMM_CRYPTO_TOUCH_NEAR=0 or IMM_CRYPTO_EVENT_NEAR_PCT=0)"))
-        if CRYPTO_OPEN and (CRYPTO_EVENT_FAIR or CRYPTO_TOUCH_NEAR) and not once:
+            log(f"{self.tag} crypto OPEN FAIR (2026-12-09): "
+                + (f"every crypto open family market but the *EVENT ladders quotes only off a model "
+                   f"fair -- touch (one-touch to its deadline), race (two thresholds, first wins) or "
+                   f"terminal -- on every coin's spot and the {CRYPTO_OPEN_FAIR_SIGMA} sigma, "
+                   f"its YES asks at least {CRYPTO_OPEN_FAIR_TOL_CENTS}c over the band "
+                   f"(spot +-{100 * CRYPTO_EVENT_SPOT_BAND:g}%, sigma x{CRYPTO_EVENT_VOL_LO:g}/"
+                   f"x{CRYPTO_EVENT_VOL_HI:g}); no fair, a stale spot, a jump hold or a book fighting "
+                   f"the band: aside (IMM_CRYPTO_OPEN_FAIR=0 turns it off)"
+                   if CRYPTO_OPEN_FAIR else "off (IMM_CRYPTO_OPEN_FAIR=0)"))
+        if CRYPTO_OPEN and (CRYPTO_EVENT_FAIR or CRYPTO_TOUCH_NEAR or CRYPTO_OPEN_FAIR) and not once:
             log(f"{self.tag} crypto NEAR SPOT (2026-12-05; 2% within 24 h 2026-12-08): "
                 + (f"a KX*EVENT strike within {100 * CRYPTO_EVENT_NEAR_PCT:g}% of its coin's spot "
                    f"stands aside, both sides, "
@@ -59165,7 +59378,9 @@ class IncentiveMarketMaker:
                     spot_band=CRYPTO_EVENT_SPOT_BAND, vol_lo=CRYPTO_EVENT_VOL_LO,
                     vol_hi=CRYPTO_EVENT_VOL_HI, jump_pct=CRYPTO_EVENT_JUMP_PCT,
                     jump_hold_s=CRYPTO_EVENT_JUMP_HOLD_SECS,
-                    spot_assets=crypto_touch_near_assets)   # CRYPTO TOUCH NEAR SPOT's coins
+                    spot_assets=crypto_touch_near_assets,   # CRYPTO TOUCH NEAR SPOT's coins
+                    open_markets=crypto_open_fair_markets,  # CRYPTO OPEN FAIR's markets
+                    open_sigma_kind=CRYPTO_OPEN_FAIR_SIGMA)
                 last = None
                 status_at = 0.0
                 while True:
