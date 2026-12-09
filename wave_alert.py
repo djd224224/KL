@@ -35,7 +35,8 @@ Without --send it prints TEXT, PUSH, SUBJECT and BODY. With --send it texts
 call -- Jack 2026-11-14: "for upcoming new shapes, notify me and it's my call so dont
 default to turning it on" -- or a relight of 100+ markets or a 1,000+ program jump),
 emails your inbox, the sending Gmail (send_alert_email.py), and prints the PUSH line for the
-task's PushNotification. Read-only otherwise (a relight's names take one /markets read).
+task's PushNotification. Read-only otherwise (Kalshi reads: a relight's names, and the NOT LISTED
+count of the relight, WAVE and DARK alerts: one /markets read per event they count).
 """
 from __future__ import annotations
 
@@ -245,18 +246,29 @@ def wave_msg(d: dict, outcome: str, wave: str, why_not: str, listed, est_day, fe
     f_ev = sum(r["events"] for r in few)
     nw = f", {f_ev:,} not a wave" if few else ""
     name = wave or "(unnamed)"
+    # NOT LISTED: the greenlit (or held) events' open markets off the list, said only when every
+    # event was read (fetch_titles=False reads nothing)
+    cnt = {}
+    if fetch_titles and outcome != "error":
+        want = list(dict.fromkeys(e for r in green + held for e in (_row_events(r) or [])))
+        on = _on_list() if want else None
+        if on is not None:
+            cnt = event_market_counts(want, on)
+    g_c, h_c = _group_counts(green, cnt), _group_counts(held, cnt)
+    gc = f", {g_c[1]:,} of their mkts not listed" if g_c else ""
+    hc = f", {h_c[1]:,} of their mkts not listed" if h_c else ""
 
     # line 1
     if outcome == "live":
-        head = f"WAVE {name} LIVE: {plural(g_ev, 'event')} greenlit, {d_ev:,} denied{nw}"
+        head = f"WAVE {name} LIVE: {plural(g_ev, 'event')} greenlit{gc}, {d_ev:,} denied{nw}"
     elif outcome == "not-live":
-        head = f"WAVE {name} NOT LIVE: {plural(g_ev, 'event')} passed but not quoted, {d_ev:,} denied{nw}"
+        head = f"WAVE {name} NOT LIVE: {plural(g_ev, 'event')} passed but not quoted{gc}, {d_ev:,} denied{nw}"
     elif outcome == "needs-you" and shape:
         hm, hp = sum(r["markets"] for r in held), sum(r["pool_day"] for r in held)
         head = (f"WAVE? Your call, new shape: {plural(h_ev, 'event')} held for you ({hm:,} mkts, ${hp:,.0f}/day "
-                f"pools), 0 greenlit, {d_ev:,} denied{nw}")
+                f"pools){hc}, 0 greenlit, {d_ev:,} denied{nw}")
     elif outcome == "needs-you":
-        head = f"WAVE? Your call: {plural(h_ev, 'event')} held for you, 0 greenlit, {d_ev:,} denied{nw}"
+        head = f"WAVE? Your call: {plural(h_ev, 'event')} held for you{hc}, 0 greenlit, {d_ev:,} denied{nw}"
     else:
         head = f"WAVE check ERROR: {why_not or 'see the email'}"
     size = (f"{listed:,} mkts listed" if listed is not None else f"{g_mk:,} mkts") \
@@ -320,16 +332,21 @@ def wave_msg(d: dict, outcome: str, wave: str, why_not: str, listed, est_day, fe
                      ([] if green else held, label.get(outcome, "HELD FOR YOUR CALL"))):
         if not grp:
             continue
+        gcn = _group_counts(grp, cnt)
         b.append(f"{lab}: {plural(sum(r['events'] for r in grp), 'event')} "
                  f"in {plural(len(grp), 'series')}, {sum(r['markets'] for r in grp):,} markets, "
-                 f"${sum(r['pool_day'] for r in grp):,.0f}/day of pools")
+                 f"${sum(r['pool_day'] for r in grp):,.0f}/day of pools"
+                 + (f"; on Kalshi now {gcn[0]:,} open: {gcn[0] - gcn[1]:,} listed, {gcn[1]:,} not listed"
+                    if gcn else ""))
         if grp is green and outcome == "not-live" and why_not:
             b.append(f"  Why not live: {why_not}")
         for r in sorted(grp, key=lambda r: -r["pool_day"]):
             rule = ("5+ events, settles 14d+ out, a shape you've run" if r["verdict"] == "FIT" else
                     "settles in 1-14d: base size, no multipliers" if r["verdict"] == "NEAR" else deny_reason(r))
-            b.append(f"  {r['series']} ({r['verdict']}): {plural(r['events'], 'event')}, {r['markets']} mkts, "
-                     f"${r['pool_day']:,.0f}/day, settles {(r.get('median_settle') or '?')[:10]} -- {rule}"
+            rc = _group_counts([r], cnt)
+            b.append(f"  {r['series']} ({r['verdict']}): {plural(r['events'], 'event')}, {r['markets']} mkts"
+                     + (f" ({rc[1]:,} of {rc[0]:,} open not listed)" if rc else "")
+                     + f", ${r['pool_day']:,.0f}/day, settles {(r.get('median_settle') or '?')[:10]} -- {rule}"
                      + (f" -- {short(r.get('title') or '', 60)}" if r.get("title") else ""))
             if r["verdict"] == "NEW":
                 b += [f"      {ascii_text(x)}" for x in (r.get("why") or [])]
@@ -358,7 +375,9 @@ def wave_msg(d: dict, outcome: str, wave: str, why_not: str, listed, est_day, fe
         b.append("")
     b.append(f"{N_NAMES} NAMES ({names_legend(green, held, rest_x, rest_few)}, richest pools first)")
     for i, n in enumerate(names, 1):
-        b.append(f"  {n['mark']}{i}. {ascii_text(n['name'])}  [{n['event']}, ${n['pool_day']:,.0f}/day]")
+        c_ = cnt.get(n["event"])
+        b.append(f"  {n['mark']}{i}. {ascii_text(n['name'])}  [{n['event']}, ${n['pool_day']:,.0f}/day"
+                 + (f", {c_[0] - c_[1]:,} listed, {c_[1]:,} not listed ({c_[0]:,} open)" if c_ else "") + "]")
     if rest and len(first) >= N_NAMES:
         b.append("  Denied and not a wave, top names:")
         for n in rest[:N_NAMES]:
@@ -368,7 +387,7 @@ def wave_msg(d: dict, outcome: str, wave: str, why_not: str, listed, est_day, fe
     if not want_html:
         return text, push, subject, body
     page = _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, already, by,
-                      first + rest, shape, few)
+                      first + rest, shape, few, cnt=cnt)
     return text, push, subject, body, page
 
 
@@ -394,8 +413,10 @@ def why_cell(reason: str) -> str:
 
 
 def _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, already, by, names, shape,
-               few=()) -> str:
+               few=(), cnt=None) -> str:
     import alert_html as ah
+    cnt = cnt or {}
+    g_c, h_c = _group_counts(green, cnt), _group_counts(held, cnt)
     g_ev, g_mk, g_pool = (sum(r[k] for r in green) for k in ("events", "markets", "pool_day"))
     h_ev, h_mk, h_pool = (sum(r[k] for r in held) for k in ("events", "markets", "pool_day"))
     d_ev = sum(r["events"] for r in denied)
@@ -418,9 +439,10 @@ def _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, 
     parts = [ah.headline(ah.esc(head), tone=tone, sub_html=ah.esc(" · ".join(sub)))]
     t = [("Greenlit", f"{g_ev:,}", "good" if g_ev else "muted",
           (f"{listed:,} mkts listed" if listed is not None else f"{g_mk:,} mkts")
-          + (f", ~${est_day:,.0f}/day est" if est_day is not None else f", {ah.money(g_pool)} pools") if g_ev else ""),
+          + (f", ~${est_day:,.0f}/day est" if est_day is not None else f", {ah.money(g_pool)} pools")
+          + (f", {g_c[1]:,} not listed" if g_c else "") if g_ev else ""),
          ("Held for you", f"{h_ev:,}", "amber" if h_ev else "muted",
-          f"{h_mk:,} mkts, {ah.money(h_pool)} pools" if h_ev else ""),
+          f"{h_mk:,} mkts, {ah.money(h_pool)} pools" + (f", {h_c[1]:,} not listed" if h_c else "") if h_ev else ""),
          ("Denied", f"{d_ev:,}", "muted", plural(len(denied), "series") if denied else "")]
     if few:
         t.append(("Not a wave", f"{sum(r['events'] for r in few):,}", "muted",
@@ -432,6 +454,7 @@ def _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, 
 
     def group(rows, title, tone_):
         out = []
+        nl = any(_group_counts([r], cnt) for r in rows)     # a Not listed column ("?" = unread)
         for r in sorted(rows, key=lambda r: -r["pool_day"]):
             evs = ev_of.get(r["series"]) or []
             ev = (ah.esc(evs[0]["name"]) + (ah.small(f"+{len(evs) - 1} more events") if len(evs) > 1 else "")
@@ -441,12 +464,16 @@ def _wave_html(d, outcome, name, why_not, listed, est_day, green, held, denied, 
             cell = why_cell(rule)
             if r["verdict"] == "NEW":
                 cell += "".join(ah.small(ah.esc(ascii_text(x))) for x in (r.get("why") or []))
+            rc = _group_counts([r], cnt)
             out.append([f"<b>{ah.money(r['pool_day'])}</b>",
                         f"<b>{ah.esc(r['series'])}</b>" + ah.small(ah.esc(short(r.get("title") or "", 60))),
-                        ev, f"{r['markets']:,}", ah.esc((r.get("median_settle") or "?")[:10]), cell])
+                        ev, f"{r['markets']:,}"]
+                       + ([f"{rc[1]:,} of {rc[0]:,}" if rc else "?"] if nl else [])
+                       + [ah.esc((r.get("median_settle") or "?")[:10]), cell])
+        cols = ["Pools", "Series", "Event", "Mkts"] + (["Not listed"] if nl else []) + ["Settles", "Why"]
         return [ah.h(title, sum(r["events"] for r in rows), tone=tone_),
-                ah.table(["Pools", "Series", "Event", "Mkts", "Settles", "Why"], out, right={0, 3},
-                         widths={0: "70px"}, nowrap={0, 4})]
+                ah.table(cols, out, right={0, 3, 4} if nl else {0, 3},
+                         widths={0: "70px"}, nowrap={0, 5} if nl else {0, 4})]
     if green:
         parts += group(green, {"live": "Greenlit, quoting now", "not-live": "Passed, not live"}.get(
             outcome, "Greenlit"), "good" if outcome == "live" else "bad")
@@ -564,6 +591,57 @@ def event_market_counts(events, on_list) -> dict:
         if op:
             out[e] = (len(op), sum(1 for t in op if t not in on_list))
     return out
+
+
+# ...and in the WAVE and DARK alerts (Jack 2026-12-09, after the relight's: "do the same for the
+# DARK and WAVE alert emails"): a wave's greenlit (or held) events, a DARK alert's events
+def _on_list():
+    """The wave list's markets, or None when it can't be read (then no count is said)."""
+    try:
+        return load(LIST).get("markets") or {}
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def ticker_events(tickers) -> dict:
+    """{ticker: Kalshi's event ticker}: one /markets read per 100 tickers; a miss keeps the
+    ticker less its last part (a wrong guess reads back empty: unknown, never 0)."""
+    tickers = list(dict.fromkeys(tickers))
+    out = {t: t.rsplit("-", 1)[0] for t in tickers}
+    try:
+        sys.path.insert(0, HERE)
+        from kalshi_reads import kalshi_get
+    except Exception:  # noqa: BLE001
+        return out
+    for k in range(0, len(tickers), 100):
+        try:
+            ms = (kalshi_get("/markets", {"tickers": ",".join(tickers[k:k + 100])}) or {}).get("markets") or []
+        except Exception:  # noqa: BLE001
+            continue
+        for m in ms:
+            if m.get("ticker") in out and m.get("event_ticker"):
+                out[m["ticker"]] = m["event_ticker"]
+    return out
+
+
+def _row_events(r: dict):
+    """Every event a detector row counts, or None when its file names fewer (an older file kept
+    only the 25 richest)."""
+    evs = r.get("event_tickers") or [e["event"] for e in r.get("event_list") or []]
+    return evs if evs and len(evs) == r.get("events") else None
+
+
+def _group_counts(rows, cnt: dict):
+    """(open, not listed) over every event of these rows; None unless every event was read."""
+    evs = []
+    for r in rows:
+        e = _row_events(r)
+        if e is None:
+            return None
+        evs += e
+    if not evs or any(e not in cnt for e in evs):
+        return None
+    return sum(cnt[e][0] for e in evs), sum(cnt[e][1] for e in evs)
 
 
 def deny_reason_text(reason: str, n: int, bar: float, cap=None, bank_max=None) -> str:
@@ -1246,7 +1324,7 @@ def pickoff_msg(r: dict):
     return text, short(head, 150), "market-wave pick-off: " + short(head, 150), "\n".join(body), do_text
 
 
-def dark_msg(r: dict):
+def dark_msg(r: dict, fetch: bool = False):
     """A DARK alert from `pvd_waves.py darkcheck --json` (Jack 2026-11-11: "ELI5 why
     market-wave didnt autoquote last night, and what needs to be fixed so that never
     happens again"): listed wave markets that rest nothing on Kalshi, why, and what
@@ -1257,10 +1335,23 @@ def dark_msg(r: dict):
     # (since Jack's "stop false alarming", 11/11: only darkness seen at two checks in a
     # row alerts -- under the old-wave lock after the auto-fix, or wave-wide)
     tail = f"({r.get('two_sided', 0):,} of {r.get('checked', 0):,} checked are two-sided)"
-    head = (f"DARK, WAVE-WIDE: {plural(len(new), 'listed mkt')} rest nothing on Kalshi at two checks "
-            f"in a row {tail}" if r.get("wave_wide") else
-            f"DARK: {plural(len(new), 'listed mkt')} still rest nothing under the old-wave lock "
-            f"after the auto-fix {tail}")
+    # NOT LISTED: their events' open markets off the list, said only when every event was read
+    # (fetch: the alert task's; the tests read nothing)
+    ev_of, evs, cnt = {}, [], {}
+    if fetch and new:
+        ev_of = ticker_events([x["ticker"] for x in new])
+        evs = list(dict.fromkeys(ev_of.get(x["ticker"]) for x in new))
+        on = _on_list()
+        if on is not None:
+            cnt = event_market_counts(evs, on)
+    known = bool(evs) and all(e in cnt for e in evs)
+    in_ev = f" in {plural(len(evs), 'event')}" if known else ""
+    nl = (f", {plural(sum(cnt[e][1] for e in evs), 'other mkt')} in those events not listed"
+          if known else "")
+    head = (f"DARK, WAVE-WIDE: {plural(len(new), 'listed mkt')}{in_ev} rest nothing on Kalshi at two checks "
+            f"in a row {tail}{nl}" if r.get("wave_wide") else
+            f"DARK: {plural(len(new), 'listed mkt')}{in_ev} still rest nothing under the old-wave lock "
+            f"after the auto-fix {tail}{nl}")
     reasons = collections.Counter(x.get("reason") for x in new)
     whys = ["Why: " + "; ".join(f"{n} {short(k, 70)}" for k, n in reasons.most_common(3))]
     if r.get("wave_wide") and r.get("after_hold"):
@@ -1288,7 +1379,16 @@ def dark_msg(r: dict):
     body = [head] + whys + ["",
                             f"Listed {r.get('listed', 0):,}; checked {r.get('checked', 0):,} (20+ min into their "
                             f"listing); two-sided {r.get('two_sided', 0):,}, one-sided {r.get('one_sided', 0):,}, "
-                            f"dark {r.get('dark', 0):,}.", "", "ALL DARK, by reason:"]
+                            f"dark {r.get('dark', 0):,}."]
+    if known:
+        dk = collections.Counter(ev_of.get(x["ticker"]) for x in new)
+        body += ["", f"THEIR EVENTS ({len(evs):,}; open on Kalshi, on the list, dark, not listed):"]
+        for e in sorted(evs, key=lambda e: (-cnt[e][1], e))[:40]:
+            o, f_ = cnt[e]
+            body.append(f"  {e}: {o:,} open, {o - f_:,} listed ({dk[e]:,} dark), {f_:,} not listed")
+        if len(evs) > 40:
+            body.append(f"  +{len(evs) - 40} more events")
+    body += ["", "ALL DARK, by reason:"]
     by = collections.defaultdict(list)
     for x in r.get("dark_rows") or []:
         by[x.get("reason")].append(x)
@@ -1304,7 +1404,8 @@ def dark_msg(r: dict):
                  + ", ".join(f"{s} {n}" for s, n in one.most_common(10))]
     body += ["", "Fix by hand: python pvd_waves.py darkcheck --act (re-tunes or adopts the old-wave-lock "
                  "series); the other reasons: the IMM triage (imm-quoting-triage)."]
-    return text, short(head, 150), "market-wave dark: " + short(head, 150), "\n".join(body), bool(r.get("alert"))
+    # the subject keeps the whole head (the not-listed clause runs it past 150)
+    return text, short(head, 150), "market-wave dark: " + short(head, 250), "\n".join(body), bool(r.get("alert"))
 
 
 ALERTS_LOG = os.path.join(HERE, "run-logs", "pvd-scan", "alerts_sent.jsonl")
@@ -1783,7 +1884,7 @@ def main() -> int:
     elif a.kind == "pickoff":
         text, push, subject, body, do_text = pickoff_msg(load(a.pickoffs))
     elif a.kind == "dark":
-        text, push, subject, body, do_text = dark_msg(load(a.dark))
+        text, push, subject, body, do_text = dark_msg(load(a.dark), fetch=True)
     elif a.kind == "bait":
         bait_r = load(a.bait)
         text, push, subject, body, do_text = bait_msg(bait_r)

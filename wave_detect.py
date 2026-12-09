@@ -525,7 +525,9 @@ def judge(s: str, g: dict, ms: dict, meta: dict, ctx: dict, a, now: datetime) ->
             "listed": n_list, "quoted": n_quote, "allowed": n_allowed,
             "median_spread_c": round(statistics.median(spreads), 1) if spreads else None,
             "target": statistics.median([v["target"] for v in g["markets"].values()]),
-            "event_list": event_list[:25]}
+            "event_list": event_list[:25],
+            # every event, past the 25 named: the alerts' NOT LISTED count reads each (wave_alert.py)
+            "event_tickers": [r["event"] for r in event_list]}
 
 
 def over_bar(rs, a) -> bool:
