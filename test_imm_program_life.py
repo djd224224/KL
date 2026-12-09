@@ -339,6 +339,42 @@ class _PinnedClock:
         return getattr(time, name)
 
 
+class PeriodRewardTests(Base):
+    """Each period pays its own reward, period_rewards[i] (imm_reward_recon, c5ebae0),
+    else the record's one `reward` (12/08; Jack: "Yes, switch it"). The record is
+    KXTOURCANCEL's as the 12/05 file held it: three weeks that paid $100, $85 and $170,
+    with `reward` its newest program's $170."""
+    WEEKS = [("2026-11-01T00:00:00Z", "2026-11-08T00:00:00Z"), ("2026-11-08T00:00:00Z", "2026-11-15T00:00:00Z"),
+             ("2026-11-15T00:00:00Z", "2026-11-22T00:00:00Z")]
+
+    def rec(self, rewards):
+        r = _rec(self.WEEKS, 1700000, True)
+        if rewards is not None:
+            r["period_rewards"] = rewards
+        return r
+
+    def week_usd(self, rewards):
+        return [round(p[4] * 7, 6) for p in pl.periods_of([("KXTOURCANCEL-LOOP-T10", self.rec(rewards))])]
+
+    def test_each_period_pays_its_own_reward(self):
+        self.assertEqual(self.week_usd([1000000, 850000, 1700000]), [100.0, 85.0, 170.0])
+        self.assertEqual(self.week_usd([1000000, 0, 1700000]), [100.0, 0.0, 170.0])    # a 0 is its own
+
+    def test_a_period_without_its_own_reward_pays_the_records(self):
+        self.assertEqual(self.week_usd([1000000, None, 1700000]), [100.0, 170.0, 170.0])
+        for bad in (None, [1000000, 850000], "1000000", {"0": 1000000}):   # missing, not aligned, not a list
+            self.assertEqual(self.week_usd(bad), [170.0, 170.0, 170.0], bad)
+        no_periods = {"start": "2026-10-01T00:00:00Z", "end": "2026-10-03T00:00:00Z", "reward": 100000,
+                      "period_rewards": [50000]}                    # no periods: its window, `reward`
+        self.assertAlmostEqual(pl.periods_of([("KXA-1-T1", no_periods)])[0][4], 5.0)
+
+    def test_the_history_pays_what_each_week_paid(self):
+        with open(self.path, "w", encoding="utf-8") as fh:
+            json.dump({"KXTOURCANCEL-LOOP-T10": self.rec([1000000, 850000, 1700000])}, fh)
+        h = self.lives("KXTOURCANCEL")["KXTOURCANCEL"]["history"]
+        self.assertEqual((h["programs"], h["days_paid"], h["paid_usd"]), (3, 21.0, 355.0))  # not 3 x $170
+
+
 class CliTests(Base):
     def test_one_line_a_series_and_an_error_exit(self):
         # main() reads the clock: pinned at NOW, while the ISM boost still pays (it ended
