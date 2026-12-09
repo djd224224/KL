@@ -826,5 +826,221 @@ class TestMirrorInstance(unittest.TestCase):
         self.assertIn("restarts 'KL incentive_mm b' when it sits in Ready", sent[1][1])
 
 
+class TestWaveTrims(unittest.TestCase):
+    """Jack 2026-12-09: "i want alerts when wave skill is trimming due to not enough cash". The
+    bot logs a "shard cash fit:" line when it sizes an order down to 90% of its shard's free
+    cash; the health alert reads those lines and emails for the wave list's markets. No test
+    reaches Kalshi or the live run-logs: every read is the fake `get` and a temp dir."""
+
+    T0 = datetime(2026, 12, 9, 13, 0, tzinfo=timezone.utc).timestamp()
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="imm_wave_trim_")
+        self.cash = {0: 5565.05, 1: 0.0, 2: 1893.59, 3: 176.02}
+        self.down = False
+        self.sent, self.state = [], {}
+        self.t = self.T0
+        self.wave = {"KXBTCEVENT-11DEC260300-T4400000": {}, "KXBTCEVENT-11DEC260300-T5050000": {},
+                     "KXRPRESPRIMARY-28MS-TMAS": {}}
+        self.write_wave()
+        self.log = os.path.join(self.dir, "incentive-mm-2026-12-09.log")
+        with open(self.log, "w", encoding="utf-8", newline="") as f:
+            f.write("2026-12-09 12:00:00Z [IMM] cycle 1\n")
+        sent = self.sent
+
+        class FakeAlerter:
+            def send_message(self, body, subject=""):
+                sent.append((subject, body))
+                return True
+        self.alerter = FakeAlerter()
+
+    def write_wave(self, raw=None):
+        with open(os.path.join(self.dir, "post_vote_dead_books.json"), "w", encoding="utf-8") as f:
+            f.write(raw if raw is not None else json.dumps({"markets": self.wave}))
+
+    def get(self, path, params=None):
+        if self.down:
+            raise RuntimeError("kalshi unreachable")
+        assert path == "/portfolio/balance", path
+        return {"balance_breakdown": [{"exchange_index": n, "balance": f"{v:.4f}"}
+                                      for n, v in self.cash.items()]}
+
+    @staticmethod
+    def line(ts, ticker="KXBTCEVENT-11DEC260300-T4400000", side="BID", want=3028, got=1959,
+             px="87", shard=2, free=1894, cap=1704, tail=""):
+        p = float(px)
+        cost = lambda n: n * (p if side == "BID" else 100 - p) / 100
+        when = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+        return (f"{when} [IMM] shard cash fit: {ticker} {side} {want}x -> {got}x @ {px}c "
+                f"(${cost(want):,.0f} -> ${cost(got):,.0f}; one order may cost ${cap:,.0f}: "
+                f"90% of shard {shard}'s ${free:,.0f} free{tail})\n")
+
+    def append(self, *lines, path=None, partial=""):
+        with open(path or self.log, "a", encoding="utf-8", newline="") as f:
+            f.write("".join(lines) + partial)
+
+    def run_check(self, hours=0.0, send=True):
+        self.t += hours * 3600
+        now = datetime.fromtimestamp(self.t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return ha.check_wave_trims(self.alerter, self.state, now, get=self.get,
+                                   status_dir=self.dir, now_ts=self.t, send=send)
+
+    def test_bot_log_line_parses(self):
+        """Drift guard: the line the bot's own _shard_cash_fit logs is the line this reads."""
+        import incentive_mm as imm
+        q0 = imm.Quote("KXRPRESPRIMARY-28MS-TMAS", "bid", 5, 128048, price_exact=5.4)
+        q1 = imm.Quote("KXRPRESPRIMARY-28MS-TMAS", "bid", 5, 92750, price_exact=5.4)
+        fake = mock.Mock()
+        fake.tag = "[IMM]"
+        fake._cash_fit_stats = {"fitted": 0, "cycles": 0}
+        fake._cash_fit_last = {}
+        fake._ticker_shard = {"KXRPRESPRIMARY-28MS-TMAS": 0}
+        fake._shard_cash = {0: 5565.05}
+        logged = []
+        with mock.patch.object(imm, "cash_fit_desired", lambda *a, **k: ([q1], [(q0, q1, 4000.0)])), \
+                mock.patch.object(imm, "log", logged.append):
+            imm.IncentiveMarketMaker._shard_cash_fit(fake, [q0], [], self.T0)
+        self.assertEqual(len(logged), 1)
+        fit = ha.parse_fit_line("2026-12-09 12:43:00Z " + logged[0])
+        self.assertIsNotNone(fit, logged[0])
+        self.assertEqual((fit["ticker"], fit["side"], fit["want"], fit["got"], fit["shard"]),
+                         ("KXRPRESPRIMARY-28MS-TMAS", "bid", 128048, 92750, 0))
+        self.assertAlmostEqual(fit["px"], 5.4)
+        usd = lambda q: float(f"{imm.quote_cost_dollars(q):.0f}")
+        self.assertEqual((fit["want_usd"], fit["got_usd"], fit["cap"], fit["free"]),
+                         (usd(q0), usd(q1), 4000.0, 5565.0))
+        self.assertIn("under a refused order's cost", logged[0])
+        self.assertIsNone(ha.parse_fit_line("2026-12-09 12:43:00Z [IMM] shard cash pause: x"))
+
+    def test_first_run_starts_at_the_end_then_alerts(self):
+        self.append(self.line(self.t - 60))
+        self.assertEqual(self.run_check(), [])            # history: no alert
+        self.assertEqual(self.sent, [])
+        self.append(self.line(self.t + 60), self.line(self.t + 61, "KXBTCEVENT-11DEC260300-T5050000",
+                                                      "ASK", 2814, 2272, "25"))
+        out = self.run_check(hours=0.05)
+        self.assertEqual(len(out), 1)
+        subj, body = self.sent[0]
+        self.assertEqual(subj, "Wave orders trimmed for cash: shard 2, 2 sides ($1,894 free)")
+        self.assertIn("2 sides on 2 wave markets, 4,231 of 5,842 contracts (72%)", body)
+        self.assertIn("shard 2 needs about $2,927 free (the biggest order asked for, $2,634, / 90%); "
+                      "it has $1,894 now.", body)
+        self.assertIn("  KXBTCEVENT-11DEC260300-T4400000 bid 3,028 -> 1,959 @ 87c ($2,634 -> $1,704)\n"
+                      "  KXBTCEVENT-11DEC260300-T5050000 ask 2,814 -> 2,272 @ 25c ($2,110 -> $1,704)",
+                      body)
+        self.assertIn("python kalshi_subaccount.py shard 1100 --from 0 --to 2", body)
+        self.assertIn("you run this; nothing moves automatically", body)
+
+    def test_off_list_small_cuts_and_noise_skipped(self):
+        self.run_check()
+        self.append(self.line(self.t + 1, "KXHIGHNY-26DEC09-B40"),             # not on the wave list
+                    self.line(self.t + 2, want=2408, got=2400),                # 0.3% cut
+                    "2026-12-09 13:00:03Z [IMM] shard cash pause: KXFOO refused\n",
+                    "garbage shard cash fit: nothing parseable\n")
+        self.assertEqual(self.run_check(hours=0.01), [])
+        self.assertEqual(self.state["wave_trim"]["shards"], {})
+
+    def test_reminder_only_with_new_trims(self):
+        self.run_check()
+        self.append(self.line(self.t + 1))
+        self.assertEqual(len(self.run_check(hours=0.01)), 1)
+        self.append(self.line(self.t + 60, want=3100, got=1959))
+        self.assertEqual(self.run_check(hours=1), [])      # inside the 6 h re-alert window
+        self.assertEqual(self.run_check(hours=5.5), [])    # 6.5 h on, but nothing new since
+        self.append(self.line(self.t + 60, want=3200, got=1959))
+        out = self.run_check(hours=0.1)
+        self.assertEqual(len(out), 1)
+        self.assertIn("1 side on 1 wave market", out[0][1])
+        self.assertIn("3,200 -> 1,959", out[0][1])
+
+    def test_all_clear_needs_quiet_and_cash(self):
+        self.run_check()
+        self.append(self.line(self.t + 1))
+        self.run_check(hours=0.01)
+        self.assertEqual(self.run_check(hours=3), [])      # quiet 3 h, still $1,894 < $2,927
+        self.cash[2] = 3000.0
+        out = self.run_check(hours=0.1)
+        self.assertEqual([s for s, _ in out], ["Wave orders funded again: shard 2 ($3,000 free)"])
+        self.assertIn("funds the biggest order trimmed ($2,634 at 90%)", out[0][1])
+        self.assertEqual(self.state["wave_trim"]["shards"], {})
+        self.assertEqual(len(self.sent), 2)
+
+    def test_not_quiet_no_all_clear(self):
+        self.run_check()
+        self.append(self.line(self.t + 1))
+        self.run_check(hours=0.01)
+        self.cash[2] = 5000.0
+        self.append(self.line(self.t + 3000, want=3300, got=1959))
+        self.assertEqual(self.run_check(hours=1), [])      # a trim 10 min ago: not quiet
+        self.assertIn("2", self.state["wave_trim"]["shards"])
+
+    def test_forgotten_after_two_days_without_email(self):
+        self.run_check()
+        self.append(self.line(self.t + 1))
+        self.run_check(hours=0.01)
+        self.down = True                                   # cash unreadable: no all-clear
+        self.assertEqual(self.run_check(hours=47), [])
+        self.assertIn("2", self.state["wave_trim"]["shards"])
+        self.assertEqual(self.run_check(hours=1.1), [])
+        self.assertEqual(self.state["wave_trim"]["shards"], {})
+        self.assertEqual(len(self.sent), 1)
+
+    def test_shard0_says_deposit(self):
+        self.run_check()
+        self.append(self.line(self.t + 1, "KXRPRESPRIMARY-28MS-TMAS", "BID", 128048, 92750, "5.4",
+                              shard=0, free=5565, cap=5009))
+        out = self.run_check(hours=0.01)
+        self.assertEqual(out[0][0], "Wave orders trimmed for cash: shard 0, 1 side ($5,565 free)")
+        self.assertIn("Shard 0 is the main pool: deposit to the account", out[0][1])
+        self.assertNotIn("kalshi_subaccount", out[0][1])
+
+    def test_new_log_after_restart_and_partial_lines(self):
+        self.run_check()
+        self.append(self.line(self.t + 1), partial=self.line(self.t + 2, want=3333)[:40])
+        out = self.run_check(hours=0.01)
+        self.assertEqual(len(out), 1)
+        self.assertNotIn("3,333", out[0][1])               # the half line waits
+        new = os.path.join(self.dir, "incentive-mm-2026-12-10.log")
+        self.append(self.line(self.t + 7 * 3600 - 60, "KXBTCEVENT-11DEC260300-T5050000", "ASK",
+                              2814, 2272, "25"), path=new)
+        os.utime(new, (self.t + 200, self.t + 200))
+        os.utime(self.log, (self.t + 100, self.t + 100))
+        self.run_check(hours=7)
+        sides = self.state["wave_trim"]["shards"]["2"]["sides"]
+        self.assertEqual(self.state["wave_trim"]["log"][0], "incentive-mm-2026-12-10.log")
+        self.assertIn("KXBTCEVENT-11DEC260300-T5050000 ask", sides)
+
+    def test_fails_quietly(self):
+        self.run_check()
+        self.write_wave("{not json")
+        self.append(self.line(self.t + 1))
+        self.assertEqual(self.run_check(hours=0.01), [])   # list unreadable: skipped, logged
+        self.write_wave()
+        self.down = True
+        self.append(self.line(self.t + 100))
+        out = self.run_check(hours=0.05)                   # balance down: still emails
+        self.assertIn("($1,894 free at the last trim)", out[0][0])
+        self.assertIn("the balance read failed this run", out[0][1])
+        with mock.patch.object(ha, "new_fit_lines", side_effect=OSError("disk")):
+            self.assertEqual(self.run_check(hours=1), [])  # never raises
+
+    def test_switches(self):
+        self.run_check()
+        self.append(self.line(self.t + 1, want=2100, got=1959))   # a 6.7% cut
+        with mock.patch.object(ha, "WAVE_TRIM_MIN_CUT", 0.10):
+            self.assertEqual(self.run_check(hours=0.01), [])
+        with mock.patch.object(ha, "WAVE_TRIM_ALERT", False):
+            self.append(self.line(self.t + 100))
+            self.assertEqual(self.run_check(hours=0.05), [])
+        self.assertEqual(self.sent, [])
+
+    def test_dry_run_sends_nothing(self):
+        self.run_check()
+        self.append(self.line(self.t + 1))
+        out = self.run_check(hours=0.01, send=False)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(self.sent, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
