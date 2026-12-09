@@ -17,16 +17,21 @@ what is left of the program now plus whatever recurs.
 THE SOURCE is STATUS_DIR/reward_programs.json, which imm_reward_recon.py
 rewrites from Kalshi's /incentive_programs (every status) on each run: one
 record a market, {"start", "end", "paid", "reward", "periods": [[start, end,
-paid], ...]}. `reward` is one period's period_reward in 1e-4 $: KXUSISMSERV-
+paid], ...], "period_rewards": [...]}. A period_reward is in 1e-4 $: KXUSISMSERV-
 27JAN07's 15 markets x 200000 = $300 over its 1.46-day period = $206/day, the
-gap scan's own pool for the event. The file keeps one reward a market (the
-first program read for it: its newest, on the 5 series checked 12/05), so every
-period of a market is taken to pay it; programs that overlap on one market are
-merged into one period there. A series whose reward changed is off by the
-change: on 12/05 the file had KXTOURCANCEL at $372/day, its December $170
-program read for every week (each earlier week paid $100, one $85), against
-the hourly scan's $219/day for the $100 program paying then. Only the wanted
-series are decoded: the file runs ~34 MB and ~150k markets.
+gap scan's own pool for the event. EACH PERIOD PAYS ITS OWN REWARD (12/08; Jack:
+"Yes, switch it"): period_rewards[i], which imm_reward_recon writes aligned with
+periods since 12/05 (c5ebae0; programs that overlap on one market are merged
+into one period there, their rewards summed). A period without one -- null
+there (a merged program had no reward), or a record with no aligned list --
+pays the record's one `reward`, the first program read for the market (its
+newest, on the 5 series checked 12/05), as every period did until 12/08. Then a
+series whose reward changed was off by the change: on 12/05 the file had
+KXTOURCANCEL at $372/day, its December $170 program read for every week (each
+earlier week paid $100, one $85), against the hourly scan's $219/day for the
+$100 program paying then; on 12/08, 22,955 of the file's 349,611 market records
+had a period paying other than `reward`. Only the wanted series are decoded:
+the file runs ~34 MB.
 
 FOR A SERIES at `now` (summarize):
   now      the periods paying now: markets, the pool's $/day, the first and the
@@ -91,6 +96,17 @@ def _f(v, d: float = 0.0) -> float:
     except (TypeError, ValueError):
         return d
     return x if math.isfinite(x) else d
+
+
+def _num(v) -> Optional[float]:
+    """A finite number, else None: a period_reward the file left null (or broken)."""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
 
 
 def _ts(v) -> Optional[float]:
@@ -166,19 +182,29 @@ def load(series: Iterable[str], path: Optional[str] = None
 # ---- one series ---------------------------------------------------------------------
 
 def periods_of(recs: Iterable[Tuple[str, dict]]) -> List[Tuple[str, str, float, float, float]]:
-    """[(market, event, start, end, the pool's $/day)] for every period of the records."""
+    """[(market, event, start, end, the pool's $/day)] for every period of the records.
+    Each period pays its own reward, period_rewards[i] (aligned with periods; see the
+    module doc), else the record's one `reward`: for a null entry, and for every
+    period of a record whose list is missing or not aligned (a record with no
+    periods pays `reward` over its window)."""
     out = []
     for t, rec in recs:
         if not isinstance(rec, dict):
             continue
-        usd = _f(rec.get("reward")) / UNIT
+        base = _f(rec.get("reward"))
         ps = rec.get("periods") or [[rec.get("start"), rec.get("end"), rec.get("paid")]]
-        for p in ps if isinstance(ps, list) else []:
+        ps = ps if isinstance(ps, list) else []
+        prs = rec.get("period_rewards") if rec.get("periods") else None
+        if not isinstance(prs, list) or len(prs) != len(ps):
+            prs = None
+        for i, p in enumerate(ps):
             if not isinstance(p, (list, tuple)) or len(p) < 2:
                 continue
             a, b = _ts(p[0]), _ts(p[1])
             if a is None or b is None or b <= a:
                 continue
+            own = _num(prs[i]) if prs is not None else None
+            usd = (base if own is None else own) / UNIT
             out.append((t, _event(t), a, b, usd * 86400.0 / (b - a)))
     return out
 
