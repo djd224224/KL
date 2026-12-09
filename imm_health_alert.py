@@ -49,8 +49,10 @@ Usage:
 import argparse
 import copy
 import csv
+import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -656,6 +658,262 @@ def check_shard_cash(alerter, state: dict, now: str, get=None,
     return out
 
 
+# WAVE TRIMS (Jack 2026-12-09: "i want alerts when wave skill is trimming due to not enough
+# cash"). The bot's SHARD CASH FIT sizes a new order down to SHARD_CASH_FIT (90%) of its shard's
+# free cash -- Kalshi checks each order alone against that cash, resting orders reserve nothing --
+# and logs "shard cash fit: T SIDE a x -> b x @ px ($A -> $B; one order may cost $C: 90% of shard
+# N's $D free)" when a fit starts or moves 20%+. Every run reads the bot log's new lines; a fit of
+# a market on the wave list (post_vote_dead_books.json) that cuts WAVE_TRIM_MIN_CUT (5%) or more
+# of its contracts opens a per-shard alert:
+#   * an email at once: the trimmed sides of the last WAVE_TRIM_WINDOW_HOURS, what they asked for
+#     and got, and the cash that would rest them all (the biggest asked order / 90%), with the
+#     transfer to run (Jack's: nothing moves automatically);
+#   * a reminder every WAVE_TRIM_REALERT_HOURS while new trims keep coming;
+#   * an all-clear once none came for WAVE_TRIM_CLEAR_HOURS and the shard's free cash funds the
+#     biggest order trimmed (the alert closes quietly if no email went out).
+# The first run starts at the log's end (no alerts on history); a new log file (a restart) is
+# read from its start after the old one is finished.
+# Measured 12/09: shard 2 at $894 held 219 of the crypto wave's 272 sides to $805 an order (64%
+# of their listed contracts) and refused a $950 bid; shard 0's 2028 primary bids asked for
+# $6-15k orders and were fitted to $4.4-6.4k. IMM_WAVE_TRIM_ALERT=0 turns it off.
+WAVE_TRIM_ALERT = os.environ.get("IMM_WAVE_TRIM_ALERT", "1").strip() != "0"
+WAVE_TRIM_MIN_CUT = float(os.environ.get("IMM_WAVE_TRIM_MIN_CUT", "0.05"))
+WAVE_TRIM_WINDOW_HOURS = float(os.environ.get("IMM_WAVE_TRIM_WINDOW_HOURS", "6"))
+WAVE_TRIM_REALERT_HOURS = float(os.environ.get("IMM_WAVE_TRIM_REALERT_HOURS", "6"))
+WAVE_TRIM_CLEAR_HOURS = float(os.environ.get("IMM_WAVE_TRIM_CLEAR_HOURS", "2"))
+# A record with no trim for this long closes quietly (its markets may be gone: the bot logs a fit
+# only when it starts or moves 20%+, so quiet alone never says the cash came back)
+WAVE_TRIM_FORGET_HOURS = float(os.environ.get("IMM_WAVE_TRIM_FORGET_HOURS", "48"))
+WAVE_TRIM_FIT_SHARE = 0.9          # the bot's SHARD_CASH_FIT: one order <= 90% of free cash
+WAVE_TRIM_LIST_FILE = "post_vote_dead_books.json"
+WAVE_TRIM_TOP = 12                 # trims named in the email
+_FIT_RE = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ) .*?shard cash fit: (\S+) (BID|ASK) (\d+)x -> (\d+)x "
+    r"@ ([\d.]+)c \(\$([\d,]+) -> \$([\d,]+); one order may cost \$([\d,]+): \d+% of shard "
+    r"(\d+)'s \$([\d,]+) free")
+
+
+def _num(s: str) -> float:
+    return float(s.replace(",", ""))
+
+
+def parse_fit_line(line: str):
+    """A bot "shard cash fit:" log line as a dict, else None."""
+    m = _FIT_RE.search(line)
+    if not m:
+        return None
+    try:
+        ts = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%SZ").replace(
+            tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+    return {"ts": ts, "ticker": m.group(2), "side": m.group(3).lower(),
+            "want": int(m.group(4)), "got": int(m.group(5)), "px": float(m.group(6)),
+            "want_usd": _num(m.group(7)), "got_usd": _num(m.group(8)),
+            "cap": _num(m.group(9)), "shard": int(m.group(10)), "free": _num(m.group(11))}
+
+
+def _bot_logs(status_dir: str) -> list:
+    """The bot's own logs in `status_dir` (incentive-mm-<date>.log), oldest write first."""
+    paths = glob.glob(os.path.join(status_dir, "incentive-mm-20*.log"))
+    return sorted(paths, key=lambda p: (os.path.getmtime(p), p))
+
+
+def new_fit_lines(wt: dict, status_dir: str) -> list:
+    """The bot log's "shard cash fit:" lines since the last run, parsed. wt["log"] = [file name,
+    byte offset]; the first run starts at the newest log's end. When the bot starts a new log
+    (a restart), the old one is finished and the new one read from its start. Only whole lines
+    are consumed; a half-written last line waits."""
+    logs = _bot_logs(status_dir)
+    if not logs:
+        return []
+    newest = os.path.basename(logs[-1])
+    pos = wt.get("log")
+    if not pos:
+        wt["log"] = [newest, os.path.getsize(logs[-1])]
+        return []
+    todo = [(pos[0], int(pos[1]))]
+    if pos[0] != newest:
+        todo.append((newest, 0))
+    out = []
+    for fname, off in todo:
+        path = os.path.join(status_dir, fname)
+        if not os.path.exists(path):
+            continue
+        size = os.path.getsize(path)
+        if size < off:                   # replaced or truncated
+            off = 0
+        skip_first = size - off > SHARD_LOG_READ_MAX
+        if skip_first:
+            log(f"[IMM-HEALTH] wave trims: {fname} ran {size - off} bytes ahead; "
+                f"reading its last {SHARD_LOG_READ_MAX} only")
+            off = size - SHARD_LOG_READ_MAX
+        with open(path, "rb") as f:
+            f.seek(off)
+            chunk = f.read(size - off)
+        end = chunk.rfind(b"\n") + 1
+        lines = chunk[:end].split(b"\n")
+        if skip_first:
+            lines = lines[1:]            # the seek landed mid-line
+        for raw in lines:
+            if b"shard cash fit:" not in raw:
+                continue
+            fit = parse_fit_line(raw.decode("utf-8", "replace"))
+            if fit is not None:
+                out.append(fit)
+        wt["log"] = [fname, off + end]
+    return out
+
+
+def wave_list_tickers(status_dir: str):
+    """The tickers on the wave list, or None when it cannot be read."""
+    try:
+        with open(os.path.join(status_dir, WAVE_TRIM_LIST_FILE), encoding="utf-8") as f:
+            mk = (json.load(f) or {}).get("markets")
+        return set(mk) if isinstance(mk, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _trim_amount(gap: float) -> float:
+    """A transfer that covers `gap`, rounded up to the next $100."""
+    return max(100.0, 100.0 * int((gap + 99.99) // 100))
+
+
+def _wave_trim_message(n: int, rec: dict, cash: dict, now: str) -> tuple:
+    sides = sorted(rec["sides"].values(), key=lambda s: -s["want_usd"])
+    want = sum(s["want"] for s in sides)
+    got = sum(s["got"] for s in sides)
+    want_usd = sum(s["want_usd"] for s in sides)
+    got_usd = sum(s["got_usd"] for s in sides)
+    markets = {s["ticker"] for s in sides}
+    biggest = max(s["want_usd"] for s in sides)
+    need = biggest / WAVE_TRIM_FIT_SHARE
+    v = cash.get(n)
+    last = max(sides, key=lambda s: s["ts"])
+    name = SHARD_NAMES.get(n, "")
+    free_txt = f"${v:,.0f} free" if v is not None else f"${last['free']:,.0f} free at the last trim"
+    subj = (f"Wave orders trimmed for cash: shard {n}, {len(sides)} side"
+            f"{'' if len(sides) == 1 else 's'} ({free_txt})")
+    when = datetime.fromtimestamp(last["ts"], timezone.utc).strftime("%H:%MZ")
+    lines = [
+        f"The IMM is sizing wave orders down to the cash on Kalshi shard {n}"
+        + (f" ({name})" if name else "") + f": one new order may cost at most "
+        f"{WAVE_TRIM_FIT_SHARE:.0%} of the shard's free cash, ${last['cap']:,.0f} of "
+        f"${last['free']:,.0f} at the last trim ({when}). Kalshi checks each order alone "
+        f"against its shard's free cash; resting orders reserve nothing.",
+        f"Trimmed in the last {WAVE_TRIM_WINDOW_HOURS:g} h: {len(sides)} side"
+        f"{'' if len(sides) == 1 else 's'} on {len(markets)} wave market"
+        f"{'' if len(markets) == 1 else 's'}, {got:,} of {want:,} contracts "
+        f"({got / max(want, 1):.0%}), ${got_usd:,.0f} of ${want_usd:,.0f}.",
+        f"For all of them to rest at full size, shard {n} needs about ${need:,.0f} free (the "
+        f"biggest order asked for, ${biggest:,.0f}, / {WAVE_TRIM_FIT_SHARE:.0%})"
+        + (f"; it has ${v:,.0f} now." if v is not None else "."),
+        "Biggest trims (contracts asked -> rested, price, cost):"]
+    rows = [f"  {s['ticker']} {s['side']} {s['want']:,} -> {s['got']:,} @ {s['px']:g}c "
+            f"(${s['want_usd']:,.0f} -> ${s['got_usd']:,.0f})" for s in sides[:WAVE_TRIM_TOP]]
+    if len(sides) > WAVE_TRIM_TOP:
+        rows.append(f"  ... and {len(sides) - WAVE_TRIM_TOP} more")
+    lines[-1] += "\n" + "\n".join(rows)
+    lines.append(f"All shards: {_all_shards_line(cash)}" if cash else
+                 "All shards: the balance read failed this run.")
+    gap = need - (v if v is not None else last["free"])
+    if n != 0 and gap > 0:
+        amt = _trim_amount(gap)
+        src = cash.get(0)
+        lines.append(
+            f"To move ${amt:,.0f} from shard 0 to shard {n} (you run this; nothing moves "
+            f"automatically; shard 0's own orders lose the same room"
+            + (f", it has ${src:,.0f} free" if src is not None else "") + "):\n\n  "
+            + (f"python kalshi_subaccount.py shard {amt:.0f} --from 0 --to {n}"
+               if INSTANCE == imm_sibling.PRIMARY else transfer_command(0, n, amt)))
+    elif n == 0 and gap > 0:
+        lines.append("Shard 0 is the main pool: deposit to the account, or move spare cash "
+                     "back from another shard.")
+    lines.append(f"Flagged since {rec.get('since', now)}. A reminder every "
+                 f"{WAVE_TRIM_REALERT_HOURS:g} h while trims continue; an all-clear once none "
+                 f"come for {WAVE_TRIM_CLEAR_HOURS:g} h and the shard funds the biggest trimmed "
+                 f"order. IMM_WAVE_TRIM_ALERT=0 turns these off.")
+    return subj, "\n\n".join(lines)
+
+
+def check_wave_trims(alerter, state: dict, now: str, get=None, status_dir: str = None,
+                     now_ts: float = None, send: bool = True) -> list:
+    """Email when the bot trims wave orders for shard cash (see WAVE TRIMS). Mutates
+    state["wave_trim"]. Returns the (subject, body) pairs sent, or that would be sent with
+    send=False. Never raises: a health alerter must not die on a side check."""
+    out = []
+    if not WAVE_TRIM_ALERT:
+        return out
+    try:
+        status_dir = status_dir or STATUS_DIR
+        now_ts = time.time() if now_ts is None else now_ts
+        wt = state.setdefault("wave_trim", {})
+        shards = wt.setdefault("shards", {})
+        fits = new_fit_lines(wt, status_dir)
+        if fits:
+            wave = wave_list_tickers(status_dir)
+            if wave is None:
+                log("[IMM-HEALTH] ! wave trims: the wave list could not be read; "
+                    f"{len(fits)} fit line(s) skipped")
+                fits = []
+            for f in fits:
+                if f["ticker"] not in wave or f["got"] > (1.0 - WAVE_TRIM_MIN_CUT) * f["want"]:
+                    continue
+                rec = shards.setdefault(str(f["shard"]), {"since": now, "sides": {}})
+                rec["sides"][f"{f['ticker']} {f['side']}"] = f
+                rec["last_ts"] = max(float(rec.get("last_ts") or 0.0), f["ts"])
+        if not shards:
+            return out
+        cash = None
+        for key in list(shards):
+            rec = shards[key]
+            n = int(key)
+            cut = now_ts - WAVE_TRIM_WINDOW_HOURS * 3600
+            rec["sides"] = {k: s for k, s in rec["sides"].items() if s["ts"] >= cut}
+            if rec["sides"]:
+                rec["biggest"] = max(s["want_usd"] for s in rec["sides"].values())
+            if now_ts - float(rec.get("last_ts") or 0.0) >= WAVE_TRIM_FORGET_HOURS * 3600:
+                log(f"[IMM-HEALTH] wave trims: shard {n}'s alert (since {rec.get('since', '?')}) "
+                    f"closed: no trim for {WAVE_TRIM_FORGET_HOURS:g} h")
+                del shards[key]
+                continue
+            if cash is None:
+                try:
+                    cash = read_shard_cash(get)
+                except Exception as e:
+                    log(f"[IMM-HEALTH] ! wave trims: balance read failed ({e!r})")
+                    cash = {}
+            fresh = [s for s in rec["sides"].values() if s["ts"] > rec.get("sent_ts", 0.0)]
+            if fresh and now_ts - rec.get("sent_ts", 0.0) >= WAVE_TRIM_REALERT_HOURS * 3600:
+                msg = _wave_trim_message(n, rec, cash, now)
+                out.append(msg)
+                rec["sent_ts"] = now_ts
+                log(f"[IMM-HEALTH] ! {msg[0]}")
+                if send and alerter is not None:
+                    alerter.send_message(msg[1], subject=msg[0])
+                continue
+            quiet = now_ts - float(rec.get("last_ts") or 0.0) >= WAVE_TRIM_CLEAR_HOURS * 3600
+            biggest = float(rec.get("biggest") or 0.0)
+            v = cash.get(n)
+            if quiet and v is not None and v * WAVE_TRIM_FIT_SHARE >= biggest:
+                if rec.get("sent_ts"):
+                    subj = f"Wave orders funded again: shard {n} (${v:,.0f} free)"
+                    body = (f"No wave order on Kalshi shard {n} has been trimmed for cash for "
+                            f"{WAVE_TRIM_CLEAR_HOURS:g} h, and its ${v:,.0f} of free cash funds "
+                            f"the biggest order trimmed (${biggest:,.0f} at "
+                            f"{WAVE_TRIM_FIT_SHARE:.0%}) as of {now}. Flagged since "
+                            f"{rec.get('since', '?')}.\n\nAll shards: {_all_shards_line(cash)}")
+                    out.append((subj, body))
+                    log(f"[IMM-HEALTH] {subj}")
+                    if send and alerter is not None:
+                        alerter.send_message(body, subject=subj)
+                del shards[key]
+    except Exception as e:
+        log(f"[IMM-HEALTH] ! wave trim check failed ({e!r}); continuing")
+    return out
+
+
 class MirrorSubjects:
     """THE MIRROR: every email the mirror's run sends says which bot it is
     about, "[mirror b] IMM DOWN: ..."; everything else is the Alerter's."""
@@ -700,7 +958,25 @@ def main(argv=None) -> int:
     ap.add_argument("--test", action="store_true", help="force a test email")
     ap.add_argument("--shards", action="store_true",
                     help="dry-run the shard-cash check: print, send and save nothing")
+    ap.add_argument("--wave-trims", action="store_true",
+                    help="dry-run the wave-trim check over the newest bot log's last "
+                         "IMM_WAVE_TRIM_WINDOW_HOURS: print, send and save nothing")
     args = ap.parse_args(argv)
+
+    if args.wave_trims:
+        now_dt = datetime.now(timezone.utc)
+        logs = _bot_logs(STATUS_DIR)
+        if not logs:
+            print("no bot log")
+            return 1
+        st = {"wave_trim": {"log": [os.path.basename(logs[-1]),
+                                    max(0, os.path.getsize(logs[-1]) - SHARD_LOG_READ_MAX)]}}
+        msgs = check_wave_trims(None, st, now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), send=False)
+        print(f"wave trims, last {WAVE_TRIM_WINDOW_HOURS:g} h of {os.path.basename(logs[-1])}: "
+              f"{len(msgs)} email(s)")
+        for subj, body in msgs:
+            print(f"\n=== WOULD SEND: {subj}\n{body}")
+        return 0
 
     if args.shards:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -745,6 +1021,8 @@ def main(argv=None) -> int:
     check_credit_staleness(alerter, prev, now)
     # Shard cash, same reason: independent of the bot's up/down transitions.
     check_shard_cash(alerter, prev, now)
+    # Wave orders the bot trimmed for shard cash (Jack 2026-12-09), the same.
+    check_wave_trims(alerter, prev, now)
 
     was_ok = prev.get("ok")
     if was_ok is not None and bool(was_ok) == ok:
