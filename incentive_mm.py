@@ -19497,6 +19497,7 @@ _CONFIG_CODE_KNOBS = (
     "CPI_FAR_SERIES", "CPI_FAR_TTL_MIN", "CPI_FAR_TOL_CENTS", "CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS",
     "CPI_FAR_REFRESH_SECS",
     "CPI_FAR_CLAMP",                                        # one surface in the quotes (2026-12-08)
+    "CPI_FAR_SIZE_MULT", "CPI_FAR_PRICE_MIN", "CPI_FAR_PRICE_MAX",  # x2 + the tails (2026-12-08)
     # the weekend rain gate (2026-10-11); model knobs in rain_wknd_fair.py
     "RAIN_WKND_ENABLE", "RAIN_WKND_TOL_CENTS", "RAIN_WKND_TTL_MIN", "RAIN_WKND_CAP",
     # the ski-resort snowfall gate (2026-10-22); model knobs in resort_snow_fair.py
@@ -23545,6 +23546,29 @@ CPI_FAR_FILE = os.environ.get(
     "IMM_CPI_FAR_FILE", os.path.join(STATUS_DIR, "cpi_far_fair.json"))
 _cpi_far_state: dict = {"mtime": 0.0, "markets": {}, "events": {}}
 register_close_cutoff_days(CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS, ",".join(CPI_FAR_SERIES))
+# x2 AND THE TAILS (Jack 2026-12-08, of the normal path's first read -- 129 of
+# the 300 priced markets quoting at 23-135 contracts a side, 148 of the rest
+# screened extreme_mid on the 5-90c mid band, nearly all tail strikes: "double
+# size, be open to quoting tail strikes"). CPI_FAR_SIZE_MULT is the series
+# override's size_mult (applied_mention_mult, the KXGTEMP wire): the rungs, the
+# per-market and per-event caps, the skew knees and the payout-floor projection
+# scale together, so more strikes also clear the $1 floor. CPI_FAR_PRICE_MIN /
+# _MAX (1-99c, the w1208-cpi wave's band) is the series band in place of the
+# global 5-90c (series_price_min / _max, the monthly rain wire): the selection
+# screen, the placement band and the pad band. RUNG_DEEP_FLOOR and
+# STICKY_PRICE_MAX still bound every at-ref rung, and the gate and the one
+# surface are unchanged: a tail side rests at or inside the fair like any other.
+# Only a priced far market gets past the .*CPI.* block, so nothing near moves.
+# IMM_CPI_FAR_SIZE_MULT=1 and IMM_CPI_FAR_PRICE_MIN=5 / _MAX=90 put the old
+# ones back (env = task restart).
+CPI_FAR_SIZE_MULT = _env_float("IMM_CPI_FAR_SIZE_MULT", 2.0)
+CPI_FAR_PRICE_MIN = _env_int("IMM_CPI_FAR_PRICE_MIN", 1)
+CPI_FAR_PRICE_MAX = _env_int("IMM_CPI_FAR_PRICE_MAX", 99)
+for _s in CPI_FAR_SERIES:
+    SERIES_OVERRIDES[_s] = replace(
+        SERIES_OVERRIDES.get(_s) or SeriesOverride(),
+        size_mult=CPI_FAR_SIZE_MULT, price_min_cents=CPI_FAR_PRICE_MIN,
+        price_max_cents=CPI_FAR_PRICE_MAX)
 
 
 def cpi_far_series(series: str) -> bool:
@@ -59458,7 +59482,8 @@ class IncentiveMarketMaker:
             load_cpi_far_fair()
             _nf = len(_cpi_far_state["markets"])
             log(f"far CPI (2026-12-08): {','.join(CPI_FAR_SERIES)} quote in the normal path, "
-                f"normal sizes, while {os.path.basename(CPI_FAR_FILE)} prices them under "
+                f"x{CPI_FAR_SIZE_MULT:g} size, {CPI_FAR_PRICE_MIN}-{CPI_FAR_PRICE_MAX}c band, "
+                f"while {os.path.basename(CPI_FAR_FILE)} prices them under "
                 f"{CPI_FAR_TTL_MIN}m old ({_nf} priced now; thread cpi-far-fair every "
                 f"{CPI_FAR_REFRESH_SECS}s: releases 90+ d out, none from 8h before to 6h "
                 f"after a CPI release), out "

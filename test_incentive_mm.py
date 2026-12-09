@@ -17049,7 +17049,9 @@ class TestCpiFar(unittest.TestCase):
         self._fair([self.T], age_secs=imm.CPI_FAR_TTL_MIN * 60 + 5)
         self.assertEqual(g(self.T, time.time(), 49, 51)[1]["reason"], "stale")
 
-    def _bot(self, close_days=300):
+    def _bot(self, close_days=300, bid=49, ask=51, lot=400):
+        """one far market on a `bid` x `ask` book (YES cents), `lot` a level
+        under a 300 top, the five levels behind each touch (1c the deepest)"""
         client = FakeClient()
         close = (datetime.now(timezone.utc) + timedelta(days=close_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
         client.programs.append(
@@ -17060,11 +17062,14 @@ class TestCpiFar(unittest.TestCase):
              "end_date": client.programs[0]["end_date"]})
         client.markets[self.T] = {
             "ticker": self.T, "event_ticker": self.EV, "status": "active",
-            "close_time": close, "yes_bid_dollars": "0.4900",
-            "yes_ask_dollars": "0.5100", "volume_fp": "500.00"}
-        lv = [["0.45", "400"], ["0.46", "400"], ["0.47", "400"],
-              ["0.48", "400"], ["0.49", "300"]]
-        client.books[self.T] = {"orderbook_fp": {"yes_dollars": lv, "no_dollars": lv}}
+            "close_time": close, "yes_bid_dollars": f"{bid / 100:.4f}",
+            "yes_ask_dollars": f"{ask / 100:.4f}", "volume_fp": "500.00"}
+
+        def levels(top):
+            return [[f"{c / 100:.2f}", str(lot) if c < top else "300"]
+                    for c in range(max(1, top - 4), top + 1)]
+        client.books[self.T] = {"orderbook_fp": {"yes_dollars": levels(bid),
+                                                 "no_dollars": levels(100 - ask)}}
         return IncentiveMarketMaker(client=client, live=False)
 
     def _quotes(self, bot):
@@ -17139,6 +17144,89 @@ class TestCpiFar(unittest.TestCase):
         self.assertLessEqual(max(bids), 47, bids)
         with mock.patch.object(imm, "CPI_FAR_CLAMP", False):
             self.assertGreater(max(self._short_bids(0.474)), 47)
+
+    def _sides(self, bot):
+        """{book side: (contracts resting, [prices])} on the far market"""
+        out = {}
+        for o in bot.state.sim_orders.values():
+            if o["ticker"] == self.T:
+                n, px = out.get(o["book_side"], (0.0, []))
+                out[o["book_side"]] = (n + o["remaining_count"], px + [o["yes_price"]])
+        return out
+
+    def _x1_band_5_90(self):
+        """the series overrides as they were before 2026-12-08's x2 + tails"""
+        return mock.patch.dict(imm.SERIES_OVERRIDES, {
+            s: dataclasses.replace(imm.SERIES_OVERRIDES[s], size_mult=None, price_min_cents=None,
+                       price_max_cents=None) for s in imm.CPI_FAR_SERIES})
+
+    def test_x2_and_the_tail_band_wiring(self):
+        """Jack 2026-12-08: "double size, be open to quoting tail strikes" -- the
+        series override carries x2 and a 1-99c band; the cutoff is kept"""
+        self.assertEqual((imm.CPI_FAR_SIZE_MULT, imm.CPI_FAR_PRICE_MIN,
+                          imm.CPI_FAR_PRICE_MAX), (2.0, 1, 99))
+        for k in ("CPI_FAR_SIZE_MULT", "CPI_FAR_PRICE_MIN", "CPI_FAR_PRICE_MAX"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        for s in imm.CPI_FAR_SERIES:
+            ov = imm.SERIES_OVERRIDES[s]
+            self.assertEqual((ov.size_mult, ov.price_min_cents, ov.price_max_cents),
+                             (2.0, 1, 99))
+            self.assertEqual(ov.cutoff_from_close_min, 90 * 1440)
+            self.assertEqual((imm.series_price_min(s), imm.series_price_max(s)), (1, 99))
+            x2 = imm.applied_mention_mult(s)
+            with self._x1_band_5_90():
+                self.assertEqual((imm.series_price_min(s), imm.series_price_max(s)), (5, 90))
+                self.assertAlmostEqual(x2, 2.0 * imm.applied_mention_mult(s))
+        # other CPI series (blocked) and the CPI pilot's are untouched
+        for s in ("KXCPIYOY", "KXCPICORE", "KXCPICOREYOY", "KXECONSTATCPIYOY"):
+            ov = imm.SERIES_OVERRIDES.get(s)
+            self.assertTrue(ov is None or ov.size_mult is None, s)
+            self.assertEqual(imm.series_price_min(s), imm.PRICE_MIN_CENTS, s)
+
+    def test_double_size(self):
+        """the same 49 x 51 book: each side rests twice the contracts at x2"""
+        self._fair([self.T], p=0.50)
+        with self._x1_band_5_90():
+            bot = self._bot()
+            bot.run_cycle()
+            x1 = self._sides(bot)
+        _clean_persist()
+        bot = self._bot()
+        bot.run_cycle()
+        x2 = self._sides(bot)
+        self.assertEqual(set(x1), {"bid", "ask"})
+        self.assertEqual(set(x2), {"bid", "ask"})
+        for side in ("bid", "ask"):
+            self.assertGreater(x1[side][0], 0)
+            self.assertAlmostEqual(x2[side][0] / x1[side][0], 2.0, delta=0.1, msg=(side, x1, x2))
+
+    def _tail(self, p, bid, ask):
+        """a tail book as Kalshi's are (12/09 03:40Z: all 148 screened-out far
+        tails held 20k-330k contracts a side): each side past the 1,000 target,
+        so it qualifies without a pad (no pad on a touch outside 10-90c)"""
+        self._fair([self.T], p=p)
+        bot = self._bot(bid=bid, ask=ask, lot=5000)
+        bot.run_cycle()
+        return bot
+
+    def test_a_tail_strike_quotes_inside_the_fair(self):
+        """a 96.8% strike on a 96 x 98 book and a 2.5% one on a 2 x 3 book were
+        screened extreme_mid at 5-90c; on 1-99c they quote, every bid at or
+        under floor(fair) and every ask at or over ceil(fair)"""
+        for p, bid, ask, lo, hi in ((0.968, 96, 98, 96, 97), (0.025, 2, 3, 2, 3)):
+            _clean_persist()
+            with self._x1_band_5_90():
+                bot = self._tail(p, bid, ask)
+                self.assertNotIn(self.T, bot.state.selected, p)
+                self.assertEqual(bot._selection_prev.get(self.T), "extreme_mid", p)
+                self.assertEqual(self._sides(bot), {}, p)
+            _clean_persist()
+            bot = self._tail(p, bid, ask)
+            self.assertIn(self.T, bot.state.selected, (p, bot._selection_prev.get(self.T)))
+            sides = self._sides(bot)
+            self.assertTrue(sides, p)
+            self.assertTrue(all(px <= lo for px in sides.get("bid", (0, []))[1]), (p, sides))
+            self.assertTrue(all(px >= hi for px in sides.get("ask", (0, []))[1]), (p, sides))
 
     def test_a_resting_order_past_the_surface_is_amended_to_it(self):
         """diff_orders keeps a rung MORE aggressive than desired only on a series
