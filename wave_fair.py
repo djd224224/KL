@@ -145,6 +145,17 @@ STALE_MIN = 45
 # WEEKDAYS (FX and metals trading; see the docstring)
 WEEKDAY_VALID_MIN = 20       # one missed 15-min refresh and the fair stands aside
 WEEKDAY_CUTOFF_H = 12.0      # no fair (nothing rests) within this of a strike's measurement
+# OPEN-HOURS CUTOFF (Jack 2026-12-09: "pre-event cutoff shouldnt count when markets are shut.
+# crypto markets are always live so its different"). The WEEKDAY_CUTOFF_H window counts only hours the
+# market trades -- not the Fri 5 PM - Sun 5 PM ET shut the model's own trading_days skips -- and
+# runs in BOTH modes. A strike measured Sunday 19:50 ET (USD/JPY's 13DEC) is out from Friday
+# 07:50 ET: 9 h 10 m of Friday trading + 2 h 50 m after the reopen. The calendar 12 h had it out
+# only from the Sunday reopen, so the whole window held 2 h 50 m of trading; 4 of 299 events
+# had 8-9 shut hours inside their last 12 h. A strike measured inside the shut is out all
+# weekend (no trading hour left). The bot's FX NEAR SPOT 24 h counts the same hours
+# (incentive_mm.fx_event_hours_left); fx_event_fair.py the same. IMM_FX_CUTOFF_OPEN_HOURS=0 restores calendar hours,
+# weekday mode only.
+OPEN_HOURS_CUTOFF = os.environ.get("IMM_FX_CUTOFF_OPEN_HOURS", "1").strip() != "0"
 REFRESH_MIN = 18.0           # how old the fair gets: the 15-min pass + its run
 STALE_SD = 2.0               # margin_extra = this many sd of the fair's move over REFRESH_MIN
 WEEKEND_FLOOR, WEEKDAY_FLOOR = 2, 0   # c: what a ticker with no fair may still rest (0 = nothing)
@@ -608,6 +619,31 @@ def sigma(series: str, t_days: float) -> float:
     return math.sqrt(VOL_D[series] ** 2 * t_days + RELEASE_SD.get(series, 0.0) ** 2)
 
 
+def open_hours(a: datetime, b: datetime) -> float:
+    """Hours FX / metals trade from a to b: the calendar hours less every Friday 5 PM - Sunday
+    5 PM ET shut inside them (fx_shut_window's, DST-aware: _shut's hours); 0 when b is not after
+    a. A week per step, so a strike a month out costs five."""
+    if b <= a:
+        return 0.0
+    s = (b - a).total_seconds()
+    c, r, _shut_now = fx_shut_window(a)          # the latest close at or before a
+    while c < b:
+        s -= max(0.0, (min(r, b) - max(c, a)).total_seconds())
+        fri = (c.astimezone(ET) + timedelta(days=7)).date()
+        sun = fri + timedelta(days=2)
+        c = datetime(fri.year, fri.month, fri.day, 17, 0, tzinfo=ET).astimezone(timezone.utc)
+        r = datetime(sun.year, sun.month, sun.day, 17, 0, tzinfo=ET).astimezone(timezone.utc)
+    return s / 3600.0
+
+
+def cut_now(now: datetime, t: datetime, weekday: bool) -> bool:
+    """No fair: the measurement t is within WEEKDAY_CUTOFF_H of now -- open-market hours in either
+    mode (OPEN_HOURS_CUTOFF), else calendar hours on a weekday only."""
+    if OPEN_HOURS_CUTOFF:
+        return open_hours(now, t) < WEEKDAY_CUTOFF_H
+    return weekday and t - now < timedelta(hours=WEEKDAY_CUTOFF_H)
+
+
 def trading_days(t: datetime, t0: datetime = None, weekday_from: datetime = None) -> float:
     """Open-market days from the close t0 to t (Sun 5 PM - Fri 5 PM ET), + the Sunday-open gap.
     weekday_from (a moment while FX trades): from it instead, with the gap only if a reopen
@@ -638,7 +674,8 @@ def main(out_path: str, live_on: bool, now: datetime = None, list_markets=None) 
     """Weekend (FX and metals shut): the Friday close moved by the 24/7 sources, as since 11/13.
     Weekday (they trade; Jack 2026-11-14: "after-economic events can quote anytime not just when
     markets are shut, but need a fair value"): the same from now, with margin_extra, the
-    12-h cutoff, floor 0 and a 20-min life (the docstring)."""
+    12-h cutoff (open-market hours, either mode: OPEN_HOURS_CUTOFF), floor 0 and a 20-min life
+    (the docstring)."""
     if list_markets is None:
         sys.path.insert(0, KL)
         from kalshi_reads import kalshi_get_all   # noqa: E402
@@ -689,7 +726,7 @@ def main(out_path: str, live_on: bool, now: datetime = None, list_markets=None) 
                 skipped += 1
                 continue
             T = datetime.fromisoformat(m["close_time"].replace("Z", "+00:00"))
-            if weekday and T - now < timedelta(hours=WEEKDAY_CUTOFF_H):
+            if cut_now(now, T, weekday):
                 cut += 1                 # too close to its measurement: no fair, nothing rests
                 continue
             sig = sigma(s, trading_days(T, t0, weekday_from=now if weekday else None))
@@ -708,14 +745,17 @@ def main(out_path: str, live_on: bool, now: datetime = None, list_markets=None) 
            "close": close, "close_src": csrc, "spot": {k: round(v, 6) for k, v in spot.items()}, "live": live,
            "failed": failed, "vol_d": VOL_D, "release_sd": RELEASE_SD, "weekend_gap_days": WEEKEND_GAP_DAYS, "margin": MARGIN,
            "margin_extra": extra, "floor": WEEKDAY_FLOOR if weekday else WEEKEND_FLOOR,
-           "cutoff_h": WEEKDAY_CUTOFF_H if weekday else None,
+           "cutoff_h": WEEKDAY_CUTOFF_H if weekday or OPEN_HOURS_CUTOFF else None,
+           "cutoff_open_hours": OPEN_HOURS_CUTOFF,
            "valid_until": z(valid), "fair": fair}
     _write(out_path, doc)
     moves = ", ".join(f"{s.replace('KX', '').replace('EVENT', '')} {100 * (v['ratio'] - 1):+.2f}%"
                       + (" (last good)" if v.get("from_prev") else "") for s, v in live.items())
     ex = sorted(extra.values())
     print(f"{doc['mode']}: wrote {len(fair)} fairs ({skipped} skipped"
-          + (f", {cut} within {WEEKDAY_CUTOFF_H:g} h of their measurement: nothing rests" if weekday else "")
+          + (f", {cut} within {WEEKDAY_CUTOFF_H:g} "
+             + ("open-market " if OPEN_HOURS_CUTOFF else "") + "h of their measurement: nothing rests"
+             if weekday or OPEN_HOURS_CUTOFF else "")
           + f") valid to {doc['valid_until']}, close {doc['close_at']}"
           + (f", staleness margin median {ex[len(ex) // 2]:.1f}c max {ex[-1]:.1f}c" if ex else "")
           + (f"; 24/7 moves since Fri close: {moves}" if live else "; Friday close only")

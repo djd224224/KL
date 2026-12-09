@@ -3022,7 +3022,7 @@ GUARD_WHY = {
     "league_live": "a live game",
     "manual_yield": "a manual standoff",
     "crypto_event_fair": "the bot's crypto fair stands it aside (stale spot, jump hold, stopped, or the book fights the fair)",
-    "fx_event_fair": "the bot's FX fair stands it aside (stale source, jump hold, no kept close, within 12 h of its measurement, or within 2% of spot in its last 24 h)",
+    "fx_event_fair": "the bot's FX fair stands it aside (stale source, jump hold, no kept close, within 12 open-market hours of its measurement, or within 2% of spot in its last 24 open-market hours)",
 }
 
 

@@ -27,6 +27,7 @@ MODES (as wave_fair.py):
            CUTOFF_H (12 h) of a strike's measurement (the release it settles one minute after
            outweighs the model's vol-error allowance inside that); floor 0 (no fair = nothing
            rests); and a requote term in the margin (below).
+  both     the CUTOFF_H counts open-market hours only, weekend or not (OPEN_HOURS_CUTOFF).
 THE MARGIN (c) per strike: the 2c base, every series (Jack 2026-11-14: "tighten to 2c"; copper,
 6c until that evening: "make copper and all metals/fx at the 2c margin")
 + 100 x VOL_ERR x phi(z)|z| (how far the fair moves under a 25% vol error, as the tune's), and
@@ -112,6 +113,17 @@ ABOVE_STRIKE_TYPES = ("greater", "greater_or_equal")
 MARGIN = {s: 2.0 for s in SERIES}        # copper too since 11/14 evening (was 6c)
 WEEKEND_GAP_DAYS = 0.5
 CUTOFF_H = 12.0
+# OPEN-HOURS CUTOFF (Jack 2026-12-09: "pre-event cutoff shouldnt count when markets are shut.
+# crypto markets are always live so its different"). The CUTOFF_H window counts only hours the
+# market trades -- not the Fri 5 PM - Sun 5 PM ET shut the model's own trading_days skips -- and
+# runs in BOTH modes. A strike measured Sunday 19:50 ET (USD/JPY's 13DEC) is out from Friday
+# 07:50 ET: 9 h 10 m of Friday trading + 2 h 50 m after the reopen. The calendar 12 h had it out
+# only from the Sunday reopen, so the whole window held 2 h 50 m of trading; 4 of 299 events
+# had 8-9 shut hours inside their last 12 h. A strike measured inside the shut is out all
+# weekend (no trading hour left). The bot's FX NEAR SPOT 24 h counts the same hours
+# (incentive_mm.fx_event_hours_left). IMM_FX_CUTOFF_OPEN_HOURS=0 restores calendar hours,
+# weekday mode only.
+OPEN_HOURS_CUTOFF = os.environ.get("IMM_FX_CUTOFF_OPEN_HOURS", "1").strip() != "0"
 WEEKEND_FLOOR, WEEKDAY_FLOOR = 2, 0
 # the live fair's own
 KRAKEN_KEYS = {"AUDUSD": ("AUDUSD", "ZAUDZUSD"), "USDCAD": ("USDCAD", "ZUSDZCAD")}
@@ -237,6 +249,31 @@ def _shut(x: datetime) -> bool:
     lo = x.astimezone(ET)
     wd, h = lo.weekday(), lo.hour
     return wd == 5 or (wd == 4 and h >= 17) or (wd == 6 and h < 17)
+
+
+def open_hours(a: datetime, b: datetime) -> float:
+    """Hours FX / metals trade from a to b: the calendar hours less every Friday 5 PM - Sunday
+    5 PM ET shut inside them (fx_shut_window's, DST-aware: _shut's hours); 0 when b is not after
+    a. A week per step, so a strike a month out costs five."""
+    if b <= a:
+        return 0.0
+    s = (b - a).total_seconds()
+    c, r, _shut_now = fx_shut_window(a)          # the latest close at or before a
+    while c < b:
+        s -= max(0.0, (min(r, b) - max(c, a)).total_seconds())
+        fri = (c.astimezone(ET) + timedelta(days=7)).date()
+        sun = fri + timedelta(days=2)
+        c = datetime(fri.year, fri.month, fri.day, 17, 0, tzinfo=ET).astimezone(timezone.utc)
+        r = datetime(sun.year, sun.month, sun.day, 17, 0, tzinfo=ET).astimezone(timezone.utc)
+    return s / 3600.0
+
+
+def hours_to_measurement(now: datetime, t: datetime) -> float:
+    """The hours a pre-event window counts from now to the measurement t: open-market hours
+    (OPEN_HOURS_CUTOFF), else calendar hours."""
+    if OPEN_HOURS_CUTOFF:
+        return open_hours(now, t)
+    return (t - now).total_seconds() / 3600.0
 
 
 def trading_days(t: datetime, t0: datetime, weekday_from: Optional[datetime] = None) -> float:
@@ -402,7 +439,6 @@ class FxEventWatch:
                       "spot": (float(c) * md["mid"] / float(r)) if not e else None,
                       "hold_until": self.hold_until.get(s), "err": e}
         mk: Dict[str, dict] = {}
-        cut = now + timedelta(hours=CUTOFF_H)
         for m in self.markets:
             t = str(m.get("ticker") or "")
             s = t.split("-")[0]
@@ -419,8 +455,9 @@ class FxEventWatch:
             if T <= now:
                 mk[t] = {"series": s, "err": "measured"}
                 continue
-            if weekday and T < cut:
-                mk[t] = {"series": s, "err": f"within {CUTOFF_H:g} h of its measurement", "cut": True}
+            if (weekday or OPEN_HOURS_CUTOFF) and hours_to_measurement(now, T) < CUTOFF_H:
+                mk[t] = {"series": s, "err": f"within {CUTOFF_H:g} h of its measurement"
+                         + (" (open-market hours)" if OPEN_HOURS_CUTOFF else ""), "cut": True}
                 continue
             try:
                 td = trading_days(T, t0, weekday_from=now if weekday else None)
@@ -439,7 +476,8 @@ class FxEventWatch:
             "model": {"edge_c": EDGE_C, "vol_err": VOL_ERR, "requote_min": REQUOTE_MIN, "requote_sd": REQUOTE_SD,
                       "max_spread": MAX_SPREAD, "vol_d": VOL_D, "release_sd": RELEASE_SD,
                       "jump_sd": JUMP_SD, "jump_window_s": JUMP_WINDOW_SECS, "jump_hold_s": JUMP_HOLD_SECS,
-                      "cutoff_h": CUTOFF_H, "floor": WEEKDAY_FLOOR if weekday else WEEKEND_FLOOR},
+                      "cutoff_h": CUTOFF_H, "cutoff_open_hours": OPEN_HOURS_CUTOFF,
+                      "floor": WEEKDAY_FLOOR if weekday else WEEKEND_FLOOR},
         }
         return self.snap
 

@@ -218,7 +218,39 @@ class WeekdayFairTests(unittest.TestCase):
         doc = self.run_main(now)
         self.assertEqual((doc["mode"], doc["floor"], doc["margin_extra"]), ("weekend", 2, {}))
         self.assertEqual(doc["valid_until"], "2026-11-14T12:45:00Z")
+        # the cutoff counts open-market hours (Jack 2026-12-09): measured Saturday 18:00Z, inside
+        # the shut, SOON-T has none left -- cut; MON-T (16.5 open hours) is priced
+        self.assertNotIn("KXGOLDEVENT-SOON-T", doc["fair"])
+        self.assertIn("KXGOLDEVENT-MON-T", doc["fair"])
+        self.assertEqual((doc["cutoff_h"], doc["cutoff_open_hours"]), (12.0, True))
+        saved = wf.OPEN_HOURS_CUTOFF
+        wf.OPEN_HOURS_CUTOFF = False                                 # IMM_FX_CUTOFF_OPEN_HOURS=0
+        try:
+            doc = self.run_main(now)
+        finally:
+            wf.OPEN_HOURS_CUTOFF = saved
         self.assertIn("KXGOLDEVENT-SOON-T", doc["fair"])             # no weekday cutoff on a weekend
+        self.assertEqual((doc["cutoff_h"], doc["cutoff_open_hours"]), (None, False))
+
+    def test_the_cutoff_counts_open_market_hours(self):
+        """Jack 2026-12-09: "pre-event cutoff shouldnt count when markets are shut. crypto markets
+        are always live so its different"."""
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("America/New_York")
+        E = lambda *a: datetime(*a, tzinfo=et).astimezone(timezone.utc)     # noqa: E731
+        sun = E(2026, 12, 13, 19, 50)                                # USDJPY 13DEC's measurement
+        self.assertTrue(wf.cut_now(E(2026, 12, 11, 12), sun, True))      # Fri noon: 7.8 open h
+        self.assertFalse(wf.cut_now(E(2026, 12, 11, 7), sun, True))      # Fri 07:00: 12.8
+        self.assertTrue(wf.cut_now(E(2026, 12, 12, 12), sun, False))     # Saturday: 2.8
+        self.assertFalse(wf.cut_now(E(2026, 12, 12, 12), E(2026, 12, 14, 10), False))   # Monday 10:00: 17
+        saved = wf.OPEN_HOURS_CUTOFF
+        wf.OPEN_HOURS_CUTOFF = False                                 # calendar hours, weekdays only
+        try:
+            self.assertFalse(wf.cut_now(E(2026, 12, 11, 12), sun, True))
+            self.assertFalse(wf.cut_now(E(2026, 12, 12, 12), sun, False))
+            self.assertTrue(wf.cut_now(E(2026, 12, 13, 17), sun, True))
+        finally:
+            wf.OPEN_HOURS_CUTOFF = saved
 
     def test_a_weekday_without_live_prices_writes_nothing(self):
         rc = wf.main(self.out, False, now=U(2026, 11, 18, 15), list_markets=self.markets(U(2026, 11, 18, 15)))

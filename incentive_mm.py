@@ -19827,7 +19827,7 @@ _CONFIG_CODE_KNOBS = (
     "CRYPTO_EVENT_NEAR_PCT", "CRYPTO_EVENT_NEAR_HOURS",
     # crypto open family near-spot holdout: touch markets at any time (2026-12-09)
     "CRYPTO_TOUCH_NEAR", "CRYPTO_TOUCH_NEAR_HOURS", "CRYPTO_OPEN_FAIR", "CRYPTO_OPEN_FAIR_TOL_CENTS",
-    "CRYPTO_OPEN_FAIR_SIGMA",
+    "CRYPTO_OPEN_FAIR_SIGMA", "CRYPTO_OPEN_FAIR_SAFE_SIDE",
     # FX NEAR SPOT: the 2% / 24 h holdout on the FX event fair's strikes (2026-12-09)
     "FX_EVENT_NEAR_PCT", "FX_EVENT_NEAR_HOURS",
     # upcoming programs (2026-11-12)
@@ -26941,7 +26941,22 @@ CRYPTO_TOUCH_NEAR_HOURS = _env_float("IMM_CRYPTO_TOUCH_NEAR_HOURS", 0.0)
 #   at 21:20Z 12/09 BTC's shrunk sigma read 2.70%/day, its raw 4.09%, its realized 10-day sd
 #   6.55% (30-day 4.17%; BTC $82.6k 60 days before, $47.3k at the 12/08 close). "shrunk" and
 #   "raw" pick one. The *EVENT ladders keep the shrunk sigma.
+#   SAFE SIDE (Jack 2026-12-09, of the two markets standing aside on a book cheaper than the fair:
+#   "can still quote the safe side right?"): a book whose ASK sits under p_lo - the tolerance (YES
+#   offered cheaper than the read's lowest price) no longer stands the market aside. The family's
+#   one side -- the YES ask -- still rests, at p_hi + the tolerance or more: over the book's ask,
+#   so it never takes, and a sale there is over every price both the book and the read put on
+#   YES. A book whose BID sits over p_hi + the tolerance still stands it aside: there the ask
+#   would sit under the book's bid, the side the book says is under-priced (the 12/09 sales).
+#   At 22:53Z 12/09: KXBTCHIT60K-26DEC31 (book 16x23, band 27.7-39.5c) rests its asks at 42c,
+#   KXBTCPRICE-40000-27JUN30 (book 62x64, band 72.6-80.3c) at 83c -- 19c over each book's best
+#   ask, so they earn about nothing until the book comes back (MODELLED; the reward estimate
+#   scores an ask that far back near 0). Replayed over 11/13-12/09: the 9 fills the gate stood
+#   aside as ask-side fights all sold under the fair (69-93c against fairs of 79-98c), so the
+#   floor blocks every one: 0 of the 34 fills come back. The inputs carry safe_side="ask" and the
+#   book. IMM_CRYPTO_OPEN_FAIR_SAFE_SIDE=0 stands an ask-side fight aside again.
 CRYPTO_OPEN_FAIR = os.environ.get("IMM_CRYPTO_OPEN_FAIR", "1").strip() != "0"
+CRYPTO_OPEN_FAIR_SAFE_SIDE = os.environ.get("IMM_CRYPTO_OPEN_FAIR_SAFE_SIDE", "1").strip() != "0"
 CRYPTO_OPEN_FAIR_TOL_CENTS = max(0, _env_int("IMM_CRYPTO_OPEN_FAIR_TOL_CENTS", 2))
 CRYPTO_OPEN_FAIR_SIGMA = (os.environ.get("IMM_CRYPTO_OPEN_FAIR_SIGMA", "max").strip().lower()
                           if os.environ.get("IMM_CRYPTO_OPEN_FAIR_SIGMA", "max").strip().lower()
@@ -27348,7 +27363,8 @@ def crypto_open_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     """CRYPTO OPEN FAIR: ('', inputs, (bid_cap, ask_floor)) when a crypto open family market may
     quote -- bids at most bid_cap, asks at least ask_floor, None = that side not at all -- else
     (why, guard-skip inputs, None). Fails CLOSED: no read, a market the read does not price, a
-    stale spot, a jump hold, a book fighting the band, no side left."""
+    stale spot, a jump hold, a book whose bid fights the band (an ask-side fight keeps the asks
+    over the band: SAFE SIDE), no side left."""
     snap = _crypto_event_state.get("snap")
     if snap is None:
         return "no crypto fair read yet", {"reason": "no_read"}, None
@@ -27379,19 +27395,27 @@ def crypto_open_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
               "kind": e.get("kind"), "spot": e.get("spot"), "sigma": e.get("sigma"),
               "t_days": e.get("t_days"), "tol": tol}
     bid_bad, ask_bad = fair_gate_breach(ext_bid, ext_ask, lo_c, tol, hi_c)
+    fights = ""
     if bid_bad or ask_bad:
-        return (f"book {ext_bid}x{ext_ask} vs fair {fair:.1f}c (band {lo_c:.1f}-{hi_c:.1f}, "
-                f"tol {tol}c, {'bid' if bid_bad else 'ask'} side; {e.get('kind')}, spot "
-                f"{e.get('spot')})",
-                dict(inputs, reason="band", bid_bad=bid_bad, ask_bad=ask_bad), None)
+        fights = (f"book {ext_bid}x{ext_ask} vs fair {fair:.1f}c (band {lo_c:.1f}-{hi_c:.1f}, "
+                  f"tol {tol}c, {'bid' if bid_bad else 'ask'} side; {e.get('kind')}, spot "
+                  f"{e.get('spot')})")
+        # SAFE SIDE (Jack 2026-12-09): a book only cheaper than the band keeps the asks over it
+        if bid_bad or not CRYPTO_OPEN_FAIR_SAFE_SIDE:
+            return fights, dict(inputs, reason="band", bid_bad=bid_bad, ask_bad=ask_bad), None
     bid_cap = int(math.floor(lo_c - tol + 1e-9))
     ask_floor = int(math.ceil(hi_c + tol - 1e-9))
-    caps = (bid_cap if bid_cap >= 1 else None, ask_floor if ask_floor <= 99 else None)
+    caps = (bid_cap if bid_cap >= 1 and not ask_bad else None,
+            ask_floor if ask_floor <= 99 else None)
     if caps[1] is None:
         # NO SIDE ONLY: the family rests asks alone, so no ask left is no side left
-        return (f"no ask {tol}c over the band {lo_c:.1f}-{hi_c:.1f}c at 99c or under",
+        return (f"no ask {tol}c over the band {lo_c:.1f}-{hi_c:.1f}c at 99c or under"
+                + (f" ({fights})" if fights else ""),
                 dict(inputs, reason="decided"), None)
-    return "", dict(inputs, bid_cap=caps[0], ask_floor=caps[1]), caps
+    out = dict(inputs, bid_cap=caps[0], ask_floor=caps[1])
+    if ask_bad:
+        out.update(safe_side="ask", touch=[ext_bid, ext_ask], fights=fights)
+    return "", out, caps
 
 
 def crypto_event_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
@@ -27528,9 +27552,10 @@ def crypto_event_fair_c(ticker: str, now_ts: float) -> Optional[float]:
 # with each strike's margin and limits:
 #   STAND ASIDE (cancel, fail closed): no read; a series with no kept close or no source
 #     price; a source read older than FX_EVENT_TTL_SECS; a series in its jump hold (its source
-#     moved > 0.35 daily sigma inside 5 min: 5 min out); a weekday strike within 12 h of its
-#     measurement (the release it settles one minute after); a strike within 2% of its source
-#     price in its last 24 h (FX NEAR SPOT, 2026-12-09); a strike the model does not price;
+#     moved > 0.35 daily sigma inside 5 min: 5 min out); a strike within 12 open-market hours of
+#     its measurement, weekend or not (the release it settles one minute after; the Fri 5 PM -
+#     Sun 5 PM ET shut not counted, 2026-12-09); a strike within 2% of its source price in its
+#     last 24 open-market hours (FX NEAR SPOT, 2026-12-09); a strike the model does not price;
 #     no side left.
 #   LIMITS: bids at most bid_max, asks at least ask_min -- fair -/+ fx_event_fair.EDGE_C (0c since
 #     2026-11-18, Jack: "also 1c of edge is enough", then "0c edge is ok": a bid at or under the
@@ -27560,9 +27585,12 @@ FX_EVENT_SERIES = frozenset(s_.strip().upper() for s_ in os.environ.get(
 #   of its series' live source price stands aside -- both sides cancelled, every cycle, listed on
 #   a wave or not, the fx_event_fair guard -- while its measurement (the read's close_ts, the
 #   minute it settles on) is FX_EVENT_NEAR_HOURS (24) or fewer hours away; further out, no
-#   holdout. It quotes again once the price moves 2% away. On weekdays the fair's 12 h cutoff
-#   (fx_event_fair.CUTOFF_H) already stands every strike aside in its last 12 h, so this adds hours
-#   12-24; on a weekend (no cutoff) it is the whole last 24 h. A measurement time it cannot read
+#   holdout. It quotes again once the price moves 2% away. Both windows count OPEN-MARKET hours
+#   (Jack 2026-12-09: "pre-event cutoff shouldnt count when markets are shut. crypto markets are
+#   always live so its different"; fx_event_fair.OPEN_HOURS_CUTOFF): the fair's 12 h cutoff
+#   (fx_event_fair.CUTOFF_H) stands every strike aside in its last 12 trading hours, weekend or
+#   not, so this adds trading hours 12-24 -- for a Monday 09:30 ET measurement, from Friday 09:30
+#   ET. The crypto ladders keep calendar hours. A measurement time it cannot read
 #   keeps the holdout, and so does a price or strike it cannot read inside the window (fails
 #   closed). The source price is live: fx_event_fair re-reads it every FX_EVENT_REFRESH_SECS (15 s)
 #   and the gate fails closed past FX_EVENT_TTL_SECS.
@@ -27585,12 +27613,31 @@ def fx_event_series(series: str) -> bool:
 
 
 def fx_event_hours_left(e: dict, now_ts: float) -> Optional[float]:
-    """Hours from now to the FX event read `e`'s measurement (close_ts), None when unread."""
+    """Hours from now to the FX event read `e`'s measurement (close_ts) as the pre-event windows
+    count them -- open-market hours, the Fri 5 PM - Sun 5 PM ET shut left out
+    (fx_event_fair.OPEN_HOURS_CUTOFF; Jack 2026-12-09: "pre-event cutoff shouldnt count when
+    markets are shut") -- None when unread."""
     try:
-        h = (float(e.get("close_ts")) - float(now_ts)) / 3600.0
+        t_ts, n_ts = float(e.get("close_ts")), float(now_ts)
     except (TypeError, ValueError):
         return None
-    return h if math.isfinite(h) else None
+    if not (math.isfinite(t_ts) and math.isfinite(n_ts)):
+        return None
+    try:
+        import fx_event_fair as _fxf
+        return _fxf.hours_to_measurement(datetime.fromtimestamp(n_ts, timezone.utc),
+                                         datetime.fromtimestamp(t_ts, timezone.utc))
+    except Exception:  # noqa: BLE001 -- calendar hours: never fewer than the open ones (holds longer)
+        return (t_ts - n_ts) / 3600.0
+
+
+def fx_event_hours_unit() -> str:
+    """How fx_event_hours_left counts: "open-market h" (fx_event_fair.OPEN_HOURS_CUTOFF) or "h"."""
+    try:
+        import fx_event_fair as _fxf
+        return "open-market h" if _fxf.OPEN_HOURS_CUTOFF else "h"
+    except Exception:  # noqa: BLE001
+        return "h"
 
 
 def _fx_num(v) -> str:
@@ -27649,7 +27696,7 @@ def fx_event_gate(ticker: str, now_ts: float
         return (f"{e.get('series')} strike {_fx_num(e.get('strike'))} within "
                 f"{100 * FX_EVENT_NEAR_PCT:g}% of spot {_fx_num(e.get('spot'))} "
                 f"({100 * near:.1f}% away), its measurement "
-                + (f"{h:.1f} h out" if h is not None else "time unread"),
+                + (f"{h:.1f} {fx_event_hours_unit()} out" if h is not None else "time unread"),
                 {"reason": "near_spot", "dist_pct": round(100 * near, 2), "spot": e.get("spot"),
                  "strike": e.get("strike"), "near_pct": 100 * FX_EVENT_NEAR_PCT,
                  "hours_left": None if h is None else round(h, 2),
@@ -51199,6 +51246,7 @@ class IncentiveMarketMaker:
                 out = []        # CRYPTO TOUCH NEAR SPOT: nothing rests while it stands aside
             if crypto_open_fair_series(meta.series):
                 # CRYPTO OPEN FAIR: nothing while it stands aside, else the asks over the band
+                # (SAFE SIDE: on a book only cheaper than the band too)
                 _ow, _oi, _oc = crypto_open_fair_gate(meta.ticker, _now.timestamp(), eb, ea)
                 out = [] if (_ow or _oc is None) else mort_cap_quotes(out, *_oc)
             if index_touch_series(meta.series):
@@ -54517,7 +54565,8 @@ class IncentiveMarketMaker:
 
             # CRYPTO OPEN FAIR (Jack 2026-12-09, see CRYPTO_OPEN_FAIR): a crypto open family
             # market quotes only off its model fair -- stand aside (cancel) with no fair, a
-            # stale spot, a jump hold or a book fighting the band; otherwise every ask stays
+            # stale spot, a jump hold or a book whose bid fights the band; otherwise (a book
+            # only cheaper than the band too: SAFE SIDE) every ask stays
             # CRYPTO_OPEN_FAIR_TOL_CENTS over the band (asks >= p_hi + tol)
             cof_caps: Optional[Tuple[Optional[int], Optional[int]]] = None
             if crypto_open_fair_series(meta.series):
@@ -54535,8 +54584,8 @@ class IncentiveMarketMaker:
 
             # FX EVENT GATE (Jack 2026-11-14, see FX_EVENT_FAIR): stand aside (cancel)
             # without a fresh source price or kept close, in a series' jump hold, on a
-            # weekday strike within 12 h of its measurement, on a strike within 2% of its
-            # source price in its last 24 h (FX NEAR SPOT), or on a strike the model does
+            # strike within 12 open-market hours of its measurement, on a strike within 2% of
+            # its source price in its last 24 open-market hours (FX NEAR SPOT), or on a strike the model does
             # not price; otherwise every rung below stays inside the live limits.
             fev_caps: Optional[Tuple[Optional[int], Optional[int]]] = None
             if fx_event_series(meta.series):
@@ -59496,7 +59545,9 @@ class IncentiveMarketMaker:
                         if last != key:
                             log(f"{self.tag} fx-event fair ({snap.get('mode')}, close {snap.get('close_at')}): "
                                 f"{n_ok}/{len(ents)} strikes priced"
-                                + (f", {n_cut} within 12 h of their measurement" if n_cut else "")
+                                + (f", {n_cut} within 12 "
+                                   + ("open-market " if (snap.get("model") or {}).get("cutoff_open_hours") else "")
+                                   + "h of their measurement" if n_cut else "")
                                 + "; " + ", ".join(f"{s_.replace('KX', '').replace('EVENT', '')} "
                                                    f"{v.get('spot') or 0:,.5g}" for s_, v in sorted(ser.items())
                                                    if v.get("spot"))

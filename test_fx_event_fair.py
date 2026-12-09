@@ -42,12 +42,43 @@ class Constants(unittest.TestCase):
         self.assertEqual(set(wf.MARGIN), set(fx.MARGIN))
         self.assertEqual(set(wf.CLOSE), set(fx.SERIES))
         self.assertEqual(wf.WEEKEND_GAP_DAYS, fx.WEEKEND_GAP_DAYS)
+        self.assertEqual(wf.OPEN_HOURS_CUTOFF, fx.OPEN_HOURS_CUTOFF)
         for k, v in (("WEEKDAY_CUTOFF_H", fx.CUTOFF_H), ("WEEKEND_FLOOR", fx.WEEKEND_FLOOR),
                      ("WEEKDAY_FLOOR", fx.WEEKDAY_FLOOR)):
             if hasattr(wf, k):                   # wave_fair's weekday mode (11/14)
                 self.assertEqual(getattr(wf, k), v, k)
         if hasattr(wf, "WEEKDAY_CUTOFF_H"):      # that version carries copper's 2c too (11/14 evening)
             self.assertEqual(wf.MARGIN, fx.MARGIN)
+
+
+class OpenHours(unittest.TestCase):
+    """Jack 2026-12-09: "pre-event cutoff shouldnt count when markets are shut. crypto markets are
+    always live so its different" -- the 12 h cutoff counts FX's open hours, in both modes."""
+
+    def test_the_table(self):
+        spec = importlib.util.spec_from_file_location("wf_oh", os.path.join(HERE, "wave_fair.py"))
+        wf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wf)
+        E = lambda *a: datetime(*a, tzinfo=fx.ET).astimezone(timezone.utc)    # noqa: E731
+        for a, b, h in (
+                (E(2026, 12, 11, 12), E(2026, 12, 13, 19, 50), 5 + 2 + 50 / 60),   # Fri noon -> USDJPY 13DEC
+                (E(2026, 12, 11, 7, 50), E(2026, 12, 13, 19, 50), 12.0),           # ...its cut, from Friday 07:50
+                (E(2026, 12, 12, 12), E(2026, 12, 13, 19, 50), 2 + 50 / 60),       # Saturday: the reopen on
+                (E(2026, 12, 11, 9, 30), E(2026, 12, 14, 9, 30), 24.0),            # Fri -> Mon: one day
+                (E(2026, 12, 9, 10), E(2026, 12, 9, 15), 5.0),                     # a weekday: calendar
+                (E(2026, 10, 30, 12), E(2026, 11, 2, 12), 24.0),                   # the 11/01 fall-back's 49 h shut
+                (E(2026, 12, 12, 1), E(2026, 12, 12, 20), 0.0),                    # inside the shut
+                (E(2026, 12, 9, 15), E(2026, 12, 9, 10), 0.0),                     # b before a
+                (E(2026, 12, 7, 9), E(2026, 12, 21, 9), 14 * 24 - 2 * 48)):        # two weekends
+            self.assertAlmostEqual(fx.open_hours(a, b), h, places=9, msg=(a, b))
+            self.assertAlmostEqual(wf.open_hours(a, b), h, places=9, msg=(a, b))
+
+    def test_hours_to_measurement_and_the_switch(self):
+        E = lambda *a: datetime(*a, tzinfo=fx.ET).astimezone(timezone.utc)    # noqa: E731
+        a, b = E(2026, 12, 11, 12), E(2026, 12, 13, 19, 50)
+        self.assertAlmostEqual(fx.hours_to_measurement(a, b), 5 + 2 + 50 / 60)
+        with mock.patch.object(fx, "OPEN_HOURS_CUTOFF", False):        # IMM_FX_CUTOFF_OPEN_HOURS=0
+            self.assertAlmostEqual(fx.hours_to_measurement(a, b), 55 + 50 / 60)
 
 
 class MeasuredVol(unittest.TestCase):
@@ -200,8 +231,38 @@ class Watch(unittest.TestCase):
         self.assertLess(e["margin"], 2.1)                         # near the money: ~the 2c base
         self.assertEqual((e["bid_max"], e["ask_min"]), (int(math.floor(100 * p - e["margin"])),
                                                         int(math.ceil(100 * p + e["margin"]))))
-        self.assertIn("p", snap["markets"]["KXGOLDEVENT-18NOV262000-T388000"])   # no cutoff on a weekend
+        self.assertIn("p", snap["markets"]["KXGOLDEVENT-18NOV262000-T388000"])   # 70 open-market h out
         self.assertIn("not an 'above' strike", snap["markets"]["KXGOLDEVENT-23NOV261500-B388000"]["err"])
+
+    def test_the_cutoff_counts_open_market_hours(self):
+        """Jack 2026-12-09: "pre-event cutoff shouldnt count when markets are shut". A strike
+        measured Sunday 19:50 ET (USD/JPY's 13DEC shape): out from Friday 07:50 ET, all weekend."""
+        t = "KXGOLDEVENT-22NOV261950-T388000"
+        self.mk.append(market(t, 3888.0, U(2026, 11, 23, 0, 50)))          # Sun 11/22 19:50 ET
+        # Friday noon ET (weekday): 5 + 2.83 = 7.8 open hours, 55.8 calendar -> cut
+        e = self.watch().refresh(U(2026, 11, 20, 17).timestamp())["markets"][t]
+        self.assertTrue(e.get("cut"))
+        self.assertEqual(e["err"], "within 12 h of its measurement (open-market hours)")
+        # Friday 07:00 ET: 12.8 open hours -> priced
+        self.assertIn("p", self.watch().refresh(U(2026, 11, 20, 12).timestamp())["markets"][t])
+        # Saturday 11/14 (weekend mode, the 11/13 close): a strike measured Sunday 11/15 19:50 ET
+        # has 2.8 open hours left -> cut too (no weekend exemption)
+        w = "KXGOLDEVENT-15NOV261950-T388000"
+        self.mk.append(market(w, 3888.0, U(2026, 11, 16, 0, 50)))
+        snap = self.watch().refresh(U(2026, 11, 14, 12).timestamp())
+        self.assertEqual(snap["mode"], "weekend")
+        self.assertTrue(snap["markets"][w].get("cut"))
+        self.assertIn("p", snap["markets"]["KXGOLDEVENT-18NOV262000-T388000"])
+        self.assertTrue(snap["model"]["cutoff_open_hours"])
+        # IMM_FX_CUTOFF_OPEN_HOURS=0: calendar hours on weekdays, none on a weekend -- as before
+        with mock.patch.object(fx, "OPEN_HOURS_CUTOFF", False):
+            self.assertIn("p", self.watch().refresh(U(2026, 11, 20, 17).timestamp())["markets"][t])
+            snap = self.watch().refresh(U(2026, 11, 14, 12).timestamp())
+            self.assertIn("p", snap["markets"][w])
+            self.assertFalse(snap["model"]["cutoff_open_hours"])
+            e = self.watch().refresh(U(2026, 11, 15, 23).timestamp())["markets"][w]   # Sun 18:00 ET
+            self.assertTrue(e.get("cut"))
+            self.assertEqual(e["err"], "within 12 h of its measurement")
 
     @mock.patch.object(fx, "EDGE_C", None)         # the requote term is the 11/14 margin's
     def test_a_weekday_read_cuts_near_measurement_and_widens(self):

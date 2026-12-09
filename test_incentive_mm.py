@@ -57289,7 +57289,9 @@ class TestCryptoOpenFair(unittest.TestCase):
         why, inp, caps = self.gate(t, 36, 40)                 # over it: the book knows something
         self.assertEqual((inp["reason"], inp["bid_bad"], caps), ("band", True, None))
         self.assertIn("book 36x40 vs fair 30.0c (band 28.0-33.0, tol 2c, bid side", why)
-        self.assertEqual(self.gate(t, 20, 25)[1]["reason"], "band")   # an ask under p_lo - tol
+        self.assertEqual(self.gate(t, 20, 25)[2], (None, 35))   # an ask under p_lo - tol: SAFE SIDE
+        with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_SAFE_SIDE", False):
+            self.assertEqual(self.gate(t, 20, 25)[1]["reason"], "band")
         with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_TOL_CENTS", 0):
             self.assertEqual(self.gate(t, 25, 31)[2], (28, 33))
         # an ask floor past 99c: no ask left, and the family rests asks alone
@@ -57319,6 +57321,49 @@ class TestCryptoOpenFair(unittest.TestCase):
         why, inp, caps = self.gate(t, 45, 46)
         self.assertEqual((inp["reason"], inp["bid_bad"], caps), ("band", True, None))
         self.assertIn("book 45x46 vs fair 10.8c", why)
+
+    def test_safe_side_a_book_cheaper_than_the_band_keeps_the_asks(self):
+        """SAFE SIDE (Jack 2026-12-09, of KXBTCHIT60K and KXBTCPRICE-40000-27JUN30 standing aside
+        on books cheaper than their fairs: "can still quote the safe side right?"): an ask-side
+        fight keeps the family's one side, its YES asks at p_hi + 2c or more -- over the book's
+        ask, so it never takes; a bid-side fight still stands aside."""
+        self.assertIn("CRYPTO_OPEN_FAIR_SAFE_SIDE", imm._CONFIG_CODE_KNOBS)
+        if os.environ.get("IMM_CRYPTO_OPEN_FAIR_SAFE_SIDE") is None:
+            self.assertTrue(imm.CRYPTO_OPEN_FAIR_SAFE_SIDE)
+        # the two at 22:53Z 12/09: the asks at 42c and 83c, the bid side out
+        for t, kind, p, lo, hi, book, floor in (
+                ("KXBTCHIT60K-26DEC31-60000", "touch_min", 0.336, 0.277, 0.395, (16, 23), 42),
+                ("KXBTCPRICE-40000-27JUN30", "touch_min", 0.765, 0.726, 0.803, (62, 64), 83)):
+            self._snap({t: {"kind": kind, "p": p, "p_lo": lo, "p_hi": hi}})
+            why, inp, caps = self.gate(t, *book)
+            self.assertEqual((why, caps), ("", (None, floor)), t)
+            self.assertEqual((inp["safe_side"], inp["touch"], inp["ask_floor"]), ("ask", list(book), floor))
+            self.assertIn(f"book {book[0]}x{book[1]} vs fair", inp["fights"])
+            self.assertIn("ask side", inp["fights"])
+            self.assertGreater(floor, book[1])                     # over the book's ask: never takes
+            q = [imm.Quote(t, "ask", book[1], 100), imm.Quote(t, "bid", book[0], 100)]
+            self.assertEqual([(x.book_side, x.price_cents) for x in imm.mort_cap_quotes(q, *caps)],
+                             [("ask", floor)])                     # a bid, were one built, goes
+            with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_SAFE_SIDE", False):
+                why, inp, caps = self.gate(t, *book)
+                self.assertEqual((inp["reason"], inp["ask_bad"], caps), ("band", True, None))
+                self.assertIn("ask side", why)
+        # a bid-side fight: the asks would sit under the book's bid -- out, as before
+        t = "KXBTCHIT60K-26DEC31-60000"
+        self._snap({t: {"kind": "touch_min", "p": 0.336, "p_lo": 0.277, "p_hi": 0.395}})
+        why, inp, caps = self.gate(t, 45, 48)
+        self.assertEqual((inp["reason"], inp["bid_bad"], caps), ("band", True, None))
+        self.assertNotIn("safe_side", inp)
+        # no book: no fight, no safe_side note
+        why, inp, caps = self.gate(t)
+        self.assertEqual((why, caps), ("", (25, 42)))
+        self.assertNotIn("safe_side", inp)
+        # an ask-side fight with the floor past 99c: no ask left -- decided, the fight named
+        self._snap({t: {"kind": "touch_min", "p": 0.97, "p_lo": 0.95, "p_hi": 0.975}})
+        why, inp, caps = self.gate(t, 80, 85)
+        self.assertEqual((inp["reason"], caps), ("decided", None))
+        self.assertIn("no ask 2c over the band", why)
+        self.assertIn("book 80x85 vs fair 97.0c", why)
 
     def test_a_race_reads_through_either_threshold(self):
         r = "KXBTC45VS50-BTC-27DEC31"
@@ -57387,10 +57432,22 @@ class TestCryptoOpenFair(unittest.TestCase):
             rest = self._rest(bot, t)
             self.assertTrue(rest, [s_ for s_ in lines if t in s_][-10:])
             self.assertTrue(all(side == "ask" and px >= floor for side, px in rest), rest)
-        # BTC to $47,500 (5% under $50k: no near-spot holdout): the book fights the $50k band
+        # BTC to $47,500 (5% under $50k: no near-spot holdout): the book's 5c ask is under the
+        # $50k band -- an ask-side fight. SAFE SIDE (Jack 2026-12-09): its asks still rest, over
+        # the band; the $100k one quotes as before
         lines = run(47500.0)
         snap = imm._crypto_event_state["snap"]
         self.assertGreater(snap["markets"][near]["p_lo"], 0.4)
+        floor = math.ceil(100 * snap["markets"][near]["p_hi"] + 2 - 1e-9)
+        self.assertLessEqual(floor, 99)
+        rest = self._rest(bot, near)
+        self.assertTrue(rest, [s_ for s_ in lines if near in s_][-10:])
+        self.assertTrue(all(side == "ask" and px >= floor for side, px in rest), (rest, floor))
+        self.assertNotIn(near, bot._cof_stood)
+        self.assertTrue(self._rest(bot, far))
+        # SAFE SIDE off: the ask-side fight stands it aside, as built
+        with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_SAFE_SIDE", False):
+            lines = run(47500.0)
         self.assertEqual(self._rest(bot, near), [])
         self.assertIn(near, bot._cof_stood)
         self.assertNotIn(near, bot._ctn_stood)
@@ -57398,7 +57455,8 @@ class TestCryptoOpenFair(unittest.TestCase):
                             for s_ in lines), [s_ for s_ in lines if "open-fair" in s_])
         self.assertTrue(self._rest(bot, far))
         # at the next selection the probe reads the gate: nothing would rest, $0
-        run(47500.0, refresh=True)
+        with mock.patch.object(imm, "CRYPTO_OPEN_FAIR_SAFE_SIDE", False):
+            run(47500.0, refresh=True)
         if near in bot.state.selected:
             self.assertEqual(bot.state.selected[near].est_dollars_per_day, 0.0)
         self.assertEqual(self._rest(bot, near), [])
@@ -58312,9 +58370,18 @@ class TestFxEventFair(unittest.TestCase):
         seg = f"{d.day:02d}{d.strftime('%b').upper()}{d.year % 100:02d}1500"
         return f"KXGOLDEVENT-{seg}-T388000", d
 
+    def setUp(self):
+        # these tests count calendar hours: with the open-market count (fx_event_fair.
+        # OPEN_HOURS_CUTOFF) their now + N h would read N less the weekend's shut on a Thursday
+        # evening or a Friday. test_near_spot_counts_open_market_hours runs it on a fixed clock.
+        import fx_event_fair as fxf
+        p = mock.patch.object(fxf, "OPEN_HOURS_CUTOFF", False)
+        p.start()
+        self.addCleanup(p.stop)
+
     def _snap(self, t, p=0.48, bid_max=46, ask_min=50, spot_age=5.0, hold=None, s_hold=None,
-              err=None, cut=False, hours=72.0, spot=3884.1, strike=3880.0):
-        now = time.time()
+              err=None, cut=False, hours=72.0, spot=3884.1, strike=3880.0, now=None):
+        now = time.time() if now is None else now
         e = ({"series": "KXGOLDEVENT", "err": err, **({"cut": True} if cut else {})} if err else
              {"series": "KXGOLDEVENT", "strike": strike, "p": p, "margin": 2.0, "bid_max": bid_max,
               "ask_min": ask_min, "spot": spot, "spot_ts": now - spot_age, "t_days": 3.0,
@@ -58426,6 +58493,38 @@ class TestFxEventFair(unittest.TestCase):
         with mock.patch.object(imm, "FX_EVENT_NEAR_PCT", 0.0005):  # a 0.05% line: 0.11% is far
             self._snap(t, hours=2.0)
             self.assertEqual(gate()[0], "")
+
+    def test_near_spot_counts_open_market_hours(self):
+        """Jack 2026-12-09: "pre-event cutoff shouldnt count when markets are shut. crypto markets
+        are always live so its different" -- the 24 h window counts FX's open hours only, the
+        Fri 5 PM - Sun 5 PM ET shut left out (fx_event_fair.OPEN_HOURS_CUTOFF)."""
+        import fx_event_fair as fxf
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("America/New_York")
+        E = lambda *a: datetime(*a, tzinfo=et).timestamp()        # noqa: E731
+        t, _d = self._t()
+        fri_noon, mon_0930 = E(2026, 12, 11, 12), E(2026, 12, 14, 9, 30)
+        cal_h = (mon_0930 - fri_noon) / 3600.0                    # 69.5 calendar hours
+        with mock.patch.object(fxf, "OPEN_HOURS_CUTOFF", True):
+            self.assertEqual(imm.fx_event_hours_unit(), "open-market h")
+            # Friday noon ET to a Monday 09:30 ET measurement: 5 + 16.5 = 21.5 open hours -> aside
+            self._snap(t, hours=cal_h, now=fri_noon)
+            self.assertAlmostEqual(imm.fx_event_hours_left({"close_ts": mon_0930}, fri_noon), 21.5)
+            why, inputs, caps = imm.fx_event_gate(t, fri_noon)
+            self.assertEqual((inputs["reason"], inputs["hours_left"], caps), ("near_spot", 21.5, None))
+            self.assertIn("its measurement 21.5 open-market h out", why)
+            # Friday 09:00 ET: 8 + 16.5 = 24.5 open hours -> quotes
+            fri_0900 = E(2026, 12, 11, 9)
+            self._snap(t, hours=(mon_0930 - fri_0900) / 3600.0, now=fri_0900)
+            self.assertEqual(imm.fx_event_gate(t, fri_0900)[0], "")
+            # a weekday span is its calendar hours
+            wed = E(2026, 12, 9, 10)
+            self.assertAlmostEqual(imm.fx_event_hours_left({"close_ts": wed + 5 * 3600}, wed), 5.0)
+        # IMM_FX_CUTOFF_OPEN_HOURS=0: calendar hours -- 69.5 h out, no holdout
+        self._snap(t, hours=cal_h, now=fri_noon)
+        self.assertEqual(imm.fx_event_hours_unit(), "h")
+        self.assertEqual(imm.fx_event_gate(t, fri_noon)[0], "")
+        self.assertAlmostEqual(imm.fx_event_hours_left({"close_ts": mon_0930}, fri_noon), 69.5)
 
     def test_near_spot_the_s_and_p_and_fx_pairs_too(self):
         now = time.time()
