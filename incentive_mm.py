@@ -19732,6 +19732,8 @@ _CONFIG_CODE_KNOBS = (
     "CRYPTO_EVENT_STRIKE_HOLD", "CRYPTO_EVENT_STRIKE_HOLD_MOVE", "CRYPTO_EVENT_STRIKE_HOLD_CENTS",
     # near-spot stand-aside (2026-12-05; 2% and only within 24 h of the event 2026-12-08)
     "CRYPTO_EVENT_NEAR_PCT", "CRYPTO_EVENT_NEAR_HOURS",
+    # crypto open family near-spot holdout: touch markets at any time (2026-12-09)
+    "CRYPTO_TOUCH_NEAR", "CRYPTO_TOUCH_NEAR_HOURS",
     # upcoming programs (2026-11-12)
     "UPCOMING_ENABLE", "UPCOMING_REFRESH_SECS", "UPCOMING_RETRY_SECS",
     "UPCOMING_GRACE_SECS", "UPCOMING_MIN_GAP_SECS", "UPCOMING_VERIFY_HOURS",
@@ -26716,6 +26718,34 @@ CRYPTO_EVENT_STRIKE_HOLD_CENTS = _env_float("IMM_CRYPTO_EVENT_STRIKE_HOLD_CENTS"
 #   near strike out at any time to its event, as before.
 CRYPTO_EVENT_NEAR_PCT = _env_float("IMM_CRYPTO_EVENT_NEAR_PCT", 0.02)
 CRYPTO_EVENT_NEAR_HOURS = _env_float("IMM_CRYPTO_EVENT_NEAR_HOURS", 24.0)
+# CRYPTO TOUCH NEAR SPOT (Jack 2026-12-09: "also confirm the 2% holdout should apply to all crypto
+#   events, including ones like KXBTCPRICE-50000", then "B, any time"). The NEAR SPOT line covers
+#   the CRYPTO OPEN FAMILY's strike markets too -- every crypto open series but the *EVENT ladders
+#   (KXBTCPRICE, KXBTCHITBY, KXBTCHIT60K/85K/90K/95K, KXSOLABOVEBY, KXETHABOVE*BY, ...), which
+#   quote NO side only off the book, with no fair and none of the ladders' spot guards. A market
+#   whose strike (Kalshi's floor_strike / cap_strike by its strike_type) sits within
+#   CRYPTO_EVENT_NEAR_PCT (2%) of its coin's spot stands aside (cancel), as a ladder strike does:
+#   - a TOUCH market (anything crypto_event_fair.terminal_shape does not call a terminal
+#     index-average strike: an early close condition, "above $50,000 by Dec 9") at ANY time to its
+#     deadline (CRYPTO_TOUCH_NEAR_HOURS 0): it resolves the minute the coin crosses the strike,
+#     not at its deadline;
+#   - a terminal one only within CRYPTO_EVENT_NEAR_HOURS (24 h) of its close, the ladders' rule.
+#   A touch market whose spot has read THROUGH its strike (at or past it on the YES side) stands
+#   aside to its close: it may be decided while Kalshi keeps it open (KXBTCHITBY closes at the
+#   first 10:00 AM ET after the touch). That memory is the bot's own: a restart forgets it.
+#   Spot: the crypto event refresher's Kraken read (every CRYPTO_EVENT_REFRESH_SECS), extended to
+#   these markets' coins (spot only, CryptoEventWatch spot_assets). No read, or one older than
+#   CRYPTO_EVENT_TTL_SECS, stands the market aside (fails closed). A market with no numeric strike
+#   (KXBTCVSETH, airdrops) is no strike market: no holdout. The strike is read where the bot
+#   builds the market's meta from its /markets row (crypto_near_note_market).
+#   Why: at 11:41Z 12/09 KXBTCPRICE-50000-26DEC09 ("above $50,000 by Dec 9 11:59 PM ET") sold
+#   300 YES at 46c with BTC 2.6-2.9% under the strike; the book was 51x52 at 12:00Z. The five $50k
+#   markets (KXBTCPRICE Dec 10-13, KXBTCHITBY Dec 25) sat 3.0% from a $48.6k spot.
+#   Logs "crypto near-spot stand-aside T: ..." and "crypto near-spot resume T".
+#   IMM_CRYPTO_TOUCH_NEAR=0 takes it off (the open family quotes as before);
+#   IMM_CRYPTO_TOUCH_NEAR_HOURS=24 holds a touch market only in its last 24 h (option A).
+CRYPTO_TOUCH_NEAR = os.environ.get("IMM_CRYPTO_TOUCH_NEAR", "1").strip() != "0"
+CRYPTO_TOUCH_NEAR_HOURS = _env_float("IMM_CRYPTO_TOUCH_NEAR_HOURS", 0.0)
 CRYPTO_EVENT_FAIR_FILE = os.environ.get(
     "IMM_CRYPTO_EVENT_FAIR_FILE", os.path.join(STATUS_DIR, "crypto_event_fair.json"))
 _CRYPTO_EVENT_RE = re.compile(r"^KX(" + "|".join(_CRYPTO_ASSETS) + r")EVENT$")
@@ -26902,6 +26932,141 @@ def crypto_event_near_spot(e: dict, now_ts: Optional[float] = None) -> Optional[
         return 0.0
     d = min(abs(k / sp - 1.0) for k in ks)
     return d if d < CRYPTO_EVENT_NEAR_PCT else None
+
+
+_crypto_open_strikes: Dict[str, dict] = {}   # ticker -> {asset, kind, lo, hi, touch, close_ts}
+_crypto_touch_through: Dict[str, Tuple[float, float]] = {}   # ticker -> (read through, its close)
+
+
+def crypto_touch_near_series(series: str) -> bool:
+    """A crypto open family series the TOUCH near-spot holdout watches: every one but the
+    *EVENT ladders, which carry their own NEAR SPOT (crypto_event_gate)."""
+    return CRYPTO_TOUCH_NEAR and crypto_open_series(series) and not crypto_event_series(series)
+
+
+def crypto_series_asset(series: str) -> Optional[str]:
+    """The coin a KX<COIN>... crypto series rides (the longest fleet coin it starts with)."""
+    best: Optional[str] = None
+    for a in _CRYPTO_ASSETS:
+        if (series or "").startswith("KX" + a) and (best is None or len(a) > len(best)):
+            best = a
+    return best
+
+
+def _pos_strike(v) -> Optional[float]:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) and x > 0 else None
+
+
+def crypto_strike_shape(m: dict) -> Tuple[Optional[str], Optional[float], Optional[float]]:
+    """(kind, lo, hi) of a /markets row's numeric strike by Kalshi's strike_type -- 'greater'
+    (floor_strike), 'less' (cap_strike), 'between' (both) -- else (None, None, None)."""
+    st = str(m.get("strike_type") or "").strip().lower()
+    lo, hi = _pos_strike(m.get("floor_strike")), _pos_strike(m.get("cap_strike"))
+    if st in ("greater", "greater_or_equal") and lo:
+        return "greater", lo, None
+    if st in ("less", "less_or_equal") and hi:
+        return "less", None, hi
+    if st == "between" and lo and hi and hi > lo:
+        return "between", lo, hi
+    return None, None, None
+
+
+def crypto_near_note_market(t: str, series: str, m: dict) -> None:
+    """Keep `t`'s strike for the TOUCH near-spot holdout from its /markets row: a crypto open
+    family market with a numeric strike -- its coin, kind and strikes, whether it is a touch
+    market (anything not a terminal index-average strike) and its close. Never raises."""
+    try:
+        if not crypto_touch_near_series(series):
+            return
+        a = crypto_series_asset(series)
+        kind, lo, hi = crypto_strike_shape(m)
+        if a is None or kind is None:
+            _crypto_open_strikes.pop(t, None)
+            return
+        touch = True                      # unread: the any-time rule, the safer side
+        try:
+            import crypto_event_fair as _cef
+            touch = _cef.terminal_shape(m)[0] is None
+        except Exception:  # noqa: BLE001
+            pass
+        ct = parse_iso_utc(str(m.get("close_time") or ""))
+        if len(_crypto_open_strikes) > 5000:
+            now_ = time.time()
+            for k in [k for k, v in _crypto_open_strikes.items()
+                      if (v.get("close_ts") or now_) < now_ - 86400]:
+                del _crypto_open_strikes[k]
+        _crypto_open_strikes[t] = {"asset": a, "kind": kind, "lo": lo, "hi": hi, "touch": touch,
+                                   "close_ts": None if ct is None else ct.timestamp()}
+    except Exception:  # noqa: BLE001 -- a bad row: the market keeps its last note (or none)
+        pass
+
+
+def crypto_touch_near_assets() -> List[str]:
+    """The coins the TOUCH near-spot holdout reads a spot for (CryptoEventWatch spot_assets)."""
+    return sorted({str(v.get("asset")) for v in list(_crypto_open_strikes.values())
+                   if v.get("asset")})
+
+
+def crypto_touch_near_gate(ticker: str, now_ts: float) -> Tuple[str, dict]:
+    """('', {}) when a crypto open family market may quote, else (why, guard-skip inputs): its
+    strike within CRYPTO_EVENT_NEAR_PCT of its coin's spot -- a touch market at any time to its
+    deadline (CRYPTO_TOUCH_NEAR_HOURS 0), a terminal one within CRYPTO_EVENT_NEAR_HOURS of its
+    close -- or a touch market's spot read through its strike (then out to its close). No spot
+    read, or a stale one, fails closed. A market with no noted strike quotes."""
+    if not CRYPTO_TOUCH_NEAR or CRYPTO_EVENT_NEAR_PCT <= 0:
+        return "", {}
+    info = _crypto_open_strikes.get(ticker)
+    if not info:
+        return "", {}
+    thr = _crypto_touch_through.get(ticker)
+    if thr is not None:
+        if thr[1] > now_ts:
+            return (f"{info.get('asset')} spot read through the strike at "
+                    f"{datetime.fromtimestamp(thr[0], timezone.utc):%m-%d %H:%MZ}: out to its close",
+                    {"reason": "through", "since": round(thr[0])})
+        _crypto_touch_through.pop(ticker, None)
+    touch = bool(info.get("touch"))
+    ct = info.get("close_ts")
+    h = None if ct is None else max(0.0, (float(ct) - now_ts) / 3600.0)
+    win = CRYPTO_TOUCH_NEAR_HOURS if touch else CRYPTO_EVENT_NEAR_HOURS
+    if win > 0 and h is not None and h > win:
+        return "", {}
+    a = str(info.get("asset"))
+    av = ((_crypto_event_state.get("snap") or {}).get("assets") or {}).get(a) or {}
+    try:
+        sp = float(av.get("spot"))
+        sts = float(av.get("spot_ts"))
+    except (TypeError, ValueError):
+        return f"no {a} spot read", {"reason": "no_spot", "asset": a}
+    if not (math.isfinite(sp) and sp > 0 and math.isfinite(sts)):
+        return f"no {a} spot read", {"reason": "no_spot", "asset": a}
+    age = now_ts - sts
+    if age > CRYPTO_EVENT_TTL_SECS:
+        return f"{a} spot is {age:.0f}s old", {"reason": "stale", "asset": a, "age_s": round(age)}
+    kind, lo, hi = info.get("kind"), info.get("lo"), info.get("hi")
+    if touch and ((kind == "greater" and lo and sp >= lo) or (kind == "less" and hi and sp <= hi)):
+        _crypto_touch_through[ticker] = (now_ts, float(ct) if ct is not None else now_ts + 86400.0)
+        k = lo if kind == "greater" else hi
+        return (f"{a} spot {sp:g} through the strike {k:g}: out to its close",
+                {"reason": "through", "spot": sp, "strike": k})
+    ks = [float(k) for k in (lo, hi) if k]
+    if not ks:
+        return "", {}
+    d = min(abs(k / sp - 1.0) for k in ks)
+    if d >= CRYPTO_EVENT_NEAR_PCT:
+        return "", {}
+    kstr = "/".join(f"{k:g}" for k in ks)
+    when = ("a touch market: any time to its deadline" if touch and win <= 0
+            else "its close " + (f"{h:.1f} h out" if h is not None else "time unread"))
+    return (f"{a} strike {kstr} within {100 * CRYPTO_EVENT_NEAR_PCT:g}% of spot {sp:g} "
+            f"({100 * d:.1f}% away), {when}",
+            {"reason": "near_spot", "dist_pct": round(100 * d, 2), "spot": sp,
+             "near_pct": 100 * CRYPTO_EVENT_NEAR_PCT, "touch": touch,
+             "hours_left": None if h is None else round(h, 2), "near_hours": win})
 
 
 def crypto_event_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
@@ -38207,6 +38372,7 @@ class IncentiveMarketMaker:
         self._home_join_note: Dict[str, str] = {}     # ...and the sides joining the reference
         self._home_pre_x1 = False                      # ...and its pre-release window
         self._cev_stood: Set[str] = set()         # crypto event gate stand-asides
+        self._ctn_stood: Set[str] = set()         # crypto touch near-spot stand-asides
         self._cev_one: Dict[str, str] = {}        # ...and its ONE SIDE markets (the side quoting)
         self._fev_stood: Set[str] = set()         # FX event gate stand-asides
         self._itc_stood: Set[str] = set()         # index touch gate stand-asides
@@ -45994,6 +46160,7 @@ class IncentiveMarketMaker:
                 program_start=info.get("start"),
                 price_step=market_price_step(m),
                 price_ranges=market_price_ranges(m))
+            crypto_near_note_market(t, series, m)     # CRYPTO TOUCH NEAR SPOT: its strike
             # BOOK LEAD: the quiet test (its own copy of Kalshi's 24h volume:
             # meta.volume_24h stays as the callers that set it leave it) and
             # the time to the decision
@@ -50610,6 +50777,9 @@ class IncentiveMarketMaker:
                 # crypto event gate: the same, the band plus CRYPTO_EVENT_TOL_CENTS
                 _cw, _ci, _cc = crypto_event_gate(meta.ticker, _now.timestamp(), eb, ea)
                 out = [] if (_cw or _cc is None) else mort_cap_quotes(out, *_cc)
+            if crypto_touch_near_series(meta.series) \
+                    and crypto_touch_near_gate(meta.ticker, _now.timestamp())[0]:
+                out = []        # CRYPTO TOUCH NEAR SPOT: nothing rests while it stands aside
             if index_touch_series(meta.series):
                 # INDEX TOUCH GATE, as the quote loop rests it (Jack 2026-12-03: "Yes, fix
                 # it"): nothing while it stands aside, else every rung inside the live
@@ -51402,6 +51572,7 @@ class IncentiveMarketMaker:
             src = "stop:its unwind, a day before Kalshi's date"
             log(f"{self.tag} wave unwind {t}: no verified date -- its unwind "
                 f"stops a day before Kalshi's ({cutoff:%Y-%m-%d %H:%MZ})")
+        crypto_near_note_market(t, t.split("-")[0], m)   # CRYPTO TOUCH NEAR SPOT: its strike
         return MarketMeta(
             ticker=t, event_ticker=event_ticker, series=t.split("-")[0],
             dollars_per_day=0.0, program_end=None, target_size=0.0,
@@ -53906,6 +54077,22 @@ class IncentiveMarketMaker:
             if t in self._cev_stood:
                 self._cev_stood.discard(t)
                 log(f"{self.tag} crypto-event resume {t}")
+
+            # CRYPTO TOUCH NEAR SPOT (Jack 2026-12-09, see CRYPTO_TOUCH_NEAR): a crypto open
+            # family market within 2% of its coin's spot -- a touch market at any time, a
+            # terminal one within 24 h of its close -- or read through its strike stands aside
+            if crypto_touch_near_series(meta.series):
+                ct_why, ct_in = crypto_touch_near_gate(t, now_ts)
+                if ct_why:
+                    if t not in self._ctn_stood:
+                        self._ctn_stood.add(t)
+                        log(f"{self.tag} crypto near-spot stand-aside {t}: {ct_why}")
+                    self.cancel_market_orders(t, resting)
+                    self._gskip(t, "crypto_touch_near", lambda: ct_in, book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
+                    continue
+            if t in self._ctn_stood:
+                self._ctn_stood.discard(t)
+                log(f"{self.tag} crypto near-spot resume {t}")
 
             # FX EVENT GATE (Jack 2026-11-14, see FX_EVENT_FAIR): stand aside (cancel)
             # without a fresh source price or kept close, in a series' jump hold, on a
@@ -58753,7 +58940,20 @@ class IncentiveMarketMaker:
                     time.sleep(delay)
             threading.Thread(target=_mort_fair_refresh, daemon=True,
                              name="mort-fair").start()
-        if CRYPTO_EVENT_FAIR and CRYPTO_OPEN and not once:
+        if CRYPTO_OPEN and not once:
+            log(f"{self.tag} crypto TOUCH NEAR SPOT (2026-12-09): "
+                + (f"a crypto open family market with a strike (KXBTCPRICE, KXBTCHITBY, ...) within "
+                   f"{100 * CRYPTO_EVENT_NEAR_PCT:g}% of its coin's spot stands aside -- a touch market "
+                   + ("at any time to its deadline" if CRYPTO_TOUCH_NEAR_HOURS <= 0
+                      else f"in its last {CRYPTO_TOUCH_NEAR_HOURS:g} h")
+                   + ", a terminal one "
+                   + (f"within {CRYPTO_EVENT_NEAR_HOURS:g} h of its close" if CRYPTO_EVENT_NEAR_HOURS > 0
+                      else "at any time")
+                   + "; a touch read through its strike, to its close; no fresh spot, aside "
+                     "(IMM_CRYPTO_TOUCH_NEAR=0 turns it off)"
+                   if CRYPTO_TOUCH_NEAR and CRYPTO_EVENT_NEAR_PCT > 0
+                   else "off (IMM_CRYPTO_TOUCH_NEAR=0 or IMM_CRYPTO_EVENT_NEAR_PCT=0)"))
+        if CRYPTO_OPEN and (CRYPTO_EVENT_FAIR or CRYPTO_TOUCH_NEAR) and not once:
             log(f"{self.tag} crypto NEAR SPOT (2026-12-05; 2% within 24 h 2026-12-08): "
                 + (f"a KX*EVENT strike within {100 * CRYPTO_EVENT_NEAR_PCT:g}% of its coin's spot "
                    f"stands aside, both sides, "
@@ -58778,7 +58978,8 @@ class IncentiveMarketMaker:
                                    if crypto_event_series(s_)),
                     spot_band=CRYPTO_EVENT_SPOT_BAND, vol_lo=CRYPTO_EVENT_VOL_LO,
                     vol_hi=CRYPTO_EVENT_VOL_HI, jump_pct=CRYPTO_EVENT_JUMP_PCT,
-                    jump_hold_s=CRYPTO_EVENT_JUMP_HOLD_SECS)
+                    jump_hold_s=CRYPTO_EVENT_JUMP_HOLD_SECS,
+                    spot_assets=crypto_touch_near_assets)   # CRYPTO TOUCH NEAR SPOT's coins
                 last = None
                 status_at = 0.0
                 while True:

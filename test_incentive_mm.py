@@ -31938,7 +31938,8 @@ class TestGuardSkipSink(unittest.TestCase):
         # + the mirror in a coexist event (MIRROR_COEXIST_OUT, 2026-12-05)
         # + a new series' P5 loss halt (P5_FROM, 2026-12-06)
         # +1 2026-12-07: the first-snow guard's stand-aside (KXFIRSTSNOWCHI)
-        self.assertEqual(len(conts), 71)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
+        # +1 2026-12-09: the crypto touch near-spot holdout (CRYPTO_TOUCH_NEAR)
+        self.assertEqual(len(conts), 72)   # +1 2026-11-04: pvd_removed (a market off the PVD list)
         self.assertEqual(len(bare), 1, bare)
         self.assertIn("fast_only", bare[0])            # not a guard
 
@@ -56707,6 +56708,288 @@ class TestCryptoOpenFamily(unittest.TestCase):
         self.assertEqual(rest, [])
         self.assertTrue(any("'crypto_budget'" in s_ for s_ in lines if "universe:" in s_),
                         [s_ for s_ in lines if "universe:" in s_][-2:])
+
+
+class TestCryptoTouchNearSpot(unittest.TestCase):
+    """CRYPTO TOUCH NEAR SPOT (Jack 2026-12-09: "also confirm the 2% holdout should apply to all
+    crypto events, including ones like KXBTCPRICE-50000", then "B, any time"). The crypto open
+    family's strike markets -- NO side only, no fair -- stand aside within 2% of their coin's
+    spot: a touch market at any time to its deadline, a terminal one within 24 h of its close,
+    and a touch read through its strike out to its close. Fixture: 12/09 12:03Z, BTC $48,564.9;
+    KXBTCPRICE-50000-26DEC13 ("above $50,000 by Dec 13") 2.95% away, sold YES at 75-78c."""
+
+    CATEGORY = TestCryptoOpenFamily.CATEGORY + ["KXBTCPRICE", "KXETHABOVE2500BY", "KXXRPHITBY"]
+    setUp_ = TestCryptoOpenFamily.setUp
+
+    TOUCH = "This market will close and expire early if Bitcoin crosses the specified price threshold."
+    TERMINAL_RULES = ("If the simple average of CF Benchmarks' Bitcoin Real-Time Index (BRTI) "
+                      "over the 60 seconds immediately before 11:59 PM ET is above $50000, "
+                      "then the market resolves to Yes.")
+
+    def setUp(self):
+        self.setUp_()
+        saved = (dict(imm._crypto_open_strikes), dict(imm._crypto_touch_through))
+
+        def restore():
+            imm._crypto_open_strikes.clear()
+            imm._crypto_open_strikes.update(saved[0])
+            imm._crypto_touch_through.clear()
+            imm._crypto_touch_through.update(saved[1])
+            imm._crypto_event_state["snap"] = None
+        self.addCleanup(restore)
+        imm._crypto_open_strikes.clear()
+        imm._crypto_touch_through.clear()
+        imm._crypto_open_enroll(["KXBTCPRICE", "KXBTCHITBY", "KXBTCEVENT", "KXETHABOVE2500BY",
+                                 "KXXRPHITBY", "KXBTCMAXMON"])
+
+    def _row(self, t, strike=50000, st="greater", hours=24.0 * 4, early=TOUCH, rules=""):
+        close = datetime.now(timezone.utc) + timedelta(hours=hours)
+        return {"ticker": t, "strike_type": st,
+                "floor_strike": strike if st in ("greater", "between") else None,
+                "cap_strike": strike if st == "less" else (strike + 1000 if st == "between" else None),
+                "early_close_condition": early, "rules_primary": rules,
+                "close_time": close.strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+    def _spot(self, sp, age=5.0, asset="BTC"):
+        imm._crypto_event_state["snap"] = {
+            "checked_ts": time.time(),
+            "assets": {asset: {"spot": sp, "spot_ts": time.time() - age, "hold_until": None}},
+            "markets": {}}
+
+    def _note(self, t, **kw):
+        imm.crypto_near_note_market(t, t.split("-")[0], self._row(t, **kw))
+
+    def gate(self, t, now=None):
+        return imm.crypto_touch_near_gate(t, time.time() if now is None else now)
+
+    def test_the_note_reads_the_strike_and_whether_it_is_a_touch(self):
+        self.assertTrue(imm.crypto_touch_near_series("KXBTCPRICE"))
+        self.assertTrue(imm.crypto_touch_near_series("KXBTCHITBY"))
+        self.assertFalse(imm.crypto_touch_near_series("KXBTCEVENT"))     # its own NEAR SPOT
+        self.assertFalse(imm.crypto_touch_near_series("KXBTCMAXMON"))    # the fleet's
+        self.assertFalse(imm.crypto_touch_near_series("KXINXMAXMON"))    # not crypto
+        self.assertEqual([imm.crypto_series_asset(s_) for s_ in
+                          ("KXBTCPRICE", "KXETHABOVE2500BY", "KXXRPHITBY", "KXSOLABOVEBY", "KXFOO")],
+                         ["BTC", "ETH", "XRP", "SOL", None])
+        t = "KXBTCPRICE-50000-26DEC13"
+        self._note(t)
+        e = imm._crypto_open_strikes[t]
+        self.assertEqual((e["asset"], e["kind"], e["lo"], e["hi"], e["touch"]),
+                         ("BTC", "greater", 50000.0, None, True))
+        self.assertAlmostEqual(e["close_ts"], time.time() + 96 * 3600.0, delta=120)
+        self._note("KXBTCPRICE-40000-26DEC13", strike=40000, st="less")
+        self.assertEqual(imm._crypto_open_strikes["KXBTCPRICE-40000-26DEC13"]["hi"], 40000.0)
+        # a terminal index-average strike: not a touch
+        self._note("KXBTCPRICE-T", early=None, rules=self.TERMINAL_RULES)
+        self.assertFalse(imm._crypto_open_strikes["KXBTCPRICE-T"]["touch"])
+        # no early close but no terminal rules either: a touch (the safer side)
+        self._note("KXBTCPRICE-U", early=None, rules="resolves Yes if Bitcoin is above $50000")
+        self.assertTrue(imm._crypto_open_strikes["KXBTCPRICE-U"]["touch"])
+        # no numeric strike: no note, and an old one goes
+        self._note(t, st="custom")
+        self.assertNotIn(t, imm._crypto_open_strikes)
+        # the ladders, the fleet and an unknown coin are not noted
+        for t2 in ("KXBTCEVENT-11DEC260300-T5000000", "KXBTCMAXMON-BTC-26DEC31-5000000"):
+            self._note(t2)
+            self.assertNotIn(t2, imm._crypto_open_strikes)
+        self._note("KXXRPHITBY-25DEC260000-300-YES", strike=3)
+        self.assertEqual(imm.crypto_touch_near_assets(), ["BTC", "XRP"])
+        imm.crypto_near_note_market("KXBTCPRICE-BAD", "KXBTCPRICE", None)   # never raises
+
+    def test_a_touch_market_stands_aside_within_2pct_at_any_time(self):
+        t = "KXBTCPRICE-50000-26DEC13"
+        self._note(t, hours=24.0 * 9)                        # 9 days to its deadline
+        self._spot(48564.9)                                  # 2.95% under $50k: quotes
+        self.assertEqual(self.gate(t), ("", {}))
+        self._spot(49100.0)                                  # 1.8%: aside, 9 days out
+        why, inp = self.gate(t)
+        self.assertEqual(inp["reason"], "near_spot")
+        self.assertTrue(inp["touch"])
+        self.assertEqual(inp["near_hours"], 0.0)
+        self.assertIn("BTC strike 50000 within 2% of spot 49100 (1.8% away), "
+                      "a touch market: any time to its deadline", why)
+        # the line: 2.01% quotes, 1.99% stands aside
+        self._spot(50000 / 1.0201)
+        self.assertEqual(self.gate(t)[0], "")
+        self._spot(50000 / 1.0199)
+        self.assertEqual(self.gate(t)[1]["reason"], "near_spot")
+        # "below $40,000": near from above
+        t2 = "KXBTCPRICE-40000-26DEC13"
+        self._note(t2, strike=40000, st="less", hours=24.0 * 9)
+        self._spot(40700.0)
+        self.assertEqual(self.gate(t2)[1]["reason"], "near_spot")
+        self._spot(48564.9)
+        self.assertEqual(self.gate(t2)[0], "")
+        # option A by knob: a touch market only in its last 24 h
+        self._spot(49100.0)
+        with mock.patch.object(imm, "CRYPTO_TOUCH_NEAR_HOURS", 24.0):
+            self.assertEqual(self.gate(t)[0], "")
+            self._note(t, hours=6.0)
+            self.assertIn("its close 6.0 h out", self.gate(t)[0])
+
+    def test_a_terminal_market_stands_aside_only_within_24h(self):
+        t = "KXBTCPRICE-T"
+        self._note(t, early=None, rules=self.TERMINAL_RULES, hours=48.0)
+        self._spot(49500.0)                                  # 1.0% away, 48 h out: quotes
+        self.assertEqual(self.gate(t), ("", {}))
+        self._note(t, early=None, rules=self.TERMINAL_RULES, hours=6.0)
+        why, inp = self.gate(t)
+        self.assertEqual((inp["reason"], inp["touch"], inp["near_hours"]), ("near_spot", False, 24.0))
+        self.assertIn("its close 6.0 h out", why)
+        self._spot(50600.0)                                  # past the strike: distance only
+        self.assertEqual(self.gate(t)[1]["reason"], "near_spot")
+        self._spot(52000.0)
+        self.assertEqual(self.gate(t)[0], "")                # 3.8% past: a terminal quotes
+        self.assertNotIn(t, imm._crypto_touch_through)
+
+    def test_a_touch_read_through_its_strike_stands_aside_to_its_close(self):
+        t = "KXBTCHITBY-25DEC260000-5000000-YES"
+        self._note(t, hours=24.0 * 16)
+        self._spot(50100.0)                                  # through: decided, maybe still open
+        why, inp = self.gate(t)
+        self.assertEqual(inp["reason"], "through")
+        self.assertIn("BTC spot 50100 through the strike 50000: out to its close", why)
+        self._spot(47000.0)                                  # back 6% under: still out
+        why, inp = self.gate(t)
+        self.assertEqual(inp["reason"], "through")
+        self.assertIn("spot read through the strike at", why)
+        self._spot(47000.0, age=10_000)                      # even with no fresh spot
+        self.assertEqual(self.gate(t)[1]["reason"], "through")
+        # past its close the memory goes and the market is judged again
+        self.assertNotEqual(self.gate(t, now=time.time() + 24 * 3600.0 * 17)[1].get("reason"),
+                            "through")
+        self.assertNotIn(t, imm._crypto_touch_through)
+        # a "below" touch: through at or under its strike
+        t2 = "KXBTCPRICE-40000-26DEC13"
+        self._note(t2, strike=40000, st="less")
+        self._spot(39990.0)
+        self.assertEqual(self.gate(t2)[1]["reason"], "through")
+
+    def test_no_fresh_spot_fails_closed(self):
+        t = "KXBTCPRICE-50000-26DEC13"
+        self._note(t)
+        imm._crypto_event_state["snap"] = None
+        self.assertEqual(self.gate(t)[1]["reason"], "no_spot")
+        self._spot(2.4, asset="XRP")                         # another coin's read only
+        self.assertEqual(self.gate(t), ("no BTC spot read", {"reason": "no_spot", "asset": "BTC"}))
+        self._spot(None)
+        self.assertEqual(self.gate(t)[1]["reason"], "no_spot")
+        self._spot(48564.9, age=imm.CRYPTO_EVENT_TTL_SECS + 5)
+        self.assertEqual(self.gate(t)[1]["reason"], "stale")
+        # a terminal market over 24 h out needs no spot; an un-noted market quotes
+        self._note("KXBTCPRICE-T", early=None, rules=self.TERMINAL_RULES, hours=48.0)
+        self.assertEqual(self.gate("KXBTCPRICE-T")[0], "")
+        self.assertEqual(self.gate("KXBTCPRICE-NEVER-SEEN")[0], "")
+
+    def test_the_switches_and_the_knobs(self):
+        self.assertIn("CRYPTO_TOUCH_NEAR", imm._CONFIG_CODE_KNOBS)
+        self.assertIn("CRYPTO_TOUCH_NEAR_HOURS", imm._CONFIG_CODE_KNOBS)
+        if os.environ.get("IMM_CRYPTO_TOUCH_NEAR") is None:
+            self.assertTrue(imm.CRYPTO_TOUCH_NEAR)
+        if os.environ.get("IMM_CRYPTO_TOUCH_NEAR_HOURS") is None:
+            self.assertEqual(imm.CRYPTO_TOUCH_NEAR_HOURS, 0.0)
+        t = "KXBTCPRICE-50000-26DEC13"
+        self._note(t)
+        self._spot(49900.0)
+        self.assertEqual(self.gate(t)[1]["reason"], "near_spot")
+        with mock.patch.object(imm, "CRYPTO_TOUCH_NEAR", False):
+            self.assertEqual(self.gate(t), ("", {}))
+            self.assertFalse(imm.crypto_touch_near_series("KXBTCPRICE"))
+        with mock.patch.object(imm, "CRYPTO_EVENT_NEAR_PCT", 0.0):
+            self.assertEqual(self.gate(t), ("", {}))
+        with mock.patch.object(imm, "CRYPTO_EVENT_NEAR_PCT", 0.001):
+            self.assertEqual(self.gate(t)[0], "")            # 0.2% away, a 0.1% line
+        # with the ladder fair off, the *EVENT series fall back to the family and are covered
+        with mock.patch.object(imm, "CRYPTO_EVENT_FAIR", False):
+            self.assertTrue(imm.crypto_touch_near_series("KXBTCEVENT"))
+
+    # ---- the quote loop
+    def _cycle(self, spot):
+        now = datetime.now(timezone.utc)
+        client = FakeClient()
+        ts = []
+        for days, k in ((40, 5000000), (41, 10000000)):        # two events
+            d = now + timedelta(days=days)
+            seg = f"{d.day:02d}{d.strftime('%b').upper()}{d.year % 100:02d}0000"
+            t = f"KXBTCHITBY-{seg}-{k}-YES"
+            ts.append(t)
+            close = (d + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            client.programs.append(
+                {"market_ticker": t, "incentive_type": "liquidity",
+                 "period_reward": 9000000, "target_size_fp": "1000.00",
+                 "discount_factor_bps": 5000, "paid_out": False,
+                 "start_date": client.programs[0]["start_date"],
+                 "end_date": client.programs[0]["end_date"]})
+            client.markets[t] = {
+                "ticker": t, "event_ticker": t.rsplit("-", 1)[0], "status": "active",
+                "close_time": close, "expected_expiration_time": close,
+                "strike_type": "greater", "floor_strike": k // 100,
+                "early_close_condition": self.TOUCH,
+                "yes_bid_dollars": "0.0100", "yes_ask_dollars": "0.0500",
+                "volume_fp": "0.00"}
+            client.books[t] = {"orderbook_fp": {
+                "yes_dollars": [["0.01", "3300"]], "no_dollars": [["0.95", "1113"]]}}
+        imm._crypto_open_state["next_read"] = 1e12
+        for p_ in (mock.patch.object(imm, "series_in_blackout", return_value=False),
+                   mock.patch.object(imm, "MAX_JOIN_SPREAD_CENTS", 99),
+                   mock.patch.object(imm, "JOIN_AHEAD_MODE", "off"),
+                   mock.patch.object(imm, "SERIES_HOUR_MULTS", [])):
+            p_.start()
+            self.addCleanup(p_.stop)
+        bot = IncentiveMarketMaker(client=client, live=False)
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            self._spot(spot)
+            bot.run_cycle()
+            bot.state.universe_at = time.time()
+            self._spot(spot)
+            bot.run_cycle()
+            self._spot(spot)
+            bot.run_cycle()
+        return bot, ts[0], ts[1], lines
+
+    def _rest(self, bot, t):
+        return sorted((o["book_side"], o["yes_price"]) for o in bot.state.sim_orders.values()
+                      if o["ticker"] == t)
+
+    def _run(self, bot, spot, age=5.0, refresh=False):
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            self._spot(spot, age=age)
+            if refresh:
+                bot.state.universe_at = 0.0
+            bot.run_cycle()
+        return lines
+
+    def test_the_loop_stands_the_near_touch_aside_and_resumes_it(self):
+        bot, near, far, lines = self._cycle(47500.0)          # $50k 5.3% away: both quote
+        self.assertEqual({near, far} & set(bot.state.selected), {near, far},
+                         [s_ for s_ in lines if "universe:" in s_][-2:])
+        self.assertEqual({side for side, _px in self._rest(bot, near)}, {"ask"}, lines[-20:])
+        self.assertTrue(self._rest(bot, far))
+        # the coin climbs to 1.0% under $50k (40 days out): the near touch stands aside
+        lines = self._run(bot, 49500.0)
+        self.assertEqual(self._rest(bot, near), [])
+        self.assertTrue(self._rest(bot, far))
+        self.assertIn(near, bot._ctn_stood)
+        self.assertTrue(any(f"crypto near-spot stand-aside {near}: BTC strike 50000 within 2%" in s_
+                            for s_ in lines), [s_ for s_ in lines if "near-spot" in s_])
+        # back 5% away: it quotes again
+        lines = self._run(bot, 47500.0)
+        self.assertNotIn(near, bot._ctn_stood)
+        self.assertTrue(any(f"crypto near-spot resume {near}" in s_ for s_ in lines))
+        self.assertTrue(self._rest(bot, near), [s_ for s_ in lines if near in s_][-10:])
+        # near at a selection refresh: its estimate reads $0 (nothing would rest there), and
+        # it rests nothing; the far one is estimated as before
+        lines = self._run(bot, 49500.0, refresh=True)
+        if near in bot.state.selected:
+            self.assertEqual(bot.state.selected[near].est_dollars_per_day, 0.0)
+        self.assertGreater(bot.state.selected[far].est_dollars_per_day, 0.0)
+        self.assertEqual(self._rest(bot, near), [])
+        # no fresh spot: both stand aside (fails closed)
+        self._run(bot, 47500.0, age=imm.CRYPTO_EVENT_TTL_SECS + 5)
+        self.assertEqual(self._rest(bot, far), [])
+        self.assertIn(far, bot._ctn_stood)
 
 
 class TestWaveSeriesGroups(unittest.TestCase):

@@ -175,9 +175,14 @@ class CryptoEventWatch:
                  jump_window_s: float = JUMP_WINDOW_SECS,
                  jump_hold_s: float = JUMP_HOLD_SECS,
                  fetch_price: Optional[Callable[[str, Optional[float]], float]] = None,
-                 fetch_closes: Optional[Callable[[str, float], List[float]]] = None):
+                 fetch_closes: Optional[Callable[[str, float], List[float]]] = None,
+                 spot_assets: Optional[Callable[[], Iterable[str]]] = None):
         self.get_json = get_json
         self.series_fn = series
+        # SPOT-ONLY ASSETS (2026-12-09): coins whose spot the IMM's crypto TOUCH near-spot
+        # holdout reads with no *EVENT series of their own -- the spot and its jump hold, no
+        # sigma, no markets priced
+        self.spot_assets_fn = spot_assets
         self.spot_band, self.vol_lo, self.vol_hi = spot_band, vol_lo, vol_hi
         self.jump_pct, self.jump_window_s, self.jump_hold_s = jump_pct, jump_window_s, jump_hold_s
         self._fetch_price = fetch_price or self._kraken_price
@@ -260,7 +265,21 @@ class CryptoEventWatch:
                 errors.append(f"markets: {type(e).__name__}: {str(e)[:100]}")
         assets = sorted({a for a in (series_asset(str(m.get("event_ticker") or m.get("ticker") or "").split("-")[0])
                                      for m in self.markets) if a})
+        spot_only: List[str] = []
+        if self.spot_assets_fn is not None:
+            try:
+                spot_only = sorted({str(a) for a in self.spot_assets_fn() or ()
+                                    if str(a) in ASSET_PAIRS} - set(assets))
+            except Exception as e:                       # the touch holdout fails closed on no spot
+                errors.append(f"spot assets: {type(e).__name__}: {str(e)[:80]}")
         a_err: Dict[str, str] = {}
+        for a in spot_only:
+            try:
+                self._refresh_spot(a, now_ts)
+            except Exception as e:                       # the spot ages; the gate's TTL fails closed
+                errors.append(f"{a} spot: {type(e).__name__}: {str(e)[:80]}")
+                if a not in self.spot:
+                    a_err[a] = f"spot: {type(e).__name__}: {str(e)[:100]}"
         for a in assets:
             try:
                 self._refresh_vol(a, now_ts)
@@ -313,7 +332,7 @@ class CryptoEventWatch:
                            "sigma_med": (self.vol.get(a) or {}).get("med"),
                            "vol_ts": (self.vol.get(a) or {}).get("ts"),
                            "hold_until": self.hold_until.get(a),
-                           "err": a_err.get(a)} for a in assets},
+                           "err": a_err.get(a)} for a in sorted(set(assets) | set(spot_only))},
             "markets": mk,
             "errors": errors,
             "model": {"spot_band": self.spot_band, "vol_lo": self.vol_lo,
