@@ -282,5 +282,37 @@ class TestOneSurface(unittest.TestCase):
         self.assertTrue(c.surface_check(dict([m("L", 0.1, 1.2)]), info))
 
 
+class TestPaged(unittest.TestCase):
+    """the bot's fair thread reads Kalshi through its own signed reader
+    (incentive_mm fair_reader): every page by cursor, else kalshi_reads"""
+
+    def test_pages_by_cursor(self):
+        calls = []
+
+        def get_json(path, params):
+            calls.append(dict(params))
+            if params.get("cursor") == "c2":
+                return {"markets": [{"ticker": "B"}], "cursor": ""}
+            return {"markets": [{"ticker": "A"}], "cursor": "c2"}
+        got = c.paged(get_json)("/markets", {"series_ticker": "KXCPI", "status": "open"})
+        self.assertEqual([m["ticker"] for m in got], ["A", "B"])
+        self.assertEqual([x.get("cursor") for x in calls], [None, "c2"])
+        self.assertTrue(all(x["limit"] == 1000 and x["series_ticker"] == "KXCPI" for x in calls))
+
+    def test_a_failed_read_falls_back_to_kalshi_reads(self):
+        def get_json(path, params):
+            raise RuntimeError("401")
+        with unittest.mock.patch.object(c, "_get_all_default",
+                                        lambda path, params: [{"ticker": "Z"}]) as _:
+            got = c.paged(get_json)("/markets", {"series_ticker": "KXCPI"})
+        self.assertEqual(got, [{"ticker": "Z"}])
+
+    def test_a_reader_that_never_ends_falls_back(self):
+        with unittest.mock.patch.object(c, "_get_all_default", lambda path, params: []):
+            got = c.paged(lambda path, params: {"markets": [{"ticker": "A"}], "cursor": "x"},
+                          max_pages=3)("/markets", {})
+        self.assertEqual(got, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Headline-CPI fair values for the far-dated CPI wave (releases 3+ months out).
+"""Headline-CPI fair values for far-dated CPI markets (releases 3+ months out).
 
 Jack 2026-12-08, on the KXECONSTATCPI batch the wave check held for him:
 "build a CPI fair value and quote far-out CPI markets (3M+) like the
-KXECONSTATCPI-27AUG11, KXCPI-27NOV waves that launched recently".
+KXECONSTATCPI-27AUG11, KXCPI-27NOV waves that launched recently"; then, of the
+first build's wave w1208-cpi: "sorry it shouldnt be using the wave skill. can
+quote at normal sizes" -- the bot quotes them in its normal path, off any wave.
 
 Two series, both settled on the BLS FIRST PRINT of the seasonally adjusted
 headline CPI-U one-month change, published to one decimal:
@@ -43,15 +45,15 @@ the open KXCPI events' closes + 1 minute (8:30 ET), Kalshi's own calendar
 a year ahead. After a release a fair also needs a BLS read that carries the
 released month (else no fair: the read is retried every BLS_RETRY_MIN).
 
-Writes, every run (the wave's fair_cmd, pass 7, every 15 minutes):
+Writes, every run (incentive_mm's own thread "cpi-far-fair", every
+CPI_FAR_REFRESH_SECS = 15 minutes, through write_files):
   --out (incentive_mm's CPI_FAR_FILE, run-logs/incentive-mm/cpi_far_fair.json):
       markets {ticker: {p, event, strike, fetched_at}} -- the fair-file
-      loader's shape; the bot admits a far CPI market only while it is on
-      the wave list AND has an entry here under CPI_FAR_TTL_MIN old.
-  --wave (pvd_wave_tune's --fair-file): {"fair": {ticker: cents}, "margin":
-      {series: c}, "valid_until", "floor": 0} -- a bid rests at or under the
-      fair and an ask at or over it (MARGIN_C, FLOOR_C); a fair under 1c rests
-      no bid, over 99c no ask.
+      loader's shape; the bot admits a far CPI market (its normal path, its
+      normal sizes) only while it has an entry here under CPI_FAR_TTL_MIN old.
+  --wave (optional, pvd_wave_tune's --fair-file shape; no wave uses it since
+      w1208-cpi stopped): {"fair": {ticker: cents}, "margin": {series: c},
+      "valid_until", "floor": 0}.
 
 ONE SURFACE (Jack 2026-12-08: "they should all also have awareness of each
 other such that neighboring months shouldnt be out of sync. or two markets on
@@ -509,6 +511,33 @@ def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
             "fair": {t: round(m["p"] * 100.0, 2) for t, m in markets.items()},
             "why_none": why, "source": os.path.basename(out_path)})
     return len(info), len(markets), why
+
+
+def paged(get_json: Callable, max_pages: int = 50) -> Callable:
+    """get_all(path, params) over a signed reader get_json(path, params) -> the
+    page dict (incentive_mm's fair_reader): every page of "markets" by cursor.
+    A failed page (or a reader that never ends) falls back to _get_all_default
+    (kalshi_reads: signed, then the public endpoint) for the whole list."""
+    def get_all(path: str, params: dict) -> list:
+        try:
+            out: list = []
+            cursor = None
+            for _ in range(max_pages):
+                p = dict(params, limit=1000)
+                if cursor:
+                    p["cursor"] = cursor
+                js = get_json(path, p) or {}
+                items = js.get("markets") or []
+                out += items
+                cursor = js.get("cursor")
+                if not cursor or not items:
+                    return out
+            raise RuntimeError(f"more than {max_pages} pages")
+        except Exception as e:  # noqa: BLE001
+            _log(f"signed read of {path} failed ({type(e).__name__}: {str(e)[:100]}); "
+                 f"reading through kalshi_reads")
+            return _get_all_default(path, params)
+    return get_all
 
 
 def _get_all_default(path: str, params: dict) -> list:
