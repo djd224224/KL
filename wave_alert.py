@@ -524,8 +524,45 @@ def relight_names(r: dict):
                 g["stop"] = max(g["stop"] or st_, st_)
     out = sorted(ev.values(), key=lambda g: -g["markets"])
     titles = event_titles([g["event"] for g in out[:N_NAMES]])
+    counts = event_market_counts([g["event"] for g in out], mk)
     for g in out:
         g["name"] = titles.get(g["event"]) or g["name"]
+        g["open"], g["not_listed"] = counts.get(g["event"]) or (None, None)
+    return out
+
+
+# NOT LISTED (Jack 2026-12-09, of "RELIGHT: 14 events (294 mkts) listed (~$3,438/day), 0 mkts denied":
+# "in these emails, also show number of markets not listed in event, not just number listed"). Each
+# listed event's markets Kalshi lists as open, and how many of them are not on the list: the denied,
+# the held and the off on purpose the email names, and any the scan never judged (no reward program on
+# them, or outside the wave's screens). The head and the email say it only when every event was read.
+N_EVENT_COUNTS = 200     # events counted (one Kalshi read each); past it, the total is not said
+
+
+def _already(e: dict) -> int:
+    """An event's open markets on the list before this relight (listed in an earlier pass)."""
+    if e.get("open") is None or e.get("not_listed") is None:
+        return 0
+    return max(0, e["open"] - e["not_listed"] - (e.get("markets") or 0))
+
+
+def event_market_counts(events, on_list) -> dict:
+    """{event: (open markets, of them not on the list)}; an event whose read fails or comes back
+    empty is left out (unknown, never 0)."""
+    out = {}
+    try:
+        sys.path.insert(0, HERE)
+        from kalshi_reads import kalshi_get
+    except Exception:  # noqa: BLE001
+        return out
+    for e in list(events)[:N_EVENT_COUNTS]:
+        try:
+            ms = (kalshi_get("/markets", {"event_ticker": e, "limit": 1000}) or {}).get("markets") or []
+        except Exception:  # noqa: BLE001
+            continue
+        op = [m.get("ticker") for m in ms if m.get("status") in ("active", "open")]
+        if op:
+            out[e] = (len(op), sum(1 for t in op if t not in on_list))
     return out
 
 
@@ -753,6 +790,10 @@ def relight_msg(r: dict, want_html: bool = False):
     named = sum(e["markets"] for e in evs)
     g = (f"{plural(len(evs), 'event')} ({n_mk:,} mkts)" if evs and named == n_mk
          else plural(n_mk, "market"))
+    # NOT LISTED: the listed events' open markets off the list, said only when every event was read
+    off_ev = (sum(e["not_listed"] for e in evs)
+              if evs and all(e.get("not_listed") is not None for e in evs) else None)
+    off_clause = f", {off_ev:,} of their mkts not listed" if off_ev is not None else ""
     # "listed", not "greenlit" (Jack 2026-11-11: the 11/11 relight texts said "247
     # markets greenlit" for markets the old-wave lock kept dark): a listing is
     # checked on Kalshi 20 min later (pvd_waves.py darkcheck), and a DARK alert follows
@@ -772,11 +813,11 @@ def relight_msg(r: dict, want_html: bool = False):
     held_recs, held_bud = held_out_of(r)
     held_mid = held_mid_period(held_recs)
     if mid:
-        head = (f"MID-PERIOD LISTING: {g} cleared the bar (~${usd:,.0f}/day), {d_mk:,} mkts still denied"
+        head = (f"MID-PERIOD LISTING: {g} cleared the bar (~${usd:,.0f}/day){off_clause}, {d_mk:,} mkts still denied"
                 + (f", {held_n:,} held over budget" if held_n else ""))
     elif n_mk:
         # the $/day is the LISTED markets' (it read as the denied ones' after "denied")
-        head = (f"RELIGHT: {g} listed (~${usd:,.0f}/day), {d_mk:,} mkts denied"
+        head = (f"RELIGHT: {g} listed (~${usd:,.0f}/day){off_clause}, {d_mk:,} mkts denied"
                 + (f", {held_n:,} held over budget" if held_n else ""))
     elif held_n and not nw:
         # a pass that only held markets: a relight only if their period just started
@@ -806,6 +847,10 @@ def relight_msg(r: dict, want_html: bool = False):
             "By wave: " + ", ".join(f"{w} {n:,}" for w, n in where.most_common()),
             "Quoting checked on Kalshi 20 min after listing: a DARK alert follows if they rest nothing"
             ] if n_mk else []
+    if n_mk and off_ev:
+        whys.append(f"Not listed: {off_ev:,} of these events' open mkts are not on the list -- any denied or held "
+                    f"below, and any the scan never judged (no reward program on them, or outside the wave's "
+                    f"screens)")
     if late_n:
         ls = [e for e in evs if e.get("late")]
         since = min(e["since"] for e in ls if e.get("since"))
@@ -887,7 +932,11 @@ def relight_msg(r: dict, want_html: bool = False):
     if len(text) > TEXT_CHARS:
         text = text[: TEXT_CHARS - 3] + "..."
     body = [head, why, "", f"{N_NAMES} NAMES (+ listed)"]
-    body += [f"  +{i}. {ascii_text(e['name'])}  [{e['event']}, {plural(e['markets'], 'mkt')}]"
+    body += [f"  +{i}. {ascii_text(e['name'])}  [{e['event']}, {plural(e['markets'], 'mkt')}"
+             + (f" listed, {e['not_listed']:,} not listed"
+                + (f", {_already(e):,} already on the list" if _already(e) else "")
+                + f" ({e['open']:,} open)]"
+                if e.get("not_listed") is not None else "]")
              for i, e in enumerate(evs[:N_NAMES], 1)]
     if len(evs) > N_NAMES:
         body.append(f"  +{len(evs) - N_NAMES} more events")
@@ -918,6 +967,7 @@ def relight_msg(r: dict, want_html: bool = False):
         return out
     page = _relight_html(r, dict(n_mk=n_mk, usd=usd, evs=evs, named=named, skipped=skipped, d_mk=d_mk, bar=bar,
                                  ub_up=ub_up, up=up, n_sized=n_sized, held=held, held_n=held_n, budget=budget,
+                                 off_ev=off_ev,
                                  nw=nw, auto=auto, jump=jump, p0=p0, p1=p1, tot=tot, where=where,
                                  left=left, named_ub=named_ub, offs=offs, off_n=off_n, mid=mid, late_n=late_n,
                                  late_line=next((w for w in whys if w.startswith(("Not a new period",
@@ -958,7 +1008,7 @@ def _relight_html(r: dict, x: dict) -> str:
     waves = [w for w, n in x["where"].most_common() if n]
     sub = ([x["late_line"].split(". ", 1)[0][:1].lower() + x["late_line"].split(". ", 1)[0][1:]]
            if x.get("late_line") else []) \
-        + [f"{x['d_mk']:,} denied"] + ([f"{x['off_n']:,} off on purpose"] if x.get("off_n") else []) \
+        + ([f"{x['off_ev']:,} of their mkts not listed"] if n_mk and x.get("off_ev") is not None else [])         + [f"{x['d_mk']:,} denied"] + ([f"{x['off_n']:,} off on purpose"] if x.get("off_n") else []) \
         + ([f"{x['held_n']:,} held over budget"] if x["held_n"] else []) \
         + ([f"by wave: " + ", ".join(f"{w} {x['where'][w]:,}" for w in waves)] if n_mk and waves else []) \
         + ([f"programs {x['p0']} -> {x['p1']} (+{x['jump']:,})"] if x["jump"] else [])
@@ -969,9 +1019,19 @@ def _relight_html(r: dict, x: dict) -> str:
                        ("Relit / new / extended", f"{tot['relit']} / {tot['new']} / {tot['extended']}", "ink"),
                        ("Denied", f"{x['d_mk']:,}", "muted"),
                        ("Held over budget", f"{x['held_n']:,}", "amber" if x["held_n"] else "muted")])]
-    if evs:
+    if evs and any(e.get("not_listed") is not None for e in evs):
+        # NOT LISTED: each event's open markets off the list ("?" = its read failed)
+        pre = any(_already(e) for e in evs[:30])        # some listed before this relight
+        rows = [[ah.esc(e["name"]), ah.esc(e["event"]), f"{e['markets']:,}",
+                 f"{e['not_listed']:,}" if e.get("not_listed") is not None else "?"]
+                + ([f"{_already(e):,}"] if pre else [])
+                + [f"{e['open']:,}" if e.get("open") is not None else "?"] for e in evs[:30]]
+        cols = ["Event", "Kalshi event", "Listed", "Not listed"] + (["Already on"] if pre else []) + ["Open"]
+        parts += [ah.h("Listed", len(evs)), ah.table(cols, rows, right=set(range(2, len(cols))))]
+    elif evs:
         rows = [[ah.esc(e["name"]), ah.esc(e["event"]), f"{e['markets']:,}"] for e in evs[:30]]
         parts += [ah.h("Listed", len(evs)), ah.table(["Event", "Kalshi event", "Mkts"], rows, right={2})]
+    if evs:
         if len(evs) > 30:
             parts.append(ah.note(f"+{len(evs) - 30} more events"))
         if x["named"] < n_mk:

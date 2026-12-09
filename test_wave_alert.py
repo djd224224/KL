@@ -818,5 +818,118 @@ class HeldByNameTests(unittest.TestCase):
         self.assertEqual(wa._quotes(0, 7), "ask only")
 
 
+class NotListedTests(unittest.TestCase):
+    """NOT LISTED (Jack 2026-12-09, of "RELIGHT: 14 events (294 mkts) listed (~$3,438/day), 0 mkts
+    denied": "in these emails, also show number of markets not listed in event, not just number
+    listed"): each listed event's open markets on Kalshi, and how many of them are not on the list."""
+
+    FX = [f"KXAUDUSDEVENT-{d}" for d in ("05JAN272030", "14DEC262200", "16DEC262030")] + \
+         [f"KXEURUSDEVENT-{d}" for d in ("08JAN270600", "16DEC260500", "17DEC260530", "27JAN271500")] + \
+         ["KXGBPUSDEVENT-22DEC260300", "KXUSDCADEVENT-08JAN270930", "KXUSDCADEVENT-27JAN271045",
+          "KXUSDJPYEVENT-13DEC261950", "KXUSDJPYEVENT-17DEC261930", "KXUSDMXNEVENT-07JAN270930",
+          "KXUSDMXNEVENT-23DEC260800"]
+
+    def relight(self, n_mk, usd):
+        return {"since": "2026-12-09 21:45:00Z", "until": "2026-12-09 22:06:00Z", "listed": n_mk,
+                "usd_day": usd, "programs_before": 6259, "programs_now": 6573, "programs_jump": 314,
+                "passes": [{"ts": "2026-12-09 22:00:10Z", "where": "waves task / wave w1113-fxmetals main",
+                            "taken": n_mk, "new": n_mk, "relit": 0, "extended": 0, "usd_day": usd,
+                            "bar": 1.10, "skipped": {}}]}
+
+    def ev(self, e, listed, open_=None, off=None, name=None):
+        return {"event": e, "name": name or e, "markets": listed, "late": 0, "since": None, "stop": None,
+                "open": open_, "not_listed": off}
+
+    def msg(self, r, evs, **kw):
+        from unittest import mock
+        with mock.patch.object(wa, "relight_names", return_value=evs):
+            return wa.relight_msg(r, **kw)
+
+    def test_jacks_fx_relight_says_none_of_their_markets_were_left_off(self):
+        evs = [self.ev(e, 21, 21, 0) for e in self.FX]
+        text, push, subject, body, big = self.msg(self.relight(294, 3438.0), evs)
+        head = "RELIGHT: 14 events (294 mkts) listed (~$3,438/day), 0 of their mkts not listed, 0 mkts denied"
+        self.assertEqual(text.splitlines()[0], head)
+        self.assertEqual(subject, "market-wave relight: " + head)
+        self.assertIn(f"  +1. KXAUDUSDEVENT-05JAN272030  [KXAUDUSDEVENT-05JAN272030, 21 mkts listed, "
+                      f"0 not listed (21 open)]", body)
+
+    def test_markets_left_off_are_counted_and_explained(self):
+        evs = [self.ev("KXDPRESPRIMARY-28CO", 2, 5, 3, "Colorado Democratic primary"),
+               self.ev("KXDPRESPRIMARY-28NV", 1, 1, 0, "Nevada Democratic primary")]
+        text, push, subject, body, big, page = self.msg(self.relight(3, 4.0), evs, want_html=True)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "RELIGHT: 2 events (3 mkts) listed (~$4/day), 3 of their mkts not listed, "
+                                   "0 mkts denied")
+        why = ("Not listed: 3 of these events' open mkts are not on the list -- any denied or held below, and "
+               "any the scan never judged (no reward program on them, or outside the wave's screens)")
+        self.assertIn(why, lines)
+        self.assertIn(why, body)
+        self.assertIn("[KXDPRESPRIMARY-28CO, 2 mkts listed, 3 not listed (5 open)]", body)
+        self.assertIn("[KXDPRESPRIMARY-28NV, 1 mkt listed, 0 not listed (1 open)]", body)
+        self.assertIn("Not listed", page)
+        self.assertIn("3 of their mkts not listed", page)
+        self.assertNotIn("Already on", page)
+
+    def test_markets_listed_before_this_relight_are_said_apart(self):
+        # 22:01Z 12/09: KXRPRESPRIMARY-28IA had 1 market listed in the window, 14 already on the list
+        evs = [self.ev("KXRPRESPRIMARY-28IA", 1, 15, 0, "Iowa Republican primary")]
+        text, push, subject, body, big, page = self.msg(self.relight(1, 2.0), evs, want_html=True)
+        self.assertIn("[KXRPRESPRIMARY-28IA, 1 mkt listed, 0 not listed, 14 already on the list (15 open)]", body)
+        self.assertIn("Already on", page)
+        self.assertNotIn("Not listed:", text)                                # none off the list
+
+    def test_a_mid_period_listing_counts_them_too(self):
+        evs = [dict(self.ev("KXDPRESPRIMARY-28CO", 2, 4, 2), late=2, since=wa._iso("2026-12-04T05:00:00Z"),
+                    stop=wa._iso("2026-12-11T05:00:00Z"))]
+        text = self.msg(self.relight(2, 1.0), evs)[0]
+        self.assertEqual(text.splitlines()[0], "MID-PERIOD LISTING: 1 event (2 mkts) cleared the bar (~$1/day), "
+                                               "2 of their mkts not listed, 0 mkts still denied")
+
+    def test_an_unknown_count_says_nothing(self):
+        evs = [self.ev("KXDPRESPRIMARY-28CO", 2, 5, 3), self.ev("KXDPRESPRIMARY-28NV", 1)]   # NV unread
+        text, push, subject, body, big, page = self.msg(self.relight(3, 4.0), evs, want_html=True)
+        self.assertEqual(text.splitlines()[0], "RELIGHT: 2 events (3 mkts) listed (~$4/day), 0 mkts denied")
+        self.assertNotIn("Not listed:", text)
+        self.assertIn("[KXDPRESPRIMARY-28CO, 2 mkts listed, 3 not listed (5 open)]", body)
+        self.assertIn("[KXDPRESPRIMARY-28NV, 1 mkt]", body)                 # as before
+
+    def test_relight_names_counts_each_events_open_markets_off_the_list(self):
+        import sys
+        import types
+        from unittest import mock
+        doc = {"markets": {
+            "KXAUDUSDEVENT-14DEC262200-T0.6500": {"added": "scan 2026-12-09T22:00Z (new)"},
+            "KXAUDUSDEVENT-14DEC262200-T0.6510": {"added": "scan 2026-12-09T22:00Z (new)"},
+            "KXAUDUSDEVENT-14DEC262200-T0.6520": {"added": "scan 2026-12-08T05:00Z (new)"},   # listed before
+            "KXEURUSDEVENT-16DEC260500-T1.1000": {"added": "scan 2026-12-09T22:00Z (new)"}}}
+        aud = ["KXAUDUSDEVENT-14DEC262200-T0.65" + s for s in ("00", "10", "20", "30", "40")]
+        reads = []
+
+        def kalshi_get(path, params=None):
+            reads.append(dict(params or {}))
+            e = (params or {}).get("event_ticker")
+            if e == "KXAUDUSDEVENT-14DEC262200":     # 5 open (2 off the list) + 1 settled
+                return {"markets": [{"ticker": t, "status": "active"} for t in aud]
+                        + [{"ticker": "KXAUDUSDEVENT-14DEC262200-T0.6400", "status": "settled"}]}
+            if e == "KXEURUSDEVENT-16DEC260500":
+                raise OSError("read failed")
+            return {"markets": []}
+        fake = types.ModuleType("kalshi_reads")
+        fake.kalshi_get = kalshi_get
+        with mock.patch.object(wa, "load", return_value=doc), mock.patch.object(wa, "event_titles", return_value={}), \
+                mock.patch.dict(sys.modules, {"kalshi_reads": fake}):
+            evs = wa.relight_names({"since": "2026-12-09 21:45:00Z", "until": "2026-12-09 22:06:00Z"})
+        by = {e["event"]: e for e in evs}
+        aud_e = by["KXAUDUSDEVENT-14DEC262200"]
+        self.assertEqual((aud_e["markets"], aud_e["open"], aud_e["not_listed"]), (2, 5, 2))
+        eur = by["KXEURUSDEVENT-16DEC260500"]
+        self.assertEqual((eur["open"], eur["not_listed"]), (None, None))           # unknown, not 0
+        self.assertIn({"event_ticker": "KXAUDUSDEVENT-14DEC262200", "limit": 1000}, reads)
+        # an empty read is unknown too, and the count stops at N_EVENT_COUNTS events
+        with mock.patch.object(wa, "N_EVENT_COUNTS", 0):
+            self.assertEqual(wa.event_market_counts(["KXAUDUSDEVENT-14DEC262200"], doc["markets"]), {})
+
+
 if __name__ == "__main__":
     unittest.main()
