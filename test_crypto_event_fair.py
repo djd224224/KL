@@ -151,5 +151,68 @@ class TestWatch(unittest.TestCase):
         self.assertTrue(any("spot" in x for x in snap["errors"]))
 
 
+class TestSpotOnlyAssets(unittest.TestCase):
+    """SPOT-ONLY ASSETS (Jack 2026-12-09, "B, any time"): the IMM's crypto TOUCH near-spot
+    holdout reads the spot of coins with no *EVENT series of their own -- the spot and its
+    jump hold, no sigma, no markets priced."""
+
+    def _watch(self, prices, spot_assets, vol_calls):
+        def get_json(path, params):
+            if params.get("series_ticker") == "KXBTCEVENT":
+                return {"markets": [market()]}
+            return {"markets": []}
+
+        def price(asset, prev):
+            v = prices[asset].pop(0)
+            if isinstance(v, Exception):
+                raise v
+            return v
+
+        def closes(asset, n):
+            vol_calls.append(asset)
+            return [60000 * math.exp(0.02 * math.sin(i)) for i in range(400)]
+        return cef.CryptoEventWatch(get_json, lambda: ["KXBTCEVENT"], fetch_price=price,
+                                    fetch_closes=closes, spot_assets=spot_assets)
+
+    def test_a_spot_only_coin_reads_its_spot_and_no_sigma(self):
+        vol = []
+        w = self._watch({"BTC": [68000.0], "XRP": [2.41]}, lambda: ["XRP", "BTC", "NOPE"], vol)
+        snap = w.refresh(NOW)
+        self.assertEqual(snap["assets"]["XRP"]["spot"], 2.41)
+        self.assertEqual(snap["assets"]["XRP"]["spot_ts"], NOW)
+        self.assertIsNone(snap["assets"]["XRP"]["sigma"])
+        self.assertEqual(vol, ["BTC"])                        # no candles for XRP
+        self.assertNotIn("NOPE", snap["assets"])              # no Kraken pair: ignored
+        self.assertEqual(snap["assets"]["BTC"]["spot"], 68000.0)   # read once, as before
+        self.assertEqual(snap["errors"], [])
+        self.assertEqual(set(snap["markets"]), {"KXBTCEVENT-09DEC261530-T7800000"})
+
+    def test_a_spot_only_coin_jumps_and_fails_like_the_rest(self):
+        w = self._watch({"BTC": [68000.0] * 3, "XRP": [2.40, 2.45, RuntimeError("down")]},
+                        lambda: ["XRP"], [])
+        w.refresh(NOW)
+        snap = w.refresh(NOW + 30)                            # +2.1% inside 5 min
+        self.assertEqual(snap["assets"]["XRP"]["hold_until"], NOW + 30 + cef.JUMP_HOLD_SECS)
+        snap = w.refresh(NOW + 60)                            # a failed read: the spot ages
+        self.assertEqual(snap["assets"]["XRP"]["spot_ts"], NOW + 30)
+        self.assertTrue(any(x.startswith("XRP spot") for x in snap["errors"]))
+        w = self._watch({"BTC": [68000.0], "XRP": [RuntimeError("down")]}, lambda: ["XRP"], [])
+        snap = w.refresh(NOW)                                 # never read: no spot, an err
+        self.assertIsNone(snap["assets"]["XRP"]["spot"])
+        self.assertIn("spot", snap["assets"]["XRP"]["err"])
+
+    def test_a_failing_asset_list_costs_only_those_coins(self):
+        def boom():
+            raise RuntimeError("bad")
+        w = self._watch({"BTC": [68000.0]}, boom, [])
+        snap = w.refresh(NOW)
+        self.assertEqual(set(snap["assets"]), {"BTC"})
+        self.assertIn("p", snap["markets"]["KXBTCEVENT-09DEC261530-T7800000"])
+        self.assertTrue(any(x.startswith("spot assets") for x in snap["errors"]))
+        w = cef.CryptoEventWatch(None, lambda: [], fetch_price=lambda a, p: 1.0,
+                                 fetch_closes=lambda a, n: [])
+        self.assertIsNone(w.spot_assets_fn)                   # the default: none
+
+
 if __name__ == "__main__":
     unittest.main()
