@@ -3664,6 +3664,30 @@ class TestSportsAndVenueAllowlist(unittest.TestCase):
         self.assertTrue(imm.first_snow_series("KXFIRSTSNOWCHI"))
         self.assertFalse(imm.first_snow_series("KXRAINCOACHELLA"))
 
+    def test_minneapolis_first_snow_joins_the_weather_family_under_its_own_guard(self):
+        # Jack 2026-12-09: "this should quote under weather" (KXFIRSTSNOWMSP, the
+        # family watch's "1 not quoted ~$5/day | QUOTE 1"): exact series, safe-join,
+        # and the first-snow guard on the MSP snow-day row (KMSP), never Chicago's
+        a, b = IncentiveMarketMaker._allowed, IncentiveMarketMaker._blocked
+        for t in ("KXFIRSTSNOWMSP-2026-10DEC26", "KXFIRSTSNOWMSP-2026-01JAN27"):
+            self.assertFalse(b(t), t)
+            self.assertTrue(a(t), t)
+            self.assertTrue(imm.series_override(imm.series_of(t)).safe_join, t)
+        self.assertFalse(a("KXFIRSTSNOWMSPX-2026-10DEC26"))     # exact series only
+        self.assertEqual(imm.FIRST_SNOW_CITY["KXFIRSTSNOWMSP"], "MSP")
+        t = "KXFIRSTSNOWMSP-2026-13DEC26"
+        now = datetime(2026, 12, 9, 21, 0, tzinfo=timezone.utc).timestamp()
+        row = {"p": 0.24, "event": "KXSNOWDAYS-01DEC26-01APR27", "boundary": False, "ts": now - 600}
+        for markets, ok in (({"KXSNOWDAYS-01DEC26-01APR27-MSP": row}, True),
+                            ({"KXSNOWDAYS-01DEC26-01APR27-CHI": row}, False),   # Chicago's holds, not ours
+                            ({"KXSNOWDAYS-01DEC26-01APR27-MSP": dict(row, ts=now - 2 * 3600)}, False),
+                            ({}, False)):
+            with mock.patch.dict(imm._snow_days_state, {"markets": markets}),                     mock.patch.object(imm, "FIRST_SNOW_GUARD", True):
+                why, inputs = imm.first_snow_gate(t, now)
+            self.assertEqual(why == "", ok, (markets, why))
+            if not ok:
+                self.assertIn("MSP snow guard not holding", why)
+
     def test_coachella_out_the_night_before_its_weekend(self):
         # "2027-W1" carries no day: the close-anchored stop takes it out at
         # 23:59 ET the night before its weekend (Apr 9-11 / Apr 16-18, 2027)

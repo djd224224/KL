@@ -10043,11 +10043,19 @@ register_close_cutoff_days(CPI_PILOT_CUTOFF_BEFORE_CLOSE_DAYS,
 # 07:59Z the day after its weekend), the weekend rain family's 00:00 ET rule.
 # Its KXRAIN prefix is the scan's exclusion (the 7/26 rain removal), which the
 # watch read as "kept out on purpose"; naming the series here admits it.
+# MINNEAPOLIS' FIRST SNOW (Jack 2026-12-09: "this should quote under weather", of
+# the family watch's "IMM watch: 1 not quoted ~$5/day | QUOTE 1 / KXFIRSTSNOWMSP"):
+# KXFIRSTSNOWMSP-2026-<DDMONYY>, the same ladder as Chicago's at Minneapolis-St.
+# Paul International (KMSP), a trace counting; fourteen markets (10DEC26 ..
+# 01JAN27). Exact series, safe-join, and the FIRST SNOW GUARD on the snow-day
+# writer's KXSNOWDAYS MSP row (station KMSP on both rules, checked 12/09).
 _DEFAULT_WEATHER_SERIES = ",".join(["KXRAINWKND", *sorted(RAIN_DAY_SERIES), "KXHURCAT",
-                                    "KXGTEMP", "KXFIRSTSNOWCHI", "KXRAINCOACHELLA"])
+                                    "KXGTEMP", "KXFIRSTSNOWCHI", "KXFIRSTSNOWMSP",
+                                    "KXRAINCOACHELLA"])
 COACHELLA_CUTOFF_FROM_CLOSE_MIN = _env_int("IMM_COACHELLA_CUTOFF_FROM_CLOSE_MIN",
                                            3 * 1440 + 4 * 60)
 SERIES_OVERRIDES["KXFIRSTSNOWCHI"] = SeriesOverride(safe_join=True)
+SERIES_OVERRIDES["KXFIRSTSNOWMSP"] = SeriesOverride(safe_join=True)
 SERIES_OVERRIDES["KXRAINCOACHELLA"] = SeriesOverride(
     safe_join=True, cutoff_from_close_min=COACHELLA_CUTOFF_FROM_CLOSE_MIN)
 # SPORTS series allowed IN CODE (Jack 2026-09-11 pm: "allowlist
@@ -23059,10 +23067,10 @@ def snow_days_fair_c(ticker: str, now_ts: float) -> Optional[float]:
 # climatology, no guard). Fails CLOSED: no row, a stale row, or a row before
 # its season stands the whole ladder aside (cancel). The map is series -> the
 # KXSNOWDAYS city whose rules name the same station (CHI = KORD, checked
-# 12/07 on both rules). IMM_FIRST_SNOW_GUARD=0 quotes it on safe-join alone
-# (env change: restart_imm.ps1 -Task).
+# 12/07 on both rules; MSP = KMSP, checked 12/09). IMM_FIRST_SNOW_GUARD=0
+# quotes it on safe-join alone (env change: restart_imm.ps1 -Task).
 FIRST_SNOW_GUARD = os.environ.get("IMM_FIRST_SNOW_GUARD", "1") == "1"
-FIRST_SNOW_CITY = {"KXFIRSTSNOWCHI": "CHI"}
+FIRST_SNOW_CITY = {"KXFIRSTSNOWCHI": "CHI", "KXFIRSTSNOWMSP": "MSP"}
 
 
 def first_snow_series(series: str) -> bool:
