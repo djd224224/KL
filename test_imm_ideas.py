@@ -247,6 +247,61 @@ class TestRun(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(again["series_scored"], 3)
 
+    def write_config(self, rows):
+        """config_history rows [(utc iso, size)] for a nights family of KXMEMBER, one file a UTC day."""
+        for t, size in rows:
+            c = {"code:ASTEST_MLB_ENABLE": "True", "code:ASTEST_MLB_SERIES": "frozenset({'KXMEMBER'})",
+                 "code:ASTEST_MLB_SIZE_MULT": str(size), "code:NIGHT_TOTAL_SIZE_MULT_CAP": "6.666666666666667",
+                 "code:ASTEST_MLB_DAILY_LOSS": "100.0"}
+            with open(os.path.join(ii.STATUS_DIR, f"config_history_{t[:10]}.jsonl"), "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": t, "model_version": "x", "config": c}) + "\n")
+
+    def test_night_blocks_are_priced_at_the_familys_size(self):
+        """THE NIGHTS FIXES (2026-12-09): a night window at the family's x6 from the bot's run
+        config, not the pool's x3 -- rewards x 2^0.55, our fills x 2^0.73 (MODELLED); the day
+        blocks as before; IMM_IDEAS_NIGHT_SIZE=0 prices at x3."""
+        self.write_config([("2026-11-20T01:00:00+00:00", 3.0), ("2026-11-26T23:01:00+00:00", 6.0)])
+        self.assertEqual(ii.night_members(), {"KXMEMBER"})
+        self.assertEqual(ii.night_size(), 6.0)
+        now = datetime.fromtimestamp(NOW, UTC)
+        res = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, write=False)
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_SIZE": "0"}):
+            x3 = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, write=False)
+        self.assertNotIn("KXMEMBER", self.calls)                        # still read from the run config
+        good = next(sc for sc in res["ideas"] if sc["series"] == "KXGOOD" and sc["block"] == "00-07")
+        good3 = next(sc for sc in x3["ideas"] if sc["series"] == "KXGOOD" and sc["block"] == "00-07")
+        rs, fs = 2 ** 0.55, 1.66
+        self.assertEqual(good["size"], {"mult": 6.0, "rewards_x": round(rs, 3), "fills_x": round(fs, 3)})
+        self.assertIsNone(good3["size"])
+        self.assertAlmostEqual(good3["prize"], 48.0 * 7 / 24, places=2)
+        self.assertAlmostEqual(good["prize"], 48.0 * 7 / 24 * rs, places=2)
+        self.assertLess(good["trading"], good3["trading"])           # a losing tape loses more at x6
+        self.assertEqual((res["bar"]["night_size"], x3["bar"]["night_size"]), (6.0, None))
+        # every scored night block is priced up
+        nb = {r["series"]: r["prize"] for r in res["night_blocks"]}
+        nb3 = {r["series"]: r["prize"] for r in x3["night_blocks"]}
+        self.assertTrue(nb3 and all(nb[k] > nb3[k] for k in nb3 if nb3[k]))
+        # our fills x 1.66 at night (a deep tape, so the rounding does not hide it); a day block as before
+        row = {"x3": 48.0, "x3_bar": 4, "n": 4, "end": ts(2026, 12, 3, 5), "pool": 480.0}
+        deep = {"days": 45, "rows": tape_rows("KXA", ["E1", "E2", "E3", "E4"], -1.0, -12.0, ct=20000.0),
+                "jrows": jump_rows("KXA", 0.0, 6.0)}
+        n6 = ii.score_block(row, deep, ii.BLOCKS[0], NOW, random.Random(3), size=6.0)
+        n3 = ii.score_block(row, deep, ii.BLOCKS[0], NOW, random.Random(3))
+        self.assertAlmostEqual(n6["trading"] / n3["trading"], fs, places=2)
+        self.assertAlmostEqual(n6["fills_day"] / n3["fills_day"], fs, places=2)
+        a = ii.score_block(row, deep, ii.BLOCKS[1], NOW, random.Random(3), size=6.0)
+        b = ii.score_block(row, deep, ii.BLOCKS[1], NOW, random.Random(3))
+        self.assertIsNone(a["size"])
+        self.assertEqual((a["prize"], a["trading"]), (b["prize"], b["trading"]))
+        self.assertIn("at x6 ", "\n".join(ii.summary_lines(res)))
+        # the member, never quoted at night: THIN, and the lines say so
+        nm = res["night_members"]
+        self.assertEqual((nm["size"], nm["step"]), (6.0, 8.0))
+        self.assertEqual([(r["series"], r["call"], r["nights"]) for r in nm["rows"]], [("KXMEMBER", "THIN", 0)])
+        self.assertIsNone(nm["family"])
+        self.assertIn("does not bind the step", nm["cap_note"])
+        self.assertIn("Nights members' size", "\n".join(ii.summary_lines(res)))
+
     def test_every_night_block_is_kept_for_the_nights_email(self):
         # Jack 2026-11-30: the nights email shows every series considered and not added; the
         # ideas / near lists keep only their top, so the whole 00-07 table is written too
@@ -386,8 +441,9 @@ class TestRun(unittest.TestCase):
         """A night block reads night evidence only (Jack 2026-12-06: "evaluate markets only based
         on their night time behaviors"): KXGOOD lost 3 whole days and a live feed settles it, yet
         its 00-07 block is still offered -- no night record; KXNOISY lost on 3 nights inside
-        00-07 ET and is vetoed; an ADD pass goes to enrolment. The all-day veto stays for the
-        day blocks (veto())."""
+        00-07 ET and is vetoed; an ADD series' night pass stays a night idea (THE NIGHTS FIXES,
+        2026-12-09; IMM_IDEAS_NIGHT_KEEP=0 sends it to enrolment, the old routing). The all-day
+        veto stays for the day blocks (veto())."""
         adir = os.path.join(ii.CACHE_DIR, "day_archive")
         os.makedirs(adir)
         f = ["rew", "pnl", "real", "fills"]
@@ -417,6 +473,11 @@ class TestRun(unittest.TestCase):
             json.dump({"f": ["rew", "pnl", "real", "fills", "mk1"], "m": {"KXNOISY-E1-T1": [0, 0, 0, 0, 20.0]}}, fh)
         night = ii.own_block_history({"KXNOISY", "KXGOOD"}, ii.BLOCKS[0], ii.STATUS_DIR)
         self.assertNotIn("KXGOOD", night)                              # never quoted at night
+        self.assertNotIn("by_day", night["KXNOISY"])
+        # by night, for the members' size check: the same totals, night by night
+        bd = ii.own_block_history({"KXNOISY"}, ii.BLOCKS[0], ii.STATUS_DIR, by_day=True)["KXNOISY"]["by_day"]
+        self.assertEqual(sorted(bd), ["2026-10-01", "2026-10-02", "2026-10-03"])
+        self.assertEqual([round(sum(v[i] for v in bd.values()), 6) for i in range(4)], [3.0, -40.0, 1, 0])
         n = night["KXNOISY"]
         self.assertEqual((n["days"], n["first"], n["last"]), (3, "2026-10-01", "2026-10-03"))
         self.assertEqual((n["rew"], n["pnl"], n["net"], n["fills"], n["unmarked"]), (3.0, -40.0, -37.0, 1, 0))
@@ -449,18 +510,29 @@ class TestRun(unittest.TestCase):
         self.assertIsNone(good["own"])
         self.assertAlmostEqual(good["own_all_day"]["net"], -21.0, places=6)
         self.assertNotIn("KXNOISY", {s for s, _b in ideas})
-        self.assertNotIn("KXADDME", {s for s, _b in ideas})
+        self.assertIn(("KXADDME", "00-07"), ideas)                      # the night pass stays an idea
+        self.assertEqual(ideas[("KXADDME", "00-07")]["call"], "ADD")
         vet = {sc["series"]: sc["veto"] for sc in res["vetoed"]}
         self.assertIn("we quoted it 3 nights 00-07 ET (2026-10-01 to 2026-10-03): net -37.00", vet["KXNOISY"])
         self.assertNotIn("live feed", vet["KXNOISY"])
         self.assertNotIn("KXGOOD", vet)
-        self.assertEqual({sc["series"] for sc in res["enroll"]}, {"KXADDME"})
+        self.assertEqual(res["enroll"], [])                              # its day blocks lose
         rows = {r["series"]: r for r in res["night_blocks"]}
         self.assertEqual(rows["KXNOISY"]["own"]["net"], -37.0)
         self.assertEqual(rows["KXNOISY"]["own_all_day"]["days"], 0)        # on the archive, never quoted
         lines = "\n".join(ii.summary_lines(res))
         self.assertIn("VETOED KXNOISY", lines)
-        self.assertIn("ENROLL KXADDME", lines)
+        self.assertIn("PASS KXADDME 00-07 ET", lines)
+        self.assertIn("[all day: ADD]", lines)
+        self.assertNotIn("ENROLL KXADDME", lines)
+        # the old routing, by its switch
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_KEEP": "0"}):
+            old = ii.run(date(2026, 11, 27), budget=1000, now=now, fetch=self.fake_fetch, members={"KXMEMBER"},
+                         write=False)
+        self.assertNotIn("KXADDME", {sc["series"] for sc in old["ideas"]})
+        self.assertEqual({sc["series"] for sc in old["enroll"]}, {"KXADDME"})
+        self.assertIn("ENROLL KXADDME", "\n".join(ii.summary_lines(old)))
+        self.assertFalse(old["bar"]["night_keep"])
 
     def test_a_stopped_series_is_labelled_and_sorted_after_the_clean_ones(self):
         # R-261127-06: on 11/27 six of the ten passes were CPI blocks Jack had stopped on 11/11
@@ -791,7 +863,8 @@ class TestStops(unittest.TestCase):
     def test_stop_facts(self):
         with mock.patch.object(ii, "bot_block_patterns", return_value=(["(?!.*PARTYCOMBO$).*CPI.*"], None)), \
                 mock.patch.object(ii, "git_subjects", return_value=(COMMITS, None)), \
-                mock.patch.object(ii, "bot_rejections", return_value=({}, None)):     # TestRejections
+                mock.patch.object(ii, "bot_rejections", return_value=({}, None)), \
+                mock.patch.object(ii, "bot_hand_cuts", return_value=([], None)):     # TestHandCuts
             facts, meta = ii.stop_facts({"KXCPIYOY": "blocklisted", "KXCPIPARTYCOMBO": "blocklisted",
                                          "KXFREE": "not in allowlist", "KXFROZE": "frozen"})
         self.assertEqual(facts["KXCPIYOY"]["line"], 'blocked in the bot (pattern (?!.*PARTYCOMBO$).*CPI.*); '
@@ -801,7 +874,194 @@ class TestStops(unittest.TestCase):
                          f"blocked in the bot; no dated decision in {ii.STOP_LOOKBACK_DAYS} days of git log")
         self.assertIsNone(facts["KXFREE"]["line"])
         self.assertTrue(facts["KXFROZE"]["line"].startswith("frozen in the bot"))
-        self.assertEqual(meta, {"patterns": 1, "commits": 4, "errors": [], "stopped": 3})
+        self.assertEqual(meta, {"patterns": 1, "commits": 4, "hand_cuts": 0, "errors": [], "stopped": 3})
+
+
+class TestMemberSizes(unittest.TestCase):
+    """THE NIGHTS FIXES (2026-12-09): each member on its own nights, every night re-priced to
+    today's size, the next step priced on them."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="members_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, True))
+        for t, size in (("2026-11-20T01:00:00+00:00", 3.0), ("2026-12-01T03:12:00+00:00", 6.0)):
+            c = {"code:ASTEST_MLB_ENABLE": "True", "code:ASTEST_MLB_SIZE_MULT": str(size),
+                 "code:NIGHT_TOTAL_SIZE_MULT_CAP": "6.666666666666667", "code:ASTEST_MLB_DAILY_LOSS": "100.0"}
+            with open(os.path.join(self.tmp, f"config_history_{t[:10]}.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": t, "config": c}) + "\n")
+
+    @staticmethod
+    def nights(days, rew, pnl, fills=1):
+        return {"by_day": {d: [rew, pnl, fills, 0] for d in days}}
+
+    def test_calls_and_the_familys_step(self):
+        hist = ii.night_size_history(self.tmp)
+        self.assertEqual([x for _t, x in hist], [3.0, 6.0])
+        self.assertEqual(ii.size_at(hist, ts(2026, 11, 25)), 3.0)
+        self.assertEqual(ii.size_at(hist, ts(2026, 12, 5)), 6.0)
+        new = [f"2026-12-0{d}" for d in range(2, 8)]                  # 6 nights at x6
+        old = [f"2026-11-{d}" for d in range(25, 30)]                 # 5 nights at x3
+        own = {"KXUP": self.nights(new, 40.0, 0.0), "KXLOSE": self.nights(new, 1.0, -3.0),
+               "KXHOLD": self.nights(new, 1.0, 0.0), "KXTHIN": self.nights(new[:2], 50.0, 0.0),
+               "KXOLD": self.nights(old, 2.0, -1.0)}
+        nm = ii.member_sizes(set(own) | {"KXNEVER"}, 6.0, self.tmp, date(2026, 12, 8), own=own,
+                             rng=random.Random(5))
+        rs, fs = ii.size_scales(8.0, 6.0)
+        self.assertEqual((nm["step"], nm["rewards_x"], nm["fills_x"]), (8.0, round(rs, 3), round(fs, 3)))
+        rows = {r["series"]: r for r in nm["rows"]}
+        self.assertEqual({s: r["call"] for s, r in rows.items()},
+                         {"KXUP": "SIZE UP", "KXLOSE": "LOSING", "KXHOLD": "HOLD", "KXTHIN": "THIN",
+                          "KXOLD": "HOLD", "KXNEVER": "THIN"})
+        self.assertAlmostEqual(rows["KXUP"]["gain_night"], 40.0 * (rs - 1), delta=0.01)
+        self.assertAlmostEqual(rows["KXLOSE"]["gain_night"], 1.0 * (rs - 1) - 3.0 * (fs - 1), delta=0.01)
+        self.assertEqual(rows["KXLOSE"]["tax"], 3.0)
+        # the x3 nights, re-priced to x6: rewards x 2^0.55, trading x 1.66
+        r3, f3 = ii.size_scales(6.0, 3.0)
+        self.assertEqual((rows["KXOLD"]["nights"], rows["KXOLD"]["nights_at_size"]), (5, 0))
+        self.assertAlmostEqual(rows["KXOLD"]["rew_night"], 2.0 * r3, delta=0.01)
+        self.assertAlmostEqual(rows["KXOLD"]["trading_night"], -1.0 * f3, delta=0.01)
+        self.assertEqual(rows["KXUP"]["nights_at_size"], 6)
+        self.assertEqual(nm["rows"][0]["series"], "KXUP")             # best step first, THIN last
+        self.assertEqual({r["series"] for r in nm["rows"][-2:]}, {"KXTHIN", "KXNEVER"})
+        fam = nm["family"]
+        gains = [40.0 * (rs - 1), 1.0 * (rs - 1) - 3.0 * (fs - 1), 1.0 * (rs - 1), 2.0 * r3 * (rs - 1) - f3 * (fs - 1)]
+        self.assertAlmostEqual(fam["gain_night"], sum(gains), delta=0.01)
+        self.assertEqual((fam["call"], fam["p"], fam["members"], fam["thin"], fam["losing"]),
+                         ("SIZE UP", 0.0, 4, 2, ["KXLOSE"]))
+        self.assertAlmostEqual(fam["gain_without_losing"], sum(gains) - gains[1], delta=0.01)
+        self.assertEqual((nm["cap"], nm["daily_loss"]), (6.67, 100.0))
+        lines = "\n".join(ii.member_lines(nm))
+        self.assertIn("SIZE UP: the step adds", lines)
+        self.assertIn("SIZE UP KXUP", lines)
+        self.assertIn("LOSING KXLOSE", lines)
+        # a night outside the 28 days is not read; a smaller family does not clear $5
+        small = ii.member_sizes({"KXHOLD", "KXLOSE"}, 6.0, self.tmp, date(2026, 12, 8), own=own)
+        self.assertEqual(small["family"]["call"], "HOLD")
+        late = ii.member_sizes({"KXOLD"}, 6.0, self.tmp, date(2027, 1, 30), own=own)
+        self.assertEqual(late["rows"][0]["nights"], 0)
+        # the step by its knob; no size, no check
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_STEP": "9"}):
+            self.assertEqual(ii.member_sizes({"KXUP"}, 6.0, self.tmp, date(2026, 12, 8), own=own)["step"], 9.0)
+        self.assertEqual(ii.member_sizes({"KXUP"}, None, self.tmp, date(2026, 12, 8), own=own)["rows"], [])
+        self.assertEqual(ii.member_sizes(set(), 6.0, self.tmp, date(2026, 12, 8), own=own)["rows"], [])
+
+    def test_the_run_configs_size(self):
+        self.assertEqual(ii.night_size(self.tmp), 6.0)
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_SIZE": "4"}):
+            self.assertEqual(ii.night_size(self.tmp), 4.0)
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_NIGHT_SIZE": "0"}):
+            self.assertIsNone(ii.night_size(self.tmp))
+        self.assertIsNone(ii.night_size(os.path.join(self.tmp, "nope")))
+        row = {"x3": 30.0}
+        self.assertIs(ii.at_size(row, ii.BLOCKS[1], 6.0), row)
+        self.assertAlmostEqual(ii.at_size(row, ii.BLOCKS[0], 6.0)["x3"], 30.0 * 2 ** 0.55, places=6)
+
+
+CUT_BOT = '''import os
+# CUT 2026-10-03 (Jack: "yes do 1 - 4"): the KPI and food classes.
+_CUT_KPI_SERIES = (
+    "KXBA", "KXPM")
+_CUT_FOOD_SERIES = (
+    "KXSBUXSAR",
+    # the rest of the class (Jack 2026-12-04: "Yes, do those")
+    "KXMCDSBIGMAC")
+
+# GAS AND DIESEL OFF (Jack 2026-11-16: "turn off gas and diesel markets from IMM").
+_CUT_FUEL_PREFIXES = ("KXAAAGAS", "KXDIESEL")
+# KXONIONACT CUT (Jack 2026-12-02: "why is KXONIONACT-30JAN01 quoting", then
+# "Yes, take it off").
+_CUT_1202_SERIES = ("KXONIONACT",)
+# NATURAL GAS TOO (Jack 2026-11-16, the same evening: "Block natural gas too").
+_CUT_NATGAS_PREFIXES = ("KXNATGAS",)
+_CUT_FUEL_ENTRIES = (_CUT_FUEL_PREFIXES + _CUT_NATGAS_PREFIXES)
+_CA_SUFFIX_CATEGORY = (("ADS", "advertising"), ("APP", "app"),
+                       ("POS", "point of sale"), ("TTSARRAY", "tiktok shop"))
+# CARBON ARC POINT OF SALE + APPS OFF (Jack 2026-11-08: "turn off POS +
+# Apps"), after the by-data-month review.
+_CA_FAMILY_BLOCK_RAW = os.environ.get("IMM_CA_FAMILY_BLOCK", "point of sale,app").strip().lower()
+SERIES_BLOCKLIST_PREFIXES = tuple(
+    ["KXHIGH"]
+    + ["KXOWNED"]                                    # another bot
+    # KXTRUEV SUNSET (Jack 2026-09-11: "block KXTRUEV going forward").
+    + ["KXTRUEV"]
+    # (Jack 2026-09-26: "blocklist KXMLBPLAYOFFS-26")
+    + ["KXMLBPLAYOFFS-26"]
+)
+X = 1
+'''
+
+
+class TestHandCuts(unittest.TestCase):
+    """THE NIGHTS FIXES (2026-12-09): the 12/08 night scan read the gas monthly minimum as "no
+    dated decision", under Jack's 11/16 "turn off gas and diesel markets from IMM" -- a prefix
+    cut whose commit names no series. The stop column reads the bot's hand cuts."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cuts_")
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, True))
+        self.bot = os.path.join(self.tmp, "incentive_mm.py")
+        with open(self.bot, "w", encoding="utf-8") as fh:
+            fh.write(CUT_BOT)
+
+    def test_each_cut_with_jacks_words(self):
+        cuts = ii.hand_cuts(CUT_BOT)
+        got = lambda s: (lambda c: c and (c["name"], c["prefix"], c["said"], c["quote"]))(ii.hand_cut_for(s, cuts))
+        self.assertEqual(got("KXBA"), ("_CUT_KPI_SERIES", False, "2026-10-03", "yes do 1 - 4"))
+        self.assertIsNone(got("KXBAX"))                                 # an exact series, not a prefix
+        self.assertEqual(got("KXSBUXSAR"), ("_CUT_FOOD_SERIES", False, "2026-10-03", "yes do 1 - 4"))
+        self.assertEqual(got("KXMCDSBIGMAC"), ("_CUT_FOOD_SERIES", False, "2026-12-04", "Yes, do those"))
+        self.assertEqual(got("KXAAAGASMINM"), ("_CUT_FUEL_PREFIXES", True, "2026-11-16",
+                                               "turn off gas and diesel markets from IMM"))
+        self.assertEqual(got("KXONIONACT"), ("_CUT_1202_SERIES", False, "2026-12-02", "Yes, take it off"))
+        self.assertEqual(got("KXNATGASW"), ("_CUT_NATGAS_PREFIXES", True, "2026-11-16", "Block natural gas too"))
+        self.assertEqual(got("KXTRUEV"), ("SERIES_BLOCKLIST_PREFIXES", True, "2026-09-11",
+                                          "block KXTRUEV going forward"))
+        self.assertIsNone(got("KXMLBPLAYOFFS"))                         # an event prefix takes no series
+        self.assertIsNone(got("KXOWNED"))                               # no word of Jack's: not his cut
+        self.assertIsNone(got("KXHIGH"))
+        # the Carbon Arc family block, by the bot's suffix map: only for a series the scan calls blocked
+        pos = ii.hand_cut_for("KXROGUEPOS", cuts, blocked=True)
+        self.assertEqual((pos["name"], pos["suffix"], pos["said"], pos["quote"]),
+                         ("CA_FAMILY_BLOCK (point of sale)", True, "2026-11-08", "turn off POS + Apps"))
+        self.assertIsNone(ii.hand_cut_for("KXROGUEPOS", cuts))           # not blocked: the suffix proves nothing
+        self.assertEqual(ii.hand_cut_for("KXTIKTOKAPP", cuts, blocked=True)["name"], "CA_FAMILY_BLOCK (app)")
+        self.assertIsNone(ii.hand_cut_for("KXCASINOADS", cuts, blocked=True))   # advertising quotes
+        self.assertIsNone(ii.hand_cut_for("KXNICOTINEARRAY", cuts, blocked=True))
+
+    def test_stop_facts_name_the_cut_and_a_newer_commit_wins(self):
+        with mock.patch.object(ii, "BOT_SRC", self.bot), \
+                mock.patch.object(ii, "git_subjects", return_value=([], None)):
+            facts, meta = ii.stop_facts({"KXAAAGASMINM": "blocklisted", "KXFREE": "not in allowlist"})
+        f = facts["KXAAAGASMINM"]
+        self.assertIn("cut by hand in the bot (_CUT_FUEL_PREFIXES prefix KXAAAGAS, incentive_mm.py:", f["line"])
+        self.assertIn('Jack 2026-11-16: "turn off gas and diesel markets from IMM" (incentive_mm.py:', f["line"])
+        self.assertNotIn("no dated decision", f["line"])
+        self.assertEqual(f["decision"]["how"], "the bot's hand cut _CUT_FUEL_PREFIXES")
+        self.assertEqual(f["cut"]["entry"], "KXAAAGAS")
+        with mock.patch.object(ii, "BOT_SRC", self.bot), \
+                mock.patch.object(ii, "git_subjects", return_value=([], None)):
+            pos, _ = ii.stop_facts({"KXROGUEPOS": "blocklisted", "KXFREEPOS": "not in allowlist"})
+        self.assertIn("cut by hand in the bot (CA_FAMILY_BLOCK (point of sale) suffix POS", pos["KXROGUEPOS"]["line"])
+        self.assertIn('Jack 2026-11-08: "turn off POS + Apps"', pos["KXROGUEPOS"]["line"])
+        self.assertIsNone(pos["KXFREEPOS"]["line"])
+        self.assertIsNone(facts["KXFREE"]["line"])
+        self.assertEqual(meta["hand_cuts"], len(ii.hand_cuts(CUT_BOT)))
+        newer = [("abc1234", "2026-11-20", 'imm: gas min out (Jack 2026-11-20: "stop KXAAAGASMINM now")')]
+        with mock.patch.object(ii, "BOT_SRC", self.bot), \
+                mock.patch.object(ii, "git_subjects", return_value=(newer, None)):
+            facts, _ = ii.stop_facts({"KXAAAGASMINM": "blocklisted"})
+        self.assertEqual(facts["KXAAAGASMINM"]["decision"]["sha"], "abc1234")
+
+    def test_the_real_bot_cuts_gas(self):
+        # the live source of the rule: if the cut lists are renamed or reshaped, this says so
+        cuts, err = ii.bot_hand_cuts(ii.BOT_SRC)
+        self.assertIsNone(err)
+        c = ii.hand_cut_for("KXAAAGASMINM", cuts)
+        self.assertEqual((c["said"], c["prefix"]), ("2026-11-16", True))
+        self.assertIn("gas", c["quote"])
+        self.assertGreater(len(cuts), 50)
+        p = ii.hand_cut_for("KXROGUEPOS", cuts, blocked=True)
+        self.assertEqual((p["said"], p["entry"]), ("2026-11-08", "POS"))
 
 
 REJECT_BOT = '''import os

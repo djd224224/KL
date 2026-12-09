@@ -38,6 +38,22 @@ own terminals ("user"), and a process whose parent is gone ("orphan"). Belt and 
 a job running a bot script (NEVER_TOUCH, or a name ending "_mm.py") is never touched,
 and a kl_ship.py job (a land in progress) is demoted at most, never stopped. Itself never.
 
+WHEN THE BOT IS HURT (Jack 2026-12-09, "do 1", the 12/08 review's R-261208-01 as
+recommended: alert on the bot being hurt, not on free RAM alone). The guard never touches
+the Claude sessions, and on 12/08 they were what held the box's memory: claude.exe, a
+median 27 processes and 10.0 GB of 15.7 GB, while free RAM sat under 1 GB in 307 of 363
+minutes. Free RAM under 1 GB is the box's normal state, so an alert on it would come
+every hour and mean nothing. What matters is the bot: on 12/08 its cycle stalled 590 s
+and its heartbeat went 14 minutes stale. So each run also reads the IMM's heartbeat
+(status_incentive_mm.json's updated_at). When the IMM is running, its heartbeat (or its
+process start, after a restart) is HURT_MIN+ minutes old and free RAM is under
+FREE_TRIGGER_MB, one email says so and names where the memory is: the Claude Code
+sessions (count, GB, the biggest with their start times), the app, session Python jobs,
+the biggest owners, the IMM. It acts on nothing: closing sessions is Jack's call. One
+email per stall, at most one an hour, in watch and armed mode alike (not when OFF).
+A stale heartbeat with RAM to spare is imm_health_alert.py's (a wedge, not memory).
+Off: create run-logs/memguard/HURT_OFF; MEMGUARD_HURT_MIN sets the minutes.
+
 OFF SWITCH. Create run-logs/memguard/OFF (any content): no demotion and no stop; one
 email says it is off, and it still writes its one-line sample. Delete the file to turn it
 back on. Full stop: Disable-ScheduledTask -TaskName 'KL memguard'.
@@ -55,7 +71,8 @@ Samples are kept KEEP_DAYS days (MEMGUARD_KEEP_DAYS=0 keeps all), pruned once a 
 
 EMAILS (send_alert_email.py, the ALERT_EMAIL_* env): every stop; a change of mode or
 limits (the first run included), so switching it on or off is never silent;
-FAIL_ALERT_RUNS failed runs in a row, once; and, still in watch mode WATCH_REMIND_DAYS
+FAIL_ALERT_RUNS failed runs in a row, once; the IMM stalled while RAM is short (above),
+once a stall and at most once an hour; and, still in watch mode WATCH_REMIND_DAYS
 days after its first sample, once, that it has not been switched on, with the last 7
 days' report (the plan's last step must not be dropped silently). At most
 MAX_EMAILS_PER_DAY a UTC day.
@@ -93,6 +110,10 @@ KEEP_DAYS = 30              # sample files kept; MEMGUARD_KEEP_DAYS overrides (0
 FAIL_ALERT_RUNS = 30        # failed runs in a row before one email
 MAX_EMAILS_PER_DAY = 12
 WATCH_REMIND_DAYS = 9       # still in watch mode this long after the first sample: one email
+HURT_MIN = 5.0              # the IMM's heartbeat this many minutes old (RAM short): one email;
+                            # MEMGUARD_HURT_MIN overrides (0 = no such email). The health alert
+                            # says DOWN at 6, so this lands with it and says why
+HURT_EVERY_MIN = 60         # at most one bot-hurt email this often
 ELIGIBLE = ("session",)
 
 PY_NAMES = ("python.exe", "pythonw.exe", "py.exe")
@@ -100,6 +121,7 @@ NEVER_TOUCH = ("incentive_mm.py", "memguard.py", "imm_ens_watch.py", "imm_pvd_wa
                "imm_crypto_event_watch.py", "imm_dashboard_serve.py", "combo_rfq_logger.py")
 NEVER_STOP = ("kl_ship.py",)
 MB = 1024 * 1024
+IMM_STATUS = os.path.join(HERE, "run-logs", "incentive-mm", "status_incentive_mm.json")
 ET_NAME = "America/New_York"
 
 
@@ -189,6 +211,20 @@ def is_off() -> bool:
     return os.path.exists(path("OFF"))
 
 
+def hurt_min() -> float:
+    """Minutes of IMM heartbeat age that make a bot-hurt email; 0 = none (HURT_OFF file or
+    MEMGUARD_HURT_MIN=0)."""
+    if os.path.exists(path("HURT_OFF")):
+        return 0.0
+    v = (os.environ.get("MEMGUARD_HURT_MIN") or "").strip()
+    if not v:
+        return HURT_MIN
+    try:
+        return max(0.0, float(v))
+    except ValueError:
+        return HURT_MIN
+
+
 def limits() -> dict:
     return {"free_mb": FREE_TRIGGER_MB, "demote_mb": DEMOTE_MB, "stop_mb": STOP_MB}
 
@@ -221,6 +257,19 @@ def read_memory() -> dict:
     vm = psutil.virtual_memory()
     return {"free_mb": int(vm.available // MB), "total_mb": int(vm.total // MB),
             "commit_mb": None, "limit_mb": None}
+
+
+def read_imm_heartbeat():
+    """The IMM's last heartbeat (status_incentive_mm.json updated_at), epoch seconds, or
+    None when it can't be read (the bot rewrites the file every ~11 s with os.replace: a
+    read landing in the swap fails, and the next minute's run reads it again)."""
+    try:
+        with open(IMM_STATUS, encoding="utf-8") as fh:
+            st = json.load(fh)
+        return datetime.strptime(st.get("updated_at", ""), "%Y-%m-%dT%H:%M:%SZ") \
+            .replace(tzinfo=timezone.utc).timestamp()
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
 
 
 _EPOCH_AS_FILETIME = 116444736000000000
@@ -732,6 +781,90 @@ def _watch_reminder(st: dict, now: datetime, sender, row: dict) -> None:
         st["watch_reminded"] = since
 
 
+def _claude_split(procs: dict) -> dict:
+    """claude.exe by kind: the Code sessions (exe under \\claude-code\\), the desktop app
+    (\\windowsapps\\) and any other (WinGet's CLI). Reads each one's exe: only for the
+    email, never every minute."""
+    out = {"sess": [], "app": [], "other": []}
+    for r in procs.values():
+        if (r.get("name") or "") != "claude.exe":
+            continue
+        exe = (_field(r, "exe") or "").lower().replace("/", "\\")
+        k = "sess" if "\\claude-code\\" in exe else "app" if "\\windowsapps\\" in exe else "other"
+        out[k].append(r)
+    for v in out.values():
+        v.sort(key=lambda r: -(r.get("priv") or 0.0))
+    return out
+
+
+def _bot_hurt(st: dict, now: datetime, sender, row: dict, procs: dict, jobs: list,
+              lim: dict, mode: str, dry_run: bool) -> None:
+    """The IMM stalled while RAM is short: one email per stall, at most one an hour, naming
+    where the memory is (see WHEN THE BOT IS HURT). Acts on nothing."""
+    hm = hurt_min()
+    stall = row.get("imm_stall_s")
+    if hm <= 0 or mode == "off" or stall is None:
+        return
+    if stall < hm * 60.0 or row.get("free_mb") is None or row["free_mb"] >= lim["free_mb"]:
+        return
+    key = row.get("imm_quiet_since")
+    h = st.get("hurt") or {}
+    rec = {"stall_min": round(stall / 60.0, 1), "since": key}
+    row["hurt"] = rec
+    if h.get("key") == key:
+        rec["sent"] = "this stall's email already went"
+        return
+    try:
+        last = parse_iso(h.get("at") or "")
+    except (TypeError, ValueError):
+        last = None
+    if last is not None and now - last < timedelta(minutes=HURT_EVERY_MIN):
+        rec["sent"] = f"one went at {et(last)}: at most one an hour"
+        return
+    if dry_run:
+        rec["sent"] = "would email"
+        return
+    cl = _claude_split(procs)
+    sess_mb = sum(r["priv"] for r in cl["sess"])
+    app_mb = sum(r["priv"] for r in cl["app"])
+    imm = row.get("imm")
+    sj = [j for j in jobs if j["lin"] in ELIGIBLE and j["priv"] >= DETAIL_MB]
+    quiet = parse_iso(key) if key else None
+    lines = [f"The IMM's last heartbeat was {stall / 60.0:.0f} minutes ago"
+             f"{' (' + et(quiet) + ')' if quiet else ''}, and free RAM is {row['free_mb']} MB "
+             f"of {row.get('total_mb') or '?'} MB. On 12/08 this pattern stalled a cycle for "
+             f"590 s and left the bot 14 minutes without a heartbeat.", "",
+             "Where the memory is:",
+             f"- Claude Code sessions: {len(cl['sess'])} processes, {gb(sess_mb)} private"
+             + (f" (about {gb(sess_mb / len(cl['sess']))} each)" if cl["sess"] else "") + ".",
+             f"- The Claude app itself: {len(cl['app'])} processes, {gb(app_mb)}."]
+    if cl["other"]:
+        lines.append(f"- Other claude.exe (the CLI: scheduled runs, Remote Control): "
+                     f"{len(cl['other'])} processes, {gb(sum(r['priv'] for r in cl['other']))}.")
+    if cl["sess"]:
+        lines.append("- The biggest sessions: " + "; ".join(
+            f"{gb(r['priv'])}, started {et(datetime.fromtimestamp(r['ct'], timezone.utc))}"
+            for r in cl["sess"][:5] if r.get("ct")) + ".")
+    lines.append("- Session Python jobs of 100 MB+: " +
+                 ("; ".join(_job_line(j) for j in sj[:3]) if sj else "none") + ".")
+    lines.append("- Biggest owners: " + ", ".join(f"{n} x{c} {gb(m)}" for n, c, m in (row.get("top") or [])[:5]) + ".")
+    lines.append(f"- The IMM (pid {imm['pid']}): {gb(imm['priv'])} private, {gb(imm['ws'])} in RAM."
+                 if imm else "- The IMM process was not found in this read.")
+    lines += ["",
+              "What to do: close the Claude Code sessions you are not using. The memory guard "
+              "never stops a Claude session (that would end your own work), so this is yours. "
+              "If the IMM does not recover, imm_health_alert.py's DOWN email follows.",
+              "",
+              f"One email per stall, at most one an hour. Off: create {path('HURT_OFF')}. "
+              f"Samples: {path('samples_<UTC day>.jsonl')} (imm_stall_s, claude)."]
+    subj = (f"IMM stalled {stall / 60.0:.0f} min with {row['free_mb']} MB free -- Claude "
+            f"sessions hold {gb(sess_mb)}")
+    rc = _email(st, now, sender, subj, "\n".join(lines))
+    rec["rc"] = rc
+    if rc == 0:
+        st["hurt"] = {"key": key, "at": iso(now)}
+
+
 def announce_key(mode: str) -> str:
     lim = limits()
     return f"{mode}|{lim['free_mb']}|{lim['demote_mb']}|{lim['stop_mb']}|{','.join(ELIGIBLE)}"
@@ -766,10 +899,12 @@ def announce_text(mode: str):
 
 
 def run_once(now=None, snapshot=take_snapshot, memory=read_memory, actuator=None,
-             sender=send_email, dry_run=False, own_pid=None, sleep=time.sleep) -> dict:
+             sender=send_email, dry_run=False, own_pid=None, sleep=time.sleep,
+             heartbeat=None) -> dict:
     """One check: read, decide, act (armed) or record (watch), write the sample row.
     Returns the row. Raises only when the row itself can't be written."""
     now = now or utc_now()
+    heartbeat = heartbeat or read_imm_heartbeat
     t0 = time.monotonic()
     own_pid = os.getpid() if own_pid is None else own_pid
     st = load_state()
@@ -822,6 +957,16 @@ def run_once(now=None, snapshot=take_snapshot, memory=read_memory, actuator=None
                    for j in jobs if j["lin"] in ELIGIBLE and j["priv"] >= DETAIL_MB]
     row["imm"] = _imm(procs, python)
     row["top"] = _top_names(procs)
+    cl = [r["priv"] for r in procs.values() if (r.get("name") or "") == "claude.exe"]
+    row["claude"] = [len(cl), round(sum(cl))]
+    # the IMM's heartbeat age: from its last heartbeat, or from its process start when that
+    # is later (a restarted bot has HURT_MIN to write its first)
+    if row["imm"] is not None:
+        hb = heartbeat()
+        if hb is not None:
+            quiet = max(hb, procs.get(row["imm"]["pid"], {}).get("ct") or 0.0)
+            row["imm_quiet_since"] = iso(datetime.fromtimestamp(quiet, timezone.utc))
+            row["imm_stall_s"] = round(max(0.0, now.timestamp() - quiet), 1)
 
     # the demoted / would sets only hold processes that still exist
     demoted = _alive(st.get("demoted"), procs)
@@ -898,6 +1043,10 @@ def run_once(now=None, snapshot=take_snapshot, memory=read_memory, actuator=None
                     f"Memory guard stopped {top['scr']} ({gb(top['priv'])}) -- free RAM "
                     f"{mem['free_mb']} MB", "\n".join(x for x in lines if x is not None))
         row["stop_email_rc"] = rc
+    try:
+        _bot_hurt(st, now, sender, row, procs, jobs, lim, mode, dry_run)
+    except Exception as e:  # noqa: BLE001  (the email's own failure never costs the sample)
+        row["hurt_err"] = f"{type(e).__name__}: {e}"[:200]
     # a change of mode or limits (the first run too) is announced once
     key = announce_key(mode)
     if not dry_run and st.get("announced") != key:
@@ -1070,6 +1219,15 @@ def report(days: float = 7.0, end=None, out=print) -> int:
         out(f"The IMM: private median {gb(pct([i['priv'] for i in imm], .5))}, max "
             f"{gb(max(i['priv'] for i in imm))}; in RAM median {gb(pct([i['ws'] for i in imm], .5))}, "
             f"min {gb(min(i['ws'] for i in imm))}")
+    cl = [r["claude"] for r in ok if r.get("claude")]
+    if cl:
+        out(f"Claude app (claude.exe): median {pct([c[0] for c in cl], .5)} processes, "
+            f"{gb(pct([c[1] for c in cl], .5))} private; max {gb(max(c[1] for c in cl))}")
+    hm = hurt_min() or HURT_MIN
+    st_ = [r for r in ok if (r.get("imm_stall_s") or 0) >= hm * 60.0]
+    if any("imm_stall_s" in r for r in ok):
+        out(f"IMM heartbeat {hm:g}+ min old: {len(st_)} runs ({sum(1 for r in st_ if (r.get('free_mb') or 0) < FREE_TRIGGER_MB)} "
+            f"with free RAM under {FREE_TRIGGER_MB} MB); bot-hurt emails {sum(1 for r in ok if (r.get('hurt') or {}).get('rc') == 0)}")
     names = {}
     for r in ok:
         for nm, c, m in r.get("top") or []:
