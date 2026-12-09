@@ -307,6 +307,42 @@ class FingerprintAndLogTests(Base):
         self.assertEqual(out[k503]["first"], "2026-11-19")
         self.assertEqual(out[k500]["days"], {"2026-12-03": 4})
 
+    def test_a_signatures_example_is_the_newest_days_line(self):
+        # R-261208-06 (Jack 2026-12-09): the example was set once, on the first day ever seen, so
+        # 12/08's NEW 1,471-line signature showed an 11/11 line on another series
+        fp = "[IMM] ! order refused <T> ASK Nx @ N.Nc"
+
+        def day(iso, ex, n=1):
+            return {iso: {"fp": {fp: n}, "sev": {fp: "!"}, "ex": {fp: ex}}}
+
+        db = rv.update_signatures(day("2026-11-11", "KXSENATENOM-SCR-28-TSCO ASK 200x @ 88.40c"))
+        self.assertEqual(db[fp]["example_day"], "2026-11-11")
+        db = rv.update_signatures(day("2026-12-08", "KXDPRESPRIMARY-28NH-GNEW ASK 300x @ 10.80c", 1471))
+        self.assertEqual((db[fp]["example"], db[fp]["example_day"], db[fp]["first"]),
+                         ("KXDPRESPRIMARY-28NH-GNEW ASK 300x @ 10.80c", "2026-12-08", "2026-11-11"))
+        # a re-collect of an older day does not take the example back
+        db = rv.update_signatures(day("2026-11-12", "an older line"))
+        self.assertEqual(db[fp]["example_day"], "2026-12-08")
+        # a record stored before the fix (no example_day) reads as its first day, so any newer
+        # day's line replaces it
+        with open(os.path.join(rv.REVIEW_DIR, "error_signatures.json"), "w") as fh:
+            json.dump({fp: {"days": {"2026-11-11": 1}, "first": "2026-11-11", "last": "2026-11-11",
+                            "sev": "!", "example": "old"}}, fh)
+        db = rv.update_signatures(day("2026-12-08", "new"))
+        self.assertEqual(db[fp]["example"], "new")
+        # two keys a template change folds together: the newer one's example wins
+        out = rv.fold_signature_keys({
+            "x (A, B) y": {"days": {"2026-12-01": 1}, "first": "2026-12-01", "last": "2026-12-01",
+                           "example": "old line"},
+            "x (C, D) y": {"days": {"2026-12-07": 1}, "first": "2026-12-07", "last": "2026-12-07",
+                           "example": "new line", "example_day": "2026-12-07"}})
+        self.assertEqual(out["x (...) y"]["example"], "new line")
+        out = rv.fold_signature_keys({
+            "x (C, D) y": {"days": {"2026-12-07": 1}, "first": "2026-12-07", "example": "new line",
+                           "example_day": "2026-12-07"},
+            "x (A, B) y": {"days": {"2026-12-01": 1}, "first": "2026-12-01", "example": "old line"}})
+        self.assertEqual(out["x (...) y"]["example"], "new line")
+
     def test_new_lines_group_their_variants(self):
         # R-261203-06: a class of id the masks miss still shows as one line with its count
         db = {f"[IMM] ! hold failed for {v}: timeout": {"days": {DAY.isoformat(): n}, "sev": "!",
@@ -945,6 +981,58 @@ class MoatTests(Base):
         mo2 = rv.sec_moat(DAY)
         self.assertEqual(mo2["rows_added"], 2)
         self.assertEqual(len(rv._read_rows(os.path.join(rv.MOAT_DIR, "family_daily.csv"))), 56)
+
+    def test_family_trading_splits_into_new_fills_and_carry(self):
+        # R-261208-08 (Jack 2026-12-09): the Politics floor watch could not tell a quoting loss
+        # from 59 dead markets re-marking. family_daily.csv now carries pnl_new + pnl_carry = pnl
+        # (the archive's cr + cs), old rows are back-filled when their family still sums to the
+        # same pnl, and the family watch reads the split, skipping a day without one.
+        d0, d1 = DAY - timedelta(days=2), DAY - timedelta(days=1)
+        for d in (d0, d1, DAY):
+            # a new fill lost $8 and the old position re-marked -$30 and settled +$5: pnl -$33
+            self.archive(d, {"KXAAA-1-T1": _row(rew=20, pnl=-33, cr=-30, cs=5, rest=1000),
+                             "KXBBB-1-T1": _row(rew=4, pnl=1, cr=0, cs=0, rest=100)})
+        os.makedirs(rv.MOAT_DIR, exist_ok=True)
+        path = os.path.join(rv.MOAT_DIR, "family_daily.csv")
+        # rows written before the split: d0 sums the same (back-filled); d1's KXAA was grouped
+        # differently then (another pnl), so it stays blank rather than mis-split
+        rv._write_rows(path, [
+            {"day": d0.isoformat(), "family": "Fam KXAA", "rew": 20, "pnl": -33, "net": -13, "rest": 1000},
+            {"day": d0.isoformat(), "family": "Fam KXBB", "rew": 4, "pnl": 1, "net": 5, "rest": 100},
+            {"day": d1.isoformat(), "family": "Fam KXAA", "rew": 20, "pnl": -50, "net": -30, "rest": 1000},
+            {"day": d1.isoformat(), "family": "Fam KXBB", "rew": 4, "pnl": 1, "net": 5, "rest": 100}],
+            rv.FAMILY_DAILY_COLS)
+        mo = rv.sec_moat(DAY)
+        rows = {(r["day"], r["family"]): r for r in rv._read_rows(path)}
+        a = rows[(DAY.isoformat(), "Fam KXAA")]
+        self.assertEqual((float(a["pnl_new"]), float(a["pnl_carry"]), float(a["pnl"])), (-8.0, -25.0, -33.0))
+        self.assertEqual(float(rows[(d0.isoformat(), "Fam KXAA")]["pnl_new"]), -8.0)
+        self.assertEqual(rows[(d1.isoformat(), "Fam KXAA")]["pnl_new"], "")
+        self.assertEqual(float(rows[(d1.isoformat(), "Fam KXBB")]["pnl_carry"]), 0.0)
+        self.assertEqual(mo["split_filled"], 3)                   # d0 x2 and d1's KXBB
+        for r in rows.values():
+            if r["pnl_new"] != "":
+                self.assertAlmostEqual(float(r["pnl_new"]) + float(r["pnl_carry"]), float(r["pnl"]))
+        self.assertEqual(rv.sec_moat(DAY)["split_filled"], 0)    # d1's KXAA stays blank
+        # the watch: 3 days of KXAA, d1 skipped (no split), never read as 0
+        res = rv.watches_ingest(DAY, [
+            {"type": "family", "title": "aa new", "family": "Fam KXAA", "metric": "pnl_new", "days": 3, "min": -10},
+            {"type": "family", "title": "aa carry", "family": "Fam KXAA", "metric": "pnl_carry", "days": 3,
+             "min": -100},
+            {"type": "family", "title": "aa net new", "family": "Fam KXAA", "metric": "net_new", "days": 3,
+             "min": 0},
+            {"type": "family", "title": "aa net", "family": "Fam KXAA", "metric": "net", "days": 3, "min": -60}], [])
+        self.assertEqual(len(res["added"]), 4, res)
+        st = {r["title"]: (r["state"], r.get("value")) for r in rv.eval_watches(DAY)["results"]}
+        self.assertEqual(st["aa new"], ("FIRING", -16.0))
+        self.assertEqual(st["aa carry"], ("ok", -50.0))
+        self.assertEqual(st["aa net new"], ("ok", 24.0))          # rewards 40 + new fills -16
+        self.assertEqual(st["aa net"], ("ok", -56.0))             # net reads every day, d1 too
+        # a window with no split stored reads as a missing input
+        rv._write_rows(path, [{"day": DAY.isoformat(), "family": "Fam KXAA", "rew": 1, "pnl": -1, "net": 0}],
+                       rv.FAMILY_DAILY_COLS)
+        self.assertIsNone(rv._family_value(DAY, {"family": "Fam KXAA", "metric": "pnl_new", "days": 1}))
+        self.assertEqual(rv._family_value(DAY, {"family": "Fam KXAA", "metric": "net", "days": 1}), 0.0)
 
     def test_counterfactual_nets_by_family_tax(self):
         os.makedirs(rv.MOAT_DIR, exist_ok=True)
@@ -3593,6 +3681,31 @@ class EmailTests(Base):
         self.assertEqual(by["release-calendar"]["fp"], "ops-release-calendar-feeds-without-dates")
         self.assertFalse(by["shard-cash-1"]["open"])
         self.assertIn("back over its floor, or retired", by["shard-cash-1"]["status"])   # 12/06
+
+    def test_a_kind_sent_with_new_counts_across_midnight_is_not_one_email_repeated(self):
+        # R-261208-05 (12/09): 9 different "your call" mails over 24 h read "8 (+1 after),
+        # 00:03-00:09" beside the latest subject, and the review called it one email sent nine
+        # times in six minutes. The span now carries the dates and the count says the subjects
+        # differ.
+        s, e = rv.et_bounds(DAY)
+        h, now = self.H, e + 4.5 * self.H
+        rows = ([_box(s + 180 + k * 2.75 * h, f"market-wave: WAVE? Your call: {9 + k} events held for you, "
+                                              f"0 greenlit, {k} denied") for k in range(8)]
+                + [_box(e + 540, "market-wave: WAVE? Your call: 13 events held for you, 0 greenlit, 2 denied")])
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+        n = next(x for x in em["needs"] if x["fp"] == "email:wave-your-call")
+        self.assertEqual(n["when"], "11-24 00:03 to 11-25 00:09")
+        self.assertEqual(n["sent"], "8 (+1 after), each a different subject")
+        self.assertTrue(n["what"].endswith("(the latest)"), n["what"])
+        self.assertIn("sent this kind 8 (+1 after), each a different subject time(s), 11-24 00:03 to 11-25 00:09 ET",
+                      n["detail"])
+        # one subject sent again and again in one evening: as before, no dates and no subject count
+        rows = [_box(s + 20 * h + k * 60, "Gizmo ERROR: boom") for k in range(5)]
+        b = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)["box"][0]
+        self.assertEqual((b["distinct"], rv._sent_txt(b), rv._span([b["first"], b["last"]])),
+                         (1, "5", "20:00-20:04"))
+        b2 = dict(b, n=4, n_after=1, distinct=3)
+        self.assertEqual(rv._sent_txt(b2), "4 (+1 after), 3 different subjects")
 
     def test_the_bots_health_alert_is_one_kind_per_instance(self):
         # R-261207-05: "[mirror b] IMM DOWN: ..." (12/07) and the primary's "IMM DOWN: ..." (12/06)

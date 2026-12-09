@@ -3554,8 +3554,17 @@ def fold_signature_keys(db: dict) -> dict:
         cur["first"] = min(firsts) if firsts else None
         cur["last"] = max(lasts) if lasts else None
         cur.setdefault("sev", rec.get("sev"))
-        cur.setdefault("example", rec.get("example"))
+        # the newer record's example wins (R-261208-06): its day, else its last day seen
+        if rec.get("example") and (not cur.get("example") or _example_day(rec) > _example_day(cur)):
+            cur["example"] = rec["example"]
+            cur["example_day"] = _example_day(rec) or None
     return out
+
+
+def _example_day(rec: dict) -> str:
+    """The ET day a signature's stored example is from. Records stored before 12/09 have no
+    example_day: their example is the first line ever seen, so it reads as their first day."""
+    return rec.get("example_day") or rec.get("first") or ""
 
 
 def update_signatures(scanned: Dict[str, dict]) -> dict:
@@ -3564,7 +3573,13 @@ def update_signatures(scanned: Dict[str, dict]) -> dict:
     for iso, r in scanned.items():
         for fp, n in r["fp"].items():
             rec = db.setdefault(fp, {"days": {}, "first": iso, "sev": r["sev"].get(fp),
-                                     "example": r["ex"].get(fp)})
+                                     "example": r["ex"].get(fp), "example_day": iso})
+            # the example is the newest day's line (R-261208-06, Jack 2026-12-09): kept from the
+            # first day ever seen, a NEW signature's example was a month old on 12/08 and named a
+            # series none of the day's 1,471 lines were on
+            ex = r["ex"].get(fp)
+            if ex and iso >= _example_day(rec):
+                rec["example"], rec["example_day"] = ex, iso
             rec["days"][iso] = int(n)
             rec["first"] = min(rec.get("first") or iso, iso)
             rec["last"] = max(rec.get("last") or iso, iso)
@@ -5474,7 +5489,12 @@ MOAT_SHARE_BACKFILL = 7      # first run only: the cycle-log share for this many
 EDGE_RECENT, EDGE_BASE = 7, 21
 FAMILY_DAILY_COLS = ["day", "family", "rew", "pnl", "net", "fills", "cts", "rest",
                      "fe", "fe_cts", "m5", "m5_cts", "mk", "mk_cts", "m4", "m4_cts",
-                     "mt", "mt_cts", "markets", "markets_rew", "share", "pool_cov"]
+                     "mt", "mt_cts", "markets", "markets_rew", "share", "pool_cov", "pnl_new", "pnl_carry"]
+# pnl = pnl_new + pnl_carry (R-261208-08, Jack 2026-12-09: "do 1/3/4/5"): the day's new fills
+# marked to the day's end, against the start-of-day position re-marked or settled (the
+# archive's cr + cs: the split sections 1b and 12 use). A watch on net cannot tell a quoting
+# loss from dead inventory re-marking: Politics on 12/08 held 59 markets with no pool.
+FAMILY_SPLIT_BACKFILL_DAYS = 60   # rows older than this keep a blank split
 
 
 def family_rows_for(iso: str) -> Dict[str, dict]:
@@ -5485,7 +5505,7 @@ def family_rows_for(iso: str) -> Dict[str, dict]:
     fams: Dict[str, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
     for t, v in market_rows(blob):
         a = fams[_fam_key(t)]
-        for k in ("rew", "pnl", "fills", "cts", "rest", "mk", "mk_cts") + FX_KEYS:
+        for k in ("rew", "pnl", "fills", "cts", "rest", "mk", "mk_cts", "cr", "cs") + FX_KEYS:
             a[k] += _f(v.get(k))
         a["markets"] += 1
         if _f(v.get("rew")) > 0:
@@ -5494,8 +5514,33 @@ def family_rows_for(iso: str) -> Dict[str, dict]:
     for f, a in fams.items():
         a = dict(a)
         a["net"] = a.get("rew", 0.0) + a.get("pnl", 0.0)
+        a["pnl_carry"] = a.get("cr", 0.0) + a.get("cs", 0.0)
+        a["pnl_new"] = a.get("pnl", 0.0) - a["pnl_carry"]
         out[f] = a
     return out
+
+
+def backfill_family_split(rows: Dict[Tuple[str, str], dict], archived: List[str], day: date) -> int:
+    """Fill pnl_new / pnl_carry on the stored rows of the last FAMILY_SPLIT_BACKFILL_DAYS that
+    have none (R-261208-08), from the day archives. A row is filled only when the archive's
+    family sums to the row's own pnl (to the cent), so pnl_new + pnl_carry = pnl always holds;
+    a row whose family has since been regrouped stays blank and a watch skips it."""
+    lo = (day - timedelta(days=FAMILY_SPLIT_BACKFILL_DAYS)).isoformat()
+    have = set(archived)
+    todo = sorted({d for (d, _f0), r in rows.items()
+                   if lo <= d and d in have and r.get("pnl_new") in (None, "")})
+    n = 0
+    for d in todo:
+        fr = family_rows_for(d)
+        for (rd, f), r in rows.items():
+            if rd != d or r.get("pnl_new") not in (None, ""):
+                continue
+            a = fr.get(f)
+            if a is None or abs(_f(a.get("pnl")) - _f(r.get("pnl"))) > 0.01:
+                continue
+            r["pnl_new"], r["pnl_carry"] = round(_f(a["pnl_new"]), 4), round(_f(a["pnl_carry"]), 4)
+            n += 1
+    return n
 
 
 def cycle_share(day: date) -> Dict[str, dict]:
@@ -5725,13 +5770,15 @@ def sec_moat(day: date) -> dict:
             old = rows.get((d, f)) or {}
             row = {"day": d, "family": f, "markets": int(a.get("markets", 0)),
                    "markets_rew": int(a.get("markets_rew", 0))}
-            for k in ("rew", "pnl", "net", "fills", "cts", "rest", "mk", "mk_cts") + FX_KEYS:
+            for k in ("rew", "pnl", "net", "fills", "cts", "rest", "mk", "mk_cts", "pnl_new",
+                      "pnl_carry") + FX_KEYS:
                 row[k] = round(_f(a.get(k)), 4)
             s = sh.get(f) or {}
             row["share"] = s.get("share", old.get("share") or None)
             row["pool_cov"] = s.get("pool_cov", old.get("pool_cov") or None)
             rows[(d, f)] = row
             added += 1
+    split_filled = backfill_family_split(rows, archived, day)
     ordered = [rows[k] for k in sorted(rows)]
     _write_rows(path, ordered, FAMILY_DAILY_COLS)
     priors = compute_priors(ordered, day)
@@ -5761,7 +5808,7 @@ def sec_moat(day: date) -> dict:
         "config_versions": sum(1 for _ in _iter_jsonl(os.path.join(REVIEW_DIR, "config_manifest.jsonl"))),
     }
     today = [r for r in ordered if r["day"] == iso]
-    return {"assets": assets, "rows_added": added,
+    return {"assets": assets, "rows_added": added, "split_filled": split_filled,
             "edge": [e for e in edge if e["verdict"] != "steady"][:10],
             "edge_steady": sum(1 for e in edge if e["verdict"] == "steady"),
             "priors_book": priors["book"],
@@ -5823,7 +5870,12 @@ WATCH_MAX_NEW = 5            # per run
 WATCH_MAX_ACTIVE = 60
 WATCH_SINK_MAX_BYTES = 250 * 1024 * 1024
 WATCH_STALE_DAYS = 30        # never fired in this long: the weekly pass proposes retiring it
-FAMILY_METRICS = ("net", "rew", "pnl", "fills", "cts", "rest", "markets", "tax", "share")
+FAMILY_METRICS = ("net", "rew", "pnl", "fills", "cts", "rest", "markets", "tax", "share",
+                  "pnl_new", "pnl_carry", "net_new")
+# pnl_new / pnl_carry: the family's trading split into the day's new fills and its carry
+# (R-261208-08); net_new = rewards + new fills, the quoting result without old inventory
+# re-marking. A day with no split stored (older rows) is skipped, not read as 0.
+FAMILY_SPLIT_METRICS = ("pnl_new", "pnl_carry", "net_new")
 _GENERIC_FILES = {"incentive_mm.py", "test_incentive_mm.py", "imm_review.py", "send_imm_review.py",
                   "test_imm_review.py", "run_incentive_mm.ps1"}
 _TOKEN_RX = re.compile(r"\bKX[A-Z0-9]{2,}\b|\b[A-Za-z][A-Za-z0-9_]*\.(?:py|ps1)\b")
@@ -6330,6 +6382,13 @@ def _family_value(day: date, w: dict) -> Optional[float]:
     if not rows:
         return None
     m = w["metric"]
+    if m in FAMILY_SPLIT_METRICS:
+        rows = [r for r in rows if r.get("pnl_new") not in (None, "")]
+        if not rows:
+            return None
+        if m == "net_new":
+            return sum(_f(r.get("rew")) + _f(r.get("pnl_new")) for r in rows)
+        return sum(_f(r.get(m)) for r in rows)
     if m == "tax":
         rew = sum(_f(r.get("rew")) for r in rows)
         return -sum(_f(r.get("pnl")) for r in rows) / rew if rew > 0 else None
@@ -9054,10 +9113,26 @@ def _norm_subject(s: str) -> str:
 
 
 def _span(ts: List[float]) -> str:
+    """The ET times a group of mails came in. A span that crosses an ET day carries both
+    dates (R-261208-05): "00:03-00:09" for 12-08 00:03 to 12-09 00:09 read as six minutes."""
     if not ts:
         return "?"
-    a, b = et_str(min(ts), "%H:%M"), et_str(max(ts), "%H:%M")
+    lo, hi = min(ts), max(ts)
+    if et_str(lo, "%Y-%m-%d") != et_str(hi, "%Y-%m-%d"):
+        return f"{et_str(lo, '%m-%d %H:%M')} to {et_str(hi, '%m-%d %H:%M')}"
+    a, b = et_str(lo, "%H:%M"), et_str(hi, "%H:%M")
     return a if a == b else f"{a}-{b}"
+
+
+def _sent_txt(b: dict) -> str:
+    """A group's count, and how many different subjects it holds when that is more than one:
+    a group is one KIND of alert, so nine sends can be nine different counts (R-261208-05)."""
+    n = b["n"] + b["n_after"]
+    out = f"{b['n']}" + (f" (+{b['n_after']} after)" if b["n_after"] else "")
+    d = int(b.get("distinct") or 1)
+    if d > 1:
+        out += (", each a different subject" if d >= n else f", {d} different subjects")
+    return out
 
 
 _EMAIL_WHO = {"you": "you only", "fix": "a fix (any session)", "decide": "your call", "check": "read it"}
@@ -9076,8 +9151,9 @@ def _box_alerts(rows: List[dict], s: float, e: float, now: float, ev: Optional[d
         else:
             key = "~" + _norm_subject(r["subject"])
         g = groups.setdefault(key, {"key": key, "ent": ent, "sub": sub, "ts": [], "n": 0, "n_after": 0,
-                                    "inbox": 0, "unread": 0, "subject": r["subject"]})
+                                    "inbox": 0, "unread": 0, "subject": r["subject"], "subjects": set()})
         g["ts"].append(r["ts"])
+        g["subjects"].add(r["subject"])
         g["n_after" if r["ts"] >= e else "n"] += 1
         g["inbox"] += bool(r["inbox"])
         g["unread"] += not r["seen"]
@@ -9086,6 +9162,7 @@ def _box_alerts(rows: List[dict], s: float, e: float, now: float, ev: Optional[d
     for g in groups.values():
         ent = g.pop("ent") or {}
         ts = g.pop("ts")
+        g["distinct"] = len(g.pop("subjects"))
         if ent:
             who, sev, do, probe = ent["who"], ent.get("sev"), ent.get("do", ""), ent.get("probe")
         elif _EMAIL_ACT_RX.search(g["subject"]):
@@ -9254,12 +9331,13 @@ def sec_email(day: date, ev: Optional[dict] = None, fetch=None, now: Optional[fl
     for b in box:
         if not (b["open"] and b["sev"]):
             continue
-        sent_txt = f"{b['n']}" + (f" (+{b['n_after']} after)" if b["n_after"] else "")
-        needs.append({"fp": b["fp"], "sev": b["sev"], "src": "box", "what": b["subject"], "sent": sent_txt,
+        sent_txt = _sent_txt(b)
+        what = b["subject"] if b.get("distinct", 1) <= 1 else f"{b['subject']} (the latest)"
+        needs.append({"fp": b["fp"], "sev": b["sev"], "src": "box", "what": what, "sent": sent_txt,
                       "when": _span([b["first"], b["last"]]), "status": b["status"],
                       "who": _EMAIL_WHO.get(b["who"], b["who"]), "do": b["do"],
                       "title": f"Email: the box's \"{_one_line(b['subject'], 80)}\" still needs action",
-                      "detail": (f"The box sent it {sent_txt} time(s), {_span([b['first'], b['last']])} ET; "
+                      "detail": (f"The box sent this kind {sent_txt} time(s), {_span([b['first'], b['last']])} ET; "
                                  f"{b['status']}. Who acts: {_EMAIL_WHO.get(b['who'], b['who'])}. "
                                  f"To do: {b['do']}."),
                       "evidence": [f"in the inbox {b['inbox']}, unread {b['unread']} of {b['n'] + b['n_after']}"]})
@@ -9639,7 +9717,7 @@ def _ev_email(ev: dict, a) -> None:
         a("| Alert | Sent | ET | Status |")
         a("|---|---:|---|---|")
         for b in rest[:EMAIL_SHOW]:
-            a(f"| {_cell(b['subject'], 90)} | {b['n']}" + (f" (+{b['n_after']})" if b["n_after"] else "")
+            a(f"| {_cell(b['subject'], 90)} | {_sent_txt(b)}"
               + f" | {_span([b['first'], b['last']])} | {_cell(b['status'], 120)} |")
         if len(rest) > EMAIL_SHOW:
             a(f"| and {len(rest) - EMAIL_SHOW} more kinds | | | |")
