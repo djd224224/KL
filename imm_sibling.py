@@ -159,7 +159,7 @@ OWN_FILES: Tuple[str, ...] = (
     "event_live_clear.txt", "own_book_flatten.txt",
     "book_depth", "wedge_", "ca_shadow_",
     # the fairs and states the instance's own refreshers write
-    "approval_fair.json", "bway_fair.json", "cpi_fair.json",
+    "approval_fair.json", "bway_fair.json", "cpi_fair.json", "cpi_far_fair.json",
     "crypto_event_fair.json", "datacenter_fair.json", "ercot_fair.json",
     "fx_event_fair.json", "home_value_fair.json", "index_touch_fair.json",
     "listed_combo_fair.json", "mortgage_fair.json", "nfl_prop_fair.json",
