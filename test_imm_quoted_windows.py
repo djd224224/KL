@@ -203,6 +203,28 @@ class TestScan(unittest.TestCase):
         self.assertIn("LEAN IN KXAAA (Fam KXAA) 12-17 ET", lines)
         self.assertIn("tie-out vs the day archive over 10 days", lines)
 
+    def test_a_lean_in_past_the_total_size_cap_is_called_and_priced_as_an_upper_bound(self):
+        # 12/09 (Jack: "Yes, fix it"): the bot's x5 total-size cap trims only the deep-reference
+        # size (capped_ref_mult), never the hour multiple a lean-in sets; the scan refused any
+        # block at x3.34+ ("near the cap"). A block resting at x4 now leans in, priced as an
+        # upper bound; one at x1 keeps the plain price.
+        w = self.w
+        for i, d in enumerate(self.ten_days()):
+            w.hour(d, "KXAAA", 8, 1.0, mult=4.0)
+            w.hour(d, "KXAAA", 14, 10.0, mult=4.0)
+            t = f"KXAAA-D{i}-T1"
+            w.fill(d, 8, t, "bid", 50.0, 10.0, settle=0, m4=45.0)
+            w.archive[d.isoformat()] = {t: [11.0, 1, -0.5]}
+        w.write()
+        res = w.scan()
+        ln = res["lean_in"]
+        self.assertEqual([(x["group"], x["block"], x["hour_mult"]) for x in ln], [("KXAAA", "12-17", 4.0)])
+        self.assertIsNone(ln[0]["why_not"])
+        self.assertAlmostEqual(ln[0]["prize_day"], round(100.0 * (qw.lean_gain(0.1) - 1) / 10, 2))
+        self.assertIn("an upper bound: at x6 it passes the bot's x5 total-size cap", ln[0]["prize_basis"])
+        r = dict(ln[0], hour_mult=1.0)
+        self.assertNotIn("upper bound", qw.prize(r)[1])
+
     def test_a_lumpy_loser_stands_down_against_its_own_other_hours(self):
         # the RCP weekly's shape: the mornings lose big on 3 days of 10 (too
         # lumpy to clear zero) while the afternoons earn every day

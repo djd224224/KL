@@ -258,7 +258,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - **Only paying hours count** (11/28). At a \$0 pool the bot is closing inventory: unwinds, or what rests after a program ended. That resting and those fills are left out of the tests and reported on the "left out" line, and a group is quoted now only when it rested on a paying pool in the last 2 days. On the 11/26 dry run the one STAND DOWN, Carbon Arc *POS mornings, was a family that had paid \$0 since 11/12, while the bot rested breakeven unwinds there until 11/25. Before offering any call, read the group's pool history in moat/hourly/.
   - **What it calls:**
     - STAND DOWN: a block that loses and clears either test (the daily net against zero, or the block per $ resting against the group's other hours).
-    - LEAN IN: a block that beats the group's other hours per $ resting, with quiet fills and its 4h mark-out no worse.
+    - LEAN IN: a block that beats the group's other hours per $ resting, with quiet fills and its 4h mark-out no worse. The bot's x5 total-size cap is no bar (12/09): it trims only the deep-book size, never the hour multiple, so past it the prize says it is an upper bound.
     - Every call is worth \$2+ a day and survives BH across every test of the run.
   - **The losers list** holds big losing blocks that clear neither test. Treat each as a question, not a call:
     - Look at its events and ONE EVENT flag, its pick-off against its carry, and its weekday/weekend split.
