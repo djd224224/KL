@@ -19542,6 +19542,7 @@ _CONFIG_CODE_KNOBS = (
     "CPI_FAR_REFRESH_SECS",
     "CPI_FAR_CLAMP",                                        # one surface in the quotes (2026-12-08)
     "CPI_FAR_SIZE_MULT", "CPI_FAR_PRICE_MIN", "CPI_FAR_PRICE_MAX",  # x2 + the tails (2026-12-08)
+    "CPI_FAR_REACH_CENTS",                                  # within 10c of the fair (2026-12-09)
     # the weekend rain gate (2026-10-11); model knobs in rain_wknd_fair.py
     "RAIN_WKND_ENABLE", "RAIN_WKND_TOL_CENTS", "RAIN_WKND_TTL_MIN", "RAIN_WKND_CAP",
     # the ski-resort snowfall gate (2026-10-22); model knobs in resort_snow_fair.py
@@ -23582,14 +23583,15 @@ def cpi_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 # 36-month average adjusted change + 0.215 x t(4.7), from the 2010-2026
 # backtest (cpi_far_fair.py's docstring). Also out CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS
 # before close (the release), so the bot's own cutoff holds the 3M+ line whatever
-# the file says. In the quote loop the gate (fair_file_gate) stands a side aside
-# when the book is past the fair by more than CPI_FAR_TOL_CENTS, and the one-
-# surface clamp below keeps every rung at or inside the fair. Not in fair_gate_of.
+# the file says. In the quote loop the gate (fair_file_gate) caps a side whose
+# touch is past the fair by more than CPI_FAR_TOL_CENTS at fair +/- that much,
+# and the clamp below keeps every rung within CPI_FAR_REACH_CENTS of the fair
+# (10c since 2026-12-09: TEN CENTS below). Not in fair_gate_of.
 # Off: IMM_CPI_FAR_SERIES="" (env = task restart).
 CPI_FAR_SERIES = tuple(sorted({s.strip() for s in os.environ.get(
     "IMM_CPI_FAR_SERIES", "KXCPI,KXECONSTATCPI").split(",") if s.strip()}))
 CPI_FAR_TTL_MIN = _env_int("IMM_CPI_FAR_TTL_MIN", 90)
-CPI_FAR_TOL_CENTS = _env_int("IMM_CPI_FAR_TOL_CENTS", 3)
+CPI_FAR_TOL_CENTS = _env_int("IMM_CPI_FAR_TOL_CENTS", 10)  # 3 until 2026-12-09 (TEN CENTS)
 CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS = _env_float("IMM_CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS", 90.0)
 CPI_FAR_REFRESH_SECS = _env_int("IMM_CPI_FAR_REFRESH_SECS", 900)
 CPI_FAR_FILE = os.environ.get(
@@ -23606,8 +23608,8 @@ register_close_cutoff_days(CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS, ",".join(CPI_FAR_SE
 # _MAX (1-99c, the w1208-cpi wave's band) is the series band in place of the
 # global 5-90c (series_price_min / _max, the monthly rain wire): the selection
 # screen, the placement band and the pad band. RUNG_DEEP_FLOOR and
-# STICKY_PRICE_MAX still bound every at-ref rung, and the gate and the one
-# surface are unchanged: a tail side rests at or inside the fair like any other.
+# STICKY_PRICE_MAX still bound every at-ref rung, and the gate and the clamp
+# hold a tail side like any other (within CPI_FAR_REACH_CENTS of the fair).
 # Only a priced far market gets past the .*CPI.* block, so nothing near moves.
 # IMM_CPI_FAR_SIZE_MULT=1 and IMM_CPI_FAR_PRICE_MIN=5 / _MAX=90 put the old
 # ones back (env = task restart).
@@ -23666,19 +23668,36 @@ def cpi_far_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 # for the taker), and on two months the same strike never has our bid over our ask.
 # A rung past its bound moves to it; a fair under 1c rests no bid, over 99c no ask;
 # no fresh fair, nothing. Off: IMM_CPI_FAR_CLAMP=0 (env = task restart).
+# TEN CENTS (Jack 2026-12-09, of the x2 + tails book: "since it's 3M out be ok
+# resting based on the orderbook instead of using fair, as long as it's within
+# 10c of fair"). The bounds reach CPI_FAR_REACH_CENTS past the fair: every rung,
+# an exit too, rests at or under floor(fair + 10) as a bid and at or over
+# ceil(fair - 10) as an ask, so a side follows the book (joins the touch as any
+# normal-path market does) while its touch is within 10c of the fair, and the
+# gate's CPI_FAR_TOL_CENTS (3c -> 10c with it) caps a side whose touch is past
+# that at fair +/- 10. On the 12:05Z books: 201 sides had a touch past the fair
+# by 10c or less (median ~1c), none of them ours at the touch (53 behind it, 148
+# not resting); 9 sides had a touch more than 10c past it. The fair is still one
+# surface; our own quotes on two strikes of a month are now consistent only to
+# within the reach (a book crossed across strikes by up to ~20c could be traded
+# against both). IMM_CPI_FAR_REACH_CENTS=0 with IMM_CPI_FAR_TOL_CENTS=3 puts the
+# 12/08 surface back (env = task restart).
 CPI_FAR_CLAMP = os.environ.get("IMM_CPI_FAR_CLAMP", "1") != "0"
+CPI_FAR_REACH_CENTS = _env_int("IMM_CPI_FAR_REACH_CENTS", 10)
 
 
 def cpi_far_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[int]]:
-    """(bid cap, ask floor) on the far CPI surface: floor(fair) / ceil(fair) in
-    cents, None for a side with no room (a bid under 1c, an ask over 99c) and for
-    both with no fresh fair (mort_cap_quotes then drops that side)."""
+    """(bid cap, ask floor) for a far CPI market: floor(fair + reach) /
+    ceil(fair - reach) in cents (reach = CPI_FAR_REACH_CENTS; 0 = the fair
+    itself), None for a side with no room (a bid cap under 1c, an ask floor
+    over 99c) and for both with no fresh fair (mort_cap_quotes then drops that
+    side). An ask floor at or under 0 is no floor (0)."""
     e = _cpi_far_state["markets"].get(ticker)
     if e is None or now_ts - e["ts"] > CPI_FAR_TTL_MIN * 60:
         return None, None
-    f = e["p"] * 100.0
-    b, a = int(math.floor(f + 1e-9)), int(math.ceil(f - 1e-9))
-    return (b if b >= 1 else None), (a if a <= 99 else None)
+    f, r = e["p"] * 100.0, max(0, CPI_FAR_REACH_CENTS)
+    b, a = int(math.floor(f + r + 1e-9)), int(math.ceil(f - r - 1e-9))
+    return (b if b >= 1 else None), (max(0, a) if a <= 99 else None)
 
 
 # WEEKEND RAIN FAIR GATE (Jack 2026-10-11, the build above; the family is
@@ -55726,7 +55745,8 @@ class IncentiveMarketMaker:
             # FAR CPI, ONE SURFACE IN THE QUOTES (see CPI_FAR_CLAMP): after every
             # path that adds or moves a rung (an exit, the unwind, the cheap-side
             # rung, the breakeven offset), before EARN ONLY (which only drops
-            # rungs) -- no far CPI rung rests past the one fair
+            # rungs) -- no far CPI rung rests more than CPI_FAR_REACH_CENTS past
+            # the one fair
             if CPI_FAR_CLAMP and cpi_far_series(meta.series):
                 _cf_b = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
                 _cf_lim = cpi_far_bounds(t, now_ts)
@@ -59819,9 +59839,11 @@ class IncentiveMarketMaker:
                 f"{CPI_FAR_TTL_MIN}m old ({_nf} priced now; thread cpi-far-fair every "
                 f"{CPI_FAR_REFRESH_SECS}s: releases 90+ d out, none from 8h before to 6h "
                 f"after a CPI release), out "
-                f"{CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS:g} d before close, a side "
-                f"{CPI_FAR_TOL_CENTS}c past the fair stands aside; one surface: "
-                + ("every rung, an exit too, at or inside floor/ceil of the fair"
+                f"{CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS:g} d before close, a side whose "
+                f"touch is over {CPI_FAR_TOL_CENTS}c past the fair capped at that; clamp: "
+                + (f"every rung, an exit too, within {CPI_FAR_REACH_CENTS}c of the fair "
+                   f"(bid <= floor(fair+{CPI_FAR_REACH_CENTS}), ask >= "
+                   f"ceil(fair-{CPI_FAR_REACH_CENTS})), the book inside that"
                    if CPI_FAR_CLAMP else "OFF (IMM_CPI_FAR_CLAMP=0)"))
         if RELEASE_PAUSE:
             _cal = load_release_calendar(force=True)
