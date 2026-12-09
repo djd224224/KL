@@ -281,17 +281,20 @@ class DarkAndRelightWordingTests(unittest.TestCase):
         text, push, subject, body, big = wa.relight_msg(r)
         lines = text.splitlines()
         self.assertEqual(lines[0], "RELIGHT: 162 markets listed (~$195/day), 0 mkts denied, 94 held over budget")
-        held = [ln for ln in lines if ln.startswith("Held because: ")]
+        held = [ln for ln in body.splitlines() if ln.startswith("Held because: ")]
         self.assertEqual(held, ["Held because: over the scan budget ($400,000) -- the scan takes the best ROI first "
                                 "and stops at it; the rest wait for room (an ending period frees it, or raise it: "
                                 "pvd_waves.py set NAME budget N). Held by wave: w1111-elec2028 94"])
+        # (12/09) the text says it short, so the held names fit in its 900 chars
+        self.assertIn("Held because: over the scan budget ($400,000): w1111-elec2028 94", lines)
         self.assertTrue(big)
         # nothing listed, all held: still an alert, and it says why
         r2 = dict(r, listed=0, usd_day=0.0, passes=[dict(p, taken=0, relit=0, usd_day=0.0)],
                   held={"waves task / wave w1111-elec2028 main": 255})
         text, push, subject, body, big = wa.relight_msg(r2)
-        self.assertEqual(text.splitlines()[0], "RELIGHT: 255 mkts held over budget, none listed: the scan budget is "
-                                               "used up")
+        # (12/09) with no left-out file naming them, nothing tells whether their period just started:
+        # neither RELIGHT nor MID-PERIOD (HeldByNameTests has both)
+        self.assertEqual(text.splitlines()[0], "HELD: 255 mkts over budget, none listed: the scan budget is used up")
         self.assertTrue(big)
         self.assertNotIn("held", wa.relight_msg(dict(r, held={}))[0].splitlines()[0])
 
@@ -703,6 +706,116 @@ class LeftOutByNameTests(unittest.TestCase):
                          "market per period)")
         self.assertEqual(wa.deny_reason_text("off on purpose", 1, 1.10),
                          "1 off on purpose (the wave's own caps rest nothing on them; not counted as denied)")
+
+
+class HeldByNameTests(unittest.TestCase):
+    """Jack 2026-12-09, of "RELIGHT: 50 events (242 mkts) listed (~$293/day), 13 mkts denied, 2 held over
+    budget": "why 15 not quoting", then "yes fix both" (name the held markets; stop heading a held-only
+    pass that is not a new period RELIGHT -- 06:46Z: "RELIGHT: 4 mkts held over budget, none listed")."""
+
+    W = "waves task / wave w1111-elec2028 main"
+
+    @staticmethod
+    def h(t, usd, day, bid=0, ask=0, start="2026-12-09T05:00:00Z"):
+        return {"t": t, "ev": t.rsplit("-", 1)[0], "book": "5x6", "bid": bid, "ask": ask, "usd": usd,
+                "usd_day": day, "proj": round(day * 161 / 24, 3), "hrs": 161.0, "start": start,
+                "end": "2026-12-16T05:00:00Z", "relit": True, "carried": None}
+
+    def held_pass(self, at="2026-12-09T06:46:40Z", held=None, n=4, budget=True):
+        held = held if held is not None else [          # not in ROI order: the alert sorts them
+            self.h("KXRPRESPRIMARY-28PA-TMAS", 14400.0, 1.236, bid=288000),
+            self.h("KXRPRESPRIMARY-28AL-TMAS", 1406.25, 0.168, bid=28125),
+            self.h("KXRPRESPRIMARY-28IA-JKEN", 1012.5, 0.18, bid=50625),
+            self.h("KXRPRESPRIMARY-28MS-TMAS", 12375.0, 1.064, bid=247500)]
+        sk = {"no book": 1, "no quotable side": 0, "under bar": 8, "off on purpose": 1}
+        doc = {"at": at, "bar": 1.1, "skipped": dict(sk), "markets": [], "held": held}
+        if budget:
+            doc["budget"] = {"shared": 1800000.0, "own": 1500000.0, "used": 1808852.4, "used_own": 1499884.02,
+                             "held_usd": 29193.75, "more": 29077.77}
+        return {"since": "2026-12-09 06:31:00Z", "until": "2026-12-09 06:47:00Z", "listed": 0, "usd_day": 0.0,
+                "programs_before": 6060, "programs_now": 6060, "programs_jump": 0, "new_waves": [],
+                "passes": [{"ts": at.replace("T", " "), "where": self.W, "taken": 0, "new": 0, "relit": 0,
+                            "extended": 0, "usd_day": 0.0, "bar": 1.10, "over_budget": n, "budget": 1800000.0,
+                            "skipped": dict(sk)}],
+                "held": {self.W: n}, "left_out": {self.W: doc}}
+
+    def msg(self, r, **kw):
+        from unittest import mock
+        with mock.patch.object(wa, "relight_names", return_value=[]):
+            return wa.relight_msg(r, **kw)
+
+    def test_a_held_only_pass_mid_period_is_not_a_relight_and_names_them(self):
+        text, push, subject, body, big, page = self.msg(self.held_pass(), want_html=True)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "MID-PERIOD: 4 mkts held over budget, none listed: the scan budget is used up")
+        self.assertEqual(subject, "market-wave relight: " + lines[0])
+        self.assertIn("Not a new period: their programs have run since Wed 12/09 12:00 AM ET (to Wed 12/16 12:00 AM "
+                      "ET). A market left off the list is judged again every 15 min; these cleared the bar on this "
+                      "pass, but the budget has no room", lines)
+        self.assertIn("Held by wave: w1111-elec2028 4. To list them all: w1111-elec2028 +$29,078 (they put $29,194 at "
+                      "risk if every side fills, ~$2.65/day)", body)
+        self.assertIn("HELD OVER BUDGET, BY NAME (4; cleared the bar, best ROI first: the next to list when room frees)",
+                      body)
+        named = [ln for ln in body.splitlines() if ln.startswith("  h ")]
+        self.assertEqual(named[0], "  h KXRPRESPRIMARY-28IA-JKEN  book 5x6, bid only: $0.18/day, $1.21 in 161 h, at "
+                                   "$1,012 (51k)")
+        # best ROI first ($/day per $ at risk): JKEN, AL, then the two big Massie bids
+        self.assertEqual([ln.split()[1] for ln in named], ["KXRPRESPRIMARY-28IA-JKEN", "KXRPRESPRIMARY-28AL-TMAS",
+                                                           "KXRPRESPRIMARY-28MS-TMAS", "KXRPRESPRIMARY-28PA-TMAS"])
+        # the text names the first few ahead of the denied (it is cut at 900 chars)
+        self.assertIn("Held over budget, best ROI first:", lines)
+        self.assertIn("Held because: over the scan budget ($1,800,000): w1111-elec2028 4 (+$29,078 lists them all)",
+                      lines)
+        self.assertIn("h1. KXRPRESPRIMARY-28IA-JKEN: $0.18/day at $1,012", lines)
+        self.assertIn("h2. KXRPRESPRIMARY-28AL-TMAS: $0.17/day at $1,406", lines)
+        # with room, the rest are pointed to the email
+        few = self.held_pass()
+        few["left_out"][self.W]["skipped"] = few["passes"][0]["skipped"] = {"under bar": 0}
+        self.assertIn("(+1 more in the email)", self.msg(few)[0].splitlines())
+        self.assertTrue(text.isascii())
+        self.assertLessEqual(len(text), wa.TEXT_CHARS)
+        self.assertIn("Mid-period: 4 markets held over the scan budget, none listed", page)
+        self.assertIn("Held, by market", page)
+        self.assertIn("KXRPRESPRIMARY-28PA-TMAS", page)
+        self.assertIn("+$29,078", page)
+
+    def test_a_held_only_pass_at_a_period_start_is_still_a_relight(self):
+        text = self.msg(self.held_pass(at="2026-12-09T05:07:10Z"))[0]
+        self.assertTrue(text.startswith("RELIGHT: 4 mkts held over budget, none listed: the scan budget is used up"),
+                        text)
+        self.assertNotIn("Not a new period", text)
+        # one held market whose period just started: a relight
+        r = self.held_pass(held=[self.h("KXA-1", 100.0, 1.0, bid=10),
+                                 self.h("KXB-1", 100.0, 1.0, bid=10, start="2026-12-09T06:30:00Z")], n=2)
+        self.assertTrue(self.msg(r)[0].startswith("RELIGHT: 2 mkts held"))
+
+    def test_held_names_ride_on_a_listing_too_and_only_for_a_wave_still_holding(self):
+        r = self.held_pass()
+        r["listed"], r["usd_day"] = 2, 1.0
+        r["passes"][0].update(taken=2, relit=2, usd_day=1.0)
+        text, push, subject, body, big = self.msg(r)
+        self.assertTrue(text.startswith("RELIGHT: 2 markets listed (~$1/day), 9 mkts denied, 4 held over budget"), text)
+        self.assertIn("  h KXRPRESPRIMARY-28MS-TMAS  book 5x6, bid only: $1.06/day, $7.14 in 161 h, at $12,375 (248k)",
+                      body)
+        # the latest count says 0 held: a stale file's names are not shown
+        r["held"] = {self.W: 0}
+        body = self.msg(r)[3]
+        self.assertNotIn("HELD OVER BUDGET, BY NAME", body)
+        self.assertNotIn("To list them all", body)
+        # a file without the budget numbers (an older scan): names, no raise line
+        body = self.msg(self.held_pass(budget=False))[3]
+        self.assertIn("HELD OVER BUDGET, BY NAME (4;", body)
+        self.assertNotIn("To list them all", body)
+
+    def test_held_helpers(self):
+        self.assertEqual(wa.held_mid_period([]), None)
+        x = dict(self.h("KXA-1", 10.0, 1.0, bid=5), at="2026-12-09T05:59:59Z")
+        self.assertFalse(wa.held_mid_period([x]))
+        self.assertTrue(wa.held_mid_period([dict(x, at="2026-12-09T06:00:00Z")]))     # 60 min in
+        self.assertFalse(wa.held_mid_period([dict(x, at=None)]))
+        self.assertEqual(wa.held_short(x), "KXA-1: $1.00/day at $10")
+        self.assertEqual(wa._quotes(5, 7), "both sides")
+        self.assertEqual(wa._quotes(0, 7), "ask only")
 
 
 if __name__ == "__main__":
