@@ -457,6 +457,57 @@ class DaemonTests(unittest.TestCase):
         b.now += 60
         self.assertEqual(d.read()["limits"]["6_event_resting"]["state"], "trip_pending")
 
+    def test_a_trip_holds_until_the_next_5am_ct_roll_then_auto_releases(self):
+        # Jack 2026-12-09 picked "auto-release" for the ACK (memo 3d)
+        b = self.box
+        b.sink("orders", [place(b.now - 60, "e1", "KXBTCEVENT-04FEB270915-T4750000", "bid", 50, 240000)])
+        d = b.daemon()
+        d.read()
+        b.now += 40
+        line = d.read()
+        self.assertEqual(line["limits"]["6_event_resting"]["state"], "trip")
+        self.assertEqual(line["ack"], "auto_release_at_roll")
+        self.assertEqual([(h["limit"], h["key"], h["since"], h["until"]) for h in line["held"]],
+                         [("6_event_resting", "KXBTCEVENT-04FEB270915", "12-09 13:00", "12-10 06:00")])
+        self.assertEqual(line["would"], ["6_event_resting: cancel event KXBTCEVENT-04FEB270915's resting orders"])
+        # the book falls back under the line: the trip still holds, as one HELD line
+        b.sink("orders", [ev(b.now + 1, "amend", "e1", price_cents=50, count=100)])
+        b.now += 300
+        line = d.read()
+        m = line["limits"]["6_event_resting"]
+        self.assertEqual(m["state"], "ok")
+        self.assertEqual(m["held"][0]["key"], "KXBTCEVENT-04FEB270915")
+        self.assertEqual(line["would"], ["6_event_resting: HELD since 12-09 13:00 ET: cancel event "
+                                         "KXBTCEVENT-04FEB270915's resting orders (re-swept; auto-release "
+                                         "at the 5am-CT roll, 12-10 06:00 ET)"])
+        # over the line again while held: still one HELD line, the action is not doubled
+        b.sink("orders", [ev(b.now + 1, "amend", "e1", price_cents=50, count=240000)])
+        b.now += 60
+        d.read()
+        b.now += 40
+        line = d.read()
+        self.assertEqual(line["limits"]["6_event_resting"]["state"], "trip")
+        self.assertEqual([w for w in line["would"] if w.startswith("6_")],
+                         [w for w in line["would"] if w.startswith("6_event_resting: HELD since 12-09 13:00")])
+        self.assertEqual(len(line["held"]), 1)
+        # the roll, 2026-12-10 05:00 CT: auto-released
+        b.now = datetime(2026, 12, 10, 5, 0, 30, tzinfo=CT).timestamp()
+        b.heartbeat(b.now - 5)
+        line = d.read()
+        self.assertEqual(line["held"], [])
+        self.assertIn("6_event_resting: auto-released at the 5am-CT roll: KXBTCEVENT-04FEB270915 (held 17.0 h)",
+                      line["would"])
+        self.assertNotIn("held", line["limits"]["6_event_resting"])
+
+    def test_the_next_roll_is_5am_ct_across_dst(self):
+        self.assertEqual(D.next_roll(NOW), datetime(2026, 12, 10, 5, 0, tzinfo=CT).timestamp())
+        early = datetime(2026, 12, 10, 3, 0, tzinfo=CT).timestamp()
+        self.assertEqual(D.next_roll(early), datetime(2026, 12, 10, 5, 0, tzinfo=CT).timestamp())
+        spring = datetime(2027, 3, 13, 12, 0, tzinfo=CT).timestamp()
+        self.assertEqual(D.next_roll(spring), datetime(2027, 3, 14, 5, 0, tzinfo=CT).timestamp())
+        self.assertNotIn("8_venue", D.HOLDING)
+        self.assertEqual(D.HOLDING, frozenset(D.LIMITS) - {"8_venue"})
+
     def test_the_french_presidency_has_its_own_lines(self):
         b = self.box
         b.sink("orders", [place(b.now - 60, "f1", "KXFRENCHPRES-27-FBAY", "bid", 50, 420000),   # $210k
