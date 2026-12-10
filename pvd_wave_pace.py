@@ -179,10 +179,14 @@ _schedule_cache: dict = {"at": 0.0, "sch": None}
 # Now every resize read also judges each off market of the current period on its LIVE book,
 # the way the bot quotes it:
 #   * each side at its REFERENCE -- the first price, from the best end, where the program's
-#     target / 5 external contracts have built up (the bot never rests ahead of that: no lead,
-#     and no join of a thin top) -- or behind it AT the side's limit (the entry's bid_max /
-#     ask_min: the fair clamp's) where the reference is past the limit; a side with no price
-#     inside 1-99c is not quoted;
+#     target / 5 external contracts have built up (the bot's atref ladder: it never rests ahead
+#     of that, so no lead and no join of a thin top); a side whose reference is past its limit
+#     (the bot's own pvd_limits: the list's bid_max / ask_min the fair clamp walks, since the
+#     bot's live FX / crypto fair band is in its own process) or outside its price band
+#     (pmin / pmax, else PVD_PRICE_MIN-MAX, 3-97c) is out, as the bot's side guard drops it --
+#     never moved to the limit;
+#   * only a follow-the-book entry (every floor_auto wave): elsewhere the bot's limits follow
+#     the last trade, which this does not read;
 #   * at the smaller of the program's target and the side's kept size (FULL-EARN SIZE rests a
 #     wave side no lower than the target, so this is the least it would rest);
 #   * scored by the bot's own estimate_reward_share (Kalshi's walk) against the program's pool:
@@ -370,20 +374,17 @@ def _ref_px(levels: dict, need: float):
     return None
 
 
-def book_prices(y: dict, n: dict, target: float, lim_b, lim_a) -> tuple:
+def book_prices(y: dict, n: dict, target: float, lim_b, lim_a, lo: float = 1, hi: float = 99) -> tuple:
     """(bid, ask) in YES cents where the bot would rest an off market's sides on this book
-    (BOOK RE-CHECK): each side at its reference (target / 5 external contracts in), or AT its
-    limit where the reference is past it; None for a side with no reference or no price inside
-    1-99c. y / n: {price: contracts} of the YES / NO bids."""
+    (BOOK RE-CHECK): each side at its reference (target / 5 external contracts in); None for
+    a side with no reference, or whose reference is past its limit (a bid over lim_b, an ask
+    under lim_a) or outside lo-hi -- the bot's side guard drops it. y / n: {price: contracts}
+    of the YES / NO bids."""
     rb, rn = _ref_px(y, target / 5.0), _ref_px(n, target / 5.0)
-    pb = pa = None
-    if rb is not None:
-        pb = rb if lim_b is None or rb <= float(lim_b) else int(math.floor(float(lim_b) + 1e-9))
-    if rn is not None:
-        ra = 100 - rn
-        pa = ra if lim_a is None or ra >= float(lim_a) else int(math.ceil(float(lim_a) - 1e-9))
-    return (pb if pb is not None and 1 <= pb <= 99 else None,
-            pa if pa is not None and 1 <= pa <= 99 else None)
+    ra = 100 - rn if rn is not None else None
+    pb = rb if rb is not None and (lim_b is None or rb <= float(lim_b)) and lo <= rb <= hi else None
+    pa = ra if ra is not None and (lim_a is None or ra >= float(lim_a)) and lo <= ra <= hi else None
+    return pb, pa
 
 
 def book_judge(m: dict, ob: dict, prog: dict, imm_mod) -> dict:
@@ -394,8 +395,11 @@ def book_judge(m: dict, ob: dict, prog: dict, imm_mod) -> dict:
     y = {int(p): float(q) for p, q in y0 if float(q) > 0}
     n = {int(p): float(q) for p, q in n0 if float(q) > 0}
     tgt, df, pool = float(prog["target"]), float(prog["df"]), float(prog["pool"])
-    lim_b, lim_a = (m.get("limits") or [None, None])[:2]
-    pb, pa = book_prices(y, n, tgt, lim_b, lim_a)
+    ent = m.get("lim_entry") or {}
+    lim_b, lim_a = imm_mod.pvd_limits(ent, None, m["ticker"])         # the bot's own limits
+    lo = float(ent.get("pmin", imm_mod.PVD_PRICE_MIN))                 # ...and its band
+    hi = float(ent.get("pmax", imm_mod.PVD_PRICE_MAX))
+    pb, pa = book_prices(y, n, tgt, lim_b, lim_a, lo, hi)
     sb, sa = (float(x or 0) for x in (m.get("pre_sizes") or [0, 0])[:2])
     nb = min(tgt, sb) if pb is not None and sb > 0 else 0.0
     na = min(tgt, sa) if pa is not None and sa > 0 else 0.0
@@ -406,7 +410,7 @@ def book_judge(m: dict, ob: dict, prog: dict, imm_mod) -> dict:
                                                  own, tgt, df, own_in_book=False)
     proj = float(m.get("banked") or 0.0) + pool * frac * float(m.get("hrs") or 0.0) / 24.0
     return {"proj": round(proj, 3), "share": round(frac, 5), "pool": round(pool, 2),
-            "bid": [pb, nb], "ask": [pa, na],
+            "bid": [pb, nb], "ask": [pa, na], "limits": [lim_b, lim_a],
             "book": f"{max(y) if y else '-'}x{100 - max(n) if n else '-'}"}
 
 
@@ -463,6 +467,7 @@ def book_check(res: dict, now: datetime, imm_mod=None, progs=None, books=None) -
     keep = set(res.get("keep_off") or [])
     cands = [m for m in res.get("markets") or []
              if m.get("status") == "off" and m.get("pre_off") and m.get("pre_sizes")
+             and (m.get("lim_entry") or {}).get("follow_book")
              and float(m.get("hrs") or 0) > 0 and m["ticker"] not in keep and m.get("series") not in keep
              and (_ts(m.get("period_start")) or 0) <= nts]
     out["cands"] = len(cands)
@@ -831,11 +836,13 @@ def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, b
             m["pre_off"] = isinstance(e.get("pre_off"), dict)
             if m["pre_off"]:
                 # BOOK RE-CHECK: what it comes back at (its multiple and kept sizes) and where its
-                # sides may rest (the tune keeps its limits current while it is off)
+                # sides may rest (the bot's pvd_limits on these; the tune keeps them current while
+                # it is off)
                 po = e["pre_off"]
                 m["pre_off_x"] = float(po.get("size_mult") or 1.0)
                 m["pre_sizes"] = [float(po.get(k) or po.get("size") or 0) for k in ("bid_size", "ask_size")]
-                m["limits"] = [e.get("bid_max"), e.get("ask_min")]
+                m["lim_entry"] = {k: e[k] for k in ("follow_book", "bid_max", "ask_min", "cushion", "kind",
+                                                    "pmin", "pmax") if e.get(k) is not None}
         if m["status"] == "judged":
             proj = proj_at(1.0, j, banked, hrs, 0.0)
             x, p_max = needed_mult(j, banked, hrs, m0, a.aim, res["max_mult"], res["real"])
@@ -1211,8 +1218,8 @@ def cmd_resize(a) -> int:
               f"{len(a.reach_granted)} held one already")
     if bsum["cands"] or plan["book_spent"] or bsum["skipped"]:
         live_ = {m["ticker"]: m for m in res["markets"]}
-        print(f"  book re-check (off markets on their live book: each side at its reference, or its limit "
-              f"behind it; the target a side): {bsum['cands']} off, {bsum['read']} read"
+        print(f"  book re-check (off markets on their live book: each side at its reference, out past its "
+              f"limit; the target a side): {bsum['cands']} off, {bsum['read']} read"
               + (f", {bsum['failed']} failed" if bsum["failed"] else "")
               + (f", {bsum['no_program']} with no program" if bsum["no_program"] else "")
               + (f" -- {bsum['skipped']}" if bsum["skipped"] else "")
@@ -1222,8 +1229,9 @@ def cmd_resize(a) -> int:
                  if plan["book_spent"] else ""))
         for t in plan["book_candidates"]:
             bk = live_[t]["book"]
-            print(f"    {t}: book {bk['book']}, bid {bk['bid'][0]}c x{bk['bid'][1]:g} / ask {bk['ask'][0]}c "
-                  f"x{bk['ask'][1]:g} -> {bk['share']:.2%} of ${bk['pool']:g}/day, ${bk['proj']:.2f} by the stop"
+            print(f"    {t}: book {bk['book']}, limits {bk['limits'][0]}/{bk['limits'][1]}, bid {bk['bid'][0]}c "
+                  f"x{bk['bid'][1]:g} / ask {bk['ask'][0]}c x{bk['ask'][1]:g} -> {bk['share']:.2%} of "
+                  f"${bk['pool']:g}/day, ${bk['proj']:.2f} by the stop"
                   + (f"; back at x{plan['book_restore'][t]:g}" if t in plan["book_restore"] else ""))
     by = collections.Counter(round(x, 2) for x in plan["up"].values())
     if by:

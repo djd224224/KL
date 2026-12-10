@@ -1209,8 +1209,9 @@ OPEN_SCHED = {"maintenance_windows": [], "standard_hours": [dict(
 class BookRecheck(unittest.TestCase):
     """BOOK RE-CHECK (2026-12-10, Jack: "yes turn them on, fix the root issue"): a market the $1
     floor turned off is judged again on its live book each read, at the price the bot rests at
-    (its reference -- never ahead of 200 contracts -- or its limit behind it), and comes back at
-    its multiple on two reads at the aim. Scored by the bot's own estimate_reward_share."""
+    (its reference -- never ahead of 200 contracts; a side past its limit or band is out, as the
+    bot's side guard drops it), and comes back at its multiple on two reads at the aim. Scored
+    with the bot's own pvd_limits and estimate_reward_share."""
     T = "KXFOO-16DEC-T1"
     S, P = "2026-12-13T05:00:00Z", "2026-12-09T22:00:50Z"
     PROG = {"target": 1000.0, "df": 0.5, "pool": 18.23}
@@ -1264,10 +1265,14 @@ class BookRecheck(unittest.TestCase):
          pp.subprocess.run, pp._live_programs, pp._read_book, pp.exchange_schedule, pp.BOOK_CHECK,
          sys.modules["incentive_mm"]) = self.saved
 
-    def _off(self, t=None, x=5.0, sizes=(1500, 7500), limits=(42, 43), banked=0.02, hrs=64.0, stop=None):
+    def _off(self, t=None, x=5.0, sizes=(1500, 7500), limits=(42, 43), banked=0.02, hrs=64.0, stop=None,
+             follow=True):
         t = t or self.T
+        le = {"bid_max": limits[0], "ask_min": limits[1]}
+        if follow:
+            le["follow_book"] = True
         return {"ticker": t, "series": t.split("-")[0], "m0": 0, "status": "off", "pre_off": True,
-                "pre_off_x": x, "pre_sizes": list(sizes), "limits": list(limits), "banked": banked, "hrs": hrs,
+                "pre_off_x": x, "pre_sizes": list(sizes), "lim_entry": le, "banked": banked, "hrs": hrs,
                 "stop": stop or self.S, "period_start": self.P, "costs": {}}
 
     def _run(self, markets, prev_book=None, keep_off=(), now=None):
@@ -1294,15 +1299,21 @@ class BookRecheck(unittest.TestCase):
     def _bk(self, m, ob=None, prog=None):
         return pp.book_judge(m, ob or self.GOOD, prog or self.PROG, self.imm)
 
-    def test_prices_at_the_reference_never_ahead_of_it_or_at_the_limit_behind_it(self):
+    def test_prices_at_the_reference_and_out_past_a_limit_or_the_band(self):
         y, n = {45: 4.0, 40: 5000.0}, {55: 150.0, 54: 60.0, 50: 9000.0}
         self.assertEqual(pp.book_prices(y, n, 1000.0, None, None), (40, 46))   # never the 4-lot at 45c
-        self.assertEqual(pp.book_prices(y, n, 1000.0, 38, 47), (38, 47))       # the limits: behind, at them
-        self.assertEqual(pp.book_prices(y, n, 1000.0, 40.6, 45.2), (40, 46))   # inside them: the reference
-        self.assertEqual(pp.book_prices(y, n, 1000.0, 0, 103), (None, None))   # no price inside 1-99c
+        self.assertEqual(pp.book_prices(y, n, 1000.0, 40.6, 45.2), (40, 46))   # inside the limits
+        self.assertEqual(pp.book_prices(y, n, 1000.0, 39, 47), (None, None))   # past them: out, not moved
+        self.assertEqual(pp.book_prices(y, n, 1000.0, 40, 46), (40, 46))       # at them: in
+        self.assertEqual(pp.book_prices(y, n, 1000.0, None, None, 41, 45), (None, None))   # outside the band
         self.assertEqual(pp.book_prices({45: 100.0}, n, 1000.0, None, None), (None, 46))   # never 200 deep
         bk = self._bk(self._off(), ob=_ob(y, n))
-        self.assertEqual((bk["bid"], bk["ask"]), ([40, 1000.0], [46, 1000.0]))  # limits (42, 43): inside them
+        self.assertEqual((bk["bid"], bk["ask"], list(bk["limits"])), ([40, 1000.0], [46, 1000.0], [42, 43]))
+        bk = self._bk(self._off(), ob=_ob({2: 5000.0}, {55: 5000.0}))         # a 2c bid: under the 3-97c band
+        self.assertEqual((bk["bid"], bk["ask"]), ([None, 0.0], [45, 1000.0]))
+        bk = self._bk(dict(self._off(), lim_entry={"follow_book": True, "bid_max": 42, "ask_min": 43, "pmin": 1}),
+                      ob=_ob({2: 5000.0}, {55: 5000.0}))                     # the entry's own band
+        self.assertEqual(bk["bid"], [2, 1000.0])
 
     def test_the_target_a_side_or_less_and_the_bots_own_walk(self):
         bk = self._bk(self._off(sizes=(300, 7500)))
@@ -1313,9 +1324,12 @@ class BookRecheck(unittest.TestCase):
         self.assertGreater(f, 0.05)
         self.assertAlmostEqual(bk["share"], round(f, 5))
         self.assertAlmostEqual(bk["proj"], round(0.02 + 18.23 * f * 64 / 24, 3))
-        behind = self._bk(self._off(limits=(30, 50)))         # the fair keeps both sides behind 5,000-lots
-        self.assertEqual((behind["bid"][0], behind["ask"][0]), (30, 50))
-        self.assertLess(behind["proj"], 0.5)
+        out = self._bk(self._off(limits=(30, 50)))            # the fair keeps both references out
+        self.assertEqual((out["bid"], out["ask"], out["share"], out["proj"]), ([None, 0.0], [None, 0.0], 0.0, 0.02))
+        one = self._bk(self._off(limits=(42, 50)))            # one side out: the bot's walk on the other
+        f1, _q = self.imm.estimate_reward_share([[40, 500.0], [39, 5000.0]], [[55, 300.0], [54, 5000.0]],
+                                                [("bid", 40, 1000.0)], 1000.0, 0.5, own_in_book=False)
+        self.assertEqual((one["bid"][0], one["ask"][0], one["share"]), (40, None, round(f1, 5)))
 
     def test_back_at_its_multiple_on_the_second_read_at_the_aim(self):
         t2 = "KXFOO-16DEC-T2"
@@ -1327,7 +1341,7 @@ class BookRecheck(unittest.TestCase):
         self.assertEqual(mult, {self.T: 0, t2: 0})
         self.assertEqual(sorted(st["book_candidates"]), [self.T, t2])
         self.assertIn("2 off, 2 read; 2 at $1.20+ (0 back on now", out)
-        self.assertIn(f"{self.T}: book 40x45, bid 40c x1000 / ask 45c x1000", out)
+        self.assertIn(f"{self.T}: book 40x45, limits 42/43, bid 40c x1000 / ask 45c x1000", out)
         mult, st, out = self._run([self._off(), self._off(t2, x=1.0)], prev_book=[self.T])
         self.assertEqual(mult, {self.T: 5.0, t2: 0})                       # T2: its first read this time
         mult, st, out = self._run([self._off(t2, x=1.0)], prev_book=[t2])
@@ -1352,9 +1366,12 @@ class BookRecheck(unittest.TestCase):
         with open(self.mult, "w", encoding="utf-8") as fh:
             json.dump({self.T: 0}, fh)
         os.remove(self.book)
-        self.books[self.T] = _ob({40: 500, 39: 900000}, {55: 300, 54: 900000})
-        self.progs[self.T]["pool"] = 18.23                          # behind two 900k walls: next to nothing
-        mult, st, out = self._run([self._off(limits=(39, 46))], prev_book=[self.T])
+        self.books[self.T] = _ob({40: 150, 39: 900000}, {55: 150, 54: 900000})
+        self.progs[self.T]["pool"] = 18.23                          # at two 900k walls: next to nothing
+        bk = self._bk(self._off(limits=(45, 40)), ob=self.books[self.T])
+        self.assertEqual((bk["bid"][0], bk["ask"][0]), (39, 46))
+        self.assertLess(bk["proj"], 0.1)
+        mult, st, out = self._run([self._off(limits=(45, 40))], prev_book=[self.T])
         self.assertEqual((mult, st["book_candidates"]), ({self.T: 0}, []))
 
     def test_twice_a_period_at_most_and_a_relight_starts_over(self):
@@ -1402,8 +1419,10 @@ class BookRecheck(unittest.TestCase):
         pp.BOOK_CHECK = True
         n = len(self.reads)
         res = {"markets": [dict(self._off(), pre_sizes=None), dict(self._off(), hrs=0.0),
-                           dict(self._off(), period_start="2026-12-11T00:00:00Z")], "keep_off": []}
-        self.assertEqual(pp.book_check(res, thu + timedelta(hours=3))["cands"], 0)   # no sizes / over / not begun
+                           dict(self._off(), period_start="2026-12-11T00:00:00Z"), self._off(follow=False)],
+               "keep_off": []}
+        # no sizes / period over / not begun / limits off the last trade (not follow-the-book)
+        self.assertEqual(pp.book_check(res, thu + timedelta(hours=3))["cands"], 0)
         self.assertEqual(len(self.reads), n)
 
     def test_a_failure_changes_nothing_and_the_pass_goes_on(self):
@@ -1416,6 +1435,26 @@ class BookRecheck(unittest.TestCase):
         mult, st, out = self._run([self._off()], prev_book=[self.T])
         self.assertEqual((mult, st["book_candidates"]), ({self.T: 0}, []))
         self.assertIn("failed to load", out)
+        import importlib.abc
+        import importlib.util
+
+        class Boom(importlib.abc.MetaPathFinder, importlib.abc.Loader):   # its own start-up raises
+            def find_spec(self, name, path=None, target=None):
+                return importlib.util.spec_from_loader(name, self) if name == "incentive_mm" else None
+
+            def create_module(self, spec):
+                return None
+
+            def exec_module(self, module):
+                raise RuntimeError("the bot's start-up broke")
+        sys.modules.pop("incentive_mm", None)
+        boom_ = Boom()
+        sys.meta_path.insert(0, boom_)
+        try:
+            sk = pp.book_check({"markets": [self._off()], "keep_off": []}, datetime.now(timezone.utc))["skipped"]
+        finally:
+            sys.meta_path.remove(boom_)
+        self.assertIn("failed to load (RuntimeError: the bot's start-up broke)", sk)
         sys.modules["incentive_mm"] = self.imm
 
         def boom(tickers, nts):
@@ -1428,7 +1467,7 @@ class BookRecheck(unittest.TestCase):
     def test_measure_keeps_the_sizes_limits_and_keep_off(self):
         _save_reg({"wt": _wave(keep_off=["KXFOO-26NOV-T9"])})
         L = {"KXFOO-26NOV-T2": {"stop": LATER, "size": 0, "pinned": "0 a side", "bid_max": 41.0, "ask_min": 58,
-                                "pre_off": {"size": 1500, "ask_size": 7500, "size_mult": 5.0}},
+                                "follow_book": True, "pre_off": {"size": 1500, "ask_size": 7500, "size_mult": 5.0}},
              "KXFOO-26NOV-T3": {"stop": LATER, "size": 0, "pinned": "0 a side",
                                 "pre_off": {"size": 300, "bid_size": None}}}
         a = argparse.Namespace(aim=1.20, max_mult=5.0, real=0.65, window_min=60, keep_within=0.05, no_off=False)
@@ -1438,9 +1477,10 @@ class BookRecheck(unittest.TestCase):
         m = {x["ticker"]: x for x in res["markets"]}
         self.assertEqual(res["keep_off"], ["KXFOO-26NOV-T9"])
         self.assertEqual((m["KXFOO-26NOV-T2"]["pre_off_x"], m["KXFOO-26NOV-T2"]["pre_sizes"],
-                          m["KXFOO-26NOV-T2"]["limits"]), (5.0, [1500.0, 7500.0], [41.0, 58]))
+                          m["KXFOO-26NOV-T2"]["lim_entry"]),
+                         (5.0, [1500.0, 7500.0], {"follow_book": True, "bid_max": 41.0, "ask_min": 58}))
         self.assertEqual((m["KXFOO-26NOV-T3"]["pre_off_x"], m["KXFOO-26NOV-T3"]["pre_sizes"],
-                          m["KXFOO-26NOV-T3"]["limits"]), (1.0, [300.0, 300.0], [None, None]))
+                          m["KXFOO-26NOV-T3"]["lim_entry"]), (1.0, [300.0, 300.0], {}))
 
 
 if __name__ == "__main__":
