@@ -60,6 +60,8 @@ $global:EmptyReads = 0          # clean reads that miss a bot that is still up
 $global:ChainFails = $false     # every chain read after the task stops fails
 $global:TaskStopped = $false
 $global:HandoverAfter = 0       # sleeps before the bot hands over once asked
+$global:RelaunchAs = $null      # the launcher's relaunch: a fresh bot python right after a handover
+$global:RelaunchPid = 0
 function Get-ImmChain {
     if ($global:ChainFails -and $global:TaskStopped) { $script:ProcReadFailed = $true; return @() }
     $script:ProcReadFailed = $false
@@ -112,10 +114,18 @@ function Start-Sleep {
     if ($global:HandsOver -and (Test-Path $req) -and $global:HandoverAfter -gt 0) {
         $global:HandoverAfter--
     } elseif ($global:HandsOver -and (Test-Path $req)) {
-        foreach ($b in @($global:Procs | Where-Object { $_.Rank -eq 3 })) {
+        $n = 0
+        foreach ($b in @($global:Procs | Where-Object { $_.Rank -eq 3 -and $_.ProcessId -ne $global:RelaunchPid })) {
             $global:Procs.Remove($b)
             [void]$global:Events.Add("handover $($b.ProcessId)")
             Set-Content -Path (Join-Path $StatusDir 'restart_handoff.json') -Value '{}'
+            $n++
+        }
+        if ($n -gt 0 -and $global:RelaunchAs) {
+            [void]$global:Procs.Add($global:RelaunchAs)
+            $global:RelaunchPid = $global:RelaunchAs.ProcessId
+            [void]$global:Events.Add("relaunch $($global:RelaunchPid)")
+            $global:RelaunchAs = $null
         }
     }
 }
@@ -168,6 +178,20 @@ switch ($Scenario) {
         $global:FailReads = 2
         $global:EmptyReads = 1
     }
+    'direct_relaunch' {
+        # 2026-12-10 19:50:15Z (kl_ship's plain restart for c4398b5): the bot hands
+        # over and exits, and the launcher -- still up -- starts a fresh python
+        # within seconds; it adopts the book
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+        $global:RelaunchAs = (P 201 'python.exe' 3)
+    }
+    'direct_stuck_then_relaunch' {
+        # the asked bot never hands over; a second bot python is up beside it
+        $global:HandsOver = $false
+        $HandoffWaitSecs = 1
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+        [void]$global:Procs.Add((P 201 'python.exe' 3))
+    }
     'sweep_reads_fail' {
         [void]$global:Procs.Add((P 100 'powershell.exe' 0))
         [void]$global:Procs.Add((P 200 'python.exe' 3))
@@ -175,13 +199,13 @@ switch ($Scenario) {
     }
 }
 $ret = $null
-if ($Scenario -like 'direct_*') { $ret = Invoke-BotHandoff } else { Invoke-TaskRestart }
+if ($Scenario -like 'direct_*') { $ret = Invoke-BotHandoff -Pids @(200) } else { Invoke-TaskRestart }
 $log = ''
 if (Test-Path $LogPath) { $log = [System.IO.File]::ReadAllText($LogPath) }
 @{ events = @($global:Events); left = @($global:Procs | ForEach-Object { $_.ProcessId });
    handoff_file = (Test-Path (Join-Path $Dir 'restart_handoff.json')); log = $log;
    holds = @($global:Holds); hold_text = $global:HoldText; hold_after = (Test-Path $HoldPath);
-   pid = $PID; ret = $ret } | ConvertTo-Json -Compress
+   pid = $PID; ret = $ret; handoff_left = @($script:HandoffLeft) } | ConvertTo-Json -Compress
 '''
 
 
@@ -265,6 +289,27 @@ class TestTaskRestartHandover(unittest.TestCase):
         self.assertFalse(any(e.startswith("kill") for e in ev), ev)
         self.assertNotIn("still running", r["log"])
         self.assertIn("handoff: bot exited and handed its book over", r["log"])
+
+    # THE ASKED BOT, NEVER ITS RELAUNCH (2026-12-10): 19:50:15Z the wait ran 600 s on
+    # "no bot python at all" while the launcher's relaunch (pid 136000) traded on the
+    # adopted book, then killed it; the next relaunch cancelled 4,586 orders.
+
+    def test_the_launchers_relaunch_ends_the_wait_and_is_never_killed(self):
+        r = self.run_case("direct_relaunch")
+        ev = r["events"]
+        self.assertTrue(r["ret"], r["log"])
+        self.assertLess(ev.index("handover 200"), ev.index("relaunch 201"))
+        self.assertFalse(any(e.startswith("kill") for e in ev), ev)
+        self.assertEqual(r["left"], [201])
+        self.assertNotIn("still running", r["log"])
+        self.assertIn("handoff: asked the bot (pid 200)", r["log"])
+        self.assertIn("handed its book over (restart_handoff.json); relaunch already up (pid 201)", r["log"])
+
+    def test_at_the_deadline_only_the_asked_bot_is_named_for_the_kill(self):
+        r = self.run_case("direct_stuck_then_relaunch")
+        self.assertFalse(r["ret"])
+        self.assertEqual(r["handoff_left"], [200])
+        self.assertIn("(the wait is 1 s); killing pid 200 (", r["log"])
 
     def test_a_sweep_that_cannot_read_the_processes_never_starts_the_task(self):
         p = self.run_raw("sweep_reads_fail")

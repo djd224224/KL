@@ -201,6 +201,7 @@ function Get-ImmInstanceOf([string]$Name, [string]$CommandLine) {
 # 3 tries 1 s apart, the error logged, and $script:ProcReadFailed set when all
 # fail -- each caller then keeps waiting, retries or refuses (never "gone").
 $script:ProcReadFailed = $false
+$script:HandoffLeft = @()     # the asked bot pids still up when Invoke-BotHandoff gave up
 
 function Read-ProcRows([string]$Filter) {
     $err = ''
@@ -285,11 +286,31 @@ function Test-HourlyTempLive {
 }
 
 function Invoke-BotHandoff {
-    # Ask the running bot to hand its book over and exit (THE BOOK IS HANDED
-    # OVER, above). $true once no bot python is left; $false when the request
-    # could not be written or the bot is still running at the deadline -- the
-    # caller then kills it as before. The request is written atomically (temp
-    # file + rename) and removed again either way.
+    # Ask the running bot (pids $Pids) to hand its book over and exit (THE BOOK
+    # IS HANDED OVER, above). $true once none of $Pids is left; $false when the
+    # request could not be written or one of them is still running at the
+    # deadline -- $script:HandoffLeft then names those, and the caller kills
+    # them as before. The request is written atomically (temp file + rename)
+    # and removed again either way.
+    #
+    # THE ASKED BOT, NEVER ITS RELAUNCH (2026-12-10). The wait used to end on
+    # "no bot python at all". Without -Task the launcher stays up and starts a
+    # fresh python ~10 s after the handoff exit, and that python adopts the
+    # book. 17:50:30Z: the wait saw the gap, but its re-check a moment later
+    # found the relaunch, logged "still running after 600 s" and killed it
+    # (pid 143448, before it took the handoff file: luck). 6b6ddea then made
+    # the wait need 3 empty reads in a row, which the 10 s gap never gives:
+    # 19:50:15Z the wait ran the full 600 s and killed the relaunch (pid
+    # 136000) ten minutes after it had adopted 4,586 orders, so the next
+    # relaunch cancelled them all. Now the wait follows the pids it asked: a
+    # new pid is the relaunch, and only an asked pid is ever killed.
+    param([int[]]$Pids = @())
+    $Pids = @($Pids | Where-Object { $_ })
+    $script:HandoffLeft = @($Pids)
+    if ($Pids.Count -eq 0) {
+        Write-RLog "! handoff: no bot pid to ask; falling back to the hard kill"
+        return $false
+    }
     $req = Join-Path $StatusDir 'restart_handoff_request.json'
     $tmp = "$req.tmp"
     $ts = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0).ToString(
@@ -300,27 +321,36 @@ function Invoke-BotHandoff {
         Write-RLog "! handoff: could not write $req; falling back to the hard kill"
         return $false
     }
-    Write-RLog "handoff: asked the bot to hand its book over and exit; waiting up to $HandoffWaitSecs s"
+    $ids = ($Pids -join ',')
+    Write-RLog "handoff: asked the bot (pid $ids) to hand its book over and exit; waiting up to $HandoffWaitSecs s"
     $t0 = Get-Date
     $deadline = $t0.AddSeconds($HandoffWaitSecs)
-    # gone = $HandoffGoneReads clean reads in a row with no bot python (a
-    # failed read counts as still running): one read is never the answer
+    # gone = $HandoffGoneReads clean reads in a row with none of $Pids up (a
+    # failed read counts as still running; another bot pid is the relaunch)
     $gone = 0
     while ((Get-Date) -lt $deadline) {
-        $n = @(Get-BotProcs).Count
-        if ($n -gt 0 -or $script:ProcReadFailed) { $gone = 0 } else { $gone++ }
-        if ($gone -ge $HandoffGoneReads) { break }
+        $up = @(Get-BotProcs | Where-Object { $Pids -contains [int]$_.ProcessId })
+        if ($script:ProcReadFailed) { $gone = 0 }
+        elseif ($up.Count -gt 0) { $gone = 0; $script:HandoffLeft = @($up | ForEach-Object { [int]$_.ProcessId }) }
+        else { $gone++ }
+        if ($gone -ge $HandoffGoneReads) { $script:HandoffLeft = @(); break }
         Start-Sleep -Seconds 2
     }
     Remove-Item -Path $req -ErrorAction SilentlyContinue
     $waited = [int][math]::Round(((Get-Date) - $t0).TotalSeconds)
     if ($gone -lt $HandoffGoneReads) {
         Write-RLog ("! handoff: bot still running after $waited s (the wait is $HandoffWaitSecs s); " +
-                    "killing it (its relaunch cancels the leftover orders)")
+                    "killing pid " + ($script:HandoffLeft -join ',') +
+                    " (its relaunch cancels the leftover orders)")
         return $false
     }
+    $relaunch = @(Get-BotProcs | Where-Object { $Pids -notcontains [int]$_.ProcessId } |
+                  ForEach-Object { [int]$_.ProcessId })
+    $after = if ($relaunch.Count -gt 0) { "; relaunch already up (pid " + ($relaunch -join ',') + ")" } else { '' }
     if (Test-Path (Join-Path $StatusDir 'restart_handoff.json')) {
-        Write-RLog "handoff: bot exited and handed its book over (restart_handoff.json)"
+        Write-RLog "handoff: bot exited and handed its book over (restart_handoff.json)$after"
+    } elseif ($relaunch.Count -gt 0) {
+        Write-RLog "handoff: bot exited; restart_handoff.json already gone (the relaunch took it, or there was none)$after"
     } else {
         Write-RLog "handoff: bot exited WITHOUT a handoff (its exit cancelled the book)"
     }
@@ -402,12 +432,15 @@ function Invoke-TaskBounce {
                     "of '$TaskName'; the bot trades on until it hands over")
         if (-not (Stop-SupervisorChain)) {
             Write-RLog "! launcher chain survived its sweep; no handoff -- hard bounce"
-        } elseif (@(Get-BotProcs).Count -gt 0) {
-            $asked += @(Get-BotProcs | ForEach-Object { [int]$_.ProcessId })
-            [void](Invoke-BotHandoff)
-        } elseif ($pending) {
-            Write-RLog ("task restart: no bot up and a handoff waiting " +
-                        "(restart_handoff.json) -- it stays for the fresh task's bot")
+        } else {
+            $bots = @(Get-BotProcs | ForEach-Object { [int]$_.ProcessId })
+            if ($bots.Count -gt 0) {
+                $asked += $bots
+                [void](Invoke-BotHandoff -Pids $bots)
+            } elseif ($pending) {
+                Write-RLog ("task restart: no bot up and a handoff waiting " +
+                            "(restart_handoff.json) -- it stays for the fresh task's bot")
+            }
         }
     }
     Write-RLog "task restart: stopping '$TaskName'"
@@ -430,8 +463,9 @@ function Invoke-TaskBounce {
         }
         $new = @($chain | Where-Object { $_.Rank -eq 3 -and $asked -notcontains [int]$_.ProcessId })
         if ($new.Count -gt 0 -and -not $NoHandoff) {
-            $asked += @($new | ForEach-Object { [int]$_.ProcessId })
-            if (Invoke-BotHandoff) { continue }
+            $newIds = @($new | ForEach-Object { [int]$_.ProcessId })
+            $asked += $newIds
+            if (Invoke-BotHandoff -Pids $newIds) { continue }
         }
         foreach ($p in @(Get-ImmChain | Where-Object { $_.Rank -eq 3 })) {
             Write-RLog "  killing surviving $($p.Name) (pid $($p.ProcessId))"
@@ -533,8 +567,9 @@ if ($Task) {
     if (-not $NoHandoff) {
         # the launcher stays up and relaunches python ~30s after the handoff
         # exit; the relaunch adopts the book
-        if (Invoke-BotHandoff) { exit 0 }
-        $procs = Get-BotProcs      # deadline passed: kill it as before
+        if (Invoke-BotHandoff -Pids @($procs | ForEach-Object { [int]$_.ProcessId })) { exit 0 }
+        # deadline passed: kill the asked bot as before -- never the launcher's relaunch
+        $procs = @(Get-BotProcs | Where-Object { $script:HandoffLeft -contains [int]$_.ProcessId })
     }
     foreach ($p in $procs) {
         Write-RLog "killing incentive_mm python (pid $($p.ProcessId)); launcher relaunches in ~30s with fresh code"
