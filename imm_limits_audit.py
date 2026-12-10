@@ -76,6 +76,23 @@ placed at or before that write, and (3) where the write recorded the sizes it re
 the write still breaches. The write: the newest stamp among the entry fields the tuner
 stamps when it changes sizes (STAMP_DICTS / STAMP_STRS), else the list file's mtime.
 
+EXCHANGE CLOSED (Jack 2026-12-10, of four "IMM LIMITS: ... breaches confirmed" emails at
+03:12-03:32 ET: "Yes, build it"). Kalshi closes 03:00-05:00 ET every Thursday (its standard
+hours). While it is closed it refuses every place and amend (trading_is_paused) -- cancels
+still go -- and nothing fills. On 12/10 the wave lists' 08:00Z passes cut sizes as the
+closure began; the bot could not amend down to them and pulled its ~4,600 orders for the
+closure at its paced rate (0 resting by 08:33Z), so 18 orders not yet pulled read as
+position_cap / cheap_book breaches: 0 fills 07:59-10:05Z, nothing to act on. Each run now
+reads GET /exchange/status after the orders and positions, as incentive_mm's
+exchange_status_paused reads it (the whole exchange, or the exchange_index of each shard
+not trading; every order carries its exchange_index). A finding whose orders all rest on a
+shard that is not trading -- any finding, when the whole exchange is not -- is an
+exchange_closed WARNING, not a breach: it never alerts, and an unconfirmed clock on it is
+dropped, so once trading resumes it needs --confirm-runs runs again (the bot's held writes
+go out at the reopen). A breach confirmed (alerted) before the closure stays open as it
+was. A status that can't be read judges as before: never a reason to stay quiet.
+--closure-check 0 (env IMM_LIMITS_AUDIT_CLOSURE=0) turns it off.
+
 NOT CHECKED (v1): wave entries' price limits (the bot moves them with the book:
 pvd_limits, the crypto / FX fair gates), the plain path's family caps, event caps, a
 series' news bar (politics_wave_barred: such an entry is checked as live, which is looser,
@@ -86,7 +103,18 @@ as the bot's.
 CONFIRMATION. A breach is FLAGGED on the run that first sees it and CONFIRMED when a later
 run still sees it (--confirm-runs, default 2, at least --confirm-secs apart, default 120):
 the bot needs a cycle to act on a file change, a switch or a fill. Only a confirmed breach
-alerts (--alert) and sets exit 1. A run that can't finish its check (a read, a read still
+alerts (--alert) and sets exit 1.
+CONFIRM GRACE (review R-261209-03; Jack 2026-12-10: "do 2"). A breach a run does not see
+stays on file for --confirm-grace-runs more runs (default 12, an hour at every 5 min: the
+card's ask, "two sightings within an hour"), its runs counting sightings only, so a breach
+that comes and goes confirms on its second sighting inside the hour. Until 12/10 a run that missed it dropped the record and the count
+started over: 17 breaches on 14 runs on 12/09 (one wave ask resting 256 lots on 5 runs over
+8 hours) and none ever confirmed. Replayed on the day files 12/09 00:02 - 12/10 08:07 ET
+(386 runs): grace 0 confirms the 18 the live audit did (all 12/10 03:12-03:32), grace 6 the
+same 18, grace 12 those plus side_off KXDPRESPRIMARY-28MD-KHAR ask at 12/09 10:02 (its
+sightings 1-4 h apart: 22:17, 02:02, 05:17, 07:32, 09:02, 10:02). A record in its grace is not "seen now": it is not in the
+run's confirmed count, the alert's open list or status's exit code, and it is CLEARED only
+once it has missed the whole grace. --confirm-grace-runs 0 is the old behaviour exactly. A run that can't finish its check (a read, a read still
 going at --deadline-secs, the check itself, or any crash: main() catches it) is a FAILED run,
 and so is a truncated read; failed runs in a row alert once at --blind-runs. Never silent: an alert whose email fails (nonzero exit) is not marked sent,
 so the next run sends it again.
@@ -182,6 +210,7 @@ PRUNE_LAST = "prune_last.json"     # the last prune: deleted, kept, oldest kept,
 # entry fields that stamp a size write -- pvd_wave_tune.py writes each one only when it
 # changes sizes (test_imm_limits_audit pins them)
 WRITE_GRACE_S = 120.0
+EXCHANGE_STATUS_PATH = "/exchange/status"     # EXCHANGE CLOSED (incentive_mm.exchange_status_paused)
 WRITE_RACE_RULES = ("position_cap", "side_off", "waves_unwind")
 STAMP_DICTS = ("usd_cap", "pace_off", "tpause")      # "since", "released", "why"'s lead stamp
 STAMP_STRS = ("bank", "cheap", "scaled", "scaled_at", "pinned", "unpinned")   # lead stamp
@@ -676,8 +705,13 @@ def parse_order(o: dict) -> Optional[dict]:
                 break
             except (TypeError, ValueError):
                 pass
+    try:            # the order's exchange shard (EXCHANGE CLOSED); None where unread
+        xi: Optional[int] = int(o["exchange_index"]) if o.get("exchange_index") is not None else None
+    except (TypeError, ValueError):
+        xi = None
     return {"ticker": str(o.get("ticker") or ""), "side": side, "yes_c": round(yes_c, 4), "n": n,
-            "id": str(o.get("order_id") or ""), "created": str(o.get("created_time") or "")}
+            "id": str(o.get("order_id") or ""), "created": str(o.get("created_time") or ""),
+            "xi": xi}
 
 
 def read_orders(get: Getter, pages: int = ORDER_PAGES) -> Tuple[List[dict], bool, int]:
@@ -757,7 +791,9 @@ def _finding(rule: str, t: str, side: str, os_: List[dict], pos: float, detail: 
          "orders": len(os_), "resting": round(sum(o["n"] for o in os_), 4),
          "prices": sorted({o["yes_c"] for o in os_}), "pos": round(pos, 4),
          "detail": detail, "ids": [o["id"] for o in os_][:5],
-         "oldest": min((o["created"] for o in os_ if o["created"]), default="")}
+         "oldest": min((o["created"] for o in os_ if o["created"]), default=""),
+         "xis": sorted({o["xi"] for o in os_ if o.get("xi") is not None}),
+         "xi_all": bool(os_) and all(o.get("xi") is not None for o in os_)}
     f.update(extra)
     return f
 
@@ -866,6 +902,64 @@ def write_races(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any],
                                   f"{now_ts - wts:.0f} s before this run, after every order on "
                                   f"the side: the bot had not had its cycle yet")))
     return keep, races
+
+
+def exchange_paused(js: Any) -> Optional[set]:
+    """EXCHANGE CLOSED: what GET /exchange/status shows not trading, as
+    incentive_mm.exchange_status_paused reads it -- {-1} for the whole exchange
+    (trading_active or exchange_active false overall), else the exchange_index of each
+    shard that is not (empty: all trading); None when the answer can't be read."""
+    if not isinstance(js, dict) or "trading_active" not in js:
+        return None
+    if js.get("trading_active") is False or js.get("exchange_active") is False:
+        return {-1}
+    out: set = set()
+    for x in js.get("exchange_index_statuses") or []:
+        try:
+            if x.get("trading_active") is False or x.get("exchange_active") is False:
+                out.add(int(x["exchange_index"]))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def read_exchange_paused(get: Getter) -> Tuple[Optional[set], str]:
+    """(exchange_paused of Kalshi's status, a note for the row). Never raises: a failed or
+    unreadable read is (None, why) and the run judges as before."""
+    try:
+        js = get(EXCHANGE_STATUS_PATH, {})
+    except Exception as e:  # noqa: BLE001 -- the status is a refinement, never a failed run
+        return None, f"status unread: {type(e).__name__}: {str(e)[:120]}"
+    p = exchange_paused(js)
+    if p is None:
+        return None, "status unreadable"
+    if not p:
+        return p, "trading"
+    return p, ("not trading: the whole exchange" if -1 in p else
+               "not trading: exchange index " + ", ".join(str(x) for x in sorted(p)))
+
+
+def closure_split(breaches: List[dict], paused: Optional[set]) -> Tuple[List[dict], List[dict]]:
+    """EXCHANGE CLOSED: (the breaches that stand, the exchange_closed warnings). A finding
+    whose orders all rest on a shard in `paused` (every finding under {-1}) can't fill and
+    the bot can't amend it while Kalshi is not trading."""
+    if not paused:
+        return breaches, []
+    whole = -1 in paused
+    keep: List[dict] = []
+    out: List[dict] = []
+    for f in breaches:
+        xis = f.get("xis") or []
+        if whole or (f.get("xi_all") and xis and all(x in paused for x in xis)):
+            where = ("the whole exchange" if whole else
+                     "exchange index " + ", ".join(str(x) for x in xis))
+            out.append(dict(f, key="exchange_closed|" + f["key"], closed_key=f["key"],
+                            rule="exchange_closed", closed_rule=f["rule"],
+                            detail=(f"{f['detail']} -- Kalshi is not trading ({where}): nothing "
+                                    f"fills and the bot can't amend; judged again once it trades")))
+        else:
+            keep.append(f)
+    return keep, out
 
 
 def evaluate(now: datetime, cfg: Dict[str, Any], k: Dict[str, Any], orders: List[dict],
@@ -1064,9 +1158,11 @@ def write_json_atomic(path: str, obj: Any) -> None:
 
 
 def advance(state: dict, breaches: List[dict], now_ts: float, confirm_runs: int,
-            confirm_secs: float) -> Tuple[List[dict], List[dict], List[dict]]:
+            confirm_secs: float, grace_runs: int = 0) -> Tuple[List[dict], List[dict], List[dict]]:
     """Move the open set to this run's breaches. Returns (confirmed open, newly confirmed,
-    cleared records)."""
+    cleared records). A record this run does not see stays for `grace_runs` more runs ('missed'
+    counts them; its 'runs' count sightings only) and is cleared once it misses more than that;
+    'confirmed open' is the confirmed records this run saw."""
     prev = state.get("open") or {}
     cur: Dict[str, dict] = {}
     newly: List[dict] = []
@@ -1074,6 +1170,7 @@ def advance(state: dict, breaches: List[dict], now_ts: float, confirm_runs: int,
         rec = dict(prev.get(b["key"]) or {"first_seen": now_ts, "runs": 0})
         rec["runs"] = int(rec.get("runs", 0)) + 1
         rec["last_seen"] = now_ts
+        rec.pop("missed", None)
         for f in ("rule", "ticker", "side", "detail", "orders", "resting", "pos", "prices",
                   "ids", "oldest"):
             rec[f] = b.get(f)
@@ -1082,9 +1179,17 @@ def advance(state: dict, breaches: List[dict], now_ts: float, confirm_runs: int,
             rec["confirmed_at"] = now_ts
             newly.append(dict(rec, key=b["key"]))
         cur[b["key"]] = rec
-    cleared = [dict(r, key=key, cleared_at=now_ts) for key, r in prev.items() if key not in cur]
+    cleared: List[dict] = []
+    for key, r in prev.items():
+        if key in cur:
+            continue
+        missed = int(r.get("missed", 0) or 0) + 1
+        if missed > max(0, int(grace_runs)):
+            cleared.append(dict(r, key=key, cleared_at=now_ts))
+        else:
+            cur[key] = dict(r, missed=missed)
     state["open"] = cur
-    confirmed = [dict(r, key=key) for key, r in cur.items() if r.get("confirmed_at")]
+    confirmed = [dict(r, key=key) for key, r in cur.items() if r.get("confirmed_at") and not r.get("missed")]
     return confirmed, newly, cleared
 
 
@@ -1169,14 +1274,35 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
         orders, t1, unparsed = read_orders(get)
         positions, t2 = read_positions(get)
         truncated = t1 or t2
+        # EXCHANGE CLOSED: Kalshi's status after the book (never raises)
+        paused, paused_note = (read_exchange_paused(get) if args.closure_check
+                               else (None, "off (--closure-check 0)"))
         stage = "check"
         breaches, warns, cover = evaluate(now, cfg, k, orders, positions, tol=args.tol,
                                           write_grace=args.write_grace_secs)
+        breaches, closed = closure_split(breaches, paused)
+        warns = closed + warns
     except Exception as e:  # noqa: BLE001 -- a read or the check failed: say so, keep the open set
         err = f"{stage}: {type(e).__name__}: {str(e)[:300]}"
     if err is not None:
         return _fail_run(args, od, state, now, row, err, sender)
-    confirmed, newly, cleared = advance(state, breaches, now_ts, args.confirm_runs, args.confirm_secs)
+    prev_open = dict(state.get("open") or {})
+    confirmed, newly, cleared = advance(state, breaches, now_ts, args.confirm_runs, args.confirm_secs,
+                                        args.confirm_grace_runs)
+    if closed:
+        # EXCHANGE CLOSED: an alerted breach stays open as it was; an unconfirmed clock goes --
+        # out of its confirm grace too (R-261209-03), so after the reopen it needs two runs again
+        ck = {c["closed_key"] for c in closed}
+        for key in ck:
+            r = prev_open.get(key)
+            if r and r.get("confirmed_at"):
+                state["open"][key] = r
+            elif key in state["open"] and not state["open"][key].get("confirmed_at"):
+                state["open"].pop(key)
+        cleared = [c for c in cleared if c["key"] not in ck]
+        confirmed = [dict(r, key=key) for key, r in state["open"].items()
+                     if r.get("confirmed_at") and not r.get("missed")]
+    in_grace = sum(1 for r in state["open"].values() if r.get("missed"))
     if truncated:       # checked, but only part of the book: persisting, it alerts as blind
         _count_failure(args, state, row, "read truncated: past the page cap, part of the book "
                        "unchecked", sender)
@@ -1193,8 +1319,11 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
                stops={"market": len(cfg["stops"]), "crypto": len(cfg["crypto_stops"])},
                breaches=len(breaches), by_rule=_count(breaches), confirmed=len(confirmed),
                new_confirmed=[r["key"] for r in newly], cleared=[r["key"] for r in cleared][:200],
+               confirm_grace=args.confirm_grace_runs, in_grace=in_grace,
                findings=breaches[:args.max_rows], warns=warns[:50], warn_count=len(warns),
-               warn_rules=_count(warns), write_grace=args.write_grace_secs)
+               warn_rules=_count(warns), write_grace=args.write_grace_secs,
+               exchange={"paused": None if paused is None else sorted(paused),
+                         "note": paused_note, "closed": len(closed)})
     alerted = 0
     if newly and args.alert:
         text, subject, body = alert_text(newly, confirmed)
@@ -1215,9 +1344,11 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
                   f"({cover['listed']} listed checked, {cover['plain_path']} plain path); positions "
                   f"{len(positions)}; switches on: "
                   + (", ".join(n for n, v in cfg["switches"].items() if v) or "none")
-                  + (" ; READ TRUNCATED" if truncated else ""))
+                  + (" ; READ TRUNCATED" if truncated else "")
+                  + (f" ; Kalshi {paused_note}" if paused else ""))
             print(f"  breaches {len(breaches)} {_count(breaches) or ''}; confirmed {len(confirmed)} "
-                  f"(new {len(newly)}); cleared {len(cleared)}; warnings {len(warns)} "
+                  f"(new {len(newly)}); cleared {len(cleared)}; in grace {in_grace} "
+                  f"(of {args.confirm_grace_runs} runs); warnings {len(warns)} "
                   f"{_count(warns) or ''}")
             print("  wave unwind at full size: "
                   + (f"under {k['unwind_full_c']:g}c" if k["unwind_full_c"] > 0 else "off")
@@ -1492,13 +1623,17 @@ def status(args: argparse.Namespace) -> int:
     od = args.out_dir or os.path.join(args.status_dir, "limits_audit")
     s = load_state(os.path.join(od, "state.json"))
     op = s.get("open") or {}
-    conf = [dict(r, key=k) for k, r in op.items() if r.get("confirmed_at")]
+    conf = [dict(r, key=k) for k, r in op.items() if r.get("confirmed_at") and not r.get("missed")]
+    grace = sum(1 for r in op.values() if r.get("missed"))
     print(f"last run {s.get('last_run')}, last ok {s.get('last_ok')}, failures in a row "
-          f"{s.get('fail_streak', 0)}; open {len(op)} (confirmed {len(conf)})")
+          f"{s.get('fail_streak', 0)}; open {len(op) - grace} (confirmed {len(conf)}); "
+          f"in their grace (not seen on the last run) {grace}")
     for r in sorted(op.values(), key=lambda r: (r.get("rule") or "", r.get("ticker") or "")):
         print(f"  {'CONFIRMED' if r.get('confirmed_at') else 'flagged':9s} {r.get('ticker')} "
               f"[{r.get('side')}] {r.get('rule')} since {iso_z(float(r['first_seen']))}, "
-              f"{r.get('runs')} runs: {r.get('detail')}")
+              f"{r.get('runs')} runs"
+              + (f", not seen for {r['missed']} run(s)" if r.get("missed") else "")
+              + f": {r.get('detail')}")
     return 1 if conf else 0
 
 
@@ -1519,6 +1654,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--text", action="store_true", help="text them too (sms_alert.py --long)")
             p.add_argument("--confirm-runs", type=int, default=2)
             p.add_argument("--confirm-secs", type=float, default=120.0)
+            p.add_argument("--confirm-grace-runs", type=int, default=12,
+                           help="runs a breach not seen stays on file, so an intermittent one "
+                                "confirms on its second sighting (R-261209-03); 0 is the old way")
             p.add_argument("--tol", type=float, default=1.0, help="contracts of slack on every size check")
             p.add_argument("--blind-runs", type=int, default=6, help="failed runs in a row that alert")
             p.add_argument("--every-min", type=float, default=5.0, help="the schedule, for the blind alert's text")
@@ -1528,6 +1666,10 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--write-grace-secs", type=float, default=write_grace_default(),
                            help=f"WRITE RACE: seconds after an entry's size write (default "
                                 f"{WRITE_GRACE_S:g}, env IMM_LIMITS_AUDIT_WRITE_GRACE_SECS); 0 is off")
+            p.add_argument("--closure-check", type=int,
+                           default=0 if os.environ.get("IMM_LIMITS_AUDIT_CLOSURE", "1") == "0" else 1,
+                           help="EXCHANGE CLOSED: 1 (default; env IMM_LIMITS_AUDIT_CLOSURE=0 is 0) "
+                                "makes a finding on a shard Kalshi is not trading a warning; 0 is off")
             p.add_argument("--json", action="store_true")
     return ap
 
