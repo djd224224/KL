@@ -8658,6 +8658,8 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
     out["last_ok_ago_min"] = None if lo is None else round((now - lo) / 60.0, 1)
     out["fail_streak_now"] = int(_f(st.get("fail_streak")))
     op = st.get("open") if isinstance(st.get("open"), dict) else {}
+    # a record in its confirm grace (R-261209-03: 'missed' runs) was not seen on the last run
+    op = {k: v for k, v in op.items() if not (isinstance(v, dict) and v.get("missed"))}
     out["open_now"] = len(op)
     out["open_confirmed_now"] = sorted(
         ({"key": k, "detail": _one_line(v.get("detail"), 160), "since": _ts_of(v.get("first_seen")),
