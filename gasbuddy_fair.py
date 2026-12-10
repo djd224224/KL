@@ -244,6 +244,27 @@ NATGAS_WEEKDAY_MODEL = {
 NATGAS_DAY_MOVE_SD = {0: 0.0148, 1: 0.0320, 2: 0.0311, 3: 0.0303, 4: 0.0198,
                       5: 0.0111, 6: 0.0069}
 
+# NO REFRESH WHILE THE FAMILY IS OFF (review R-261209-07; Jack 2026-12-10:
+# "do the housekeeping"). Every gasoline and diesel market has been off the
+# IMM since Jack 2026-11-16 ("turn off gas and diesel markets from IMM";
+# incentive_mm's _CUT_FUEL_PREFIXES), yet this writer still read GasBuddy
+# every 5 minutes, and on 12/09 a GasBuddy 503 was the day's only new error
+# line. incentive_mm passes `admitted` (fair_family_admitted: the quote
+# loop's own blocklist test on the "<series>-X" family probe). While no
+# series of FAMILY_SERIES passes it, write_fair_file reads nothing (GasBuddy
+# or Kalshi), writes nothing (not the fair file, not GB_LIVE_LOG), returns
+# (0, 0) and logs one line per ET day; GB_IDLE_STATE_FILE (no "fair" in its
+# name, so imm_fair_marks never reads it) keeps that day across restarts. A
+# member admitted again refreshes on the next pass. GB_LIVE_LOG stops with
+# it: the 11/16 cut had kept it writing for the remain() calibration, which
+# nothing reads. Kill switch IMM_GB_FAIR_FORCE=1: refresh regardless, log
+# included. Without `admitted` (the CLI) it refreshes as before.
+FAMILY_SERIES: Tuple[str, ...] = tuple(sorted(
+    {SERIES_PREFIX + ab for ab in STATES.values()} | {NATGAS_SERIES, DIESEL_SERIES}))
+GB_FORCE_ENV = "IMM_GB_FAIR_FORCE"
+GB_IDLE_STATE_FILE = os.environ.get(
+    "IMM_GB_IDLE_STATE_FILE", os.path.join(STATUS_DIR, "gasbuddy_refresh_idle.json"))
+
 _MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP",
            "OCT", "NOV", "DEC"]
 
@@ -534,6 +555,40 @@ def _read_json(path: str) -> dict:
         return {}
 
 
+def family_idle(admitted: Optional[Callable[[str], bool]]) -> bool:
+    """True while the caller's quote loop admits no series of FAMILY_SERIES
+    (NO REFRESH WHILE THE FAMILY IS OFF) and IMM_GB_FAIR_FORCE is not 1.
+    No `admitted` (the CLI), or one that raises, is never idle: the refresh
+    runs as before."""
+    if admitted is None or os.environ.get(GB_FORCE_ENV, "").strip() == "1":
+        return False
+    try:
+        return not any(admitted(s) for s in FAMILY_SERIES)
+    except Exception:
+        return False
+
+
+def note_once_a_day(state_path: str, now: datetime, msg: str) -> bool:
+    """Log `msg` unless a line already went out this ET day (the day is kept
+    in `state_path`, so a restart does not repeat it). True when it logged.
+    A state file that cannot be written costs a repeat, never the refresh."""
+    day = now.astimezone(ET).date().isoformat()
+    st = _read_json(state_path)
+    if st.get("logged") == day:
+        return False
+    _log(msg)
+    st.update(logged=day, at=now.isoformat())
+    try:
+        os.makedirs(os.path.dirname(state_path) or ".", exist_ok=True)
+        tmp = state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(st, fh, sort_keys=True)
+        replace_retry(tmp, state_path)
+    except OSError:
+        pass
+    return True
+
+
 def write_fair_file(path: str, now: Optional[datetime] = None,
                     live: Optional[Dict[str, float]] = None,
                     meta: Optional[dict] = None,
@@ -546,7 +601,8 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                     diesel_live_fn: Optional[Callable] = None,
                     diesel_hist_fn: Optional[Callable] = None,
                     get_json: Optional[Callable[[str, dict], dict]] = None,
-                    natgas_hist_fn: Optional[Callable] = None
+                    natgas_hist_fn: Optional[Callable] = None,
+                    admitted: Optional[Callable[[str], bool]] = None
                     ) -> Tuple[int, int]:
     """Fetch (unless given), build and atomically write the fair file.
     Returns (events with an entry, series without one). Anchors, absent
@@ -556,8 +612,17 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
     read once a day. Raises on a GasBuddy live-read error (the caller logs
     and keeps the previous file, whose entries then age out of the bot's
     TTL). `get_json` is incentive_mm's signed Kalshi reader, used by the
-    default anchor_fn (fetch_anchor)."""
+    default anchor_fn (fetch_anchor). `admitted` is the bot's family test:
+    while it admits no series of the family, (0, 0) with no read and no
+    write (NO REFRESH WHILE THE FAMILY IS OFF)."""
     now = now or datetime.now(timezone.utc)
+    if family_idle(admitted):
+        note_once_a_day(
+            GB_IDLE_STATE_FILE, now,
+            "idle: the quote loop admits no gas or diesel series, so GasBuddy "
+            "is not read and the fair file and live log stay as they are "
+            f"(logged once a day; {GB_FORCE_ENV}=1 refreshes)")
+        return 0, 0
     now_et = now.astimezone(ET)
     today = now_et.date()
     yday = today - timedelta(days=1)

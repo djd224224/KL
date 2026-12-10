@@ -310,6 +310,43 @@ for _part in os.environ.get("IMM_CA_SCHEDULE_DATASETS",
 CA_SCHEDULE_REFRESH_SECS = _env_float("IMM_CA_SCHEDULE_REFRESH_SECS", 900)
 CA_SCHEDULE_RECHECK_SECS = 120
 
+# A REFUSED FEED IS REMEMBERED AND LOGGED ONCE A DAY (review R-261209-07; Jack
+# 2026-12-10: "do the housekeeping"). The Carbon Arc subscription ended (Jack
+# 2026-12-06: "carbon arc subscription ended"; 12/07 "Keep as is": the
+# families quote on without the fair). From 12/05 ~19:35Z every sweep died on
+# a 401 at the first prism read. It raised to incentive_mm's refresher, which
+# logged "! ca-fair refresh failed" once per bot start (about 7 a day). And
+# since the file was never rewritten, each sweep re-read Kalshi's whole series
+# catalog (~14k series, every 2 min) once the map's 24 h TTL ran out on 12/06.
+# Now a 401 / 403 from Carbon Arc is remembered in CA_AUTH_STATE_FILE (beside
+# the fair file, no "fair" in its name, so imm_fair_marks never reads it), and
+# write_fair_file returns (0, 0) without raising and WITHOUT A WRITE: the fair
+# file stays exactly as the last good sweep left it, and the bot's per-entry
+# TTL treats its reads as stale, as it has since 12/05. Nothing quoted changes.
+# While refused, the only read is one probe every CA_AUTH_RETRY_SECS (and at
+# once when the feed settings change: a new token in CA_FEED_CONFIG), with no
+# catalog read. One line per ET day: the first refusal as an error ("!"),
+# each later day a plain reminder. A probe that gets through clears the state
+# ("feed accepted again") and the sweep runs as before.
+# NO REFRESH WHILE THE FAMILY IS OFF (the same review): with `admitted` (the
+# bot's family test, fair_family_admitted), a sweep in which no series of the
+# map is admitted reads and writes nothing (one line a day,
+# CA_IDLE_STATE_FILE). Every Carbon Arc family that still quotes passes it,
+# so today this never fires.
+# Kill switch IMM_CA_FAIR_FORCE=1: every sweep reads Carbon Arc, and a refusal
+# raises to the caller, as before.
+CA_FORCE_ENV = "IMM_CA_FAIR_FORCE"
+CA_AUTH_STATE_FILE = os.environ.get(
+    "IMM_CA_AUTH_STATE_FILE", os.path.join(STATUS_DIR, "carbon_arc_feed_auth.json"))
+CA_IDLE_STATE_FILE = os.environ.get(
+    "IMM_CA_IDLE_STATE_FILE", os.path.join(STATUS_DIR, "carbon_arc_refresh_idle.json"))
+CA_AUTH_RETRY_SECS = max(60.0, _env_float("IMM_CA_AUTH_RETRY_SECS", 3600))
+try:
+    from zoneinfo import ZoneInfo
+    _ET = ZoneInfo("America/New_York")
+except Exception:  # pragma: no cover - Windows without tzdata
+    _ET = pytz.timezone("US/Eastern")
+
 
 def _log(msg: str) -> None:
     # ASCII only: the IMM task console is cp1252
@@ -957,6 +994,76 @@ def _write_json_atomic(path: str, data: dict) -> None:
     replace_retry(tmp, path)
 
 
+def _et_day(now: datetime) -> str:
+    return now.astimezone(_ET).date().isoformat()
+
+
+def _save_state(path: str, st: dict) -> None:
+    """A state file that cannot be written costs a repeated line, never the
+    sweep."""
+    try:
+        _write_json_atomic(path, st)
+    except OSError:
+        pass
+
+
+def auth_status(e: BaseException) -> Optional[int]:
+    """401 / 403 when `e` is the feed refusing our credentials, else None."""
+    code = getattr(getattr(e, "response", None), "status_code", None)
+    return code if isinstance(e, requests.HTTPError) and code in (401, 403) else None
+
+
+def feed_stamp() -> str:
+    """Changes when the feed settings may have: which source is set and the
+    config file's mtime. Nothing derived from the token itself."""
+    env = bool(os.environ.get("IMM_CA_FEED_URL", "").strip()
+               or os.environ.get("IMM_CA_FEED_TOKEN", "").strip())
+    try:
+        mtime = os.path.getmtime(CA_FEED_CONFIG)
+    except OSError:
+        mtime = 0.0
+    return f"{'env' if env else 'file'}:{mtime:.0f}"
+
+
+def _refused_note(st: dict, now: datetime, path: str, prev: dict,
+                  first: bool) -> dict:
+    """Log the refusal line when this ET day has none yet (the first refusal
+    as an error), and stamp the day into `st`."""
+    day = _et_day(now)
+    if not first and st.get("logged") == day:
+        return st
+    kept = (f"{os.path.basename(path)} stays as written at "
+            f"{prev.get('generated_at') or 'its last good sweep'}")
+    retry = f"a probe every {CA_AUTH_RETRY_SECS / 60:g} min"
+    if first:
+        _log(f"! Carbon Arc refused the feed (HTTP {st.get('status')}): no reads "
+             f"but {retry} or on a feed settings change, no writes; {kept} "
+             f"(logged once a day while refused; {CA_FORCE_ENV}=1 reads every sweep)")
+    else:
+        _log(f"Carbon Arc feed still refused (HTTP {st.get('status')} since "
+             f"{str(st.get('since') or '?')[:16]}Z): {retry}, no writes; {kept} "
+             f"({CA_FORCE_ENV}=1 reads every sweep)")
+    st["logged"] = day
+    return st
+
+
+def _auth_probe_due(st: dict, now: datetime) -> bool:
+    return (now.timestamp() - float(st.get("last_try") or 0.0) >= CA_AUTH_RETRY_SECS
+            or st.get("stamp") != feed_stamp())
+
+
+def _family_idle(admitted: Optional[Callable[[str], bool]],
+                 series: List[str]) -> bool:
+    """True when `admitted` (the bot's family test) passes no series of the
+    map. No test, no map, or a test that raises: never idle."""
+    if admitted is None or not series:
+        return False
+    try:
+        return not any(admitted(s) for s in series)
+    except Exception:
+        return False
+
+
 def _append_vintages(old: Dict[str, dict], new: Dict[str, dict],
                      fetched_at: str, path: str) -> int:
     """One line per series whose read moved (new data_through or value)."""
@@ -980,23 +1087,50 @@ def write_fair_file(path: str, payload: Optional[dict] = None,
                     now: Optional[datetime] = None,
                     series_map: Optional[Dict[str, dict]] = None,
                     vintage_path: Optional[str] = None,
-                    get_json: Optional[Callable[[str, dict], dict]] = None
+                    get_json: Optional[Callable[[str, dict], dict]] = None,
+                    admitted: Optional[Callable[[str], bool]] = None
                     ) -> Tuple[int, int]:
     """Fetch (unless `payload` is given), build and atomically write the
     fair file. Returns (series with an entry, mapped series without one);
-    (0, 0) and no write when no feed is configured. The series map is
-    reused from the previous file for SERIES_MAP_TTL_SECS; a failed catalog
-    read keeps the old map. `get_json` is incentive_mm's signed Kalshi
-    reader (fetch_series_map)."""
+    (0, 0) and no write when no feed is configured, while Carbon Arc refuses
+    the feed (A REFUSED FEED IS REMEMBERED), or when `admitted` (the bot's
+    family test) passes no mapped series. The series map is reused from the
+    previous file for SERIES_MAP_TTL_SECS; a failed catalog read keeps the
+    old map. `get_json` is incentive_mm's signed Kalshi reader
+    (fetch_series_map)."""
     now = now or datetime.now(timezone.utc)
     if payload is None and not feed_configured():
         return 0, 0
     prev = _read_json(path)
+    force = os.environ.get(CA_FORCE_ENV, "").strip() == "1"
+    if not force:
+        fam = dict(series_map) if series_map is not None else {
+            **CA_SERIES_MAP_EXTRA, **(prev.get("series_map") or {})}
+        if _family_idle(admitted, sorted(fam)):
+            st = _read_json(CA_IDLE_STATE_FILE)
+            if st.get("logged") != _et_day(now):
+                _log(f"idle: the quote loop admits none of the {len(fam)} Carbon "
+                     f"Arc series, so Carbon Arc is not read and "
+                     f"{os.path.basename(path)} stays as it is (logged once a "
+                     f"day; {CA_FORCE_ENV}=1 refreshes)")
+                _save_state(CA_IDLE_STATE_FILE, {"logged": _et_day(now),
+                                                 "at": now.isoformat()})
+            return 0, 0
+    # a refusal remembered: no read at all until a probe is due
+    refused = {} if (payload is not None or force) else _read_json(CA_AUTH_STATE_FILE)
+    if not refused.get("status"):
+        refused = {}
+    if refused and not _auth_probe_due(refused, now):
+        if refused.get("logged") != _et_day(now):
+            _save_state(CA_AUTH_STATE_FILE,
+                        _refused_note(dict(refused), now, path, prev, first=False))
+        return 0, 0
     smap = series_map
     if smap is None:
         smap = prev.get("series_map") or {}
         age = time.time() - float(prev.get("series_map_ts") or 0)
-        if not smap or age > SERIES_MAP_TTL_SECS:
+        # a probe of a refused feed reads Carbon Arc alone, not the catalog
+        if not smap or (age > SERIES_MAP_TTL_SECS and not refused):
             try:
                 smap = fetch_series_map(get_json=get_json)
                 prev["series_map_ts"] = time.time()
@@ -1018,12 +1152,31 @@ def write_fair_file(path: str, payload: Optional[dict] = None,
     schedules = prev.get("schedules") or {}
     schedules_ts = float(prev.get("schedules_ts") or 0.0)
     if payload is None:
-        payload = fetch_payload(
-            prism_ids=sorted({r.get("prism", "") for r in smap.values()
-                              if r.get("prism")}),
-            insights=insights)
+        try:
+            payload = fetch_payload(
+                prism_ids=sorted({r.get("prism", "") for r in smap.values()
+                                  if r.get("prism")}),
+                insights=insights)
+        except Exception as e:
+            code = auth_status(e)
+            if force:
+                raise
+            if code is None:
+                if refused:       # a probe that failed another way: the next on the clock
+                    _save_state(CA_AUTH_STATE_FILE, {**refused, "last_try": now.timestamp(),
+                                                     "stamp": feed_stamp()})
+                raise
+            st = dict(refused) or {"since": now.isoformat()}
+            st.update(status=code, last_try=now.timestamp(), stamp=feed_stamp())
+            _save_state(CA_AUTH_STATE_FILE,
+                        _refused_note(st, now, path, prev, first=not refused))
+            return 0, 0
         if payload is None:
             return 0, 0
+        if refused:
+            _log(f"Carbon Arc feed accepted again (refused HTTP "
+                 f"{refused.get('status')} since {str(refused.get('since') or '?')[:16]}Z)")
+            _save_state(CA_AUTH_STATE_FILE, {"cleared": now.isoformat()})
         schedules, schedules_ts = refresh_schedules(prev, feed_settings()[1], now)
     entries, missing = build_entries(payload, smap, now)
     fetched_at = now.isoformat()
@@ -1097,6 +1250,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         with open(args.payload, encoding="utf-8") as f:
             payload = json.load(f)
     ok, miss = write_fair_file(args.out, payload=payload)
+    if ok == 0 and miss == 0 and payload is None and \
+            _read_json(CA_AUTH_STATE_FILE).get("status"):
+        _log(f"nothing written: the feed is refused (state in {CA_AUTH_STATE_FILE}; "
+             f"{CA_FORCE_ENV}=1 reads it anyway)")
+        return 1
     if ok == 0 and miss == 0 and payload is None:
         _log(f"no feed configured (token or url in {CA_FEED_CONFIG}, or "
              f"IMM_CA_FEED_TOKEN / IMM_CA_FEED_URL); nothing written")

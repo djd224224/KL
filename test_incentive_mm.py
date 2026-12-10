@@ -11055,6 +11055,43 @@ class TestFuelCut(unittest.TestCase):
                 self.assertFalse(imm.IncentiveMarketMaker._allowed("KXAAAGASDCT-26NOV17-3.050"))
 
 
+class TestFairFamilyAdmitted(unittest.TestCase):
+    """Review R-261209-07 (Jack 2026-12-10: "do the housekeeping"): a fair
+    writer reads and writes nothing while the quote loop admits no series of
+    its family. The test is _blocked on the family probe: every series
+    gasbuddy_fair prices is under the fuel cut, so it idles; the Carbon Arc
+    families that still quote pass, so carbon_arc_fair never idles on it."""
+
+    def test_every_gasbuddy_series_is_frozen_so_its_writer_idles(self):
+        import gasbuddy_fair
+        self.assertEqual(len(gasbuddy_fair.FAMILY_SERIES),
+                         len(set(gasbuddy_fair.STATES.values())) + 2)
+        for s in gasbuddy_fair.FAMILY_SERIES:
+            self.assertFalse(imm.fair_family_admitted(s), s)
+        self.assertTrue(gasbuddy_fair.family_idle(imm.fair_family_admitted))
+        with mock.patch.dict(os.environ, {"IMM_GB_FAIR_FORCE": "1"}):
+            self.assertFalse(gasbuddy_fair.family_idle(imm.fair_family_admitted))
+
+    def test_the_quoting_carbon_arc_families_pass(self):
+        ca = {"KXMILLERLITEPOS", "KXSODAARRAY", "KXAMZNCC", "KXBKFT", "KXCASINOADS"}
+        with mock.patch.object(imm, "CA_FAMILY_BLOCK", frozenset({"point of sale", "app"})), \
+                mock.patch.object(imm, "family_verdict", lambda s: True if s in ca else None), \
+                mock.patch.dict(imm.FAMILY_VERDICTS,
+                                {"KXSODAARRAY": {"title": "Soda point of sale spend array"}}):
+            self.assertFalse(imm.fair_family_admitted("KXMILLERLITEPOS"))
+            for s in ("KXAMZNCC", "KXBKFT", "KXCASINOADS", "KXSODAARRAY"):
+                self.assertTrue(imm.fair_family_admitted(s), s)
+
+    def test_both_refreshers_pass_it(self):
+        import re
+        with open(imm.__file__, encoding="utf-8") as f:
+            src = f.read()
+        for mod in ("carbon_arc_fair", "gasbuddy_fair"):
+            calls = re.findall(mod + r"\.write_fair_file\(([^)]*)\)", src)
+            self.assertEqual(len(calls), 1, mod)
+            self.assertIn("admitted=fair_family_admitted", calls[0], mod)
+
+
 class TestCaFamiliesOff(unittest.TestCase):
     """Jack 2026-11-08: "turn off POS + Apps" -- Carbon Arc point of sale and
     app series are frozen; card spend, foot traffic and ad spend quote."""

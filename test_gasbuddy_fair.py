@@ -105,14 +105,14 @@ class _WriterFixture(unittest.TestCase):
         self.calls["hist"].append(abbr)
         return self.hist.get(abbr, {})
 
-    def write(self, now=None, meta=None, live=None, diesel=None):
+    def write(self, now=None, meta=None, live=None, diesel=None, **kw):
         return gb.write_fair_file(
             self.path, now=now or self.NOW, meta=meta or self.meta(),
             live=live if live is not None else {"CA": 6.40, "TX": 3.955, "FL": 4.4},
             anchor_fn=self.anchor_fn, prev_fn=self.prev_fn, history_fn=self.hist_fn,
             live_log=self.log, pace=0, diesel_live=diesel,
             diesel_live_fn=lambda: None, diesel_hist_fn=self.diesel_hist_fn,
-            natgas_hist_fn=self.natgas_hist_fn)
+            natgas_hist_fn=self.natgas_hist_fn, **kw)
 
     def natgas_hist_fn(self):
         self.calls.setdefault("nhist", []).append(1)
@@ -502,6 +502,97 @@ class TestSignedAnchorReads(unittest.TestCase):
         self.assertIn("KXAAAGASDTX-26OCT01", seen)
         self.assertIn("KXDIESELD-26OCT01", seen)
         self.assertIn("KXAAAGASD-26OCT01", seen)
+
+
+class TestFamilyIdle(_WriterFixture):
+    """Review R-261209-07 (Jack 2026-12-10: "do the housekeeping"): every gas
+    and diesel market has been off the IMM since 11/16, so with no series of
+    the family admitted the writer reads nothing, writes nothing and logs one
+    line per ET day; IMM_GB_FAIR_FORCE=1 refreshes regardless."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = os.path.join(self.dir, "gasbuddy_refresh_idle.json")
+        for p in (mock.patch.object(gb, "GB_IDLE_STATE_FILE", self.state),
+                  mock.patch.dict(os.environ, {gb.GB_FORCE_ENV: ""})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def idle_write(self, now, admitted=lambda s: False):
+        """A pass where any read -- GasBuddy, Kalshi or a fetcher -- fails the
+        test. Returns (result, the lines logged)."""
+        def boom(*a, **k):
+            raise AssertionError("no read while the family is off")
+        with mock.patch.object(gb, "_get", side_effect=boom), \
+                mock.patch.object(gb.requests, "post", side_effect=boom), \
+                mock.patch.object(gb, "_log") as log:
+            out = gb.write_fair_file(
+                self.path, now=now, anchor_fn=boom, prev_fn=boom, history_fn=boom,
+                live_log=self.log, pace=0, diesel_live_fn=boom, diesel_hist_fn=boom,
+                natgas_hist_fn=boom, get_json=boom, admitted=admitted)
+        return out, [c.args[0] for c in log.call_args_list]
+
+    def test_the_family_is_the_states_the_national_and_diesel(self):
+        fam = gb.FAMILY_SERIES
+        self.assertEqual(len(fam), len(set(gb.STATES.values())) + 2)
+        for s in ("KXAAAGASDCA", "KXAAAGASDTX", "KXAAAGASD", "KXDIESELD"):
+            self.assertIn(s, fam)
+        self.assertNotIn("KXDIESELW", fam)        # never priced here
+
+    def test_nothing_admitted_reads_and_writes_nothing(self):
+        out, lines = self.idle_write(self.NOW)
+        self.assertEqual(out, (0, 0))
+        self.assertFalse(os.path.exists(self.path))     # no fair file
+        self.assertFalse(os.path.exists(self.log))      # no live log
+        self.assertEqual(len(lines), 1)
+        self.assertIn("idle", lines[0])
+        self.assertIn(gb.GB_FORCE_ENV, lines[0])
+
+    def test_an_existing_fair_file_is_left_as_it_is(self):
+        self.assertEqual(self.write(), (2, 0))
+        with open(self.path, "rb") as f:
+            before = f.read()
+        mtime = os.path.getmtime(self.path)
+        self.assertEqual(self.idle_write(utc(2026, 10, 1, 16, 5))[0], (0, 0))
+        with open(self.path, "rb") as f:
+            self.assertEqual(f.read(), before)
+        self.assertEqual(os.path.getmtime(self.path), mtime)
+
+    def test_one_line_per_et_day_across_restarts(self):
+        # each call reads the day from the state file, as a restarted bot would
+        _, a = self.idle_write(utc(2026, 12, 10, 4, 0))     # 23:00 EST 12/09
+        _, b = self.idle_write(utc(2026, 12, 10, 4, 55))    # 23:55 EST, same ET day
+        _, c = self.idle_write(utc(2026, 12, 10, 5, 5))     # 00:05 EST 12/10
+        _, d = self.idle_write(utc(2026, 12, 10, 20, 0))    # 15:00 EST 12/10
+        self.assertEqual((len(a), len(b), len(c), len(d)), (1, 0, 1, 0))
+        with open(self.state, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["logged"], "2026-12-10")
+
+    def test_one_admitted_member_refreshes_as_before(self):
+        self.assertEqual(self.write(admitted=lambda s: s == "KXDIESELD"), (2, 0))
+        self.assertTrue(os.path.exists(self.path))
+        self.assertTrue(os.path.exists(self.log))
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_the_force_flag_refreshes(self):
+        with mock.patch.dict(os.environ, {gb.GB_FORCE_ENV: "1"}):
+            self.assertEqual(self.write(admitted=lambda s: False), (2, 0))
+        self.assertTrue(os.path.exists(self.log))
+
+    def test_no_test_or_a_failing_one_refreshes(self):
+        def bad(s):
+            raise RuntimeError("bot predicate broke")
+        self.assertFalse(gb.family_idle(None))          # the CLI
+        self.assertFalse(gb.family_idle(bad))
+        self.assertEqual(self.write(admitted=bad), (2, 0))
+
+
+class TestIdleStateFileName(unittest.TestCase):
+    def test_the_state_file_is_never_read_as_a_fair_file(self):
+        # imm_fair_marks reads every *fair*.json in the status dir
+        self.assertEqual(os.path.basename(gb.GB_IDLE_STATE_FILE),
+                         "gasbuddy_refresh_idle.json")
+        self.assertNotIn("fair", os.path.basename(gb.GB_IDLE_STATE_FILE))
 
 
 if __name__ == "__main__":
