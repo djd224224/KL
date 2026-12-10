@@ -58594,8 +58594,11 @@ class IncentiveMarketMaker:
                                     f"-- gate open (plain quoting)")
                             last, delay = "off", 600
                         else:
+                            # a refused feed or a family with nothing
+                            # admitted is (0, 0), no write (R-261209-07)
                             ok, miss = carbon_arc_fair.write_fair_file(
-                                CA_FAIR_FILE, get_json=kalshi_get)
+                                CA_FAIR_FILE, get_json=kalshi_get,
+                                admitted=fair_family_admitted)
                             if last != (ok, miss):
                                 log(f"{self.tag} ca-fair refresh: {ok} series "
                                     f"with a read"
@@ -61741,6 +61744,18 @@ def fair_reader() -> Optional[SignedKalshiGet]:
     """A fair refresher's signed reader, or None under the kill switch
     (IMM_FAIR_SIGNED_READS=0: the fair modules read the public endpoint)."""
     return SignedKalshiGet() if FAIR_SIGNED_READS else None
+
+
+def fair_family_admitted(series: str) -> bool:
+    """A fair writer's family test (review R-261209-07; Jack 2026-12-10: "do
+    the housekeeping"): may the quote loop admit this series at all, i.e. is
+    its "<series>-X" family probe clear of _blocked, the blocklist every
+    quote path answers to? carbon_arc_fair reads and writes nothing while no
+    series of its map passes (IMM_CA_FAIR_FORCE=1 refreshes regardless).
+    gasbuddy_fair is deliberately NOT given it: its gasbuddy_live.jsonl has
+    been kept on purpose since the 10/01 gas trial, and whether to stop it is
+    Jack's call (review R-261209-07, 12/10)."""
+    return not IncentiveMarketMaker._blocked(f"{series}-X")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
