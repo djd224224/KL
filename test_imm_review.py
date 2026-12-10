@@ -3183,6 +3183,217 @@ def _z(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class RiskDaemonTests(Base):
+    """Section 6e: the risk daemon's shadow day (risk_daemon.py, north star R2; Jack 2026-12-09:
+    "Yes" to this readout). It acts on nothing in shadow; the review keeps its record, asks for a
+    verdict on each would-be action, and raises what it cannot report itself."""
+
+    def risk_lines(self, name, rows):
+        d = os.path.join(rv.RUN_LOGS, "risk")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, name), "a", encoding="utf-8") as fh:
+            for r in rows:
+                fh.write(json.dumps(r) + "\n")
+
+    @staticmethod
+    def limits(**over):
+        lim = {"1_account_drop": {"warn": 2000.0, "trip": 3000.0, "value": -500.0, "state": "ok"},
+               "2_resting_ratio": {"warn": 16.0, "trip": 20.0, "value": 14.0, "state": "ok"},
+               "3_fill_burst_5m": {"warn": 10000.0, "trip": 30000.0, "value": 100.0, "state": "ok"},
+               "4_dead_bot": {"warn": None, "trip": 600.0, "value": 20.0, "state": "ok"},
+               "5_name_bids": {"warn": 100000.0, "trip": 125000.0, "value": 70000.0, "key": "PBUT", "state": "ok"},
+               "6_event_resting": {"warn": 75000.0, "trip": 100000.0, "value": 36000.0, "key": "KXBTCX",
+                                   "state": "ok"},
+               "7_group_stress": {"warn": 1500.0, "trip": 2000.0, "value": 1715.0, "key": "rain:2026-12",
+                                  "state": "warn"},
+               "8_venue": {"value": "trading", "state": "ok"}}
+        for k, v in over.items():
+            lim[k] = {**lim[k], **v}
+        return lim
+
+    def shadow_day(self):
+        """Every 5 min from 18:00 ET (the go-live) to 23:55 ET; none 20:05-20:25 (a 30-min gap);
+        a WARN email for rain at 18:00 and for the account at 19:00; event KXBTCX over its trip
+        at 21:00 and 21:05 (confirmed), then held to the roll; a failed read at 22:00; no key
+        23:00-23:10."""
+        out = []
+        t, end = _ts(DAY, 18, 0), rv.et_bounds(DAY)[1]
+        hold_t = _ts(DAY, 21, 5)
+        act = "cancel event KXBTCX's resting orders"
+        while t < end:
+            hm = datetime.fromtimestamp(t, rv.ET).strftime("%H:%M")
+            t0, t = t, t + 300
+            if "20:05" <= hm <= "20:25":
+                continue
+            r = {"t": t0, "et": hm, "mode": "shadow", "key": "ok", "ack": "auto_release_at_roll",
+                 "limits": self.limits(), "would": [], "held": [], "rss_mb": 60.0, "read_s": 4.0}
+            if hm == "18:00":
+                r["would"] = ["7_group_stress: WARN email (rain:2026-12)"]
+            if hm == "19:00":
+                r["limits"] = self.limits(**{"1_account_drop": {"value": 2500.0, "state": "warn"}})
+                r["would"] = ["1_account_drop: WARN email (*)"]
+            if hm in ("21:00", "21:05"):
+                r["limits"] = self.limits(**{"6_event_resting": {"value": 120000.0, "state":
+                                                                 "trip_pending" if hm == "21:00" else "trip"}})
+            if hm == "21:05":
+                r["would"] = [f"6_event_resting: {act}"]
+            if t0 >= hold_t:
+                row = {"limit": "6_event_resting", "key": "KXBTCX", "action": act, "since": "11-24 21:05",
+                       "until": "11-25 06:00", "hours_held": round((t0 - hold_t) / 3600.0, 2)}
+                r["held"] = [row]
+                if t0 > hold_t:
+                    r["would"].append(f"6_event_resting: HELD since 11-24 21:05 ET: {act} (re-swept; auto-release "
+                                      "at the 5am-CT roll, 11-25 06:00 ET)")
+            if hm == "22:00":
+                r = {"t": t0, "et": hm, "mode": "shadow", "key": "ok", "error": "OSError: disk", "limits": {},
+                     "would": []}
+            if hm in ("23:00", "23:05", "23:10"):
+                r["key"] = "no_key"
+                for n in ("1_account_drop", "2_resting_ratio", "8_venue"):
+                    r["limits"][n] = {"state": "no_key", "value": None}
+            if hm == "23:55":
+                r["rss_mb"] = 80.0
+            out.append(r)
+        return out
+
+    def test_not_live(self):
+        rd = rv.sec_risk_daemon(DAY)
+        self.assertEqual(rd, {"live": False})
+        self.assertEqual(rv.risk_daemon_flags(DAY, rd, {"count": 3}), [])
+        L = []
+        rv._ev_risk_daemon({"risk_daemon": rd}, L.append)
+        self.assertIn("Not live", "\n".join(L))
+        L = []
+        rv._ev_risk_daemon({"risk_daemon": {"error": "KeyError: 'x'"}}, L.append)
+        self.assertIn("- ERROR: KeyError: 'x'", "\n".join(L))
+
+    def test_the_shadow_day_its_actions_holds_and_blind_reads(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600                          # the 04:30 ET review
+        self.risk_lines(f"shadow_{DAY.isoformat()}.jsonl", self.shadow_day())
+        nxt = (DAY + timedelta(days=1)).isoformat()
+        self.risk_lines(f"shadow_{nxt}.jsonl", [{"t": now - 120, "mode": "shadow", "key": "ok",
+                                                 "limits": self.limits(), "would": [], "held": []}])
+        rd = rv.sec_risk_daemon(DAY, now=now)
+        self.assertEqual((rd["live"], rd["since"], rd["from"], rd["to"]), (True, _ts(DAY, 18), _ts(DAY, 18), e))
+        self.assertEqual((rd["reads"], rd["expected"], rd["failed"]), (67, 72, 1))
+        self.assertEqual(rd["failed_kinds"], {"OSError": 1})
+        self.assertEqual(rd["key_reads"], {"ok": 64, "no_key": 3})
+        self.assertEqual([(g["from"], g["to"], g["min"]) for g in rd["gaps"]],
+                         [(round(_ts(DAY, 20, 0)), round(_ts(DAY, 20, 30)), 30.0)])
+        self.assertEqual(rd["ack"], "auto_release_at_roll")
+        lim = {x["name"]: x for x in rd["limits"]}
+        self.assertEqual(list(lim)[0], "1_account_drop")
+        self.assertEqual((lim["1_account_drop"]["max"], lim["1_account_drop"]["max_at"]), (2500.0, _ts(DAY, 19)))
+        self.assertEqual(lim["1_account_drop"]["states"], {"ok": 62, "warn": 1, "no_key": 3})
+        self.assertEqual((lim["6_event_resting"]["max"], lim["6_event_resting"]["max_key"]), (120000.0, "KXBTCX"))
+        self.assertEqual(lim["6_event_resting"]["states"], {"ok": 64, "trip_pending": 1, "trip": 1})
+        self.assertEqual(lim["7_group_stress"]["over_keys"], ["rain:2026-12"])
+        # one action (logged once: the later reads are its HELD lines), held to the day's end
+        self.assertEqual([(x["limit"], x["what"], x["first"], x["reads"]) for x in rd["actions"]],
+                         [("6_event_resting", "cancel event KXBTCX's resting orders", _ts(DAY, 21, 5), 1)])
+        self.assertEqual([(h["key"], h["since"], h["hours_in_day"], h["released"]) for h in rd["holds"]],
+                         [("KXBTCX", _ts(DAY, 21, 5), 2.92, False)])
+        self.assertEqual((rd["held_hours"], rd["held_cost_modelled"]), (2.92, 119.72))
+        self.assertEqual([x["limit"] for x in rd["warn_emails"]], ["7_group_stress", "1_account_drop"])
+        self.assertEqual((rd["last_read_ago_min"], rd["key_now"], rd["blind_now"]), (2.0, "ok", []))
+        self.assertEqual(rd["rss_max_mb"], 80.0)
+
+        fl = {f["fingerprint"]: f for f in rv.risk_daemon_flags(DAY, rd, {})}
+        self.assertEqual(sorted(fl), ["incident:risk-daemon-would-act-2026-11-24",
+                                      "ops:risk-daemon-blind-2026-11-24"])      # reading now: not stopped
+        w = fl["incident:risk-daemon-would-act-2026-11-24"]
+        self.assertEqual(w["severity"], "P1")
+        self.assertIn("would have acted 1 way(s) on the day (6_event_resting)", w["title"])
+        self.assertIn("2.92 h held in the day, about $120 of rewards", w["detail"])
+        b = fl["ops:risk-daemon-blind-2026-11-24"]
+        self.assertEqual(b["severity"], "P2")
+        self.assertIn("3 read(s) without its own key (no_key x3)", b["title"])
+        self.assertIn("30 min in 1 gap(s) over 15 min", b["title"])
+
+        L = []
+        rv._ev_risk_daemon({"risk_daemon": rd}, L.append)
+        md = "\n".join(L)
+        for s in ("## 6e. Risk daemon",
+                  "Reads in the day: 67 of ~72 expected (11-24 18:00 -> 11-25 00:00 ET); on its own key 64 "
+                  "(no_key 3); failed 1 (OSError x1); longest gap 30.0 min; peak RAM 80.0 MB.",
+                  "| 1. Account drop since the 5am-CT roll | down $2,000 | down $3,000 | down $2,500 (19:00) | "
+                  "62 / 1 / 0, no_key 3 |",
+                  "| 6. Resting per event | $75,000 | $100,000 | $120,000 (KXBTCX, 21:00) | 64 / 0 / 2 |",
+                  "| 7. Group stress | $1,500 | $2,000 | $1,715 (rain:2026-12, 18:00) | 0 / 66 / 0 |",
+                  "| 8. Venue | - | alert | n/a | 63 / 0 / 0, no_key 3 |\n\n**Would",
+                  "WARN emails it would have sent: 2 (7_group_stress 18:00: rain:2026-12; 1_account_drop 19:00: *)",
+                  "**Would have acted (1):**",
+                  "- 6_event_resting: cancel event KXBTCX's resting orders (first 11-24 21:05 ET, 1 read(s))",
+                  "- HELD 6_event_resting KXBTCX from 11-24 21:05 ET to the roll (11-25 06:00 ET): 2.92 h in the day",
+                  "Held in all: 2.92 h, about $120 of rewards",
+                  "WARN emails it would have sent: 2",
+                  "last read 2 min ago, key ok."):
+            self.assertIn(s, md)
+
+    def test_limit_6_per_its_own_lines_limit_7_per_cap_and_the_start_at_the_first_keyed_read(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        def lim(fr, gen, x):
+            out = self.limits()
+            out["6_event_resting"] = {"warn": 75000.0, "trip": 100000.0, "value": fr, "key": "KXFRENCHPRES-27",
+                                      "by_key": {"KXFRENCHPRES-27": [200000.0, 250000.0]},
+                                      "top_general": [["KXBTCY", gen], ["KXBTCZ", 1000.0]],
+                                      "top_by_key": [["KXFRENCHPRES-27", fr]], "state": "ok"}
+            out["7_group_stress"] = {"warn_x_cap": 1.5, "trip_x_cap": 2.0, "value": 1000.0 * x, "key": "rain:2026-12",
+                                     "cap": 1000.0, "x_cap": x, "state": "warn" if x >= 1.5 else "ok"}
+            return out
+        rows = [{"t": _ts(DAY, 19, 51), "mode": "shadow", "key": "none", "limits": lim(140000.0, 30000.0, 1.6),
+                 "would": [], "held": []}]                                   # the dry run before the key
+        rows += [{"t": _ts(DAY, 22, 45) + 300 * i, "mode": "shadow", "key": "ok",
+                  "limits": lim(146000.0 + i, 36000.0 - i, 1.72 if i == 3 else 1.7), "would": [], "held": []}
+                 for i in range(15)]                                         # 22:45 .. 23:55
+        self.risk_lines(f"shadow_{DAY.isoformat()}.jsonl", rows)
+        self.risk_lines(f"shadow_{(DAY + timedelta(days=1)).isoformat()}.jsonl",
+                        [{"t": now - 60, "mode": "shadow", "key": "ok", "limits": lim(1.0, 1.0, 1.0), "would": []}])
+        rd = rv.sec_risk_daemon(DAY, now=now)
+        self.assertEqual((rd["since"], rd["reads"], rd["expected"], rd["key_reads"], rd["gaps"]),
+                         (_ts(DAY, 22, 45), 15, 15, {"ok": 15}, []))
+        lim6 = {x["name"]: x for x in rd["limits"] if x["limit"] == "6_event_resting"}
+        self.assertEqual(sorted(lim6), ["6_event_resting", "6_event_resting:KXFRENCHPRES-27"])
+        g, fr = lim6["6_event_resting"], lim6["6_event_resting:KXFRENCHPRES-27"]
+        self.assertEqual((g["max"], g["max_key"], g["trip"], g["of_trip"]), (36000.0, "KXBTCY", 100000.0, 0.36))
+        self.assertEqual((fr["max"], fr["warn"], fr["trip"], fr["states"]), (146014.0, 200000.0, 250000.0, {}))
+        l7 = next(x for x in rd["limits"] if x["limit"] == "7_group_stress")
+        self.assertEqual((l7["max"], l7["max_usd"], l7["warn"], l7["trip"]), (1.72, 1720.0, 1.5, 2.0))
+        L = []
+        rv._ev_risk_daemon({"risk_daemon": rd}, L.append)
+        md = "\n".join(L)
+        for s in ("| 6. Resting per event: every other event | $75,000 | $100,000 | $36,000 (KXBTCY, 22:45) | 15 / 0 / 0 |",
+                  "| 6. Resting per event: KXFRENCHPRES-27 (its own lines) | $200,000 | $250,000 | $146,014 (23:55) | (above) |",
+                  "| 7. Group stress | 1.50x cap | 2.00x cap | 1.72x cap ($1,720 loss, rain:2026-12, 23:00) | 0 / 15 / 0 |"):
+            self.assertIn(s, md)
+        self.assertEqual(rv.risk_daemon_flags(DAY, rd, {}), [])          # a clean day raises nothing
+
+    def test_a_stopped_daemon_is_p1_and_a_quiet_day_is_not_flagged(self):
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        rows = [{"t": _ts(DAY, 23, 0), "mode": "shadow", "key": "ok", "limits": self.limits(), "would": [],
+                 "held": []}]
+        self.risk_lines(f"shadow_{DAY.isoformat()}.jsonl", rows)
+        rd = rv.sec_risk_daemon(DAY, now=now)
+        self.assertEqual((rd["actions"], rd["holds"], rd["held_hours"]), ([], [], 0))
+        os.makedirs(rv.REVIEW_DIR, exist_ok=True)
+        with open(os.path.join(rv.REVIEW_DIR, "task_state.json"), "w", encoding="utf-8") as fh:
+            json.dump({rv.RISK_DAEMON_TASK: {"s": "Disabled"}}, fh)
+        fl = {f["fingerprint"]: f for f in rv.risk_daemon_flags(DAY, rd, {"count": 1})}
+        # stopped after 23:00: the hour to midnight is also a gap in the day's record
+        self.assertEqual(sorted(fl), ["ops:risk-daemon-blind-2026-11-24", "ops:risk-daemon-stopped"])
+        self.assertIn("60 min in 1 gap(s) over 15 min", fl["ops:risk-daemon-blind-2026-11-24"]["title"])
+        st = fl["ops:risk-daemon-stopped"]
+        self.assertEqual(st["severity"], "P1")
+        self.assertIn('the task "KL risk-daemon" is disabled', st["title"])
+        self.assertIn("its last read was 330 min before this pack", st["title"])
+        L = []
+        rv._ev_risk_daemon({"risk_daemon": rd}, L.append)
+        self.assertIn("**Would have acted:** never", "\n".join(L))
+        self.assertIn(("6e. Risk daemon (shadow)", rv._ev_risk_daemon), rv.EV_SECTIONS)
+
 class LimitsAuditTests(Base):
     """Section 6b: the independent limits audit (imm_limits_audit.py, every 5 min; Jack
     2026-12-06: "Yes, add it"). It emails its own breaches and blind spells; the review
