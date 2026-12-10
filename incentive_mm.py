@@ -16229,6 +16229,7 @@ ADMISSION_PATHS: Tuple[Tuple[str, Callable[[str, str], bool]], ...] = (
     ("high temperature family", lambda s, t: bool(hight_series(s))),
     ("CPI pilot", lambda s, t: bool(cpi_pilot_active(t))),
     ("far CPI (cpi_far_fair.json)", lambda s, t: bool(cpi_far_priced(t))),
+    ("drought (drought_fair.json)", lambda s, t: drought_admit(s, t)),
     ("NFL head-to-head", lambda s, t: bool(nfl_h2h_series(s))),
     ("NFL auto (nfl_auto_series.json)", lambda s, t: nfl_auto_entry(s) is not None),
     ("league auto (league_auto_series.json)", lambda s, t: league_auto_entry(s) is not None),
@@ -16300,6 +16301,7 @@ def reload_hot_files(now_utc: Optional[datetime] = None, client=None,
     load_snow_monthly()
     load_cpi_fair()
     load_cpi_far_fair()           # far CPI (2026-12-08)
+    load_drought_fair()           # drought (2026-12-10)
     load_rain_wknd()
     load_snow_days()              # snow-day counts (2026-11-14)
     load_precip_days()            # weekday-precipitation counts (2026-11-29)
@@ -19734,6 +19736,9 @@ _CONFIG_CODE_KNOBS = (
     "CPI_FAR_CLAMP",                                        # one surface in the quotes (2026-12-08)
     "CPI_FAR_SIZE_MULT", "CPI_FAR_PRICE_MIN", "CPI_FAR_PRICE_MAX",  # x2 + the tails (2026-12-08)
     "CPI_FAR_REACH_CENTS",                                  # within 10c of the fair (2026-12-09)
+    # the drought family (2026-12-10); model knobs in drought_fair.py
+    "DROUGHT_FAMILY", "DROUGHT_TTL_MIN", "DROUGHT_TOL_CENTS", "DROUGHT_CUTOFF_DAYS",
+    "DROUGHT_REFRESH_SECS", "DROUGHT_PRICE_MIN", "DROUGHT_PRICE_MAX",
     # the weekend rain gate (2026-10-11); model knobs in rain_wknd_fair.py
     "RAIN_WKND_ENABLE", "RAIN_WKND_TOL_CENTS", "RAIN_WKND_TTL_MIN", "RAIN_WKND_CAP",
     # the ski-resort snowfall gate (2026-10-22); model knobs in resort_snow_fair.py
@@ -23933,6 +23938,124 @@ def cpi_far_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[
     return (b if b >= 1 else None), (max(0, a) if a <= 99 else None)
 
 
+# DROUGHT FAMILY (Jack 2026-12-10: "autoquote KXDROUGHTURBAN family. possible to
+# build fair or no?", then "and KXDROUGHTMIDWEST, KXDROUGHTKS, and all upcoming
+# drought markets"). Every KXDROUGHT* series -- Kalshi's U.S. Drought Monitor
+# markets: the highest USDM category anywhere in a state or a USDM urban area
+# over a window of a few months, a ladder of "exactly D0..D4 / None" or "reaches
+# Dk or worse" -- joins on its NAME (ADMISSION_PATHS "drought"), safe-join, at the
+# bot's normal sizes, DROUGHT_PRICE_MIN-_MAX (1-99c: the tails too), while
+# drought_fair.py prices the MARKET in DROUGHT_FILE under DROUGHT_TTL_MIN old
+# (drought_priced): unpriced, it is not admitted -- its quotes are cancelled and a
+# position rides. The bot's own thread "drought-fair" runs
+# drought_fair.write_files every DROUGHT_REFRESH_SECS. The fair: analog years from
+# the USDM's weekly history since 2000, each weighted by how close its map at the
+# same lead was to today's (drought_fair.py: the model and its leave-one-year-out
+# backtest). The writer prices nothing from 30 min before each Thursday 08:30 ET
+# map release until the USDM's API has that map, and no market within
+# drought_fair.CUTOFF_DAYS of its window's first day (inside that the weekly maps
+# start to decide it); DROUGHT_CUTOFF_DAYS holds the same line here from the
+# file's window, whatever the file says. As far CPI (TEN CENTS): a side follows
+# the book while its touch is within DROUGHT_TOL_CENTS of the fair and is capped
+# at fair +/- that past it (the gate), and every rung, an exit too, rests within
+# it (drought_bounds, the clamp in the quote loop). On the 12/10 books (Kalshi's
+# 10c-wide seed quotes, no volume yet): 31 of the 41 markets had both touches
+# within 10c of the fair; 10 had a side past it, nearly all asks well under the
+# fair on severe drought in Texas and Kansas (KXDROUGHTURBAN Austin D2+: 16x26
+# against a 58c fair, 14 of 26 summers reached D2). Off: IMM_DROUGHT_FAMILY=0
+# (env = task restart).
+DROUGHT_FAMILY = os.environ.get("IMM_DROUGHT_FAMILY", "1") == "1"
+_DROUGHT_RE = re.compile(r"KXDROUGHT[A-Z0-9]*")
+DROUGHT_TTL_MIN = _env_int("IMM_DROUGHT_TTL_MIN", 90)
+DROUGHT_TOL_CENTS = _env_int("IMM_DROUGHT_TOL_CENTS", 10)
+DROUGHT_CUTOFF_DAYS = _env_float("IMM_DROUGHT_CUTOFF_DAYS", 14.0)
+DROUGHT_REFRESH_SECS = _env_int("IMM_DROUGHT_REFRESH_SECS", 900)
+DROUGHT_PRICE_MIN = _env_int("IMM_DROUGHT_PRICE_MIN", 1)
+DROUGHT_PRICE_MAX = _env_int("IMM_DROUGHT_PRICE_MAX", 99)
+DROUGHT_FILE = os.environ.get(
+    "IMM_DROUGHT_FILE", os.path.join(STATUS_DIR, "drought_fair.json"))
+_drought_state: dict = {"mtime": 0.0, "markets": {}, "events": {}, "windows": {}}
+
+
+def drought_series(series: str) -> bool:
+    """A drought series (KXDROUGHT*) while the family is on."""
+    return DROUGHT_FAMILY and bool(_DROUGHT_RE.fullmatch(series or ""))
+
+
+def load_drought_fair() -> int:
+    """Hot-reload DROUGHT_FILE by mtime (the rain loader), and each market's
+    window's first day ("window"[0]): a market without one is never priced."""
+    n = _load_weather_fair(DROUGHT_FILE, _drought_state, "drought")
+    if n >= 0:
+        windows: Dict[str, date] = {}
+        try:
+            with open(DROUGHT_FILE, encoding="utf-8") as f:
+                for t, e in ((json.load(f) or {}).get("markets") or {}).items():
+                    try:
+                        windows[str(t)] = date.fromisoformat(str(e["window"][0]))
+                    except (KeyError, TypeError, ValueError, IndexError):
+                        continue
+        except (OSError, ValueError):
+            windows = {}
+        _drought_state["windows"] = windows
+    return n
+
+
+def drought_cutoff_ts(start: date) -> float:
+    """The bot is out of a drought market from DROUGHT_CUTOFF_DAYS before
+    00:00 ET of its window's first day."""
+    return (ET.localize(datetime.combine(start, datetime.min.time())).timestamp()
+            - DROUGHT_CUTOFF_DAYS * 86400.0)
+
+
+def drought_priced(ticker: str, now_ts: Optional[float] = None) -> bool:
+    """True if `ticker` is a drought MARKET with a fair in DROUGHT_FILE under
+    DROUGHT_TTL_MIN old, before its cutoff: the family's admission."""
+    if ticker.count("-") < 2 or not drought_series(series_of(ticker)):
+        return False
+    if _drought_state["mtime"] == 0.0:
+        load_drought_fair()             # a tool importing the bot reads it once
+    e = _drought_state["markets"].get(ticker)
+    start = _drought_state["windows"].get(ticker)
+    if e is None or start is None:
+        return False
+    now = time.time() if now_ts is None else now_ts
+    return now < drought_cutoff_ts(start) and now - e["ts"] <= DROUGHT_TTL_MIN * 60
+
+
+def drought_admit(series: str, ticker: str) -> bool:
+    """The "drought" admission path: a priced drought market. A new series
+    takes safe-join and the 1-99c band on first sight."""
+    if not drought_priced(ticker):
+        return False
+    if series not in SERIES_OVERRIDES:
+        SERIES_OVERRIDES[series] = SeriesOverride(
+            safe_join=True, price_min_cents=DROUGHT_PRICE_MIN, price_max_cents=DROUGHT_PRICE_MAX)
+        log(f"[IMM] drought {series}: joins on its name (safe-join, "
+            f"{DROUGHT_PRICE_MIN}-{DROUGHT_PRICE_MAX}c, the fair within {DROUGHT_TOL_CENTS}c)")
+    return True
+
+
+def drought_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
+                 ext_ask: Optional[float]
+                 ) -> Tuple[str, dict, Optional[Tuple[Optional[int], Optional[int]]]]:
+    return simple_fair_gate(_drought_state, ticker, now_ts, ext_bid, ext_ask,
+                            tol=DROUGHT_TOL_CENTS, ttl_min=DROUGHT_TTL_MIN,
+                            label="drought", cap=True)
+
+
+def drought_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[int]]:
+    """(bid cap, ask floor) for a drought market: floor(fair + tol) /
+    ceil(fair - tol) in cents, as cpi_far_bounds (None for a side with no
+    room, and for both with no fresh fair: mort_cap_quotes drops that side)."""
+    e = _drought_state["markets"].get(ticker)
+    if e is None or now_ts - e["ts"] > DROUGHT_TTL_MIN * 60:
+        return None, None
+    f, r = e["p"] * 100.0, max(0, DROUGHT_TOL_CENTS)
+    b, a = int(math.floor(f + r + 1e-9)), int(math.ceil(f - r - 1e-9))
+    return (b if b >= 1 else None), (max(0, a) if a <= 99 else None)
+
+
 # WEEKEND RAIN FAIR GATE (Jack 2026-10-11, the build above; the family is
 # RAINWKND_SIZE_MULT's). rain_wknd_fair.py prices P(>= 0.01 in at the CLI
 # station on the Saturday or the Sunday, local standard time -- the rules)
@@ -25211,6 +25334,8 @@ def fair_file_gate(series: str, ticker: str, now_ts: float,
         return ("cpi-fair",) + cpi_fair_gate(ticker, now_ts, ext_bid, ext_ask)
     if cpi_far_series(series):
         return ("cpi-far",) + cpi_far_gate(ticker, now_ts, ext_bid, ext_ask)
+    if drought_series(series):
+        return ("drought-fair",) + drought_gate(ticker, now_ts, ext_bid, ext_ask)
     if rain_wknd_series(series):
         if wx_day_fair_off(ticker, now_ts):      # (THE FAIR FROM 14 DAYS: the book)
             return None
@@ -56311,6 +56436,20 @@ class IncentiveMarketMaker:
                         log(f"{self.tag} cpi-far surface {t}: {list(_cf_b)} -> {list(_cf_a)} "
                             f"(bid<={_cf_lim[0]} ask>={_cf_lim[1]}, position {own_pos:+.0f})")
                     _cf_notes[t] = _cf_key
+            # DROUGHT, THE SAME REACH (see DROUGHT_FAMILY): every drought rung, an
+            # exit too, within DROUGHT_TOL_CENTS of its fair
+            if drought_series(meta.series):
+                _dr_b = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _dr_lim = drought_bounds(t, now_ts)
+                mq = mort_cap_quotes(mq, *_dr_lim)
+                _dr_a = tuple((q.book_side, q.price_cents) for q in mq if not q.is_pad)
+                _dr_notes = self.__dict__.setdefault("_drought_clamp_note", {})
+                _dr_key = (_dr_b, _dr_a) if _dr_a != _dr_b else None
+                if _dr_key != _dr_notes.get(t):
+                    if _dr_key is not None:
+                        log(f"{self.tag} drought reach {t}: {list(_dr_b)} -> {list(_dr_a)} "
+                            f"(bid<={_dr_lim[0]} ask>={_dr_lim[1]}, position {own_pos:+.0f})")
+                    _dr_notes[t] = _dr_key
             # PRICE GRID SNAP (PRICE_GRID_SNAP): the last step that re-prices a
             # rung (after the nominee floor and the far CPI surface) -- each one
             # off its market's grid goes to the nearest price on it away from
@@ -58852,6 +58991,41 @@ class IncentiveMarketMaker:
                     time.sleep(delay)
             threading.Thread(target=_cpi_far_refresh, daemon=True,
                              name="cpi-far-fair").start()
+        if DROUGHT_FAMILY and not once:
+            # DROUGHT fair refresher (2026-12-10): drought_fair.write_files on
+            # DROUGHT_FILE every DROUGHT_REFRESH_SECS -- Kalshi's open drought
+            # markets through this thread's own signed reader, the USDM history
+            # cached beside the file (the newest weeks re-read only while a map
+            # that should be out is missing). A failed pass keeps the last file,
+            # which goes stale at DROUGHT_TTL_MIN: the markets then leave.
+            def _drought_refresh():
+                try:
+                    import drought_fair
+                except Exception as e:
+                    log(f"{self.tag} ! drought-fair refresher disabled: {e}")
+                    return
+                reader = fair_reader()
+                get_json = reader if reader is not None else drought_fair._kalshi_get
+                last = None
+                while True:
+                    delay = max(60, DROUGHT_REFRESH_SECS)
+                    try:
+                        n_ev, n_mk, why = drought_fair.write_files(DROUGHT_FILE, get_json)
+                        now_ = (n_ev, n_mk, why)
+                        if last != now_:
+                            log(f"{self.tag} drought-fair refresh: {n_ev} events, "
+                                f"{n_mk} markets priced" + (f"; not priced: {why}" if why else ""))
+                        last = now_
+                    except Exception as e:
+                        err = f"err:{type(e).__name__}:{str(e)[:80]}"
+                        if last != err:
+                            log(f"{self.tag} ! drought-fair refresh failed: "
+                                f"{type(e).__name__}: {str(e)[:120]}")
+                        last = err
+                        delay = min(delay, 300)
+                    time.sleep(delay)
+            threading.Thread(target=_drought_refresh, daemon=True,
+                             name="drought-fair").start()
         if RAIN_WKND_ENABLE and not once:
             # weekend rain fair refresher (2026-10-11): the CPI refresher's
             # contract on rain_wknd_fair.py and RAIN_WKND_FILE -- Kalshi's
@@ -60415,6 +60589,15 @@ class IncentiveMarketMaker:
                    f"(bid <= floor(fair+{CPI_FAR_REACH_CENTS}), ask >= "
                    f"ceil(fair-{CPI_FAR_REACH_CENTS})), the book inside that"
                    if CPI_FAR_CLAMP else "OFF (IMM_CPI_FAR_CLAMP=0)"))
+        if DROUGHT_FAMILY:
+            load_drought_fair()
+            log(f"drought (2026-12-10): every KXDROUGHT* series by name, safe-join, "
+                f"{DROUGHT_PRICE_MIN}-{DROUGHT_PRICE_MAX}c, while "
+                f"{os.path.basename(DROUGHT_FILE)} prices the market under "
+                f"{DROUGHT_TTL_MIN}m old ({len(_drought_state['markets'])} priced now; thread "
+                f"drought-fair every {DROUGHT_REFRESH_SECS}s, nothing from 30 min before a "
+                f"Thursday map release until the map is in), out {DROUGHT_CUTOFF_DAYS:g} d "
+                f"before its window; every rung within {DROUGHT_TOL_CENTS}c of the fair")
         if RELEASE_PAUSE:
             _cal = load_release_calendar(force=True)
             _now = datetime.now(timezone.utc)

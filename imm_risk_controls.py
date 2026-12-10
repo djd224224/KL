@@ -113,6 +113,8 @@ GATE_GUARDS = ("treasury_yield", "rain_monthly", "rain_period", "snow_monthly", 
                "ca_fair", "dc_count", "poke_fair",
                # the 2026-10-11 fair-file gates (incentive_mm.fair_file_gate)
                "cpi_fair", "cpi_far", "rt_fair", "rain_wknd",
+               # the 2026-12-10 drought family, on the same path
+               "drought_fair",
                # the 2026-10-22 ski-resort snowfall gate, on the same path
                "resort_snow",
                # the 2026-10-25 Broadway weekly attendance gate, likewise
@@ -159,7 +161,7 @@ GUARD_LABELS = {
     "quake": "quakes", "quake_hold": "quake hold", "vercel_fair": "Vercel",
     "or_fair": "OpenRouter", "share_fair": "OpenRouter share", "mort_fair": "mortgage rates",
     "gb_fair": "AAA gas (GasBuddy)", "ca_fair": "Carbon Arc", "dc_count": "data centers",
-    "poke_fair": "Pokemon", "cpi_fair": "CPI", "cpi_far": "far CPI wave", "rt_fair": "Rotten Tomatoes",
+    "poke_fair": "Pokemon", "cpi_fair": "CPI", "cpi_far": "far CPI wave", "drought_fair": "drought", "rt_fair": "Rotten Tomatoes",
     "rain_wknd": "weekend rain", "resort_snow": "resort snow", "bway_fair": "Broadway",
     "approve_fair": "RCP approval", "tmention_fair": "Trump mention rates",
     "ercot_fair": "ERCOT peak", "lowt_fair": "low temps", "hight_fair": "high temps",

@@ -17052,6 +17052,130 @@ class TestCpiFairGate(unittest.TestCase):
         self.assertEqual(bot._rain_period_unearning[self.T], {"bid"})
 
 
+class TestDroughtFamily(unittest.TestCase):
+    """The drought family (Jack 2026-12-10: "autoquote KXDROUGHTURBAN family.
+    possible to build fair or no?", then "and KXDROUGHTMIDWEST, KXDROUGHTKS, and
+    all upcoming drought markets"): every KXDROUGHT* series by NAME, admitted
+    while drought_fair.json prices the MARKET (fresh, before its window's cutoff),
+    safe-join, 1-99c, a side capped past 10c of the fair, every rung within it."""
+
+    T = "KXDROUGHTURBAN-01JUN27-31AUG27-D2-AUS"
+    L = "KXDROUGHTKS-01MAR27-31MAY27-D2"
+    NEW = "KXDROUGHTNV-01JUN27-31AUG27-D1"        # a series Kalshi has not listed yet
+    _bump = 1
+
+    def setUp(self):
+        _clean_persist()
+        # the live bot runs allowlist-only (this module's default is off)
+        p = mock.patch.object(imm, "ALLOWLIST_ONLY", True)
+        p.start()
+        self.addCleanup(p.stop)
+        self._ov = {s: imm.SERIES_OVERRIDES.pop(s) for s in list(imm.SERIES_OVERRIDES)
+                    if s.startswith("KXDROUGHT")}
+        imm._drought_state.update(mtime=0.0, markets={}, events={}, windows={})
+        try:
+            os.remove(imm_test_sandbox.refuse_live(imm.DROUGHT_FILE))
+        except FileNotFoundError:
+            pass
+
+    def tearDown(self):
+        try:
+            os.remove(imm_test_sandbox.refuse_live(imm.DROUGHT_FILE))
+        except FileNotFoundError:
+            pass
+        for s in [s for s in imm.SERIES_OVERRIDES if s.startswith("KXDROUGHT")]:
+            del imm.SERIES_OVERRIDES[s]
+        imm.SERIES_OVERRIDES.update(self._ov)
+        imm._drought_state.update(mtime=0.0, markets={}, events={}, windows={})
+        _clean_persist()
+
+    @staticmethod
+    def _day(days):
+        return (datetime.now(imm.ET) + timedelta(days=days)).date().isoformat()
+
+    def _fair(self, tickers, p=0.58, age_secs=0, start_in_days=180, window=True):
+        at = datetime.now(timezone.utc) - timedelta(seconds=age_secs)
+        mk = {}
+        for t in tickers:
+            e = {"event": imm.event_ticker_of(t), "p": p, "fetched_at": at.isoformat()}
+            if window:
+                e["window"] = [self._day(start_in_days), self._day(start_in_days + 91)]
+            mk[t] = e
+        with open(imm_test_sandbox.refuse_live(imm.DROUGHT_FILE), "w", encoding="utf-8") as f:
+            json.dump({"markets": mk}, f)
+        os.utime(imm.DROUGHT_FILE, (time.time(), time.time() + TestDroughtFamily._bump))
+        TestDroughtFamily._bump += 1
+        return imm.load_drought_fair()
+
+    def test_wiring(self):
+        for s in ("KXDROUGHTURBAN", "KXDROUGHTKS", "KXDROUGHTMIDWEST", "KXDROUGHTPLAINS",
+                  "KXDROUGHTLEVEL", "KXDROUGHTNV"):
+            self.assertTrue(imm.drought_series(s), s)
+        for s in ("KXRAINNYCM", "KXHIGHNY", "XKXDROUGHTKS", "KXDROUGHTKS-01MAR27"):
+            self.assertFalse(imm.drought_series(s), s)
+        self.assertEqual(imm.fair_file_gate("KXDROUGHTURBAN", self.T, time.time(), 16, 26)[0],
+                         "drought-fair")
+        self.assertIn("drought (drought_fair.json)", [n for n, _ in imm.ADMISSION_PATHS])
+        for k in ("DROUGHT_FAMILY", "DROUGHT_TTL_MIN", "DROUGHT_TOL_CENTS", "DROUGHT_CUTOFF_DAYS",
+                  "DROUGHT_REFRESH_SECS", "DROUGHT_PRICE_MIN", "DROUGHT_PRICE_MAX"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS)
+        self.assertEqual((imm.DROUGHT_TTL_MIN, imm.DROUGHT_TOL_CENTS, imm.DROUGHT_CUTOFF_DAYS,
+                          imm.DROUGHT_REFRESH_SECS), (90, 10, 14.0, 900))
+        import imm_risk_controls
+        self.assertIn("drought_fair", imm_risk_controls.GATE_GUARDS)
+        import inspect
+        src = inspect.getsource(IncentiveMarketMaker)
+        self.assertIn('name="drought-fair"', src)
+        self.assertIn("drought_fair.write_files(DROUGHT_FILE, get_json)", src)
+        self.assertIn("mq = mort_cap_quotes(mq, *_dr_lim)", src)
+
+    def test_priced_is_the_only_way_in(self):
+        A = IncentiveMarketMaker._allowed
+        for t in (self.T, self.L, self.NEW):
+            self.assertFalse(A(t), t)                       # no fair: out
+        self.assertEqual(self._fair([self.T, self.L, self.NEW]), 3)
+        for t in (self.T, self.L, self.NEW):
+            self.assertTrue(A(t), t)                        # a new series too, on its name
+        self.assertEqual(IncentiveMarketMaker.admission_paths(self.T),
+                         ["drought (drought_fair.json)"])
+        ov = imm.SERIES_OVERRIDES["KXDROUGHTURBAN"]
+        self.assertEqual((ov.safe_join, ov.price_min_cents, ov.price_max_cents), (True, 1, 99))
+        self.assertTrue(imm.SERIES_OVERRIDES["KXDROUGHTNV"].safe_join)
+        for t in ("KXDROUGHTURBAN-X", "KXDROUGHTURBAN-01JUN27-31AUG27-D2-SATX"):
+            self.assertFalse(A(t), t)                       # the probe; a market not priced
+
+    def test_stale_cutoff_and_window(self):
+        A = IncentiveMarketMaker._allowed
+        self._fair([self.T], age_secs=91 * 60)
+        self.assertFalse(A(self.T))                         # over DROUGHT_TTL_MIN old
+        self._fair([self.T], start_in_days=10)
+        self.assertFalse(A(self.T))                         # inside 14 days of its window
+        self._fair([self.T], start_in_days=16)
+        self.assertTrue(A(self.T))
+        self._fair([self.T], window=False)
+        self.assertFalse(A(self.T))                         # no window in the file: never priced
+        with mock.patch.object(imm, "DROUGHT_FAMILY", False):
+            self._fair([self.T])
+            self.assertFalse(imm.drought_series("KXDROUGHTURBAN"))
+            self.assertFalse(A(self.T))                     # the kill switch
+
+    def test_gate_and_reach(self):
+        now = time.time()
+        self.assertEqual(imm.drought_bounds(self.T, now), (None, None))   # no fair: no side
+        why, inp, caps = imm.drought_gate(self.T, now, 16, 26)
+        self.assertEqual((why, inp["reason"], caps), ("no drought fair for this market", "no_read", None))
+        self._fair([self.T], p=0.58)
+        why, inp, caps = imm.drought_gate(self.T, now, 16, 26)    # 12/10: Austin D2+ 16x26, fair 58
+        self.assertEqual((why, caps), ("", (68, 48)))              # the ask capped at fair - 10
+        self.assertEqual(imm.drought_gate(self.T, now, 52, 60), ("", {}, None))   # the book: join it
+        self.assertEqual(imm.drought_bounds(self.T, now), (68, 48))
+        self._fair([self.T], p=0.03)
+        self.assertEqual(imm.drought_bounds(self.T, now), (13, 0))
+        self._fair([self.T], p=0.58, age_secs=91 * 60)
+        self.assertEqual(imm.drought_gate(self.T, now, 16, 26)[0], "drought fair is stale")
+        self.assertEqual(imm.drought_bounds(self.T, now), (None, None))
+
+
 class TestCpiFar(unittest.TestCase):
     """Far CPI (Jack 2026-12-08: "build a CPI fair value and quote far-out CPI
     markets (3M+) like the KXECONSTATCPI-27AUG11, KXCPI-27NOV waves", then "sorry
