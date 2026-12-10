@@ -8765,6 +8765,277 @@ def limits_audit_flags(day: date, la: dict, tasks: dict) -> List[dict]:
 
 
 # ---------------------------------------------------------------------------
+# 6e. The risk daemon in shadow (risk_daemon.py; task "KL risk-daemon", every 5 min). North
+# star R2 (Jack 2026-12-09: "build it"; then the key, "approve" for the task, "auto-release"
+# for the ack; then "Yes" to this readout). In shadow it acts on nothing and logs what it WOULD
+# do to run-logs/risk/shadow_<ET day>.jsonl. The review keeps that record, raises a would-be
+# trip for a verdict (a real risk the bot let through, or a daemon misread: that record decides
+# each limit's authority after the shadow week), and raises what the daemon cannot report
+# itself: that it stopped, or read blind.
+# ---------------------------------------------------------------------------
+
+RISK_DAEMON_TASK = "KL risk-daemon"
+RISK_DAEMON_EVERY_MIN = 5.0
+RISK_DAEMON_STALE_MIN = 15.0      # no read for this long when the pack is built: stopped (P1)
+RISK_DAEMON_GAP_MIN = 15.0        # a gap this long inside the day: that long unguarded (P2)
+RISK_DAEMON_BLIND_READS = 3       # reads on the day with a failed read or a blind / keyless limit (P2)
+RISK_DAEMON_HELD_USD_H = 41.0     # memo 3d: rewards lost an hour halted (MODELLED: 12/07 rewards / 24)
+_RD_ORDER = ("1_account_drop", "2_resting_ratio", "3_fill_burst_5m", "4_dead_bot", "5_name_bids",
+             "6_event_resting", "7_group_stress", "8_venue")
+_RD_NAMES = {"1_account_drop": "1. Account drop since the 5am-CT roll", "2_resting_ratio": "2. Resting / account",
+             "3_fill_burst_5m": "3. Maker fills in 5 min", "4_dead_bot": "4. Dead bot (heartbeat age)",
+             "5_name_bids": "5. YES bids per name", "6_event_resting": "6. Resting per event",
+             "7_group_stress": "7. Group stress", "8_venue": "8. Venue"}
+
+
+def _rd_dir() -> str:
+    return os.path.join(RUN_LOGS, "risk")
+
+
+def _rd_fmt(name: str, v) -> str:
+    """A limit's value as Jack reads it: limit 1 is the DROP (negative = the account is up)."""
+    if v is None:
+        return "n/a"
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return str(v)
+    if name.startswith("1_"):
+        return f"down ${v:,.0f}" if v > 0 else f"up ${-v:,.0f}"
+    if name.startswith("2_"):
+        return f"{v:.1f}x"
+    if name.startswith("4_"):
+        return f"{v:.0f} s"
+    return f"${v:,.0f}"
+
+
+def _rd_warn_what(s: str) -> str:
+    """"WARN email (first today): KXA, KXB" or "WARN email (rain:2026-12)" -> its keys."""
+    m = re.match(r"^WARN email (?:\(first today\): )?\(?(.*?)\)?$", str(s or ""))
+    return m.group(1) if m else str(s or "")
+
+def _rd_views(name: str, m: dict) -> List[tuple]:
+    """One limit's reads judged against its own lines: [(view, warn, trip, value, key, usd)].
+    Limit 6: the general line on every other event (top_general) and a view per key with its own
+    lines (by_key: KXFRENCHPRES-27). Limit 7: x_cap against warn_x_cap / trip_x_cap. A line
+    without those fields (an older line) is read as value against warn / trip."""
+    if name.startswith("6_") and ("top_general" in m or m.get("by_key")):
+        tg = m.get("top_general") or []
+        g = tg[0] if tg and isinstance(tg[0], (list, tuple)) and len(tg[0]) > 1 else None
+        out = [(name, m.get("warn"), m.get("trip"), _f(g[1]) if g else 0.0, g[0] if g else None, None)]
+        tb = {str(k): _f(v) for k, v in (x for x in (m.get("top_by_key") or [])
+                                          if isinstance(x, (list, tuple)) and len(x) > 1)}
+        for k, lines in (m.get("by_key") or {}).items():
+            if isinstance(lines, (list, tuple)) and len(lines) > 1:
+                out.append((f"{name}:{k}", _f(lines[0]), _f(lines[1]), tb.get(str(k), 0.0), k, None))
+        return out
+    if name.startswith("7_") and "x_cap" in m:
+        return [(name, m.get("warn_x_cap"), m.get("trip_x_cap"), m.get("x_cap"), m.get("key"), m.get("value"))]
+    return [(name, m.get("warn"), m.get("trip"), m.get("value"), m.get("key"), None)]
+
+
+def sec_risk_daemon(day: date, now: Optional[float] = None) -> dict:
+    """6e. The risk daemon's shadow day: its reads, each limit's worst read against its lines,
+    the actions it would have taken, the trips it would have held to the 5am-CT roll, and
+    whether it is still reading on its own key when the pack is built."""
+    now = time.time() if now is None else float(now)
+    d = _rd_dir()
+    files = sorted(glob.glob(os.path.join(d, "shadow_*.jsonl")))
+    if not files:
+        return {"live": False}
+    # the shadow week's start: its first read on its own key (a keyless dry run before the key
+    # arrived is not the record); with no keyed read yet, its first read
+    since = first = None
+    for f_ in files:
+        for r in _iter_jsonl(f_):
+            first = first if first is not None else (_f(r.get("t")) or None)
+            if r.get("key") == "ok":
+                since = _f(r.get("t")) or None
+                break
+        if since is not None:
+            break
+    since = since if since is not None else first
+    s, e = et_bounds(day)
+    start = max(s, since) if since is not None else s
+    rows = [r for r in _iter_jsonl(os.path.join(d, f"shadow_{day.isoformat()}.jsonl"))
+            if start <= _f(r.get("t")) < e]
+    rows.sort(key=lambda r: _f(r.get("t")))
+    end = min(e, now)
+    out: dict = {"live": True, "since": since, "from": start, "to": end, "reads": len(rows),
+                 "expected": int(math.ceil((end - start) / (RISK_DAEMON_EVERY_MIN * 60))) if end > start else 0,
+                 "mode": sorted({str(r.get("mode")) for r in rows}),
+                 "ack": next((r.get("ack") for r in reversed(rows) if r.get("ack")), None)}
+    errs = [r for r in rows if r.get("error")]
+    out["failed"] = len(errs)
+    out["failed_kinds"] = dict(Counter(str(r.get("error")).split(":")[0] for r in errs).most_common(5))
+    out["key_reads"] = dict(Counter(str(r.get("key")) for r in rows))
+    pts = [start] + [_f(r.get("t")) for r in rows] + [end] if end > start else []
+    steps = [(a_, b_) for a_, b_ in zip(pts, pts[1:]) if b_ > a_]
+    out["gaps"] = [{"from": round(a_), "to": round(b_), "min": round((b_ - a_) / 60.0, 1)}
+                   for a_, b_ in steps if b_ - a_ > RISK_DAEMON_GAP_MIN * 60][:20]
+    out["longest_gap_min"] = round(max((b_ - a_ for a_, b_ in steps), default=0.0) / 60.0, 1)
+    # each limit: its states over the day, and its worst read against ITS OWN lines. Limit 6 has
+    # a line per key (KXFRENCHPRES-27's own) beside the general one: a row each. Limit 7's lines
+    # are multiples of each group's cap: judged on x_cap, with the $ loss beside it.
+    lim: Dict[str, dict] = {}
+    blind_reads = 0
+    for r in rows:
+        t = _f(r.get("t"))
+        if any(str((m or {}).get("state")) in ("blind", "no_key") for m in (r.get("limits") or {}).values()):
+            blind_reads += 1
+        for name, m in (r.get("limits") or {}).items():
+            m = m or {}
+            for view, warn, trip, v, key, usd in _rd_views(name, m):
+                x = lim.setdefault(view, {"name": view, "limit": name, "warn": warn, "trip": trip,
+                                          "states": Counter(), "max": None, "max_key": None, "max_at": None,
+                                          "max_usd": None, "warn_keys": set()})
+                if view == name:
+                    st = str(m.get("state"))
+                    x["states"][st] += 1
+                    if st in ("warn", "trip_pending", "trip"):
+                        over = [o[0] for o in (m.get("over") or []) if isinstance(o, (list, tuple)) and o]
+                        x["warn_keys"].update(over or ([m["key"]] if m.get("key") else []))
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and (x["max"] is None or v > x["max"]):
+                    x["max"], x["max_key"], x["max_at"], x["max_usd"] = float(v), key, t, usd
+    order = {n: i for i, n in enumerate(_RD_ORDER)}
+    out["limits"] = [{**{k: x[k] for k in ("name", "limit", "warn", "trip", "max_key", "max_at", "max_usd")},
+                      "max": None if x["max"] is None else round(x["max"], 4), "states": dict(x["states"]),
+                      "over_keys": sorted(str(k) for k in x["warn_keys"])[:8],
+                      "of_trip": (round(x["max"] / x["trip"], 3) if x["max"] is not None and x.get("trip")
+                                  and isinstance(x["trip"], (int, float)) else None)}
+                     for x in sorted(lim.values(), key=lambda x: (order.get(x["limit"], 99), x["name"] != x["limit"],
+                                                                  x["name"]))]
+    out["blind_reads"] = blind_reads
+    # what it would have done
+    acts: Dict[str, dict] = {}
+    warn_mails: List[dict] = []
+    releases: List[dict] = []
+    other: List[dict] = []
+    for r in rows:
+        t = _f(r.get("t"))
+        for w in r.get("would") or []:
+            w = str(w)
+            if w.startswith("RISK DAEMON BLIND"):
+                other.append({"at": t, "what": w})
+                continue
+            name, _, txt = w.partition(": ")
+            if txt.startswith("WARN email"):
+                warn_mails.append({"at": t, "limit": name, "what": txt})
+            elif txt.startswith("HELD since"):
+                continue                                   # counted under the holds
+            elif txt.startswith("auto-released"):
+                releases.append({"at": t, "limit": name, "what": txt})
+            elif txt.startswith("alert"):
+                other.append({"at": t, "what": w})
+            else:
+                a_ = acts.setdefault(w, {"limit": name, "what": txt, "first": t, "last": t, "reads": 0})
+                a_["last"], a_["reads"] = t, a_["reads"] + 1
+    out["actions"] = sorted(acts.values(), key=lambda v: (v["first"], v["what"]))[:15]
+    out["actions_n"] = len(acts)
+    out["warn_emails"] = warn_mails[:15]
+    out["releases"] = releases[:15]
+    out["other"] = other[:10]
+    # the holds (the ack: a trip holds to the next 5am-CT roll): hours held inside the day
+    holds: Dict[str, dict] = {}
+    for r in rows:
+        t = _f(r.get("t"))
+        for h in r.get("held") or []:
+            k = f"{h.get('limit')}|{h.get('key')}"
+            began = t - _f(h.get("hours_held")) * 3600.0
+            v = holds.setdefault(k, {"limit": h.get("limit"), "key": h.get("key"), "action": h.get("action"),
+                                     "since": began, "until": h.get("until"), "last": t})
+            v["last"] = t       # since: the first read carrying it (exact on the trip read; later
+            #                     reads round hours_held to 0.01 h, so they never move it)
+    rel = {f"{x['limit']}|{x['what'].split(': ', 1)[-1].split(' (held')[0]}": x["at"] for x in releases}
+    for k, v in holds.items():
+        stop = rel.get(k, end)
+        v["hours_in_day"] = round(max(0.0, min(stop, end) - max(v["since"], start)) / 3600.0, 2)
+        v["released"] = k in rel
+    out["holds"] = sorted(holds.values(), key=lambda v: v["since"])[:15]
+    out["held_hours"] = round(sum(v["hours_in_day"] for v in holds.values()), 2)
+    out["held_cost_modelled"] = round(out["held_hours"] * RISK_DAEMON_HELD_USD_H, 2)
+    out["rss_max_mb"] = max((_f(r.get("rss_mb")) for r in rows), default=None) if rows else None
+    out["read_s_max"] = max((_f(r.get("read_s")) for r in rows), default=None) if rows else None
+    # now: the newest read on file (the shadow file of the ET day it ran in)
+    last = None
+    for r in _iter_jsonl(files[-1]):
+        last = r
+    lt = _f((last or {}).get("t")) or None
+    out["last_read"] = lt
+    out["last_read_ago_min"] = None if lt is None else round((now - lt) / 60.0, 1)
+    out["key_now"] = (last or {}).get("key")
+    out["blind_now"] = sorted(n for n, m in ((last or {}).get("limits") or {}).items()
+                              if str((m or {}).get("state")) in ("blind", "no_key"))
+    out["error_now"] = (last or {}).get("error")
+    out["now"] = now
+    return out
+
+
+def risk_daemon_flags(day: date, rd: dict, tasks: dict) -> List[dict]:
+    """Section 6e's flags: it stopped (P1), it would have acted (P1: a verdict per action), it read
+    blind (P2). Its warns are only listed: a warn line sits over the bot's own, by design."""
+    if not rd or rd.get("error") or not rd.get("live"):
+        return []
+    out: List[dict] = []
+    why: List[str] = []
+    ts_state = (_load_json(os.path.join(REVIEW_DIR, "task_state.json"), {}) or {}) \
+        if tasks and not tasks.get("error") else {}
+    if ts_state:
+        t = ts_state.get(RISK_DAEMON_TASK)
+        if t is None:
+            why.append(f'the task "{RISK_DAEMON_TASK}" is missing')
+        elif t.get("s") == "Disabled":
+            why.append(f'the task "{RISK_DAEMON_TASK}" is disabled')
+    ago = rd.get("last_read_ago_min")
+    if ago is None or ago > RISK_DAEMON_STALE_MIN:
+        why.append("no read is recorded" if ago is None else f"its last read was {ago:.0f} min before this pack")
+    if why:
+        out.append(_flag("ops:risk-daemon-stopped", "ops", "P1",
+                         "The risk daemon is not reading: " + "; ".join(why),
+                         "risk_daemon.py (task \"KL risk-daemon\", every 5 min) is the guard outside the bot; in its "
+                         "shadow week (north star R2) a stopped daemon is a lost day of the record that decides its "
+                         "authority. Find why (Task Scheduler's last result; a crash leaves no line, so run "
+                         "`python risk_daemon.py --once` by hand) and get it reading again "
+                         "(`register_risk_daemon.ps1` re-registers it).",
+                         [f"last read {et_str(rd.get('last_read'))} ET, key {rd.get('key_now')}"]))
+    acts = rd.get("actions") or []
+    if acts:
+        lims = sorted({str(x.get("limit")) for x in acts})
+        out.append(_flag(f"incident:risk-daemon-would-act-{day.isoformat()}", "incident", "P1",
+                         f"In shadow, the risk daemon would have acted {rd.get('actions_n') or len(acts)} way(s) on "
+                         f"the day ({', '.join(lims)})",
+                         "Nothing was cancelled: it is in shadow. For each action decide: a real risk the bot's own "
+                         "controls let through (what, how big, what the bot did about it), or a daemon misread (fix "
+                         "risk_daemon.py and test_risk_daemon.py, never the bot to suit it). A trip holds to the next "
+                         f"5am-CT roll (auto-release): {rd.get('held_hours') or 0:g} h held in the day, about "
+                         f"${rd.get('held_cost_modelled') or 0:,.0f} of rewards had it been live (MODELLED, "
+                         f"${RISK_DAEMON_HELD_USD_H:.0f}/h, memo 3d). This verdict decides that limit's authority "
+                         "after the shadow week.",
+                         [f"{x['limit']}: {x['what']} (first {et_str(x['first'])} ET, {x['reads']} read(s))"
+                          for x in acts]))
+    bwhy: List[str] = []
+    kr = rd.get("key_reads") or {}
+    nokey = sum(n for k, n in kr.items() if k != "ok")
+    if nokey:
+        bwhy.append(f"{nokey} read(s) without its own key ({', '.join(f'{k} x{n}' for k, n in kr.items() if k != 'ok')})")
+    if int(_f(rd.get("failed"))) >= RISK_DAEMON_BLIND_READS:
+        bwhy.append(f"{rd.get('failed')} failed read(s)")
+    if int(_f(rd.get("blind_reads"))) >= RISK_DAEMON_BLIND_READS and not nokey:
+        bwhy.append(f"{rd.get('blind_reads')} read(s) with a blind limit")
+    gaps = rd.get("gaps") or []
+    if gaps:
+        bwhy.append(f"{sum(_f(g.get('min')) for g in gaps):.0f} min in {len(gaps)} gap(s) over "
+                    f"{RISK_DAEMON_GAP_MIN:.0f} min")
+    if bwhy:
+        out.append(_flag(f"ops:risk-daemon-blind-{day.isoformat()}", "ops", "P2",
+                         "The risk daemon read blind or not at all for part of the day: " + "; ".join(bwhy),
+                         "A blind limit never trips, so the shadow record has a hole there. Without its key, limits "
+                         "1, 2 and 8 read nothing: the key file is C:\\Users\\jackd\\Downloads\\daemon_kalshi.txt "
+                         "(RISK_DAEMON_A_KALSHI_* user env vars). Say why each happened and fix the cause if ours.",
+                         [f"failed: {k} x{n}" for k, n in (rd.get("failed_kinds") or {}).items()]
+                         + [f"gap {et_str(g['from'])} -> {et_str(g['to'])} ET ({g['min']} min)" for g in gaps]))
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 6c. The day's email (Jack 2026-12-06: "daily review should also comb through
 # emails of the day and flag any that still need actioning"). Read-only: the
 # headers, Gmail labels and flags of the mail dated in the ET day and after it, up
@@ -9536,6 +9807,7 @@ def sec_flags(day: date, ev: dict) -> dict:
     flags += code_flags(sy.get("git") or {})
     flags += book_flags(day, ev)           # section 1b: the tie-out, unmapped strategy keys, dark strategies
     flags += limits_audit_flags(day, ev.get("limits_audit") or {}, sy.get("tasks") or {})   # 6b
+    flags += risk_daemon_flags(day, ev.get("risk_daemon") or {}, sy.get("tasks") or {})     # 6e
     try:                                             # 6c: each email that still needs action
         flags += email_flags(day, ev.get("email"))
     except Exception as x:              # noqa: BLE001 -- one bad pass never costs section 0 its other flags
@@ -9878,6 +10150,88 @@ def mark_cheap_emailed(series, day: str) -> str:
 def _cheap_horizon(c: dict) -> str:
     lo, hi = str(c.get("horizon_min") or "")[:10], str(c.get("horizon_max") or "")[:10]
     return lo + (f" to {hi}" if hi and hi != lo else "")
+
+
+def _ev_risk_daemon(ev: dict, a) -> None:
+    # 6e. the risk daemon's shadow day (sec_risk_daemon; its flags are in section 0)
+    rd = ev.get("risk_daemon")
+    if rd is None:
+        return
+    a("\n## 6e. Risk daemon (risk_daemon.py, task \"KL risk-daemon\": SHADOW, every 5 min)")
+    if rd.get("error"):
+        a(f"- ERROR: {rd['error']}")
+        return
+    if not rd.get("live"):
+        a("Not live: no shadow lines in run-logs/risk.")
+        return
+    a("The north star's guard outside the bot (R2). In shadow it acts on nothing: it logs what it would "
+      "do. A trip needs two reads 30+ s apart and then holds to the next 5am-CT roll (auto-release, Jack "
+      f"12/09). Shadow lines since {et_str(rd.get('since'))} ET.")
+    s = rd.get("from")
+    if s is None or rd.get("to") is None or rd["to"] <= s:
+        a("Not reading in the day.")
+    else:
+        kr = rd.get("key_reads") or {}
+        a(f"Reads in the day: {rd.get('reads')} of ~{rd.get('expected')} expected ({et_str(s)} -> "
+          f"{et_str(rd['to'])} ET); on its own key {kr.get('ok', 0)}"
+          + ("" if set(kr) <= {"ok"} else " (" + ", ".join(f"{k} {n}" for k, n in kr.items() if k != "ok") + ")")
+          + f"; failed {rd.get('failed')}"
+          + (" (" + "; ".join(f"{k} x{n}" for k, n in (rd.get("failed_kinds") or {}).items()) + ")"
+             if rd.get("failed_kinds") else "")
+          + f"; longest gap {rd.get('longest_gap_min')} min; peak RAM {rd.get('rss_max_mb')} MB.")
+        for g in rd.get("gaps") or []:
+            a(f"- gap {et_str(g['from'])} -> {et_str(g['to'])} ET: {g['min']} min with no read")
+    if rd.get("limits"):
+        a("")
+        a("| Limit | Warn | Trip | Day's worst read (key, ET) | Reads ok / warn / trip |")
+        a("|---|---:|---:|---|---:|")
+        for x in rd["limits"]:
+            n, lm, st = x["name"], x.get("limit") or x["name"], x.get("states") or {}
+            xc = lm.startswith("7_") and x.get("max_usd") is not None
+            fmt = (lambda v: f"{v:.2f}x cap") if xc else (lambda v, _n=lm: _rd_fmt(_n, v))
+            worst = fmt(x["max"]) if x.get("max") is not None else "n/a"
+            bits = ([f"${_f(x['max_usd']):,.0f} loss"] if xc else []) \
+                + ([_cell(x["max_key"], 40)] if x.get("max_key") and n == lm else []) \
+                + ([et_str(x["max_at"], "%H:%M")] if x.get("max_at") else [])
+            if bits:
+                worst += " (" + ", ".join(bits) + ")"
+            label = _RD_NAMES.get(lm, lm) + (f": {n.split(':', 1)[1]} (its own lines)" if n != lm else
+                                             (": every other event" if lm.startswith("6_") and any(
+                                                 y.get("limit") == lm and y["name"] != lm for y in rd["limits"])
+                                              else ""))
+            other = {k: v for k, v in st.items() if k not in ("ok", "warn", "trip_pending", "trip")}
+            states = (f"{st.get('ok', 0)} / {st.get('warn', 0)} / {st.get('trip_pending', 0) + st.get('trip', 0)}"
+                      + "".join(f", {k} {v}" for k, v in other.items())) if n == lm else "(above)"
+            a(f"| {label} | {fmt(x['warn']) if x.get('warn') is not None else '-'} | "
+              f"{fmt(x['trip']) if x.get('trip') is not None else 'alert'} | {worst} | {states} |")
+        a("")
+    acts = rd.get("actions") or []
+    if acts:
+        a(f"**Would have acted ({rd.get('actions_n')}):** nothing was cancelled (shadow); each one is "
+          "flag incident:risk-daemon-would-act for a verdict.")
+        for x in acts:
+            a(f"- {x['limit']}: {_cell(x['what'], 160)} (first {et_str(x['first'])} ET, {x['reads']} read(s))")
+    else:
+        a("**Would have acted:** never (no limit crossed its trip line on two reads).")
+    for h in rd.get("holds") or []:
+        a(f"- HELD {h['limit']} {h['key']} from {et_str(h['since'])} ET to the roll ({h.get('until')} ET): "
+          f"{h['hours_in_day']} h in the day" + (", released" if h.get("released") else ""))
+    if rd.get("holds"):
+        a(f"Held in all: {rd.get('held_hours')} h, about ${rd.get('held_cost_modelled'):,.0f} of rewards had it "
+          f"been live (MODELLED, ${RISK_DAEMON_HELD_USD_H:.0f}/h).")
+    wm = rd.get("warn_emails") or []
+    if wm:
+        a(f"WARN emails it would have sent: {len(wm)} ("
+          + "; ".join(f"{x['limit']} {et_str(x['at'], '%H:%M')}: "
+                      f"{_cell(_rd_warn_what(x['what']), 60)}"
+                      for x in wm[:6]) + ")")
+    for x in rd.get("other") or []:
+        a(f"- {et_str(x['at'])} ET: {_cell(x['what'], 160)}")
+    a(f"Now ({et_str(rd.get('now'))} ET, when this pack was built): last read "
+      + (f"{rd['last_read_ago_min']:.0f} min ago" if rd.get("last_read_ago_min") is not None else "never recorded")
+      + f", key {rd.get('key_now')}"
+      + (f", blind or keyless: {', '.join(rd['blind_now'])}" if rd.get("blind_now") else "")
+      + (f", last read FAILED: {_cell(rd.get('error_now'), 120)}" if rd.get("error_now") else "") + ".")
 
 
 def _ev_cheap(ev: dict, a) -> None:
@@ -11806,6 +12160,10 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # IMM_REVIEW_CHEAP=0 turns it off
     if want("cheap") and os.environ.get("IMM_REVIEW_CHEAP", "1") != "0":
         ev["cheap"] = _section("cheap", sec_cheap_approvals, day)
+    # 6e. the risk daemon's shadow day (north star R2; Jack 2026-12-09: "Yes" to this readout);
+    # IMM_REVIEW_RISK_DAEMON=0 turns it off
+    if want("risk_daemon") and os.environ.get("IMM_REVIEW_RISK_DAEMON", "1") != "0":
+        ev["risk_daemon"] = _section("risk_daemon", sec_risk_daemon, day)
     if want("data"):
         ev["data"] = _section("data", sec_data, day)
     if want("changes"):
@@ -12669,6 +13027,7 @@ EV_SECTIONS = (
     ("6b. Limits audit", _ev_limits_audit),
     ("6c. Email", _ev_email),
     ("6d. Cheap-side approvals", _ev_cheap),
+    ("6e. Risk daemon (shadow)", _ev_risk_daemon),
     ("7. Data health", _ev_data),
     ("8. Changes", _ev_changes),
     ("8b. What the rules did", _ev_rules),
