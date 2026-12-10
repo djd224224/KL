@@ -1042,5 +1042,37 @@ class TestWaveTrims(unittest.TestCase):
         self.assertEqual(self.sent, [])
 
 
+class CreditStalenessTests(unittest.TestCase):
+    """R-261209-06 (Jack 2026-12-10: "do the housekeeping"): the rewards statement is pasted
+    about weekly, so the ledger alerts only when a whole week is missed, not every Thursday."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.path = os.path.join(td.name, "reward_credits.csv")
+
+    def subjects(self, days_behind, state=None):
+        today = datetime.now(timezone.utc).date()
+        with open(self.path, "w", encoding="utf-8", newline="") as fh:
+            fh.write("credit_date,amount\n" + f"{(today - timedelta(days=days_behind)).isoformat()},1.00\n")
+        sent = []
+
+        class Alerter:
+            def send_message(self, text, subject=None, **kw):
+                sent.append(subject)
+
+        with mock.patch.object(ha, "CREDITS_PATH", self.path), mock.patch.object(ha, "log", lambda *a, **k: None):
+            ha.check_credit_staleness(Alerter(), {} if state is None else state, "now")
+        return sent
+
+    def test_a_week_behind_is_quiet_past_eight_days_alerts(self):
+        self.assertEqual(ha.CREDIT_STALE_DAYS, 8)
+        self.assertEqual(self.subjects(4), [])          # 12/09's case: 4 days behind, alerted at 3
+        self.assertEqual(self.subjects(8), [])
+        self.assertEqual(self.subjects(9), ["IMM reward ledger 9d stale"])
+        st = {}
+        self.assertEqual(self.subjects(9, st), ["IMM reward ledger 9d stale"])
+        self.assertEqual(self.subjects(9, st), [])      # once a day
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

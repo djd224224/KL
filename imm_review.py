@@ -2730,20 +2730,36 @@ def attach_stops(cf: dict) -> dict:
     import imm_ideas
     lists = [cf.get("top_estimated") or [], cf.get("top_unestimated_pool") or [],
              cf.get("not_enrolled_top") or [], (cf.get("whole_day") or {}).get("top") or []]
-    reasons: Dict[str, str] = {}
+    # A series can be blocked in one row and admitted in the next (review R-261209-05:
+    # KXCPI-27JAN under Jack's CPI stop, KXCPI-27MAY quoted off the far-CPI fair), and
+    # stop_facts reads the scan's verdict before the block pattern: so each row takes the
+    # stop of its own kind of verdict -- blocked (stop_facts' own test) or not.
+    kind = lambda r: r.startswith("frozen") or "blocklisted" in r
+    reasons: Dict[Tuple[str, bool], str] = {}
     for lst in lists:
         for x in lst:
             s = x.get("series") or series_of(x.get("event") or "")
-            if s and s not in reasons:
-                reasons[s] = str(x.get("reason") or "")
+            r = str(x.get("reason") or "")
+            if s and (s, kind(r)) not in reasons:
+                reasons[(s, kind(r))] = r
     if not reasons:
         return {"series": 0, "stopped": 0}
-    facts, info = imm_ideas.stop_facts(reasons, imm_ideas.cached_live_sources(CACHE_DIR))
+    live = imm_ideas.cached_live_sources(CACHE_DIR)
+    facts: Dict[Tuple[str, bool], dict] = {}
+    errors: List[str] = []
+    for k in (True, False):
+        part = {s: r for (s, b), r in reasons.items() if b is k}
+        if part:
+            f, info = imm_ideas.stop_facts(part, live)
+            facts.update({(s, k): v for s, v in f.items()})
+            errors += info.get("errors") or []
     for lst in lists:
         for x in lst:
             s = x.get("series") or series_of(x.get("event") or "")
-            x["stop"] = (facts.get(s) or {}).get("line")
-    return {"series": len(reasons), "stopped": info.get("stopped"), "errors": info.get("errors") or []}
+            x["stop"] = (facts.get((s, kind(str(x.get("reason") or "")))) or {}).get("line")
+    return {"series": len({s for s, _b in reasons}),
+            "stopped": len({s for (s, _b), v in facts.items() if v.get("line")}),
+            "errors": list(dict.fromkeys(errors))}
 
 
 # ---- program life (12/05) ------------------------------------------------------------
@@ -8658,6 +8674,8 @@ def sec_limits_audit(day: date, now: Optional[float] = None) -> dict:
     out["last_ok_ago_min"] = None if lo is None else round((now - lo) / 60.0, 1)
     out["fail_streak_now"] = int(_f(st.get("fail_streak")))
     op = st.get("open") if isinstance(st.get("open"), dict) else {}
+    # a record in its confirm grace (R-261209-03: 'missed' runs) was not seen on the last run
+    op = {k: v for k, v in op.items() if not (isinstance(v, dict) and v.get("missed"))}
     out["open_now"] = len(op)
     out["open_confirmed_now"] = sorted(
         ({"key": k, "detail": _one_line(v.get("detail"), 160), "since": _ts_of(v.get("first_seen")),

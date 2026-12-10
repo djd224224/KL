@@ -298,7 +298,10 @@ def save_state(d: dict) -> None:
 
 
 CREDITS_PATH = os.path.join(STATUS_DIR, "reward_credits.csv")
-CREDIT_STALE_DAYS = 3
+# 8, not 3 (review R-261209-06; Jack 2026-12-10: "do the housekeeping"): the statement is
+# pasted about once a week, so at 3 the alert fired every Thursday to Saturday by design (twice in
+# the 5 days to 12/09) and meant nothing. At 8 it fires only when a whole week's paste is missed.
+CREDIT_STALE_DAYS = 8
 
 
 def check_credit_staleness(alerter, state: dict, now: str) -> None:

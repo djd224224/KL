@@ -1638,11 +1638,23 @@ def stop_facts(reasons: Dict[str, str], live: Optional[Dict[str, str]] = None
             comp.append((p, re.compile(p)))
         except re.error:
             continue
+    # THE VERDICT BEFORE THE PATTERN (review R-261209-05): a block pattern speaks for a
+    # series only when the gap scan found it blocked, or when no verdict is given (the
+    # not-enrolled scan and the plan checks ask with ""). The bot admits some markets of
+    # a pattern-blocked series past the pattern -- a far KXCPI / KXECONSTATCPI market
+    # while cpi_far_fair.json prices it, a CPI pilot or wind-down event -- and then the
+    # scan's verdict is the real one (under payout floor, a screen, "far CPI: no fair"):
+    # the pattern and its word ("CPI" -> Jack 11/11 "stop quoting CPI") must not mark
+    # it STOPPED. A commit that names the series itself still speaks (stop_decision).
+    # IMM_GAPS_FAR_CPI=0 (imm_quote_gaps' switch): the pattern alone, as before.
+    verdict_first = os.environ.get("IMM_GAPS_FAR_CPI", "1") != "0"
     facts: Dict[str, dict] = {}
     for s, why in reasons.items():
         w = str(why or "")
         blocked = "frozen" if w.startswith("frozen") else ("blocked" if "blocklisted" in w else None)
         pat = next((p for p, rx in comp if rx.fullmatch(s)), None)
+        if verdict_first and w and not blocked:
+            pat = None                   # the bot let it past its pattern: the pattern stopped nothing
         rj = rej.get(s) or {}
         excl, lv, notes = rj.get("excluded"), rj.get("live"), rj.get("notes") or []
         dec = stop_decision(s, _stop_keyword(pat, s) or excl, commits)
