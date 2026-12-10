@@ -1195,5 +1195,253 @@ class ResizeNoRun(unittest.TestCase):
         self.assertEqual(runs, [])
 
 
+def _ob(yes, no):
+    """A Kalshi orderbook response: yes / no = {cents: contracts} of the YES / NO bids."""
+    f = lambda d: [[f"{c / 100:.4f}", f"{q:.2f}"] for c, q in sorted(d.items())]  # noqa: E731
+    return {"orderbook_fp": {"yes_dollars": f(yes), "no_dollars": f(no)}}
+
+
+OPEN_SCHED = {"maintenance_windows": [], "standard_hours": [dict(
+    {d: [{"open_time": "00:00", "close_time": "00:00"}] for d in _DAYS + ("thursday",)},
+    start_time="2024-12-01T00:00:00Z", end_time="2200-12-01T00:00:00Z")]}
+
+
+class BookRecheck(unittest.TestCase):
+    """BOOK RE-CHECK (2026-12-10, Jack: "yes turn them on, fix the root issue"): a market the $1
+    floor turned off is judged again on its live book each read, at the price the bot rests at
+    (its reference -- never ahead of 200 contracts -- or its limit behind it), and comes back at
+    its multiple on two reads at the aim. Scored by the bot's own estimate_reward_share."""
+    T = "KXFOO-16DEC-T1"
+    S, P = "2026-12-13T05:00:00Z", "2026-12-09T22:00:50Z"
+    PROG = {"target": 1000.0, "df": 0.5, "pool": 18.23}
+    # a book a 1,000-lot side earns well on: 500 at our bid's 40c, 300 at our ask's 45c
+    GOOD = _ob({40: 500, 39: 5000}, {55: 300, 54: 5000})
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib
+        stub = sys.modules.pop("incentive_mm")         # the real bot, through the sandbox's own loader
+        try:
+            cls.imm = importlib.import_module("incentive_mm")
+        finally:
+            sys.modules["incentive_mm"] = stub
+        imm_test_sandbox.install(imm=cls.imm)
+        assert not imm_test_sandbox.is_live(cls.imm.STATUS_DIR), cls.imm.STATUS_DIR
+
+    @classmethod
+    def tearDownClass(cls):
+        assert not imm_test_sandbox.refused(), imm_test_sandbox.refused()   # no live write tried
+
+    def setUp(self):
+        self.mult = os.path.join(TMP, "size_mult_bk.json")
+        self.state = os.path.join(TMP, "resize_state_bk.json")
+        self.book = os.path.join(TMP, "book_bk.json")
+        for p in (self.mult, self.state, self.book):
+            if os.path.exists(p):
+                os.remove(p)
+        self.saved = (pp.measure, pp.print_pace, pp.size_mult_path, pp.resize_state_path, pp.book_state_path,
+                      pp.subprocess.run, pp._live_programs, pp._read_book, pp.exchange_schedule, pp.BOOK_CHECK,
+                      sys.modules["incentive_mm"])
+        pp.print_pace = lambda r: None
+        pp.size_mult_path = lambda n: self.mult
+        pp.resize_state_path = lambda n: self.state
+        pp.book_state_path = lambda n: self.book
+        pp.subprocess.run = lambda *a, **k: None
+        pp.exchange_schedule = lambda nts: OPEN_SCHED
+        self.books = {self.T: self.GOOD}
+        self.progs = {self.T: dict(self.PROG)}
+        self.reads = []
+        pp._live_programs = lambda tickers, nts: {t: self.progs[t] for t in tickers if t in self.progs}
+
+        def rb(t):
+            self.reads.append(t)
+            return self.books.get(t)
+        pp._read_book = rb
+        sys.modules["incentive_mm"] = self.imm
+
+    def tearDown(self):
+        (pp.measure, pp.print_pace, pp.size_mult_path, pp.resize_state_path, pp.book_state_path,
+         pp.subprocess.run, pp._live_programs, pp._read_book, pp.exchange_schedule, pp.BOOK_CHECK,
+         sys.modules["incentive_mm"]) = self.saved
+
+    def _off(self, t=None, x=5.0, sizes=(1500, 7500), limits=(42, 43), banked=0.02, hrs=64.0, stop=None):
+        t = t or self.T
+        return {"ticker": t, "series": t.split("-")[0], "m0": 0, "status": "off", "pre_off": True,
+                "pre_off_x": x, "pre_sizes": list(sizes), "limits": list(limits), "banked": banked, "hrs": hrs,
+                "stop": stop or self.S, "period_start": self.P, "costs": {}}
+
+    def _run(self, markets, prev_book=None, keep_off=(), now=None):
+        now = now or datetime.now(timezone.utc)
+        if prev_book is not None:
+            with open(self.state, "w", encoding="utf-8") as fh:
+                json.dump({"at": (now - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                           "off_candidates": [], "book_candidates": prev_book}, fh)
+        res = {"at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "since_restart_min": 200.0, "dash_age_min": 2.0,
+               "markets": markets, "keep_off": list(keep_off)}
+        pp.measure = lambda name, a, now=None: res
+        a = argparse.Namespace(name="bk", aim=1.20, max_mult=5.0, real=0.65, window_min=60.0, keep_within=0.05,
+                               no_off=False, json=None, apply=True, force=False, no_run=True, trim=False,
+                               reach_to=0.0, reach_lo=None)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(pp.cmd_resize(a), 0)
+        with open(self.mult, encoding="utf-8") as fh:
+            mult = json.load(fh)
+        with open(self.state, encoding="utf-8") as fh:
+            st = json.load(fh)
+        return mult, st, out.getvalue()
+
+    def _bk(self, m, ob=None, prog=None):
+        return pp.book_judge(m, ob or self.GOOD, prog or self.PROG, self.imm)
+
+    def test_prices_at_the_reference_never_ahead_of_it_or_at_the_limit_behind_it(self):
+        y, n = {45: 4.0, 40: 5000.0}, {55: 150.0, 54: 60.0, 50: 9000.0}
+        self.assertEqual(pp.book_prices(y, n, 1000.0, None, None), (40, 46))   # never the 4-lot at 45c
+        self.assertEqual(pp.book_prices(y, n, 1000.0, 38, 47), (38, 47))       # the limits: behind, at them
+        self.assertEqual(pp.book_prices(y, n, 1000.0, 40.6, 45.2), (40, 46))   # inside them: the reference
+        self.assertEqual(pp.book_prices(y, n, 1000.0, 0, 103), (None, None))   # no price inside 1-99c
+        self.assertEqual(pp.book_prices({45: 100.0}, n, 1000.0, None, None), (None, 46))   # never 200 deep
+        bk = self._bk(self._off(), ob=_ob(y, n))
+        self.assertEqual((bk["bid"], bk["ask"]), ([40, 1000.0], [46, 1000.0]))  # limits (42, 43): inside them
+
+    def test_the_target_a_side_or_less_and_the_bots_own_walk(self):
+        bk = self._bk(self._off(sizes=(300, 7500)))
+        self.assertEqual((bk["bid"], bk["ask"], bk["book"]), ([40, 300.0], [45, 1000.0], "40x45"))
+        f, _q = self.imm.estimate_reward_share([[40, 500.0], [39, 5000.0]], [[55, 300.0], [54, 5000.0]],
+                                               [("bid", 40, 300.0), ("ask", 45, 1000.0)], 1000.0, 0.5,
+                                               own_in_book=False)
+        self.assertGreater(f, 0.05)
+        self.assertAlmostEqual(bk["share"], round(f, 5))
+        self.assertAlmostEqual(bk["proj"], round(0.02 + 18.23 * f * 64 / 24, 3))
+        behind = self._bk(self._off(limits=(30, 50)))         # the fair keeps both sides behind 5,000-lots
+        self.assertEqual((behind["bid"][0], behind["ask"][0]), (30, 50))
+        self.assertLess(behind["proj"], 0.5)
+
+    def test_back_at_its_multiple_on_the_second_read_at_the_aim(self):
+        t2 = "KXFOO-16DEC-T2"
+        with open(self.mult, "w", encoding="utf-8") as fh:
+            json.dump({self.T: 0, t2: 0}, fh)
+        self.books[t2] = self.GOOD
+        self.progs[t2] = dict(self.PROG)
+        mult, st, out = self._run([self._off(), self._off(t2, x=1.0)])      # first read: candidates only
+        self.assertEqual(mult, {self.T: 0, t2: 0})
+        self.assertEqual(sorted(st["book_candidates"]), [self.T, t2])
+        self.assertIn("2 off, 2 read; 2 at $1.20+ (0 back on now", out)
+        self.assertIn(f"{self.T}: book 40x45, bid 40c x1000 / ask 45c x1000", out)
+        mult, st, out = self._run([self._off(), self._off(t2, x=1.0)], prev_book=[self.T])
+        self.assertEqual(mult, {self.T: 5.0, t2: 0})                       # T2: its first read this time
+        mult, st, out = self._run([self._off(t2, x=1.0)], prev_book=[t2])
+        self.assertEqual(mult, {self.T: 5.0, t2: 1.0})                     # an x1 market back at 1x
+        self.assertIn("book re-check: 1 back on", out)
+        with open(self.book, encoding="utf-8") as fh:
+            rec = json.load(fh)
+        self.assertEqual(rec[t2]["n"], 1)
+        self.assertEqual(rec[t2]["last"]["bid"], [40, 1000.0])
+        self.assertNotIn(self.T, rec)          # not in that read's markets: its record goes
+
+    def test_over_1_but_under_the_aim_or_behind_a_wall_stays_off(self):
+        with open(self.mult, "w", encoding="utf-8") as fh:
+            json.dump({self.T: 0}, fh)
+        f = self._bk(self._off(banked=0.0))["share"]
+        self.progs[self.T]["pool"] = 1.10 / (f * 64 / 24)          # $1.10: paid, but under the $1.20 aim
+        mult, st, out = self._run([self._off(banked=0.0)], prev_book=[self.T])
+        self.assertEqual((mult, st["book_candidates"]), ({self.T: 0}, []))
+        self.progs[self.T]["pool"] = 1.25 / (f * 64 / 24)
+        mult, st, out = self._run([self._off(banked=0.0)], prev_book=[self.T])
+        self.assertEqual(mult, {self.T: 5.0})
+        with open(self.mult, "w", encoding="utf-8") as fh:
+            json.dump({self.T: 0}, fh)
+        os.remove(self.book)
+        self.books[self.T] = _ob({40: 500, 39: 900000}, {55: 300, 54: 900000})
+        self.progs[self.T]["pool"] = 18.23                          # behind two 900k walls: next to nothing
+        mult, st, out = self._run([self._off(limits=(39, 46))], prev_book=[self.T])
+        self.assertEqual((mult, st["book_candidates"]), ({self.T: 0}, []))
+
+    def test_twice_a_period_at_most_and_a_relight_starts_over(self):
+        with open(self.mult, "w", encoding="utf-8") as fh:
+            json.dump({self.T: 0}, fh)
+        with open(self.book, "w", encoding="utf-8") as fh:
+            json.dump({self.T: {"n": 2, "stop": self.S, "period_start": self.P, "at": ["x", "y"]}}, fh)
+        mult, st, out = self._run([self._off()], prev_book=[self.T])
+        self.assertEqual((mult, st["book_candidates"]), ({self.T: 0}, []))
+        self.assertIn("1 clear it but came back 2x this period: stay off", out)
+        s2 = "2026-12-20T05:00:00Z"                                  # the next period: counted afresh
+        mult, st, out = self._run([self._off(stop=s2)], prev_book=[self.T])
+        self.assertEqual(mult, {self.T: 5.0})
+        with open(self.book, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)[self.T]["n"], 1)
+
+    def test_a_market_already_back_is_never_set_again(self):
+        with open(self.mult, "w", encoding="utf-8") as fh:
+            json.dump({self.T: 2.5}, fh)                             # lifted by hand meanwhile
+        mult, st, out = self._run([self._off()], prev_book=[self.T])
+        self.assertEqual(mult, {self.T: 2.5})
+        self.assertFalse(os.path.exists(self.book))
+
+    def test_keep_off_a_closure_a_failed_read_no_program_and_the_switch(self):
+        with open(self.mult, "w", encoding="utf-8") as fh:
+            json.dump({self.T: 0}, fh)
+        for ko in ([self.T], ["KXFOO"]):                             # Jack's keep_off: market or series
+            mult, st, out = self._run([self._off()], prev_book=[self.T], keep_off=ko)
+            self.assertEqual((mult, self.reads), ({self.T: 0}, []))
+        thu = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)      # Thursday 04:00 ET: closed
+        pp.exchange_schedule = lambda nts: None                      # (the weekly fallback)
+        res = {"markets": [self._off()], "keep_off": []}
+        self.assertIn("closed", pp.book_check(res, thu)["skipped"])
+        self.assertIn("closed", pp.book_check(res, thu + timedelta(minutes=67))["skipped"])   # 05:07: settling
+        self.assertIsNone(pp.book_check(res, thu + timedelta(minutes=75))["skipped"])
+        self.assertEqual(self.reads, [self.T])
+        self.books[self.T] = None                                    # a failed read judges nothing
+        res = {"markets": [self._off()], "keep_off": []}
+        self.assertEqual(pp.book_check(res, thu + timedelta(hours=3))["failed"], 1)
+        self.assertNotIn("book", res["markets"][0])
+        self.progs.pop(self.T)
+        self.assertEqual(pp.book_check(res, thu + timedelta(hours=3))["no_program"], 1)
+        pp.BOOK_CHECK = False
+        self.assertIn("PVD_BOOK_CHECK=0", pp.book_check(res, thu + timedelta(hours=3))["skipped"])
+        pp.BOOK_CHECK = True
+        n = len(self.reads)
+        res = {"markets": [dict(self._off(), pre_sizes=None), dict(self._off(), hrs=0.0),
+                           dict(self._off(), period_start="2026-12-11T00:00:00Z")], "keep_off": []}
+        self.assertEqual(pp.book_check(res, thu + timedelta(hours=3))["cands"], 0)   # no sizes / over / not begun
+        self.assertEqual(len(self.reads), n)
+
+    def test_a_failure_changes_nothing_and_the_pass_goes_on(self):
+        with open(self.mult, "w", encoding="utf-8") as fh:
+            json.dump({self.T: 0}, fh)
+        sys.modules["incentive_mm"] = None                           # the bot won't load
+        res = {"markets": [self._off()], "keep_off": []}
+        self.assertIn("failed to load", pp.book_check(res, datetime.now(timezone.utc))["skipped"])
+        self.assertNotIn("book", res["markets"][0])
+        mult, st, out = self._run([self._off()], prev_book=[self.T])
+        self.assertEqual((mult, st["book_candidates"]), ({self.T: 0}, []))
+        self.assertIn("failed to load", out)
+        sys.modules["incentive_mm"] = self.imm
+
+        def boom(tickers, nts):
+            raise RuntimeError("programs read broke")
+        pp._live_programs = boom
+        mult, st, out = self._run([self._off()], prev_book=[self.T])
+        self.assertEqual(mult, {self.T: 0})
+        self.assertIn("! book re-check failed (RuntimeError: programs read broke)", out)
+
+    def test_measure_keeps_the_sizes_limits_and_keep_off(self):
+        _save_reg({"wt": _wave(keep_off=["KXFOO-26NOV-T9"])})
+        L = {"KXFOO-26NOV-T2": {"stop": LATER, "size": 0, "pinned": "0 a side", "bid_max": 41.0, "ask_min": 58,
+                                "pre_off": {"size": 1500, "ask_size": 7500, "size_mult": 5.0}},
+             "KXFOO-26NOV-T3": {"stop": LATER, "size": 0, "pinned": "0 a side",
+                                "pre_off": {"size": 300, "bid_size": None}}}
+        a = argparse.Namespace(aim=1.20, max_mult=5.0, real=0.65, window_min=60, keep_within=0.05, no_off=False)
+        res = pp.measure("wt", a, now=NOW, dash={"now": NOW.isoformat(), "rows": []}, rows={},
+                         bot={"started": NOW.timestamp() - 7200}, mult={"KXFOO-26NOV-T2": 0, "KXFOO-26NOV-T3": 0},
+                         L=L, closures=[])
+        m = {x["ticker"]: x for x in res["markets"]}
+        self.assertEqual(res["keep_off"], ["KXFOO-26NOV-T9"])
+        self.assertEqual((m["KXFOO-26NOV-T2"]["pre_off_x"], m["KXFOO-26NOV-T2"]["pre_sizes"],
+                          m["KXFOO-26NOV-T2"]["limits"]), (5.0, [1500.0, 7500.0], [41.0, 58]))
+        self.assertEqual((m["KXFOO-26NOV-T3"]["pre_off_x"], m["KXFOO-26NOV-T3"]["pre_sizes"],
+                          m["KXFOO-26NOV-T3"]["limits"]), (1.0, [300.0, 300.0], [None, None]))
+
+
 if __name__ == "__main__":
     unittest.main()

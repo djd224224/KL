@@ -171,6 +171,32 @@ FALLBACK_HOURS = dict({d: _ALL_DAY for d in _WEEKDAYS},
                                 {"open_time": "05:00", "close_time": "00:00"}])
 _schedule_cache: dict = {"at": 0.0, "sch": None}
 
+# BOOK RE-CHECK OF AN OFF MARKET (2026-12-10, w1113-fxmetals; Jack: "yes turn them on, fix the
+# root issue"). A market the $1 floor turns off (multiple 0, its sizes kept in "pre_off") rests
+# nothing, so no cycle row ever judges it again: it stayed dark to its period's end however its
+# book moved. On 12/10, 10 of the 28 FX strikes cut overnight on clean reads would have cleared
+# $1 on the 13:15Z books at 1,000-1,400 a side (walls had moved), and none could come back.
+# Now every resize read also judges each off market of the current period on its LIVE book,
+# the way the bot quotes it:
+#   * each side at its REFERENCE -- the first price, from the best end, where the program's
+#     target / 5 external contracts have built up (the bot never rests ahead of that: no lead,
+#     and no join of a thin top) -- or behind it AT the side's limit (the entry's bid_max /
+#     ask_min: the fair clamp's) where the reference is past the limit; a side with no price
+#     inside 1-99c is not quoted;
+#   * at the smaller of the program's target and the side's kept size (FULL-EARN SIZE rests a
+#     wave side no lower than the target, so this is the least it would rest);
+#   * scored by the bot's own estimate_reward_share (Kalshi's walk) against the program's pool:
+#     projected = banked + pool x share x hours left / 24.
+# At or over the aim ($1.20, the floor's) on two reads TWO_READ_GAP_MIN apart, it comes back at
+# its pre-off multiple (the tune restores its sizes) and is judged as any market from then on.
+# At most BOOK_RESTORE_MAX times a market a period (book_NAME.json), so a book that keeps
+# flipping stays off after that; never a market or series on the wave's keep_off list, never
+# inside an exchange closure, never on a failed book read; at most BOOK_READS_MAX books a read.
+# PVD_BOOK_CHECK=0 = off.
+BOOK_CHECK = os.environ.get("PVD_BOOK_CHECK", "1").strip() != "0"
+BOOK_RESTORE_MAX = 2
+BOOK_READS_MAX = 120
+
 
 def size_mult_path(name: str) -> str:
     return os.path.join(pw.HERE, "run-logs", "pvd-scan", f"size_mult_{name}.json")
@@ -189,6 +215,12 @@ def tier_state_path(name: str) -> str:
     """{"to": C, "markets": {ticker: {"at", "why", "sides", "stop", "period_start"}}} -- the
     tune's --tier-file (TIER REACH)"""
     return os.path.join(pw.HERE, "run-logs", "pvd-scan", f"tier_{name}.json")
+
+
+def book_state_path(name: str) -> str:
+    """{ticker: {"n": restores this period, "stop", "period_start", "at": [...], "last": the
+    book read that brought it back}} -- BOOK RE-CHECK"""
+    return os.path.join(pw.HERE, "run-logs", "pvd-scan", f"book_{name}.json")
 
 
 def last_tier(tune) -> "tuple | None":
@@ -324,6 +356,171 @@ def drop_closed_rows(rows: dict, spans) -> dict:
         x = _ts(r.get("ts"))
         return x is None or not any(a <= x < b + settle for a, b in spans)
     return {t: [r for r in rr if open_(r)] for t, rr in rows.items()}
+
+
+def _ref_px(levels: dict, need: float):
+    """The REFERENCE of one side: the first price from the best end (levels {price: contracts}
+    on the side's own axis, best = highest) where `need` contracts have built up; None when
+    the side never gets there."""
+    acc = 0.0
+    for px in sorted(levels, reverse=True):
+        acc += levels[px]
+        if acc >= need:
+            return px
+    return None
+
+
+def book_prices(y: dict, n: dict, target: float, lim_b, lim_a) -> tuple:
+    """(bid, ask) in YES cents where the bot would rest an off market's sides on this book
+    (BOOK RE-CHECK): each side at its reference (target / 5 external contracts in), or AT its
+    limit where the reference is past it; None for a side with no reference or no price inside
+    1-99c. y / n: {price: contracts} of the YES / NO bids."""
+    rb, rn = _ref_px(y, target / 5.0), _ref_px(n, target / 5.0)
+    pb = pa = None
+    if rb is not None:
+        pb = rb if lim_b is None or rb <= float(lim_b) else int(math.floor(float(lim_b) + 1e-9))
+    if rn is not None:
+        ra = 100 - rn
+        pa = ra if lim_a is None or ra >= float(lim_a) else int(math.ceil(float(lim_a) - 1e-9))
+    return (pb if pb is not None and 1 <= pb <= 99 else None,
+            pa if pa is not None and 1 <= pa <= 99 else None)
+
+
+def book_judge(m: dict, ob: dict, prog: dict, imm_mod) -> dict:
+    """One off market on its live book (BOOK RE-CHECK): {"proj", "share", "pool", "bid": [price,
+    contracts], "ask": [...], "book": "BIDxASK"} -- `ob` Kalshi's orderbook response, `prog`
+    {"target", "df", "pool"}, `imm_mod` the bot (its orderbook_levels / estimate_reward_share)."""
+    y0, n0 = imm_mod.orderbook_levels(ob)
+    y = {int(p): float(q) for p, q in y0 if float(q) > 0}
+    n = {int(p): float(q) for p, q in n0 if float(q) > 0}
+    tgt, df, pool = float(prog["target"]), float(prog["df"]), float(prog["pool"])
+    lim_b, lim_a = (m.get("limits") or [None, None])[:2]
+    pb, pa = book_prices(y, n, tgt, lim_b, lim_a)
+    sb, sa = (float(x or 0) for x in (m.get("pre_sizes") or [0, 0])[:2])
+    nb = min(tgt, sb) if pb is not None and sb > 0 else 0.0
+    na = min(tgt, sa) if pa is not None and sa > 0 else 0.0
+    own = ([("bid", pb, nb)] if nb > 0 else []) + ([("ask", pa, na)] if na > 0 else [])
+    frac = 0.0
+    if own:
+        frac, _q = imm_mod.estimate_reward_share([[p, q] for p, q in y.items()], [[p, q] for p, q in n.items()],
+                                                 own, tgt, df, own_in_book=False)
+    proj = float(m.get("banked") or 0.0) + pool * frac * float(m.get("hrs") or 0.0) / 24.0
+    return {"proj": round(proj, 3), "share": round(frac, 5), "pool": round(pool, 2),
+            "bid": [pb, nb], "ask": [pa, na],
+            "book": f"{max(y) if y else '-'}x{100 - max(n) if n else '-'}"}
+
+
+def _read_book(t: str):
+    """Kalshi's orderbook for one market, or None (BOOK RE-CHECK)."""
+    import kalshi_reads
+    try:
+        return kalshi_reads.read(f"/markets/{t}/orderbook", None, timeout=20)
+    except Exception:  # noqa: BLE001  (a failed read judges nothing)
+        return None
+
+
+def _live_programs(tickers, now_ts: float) -> dict:
+    """{ticker: {"target", "df", "pool"}}: each one's running liquidity program, as the bot reads
+    Kalshi's /incentive_programs (pool = period_reward / its days; BOOK RE-CHECK)."""
+    import kalshi_reads
+    want, out, cursor = set(tickers), {}, None
+    for _ in range(20):
+        p = {"limit": 1000, "status": "active"}
+        if cursor:
+            p["cursor"] = cursor
+        try:
+            r = kalshi_reads.read("/incentive_programs", p, timeout=30) or {}
+        except Exception:  # noqa: BLE001  (what was read so far stands; the rest judge nothing)
+            break
+        batch = r.get("incentive_programs") or []
+        for x in batch:
+            t = x.get("market_ticker")
+            if t not in want or x.get("incentive_type") != "liquidity" or x.get("paid_out"):
+                continue
+            st, en = _ts(x.get("start_date")), _ts(x.get("end_date"))
+            if not st or not en or not st <= now_ts < en:
+                continue
+            days = max((en - st) / 86400.0, 1.0 / 24)
+            out[t] = {"target": float(x.get("target_size_fp") or 0) or 1000.0,
+                      "df": float(x.get("discount_factor_bps") or 5000) / 10000.0,
+                      "pool": float(x.get("period_reward") or 0) / 10000.0 / days}
+        cursor = r.get("next_cursor")
+        if not cursor or not batch:
+            break
+    return out
+
+
+def book_check(res: dict, now: datetime, imm_mod=None, progs=None, books=None) -> dict:
+    """BOOK RE-CHECK (the constants): every off market of res in its current period, with its
+    sizes kept, gets m["book"] (book_judge's) from its live book. Tests pass imm_mod / progs /
+    books ({ticker: orderbook response}). Returns {"cands", "read", "failed", "no_program",
+    "skipped"}."""
+    out = {"cands": 0, "read": 0, "failed": 0, "no_program": 0, "skipped": None}
+    if not BOOK_CHECK:
+        out["skipped"] = "off (PVD_BOOK_CHECK=0)"
+        return out
+    nts = now.timestamp()
+    keep = set(res.get("keep_off") or [])
+    cands = [m for m in res.get("markets") or []
+             if m.get("status") == "off" and m.get("pre_off") and m.get("pre_sizes")
+             and float(m.get("hrs") or 0) > 0 and m["ticker"] not in keep and m.get("series") not in keep
+             and (_ts(m.get("period_start")) or 0) <= nts]
+    out["cands"] = len(cands)
+    if not cands:
+        return out
+    settle = CLOSURE_SETTLE_MIN * 60
+    if any(a_ <= nts < b_ + settle for a_, b_ in closure_spans(exchange_schedule(nts), nts - settle - 60, nts + 60)):
+        out["skipped"] = "the exchange is closed (or reopened under 10 min ago): books not read"
+        return out
+    if imm_mod is None:
+        try:
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):     # its start-up log lines: not the pass's
+                import incentive_mm as imm_mod                  # noqa: E402  (reads only: its scoring)
+        except Exception as ex:  # noqa: BLE001  (no scoring: nothing judged, nothing changed)
+            out["skipped"] = f"the bot's scoring failed to load ({type(ex).__name__}: {ex})"
+            return out
+    cands = sorted(cands, key=lambda m: m["ticker"])[:BOOK_READS_MAX]
+    if progs is None:
+        progs = _live_programs([m["ticker"] for m in cands], nts)
+    for m in cands:
+        pr = progs.get(m["ticker"])
+        if not pr:
+            out["no_program"] += 1
+            continue
+        ob = books.get(m["ticker"]) if books is not None else _read_book(m["ticker"])
+        if not ob:
+            out["failed"] += 1
+            continue
+        try:
+            m["book"] = book_judge(m, ob, pr, imm_mod)
+        except Exception:  # noqa: BLE001  (an unreadable book judges nothing)
+            out["failed"] += 1
+            continue
+        out["read"] += 1
+    return out
+
+
+def load_book_state(name: str) -> dict:
+    """{ticker: record} from book_NAME.json ({} when missing or unreadable)."""
+    try:
+        with open(book_state_path(name), encoding="utf-8") as fh:
+            return {str(k): dict(v) for k, v in (json.load(fh) or {}).items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def book_restores(rec: dict, res: dict) -> dict:
+    """{ticker: restores so far} for this period's markets (a record of another period -- its
+    stop / period_start moved: a relight -- or of a market no longer listed counts nothing)."""
+    live = {m["ticker"]: m for m in res.get("markets") or []}
+    out = {}
+    for t, r in rec.items():
+        m = live.get(t)
+        if m is not None and m.get("stop") == r.get("stop") and m.get("period_start") == r.get("period_start"):
+            out[t] = int(r.get("n") or 0)
+    return out
 
 
 def dash_data(w: dict) -> dict:
@@ -599,7 +796,9 @@ def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, b
            "closures": [[datetime.fromtimestamp(x, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") for x in sp]
                         for sp in closures],
            "aim": a.aim, "max_mult": getattr(a, "max_mult", 5.0), "real": getattr(a, "real", 0.65),
-           "listed": len(listed), "markets": []}
+           "listed": len(listed), "markets": [],
+           # BOOK RE-CHECK: Jack's "keep them off" (`set NAME keep_off`) is never brought back
+           "keep_off": sorted(w.get("keep_off") or [])}
     for t in sorted(listed):
         dr = drows.get(t) or {}
         m0 = mult.get(t, 1.0)
@@ -630,6 +829,13 @@ def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, b
         if m0 == 0:
             # its sizes wait in "pre_off" (the tune's): only then can a 0 lifted bring it back
             m["pre_off"] = isinstance(e.get("pre_off"), dict)
+            if m["pre_off"]:
+                # BOOK RE-CHECK: what it comes back at (its multiple and kept sizes) and where its
+                # sides may rest (the tune keeps its limits current while it is off)
+                po = e["pre_off"]
+                m["pre_off_x"] = float(po.get("size_mult") or 1.0)
+                m["pre_sizes"] = [float(po.get(k) or po.get("size") or 0) for k in ("bid_size", "ask_size")]
+                m["limits"] = [e.get("bid_max"), e.get("ask_min")]
         if m["status"] == "judged":
             proj = proj_at(1.0, j, banked, hrs, 0.0)
             x, p_max = needed_mult(j, banked, hrs, m0, a.aim, res["max_mult"], res["real"])
@@ -739,6 +945,8 @@ def plan_resize(res: dict, prev: dict, a, now: datetime) -> dict:
     prev_ok = gap is not None and TWO_READ_GAP_MIN[0] <= gap <= TWO_READ_GAP_MIN[1]
     prev_off = set(prev.get("off_candidates") or []) if prev_ok else set()
     prev_trim = dict(prev.get("trim_candidates") or {}) if prev_ok else {}
+    prev_book = set(prev.get("book_candidates") or []) if prev_ok else set()
+    book_n = dict(getattr(a, "book_restored", None) or {})
     trim = bool(getattr(a, "trim", False))
     reach_to = float(getattr(a, "reach_to", 0) or 0)
     reach_lo = getattr(a, "reach_lo", None)
@@ -752,7 +960,8 @@ def plan_resize(res: dict, prev: dict, a, now: datetime) -> dict:
         return reach_sides(m.get("costs"), reach_lo, reach_to)
     out = {"up": {}, "off": [], "off_next": [], "down": {}, "down_next": [], "keep": 0, "at_max": 0, "borderline": 0,
            "skipped": collections.Counter(), "prev_gap_min": round(gap, 1) if gap is not None else None,
-           "candidates": [], "trim_candidates": {}, "reach": {}, "reach_restore": {}, "rescue": {}}
+           "candidates": [], "trim_candidates": {}, "reach": {}, "reach_restore": {}, "rescue": {},
+           "book_candidates": [], "book_restore": {}, "book_spent": []}
     rescue = min(FLOOR_MAX_MULT, float(getattr(a, "rescue_mult", 0) or 0))
     for m in res["markets"]:
         if m["status"] == "off" and m.get("pre_off") and reach(m):
@@ -760,6 +969,17 @@ def plan_resize(res: dict, prev: dict, a, now: datetime) -> dict:
             # 1x with it, sized from there like any other market
             out["reach_restore"][m["ticker"]] = 1.0
             continue
+        bk = m.get("book") if m["status"] == "off" and m.get("pre_off") else None
+        if isinstance(bk, dict) and bk.get("proj") is not None and bk["proj"] >= a.aim:
+            # BOOK RE-CHECK (the constants): its live book clears the aim -- back at its pre-off
+            # multiple on the second such read, BOOK_RESTORE_MAX times a period at most
+            t = m["ticker"]
+            if book_n.get(t, 0) >= BOOK_RESTORE_MAX:
+                out["book_spent"].append(t)
+            else:
+                out["book_candidates"].append(t)
+                if t in prev_book:
+                    out["book_restore"][t] = float(m.get("pre_off_x") or 1.0)
         if m["status"] != "judged":
             out["skipped"][m["status"]] += 1
             continue
@@ -918,6 +1138,35 @@ def apply_reach(name: str, res: dict, plan: dict, cur: dict, reach_to: float, re
     return n_give, n_rest, n_drop
 
 
+def apply_book(name: str, res: dict, plan: dict, cur: dict) -> int:
+    """BOOK RE-CHECK into `cur` (the multiples, in place): plan["book_restore"]'s markets still at
+    0 come back at their pre-off multiple, each counted in book_NAME.json with the book read that
+    brought it back (a record of another period, or of a market no longer listed, is dropped).
+    Returns how many came back."""
+    rec = load_book_state(name)
+    live = {m["ticker"]: m for m in res.get("markets") or []}
+    keep = book_restores(rec, res)
+    rec = {t: r for t, r in rec.items() if t in keep}
+    n = 0
+    for t, x in (plan.get("book_restore") or {}).items():
+        if cur.get(t, 1.0) != 0:
+            continue
+        m = live.get(t) or {}
+        r = rec.get(t) or {"n": 0, "at": []}
+        cur[t] = float(x)
+        rec[t] = {"n": int(r.get("n") or 0) + 1, "at": list(r.get("at") or []) + [res.get("at")],
+                  "stop": m.get("stop"), "period_start": m.get("period_start"), "x": float(x),
+                  "last": m.get("book")}
+        n += 1
+    if n or rec or os.path.exists(book_state_path(name)):
+        bp = book_state_path(name)
+        os.makedirs(os.path.dirname(bp), exist_ok=True)
+        with open(bp + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(rec, fh, indent=0, sort_keys=True)
+        replace_retry(bp + ".tmp", bp)
+    return n
+
+
 def cmd_resize(a) -> int:
     now = datetime.now(timezone.utc)
     res = measure(a.name, a, now=now)
@@ -935,6 +1184,12 @@ def cmd_resize(a) -> int:
     if getattr(a, "reach_to", None) is None:
         a.reach_to, a.reach_lo = wave_reach(a.name)
     a.reach_granted = set(load_reach(a.name))
+    try:
+        bsum = book_check(res, now)                          # BOOK RE-CHECK (the constants)
+    except Exception as ex:  # noqa: BLE001  (the pass goes on as before it existed)
+        print(f"  ! book re-check failed ({type(ex).__name__}: {ex}): off markets stay off this read")
+        bsum = {"cands": 0, "read": 0, "failed": 0, "no_program": 0, "skipped": None}
+    a.book_restored = book_restores(load_book_state(a.name), res)
     plan = plan_resize(res, prev, a, now)
     print(f"\nresize plan (aim ${a.aim:.2f}, up to {a.max_mult:g}x, {a.real:.0%} of the modelled gain): "
           f"{len(plan['up'])} up, {len(plan['off'])} off now (under $1 at {a.max_mult:g}x on two reads), "
@@ -954,6 +1209,22 @@ def cmd_resize(a) -> int:
         print(f"  tier reach to {a.reach_to:g}c (a side past the {a.reach_lo:g}c tier, where the multiple can't "
               f"reach the aim): {len(plan['reach'])} given, {len(plan['reach_restore'])} back from off at 1x; "
               f"{len(a.reach_granted)} held one already")
+    if bsum["cands"] or plan["book_spent"] or bsum["skipped"]:
+        live_ = {m["ticker"]: m for m in res["markets"]}
+        print(f"  book re-check (off markets on their live book: each side at its reference, or its limit "
+              f"behind it; the target a side): {bsum['cands']} off, {bsum['read']} read"
+              + (f", {bsum['failed']} failed" if bsum["failed"] else "")
+              + (f", {bsum['no_program']} with no program" if bsum["no_program"] else "")
+              + (f" -- {bsum['skipped']}" if bsum["skipped"] else "")
+              + f"; {len(plan['book_candidates'])} at ${a.aim:.2f}+ ({len(plan['book_restore'])} back on now, "
+              f"the rest at the next read if still there)"
+              + (f"; {len(plan['book_spent'])} clear it but came back {BOOK_RESTORE_MAX}x this period: stay off"
+                 if plan["book_spent"] else ""))
+        for t in plan["book_candidates"]:
+            bk = live_[t]["book"]
+            print(f"    {t}: book {bk['book']}, bid {bk['bid'][0]}c x{bk['bid'][1]:g} / ask {bk['ask'][0]}c "
+                  f"x{bk['ask'][1]:g} -> {bk['share']:.2%} of ${bk['pool']:g}/day, ${bk['proj']:.2f} by the stop"
+                  + (f"; back at x{plan['book_restore'][t]:g}" if t in plan["book_restore"] else ""))
     by = collections.Counter(round(x, 2) for x in plan["up"].values())
     if by:
         print("  new multiples: " + ", ".join(f"{k:g}x {v}" for k, v in sorted(by.items())))
@@ -961,7 +1232,8 @@ def cmd_resize(a) -> int:
     if not low or a.force:
         with open(sp + ".tmp", "w", encoding="utf-8") as fh:
             json.dump({"at": res["at"], "off_candidates": plan["candidates"],
-                       "trim_candidates": plan["trim_candidates"], "applied": bool(a.apply)}, fh, indent=1)
+                       "trim_candidates": plan["trim_candidates"], "book_candidates": plan["book_candidates"],
+                       "applied": bool(a.apply)}, fh, indent=1)
         replace_retry(sp + ".tmp", sp)
     if not a.apply:
         print("dry run: nothing written (--apply writes the multiples file and runs the wave: pre-approved on a "
@@ -989,6 +1261,7 @@ def cmd_resize(a) -> int:
             n_off += 1
     n_down, n_back = apply_trims(a.name, res, plan, cur, bool(a.trim))
     n_reach, n_rest, n_rdrop = apply_reach(a.name, res, plan, cur, float(a.reach_to or 0), a.reach_lo)
+    n_book = apply_book(a.name, res, plan, cur)
     os.makedirs(os.path.dirname(mp), exist_ok=True)
     with open(mp + ".tmp", "w", encoding="utf-8") as fh:
         json.dump(cur, fh, indent=0, sort_keys=True)
@@ -996,7 +1269,8 @@ def cmd_resize(a) -> int:
     print(f"WROTE {mp}: {n_up} up, {n_off} off, {n_down} trimmed, {n_back} trim(s) given back "
           f"({sum(1 for v in cur.values() if v > 0)} sized, {sum(1 for v in cur.values() if v == 0)} off in the file)"
           + (f"; tier reach: {n_reach} given, {n_rest} back from off, {n_rdrop} dropped"
-             if a.reach_to or n_rdrop else ""))
+             if a.reach_to or n_rdrop else "")
+          + (f"; book re-check: {n_book} back on" if n_book else ""))
     if getattr(a, "no_run", False):
         # pass_resize: the 15-min pass holds this wave's lock and tunes it next, so no setarg
         # (it would wait on that lock) and no second run
