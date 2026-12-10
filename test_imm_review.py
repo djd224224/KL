@@ -5133,6 +5133,24 @@ class TargetCheckTests(Base):
         self.assertIn("STOPPED BY THE BOT OR JACK", rv._stop_txt(cf["top_estimated"][0]))
         self.assertEqual(rv._stop_txt(cf["top_estimated"][1]), "")
 
+    def test_each_row_takes_the_stop_of_its_own_verdict(self):
+        # R-261209-05 (Jack 2026-12-10: "do the housekeeping"): KXCPI-27JAN blocked under
+        # Jack's CPI stop beside KXCPI-27MAY quoted off the far-CPI fair -- one series, two
+        # verdicts; the first row no longer speaks for both, in either order
+        for first in ("under payout floor", "blocklisted"):
+            other = "blocklisted" if first != "blocklisted" else "under payout floor"
+            cf = {"top_estimated": [{"event": "KXOTHERX-27MAY", "series": "KXOTHERX", "reason": first},
+                                    {"event": "KXOTHERX-27JAN", "series": "KXOTHERX", "reason": other}],
+                  "whole_day": {"top": [{"event": "KXOTHERX-27FEB",
+                                         "reason": "far CPI: no fair (fair file 99 min old)"}]}}
+            with mock.patch.dict(os.environ, {"IMM_GAPS_FAR_CPI": "1"}):
+                info = rv.attach_stops(cf)
+            self.assertEqual((info["series"], info["stopped"]), (1, 1))
+            by = {x["reason"]: x["stop"] for x in cf["top_estimated"]}
+            self.assertIn("blocked in the bot (pattern KXOTHER[A-Z]+)", by["blocklisted"])
+            self.assertIsNone(by["under payout floor"])
+            self.assertIsNone(cf["whole_day"]["top"][0]["stop"])
+
 
 PL_NOW = datetime(2026, 12, 5, 9, 30, tzinfo=timezone.utc).timestamp()      # 04:30 ET 12/05, the 12/04 review
 PL_END = datetime(2026, 12, 6, 5, 0, tzinfo=timezone.utc).timestamp()       # the ISM boost's end, 12-06 00:00 ET

@@ -619,6 +619,36 @@ class TestConfirmation(unittest.TestCase):
         conf, new, cl = A.advance(st, [self.b()], t + 1200, 2, 120)         # back: a new one
         self.assertEqual((len(conf), len(new)), (0, 0))
 
+    def test_an_intermittent_breach_confirms_inside_the_grace(self):
+        # R-261209-03: seen, missed 3 runs, seen again -> confirmed (with no grace it never was)
+        t = T0.timestamp()
+        for grace, want in ((6, 1), (0, 0)):
+            st = {"open": {}}
+            seen = []
+            for i, hit in enumerate([1, 0, 0, 0, 1]):
+                conf, new, cl = A.advance(st, [self.b()] if hit else [], t + 300 * i, 2, 120, grace)
+                seen.append(len(new))
+                if hit == 0 and grace:
+                    self.assertEqual((conf, cl), ([], []))              # in its grace: not seen now
+                    self.assertEqual(st["open"][self.b()["key"]]["missed"], i)
+            self.assertEqual(sum(seen), want, grace)
+        # confirmed, and in its grace: not in the confirmed list; seen again: no second alert
+        st = {"open": {}}
+        A.advance(st, [self.b()], t, 2, 120, 6)
+        conf, new, cl = A.advance(st, [self.b()], t + 300, 2, 120, 6)
+        self.assertEqual((len(conf), len(new)), (1, 1))
+        conf, new, cl = A.advance(st, [], t + 600, 2, 120, 6)
+        self.assertEqual((len(conf), len(new), len(cl)), (0, 0, 0))
+        conf, new, cl = A.advance(st, [self.b()], t + 900, 2, 120, 6)
+        self.assertEqual((len(conf), len(new), "missed" in st["open"][self.b()["key"]]), (1, 0, False))
+        self.assertEqual(st["open"][self.b()["key"]]["runs"], 3)            # sightings only
+        # past the grace it clears, once
+        for i in range(1, 7):
+            conf, new, cl = A.advance(st, [], t + 900 + 300 * i, 2, 120, 6)
+            self.assertEqual(cl, [])
+        conf, new, cl = A.advance(st, [], t + 900 + 300 * 7, 2, 120, 6)
+        self.assertEqual(([c["key"] for c in cl], st["open"]), ([self.b()["key"]], {}))
+
 
 class FakeKalshi:
     """/portfolio/orders and /portfolio/positions in pages; `fail` raises."""
@@ -869,6 +899,162 @@ class TestRun(unittest.TestCase):
         self.assertEqual((pos, trunc), ({"KX-A": -70.0, "KX-B": 5.0}, False))
 
 
+CLOSED = {"exchange_active": True, "trading_active": False, "exchange_index_statuses": [
+    {"exchange_index": i, "exchange_active": True, "trading_active": False} for i in (0, 1, 2, 3)]}
+OPEN = {"exchange_active": True, "trading_active": True, "exchange_index_statuses": [
+    {"exchange_index": i, "exchange_active": True, "trading_active": True} for i in (0, 1, 2, 3)]}
+SHARD2 = {"exchange_active": True, "trading_active": True, "exchange_index_statuses": [
+    {"exchange_index": i, "exchange_active": True, "trading_active": i != 2} for i in (0, 1, 2, 3)]}
+
+
+class FakeKalshiX(FakeKalshi):
+    """FakeKalshi with GET /exchange/status: `status` is returned, or raised if an exception."""
+
+    def __init__(self, *a, status=None, **kw):
+        super().__init__(*a, **kw)
+        self.status = OPEN if status is None else status
+
+    def __call__(self, path, params):
+        if path == "/exchange/status":
+            self.calls.append((path, dict(params)))
+            if isinstance(self.status, BaseException):
+                raise self.status
+            return self.status
+        return super().__call__(path, params)
+
+
+def xorder(t, book_side, dollars, n, xi, oid="o"):
+    return dict(raw_order(t, book_side, dollars, n, oid=oid), exchange_index=xi)
+
+
+class TestExchangeClosed(unittest.TestCase):
+    """EXCHANGE CLOSED (Jack 2026-12-10: "Yes, build it"): Kalshi's Thursday 03:00-05:00 ET
+    closure made four breach emails on 12/10 out of orders that could neither fill nor be
+    amended; a finding on a shard Kalshi is not trading is a warning, not a breach."""
+    setUp, sender, args, rows, state = (TestRun.setUp, TestRun.sender, TestRun.args,
+                                        TestRun.rows, TestRun.state)
+    W = "KXDPRESPRIMARY-28DC-WMOO"          # past its stop: any ask beyond flat is past_stop
+
+    def run_at(self, k, minutes, *extra):
+        return A.run(self.args("--alert", *extra), get=k, now=T0 + timedelta(minutes=minutes),
+                     sender=self.sender)
+
+    def test_reading_kalshis_status(self):
+        self.assertEqual(A.exchange_paused(CLOSED), {-1})
+        self.assertEqual(A.exchange_paused(dict(OPEN, exchange_active=False)), {-1})
+        self.assertEqual(A.exchange_paused(OPEN), set())
+        self.assertEqual(A.exchange_paused(SHARD2), {2})
+        for bad in (None, [], {}, {"orders": []}, "closed"):
+            self.assertIsNone(A.exchange_paused(bad), bad)
+        self.assertEqual(A.read_exchange_paused(lambda p, q: CLOSED), ({-1}, "not trading: the whole exchange"))
+        self.assertEqual(A.read_exchange_paused(lambda p, q: SHARD2), ({2}, "not trading: exchange index 2"))
+        self.assertEqual(A.read_exchange_paused(lambda p, q: OPEN), (set(), "trading"))
+
+        def boom(p, q):
+            raise RuntimeError("HTTP 503")
+        paused, note = A.read_exchange_paused(boom)
+        self.assertIsNone(paused)
+        self.assertTrue(note.startswith("status unread: RuntimeError"), note)
+
+    def test_orders_and_findings_carry_the_shard(self):
+        o = A.parse_order(xorder("KX-A", "bid", "0.05", 10, 2))
+        self.assertEqual(o["xi"], 2)
+        self.assertIsNone(A.parse_order(raw_order("KX-A", "bid", "0.05", 10))["xi"])
+        f = A._finding("past_stop", "KX-A", "bid", [o, dict(o, xi=0)], 0.0, "d")
+        self.assertEqual((f["xis"], f["xi_all"]), ([0, 2], True))
+        f = A._finding("past_stop", "KX-A", "bid", [o, dict(o, xi=None)], 0.0, "d")
+        self.assertEqual((f["xis"], f["xi_all"]), ([2], False))
+
+    def test_split(self):
+        def f(xis, xi_all=True):
+            return {"key": f"position_cap|KX-{xis}|bid", "rule": "position_cap", "xis": xis,
+                    "xi_all": xi_all, "detail": "d"}
+        bs = [f([0]), f([2]), f([0, 2]), f([2], xi_all=False), f([], xi_all=False)]
+        self.assertEqual(A.closure_split(bs, None), (bs, []))
+        self.assertEqual(A.closure_split(bs, set()), (bs, []))
+        keep, closed = A.closure_split(bs, {2})
+        self.assertEqual([b["xis"] for b in keep], [[0], [0, 2], [2], []])
+        self.assertEqual([(c["key"], c["rule"], c["closed_rule"], c["closed_key"]) for c in closed],
+                         [("exchange_closed|position_cap|KX-[2]|bid", "exchange_closed",
+                           "position_cap", "position_cap|KX-[2]|bid")])
+        self.assertIn("Kalshi is not trading (exchange index 2)", closed[0]["detail"])
+        keep, closed = A.closure_split(bs, {-1})
+        self.assertEqual((keep, len(closed)), ([], 5))             # the whole exchange: every one
+
+    def test_the_12_10_closure_sends_nothing_then_judges_again(self):
+        """an ask past flat on a stopped entry, all through a closure: warnings, no email,
+        exit 0; trading again: flagged, then confirmed and emailed two runs later"""
+        k = FakeKalshiX([xorder(self.W, "ask", "0.0300", 120, 0, oid="a")], [], status=CLOSED)
+        self.assertEqual([self.run_at(k, m) for m in (0, 5, 10)], [0, 0, 0])
+        self.assertEqual(self.sent, [])
+        rows = self.rows()
+        self.assertEqual([r["breaches"] for r in rows], [0, 0, 0])
+        self.assertEqual([r["warn_rules"] for r in rows], [{"exchange_closed": 1}] * 3)
+        self.assertEqual(rows[0]["exchange"], {"paused": [-1], "note": "not trading: the whole exchange",
+                                               "closed": 1})
+        self.assertEqual(rows[0]["warns"][0]["closed_rule"], "past_stop")
+        self.assertEqual(self.state()["open"], {})
+        k.status = OPEN
+        self.assertEqual(self.run_at(k, 15), 0)                    # trading again: flagged
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.run_at(k, 20), 1)                    # two runs: confirmed, emailed
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn(self.W, self.sent[0][0])
+        self.assertEqual(self.rows()[-1]["exchange"]["note"], "trading")
+
+    def test_a_flag_before_the_closure_starts_over_after_it(self):
+        k = FakeKalshiX([xorder(self.W, "ask", "0.0300", 120, 0, oid="a")], [])
+        self.assertEqual(self.run_at(k, 0), 0)                     # flagged while trading
+        k.status = CLOSED
+        self.assertEqual(self.run_at(k, 5), 0)                     # the clock is dropped
+        self.assertEqual(self.state()["open"], {})
+        self.assertEqual(self.rows()[-1]["cleared"], [])           # not "cleared": closed
+        k.status = OPEN
+        self.assertEqual(self.run_at(k, 10), 0)                    # flagged again, not confirmed
+        self.assertEqual(self.sent, [])
+
+    def test_an_alerted_breach_stays_open_through_the_closure(self):
+        k = FakeKalshiX([xorder(self.W, "ask", "0.0300", 120, 0, oid="a")], [])
+        self.assertEqual([self.run_at(k, m) for m in (0, 5)], [0, 1])
+        self.assertEqual(len(self.sent), 1)
+        key = "past_stop|%s|ask" % self.W
+        was = self.state()["open"][key]
+        k.status = CLOSED
+        self.assertEqual(self.run_at(k, 10), 1)                    # still open, still exit 1
+        self.assertEqual(self.state()["open"][key], was)           # as it was
+        self.assertEqual((self.rows()[-1]["cleared"], self.rows()[-1]["confirmed"]), ([], 1))
+        k.status = OPEN
+        self.assertEqual(self.run_at(k, 15), 1)
+        self.assertEqual(len(self.sent), 1)                        # never alerted twice
+
+    def test_another_shard_closed_judges_as_before(self):
+        """Kalshi's crypto shard (2) paused: an order on the default shard (0) still breaches"""
+        k = FakeKalshiX([xorder(self.W, "ask", "0.0300", 120, 0, oid="a")], [], status=SHARD2)
+        self.assertEqual([self.run_at(k, m) for m in (0, 5)], [0, 1])
+        self.assertEqual(len(self.sent), 1)
+        self.sent.clear()
+        shutil.rmtree(self.od, ignore_errors=True)                 # a fresh state
+        k.orders = [xorder(self.W, "ask", "0.0300", 120, 2, oid="b")]
+        self.assertEqual([self.run_at(k, m) for m in (10, 15)], [0, 0])   # on shard 2: closed
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.rows()[-1]["warn_rules"], {"exchange_closed": 1})
+
+    def test_an_unread_status_or_the_switch_off_judges_as_before(self):
+        for status, extra, note in ((RuntimeError("HTTP 503"), (), "status unread: RuntimeError"),
+                                    ({"cursor": ""}, (), "status unreadable"),
+                                    (CLOSED, ("--closure-check", "0"), "off (--closure-check 0)")):
+            shutil.rmtree(self.od, ignore_errors=True)
+            self.sent.clear()
+            k = FakeKalshiX([xorder(self.W, "ask", "0.0300", 120, 0, oid="a")], [], status=status)
+            self.assertEqual([self.run_at(k, m, *extra) for m in (0, 5)], [0, 1], note)
+            self.assertEqual(len(self.sent), 1, note)
+            self.assertTrue(self.rows()[-1]["exchange"]["note"].startswith(note), self.rows()[-1]["exchange"])
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_CLOSURE": "0"}):
+            self.assertEqual(A.build_parser().parse_args(["run"]).closure_check, 0)
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_CLOSURE": "1"}):
+            self.assertEqual(A.build_parser().parse_args(["run"]).closure_check, 1)
+
+
 class TestPrune(unittest.TestCase):
     """RETENTION (Jack 2026-12-06: "Yes, add the 60-day retention prune"): day files past
     the keep go once a UTC day, each recorded before it goes; nothing else is touched."""
@@ -1117,6 +1303,15 @@ class TestBotSourceDrift(unittest.TestCase):
                           "IMM_CHEAP_PX_MIN", "IMM_CHEAP_MAX_SIZE", "IMM_CHEAP_MAX_USD",
                           "IMM_CRYPTO_EVENT_FAIR", "IMM_ENS_EVENTS", "IMM_LADDER_MODE",
                           "IMM_ATREF_COUNT_TOL", "IMM_ORDER_REFRESH_SECS"})
+
+    def test_exchange_status_reading(self):
+        """EXCHANGE CLOSED restates incentive_mm.exchange_status_paused"""
+        self.has("def exchange_status_paused(js) -> Optional[Set[int]]:")
+        self.has('if not isinstance(js, dict) or "trading_active" not in js:')
+        self.has('if js.get("trading_active") is False or js.get("exchange_active") is False:')
+        self.has('for s in js.get("exchange_index_statuses") or []:')
+        self.has('if s.get("trading_active") is False or s.get("exchange_active") is False:')
+        self.has('out.add(int(s["exchange_index"]))')
 
     def test_names_and_files(self):
         self.has('CLIENT_ORDER_PREFIX = "imm"')
