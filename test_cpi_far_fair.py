@@ -159,6 +159,73 @@ class TestWrite(unittest.TestCase):
         self.assertEqual(why, "")
         self.assertGreater(n_mk, 0)
 
+    def test_a_release_whose_event_has_closed_still_counts(self):
+        # 2026-12-10 (Jack: "Yes, fix all three"): KXCPI-26NOV closed at 13:29Z and left
+        # the open list; the 6 h after the November print stood aside from nothing (the
+        # bot quoted far CPI 25 min after it) and the fair kept the October print. Here
+        # Kalshi is read as it answers: "open" lists only what has not closed, and a
+        # read by close time lists the closed ones too.
+        rel = datetime(2026, 12, 10, 13, 30, tzinfo=timezone.utc)
+        reads = []
+
+        def kalshi_at(now):
+            def ga(path, params):
+                reads.append(dict(params))
+                rows = MARKETS.get(params["series_ticker"], [])
+                if params.get("status") == "open":
+                    return [m for m in rows if c._ts(m["close_time"]) > now.timestamp()]
+                lo, hi = params.get("min_close_ts"), params.get("max_close_ts")
+                return [m for m in rows if lo <= c._ts(m["close_time"]) <= hi]
+            return ga
+
+        def run(now, bls=None):
+            return c.write_files(self.out, self.wave, kalshi_at(now), now=now, bls_fn=bls or self.bls)
+
+        run(rel - timedelta(days=1, minutes=1))                    # the October read, cached
+        calls = self.calls
+        n_ev, n_mk, why = run(rel + timedelta(minutes=25))         # 25 min after: stands aside
+        self.assertEqual(n_mk, 0)
+        self.assertIn("release stand-aside", why)
+        self.assertIn("2026-12-10 13:30Z release", why)
+        d = json.load(open(self.out))
+        self.assertIn("2026-12-10T13:30:00+00:00", d["releases"])
+        self.assertEqual(d["release_months"]["2026-12-10T13:30:00+00:00"], "2026-11")
+        self.assertTrue(any("min_close_ts" in p for p in reads))
+        self.assertEqual(self.calls, calls + 1)                    # the read is retried
+        after = rel + timedelta(minutes=c.PAUSE_AFTER_MIN + 5)
+        n_ev, n_mk, why = run(after)                               # past the 6 h: the print is due
+        self.assertEqual(n_mk, 0)
+        self.assertIn("2026-11 print is out", why)
+        n_ev, n_mk, why = run(after + timedelta(minutes=c.BLS_RETRY_MIN + 1),
+                              bls=lambda now: steady(end="2026-11"))
+        self.assertEqual(why, "")
+        self.assertGreater(n_mk, 0)
+        self.assertEqual(json.load(open(self.out))["last_print"], "2026-11")
+
+    def test_the_release_on_file_counts_when_the_closed_read_fails(self):
+        rel = datetime(2026, 12, 10, 13, 30, tzinfo=timezone.utc)
+
+        def ga_at(now, closed_ok):
+            def ga(path, params):
+                if "min_close_ts" in params and not closed_ok:
+                    raise RuntimeError("Kalshi down")
+                rows = MARKETS.get(params["series_ticker"], [])
+                return [m for m in rows if c._ts(m["close_time"]) > now.timestamp()]
+            return ga
+
+        before = rel - timedelta(days=1)
+        c.write_files(self.out, self.wave, ga_at(before, True), now=before, bls_fn=self.bls)
+        self.assertEqual(json.load(open(self.out))["release_months"]["2026-12-10T13:30:00+00:00"],
+                         "2026-11")                                # seen while open, kept
+        at = rel + timedelta(hours=1)
+        n_ev, n_mk, why = c.write_files(self.out, self.wave, ga_at(at, False), now=at, bls_fn=self.bls)
+        self.assertEqual(n_mk, 0)
+        self.assertIn("release stand-aside", why)
+        # kept RELEASE_KEEP_DAYS, then dropped
+        late = rel + timedelta(days=c.RELEASE_KEEP_DAYS + 1)
+        c.write_files(self.out, self.wave, ga_at(late, False), now=late, bls_fn=self.bls)
+        self.assertNotIn("2026-12-10T13:30:00+00:00", json.load(open(self.out))["release_months"])
+
     def test_no_bls_no_fair(self):
         def boom(now):
             raise RuntimeError("down")

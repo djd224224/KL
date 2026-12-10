@@ -41,9 +41,21 @@ is FAR_DAYS (90) or more away -- "3M+". Inside that the incentive_mm cutoff
 RELEASE STAND-ASIDE: no far fair from PAUSE_BEFORE_MIN (480) before to
 PAUSE_AFTER_MIN (360) after each CPI release -- the IMM's global release
 window (Jack 2026-12-03: "8h before / 6h after"). The release instants are
-the open KXCPI events' closes + 1 minute (8:30 ET), Kalshi's own calendar
-a year ahead. After a release a fair also needs a BLS read that carries the
-released month (else no fair: the read is retried every BLS_RETRY_MIN).
+the KXCPI events' closes + 1 minute (8:30 ET), Kalshi's own calendar a year
+ahead: the open events, the ones that closed in the last RECENT_DAYS (read by
+close time, any status) and every release a past run saw (kept in the file,
+"release_months", RELEASE_KEEP_DAYS). After a release a fair also needs a BLS
+read that carries the released month (else no fair: the read is retried every
+BLS_RETRY_MIN).
+
+THE RELEASE THE MARKET CLOSED ON (2026-12-10, Jack: "Yes, fix all three"). The
+release instants were the OPEN events' closes alone, and an event closes at its
+release (8:29 ET): from 8:29 ET on 12/10 KXCPI-26NOV was gone from the list, so
+the 6 h after the November print stood aside from nothing (the bot quoted far
+CPI 25 min after it) and the "the read must carry the released month" check had
+no past release to ask about -- at 17:08Z the fair still priced off the October
+print, its BLS read (12:07Z) not due again until 00:07Z. The tests had KXCPI-26NOV
+"still listed" after its release; Kalshi does not list it (status open).
 
 Writes, every run (incentive_mm's own thread "cpi-far-fair", every
 CPI_FAR_REFRESH_SECS = 15 minutes, through write_files):
@@ -121,6 +133,8 @@ FLOOR_C = 0
 SURFACE_TOL_C = 0.1             # a bin vs its ladder difference (the 4-decimal rounding is 0.02c)
 NEIGHBOR_MAX_C = float(os.environ.get("IMM_CPI_FAR_NEIGHBOR_MAX_C", "3"))
 WAVE_VALID_MIN = 45             # the tune file's life (pass 7 rewrites it every 15 min)
+RECENT_DAYS = 40.0              # closed KXCPI events read back this far (a month's release and slack)
+RELEASE_KEEP_DAYS = 60.0        # past releases kept in the file's "release_months"
 BLS_REFRESH_HOURS = 12.0
 BLS_RETRY_MIN = 30.0
 ROUND_HALF = 0.05
@@ -314,15 +328,66 @@ def _ts(s: Optional[str]) -> Optional[float]:
         return None
 
 
-def release_times(events: Dict[str, dict]) -> List[float]:
-    """The CPI release instants: each KXCPI event's close (8:29 ET) + 1 min."""
-    out = set()
+def release_times(events: Dict[str, dict], known: Optional[Dict[float, str]] = None) -> List[float]:
+    """The CPI release instants: each KXCPI event's close (8:29 ET) + 1 min, and
+    the releases in `known` (release instant -> month: the ones whose events
+    have closed, release_calendar)."""
+    out = set(known or {})
     for e in events.values():
         if e.get("series") == "KXCPI":
             c = _ts(e.get("close"))
             if c is not None:
                 out.add(c + 60.0)
     return sorted(out)
+
+
+def release_months(events: Dict[str, dict]) -> Dict[float, str]:
+    """{release instant: CPI month} for the KXCPI events given."""
+    out: Dict[float, str] = {}
+    for e in events.values():
+        c = _ts(e.get("close"))
+        if e.get("series") == "KXCPI" and c is not None and e.get("month"):
+            out[c + 60.0] = e["month"]
+    return out
+
+
+def fetch_recent_releases(get_all: Callable, now_ts: float) -> Dict[float, str]:
+    """{release instant: month} for the KXCPI events that closed in the last
+    RECENT_DAYS: markets read by close time (any status -- a released event is
+    closed, then finalized)."""
+    lo = now_ts - RECENT_DAYS * 86400
+    rows = get_all("/markets", {"series_ticker": "KXCPI", "min_close_ts": int(lo),
+                                "max_close_ts": int(now_ts)}) or []
+    out: Dict[float, str] = {}
+    for m in rows:
+        c = _ts(m.get("close_time"))
+        ev = str(m.get("event_ticker") or "")
+        if c is None or not (lo <= c <= now_ts) or not ev:
+            continue
+        month = data_month("KXCPI", ev, str(m.get("rules_primary") or ""))
+        if month:
+            out[c + 60.0] = month
+    return out
+
+
+def release_calendar(old: dict, events: Dict[str, dict], get_all: Callable,
+                     now_ts: float) -> Dict[float, str]:
+    """{release instant: month}: the past releases on file (RELEASE_KEEP_DAYS),
+    the KXCPI events that closed in the last RECENT_DAYS, and the open events
+    (so a release stays known after its event closes). A failed read of the
+    closed ones keeps the file's."""
+    known: Dict[float, str] = {}
+    for k, v in (old.get("release_months") or {}).items():
+        t = _ts(k)
+        if t is not None and v and t >= now_ts - RELEASE_KEEP_DAYS * 86400:
+            known[t] = str(v)
+    try:
+        known.update(fetch_recent_releases(get_all, now_ts))
+    except Exception as e:  # noqa: BLE001
+        _log(f"closed CPI releases not read ({type(e).__name__}: {str(e)[:100]}); "
+             f"using the {len(known)} on file")
+    known.update(release_months(events))
+    return known
 
 
 def pause_now(now_ts: float, releases: List[float]) -> Optional[float]:
@@ -333,8 +398,12 @@ def pause_now(now_ts: float, releases: List[float]) -> Optional[float]:
     return None
 
 
-def month_of_release(events: Dict[str, dict], release_ts: float) -> Optional[str]:
+def month_of_release(events: Dict[str, dict], release_ts: float,
+                     known: Optional[Dict[float, str]] = None) -> Optional[str]:
     """The CPI month a release publishes (the KXCPI event that closes then)."""
+    for t, m in (known or {}).items():
+        if abs(t - release_ts) < 1.0:
+            return m
     for e in events.values():
         c = _ts(e.get("close"))
         if e.get("series") == "KXCPI" and c is not None and abs(c + 60.0 - release_ts) < 1.0:
@@ -389,7 +458,8 @@ def surface_check(markets: Dict[str, dict], info: Dict[str, dict]) -> List[str]:
     return bad
 
 
-def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict]
+def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict],
+          known: Optional[Dict[float, str]] = None
           ) -> Tuple[Dict[str, dict], Dict[str, dict], str]:
     """(markets, per-event info, why none) for the far events now."""
     stamp = now.isoformat()
@@ -397,7 +467,7 @@ def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict]
     last, mu = trend(sa)
     if mu is None:
         return {}, {}, "no BLS trend"
-    rels = release_times(events)
+    rels = release_times(events, known)
     held = pause_now(ts, rels)
     if held is not None:
         return {}, {}, (f"release stand-aside: {PAUSE_BEFORE_MIN / 60:g}h before to "
@@ -405,10 +475,10 @@ def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict]
                         f"{datetime.fromtimestamp(held, timezone.utc):%Y-%m-%d %H:%MZ} release")
     past = [r for r in rels if r <= ts]
     # a release since the read must be in it: the read must carry the month the
-    # latest PAST release published (that month is only known while its KXCPI
-    # event is still listed; otherwise the latest print must be within 2 months)
+    # latest PAST release published (known from the release calendar; with none
+    # known the latest print must be within 2 months)
     if past:
-        want = month_of_release(events, past[-1])
+        want = month_of_release(events, past[-1], known)
         if want and last < want:
             return {}, {}, f"BLS read ends {last}; the {want} print is out"
     if last < month_add(f"{now.year}-{now.month:02d}", -2):
@@ -457,15 +527,15 @@ def _write_json(path: str, payload: dict) -> None:
 
 
 def need_bls(now_ts: float, sa: Dict[str, float], bls_at: float, bls_try: float,
-             events: Dict[str, dict]) -> bool:
+             events: Dict[str, dict], known: Optional[Dict[float, str]] = None) -> bool:
     """A BLS read is due: none yet, the read is BLS_REFRESH_HOURS old, or the
     latest past release's month is not in it -- each at most every BLS_RETRY_MIN."""
     retry_ok = now_ts - bls_try >= BLS_RETRY_MIN * 60
     if not sa or now_ts - bls_at >= BLS_REFRESH_HOURS * 3600:
         return retry_ok
-    past = [r for r in release_times(events) if r <= now_ts]
+    past = [r for r in release_times(events, known) if r <= now_ts]
     if past:
-        want = month_of_release(events, past[-1])
+        want = month_of_release(events, past[-1], known)
         if want and max(sa) < want:
             return retry_ok
     return False
@@ -482,7 +552,8 @@ def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
     bls_at = float(old.get("bls_at") or 0.0)
     bls_try = float(old.get("bls_try") or 0.0)
     events = fetch_events(get_all)          # a failed read raises: no new file
-    if need_bls(ts, sa, bls_at, bls_try, events):
+    known = release_calendar(old, events, get_all, ts)
+    if need_bls(ts, sa, bls_at, bls_try, events, known):
         bls_try = ts
         try:
             sa = bls_fn(now)
@@ -490,7 +561,7 @@ def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
         except Exception as e:  # noqa: BLE001
             _log(f"BLS read failed ({type(e).__name__}: {str(e)[:100]}); "
                  + (f"keeping the {(ts - bls_at) / 3600:.1f}h-old read" if sa else "no read"))
-    markets, info, why = build(now, sa, events)
+    markets, info, why = build(now, sa, events, known)
     last, mu = trend(sa)
     payload = {"generated_at": now.isoformat(), "bls_at": bls_at, "bls_try": bls_try,
                "bls": sa, "last_print": last, "mu36": None if mu is None else round(mu, 4),
@@ -500,7 +571,9 @@ def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
                          "neighbor_max_c": NEIGHBOR_MAX_C},
                "months": sorted({i["month"] for i in info.values()}),
                "releases": [datetime.fromtimestamp(r, timezone.utc).isoformat()
-                            for r in release_times(events)],
+                            for r in release_times(events, known)],
+               "release_months": {datetime.fromtimestamp(r, timezone.utc).isoformat(): m
+                                  for r, m in sorted(known.items())},
                "why_none": why, "events": info, "markets": markets}
     _write_json(out_path, payload)
     if wave_path:
