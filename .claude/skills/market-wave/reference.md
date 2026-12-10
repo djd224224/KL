@@ -112,6 +112,10 @@ Lookup tables for the market-wave runbook (`SKILL.md` beside this file). Read th
 
 ## Gotchas
 
+- **A replay must read a touch market's deadline from its rules, not its close_time:** a FINALIZED touch market's close_time is its EARLY close (the touch), so a replay on it prices the market as if it had minutes left. The 12/09 crypto open fair's first replay priced the 46c KXBTCPRICE-50000-26DEC09 sale at an 11c fair; read from the rules ("by Dec 9 11:59 PM ET": Dec 10 04:59Z) it was 23c on the shrunk sigma, 42c on the max one.
+- **Kraken's hourly candles reach back 30 days:** a replay of an older crypto market (STRK's October market-days) gets no spot from them; say "not replayed", never a number.
+- **A count from a per-event read is unknown when any read fails:** the alert heads leave it out rather than say 0 (section 14's not-listed counts); do the same in any report.
+
 - Public list reads 429. Use signed reads for lists; public only for single markets and books.
 - The scan's projection is optimistic: 11/04 ~2x, 11/06 ~2.7x; the first-hour rate of every 11/11-11/14 wave fell 30-80% within a day.
 - The scanner rebuilds a relit entry from scratch: keep settings in the registry, which every relight inherits.

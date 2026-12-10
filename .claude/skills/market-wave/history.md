@@ -286,6 +286,27 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - **12/03-12/04:** pace-off under $0.75 a standing rule on elec2028; the $ cap's hard file, steps and own-size step; offs end at each relight (210e1a0); the scan judges each side at its quoted size (98177f4 + faed574) and `scan_usd_max` KXDPRESPRIMARY:1000 after the 05:00Z renewal denied 150 D long shots; the name bid cap $75k -> $100k and the person cap $7.5k (8f58b22, 7edf442); legislation dark over each election week (dfbf5ec: the family's whole loss was the 11/07 post-election shock; on settled bills maker asks won +9.6c a contract, bids lost -11.9c).
 - **12/05:** the presidential relight readiness check (SKILL.md section 14) and `relight_dryrun.py`: 100 of 100 KXPRESSTATE cleared $1.10 on a fresh 168 h period at 16:42Z.
 
+## 12/08-12/09: near spot, the crypto open family's fair, open-market hours, the emails
+
+- **12/08 evening, crypto NEAR SPOT 3% -> 2% and only in the event's last 24 h (795d99e, live 8f93057):** at 03:18Z 12/09 the 3% line had kept 40 of the wave's 136 BTC strikes dark with the nearest event 53 h out; under the new rule 0 of them, bot-wide 68 -> 2 (two HYPE strikes in a 12 h event).
+- **12/08, the scan judges and counts a hard \$ file market at its file \$ (7156bb3, live 390deb9; skill 7ce2ec0; Jack "Fix the scan"):** at the 20:01 ET crypto relight 136 new BTC strikes cleared the \$1.10 bar; the scan counted each at its relight carry, 7,500 a side (~\$6.5k at the touch), so 61 filled the wave's \$400k budget and 75 were held over budget, while the tune cuts every hard-file market to its \$2,250 file level (~2,600 a side): the 61 used ~\$137k, and the email's ~\$343/day was modelled at a size they never rest.
+- **12/09 07:08-14:39Z, the \$50k touch sales (-\$486):** the crypto open family -- the bot's own NO-side-only family, no wave, no fair -- sold 1,741 YES on KXBTCPRICE-50000 Dec 9 - Jan 1 and KXBTCHITBY Dec 25 at 46-93c with BTC 2-3% under \$50k; BTC crossed at 14:39Z and all six settled YES. The 11:41Z sale of 300 at 46c (KXBTCPRICE-50000-26DEC09) faced a 51x52 book at 12:00Z.
+  - 09:51 ET (f48ced6): the 2% holdout on the family's strike markets, touch markets at ANY time (8b44923; Jack "B, any time"), and FX NEAR SPOT on the FX / metals / S&P strikes (2ae9c4f; at 13:25Z 1,072 of 2,034 priced strikes were within 2%, 0 standing aside).
+  - 17:50 ET: CRYPTO OPEN FAIR (18c6fa1, Jack "yes build it, all crypto should have fair"): 25 family markets priced at 22:53Z; 2 stood aside on a book cheaper than the fair (KXBTCHIT60K 16x23 against a 27.7-39.5c band; KXBTCPRICE-40000-27JUN30 62x64 against 72.6-80.3c). Replay 11/13-12/09 (34 fills, rewards MODELLED):
+
+    | Variant | Fills kept (P&L) | Rewards given up |
+    |---|---|---|
+    | No gate | all 34: -\$70.75 | \$0 |
+    | Shipped (max sigma, book fight, 2c) | 1: +\$32.35 (blocks 33, -\$103.10) | ~\$88 of ~\$139 |
+    | Shrunk sigma, book fight | 2: +\$45.47 | ~\$96 |
+    | Max sigma, floor only | 3: +\$58.96 | ~\$62 |
+    | Shrunk sigma, floor only | 10: +\$117.60 (incl. the -\$162 46c sale) | ~\$28 |
+
+    Floor-only was rejected for its tail sales over a low fair (YES 10c on a 3.8c fair), the class the fleet lost \$840 on in Jul-Sep.
+  - 18:50 ET: SAFE SIDE (fba8743, Jack "can still quote the safe side right?"): both rest asks at the floor (42c, 88c), 19c+ over their books; 0 of the 34 replayed fills come back.
+- **12/09, FX's pre-event windows count open-market hours (fba8743; Jack: "pre-event cutoff shouldnt count when markets are shut. crypto markets are always live so its different"):** the 12 h cutoff had counted the Fri 5 PM - Sun 5 PM ET shut; 4 of 299 events had 8-9 shut hours in their last 12. USD/JPY's 13DEC (Sunday 19:50 ET) rested all weekend and would have been cut at the Sunday reopen with 2 h 50 m of trading left; now it is out from Friday 07:50 ET. At 12/09 2 events cut earlier (USDJPY 13DEC, 27DEC) and the 24 h window starts earlier on 3 (USDCAD 14DEC from Friday 09:30 ET). The FX 10-90c line instead of 2% (about 0.5% on the majors) was offered the same day and not taken up: don't re-ask.
+- **12/09 alerts:** the wave-trim email (7c07d76, "i want alerts when wave skill is trimming due to not enough cash"); held over budget by name and MID-PERIOD heads (fbc31da); not-listed counts on the relight, WAVE and DARK emails (c940c73, 8e65971). SKILL.md sections 13-14.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).
