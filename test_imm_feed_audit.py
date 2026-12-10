@@ -56,6 +56,28 @@ def _prog(start, days=1.0):
             "period_reward": 1000000}
 
 
+class TestDeltaFound(unittest.TestCase):
+    """2026-12-09: the overrides ACTION email's subject names the NEW findings
+    (delta_for_email's `found`); it counted the action lines."""
+
+    def test_found_gets_the_new_findings_only(self):
+        tmp = tempfile.mkdtemp()
+        state = os.path.join(tmp, "feed_audit_state.json")
+        with open(state, "w", encoding="utf-8") as f:
+            json.dump({"unearnable": [], "absent": [], "not_allowed": ["KXOLD"]}, f)
+        audit = {"unearnable": set(), "absent": ["KXCHISNOWM"], "miss_lines": [],
+                 "not_allowed": {"KXOLD": 900.0, "KXNEWA": 351.0, "KXNEWB": 2000.0,
+                                 "KXSMALL": fa.NEW_FAMILY_MIN_DPD - 1}}
+        found = {}
+        with mock.patch.object(fa, "run_audit", lambda client=None, progs=None: audit):
+            act, _inf = fa.delta_for_email(state_path=state, save_state=False, found=found)
+        self.assertEqual(found, {"unearnable": [], "absent": ["KXCHISNOWM"],
+                                 "families": [("KXNEWB", 2000.0), ("KXNEWA", 351.0)]})
+        self.assertEqual(len([ln for ln in act if ln.strip()]), 4)     # 4 lines, 3 findings
+        with mock.patch.object(fa, "run_audit", lambda client=None, progs=None: audit):
+            self.assertEqual(fa.delta_for_email(state_path=state, save_state=False), (act, _inf))
+
+
 class TestUnearnableIsASeriesVerdict(unittest.TestCase):
 
     def _audit(self, progs):

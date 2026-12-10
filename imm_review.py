@@ -8835,8 +8835,13 @@ EMAIL_BOX_KINDS = (
      "do": "new markets with no fair sit dark (section 4 prices the miss)"},
     {"kind": "review", "rx": r"^IMM review\b", "who": "review", "sev": None,
      "do": "this review: its decisions are in the ledger"},
-    {"kind": "bot-shutdown", "rx": r"^IMM shutdown alert$", "who": "fyi", "sev": None,
+    # the bot's alert subjects say what happened after "IMM <category> alert" since 2026-12-09
+    # ("IMM shutdown alert: restart, 4,555 resting orders handed to the relaunch"), so these
+    # match its first words: one group a kind, as when the subject was the bare kind
+    {"kind": "bot-shutdown", "rx": r"^IMM shutdown alert\b", "who": "fyi", "sev": None,
      "do": "a bot stop: every deploy restarts it (section 6 counts the starts)"},
+    {"kind": "bot-alert", "rx": r"^IMM(?:-[A-Z]+)? ([a-z_]+) alert\b", "who": "fyi", "sev": None,
+     "per_sub": "?", "do": "one of the bot's own alerts: its subject says what happened"},
 )
 _EMAIL_ACT_RX = re.compile(r"\b(?:FAILED|DOWN|ERROR|stale|ACTION|needs? (?:you|your)|renew|expired|refused|"
                            r"out of cash|YOUR CALL)\b", re.I)

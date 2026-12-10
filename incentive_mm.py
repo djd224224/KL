@@ -18853,6 +18853,22 @@ EXCH_SCHEDULE_TTL_SECS = 6 * 3600.0
 EXCH_PAUSE_MERGE_SECS = 120.0     # a pause found again this soon continues
 
 
+# A rate-limit email's example of a rejected write (2026-12-09): the log line
+# without its timestamp, the bot's tag and Kalshi's 429 error and JSON --
+# "2026-12-06 22:18:41Z [HYPE-MAX] ! place rejected (HttpError(429 Too Many
+# Requests): {...}): KXHYPEMAXMON-... ASK 8x @ 32c" -> "place rejected:
+# KXHYPEMAXMON-... ASK 8x @ 32c".
+_RL_STAMP_RX = re.compile(r"^\s*(?:\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d+)?Z?\s*)?"
+                          r"(?:\[[^\]]*\]\s*)?!?\s*")
+_RL_ERR_RX = re.compile(r"\s*\(HttpError\(429[^)]*\)(?::\s*\{.*?\}\})?\)"
+                        r"|:?\s*HttpError\(429[^)]*\)(?::\s*\{.*?\}\})?")
+
+
+def rate_limit_example(line: str) -> str:
+    out = _RL_ERR_RX.sub("", _RL_STAMP_RX.sub("", str(line or ""), count=1))
+    return " ".join(out.split()).strip(" :;")
+
+
 def kalshi_error_code(e) -> str:
     """The "code" of the JSON error body Kalshi sent with an HttpError
     ("trading_is_paused"), '' when there is none."""
@@ -20134,6 +20150,13 @@ ALERT_EMAIL_PASSWORD = os.environ.get("ALERT_EMAIL_PASSWORD", "")
 ALERT_RECIPIENTS = [r.strip() for r in os.environ.get(
     "IMM_ALERT_TO", ALERT_EMAIL_FROM).split(",") if r.strip()]
 ALERT_DEDUPE_SECS = 6 * 3600
+# ALERT SUBJECTS SAY WHAT HAPPENED (Jack 2026-12-09: "go through my email
+# alerts and find any that arent formatted clearly and fix it"): an alert's
+# subject was "IMM <category> alert" alone, so 60 "IMM shutdown alert"s a
+# week read the same in the inbox whether the bot restarted with its book or
+# stopped and cancelled it. The subject now carries the alert's own words,
+# cut to this many characters at a word.
+ALERT_SUBJECT_CHARS = 140
 SMS_MAX_CHARS = 300
 SUMMARY_HOUR_CT = _env_int("IMM_SUMMARY_HOUR_CT", 5)   # counters roll 6am ET
 
@@ -38274,8 +38297,26 @@ class Alerter:
                 log(f"[{self.tag}] ! alert to {recipient} failed: {e}")
         return ok
 
+    def subject_for(self, category: str, text: str) -> str:
+        """ALERT SUBJECTS SAY WHAT HAPPENED (2026-12-09): "<tag> <category>
+        alert" stays first, so a mail filter or the daily review's grouping on
+        the old subject still matches, then (DRY) off a live run, then what
+        happened: the alert's own words on one line, cut at a word to
+        ALERT_SUBJECT_CHARS."""
+        head = " ".join(str(text or "").split())
+        if len(head) > ALERT_SUBJECT_CHARS:
+            cut = head[:ALERT_SUBJECT_CHARS - 3]
+            sp = cut.rfind(" ")
+            head = (cut[:sp] if sp > ALERT_SUBJECT_CHARS // 2 else cut).rstrip(" ,;:-(") + "..."
+        return (f"{self.tag} {category} alert{'' if self.live else ' (DRY)'}"
+                + (f": {head}" if head else ""))
+
     def alert(self, category: str, message: str, key: str = "",
-              urgent: bool = True, now_ts: Optional[float] = None) -> None:
+              urgent: bool = True, now_ts: Optional[float] = None,
+              subject: str = "", body: str = "") -> None:
+        """`message` is the log line and, unless `body` is given, the
+        email's text; `subject` is what the subject says happened (default:
+        the message), after "<tag> <category> alert: "."""
         now_ts = time.time() if now_ts is None else now_ts
         log(f"[{self.tag}] ALERT [{category}] {message}")
         self.today.append((category, message))
@@ -38285,8 +38326,8 @@ class Alerter:
         last = self.last_sent.get(dedupe_key)
         if last is not None and now_ts - last < ALERT_DEDUPE_SECS:
             return
-        if self.send_message(f"[{self.tag} {self._mode()}] {category}: {message}",
-                             subject=f"{self.tag} {category} alert"):
+        if self.send_message(f"[{self.tag} {self._mode()}] {category}: {body or message}",
+                             subject=self.subject_for(category, subject or message)):
             self.last_sent[dedupe_key] = now_ts
 
     def maybe_daily_summary(self, now_utc: datetime, body_builder) -> None:
@@ -44277,25 +44318,46 @@ class IncentiveMarketMaker:
                         + f" got a 429 in the last {RATE_LIMIT_CHECK_SECS / 60:g} min "
                           f"-- reads, so no email")
                 return
-            parts = []
+            # one line a bot, its example cut to the order (2026-12-09: the
+            # email was one paragraph repeating the timestamp, the bot's tag
+            # and Kalshi's 429 JSON for every bot)
+            parts, rows = [], []
             if w > 0:
-                parts.append(f"this bot: {w} write(s) rejected"
-                             + (f" (last {cnt.get('last')})" if cnt.get("last") else ""))
+                last = f" (last {cnt.get('last')})" if cnt.get("last") else ""
+                parts.append(f"this bot: {w} write(s) rejected{last}")
+                rows.append(("this bot", f"{w}",
+                             f"last {cnt.get('last')}" if cnt.get("last") else ""))
             if r > 0:
                 parts.append(f"{r} of its reads got a 429 and were retried")
-            for bot, (c, ex, _rd) in sorted(fleet.items()):
-                if c > 0:
-                    parts.append(f"{bot}: {c} rejected (e.g. {ex})")
+            others = [(bot, c, rate_limit_example(ex))
+                      for bot, (c, ex, _rd) in sorted(fleet.items()) if c > 0]
+            for bot, c, ex in others:
+                parts.append(f"{bot}: {c} rejected (e.g. {ex})")
+                rows.append((bot, f"{c}", f"e.g. {ex}" if ex else ""))
+            mins = f"{RATE_LIMIT_CHECK_SECS / 60:g}"
+            pace = (f"This bot paces its writes at {PLACE_RATE_PER_SEC:g}/s "
+                    f"(IMM_PLACE_RATE_PER_SEC, raised from 12 on 10/17); lower "
+                    f"it if these keep coming.")
             msg = (f"Kalshi rate-limit rejections (429 Too Many Requests) in the "
-                   f"last {RATE_LIMIT_CHECK_SECS / 60:g} min -- " + "; ".join(parts)
-                   + f". This bot paces its writes at {PLACE_RATE_PER_SEC:g}/s "
-                     f"(IMM_PLACE_RATE_PER_SEC, raised from 12 on 10/17); lower "
-                     f"it if these keep coming.")
+                   f"last {mins} min -- " + "; ".join(parts) + ". " + pace)
+            total = max(0, w) + n_fleet
+            wide = max([len(b) for b, _n, _e in rows] or [0])
+            body = "\n".join(
+                [f"Kalshi rejected {total} order write(s) with 429 Too Many Requests "
+                 f"in the last {mins} min, by bot (rejected, then an example):", ""]
+                + [f"  {b:<{wide}}  {n:>4}  {e}".rstrip() for b, n, e in rows]
+                + ([f"  (and {r} of this bot's reads got a 429 and were retried)"]
+                   if r > 0 else [])
+                + ["", pace])
+            subject = (f"Kalshi rejected {total} order write(s) in {mins} min -- "
+                       + ", ".join(([f"this bot {w}"] if w > 0 else [])
+                                   + ([f"{len(others)} other bot(s) {n_fleet}"]
+                                      if others else [])))
             st["alerts"] += 1
             st["last_alert_ts"] = now_ts
             st["last"] = msg[:500]
             self.alerter.alert("rate_limit", msg, key="rate_limit", urgent=True,
-                               now_ts=now_ts)
+                               now_ts=now_ts, subject=subject, body=body)
         except Exception as e:
             log(f"{self.tag} ! rate-limit watch failed: {e}")
 
@@ -61464,6 +61526,9 @@ class IncentiveMarketMaker:
             # live orders on shutdown. Catches the final partial cycle.
             self._book_log_flush()
             if not once:
+                # the subject says which stop it was (2026-12-09): a restart
+                # that handed its book to the relaunch (every deploy), or a
+                # stop that cancelled it
                 self.alerter.alert("shutdown",
                                    f"bot stopped (run {RUN_ID}); resting orders "
                                    + (f"handed over to the relaunch "
@@ -61471,7 +61536,13 @@ class IncentiveMarketMaker:
                                       if self._handoff_keep else
                                       'cancelled' if self.live
                                       else 'were simulated'),
-                                   key="shutdown")
+                                   key="shutdown",
+                                   subject=(f"restart, {self._handoff_kept:,} resting "
+                                            f"orders handed to the relaunch"
+                                            if self._handoff_keep else
+                                            "bot STOPPED, its resting orders cancelled"
+                                            if self.live else
+                                            "bot stopped (simulated orders)"))
         log("=== done ===")
 
     # ---- --status: selection preview (read-only) -----------------------------
