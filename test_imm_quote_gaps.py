@@ -4,9 +4,11 @@ Its own file: importing imm_quote_gaps applies the live launcher's env."""
 import inspect
 import json
 import os
+import shutil
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest import mock
 
 import imm_test_sandbox  # noqa: E402  never the live run-logs: its imports reach incentive_mm (2026-12-01)
@@ -320,6 +322,145 @@ class TestReleaseMapIsTheBots(unittest.TestCase):
         self.assertRegex(src, r"with _no_release_map_write\(\):[^\n]*\n\s*cutoff = "
                               r"imm\.apply_series_cutoff_adjustments\(")
         self.assertEqual(src.count("apply_series_cutoff_adjustments("), 1)
+
+
+class TestFarCpi(unittest.TestCase):
+    """R-261209-05 (Jack 2026-12-10: "do the housekeeping"): the 12/10 04:18 ET scan,
+    inside the 13:30Z CPI release's stand-aside (cpi_far_fair.json empty by design),
+    read every far KXCPI / KXECONSTATCPI market as "blocklisted" -- 19 of the 12/09
+    review's 20 top misses, under Jack's 11/11 CPI stop -- though the bot had quoted
+    them off the far-CPI fair all day. The scan now asks the bot's own questions."""
+
+    REL = datetime(2026, 12, 10, 13, 30, tzinfo=timezone.utc)      # the 12/10 CPI release
+    IN_WINDOW = datetime(2026, 12, 10, 9, 18, tzinfo=timezone.utc)  # the scan the 12/09 review read
+    OUT = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)
+    FAR = "KXCPI-27MAY-T0.8"                     # releases 2027-06-10: 90+ days out
+    FAR_CUT = datetime(2027, 3, 12, 12, 29, tzinfo=timezone.utc)   # close less 90 days
+    NEAR = "KXCPI-27JAN-T0.2"                    # releases 2027-02-11: its cutoff was 11/13
+    NEAR_CUT = datetime(2026, 11, 13, 13, 29, tzinfo=timezone.utc)
+    WHY = "release stand-aside: 8h before to 6h after the 2026-12-10 13:30Z release"
+
+    class _Bot:
+        _blocked = staticmethod(g.imm.IncentiveMarketMaker._blocked)    # the bot's own
+
+    def setUp(self):
+        imm = g.imm
+        self.tmp = tempfile.mkdtemp(prefix="imm_far_cpi_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "cpi_far_fair.json")
+        for p in (mock.patch.dict(imm._cpi_far_state, {"mtime": 1.0, "markets": {}, "events": {}}),
+                  mock.patch.object(imm, "CPI_FAR_SERIES", ("KXCPI", "KXECONSTATCPI")),
+                  mock.patch.object(imm, "CPI_FAR_FILE", self.path),
+                  mock.patch.object(g, "FAR_CPI", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def put(self, gen, why="", releases=None):
+        with open(self.path, "w", encoding="utf-8") as fh:
+            json.dump({"generated_at": gen.isoformat(), "why_none": why, "markets": {},
+                       "releases": [r.isoformat() for r in (releases or [self.REL])]}, fh)
+
+    @staticmethod
+    def meta(cutoff):
+        return SimpleNamespace(cutoff=cutoff)
+
+    def test_the_bot_blocks_an_unpriced_far_market_and_admits_a_priced_one(self):
+        # what the scan's verdict stands on: _blocked reads cpi_far_priced
+        self.assertTrue(self._Bot._blocked(self.FAR))
+        real = g.imm.cpi_far_priced
+        with g._far_cpi_priced_for(self.FAR):
+            self.assertFalse(self._Bot._blocked(self.FAR))
+            self.assertTrue(self._Bot._blocked(self.NEAR))        # only the one asked about
+        self.assertIs(g.imm.cpi_far_priced, real)
+        with self.assertRaises(ValueError), g._far_cpi_priced_for(self.FAR):
+            raise ValueError("boom")
+        self.assertIs(g.imm.cpi_far_priced, real)                # restored after a raise too
+
+    def test_the_fair_state(self):
+        self.assertEqual(g.far_cpi_fair_state(self.IN_WINDOW), {"pause": None, "why": "fair file missing"})
+        self.put(self.IN_WINDOW - timedelta(minutes=5), self.WHY)
+        st = g.far_cpi_fair_state(self.IN_WINDOW)
+        self.assertEqual((st["pause"], st["why"]), (self.REL.timestamp(), self.WHY))
+        # the writer's own window (cpi_far_fair.pause_now): 8 h before to 6 h after, end open
+        self.assertIsNotNone(g.far_cpi_fair_state(self.REL - timedelta(hours=8))["pause"])
+        self.assertIsNone(g.far_cpi_fair_state(self.REL - timedelta(hours=8, seconds=1))["pause"])
+        self.assertIsNone(g.far_cpi_fair_state(self.REL + timedelta(hours=6))["pause"])
+        # a current file that prices other markets, a stale one, a why with commas
+        self.put(self.OUT - timedelta(minutes=10))
+        self.assertEqual(g.far_cpi_fair_state(self.OUT), {"pause": None, "why": "not priced"})
+        self.put(self.OUT - timedelta(hours=3))
+        self.assertEqual(g.far_cpi_fair_state(self.OUT)["why"], "fair file 180 min old")
+        self.put(self.OUT, "surface check: 2 problem(s), nothing priced -- a, b")
+        self.assertNotIn(",", g.far_cpi_fair_state(self.OUT)["why"])
+
+    def test_the_verdict(self):
+        bot, far, near = self._Bot(), self.meta(self.FAR_CUT), self.meta(self.NEAR_CUT)
+        paused, why = {"pause": self.REL.timestamp(), "why": self.WHY}, {"pause": None, "why": "fair file 120 min old"}
+        self.assertEqual(g.far_cpi_verdict(bot, self.FAR, far, self.IN_WINDOW, paused), g.FAR_CPI_PAUSED)
+        self.assertEqual(g.far_cpi_verdict(bot, self.FAR, far, self.OUT, why),
+                         "far CPI: no fair (fair file 120 min old)")
+        # inside 90 days Jack's CPI stop is the rule
+        self.assertIsNone(g.far_cpi_verdict(bot, self.NEAR, near, self.IN_WINDOW, paused))
+        buf = timedelta(minutes=g.imm.CUTOFF_SCREEN_BUFFER_MIN, seconds=-1)
+        self.assertIsNone(g.far_cpi_verdict(bot, self.FAR, self.meta(self.OUT + buf),
+                                            self.OUT, why))     # within the bot's cutoff-screen buffer
+        self.assertIsNone(g.far_cpi_verdict(bot, self.FAR, None, self.OUT, why))           # no details read
+        self.assertIsNone(g.far_cpi_verdict(bot, self.FAR, self.meta(None), self.OUT, why))
+        self.assertIsNone(g.far_cpi_verdict(bot, "KXCPICOREYOY-27MAY-T3.0", far, self.OUT, why))  # not a far series
+        with mock.patch.object(g.imm, "ENS_SKIP_MARKETS", frozenset({self.FAR})):
+            self.assertIsNone(g.far_cpi_verdict(bot, self.FAR, far, self.OUT, why))        # another block holds it
+        with mock.patch.object(g, "FAR_CPI", False):
+            self.assertIsNone(g.far_cpi_verdict(bot, self.FAR, far, self.IN_WINDOW, paused))   # the kill switch
+        # the labels stay out of the deliberate class (review "blocklist", ideas "blocklisted")
+        for lab in (g.FAR_CPI_PAUSED, "far CPI: no fair (fair file 120 min old)"):
+            self.assertNotIn("blocklist", lab)
+            self.assertFalse(lab.startswith(("blocklisted", "frozen")))
+
+    def rows(self):
+        def row(t, cut, reason="blocklisted", pool=10.0):
+            return {"ticker": t, "series": t.split("-")[0], "reason": reason, "pool": pool,
+                    "meta": None if cut is None else self.meta(cut)}
+        return [row(self.FAR, self.FAR_CUT), row("KXECONSTATCPI-27JUN10-E0.3", self.FAR_CUT, pool=4.0),
+                row(self.NEAR, self.NEAR_CUT, pool=5.0),
+                row("KXCPI-27FEB-T0.1", self.FAR_CUT, reason="under payout floor"),
+                row("KXOPENSOURCESHARE-26DEC13-B40", self.FAR_CUT),
+                row("KXCPI-27MAR-T0.9", None)]
+
+    def test_the_release_window_drops_far_markets_and_keeps_the_stop(self):
+        self.put(self.IN_WINDOW - timedelta(minutes=5), self.WHY)
+        rows = self.rows()
+        out = g.apply_far_cpi(self._Bot(), rows, self.IN_WINDOW)
+        self.assertEqual(out, {"markets": 2, "pool": 14.0})
+        self.assertEqual([r["reason"] for r in rows],
+                         ["dead", "dead", "blocklisted", "under payout floor", "blocklisted", "blocklisted"])
+
+    def test_outside_the_window_a_missing_fair_says_why(self):
+        self.put(self.OUT - timedelta(hours=2), "")
+        rows = self.rows()
+        out = g.apply_far_cpi(self._Bot(), rows, self.OUT)
+        self.assertEqual(out, {"markets": 0, "pool": 0.0})
+        self.assertEqual(rows[0]["reason"], "far CPI: no fair (fair file 120 min old)")
+        self.assertEqual([r["reason"] for r in rows[2:]],
+                         ["blocklisted", "under payout floor", "blocklisted", "blocklisted"])
+
+    def test_the_file_is_read_once_and_only_for_far_cpi_rows_and_the_kill_switch(self):
+        self.put(self.IN_WINDOW, self.WHY)
+        with mock.patch.object(g, "far_cpi_fair_state", wraps=g.far_cpi_fair_state) as st:
+            g.apply_far_cpi(self._Bot(), self.rows(), self.IN_WINDOW)
+            self.assertEqual(st.call_count, 1)
+            g.apply_far_cpi(self._Bot(), self.rows()[3:5], self.IN_WINDOW)
+            self.assertEqual(st.call_count, 1)                       # no blocked far CPI row: no read
+            with mock.patch.object(g, "FAR_CPI", False):
+                rows = self.rows()
+                self.assertEqual(g.apply_far_cpi(self._Bot(), rows, self.IN_WINDOW), {"markets": 0, "pool": 0.0})
+            self.assertEqual(st.call_count, 1)
+        self.assertEqual([r["reason"] for r in rows][:3], ["blocklisted"] * 3)      # the pattern alone
+
+    def test_the_scan_runs_it_before_the_dead_filter(self):
+        src = inspect.getsource(g.classify_and_estimate)
+        self.assertRegex(src, r"far_paused = apply_far_cpi\(bot, other_rows, now_utc\)\s*\n\s*"
+                              r"rows = \[r for r in rows if r\[\"reason\"\] != \"dead\"\]")
+        self.assertIn('"far_cpi_paused": far_paused["markets"]', src)
 
 
 if __name__ == "__main__":
