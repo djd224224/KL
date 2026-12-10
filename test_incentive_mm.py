@@ -11056,21 +11056,12 @@ class TestFuelCut(unittest.TestCase):
 
 
 class TestFairFamilyAdmitted(unittest.TestCase):
-    """Review R-261209-07 (Jack 2026-12-10: "do the housekeeping"): a fair
-    writer reads and writes nothing while the quote loop admits no series of
-    its family. The test is _blocked on the family probe: every series
-    gasbuddy_fair prices is under the fuel cut, so it idles; the Carbon Arc
-    families that still quote pass, so carbon_arc_fair never idles on it."""
-
-    def test_every_gasbuddy_series_is_frozen_so_its_writer_idles(self):
-        import gasbuddy_fair
-        self.assertEqual(len(gasbuddy_fair.FAMILY_SERIES),
-                         len(set(gasbuddy_fair.STATES.values())) + 2)
-        for s in gasbuddy_fair.FAMILY_SERIES:
-            self.assertFalse(imm.fair_family_admitted(s), s)
-        self.assertTrue(gasbuddy_fair.family_idle(imm.fair_family_admitted))
-        with mock.patch.dict(os.environ, {"IMM_GB_FAIR_FORCE": "1"}):
-            self.assertFalse(gasbuddy_fair.family_idle(imm.fair_family_admitted))
+    """Review R-261209-07 (Jack 2026-12-10: "do the housekeeping"): the
+    Carbon Arc writer reads and writes nothing while the quote loop admits no
+    series of its map. The test is _blocked on the family probe; the Carbon
+    Arc families that still quote pass, so today it never idles. The
+    GasBuddy refresher is deliberately NOT given it: its live log is kept on
+    purpose, and stopping it is Jack's call."""
 
     def test_the_quoting_carbon_arc_families_pass(self):
         ca = {"KXMILLERLITEPOS", "KXSODAARRAY", "KXAMZNCC", "KXBKFT", "KXCASINOADS"}
@@ -11082,14 +11073,16 @@ class TestFairFamilyAdmitted(unittest.TestCase):
             for s in ("KXAMZNCC", "KXBKFT", "KXCASINOADS", "KXSODAARRAY"):
                 self.assertTrue(imm.fair_family_admitted(s), s)
 
-    def test_both_refreshers_pass_it(self):
+    def test_carbon_arc_is_given_it_and_gasbuddy_is_not(self):
         import re
         with open(imm.__file__, encoding="utf-8") as f:
             src = f.read()
-        for mod in ("carbon_arc_fair", "gasbuddy_fair"):
-            calls = re.findall(mod + r"\.write_fair_file\(([^)]*)\)", src)
-            self.assertEqual(len(calls), 1, mod)
-            self.assertIn("admitted=fair_family_admitted", calls[0], mod)
+        calls = {mod: re.findall(mod + r"\.write_fair_file\(([^)]*)\)", src)
+                 for mod in ("carbon_arc_fair", "gasbuddy_fair")}
+        for mod, found in calls.items():
+            self.assertEqual(len(found), 1, mod)
+        self.assertIn("admitted=fair_family_admitted", calls["carbon_arc_fair"][0])
+        self.assertNotIn("admitted", calls["gasbuddy_fair"][0])
 
 
 class TestCaFamiliesOff(unittest.TestCase):

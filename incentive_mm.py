@@ -7000,8 +7000,7 @@ _CUT_AAA_MONTHLY_SERIES = ("KXAAAGASM",)
 # lifting this entry restores exactly what they had cut. Standard semantics:
 # no new orders, resting quotes cancelled next cycle, NOT reduce-only, the
 # diesel annual positions ride to settlement; the GasBuddy refresher keeps
-# logging (until 2026-12-10, review R-261209-07: gasbuddy_fair now idles
-# while no gas or diesel series is admitted). Un-block by removing this entry.
+# logging. Un-block by removing this entry.
 _CUT_FUEL_PREFIXES = ("KXAAAGAS", "AAAGAS", "KXDIESEL", "DIESEL")
 _CUT_FUEL_SERIES = ("KXGAS", "KXGASD", "KXGASMAX", "KXGASMIN", "GAS", "GASD",
                     "GASMAX", "GASMIN", "KXTRUFGAS")
@@ -59085,11 +59084,8 @@ class IncentiveMarketMaker:
                 while True:
                     delay = max(60, GB_FAIR_REFRESH_SECS)
                     try:
-                        # (0, 0) with no read while no gas or diesel
-                        # series is admitted (R-261209-07)
                         ok, miss = gasbuddy_fair.write_fair_file(
-                            GB_FAIR_FILE, get_json=kalshi_get,
-                            admitted=fair_family_admitted)
+                            GB_FAIR_FILE, get_json=kalshi_get)
                         if last != (ok, miss):
                             log(f"{self.tag} gb-fair refresh: {ok} events "
                                 f"with a read"
@@ -60107,8 +60103,7 @@ class IncentiveMarketMaker:
                 + (["KXAAAGASD"] if GB_NATGAS_ENABLE else [])
             log(f"gb-fair gate: {' + '.join(gated) or 'NOTHING gated'}"
                 f"{'' if GB_STATE_QUOTE else ' (state dailies blocked)'}; "
-                f"refresher reads GasBuddy only while a gas or diesel series is admitted "
-                f"(IMM_GB_FAIR_FORCE=1: always); fail-closed at-touch, tol "
+                f"refresher logging gasbuddy_live.jsonl; fail-closed at-touch, tol "
                 f"{GB_FAIR_TOL_CENTS}c, band sigma x{GB_FAIR_SIGMA_LO_FRAC:g}-1, "
                 f"max sigma {GB_FAIR_MAX_SIGMA_CENTS:g}c, ttl {GB_FAIR_TTL_MIN}m, "
                 f"refresh {GB_FAIR_REFRESH_SECS}s, file {GB_FAIR_FILE}")
@@ -61657,9 +61652,11 @@ def fair_family_admitted(series: str) -> bool:
     """A fair writer's family test (review R-261209-07; Jack 2026-12-10: "do
     the housekeeping"): may the quote loop admit this series at all, i.e. is
     its "<series>-X" family probe clear of _blocked, the blocklist every
-    quote path answers to? gasbuddy_fair and carbon_arc_fair read and write
-    nothing while no series of their family passes (IMM_GB_FAIR_FORCE=1 /
-    IMM_CA_FAIR_FORCE=1 refresh regardless)."""
+    quote path answers to? carbon_arc_fair reads and writes nothing while no
+    series of its map passes (IMM_CA_FAIR_FORCE=1 refreshes regardless).
+    gasbuddy_fair is deliberately NOT given it: its gasbuddy_live.jsonl has
+    been kept on purpose since the 10/01 gas trial, and whether to stop it is
+    Jack's call (review R-261209-07, 12/10)."""
     return not IncentiveMarketMaker._blocked(f"{series}-X")
 
 
