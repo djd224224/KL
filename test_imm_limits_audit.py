@@ -619,6 +619,36 @@ class TestConfirmation(unittest.TestCase):
         conf, new, cl = A.advance(st, [self.b()], t + 1200, 2, 120)         # back: a new one
         self.assertEqual((len(conf), len(new)), (0, 0))
 
+    def test_an_intermittent_breach_confirms_inside_the_grace(self):
+        # R-261209-03: seen, missed 3 runs, seen again -> confirmed (with no grace it never was)
+        t = T0.timestamp()
+        for grace, want in ((6, 1), (0, 0)):
+            st = {"open": {}}
+            seen = []
+            for i, hit in enumerate([1, 0, 0, 0, 1]):
+                conf, new, cl = A.advance(st, [self.b()] if hit else [], t + 300 * i, 2, 120, grace)
+                seen.append(len(new))
+                if hit == 0 and grace:
+                    self.assertEqual((conf, cl), ([], []))              # in its grace: not seen now
+                    self.assertEqual(st["open"][self.b()["key"]]["missed"], i)
+            self.assertEqual(sum(seen), want, grace)
+        # confirmed, and in its grace: not in the confirmed list; seen again: no second alert
+        st = {"open": {}}
+        A.advance(st, [self.b()], t, 2, 120, 6)
+        conf, new, cl = A.advance(st, [self.b()], t + 300, 2, 120, 6)
+        self.assertEqual((len(conf), len(new)), (1, 1))
+        conf, new, cl = A.advance(st, [], t + 600, 2, 120, 6)
+        self.assertEqual((len(conf), len(new), len(cl)), (0, 0, 0))
+        conf, new, cl = A.advance(st, [self.b()], t + 900, 2, 120, 6)
+        self.assertEqual((len(conf), len(new), "missed" in st["open"][self.b()["key"]]), (1, 0, False))
+        self.assertEqual(st["open"][self.b()["key"]]["runs"], 3)            # sightings only
+        # past the grace it clears, once
+        for i in range(1, 7):
+            conf, new, cl = A.advance(st, [], t + 900 + 300 * i, 2, 120, 6)
+            self.assertEqual(cl, [])
+        conf, new, cl = A.advance(st, [], t + 900 + 300 * 7, 2, 120, 6)
+        self.assertEqual(([c["key"] for c in cl], st["open"]), ([self.b()["key"]], {}))
+
 
 class FakeKalshi:
     """/portfolio/orders and /portfolio/positions in pages; `fail` raises."""
