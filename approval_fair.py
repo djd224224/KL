@@ -187,6 +187,34 @@ HOLD_ENTRY_SLACK_H = 2.0                # an RCP entry this close before it is t
 ENTERED_RECENT_H = 72.0
 REHOLD_GAP_H = 24.0
 ENTRY_KEEP_DAYS = 14                    # RCP entries kept in the rcp state
+# ---- NEWS BACKOFF (2026-12-10) ---------------------------------------------------
+# Google News answers 429 Too Many Requests: none from 10/26 to 11/15 at this
+# same cadence (a pass every ~121 s, every pass reads, 3 queries back to back),
+# then 998 from 11/16 to 12/10 (15-180 a day, ~6% of reads), 60% of them in 14
+# of the hour's 60 minutes -- the minute after each 5-minute mark, and :02 and
+# :32 (:01-:02 and :31-:32 alone 31%) -- a clock-bound limit on Google's side,
+# not our cadence. 723 of 809 streaks were one read (86 of 88 on 12/08-12/09)
+# and the next read 2 min later went through; the longest ran 8 reads (11/16).
+# A read that fails starts no hold (the daily keeps quoting on its fair),
+# so a block is hold time lost: a 429 or 503 from the news host now waits
+# NEWS_BACKOFF_BASE_SECS (the cadence: a lone 429 costs nothing), doubling with
+# each one in a row, the host's Retry-After instead when it sends one, never
+# more than NEWS_BACKOFF_MAX_SECS -- a hold runs 1 h from the headline and a
+# headline over 1 h old starts none, so a longer wait would let a poll's hour
+# lapse unread; at 10 min a headline out during a block is still held from at
+# most 10 min after the block lifts. No request goes out until the wait ends
+# (it rides in the file, so a restart keeps it); a read that gets through
+# resets it. The first failed query ends the pass (the rest are not sent) and
+# the headlines the pass already read still start holds. The log: one line
+# when the wait first holds a read back, one when reads come back (how long,
+# how many tries were limited, how many reads the wait skipped) -- a lone 429
+# the next read clears is that one line. IMM_APPROVE_NEWS_BACKOFF=0 is the old
+# behaviour: every pass reads, a failed pass keeps none of its headlines, one
+# line per failure.
+NEWS_BACKOFF = os.environ.get("IMM_APPROVE_NEWS_BACKOFF", "1") != "0"
+NEWS_LIMIT_CODES = (429, 503)
+NEWS_BACKOFF_BASE_SECS = NEWS_EVERY_SECS
+NEWS_BACKOFF_MAX_SECS = 600
 # sponsor -> its names in RCP's table (the stars and &amp; stripped)
 SPONSORS: Dict[str, Tuple[str, ...]] = {
     "CNN": ("CNN",), "CBS News": ("CBS News",), "FOX News": ("FOX News",),
@@ -749,14 +777,25 @@ def parse_news(xml: str) -> List[dict]:
 
 
 def fetch_news(timeout: float = 20.0) -> List[dict]:
-    """The last day's Google News items for NEWS_QUERIES, one per headline."""
+    """The last day's Google News items for NEWS_QUERIES, one per headline. The
+    first query that fails ends the read -- the rest are not sent -- and its
+    error carries the headlines already read (news_items) and the failed
+    query's number (news_query, from 1) for the caller to keep."""
     seen, out = set(), []
-    for q in NEWS_QUERIES:
-        r = requests.get(NEWS_URL, params={"q": f"{q} when:1d", "hl": "en-US", "gl": "US",
-                                           "ceid": "US:en"},
-                         headers={"User-Agent": "Mozilla/5.0 (compatible; " + USER_AGENT + ")"},
-                         timeout=timeout)
-        r.raise_for_status()
+    for i, q in enumerate(NEWS_QUERIES, 1):
+        try:
+            r = requests.get(NEWS_URL, params={"q": f"{q} when:1d", "hl": "en-US", "gl": "US",
+                                               "ceid": "US:en"},
+                             headers={"User-Agent": "Mozilla/5.0 (compatible; " + USER_AGENT
+                                      + ")"},
+                             timeout=timeout)
+            r.raise_for_status()
+        except Exception as e:
+            try:
+                e.news_items, e.news_query = list(out), i
+            except Exception:                          # pragma: no cover
+                pass
+            raise
         for it in parse_news(r.text):
             key = (it["title"], it["source"])
             if key not in seen:
@@ -765,15 +804,98 @@ def fetch_news(timeout: float = 20.0) -> List[dict]:
     return out
 
 
-def _release_holds(old: dict, now: datetime, rcp: dict,
-                   get_news: Optional[Callable]) -> Tuple[List[dict], List[dict], float]:
-    """(active holds, recent hold log, news tried at) -- see RELEASE_HOLD_ENABLE.
-    Ends holds HOLD_H after their headline, then (at most every
-    NEWS_EVERY_SECS) reads the news for new ones."""
+def _retry_after_secs(value, now_ts: float) -> Optional[float]:
+    """A Retry-After header in seconds from now (delta-seconds or an HTTP date);
+    None when absent or unreadable."""
+    s = str(value).strip() if value is not None else ""
+    if not s:
+        return None
+    try:
+        return max(0.0, float(s))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(s)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, when.timestamp() - now_ts)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+
+
+def news_limit(err: BaseException, now_ts: float) -> Optional[Tuple[int, Optional[float]]]:
+    """(HTTP status, Retry-After seconds or None) when `err` is the news host
+    answering one of NEWS_LIMIT_CODES, else None."""
+    resp = getattr(err, "response", None)
+    code = getattr(resp, "status_code", None)
+    if code not in NEWS_LIMIT_CODES:
+        return None
+    try:
+        ra = (getattr(resp, "headers", None) or {}).get("Retry-After")
+    except Exception:
+        ra = None
+    return int(code), _retry_after_secs(ra, now_ts)
+
+
+def news_backoff_secs(tries: int, retry_after: Optional[float]) -> float:
+    """The wait after the `tries`-th limited read in a row: the host's
+    Retry-After when it sends one, else NEWS_BACKOFF_BASE_SECS doubling with
+    each try; never more than NEWS_BACKOFF_MAX_SECS."""
+    if retry_after is not None:
+        wait = float(retry_after)
+    else:
+        wait = NEWS_BACKOFF_BASE_SECS * 2.0 ** min(max(tries - 1, 0), 20)
+    return float(min(NEWS_BACKOFF_MAX_SECS, max(0.0, wait)))
+
+
+def _news_backoff_step(bo: Optional[dict], lim: Tuple[int, Optional[float]],
+                       query: Optional[int], now: datetime) -> dict:
+    """The backoff after one more limited read (bo: the streak so far, None at
+    its first); logs once, when the wait first holds a read back."""
+    ts = now.timestamp()
+    code, ra = lim
+    tries = (int(bo.get("tries") or 0) if bo else 0) + 1
+    wait = news_backoff_secs(tries, ra)
+    out = dict(bo) if bo else {"since": ts, "since_at": _iso(now), "first_query": query,
+                               "skipped": 0, "logged": False}
+    until = ts + wait
+    out.update(tries=tries, status=code, retry_after=ra, wait=round(wait, 1), until=until,
+               until_at=_iso(datetime.fromtimestamp(until, timezone.utc)), query=query,
+               codes=sorted({int(c) for c in out.get("codes") or []} | {int(code)}))
+    if not out.get("logged") and wait > NEWS_EVERY_SECS:
+        out["logged"] = True
+        _log(f"! news reads rate-limited since {out['since_at']} (HTTP {code}, "
+             f"{tries} {'try' if tries == 1 else 'tries in a row'}, the last on query "
+             f"{query or '?'} of {len(NEWS_QUERIES)}; "
+             + (f"Retry-After {ra:.0f}s" if ra is not None else "no Retry-After")
+             + f"): backing off {wait / 60:.1f} min, no news read before {out['until_at']}, "
+             f"no new release holds until one gets through (the wait doubles to "
+             f"{NEWS_BACKOFF_MAX_SECS / 60:g} min at most; a read that gets through resets it)")
+    return out
+
+
+def _news_backoff_end(bo: dict, now: datetime) -> None:
+    """The one line for a limited streak that a read just got through."""
+    mins = (now.timestamp() - float(bo.get("since") or now.timestamp())) / 60.0
+    tries, skipped = int(bo.get("tries") or 0), int(bo.get("skipped") or 0)
+    codes = "/".join(str(c) for c in bo.get("codes") or [bo.get("status")])
+    _log(f"news reads back after {mins:.1f} min rate-limited (HTTP {codes} since "
+         f"{bo.get('since_at')}, first on query {bo.get('first_query') or '?'} of "
+         f"{len(NEWS_QUERIES)}: {tries} limited {'try' if tries == 1 else 'tries'}, "
+         f"{skipped} {'read' if skipped == 1 else 'reads'} skipped by the backoff)")
+
+
+def _release_holds(old: dict, now: datetime, rcp: dict, get_news: Optional[Callable]
+                   ) -> Tuple[List[dict], List[dict], float, Optional[dict]]:
+    """(active holds, recent hold log, news tried at, news backoff) -- see
+    RELEASE_HOLD_ENABLE and NEWS_BACKOFF. Ends holds HOLD_H after their
+    headline, then (at most every NEWS_EVERY_SECS, and not while a 429/503
+    backoff runs) reads the news for new ones."""
     ts = now.timestamp()
     holds = list(old.get("release_holds") or [])
     hlog = list(old.get("release_log") or [])
     tried = float(old.get("news_tried_at") or 0.0)
+    bo = (dict(old.get("news_backoff") or {}) or None) if NEWS_BACKOFF else None
     entries = rcp.get("entries") or []
 
     def entered_before(key: str, t: float) -> bool:
@@ -792,12 +914,26 @@ def _release_holds(old: dict, now: datetime, rcp: dict,
             keep.append(h)
     holds = keep
     if RELEASE_HOLD_ENABLE and ts - tried >= NEWS_EVERY_SECS:
-        tried = ts
-        try:
-            items = (get_news or fetch_news)()
-        except Exception as e:
-            _log(f"! news read failed ({type(e).__name__}: {str(e)[:80]}); no new release holds")
-            items = []
+        items: List[dict] = []
+        if bo is not None and ts < float(bo.get("until") or 0.0):
+            bo["skipped"] = int(bo.get("skipped") or 0) + 1   # held back: no request
+        else:
+            tried = ts
+            try:
+                items = (get_news or fetch_news)()
+            except Exception as e:
+                lim = news_limit(e, ts) if NEWS_BACKOFF else None
+                if NEWS_BACKOFF:                        # what the pass read before it failed
+                    items = list(getattr(e, "news_items", None) or [])
+                if lim is not None:
+                    bo = _news_backoff_step(bo, lim, getattr(e, "news_query", None), now)
+                else:
+                    _log(f"! news read failed ({type(e).__name__}: {str(e)[:80]}); no new "
+                         f"release holds")
+            else:
+                if bo is not None:
+                    _news_backoff_end(bo, now)
+                    bo = None
         for it in sorted(items, key=lambda x: x["ts"]):
             if not (ts - NEWS_MAX_AGE_H * 3600 <= it["ts"] <= ts + 600):
                 continue
@@ -816,7 +952,7 @@ def _release_holds(old: dict, now: datetime, rcp: dict,
                  f"({h['source']}, {h['published_at']}); {', '.join(HOLD_SERIES)} "
                  f"stands aside until {HOLD_H:g} h after it")
     cut = ts - 7 * 86400
-    return holds, [x for x in hlog if x["published"] >= cut][-50:], tried
+    return holds, [x for x in hlog if x["published"] >= cut][-50:], tried, bo
 
 
 def write_fair_file(path: str, now: Optional[datetime] = None,
@@ -833,7 +969,7 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
     ts = now.timestamp()
     old = _read_json(path)
     rcp, history, fault, tried = _read_feed(old, now, get_text)
-    holds, hold_log, news_tried = _release_holds(old, now, rcp, get_news)
+    holds, hold_log, news_tried, news_backoff = _release_holds(old, now, rcp, get_news)
     hold_why = ("release hold: " + "; ".join(
         f"{h['key']} poll out {h['published_at']} (held {HOLD_H:g} h)" for h in holds)
                 if holds else None)
@@ -949,6 +1085,10 @@ def write_fair_file(path: str, now: Optional[datetime] = None,
                "history": history, "settle_reads": settle_reads, "xcheck": xcheck,
                "open_markets": markets, "markets_at": markets_at,
                "release_holds": holds, "release_log": hold_log, "news_tried_at": news_tried,
+               "news_backoff": news_backoff,
+               "news_backoff_knobs": {"on": NEWS_BACKOFF, "codes": list(NEWS_LIMIT_CODES),
+                                      "base_secs": NEWS_BACKOFF_BASE_SECS,
+                                      "max_secs": NEWS_BACKOFF_MAX_SECS},
                "model": {"jump": {str(k): v for k, v in sorted(JUMP.items())},
                          "rate_weeks": RATE_WEEKS, "slot_prior": SLOT_PRIOR,
                          "bg_per_hour": BG_PER_HOUR}}

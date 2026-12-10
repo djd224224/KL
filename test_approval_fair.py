@@ -513,5 +513,234 @@ class TestFile(Offline):
         self.assertTrue(os.path.exists(out))
 
 
+REAL_FETCH_NEWS = af.fetch_news                     # Offline swaps the module's for a stub
+NEWS_RSS = ("<rss><channel><item><title>Trump approval hits a new low: CNN poll - CNN</title>"
+            "<pubDate>Mon, 26 Oct 2026 01:50:00 GMT</pubDate><source url=\"https://cnn.com\">"
+            "CNN</source><link>https://x</link></item></channel></rss>")
+
+
+def news_response(code=200, body="", retry_after=None):
+    """A requests.Response as Google News would send it."""
+    r = af.requests.Response()
+    r.status_code = code
+    r.reason = {200: "OK", 429: "Too Many Requests", 503: "Service Unavailable"}.get(code, "Error")
+    r.url = "https://news.google.com/rss/search?q=x"
+    r._content = body.encode("utf-8")
+    r.encoding = "utf-8"
+    if retry_after is not None:
+        r.headers["Retry-After"] = str(retry_after)
+    return r
+
+
+def limited(code=429, retry_after=None, items=None, query=1):
+    """The error fetch_news raises when the news host answers `code`."""
+    r = news_response(code, retry_after=retry_after)
+    e = af.requests.HTTPError(f"{code} Client Error: {r.reason} for url: {r.url}", response=r)
+    e.news_items, e.news_query = list(items or []), query
+    return e
+
+
+class News:
+    """A get_news stand-in: a queue of outcomes (a list of headlines, or an
+    exception to raise), counting the reads it was asked for."""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        r = self.outcomes.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+class TestNewsBackoff(Offline):
+    """A 429 / 503 from Google News backs the news reads off (2026-12-10): the
+    host's Retry-After, else the cadence doubling with each limited read in a
+    row, at most NEWS_BACKOFF_MAX_SECS; no request until the wait ends; a read
+    that gets through resets it. One log line when the wait first holds a read
+    back, one when reads come back. Each pass re-reads the file, so every step
+    here is also a restart."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "approval_fair.json")
+        self.rcp = Getter(text(feed()), None)                   # one full read, then 304s
+        for name, v in (("NEWS_BACKOFF", True), ("RELEASE_HOLD_ENABLE", True)):
+            p = mock.patch.object(af, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def run_pass(self, minutes, news):
+        """One write_fair_file at NOW + minutes: (its [approval] lines, the file)."""
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            af.write_fair_file(self.path, now=NOW + timedelta(minutes=minutes),
+                               get_text=self.rcp, markets=daily_markets(), get_news=news)
+        with open(self.path, encoding="utf-8") as f:
+            js = json.load(f)
+        return [ln.split("[approval] ", 1)[1] for ln in buf.getvalue().splitlines()
+                if "[approval] " in ln], js
+
+    def test_the_knobs(self):
+        self.assertEqual((af.NEWS_LIMIT_CODES, af.NEWS_BACKOFF_BASE_SECS,
+                          af.NEWS_BACKOFF_MAX_SECS), ((429, 503), af.NEWS_EVERY_SECS, 600))
+        self.assertLess(af.NEWS_BACKOFF_MAX_SECS, af.HOLD_H * 3600)
+        self.assertEqual([af.news_backoff_secs(n, None) for n in range(1, 7)],
+                         [120.0, 240.0, 480.0, 600.0, 600.0, 600.0])
+        self.assertEqual((af.news_backoff_secs(1, 300.0), af.news_backoff_secs(5, 30.0),
+                          af.news_backoff_secs(1, 7200.0)), (300.0, 30.0, 600.0))
+        _, js = self.run_pass(0, News([]))
+        self.assertEqual((js["news_backoff"], js["news_backoff_knobs"]),
+                         (None, {"on": True, "codes": [429, 503], "base_secs": 120,
+                                 "max_secs": 600}))
+
+    def test_retry_after_and_what_counts_as_a_limit(self):
+        ts = NOW.timestamp()
+        self.assertEqual(af._retry_after_secs("120", ts), 120.0)
+        self.assertEqual(af._retry_after_secs("Mon, 26 Oct 2026 02:05:00 GMT", ts), 300.0)
+        self.assertEqual(af._retry_after_secs("Mon, 26 Oct 2026 01:00:00 GMT", ts), 0.0)
+        for v in (None, "", "soon"):
+            self.assertIsNone(af._retry_after_secs(v, ts))
+        self.assertEqual(af.news_limit(limited(429), ts), (429, None))
+        self.assertEqual(af.news_limit(limited(503, retry_after=90), ts), (503, 90.0))
+        self.assertIsNone(af.news_limit(limited(500), ts))
+        self.assertIsNone(af.news_limit(af.requests.ConnectionError("reset"), ts))
+        self.assertIsNone(af.news_limit(ValueError("x"), ts))
+
+    def test_fetch_news_stops_at_the_first_429_and_keeps_what_it_read(self):
+        sent = []
+
+        def get(url, params=None, headers=None, timeout=None):
+            sent.append(params["q"])
+            return [news_response(200, NEWS_RSS), news_response(429, retry_after=45)][len(sent) - 1]
+        with mock.patch.object(af.requests, "get", side_effect=get):
+            with self.assertRaises(af.requests.HTTPError) as cm:
+                REAL_FETCH_NEWS()
+        self.assertEqual(sent, [f"{q} when:1d" for q in af.NEWS_QUERIES[:2]])   # not the 3rd
+        e = cm.exception
+        self.assertEqual((e.news_query, [i["source"] for i in e.news_items]), (2, ["CNN"]))
+        self.assertEqual(af.news_limit(e, NOW.timestamp()), (429, 45.0))
+        # the first query limited: nothing read, nothing more sent
+        sent.clear()
+        with mock.patch.object(af.requests, "get",
+                               side_effect=lambda *a, **k: sent.append(1) or news_response(429)):
+            with self.assertRaises(af.requests.HTTPError) as cm:
+                REAL_FETCH_NEWS()
+        self.assertEqual((len(sent), cm.exception.news_query, cm.exception.news_items), (1, 1, []))
+
+    def test_429s_back_off_doubling_and_a_read_that_gets_through_resets(self):
+        news = News(limited(query=1), limited(query=1), limited(query=1), limited(query=2), [], [])
+        calls, lines = {}, {}
+        for m in range(0, 28, 2):                              # a pass every 2 min
+            lines[m], js = self.run_pass(m, news)
+            calls[m] = news.calls
+            bo = js["news_backoff"]
+            if m == 0:                                         # the cadence: holds nothing back
+                self.assertEqual((bo["tries"], bo["wait"], bo["until_at"], bo["logged"]),
+                                 (1, 120.0, "2026-10-26T02:02:00Z", False))
+            if m == 2:
+                self.assertEqual((bo["tries"], bo["wait"], bo["until_at"], bo["skipped"]),
+                                 (2, 240.0, "2026-10-26T02:06:00Z", 0))
+            if m == 6:
+                self.assertEqual((bo["tries"], bo["wait"], bo["skipped"]), (3, 480.0, 1))
+            if m == 14:
+                self.assertEqual((bo["tries"], bo["wait"], bo["until_at"], bo["skipped"]),
+                                 (4, 600.0, "2026-10-26T02:24:00Z", 4))
+            if m == 22:                                        # the last try stays the last try
+                self.assertEqual((bo["skipped"], js["news_tried_at"]),
+                                 (8, (NOW + timedelta(minutes=14)).timestamp()))
+            if m >= 24:
+                self.assertIsNone(bo)
+        # no request while the wait runs: reads at 0, 2, 6, 14, then 24 and 26
+        self.assertEqual([calls[m] for m in range(0, 28, 2)],
+                         [1, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 6])
+        said = [ln for m in sorted(lines) for ln in lines[m]]
+        self.assertEqual(len(said), 2, said)
+        self.assertEqual(lines[2], [
+            "! news reads rate-limited since 2026-10-26T02:00:00Z (HTTP 429, 2 tries in a row, "
+            "the last on query 1 of 3; no Retry-After): backing off 4.0 min, no news read before "
+            "2026-10-26T02:06:00Z, no new release holds until one gets through (the wait doubles "
+            "to 10 min at most; a read that gets through resets it)"])
+        self.assertEqual(lines[24], [
+            "news reads back after 24.0 min rate-limited (HTTP 429 since 2026-10-26T02:00:00Z, "
+            "first on query 1 of 3: 4 limited tries, 8 reads skipped by the backoff)"])
+        self.assertFalse(any("news read failed" in ln for ln in said))
+
+    def test_retry_after_is_honoured_and_capped_and_503_counts(self):
+        news = News(limited(429, retry_after=300), limited(503, retry_after=7200), [])
+        lines, calls = {}, {}
+        for m in range(0, 18, 2):
+            lines[m], js = self.run_pass(m, news)
+            calls[m] = news.calls
+            if m == 6:
+                self.assertEqual((js["news_backoff"]["wait"], js["news_backoff"]["status"],
+                                  js["news_backoff"]["retry_after"]), (600.0, 503, 7200.0))
+        self.assertEqual([calls[m] for m in range(0, 18, 2)], [1, 1, 1, 2, 2, 2, 2, 2, 3])
+        self.assertEqual(len(lines[0]), 1)                     # 300 s holds a read back at once
+        self.assertIn("HTTP 429, 1 try, the last on query 1 of 3; Retry-After 300s): backing off "
+                      "5.0 min, no news read before 2026-10-26T02:05:00Z", lines[0][0])
+        self.assertEqual(lines[6], [])                         # the streak is already logged
+        self.assertEqual(lines[16], [
+            "news reads back after 16.0 min rate-limited (HTTP 429/503 since 2026-10-26T02:00:00Z, "
+            "first on query 1 of 3: 2 limited tries, 6 reads skipped by the backoff)"])
+
+    def test_a_lone_429_is_one_line(self):
+        news = News(limited(query=2), [], [])
+        l0, js0 = self.run_pass(0, news)
+        l2, js2 = self.run_pass(2, news)
+        l4, _ = self.run_pass(4, news)
+        self.assertEqual((l0, l4, news.calls), ([], [], 3))
+        self.assertEqual(js0["news_backoff"]["tries"], 1)
+        self.assertEqual(l2, ["news reads back after 2.0 min rate-limited (HTTP 429 since "
+                              "2026-10-26T02:00:00Z, first on query 2 of 3: 1 limited try, "
+                              "0 reads skipped by the backoff)"])
+        self.assertIsNone(js2["news_backoff"])
+
+    def test_other_errors_keep_their_line_and_do_not_end_a_streak(self):
+        news = News(limited(), af.requests.ConnectionError("reset"), limited(), [])
+        l0, _ = self.run_pass(0, news)
+        l2, js2 = self.run_pass(2, news)
+        self.assertEqual(l0, [])
+        self.assertEqual(len(l2), 1)
+        self.assertIn("! news read failed (ConnectionError: reset); no new release holds", l2[0])
+        self.assertEqual(js2["news_backoff"]["tries"], 1)       # not reset, not grown
+        l4, js4 = self.run_pass(4, news)
+        self.assertEqual((js4["news_backoff"]["tries"], js4["news_backoff"]["wait"]), (2, 240.0))
+        self.assertIn("2 tries in a row", l4[0])
+        self.run_pass(6, news)                                  # held back
+        l8, js8 = self.run_pass(8, news)
+        self.assertEqual((news.calls, js8["news_backoff"]), (4, None))
+        self.assertIn("news reads back after 8.0 min", l8[0])
+
+    def test_headlines_read_before_the_limit_still_hold(self):
+        cnn = {"ts": (NOW - timedelta(minutes=10)).timestamp(), "source": "CNN", "link": "",
+               "title": "Trump approval hits a new low: CNN poll - CNN"}
+        lines, js = self.run_pass(0, News(limited(items=[cnn], query=2)))
+        self.assertEqual([h["key"] for h in js["release_holds"]], ["CNN"])
+        self.assertEqual(js["markets"], {})                     # the daily stands aside
+        self.assertTrue(any("release hold ON: CNN" in ln for ln in lines))
+
+    def test_the_kill_switch_is_the_old_behaviour(self):
+        cnn = {"ts": (NOW - timedelta(minutes=10)).timestamp(), "source": "CNN", "link": "",
+               "title": "Trump approval hits a new low: CNN poll - CNN"}
+        news = News(*[limited(items=[cnn], query=2) for _ in range(4)])
+        with mock.patch.object(af, "NEWS_BACKOFF", False):
+            for m in range(0, 8, 2):
+                lines, js = self.run_pass(m, news)
+                self.assertEqual(news.calls, m // 2 + 1)        # every pass reads
+                self.assertEqual(len(lines), 1)                 # one line a failure
+                self.assertTrue(lines[0].startswith(
+                    "! news read failed (HTTPError: 429 Client Error: Too Many Requests"), lines)
+                self.assertEqual((js["release_holds"], js["news_backoff"]), ([], None))
+                self.assertFalse(js["news_backoff_knobs"]["on"])
+
+
 if __name__ == "__main__":
     unittest.main()
