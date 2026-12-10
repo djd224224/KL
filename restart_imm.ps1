@@ -105,6 +105,7 @@ param(
     [switch]$LibraryOnly,
     # how long to wait for the bot to finish its cycle, hand over and exit
     [int]$HandoffWaitSecs = 600,
+    [int]$HandoffGoneReads = 3,
     # Parameterized ONLY so a throwaway task can exercise -Task safely;
     # production callers pass nothing (same convention as the watchdog).
     [string]$TaskName = 'KL incentive_mm',
@@ -188,8 +189,38 @@ function Get-ImmInstanceOf([string]$Name, [string]$CommandLine) {
     return ''
 }
 
+# A FAILED PROCESS READ IS NEVER "NO BOT" (2026-12-10, Jack: "Yes, fix all three").
+# This script runs under ErrorActionPreference SilentlyContinue, so a
+# Get-CimInstance that errors (WMI busy, a RAM-starved box) returned nothing --
+# read as "no bot". At 17:50:30Z the handoff wait asked the bot to hand over,
+# ended 18 s later on such a read with the bot still in its shutdown, logged
+# "still running after 600 s" and killed it (the handoff file was already
+# written 11 s before, so the relaunch adopted all 4,802 orders: luck). The
+# same empty read could skip a restart ("nothing to kill") or let the sweep
+# start the task beside a live bot. Every read now goes through Read-ProcRows:
+# 3 tries 1 s apart, the error logged, and $script:ProcReadFailed set when all
+# fail -- each caller then keeps waiting, retries or refuses (never "gone").
+$script:ProcReadFailed = $false
+
+function Read-ProcRows([string]$Filter) {
+    $err = ''
+    for ($try = 1; $try -le 3; $try++) {
+        try {
+            $rows = @(Get-CimInstance Win32_Process -Filter $Filter -ErrorAction Stop)
+            $script:ProcReadFailed = $false
+            return $rows
+        } catch {
+            $err = "$($_.Exception.Message)".Trim()
+            if ($try -lt 3) { Start-Sleep -Seconds 1 }
+        }
+    }
+    $script:ProcReadFailed = $true
+    Write-RLog "! process read failed 3 times ($err); no decision is taken on it"
+    return @()
+}
+
 function Get-BotProcs {
-    @(Get-CimInstance Win32_Process -Filter "Name like '%python%'" |
+    @(Read-ProcRows "Name like '%python%'" |
       Where-Object { (Get-ImmInstanceOf $_.Name $_.CommandLine) -eq $Instance })
 }
 
@@ -201,7 +232,7 @@ function Get-ImmChain {
     # relaunch sleep has no python child to walk up from -- plus each bot
     # python's parent cmd. Never a process in this script's own ancestry,
     # and never one of the other bot's chain (TWO BOTS).
-    $procs = @(Get-CimInstance Win32_Process -Filter ("Name like '%python%' or " +
+    $procs = @(Read-ProcRows ("Name like '%python%' or " +
         "Name = 'cmd.exe' or Name = 'powershell.exe' or Name = 'pwsh.exe' or " +
         "Name = 'wscript.exe'"))
     $byId = @{}
@@ -270,14 +301,22 @@ function Invoke-BotHandoff {
         return $false
     }
     Write-RLog "handoff: asked the bot to hand its book over and exit; waiting up to $HandoffWaitSecs s"
-    $deadline = (Get-Date).AddSeconds($HandoffWaitSecs)
-    while ((Get-Date) -lt $deadline -and @(Get-BotProcs).Count -gt 0) {
+    $t0 = Get-Date
+    $deadline = $t0.AddSeconds($HandoffWaitSecs)
+    # gone = $HandoffGoneReads clean reads in a row with no bot python (a
+    # failed read counts as still running): one read is never the answer
+    $gone = 0
+    while ((Get-Date) -lt $deadline) {
+        $n = @(Get-BotProcs).Count
+        if ($n -gt 0 -or $script:ProcReadFailed) { $gone = 0 } else { $gone++ }
+        if ($gone -ge $HandoffGoneReads) { break }
         Start-Sleep -Seconds 2
     }
     Remove-Item -Path $req -ErrorAction SilentlyContinue
-    if (@(Get-BotProcs).Count -gt 0) {
-        Write-RLog ("! handoff: bot still running after $HandoffWaitSecs s; killing " +
-                    "it (its relaunch cancels the leftover orders)")
+    $waited = [int][math]::Round(((Get-Date) - $t0).TotalSeconds)
+    if ($gone -lt $HandoffGoneReads) {
+        Write-RLog ("! handoff: bot still running after $waited s (the wait is $HandoffWaitSecs s); " +
+                    "killing it (its relaunch cancels the leftover orders)")
         return $false
     }
     if (Test-Path (Join-Path $StatusDir 'restart_handoff.json')) {
@@ -290,9 +329,11 @@ function Invoke-BotHandoff {
 
 function Stop-SupervisorChain {
     # Kill the launcher chain -- launcher, cmd shim, wrapper: every rank
-    # under the bot python -- in up to four passes; $true once none is left.
+    # under the bot python -- in up to four passes; $true once none is left
+    # (on a read that worked: a failed one is another pass).
     for ($pass = 1; $pass -le 4; $pass++) {
         $sup = @(Get-ImmChain | Where-Object { $_.Rank -lt 3 })
+        if ($script:ProcReadFailed) { Start-Sleep -Seconds 2; continue }
         if ($sup.Count -eq 0) { return $true }
         foreach ($p in $sup) {
             Write-RLog "  killing $($p.Name) (pid $($p.ProcessId))"
@@ -300,7 +341,8 @@ function Stop-SupervisorChain {
         }
         Start-Sleep -Seconds 2
     }
-    return (@(Get-ImmChain | Where-Object { $_.Rank -lt 3 }).Count -eq 0)
+    $sup = @(Get-ImmChain | Where-Object { $_.Rank -lt 3 })
+    return ((-not $script:ProcReadFailed) -and $sup.Count -eq 0)
 }
 
 function Set-RestartHold {
@@ -380,6 +422,7 @@ function Invoke-TaskBounce {
     # to hand over first, and killed only if it has not gone by the deadline.
     for ($pass = 1; $pass -le 4; $pass++) {
         $chain = @(Get-ImmChain)
+        if ($script:ProcReadFailed) { Start-Sleep -Seconds 2; continue }
         if ($chain.Count -eq 0) { break }
         foreach ($p in @($chain | Where-Object { $_.Rank -lt 3 })) {
             Write-RLog "  killing surviving $($p.Name) (pid $($p.ProcessId))"
@@ -397,6 +440,11 @@ function Invoke-TaskBounce {
         Start-Sleep -Seconds 2
     }
     $left = @(Get-ImmChain)
+    if ($script:ProcReadFailed) {
+        Write-RLog ("! could not read the processes after the sweep; NOT starting '$TaskName' -- " +
+                    "a bot may still be up and the fresh task would duplicate it")
+        exit 1
+    }
     if ($left.Count -gt 0) {
         Write-RLog ("! bot chain still alive after the sweep (pid " +
                     (($left | ForEach-Object { $_.ProcessId }) -join ',') +
@@ -447,6 +495,10 @@ if ($LibraryOnly) { return }
 [void](Start-MirrorRestarts -Bound $PSBoundParameters)
 
 $procs = Get-BotProcs
+if ($script:ProcReadFailed) {
+    Write-RLog "! could not read the processes; nothing done (run it again)"
+    exit 1
+}
 if ($procs.Count -eq 0 -and -not $Task) {
     Write-RLog ("no incentive_mm process found - nothing to kill; the " +
                 "launcher relaunches a crashed bot itself and the watchdog " +
@@ -470,6 +522,10 @@ if ($Task) {
     # Re-fetch: the window wait can be ~40 min and the launcher may have
     # cycled the python (new pid) in the meantime.
     $procs = Get-BotProcs
+    if ($script:ProcReadFailed) {
+        Write-RLog "! could not read the processes after the window wait; nothing done (run it again)"
+        exit 1
+    }
     if ($procs.Count -eq 0) {
         Write-RLog "bot process gone after the window wait - launcher already cycling it; nothing to kill"
         exit 0

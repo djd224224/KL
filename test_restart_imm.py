@@ -55,8 +55,25 @@ function Note-Hold([string]$Where) {
     [System.IO.File]::AppendAllText((Join-Path $Dir 'holds.txt'), "$Where $holder`r`n")
 }
 function P($id, $name, $rank) { [pscustomobject]@{ ProcessId = $id; Name = $name; Rank = $rank } }
-function Get-ImmChain { @($global:Procs | Sort-Object Rank) }
-function Get-BotProcs { @($global:Procs | Where-Object { $_.Rank -eq 3 }) }
+$global:FailReads = 0           # process reads that fail (WMI busy) before they work again
+$global:EmptyReads = 0          # clean reads that miss a bot that is still up
+$global:ChainFails = $false     # every chain read after the task stops fails
+$global:TaskStopped = $false
+$global:HandoverAfter = 0       # sleeps before the bot hands over once asked
+function Get-ImmChain {
+    if ($global:ChainFails -and $global:TaskStopped) { $script:ProcReadFailed = $true; return @() }
+    $script:ProcReadFailed = $false
+    @($global:Procs | Sort-Object Rank)
+}
+function Get-BotProcs {
+    if ($global:FailReads -gt 0) {
+        $global:FailReads--; $script:ProcReadFailed = $true
+        [void]$global:Events.Add("read-failed"); return @()
+    }
+    $script:ProcReadFailed = $false
+    if ($global:EmptyReads -gt 0) { $global:EmptyReads--; [void]$global:Events.Add("read-empty"); return @() }
+    @($global:Procs | Where-Object { $_.Rank -eq 3 })
+}
 function Stop-Process {
     param([int]$Id, [switch]$Force)
     Note-Hold 'kill'
@@ -69,6 +86,7 @@ function Stop-ScheduledTask {
     param($TaskName)
     Note-Hold 'stop-task'
     [void]$global:Events.Add("stop-task")
+    $global:TaskStopped = $true
     if ($global:OtherHold) {
         [System.IO.File]::WriteAllText($HoldPath, '{"pid": 99999, "since": 1, "until": 2, "by": "restart_imm.ps1"}')
     }
@@ -91,7 +109,9 @@ function Start-Sleep {
         $global:SpawnOnTick = $null
     }
     $req = Join-Path $StatusDir 'restart_handoff_request.json'
-    if ($global:HandsOver -and (Test-Path $req)) {
+    if ($global:HandsOver -and (Test-Path $req) -and $global:HandoverAfter -gt 0) {
+        $global:HandoverAfter--
+    } elseif ($global:HandsOver -and (Test-Path $req)) {
         foreach ($b in @($global:Procs | Where-Object { $_.Rank -eq 3 })) {
             $global:Procs.Remove($b)
             [void]$global:Events.Add("handover $($b.ProcessId)")
@@ -140,14 +160,28 @@ switch ($Scenario) {
         [void]$global:Procs.Add((P 100 'powershell.exe' 0))
         [void]$global:Procs.Add((P 200 'python.exe' 3))
     }
+    'direct_flaky_reads' {
+        # 2026-12-10 17:50:30Z (kl_ship's plain restart): the bot is shutting down
+        # after its handover; reads fail, then one misses it, then it is gone
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+        $global:HandoverAfter = 3
+        $global:FailReads = 2
+        $global:EmptyReads = 1
+    }
+    'sweep_reads_fail' {
+        [void]$global:Procs.Add((P 100 'powershell.exe' 0))
+        [void]$global:Procs.Add((P 200 'python.exe' 3))
+        $global:ChainFails = $true
+    }
 }
-Invoke-TaskRestart
+$ret = $null
+if ($Scenario -like 'direct_*') { $ret = Invoke-BotHandoff } else { Invoke-TaskRestart }
 $log = ''
 if (Test-Path $LogPath) { $log = [System.IO.File]::ReadAllText($LogPath) }
 @{ events = @($global:Events); left = @($global:Procs | ForEach-Object { $_.ProcessId });
    handoff_file = (Test-Path (Join-Path $Dir 'restart_handoff.json')); log = $log;
    holds = @($global:Holds); hold_text = $global:HoldText; hold_after = (Test-Path $HoldPath);
-   pid = $PID } | ConvertTo-Json -Compress
+   pid = $PID; ret = $ret } | ConvertTo-Json -Compress
 '''
 
 
@@ -216,7 +250,28 @@ class TestTaskRestartHandover(unittest.TestCase):
         self.assertIn("kill 200", ev)
         self.assertEqual(r["left"], [])
         self.assertEqual(ev[-1], "start-task")
-        self.assertEqual(r["log"].count("bot still running after 1 s"), 1)   # asked once
+        self.assertEqual(r["log"].count("bot still running after 1 s (the wait is 1 s)"), 1)   # asked once
+
+    # A FAILED PROCESS READ IS NEVER "NO BOT" (2026-12-10, Jack: "Yes, fix all three"):
+    # at 17:50:30Z the wait ended after 18 s on one empty read, logged "still running
+    # after 600 s" and killed the bot in its shutdown.
+
+    def test_failed_and_empty_reads_do_not_end_the_handoff_wait(self):
+        r = self.run_case("direct_flaky_reads")
+        ev = r["events"]
+        self.assertTrue(r["ret"], r["log"])
+        self.assertEqual(ev[:3], ["read-failed", "read-failed", "read-empty"])
+        self.assertIn("handover 200", ev)
+        self.assertFalse(any(e.startswith("kill") for e in ev), ev)
+        self.assertNotIn("still running", r["log"])
+        self.assertIn("handoff: bot exited and handed its book over", r["log"])
+
+    def test_a_sweep_that_cannot_read_the_processes_never_starts_the_task(self):
+        p = self.run_raw("sweep_reads_fail")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        with open(os.path.join(self.dir, "restart-imm.log"), encoding="utf-8") as f:
+            log = f.read()
+        self.assertIn("could not read the processes after the sweep; NOT starting", log)
 
     # THE RESTART HOLDS THE TASK (Jack 2026-12-06: "Yes, fix it"). 12/07
     # 02:54:53Z: the watchdog started the task 10 s after this script stopped
