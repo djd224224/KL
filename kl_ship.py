@@ -10,6 +10,9 @@ same guarded way in every session:
   python kl_ship.py check SHA     can SHA land on live main as a fast-forward? (reads only)
   python kl_ship.py land SHA      the guarded fast-forward, in the landing window when the
                                   change touches the bot, then the restart it needs
+  python kl_ship.py land SHA --tests "MODULES"
+                                  a bot change joins the window's batch (below)
+  python kl_ship.py queue         what waits for the window's batch, and how the last ones went
   python kl_ship.py scan [SHA]    the secret / private-data scan of origin/main..SHA (reads only)
   python kl_ship.py push SHA      the scan, then `git push origin SHA:main` (never a force)
   python kl_ship.py watch SHA     the live check: the bot runs SHA, no errors, cycles advancing
@@ -33,6 +36,17 @@ everything landed that hour, from every session. Then:
   the launcher changed           -> restart_imm.ps1 -Task (a code-change exit keeps the
                                     launcher's old env: the 2026-08-01 gotcha).
 --no-restart lands and prints the restart to run instead.
+
+THE WINDOW BATCH (Jack 2026-12-10: "Yes, build C"). A bot change landed with --tests
+"MODULES" (the test modules P7 runs for it) joins the window's queue instead of racing the
+hour's other changes. From ET minute 45 one waiting kl_ship merges every queued change onto
+live main in a temporary worktree, runs the union of their test modules on the merged commit,
+and at minute 50 fast-forwards live main to it: one landing and one restart for all of them.
+A change whose merge conflicts, whose own modules fail there, or whose files are hand-edited in
+the live tree is held (exit 2, the reason printed); the rest land. One alone on top of main
+lands as its own sha, not re-tested; out of time by minute 54, all wait for the next window.
+Every other landing waits while a batch holds the landing lock, so main can't move under it.
+Without --tests a bot change waits and races as before.
 
 THE SCAN. The repo is PUBLIC (github.com, origin). Before any push the range GitHub
 lacks is scanned: added lines for private-key blocks, cloud/API token shapes, long
@@ -68,6 +82,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -287,6 +302,32 @@ def next_window_start(t: datetime) -> datetime:
 
 # ---------------------------------------------------------------- check / land
 
+def restart_of(touched: set, mods: set) -> str:
+    """The restart a change to `touched` needs (`mods`: the repo modules the bot imports)."""
+    if touched & set(LAUNCHER_FILES):
+        return "task"
+    if BOT_SOURCE in touched:
+        return "self"
+    if touched & mods:
+        return "python"
+    return "none"
+
+
+def change_files(repo: str, sha: str) -> Dict:
+    """Read-only. The change's own files -- from its merge base with live main to `sha`, so
+    the commits main gained since don't count -- and the restart they need."""
+    head = rev(repo, "HEAD") or sha
+    mb = git(repo, "merge-base", head, sha, check=False).stdout.strip() or head
+    parts = git(repo, "diff", "--name-status", "--no-renames", "-z", mb, sha).stdout.split("\0")
+    c: Dict = {"base": mb, "added": [], "modified": [], "deleted": []}
+    for st, path in zip(parts[0::2], parts[1::2]):
+        if st:
+            c.get({"A": "added", "D": "deleted"}.get(st[0], "modified")).append(path)
+    touched = set(c["added"] + c["modified"] + c["deleted"])
+    c["restart"] = restart_of(touched, bot_modules(repo, sha) | bot_modules(repo, head))
+    return c
+
+
 def plan_landing(repo: str, sha: str, allow_delete: bool = False) -> Dict:
     """Read-only. Every guard for fast-forwarding live main to `sha`, and what the
     landing touches. problems == [] means it may land."""
@@ -353,12 +394,7 @@ def plan_landing(repo: str, sha: str, allow_delete: bool = False) -> Dict:
     touched = set(p["added"] + p["modified"] + p["deleted"])
     mods = bot_modules(repo, full) | bot_modules(repo, head)
     p["bot_files"] = sorted(touched & ({BOT_SOURCE} | set(LAUNCHER_FILES) | mods))
-    if touched & set(LAUNCHER_FILES):
-        p["restart"] = "task"
-    elif BOT_SOURCE in touched:
-        p["restart"] = "self"
-    elif touched & mods:
-        p["restart"] = "python"
+    p["restart"] = restart_of(touched, mods)
     p["wave_skill"] = wave_skill_check(repo, head, full, touched)
     return p
 
@@ -422,6 +458,9 @@ def check(repo: str, sha: str, allow_delete: bool = False, out: Out = print) -> 
     print_plan(p, out)
     out("guards OK: it can land" + ("" if p["restart"] == "none" else
                                      f" (in the window, ET minute {WINDOW_FIRST_MIN}-{WINDOW_LAST_MIN})"))
+    if p["restart"] != "none":
+        out('a bot change: `land SHA --tests "MODULES"` joins the window\'s batch (merged with the '
+            "hour's other changes, tested together, one landing and one restart)")
     ws = wave_skill_line(p["wave_skill"])
     if ws:
         out(ws)
@@ -432,8 +471,11 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
          allow_delete: bool = False, restart: bool = True,
          clock: Callable[[], datetime] = now_utc, sleep: Callable[[float], None] = time.sleep,
          restart_runner: Optional[Callable[[str, bool, Out], int]] = None,
-         ship_dir: Optional[str] = None, out: Out = print) -> int:
+         ship_dir: Optional[str] = None, out: Out = print, tests=None,
+         test_runner: Optional[Callable[[str, str], int]] = None) -> int:
+    ship_dir = ship_dir or SHIP_DIR
     p = plan_landing(repo, sha, allow_delete)
+    tests = parse_tests(tests)
 
     def refused(problems: List[str], waited: float = 0.0) -> int:
         for m in problems:
@@ -442,6 +484,26 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
                    "refused": problems, "waited_s": round(waited)}, ship_dir)
         return EXIT_REFUSED
 
+    # THE WINDOW BATCH: a bot change with its test modules waits in the window's queue; main
+    # having moved since it was tested is fine there (the batch merges and re-tests)
+    if tests and not now and p["sha"]:
+        moved_only = bool(p["problems"]) and all("does not contain" in m for m in p["problems"])
+        ch = change_files(repo, p["sha"]) if (not p["problems"] or moved_only) else None
+        if ch and ch["restart"] != "none":
+            if ch["deleted"] and not allow_delete:
+                return refused([f"the change deletes {len(ch['deleted'])} file(s) "
+                                f"({', '.join(ch['deleted'][:5])}): pass --allow-delete if that is "
+                                f"the approved change"])
+            bad = live_tree_problems(repo, ch, p["base"]) if moved_only else []
+            if bad:
+                return refused(bad)
+            out(f"{p['sha'][:7]} (its own change on {ch['base'][:7]}): {len(ch['added'])} added, "
+                f"{len(ch['modified'])} modified, {len(ch['deleted'])} deleted; restart: "
+                f"{RESTART_TEXT[ch['restart']]}")
+            runner = test_runner or (lambda wt, m: run_test_module(wt, m, ship_dir))
+            return _land_queued(repo, p, ch, tests, clock=clock, sleep=sleep, ship_dir=ship_dir,
+                                out=out, test_runner=runner, restart=restart,
+                                restart_runner=restart_runner, refused=refused)
     if p["problems"]:
         return refused(p["problems"])
     print_plan(p, out)
@@ -458,9 +520,30 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
                 rem = (next_window_start(clock()) - clock()).total_seconds()
                 sleep(max(1.0, min(60.0, rem)))
             waited = (clock() - t0).total_seconds()
-            p = plan_landing(repo, sha, allow_delete)       # main may have moved meanwhile
-            if p["problems"]:
-                return refused(p["problems"], waited)
+    # the landing lock: never while a window batch is being built and landed
+    t_lock = clock()
+    lk = hold_landing_lock(ship_dir, clock, sleep, out)
+    waited += (clock() - t_lock).total_seconds()        # the ship log counts the lock's wait too
+    if lk is None:
+        return refused([f"a window batch held the landing lock for {BATCH_LOCK_WAIT_S // 60} min: "
+                        f"`python kl_ship.py queue`, then land again"], waited)
+    try:
+        p = plan_landing(repo, sha, allow_delete)       # main may have moved meanwhile
+        if p["problems"]:
+            if any("does not contain" in m for m in p["problems"]) and not tests \
+                    and change_files(repo, p["sha"])["restart"] != "none":
+                out('tip: land a bot change with --tests "MODULES" to join the window\'s batch')
+            return refused(p["problems"], waited)
+        return _fast_forward(repo, p, waited=waited, now=now, reason=reason, restart=restart,
+                             restart_runner=restart_runner, clock=clock, ship_dir=ship_dir, out=out)
+    finally:
+        lk.release()
+
+
+def _fast_forward(repo: str, p: Dict, *, waited: float, now: bool, reason: str, restart: bool,
+                  restart_runner, clock, ship_dir: str, out: Out, extra: Optional[Dict] = None) -> int:
+    """Fast-forward live main to the planned sha (under the landing lock), check it, run the
+    restart it needs, and log it."""
     dirty_before = uncommitted(repo)
     r = git(repo, "merge", "--ff-only", "--quiet", p["sha"], check=False)
     if r.returncode != 0:
@@ -470,6 +553,7 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
                    "failed": f"merge --ff-only: {msg}", "waited_s": round(waited)}, ship_dir)
         return EXIT_FAILED
     landed_at = clock()
+    p["landed_at"] = landed_at.isoformat(timespec="seconds")
     bad = verify_landed(repo, p, dirty_before)
     restart_rc = None
     if p["restart"] in ("task", "python"):
@@ -479,14 +563,16 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
                 bad.append(f"{RESTART_SCRIPT} exited {restart_rc}")
         else:
             out(f"--no-restart: run {RESTART_TEXT[p['restart']]} yourself")
-    write_row({"step": "land", "ok": not bad, "sha": p["sha"], "base": p["base"],
-               "ts": landed_at.isoformat(timespec="seconds"),
-               "added": p["added"], "modified": p["modified"], "deleted": p["deleted"],
-               "bot_files": p["bot_files"], "restart": p["restart"], "restart_rc": restart_rc,
-               "waited_s": round(waited), "now": bool(now), "reason": reason,
-               "wave_skill": p["wave_skill"]["files"],
-               "wave_skill_waived": p["wave_skill"]["waived"],
-               "problems": bad}, ship_dir)
+    row = {"step": "land", "ok": not bad, "sha": p["sha"], "base": p["base"],
+           "ts": landed_at.isoformat(timespec="seconds"),
+           "added": p["added"], "modified": p["modified"], "deleted": p["deleted"],
+           "bot_files": p["bot_files"], "restart": p["restart"], "restart_rc": restart_rc,
+           "waited_s": round(waited), "now": bool(now), "reason": reason,
+           "wave_skill": p["wave_skill"]["files"],
+           "wave_skill_waived": p["wave_skill"]["waived"],
+           "problems": bad}
+    row.update(extra or {})
+    write_row(row, ship_dir)
     for m in bad:
         out(f"PROBLEM: {m}")
     out(f"landed {p['sha'][:7]} on live main (was {p['base'][:7]})"
@@ -497,6 +583,550 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
     if ws:
         out(ws)                                         # last, so a tail of the output keeps it
     return EXIT_OK if not bad else EXIT_FAILED
+
+
+# ---------------------------------------------------------------- the window batch
+#
+# THE WINDOW BATCH (Jack 2026-12-10: "Yes, build C"). 12/06-12/10 eight bot changes each lost
+# an hour or two (600 min in all): 4 waited for the window while a change that lands any time
+# moved live main (at minute 50 the tested commit no longer sat on top: refused), and 4 lost
+# the race inside the window to another bot change (their next-hour landings cost ~3 extra
+# bot restarts). Now a bot change landed with --tests joins the window's queue. From ET minute
+# 45 one waiting process (the batch lock) merges every queued change onto live main, in queue
+# order, in a temporary worktree; runs the union of their test modules on that merged commit;
+# and at minute 50 fast-forwards live main to it: every change in one landing, one restart.
+# - A change whose merge conflicts, whose own test modules fail on the batch (a module two list:
+#   the newer is held first), or whose files are hand-edited in the live tree, is held: its land
+#   exits 2 with the reason, and the rest land. A failing module's output tail is in the ship
+#   folder as batch_test_MODULE.txt.
+# - A change that alone sits on top of live main lands as its own sha, not re-tested.
+# - Out of time by minute 54: everything waits for the next window (BATCH_MAX_WINDOWS at most).
+# - While the batch is built and landed, every other landing waits for the batch lock, so main
+#   cannot move under it; a change waiting in the queue whose kl_ship process has gone is
+#   dropped, never landed unwatched.
+# - The locks are OS locks (msvcrt / flock) held by an open file: they go the moment their
+#   process dies, so there is never a stale lock to clear.
+BATCH_START_MIN = 45
+BATCH_POLL_S = 20.0
+BATCH_LOCK_WAIT_S = 25 * 60
+BATCH_MAX_WINDOWS = 3
+TEST_TIMEOUT_S = 600          # the window's whole budget (:45-:54): past it the batch is late
+QUEUE_FILE, QUEUE_LOCK, BATCH_LOCK, WAIT_DIR = "queue.json", "queue.lock", "batch.lock", "wait"
+KEEP_DAYS = 2
+_MODULE_RE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
+
+
+class FileLock:
+    """An OS lock on the first byte of `path` (msvcrt on Windows, flock elsewhere): held while
+    this object holds it, released the moment its process dies. A second handle -- another
+    process, or another FileLock in this one -- can't take it meanwhile."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.f = None
+
+    def acquire(self, wait_s: float = 0.0) -> bool:
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        f = open(self.path, "a+")
+        t0 = time.monotonic()
+        while True:
+            try:
+                f.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.f = f
+                return True
+            except OSError:
+                if time.monotonic() - t0 >= wait_s:
+                    f.close()
+                    return False
+                time.sleep(0.05)
+
+    def release(self) -> None:
+        f, self.f = self.f, None
+        if f is None:
+            return
+        try:
+            f.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            f.close()
+
+    def held_elsewhere(self) -> bool:
+        """Does another handle hold it? (takes and gives it back when free)"""
+        if self.f is not None or not os.path.exists(self.path):
+            return False
+        if self.acquire(0):
+            self.release()
+            return False
+        return True
+
+
+def window_id(t: datetime) -> str:
+    """The landing window's hour, "YYYY-MM-DDTHH" UTC (an ET hour is a UTC hour)."""
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H")
+
+
+def window_end(t: datetime) -> datetime:
+    """The last second of the hour's landing window (minute 54)."""
+    t = t.astimezone(timezone.utc)
+    return t.replace(minute=WINDOW_LAST_MIN, second=59, microsecond=0)
+
+
+def in_batch_phase(t: datetime) -> bool:
+    return BATCH_START_MIN <= t.astimezone(timezone.utc).minute <= WINDOW_LAST_MIN
+
+
+def next_batch_start(t: datetime) -> datetime:
+    t = t.astimezone(timezone.utc)
+    if in_batch_phase(t):
+        return t
+    start = t.replace(minute=BATCH_START_MIN, second=0, microsecond=0)
+    if t.minute > WINDOW_LAST_MIN:
+        start += timedelta(hours=1)
+    return start
+
+
+def _read_json(path: str, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _queue_load(ship_dir: str) -> Dict:
+    q = _read_json(os.path.join(ship_dir, QUEUE_FILE), {})
+    q = q if isinstance(q, dict) else {}
+    q.setdefault("entries", [])
+    q.setdefault("outcomes", {})
+    q.setdefault("windows", {})
+    return q
+
+
+def queue_read(ship_dir: str) -> Dict:
+    """The queue, read under its lock (on Windows a reader holding queue.json open would make a
+    writer's replace fail)."""
+    lk = FileLock(os.path.join(ship_dir, QUEUE_LOCK))
+    if not lk.acquire(wait_s=60):
+        raise GitError("the landing queue's lock was held for 60 s")
+    try:
+        return _queue_load(ship_dir)
+    finally:
+        lk.release()
+
+
+def queue_update(ship_dir: str, fn: Callable[[Dict], object], now: Optional[datetime] = None):
+    """Read-modify-write queue.json under the queue lock; returns fn(q). Outcomes and windows
+    older than KEEP_DAYS go."""
+    lk = FileLock(os.path.join(ship_dir, QUEUE_LOCK))
+    if not lk.acquire(wait_s=60):
+        raise GitError("the landing queue's lock was held for 60 s")
+    try:
+        q = _queue_load(ship_dir)
+        res = fn(q)
+        cut = (now or now_utc()) - timedelta(days=KEEP_DAYS)
+        q["outcomes"] = {k: v for k, v in q["outcomes"].items()
+                         if (_parse_ts(v.get("at")) or cut) >= cut}
+        q["windows"] = {k: v for k, v in q["windows"].items()
+                        if (_parse_ts(v.get("at")) or cut) >= cut}
+        path = os.path.join(ship_dir, QUEUE_FILE)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(q, f, indent=1, sort_keys=True)
+        for i in range(20):                 # an older kl_ship or an editor may hold it open a moment
+            try:
+                os.replace(path + ".tmp", path)
+                break
+            except PermissionError:
+                if i == 19:
+                    raise
+                time.sleep(0.1)
+        return res
+    finally:
+        lk.release()
+
+
+def wait_lock(ship_dir: str, sha: str) -> FileLock:
+    return FileLock(os.path.join(ship_dir, WAIT_DIR, f"{sha}.lock"))
+
+
+def parse_tests(spec) -> List[str]:
+    if not spec:
+        return []
+    if isinstance(spec, str):
+        spec = re.split(r"[\s,]+", spec)
+    out: List[str] = []
+    for m in spec:
+        m = str(m).strip()
+        if m and m not in out:
+            out.append(m)
+    return out
+
+
+def live_tree_problems(repo: str, ch: Dict, head: str) -> List[str]:
+    """The live tree against one change's own files (change_files): an untracked file where it
+    adds one, uncommitted edits where it changes one. The batch holds that change alone."""
+    bad = []
+    for f in ch["added"]:
+        tracked = git(repo, "cat-file", "-e", f"{head}:{f}", check=False).returncode == 0
+        if not tracked and os.path.lexists(os.path.join(repo, f)):
+            bad.append(f"{f} already exists in the live tree (untracked)")
+    for f in ch["modified"] + ch["deleted"]:
+        if git(repo, "cat-file", "-e", f"{head}:{f}", check=False).returncode != 0:
+            continue                            # gone from main since: the merge decides
+        if not os.path.isfile(os.path.join(repo, f)) or live_hash(repo, f) != blob_of(repo, head, f):
+            bad.append(f"{f} has uncommitted changes in the live tree")
+    return bad
+
+
+def tests_problems(repo: str, sha: str, tests: List[str]) -> List[str]:
+    bad = []
+    for m in tests:
+        if not _MODULE_RE.match(m):
+            bad.append(f"--tests: {m!r} is not a module name")
+        elif git(repo, "cat-file", "-e", f"{sha}:{m.replace('.', '/')}.py", check=False).returncode != 0:
+            bad.append(f"--tests: {m}.py is not in {sha[:7]}")
+    return bad
+
+
+def run_test_module(wt: str, module: str, log_dir: Optional[str] = None) -> int:
+    """`python -m unittest MODULE` in the batch's worktree (never discovery); its exit code
+    (124 on a timeout). A failure's output tail goes to log_dir/batch_test_MODULE.txt."""
+    try:
+        r = subprocess.run([sys.executable, "-m", "unittest", module], cwd=wt, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=TEST_TIMEOUT_S)
+        rc, tail = r.returncode, ((r.stdout or "") + (r.stderr or ""))[-20000:]
+    except subprocess.TimeoutExpired:
+        rc, tail = 124, f"timed out after {TEST_TIMEOUT_S} s"
+    if rc != 0 and log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+        with open(os.path.join(log_dir, f"batch_test_{module}.txt"), "w", encoding="utf-8") as f:
+            f.write(tail)
+    return rc
+
+
+def _batch_worktree(repo: str) -> str:
+    """A fresh folder for the batch's worktree, under the repo's own .claude/worktrees (where
+    every session tests: the tests find the same files beside them). Batch worktrees a killed
+    kl_ship left are removed first; the caller holds the batch lock, so none is in use."""
+    d = os.path.join(repo, ".claude", "worktrees")
+    os.makedirs(d, exist_ok=True)
+    for name in os.listdir(d):
+        if name.startswith("kl-ship-batch-"):
+            git(repo, "worktree", "remove", "--force", os.path.join(d, name), check=False)
+            shutil.rmtree(os.path.join(d, name), ignore_errors=True)
+    git(repo, "worktree", "prune", check=False)
+    return os.path.join(d, f"kl-ship-batch-{os.getpid()}")
+
+
+def build_batch(repo: str, entries: List[Dict], *, clock: Callable[[], datetime],
+                deadline: datetime, test_runner: Callable[[str, str], int], out: Out) -> Dict:
+    """Merge `entries` ({"sha", "tests"}) onto live main in order in a temporary worktree and
+    test the result. {"sha": the commit to land or None, "base", "included": [entries],
+    "held": {sha: why}, "late": out of time, "tested": [modules]}. Live main is not touched.
+    A failing module holds the latest-queued change that lists it, and the rest is tested
+    again (a module two changes list fails for one of them, mostly the newer)."""
+    base = rev(repo, "HEAD")
+    held: Dict[str, str] = {}
+    res: Dict = {"sha": None, "base": base, "included": [], "held": held, "late": False, "tested": []}
+    wt = _batch_worktree(repo)
+    git(repo, "worktree", "add", "--detach", "--quiet", wt, base)
+    try:
+        while True:
+            git(wt, "reset", "--hard", "--quiet", base)
+            included: List[Dict] = []
+            for e in entries:
+                if e["sha"] in held:
+                    continue
+                if not included and is_ancestor(repo, base, e["sha"]):
+                    r = git(wt, "merge", "--ff-only", "--quiet", e["sha"], check=False)
+                else:
+                    r = git(wt, "merge", "--no-ff", "--no-edit", "--quiet", "-m",
+                            f"kl_ship window batch: merge {e['sha'][:7]}", e["sha"], check=False)
+                if r.returncode != 0:
+                    git(wt, "merge", "--abort", check=False)
+                    git(wt, "reset", "--hard", "--quiet", "HEAD", check=False)
+                    onto = f"live main {base[:7]}" + "".join(f" + {x['sha'][:7]}" for x in included)
+                    held[e["sha"]] = (f"its merge onto {onto} conflicts: merge main into the change, "
+                                      f"test again, land again")
+                    continue
+                included.append(e)
+            res["included"], res["tested"] = included, []
+            if not included:
+                return res
+            sha = rev(wt, "HEAD")
+            if len(included) == 1 and sha == included[0]["sha"]:
+                res["sha"] = sha                    # one change on top of main: its own tested sha
+                return res
+            mods: List[str] = []
+            for e in included:
+                for m in e["tests"]:
+                    if m not in mods:
+                        mods.append(m)
+            out(f"window batch: {sha[:7]} = live main {base[:7]} + "
+                f"{' + '.join(e['sha'][:7] for e in included)}; testing {len(mods)} module(s)")
+            failed: List[str] = []
+            for m in mods:
+                if clock() >= deadline:
+                    res["late"] = True
+                    return res
+                rc = test_runner(wt, m)
+                out(f"  {m}: {'OK' if rc == 0 else f'FAILED (exit {rc})'}")
+                if rc != 0:
+                    failed.append(m)
+            if clock() > deadline:
+                res["late"] = True
+                return res
+            if not failed:
+                res["sha"], res["tested"] = sha, mods
+                return res
+            culprit = next(e for e in reversed(included) if any(m in failed for m in e["tests"]))
+            bad = [m for m in culprit["tests"] if m in failed]
+            held[culprit["sha"]] = (
+                f"{', '.join(bad)} failed on the window's batch (live main {base[:7]} + "
+                f"{' + '.join(x['sha'][:7] for x in included)}; log: batch_test_<module>.txt in "
+                f"the ship folder): merge main into the change, test again, land again")
+            out(f"window batch: holding {culprit['sha'][:7]} and testing the rest again")
+    finally:
+        git(repo, "worktree", "remove", "--force", wt, check=False)
+        shutil.rmtree(wt, ignore_errors=True)
+        git(repo, "worktree", "prune", check=False)
+
+
+def run_window_batch(repo: str, *, clock: Callable[[], datetime], sleep: Callable[[float], None],
+                     ship_dir: str, out: Out, test_runner: Callable[[str, str], int],
+                     restart_runner) -> None:
+    """The batch for this hour's window, by the process holding the batch lock: every queued
+    change whose kl_ship still waits, merged, tested, landed as one at minute 50. Writes each
+    change's outcome to the queue for its waiting process."""
+    t0 = clock()
+    wid = window_id(t0)
+    head = rev(repo, "HEAD")
+    snap = queue_read(ship_dir)["entries"]
+    entries, gone, live_already = [], [], []
+    for e in snap:
+        if head and is_ancestor(repo, e["sha"], head):
+            live_already.append(e["sha"])
+        elif wait_lock(ship_dir, e["sha"]).held_elsewhere():
+            entries.append(e)
+        else:
+            gone.append(e["sha"])               # its kl_ship has gone: never land it unwatched
+
+    def stamp() -> str:
+        return clock().isoformat(timespec="seconds")
+
+    def note(q: Dict, shas, outcome: Optional[Dict]) -> None:
+        q["entries"] = [x for x in q["entries"] if x["sha"] not in set(shas)]
+        if outcome is not None:
+            for s in shas:
+                q["outcomes"][s] = dict(outcome, at=stamp())
+
+    def mark_window(landed: Optional[str] = None, late: bool = False) -> None:
+        def f(q: Dict) -> None:
+            st = q["windows"].setdefault(wid, {"landed": [], "late": False})
+            if landed:
+                st["landed"] = list(st.get("landed") or []) + [landed]
+            st["late"] = bool(st.get("late")) or late
+            st["at"] = stamp()
+        queue_update(ship_dir, f, clock())
+
+    if gone or live_already:
+        queue_update(ship_dir, lambda q: (note(q, gone, None),
+                                          note(q, live_already, {"ok": True, "rc": EXIT_OK,
+                                                                 "batch": None,
+                                                                 "why": "already on live main"})),
+                     clock())
+        for s in gone:
+            out(f"window batch: {s[:7]} dropped: its kl_ship is no longer waiting")
+    if not entries:
+        return
+    out(f"window batch {wid}: {len(entries)} change(s) queued: "
+        f"{', '.join(e['sha'][:7] for e in entries)}")
+    pre: Dict[str, str] = {}
+    for e in entries:
+        bad = live_tree_problems(repo, change_files(repo, e["sha"]), head)
+        if bad:
+            pre[e["sha"]] = "; ".join(bad) + ": commit or undo that edit, then land again"
+    rest = [e for e in entries if e["sha"] not in pre]
+    res = (build_batch(repo, rest, clock=clock, deadline=window_end(t0), test_runner=test_runner,
+                       out=out) if rest else
+           {"sha": None, "base": head, "included": [], "held": {}, "late": False, "tested": []})
+    held = {**pre, **res["held"]}
+    if held:
+        for s, why in held.items():
+            out(f"window batch: {s[:7]} held: {why}")
+            write_row({"step": "land", "ok": False, "sha": s, "base": res["base"],
+                       "refused": [f"window batch: {why}"], "ts": stamp()}, ship_dir)
+        queue_update(ship_dir, lambda q: [note(q, [s], {"ok": False, "rc": EXIT_REFUSED, "batch": None,
+                                                        "why": why}) for s, why in held.items()],
+                     clock())
+    if res["late"]:
+        out(f"window batch: out of time before minute {WINDOW_LAST_MIN}: "
+            f"{len(res['included'])} change(s) wait for the next window")
+        mark_window(late=True)
+        return
+    if not res["sha"]:
+        mark_window()
+        return
+    while not in_window(clock()) and clock() <= window_end(t0):
+        rem = (next_window_start(clock()) - clock()).total_seconds()
+        sleep(max(1.0, min(30.0, rem)))
+    if not in_window(clock()) or window_id(clock()) != wid:
+        out("window batch: past the window before it could land: the next window builds again")
+        mark_window(late=True)
+        return
+    shas = [e["sha"] for e in res["included"]]
+    # deletions were each change's own, checked when it queued
+    p = plan_landing(repo, res["sha"], allow_delete=True)
+    if p["problems"]:
+        for m in p["problems"]:
+            out(f"window batch REFUSED: {m}")
+        if any("does not contain" in m for m in p["problems"]):
+            mark_window(late=True)              # main moved past the lock (an old kl_ship): next window
+            return
+        why = "window batch refused: " + "; ".join(p["problems"])
+        queue_update(ship_dir, lambda q: note(q, shas, {"ok": False, "rc": EXIT_REFUSED, "batch": None,
+                                                        "why": why}), clock())
+        mark_window()
+        return
+    print_plan(p, out)
+    restart = all(e.get("restart", True) for e in res["included"])
+    rc = _fast_forward(repo, p, waited=(clock() - t0).total_seconds(), now=False, reason="",
+                       restart=restart, restart_runner=restart_runner, clock=clock, ship_dir=ship_dir,
+                       out=out, extra={"batch_of": shas, "held": held, "tested": res["tested"]})
+    for s in shas:
+        if s != p["sha"]:
+            write_row({"step": "land", "ok": rc == EXIT_OK, "sha": s, "base": p["base"],
+                       "in_batch": p["sha"], "restart": p["restart"],
+                       "ts": p.get("landed_at") or stamp()}, ship_dir)
+    why = (f"landed in the window's batch {p['sha'][:7]} with "
+           f"{', '.join(x[:7] for x in shas)}" if len(shas) > 1 else f"landed as {p['sha'][:7]}")
+    queue_update(ship_dir, lambda q: note(q, shas, {"ok": rc == EXIT_OK, "rc": rc, "batch": p["sha"],
+                                                    "restart": p["restart"], "why": why}), clock())
+    mark_window(landed=p["sha"] if rc in (EXIT_OK, EXIT_FAILED) else None)
+
+
+def _land_queued(repo: str, p: Dict, ch: Dict, tests: List[str], *, clock, sleep, ship_dir: str,
+                 out: Out, test_runner, restart: bool, restart_runner, refused) -> int:
+    """A bot change with --tests: queue it for the window's batch and wait for its outcome,
+    building the batch itself when it is the first waiting process to take the batch lock."""
+    full = p["sha"]
+    bad = tests_problems(repo, full, tests)
+    if bad:
+        return refused(bad)
+    wl = wait_lock(ship_dir, full)
+    if not wl.acquire(0):
+        return refused([f"{full[:7]} is already waiting for the window in another kl_ship"])
+    t0 = clock()
+    ws = wave_skill_line(wave_skill_check(repo, ch["base"], full,
+                                          ch["added"] + ch["modified"] + ch["deleted"]))
+    try:
+        def put(q: Dict) -> None:
+            q["entries"] = [x for x in q["entries"] if x["sha"] != full]
+            q["entries"].append({"sha": full, "tests": tests, "restart": restart,
+                                 "at": t0.isoformat(timespec="seconds")})
+            q["outcomes"].pop(full, None)
+        queue_update(ship_dir, put, t0)
+        out(f"queued for the landing window's batch with {len(tests)} test module(s): "
+            f"{' '.join(tests)}; the batch is built from ET minute {BATCH_START_MIN} and lands at "
+            f"{WINDOW_FIRST_MIN}")
+        seen, ran = set(), set()        # windows waited through; batches this process ran
+        while True:
+            q = queue_read(ship_dir)
+            oc = q["outcomes"].get(full)
+            if oc:
+                waited = round((clock() - t0).total_seconds())
+                if oc.get("ok"):
+                    out(f"{oc.get('why')}; waited {waited / 60:.0f} min")
+                    tip = oc.get("batch") or full
+                    out(f"next: python kl_ship.py push {tip[:7]}"
+                        + (f", then python kl_ship.py watch {full[:7]}"
+                           if oc.get("restart", "none") != "none" else ""))
+                    if ws and not ran:          # a batch this process ran printed its range's line
+                        out(ws)
+                    return EXIT_OK
+                out(f"{'REFUSED' if oc.get('rc') == EXIT_REFUSED else 'PROBLEM'}: {oc.get('why')}")
+                return int(oc.get("rc") or EXIT_REFUSED)
+            head = rev(repo, "HEAD")
+            if head and is_ancestor(repo, full, head):
+                out(f"{full[:7]} is on live main ({head[:7]}): landed outside the queue")
+                return EXIT_OK
+            t = clock()
+            if in_batch_phase(t):
+                wid = window_id(t)
+                seen.add(wid)
+                if len(seen) > BATCH_MAX_WINDOWS:
+                    return refused([f"not landed in {BATCH_MAX_WINDOWS} windows: read the ship log and "
+                                    f"`python kl_ship.py queue`"], (clock() - t0).total_seconds())
+                st = q["windows"].get(wid) or {}
+                if not st.get("late") and wid not in ran:
+                    bl = FileLock(os.path.join(ship_dir, BATCH_LOCK))
+                    if bl.acquire(0):
+                        ran.add(wid)
+                        if st.get("landed"):
+                            out(f"this hour's batch landed before {full[:7]} joined it: a batch of its "
+                                f"own now, if the window has the time (else next hour)")
+                        try:
+                            run_window_batch(repo, clock=clock, sleep=sleep, ship_dir=ship_dir, out=out,
+                                             test_runner=test_runner, restart_runner=restart_runner)
+                        finally:
+                            bl.release()
+                        continue
+            rem = (next_batch_start(clock()) - clock()).total_seconds()
+            sleep(BATCH_POLL_S if rem <= 0 else max(1.0, min(300.0, rem)))
+    finally:
+        try:
+            queue_update(ship_dir, lambda q: q.__setitem__(
+                "entries", [x for x in q["entries"] if x["sha"] != full]), clock())
+        finally:
+            wl.release()
+            try:
+                os.remove(wl.path)
+            except OSError:
+                pass
+
+
+def hold_landing_lock(ship_dir: str, clock, sleep, out: Out) -> Optional[FileLock]:
+    """The batch lock, for one landing outside the batch: waits while a window batch holds it
+    (main must not move under a batch), up to BATCH_LOCK_WAIT_S; None when it never came free."""
+    bl = FileLock(os.path.join(ship_dir, BATCH_LOCK))
+    t0 = clock()
+    said = False
+    while not bl.acquire(0):
+        if not said:
+            out("waiting: the landing window's batch is being built and landed")
+            said = True
+        if (clock() - t0).total_seconds() >= BATCH_LOCK_WAIT_S:
+            return None
+        sleep(10.0)
+    return bl
+
+
+def show_queue(ship_dir: str, out: Out = print) -> int:
+    q = queue_read(ship_dir)
+    out(f"queued for the window's batch: {len(q['entries'])}")
+    for e in q["entries"]:
+        alive = wait_lock(ship_dir, e["sha"]).held_elsewhere()
+        out(f"  {e['sha'][:7]} since {e.get('at')}: {' '.join(e.get('tests') or [])}"
+            + ("" if alive else "  (its kl_ship has gone: the batch drops it)"))
+    for wid, st in sorted(q["windows"].items())[-6:]:
+        out(f"  window {wid}: "
+            + (f"landed {', '.join(s[:7] for s in st['landed'])}" if st.get("landed") else "nothing landed")
+            + (", out of time" if st.get("late") else ""))
+    for s, oc in sorted(q["outcomes"].items(), key=lambda kv: kv[1].get("at") or "")[-10:]:
+        out(f"  {s[:7]} {oc.get('at')}: {'OK' if oc.get('ok') else 'held'} -- {oc.get('why')}")
+    return EXIT_OK
 
 
 # ---------------------------------------------------------------- the scan
@@ -917,6 +1547,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     la.add_argument("--now", metavar="REASON", help="skip the landing window, and say why")
     la.add_argument("--allow-delete", action="store_true")
     la.add_argument("--no-restart", action="store_true")
+    la.add_argument("--tests", metavar="MODULES",
+                    help="a bot change's test modules (space or comma separated): it joins the "
+                         "window's batch, merged with the hour's other changes and tested together")
+    sub.add_parser("queue")
     s = sub.add_parser("scan")
     s.add_argument("sha", nargs="?", default="HEAD")
     s.add_argument("--allow", action="append", default=[], metavar="PATH[:KIND]")
@@ -941,7 +1575,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             return check(repo, a.sha, a.allow_delete)
         if a.cmd == "land":
             return land(repo, a.sha, now=a.now is not None, reason=a.now or "",
-                        allow_delete=a.allow_delete, restart=not a.no_restart, ship_dir=ship_dir)
+                        allow_delete=a.allow_delete, restart=not a.no_restart, ship_dir=ship_dir,
+                        tests=a.tests)
+        if a.cmd == "queue":
+            return show_queue(ship_dir)
         if a.cmd == "scan":
             return scan(repo, a.sha, a.allow, fetch=not a.no_fetch)
         if a.cmd == "push":

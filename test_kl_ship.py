@@ -5,10 +5,13 @@ import imm_test_sandbox
 
 imm_test_sandbox.install()
 
+import contextlib  # noqa: E402
+import io  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import random  # noqa: E402
 import subprocess  # noqa: E402
+import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
@@ -701,6 +704,450 @@ class WatchTests(Base):
         self.status(datetime(2026, 12, 6, 23, 58, tzinfo=timezone.utc))
         self.assertEqual(self.watch(clock), kl_ship.EXIT_FAILED)
         self.assertIn("stale", self.text())
+
+
+class FileLockTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.path = os.path.join(self._tmp.name, "d", "x.lock")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_one_holder_at_a_time(self):
+        a, b = kl_ship.FileLock(self.path), kl_ship.FileLock(self.path)
+        self.assertFalse(b.held_elsewhere())           # no file yet: nobody holds it
+        self.assertTrue(a.acquire(0))
+        self.assertFalse(b.acquire(0))
+        self.assertTrue(b.held_elsewhere())
+        self.assertFalse(a.held_elsewhere())           # its own holder
+        a.release()
+        self.assertFalse(b.held_elsewhere())
+        self.assertTrue(b.acquire(0))
+        b.release()
+
+    def test_a_dead_holder_frees_it(self):
+        code = ("import sys, kl_ship; l = kl_ship.FileLock(sys.argv[1]); "
+                "print(l.acquire(0), flush=True); sys.stdin.read()")
+        p = subprocess.Popen([sys.executable, "-c", code, self.path], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True, cwd=os.path.dirname(kl_ship.__file__))
+        try:
+            self.assertEqual(p.stdout.readline().strip(), "True")
+            self.assertTrue(kl_ship.FileLock(self.path).held_elsewhere())
+        finally:
+            p.kill()
+            p.wait()
+            p.stdin.close()
+            p.stdout.close()
+        self.assertFalse(kl_ship.FileLock(self.path).held_elsewhere())
+
+
+class BatchTests(Base):
+    """THE WINDOW BATCH. One land() runs in this process; other sessions' waiting kl_ships
+    are queue entries whose wait lock this test holds."""
+
+    def setUp(self):
+        super().setUp()
+        self.restarts = []
+        self.runner_rc = 0
+        self.ran = []                       # (module, files the batch's worktree holds)
+        self.failing = set()
+        self.test_minutes = 0.0
+        self.clock = Clock(datetime(2026, 12, 6, 23, 30, tzinfo=timezone.utc))
+        self.held_locks = []
+        for m in ("test_a", "test_b", "test_x"):      # the modules --tests names must exist
+            write(self.repo.live, f"{m}.py", "")
+        sh(self.repo.live, "add", "-A")
+        sh(self.repo.live, "commit", "-q", "-m", "test modules")
+
+    def tearDown(self):
+        for lk in self.held_locks:
+            lk.release()
+        super().tearDown()
+
+    def runner(self, repo, task, out):
+        self.restarts.append(task)
+        return self.runner_rc
+
+    def fake_tests(self, wt, module):
+        files = {}
+        for f in ("imm_helper.py", "imm_lazy.py", "incentive_mm.py", "tool.py", "notes.md"):
+            with open(os.path.join(wt, f), encoding="utf-8") as fh:
+                files[f] = fh.read()
+        self.ran.append((module, files))
+        self.clock.t += timedelta(minutes=self.test_minutes)
+        return 1 if module in self.failing else 0
+
+    def land(self, sha, tests="test_a", **kw):
+        kw.setdefault("restart_runner", self.runner)
+        kw.setdefault("test_runner", self.fake_tests)
+        return kl_ship.land(self.repo.live, sha, clock=self.clock.now, sleep=self.clock.sleep,
+                            ship_dir=self.ship, out=self.out, tests=tests, **kw)
+
+    def other_waiter(self, sha, tests=("test_b",), alive=True):
+        """Another session's kl_ship, queued for the window and still waiting."""
+        kl_ship.queue_update(self.ship, lambda q: q["entries"].append(
+            {"sha": sha, "tests": list(tests), "restart": True, "at": "2026-12-06T23:20:00+00:00"}))
+        if alive:
+            lk = kl_ship.wait_lock(self.ship, sha)
+            self.assertTrue(lk.acquire(0))
+            self.held_locks.append(lk)
+
+    def queue(self):
+        return kl_ship.queue_read(self.ship)
+
+    def rows(self):
+        return kl_ship.read_rows(self.ship)
+
+    def contains(self, sha):
+        return kl_ship.is_ancestor(self.repo.live, sha, self.repo.head())
+
+    # ------------------------------------------------------------ the batch lands as one
+
+    def test_two_bot_changes_land_as_one_tested_batch(self):
+        b = self.repo.change({"imm_lazy.py": "def g():\n    return 2\n"})
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.other_waiter(b, tests=("test_b",))
+        self.assertEqual(self.land(a, tests="test_a test_b"), kl_ship.EXIT_OK, self.text())
+        head = self.repo.head()
+        self.assertTrue(self.contains(a) and self.contains(b))
+        self.assertNotIn(head, (a, b))                  # the batch's merge commit
+        self.assertEqual([m for m, _ in self.ran], ["test_b", "test_a"])    # the union, once each
+        for _, files in self.ran:                       # tested on the merged commit, both in it
+            self.assertEqual(files["imm_helper.py"], "Y = 3\n")
+            self.assertEqual(files["imm_lazy.py"], "def g():\n    return 2\n")
+        self.assertEqual(self.restarts, [False])        # one restart for both
+        self.assertTrue(kl_ship.in_window(self.clock.t))
+        batch_row = [r for r in self.rows() if r.get("sha") == head][-1]
+        self.assertEqual(batch_row["batch_of"], [b, a])
+        self.assertEqual(batch_row["tested"], ["test_b", "test_a"])
+        self.assertEqual(batch_row["restart"], "python")
+        for s in (a, b):
+            r = [r for r in self.rows() if r.get("sha") == s][-1]
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["in_batch"], head)
+        oc = self.queue()["outcomes"][b]
+        self.assertTrue(oc["ok"])
+        self.assertEqual(oc["batch"], head)
+        self.assertEqual(self.queue()["entries"], [])
+        self.assertEqual(self.queue()["windows"]["2026-12-06T23"]["landed"], [head])
+        self.assertIn(f"next: python kl_ship.py push {head[:7]}", self.text())
+        self.assertFalse(os.path.exists(os.path.join(self.repo.live, ".claude", "worktrees",
+                                                     f"kl-ship-batch-{os.getpid()}")))
+        self.assertNotIn("kl-ship-batch", sh(self.repo.live, "worktree", "list"))
+
+    def test_main_moved_by_a_tool_change_is_merged_not_refused(self):
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        moved = []
+
+        def other_session():
+            if not moved:
+                moved.append(self.repo.commit_on_live("tool.py", "Z = 9\n"))
+        self.clock.on_sleep = other_session
+        self.assertEqual(self.land(a), kl_ship.EXIT_OK, self.text())
+        self.assertTrue(self.contains(a) and self.contains(moved[0]))
+        self.assertEqual([m for m, _ in self.ran], ["test_a"])
+        self.assertEqual(self.ran[0][1]["tool.py"], "Z = 9\n")     # tested with main's new commit
+        self.assertEqual(self.restarts, [False])
+
+    def test_one_change_on_top_of_main_lands_its_own_sha_untested(self):
+        a = self.repo.change({"incentive_mm.py": "X = 2\n"})
+        self.assertEqual(self.land(a), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(self.repo.head(), a)
+        self.assertEqual(self.ran, [])
+        self.assertEqual(self.clock.t, datetime(2026, 12, 6, 23, 50, tzinfo=timezone.utc))
+        self.assertEqual(self.restarts, [])             # incentive_mm.py restarts itself
+        self.assertIn(f"landed as {a[:7]}", self.text())
+
+    # ------------------------------------------------------------ only the bad change waits
+
+    def test_a_conflict_holds_only_that_change(self):
+        b = self.repo.change({"imm_helper.py": "Y = 4\n"})
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.other_waiter(b)
+        self.assertEqual(self.land(a), kl_ship.EXIT_REFUSED, self.text())
+        self.assertEqual(self.repo.head(), b)           # b alone: its own sha
+        self.assertIn("conflicts", self.text())
+        self.assertFalse(self.queue()["outcomes"][a]["ok"])
+        self.assertTrue(self.queue()["outcomes"][b]["ok"])
+        refused = [r for r in self.rows() if r.get("sha") == a and not r["ok"]]
+        self.assertIn("conflicts", refused[-1]["refused"][0])
+        self.assertEqual(sh(self.repo.live, "status", "--porcelain", "--untracked-files=no"), "")
+
+    def test_a_failing_module_holds_its_change_and_the_rest_land(self):
+        b = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        a = self.repo.change({"incentive_mm.py": "import imm_helper\nX = 2\n"})
+        self.other_waiter(b, tests=("test_b",))
+        self.failing = {"test_a"}
+        self.assertEqual(self.land(a), kl_ship.EXIT_REFUSED, self.text())
+        self.assertEqual(self.repo.head(), b)
+        self.assertIn("test_a failed on the window's batch", self.text())
+        self.assertTrue(self.queue()["outcomes"][b]["ok"])
+
+    def test_a_module_both_list_holds_the_newer_first(self):
+        b = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        a = self.repo.change({"incentive_mm.py": "import imm_helper\nX = 2\n"})
+        self.other_waiter(b, tests=("test_x",))
+        self.failing = {"test_x"}
+        self.assertEqual(self.land(a, tests="test_x"), kl_ship.EXIT_REFUSED, self.text())
+        self.assertEqual(self.repo.head(), b)           # b alone sits on main: its own tested sha
+        self.assertEqual([m for m, _ in self.ran], ["test_x"])
+
+    def test_main_failing_holds_everything(self):
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        before = self.repo.commit_on_live("tool.py", "Z = 9\n")
+        self.failing = {"test_a"}
+        self.assertEqual(self.land(a), kl_ship.EXIT_REFUSED, self.text())
+        self.assertEqual(self.repo.head(), before)
+        self.assertEqual([m for m, _ in self.ran], ["test_a"])    # queued and tested, not refused at once
+        self.assertIn("test_a failed on the window's batch", self.text())
+        self.assertEqual(self.restarts, [])
+
+    def test_a_hand_edited_file_holds_only_its_change(self):
+        b = self.repo.change({"tool.py": "Z = 5\n"})
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.other_waiter(b)
+        write(self.repo.live, "tool.py", "Z = 77\n")            # by hand, after b queued
+        self.assertEqual(self.land(a), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(self.repo.head(), a)
+        self.assertIn("tool.py has uncommitted changes", self.queue()["outcomes"][b]["why"])
+        self.assertFalse(self.queue()["outcomes"][b]["ok"])
+
+    def test_a_moved_main_still_checks_the_live_tree_at_queueing(self):
+        a = self.repo.change({"imm_helper.py": "Y = 3\n", "imm_new.py": "N = 1\n"})
+        self.repo.commit_on_live("tool.py", "Z = 9\n")
+        write(self.repo.live, "imm_new.py", "stray\n")
+        self.assertEqual(self.land(a), kl_ship.EXIT_REFUSED)
+        self.assertIn("imm_new.py already exists in the live tree", self.text())
+        self.assertEqual(self.clock.slept, 0)                   # at once, not at minute 45
+        self.assertEqual(self.queue()["entries"], [])
+
+    def test_a_hand_edit_during_the_wait_refuses_the_batch(self):
+        b = self.repo.change({"tool.py": "Z = 5\n"})
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.other_waiter(b)
+        before = self.repo.head()
+
+        def hand_edit():
+            if self.clock.t.minute >= 47:
+                write(self.repo.live, "imm_helper.py", "Y = 99\n")
+        self.clock.on_sleep = hand_edit
+        self.assertEqual(self.land(a), kl_ship.EXIT_REFUSED, self.text())
+        self.assertEqual(self.repo.head(), before)
+        self.assertIn("uncommitted changes", self.queue()["outcomes"][b]["why"])
+        self.assertEqual(self.restarts, [])
+
+    def test_the_wave_skill_warning_prints_once(self):
+        a = self.repo.change({"incentive_mm.py": "X = 2\n", "pvd_new.py": "W = 1\n"})
+        self.assertEqual(self.land(a), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(self.text().count("WARNING (wave skill)"), 1)
+
+    # ------------------------------------------------------------ time and dead waiters
+
+    def test_out_of_time_waits_for_the_next_window(self):
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.repo.commit_on_live("tool.py", "Z = 9\n")
+        self.test_minutes = 11                          # the first batch's tests run past :54
+        calls = []
+
+        def slow_then_fast(wt, m):
+            calls.append(m)
+            rc = self.fake_tests(wt, m)
+            self.test_minutes = 0.5
+            return rc
+        self.assertEqual(self.land(a, test_runner=slow_then_fast), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.clock.t.hour, 0)          # the next hour's window
+        self.assertTrue(kl_ship.in_window(self.clock.t))
+        self.assertTrue(self.contains(a))
+        self.assertTrue(self.queue()["windows"]["2026-12-06T23"]["late"])
+        self.assertIn("out of time", self.text())
+
+    def test_never_landing_gives_up_after_the_max_windows(self):
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.repo.commit_on_live("tool.py", "Z = 9\n")
+        self.test_minutes = 11
+        self.assertEqual(self.land(a), kl_ship.EXIT_REFUSED, self.text())
+        self.assertFalse(self.contains(a))
+        self.assertIn(f"not landed in {kl_ship.BATCH_MAX_WINDOWS} windows", self.text())
+        self.assertEqual(self.queue()["entries"], [])
+
+    def test_a_waiter_whose_kl_ship_has_gone_is_dropped(self):
+        b = self.repo.change({"tool.py": "Z = 5\n", "imm_helper.py": "Y = 9\n"})
+        a = self.repo.change({"incentive_mm.py": "X = 2\n"})
+        self.other_waiter(b, alive=False)
+        self.assertEqual(self.land(a), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(self.repo.head(), a)
+        self.assertFalse(self.contains(b))
+        self.assertIn(f"{b[:7]} dropped", self.text())
+        self.assertNotIn(b, self.queue()["outcomes"])
+
+    def test_an_entry_already_on_main_is_answered(self):
+        b = self.repo.change({"tool.py": "Z = 5\n"})
+        sh(self.repo.live, "merge", "--ff-only", "-q", b)
+        a = self.repo.change({"incentive_mm.py": "X = 2\n"})
+        self.other_waiter(b)
+        self.assertEqual(self.land(a), kl_ship.EXIT_OK, self.text())
+        self.assertTrue(self.queue()["outcomes"][b]["ok"])
+
+    def test_a_late_joiner_runs_its_own_batch_if_the_window_has_time(self):
+        a = self.repo.change({"incentive_mm.py": "X = 2\n"})
+        wid = "2026-12-06T23"
+        self.clock.t = datetime(2026, 12, 6, 23, 51, tzinfo=timezone.utc)
+        kl_ship.queue_update(self.ship, lambda q: q["windows"].__setitem__(
+            wid, {"landed": ["0" * 40], "late": False, "at": "2026-12-06T23:50:00+00:00"}), self.clock.t)
+        self.assertEqual(self.land(a), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(self.repo.head(), a)
+        self.assertEqual(self.clock.t, datetime(2026, 12, 6, 23, 51, tzinfo=timezone.utc))
+        self.assertIn("landed before", self.text())
+        self.assertEqual(len(self.queue()["windows"][wid]["landed"]), 2)
+
+    # ------------------------------------------------------------ the rest waits for the batch
+
+    def test_any_landing_waits_while_a_batch_holds_the_lock(self):
+        sha = self.repo.change({"tool.py": "Z = 4\n"})
+        lk = kl_ship.FileLock(os.path.join(self.ship, kl_ship.BATCH_LOCK))
+        self.assertTrue(lk.acquire(0))
+        self.held_locks.append(lk)
+        naps = []
+
+        def batch_done():
+            naps.append(1)
+            if len(naps) == 3:
+                lk.release()
+        self.clock.on_sleep = batch_done
+        self.assertEqual(self.land(sha, tests=None), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(self.repo.head(), sha)
+        self.assertEqual(len(naps), 3)
+        self.assertIn("batch is being built", self.text())
+        self.assertEqual(self.rows()[-1]["waited_s"], 30)       # 3 naps of 10 s, in the ship log
+
+    def test_a_batch_that_never_lets_go_refuses_the_landing(self):
+        sha = self.repo.change({"tool.py": "Z = 4\n"})
+        lk = kl_ship.FileLock(os.path.join(self.ship, kl_ship.BATCH_LOCK))
+        self.assertTrue(lk.acquire(0))
+        self.held_locks.append(lk)
+        self.assertEqual(self.land(sha, tests=None), kl_ship.EXIT_REFUSED, self.text())
+        self.assertNotEqual(self.repo.head(), sha)
+        self.assertGreaterEqual(self.clock.slept, kl_ship.BATCH_LOCK_WAIT_S)
+
+    def test_without_tests_a_moved_main_refuses_with_the_tip(self):
+        sha = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        moved = []
+
+        def other_session():
+            if not moved:
+                moved.append(self.repo.commit_on_live("notes.md", "other\n"))
+        self.clock.on_sleep = other_session
+        self.assertEqual(self.land(sha, tests=None), kl_ship.EXIT_REFUSED)
+        self.assertIn("--tests", self.text())
+        self.assertEqual(self.queue()["entries"], [])
+
+    # ------------------------------------------------------------ the guards
+
+    def test_a_tool_change_with_tests_lands_at_once(self):
+        sha = self.repo.change({"tool.py": "Z = 4\n"})
+        self.assertEqual(self.land(sha), kl_ship.EXIT_OK)
+        self.assertEqual(self.repo.head(), sha)
+        self.assertEqual(self.clock.slept, 0)
+        self.assertEqual(self.queue()["entries"], [])
+
+    def test_now_skips_the_queue(self):
+        sha = self.repo.change({"incentive_mm.py": "X = 2\n"})
+        self.assertEqual(self.land(sha, now=True, reason="loss stop"), kl_ship.EXIT_OK)
+        self.assertEqual(self.clock.slept, 0)
+        self.assertEqual(self.ran, [])
+
+    def test_a_module_not_in_the_change_is_refused(self):
+        sha = self.repo.change({"incentive_mm.py": "X = 2\n"})
+        self.assertEqual(self.land(sha, tests="test_nope"), kl_ship.EXIT_REFUSED)
+        self.assertIn("test_nope.py is not in", self.text())
+        self.assertEqual(self.land(sha, tests="../evil"), kl_ship.EXIT_REFUSED)
+        self.assertIn("is not a module name", self.text())
+        self.assertEqual(self.queue()["entries"], [])
+        self.assertEqual(self.clock.slept, 0)
+
+    def test_a_sha_already_waiting_is_refused(self):
+        sha = self.repo.change({"incentive_mm.py": "X = 2\n"})
+        lk = kl_ship.wait_lock(self.ship, sha)
+        self.assertTrue(lk.acquire(0))
+        self.held_locks.append(lk)
+        self.assertEqual(self.land(sha), kl_ship.EXIT_REFUSED)
+        self.assertIn("already waiting", self.text())
+
+    def test_a_deletion_still_needs_the_flag(self):
+        sha = self.repo.change({"incentive_mm.py": "X = 2\n"}, deletes=["imm_lazy.py"])
+        self.assertEqual(self.land(sha), kl_ship.EXIT_REFUSED)
+        self.assertIn("--allow-delete", self.text())
+        self.assertEqual(self.land(sha, allow_delete=True), kl_ship.EXIT_OK, self.text())
+        self.assertFalse(os.path.exists(os.path.join(self.repo.live, "imm_lazy.py")))
+
+    def test_a_deletion_needs_the_flag_when_main_moved_too(self):
+        sha = self.repo.change({"incentive_mm.py": "X = 2\n"}, deletes=["imm_lazy.py"])
+        self.repo.commit_on_live("tool.py", "Z = 9\n")       # main moved: the queue path's own check
+        self.assertEqual(self.land(sha), kl_ship.EXIT_REFUSED)
+        self.assertIn("--allow-delete", self.text())
+        self.assertEqual(self.queue()["entries"], [])
+        self.assertEqual(self.ran, [])
+
+    def test_other_guards_still_refuse_in_the_queue_path(self):
+        sha = self.repo.change({"incentive_mm.py": "X = 2\n"})
+        write(self.repo.live, "incentive_mm.py", "hand edit\n")
+        self.assertEqual(self.land(sha), kl_ship.EXIT_REFUSED)
+        self.assertIn("uncommitted changes", self.text())
+        self.assertEqual(self.queue()["entries"], [])
+
+    def test_a_failed_restart_reaches_every_waiter(self):
+        self.runner_rc = 1
+        b = self.repo.change({"tool.py": "Z = 5\n"})
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.other_waiter(b)
+        self.assertEqual(self.land(a), kl_ship.EXIT_FAILED, self.text())
+        self.assertTrue(self.contains(a) and self.contains(b))
+        self.assertEqual(self.queue()["outcomes"][b]["rc"], kl_ship.EXIT_FAILED)
+
+    def test_no_restart_from_any_waiter_holds_the_restart(self):
+        b = self.repo.change({"tool.py": "Z = 5\n"})
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.other_waiter(b)
+        self.assertEqual(self.land(a, restart=False), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(self.restarts, [])
+        self.assertIn("--no-restart", self.text())
+
+    def test_change_files_counts_only_the_change(self):
+        self.repo.commit_on_live("incentive_mm.py", "import os\nimport imm_helper\nW = 1\n")
+        sha = self.repo.change({"tool.py": "Z = 4\n"}, base="HEAD~1")
+        c = kl_ship.change_files(self.repo.live, sha)
+        self.assertEqual((c["modified"], c["restart"]), (["tool.py"], "none"))
+        sha2 = self.repo.change({"imm_lazy.py": "def g():\n    return 2\n"}, base="HEAD~1")
+        self.assertEqual(kl_ship.change_files(self.repo.live, sha2)["restart"], "python")
+
+    def test_old_outcomes_and_windows_are_pruned(self):
+        kl_ship.queue_update(self.ship, lambda q: (
+            q["outcomes"].__setitem__("a" * 40, {"at": "2026-12-01T00:00:00+00:00"}),
+            q["outcomes"].__setitem__("b" * 40, {"at": "2026-12-06T00:00:00+00:00"}),
+            q["windows"].__setitem__("2026-12-01T00", {"at": "2026-12-01T00:00:00+00:00"})),
+            now=datetime(2026, 12, 6, 12, tzinfo=timezone.utc))
+        q = self.queue()
+        self.assertEqual(list(q["outcomes"]), ["b" * 40])
+        self.assertEqual(q["windows"], {})
+
+    def test_the_queue_command(self):
+        a = self.repo.change({"incentive_mm.py": "X = 2\n"})
+        ship = os.path.join(self.repo.live, "run-logs", "ship")
+        kl_ship.queue_update(ship, lambda q: q["entries"].append({"sha": a, "tests": ["test_a"]}))
+        printed = []
+        self.assertEqual(kl_ship.show_queue(ship, out=printed.append), kl_ship.EXIT_OK)
+        self.assertIn("queued for the window's batch: 1", printed[0])
+        self.assertIn("its kl_ship has gone", printed[1])
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(kl_ship.main(["--repo", self.repo.live, "queue"]), kl_ship.EXIT_OK)
+        self.assertIn("queued for the window's batch: 1", buf.getvalue())
+
+    def test_check_points_a_bot_change_at_the_batch(self):
+        sha = self.repo.change({"incentive_mm.py": "X = 2\n"})
+        self.assertEqual(kl_ship.check(self.repo.live, sha, out=self.out), kl_ship.EXIT_OK)
+        self.assertIn('--tests "MODULES"', self.text())
 
 
 if __name__ == "__main__":
