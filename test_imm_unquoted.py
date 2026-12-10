@@ -241,6 +241,50 @@ class CallTests(unittest.TestCase):
                          ("DON'T QUOTE", "blocklisted in incentive_mm.py"))        # the owner reads first
         self.assertEqual(iu.call_for(row(stop=""))[0], "ADD")
 
+    def test_an_info_risk_hold_is_a_pass_not_an_add(self):
+        # 12/10 (Jack: "dont suggest this for main IMM strategy"): the 12/08 review offered
+        # KXTRUMPMEETM, which the gate holds as a pick, as "the only clean enrolment"
+        hold = 'the info-risk screen holds it (a pick: a "who" market that lands when someone chooses)'
+        call, why = iu.call_for(row(info_hold=hold))
+        self.assertEqual(call, "PASS")
+        self.assertTrue(why.startswith(hold + ": one person decides or announces it"), why)
+        self.assertIn("not for the main strategy", why)
+        self.assertNotIn(call, iu.PROMISING_CALLS)
+        line = 'Jack stopped it 2026-11-19: "dont quote" (2d23c19)'
+        self.assertEqual(iu.call_for(row(info_hold=hold, stop=line)), ("DON'T QUOTE", line))   # his stop first
+        self.assertEqual(iu.call_for(row(info_hold=""))[0], "ADD")
+
+
+class InfoHoldTests(unittest.TestCase):
+    """The gate's holds, as the bot reads them (incentive_mm.info_risk_held)."""
+
+    class Imm:
+        def __init__(self, held=None, err=None):
+            self.held, self.err = held or {}, err
+
+        def info_risk_held(self, s):
+            if self.err:
+                raise self.err
+            return self.held.get(s)
+
+    def test_held_series_get_the_gate_line(self):
+        imm = self.Imm({"KXTRUMPMEETM": {"verdict": "hold", "kind": "a pick",
+                                         "why": 'a "who" market that lands when someone chooses'},
+                        "KXBARE": {"verdict": "hold"}})
+        self.assertEqual(iu.info_holds(imm, ["KXTRUMPMEETM", "KXOPEN", "KXBARE"]),
+                         {"KXTRUMPMEETM": 'the info-risk screen holds it (a pick: a "who" market that '
+                                          'lands when someone chooses)',
+                          "KXBARE": "the info-risk screen holds it (held)"})
+
+    def test_a_failed_read_or_no_gate_holds_nothing(self):
+        self.assertEqual(iu.info_holds(self.Imm(err=RuntimeError("gone")), ["KXA"]), {})
+        self.assertEqual(iu.info_holds(object(), ["KXA"]), {})
+
+    def test_the_kill_switch(self):
+        imm = self.Imm({"KXA": {"kind": "a pick"}})
+        with mock.patch.object(iu, "INFO_HOLD", False):
+            self.assertEqual(iu.info_holds(imm, ["KXA"]), {})
+
 
 class JackStopsTests(unittest.TestCase):
     """The page's read of Jack's dated stops: the review's own reader (imm_ideas.stop_facts)."""

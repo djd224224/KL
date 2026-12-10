@@ -42,6 +42,9 @@ against" -- and the family watch's quote_call words):
                  bots trades it (imm_family_watch.owner_of), or Jack stopped
                  it: his dated word in git, as the review reads it
                  (imm_ideas.stop_facts; IMM_UNQUOTED_JACK_STOPS=0 turns it off)
+  PASS           (first) the bot's info-risk gate holds it: one person decides
+                 or announces it, so not for the main strategy (Jack
+                 2026-12-10; IMM_UNQUOTED_INFO_HOLD=0 turns it off)
   PASS           no market can quote now (no two-sided book with a mid in
                  5-90c, or past its cutoff); no market clears the payout bar
                  even at x3; someone decides or announces it (insiders know
@@ -238,7 +241,8 @@ def reload_allowance(imm) -> None:
                  "load_awards_extra_series", "load_graduate_auto_series",
                  "load_mention_auto_series", "load_politics_auto_series",
                  "load_election_dates_extra",
-                 "load_awards_dates_extra", "load_astest_picks"):
+                 "load_awards_dates_extra", "load_astest_picks",
+                 "load_info_risk"):              # the gate's holds (info_holds, 2026-12-10)
         fn = getattr(imm, name, None)
         if fn is not None:
             try:
@@ -567,6 +571,41 @@ def jack_stops(series) -> Tuple[Dict[str, str], List[str]]:
             out[s] = f"Jack stopped it {d['said']}: \"{d['quote']}\" ({d['sha']})"
     return out, list((info or {}).get("errors") or [])
 
+# ONE-PERSON MARKETS STAY OUT OF THE MAIN STRATEGY (Jack 2026-12-10: "its ok for
+# overnight/cheap books to suggest this, but dont suggest this for main IMM
+# strategy"). The 12/08 review offered KXTRUMPMEETM as "the only clean enrolment on
+# the board": a "who" market Trump decides, which the bot's info-risk gate holds (a
+# pick). This page's calls read the title's own insider words (one_off_kind), never
+# the gate, and a monthly series takes no insider test, so it read ADD. The card's
+# plan -- the name in extra_allow_series.json -- is a hand list, which the gate never
+# overrides: the yes would have put a one-person market in the main strategy. A
+# series the gate holds (incentive_mm.info_risk_held: verdict "hold", not kept by
+# Jack) is PASS here. The nights family (imm_ideas) and the cheap books keep their
+# own ideas. IMM_UNQUOTED_INFO_HOLD=0 turns this off.
+INFO_HOLD = os.environ.get("IMM_UNQUOTED_INFO_HOLD", "1") != "0"
+
+
+def info_holds(imm, series) -> Dict[str, str]:
+    """{series: 'the info-risk screen holds it (a pick: why)'} for each series the
+    bot's info-risk gate holds. Never raises: a failed read holds nothing here,
+    and the other rules make the call."""
+    if not INFO_HOLD:
+        return {}
+    held_fn = getattr(imm, "info_risk_held", None)
+    if held_fn is None:
+        return {}
+    out: Dict[str, str] = {}
+    for s in sorted(set(series or [])):
+        try:
+            v = held_fn(s)
+        except Exception:  # noqa: BLE001
+            continue
+        if v:
+            kind = str(v.get("kind") or "held").strip()
+            why = str(v.get("why") or "").strip()
+            out[s] = f"the info-risk screen holds it ({kind}{': ' + why if why else ''})"
+    return out
+
 
 RECURRING = frozenset(("daily", "weekly", "monthly", "quarterly"))
 DATA_CATEGORIES = frozenset(("Economics", "Financials", "Climate and Weather"))
@@ -618,6 +657,9 @@ def call_for(row: dict) -> Tuple[str, str]:
                                if row.get("owner_bot") else row["owner"])
     if row.get("stop"):
         return "DON'T QUOTE", row["stop"]
+    if row.get("info_hold"):
+        return "PASS", (f"{row['info_hold']}: one person decides or announces it, so not for the "
+                        f"main strategy (Jack 2026-12-10; a nights or cheap-book idea may still name it)")
     if not row.get("scored") and not row.get("unread"):
         return "PASS", "no paying market is open now (its program ended or its markets closed)"
     if not row.get("quotable"):
@@ -850,12 +892,14 @@ def score_all(gap_rows, now: Optional[datetime] = None, imm=None, gaps_mod=None,
     stops, stop_errors = jack_stops(rows)
     for e in stop_errors:
         imm.log(f"[UNQUOTED] ! Jack's dated stops not read: {e}")
+    holds = info_holds(imm, rows)
     for s, r in rows.items():
         r["stop"] = stops.get(s, "")
+        r["info_hold"] = holds.get(s, "")
 
     def _settled_without_books(s: str) -> bool:
         r = rows[s]
-        return bool(r["owner"] or r["stop"] or r["live"] or one_off_kind(
+        return bool(r["owner"] or r["stop"] or r.get("info_hold") or r["live"] or one_off_kind(
             r["title"], r["frequency"], r["category"])[0] == "insider")
 
     # estimates: the biggest pools first, each series' markets biggest first

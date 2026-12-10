@@ -5105,6 +5105,27 @@ class TargetCheckTests(Base):
         self.assertEqual(self.ids("Re-open KXOTHERX through the allowlist"), ["stopped:KXOTHERX"])
         self.assertEqual(self.ids("Size KXDDR5MS down by half"), [])            # not an enrolment
 
+    def test_a_held_one_person_series_is_flagged_for_the_main_strategy_only(self):
+        # 12/10 (Jack: "its ok for overnight/cheap books to suggest this, but dont suggest this
+        # for main IMM strategy"): the 12/08 card "Add KXTRUMPMEETM to extra_allow_series.json"
+        self.write("info_risk_verdicts.json", json.dumps({"series": {
+            "KXTRUMPMEETM": {"verdict": "hold", "kind": "a pick", "why": 'a "who" market'},
+            "KXKEPT": {"verdict": "hold", "kind": "a pick"},
+            "KXOAIPERSONALAGENT": {"verdict": "open"}}}))
+        self.write("info_risk_keep.json", json.dumps({"series": {"KXKEPT": {"why": "Jack's keep"}}}))
+        checks = rv.target_checks("Add KXTRUMPMEETM to extra_allow_series.json at x1 for 14 days", {}, self.PUT)
+        self.assertEqual([c["id"] for c in checks], ["info-risk-held:KXTRUMPMEETM"])
+        self.assertIn('(a pick: a "who" market): one person decides or announces it', checks[0]["msg"])
+        self.assertIn("don't suggest it for the main IMM strategy", checks[0]["msg"])
+        self.assertEqual(self.ids("Add KXKEPT to extra_allow_series.json"), [])               # Jack kept it
+        self.assertEqual(self.ids("Add KXOAIPERSONALAGENT to extra_allow_series.json"), [])   # open
+        # a nights or cheap-book plan may name it; a plan that takes it out is no check
+        self.assertEqual(self.ids("Add KXTRUMPMEETM to IMM_ASTEST_MLB_SERIES: quote it 00-07 ET only"), [])
+        self.assertEqual(self.ids("Enrol KXTRUMPMEETM in the cheap-book trial"), [])
+        self.assertEqual(self.ids("Remove KXTRUMPMEETM from extra_allow_series.json"), [])
+        with mock.patch.dict(os.environ, {"IMM_INFO_RISK_KEEP": "KXTRUMPMEETM"}):
+            self.assertEqual(self.ids("Add KXTRUMPMEETM to extra_allow_series.json"), [])
+
     def test_the_12_02_mortgage_card_targets_a_row_that_ends(self):
         text = ("In incentive_mm.py's NAMED_EVENTS table, change the KX30YMORTW row from x3 to x1 dark all day, "
                 "from the Dec 10 weekly. Keep the Dec 3 event untouched: it closes today.")

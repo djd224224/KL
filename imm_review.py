@@ -14142,11 +14142,21 @@ def sink_checks(text: str, cache: Optional[dict] = None) -> List[dict]:
 #                today's pool is a short boost (the next 90 days' pool, what pays now then
 #                the series' average, under BOOST_RATIO of today's), or no program of it is
 #                on record (reward_programs.json plus the hourly scans; no file, no check).
+# info-risk-held:S (12/10; Jack: "its ok for overnight/cheap books to suggest this, but dont
+#                suggest this for main IMM strategy") a plan that puts S in the main strategy
+#                (adds, enrols, re-opens, unblocks) when the bot's info-risk gate holds S: one
+#                person decides or announces it. The 12/08 review offered KXTRUMPMEETM (a "who"
+#                market Trump decides) as "the only clean enrolment on the board"; a name in
+#                extra_allow_series.json is a hand list, which the gate never overrides. A
+#                nights-family or cheap-book plan is not checked (_NIGHT_OR_CHEAP). The holds are
+#                read from STATUS_DIR's info_risk_verdicts.json less Jack's keeps
+#                (info_risk_keep.json, IMM_INFO_RISK_KEEP); no verdict file, no check.
 _TICKER_RX = re.compile(r"(?<![A-Za-z0-9_])(KX[A-Z0-9]{2,})(?![a-z0-9_])")
 _ENROL_WORDS = re.compile(r"extra_allow|allow ?list|enrol|re-?open|unblock|start quoting|quote it\b", re.I)
 # program-ends: only a plan that puts a series in ("Remove KXA from extra_allow_series.json" is not one)
 _ADD_WORDS = re.compile(r"\badd(s|ed|ing)?\b|(?<!un)(?<!un-)enrol|re-?open|unblock|start quoting|quote it\b", re.I)
 _NAMED_WORDS = re.compile(r"NAMED_EVENTS|named[- ]events?\b", re.I)
+_NIGHT_OR_CHEAP = re.compile(r"ASTEST_MLB|\bnights?\b|\bovernight\b|00-07|\bcheap\b", re.I)
 _NAMED_ROW_RX = re.compile(r'"(KX[A-Z0-9][A-Z0-9.\-]*)"\s*:\s*\(\s*([0-9.]+)\s*,\s*datetime\(\s*(\d{4})\s*,\s*(\d{1,2})'
                            r'\s*,\s*(\d{1,2})(?:\s*,\s*(\d{1,2}))?(?:\s*,\s*(\d{1,2}))?')
 NAMED_EVENT_SOON_H = 24.0
@@ -14194,6 +14204,18 @@ def target_checks(text: str, cache: Optional[dict] = None, now: Optional[datetim
             if line:
                 out.append({"id": f"stopped:{s}", "msg": f"{s} was stopped -- {line}. The plan would re-open it: "
                             "say what changed since (and quote the stop), or drop it"})
+        if _ADD_WORDS.search(text) and not _NIGHT_OR_CHEAP.search(text):
+            if "info_held" not in cache:
+                cache["info_held"] = info_risk_holds()
+            for s in series:
+                v = cache["info_held"].get(s)
+                if v:
+                    kind = str(v.get("kind") or "held")
+                    why = str(v.get("why") or "")
+                    out.append({"id": f"info-risk-held:{s}", "msg": (
+                        f"{s} is held by the info-risk screen ({kind}{': ' + why if why else ''}): one person "
+                        "decides or announces it. Jack 2026-12-10: don't suggest it for the main IMM strategy "
+                        "(a nights or cheap-book idea may). Drop it, or make it a nights / cheap-book idea")})
         if _ADD_WORDS.search(text):          # not a plan that takes a series out
             try:
                 out += program_end_checks(series, cache, now)
@@ -14225,6 +14247,17 @@ def target_checks(text: str, cache: Optional[dict] = None, now: Optional[datetim
                             f"{desc}, within {NAMED_EVENT_SOON_H:g} h: after that the table quotes nothing of "
                             f"{s}{blocked}. Check what the plan would still change"})
     return out
+
+
+def info_risk_holds() -> Dict[str, dict]:
+    """{series: verdict} the bot's info-risk gate holds: "hold" in STATUS_DIR's
+    info_risk_verdicts.json, less Jack's keeps (info_risk_keep.json and
+    IMM_INFO_RISK_KEEP). A file that is missing or will not read holds nothing."""
+    import imm_info_risk
+    verdicts = imm_info_risk.load_verdicts(os.path.join(STATUS_DIR, imm_info_risk.VERDICTS_FILE))
+    keeps = set(imm_info_risk.load_keeps(os.path.join(STATUS_DIR, "info_risk_keep.json")))
+    keeps |= {s.strip() for s in os.environ.get("IMM_INFO_RISK_KEEP", "").split(",") if s.strip()}
+    return {s: v for s, v in verdicts.items() if str(v.get("verdict") or "") == "hold" and s not in keeps}
 
 
 def program_end_checks(series: List[str], cache: dict, now: datetime) -> List[dict]:
