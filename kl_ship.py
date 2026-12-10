@@ -48,6 +48,17 @@ start must hold no Traceback, cycle error or fail-safe, and its status file must
 fresh with cycles advancing. Warning kinds the bot had not logged in the 3 hours before
 are listed (not a failure: the bot logs ~1,100 routine "[IMM] !" lines a day).
 
+THE WAVE SKILL. Every wave rule lives in the market-wave skill
+(.claude/skills/market-wave/), the runbook every later wave runs on (Jack 2026-12-05, and
+2026-12-09: "make sure all the learnings are being fed back into the skill"; that day 4
+of 13 wave changes had never reached it). check and land warn, as their last line, when
+the range touches wave code and no file of that skill: a wave tool (pvd_*, wave_*
+except wave_pocket*, relight_*), a fair a wave runs on (fx_event_fair, crypto_event_fair,
+cpi_far_fair), the wave dashboards' watch, or incentive_mm.py with 5+ changed lines on
+waves (wave, pvd_, near spot, the event fairs, relight). A warning only: the landing goes
+ahead. A commit message line "Wave-skill: <why>" says the skill needs nothing and quiets
+it; the reason is printed and logged.
+
 Exit codes: 0 done; 2 refused by a guard or the scan, nothing changed; 3 failed after it
 started (read the message and the ship log); 4 the watch saw no restart in time.
 Every land / push / watch writes one row to run-logs/ship/ship_log.jsonl."""
@@ -193,6 +204,69 @@ def bot_modules(repo: str, commit: str) -> set:
     return out
 
 
+# ---------------------------------------------------------------- the wave skill
+
+WAVE_SKILL_DIR = ".claude/skills/market-wave/"
+# Wave code: the wave tools by name, plus these. Test files never count (test_*).
+WAVE_FILES = frozenset({
+    "fx_event_fair.py", "crypto_event_fair.py", "cpi_far_fair.py",   # fairs a wave runs on
+    "imm_pvd_watch.py", "bait_watch.py", "imm_crypto_event_watch.py", "fx_nearfair_model.py",
+    "run_pvd_scan_waves.cmd", "run_pvd_scan_waves_hidden.vbs",
+})
+_WAVE_NAME_RE = re.compile(r"^(?:pvd_|wave_(?!pocket)|relight_)[^/]*\.(?:py|ps1|cmd|vbs)$")
+# The bot's file changes daily for other reasons: it counts only when 5+ changed lines are
+# about waves (on the 70 landings 12/06-12/09 the one hit under 5 was a comment, 089c07e).
+WAVE_TERM_FILES = (BOT_SOURCE,)
+WAVE_TERM_MIN_LINES = 5
+_WAVE_TERM_RE = re.compile(r"(?i)\bwave|pvd_|near[_ ]spot|fx_event|crypto_event|wave_fair|cpi_far"
+                           r"|crypto_open_fair|relight")
+_WAVE_SKILL_WAIVER_RE = re.compile(r"(?im)^wave-skill:[ \t]*(\S.*?)\s*$")
+
+
+def is_wave_file(path: str) -> bool:
+    return path in WAVE_FILES or bool(_WAVE_NAME_RE.match(path))
+
+
+def wave_skill_check(repo: str, base: str, sha: str, touched: Iterable[str]) -> Dict:
+    """Read-only. {"files": the wave code the range base..sha changes, "waived": the
+    reason a "Wave-skill:" commit message line gives, or None}. files == [] when the
+    range changes no wave code or changes the market-wave skill too."""
+    touched = set(touched)
+    res: Dict = {"files": [], "waived": None}
+    if any(f.startswith(WAVE_SKILL_DIR) for f in touched):
+        return res
+    files = sorted(f for f in touched if is_wave_file(f))
+    for f in WAVE_TERM_FILES:
+        if f not in touched:
+            continue
+        d = git(repo, "diff", "-U0", "--no-color", "--no-ext-diff", base, sha, "--", f,
+                check=False).stdout
+        n = sum(1 for ln in d.splitlines()
+                if ln[:1] in "+-" and not ln.startswith(("+++", "---")) and _WAVE_TERM_RE.search(ln))
+        if n >= WAVE_TERM_MIN_LINES:
+            files.append(f"{f} ({n} changed lines on waves)")
+    if not files:
+        return res
+    res["files"] = files
+    msgs = git(repo, "log", "--format=%B", f"{base}..{sha}", check=False).stdout
+    m = _WAVE_SKILL_WAIVER_RE.search(msgs)
+    if m:
+        res["waived"] = m.group(1)
+    return res
+
+
+def wave_skill_line(ws: Dict) -> Optional[str]:
+    if not ws.get("files"):
+        return None
+    if ws.get("waived"):
+        return f"wave skill: not updated, by the commit message: {ws['waived']}"
+    return (f"WARNING (wave skill): this change touches wave code ({', '.join(ws['files'])}) "
+            f"but not the market-wave skill. Write the rule into {WAVE_SKILL_DIR} (SKILL.md; "
+            f"reference.md for a gotcha; history.md for a day with numbers) and correct any line "
+            f"it makes stale, in this change or the next. If the skill truly needs nothing, say "
+            f"why in a commit message line \"Wave-skill: <why>\".")
+
+
 # ---------------------------------------------------------------- the window
 
 def in_window(t: datetime) -> bool:
@@ -217,7 +291,8 @@ def plan_landing(repo: str, sha: str, allow_delete: bool = False) -> Dict:
     """Read-only. Every guard for fast-forwarding live main to `sha`, and what the
     landing touches. problems == [] means it may land."""
     p: Dict = {"sha": None, "base": None, "problems": [], "added": [], "modified": [],
-               "deleted": [], "bot_files": [], "restart": "none"}
+               "deleted": [], "bot_files": [], "restart": "none",
+               "wave_skill": {"files": [], "waived": None}}
 
     def no(msg: str) -> None:
         p["problems"].append(msg)
@@ -284,6 +359,7 @@ def plan_landing(repo: str, sha: str, allow_delete: bool = False) -> Dict:
         p["restart"] = "self"
     elif touched & mods:
         p["restart"] = "python"
+    p["wave_skill"] = wave_skill_check(repo, head, full, touched)
     return p
 
 
@@ -346,6 +422,9 @@ def check(repo: str, sha: str, allow_delete: bool = False, out: Out = print) -> 
     print_plan(p, out)
     out("guards OK: it can land" + ("" if p["restart"] == "none" else
                                      f" (in the window, ET minute {WINDOW_FIRST_MIN}-{WINDOW_LAST_MIN})"))
+    ws = wave_skill_line(p["wave_skill"])
+    if ws:
+        out(ws)
     return EXIT_OK
 
 
@@ -405,6 +484,8 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
                "added": p["added"], "modified": p["modified"], "deleted": p["deleted"],
                "bot_files": p["bot_files"], "restart": p["restart"], "restart_rc": restart_rc,
                "waited_s": round(waited), "now": bool(now), "reason": reason,
+               "wave_skill": p["wave_skill"]["files"],
+               "wave_skill_waived": p["wave_skill"]["waived"],
                "problems": bad}, ship_dir)
     for m in bad:
         out(f"PROBLEM: {m}")
@@ -412,6 +493,9 @@ def land(repo: str, sha: str, *, now: bool = False, reason: str = "",
         + ("" if not bad else " -- WITH PROBLEMS, read them above"))
     if p["restart"] != "none":
         out(f"next: python kl_ship.py watch {p['sha'][:7]}")
+    ws = wave_skill_line(p["wave_skill"])
+    if ws:
+        out(ws)                                         # last, so a tail of the output keeps it
     return EXIT_OK if not bad else EXIT_FAILED
 
 

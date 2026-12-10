@@ -342,6 +342,108 @@ class LandTests(Base):
         self.assertEqual(self.repo.head() == sha, False)
 
 
+class WaveSkillTests(Base):
+    """Jack 2026-12-09: warn when a landing changes wave code but not the market-wave
+    skill. A warning only: the landing goes ahead."""
+    SKILL = ".claude/skills/market-wave/SKILL.md"
+    BOT_BASE = "import os\nimport imm_helper\n\ndef f():\n    from imm_lazy import g\n    return g\n"
+    OUTSIDE = datetime(2026, 12, 6, 23, 10, tzinfo=timezone.utc)
+
+    def check_lines(self, sha):
+        self.lines = []
+        self.assertEqual(kl_ship.check(self.repo.live, sha, out=self.out), kl_ship.EXIT_OK)
+        return list(self.lines)
+
+    def land(self, sha):
+        self.lines = []
+        clock = Clock(self.OUTSIDE)
+        rc = kl_ship.land(self.repo.live, sha, clock=clock.now, sleep=clock.sleep,
+                          restart_runner=lambda r, t, o: 0, ship_dir=self.ship, out=self.out)
+        return rc, list(self.lines)
+
+    def warned(self, lines):
+        return any(ln.startswith("WARNING (wave skill)") for ln in lines)
+
+    def test_the_name_rule(self):
+        for f, want in (("pvd_waves.py", True), ("pvd_watch_keepalive.ps1", True),
+                        ("wave_alert.py", True), ("wave_detect.py", True), ("wave_fair.py", True),
+                        ("relight_watch.py", True), ("fx_event_fair.py", True),
+                        ("crypto_event_fair.py", True), ("cpi_far_fair.py", True),
+                        ("imm_pvd_watch.py", True), ("run_pvd_scan_waves.cmd", True),
+                        ("wave_pocket.py", False), ("wave_pocket_publish.py", False),
+                        ("test_wave_alert.py", False), ("test_pvd_waves.py", False),
+                        ("rain_fair.py", False), ("tool.py", False), ("incentive_mm.py", False),
+                        ("docs/pvd_waves.py", False)):
+            self.assertEqual(kl_ship.is_wave_file(f), want, f)
+
+    def test_a_wave_tool_without_the_skill_warns_last_and_still_lands(self):
+        sha = self.repo.change({"wave_alert.py": "A = 1\n"})
+        lines = self.check_lines(sha)
+        self.assertTrue(lines[-1].startswith("WARNING (wave skill)"), lines[-1])
+        self.assertIn("wave_alert.py", lines[-1])
+        self.assertIn("Wave-skill: <why>", lines[-1])
+        rc, lines = self.land(sha)
+        self.assertEqual(rc, kl_ship.EXIT_OK)
+        self.assertEqual(self.repo.head(), sha)
+        self.assertTrue(lines[-1].startswith("WARNING (wave skill)"), lines[-1])
+        row = kl_ship.read_rows(self.ship)[-1]
+        self.assertTrue(row["ok"])
+        self.assertEqual((row["wave_skill"], row["wave_skill_waived"]), (["wave_alert.py"], None))
+
+    def test_the_skill_in_the_same_change_is_quiet(self):
+        sha = self.repo.change({"pvd_scan.py": "S = 1\n", self.SKILL: "the rule\n"})
+        self.assertFalse(any("wave skill" in ln for ln in self.check_lines(sha)))
+        rc, lines = self.land(sha)
+        self.assertEqual(rc, kl_ship.EXIT_OK)
+        self.assertFalse(any("wave skill" in ln for ln in lines))
+        self.assertEqual(kl_ship.read_rows(self.ship)[-1]["wave_skill"], [])
+
+    def test_the_skill_later_in_the_range_is_quiet(self):
+        a = self.repo.change({"wave_detect.py": "D = 1\n"})
+        b = self.repo.change({self.SKILL: "the rule\n"}, base=a)
+        self.assertTrue(self.warned(self.check_lines(a)))
+        self.assertFalse(self.warned(self.check_lines(b)))
+
+    def test_another_skill_does_not_count(self):
+        sha = self.repo.change({"crypto_event_fair.py": "C = 1\n",
+                                ".claude/skills/imm-daily-review/SKILL.md": "x\n"})
+        self.assertTrue(self.warned(self.check_lines(sha)))
+
+    def test_tests_and_other_tools_are_quiet(self):
+        sha = self.repo.change({"test_wave_alert.py": "T = 1\n", "wave_pocket.py": "P = 1\n",
+                                "rain_fair.py": "R = 1\n", "tool.py": "Z = 9\n"})
+        self.assertFalse(any("wave skill" in ln for ln in self.check_lines(sha)))
+
+    def test_the_bot_counts_from_five_lines_on_waves(self):
+        four = self.repo.change({"incentive_mm.py": self.BOT_BASE + "".join(
+            f"# wave rule {i}\n" for i in range(4)) + "X = 1\n"})
+        self.assertFalse(self.warned(self.check_lines(four)))
+        five = self.repo.change({"incentive_mm.py": self.BOT_BASE + "".join(
+            f"WAVE_NEAR_SPOT_{i} = {i}\n" for i in range(5))})
+        lines = self.check_lines(five)
+        self.assertTrue(self.warned(lines))
+        self.assertIn("incentive_mm.py (5 changed lines on waves)", lines[-1])
+
+    def test_a_wave_skill_line_quiets_it_and_is_logged(self):
+        why = "an internal date format fix, no wave behaviour changes"
+        sha = self.repo.change({"pvd_watch_keepalive.ps1": "x\n"},
+                               msg=f"keepalive: ISO dates\n\nWave-skill: {why}\n")
+        lines = self.check_lines(sha)
+        self.assertFalse(self.warned(lines))
+        self.assertEqual(lines[-1], f"wave skill: not updated, by the commit message: {why}")
+        rc, lines = self.land(sha)
+        self.assertEqual(rc, kl_ship.EXIT_OK)
+        row = kl_ship.read_rows(self.ship)[-1]
+        self.assertEqual((row["wave_skill"], row["wave_skill_waived"]),
+                         (["pvd_watch_keepalive.ps1"], why))
+
+    def test_the_warning_never_refuses_a_landing(self):
+        sha = self.repo.change({"wave_fair.py": "F = 1\n"})
+        p = kl_ship.plan_landing(self.repo.live, sha)
+        self.assertEqual(p["problems"], [])
+        self.assertEqual(p["wave_skill"]["files"], ["wave_fair.py"])
+
+
 def secrets():
     return {
         "pem": "-----BEGIN " + "RSA PRIVATE KEY-----",
