@@ -27,6 +27,13 @@ _save_persist(), so imm_state.json is only ever read.
 Reason labels (why a paying market isn't quoted):
   blocklisted / frozen        deliberate config (launcher IMM_BLOCKLIST,
                               FREEZE_SERIES) — positions ride, zero orders
+  far CPI: no fair (<why>)    a far CPI market (KXCPI / KXECONSTATCPI, release
+                              90+ days out) the bot's far path takes, with no
+                              fresh fair in cpi_far_fair.json -- its why_none
+                              or its age. Inside the release stand-aside (8 h
+                              before to 6 h after a CPI release) such a market
+                              is dropped like one past its cutoff, counted in
+                              ctx far_cpi_paused (review R-261209-05)
   not in allowlist            series outside ALLOW_* policy and off the
                               open-scan exclusion list
   excluded family (open-scan) outside the allowlist AND on the open-scan
@@ -166,6 +173,34 @@ ARCHIVE_DIR = os.environ.get("IMM_GAPS_ARCHIVE_DIR") or imm.STATUS_DIR
 DEAD_REASONS = frozenset(
     {"cutoff", "no_event_window", "closing", "program_over", "no_target",
      "trial_undated", "trial_live_source", "trial_sources_unknown", "trial_unbuffered"})
+
+# FAR CPI IS NOT THE CPI STOP (review R-261209-05; Jack 2026-12-10: "do the
+# housekeeping"). Since 12/08 (c52d9ab, a36d3b1, 934fb8e) the bot quotes a KXCPI /
+# KXECONSTATCPI market whose release is 90+ days out in its normal path while
+# cpi_far_fair.json prices it: imm.cpi_far_priced, the one exception to the
+# ".*CPI.*" block, which _blocked() reads -- so on a normal hour this scan already
+# labels those markets by their real verdict (payout floor, admission clock, a
+# screen). But the fair file is EMPTY BY DESIGN from 8 h before to 6 h after each
+# CPI release (cpi_far_fair's release stand-aside, Jack 2026-12-03), and then every
+# far market fell back to "blocklisted": priced at its full $/day as a deliberate
+# miss under Jack's 11/11 "stop quoting CPI". The 12/10 04:18 ET scan, inside the
+# 13:30Z release's window, gave the 12/09 review 19 of its 20 top misses (~$194/day
+# net, the review's count) and the ideas board its biggest STOPPED block, out of
+# events the bot had selected all day 12/09 (KXCPI-27APR: 189 of its 230 market rows
+# in the ET day's selection snapshots). Now a far-CPI-series market
+# the scan finds blocked is asked the bot's own two questions: is the far-CPI
+# exception the only block (_blocked, with cpi_far_priced answering yes for it), and
+# is it outside the bot's own 90-day line (build_meta's close-anchored cutoff,
+# CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS, as _screen reads it)? If both, it is the bot's
+# far market, not Jack's stop: inside the release stand-aside (cpi_far_fair.pause_now
+# over the file's own release list) it is dropped like a market past its cutoff -- a
+# timed stand-down, not a miss -- and counted (ctx far_cpi_paused, far_cpi_paused_pool);
+# otherwise it reads "far CPI: no fair (<why>)", the file's why_none or its age (the
+# bot fails closed: visible, never deliberate). Inside 90 days a market stays
+# "blocklisted": there Jack's stop is the rule (KXCPI-27JAN, KXECONSTATCPI-27FEB11).
+# IMM_GAPS_FAR_CPI=0 puts back the pattern alone, here and in imm_ideas.stop_facts.
+FAR_CPI = os.environ.get("IMM_GAPS_FAR_CPI", "1") != "0"
+FAR_CPI_PAUSED = "far CPI: release stand-aside"
 
 
 def _f(v) -> float:
@@ -642,6 +677,97 @@ def outside_reason(su: str, series: str) -> str:
     return "not in allowlist"
 
 
+def _far_cpi_series(series: str) -> bool:
+    f = getattr(imm, "cpi_far_series", None)
+    return bool(FAR_CPI and f is not None and f(series))
+
+
+@contextlib.contextmanager
+def _far_cpi_priced_for(ticker: str):
+    """imm.cpi_far_priced answers yes for `ticker` inside the block -- the question
+    "would the bot admit it if its far fair were there?" -- and is restored after
+    (a raise too). Any other ticker gets the bot's own answer."""
+    saved = imm.cpi_far_priced
+    imm.cpi_far_priced = lambda t, now_ts=None: t == ticker or saved(t, now_ts)
+    try:
+        yield
+    finally:
+        imm.cpi_far_priced = saved
+
+
+def far_cpi_fair_state(now_utc: datetime, path: str = "") -> dict:
+    """The far-CPI fair file as the bot reads it (imm.CPI_FAR_FILE), for the scan's
+    labels: {"pause": the release (epoch) whose stand-aside holds now_utc, from the
+    file's own release list through cpi_far_fair.pause_now (None when none, or the
+    list is unreadable); "why": why it prices nothing now -- "fair file missing",
+    its age past CPI_FAR_TTL_MIN, its why_none, else "not priced" (a current file
+    without the market). Commas become semicolons: a gap reason is a comma list."""
+    path = path or getattr(imm, "CPI_FAR_FILE", "")
+    js = load_json(path) if path else {}
+    if not js:
+        return {"pause": None, "why": "fair file missing"}
+    rel = []
+    for s in js.get("releases") or []:
+        d = imm.parse_iso_utc(str(s or ""))
+        if d is not None:
+            rel.append(d.timestamp())
+    try:
+        import cpi_far_fair
+        pause = cpi_far_fair.pause_now(now_utc.timestamp(), rel)
+    except Exception:  # noqa: BLE001 -- unknown: the label, never a drop
+        pause = None
+    gen = imm.parse_iso_utc(str(js.get("generated_at") or ""))
+    ttl_min = float(getattr(imm, "CPI_FAR_TTL_MIN", 90))
+    if gen is None:
+        why = "fair file undated"
+    elif (now_utc - gen).total_seconds() > ttl_min * 60:
+        why = f"fair file {(now_utc - gen).total_seconds() / 60:.0f} min old"
+    else:
+        why = str(js.get("why_none") or "") or "not priced"
+    return {"pause": pause, "why": why.replace(",", ";")[:100]}
+
+
+def far_cpi_verdict(bot, t: str, meta, now_utc: datetime, fair: dict):
+    """For a market the scan found blocked: None when the block stands -- not a
+    far-CPI series market, no meta (no market details), another block holds it,
+    or inside the bot's own 90-day line, where Jack's CPI stop is the rule;
+    FAR_CPI_PAUSED when the far path takes it and the release stand-aside holds
+    now; else "far CPI: no fair (<why>)". `fair`: far_cpi_fair_state's answer."""
+    if not _far_cpi_series(imm.series_of(t)) or meta is None or meta.cutoff is None:
+        return None
+    # the bot's cutoff screen (_screen): out from the cutoff less its buffer
+    if now_utc >= meta.cutoff - timedelta(minutes=imm.CUTOFF_SCREEN_BUFFER_MIN):
+        return None
+    with _far_cpi_priced_for(t):
+        if bot._blocked(t):
+            return None
+    if fair.get("pause") is not None:
+        return FAR_CPI_PAUSED
+    return f"far CPI: no fair ({fair.get('why') or 'not priced'})"
+
+
+def apply_far_cpi(bot, rows, now_utc: datetime, fair=None) -> dict:
+    """The far-CPI verdict on every "blocklisted" row of a far-CPI series (rows as
+    classify_and_estimate keeps them, meta built): FAR_CPI_PAUSED -> "dead" (dropped
+    with the cutoffs), "far CPI: no fair (...)" -> that reason, None -> unchanged.
+    The fair file is read once, and only when such a row exists. Returns what the
+    release stand-aside dropped: {"markets", "pool"} (pool $/day)."""
+    out = {"markets": 0, "pool": 0.0}
+    for r in rows:
+        if r["reason"] != "blocklisted" or not _far_cpi_series(r["series"]):
+            continue
+        if fair is None:
+            fair = far_cpi_fair_state(now_utc)
+        v = far_cpi_verdict(bot, r["ticker"], r["meta"], now_utc, fair)
+        if v == FAR_CPI_PAUSED:
+            r["reason"] = "dead"                 # a timed stand-down, like a cutoff
+            out["markets"] += 1
+            out["pool"] += _f(r.get("pool"))
+        elif v is not None:
+            r["reason"] = v
+    return out
+
+
 def classify_and_estimate(client, bot, now_utc: datetime, archive_source: str = "scan"):
     """Returns (event_rows, ctx). Walks every live-program market the bot is
     not currently quoting, classifies why, and estimates what the bot's
@@ -748,6 +874,9 @@ def classify_and_estimate(client, bot, now_utc: datetime, archive_source: str = 
                 r["reason"] = "dead"
             else:
                 r["meta"] = build_meta(bot, r["ticker"], r["info"], m, now_utc)
+
+    # far CPI (FAR_CPI, review R-261209-05): the bot's far market, not Jack's stop
+    far_paused = apply_far_cpi(bot, other_rows, now_utc)
 
     rows = [r for r in rows if r["reason"] != "dead"]
 
@@ -898,6 +1027,9 @@ def classify_and_estimate(client, bot, now_utc: datetime, archive_source: str = 
         "batch_error": batch["error"] or "",
         "est_missed_total": sum(r["est"] for r in rows if r["est"] is not None),
         "unest_pool": sum(r["pool"] for r in rows if r["est"] is None),
+        # far CPI markets dropped in the release stand-aside (FAR_CPI): not misses
+        "far_cpi_paused": far_paused["markets"],
+        "far_cpi_paused_pool": round(far_paused["pool"], 2),
         "reward_today": _f(status.get("reward_est_today")),
         "updated_at": status.get("updated_at", "?"),
         "heartbeat_stale": True,

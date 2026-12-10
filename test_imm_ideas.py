@@ -877,6 +877,33 @@ class TestStops(unittest.TestCase):
         self.assertTrue(facts["KXFROZE"]["line"].startswith("frozen in the bot"))
         self.assertEqual(meta, {"patterns": 1, "commits": 4, "hand_cuts": 0, "errors": [], "stopped": 3})
 
+    def test_the_verdict_before_the_pattern(self):
+        # R-261209-05 (Jack 2026-12-10: "do the housekeeping"): a far KXCPI market the bot
+        # quotes off cpi_far_fair.json read STOPPED under the pattern's word "CPI"
+        why = {"KXCPI": "under payout floor, screened: extreme_mid", "KXCPIYOY": "blocklisted",
+               "KXECONSTATCPI": "far CPI: no fair (fair file 120 min old)", "KXCPICORE": ""}
+        stop = 'Jack 2026-11-11: "stop quoting CPI" (4a2d4eb, 2026-11-10)'
+
+        def run(env):
+            with mock.patch.object(ii, "bot_block_patterns", return_value=(["(?!.*PARTYCOMBO$).*CPI.*"], None)), \
+                    mock.patch.object(ii, "git_subjects", return_value=(COMMITS, None)), \
+                    mock.patch.object(ii, "bot_rejections", return_value=({}, None)), \
+                    mock.patch.object(ii, "bot_hand_cuts", return_value=([], None)), \
+                    mock.patch.dict(os.environ, env):
+                return ii.stop_facts(why)
+        facts, meta = run({"IMM_GAPS_FAR_CPI": "1"})
+        for s in ("KXCPI", "KXECONSTATCPI"):                   # the bot let them past the pattern
+            self.assertEqual((facts[s]["line"], facts[s]["pattern"], facts[s]["blocked"]), (None, None, None), s)
+        self.assertEqual(facts["KXCPIYOY"]["line"], "blocked in the bot (pattern (?!.*PARTYCOMBO$).*CPI.*); " + stop)
+        # no verdict (the not-enrolled scan, the plan checks): the pattern still speaks
+        self.assertEqual(facts["KXCPICORE"]["pattern"], "(?!.*PARTYCOMBO$).*CPI.*")
+        self.assertEqual(facts["KXCPICORE"]["line"], stop)
+        self.assertEqual(meta["stopped"], 2)
+        facts, meta = run({"IMM_GAPS_FAR_CPI": "0"})            # the kill switch: the pattern alone
+        self.assertEqual(facts["KXCPI"]["line"], stop)
+        self.assertEqual(facts["KXECONSTATCPI"]["line"], stop)
+        self.assertEqual(meta["stopped"], 4)
+
 
 class TestMemberSizes(unittest.TestCase):
     """THE NIGHTS FIXES (2026-12-09): each member on its own nights, every night re-priced to

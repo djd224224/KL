@@ -152,6 +152,9 @@ Reason classes:
 | capacity | the cap or budget |
 | economics | under payout floor, under rate floor, zero est yield, admission clock, no-new |
 | market screen | screened: extreme_mid, one_sided, ... |
+| other | far CPI: no fair (why) -- a far KXCPI / KXECONSTATCPI market the bot's far path takes, with no fresh fair in cpi_far_fair.json: the bot failing closed, not Jack's stop |
+
+Far CPI (R-261209-05): a KXCPI / KXECONSTATCPI market whose release is 90+ days out is quoted in the bot's normal path off cpi_far_fair.json. Inside a CPI release's stand-aside (8 h before to 6 h after) the gap scan drops those markets like a cutoff (ctx `far_cpi_paused`): they are not misses. A "blocklisted" CPI row is a market inside the bot's 90-day line, under Jack's 11/11 stop. `IMM_GAPS_FAR_CPI=0` puts back the pattern alone.
 
 Known biases (all point the same way, so treat raw estimates as upper bounds):
 
