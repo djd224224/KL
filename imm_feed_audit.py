@@ -304,12 +304,17 @@ def render(a: dict) -> list:
 
 
 def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
-                    save_state=True):
+                    save_state=True, found=None):
     """(action_lines, info_lines) for the sweeper task's email machinery:
     action = findings NEW since the saved state (needs Jack), info = one-line
     current state for the 7:20 combined email. State stores the CURRENT sets,
     so fixes drop out and regressions re-ping; a --dry caller passes
-    save_state=False so it doesn't consume the new-ness edge."""
+    save_state=False so it doesn't consume the new-ness edge.
+
+    `found` (a dict, 2026-12-09) gets the NEW findings themselves --
+    "unearnable" and "absent" series, "families" as (series, $/day) -- for
+    the email's subject: it counted the action LINES ("audit 7 new" for four
+    findings) and named none."""
     a = run_audit(client=client, progs=progs)
     try:
         with open(state_path, encoding="utf-8") as f:
@@ -324,6 +329,9 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
     new_fams = sorted(set(over) - set(st.get("not_allowed", [])),
                       key=lambda s: -over[s])
 
+    if isinstance(found, dict):
+        found.update(unearnable=list(new_unearn), absent=list(new_absent),
+                     families=[(s, over[s]) for s in new_fams])
     act = []
     if new_unearn:
         act.append(f"!! FEED AUDIT — UNEARNABLE series: {', '.join(new_unearn)}. "

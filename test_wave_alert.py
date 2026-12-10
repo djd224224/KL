@@ -568,6 +568,31 @@ class HtmlPartTests(unittest.TestCase):
         self.assertFalse(os.path.exists(seen[0][4]))                    # the page file is gone
         self.assertEqual(len(seen[2]), 4)                               # no page: subject + body only
 
+    def test_the_mailer_never_mails_a_flag_as_its_subject(self):
+        # 12/06 22:27Z: "send_alert_email.py --help" emailed a "--help" subject, no body
+        import io
+        import os
+        import sys
+        from unittest import mock
+        import send_alert_email as sae
+        env = {"ALERT_EMAIL_FROM": "a@example.com", "ALERT_EMAIL_PASSWORD": "x"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(sae.smtplib, "SMTP_SSL") as smtp, \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            for argv in (["send_alert_email.py", "--help"], ["send_alert_email.py", "-h"]):
+                with mock.patch.object(sys, "argv", argv):
+                    sae.main()
+            self.assertIn("usage: send_alert_email.py SUBJECT", out.getvalue())
+            for argv in (["send_alert_email.py", "--subject", "x"], ["send_alert_email.py"]):
+                with mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as cm:
+                    sae.main()
+                self.assertIn("usage:", str(cm.exception.code))
+            smtp.assert_not_called()
+            # a subject that only starts with a dash still sends
+            with mock.patch.object(sys, "argv", ["send_alert_email.py", "-$4.18 saved", "b"]):
+                sae.main()
+            self.assertEqual(smtp.call_count, 1)
+
     def test_the_mailer_sends_plain_or_plain_and_html(self):
         import send_alert_email as sae
         m = sae.build("s", "plain body")

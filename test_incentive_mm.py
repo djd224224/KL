@@ -46430,6 +46430,64 @@ class TestFasterFastCancel(unittest.TestCase):
         self.assertEqual(_WS_TICK_CODE_DEFAULT, 0.25)
 
 
+class TestAlertSubjects(unittest.TestCase):
+    """ALERT SUBJECTS SAY WHAT HAPPENED (Jack 2026-12-09: "go through my email
+    alerts and find any that arent formatted clearly and fix it"): 60 "IMM
+    shutdown alert"s a week read the same whether the bot restarted with its
+    book or stopped and cancelled it; "IMM failsafe alert" said nothing of the
+    cancel-all inside."""
+
+    def _alerter(self, live=True):
+        a = imm.Alerter("IMM", live=live)
+        a.enabled = True
+        sent = []
+        a.send_message = lambda body, subject="", html=None: sent.append((subject, body)) or True
+        return a, sent
+
+    def test_the_subject_carries_the_alert(self):
+        a, sent = self._alerter()
+        a.alert("failsafe", "4 consecutive cycle errors (last: RuntimeError('1 cancel(s) "
+                            "failed')); cancelled all", key="f", now_ts=1000.0)
+        self.assertEqual(sent, [("IMM failsafe alert: 4 consecutive cycle errors (last: "
+                                 "RuntimeError('1 cancel(s) failed')); cancelled all",
+                                 "[IMM LIVE] failsafe: 4 consecutive cycle errors (last: "
+                                 "RuntimeError('1 cancel(s) failed')); cancelled all")])
+
+    def test_a_given_subject_and_body_replace_the_message_in_the_email_only(self):
+        a, sent = self._alerter()
+        with mock.patch.object(imm, "log") as lg:
+            a.alert("shutdown", "bot stopped (run ab12); resting orders handed over to the "
+                                "relaunch (4555 kept)", key="shutdown", now_ts=1000.0,
+                    subject="restart, 4,555 resting orders handed to the relaunch",
+                    body="line one\nline two")
+        self.assertEqual(sent, [("IMM shutdown alert: restart, 4,555 resting orders handed to "
+                                 "the relaunch", "[IMM LIVE] shutdown: line one\nline two")])
+        self.assertIn("handed over to the relaunch (4555 kept)", lg.call_args[0][0])
+        # the old subject stays its first words: mail filters and the review keep matching
+        self.assertTrue(sent[0][0].startswith("IMM shutdown alert"))
+
+    def test_a_long_alert_is_cut_at_a_word_and_a_dry_run_says_so(self):
+        a, sent = self._alerter(live=False)
+        a.alert("wave_breaker", "KXGOOD BIDs tying up 90c+ hit in KXGOOD-99DEC31-A (300 @ 96c) "
+                                "then KXGOOD-99DEC31-B (300 @ 94c), 55s apart -> holding those "
+                                "bids across KXGOOD 15 min: 0 order(s)", now_ts=1000.0)
+        subject = sent[0][0]
+        self.assertTrue(subject.startswith("IMM wave_breaker alert (DRY): KXGOOD BIDs tying up"))
+        self.assertTrue(subject.endswith("..."), subject)
+        head = subject.split(": ", 1)[1]
+        self.assertLessEqual(len(head), imm.ALERT_SUBJECT_CHARS)
+        self.assertTrue(("KXGOOD BIDs tying up 90c+ hit in KXGOOD-99DEC31-A (300 @ 96c) then "
+                         "KXGOOD-99DEC31-B (300 @ 94c), 55s apart -> holding those bids "
+                         "across KXGOOD 15 min").startswith(head[:-3]))
+        self.assertNotIn("\n", subject)
+
+    def test_the_dedupe_still_holds_a_repeat(self):
+        a, sent = self._alerter()
+        a.alert("rate_limit", "one", key="rate_limit", now_ts=1000.0)
+        a.alert("rate_limit", "two", key="rate_limit", now_ts=1060.0)
+        self.assertEqual(len(sent), 1)
+
+
 class TestRateLimitWatch(unittest.TestCase):
     """Jack 2026-10-17: "Raise to 24/s ... Email alert me if rate limit
     rejections occur" -- any 429 rejection, ours or the crypto bots', sends an
@@ -46438,9 +46496,12 @@ class TestRateLimitWatch(unittest.TestCase):
     def setUp(self):
         _clean_persist()
         self.bot = IncentiveMarketMaker(client=FakeClient(), live=False)
-        self.alerts = []
-        self.bot.alerter.alert = lambda cat, msg, key="", urgent=True, now_ts=None: \
+        self.alerts, self.mails = [], []
+
+        def alert(cat, msg, key="", urgent=True, now_ts=None, subject="", body=""):
             self.alerts.append((cat, msg, key, urgent))
+            self.mails.append((subject, body))
+        self.bot.alerter.alert = alert
         self.tmp = tempfile.mkdtemp()
         self.log = os.path.join(self.tmp, "bnb-max-2026-10-01.log")
         with open(self.log, "w", encoding="utf-8") as f:
@@ -46516,9 +46577,49 @@ class TestRateLimitWatch(unittest.TestCase):
                     "HttpError(429 Too Many Requests)\n")
         self._look(200)
         msg = self.alerts[0][1]
-        self.assertIn("bnb-max-2026-10-01: 1 rejected (e.g. 2026-10-22 13:40:45Z [DOGE yr] "
-                      "! cancel failed", msg)
+        # the example is the order alone (2026-12-09): no timestamp, tag or 429 text
+        self.assertIn("bnb-max-2026-10-01: 1 rejected (e.g. cancel failed 0b1c-77)", msg)
         self.assertNotIn("balance read", msg)
+
+    def test_the_email_is_one_line_a_bot_under_a_counting_subject(self):
+        # Jack 2026-12-09: "go through my email alerts and find any that arent
+        # formatted clearly and fix it" -- the 12/06 email was one paragraph
+        # repeating Kalshi's 429 JSON for each of 9 bots, under "IMM rate_limit alert"
+        self._look(0)
+        self.counter.update(writes=8, last="POST /trade-api/v2/portfolio/events/orders")
+        with open(self.log, "a", encoding="utf-8") as f:
+            for i in range(4):
+                f.write('2026-12-06 22:18:41Z [HYPE-MAX] ! place rejected (HttpError(429 Too Many '
+                        'Requests): {"error":{"code":"too_many_requests","message":"too many '
+                        'requests"}}): KXHYPEMAXMON-HYPE-26DEC31-8000 ASK 8x @ 32c (as no buy 68c)\n')
+        self._look(200)
+        subject, body = self.mails[0]
+        self.assertEqual(subject, "Kalshi rejected 12 order write(s) in 2 min -- this bot 8, "
+                                  "1 other bot(s) 4")
+        lines = body.splitlines()
+        self.assertEqual(lines[0], "Kalshi rejected 12 order write(s) with 429 Too Many Requests "
+                                   "in the last 2 min, by bot (rejected, then an example):")
+        bot = f"{os.path.basename(self.tmp)}/bnb-max-2026-10-01"
+        self.assertIn(f"  {bot}     4  e.g. place rejected: KXHYPEMAXMON-HYPE-26DEC31-8000 ASK 8x "
+                      f"@ 32c (as no buy 68c)", lines)
+        self.assertTrue(any(ln.startswith("  this bot  ") and "   8  last POST" in ln
+                            for ln in lines), lines)
+        self.assertNotIn("too_many_requests", body)
+        self.assertNotIn("22:18:41Z", body)
+        self.assertTrue(lines[-1].startswith("This bot paces its writes at"))
+
+    def test_rate_limit_example_keeps_the_order_alone(self):
+        ex = imm.rate_limit_example
+        self.assertEqual(ex('2026-12-06 22:18:41Z [ZEC-MIN] ! place rejected (HttpError(429 Too '
+                            'Many Requests): {"error":{"code":"too_many_requests"}}): '
+                            'KXZECMINMON-ZEC-26DEC31-67000 ASK 8x @ 64c (as no buy 36c)'),
+                         "place rejected: KXZECMINMON-ZEC-26DEC31-67000 ASK 8x @ 64c (as no buy 36c)")
+        self.assertEqual(ex("! amend failed KXETHD-26OCT23 BID -> 2x @ 41c: "
+                            "HttpError(429 Too Many Requests)"),
+                         "amend failed KXETHD-26OCT23 BID -> 2x @ 41c")
+        self.assertEqual(ex("! budget order rejected (HttpError(429 Too Many Requests))"),
+                         "budget order rejected")
+        self.assertEqual(ex(""), "")
 
     def test_which_429_lines_are_reads(self):
         reads = ("! shard balance read failed (HttpError(429 Too Many Requests)); cash guard skipped",

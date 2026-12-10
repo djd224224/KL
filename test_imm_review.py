@@ -3624,6 +3624,29 @@ class EmailTests(Base):
                          (False, "kalshi.com", "Kalshi", True, True, True))
         self.assertNotIn("no-reply@", json.dumps(r2))
 
+    def test_the_bots_alerts_group_by_kind_whatever_their_subject_says(self):
+        # 2026-12-09: the bot's alert subjects carry what happened after "IMM <kind> alert"
+        s, e = rv.et_bounds(DAY)
+        h, now = self.H, e + 4.5 * self.H
+        rows = ([_box(s + 8 * h, "IMM shutdown alert"),
+                 _box(s + 9 * h, "IMM shutdown alert: restart, 4,555 resting orders handed to the relaunch"),
+                 _box(s + 10 * h, "IMM shutdown alert: bot STOPPED, its resting orders cancelled"),
+                 _box(s + 11 * h, "IMM rate_limit alert: Kalshi rejected 12 order write(s) in 2 min -- "
+                                  "this bot 8, 1 other bot(s) 4"),
+                 _box(s + 12 * h, "IMM rate_limit alert: Kalshi rejected 3 order write(s) in 2 min -- "
+                                  "this bot 3"),
+                 _box(s + 13 * h, "IMM failsafe alert: 4 consecutive cycle errors (last: "
+                                  "RuntimeError('1 cancel(s) failed')); cancelled all"),
+                 _box(s + 14 * h, "IMM-B failsafe alert (DRY): 4 consecutive cycle errors")])
+        em = rv.sec_email(DAY, {}, fetch=self.fetch(rows), now=now)
+        by = {b["key"]: b for b in em["box"]}
+        self.assertEqual(set(by), {"bot-shutdown", "bot-alert-rate_limit", "bot-alert-failsafe"})
+        self.assertEqual((by["bot-shutdown"]["n"], by["bot-shutdown"]["distinct"]), (3, 3))
+        self.assertEqual(by["bot-alert-rate_limit"]["n"], 2)
+        self.assertEqual(by["bot-alert-failsafe"]["n"], 2)
+        # a report, as the bare subjects were: "failed" in the subject flags nothing
+        self.assertEqual({(b["who"], b["sev"], b["open"]) for b in by.values()}, {("fyi", None, False)})
+
     def test_the_boxs_alerts_are_judged_by_the_state_behind_them(self):
         s, e = rv.et_bounds(DAY)
         h, now = self.H, e + 4.5 * self.H

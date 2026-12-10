@@ -809,7 +809,7 @@ class TestMainSurvivesOneFailedStep(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         feed = types.ModuleType("imm_feed_audit")
-        feed.delta_for_email = lambda client=None, save_state=True: ([], [])
+        feed.delta_for_email = lambda client=None, save_state=True, found=None: ([], [])
         self.err = io.StringIO()
         for p in (mock.patch.dict(sys.modules, {"imm_feed_audit": feed}),
                   mock.patch("sys.stderr", self.err)):
@@ -828,6 +828,41 @@ class TestMainSurvivesOneFailedStep(unittest.TestCase):
     def _ov_bytes(self):
         with open(self.ov, "rb") as f:
             return f.read()
+
+    def test_the_action_email_subject_names_what_needs_you(self):
+        # Jack 2026-12-09: "go through my email alerts and find any that arent
+        # formatted clearly and fix it" -- 12/09 21:46Z read "IMM overrides ACTION:
+        # calls 0+/0?, releases 0+/0?, broadcast 0+/0?, audit 7 new" for 4 findings
+        feed = sys.modules["imm_feed_audit"]
+
+        def delta(client=None, save_state=True, found=None):
+            found.update(unearnable=[], absent=["KXCHISNOWM"],
+                         families=[("KXENDORSEAOCSEN", 351.0), ("KXSTEAMTOPSELLER", 347.0),
+                                   ("KXGFBESTMABANK", 320.4)])
+            return (["FEED AUDIT — enrolled family's programs LEFT the feed: KXCHISNOWM.", "",
+                     "FEED AUDIT — new paying families NOT in the allowlist:",
+                     "  KXENDORSEAOCSEN $351/day pool", "  KXSTEAMTOPSELLER $347/day pool",
+                     "  KXGFBESTMABANK $320/day pool", ""], [])
+        feed.delta_for_email = delta
+        rc, last = self._run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.mails), 1)
+        self.assertEqual(self.mails[0][0],
+                         "IMM overrides ACTION: 1 enrolled family left the feed: KXCHISNOWM; "
+                         "3 new paying families not enrolled: KXENDORSEAOCSEN $351/day, "
+                         "KXSTEAMTOPSELLER $347/day, KXGFBESTMABANK $320/day")
+        # the morning email's tallies count the findings, not the lines
+        self.assertTrue(last["tallies"].endswith(", audit 4 new"), last["tallies"])
+
+    def test_action_subject_words(self):
+        self.assertEqual(ieo.action_subject(), "")
+        self.assertEqual(
+            ieo.action_subject(read_err="x", unresolved=["KXA-1", "KXB-1", "KXC-1", "KXD-1"],
+                               elec=[("KXNYSENMAJ", "KXNYSENMAJ-27FEB01-JBAI")],
+                               found={"families": [("KXONE", 300.0)]}),
+            "the overrides file will not read; 4 earnings call(s) with no date: KXA-1, KXB-1, "
+            "KXC-1 +1 more; 1 election series need a voting day: KXNYSENMAJ; 1 new paying "
+            "family not enrolled: KXONE $300/day")
 
     def test_a_clean_run_exits_0(self):
         rc, last = self._run()
