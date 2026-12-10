@@ -1,0 +1,11 @@
+' THE FOOT TRAFFIC LONGSHOT TRIAL's lister with NO console flash (task "KL ca-ft-trial",
+' every 15 min until 2026-12-16 01:00 local). ca_ft_trial.py --write rewrites
+' run-logs\incentive-mm\ca_cheap_trial.json: one 1-2c rung on the longshot side of each Carbon
+' Arc foot traffic market the bot sits out (mid outside 5-90c), at most $50 a market, this
+' program period only; the bot hot-loads it. From 2026-12-16 05:00Z the list is empty.
+' Added 2026-12-10 (Jack: "1-2c only", to "Build it at up to 5c, $50 a market, with the $300
+' trial stop?").
+' Remove: Unregister-ScheduledTask -TaskName 'KL ca-ft-trial' -Confirm:$false
+Dim sh
+Set sh = CreateObject("WScript.Shell")
+sh.Run "cmd.exe /c ""set PYTHONPATH=C:\Users\jackd\AppData\Roaming\Python\Python312\site-packages&& """"C:\Users\jackd\AppData\Local\Programs\Python\Python312\python.exe"""" """"C:\Users\jackd\Documents\KL\ca_ft_trial.py"""" --write >> """"C:\Users\jackd\Documents\KL\run-logs\ca-ft-trial\lister-task.log"""" 2>&1""", 0, True

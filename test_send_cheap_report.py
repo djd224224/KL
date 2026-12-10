@@ -311,6 +311,87 @@ class TestHtmlEmail(_Live):
         self.assertEqual(sent, [None])
 
 
+class TestTrialEmail(_Live):
+    """--trial: THE FOOT TRAFFIC LONGSHOT TRIAL's email (Jack 2026-12-10: "1-2c only",
+    to "Build it at up to 5c, $50 a market, with the $300 trial stop?") -- the same
+    email over the trial's own list, list history, store and sent-marker."""
+
+    def setUp(self):
+        super().setUp()
+        d = self.dir
+        trial = {D44: {"side": "no", "px": 2, "size": 2500, "stop": "2026-12-06T05:00:00Z"}}
+        with open(os.path.join(d, imm.CA_TRIAL_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"markets": trial}, fh)
+        self.thist = os.path.join(d, "trial_history.jsonl")
+        with open(self.thist, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": "2026-11-25T00:00:00Z", "markets": trial}) + "\n")
+        self.tstore = os.path.join(d, "ca_trial_report.json")
+        for p in (mock.patch.object(rep, "TRIAL_STORE", self.tstore),
+                  mock.patch.object(rep, "TRIAL_HISTORY", self.thist),
+                  mock.patch.dict(rep.TRIAL, {"on": False})):
+            p.start()
+            self.patches.append(p)
+
+    def test_its_own_list_words_and_stop(self):
+        rep.TRIAL["on"] = True
+        with mock.patch.object(rep, "STORE", self.tstore), mock.patch.object(rep, "HISTORY", self.thist):
+            c = rep.build(self.DAY, self.NOW)
+            text, subj, page = rep.render(c), rep.subject(c), rep.render_html(c, self.NOW)
+        self.assertTrue(subj.startswith("Foot traffic longshot trial, Sat Nov 28: "), subj)
+        self.assertIn("modelled rewards on 1 foot traffic trial markets", text)
+        self.assertNotIn(GATT, text)                       # the cheap-side books are not the trial's
+        self.assertNotIn(E45, text)
+        self.assertIsNone(c["disc_line"])                  # no new-series section
+        self.assertIn("The trial stop: the trial's fills hold $2.00 at cost; the bot stops every "
+                      "trial rung at $300.", text)
+        self.assertIn("run-logs/incentive-mm/ca_cheap_trial.json", text)
+        self.assertIn("(the trial lists this period only; from 12/16 05:00Z its list is empty).", text)
+        self.assertIn("the trial lists this period only (its list is empty from 12/16 05:00Z).", page)
+        self.assertIn("Foot traffic longshot trial: Sat Nov 28 (ET)", page)
+        self.assertIn("The trial stop: the trial", page)
+        text.encode("ascii")
+        subj.encode("ascii")
+        with mock.patch.object(imm, "CA_TRIAL_STOP_USD", 2.0):
+            self.assertTrue(rep.trial_stop_words(c).endswith("-- REACHED, no trial rung rests."))
+        with mock.patch.object(imm, "CA_TRIAL_STOP_USD", 0.0):
+            self.assertIn("is off", rep.trial_stop_words(c))
+        # the plain email says none of it
+        rep.TRIAL["on"] = False
+        c = rep.build(self.DAY, self.NOW)
+        self.assertNotIn("trial", rep.render(c))
+        self.assertIn("(the hourly re-scan lists the next periods).", rep.render(c))
+        self.assertIn("the hourly re-scan lists each market's next period.", rep.render_html(c, self.NOW))
+        self.assertTrue(rep.subject(c).startswith("Cheap-side books, "))
+
+    def test_main_sends_under_its_own_tag_store_and_marker(self):
+        sent = []
+
+        class FakeAlerter:
+            enabled = True
+
+            def __init__(self, tag, *a, **k):
+                self.tag = tag
+
+            def send_message(self, body, subject="", html=None):
+                sent.append((self.tag, subject))
+                return True
+
+        with open(rep.STORE, encoding="utf-8") as fh:
+            cheap_store = fh.read()
+        with mock.patch.object(rep.slr, "low_priority", lambda: None), \
+                mock.patch.object(imm, "Alerter", FakeAlerter):
+            self.assertEqual(rep.main(["--trial"]), 0)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "IMM-CA-TRIAL")
+        self.assertTrue(sent[0][1].startswith("Foot traffic longshot trial, "), sent[0][1])
+        today = datetime.now(timezone.utc).astimezone(imm.ET).date()
+        self.assertTrue(os.path.exists(os.path.join(self.dir, f"imm_ca_trial_report_sent_{today}.marker")))
+        self.assertFalse(os.path.exists(os.path.join(self.dir, f"imm_cheap_report_sent_{today}.marker")))
+        self.assertTrue(os.path.exists(self.tstore))
+        with open(os.path.join(self.dir, "cheap_report.json"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), cheap_store)       # the cheap-side store untouched
+
+
 class TestWatchOnChanges(_Live):
     """Jack 2026-11-29: "Yes, only on changes" -- WATCH fires on what changed
     since the last email (a fill; a market that rested then and rests nothing

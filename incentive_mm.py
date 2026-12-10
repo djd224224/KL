@@ -13111,6 +13111,31 @@ CHEAP_NEAR_CAP_FRAC = _env_float("IMM_CHEAP_NEAR_CAP_FRAC", 0.5)
 CHEAP_UNWIND_AT_MARKET = frozenset(
     e.strip() for e in os.environ.get("IMM_CHEAP_UNWIND_AT_MARKET", "KXFRENCHPRES-27").split(",")
     if e.strip())
+# THE FOOT TRAFFIC LONGSHOT TRIAL (Jack 2026-12-10: "1-2c only", to "Build it
+# at up to 5c, $50 a market, with the $300 trial stop?"). The 12/09 band study:
+# 76 Carbon Arc foot traffic markets sat out as extreme_mid (mid outside
+# 5-90c) on $1,494/day of programs; a 1-2c cheap-side rung on 60 of them
+# modelled ~$249/day, and November's sweeps in those hours put break-even at
+# ~5% of the pool (the model: ~30%; MODELLED both). One program period (to
+# 12/16 05:00Z), 1-2c only, $50 a market. Its own list, CA_TRIAL_FILE
+# (written every 15 min by ca_ft_trial.py; the cheap-side list's entry shape),
+# so cheap_scan's hourly rewrite and its email never touch it. Each market
+# rests the cheap-side book's ONE rung (cheap_side_quote; the $100 stop, the
+# at-cap and near-cap unwinds, as any cheap book). The loader takes only a
+# whole-cent px 1..CHEAP_PX_MAX (no sub-penny), size x px <= CA_TRIAL_MAX_USD,
+# and a Carbon Arc series of a CA_TRIAL_CATS category; a ticker on the wave
+# list or the cheap-side list keeps that entry. THE TRIAL STOP: once the bot's
+# own positions on the trial's listed markets cost CA_TRIAL_STOP_USD or more
+# (cheap_exposure: contracts x their average cost), no trial rung rests;
+# unwinds still do. IMM_CA_CHEAP_TRIAL=off ignores the file (dry: logs the
+# rungs, rests nothing); IMM_CA_TRIAL_STOP_USD=0 runs with no trial stop.
+CA_TRIAL_FILE = "ca_cheap_trial.json"           # in STATUS_DIR
+CA_TRIAL_MODE = os.environ.get("IMM_CA_CHEAP_TRIAL", "on").strip().lower()
+CA_TRIAL_MAX_USD = _env_float("IMM_CA_TRIAL_MAX_USD", 50.0)       # size x px a market
+CA_TRIAL_STOP_USD = _env_float("IMM_CA_TRIAL_STOP_USD", 300.0)    # held at cost, all trial markets
+CA_TRIAL_CATS = frozenset(
+    c.strip().lower() for c in os.environ.get("IMM_CA_TRIAL_CATS", "foot traffic").split(",")
+    if c.strip())
 
 
 def cheap_unwind_at_market(ticker: str) -> bool:
@@ -13121,6 +13146,22 @@ def cheap_unwind_at_market(ticker: str) -> bool:
 
 def cheap_path() -> str:
     return os.path.join(STATUS_DIR, CHEAP_FILE)
+
+
+def ca_trial_path() -> str:
+    return os.path.join(STATUS_DIR, CA_TRIAL_FILE)
+
+
+def ca_trial_held_usd(pos: Dict[str, float], avg: Dict[str, float]) -> float:
+    """THE TRIAL STOP's measure: $ the bot's own positions on the foot traffic
+    trial's listed markets cost (cheap_exposure on each entry's side; a market
+    past its stop still counts while it is on the list)."""
+    tot = 0.0
+    for t, e in PVD_MARKETS.items():
+        if e.get("trial") and e.get("cheap"):
+            c = e["cheap"]
+            tot += cheap_exposure(c["side"], float(pos.get(t, 0.0) or 0.0), avg.get(t), c["px"])
+    return tot
 
 
 def cheap_entry(ticker: str, now_utc: Optional[datetime] = None) -> Optional[dict]:
@@ -13157,17 +13198,21 @@ def forced_market(ticker: str, event_ticker: str,
     return event_ticker in FORCE_EVENTS or cheap_entry(ticker, now_utc) is not None
 
 
-def load_cheap_entries(mtime: float) -> Dict[str, dict]:
+def load_cheap_entries(mtime: float, trial: bool = False) -> Dict[str, dict]:
     """CHEAP_FILE's markets as list entries (the PVD entry shape, "cheap" set);
-    a malformed or out-of-bounds market is skipped and logged."""
+    a malformed or out-of-bounds market is skipped and logged. With `trial`,
+    CA_TRIAL_FILE's instead (THE FOOT TRAFFIC LONGSHOT TRIAL): each entry also
+    "trial", and only a whole-cent px, size x px <= CA_TRIAL_MAX_USD and a
+    CA_TRIAL_CATS series pass."""
     out: Dict[str, dict] = {}
-    if mtime < 0 or CHEAP_MODE == "off":
+    if mtime < 0 or CHEAP_MODE == "off" or (trial and CA_TRIAL_MODE == "off"):
         return out
+    what = "foot traffic trial" if trial else "cheap-side book"
     try:
-        with open(cheap_path(), encoding="utf-8") as f:
+        with open(ca_trial_path() if trial else cheap_path(), encoding="utf-8") as f:
             data = json.load(f) or {}
     except (OSError, ValueError) as e:
-        log(f"[IMM] ! cheap-side book file unreadable: {e}")
+        log(f"[IMM] ! {what} file unreadable: {e}")
         return out
     default_stop = parse_iso_utc(str(data.get("stop") or ""))
     bad: List[str] = []
@@ -13187,6 +13232,11 @@ def load_cheap_entries(mtime: float) -> Dict[str, dict]:
             bad.append(f"{t} (side {side or '-'}, px {raw.get('px')}, size {size}, "
                        f"stop {raw.get('stop')})")
             continue
+        if trial and (px < 1 or size * px / 100.0 > CA_TRIAL_MAX_USD + 1e-9
+                      or (ca_category(series_of(t)) or "") not in CA_TRIAL_CATS):
+            bad.append(f"{t} (trial: px {raw.get('px')}, size {size}, "
+                       f"category {ca_category(series_of(t)) or '-'})")
+            continue
         if series_of(t) in ENS_SERIES:
             continue
         pc = max(1, int(math.floor(px)))    # the whole-cent bound the plain path reads
@@ -13198,7 +13248,13 @@ def load_cheap_entries(mtime: float) -> Dict[str, dict]:
                   "flip": False, "to_flat": False, "follow_book": False, "no_halts": False,
                   "event": raw.get("event") or t.rsplit("-", 1)[0],
                   "cheap": {"side": side, "px": px}}
-    if bad:
+        if trial:
+            out[t]["trial"] = True
+    if bad and trial:
+        log(f"[IMM] ! foot traffic trial: {len(bad)} market(s) skipped (side yes|no, px 1-"
+            f"{CHEAP_PX_MAX}, size x px <= ${CA_TRIAL_MAX_USD:g}, a stop, a Carbon Arc "
+            f"{'/'.join(sorted(CA_TRIAL_CATS))} series): " + "; ".join(bad[:10]))
+    elif bad:
         log(f"[IMM] ! cheap-side books: {len(bad)} market(s) skipped (side yes|no, px 1-"
             f"{CHEAP_PX_MAX} or {CHEAP_PX_MIN:g}-0.9 on the 0.1c grid, size 1-{CHEAP_MAX_SIZE}, "
             f"size x px <= ${CHEAP_MAX_USD:g}, a stop): " + "; ".join(bad[:10]))
@@ -13650,10 +13706,16 @@ def load_pvd_markets() -> int:
         cmtime = os.path.getmtime(cheap_path())
     except OSError:
         cmtime = -1.0                     # no cheap-side books
-    if mtime == _pvd_state["mtime"] and cmtime == _pvd_state.get("cheap_mtime"):
+    try:
+        tmtime = os.path.getmtime(ca_trial_path())
+    except OSError:
+        tmtime = -1.0                     # no foot traffic trial list
+    if mtime == _pvd_state["mtime"] and cmtime == _pvd_state.get("cheap_mtime") \
+            and tmtime == _pvd_state.get("trial_mtime"):
         return 0
     _pvd_state["mtime"] = mtime
     _pvd_state["cheap_mtime"] = cmtime
+    _pvd_state["trial_mtime"] = tmtime
     data: dict = {}
     if mtime >= 0:
         try:
@@ -13793,6 +13855,15 @@ def load_pvd_markets() -> int:
             f"their wave entry: {', '.join(both[:10])}")
     for t, e in cheap.items():
         fresh.setdefault(t, e)
+    # ...and THE FOOT TRAFFIC LONGSHOT TRIAL (CA_TRIAL_FILE): a ticker on
+    # either list above keeps that entry
+    trial = load_cheap_entries(tmtime, trial=True)
+    both = sorted(t for t in trial if t in fresh)
+    if both:
+        log(f"[IMM] ! foot traffic trial: {len(both)} market(s) also on the wave or cheap-side "
+            f"list keep that entry: {', '.join(both[:10])}")
+    for t, e in trial.items():
+        fresh.setdefault(t, e)
     changed = len(set(fresh) ^ set(PVD_MARKETS)) + sum(
         1 for t in fresh if t in PVD_MARKETS and fresh[t] != PVD_MARKETS[t])
     PVD_REMOVED.update(set(PVD_MARKETS) - set(fresh))
@@ -13813,6 +13884,11 @@ def load_pvd_markets() -> int:
         PVD_GROUP_SERIES.update(grp_series)
     PVD_EVENT_STOPS.clear()
     for e in fresh.values():
+        if e.get("trial"):
+            # THE FOOT TRAFFIC LONGSHOT TRIAL leaves its events' caps as they
+            # are: the normally quoted strikes beside a trial market keep the
+            # family's event cap (the trial's own risk: $50 a market, the stop)
+            continue
         if PVD_EVENT_STOPS.get(e["event"]) is None or e["stop"] > PVD_EVENT_STOPS[e["event"]]:
             PVD_EVENT_STOPS[e["event"]] = e["stop"]
     # a wave entry forces its EVENT; a cheap-side book forces only ITSELF
@@ -13840,7 +13916,14 @@ def load_pvd_markets() -> int:
                 f"{sum(1 for e in fresh.values() if 'ask' in (e.get('off') or ()))} ask) -- "
                 f"each rests only the order that closes a position")
         _pvd_state["n_off"] = n_off
-        ch = [e for e in fresh.values() if e.get("cheap")]
+        tr = [e for e in fresh.values() if e.get("trial")]
+        if tr or trial:
+            log(f"[IMM] foot traffic trial ({'off' if CA_TRIAL_MODE == 'off' else CHEAP_MODE}): "
+                f"{len(tr)} market(s), {sum(1 for e in tr if e['cheap']['side'] == 'yes')} YES bid / "
+                f"{sum(1 for e in tr if e['cheap']['side'] == 'no')} NO bid at 1-{CHEAP_PX_MAX}c, "
+                f"${sum(e['size'] * e['cheap']['px'] / 100.0 for e in tr):,.0f} if every rung fills; "
+                f"the trial stop at ${CA_TRIAL_STOP_USD:,.0f} held")
+        ch = [e for e in fresh.values() if e.get("cheap") and not e.get("trial")]
         if ch or cheap:
             log(f"[IMM] cheap-side books ({CHEAP_MODE}): {len(ch)} market(s), "
                 f"{sum(1 for e in ch if e['cheap']['side'] == 'yes')} YES bid / "
@@ -53063,6 +53146,11 @@ class IncentiveMarketMaker:
         for t, p in self.pnl.pos.items():
             if abs(p) < 1e-9:
                 continue
+            # THE FOOT TRAFFIC LONGSHOT TRIAL is its own book while listed: a
+            # trial fill (2,500-5,000 longshot contracts, $50 at most) never
+            # darkens a side of the normally quoted strikes in its event
+            if (PVD_MARKETS.get(t) or {}).get("trial"):
+                continue
             ev = _ev_of.get(t) or self._event_of(t)
             if ev in managed_events:
                 event_net[ev] = event_net.get(ev, 0.0) + p
@@ -55983,6 +56071,14 @@ class IncentiveMarketMaker:
                     _cq, _ci = _rung if _rung is not None else (None, {"why": "no rung built"})
                     if reduce_only and _cq is not None:
                         _cq, _ci = None, dict(_ci, why="reduce-only (out of the selection)")
+                    # THE TRIAL STOP (THE FOOT TRAFFIC LONGSHOT TRIAL): no trial
+                    # rung rests once the trial's markets hold CA_TRIAL_STOP_USD+
+                    if _cq is not None and cheap.get("trial") and CA_TRIAL_STOP_USD > 0:
+                        _th = ca_trial_held_usd(self.pnl.pos, self.pnl.avg)
+                        if _th >= CA_TRIAL_STOP_USD - 0.005:
+                            _cq, _ci = None, dict(_ci, why=(
+                                f"the foot traffic trial's stop: its markets hold "
+                                f"${_th:,.2f} at cost (stop ${CA_TRIAL_STOP_USD:,.0f})"))
                     self._cheap_side_note(t, _cq, _ci, meta)
                     mq = [_cq] if (_cq is not None and CHEAP_MODE == "on") else []
                     cheap_rung = mq[0] if mq else None
@@ -56260,6 +56356,8 @@ class IncentiveMarketMaker:
                              if q.book_side == "bid" and not q.is_pad)
                 sold = sum(q.count for q in mq_built
                            if q.book_side == "ask" and not q.is_pad)
+                if cheap is not None and cheap.get("trial"):
+                    bought = sold = 0   # the trial's own book: never the event's room
                 event_room_buy[ev] = event_room_buy.get(ev, event_cap_contracts(ev)) - bought
                 event_room_sell[ev] = event_room_sell.get(ev, event_cap_contracts(ev)) - sold
 

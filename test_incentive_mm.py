@@ -54761,6 +54761,161 @@ class TestCheapSideBooks(unittest.TestCase):
         self.assertEqual(n, 0)
 
 
+class TestFootTrafficTrial(unittest.TestCase):
+    """THE FOOT TRAFFIC LONGSHOT TRIAL (Jack 2026-12-10: "1-2c only", to "Build it
+    at up to 5c, $50 a market, with the $300 trial stop?"): CA_TRIAL_FILE lists
+    cheap-side rungs on Carbon Arc foot traffic markets -- a whole cent 1-2c, $50 a
+    market -- the trial stop at $300 held, and the trial leaves its events' caps
+    to the normally quoted strikes beside it."""
+    T, T2 = "KXGOOD-99DEC31-A", "KXGOOD-99DEC31-B"
+
+    def setUp(self):
+        _clean_persist()
+        self._cat = mock.patch.object(imm, "ca_category",
+                                      lambda s: "foot traffic" if s == "KXGOOD" else None)
+        self._cat.start()
+
+    def tearDown(self):
+        self._cat.stop()
+        for p in (imm.ca_trial_path(), imm.cheap_path(), imm.pvd_path()):
+            try:
+                os.remove(p)
+            except FileNotFoundError:
+                pass
+        imm._pvd_state["mtime"] = 0.0
+        imm.load_pvd_markets()
+        imm.PVD_REMOVED.clear()
+        _clean_persist()
+
+    def _write(self, markets, path=None):
+        stop = datetime.now(timezone.utc) + timedelta(hours=6)
+        with open(imm_test_sandbox.refuse_live(path or imm.ca_trial_path()), "w", encoding="utf-8") as f:
+            json.dump({"stop": stop.strftime("%Y-%m-%dT%H:%M:%SZ"), "markets": markets}, f)
+        imm._pvd_state["mtime"] = 0.0
+        imm.load_pvd_markets()
+
+    def _orders(self, bot, t=None):
+        return sorted((o["book_side"], o["yes_price"], o["remaining_count"])
+                      for o in bot.state.sim_orders.values() if o["ticker"] == (t or self.T))
+
+    def test_load_bounds_precedence_and_off(self):
+        lines = []
+        with mock.patch.object(imm, "log", lines.append):
+            self._write({self.T: {"side": "yes", "px": 2, "size": 2500},               # $50: in
+                         "KXGOOD-99DEC31-C": {"side": "yes", "px": 2, "size": 2501},   # past $50
+                         "KXGOOD-99DEC31-D": {"side": "yes", "px": 0.5, "size": 100},  # sub-penny
+                         "KXGOOD-99DEC31-E": {"side": "yes", "px": 3, "size": 100},    # past 2c
+                         "KXWIDE-99DEC31-F": {"side": "yes", "px": 1, "size": 100}})   # not foot traffic
+        e = imm.cheap_entry(self.T)
+        self.assertTrue(e["trial"])
+        self.assertEqual((e["cheap"], e["size"], e["max_pos"]), ({"side": "yes", "px": 2}, 2500, 2500.0))
+        self.assertEqual(set(imm.PVD_MARKETS), {self.T})
+        self.assertTrue(any("foot traffic trial: 4 market(s) skipped" in x for x in lines), lines)
+        self.assertTrue(any("foot traffic trial (on): 1 market(s), 1 YES bid / 0 NO bid at 1-2c, $50 "
+                            "if every rung fills; the trial stop at $300 held" in x for x in lines), lines)
+        self.assertFalse(any("cheap-side books (" in x for x in lines), lines)
+        # its event keeps its own cap and is not forced; the market itself is forced
+        ev = "KXGOOD-99DEC31"
+        self.assertNotIn(ev, imm.PVD_EVENT_STOPS)
+        self.assertNotIn(ev, imm.FORCE_EVENTS)
+        self.assertTrue(imm.forced_market(self.T, ev))
+        self.assertFalse(imm.forced_market(self.T2, ev))
+        # a ticker on the cheap-side list too keeps that entry
+        self._write({self.T: {"side": "yes", "px": 1, "size": 1000}}, path=imm.cheap_path())
+        self.assertFalse(imm.cheap_entry(self.T).get("trial"))
+        self.assertEqual(imm.cheap_entry(self.T)["size"], 1000)
+        os.remove(imm.cheap_path())
+        # off: the trial's file is ignored; so with the cheap-side books off
+        for knob in ("CA_TRIAL_MODE", "CHEAP_MODE"):
+            with mock.patch.object(imm, knob, "off"):
+                self._write({self.T: {"side": "yes", "px": 2, "size": 1000}})
+                self.assertIsNone(imm.cheap_entry(self.T), knob)
+        # ...and a $25 trial cap
+        with mock.patch.object(imm, "CA_TRIAL_MAX_USD", 25.0):
+            self._write({self.T: {"side": "yes", "px": 2, "size": 1300}})
+            self.assertIsNone(imm.cheap_entry(self.T))
+        # gone: nothing listed
+        os.remove(imm.ca_trial_path())
+        imm.load_pvd_markets()
+        self.assertEqual(imm.PVD_MARKETS, {})
+
+    def test_dry_cycle_rests_the_trial_rung(self):
+        self._write({self.T: {"side": "yes", "px": 2, "size": 1000}})
+        bot = IncentiveMarketMaker(client=TestCheapSideBooks._long_shot(FakeClient()), live=False)
+        lines = []
+        with mock.patch.object(imm, "log", lines.append), mock.patch.object(imm, "CHEAP_MODE", "on"):
+            bot.run_cycle()
+        self.assertEqual(self._orders(bot), [("bid", 2, 1000.0)])
+        self.assertTrue(any("cheap KXGOOD-99DEC31-A: YES bid 2c x1000" in x for x in lines), lines)
+
+    def test_the_trial_stop(self):
+        # 200 YES held at 2c ($4): a $3 stop rests no rung; none (0) or $300 rest the
+        # 800 left of its 1,000
+        self._write({self.T: {"side": "yes", "px": 2, "size": 1000}})
+        for stop, want in ((3.0, []), (0.0, [("bid", 2, 800.0)]), (300.0, [("bid", 2, 800.0)])):
+            _clean_persist()
+            c = TestCheapSideBooks._long_shot(FakeClient())
+            bot = IncentiveMarketMaker(client=c, live=False)
+            bot.pnl.pos[self.T], bot.pnl.avg[self.T] = 200.0, 2.0
+            c.positions[self.T] = 200.0
+            lines = []
+            with mock.patch.object(imm, "log", lines.append), \
+                    mock.patch.object(imm, "CHEAP_MODE", "on"), \
+                    mock.patch.object(imm, "CA_TRIAL_STOP_USD", stop):
+                bot.run_cycle()
+            self.assertEqual(self._orders(bot), want, (stop, [x for x in lines if "cheap" in x]))
+            self.assertEqual(any("the foot traffic trial's stop: its markets hold $4.00 at cost "
+                                 "(stop $3)" in x for x in lines), stop == 3.0,
+                             (stop, [x for x in lines if "cheap" in x]))
+        # what it counts: each trial entry's side at its average cost, not the cheap-side list's
+        imm.PVD_MARKETS["KXGOOD-99DEC31-Z"] = {"cheap": {"side": "no", "px": 1}, "trial": True}
+        imm.PVD_MARKETS["KXFAR-29-Q"] = {"cheap": {"side": "yes", "px": 1}}
+        try:
+            got = imm.ca_trial_held_usd({self.T: 200.0, "KXGOOD-99DEC31-Z": -2500.0, "KXFAR-29-Q": 9000.0},
+                                        {self.T: 2.0, "KXGOOD-99DEC31-Z": 98.0})
+        finally:
+            imm.PVD_MARKETS.pop("KXGOOD-99DEC31-Z", None)
+            imm.PVD_MARKETS.pop("KXFAR-29-Q", None)
+        self.assertAlmostEqual(got, 4.0 + 50.0)
+
+    def _sibling_cycle(self, mode):
+        # the trial market A holds 3,000 YES (past a 300-contract event cap) and rests
+        # its 1c rung ($50: 5,000 at 1c); its sibling B is a plain two-sided market in
+        # the same event, on a smaller program so A is quoted first (its rung would
+        # spend B's room)
+        c = FakeClient()
+        c.programs.append(dict(c.programs[0], market_ticker=self.T2, period_reward=6000000))
+        c.markets[self.T2] = dict(c.markets[self.T], ticker=self.T2)
+        c.books[self.T2] = json.loads(json.dumps(c.books[self.T]))
+        c = TestCheapSideBooks._long_shot(c)
+        _clean_persist()
+        with mock.patch.object(imm, "CA_TRIAL_MODE", mode):
+            self._write({self.T: {"side": "yes", "px": 1, "size": 5000}})
+            bot = IncentiveMarketMaker(client=c, live=False)
+            bot.pnl.pos[self.T], bot.pnl.avg[self.T] = 3000.0, 1.0
+            c.positions[self.T] = 3000.0
+            lines = []
+            with mock.patch.object(imm, "log", lines.append), \
+                    mock.patch.object(imm, "CHEAP_MODE", "on"), \
+                    mock.patch.object(imm, "CA_TRIAL_STOP_USD", 0.0), \
+                    mock.patch.object(imm, "event_cap_contracts", lambda e: 300.0):
+                bot.run_cycle()
+        return bot, lines
+
+    def test_the_event_cap_is_the_siblings(self):
+        # a trial position never darkens the sibling's bids, and the rung is not
+        # charged to the event's room...
+        bot, lines = self._sibling_cycle("on")
+        bids = [o for o in self._orders(bot, self.T2) if o[0] == "bid"]
+        self.assertTrue(bids, [x for x in lines if "GOOD" in x])
+        self.assertEqual(self._orders(bot), [("bid", 1, 2000.0)])        # the 2,000 left of 5,000
+        # ...where the same position off the trial counts against the event
+        bot, lines = self._sibling_cycle("off")
+        self.assertFalse([o for o in self._orders(bot, self.T2) if o[0] == "bid"],
+                         [x for x in lines if "GOOD" in x])
+        self.assertEqual(self._orders(bot), [])
+
+
 class TestSuperBowlHalftime(unittest.TestCase):
     """Jack 2026-11-07: "yes, x3. and increase range to 2-98" -- KXSBSETLISTS
     at x4.5 absolute (the table's x3 row over the size test's x1.5), out of

@@ -1,0 +1,309 @@
+"""THE FOOT TRAFFIC LONGSHOT TRIAL's lister (Jack 2026-12-10: "1-2c only", to
+"Build it at up to 5c, $50 a market, with the $300 trial stop?").
+
+The 12/09 band study: 76 Carbon Arc foot traffic markets sat out as
+extreme_mid (mid outside the bot's 5-90c band) on $1,494/day of programs. A
+1-2c rung on the longshot side of 60 of them modelled ~$249/day; November's
+favourite-buying sweeps in those hours put break-even at ~5% of the pool
+(the model: ~30%). Both MODELLED. The trial measures it for one program period.
+
+Every 15 min (task "KL ca-ft-trial") this writes the bot's trial list,
+run-logs/incentive-mm/ca_cheap_trial.json (incentive_mm CA_TRIAL_FILE), in
+the cheap-side list's entry shape; the bot rests the cheap-side book's one
+rung on each (cheap_side_quote, its unwinds), stops every trial rung once the
+trial's markets hold $300 at cost, and keeps the trial out of its events' caps.
+
+  Scope: Carbon Arc foot traffic monthly series (incentive_mm ca_category
+  "foot traffic", the series ending FT: no dailies, no arrays) with a live
+  liquidity program ending by --until (the trial's last program end).
+  A market LISTS when it is active and not blocked; the bot is flat there and
+  rests nothing there (it sits out); no order of yours rests there; its mid
+  (the book without the bot's orders) is outside the bot's fresh band
+  (incentive_mm MID_BAND_LO..MID_BAND_HI, 5-90c); and a 1-2c rung within
+  --max-usd ($50) projects --bar ($1.10) by its program end (cheap_scan's
+  rung_cands and pick_rung: the bot's own cheap_side_quote; the smallest $
+  earning 75% of the best).
+  A LISTED market stays to its program end while the bot holds a position
+  there (as listed). Unheld, it is re-priced each run, and leaves when its
+  mid comes back inside the band (normal quoting takes over) or no 1-2c rung
+  earns. A failed read keeps it as it is. Past its stop it leaves the list (a
+  held position rides to settlement). From --until on the list is empty.
+
+Writes only when a rung changes; each write appends the whole list to
+run-logs/ca-ft-trial/list_history.jsonl (the trial email's spans:
+send_cheap_report.py --trial). Log: run-logs/ca-ft-trial/lister.log.
+
+USAGE:
+  python ca_ft_trial.py                 # dry: print what it would list
+  python ca_ft_trial.py --write         # write the bot's trial list
+OFF: IMM_CA_CHEAP_TRIAL=off in the bot's env, or an empty list; the task:
+  Unregister-ScheduledTask -TaskName 'KL ca-ft-trial' -Confirm:$false
+"""
+import argparse
+import json
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import imm_launcher_env                          # noqa: E402
+
+imm_launcher_env.apply_launcher_env()            # the bot's config, before incentive_mm loads
+import cheap_scan as cs                          # noqa: E402  (reads, rung scoring)
+import incentive_mm as imm                       # noqa: E402
+
+OUT_DIR = os.path.join(HERE, "run-logs", "ca-ft-trial")
+LOCK = os.path.join(OUT_DIR, "lister.lock")
+HISTORY = os.path.join(OUT_DIR, "list_history.jsonl")
+UNTIL = "2026-12-16T05:00:00Z"      # the trial's last program end (12/16 00:00 ET)
+KEYS = ("side", "px", "size", "stop")
+
+
+def log(msg: str) -> None:
+    line = f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ')} {msg}"
+    print(line, flush=True)
+    try:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        with open(os.path.join(OUT_DIR, "lister.log"), "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def in_scope(t: str) -> bool:
+    """A Carbon Arc foot traffic MONTHLY market: the category the bot's loader
+    admits (CA_TRIAL_CATS) and a series ending FT (no FTD dailies, no arrays)."""
+    s = cs.series_of(t)
+    return s.endswith("FT") and (imm.ca_category(s) or "") in imm.CA_TRIAL_CATS
+
+
+def active_programs(client, keep, now):
+    """{market: {pd, start, end, target, df}}: the liquidity program running NOW
+    on each market `keep` accepts (cheap_scan.programs takes the latest-ending
+    one, which is the NEXT period once Kalshi posts it ahead)."""
+    per = {}
+    for p in cs.snp.fetch_programs_raw(client):
+        t = p.get("market_ticker") or ""
+        if p.get("incentive_type") != "liquidity" or not p.get("end_date") or not p.get("start_date"):
+            continue
+        if not (cs.ts(p["start_date"]) <= now < cs.ts(p["end_date"])) or not keep(t):
+            continue
+        per.setdefault(t, []).append(p)
+    out = {}
+    for t, ps in per.items():
+        end = min(cs.ts(p["end_date"]) for p in ps)
+        cur = [p for p in ps if cs.ts(p["end_date"]) == end]
+        st = min(cs.ts(p["start_date"]) for p in cur)
+        days = max((end - st).total_seconds() / 86400, 1 / 24)
+        out[t] = {"pd": sum(float(p.get("period_reward") or 0) / 10000 for p in cur) / days,
+                  "start": st, "end": end, "target": float(cur[0].get("target_size_fp") or 1000),
+                  "df": (cur[0].get("discount_factor_bps") or 5000) / 10000}
+    return out
+
+
+def book_mid(ob, own):
+    """The mid of the book without the bot's own orders, in YES cents; None
+    when a side is empty (the bot screens that one_sided, not on the band)."""
+    y0, n0 = imm.orderbook_levels(ob)
+    ye, ne = imm.external_levels(y0, n0, own)
+    yb = max((float(p) for p, q in ye if q > 0), default=None)
+    nb = max((float(p) for p, q in ne if q > 0), default=None)
+    if yb is None or nb is None:
+        return None
+    return (yb + (100.0 - nb)) / 2.0
+
+
+def out_of_band(mid) -> bool:
+    return mid is not None and not (imm.MID_BAND_LO <= mid <= imm.MID_BAND_HI)
+
+
+def pick(t, pr, ob, own, own_exact, max_usd, hrs, step):
+    """The 1-2c rung (no sub-penny) the bot would rest and score, within
+    `max_usd`: cheap_scan's candidates, its LESS AT STAKE pick."""
+    cands = [c for c in cs.rung_cands(t, pr, ob, own, own_exact, max_usd, hrs, step=step)
+             if c["px"] >= 1]
+    return cs.pick_rung(cands, max_usd)
+
+
+def decide(t, listed, pr, ob, own, own_exact, foreign, held, mid, now, a, step):
+    """(entry or None, why): what the list holds for `t` after this run."""
+    hrs = (pr["end"] - max(now, pr["start"])).total_seconds() / 3600
+    old = listed.get(t)
+    if old is not None and abs(held) >= 1:
+        return old, "held: kept as listed to its stop"
+    if old is None:
+        if t in foreign:
+            return None, "your orders there"
+        if abs(held) >= 1:
+            return None, "the bot holds a position there"
+        if own:
+            return None, "the bot quotes it"
+    if old is None and not out_of_band(mid):
+        return None, "in band" + (f" (mid {mid:.1f}c)" if mid is not None else " (a side is empty)")
+    if old is not None and mid is not None and not out_of_band(mid):
+        # (a listed market whose own rung is the whole cheap side reads no mid
+        # without it: it stays, re-priced, rather than flapping off and on)
+        return None, f"back in band (mid {mid:.1f}c)"
+    p = pick(t, pr, ob, own, own_exact, a.max_usd, hrs, step)
+    if p is None:
+        return None, "no 1-2c rung earns"
+    if old is None and p["proj"] < a.bar:
+        return None, f"under bar (${p['proj']:.2f} by its end)"
+    stamp = now.strftime("%Y-%m-%dT%H:%MZ")
+    e = {"side": p["side"], "px": int(p["px"]), "size": int(p["size"]), "stop": cs.zs(pr["end"]),
+         "period_start": cs.zs(pr["start"]), "event": t.rsplit("-", 1)[0],
+         "pool_day": round(pr["pd"], 2), "est_usd_day": round(p["usd_day"], 2),
+         "proj_period": round(p["proj"], 2), "risk_usd": round(p["risk"], 2),
+         "mid": None if mid is None else round(mid, 1),
+         "added": f"ca_ft_trial {stamp} (share {p['share'] * 100:.0f}%)"}
+    if old is not None and all(old.get(k) == e[k] for k in KEYS):
+        return old, "kept"
+    return e, ("re-priced" if old is not None else "LIST")
+
+
+def write_list(path, doc, now) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+    try:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        with open(HISTORY, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": cs.zs(now), "markets": {
+                t: {k: e.get(k) for k in KEYS} for t, e in doc["markets"].items()}}) + "\n")
+    except OSError as e:
+        log(f"! list_history.jsonl not appended ({e!r})")
+
+
+def run(a) -> int:
+    now = datetime.now(timezone.utc)
+    until = cs.ts(a.until)
+    path = imm.ca_trial_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh) or {}
+    except FileNotFoundError:
+        doc = {}
+    except (OSError, ValueError) as e:
+        log(f"! {path} unreadable ({e!r}): nothing written")
+        return 1
+    listed = {t: e for t, e in (doc.get("markets") or {}).items() if isinstance(e, dict)}
+    L, why = {}, {}
+    if now < until:
+        try:
+            client = imm._fair_reader_client()
+            progs = {t: p for t, p in active_programs(client, in_scope, now).items()
+                     if p["end"] <= until}
+            own, own_exact, foreign = cs.own_orders(client)
+        except Exception as e:  # noqa: BLE001  (the list stays as it is)
+            log(f"! programs / resting orders unread ({e!r}): nothing written")
+            return 1
+        held = cs.held_positions()
+        if not held and listed:
+            log("! the bot's positions (imm_state.json) unread: nothing written")
+            return 1
+        tick = sorted(progs)
+        mk, unread = {}, set()
+        for i in range(0, len(tick), 100):
+            j = cs.rd("/markets", {"tickers": ",".join(tick[i:i + 100]), "limit": 1000})
+            if j is None:
+                unread.update(tick[i:i + 100])
+                continue
+            for m in j.get("markets") or []:
+                mk[m["ticker"]] = m
+
+        def book(t):
+            ob = cs.rd(f"/markets/{t}/orderbook")
+            time.sleep(0.2)
+            return t, ob
+        live = [t for t in tick if t in mk and mk[t].get("status") in ("active", "open")
+                and not imm.IncentiveMarketMaker._blocked(t)]
+        with ThreadPoolExecutor(4) as ex:
+            books = dict(ex.map(book, live))
+        for t in tick:
+            if t in unread or (t in live and not books.get(t)):
+                if t in listed:
+                    L[t] = listed[t]              # a failed read: kept as it is
+                why[t] = "read failed"
+                continue
+            if t not in live:
+                why[t] = "not active or blocked"
+                continue
+            ob = books[t]
+            mid = book_mid(ob, own.get(t, []))
+            e, w = decide(t, listed, progs[t], ob, own.get(t, []), own_exact.get(t, []), foreign,
+                          (held.get(t) or (0.0, None))[0], mid, now, a, imm.market_price_step(mk[t]))
+            why[t] = w
+            if e is not None:
+                L[t] = e
+        # a listed market with no program this run (ended, or past --until): off,
+        # unless its read failed above
+        for t, e in listed.items():
+            if t not in L and t not in why:
+                why[t] = "its program ended" if cs.ts(e.get("stop") or "1970-01-01T00:00:00Z") <= now \
+                    else "no live program by the trial's end"
+    for t in [t for t, e in L.items() if cs.ts(e.get("stop") or "1970-01-01T00:00:00Z") <= now]:
+        L.pop(t)
+        why[t] = "past its stop"
+    counts = {}
+    for w in why.values():
+        k = w.split(" (")[0]
+        counts[k] = counts.get(k, 0) + 1
+    risk = sum(e["size"] * e["px"] / 100.0 for e in L.values())
+    est = sum(float(e.get("est_usd_day") or 0) for e in L.values())
+    log(f"ca_ft_trial: {len(L)} listed (${risk:,.0f} if every rung fills, ~${est:,.2f}/day "
+        f"modelled){' -- the trial is over (--until passed)' if now >= until else ''}; {counts}")
+    for t in sorted(L, key=lambda t: -float(L[t].get("est_usd_day") or 0)):
+        e = L[t]
+        print(f"  {t:36} {e['side'].upper():3} {e['px']}c x{e['size']:<5} ${e.get('est_usd_day', 0):6.2f}/day "
+              f"pool ${e.get('pool_day', 0):6.2f} mid {e.get('mid', '-')} to {e['stop'][5:16]}  {why.get(t, '')}")
+    before = {t: {k: e.get(k) for k in KEYS} for t, e in listed.items()}
+    after = {t: {k: e.get(k) for k in KEYS} for t, e in L.items()}
+    if not a.write:
+        print("dry run: nothing written")
+        return 0
+    if before == after and os.path.exists(path):
+        log(f"no rung changed: {path} left as is ({len(L)} listed)")
+        return 0
+    doc = {"stop": a.until, "markets": L,
+           "last_write": f"ca_ft_trial.py {now.strftime('%Y-%m-%dT%H:%MZ')}: {len(L)} listed, "
+                         f"max ${a.max_usd:g} a market, until {a.until}"}
+    write_list(path, doc, now)
+    added = sorted(set(after) - set(before))
+    gone = sorted(set(before) - set(after))
+    moved = sorted(t for t in set(after) & set(before) if after[t] != before[t])
+    log(f"WROTE {len(L)} listed -> {path}: +{len(added)} {added[:8]} -{len(gone)} "
+        f"{[(t, why.get(t)) for t in gone[:8]]} changed {len(moved)} {moved[:8]}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--write", action="store_true", help="write the bot's trial list (it hot-loads it)")
+    ap.add_argument("--until", default=UNTIL, help="the trial's end: programs ending later are not listed")
+    ap.add_argument("--max-usd", type=float, default=50.0, help="size x px a market, at most")
+    ap.add_argument("--bar", type=float, default=1.10, help="$ a new rung must project by its program end")
+    a = ap.parse_args(argv)
+    if a.max_usd > imm.CA_TRIAL_MAX_USD + 1e-9:
+        log(f"! --max-usd {a.max_usd:g} is past the bot's CA_TRIAL_MAX_USD {imm.CA_TRIAL_MAX_USD:g}: "
+            f"capped (the bot would skip the market)")
+        a.max_usd = imm.CA_TRIAL_MAX_USD
+    os.makedirs(OUT_DIR, exist_ok=True)
+    if os.path.exists(LOCK) and time.time() - os.path.getmtime(LOCK) < 1800:
+        log("another ca_ft_trial run is going -- skipped")
+        return 0
+    open(LOCK, "w").close()
+    try:
+        return run(a)
+    finally:
+        try:
+            os.remove(LOCK)
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

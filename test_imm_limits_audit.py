@@ -408,6 +408,49 @@ class TestEvaluate(unittest.TestCase):
             "KX-4": {"stop": AHEAD, "side": "no", "px": 0.35, "size": 10}}}, knobs())
         self.assertEqual((c, sorted(bad)), ({}, ["KX-1", "KX-2", "KX-3", "KX-4"]))
 
+    def test_trial_entry_bounds(self):
+        # THE FOOT TRAFFIC LONGSHOT TRIAL (Jack 2026-12-10: "1-2c only"): a whole cent
+        # and $50 a market at most; "off" ignores the file
+        doc = {"markets": {
+            "KX-1": {"stop": AHEAD, "side": "no", "px": 2, "size": 2500},      # $50: in
+            "KX-2": {"stop": AHEAD, "side": "no", "px": 1, "size": 5001},      # $50.01: out
+            "KX-3": {"stop": AHEAD, "side": "no", "px": 0.5, "size": 100},     # sub-penny: out
+            "KX-4": {"stop": AHEAD, "side": "yes", "px": 3, "size": 10}}}      # past 2c: out
+        c, bad = A.load_cheap(doc, knobs(), trial=True)
+        self.assertEqual((sorted(c), sorted(bad)), (["KX-1"], ["KX-2", "KX-3", "KX-4"]))
+        self.assertEqual(c["KX-1"]["size"], 2500)
+        self.assertEqual(A.load_cheap(doc, knobs(ca_trial_mode="off"), trial=True), ({}, {}))
+        # the cheap-side list's own bounds are unchanged for the same rows
+        c, _ = A.load_cheap(doc, knobs())
+        self.assertEqual(sorted(c), ["KX-1", "KX-2", "KX-3"])
+
+    def test_trial_file_read_and_checked(self):
+        # read_config merges the trial's file into the cheap-side books (the cheap
+        # list and the waves keep their own entries), so its rungs are checked
+        d = tempfile.mkdtemp()
+        try:
+            with open(os.path.join(d, A.CA_TRIAL_FILE), "w", encoding="utf-8") as fh:
+                json.dump({"markets": {"KX-T": {"stop": AHEAD, "side": "no", "px": 2, "size": 2500},
+                                       "KX-C": {"stop": AHEAD, "side": "no", "px": 1, "size": 100},
+                                       "KX-B": {"stop": AHEAD, "side": "no", "px": 1, "size": 9000}}}, fh)
+            with open(os.path.join(d, A.CHEAP_FILE), "w", encoding="utf-8") as fh:
+                json.dump({"markets": {"KX-C": {"stop": AHEAD, "side": "yes", "px": 1, "size": 10}}}, fh)
+            k = knobs(market_stop_file=os.path.join(d, "ms.json"),
+                      crypto_stop_file=os.path.join(d, "cs.json"))
+            c = A.read_config(d, k, datetime.now(timezone.utc))
+            self.assertEqual(c["cheap"]["KX-T"]["size"], 2500)
+            self.assertEqual(c["cheap"]["KX-C"]["side"], "yes")       # the cheap-side list's entry
+            self.assertIn("KX-B", c["cheap_bad"])                     # $90: past the trial's $50
+            # a NO bid (a YES ask) past the 2c rung's price is a breach (its price, and
+            # its $50 at 3c); at 98c it is not
+            b, _, _ = self.ev(c, [order("KX-T", "ask", 97, 2500)])
+            self.assertEqual(sorted(x["key"] for x in b),
+                             ["cheap_book|KX-T|ask", "cheap_book|KX-T|ask_size"])
+            b, _, _ = self.ev(c, [order("KX-T", "ask", 98, 2500)])
+            self.assertEqual(b, [])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_both_lists_wave_wins(self):
         c = cfg(waves={"KX-A": FULL}, cheap={"KX-A": {"stop": AHEAD, "side": "yes", "px": 2, "size": 5}})
         self.assertEqual(c["cheap"], {})
@@ -1104,6 +1147,8 @@ class TestBotSourceDrift(unittest.TestCase):
                   'CHEAP_PX_MIN = min(1.0, max(0.1, _env_float("IMM_CHEAP_PX_MIN", 0.1)))',
                   'CHEAP_MAX_SIZE = max(1, _env_int("IMM_CHEAP_MAX_SIZE", 200000))',
                   'CHEAP_MAX_USD = _env_float("IMM_CHEAP_MAX_USD", 200.0)',
+                  'CA_TRIAL_MODE = os.environ.get("IMM_CA_CHEAP_TRIAL", "on").strip().lower()',
+                  'CA_TRIAL_MAX_USD = _env_float("IMM_CA_TRIAL_MAX_USD", 50.0)',
                   'CRYPTO_EVENT_FAIR = os.environ.get("IMM_CRYPTO_EVENT_FAIR", "1") == "1"',
                   '"IMM_ENS_EVENTS", "").split(",")',
                   'LADDER_MODE = os.environ.get("IMM_LADDER_MODE", "offsets").strip().lower()',
@@ -1115,6 +1160,7 @@ class TestBotSourceDrift(unittest.TestCase):
                           "IMM_PVD_NO_LIMITS_OFF", "IMM_UNWIND_WAVES_EXEMPT_NEW", "IMM_UNWIND_WAVES_HELD",
                           "IMM_WAVE_UNWIND_MIN_CONTRACTS", "IMM_CHEAP_SIDE", "IMM_CHEAP_PX_MAX",
                           "IMM_CHEAP_PX_MIN", "IMM_CHEAP_MAX_SIZE", "IMM_CHEAP_MAX_USD",
+                          "IMM_CA_CHEAP_TRIAL", "IMM_CA_TRIAL_MAX_USD",
                           "IMM_CRYPTO_EVENT_FAIR", "IMM_ENS_EVENTS", "IMM_LADDER_MODE",
                           "IMM_ATREF_COUNT_TOL", "IMM_ORDER_REFRESH_SECS"})
 
@@ -1124,6 +1170,7 @@ class TestBotSourceDrift(unittest.TestCase):
         self.has('_CRYPTO_EVENT_RE = re.compile(r"^KX(" + "|".join(_CRYPTO_ASSETS) + r")EVENT$")')
         self.has('PVD_FILE = "post_vote_dead_books.json"')
         self.has('CHEAP_FILE = "cheap_side_books.json"')
+        self.has('CA_TRIAL_FILE = "ca_cheap_trial.json"')
         for n in ("HALT", "UNWIND_ONLY", "UNWIND_ONLY_EXCEPT_WAVES", "UNWIND_ONLY_WAVES"):
             self.has(f'os.path.join(STATUS_DIR, "{n}")')
         self.has('os.path.join(STATUS_DIR, "market_stop.json")')
