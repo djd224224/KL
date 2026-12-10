@@ -120,6 +120,7 @@ import subprocess
 import sys
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pvd_waves as pw
 
@@ -145,6 +146,30 @@ TRIM_MAX_CUT = 0.25        # one step leaves at least a quarter of the multiple
 TRIM_GRID = 0.05           # a trimmed multiple rounds UP to this step
 # TIER REACH (the module docstring; Jack 2026-11-19: "Up to 25c on cheap tier multiplier if needed")
 TIER_REACH_MAX = 25.0      # no market's reach past 25c a contract (Jack's cap)
+# THE EXCHANGE'S CLOSURES ARE NOT A MARKET'S DOWNTIME (2026-12-10, w1113-fxmetals; Jack:
+# "KXEURUSDEVENT-16DEC260500 a bunch of markets not quoting"). Kalshi closes every Thursday
+# 03:00-05:00 ET -- its published standard hours that day are 00:00-03:00 and 05:00-24:00 --
+# and the bot pulls every order for it. The floor check's 60-minute reads at 10:17Z and
+# 10:32Z held the closure, read uptime 0.28-0.31 on strikes that had rested every cycle
+# before it, carried that over the 66 h left and turned 59 FX strikes off at 10:32Z (65
+# over 08:47-11:02Z; 40 of them had projected $1.70-13 on their rows before 08:00Z). A cycle
+# row inside a closure of Kalshi's published schedule (GET /exchange/schedule: its
+# maintenance windows and the gaps in its standard hours, ET), or within CLOSURE_SETTLE_MIN
+# after one ends, is not read: a read judges the open cycles in its window, and one whose
+# window was all closure judges nothing (no rows: kept). The settle is the restart's: on
+# 12/10 the FX sides the bot wanted rested 94% of the rows at 10:05-10:10Z and 99-100% from
+# 10:10Z. The schedule is read at most once per SCHEDULE_TTL_S; with no read ever, the
+# weekly Thursday gap (FALLBACK_HOURS).
+CLOSURE_SETTLE_MIN = SETTLE_MIN
+SCHEDULE_TTL_S = 3600.0
+ET = ZoneInfo("America/New_York")
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_ALL_DAY = [{"open_time": "00:00", "close_time": "00:00"}]
+FALLBACK_HOURS = dict({d: _ALL_DAY for d in _WEEKDAYS},
+                      start_time="2000-01-01T00:00:00Z", end_time="2200-01-01T00:00:00Z",
+                      thursday=[{"open_time": "00:00", "close_time": "03:00"},
+                                {"open_time": "05:00", "close_time": "00:00"}])
+_schedule_cache: dict = {"at": 0.0, "sch": None}
 
 
 def size_mult_path(name: str) -> str:
@@ -226,6 +251,79 @@ def reach_of(w: dict) -> tuple:
 
 def _ts(s):
     return pw._ts_of(s)
+
+
+def exchange_schedule(now_ts: float) -> "dict | None":
+    """Kalshi's published schedule ({"standard_hours": [...], "maintenance_windows": [...]}),
+    read at most once per SCHEDULE_TTL_S in a process; the last good read when a read
+    fails, None when none has worked (THE EXCHANGE'S CLOSURES, above)."""
+    c = _schedule_cache
+    if c["sch"] is not None and now_ts - c["at"] < SCHEDULE_TTL_S:
+        return c["sch"]
+    try:
+        import kalshi_reads
+        js = kalshi_reads.read("/exchange/schedule", None, timeout=20)
+        sch = (js or {}).get("schedule") or {}
+        if isinstance(sch.get("standard_hours"), list) and sch["standard_hours"]:
+            c["sch"], c["at"] = sch, now_ts
+    except Exception:       # a failed read keeps the last good one (or the fallback)
+        pass
+    return c["sch"]
+
+
+def _hm(s) -> tuple:
+    h, m = str(s).split(":")[:2]
+    return int(h), int(m)
+
+
+def closure_spans(sch, lo_ts: float, hi_ts: float) -> list:
+    """[(start, end)] epoch seconds of the exchange's closures overlapping [lo_ts, hi_ts):
+    its maintenance windows and the gaps between its standard-hours sessions (ET; a close
+    at or before its open is that time the next day, "00:00" the next midnight). A day no
+    standard-hours entry covers, no schedule, or one that doesn't parse: FALLBACK_HOURS."""
+    if not (isinstance(sch, dict) and sch.get("standard_hours")):
+        sch = {"standard_hours": [FALLBACK_HOURS]}
+    first = datetime.fromtimestamp(lo_ts, ET).date() - timedelta(days=1)
+    last = datetime.fromtimestamp(hi_ts, ET).date() + timedelta(days=1)
+
+    def at(d, hm=(0, 0)):
+        return datetime(d.year, d.month, d.day, hm[0], hm[1], tzinfo=ET).timestamp()
+    try:
+        opens, d = [], first
+        while d <= last:
+            nxt = d + timedelta(days=1)
+            mid = at(d, (12, 0))
+            hours = [h for h in sch["standard_hours"]
+                     if (_ts(h.get("start_time")) or 0) <= mid < (_ts(h.get("end_time")) or 0)] or [FALLBACK_HOURS]
+            for sess in hours[0].get(_WEEKDAYS[d.weekday()]) or []:
+                o, c = _hm(sess["open_time"]), _hm(sess["close_time"])
+                opens.append((at(d, o), at(nxt, c) if c <= o else at(d, c)))
+            d = nxt
+        gaps, cur = [], at(first)
+        for a, b in sorted(opens):
+            if a > cur:
+                gaps.append((cur, a))
+            cur = max(cur, b)
+        if cur < at(last + timedelta(days=1)):
+            gaps.append((cur, at(last + timedelta(days=1))))
+        for w in sch.get("maintenance_windows") or []:
+            gaps.append((_ts(w["start_datetime"]), _ts(w["end_datetime"])))
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError):
+        # a schedule that doesn't parse: the fallback's weekly gap (the fallback itself parses)
+        return [] if sch["standard_hours"] == [FALLBACK_HOURS] else closure_spans(None, lo_ts, hi_ts)
+    return sorted((a, b) for a, b in gaps if a is not None and b is not None and b > lo_ts and a < hi_ts)
+
+
+def drop_closed_rows(rows: dict, spans) -> dict:
+    """The cycle rows outside every closure span and its CLOSURE_SETTLE_MIN after."""
+    if not spans:
+        return rows
+    settle = CLOSURE_SETTLE_MIN * 60
+
+    def open_(r):
+        x = _ts(r.get("ts"))
+        return x is None or not any(a <= x < b + settle for a, b in spans)
+    return {t: [r for r in rr if open_(r)] for t, rr in rows.items()}
 
 
 def dash_data(w: dict) -> dict:
@@ -449,8 +547,10 @@ def wave_tickers(name: str, w: dict, L: dict, now: datetime) -> dict:
     return {t: e for t, e in L.items() if t.split("-")[0] in mine and (_ts(e.get("stop")) or 0) > nts}
 
 
-def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, bot=None, mult=None, L=None) -> dict:
-    """Everything pace and resize need (tests pass dash / rows / bot / mult / L)."""
+def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, bot=None, mult=None, L=None,
+            closures=None) -> dict:
+    """Everything pace and resize need (tests pass dash / rows / bot / mult / L / closures:
+    [(start, end)] epoch seconds, else Kalshi's published schedule's)."""
     now = now or datetime.now(timezone.utc)
     nts = now.timestamp()
     reg = pw.load()
@@ -473,6 +573,12 @@ def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, b
             mult = {}
     since = max(nts - a.window_min * 60, started + SETTLE_MIN * 60)
     rows = rows if rows is not None else cycle_rows(listed, since, now)
+    # THE EXCHANGE'S CLOSURES (the constants): their cycles, and CLOSURE_SETTLE_MIN after
+    # each, are not read
+    if closures is None:
+        closures = closure_spans(exchange_schedule(nts), since - CLOSURE_SETTLE_MIN * 60, nts)
+    closures = [(a_, b_) for a_, b_ in closures if b_ + CLOSURE_SETTLE_MIN * 60 > since and a_ < nts]
+    rows = drop_closed_rows(rows, closures)
     # BANKING UP (the module docstring): the x1 size the main group's tune rests a market at
     # until it banks (--bank-size x --size-mult; the market's multiple on top), 0 = no bank step
     tune = w.get("tune") or []
@@ -490,6 +596,8 @@ def measure(name: str, a, now: "datetime | None" = None, dash=None, rows=None, b
            "bot_started": datetime.fromtimestamp(started, timezone.utc).strftime("%H:%M:%SZ") if started else None,
            "since_restart_min": round((nts - started) / 60, 1) if started else None,
            "rows_since": datetime.fromtimestamp(since, timezone.utc).strftime("%H:%M:%SZ"),
+           "closures": [[datetime.fromtimestamp(x, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") for x in sp]
+                        for sp in closures],
            "aim": a.aim, "max_mult": getattr(a, "max_mult", 5.0), "real": getattr(a, "real", 0.65),
            "listed": len(listed), "markets": []}
     for t in sorted(listed):
@@ -549,6 +657,9 @@ def print_pace(res: dict) -> None:
           f"{res['bot_started']} ({res['since_restart_min']} min ago); cycle rows since {res['rows_since']}")
     if low:
         print(f"  ! within {READ_LOW_MIN:.0f} min of a restart: reads run low -- judge sizes later")
+    for a_, b_ in res.get("closures") or []:
+        print(f"  exchange closed {a_[11:16]}-{b_[11:16]}Z in this window: its cycles and the "
+              f"{CLOSURE_SETTLE_MIN:.0f} min after are not read")
     if res["dash_age_min"] is not None and res["dash_age_min"] > DASH_STALE_MIN:
         print(f"  ! the dashboard read is {res['dash_age_min']} min old")
     st = collections.Counter(m["status"] for m in ms)

@@ -428,6 +428,124 @@ class MeasureBankingUp(unittest.TestCase):
         self.assertEqual(m["KXFOO-26NOV-T1"]["status"], "banking up")
 
 
+_DAYS = ("monday", "tuesday", "wednesday", "friday", "saturday", "sunday")
+SCHED = {"maintenance_windows": [], "standard_hours": [dict(
+    {d: [{"open_time": "00:00", "close_time": "00:00"}] for d in _DAYS},
+    start_time="2024-12-01T00:00:00Z", end_time="2200-12-01T00:00:00Z",
+    thursday=[{"close_time": "03:00", "open_time": "00:00"}, {"close_time": "00:00", "open_time": "05:00"}])]}
+
+
+def _z(*a):
+    return datetime(*a, tzinfo=timezone.utc).timestamp()
+
+
+def _fx_rows(t0, t1, closed_until=None, closed_from=None, step=3, own=1422, rate=0.62):
+    """Cycle rows every `step` min over [t0, t1): resting `own` a side at `rate`, except the
+    cycles at or after closed_from and before closed_until (nothing rests, the bot still wants)."""
+    out, t = [], t0
+    while t < t1:
+        shut = (closed_from is None or t >= closed_from) and (closed_until is None or t < closed_until) \
+            and (closed_from is not None or closed_until is not None)
+        out.append({"ts": t.strftime("%Y-%m-%dT%H:%M:%S"), "b": 0 if shut else own, "a": 0 if shut else own,
+                    "wb": own, "wa": own, "rate": 0.0 if shut else rate, "pool": 18.23})
+        t += timedelta(minutes=step)
+    return out
+
+
+class ExchangeClosures(unittest.TestCase):
+    """2026-12-10 (Jack: "KXEURUSDEVENT-16DEC260500 a bunch of markets not quoting"): the floor
+    check's 10:17Z / 10:32Z reads counted Kalshi's Thursday 03:00-05:00 ET closure, when the bot
+    pulls every order, as the FX strikes' own downtime (uptime 0.28-0.31 against 1.00 before)
+    and turned 59 off at 10:32Z."""
+
+    T = "KXFOO-26DEC-T1"
+
+    def _measure(self, now, rows, closures=None):
+        _save_reg({"wt": _wave()})
+        L = {self.T: {"stop": "2026-12-13T05:00:00Z", "size": 1500}}
+        a = argparse.Namespace(aim=1.20, max_mult=5.0, real=0.65, window_min=60, keep_within=0.05, no_off=False)
+        res = pp.measure("wt", a, now=now, dash={"now": now.isoformat(), "rows": []}, rows={self.T: rows},
+                         bot={"started": now.timestamp() - 86400}, mult={self.T: 5.0}, L=L, closures=closures)
+        prev = {"at": (now - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ"), "off_candidates": [self.T]}
+        return res, res["markets"][0], pp.plan_resize(res, prev, a, now)
+
+    def test_the_published_thursday_gap_on_both_clocks_and_a_maintenance_window(self):
+        self.assertEqual(pp.closure_spans(SCHED, _z(2026, 12, 7), _z(2026, 12, 18)),
+                         [(_z(2026, 12, 10, 8), _z(2026, 12, 10, 10)), (_z(2026, 12, 17, 8), _z(2026, 12, 17, 10))])
+        self.assertEqual(pp.closure_spans(SCHED, _z(2026, 7, 8), _z(2026, 7, 11)),
+                         [(_z(2026, 7, 9, 7), _z(2026, 7, 9, 9))])                     # EDT: 07-09Z
+        self.assertEqual(pp.closure_spans(SCHED, _z(2026, 12, 11), _z(2026, 12, 16)), [])   # Fri-Tue open
+        mw = dict(SCHED, maintenance_windows=[{"start_datetime": "2026-12-12T15:00:00Z",
+                                               "end_datetime": "2026-12-12T16:30:00Z"}])
+        self.assertEqual(pp.closure_spans(mw, _z(2026, 12, 12), _z(2026, 12, 13)),
+                         [(_z(2026, 12, 12, 15), _z(2026, 12, 12, 16, 30))])
+
+    def test_no_schedule_an_uncovered_day_or_a_bad_one_reads_the_weekly_gap(self):
+        want, lo, hi = [(_z(2026, 12, 10, 8), _z(2026, 12, 10, 10))], _z(2026, 12, 9), _z(2026, 12, 11)
+        self.assertEqual(pp.closure_spans(None, lo, hi), want)
+        later = {"standard_hours": [{"start_time": "2030-01-01T00:00:00Z", "end_time": "2031-01-01T00:00:00Z"}]}
+        self.assertEqual(pp.closure_spans(later, lo, hi), want)
+        bad = {"standard_hours": [dict(SCHED["standard_hours"][0], thursday=[{"open_time": "x"}])]}
+        self.assertEqual(pp.closure_spans(bad, lo, hi), want)
+
+    def test_one_read_an_hour_and_a_failed_read_keeps_the_last_good_schedule(self):
+        kr, saved = sys.modules["kalshi_reads"], dict(pp._schedule_cache)
+        read0, calls = kr.read, []
+
+        def boom(*a, **k):
+            raise RuntimeError("down")
+        try:
+            pp._schedule_cache.update(at=0.0, sch=None)
+            kr.read = lambda path, params=None, timeout=None: calls.append(path) or {"schedule": SCHED}
+            self.assertEqual(pp.exchange_schedule(1000.0), SCHED)
+            self.assertEqual(pp.exchange_schedule(1060.0), SCHED)
+            self.assertEqual(calls, ["/exchange/schedule"])                              # cached
+            kr.read = boom
+            self.assertEqual(pp.exchange_schedule(1000.0 + pp.SCHEDULE_TTL_S + 1), SCHED)  # the last good one
+            pp._schedule_cache.update(at=0.0, sch=None)
+            self.assertIsNone(pp.exchange_schedule(9000.0))
+        finally:
+            kr.read = read0
+            pp._schedule_cache.clear()
+            pp._schedule_cache.update(saved)
+
+    def test_the_closures_cycles_are_not_read_and_the_strike_stays_on(self):
+        # the 10:32:31Z read: nothing rests 09:33-10:05Z (closed, then re-placing), then 1,422 a
+        # side at $0.62/day
+        now = datetime(2026, 12, 10, 10, 32, 31, tzinfo=timezone.utc)
+        rows = _fx_rows(datetime(2026, 12, 10, 9, 33, tzinfo=timezone.utc), now,
+                        closed_until=datetime(2026, 12, 10, 10, 5, tzinfo=timezone.utc))
+        res, m, plan = self._measure(now, rows)          # the schedule: the test's fallback gap
+        self.assertEqual(res["closures"], [["2026-12-10T08:00:00Z", "2026-12-10T10:00:00Z"]])
+        self.assertEqual((m["status"], m["uptime"]), ("judged", 1.0))
+        self.assertGreater(m["proj"], 1.2)
+        self.assertEqual(plan["off"], [])
+        # the same rows read the old way: uptime ~0.35, under $1 even at 5x, off on its 2nd read
+        _res, m0, plan0 = self._measure(now, rows, closures=[])
+        self.assertLess(m0["uptime"], 0.5)
+        self.assertEqual(plan0["off"], [self.T])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            pp.print_pace(dict(res, dash_at=None, bot_started=None, since_restart_min=600.0, rows_since=None,
+                               dash_age_min=1.0, listed=1))
+        self.assertIn("exchange closed 08:00-10:00Z in this window", out.getvalue())
+
+    def test_the_settle_after_it_reopens_and_reads_inside_it(self):
+        t = lambda h, mi=0: datetime(2026, 12, 10, h, mi, tzinfo=timezone.utc)   # noqa: E731
+        # 10:00-10:09Z the bot is still re-placing (nothing rests yet): not read either
+        rows = _fx_rows(t(9, 20), t(10, 20), closed_until=t(10, 9))
+        _res, m, plan = self._measure(t(10, 20), rows)
+        self.assertEqual((m["status"], m["uptime"]), ("judged", 1.0))
+        # a read inside the closure judges the rows before it (07:21-08:00Z, all resting)...
+        rows = _fx_rows(t(7, 21), t(8, 20), closed_from=t(8, 0))
+        _res, m, plan = self._measure(t(8, 20), rows)
+        self.assertEqual((m["status"], m["uptime"], plan["off"]), ("judged", 1.0, []))
+        # ...and one whose whole window was closed judges nothing: never off
+        rows = _fx_rows(t(8, 41), t(9, 40), closed_from=t(8, 0))
+        _res, m, plan = self._measure(t(9, 40), rows)
+        self.assertEqual((m["status"], plan["off"]), ("no rows", []))
+
+
 class Rescue(unittest.TestCase):
     """Jack 2026-12-04, on the crypto strikes under $1 even at the wave's 2x cap: "size up the 21
     crypto strikes instead of turning them off"."""

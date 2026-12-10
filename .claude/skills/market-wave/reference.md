@@ -147,5 +147,5 @@ Lookup tables for the market-wave runbook (`SKILL.md` beside this file). Read th
 - **Placement cap vs renewals:** every order renews every ~25 min, so ~9,000 resting orders need ~1,000 placements per ~3.6-min cycle just to stand; a big listing waits behind them (dark sides go first).
 - **The collateral budget charges selected markets, not list sizes:** turning list markets off frees nothing while they stay selected.
 - **The pick-off watch's 6 h lookback** alerts a fill the first time it crosses the bar, possibly hours after the fill; three such fills in a series pin the whole series at base.
-- **Kalshi's Thursday pause (3-5 AM ET, 08:00-10:00Z):** trading stops, the book empties and re-places after the reopen, and `run-logs/incentive-mm/exchange_pauses_<date>.jsonl` records it. The dark check texts during it (SKILL section 14).
+- **Kalshi's Thursday pause (3-5 AM ET, 08:00-10:00Z):** trading stops, the book empties and re-places after the reopen, and `run-logs/incentive-mm/exchange_pauses_<date>.jsonl` records it. The dark check texts during it (SKILL section 14). The \$1-floor check reads none of its cycles, nor the 10 min after (12/10; SKILL section 11, "How `pace` measures").
 - **Wave Pocket's page holds 256 KB:** its builder trims the older tabs first; the :8774 "Since 11/06" tab overlaps the newer registry waves (:8773 / :8771 retired 11/14).
