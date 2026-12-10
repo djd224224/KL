@@ -902,5 +902,206 @@ class TestSignedSeriesCatalog(unittest.TestCase):
         self.assertEqual((ok, miss), (1, 0))
 
 
+def _refused(code=401):
+    """A Carbon Arc answer whose raise_for_status raises requests' own HTTPError."""
+    r = mock.Mock()
+    r.status_code = code
+    r.json.return_value = {"detail": "Unauthorized"}
+    r.raise_for_status.side_effect = caf.requests.HTTPError(
+        f"{code} Client Error: Unauthorized", response=r)
+    return r
+
+
+@mock.patch.object(caf, "CA_SERIES_MAP_EXTRA", {})
+@mock.patch.object(caf, "CA_SCHEDULE_DATASETS", {})
+class TestRefusedFeed(unittest.TestCase):
+    """Review R-261209-07 (Jack 2026-12-10: "do the housekeeping"): since the
+    subscription ended (12/06) every sweep 401'd, raised, and the bot logged
+    a failure on each start. A refusal is now remembered: (0, 0), no raise,
+    NO WRITE (the fair file stays exactly as it is, so nothing quoted
+    changes), one probe an hour with no catalog read, and one line per ET
+    day. IMM_CA_FAIR_FORCE=1 restores the old behaviour."""
+
+    T0 = datetime(2026, 9, 26, 20, 0, tzinfo=timezone.utc)      # 16:00 EDT 9/26
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="caf_refused_")
+        self.out = os.path.join(self.tmp, "carbon_arc_fair.json")
+        self.vint = os.path.join(self.tmp, "vint.jsonl")
+        self.auth = os.path.join(self.tmp, "carbon_arc_feed_auth.json")
+        self.idle = os.path.join(self.tmp, "carbon_arc_refresh_idle.json")
+        self.cfg = os.path.join(self.tmp, "carbonarc_feed.json")    # absent
+        self.smap = {"KXAMZNCC": {"prism": "P1", "entity": "Amazon"},
+                     "KXWMTCC": {"prism": "P2", "entity": "Walmart"}}
+        for p in (mock.patch.object(caf, "CA_AUTH_STATE_FILE", self.auth),
+                  mock.patch.object(caf, "CA_IDLE_STATE_FILE", self.idle),
+                  mock.patch.object(caf, "CA_FEED_CONFIG", self.cfg),
+                  mock.patch.object(caf, "CA_AUTH_RETRY_SECS", 3600.0),
+                  mock.patch.object(caf, "feed_settings", return_value=("", "tok")),
+                  mock.patch.dict(os.environ, {caf.CA_FORCE_ENV: "",
+                                               "IMM_CA_FEED_URL": "",
+                                               "IMM_CA_FEED_TOKEN": ""})):
+            p.start()
+            self.addCleanup(p.stop)
+        # the last good sweep's file, as the 12/05 one sits on the box
+        caf.write_fair_file(self.out, payload={"prisms": [
+            _prism("P1", [_entity("Amazon", [("2026-09-23", 108.64)], HIST)]),
+            _prism("P2", [_entity("Walmart", [("2026-09-23", 101.2)], HIST)])]},
+            now=self.T0 - timedelta(days=1), series_map=self.smap,
+            vintage_path=self.vint)
+        with open(self.out, "rb") as f:
+            self.before = f.read()
+        self.mtime = os.path.getmtime(self.out)
+        self.gets = []
+
+    def sweep(self, now, answer=None, **kw):
+        """One refresher pass. `answer(url)` is Carbon Arc's reply; None = any
+        GET fails the test. Returns (result, lines logged)."""
+        def fake_get(url, params=None, headers=None, timeout=None):
+            self.gets.append(url)
+            if answer is None:
+                raise AssertionError(f"no read while held: {url}")
+            return answer(url)
+        with mock.patch.object(caf.requests, "get", side_effect=fake_get), \
+                mock.patch.object(caf, "_log") as log:
+            out = caf.write_fair_file(self.out, now=now, vintage_path=self.vint, **kw)
+        return out, [c.args[0] for c in log.call_args_list]
+
+    def assert_file_untouched(self):
+        with open(self.out, "rb") as f:
+            self.assertEqual(f.read(), self.before)
+        self.assertEqual(os.path.getmtime(self.out), self.mtime)
+
+    def state(self):
+        with open(self.auth, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_a_refusal_is_no_raise_and_no_write(self):
+        out, lines = self.sweep(self.T0, answer=lambda u: _refused(401))
+        self.assertEqual(out, (0, 0))
+        self.assert_file_untouched()
+        self.assertEqual(len(self.gets), 1)              # died on the first read
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("! Carbon Arc refused the feed (HTTP 401)"))
+        self.assertIn(caf.CA_FORCE_ENV, lines[0])
+        st = self.state()
+        self.assertEqual((st["status"], st["logged"]), (401, "2026-09-26"))
+        self.assertEqual(st["last_try"], self.T0.timestamp())
+        # a 403 is a refusal too
+        self.assertEqual(caf.auth_status(_refused(403).raise_for_status.side_effect), 403)
+        self.assertIsNone(caf.auth_status(RuntimeError("HTTP 401")))
+
+    def test_held_without_a_read_until_the_hourly_probe(self):
+        self.sweep(self.T0, answer=lambda u: _refused())
+        n = len(self.gets)
+        for mins in (2, 30, 59):
+            out, lines = self.sweep(self.T0 + timedelta(minutes=mins))     # any GET fails
+            self.assertEqual((out, lines), ((0, 0), []))
+        self.assertEqual(len(self.gets), n)
+        # the probe: one read, and no catalog read even with the map expired
+        with open(self.out, encoding="utf-8") as f:
+            data = json.load(f)
+        data["series_map_ts"] = 0.0
+        with open(self.out, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        with open(self.out, "rb") as f:
+            self.before = f.read()
+        self.mtime = os.path.getmtime(self.out)
+        with mock.patch.object(caf, "fetch_series_map",
+                               side_effect=AssertionError("no catalog read while refused")):
+            out, lines = self.sweep(self.T0 + timedelta(minutes=61),
+                                    answer=lambda u: _refused())
+        self.assertEqual((out, lines), ((0, 0), []))      # same ET day: no second line
+        self.assertEqual(len(self.gets), n + 1)
+        self.assert_file_untouched()
+        self.assertEqual(self.state()["last_try"],
+                         (self.T0 + timedelta(minutes=61)).timestamp())
+
+    def test_one_line_per_et_day(self):
+        self.sweep(self.T0, answer=lambda u: _refused())
+        with mock.patch.object(caf, "CA_AUTH_RETRY_SECS", 7 * 86400.0):
+            # 23:30 EDT 9/26, then 00:30 and 12:00 EDT 9/27: held, no read
+            lines = [self.sweep(self.T0 + timedelta(hours=h))[1]
+                     for h in (7.5, 8.5, 20)]
+        self.assertEqual([len(x) for x in lines], [0, 1, 0])
+        self.assertTrue(lines[1][0].startswith("Carbon Arc feed still refused (HTTP 401"))
+        self.assertNotIn("! ", lines[1][0][:3])          # a reminder, not a new error
+        self.assertEqual(self.state()["logged"], "2026-09-27")
+        self.assert_file_untouched()
+
+    def test_a_feed_settings_change_probes_at_once(self):
+        self.sweep(self.T0, answer=lambda u: _refused())
+        with open(self.cfg, "w", encoding="utf-8") as f:
+            json.dump({"note": "a new token would go here"}, f)
+        n = len(self.gets)
+        self.sweep(self.T0 + timedelta(minutes=2), answer=lambda u: _refused())
+        self.assertEqual(len(self.gets), n + 1)
+
+    def test_accepted_again_clears_the_state_and_writes(self):
+        self.sweep(self.T0, answer=lambda u: _refused())
+
+        def ok(url):
+            pid = url.rsplit("/", 1)[1]
+            name = {"P1": "Amazon", "P2": "Walmart"}[pid]
+            return _resp(200, _prism(pid, [_entity(name, [("2026-09-24", 109.0)], HIST)],
+                                     data_through="2026-09-24"))
+        later = self.T0 + timedelta(hours=1, minutes=1)
+        out, lines = self.sweep(later, answer=ok)
+        self.assertEqual(out, (2, 0))
+        self.assertTrue(any(l.startswith("Carbon Arc feed accepted again") for l in lines))
+        self.assertNotIn("status", self.state())
+        with open(self.out, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["entries"]["KXAMZNCC"]["fetched_at"],
+                             later.isoformat())
+        # ...and the next sweep reads as before
+        self.assertEqual(self.sweep(later + timedelta(minutes=2), answer=ok)[0], (2, 0))
+
+    def test_the_force_flag_raises_as_before(self):
+        with mock.patch.dict(os.environ, {caf.CA_FORCE_ENV: "1"}):
+            with self.assertRaises(caf.requests.HTTPError):
+                self.sweep(self.T0, answer=lambda u: _refused())
+        self.assertFalse(os.path.exists(self.auth))
+        # ...and reads through a remembered refusal
+        self.sweep(self.T0, answer=lambda u: _refused())
+        n = len(self.gets)
+        with mock.patch.dict(os.environ, {caf.CA_FORCE_ENV: "1"}):
+            with self.assertRaises(caf.requests.HTTPError):
+                self.sweep(self.T0 + timedelta(minutes=2), answer=lambda u: _refused())
+        self.assertEqual(len(self.gets), n + 1)
+        self.assert_file_untouched()
+
+    def test_other_errors_still_raise_and_are_not_remembered(self):
+        with self.assertRaises(RuntimeError):          # every prism read a 500
+            self.sweep(self.T0, answer=lambda u: _resp(500, {}))
+        self.assertFalse(os.path.exists(self.auth))
+        self.assert_file_untouched()
+
+    def test_no_admitted_series_reads_and_writes_nothing(self):
+        out, lines = self.sweep(self.T0, admitted=lambda s: False)     # any GET fails
+        self.assertEqual(out, (0, 0))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("idle", lines[0])
+        self.assertEqual(self.sweep(self.T0 + timedelta(minutes=2),
+                                    admitted=lambda s: False)[1], [])
+        self.assert_file_untouched()
+        # one series admitted: the sweep runs (here, into the refusal)
+        out, lines = self.sweep(self.T0, admitted=lambda s: s == "KXWMTCC",
+                                answer=lambda u: _refused())
+        self.assertEqual(len(self.gets), 1)
+        with mock.patch.dict(os.environ, {caf.CA_FORCE_ENV: "1"}):
+            with self.assertRaises(caf.requests.HTTPError):
+                self.sweep(self.T0 + timedelta(hours=2), admitted=lambda s: False,
+                           answer=lambda u: _refused())
+
+
+class TestStateFileNames(unittest.TestCase):
+    def test_never_read_as_fair_files(self):
+        # imm_fair_marks reads every *fair*.json in the status dir
+        for p, want in ((caf.CA_AUTH_STATE_FILE, "carbon_arc_feed_auth.json"),
+                        (caf.CA_IDLE_STATE_FILE, "carbon_arc_refresh_idle.json")):
+            self.assertEqual(os.path.basename(p), want)
+            self.assertNotIn("fair", os.path.basename(p))
+
+
 if __name__ == "__main__":
     unittest.main()
