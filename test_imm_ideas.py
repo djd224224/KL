@@ -875,7 +875,8 @@ class TestStops(unittest.TestCase):
                          f"blocked in the bot; no dated decision in {ii.STOP_LOOKBACK_DAYS} days of git log")
         self.assertIsNone(facts["KXFREE"]["line"])
         self.assertTrue(facts["KXFROZE"]["line"].startswith("frozen in the bot"))
-        self.assertEqual(meta, {"patterns": 1, "commits": 4, "hand_cuts": 0, "errors": [], "stopped": 3})
+        self.assertEqual(meta, {"patterns": 1, "commits": 4, "hand_cuts": 0, "errors": [], "stopped": 3,
+                                "reopened": 0})
 
     def test_the_verdict_before_the_pattern(self):
         # R-261209-05 (Jack 2026-12-10: "do the housekeeping"): a far KXCPI market the bot
@@ -903,6 +904,119 @@ class TestStops(unittest.TestCase):
         self.assertEqual(facts["KXCPI"]["line"], stop)
         self.assertEqual(facts["KXECONSTATCPI"]["line"], stop)
         self.assertEqual(meta["stopped"], 4)
+
+
+# beca42d's subject, cut to what is read: Jack's word, the clause that re-opens core CPI, and
+# the one that keeps headline CPI blocked
+REOPEN = ("beca42d", "2026-11-28",
+          'imm launcher: KXTRUMPADMINLEAVE joins the nights family and core CPI re-opens (review R-261127-09 + '
+          'R-261127-08; Jack 2026-11-28: "do 3,4,5") -- (1) KXTRUMPADMINLEAVE goes on IMM_ASTEST_MLB_SERIES: its '
+          '00-07 ET block is quiet. (2) IMM_CPI_PILOT_UNTIL=2099-01-01T00:00:00+00:00 re-opens KXCPICOREYOY '
+          '(CPI_PILOT_FAMILIES) under the pilot\'s own guards: the weekday 08:25-11:05 ET blackout, out 7 days '
+          'before each release, normal size; headline CPI stays blocked.')
+STOP_FOO = ("s1", "2026-11-20", 'imm: KXFOO off (Jack 2026-11-20: "stop KXFOO")')
+
+
+class TestReopen(unittest.TestCase):
+    """12/10: KXCPICOREYOY read "Jack stopped it" (4a2d4eb, 11/11: "stop quoting CPI") two
+    weeks after he re-opened it (beca42d, 11/28: "do 3,4,5" on "... re-opens KXCPICOREYOY"):
+    a later re-open of the same series now supersedes his stop."""
+
+    def test_the_11_28_re_open_supersedes_the_11_11_stop(self):
+        commits = [REOPEN] + COMMITS
+        stop, r = ii.stop_record("KXCPICOREYOY", "CPI", commits)
+        self.assertEqual((stop["sha"], stop["said"], stop["how"]), ("4a2d4eb", "2026-11-11", "names it"))
+        self.assertEqual((r["sha"], r["date"], r["said"], r["quote"], r["how"], r["words"]),
+                         ("beca42d", "2026-11-28", "2026-11-28", "do 3,4,5", "the commit re-opens it on his word",
+                          "re-opens KXCPICOREYOY"))
+        self.assertIsNone(ii.stop_decision("KXCPICOREYOY", "CPI", commits))
+        self.assertIsNone(ii.stop_decision("KXCPICOREYOY", None, commits))
+        # what the commit does not re-open: headline CPI by the block's word ("core CPI re-opens"
+        # is not its re-open), KXCPICORE by its name in the stop
+        self.assertEqual(ii.stop_decision("KXCPIYOY", "CPI", commits)["sha"], "4a2d4eb")
+        self.assertEqual(ii.stop_decision("KXCPICORE", "CPI", commits)["sha"], "4a2d4eb")
+        self.assertIsNone(ii.stop_record("KXCPICORE", "CPI", commits)[1])
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_REOPEN": "0"}):         # the kill switch
+            self.assertEqual(ii.stop_record("KXCPICOREYOY", "CPI", commits), (stop, None))
+            self.assertEqual(ii.stop_decision("KXCPICOREYOY", "CPI", commits)["sha"], "4a2d4eb")
+
+    def test_his_own_words_and_his_block_word(self):
+        own = ("r1", "2026-11-25", 'imm: KXFOO (Jack 2026-11-25: "ok, turn KXFOO back on")')
+        self.assertEqual(ii.stop_record("KXFOO", None, [own, STOP_FOO])[1]["how"], "his words name it")
+        self.assertIsNone(ii.stop_decision("KXFOO", None, [own, STOP_FOO]))
+        # naming only the block's word, his word lifts a stop by that word, never one by name
+        word = ("r2", "2026-11-30", 'imm: the CPI family (Jack 2026-11-30: "quote CPI again")')
+        _s, r = ii.stop_record("KXCPIYOY", "CPI", [word] + COMMITS)
+        self.assertEqual((r["sha"], r["how"]), ("r2", "his words name its block's word CPI"))
+        self.assertIsNone(ii.stop_decision("KXCPIYOY", "CPI", [word] + COMMITS))
+        self.assertEqual(ii.stop_decision("KXCPICORE", "CPI", [word] + COMMITS)["sha"], "4a2d4eb")
+
+    def test_what_is_not_a_re_open(self):
+        cases = {
+            "dated before the stop": 'imm: re-opens KXFOO (Jack 2026-11-19: "yes")',
+            "a negation": 'imm: the pilot does not re-open KXFOO (Jack 2026-11-25: "ok")',
+            "his word is about another market": 'imm: KXFOO and KXBAR back on (Jack 2026-11-25: "re-open KXBAR")',
+            "an event of it": 'imm: KXFOO-26DEC back on (Jack 2026-11-25: "yes")',
+            "a wave relight": 'wave_alert: KXFOO relight listed (Jack 2026-11-25: "reword the alert")',
+            "a guard resume": 'imm: KXFOO resumes after its breaker (Jack 2026-11-25: "ok")',
+            "no word of his": "imm: re-opens KXFOO",
+            "too far apart": 'imm: re-opens the pilot family with its own guards for KXFOO (Jack 2026-11-25: "yes")',
+            "an out-word between": 'imm: KXFOO stays out, back in March (Jack 2026-11-25: "yes")',
+            "a question he answered": 'imm: KXFOO (Jack 2026-11-25: "yes", on "re-open KXFOO?")',
+        }
+        for why, subj in cases.items():
+            self.assertEqual(ii.stop_decision("KXFOO", None, [("r", "2026-11-25", subj), STOP_FOO])["sha"], "s1", why)
+        # a stop's own commit re-opens nothing: his stop word there is the newer stop
+        for subj in ('imm: KXFOO off; KXBAR re-opens (Jack 2026-11-25: "stop KXFOO")',
+                     'imm: KXFOO re-opens later (Jack 2026-11-25: "pause it for now")'):
+            self.assertEqual(ii.stop_decision("KXFOO", None, [("b1", "2026-11-25", subj), STOP_FOO])["sha"], "b1")
+        # "un-block" is no stop word: his re-open (with the kill switch, the newest stop, as before)
+        unb = [("u1", "2026-11-25", 'imm: KXFOO (Jack 2026-11-25: "un-block KXFOO")'), STOP_FOO]
+        self.assertEqual(ii.stop_record("KXFOO", None, unb)[1]["sha"], "u1")
+        self.assertIsNone(ii.stop_decision("KXFOO", None, unb))
+        self.assertIsNone(ii.stop_decision("KXFOO", None, unb[:1]))       # and alone it stops nothing
+        with mock.patch.dict(os.environ, {"IMM_IDEAS_REOPEN": "0"}):
+            self.assertEqual(ii.stop_decision("KXFOO", None, unb)["sha"], "u1")
+        # "dont quote it again" stays his stop
+        dq = ("d1", "2026-11-25", 'imm: KXFOO (Jack 2026-11-25: "dont quote KXFOO again")')
+        self.assertEqual(ii.stop_decision("KXFOO", None, [dq, STOP_FOO])["sha"], "d1")
+
+    def test_a_later_stop_stands_again(self):
+        reopen = ("r1", "2026-11-25", 'imm: re-opens KXFOO (Jack 2026-11-25: "yes")')
+        stop2 = ("s2", "2026-12-01", 'imm: KXFOO off again (Jack 2026-12-01: "stop KXFOO")')
+        reopen2 = ("r2", "2026-12-05", 'imm: KXFOO back on the list (Jack 2026-12-05: "do 2")')
+        self.assertIsNone(ii.stop_decision("KXFOO", None, [reopen, STOP_FOO]))
+        self.assertEqual(ii.stop_decision("KXFOO", None, [stop2, reopen, STOP_FOO])["sha"], "s2")
+        stop, r = ii.stop_record("KXFOO", None, [reopen2, stop2, reopen, STOP_FOO])
+        self.assertEqual((stop["sha"], r["sha"], r["words"]), ("s2", "r2", "KXFOO back on"))
+
+    def _facts(self, why, env=None):
+        with mock.patch.object(ii, "bot_block_patterns", return_value=(["(?!.*PARTYCOMBO$).*CPI.*"], None)), \
+                mock.patch.object(ii, "git_subjects", return_value=([REOPEN] + COMMITS, None)), \
+                mock.patch.object(ii, "bot_rejections", return_value=({}, None)), \
+                mock.patch.object(ii, "bot_hand_cuts", return_value=([], None)), \
+                mock.patch.dict(os.environ, env or {}):
+            return ii.stop_facts(why)
+
+    def test_stop_facts(self):
+        # blocked (the pilot's blackout, 7 days before a release): the block stays, his re-open beside it
+        facts, meta = self._facts({"KXCPICOREYOY": "blocklisted"})
+        f = facts["KXCPICOREYOY"]
+        self.assertIsNone(f["decision"])
+        self.assertEqual(f["line"], 'blocked in the bot (pattern (?!.*PARTYCOMBO$).*CPI.*); Jack 2026-11-28 re-opened '
+                                    'it: "do 3,4,5" (beca42d, 2026-11-28: "re-opens KXCPICOREYOY"), after his '
+                                    '2026-11-11 stop (4a2d4eb)')
+        self.assertEqual((f["reopened"]["sha"], f["reopened"]["stop"]["sha"]), ("beca42d", "4a2d4eb"))
+        # no verdict (the not-enrolled page, the plan checks) or an admitted one: clean
+        facts, meta = self._facts({"KXCPICOREYOY": "", "KXCPIYOY": "", "KXCPICORE": "under payout floor"})
+        self.assertEqual((facts["KXCPICOREYOY"]["line"], facts["KXCPICOREYOY"]["decision"]), (None, None))
+        self.assertEqual(facts["KXCPIYOY"]["decision"]["sha"], "4a2d4eb")
+        self.assertEqual(facts["KXCPICORE"]["decision"]["sha"], "4a2d4eb")
+        self.assertIsNone(facts["KXCPIYOY"]["reopened"])
+        self.assertEqual((meta["stopped"], meta["reopened"]), (2, 1))
+        facts, meta = self._facts({"KXCPICOREYOY": ""}, {"IMM_IDEAS_REOPEN": "0"})     # the kill switch
+        self.assertEqual(facts["KXCPICOREYOY"]["decision"]["sha"], "4a2d4eb")
+        self.assertEqual((meta["stopped"], meta["reopened"]), (1, 0))
 
 
 class TestMemberSizes(unittest.TestCase):

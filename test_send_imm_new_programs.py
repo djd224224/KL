@@ -570,6 +570,123 @@ class BotColumn(unittest.TestCase):
             rec, res, datetime(2026, 10, 26, 21, 0, tzinfo=timezone.utc)), "")
 
 
+class FarCpi(unittest.TestCase):
+    """12/10: the gap scan's far-CPI fix (6552282, review R-261209-05) in the BOT cell. A
+    far KXCPI / KXECONSTATCPI market the fair file does not price right now (the release
+    stand-aside, a stale file, a month not priced yet) answers "blocked", so a new far CPI
+    event the bot quotes read "blocked (config)", under Jack's 11/11 CPI stop."""
+
+    REL = datetime(2026, 12, 10, 13, 30, tzinfo=timezone.utc)         # the 12/10 CPI release
+    IN_WINDOW = datetime(2026, 12, 10, 11, 30, tzinfo=timezone.utc)   # 06:30 ET: inside its stand-aside
+    OUT = datetime(2026, 12, 9, 15, 0, tzinfo=timezone.utc)
+    EV, T = "KXCPI-27MAY", ("KXCPI-27MAY-T0.3", "KXCPI-27MAY-T0.4")
+    CLOSE = "2027-06-10T12:29:00Z"                                     # releases 2027-06-10: 90+ days out
+    PAUSED = {"pause": REL.timestamp(), "why": "release stand-aside"}
+    WHY = {"pause": None, "why": "fair file 120 min old"}
+    NO_FAIR = "far CPI: no fair (fair file 120 min old)"
+
+    def setUp(self):
+        clear_files()
+        for p in (mock.patch.dict(imm._cpi_far_state, {"mtime": 1.0, "markets": {}, "events": {}}),
+                  mock.patch.object(imm, "CPI_FAR_SERIES", ("KXCPI", "KXECONSTATCPI")),
+                  mock.patch.object(np.gaps, "FAR_CPI", True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def rec(self, tickers=None, series="KXCPI", event=None):
+        tickers = tickers or self.T
+        return {"event": event or self.EV, "series": series, "tickers": set(tickers),
+                "live_tickers": set(tickers), "pool_day": 20.0, "pool_total": 600.0,
+                "start": self.OUT - timedelta(hours=3), "end": self.OUT + timedelta(days=30),
+                "target": 1000.0, "dfs": {0.5}, "n_programs": len(tickers)}
+
+    def details(self, tickers=None, close=None, status="active"):
+        return {t: {"ticker": t, "event_ticker": t.rsplit("-", 1)[0], "status": status,
+                    "close_time": close or self.CLOSE} for t in (tickers or self.T)}
+
+    def cell(self, now, fair, rec=None, details=None):
+        return np.far_cpi_cell(rec or self.rec(), self.details() if details is None else details,
+                               imm.EventStartResolver(), now, fair)
+
+    def test_a_far_event_reads_its_fair_not_the_cpi_stop(self):
+        for t in self.T:                                   # what the cell stands on: the bot blocks it
+            self.assertTrue(imm.IncentiveMarketMaker._blocked(t))
+        self.assertEqual(self.cell(self.OUT, self.WHY), self.NO_FAIR)
+        self.assertEqual(self.cell(self.IN_WINDOW, self.PAUSED), np.gaps.FAR_CPI_PAUSED)
+        res = imm.EventStartResolver()
+        far = lambda r: np.far_cpi_cell(r, self.details(), res, self.OUT, self.WHY)   # noqa: E731
+        self.assertEqual(np.bot_status(self.rec(), set(), res, self.OUT, far_cpi=far), self.NO_FAIR)
+        self.assertEqual(np.bot_status(self.rec(), set(), res, self.OUT), "blocked (config)")   # no reader
+        for lab in (np.gaps.FAR_CPI_PAUSED, self.NO_FAIR):   # bot-eligible in the headline, not "blocked"
+            self.assertFalse(lab.startswith(("not allowlisted", "blocked")))
+
+    def test_the_block_stands(self):
+        # inside the bot's 90-day line (KXCPI-27JAN releases 2027-02-11): Jack's CPI stop is the rule
+        near = ("KXCPI-27JAN-T0.2",)
+        self.assertIsNone(self.cell(self.OUT, self.WHY, self.rec(near, event="KXCPI-27JAN"),
+                                    self.details(near, "2027-02-11T13:29:00Z")))
+        # a market the read missed, or no longer open
+        self.assertIsNone(self.cell(self.OUT, self.WHY, details={self.T[0]: self.details()[self.T[0]]}))
+        self.assertIsNone(self.cell(self.OUT, self.WHY, details=self.details(status="closed")))
+        with mock.patch.object(imm, "ENS_SKIP_MARKETS", frozenset({self.T[1]})):
+            self.assertIsNone(self.cell(self.OUT, self.WHY))           # another block holds one market
+        core = ("KXCPICOREYOY-27MAY-T3.0",)                            # not a far-CPI series
+        self.assertIsNone(self.cell(self.OUT, self.WHY, self.rec(core, "KXCPICOREYOY", "KXCPICOREYOY-27MAY"),
+                                    self.details(core)))
+        with mock.patch.object(np.gaps, "FAR_CPI", False):             # the kill switch, IMM_GAPS_FAR_CPI=0
+            self.assertIsNone(self.cell(self.OUT, self.WHY))
+
+    class _Client(FakeClient):
+        markets: dict = {}
+
+        def get_markets(self, tickers="", limit=0):
+            self.calls.append(("get_markets", tickers))
+            return {"markets": [self.markets[t] for t in tickers.split(",") if t in self.markets]}
+
+    def test_the_reader_reads_only_when_asked_and_never_raises(self):
+        c = self._Client([])
+        c.markets = self.details()
+        res = imm.EventStartResolver()
+        with mock.patch.object(np.gaps, "far_cpi_fair_state", return_value=self.WHY) as st:
+            far = np.far_cpi_reader(c, res, self.OUT)
+            self.assertEqual(np.bot_status(self.rec(), {self.T[0]}, res, self.OUT, far_cpi=far), "quoting 1/2")
+            self.assertEqual((c.calls, st.call_count), ([], 0))            # a quoting event asks nothing
+            for _ in range(2):
+                self.assertEqual(np.bot_status(self.rec(), set(), res, self.OUT, far_cpi=far), self.NO_FAIR)
+            self.assertEqual((len(c.calls), st.call_count), (2, 1))        # its markets each time, the file once
+        with mock.patch.object(np.gaps, "far_cpi_fair_state", side_effect=RuntimeError("boom")):
+            self.assertEqual(np.bot_status(self.rec(), set(), res, self.OUT,
+                                           far_cpi=np.far_cpi_reader(c, res, self.OUT)), "blocked (config)")
+
+    def test_the_email(self):
+        rows = [prog(t, NOW - timedelta(hours=2), NOW + timedelta(days=30)) for t in self.T]
+        c = self._Client(rows)
+        c.markets = self.details()
+        with mock.patch.object(imm, "build_client", return_value=c), \
+                mock.patch.object(np.gaps, "far_cpi_fair_state", return_value=self.PAUSED):
+            text, html, _subject, events, _seen = np.build_report(NOW)
+        self.assertEqual(events[self.EV]["bot"], np.gaps.FAR_CPI_PAUSED)
+        self.assertIn("bot-eligible: 1 event(s)", text)
+        self.assertIn(np.gaps.FAR_CPI_PAUSED, html)
+        text.encode("ascii")
+
+    def test_the_dashboards_new_launch_rows(self):
+        # the dashboard's programs read (imm_dashboard.fetch_programs) takes the same cell, so
+        # its new-launch flags no longer file a far CPI launch as a standing decision
+        rows = [prog(t, NOW - timedelta(hours=2), NOW + timedelta(days=30)) for t in self.T]
+        c = self._Client(rows)
+        c.markets = self.details()
+        cache = tempfile.mkdtemp(prefix="imm_newprog_dash_")
+        self.addCleanup(__import__("shutil").rmtree, cache, True)
+        with mock.patch.object(imm, "build_client", return_value=c), \
+                mock.patch.object(np.dash, "CACHE_DIR", cache), \
+                mock.patch.object(np.gaps, "far_cpi_fair_state", return_value=self.WHY):
+            out = np.dash.fetch_programs(np.gaps, imm, NOW)
+        self.assertEqual(out[self.EV]["bot"], self.NO_FAIR)
+        self.assertFalse(np.dash._deliberate({"bot": out[self.EV]["bot"]}))
+        self.assertTrue(np.dash._deliberate({"bot": "blocked (config)"}))
+
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------

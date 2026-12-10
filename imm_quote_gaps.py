@@ -198,7 +198,8 @@ DEAD_REASONS = frozenset(
 # otherwise it reads "far CPI: no fair (<why>)", the file's why_none or its age (the
 # bot fails closed: visible, never deliberate). Inside 90 days a market stays
 # "blocklisted": there Jack's stop is the rule (KXCPI-27JAN, KXECONSTATCPI-27FEB11).
-# IMM_GAPS_FAR_CPI=0 puts back the pattern alone, here and in imm_ideas.stop_facts.
+# IMM_GAPS_FAR_CPI=0 puts back the pattern alone, here and in imm_ideas.stop_facts
+# (and the new-programs email's bot cell, send_imm_new_programs.far_cpi_cell, 12/10).
 FAR_CPI = os.environ.get("IMM_GAPS_FAR_CPI", "1") != "0"
 FAR_CPI_PAUSED = "far CPI: release stand-aside"
 

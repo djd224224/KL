@@ -21,8 +21,9 @@ email):
   * then the full table: what the event is in plain English, how many
     markets carry programs, the pool in $/day and in total-period $, the
     program window in ET, the target depth, and what the bot is doing about
-    it (quoting / allowed / blocked / not allowlisted, plus a cutoff flag
-    when the bot provably cannot earn the pool). Sorted biggest pool first.
+    it (quoting / allowed / blocked / not allowlisted / far CPI with no
+    fair right now, plus a cutoff flag when the bot provably cannot earn
+    the pool). Sorted biggest pool first.
 Both carry a TOTAL row across EVERY new event (not just the rows shown).
   * between them, UPCOMING PROGRAMS (Jack 2026-11-12: "yes add 'upcoming
     incentive markets' to the morning new-programs email, ranked by
@@ -452,8 +453,81 @@ def _guard_names(guards) -> str:
     return ", ".join(names[:2]) + (f" +{len(names) - 2}" if len(names) > 2 else "")
 
 
+# FAR CPI IS NOT THE CPI STOP HERE EITHER (12/10; the gap scan's fix, 6552282, review
+# R-261209-05). The bot quotes a KXCPI / KXECONSTATCPI market whose release is 90+ days
+# out while cpi_far_fair.json prices it (incentive_mm.cpi_far_priced, the one exception to
+# the ".*CPI.*" block). bot_status asks the bot about each program market of a new event,
+# and a market the file does not price right now -- the file is EMPTY BY DESIGN from 8 h
+# before to 6 h after each CPI release (the morning email on a release day sits inside it),
+# stale, or not yet pricing a just-listed month -- answers "blocked": so a new far CPI
+# event the bot quotes read "blocked (config)", under Jack's 11/11 "stop quoting CPI".
+# Now an event whose markets are all blocked asks the gap scan's own question of each
+# (imm_quote_gaps.far_cpi_verdict: is the far-CPI exception its only block, and is it
+# outside the bot's 90-day line -- build_meta's close-anchored cutoff, off one market
+# read of the event's markets): if every market says yes, the cell reads
+# "far CPI: release stand-aside" inside the stand-aside, else "far CPI: no fair (<why>)".
+# Unlike the scan it does not drop the row: this email lists every new event. A market
+# the read misses, another block, or inside 90 days: "blocked (config)" as before (Jack's
+# stop is the rule there). IMM_GAPS_FAR_CPI=0 (the gap scan's switch): as before.
+
+def far_cpi_cell(rec: dict, details: dict, resolver, now: datetime, fair: dict):
+    """The far-CPI cell for an event whose markets the bot all blocks: the gap
+    scan's far_cpi_verdict when every market gets one (they share the
+    release, so the same one), else None (the block stands). `details`:
+    {ticker: market} (gaps.bulk_market_details); `fair`:
+    gaps.far_cpi_fair_state's answer."""
+    if not gaps.FAR_CPI or not gaps._far_cpi_series(rec["series"]):
+        return None
+    bot = _BotView(resolver)
+    n = max(1, len(rec["tickers"]))
+    info = {"dollars_per_day": rec.get("pool_day", 0.0) / n, "start": rec.get("start"),
+            "end": rec.get("end"), "target": rec.get("target", 0.0), "df": 0.5}
+    verdicts = []
+    for t in sorted(rec["tickers"]):
+        m = details.get(t)
+        if not m or m.get("status") not in ("active", "open"):
+            return None
+        v = gaps.far_cpi_verdict(bot, t, gaps.build_meta(bot, t, info, m, now), now, fair)
+        if v is None:
+            return None
+        verdicts.append(v)
+    return Counter(verdicts).most_common(1)[0][0] if verdicts else None
+
+
+class _BotView:
+    """What build_meta and far_cpi_verdict ask of a bot, without one: its
+    event-start resolver and its config verdict (_blocked)."""
+
+    def __init__(self, resolver):
+        self.resolver = resolver
+
+    @staticmethod
+    def _blocked(ticker: str) -> bool:
+        return imm.IncentiveMarketMaker._blocked(ticker)
+
+
+def far_cpi_reader(client, resolver, now: datetime):
+    """far_cpi(rec) for bot_status: reads the event's markets (one call per 50)
+    and the fair file once, only when asked -- a far-CPI-series event whose
+    markets the bot all blocks. Never raises: a failed read leaves the block."""
+    cache: dict = {}
+
+    def read(rec):
+        if not gaps.FAR_CPI or not gaps._far_cpi_series(rec["series"]):
+            return None
+        try:
+            if "fair" not in cache:
+                cache["fair"] = gaps.far_cpi_fair_state(now)
+            details = gaps.bulk_market_details(client, sorted(rec["tickers"]))
+            return far_cpi_cell(rec, details, resolver, now, cache["fair"])
+        except Exception as e:                    # the cell, never the email
+            log(f"! far CPI read failed for {rec.get('event')} ({e!r}); it reads blocked")
+            return None
+    return read
+
+
 def bot_status(rec: dict, quoted: set, resolver, now: datetime,
-               held=None) -> str:
+               held=None, far_cpi=None) -> str:
     """One cell: ALLOWLIST policy plus whether the bot is already quoting the
     event, and the cutoff flag when its pool is provably unreachable.
 
@@ -461,6 +535,9 @@ def bot_status(rec: dict, quoted: set, resolver, now: datetime,
     load_guard_holds) the selected ones a gate keeps dark right now. Those
     are named, not counted as quoting: selection alone said "quoting" on
     KXLOWTPERIOD for a day while its fair gate held every strike.
+
+    `far_cpi` (far_cpi_reader): asked only for an event whose markets the bot
+    all blocks; its far-CPI cell replaces "blocked (config)" (see above).
 
     Deliberately not the full admission chain — the no-new gate, ROI, payout
     floor, slots and capacity are the 7:20 quote-gaps email's job, on the same
@@ -486,6 +563,10 @@ def bot_status(rec: dict, quoted: set, resolver, now: datetime,
         label = f"quoted earlier {rec['n_ever']}/{len(tickers)}"
     elif n_allowed == 0:
         blocked = any(imm.IncentiveMarketMaker._blocked(t) for t in tickers)
+        if blocked and far_cpi is not None:
+            far = far_cpi(rec)               # the bot's far CPI market, not Jack's stop
+            if far:
+                return far
         return "blocked (config)" if blocked else "not allowlisted"
     elif n_allowed < len(tickers):
         label = f"allowed {n_allowed}/{len(tickers)}"
@@ -836,9 +917,10 @@ def build_report(now_utc: datetime, since_hours=None, include_ended=False):
     enrich_titles(client, [r for r in new_recs if r["n_ever"]]
                   + [r for r in new_recs[:MAX_ROWS] if not r["n_ever"]]
                   + late_recs[:MAX_LATE_ROWS])
+    far_cpi = far_cpi_reader(client, resolver, now_utc)
     for rec in new_recs + late_recs:
         rec.setdefault("what", gaps.describe_event(rec["event"]))
-        rec["bot"] = bot_status(rec, quoted, resolver, now_utc, held)
+        rec["bot"] = bot_status(rec, quoted, resolver, now_utc, held, far_cpi)
 
     # Feed-health guard: a collapsed feed must not advance the watermark.
     n_programs = sum(r["n_programs"] for r in events.values())

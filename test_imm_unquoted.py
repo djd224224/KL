@@ -304,6 +304,24 @@ class JackStopsTests(unittest.TestCase):
         self.assertEqual(errs, [])
         self.assertEqual(sorted(sf.call_args[0][0]), ["KXEIACRUDEW", "KXTRUMPMEETM"])   # one read for all
 
+    def test_a_stop_he_re_opened_is_no_dont_quote(self):
+        # 12/10: KXCPICOREYOY read DON'T QUOTE off 4a2d4eb (11/11: "stop quoting CPI") after
+        # beca42d (11/28: "do 3,4,5") re-opened it; the reader's own stop_facts, git log faked
+        import imm_ideas
+        commits = [("beca42d", "2026-11-28", 'imm launcher: core CPI re-opens (review R-261127-08; Jack 2026-11-28: '
+                                             '"do 3,4,5") -- IMM_CPI_PILOT_UNTIL=2099-01-01T00:00:00+00:00 re-opens '
+                                             'KXCPICOREYOY (CPI_PILOT_FAMILIES); headline CPI stays blocked.'),
+                   ("4a2d4eb", "2026-11-10", 'imm: CPI pilot ended -- the block closes over KXCPICORE and '
+                                             'KXCPICOREYOY again (Jack 2026-11-11: "stop quoting CPI")')]
+        with mock.patch.object(imm_ideas, "git_subjects", return_value=(commits, None)), \
+                mock.patch.object(imm_ideas, "bot_block_patterns", return_value=(["(?!.*PARTYCOMBO$).*CPI.*"], None)), \
+                mock.patch.object(imm_ideas, "bot_rejections", return_value=({}, None)), \
+                mock.patch.object(imm_ideas, "bot_hand_cuts", return_value=([], None)):
+            out, errs = iu.jack_stops(["KXCPICOREYOY", "KXCPICORE", "KXCPIYOY"])
+        self.assertEqual(out, {"KXCPICORE": 'Jack stopped it 2026-11-11: "stop quoting CPI" (4a2d4eb)',
+                               "KXCPIYOY": 'Jack stopped it 2026-11-11: "stop quoting CPI" (4a2d4eb)'})
+        self.assertEqual(errs, [])
+
     def test_a_failed_read_changes_no_call(self):
         import imm_ideas
         with mock.patch.object(imm_ideas, "stop_facts", side_effect=RuntimeError("git gone")):
