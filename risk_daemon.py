@@ -28,6 +28,12 @@ value, its state and the action it would take:
     blind         its data was missing, stale or unread: it never trips on missing data;
                   3 reads in a row with a blind limit -> "would": RISK DAEMON BLIND email
     no_key        a Kalshi-only measure (1, 2, 8) without the daemon's own key
+THE ACK (memo 3d; Jack 2026-12-09: "auto-release"): a confirmed trip HOLDS -- its action stays in
+force, re-swept -- until the next 5am-CT roll, as the bot's own daily halt does, whatever the
+measure reads in between. The line carries "ack" and "held" (each hold: limit, key, action,
+since, until, hours so far, also under its limit); every later read adds "HELD since ..." to
+"would", and the read at or after the roll adds "auto-released ... (held N h)". Limit 8 (alert
+only) never holds. So the shadow week shows the hours each trip would have kept trading off.
 State (the book, the sink offsets, the confirmations): run-logs/risk/state_a.json. The
 daemon writes nothing else.
 
@@ -60,7 +66,7 @@ SOURCES.
     beside it in every line as a live parity check; account_value_day_start, limit 1's
     anchor on a late first read). Marks for the copy follow the bot's chain: the last
     external mid the sinks carried (the bot's prev_mid), else the bot's cost, else 50.
-  Kalshi, through kalshi_reads.py only, on the daemon's OWN key (Jack has not created it):
+  Kalshi, through kalshi_reads.py only, on the daemon's OWN key (account A's key "daemon", 12/09):
     two environment variable NAMES, KEY_ID_ENV and KEY_PATH_ENV below, read from the
     process env then HKCU. Never a value in this file. Unset, half set, the file missing,
     or a key id that is a bot's -> no Kalshi read at all (kalshi_reads is not even
@@ -76,9 +82,10 @@ same tickers. The one KL import is kalshi_reads, lazily, and only with the daemo
 
 ACCOUNT B (Jack's personal account, the mirror) is not read: the daemon would touch only
 bot-owned orders there, B's limits are still PROPOSED, and it needs a key on B (memo
-sections 5 and 9). NOT IN THIS BUILD: the scheduled task ("KL risk-daemon", Jack's yes), the
-outside heartbeat ping, the shadow-week emails and the 04:30 review's daemon block; every
-"would" above is logged, never sent.
+sections 5 and 9). THE TASK: "KL risk-daemon", register_risk_daemon.ps1 (Jack's yes 12/09): at
+logon + a 15-minute watchdog, pythonw --quiet. NOT IN THIS BUILD: the outside heartbeat ping,
+the shadow-week emails and the 04:30 review's daemon block; every "would" above is logged,
+never sent.
 
 RAM. Light by design (the box is RAM-tight): the book is ~3-5k orders, a read parses ~2 MB of
 sink, imm_state.json is sliced for its two position members instead of parsed whole. Each
@@ -162,6 +169,10 @@ LIMITS: Dict[str, Dict[str, Any]] = {
         "basis": "a cancel can't go through a dead venue; the 30-min expiry is the control"},
 }
 CONFIRM_MIN_GAP_S = 30.0          # two consecutive breaching reads at least this far apart
+# the ACK: Jack 2026-12-09 picked "auto-release" (memo 3d): a confirmed trip holds until the
+# next 5am-CT roll. Every limit with an action holds; limit 8 is alert only.
+ACK_MODE = "auto_release_at_roll"
+HOLDING = frozenset(n for n in LIMITS if n != "8_venue")
 CONFIRM_REREAD_S = 60.0           # the loop re-reads this soon after a first TRIP read
 INTERVAL_S = 300.0
 BLIND_ALERT_READS = 3             # reads in a row with a blind limit -> RISK DAEMON BLIND
@@ -1104,6 +1115,16 @@ def roll_of(now: float) -> Tuple[str, float]:
     return day.isoformat(), start
 
 
+def next_roll(now: float) -> float:
+    """The next 5am-CT roll after `now` (epoch): when a held trip auto-releases (DST-safe)."""
+    d = datetime.strptime(roll_of(now)[0], "%Y-%m-%d") + timedelta(days=1)
+    return datetime(d.year, d.month, d.day, 5, 0, tzinfo=CT).timestamp()
+
+
+def _et_hm(t: float) -> str:
+    return datetime.fromtimestamp(float(t), ET).strftime("%m-%d %H:%M")
+
+
 def burst(fills: List[list], now: float, window: float, lookback: float) -> Tuple[float, Optional[float]]:
     """The largest maker fill cost in any `window` seconds ending at a fill in the last
     `lookback` seconds: ($, the window's end)."""
@@ -1256,7 +1277,7 @@ class Daemon:
             "mode": MODE, "authority": "none (R2 shadow build: no cancel, no HALT, no order call)",
             "account": ACCOUNT, "key": self.key_status,
             "disable_file": os.path.exists(os.path.join(self.risk_dir, "DISABLE")),
-            "limits": lim, "would": would,
+            "limits": lim, "would": would, "ack": ACK_MODE, "held": list(getattr(self, "held_rows", [])),
             "book": {**bt, "unknown_amends": self.book.unknown_amends,
                      "sink_lag_s": (round(now - st["last_order_ts"], 1) if st.get("last_order_ts") else None),
                      "orders_cold": bool(o_info.get("cold")), "orders_bytes": o_info.get("bytes"),
@@ -1518,6 +1539,7 @@ class Daemon:
     # -- the two-read confirmation, the WARN emails, the would-actions --
     def _confirm(self, lim: Dict[str, dict], now: float) -> List[str]:
         st = self.state.setdefault("limits", {})
+        held = self.state.setdefault("held", {})
         et_day = datetime.fromtimestamp(now, ET).date().isoformat()
         would: List[str] = []
         any_blind = False
@@ -1550,7 +1572,14 @@ class Daemon:
                 m["would"] = [self._action(name, kk, m, dirs.get(kk)) for kk in confirmed]
                 m["tripped_since"] = {kk: datetime.fromtimestamp(float(seen[kk]), timezone.utc)
                                       .strftime("%H:%M:%SZ") for kk in confirmed}
-                would += [f"{name}: {a}" for a in m["would"]]
+                for kk, a in zip(confirmed, m["would"]):
+                    hk = f"{name}|{kk}"
+                    if name in HOLDING and hk in held:
+                        continue                          # an older hold: its HELD line is below
+                    if name in HOLDING:
+                        held[hk] = {"limit": name, "key": kk, "action": a, "since": now,
+                                    "until": next_roll(now)}
+                    would.append(f"{name}: {a}")
             elif pending:
                 m["would"] = "re-read to confirm (a trip needs 2 consecutive reads >= 30 s apart)"
             # a WARN email, once per ET day per limit and key
@@ -1569,6 +1598,25 @@ class Daemon:
                     m["would"] = "alert (venue)"
                     would.append(f"{name}: alert ({m.get('value')})")
             ls["last"] = m.get("state")
+        # the ACK: each hold stays in force until its roll, then auto-releases
+        rows: List[dict] = []
+        for hk in sorted(held):
+            h = held[hk]
+            since, until = float(h["since"]), float(h["until"])
+            if now >= until:
+                would.append(f"{h['limit']}: auto-released at the 5am-CT roll: {h['key']} "
+                             f"(held {(until - since) / 3600.0:.1f} h)")
+                del held[hk]
+                continue
+            row = {"limit": h["limit"], "key": h["key"], "action": h["action"], "since": _et_hm(since),
+                   "until": _et_hm(until), "hours_held": round((now - since) / 3600.0, 2)}
+            rows.append(row)
+            if h["limit"] in lim:
+                lim[h["limit"]].setdefault("held", []).append(row)
+            if now > since:
+                would.append(f"{h['limit']}: HELD since {row['since']} ET: {h['action']} "
+                             f"(re-swept; auto-release at the 5am-CT roll, {row['until']} ET)")
+        self.held_rows = rows
         streak = int(self.state.get("blind_streak") or 0)
         streak = streak + 1 if any_blind else 0
         self.state["blind_streak"] = streak
@@ -1617,6 +1665,9 @@ def summary(line: dict) -> str:
             extra = f" ({m['key']}: {m['x_cap']:.2f}x its ${m['cap']:,.0f} cap)"
         out.append(f"  {name:<16} {m.get('state'):<13} {vs}{extra}"
                    + (f"  -> would: {m['would']}" if m.get("would") else ""))
+    for h in line.get("held") or []:
+        out.append(f"  held: {h['limit']} {h['key']} since {h['since']} ET, auto-release {h['until']} ET "
+                   f"({h['hours_held']} h so far)")
     out.append("  would: " + ("; ".join(line["would"]) if line["would"] else "nothing"))
     return "\n".join(out)
 
