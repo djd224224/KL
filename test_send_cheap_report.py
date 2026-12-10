@@ -363,6 +363,34 @@ class TestTrialEmail(_Live):
         self.assertIn("the hourly re-scan lists each market's next period.", rep.render_html(c, self.NOW))
         self.assertTrue(rep.subject(c).startswith("Cheap-side books, "))
 
+    def test_the_markets_jack_asked_about_come_first(self):
+        # Jack 2026-12-10: "let me know how these perform" -- pinned, listed or not
+        rep.TRIAL["on"] = True
+        with mock.patch.object(rep, "STORE", self.tstore), mock.patch.object(rep, "HISTORY", self.thist), \
+                mock.patch.object(rep, "TRIAL_PINNED", (D44, OLD)):
+            c = rep.build(self.DAY, self.NOW)
+            text, page = rep.render(c), rep.render_html(c, self.NOW)
+        rows = {r["t"]: r for r in rep.pinned_rows(c)}
+        self.assertEqual(list(rows), [D44, OLD])
+        self.assertEqual(rows[D44]["rung"], "NO 2c x 2,500")
+        self.assertEqual((rows[D44]["n"], rows[D44]["held_side"]), (100.0, "no"))
+        self.assertAlmostEqual(rows[D44]["cost"], 2.0)
+        self.assertEqual((rows[OLD]["rung"], rows[OLD]["n"], rows[OLD]["net"]), ("off the list", 0.0, 0.0))
+        self.assertIn("The markets you asked about (rewards yesterday / since the trial started; fills; net):",
+                      text)
+        self.assertIn(f"  {D44} (Seats & <more>: At least 44): NO 2c x 2,500; ", text)
+        self.assertIn("holds 100 NO (cost $2.00, worth $2.50)", text)
+        self.assertIn(f"  {OLD} (", text)
+        self.assertLess(text.index("The markets you asked about"), text.index("By market, yesterday"))
+        text.encode("ascii")
+        self.assertLess(page.index("The markets you asked about"), page.index("What to watch"))
+        self.assertIn("Seats &amp; &lt;more&gt;: At least 44", page)
+        # the cheap-side email never shows them
+        rep.TRIAL["on"] = False
+        c = rep.build(self.DAY, self.NOW)
+        self.assertEqual(c["pinned"], [])
+        self.assertNotIn("you asked about", rep.render(c) + rep.render_html(c, self.NOW))
+
     def test_main_sends_under_its_own_tag_store_and_marker(self):
         sent = []
 

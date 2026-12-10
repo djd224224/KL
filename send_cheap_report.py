@@ -95,6 +95,10 @@ HISTORY = os.path.join(HERE, "run-logs", "cheap-scan", "list_history.jsonl")
 TRIAL_STORE = os.path.join(imm.STATUS_DIR, "ca_trial_report.json")
 TRIAL_HISTORY = os.path.join(HERE, "run-logs", "ca-ft-trial", "list_history.jsonl")
 TRIAL = {"on": False}
+# THE MARKETS JACK ASKED ABOUT (2026-12-10: "let me know how these perform", of five
+# example trial markets): the trial email shows them first, every day, on or off the list.
+TRIAL_PINNED = ("KXNORDSTROMFT-06JAN27-T96", "KXFIVEGUYSFT-06JAN27-T108P5", "KXCANESFT-06JAN27-T93",
+                "KXMCDFT-06JAN27-T93P5", "KXBJFT-06JAN27-T106P5")
 
 
 def list_path():
@@ -466,6 +470,29 @@ def trial_stop_words(c) -> str:
             f"at ${stop:,.0f}" + (" -- REACHED, no trial rung rests." if held >= stop - 0.005 else "."))
 
 
+def pinned_rows(c):
+    """THE MARKETS JACK ASKED ABOUT (TRIAL_PINNED), one row each: the rung now, the
+    modelled rewards yesterday and since the trial started, what the fills hold at
+    today's marks, and the net."""
+    per = {x["t"]: x for x in c["per"]}
+    cur, pos, since = c.get("cur") or {}, c.get("pos") or {}, c.get("since_rew") or {}
+    out = []
+    for t in c.get("pinned") or []:
+        x, lst, p = per.get(t) or {}, cur.get(t) or {}, pos.get(t) or {}
+        e = (c.get("events") or {}).get(t) or ""
+        worth = p.get("worth")
+        trading = 0.0 if not p.get("n") else (None if worth is None else worth - p["cost"])
+        out.append({"t": t, "name": f"{_ev_name(c, e)}: {_mk_name(c, t)}" if e else _mk_name(c, t),
+                    "rung": (f"{lst['side'].upper()} {_cents(lst['px'])} x {float(lst['size']):,.0f}"
+                             if lst.get("side") else "off the list"),
+                    "day": x.get("usd", 0.0),
+                    "quoted": (x["quoted"] / x["cycles"]) if x.get("cycles") else None,
+                    "since": since.get(t, 0.0), "n": p.get("n", 0.0), "held_side": p.get("held_side"),
+                    "cost": p.get("cost", 0.0), "worth": worth, "trading": trading,
+                    "net": None if trading is None else since.get(t, 0.0) + trading})
+    return out
+
+
 def load_store():
     try:
         with open(STORE, encoding="utf-8") as fh:
@@ -487,6 +514,8 @@ def build(day, now):
     launch = store.get("launch") or zs(lo)
     lo_all = datetime.fromisoformat(launch.replace("Z", "+00:00"))
     all_t = set(listed) | set(cur) | set(store.get("tickers") or [])
+    if TRIAL["on"]:
+        all_t |= set(TRIAL_PINNED)
     fills_all = fills_in(all_t, lo_all, now, spans)
     vals = market_values(all_t | set(fills_all))
 
@@ -634,9 +663,10 @@ def build(day, now):
     prior7_days = sum(1 for k in d7 if k in days)
     trend = [(k, days[k].get("rewards", 0.0)) for k in sorted(days)
              if str(day - timedelta(days=6)) <= k <= str(day)]
+    pinned = list(TRIAL_PINNED) if TRIAL["on"] else []
     events = {t: (vals.get(t) or {}).get("event") or t.rsplit("-", 1)[0]
-              for t in set(since_rew) | set(pos) | set(shown)}
-    ev_titles = event_titles({events[t] for t in shown})
+              for t in set(since_rew) | set(pos) | set(shown) | set(pinned)}
+    ev_titles = event_titles({events[t] for t in set(shown) | set(pinned)})
     disc = None
     if not TRIAL["on"]:                 # (the trial has no new-series section)
         try:
@@ -663,6 +693,7 @@ def build(day, now):
             "base_day": base_day, "base_at": base_at, "when": when,
             "stopped": sorted(new_full + new_idle) if base is not None else [],
             "since_rew": dict(since_rew), "prior7": dict(prior7), "prior7_days": prior7_days,
+            "pinned": pinned,
             "trend": trend, "events": events, "ev_titles": ev_titles, "fills_day": fills,
             "n_fills_day": sum(len(v) for v in fills.values()),
             "n_fills_all": sum(len(v) for v in fills_all.values()),
@@ -697,6 +728,17 @@ def render(c):
         lines.append("Not a reason to watch: " + "; ".join(c["notes"]) + ".")
     if TRIAL["on"]:
         lines.append(trial_stop_words(c))
+    if c.get("pinned"):
+        lines += ["", "The markets you asked about (rewards yesterday / since the trial started; fills; net):"]
+        for r in pinned_rows(c):
+            q = "" if r["quoted"] is None else f", quoted {r['quoted'] * 100:.0f}% of the day"
+            held = (f"holds {r['n']:,.0f} {(r['held_side'] or '?').upper()} (cost ${r['cost']:,.2f}, "
+                    + (f"worth ${r['worth']:,.2f})" if r["worth"] is not None else "unpriced)")
+                    if r["n"] else "no position")
+            net = "unpriced" if r["net"] is None else usd(r["net"])
+            name = r["name"].replace("\u2019", "'").encode("ascii", "replace").decode()   # (the task log is cp1252)
+            lines.append(f"  {r['t']} ({name}): {r['rung']}; ${r['day']:,.2f}{q} / "
+                         f"${r['since']:,.2f}; {held}; net {net}")
     if c.get("disc_line"):
         lines += ["", c["disc_line"]]
     lines += ["", "By market, yesterday (rewards, share of the day quoted, rung, fills; position since launch):"]
@@ -928,6 +970,22 @@ def render_html(c, now=None):
         elif k == "fresh":
             notes.append(f'{n} market{s_} listed since the last email rest{v_} nothing yet '
                          f'({_by_event(c, w["tickers"])})')
+    if c.get("pinned"):
+        prow = []
+        for r in pinned_rows(c):
+            held = ((f'{r["n"]:,.0f} {(r["held_side"] or "?").upper()}'
+                     + _small(f'cost {usd(r["cost"], False)}, '
+                              + (f'worth {usd(r["worth"], False)}' if r["worth"] is not None else "unpriced")))
+                    if r["n"] else "none")
+            prow.append([_esc(r["name"]) + _small(_esc(r["t"])), _esc(r["rung"]),
+                         usd(r["day"], False) + (_small(f'quoted {r["quoted"] * 100:.0f}% of the day')
+                                                 if r["quoted"] is not None else ""),
+                         usd(r["since"], False), held,
+                         _col(r["trading"]) if r["trading"] is not None else "-",
+                         _col(r["net"], True) if r["net"] is not None else "-"])
+        h.append(f'<h3 style="{S_H3}">The markets you asked about</h3>')
+        h.append(_tbl(["market", "rung now", "rewards yesterday", "since the trial started", "held",
+                       "trading (at today's marks)", "net"], prow))
     h.append(f'<h3 style="{S_H3}">What to watch</h3>')
     if items:
         h.append('<ul style="margin:4px 0 12px 0;padding-left:20px;font-size:13px">'
