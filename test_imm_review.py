@@ -3435,6 +3435,79 @@ class RiskDaemonTests(Base):
         self.assertIn("**Would have acted:** never", "\n".join(L))
         self.assertIn(("6e. Risk daemon (shadow)", rv._ev_risk_daemon), rv.EV_SECTIONS)
 
+class PayoutFloorTests(Base):
+    """Section 6f: the payout-floor watch (payout_floor_watch.py; Jack 2026-12-10: Kalshi's $1.00
+    liquidity payout minimum goes to $0.01, date unknown). A signal or the switch is P1 every day
+    until the plan has run; a stopped or blind watch is P2; a retired one raises nothing."""
+
+    NOW = datetime(2026, 12, 11, 9, 30, tzinfo=timezone.utc).timestamp()
+
+    def write_status(self, **kw):
+        st = {"status": "watching", "since": None, "updated": "2026-12-11T09:20:00Z", "ledger_through": "2026-12-06",
+              "ledger_stale": False, "findings": [], "blind_checks": [], "last_errors": {},
+              "plan": "moat/payout_floor_switch.md", "task": rv.PAYOUT_FLOOR_TASK}
+        st.update(kw)
+        os.makedirs(rv.STATUS_DIR, exist_ok=True)
+        with open(os.path.join(rv.STATUS_DIR, "payout_floor_status.json"), "w", encoding="utf-8") as fh:
+            json.dump(st, fh)
+        return rv.sec_payout_floor(DAY, now=self.NOW)
+
+    def task_state(self, state="Ready"):
+        os.makedirs(rv.REVIEW_DIR, exist_ok=True)
+        with open(os.path.join(rv.REVIEW_DIR, "task_state.json"), "w", encoding="utf-8") as fh:
+            json.dump({rv.PAYOUT_FLOOR_TASK: {"s": state}} if state else {"KL other": {"s": "Ready"}}, fh)
+        return {"count": 1}
+
+    def test_watching_raises_nothing(self):
+        pf = self.write_status()
+        self.assertEqual((pf["live"], pf["status"], pf["age_h"]), (True, "watching", 0.2))
+        self.assertEqual(rv.payout_floor_flags(DAY, pf, self.task_state()), [])
+        L = []
+        rv._ev_payout_floor({"payout_floor": pf}, L.append)
+        md = "\n".join(L)
+        self.assertIn("Status **watching**; last run 2026-12-11T09:20:00Z (0.2 h before this pack); "
+                      "rewards ledger through 2026-12-06.", md)
+        self.assertIn(("6f. Payout-floor watch", rv._ev_payout_floor), rv.EV_SECTIONS)
+
+    def test_signal_and_confirmed_are_p1(self):
+        f = {"key": "changelog:dec20", "check": "changelog", "level": "signal",
+             "title": "changelog Wed, 16 Dec 2026: Liquidity incentive payouts under $1.00",
+             "first_seen": "2026-12-16T14:20:02Z"}
+        pf = self.write_status(status="signal", since=f["first_seen"], findings=[f])
+        fl = rv.payout_floor_flags(DAY, pf, self.task_state())
+        self.assertEqual([(x["fingerprint"], x["severity"]) for x in fl], [("strategy:payout-floor-signal", "P1")])
+        self.assertIn("set the switch's date", fl[0]["title"])
+        self.assertIn("changelog: changelog Wed, 16 Dec 2026", fl[0]["evidence"][0])
+        c = dict(f, key="credits:under-floor", check="credits", level="confirmed",
+                 title="2 liquidity credit(s) under $1.00 on the ledger, the first on 2026-12-20")
+        pf = self.write_status(status="confirmed", since="2026-12-21T14:20:02Z", findings=[f, c])
+        fl = rv.payout_floor_flags(DAY, pf, self.task_state())
+        self.assertEqual([x["fingerprint"] for x in fl], ["strategy:payout-floor-confirmed"])
+        self.assertIn("run the payout-floor switch plan", fl[0]["title"])
+        self.assertIn("moat/payout_floor_switch.md", fl[0]["detail"])
+
+    def test_stopped_or_blind_watch_is_p2(self):
+        pf = self.write_status(updated="2026-12-08T09:20:00Z", blind_checks=["spec"],
+                         last_errors={"spec": "HTTPError: 429"})
+        fl = rv.payout_floor_flags(DAY, pf, self.task_state("Disabled"))
+        self.assertEqual([(x["fingerprint"], x["severity"]) for x in fl], [("ops:payout-floor-watch", "P2")])
+        self.assertIn('the task "KL payout-floor watch" is disabled; its last run was 72 h before this pack; '
+                      "blind check(s): spec", fl[0]["title"])
+        self.assertEqual(fl[0]["evidence"], ["spec: HTTPError: 429"])
+        os.remove(os.path.join(rv.STATUS_DIR, "payout_floor_status.json"))
+        pf = rv.sec_payout_floor(DAY, now=self.NOW)
+        self.assertEqual(pf, {"live": False})
+        self.assertEqual(rv.payout_floor_flags(DAY, pf, self.task_state(None)), [])   # never run: as 6e
+        pf = self.write_status()
+        fl = rv.payout_floor_flags(DAY, pf, self.task_state(None))
+        self.assertEqual(fl[0]["title"], 'The payout-floor watch is not watching: the task "KL payout-floor watch" '
+                                         "is missing")
+
+    def test_retired_raises_nothing(self):
+        pf = self.write_status(status="retired", updated="2026-11-01T00:00:00Z")
+        self.assertEqual(rv.payout_floor_flags(DAY, pf, self.task_state(None)), [])
+
+
 class LimitsAuditTests(Base):
     """Section 6b: the independent limits audit (imm_limits_audit.py, every 5 min; Jack
     2026-12-06: "Yes, add it"). It emails its own breaches and blind spells; the review

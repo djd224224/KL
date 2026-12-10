@@ -357,7 +357,7 @@ python pvd_waves.py dash <NAME>          # starts it detached on the wave's port
 ## 7. Verify the bot is quoting (the exchange is the truth)
 
 1. **Reload:** the bot log (`run-logs/incentive-mm/incentive-mm-<its start date>.log`: read the newest) shows `post-vote dead books: N market(s) ... (k changed)` within 1-3 min.
-2. **Selection:** at the next universe refresh (<= 10 min), `selection_events_<UTC date>.jsonl` has the tickers `selected`. Listed is not selected: the bot's screens still apply (cutoffs, payout floor, hopeless, event top-N, budget).
+2. **Selection:** at the next universe refresh (<= 10 min), `selection_events_<UTC date>.jsonl` has the tickers `selected`. Listed is not selected: the bot's cutoffs, event top-N and budget still apply. Its payout floor, rate floor, admission wait and hopeless exit do not: a wave entry's whole event skips them (`forced_market`), so the wave's own floor checks (section 10's pace-off, section 11) are the only floor a listed market has.
 3. **Orders:** `placed / amended <ticker> BID|ASK -> Nx @ Pc` lines (faster than the cycle log, which lands in batches).
 4. **Counts and reasons:** `pvd_waves.py whydark NAME` (read-only, ~15 s): two-sided / one-sided / dark on Kalshi, and for every side not resting the first reason that holds -- on purpose (wave off, paused, sized 0, a 0 multiple, a pin 0), closed on Kalshi, held (only the closing side rests), a breaker hold, the bot's selection decision, a bot guard, the bot log's per-side lines (crypto stand-aside, lone-ref, pvd guard limits), the book past the side's limit (fair clamp or the capped re-anchor), wanted but queued, sized 0 by the bot. A dark side is safer than a side chasing a bait: check the touch and the 6 h usual BEFORE re-running a tune.
 5. **What can bind right after a big listing** (preflight shows the numbers):
@@ -505,6 +505,8 @@ python pvd_waves.py run --only <NAME> --write                      # apply now (
 | Fills cluster / a pick-off | `pickoffs NAME`, the tape | Pin at base (`--act` does it); a series trip = tell Jack |
 
 ## 11. Size to the \$1 floor
+
+**The \$1 floor is going to \$0.01** (Kalshi confirmed it to Jack 2026-12-10; date and wording not yet published). Until it moves, everything in this section holds. `payout_floor_watch.py` (task "KL payout-floor watch") watches for it and the daily review's section 6f flags it; `python payout_floor_watch.py --status` says where it stands. Once the status reads `signal` or `confirmed`, check the announced date before sizing a wave up to clear \$1 for a period that ends after it, and follow the switch plan (`run-logs/incentive-mm/daily_review/moat/payout_floor_switch.md`): it lists what the bank step, the floor check, the \$1.20 / 2% aim, the pace-off and the trim become, and which of those are Jack's call.
 
 Kalshi pays a market's period only from \$1; under it the period's share is lost. Jack, 11/14 on both short waves: "size them up", "go up to 5x every market, to get them over the \$1 threshold", "after these increases, stop quoting markets still pacing <\$1", "like prior market-waves, bank as much size early to be safe", "quoting time is valuable ... so prioritize quoting time"; and 11/11: "in general as a rule of thumb when sizing to hit threshold, aim for \$1.2". The bot's own floor boosts keep their \$1.10 re-aim trigger (Jack 11/11: "Keep the \$1.10 trigger").
 

@@ -9054,6 +9054,88 @@ def risk_daemon_flags(day: date, rd: dict, tasks: dict) -> List[dict]:
 
 
 # ---------------------------------------------------------------------------
+# 6f. The payout-floor watch (payout_floor_watch.py; task "KL payout-floor watch", daily).
+# Kalshi told Jack its liquidity payout minimum goes from $1.00 a market-period to $0.01,
+# date unknown (Jack 2026-12-10: "keep an eye on it and make sure my systems and strategy
+# adjust correspondingly"). The watch emails once on a sign of it; this section keeps it in
+# front of the review every day until the switch plan (MOAT_DIR/payout_floor_switch.md) has run
+# and the watch is retired, and raises what the watch cannot report itself: that it stopped,
+# or reads blind.
+# ---------------------------------------------------------------------------
+PAYOUT_FLOOR_TASK = "KL payout-floor watch"
+PAYOUT_FLOOR_STALE_H = 50.0       # it runs daily: no run for this long when the pack is built = stopped
+PAYOUT_FLOOR_PLAN = "run-logs/incentive-mm/daily_review/moat/payout_floor_switch.md"
+
+
+def sec_payout_floor(day: date, now: Optional[float] = None) -> dict:
+    """The watch's status file (payout_floor_status.json in the IMM run-logs) and its age."""
+    path = os.path.join(STATUS_DIR, "payout_floor_status.json")
+    st = _load_json(path, None)
+    if not isinstance(st, dict):
+        return {"live": False}
+    now = time.time() if now is None else now
+    try:
+        upd = datetime.strptime(str(st.get("updated")), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        age_h: Optional[float] = round((now - upd.timestamp()) / 3600, 1)
+    except ValueError:
+        age_h = None
+    return {"live": True, "status": st.get("status"), "since": st.get("since"), "updated": st.get("updated"),
+            "age_h": age_h, "ledger_through": st.get("ledger_through"), "ledger_stale": st.get("ledger_stale"),
+            "findings": list(st.get("findings") or [])[:8], "blind_checks": list(st.get("blind_checks") or []),
+            "last_errors": dict(st.get("last_errors") or {}), "plan": st.get("plan") or PAYOUT_FLOOR_PLAN}
+
+
+def payout_floor_flags(day: date, pf: dict, tasks: dict) -> List[dict]:
+    """Section 6f's flags: the minimum moved, or Kalshi has started to show it (P1, every day
+    until the switch plan has run and the watch is retired); the watch stopped or reads blind
+    (P2). A retired watch raises nothing, and so does one that has never written its status (as
+    6e: a task that fails every run is section 6's failing task)."""
+    if not pf or pf.get("error") or not pf.get("live") or pf.get("status") == "retired":
+        return []
+    out: List[dict] = []
+    plan = pf.get("plan") or PAYOUT_FLOOR_PLAN
+    if pf.get("status") in ("signal", "confirmed"):
+        conf = pf["status"] == "confirmed"
+        out.append(_flag(
+            f"strategy:payout-floor-{pf['status']}", "strategy", "P1",
+            ("Kalshi now pays liquidity credits under $1.00: run the payout-floor switch plan" if conf else
+             "Kalshi has started to show the $0.01 payout minimum: set the switch's date"),
+            (f"Every rule built on the $1.00 cliff still holds it, so the bot screens out and evicts markets "
+             f"that now pay, and the floor boosts size up for a cliff that is gone. {plan} lists each one, "
+             "what it becomes, and the decisions that are Jack's (the entry bar, the boosts, the wave "
+             "targets): put those in the decision cards, with the plan's study on the latest data. "
+             if conf else
+             f"Read the finding (the changelog entry, the spec field, the program key) for the date and the "
+             f"rule's wording: does it apply by period end, from which period? Then set the switch in {plan} "
+             "and bring Jack its decisions before the date. ")
+            + "When the plan has run: `python payout_floor_watch.py --retire`, then delete the task.",
+            [f"{f.get('check')}: {f.get('title')} (first {f.get('first_seen')})" for f in pf.get("findings") or []]))
+    why: List[str] = []
+    ts_state = (_load_json(os.path.join(REVIEW_DIR, "task_state.json"), {}) or {}) \
+        if tasks and not tasks.get("error") else {}
+    if ts_state:
+        t = ts_state.get(PAYOUT_FLOOR_TASK)
+        if t is None:
+            why.append(f'the task "{PAYOUT_FLOOR_TASK}" is missing')
+        elif t.get("s") == "Disabled":
+            why.append(f'the task "{PAYOUT_FLOOR_TASK}" is disabled')
+    if pf.get("age_h") is None or pf["age_h"] > PAYOUT_FLOOR_STALE_H:
+        why.append("its last run is unknown" if pf.get("age_h") is None
+                   else f"its last run was {pf['age_h']:.0f} h before this pack")
+    if pf.get("blind_checks"):
+        why.append("blind check(s): " + ", ".join(pf["blind_checks"]))
+    if why:
+        out.append(_flag("ops:payout-floor-watch", "ops", "P2",
+                         "The payout-floor watch is not watching: " + "; ".join(why),
+                         "It is the only thing that notices Kalshi's payout minimum moving from $1.00 to $0.01. "
+                         "Find why (the task's log is run-logs\\incentive-mm\\payout-floor-task.log; run "
+                         "`python payout_floor_watch.py --dry` by hand) and get it running again "
+                         "(`register_payout_floor_watch.ps1` re-registers it).",
+                         [f"{k}: {v}" for k, v in (pf.get("last_errors") or {}).items()]))
+    return out
+
+
+# ---------------------------------------------------------------------------
 # 6c. The day's email (Jack 2026-12-06: "daily review should also comb through
 # emails of the day and flag any that still need actioning"). Read-only: the
 # headers, Gmail labels and flags of the mail dated in the ET day and after it, up
@@ -9826,6 +9908,7 @@ def sec_flags(day: date, ev: dict) -> dict:
     flags += book_flags(day, ev)           # section 1b: the tie-out, unmapped strategy keys, dark strategies
     flags += limits_audit_flags(day, ev.get("limits_audit") or {}, sy.get("tasks") or {})   # 6b
     flags += risk_daemon_flags(day, ev.get("risk_daemon") or {}, sy.get("tasks") or {})     # 6e
+    flags += payout_floor_flags(day, ev.get("payout_floor") or {}, sy.get("tasks") or {})   # 6f
     try:                                             # 6c: each email that still needs action
         flags += email_flags(day, ev.get("email"))
     except Exception as x:              # noqa: BLE001 -- one bad pass never costs section 0 its other flags
@@ -10250,6 +10333,33 @@ def _ev_risk_daemon(ev: dict, a) -> None:
       + f", key {rd.get('key_now')}"
       + (f", blind or keyless: {', '.join(rd['blind_now'])}" if rd.get("blind_now") else "")
       + (f", last read FAILED: {_cell(rd.get('error_now'), 120)}" if rd.get("error_now") else "") + ".")
+
+
+def _ev_payout_floor(ev: dict, a) -> None:
+    # 6f. the payout-floor watch (sec_payout_floor; its flags are in section 0)
+    pf = ev.get("payout_floor")
+    if pf is None:
+        return
+    a("\n## 6f. Payout-floor watch (payout_floor_watch.py, task \"KL payout-floor watch\", daily)")
+    if pf.get("error"):
+        a(f"- ERROR: {pf['error']}")
+        return
+    if not pf.get("live"):
+        a("Not live: no payout_floor_status.json in the IMM run-logs.")
+        return
+    a("Kalshi's liquidity payout minimum is $1.00 a market-period until the switch; Kalshi told Jack it "
+      f"becomes $0.01, date unknown. Status **{pf.get('status')}**"
+      + (f" since {pf['since']}" if pf.get("since") else "")
+      + f"; last run {pf.get('updated')}" + (f" ({pf['age_h']:g} h before this pack)" if pf.get("age_h") is not None
+                                             else "")
+      + f"; rewards ledger through {pf.get('ledger_through') or 'n/a'}"
+      + (" (stale: the credits check waits on a pasted statement)" if pf.get("ledger_stale") else "")
+      + f". The switch plan: {pf.get('plan') or PAYOUT_FLOOR_PLAN}.")
+    for f in pf.get("findings") or []:
+        a(f"- {f.get('check')}: {_cell(f.get('title'), 160)} (first {f.get('first_seen')})")
+    if pf.get("blind_checks"):
+        a("- blind: " + "; ".join(f"{c} ({_cell((pf.get('last_errors') or {}).get(c), 100)})"
+                                  for c in pf["blind_checks"]))
 
 
 def _ev_cheap(ev: dict, a) -> None:
@@ -12182,6 +12292,10 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # IMM_REVIEW_RISK_DAEMON=0 turns it off
     if want("risk_daemon") and os.environ.get("IMM_REVIEW_RISK_DAEMON", "1") != "0":
         ev["risk_daemon"] = _section("risk_daemon", sec_risk_daemon, day)
+    # 6f. the payout-floor watch (Jack 2026-12-10: Kalshi's $1.00 payout minimum goes to $0.01);
+    # IMM_REVIEW_PAYOUT_FLOOR=0 turns it off
+    if want("payout_floor") and os.environ.get("IMM_REVIEW_PAYOUT_FLOOR", "1") != "0":
+        ev["payout_floor"] = _section("payout_floor", sec_payout_floor, day)
     if want("data"):
         ev["data"] = _section("data", sec_data, day)
     if want("changes"):
@@ -13052,6 +13166,7 @@ EV_SECTIONS = (
     ("6c. Email", _ev_email),
     ("6d. Cheap-side approvals", _ev_cheap),
     ("6e. Risk daemon (shadow)", _ev_risk_daemon),
+    ("6f. Payout-floor watch", _ev_payout_floor),
     ("7. Data health", _ev_data),
     ("8. Changes", _ev_changes),
     ("8b. What the rules did", _ev_rules),
