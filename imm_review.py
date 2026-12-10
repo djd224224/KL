@@ -11526,8 +11526,13 @@ PC_WEATHER_PREFIXES = ("KXHIGH", "KXLOWT", "KXTEMP")                            
 PC_PAGES = 100           # 200 fills a page: a day past 20,000 fills is not kept (read again next run)
 PC_MARKET_READS = 400    # /markets reads a run, 50 tickers each; past it the rest stay unmarked
 PC_ROWS = 30             # the IMM's rows in the table; the CSV keeps every row
-PC_BUSY = 6              # the flip line: the IMM's 6 busiest categories over the long window...
-PC_FLIP = 3              # ...and the 3 of them closest to zero or past it
+# The cheap and costly lines (Jack 2026-12-10: "my strategy is to profitably farm incentive
+# rewards, not to win on trades standalone"): the scoreboard reads what farming costs a
+# contract filled, at both ends of the IMM's busiest categories. Until 12/10 it named only
+# the cheap end, as "closest to the flip" into a trading business of its own (the plan's
+# dropped flow engine, edge/E2-E7).
+PC_BUSY = 6              # the IMM's 6 busiest categories over the long window...
+PC_FLIP = 3              # ...the 3 of them cheapest a contract (nearest zero or past it), and the 3 costliest
 PER_CONTRACT_COLS = ["day", "window", "from", "engine", "family", "category", "fills", "contracts",
                      "m5_cts", "c_m5", "m4_cts", "c_m4", "val_cts", "c_to_date", "usd_to_date",
                      "fee_cts", "c_fee", "marked_at"]
@@ -11849,9 +11854,14 @@ def per_contract(day: date, now: Optional[float] = None, get=None, record: bool 
     busy = sorted(imm_cats, key=lambda r: -r["contracts"])[:PC_BUSY]
     short = {r["category"]: r for r in windows[str(min(PER_CONTRACT_WINDOWS))]
              if r["engine"] == "IMM" and r["family"] == "*" and r["category"] != "*"}
-    flip = sorted((r for r in busy if r["c_to_date"] is not None), key=lambda r: -r["c_to_date"])[:PC_FLIP]
-    out["flip"] = [{"category": r["category"], "contracts": r["contracts"], "c_to_date": r["c_to_date"],
-                    "c_short": (short.get(r["category"]) or {}).get("c_to_date")} for r in flip]
+    marked = sorted((r for r in busy if r["c_to_date"] is not None), key=lambda r: -r["c_to_date"])
+
+    def line(rows: List[dict]) -> List[dict]:
+        return [{"category": r["category"], "contracts": r["contracts"], "c_to_date": r["c_to_date"],
+                 "c_short": (short.get(r["category"]) or {}).get("c_to_date")} for r in rows]
+
+    out["cheapest"] = line(marked[:PC_FLIP])
+    out["costliest"] = line(list(reversed(marked))[:PC_FLIP])
     out["busy"] = [r["category"] for r in busy]
     if record:
         try:
@@ -11998,7 +12008,8 @@ def _pc_usd(v) -> str:
 
 def _ev_per_contract(pc: Optional[dict], a) -> None:
     """Section 0b's per-contract scoreboard (per_contract): each engine's cents a
-    contract, the IMM's busiest categories closest to the flip, and the rows."""
+    contract, what farming costs a contract in the IMM's busiest categories (the
+    cheapest and the costliest), and the rows."""
     if not pc:
         return
     head = "- **Per contract filled, by engine, family and Kalshi category"
@@ -12050,12 +12061,19 @@ def _ev_per_contract(pc: Optional[dict], a) -> None:
                         + (f" ({mk['error']})" if mk.get("error") else ""))
         a("  - The account's other fills [M] (read-only, as the 07:00 ET digest reads them; to date at the "
           "settlement or Kalshi's last trade; no 5 min or 4 h marks): " + "; ".join(bits) + ".")
-    fl = pc.get("flip") or []
-    if fl:
-        a(f"  - **Closest to the flip** (of the IMM's {len(pc.get('busy') or [])} busiest categories over {wl} days, "
-          f"the {len(fl)} with the most cents a contract to date): " + "; ".join(
-              f"{x['category']} {_c(x['c_to_date'])} on {_f(x['contracts']):,.0f} contracts ({wsh} days "
-              f"{_c(x.get('c_short'))})" + (" **past zero**" if _f(x["c_to_date"]) > 0 else "") for x in fl) + ".")
+    def cat(x: dict) -> str:
+        return (f"{x['category']} {_c(x['c_to_date'])} on {_f(x['contracts']):,.0f} contracts ({wsh} days "
+                f"{_c(x.get('c_short'))})" + (" **trading made money**" if _f(x["c_to_date"]) > 0 else ""))
+
+    nb = len(pc.get("busy") or [])
+    cheap = pc.get("cheapest") or pc.get("flip") or []       # "flip": the packs before 12/10
+    if cheap:
+        a(f"  - **Cheapest to farm** (of the IMM's {nb} busiest categories over {wl} days, the {len(cheap)} that cost "
+          f"least a contract to date): " + "; ".join(cat(x) for x in cheap) + ".")
+    dear = pc.get("costliest") or []
+    if dear:
+        a(f"  - **Costliest to farm** (the {len(dear)} that cost most a contract to date; judge each against the "
+          f"rewards it earns, the tax, before calling it a problem): " + "; ".join(cat(x) for x in dear) + ".")
     imm = sorted((r for r in L if r["engine"] == "IMM" and r["family"] != "*"), key=lambda r: -r["contracts"])
     rest = [r for r in L if r["engine"] != "IMM" and r["family"] != "*"]
     shown = imm[:PC_ROWS] + rest

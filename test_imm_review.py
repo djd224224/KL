@@ -6673,10 +6673,14 @@ class PerContractTests(Base):
         self.assertEqual([(r["family"], r["category"], r["contracts"], r["c_to_date"]) for r in pc["windows"]["30"]],
                          [("*", "*", 35.0, 1.43), ("*", "Economics", 30.0, 0.0), ("*", "Politics", 5.0, 10.0),
                           ("Fam KXAA", "Economics", 30.0, 0.0), ("Fam KXBB", "Politics", 5.0, 10.0)])
-        # the busiest categories, closest to zero or past it first
+        # the busiest categories at both ends (Jack 2026-12-10: farming, not a flow business to flip)
         self.assertEqual(pc["busy"], ["Economics", "Politics"])
-        self.assertEqual(pc["flip"], [{"category": "Politics", "contracts": 5.0, "c_to_date": 10.0, "c_short": 10.0},
-                                      {"category": "Economics", "contracts": 30.0, "c_to_date": 0.0, "c_short": 60.0}])
+        self.assertEqual(pc["cheapest"], [{"category": "Politics", "contracts": 5.0, "c_to_date": 10.0,
+                                           "c_short": 10.0},
+                                          {"category": "Economics", "contracts": 30.0, "c_to_date": 0.0,
+                                           "c_short": 60.0}])
+        self.assertEqual(pc["costliest"], list(reversed(pc["cheapest"])))
+        self.assertNotIn("flip", pc)
         L = []
         rv._ev_per_contract(pc, L.append)
         text = "\n".join(L)
@@ -6684,14 +6688,24 @@ class PerContractTests(Base):
                   "30 days, 2026-10-26 to 2026-11-24, marked 11-25 04:30 ET): IMM 35 contracts **+1.4c** to date "
                   "(5 min +3.0c, 4 h +10.0c), +$0.50; 7 days +43.3c on 15.",
                   "  - The account's other fills: not read (IMM_REVIEW_PERCONTRACT_ACCOUNT=0); the IMM's rows only.",
-                  "  - **Closest to the flip** (of the IMM's 2 busiest categories over 30 days, the 2 with the most "
-                  "cents a contract to date): Politics +10.0c on 5 contracts (7 days +10.0c) **past zero**; Economics "
-                  "+0.0c on 30 contracts (7 days +60.0c).",
+                  "  - **Cheapest to farm** (of the IMM's 2 busiest categories over 30 days, the 2 that cost least "
+                  "a contract to date): Politics +10.0c on 5 contracts (7 days +10.0c) **trading made money**; "
+                  "Economics +0.0c on 30 contracts (7 days +60.0c).",
+                  "  - **Costliest to farm** (the 2 that cost most a contract to date; judge each against the rewards "
+                  "it earns, the tax, before calling it a problem): Economics +0.0c on 30 contracts (7 days +60.0c); "
+                  "Politics +10.0c on 5 contracts (7 days +10.0c) **trading made money**.",
                   "| engine | family | category | contracts 30d | 5 min | 4 h | to date | $ to date | contracts 7d | "
                   "to date 7d |",
                   "| IMM | Fam KXAA | Economics | 30 | +3.0c | +10.0c | +0.0c | $0.00 | 10 | +60.0c |",
                   "| IMM | Fam KXBB | Politics | 5 | n/a | n/a | +10.0c | +$0.50 | 5 | +10.0c |"):
             self.assertIn(x, text)
+        self.assertNotIn("Closest to the flip", text)
+        # a pack written before 12/10 ("flip") still renders its cheap end
+        old = {k: v for k, v in pc.items() if k not in ("cheapest", "costliest")}
+        old["flip"] = pc["cheapest"]
+        L2 = []
+        rv._ev_per_contract(old, L2.append)
+        self.assertIn("  - **Cheapest to farm** (of the IMM's 2 busiest categories", "\n".join(L2))
 
     def test_account_fills_are_read_once_kept_and_marked_at_settlement_or_last_trade(self):
         y = DAY - timedelta(days=1)
