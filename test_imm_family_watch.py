@@ -591,7 +591,7 @@ class TestGapAlert(unittest.TestCase):
                             "cutoff": None}}
         subject, body = fw.alert_body([("gap:KXA-26", {"est": 44.0, "what": "KXA-26: no row",
                                                        "fix": "add a row"}, 95.0)], qs)
-        self.assertEqual(subject, "IMM watch: 1 not quoted ~$44/day")
+        self.assertEqual(subject, "IMM watch: 1 not quoted ~$44/day (KXA-26)")
         # Jack 2026-10-22: "Improve IMM watch email so it's way easier to read",
         # then "clean up the dark emails to make it more clear and succinct"
         self.assertEqual(body, "KXA-26\n"
@@ -615,7 +615,7 @@ class TestGapAlert(unittest.TestCase):
                ("new:KXNEW", {"est": 7.0, "what": "KXNEW: newly paying", "fix": "call"}, 60.0)]
         subject, body = fw.alert_body(due, qs)
         self.assertEqual(subject, "IMM watch: 2 not quoted ~$19/day, 1 missing a start or "
-                                  "date ~$50/day")
+                                  "date ~$50/day (KXTRUMPMENTIONB-26OCT19, KXSENGA-26, KXNEW)")
         self.assertIn("KXTRUMPMENTIONB-26OCT19\n"
                       "  Now:    quoted on 25 of 25 markets until Nov 02 10:00 AM ET (live "
                       "gates); needs its start time (then it stops 10 min before the event)\n"
@@ -1281,7 +1281,7 @@ class TestRealEstimates(unittest.TestCase):
         self.assertEqual([e[:3] for e in it["est_events"]],
                          [["KXNEW-26A", 3.0, 6.0], ["KXNEW-26B", 0.75, 1.5]])
         subject, body = fw.alert_body([("new:KXNEW", it, 90.0)])
-        self.assertEqual(subject, "IMM watch: 1 state unknown ~$4/day")
+        self.assertEqual(subject, "IMM watch: 1 state unknown ~$4/day (KXNEW)")
         self.assertIn("  Worth:  ~$3.75/day; ~$7.50 over the 2.0 days left (ends ", body)
         self.assertIn("  Events: KXNEW-26A ~$3.00/day (~$6.00 left); "
                       "KXNEW-26B ~$0.75/day (~$1.50 left)", body)
@@ -1661,7 +1661,16 @@ class TestQuoteCalls(unittest.TestCase):
                                lambda s, c="": "Politics & approval" if s == "KXSTATERENAME"
                                else ""):
             subject, body = fw.alert_body(due, {}, self.TRACK)
-        self.assertTrue(subject.endswith("| QUOTE 1, DON'T QUOTE 1"), subject)
+        self.assertTrue(subject.endswith("(KXSTATERENAME, KXHIGHTSDF) | QUOTE 1, DON'T QUOTE 1"),
+                        subject)
+        # the DON'T QUOTE item needs nothing (2026-12-09): its fix said "your call"
+        self.assertIn("  Fix:    none needed (the call is DON'T QUOTE)\n", body)
+        self.assertIn("  Fix:    your call\n", body)                       # the QUOTE item's
+        self.assertEqual(fw._fix_line("your call: enroll the family, or leave it out", "DON'T QUOTE"),
+                         "none needed (the call is DON'T QUOTE); to quote it anyway: enroll the family")
+        self.assertEqual(fw._fix_line("your call: enroll the family, or leave it out", "QUOTE"),
+                         "your call: enroll the family, or leave it out")
+        self.assertEqual(fw._fix_line("add a row", "DON'T QUOTE"), "add a row")
         self.assertNotIn("Calls:", body)                 # the subject carries the tally (10/22)
         self.assertIn("  Call:   QUOTE: it would join Politics & approval", body)
         self.assertIn("  Call:   DON'T QUOTE: high_temp_trading.py", body)

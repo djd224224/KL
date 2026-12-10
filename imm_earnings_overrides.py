@@ -2900,10 +2900,11 @@ def main(argv=None) -> int:
     # into the 7:20 combined email. Deltas come from feed_audit_state.json,
     # so a standing finding pings once, not 3x/day. Never let an audit hiccup
     # sink the overrides run — the failure surfaces in the morning email.
+    fa_found = {}
     try:
         import imm_feed_audit
         fa_act, fa_inf = imm_feed_audit.delta_for_email(
-            client=client, save_state=not args.dry)
+            client=client, save_state=not args.dry, found=fa_found)
     except Exception as e:               # noqa: BLE001 — task must not die
         fa_act, fa_inf = [], [f"feed-audit FAILED this run: {e}"]
         log(f"! feed audit failed: {e}")
@@ -2920,7 +2921,7 @@ def main(argv=None) -> int:
                + (f", {len(enrolled)} enrolled" if enrolled else "")
                + (f", {len(stale_fixed)} stale fixed" if stale_fixed else "")
                + (f", {len(stale_open)} STALE OPEN" if stale_open else "")
-               + (f", audit {len(fa_act)} new" if fa_act else "")
+               + (f", audit {_n_found(fa_found)} new" if _n_found(fa_found) else "")
                + (f", {len(conflicts)} DATE CONFLICT" if conflicts else "")
                + (f", {len(failed)} step(s) FAILED" if failed else ""))
 
@@ -2956,7 +2957,10 @@ def main(argv=None) -> int:
             lines.append("")
         if covered:
             lines.append(f"already covered: {', '.join(covered)}")
-        subject = f"IMM overrides ACTION: {tallies}"
+        subject = "IMM overrides ACTION: " + (action_subject(
+            read_err=read_err, stale_open=stale_open, conflicts=conflicts,
+            unresolved=unresolved, rel_unresolved=rel_unresolved,
+            bc_unresolved=bc_unresolved, elec=elec, found=fa_found) or tallies)
         alerter = Alerter("IMM-EARNINGS", live=True)
         if alerter.enabled:
             ok = alerter.send_message("\n".join(lines), subject=subject)
@@ -2971,6 +2975,58 @@ def main(argv=None) -> int:
             f"summary saved for the morning combined email")
 
     return 1 if failed else 0
+
+
+def _n_found(found: dict) -> int:
+    """The feed audit's NEW findings (imm_feed_audit.delta_for_email's `found`)."""
+    return sum(len((found or {}).get(k) or []) for k in ("unearnable", "absent", "families"))
+
+
+def _names(xs, n=3) -> str:
+    xs = list(xs)
+    return ", ".join(xs[:n]) + (f" +{len(xs) - n} more" if len(xs) > n else "")
+
+
+def action_subject(read_err="", stale_open=(), conflicts=(), unresolved=(),
+                   rel_unresolved=(), bc_unresolved=(), elec=(), found=None) -> str:
+    """The ACTION email's subject: what needs Jack, in words, most urgent
+    first (Jack 2026-12-09: "go through my email alerts and find any that arent
+    formatted clearly and fix it"). It read "calls 0+/0?, releases 0+/0?,
+    broadcast 0+/0?, audit 3 new" -- three zero tallies, then a count of the
+    feed audit's LINES -- for one new paying family. '' = nothing to name."""
+    found = found or {}
+    fams = list(found.get("families") or [])
+    parts = []
+    if read_err:
+        parts.append("the overrides file will not read")
+    if stale_open:
+        parts.append(f"{len(stale_open)} stale-ticker trap(s): "
+                     + _names(ev for ev, *_r in stale_open))
+    if conflicts:
+        parts.append(f"{len(conflicts)} date conflict(s): " + _names(ev for ev, _a in conflicts))
+    if unresolved:
+        parts.append(f"{len(unresolved)} earnings call(s) with no date: " + _names(unresolved))
+    if rel_unresolved:
+        parts.append(f"{len(rel_unresolved)} release date(s) to verify: "
+                     + _names(ev for ev, _o in rel_unresolved))
+    if bc_unresolved:
+        parts.append(f"{len(bc_unresolved)} broadcast event(s) with no date: "
+                     + _names(ev for ev, _t in bc_unresolved))
+    if elec:
+        parts.append(f"{len(elec)} election series need a voting day: "
+                     + _names(s for s, _x in elec))
+    if found.get("unearnable"):
+        parts.append(f"{len(found['unearnable'])} unearnable series: "
+                     + _names(found["unearnable"]))
+    if found.get("absent"):
+        n = len(found["absent"])
+        parts.append(f"{n} enrolled famil{'y' if n == 1 else 'ies'} left the feed: "
+                     + _names(found["absent"]))
+    if fams:
+        n = len(fams)
+        parts.append(f"{n} new paying famil{'y' if n == 1 else 'ies'} not enrolled: "
+                     + _names(f"{s} ${d:,.0f}/day" for s, d in fams))
+    return "; ".join(parts)
 
 
 if __name__ == "__main__":

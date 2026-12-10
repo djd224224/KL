@@ -1629,15 +1629,22 @@ def alert_body(due: List[Tuple[str, dict, float]],
     if unknown:
         parts.append(f"{len(unknown)} state unknown "
                      f"~${sum(i['est'] for i in unknown):,.0f}/day")
-    subject = "IMM watch: " + ", ".join(parts)
+    # the calls to act on first (QUOTE ... DON'T QUOTE), the biggest first within one
+    rank = {c: i for i, c in enumerate(CALL_ORDER)}
+    order = sorted(due, key=lambda d: (rank.get((calls.get(d[0]) or ("",))[0], 0), -d[1]["est"]))
+    # the subject names the series, in the body's order (Jack 2026-12-09: "go
+    # through my email alerts and find any that arent formatted clearly and fix
+    # it" -- 17 "IMM watch: 1 not quoted ~$6/day | DON'T QUOTE 1" in 3 days, each
+    # unnamed until opened)
+    ticks = [key.partition(":")[2] for key, _, _ in order]
+    subject = ("IMM watch: " + ", ".join(parts)
+               + f" ({', '.join(ticks[:3])}"
+               + (f" +{len(ticks) - 3} more" if len(ticks) > 3 else "") + ")")
     if calls:
         n = Counter(c for c, _ in calls.values())
         subject += " | " + ", ".join(f"{c} {n[c]}" for c in CALL_ORDER if n[c])
-    # the calls to act on first (QUOTE ... DON'T QUOTE), the biggest first within one
-    rank = {c: i for i, c in enumerate(CALL_ORDER)}
     lines = []
-    for key, it, dark_s in sorted(due, key=lambda d: (rank.get((calls.get(d[0]) or ("",))[0], 0),
-                                                      -d[1]["est"])):
+    for key, it, dark_s in order:
         tick = key.partition(":")[2]
         label, st = labels[key]
         lines.append(tick + (f": {it['title']}" if it.get("title") else ""))
@@ -1650,9 +1657,25 @@ def alert_body(due: List[Tuple[str, dict, float]],
             per = "; ".join(f"{e[0]} ~${e[1]:,.2f}/day (~${e[2]:,.2f} left)"
                             for e in evs[:4])
             lines.append(f"  Events: {per}" + (f"; +{len(evs) - 4} more" if len(evs) > 4 else ""))
-        lines.append(f"  Fix:    {it['fix']}")
+        lines.append(f"  Fix:    {_fix_line(it['fix'], (calls.get(key) or ('',))[0])}")
         lines.append("")
     return subject, "\n".join(lines).rstrip() + "\n"
+
+
+def _fix_line(fix: str, call: str) -> str:
+    """The item's fix, unless the watch's own call is DON'T QUOTE and the fix
+    asks for one: then nothing is needed (2026-12-09: KXALANIPOS, blocklisted
+    on purpose, read "Call: DON'T QUOTE ... kept out on purpose" over "Fix:
+    your call: enroll the family, or leave it out", on 12/05 and again 12/09)."""
+    if call != "DON'T QUOTE" or not fix.startswith("your call"):
+        return fix
+    if fix == "your call":
+        return "none needed (the call is DON'T QUOTE)"
+    if not fix.startswith("your call: "):
+        return fix
+    rest = fix[len("your call: "):]
+    rest = rest[:-len(", or leave it out")] if rest.endswith(", or leave it out") else rest
+    return f"none needed (the call is DON'T QUOTE); to quote it anyway: {rest}"
 
 # REAL ESTIMATES (Jack 2026-10-09, of the dark email's "$41/day" for five
 # Israeli minister events -- 102 markets paying $40 each per 2-day program,
