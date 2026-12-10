@@ -1264,6 +1264,47 @@ class CollectAndSendTests(Base):
             self.assertEqual(json.load(fh)["render_failed"][0]["section"], "9. Ledger")
         self.assertFalse(os.path.exists(os.path.join(d, "evidence.md.tmp")))
 
+    def test_the_pack_is_also_written_in_sections(self):
+        # R-261209-08 (Jack 2026-12-10: "do 4"): the 12/09 pack ran 327 KB, past one read
+        d = os.path.join(self.review, DAY.isoformat())
+        sd = os.path.join(d, "sections")
+        os.makedirs(sd, exist_ok=True)
+        with open(os.path.join(sd, "99.md"), "w", encoding="utf-8") as fh:
+            fh.write("an older run's section")
+        self._collect()
+        with open(os.path.join(d, "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        files = sorted(os.listdir(sd))
+        self.assertNotIn("99.md", files)                       # the older run's file is gone
+        want = {"index.md", "head.md"} | {rv.section_key(n) + ".md" for n, _f in rv.EV_SECTIONS}
+        self.assertEqual(set(files), want)
+        for f in want - {"index.md"}:                          # the same render as the pack
+            with open(os.path.join(sd, f), encoding="utf-8") as fh:
+                part = fh.read().strip("\n")
+            self.assertIn(part, md, f)
+        with open(os.path.join(sd, "index.md"), encoding="utf-8") as fh:
+            index = fh.read()
+        self.assertIn("| 6e | 6e. Risk daemon (shadow) |", index)
+        self.assertIn("| head | Head |", index)
+        # the CLI's reader: from evidence.json, in pack order, by number or by words
+        with open(os.path.join(d, "evidence.json"), encoding="utf-8") as fh:
+            ev = json.load(fh)
+        text, unknown = rv.evidence_text(ev, ["15", "risk daemon", "head", "nope"])
+        self.assertEqual(unknown, ["nope"])
+        self.assertTrue(text.startswith("# "), text[:40])      # the head first
+        self.assertLess(text.index("6e. Risk daemon"), text.index("15. Trading ideas"))
+        self.assertNotIn("## 1. Scorecard", text)
+        idx, unknown = rv.evidence_text(ev, [])
+        self.assertEqual(unknown, [])
+        self.assertIn("| 0b | 0b. North star |", idx)
+        self.assertEqual(rv.pick_sections(["0B", "6"]),
+                         (["0b. North star", "6. System health"], []))          # a number matches exactly
+        # a fault writing the sections costs only the sections: the pack and collect stand
+        os.remove(os.path.join(d, "evidence.md"))
+        with mock.patch.object(rv, "write_evidence_sections", side_effect=OSError("disk")):
+            self._collect()
+        self.assertTrue(os.path.exists(os.path.join(d, "evidence.md")))
+
     def test_a_head_that_fails_leaves_a_stub_and_raises(self):
         d = os.path.join(self.review, DAY.isoformat())
         with mock.patch.object(rv, "_ev_head", side_effect=KeyError("day")):

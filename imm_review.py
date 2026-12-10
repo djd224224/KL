@@ -12231,8 +12231,9 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # the head fails, a stub says so -- under the launcher's 8 KB floor, so it
     # alerts and sends the fallback -- and collect still exits 1.
     stub = None
+    sections: list = []
     try:
-        text, failed = render_evidence_parts(ev)
+        text, failed = render_evidence_parts(ev, sections)
     except Exception:                   # noqa: BLE001 -- reported in the stub and the exit code
         text, failed = None, []
         stub = (f"# IMM evidence pack: ET day {day.isoformat()}\n\n**The pack failed to render.** evidence.json "
@@ -12246,6 +12247,11 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     _write_text(os.path.join(d, "evidence.md"), text if text is not None else stub)
     if text is None:
         raise RuntimeError("the evidence pack failed to render: a stub and a whole evidence.json were written")
+    if len(sections) == 2:              # after the whole pack: a fault here costs only the sections
+        try:
+            write_evidence_sections(d, sections[0], sections[1], day.isoformat())
+        except Exception as e:          # noqa: BLE001 -- the pack stands; said on the console
+            print(f"! the pack's sections were not written ({type(e).__name__}: {e}): read evidence.md")
     return ev
 
 
@@ -13068,17 +13074,23 @@ def _render_error_line(e: BaseException) -> Optional[int]:
     return None
 
 
-def render_evidence_parts(ev: dict) -> Tuple[str, List[dict]]:
-    """The pack, and the sections that failed to render. The head must render
-    (it names the day); every section after it is guarded, and a failure
-    leaves its partial lines, a FAILED TO RENDER line, and a summary under
-    the head beside the sections that failed to collect."""
-    L: List[str] = []
-    a = L.append
-    _ev_head(ev, a)
-    head = len(L)
+def section_key(name: str) -> str:
+    """An EV_SECTIONS name's key: '6e. Risk daemon (shadow)' -> '6e'."""
+    return name.split(".", 1)[0].strip().lower()
+
+
+def render_evidence_sections(ev: dict) -> Tuple[List[str], List[Tuple[str, List[str]]], List[dict]]:
+    """(the head's lines, [(section name, its lines)] in pack order, the sections
+    that failed to render). The head must render (it names the day); every
+    section after it is guarded, and a failure leaves its partial lines and a
+    FAILED TO RENDER line."""
+    head: List[str] = []
+    _ev_head(ev, head.append)
+    parts: List[Tuple[str, List[str]]] = []
     failed: List[dict] = []
     for name, fn in EV_SECTIONS:
+        L: List[str] = []
+        a = L.append
         try:
             fn(ev, a)
         except Exception as e:          # noqa: BLE001 -- any section bug, reported in the pack
@@ -13087,12 +13099,110 @@ def render_evidence_parts(ev: dict) -> Tuple[str, List[dict]]:
             failed.append({"section": name, "error": err, "line": line})
             a(f"\n**Section {name} FAILED TO RENDER** ({err}; imm_review.py line {line}). Its data is whole in "
               "evidence.json: read it there, and raise the bug as a finding of kind review.")
+        parts.append((name, L))
+    return head, parts, failed
+
+
+def render_evidence_parts(ev: dict, sections_out: Optional[list] = None) -> Tuple[str, List[dict]]:
+    """The pack, and the sections that failed to render: the head, a summary
+    of the failed sections under it, then every section (render_evidence_sections).
+    `sections_out`, when given, receives (head lines, parts) -- the same render
+    collect writes to DIR/sections/ (R-261209-08)."""
+    head, parts, failed = render_evidence_sections(ev)
+    L: List[str] = list(head)
     if failed:
-        L.insert(head, "\n**Sections that failed to render (their data is in evidence.json; each one is a finding "
-                       "of kind review):** " + "; ".join(f"{x['section']}: {x['error']} (line {x['line']})"
-                                                        for x in failed))
-    a("")
+        L.append("\n**Sections that failed to render (their data is in evidence.json; each one is a finding "
+                 "of kind review):** " + "; ".join(f"{x['section']}: {x['error']} (line {x['line']})"
+                                                  for x in failed))
+    for _name, lines in parts:
+        L.extend(lines)
+    L.append("")
+    if sections_out is not None:
+        sections_out[:] = [head, parts]
     return "\n".join(L), failed
+
+
+# THE PACK IN SECTIONS (R-261209-08, Jack 2026-12-10: "do 4"). The 12/09 pack ran 327 KB, past
+# what one read returns, so every run paged it by hand and one lost a turn to the limit. collect
+# writes the whole pack first, as ever (a section fault still cannot blank it, R-261127-05), then
+# each section on its own to DIR/sections/<key>.md (head.md for the head) from the same render,
+# with DIR/sections/index.md listing them by size; `python imm_review.py evidence --day D [KEY ...]`
+# prints the index, or the sections asked for in pack order (a key is the section's number, 6e,
+# or words of its name, "risk daemon"), rendered again from evidence.json.
+SECTIONS_DIR = "sections"
+
+
+def section_index_lines(day_text: str, rows: List[Tuple[str, str, int, int]]) -> List[str]:
+    """The index: one line a section, key, name, lines and characters."""
+    out = [f"# Evidence pack sections: {day_text}", "",
+           "Read each with the Read tool (DIR/sections/<key>.md), or `python imm_review.py evidence --day D KEY ...`.",
+           "", "| key | section | lines | chars |", "|---|---|---|---|"]
+    out += [f"| {k} | {n} | {nl:,} | {nc:,} |" for k, n, nl, nc in rows]
+    return out + [""]
+
+
+def write_evidence_sections(d: str, head: List[str], parts: List[Tuple[str, List[str]]],
+                            day_text: str) -> List[Tuple[str, str, int, int]]:
+    """DIR/sections/: head.md, <key>.md a section, index.md. Files of an older
+    run that this render does not write are removed (the folder is the pack's
+    own output). Returns the index rows."""
+    sd = os.path.join(d, SECTIONS_DIR)
+    os.makedirs(sd, exist_ok=True)
+    rows: List[Tuple[str, str, int, int]] = []
+    keep = {"index.md"}
+    for key, name, lines in [("head", "Head", head)] + [(section_key(n), n, ls) for n, ls in parts]:
+        text = "\n".join(lines).strip("\n") + "\n"
+        _write_text(os.path.join(sd, f"{key}.md"), text)
+        keep.add(f"{key}.md")
+        rows.append((key, name, text.count("\n"), len(text)))
+    for f in os.listdir(sd):
+        if f.endswith(".md") and f not in keep:
+            try:
+                os.remove(os.path.join(sd, f))
+            except OSError:
+                pass
+    _write_text(os.path.join(sd, "index.md"), "\n".join(section_index_lines(day_text, rows)))
+    return rows
+
+
+def pick_sections(keys: List[str]) -> Tuple[List[str], List[str]]:
+    """(the EV_SECTIONS names the keys ask for, in pack order, 'head' first when
+    asked; the keys that match nothing). A key matches a section's number
+    exactly or, failing that, any section whose name contains it (any case)."""
+    names = [n for n, _fn in EV_SECTIONS]
+    want, unknown = set(), []
+    for k in keys:
+        kl = k.strip().lower()
+        if not kl:
+            continue
+        if kl == "head":
+            want.add("head")
+            continue
+        hit = [n for n in names if section_key(n) == kl] or [n for n in names if kl in n.lower()]
+        if hit:
+            want.update(hit)
+        else:
+            unknown.append(k)
+    return (["head"] if "head" in want else []) + [n for n in names if n in want], unknown
+
+
+def evidence_text(ev: dict, keys: List[str]) -> Tuple[str, List[str]]:
+    """The sections asked for, in pack order (render_evidence_sections), or the
+    index when none is asked; and the keys that match nothing."""
+    head, parts, _failed = render_evidence_sections(ev)
+    day_text = str(ev.get("day") or "")
+    if not keys:
+        rows = [("head", "Head", len(head), len("\n".join(head)))]
+        rows += [(section_key(n), n, len(ls), len("\n".join(ls))) for n, ls in parts]
+        return "\n".join(section_index_lines(day_text, rows)), []
+    names, unknown = pick_sections(keys)
+    out: List[str] = []
+    if "head" in names:
+        out += head
+    for n, ls in parts:
+        if n in names:
+            out += ls
+    return "\n".join(out).strip("\n") + "\n", unknown
 
 
 def render_evidence(ev: dict) -> str:
@@ -14474,6 +14584,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     "prints the plan checks on what it wrote")
     pp.add_argument("name", choices=PUT_NAMES)
     pp.add_argument("--day")
+    ep = sub.add_parser("evidence", help="the day's evidence pack by section: the index (no KEY), or the "
+                                         "sections asked for in pack order (KEY = a number like 6e, or words "
+                                         "of a section's name, or head)")
+    ep.add_argument("keys", nargs="*")
+    ep.add_argument("--day")
     pc = sub.add_parser("plancheck", help="check the day's plans against the code (env lines, floor boosts, "
                                           "sinks and their readers); apply mode runs it before acting")
     pc.add_argument("--day")
@@ -14517,6 +14632,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(line)
         except Exception as e:      # noqa: BLE001 -- the write stands; say the checks did not run
             print(f"PLAN CHECKS FAILED ({type(e).__name__}: {e}): check the plans by hand")
+        return 0
+    if a.cmd == "evidence":
+        day = _day_arg(a.day)
+        p = os.path.join(REVIEW_DIR, day.isoformat(), "evidence.json")
+        try:
+            with open(p, encoding="utf-8") as f:
+                ev = json.load(f)
+        except (OSError, ValueError) as e:
+            print(f"no evidence pack for {day} ({type(e).__name__}: {e}): run collect --day {day}")
+            return 2
+        text, unknown = evidence_text(ev, a.keys)
+        sys.stdout.buffer.write(text.encode("utf-8"))
+        sys.stdout.flush()
+        if unknown:
+            print(f"\nno section matches {', '.join(unknown)}: `evidence --day {day}` lists them")
+            return 2
         return 0
     if a.cmd == "plancheck":
         day = _day_arg(a.day)
