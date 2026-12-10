@@ -1285,6 +1285,128 @@ def _says_out(subj: str, own: Callable[[str], bool]) -> bool:
     return False
 
 
+# A STOP JACK RE-OPENED IS NO STOP (12/10). KXCPICOREYOY read "Jack stopped it" -- 4a2d4eb,
+# 11/11: "stop quoting CPI" -- in the gap scan's stop column, the not-enrolled page's DON'T
+# QUOTE and the plan checks for the two weeks after he re-opened it: beca42d, 11/28, his
+# "do 3,4,5" on a commit whose own words are "IMM_CPI_PILOT_UNTIL=2099-... re-opens
+# KXCPICOREYOY". The reader took his newest stop and never looked at what came after it.
+# Now a stop stands only while no LATER commit carries his re-open of the same series, read
+# as narrowly as the stop is:
+#   - a commit after the newest stop of the series (by either route: its name, or its
+#     block's word), quoting Jack on the stop's date or later;
+#   - that quote is no stop itself and names no market but the series. "un-block",
+#     "un-stop", "un-pause" and "un-halt" are no stop words, for the stop either (_UN_STOP:
+#     "un-block KXFOO" read as his stop of it);
+#   - and EITHER his own words re-open it -- an in-word (_IN_JACK: re-open, back in / on,
+#     unblock, un-stop, unpause, resume, relight, quote ... again, start quoting) beside the
+#     series' own name, or, naming no ticker, beside its block's word ("quote CPI again")
+#     -- OR his word approves a commit whose own words (quotes taken out) put an in-word
+#     beside the series' own name ("re-opens KXCPICOREYOY"). The commit's own words are
+#     read for the name only, never the block's word: "core CPI re-opens" is not headline
+#     CPI's. Nor are its "relight" / "relit" / "resume" read: a wave relights when Kalshi
+#     lists it again, and a guard resumes; neither is his word.
+# "Beside" is within three words in one clause (_clauses), with no negation or out-word
+# between and no negation just before: "does not re-open KXFOO" and "KXFOO stays out, back
+# in March" are not re-opens. An event of the series ("KXFOO-26DEC back on") is not the
+# series. stop_facts then reads no decision and, beside a block the bot still applies (a
+# pilot's blackout), says who re-opened it after which stop; a hand cut in the bot's code
+# still speaks (it is live code). IMM_IDEAS_REOPEN=0: the newest stop alone, and every stop
+# word, as before.
+_IN_JACK = re.compile(
+    r"\b(?:re-?open\w*|back (?:in|on)|un-?block\w*|un-?stop\w*|un-?paus\w*|resum\w*|re-?enabl\w*|"
+    r"re-?admit\w*|re-?light\w*|re-?lit|start\w* quoting|quot\w*(?:\W+[\w$.-]+){0,3}?\W+again|"
+    r"open to quoting)\b", re.IGNORECASE)
+_IN_OWN = re.compile(
+    r"\b(?:re-?open\w*|back (?:in|on)|un-?block\w*|un-?stop\w*|un-?paus\w*|re-?enabl\w*|re-?admit\w*|"
+    r"start\w* quoting|quot\w*(?:\W+[\w$.-]+){0,3}?\W+again)\b", re.IGNORECASE)
+_NEG = re.compile(r"\b(?:not|never|no|nor|cannot|without|\w+n't|dont|doesnt|didnt|wont|cant|isnt|arent|"
+                  r"wasnt|shouldnt|wouldnt|couldnt)\b", re.IGNORECASE)
+_GAP_WORD = re.compile(r"[\w$.'/-]+")
+BESIDE_WORDS = 3
+
+
+def _beside(text: str, name: Callable[[str], object], in_rx: "re.Pattern") -> Optional[str]:
+    """The words where an in-word (`in_rx`) stands beside the name (`name`: a
+    finditer) in `text`: at most BESIDE_WORDS words apart (or overlapping), with
+    no negation or out-word between and no negation in the few words before.
+    None when there is no such place."""
+    names = list(name(text))
+    if not names:
+        return None
+    for im in in_rx.finditer(text):
+        for nm in names:
+            a, b = (im, nm) if im.start() <= nm.start() else (nm, im)
+            gap = text[a.end():b.start()] if a.end() < b.start() else ""
+            if len(_GAP_WORD.findall(gap)) > BESIDE_WORDS or _NEG.search(gap) or _OUT_WORDS.search(gap):
+                continue
+            lead = " ".join(_GAP_WORD.findall(text[:a.start()])[-3:])
+            if _NEG.search(lead):
+                continue
+            return text[a.start():max(a.end(), b.end())].strip()
+    return None
+
+
+_UN_STOP = re.compile(r"\bun-(?:block|stop|paus|halt)\w*", re.IGNORECASE)
+
+
+def _reopen_on() -> bool:
+    return os.environ.get("IMM_IDEAS_REOPEN", "1") != "0"
+
+
+def _is_stop_quote(q: str) -> bool:
+    """A quote with a stop word, not counting the one inside a hyphenated re-open
+    word ("un-block KXFOO" holds "block"; "unblock" never matched). With
+    IMM_IDEAS_REOPEN=0 any stop word, as before."""
+    return bool(_STOP_WORDS.search(_UN_STOP.sub(" ", q) if _reopen_on() else q))
+
+
+def _first_stop(subj: str, hit: Callable[[str], object], own: Callable[[str], bool]) -> Optional[Tuple[str, str]]:
+    """(date said, words) of the first quote of Jack's in the subject that stops the
+    series (stop_decision's rule), or None."""
+    if not hit(subj):
+        return None
+    for said, q, k in jack_quotes(subj):
+        if not _is_stop_quote(q):
+            continue
+        if k == 0 or hit(q) or (not _TICKER.search(q) and _says_out(subj, own)):
+            return said, q
+    return None
+
+
+def _reopen_in(subj: str, series: str, keyword: Optional[str], itself: "re.Pattern") -> Optional[dict]:
+    """Jack's re-open of the series in one commit subject (see above), or None:
+    {"said", "quote", "how", "words", "by_word"} -- words = the commit's own words
+    that re-open it when his quote approves them; by_word = his words name only
+    the block's word. `itself` matches the series' own name (not an event of it)."""
+    if not itself.search(subj) and not (keyword and keyword in subj):
+        return None
+    own_words = None
+    for said, q, _k in jack_quotes(subj):
+        if _is_stop_quote(q):
+            continue
+        if itself.search(q):
+            if _beside(q, itself.finditer, _IN_JACK):
+                return {"said": said, "quote": q[:160], "how": "his words name it", "words": None,
+                        "by_word": False}
+        elif keyword and not _TICKER.search(q):
+            if _beside(q, re.compile(re.escape(keyword)).finditer, _IN_JACK):
+                return {"said": said, "quote": q[:160], "how": f"his words name its block's word {keyword}",
+                        "words": None, "by_word": True}
+        if _TICKER.search(itself.sub(" ", q)):
+            continue                                   # his word is about another market
+        if own_words is None:
+            own_words = ""
+            for c in _clauses(subj):
+                w = _beside(re.sub(r'"[^"]*"', '""', c), itself.finditer, _IN_OWN)
+                if w:
+                    own_words = w
+                    break
+        if own_words:
+            return {"said": said, "quote": q[:160], "how": "the commit re-opens it on his word",
+                    "words": own_words[:160], "by_word": False}
+    return None
+
+
 def bot_block_patterns(path: Optional[str] = None) -> Tuple[List[str], Optional[str]]:
     """The bot's default series block patterns (the default of
     IMM_BLOCK_SERIES_PATTERNS: every string in _series_block_default, both
@@ -1343,26 +1465,60 @@ def _stop_keyword(pattern: Optional[str], series: str) -> Optional[str]:
     return next((r for r in runs if r in series), None)
 
 
-def stop_decision(series: str, keyword: Optional[str], commits: List[Tuple[str, str, str]]) -> Optional[dict]:
-    """The newest commit subject that names the series (else carries its block
-    pattern's word) and quotes Jack with a stop word in the quote: the first
-    quote of a run, or a later one that names the series, or a later one that
-    names no ticker where the commit's own words take the series out."""
+def stop_record(series: str, keyword: Optional[str], commits: List[Tuple[str, str, str]]
+                ) -> Tuple[Optional[dict], Optional[dict]]:
+    """(stop, re-open). stop: the newest commit subject that names the series
+    (else carries its block pattern's word) and quotes Jack with a stop word in
+    the quote: the first quote of a run, or a later one that names the series,
+    or a later one that names no ticker where the commit's own words take the
+    series out. re-open: the newest later commit that carries his re-open of
+    it (_reopen_in), which supersedes the stop; None when none does, or with
+    IMM_IDEAS_REOPEN=0. `commits` newest first (git_subjects)."""
     tok = re.compile(rf"(?<![A-Z0-9]){re.escape(series)}(?![A-Z0-9])")
     itself = re.compile(rf"(?<![A-Z0-9]){re.escape(series)}(?![A-Z0-9-])")   # the series, not an event of it
     tries = [("names it", tok.search, itself.search)]
     if keyword:
         tries.append((f"its block's word {keyword}", lambda s: keyword in s, lambda s: keyword in s))
+    stop = None
     for how, hit, own in tries:
         for sha, d, subj in commits:
-            if not hit(subj):
-                continue
-            for said, q, k in jack_quotes(subj):
-                if not _STOP_WORDS.search(q):
-                    continue
-                if k == 0 or hit(q) or (not _TICKER.search(q) and _says_out(subj, own)):
-                    return {"sha": sha, "date": d, "said": said, "quote": q[:160], "how": how}
-    return None
+            h = _first_stop(subj, hit, own)
+            if h:
+                stop = {"sha": sha, "date": d, "said": h[0], "quote": h[1][:160], "how": how}
+                break
+        if stop:
+            break
+    if stop is None or not _reopen_on():
+        return stop, None
+    # Oldest first: each stop stands (by its route) until a later re-open dated on or after
+    # it lifts it. A re-open in his words of the name, or the commit's of the name, lifts
+    # both routes; one in his words of the block's word lifts only a stop by that word.
+    standing: Dict[str, str] = {}
+    reopen = None
+    for sha, d, subj in reversed(commits):
+        hs = [(how, _first_stop(subj, hit, own)) for how, hit, own in tries]
+        if any(h for _how, h in hs):
+            standing.update({how: h[0] for how, h in hs if h})
+            continue                                    # a stop's own commit re-opens nothing
+        if not standing:
+            continue
+        r = _reopen_in(subj, series, keyword, itself)
+        if not r:
+            continue
+        lifts = [how for how, *_x in tries if not r["by_word"] or how != tries[0][0]]
+        if any(how in standing for how in lifts) and \
+                all(r["said"] >= standing[how] for how in lifts if how in standing):
+            for how in lifts:
+                standing.pop(how, None)
+            reopen = dict(r, sha=sha, date=d)
+    return stop, (None if standing else reopen)
+
+
+def stop_decision(series: str, keyword: Optional[str], commits: List[Tuple[str, str, str]]) -> Optional[dict]:
+    """Jack's dated stop of the series that stands (stop_record): None when there
+    is none, or a later commit re-opened it."""
+    stop, reopen = stop_record(series, keyword, commits)
+    return None if reopen else stop
 
 
 def _env_default_list(src: str, name: str) -> List[str]:
@@ -1657,7 +1813,8 @@ def stop_facts(reasons: Dict[str, str], live: Optional[Dict[str, str]] = None
             pat = None                   # the bot let it past its pattern: the pattern stopped nothing
         rj = rej.get(s) or {}
         excl, lv, notes = rj.get("excluded"), rj.get("live"), rj.get("notes") or []
-        dec = stop_decision(s, _stop_keyword(pat, s) or excl, commits)
+        stop, reopen = stop_record(s, _stop_keyword(pat, s) or excl, commits)
+        dec = None if reopen else stop                  # a stop he re-opened is no decision
         cut = hand_cut_for(s, cuts, blocked=bool(blocked))
         if cut and cut.get("quote") and (dec is None or (cut.get("said") or "") > (dec.get("said") or "")):
             dec = {"sha": f"incentive_mm.py:{cut['comment_line']}", "date": cut.get("said"), "said": cut.get("said"),
@@ -1675,6 +1832,8 @@ def stop_facts(reasons: Dict[str, str], live: Optional[Dict[str, str]] = None
             parts.append(f"settles on a live source ({lv}): the bot's live-source rule (Jack 2026-09-24)")
         if dec:
             parts.append(f"Jack {dec['said']}: \"{dec['quote']}\" ({dec['sha']}, {dec['date']})")
+        elif reopen and parts:                          # something else still holds it: say he re-opened it
+            parts.append(reopen_words(reopen, stop))
         elif blocked or excl or cut:
             parts.append(f"no dated decision in {STOP_LOOKBACK_DAYS} days of git log")
         if notes and parts:
@@ -1682,10 +1841,20 @@ def stop_facts(reasons: Dict[str, str], live: Optional[Dict[str, str]] = None
         facts[s] = {"blocked": blocked, "pattern": pat, "decision": dec, "excluded": excl, "live": lv,
                     "notes": notes, "cut": cut and {k: cut.get(k) for k in ("name", "entry", "prefix", "line",
                                                                           "said", "quote")},
+                    "reopened": reopen and dict(reopen, stop=stop),
                     "line": "; ".join(parts) or None}
     return facts, {"patterns": len(pats), "commits": len(commits), "hand_cuts": len(cuts),
                    "errors": list(dict.fromkeys(e for e in (perr, gerr, rerr, cerr) if e)),
-                   "stopped": sum(1 for f in facts.values() if f["line"])}
+                   "stopped": sum(1 for f in facts.values() if f["line"]),
+                   "reopened": sum(1 for f in facts.values() if f["reopened"])}
+
+
+def reopen_words(reopen: dict, stop: Optional[dict]) -> str:
+    """'Jack DATE re-opened it: "his words" (sha, date[: "the commit's words"]), after his
+    DATE stop (sha)' -- one line for a stop he re-opened."""
+    own = f': "{reopen["words"]}"' if reopen.get("words") else ""
+    after = f", after his {stop['said']} stop ({stop['sha']})" if stop else ""
+    return f"Jack {reopen['said']} re-opened it: \"{reopen['quote']}\" ({reopen['sha']}, {reopen['date']}{own}){after}"
 
 
 # ---- the run ---------------------------------------------------------------------

@@ -2270,9 +2270,13 @@ def fetch_programs(gaps, imm, now_utc):
         except OSError:
             pass
     out = {}
+    # a far CPI event with no fair right now is the bot's far market, not Jack's CPI stop
+    # (send_imm_new_programs.far_cpi_cell, 12/10): read as "blocked", the new-launch flags
+    # took it for a standing decision (_deliberate)
+    far_cpi = snp.far_cpi_reader(client, resolver, now_utc)
     for ev, rec in events.items():
         try:
-            bot = snp.bot_status(rec, quoted, resolver, now_utc)
+            bot = snp.bot_status(rec, quoted, resolver, now_utc, far_cpi=far_cpi)
         except Exception as e:
             bot = f"? ({type(e).__name__})"
         try:
