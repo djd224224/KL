@@ -329,6 +329,72 @@ backed up to BigQuery.
 `fair_results` are gzipped after 35 days with the other text sinks.
 `fair_raw` is already gzip.
 
+### A refused Carbon Arc feed: no raise, no write, one line a day (2026-12-10)
+
+Review R-261209-07 (Jack 2026-12-10: "do the housekeeping"). Every one of the
+33 fair files above is written by a refresher thread INSIDE the bot: it
+imports its writer module once, so a change to a writer takes effect only
+when the bot restarts.
+
+**carbon_arc_fair** (thread `ca-fair`). The subscription ended 12/06 (Jack
+12/07: keep the families quoting). Each sweep 401'd and raised, so the bot
+logged `! ca-fair refresh failed` on each of its ~7 starts a day. Because the
+file was never rewritten, each sweep (every 2 min) also re-read Kalshi's
+whole series catalog once the map's 24 h TTL ran out on 12/06. Now a 401 or
+403:
+- is remembered in `carbon_arc_feed_auth.json`;
+- makes the sweep return with NO WRITE. `carbon_arc_fair.json` stays exactly
+  as the last good sweep left it (12/05 19:33Z on the box), and its reads stay
+  stale to the bot. Nothing quoted changes: the band gate has been off since
+  11/07. The post-read holds, the ad-spend scheduled hold and the array leads
+  all need a fresh file, and lapsed by 12/06;
+- leaves one probe an hour (`IMM_CA_AUTH_RETRY_SECS`), with no catalog read,
+  or one at once when `~/.carbonarc_feed.json` changes;
+- logs one line per ET day: `! Carbon Arc refused the feed` the first time,
+  then `Carbon Arc feed still refused` once a day. A probe that gets through
+  logs `feed accepted again` and the sweep runs as before.
+
+The bot also hands the writer `fair_family_admitted`: the quote loop's
+`_blocked` on the `<series>-X` family probe. While no series of the map
+passes, the sweep reads and writes nothing and logs one idle line a day
+(`carbon_arc_refresh_idle.json`). The Carbon Arc families that quote (card
+spend, foot traffic, ad spend, the arrays) pass it, so today it never fires.
+
+Neither state file has "fair" in its name, so the fair log never reads them.
+The bot's own `ca-fair refresh: 0 series` line still prints once per start:
+it is not an error line. **Kill switch** (launcher env, so a restart):
+`IMM_CA_FAIR_FORCE=1` reads Carbon Arc every sweep and raises a refusal to
+the bot, as before.
+
+**gasbuddy_fair** (thread `gb-fair`) is NOT changed. It keeps reading
+GasBuddy and writing `gasbuddy_fair.json` and `gasbuddy_live.jsonl`, as the
+11/16 fuel cut chose. The live log has been kept on purpose since the 10/01
+gas trial, and its reads still succeed. An idle for it was built and taken
+back out before landing (branch `claude/review-r-261209-07`, c87da4f): no
+read and no write while no gas or diesel series is admitted. It is
+available, not wired; whether to stop the log is Jack's call.
+
+**The sweep (12/10, read-only):** the 33 writers of the files the fair log
+read at 12:56Z, each a bot thread, against seven days of bot logs (12/03-12/09)
+and the newest selection snapshot.
+- 2 found:
+  - `ca-fair` can only fail (fixed above);
+  - `gb-fair` feeds no quoting family (left to Jack, above).
+- No other writer's feed is dead. Some log errors from feeds that work:
+  - approval-fair's Google News read hits 429 rate limits 19-66 times a
+    day, out of about 720 tries (one every 2 min, by the code), and logs
+    every failure. Its family quotes.
+  - precip-days and snow-days had one mesonet timeout spell.
+  - or-fair had one OpenRouter 500 on 12/06.
+  Left as they are.
+- Three run for a family that does not quote, each by design:
+  - `share-fair`: the OpenRouter share family has been blocklisted since
+    10/09. The blocklist entry was chosen over `IMM_SHARE_FAIR_ENABLE=0`
+    to keep the refresher and its archives running for scoring.
+  - `yt1-fair`: runs in shadow mode.
+  - `ytw-fair`: its thread stopped with the pilot (`YTW_ENDED`, 11/10). Its
+    file has not changed since.
+
 ### ws_stale (2026-10-04)
 
 One row per event of a stale-quote episode: a resting rung the WebSocket
@@ -963,7 +1029,9 @@ place once they are 35 days old, so `cycle_log_2026-10-01.csv` becomes
 identical with the logging on or off. The nightly compression is outside the
 bot: `IMM_LOG_RETENTION=0` (in the task's environment) or a
 `retention/STOP` file stops it. So is the fair log: `IMM_FAIR_MARKS=0` (in the
-task's environment) stops it.
+task's environment) stops it. `IMM_CA_FAIR_FORCE=1` makes the Carbon Arc
+writer read every sweep again while its feed is refused (see "A refused
+Carbon Arc feed").
 
 ## Still open
 

@@ -180,6 +180,7 @@ CRYPTO_ASSETS = ("SOL", "ETH", "BTC", "XRP", "ZEC", "HYPE", "DOGE", "BNB")
 CRYPTO_EVENT_RE = re.compile(r"^KX(" + "|".join(CRYPTO_ASSETS) + r")EVENT$")
 PVD_FILE = "post_vote_dead_books.json"       # incentive_mm.PVD_FILE
 CHEAP_FILE = "cheap_side_books.json"         # incentive_mm.CHEAP_FILE
+CA_TRIAL_FILE = "ca_cheap_trial.json"        # incentive_mm.CA_TRIAL_FILE (the foot traffic trial)
 HALT_FILE = "HALT"
 UNWIND_ONLY_FILE = "UNWIND_ONLY"
 UNWIND_WAVES_FILE = "UNWIND_ONLY_EXCEPT_WAVES"
@@ -233,6 +234,8 @@ KNOBS: Dict[str, Optional[str]] = {
     "IMM_CHEAP_PX_MIN": "0.1",               # CHEAP_PX_MIN: min(1, max(0.1, x))
     "IMM_CHEAP_MAX_SIZE": "200000",          # CHEAP_MAX_SIZE: max(1, x)
     "IMM_CHEAP_MAX_USD": "200.0",            # CHEAP_MAX_USD
+    "IMM_CA_CHEAP_TRIAL": "on",              # CA_TRIAL_MODE: "off" ignores the trial's file
+    "IMM_CA_TRIAL_MAX_USD": "50.0",          # CA_TRIAL_MAX_USD
     "IMM_CRYPTO_EVENT_FAIR": "1",            # CRYPTO_EVENT_FAIR: == "1"
     "IMM_ENS_EVENTS": "",                    # ENS_EVENTS: a comma list
     "IMM_LADDER_MODE": "offsets",            # LADDER_MODE (the launcher runs "atref")
@@ -322,6 +325,8 @@ def resolve_knobs(record: Dict[str, str], status_dir: str) -> Dict[str, Any]:
         "cheap_px_min": min(1.0, max(0.1, _f(raw("IMM_CHEAP_PX_MIN"), 0.1))),
         "cheap_max_size": max(1, _i(raw("IMM_CHEAP_MAX_SIZE"), 200000)),
         "cheap_max_usd": _f(raw("IMM_CHEAP_MAX_USD"), 200.0),
+        "ca_trial_mode": (raw("IMM_CA_CHEAP_TRIAL") or "on").strip().lower(),
+        "ca_trial_max_usd": _f(raw("IMM_CA_TRIAL_MAX_USD"), 50.0),
         "crypto_event_fair": (raw("IMM_CRYPTO_EVENT_FAIR") or "") == "1",
         "ens_series": frozenset(e.strip().split("-")[0]
                                 for e in (raw("IMM_ENS_EVENTS") or "").split(",") if e.strip()),
@@ -561,12 +566,16 @@ def cheap_px(v: Any, k: Dict[str, Any]) -> Optional[float]:
     return round(n / 10.0, 1)
 
 
-def load_cheap(doc: Optional[dict], k: Dict[str, Any]) -> Tuple[Dict[str, dict], Dict[str, str]]:
+def load_cheap(doc: Optional[dict], k: Dict[str, Any],
+               trial: bool = False) -> Tuple[Dict[str, dict], Dict[str, str]]:
     """(cheap-side books the bot loads, {ticker: why} for the ones it skips), as
-    load_cheap_entries."""
+    load_cheap_entries; with `trial`, the foot traffic trial's list (a whole
+    cent only, size x px <= IMM_CA_TRIAL_MAX_USD; its Carbon Arc category is
+    the bot's check, not re-read here)."""
     out: Dict[str, dict] = {}
     bad: Dict[str, str] = {}
-    if not k["pvd_enable"] or not doc or k["cheap_mode"] == "off":
+    if not k["pvd_enable"] or not doc or k["cheap_mode"] == "off" \
+            or (trial and k.get("ca_trial_mode", "on") == "off"):
         return out, bad
     default_stop = parse_iso_utc(doc.get("stop"))
     for t, raw in (doc.get("markets") or {}).items():
@@ -583,6 +592,9 @@ def load_cheap(doc: Optional[dict], k: Dict[str, Any]) -> Tuple[Dict[str, dict],
         if stop is None or side not in ("yes", "no") or px is None \
                 or not 1 <= size <= k["cheap_max_size"] or size * px / 100.0 > k["cheap_max_usd"] + 1e-9:
             bad[t] = f"side {side or '-'}, px {raw.get('px')}, size {size}, stop {raw.get('stop')}"
+            continue
+        if trial and (px < 1 or size * px / 100.0 > k.get("ca_trial_max_usd", 50.0) + 1e-9):
+            bad[t] = f"trial: px {raw.get('px')}, size {size}"
             continue
         if series_of(t) in k["ens_series"]:
             continue
@@ -622,6 +634,14 @@ def read_config(status_dir: str, k: Dict[str, Any], now: datetime) -> Dict[str, 
     for t in list(cheap):                    # a ticker on both lists keeps its wave entry
         if t in waves:
             cheap.pop(t)
+    # the foot traffic trial (incentive_mm CA_TRIAL_FILE): its rungs are cheap-side
+    # books too; a ticker on the wave or cheap-side list keeps that entry
+    trial, trial_bad = load_cheap(_load_json(os.path.join(sd, CA_TRIAL_FILE)), k, trial=True)
+    for t, e in trial.items():
+        if t not in waves and t not in cheap:
+            cheap[t] = e
+    for t, why in trial_bad.items():
+        cheap_bad.setdefault(t, why)
     now_ts = now.timestamp()
     stops = load_stops(_load_json(k["market_stop_file"]), now_ts)
     cstops = {t: w for t, w in load_stops(_load_json(k["crypto_stop_file"]), now_ts).items()

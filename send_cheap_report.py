@@ -87,6 +87,40 @@ from incentive_mm import log  # noqa: E402
 
 STORE = os.path.join(imm.STATUS_DIR, "cheap_report.json")
 HISTORY = os.path.join(HERE, "run-logs", "cheap-scan", "list_history.jsonl")
+# THE FOOT TRAFFIC LONGSHOT TRIAL (--trial; Jack 2026-12-10: "1-2c only", to "Build
+# it at up to 5c, $50 a market, with the $300 trial stop?"): this same email over
+# the trial's own list (incentive_mm CA_TRIAL_FILE, written by ca_ft_trial.py), its
+# own list history, store and sent-marker; no new-series section. Task "KL imm
+# ca-trial-report" (register_ca_ft_trial.ps1), 08:45 local through 12/17.
+TRIAL_STORE = os.path.join(imm.STATUS_DIR, "ca_trial_report.json")
+TRIAL_HISTORY = os.path.join(HERE, "run-logs", "ca-ft-trial", "list_history.jsonl")
+TRIAL = {"on": False}
+
+
+def list_path():
+    """The list this email reports: the cheap-side books', or the trial's (--trial)."""
+    return imm.ca_trial_path() if TRIAL["on"] else imm.cheap_path()
+
+
+def words():
+    """The email's names for what it reports."""
+    if TRIAL["on"]:
+        return {"title": "Foot traffic longshot trial", "markets": "foot traffic trial markets",
+                "marker": "imm_ca_trial_report_sent_", "tag": "IMM-CA-TRIAL", "log": "foot traffic trial email",
+                "intro": ("One 1-2c rung on the longshot side of Carbon Arc foot traffic markets the bot "
+                          "otherwise sits out (mid outside 5-90c), for the liquidity rewards, at most $50 a "
+                          "market, this program period only (to 12/16). The bot stops every trial rung once "
+                          "the trial's markets hold $300 at cost."),
+                "list": ("run-logs\\incentive-mm\\ca_cheap_trial.json, rewritten every 15 min by ca_ft_trial.py "
+                         "(task KL ca-ft-trial); IMM_CA_CHEAP_TRIAL=off or an empty list stops it, "
+                         "IMM_CA_TRIAL_STOP_USD the trial stop.")}
+    return {"title": "Cheap-side books", "markets": "cheap-side markets",
+            "marker": "imm_cheap_report_sent_", "tag": "IMM-CHEAP", "log": "cheap-side email",
+            "intro": ("One rung on the cheap side of far-dated markets (decided 6+ months out), for the "
+                      "liquidity rewards: a YES bid at 0.1-2c on a long shot, or a NO bid at 0.1-2c on a "
+                      "near-certainty, each capped at its size."),
+            "list": ("run-logs\\incentive-mm\\cheap_side_books.json, rewritten hourly by cheap_scan.py "
+                     "(task KL cheap-scan); IMM_CHEAP_SIDE=off or an empty list stops it.")}
 MAX_DT = 900.0
 STOP_LOSS_USD = 25.0
 RESTING = ("resting", "unwinding")         # statuses where an order of the bot's rests
@@ -138,7 +172,7 @@ def listed_in(lo, hi):
     for t, e in (state or {}).items():
         out.setdefault(t, e)
     try:
-        with open(imm.cheap_path(), encoding="utf-8") as fh:
+        with open(list_path(), encoding="utf-8") as fh:
             cur = (json.load(fh) or {}).get("markets") or {}
     except (OSError, ValueError):
         cur = {}
@@ -421,6 +455,17 @@ def since_words(at, day=None):
     return f"{d:%a %m/%d %H:%M} ET"
 
 
+def trial_stop_words(c) -> str:
+    """THE TRIAL STOP, in words: what the trial's fills hold now at cost against
+    the bot's stop (incentive_mm CA_TRIAL_STOP_USD)."""
+    stop = float(imm.CA_TRIAL_STOP_USD)
+    held = float(c.get("tot_cost") or 0.0)
+    if stop <= 0:
+        return f"The trial stop is off (IMM_CA_TRIAL_STOP_USD=0); the trial's fills hold ${held:,.2f} at cost."
+    return (f"The trial stop: the trial's fills hold ${held:,.2f} at cost; the bot stops every trial rung "
+            f"at ${stop:,.0f}" + (" -- REACHED, no trial rung rests." if held >= stop - 0.005 else "."))
+
+
 def load_store():
     try:
         with open(STORE, encoding="utf-8") as fh:
@@ -593,14 +638,15 @@ def build(day, now):
               for t in set(since_rew) | set(pos) | set(shown)}
     ev_titles = event_titles({events[t] for t in shown})
     disc = None
-    try:
-        with open(cs.DISCOVER_OUT, encoding="utf-8") as fh:
-            disc = json.load(fh)
-    except (OSError, ValueError):
-        pass
+    if not TRIAL["on"]:                 # (the trial has no new-series section)
+        try:
+            with open(cs.DISCOVER_OUT, encoding="utf-8") as fh:
+                disc = json.load(fh)
+        except (OSError, ValueError):
+            pass
     disc_err = None
     try:
-        disc_line = discover_pointer(disc)
+        disc_line = discover_pointer(disc) if not TRIAL["on"] else None
     except Exception as e:  # noqa: BLE001  (the money part still goes out)
         disc_err = repr(e)
         disc_line, disc = discover_pointer(None, disc_err), None
@@ -632,14 +678,15 @@ def render(c):
                  if bought or sold else "no fills")
     lines = [
         f"{c['verdict']}: about ${day_net:+,.2f} on {d:%a %m/%d} (ET) -- ${c['day_rew']:,.2f} of "
-        f"modelled rewards on {len(c['per'])} cheap-side markets, {fills_txt}.",
+        f"modelled rewards on {len(c['per'])} {words()['markets']}, {fills_txt}.",
         f"Since launch ({c['launch'][:10]}): rewards ${c['tot_rew']:,.2f}, fills cost ${c['tot_cost']:,.2f}"
         + (f" net of ${c['tot_sold']:,.2f} sold back" if c.get("tot_sold") else "")
         + f", and what is held is worth ${c['tot_worth']:,.2f} now, net ${c['net_all']:+,.2f}.",
         f"Now: {c['listed_now']} listed, "
         + (f"{c['resting_now']} resting on Kalshi" if c["resting_now"] is not None else "resting orders unread")
         + f", ${c['risk']:,.0f} if every rung fills; programs end {', '.join(c['ends']) or '-'} "
-          f"(the hourly re-scan lists the next periods).",
+          + ("(the trial lists this period only; from 12/16 05:00Z its list is empty)." if TRIAL["on"]
+             else "(the hourly re-scan lists the next periods)."),
     ]
     if c["why"]:
         lines.append("Why " + c["verdict"] + ": " + "; ".join(c["why"]) + ".")
@@ -648,6 +695,8 @@ def render(c):
                      f"stopped resting.")
     if c.get("notes"):
         lines.append("Not a reason to watch: " + "; ".join(c["notes"]) + ".")
+    if TRIAL["on"]:
+        lines.append(trial_stop_words(c))
     if c.get("disc_line"):
         lines += ["", c["disc_line"]]
     lines += ["", "By market, yesterday (rewards, share of the day quoted, rung, fills; position since launch):"]
@@ -665,8 +714,7 @@ def render(c):
     lines += ["",
               "Rewards are the bot's own share model over the day (Kalshi pays a market only once it banks "
               "$1 in its program period; it has paid ~1.15x the model). Fills are marked at Kalshi's mid, "
-              "or the settlement. The list: run-logs/incentive-mm/cheap_side_books.json, rewritten hourly by "
-              "cheap_scan.py (task KL cheap-scan); IMM_CHEAP_SIDE=off or an empty list stops it."]
+              "or the settlement. The list: " + words()["list"].replace("\\", "/")]
     return "\n".join(lines)
 
 
@@ -788,10 +836,8 @@ def render_html(c, now=None):
     launch = datetime.strptime(c["launch"][:10], "%Y-%m-%d")
     vcol = {"KEEP": GOOD, "WATCH": AMBER, "STOP": BAD}.get(c["verdict"], INK)
     h = [f'<div style="font-family:Segoe UI,Arial,sans-serif;color:{INK};max-width:1000px">',
-         f'<h2 style="margin:0 0 4px 0;font-size:18px">Cheap-side books: {wd} (ET)</h2>',
-         f'<p style="margin:0 0 10px 0;color:{MUTED};font-size:13px">One rung on the cheap side of far-dated '
-         f'markets (decided 6+ months out), for the liquidity rewards: a YES bid at 0.1-2c on a long shot, or a '
-         f'NO bid at 0.1-2c on a near-certainty, each capped at its size. Status: '
+         f'<h2 style="margin:0 0 4px 0;font-size:18px">{_esc(words()["title"])}: {wd} (ET)</h2>',
+         f'<p style="margin:0 0 10px 0;color:{MUTED};font-size:13px">{_esc(words()["intro"])} Status: '
          f'<b style="color:{vcol}">{c["verdict"]}</b>. Day {(d - launch).days + 1} since the '
          f'{launch:%b} {launch.day} launch.</p>']
 
@@ -830,7 +876,9 @@ def render_html(c, now=None):
     h.append(f'<p style="{S_P}"><b>Now:</b> {c["listed_now"]} markets listed'
              + (f' ({", ".join(parts)})' if parts else "")
              + f'; at most {usd(c["risk"], False)} if every listed rung filled to its size. Their reward '
-               f'periods end {ends_txt}; the hourly re-scan lists each market\'s next period.</p>')
+               f'periods end {ends_txt}; '
+             + ("the trial lists this period only (its list is empty from 12/16 05:00Z).</p>" if TRIAL["on"]
+                else "the hourly re-scan lists each market's next period.</p>"))
 
     # what to watch: what changed since the last email; what stands as it did
     # then is a note below it, no reason to watch (Jack 2026-11-29: "Yes, only
@@ -1005,6 +1053,8 @@ def render_html(c, now=None):
     if len(mk) > MAX_MARKET_ROWS:
         h.append(f'<p style="{S_SMALL}">{len(mk) - MAX_MARKET_ROWS} more markets not shown.</p>')
 
+    if TRIAL["on"]:
+        h.append(f'<p style="{S_P}">{_esc(trial_stop_words(c))}</p>')
     if c.get("disc_line"):
         h.append(f'<p style="{S_P}">{_esc(c["disc_line"])}</p>')
     h.append(f'<p style="margin:12px 0 0 0;color:{MUTED};font-size:12px">Rewards are the bot\'s own share model '
@@ -1012,8 +1062,7 @@ def render_html(c, now=None):
              f'a market only once it banks $1 in its program period, and it has paid ~1.15x the model. Fills are '
              f'marked at Kalshi\'s mid now, or the settlement; trading is what is held now less what it cost, net '
              f'of what was sold back, and net since launch adds the rewards since launch. The list: '
-             f'run-logs\\incentive-mm\\cheap_side_books.json, rewritten hourly by cheap_scan.py (task KL '
-             f'cheap-scan); IMM_CHEAP_SIDE=off or an empty list stops it.</p></div>')
+             f'{_esc(words()["list"])}</p></div>')
     return "\n".join(h)
 
 
@@ -1022,7 +1071,7 @@ def subject(c):
     trading = c["day_fill_worth"] - c["day_fill_cost"]
     nf = c.get("n_fills_day") or 0
     fills = f"trading {usd(trading)} on {nf} fill{'s' if nf != 1 else ''}" if nf else "no fills"
-    return (f"Cheap-side books, {d:%a %b} {d.day}: {usd(c['day_rew'] + trading)} net (rewards "
+    return (f"{words()['title']}, {d:%a %b} {d.day}: {usd(c['day_rew'] + trading)} net (rewards "
             f"{usd(c['day_rew'], False)} modelled, {fills}) -- {c['verdict']}; since launch {usd(c['net_all'])}")
 
 
@@ -1032,14 +1081,21 @@ def main(argv=None) -> int:
     ap.add_argument("--dry", action="store_true", help="build and print only; no email, marker or store")
     ap.add_argument("--day", help="ET day to report (YYYY-MM-DD); default yesterday")
     ap.add_argument("--html", metavar="FILE", help="also write the email's HTML page to FILE")
+    ap.add_argument("--trial", action="store_true",
+                    help="THE FOOT TRAFFIC LONGSHOT TRIAL's email (its own list, history, store, marker)")
     args = ap.parse_args(argv)
+    global STORE, HISTORY
+    if args.trial:
+        TRIAL["on"] = True
+        STORE, HISTORY = TRIAL_STORE, TRIAL_HISTORY
+    w = words()
     slr.low_priority()
     now = datetime.now(timezone.utc)
     today_et = now.astimezone(imm.ET).date()
     day = datetime.strptime(args.day, "%Y-%m-%d").date() if args.day else today_et - timedelta(days=1)
-    marker = os.path.join(imm.STATUS_DIR, f"imm_cheap_report_sent_{today_et}.marker")
+    marker = os.path.join(imm.STATUS_DIR, f"{w['marker']}{today_et}.marker")
     if not (args.test or args.dry or args.day) and os.path.exists(marker):
-        log(f"cheap-side email already sent for {today_et}; exiting")
+        log(f"{w['log']} already sent for {today_et}; exiting")
         return 0
     c = build(day, now)
     text, subj = render(c), subject(c)
@@ -1048,11 +1104,11 @@ def main(argv=None) -> int:
     except Exception as e:  # noqa: BLE001  (the text email still goes out)
         log(f"! HTML email not built ({e!r}); the text part goes alone")
         page = None
-    log("cheap-side email: " + subj + "\n" + text)
+    log(f"{w['log']}: " + subj + "\n" + text)
     if args.html and page:
         with open(args.html, "w", encoding="utf-8") as fh:
             fh.write(page)
-        log(f"cheap-side email HTML: {args.html}")
+        log(f"{w['log']} HTML: {args.html}")
     if args.dry:
         return 0
     try:
@@ -1061,10 +1117,10 @@ def main(argv=None) -> int:
             json.dump(c["store"], fh, indent=1, sort_keys=True)
         os.replace(tmp, STORE)
     except OSError as e:
-        log(f"! cheap_report.json not written ({e!r})")
-    alerter = imm.Alerter("IMM-CHEAP", live=True)
+        log(f"! {os.path.basename(STORE)} not written ({e!r})")
+    alerter = imm.Alerter(w["tag"], live=True)
     if not alerter.enabled:
-        log("cannot send cheap-side email: alert credentials not configured")
+        log(f"cannot send {w['log']}: alert credentials not configured")
         return 1
     attempts = 1 if args.test else 8
     ok = False
@@ -1072,10 +1128,10 @@ def main(argv=None) -> int:
         ok = alerter.send_message(text, subject=("[TEST] " if args.test else "") + subj, html=page)
         if ok:
             break
-        log(f"cheap-side send attempt {attempt}/{attempts} failed; retry 5min")
+        log(f"{w['log']} send attempt {attempt}/{attempts} failed; retry 5min")
         if attempt < attempts:
             time.sleep(300)
-    log(f"cheap-side send: {'ok' if ok else 'FAILED'}")
+    log(f"{w['log']} send: {'ok' if ok else 'FAILED'}")
     if not ok:
         return 1
     if not (args.test or args.day):
@@ -1085,8 +1141,8 @@ def main(argv=None) -> int:
         except OSError as e:
             log(f"! sent-marker not written ({e!r}); a re-run today would send again")
         cutoff = today_et - timedelta(days=7)
-        for old in glob.glob(os.path.join(imm.STATUS_DIR, "imm_cheap_report_sent_*.marker")):
-            name = os.path.basename(old)[len("imm_cheap_report_sent_"):-len(".marker")]
+        for old in glob.glob(os.path.join(imm.STATUS_DIR, w["marker"] + "*.marker")):
+            name = os.path.basename(old)[len(w["marker"]):-len(".marker")]
             try:
                 if datetime.strptime(name, "%Y-%m-%d").date() < cutoff:
                     os.remove(old)

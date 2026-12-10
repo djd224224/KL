@@ -1,0 +1,260 @@
+"""Tests for ca_ft_trial.py, THE FOOT TRAFFIC LONGSHOT TRIAL's lister (Jack
+2026-12-10: "1-2c only", to "Build it at up to 5c, $50 a market, with the $300
+trial stop?").
+
+Every path is a temp dir: the tests never touch run-logs/ or the live list.
+"""
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest import mock
+
+import imm_test_sandbox  # noqa: E402  never the live run-logs, whatever runs this module
+imm_test_sandbox.install()  # before any KL import
+import ca_ft_trial as F  # noqa: E402
+import cheap_scan as cs  # noqa: E402
+import incentive_mm as imm  # noqa: E402
+imm_test_sandbox.install(imm)
+
+T = "KXMCDFT-06JAN27-T93P5"
+T2 = "KXMCDFT-06JAN27-T80"
+
+
+def book(yes, no):
+    return {"orderbook_fp": {"yes_dollars": [[f"{p / 100:.4f}", f"{n:.2f}"] for p, n in yes],
+                             "no_dollars": [[f"{p / 100:.4f}", f"{n:.2f}"] for p, n in no]}}
+
+
+# a favourite at 97x99: 1,500 YES bid at 97c, 300 NO bid at 1c (YES ask 99c); mid 98
+LONG = book([(97, 1500)], [(1, 300)])
+# the same market back in the band: 60x62, mid 61
+INBAND = book([(60, 1500)], [(38, 1500)])
+
+
+def args(**kw):
+    a = {"write": True, "until": F.UNTIL, "max_usd": 50.0, "bar": 1.10}
+    a.update(kw)
+    return SimpleNamespace(**a)
+
+
+class TestDecide(unittest.TestCase):
+    NOW = datetime(2026, 12, 10, 16, 0, tzinfo=timezone.utc)
+    PR = {"pd": 24.33, "target": 1000.0, "df": 0.5,
+          "start": datetime(2026, 12, 6, 5, 0, tzinfo=timezone.utc),
+          "end": datetime(2026, 12, 13, 5, 0, tzinfo=timezone.utc)}
+
+    def d(self, ob=LONG, listed=None, own=(), foreign=(), held=0.0, a=None):
+        mid = F.book_mid(ob, list(own))
+        return F.decide(T, listed or {}, self.PR, ob, list(own), [], set(foreign), held, mid,
+                        self.NOW, a or args(), 0.01)
+
+    def test_the_band(self):
+        self.assertEqual(F.book_mid(LONG, []), 98.0)
+        self.assertEqual(F.book_mid(INBAND, []), 61.0)
+        self.assertIsNone(F.book_mid(book([(97, 1500)], []), []))      # one side empty
+        self.assertTrue(F.out_of_band(98.0))
+        self.assertTrue(F.out_of_band(2.0))
+        self.assertFalse(F.out_of_band(90.0))                          # the bot's 5-90 holds 90
+        self.assertFalse(F.out_of_band(5.0))
+        self.assertFalse(F.out_of_band(None))
+        # the bot's own rung is not the book: a 2c NO bid of ours leaves the mid at 98
+        self.assertEqual(F.book_mid(book([(97, 1500)], [(2, 1000), (1, 300)]), [("ask", 98, 1000.0)]), 98.0)
+
+    def test_a_longshot_lists_at_1_2c_within_50(self):
+        e, why = self.d()
+        self.assertEqual(why, "LIST")
+        self.assertEqual(e["side"], "no")
+        self.assertIn(e["px"], (1, 2))
+        self.assertIsInstance(e["px"], int)
+        self.assertLessEqual(e["size"] * e["px"] / 100.0, 50.0 + 1e-9)
+        self.assertEqual(e["stop"], "2026-12-13T05:00:00Z")
+        self.assertEqual((e["mid"], e["event"]), (98.0, "KXMCDFT-06JAN27"))
+        # ...and the bot's own loader takes it (a whole cent, $50, its category)
+        self.assertIsNotNone(imm.cheap_px(e["px"]))
+
+    def test_what_never_lists(self):
+        self.assertEqual(self.d(own=[("bid", 60, 100.0)])[1], "the bot quotes it")
+        self.assertEqual(self.d(foreign=[T])[1], "your orders there")
+        self.assertEqual(self.d(held=-500.0)[1], "the bot holds a position there")
+        self.assertEqual(self.d(ob=INBAND)[1], "in band (mid 61.0c)")
+        self.assertEqual(self.d(ob=book([(97, 1500)], []))[1], "in band (a side is empty)")
+        self.assertTrue(self.d(a=args(bar=1e9))[1].startswith("under bar"))
+        # a $5 cap cannot hold the smallest 1-2c rung (1,000 at 1c is $10)
+        self.assertEqual(self.d(a=args(max_usd=5.0))[1], "no 1-2c rung earns")
+
+    def test_a_listed_market(self):
+        e, _ = self.d()
+        listed = {T: dict(e, added="first")}
+        # held: kept exactly as listed, even back in band
+        kept, why = self.d(ob=INBAND, listed=listed, held=-300.0)
+        self.assertIs(kept, listed[T])
+        self.assertTrue(why.startswith("held"))
+        # unheld and back in band: off (normal quoting takes over)
+        self.assertEqual(self.d(ob=INBAND, listed=listed), (None, "back in band (mid 61.0c)"))
+        # unheld, the same rung: the entry as first listed (its note kept); no bar for it
+        same, why = self.d(listed=listed, a=args(bar=1e9))
+        self.assertEqual((same["added"], why), ("first", "kept"))
+        # its own rung in the book is netted out (the bot's NO bid)
+        own = [("ask", 100 - e["px"], float(e["size"]))]
+        nos = {1: 300.0}
+        nos[e["px"]] = nos.get(e["px"], 0.0) + e["size"]
+        same, why = self.d(ob=book([(97, 1500)], sorted(nos.items())), listed=listed, own=own)
+        self.assertEqual(why, "kept")
+        # ...and where its rung is the whole cheap side (no mid without it), it stays
+        alone = book([(97, 1500)], [(e["px"], float(e["size"]))])
+        self.assertIsNone(F.book_mid(alone, own))
+        same, why = self.d(ob=alone, listed=listed, own=own)
+        self.assertIsNotNone(same)
+        self.assertNotIn("band", why)
+
+
+class _FakeClient:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def get(self, path, params=None):
+        assert path == "/incentive_programs", path
+        return {"incentive_programs": self.rows, "next_cursor": None}
+
+
+class TestScope(unittest.TestCase):
+    def test_in_scope(self):
+        cats = {"KXMCDFT": "foot traffic", "KXMCDFTD": "foot traffic", "KXFASTFTARRAY": "foot traffic",
+                "KXMCDAPP": "app"}
+        with mock.patch.object(imm, "ca_category", lambda s: cats.get(s)):
+            self.assertTrue(F.in_scope("KXMCDFT-06JAN27-T93"))
+            self.assertFalse(F.in_scope("KXMCDFTD-26DEC01-T5"))         # a daily
+            self.assertFalse(F.in_scope("KXFASTFTARRAY-26DEC-A"))       # an array
+            self.assertFalse(F.in_scope("KXMCDAPP-06JAN27-T5"))
+            self.assertFalse(F.in_scope("KXOTHERFT-06JAN27-T5"))        # not Carbon Arc
+
+    def test_the_running_period_not_the_next(self):
+        now = datetime(2026, 12, 10, 16, 0, tzinfo=timezone.utc)
+
+        def row(t, start, end, reward=7000000):
+            return {"market_ticker": t, "incentive_type": "liquidity", "period_reward": reward,
+                    "target_size_fp": "1000.00", "discount_factor_bps": 5000,
+                    "start_date": start, "end_date": end}
+        rows = [row(T, "2026-12-06T05:00:00Z", "2026-12-13T05:00:00Z"),
+                row(T, "2026-12-13T05:00:00Z", "2026-12-20T05:00:00Z"),      # posted ahead
+                row(T2, "2026-12-01T05:00:00Z", "2026-12-08T05:00:00Z"),     # over
+                row("KXOTHER-27-A", "2026-12-06T05:00:00Z", "2026-12-13T05:00:00Z")]
+        out = F.active_programs(_FakeClient(rows), lambda t: t.startswith("KXMCDFT"), now)
+        self.assertEqual(set(out), {T})
+        self.assertEqual(out[T]["end"], datetime(2026, 12, 13, 5, 0, tzinfo=timezone.utc))
+        self.assertAlmostEqual(out[T]["pd"], 100.0)                        # $700 over 7 days
+
+
+class TestRun(unittest.TestCase):
+    """run(): the whole pass against stubbed reads, writing to a temp dir."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="ca_ft_trial_test_")
+        self.path = os.path.join(self.dir, "ca_cheap_trial.json")
+        self.books = {T: LONG, T2: INBAND}
+        self.now = datetime.now(timezone.utc)
+        end = self.now + timedelta(days=2)
+        self.progs = {t: {"pd": 24.33, "target": 1000.0, "df": 0.5,
+                          "start": self.now - timedelta(days=4), "end": end} for t in (T, T2)}
+        self.own = {}
+        self.held = {"KXSOMEWHERE-27-A": (10.0, 50.0)}
+
+        def rd(path, params=None):
+            if path == "/markets":
+                return {"markets": [{"ticker": t, "status": "active"}
+                                    for t in params["tickers"].split(",")]}
+            return self.books.get(path.split("/")[2])
+        self.patches = [
+            mock.patch.object(F, "OUT_DIR", self.dir),
+            mock.patch.object(F, "LOCK", os.path.join(self.dir, "lister.lock")),
+            mock.patch.object(F, "HISTORY", os.path.join(self.dir, "list_history.jsonl")),
+            mock.patch.object(imm, "ca_trial_path", lambda: self.path),
+            mock.patch.object(imm, "_fair_reader_client", lambda: object()),
+            mock.patch.object(F, "active_programs", lambda c, keep, now: dict(self.progs)),
+            mock.patch.object(cs, "own_orders", lambda c: (dict(self.own), {}, set())),
+            mock.patch.object(cs, "held_positions", lambda path=None: dict(self.held)),
+            mock.patch.object(cs, "rd", rd),
+            mock.patch.object(F.time, "sleep", lambda s: None),
+            mock.patch.object(imm.IncentiveMarketMaker, "_blocked", staticmethod(lambda t: False)),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def listed(self):
+        with open(self.path, encoding="utf-8") as fh:
+            return json.load(fh)["markets"]
+
+    def history(self):
+        if not os.path.exists(F.HISTORY):
+            return []
+        with open(F.HISTORY, encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh if x.strip()]
+
+    def test_writes_keeps_and_drops(self):
+        self.assertEqual(F.run(args()), 0)
+        L = self.listed()
+        self.assertEqual(sorted(L), [T])                   # T2 sits in band
+        self.assertEqual(len(self.history()), 1)
+        self.assertEqual(sorted(self.history()[0]["markets"][T]), ["px", "side", "size", "stop"])
+        # the same books: nothing written
+        mt = os.path.getmtime(self.path)
+        self.assertEqual(F.run(args()), 0)
+        self.assertEqual((os.path.getmtime(self.path), len(self.history())), (mt, 1))
+        # a failed book read keeps it as it is
+        self.books[T] = None
+        self.assertEqual(F.run(args()), 0)
+        self.assertEqual(sorted(self.listed()), [T])
+        # back in band, unheld: off
+        self.books[T] = INBAND
+        self.assertEqual(F.run(args()), 0)
+        self.assertEqual(self.listed(), {})
+        self.assertEqual(len(self.history()), 2)
+
+    def test_held_stays_and_the_trial_ends(self):
+        F.run(args())
+        self.held[T] = (-1000.0, 98.0)
+        self.books[T] = INBAND
+        F.run(args())
+        self.assertEqual(sorted(self.listed()), [T])       # held: kept to its stop
+        # a program read that fails: nothing written
+        with mock.patch.object(F, "active_programs", mock.Mock(side_effect=RuntimeError("503"))):
+            self.assertEqual(F.run(args()), 1)
+        self.assertEqual(sorted(self.listed()), [T])
+        # positions unread (no imm_state.json): nothing written while something is listed
+        self.held.clear()
+        self.assertEqual(F.run(args()), 1)
+        self.assertEqual(sorted(self.listed()), [T])
+        # past --until: empty, whatever is held
+        self.held[T] = (-1000.0, 98.0)
+        past = (self.now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(F.run(args(until=past)), 0)
+        self.assertEqual(self.listed(), {})
+
+    def test_a_program_past_the_trial_is_not_listed(self):
+        # T's program ends 2 days out; a trial ending in 1 day lists nothing
+        F.run(args(until=cs.zs(self.now + timedelta(days=1))))
+        self.assertEqual(self.listed(), {})
+
+    def test_dry_writes_nothing(self):
+        self.assertEqual(F.run(args(write=False)), 0)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_max_usd_capped_at_the_bots(self):
+        seen = {}
+        with mock.patch.object(F, "run", lambda a: seen.setdefault("a", a) and 0):
+            F.main(["--max-usd", "200"])
+        self.assertEqual(seen["a"].max_usd, imm.CA_TRIAL_MAX_USD)
+        self.assertFalse(os.path.exists(F.LOCK))
+
+
+if __name__ == "__main__":
+    unittest.main()
