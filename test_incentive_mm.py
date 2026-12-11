@@ -32649,6 +32649,7 @@ class TestWeatherShapes1030(unittest.TestCase):
             imm.note_rain_daily_station("KXRAINDNYC", self.NYC_RULES)
             self.assertEqual(imm.rain_daily_intl_base_mult("KXRAINDNYC"), 1.0)
 
+    @mock.patch.object(imm, "MARKET_USD_CAP", 0.0)   # 5,000 a side: past the $2,500 market cap
     def test_the_quote_loop_rests_5000_a_side_on_the_paris_book(self):
         # the 11/01 03:10Z book: YES 170 @ 41c over 2,495 @ 40c; NO 5 @ 32c
         # (a 68c offer) over 4,398 @ 31c (69c): at-ref rungs at 40c and 69c,
@@ -50601,6 +50602,7 @@ class TestOpportunisticAsTestDailyPicks(unittest.TestCase):
         self.assertNotEqual(self._quotes(bot, self.T), [])
 
 
+@mock.patch.object(imm, "MARKET_USD_CAP", 0.0)   # 5,000 a side on the Paris book: past the $2,500 market cap
 class TestJoinWait1102(unittest.TestCase):
     """Jack 2026-11-02: "Build it", on "Build the anchored join wait bot-wide
     at 2 seconds per dollar with $50 free?" -- after the 11/02 Paris rain
