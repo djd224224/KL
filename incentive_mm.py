@@ -38092,6 +38092,35 @@ FAIR_CLOSE_MODE = os.environ.get("IMM_FAIR_CLOSE", "on").strip().lower()
 # the taker's). Each further tick up keeps lifting the share once the rung
 # sets the reference itself, so the cap is what keeps it slight. 0 disables.
 FAIR_CLOSE_OVER_C = max(0, _env_int("IMM_FAIR_CLOSE_OVER_C", 1))
+# VERCEL EVE: NO FAIR CLOSE (review R-261207-01; Jack 2026-12-11: "Vercel rule
+# only"). From VERCEL_FAIR_CLOSE_EVE_H hours before a Vercel market's measured
+# day D (vercel_measured_day, 00:00Z) on, it makes no FAIR CLOSE: no whole-
+# position rung at the model, no first call on the event's room. Its quotes
+# stay as they are and a position rides to settlement. Over 8 days to 12/10
+# the family's fills in the 24 h before the bot's cutoff for D (23:00Z D-1,
+# VERCEL_CUTOFF_BEFORE_D_MIN) lost -$469.43: FAIR CLOSE fills
+# -$462.34 (28 fills, 874 contracts), quote fills -$7.10 (2,551 contracts).
+# The share behind the fair moves overnight on D-1, the fair with it, and the
+# close buys a short back at the moved price: KXANTHVREQ-08DEC26-T9P3 closed a
+# short of 315 at 72c, 64c, 85c, 02:17-03:13 ET 12/07. Replay over 40 days
+# (206 events; trading MEASURED, rewards MODELLED): no FAIR CLOSE in the last
+# 24 h +$8.6/day, against -$5.2 for the review's 00-07 ET stand-aside and
+# -$12.8 for standing the whole last 24 h aside. 4 events carry most of it
+# (-$548 of FAIR CLOSE): the readout is pre-registered at 14 days. This
+# overrides the 11/01 LEAD STOP's note that the close still rests in the day
+# before D (LEAD_STOP_BEFORE_H stops the leads only). 0 = off (the close as
+# before), then restart_imm.ps1 -Task.
+VERCEL_FAIR_CLOSE_EVE_H = max(0.0, _env_float("IMM_VERCEL_FAIR_CLOSE_EVE_H", 24.0))
+
+
+def vercel_fair_close_eve(ticker: str, series: str, now_ts: float) -> bool:
+    """Is a Vercel market inside its VERCEL EVE window (no FAIR CLOSE): now at
+    or past VERCEL_FAIR_CLOSE_EVE_H hours before its measured day D? False
+    when the knob is 0, for any other family, or when D does not parse."""
+    if VERCEL_FAIR_CLOSE_EVE_H <= 0 or not vercel_series(series):
+        return False
+    d0 = vercel_measured_day(ticker)
+    return d0 is not None and now_ts >= d0.timestamp() - VERCEL_FAIR_CLOSE_EVE_H * 3600.0
 
 
 def fair_close_fair_c(ticker: str, series: str, now_ts: float,
@@ -38101,9 +38130,12 @@ def fair_close_fair_c(ticker: str, series: str, now_ts: float,
     its family's while its gate would still read it (fair_model_c, with
     `book` for a Vercel market's VERCEL FAIR BLEND), under FAIR_CLOSE_MODE's
     own switch (a lead switched off still closes); never an ARRAY TAIL LEADS
-    array's (fair_close_series)."""
+    array's (fair_close_series), nor a Vercel market's in its VERCEL EVE
+    window (vercel_fair_close_eve)."""
     if FAIR_CLOSE_MODE not in ("on", "dry") or LADDER_MODE != "atref" \
             or not fair_close_series(series):
+        return None
+    if vercel_fair_close_eve(ticker, series, now_ts):
         return None
     return fair_model_c(ticker, series, now_ts, book)
 
@@ -61643,6 +61675,11 @@ class IncentiveMarketMaker:
                + (" (dry: logged, quoted as before)" if FAIR_CLOSE_MODE == "dry"
                   else "")
                if FAIR_CLOSE_MODE in ("on", "dry") else ""))
+        log(f"vercel eve, no fair close (2026-12-11): "
+            + (f"on -- a Vercel market makes no FAIR CLOSE from "
+               f"{VERCEL_FAIR_CLOSE_EVE_H:g} h before its measured day (00:00Z D); "
+               f"its quotes stay, a position rides (IMM_VERCEL_FAIR_CLOSE_EVE_H=0 off)"
+               if VERCEL_FAIR_CLOSE_EVE_H > 0 else "off"))
         log("breakeven offset (2026-11-05): "
             + (f"selected markets {BE_OFFSET_DAYS:g}+ days from their stop -- the "
                f"side that reduces the bot's own position (>= "

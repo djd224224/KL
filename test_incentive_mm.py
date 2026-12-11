@@ -42219,6 +42219,67 @@ class TestVercelFairLead(unittest.TestCase):
         self.assertEqual(rungs, {"ask": [(40, 200)]})
         self.assertEqual(bot._fair_close_px, {self.T: ("ask", 40)})
 
+    def test_vercel_eve_window_reads_its_measured_day(self):
+        # VERCEL EVE (review R-261207-01; Jack 2026-12-11: "Vercel rule only"):
+        # from 24 h before D (00:00Z) on, no FAIR CLOSE; the knob's 0 is off
+        d0 = datetime(2068, 12, 5, tzinfo=timezone.utc).timestamp()
+        with mock.patch.object(imm, "VERCEL_FAIR_CLOSE_EVE_H", 24.0):
+            self.assertFalse(imm.vercel_fair_close_eve(self.T, "KXOPENVREQ", d0 - 24 * 3600 - 1))
+            self.assertTrue(imm.vercel_fair_close_eve(self.T, "KXOPENVREQ", d0 - 24 * 3600))
+            self.assertTrue(imm.vercel_fair_close_eve(self.T, "KXOPENVREQ", d0 - 3600))
+            self.assertTrue(imm.vercel_fair_close_eve(self.T, "KXOPENVREQ", d0 + 3600))
+            # a lab series' DDMMMYY is D; KXOPENSOURCESHARE's YYMMMDD is D + 1
+            d_lab = datetime(2026, 12, 12, tzinfo=timezone.utc).timestamp()
+            self.assertTrue(imm.vercel_fair_close_eve(
+                "KXANTHVREQ-12DEC26-T7P7", "KXANTHVREQ", d_lab - 23 * 3600))
+            self.assertFalse(imm.vercel_fair_close_eve(
+                "KXANTHVREQ-12DEC26-T7P7", "KXANTHVREQ", d_lab - 30 * 3600))
+            # another family, or a ticker whose day does not parse: never
+            self.assertFalse(imm.vercel_fair_close_eve("KXRAINWKND-26OCT31-SFO", "KXRAINWKND", d0))
+            self.assertFalse(imm.vercel_fair_close_eve("KXOPENVREQ-X-T20", "KXOPENVREQ", d0))
+        with mock.patch.object(imm, "VERCEL_FAIR_CLOSE_EVE_H", 0.0):
+            self.assertFalse(imm.vercel_fair_close_eve(self.T, "KXOPENVREQ", d0 - 3600))
+        with mock.patch.object(imm, "VERCEL_ENABLE", False):
+            self.assertFalse(imm.vercel_fair_close_eve(self.T, "KXOPENVREQ", d0 - 3600))
+
+    def test_vercel_eve_takes_the_close_not_the_lead(self):
+        # the fair read 40c; in the window the close reads none while the lead
+        # (its own LEAD STOP aside) still reads the fair
+        self._write()
+        now = time.time()
+        out_h = (datetime(2068, 12, 5, tzinfo=timezone.utc).timestamp() - now) / 3600.0
+        with mock.patch.object(imm, "VERCEL_FAIR_CLOSE_EVE_H", out_h - 1.0):
+            self.assertAlmostEqual(imm.fair_close_fair_c(self.T, "KXOPENVREQ", now), 40.0)
+        with mock.patch.object(imm, "VERCEL_FAIR_CLOSE_EVE_H", out_h + 1.0):
+            self.assertIsNone(imm.fair_close_fair_c(self.T, "KXOPENVREQ", now))
+            self.assertAlmostEqual(imm.fair_lead_fair_c(self.T, "KXOPENVREQ", now), 40.0)
+        # another FAIR CLOSE family keeps its close in a stretched window
+        with mock.patch.object(imm, "VERCEL_FAIR_CLOSE_EVE_H", 1e9):
+            self.assertFalse(imm.vercel_fair_close_eve("KXRAINWKND-26OCT31-SFO",
+                                                       "KXRAINWKND", now))
+
+    def test_vercel_eve_a_held_position_rides_in_the_quote_loop(self):
+        # the 200 long that test_a_close_rests_past_the_band offers at the 40c
+        # model: inside the window no closing rung, no fair-close price; with
+        # the knob at 0 (or the window not reached) the close is back
+        out_h = (datetime(2068, 12, 5, tzinfo=timezone.utc).timestamp() - time.time()) / 3600.0
+        bot, rungs, _l = self._cycle(self.YES_3X99, self.NO_3X99, pos=200.0,
+                                     FAIR_CLOSE_MODE="on", VERCEL_FAIR_CLOSE_EVE_H=out_h + 1.0)
+        self.assertEqual(bot._fair_close_px, {})
+        self.assertNotIn((40, 200), rungs.get("ask", []), rungs)
+        for h in (0.0, out_h - 1.0):
+            bot, rungs, _l = self._cycle(self.YES_3X99, self.NO_3X99, pos=200.0,
+                                         FAIR_CLOSE_MODE="on", VERCEL_FAIR_CLOSE_EVE_H=h)
+            self.assertEqual(rungs, {"ask": [(40, 200)]}, h)
+            self.assertEqual(bot._fair_close_px, {self.T: ("ask", 40)}, h)
+        # on T19.8's own book (both sides in band), in the day before D (the
+        # leads' own LEAD STOP too): no rung carries the whole position
+        bot, rungs, _l = self._cycle(pos=200.0, FAIR_CLOSE_MODE="on",
+                                     VERCEL_FAIR_CLOSE_EVE_H=out_h + 1.0,
+                                     LEAD_STOP_BEFORE_H=out_h + 1.0)
+        self.assertEqual(bot._fair_close_px, {})
+        self.assertFalse([r for side in rungs.values() for r in side if r[1] >= 200], rungs)
+
     def _estimate(self, yes, no, past=True):
         """One selection read of the book `yes` / `no`: the meta it scored."""
         _clean_persist()
