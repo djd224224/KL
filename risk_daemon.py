@@ -1,17 +1,22 @@
-"""risk_daemon.py -- the independent risk daemon, R2: SHADOW MODE (north star, risk workstream).
+"""risk_daemon.py -- the independent risk daemon: WARNINGS ONLY, in shadow (north star, risk workstream).
 
 WHY. Every hard limit today lives inside the process it limits: a wedged, crashed or wrong
-bot has nothing outside it to stop it, and Kalshi's 30-minute order expiry is the only
+bot has nothing outside it to watch it, and Kalshi's 30-minute order expiry is the only
 control that works with the bot gone. R1 (the private memo run-logs/incentive-mm/
-daily_review/moat/northstar/risk_daemon.md) designed a separate program with cancel and
-HALT authority on hard account limits, so that one bug cannot break both the bot and its
-guard. Jack picked all 8 account-A limits as proposed on 2026-12-09 and approved this
-build ("build it").
+daily_review/moat/northstar/risk_daemon.md) designed a separate program on hard account
+limits, so that one bug cannot break both the bot and its guard. Jack picked all 8
+account-A limits as proposed on 2026-12-09 and approved this build ("build it").
 
-WHAT THIS IS. R2: the week of shadow running before any authority. It READS, measures every
-limit and logs what it WOULD have done. It never cancels, never writes a HALT file and never
-places, amends or sizes anything: the code holds no order call at all (test_risk_daemon
-checks the source for one). Authority turns on later, limit by limit, each with Jack's yes.
+WARNINGS ONLY (Jack 2026-12-11: "risk daemon shouldnt cancel everything automatically. just
+warnings"). The memo had given a confirmed trip cancel and HALT authority. It has none, now
+or later: a limit at its WARN line is a WARN email, a confirmed TRIP is a TRIP email, limit 8
+is an alert, and the daemon never cancels, never writes a HALT file and never places, amends
+or sizes anything. The code holds no order call at all (test_risk_daemon checks the source
+for one, and that no limit's action names a cancel or a HALT).
+
+WHAT THIS IS. R2: the shadow week. It READS, measures every limit and logs the warnings it
+WOULD send. The emails themselves are not built yet: sending them is the next step, on Jack's
+yes.
 
     python risk_daemon.py --once     one read: one shadow line, a summary on stdout
     python risk_daemon.py            a read every --interval s (300), forever; a limit at
@@ -23,31 +28,29 @@ value, its state and the action it would take:
     ok            under the WARN line
     warn          at or over WARN ("would": a WARN email, the first time that ET day)
     trip_pending  at or over TRIP once: a trip needs two consecutive reads >= 30 s apart
-    trip          confirmed ("would": the limit's action)
+    trip          confirmed ("would": a TRIP email, the first time that ET day per key)
     alert         limit 8's state (alert only)
     blind         its data was missing, stale or unread: it never trips on missing data;
                   3 reads in a row with a blind limit -> "would": RISK DAEMON BLIND email
     no_key        a Kalshi-only measure (1, 2, 8) without the daemon's own key
-THE ACK (memo 3d; Jack 2026-12-09: "auto-release"): a confirmed trip HOLDS -- its action stays in
-force, re-swept -- until the next 5am-CT roll, as the bot's own daily halt does, whatever the
-measure reads in between. The line carries "ack" and "held" (each hold: limit, key, action,
-since, until, hours so far, also under its limit); every later read adds "HELD since ..." to
-"would", and the read at or after the roll adds "auto-released ... (held N h)". Limit 8 (alert
-only) never holds. So the shadow week shows the hours each trip would have kept trading off.
+A trip no longer HOLDS to the 5am-CT roll (the 12/09 ack, "auto-release", kept a cancel in
+force; with no cancel there is nothing to hold): a key still over its trip line later that ET
+day reads "TRIP email sent today" on its limit and adds nothing to "would".
 State (the book, the sink offsets, the confirmations): run-logs/risk/state_a.json. The
 daemon writes nothing else.
 
-THE LIMITS (LIMITS below; the memo's section 4, all 8 PICKED by Jack 2026-12-09):
+THE LIMITS (LIMITS below; the memo's section 4, all 8 PICKED by Jack 2026-12-09; WARN / TRIP lines,
+each a warning email since Jack's 12/11 rule):
   1 account drop since the 5am-CT roll (Kalshi cash + Kalshi position value against its
-    value at the roll, net of deposits and withdrawals)        -$2,000 / -$3,000  cancel all + HALT
-  2 resting order cost / (cash + Kalshi position value)        16x / 20x          cancel all + HALT
-  3 maker fill cost in any 5 minutes                          $10k / $30k        cancel all + HALT
-  4 the IMM's heartbeat older than 10 min with IMM orders resting      10 min     cancel the IMM's orders
-  5 resting YES bids per name                                 $100k / $125k      cancel that name's bids
-  6 resting $ per event                                       $75k / $100k       cancel that event's orders
+    value at the roll, net of deposits and withdrawals)        -$2,000 / -$3,000
+  2 resting order cost / (cash + Kalshi position value)        16x / 20x
+  3 maker fill cost in any 5 minutes                          $10k / $30k
+  4 the IMM's heartbeat older than 10 min with IMM orders resting      10 min (TRIP only)
+  5 resting YES bids per name                                 $100k / $125k
+  6 resting $ per event                                       $75k / $100k
       KXFRENCHPRES-27 (at market by design)                   $200k / $250k
-  7 the bot's own group stress (corr_group_stress)            1.5x / 2x its cap  cancel the adding side
-  8 venue: exchange status trading off, or 3 failed reads in 2 min    alert only
+  7 the bot's own group stress (corr_group_stress)            1.5x / 2x its cap
+  8 venue: exchange status trading off, or 3 failed reads in 2 min    alert
 
 SOURCES.
   The IMM's own sinks (no key needed): orders_<UTC day>.jsonl and fills_<UTC day>.jsonl in
@@ -83,9 +86,9 @@ same tickers. The one KL import is kalshi_reads, lazily, and only with the daemo
 ACCOUNT B (Jack's personal account, the mirror) is not read: the daemon would touch only
 bot-owned orders there, B's limits are still PROPOSED, and it needs a key on B (memo
 sections 5 and 9). THE TASK: "KL risk-daemon", register_risk_daemon.ps1 (Jack's yes 12/09): at
-logon + a 15-minute watchdog, pythonw --quiet. NOT IN THIS BUILD: the outside heartbeat ping,
-the shadow-week emails and the 04:30 review's daemon block; every "would" above is logged,
-never sent.
+logon + a 15-minute watchdog, pythonw --quiet. NOT IN THIS BUILD: the outside heartbeat ping
+and the warning emails; every "would" above is logged, never sent. The 04:30 review reads the
+log (section 6e).
 
 RAM. Light by design (the box is RAM-tight): the book is ~3-5k orders, a read parses ~2 MB of
 sink, imm_state.json is sliced for its two position members instead of parsed whole. Each
@@ -111,7 +114,11 @@ RISK_DIR = os.path.join(RUN_LOGS, "risk")
 ET = ZoneInfo("America/New_York")
 CT = ZoneInfo("America/Chicago")
 ACCOUNT = "a"
-MODE = "shadow"                          # R2: no authority anywhere in this file
+MODE = "shadow"                          # R2: the warnings are logged, not sent
+# Jack 2026-12-11: "risk daemon shouldnt cancel everything automatically. just warnings"
+AUTHORITY = "warnings only (Jack 2026-12-11): never cancels, never HALTs, no order call; " \
+            "shadow: the warnings are logged, not sent"
+TRIP_EMAIL = "TRIP email"
 
 # the daemon's own Kalshi key on account A: env var NAMES only (memo section 9, ask 1)
 KEY_ID_ENV = "RISK_DAEMON_A_KALSHI_API_KEY_ID"
@@ -128,51 +135,47 @@ LIMITS: Dict[str, Dict[str, Any]] = {
     "1_account_drop": {
         "measure": "$ lost since the 5am-CT roll: Kalshi cash + position value against its "
                    "value at the roll, net of deposits and withdrawals",
-        "warn": 2000.0, "trip": 3000.0, "action": "cancel all + HALT", "needs_key": True,
+        "warn": 2000.0, "trip": 3000.0, "action": TRIP_EMAIL, "needs_key": True,
         "basis": "1.5x the IMM's own $2,000 line; its measure reached 88% at worst in 47 days"},
     "2_resting_ratio": {
         "measure": "resting order cost on the account / (cash + Kalshi position value)",
-        "warn": 16.0, "trip": 20.0, "action": "cancel all + HALT", "needs_key": True,
+        "warn": 16.0, "trip": 20.0, "action": TRIP_EMAIL, "needs_key": True,
         "basis": "9.4x on 12/07, 14.3x on 12/05"},
     "3_fill_burst_5m": {
         "measure": "maker fill cost in any 5 minutes", "window_s": 300.0,
-        "warn": 10000.0, "trip": 30000.0, "action": "cancel all + HALT", "needs_key": False,
+        "warn": 10000.0, "trip": 30000.0, "action": TRIP_EMAIL, "needs_key": False,
         "basis": "30 days of the IMM's fills sink: largest 5-min burst $24,925 (11/25), "
                  "p99.9 $7,331"},
     "4_dead_bot": {
         "measure": "seconds since the IMM's heartbeat, while IMM orders rest",
-        "warn": None, "trip": 600.0, "action": "cancel the IMM's orders (client_order_id imm-)",
+        "warn": None, "trip": 600.0, "action": TRIP_EMAIL,
         "needs_key": False,
-        "basis": "cuts unattended exposure from the 30-min expiry to ~10 min"},
+        "basis": "the bot's orders rest unattended until Kalshi's 30-min expiry: the email says so in ~10 min"},
     "5_name_bids": {
         "measure": "resting YES bid cost per name (cand_key_of)",
-        "warn": 100000.0, "trip": 125000.0, "action": "cancel that name's YES bids",
+        "warn": 100000.0, "trip": 125000.0, "action": TRIP_EMAIL,
         "needs_key": False,
         "basis": "30 days: largest name p99 $83.7k, max $101.0k (the bot's $100k cap binding)"},
     "6_event_resting": {
         "measure": "resting cost per event, both sides",
         "warn": 75000.0, "trip": 100000.0,
         "by_key": {"KXFRENCHPRES-27": [200000.0, 250000.0]},
-        "action": "cancel that event's resting orders", "needs_key": False,
+        "action": TRIP_EMAIL, "needs_key": False,
         "basis": "30 days: every event but KXFRENCHPRES-27 max $69.2k; KXFRENCHPRES-27 "
                  "p90 $167k, max $190k"},
     "7_group_stress": {
         "measure": "the bot's own group stress (corr_group_stress): the held book's loss "
                    "when the group's factor moves its shock, the worse direction",
-        "warn_x_cap": 1.5, "trip_x_cap": 2.0, "action": "cancel the group's adding side",
+        "warn_x_cap": 1.5, "trip_x_cap": 2.0, "action": TRIP_EMAIL,
         "needs_key": False,
         "basis": "since the caps went live 11/29: 0 trips, warns on rain December only"},
     "8_venue": {
         "measure": "exchange status says trading is off, or 3 failed Kalshi reads in 2 min",
-        "failed_reads": 3, "failed_window_s": 120.0, "action": "alert only",
+        "failed_reads": 3, "failed_window_s": 120.0, "action": "alert email",
         "needs_key": True,
-        "basis": "a cancel can't go through a dead venue; the 30-min expiry is the control"},
+        "basis": "nothing goes through a dead venue; the 30-min expiry is the control"},
 }
 CONFIRM_MIN_GAP_S = 30.0          # two consecutive breaching reads at least this far apart
-# the ACK: Jack 2026-12-09 picked "auto-release" (memo 3d): a confirmed trip holds until the
-# next 5am-CT roll. Every limit with an action holds; limit 8 is alert only.
-ACK_MODE = "auto_release_at_roll"
-HOLDING = frozenset(n for n in LIMITS if n != "8_venue")
 CONFIRM_REREAD_S = 60.0           # the loop re-reads this soon after a first TRIP read
 INTERVAL_S = 300.0
 BLIND_ALERT_READS = 3             # reads in a row with a blind limit -> RISK DAEMON BLIND
@@ -1115,16 +1118,6 @@ def roll_of(now: float) -> Tuple[str, float]:
     return day.isoformat(), start
 
 
-def next_roll(now: float) -> float:
-    """The next 5am-CT roll after `now` (epoch): when a held trip auto-releases (DST-safe)."""
-    d = datetime.strptime(roll_of(now)[0], "%Y-%m-%d") + timedelta(days=1)
-    return datetime(d.year, d.month, d.day, 5, 0, tzinfo=CT).timestamp()
-
-
-def _et_hm(t: float) -> str:
-    return datetime.fromtimestamp(float(t), ET).strftime("%m-%d %H:%M")
-
-
 def burst(fills: List[list], now: float, window: float, lookback: float) -> Tuple[float, Optional[float]]:
     """The largest maker fill cost in any `window` seconds ending at a fill in the last
     `lookback` seconds: ($, the window's end)."""
@@ -1274,10 +1267,10 @@ class Daemon:
         line = {
             "t": round(now, 3), "ts": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "et": datetime.fromtimestamp(now, ET).strftime("%Y-%m-%d %H:%M:%S"),
-            "mode": MODE, "authority": "none (R2 shadow build: no cancel, no HALT, no order call)",
+            "mode": MODE, "authority": AUTHORITY,
             "account": ACCOUNT, "key": self.key_status,
             "disable_file": os.path.exists(os.path.join(self.risk_dir, "DISABLE")),
-            "limits": lim, "would": would, "ack": ACK_MODE, "held": list(getattr(self, "held_rows", [])),
+            "limits": lim, "would": would,
             "book": {**bt, "unknown_amends": self.book.unknown_amends,
                      "sink_lag_s": (round(now - st["last_order_ts"], 1) if st.get("last_order_ts") else None),
                      "orders_cold": bool(o_info.get("cold")), "orders_bytes": o_info.get("bytes"),
@@ -1536,10 +1529,10 @@ class Daemon:
             return {**out, "state": "blind", "why": "exchange status unread"}
         return {**out, "value": "trading", "state": "ok"}
 
-    # -- the two-read confirmation, the WARN emails, the would-actions --
+    # -- the two-read confirmation, the WARN and TRIP emails --
     def _confirm(self, lim: Dict[str, dict], now: float) -> List[str]:
         st = self.state.setdefault("limits", {})
-        held = self.state.setdefault("held", {})
+        self.state.pop("held", None)          # the 12/09-12/11 holds: no cancel, nothing to hold
         et_day = datetime.fromtimestamp(now, ET).date().isoformat()
         would: List[str] = []
         any_blind = False
@@ -1569,17 +1562,20 @@ class Daemon:
                 m["state"] = "trip" if confirmed else "trip_pending"
             m["would"] = None
             if confirmed:
-                m["would"] = [self._action(name, kk, m, dirs.get(kk)) for kk in confirmed]
+                # a TRIP email, once per ET day per limit and key; a key still over its line
+                # later that day reads "sent today" and adds nothing
+                tripped = ls.setdefault("tripped", {})
+                acts = [self._action(name, kk, m, dirs.get(kk)) for kk in confirmed]
+                m["would"] = [a if tripped.get(kk) != et_day else f"{TRIP_EMAIL} sent today: {kk}"
+                              for kk, a in zip(confirmed, acts)]
                 m["tripped_since"] = {kk: datetime.fromtimestamp(float(seen[kk]), timezone.utc)
                                       .strftime("%H:%M:%SZ") for kk in confirmed}
-                for kk, a in zip(confirmed, m["would"]):
-                    hk = f"{name}|{kk}"
-                    if name in HOLDING and hk in held:
-                        continue                          # an older hold: its HELD line is below
-                    if name in HOLDING:
-                        held[hk] = {"limit": name, "key": kk, "action": a, "since": now,
-                                    "until": next_roll(now)}
-                    would.append(f"{name}: {a}")
+                for kk, a in zip(confirmed, acts):
+                    if tripped.get(kk) != et_day:
+                        tripped[kk] = et_day
+                        would.append(f"{name}: {a}")
+                for kk in [kk for kk, d_ in tripped.items() if d_ != et_day]:
+                    del tripped[kk]
             elif pending:
                 m["would"] = "re-read to confirm (a trip needs 2 consecutive reads >= 30 s apart)"
             # a WARN email, once per ET day per limit and key
@@ -1598,25 +1594,6 @@ class Daemon:
                     m["would"] = "alert (venue)"
                     would.append(f"{name}: alert ({m.get('value')})")
             ls["last"] = m.get("state")
-        # the ACK: each hold stays in force until its roll, then auto-releases
-        rows: List[dict] = []
-        for hk in sorted(held):
-            h = held[hk]
-            since, until = float(h["since"]), float(h["until"])
-            if now >= until:
-                would.append(f"{h['limit']}: auto-released at the 5am-CT roll: {h['key']} "
-                             f"(held {(until - since) / 3600.0:.1f} h)")
-                del held[hk]
-                continue
-            row = {"limit": h["limit"], "key": h["key"], "action": h["action"], "since": _et_hm(since),
-                   "until": _et_hm(until), "hours_held": round((now - since) / 3600.0, 2)}
-            rows.append(row)
-            if h["limit"] in lim:
-                lim[h["limit"]].setdefault("held", []).append(row)
-            if now > since:
-                would.append(f"{h['limit']}: HELD since {row['since']} ET: {h['action']} "
-                             f"(re-swept; auto-release at the 5am-CT roll, {row['until']} ET)")
-        self.held_rows = rows
         streak = int(self.state.get("blind_streak") or 0)
         streak = streak + 1 if any_blind else 0
         self.state["blind_streak"] = streak
@@ -1625,16 +1602,17 @@ class Daemon:
         return would
 
     def _action(self, name: str, key: str, m: dict, d: Optional[str]) -> str:
+        """The TRIP email's subject: what crossed which line. A warning, never an order."""
         if name == "4_dead_bot":
-            return (f"cancel the IMM's orders (client_order_id {IMM_CLIENT_PREFIX}): heartbeat "
-                    f"{float(m.get('value') or 0) / 60.0:.1f} min old, {m.get('orders_resting')} orders resting")
+            return (f"{TRIP_EMAIL}: the IMM's heartbeat is {float(m.get('value') or 0) / 60.0:.1f} min old "
+                    f"with {m.get('orders_resting')} of its orders (client_order_id {IMM_CLIENT_PREFIX}) resting")
         if name == "5_name_bids":
-            return f"cancel name {key}'s YES bids"
+            return f"{TRIP_EMAIL}: name {key}'s YES bids over the trip line"
         if name == "6_event_resting":
-            return f"cancel event {key}'s resting orders"
+            return f"{TRIP_EMAIL}: event {key}'s resting orders over the trip line"
         if name == "7_group_stress":
-            return f"cancel group {key}'s adding side (the side that loses if {d or 'it moves'})"
-        return f"{LIMITS[name]['action']} (read {m.get('value')})"
+            return f"{TRIP_EMAIL}: group {key} over 2x its cap (the side that loses if {d or 'it moves'})"
+        return f"{TRIP_EMAIL} (read {m.get('value')})"
 
 
 def _rss_mb() -> Optional[float]:
@@ -1665,9 +1643,6 @@ def summary(line: dict) -> str:
             extra = f" ({m['key']}: {m['x_cap']:.2f}x its ${m['cap']:,.0f} cap)"
         out.append(f"  {name:<16} {m.get('state'):<13} {vs}{extra}"
                    + (f"  -> would: {m['would']}" if m.get("would") else ""))
-    for h in line.get("held") or []:
-        out.append(f"  held: {h['limit']} {h['key']} since {h['since']} ET, auto-release {h['until']} ET "
-                   f"({h['hours_held']} h so far)")
     out.append("  would: " + ("; ".join(line["would"]) if line["would"] else "nothing"))
     return "\n".join(out)
 

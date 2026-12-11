@@ -447,8 +447,9 @@ class DaemonTests(unittest.TestCase):
         line = d.read()
         m = line["limits"]["6_event_resting"]
         self.assertEqual(m["state"], "trip")
-        self.assertEqual(m["would"], ["cancel event KXBTCEVENT-04FEB270915's resting orders"])
-        self.assertIn("6_event_resting: cancel event KXBTCEVENT-04FEB270915's resting orders", line["would"])
+        self.assertEqual(m["would"], ["TRIP email: event KXBTCEVENT-04FEB270915's resting orders over the trip line"])
+        self.assertIn("6_event_resting: TRIP email: event KXBTCEVENT-04FEB270915's resting orders over the trip line",
+                      line["would"])
         # a read under the line breaks the run: the next breach starts over
         b.sink("orders", [ev(b.now + 1, "amend", "e1", price_cents=50, count=100)])
         b.now += 60
@@ -457,56 +458,56 @@ class DaemonTests(unittest.TestCase):
         b.now += 60
         self.assertEqual(d.read()["limits"]["6_event_resting"]["state"], "trip_pending")
 
-    def test_a_trip_holds_until_the_next_5am_ct_roll_then_auto_releases(self):
-        # Jack 2026-12-09 picked "auto-release" for the ACK (memo 3d)
+    def test_a_trip_is_one_email_a_day_per_key_and_never_holds(self):
+        # Jack 2026-12-11: "risk daemon shouldnt cancel everything automatically. just warnings"
         b = self.box
         b.sink("orders", [place(b.now - 60, "e1", "KXBTCEVENT-04FEB270915-T4750000", "bid", 50, 240000)])
         d = b.daemon()
+        d.state["held"] = {"6_event_resting|X": {"limit": "6_event_resting", "key": "X", "action": "old",
+                                                 "since": b.now - 99, "until": b.now + 99}}   # a 12/09-12/11 hold
         d.read()
+        self.assertNotIn("held", d.state)                 # dropped: nothing to hold
         b.now += 40
         line = d.read()
         self.assertEqual(line["limits"]["6_event_resting"]["state"], "trip")
-        self.assertEqual(line["ack"], "auto_release_at_roll")
-        self.assertEqual([(h["limit"], h["key"], h["since"], h["until"]) for h in line["held"]],
-                         [("6_event_resting", "KXBTCEVENT-04FEB270915", "12-09 13:00", "12-10 06:00")])
-        self.assertEqual(line["would"], ["6_event_resting: cancel event KXBTCEVENT-04FEB270915's resting orders"])
-        # the book falls back under the line: the trip still holds, as one HELD line
+        self.assertNotIn("held", line)
+        self.assertNotIn("ack", line)
+        self.assertTrue(line["authority"].startswith("warnings only"))
+        email = "6_event_resting: TRIP email: event KXBTCEVENT-04FEB270915's resting orders over the trip line"
+        self.assertEqual(line["would"], [email])
+        # the book falls back under the line: nothing held, nothing more to say
         b.sink("orders", [ev(b.now + 1, "amend", "e1", price_cents=50, count=100)])
         b.now += 300
         line = d.read()
-        m = line["limits"]["6_event_resting"]
-        self.assertEqual(m["state"], "ok")
-        self.assertEqual(m["held"][0]["key"], "KXBTCEVENT-04FEB270915")
-        self.assertEqual(line["would"], ["6_event_resting: HELD since 12-09 13:00 ET: cancel event "
-                                         "KXBTCEVENT-04FEB270915's resting orders (re-swept; auto-release "
-                                         "at the 5am-CT roll, 12-10 06:00 ET)"])
-        # over the line again while held: still one HELD line, the action is not doubled
+        self.assertEqual((line["limits"]["6_event_resting"]["state"], line["would"]), ("ok", []))
+        # over the line again the same ET day: confirmed, but the email went today
         b.sink("orders", [ev(b.now + 1, "amend", "e1", price_cents=50, count=240000)])
         b.now += 60
         d.read()
         b.now += 40
         line = d.read()
-        self.assertEqual(line["limits"]["6_event_resting"]["state"], "trip")
-        self.assertEqual([w for w in line["would"] if w.startswith("6_")],
-                         [w for w in line["would"] if w.startswith("6_event_resting: HELD since 12-09 13:00")])
-        self.assertEqual(len(line["held"]), 1)
-        # the roll, 2026-12-10 05:00 CT: auto-released
-        b.now = datetime(2026, 12, 10, 5, 0, 30, tzinfo=CT).timestamp()
+        m = line["limits"]["6_event_resting"]
+        self.assertEqual(m["state"], "trip")
+        self.assertEqual(m["would"], ["TRIP email sent today: KXBTCEVENT-04FEB270915"])
+        self.assertEqual([w for w in line["would"] if w.startswith("6_")], [])
+        # the next ET day: a fresh TRIP email
+        b.now = datetime(2026, 12, 10, 12, 0, tzinfo=D.ET).timestamp()
         b.heartbeat(b.now - 5)
-        line = d.read()
-        self.assertEqual(line["held"], [])
-        self.assertIn("6_event_resting: auto-released at the 5am-CT roll: KXBTCEVENT-04FEB270915 (held 17.0 h)",
-                      line["would"])
-        self.assertNotIn("held", line["limits"]["6_event_resting"])
+        b.sink("orders", [place(b.now - 60, "e2", "KXBTCEVENT-04FEB270915-T4750000", "bid", 50, 240000)])
+        sent = d.read()["would"]
+        b.now += 40
+        sent += d.read()["would"]
+        self.assertEqual(sent.count(email), 1)
 
-    def test_the_next_roll_is_5am_ct_across_dst(self):
-        self.assertEqual(D.next_roll(NOW), datetime(2026, 12, 10, 5, 0, tzinfo=CT).timestamp())
-        early = datetime(2026, 12, 10, 3, 0, tzinfo=CT).timestamp()
-        self.assertEqual(D.next_roll(early), datetime(2026, 12, 10, 5, 0, tzinfo=CT).timestamp())
-        spring = datetime(2027, 3, 13, 12, 0, tzinfo=CT).timestamp()
-        self.assertEqual(D.next_roll(spring), datetime(2027, 3, 14, 5, 0, tzinfo=CT).timestamp())
-        self.assertNotIn("8_venue", D.HOLDING)
-        self.assertEqual(D.HOLDING, frozenset(D.LIMITS) - {"8_venue"})
+    def test_every_limit_warns_and_none_cancels_or_halts(self):
+        for name, lim in D.LIMITS.items():
+            act = str(lim["action"]).lower()
+            self.assertNotIn("cancel", act, name)
+            self.assertNotIn("halt", act, name)
+            self.assertIn("email", act, name)
+        self.assertFalse(hasattr(D, "HOLDING"))
+        self.assertFalse(hasattr(D, "ACK_MODE"))
+        self.assertIn("never cancels, never HALTs", D.AUTHORITY)
 
     def test_the_french_presidency_has_its_own_lines(self):
         b = self.box
@@ -541,8 +542,8 @@ class DaemonTests(unittest.TestCase):
         b.now += 60
         m = d.read()["limits"]["4_dead_bot"]
         self.assertEqual(m["state"], "trip")
-        self.assertEqual(m["would"], ["cancel the IMM's orders (client_order_id imm-): heartbeat 12.0 min old, "
-                                      "1 orders resting"])
+        self.assertEqual(m["would"], ["TRIP email: the IMM's heartbeat is 12.0 min old with 1 of its orders "
+                                      "(client_order_id imm-) resting"])
         b.now += 1800                                   # the order's 30-min expiry passed: none rest
         self.assertEqual(d.read()["limits"]["4_dead_bot"]["state"], "ok")
         os.remove(os.path.join(b.imm, D.HEARTBEAT_FILE))
@@ -572,7 +573,7 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(m["parity"]["far"], [["rain:2026-12", 600.0, 2100.0]])
         b.now += 60
         m = d.read()["limits"]["7_group_stress"]
-        self.assertEqual(m["would"], ["cancel group rain:2026-12's adding side (the side that loses if wetter)"])
+        self.assertEqual(m["would"], ["TRIP email: group rain:2026-12 over 2x its cap (the side that loses if wetter)"])
         # the bot's file goes stale (a dead bot): the daemon's own stress stands in
         b.now += D.BOT_CORR_FRESH_S + 1
         b.heartbeat(b.now)
@@ -618,7 +619,7 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(d.read()["limits"]["1_account_drop"]["state"], "trip_pending")
         b.now += 40
         m1 = d.read()["limits"]["1_account_drop"]
-        self.assertEqual((m1["state"], m1["would"]), ("trip", ["cancel all + HALT (read 4000.0)"]))
+        self.assertEqual((m1["state"], m1["would"]), ("trip", ["TRIP email (read 4000.0)"]))
         # the venue stops trading: one alert
         k.resp["/exchange/status"] = {"trading_active": False, "exchange_active": True}
         b.now += 300

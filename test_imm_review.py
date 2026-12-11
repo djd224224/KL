@@ -3227,8 +3227,9 @@ def _z(ts: float) -> str:
 
 class RiskDaemonTests(Base):
     """Section 6e: the risk daemon's shadow day (risk_daemon.py, north star R2; Jack 2026-12-09:
-    "Yes" to this readout). It acts on nothing in shadow; the review keeps its record, asks for a
-    verdict on each would-be action, and raises what it cannot report itself."""
+    "Yes" to this readout). It warns only (Jack 2026-12-11) and sends nothing in shadow; the review
+    keeps its record, asks for a verdict on each would-be TRIP email, and raises what it cannot
+    report itself."""
 
     def risk_lines(self, name, rows):
         d = os.path.join(rv.RUN_LOGS, "risk")
@@ -3256,19 +3257,18 @@ class RiskDaemonTests(Base):
     def shadow_day(self):
         """Every 5 min from 18:00 ET (the go-live) to 23:55 ET; none 20:05-20:25 (a 30-min gap);
         a WARN email for rain at 18:00 and for the account at 19:00; event KXBTCX over its trip
-        at 21:00 and 21:05 (confirmed), then held to the roll; a failed read at 22:00; no key
+        at 21:00 and 21:05 (confirmed: one TRIP email); a failed read at 22:00; no key
         23:00-23:10."""
         out = []
         t, end = _ts(DAY, 18, 0), rv.et_bounds(DAY)[1]
-        hold_t = _ts(DAY, 21, 5)
-        act = "cancel event KXBTCX's resting orders"
+        act = "TRIP email: event KXBTCX's resting orders over the trip line"
         while t < end:
             hm = datetime.fromtimestamp(t, rv.ET).strftime("%H:%M")
             t0, t = t, t + 300
             if "20:05" <= hm <= "20:25":
                 continue
-            r = {"t": t0, "et": hm, "mode": "shadow", "key": "ok", "ack": "auto_release_at_roll",
-                 "limits": self.limits(), "would": [], "held": [], "rss_mb": 60.0, "read_s": 4.0}
+            r = {"t": t0, "et": hm, "mode": "shadow", "key": "ok",
+                 "limits": self.limits(), "would": [], "rss_mb": 60.0, "read_s": 4.0}
             if hm == "18:00":
                 r["would"] = ["7_group_stress: WARN email (rain:2026-12)"]
             if hm == "19:00":
@@ -3279,13 +3279,6 @@ class RiskDaemonTests(Base):
                                                                  "trip_pending" if hm == "21:00" else "trip"}})
             if hm == "21:05":
                 r["would"] = [f"6_event_resting: {act}"]
-            if t0 >= hold_t:
-                row = {"limit": "6_event_resting", "key": "KXBTCX", "action": act, "since": "11-24 21:05",
-                       "until": "11-25 06:00", "hours_held": round((t0 - hold_t) / 3600.0, 2)}
-                r["held"] = [row]
-                if t0 > hold_t:
-                    r["would"].append(f"6_event_resting: HELD since 11-24 21:05 ET: {act} (re-swept; auto-release "
-                                      "at the 5am-CT roll, 11-25 06:00 ET)")
             if hm == "22:00":
                 r = {"t": t0, "et": hm, "mode": "shadow", "key": "ok", "error": "OSError: disk", "limits": {},
                      "would": []}
@@ -3309,7 +3302,7 @@ class RiskDaemonTests(Base):
         rv._ev_risk_daemon({"risk_daemon": {"error": "KeyError: 'x'"}}, L.append)
         self.assertIn("- ERROR: KeyError: 'x'", "\n".join(L))
 
-    def test_the_shadow_day_its_actions_holds_and_blind_reads(self):
+    def test_the_shadow_day_its_trip_emails_and_blind_reads(self):
         e = rv.et_bounds(DAY)[1]
         now = e + 4.5 * 3600                          # the 04:30 ET review
         self.risk_lines(f"shadow_{DAY.isoformat()}.jsonl", self.shadow_day())
@@ -3323,7 +3316,7 @@ class RiskDaemonTests(Base):
         self.assertEqual(rd["key_reads"], {"ok": 64, "no_key": 3})
         self.assertEqual([(g["from"], g["to"], g["min"]) for g in rd["gaps"]],
                          [(round(_ts(DAY, 20, 0)), round(_ts(DAY, 20, 30)), 30.0)])
-        self.assertEqual(rd["ack"], "auto_release_at_roll")
+        self.assertNotIn("ack", rd)
         lim = {x["name"]: x for x in rd["limits"]}
         self.assertEqual(list(lim)[0], "1_account_drop")
         self.assertEqual((lim["1_account_drop"]["max"], lim["1_account_drop"]["max_at"]), (2500.0, _ts(DAY, 19)))
@@ -3331,12 +3324,11 @@ class RiskDaemonTests(Base):
         self.assertEqual((lim["6_event_resting"]["max"], lim["6_event_resting"]["max_key"]), (120000.0, "KXBTCX"))
         self.assertEqual(lim["6_event_resting"]["states"], {"ok": 64, "trip_pending": 1, "trip": 1})
         self.assertEqual(lim["7_group_stress"]["over_keys"], ["rain:2026-12"])
-        # one action (logged once: the later reads are its HELD lines), held to the day's end
+        # one TRIP email; nothing held (warnings only)
         self.assertEqual([(x["limit"], x["what"], x["first"], x["reads"]) for x in rd["actions"]],
-                         [("6_event_resting", "cancel event KXBTCX's resting orders", _ts(DAY, 21, 5), 1)])
-        self.assertEqual([(h["key"], h["since"], h["hours_in_day"], h["released"]) for h in rd["holds"]],
-                         [("KXBTCX", _ts(DAY, 21, 5), 2.92, False)])
-        self.assertEqual((rd["held_hours"], rd["held_cost_modelled"]), (2.92, 119.72))
+                         [("6_event_resting", "TRIP email: event KXBTCX's resting orders over the trip line",
+                           _ts(DAY, 21, 5), 1)])
+        self.assertFalse({"holds", "held_hours", "held_cost_modelled", "releases"} & set(rd))
         self.assertEqual([x["limit"] for x in rd["warn_emails"]], ["7_group_stress", "1_account_drop"])
         self.assertEqual((rd["last_read_ago_min"], rd["key_now"], rd["blind_now"]), (2.0, "ok", []))
         self.assertEqual(rd["rss_max_mb"], 80.0)
@@ -3346,8 +3338,9 @@ class RiskDaemonTests(Base):
                                       "ops:risk-daemon-blind-2026-11-24"])      # reading now: not stopped
         w = fl["incident:risk-daemon-would-act-2026-11-24"]
         self.assertEqual(w["severity"], "P1")
-        self.assertIn("would have acted 1 way(s) on the day (6_event_resting)", w["title"])
-        self.assertIn("2.92 h held in the day, about $120 of rewards", w["detail"])
+        self.assertIn("would have sent 1 TRIP warning(s) on the day (6_event_resting)", w["title"])
+        self.assertIn("it never cancels or halts: warnings only (Jack 12/11)", w["detail"])
+        self.assertNotIn("held", w["detail"])
         b = fl["ops:risk-daemon-blind-2026-11-24"]
         self.assertEqual(b["severity"], "P2")
         self.assertIn("3 read(s) without its own key (no_key x3)", b["title"])
@@ -3363,12 +3356,12 @@ class RiskDaemonTests(Base):
                   "62 / 1 / 0, no_key 3 |",
                   "| 6. Resting per event | $75,000 | $100,000 | $120,000 (KXBTCX, 21:00) | 64 / 0 / 2 |",
                   "| 7. Group stress | $1,500 | $2,000 | $1,715 (rain:2026-12, 18:00) | 0 / 66 / 0 |",
-                  "| 8. Venue | - | alert | n/a | 63 / 0 / 0, no_key 3 |\n\n**Would",
+                  "| 8. Venue | - | alert | n/a | 63 / 0 / 0, no_key 3 |\n\n**TRIP emails",
                   "WARN emails it would have sent: 2 (7_group_stress 18:00: rain:2026-12; 1_account_drop 19:00: *)",
-                  "**Would have acted (1):**",
-                  "- 6_event_resting: cancel event KXBTCX's resting orders (first 11-24 21:05 ET, 1 read(s))",
-                  "- HELD 6_event_resting KXBTCX from 11-24 21:05 ET to the roll (11-25 06:00 ET): 2.92 h in the day",
-                  "Held in all: 2.92 h, about $120 of rewards",
+                  "Warnings only (Jack 12/11): it never cancels or halts.",
+                  "**TRIP emails it would have sent (1):**",
+                  "- 6_event_resting: TRIP email: event KXBTCX's resting orders over the trip line (first 11-24 "
+                  "21:05 ET, 1 read(s))",
                   "WARN emails it would have sent: 2",
                   "last read 2 min ago, key ok."):
             self.assertIn(s, md)
@@ -3419,7 +3412,7 @@ class RiskDaemonTests(Base):
                  "held": []}]
         self.risk_lines(f"shadow_{DAY.isoformat()}.jsonl", rows)
         rd = rv.sec_risk_daemon(DAY, now=now)
-        self.assertEqual((rd["actions"], rd["holds"], rd["held_hours"]), ([], [], 0))
+        self.assertEqual(rd["actions"], [])
         os.makedirs(rv.REVIEW_DIR, exist_ok=True)
         with open(os.path.join(rv.REVIEW_DIR, "task_state.json"), "w", encoding="utf-8") as fh:
             json.dump({rv.RISK_DAEMON_TASK: {"s": "Disabled"}}, fh)
@@ -3433,7 +3426,7 @@ class RiskDaemonTests(Base):
         self.assertIn("its last read was 330 min before this pack", st["title"])
         L = []
         rv._ev_risk_daemon({"risk_daemon": rd}, L.append)
-        self.assertIn("**Would have acted:** never", "\n".join(L))
+        self.assertIn("**TRIP emails:** none", "\n".join(L))
         self.assertIn(("6e. Risk daemon (shadow)", rv._ev_risk_daemon), rv.EV_SECTIONS)
 
 class PayoutFloorTests(Base):

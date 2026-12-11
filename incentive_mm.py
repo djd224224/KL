@@ -20166,6 +20166,7 @@ _CONFIG_CODE_KNOBS = (
     "UNWIND_WAVES_AT_COST",       # the waves' unwind at the close clamp's bound, not cost (2026-11-12)
     "PVD_SUBCENT_REF_MODE", "PVD_SUBCENT_TICK",   # a listed side at its sub-cent reference (2026-12-08)
     "PRICE_GRID_SNAP",            # every rung on its market's own price grid (2026-12-08)
+    "SUBTICK_TOUCH",              # a side inside the first / last cent is read (2026-12-11)
     "NIGHT_RELEASE_CUTOFF",       # a night company member out at its report (2026-12-09)
     # the twin check in mutually exclusive events (2026-11-11)
     "TWIN_CHECK_MODE", "TWIN_CHECK_TOL_C",
@@ -31099,20 +31100,12 @@ def subcent_bid_cents(m: dict) -> Optional[float]:
     return None
 
 
-def subcent_edge_quotes(ticker: str, yes_exact: List[List[float]],
-                        no_exact: List[List[float]],
-                        own_exact: List[Tuple[str, float, float]],
-                        bid_size: int, ask_size: int,
-                        lo: Optional[float] = None,
-                        hi: Optional[float] = None) -> List["Quote"]:
-    """The rungs the whole-cent ladder cannot build on a sub-penny book: a
-    bid AT the exact external best bid when it lies in [lo, 1c), an ask AT
-    the exact external best ask when it lies in (99c, hi]. yes_exact /
-    no_exact: orderbook_exact_levels; own_exact: our resting orders (book
-    side, exact YES cents, size), netted out first. A size <= 0 means that
-    side may not rest."""
-    lo = SPORTS_LADDER_PRICE_MIN_EXACT if lo is None else lo
-    hi = SPORTS_LADDER_PRICE_MAX_EXACT if hi is None else hi
+def exact_external_best(yes_exact: List[List[float]], no_exact: List[List[float]],
+                        own_exact: List[Tuple[str, float, float]] = ()
+                        ) -> Tuple[Optional[float], Optional[float]]:
+    """(best YES bid, best YES ask) in exact cents (0.01c) off
+    orderbook_exact_levels, our own resting orders (book side, exact YES
+    cents, size) netted out first; None for an empty side."""
     ext_y: Dict[float, float] = {}
     ext_n: Dict[float, float] = {}
     for px, q in yes_exact:
@@ -31131,6 +31124,24 @@ def subcent_edge_quotes(ticker: str, yes_exact: List[List[float]],
     best_bid = max((k for k, q in ext_y.items() if q > 1e-9), default=None)
     best_no = max((k for k, q in ext_n.items() if q > 1e-9), default=None)
     best_ask = round(100.0 - best_no, 2) if best_no is not None else None
+    return best_bid, best_ask
+
+
+def subcent_edge_quotes(ticker: str, yes_exact: List[List[float]],
+                        no_exact: List[List[float]],
+                        own_exact: List[Tuple[str, float, float]],
+                        bid_size: int, ask_size: int,
+                        lo: Optional[float] = None,
+                        hi: Optional[float] = None) -> List["Quote"]:
+    """The rungs the whole-cent ladder cannot build on a sub-penny book: a
+    bid AT the exact external best bid when it lies in [lo, 1c), an ask AT
+    the exact external best ask when it lies in (99c, hi]. yes_exact /
+    no_exact: orderbook_exact_levels; own_exact: our resting orders (book
+    side, exact YES cents, size), netted out first. A size <= 0 means that
+    side may not rest."""
+    lo = SPORTS_LADDER_PRICE_MIN_EXACT if lo is None else lo
+    hi = SPORTS_LADDER_PRICE_MAX_EXACT if hi is None else hi
+    best_bid, best_ask = exact_external_best(yes_exact, no_exact, own_exact)
     out: List["Quote"] = []
     if (bid_size > 0 and best_bid is not None
             and lo - 1e-9 <= best_bid < 1.0 - 1e-9
@@ -31141,6 +31152,33 @@ def subcent_edge_quotes(ticker: str, yes_exact: List[List[float]],
             and (best_bid is None or best_ask > best_bid + 1e-9)):
         out.append(Quote(ticker, "ask", 100, int(ask_size), price_exact=best_ask))
     return out
+
+
+def subcent_edge_band(series: str, price_step: float, lo: float, hi: float,
+                      own_path: bool = False) -> Optional[Tuple[float, float]]:
+    """The (lo, hi) subcent_edge_quotes rests a market's sub-cent edge rungs
+    in, or None when it rests none. A sports ladder / escalator: its family's
+    exact band (SPORTS_LADDER_PRICE_MIN/MAX_EXACT, 2026-10-04). With SUB-CENT
+    TOUCH any other market priced finer than a cent whose band (lo, hi)
+    reaches the 1c floor or the 99c top (subtick_band); the edge its band does
+    not reach stays shut (lo 1 / hi 99 admit nothing). `own_path`: a
+    cheap-side book, which rests its one rung its own way: none here. (A
+    listed wave market's edge rung goes on to pvd_subcent_ref_quotes, which
+    moves it to the exact reference.)"""
+    try:
+        step = float(price_step)
+    except (TypeError, ValueError):
+        return None
+    if not SUBPENNY_JOIN or step <= 0 or step >= 0.01 - 1e-12:
+        return None
+    if sports_ladder_league(series) is not None:
+        return SPORTS_LADDER_PRICE_MIN_EXACT, SPORTS_LADDER_PRICE_MAX_EXACT
+    if not SUBTICK_TOUCH or own_path:
+        return None
+    blo, bhi = subtick_band(step, lo, hi)
+    if blo >= 1.0 - 1e-9 and bhi <= 99.0 + 1e-9:
+        return None
+    return (float(blo) if blo < 1.0 else 1.0), (float(bhi) if bhi > 99.0 else 99.0)
 
 
 # ONLY QUOTE WHAT EARNS (Jack 2026-10-04: "only quote a market if you're
@@ -34642,7 +34680,59 @@ def _merge_levels(pairs) -> List[List[float]]:
     return [[c, acc[c]] for c in sorted(acc)]
 
 
-def market_cents(m: dict, base: str) -> Optional[int]:
+# SUB-CENT TOUCH (Jack 2026-12-11: "IMM bot should just generally see
+# subticks"). The whole-cent read below floored a YES bid under 1c to 0, which
+# it calls "no bid", and ceiled a YES ask over 99c to 100, the $1.00 no-offer
+# placeholder: on a market priced in tenths of a cent at its edges
+# (tapered_deci_cent) a real side read as absent. Only the sports ladders
+# (subcent_bid_cents) and the waves' quote path (pvd_subcent_ref_quotes) read
+# past it. At w1111-elec2028's weekly roll (05:00Z 12/11) 15 listed
+# KXDPRESPRIMARY-*-AOC markets (0.1-0.5c bids under 1-6c asks, 3,000-8,250 a
+# bid listed; ~$35 banked the week before, bot estimate) lost the sticky
+# waiver that had kept them selected through "one_sided" for a month: the
+# roll's cutoff dropped them from the selection, the next refresh read no mid,
+# and they stood dark from 05:14Z. That morning 66 of the 7,530 program
+# markets had such a side (65 bids, 1 ask). The rule:
+#   * market_cents never erases a real side: a price that floors to 0 reads
+#     its exact cents (a 0.1c bid reads 0.1), one that ceils to 100 its exact
+#     cents (a 99.9c ask reads 99.9). Every other price keeps the whole-cent
+#     floor / ceil; a 0 bid still reads absent and the $1.00 placeholder 100.
+#     So the selection's mid, its marks (yes_touch_cents) and the scan read
+#     the side.
+#   * a band whose floor is 1c reaches the market's first tick, one whose top
+#     is 99c its last (subtick_band): the selection screen, the band state
+#     and the quote loop's edge rung.
+#   * the quote loop's sub-cent edge rung (subcent_edge_quotes) rests on any
+#     market whose band reaches the edge (subcent_edge_band), not only the
+#     sports ladders -- and such a side keeps the market in the quote loop's
+#     per-side band test, out of the whole-cent ladder (no 1c rung leads a
+#     sub-cent book). A listed wave's edge rung moves on to its exact
+#     reference (pvd_subcent_ref_quotes); a cheap-side book keeps its own.
+# IMM_SUBTICK_TOUCH=0 = as before.
+SUBTICK_TOUCH = os.environ.get("IMM_SUBTICK_TOUCH", "1") == "1"
+
+
+def subtick_band(price_step: float, lo: float, hi: float) -> Tuple[float, float]:
+    """SUB-CENT TOUCH: a band (YES cents) as it reaches a market priced finer
+    than a cent: a 1c floor goes down to the first tick (0.1c on
+    tapered_deci_cent), a 99c top up to the last (99.9c). Unchanged on a penny
+    market, a band not at the edge (a family's own exact band, the sports
+    ladders' 0.05c, stays), or with SUBTICK_TOUCH off."""
+    try:
+        step = float(price_step)
+    except (TypeError, ValueError):
+        return lo, hi
+    if not SUBTICK_TOUCH or step <= 0 or step >= 0.01 - 1e-12:
+        return lo, hi
+    tick = round(step * 100.0, 4)
+    if abs(float(lo) - 1.0) < 1e-9:
+        lo = tick
+    if abs(float(hi) - 99.0) < 1e-9:
+        hi = round(100.0 - tick, 4)
+    return lo, hi
+
+
+def market_cents(m: dict, base: str) -> Optional[float]:
     """Read a price off a market object: prefers '<base>_dollars' (V2 string),
     falls back to legacy integer-cent '<base>'. Returns None when absent or 0
     (Kalshi reports an empty BID as 0). An empty ASK is NOT 0: Kalshi reports
@@ -34650,7 +34740,9 @@ def market_cents(m: dict, base: str) -> Optional[int]:
     (a 100c ask is outside every band, so a no-offer book reads as wide or out
     of band), but a 100c ask is not a price: anything that VALUES a position
     takes its touch from yes_touch_cents / bulk_mark_cents. Sub-penny aware: a
-    *_bid is floored to the cent, a *_ask ceiled (see _floor_cents)."""
+    *_bid is floored to the cent, a *_ask ceiled (see _floor_cents) -- but a
+    real price inside the first or last cent reads its exact cents, 0.01c
+    precision (SUB-CENT TOUCH: a 0.1c bid is 0.1, not "no bid")."""
     v = m.get(base + "_dollars")
     c = None
     if v is not None:
@@ -34660,6 +34752,10 @@ def market_cents(m: dict, base: str) -> Optional[int]:
             c = None
         if c is not None and not (0 <= c <= 100):
             c = None
+        if SUBTICK_TOUCH and c in (0, 100):
+            x = round(float(v) * 100.0, 2)
+            if 0.0 < x < 100.0:
+                return x
     if c is None:
         v = m.get(base)
         try:
@@ -34688,9 +34784,10 @@ def _side_live(m: dict, base: str) -> bool:
         return False
 
 
-def yes_touch_cents(m: dict) -> Tuple[Optional[int], Optional[int]]:
+def yes_touch_cents(m: dict) -> Tuple[Optional[float], Optional[float]]:
     """(bid, ask) in whole cents off a market object, with None for an EMPTY
-    side: the market_cents convention (bid floored, ask ceiled), minus Kalshi's
+    side: the market_cents convention (bid floored, ask ceiled; a side inside
+    the first or last cent at its exact cents, SUB-CENT TOUCH), minus Kalshi's
     $0 / $1.00 placeholders."""
     bid = market_cents(m, "yes_bid") if _side_live(m, "yes_bid") else None
     ask = market_cents(m, "yes_ask") if _side_live(m, "yes_ask") else None
@@ -47161,8 +47258,9 @@ class IncentiveMarketMaker:
             _mid = (bid + ask) / 2.0 if bid and ask else None
             _spr = (ask - bid) if bid and ask else None
             if _mid is None and ask and sports_ladder_league(series) is not None:
-                # SUB-CENT EDGE (subcent_edge_quotes): market_cents reads a
-                # bid under 1c as "no bid"; for this family it is the touch
+                # SUB-CENT EDGE (subcent_edge_quotes): with IMM_SUBTICK_TOUCH=0
+                # market_cents reads a bid under 1c as "no bid"; for this
+                # family it is the touch (SUB-CENT TOUCH reads it for all)
                 _bx = subcent_bid_cents(m)
                 if _bx is not None and _bx < ask:
                     _mid, _spr = (_bx + ask) / 2.0, ask      # its bucket is 0
@@ -47215,7 +47313,8 @@ class IncentiveMarketMaker:
             # here because this is the last point a slot-holding market is
             # still in hand: one whose touches are outside the band is
             # dropped by _screen as `extreme_mid` and never reaches the cut.
-            _plo, _phi = member_price_band(series, t in self.state.selected)
+            _plo, _phi = subtick_band(market_price_step(m), *member_price_band(
+                series, t in self.state.selected))
             if not (bid and _plo <= bid <= _phi)                     and not (ask and _plo <= ask <= _phi):
                 unquotable_now.add(t)
             if t in scan_pre_set:
@@ -47989,6 +48088,12 @@ class IncentiveMarketMaker:
             if meta.mid_cents is None or meta.spread_cents is None:
                 # Retained one-sided/pinned market: no readable mid; actual
                 # resting there is ~1c-side scraps, so don't charge the budget.
+                return 0.0
+            _tb = meta.mid_cents - meta.spread_cents / 2.0
+            _ta = meta.mid_cents + meta.spread_cents / 2.0
+            if _tb < 1.0 - 1e-9 or 99.0 + 1e-9 < _ta < 100.0 - 1e-9:
+                # a side inside the edge cent (SUB-CENT TOUCH) is the same
+                # scraps: charged nothing, as when it read one-sided
                 return 0.0
             bid = int(meta.mid_cents - meta.spread_cents / 2)
             ask = int(meta.mid_cents + meta.spread_cents / 2)
@@ -51656,6 +51761,9 @@ class IncentiveMarketMaker:
                     and rt_settled_reason(meta.ticker, meta.mid_cents, time.time()) is None)
         if _rs_band:
             _qlo, _qhi = min(_qlo, RT_SETTLED_BAND_LO), max(_qhi, RT_SETTLED_BAND_HI)
+        # (a cheap-side book rests its one rung its own way: no SUB-CENT
+        # TOUCH edge rung, subcent_edge_band)
+        _sce_own = cheap_entry(meta.ticker) is not None
         # ...and a locked one rests RT_LOCKED_SIDE a side (RT LOCKED SIZE)
         _rl = (rt_locked_size(meta.series, meta.ticker, meta.mid_cents, time.time())
                if _rs_band else 0)
@@ -51785,15 +51893,17 @@ class IncentiveMarketMaker:
                     out += build_side_ladder(meta.ticker, "ask", ea, eb,
                                              sma, levels=lva, ref_px=rpa,
                                              band=band, hour_mult=hm, min_total=_rl)
-            if (SUBPENNY_JOIN and meta.price_step < 0.01
-                    and sports_ladder_league(meta.series) is not None):
+            _sce = subcent_edge_band(meta.series, meta.price_step, _qlo, _qhi,
+                                     own_path=_sce_own)
+            if _sce is not None:
                 # the loop's sub-cent edge rungs (subcent_edge_quotes)
                 _has = {q.book_side for q in out if not q.is_pad}
                 _yx, _nx = orderbook_exact_levels(ob)
                 out += subcent_edge_quotes(
                     meta.ticker, _yx, _nx, [],
                     bid_size=smb if "bid" not in _has else 0,
-                    ask_size=sma if "ask" not in _has else 0)
+                    ask_size=sma if "ask" not in _has else 0,
+                    lo=_sce[0], hi=_sce[1])
             if quake_gated(meta.series):
                 # quake gate: the bids the loop will rest, capped at fair --
                 # and on an ask strike the ask it may rest, floored at fair
@@ -51979,11 +52089,12 @@ class IncentiveMarketMaker:
                        and past_band_ahead(sd, ld[0], best))
                 for ok, ld, sd, best in zip(_sides_in_band(_qb, _qa), _leads,
                                             ("bid", "ask"), (_qb, _qa)))
-            if (SUBPENNY_JOIN and meta.price_step < 0.01
-                    and sports_ladder_league(meta.series) is not None):
+            _sce = subcent_edge_band(meta.series, meta.price_step, _qlo, _qhi,
+                                     own_path=_sce_own)
+            if _sce is not None:
                 _yx, _nx = orderbook_exact_levels(ob)
                 _edge = {q.book_side for q in subcent_edge_quotes(
-                    meta.ticker, _yx, _nx, [], 1, 1)}
+                    meta.ticker, _yx, _nx, [], 1, 1, lo=_sce[0], hi=_sce[1])}
                 _qbo, _qao = _sides_in_band(_qb, _qa)
                 meta.quotable_sides += int("bid" in _edge and not _qbo) \
                     + int("ask" in _edge and not _qao)
@@ -52941,6 +53052,9 @@ class IncentiveMarketMaker:
                 and rt_settled_reason(meta.ticker, meta.mid_cents, now_ts) is None:
             band_lo = min(band_lo, RT_SETTLED_BAND_LO)
             band_hi = max(band_hi, RT_SETTLED_BAND_HI)
+        # SUB-CENT TOUCH: a 1c floor (99c top) reaches the market's first
+        # (last) tick -- KXDPRESPRIMARY-28FL-AOC's 0.3 x 1 book has a 0.65 mid
+        band_lo, band_hi = subtick_band(meta.price_step, band_lo, band_hi)
         if not cheap_book and not (band_lo <= meta.mid_cents <= band_hi):
             return "extreme_mid"
         if MIN_VOLUME_CONTRACTS > 0 and meta.volume < MIN_VOLUME_CONTRACTS and not cheap_book:
@@ -54468,7 +54582,30 @@ class IncentiveMarketMaker:
             fair_past = (FAIR_LEAD_PAST_BAND and not (bid_in_band and ask_in_band)
                          and (fair_lead_fair_c(t, meta.series, now_ts) is not None
                               or fair_close_fair_c(t, meta.series, now_ts) is not None))
-            if not bid_in_band and not ask_in_band and not fair_past and cheap is None:
+            # SUB-CENT TOUCH: a whole-cent touch in the 0c (100c) bucket is a
+            # real side under 1c (over 99c). On a band reaching that edge
+            # (subcent_edge_band) it keeps the market in; its rung is the
+            # sub-cent edge rung at its exact touch (below), as the whole-cent
+            # ladder has no price under it -- the side stays out of the ladder
+            # so no 1c rung leads a sub-cent book. KXDPRESPRIMARY-28FL-AOC
+            # (0.3c x 1c), 12/09-12/10: selected, 0 resting on 3,082 of 3,082
+            # cycles, its bid "out of band" at 0c.
+            sub_edge = False
+            if (SUBTICK_TOUCH and meta.price_step < 0.01
+                    and ((ext_bid == 0 and not bid_in_band)
+                         or (ext_ask == 100 and not ask_in_band))):
+                _sce0 = subcent_edge_band(meta.series, meta.price_step, pmin_s, pmax_s,
+                                          own_path=cheap is not None)
+                if _sce0 is not None:
+                    _xb, _xa = exact_external_best(
+                        *orderbook_exact_levels(ob),
+                        own_exact_by_ticker.get(t, []) if self.live else [])
+                    sub_edge = ((ext_bid == 0 and _xb is not None
+                                 and _sce0[0] - 1e-9 <= _xb < 1.0 - 1e-9)
+                                or (ext_ask == 100 and _xa is not None
+                                    and 99.0 + 1e-9 < _xa <= _sce0[1] + 1e-9))
+            if (not bid_in_band and not ask_in_band and not fair_past and cheap is None
+                    and not sub_edge):
                 self.cancel_market_orders(t, resting)
                 self._gskip(t, "band_both_out", lambda: dict(lo=pmin_s, hi=pmax_s, member=t in self.state.selected), book=lambda: (ext_bid, ext_ask, yes_levels, no_levels))
                 continue
@@ -55968,7 +56105,7 @@ class IncentiveMarketMaker:
             else:
                 self._fair_close_px.pop(t, None)
             if not bid_in_band and not ask_in_band and cheap is None and not (
-                    lead_on_b or lead_on_a or close_on_b or close_on_a):
+                    lead_on_b or lead_on_a or close_on_b or close_on_a or sub_edge):
                 # past the band only with a fair lead or close to rest
                 # (FAIR_LEAD_PAST_BAND): neither side has one this cycle
                 self.cancel_market_orders(t, resting)
@@ -56072,8 +56209,13 @@ class IncentiveMarketMaker:
             # SUB-CENT EDGE (Jack 2026-10-04, see subcent_edge_quotes): a
             # sports ladder / escalator side the whole-cent ladder left
             # empty, with its exact touch in 0.05-1c (bid) or 99-99.5c (ask)
-            if (SUBPENNY_JOIN and meta.price_step < 0.01
-                    and sports_ladder_league(meta.series) is not None):
+            # -- and since 2026-12-11 (SUB-CENT TOUCH) any market's whose band
+            # reaches the 1c floor / 99c top, at its exact touch from the
+            # first tick (subcent_edge_band; a cheap book: its own; a listed
+            # wave's goes on to its exact reference, pvd_subcent_ref_quotes)
+            _sce = subcent_edge_band(meta.series, meta.price_step, pmin_s, pmax_s,
+                                     own_path=cheap is not None)
+            if _sce is not None:
                 _has = {q.book_side for q in mq if not q.is_pad}
                 _yx, _nx = orderbook_exact_levels(ob)
                 mq.extend(subcent_edge_quotes(
@@ -56082,7 +56224,8 @@ class IncentiveMarketMaker:
                     bid_size=(int(min(side_max_bid, room_buy))
                               if (lv_bid and "bid" not in _has) else 0),
                     ask_size=(int(min(side_max_ask, room_sell))
-                              if (lv_ask and "ask" not in _has) else 0)))
+                              if (lv_ask and "ask" not in _has) else 0),
+                    lo=_sce[0], hi=_sce[1]))
             # WAVE SUB-CENT REFERENCE (PVD_SUBCENT_REF_MODE, Jack 2026-12-08): a
             # listed side whose reference sits under 1c / over 99c on a market
             # priced in tenths of a cent rests at that exact reference, which

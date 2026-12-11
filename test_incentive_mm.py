@@ -1133,6 +1133,86 @@ class TestMarketCents(unittest.TestCase):
         self.assertEqual(market_cents({"yes_ask_dollars": "1.0000"}, "yes_ask"), 100)
 
 
+class TestSubtickTouch(unittest.TestCase):
+    """SUB-CENT TOUCH (Jack 2026-12-11: "IMM bot should just generally see
+    subticks"): a real side inside the first or last cent reads its exact
+    cents, never "no bid" / the $1.00 placeholder; a 1c floor / 99c top band
+    reaches a tenth-of-a-cent market's first / last tick."""
+
+    def test_a_side_inside_the_edge_cent_reads_its_exact_cents(self):
+        f = market_cents
+        self.assertEqual(f({"yes_bid_dollars": "0.0010"}, "yes_bid"), 0.1)
+        self.assertEqual(f({"yes_bid_dollars": "0.0030"}, "yes_bid"), 0.3)
+        self.assertEqual(f({"yes_ask_dollars": "0.9990"}, "yes_ask"), 99.9)
+        self.assertEqual(f({"yes_ask_dollars": "0.9999"}, "yes_ask"), 99.99)
+        self.assertEqual(f({"last_price_dollars": "0.0050"}, "last_price"), 0.5)
+        # the placeholders and every other price as before
+        self.assertIsNone(f({"yes_bid_dollars": "0.0000"}, "yes_bid"))
+        self.assertEqual(f({"yes_ask_dollars": "1.0000"}, "yes_ask"), 100)
+        self.assertEqual(f({"yes_bid_dollars": "0.1940"}, "yes_bid"), 19)
+        self.assertEqual(f({"yes_ask_dollars": "0.1940"}, "yes_ask"), 20)
+        self.assertEqual(f({"yes_ask_dollars": "0.0030"}, "yes_ask"), 1)      # an ask under 1c: 1c
+        self.assertEqual(f({"yes_bid_dollars": "0.9990"}, "yes_bid"), 99)     # a bid over 99c: 99c
+        self.assertEqual(f({"yes_bid": 0}, "yes_bid"), None)                  # legacy integer cents
+        self.assertIn("SUBTICK_TOUCH", imm._CONFIG_CODE_KNOBS)
+        with mock.patch.object(imm, "SUBTICK_TOUCH", False):
+            self.assertIsNone(f({"yes_bid_dollars": "0.0010"}, "yes_bid"))
+            self.assertEqual(f({"yes_ask_dollars": "0.9990"}, "yes_ask"), 100)
+
+    def test_the_touch_and_the_mark_see_the_side(self):
+        # KXDPRESPRIMARY-28AK-AOC 13:0xZ 12/11: 0.1c x 2c (read no bid x 2 before)
+        m = {"yes_bid_dollars": "0.0010", "yes_ask_dollars": "0.0200", "last_price_dollars": "0.0100"}
+        self.assertEqual(imm.yes_touch_cents(m), (0.1, 2))
+        self.assertAlmostEqual(imm.bulk_mark_cents(m), 1.05)
+        with mock.patch.object(imm, "SUBTICK_TOUCH", False):
+            self.assertEqual(imm.yes_touch_cents(m), (None, 2))
+            self.assertEqual(imm.bulk_mark_cents(m), 1.0)                     # the last trade
+
+    def test_a_band_at_the_edge_reaches_the_first_and_last_tick(self):
+        f = imm.subtick_band
+        self.assertEqual(f(0.001, 1, 99), (0.1, 99.9))                        # tapered_deci_cent
+        self.assertEqual(f(0.001, 1, 93), (0.1, 93))
+        self.assertEqual(f(0.001, 5, 93), (5, 93))                            # not at the edge
+        self.assertEqual(f(0.0001, 0.05, 99.5), (0.05, 99.5))                 # the sports exact band stays
+        self.assertEqual(f(0.01, 1, 99), (1, 99))                             # a penny market
+        with mock.patch.object(imm, "SUBTICK_TOUCH", False):
+            self.assertEqual(f(0.001, 1, 99), (1, 99))
+
+    def test_the_edge_rung_band(self):
+        f = imm.subcent_edge_band
+        sp = (imm.SPORTS_LADDER_PRICE_MIN_EXACT, imm.SPORTS_LADDER_PRICE_MAX_EXACT)
+        with mock.patch.object(imm, "sports_ladder_league", lambda s: "nfl" if s == "KXNFLLAD" else None):
+            self.assertEqual(f("KXNFLLAD", 0.0001, 5, 93), sp)                # the sports ladders as before
+            self.assertEqual(f("KXFOO", 0.001, 1, 99), (0.1, 99.9))
+            self.assertEqual(f("KXFOO", 0.001, 1, 93), (0.1, 99.0))           # the ask edge shut
+            self.assertIsNone(f("KXFOO", 0.001, 5, 93))                       # the band stops at 5c
+            self.assertIsNone(f("KXFOO", 0.01, 1, 99))                        # a penny market
+            self.assertIsNone(f("KXFOO", 0.001, 1, 99, own_path=True))        # a wave / cheap book
+            with mock.patch.object(imm, "SUBTICK_TOUCH", False):
+                self.assertIsNone(f("KXFOO", 0.001, 1, 99))
+                self.assertEqual(f("KXNFLLAD", 0.0001, 5, 93), sp)
+        # what it gives subcent_edge_quotes: a 0.3c bid rests on a 1-93c band, never a 99.5c ask
+        lo, hi = f("KXFOO", 0.001, 1, 93)
+        out = imm.subcent_edge_quotes("KXFOO-99DEC31-X", [[0.3, 2000.0]], [[0.5, 900.0]], [],
+                                      200, 200, lo=lo, hi=hi)
+        self.assertEqual([(q.book_side, q.price_cents, q.price_exact) for q in out],
+                         [("bid", 0, 0.3)])
+
+    def test_the_screen_reads_a_sub_cent_mid_on_an_edge_band(self):
+        bot = IncentiveMarketMaker(client=None, live=False)
+        now = datetime.now(timezone.utc)
+        # KXDPRESPRIMARY-28FL-AOC: 0.3 x 1 -> mid 0.65 on a 1-99c band
+        m = _meta(mid_cents=0.65, spread_cents=0.7, price_step=0.001)
+        with mock.patch.object(imm, "series_price_min", lambda s: 1), \
+                mock.patch.object(imm, "series_price_max", lambda s: 99):
+            self.assertIsNone(bot._screen(m, now))
+            self.assertEqual(bot._screen(_meta(mid_cents=0.65, spread_cents=0.7, price_step=0.01),
+                                         now), "extreme_mid")                 # a penny market
+            with mock.patch.object(imm, "SUBTICK_TOUCH", False):
+                self.assertEqual(bot._screen(m, now), "extreme_mid")
+        self.assertEqual(bot._screen(m, now), "extreme_mid")                  # a 5c family band
+
+
 class TestBulkMarkCents(unittest.TestCase):
     """2026-10-01: the bulk mark refresh (held positions not marked from an
     order book this cycle) averaged Kalshi's $1.00 empty-ask placeholder into
@@ -1183,11 +1263,15 @@ class TestBulkMarkCents(unittest.TestCase):
             self.assertIsNone(imm.bulk_mark_cents(m), m)
 
     def test_a_real_sub_penny_offer_is_a_side(self):
-        # escalators trade in 0.0001 steps: a $0.9999 offer is real (ceiled
-        # to 100 like any ask), only the $1.00 placeholder is no offer
-        self.assertEqual(imm.yes_touch_cents(self._m("0.9800", "0.9999")), (98, 100))
-        self.assertEqual(imm.bulk_mark_cents(self._m("0.9800", "0.9999", "0.5000")), 99.0)
+        # escalators trade in 0.0001 steps: a $0.9999 offer is real -- read at
+        # its exact 99.99c since SUB-CENT TOUCH (ceiled to 100 before) -- only
+        # the $1.00 placeholder is no offer
+        self.assertEqual(imm.yes_touch_cents(self._m("0.9800", "0.9999")), (98, 99.99))
+        self.assertAlmostEqual(imm.bulk_mark_cents(self._m("0.9800", "0.9999", "0.5000")), 98.995)
         self.assertEqual(imm.yes_touch_cents(self._m("0.9800", "1.0000")), (98, None))
+        with mock.patch.object(imm, "SUBTICK_TOUCH", False):
+            self.assertEqual(imm.yes_touch_cents(self._m("0.9800", "0.9999")), (98, 100))
+            self.assertEqual(imm.bulk_mark_cents(self._m("0.9800", "0.9999", "0.5000")), 99.0)
 
     def test_legacy_integer_cent_fields(self):
         m = {"yes_bid": 5, "yes_ask": 100, "last_price": 97}
@@ -54331,6 +54415,55 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual(ids[0], ids[1])
         rest, _ = self._jpri_cycle(mode="off")
         self.assertEqual(rest, [("bid", 1, None, 1141.0)])
+
+    def _aoc_cycle(self, subtick=True, ask="0.0100", no_px="0.9900", fresh=True):
+        """KXDPRESPRIMARY-28FL-AOC's book at 13:0xZ 12/11 (0.3c YES bid under a
+        1c ask), listed 1-99c with a 3,000 bid and the ask off; `fresh`: not
+        selected before (the weekly roll's cutoff had dropped it), else the
+        last run's selection carries over."""
+        if fresh:
+            _clean_persist()
+        c = FakeClient()
+        c.markets[self.T] = dict(c.markets[self.T], yes_bid_dollars="0.0030", yes_ask_dollars=ask,
+                                 price_level_structure="tapered_deci_cent",
+                                 price_ranges=[{"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+                                               {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+                                               {"start": "0.9000", "end": "1.0000", "step": "0.0010"}])
+        c.books[self.T] = {"orderbook_fp": {"yes_dollars": [["0.0010", "50000.00"], ["0.0030", "5000.00"]],
+                                            "no_dollars": [[no_px, "8000.00"]]}}
+        self._write({self.T: {"bid_max": 3, "ask_min": 1, "follow_book": True, "price_min": 1,
+                              "price_max": 99, "cushion": 0, "bid_size": 3000, "ask_size": 0,
+                              "size": 200}})
+        bot = IncentiveMarketMaker(client=c, live=False)
+        with mock.patch.object(imm, "log", lambda *a: None), \
+                mock.patch.object(imm, "LADDER_MODE", "atref"), \
+                mock.patch.object(imm, "SUBTICK_TOUCH", subtick):
+            bot.state.universe_at = 0.0
+            bot.run_cycle()
+        rest = sorted((o["book_side"], o["yes_price"], o.get("yes_price_exact"))
+                      for o in bot.state.sim_orders.values() if o["ticker"] == self.T)
+        return self.T in bot.state.selected, rest
+
+    def test_a_listed_sub_cent_book_is_selected_and_bids_at_its_touch(self):
+        """SUB-CENT TOUCH (Jack 2026-12-11): the 0.3c bid is a bid, the 0.65c
+        mid is inside the 1-99c list band's first tick, so the market is
+        selected and its bid rests at the 0.3c reference; before, it read
+        "one_sided" and rested nothing (the 15 AOC markets dark from 05:14Z)"""
+        sel, rest = self._aoc_cycle()
+        self.assertTrue(sel)
+        self.assertEqual(rest, [("bid", 0, 0.3)])
+        # a 2c ask (mid 1.15) passes the band at 1c already; still one_sided before
+        sel, rest = self._aoc_cycle(ask="0.0200", no_px="0.9800")
+        self.assertTrue(sel)
+        self.assertEqual(rest, [("bid", 0, 0.3)])
+        sel, rest = self._aoc_cycle(subtick=False)
+        self.assertEqual((sel, rest), (False, []))
+        # ...and the state the 15 sat in for days before the roll: selected
+        # through the sticky "one_sided" waiver, resting nothing (its bid "out
+        # of band" at 0c)
+        self._aoc_cycle()
+        sel, rest = self._aoc_cycle(subtick=False, fresh=False)
+        self.assertEqual((sel, rest), (True, []))
 
 class TestCheapSideBooks(unittest.TestCase):
     """Jack 2026-11-08: "scan incentive rewards markets, with far out settle

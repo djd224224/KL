@@ -8784,12 +8784,14 @@ def limits_audit_flags(day: date, la: dict, tasks: dict) -> List[dict]:
 
 # ---------------------------------------------------------------------------
 # 6e. The risk daemon in shadow (risk_daemon.py; task "KL risk-daemon", every 5 min). North
-# star R2 (Jack 2026-12-09: "build it"; then the key, "approve" for the task, "auto-release"
-# for the ack; then "Yes" to this readout). In shadow it acts on nothing and logs what it WOULD
-# do to run-logs/risk/shadow_<ET day>.jsonl. The review keeps that record, raises a would-be
-# trip for a verdict (a real risk the bot let through, or a daemon misread: that record decides
-# each limit's authority after the shadow week), and raises what the daemon cannot report
-# itself: that it stopped, or read blind.
+# star R2 (Jack 2026-12-09: "build it"; then the key, "approve" for the task; then "Yes" to this
+# readout). WARNINGS ONLY (Jack 2026-12-11: "risk daemon shouldnt cancel everything
+# automatically. just warnings"): a limit at its WARN line is a WARN email, a confirmed TRIP a
+# TRIP email; it never cancels or halts, so no trip holds anything. In shadow it sends nothing
+# and logs the emails it WOULD send to run-logs/risk/shadow_<ET day>.jsonl. The review keeps
+# that record, raises a would-be TRIP for a verdict (a real risk the bot let through, or a
+# daemon misread), and raises what the daemon cannot report itself: that it stopped, or read
+# blind.
 # ---------------------------------------------------------------------------
 
 RISK_DAEMON_TASK = "KL risk-daemon"
@@ -8797,7 +8799,6 @@ RISK_DAEMON_EVERY_MIN = 5.0
 RISK_DAEMON_STALE_MIN = 15.0      # no read for this long when the pack is built: stopped (P1)
 RISK_DAEMON_GAP_MIN = 15.0        # a gap this long inside the day: that long unguarded (P2)
 RISK_DAEMON_BLIND_READS = 3       # reads on the day with a failed read or a blind / keyless limit (P2)
-RISK_DAEMON_HELD_USD_H = 41.0     # memo 3d: rewards lost an hour halted (MODELLED: 12/07 rewards / 24)
 _RD_ORDER = ("1_account_drop", "2_resting_ratio", "3_fill_burst_5m", "4_dead_bot", "5_name_bids",
              "6_event_resting", "7_group_stress", "8_venue")
 _RD_NAMES = {"1_account_drop": "1. Account drop since the 5am-CT roll", "2_resting_ratio": "2. Resting / account",
@@ -8852,8 +8853,8 @@ def _rd_views(name: str, m: dict) -> List[tuple]:
 
 def sec_risk_daemon(day: date, now: Optional[float] = None) -> dict:
     """6e. The risk daemon's shadow day: its reads, each limit's worst read against its lines,
-    the actions it would have taken, the trips it would have held to the 5am-CT roll, and
-    whether it is still reading on its own key when the pack is built."""
+    the WARN and TRIP emails it would have sent, and whether it is still reading on its own key
+    when the pack is built."""
     now = time.time() if now is None else float(now)
     d = _rd_dir()
     files = sorted(glob.glob(os.path.join(d, "shadow_*.jsonl")))
@@ -8879,8 +8880,7 @@ def sec_risk_daemon(day: date, now: Optional[float] = None) -> dict:
     end = min(e, now)
     out: dict = {"live": True, "since": since, "from": start, "to": end, "reads": len(rows),
                  "expected": int(math.ceil((end - start) / (RISK_DAEMON_EVERY_MIN * 60))) if end > start else 0,
-                 "mode": sorted({str(r.get("mode")) for r in rows}),
-                 "ack": next((r.get("ack") for r in reversed(rows) if r.get("ack")), None)}
+                 "mode": sorted({str(r.get("mode")) for r in rows})}
     errs = [r for r in rows if r.get("error")]
     out["failed"] = len(errs)
     out["failed_kinds"] = dict(Counter(str(r.get("error")).split(":")[0] for r in errs).most_common(5))
@@ -8922,10 +8922,9 @@ def sec_risk_daemon(day: date, now: Optional[float] = None) -> dict:
                      for x in sorted(lim.values(), key=lambda x: (order.get(x["limit"], 99), x["name"] != x["limit"],
                                                                   x["name"]))]
     out["blind_reads"] = blind_reads
-    # what it would have done
+    # the emails it would have sent: TRIP (each a verdict), WARN (listed), alerts
     acts: Dict[str, dict] = {}
     warn_mails: List[dict] = []
-    releases: List[dict] = []
     other: List[dict] = []
     for r in rows:
         t = _f(r.get("t"))
@@ -8937,10 +8936,8 @@ def sec_risk_daemon(day: date, now: Optional[float] = None) -> dict:
             name, _, txt = w.partition(": ")
             if txt.startswith("WARN email"):
                 warn_mails.append({"at": t, "limit": name, "what": txt})
-            elif txt.startswith("HELD since"):
-                continue                                   # counted under the holds
-            elif txt.startswith("auto-released"):
-                releases.append({"at": t, "limit": name, "what": txt})
+            elif txt.startswith(("HELD since", "auto-released")):
+                continue                                   # the 12/09-12/11 hold build's lines: none was ever logged
             elif txt.startswith("alert"):
                 other.append({"at": t, "what": w})
             else:
@@ -8949,27 +8946,7 @@ def sec_risk_daemon(day: date, now: Optional[float] = None) -> dict:
     out["actions"] = sorted(acts.values(), key=lambda v: (v["first"], v["what"]))[:15]
     out["actions_n"] = len(acts)
     out["warn_emails"] = warn_mails[:15]
-    out["releases"] = releases[:15]
     out["other"] = other[:10]
-    # the holds (the ack: a trip holds to the next 5am-CT roll): hours held inside the day
-    holds: Dict[str, dict] = {}
-    for r in rows:
-        t = _f(r.get("t"))
-        for h in r.get("held") or []:
-            k = f"{h.get('limit')}|{h.get('key')}"
-            began = t - _f(h.get("hours_held")) * 3600.0
-            v = holds.setdefault(k, {"limit": h.get("limit"), "key": h.get("key"), "action": h.get("action"),
-                                     "since": began, "until": h.get("until"), "last": t})
-            v["last"] = t       # since: the first read carrying it (exact on the trip read; later
-            #                     reads round hours_held to 0.01 h, so they never move it)
-    rel = {f"{x['limit']}|{x['what'].split(': ', 1)[-1].split(' (held')[0]}": x["at"] for x in releases}
-    for k, v in holds.items():
-        stop = rel.get(k, end)
-        v["hours_in_day"] = round(max(0.0, min(stop, end) - max(v["since"], start)) / 3600.0, 2)
-        v["released"] = k in rel
-    out["holds"] = sorted(holds.values(), key=lambda v: v["since"])[:15]
-    out["held_hours"] = round(sum(v["hours_in_day"] for v in holds.values()), 2)
-    out["held_cost_modelled"] = round(out["held_hours"] * RISK_DAEMON_HELD_USD_H, 2)
     out["rss_max_mb"] = max((_f(r.get("rss_mb")) for r in rows), default=None) if rows else None
     out["read_s_max"] = max((_f(r.get("read_s")) for r in rows), default=None) if rows else None
     # now: the newest read on file (the shadow file of the ET day it ran in)
@@ -8988,8 +8965,8 @@ def sec_risk_daemon(day: date, now: Optional[float] = None) -> dict:
 
 
 def risk_daemon_flags(day: date, rd: dict, tasks: dict) -> List[dict]:
-    """Section 6e's flags: it stopped (P1), it would have acted (P1: a verdict per action), it read
-    blind (P2). Its warns are only listed: a warn line sits over the bot's own, by design."""
+    """Section 6e's flags: it stopped (P1), it would have sent a TRIP email (P1: a verdict per trip),
+    it read blind (P2). Its warns are only listed: a warn line sits over the bot's own, by design."""
     if not rd or rd.get("error") or not rd.get("live"):
         return []
     out: List[dict] = []
@@ -9008,9 +8985,9 @@ def risk_daemon_flags(day: date, rd: dict, tasks: dict) -> List[dict]:
     if why:
         out.append(_flag("ops:risk-daemon-stopped", "ops", "P1",
                          "The risk daemon is not reading: " + "; ".join(why),
-                         "risk_daemon.py (task \"KL risk-daemon\", every 5 min) is the guard outside the bot; in its "
-                         "shadow week (north star R2) a stopped daemon is a lost day of the record that decides its "
-                         "authority. Find why (Task Scheduler's last result; a crash leaves no line, so run "
+                         "risk_daemon.py (task \"KL risk-daemon\", every 5 min) is the guard outside the bot (it "
+                         "warns only); in its shadow week (north star R2) a stopped daemon is a lost day of the record "
+                         "that decides whether its warnings go out. Find why (Task Scheduler's last result; a crash leaves no line, so run "
                          "`python risk_daemon.py --once` by hand) and get it reading again "
                          "(`register_risk_daemon.ps1` re-registers it).",
                          [f"last read {et_str(rd.get('last_read'))} ET, key {rd.get('key_now')}"]))
@@ -9018,15 +8995,12 @@ def risk_daemon_flags(day: date, rd: dict, tasks: dict) -> List[dict]:
     if acts:
         lims = sorted({str(x.get("limit")) for x in acts})
         out.append(_flag(f"incident:risk-daemon-would-act-{day.isoformat()}", "incident", "P1",
-                         f"In shadow, the risk daemon would have acted {rd.get('actions_n') or len(acts)} way(s) on "
-                         f"the day ({', '.join(lims)})",
-                         "Nothing was cancelled: it is in shadow. For each action decide: a real risk the bot's own "
-                         "controls let through (what, how big, what the bot did about it), or a daemon misread (fix "
-                         "risk_daemon.py and test_risk_daemon.py, never the bot to suit it). A trip holds to the next "
-                         f"5am-CT roll (auto-release): {rd.get('held_hours') or 0:g} h held in the day, about "
-                         f"${rd.get('held_cost_modelled') or 0:,.0f} of rewards had it been live (MODELLED, "
-                         f"${RISK_DAEMON_HELD_USD_H:.0f}/h, memo 3d). This verdict decides that limit's authority "
-                         "after the shadow week.",
+                         f"In shadow, the risk daemon would have sent {rd.get('actions_n') or len(acts)} TRIP "
+                         f"warning(s) on the day ({', '.join(lims)})",
+                         "Nothing was sent (shadow), and it never cancels or halts: warnings only (Jack 12/11). For "
+                         "each TRIP decide: a real risk the bot's own controls let through (what, how big, what the "
+                         "bot did about it), or a daemon misread (fix risk_daemon.py and test_risk_daemon.py, never "
+                         "the bot to suit it). A misread TRIP would be a false alarm in Jack's inbox.",
                          [f"{x['limit']}: {x['what']} (first {et_str(x['first'])} ET, {x['reads']} read(s))"
                           for x in acts]))
     bwhy: List[str] = []
@@ -10265,9 +10239,9 @@ def _ev_risk_daemon(ev: dict, a) -> None:
     if not rd.get("live"):
         a("Not live: no shadow lines in run-logs/risk.")
         return
-    a("The north star's guard outside the bot (R2). In shadow it acts on nothing: it logs what it would "
-      "do. A trip needs two reads 30+ s apart and then holds to the next 5am-CT roll (auto-release, Jack "
-      f"12/09). Shadow lines since {et_str(rd.get('since'))} ET.")
+    a("The north star's guard outside the bot (R2). Warnings only (Jack 12/11): it never cancels or halts. "
+      "In shadow it sends nothing: it logs the WARN and TRIP emails it would send. A trip needs two reads "
+      f"30+ s apart. Shadow lines since {et_str(rd.get('since'))} ET.")
     s = rd.get("from")
     if s is None or rd.get("to") is None or rd["to"] <= s:
         a("Not reading in the day.")
@@ -10308,18 +10282,12 @@ def _ev_risk_daemon(ev: dict, a) -> None:
         a("")
     acts = rd.get("actions") or []
     if acts:
-        a(f"**Would have acted ({rd.get('actions_n')}):** nothing was cancelled (shadow); each one is "
-          "flag incident:risk-daemon-would-act for a verdict.")
+        a(f"**TRIP emails it would have sent ({rd.get('actions_n')}):** each one is flag "
+          "incident:risk-daemon-would-act for a verdict.")
         for x in acts:
             a(f"- {x['limit']}: {_cell(x['what'], 160)} (first {et_str(x['first'])} ET, {x['reads']} read(s))")
     else:
-        a("**Would have acted:** never (no limit crossed its trip line on two reads).")
-    for h in rd.get("holds") or []:
-        a(f"- HELD {h['limit']} {h['key']} from {et_str(h['since'])} ET to the roll ({h.get('until')} ET): "
-          f"{h['hours_in_day']} h in the day" + (", released" if h.get("released") else ""))
-    if rd.get("holds"):
-        a(f"Held in all: {rd.get('held_hours')} h, about ${rd.get('held_cost_modelled'):,.0f} of rewards had it "
-          f"been live (MODELLED, ${RISK_DAEMON_HELD_USD_H:.0f}/h).")
+        a("**TRIP emails:** none (no limit crossed its trip line on two reads).")
     wm = rd.get("warn_emails") or []
     if wm:
         a(f"WARN emails it would have sent: {len(wm)} ("
