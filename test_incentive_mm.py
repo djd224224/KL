@@ -17107,6 +17107,23 @@ class TestDroughtFamily(unittest.TestCase):
         TestDroughtFamily._bump += 1
         return imm.load_drought_fair()
 
+    def test_ticker_date_is_a_deliberate_stop(self):
+        # 2026-12-10 live: the ticker date opens the window and Kalshi's expiration is
+        # its last Thursday, so FALLBACK CUTOFFS read the date as uncorroborated and
+        # stood the 11 structured markets down 12 minutes into their programs
+        utc = lambda y, m, d: imm.ET.localize(datetime(y, m, d)).astimezone(timezone.utc)
+        ev = "KXDROUGHTURBAN-01JUN27-31AUG27-D2"
+        self.assertEqual(imm.parse_event_date(ev), utc(2027, 6, 1))
+        self.assertEqual(imm.ticker_date_rule(ev), "the drought window's start")
+        cutoff, src = imm.trade_cutoff_source(ev, None, datetime(2027, 8, 26, 14, tzinfo=timezone.utc))
+        self.assertEqual(cutoff, utc(2027, 6, 1))
+        self.assertEqual(src, "stop:the drought window's start")
+        self.assertNotEqual(src, imm.CUTOFF_SRC_FALLBACK)
+        # day first whatever the day (DAY-FIRST BY THE YEAR caught 1-20 only)
+        self.assertEqual(imm.parse_event_date("KXDROUGHTKS-26DEC27-27MAR28-D2"), utc(2027, 12, 26))
+        self.assertEqual(imm.parse_event_date("KXDROUGHTGA-31JUL27-31OCT27"), utc(2027, 7, 31))
+        self.assertEqual(imm.parse_event_date("KXDROUGHTNV-21SEP27-20DEC27"), utc(2027, 9, 21))
+
     def test_wiring(self):
         for s in ("KXDROUGHTURBAN", "KXDROUGHTKS", "KXDROUGHTMIDWEST", "KXDROUGHTPLAINS",
                   "KXDROUGHTLEVEL", "KXDROUGHTNV"):

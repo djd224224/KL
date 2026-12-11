@@ -31327,6 +31327,12 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
         _yy = datetime.now(timezone.utc).year % 100
         if abs(int(dd) - _yy) < abs(int(yy) - _yy):
             yy, dd = dd, yy
+    if _DROUGHT_RE.fullmatch(parts[0]):
+        # the drought family (2026-12-10) writes its window DDMONYY-DDMONYY:
+        # KXDROUGHTURBAN-01JUN27-31AUG27 opens June 1, 2027. DAY-FIRST BY THE YEAR
+        # below catches days 1-20 only: a window opening on the 21st-31st read as
+        # 2021-2031 (26DEC27 -> 2026-12-27)
+        yy, dd = dd, yy
     if parts[0] in RAIN_DAY_SERIES:
         # the election-day rain (2026-10-31) writes its day first too:
         # KXRAINELECTION-03NOV26 is November 3, 2026, not 2003-11-26
@@ -34086,7 +34092,11 @@ def ticker_date_rule(event_ticker: str) -> Optional[str]:
     last day) applies", its strikes closing ~2 weeks after the week) and the
     monthly TRUMPSAY join (2026-11-01: to the ticker-date cutoff, 00:00 ET on
     the event's day). r3 2026-12-05: FALLBACK CUTOFFS stood KXEOWEEK down
-    after one refresh."""
+    after one refresh. And the drought family (2026-12-10): its ticker date
+    OPENS the window it settles on (Kalshi's expiration is the window's last
+    Thursday, ~3 months on), and the family is out DROUGHT_CUTOFF_DAYS before
+    it (drought_priced) -- on its first evening FALLBACK CUTOFFS stood all 11
+    structured markets down 12 minutes into their programs."""
     if (series_of(event_ticker) in ("KXEOWEEK", "KXTRUMPSAYCOMPANY", "KXTRUMPSAYMONTH")
             and twk_series(series_of(event_ticker))):
         return "the Trump pilot's ticker-date stop"
@@ -34097,6 +34107,8 @@ def ticker_date_rule(event_ticker: str) -> Optional[str]:
         return ("the snow-day window's last day" if n <= 0 else
                 "the snow-day season's last month" if n == 1 else
                 f"the snow-day season's last {n} months")
+    if _DROUGHT_RE.fullmatch(series_of(event_ticker)):
+        return "the drought window's start"
     return None
 
 
