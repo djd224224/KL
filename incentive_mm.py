@@ -20010,7 +20010,7 @@ _CONFIG_CODE_KNOBS = (
     "HOME_PRE_RELEASE_MODE",
     "HOME_QUOTE_THROUGH_DAY",     # home cutoff = end of the 3rd of next month (2026-11-25)
     "HOME_NEAR_SIZE_MULT", "HOME_NEAR_FOLLOW_BOOK", "HOME_NEAR_BOOK_TOL_CENTS",  # (2026-11-26)
-    "HOME_WAIT_PRIOR_MONTH",      # THE PRIOR MONTH FIRST (2026-12-11)
+    "HOME_NEW_MONTH_HOLD_H",      # THE NEW MONTH'S FIRST HOURS (2026-12-11)
     "HOME_AUTO", "HOME_AUTO_PATTERN",
     # placement queue priority (2026-11-14)
     "PLACE_PRIORITY", "RENEW_URGENT_SECS",
@@ -30107,25 +30107,33 @@ HOME_FAR_FOLLOW_BOOK = os.environ.get("IMM_HOME_FAR_FOLLOW_BOOK", "1") == "1"
 # IMM_HOME_NEAR_FOLLOW_BOOK=0: the band + JOIN THE REFERENCE again.
 HOME_NEAR_FOLLOW_BOOK = os.environ.get("IMM_HOME_NEAR_FOLLOW_BOOK", "1") == "1"
 HOME_NEAR_BOOK_TOL_CENTS = _env_int("IMM_HOME_NEAR_BOOK_TOL_CENTS", 15)
-# THE PRIOR MONTH FIRST (Jack 2026-12-11: "the latest month shouldnt quote
-# until the prior month's numbers are out"). A month lists about the 10th of
-# the month before its target (30NOV26 11/10, 31DEC26 12/10), a week before
-# Zillow's file for the month in between: until then the model is two months
-# from its last print (h = 2) and the takers trade that print first. 31DEC26,
-# measured: its public tape 12/10 ET 8,713 ct 92% right-way (+24c a contract
-# to 12/11's mids), 12/11 37,275 ct 78% (+8.8c); our 17 fills 05:12-11:04Z
-# 12/11, 3,819 ct, -$459 at 12/11's mids (Palo Alto bid 268 at 78c against a
-# 63c fair, Charlotte asks 602 at 6-14c against a 34c mid). Replayed on the
-# cycle log since it opened: as run $199 of rewards (modelled; the model paid
-# 1.01x on 30NOV26's 11/26-12/03 credits) - $487 of fills = -$289; standing
-# aside $0. 30NOV26's 11/16 $438 pick-off came at h = 2 as well (10:34 ET,
-# the October file at 11:52). So a near month (not home_far_month) stands
-# aside (the gate fails closed: orders cancelled, positions ride) while its
-# snapshot entry's h -- months from the read's last print to its target -- is
-# 2 or more, or unread; from the prior month's file (h = 1) to its cutoff it
-# quotes as before. The far months keep their own rule (THE FAR MONTHS FOLLOW
-# THE BOOK). IMM_HOME_WAIT_PRIOR_MONTH=0 turns it off.
-HOME_WAIT_PRIOR_MONTH = os.environ.get("IMM_HOME_WAIT_PRIOR_MONTH", "1") == "1"
+# THE NEW MONTH'S FIRST HOURS (Jack 2026-12-11, after 31DEC26's first
+# morning: "the latest month shouldnt quote until the prior month's numbers are
+# out" -- built and landed as a stand-aside until that file -- then "if it's the
+# first time the event comes out for that month ... don't quote it for the first
+# 12 hours if prior month's data isnt out yet. and then also stand down within
+# 24 hours of when it comes out but othewrise can quote", then "do 9 hours").
+# 31DEC26 listed 12/10 03:34Z; its programs started 12/11 05:01Z and the bot
+# quoted 3 min later. Our 17 fills came 0.2-6.1 h after that start (3,819 ct,
+# -$459 at 12/11's mids); the public tape ran 69-86% right-way in hours 0-2,
+# 43-74% in 3-5, 82% in hour 6 (2,072 ct, +20c a contract), 3 ct in hour 7. A
+# 6 h hold keeps out -$376 of it (two Charlotte asks at 6.05 h, -$83, stay in),
+# 9 h all of it. 30NOV26 (programs from 11/12 21:28Z) saw 3 fills in its first
+# 24 h and a coin-flip 11/13; its flow came at the file (23 of 26 fills 72-108 h
+# in) -- THE PRE-RELEASE WINDOW's part, "stand down within 24 hours": 00:00 ET
+# on the 15th, 22-36 h before the file. So the clock is the month's FIRST
+# program start (home_note_month_starts: every universe refresh, every Zillow
+# market's active program, keyed by the ticker's month, the earliest start kept
+# in HOME_MONTH_FIRST_FILE -- the month's later periods do not start it again,
+# and a listing without programs does not start it at all). A near month (not
+# home_far_month) stands aside (orders cancelled, positions ride) until
+# HOME_NEW_MONTH_HOLD_H hours after that start while its snapshot entry's h is
+# 2+ or unread (the prior month's file not out); no start on file stands it
+# aside too (fails closed). From the prior month's file (h = 1) there is no
+# hold. The far months keep their own rule. IMM_HOME_NEW_MONTH_HOLD_H=0: off.
+HOME_NEW_MONTH_HOLD_H = _env_float("IMM_HOME_NEW_MONTH_HOLD_H", 9.0)
+HOME_MONTH_FIRST_FILE = os.environ.get(
+    "IMM_HOME_MONTH_FIRST_FILE", os.path.join(STATUS_DIR, "home_month_first.json"))
 # ...CONSISTENT ACROSS MONTHS (Jack the same night: "and make sure the book
 # is consistent across months for a city" -> "Cross-month bound"). A far
 # month's quote on a strike may not go past the same strike's book in the
@@ -30268,6 +30276,87 @@ def home_note_programs(tickers: Iterable[str]) -> frozenset:
                       if s_ and HOME_AUTO_PATTERN.search(s_))
     _home_state["candidates"] = cands
     return cands
+
+
+_HOME_MONTH_RE = re.compile(r"^(\d{2})([A-Z]{3})(\d{2})")     # 31DEC26, 31DEC26CMP
+_home_month_first: dict = {"loaded": False, "months": {}}
+
+
+def home_target_month(ticker: str) -> Optional[str]:
+    """'2026-12' for a Zillow market or event dated 31DEC26 (31DEC26CMP too):
+    the month its value is read for. None = unparseable."""
+    parts = str(ticker or "").split("-")
+    m = _HOME_MONTH_RE.match(parts[1]) if len(parts) > 1 else None
+    if not m or m.group(2) not in _MONTHS:
+        return None
+    return f"{2000 + int(m.group(3)):04d}-{_MONTHS[m.group(2)]:02d}"
+
+
+def _home_month_firsts() -> Dict[str, float]:
+    """THE NEW MONTH'S FIRST HOURS' months on file, month -> epoch of its
+    first program start (HOME_MONTH_FIRST_FILE, read once per process; a
+    file that will not read is an empty start)."""
+    if not _home_month_first["loaded"]:
+        _home_month_first["loaded"] = True
+        try:
+            with open(HOME_MONTH_FIRST_FILE, encoding="utf-8") as f:
+                raw = json.load(f)
+            _home_month_first["months"] = {
+                str(k): float(v) for k, v in (raw.get("months") or {}).items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            _home_month_first["months"] = {}
+    return _home_month_first["months"]
+
+
+def home_month_first(month: Optional[str]) -> Optional[float]:
+    """When `month`'s first Zillow program started (epoch), or None."""
+    return _home_month_firsts().get(month) if month else None
+
+
+def home_note_month_starts(by_market: Dict[str, dict],
+                           now_ts: Optional[float] = None) -> List[str]:
+    """THE NEW MONTH'S FIRST HOURS' clock: from a programs read (market ->
+    {"start": datetime, ...}), each Zillow target month's earliest started
+    program, kept on file -- a month's later periods never move it later.
+    Returns the months newly put on file (or moved earlier)."""
+    if HOME_NEW_MONTH_HOLD_H <= 0:
+        return []
+    ts_now = time.time() if now_ts is None else now_ts
+    months = _home_month_firsts()
+    seen: Dict[str, float] = {}
+    for t, info in (by_market or {}).items():
+        if not t or not home_series(series_of(t)):
+            continue
+        mo = home_target_month(t)
+        st = (info or {}).get("start")
+        if mo is None or st is None:
+            continue
+        try:
+            s = st.timestamp() if hasattr(st, "timestamp") else float(st)
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue
+        if s <= ts_now:
+            seen[mo] = min(seen.get(mo, s), s)
+    new = sorted(mo for mo, s in seen.items() if mo not in months or s < months[mo] - 1.0)
+    if not new:
+        return []
+    for mo in new:
+        months[mo] = seen[mo]
+        log(f"[IMM] zillow new month {mo}: first program start "
+            f"{datetime.fromtimestamp(seen[mo], timezone.utc).astimezone(ET):%b %d %H:%M ET}"
+            f" -- its near months stand aside {HOME_NEW_MONTH_HOLD_H:g}h from it while "
+            f"the prior month's file is not out")
+    for mo in [k for k, v in months.items() if ts_now - v > 400 * 86400]:
+        months.pop(mo, None)
+    tmp = f"{HOME_MONTH_FIRST_FILE}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"months": dict(sorted(months.items()))}, f, indent=1)
+        os.replace(tmp, HOME_MONTH_FIRST_FILE)
+    except OSError as e:
+        log(f"[IMM] ! {os.path.basename(HOME_MONTH_FIRST_FILE)} write failed ({e}); "
+            f"kept in memory, written at the next new month")
+    return new
 
 
 def home_cutoff_utc(event_ticker: str) -> Optional[datetime]:
@@ -30487,18 +30576,25 @@ def home_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     if e.get("decided"):
         return (f"decided at {fair:.0f}c (the target month is out)",
                 dict(inputs, reason="decided"), None)
-    # THE PRIOR MONTH FIRST: a near month waits for the month before its target
-    if HOME_WAIT_PRIOR_MONTH and not home_far_month(ticker, now_ts):
+    # THE NEW MONTH'S FIRST HOURS: a near month whose prior month's file is not
+    # out waits HOME_NEW_MONTH_HOLD_H from its month's first program start
+    if HOME_NEW_MONTH_HOLD_H > 0 and not home_far_month(ticker, now_ts):
         h = e.get("h")
         try:
             h = None if h is None else int(h)
         except (TypeError, ValueError):
             h = None
         if h is None or h >= 2:
-            return (f"prior month first: {e.get('target') or 'its month'} quotes once "
-                    f"Zillow's file for the month before it is out "
-                    f"({'h unread' if h is None else f'{h} months from the last print'})",
-                    dict(inputs, reason="prior_month"), None)
+            mo = home_target_month(ticker)
+            first = home_month_first(mo)
+            if first is None or now_ts < first + HOME_NEW_MONTH_HOLD_H * 3600.0:
+                until = ("" if first is None else
+                         f"programs from {datetime.fromtimestamp(first, timezone.utc).astimezone(ET):%b %d %H:%M} ET, quotes from "
+                         f"{datetime.fromtimestamp(first + HOME_NEW_MONTH_HOLD_H * 3600.0, timezone.utc).astimezone(ET):%b %d %H:%M} ET")
+                return ((f"new month {mo or '?'}: " + (until or "no program start on file")
+                         + f" (the prior month's file not out: "
+                         + ("h unread" if h is None else f"{h} months from the last print") + ")"),
+                        dict(inputs, reason="new_month", first_start=first), None)
     # a far month follows the book: no bound from the model (THE FAR MONTHS
     # FOLLOW THE BOOK; the quote loop adds the cross-month bound)
     if HOME_FAR_FOLLOW_BOOK and home_far_month(ticker, now_ts):
@@ -46720,6 +46816,12 @@ class IncentiveMarketMaker:
             # the feed, active and upcoming, for the home refresher to probe
             home_note_programs(list(by_market)
                                + list(getattr(self, "_upcoming", None) or {}))
+            # THE NEW MONTH'S FIRST HOURS (2026-12-11): each Zillow month's
+            # first program start, on file
+            try:
+                home_note_month_starts(by_market, now_ts)
+            except Exception as e:  # noqa: BLE001 -- never the refresh's fault
+                log(f"{self.tag} ! zillow new-month note failed: {e!r:.120}")
             # CARBON ARC FAMILIES (2026-09-22, see ALLOW_FAMILY_SUFFIXES):
             # source-verify novel suffix matches BEFORE the candidates
             # filter below reads _allowed, so a sibling Kalshi listed since

@@ -307,9 +307,12 @@ def setUpModule():
     # turns both on
     imm.HOME_NEAR_SIZE_MULT = 1.0
     imm.HOME_NEAR_FOLLOW_BOOK = False
-    # ...and THE PRIOR MONTH FIRST (2026-12-11): the fixture's h is 2, so every
-    # near-month test would stand aside -- off here; TestHomePriorMonth turns it on
-    imm.HOME_WAIT_PRIOR_MONTH = False
+    # ...and THE NEW MONTH'S FIRST HOURS (2026-12-11): the fixture's h is 2 and
+    # no program start is on file, so every near-month test would stand aside --
+    # off here; TestHomeNewMonthHold turns it on (its file in the sandbox)
+    imm.HOME_NEW_MONTH_HOLD_H = 0.0
+    imm.HOME_MONTH_FIRST_FILE = os.path.join(tmp, "home_month_first.json")
+    imm._home_month_first.update(loaded=False, months={})
     # ...and the pre-release window (2026-11-18): the fixtures' last release
     # is 30 days old, so from the 12th to the 24th every Zillow test would
     # run at x1 -- off here; TestHomeFarSize turns it on
@@ -30810,17 +30813,38 @@ class TestHomeNearMonths(unittest.TestCase):
         self.assertEqual({px for s, px in q if s == "ask"}, {90, 91, 92}, lines[-30:])
         self.assertIn(self.T, bot._home_edges)
 
-class TestHomePriorMonth(unittest.TestCase):
-    """THE PRIOR MONTH FIRST (Jack 2026-12-11: "the latest month shouldnt quote
-    until the prior month's numbers are out"): a Zillow near month stands
-    aside while the read is 2+ months from its target (h >= 2, or unread) and
-    quotes as before from h = 1; a far month keeps its own rule.
-    TestZillowHomeGate's fixture (h = 2)."""
+class TestHomeNewMonthHold(unittest.TestCase):
+    """THE NEW MONTH'S FIRST HOURS (Jack 2026-12-11: "if it's the first time the
+    event comes out for that month ... don't quote it for the first 12 hours if
+    prior month's data isnt out yet", then "do 9 hours"): a Zillow near month
+    stands aside HOME_NEW_MONTH_HOLD_H from its month's first program start
+    while the read is 2+ months from its target (h >= 2, or unread), quotes as
+    before after it, never holds at h = 1; the start is kept on file, a later
+    period never restarts it; a far month keeps its own rule.
+    TestZillowHomeGate's fixture (h = 2, target 2067-11)."""
 
     T, EV, CLOSE = TestZillowHomeGate.T, TestZillowHomeGate.EV, TestZillowHomeGate.CLOSE
-    setUp, tearDown = TestZillowHomeGate.setUp, TestZillowHomeGate.tearDown
     _snap, _bot = TestZillowHomeGate._snap, TestZillowHomeGate._bot
     _near = staticmethod(TestHomeNearMonths._near)
+
+    def setUp(self):
+        TestZillowHomeGate.setUp(self)
+        self._reset()
+        p = mock.patch.object(imm, "HOME_NEW_MONTH_HOLD_H", 9.0)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tearDown(self):
+        TestZillowHomeGate.tearDown(self)
+        self._reset()
+
+    @staticmethod
+    def _reset():
+        imm._home_month_first.update(loaded=False, months={})
+        try:
+            os.remove(imm.HOME_MONTH_FIRST_FILE)
+        except OSError:
+            pass
 
     def _h(self, h):
         e = imm._home_state["snap"]["markets"][self.T]
@@ -30829,57 +30853,100 @@ class TestHomePriorMonth(unittest.TestCase):
         else:
             e["h"] = h
 
-    def test_the_default_and_knob(self):
-        self.assertIn("HOME_WAIT_PRIOR_MONTH", imm._CONFIG_CODE_KNOBS)
-        with open(imm.__file__, encoding="utf-8") as fh:
-            self.assertIn('os.environ.get("IMM_HOME_WAIT_PRIOR_MONTH", "1") == "1"', fh.read())
+    def _start(self, hours_ago, ticker=None, now=None):
+        now = time.time() if now is None else now
+        return imm.home_note_month_starts(
+            {ticker or self.T: {"start": datetime.fromtimestamp(now - hours_ago * 3600,
+                                                                timezone.utc)}}, now)
 
-    def test_a_near_month_waits_for_the_prior_month(self):
+    def test_the_default_and_knob(self):
+        self.assertIn("HOME_NEW_MONTH_HOLD_H", imm._CONFIG_CODE_KNOBS)
+        with open(imm.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn('_env_float("IMM_HOME_NEW_MONTH_HOLD_H", 9.0)', src)
+        self.assertNotIn("HOME_WAIT_PRIOR_MONTH", src)       # the rule it replaced
+        self.assertTrue(imm.home_series("KXSEAHOME"))
+
+    def test_the_target_month(self):
+        self.assertEqual(imm.home_target_month(self.T), "2067-11")
+        self.assertEqual(imm.home_target_month(self.EV), "2067-11")
+        self.assertEqual(imm.home_target_month("KXALSTATEHOME-31DEC26CMP-GT233000"), "2026-12")
+        self.assertIsNone(imm.home_target_month("KXSEAHOME"))
+        self.assertIsNone(imm.home_target_month("KXSEAHOME-NOV67-GT1"))
+
+    def test_the_first_start_is_kept_on_file(self):
         now = time.time()
-        with mock.patch.object(imm, "HOME_WAIT_PRIOR_MONTH", True), \
-                mock.patch.object(imm, "HOME_NEAR_FOLLOW_BOOK", True), self._near():
-            for h in (2, 3, None, "x"):
+        self.assertIsNone(imm.home_month_first("2067-11"))
+        self.assertEqual(self._start(2, now=now), ["2067-11"])
+        first = imm.home_month_first("2067-11")
+        self.assertAlmostEqual(first, now - 7200, delta=1)
+        # a later period's start never moves it, nor does a market not Zillow,
+        # nor a start still ahead
+        self.assertEqual(self._start(1, now=now), [])
+        self.assertEqual(self._start(-1, ticker="KXSEAHOME-30NOV67-GT1", now=now), [])
+        self.assertEqual(self._start(30, ticker="KXRT-67OCT01-T80", now=now), [])
+        self.assertEqual(imm.home_month_first("2067-11"), first)
+        # an earlier one does
+        self.assertEqual(self._start(3, now=now), ["2067-11"])
+        # on file: a new process reads it back
+        imm._home_month_first.update(loaded=False, months={})
+        self.assertAlmostEqual(imm.home_month_first("2067-11"), now - 3 * 3600, delta=1)
+        # off: nothing noted
+        with mock.patch.object(imm, "HOME_NEW_MONTH_HOLD_H", 0.0):
+            self.assertEqual(self._start(5, ticker="KXSEAHOME-31DEC67-GT1", now=now), [])
+        self.assertIsNone(imm.home_month_first("2067-12"))
+
+    def test_a_near_month_holds_from_its_first_program_start(self):
+        now = time.time()
+        with mock.patch.object(imm, "HOME_NEAR_FOLLOW_BOOK", True), self._near():
+            self._snap(p=0.70)                       # h = 2: the prior month not out
+            why, inputs, caps = imm.home_gate(self.T, now, 60, 75)
+            self.assertEqual((inputs["reason"], caps), ("new_month", None))
+            self.assertIn("no program start on file", why)         # fails closed
+            self._start(8.5, now=now)
+            why, inputs, caps = imm.home_gate(self.T, now, 60, 75)
+            self.assertEqual((inputs["reason"], caps), ("new_month", None))
+            self.assertTrue(why.startswith("new month 2067-11: programs from"), why)
+            self.assertIsNone(imm.home_fair_c(self.T, now))
+            # h unread holds; h = 1 (the prior month's file out) never does
+            for h, held in ((None, True), ("x", True), (3, True), (1, False)):
                 self._snap(p=0.70)
                 self._h(h)
-                why, inputs, caps = imm.home_gate(self.T, now, 60, 75)
-                self.assertTrue(why.startswith("prior month first"), (h, why))
-                self.assertEqual((inputs["reason"], caps), ("prior_month", None), h)
-                self.assertIsNone(imm.home_fair_c(self.T, now), h)
-            # h = 1: the prior month is in -- the near month's own rule
+                self.assertEqual(imm.home_gate(self.T, now, 60, 75)[1].get("reason")
+                                 == "new_month", held, h)
+            # 9 h after the month's first start: the near month's own rule
             self._snap(p=0.70)
-            self._h(1)
+            self._start(9.01, now=now)
             why, inputs, caps = imm.home_gate(self.T, now, 60, 75)
             self.assertEqual((why, caps), ("", (85, 55)))
             self.assertTrue(inputs["near_follow"])
-            # a decided market says so first
-            self._snap(p=0.70, decided=True)
-            self.assertEqual(imm.home_gate(self.T, now, 60, 75)[1]["reason"], "decided")
 
     def test_a_far_month_and_the_switch_are_untouched(self):
         now = time.time()
-        self._snap(p=0.70)                       # h = 2, the fixture's far month
-        with mock.patch.object(imm, "HOME_WAIT_PRIOR_MONTH", True):
-            self.assertEqual(imm.home_gate(self.T, now, 50, 90)[:3:2], ("", (55, 85)))
-            with mock.patch.object(imm, "HOME_FAR_FOLLOW_BOOK", True):
-                why, inputs, caps = imm.home_gate(self.T, now, 50, 90)
-                self.assertEqual(why, "")
-                self.assertTrue(inputs["follow_book"])
-        with mock.patch.object(imm, "HOME_WAIT_PRIOR_MONTH", False), \
+        self._snap(p=0.70)               # h = 2, no start on file, the fixture's far month
+        self.assertEqual(imm.home_gate(self.T, now, 50, 90)[::2], ("", (55, 85)))
+        with mock.patch.object(imm, "HOME_NEW_MONTH_HOLD_H", 0.0), \
                 mock.patch.object(imm, "HOME_NEAR_FOLLOW_BOOK", True), self._near():
-            self.assertEqual(imm.home_gate(self.T, now, 60, 75)[2], (85, 55))
+            self.assertEqual(imm.home_gate(self.T, now, 60, 75)[::2], ("", (85, 55)))
 
-    def test_the_quote_loop_rests_nothing_until_the_prior_month(self):
-        with mock.patch.object(imm, "HOME_WAIT_PRIOR_MONTH", True), self._near():
-            self._snap(p=0.70)
-            bot = self._bot()
-            bot.run_cycle()
-            self.assertEqual([o for o in bot.state.sim_orders.values() if o["ticker"] == self.T], [])
+    def test_the_quote_loop_notes_the_start_and_holds(self):
+        def run(hours_ago):
+            self._reset()
             _clean_persist()
             self._snap(p=0.70)
-            self._h(1)
             bot = self._bot()
+            iso = (datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+                   ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for p_ in bot.client.programs:
+                if p_["market_ticker"] == self.T:
+                    p_["start_date"] = iso
             bot.run_cycle()
-            self.assertTrue([o for o in bot.state.sim_orders.values() if o["ticker"] == self.T])
+            return [o for o in bot.state.sim_orders.values() if o["ticker"] == self.T]
+        with self._near():
+            self.assertEqual(run(1), [])                  # 1 h into the month: out
+            self.assertAlmostEqual(imm.home_month_first("2067-11"),
+                                   time.time() - 3600, delta=120)
+            self.assertTrue(run(10))                      # 10 h in: quoted
 
 
 class TestHomeAutoFamily(TestZillowHomeGate):
