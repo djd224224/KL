@@ -6881,5 +6881,40 @@ class PerContractTests(Base):
             [(0.0, "settled"), (42.0, "settled"), (31.0, "last"), (None, "")])
 
 
+class CaptureTests(Base):
+    """5b. Program capture speed (imm_capture; Jack 2026-12-10, of the farming levers:
+    "focus on 1 and 3")."""
+
+    def seed(self):
+        import imm_capture
+        end = datetime.combine(DAY + timedelta(days=1), datetime.min.time(), tzinfo=rv.ET).timestamp()
+        s = end - 2 * 86400
+        z = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(os.path.join(self.status, imm_capture.PROGRAMS_FILE), "w") as fh:
+            json.dump({"KXAAA-1-T1": {"periods": [[z(s), z(s + 86400), False]], "period_rewards": [100000]}}, fh)
+        with open(os.path.join(self.status, imm_capture.HOURLY_FILE), "w") as fh:
+            json.dump({"cycle_log_x.csv": {"sig": "1", "markets": {"KXAAA-1-T1": {str(int(s // 3600) + 3): 0.48}}}}, fh)
+
+    def test_the_section_is_collected_and_rendered(self):
+        self.seed()
+        ev = rv.collect(DAY, bootstrap_days=0, only=["capture"])
+        cp = ev["capture"]
+        self.assertNotIn("error", cp)
+        self.assertEqual((cp["periods"], cp["captured"]["n"], cp["captured"]["median_h"]), (1, 1, 3))
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## 5b. Program capture speed", md)
+        self.assertIn("| Fam KXAA | 1 | 0% | 3 h | 3 h |", md)
+        self.assertIn(("5b. Program capture speed", rv._ev_capture), rv.EV_SECTIONS)
+        labels = [x[0] for x in rv.EV_SECTIONS]
+        self.assertEqual(labels.index("5b. Program capture speed"), labels.index("5. Coverage and uptime") + 1)
+
+    def test_off_by_switch_and_missing_files(self):
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_CAPTURE": "0"}):
+            self.assertNotIn("capture", rv.collect(DAY, bootstrap_days=0, only=["capture"]))
+        ev = rv.collect(DAY, bootstrap_days=0, only=["capture"])
+        self.assertEqual(ev["capture"]["missing"], ["reward_programs.json", "reward_est_hourly_cache.json"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,233 @@
+"""Tests for the MARKET $ CAP (incentive_mm IMM_MARKET_USD_CAP, Jack 2026-12-10: "$5k per
+market (not just market side) like KXRPRESPRIMARY-28GA-TMAS", then "Yes, $2,500"): every market's orders
+together -- both sides, every rung and pad -- add at most MARKET_USD_CAP dollars (a bid's
+YES price, an ask's 100 - YES, per contract); the contracts that close the bot's own
+position are free; a market over it is cut by one fraction to 95% of the cap, and the diff
+keeps a resting order up to the cap, never past it. 0 turns it off.
+
+A fake client, temp folders only (imm_test_sandbox)."""
+import imm_test_sandbox  # never the live run-logs, however the tests run
+imm_test_sandbox.install()
+import inspect
+import time
+import unittest
+from unittest import mock
+
+import incentive_mm as imm
+imm_test_sandbox.install(imm)
+from incentive_mm import (IncentiveMarketMaker, Quote, diff_orders, market_usd_cap,  # noqa: E402
+                          quote_cost_dollars)
+
+T = "KXRPRESPRIMARY-28GA-TMAS"
+U = "KXRPRESPRIMARY-28GA-JVAN"
+
+
+def cost(qs, ticker=None):
+    return sum(quote_cost_dollars(q) for q in qs if ticker is None or q.ticker == ticker)
+
+
+class Client:
+    def __init__(self):
+        self.created, self.amended = [], []
+
+    def create_order(self, **kw):
+        self.created.append(kw)
+        return {"order": {"order_id": f"oid-{len(self.created)}"}}
+
+    def amend_order(self, **kw):
+        self.amended.append(kw)
+        return {}
+
+
+class TestTheCut(unittest.TestCase):
+    def test_the_default_is_2500_dollars(self):
+        self.assertEqual(imm.MARKET_USD_CAP, 2500.0)
+        self.assertEqual(imm.MARKET_USD_CAP_FILL, 0.95)
+
+    def test_zero_is_off(self):
+        qs = [Quote(T, "bid", 5, 189476, price_exact=5.2)]
+        self.assertEqual(market_usd_cap(qs, 0), (qs, []))
+
+    def test_a_market_under_the_cap_is_unchanged(self):
+        qs = [Quote(T, "bid", 5, 90000), Quote(T, "ask", 60, 1000)]   # $4,500 + $400
+        out, cuts = market_usd_cap(qs, 5000)
+        self.assertEqual((out, cuts), (qs, []))
+        self.assertIsNone(out[0].keep_max)
+
+    def test_the_georgia_bid_is_cut_to_the_cap(self):
+        """12/10 23:53Z: 189,476 at 5.2c ($9,853) -> 95% of $5,000 rests, kept up to $5,000."""
+        q = Quote(T, "bid", 5, 189476, price_exact=5.2)
+        out, cuts = market_usd_cap([q], 5000)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].count, int(189476 * (5000 / quote_cost_dollars(q)) * 0.95))
+        self.assertLessEqual(cost(out), 4750.0 + 1e-6)
+        self.assertGreater(cost(out), 4749.0)
+        self.assertLessEqual(out[0].keep_max * 0.052, 5000.0 + 1e-6)
+        self.assertGreater(out[0].keep_max * 0.052, 4999.0)
+        self.assertEqual((out[0].price_exact, out[0].price_cents, out[0].book_side), (5.2, 5, "bid"))
+        self.assertEqual(cuts[0][0], T)
+        self.assertAlmostEqual(cuts[0][1], 189476 * 0.052)
+        self.assertAlmostEqual(cuts[0][2], cost(out))
+
+    def test_both_sides_count_together(self):
+        """$3,000 a side is under $5k each, $6,000 together: both are cut."""
+        qs = [Quote(T, "bid", 5, 60000), Quote(T, "ask", 60, 7500)]
+        out, cuts = market_usd_cap(qs, 5000)
+        self.assertEqual([q.count for q in out], [int(60000 * 5000 / 6000 * 0.95),
+                                                  int(7500 * 5000 / 6000 * 0.95)])
+        self.assertLessEqual(cost(out), 4750.0 + 1e-6)
+        self.assertEqual(len(cuts), 1)
+
+    def test_each_market_is_its_own(self):
+        qs = [Quote(T, "bid", 5, 200000), Quote(U, "bid", 5, 90000), Quote(U, "ask", 90, 1000)]
+        out, cuts = market_usd_cap(qs, 5000)
+        self.assertEqual([c[0] for c in cuts], [T])
+        self.assertEqual(out[1:], qs[1:])
+        self.assertLessEqual(cost(out, T), 4750.0 + 1e-6)
+
+    def test_a_close_is_free(self):
+        """Long 10,000: an ask of 10,000 at 1c would cost $9,900 as a NO buy, but it closes."""
+        qs = [Quote(T, "ask", 1, 10000), Quote(T, "bid", 8, 50000)]    # bid $4,000 adds
+        out, cuts = market_usd_cap(qs, 5000, pos_of=lambda t: 10000.0)
+        self.assertEqual((out, cuts), (qs, []))
+
+    def test_a_long_frees_the_cheapest_ask_once(self):
+        """Long 100 closes the 50c ask only; the 60c ask adds 100 x 40c = $40."""
+        qs = [Quote(T, "ask", 60, 100), Quote(T, "ask", 50, 100)]
+        out, cuts = market_usd_cap(qs, 30, pos_of=lambda t: 100.0)
+        self.assertEqual([q.count for q in out], [int(100 * 30 / 40 * 0.95), 100])
+        self.assertEqual(out[0].keep_max, float(int(100 * 30 / 40)))
+        self.assertEqual(cuts, [(T, 40.0, out[0].count * 0.40)])
+
+    def test_a_short_frees_the_dearest_bid_once(self):
+        qs = [Quote(T, "bid", 40, 100), Quote(T, "bid", 50, 100)]
+        out, cuts = market_usd_cap(qs, 30, pos_of=lambda t: -100.0)
+        self.assertEqual([q.count for q in out], [int(100 * 30 / 40 * 0.95), 100])
+
+    def test_past_the_close_the_rest_counts(self):
+        """Long 100, ask 300 at 50c: 100 close free, 200 add $100; cut to $60 x 95%."""
+        out, cuts = market_usd_cap([Quote(T, "ask", 50, 300)], 60, pos_of=lambda t: 100.0)
+        self.assertEqual(out[0].count, 100 + int(200 * 60 / 100 * 0.95))
+        self.assertEqual(out[0].keep_max, 100 + int(200 * 60 / 100))
+
+    def test_pads_keep_their_size_while_they_fit(self):
+        qs = [Quote(T, "bid", 1, 20000, is_pad=True), Quote(T, "bid", 6, 100000)]  # $200 + $6,000
+        out, _ = market_usd_cap(qs, 5000)
+        self.assertEqual(out[0], qs[0])
+        self.assertEqual(out[1].count, int(100000 * (5000 - 200) / 6000 * 0.95))
+
+    def test_pads_past_the_cap_are_cut_with_the_rest(self):
+        qs = [Quote(T, "bid", 1, 20000, is_pad=True), Quote(T, "bid", 6, 1000)]  # $200 + $60
+        out, _ = market_usd_cap(qs, 100)
+        self.assertEqual([q.count for q in out], [int(20000 * 100 / 260 * 0.95),
+                                                  int(1000 * 100 / 260 * 0.95)])
+
+    def test_a_quote_cut_to_nothing_is_dropped(self):
+        qs = [Quote(T, "bid", 50, 1), Quote(T, "bid", 50, 100000)]       # $0.50 + $50,000
+        out, _ = market_usd_cap(qs, 1000)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].count, int(100000 * 1000 / 50000.5 * 0.95))
+
+    def test_the_module_cap_is_the_default(self):
+        with mock.patch.object(imm, "MARKET_USD_CAP", 100.0):
+            out, cuts = market_usd_cap([Quote(T, "bid", 10, 2000)])
+        self.assertEqual(out[0].count, int(2000 * 100 / 200 * 0.95))
+
+
+class TestTheDiff(unittest.TestCase):
+    """The kept-rung band keeps an order within 20% of the size wanted; a capped quote's
+    keep_max stops it past the cap, and keeps it anywhere up to the cap (no churn)."""
+
+    def setUp(self):
+        p = mock.patch.object(imm, "LADDER_MODE", "atref")
+        p.start()
+        self.addCleanup(p.stop)
+        self.now = time.time()
+
+    def resting(self, n, px=5):
+        return [{"order_id": "o1", "ticker": T, "side": "yes", "action": "buy",
+                 "yes_price": px, "remaining_count": n, "status": "resting"}]
+
+    def diff(self, desired, n):
+        return diff_orders(desired, self.resting(n), {"o1": self.now}, self.now)
+
+    def capped(self):
+        out, _ = market_usd_cap([Quote(T, "bid", 5, 200000)], 5000)
+        return out
+
+    def test_the_order_resting_at_the_old_size_is_amended_down(self):
+        desired = self.capped()
+        to_place, to_cancel, to_amend = self.diff(desired, 200000)
+        self.assertEqual((to_place, to_cancel), ([], []))
+        self.assertEqual([(o["order_id"], q.count) for o, q in to_amend], [("o1", desired[0].count)])
+
+    def test_the_order_resting_at_the_cut_size_is_kept(self):
+        desired = self.capped()
+        self.assertEqual(self.diff(desired, desired[0].count), ([], [], []))
+
+    def test_an_order_up_to_the_cap_is_kept(self):
+        desired = self.capped()
+        self.assertEqual(self.diff(desired, int(desired[0].keep_max)), ([], [], []))
+
+    def test_an_order_past_the_cap_is_not_kept_though_inside_the_band(self):
+        desired = self.capped()
+        over = int(desired[0].keep_max) + 1
+        self.assertLessEqual(over - desired[0].count, 0.2 * desired[0].count)   # the band would keep it
+        _p, _c, to_amend = self.diff(desired, over)
+        self.assertEqual(len(to_amend), 1)
+
+    def test_an_exact_price_quote_past_the_cap_is_replaced(self):
+        out, _ = market_usd_cap([Quote(T, "bid", 5, 200000, price_exact=5.2)], 5000)
+        resting = [{"order_id": "o1", "ticker": T, "side": "yes", "action": "buy",
+                    "yes_price_dollars": "0.0520", "remaining_count": int(out[0].keep_max) + 1,
+                    "status": "resting"}]
+        to_place, to_cancel, to_amend = diff_orders(out, resting, {"o1": self.now}, self.now)
+        self.assertEqual((len(to_place), to_cancel, to_amend), (1, ["o1"], []))
+        resting[0]["remaining_count"] = int(out[0].keep_max)
+        self.assertEqual(diff_orders(out, resting, {"o1": self.now}, self.now), ([], [], []))
+
+    def test_an_uncapped_quote_keeps_the_old_band(self):
+        self.assertEqual(self.diff([Quote(T, "bid", 5, 100)], 115), ([], [], []))
+
+
+class TestTheCycle(unittest.TestCase):
+    def test_the_cycle_caps_after_the_cash_fit_and_before_the_hard_cap(self):
+        src = inspect.getsource(IncentiveMarketMaker.run_cycle)
+        cap = src.index("desired = self._market_usd_cap(desired, now_ts)")
+        self.assertLess(src.index("desired = self._shard_cash_fit(desired"), cap)
+        self.assertLess(src.index("desired = self._name_bid_cap(desired"), cap)
+        self.assertLess(cap, src.index("hard_order_cap(desired)"))
+        self.assertLess(cap, src.index("diff_orders("))
+
+    def setUp(self):
+        self.bot = IncentiveMarketMaker(Client(), live=True)
+        self.logs = []
+        p = mock.patch.object(imm, "log", lambda m, *a, **k: self.logs.append(m))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_bot_cuts_on_its_own_position_and_logs_once(self):
+        self.bot.pnl.pos[T] = 50000.0
+        qs = [Quote(T, "ask", 1, 50000), Quote(T, "bid", 5, 200000)]   # the ask closes
+        now = time.time()
+        out = self.bot._market_usd_cap(qs, now)
+        self.assertEqual(out[0], qs[0])
+        self.assertEqual(out[1].count, int(200000 * 2500 / 10000 * 0.95))
+        lines = [m for m in self.logs if "market $ cap:" in m]
+        self.assertTrue(any(T in m and "would add $10,000 -> $2,375" in m for m in lines), lines)
+        n = len(lines)
+        self.bot._market_usd_cap(qs, now + 1)          # same want: no new line, no summary yet
+        self.assertEqual(len([m for m in self.logs if "market $ cap:" in m]), n)
+
+    def test_a_failure_sends_the_orders_as_built_and_says_so(self):
+        qs = [Quote(T, "bid", 5, 200000)]
+        with mock.patch.object(imm, "market_usd_cap", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.bot._market_usd_cap(qs, time.time()), qs)
+        self.assertTrue(any("MARKET $ CAP FAILED" in m for m in self.logs))
+
+    def test_the_config_hash_records_the_knob(self):
+        self.assertIn("MARKET_USD_CAP", imm._CONFIG_CODE_KNOBS)
+
+
+if __name__ == "__main__":
+    unittest.main()

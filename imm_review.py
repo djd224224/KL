@@ -12290,6 +12290,10 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
         ev["counterfactual"] = _section("counterfactual", sec_counterfactual, day)
     if want("coverage"):
         ev["coverage"] = _section("coverage", sec_coverage, day)
+    # 5b. how fast new programs get quoted (imm_capture; Jack 2026-12-10, of the farming
+    # levers: "focus on 1 and 3"); IMM_REVIEW_CAPTURE=0 turns it off
+    if want("capture") and os.environ.get("IMM_REVIEW_CAPTURE", "1") != "0":
+        ev["capture"] = _section("capture", sec_capture, day)
     if want("system"):
         ev["system"] = _section("system", sec_system, day, bootstrap_days=bootstrap_days)
     # 6b. the independent limits audit, every 5 min (Jack 2026-12-06: "Yes, add it"): its day
@@ -12842,6 +12846,20 @@ def _ev_coverage(ev: dict, a) -> None:
     a(f"- Guard enters: {cv.get('guard_enters')}")
 
 
+def sec_capture(day: date) -> dict:
+    """5b. Program capture speed: every program period that started in the 28 ET days
+    to the review day against the first hour we earned on its market (imm_capture,
+    read one entry at a time; the lag's cost is MODELLED)."""
+    import imm_capture
+    return imm_capture.run(day, STATUS_DIR, _fam_key)
+
+
+def _ev_capture(ev: dict, a) -> None:
+    # 5b program capture speed (the skill's farming lever 5; the plan's imm/I6)
+    import imm_capture
+    imm_capture.render(ev.get("capture") or {}, a)
+
+
 def _ev_system(ev: dict, a) -> None:
     # 6 system
     sy = ev.get("system") or {}
@@ -13179,6 +13197,7 @@ EV_SECTIONS = (
     ("3b. Fills before the decision", _ev_eve_fills),
     ("4. Counterfactual", _ev_counterfactual),
     ("5. Coverage and uptime", _ev_coverage),
+    ("5b. Program capture speed", _ev_capture),
     ("6. System health", _ev_system),
     ("6b. Limits audit", _ev_limits_audit),
     ("6c. Email", _ev_email),

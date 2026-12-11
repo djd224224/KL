@@ -32674,6 +32674,7 @@ class TestWeatherShapes1030(unittest.TestCase):
             imm.note_rain_daily_station("KXRAINDNYC", self.NYC_RULES)
             self.assertEqual(imm.rain_daily_intl_base_mult("KXRAINDNYC"), 1.0)
 
+    @mock.patch.object(imm, "MARKET_USD_CAP", 0.0)   # 5,000 a side: past the $2,500 market cap
     def test_the_quote_loop_rests_5000_a_side_on_the_paris_book(self):
         # the 11/01 03:10Z book: YES 170 @ 41c over 2,495 @ 40c; NO 5 @ 32c
         # (a 68c offer) over 4,398 @ 31c (69c): at-ref rungs at 40c and 69c,
@@ -50626,6 +50627,7 @@ class TestOpportunisticAsTestDailyPicks(unittest.TestCase):
         self.assertNotEqual(self._quotes(bot, self.T), [])
 
 
+@mock.patch.object(imm, "MARKET_USD_CAP", 0.0)   # 5,000 a side on the Paris book: past the $2,500 market cap
 class TestJoinWait1102(unittest.TestCase):
     """Jack 2026-11-02: "Build it", on "Build the anchored join wait bot-wide
     at 2 seconds per dollar with $50 free?" -- after the 11/02 Paris rain
@@ -53109,6 +53111,7 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual(orders({self.T: {"bid_max": 49, "ask_min": 51, "size": 200}}, 200.0), [("ask", 200.0)])
         self.assertFalse(imm.PVD_MARKETS[self.T]["flip"])
 
+    @mock.patch.object(imm, "MARKET_USD_CAP", 0.0)   # 30,000 at 49-51c: past the $5k market cap
     def test_full_earn_size_cuts_a_listed_side_to_what_earns(self):
         """Jack 2026-11-07: "Don't rest more than needed to fully earn the
         incentive" -- a 30,000 listed side comes down to the target (1,000) or
@@ -53899,6 +53902,7 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertIn(self.T, bot._wave_unwind)
         self.assertEqual(orders, [("ask", 51, 150.0)])
 
+    @mock.patch.object(imm, "MARKET_USD_CAP", 0.0)   # 30,000 at 49-51c: past the $5k market cap
     def test_off_usual_size_rests_the_base_off_the_usual_price(self):
         """Jack 2026-11-08: "Build both 1" -- a listed side 3c+ nearer the
         taker than its 6-hour median touch rests its base size; at its usual
