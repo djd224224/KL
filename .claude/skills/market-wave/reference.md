@@ -79,7 +79,7 @@ Lookup tables for the market-wave runbook (`SKILL.md` beside this file). Read th
 | `IMM_CORR_GROUPS`, `IMM_CORR_<KIND>_SHOCK_C` / `_CAP`, `IMM_CORR_GROUP_CAPS` | on; party 20c / $5,000, person 100c / $7,500, rain and snow 20c / $1,000, precip 20c / $2,000 (5f04a8a 11/29; person $7.5k 8f58b22) |
 | `IMM_NAME_BID_CAP`, `_USD` | on, 100000 (7edf442, 12/04) |
 | `IMM_SHARD_CASH_FIT` | 0.9 (d8ff57a, live 11/30): a new order is sized to 90% of its shard's free cash; closes free |
-| `IMM_MARKET_USD_CAP` | 2500 (Jack 12/10: \$5k, then "Yes, \$2,500"): a market's orders, both sides together, add at most \$2,500 (closes of our position free); over it the rungs are cut by one fraction to 95% of it, kept up to it; 0 = off. A wave \$ step past it rests nothing more |
+| `IMM_MARKET_USD_CAP` | 2500 (Jack 12/10: \$5k, then "Yes, \$2,500"): a market's orders, both sides together, add at most \$2,500 (closes of our position free); over it the rungs are cut by one fraction to rest the whole cap, never kept past it; 0 = off. A wave \$ step past it rests nothing more |
 | `IMM_POLITICS_WAVES_OFF` | 1 (04182e0, 12/01): a news-driven Politics series is off every wave for good |
 | `IMM_NATNOM_FLOOR_ADJ_C`, `IMM_NATNOM_FLOOR_SLACK_FRAC` | -1.5 (launcher), 0.10 (eaabb82, 11/29) |
 | `IMM_TAPE_TRIGGER`, `IMM_TAPE_WAVE_MIN_CT`, `IMM_WAVE_BREAKER` | ab 100%, 200, on |

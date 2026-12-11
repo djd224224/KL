@@ -19116,11 +19116,15 @@ def cash_fit_desired(desired: list, resting: List[dict], order_ages: Dict[str, f
 # bot's own position are free and never cut (an ask up to a long, cheapest ask
 # first; a bid up to a short, dearest bid first: as the shard cash fit counts
 # them). A market over the cap keeps its shape: the rungs are cut by one
-# fraction (pads keep theirs while they fit: they qualify the ladder and cost
-# 1c a contract), to MARKET_USD_CAP_FILL of the cap, and each cut quote carries
-# keep_max, its size at the full cap: the diff keeps a resting order up to it
-# (no amend churn as the inputs move a little) and never past it (the kept-rung
-# band, ATREF_COUNT_TOL, would keep an order 20% over a cut size). It runs in
+# fraction to rest the whole cap (pads keep theirs while they fit: they qualify
+# the ladder and cost 1c a contract), and each cut quote carries keep_max, its
+# own size: the diff never keeps a resting order past it (the kept-rung band,
+# ATREF_COUNT_TOL, would keep an order 20% over a cut size). So a capped
+# market whose cost a contract rises is amended down; one whose cost falls
+# keeps its orders inside the band until their renewal. FULL TO THE CAP (Jack
+# 2026-12-10: "why would it be 2375? it should still quote up to 2500"): it
+# was built to rest 95% of the cap and keep orders up to it, to spare those
+# amends; that left 5% of the cap unquoted on every capped market. It runs in
 # the cycle after the shard cash fit and before the hard order cap, so the
 # diff rests what it allows. Measured before the build (live book 00:15Z
 # 12/11; the bot's own est_frac x pool over 12/10 12:00-23:50Z): $5,000 cut 3
@@ -19131,7 +19135,6 @@ def cash_fit_desired(desired: list, resting: List[dict], order_ages: Dict[str, f
 # IMM_MARKET_USD_CAP=0 turns it off. Orders the cycle does not build (a comp
 # hedge leg, a rain take) are sized by their own caps, as before.
 MARKET_USD_CAP = max(0.0, _env_float("IMM_MARKET_USD_CAP", 2500.0))
-MARKET_USD_CAP_FILL = 0.95
 
 
 def _quote_px(q) -> float:
@@ -19186,10 +19189,9 @@ def market_usd_cap(quotes: list, cap: Optional[float] = None, pos_of=None
             n_add = max(0, int(q.count) - free[i])
             if n_add == 0:
                 continue                   # a whole close: free, left as it is
-            new = free[i] + int(math.floor(n_add * frac * MARKET_USD_CAP_FILL + 1e-9))
-            keep_max = free[i] + int(math.floor(n_add * frac + 1e-9))
+            new = free[i] + int(math.floor(n_add * frac + 1e-9))
             kept += (new - free[i]) * unit[i]
-            out[i] = replace(q, count=new, keep_max=float(keep_max)) if new >= 1 else None
+            out[i] = replace(q, count=new, keep_max=float(new)) if new >= 1 else None
         cuts.append((t, total, kept))
     return [q for q in out if q is not None], cuts
 
@@ -20225,7 +20227,7 @@ _CONFIG_CODE_KNOBS = (
     # ...and the fit: a new order sized to its shard's free cash (2026-11-30)
     "SHARD_CASH_FIT", "SHARD_CASH_FIT_MAX_AGE_SECS",
     # ...and a market's dollars, both sides together (2026-12-10)
-    "MARKET_USD_CAP", "MARKET_USD_CAP_FILL",
+    "MARKET_USD_CAP",
     # exchange pause: Kalshi's own answers hold the writes (2026-10-22)
     "EXCH_PAUSE_MODE", "EXCH_PAUSE_CODES", "EXCH_PAUSE_POLL_SECS",
     "EXCH_PAUSE_PROBE_SECS", "EXCH_PAUSE_EVENTS", "EXCH_PAUSE_ALERT_MIN",
@@ -61580,7 +61582,7 @@ class IncentiveMarketMaker:
         log(f"market $ cap (2026-12-10): "
             + (f"a market's orders add at most ${MARKET_USD_CAP:,.0f}, both sides together "
                f"(closes of our position free); over it the rungs are cut by one fraction to "
-               f"{MARKET_USD_CAP_FILL:.0%} of it, kept up to the cap"
+               f"rest the whole cap, never kept past it"
                if MARKET_USD_CAP > 0 else "off (IMM_MARKET_USD_CAP=0)"))
         log(f"unwind-only waves scope (2026-11-08): "
             + ("existing waves -- UNWIND_ONLY_WAVES covers the waves listed before the switch "
