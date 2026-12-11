@@ -19829,6 +19829,7 @@ _CONFIG_CODE_KNOBS = (
     # the drought family (2026-12-10); model knobs in drought_fair.py
     "DROUGHT_FAMILY", "DROUGHT_TTL_MIN", "DROUGHT_TOL_CENTS", "DROUGHT_CUTOFF_DAYS",
     "DROUGHT_REFRESH_SECS", "DROUGHT_PRICE_MIN", "DROUGHT_PRICE_MAX",
+    "DROUGHT_SIZE_MULT",                                    # x2 (2026-12-10)
     # the weekend rain gate (2026-10-11); model knobs in rain_wknd_fair.py
     "RAIN_WKND_ENABLE", "RAIN_WKND_TOL_CENTS", "RAIN_WKND_TTL_MIN", "RAIN_WKND_CAP",
     # the ski-resort snowfall gate (2026-10-22); model knobs in resort_snow_fair.py
@@ -24035,8 +24036,9 @@ def cpi_far_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[
 # drought markets"). Every KXDROUGHT* series -- Kalshi's U.S. Drought Monitor
 # markets: the highest USDM category anywhere in a state or a USDM urban area
 # over a window of a few months, a ladder of "exactly D0..D4 / None" or "reaches
-# Dk or worse" -- joins on its NAME (ADMISSION_PATHS "drought"), safe-join, at the
-# bot's normal sizes, DROUGHT_PRICE_MIN-_MAX (1-99c: the tails too), while
+# Dk or worse" -- joins on its NAME (ADMISSION_PATHS "drought"), safe-join, at
+# DROUGHT_SIZE_MULT (x2) the bot's normal size, DROUGHT_PRICE_MIN-_MAX (1-99c: the
+# tails too), while
 # drought_fair.py prices the MARKET in DROUGHT_FILE under DROUGHT_TTL_MIN old
 # (drought_priced): unpriced, it is not admitted -- its quotes are cancelled and a
 # position rides. The bot's own thread "drought-fair" runs
@@ -24064,6 +24066,16 @@ DROUGHT_CUTOFF_DAYS = _env_float("IMM_DROUGHT_CUTOFF_DAYS", 14.0)
 DROUGHT_REFRESH_SECS = _env_int("IMM_DROUGHT_REFRESH_SECS", 900)
 DROUGHT_PRICE_MIN = _env_int("IMM_DROUGHT_PRICE_MIN", 1)
 DROUGHT_PRICE_MAX = _env_int("IMM_DROUGHT_PRICE_MAX", 99)
+# x2 AND THE TAILS (Jack 2026-12-10, the family's first evening -- the 11 programs
+# that opened 00:00Z quoting 45 a side: "double size on drought, be open to tail
+# strikes"). DROUGHT_SIZE_MULT is the series override's size_mult (applied_mention_mult,
+# the far CPI / KXGTEMP wire): rungs, per-market and per-event caps, skew knees and the
+# payout-floor projection scale together. The tails were already in: the series band
+# is 1-99c (series_price_min / _max -- the selection screen, the placement band and the
+# pad band), as far CPI's, whose tail strikes rest at 2-4c and 95-97c; RUNG_DEEP_FLOOR
+# (2c) and STICKY_PRICE_MAX still bound every at-ref rung. IMM_DROUGHT_SIZE_MULT=1
+# puts the normal size back (env = task restart).
+DROUGHT_SIZE_MULT = _env_float("IMM_DROUGHT_SIZE_MULT", 2.0)
 DROUGHT_FILE = os.environ.get(
     "IMM_DROUGHT_FILE", os.path.join(STATUS_DIR, "drought_fair.json"))
 _drought_state: dict = {"mtime": 0.0, "markets": {}, "events": {}, "windows": {}}
@@ -24116,14 +24128,17 @@ def drought_priced(ticker: str, now_ts: Optional[float] = None) -> bool:
 
 
 def drought_admit(series: str, ticker: str) -> bool:
-    """The "drought" admission path: a priced drought market. A new series
-    takes safe-join and the 1-99c band on first sight."""
+    """The "drought" admission path: a priced drought market. Its series'
+    override carries safe-join, the 1-99c band and x DROUGHT_SIZE_MULT (set on
+    first sight, kept whatever else the override says)."""
     if not drought_priced(ticker):
         return False
-    if series not in SERIES_OVERRIDES:
-        SERIES_OVERRIDES[series] = SeriesOverride(
-            safe_join=True, price_min_cents=DROUGHT_PRICE_MIN, price_max_cents=DROUGHT_PRICE_MAX)
-        log(f"[IMM] drought {series}: joins on its name (safe-join, "
+    prior = SERIES_OVERRIDES.get(series)
+    want = replace(prior or SeriesOverride(), safe_join=True, price_min_cents=DROUGHT_PRICE_MIN,
+                   price_max_cents=DROUGHT_PRICE_MAX, size_mult=DROUGHT_SIZE_MULT)
+    if prior != want:
+        SERIES_OVERRIDES[series] = want
+        log(f"[IMM] drought {series}: joins on its name (safe-join, x{DROUGHT_SIZE_MULT:g}, "
             f"{DROUGHT_PRICE_MIN}-{DROUGHT_PRICE_MAX}c, the fair within {DROUGHT_TOL_CENTS}c)")
     return True
 
@@ -60735,7 +60750,7 @@ class IncentiveMarketMaker:
         if DROUGHT_FAMILY:
             load_drought_fair()
             log(f"drought (2026-12-10): every KXDROUGHT* series by name, safe-join, "
-                f"{DROUGHT_PRICE_MIN}-{DROUGHT_PRICE_MAX}c, while "
+                f"x{DROUGHT_SIZE_MULT:g}, {DROUGHT_PRICE_MIN}-{DROUGHT_PRICE_MAX}c, while "
                 f"{os.path.basename(DROUGHT_FILE)} prices the market under "
                 f"{DROUGHT_TTL_MIN}m old ({len(_drought_state['markets'])} priced now; thread "
                 f"drought-fair every {DROUGHT_REFRESH_SECS}s, nothing from 30 min before a "
