@@ -319,6 +319,14 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - Found while reading the daily review's new capture-speed section, whose first read I took for a recurring metals lag. That was wrong: the lag was the 11/13 launch weekend, one start time.
 - Fix (Jack "Yes, build it"): the week's weekly struck within 4 days before the close (`WEEKLY_EARLY_DAYS`) counts. Its reference is the 24/7 source's price at its own strike (the four 5-min bars ending there), still within 0.5%, kept as the week's `venue_ref`, so the wave fair and the bot both measure the move from the strike. 12/25 and 1/1 are Fridays.
 
+## 12/11: books whose whole bid sits under 1c (the bot read 0c)
+
+- The 05:01Z renewal of w1111-elec2028 relit 762 markets. Fifteen listed KXDPRESPRIMARY-*-AOC markets (0.1-0.5c YES bids under 1-6c asks, 3,000-8,250 a bid listed) read "one_sided" in the bot's selection from 05:14Z and stood dark.
+- The bot's whole-cent read floored a 0.1c bid to 0, "no bid", so the selection saw no mid. Before the roll they had stayed selected only through the sticky "one_sided" waiver. The roll's cutoff took them out, and the fresh screen kept them out.
+- Even while selected they rested nothing. The quote loop's per-side band test read the bid at 0c, under the 1c band. 13 of the 15 rested no bid on any cycle 12/09-12/10 (FL: 0 of 3,082 cycles). KS had a 1c bid level then and quoted. The wave's sub-cent reference (12/08) moves a rung that exists and could not build one.
+- Fix (Jack "yes. IMM bot should just generally see subticks"): SUB-CENT TOUCH, `IMM_SUBTICK_TOUCH`, in the bot as a whole, not only the waves.
+- At the build, 66 of the 7,530 program markets had such a side (65 bids, 1 ask). The replay moved only the 15 AOC markets from out to selected. 36 others went from one_sided to extreme_mid (still out, family band 5c), and 14 cheap-side books were unchanged. The marks of 20 held positions moved about +\$150 in all.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).
