@@ -307,6 +307,9 @@ def setUpModule():
     # turns both on
     imm.HOME_NEAR_SIZE_MULT = 1.0
     imm.HOME_NEAR_FOLLOW_BOOK = False
+    # ...and THE PRIOR MONTH FIRST (2026-12-11): the fixture's h is 2, so every
+    # near-month test would stand aside -- off here; TestHomePriorMonth turns it on
+    imm.HOME_WAIT_PRIOR_MONTH = False
     # ...and the pre-release window (2026-11-18): the fixtures' last release
     # is 30 days old, so from the 12th to the 24th every Zillow test would
     # run at x1 -- off here; TestHomeFarSize turns it on
@@ -30806,6 +30809,77 @@ class TestHomeNearMonths(unittest.TestCase):
         self.assertFalse({px for s, px in q if s == "bid"} - {1}, q)
         self.assertEqual({px for s, px in q if s == "ask"}, {90, 91, 92}, lines[-30:])
         self.assertIn(self.T, bot._home_edges)
+
+class TestHomePriorMonth(unittest.TestCase):
+    """THE PRIOR MONTH FIRST (Jack 2026-12-11: "the latest month shouldnt quote
+    until the prior month's numbers are out"): a Zillow near month stands
+    aside while the read is 2+ months from its target (h >= 2, or unread) and
+    quotes as before from h = 1; a far month keeps its own rule.
+    TestZillowHomeGate's fixture (h = 2)."""
+
+    T, EV, CLOSE = TestZillowHomeGate.T, TestZillowHomeGate.EV, TestZillowHomeGate.CLOSE
+    setUp, tearDown = TestZillowHomeGate.setUp, TestZillowHomeGate.tearDown
+    _snap, _bot = TestZillowHomeGate._snap, TestZillowHomeGate._bot
+    _near = staticmethod(TestHomeNearMonths._near)
+
+    def _h(self, h):
+        e = imm._home_state["snap"]["markets"][self.T]
+        if h is None:
+            e.pop("h", None)
+        else:
+            e["h"] = h
+
+    def test_the_default_and_knob(self):
+        self.assertIn("HOME_WAIT_PRIOR_MONTH", imm._CONFIG_CODE_KNOBS)
+        with open(imm.__file__, encoding="utf-8") as fh:
+            self.assertIn('os.environ.get("IMM_HOME_WAIT_PRIOR_MONTH", "1") == "1"', fh.read())
+
+    def test_a_near_month_waits_for_the_prior_month(self):
+        now = time.time()
+        with mock.patch.object(imm, "HOME_WAIT_PRIOR_MONTH", True), \
+                mock.patch.object(imm, "HOME_NEAR_FOLLOW_BOOK", True), self._near():
+            for h in (2, 3, None, "x"):
+                self._snap(p=0.70)
+                self._h(h)
+                why, inputs, caps = imm.home_gate(self.T, now, 60, 75)
+                self.assertTrue(why.startswith("prior month first"), (h, why))
+                self.assertEqual((inputs["reason"], caps), ("prior_month", None), h)
+                self.assertIsNone(imm.home_fair_c(self.T, now), h)
+            # h = 1: the prior month is in -- the near month's own rule
+            self._snap(p=0.70)
+            self._h(1)
+            why, inputs, caps = imm.home_gate(self.T, now, 60, 75)
+            self.assertEqual((why, caps), ("", (85, 55)))
+            self.assertTrue(inputs["near_follow"])
+            # a decided market says so first
+            self._snap(p=0.70, decided=True)
+            self.assertEqual(imm.home_gate(self.T, now, 60, 75)[1]["reason"], "decided")
+
+    def test_a_far_month_and_the_switch_are_untouched(self):
+        now = time.time()
+        self._snap(p=0.70)                       # h = 2, the fixture's far month
+        with mock.patch.object(imm, "HOME_WAIT_PRIOR_MONTH", True):
+            self.assertEqual(imm.home_gate(self.T, now, 50, 90)[:3:2], ("", (55, 85)))
+            with mock.patch.object(imm, "HOME_FAR_FOLLOW_BOOK", True):
+                why, inputs, caps = imm.home_gate(self.T, now, 50, 90)
+                self.assertEqual(why, "")
+                self.assertTrue(inputs["follow_book"])
+        with mock.patch.object(imm, "HOME_WAIT_PRIOR_MONTH", False), \
+                mock.patch.object(imm, "HOME_NEAR_FOLLOW_BOOK", True), self._near():
+            self.assertEqual(imm.home_gate(self.T, now, 60, 75)[2], (85, 55))
+
+    def test_the_quote_loop_rests_nothing_until_the_prior_month(self):
+        with mock.patch.object(imm, "HOME_WAIT_PRIOR_MONTH", True), self._near():
+            self._snap(p=0.70)
+            bot = self._bot()
+            bot.run_cycle()
+            self.assertEqual([o for o in bot.state.sim_orders.values() if o["ticker"] == self.T], [])
+            _clean_persist()
+            self._snap(p=0.70)
+            self._h(1)
+            bot = self._bot()
+            bot.run_cycle()
+            self.assertTrue([o for o in bot.state.sim_orders.values() if o["ticker"] == self.T])
 
 
 class TestHomeAutoFamily(TestZillowHomeGate):
