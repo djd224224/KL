@@ -53010,14 +53010,15 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual(unwinds, (False, False))
         self.assertEqual({r[0] for r in rungs}, {"bid", "ask"})
 
-    def test_a_newer_waves_market_unwinds_only_from_100_contracts(self):
+    def test_a_newer_waves_market_unwinds_only_from_300_contracts(self):
         """Jack 2026-11-28: "if <100 contracts, can quote normally dont need to
-        go into unwind mode" -- under UNWIND_ONLY_WAVES a newer wave's market
-        holding under WAVE_UNWIND_MIN_CONTRACTS quotes exactly as it would with
-        no switch at all (the usual caps included); from 100 it rests only the
+        go into unwind mode", raised 2026-12-11: "Yes, raise to 300" -- under
+        UNWIND_ONLY_WAVES a newer wave's market holding under
+        WAVE_UNWIND_MIN_CONTRACTS quotes exactly as it would with no switch at
+        all (the usual caps included); from 300 it rests only the
         close for the whole position; a wave listed before the switch and a held
         market outside the selection still close at any size"""
-        self.assertEqual(imm.WAVE_UNWIND_MIN_CONTRACTS, 100.0)
+        self.assertEqual(imm.WAVE_UNWIND_MIN_CONTRACTS, 300.0)
         self.assertIn("WAVE_UNWIND_MIN_CONTRACTS", imm._CONFIG_CODE_KNOBS)
         sw = imm.UNWIND_WAVES_ONLY_FILE
         self.addCleanup(lambda: os.path.exists(sw) and os.remove(sw))
@@ -53043,7 +53044,7 @@ class TestPostVoteDeadBooks(unittest.TestCase):
             return b, u, sorted((o["book_side"], o["yes_price"], o["remaining_count"])
                                 for o in b.state.sim_orders.values() if o["ticker"] == self.T)
 
-        sizes = (40.0, -40.0, 99.0)
+        sizes = (40.0, -40.0, 117.0, -234.0, 299.0)   # 117-234: the 12/11 wave markets
         # no switch file: the usual quotes, the position caps included
         normal = {h: quotes(h)[2] for h in sizes}
         self.assertEqual({s for s, _p, _n in normal[40.0]}, {"bid", "ask"})
@@ -53054,12 +53055,16 @@ class TestPostVoteDeadBooks(unittest.TestCase):
             _b, u, rest = quotes(h)
             self.assertFalse(u, h)
             self.assertEqual(rest, normal[h], h)
-        _b, u, rest = quotes(100.0)
+        _b, u, rest = quotes(300.0)
         self.assertTrue(u)
-        self.assertEqual([(s, n) for s, _p, n in rest], [("ask", 100.0)])
-        _b, u, rest = quotes(-150.0)
+        self.assertEqual([(s, n) for s, _p, n in rest], [("ask", 300.0)])
+        _b, u, rest = quotes(-350.0)
         self.assertTrue(u)
-        self.assertEqual([(s, n) for s, _p, n in rest], [("bid", 150.0)])
+        self.assertEqual([(s, n) for s, _p, n in rest], [("bid", 350.0)])
+        # the 11/28 line still works through the knob: 150 unwinds at 100
+        _b, u, rest = quotes(150.0, min_ct=100.0)
+        self.assertTrue(u)
+        self.assertEqual([(s, n) for s, _p, n in rest], [("ask", 150.0)])
         # the knob at 1: the 11/11 rule, any position unwinds
         _b, u, rest = quotes(40.0, min_ct=1.0)
         self.assertTrue(u)

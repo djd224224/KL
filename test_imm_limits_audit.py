@@ -226,11 +226,18 @@ class TestEvaluate(unittest.TestCase):
         c = cfg(waves={"KX-OLD": old, "KX-NEW": new}, switches={A.UNWIND_WAVES_ONLY_FILE: sw_ts})
         b, _, _ = self.ev(c, [order("KX-OLD", "bid", 5, 300), order("KX-NEW", "bid", 5, 300)])
         self.assertEqual(sorted((f["ticker"], f["rule"]) for f in b), [("KX-OLD", "waves_unwind")])
-        # a newer wave's market unwinds once held 100+
-        b, _, _ = self.ev(c, [order("KX-NEW", "bid", 5, 50)], {"KX-NEW": 150})
-        self.assertEqual(rules(b), [("waves_unwind", "bid")])
-        b, _, _ = self.ev(c, [order("KX-NEW", "ask", 95, 150)], {"KX-NEW": 150})
+        # a newer wave's market unwinds once held 300+ (100+ from 11/28 until 12/11)
+        b, _, _ = self.ev(c, [order("KX-NEW", "bid", 5, 50)], {"KX-NEW": 350})
+        self.assertIn(("waves_unwind", "bid"), rules(b))      # (and past its 300 position cap)
+        b, _, _ = self.ev(c, [order("KX-NEW", "ask", 95, 350)], {"KX-NEW": 350})
         self.assertEqual(b, [])
+        # under 300 it quotes both sides: no breach (the 12/11 line), inside its position cap
+        for held, n in ((150, 50), (299, 1)):
+            b, _, _ = self.ev(c, [order("KX-NEW", "bid", 5, n)], {"KX-NEW": held})
+            self.assertEqual(b, [], held)
+        # the knob at 100 (the 11/28 line): 150 unwinds
+        b, _, _ = A.evaluate(T0, c, knobs(wave_unwind_min=100.0), [order("KX-NEW", "bid", 5, 50)], {"KX-NEW": 150})
+        self.assertEqual(rules(b), [("waves_unwind", "bid")])
         b, _, _ = self.ev(c, [order("KX-NEW", "bid", 5, 50)], {"KX-NEW": 60})
         self.assertEqual(b, [])
         # knob off: every listed market is covered
@@ -1452,7 +1459,7 @@ class TestBotSourceDrift(unittest.TestCase):
                   'PVD_NO_LIMITS_OFF = os.environ.get("IMM_PVD_NO_LIMITS_OFF", "1") != "0"',
                   'UNWIND_WAVES_EXEMPT_NEW = os.environ.get("IMM_UNWIND_WAVES_EXEMPT_NEW", "1") != "0"',
                   'UNWIND_WAVES_HELD = os.environ.get("IMM_UNWIND_WAVES_HELD", "1") != "0"',
-                  'WAVE_UNWIND_MIN_CONTRACTS = max(1.0, _env_float("IMM_WAVE_UNWIND_MIN_CONTRACTS", 100.0))',
+                  'WAVE_UNWIND_MIN_CONTRACTS = max(1.0, _env_float("IMM_WAVE_UNWIND_MIN_CONTRACTS", 300.0))',
                   'CHEAP_MODE = os.environ.get("IMM_CHEAP_SIDE", "on").strip().lower()',
                   'CHEAP_PX_MAX = max(1, _env_int("IMM_CHEAP_PX_MAX", 2))',
                   'CHEAP_PX_MIN = min(1.0, max(0.1, _env_float("IMM_CHEAP_PX_MIN", 0.1)))',

@@ -23,7 +23,7 @@ config_history record (imm_launcher_env.bot_record), else the code's defaults (K
                 exempt while UNWIND_ONLY_EXCEPT_WAVES exists too; a cheap-side book is not.
   waves_unwind  STATUS_DIR/UNWIND_ONLY_WAVES exists: a live wave entry the switch covers
                 closes only. Covered: no wave_added, or one no later than the switch
-                file's mtime; a newer wave's market while |position| >= 100
+                file's mtime; a newer wave's market while |position| >= 300
                 (WAVE_UNWIND_MIN_CONTRACTS).
   past_stop     a list entry whose stop has passed: the stop is its cutoff, so closes only.
   skipped_entry a wave-list entry the bot cannot load (no stop anywhere, not an object,
@@ -247,7 +247,7 @@ KNOBS: Dict[str, Optional[str]] = {
     "IMM_PVD_NO_LIMITS_OFF": "1",            # PVD_NO_LIMITS_OFF: != "0"
     "IMM_UNWIND_WAVES_EXEMPT_NEW": "1",      # UNWIND_WAVES_EXEMPT_NEW: != "0"
     "IMM_UNWIND_WAVES_HELD": "1",            # UNWIND_WAVES_HELD: != "0"
-    "IMM_WAVE_UNWIND_MIN_CONTRACTS": "100",  # WAVE_UNWIND_MIN_CONTRACTS: max(1, x)
+    "IMM_WAVE_UNWIND_MIN_CONTRACTS": "300",  # WAVE_UNWIND_MIN_CONTRACTS: max(1, x)
     "IMM_CHEAP_SIDE": "on",                  # CHEAP_MODE: "off" ignores the file
     "IMM_CHEAP_PX_MAX": "2",                 # CHEAP_PX_MAX: max(1, x)
     "IMM_CHEAP_PX_MIN": "0.1",               # CHEAP_PX_MIN: min(1, max(0.1, x))
@@ -338,7 +338,7 @@ def resolve_knobs(record: Dict[str, str], status_dir: str) -> Dict[str, Any]:
         "no_limits_off": (raw("IMM_PVD_NO_LIMITS_OFF") or "") != "0",
         "exempt_new": (raw("IMM_UNWIND_WAVES_EXEMPT_NEW") or "") != "0",
         "waves_held": (raw("IMM_UNWIND_WAVES_HELD") or "") != "0",
-        "wave_unwind_min": max(1.0, _f(raw("IMM_WAVE_UNWIND_MIN_CONTRACTS"), 100.0)),
+        "wave_unwind_min": max(1.0, _f(raw("IMM_WAVE_UNWIND_MIN_CONTRACTS"), 300.0)),
         "cheap_mode": (raw("IMM_CHEAP_SIDE") or "on").strip().lower(),
         "cheap_px_max": max(1, _i(raw("IMM_CHEAP_PX_MAX"), 2)),
         "cheap_px_min": min(1.0, max(0.1, _f(raw("IMM_CHEAP_PX_MIN"), 0.1))),
