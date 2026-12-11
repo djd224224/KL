@@ -17117,10 +17117,11 @@ class TestDroughtFamily(unittest.TestCase):
                          "drought-fair")
         self.assertIn("drought (drought_fair.json)", [n for n, _ in imm.ADMISSION_PATHS])
         for k in ("DROUGHT_FAMILY", "DROUGHT_TTL_MIN", "DROUGHT_TOL_CENTS", "DROUGHT_CUTOFF_DAYS",
-                  "DROUGHT_REFRESH_SECS", "DROUGHT_PRICE_MIN", "DROUGHT_PRICE_MAX"):
+                  "DROUGHT_REFRESH_SECS", "DROUGHT_PRICE_MIN", "DROUGHT_PRICE_MAX",
+                  "DROUGHT_SIZE_MULT"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         self.assertEqual((imm.DROUGHT_TTL_MIN, imm.DROUGHT_TOL_CENTS, imm.DROUGHT_CUTOFF_DAYS,
-                          imm.DROUGHT_REFRESH_SECS), (90, 10, 14.0, 900))
+                          imm.DROUGHT_REFRESH_SECS, imm.DROUGHT_SIZE_MULT), (90, 10, 14.0, 900, 2.0))
         import imm_risk_controls
         self.assertIn("drought_fair", imm_risk_controls.GATE_GUARDS)
         import inspect
@@ -17139,8 +17140,15 @@ class TestDroughtFamily(unittest.TestCase):
         self.assertEqual(IncentiveMarketMaker.admission_paths(self.T),
                          ["drought (drought_fair.json)"])
         ov = imm.SERIES_OVERRIDES["KXDROUGHTURBAN"]
-        self.assertEqual((ov.safe_join, ov.price_min_cents, ov.price_max_cents), (True, 1, 99))
+        self.assertEqual((ov.safe_join, ov.price_min_cents, ov.price_max_cents, ov.size_mult),
+                         (True, 1, 99, 2.0))                # x2 + the tails (Jack 2026-12-10)
+        self.assertEqual(imm.applied_mention_mult("KXDROUGHTURBAN"), 2.0)
         self.assertTrue(imm.SERIES_OVERRIDES["KXDROUGHTNV"].safe_join)
+        # an override set elsewhere first keeps its own fields and gains the family's
+        imm.SERIES_OVERRIDES["KXDROUGHTKS"] = imm.SeriesOverride(cutoff_from_close_min=7)
+        self.assertTrue(A(self.L))
+        ov = imm.SERIES_OVERRIDES["KXDROUGHTKS"]
+        self.assertEqual((ov.cutoff_from_close_min, ov.safe_join, ov.size_mult), (7, True, 2.0))
         for t in ("KXDROUGHTURBAN-X", "KXDROUGHTURBAN-01JUN27-31AUG27-D2-SATX"):
             self.assertFalse(A(t), t)                       # the probe; a market not priced
 
