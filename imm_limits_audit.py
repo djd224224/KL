@@ -114,7 +114,23 @@ started over: 17 breaches on 14 runs on 12/09 (one wave ask resting 256 lots on 
 same 18, grace 12 those plus side_off KXDPRESPRIMARY-28MD-KHAR ask at 12/09 10:02 (its
 sightings 1-4 h apart: 22:17, 02:02, 05:17, 07:32, 09:02, 10:02). A record in its grace is not "seen now": it is not in the
 run's confirmed count, the alert's open list or status's exit code, and it is CLEARED only
-once it has missed the whole grace. --confirm-grace-runs 0 is the old behaviour exactly. A run that can't finish its check (a read, a read still
+once it has missed the whole grace. --confirm-grace-runs 0 is the old behaviour exactly.
+CONFIRM BY DAY (review R-261210-02; Jack 2026-12-11: "do 3"). A breach that comes back more
+slowly than the grace still never confirmed: on 12/10 cheap_book KXSTATE51-29-CO bid_size
+rested 50,000 lots at 0.3c against its 40,000, a fresh order each time, at 17:27, 21:27 and
+23:27 ET (and 02:27 the next day), so each record cleared before the next sighting and
+nothing alerted. So a second path: the same key (rule, ticker, side) seen on
+--confirm-day-sightings runs in one ET day (default 3, env IMM_LIMITS_AUDIT_DAY_SIGHTINGS),
+however far apart, confirms on the run that reaches it and alerts with the sighting times.
+At most once a key an ET day: a key already confirmed that day, by either path, does not
+confirm by day again (an email that failed is retried on the next sighting). The count
+lives in state.json ("day_sightings": the ET day and each key's runs and times) and starts
+over at ET midnight; an exchange_closed warning never counts. Replayed on the day files
+12/06 00:40Z - 12/11 13:52Z (1,587 runs): 13 keys reached 3 sightings in an ET day, 11 of them
+confirmed by the live audit, and the path adds the other two -- side_off
+KXDPRESPRIMARY-28MD-KHAR ask on 12/09 (5 sightings 02:02-10:02 ET) and the KXSTATE51 rung on
+12/10. --confirm-day-sightings 0 is the old behaviour exactly.
+A run that can't finish its check (a read, a read still
 going at --deadline-secs, the check itself, or any crash: main() catches it) is a FAILED run,
 and so is a truncated read; failed runs in a row alert once at --blind-runs. Never silent: an alert whose email fails (nonzero exit) is not marked sent,
 so the next run sends it again.
@@ -146,6 +162,7 @@ errors); the daily review reads both. A prune never changes the run's exit code.
 usage:
   python imm_limits_audit.py run [--alert] [--text] [--status-dir D] [--out-dir D] [--json]
                                  [--keep-days N] [--write-grace-secs S]
+                                 [--confirm-day-sightings N]
   python imm_limits_audit.py status [--out-dir D]
   python imm_limits_audit.py prune [--dry-run] [--keep-days N] [--out-dir D]
 exit: 0 clean, 1 a confirmed breach open, 3 a failed run (a read, the check, a crash) or a
@@ -211,6 +228,8 @@ PRUNE_LAST = "prune_last.json"     # the last prune: deleted, kept, oldest kept,
 # entry fields that stamp a size write -- pvd_wave_tune.py writes each one only when it
 # changes sizes (test_imm_limits_audit pins them)
 WRITE_GRACE_S = 120.0
+DAY_SIGHTINGS = 3                   # CONFIRM BY DAY: sightings of one key in an ET day that confirm
+DAY_SIGHTING_TIMES = 12             # the sighting times kept per key (the last ones)
 EXCHANGE_STATUS_PATH = "/exchange/status"     # EXCHANGE CLOSED (incentive_mm.exchange_status_paused)
 WRITE_RACE_RULES = ("position_cap", "side_off", "waves_unwind")
 STAMP_DICTS = ("usd_cap", "pace_off", "tpause")      # "since", "released", "why"'s lead stamp
@@ -1213,6 +1232,45 @@ def advance(state: dict, breaches: List[dict], now_ts: float, confirm_runs: int,
     return confirmed, newly, cleared
 
 
+def et_day_hm(now_ts: float) -> Tuple[str, str]:
+    """(ET day, ET HH:MM) of a timestamp; a fixed UTC-5 where the tz database can't load."""
+    try:
+        from zoneinfo import ZoneInfo
+        t = datetime.fromtimestamp(now_ts, ZoneInfo("America/New_York"))
+    except Exception:  # noqa: BLE001 -- no tzdata: EST, an hour off in summer at worst
+        t = datetime.fromtimestamp(now_ts, timezone(timedelta(hours=-5)))
+    return t.date().isoformat(), t.strftime("%H:%M")
+
+
+def count_day_sightings(state: dict, breaches: List[dict], now_ts: float, need: int) -> List[str]:
+    """CONFIRM BY DAY: count this run's sighting of each breach key in its ET day (the count
+    starts over at ET midnight) and return, in order, the keys that have reached `need`
+    sightings today and have not confirmed today. Changes only state["day_sightings"]."""
+    day, hm = et_day_hm(now_ts)
+    ds = state.get("day_sightings")
+    if not isinstance(ds, dict) or ds.get("day") != day or not isinstance(ds.get("keys"), dict):
+        ds = {"day": day, "keys": {}}
+    due: List[str] = []
+    for b in breaches:
+        ent = ds["keys"].setdefault(b["key"], {"n": 0, "at": [], "confirmed": False})
+        ent["n"] = int(ent.get("n", 0)) + 1
+        ent["at"] = (list(ent.get("at") or []) + [hm])[-DAY_SIGHTING_TIMES:]
+        if need > 0 and ent["n"] >= need and not ent.get("confirmed"):
+            due.append(b["key"])
+    state["day_sightings"] = ds
+    return due
+
+
+def mark_day_confirmed(state: dict, keys: Iterable[str]) -> None:
+    """A key confirmed (and alerted, where the email went) today, by either path, does not
+    confirm by day again until ET midnight."""
+    ds = state.get("day_sightings")
+    if isinstance(ds, dict) and isinstance(ds.get("keys"), dict):
+        for key in keys:
+            if key in ds["keys"]:
+                ds["keys"][key]["confirmed"] = True
+
+
 def _count(rows: Iterable[dict]) -> Dict[str, int]:
     c: Dict[str, int] = defaultdict(int)
     for r in rows:
@@ -1230,17 +1288,23 @@ def alert_text(newly: List[dict], open_confirmed: List[dict]) -> Tuple[str, str,
     text = head
     for r in sorted(newly, key=lambda r: (-float(r.get("resting") or 0), r["ticker"]))[:10]:
         ln = f"\n{r['ticker']} {r['side']}: {r['rule']}, {float(r.get('resting') or 0):g} resting"
+        if r.get("confirm_path") == "day":
+            ln += f" (seen {r.get('day_n')}x today)"
         if len(text) + len(ln) > 880:
             break
         text += ln
     subject = head[:150]
     body = [head, "",
             "The independent limits audit (imm_limits_audit.py: read-only, outside the bot) saw "
-            "these on two runs in a row. Each line: the rule, what rests, the position, since when.", ""]
+            "these on two runs within an hour, or on several runs in one ET day however far apart "
+            "(CONFIRM BY DAY). Each line: the rule, what rests, the position, since when.", ""]
     for r in sorted(newly, key=lambda r: (r["rule"], r["ticker"], r["side"])):
         body.append(f"- {r['ticker']} [{r['side']}] {r['rule']}: {r['detail']} "
                     f"(first seen {iso_z(float(r['first_seen']))}, oldest order "
-                    f"{r.get('oldest') or '?'})")
+                    f"{r.get('oldest') or '?'})"
+                    + (f"; confirmed by day: seen {r.get('day_n')} times today, at "
+                       + ", ".join(r.get("day_at") or []) + " ET"
+                       if r.get("confirm_path") == "day" else ""))
     others = [r for r in open_confirmed if r["key"] not in {n['key'] for n in newly}]
     if others:
         body += ["", f"Still open from earlier alerts: {len(others)} ("
@@ -1322,6 +1386,21 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
         cleared = [c for c in cleared if c["key"] not in ck]
         confirmed = [dict(r, key=key) for key, r in state["open"].items()
                      if r.get("confirmed_at") and not r.get("missed")]
+    day_new: List[str] = []
+    if args.confirm_day_sightings > 0:
+        # CONFIRM BY DAY (R-261210-02): a key seen --confirm-day-sightings times in its ET day
+        # confirms, however far apart; `breaches` is after the closure split, so a warning never counts
+        for key in count_day_sightings(state, breaches, now_ts, args.confirm_day_sightings):
+            rec = state["open"].get(key)
+            if not rec or rec.get("confirmed_at") or rec.get("missed"):
+                continue
+            ent = state["day_sightings"]["keys"][key]
+            rec.update(confirmed_at=now_ts, confirm_path="day", day_n=ent["n"], day_at=list(ent["at"]))
+            newly.append(dict(rec, key=key))
+            day_new.append(key)
+        if day_new:
+            confirmed = [dict(r, key=key) for key, r in state["open"].items()
+                         if r.get("confirmed_at") and not r.get("missed")]
     in_grace = sum(1 for r in state["open"].values() if r.get("missed"))
     if truncated:       # checked, but only part of the book: persisting, it alerts as blind
         _count_failure(args, state, row, "read truncated: past the page cap, part of the book "
@@ -1343,7 +1422,10 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
                findings=breaches[:args.max_rows], warns=warns[:50], warn_count=len(warns),
                warn_rules=_count(warns), write_grace=args.write_grace_secs,
                exchange={"paused": None if paused is None else sorted(paused),
-                         "note": paused_note, "closed": len(closed)})
+                         "note": paused_note, "closed": len(closed)},
+               day_confirm=args.confirm_day_sightings, day_confirmed=day_new,
+               day_repeats=sum(1 for e in ((state.get("day_sightings") or {}).get("keys") or {}).values()
+                               if int(e.get("n", 0)) >= 2 and not e.get("confirmed")))
     alerted = 0
     if newly and args.alert:
         text, subject, body = alert_text(newly, confirmed)
@@ -1354,6 +1436,8 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
             else:
                 state["open"][r["key"]]["alerted_at"] = now_ts
         row["alert_rc"] = alerted
+    if not alerted:     # CONFIRM BY DAY fires once a key an ET day; a failed email retries
+        mark_day_confirmed(state, [r["key"] for r in newly])
     write_json_atomic(state_path, state)
     _append_row(od, now, row)
     try:            # the console is cosmetic: the row and the state are already written
@@ -1367,7 +1451,8 @@ def run(args: argparse.Namespace, get: Optional[Getter] = None,
                   + (" ; READ TRUNCATED" if truncated else "")
                   + (f" ; Kalshi {paused_note}" if paused else ""))
             print(f"  breaches {len(breaches)} {_count(breaches) or ''}; confirmed {len(confirmed)} "
-                  f"(new {len(newly)}); cleared {len(cleared)}; in grace {in_grace} "
+                  f"(new {len(newly)}" + (f", {len(day_new)} by day" if day_new else "")
+                  + f"); cleared {len(cleared)}; in grace {in_grace} "
                   f"(of {args.confirm_grace_runs} runs); warnings {len(warns)} "
                   f"{_count(warns) or ''}")
             print("  wave unwind at full size: "
@@ -1445,6 +1530,14 @@ def keep_days_default() -> int:
         return int(os.environ.get("IMM_LIMITS_AUDIT_KEEP_DAYS", KEEP_DAYS))
     except ValueError:
         return KEEP_DAYS
+
+
+def day_sightings_default() -> int:
+    """CONFIRM BY DAY's count: env IMM_LIMITS_AUDIT_DAY_SIGHTINGS, else DAY_SIGHTINGS; 0 is off."""
+    try:
+        return max(0, int(os.environ.get("IMM_LIMITS_AUDIT_DAY_SIGHTINGS", DAY_SIGHTINGS)))
+    except ValueError:
+        return DAY_SIGHTINGS
 
 
 def write_grace_default() -> float:
@@ -1677,6 +1770,10 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--confirm-grace-runs", type=int, default=12,
                            help="runs a breach not seen stays on file, so an intermittent one "
                                 "confirms on its second sighting (R-261209-03); 0 is the old way")
+            p.add_argument("--confirm-day-sightings", type=int, default=day_sightings_default(),
+                           help=f"CONFIRM BY DAY: sightings of one breach in an ET day that confirm it, "
+                                f"however far apart (default {DAY_SIGHTINGS}, env "
+                                f"IMM_LIMITS_AUDIT_DAY_SIGHTINGS; R-261210-02); 0 is off")
             p.add_argument("--tol", type=float, default=1.0, help="contracts of slack on every size check")
             p.add_argument("--blind-runs", type=int, default=6, help="failed runs in a row that alert")
             p.add_argument("--every-min", type=float, default=5.0, help="the schedule, for the blind alert's text")

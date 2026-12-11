@@ -950,6 +950,131 @@ SHARD2 = {"exchange_active": True, "trading_active": True, "exchange_index_statu
     {"exchange_index": i, "exchange_active": True, "trading_active": i != 2} for i in (0, 1, 2, 3)]}
 
 
+class TestConfirmByDay(unittest.TestCase):
+    """CONFIRM BY DAY (R-261210-02): a breach seen --confirm-day-sightings times in one ET day,
+    however far apart, confirms. The shape is 12/10's: cheap_book KXSTATE51-29-CO bid_size,
+    50,000 lots at 0.3c (about $150) against its 40,000 ($120), a fresh order at 17:27,
+    21:27 and 23:27 ET and 02:27 the next day, which the hour's grace never confirmed."""
+    FAR = "2027-06-01T00:00:00Z"
+    KEY = "cheap_book|KXSTATE51-29-CO|bid_size"
+    START = datetime(2026, 12, 10, 22, 27, tzinfo=timezone.utc)          # 17:27 ET
+
+    def setUp(self):
+        self.sd = tempfile.mkdtemp(dir=_TMP)
+        self.od = os.path.join(self.sd, "limits_audit")
+        with open(os.path.join(self.sd, A.PVD_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"stop": self.FAR, "markets": {}}, fh)
+        with open(os.path.join(self.sd, A.CHEAP_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"markets": {"KXSTATE51-29-CO": {"stop": self.FAR, "side": "yes", "px": 0.3,
+                                                       "size": 40000}}}, fh)
+        self.sent = []
+
+    def sender(self, text, subject, body, do_text):
+        self.sent.append((text, subject, body, do_text))
+        return 0
+
+    def at(self, hours):
+        return self.START + timedelta(hours=hours)
+
+    def replay(self, sightings, hours, *extra, sender=None, every_min=5):
+        """A run every `every_min` minutes for `hours` from START; the rung rests (a fresh
+        order each time) only on the runs at the sighting times. The runs' exit codes."""
+        k = FakeKalshi([], [])
+        rcs = []
+        for i in range(int(hours * 60 / every_min) + 1):
+            t = self.START + timedelta(minutes=every_min * i)
+            hit = any(abs((t - s).total_seconds()) < 1 for s in sightings)
+            k.orders = ([raw_order("KXSTATE51-29-CO", "bid", "0.0030", 50000, oid=f"o{i}")]
+                        if hit else [])
+            args = A.build_parser().parse_args(["run", "--status-dir", self.sd, "--alert", *extra])
+            rcs.append(A.run(args, get=k, now=t, sender=sender or self.sender))
+        return rcs
+
+    def state(self):
+        with open(os.path.join(self.od, "state.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def rows(self, day):
+        with open(os.path.join(self.od, f"audit_{day}.jsonl"), encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh]
+
+    def test_the_12_10_shape_confirms_once_at_the_third_sighting(self):
+        s = [self.at(0), self.at(4), self.at(6), self.at(9)]       # 17:27, 21:27, 23:27, 02:27 ET
+        rcs = self.replay(s, 9.7)
+        self.assertEqual(len(self.sent), 1)
+        text, subject, body, _ = self.sent[0]
+        self.assertIn("KXSTATE51-29-CO", text)
+        self.assertIn("(seen 3x today)", text)
+        self.assertIn("confirmed by day: seen 3 times today, at 17:27, 21:27, 23:27 ET", body)
+        i23 = 6 * 12                                                 # the 23:27 ET run
+        self.assertEqual(rcs[i23], 1)
+        self.assertEqual(rcs[i23 + 1], 0)                          # not seen now: in its grace
+        self.assertEqual(sum(1 for rc in rcs if rc == 1), 1)
+        row = [r for r in self.rows("2026-12-11") if r["ts"] == "2026-12-11T04:27:00Z"][0]
+        self.assertEqual((row["day_confirm"], row["day_confirmed"], row["new_confirmed"]),
+                         (3, [self.KEY], [self.KEY]))
+        # 02:27 ET is a new ET day: one sighting, nothing confirmed by day
+        ds = self.state()["day_sightings"]
+        self.assertEqual((ds["day"], ds["keys"][self.KEY]["n"], ds["keys"][self.KEY]["confirmed"]),
+                         ("2026-12-11", 1, False))
+
+    def test_off_is_the_old_behaviour(self):
+        s = [self.at(0), self.at(4), self.at(6), self.at(9)]
+        self.replay(s, 9.7, "--confirm-day-sightings", "0")
+        self.assertEqual(self.sent, [])                            # the gap the card named
+        self.assertNotIn("day_sightings", self.state())
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_DAY_SIGHTINGS": "0"}):
+            self.assertEqual(A.build_parser().parse_args(["run"]).confirm_day_sightings, 0)
+        with mock.patch.dict(os.environ, {"IMM_LIMITS_AUDIT_DAY_SIGHTINGS": "x"}):
+            self.assertEqual(A.build_parser().parse_args(["run"]).confirm_day_sightings, 3)
+
+    def test_two_sightings_do_not_confirm(self):
+        self.replay([self.at(0), self.at(4)], 6)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.state()["day_sightings"]["keys"][self.KEY]["n"], 2)
+
+    def test_once_a_key_an_et_day(self):
+        # sightings at 17:27, 19:27, 21:27 and 23:27 ET: the day path fires at 21:27 only
+        self.replay([self.at(0), self.at(2), self.at(4), self.at(6)], 6.5)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("at 17:27, 19:27, 21:27 ET", self.sent[0][2])
+
+    def test_confirmed_by_the_grace_path_does_not_confirm_by_day_again(self):
+        # 17:27 and 17:37 confirm on the two-run path; a third sighting at 21:27 is quiet
+        self.replay([self.at(0), self.at(1 / 6), self.at(4)], 5)
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("confirmed by day", self.sent[0][2])
+        self.assertTrue(self.state()["day_sightings"]["keys"][self.KEY]["confirmed"])
+
+    def test_a_failed_email_is_sent_again_on_the_next_sighting(self):
+        rcs_out = iter([1])
+
+        def flaky(text, subject, body, do_text):
+            self.sent.append((text, subject, body, do_text))
+            return next(rcs_out, 0)
+        self.replay([self.at(0), self.at(2), self.at(4), self.at(6)], 6.5, sender=flaky)
+        self.assertEqual(len(self.sent), 2)                        # 21:27 failed, 23:27 sent
+        self.assertIn("seen 3 times today", self.sent[0][2])
+        self.assertIn("seen 4 times today", self.sent[1][2])
+        self.assertTrue(self.state()["day_sightings"]["keys"][self.KEY]["confirmed"])
+
+    def test_the_count_starts_over_at_et_midnight(self):
+        st = {"open": {}}
+        b = [{"key": self.KEY}]
+        t = datetime(2026, 12, 11, 4, 0, tzinfo=timezone.utc).timestamp()     # 23:00 ET 12/10
+        self.assertEqual(A.count_day_sightings(st, b, t, 2), [])
+        self.assertEqual(A.count_day_sightings(st, b, t + 1800, 2), [self.KEY])
+        A.mark_day_confirmed(st, [self.KEY])
+        self.assertEqual(A.count_day_sightings(st, b, t + 2400, 2), [])          # once a day
+        self.assertEqual(A.count_day_sightings(st, b, t + 3660, 2), [])          # 00:01 ET 12/11
+        self.assertEqual((st["day_sightings"]["day"], st["day_sightings"]["keys"][self.KEY]["n"]),
+                         ("2026-12-11", 1))
+        self.assertEqual(A.count_day_sightings(st, b, t + 7200, 2), [self.KEY])
+        self.assertEqual(st["day_sightings"]["keys"][self.KEY]["at"], ["00:01", "01:00"])
+        self.assertEqual(A.et_day_hm(datetime(2026, 7, 1, 3, 30, tzinfo=timezone.utc).timestamp()),
+                         ("2026-06-30", "23:30"))                              # EDT
+
+
 class FakeKalshiX(FakeKalshi):
     """FakeKalshi with GET /exchange/status: `status` is returned, or raised if an exception."""
 
