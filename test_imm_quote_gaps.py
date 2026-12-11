@@ -133,8 +133,15 @@ class TestFallbackMirror(unittest.TestCase):
         imm._fallback_file_state.update(mtime=None, events={})
         self.bot = _Bot()
         self.bot.resolver = self._Resolver()
-        # the off file is looked up at most every OFF_FILE_TTL_S: every call here
-        for p in (mock.patch.object(imm, "OFF_FILE_TTL_S", 0.0),
+        # The rule is armed here, never inherited (2026-12-11): test_incentive_mm
+        # turns it off for its own fixtures when it is IMPORTED, and
+        # `python -m unittest` imports every module it is given before any test
+        # runs, so in one process with it (either order) these two ran with the
+        # rule off and failed, while each passed alone. Its own
+        # TestFallbackCutoffs arms the rule the same way.
+        # The off file is looked up at most every OFF_FILE_TTL_S: every call here.
+        for p in (mock.patch.object(imm, "FALLBACK_CUTOFF_RULE", True),
+                  mock.patch.object(imm, "OFF_FILE_TTL_S", 0.0),
                   mock.patch.object(imm, "_off_files", {})):
             p.start()
             self.addCleanup(p.stop)
