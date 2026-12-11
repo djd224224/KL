@@ -17138,7 +17138,7 @@ class TestDroughtFamily(unittest.TestCase):
                   "DROUGHT_SIZE_MULT"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS)
         self.assertEqual((imm.DROUGHT_TTL_MIN, imm.DROUGHT_TOL_CENTS, imm.DROUGHT_CUTOFF_DAYS,
-                          imm.DROUGHT_REFRESH_SECS, imm.DROUGHT_SIZE_MULT), (90, 10, 14.0, 900, 2.0))
+                          imm.DROUGHT_REFRESH_SECS, imm.DROUGHT_SIZE_MULT), (90, 10, 14.0, 900, 3.0))
         import imm_risk_controls
         self.assertIn("drought_fair", imm_risk_controls.GATE_GUARDS)
         import inspect
@@ -17158,19 +17158,26 @@ class TestDroughtFamily(unittest.TestCase):
                          ["drought (drought_fair.json)"])
         ov = imm.SERIES_OVERRIDES["KXDROUGHTURBAN"]
         self.assertEqual((ov.safe_join, ov.price_min_cents, ov.price_max_cents, ov.size_mult),
-                         (True, 1, 99, 2.0))                # x2 + the tails (Jack 2026-12-10)
-        self.assertEqual(imm.applied_mention_mult("KXDROUGHTURBAN"), 2.0)
-        # x2 ON what it rested: the yield size mode still stacks (2026-12-10 live, 45
-        # -> 60 = x1.33 when the family multiplier took it out of the yield mode)
-        self.assertTrue(imm.yield_size_eligible("KXDROUGHTURBAN"))
-        with mock.patch.object(imm, "DROUGHT_FAMILY", False):
-            self.assertFalse(imm.yield_size_eligible("KXDROUGHTURBAN"))
+                         (True, 1, 99, 3.0))                # flat x3 + the tails (Jack 2026-12-10)
+        self.assertEqual(imm.applied_mention_mult("KXDROUGHTURBAN"), 3.0)
+        # flat: no yield size mode on top (a0f1ff4's stacking rested 90 on 15 of 41)
+        self.assertFalse(imm.yield_size_eligible("KXDROUGHTURBAN"))
+        # ...and the hour multipliers still ride it: 90 a side in an evening x1.5 hour
+        # and 180 in an overnight x3 one, on the live 20-contract rung
+        with mock.patch.object(imm, "LEVELS", [(0, 20)]), \
+                mock.patch.object(imm, "hour_size_mult", lambda s, n: 1.5):
+            self.assertEqual(imm.hour_scaled_levels("KXDROUGHTURBAN", datetime.now(timezone.utc)),
+                             [(0, 90)])
+        with mock.patch.object(imm, "LEVELS", [(0, 20)]), \
+                mock.patch.object(imm, "hour_size_mult", lambda s, n: 3.0):
+            self.assertEqual(imm.hour_scaled_levels("KXDROUGHTURBAN", datetime.now(timezone.utc)),
+                             [(0, 180)])
         self.assertTrue(imm.SERIES_OVERRIDES["KXDROUGHTNV"].safe_join)
         # an override set elsewhere first keeps its own fields and gains the family's
         imm.SERIES_OVERRIDES["KXDROUGHTKS"] = imm.SeriesOverride(cutoff_from_close_min=7)
         self.assertTrue(A(self.L))
         ov = imm.SERIES_OVERRIDES["KXDROUGHTKS"]
-        self.assertEqual((ov.cutoff_from_close_min, ov.safe_join, ov.size_mult), (7, True, 2.0))
+        self.assertEqual((ov.cutoff_from_close_min, ov.safe_join, ov.size_mult), (7, True, 3.0))
         for t in ("KXDROUGHTURBAN-X", "KXDROUGHTURBAN-01JUN27-31AUG27-D2-SATX"):
             self.assertFalse(A(t), t)                       # the probe; a market not priced
 
