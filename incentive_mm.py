@@ -18170,8 +18170,13 @@ def yield_size_eligible(series: str) -> bool:
     ov = SERIES_OVERRIDES.get(series)
     if ov and (ov.levels or ov.max_position is not None or ov.quote_all):
         return False
-    if applied_mention_mult(series) != 1.0 or election_series(series) \
-            or sports_ladder_league(series):
+    if (applied_mention_mult(series) != 1.0
+            and not globals().get("drought_series", lambda s_: False)(series)) \
+            or election_series(series) or sports_ladder_league(series):
+        # (the drought family's x2 is "double size" ON what it rested -- the yield
+        # mode's x1.5 included: Jack 2026-12-10 "double size on drought", when
+        # every drought market rested 45 = 30 x1.5; as a family multiplier alone
+        # it left the yield mode and rested 60)
         return False
     if "MENTION" in series:
         return True        # a mention is none of the families below (KXWCMENTION)
@@ -24039,8 +24044,8 @@ def cpi_far_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[
 # markets: the highest USDM category anywhere in a state or a USDM urban area
 # over a window of a few months, a ladder of "exactly D0..D4 / None" or "reaches
 # Dk or worse" -- joins on its NAME (ADMISSION_PATHS "drought"), safe-join, at
-# DROUGHT_SIZE_MULT (x2) the bot's normal size, DROUGHT_PRICE_MIN-_MAX (1-99c: the
-# tails too), while
+# DROUGHT_SIZE_MULT (x2) the size it would rest (the yield size mode stacks on it:
+# yield_size_eligible), DROUGHT_PRICE_MIN-_MAX (1-99c: the tails too), while
 # drought_fair.py prices the MARKET in DROUGHT_FILE under DROUGHT_TTL_MIN old
 # (drought_priced): unpriced, it is not admitted -- its quotes are cancelled and a
 # position rides. The bot's own thread "drought-fair" runs

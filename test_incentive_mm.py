@@ -17160,6 +17160,11 @@ class TestDroughtFamily(unittest.TestCase):
         self.assertEqual((ov.safe_join, ov.price_min_cents, ov.price_max_cents, ov.size_mult),
                          (True, 1, 99, 2.0))                # x2 + the tails (Jack 2026-12-10)
         self.assertEqual(imm.applied_mention_mult("KXDROUGHTURBAN"), 2.0)
+        # x2 ON what it rested: the yield size mode still stacks (2026-12-10 live, 45
+        # -> 60 = x1.33 when the family multiplier took it out of the yield mode)
+        self.assertTrue(imm.yield_size_eligible("KXDROUGHTURBAN"))
+        with mock.patch.object(imm, "DROUGHT_FAMILY", False):
+            self.assertFalse(imm.yield_size_eligible("KXDROUGHTURBAN"))
         self.assertTrue(imm.SERIES_OVERRIDES["KXDROUGHTNV"].safe_join)
         # an override set elsewhere first keeps its own fields and gains the family's
         imm.SERIES_OVERRIDES["KXDROUGHTKS"] = imm.SeriesOverride(cutoff_from_close_min=7)
