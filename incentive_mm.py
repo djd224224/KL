@@ -18570,19 +18570,21 @@ UNWIND_WAVES_EXEMPT_NEW = os.environ.get("IMM_UNWIND_WAVES_EXEMPT_NEW", "1") != 
 # Without the switch file none of this applies. IMM_UNWIND_WAVES_HELD=0 = a
 # newer wave rides as before (both sides, positions included).
 UNWIND_WAVES_HELD = os.environ.get("IMM_UNWIND_WAVES_HELD", "1") != "0"
-# ...FROM 100 CONTRACTS (Jack 2026-11-28: "if <100 contracts, can quote normally
-# dont need to go into unwind mode", on the 2028 relight's dashboard): a newer
-# wave's market goes into that unwind only once the bot holds
-# WAVE_UNWIND_MIN_CONTRACTS (100) or more there. Under that it quotes both sides
-# like a flat one; the close clamp still bounds its reducing side, and a fill
-# that takes the position to 100+ puts it on the unwind from the next cycle. On
-# 11/29 ~01:30Z that put 15 live markets back on both sides (7 Democratic
-# primary, 4 president-by-state, 3 FX after-events strikes, Jeffries' 0.89 lot).
+# ...FROM 300 CONTRACTS (Jack 2026-11-28: "if <100 contracts, can quote normally
+# dont need to go into unwind mode", on the 2028 relight's dashboard; raised
+# to 300 on 2026-12-11: "Yes, raise to 300", when 12 of the 2028 wave's 86
+# unwinding markets held 117-234): a newer wave's market goes into that unwind
+# only once the bot holds WAVE_UNWIND_MIN_CONTRACTS (300) or more there. Under
+# that it quotes both sides like a flat one; the close clamp still bounds its
+# reducing side, and a fill that takes the position to 300+ puts it on the
+# unwind from the next cycle. On 11/29 ~01:30Z the 100 line put 15 live markets
+# back on both sides (7 Democratic primary, 4 president-by-state, 3 FX
+# after-events strikes, Jeffries' 0.89 lot).
 # Unchanged at any size: a held market the selection left out
 # (_wave_unwind_manage closes it), a market past its stop or off its wave
 # (pvd_entry None), and the waves listed before the switch.
 # IMM_WAVE_UNWIND_MIN_CONTRACTS=1 = the 11/11 rule (any position unwinds).
-WAVE_UNWIND_MIN_CONTRACTS = max(1.0, _env_float("IMM_WAVE_UNWIND_MIN_CONTRACTS", 100.0))
+WAVE_UNWIND_MIN_CONTRACTS = max(1.0, _env_float("IMM_WAVE_UNWIND_MIN_CONTRACTS", 300.0))
 # ...NOT AT BREAKEVEN, NEVER BAITED (Jack 2026-11-12: "unwind, doesnt have to
 # be at breakeven but dont lead", then "and make sure unwind positions also dont
 # get baited"): a wave's closing order is no longer held at the bot's average
@@ -20162,7 +20164,7 @@ _CONFIG_CODE_KNOBS = (
     "PVD_OFF_USUAL_MODE", "PVD_OFF_USUAL_C", "PVD_OFF_USUAL_FRAC", "PVD_OFF_USUAL_HOURS", "PVD_CLOSE_CLAMP_MODE", "PVD_ZERO_OFF", "PVD_CLOSE_CLAMP_C", "UNWIND_WAVES_EXEMPT_NEW",
     "PVD_CLOSE_FRAC",             # the close's reach <= 40% of its cost at the usual price (2026-11-28)
     "UNWIND_WAVES_HELD",          # a newer wave's held markets unwind (2026-11-11)
-    "WAVE_UNWIND_MIN_CONTRACTS",  # ...from 100 contracts held (2026-11-28)
+    "WAVE_UNWIND_MIN_CONTRACTS",  # ...from 300 contracts held (100 2026-11-28, 300 2026-12-11)
     "UNWIND_WAVES_AT_COST",       # the waves' unwind at the close clamp's bound, not cost (2026-11-12)
     "PVD_SUBCENT_REF_MODE", "PVD_SUBCENT_TICK",   # a listed side at its sub-cent reference (2026-12-08)
     "PRICE_GRID_SNAP",            # every rung on its market's own price grid (2026-12-08)
@@ -51325,7 +51327,7 @@ class IncentiveMarketMaker:
         market (or a held one off the list, _wave_unwind) whose wave existed
         when the switch appeared -- or, since 2026-11-11 (UNWIND_WAVES_HELD),
         a newer wave's market while the bot holds its own position there, of
-        WAVE_UNWIND_MIN_CONTRACTS+ since 2026-11-28?"""
+        WAVE_UNWIND_MIN_CONTRACTS+ since 2026-11-28 (300 since 2026-12-11)?"""
         if t in self._wave_unwind:
             return True
         e = wave_entry(t)
@@ -51333,7 +51335,7 @@ class IncentiveMarketMaker:
             return False
         if not self._wave_after_switch(e):
             return True
-        # HELD MARKETS ONLY: a newer wave's market unwinds while it holds 100+
+        # HELD MARKETS ONLY: a newer wave's market unwinds while it holds 300+
         # (WAVE_UNWIND_MIN_CONTRACTS), quotes while flat or under that
         return UNWIND_WAVES_HELD and \
             abs(self.pnl.pos.get(t, 0.0)) >= WAVE_UNWIND_MIN_CONTRACTS
@@ -61922,7 +61924,7 @@ class IncentiveMarketMaker:
                "file appeared; a wave added after it quotes as usual"
                + ("; held markets only (2026-11-11): a newer wave's market unwinds "
                   f"while the bot holds {WAVE_UNWIND_MIN_CONTRACTS:g}+ contracts there "
-                  "(2026-11-28), and quotes both sides while flat or under that"
+                  "(2026-11-28; 300 since 2026-12-11), and quotes both sides while flat or under that"
                   if UNWIND_WAVES_HELD else
                   ", positions included (IMM_UNWIND_WAVES_HELD=0)")
                if UNWIND_WAVES_EXEMPT_NEW else
