@@ -19105,7 +19105,7 @@ def cash_fit_desired(desired: list, resting: List[dict], order_ages: Dict[str, f
 
 
 # MARKET $ CAP (Jack 2026-12-10: "$5k per market (not just market side) like
-# KXRPRESPRIMARY-28GA-TMAS"). At 23:53Z 12/10 the 2028 wave wanted one bid of
+# KXRPRESPRIMARY-28GA-TMAS", then "Yes, $2,500"). At 23:53Z 12/10 the 2028 wave wanted one bid of
 # 189,476 contracts at 5.2c on Massie in Georgia ($9,853); only shard 0's cash
 # cut it, to $8,412 (the shard cash fit), and $6,668 rested at 23:58Z. Nothing
 # capped the dollars one market risks: the contract caps scale with the family
@@ -19127,9 +19127,10 @@ def cash_fit_desired(desired: list, resting: List[dict], order_ages: Dict[str, f
 # markets at their peak and ~$0/day of the bot's ~$2.2k/day estimate; $2,500
 # ~$1.5/day; $2,000 ~$13; $1,500 ~$68; $1,000 ~$184 (MODELLED, share linear in
 # size). In 30 days of fills no market filled more than $720 in an hour.
+# Built at $5,000; Jack picked $2,500 from that curve the same evening.
 # IMM_MARKET_USD_CAP=0 turns it off. Orders the cycle does not build (a comp
 # hedge leg, a rain take) are sized by their own caps, as before.
-MARKET_USD_CAP = max(0.0, _env_float("IMM_MARKET_USD_CAP", 5000.0))
+MARKET_USD_CAP = max(0.0, _env_float("IMM_MARKET_USD_CAP", 2500.0))
 MARKET_USD_CAP_FILL = 0.95
 
 

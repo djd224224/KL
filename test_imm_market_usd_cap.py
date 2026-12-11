@@ -1,5 +1,5 @@
 """Tests for the MARKET $ CAP (incentive_mm IMM_MARKET_USD_CAP, Jack 2026-12-10: "$5k per
-market (not just market side) like KXRPRESPRIMARY-28GA-TMAS"): every market's orders
+market (not just market side) like KXRPRESPRIMARY-28GA-TMAS", then "Yes, $2,500"): every market's orders
 together -- both sides, every rung and pad -- add at most MARKET_USD_CAP dollars (a bid's
 YES price, an ask's 100 - YES, per contract); the contracts that close the bot's own
 position are free; a market over it is cut by one fraction to 95% of the cap, and the diff
@@ -40,8 +40,8 @@ class Client:
 
 
 class TestTheCut(unittest.TestCase):
-    def test_the_default_is_5000_dollars(self):
-        self.assertEqual(imm.MARKET_USD_CAP, 5000.0)
+    def test_the_default_is_2500_dollars(self):
+        self.assertEqual(imm.MARKET_USD_CAP, 2500.0)
         self.assertEqual(imm.MARKET_USD_CAP_FILL, 0.95)
 
     def test_zero_is_off(self):
@@ -212,9 +212,9 @@ class TestTheCycle(unittest.TestCase):
         now = time.time()
         out = self.bot._market_usd_cap(qs, now)
         self.assertEqual(out[0], qs[0])
-        self.assertEqual(out[1].count, int(200000 * 5000 / 10000 * 0.95))
+        self.assertEqual(out[1].count, int(200000 * 2500 / 10000 * 0.95))
         lines = [m for m in self.logs if "market $ cap:" in m]
-        self.assertTrue(any(T in m and "would add $10,000 -> $4,750" in m for m in lines), lines)
+        self.assertTrue(any(T in m and "would add $10,000 -> $2,375" in m for m in lines), lines)
         n = len(lines)
         self.bot._market_usd_cap(qs, now + 1)          # same want: no new line, no summary yet
         self.assertEqual(len([m for m in self.logs if "market $ cap:" in m]), n)
