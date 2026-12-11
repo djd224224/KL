@@ -136,8 +136,40 @@ class FilesTests(unittest.TestCase):
         self.assertIn("## 5b. Program capture speed", md)
         self.assertIn("| Fam KXGO | 1 | 0% | 7 h | 7 h |", md)
         self.assertIn("KXGOLDEVENT (Fam KXGO): 1 periods, median 7 h", md)
+        self.assertIn("1 start time(s) with a cost, 100% from", md)
+        self.assertIn(": ONE-OFF", md)
+        self.assertIn("The largest start day, 2026-11-22 (ET), carried $0 of it (100%); without it $0.00/day", md)
         self.assertIn("Never earned on: 1 periods, listed pool $5", md)
         self.assertIn("MODELLED", md)
+
+    def test_one_start_time_is_named_a_one_off_and_the_book_line_nets_it_out(self):
+        h0 = int(self.end // 3600) - 200
+        P, H = [], {}
+        for i in range(10):                                   # a batch of 10 at h0, each 6 h late
+            t = f"KXWAVE-1-T{i}"
+            P.append({"t": t, "s": h0 * 3600, "e": (h0 + 48) * 3600, "pool": 1.0, "first": True})
+            H[t] = {h0 + 6 + k: 0.24 for k in range(24)}
+        for j in range(4):                                    # four small 1 h lags, a day apart
+            t = f"KXSLOW-{j}-T1"
+            s = (h0 + 24 * (j + 1)) * 3600
+            P.append({"t": t, "s": s, "e": s + 48 * 3600, "pool": 1.0, "first": True})
+            H[t] = {int(s // 3600) + 1 + k: 0.24 for k in range(24)}
+        out = cp.summarize(cp.measure(P, H, self.end, lambda t: t.split("-")[0]), DAY)
+        ser = {x["series"]: x for x in out["series"]}
+        self.assertEqual((ser["KXWAVE"]["starts"], ser["KXWAVE"]["top_share"]), (1, 1.0))
+        self.assertEqual((ser["KXSLOW"]["starts"], ser["KXSLOW"]["top_share"]), (4, 0.25))
+        c = out["captured"]
+        self.assertAlmostEqual(c["top_day_cost"], 10 * 6 * 0.24, places=2)
+        self.assertAlmostEqual(c["without_top_day"], round(4 * 0.24 / 28, 2), places=2)
+        lines = []
+        cp.render(out, lines.append)
+        md = "\n".join(lines)
+        wave = next(x for x in lines if x.startswith("- KXWAVE"))
+        slow = next(x for x in lines if x.startswith("- KXSLOW"))
+        self.assertTrue(wave.endswith(": ONE-OFF"), wave)
+        self.assertNotIn("ONE-OFF", slow)
+        self.assertIn("4 start time(s) with a cost, 25% from", slow)
+        self.assertIn("| KXWAVE | 10 | 0% | 6 h | 6 h | $14 | $0.51 | 1 | 100% (", md)
 
     def test_missing_files_say_so(self):
         out = cp.run(DAY, self.d, fam)

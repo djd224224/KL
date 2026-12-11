@@ -26,6 +26,14 @@ A lag can be a rule, not a leak: a fair gate waiting for its fair, the crypto
 near-spot holdout, a wave that lists at its relight pass, a release pause, the
 06:45 enroller. Read why before calling it a leak.
 
+ONE START TIME IS A ONE-OFF (12/10). A program batch starts hundreds of markets in
+one minute, so one bad start time fills a series' whole cost. The first read put
+$77/day on the lag, 58% of it from the 11/13 18:01Z batch: the after-events and
+crypto waves' first weekend, their fairs built by hand that night; every batch of
+theirs since was quoted in its first hour. So each series and family says how many
+start times its cost came from and the share of the largest, and the book line says
+the largest start day's share and the cost without it.
+
 Both files are read one top-level entry at a time (iter_top): reward_programs.json
 is ~90 MB and the box runs the bot beside the review; a whole json.load of both
 would hold about a gigabyte. IMM_REVIEW_CAPTURE=0 turns the section off.
@@ -169,12 +177,24 @@ def _q(xs: List[float], q: float) -> Optional[float]:
     return xs[min(len(xs) - 1, int(q * len(xs)))]
 
 
+def _utc(ts: float, fmt: str) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime(fmt)
+
+
 def _stats(rows: List[dict], days: float) -> dict:
     L = [r["lag"] for r in rows]
     cost = sum(r["cost"] for r in rows)
+    # the cost by start time (UTC hour): "starts" of them carried a cost, "top_start" the largest
+    by: Dict[int, float] = defaultdict(float)
+    for r in rows:
+        by[int(r["s"] // 3600)] += r["cost"]
+    top = max(by.items(), key=lambda kv: kv[1]) if by else None
     return {"n": len(rows), "same_hour": sum(1 for x in L if x == 0),
             "median_h": statistics.median(L) if L else None, "p90_h": _q(L, 0.9),
-            "max_h": max(L) if L else None, "cost": round(cost, 2), "cost_day": round(cost / days, 2)}
+            "max_h": max(L) if L else None, "cost": round(cost, 2), "cost_day": round(cost / days, 2),
+            "starts": sum(1 for v in by.values() if v > 0),
+            "top_start": _utc(top[0] * 3600, "%Y-%m-%d %H:00Z") if top and top[1] > 0 else None,
+            "top_share": round(top[1] / cost, 3) if top and cost > 0 else None}
 
 
 def summarize(rows: List[dict], day: date, days: int = WINDOW_DAYS) -> dict:
@@ -188,6 +208,16 @@ def summarize(rows: List[dict], day: date, days: int = WINDOW_DAYS) -> dict:
            "renewal": _stats([r for r in cap if not r["first"]], days),
            "day": _stats([r for r in cap if r["s"] >= d0], 1.0)}
     out["day"]["never"] = sum(1 for r in never if r["s"] >= d0)
+    # the largest start day (ET) and the window without it
+    byday: Dict[str, float] = defaultdict(float)
+    for r in cap:
+        byday[datetime.fromtimestamp(r["s"], ET).date().isoformat()] += r["cost"]
+    c = out["captured"]
+    if byday and c["cost"] > 0:
+        d_top, v_top = max(byday.items(), key=lambda kv: kv[1])
+        c["top_day"] = d_top
+        c["top_day_cost"] = round(v_top, 2)
+        c["without_top_day"] = round(max(0.0, sum(r["cost"] for r in cap) - v_top) / days, 2)
     fam: Dict[str, List[dict]] = defaultdict(list)
     ser: Dict[str, List[dict]] = defaultdict(list)
     for r in cap:
@@ -252,6 +282,10 @@ def render(cp: dict, a: Callable[[str], None]) -> None:
       f"{c['same_hour']:,} ({_pct(c['same_hour'], c['n'])}), median lag {_h(c.get('median_h'))}, p90 "
       f"{_h(c.get('p90_h'))}. The lag cost about ${c['cost']:,.0f} over the window, ${c['cost_day']:,.2f}/day "
       "(MODELLED).")
+    if c.get("top_day"):
+        a(f"- The largest start day, {c['top_day']} (ET), carried ${c['top_day_cost']:,.0f} of it "
+          f"({_pct(c['top_day_cost'], c['cost'])}); without it ${c['without_top_day']:,.2f}/day. A cost from one start "
+          "time is a one-off (a wave's launch night, an outage), not a leak: read the start-time columns first.")
     for k, lab in (("first", "A market's first period"), ("renewal", "A renewal")):
         x = cp.get(k) or {}
         if x.get("n"):
@@ -262,17 +296,23 @@ def render(cp: dict, a: Callable[[str], None]) -> None:
       f"cost ${d.get('cost', 0):,.2f}; {d.get('never', 0):,} not earned on yet (counted once a day old).")
     fams = cp.get("families") or []
     if fams:
-        a("| Family | Periods earned on | Same hour | Median lag | p90 lag | Lag cost (window) | $/day |")
-        a("|---|---:|---:|---:|---:|---:|---:|")
+        a("| Family | Periods earned on | Same hour | Median lag | p90 lag | Lag cost (window) | $/day | "
+          "Start times with a cost | Largest one's share |")
+        a("|---|---:|---:|---:|---:|---:|---:|---:|---|")
         for f in fams:
             a(f"| {f['family']} | {f['n']:,} | {_pct(f['same_hour'], f['n'])} | {_h(f.get('median_h'))} | "
-              f"{_h(f.get('p90_h'))} | ${f['cost']:,.0f} | ${f['cost_day']:,.2f} |")
+              f"{_h(f.get('p90_h'))} | ${f['cost']:,.0f} | ${f['cost_day']:,.2f} | {f.get('starts', 0)} | "
+              + (f"{_pct(f['top_share'], 1)} ({f['top_start']})" if f.get("top_share") is not None else "-") + " |")
     ser = cp.get("series") or []
     if ser:
         a(f"The {len(ser)} series whose lag cost most (MODELLED):")
         for s in ser:
+            one = s.get("starts") == 1 or (s.get("top_share") or 0) >= 0.8
             a(f"- {s['series']} ({s['family']}): {s['n']:,} periods, median {_h(s.get('median_h'))}, max "
-              f"{_h(s.get('max_h'))}, cost ${s['cost']:,.0f} (${s['cost_day']:,.2f}/day)")
+              f"{_h(s.get('max_h'))}, cost ${s['cost']:,.0f} (${s['cost_day']:,.2f}/day); "
+              f"{s.get('starts', 0)} start time(s) with a cost, "
+              + (f"{_pct(s['top_share'], 1)} from {s['top_start']}" if s.get("top_share") is not None else "none")
+              + (": ONE-OFF" if one else ""))
     nv = cp.get("never") or {}
     if nv.get("n"):
         a(f"- Never earned on: {nv['n']:,} periods, listed pool ${nv['pool']:,.0f} over their periods (the whole "
