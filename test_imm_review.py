@@ -1284,7 +1284,7 @@ class CollectAndSendTests(Base):
             self.assertIn(part, md, f)
         with open(os.path.join(sd, "index.md"), encoding="utf-8") as fh:
             index = fh.read()
-        self.assertIn("| 6e | 6e. Risk daemon (shadow) |", index)
+        self.assertIn("| 6e | 6e. Risk daemon (warnings) |", index)
         self.assertIn("| head | Head |", index)
         # the CLI's reader: from evidence.json, in pack order, by number or by words
         with open(os.path.join(d, "evidence.json"), encoding="utf-8") as fh:
@@ -3291,6 +3291,58 @@ class RiskDaemonTests(Base):
             out.append(r)
         return out
 
+    def test_a_day_with_the_emails_live_says_what_was_sent_failed_and_off(self):
+        """12/11: the emails go out (mode "warn"); the day's lines carry "email"."""
+        e = rv.et_bounds(DAY)[1]
+        now = e + 4.5 * 3600
+        rows = []
+        for i, hm in enumerate(("18:00", "18:05", "18:10", "18:15", "18:20")):
+            t0 = _ts(DAY, 18, 5 * i)
+            r = {"t": t0, "et": hm, "mode": "shadow" if i == 0 else "warn", "key": "ok",
+                 "limits": self.limits(), "would": [], "rss_mb": 60.0, "read_s": 4.0}
+            if i == 1:
+                r["would"] = ["7_group_stress: WARN email (rain:2026-12)"]
+                r["email"] = {"subject": "RISK DAEMON WARN: 7. Group stress: 1.14x its $1,500 cap", "items": 1,
+                              "retried": 0, "sent": False, "rc": 1, "why": "SMTP down", "queued": 1}
+            if i == 2:
+                r["email"] = {"subject": "RISK DAEMON WARN: 7. Group stress: 1.14x its $1,500 cap", "items": 1,
+                              "retried": 1, "sent": True}
+            if i == 3:
+                r["limits"] = self.limits(**{"6_event_resting": {"value": 120000.0, "state": "trip"}})
+                r["would"] = ["6_event_resting: TRIP email: event KXBTCX's resting orders over the trip line"]
+                r["email"] = {"subject": "RISK DAEMON TRIP: 6. Resting per event: KXBTCX $120,000", "items": 1,
+                              "retried": 0, "sent": True}
+            if i == 4:
+                r["email"] = {"off": "run-logs/risk/DISABLE", "items": 1}
+            rows.append(r)
+        rows.append({"t": now - 120, "mode": "warn", "key": "ok", "limits": self.limits(), "would": []})
+        self.risk_lines(f"shadow_{DAY.isoformat()}.jsonl", rows[:-1])
+        self.risk_lines(f"shadow_{(DAY + timedelta(days=1)).isoformat()}.jsonl", rows[-1:])
+        rd = rv.sec_risk_daemon(DAY, now=now)
+        self.assertEqual(rd["live_from"], _ts(DAY, 18, 5))
+        self.assertEqual({k: rd["emails"][k] for k in ("sent", "sent_items", "failed", "off", "why", "off_why")},
+                         {"sent": 2, "sent_items": 2, "failed": 1, "off": 1, "why": {"SMTP down": 1},
+                          "off_why": {"run-logs/risk/DISABLE": 1}})
+        fl = {f["fingerprint"]: f for f in rv.risk_daemon_flags(DAY, rd, {})}
+        w = fl["incident:risk-daemon-would-act-2026-11-24"]
+        self.assertIn("The risk daemon sent 1 TRIP warning email(s) on the day (6_event_resting)", w["title"])
+        self.assertIn("It never cancels or halts: warnings only (Jack 12/11). For each TRIP decide: a real risk",
+                      w["detail"])
+        f = fl["ops:risk-daemon-email-failed-2026-11-24"]
+        self.assertEqual((f["severity"], f["title"]),
+                         ("P2", "The risk daemon could not send its warning email on 1 read(s)"))
+        L = []
+        rv._ev_risk_daemon({"risk_daemon": rd}, L.append)
+        md = "\n".join(L)
+        for s_ in ("## 6e. Risk daemon (risk_daemon.py, task \"KL risk-daemon\": WARNING EMAILS, every 5 min)",
+                   "live from 11-24 18:05 ET",
+                   "Emails in the day: 2 sent (2 item(s)), 1 failed (SMTP down x1), 1 off "
+                   "(run-logs/risk/DISABLE x1).",
+                   "- sent 18:15 ET: RISK DAEMON TRIP: 6. Resting per event: KXBTCX $120,000",
+                   "**TRIP emails sent (1):**", "WARN emails sent: 1"):
+            self.assertIn(s_, md)
+        self.assertNotIn("In shadow it sends nothing", md)
+
     def test_not_live(self):
         rd = rv.sec_risk_daemon(DAY)
         self.assertEqual(rd, {"live": False})
@@ -3427,7 +3479,7 @@ class RiskDaemonTests(Base):
         L = []
         rv._ev_risk_daemon({"risk_daemon": rd}, L.append)
         self.assertIn("**TRIP emails:** none", "\n".join(L))
-        self.assertIn(("6e. Risk daemon (shadow)", rv._ev_risk_daemon), rv.EV_SECTIONS)
+        self.assertIn(("6e. Risk daemon (warnings)", rv._ev_risk_daemon), rv.EV_SECTIONS)
 
 class PayoutFloorTests(Base):
     """Section 6f: the payout-floor watch (payout_floor_watch.py; Jack 2026-12-10: Kalshi's $1.00

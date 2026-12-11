@@ -1,4 +1,4 @@
-"""risk_daemon.py -- the independent risk daemon: WARNINGS ONLY, in shadow (north star, risk workstream).
+"""risk_daemon.py -- the independent risk daemon: WARNINGS ONLY, by email (north star, risk workstream).
 
 WHY. Every hard limit today lives inside the process it limits: a wedged, crashed or wrong
 bot has nothing outside it to watch it, and Kalshi's 30-minute order expiry is the only
@@ -14,21 +14,36 @@ is an alert, and the daemon never cancels, never writes a HALT file and never pl
 or sizes anything. The code holds no order call at all (test_risk_daemon checks the source
 for one, and that no limit's action names a cancel or a HALT).
 
-WHAT THIS IS. R2: the shadow week. It READS, measures every limit and logs the warnings it
-WOULD send. The emails themselves are not built yet: sending them is the next step, on Jack's
-yes.
+THE EMAILS (Jack 2026-12-11: "Yes, build now", ahead of the shadow week's end). Every read logs
+its "would" items and EMAILS them, one email per read with something new, to the alert inbox
+(send_alert_email.py, run as a subprocess with ALERT_EMAIL_TO = ALERT_EMAIL_FROM, as the limits
+audit sends; no address is in the code), with an alert_html page. What mails:
+    WARN   a limit, or one key of it (a name, an event, a group), newly over its WARN line: a
+           fresh crossing, at most once per ET day per key. A key that stays over does not mail
+           again day after day (the rain December group, over since 11/28); it mails again after
+           a read back under. A blind read changes nothing.
+    TRIP   a confirmed trip: once per ET day per limit and key, while it lasts.
+    alert  limit 8, the venue: trading off or 3 failed reads in 2 min OUTSIDE Kalshi's published
+           hours (GET /exchange/schedule, read every 6 h, the bot's published_closure copied):
+           the Thursday 03:00-05:00 ET closure reads "closed", never an alert. At most every 6 h.
+    BLIND  3 reads in a row with a blind limit (or failed): at most every 6 h.
+A failed send keeps its items in the state's outbox and retries them with the next read (for
+6 h). OFF SWITCH: a file run-logs/risk/DISABLE, or RISK_DAEMON_EMAIL=0 (process or user env):
+the items are logged as "email": {"off": ...} and dropped. Each line carries "email": what it
+sent (subject, items), failed (why, queued) or off. Under the test sandbox the sender refuses.
 
     python risk_daemon.py --once     one read: one shadow line, a summary on stdout
     python risk_daemon.py            a read every --interval s (300), forever; a limit at
                                      its TRIP line is re-read --confirm s (60) later
     options: --imm-dir DIR --risk-dir DIR --interval S --confirm S --quiet
 
-OUTPUT. run-logs/risk/shadow_<ET day>.jsonl: one JSON line per read, with each limit's
+OUTPUT. run-logs/risk/shadow_<ET day>.jsonl (the name kept from the shadow week): one JSON line per read, with each limit's
 value, its state and the action it would take:
     ok            under the WARN line
-    warn          at or over WARN ("would": a WARN email, the first time that ET day)
+    warn          at or over WARN ("would": a WARN email on a fresh crossing, once per ET day)
     trip_pending  at or over TRIP once: a trip needs two consecutive reads >= 30 s apart
     trip          confirmed ("would": a TRIP email, the first time that ET day per key)
+    closed        limit 8 inside Kalshi's published closure (no alert)
     alert         limit 8's state (alert only)
     blind         its data was missing, stale or unread: it never trips on missing data;
                   3 reads in a row with a blind limit -> "would": RISK DAEMON BLIND email
@@ -86,9 +101,9 @@ same tickers. The one KL import is kalshi_reads, lazily, and only with the daemo
 ACCOUNT B (Jack's personal account, the mirror) is not read: the daemon would touch only
 bot-owned orders there, B's limits are still PROPOSED, and it needs a key on B (memo
 sections 5 and 9). THE TASK: "KL risk-daemon", register_risk_daemon.ps1 (Jack's yes 12/09): at
-logon + a 15-minute watchdog, pythonw --quiet. NOT IN THIS BUILD: the outside heartbeat ping
-and the warning emails; every "would" above is logged, never sent. The 04:30 review reads the
-log (section 6e).
+logon + a 15-minute watchdog, pythonw --quiet. NOT IN THIS BUILD: the outside heartbeat ping.
+The 04:30 review reads the log (section 6e). The daemon's files: the line file, its state and
+email_last.html (the last email's page), all in run-logs/risk.
 
 RAM. Light by design (the box is RAM-tight): the book is ~3-5k orders, a read parses ~2 MB of
 sink, imm_state.json is sliced for its two position members instead of parsed whole. Each
@@ -100,6 +115,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -114,11 +130,23 @@ RISK_DIR = os.path.join(RUN_LOGS, "risk")
 ET = ZoneInfo("America/New_York")
 CT = ZoneInfo("America/Chicago")
 ACCOUNT = "a"
-MODE = "shadow"                          # R2: the warnings are logged, not sent
+MODE = "warn"                            # emails its warnings (12/11); "shadow" before
 # Jack 2026-12-11: "risk daemon shouldnt cancel everything automatically. just warnings"
-AUTHORITY = "warnings only (Jack 2026-12-11): never cancels, never HALTs, no order call; " \
-            "shadow: the warnings are logged, not sent"
+AUTHORITY = "warnings only (Jack 2026-12-11): emails WARN / TRIP / alert / BLIND to the alert inbox; " \
+            "never cancels, never HALTs, no order call"
 TRIP_EMAIL = "TRIP email"
+# THE EMAILS (Jack 2026-12-11, "Yes, build now")
+EMAIL_OFF_ENV = "RISK_DAEMON_EMAIL"      # "0" = no emails; so does the file run-logs/risk/DISABLE
+SEND_SCRIPT = "send_alert_email.py"      # SUBJECT BODY [HTML_FILE]; ALERT_EMAIL_FROM / _PASSWORD
+EMAIL_HTML_FILE = "email_last.html"      # the last email's page, beside the state
+SEND_TIMEOUT_S = 60.0
+OUTBOX_MAX = 40                          # unsent items kept for the next read's retry
+OUTBOX_KEEP_S = 6 * 3600.0               # ... for at most this long
+REPEAT_ALERT_S = 6 * 3600.0              # a venue alert or a BLIND email at most this often
+SCHEDULE_PATH = "/exchange/schedule"     # Kalshi's published hours (limit 8's closure)
+SCHEDULE_TTL_S = 6 * 3600.0
+SCHEDULE_RETRY_S = 900.0
+CLOSURE_GRACE_S = 600.0                  # trading off this soon after a published closure ends
 
 # the daemon's own Kalshi key on account A: env var NAMES only (memo section 9, ask 1)
 KEY_ID_ENV = "RISK_DAEMON_A_KALSHI_API_KEY_ID"
@@ -1110,6 +1138,58 @@ def level_of(value: Optional[float], warn: Optional[float], trip: Optional[float
     return "ok"
 
 
+_WEEKDAY_NAMES = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _iso_epoch(s) -> float:
+    return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+
+
+def published_closure(schedule, ts: float) -> Optional[Tuple[float, float]]:
+    """incentive_mm.published_closure, copied (zoneinfo for pytz; test_risk_daemon compares the
+    two): the closure of Kalshi's published schedule (GET /exchange/schedule) covering `ts`:
+    (start, end) epoch seconds of a maintenance window, or of a gap in that day's standard hours
+    (ET clock; a close at or before its open, "00:00", is midnight). None when the schedule has
+    the exchange open at `ts`. Raises ValueError when the schedule cannot be read."""
+    try:
+        sch = (schedule or {}).get("schedule") or schedule or {}
+        for w in sch.get("maintenance_windows") or []:
+            a, b = _iso_epoch(w["start_datetime"]), _iso_epoch(w["end_datetime"])
+            if a <= ts < b:
+                return a, b
+        hours = [h for h in sch.get("standard_hours") or []
+                 if _iso_epoch(h["start_time"]) <= ts < _iso_epoch(h["end_time"])]
+        if not hours:
+            raise ValueError("no standard hours cover this time")
+
+        def sessions(d) -> List[Tuple[float, float]]:
+            out = []
+            base = datetime(d.year, d.month, d.day)
+            for sess in hours[0].get(_WEEKDAY_NAMES[d.weekday()]) or []:
+                oh, om = str(sess["open_time"]).split(":")[:2]
+                ch, cm = str(sess["close_time"]).split(":")[:2]
+                o, c = int(oh) * 60 + int(om), int(ch) * 60 + int(cm)
+                if c <= o:
+                    c += 24 * 60
+                out.append(((base + timedelta(minutes=o)).replace(tzinfo=ET).timestamp(),
+                            (base + timedelta(minutes=c)).replace(tzinfo=ET).timestamp()))
+            return out
+
+        day = datetime.fromtimestamp(ts, ET).date()
+        today = sessions(day)
+        if any(a <= ts < b for a, b in today):
+            return None
+        start = max([b for _a, b in today if b <= ts],
+                    default=datetime(day.year, day.month, day.day, tzinfo=ET).timestamp())
+        for k in range(8):
+            nxt = sorted(a for a, _b in (today if k == 0 else sessions(day + timedelta(days=k))) if a > ts)
+            if nxt:
+                return start, nxt[0]
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError) as e:
+        raise ValueError(f"schedule unreadable: {e}") from None
+    raise ValueError("schedule unreadable: no open session within a week")
+
+
 def roll_of(now: float) -> Tuple[str, float]:
     """(the 5am-CT trading day's id, its start as epoch): the bot's daily roll."""
     ct = datetime.fromtimestamp(now, CT)
@@ -1146,10 +1226,12 @@ class Daemon:
 
     def __init__(self, imm_dir: str = IMM_DIR, risk_dir: str = RISK_DIR,
                  getter: Optional[Getter] = None, key_status: str = "none",
-                 clock: Callable[[], float] = time.time, sleep=time.sleep):
+                 clock: Callable[[], float] = time.time, sleep=time.sleep,
+                 sender: Optional[Callable[[str, str, Optional[str]], Tuple[int, str]]] = None):
         self.imm_dir, self.risk_dir = imm_dir, risk_dir
         self.get, self.key_status = getter, key_status
         self.clock, self.sleep = clock, sleep
+        self.sender = sender or (lambda subj, body, html: send_email(subj, body, html, self.risk_dir))
         self.keys = make_keys()
         self.state = self._load_state()
         self.book = Book.from_state(self.state.get("book") or {}, self.keys)
@@ -1247,6 +1329,8 @@ class Daemon:
             imm_st = {"error": f"{type(e).__name__}: {e}"[:160]}
         # 3. Kalshi
         k = read_kalshi(self.get, now) if self.get else None
+        if self.get:
+            self._read_schedule(now)
         fails = [t for t in st.get("kalshi_fail_ts") or [] if t >= now - 600]
         if k:
             fails += [now] * len(k["errors"])
@@ -1510,6 +1594,37 @@ class Daemon:
         return out
 
     # -- limit 8 --
+    # -- Kalshi's published hours (limit 8) --
+    def _read_schedule(self, now: float) -> None:
+        """GET /exchange/schedule every SCHEDULE_TTL_S (a failure retried after SCHEDULE_RETRY_S);
+        the last good one stays in the state."""
+        sc = self.state.get("schedule") or {}
+        if now - float(sc.get("at") or 0) < SCHEDULE_TTL_S or now - float(sc.get("tried") or 0) < SCHEDULE_RETRY_S:
+            return
+        sc["tried"] = now
+        try:
+            js = self.get(SCHEDULE_PATH, {}) or {}
+            published_closure(js, now)                    # raises if it cannot be read
+            sc.update({"at": now, "js": js, "error": None})
+        except Exception as e:  # noqa: BLE001 -- the schedule refines limit 8, never fails a read
+            sc["error"] = f"{type(e).__name__}: {e}"[:160]
+        self.state["schedule"] = sc
+
+    def _closure(self, now: float) -> Optional[Tuple[float, float]]:
+        """The published closure covering now, or one that ended under CLOSURE_GRACE_S ago."""
+        js = (self.state.get("schedule") or {}).get("js")
+        if not js:
+            return None
+        try:
+            c = published_closure(js, now)
+            if c is None:
+                c = published_closure(js, now - CLOSURE_GRACE_S)
+                if c is not None and now >= c[1] + CLOSURE_GRACE_S:
+                    c = None
+            return c
+        except ValueError:
+            return None
+
     def _m8(self, k, now) -> dict:
         L = LIMITS["8_venue"]
         out: Dict[str, Any] = {"value": None}
@@ -1521,6 +1636,13 @@ class Daemon:
         if "ok" in ex and isinstance(ex["ok"], dict) and "trading_active" in ex["ok"]:
             trading = bool(ex["ok"].get("trading_active")) and ex["ok"].get("exchange_active") is not False
         out.update({"trading_active": trading, "failed_reads_2m": len(recent)})
+        off = trading is False or len(recent) >= L["failed_reads"]
+        cl = self._closure(now) if off else None
+        if cl is not None:
+            what = "trading off" if trading is False else f"{len(recent)} failed reads in 2 min"
+            return {**out, "value": f"closed: {what} in Kalshi's published closure to "
+                                    f"{datetime.fromtimestamp(cl[1], ET).strftime('%a %H:%M')} ET",
+                    "state": "closed", "closure": [round(cl[0]), round(cl[1])]}
         if trading is False:
             return {**out, "value": "trading off", "state": "alert"}
         if len(recent) >= L["failed_reads"]:
@@ -1578,9 +1700,17 @@ class Daemon:
                     del tripped[kk]
             elif pending:
                 m["would"] = "re-read to confirm (a trip needs 2 consecutive reads >= 30 s apart)"
-            # a WARN email, once per ET day per limit and key
+            # a WARN email on a FRESH crossing (the key was not over on the last read), at most
+            # once per ET day per key: a key that stays over mails once, not every day. The
+            # first read on this rule counts what already mailed today as over.
             warned = ls.setdefault("warned", {})
-            fresh = [kk for kk in (warn_keys or []) if warned.get(kk) != et_day]
+            prev_over = set(ls["over"]) if "over" in ls else {kk for kk, d_ in warned.items() if d_ == et_day}
+            if m.get("state") in ("blind", "no_key"):
+                over_now = set(prev_over)                 # a blind read changes nothing
+            else:
+                over_now = set(warn_keys or []) | set(trip_keys or [])
+            ls["over"] = sorted(over_now)
+            fresh = [kk for kk in (warn_keys or []) if kk not in prev_over and warned.get(kk) != et_day]
             for kk in fresh:
                 warned[kk] = et_day
             if fresh and not confirmed:
@@ -1590,16 +1720,55 @@ class Daemon:
             for kk in [kk for kk, d in warned.items() if d != et_day]:
                 del warned[kk]
             if m.get("state") == "alert":
-                if ls.get("last") != "alert":
+                if ls.get("last") != "alert" and now - float(ls.get("alert_at") or 0) >= REPEAT_ALERT_S:
+                    ls["alert_at"] = now
                     m["would"] = "alert (venue)"
                     would.append(f"{name}: alert ({m.get('value')})")
             ls["last"] = m.get("state")
         streak = int(self.state.get("blind_streak") or 0)
         streak = streak + 1 if any_blind else 0
         self.state["blind_streak"] = streak
-        if streak == BLIND_ALERT_READS:
+        if streak == BLIND_ALERT_READS and self.blind_due(now):
             would.append("RISK DAEMON BLIND email (3 reads in a row with a blind limit)")
         return would
+
+    def blind_due(self, now: float) -> bool:
+        """A BLIND email at most every REPEAT_ALERT_S (a flapping read mails once)."""
+        if now - float(self.state.get("blind_mail_at") or 0) < REPEAT_ALERT_S:
+            return False
+        self.state["blind_mail_at"] = now
+        return True
+
+    # -- the emails --
+    def mail(self, line: dict) -> Optional[dict]:
+        """Email this read's new items, with any the last failed send left in the outbox. One
+        email per read; nothing new and nothing queued -> None."""
+        now = float(line.get("t") or self.clock())
+        box = [x for x in self.state.get("outbox") or [] if now - float(x.get("at") or 0) <= OUTBOX_KEEP_S]
+        expired = len(self.state.get("outbox") or []) - len(box)
+        todo = box + email_items(line)
+        if not todo:
+            self.state["outbox"] = []
+            return {"expired": expired} if expired else None
+        off = email_off(self.risk_dir)
+        if off:
+            self.state["outbox"] = []
+            return {"off": off, "items": len(todo)}
+        subject, body, html = render_email(todo, line)
+        try:
+            rc, msg = self.sender(subject, body, html)
+        except Exception as e:  # noqa: BLE001 -- a failed send is queued, never a crash
+            rc, msg = 1, f"{type(e).__name__}: {e}"
+        out: Dict[str, Any] = {"subject": subject, "items": len(todo), "retried": len(box)}
+        if expired:
+            out["expired"] = expired
+        if rc == 0:
+            self.state["outbox"] = []
+            out["sent"] = True
+        else:
+            self.state["outbox"] = todo[-OUTBOX_MAX:]
+            out.update({"sent": False, "rc": rc, "why": str(msg)[:200], "queued": len(self.state["outbox"])})
+        return out
 
     def _action(self, name: str, key: str, m: dict, d: Optional[str]) -> str:
         """The TRIP email's subject: what crossed which line. A warning, never an order."""
@@ -1613,6 +1782,184 @@ class Daemon:
         if name == "7_group_stress":
             return f"{TRIP_EMAIL}: group {key} over 2x its cap (the side that loses if {d or 'it moves'})"
         return f"{TRIP_EMAIL} (read {m.get('value')})"
+
+
+# ---------------------------------------------------------------------------------------
+# THE EMAILS: items from a line, the text and page, the sender
+# ---------------------------------------------------------------------------------------
+_LABELS = {"1_account_drop": "1. Account drop since the 5am-CT roll", "2_resting_ratio": "2. Resting / account",
+           "3_fill_burst_5m": "3. Maker fills in 5 min", "4_dead_bot": "4. Dead bot (heartbeat age)",
+           "5_name_bids": "5. YES bids per name", "6_event_resting": "6. Resting per event",
+           "7_group_stress": "7. Group stress", "8_venue": "8. Venue"}
+_KIND_RANK = {"TRIP": 0, "ALERT": 1, "BLIND": 2, "WARN": 3}
+
+
+def _usd(v) -> str:
+    try:
+        return f"${float(v):,.0f}"
+    except (TypeError, ValueError):
+        return "n/a"
+
+
+def read_str(name: str, m: dict) -> str:
+    """A limit's read as Jack reads it."""
+    v = m.get("value")
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return "n/a" if v is None else str(v)
+    if name.startswith("1_"):
+        return (f"down {_usd(v)}" if v > 0 else f"up {_usd(-v)}") + " since the 5am-CT roll"
+    if name.startswith("2_"):
+        return f"{v:.2f}x: {_usd(m.get('resting_usd'))} resting on a {_usd(m.get('account_usd'))} account"
+    if name.startswith("3_"):
+        return f"{_usd(v)} of maker fills in 5 min"
+    if name.startswith("4_"):
+        return f"heartbeat {v / 60.0:.1f} min old, {m.get('orders_resting')} IMM orders resting"
+    if name.startswith("7_"):
+        try:
+            xc = f"{float(m.get('x_cap')):.2f}x"
+        except (TypeError, ValueError):
+            xc = "?x"
+        return f"{xc} its {_usd(m.get('cap'))} cap ({m.get('key')}: a {_usd(v)} loss on its shock)"
+    over = [o for o in m.get("over") or [] if isinstance(o, (list, tuple)) and len(o) > 1]
+    if over:
+        return "; ".join(f"{o[0]} {_usd(o[1])}" for o in over[:4]) + (f" (+{len(over) - 4})" if len(over) > 4 else "")
+    return f"{_usd(v)} ({m.get('key')})"
+
+
+def lines_str(name: str) -> str:
+    L = LIMITS.get(name) or {}
+    if name.startswith("7_"):
+        return f"warn {L.get('warn_x_cap')}x / trip {L.get('trip_x_cap')}x its cap"
+    if name.startswith("8_"):
+        return "alert"
+
+    def f(x):
+        if x is None:
+            return "-"
+        if name.startswith("2_"):
+            return f"{x:g}x"
+        if name.startswith("4_"):
+            return f"{x / 60.0:.0f} min"
+        return _usd(x)
+    out = f"warn {f(L.get('warn'))} / trip {f(L.get('trip'))}"
+    for kk, (w, t) in (L.get("by_key") or {}).items():
+        out += f"; {kk}: {f(w)} / {f(t)}"
+    return out
+
+
+def email_items(line: dict) -> List[dict]:
+    """The line's "would" items as email rows: kind, limit, what, the read, the lines."""
+    t = float(line.get("t") or 0)
+    lim = line.get("limits") or {}
+    out: List[dict] = []
+    for w in line.get("would") or []:
+        w = str(w)
+        if w.startswith("RISK DAEMON BLIND"):
+            err = line.get("error")
+            out.append({"at": t, "kind": "BLIND", "limit": "-", "what": w,
+                        "read": f"the read failed: {err}" if err else "a limit read blind",
+                        "lines": "3 reads in a row"})
+            continue
+        name, _, txt = w.partition(": ")
+        kind = ("TRIP" if txt.startswith(TRIP_EMAIL) else "WARN" if txt.startswith("WARN email")
+                else "ALERT" if txt.startswith("alert") else "NOTE")
+        m = lim.get(name) or {}
+        out.append({"at": t, "kind": kind, "limit": name, "what": txt, "read": read_str(name, m),
+                    "lines": lines_str(name)})
+    return out
+
+
+def render_email(items: List[dict], line: dict) -> Tuple[str, str, Optional[str]]:
+    """(subject, text body, HTML page or None). The page is alert_html's; a page that fails to
+    build leaves the text alone."""
+    items = sorted(items, key=lambda x: (_KIND_RANK.get(x.get("kind"), 9), float(x.get("at") or 0)))
+    top = items[0]
+    lab = _LABELS.get(top.get("limit"), top.get("limit"))
+    subject = f"RISK DAEMON {top.get('kind')}: {lab}: {top.get('read')}"[:150]
+    if len(items) > 1:
+        subject += f" (+{len(items) - 1} more)"
+    et = line.get("et") or ""
+    body = [f"The risk daemon (warnings only: it never cancels or halts anything; Jack 2026-12-11), "
+            f"read {et} ET:", ""]
+    for x in items:
+        when = datetime.fromtimestamp(float(x.get("at") or 0), ET).strftime("%H:%M") if x.get("at") else "?"
+        body.append(f"- {x.get('kind')} {_LABELS.get(x.get('limit'), x.get('limit'))} ({when} ET): "
+                    f"{x.get('read')}. Lines: {x.get('lines')}. {x.get('what')}")
+    body += ["", "Nothing was cancelled or changed. What to check: the bot's dashboard and its own halts; "
+             "the 04:30 review (section 6e) has the day.",
+             "WARN mails on a fresh crossing (once a day per key at most); TRIP once a day per key while it lasts.",
+             "Stop these emails: create run-logs/risk/DISABLE, or set RISK_DAEMON_EMAIL=0.",
+             "Every read: run-logs/risk/shadow_<ET day>.jsonl."]
+    html = None
+    try:
+        import alert_html as A
+        tone = {"TRIP": "bad", "ALERT": "bad", "BLIND": "amber", "WARN": "amber"}.get(top.get("kind"), "ink")
+        rows = [[A.pill(x.get("kind") or "", {"TRIP": "bad", "ALERT": "bad"}.get(x.get("kind"), "amber")),
+                 A.esc(_LABELS.get(x.get("limit"), x.get("limit"))), A.esc(x.get("read")),
+                 A.esc(x.get("lines")), A.small(A.esc(x.get("what")))] for x in items]
+        html = A.page(
+            A.headline(A.esc(f"Risk daemon {top.get('kind')}: {lab}"), tone,
+                       A.esc(f"read {et} ET; warnings only, nothing was cancelled or changed")),
+            A.table(["", "Limit", "Read", "Lines", "Detail"], rows),
+            A.note("WARN mails on a fresh crossing (once a day per key at most); TRIP once a day per key "
+                   "while it lasts. Stop these emails: create " + A.code("run-logs/risk/DISABLE") + " or set "
+                   + A.code("RISK_DAEMON_EMAIL=0") + ". Every read: " + A.code("run-logs/risk/shadow_<ET day>.jsonl")
+                   + "; the 04:30 review's section 6e has the day."))
+    except Exception:  # noqa: BLE001 -- the text goes out whatever the page did
+        html = None
+    return subject, "\n".join(body), html
+
+
+def email_off(risk_dir: str) -> Optional[str]:
+    """Why the emails are off (the DISABLE file, RISK_DAEMON_EMAIL=0 in the process or the user
+    env), or None."""
+    if os.path.exists(os.path.join(risk_dir, "DISABLE")):
+        return "run-logs/risk/DISABLE"
+    v = os.environ.get(EMAIL_OFF_ENV)
+    if v is None:
+        v = user_env(EMAIL_OFF_ENV)
+    if str(v or "").strip() == "0":
+        return f"{EMAIL_OFF_ENV}=0"
+    return None
+
+
+def _python() -> str:
+    """python.exe beside pythonw.exe (the task runs pythonw, which has no console)."""
+    exe = sys.executable or "python"
+    if os.path.basename(exe).lower() == "pythonw.exe":
+        alt = os.path.join(os.path.dirname(exe), "python.exe")
+        if os.path.exists(alt):
+            return alt
+    return exe
+
+
+def send_email(subject: str, body: str, html: Optional[str], risk_dir: str = RISK_DIR) -> Tuple[int, str]:
+    """send_alert_email.py as a subprocess, to the sending Gmail's own inbox (ALERT_EMAIL_TO =
+    ALERT_EMAIL_FROM, as the limits audit sends): (exit code, its output). The credentials come
+    from the process env, else the user env; never logged. Refused under the test sandbox."""
+    sb = sys.modules.get("imm_test_sandbox")
+    if sb is not None and getattr(sb, "installed", lambda: False)():
+        return 3, "refused: the test sandbox is up (no test sends email)"
+    frm = os.environ.get("ALERT_EMAIL_FROM") or user_env("ALERT_EMAIL_FROM") or ""
+    pw = os.environ.get("ALERT_EMAIL_PASSWORD") or user_env("ALERT_EMAIL_PASSWORD") or ""
+    if not frm or not pw:
+        return 2, "ALERT_EMAIL_FROM / ALERT_EMAIL_PASSWORD not set"
+    args = [_python(), os.path.join(HERE, SEND_SCRIPT), subject, body]
+    if html:
+        path = os.path.join(risk_dir, EMAIL_HTML_FILE)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        args.append(path)
+    env = dict(os.environ, ALERT_EMAIL_FROM=frm, ALERT_EMAIL_PASSWORD=pw, ALERT_EMAIL_TO=frm)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, env=env, timeout=SEND_TIMEOUT_S,
+                           creationflags=flags, cwd=HERE)
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {SEND_TIMEOUT_S:.0f} s"
+    except OSError as e:
+        return 1, f"{type(e).__name__}: {e}"[:200]
+    return p.returncode, (p.stdout or p.stderr or "").strip()[:200]
 
 
 def _rss_mb() -> Optional[float]:
@@ -1644,6 +1991,8 @@ def summary(line: dict) -> str:
         out.append(f"  {name:<16} {m.get('state'):<13} {vs}{extra}"
                    + (f"  -> would: {m['would']}" if m.get("would") else ""))
     out.append("  would: " + ("; ".join(line["would"]) if line["would"] else "nothing"))
+    if line.get("email"):
+        out.append(f"  email: {line['email']}")
     return "\n".join(out)
 
 
@@ -1671,8 +2020,12 @@ def run_once(d: Daemon) -> dict:
                 "account": ACCOUNT, "key": d.key_status, "error": f"{type(e).__name__}: {e}"[:300],
                 "limits": {}, "would": []}
         d.state["blind_streak"] = int(d.state.get("blind_streak") or 0) + 1
-        if d.state["blind_streak"] == BLIND_ALERT_READS:
+        if d.state["blind_streak"] == BLIND_ALERT_READS and d.blind_due(now):
             line["would"] = ["RISK DAEMON BLIND email (3 reads in a row failed)"]
+    try:
+        line["email"] = d.mail(line)
+    except Exception as e:  # noqa: BLE001 -- the line is written whatever the email did
+        line["email"] = {"sent": False, "why": f"{type(e).__name__}: {e}"[:200]}
     d.write_line(line)
     d.save_state()
     return line
