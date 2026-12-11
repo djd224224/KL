@@ -2921,6 +2921,31 @@ def day_by_bot(pf, imm_events, rewards_part, d_perps, subs_pnl):
     return [(b, round(sum(v for _, v in parts[b]), 2), parts[b]) for b in BOTS]
 
 
+# The bots besides the IMM by event (Jack 2026-12-11: "allow me to see what
+# events are driving 'Other'"): the IMM dashboard's Net by bot table opens
+# each one's trading line into its events. The IMM's events are the
+# dashboard itself.
+BOT_EVENTS_BOTS = ("Crypto", "Weather", "Other")
+BOT_EVENTS_KEEP = 30                # biggest events kept per bot and day
+
+
+def bot_events(rows, imm_events, keep=BOT_EVENTS_KEEP):
+    """{bot: {"n": events, "top": [[event, $, note], ...]}} for
+    BOT_EVENTS_BOTS: each one's trading line in day_by_bot, by event (pf's
+    rows, sent to a bot by bot_of_event), the `keep` biggest by size; the
+    line less their sum is the smaller ones. None without the IMM's book."""
+    if imm_events is None:
+        return None
+    out = {b: [] for b in BOT_EVENTS_BOTS}
+    for r in rows:
+        b = bot_of_event(r["event"], imm_events)
+        if b in out:
+            out[b].append([r["event"], round(_f(r["day"]), 2), r.get("note") or ""])
+    for v in out.values():
+        v.sort(key=lambda x: (-abs(x[1]), x[0]))
+    return {b: {"n": len(v), "top": v[:keep]} for b, v in out.items()}
+
+
 # Kalshi's reward batch usually lands before the 7am read (~10:15Z); a day
 # with no credits at all most likely means it came late (10/22, after the
 # Thursday 03:00-05:00 ET maintenance: +$0.00 at 7am, ~+$745 by 13:02 ET)
@@ -2936,8 +2961,9 @@ def day_split(pf, imm_events=None) -> dict:
     email)"). Every figure is None on a first run. d_day is the day (the
     account's move less deposits and withdrawals); parts [(label, $)] split
     the primary's move (d_ek); pricing is its valuation line (px_lbl);
-    by_bot is day_by_bot's, with imm_events and the replay; late says no
-    reward credits came in at all; app_value is the Kalshi app's figure."""
+    by_bot is day_by_bot's, with imm_events and the replay, and bot_evs
+    bot_events' beside it; late says no reward credits came in at all;
+    app_value is the Kalshi app's figure."""
     first = pf["first_run"]
     prior = pf["prior"] or {}
     # Account value on Kalshi's own valuation (cash + their portfolio_value)
@@ -3019,14 +3045,17 @@ def day_split(pf, imm_events=None) -> dict:
         d_equity - (transfers or 0.0) - ((moves or 0.0) if d_subs is None else 0.0), 2)
     # the day by bot: the rows by bot plus each bot's own lines; Kalshi's
     # pricing vs mid closes it to the day change
-    by_bot = None
+    by_bot = bot_evs = None
     if BY_BOT_ENABLED and rewards is not None and parts:
         by_bot = day_by_bot(pf, imm_events, parts[1], d_perps, subs_pnl)
+        if by_bot is not None:
+            bot_evs = bot_events(pf["rows"], imm_events)
     return {"d_ek": d_ek, "d_perps": d_perps, "d_subs": d_subs, "moves": moves,
             "subs_pnl": subs_pnl, "d_equity": d_equity, "app_value": app_value,
             "at": at, "trade_lbl": trade_lbl, "px_lbl": px_lbl, "trading": trading,
             "transfers": transfers, "ntc": ntc, "collat_d": collat_d,
             "rewards": rewards, "parts": parts, "d_day": d_day, "by_bot": by_bot,
+            "bot_evs": bot_evs,
             "pricing": dict(parts or []).get(px_lbl),
             "late": rewards is not None and abs(rewards) < 1.0}
 
@@ -3089,7 +3118,7 @@ def account_summary(pf, split) -> dict:
     """The IMM dashboard's account card, JSON-ready: the account value and
     its parts, the Kalshi app's figure, total profit, and day_split's day by
     bot over pf's window (since / until: the prior snapshot's time and this
-    read's). The dashboard makes one live each build; each morning's email
+    read's), with evs = the bots besides the IMM by event (bot_events). The dashboard makes one live each build; each morning's email
     keeps its own (record_day_by_bot)."""
     prior = pf.get("prior") or {}
     return {"since": _utc_ts(prior.get("created_utc")),
@@ -3101,6 +3130,7 @@ def account_summary(pf, split) -> dict:
             "unpaid": (pf.get("unpaid") or {}).get("total"),
             "day": split["d_day"], "basis": split["at"],
             "bots": [[b, tot, [[k, v] for k, v in ps]] for b, tot, ps in split["by_bot"] or []],
+            "evs": split.get("bot_evs"),
             "resid": split["pricing"], "resid_lbl": split["px_lbl"],
             "transfers": split["transfers"], "moves": split["moves"],
             "late": split["late"], "ladder": account_ladder(pf)}

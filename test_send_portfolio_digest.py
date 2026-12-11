@@ -2121,12 +2121,44 @@ class AccountCardTests(unittest.TestCase):
         self.assertAlmostEqual(sum(b[1] for b in a["bots"]) + a["resid"], a["day"], places=6)
         self.assertEqual(a["bots"][1], ["Crypto", 16.0, [["trading", 20.0], ["perpetuals", -4.0]]])
 
+    def test_the_bots_besides_the_imm_come_by_event(self):
+        """Jack 2026-12-11: "allow me to see what events are driving
+        'Other'": each bot's trading line opens into its events, biggest
+        first, and they add up to it."""
+        p = self._pf()
+        p["rows"] += [_row("KXCHESSWORLDCHAMPION-CHESS26", value_d=-519.47),
+                      _row("KXINXPOS-26DEC31H1900", realized=-9.0, note="settled no"),
+                      _row("KXHIGHCHI-26OCT22", realized=0.5)]
+        a = pf.account_summary(p, pf.day_split(p, DayByBotTests.IMM))
+        self.assertEqual(json.loads(json.dumps(a)), a)
+        ev = a["evs"]
+        self.assertEqual(sorted(ev), ["Crypto", "Other", "Weather"])      # no IMM
+        self.assertEqual(ev["Other"], {"n": 3, "top": [
+            ["KXCHESSWORLDCHAMPION-CHESS26", -519.47, ""],
+            ["KXINXPOS-26DEC31H1900", -9.0, "settled no"],
+            ["KXNBAMENTION-26OCT22LAL", 5.0, ""]]})
+        self.assertEqual(ev["Weather"]["top"], [["KXHIGHNY-26OCT22", -30.0, ""],
+                                                ["KXHIGHCHI-26OCT22", 0.5, ""]])
+        for b, _tot, parts in a["bots"]:
+            if b in ev:
+                self.assertAlmostEqual(sum(x[1] for x in ev[b]["top"]), dict(parts)["trading"],
+                                       places=6, msg=b)
+
+    def test_only_the_biggest_events_are_kept(self):
+        rows = [_row(f"KXNBAMENTION-26OCT22X{i}", realized=float(i)) for i in range(1, 6)]
+        got = pf.bot_events(rows, DayByBotTests.IMM, keep=2)
+        self.assertEqual(got["Other"], {"n": 5, "top": [["KXNBAMENTION-26OCT22X5", 5.0, ""],
+                                                        ["KXNBAMENTION-26OCT22X4", 4.0, ""]]})
+        self.assertEqual(got["Crypto"], {"n": 0, "top": []})
+        self.assertIsNone(pf.bot_events(rows, None))          # no IMM book: no split by bot
+
     def test_a_first_run_has_no_day(self):
         p = self._pf()
         p["first_run"], p["prior"] = True, None
         a = pf.account_summary(p, pf.day_split(p, DayByBotTests.IMM))
         self.assertIsNone(a["day"])
         self.assertEqual(a["bots"], [])
+        self.assertIsNone(a["evs"])
         self.assertIsNone(a["since"])
 
     def test_the_store_keeps_the_newest_mornings(self):

@@ -356,8 +356,9 @@ td.shape, td.spk { cursor: default; }
 .cash-sum .part b { font-weight: 500; font-variant-numeric: tabular-nums; }
 #cashChart svg text.pl { fill: var(--ink-2); font-size: 11px; }
 .cashtw .grp { margin-left: 6px; }
-.cashtw .sub-h .seg { font-weight: 400; }
-.cashtw .sub-h .seg button { padding: 3px 10px; font-size: 12px; }
+.cashtw .sub-h .seg, .sub-h.acctev .seg { font-weight: 400; }
+.cashtw .sub-h .seg button, .sub-h.acctev .seg button { padding: 3px 10px; font-size: 12px; }
+.sub-h.acctev { margin-top: 14px; }
 .sharebar { display: inline-block; height: 6px; border-radius: 3px; background: var(--ink-2); vertical-align: middle; margin-right: 6px; opacity: .55; }
 /* mark-out heatmap: diverging blue (made money) / red (lost) around a gray midpoint */
 table.hm { width: 100%; border-collapse: separate; border-spacing: 2px; font-size: 12.5px; }
@@ -593,7 +594,8 @@ footer { color: var(--muted); font-size: 12px; }
     <div class="grid2">
       <div><div class="sub-h">Account<span class="note" id="acctNote"></span></div><div class="statgrid" id="acctStats"></div>
         <div class="sub-h">Account value by shard<span class="note">cash + open positions at Kalshi's valuation</span></div><div class="tw" id="acctShards"></div></div>
-      <div><div class="sub-h">Net by bot<span class="note">split as the 7am portfolio email splits the day</span></div><div class="tw" id="acctBots"></div></div>
+      <div><div class="sub-h">Net by bot<span class="note">split as the 7am portfolio email splits the day; click a bot for its events</span></div><div class="tw" id="acctBots"></div>
+        <div class="sub-h acctev"><span id="acctEvH">By event</span><span class="note" id="acctEvNote"></span><span class="grow"></span><div class="seg" id="acctEvSeg" role="group" aria-label="Bot"></div></div><div class="tw" id="acctEvs"></div></div>
     </div>
     <div class="statgrid" id="healthStats"></div>
     <div class="grid2">
@@ -603,7 +605,7 @@ footer { color: var(--muted); font-size: 12px; }
     <div class="grid2">
       <div><div class="sub-h">Data freshness</div><div class="tw" id="sinks"></div></div>
       <div><div class="sub-h">How the numbers are built</div>
-        <p class="explain"><b>Account</b> is the 7am portfolio email's read of the whole Kalshi account (every bot and hand trade), made live each build: account value = cash + Kalshi's valuation of the open positions + the perpetuals account + the numbered subaccounts (API-only, so the Kalshi app shows the account less them); total profit = account value less every deposit, plus every withdrawal. <b>Account value by shard</b>: Kalshi holds cash per exchange shard (0 default, 1 combos, 2 crypto &amp; commodities, 3 tennis, baseball, basketball), and each shard's open positions are its markets' at Kalshi's valuation; the shards add up to the main account, the perps make the Kalshi app's figure, and the subaccounts the account value. <b>Net by bot</b> splits the change since the newest 7am snapshot as the email does: each event's trading at Kalshi's last trade goes to the bot that holds it (the IMM when this page's book has it, else crypto by asset, weather for the temperature dailies, else other), plus each bot's own cash lines: reward credits to the IMM, perps to crypto, subaccount 1 (NFL sniper) to other and 2 (hourly temps) to weather. <i>Kalshi</i> is the gap between Kalshi's valuation and the rows', no bot's. So the IMM line is cash and last trades, not this page's modeled rewards and mid marks. The email columns are each morning's email, 7am to 7am.</p>
+        <p class="explain"><b>Account</b> is the 7am portfolio email's read of the whole Kalshi account (every bot and hand trade), made live each build: account value = cash + Kalshi's valuation of the open positions + the perpetuals account + the numbered subaccounts (API-only, so the Kalshi app shows the account less them); total profit = account value less every deposit, plus every withdrawal. <b>Account value by shard</b>: Kalshi holds cash per exchange shard (0 default, 1 combos, 2 crypto &amp; commodities, 3 tennis, baseball, basketball), and each shard's open positions are its markets' at Kalshi's valuation; the shards add up to the main account, the perps make the Kalshi app's figure, and the subaccounts the account value. <b>Net by bot</b> splits the change since the newest 7am snapshot as the email does: each event's trading at Kalshi's last trade goes to the bot that holds it (the IMM when this page's book has it, else crypto by asset, weather for the temperature dailies, else other), plus each bot's own cash lines: reward credits to the IMM, perps to crypto, subaccount 1 (NFL sniper) to other and 2 (hourly temps) to weather. <i>Kalshi</i> is the gap between Kalshi's valuation and the rows', no bot's. So the IMM line is cash and last trades, not this page's modeled rewards and mid marks. The email columns are each morning's email, 7am to 7am. <b>By event</b> opens crypto, weather or other (click its row, or the switch) into the events behind its trading line, each the email's row for it, with the bot's own lines (perps, subaccounts) and <i>the rest</i> (events past the top 20, a day's smaller events past its 30 kept) closing each column to the bot's line; days the email kept through 12/11 were rebuilt from the cash chart's cached replay of the day and the 7am snapshots, and their gap to the email's line is in the rest.</p>
         <p class="explain"><b>Modeled rewards</b> integrate the bot's own reward estimate (est_frac × pool $/day) over every gap between full cycles, capped at 15 minutes, from the cycle logs. It is a model and sits before Kalshi's $1-per-market-per-period floor; credits land 1–2 days after a period ends and show up in the history as <i>credited</i>.</p>
         <p class="explain"><b>Trading P&amp;L</b> is mark-to-market on the bot's own book: realized in the window (closing fills and settlements) plus the change in open positions valued at Kalshi's last trade, as the portfolio email and Kalshi value them (a market that never traded at the bot's own mark), from the 5-minute position snapshots<span id="basisFrom"></span>. Before that the snapshots carried the bot's mark alone, the mid (the last trade when a book is empty or 50¢+ wide), so earlier days stay on it; a window that spans the change leaves the change of basis out of its P&amp;L. Mark-outs stay on the bot's mark. Exits the bot does not book itself are valued at Kalshi's actual settlement: scalar settlements (sports ladders and escalators, which the bot logs as "manual offsets") and positions that leave its book with no record. Only an exit Kalshi has not settled counts as a transfer at its last mark. Audited 9/29 against a replay of Kalshi's own fills and settlement results: equal to the cent for 9/16, 9/22, 9/27, 9/28, 9/29 and the 7-day window.</p>
         <p class="explain"><b>Net</b> is the two added together. Days are ET calendar days; the bot's own halt counter rolls at 5am CT and is shown under Risk. Kalshi fees are not deducted; the IMM digest's fee total runs $0–0.60 a day.</p>
@@ -3301,7 +3303,7 @@ function renderAcctBox(S, L, why) {
     (dd ? " = " + fmtUSD(dd.v, { sign: true, dp: 2 }) : "") + "\n" + (L ? "read " + dtET(L.until) : "the 7am email's") +
     (why ? " · " + why : "") +
     (lad.length ? "\n\nBy shard (cash + open positions):\n" + lad.map((r) => (LADDER_SIGN[r.k] || " ") + " " + r.lbl + "  " + fmtUSD(r.total, { dp: 2 })).join("\n") : "") +
-    "\nClick for the full split (Health)";
+    "\nClick for the full split and each bot's events (Health)";
   box.hidden = false;
 }
 function renderAccount() {
@@ -3345,7 +3347,93 @@ function renderAccount() {
     cols.push({ k: "wk", label: wk.length + " days", num: true, nosort: true, title: "the last " + wk.length + " emails' days added up, " + day(wk[0].date) + " to " + day(wk[wk.length - 1].date), fmt: (r) => cell(acctSum(wk, r.k)) });
     tot.wk = cell(acctSum(wk, "day"));
   }
-  table($("acctBots"), cols, ACCT_ROWS.map(([k, lbl, tip]) => ({ k, lbl, tip })), { limit: 10, totalRow: tot });
+  table($("acctBots"), cols, ACCT_ROWS.map(([k, lbl, tip]) => ({ k, lbl, tip })), { limit: 10, totalRow: tot,
+    rowAttr: (r, i) => EV_BOTS.includes(r.k) ? ' class="click' + (r.k === acctEvBot ? " sel" : "") + '" data-i="' + i + '"' : "",
+    onRow: (r) => pickAcctEvBot(r.k) });
+  renderAcctEvents(cols.slice(1).map((c) => ({ k: c.k, label: c.label, title: c.title, list: c.k === "live" ? [L] : c.k === "em" ? [last] : wk })));
+}
+/* the bots besides the IMM by event (Jack 2026-12-11: "allow me to see what
+   events are driving 'Other'"): each summary's evs (the 7am email's rows,
+   by bot) in the Net by bot table's columns. The bot's own other lines
+   (perps, subaccounts) and the rest (smaller events, a day kept with no
+   split) close each column to the bot's line there. */
+const EV_BOTS = ["Crypto", "Weather", "Other"];
+const EV_SHOW = 20;                 // events listed; the others go in the rest
+let acctEvBot = EV_BOTS.includes(store("imm.acctEvBot")) ? store("imm.acctEvBot") : "Other";
+function pickAcctEvBot(b) { acctEvBot = b; store("imm.acctEvBot", b); delete TSTATE.acctEvs; renderAccount(); }
+function acctEvCol(list, b) {
+  // bot b over summaries `list` (one column): {ev: {v, tip}}, its other
+  // lines {label: v}, the rest and why; null when no summary has the bot
+  const out = { ev: {}, lines: {}, rest: 0, tip: [], tot: 0, any: false };
+  const usd = (v) => fmtUSD(v, { sign: true, dp: 2 });
+  for (const s of list) {
+    const r = s && (s.bots || []).find((x) => x[0] === b);
+    if (!r) continue;
+    out.any = true;
+    out.tot += r[1];
+    const dl = s.date ? day(s.date) : "since " + dtET(s.since);
+    let trading = 0;
+    for (const [k, v] of r[2]) {
+      if (k === "trading") trading = v;
+      else out.lines[k] = (out.lines[k] || 0) + v;
+    }
+    const e = s.evs && s.evs[b];
+    if (!e) {
+      out.rest += trading;
+      if (Math.abs(trading) >= 0.005) out.tip.push(dl + " " + usd(trading) + ": kept before the email split events");
+      continue;
+    }
+    let sum = 0;
+    for (const [ev, v, note] of e.top) {
+      const c = out.ev[ev] || (out.ev[ev] = { v: 0, tip: [] });
+      c.v += v;
+      sum += v;
+      c.tip.push(dl + " " + usd(v) + (note ? " (" + note + ")" : ""));
+    }
+    const left = trading - sum, more = e.n - e.top.length;
+    out.rest += left;
+    if (Math.abs(left) >= 0.05) {
+      const why = [];
+      if (more > 0) why.push(more + " smaller event" + (more === 1 ? "" : "s"));
+      if (s.evs_src === "rebuilt") why.push("the rebuilt split's gap to the email's line");
+      out.tip.push(dl + " " + usd(left) + (why.length ? ": " + why.join(", ") : ""));
+    }
+  }
+  return out.any ? out : null;
+}
+function renderAcctEvents(spans) {
+  const b = acctEvBot, host = $("acctEvs"), seg = $("acctEvSeg");
+  seg.innerHTML = EV_BOTS.map((x) => '<button type="button" data-v="' + x + '" aria-pressed="' + (x === b) + '">' + x + "</button>").join("");
+  seg.querySelectorAll("button").forEach((x) => x.addEventListener("click", () => pickAcctEvBot(x.dataset.v)));
+  $("acctEvH").textContent = b + " by event";
+  const cs = spans.map((sp) => ({ sp, c: acctEvCol(sp.list, b) })).filter((x) => x.c);
+  const rebuilt = [...new Set(spans.flatMap((sp) => sp.list).filter((s) => s && s.evs_src === "rebuilt").map((s) => s.date))].sort();
+  $("acctEvNote").textContent = "each event's trading at last trade, as the email files it; hover a figure for its days" +
+    (rebuilt.length ? " · " + (rebuilt.length === 1 ? day(rebuilt[0]) : day(rebuilt[0]) + " to " + day(rebuilt[rebuilt.length - 1])) + " rebuilt from each day's cached replay" : "");
+  if (!cs.length) { host.innerHTML = '<div class="small muted">No ' + esc(b) + " line in these reads.</div>"; return; }
+  // the events by their biggest move in any column; past EV_SHOW, into the rest
+  const big = {};
+  cs.forEach(({ c }) => Object.entries(c.ev).forEach(([ev, x]) => { big[ev] = Math.max(big[ev] || 0, Math.abs(x.v)); }));
+  const order = Object.keys(big).sort((x, y) => big[y] - big[x] || (x < y ? -1 : 1));
+  const shown = order.slice(0, EV_SHOW), folded = order.slice(EV_SHOW);
+  const rows = shown.map((ev) => ({ ev, kind: "ev", c: cs.map(({ c }) => c.ev[ev] || null) }));
+  const lines = [...new Set(cs.flatMap(({ c }) => Object.keys(c.lines)))]
+    .filter((k) => cs.some(({ c }) => Math.abs(c.lines[k] || 0) >= 0.005));   // an empty subaccount says nothing
+  lines.forEach((k) => rows.push({ ev: k, kind: "line", c: cs.map(({ c }) => c.lines[k] != null ? { v: c.lines[k], tip: [] } : null) }));
+  const rest = cs.map(({ c }) => {
+    let v = c.rest, n = 0;
+    folded.forEach((ev) => { if (c.ev[ev]) { v += c.ev[ev].v; n++; } });
+    return { v, tip: (n ? [n + " more event" + (n === 1 ? "" : "s") + " " + fmtUSD(v - c.rest, { sign: true, dp: 2 })] : []).concat(c.tip) };
+  });
+  if (rest.some((x) => Math.abs(x.v) >= 0.05)) rows.push({ ev: "the rest", kind: "rest", c: rest });
+  const cell = (x) => x ? "<span" + (x.tip.length ? ' title="' + esc(x.tip.join("\n")) + '"' : "") + ">" + money(x.v) + "</span>" : '<span class="muted">—</span>';
+  const cols = [{ k: "ev", label: "", nosort: true, fmt: (r) => r.kind === "ev" ? '<span class="mono">' + esc(r.ev) + "</span>" : '<span class="ink2">' + esc(r.ev) + "</span>" }];
+  const tot = { ev: b };
+  cs.forEach(({ sp, c }, i) => {
+    cols.push({ k: sp.k, label: sp.label, title: sp.title, num: true, nosort: true, fmt: (r) => cell(r.c[i]) });
+    tot[sp.k] = money(c.tot);
+  });
+  table(host, cols, rows, { limit: 40, totalRow: tot, empty: "No " + b + " event moved." });
 }
 
 /* ======================= health ======================= */
