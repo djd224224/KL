@@ -5840,6 +5840,25 @@ class NorthStarTests(Base):
         self.assertEqual(ns["firm"]["net_invested"], 15000.0)
         self.assertEqual(ns["firm"]["account_value"], 15000.0 + 3900.0 + 20.0)
 
+    def test_the_renamed_equity_column_reads_the_same(self):
+        # north star C1 (R-261210-18): the digest writes cash_plus_own_marks for the old
+        # "equity", plus released_collateral and account_value; firm_rows reads either file
+        rows = self.firm([100.0 * i for i in range(10)])
+        old = rv.firm_rows(self.END.isoformat())
+        new_cols = ("date", "cash", "positions_value", "cash_plus_own_marks", "kalshi_positions_value",
+                    "perps_equity", "unpaid_rewards_est", "subs_equity", "deposited", "withdrawn",
+                    "released_collateral", "account_value")
+        for r in rows:
+            r["cash_plus_own_marks"] = r.pop("equity")
+            r["released_collateral"] = 20000.0
+            r["account_value"] = round(r["cash"] + 50000.0 + 20.0, 2)
+        rows[0]["kalshi_positions_value"] = None                   # a row before Kalshi's column
+        with mock.patch.object(self, "COLS", new_cols):
+            self.balance(rows)
+        new = rv.firm_rows(self.END.isoformat())
+        self.assertEqual(new[1:], old[1:])
+        self.assertEqual(new[0]["av"], round(rows[0]["cash_plus_own_marks"] + 20.0, 2))   # our marks
+
     def test_the_same_numbers_as_the_portfolio_digest(self):
         import send_portfolio_digest as spd
         rows = self.firm([0.0, 250.0, 180.0, 900.0], deposits={2: 1000.0})

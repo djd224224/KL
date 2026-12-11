@@ -10462,8 +10462,8 @@ NORTHSTAR_PACE_DAYS = 28                  # the pace: the last 4 weeks against t
 NORTHSTAR_RATES = (7, 28, 56, 91)         # the run-rates the section shows, in days
 NORTHSTAR_STALL_DAYS = 2                  # this many days without a step forward is said plainly
 NORTHSTAR_MS_STATUSES = ("todo", "in_progress", "done", "blocked", "dropped")
-_FIRM_COLS = ("cash", "positions_value", "equity", "kalshi_positions_value", "perps_equity",
-              "unpaid_rewards_est", "subs_equity", "deposited", "withdrawn")
+_FIRM_COLS = ("cash", "positions_value", "cash_plus_own_marks", "equity", "kalshi_positions_value",
+              "perps_equity", "unpaid_rewards_est", "subs_equity", "deposited", "withdrawn")
 
 
 def northstar_path() -> str:
@@ -10492,8 +10492,10 @@ def firm_rows(upto: Optional[str] = None) -> List[dict]:
       Kalshi's valuation of the positions + the perps + the numbered
       subaccounts. Kalshi's valuation nets the collateral it released early,
       which is already in the cash. A row from before Kalshi's column falls
-      back to `equity`. `equity` itself is cash + our marks, so it counts the
-      released collateral twice and is never the profit;
+      back to `cash_plus_own_marks` (`equity` in a file written before 12/11,
+      north star C1): cash + our marks, so it counts the released collateral
+      twice and is never the profit. The digest now also writes the row's
+      `account_value` (the same sum) and `released_collateral`;
     - profit = profit_series' realized line: account value - every dollar
       deposited + every dollar withdrawn, on rows that record both totals
       (from 2026-10-05);
@@ -10509,10 +10511,11 @@ def firm_rows(upto: Optional[str] = None) -> List[dict]:
         if not iso or (upto and iso > upto):
             continue
         v = {k: _num_or_none(r.get(k)) for k in _FIRM_COLS}
+        gross = v["cash_plus_own_marks"] if v["cash_plus_own_marks"] is not None else v["equity"]
         if v["cash"] is not None and v["kalshi_positions_value"] is not None:
             av = v["cash"] + v["kalshi_positions_value"]
-        elif v["equity"] is not None:
-            av = v["equity"]
+        elif gross is not None:
+            av = gross
         else:
             continue
         av += (v["perps_equity"] or 0.0) + (v["subs_equity"] or 0.0)

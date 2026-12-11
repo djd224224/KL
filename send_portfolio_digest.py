@@ -72,7 +72,8 @@ credits: "portfolio 2026-10-05: profit +$18.1k (day +$1.1k: trading
 
 State lives in portfolio_daily\:
     pf_snapshot_YYYY-MM-DD.json  - per-event E components (diff baseline)
-    balance_history.csv          - date,cash,positions_value,equity,... (chart,
+    balance_history.csv          - date,cash,positions_value,cash_plus_own_marks,
+                                   ...,released_collateral,account_value (chart,
                                    with the deposits read each morning)
 Snapshots/history are written on the real morning run (at build time, so a
 failed send still baselines tomorrow's diff); --test and --dry-run never
@@ -972,9 +973,24 @@ def load_prior_snapshot(today_str: str):
         return None
 
 
-HISTORY_COLS = ["date", "cash", "positions_value", "equity",
+# THE EQUITY COLUMN, RENAMED (north star C1; review R-261210-18, Jack 2026-12-11:
+# "do north-star steps"). The 4th column was "equity": cash + our own marks of
+# the positions. Kalshi releases collateral early on positions that cannot both
+# pay; that cash is already in "cash", while our marks value the positions
+# gross, so the column counted the released collateral twice: $21,938 on
+# 12/10, exactly positions_value - kalshi_positions_value (to the cent on
+# 12/09-12/11). It is now "cash_plus_own_marks" (never the account or the
+# profit), and two columns join at the end: "released_collateral" (the
+# snapshot's collateral_returned: cash Kalshi takes back as the positions change
+# or settle) and "account_value" (history_account_value: cash + Kalshi's own
+# valuation + the perps + the numbered subaccounts -- the one scoreboard). A
+# file written before 12/11 reads its "equity" header as cash_plus_own_marks.
+HISTORY_COLS = ["date", "cash", "positions_value", "cash_plus_own_marks",
                 "kalshi_positions_value", "perps_equity", "unpaid_rewards_est",
-                "subs_equity", "deposited", "withdrawn"]
+                "subs_equity", "deposited", "withdrawn",
+                "released_collateral", "account_value"]
+# The first morning whose snapshot records collateral_returned
+COLLATERAL_RECORDED_FROM = "2026-10-05"
 # The first morning whose snapshot records the all-time deposited / withdrawn
 # totals (the total-profit headline, 10/4 pm). History rows written before
 # those columns existed are filled from their morning's snapshot.
@@ -986,11 +1002,14 @@ def load_history():
     if os.path.exists(HISTORY_CSV):
         with open(HISTORY_CSV, newline="", encoding="utf-8") as f:
             for r in csv.DictReader(f):
+                gross = r.get("cash_plus_own_marks")
+                if gross in (None, ""):
+                    gross = r.get("equity")        # the header before 12/11 (C1)
                 try:
                     row = {"date": r["date"], "cash": float(r["cash"]),
                            "positions_value": float(r["positions_value"]),
-                           "equity": float(r["equity"])}
-                except (KeyError, ValueError):
+                           "cash_plus_own_marks": float(gross)}
+                except (KeyError, ValueError, TypeError):
                     continue
                 try:        # column added 8/14 pm; older rows have it blank
                     row["kalshi_positions_value"] = float(
@@ -999,12 +1018,28 @@ def load_history():
                     row["kalshi_positions_value"] = ""
                 for k in ("perps_equity", "unpaid_rewards_est",    # 9/28 on
                           "subs_equity",                           # 10/9 on
-                          "deposited", "withdrawn"):               # 10/17 on
+                          "deposited", "withdrawn",                # 10/17 on
+                          "released_collateral", "account_value"):  # 12/11 on (C1)
                     try:
                         row[k] = float(r.get(k) or "")
                     except ValueError:
                         row[k] = ""
                 rows.append(row)
+    # C1: rows from before the two new columns. The account value is the row's
+    # own history_account_value; the released collateral is its morning's
+    # snapshot's (from COLLATERAL_RECORDED_FROM). The next real write keeps both.
+    for row in rows:
+        if row["account_value"] == "":
+            row["account_value"] = round(history_account_value(row), 2)
+        if row["released_collateral"] != "" or row["date"] < COLLATERAL_RECORDED_FROM:
+            continue
+        try:
+            with open(snapshot_path(row["date"]), encoding="utf-8") as f:
+                snap = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if snap.get("collateral_returned") is not None:
+            row["released_collateral"] = round(_f(snap["collateral_returned"]), 2)
     # Rows from before the deposited / withdrawn columns: their morning's
     # snapshot recorded the totals that run read (from TOTALS_RECORDED_FROM)
     for row in rows:
@@ -1023,19 +1058,25 @@ def load_history():
     return rows
 
 
-def upsert_history(rows, today_str, cash, pos_value, equity, kalshi_pv,
+def upsert_history(rows, today_str, cash, pos_value, cash_plus_own_marks, kalshi_pv,
                    perps_equity=None, unpaid=None, subs_equity=None,
-                   deposited=None, withdrawn=None):
+                   deposited=None, withdrawn=None, released=None):
+    """The morning's row. Its 5th argument is cash + our own marks (pf["equity"]):
+    the cash_plus_own_marks column, never the account (C1). account_value is
+    history_account_value of the row itself; released = collateral_returned."""
     rows = [r for r in rows if r["date"] != today_str]
-    rows.append({"date": today_str, "cash": round(cash, 2),
-                 "positions_value": round(pos_value, 2),
-                 "equity": round(equity, 2),
-                 "kalshi_positions_value": round(kalshi_pv, 2),
-                 "perps_equity": "" if perps_equity is None else round(perps_equity, 2),
-                 "unpaid_rewards_est": "" if unpaid is None else round(unpaid, 2),
-                 "subs_equity": "" if subs_equity is None else round(subs_equity, 2),
-                 "deposited": "" if deposited is None else round(_f(deposited), 2),
-                 "withdrawn": "" if withdrawn is None else round(_f(withdrawn), 2)})
+    row = {"date": today_str, "cash": round(cash, 2),
+           "positions_value": round(pos_value, 2),
+           "cash_plus_own_marks": round(cash_plus_own_marks, 2),
+           "kalshi_positions_value": round(kalshi_pv, 2),
+           "perps_equity": "" if perps_equity is None else round(perps_equity, 2),
+           "unpaid_rewards_est": "" if unpaid is None else round(unpaid, 2),
+           "subs_equity": "" if subs_equity is None else round(subs_equity, 2),
+           "deposited": "" if deposited is None else round(_f(deposited), 2),
+           "withdrawn": "" if withdrawn is None else round(_f(withdrawn), 2),
+           "released_collateral": "" if released is None else round(_f(released), 2)}
+    row["account_value"] = round(history_account_value(row), 2)
+    rows.append(row)
     rows.sort(key=lambda r: r["date"])
     return rows
 
@@ -1441,10 +1482,11 @@ def build_portfolio(now_utc: datetime, prior_before: str = None, with_unpaid: bo
 def history_account_value(r) -> float:
     """A balance_history row's account value on Kalshi's own positions
     valuation (Jack 8/14: "value it based on Kalshi"); rows predating that
-    column fall back to our marks. Perpetuals are in from 9/28, numbered
-    subaccounts from 10/9 (earlier rows have none recorded)."""
+    column fall back to our marks (cash_plus_own_marks, the old "equity").
+    Perpetuals are in from 9/28, numbered subaccounts from 10/9 (earlier rows
+    have none recorded)."""
     return ((r["cash"] + r["kalshi_positions_value"]
-             if isinstance(r.get("kalshi_positions_value"), float) else r["equity"])
+             if isinstance(r.get("kalshi_positions_value"), float) else r["cash_plus_own_marks"])
             + sum(r[k] for k in ("perps_equity", "subs_equity")
                   if isinstance(r.get(k), float)))
 
@@ -3651,7 +3693,8 @@ def main(argv=None) -> int:
                                      pf.get("perps_equity"),
                                      (pf.get("unpaid") or {}).get("total"),
                                      pf.get("subs_equity"),
-                                     pf.get("deposited"), pf.get("withdrawn"))
+                                     pf.get("deposited"), pf.get("withdrawn"),
+                                     pf.get("collateral_returned"))
     if not (args.test or args.dry_run):
         os.makedirs(DATA_DIR, exist_ok=True)
         with open(snapshot_path(today_str), "w", encoding="utf-8") as f:

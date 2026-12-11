@@ -1090,6 +1090,74 @@ class CollateralTests(unittest.TestCase):
         self.assertIn("reward credits &amp; Kalshi collateral", html)
 
 
+class EquityColumnRenamedTests(unittest.TestCase):
+    """North star C1 (review R-261210-18; Jack 2026-12-11: "do north-star steps"): the
+    history's "equity" column (cash + our own marks) counted the collateral Kalshi
+    released early twice; it is cash_plus_own_marks now, beside released_collateral and
+    account_value (history_account_value: cash + Kalshi's valuation + perps + subs)."""
+
+    OLD_HEADER = ("date,cash,positions_value,equity,kalshi_positions_value,perps_equity,"
+                  "unpaid_rewards_est,subs_equity,deposited,withdrawn")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old = (pf.DATA_DIR, pf.HISTORY_CSV)
+        pf.DATA_DIR, pf.HISTORY_CSV = self.tmp, os.path.join(self.tmp, "h.csv")
+
+    def tearDown(self):
+        pf.DATA_DIR, pf.HISTORY_CSV = self.old
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def header(self):
+        with open(pf.HISTORY_CSV, encoding="utf-8") as f:
+            return f.readline().strip().split(",")
+
+    def test_a_new_row_round_trips_the_three_columns(self):
+        # 12/10's morning: cash 9,538.41, our marks 136,302.03, Kalshi's 114,363.65,
+        # collateral returned 21,938.41, subaccounts 49.05
+        rows = pf.upsert_history([], "2026-12-10", 9538.41, 136302.03, 145840.44, 114363.65,
+                                 0.0, 3288.78, 49.05, 59900.0, 0.0, 21938.41)
+        pf.write_history(rows)
+        h = self.header()
+        self.assertNotIn("equity", h)
+        self.assertEqual(h[3], "cash_plus_own_marks")
+        self.assertEqual(h[-2:], ["released_collateral", "account_value"])
+        back = pf.load_history()[0]
+        self.assertEqual(back["cash_plus_own_marks"], 145840.44)
+        self.assertEqual(back["released_collateral"], 21938.41)
+        self.assertEqual(back["account_value"], round(9538.41 + 114363.65 + 0.0 + 49.05, 2))
+        self.assertEqual(back["account_value"], round(pf.history_account_value(back), 2))
+        # the old column less the released collateral is cash + Kalshi's valuation here
+        self.assertAlmostEqual(back["cash_plus_own_marks"] - back["released_collateral"],
+                               9538.41 + 114363.65, delta=0.05)
+
+    def test_a_file_with_the_old_header_still_reads_and_is_rewritten(self):
+        with open(pf.HISTORY_CSV, "w", encoding="utf-8", newline="") as f:
+            f.write(self.OLD_HEADER + "\n")
+            f.write("2026-08-14,10841.96,9444.3,20286.26,8764.04,,,,,\n")
+            f.write("2026-08-15,10642.31,9772.33,20414.64,,,,,,\n")              # no Kalshi value
+            f.write("2026-12-09,7713.41,134423.21,142136.62,112389.28,20.49,2260.49,49.05,"
+                    "56900.0,0.0\n")
+        with open(pf.snapshot_path("2026-12-09"), "w", encoding="utf-8") as f:
+            json.dump({"collateral_returned": 22033.9}, f)
+        rows = pf.load_history()
+        self.assertEqual([r["date"] for r in rows], ["2026-08-14", "2026-08-15", "2026-12-09"])
+        self.assertEqual(rows[0]["cash_plus_own_marks"], 20286.26)
+        self.assertEqual(rows[0]["account_value"], round(10841.96 + 8764.04, 2))
+        self.assertEqual(rows[1]["account_value"], 20414.64)       # our marks: no Kalshi value
+        self.assertEqual(rows[0]["released_collateral"], "")       # before snapshots record it
+        self.assertEqual(rows[2]["released_collateral"], 22033.9)  # from its snapshot
+        self.assertEqual(rows[2]["account_value"], round(7713.41 + 112389.28 + 20.49 + 49.05, 2))
+        pf.write_history(rows)
+        self.assertEqual(self.header(), pf.HISTORY_COLS)
+        again = pf.load_history()
+        self.assertEqual(again, rows)
+
+    def test_the_morning_passes_the_collateral(self):
+        rows = pf.upsert_history([], "2026-12-11", 100.0, 300.0, 400.0, 250.0)
+        self.assertEqual((rows[0]["released_collateral"], rows[0]["account_value"]), ("", 350.0))
+
+
 class ImmSectionTests(unittest.TestCase):
     """Jack 2026-10-02: "cut it as a standalone email and add it into the
     Kalshi portfolio ... email" -- the IMM digest is a section of this one."""
