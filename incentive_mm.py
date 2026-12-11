@@ -18170,13 +18170,8 @@ def yield_size_eligible(series: str) -> bool:
     ov = SERIES_OVERRIDES.get(series)
     if ov and (ov.levels or ov.max_position is not None or ov.quote_all):
         return False
-    if (applied_mention_mult(series) != 1.0
-            and not globals().get("drought_series", lambda s_: False)(series)) \
-            or election_series(series) or sports_ladder_league(series):
-        # (the drought family's x2 is "double size" ON what it rested -- the yield
-        # mode's x1.5 included: Jack 2026-12-10 "double size on drought", when
-        # every drought market rested 45 = 30 x1.5; as a family multiplier alone
-        # it left the yield mode and rested 60)
+    if applied_mention_mult(series) != 1.0 or election_series(series) \
+            or sports_ladder_league(series):
         return False
     if "MENTION" in series:
         return True        # a mention is none of the families below (KXWCMENTION)
@@ -24044,8 +24039,8 @@ def cpi_far_bounds(ticker: str, now_ts: float) -> Tuple[Optional[int], Optional[
 # markets: the highest USDM category anywhere in a state or a USDM urban area
 # over a window of a few months, a ladder of "exactly D0..D4 / None" or "reaches
 # Dk or worse" -- joins on its NAME (ADMISSION_PATHS "drought"), safe-join, at
-# DROUGHT_SIZE_MULT (x2) the size it would rest (the yield size mode stacks on it:
-# yield_size_eligible), DROUGHT_PRICE_MIN-_MAX (1-99c: the tails too), while
+# DROUGHT_SIZE_MULT (x3, flat: no yield size mode) the bot's normal size, the hour
+# and Saturday multipliers on top, DROUGHT_PRICE_MIN-_MAX (1-99c: the tails too), while
 # drought_fair.py prices the MARKET in DROUGHT_FILE under DROUGHT_TTL_MIN old
 # (drought_priced): unpriced, it is not admitted -- its quotes are cancelled and a
 # position rides. The bot's own thread "drought-fair" runs
@@ -24075,14 +24070,21 @@ DROUGHT_PRICE_MIN = _env_int("IMM_DROUGHT_PRICE_MIN", 1)
 DROUGHT_PRICE_MAX = _env_int("IMM_DROUGHT_PRICE_MAX", 99)
 # x2 AND THE TAILS (Jack 2026-12-10, the family's first evening -- the 11 programs
 # that opened 00:00Z quoting 45 a side: "double size on drought, be open to tail
-# strikes"). DROUGHT_SIZE_MULT is the series override's size_mult (applied_mention_mult,
-# the far CPI / KXGTEMP wire): rungs, per-market and per-event caps, skew knees and the
-# payout-floor projection scale together. The tails were already in: the series band
+# strikes"), THEN A FLAT x3 (Jack 2026-12-10 22:20 ET: "yes flat 90 (should then go up
+# normally for overnight, saturday, etc)"). The 45 was the base 30 (LEVELS 20 x the
+# evening x1.5) x the YIELD SIZE MODE's x1.5; a family multiplier takes a series out of
+# that mode (yield_size_eligible), so x2 rested 60, and x2 with the mode stacked on it
+# (a0f1ff4) rested 90 on only 15 of 41 markets -- the mode is per market on the reward
+# a contract earns, which doubling our size dilutes. x3 on the family, no yield mode:
+# 90 a side on every market in the evening, 60 in the day, 180 overnight (00-08 ET x3),
+# the Saturday step on top. DROUGHT_SIZE_MULT is the series override's size_mult
+# (applied_mention_mult, the far CPI / KXGTEMP wire): rungs, per-market and per-event
+# caps, skew knees and the payout-floor projection scale together. The tails were already in: the series band
 # is 1-99c (series_price_min / _max -- the selection screen, the placement band and the
 # pad band), as far CPI's, whose tail strikes rest at 2-4c and 95-97c; RUNG_DEEP_FLOOR
 # (2c) and STICKY_PRICE_MAX still bound every at-ref rung. IMM_DROUGHT_SIZE_MULT=1
 # puts the normal size back (env = task restart).
-DROUGHT_SIZE_MULT = _env_float("IMM_DROUGHT_SIZE_MULT", 2.0)
+DROUGHT_SIZE_MULT = _env_float("IMM_DROUGHT_SIZE_MULT", 3.0)
 DROUGHT_FILE = os.environ.get(
     "IMM_DROUGHT_FILE", os.path.join(STATUS_DIR, "drought_fair.json"))
 _drought_state: dict = {"mtime": 0.0, "markets": {}, "events": {}, "windows": {}}
