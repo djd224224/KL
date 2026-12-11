@@ -32,6 +32,17 @@ gets it. The 11/13 weekend keeps the closes entered by hand that night (CLOSE_11
 settlements and Yahoo's bars reproduce them within 0.03%). Each 24/7 source's own price at
 the close is kept there too ("venue_ref": Kraken serves 5-min bars only ~60 h back).
 
+A HOLIDAY WEEK'S METALS CLOSE (Jack 2026-12-10, "Yes, build it"). Kalshi strikes a holiday
+week's weekly early: Thanksgiving Friday's KXGOLDW-26NOV2714 / SILVERW / COPPERW at 19:45Z
+(2:45 PM ET). Only a weekly struck at the close was taken, so the 11/27 weekend kept no metals
+close: no metals fair that weekend or the week after, to the 12/04 close (none in the bot's
+fx_event_fair either: it reads the same file). No metals program paid then, so it cost nothing;
+12/25 and 1/1 are Fridays. Now the week's weekly struck within WEEKLY_EARLY_DAYS before the close
+counts, with the 24/7 source's own price at ITS strike (the four 5-min bars ending there) as the
+reference: checked within CLOSE_CHECK_PCT and kept as the series' "close" and "venue_ref" under
+the week's key, so S = that settlement x (the 24/7 price now / at the strike), here and in the
+bot alike. A weekly struck at the close takes the path above, unchanged.
+
 WEEKDAYS TOO (Jack 2026-11-14: "after-economic events can quote anytime not just when markets
 are shut, but need a fair value"). While FX and metals trade (Sun 5 PM - Fri 5 PM ET) the
 same model prices from now -- the last Friday close moved by the 24/7 source (which trades
@@ -135,6 +146,9 @@ CLOSE_SRC = {"KXGOLDEVENT": ("kalshi", "KXGOLDW"), "KXSILVEREVENT": ("kalshi", "
              "KXGBPUSDEVENT": ("yahoo", "GBPUSD=X")}
 CLOSES_FILE = os.path.join(KL, "run-logs", "pvd-scan", "wave_fair_closes.json")
 CLOSE_CHECK_PCT = 0.5                # a close this far (%) from the 24/7 source's own close is refused
+# a weekly struck up to this many days before the Friday close is that week's close (a holiday
+# week's early strike: Thanksgiving 11/27 at 19:45Z; the docstring)
+WEEKLY_EARLY_DAYS = 4
 T0 = datetime(2026, 11, 13, 22, 0, tzinfo=timezone.utc)      # the 11/13 close (CLOSE_1113's)
 WEEKEND_GAP_DAYS = 0.5
 # base margin c for the tune, per series (the file's wins over --fair-margin): 2c since
@@ -500,23 +514,30 @@ def fx_anchors(t0: datetime, now: datetime, fetch=None, path: str = None) -> tup
     return out, failed
 
 
-def fetch_kalshi_weekly(series_w: str, t0: datetime, get=None) -> float:
-    """Kalshi's weekly settlement of series_w (KXGOLDW ...) for the week closing at t0: its
-    event's expiration value (11/13: 3884.10 at 23:20Z for a 22:00Z close)."""
+def fetch_kalshi_weekly(series_w: str, t0: datetime, get=None) -> tuple:
+    """(settlement, strike time) of Kalshi's weekly series_w (KXGOLDW ...) for the week closing
+    at t0: its event's expiration value (11/13: 3884.10 at 23:20Z for a 22:00Z close). The
+    latest event struck from WEEKLY_EARLY_DAYS before t0 to t0: the one struck at t0 in a normal
+    week, a holiday week's early one otherwise (KXGOLDW-26NOV2714 at 19:45Z)."""
     if get is None:
         sys.path.insert(0, KL)
         from kalshi_reads import kalshi_get as get   # noqa: E402
+    lo = t0 - timedelta(days=WEEKLY_EARLY_DAYS)
+    found = []
     for e in (get("/events", {"series_ticker": series_w, "status": "settled", "limit": 10}) or {}).get("events") or []:
         try:
             at = datetime.fromisoformat(str(e.get("strike_date")).replace("Z", "+00:00"))
         except ValueError:
             continue
-        if at == t0:
-            for m in (get("/markets", {"event_ticker": e["event_ticker"], "limit": 5}) or {}).get("markets") or []:
-                v = m.get("expiration_value")
-                if v not in (None, ""):
-                    return float(v)
-    raise ValueError(f"no settled {series_w} event at {t0:%Y-%m-%dT%H:%MZ} yet")
+        if at.tzinfo is not None and lo <= at <= t0:
+            found.append((at, e["event_ticker"]))
+    if found:
+        at, ev = max(found)
+        for m in (get("/markets", {"event_ticker": ev, "limit": 5}) or {}).get("markets") or []:
+            v = m.get("expiration_value")
+            if v not in (None, ""):
+                return float(v), at
+    raise ValueError(f"no settled {series_w} event struck {lo:%m-%d %H:%MZ} to {t0:%Y-%m-%dT%H:%MZ} yet")
 
 
 def fetch_yahoo_close(sym: str, t0: datetime, get=None) -> float:
@@ -548,13 +569,16 @@ def kept_refs(t0: datetime, path: str = None) -> dict:
         return {}
 
 
-def weekend_closes(t0: datetime, venue_ref: dict, fetch=None, path: str = None) -> tuple:
+def weekend_closes(t0: datetime, venue_ref: dict, fetch=None, path: str = None, bars=None) -> tuple:
     """({series: close}, {series: source}, {series: why not}) for the weekend closing at t0.
     Kept per weekend in CLOSES_FILE once checked against the 24/7 source's own close
     (venue_ref, from live_moves, kept there too); the 11/13 weekend is CLOSE_1113. A close
     not out yet, or more than CLOSE_CHECK_PCT off its venue's, leaves its series with no fair
-    this run."""
+    this run. A fetch gives the close, or (the close, its time); one struck before t0 (a holiday
+    week's weekly) is checked against, and kept with, the 24/7 source's price at its own time
+    (bars: venue_bars, read from ANCHOR_FETCH)."""
     fetch = fetch or CLOSE_FETCH
+    bars = bars if bars is not None else ANCHOR_FETCH.get("venue_bars")
     path = path or CLOSES_FILE
     key = t0.strftime("%Y-%m-%dT%H:%MZ")
     try:
@@ -578,14 +602,26 @@ def weekend_closes(t0: datetime, venue_ref: dict, fetch=None, path: str = None) 
             continue                     # (an anchored series' close is session_anchors')
         kind, sym = CLOSE_SRC[s]
         try:
-            v = float(fetch[kind](sym, t0))
-            ref = venue_ref.get(s)
-            if not ref:
-                raise ValueError("no 24/7 price at the close to check it against")
+            got = fetch[kind](sym, t0)
+            v, at = (float(got[0]), got[1]) if isinstance(got, tuple) else (float(got), t0)
+            if at == t0:
+                ref = venue_ref.get(s)
+                if not ref:
+                    raise ValueError("no 24/7 price at the close to check it against")
+            else:
+                # struck before the close (a holiday week): the 24/7 source at ITS strike
+                if bars is None:
+                    raise ValueError(f"struck {at:%m-%d %H:%MZ}: no 24/7 bars reader")
+                st = ref_starts(at)
+                ref = _ref(bars(*PROXY[s], st), st)
             off = 100 * (v / ref - 1)
             if abs(off) > CLOSE_CHECK_PCT:
-                raise ValueError(f"{v:g} is {off:+.2f}% off the 24/7 source's {ref:g} at the close")
+                raise ValueError(f"{v:g} is {off:+.2f}% off the 24/7 source's {ref:g} at "
+                                 + ("the close" if at == t0 else f"its strike {at:%m-%d %H:%MZ}"))
             close[s], src[s], added = v, f"{kind}:{sym}", True
+            if at != t0:
+                refs[s] = float(ref)          # the week's reference is the one at the strike
+                src[s] += f" struck {at:%Y-%m-%dT%H:%MZ} (early: 24/7 ref at the strike)"
         except Exception as ex:  # noqa: BLE001
             failed[s] = f"close {kind}:{sym}: {str(ex)[:120]}"
     if added:
@@ -711,6 +747,12 @@ def main(out_path: str, live_on: bool, now: datetime = None, list_markets=None) 
         print("! a weekday fair needs --live (the 24/7 prices): nothing written")
         return 1
     close, csrc, cfail = weekend_closes(t0, {s: v["ref"] for s, v in live.items()})
+    # the kept 24/7 reference is the week's (the bot's fx_event_fair prices off it too): a close
+    # struck before t0 (a holiday week) was just kept with the source's price at ITS strike, so
+    # this run measures the move from there, as every later run does
+    for s, r in kept_refs(t0).items():
+        if s in live and r and float(r) != live[s]["ref"]:
+            live[s] = dict(live[s], ref=float(r), ratio=live[s]["now"] / float(r))
     for s, why in cfail.items():
         failed.setdefault(s, why)
     spot = {s: close[s] * (live[s]["ratio"] if live_on else 1.0) for s in close

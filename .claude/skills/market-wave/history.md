@@ -313,6 +313,12 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - **The fix:** the release calendar is the open events + the KXCPI events closed in the last 40 days (read by close time; KXCPI-26NOV and -26OCT read `finalized`) + the file's `release_months` (60 d; a failed closed read keeps the file's). Pause, BLS retry and the released-month check all read it, and the file's `releases` (the gap scan's pause check) carries the past ones. Run read-only on live data at 18:5xZ: nothing priced ("release stand-aside ... after the 2026-12-10 13:30Z release"), the BLS re-read carries 2026-11.
 - **The lesson for any fair with a release pause:** an event that closes AT its release leaves the open list at the very moment the pause needs it. Read the calendar by close time too, and keep what was seen.
 
+## 12/10: a holiday week's metals close (Thanksgiving struck early)
+
+- Kalshi struck Thanksgiving Friday's weekly gold, silver and copper (KXGOLDW-26NOV2714 ...) at 19:45Z, not at the 22:00Z close. `wave_fair` took only a weekly struck at the close, so the 11/27 weekend kept no metals close. The metals had no fair that weekend or the week after, to the 12/04 close (942 weekday passes, 11/29-12/04, printed NO FAIR (nothing rests) for the metals; the kept closes have none of the three), and none in the bot's `fx_event_fair`, which reads the same file. No metals program paid in that span, so it cost nothing.
+- Found while reading the daily review's new capture-speed section, whose first read I took for a recurring metals lag. That was wrong: the lag was the 11/13 launch weekend, one start time.
+- Fix (Jack "Yes, build it"): the week's weekly struck within 4 days before the close (`WEEKLY_EARLY_DAYS`) counts. Its reference is the 24/7 source's price at its own strike (the four 5-min bars ending there), still within 0.5%, kept as the week's `venue_ref`, so the wave fair and the bot both measure the move from the strike. 12/25 and 1/1 are Fridays.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).

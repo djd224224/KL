@@ -467,5 +467,112 @@ class FxAnchorTests(unittest.TestCase):
         self.assertIn("friday", self.book())                             # the write kept it
 
 
+class HolidayWeeklyTests(unittest.TestCase):
+    """Jack 2026-12-10 "Yes, build it": Kalshi struck Thanksgiving Friday's weekly metals at
+    19:45Z, not the 22:00Z close, so the 11/27 weekend kept no metals close and the metals had no
+    fair to 12/04. The week's weekly struck within WEEKLY_EARLY_DAYS before the close now counts,
+    with the 24/7 source's price at its own strike as the kept reference."""
+    T0 = U(2026, 11, 27, 22)
+    AT = U(2026, 11, 27, 19, 45)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.tmp.name, "closes.json")
+        self.bars_asked = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def bars(self, level=4010.0):
+        def f(src, sym, starts):
+            self.bars_asked.append((src, sym, starts[-1]))
+            return {t: level for t in starts}
+        return f
+
+    @staticmethod
+    def get(events, values):
+        def g(path, params):
+            if path == "/events":
+                return {"events": [{"event_ticker": t, "strike_date": d} for t, d in events]}
+            return {"markets": [{"expiration_value": values.get(params["event_ticker"])}]}
+        return g
+
+    def test_the_weekly_is_the_latest_struck_in_the_four_days_to_the_close(self):
+        g = self.get([("KXGOLDW-26NOV2714", "2026-11-27T19:45:00Z"), ("KXGOLDW-26NOV2017", "2026-11-20T22:00:00Z")],
+                     {"KXGOLDW-26NOV2714": "4012.5", "KXGOLDW-26NOV2017": "3990"})
+        self.assertEqual(wf.fetch_kalshi_weekly("KXGOLDW", self.T0, get=g), (4012.5, self.AT))
+        # a normal week: the one struck at the close (the later Thanksgiving one is not its week)
+        self.assertEqual(wf.fetch_kalshi_weekly("KXGOLDW", U(2026, 11, 20, 22), get=g), (3990.0, U(2026, 11, 20, 22)))
+        # before this week's settles, last week's is not this week's close
+        with self.assertRaises(ValueError):
+            wf.fetch_kalshi_weekly("KXGOLDW", U(2026, 12, 4, 22), get=g)
+
+    def test_an_early_close_is_checked_and_kept_against_the_venue_at_its_strike(self):
+        fetch = {"kalshi": lambda sym, t0: (4012.5, self.AT) if sym == "KXGOLDW" else 1 / 0,
+                 "yahoo": lambda sym, t0: 1 / 0}
+        close, src, failed = wf.weekend_closes(self.T0, {"KXGOLDEVENT": 4100.0}, fetch=fetch, path=self.path,
+                                               bars=self.bars())
+        self.assertEqual(close, {"KXGOLDEVENT": 4012.5})
+        self.assertIn("struck 2026-11-27T19:45Z", src["KXGOLDEVENT"])
+        self.assertEqual(self.bars_asked, [("hl", "xyz:GOLD", self.AT - timedelta(minutes=5))])
+        with open(self.path) as fh:
+            wk = json.load(fh)["2026-11-27T22:00Z"]
+        self.assertEqual(wk["venue_ref"]["KXGOLDEVENT"], 4010.0)    # the strike's, not the 4100 at the close
+        self.assertEqual(wk["close"]["KXGOLDEVENT"], 4012.5)
+
+    def test_an_early_close_far_off_the_venue_at_its_strike_is_refused(self):
+        fetch = {"kalshi": lambda sym, t0: (4012.5, self.AT), "yahoo": lambda sym, t0: 1 / 0}
+        close, _src, failed = wf.weekend_closes(self.T0, {"KXGOLDEVENT": 4012.5}, fetch=fetch, path=self.path,
+                                                bars=self.bars(4012.5 * 1.01))
+        self.assertNotIn("KXGOLDEVENT", close)
+        self.assertIn("off the 24/7 source", failed["KXGOLDEVENT"])
+        self.assertIn("its strike 11-27 19:45Z", failed["KXGOLDEVENT"])
+
+    def test_no_bars_reader_is_a_failure_not_a_network_read(self):
+        saved = wf.ANCHOR_FETCH
+        try:
+            wf.ANCHOR_FETCH = {}
+            close, _src, failed = wf.weekend_closes(self.T0, {}, fetch={"kalshi": lambda sym, t0: (4012.5, self.AT),
+                                                                        "yahoo": lambda sym, t0: 1 / 0}, path=self.path)
+        finally:
+            wf.ANCHOR_FETCH = saved
+        self.assertEqual(close, {})
+        self.assertIn("no 24/7 bars reader", failed["KXGOLDEVENT"])
+
+    def test_the_weekend_prices_gold_from_the_strike_from_its_first_run(self):
+        saved = (wf.FETCH, wf.CLOSE_FETCH, wf.CLOSES_FILE, wf.ANCHOR_FETCH)
+        asked = []
+
+        def venue(sym, starts=None, need_ref=True):
+            asked.append((sym, need_ref))
+            if sym == "xyz:GOLD":
+                return (4100.0 if need_ref else None), 4120.0      # 4100 at the 22:00Z close
+            return (1.0 if need_ref else None), 1.0
+        try:
+            wf.CLOSES_FILE = self.path
+            wf.ANCHOR_FETCH = {"venue_bars": self.bars()}            # 4010 at the 19:45Z strike
+            wf.CLOSE_FETCH = {"kalshi": lambda sym, t0: (4012.5, self.AT) if sym == "KXGOLDW" else 1 / 0,
+                              "yahoo": lambda sym, t0: 1 / 0}
+            wf.FETCH = {"hl": venue, "kraken": venue, "bitso": venue}
+            rows = [{"ticker": "KXGOLDEVENT-01DEC261000-T4000", "floor_strike": 4000, "strike_type": "greater",
+                     "close_time": "2026-12-01T15:00:00Z"}]
+            out = os.path.join(self.tmp.name, "fair.json")
+            for now in (U(2026, 11, 28, 12), U(2026, 11, 28, 12, 15)):
+                asked.clear()
+                self.assertEqual(wf.main(out, True, now=now,
+                                         list_markets=lambda s: rows if s == "KXGOLDEVENT" else []), 0)
+                with open(out) as fh:
+                    doc = json.load(fh)
+                self.assertEqual(doc["mode"], "weekend")
+                self.assertAlmostEqual(doc["spot"]["KXGOLDEVENT"], 4012.5 * 4120.0 / 4010.0, places=6)
+                self.assertAlmostEqual(doc["live"]["KXGOLDEVENT"]["ref"], 4010.0)
+                self.assertIn("KXGOLDEVENT-01DEC261000-T4000", doc["fair"])
+                self.assertNotIn("KXGOLDEVENT", doc["failed"])
+            # the second run reads only gold's price now: its reference is the kept one at the strike
+            self.assertEqual([n for s, n in asked if s == "xyz:GOLD"], [False])
+        finally:
+            wf.FETCH, wf.CLOSE_FETCH, wf.CLOSES_FILE, wf.ANCHOR_FETCH = saved
+
+
 if __name__ == "__main__":
     unittest.main()
