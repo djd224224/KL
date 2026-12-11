@@ -12,6 +12,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -26,6 +27,15 @@ import risk_daemon as D  # noqa: E402
 import risk_limit_basis as RLB  # noqa: E402
 
 CT = ZoneInfo("America/Chicago")
+ET = ZoneInfo("America/New_York")
+# Kalshi's published schedule as GET /exchange/schedule served it on 2026-10-22 (test_incentive_mm's
+# _SCHEDULE): open around the clock but Thursday 03:00-05:00 ET
+SCHEDULE = {"schedule": {"maintenance_windows": [], "standard_hours": [dict(
+    start_time="2024-12-01T00:00:00Z", end_time="2200-12-01T00:00:00Z",
+    thursday=[{"close_time": "03:00", "open_time": "00:00"},
+              {"close_time": "00:00", "open_time": "05:00"}],
+    **{d: [{"close_time": "00:00", "open_time": "00:00"}]
+       for d in ("monday", "tuesday", "wednesday", "friday", "saturday", "sunday")})]}}
 # 2026-12-09 12:00 CT (13:00 ET, 18:00Z): seven hours after the 5am-CT roll
 NOW = datetime(2026, 12, 9, 12, 0, tzinfo=CT).timestamp()
 
@@ -79,9 +89,15 @@ class Box:
         self.risk = os.path.join(self.root, "risk")
         os.makedirs(self.imm)
         self.now = now
+        self.sent = []                                   # the emails a daemon of this box sent
+        self.send_rc = 0
         self.heartbeat(now - 10)
         self.state({}, {})
         self.corr({})
+
+    def send(self, subject, body, html):
+        self.sent.append((subject, body, html))
+        return self.send_rc, ("ok" if self.send_rc == 0 else "SMTP down")
 
     def close(self):
         shutil.rmtree(self.root, True)
@@ -114,7 +130,7 @@ class Box:
 
     def daemon(self, getter=None, key="none"):
         return D.Daemon(self.imm, self.risk, getter=getter, key_status=key,
-                        clock=lambda: self.now, sleep=lambda s: None)
+                        clock=lambda: self.now, sleep=lambda s: None, sender=self.send)
 
 
 class FakeKalshi:
@@ -131,6 +147,7 @@ class FakeKalshi:
             "/portfolio/fills": {"fills": []},
             "/portfolio/positions": {"market_positions": []},
             "/exchange/status": {"trading_active": True, "exchange_active": True},
+            "/exchange/schedule": SCHEDULE,
         }
 
     def __call__(self, path, params):
@@ -147,6 +164,26 @@ def k_order(ticker, side, yes_c, n, coid="imm-x-1", oid=None):
 
 
 # ---------------------------------------------------------------------------------------
+class ClosureParityTests(unittest.TestCase):
+    """risk_daemon.published_closure is incentive_mm's, copied (the daemon imports no bot module)."""
+
+    def test_the_copy_matches_the_bot_over_a_week(self):
+        import incentive_mm as imm          # inside the sandbox (installed at this module's import)
+        sch = json.loads(json.dumps(SCHEDULE))
+        sch["schedule"]["maintenance_windows"] = [{"start_datetime": "2026-12-12T15:00:00Z",
+                                                   "end_datetime": "2026-12-12T16:30:00Z"}]
+        t0 = datetime(2026, 12, 7, 0, 0, tzinfo=ET).timestamp()
+        closed = 0
+        for i in range(7 * 48):
+            ts = t0 + i * 1800 + 60
+            self.assertEqual(D.published_closure(sch, ts), imm.published_closure(sch, ts), i)
+            closed += D.published_closure(sch, ts) is not None
+        self.assertEqual(closed, 4 + 3)                     # Thursday 03:00-05:00, the Saturday window
+        for bad in ({}, {"schedule": {"standard_hours": [{"start_time": "x"}]}}, None):
+            with self.assertRaises(ValueError):
+                D.published_closure(bad, t0)
+
+
 class ParserParityTests(unittest.TestCase):
     """The copied parsers against the bot's own, on the same tickers (the memo: 'the parser
     is copied and tested against the bot's on the same tickers')."""
@@ -429,7 +466,7 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual(lim["5_name_bids"]["key"], "WMOO")
         self.assertAlmostEqual(lim["5_name_bids"]["value"], 180.0)   # 900 left x 20c after the fill
         self.assertEqual(lim["6_event_resting"]["top_by_key"], [["KXFRENCHPRES-27", 300.0]])
-        self.assertEqual(logged[0]["mode"], "shadow")
+        self.assertEqual(logged[0]["mode"], "warn")
         self.assertEqual(line["would"], [])
         for m in lim.values():
             self.assertFalse(any(k.startswith("_") for k in m))
@@ -518,7 +555,7 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual([x[0] for x in m["over"]], ["KXFRENCHPRES-27", "KXGOLDEVENT-26NOV1517"])
         self.assertIn("WARN email (first today): KXFRENCHPRES-27, KXGOLDEVENT-26NOV1517", m["would"])
 
-    def test_a_warn_email_once_per_et_day_per_key(self):
+    def test_a_warn_email_on_a_fresh_crossing_at_most_once_per_et_day_per_key(self):
         b = self.box
         b.sink("orders", [place(b.now - 60, "n1", "KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 220000)])   # $110k
         d = b.daemon()
@@ -527,10 +564,132 @@ class DaemonTests(unittest.TestCase):
         line = d.read()
         self.assertEqual(line["limits"]["5_name_bids"]["state"], "warn")
         self.assertIsNone(line["limits"]["5_name_bids"]["would"])
-        b.now = datetime(2026, 12, 10, 0, 5, tzinfo=ZoneInfo("America/New_York")).timestamp()
+        # the next ET day, still over (a new order, the first expired): no email day after day
+        b.now = datetime(2026, 12, 10, 0, 5, tzinfo=ET).timestamp()
         b.heartbeat(b.now - 5)
         b.sink("orders", [place(b.now - 60, "n2", "KXDPRESPRIMARY-28AK-WMOO", "bid", 50, 220000)])
+        line = d.read()
+        self.assertEqual((line["limits"]["5_name_bids"]["state"], line["limits"]["5_name_bids"]["would"]),
+                         ("warn", None))
+        # back under for a read, then over again: a fresh crossing mails
+        b.sink("orders", [ev(b.now + 1, "amend", "n2", price_cents=50, count=100)])
+        b.now += 300
+        self.assertEqual(d.read()["limits"]["5_name_bids"]["state"], "ok")
+        b.sink("orders", [ev(b.now + 1, "amend", "n2", price_cents=50, count=220000)])
+        b.now += 300
         self.assertIn("WARN email", d.read()["limits"]["5_name_bids"]["would"])
+        # and again the same ET day: under, over -> not twice a day
+        b.sink("orders", [ev(b.now + 1, "amend", "n2", price_cents=50, count=100)])
+        b.now += 300
+        d.read()
+        b.sink("orders", [ev(b.now + 1, "amend", "n2", price_cents=50, count=220000)])
+        b.now += 300
+        self.assertIsNone(d.read()["limits"]["5_name_bids"]["would"])
+
+    def test_the_first_read_on_the_rule_counts_what_mailed_today_as_over(self):
+        b = self.box
+        b.sink("orders", [place(b.now - 60, "n1", "KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 220000)])
+        d = b.daemon()
+        d.state["limits"] = {"5_name_bids": {"warned": {"WMOO": "2026-12-09"}}}    # an older state
+        self.assertIsNone(d.read()["limits"]["5_name_bids"]["would"])
+
+    def test_the_emails_one_per_read_with_its_page(self):
+        b = self.box
+        b.sink("orders", [place(b.now - 60, "e1", "KXBTCEVENT-04FEB270915-T4750000", "bid", 50, 240000)])
+        d = b.daemon()
+        line = D.run_once(d)                              # trip_pending: nothing new
+        self.assertEqual((b.sent, line["email"]), ([], None))
+        b.now += 40
+        line = D.run_once(d)
+        self.assertEqual(len(b.sent), 1)
+        subj, body, html = b.sent[0]
+        self.assertTrue(subj.startswith("RISK DAEMON TRIP: 6. Resting per event: KXBTCEVENT-04FEB270915 $120,000"), subj)
+        self.assertIn("warnings only: it never cancels or halts anything", body)
+        self.assertIn("Lines: warn $75,000 / trip $100,000; KXFRENCHPRES-27: $200,000 / $250,000", body)
+        self.assertIn("run-logs/risk/DISABLE", body)
+        self.assertIn("<table", html)
+        self.assertEqual((line["email"]["sent"], line["email"]["items"]), (True, 1))
+        with open(os.path.join(b.risk, "shadow_2026-12-09.jsonl"), encoding="utf-8") as fh:
+            self.assertEqual(json.loads(fh.readlines()[-1])["email"]["subject"], subj)
+        b.now += 300                                       # still over: the trip mailed today
+        self.assertIsNone(D.run_once(d)["email"])
+        self.assertEqual(len(b.sent), 1)
+
+    def test_a_failed_send_is_queued_and_retried_and_the_off_switch_drops(self):
+        b = self.box
+        b.send_rc = 1
+        b.sink("orders", [place(b.now - 60, "n1", "KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 220000)])
+        d = b.daemon()
+        line = D.run_once(d)
+        self.assertEqual((line["email"]["sent"], line["email"]["queued"], line["email"]["why"]), (False, 1, "SMTP down"))
+        b.send_rc = 0
+        b.now += 300
+        b.heartbeat(b.now - 5)
+        line = D.run_once(d)                               # nothing new: the queued WARN goes now
+        self.assertEqual((line["email"]["sent"], line["email"]["retried"]), (True, 1))
+        self.assertEqual(len(b.sent), 2)
+        self.assertEqual(d.state["outbox"], [])
+        # the off switch: a DISABLE file drops the items, sends nothing
+        os.makedirs(b.risk, exist_ok=True)
+        with open(os.path.join(b.risk, "DISABLE"), "w", encoding="utf-8") as fh:
+            fh.write("x")
+        b.sink("orders", [place(b.now - 60, "e1", "KXBTCEVENT-04FEB270915-T4750000", "bid", 50, 240000)])
+        b.now += 300
+        b.heartbeat(b.now - 5)
+        D.run_once(d)
+        b.now += 40
+        b.heartbeat(b.now - 5)
+        line = D.run_once(d)
+        self.assertEqual(line["email"], {"off": "run-logs/risk/DISABLE", "items": 1})
+        self.assertEqual(len(b.sent), 2)
+        with unittest.mock.patch.dict(os.environ, {D.EMAIL_OFF_ENV: "0"}):
+            os.remove(os.path.join(b.risk, "DISABLE"))
+            self.assertEqual(D.email_off(b.risk), "RISK_DAEMON_EMAIL=0")
+        with unittest.mock.patch.dict(os.environ, {D.EMAIL_OFF_ENV: "1"}):
+            self.assertIsNone(D.email_off(b.risk))
+
+    def test_the_sender_refuses_under_the_test_sandbox(self):
+        rc, msg = D.send_email("RISK DAEMON test", "body", "<p>x</p>", self.box.risk)
+        self.assertEqual(rc, 3)
+        self.assertIn("test sandbox", msg)
+        self.assertFalse(os.path.exists(os.path.join(self.box.risk, D.EMAIL_HTML_FILE)))
+
+    def test_the_thursday_closure_reads_closed_never_an_alert(self):
+        b = self.box
+        b.now = datetime(2026, 12, 10, 3, 3, tzinfo=ET).timestamp()            # Thursday 03:03 ET
+        b.heartbeat(b.now - 5)
+        k = FakeKalshi()
+        k.resp["/exchange/status"] = {"trading_active": False, "exchange_active": True}
+        d = b.daemon(getter=k, key="ok")
+        line = D.run_once(d)
+        m8 = line["limits"]["8_venue"]
+        self.assertEqual(m8["state"], "closed")
+        self.assertEqual(m8["value"], "closed: trading off in Kalshi's published closure to Thu 05:00 ET")
+        self.assertIsNone(m8["would"])
+        k.fail = {"/exchange/status"}                       # failed reads in the closure: closed too
+        for _ in range(3):
+            b.now += 30
+            b.heartbeat(b.now - 5)
+            m8 = d.read()["limits"]["8_venue"]
+        self.assertEqual((m8["state"], m8["would"]), ("closed", None))
+        k.fail = set()
+        b.now = datetime(2026, 12, 10, 5, 6, tzinfo=ET).timestamp()            # 6 min past: grace
+        b.heartbeat(b.now - 5)
+        self.assertEqual(d.read()["limits"]["8_venue"]["state"], "closed")
+        b.now = datetime(2026, 12, 10, 6, 0, tzinfo=ET).timestamp()            # still off at 06:00: alert
+        b.heartbeat(b.now - 5)
+        line = D.run_once(d)
+        self.assertEqual((line["limits"]["8_venue"]["state"], line["limits"]["8_venue"]["would"]),
+                         ("alert", "alert (venue)"))
+        self.assertTrue(b.sent[-1][0].startswith("RISK DAEMON ALERT: 8. Venue: trading off"), b.sent[-1][0])
+        # a flap (a good read, then off again) within 6 h does not mail twice
+        k.resp["/exchange/status"] = {"trading_active": True, "exchange_active": True}
+        b.now += 300
+        d.read()
+        k.resp["/exchange/status"] = {"trading_active": False, "exchange_active": True}
+        b.now += 300
+        self.assertIsNone(d.read()["limits"]["8_venue"]["would"])
+        self.assertEqual(sum(1 for c in k.calls if c[0] == D.SCHEDULE_PATH), 1)      # read once, kept 6 h
 
     def test_a_dead_bot_with_orders_resting(self):
         b = self.box
@@ -712,7 +871,8 @@ class IndependenceTests(unittest.TestCase):
 
     def test_it_imports_no_bot_module(self):
         allowed = {"argparse", "heapq", "json", "math", "os", "re", "sys", "time", "collections", "datetime",
-                   "typing", "zoneinfo", "winreg", "psutil", "kalshi_reads"}
+                   "typing", "zoneinfo", "winreg", "psutil", "kalshi_reads",
+                   "subprocess", "alert_html"}       # the emails: send_alert_email.py, the page
         mods = set()
         for node in ast.walk(ast.parse(self._source())):
             if isinstance(node, ast.Import):
@@ -730,7 +890,7 @@ class IndependenceTests(unittest.TestCase):
             self.assertNotIn(bad, src, bad)
         # every write goes to the risk folder: the line file and the state file
         writes = [ln.strip() for ln in src.splitlines() if 'open(' in ln and ('"w"' in ln or '"a"' in ln)]
-        self.assertEqual(len(writes), 2, writes)
+        self.assertEqual(len(writes), 3, writes)          # + email_last.html, beside the state
 
     def test_the_limits_mirror_section_4_as_picked(self):
         L = D.LIMITS
@@ -747,7 +907,7 @@ class IndependenceTests(unittest.TestCase):
                                                             {"KXFRENCHPRES-27": [200000.0, 250000.0]}))
         self.assertEqual((L["7_group_stress"]["warn_x_cap"], L["7_group_stress"]["trip_x_cap"]), (1.5, 2.0))
         self.assertEqual((L["8_venue"]["failed_reads"], L["8_venue"]["failed_window_s"]), (3, 120.0))
-        self.assertEqual((D.CONFIRM_MIN_GAP_S, D.INTERVAL_S, D.MODE), (30.0, 300.0, "shadow"))
+        self.assertEqual((D.CONFIRM_MIN_GAP_S, D.INTERVAL_S, D.MODE), (30.0, 300.0, "warn"))
 
 
 if __name__ == "__main__":
