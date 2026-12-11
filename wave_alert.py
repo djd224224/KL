@@ -1595,7 +1595,9 @@ def _upcoming_window(w: dict, now: datetime, fetch_titles: bool) -> dict:
     rest_x, rest_few = names_of(denied, "x"), names_of(few, "-")
     rest = rest_x + rest_few
     names = (first + rest)[:N_NAMES]
-    titles = event_titles([n["event"] for n in names]) if fetch_titles else {}
+    # the page names each series' richest event too, past the 10 names (one read each, at most 40)
+    tops = [r["event_list"][0]["event"] for r in green + held + denied + few if r.get("event_list")]
+    titles = event_titles([n["event"] for n in names] + tops, cap=4 * N_NAMES) if fetch_titles else {}
     for n in first + rest:
         n["name"] = titles.get(n["event"]) or n["name"]
 
@@ -1654,7 +1656,11 @@ def _upcoming_window(w: dict, now: datetime, fetch_titles: bool) -> dict:
           for i, n in enumerate(names, 1)]
     return {"head": head, "size": size, "short": short_head, "whys": whys, "status": status,
             "names": names, "body": [x for x in b if x is not None], "green": bool(green),
-            "loud": bool(green) or shape, "rank": 0 if green else 1 if shape else 3}
+            "loud": bool(green) or shape, "rank": 0 if green else 1 if shape else 3,
+            # the page's parts (_upcoming_html)
+            "kind": "window", "w": w, "when": when, "shape": shape, "pf": pf, "titles": titles,
+            "groups": {"green": green, "held": held, "denied": denied, "few": few, "already": already,
+                       "before": before}}
 
 
 def _upcoming_relight(w: dict, now: datetime, kind: str = "relight") -> dict:
@@ -1715,10 +1721,13 @@ def _upcoming_relight(w: dict, now: datetime, kind: str = "relight") -> dict:
     return {"head": head, "size": size,
             "short": f"{when}: {names} {'renews' if renewal else 'relights'} {mk:,} mkts", "whys": [why],
             "status": status, "names": [], "body": b, "green": False, "loud": bool(fails),
-            "rank": 2 if fails else 4}
+            "rank": 2 if fails else 4,
+            # the page's parts (_upcoming_html)
+            "kind": kind, "when": when, "waves": waves, "pfs": pfs, "fails": fails, "errs": errs,
+            "ev": ev, "mk": mk, "pool": pool, "why": why}
 
 
-def upcoming_msg(u: dict, fetch_titles: bool = True):
+def upcoming_msg(u: dict, fetch_titles: bool = True, want_html: bool = False):
     """An ADVANCE NOTICE from `wave_detect.py --upcoming --json` (Jack 2026-11-14: "market-wave
     skill should also scan upcoming rewards markets and callout if a wave would be greenlit so i
     have advanced notice"): a wave the 24/7 check would list when its programs start, in the
@@ -1738,7 +1747,7 @@ def upcoming_msg(u: dict, fetch_titles: bool = True):
             parts.append((str(w.get("start")), "renewal", w))
     if not parts:
         head = "UPCOMING: no new wave would be greenlit or held for you"
-        return head, head, "market-wave upcoming: " + head, head, False
+        return (head, head, "market-wave upcoming: " + head, head, False) + ((None,) if want_html else ())
     built = []
     for start, fn, w in parts:
         p = fn(w, now, False) if callable(fn) else _upcoming_relight(w, now, fn or "relight")
@@ -1773,7 +1782,194 @@ def upcoming_msg(u: dict, fetch_titles: bool = True):
              f"once per start; the 24/7 check sends its own WAVE alert when it lists, the relight alert when "
              f"pass 7 relists.",
              "Your call on any of it: answer in a Claude session before the start."]
-    return text, push, "market-wave upcoming: " + push, "\n".join(body), any(p["loud"] for p in built)
+    out = (text, push, "market-wave upcoming: " + push, "\n".join(body), any(p["loud"] for p in built))
+    return out + (_upcoming_html(u, built),) if want_html else out
+
+
+# THE UPCOMING NOTICE AS A PAGE (Jack 2026-12-10, of "market-wave upcoming: UPCOMING, YOUR CALL Sat
+# 12:00 AM ET (in 26 h): 5 events would be held for you, 0 greenlit, 1 denied, 4 not a wave": "this
+# email format still too hard to read. and why is '-7. When will Bitcoin fall below $25k?
+# [KXBTCPRICE-25000, $158/day]' denied? crypto prices should be allowed"). The WAVE? and RELIGHT
+# emails got pages on 12/07 (b4c2d2c); this one stayed a plain-text wall whose 10 names ran every
+# group together behind one-letter marks, so a "-" (not a wave) read as denied. The page: each
+# start window's takeaway and what Jack has to do, the counts, then one table per group -- the
+# NOT A WAVE table saying what the bot does with each series now (KXBTCPRICE: its crypto family
+# quotes 4 of 11) -- then a relight / renewal's waves; the text part stays as it was.
+UPCOMING_FINE = ("wave_detect.py --upcoming (the waves task's pass 11, every 15 min) judges Kalshi's upcoming "
+                 "programs the way the 24/7 check will at the start: the same verdicts, 5+ events in a series and "
+                 "the wave bar (40 mkts or $1,000/day) per start window. Nothing has been listed. Each series is "
+                 "noticed once per start; at the start the 24/7 check sends its own WAVE alert, pass 7 the relight "
+                 "alert.")
+
+
+def bot_now_cell(r: dict) -> str:
+    """What the bot does with a series the wave check leaves to it, for the page."""
+    import alert_html as ah
+    n, q = r.get("markets") or 0, r.get("quoted") or 0
+    cell = f"quotes {q} of {n} now" if q else "quotes none now"
+    why = r.get("why") or []
+    if any(w.startswith("info-risk gate") for w in why):
+        cell += ah.small("the info-risk gate holds it: one person decides it")
+    elif any(w.startswith("news-driven") for w in why):
+        cell += ah.small("news-driven politics: off every wave")
+    elif r.get("verdict") == "MEMBER":
+        cell += ah.small("its family's rules decide which")
+    return cell
+
+
+def _upcoming_series_table(rows, why_fn, titles: dict, now_col: bool = False) -> str:
+    import alert_html as ah
+    out = []
+    for r in sorted(rows, key=lambda r: -r["pool_day"]):
+        el = r.get("event_list") or []
+        ev = ""
+        if el:
+            e = el[0]
+            ev = ah.esc(titles.get(e["event"]) or e.get("name") or e["event"]) + ah.small(
+                ah.esc(e["event"]) + (f" +{r['events'] - 1} more" if r["events"] > 1 else ""))
+        cells = [f"<b>{ah.money(r['pool_day'])}</b>", f"<b>{ah.esc(r['series'])}</b>"
+                 + (ah.small(ah.esc(short(r.get("title") or "", 60))) if r.get("title") else ""),
+                 ev, f"{r['events']:,}", f"{r['markets']:,}"]
+        cells.append(bot_now_cell(r) if now_col else why_fn(r))
+        out.append(cells)
+    return ah.table(["Pools", "Series", "Event", "Events", "Mkts", "The bot now" if now_col else "Why"], out,
+                    right={0, 3, 4}, widths={0: "70px"}, nowrap={0})
+
+
+def _upcoming_window_html(p: dict) -> list:
+    import alert_html as ah
+    g = p["groups"]
+    green, held, denied, few = g["green"], g["held"], g["denied"], g["few"]
+    titles, when, pf = p.get("titles") or {}, p["when"], p.get("pf")
+    g_ev, g_mk, g_pool = (sum(r[k] for r in green) for k in ("events", "markets", "pool_day"))
+    h_ev, h_mk, h_pool = (sum(r[k] for r in held) for k in ("events", "markets", "pool_day"))
+    d_ev, f_ev = sum(r["events"] for r in denied), sum(r["events"] for r in few)
+    fail = (pf or {}).get("fail") or []
+    if green:
+        head, tone = f"{when}: a wave would list itself", "good"
+        sub = f"{plural(g_ev, 'event')}, {g_mk:,} mkts, {ah.money(g_pool)} of pools"
+        if fail:
+            move, mtone = f"Fix this before the start, or nothing lists: preflight FAILs now ({fail[0]}).", "bad"
+        else:
+            move, mtone = ("Nothing. At the start auto mode lists it on the default preset if preflight passes then. "
+                           "To keep it off, say so in a Claude session before the start."), "good"
+    else:
+        head, tone = (f"{when}: a new shape is your call" if p.get("shape")
+                      else f"{when}: {plural(h_ev, 'event')} for your call"), "amber"
+        sub = f"{plural(h_ev, 'event')}, {h_mk:,} mkts, {ah.money(h_pool)} of pools"
+        move, mtone = ("Your call. Nothing lists by itself: to list one, name its series in a Claude session before "
+                       "the start. Do nothing and it stays off."), "amber"
+        if p.get("shape") and pf and not pf.get("error"):
+            move += (f" Preflight now, if you say yes: FAIL ({fail[0]})." if fail else " Preflight now, if you say "
+                     "yes: PASS.")
+    parts = [ah.headline(ah.esc(head), tone=tone, sub_html=ah.esc(sub)),
+             ah.p(f'<b style="color:{ah.color(mtone)}">Your move:</b> {ah.esc(move)}'),
+             ah.tiles([("Would list", f"{g_ev:,}", "good" if g_ev else "muted"),
+                       ("Your call", f"{h_ev:,}", "amber" if h_ev else "muted"),
+                       ("Denied", f"{d_ev:,}", "muted"),
+                       ("Not a wave", f"{f_ev:,}", "muted", "the bot decides these" if f_ev else "")])]
+    if green:
+        parts += [ah.h("Would list itself at the start", g_ev, tone="good"),
+                  _upcoming_series_table(green, lambda r: ah.esc(
+                      "5+ events, settles 14d+ out, a shape you've run" if r["verdict"] == "FIT"
+                      else "settles in 1-14d: base size, no multipliers"), titles)]
+    if held:
+        def held_why(r):
+            c = why_cell(upcoming_reason(r))
+            if r["verdict"] == "NEW":
+                c += "".join(ah.small(ah.esc(ascii_text(x))) for x in (r.get("why") or []))
+            return c
+        parts += [ah.h("Your call", h_ev, tone="amber"), _upcoming_series_table(held, held_why, titles)]
+        if any(r["verdict"] == "NEW" for r in held):
+            parts.append(ah.note(ah.esc(NEW_SHAPE_NOTE)))
+
+    if denied:
+        def denied_why(r):
+            c = why_cell(upcoming_reason(r))
+            if r.get("alerted_before"):
+                c += ah.small(ah.esc(f"put to you {str(r['alerted_before'])[:10]}: stays off unless you name it"))
+            return c
+        parts += [ah.h("Denied: the wave check won't list these", d_ev),
+                  _upcoming_series_table(denied, denied_why, titles)]
+    if few:
+        parts += [ah.h("Not a wave: under 5 events in their series", f_ev),
+                  ah.note("Not denied: the wave check lists only a series with 5+ events (your 11/08 rule), so it "
+                          "leaves these to the bot's own rules, as every day. The last column is what the bot "
+                          "quotes now. To put one on a wave anyway, name it in a Claude session."),
+                  _upcoming_series_table(few, None, titles, now_col=True)]
+    if g["already"]:
+        parts.append(ah.note("<b>Already handled</b> (the bot or a wave quotes them; not counted): " + ah.chips(
+            f"{ah.esc(r['series'])} {r['verdict'].lower()}" for r in g["already"])))
+    if g["before"]:
+        parts.append(ah.note("<b>Put to you before</b> (the start won't re-trigger them): " + ah.chips(
+            f"{ah.esc(r['series'])} ({str(r['alerted_before'])[:10]})" for r in g["before"])))
+    if pf:
+        mode = "pvd_waves.py preflight" + (" --auto" if green else ", as if you said yes")
+        if pf.get("error"):
+            parts.append(ah.note(ah.esc(f"Preflight now ({mode}): could not run -- {pf['error']}")))
+        else:
+            rows = ([[f'<b style="color:{ah.BAD}">FAIL</b>', ah.esc(ascii_text(x))] for x in fail]
+                    + [[f'<span style="color:{ah.AMBER}">WARN</span>', ah.esc(ascii_text(x))]
+                       for x in pf.get("warn") or []])
+            parts.append(ah.h(f"Preflight now: {'FAIL' if fail else 'PASS'}", tone="bad" if fail else "good"))
+            parts.append(ah.note(ah.esc(f"{mode}, {pf.get('at')}: {pf.get('pass', 0)} pass, {len(fail)} fail, "
+                                        f"{len(pf.get('warn') or [])} warn")))
+            if rows:
+                parts.append(ah.table(["", "Check"], rows, widths={0: "50px"}))
+    w = p.get("w") or {}
+    parts.append(ah.note(ah.esc(f"Programs start {w.get('start')}"
+                                + (f" to {w.get('last_start')}" if w.get("last_start") != w.get("start") else "")
+                                + f": {plural(w.get('programs') or 0, 'market')} in this window.")))
+    return parts
+
+
+def _upcoming_relight_html(p: dict) -> list:
+    import alert_html as ah
+    renewal = p["kind"] == "renewal"
+    names = ", ".join(p["waves"])
+    head = f"{p['when']}: {names} {'renews' if renewal else 'relists'} {plural(p['ev'], 'event')} by itself"
+    if p["fails"]:
+        n, f_ = p["fails"][0]
+        move, tone = f"Fix this before the start: preflight FAILs on {n} now ({f_}).", "bad"
+    elif p["errs"]:
+        move, tone = f"Nothing, but preflight could not run on {p['errs'][0][0]} now ({p['errs'][0][1]}).", "amber"
+    else:
+        move, tone = ("Nothing. Pass 7 re-lists them at the start on the wave's current args; the relight email "
+                      "then says what listed."), "blue"
+    rows = []
+    for n, x in p["waves"].items():
+        pf = p["pfs"].get(n) or {}
+        if not pf:
+            pre = ""
+        elif pf.get("error"):
+            pre = "could not run"
+        elif pf.get("fail"):
+            pre = f'<b style="color:{ah.BAD}">FAIL</b>' + ah.small(ah.esc(ascii_text(pf["fail"][0])))
+        else:
+            pre = "PASS" + (ah.small(plural(len(pf["warn"]), "warning")) if pf.get("warn") else "")
+        rows.append([f"<b>{ah.esc(n)}</b>", ah.esc(", ".join(x["series"])), f"{x['events']:,}",
+                     f"{x['markets']:,}", ah.money(x["pool_day"])]
+                    + ([f"{x.get('listed', 0):,}"] if renewal else []) + [pre])
+    cols = ["Wave", "Series", "Events", "Mkts", "Pools"] + (["On the list now"] if renewal else []) + ["Preflight now"]
+    return [ah.headline(ah.esc(head), tone="bad" if p["fails"] else "blue",
+                        sub_html=ah.esc(f"{p['mk']:,} mkts, {ah.money(p['pool'])} of pools")),
+            ah.p(f'<b style="color:{ah.color(tone)}">Your move:</b> {ah.esc(move)}'),
+            ah.table(cols, rows, right={2, 3, 4, 5} if renewal else {2, 3, 4}),
+            ah.note(ah.esc(p["why"][len("Why: "):][:1].upper() + p["why"][len("Why: ") + 1:] + "."))]
+
+
+def _upcoming_html(u: dict, built: list) -> str:
+    """The upcoming notice's HTML part: each part (a start window, a relight, a renewal) in
+    the order the text leads with them."""
+    import alert_html as ah
+    parts = []
+    for i, p in enumerate(built):
+        if i:
+            parts.append(f'<hr style="border:0;border-top:1px solid {ah.LINE};margin:22px 0 14px 0">')
+        parts += _upcoming_window_html(p) if p.get("kind") == "window" else _upcoming_relight_html(p)
+    parts.append(ah.note(ah.esc(f"Checked {u.get('at')}: {u.get('markets', 0):,} markets in upcoming programs "
+                                f"starting within {u.get('horizon_hours', 72):g} h. " + UPCOMING_FINE)))
+    return ah.page(*parts)
 
 
 def with_report(page: str, report_md: str) -> str:
@@ -1854,6 +2050,7 @@ def main() -> int:
     up.add_argument("--upcoming", required=True)
     up.add_argument("--send", action="store_true")
     up.add_argument("--no-titles", action="store_true", help="skip the event-title reads (tests)")
+    up.add_argument("--html-out", help="also write the email's HTML part here (a preview)")
     a = ap.parse_args()
     html = None
 
@@ -1889,7 +2086,12 @@ def main() -> int:
         bait_r = load(a.bait)
         text, push, subject, body, do_text = bait_msg(bait_r)
     elif a.kind == "upcoming":
-        text, push, subject, body, do_text = upcoming_msg(load(a.upcoming), fetch_titles=not a.no_titles)
+        u = load(a.upcoming)
+        try:
+            text, push, subject, body, do_text, html = upcoming_msg(u, fetch_titles=not a.no_titles, want_html=True)
+        except Exception as ex:  # noqa: BLE001  (the page never holds the alert back: text only)
+            print(f"(no HTML part: {ex!r})")
+            text, push, subject, body, do_text = upcoming_msg(u, fetch_titles=not a.no_titles)
     else:
         rr = load(a.relight)
         try:

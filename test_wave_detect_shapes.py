@@ -178,6 +178,35 @@ class ShapeTests(unittest.TestCase):
         # no verdict on file (open): the shape rules decide, as before
         self.assertEqual(self.judge("KXZZRUN", elec)["verdict"], "FIT")
 
+    def test_a_held_series_under_5_events_is_not_a_wave(self):
+        # Jack 2026-12-10, of "UPCOMING, YOUR CALL Sat 12:00 AM ET: 5 events would be held for
+        # you" (five ONE-event one-person series): under 5 events is not a wave, gate or not --
+        # FEW, the gate's line kept beside it; it never counts toward the your-call bar
+        elec = {"category": "Elections", "settlement_sources": NEWS}
+        held = {"KXZZLEAVE": {"verdict": "hold", "kind": "runs or quits", "word": "leave their role"}}
+        g, ms = rows("KXZZLEAVE", n_events=1, per=40)          # one event, 40 strikes: over the 40-market bar
+        with mock.patch.object(wd.imm, "INFO_RISK_HELD", held), \
+                mock.patch.object(wd.imm, "INFO_RISK_KEEP", set()), \
+                mock.patch.object(wd.imm, "INFO_RISK_GATE", True):
+            r = wd.judge("KXZZLEAVE", g, ms, elec, self.ctx, Args(), NOW)
+            self.assertEqual(r["verdict"], "FEW")
+            self.assertEqual(r["why"], ["1 event(s) lit: a wave needs 5+ in one series",
+                                        'info-risk gate: runs or quits ("leave their role"): one person '
+                                        'or office decides it, when it chooses'])
+            c = wd.wave_call([r], {}, Args())
+            self.assertFalse(c["wave"] or c["needs_jack"])
+            # the bot quoting it still reads QUOTED (already handled), as any series
+            self.ctx["quoted"] = set(g["markets"])
+            self.assertEqual(wd.judge("KXZZLEAVE", g, ms, elec, self.ctx, Args(), NOW)["verdict"], "QUOTED")
+            self.ctx["quoted"] = set()
+            # WAVE_FEW_FIRST=0: the 12/03 order, the gate first
+            with mock.patch.dict(wd.os.environ, {"WAVE_FEW_FIRST": "0"}):
+                r = wd.judge("KXZZLEAVE", g, ms, elec, self.ctx, Args(), NOW)
+                self.assertEqual(r["verdict"], "CHECK")
+                self.assertTrue(wd.wave_call([r], {}, Args())["needs_jack"])
+        # no gate: FEW as before
+        self.assertEqual(self.judge("KXZZLEAVE", elec, n_events=1, per=40)["verdict"], "FEW")
+
 
 if __name__ == "__main__":
     unittest.main()

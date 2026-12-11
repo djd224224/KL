@@ -345,6 +345,12 @@ def info_risk_hold(s: str):
     return imm.info_risk_held(s)
 
 
+def info_risk_why(hv: dict) -> str:
+    """The info-risk gate's line in a row's `why` (wave_alert.why_cell parses it)."""
+    return (f"info-risk gate: {hv.get('kind')} (\"{hv.get('word')}\"): one person or "
+            f"office decides it, when it chooses")
+
+
 def quick_verdict(s: str, tick: list, ctx: dict, min_events: int, at: datetime) -> str:
     """The verdicts judge() reaches without a Kalshi read ('' = read the markets first)."""
     n = len(tick)
@@ -435,13 +441,28 @@ def judge(s: str, g: dict, ms: dict, meta: dict, ctx: dict, a, now: datetime) ->
     why = []
     reg_w = registry_wave(ctx, s, now)
     dated = ""
+    # UNDER 5 EVENTS IS NOT A WAVE, GATE OR NOT (Jack 2026-12-10, of "UPCOMING, YOUR CALL Sat
+    # 12:00 AM ET: 5 events would be held for you": "this email format still too hard to read").
+    # The info-risk gate (12/03) and the news-driven rule (11/28) were judged ahead of the 5+-event
+    # rule, so a ONE-event series either holds read CHECK and counted toward the your-call bar:
+    # every series held for Jack in the 12/11 72 h read (32 of 32) was one event, a one-person
+    # market (KXTRUMPADMINLEAVE, 40 strikes of one event, alone cleared the 40-market bar). Such a
+    # series is never a wave (Jack 2026-11-08: "only enroll WAVES, meaning 5+ more events in the
+    # same family"), and Jack 2026-12-10 rules one-person markets out of the main strategy, so it
+    # reads FEW: not a wave, the bot's own rules decide it (and its gate still holds it there; the
+    # gate's line stays in `why`). WAVE_FEW_FIRST=0 = the 12/03 order.
+    few_first = os.environ.get("WAVE_FEW_FIRST", "1") != "0"
+    few = few_first and len(events) < a.min_events
+    few_why = f"{len(events)} event(s) lit: a wave needs {a.min_events}+ in one series"
     nout = imm.politics_news_wave_out(s)
     if nout is not None:
         # POLITICS: NEWS-DRIVEN OUT (Jack 2026-11-28: "Waves should also not include
         # these"; since 11/30 every series the rule covers, its pause over or not):
         # pvd_scan never lists it, the bot reads its entries as off their wave
-        verdict = "CHECK"
+        verdict = "FEW" if few else "CHECK"
         reg_w = ""                  # no relight: pass 7 lists none of it
+        if few:
+            why.append(few_why)
         why.append(f"news-driven: Politics news-rule evidence since "
                    f"{str(nout.get('at'))[:10]}, off every wave" if nout.get("at") else
                    "news-driven: a Politics auto member, off every wave for its news risk")
@@ -452,14 +473,13 @@ def judge(s: str, g: dict, ms: dict, meta: dict, ctx: dict, a, now: datetime) ->
             w_ = (ctx.get("reg_series") or {}).get(s) or {}
             why.append(f"relight: registry wave {reg_w} lists it (pass 7)"
                        + (" in the FX close only (Fri 5 PM - Sun 5 PM ET)" if w_.get("window") == "fx-shut" else ""))
-    elif info_risk_hold(s) is not None:
+    elif info_risk_hold(s) is not None and not few:
         # THE INFO-RISK GATE (Jack 2026-12-03, incentive_mm INFO-RISK GATE): one
         # person or office decides it, when it chooses -- no automatic path admits
         # it, a wave included; a list Jack makes by hand still wins (LISTED above)
         hv = info_risk_hold(s) or {}       # not `g`: the series' group, read below
         verdict = "CHECK"
-        why.append(f"info-risk gate: {hv.get('kind')} (\"{hv.get('word')}\"): one person or "
-                   f"office decides it, when it chooses")
+        why.append(info_risk_why(hv))
     elif n_quote >= 0.5 * len(tick):
         verdict = "QUOTED"
     elif n_allowed >= 0.5 * len(tick):
@@ -471,7 +491,10 @@ def judge(s: str, g: dict, ms: dict, meta: dict, ctx: dict, a, now: datetime) ->
         # Jack 2026-11-08: a wave is 5+ events in one family; a one-off event
         # (KXCCLA-28JANALBD, 13 strikes of one company report) is not quoted
         verdict = "FEW"
-        why.append(f"{len(events)} event(s) lit: a wave needs {a.min_events}+ in one series")
+        why.append(few_why)
+        hv = info_risk_hold(s) if few else None
+        if hv is not None:
+            why.append(info_risk_why(hv))      # the bot's gate holds it too
     else:
         ladder = live_price_ladder(s, cat)
         known = cat in KNOWN_SHAPES

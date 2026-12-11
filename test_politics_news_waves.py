@@ -71,10 +71,13 @@ class TestTheScanListsNone(_OutList):
 
 class TestTheDetectorCallsItCheck(_OutList):
 
-    def _g(self, s):
-        return {"markets": {f"{s}-26NOV": {"pool": 300.0, "start": NOW, "end": NOW, "target": 1000.0},
-                            f"{s}-27JUL01": {"pool": 200.0, "start": NOW, "end": NOW, "target": 1000.0}},
-                "pool": 500.0, "start": NOW, "end": NOW}
+    def _g(self, s, months=("26NOV", "27JUL01"), leg=""):
+        # with no market read, an event is the ticker less its last part: a `leg` makes each month its own
+        return {"markets": {f"{s}-{m}{leg}": {"pool": 100.0, "start": NOW, "end": NOW, "target": 1000.0}
+                            for m in months},
+                "pool": 100.0 * len(months), "start": NOW, "end": NOW}
+
+    FIVE = ("26NOV", "26DEC", "27JAN", "27FEB", "27JUL01")
 
     def test_out_is_check_not_listed_and_no_relight(self):
         # both series belong to a registry wave (w1111-pol lists KXDCSTATEHOODHOUSE)
@@ -86,7 +89,8 @@ class TestTheDetectorCallsItCheck(_OutList):
                                                    ctx, 5, NOW), "CHECK")
         self.assertEqual(wave_detect.quick_verdict("KXIN", list(self._g("KXIN")["markets"]),
                                                    ctx, 5, NOW), "LISTED")
-        r = wave_detect.judge("KXOUT", self._g("KXOUT"), {}, {}, ctx, a, NOW)
+        g5 = self._g("KXOUT", self.FIVE, leg="-Y")
+        r = wave_detect.judge("KXOUT", g5, {}, {}, ctx, a, NOW)
         self.assertEqual(r["verdict"], "CHECK")
         self.assertFalse(r["relight"])
         self.assertEqual(r["registry_wave"], "")
@@ -96,6 +100,22 @@ class TestTheDetectorCallsItCheck(_OutList):
         self.assertIn("news-driven", wave_alert.deny_reason(r))
         r = wave_detect.judge("KXIN", self._g("KXIN"), {}, {}, ctx, a, NOW)
         self.assertEqual((r["verdict"], r["registry_wave"], r["relight"]), ("LISTED", "w1111-pol", True))
+
+    def test_out_under_5_events_is_not_a_wave_and_never_relights(self):
+        # Jack 2026-12-10, of a your-call email of one-event series: under 5 events is not a
+        # wave whatever holds it -- FEW, not a your-call CHECK; still no relight, the rule said
+        ctx = {"listed": set(), "quoted": set(), "reg_series": {"KXOUT": {"wave": "w1111-pol", "cap": None}}}
+        a = argparse.Namespace(min_events=5, min_days_out=14, min_soon_days=1)
+        r = wave_detect.judge("KXOUT", self._g("KXOUT"), {}, {}, ctx, a, NOW)
+        self.assertEqual((r["verdict"], r["registry_wave"], r["relight"]), ("FEW", "", False))
+        self.assertEqual(r["why"], ["1 event(s) lit: a wave needs 5+ in one series",
+                                    "news-driven: Politics news-rule evidence since 2026-11-28, off every wave"])
+        self.assertEqual(wave_alert.deny_reason(r), "not a wave: under 5 events in its series")
+        c = wave_detect.wave_call([r], {}, argparse.Namespace(min_markets=1, min_pool=1.0))
+        self.assertFalse(c["wave"] or c["needs_jack"])
+        with mock.patch.dict(os.environ, {"WAVE_FEW_FIRST": "0"}):       # the 12/03 order
+            self.assertEqual(wave_detect.judge("KXOUT", self._g("KXOUT"), {}, {}, ctx, a, NOW)["verdict"],
+                             "CHECK")
 
 
 class TestTheDarkCheckNamesIt(_OutList):
@@ -143,6 +163,12 @@ class TestEveryPoliticsMemberOffWaves(_OutList):
         g = {"markets": {"KXMEMBER-26NOV": {"pool": 300.0, "start": NOW, "end": NOW, "target": 1000.0}},
              "pool": 300.0, "start": NOW, "end": NOW}
         r = wave_detect.judge("KXMEMBER", g, {}, {}, ctx, a, NOW)
+        self.assertEqual((r["verdict"], r["relight"]), ("FEW", False))      # one event: not a wave (12/10)
+        self.assertIn("news-driven: a Politics auto member, off every wave for its news risk", r["why"])
+        g5 = {"markets": {f"KXMEMBER-{m}-Y": {"pool": 60.0, "start": NOW, "end": NOW, "target": 1000.0}
+                          for m in ("26NOV", "26DEC", "27JAN", "27FEB", "27MAR")},
+              "pool": 300.0, "start": NOW, "end": NOW}
+        r = wave_detect.judge("KXMEMBER", g5, {}, {}, ctx, a, NOW)
         self.assertEqual((r["verdict"], r["relight"]), ("CHECK", False))
         self.assertIn("news-driven: a Politics auto member, off every wave for its news risk", r["why"])
         why = pvd_waves.dark_off_reason({"event": "KXMEMBER-26NOV"}, "w1111-pol", {"waves": {}})

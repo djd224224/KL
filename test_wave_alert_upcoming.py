@@ -184,6 +184,65 @@ class UpcomingAlertTests(unittest.TestCase):
         self.assertTrue(text.startswith("UPCOMING WAVE Sun 12:00 AM ET"))
         self.assertIn("Also: Mon 1:00 PM ET (in 2 days): w1114-cryptoev relights 500 mkts", text)
 
+    def test_the_page(self):
+        # Jack 2026-12-10, of "UPCOMING, YOUR CALL Sat 12:00 AM ET (in 26 h): 5 events would be held
+        # for you, 0 greenlit, 1 denied, 4 not a wave": "this email format still too hard to read. and
+        # why is '-7. When will Bitcoin fall below $25k? [KXBTCPRICE-25000, $158/day]' denied?"
+        btc = dict(series("KXBTCPRICE", "FEW", 1, 158.0, ["1 event(s) lit: a wave needs 5+ in one series"]),
+                   markets=11, quoted=4)
+        held = series("KXONEPERSON", "FEW", 1, 571.0, ["1 event(s) lit: a wave needs 5+ in one series",
+                                                       'info-risk gate: runs or quits ("leave their role"): one '
+                                                       'person or office decides it, when it chooses'])
+        g = dict(GREEN, series=GREEN["series"] + [btc, held])
+        out = wa.upcoming_msg(dict(UP, windows=[g, HELD]), fetch_titles=False, want_html=True)
+        self.assertEqual(len(out), 6)
+        text, page = out[0], out[5]
+        self.assertEqual(text, wa.upcoming_msg(dict(UP, windows=[g, HELD]), fetch_titles=False)[0])  # text as before
+        self.assertIn("Sun 12:00 AM ET (in 11 h): a wave would list itself", page)
+        self.assertIn("Your move:", page)
+        self.assertIn("Fix this before the start, or nothing lists: preflight FAILs now (shard-0 cash: $3,200 free",
+                      page)
+        self.assertIn("Would list itself at the start", page)
+        self.assertIn("Denied: the wave check won&#x27;t list these", page)
+        self.assertIn("Not a wave: under 5 events in their series", page)
+        self.assertIn("Not denied: the wave check lists only a series with 5+ events", page)
+        # the bot's own quoting, per series: what Jack asked of KXBTCPRICE
+        self.assertIn("quotes 4 of 11 now", page)
+        self.assertIn("the info-risk gate holds it: one person decides it", page)
+        self.assertIn("Put to you before", page)
+        self.assertIn("KXOLD (2026-11-08)", page)
+        self.assertIn("Already handled", page)
+        self.assertIn("Preflight now: FAIL", page)
+        # the second window under a rule, as its own part
+        self.assertIn("Sun 11:00 AM ET (in 22 h): 6 events for your call", page)
+        self.assertIn("Your call. Nothing lists by itself", page)
+        self.assertEqual(page.count("<hr"), 1)
+        self.assertIn(wa.UPCOMING_FINE[:40], page)
+        # nothing new: no page
+        out = wa.upcoming_msg(dict(UP, windows=[window("2026-11-15T01:00:00Z", None, [])]), fetch_titles=False,
+                              want_html=True)
+        self.assertEqual((len(out), out[5]), (6, None))
+
+    def test_the_page_of_a_relight_and_a_renewal(self):
+        rn = {"waves": {"w1111-elec2028": {"series": ["KXRPRESPRIMARY"], "markets": 255, "events": 49,
+                                           "pool_day": 1821.43, "listed": 255, "window": ""}},
+              "fresh_series": ["KXRPRESPRIMARY"], "notice": True,
+              "preflight": {"w1111-elec2028": {"at": "x", "exit": 1, "pass": 8, "warn": [],
+                                               "fail": ["scan budget: $305,000 left of $1,000,000"]}}}
+        rl = {"waves": {"w1114-cryptoev": {"series": ["KXBTCEVENT"], "markets": 500, "events": 8, "pool_day": 3000.0,
+                                           "window": ""}}, "fresh_series": ["KXBTCEVENT"], "notice": True,
+              "preflight": {"w1114-cryptoev": {"at": "x", "exit": 0, "pass": 9, "fail": [], "warn": ["w"]}}}
+        w = dict(window("2026-12-02T05:00:00Z", None, []), renewal=rn)
+        w2 = dict(window("2026-12-02T18:00:00Z", None, []), relight=rl)
+        page = wa.upcoming_msg(dict(UP, at="2026-12-02T03:15:00Z", windows=[w, w2]), fetch_titles=False,
+                               want_html=True)[5]
+        self.assertIn("Wed 12:00 AM ET (in 2 h): w1111-elec2028 renews 49 events by itself", page)
+        self.assertIn("Fix this before the start: preflight FAILs on w1111-elec2028 now (scan budget", page)
+        self.assertIn("On the list now", page)
+        self.assertIn("w1114-cryptoev relists 8 events by itself", page)
+        self.assertIn("Nothing. Pass 7 re-lists them at the start", page)
+        self.assertIn("1 warning", page)
+
     def test_et_when(self):
         now = datetime(2026, 11, 14, 18, 0, tzinfo=timezone.utc)
         self.assertEqual(wa.et_when(datetime(2026, 11, 14, 18, 40, tzinfo=timezone.utc), now), "Sat 1:40 PM ET (in 40 min)")
