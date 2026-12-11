@@ -1258,7 +1258,7 @@ class CollectAndSendTests(Base):
         self.assertLess(md2.index("Sections that failed to render"), md2.index("## 1. Scorecard"))
         self.assertIn("partial line", md2)
         self.assertIn("## 10. The moat", md2)
-        self.assertIn("## 15. Trading ideas", md2)
+        self.assertIn("## 15. Farming ideas", md2)
         self.assertIn("9. Ledger: KeyError", ev2["errors"]["render"])
         with open(os.path.join(d, "evidence.json"), encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)["render_failed"][0]["section"], "9. Ledger")
@@ -1292,7 +1292,7 @@ class CollectAndSendTests(Base):
         text, unknown = rv.evidence_text(ev, ["15", "risk daemon", "head", "nope"])
         self.assertEqual(unknown, ["nope"])
         self.assertTrue(text.startswith("# "), text[:40])      # the head first
-        self.assertLess(text.index("6e. Risk daemon"), text.index("15. Trading ideas"))
+        self.assertLess(text.index("6e. Risk daemon"), text.index("15. Farming ideas"))
         self.assertNotIn("## 1. Scorecard", text)
         idx, unknown = rv.evidence_text(ev, [])
         self.assertEqual(unknown, [])
@@ -2799,7 +2799,7 @@ class IdeasTests(Base):
         self.assertEqual((imm_ideas.CACHE_DIR, imm_ideas.REVIEW_DIR, imm_ideas.TAPE_DIR), live)   # restored
         with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
             md = fh.read()
-        self.assertIn("## 15. Trading ideas", md)
+        self.assertIn("## 15. Farming ideas", md)
         self.assertIn("| KXGOOD | Good | 00-07 |", md)                  # the series' Kalshi title beside it (12/05)
         self.assertEqual(idx["program_life"]["error"], "reward_programs.json missing")
         self.assertIn("| unknown |", md)                                 # no program file: the column says so
@@ -2814,7 +2814,7 @@ class IdeasTests(Base):
             rv.collect(DAY, bootstrap_days=0)
         d = os.path.join(self.review, DAY.isoformat())
         with open(os.path.join(d, "review.md"), "w", encoding="utf-8") as fh:
-            fh.write("# V\n\n## Trading ideas\n- one idea\n")
+            fh.write("# V\n\n## Farming ideas\n- one idea\n")
         with open(os.path.join(d, "findings.json"), "w") as fh:
             json.dump({"verdict": "ok", "findings": [
                 {"fingerprint": "ops:a", "kind": "ops", "severity": "P1", "title": "a", "decision_needed": True,
@@ -2828,16 +2828,17 @@ class IdeasTests(Base):
         self.assertEqual((it["kind"], it["idea"], it["status"]), ("idea", True, "proposed"))
         subject, page, text, _ = sr.build(DAY)
         self.assertIn("1 needs your OK", subject)                        # the idea is not one of the cards
-        self.assertIn("Trading ideas", page)
+        self.assertIn("Farming ideas", page)                          # Jack 2026-12-10: "propose farming ideas"
+        self.assertNotIn("Trading ideas", page)
         self.assertIn("Quote the Good series at night", page)
         self.assertIn("Run the pilot: text", page)
-        self.assertIn("TRADING IDEAS (1)", text)
+        self.assertIn("FARMING IDEAS (1)", text)
         self.assertLess(page.index("The sync is stuck"), page.index("Quote the Good series at night"))
         # a day with none says so
         with open(os.path.join(d, "findings.json"), "w") as fh:
             json.dump({"verdict": "ok", "findings": [], "ideas": []}, fh)
         _, page, text, _ = sr.build(DAY)
-        self.assertIn("No trading idea worth a pilot today.", page)
+        self.assertIn("No farming idea worth a pilot today.", page)
         self.assertIn("Earlier ideas still waiting", page)               # the 11/24 one, still proposed
 
     def test_every_idea_and_every_waiting_one_reaches_the_email(self):
@@ -2865,9 +2866,9 @@ class IdeasTests(Base):
         file_day(DAY - timedelta(days=1), ideas(0, 9))          # the day before: 9, still waiting on Jack
         d = file_day(DAY, ideas(9, 14))                          # today: 5
         with open(os.path.join(d, "review.md"), "w", encoding="utf-8") as fh:
-            fh.write("# V\n\n## Trading ideas\n- every one\n")
+            fh.write("# V\n\n## Farming ideas\n- every one\n")
         _, page, text, _ = sr.build(DAY)
-        self.assertIn("TRADING IDEAS (5)", text)
+        self.assertIn("FARMING IDEAS (5)", text)
         for i in range(9, 14):
             self.assertIn(f"Quote series {i:02d} at night", page)
             self.assertIn(f"Quote series {i:02d} at night", text)

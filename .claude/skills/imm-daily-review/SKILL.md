@@ -1,7 +1,7 @@
 ---
 name: imm-daily-review
 description: >-
-  Daily holistic review of the IMM (incentive_mm.py, Jack's Kalshi liquidity-rewards market maker): the prior ET day's risk-adjusted performance, losses and adverse selection, paying markets it should have quoted, trading ideas from the data (like the MLB nights pilot: a pool the bot skips, quoted only in the window its news avoids), bugs and errors anywhere in the system, data and logging gaps, and whether past fixes worked. Every run also reviews the whole firm's gap to Jack's north star (100x profit, robust risk, a bulletproof system) and sets the day's steps toward it. It writes one morning email with at most three decisions for Jack and keeps a ledger that remembers every finding and re-measures every shipped fix. Runs unattended at 04:30 ET (Task Scheduler "KL imm daily-review" -> run_imm_daily_review.ps1). Use when Jack asks for the daily or morning review, "review yesterday", "how did the IMM do", "what did the review find", to re-run it for a day, about the ledger ("what's open", "status of R-..."), or to carry out an approved finding ("do R-261125-02", "/imm-daily-review apply R-...").
+  Daily holistic review of the IMM (incentive_mm.py, Jack's Kalshi liquidity-rewards market maker): the prior ET day's risk-adjusted performance, losses and adverse selection, paying markets it should have quoted, farming ideas from the data (ways to earn more rewards per dollar of trading cost: pools to enrol, windows like the MLB nights pilot, size where farming is cheap, stand-downs where it costs more than it earns), bugs and errors anywhere in the system, data and logging gaps, and whether past fixes worked. Every run also reviews the whole firm's gap to Jack's north star (100x profit, robust risk, a bulletproof system) and sets the day's steps toward it. It writes one morning email with at most three decisions for Jack and keeps a ledger that remembers every finding and re-measures every shipped fix. Runs unattended at 04:30 ET (Task Scheduler "KL imm daily-review" -> run_imm_daily_review.ps1). Use when Jack asks for the daily or morning review, "review yesterday", "how did the IMM do", "what did the review find", to re-run it for a day, about the ledger ("what's open", "status of R-..."), or to carry out an approved finding ("do R-261125-02", "/imm-daily-review apply R-...").
 ---
 <!-- Dollar amounts in this file are escaped: a backslash before each dollar sign that precedes a digit. When a skill is loaded with arguments, Claude Code replaces every unescaped dollar sign followed by a number with one of the arguments (on 12/05 the daily review's five-dollar bar read as words of the arguments). The loader drops the backslash, so the amount survives. Keep the backslash on any amount you add here; write amounts plainly in what you produce. -->
 
@@ -224,7 +224,16 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - Book the \$0.90-1.00 band as uncertain (paid/est is about 1.1).
 - Don't propose chasing tail share with size (11/17 competitor study: tails are a size race). Mid-price books are where reward per dollar at risk is.
 
-**Step 5b. Trading ideas** (Jack 2026-11-27: "IMM review should investigate and bring trading ideas like the 'mlb overnight' one based on looking at the data"). Every run brings ideas, or says plainly that none cleared the bar.
+**Step 5b. Farming ideas** (Jack 2026-11-27: "IMM review should investigate and bring trading ideas like the 'mlb overnight' one based on looking at the data"; then 2026-12-10: "my strategy is to profitably farm incentive rewards, not to win on trades standalone", and of the review: "but propose farming ideas"). Every run brings farming ideas, or says plainly, lever by lever, that none cleared the bar.
+- **A farming idea earns more rewards per dollar of trading cost.** Its value is always rewards gained minus the trading cost they bring (the family's tax, or the window's own tape), floor-checked. Never a standalone trading idea: a step whose case is that a category's trades would make money on their own is not one (12/10).
+- **Work every lever, every run.** Each has its evidence already:
+  1. **New pools: enrol what pays and we skip.** Step 5's missed markets, section 15's ADD series, and upcoming programs in families where our measured margin is good (enrol first: the moat). One-person series stay out of main-strategy enrolment (Jack 12/10); a night or cheap-book idea may name them.
+  2. **Windows: quote a pool only in the hours its news avoids.** Section 15's night blocks and its quoted windows' LEAN IN calls (below).
+  3. **Size where farming is cheap.** Section 14's PROPOSALS, ADD HOLDOUTS and ADD EXPERIMENT, and section 0b's "Cheapest to farm" busy categories. The 12/06 size study [MOD]: rewards grow about x0.55 of a size step and fills x1.66, so a x1.5 step pays only where the family's tax is under about 0.27. A size step that clears section 14's bar keeps its kind `allocation` (its card and readout); name it in one line under "Farming ideas" too, so every lever reads in one place. One that doesn't clear the bar but sits in a cheap busy category is an idea for a randomized holdout (half its series step), never a plain size-up.
+  4. **Stand down where farming costs more than it earns.** Section 15's STAND DOWN calls and losers list, and section 0b's "Costliest to farm", each read against the rewards it earns (the tax) before it is called a problem.
+  5. **Capture new programs sooner.** A family whose new programs we quote hours after they start (the wave check, the new-programs list; the plan's imm/I6 once built) is an idea to enrol it ahead or widen its auto-enrolment.
+
+  More pools on other venues or on Kalshi's market-maker terms are north-star steps (step 2b), not ideas here.
 - **The pattern** is the MLB nights pilot (d032033, 11/26): a paying pool the bot skips on purpose, whose tape shows its news landing outside one window of the day, quoted in that window only, at x3, under tight stops. Night 1 made +\$16.58 (rewards modelled, trading measured).
 - **Start from evidence section 15** (imm_ideas.py). It lists five things: the blocks that pass Jack's permissive bar; the vetoed ones; the series the scan says to enroll all day (a DAY block's ADD: step 5's job, not a window); the near misses; and the nights members' size check.
   - Every number there is MODELLED except "our own record" (the day archive, MEASURED).
@@ -283,11 +292,11 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   Each idea cites its numbers.
 - **Write every idea that clears the bar and your checks: there is no cap** (Jack 2026-11-30: "yes the review email should allow unlimited ideas"). Each goes in findings.json "ideas" (section 4), best first by floor-checked net over what is left of the program.
   - Until 11/30 the cap was 2 a day, and the scan kept 10. On 11/28 its 10 (cut at the cap) held four night blocks. The review offered core CPI and KXTRUMPADMINLEAVE; KXCPIYOY (+\$24 over its nights) and KXLUTNICKOUT (+\$12) were never put to Jack.
-  - An idea you drop after the checks still shows. The nights email lists every scored night block with the ledger's status: offered, answered, or not offered. So say in "Trading ideas" why you dropped it.
+  - An idea you drop after the checks still shows. The nights email lists every scored night block with the ledger's status: offered, answered, or not offered. So say in "Farming ideas" why you dropped it.
   - Each plan is a pilot that a fresh Claude can run: the window and size, the stops, the readout that judges it, the kill switch and the revert.
   - A 00-07 ET pass joins the night family: IMM_ASTEST_MLB_SERIES in run_incentive_mm.ps1, then restart_imm.ps1 -Task (Jack's call). It takes the family's shared \$100/day halt, its stop file and its end date. A blocked series joins the same way: no code (NIGHT_OPEN).
   - Any other window needs a quote-window family in incentive_mm.py: say so, and size the work.
-- **None worth it?** Say so in "Trading ideas", with the best near miss and what would make it pass. Never pad.
+- **None worth it?** Say so in "Farming ideas", lever by lever, with the best near miss and what would make it pass. Never pad.
 - **Never offer an idea twice.** Section 15 lists the open ideas in the ledger. Re-raise one only with new facts (reuse its fingerprint), and a "no R-..." stands.
 
 **Step 6. System scan** (bugs and errors anywhere):
@@ -637,7 +646,7 @@ Give each the finding or lesson it guards (`why`). A FIRING watch is evidence li
 
 Finding-level extras: `"recheck_on": "2026-12-02"` on any finding that promises to look again (step 7); `"compound": true` is set for you on `compound` entries.
 
-**`ideas`** (step 5b) take the same fields as a finding. Ingest makes each a ledger item of kind `idea` that waits on Jack's yes (`decision_needed` defaults to true). Their block in the email, "Trading ideas", sits under the decision cards and is never one of the 3. Write `email.fix` as the pilot in one sentence and `email.value` as the floor-checked modelled net over what is left of the program.
+**`ideas`** (step 5b) take the same fields as a finding. Ingest makes each a ledger item of kind `idea` that waits on Jack's yes (`decision_needed` defaults to true). Their block in the email, "Farming ideas", sits under the decision cards and is never one of the 3. Write `email.fix` as the pilot in one sentence and `email.value` as the floor-checked modelled net over what is left of the program.
 
 **`northstar`** (step 2b) take the same fields as a finding, plus `workstream` (an id in moat/northstar.json) and `milestone` (its id, when the step moves one).
 - Ingest makes each a ledger item of kind `northstar` that waits on Jack's yes (`decision_needed` defaults to true).
@@ -701,7 +710,7 @@ At most 5 new watches a run and 60 active. A missing input fires (the file is go
 
 Ingest rejects an unknown key or a bad verdict and says why. The same entry ingested twice is written once. By hand: `python imm_review.py changes list | show KEY | readout KEY | scope KEY --series A,B --metric pnl | verdict KEY worked --note "..." | skip KEY --note "..." | add SHA`.
 
-**The top of the email comes from this file:** your `verdict` under the big number; the north-star block under the flags (section 0b's numbers, review.md's "The north star" section and the `northstar` step cards); up to 3 "Needs your OK" cards from the decision_needed findings (most severe first), the "Changes measured at 7 days" block (evidence section 12's readouts with your `changes` verdicts and notes, so write each note for a phone: at most 220 characters), the "Trading ideas" block from `ideas` (with section 15's one-line count of what was tested), the "Making the review better" block from `compound` (with the review's score from evidence section 11), and the "Everything found today" table of all findings. A day with no `compound` entry shows an amber "did not answer its daily question" card. The rest of the body is review.md (section 5); the numbers, edge watch and health checks come from evidence.json.
+**The top of the email comes from this file:** your `verdict` under the big number; the north-star block under the flags (section 0b's numbers, review.md's "The north star" section and the `northstar` step cards); up to 3 "Needs your OK" cards from the decision_needed findings (most severe first), the "Changes measured at 7 days" block (evidence section 12's readouts with your `changes` verdicts and notes, so write each note for a phone: at most 220 characters), the "Farming ideas" block from `ideas` (with section 15's one-line count of what was tested), the "Making the review better" block from `compound` (with the review's score from evidence section 11), and the "Everything found today" table of all findings. A day with no `compound` entry shows an amber "did not answer its daily question" card. The rest of the body is review.md (section 5); the numbers, edge watch and health checks come from evidence.json.
 
 So write the short fields for a phone:
 - **`verdict`:** one or two plain sentences, at most 240 characters. How the day went in risk-adjusted terms, and the one thing that matters.
@@ -790,12 +799,15 @@ Step 2b, in 4-8 bullets: the multiple against the milestone and what moved it; t
 ## Missed markets
 A small table: market, why not quoted, net $/day (modelled). Then one bullet on the pool nothing reads (`counterfactual.unmeasured`: the part not blocked on purpose).
 
-## Trading ideas
-One bullet per idea offered, with the full reasoning:
+## Farming ideas
+One bullet per idea offered, with the full reasoning, each with its net: rewards gained minus the trading cost they bring:
 - **An unquoted pool:** the pool, why the bot skips it, the tape, the floor (the bot's or the model's), the pilot and what ends it.
 - **A quoted window:** the group and its hours, rewards against trading, pick-off against carry, both q's, the knob, and what ends it.
+- **A size step:** the family or category, its tax and section 14's numbers; a filed `allocation` card in one line; a holdout when the bar isn't met.
+- **A stand-down:** the scope, what it costs against what it earns, and what ends it.
+- **Earlier capture:** the family, how late its programs got quoted, and the enrolment change.
 
-Then one bullet on what section 15 tested (both halves) and why the rest failed or were vetoed, with the largest loser it could not call. With no idea today, say so, name the best near miss and what would make it pass.
+Then one bullet on what section 15 tested (both halves) and why the rest failed or were vetoed, with the largest loser it could not call. Then one line per lever with no idea today: its best near miss and what would make it pass.
 
 ## Did past changes work?
 One bullet per due ledger item: verdict, before -> after, $/day. Then the registry's readouts that matter, worse first: one bullet each with the verdict and why (the email shows the readout list itself, so don't repeat every row).

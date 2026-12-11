@@ -5234,7 +5234,7 @@ def _clean_compound(c: dict) -> dict:
 
 
 def _clean_idea(c: dict) -> dict:
-    """findings.json "ideas": the day's trading ideas from the data (Jack
+    """findings.json "ideas": the day's farming ideas from the data (Jack
     2026-11-27: "IMM review should investigate and bring trading ideas like
     the 'mlb overnight' one based on looking at the data"). Each becomes a
     ledger item of kind idea that waits on Jack's yes (a pilot is a change)."""
@@ -13194,7 +13194,7 @@ EV_SECTIONS = (
     ("12. Change registry", lambda ev, a: render_registry(ev.get("registry") or {}, a)),
     ("13. Model scorecard", lambda ev, a: render_models(ev.get("models") or {}, a)),
     ("14. Capital allocation", lambda ev, a: render_allocation(ev.get("allocation") or {}, a)),
-    ("15. Trading ideas", lambda ev, a: render_ideas(ev.get("ideas") or {}, a)),
+    ("15. Farming ideas", lambda ev, a: render_ideas(ev.get("ideas") or {}, a)),
 )
 
 
@@ -13356,7 +13356,7 @@ IDEA_KEEP = ("block", "series", "title", "fam", "source", "why_not_quoted", "cal
 
 
 def sec_ideas(day: date) -> dict:
-    """15. Trading ideas from the data: imm_ideas.run -- the paying pools the
+    """15. Farming ideas from the data (named for the farm since 2026-12-10): imm_ideas.run -- the paying pools the
     bot skips, each ET block floor-checked on its hours left before the
     program ends, scored on the public tape kept in moat/ideas/tape/ against
     Jack's permissive bar, BH across every block tested, vetoed by our own
@@ -13427,7 +13427,7 @@ def attach_idea_life(idx: dict, now_ts: Optional[float] = None) -> dict:
 
 
 def render_ideas(idx: dict, a) -> None:
-    a("\n## 15. Trading ideas (imm_ideas.py; the skill's step 5b)")
+    a("\n## 15. Farming ideas (imm_ideas.py; the skill's step 5b)")
     if idx.get("error"):
         a(f"FAILED: {idx['error']}")
         return

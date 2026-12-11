@@ -383,7 +383,7 @@ def load_ctx(day: date) -> dict:
     # their own block under the decision cards, never one of the 3 cards
     raws = [(f, False) for f in findings.get("findings") or [] if isinstance(f, dict)]
     raws += [(rv._clean_compound(c), True) for c in findings.get("compound") or [] if isinstance(c, dict)]
-    # the day's trading ideas (findings.json "ideas", Jack 2026-11-27): their
+    # the day's farming ideas (findings.json "ideas", Jack 2026-11-27; "farming" since 2026-12-10): their
     # own block too, under the decision cards
     raws += [(rv._clean_idea(c), False) for c in findings.get("ideas") or [] if isinstance(c, dict)]
     # the day's steps toward the north star (findings.json "northstar", Jack
@@ -1383,15 +1383,17 @@ def plan_check_html(r: dict) -> str:
 
 
 def render_ideas(ctx: dict) -> str:
-    """The block under the decision cards: trading ideas from the data, like
-    the MLB nights pilot (Jack 2026-11-27). Each needs a yes: it is a pilot."""
+    """The block under the decision cards: farming ideas from the data, like
+    the MLB nights pilot (Jack 2026-11-27; named for the farm since 2026-12-10:
+    "my strategy is to profitably farm incentive rewards ... but propose farming
+    ideas"). Each needs a yes: it is a pilot."""
     ideas = ctx.get("ideas") or []
-    P = [_h2("Trading ideas", len(ideas))]
+    P = [_h2("Farming ideas", len(ideas))]
     line = ideas_line(ctx.get("ev") or {})
     if line:
         P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">{esc(line)}</div>')
     if not ideas:
-        P.append(_card(f'<span style="color:{MUTED}">No trading idea worth a pilot today.</span>', LINE))
+        P.append(_card(f'<span style="color:{MUTED}">No farming idea worth a pilot today.</span>', LINE))
     fold = bool(ctx.get("fold_ideas"))          # THE BUDGET: headlines, plan checks and asks only
     for r in ideas:
         idt = r["id"] or "(not filed)"
@@ -1732,7 +1734,7 @@ def render_since_live(sl: dict) -> str:
 #   6. the review's sections, one at a time, as their first sentence:
 #      FOLD_SECTIONS_FIRST, then any other by size, then FOLD_SECTIONS_LAST
 #   7. the why / change / worth lines of the review-improvement items, then of
-#      the trading ideas, then of the north-star steps (with the gap review cut
+#      the farming ideas, then of the north-star steps (with the gap review cut
 #      to its first sentence) -- every headline and "do R-..." line stays
 #   8. last, "Decisions for you" -- the decision cards above keep every decision
 # A fallback page (no analysis) first folds the evidence pack's sections from
@@ -1741,7 +1743,8 @@ def render_since_live(sl: dict) -> str:
 # the waiting lines ("Still waiting on you"). A page still over the budget after
 # every fold says so in red at the top.
 FOLD_SECTIONS_FIRST = ("the moat", "data and logging", "how the review gets better", "did past changes work",
-                       "trading ideas", "this week", "missed markets", "bugs and system health")
+                       "farming ideas", "trading ideas", "this week", "missed markets", "bugs and system health")
+# "trading ideas": the review.md heading before 2026-12-10, so an older day still folds the same
 FOLD_SECTIONS_LAST = ("what happened",)
 FOLD_SECTIONS_NEVER = ("waiting",)             # a heading holding this never folds
 FOLD_SECTIONS_DECISIONS = ("decision",)        # ...and these only at the very end
@@ -1917,7 +1920,7 @@ def fold_steps(ctx: dict, fallback: bool):
         if h not in dec:
             yield lambda c, h=h: _fold_section(c, h)
     yield lambda c: _fold_detail(c, "compound", "the review-improvement items' why, change and worth lines")
-    yield lambda c: _fold_detail(c, "ideas", "the trading ideas' why, pilot and worth lines")
+    yield lambda c: _fold_detail(c, "ideas", "the farming ideas' why, pilot and worth lines")
     yield _fold_northstar
     for h in dec:
         yield lambda c, h=h: _fold_section(c, h)
@@ -2017,7 +2020,7 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         # 2. every strategy, then every family, then the hours (evidence section 1b; Jack
         # 2026-11-29: "it should ideally capture the entire IMM bot")
         a(render_books(ctx))
-        # 2a. trading ideas from the data (evidence section 15, the skill's step 5b)
+        # 2a. farming ideas from the data (evidence section 15, the skill's step 5b)
         a(render_ideas(ctx))
         # 2b. every bot change, read out at 7 days (evidence section 12)
         a(render_changes(ctx))
@@ -2186,7 +2189,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
                          f"{money(r['after'])}/day ({money(d.get('net'))}) [{r['call']}]"
                          + (f" review: {r['verdict']}" + (f" - {r['note']}" if r["note"] else "") if r["verdict"] else ""))
         ideas = ctx.get("ideas") or []
-        L += ["", f"TRADING IDEAS ({len(ideas)})"]
+        L += ["", f"FARMING IDEAS ({len(ideas)})"]
         if ideas_line(ctx["ev"]):
             L.append(ideas_line(ctx["ev"]))
         for r in ideas:
@@ -2196,7 +2199,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
                     L.append(f"   {lab}{r[k]}")
             L.append(f"   Run the pilot: text \"do {r['id']}\"")
         if not ideas:
-            L.append("No trading idea worth a pilot today.")
+            L.append("No farming idea worth a pilot today.")
         comp = ctx.get("compound") or []
         L += ["", f"MAKING THE REVIEW BETTER ({len(comp)})"]
         if self_line(ctx["ev"]):

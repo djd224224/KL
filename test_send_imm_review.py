@@ -21,7 +21,7 @@ import send_imm_review as sr  # noqa: E402
 
 DAY = date(2026, 11, 24)
 PREV = date(2026, 11, 23)
-SECTIONS = ["Decisions for you", "What happened", "Bugs and system health", "Missed markets", "Trading ideas",
+SECTIONS = ["Decisions for you", "What happened", "Bugs and system health", "Missed markets", "Farming ideas",
             "Did past changes work?", "The moat", "How the review gets better", "Data and logging",
             "Mystery section", "Still waiting on you"]
 WAITING_LINE = "- R-261123-01 The repo sync is still stuck (1d; text do R-261123-01)"
@@ -175,7 +175,7 @@ class BudgetTests(unittest.TestCase):
                                                     "compound", "ideas", "northstar"])
         self.assertEqual(ctx["fold_sections"],
                          ["The moat", "Data and logging", "How the review gets better", "Did past changes work?",
-                          "Trading ideas", "Missed markets", "Bugs and system health", "Mystery section",
+                          "Farming ideas", "Missed markets", "Bugs and system health", "Mystery section",
                           "What happened", "Decisions for you"])
         self.assertNotIn("Still waiting on you", ctx["fold_sections"])
         self.assertTrue(ctx["over_budget"])
