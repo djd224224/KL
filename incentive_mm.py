@@ -18585,6 +18585,22 @@ UNWIND_WAVES_HELD = os.environ.get("IMM_UNWIND_WAVES_HELD", "1") != "0"
 # (pvd_entry None), and the waves listed before the switch.
 # IMM_WAVE_UNWIND_MIN_CONTRACTS=1 = the 11/11 rule (any position unwinds).
 WAVE_UNWIND_MIN_CONTRACTS = max(1.0, _env_float("IMM_WAVE_UNWIND_MIN_CONTRACTS", 300.0))
+# ...AND UNDER THAT LINE NO SKEW (Jack 2026-12-11: "let wave markets skip the
+# skew below 300"). The inventory skew (skew_knees: past SKEW_SOFT x the family
+# multiplier the side that adds to the position is halved, past SKEW_HARD x it
+# that side rests 0) held a wave market's adding side long before the unwind
+# line: on the 2028 primaries (the elections family x2, so 60 / 120) 11 of the
+# 12 markets the 300 line took off the unwind still rested only their close
+# (MT-KHAR at 129, AK-JVAN at 200 ...), and the wave's own sizes never moved the
+# knees (MT-KHAR's bid side lists 157,500). A live wave entry (wave_entry: not a
+# cheap-side book) holding under WAVE_UNWIND_MIN_CONTRACTS now skips both knees;
+# everything else that bounds its adding side still does -- the entry's own
+# position cap (long to its bid size x k, short to its ask size x k), the side
+# size, the event room, the correlated groups, the name bid cap, the market $
+# cap, the off-usual size, the breakers. From the line up the skew applies
+# again, and under UNWIND_ONLY_WAVES the unwind takes over there. Log line:
+# "wave skew skip". IMM_WAVE_SKEW_SKIP=0 = the skew on wave markets as before.
+WAVE_SKEW_SKIP = os.environ.get("IMM_WAVE_SKEW_SKIP", "1") != "0"
 # ...NOT AT BREAKEVEN, NEVER BAITED (Jack 2026-11-12: "unwind, doesnt have to
 # be at breakeven but dont lead", then "and make sure unwind positions also dont
 # get baited"): a wave's closing order is no longer held at the bot's average
@@ -20165,6 +20181,7 @@ _CONFIG_CODE_KNOBS = (
     "PVD_CLOSE_FRAC",             # the close's reach <= 40% of its cost at the usual price (2026-11-28)
     "UNWIND_WAVES_HELD",          # a newer wave's held markets unwind (2026-11-11)
     "WAVE_UNWIND_MIN_CONTRACTS",  # ...from 300 contracts held (100 2026-11-28, 300 2026-12-11)
+    "WAVE_SKEW_SKIP",             # ...and no inventory skew under that line (2026-12-11)
     "UNWIND_WAVES_AT_COST",       # the waves' unwind at the close clamp's bound, not cost (2026-11-12)
     "PVD_SUBCENT_REF_MODE", "PVD_SUBCENT_TICK",   # a listed side at its sub-cent reference (2026-12-08)
     "PRICE_GRID_SNAP",            # every rung on its market's own price grid (2026-12-08)
@@ -39613,6 +39630,8 @@ class IncentiveMarketMaker:
         self._corr_blocked: Set[Tuple[str, int]] = set()
         self._corr_cut: Dict[str, Tuple[float, float]] = {}
         self._corr_status_at = 0.0
+        # WAVE_SKEW_SKIP: per market, the (position, sides freed) last logged
+        self._wave_skew_seen: Dict[str, Tuple[int, Tuple[str, ...]]] = {}
         # ...armed only after this run's first mark refresh (_refresh_marks):
         # before it a held market the bot does not quote has no mark, and its
         # cost misstates the stress (20:32Z 11/29: the 2028 party book read
@@ -51386,6 +51405,29 @@ class IncentiveMarketMaker:
             return False              # bot-wide UNWIND ONLY covers it too: never past flat
         return self._unwind_waves_only and self._waves_switch_covers(t)
 
+    def _wave_skew_note(self, t: str, pos: float, room_buy: float, room_sell: float,
+                        skew_b: float, skew_a: float, side_max_bid: float,
+                        side_max_ask: float, soft: float, hard: float) -> None:
+        """Log WAVE_SKEW_SKIP on wave market `t` when the position or the sides it frees
+        change: each adding side the skew would have cut, its room with and without it."""
+        freed, sides = [], []
+        for side, room, sk, acc, smax in (
+                ("bid", room_buy, skew_b, skew_b > 0, side_max_bid),
+                ("ask", room_sell, skew_a, skew_a < 0, side_max_ask)):
+            would = skewed_side_room(room, sk, accumulating=acc, side_max=smax,
+                                     soft=soft, hard=hard)
+            if would < room:
+                sides.append(side)
+                freed.append(f"{side} room {would:,.0f} -> {room:,.0f}")
+        key = (int(round(pos)), tuple(sides))
+        if self._wave_skew_seen.get(t) == key:
+            return
+        self._wave_skew_seen[t] = key
+        if freed:
+            log(f"[IMM] wave skew skip: {t} holds {pos:g} (under "
+                f"{WAVE_UNWIND_MIN_CONTRACTS:g}): {'; '.join(freed)} (the skew's knees "
+                f"{soft:g} / {hard:g})")
+
     def _cheap_unwind_note(self, t: str, q: Optional["Quote"], info: dict) -> None:
         """Log THE $100 STOP (or THE AT-CAP UNWIND) on a cheap market when its
         unwind starts, moves or stands aside."""
@@ -55960,6 +56002,13 @@ class IncentiveMarketMaker:
             room_sell = min(pos_room_sell, share_sell, side_max_ask)
             fam_m = applied_mention_mult(meta.series) * home_far_mult(t)
             sk_soft, sk_hard = skew_knees(meta.series, fam_m)
+            # WAVE MARKETS SKIP THE SKEW UNDER THE UNWIND LINE (WAVE_SKEW_SKIP)
+            if WAVE_SKEW_SKIP and pvd is not None and not ens_series(meta.series) \
+                    and abs(cap_pos) < WAVE_UNWIND_MIN_CONTRACTS:
+                if not reduce_only:      # (an unwinding market rests no adding side anyway)
+                    self._wave_skew_note(t, cap_pos, room_buy, room_sell, skew_b, skew_a,
+                                         side_max_bid, side_max_ask, sk_soft, sk_hard)
+                sk_soft = sk_hard = math.inf
             # THE WINNER KNEE: a KXRT side the ladder study says wins is not
             # pulled at the hard knee (halved past the soft one; the strike's
             # position cap in pos_room_* stops it)
@@ -61925,6 +61974,8 @@ class IncentiveMarketMaker:
                + ("; held markets only (2026-11-11): a newer wave's market unwinds "
                   f"while the bot holds {WAVE_UNWIND_MIN_CONTRACTS:g}+ contracts there "
                   "(2026-11-28; 300 since 2026-12-11), and quotes both sides while flat or under that"
+                  + (", the inventory skew skipped (2026-12-11)" if WAVE_SKEW_SKIP
+                     else ", the inventory skew applying (IMM_WAVE_SKEW_SKIP=0)")
                   if UNWIND_WAVES_HELD else
                   ", positions included (IMM_UNWIND_WAVES_HELD=0)")
                if UNWIND_WAVES_EXEMPT_NEW else
