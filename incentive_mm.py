@@ -20010,6 +20010,7 @@ _CONFIG_CODE_KNOBS = (
     "HOME_PRE_RELEASE_MODE",
     "HOME_QUOTE_THROUGH_DAY",     # home cutoff = end of the 3rd of next month (2026-11-25)
     "HOME_NEAR_SIZE_MULT", "HOME_NEAR_FOLLOW_BOOK", "HOME_NEAR_BOOK_TOL_CENTS",  # (2026-11-26)
+    "HOME_WAIT_PRIOR_MONTH",      # THE PRIOR MONTH FIRST (2026-12-11)
     "HOME_AUTO", "HOME_AUTO_PATTERN",
     # placement queue priority (2026-11-14)
     "PLACE_PRIORITY", "RENEW_URGENT_SECS",
@@ -30106,6 +30107,25 @@ HOME_FAR_FOLLOW_BOOK = os.environ.get("IMM_HOME_FAR_FOLLOW_BOOK", "1") == "1"
 # IMM_HOME_NEAR_FOLLOW_BOOK=0: the band + JOIN THE REFERENCE again.
 HOME_NEAR_FOLLOW_BOOK = os.environ.get("IMM_HOME_NEAR_FOLLOW_BOOK", "1") == "1"
 HOME_NEAR_BOOK_TOL_CENTS = _env_int("IMM_HOME_NEAR_BOOK_TOL_CENTS", 15)
+# THE PRIOR MONTH FIRST (Jack 2026-12-11: "the latest month shouldnt quote
+# until the prior month's numbers are out"). A month lists about the 10th of
+# the month before its target (30NOV26 11/10, 31DEC26 12/10), a week before
+# Zillow's file for the month in between: until then the model is two months
+# from its last print (h = 2) and the takers trade that print first. 31DEC26,
+# measured: its public tape 12/10 ET 8,713 ct 92% right-way (+24c a contract
+# to 12/11's mids), 12/11 37,275 ct 78% (+8.8c); our 17 fills 05:12-11:04Z
+# 12/11, 3,819 ct, -$459 at 12/11's mids (Palo Alto bid 268 at 78c against a
+# 63c fair, Charlotte asks 602 at 6-14c against a 34c mid). Replayed on the
+# cycle log since it opened: as run $199 of rewards (modelled; the model paid
+# 1.01x on 30NOV26's 11/26-12/03 credits) - $487 of fills = -$289; standing
+# aside $0. 30NOV26's 11/16 $438 pick-off came at h = 2 as well (10:34 ET,
+# the October file at 11:52). So a near month (not home_far_month) stands
+# aside (the gate fails closed: orders cancelled, positions ride) while its
+# snapshot entry's h -- months from the read's last print to its target -- is
+# 2 or more, or unread; from the prior month's file (h = 1) to its cutoff it
+# quotes as before. The far months keep their own rule (THE FAR MONTHS FOLLOW
+# THE BOOK). IMM_HOME_WAIT_PRIOR_MONTH=0 turns it off.
+HOME_WAIT_PRIOR_MONTH = os.environ.get("IMM_HOME_WAIT_PRIOR_MONTH", "1") == "1"
 # ...CONSISTENT ACROSS MONTHS (Jack the same night: "and make sure the book
 # is consistent across months for a city" -> "Cross-month bound"). A far
 # month's quote on a strike may not go past the same strike's book in the
@@ -30467,6 +30487,18 @@ def home_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     if e.get("decided"):
         return (f"decided at {fair:.0f}c (the target month is out)",
                 dict(inputs, reason="decided"), None)
+    # THE PRIOR MONTH FIRST: a near month waits for the month before its target
+    if HOME_WAIT_PRIOR_MONTH and not home_far_month(ticker, now_ts):
+        h = e.get("h")
+        try:
+            h = None if h is None else int(h)
+        except (TypeError, ValueError):
+            h = None
+        if h is None or h >= 2:
+            return (f"prior month first: {e.get('target') or 'its month'} quotes once "
+                    f"Zillow's file for the month before it is out "
+                    f"({'h unread' if h is None else f'{h} months from the last print'})",
+                    dict(inputs, reason="prior_month"), None)
     # a far month follows the book: no bound from the model (THE FAR MONTHS
     # FOLLOW THE BOOK; the quote loop adds the cross-month bound)
     if HOME_FAR_FOLLOW_BOOK and home_far_month(ticker, now_ts):
