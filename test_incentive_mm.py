@@ -53084,6 +53084,7 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual(orders({self.T: {"bid_max": 49, "ask_min": 51, "size": 200}}, 200.0), [("ask", 200.0)])
         self.assertFalse(imm.PVD_MARKETS[self.T]["flip"])
 
+    @mock.patch.object(imm, "MARKET_USD_CAP", 0.0)   # 30,000 at 49-51c: past the $5k market cap
     def test_full_earn_size_cuts_a_listed_side_to_what_earns(self):
         """Jack 2026-11-07: "Don't rest more than needed to fully earn the
         incentive" -- a 30,000 listed side comes down to the target (1,000) or
@@ -53874,6 +53875,7 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertIn(self.T, bot._wave_unwind)
         self.assertEqual(orders, [("ask", 51, 150.0)])
 
+    @mock.patch.object(imm, "MARKET_USD_CAP", 0.0)   # 30,000 at 49-51c: past the $5k market cap
     def test_off_usual_size_rests_the_base_off_the_usual_price(self):
         """Jack 2026-11-08: "Build both 1" -- a listed side 3c+ nearer the
         taker than its 6-hour median touch rests its base size; at its usual
