@@ -6173,6 +6173,128 @@ if SWEEP_BREAKER not in ("off", "dry", "on"):
 SWEEP_HOLD_SECS = max(0.0, _env_float("IMM_SWEEP_HOLD_SECS", 300.0))
 SWEEP_MIN_CT = max(0.0, _env_float("IMM_SWEEP_MIN_CT", 1.0))
 SWEEP_HOLDOUT = min(1.0, max(0.0, _env_float("IMM_SWEEP_HOLDOUT", 0.0)))
+# THE HIT SIDE ONLY (Jack 2026-12-12: "Yes, build it", to "both breakers keep
+# the hit market's other side up, and the tape trigger pulls only the hit side
+# on events that aren't mutually exclusive"). A LIVE trip of the sweep breaker
+# or the tape trigger pulls the side the flow hit and leaves the other side up
+# where that pays:
+#   - both breakers: the HIT MARKET's other side, in every event;
+#   - the tape trigger, in an event Kalshi does NOT mark mutually exclusive
+#     (ladders, independent markets): the other side of EVERY market. The news
+#     pushes every strike one way, so the other side meets only counter-flow,
+#     and its fills buy back what the hit sold.
+#   - a mutually exclusive event's other markets lose both sides as before:
+#     buying one outcome sells the rest, so there the news hits the other
+#     markets' OPPOSITE side. An event whose flag is not read yet counts as
+#     exclusive, and so does a linked group's hold (SWEEP_LINKED_GROUPS).
+# Replay of 12/01-12/11 (1,440 sweep trips, 8,062 tape trips). MODELLED: fills
+# off Kalshi's public tape (strictly through our price / at or through it),
+# marked 4 h on; rewards = the bot's own estimate x that side's size share;
+# dark until the measured return, 147 s after a sweep hold and 104 s after a
+# tape hold. $/day the kept side adds:
+#   tape, hit market, every event            +1.63 / +3.73
+#   tape, other markets, not exclusive      +11.27 / +12.47 (11 of 12 days up)
+#   sweep, hit market, every event           +2.65 / +4.63
+#   -- about +15.5 / +20.8 a day. Left pulling both sides:
+#   sweep, other markets, not exclusive      -1.06 / +16.89 (one RT score
+#                                            reveal, 12/10, decides it)
+#   other markets, exclusive: sweep -5.16 / -6.35, tape -5.81 / -18.37
+# The strictly-through count matched the bot's own fills on the same orders
+# (688 vs 686 contracts, the 10 min before each sweep trip).
+# A KEPT SIDE THE FLOW THEN TAKES -- a full fill on it, or a live tape trip
+# inside the hold -- is pulled at once: what two trips leave up is only what
+# both leave up (breaker_keep_merge), and the hold runs on. The cycle quotes a
+# kept side as usual while the hold stands (sweep_held with its ticker/side).
+#    IMM_BREAKER_KEEP_SIDE=on  -- THE DEFAULT, as above.
+#    IMM_BREAKER_KEEP_SIDE=off -- every live trip pulls both sides, as before.
+# The flag is Kalshi's event record (`mutually_exclusive`): read once per
+# event, EVENT_EXCL_READS a full cycle, and kept in event_exclusive.json in the
+# status dir (it does not change; an entry is re-read after a year).
+BREAKER_KEEP_SIDE = os.environ.get("IMM_BREAKER_KEEP_SIDE", "on").strip().lower()
+if BREAKER_KEEP_SIDE not in ("on", "off"):
+    BREAKER_KEEP_SIDE = "off"
+EVENT_EXCL_READS = max(0, _env_int("IMM_EVENT_EXCL_READS", 60))
+EVENT_EXCL_RETRY_SECS = 6 * 3600.0
+EVENT_EXCL_KEEP_SECS = 365 * 86400.0
+
+
+def breaker_keep_merge(old: Optional[dict], new: Optional[dict],
+                       held: bool) -> Optional[dict]:
+    """The side a live breaker trip leaves up -- {"side": "bid" / "ask",
+    "tickers": a frozenset, or None for every market of the hold} or None for
+    nothing -- given the hold's current one `old` and the trip's own `new`
+    (THE HIT SIDE ONLY): a fresh hold (`held` False) keeps what the trip keeps;
+    inside a hold only what BOTH keep stays up."""
+    if not held:
+        return new
+    if old is None or new is None or old["side"] != new["side"]:
+        return None
+    if old["tickers"] is None:
+        return new
+    if new["tickers"] is None:
+        return old
+    both = old["tickers"] & new["tickers"]
+    return {"side": new["side"], "tickers": both} if both else None
+
+
+def breaker_keep_has(spec: Optional[dict], ticker: str, side: str) -> bool:
+    """Does the kept side `spec` (breaker_keep_merge) leave `ticker`'s `side` up?"""
+    return spec is not None and side == spec["side"] and \
+        (spec["tickers"] is None or ticker in spec["tickers"])
+
+
+def breaker_keep_desc(spec: Optional[dict]) -> Optional[dict]:
+    """`spec` for a log row or the state file: {"side", "markets": "all" or a
+    sorted list}."""
+    if spec is None:
+        return None
+    return {"side": spec["side"], "markets": "all" if spec["tickers"] is None
+            else sorted(spec["tickers"])}
+
+
+def breaker_keep_parse(d: Any) -> Optional[dict]:
+    """breaker_keep_desc's row back to a kept side; None for a bad one."""
+    try:
+        side = str(d["side"])
+        mk = d["markets"]
+        if side not in ("bid", "ask"):
+            return None
+        if mk == "all":
+            return {"side": side, "tickers": None}
+        tk = frozenset(str(x) for x in mk)
+        return {"side": side, "tickers": tk} if tk else None
+    except (KeyError, TypeError):
+        return None
+
+
+def event_excl_path() -> str:
+    """Kalshi's mutually_exclusive flag by event (THE HIT SIDE ONLY), in the
+    status dir (STATUS_DIR, read when called)."""
+    return os.path.join(STATUS_DIR, "event_exclusive.json")
+
+
+def load_event_excl(path: str) -> Dict[str, dict]:
+    """event_exclusive.json's events ({event: {"x": the flag, "at": read}});
+    empty when the file is missing or unreadable."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            ev = (json.load(f) or {}).get("events") or {}
+        return {str(k): {"x": bool(v["x"]), "at": float(v.get("at") or 0.0)}
+                for k, v in ev.items() if isinstance(v, dict)
+                and isinstance(v.get("x"), bool)}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return {}
+
+
+def save_event_excl(path: str, events: Dict[str, dict], now_ts: float) -> None:
+    """Write `events` whole through a temp name, dropping a read older than
+    EVENT_EXCL_KEEP_SECS (re-read when it next matters)."""
+    keep = {k: v for k, v in events.items()
+            if now_ts - float(v.get("at") or 0.0) <= EVENT_EXCL_KEEP_SECS}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"events": keep}, f, indent=0, sort_keys=True)
+    replace_with_retry(tmp, path)
 # MENTION SERIES ARE EXEMPT (Jack 2026-10-05, "remove breaker on MENTION
 # markets"). KXTRUMPMENTION-26OCT05 went dark for ~2.5 min on every
 # filled-out ask: 4 trips by 15:28Z, the last on an 8-contract leftover
@@ -20666,6 +20788,8 @@ _CONFIG_CODE_KNOBS = (
     "TAPE_PULL_BATCH",
     # exchange-side order groups (2026-12-12)
     "ORDER_GROUPS", "ORDER_GROUP_LIMIT", "ORDER_GROUP_AUDIT_SECS", "ORDER_GROUP_AUDIT_N",
+    # ...the breakers pull the hit side only (2026-12-12)
+    "BREAKER_KEEP_SIDE", "EVENT_EXCL_READS",
     # ...the narrow fast-cancel gate and the candidate books (2026-10-08)
     "WS_FAST_MIN_GAP_C", "WS_FAST_EXEMPT", "WS_CANDIDATES", "WS_CAND_WARM_SECS",
     # hang watchdog: wedge stacks, its handoff, the main-thread network
@@ -40345,6 +40469,16 @@ class IncentiveMarketMaker:
         # quoting (a control trip must not)
         self._sweep_until: Dict[str, float] = {}
         self._sweep_hold: Dict[str, float] = {}
+        # THE HIT SIDE ONLY (2026-12-12, BREAKER_KEEP_SIDE): hold key -> the
+        # side its live hold leaves up (breaker_keep_merge); Kalshi's
+        # mutually_exclusive flag by event (event_exclusive.json, the full
+        # cycle's reads) and when a read that failed may go again
+        self._sweep_keep: Dict[str, dict] = {}
+        self._event_excl: Dict[str, dict] = load_event_excl(event_excl_path())
+        self._event_excl_retry: Dict[str, float] = {}
+        self._event_excl_dirty = False
+        self._keep_st = {"keeps": 0, "kept_orders": 0, "taken": 0,
+                         "taken_pulled": 0, "excl_reads": 0, "excl_failed": 0}
         # ...and its escalation chain (2026-10-17, SWEEP_ESCALATE): hold key
         # -> {"n": trips in the chain, "hold_until": the escalated hold's end
         # (as `on` would hold it), "reset_at": when the chain starts over}
@@ -42233,6 +42367,9 @@ class IncentiveMarketMaker:
             "bench_until": live(self.state.bench_until),
             "sweep_until": live(self._sweep_until),
             "sweep_hold": live(self._sweep_hold),
+            "sweep_keep": {str(k): breaker_keep_desc(v)
+                           for k, v in self._sweep_keep.items()
+                           if float(self._sweep_hold.get(k, 0.0)) > now},
             "wave_hold": {"\t".join(k): round(float(v), 1)
                           for k, v in self._wave_hold.items() if float(v) > now},
             "sweep_esc": {str(k): {"n": int(s["n"]), "hold_until": round(float(s["hold_until"]), 1),
@@ -42275,6 +42412,11 @@ class IncentiveMarketMaker:
                     n["sweep_esc"] = n.get("sweep_esc", 0) + 1
             except (KeyError, TypeError, ValueError):
                 log(f"{self.tag} ! state file: bad sweep_esc entry {k!r}: {s!r}")
+        for k, d in (data.get("sweep_keep") or {}).items():
+            kp = breaker_keep_parse(d)
+            if kp is not None and float(self._sweep_hold.get(str(k), 0.0)) > now:
+                self._sweep_keep[str(k)] = kp
+                n["sweep_keep"] = n.get("sweep_keep", 0) + 1
         for k, v in (data.get("home_ladder") or {}).items():
             try:
                 lv, at = home_ladder_walk(int(v[0]), float(v[1]), now)
@@ -44016,12 +44158,161 @@ class IncentiveMarketMaker:
         rec.update(extra)
         self._sink("ws_stale", rec)
 
-    def sweep_held(self, event: str, now_ts: float) -> bool:
+    def sweep_held(self, event: str, now_ts: float, ticker: Optional[str] = None,
+                   side: Optional[str] = None) -> bool:
         """True while a LIVE sweep-breaker trip holds `event` out of quoting
         (a control trip, SWEEP_HOLDOUT, never does). A linked series' events
-        share their group's hold (sweep_hold_key)."""
-        return SWEEP_BREAKER == "on" and \
-            self._sweep_hold.get(sweep_hold_key(event), 0.0) > now_ts
+        share their group's hold (sweep_hold_key). Given a `ticker` of it and
+        a `side` ('bid' / 'ask'): False for a side the hold leaves up (THE HIT
+        SIDE ONLY, BREAKER_KEEP_SIDE)."""
+        if SWEEP_BREAKER != "on":
+            return False
+        key = sweep_hold_key(event)
+        if self._sweep_hold.get(key, 0.0) <= now_ts:
+            return False
+        return ticker is None or side is None or \
+            not breaker_keep_has(self._sweep_keep.get(key), ticker, side)
+
+    # ---- THE HIT SIDE ONLY (2026-12-12, BREAKER_KEEP_SIDE) -------------------
+
+    def _event_exclusive(self, ev: str) -> Optional[bool]:
+        """Kalshi's mutually_exclusive flag on `ev`; None while unread."""
+        e = self._event_excl.get(ev)
+        return None if e is None else bool(e["x"])
+
+    def _event_excl_note(self, ev: str, flag: Any, now_ts: float) -> None:
+        """Keep a read of `ev`'s flag: a bool only (a missing field stays
+        unread, so its event counts as exclusive)."""
+        if not ev or not isinstance(flag, bool):
+            return
+        cur = self._event_excl.get(ev)
+        if cur is None or cur["x"] is not flag:
+            self._event_excl[ev] = {"x": flag, "at": round(now_ts)}
+            self._event_excl_dirty = True
+
+    def _refresh_event_excl(self, now_ts: float) -> None:
+        """Read Kalshi's mutually_exclusive flag for the events we rest in or
+        quote that are not read yet, EVENT_EXCL_READS at most, and write the
+        file when one changed. An unread event's tape trips pull both sides on
+        its other markets meanwhile. Never raises."""
+        if BREAKER_KEEP_SIDE != "on" or EVENT_EXCL_READS <= 0:
+            return
+        try:
+            evs = {self._event_of(str(o.get("ticker") or ""))
+                   for o in self.state.ledger.values() if o.get("ticker")}
+            evs.update(self._event_of(t) for t in list(self.state.selected))
+            todo = sorted(ev for ev in evs if ev and ev not in self._event_excl
+                          and self._event_excl_retry.get(ev, 0.0) <= now_ts)
+            for ev in todo[:EVENT_EXCL_READS]:
+                try:
+                    js = self.client.get(f"/events/{ev}") or {}
+                    self._keep_st["excl_reads"] += 1
+                    flag = (js.get("event") or {}).get("mutually_exclusive") \
+                        if isinstance(js, dict) else None
+                except Exception:  # noqa: BLE001 -- retried in 6 h
+                    self._keep_st["excl_failed"] += 1
+                    flag = None
+                if isinstance(flag, bool):
+                    self._event_excl_note(ev, flag, now_ts)
+                else:
+                    self._event_excl_retry[ev] = now_ts + EVENT_EXCL_RETRY_SECS
+            if self._event_excl_dirty:
+                save_event_excl(event_excl_path(), self._event_excl, now_ts)
+                self._event_excl_dirty = False
+        except Exception as e:  # noqa: BLE001
+            log(f"{self.tag} ! event flag refresh failed: {e}")
+
+    def _breaker_keep_new(self, key: str, ev: str, t: str, hit: str,
+                          tape: bool) -> Optional[dict]:
+        """The side a live trip on `t`'s `hit` side ('bid' / 'ask') leaves up:
+        the hit market's other side, and -- the tape trigger, in an event
+        Kalshi does not mark mutually exclusive, not a linked group's hold --
+        that side of every market. None when BREAKER_KEEP_SIDE is off."""
+        if BREAKER_KEEP_SIDE != "on" or hit not in ("bid", "ask") or not t:
+            return None
+        every = tape and key == ev and self._event_exclusive(ev) is False
+        return {"side": "ask" if hit == "bid" else "bid",
+                "tickers": None if every else frozenset((t,))}
+
+    def _breaker_keep_apply(self, key: str, new: Optional[dict],
+                            now_ts: float) -> Optional[dict]:
+        """Set what `key`'s hold leaves up for a live trip about to hold it
+        (before its hold is written): `new` on a fresh hold, inside one only
+        what both keep (breaker_keep_merge)."""
+        held = self._sweep_hold.get(key, 0.0) > now_ts
+        kp = breaker_keep_merge(self._sweep_keep.get(key) if held else None,
+                                new, held)
+        if kp is None:
+            self._sweep_keep.pop(key, None)
+        else:
+            self._sweep_keep[key] = kp
+        return kp
+
+    def _breaker_orders(self, in_trip: Callable[[str], bool],
+                        skip: str = "") -> List[Tuple[str, dict]]:
+        """Our resting orders in a trip's markets (`in_trip`), but `skip`: the
+        cycle's view, plus what was placed since, which only the ledger holds."""
+        out = [(tk, o) for tk, lst in self._resting_view.items()
+               if in_trip(tk) for o in lst
+               if o["order_id"] != skip and o["rem"] > 0]
+        seen = {o["order_id"] for _tk, o in out} | {skip}
+        for l_oid, led in list(self.state.ledger.items()):
+            l_t = str(led.get("ticker") or "")
+            l_rem = float(led.get("remaining_count") or 0.0)
+            if l_oid in seen or l_oid in self._cycle_cancelled or \
+                    l_rem <= 0 or not l_t or not in_trip(l_t):
+                continue
+            if any(o["order_id"] == l_oid for o in self._resting_view.get(l_t, ())):
+                continue
+            l_px = led.get("yes_price_exact")
+            out.append((l_t, {"order_id": l_oid,
+                              "side": str(led.get("book_side") or ""),
+                              "px": float(l_px) if l_px is not None
+                              else float(led.get("yes_price") or 0),
+                              "rem": l_rem}))
+        return out
+
+    def _breaker_keep_taken(self, key: str, ev: str, t: str, hit: str,
+                            tape: bool, orders: List[Tuple[str, dict]],
+                            hold_until: float, now_ts: float, what: str) -> None:
+        """The flow hit `t`'s `hit` side inside a live hold that leaves a side
+        up (a full fill on it, or a live tape trip): only what both trips leave
+        up stays; the rest of `orders` is pulled at once, and the hold runs to
+        `hold_until` at least. Nothing when the trip leaves the kept side as
+        it was."""
+        old = self._sweep_keep.get(key)
+        if old is None:
+            return
+        kp = self._breaker_keep_apply(
+            key, self._breaker_keep_new(key, ev, t, hit, tape), now_ts)
+        if kp == old:
+            return
+        self._sweep_hold[key] = max(self._sweep_hold.get(key, 0.0), hold_until)
+        if tape:
+            self._tape_hold[key] = max(self._tape_hold.get(key, 0.0), hold_until)
+        pull = [(tk, o) for tk, o in orders
+                if o["rem"] > 0 and not breaker_keep_has(kp, tk, o["side"])]
+        self._keep_st["taken"] += 1
+        self._keep_st["taken_pulled"] += len(pull)
+        until = self._sweep_hold[key]
+        self._sink("ws_tape" if tape else "ws_sweep", {
+            "ev": "keep_taken", "ts": round(now_ts, 3), "event": ev,
+            "ticker": t, "hits": hit, "what": what,
+            "was": breaker_keep_desc(old), "keep": breaker_keep_desc(kp),
+            "until": round(until, 3),
+            "pull": [[tk, o["order_id"], o["side"], o["px"], o["rem"]]
+                     for tk, o in pull]})
+        log(f"{self.tag} {'tape trigger' if tape else 'sweep breaker'}: {what} "
+            f"on {t}'s {hit} side inside the hold -> pulling {len(pull)} "
+            f"order(s) in {ev} the hold had left up"
+            + (f"; {kp['side']} side still up on "
+               + ("every market" if kp["tickers"] is None
+                  else ", ".join(sorted(kp["tickers"])))
+               if kp is not None else "; both sides held")
+            + f" to {datetime.fromtimestamp(until, timezone.utc):%H:%M:%S}Z")
+        self._ws_pull(pull, "tape_trigger" if tape else "sweep_breaker", now_ts,
+                      self._tape_st if tape else self._sweep,
+                      "tape" if tape else "sweep")
 
     def group_held(self, ticker: str, side: str, now_ts: float) -> bool:
         """True while a LIVE cross-event breaker trip (SWEEP_GROUP on) holds
@@ -44286,7 +44577,7 @@ class IncentiveMarketMaker:
             sd = str(led.get("book_side") or "")
             if not t:
                 return 1
-            if self.sweep_held(self._event_of(t), now_ts):
+            if self.sweep_held(self._event_of(t), now_ts, t, sd or None):
                 return 0
             if sd and (self.cand_held(t, sd, now_ts)
                        or self.group_held(t, sd, now_ts)):
@@ -44529,8 +44820,12 @@ class IncentiveMarketMaker:
             key = sweep_hold_key(ev)
             until = datetime.fromtimestamp(self._sweep_hold.get(key, now_ts), timezone.utc)
             n = int((self._sweep_esc.get(key) or {}).get("n") or 0)
+            kp = self._sweep_keep.get(key)
+            up = kp["side"] if kp is not None and \
+                breaker_keep_has(kp, ticker, kp["side"]) else None
             return (f"the sweep breaker holds its event to {until:%H:%M}Z"
-                    + (f" (trip {n} of a chain)" if n > 1 else ""))
+                    + (f" (trip {n} of a chain)" if n > 1 else "")
+                    + (f"; its {up} side stays up" if up else ""))
         for side in ("bid", "ask"):
             if self.group_held(ticker, side, now_ts):
                 return f"the cross-event breaker holds its {side} side"
@@ -45089,6 +45384,22 @@ class IncentiveMarketMaker:
             if gw is None or gw["until"] <= now_ts:
                 self._tape_gwin[rg] = {"at": now_ts, "until": now_ts + hold_s,
                                        "mode": "dry", "ticker": t, "event": ev}
+        # live: pause the event now (on, or the A/B's pause arm) -- and leave
+        # up the side the print did not hit, where it pays (THE HIT SIDE ONLY)
+        pause = mode == "on" or (ab_win is not None and ab_win["ab"] == "pause"
+                                 and ab_win["mode"] == "on")
+        keep, kept = None, []
+        if pause:
+            keep = self._breaker_keep_apply(key, self._breaker_keep_new(
+                key, ev, t, "ask" if side == "yes" else "bid", True), now_ts)
+            kept = [(tk, o) for tk, o in pull
+                    if breaker_keep_has(keep, tk, o["side"])]
+            if kept:
+                pull = [(tk, o) for tk, o in pull
+                        if not breaker_keep_has(keep, tk, o["side"])]
+            if keep is not None:
+                self._keep_st["keeps"] += 1
+                self._keep_st["kept_orders"] += len(kept)
         rec = {"ev": "trip", "ts": round(now_ts, 3), "mode": mode, "event": ev,
                "ticker": t, "taker_side": side,
                "hits": "ask" if side == "yes" else "bid",
@@ -45104,6 +45415,10 @@ class IncentiveMarketMaker:
                         for tk, o in pull]}
         if len(group) > 1:
             rec["linked"] = list(group)
+        if keep is not None:
+            rec["keep"] = breaker_keep_desc(keep)
+            rec["kept"] = [[tk, o["order_id"], o["side"], o["px"], o["rem"]]
+                           for tk, o in kept]
         if ab_arm is not None:
             w = self._tape_win[key]
             rec.update(ab=ab_arm, ab_frac=TAPE_AB_FRAC, window_at=round(w["at"], 3),
@@ -45124,6 +45439,11 @@ class IncentiveMarketMaker:
                 what = (f"{'pulling' if mode == 'on' else 'would pull'} {len(pull)} "
                         f"order(s) on {len(mkts)} market(s) in {ev} for {hold_s:.0f}s, "
                         f"~${ev_day:.2f}/day of reward")
+            if keep is not None:
+                what += (f"; its {keep['side']} side stays up on "
+                         + ("every market" if keep["tickers"] is None
+                            else ", ".join(sorted(keep["tickers"])))
+                         + f" ({len(kept)} order(s))")
             label = mode if ab_arm is None else (
                 f"A/B {ab_arm}" + ("" if mode == "on" or ab_arm == "control"
                                    else ", dry: IMM_SWEEP_BREAKER is not on"))
@@ -45132,8 +45452,13 @@ class IncentiveMarketMaker:
                 f"{len(b['px'])} price(s) {b['px_first']:g}->{b['px_last']:g}c in "
                 f"{b['t1'] - b['t0']:.1f}s, seen {lag:.1f}s after its first print -> "
                 + what)
-        pause = mode == "on" or (ab_win is not None and ab_win["ab"] == "pause"
-                                 and ab_win["mode"] == "on")
+        if mode == "held" and key in self._sweep_keep and not tape_exempt(series) \
+                and (TAPE_TRIGGER in ("on", "ab") or twk_say_series(series)):
+            # THE HIT SIDE ONLY: a burst inside a hold that left a side up
+            self._breaker_keep_taken(
+                key, ev, t, rec["hits"], True, pull,
+                now_ts + (TAPE_HOLD_SECS if TAPE_TRIGGER == "ab" else hold_s),
+                now_ts, f"a {b['ct']:g}-contract burst")
         if not pause:
             return
         until = self._tape_win[key]["until"] if ab_arm is not None else now_ts + hold_s
@@ -45291,10 +45616,18 @@ class IncentiveMarketMaker:
                 return series_of(tk) in group if len(group) > 1 \
                     else self._event_of(tk) == ev
             if self._sweep_until.get(key, 0.0) > now_ts:
+                if self.sweep_held(ev, now_ts) and \
+                        breaker_keep_has(self._sweep_keep.get(key), t, side):
+                    # THE HIT SIDE ONLY: the fill took out a side the hold left up
+                    self._breaker_keep_taken(
+                        key, ev, t, side, False, self._breaker_orders(_in_trip, oid),
+                        now_ts + hold_s, now_ts, f"a full fill ({n:g} @ {px:g}c)")
                 return                                  # already tripped
             for d in (self._sweep_until, self._sweep_hold):
                 for e_old in [e for e, u in d.items() if u < now_ts - 3600]:
                     del d[e_old]
+            for e_old in [e for e in self._sweep_keep if e not in self._sweep_hold]:
+                del self._sweep_keep[e_old]
             for e_old in [e for e, s in self._sweep_esc.items()
                           if s["reset_at"] < now_ts - 3600]:
                 del self._sweep_esc[e_old]
@@ -45347,7 +45680,11 @@ class IncentiveMarketMaker:
                 hold_s = esc_hold
                 self._sweep_until[key] = now_ts + hold_s
                 self._sweep["esc_live"] += 1
+            keep = None
             if live:
+                # THE HIT SIDE ONLY: the filled market's other side stays up
+                keep = self._breaker_keep_apply(
+                    key, self._breaker_keep_new(key, ev, t, side, False), now_ts)
                 self._sweep_hold[key] = now_ts + hold_s
                 self._sweep["trips_live"] += 1
             elif SWEEP_BREAKER == "on":
@@ -45372,6 +45709,13 @@ class IncentiveMarketMaker:
                                    "px": float(l_px) if l_px is not None
                                    else float(led.get("yes_price") or 0),
                                    "rem": l_rem}))
+            kept = [(tk, o) for tk, o in pull if breaker_keep_has(keep, tk, o["side"])]
+            if kept:
+                pull = [(tk, o) for tk, o in pull
+                        if not breaker_keep_has(keep, tk, o["side"])]
+            if keep is not None:
+                self._keep_st["keeps"] += 1
+                self._keep_st["kept_orders"] += len(kept)
             rec = {
                 "ev": "trip", "ts": round(now_ts, 3), "mode": mode,
                 "event": ev, "ticker": t, "order_id": oid, "side": side,
@@ -45383,6 +45727,10 @@ class IncentiveMarketMaker:
                 rec["linked"] = list(group)
             if gap is not None:
                 rec["restart_gap"] = True     # replayed at startup (RESTART GAP REPLAY)
+            if keep is not None:
+                rec["keep"] = breaker_keep_desc(keep)
+                rec["kept"] = [[tk, o["order_id"], o["side"], o["px"], o["rem"]]
+                               for tk, o in kept]
             if esc_on:
                 rec.update(trip_n=esc_n, esc_hold_s=esc_hold, esc=SWEEP_ESCALATE,
                            esc_shadowed=shadowed)
@@ -45409,7 +45757,10 @@ class IncentiveMarketMaker:
                 + (f" + linked {'/'.join(group)}"
                    + (f" ({', '.join(others)})" if others else "")
                    if len(group) > 1 else "")
-                + f" for {hold_s:.0f}s" + esc_txt)
+                + f" for {hold_s:.0f}s" + esc_txt
+                + (f"; its {keep['side']} side stays up on "
+                   f"{', '.join(sorted(keep['tickers'] or ()))} ({len(kept)} order(s))"
+                   if keep is not None else ""))
             if not live:
                 return
             # all of it at once (FAST PULL), batched and paced
@@ -45687,7 +46038,7 @@ class IncentiveMarketMaker:
                 oid in self._cycle_amended or \
                 any(f_oid == oid and f_ts > p["read_at"] + 1.0
                     for f_ts, f_oid, _n in self._ws_fill_log) or \
-                self.sweep_held(self._event_of(t), now_ts) or \
+                self.sweep_held(self._event_of(t), now_ts, t, m["side"]) or \
                 self.group_held(t, m["side"], now_ts) or \
                 self.cand_held(t, m["side"], now_ts) or \
                 self.fair_held(t, now_ts):
@@ -48443,6 +48794,9 @@ class IncentiveMarketMaker:
         self._comp_own = own_by_ticker
         if COMP_LEAD_MODE in ("on", "dry") or TWIN_CHECK_MODE in ("on", "dry"):
             self._refresh_comp_pairs(metas, now_ts)
+        # THE HIT SIDE ONLY (2026-12-12): Kalshi's mutually_exclusive flag,
+        # once for each event we rest in or quote
+        self._refresh_event_excl(now_ts)
         self._prune_near_cliff_boost()
         self._prune_yield_boost()
         # the books pass 2 reads go on the WebSocket feed (WS_CANDIDATES)
@@ -50015,6 +50369,7 @@ class IncentiveMarketMaker:
             open_ = all(str(x.get("status") or "").lower() in ("active", "open")
                         for x in mk)
             me = bool(e.get("mutually_exclusive"))
+            self._event_excl_note(ev, e.get("mutually_exclusive"), now_ts)
             ok = me and len(tickers) >= 2 and cands <= set(tickers) and open_
             self._comp_events[ev] = (now_ts, tickers if ok else None)
             # ...or a threshold ladder: every strike open, one underlying
@@ -58437,7 +58792,8 @@ class IncentiveMarketMaker:
         # cancels whatever of ours still rests there
         if SWEEP_BREAKER == "on" and self._sweep_hold:
             desired = [q for q in desired
-                       if not self.sweep_held(self._event_of(q.ticker), now_ts)]
+                       if not self.sweep_held(self._event_of(q.ticker), now_ts,
+                                              q.ticker, q.book_side)]
         # ...and the cross-event breaker's held SIDES (on, 2026-10-17, see
         # SWEEP_GROUP): nothing on that side of the group until the hold ends
         if SWEEP_GROUP == "on" and self._grp_hold:
@@ -58553,7 +58909,8 @@ class IncentiveMarketMaker:
                 continue                   # its shard is paused (EXCH_PAUSE_MODE)
             am_pacer.wait()
             self._ws_cycle_tick()          # the in-cycle stale check / breaker
-            if self.sweep_held(self._event_of(q_am.ticker), time.time()):
+            if self.sweep_held(self._event_of(q_am.ticker), time.time(),
+                               q_am.ticker, q_am.book_side):
                 self._sweep["skipped_writes"] += 1
                 continue                   # the breaker pulled it this cycle
             if self.group_held(q_am.ticker, q_am.book_side, time.time()):
@@ -58926,7 +59283,8 @@ class IncentiveMarketMaker:
         pacer = WritePacer(PLACE_RATE_PER_SEC if self.live else 0.0)
         for i, q in enumerate(to_place):
             self._ws_cycle_tick()          # the in-cycle stale check / breaker
-            held_sweep = self.sweep_held(self._event_of(q.ticker), time.time())
+            held_sweep = self.sweep_held(self._event_of(q.ticker), time.time(),
+                                         q.ticker, q.book_side)
             held_cand = not held_sweep and \
                 self.cand_held(q.ticker, q.book_side, time.time())
             held_fair = not (held_sweep or held_cand) and \
@@ -59312,6 +59670,13 @@ class IncentiveMarketMaker:
                                           "chains_now": sum(
                                               1 for s in self._sweep_esc.values()
                                               if s["reset_at"] > now and s["n"] >= 2)})
+            # the breakers pull the hit side only (2026-12-12)
+            out["keep_side"] = dict(
+                self._keep_st, mode=BREAKER_KEEP_SIDE,
+                keeps_now=sum(1 for k in self._sweep_keep
+                              if self._sweep_hold.get(k, 0.0) > now),
+                events_read=len(self._event_excl),
+                exclusive=sum(1 for e in self._event_excl.values() if e["x"]))
             # the cross-event breaker and the dollar limits (2026-10-17)
             out["group_breaker"] = dict(
                 self._grp, mode=SWEEP_GROUP,

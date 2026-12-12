@@ -153,6 +153,9 @@ OWN_FILES: Tuple[str, ...] = (
     # its Zillow new-month clock (each month's first program start, from its own
     # programs read; a later first start only holds a new month longer)
     "home_month_first.json",
+    # Kalshi's mutually_exclusive flag by event (THE HIT SIDE ONLY, 2026-12-12):
+    # read from its own key, once per event it rests in or quotes
+    "event_exclusive.json",
     # P5: its new-series registry (imm_defense.REGISTRY_FILE; seeded on its first
     # cycle on or after IMM_P5_FROM, so MIRROR_RUNBOOK seeds a later mirror's from
     # the primary's), and its own fills sink, which the P5 loss halt reads back
