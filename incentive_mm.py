@@ -20404,7 +20404,7 @@ _CONFIG_CODE_KNOBS = (
     "BOOK_LEAD_PULL_C",           # ...fast-cancelled once their book moves away (2026-11-11)
     "OR_LEAD_BLACKOUT", "OR_LEAD_BLACKOUT_PRE_MIN",   # the OpenRouter publish (2026-10-30)
     # fair close (2026-10-30)
-    "FAIR_CLOSE_MODE", "FAIR_CLOSE_OVER_C",
+    "FAIR_CLOSE_MODE", "FAIR_CLOSE_OVER_C", "HOME_FAIR_CLOSE",
     # array tail leads off the shadow array fair (2026-11-02)
     "CA_ARRAY_LEAD_SERIES", "CA_ARRAY_LEAD_EDGE_C", "CA_ARRAY_LEAD_ASK_MAX_P",
     "CA_ARRAY_LEAD_BID_MIN_P", "CA_ARRAY_LEAD_MU_UP", "CA_ARRAY_LEAD_SIGMA_DIV",
@@ -38374,6 +38374,24 @@ FAIR_CLOSE_MODE = os.environ.get("IMM_FAIR_CLOSE", "on").strip().lower()
 # the taker's). Each further tick up keeps lifting the share once the rung
 # sets the reference itself, so the cap is what keeps it slight. 0 disables.
 FAIR_CLOSE_OVER_C = max(0, _env_int("IMM_FAIR_CLOSE_OVER_C", 1))
+# ZILLOW: NO FAIR CLOSE since 2026-12-12 (Jack: "remve the fair close", of
+# KXDETHOME-31DEC26: "why are there 2 separate quotes on one side? and one
+# is leading?"). Zillow's leads went 11/16 ("have Zillow not lead") but its
+# FAIR CLOSE stayed, so a held Zillow market rested a second order on its
+# reducing side at the model's own price, ahead of the book: 12/12 11:58Z
+# GT74500 (long 45) asked 45 @ 3c alone at the top, 10c inside the book's
+# 13c, beside its normal 355 @ 13c; GT74000 (long 360) 200 @ 4c beside 200
+# @ 20c. Now a Zillow position closes through the side's normal quote at
+# the book (the near months' fair check, the far months' band) and nothing
+# on Zillow prices off the fair ahead of the book. The selection hold stays
+# (fair_close_hold): a held Zillow market stays selected so that quote keeps
+# resting. IMM_HOME_FAIR_CLOSE=1: the close again.
+HOME_FAIR_CLOSE = os.environ.get("IMM_HOME_FAIR_CLOSE", "0") == "1"
+
+
+def home_fair_close_off(series: str) -> bool:
+    """A Zillow home-value series that makes no FAIR CLOSE (HOME_FAIR_CLOSE off)."""
+    return not HOME_FAIR_CLOSE and bool(globals().get("home_series", lambda s: False)(series))
 # VERCEL EVE: NO FAIR CLOSE (review R-261207-01; Jack 2026-12-11: "Vercel rule
 # only"). From VERCEL_FAIR_CLOSE_EVE_H hours before a Vercel market's measured
 # day D (vercel_measured_day, 00:00Z) on, it makes no FAIR CLOSE: no whole-
@@ -38413,9 +38431,9 @@ def fair_close_fair_c(ticker: str, series: str, now_ts: float,
     `book` for a Vercel market's VERCEL FAIR BLEND), under FAIR_CLOSE_MODE's
     own switch (a lead switched off still closes); never an ARRAY TAIL LEADS
     array's (fair_close_series), nor a Vercel market's in its VERCEL EVE
-    window (vercel_fair_close_eve)."""
+    window (vercel_fair_close_eve), nor a Zillow market's (home_fair_close_off)."""
     if FAIR_CLOSE_MODE not in ("on", "dry") or LADDER_MODE != "atref" \
-            or not fair_close_series(series):
+            or not fair_close_series(series) or home_fair_close_off(series):
         return None
     if vercel_fair_close_eve(ticker, series, now_ts):
         return None
@@ -38499,7 +38517,9 @@ def fair_close_mark(book_side: str, lead_px: Optional[int],
 def fair_close_hold(series: str, pos: float) -> bool:
     """FAIR CLOSE keeps a FAIR_LEAD_SERIES market the bot holds a position in
     selected -- past the payout floor, the hopeless exit, the budget and a
-    non-fatal screen, as quote_all does -- so its closing rung keeps resting."""
+    non-fatal screen, as quote_all does -- so its closing rung keeps resting.
+    A Zillow market keeps this hold with no FAIR CLOSE (home_fair_close_off):
+    its normal quote at the book is then what closes it."""
     return FAIR_CLOSE_MODE == "on" and fair_close_series(series) and abs(pos) >= 1
 
 
@@ -58459,6 +58479,7 @@ class IncentiveMarketMaker:
             # (10/30 14:19:45Z: LEX's 16 ahead "blocked at 60/60")
             _fp = self.pnl.pos.get(q.ticker, 0.0)
             if (FAIR_CLOSE_MODE == "on" and fair_close_series(series)
+                    and not home_fair_close_off(series)
                     and abs(_fp) >= 1 and (_fp < 0) == (q.book_side == "bid")):
                 _fc = min(abs(_fp), FAIR_LEAD_MAX_POSITION)
                 if self._fair_close_px.get(q.ticker, ("",))[0] == q.book_side:
@@ -62014,6 +62035,8 @@ class IncentiveMarketMaker:
                f"fair and earns, else at the side's own price"
                + (" (dry: logged, quoted as before)" if FAIR_CLOSE_MODE == "dry"
                   else "")
+               + ("; Zillow: NO fair close (2026-12-12; IMM_HOME_FAIR_CLOSE=1 restores)"
+                  if not HOME_FAIR_CLOSE else "; Zillow closes off its fair too")
                if FAIR_CLOSE_MODE in ("on", "dry") else ""))
         log(f"vercel eve, no fair close (2026-12-11): "
             + (f"on -- a Vercel market makes no FAIR CLOSE from "

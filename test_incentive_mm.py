@@ -52310,8 +52310,8 @@ class TestHomeLeadOff(unittest.TestCase):
     """ZILLOW DOES NOT LEAD (Jack 2026-11-16: "have Zillow not lead", after a
     taker bought five Zillow markets' YES in one second at 15:34:19Z, 73 min
     before October's file, off asks the lead had rested at 26-31c): no lead of
-    any kind on a Zillow series by default, while its FAIR CLOSE still reads
-    the model. Same fixture as TestHomeLead."""
+    any kind on a Zillow series by default -- and since 2026-12-12 (Jack:
+    "remve the fair close") no FAIR CLOSE either. Same fixture as TestHomeLead."""
 
     T, EV, CLOSE, WALLS = TestHomeLead.T, TestHomeLead.EV, TestHomeLead.CLOSE, TestHomeLead.WALLS
     _snap = TestZillowHomeGate._snap
@@ -52331,12 +52331,66 @@ class TestHomeLeadOff(unittest.TestCase):
         self.assertTrue(imm.fair_lead_series("KXRAINWKND"))
         self.assertFalse(imm.home_lead_off("KXRAINWKND"))
 
-    def test_the_fair_still_closes_but_never_leads(self):
+    def test_no_fair_close_and_no_lead(self):
         now = time.time()
         self._snap(p=0.306)
-        self.assertAlmostEqual(imm.fair_close_fair_c(self.T, "KXNYCHOME", now), 30.6)
+        self.assertFalse(imm.HOME_FAIR_CLOSE)
+        with open(imm.__file__, encoding="utf-8") as fh:
+            self.assertIn('os.environ.get("IMM_HOME_FAIR_CLOSE", "0") == "1"', fh.read())
+        self.assertIn("HOME_FAIR_CLOSE", imm._CONFIG_CODE_KNOBS)
+        self.assertTrue(imm.home_fair_close_off("KXNYCHOME"))
+        self.assertFalse(imm.home_fair_close_off("KXRAINWKND"))
+        self.assertIsNone(imm.fair_close_fair_c(self.T, "KXNYCHOME", now))
+        # the selection hold stays: a held Zillow market keeps quoting at the book
+        self.assertTrue(imm.fair_close_hold("KXNYCHOME", 45.0))
+        # IMM_HOME_FAIR_CLOSE=1: the close again
+        with mock.patch.object(imm, "HOME_FAIR_CLOSE", True):
+            self.assertFalse(imm.home_fair_close_off("KXNYCHOME"))
+            self.assertAlmostEqual(imm.fair_close_fair_c(self.T, "KXNYCHOME", now), 30.6)
         # no model lead, and no book lead in its place
         self.assertIsNone(imm.fair_lead_fair_c(self.T, "KXNYCHOME", now))
+
+    def _held_cycle(self, home_fair_close):
+        """Three cycles of the 1c-wall book holding a long of 150 bought at
+        45c against a 30.6c fair."""
+        self._snap(p=0.306)
+        client = FakeClient()
+        client.programs.append(
+            {"market_ticker": self.T, "incentive_type": "liquidity",
+             "period_reward": 900000, "target_size_fp": "1000.00",
+             "discount_factor_bps": 5000, "paid_out": False,
+             "start_date": client.programs[0]["start_date"],
+             "end_date": client.programs[0]["end_date"]})
+        client.markets[self.T] = {
+            "ticker": self.T, "event_ticker": self.EV, "status": "active",
+            "close_time": self.CLOSE.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "yes_bid_dollars": "0.0100", "yes_ask_dollars": "0.9900",
+            "volume_fp": "0.00"}
+        client.books[self.T] = {"orderbook_fp": {
+            "yes_dollars": [["0.01", "40139"]], "no_dollars": [["0.01", "39924"]]}}
+        client.positions[self.T] = 150.0
+        with mock.patch.object(imm, "LEVELS", [(0, 20)]), \
+                mock.patch.object(imm, "MAX_JOIN_SPREAD_CENTS", 99), \
+                mock.patch.object(imm, "JOIN_AHEAD_MODE", "off"), \
+                mock.patch.object(imm, "HOME_FAIR_CLOSE", home_fair_close):
+            bot = IncentiveMarketMaker(client=client, live=False)
+            bot.pnl.pos[self.T], bot.pnl.avg[self.T] = 150.0, 45.0
+            lines = []
+            with mock.patch.object(imm, "log", lines.append):
+                bot.run_cycle()
+                self._snap(p=0.306)
+                bot.state.universe_at = time.time()
+                bot.run_cycle()
+                bot.run_cycle()
+        return bot, [s for s in lines if "fair close" in s]
+
+    def test_a_held_zillow_market_rests_no_fair_close(self):
+        bot, fc = self._held_cycle(False)
+        self.assertEqual(fc, [])
+        self.assertNotIn(self.T, bot._fair_close_px)
+        # the switch brings the close back on the same book
+        bot, fc = self._held_cycle(True)
+        self.assertTrue(any(f"fair close {self.T} ask" in s for s in fc), fc)
 
     def test_the_event_room_is_the_series_own(self):
         imm.EVENT_PROGRAMMED_N[self.EV] = 5
