@@ -35806,7 +35806,9 @@ class TestWSStart(unittest.TestCase):
                          "sig:" + h["KALSHI-ACCESS-TIMESTAMP"] + "GET/trade-api/ws/v2")
         self.assertTrue(made["kw"]["fill_filter"]({"client_order_id": "imm-run-x"}))
         self.assertFalse(made["kw"]["fill_filter"]({"client_order_id": "other"}))
-        self.assertFalse(made["kw"]["want_order_groups"])
+        # ORDER GROUPS (2026-12-12): the fills feed carries the groups' channel
+        # while they are on (a trigger drops its group at once)
+        self.assertEqual(made["kw"]["want_order_groups"], imm.ORDER_GROUPS == "on")
         self.assertNotIn("channel", made["kw"])  # the books: the default channel
         # the trade tape (TAPE_TRIGGER, 2026-11-01): its own connection on the
         # same signed headers, the public trade channel, the book feed's markets
@@ -62888,3 +62890,339 @@ class TestQuoteTrialsAndShapeJoin(unittest.TestCase):
         with mock.patch.object(imm, "ALLOWLIST_ONLY", True):
             self.assertFalse(imm.shape_auto_series(new))
             self.assertFalse(a(new + "-27JAN31-T5"))
+
+
+class _OGClient(_FillJoinClient):
+    """_FillJoinClient with Kalshi's order-group calls: a create returns
+    og-1, og-2, ...; `refuse` maps a group id to the error body a create into
+    it raises; `group_orders` is what a group read lists."""
+
+    def __init__(self):
+        super().__init__()
+        self.groups_made = []          # (limit, exchange_index)
+        self.groups_deleted = []       # (group id, exchange_index)
+        self.group_reads = []
+        self.group_orders = {}
+        self.refuse = {}
+        self.group_create_error = None
+
+    def create_order_group(self, contracts_limit, exchange_index=0):
+        if self.group_create_error is not None:
+            raise self.group_create_error
+        self.groups_made.append((contracts_limit, exchange_index))
+        return {"order_group_id": f"og-{len(self.groups_made)}", "subaccount": 0}
+
+    def get_order_group(self, gid):
+        self.group_reads.append(gid)
+        return {"is_auto_cancel_enabled": False,
+                "orders": list(self.group_orders.get(gid, []))}
+
+    def delete_order_group(self, gid, exchange_index=0):
+        self.groups_deleted.append((gid, exchange_index))
+        return {}
+
+    def create_order(self, **kw):
+        gid = kw.get("order_group_id")
+        if gid in self.refuse:
+            e = HttpError("Bad Request", 400)
+            e.body = self.refuse[gid]
+            raise e
+        return super().create_order(**kw)
+
+
+class TestOrderGroups(unittest.TestCase):
+    """ORDER GROUPS (Jack 2026-12-12: "Just build it in production then and
+    let's wait and see?"). Each event's resting orders join one Kalshi order
+    group per shard; past ORDER_GROUP_LIMIT contracts filled in 15 s Kalshi
+    cancels the group's orders itself. A triggered group refuses new orders,
+    so the bot drops it and the next order opens a fresh one."""
+
+    A = "KXGOOD-99DEC31-A"
+    B = "KXGOOD-99DEC31-B"          # the same event
+    C = "KXOTHER-99DEC31-C"         # another event
+
+    def setUp(self):
+        _clean_persist()
+        self.addCleanup(_clean_persist)
+        self.dir = tempfile.mkdtemp(prefix="imm_ogroups_")
+        for p in (mock.patch.object(imm, "STATUS_DIR", self.dir),
+                  mock.patch.object(imm, "ORDER_GROUPS", "on"),
+                  mock.patch.object(imm, "ORDER_GROUP_LIMIT", 20)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _bot(self, client=None, live=True):
+        bot = IncentiveMarketMaker(client=client or _OGClient(), live=live)
+        bot.state.universe_at = time.time()
+        for t in (self.A, self.B, self.C):
+            bot._ticker_shard[t] = 0
+        return bot
+
+    def _place(self, bot, t, side="bid", px=40, n=10):
+        return bot.place_order(Quote(t, side, px, n), time.time())
+
+    def _sink_rows(self):
+        out = []
+        for p in sorted(glob.glob(os.path.join(self.dir, "ws_ogroup_*.jsonl"))):
+            with open(p, encoding="utf-8") as f:
+                out.extend(json.loads(ln) for ln in f if ln.strip())
+        return out
+
+    # -- the client -----------------------------------------------------------
+
+    def test_the_client_sends_the_group_only_when_given(self):
+        from KalshiClientsBaseV2ApiKey_FIXED import ExchangeClient
+        c = ExchangeClient.__new__(ExchangeClient)
+        b = c._build_v2_order_body(ticker=self.A, side="yes", yes_price=40, count=5,
+                                   order_group_id="og-9")
+        self.assertEqual(b["order_group_id"], "og-9")
+        b = c._build_v2_order_body(ticker=self.A, side="yes", yes_price=40, count=5)
+        self.assertNotIn("order_group_id", b)
+
+    # -- joining ---------------------------------------------------------------
+
+    def test_orders_of_one_event_share_one_group(self):
+        bot = self._bot()
+        self.assertTrue(self._place(bot, self.A))
+        self.assertTrue(self._place(bot, self.B, "ask", 45))
+        self.assertEqual(bot.client.groups_made, [(20, 0)])
+        self.assertEqual([kw.get("order_group_id") for kw in bot.client.created],
+                         ["og-1", "og-1"])
+        self.assertEqual(bot._og_st["attached"], 2)
+        self.assertEqual(set(bot._og_members.values()), {"og-1"})
+        self.assertEqual([r["ev"] for r in self._sink_rows()], ["created"])
+
+    def test_another_event_or_shard_gets_its_own_group(self):
+        bot = self._bot()
+        bot._ticker_shard[self.B] = 3           # the same event's other shard
+        self._place(bot, self.A)
+        self._place(bot, self.C)
+        self._place(bot, self.B)
+        self.assertEqual(bot.client.groups_made, [(20, 0), (20, 0), (20, 3)])
+        self.assertEqual([kw.get("order_group_id") for kw in bot.client.created],
+                         ["og-1", "og-2", "og-3"])
+        self.assertEqual(set(bot._og), {"KXGOOD-99DEC31|0", "KXOTHER-99DEC31|0",
+                                        "KXGOOD-99DEC31|3"})
+
+    def test_no_group_for_a_mention_an_unknown_shard_a_dry_run_or_off(self):
+        bot = self._bot()
+        m = "KXTRUMPMENTION-99DEC31-AMER"
+        bot._ticker_shard[m] = 0
+        self._place(bot, m)                                  # mention: exempt
+        self._place(bot, "KXNOSHARD-99DEC31-X")              # shard unknown
+        with mock.patch.object(imm, "ORDER_GROUPS", "off"):
+            self._place(bot, self.A)                         # switched off
+        self.assertEqual(bot.client.groups_made, [])
+        self.assertTrue(all("order_group_id" not in kw for kw in bot.client.created))
+        self.assertEqual(len(bot.client.created), 3)
+        dry = self._bot(live=False)
+        self.assertTrue(self._place(dry, self.A))
+        self.assertEqual(dry.client.groups_made, [])
+
+    def test_a_failed_group_create_sends_the_order_without_one_then_waits(self):
+        client = _OGClient()
+        client.group_create_error = RuntimeError("timeout")
+        bot = self._bot(client)
+        self.assertTrue(self._place(bot, self.A))
+        self.assertNotIn("order_group_id", client.created[0])
+        self.assertEqual(bot._og_st["create_failed"], 1)
+        client.group_create_error = None
+        self.assertTrue(self._place(bot, self.B))             # inside the wait
+        self.assertEqual(client.groups_made, [])
+        self.assertNotIn("order_group_id", client.created[1])
+        later = time.time() + imm.ORDER_GROUP_RETRY_SECS + 1
+        with mock.patch.object(imm.time, "time", return_value=later):
+            self.assertTrue(self._place(bot, self.A))
+        self.assertEqual(client.groups_made, [(20, 0)])
+        self.assertEqual(client.created[2]["order_group_id"], "og-1")
+
+    # -- triggers ----------------------------------------------------------------
+
+    def test_a_trigger_on_the_feed_drops_the_group_and_deletes_it(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        now = time.time()
+        bot._og_note_event({"event_type": "triggered", "order_group_id": "og-1",
+                            "ts_ms": int(now * 1000)}, now)
+        self.assertEqual(bot._og_st["triggered"], 1)
+        self.assertNotIn("KXGOOD-99DEC31|0", bot._og)
+        self.assertIn("og-1", bot._og_dead)
+        self._place(bot, self.B)                              # a fresh group
+        self.assertEqual(bot.client.created[-1]["order_group_id"], "og-2")
+        bot._og_housekeep(now + 1)                            # too soon
+        self.assertEqual(bot.client.groups_deleted, [])
+        bot._og_housekeep(now + 10)
+        self.assertEqual(bot.client.groups_deleted, [("og-1", 0)])
+        self.assertEqual(bot._og_dead, {})
+        self.assertEqual([r["ev"] for r in self._sink_rows()],
+                         ["created", "triggered", "created", "deleted"])
+
+    def test_other_feed_events_and_unknown_groups_change_nothing(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        now = time.time()
+        bot._og_note_event({"event_type": "created", "order_group_id": "og-1"}, now)
+        bot._og_note_event({"event_type": "triggered", "order_group_id": "og-x"}, now)
+        self.assertEqual(bot._og, {"KXGOOD-99DEC31|0": "og-1"})
+        self.assertEqual((bot._og_st["ws_events"], bot._og_st["triggered"],
+                          bot._og_st["triggered_unknown"]), (2, 0, 1))
+        self.assertEqual(bot._og_dead, {})
+
+    def test_the_feed_routes_order_group_events(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        body = {"event_type": "triggered", "order_group_id": "og-1"}
+        bot._ws = types.SimpleNamespace(drain=lambda: (set(), [("order_group", body)], 0))
+        bot._ws_process_events(time.time())
+        self.assertEqual(bot._og_st["triggered"], 1)
+        self.assertIn("og-1", bot._og_dead)
+
+    def test_a_create_refused_by_a_triggered_group_drops_it(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        bot.client.refuse["og-1"] = ('{"error":{"code":"exceeded_order_group_contracts_limit",'
+                                     '"message":"order group is triggered"}}')
+        self.assertFalse(self._place(bot, self.B))           # not resent at once
+        self.assertEqual(bot._og_st["refused_triggered"], 1)
+        self.assertIn("og-1", bot._og_dead)
+        self.assertTrue(self._place(bot, self.B))            # the next one: a fresh group
+        self.assertEqual(bot.client.created[-1]["order_group_id"], "og-2")
+
+    def test_another_group_error_sends_the_event_without_a_group_for_a_while(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        bot.client.refuse["og-1"] = '{"error":{"code":"order_group_not_found"}}'
+        self.assertFalse(self._place(bot, self.B))
+        self.assertEqual(bot._og_st["refused_other"], 1)
+        self.assertEqual(bot._og_dead, {})                   # never deleted: it may hold orders
+        self.assertTrue(self._place(bot, self.B))
+        self.assertNotIn("order_group_id", bot.client.created[-1])
+        self.assertEqual(bot.client.groups_made, [(20, 0)])
+
+    def test_a_plain_rejection_leaves_the_group_alone(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        bot.client.refuse["og-1"] = '{"error":{"code":"post_only_cross"}}'
+        self.assertFalse(self._place(bot, self.B))
+        self.assertEqual(bot._og, {"KXGOOD-99DEC31|0": "og-1"})
+        self.assertEqual((bot._og_st["refused_triggered"], bot._og_st["refused_other"]), (0, 0))
+
+    # -- across a restart, cleanup, the audit -------------------------------------
+
+    def test_groups_ride_a_restart(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        bot._og_dead["og-old"] = [2, time.time() - 30, 1]
+        raw = json.loads(json.dumps(bot._og_payload()))
+        new = self._bot()
+        new._og_load(raw)
+        self.assertEqual(new._og, {"KXGOOD-99DEC31|0": "og-1"})
+        self.assertEqual(new._og_rev["og-1"], ["KXGOOD-99DEC31|0", 0])
+        self.assertEqual(new._og_dead["og-old"][0], 2)
+        self._place(new, self.B)
+        self.assertEqual(new.client.groups_made, [])          # no new group
+        self.assertEqual(new.client.created[-1]["order_group_id"], "og-1")
+        new._og_load({"live": {"k": ["x"]}, "dead": {"y": None}})   # malformed: skipped
+        self.assertNotIn("k", new._og)
+
+    def test_the_state_file_keeps_the_groups(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        self.assertTrue(bot._save_persist())
+        with open(imm.IncentiveMarketMaker.PERSIST_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["order_groups"]["live"]["KXGOOD-99DEC31|0"][:2], ["og-1", 0])
+        new = self._bot()                        # a restart loads it back
+        self.assertEqual(new._og, {"KXGOOD-99DEC31|0": "og-1"})
+        self._place(new, self.B)
+        self.assertEqual(new.client.groups_made, [])
+        self.assertEqual(new.client.created[-1]["order_group_id"], "og-1")
+
+    def test_an_idle_empty_group_is_deleted_one_holding_orders_kept(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        self._place(bot, self.C)
+        bot._og_members.clear()                  # e.g. their orders filled
+        old = time.time() - imm.ORDER_GROUP_IDLE_SECS - 10
+        bot._og_used = {"og-1": old, "og-2": old}
+        bot.client.group_orders["og-2"] = ["adopted-1"]     # an order from before a restart
+        now = time.time()
+        bot._og_prune_idle(now)
+        self.assertEqual(bot.client.groups_deleted, [("og-1", 0)])
+        self.assertNotIn("KXGOOD-99DEC31|0", bot._og)
+        self.assertEqual(bot._og, {"KXOTHER-99DEC31|0": "og-2"})
+        self.assertEqual(bot._og_used["og-2"], now)          # looked at again later
+        self.assertEqual(bot._og_st["pruned_idle"], 1)
+
+    def test_a_group_in_use_is_never_pruned(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        bot._og_used["og-1"] = time.time() - imm.ORDER_GROUP_IDLE_SECS - 10
+        bot._og_prune_idle(time.time())          # og-1 still has a member of this run
+        self.assertEqual(bot.client.group_reads, [])
+        self.assertEqual(bot.client.groups_deleted, [])
+
+    def test_the_audit_counts_amended_and_plain_members(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        self._place(bot, self.B, "ask", 45)
+        oid_a, oid_b = list(bot._og_members)
+        o = dict(bot.state.ledger[oid_b])
+        self.assertTrue(bot.amend_order_inplace(o, Quote(self.B, "ask", 46, 10), time.time()))
+        self.assertEqual(bot._og_amended, {oid_b})
+        bot.client.group_orders["og-1"] = [oid_a]           # the amended one fell out
+        bot._og_audit(time.time())
+        st = bot._og_st
+        self.assertEqual((st["audits"], st["kept_plain"], st["lost_plain"],
+                          st["kept_amended"], st["lost_amended"]), (1, 1, 0, 0, 1))
+        bot._og_audit(time.time())                           # not again so soon
+        self.assertEqual(st["audits"], 1)
+
+    def test_housekeeping_forgets_members_the_ledger_dropped(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        oid = next(iter(bot._og_members))
+        bot._og_amended.add(oid)
+        bot.state.ledger.pop(oid)
+        with mock.patch.object(imm, "ORDER_GROUP_AUDIT_N", 0):
+            bot._og_housekeep(time.time())
+        self.assertEqual((bot._og_members, bot._og_amended), ({}, set()))
+
+    def test_the_fills_feed_carries_the_group_channel_only_while_on(self):
+        import kalshi_ws
+        made = []
+
+        class _Feed:
+            def __init__(self, url, headers, **kw):
+                made.append(kw)
+
+            def set_markets(self, tickers):
+                pass
+
+            def start(self):
+                pass
+
+        for mode in ("on", "off"):
+            client = FakeClient()
+            client.key_id = "kid"
+            client.sign_pss_text = lambda text: "sig"
+            with mock.patch.object(imm, "WS_MODE", "shadow"), \
+                    mock.patch.object(imm, "TAPE_TRIGGER", "off"), \
+                    mock.patch.object(imm, "ORDER_GROUPS", mode), \
+                    mock.patch.object(kalshi_ws, "KalshiFeed", _Feed):
+                IncentiveMarketMaker(client=client, live=False)._ws_start()
+        self.assertEqual([kw["want_order_groups"] for kw in made], [True, False])
+
+    def test_a_failed_delete_is_tried_three_times(self):
+        client = _OGClient()
+        bot = self._bot(client)
+        self._place(bot, self.A)
+        bot._og_note_event({"event_type": "triggered", "order_group_id": "og-1"}, 0.0)
+
+        def boom(gid, exchange_index=0):
+            raise RuntimeError("down")
+        client.delete_order_group = boom
+        for _ in range(3):
+            bot._og_housekeep(100.0)
+        self.assertEqual(bot._og_dead, {})
+        self.assertEqual(bot._og_st["delete_failed"], 1)

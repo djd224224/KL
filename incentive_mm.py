@@ -6968,6 +6968,54 @@ def tape_pull_prio(pull: List[Tuple[str, dict]], hit_ticker: str, hits: str,
     return sorted(pull, key=key)
 
 
+# ORDER GROUPS (Jack 2026-12-12: "Just build it in production then and let's
+# wait and see?"). A probe of the mechanism first was ruled out: account B
+# taking account A's orders is a trade between two accounts of one owner (a
+# wash trade), and a demo-exchange probe needed new demo accounts. So each
+# event's resting orders join one Kalshi ORDER GROUP per exchange shard, with a
+# contracts limit: once our fills in the group pass ORDER_GROUP_LIMIT inside
+# Kalshi's rolling 15 s, the EXCHANGE cancels every order in it -- no feed
+# round trip, no cancel request. The bot's own breakers (sweep, tape, group,
+# candidate) run exactly as before; this is the exchange-side line under them.
+# Replay, 30 days to 12/12 (5,945 maker fills, mention series out), removing
+# our fills in the event within 2 s after the fill that passes the limit,
+# marked at 4 h. MODELLED: Kalshi does not document when the cancel lands
+# against a sweeper's next order.
+#   limit   triggers/day   removed fills, $/day: later second / + same second
+#      5        165             -12.3 / -103.8
+#     20        138             -12.5 / -101.2
+#     50         97             -12.5 /  -94.7
+#    100         52              -8.8 /  -75
+# Most of the value is in the trigger's own second: a sweeper's one-request
+# batch over several strikes. It is real only if Kalshi cancels the group
+# before the batch's next order matches -- the wait-and-see question.
+# ws_ogroup_<date>.jsonl logs every group made, triggered, refused and
+# deleted; our fills after a trigger answer it. A trigger's cost is the event
+# dark until the next cycle re-places (about a minute; rewards forgone are
+# cents a day at these counts, MODELLED).
+# A triggered group refuses new orders: the bot drops it, the event's next
+# order opens a fresh group, and the old one is deleted. No group for a series
+# the sweep breaker exempts (mentions, Jack 2026-10-05), a market whose shard
+# no read has named, or a dry run; a failed create sends the order without one.
+# Whether an AMEND keeps an order in its group is not documented: every
+# ORDER_GROUP_AUDIT_SECS the bot reads ORDER_GROUP_AUDIT_N groups' order lists
+# and counts amended and never-amended members kept / lost (status
+# order_groups; the never-amended count is the read-lag control).
+#    IMM_ORDER_GROUPS=on (default) | off   (restart)
+#    IMM_ORDER_GROUP_LIMIT (20): contracts in 15 s, per event and shard
+ORDER_GROUPS = os.environ.get("IMM_ORDER_GROUPS", "on").strip().lower()
+if ORDER_GROUPS not in ("on", "off"):
+    ORDER_GROUPS = "off"
+ORDER_GROUP_LIMIT = max(1, _env_int("IMM_ORDER_GROUP_LIMIT", 20))
+ORDER_GROUP_AUDIT_SECS = max(0.0, _env_float("IMM_ORDER_GROUP_AUDIT_SECS", 600.0))
+ORDER_GROUP_AUDIT_N = max(0, _env_int("IMM_ORDER_GROUP_AUDIT_N", 10))
+ORDER_GROUP_RETRY_SECS = 300.0     # a key whose group create failed waits this long
+# a group no order of this run joined for this long is read, and deleted when
+# it holds no order (Kalshi caps the groups an account may keep)
+ORDER_GROUP_IDLE_SECS = 6 * 3600.0
+ORDER_GROUP_PRUNE_PER_CYCLE = 5
+
+
 def tape_burst_trips(ct: float, levels: int, series: str = "") -> bool:
     """Does a taker burst of `ct` contracts over `levels` prices trip? (The
     live A/B trips on its size alone: TAPE_AB_MIN_CT, any number of prices; a
@@ -20516,6 +20564,8 @@ _CONFIG_CODE_KNOBS = (
     # ...and its live A/B (2026-11-02)
     "TAPE_AB_FRAC", "TAPE_HOLD_SECS", "TAPE_AB_MIN_CT", "TAPE_AB_CANCEL_RESERVE",
     "TAPE_PULL_BATCH",
+    # exchange-side order groups (2026-12-12)
+    "ORDER_GROUPS", "ORDER_GROUP_LIMIT", "ORDER_GROUP_AUDIT_SECS", "ORDER_GROUP_AUDIT_N",
     # ...the narrow fast-cancel gate and the candidate books (2026-10-08)
     "WS_FAST_MIN_GAP_C", "WS_FAST_EXEMPT", "WS_CANDIDATES", "WS_CAND_WARM_SECS",
     # hang watchdog: wedge stacks, its handoff, the main-thread network
@@ -40166,6 +40216,26 @@ class IncentiveMarketMaker:
         self._pull_st = {"pulls": 0, "batches": 0, "batched": 0, "single": 0,
                          "entry_errors": 0, "retries_429": 0, "call_errors": 0,
                          "left_for_cycle": 0, "longest_s": 0.0, "audit_bad": 0}
+        # ORDER GROUPS (2026-12-12): "event|shard" -> its live group id; group
+        # id -> [key, shard]; group id -> when an order of this run last
+        # joined it; triggered groups to delete, id -> [shard, since, tries];
+        # a key whose create failed -> retry after; order id -> its group
+        # (orders placed this run) and those amended since (the audit)
+        self._og: Dict[str, str] = {}
+        self._og_rev: Dict[str, list] = {}
+        self._og_used: Dict[str, float] = {}
+        self._og_dead: Dict[str, list] = {}
+        self._og_fail_until: Dict[str, float] = {}
+        self._og_members: Dict[str, str] = {}
+        self._og_amended: Set[str] = set()
+        self._og_audit_last = 0.0
+        self._og_st = {"created": 0, "create_failed": 0, "attached": 0,
+                       "ws_events": 0, "triggered": 0, "triggered_unknown": 0,
+                       "refused_triggered": 0, "refused_other": 0,
+                       "deleted": 0, "delete_failed": 0, "pruned_idle": 0,
+                       "audits": 0, "audit_failed": 0,
+                       "kept_plain": 0, "lost_plain": 0,
+                       "kept_amended": 0, "lost_amended": 0}
         # fair hold pull (2026-11-15, FAIR_HOLD_PULL): underlying -> its episode
         # {at, why}; the last look's (ts, holds); when the last recheck ran;
         # order id -> when a pull last tried it
@@ -41801,6 +41871,8 @@ class IncentiveMarketMaker:
             self.state.pvd_usual = pvd_usual_load(data.get("pvd_usual"))
             # at-cap unwinds: a restart mid-unwind keeps unwinding
             self.state.cheap_cap_unwind = cheap_cap_unwind_load(data.get("cheap_cap_unwind"))
+            # ORDER GROUPS: the event groups ride a restart
+            self._og_load(data.get("order_groups"))
             # every other breaker / hold still running (GUARDS ACROSS RESTARTS)
             try:
                 self._restore_guard_holds(data)
@@ -42277,6 +42349,7 @@ class IncentiveMarketMaker:
                                self.state.join_wait_last, time.time()),
                            "pvd_usual": pvd_usual_payload(self.state.pvd_usual,
                                                           time.time()),
+                           "order_groups": self._og_payload(),
                            "cheap_cap_unwind": {
                                t: round(v, 1)
                                for t, v in self.state.cheap_cap_unwind.items()
@@ -42307,6 +42380,246 @@ class IncentiveMarketMaker:
                 f"{q.count:g} cut to {HARD_ORDER_MAX}")
             return replace(q, count=HARD_ORDER_MAX)
         return q
+
+    # ---- ORDER GROUPS (2026-12-12, ORDER_GROUPS) -----------------------------
+
+    def _og_key(self, ticker: str) -> Optional[Tuple[str, int]]:
+        """The order group a quote on `ticker` joins, as ("event|shard",
+        shard), or None: groups off, a dry run, a series the sweep breaker
+        exempts (mentions), a market whose shard no read has named yet."""
+        if ORDER_GROUPS != "on" or not self.live or not ticker:
+            return None
+        if sweep_exempt(series_of(ticker)):
+            return None
+        shard = self._ticker_shard.get(ticker)
+        if shard is None:
+            return None
+        return f"{self._event_of(ticker)}|{int(shard)}", int(shard)
+
+    def _og_for(self, ticker: str, now_ts: float) -> Optional[str]:
+        """The live group id for `ticker`'s event and shard, made on first use
+        (one create call). None = the order goes out without a group, as
+        before; a key whose create failed waits ORDER_GROUP_RETRY_SECS. Never
+        raises."""
+        k = self._og_key(ticker)
+        if k is None:
+            return None
+        key, shard = k
+        gid = self._og.get(key)
+        if gid:
+            return gid
+        if self._og_fail_until.get(key, 0.0) > now_ts:
+            return None
+        try:
+            resp = self.client.create_order_group(ORDER_GROUP_LIMIT, exchange_index=shard)
+            gid = str((resp or {}).get("order_group_id") or "")
+            if not gid:
+                raise ValueError(f"no order_group_id in {str(resp)[:120]}")
+        except Exception as e:      # noqa: BLE001 - the order goes out without one
+            self._og_st["create_failed"] += 1
+            self._og_fail_until[key] = now_ts + ORDER_GROUP_RETRY_SECS
+            log(f"{self.tag} ! order group create failed for {key} ({e}); its "
+                f"orders go out without one for {ORDER_GROUP_RETRY_SECS / 60:.0f} min")
+            return None
+        self._og[key] = gid
+        self._og_rev[gid] = [key, shard]
+        self._og_used[gid] = now_ts
+        self._og_st["created"] += 1
+        self._sink("ws_ogroup", {"ev": "created", "ts": round(now_ts, 3), "key": key,
+                                 "group": gid, "limit": ORDER_GROUP_LIMIT})
+        return gid
+
+    def _og_drop(self, gid: str, why: str, now_ts: float, triggered: bool,
+                 ts_ms=None) -> None:
+        """Stop using a group: the event's next order opens a fresh one. A
+        TRIGGERED group is deleted at the next housekeeping (Kalshi has
+        cancelled its orders and refuses new ones into it); any other is left
+        on the exchange, still holding what rests in it."""
+        kv = self._og_rev.pop(gid, None)
+        key = str(kv[0]) if kv else ""
+        if key and self._og.get(key) == gid:
+            del self._og[key]
+        self._og_used.pop(gid, None)
+        if triggered and kv:
+            self._og_dead[gid] = [int(kv[1]), now_ts, 0]
+        self._sink("ws_ogroup", {"ev": why, "ts": round(now_ts, 3), "key": key,
+                                 "group": gid, "ts_ms": ts_ms})
+
+    def _og_note_event(self, body: dict, now_ts: float) -> None:
+        """One order_group_updates message off the feed. A trigger drops the
+        group (Kalshi cancelled its orders); the rest are counted. Never
+        raises."""
+        try:
+            self._og_st["ws_events"] += 1
+            if str(body.get("event_type") or "") != "triggered":
+                return
+            gid = str(body.get("order_group_id") or "")
+            if gid not in self._og_rev:
+                self._og_st["triggered_unknown"] += 1
+                return
+            self._og_st["triggered"] += 1
+            key = self._og_rev[gid][0]
+            log(f"{self.tag} ORDER GROUP TRIGGERED: {key} ({gid[:8]}) passed "
+                f"{ORDER_GROUP_LIMIT} contracts in 15 s; Kalshi cancelled its "
+                f"orders, the next ones open a fresh group")
+            self._og_drop(gid, "triggered", now_ts, True, body.get("ts_ms"))
+        except Exception as e:      # noqa: BLE001
+            log(f"{self.tag} ! order group event failed: {e}")
+
+    def _og_refused(self, gid: str, body: str, now_ts: float) -> None:
+        """A create into `gid` refused: a triggered group (Kalshi's
+        exceeded_order_group_contracts_limit) is dropped and deleted; any
+        other group error sends the key's orders without a group for
+        ORDER_GROUP_RETRY_SECS."""
+        b = (body or "").lower()
+        if "exceeded_order_group_contracts_limit" in b:
+            self._og_st["refused_triggered"] += 1
+            self._og_drop(gid, "refused_triggered", now_ts, True)
+        elif "order_group" in b:
+            self._og_st["refused_other"] += 1
+            kv = self._og_rev.get(gid)
+            if kv:
+                self._og_fail_until[str(kv[0])] = now_ts + ORDER_GROUP_RETRY_SECS
+            self._og_drop(gid, "refused_other", now_ts, False)
+
+    def _og_housekeep(self, now_ts: float) -> None:
+        """Once a full cycle: delete triggered groups (3 tries), forget orders
+        the ledger no longer holds, delete idle empty groups, and the
+        membership audit. Never raises."""
+        if ORDER_GROUPS != "on" or not self.live:
+            return
+        try:
+            for gid, rec in list(self._og_dead.items()):
+                if now_ts - float(rec[1]) < 5.0:
+                    continue
+                try:
+                    self.client.delete_order_group(gid, exchange_index=int(rec[0]))
+                    self._og_st["deleted"] += 1
+                    self._og_dead.pop(gid, None)
+                    self._sink("ws_ogroup", {"ev": "deleted", "ts": round(now_ts, 3),
+                                             "group": gid})
+                    continue
+                except HttpError as e:
+                    if getattr(e, "status", None) == 404:
+                        self._og_dead.pop(gid, None)      # gone already
+                        continue
+                except Exception:                        # noqa: BLE001
+                    pass
+                rec[2] = int(rec[2]) + 1
+                if rec[2] >= 3:
+                    self._og_st["delete_failed"] += 1
+                    self._og_dead.pop(gid, None)
+            led = self.state.ledger
+            for oid in [o for o in self._og_members if o not in led]:
+                del self._og_members[oid]
+                self._og_amended.discard(oid)
+            self._og_prune_idle(now_ts)
+            self._og_audit(now_ts)
+        except Exception as e:      # noqa: BLE001
+            log(f"{self.tag} ! order group housekeeping failed: {e}")
+
+    def _og_prune_idle(self, now_ts: float) -> None:
+        """Kalshi caps the groups an account keeps: a live group no order of
+        this run joined for ORDER_GROUP_IDLE_SECS is read, and deleted (and
+        forgotten) only when it holds no order -- one still holding orders
+        (adopted across a restart) is left alone. At most
+        ORDER_GROUP_PRUNE_PER_CYCLE reads a cycle."""
+        member_groups = set(self._og_members.values())
+        idle = sorted((ts, gid) for gid, ts in self._og_used.items()
+                      if now_ts - ts >= ORDER_GROUP_IDLE_SECS and gid not in member_groups)
+        for _ts, gid in idle[:ORDER_GROUP_PRUNE_PER_CYCLE]:
+            kv = self._og_rev.get(gid)
+            if not kv:
+                self._og_used.pop(gid, None)
+                continue
+            try:
+                held = (self.client.get_order_group(gid) or {}).get("orders") or []
+            except HttpError as e:
+                if getattr(e, "status", None) == 404:
+                    self._og_drop(gid, "gone", now_ts, False)
+                else:
+                    self._og_used[gid] = now_ts          # look again later
+                continue
+            except Exception:                            # noqa: BLE001
+                self._og_used[gid] = now_ts
+                continue
+            if held:
+                self._og_used[gid] = now_ts              # still holds orders
+                continue
+            try:
+                self.client.delete_order_group(gid, exchange_index=int(kv[1]))
+            except Exception:                            # noqa: BLE001
+                self._og_used[gid] = now_ts
+                continue
+            self._og_st["pruned_idle"] += 1
+            self._og_drop(gid, "pruned_idle", now_ts, False)
+
+    def _og_audit(self, now_ts: float) -> None:
+        """Does an AMEND keep an order in its group? (Kalshi's docs do not
+        say.) Every ORDER_GROUP_AUDIT_SECS: read up to ORDER_GROUP_AUDIT_N
+        live groups' order lists, those with the most amended members first,
+        and count this run's members kept / lost, amended or not. The
+        never-amended counts are the control for a list that lags a fill."""
+        if ORDER_GROUP_AUDIT_N <= 0 or ORDER_GROUP_AUDIT_SECS <= 0 or \
+                now_ts - self._og_audit_last < ORDER_GROUP_AUDIT_SECS:
+            return
+        self._og_audit_last = now_ts
+        by_gid: Dict[str, List[str]] = {}
+        for oid, gid in self._og_members.items():
+            if gid in self._og_rev:
+                by_gid.setdefault(gid, []).append(oid)
+        pick = sorted(by_gid, key=lambda g: -sum(1 for o in by_gid[g]
+                                                  if o in self._og_amended))
+        lost_am0 = self._og_st["lost_amended"]
+        for gid in pick[:ORDER_GROUP_AUDIT_N]:
+            try:
+                listed = {str(x) for x in
+                          ((self.client.get_order_group(gid) or {}).get("orders") or [])}
+            except Exception:                            # noqa: BLE001
+                self._og_st["audit_failed"] += 1
+                continue
+            self._og_st["audits"] += 1
+            for oid in by_gid[gid]:
+                k = ("kept_" if oid in listed else "lost_") + \
+                    ("amended" if oid in self._og_amended else "plain")
+                self._og_st[k] += 1
+        st = self._og_st
+        if st["lost_amended"] > lost_am0:
+            log(f"{self.tag} order group audit: amended members kept "
+                f"{st['kept_amended']} / lost {st['lost_amended']}, never amended "
+                f"kept {st['kept_plain']} / lost {st['lost_plain']} (an amend may "
+                f"take an order out of its group)")
+
+    def _og_payload(self) -> dict:
+        """The groups across a restart: live ones (key -> [id, shard, last
+        joined]) and the triggered ones still to delete."""
+        live = {}
+        for key, gid in self._og.items():
+            kv = self._og_rev.get(gid)
+            if kv:
+                live[key] = [gid, int(kv[1]), round(self._og_used.get(gid, 0.0), 1)]
+        return {"live": live,
+                "dead": {g: [int(r[0]), round(float(r[1]), 1), int(r[2])]
+                         for g, r in self._og_dead.items()}}
+
+    def _og_load(self, raw) -> None:
+        """Restore _og_payload's form. Anything malformed is skipped."""
+        if not isinstance(raw, dict):
+            return
+        for key, v in (raw.get("live") or {}).items():
+            try:
+                gid, shard, used = str(v[0]), int(v[1]), float(v[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if gid:
+                self._og[str(key)] = gid
+                self._og_rev[gid] = [str(key), shard]
+                self._og_used[gid] = used
+        for gid, r in (raw.get("dead") or {}).items():
+            try:
+                self._og_dead[str(gid)] = [int(r[0]), float(r[1]), int(r[2])]
+            except (TypeError, ValueError, IndexError):
+                continue
 
     def place_order(self, q: Quote, now_ts: float) -> bool:
         self._heartbeat = time.time()      # see cancel_order heartbeat note
@@ -42360,6 +42673,11 @@ class IncentiveMarketMaker:
             return False       # its shard is paused (EXCH_PAUSE_MODE): not sent
         if self._cash_pause and self._cash_waiting(q, time.time()):
             return False       # its shard just refused one this costly for cash
+        # ORDER GROUPS (2026-12-12): the order joins its event's group (made
+        # on first use); None = sent without one, as before
+        og_gid = self._og_for(q.ticker, time.time())
+        if og_gid:
+            kwargs["order_group_id"] = og_gid
         if self._sib is not None:
             # THE MIRROR: registered BEFORE the send, so the sibling's takes
             # see it; not sent while a sibling take that would reach it is in
@@ -42391,6 +42709,10 @@ class IncentiveMarketMaker:
             self._join_set(oid, q.ticker, q.book_side, q.price_cents,
                            q.price_exact, float(q.count), client_order_id, now_ts)
             log(f"{self.tag} placed {label} -> {oid}")
+            if og_gid:
+                self._og_members[oid] = og_gid
+                self._og_used[og_gid] = time.time()
+                self._og_st["attached"] += 1
             if self._xp:
                 self._xp_ok(q.ticker, "place")
             self._log_order("place", q.ticker, q.book_side, q.price_cents,
@@ -42429,6 +42751,8 @@ class IncentiveMarketMaker:
                             http_status=getattr(e, "status", None))
             self._xp_refused(q.ticker, e, "place")   # a trading pause? (EXCH_PAUSE_MODE)
             self._cash_refused(q, e, time.time())    # short of cash? (SHARD_CASH_PAUSE)
+            if og_gid:
+                self._og_refused(og_gid, body, time.time())   # its group triggered?
             return False
         except Exception as e:
             # Ambiguous failure (timeout mid-flight): the order MAY be live but
@@ -42572,6 +42896,8 @@ class IncentiveMarketMaker:
                                       float(q.price_cents))
             self._cycle_amended[oid] = int(q.price_cents)
             self._cycle_amended_ct[oid] = float(q.count)
+            if oid in self._og_members:
+                self._og_amended.add(oid)        # ORDER GROUPS' audit
             led = self.state.ledger.get(oid)
             # Read the previous price/size BEFORE the overwrite below, and
             # keep the FULL order id: the prose line truncates it to 8 chars,
@@ -42947,7 +43273,7 @@ class IncentiveMarketMaker:
             feed = kalshi_ws.KalshiFeed(
                 WS_URL, headers, log=lambda s: log(f"{self.tag} {s}"),
                 fill_filter=lambda f: str(f.get("client_order_id") or "").startswith(prefix),
-                want_fills=True, want_order_groups=False,
+                want_fills=True, want_order_groups=(ORDER_GROUPS == "on"),
                 chunk=WS_SUB_CHUNK, stale_secs=WS_STALE_SECS)
             feed.start()
             self._ws = feed
@@ -43028,6 +43354,8 @@ class IncentiveMarketMaker:
                 self._hz_note_fill(body, now_ts)
                 if fast and not in_cycle:
                     self._ws_wake = True
+            elif kind == "order_group":
+                self._og_note_event(body, now_ts)       # ORDER GROUPS
         # a live-fair underlying standing aside as a whole: all of it at once
         # (FAIR HOLD PULL), after the breakers' fills
         self._fair_hold_pull(now_ts)
@@ -53735,6 +54063,8 @@ class IncentiveMarketMaker:
                 f"({HALT_FILE if os.path.exists(HALT_FILE) else SHARED_HALT_FILE}); "
                 f"cancelled {n}; idle")
             return
+        if not fast_only:
+            self._og_housekeep(now_ts)     # ORDER GROUPS (2026-12-12)
         _uo = os.path.exists(UNWIND_ONLY_FILE)
         if _uo != self._unwind_only:
             log(f"{self.tag} UNWIND ONLY "
@@ -58691,6 +59021,11 @@ class IncentiveMarketMaker:
                 hold_min=CAND_HOLD_SECS / 60, hold_by_cost=CAND_HOLD_BY_COST,
                 hold_usd=CAND_HOLD_USD, hold_max_min=CAND_HOLD_MAX_SECS / 60,
                 held_now=sum(1 for u in self._cand_hold.values() if u > now))
+            # exchange-side order groups (2026-12-12)
+            out["order_groups"] = dict(
+                self._og_st, on=ORDER_GROUPS, limit=ORDER_GROUP_LIMIT,
+                live_groups=len(self._og), dead_pending=len(self._og_dead),
+                members=len(self._og_members), amended=len(self._og_amended))
             out["fast_pull"] = dict(
                 self._pull_st, batch=PULL_BATCH,
                 tokens_per_sec=PULL_TOKENS_PER_SEC,
@@ -61890,6 +62225,16 @@ class IncentiveMarketMaker:
                _tape_how
                + "; mention series exempt"
                + ("" if WS_MODE != "off" else " (no WS feed: inactive)")))
+        log(f"order groups (2026-12-12): {ORDER_GROUPS}"
+            + ("" if ORDER_GROUPS == "off" else
+               f" -- each event's orders join one Kalshi order group per shard; "
+               f"past {ORDER_GROUP_LIMIT} contracts filled in 15 s Kalshi cancels "
+               f"them all, and the next order opens a fresh group; mention series "
+               f"and markets of unknown shard go without; ws_ogroup_<date>.jsonl; "
+               f"amend audit every {ORDER_GROUP_AUDIT_SECS / 60:g} min; "
+               f"IMM_ORDER_GROUPS=off restores the old send"
+               + ("" if WS_MODE != "off" else
+                  " (no WS feed: a trigger is learned from a refused create)")))
         log(f"dollar limits + skew (2026-10-17): {RISK_LIMITS}"
             + ("" if RISK_LIMITS == "off" else
                f" -- a side whose full fill would put its event past "

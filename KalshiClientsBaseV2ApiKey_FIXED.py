@@ -439,10 +439,14 @@ class ExchangeClient(KalshiClient):
                              self_trade_prevention_type=None,
                              exchange_index=None,
                              price_dollars=None,
+                             order_group_id=None,
                              **_ignored):
         """Translate legacy create_order kwargs into a V2 events/orders body.
         `_ignored` absorbs legacy-only params (buy_max_cost, sell_position_floor)
-        that V2 does not support and the bots no longer pass."""
+        that V2 does not support and the bots no longer pass. order_group_id
+        (2026-12-12, the IMM's ORDER GROUPS): the order joins that group, which
+        Kalshi cancels whole once its fills pass the group's contracts limit
+        in 15 s; None keeps the field off the wire (every other bot)."""
         s = (side or '').strip().lower()
         a = (action or 'buy').strip().lower()
         if s == 'yes':
@@ -501,6 +505,8 @@ class ExchangeClient(KalshiClient):
         # None keeps the field off the wire for shard-0-only callers (IMM etc.).
         if exchange_index is not None:
             body['exchange_index'] = int(exchange_index)
+        if order_group_id:
+            body['order_group_id'] = str(order_group_id)
         return body
 
     @staticmethod
@@ -529,6 +535,7 @@ class ExchangeClient(KalshiClient):
                         self_trade_prevention_type:Optional[str]=None,
                         exchange_index:Optional[int]=None,
                         price_dollars:Optional[str]=None,
+                        order_group_id:Optional[str]=None,
                         ):
         body = self._build_v2_order_body(
             ticker=ticker, side=side, action=action, count=count, type=type,
@@ -536,11 +543,41 @@ class ExchangeClient(KalshiClient):
             expiration_ts=expiration_ts, client_order_id=client_order_id,
             time_in_force=time_in_force,
             self_trade_prevention_type=self_trade_prevention_type,
-            exchange_index=exchange_index, price_dollars=price_dollars)
+            exchange_index=exchange_index, price_dollars=price_dollars,
+            order_group_id=order_group_id)
         print(f"[create_order->V2] {body}")
         order_json = json.dumps(body)
         result = self.post(path=self.events_orders_url, body=order_json)
         return self._wrap_v2_order_response(result)
+
+    # ---- order groups (2026-12-12, the IMM's ORDER GROUPS) ----------------
+    # A group belongs to one exchange index (shard); an order joins it with
+    # order_group_id on create. Once the group's fills pass contracts_limit
+    # inside a rolling 15 s (3 s on demo), Kalshi cancels every order in it
+    # and refuses new ones (400 exceeded_order_group_contracts_limit) until
+    # it is reset; deleting it cancels whatever still rests in it.
+
+    def create_order_group(self, contracts_limit:int, exchange_index:int=0):
+        body = json.dumps({'contracts_limit': int(contracts_limit),
+                           'exchange_index': int(exchange_index)})
+        return self.post(path=self.portfolio_url + '/order_groups/create', body=body)
+
+    def get_order_group(self, order_group_id:str):
+        return self.get(self.portfolio_url + '/order_groups/' + order_group_id)
+
+    def delete_order_group(self, order_group_id:str, exchange_index:int=0):
+        # Kalshi answers a delete with an EMPTY 200, which self.delete's
+        # response.json() would raise on
+        path = self.portfolio_url + '/order_groups/' + order_group_id
+        self.rate_limit()
+        response = self._http().delete(
+            self.host + path, headers=self.request_headers("DELETE", path),
+            params={'exchange_index': int(exchange_index)}, timeout=self.http_timeout)
+        self.raise_if_bad_response(response)
+        try:
+            return response.json() if response.content else {}
+        except ValueError:
+            return {}
 
     def batch_create_orders(self, orders:list):
         """V2 batch create. Each item is a legacy-style order dict (same kwargs
