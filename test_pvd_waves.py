@@ -446,6 +446,26 @@ class PickoffTests(unittest.TestCase):
         res = json.load(open(os.path.join(TMP, "po.json")))
         self.assertEqual([x["ticker"] for x in res["acted"]], ["KXWAVE-A-1"])
 
+    def test_series_trip_pins_its_markets_never_the_series(self):
+        # Jack 2026-12-11: "keep the 3 per-strike pins. that should be the general rule"
+        # -- three flagged strikes in one series pin those three, the series keeps quoting
+        day = datetime.now(timezone.utc).date().isoformat()
+        with open(os.path.join(INC, f"fills_{day}.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(fill(t, "ask", 300, 60.0, 0))
+                               for t in ("KXWAVE-A-1", "KXWAVE-C-1", "KXWAVE-D-1")) + "\n")
+        for t in ("KXWAVE-A-1", "KXWAVE-C-1", "KXWAVE-D-1"):
+            BOOKS[t] = book([(89, 100)], [(91, 100)])                 # 30c against us each
+        pw.run_one = lambda cmd, env=None, tail=4: 0                    # no real re-tune
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(pw.cmd_pickoffs(self.args(act=True)), 3)
+        res = json.load(open(os.path.join(TMP, "po.json")))
+        self.assertEqual([t_["series"] for t_ in res["series_trips"]], ["KXWAVE"])   # still a trip
+        tune = pw.load()["waves"]["wtest"]["tune"]
+        self.assertEqual(sorted(pw._vals(tune, "--pin")), ["KXWAVE-A-1:200", "KXWAVE-C-1:200", "KXWAVE-D-1:200"])
+        self.assertEqual(pw._vals(tune, "--pin-series"), [])
+        self.assertEqual(sorted(x.get("ticker") for x in res["acted"]), ["KXWAVE-A-1", "KXWAVE-C-1", "KXWAVE-D-1"])
+        self.assertNotIn("S:KXWAVE", json.load(open(os.environ["PVD_PICKOFF_STATE"])).get("acted") or {})
+
     def test_external_touch_and_adding_count(self):
         self.assertEqual(pw.external_touch([[5.9, 100.0], [6.0, 30.0]], [[93.9, 50.0], [90.0, 10.0]],
                                            [("bid", 6.0, 30.0)]), (5.9, 6.1))

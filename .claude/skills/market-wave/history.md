@@ -327,6 +327,13 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - Fix (Jack "yes. IMM bot should just generally see subticks"): SUB-CENT TOUCH, `IMM_SUBTICK_TOUCH`, in the bot as a whole, not only the waves.
 - At the build, 66 of the 7,530 program markets had such a side (65 bids, 1 ask). The replay moved only the 15 AOC markets from out to selected. 36 others went from one_sided to extreme_mid (still out, family band 5c), and 14 cheap-side books were unchanged. The marks of 20 held positions moved about +\$150 in all.
 
+## 12/11: a series trip pins its markets, not the series
+
+- 20:49:33Z one taker bought YES on five strikes of KXBTCEVENT-18DEC260330 in 0.3 s and took our asks on three (T46500 2,127 @ 47, T47000 2,134 @ 42, T48000 2,151 @ 34; fills +0 / +7 / +110 ms). The sweep breaker tripped 53 ms after the first fill; its batch cancel landed 24 ms after the third.
+- The pick-off watch flagged T46500 and T47000 at 21:20Z and T48000 at 23:50Z, as BTC rallied and the marks drifted past 5c / \$25. Three flagged in one series = a series trip, and `--act` pinned ALL of KXBTCEVENT at 200 a side: 7 events, 117 markets. The bot's modelled BTC event rate fell ~78% (about \$115-160/day on 12/09-12/11's \$148-208/day).
+- Jack: "yes lift, but keep the 3 per-strike pins. that should be the general rule not just for this instance". The series pin was lifted 01:38Z 12/12 (`setarg w1114-cryptoev pin-series KXBTCEVENT:200 --unset` + `run --only --write`); the three strikes keep their 200 pins.
+- Rule (pvd_waves.py `cmd_pickoffs`): a series trip is still detected, reported and texted, and each flagged market is pinned at base as before, but `--act` never adds `--pin-series`. A whole-series stand-down is a hand `setarg`, Jack's word. Same shape as KXSENATENOM on 11/14.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).

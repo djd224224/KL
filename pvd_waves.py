@@ -71,9 +71,11 @@ PICK-OFF GATES (Jack 2026-11-08: "the pickoffs yesterday were unacceptable"; the
              the window, marked to Kalshi's book with OUR orders taken out (our
              own quotes prop up thin mids), flagged at 5c+ and $25+ against us;
              3+ flagged markets in a series = a series trip. --act pins a flagged
-             registry-wave market (or a tripped series) at the wave's base size
-             (Jack 11/07: "scale it down to base contract sizes") and re-tunes it
-             now; legacy waves are reported for a hand edit. Exit 3 = new ones.
+             registry-wave market at the wave's base size (Jack 11/07: "scale it
+             down to base contract sizes") and re-tunes it now; a series trip is
+             reported and texted, its flagged markets pinned, never the whole
+             series (Jack 12/11); legacy waves are reported for a hand edit.
+             Exit 3 = new ones.
              ROUND TRIPS (Jack 11/20): a wave market whose positions opened AND
              closed inside 24 h net -$25 or worse (closes matched LIFO at our fill
              prices) alerts too -- the losing leg is the closing fill, which the
@@ -2590,21 +2592,13 @@ def cmd_pickoffs(a) -> int:
             res["acted"].append({"ticker": g["ticker"], "wave": g["wave"], "pin": n, "why": "pick-off"})
             touched.add((g["wave"], key))
             pending.setdefault((g["wave"], key), []).append(("--pin", f"{g['ticker']}:{n}", g["ticker"]))
-        for tr in res["series_trips"]:
-            w = reg["waves"].get(tr["wave"])
-            k_ = "S:" + tr["series"]
-            if w is None or k_ in acted or not w.get("enabled", True):
-                continue
-            key = "near_tune" if tr["series"] in (w.get("near") or []) and tr["series"] not in (w.get("series") or []) else "tune"
-            tune = w.setdefault(key, list(PRESETS["near"]) if key == "near_tune" else [])
-            if any(v.startswith(tr["series"] + ":") for v in _vals(tune, "--pin-series")):
-                continue
-            n = _base_size(w, tr["series"])
-            tune += ["--pin-series", f"{tr['series']}:{n}"]
-            acted[k_] = {"at": res["at"], "wave": tr["wave"], "pin": n, "markets": tr["markets"]}
-            res["acted"].append({"series": tr["series"], "wave": tr["wave"], "pin": n, "why": "series trip"})
-            touched.add((tr["wave"], key))
-            pending.setdefault((tr["wave"], key), []).append(("--pin-series", f"{tr['series']}:{n}", k_))
+        # A SERIES TRIP PINS ITS FLAGGED MARKETS, NEVER THE SERIES (Jack 2026-12-11: "yes lift,
+        # but keep the 3 per-strike pins. that should be the general rule not just for this
+        # instance"): the loop above already pinned each flagged market at base; the trip is
+        # reported and texted, and the series' other markets keep quoting. A whole-series pin
+        # (--pin-series) is a hand stand-down now, Jack's word. Until then a trip added one: the
+        # 12/11 BTC sweep's three strikes pinned all of KXBTCEVENT (7 events, 117 markets) at
+        # 200 a side, ~78% of its modelled reward rate, for a sweep on one event.
         # each wave's pins go onto a FRESH registry read under its pass lock (a setarg made
         # since this command loaded the registry is kept), then that wave re-tunes now
         for (wname, key), adds in sorted(pending.items()):

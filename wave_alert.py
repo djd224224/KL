@@ -1258,8 +1258,11 @@ def pickoff_msg(r: dict):
                     f"{rt.get('hours', 24):g}h netting ${rt.get('min_usd', 25):g}+ lost (closes matched to the newest "
                     f"open, our fill prices). Alert only: turning a market off is your word")
     if trips:
+        # a trip pins its flagged markets only; the series keeps quoting (Jack 2026-12-11:
+        # "keep the 3 per-strike pins. that should be the general rule")
         whys.append("Series trip: " + ", ".join(f"{t['series']} ({len(t['markets'])} mkts)" for t in trips)
-                    + " -- stand the series down")
+                    + " -- its flagged markets pinned at base, the rest of the series keeps quoting "
+                      "(a whole-series stand-down is your word)")
     leg = [g for g in flagged if not g.get("registry")]
     if leg:
         whys.append(f"{plural(len(leg), 'flagged mkt')} on legacy waves: a hand stand-down (your word)")
