@@ -63270,7 +63270,9 @@ class TestOrderGroups(unittest.TestCase):
     let's wait and see?"). Each event's resting orders join one Kalshi order
     group per shard; past ORDER_GROUP_LIMIT contracts filled in 15 s Kalshi
     cancels the group's orders itself. A triggered group refuses new orders,
-    so the bot drops it and the next order opens a fresh one."""
+    so the bot drops it and the next order opens a fresh one. BY SIDE (Jack
+    2026-12-12: "Yes, split by side"): an event's bids share one group and its
+    asks another, so a burst on one side never cancels the other."""
 
     A = "KXGOOD-99DEC31-A"
     B = "KXGOOD-99DEC31-B"          # the same event
@@ -63316,16 +63318,63 @@ class TestOrderGroups(unittest.TestCase):
 
     # -- joining ---------------------------------------------------------------
 
-    def test_orders_of_one_event_share_one_group(self):
+    def test_orders_of_one_event_and_side_share_one_group(self):
         bot = self._bot()
         self.assertTrue(self._place(bot, self.A))
-        self.assertTrue(self._place(bot, self.B, "ask", 45))
+        self.assertTrue(self._place(bot, self.B, "bid", 45))
         self.assertEqual(bot.client.groups_made, [(20, 0)])
         self.assertEqual([kw.get("order_group_id") for kw in bot.client.created],
                          ["og-1", "og-1"])
         self.assertEqual(bot._og_st["attached"], 2)
         self.assertEqual(set(bot._og_members.values()), {"og-1"})
         self.assertEqual([r["ev"] for r in self._sink_rows()], ["created"])
+
+    def test_each_side_of_an_event_gets_its_own_group(self):
+        bot = self._bot()
+        self._place(bot, self.A, "bid")
+        self._place(bot, self.A, "ask", 45)
+        self._place(bot, self.B, "ask", 46)
+        self._place(bot, self.B, "bid", 39)
+        self.assertEqual([kw.get("order_group_id") for kw in bot.client.created],
+                         ["og-1", "og-2", "og-2", "og-1"])
+        self.assertEqual(bot._og, {"KXGOOD-99DEC31|bid|0": "og-1",
+                                   "KXGOOD-99DEC31|ask|0": "og-2"})
+        now = time.time()                       # a burst on the bids
+        bot._og_note_event({"event_type": "triggered", "order_group_id": "og-1"}, now)
+        self.assertEqual(bot._og, {"KXGOOD-99DEC31|ask|0": "og-2"})   # the asks stay
+        self.assertEqual(list(bot._og_dead), ["og-1"])
+        self._place(bot, self.B, "ask", 47)
+        self._place(bot, self.B, "bid", 38)
+        self.assertEqual([kw.get("order_group_id") for kw in bot.client.created[-2:]],
+                         ["og-2", "og-3"])
+        self.assertEqual(bot.client.groups_made, [(20, 0)] * 3)
+
+    def test_a_group_made_before_the_split_is_kept_but_never_joined(self):
+        bot = self._bot()
+        now = time.time()
+        bot._og_load({"live": {"KXGOOD-99DEC31|0": ["og-old", 0, now - 60]}})
+        self._place(bot, self.A)
+        self.assertEqual(bot.client.groups_made, [(20, 0)])          # a side group
+        self.assertEqual(bot.client.created[-1]["order_group_id"], "og-1")
+        self.assertEqual(bot._og, {"KXGOOD-99DEC31|0": "og-old",
+                                   "KXGOOD-99DEC31|bid|0": "og-1"})
+        # it still holds the orders it had: its trigger is still known
+        bot._og_note_event({"event_type": "triggered", "order_group_id": "og-old"}, now)
+        self.assertEqual((bot._og_st["triggered"], bot._og_st["triggered_unknown"]), (1, 0))
+        self.assertIn("og-old", bot._og_dead)
+        # one idle and empty goes like any other
+        bot2 = self._bot()
+        bot2._og_load({"live": {"KXGOOD-99DEC31|0": [
+            "og-old", 0, now - imm.ORDER_GROUP_IDLE_SECS - 10]}})
+        bot2._og_prune_idle(now)
+        self.assertEqual(bot2.client.groups_deleted, [("og-old", 0)])
+        self.assertEqual(bot2._og, {})
+
+    def test_no_side_no_group(self):
+        bot = self._bot()
+        self.assertIsNone(bot._og_key(self.A, ""))
+        self.assertIsNone(bot._og_key(self.A, "yes"))
+        self.assertEqual(bot._og_key(self.A, "ASK"), ("KXGOOD-99DEC31|ask|0", 0))
 
     def test_another_event_or_shard_gets_its_own_group(self):
         bot = self._bot()
@@ -63336,8 +63385,8 @@ class TestOrderGroups(unittest.TestCase):
         self.assertEqual(bot.client.groups_made, [(20, 0), (20, 0), (20, 3)])
         self.assertEqual([kw.get("order_group_id") for kw in bot.client.created],
                          ["og-1", "og-2", "og-3"])
-        self.assertEqual(set(bot._og), {"KXGOOD-99DEC31|0", "KXOTHER-99DEC31|0",
-                                        "KXGOOD-99DEC31|3"})
+        self.assertEqual(set(bot._og), {"KXGOOD-99DEC31|bid|0", "KXOTHER-99DEC31|bid|0",
+                                        "KXGOOD-99DEC31|bid|3"})
 
     def test_no_group_for_a_mention_an_unknown_shard_a_dry_run_or_off(self):
         bot = self._bot()
@@ -63380,7 +63429,7 @@ class TestOrderGroups(unittest.TestCase):
         bot._og_note_event({"event_type": "triggered", "order_group_id": "og-1",
                             "ts_ms": int(now * 1000)}, now)
         self.assertEqual(bot._og_st["triggered"], 1)
-        self.assertNotIn("KXGOOD-99DEC31|0", bot._og)
+        self.assertNotIn("KXGOOD-99DEC31|bid|0", bot._og)
         self.assertIn("og-1", bot._og_dead)
         self._place(bot, self.B)                              # a fresh group
         self.assertEqual(bot.client.created[-1]["order_group_id"], "og-2")
@@ -63398,7 +63447,7 @@ class TestOrderGroups(unittest.TestCase):
         now = time.time()
         bot._og_note_event({"event_type": "created", "order_group_id": "og-1"}, now)
         bot._og_note_event({"event_type": "triggered", "order_group_id": "og-x"}, now)
-        self.assertEqual(bot._og, {"KXGOOD-99DEC31|0": "og-1"})
+        self.assertEqual(bot._og, {"KXGOOD-99DEC31|bid|0": "og-1"})
         self.assertEqual((bot._og_st["ws_events"], bot._og_st["triggered"],
                           bot._og_st["triggered_unknown"]), (2, 0, 1))
         self.assertEqual(bot._og_dead, {})
@@ -63439,7 +63488,7 @@ class TestOrderGroups(unittest.TestCase):
         self._place(bot, self.A)
         bot.client.refuse["og-1"] = '{"error":{"code":"post_only_cross"}}'
         self.assertFalse(self._place(bot, self.B))
-        self.assertEqual(bot._og, {"KXGOOD-99DEC31|0": "og-1"})
+        self.assertEqual(bot._og, {"KXGOOD-99DEC31|bid|0": "og-1"})
         self.assertEqual((bot._og_st["refused_triggered"], bot._og_st["refused_other"]), (0, 0))
 
     # -- across a restart, cleanup, the audit -------------------------------------
@@ -63451,8 +63500,8 @@ class TestOrderGroups(unittest.TestCase):
         raw = json.loads(json.dumps(bot._og_payload()))
         new = self._bot()
         new._og_load(raw)
-        self.assertEqual(new._og, {"KXGOOD-99DEC31|0": "og-1"})
-        self.assertEqual(new._og_rev["og-1"], ["KXGOOD-99DEC31|0", 0])
+        self.assertEqual(new._og, {"KXGOOD-99DEC31|bid|0": "og-1"})
+        self.assertEqual(new._og_rev["og-1"], ["KXGOOD-99DEC31|bid|0", 0])
         self.assertEqual(new._og_dead["og-old"][0], 2)
         self._place(new, self.B)
         self.assertEqual(new.client.groups_made, [])          # no new group
@@ -63466,9 +63515,9 @@ class TestOrderGroups(unittest.TestCase):
         self.assertTrue(bot._save_persist())
         with open(imm.IncentiveMarketMaker.PERSIST_PATH, encoding="utf-8") as f:
             data = json.load(f)
-        self.assertEqual(data["order_groups"]["live"]["KXGOOD-99DEC31|0"][:2], ["og-1", 0])
+        self.assertEqual(data["order_groups"]["live"]["KXGOOD-99DEC31|bid|0"][:2], ["og-1", 0])
         new = self._bot()                        # a restart loads it back
-        self.assertEqual(new._og, {"KXGOOD-99DEC31|0": "og-1"})
+        self.assertEqual(new._og, {"KXGOOD-99DEC31|bid|0": "og-1"})
         self._place(new, self.B)
         self.assertEqual(new.client.groups_made, [])
         self.assertEqual(new.client.created[-1]["order_group_id"], "og-1")
@@ -63484,8 +63533,8 @@ class TestOrderGroups(unittest.TestCase):
         now = time.time()
         bot._og_prune_idle(now)
         self.assertEqual(bot.client.groups_deleted, [("og-1", 0)])
-        self.assertNotIn("KXGOOD-99DEC31|0", bot._og)
-        self.assertEqual(bot._og, {"KXOTHER-99DEC31|0": "og-2"})
+        self.assertNotIn("KXGOOD-99DEC31|bid|0", bot._og)
+        self.assertEqual(bot._og, {"KXOTHER-99DEC31|bid|0": "og-2"})
         self.assertEqual(bot._og_used["og-2"], now)          # looked at again later
         self.assertEqual(bot._og_st["pruned_idle"], 1)
 
@@ -63500,10 +63549,10 @@ class TestOrderGroups(unittest.TestCase):
     def test_the_audit_counts_amended_and_plain_members(self):
         bot = self._bot()
         self._place(bot, self.A)
-        self._place(bot, self.B, "ask", 45)
+        self._place(bot, self.B, "bid", 45)
         oid_a, oid_b = list(bot._og_members)
         o = dict(bot.state.ledger[oid_b])
-        self.assertTrue(bot.amend_order_inplace(o, Quote(self.B, "ask", 46, 10), time.time()))
+        self.assertTrue(bot.amend_order_inplace(o, Quote(self.B, "bid", 46, 10), time.time()))
         self.assertEqual(bot._og_amended, {oid_b})
         bot.client.group_orders["og-1"] = [oid_a]           # the amended one fell out
         bot._og_audit(time.time())

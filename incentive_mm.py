@@ -7068,10 +7068,24 @@ def tape_pull_prio(pull: List[Tuple[str, dict]], hit_ticker: str, hits: str,
 # batch over several strikes. It is real only if Kalshi cancels the group
 # before the batch's next order matches -- the wait-and-see question.
 # ws_ogroup_<date>.jsonl logs every group made, triggered, refused and
-# deleted; our fills after a trigger answer it. A trigger's cost is the event
-# dark until the next cycle re-places (about a minute; rewards forgone are
-# cents a day at these counts, MODELLED).
-# A triggered group refuses new orders: the bot drops it, the event's next
+# deleted; our fills after a trigger answer it. A trigger's cost is that side
+# dark until the next cycle's resting read finds the orders gone and re-places
+# them (measured 12/12: cycles 2-6 min apart; all 7 of that morning's triggers
+# came with the bot's own sweep breaker or tape trigger, whose holds decided
+# the return).
+# BY SIDE (Jack 2026-12-12, "Yes, split by side", to "Should I split the
+# order groups by side?" -- he wants only correlated exposure cancelled): a
+# group is one event's orders ON ONE SIDE (our bids together, our asks
+# together) per shard, so a burst on the bids never cancels the asks, the
+# opposite exposure. Replay, same 30 days at limit 20 (MODELLED): per event
+# x side removes -$12.5/day in later seconds (all 47 such fills were on the
+# trigger's side anyway) and -$104.3/day with the same second, against
+# -$107.1 per event: the other side's same-second fills were 36 (-$3.8/day).
+# Groups made before the split (key "event|shard") keep the orders they hold
+# until those orders are replaced; no new order joins one, and the idle prune
+# deletes each once it holds nothing. The bot's own sweep breaker and tape
+# trigger still pull both sides of the event: unchanged here.
+# A triggered group refuses new orders: the bot drops it, the side's next
 # order opens a fresh group, and the old one is deleted. No group for a series
 # the sweep breaker exempts (mentions, Jack 2026-10-05), a market whose shard
 # no read has named, or a dry run; a failed create sends the order without one.
@@ -7080,7 +7094,7 @@ def tape_pull_prio(pull: List[Tuple[str, dict]], hit_ticker: str, hits: str,
 # and counts amended and never-amended members kept / lost (status
 # order_groups; the never-amended count is the read-lag control).
 #    IMM_ORDER_GROUPS=on (default) | off   (restart)
-#    IMM_ORDER_GROUP_LIMIT (20): contracts in 15 s, per event and shard
+#    IMM_ORDER_GROUP_LIMIT (20): contracts in 15 s, per event, side and shard
 ORDER_GROUPS = os.environ.get("IMM_ORDER_GROUPS", "on").strip().lower()
 if ORDER_GROUPS not in ("on", "off"):
     ORDER_GROUPS = "off"
@@ -42587,25 +42601,29 @@ class IncentiveMarketMaker:
 
     # ---- ORDER GROUPS (2026-12-12, ORDER_GROUPS) -----------------------------
 
-    def _og_key(self, ticker: str) -> Optional[Tuple[str, int]]:
-        """The order group a quote on `ticker` joins, as ("event|shard",
-        shard), or None: groups off, a dry run, a series the sweep breaker
-        exempts (mentions), a market whose shard no read has named yet."""
-        if ORDER_GROUPS != "on" or not self.live or not ticker:
+    def _og_key(self, ticker: str, side: str) -> Optional[Tuple[str, int]]:
+        """The order group a quote on `ticker`'s `side` (bid / ask) joins, as
+        ("event|side|shard", shard) -- one event's bids together, its asks
+        together (Jack 2026-12-12: "Yes, split by side") -- or None: groups
+        off, a dry run, no side, a series the sweep breaker exempts
+        (mentions), a market whose shard no read has named yet."""
+        side = str(side or "").lower()
+        if ORDER_GROUPS != "on" or not self.live or not ticker or \
+                side not in ("bid", "ask"):
             return None
         if sweep_exempt(series_of(ticker)):
             return None
         shard = self._ticker_shard.get(ticker)
         if shard is None:
             return None
-        return f"{self._event_of(ticker)}|{int(shard)}", int(shard)
+        return f"{self._event_of(ticker)}|{side}|{int(shard)}", int(shard)
 
-    def _og_for(self, ticker: str, now_ts: float) -> Optional[str]:
-        """The live group id for `ticker`'s event and shard, made on first use
-        (one create call). None = the order goes out without a group, as
-        before; a key whose create failed waits ORDER_GROUP_RETRY_SECS. Never
-        raises."""
-        k = self._og_key(ticker)
+    def _og_for(self, ticker: str, side: str, now_ts: float) -> Optional[str]:
+        """The live group id for `ticker`'s event, `side` and shard, made on
+        first use (one create call). None = the order goes out without a
+        group, as before; a key whose create failed waits
+        ORDER_GROUP_RETRY_SECS. Never raises."""
+        k = self._og_key(ticker, side)
         if k is None:
             return None
         key, shard = k
@@ -42635,7 +42653,7 @@ class IncentiveMarketMaker:
 
     def _og_drop(self, gid: str, why: str, now_ts: float, triggered: bool,
                  ts_ms=None) -> None:
-        """Stop using a group: the event's next order opens a fresh one. A
+        """Stop using a group: the side's next order opens a fresh one. A
         TRIGGERED group is deleted at the next housekeeping (Kalshi has
         cancelled its orders and refuses new ones into it); any other is left
         on the exchange, still holding what rests in it."""
@@ -42877,9 +42895,9 @@ class IncentiveMarketMaker:
             return False       # its shard is paused (EXCH_PAUSE_MODE): not sent
         if self._cash_pause and self._cash_waiting(q, time.time()):
             return False       # its shard just refused one this costly for cash
-        # ORDER GROUPS (2026-12-12): the order joins its event's group (made
-        # on first use); None = sent without one, as before
-        og_gid = self._og_for(q.ticker, time.time())
+        # ORDER GROUPS (2026-12-12): the order joins its event's group for its
+        # side (made on first use); None = sent without one, as before
+        og_gid = self._og_for(q.ticker, q.book_side, time.time())
         if og_gid:
             kwargs["order_group_id"] = og_gid
         if self._sib is not None:
@@ -62515,9 +62533,10 @@ class IncentiveMarketMaker:
                + ("" if WS_MODE != "off" else " (no WS feed: inactive)")))
         log(f"order groups (2026-12-12): {ORDER_GROUPS}"
             + ("" if ORDER_GROUPS == "off" else
-               f" -- each event's orders join one Kalshi order group per shard; "
-               f"past {ORDER_GROUP_LIMIT} contracts filled in 15 s Kalshi cancels "
-               f"them all, and the next order opens a fresh group; mention series "
+               f" -- each event's orders join one Kalshi order group per side "
+               f"(bids together, asks together) and shard; past "
+               f"{ORDER_GROUP_LIMIT} contracts filled in 15 s Kalshi cancels that "
+               f"side's orders, and the next one opens a fresh group; mention series "
                f"and markets of unknown shard go without; ws_ogroup_<date>.jsonl; "
                f"amend audit every {ORDER_GROUP_AUDIT_SECS / 60:g} min; "
                f"IMM_ORDER_GROUPS=off restores the old send"
