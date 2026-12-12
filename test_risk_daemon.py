@@ -57,6 +57,9 @@ PARITY_TICKERS = [
     "KXSNOWTHANKSGIVING-26NOV26", "KXSNOWDAYS-26DEC-T3", "KXTSNOWFALLBIGSKYM-26DEC-T50",
     "KXDENSNOWMB-26DEC-T5", "KXBTCEVENT-04FEB270915-T4750000", "KXGOLDEVENT-26NOV1517-T390000",
     "KXFRENCHPRES-27-FBAY", "", "X", "KXFOO-BAR",
+    # the home group (2026-12-12): hand-named Zillow cities, GT and LT; no index; no strike
+    "KXSEAHOME-31DEC26-GT870000", "KXLAHOME-30JUN27-LT1000000", "KXEXUSHOME-27JAN12-T400000",
+    "KXSEAHOME-31DEC26", "KXSEAHOME-31DEC26-T870000", "KXMLBHOMERUN-26-X",
 ]
 
 
@@ -250,6 +253,29 @@ class ParserParityTests(unittest.TestCase):
             self.assertEqual(D.corr_groups(t), self.imm.corr_groups(t), t)
         self.assertEqual(D.corr_groups("KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-SEA"), (("precip:2026-12", 1),))
         self.assertEqual(D.corr_groups("KXDENSNOWM-26DEC-T5"), ())      # a snow-day count: no direction
+
+    def test_auto_confirmed_zillow_series_match_the_bots(self):
+        """A Zillow series the bot's refresher confirmed: the bot reads it from
+        home_value_fair.json's "auto_series" list, and so does the daemon."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        with open(os.path.join(root, "home_value_fair.json"), "w", encoding="utf-8") as fh:
+            json.dump({"auto_series": ["KXDENHOME", 7], "markets": {}}, fh)
+        D._WX.update({"home_auto": frozenset(), "mtimes": {}})
+        self.assertTrue(D.load_wx_series(root))
+        self.assertEqual(D._WX["home_auto"], frozenset({"KXDENHOME"}))
+        self.assertFalse(D.load_wx_series(root))           # unchanged: no reload
+        st = self.imm._home_state
+        old = st.get("auto")
+        self.addCleanup(lambda: st.__setitem__("auto", old))
+        st["auto"] = frozenset({"KXDENHOME"})
+        t = "KXDENHOME-31DEC26-GT550000"
+        self.assertEqual(D.corr_groups(t), self.imm.corr_groups(t))
+        self.assertEqual(D.corr_groups(t), (("home:zillow", 1),))
+        D._WX["home_auto"] = frozenset()
+        st["auto"] = frozenset()
+        self.assertEqual(D.corr_groups(t), ())
+        self.assertEqual(self.imm.corr_groups(t), ())
 
 
 # ---------------------------------------------------------------------------------------
