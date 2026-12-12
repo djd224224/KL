@@ -27129,6 +27129,43 @@ class TestCorrGroups(unittest.TestCase):
             self.assertEqual(g("KXRAINDNYC-261225-0"), ())    # (a day: no month's either)
             self.assertEqual(g("KXRAINNYCM-26DEC-3"), (("rain:2026-12", 1),))
 
+    def test_zillow_home_group(self):
+        """THE HOME GROUP (Jack 2026-12-11: "cap global exposure in any direction
+        across zillow markets", then "$1,000 on a 20c move"): every Zillow city
+        and month is ONE group, a GT strike +1, an LT strike -1."""
+        g = imm.corr_groups
+        with mock.patch.object(imm, "HOME_SERIES", frozenset({"KXSEAHOME", "KXLAHOME"})), \
+                mock.patch.dict(imm._home_state, {"auto": frozenset({"KXDENHOME"})}):
+            self.assertEqual(g("KXSEAHOME-31DEC26-GT870000"), (("home:zillow", 1),))
+            self.assertEqual(g("KXLAHOME-30JUN27-LT1000000"), (("home:zillow", -1),))
+            self.assertEqual(g("KXDENHOME-31DEC26-GT550000"), (("home:zillow", 1),))  # confirmed
+            for t in ("KXEXUSHOME-27JAN12-T400000",      # no Zillow index
+                      "KXSEAHOME-31DEC26",               # an event, no strike
+                      "KXSEAHOME-31DEC26-T870000",       # no direction
+                      "KXMLBHOMERUN-26-X", "KXPHXHOME-31DEC26-GT412000"):
+                self.assertEqual(g(t), (), t)
+            # one group across cities and months: long 6,000 in Seattle against
+            # short 1,000 in LA, all at 50c -> 5,000 net x 20c = $1,000 each way
+            pos = {"KXSEAHOME-31DEC26-GT870000": 6000.0, "KXLAHOME-30NOV26-GT1000000": -1000.0}
+            st = imm.corr_group_stress(pos, lambda t: 50.0)
+            self.assertEqual(set(st), {"home:zillow"})
+            self.assertAlmostEqual(st["home:zillow"]["down"], -1000.0)
+            self.assertAlmostEqual(st["home:zillow"]["up"], 1000.0)
+            self.assertEqual(st["home:zillow"]["net"], 5000.0)
+            # at the $1,000 cap: no more buying in any Zillow market, selling free to $2,000 / 20c
+            self.assertEqual(imm.corr_blocked_dirs("home:zillow", st["home:zillow"]), (-1,))
+            buy, sell = imm.corr_side_rooms("KXDENHOME-31DEC26-GT550000", 50.0, st)
+            self.assertEqual((buy, sell), (0.0, 10000.0))
+            # an LT strike adds to the same loss the other way round
+            buy, sell = imm.corr_side_rooms("KXLAHOME-30JUN27-LT1000000", 50.0, st)
+            self.assertEqual((buy, sell), (10000.0, 0.0))
+        self.assertEqual(imm.CORR_KINDS["home"], (20.0, 1000.0))
+        self.assertEqual(imm.corr_cap("home:zillow"), 1000.0)
+        self.assertEqual((imm.corr_dir_label("home:zillow", 1), imm.corr_dir_label("home:zillow", -1)),
+                         ("home values up", "home values down"))
+        with open(imm.__file__, encoding="utf-8") as fh:
+            self.assertIn('("home", (20.0, 1000.0))', fh.read())
+
     def test_party_membership_and_signs(self):
         g = imm.corr_groups
         self.assertEqual(g("KXHOUSERACE-AR02-28-D"), (("party:2028", 1),))
@@ -27452,6 +27489,7 @@ class TestCorrGroups(unittest.TestCase):
         self.assertEqual(imm.CORR_KINDS, {"rain": (20.0, 1000.0), "snow": (20.0, 1000.0),
                                           "precip": (20.0, 2000.0),
                                           "party": (20.0, 5000.0), "person": (100.0, 7500.0),
+                                          "home": (20.0, 1000.0),     # Jack 2026-12-11
                                           "und": (2.0, 5000.0)})
         self.assertEqual(imm.CORR_UND_FALLBACK_C, 20.0)
 
@@ -47096,6 +47134,46 @@ class TestAlertSubjects(unittest.TestCase):
         self.assertEqual(len(sent), 1)
 
 
+class TestNoRestartEmail(unittest.TestCase):
+    """NO RESTART EMAIL (Jack 2026-12-11, of "IMM shutdown alert: restart, 5,582
+    resting orders handed to the relaunch": "why so many emails?" ... "Yes, build
+    both"): 8 on 12/11 ET, one per landing of bot code. A handoff restart logs its
+    line and emails nothing; a stop that cancels the book still emails."""
+
+    def setUp(self):
+        _clean_persist()
+        self.bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        a = imm.Alerter("IMM", live=True)
+        a.enabled = True
+        self.sent = []
+        a.send_message = lambda body, subject="", html=None: self.sent.append(subject) or True
+        self.bot.alerter = a
+
+    def _stop(self, keep, kept=0, live=True):
+        self.bot._handoff_keep, self.bot._handoff_kept, self.bot.live = keep, kept, live
+        with mock.patch.object(imm, "log") as lg:
+            self.bot._shutdown_alert()
+        return [c[0][0] for c in lg.call_args_list]
+
+    def test_a_handoff_restart_logs_and_emails_nothing(self):
+        lines = self._stop(True, 5582)
+        self.assertEqual(self.sent, [])
+        self.assertTrue(any("ALERT [shutdown]" in s and "handed over to the relaunch (5582 kept)" in s
+                            for s in lines), lines)
+        self.assertEqual(self.bot.alerter.today[-1][0], "shutdown")    # the daily summary keeps it
+
+    def test_a_stop_that_cancels_the_book_still_emails(self):
+        self._stop(False)
+        self.assertEqual(self.sent, ["IMM shutdown alert: bot STOPPED, its resting orders cancelled"])
+
+    def test_the_knob_emails_a_restart_again(self):
+        self.assertEqual(imm.RESTART_EMAIL, 0)
+        with mock.patch.object(imm, "RESTART_EMAIL", 1):
+            self._stop(True, 4555)
+        self.assertEqual(self.sent, ["IMM shutdown alert: restart, 4,555 resting orders handed to "
+                                     "the relaunch"])
+
+
 class TestRateLimitWatch(unittest.TestCase):
     """Jack 2026-10-17: "Raise to 24/s ... Email alert me if rate limit
     rejections occur" -- any 429 rejection, ours or the crypto bots', sends an
@@ -48800,6 +48878,8 @@ class TestTapeTrigger(unittest.TestCase):
         self.assertAlmostEqual(self.bot._sweep_hold[self.E], self.now + 300.0)
 
     def test_on_respects_the_fast_cancel_budget(self):
+        # IMM_TAPE_PULL_BATCH=0: the old one-by-one pull on the budget
+        self.enterContext(mock.patch.object(imm, "TAPE_PULL_BATCH", False))
         with mock.patch.object(imm, "TAPE_TRIGGER", "on"), \
                 mock.patch.object(imm, "WS_FAST_MAX_CANCELS_PER_MIN", 1):
             self._print(self.S, "yes", 60, 20, 0.0)
@@ -49028,6 +49108,7 @@ class TestTapeTrigger(unittest.TestCase):
 
     def test_ab_pulls_leave_a_reserve_of_the_cancel_budget(self):
         self._ab(1.0)
+        self.enterContext(mock.patch.object(imm, "TAPE_PULL_BATCH", False))   # the old pull
         self.enterContext(mock.patch.object(imm, "WS_FAST_MAX_CANCELS_PER_MIN", 42))
         self._print(self.S, "no", 40, 100, 0.0)          # 40 of 42 kept back
         self.assertEqual((len(self.cancelled), self.bot._tape_st["skipped_budget"]), (2, 1))
@@ -49045,6 +49126,7 @@ class TestTapeTrigger(unittest.TestCase):
         # tape pause neither swallows its trip nor counts as an earlier hold
         self._ab(1.0)
         self.enterContext(mock.patch.object(imm, "SWEEP_ESCALATE", "on"))
+        self.enterContext(mock.patch.object(imm, "TAPE_PULL_BATCH", False))   # leaves o3 resting
         self.enterContext(mock.patch.object(imm, "WS_FAST_MAX_CANCELS_PER_MIN", 41))
         self._print(self.S, "no", 40, 100, 0.0)          # 1 pulled, 2 left to the cycle
         self.assertEqual(self.cancelled, [("o1", "tape_trigger")])
@@ -49053,6 +49135,107 @@ class TestTapeTrigger(unittest.TestCase):
         self.assertEqual((sweep["mode"], sweep["hold_s"], sweep["trip_n"]), ("on", 600.0, 1))
         self.assertAlmostEqual(self.bot._sweep_hold[self.E], self.now + 605.0, places=1)
         self.assertTrue(self.bot.sweep_held(self.E, self.now + 300))
+
+    # ---- BATCHED TAPE PULL (Jack 2026-12-12: "Yes, batch it") ----------------
+
+    def _capture_fast(self, left=()):
+        """cancel_orders_fast recorded: (oids in order, reason, budget_s); it
+        answers every id done but `left`."""
+        calls = []
+
+        def fast(oids, reason, budget_s=None, tick=False):
+            oids = list(oids)
+            calls.append((oids, reason, budget_s))
+            return {o for o in oids if o not in left}, set(), [o for o in oids if o in left]
+        self.bot.cancel_orders_fast = fast
+        return calls
+
+    def test_tape_pull_prio_takes_the_hit_side_first_nearest_strike_next(self):
+        def o(oid, side, px):
+            return {"order_id": oid, "side": side, "px": px, "rem": 10.0}
+        pull = [("K-B", o("b_bid", "bid", 30.0)), ("K-A", o("a_bid", "bid", 40.0)),
+                ("K-C", o("c_ask", "ask", 70.0)), ("K-A", o("a_ask", "ask", 45.0)),
+                ("K-D", o("d_ask", "ask", 52.0)), ("K-E", o("e_bid", "bid", 20.0))]
+        # a YES buyer on K-A takes asks: K-A's ask, then the other asks nearest
+        # the burst's 50c, then K-A's bid, then the rest as they came
+        got = [p[1]["order_id"] for p in imm.tape_pull_prio(pull, "K-A", "ask", 50.0)]
+        self.assertEqual(got, ["a_ask", "d_ask", "c_ask", "a_bid", "b_bid", "e_bid"])
+        # no price: the hit side's other markets keep their order
+        got = [p[1]["order_id"] for p in imm.tape_pull_prio(pull, "K-A", "ask")]
+        self.assertEqual(got, ["a_ask", "c_ask", "d_ask", "a_bid", "b_bid", "e_bid"])
+
+    def test_batched_pull_goes_out_at_once_most_at_risk_first(self):
+        self._ab(1.0)
+        calls = self._capture_fast()
+        self._print(self.S, "no", 40, 60, 0.0)
+        self._print(self.S, "no", 39, 50, 0.3)          # a NO buyer takes our bids
+        (oids, reason, budget_s), = calls
+        # o1 (bid 40c, 1c from 39c) before o3 (bid 30c), then the ask o2
+        self.assertEqual((oids, reason, budget_s),
+                         (["o1", "o3", "o2"], "tape_trigger", imm.PULL_MAX_SECS))
+        st = self.bot._tape_st
+        self.assertEqual((st["cancels"], st["skipped_budget"], st["trips_live"]), (3, 0, 1))
+        self.assertEqual([o["rem"] for lst in (self.bot._resting_view[self.A],
+                                               self.bot._resting_view[self.B]) for o in lst],
+                         [0.0, 0.0, 0.0])
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 30))
+        self.assertEqual(self.cancelled, [])            # no one-by-one cancel_order
+        self.assertEqual(len(self.bot._ws_cancel_times), 0)   # the budget untouched
+
+    def test_batched_pull_the_hit_market_first(self):
+        self._ab(1.0)
+        calls = self._capture_fast()
+        self._print(self.A, "yes", 45, 120, 0.0)        # a YES buyer on A: asks
+        (oids, _r, _b), = calls
+        self.assertEqual(oids, ["o2", "o1", "o3"])
+
+    def test_batched_pull_leaves_what_it_could_not_send_to_the_cycle(self):
+        self._ab(1.0)
+        self._capture_fast(left={"o2"})
+        self._print(self.S, "no", 40, 100, 0.0)
+        st = self.bot._tape_st
+        self.assertEqual((st["cancels"], st["skipped_budget"]), (2, 1))
+        self.assertEqual(self.bot._pull_st["left_for_cycle"], 1)
+        self.assertEqual(self.bot._resting_view[self.A][1]["rem"], 20.0)   # o2 still there
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 30))       # the hold keeps it dark
+
+    def test_batched_pull_ignores_the_fast_cancel_budget(self):
+        # the real fast pull (dry client: one cancel_order each), with a budget
+        # that let the old pull send one: all three go
+        self._ab(1.0)
+        self.enterContext(mock.patch.object(imm, "WS_FAST_MAX_CANCELS_PER_MIN", 1))
+        self._print(self.S, "no", 40, 100, 0.0)
+        self.assertEqual(sorted(self.cancelled), [("o1", "tape_trigger"),
+                                                  ("o2", "tape_trigger"),
+                                                  ("o3", "tape_trigger")])
+        self.assertEqual(self.bot._tape_st["skipped_budget"], 0)
+
+    def test_batched_pull_one_delete_when_live(self):
+        self._ab(1.0)
+        client = _BatchClient()
+        self.bot.client, self.bot.live = client, True
+        self.bot._pull_bucket = imm.CancelBucket(200.0, 300.0, clock=lambda: 0.0,
+                                                 sleep=lambda s: None)
+        self.bot._log_order = lambda *a, **kw: None
+        for oid, t, side in (("o1", self.A, "bid"), ("o2", self.A, "ask"),
+                             ("o3", self.B, "bid"), ("o4", self.C, "bid")):
+            self.bot.state.ledger[oid] = {"ticker": t, "book_side": side,
+                                          "yes_price": 40, "remaining_count": 20.0}
+        self._print(self.S, "no", 40, 100, 0.0)
+        self.assertEqual(client.batches, [[("o1", self.A), ("o3", self.B), ("o2", self.A)]])
+        self.assertEqual((client.singles, self.cancelled), ([], []))
+        self.assertEqual(self.bot._tape_st["cancels"], 3)
+
+    def test_batched_pull_off_switch_is_the_old_pull(self):
+        self._ab(1.0)
+        self.enterContext(mock.patch.object(imm, "TAPE_PULL_BATCH", False))
+        calls = self._capture_fast()
+        self._print(self.S, "no", 40, 100, 0.0)
+        self.assertEqual(calls, [])
+        self.assertEqual(sorted(self.cancelled), [("o1", "tape_trigger"),
+                                                  ("o2", "tape_trigger"),
+                                                  ("o3", "tape_trigger")])
+        self.assertEqual(len(self.bot._ws_cancel_times), 3)
 
     def test_ab_status_block(self):
         self._ab(1.0)
@@ -58456,6 +58639,91 @@ class TestCryptoOpenFair(unittest.TestCase):
         # (a market stood aside in the loop logs its resume when it quotes again)
         self.assertTrue(any(f"crypto open-fair resume {near}" in s_ for s_ in lines)
                         or near not in bot.state.selected)
+
+
+class TestHomeCityBreaker(unittest.TestCase):
+    """THE CITY BREAKER (Jack 2026-12-11: "cross-city breaker -- 2 fills within
+    10min, not 30min"): the group breaker's Zillow group -- maker fills on one
+    side in 2 different Zillow CITIES within 10 min, any size, hold that side of
+    every Zillow market 60 min. Two strikes or two months of one city are one
+    city. TestGroupBreaker's fixture."""
+    A = "KXSEAHOME-31DEC26-GT870000"
+    B = "KXSEAHOME-30JUN27-GT882500"        # Seattle again, another month
+    C = "KXLAHOME-31DEC26-GT1000000"
+    D = "KXNYCHOME-31DEC26-GT875000"
+    G = imm.HOME_BREAKER_GROUP
+    _fill, _lines = TestGroupBreaker._fill, TestGroupBreaker._lines
+
+    def setUp(self):
+        TestGroupBreaker.setUp(self)
+        for name, v in (("HOME_ENABLE", True), ("HOME_CITY_BREAKER", True),
+                        ("HOME_SERIES", frozenset({"KXSEAHOME", "KXLAHOME", "KXNYCHOME"})),
+                        ("HOME_BREAKER_WINDOW_SECS", 600.0), ("HOME_BREAKER_HOLD_SECS", 3600.0),
+                        ("HOME_BREAKER_MIN_CT", 0.0), ("HOME_BREAKER_MIN_CITIES", 2),
+                        ("SWEEP_GROUP_MIN_CT", 200.0)):   # the other groups' floor, not Zillow's
+            p = mock.patch.object(imm, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+        self.bot._resting_view[self.D] = [
+            {"order_id": f"{self.D[-6:]}-{s}", "side": s, "px": 40.0 if s == "bid" else 45.0,
+             "rem": 50.0, "placed": self.now - 60, "pad": False} for s in ("bid", "ask")]
+        self.bot._last_panel[self.D] = {"est_frac": 0.1, "pool_per_day": 20.0}
+
+    def test_the_defaults(self):
+        with open(imm.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        for s in ('_env_float("IMM_HOME_BREAKER_WINDOW_MIN", 10.0)',
+                  '_env_float("IMM_HOME_BREAKER_HOLD_MIN", 60.0)',
+                  '_env_float("IMM_HOME_BREAKER_MIN_CT", 0.0)',
+                  '_env_int("IMM_HOME_BREAKER_MIN_CITIES", 2)',
+                  'os.environ.get("IMM_HOME_CITY_BREAKER", "1") != "0"'):
+            self.assertIn(s, src)
+        for k in ("HOME_CITY_BREAKER", "HOME_BREAKER_WINDOW_SECS", "HOME_BREAKER_HOLD_SECS",
+                  "HOME_BREAKER_MIN_CT", "HOME_BREAKER_MIN_CITIES"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS, k)
+
+    def test_two_cities_in_10_min_hold_every_zillow_market_60_min(self):
+        with mock.patch.object(imm, "SWEEP_GROUP", "on"):
+            self._fill(0, self.A, count=1.0)            # any size counts
+            self.assertEqual(self._lines("trip"), [])
+            self._fill(300, self.C, count=1.0)
+            trip, = self._lines("trip")
+            self.assertEqual((trip["mode"], trip["group"], trip["side"], trip["hold_s"]),
+                             ("on", self.G, "bid", 3600.0))
+            self.assertEqual(trip["events"], ["KXSEAHOME", "KXLAHOME"])
+            self.assertEqual((trip["first"]["ticker"], trip["second"]["ticker"]), (self.A, self.C))
+            # every Zillow market's bid is pulled at once, the asks stay
+            self.assertEqual(sorted(self.cancelled),
+                             sorted((t[-6:] + "-bid", "group_breaker")
+                                    for t in (self.A, self.B, self.C, self.D)))
+            for t in (self.A, self.B, self.C, self.D):
+                self.assertTrue(self.bot.group_held(t, "bid", self.now + 301), t)
+                self.assertFalse(self.bot.group_held(t, "ask", self.now + 301), t)
+                self.assertTrue(self.bot.group_held(t, "bid", self.now + 300 + 3599), t)
+                self.assertFalse(self.bot.group_held(t, "bid", self.now + 300 + 3601), t)
+
+    def test_one_city_never_trips_and_the_window_is_10_min(self):
+        self._fill(0, self.A)
+        self._fill(60, self.B)                      # Seattle's June: still Seattle
+        self.assertEqual(self._lines("trip"), [])
+        self._fill(60 + 601, self.C)                # LA, 601 s after the last Seattle fill
+        self.assertEqual(self._lines("trip"), [])
+        self._fill(60 + 601 + 30, self.D)           # NYC 30 s after LA
+        trip, = self._lines("trip")
+        self.assertEqual((trip["mode"], trip["events"]), ("dry", ["KXLAHOME", "KXNYCHOME"]))
+        self.assertEqual(self.cancelled, [])        # dry pulls nothing
+
+    def test_the_other_groups_keep_their_clock_and_the_switch(self):
+        self.assertEqual(imm.group_breaker_params(self.G), (600.0, 3600.0, 0.0, 2))
+        self.assertEqual(imm.group_breaker_params("NFL game 26OCT19DALWSH"),
+                         (imm.SWEEP_GROUP_WINDOW_SECS, imm.SWEEP_GROUP_HOLD_SECS, 200.0, 2))
+        self.assertEqual(imm.breaker_group_of(self.A), self.G)
+        self.assertIsNone(imm.breaker_group_of("KXEXUSHOME-27JAN12-T400000"))
+        with mock.patch.object(imm, "HOME_CITY_BREAKER", False):
+            self.assertIsNone(imm.breaker_group_of(self.A))
+            self._fill(0, self.A)
+            self._fill(60, self.C)
+        self.assertEqual(self._lines("trip"), [])
 
 
 class TestWaveSeriesGroups(unittest.TestCase):

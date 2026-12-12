@@ -4251,6 +4251,9 @@ def _event_cap_static(event_ticker: str) -> Tuple[float, bool]:
 #                    ~$297. It caps what is HELD, not what rests: 17 strikes each may still
 #                    add the room left (12/11's BTC sweep passed whole at $1,000+), the
 #                    sweep breaker and the $2,500 market cap stay the sweep's guard.
+#   home:zillow      every Zillow home-value market, every city and month
+#                    (corr_home_series: a GT strike +1, an LT strike -1 --
+#                    YES = home values higher)
 # Its STRESS is the bot's own book (self.pnl.pos, as the event cap counts it)
 # under the factor moving each way: every member moves the kind's shock
 # (CORR_KINDS, cents, clipped at 0 / 100 from its mark) in its sign's direction,
@@ -4293,7 +4296,19 @@ CORR_KINDS: Dict[str, Tuple[float, float]] = {
                       ("party", (20.0, 5000.0)), ("person", (100.0, 7500.0)),
                       # und: the shock is 2 DAILY SIGMAS (not cents), $5,000 a side
                       # (Jack 2026-12-12: "build A at $3k", then "set it at $5k")
-                      ("und", (2.0, 5000.0)))}
+                      ("und", (2.0, 5000.0)),
+                      ("home", (20.0, 1000.0)))}     # every Zillow market (2026-12-12)
+# HOME $1,000 ON A 20c MOVE since 2026-12-12 (Jack 2026-12-11: "cap global
+# exposure in any direction across zillow markets", then "$1,000 on a 20c
+# move"). ONE group over every Zillow city and month: November's and
+# December's values ride one housing factor, so a short November book nets
+# against a long December one. Replay of the Zillow fills 10/25-12/12 at the
+# cycle logs' mids (scratch replay_zillow.py): the book's worst 20c loss was
+# $560 (11/24, short ~3,600 YES), so no cap from $750 up would have held a
+# fill; $500 holds seven November sells (332 contracts, +$35 at the last
+# mids). The 12/12 04:30Z book loses in neither direction. A backstop against
+# a one-way book, not the pick-off guard: that is THE CITY BREAKER
+# (breaker_group_of). IMM_CORR_HOME_CAP=0 turns the group off.
 # an underlying's strike with no live read moves this many cents (clipped at 0 / 100)
 CORR_UND_FALLBACK_C = _env_float("IMM_CORR_UND_FALLBACK_C", 20.0)
 
@@ -4392,6 +4407,17 @@ def corr_wx_on_days(p: List[str]) -> bool:
     return True                          # one day: 25DEC26 / 26OCT01
 
 
+def corr_home_series(series: str) -> bool:
+    """A Zillow home-value series for the home group: hand-named (HOME_SERIES)
+    or confirmed by the refresher (home_auto_series), whether or not the gate
+    quotes it now -- a held position is exposure either way."""
+    g = globals()
+    if series in g.get("HOME_SERIES", ()):
+        return True
+    auto = g.get("home_auto_series")
+    return bool(auto) and series in auto()
+
+
 def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
     """The correlated-exposure groups a market belongs to, each with the sign of
     its YES against the group's factor (+1 moves with it, -1 against); () for
@@ -4453,6 +4479,15 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
     if corr_und_series(s):               # KXBTCEVENT-18DEC260330-T4700000: one underlying
         if len(p) == 3 and p[2][:1] == "T" and len(p[2]) > 1:
             return ((f"und:{s[2:-5]}", 1),)
+        return ()
+    if "HOME" in s:
+        if not corr_home_series(s):      # KXEXUSHOME: no Zillow index
+            return ()
+        seg = p[2] if len(p) > 2 else ""  # KXDENHOME-31DEC26-GT550000
+        if seg.startswith("GT") and seg[2:3].isdigit():
+            return (("home:zillow", 1),)
+        if seg.startswith("LT") and seg[2:3].isdigit():
+            return (("home:zillow", -1),)
         return ()
     return ()
 
@@ -4631,6 +4666,8 @@ def corr_dir_label(key: str, direction: int) -> str:
     if k == "und":
         name = key.split(":", 1)[-1]
         return f"{name} up" if direction > 0 else f"{name} down"
+    if k == "home":
+        return "home values up" if direction > 0 else "home values down"
     return "up" if direction > 0 else "down"
 
 
@@ -6518,15 +6555,44 @@ def risk_group_of(ticker: str) -> Optional[str]:
 # 11/06-11/15: 10 such series filled, 3 fills of 200+, each alone -- 0 trips.
 #    IMM_WAVE_GROUPS=on (default) / off
 WAVE_GROUPS = os.environ.get("IMM_WAVE_GROUPS", "on").strip().lower() != "off"
+# THE CITY BREAKER (Jack 2026-12-11: "cross-city breaker -- 2 fills within 10min,
+# not 30min"). Every Zillow home-value market is one group for the group breaker
+# ("Zillow home values"), with its own clock: maker fills on the same side in
+# HOME_BREAKER_MIN_CITIES (2) different CITIES -- series, not events: two strikes
+# or two months of one city are one city -- within HOME_BREAKER_WINDOW_SECS (10
+# min), any size (HOME_BREAKER_MIN_CT 0), hold that side of every Zillow market
+# HOME_BREAKER_HOLD_SECS (60 min) and pull it at once; the other side quotes on.
+# Why: 12/11-12/12 a seller worked our Zillow bids a city at a time, 68-250 lots,
+# minutes apart (34 of 38 fills from 13:55 ET, -$519 at the 04:30Z mids), and
+# every guard was per event or per market (the sweep breaker, the toxic halts)
+# or needed 200+ lots (this breaker's other groups). Replay of the Zillow fills
+# 11/13-12/12 (scratch replay_zillow.py, fills marked at their market's last
+# mid, the bot's own reward estimate): 12 trips, 28 fills kept out (3,920
+# contracts, -$594), ~$123 of reward given up, net about +$471; a 30-min window
+# was +$589. A same-second sweep of one city's strikes is still beyond any
+# breaker (12/12 03:00:59Z: three Denver strikes in 250 ms, the trip 306 ms
+# after the first). IMM_HOME_CITY_BREAKER=0: Zillow out of the group breaker.
+HOME_CITY_BREAKER = os.environ.get("IMM_HOME_CITY_BREAKER", "1") != "0"
+HOME_BREAKER_GROUP = "Zillow home values"
+HOME_BREAKER_WINDOW_SECS = max(0.0, _env_float("IMM_HOME_BREAKER_WINDOW_MIN", 10.0)) * 60.0
+HOME_BREAKER_HOLD_SECS = max(0.0, _env_float("IMM_HOME_BREAKER_HOLD_MIN", 60.0)) * 60.0
+HOME_BREAKER_MIN_CT = max(0.0, _env_float("IMM_HOME_BREAKER_MIN_CT", 0.0))
+HOME_BREAKER_MIN_CITIES = max(2, _env_int("IMM_HOME_BREAKER_MIN_CITIES", 2))
 
 
 def breaker_group_of(ticker: str) -> Optional[str]:
-    """The group breaker's group: risk_group_of's, else (WAVE_GROUPS) "wave <SERIES>" for a
-    series on the wave list (PVD_GROUP_SERIES) with halts on, else None."""
+    """The group breaker's group: risk_group_of's, else (HOME_CITY_BREAKER)
+    HOME_BREAKER_GROUP for a Zillow market (THE CITY BREAKER), else (WAVE_GROUPS)
+    "wave <SERIES>" for a series on the wave list (PVD_GROUP_SERIES) with halts
+    on, else None."""
     g = risk_group_of(ticker)
-    if g is not None or not WAVE_GROUPS:
+    if g is not None:
         return g
     s = series_of(ticker)
+    if HOME_CITY_BREAKER and globals().get("home_series", lambda x: False)(s):
+        return HOME_BREAKER_GROUP
+    if not WAVE_GROUPS:
+        return None
     if s in globals().get("PVD_GROUP_SERIES", ()) and not sweep_exempt(s) \
             and len(sweep_linked_series(s)) <= 1:
         return f"wave {s}"
@@ -6578,6 +6644,17 @@ SWEEP_GROUP_MIN_CT = max(0.0, _env_float("IMM_SWEEP_GROUP_MIN_CT", 200.0))
 # different events with a qualifying fill inside the window that trip it
 # (the 2nd event's fill trips, Jack 2026-11-13; it was the 3rd on 11/12)
 SWEEP_GROUP_MIN_EVENTS = max(2, _env_int("IMM_SWEEP_GROUP_MIN_EVENTS", 2))
+
+
+def group_breaker_params(group: str) -> Tuple[float, float, float, int]:
+    """(window s, hold s, min contracts, min distinct units) of a group breaker
+    group: THE CITY BREAKER's for the Zillow group (units = cities), the
+    SWEEP_GROUP_* clock for every other (units = events)."""
+    if group == HOME_BREAKER_GROUP:
+        return (HOME_BREAKER_WINDOW_SECS, HOME_BREAKER_HOLD_SECS,
+                HOME_BREAKER_MIN_CT, HOME_BREAKER_MIN_CITIES)
+    return (SWEEP_GROUP_WINDOW_SECS, SWEEP_GROUP_HOLD_SECS, SWEEP_GROUP_MIN_CT,
+            max(2, SWEEP_GROUP_MIN_EVENTS))
 
 # WAVE BREAKER (Jack 2026-11-07, after the House sweep: 16:18-16:38Z a taker
 # went district by district, selling the 90c+ favorites into our bids and
@@ -6734,7 +6811,8 @@ def pull_prio(pull: List[Tuple[str, dict]], hit_ticker: str) -> List[Tuple[str, 
 # batching off for the run (single cancels, as before), and so does the
 # audit: a batch-cancelled order still listed by a resting read that began
 # BATCH_AUDIT_SECS+ after the cancel (logged and emailed). The tape trigger
-# keeps the fast-cancel budget. IMM_PULL_BATCH=1: one by one everywhere.
+# joined it 2026-12-12 (BATCHED TAPE PULL, TAPE_PULL_BATCH). IMM_PULL_BATCH=1:
+# one by one everywhere.
 PULL_BATCH = max(1, min(20, _env_int("IMM_PULL_BATCH", 20)))
 PULL_TOKENS_PER_SEC = max(10.0, _env_float("IMM_PULL_TOKENS_PER_SEC", 200.0))
 PULL_BURST_TOKENS = max(40.0, _env_float("IMM_PULL_BURST_TOKENS", 300.0))
@@ -6830,6 +6908,48 @@ TAPE_AB_MIN_CT = max(0.0, _env_float("IMM_TAPE_AB_MIN_CT", 100.0))
 # event pause on any 100+ burst ... make that 200+")
 TAPE_WAVE_MIN_CT = max(0.0, _env_float("IMM_TAPE_WAVE_MIN_CT", 200.0))
 TAPE_AB_CANCEL_RESERVE = max(0, _env_int("IMM_TAPE_AB_CANCEL_RESERVE", 40))
+# BATCHED TAPE PULL (Jack 2026-12-12: "Yes, batch it"). A tape pull went out one
+# cancel_order at a time on the WS fast-cancel budget (WS_FAST_MAX_CANCELS_PER_MIN,
+# shared with the stale-quote cancels) when every other breaker had pulled through
+# FAST PULL since 11/15. On 12/11 its cancels ran a median 45 ms apart: a pull of
+# 8+ orders took 0.97 s to finish at the median, 3.3 s at p90, 8.7 s at most (171
+# such pulls 00:00-07:14Z), and in run 15736aaa 81 of ~780 tape cancels were over
+# the budget and waited for the cycle (2.5-5.5 min). Over 11/12-12/11, 111 of our
+# fills landed 0-2 s after a live tape trip, -$553 at the 4-hour marks: the most a
+# faster pull can win (fills before the trip, 195 / -$297, are the burst itself).
+# Now the pull goes out through _ws_pull (cancel_orders_fast: batches of PULL_BATCH,
+# paced to the write tokens, at most PULL_MAX_SECS, the rest left to the cycle under
+# the hold) in tape_pull_prio's order, most at risk first: the hit market's side the
+# taker is taking, then that side on the event's other markets nearest the burst's
+# last price, then the hit market's other side, then the rest. It no longer draws on
+# the fast-cancel budget, so TAPE_AB_CANCEL_RESERVE only applies with the switch off.
+#    IMM_TAPE_PULL_BATCH=0 -- the old pull: one cancel at a time on the budget.
+TAPE_PULL_BATCH = os.environ.get("IMM_TAPE_PULL_BATCH", "1").strip() != "0"
+
+
+def tape_pull_prio(pull: List[Tuple[str, dict]], hit_ticker: str, hits: str,
+                   px_last: Optional[float] = None) -> List[Tuple[str, dict]]:
+    """A tape trip's pull, most at risk first (BATCHED TAPE PULL): the hit
+    market's `hits` side (the side of the book the taker is taking: "ask" when
+    it buys YES), then that side on the event's other markets -- nearest
+    `px_last` (the burst's last YES price) first, so a ladder's neighbouring
+    strikes go before its far ones -- then the hit market's other side, then the
+    rest; the order kept inside each tier (a stable sort)."""
+    def key(p: Tuple[str, dict]) -> Tuple[int, float]:
+        tk, o = p
+        same_side = str(o.get("side") or "") == hits
+        if tk == hit_ticker:
+            tier = 0 if same_side else 2
+        else:
+            tier = 1 if same_side else 3
+        dist = 0.0
+        if tier == 1 and px_last is not None:
+            try:
+                dist = abs(float(o.get("px") or 0.0) - float(px_last))
+            except (TypeError, ValueError):
+                dist = 0.0
+        return tier, dist
+    return sorted(pull, key=key)
 
 
 def tape_burst_trips(ct: float, levels: int, series: str = "") -> bool:
@@ -20368,6 +20488,9 @@ _CONFIG_CODE_KNOBS = (
     # cross-event breaker and the dollar limits + skew, dry (2026-10-17)
     "SWEEP_GROUP", "SWEEP_GROUP_WINDOW_SECS", "SWEEP_GROUP_HOLD_SECS",
     "SWEEP_GROUP_MIN_CT", "SWEEP_GROUP_MIN_EVENTS", "RISK_LIMITS", "RISK_EVENT_FLOOR", "RISK_EVENT_DAYS",
+    # the Zillow city breaker (2026-12-12)
+    "HOME_CITY_BREAKER", "HOME_BREAKER_WINDOW_SECS", "HOME_BREAKER_HOLD_SECS",
+    "HOME_BREAKER_MIN_CT", "HOME_BREAKER_MIN_CITIES",
     "RISK_GROUP_FLOOR", "RISK_GROUP_DAYS", "RISK_SKEW_FROM", "RISK_SLICE_SECS",
     "RISK_PASS_EVERY_SECS", "RISK_SUMMARY_SECS", "RISK_REWARD_TAU_SECS",
     "RISK_EXEMPT",
@@ -20376,6 +20499,7 @@ _CONFIG_CODE_KNOBS = (
     "TAPE_BURST_GAP_SECS", "TAPE_LOG_MIN_CT",
     # ...and its live A/B (2026-11-02)
     "TAPE_AB_FRAC", "TAPE_HOLD_SECS", "TAPE_AB_MIN_CT", "TAPE_AB_CANCEL_RESERVE",
+    "TAPE_PULL_BATCH",
     # ...the narrow fast-cancel gate and the candidate books (2026-10-08)
     "WS_FAST_MIN_GAP_C", "WS_FAST_EXEMPT", "WS_CANDIDATES", "WS_CAND_WARM_SECS",
     # hang watchdog: wedge stacks, its handoff, the main-thread network
@@ -20465,6 +20589,14 @@ ALERT_DEDUPE_SECS = 6 * 3600
 # stopped and cancelled it. The subject now carries the alert's own words,
 # cut to this many characters at a word.
 ALERT_SUBJECT_CHARS = 140
+# NO RESTART EMAIL (Jack 2026-12-11, of "IMM shutdown alert: restart, 5,582
+# resting orders handed to the relaunch": "why so many emails?" ... "Yes, build
+# both"). Every landing of bot code restarts the bot, and the restart hands
+# its book to the relaunch: 8 such emails on 12/11 ET, none needing anything.
+# A handoff restart now logs its line only. A stop that cancels the book
+# still emails, and a relaunch that never comes back is imm_health_alert's
+# DOWN email (it never excuses a stale heartbeat). 1 = email them again.
+RESTART_EMAIL = _env_int("IMM_RESTART_EMAIL", 0)
 SMS_MAX_CHARS = 300
 SUMMARY_HOUR_CT = _env_int("IMM_SUMMARY_HOUR_CT", 5)   # counters roll 6am ET
 
@@ -43847,13 +43979,17 @@ class IncentiveMarketMaker:
         once SWEEP_GROUP_MIN_EVENTS different events of the group have
         SWEEP_GROUP_MIN_CT+ fills on the same side within
         SWEEP_GROUP_WINDOW_SECS, the last one trips that side for
-        SWEEP_GROUP_HOLD_SECS -- logged dry, held and pulled on."""
+        SWEEP_GROUP_HOLD_SECS -- logged dry, held and pulled on. The Zillow
+        group runs on THE CITY BREAKER's clock (group_breaker_params): any
+        size, 2 CITIES in 10 min, held 60 min."""
         g = breaker_group_of(t)
         if g is None or side not in ("bid", "ask"):
             return
+        win_s, hold_s, min_ct, min_units = group_breaker_params(g)
         st = self._grp
         st["fills"] += 1
         ev = self._event_of(t)
+        unit = series_of(t) if g == HOME_BREAKER_GROUP else ev
         key = (g, side)
         win = self._grp_win.get(key)
         if win is not None and win["until"] > now_ts:
@@ -43866,23 +44002,25 @@ class IncentiveMarketMaker:
                 "trade_id": trade_id, "trip_ts": win["at"],
                 "since_trip_s": round(now_ts - win["at"], 1)})
             return
-        if n + 1e-9 < SWEEP_GROUP_MIN_CT:
+        if n + 1e-9 < min_ct:
             return
         # the side's qualifying fills inside the window, this one last; a trip
-        # needs SWEEP_GROUP_MIN_EVENTS different events among them
+        # needs `min_units` different events (the Zillow group: cities) among them
         recent = [p for p in self._grp_last.get(key) or ()
-                  if fts - p["ts"] <= SWEEP_GROUP_WINDOW_SECS]
-        recent.append({"ts": fts, "event": ev, "ticker": t, "count": n,
-                       "px": px, "order_id": oid, "trade_id": trade_id})
+                  if fts - p["ts"] <= win_s]
+        recent.append({"ts": fts, "event": ev, "unit": unit, "ticker": t,
+                       "count": n, "px": px, "order_id": oid,
+                       "trade_id": trade_id})
         self._grp_last[key] = recent[-100:]
         evs: List[str] = []
         for p in recent:
-            if p["event"] not in evs:
-                evs.append(p["event"])
-        if len(evs) < max(2, SWEEP_GROUP_MIN_EVENTS):
+            u = p.get("unit", p["event"])
+            if u not in evs:
+                evs.append(u)
+        if len(evs) < min_units:
             return
-        # `first`: the window's earliest fill in another event
-        prev = next(p for p in recent if p["event"] != ev)
+        # `first`: the window's earliest fill in another event (city)
+        prev = next(p for p in recent if p.get("unit", p["event"]) != unit)
         self._grp_last[key] = []
         for k_old in [k for k, w in self._grp_win.items()
                       if w["until"] < now_ts - 3600]:
@@ -43894,7 +44032,7 @@ class IncentiveMarketMaker:
             del self._grp_last[k_old]
         live = SWEEP_GROUP == "on"
         mode = "on" if live else "dry"
-        until = now_ts + SWEEP_GROUP_HOLD_SECS
+        until = now_ts + hold_s
         self._grp_win[key] = {"at": now_ts, "until": until, "mode": mode}
         st["trips"] += 1
         if live:
@@ -43931,7 +44069,7 @@ class IncentiveMarketMaker:
                                "rem": l_rem}))
         self._sink("ws_group", {
             "ev": "trip", "ts": round(now_ts, 3), "mode": mode, "group": g,
-            "side": side, "hold_s": SWEEP_GROUP_HOLD_SECS,
+            "side": side, "hold_s": hold_s,
             "gap_s": round(fts - prev["ts"], 1),
             "first": {"event": prev["event"], "ticker": prev["ticker"],
                       "count": prev["count"], "px": prev["px"],
@@ -43947,7 +44085,7 @@ class IncentiveMarketMaker:
             f"{', '.join(evs[:-1])} then {evs[-1]} "
             f"({fts - prev['ts']:.0f}s {'apart' if len(evs) == 2 else 'from the first'}) -> "
             f"{'holding' if live else 'would hold'} that side "
-            f"{SWEEP_GROUP_HOLD_SECS / 60:.0f} min: {len(pull)} order(s) on "
+            f"{hold_s / 60:.0f} min: {len(pull)} order(s) on "
             f"{n_mkts} market(s), ~${grp_day / 2.0:.2f}/day of reward")
         if not live:
             return
@@ -44375,8 +44513,14 @@ class IncentiveMarketMaker:
         self._tape_hold[key] = max(self._tape_hold.get(key, 0.0), until)
         if ab_win is None:
             st["trips_live"] += 1
-        # the A/B's pauses leave TAPE_AB_CANCEL_RESERVE of the budget to the
-        # sweep breaker's own pulls
+        if TAPE_PULL_BATCH:
+            # BATCHED TAPE PULL: at once, batched, most at risk first; what the
+            # write tokens or PULL_MAX_SECS leave, the cycle pulls under the hold
+            self._ws_pull(tape_pull_prio(pull, t, rec["hits"], b.get("px_last")),
+                          "tape_trigger", now_ts, st, "tape")
+            return
+        # IMM_TAPE_PULL_BATCH=0: one at a time on the fast-cancel budget; the
+        # A/B's pauses leave TAPE_AB_CANCEL_RESERVE of it to the sweep breaker
         budget = WS_FAST_MAX_CANCELS_PER_MIN - (
             TAPE_AB_CANCEL_RESERVE if ab_arm is not None else 0)
         for _tk, o in pull:
@@ -58517,6 +58661,11 @@ class IncentiveMarketMaker:
                 window_min=SWEEP_GROUP_WINDOW_SECS / 60,
                 hold_min=SWEEP_GROUP_HOLD_SECS / 60, min_ct=SWEEP_GROUP_MIN_CT,
                 min_events=SWEEP_GROUP_MIN_EVENTS,
+                home_city=dict(on=HOME_CITY_BREAKER, group=HOME_BREAKER_GROUP,
+                               window_min=HOME_BREAKER_WINDOW_SECS / 60,
+                               hold_min=HOME_BREAKER_HOLD_SECS / 60,
+                               min_ct=HOME_BREAKER_MIN_CT,
+                               min_cities=HOME_BREAKER_MIN_CITIES),
                 held_now=sum(1 for u in self._grp_hold.values() if u > now),
                 windows_now=sum(1 for w in self._grp_win.values()
                                 if w["until"] > now))
@@ -61652,6 +61801,12 @@ class IncentiveMarketMaker:
                + (f" (fills of {SWEEP_GROUP_MIN_CT:g}+)" if SWEEP_GROUP_MIN_CT > 0 else "")
                + (" -- LOGGED only (ws_group_<date>.jsonl), nothing pulled"
                   if SWEEP_GROUP == "dry" else "")
+               + ((f"; THE CITY BREAKER (2026-12-12): fills on one side in "
+                   f"{HOME_BREAKER_MIN_CITIES} Zillow cities within "
+                   f"{HOME_BREAKER_WINDOW_SECS / 60:g} min"
+                   + (f" ({HOME_BREAKER_MIN_CT:g}+)" if HOME_BREAKER_MIN_CT > 0 else ", any size")
+                   + f" hold that side of every Zillow market {HOME_BREAKER_HOLD_SECS / 60:g} min")
+                  if HOME_CITY_BREAKER else "; the Zillow city breaker OFF (IMM_HOME_CITY_BREAKER=0)")
                + ("" if SWEEP_BREAKER != "off" else
                   " (inactive: it reads the sweep breaker's fills, which is off)")))
         log(f"candidate breaker (2026-11-15): {CAND_BREAKER}"
@@ -61690,9 +61845,12 @@ class IncentiveMarketMaker:
                 f"print draws its arm: {TAPE_AB_FRAC:.0%} PAUSE (every quote we "
                 f"have there pulled and held {TAPE_HOLD_SECS:g}s), the rest "
                 f"CONTROL (logged only); a later trip inside a window extends it; "
-                f"pulls leave {TAPE_AB_CANCEL_RESERVE} of the "
-                f"{WS_FAST_MAX_CANCELS_PER_MIN}/min fast-cancel budget to the "
-                f"sweep breaker; ws_tape_<date>.jsonl, scored by "
+                + (f"pulls go out batched, most at risk first (BATCHED TAPE PULL, "
+                 f"2026-12-12; IMM_TAPE_PULL_BATCH=0 one by one); " if TAPE_PULL_BATCH else
+                 f"pulls leave {TAPE_AB_CANCEL_RESERVE} of the "
+                 f"{WS_FAST_MAX_CANCELS_PER_MIN}/min fast-cancel budget to the "
+                 f"sweep breaker; ")
+                + f"ws_tape_<date>.jsonl, scored by "
                 f"imm_tape_ab_report.py"
                 + ("" if SWEEP_BREAKER == "on" else
                    f" -- the pause arm runs DRY: it needs IMM_SWEEP_BREAKER=on "
@@ -62472,24 +62630,29 @@ class IncentiveMarketMaker:
             # live orders on shutdown. Catches the final partial cycle.
             self._book_log_flush()
             if not once:
-                # the subject says which stop it was (2026-12-09): a restart
-                # that handed its book to the relaunch (every deploy), or a
-                # stop that cancelled it
-                self.alerter.alert("shutdown",
-                                   f"bot stopped (run {RUN_ID}); resting orders "
-                                   + (f"handed over to the relaunch "
-                                      f"({self._handoff_kept} kept)"
-                                      if self._handoff_keep else
-                                      'cancelled' if self.live
-                                      else 'were simulated'),
-                                   key="shutdown",
-                                   subject=(f"restart, {self._handoff_kept:,} resting "
-                                            f"orders handed to the relaunch"
-                                            if self._handoff_keep else
-                                            "bot STOPPED, its resting orders cancelled"
-                                            if self.live else
-                                            "bot stopped (simulated orders)"))
+                self._shutdown_alert()
         log("=== done ===")
+
+    def _shutdown_alert(self) -> None:
+        """The stop's alert. The subject says which stop it was (2026-12-09): a
+        restart that handed its book to the relaunch (every deploy), or a stop
+        that cancelled it. NO RESTART EMAIL (2026-12-11): the handoff restart
+        logs its line only, unless IMM_RESTART_EMAIL=1."""
+        self.alerter.alert("shutdown",
+                           f"bot stopped (run {RUN_ID}); resting orders "
+                           + (f"handed over to the relaunch "
+                              f"({self._handoff_kept} kept)"
+                              if self._handoff_keep else
+                              'cancelled' if self.live
+                              else 'were simulated'),
+                           key="shutdown",
+                           urgent=bool(RESTART_EMAIL or not self._handoff_keep),
+                           subject=(f"restart, {self._handoff_kept:,} resting "
+                                    f"orders handed to the relaunch"
+                                    if self._handoff_keep else
+                                    "bot STOPPED, its resting orders cancelled"
+                                    if self.live else
+                                    "bot stopped (simulated orders)"))
 
     # ---- --status: selection preview (read-only) -----------------------------
 
