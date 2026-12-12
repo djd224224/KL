@@ -38,7 +38,7 @@ import sys
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import requests
 
@@ -589,6 +589,8 @@ def enroll_new_series(client, dry: bool, dash_get=None,
             cursor = resp.get("next_cursor")
             if not cursor:
                 break
+    LAST_PAYING.clear()
+    LAST_PAYING.update(paying)                # THE ROW CHECK reads every paying event
     # THE INFO-RISK GATE (Jack 2026-12-03, P1: incentive_mm, search INFO-RISK
     # GATE): every programmed series' verdict -- one person or office decides
     # it, when it chooses, or not -- read when due (a new series this run, a
@@ -1194,6 +1196,49 @@ def graduate_auto_entry(fam: str, sample: str, se: dict) -> dict:
 
 
 ELECTION_ENROLL_WHY = "Kalshi Elections category -> election family"
+# THE ROW CHECK (Jack 2026-12-12: "Yes, fix it", after this email asked six days
+# running for a KXJEFFRIESDEFECT voting day whose row had been on file since
+# 11/09): an enrolled election series is named in the ACTION list only for its
+# events with no voting-day row the bot quotes to -- incentive_mm.
+# election_cutoff_utc reads None for them (the code table, the hot-reloaded
+# election_dates_extra.json imm_rows.py writes, or a term-end row). A series
+# whose every paying event has its row is an info line. The events are every
+# paying market's (LAST_PAYING, the enroll pass's own read), else the sample's.
+# IMM_OVERRIDES_ELECTION_ROW_CHECK=0 names every enrolled election series, as before.
+ELECTION_ROW_CHECK = os.environ.get("IMM_OVERRIDES_ELECTION_ROW_CHECK", "1") != "0"
+LAST_PAYING: Dict[str, List[str]] = {}      # series -> its paying market tickers
+
+
+def election_events_without_row(tickers: Iterable[str]) -> List[str]:
+    """The events of `tickers` (market tickers: EVENT-SUFFIX) that have no
+    voting day the bot would quote to, sorted: incentive_mm.election_cutoff_utc
+    is None for them, so the bot stands them down."""
+    imm.load_election_dates_extra()          # the rows as imm_rows.py left them
+    evs = sorted({t.rsplit("-", 1)[0] for t in tickers if t and "-" in t})
+    return [ev for ev in evs if imm.election_cutoff_utc(ev) is None]
+
+
+def election_asks(elec_all, paying=None, check=None):
+    """[(series, sample)] -> (asks, dated): `asks` [(series, sample, n
+    undated, n events)] for the series with an event lacking a voting day
+    (the sample is one of those events' markets), `dated` the series whose
+    every event has one (THE ROW CHECK; `check` False = every series asks)."""
+    paying = LAST_PAYING if paying is None else paying
+    check = ELECTION_ROW_CHECK if check is None else check
+    asks, dated = [], []
+    for s, sample in elec_all:
+        tickers = list(paying.get(s) or []) or [sample]
+        n_ev = len({t.rsplit("-", 1)[0] for t in tickers if t and "-" in t})
+        if not check:
+            asks.append((s, sample, n_ev, n_ev))
+            continue
+        undated = election_events_without_row(tickers)
+        if not undated:
+            dated.append(s)
+            continue
+        first = next((t for t in tickers if t.rsplit("-", 1)[0] == undated[0]), sample)
+        asks.append((s, first, len(undated), n_ev))
+    return asks, dated
 ELECTION_LISTED_ENROLL_WHY = ("Kalshi Elections category -> election family "
                               "(on a wave list, not yet a member)")
 
@@ -2813,14 +2858,19 @@ def main(argv=None) -> int:
     if enrolled:
         for s, why, sample in enrolled:
             inf.append(f"series enrolled: {s}  [{why}]  e.g. {sample}")
-    elec = [(s, sample) for s, why, sample in enrolled if why == ELECTION_ENROLL_WHY]
+    elec_asks, elec_dated = election_asks(
+        [(s, sample) for s, why, sample in enrolled if why == ELECTION_ENROLL_WHY])
+    elec = [(s, sample) for s, sample, _n, _m in elec_asks]
+    for s in elec_dated:
+        inf.append(f"election series {s}: every paying event has its voting-day row "
+                   f"(nothing to add)")
     if elec:
-        act.append("ELECTION series enrolled by Kalshi category -- each "
-                   "STANDS DOWN until it has a verified voting-day row in "
-                   "incentive_mm._ELECTION_DATES_DEFAULT (verify the date "
+        act.append("ELECTION series enrolled by Kalshi category -- an event STANDS "
+                   "DOWN until it has a verified voting-day row (python imm_rows.py "
+                   "election add EVENT DATE --source A --source B; verify the date "
                    "yourself; Kalshi's ticker dates are not trusted):")
-        for s, sample in elec:
-            act.append(f"  {s}  e.g. {sample}")
+        for s, sample, n_un, n_ev in elec_asks:
+            act.append(f"  {s}  {n_un} of {n_ev} event(s) with no row, e.g. {sample}")
         act.append("")
     # `review` (unclassified/blocked series, 242 as of 8/15) is deliberately
     # NOT in the email at all (Jack 8/15): it is chronic, and any such series
