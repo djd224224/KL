@@ -137,6 +137,59 @@ RESTART_HOLD_PATH = os.path.join(STATUS_DIR, RESTART_HOLD_FILE)
 # 2026-08-05 crash shape and alerts at once. 0 turns the grace off.
 RESTART_GRACE_MIN = float(os.environ.get("IMM_HEALTH_RESTART_GRACE_MIN", "3"))
 
+# THE PROCESS READ IS CONFIRMED (Jack 2026-12-12: "fix the false DOWN alert too").
+# 12/12 04:37:11Z "DOWN -- PROCESS GONE -- pid=NONE task=Running heartbeat=3.4m",
+# then "OK -- alive" at 04:40:17Z, and the bot never stopped: it logged every
+# minute 04:34-04:40Z and placed orders at 04:37:00Z. One Get-CimInstance read came
+# back empty on a busy box while a slow cycle had aged the heartbeat just past the
+# restart grace above, and one empty read was taken as death -- the 08/05 status
+# read's mistake (READ_TRIES) made on the process list. Now a missing pid is read
+# again (PID_TRIES reads, PID_RETRY_SECS apart), and one still missing is checked
+# against the bot's own log: a line python wrote itself ("<time>Z [IMM] ...", the
+# cmd redirect of its output) in the last LOG_ALIVE_SECS means it is running, the
+# probe reads "alive" and says so. A python that died stops writing, so a real
+# crash still pages, at the next probe (~3 min) at the latest.
+# IMM_HEALTH_PID_TRIES=1 skips the re-read; IMM_HEALTH_LOG_ALIVE_SECS=0 the log check.
+PID_TRIES = max(1, int(os.environ.get("IMM_HEALTH_PID_TRIES", "2")))
+PID_RETRY_SECS = float(os.environ.get("IMM_HEALTH_PID_RETRY_SECS", "5"))
+LOG_ALIVE_SECS = float(os.environ.get("IMM_HEALTH_LOG_ALIVE_SECS", "90"))
+LOG_ALIVE_TAIL_BYTES = 1 << 20
+_LOG_ALIVE_RE = re.compile(rb"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})Z \[IMM\]", re.M)
+
+
+def bot_log_age_secs(now_ts=None):
+    """Seconds since python last wrote a line of its own ("<time>Z [IMM] ...") to
+    the bot's newest log in STATUS_DIR, read from the log's last MiB; None when
+    there is no log, no such line there, or the read fails."""
+    try:
+        logs = _bot_logs(STATUS_DIR)
+        if not logs:
+            return None
+        size = os.path.getsize(logs[-1])
+        with open(logs[-1], "rb") as f:
+            f.seek(max(0, size - LOG_ALIVE_TAIL_BYTES))
+            stamps = _LOG_ALIVE_RE.findall(f.read())
+        if not stamps:
+            return None
+        last = datetime.strptime(stamps[-1].decode("ascii"), "%Y-%m-%d %H:%M:%S") \
+            .replace(tzinfo=timezone.utc).timestamp()
+        return (time.time() if now_ts is None else now_ts) - last
+    except Exception:                                # noqa: BLE001  a check, never a crash
+        return None
+
+
+def read_pid() -> str:
+    """The bot's python pid, re-read up to PID_TRIES times when a read comes
+    back empty (THE PROCESS READ IS CONFIRMED); '' when every read was empty."""
+    pid = ""
+    for attempt in range(PID_TRIES):
+        pid = _ps(pid_query(INSTANCE))
+        if pid:
+            break
+        if attempt < PID_TRIES - 1:
+            time.sleep(PID_RETRY_SECS)
+    return pid
+
 
 def restart_in_progress(now_ts=None) -> bool:
     """A planned restart's hold, request or handoff file, fresh enough to
@@ -224,7 +277,7 @@ def pid_query(instance: str) -> str:
 
 def probe():
     """(ok, headline, detail) — read-only."""
-    pid = _ps(pid_query(INSTANCE))
+    pid = read_pid()
     state = _ps(f"(Get-ScheduledTask -TaskName '{TASK}').State")
     # RETRY, don't cry wolf. The bot rewrites this file every ~11s via
     # os.replace(), and on Windows a reader landing inside that swap gets
@@ -270,6 +323,11 @@ def probe():
         if g:
             return True, "starting", base + g
     if not pid:
+        log_age = bot_log_age_secs() if LOG_ALIVE_SECS > 0 else None
+        if log_age is not None and log_age <= LOG_ALIVE_SECS:
+            # THE PROCESS READ IS CONFIRMED: python is writing its log
+            return True, "alive", base + (f" (process list read empty {PID_TRIES}x; "
+                                          f"the bot logged {max(0.0, log_age):.0f}s ago)")
         return False, "PROCESS GONE", base
     if state != "Running":
         return False, f"task {state}", base + " (launcher exited)"
