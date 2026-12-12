@@ -242,7 +242,7 @@ CORR_KINDS: Dict[str, Tuple[float, float]] = {
     # the bot's live fairs, which the daemon does not read -- its own stand-in stress moves
     # each member CORR_UND_FALLBACK_C cents (the bot's no-read fallback); the bot's fresh
     # corr_groups.json carries the real one
-    "und": (2.0, 3000.0)}
+    "und": (2.0, 5000.0)}
 CORR_GROUP_CAPS: Dict[str, float] = {}
 CORR_UND_FALLBACK_C = 20.0
 # the bot's FX_EVENT_SERIES default and its crypto *EVENT pattern (_CRYPTO_ASSETS)

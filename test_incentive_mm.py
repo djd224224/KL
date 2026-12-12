@@ -27218,8 +27218,9 @@ class TestCorrGroups(unittest.TestCase):
 
     # ONE UNDERLYING (Jack 2026-12-12: "build A at $3k", after "is there global risk
     # protection that doesnt allow too much exposure in one direction on any crypto coin,
-    # fx, metal"): every "above K" strike of a coin's / an FX pair's / a metal's / the
-    # S&P's *EVENT ladder, all events and dates, is one group; 2 daily sigmas, $3,000.
+    # fx, metal"; then "set it at $5k"): every "above K" strike of a coin's / an FX pair's /
+    # a metal's / the S&P's *EVENT ladder, all events and dates, is one group; 2 daily
+    # sigmas, $5,000.
     BTC = "KXBTCEVENT-18DEC260330-T4700000"
 
     @staticmethod
@@ -27228,7 +27229,7 @@ class TestCorrGroups(unittest.TestCase):
 
     def test_underlying_membership(self):
         g = imm.corr_groups
-        self.assertEqual(imm.CORR_KINDS["und"], (2.0, 3000.0))
+        self.assertEqual(imm.CORR_KINDS["und"], (2.0, 5000.0))
         for t, k in ((self.BTC, "und:BTC"), ("KXBTCEVENT-04FEB270915-T4750000", "und:BTC"),
                      ("KXETHEVENT-18NOV261430-T200000", "und:ETH"),
                      ("KXHYPEEVENT-04FEB270915-T6700", "und:HYPE"),
@@ -27280,13 +27281,13 @@ class TestCorrGroups(unittest.TestCase):
         mv = 100 * (self._n(2.0 / math.sqrt(6.0)) - 0.5)
         with mock.patch.dict(imm._crypto_event_state, {"snap": snap}), \
                 mock.patch.object(imm, "CORR_GROUP_CAPS", {}):
-            # 12/12's book: short BTC, -$2,086 if it rises -> $914 of room for more asks
+            # 12/12's book: short BTC, -$2,086 if it rises -> $2,914 of room for more asks
             st = {"und:BTC": {"up": -2086.0, "down": 2400.0, "net": -8358.0, "n": 4}}
             b, s = imm.corr_side_rooms(other, 50.0, st)
-            self.assertAlmostEqual(s, 914.0 / (mv / 100.0), places=3)
-            self.assertAlmostEqual(b, (3000.0 + 2400.0) / (mv / 100.0), places=3)
+            self.assertAlmostEqual(s, 2914.0 / (mv / 100.0), places=3)
+            self.assertAlmostEqual(b, (5000.0 + 2400.0) / (mv / 100.0), places=3)
             # at the cap: asks rest nothing anywhere on BTC; bids (they close the short) go on
-            st = {"und:BTC": {"up": -3100.0, "down": 3500.0, "net": -9000.0, "n": 5}}
+            st = {"und:BTC": {"up": -5100.0, "down": 3500.0, "net": -12000.0, "n": 5}}
             b, s = imm.corr_side_rooms(other, 50.0, st)
             self.assertEqual(s, 0.0)
             self.assertGreater(b, 20000.0)
@@ -27294,9 +27295,9 @@ class TestCorrGroups(unittest.TestCase):
             self.assertEqual(imm.corr_dir_label("und:BTC", 1), "BTC up")
             self.assertEqual(imm.corr_dir_label("und:BTC", -1), "BTC down")
             self.assertEqual(imm.corr_shock_desc("und:BTC"), "2 daily sigmas")
-            # another coin's room is its own: ETH has no read here -> 20c, $3,000 / 20c a side
+            # another coin's room is its own: ETH has no read here -> 20c, $5,000 / 20c a side
             for r in imm.corr_side_rooms("KXETHEVENT-18DEC260330-T150000", 50.0, st):
-                self.assertAlmostEqual(r, 15000.0)
+                self.assertAlmostEqual(r, 25000.0)
         # IMM_CORR_UND_CAP=0 turns the kind off
         with mock.patch.dict(imm.CORR_KINDS, {"und": (2.0, 0.0)}):
             self.assertEqual(imm.corr_side_rooms(other, 50.0, st), (math.inf, math.inf))
@@ -27442,7 +27443,7 @@ class TestCorrGroups(unittest.TestCase):
             d = imm.corr_groups_desc()
         self.assertIn("ON", d)
         self.assertIn("person 100c $7,500", d)          # Jack 2026-12-04: 1.5x ($5k before)
-        self.assertIn("und 2 daily sigmas $3,000", d)   # Jack 2026-12-12: "build A at $3k"
+        self.assertIn("und 2 daily sigmas $5,000", d)   # Jack 2026-12-12: "set it at $5k"
         with mock.patch.object(imm, "CORR_GROUPS_MODE", "off"):
             self.assertIn("OFF", imm.corr_groups_desc())
 
@@ -27451,7 +27452,7 @@ class TestCorrGroups(unittest.TestCase):
         self.assertEqual(imm.CORR_KINDS, {"rain": (20.0, 1000.0), "snow": (20.0, 1000.0),
                                           "precip": (20.0, 2000.0),
                                           "party": (20.0, 5000.0), "person": (100.0, 7500.0),
-                                          "und": (2.0, 3000.0)})
+                                          "und": (2.0, 5000.0)})
         self.assertEqual(imm.CORR_UND_FALLBACK_C, 20.0)
 
 

@@ -4231,8 +4231,8 @@ def _event_cap_static(event_ticker: str) -> Tuple[float, bool]:
 #                    "exactly N" brackets left out), the party x CPI / S&P combos
 #   person:<YYYY>:<CODE>  one candidate's primaries, delegate counts, nomination
 #                    and presidency markets (+1)
-#   und:<NAME>       ONE UNDERLYING's strike ladder (Jack 2026-12-12: "build A at $3k",
-#                    after "is there global risk protection that doesnt allow too much
+#   und:<NAME>       ONE UNDERLYING's strike ladder (Jack 2026-12-12: "build A at $3k", then
+#                    "set it at $5k", after "is there global risk protection that doesnt allow too much
 #                    exposure in one direction on any crypto coin, fx, metal"): every
 #                    "above K" strike (T segment) of a crypto coin's *EVENT series
 #                    (_CRYPTO_EVENT_RE: und:BTC, und:ETH...) and of FX_EVENT_SERIES (six FX
@@ -4246,8 +4246,8 @@ def _event_cap_static(event_ticker: str) -> Tuple[float, bool]:
 #                    are no mark there: a thin wave book read EUR/USD 1.1075 at 89c on
 #                    12/03 while its fair was 0c (it settled NO). With no read for a strike
 #                    it moves CORR_UND_FALLBACK_C cents, clipped like the others. Replay
-#                    11/13-12/12 (35 wave fills, all Kalshi's): at $3,000 it never bound
-#                    and cut nothing ($0); at $1,000 it would have cost ~$105 net, at $500
+#                    11/13-12/12 (35 wave fills, all Kalshi's): at $3,000 or $5,000 it never
+#                    bound and cut nothing ($0); at $1,000 it would have cost ~$105 net, at $500
 #                    ~$297. It caps what is HELD, not what rests: 17 strikes each may still
 #                    add the room left (12/11's BTC sweep passed whole at $1,000+), the
 #                    sweep breaker and the $2,500 market cap stay the sweep's guard.
@@ -4291,9 +4291,9 @@ CORR_KINDS: Dict[str, Tuple[float, float]] = {
     for k, (s, c) in (("rain", (20.0, 1000.0)), ("snow", (20.0, 1000.0)),
                       ("precip", (20.0, 2000.0)),     # $1,000 until 2026-11-30 (Jack: "2000 correlated-group cap")
                       ("party", (20.0, 5000.0)), ("person", (100.0, 7500.0)),
-                      # und: the shock is 2 DAILY SIGMAS (not cents), $3,000 a side
-                      # (Jack 2026-12-12: "build A at $3k")
-                      ("und", (2.0, 3000.0)))}
+                      # und: the shock is 2 DAILY SIGMAS (not cents), $5,000 a side
+                      # (Jack 2026-12-12: "build A at $3k", then "set it at $5k")
+                      ("und", (2.0, 5000.0)))}
 # an underlying's strike with no live read moves this many cents (clipped at 0 / 100)
 CORR_UND_FALLBACK_C = _env_float("IMM_CORR_UND_FALLBACK_C", 20.0)
 
