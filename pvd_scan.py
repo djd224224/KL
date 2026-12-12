@@ -83,6 +83,10 @@ BUDGET = float(os.environ.get("PVD_SCAN_BUDGET", "60000"))
 # (pvd_waves.py scan_cmd) also passes its own budget and series: a market over BUDGET is
 # still taken while the wave's OWN live listings stay within OWN_BUDGET. 0 = off.
 OWN_BUDGET = float(os.environ.get("PVD_SCAN_OWN_BUDGET", "0") or 0)
+# NO SHARED SCAN BUDGET (Jack 2026-12-12: "why not just remove the 300k budget then", after "should i raise the 300k scan budget? what is its purpose since i have other budgets"):
+# a wave's scan (OWN_BUDGET > 0) takes a market only while its OWN live listings stay within
+# OWN_BUDGET; the shared BUDGET across every wave no longer admits one past it. BUDGET still caps
+# the election mode (no own budget), which is off (NO POST-VOTE QUOTING).
 OWN_SERIES = tuple(x.strip() for x in (os.environ.get("PVD_SCAN_OWN_SERIES") or "").split(",") if x.strip())
 NEW_SINCE = datetime.fromisoformat(os.environ.get("PVD_SCAN_NEW_SINCE", "2026-11-04T06:00:00+00:00"))
 # DRY-RUN what-if only: project every candidate over this many hours (a fresh
@@ -1053,9 +1057,8 @@ def _mult_sized(x: dict) -> bool:
 # 2 held over budget": "why 15 not quoting", then "yes fix both"): the email named the 13 denied, not
 # the 2 held. The pass writes the markets that cleared the bar but found no budget room -- best ROI
 # first, the next to list when room frees -- with the size each was judged at, and `more`: the
-# smallest raise of the wave's budget that lists them all. A raise moves both rules by the same $
-# (pvd_waves.py: the shared PVD_SCAN_BUDGET = the global + the wave's budget; the own = the wave's),
-# and a market fits under either: so all fit once the last of them fits under one, at the totals.
+# smallest raise of the wave's budget that lists them all: its own listings + theirs - its budget
+# (NO SHARED SCAN BUDGET, 2026-12-12; with no own budget, the same against BUDGET).
 def held_out(scored: list, taken: list, live_scan: float, live_own: float, now) -> tuple:
     """(the markets held over budget, best ROI first; the pass's budget numbers)."""
     took = {id(x) for x in taken}
@@ -1063,9 +1066,7 @@ def held_out(scored: list, taken: list, live_scan: float, live_own: float, now) 
     charged = sum(x["coll"] for x in taken if not (x["ext"] or x.get("held")))
     used, used_own = live_scan + charged, live_own + charged
     s = sum(x["coll"] for x in held)
-    more = used + s - BUDGET
-    if OWN_BUDGET > 0:
-        more = min(more, used_own + s - OWN_BUDGET)
+    more = (used_own + s - OWN_BUDGET) if OWN_BUDGET > 0 else (used + s - BUDGET)   # (NO SHARED SCAN BUDGET)
     recs = []
     for x in held:
         jb, ja = x.get("judged") or (0, 0)
@@ -1081,19 +1082,22 @@ def held_out(scored: list, taken: list, live_scan: float, live_own: float, now) 
 
 def pick_within_budget(scored: list, live_scan: float, live_own: float) -> tuple:
     """(taken, n taken on the wave's own budget). Best ROI first; an extended entry
-    (exposure already resting) is never charged. A market fits under the shared
-    BUDGET (every wave's live scan adds) or, failing that, under the wave's own
-    OWN_BUDGET (its own live adds only)."""
+    (exposure already resting) is never charged. A wave's market fits under its own
+    OWN_BUDGET (its own live adds only); with no own budget (the election mode), under
+    BUDGET (every scan add). NO SHARED SCAN BUDGET (2026-12-12): the shared BUDGET no
+    longer admits a wave's market past its own."""
     used, used_own, taken, n_own = live_scan, live_own, [], 0
     for x in scored:
         if x["ext"] or x.get("held"):
             # exposure already resting, or a held market listed for its unwind: not charged
             taken.append(x)
             continue
-        if used + x["coll"] > BUDGET:
-            if not (OWN_BUDGET > 0 and used_own + x["coll"] <= OWN_BUDGET):
+        if OWN_BUDGET > 0:
+            if used_own + x["coll"] > OWN_BUDGET:
                 continue
             n_own += 1
+        elif used + x["coll"] > BUDGET:
+            continue
         used += x["coll"]
         used_own += x["coll"]
         taken.append(x)

@@ -45,11 +45,20 @@ class PickWithinBudget(unittest.TestCase):
         taken, _n = ps.pick_within_budget([_x("A", 20_000)], 691_453.0, 40_000.0)
         self.assertEqual(taken, [])
 
-    def test_shared_room_still_applies_first(self):
+    def test_no_shared_budget_a_wave_stays_within_its_own(self):
+        # Jack 2026-12-12 "why not just remove the 300k budget then": room under every wave's
+        # shared total no longer lists a market past the wave's own budget (it did before)
         ps.BUDGET, ps.OWN_BUDGET = 350_000.0, 50_000.0
-        taken, n_own = ps.pick_within_budget([_x("A", 80_000)], 100_000.0, 0.0)
-        self.assertEqual([x["t"] for x in taken], ["A"])        # under the shared rule, over its own
-        self.assertEqual(n_own, 0)
+        taken, n_own = ps.pick_within_budget([_x("A", 80_000), _x("B", 30_000)], 100_000.0, 0.0)
+        self.assertEqual([x["t"] for x in taken], ["B"])
+        self.assertEqual(n_own, 1)
+
+    def test_held_out_counts_the_raise_on_the_own_budget(self):
+        ps.BUDGET, ps.OWN_BUDGET = 350_000.0, 50_000.0
+        now = datetime(2026, 12, 12, 13, 0, tzinfo=timezone.utc)
+        x = dict(_x("A", 80_000), judged=(100, 100), proj=1.0, start=now, end=now + timedelta(hours=5))
+        _recs, b = ps.held_out([x], [], 100_000.0, 10_000.0, now)
+        self.assertEqual(b["more"], 40_000)          # 10k own + 80k held - 50k (the shared rule said 0)
 
     def test_extended_entries_are_never_charged(self):
         ps.BUDGET, ps.OWN_BUDGET = 1.0, 0.0
