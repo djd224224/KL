@@ -36561,8 +36561,10 @@ class TestSweepBreaker(unittest.TestCase):
         self.cancelled = []
         self.bot.cancel_order = lambda oid, reason="": \
             self.cancelled.append((oid, reason)) or True
+        # BREAKER_KEEP_SIDE off: these test the pull as it was, both sides
+        # of the event; TestBreakerKeepSide tests the side it leaves up
         for name, v in (("WS_MODE", "shadow"), ("SWEEP_BREAKER", "dry"),
-                        ("SWEEP_HOLD_SECS", 300.0)):
+                        ("SWEEP_HOLD_SECS", 300.0), ("BREAKER_KEEP_SIDE", "off")):
             p = mock.patch.object(imm, name, v)
             p.start()
             self.addCleanup(p.stop)
@@ -36851,10 +36853,13 @@ class TestRestartGapReplay(unittest.TestCase):
         except OSError:
             pass
         self.addCleanup(_clean_persist)
+        # BREAKER_KEEP_SIDE off: a1 (the filled market's other side) being
+        # pulled is how these tests see the replay trip the breaker
         for name, v in (("SWEEP_BREAKER", "on"), ("SWEEP_HOLD_SECS", 600.0),
                         ("SWEEP_HOLDOUT", 0.0), ("RESTART_GAP_REPLAY", True),
                         ("RESTART_GAP_REPLAY_WS_WAIT_SECS", 0.0),
-                        ("RESTART_GAP_REPLAY_SUB_GRACE_SECS", 0.0)):
+                        ("RESTART_GAP_REPLAY_SUB_GRACE_SECS", 0.0),
+                        ("BREAKER_KEEP_SIDE", "off")):
             p = mock.patch.object(imm, name, v)
             p.start()
             self.addCleanup(p.stop)
@@ -48846,7 +48851,10 @@ class TestTapeTrigger(unittest.TestCase):
                         ("SWEEP_ESCALATE", "off"), ("SWEEP_GROUP", "off"),
                         ("TAPE_TRIGGER", "dry"), ("TAPE_MIN_CT", 25.0),
                         ("TAPE_MIN_LEVELS", 2), ("TAPE_BIG_CT", 100.0),
-                        ("TAPE_BURST_GAP_SECS", 1.0), ("TAPE_LOG_MIN_CT", 10.0)):
+                        ("TAPE_BURST_GAP_SECS", 1.0), ("TAPE_LOG_MIN_CT", 10.0),
+                        # the pull as it was, both sides of the event
+                        # (TestBreakerKeepSide tests the side it leaves up)
+                        ("BREAKER_KEEP_SIDE", "off")):
             p = mock.patch.object(imm, name, v)
             p.start()
             self.addCleanup(p.stop)
@@ -63645,3 +63653,266 @@ class TestOrderGroups(unittest.TestCase):
             bot._og_housekeep(100.0)
         self.assertEqual(bot._og_dead, {})
         self.assertEqual(bot._og_st["delete_failed"], 1)
+
+
+class TestBreakerKeepSide(unittest.TestCase):
+    """THE HIT SIDE ONLY (BREAKER_KEEP_SIDE, Jack 2026-12-12: "Yes, build
+    it"): a live trip of the sweep breaker or the tape trigger leaves the hit
+    market's other side up, and the tape trigger, in an event Kalshi does not
+    mark mutually exclusive, that side of every market; a kept side the flow
+    then takes is pulled at once."""
+    E = "KXEVT-26DEC12"
+    A, B, S = E + "-A", E + "-B", E + "-S"          # S: a sibling we don't quote
+    C = "KXOTHER-26DEC12-C"
+
+    def setUp(self):
+        _clean_persist()
+        imm._risk_group_memo.clear()
+        self.addCleanup(imm._risk_group_memo.clear)
+        self.bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        self.feed = _FakeFeed()
+        self.tape = _FakeFeed()
+        self.bot._ws = self.feed
+        self.bot._tape = self.tape
+        self.bot._event_excl = {}
+        self.now = time.time()
+        self.recs = []
+        self.bot._sink = lambda name, rec: self.recs.append((name, dict(rec)))
+        self.cancelled = []
+        self.bot.cancel_order = lambda oid, reason="": \
+            self.cancelled.append((oid, reason)) or True
+        for name, v in (("WS_MODE", "shadow"), ("SWEEP_BREAKER", "on"),
+                        ("SWEEP_HOLD_SECS", 600.0), ("SWEEP_HOLDOUT", 0.0),
+                        ("SWEEP_ESCALATE", "off"), ("SWEEP_GROUP", "off"),
+                        ("TAPE_TRIGGER", "on"), ("TAPE_MIN_CT", 25.0),
+                        ("TAPE_MIN_LEVELS", 2), ("TAPE_BIG_CT", 100.0),
+                        ("TAPE_BURST_GAP_SECS", 1.0), ("TAPE_LOG_MIN_CT", 10.0),
+                        ("BREAKER_KEEP_SIDE", "on")):
+            p = mock.patch.object(imm, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+        def o(oid, side, px, rem):
+            return {"order_id": oid, "side": side, "px": px, "rem": rem,
+                    "placed": self.now - 100.0, "pad": False}
+        self.bot._resting_view = {
+            self.A: [o("o1", "bid", 40.0, 20.0), o("o2", "ask", 45.0, 20.0),
+                     o("o6", "ask", 47.0, 10.0)],
+            self.B: [o("o3", "bid", 30.0, 10.0), o("o5", "ask", 35.0, 10.0)],
+            self.C: [o("o4", "bid", 50.0, 20.0)]}
+        self.bot._last_panel = {t: {"est_frac": 0.1, "pool_per_day": 20.0}
+                                for t in (self.A, self.B, self.C)}
+        self.n = 0
+
+    def _flag(self, x):
+        self.bot._event_excl = {self.E: {"x": x, "at": self.now}}
+
+    def _fill(self, oid, n, ticker, dt=0.0):
+        self.feed.events = [("fill", {
+            "order_id": oid, "market_ticker": ticker, "count_fp": f"{n:.2f}",
+            "is_taker": False, "ts_ms": int((self.now + dt) * 1000),
+            "trade_id": "t-" + oid + f"-{dt}"})]
+        self.bot._ws_process_events(self.now + dt)
+
+    def _print(self, t, side, px, n, dt=0.0):
+        """One public print: the taker bought `side` ("yes" hits our asks,
+        "no" our bids) for `n` contracts at YES `px` cents."""
+        self.n += 1
+        self.tape.events = [("trade", {
+            "trade_id": f"pt{self.n}", "market_ticker": t,
+            "yes_price_dollars": f"{px / 100:.4f}",
+            "no_price_dollars": f"{(100 - px) / 100:.4f}",
+            "count_fp": f"{n:.2f}", "taker_side": side,
+            "is_block_trade": False, "ts_ms": int((self.now + dt) * 1000)})]
+        self.bot._ws_process_events(self.now + dt)
+
+    def _rows(self, sink, ev):
+        return [r for name, r in self.recs if name == sink and r["ev"] == ev]
+
+    def _pulled(self):
+        return sorted(oid for oid, _r in self.cancelled)
+
+    def test_two_trips_leave_up_only_what_both_leave_up(self):
+        m = imm.breaker_keep_merge
+        a = {"side": "ask", "tickers": frozenset({"A"})}
+        every_ask = {"side": "ask", "tickers": None}
+        bid = {"side": "bid", "tickers": frozenset({"A"})}
+        self.assertEqual(m(None, a, False), a)                  # a fresh hold
+        self.assertEqual(m(bid, a, False), a)                   # the old one ran out
+        self.assertIsNone(m(None, a, True))                     # held, nothing up
+        self.assertIsNone(m(a, None, True))
+        self.assertIsNone(m(bid, a, True))                      # both sides hit
+        self.assertEqual(m(every_ask, a, True), a)
+        self.assertEqual(m(a, every_ask, True), a)
+        self.assertEqual(m(every_ask, every_ask, True), every_ask)
+        self.assertIsNone(m(a, {"side": "ask", "tickers": frozenset({"B"})}, True))
+        self.assertTrue(imm.breaker_keep_has(every_ask, "Z", "ask"))
+        self.assertFalse(imm.breaker_keep_has(a, "B", "ask"))
+        self.assertFalse(imm.breaker_keep_has(a, "A", "bid"))
+        self.assertFalse(imm.breaker_keep_has(None, "A", "ask"))
+        for spec in (a, every_ask, None):
+            self.assertEqual(imm.breaker_keep_parse(imm.breaker_keep_desc(spec)), spec)
+        self.assertIsNone(imm.breaker_keep_parse({"side": "x", "markets": "all"}))
+        self.assertIsNone(imm.breaker_keep_parse("junk"))
+
+    def test_a_sweep_leaves_the_filled_markets_other_side_up(self):
+        self._fill("o1", 20, self.A)                    # A's bid filled out
+        self.assertEqual(self._pulled(), ["o3", "o5"])  # B, both sides; not A's asks
+        trip, = self._rows("ws_sweep", "trip")
+        self.assertEqual(trip["keep"], {"side": "ask", "markets": [self.A]})
+        self.assertEqual(sorted(k[1] for k in trip["kept"]), ["o2", "o6"])
+        self.assertEqual(sorted(p[1] for p in trip["pull"]), ["o3", "o5"])
+        t10 = self.now + 10
+        self.assertFalse(self.bot.sweep_held(self.E, t10, self.A, "ask"))
+        self.assertTrue(self.bot.sweep_held(self.E, t10, self.A, "bid"))
+        self.assertTrue(self.bot.sweep_held(self.E, t10, self.B, "ask"))
+        self.assertTrue(self.bot.sweep_held(self.E, t10))        # the event is held
+        self.assertFalse(self.bot.sweep_held(self.E, self.now + 601, self.A, "bid"))
+        self.assertIn("its ask side stays up", self.bot.hold_reason(self.A, t10))
+        self.assertNotIn("stays up", self.bot.hold_reason(self.B, t10))
+        self.assertEqual((self.bot._keep_st["keeps"], self.bot._keep_st["kept_orders"]),
+                         (1, 2))
+
+    def test_off_pulls_both_sides_as_before(self):
+        with mock.patch.object(imm, "BREAKER_KEEP_SIDE", "off"):
+            self._fill("o1", 20, self.A)
+            self.assertTrue(self.bot.sweep_held(self.E, self.now + 10, self.A, "ask"))
+        self.assertEqual(self._pulled(), ["o2", "o3", "o5", "o6"])
+        trip, = self._rows("ws_sweep", "trip")
+        self.assertNotIn("keep", trip)
+
+    def test_a_full_fill_on_the_kept_side_pulls_the_rest_of_it(self):
+        self._fill("o1", 20, self.A)
+        self.cancelled.clear()
+        self._fill("o2", 20, self.A, dt=30.0)           # the kept ask filled out
+        self.assertEqual(self._pulled(), ["o6"])
+        taken, = self._rows("ws_sweep", "keep_taken")
+        self.assertEqual((taken["ticker"], taken["hits"], taken["keep"],
+                          taken["was"]["side"]), (self.A, "ask", None, "ask"))
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 40, self.A, "ask"))
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 620, self.A, "ask"))
+        self.assertEqual(len(self._rows("ws_sweep", "trip")), 1)    # no second trip
+        self.assertEqual(self.bot._keep_st["taken"], 1)
+
+    def test_tape_in_an_event_not_exclusive_pulls_the_hit_side_everywhere(self):
+        self._flag(False)
+        self._print(self.S, "no", 40, 120)              # a YES seller: our bids
+        trip, = self._rows("ws_tape", "trip")
+        self.assertEqual((trip["mode"], trip["hits"], trip["keep"]),
+                         ("on", "bid", {"side": "ask", "markets": "all"}))
+        self.assertEqual(self._pulled(), ["o1", "o3"])
+        self.assertEqual(sorted(k[1] for k in trip["kept"]), ["o2", "o5", "o6"])
+        self.assertFalse(self.bot.sweep_held(self.E, self.now + 5, self.B, "ask"))
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 5, self.B, "bid"))
+
+    def _hit_market_only(self):
+        self._print(self.A, "yes", 45, 120)             # a YES buyer on A: asks
+        trip, = self._rows("ws_tape", "trip")
+        self.assertEqual(trip["keep"], {"side": "bid", "markets": [self.A]})
+        self.assertEqual(self._pulled(), ["o2", "o3", "o5", "o6"])
+        self.assertFalse(self.bot.sweep_held(self.E, self.now + 5, self.A, "bid"))
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 5, self.B, "bid"))
+
+    def test_tape_in_an_exclusive_event_keeps_the_hit_market_only(self):
+        self._flag(True)
+        self._hit_market_only()
+
+    def test_tape_in_an_unread_event_keeps_the_hit_market_only(self):
+        self._hit_market_only()
+
+    def test_a_linked_groups_hold_keeps_the_hit_market_only(self):
+        self._flag(False)
+        kp = self.bot._breaker_keep_new("group:KXEVT,KXTWIN", self.E, self.A, "bid", True)
+        self.assertEqual(kp, {"side": "ask", "tickers": frozenset({self.A})})
+        kp = self.bot._breaker_keep_new(self.E, self.E, self.A, "bid", True)
+        self.assertEqual(kp, {"side": "ask", "tickers": None})
+        self.assertIsNone(self.bot._breaker_keep_new(self.E, self.E, self.A, "", True))
+
+    def test_a_burst_on_the_kept_side_inside_a_sweep_hold_pulls_it(self):
+        self._fill("o1", 20, self.A)                    # keeps A's asks
+        self.cancelled.clear()
+        self._print(self.A, "yes", 45, 120, dt=20.0)    # a YES buyer takes A's asks
+        trip, = self._rows("ws_tape", "trip")
+        self.assertEqual(trip["mode"], "held")
+        taken, = self._rows("ws_tape", "keep_taken")
+        self.assertEqual(taken["keep"], None)
+        self.assertEqual(self._pulled(), ["o2", "o6"])
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 30, self.A, "ask"))
+
+    def test_a_burst_on_the_pulled_side_leaves_the_kept_side_not_exclusive(self):
+        # a YES seller on B pushes A the same way: A's asks stay up
+        self._flag(False)
+        self._fill("o1", 20, self.A)
+        self.cancelled.clear()
+        self._print(self.B, "no", 30, 120, dt=20.0)
+        self.assertEqual((self._pulled(), self._rows("ws_tape", "keep_taken")), ([], []))
+        self.assertFalse(self.bot.sweep_held(self.E, self.now + 30, self.A, "ask"))
+
+    def test_a_burst_on_another_market_takes_the_kept_side_exclusive(self):
+        # selling B's YES is buying A's: A's asks go
+        self._flag(True)
+        self._fill("o1", 20, self.A)
+        self.cancelled.clear()
+        self._print(self.B, "no", 30, 120, dt=20.0)
+        self.assertEqual(self._pulled(), ["o2", "o6"])
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 30, self.A, "ask"))
+
+    def test_the_cycle_cancels_held_orders_first_and_kept_ones_after(self):
+        self._fill("o1", 20, self.A)
+        for oid, t, sd in (("o2", self.A, "ask"), ("o3", self.B, "bid"),
+                           ("o4", self.C, "bid")):
+            self.bot.state.ledger[oid] = {"order_id": oid, "ticker": t, "book_side": sd}
+        self.assertEqual(self.bot._held_first(["o2", "o4", "o3"], self.now + 5),
+                         ["o3", "o2", "o4"])
+
+    def test_a_kept_side_survives_a_restart_with_its_hold(self):
+        self._fill("o1", 20, self.A)
+        saved = json.loads(json.dumps(self.bot._guard_holds_payload()))
+        self.assertEqual(saved["sweep_keep"],
+                         {self.E: {"side": "ask", "markets": [self.A]}})
+        bot2 = IncentiveMarketMaker(client=FakeClient(), live=False)
+        bot2._restore_guard_holds(saved)
+        self.assertFalse(bot2.sweep_held(self.E, self.now + 10, self.A, "ask"))
+        self.assertTrue(bot2.sweep_held(self.E, self.now + 10, self.A, "bid"))
+
+    def test_the_flag_is_read_once_per_event_and_kept_on_disk(self):
+        d = self.enterContext(tempfile.TemporaryDirectory())
+        path = os.path.join(d, "event_exclusive.json")
+        self.enterContext(mock.patch.object(imm, "event_excl_path", lambda: path))
+        reads = []
+
+        def get(p, params=None):
+            reads.append(p)
+            if p == f"/events/{self.E}":
+                return {"event": {"event_ticker": self.E, "mutually_exclusive": True}}
+            if p == "/events/KXOTHER-26DEC12":
+                return {"event": {"event_ticker": "KXOTHER-26DEC12"}}   # no field
+            raise RuntimeError("404")
+        self.bot.client.get = get
+        for oid, t in (("o1", self.A), ("o4", self.C), ("o9", "KXGONE-1-X")):
+            self.bot.state.ledger[oid] = {"order_id": oid, "ticker": t}
+        self.bot._refresh_event_excl(self.now)
+        self.assertEqual(sorted(reads), [f"/events/{self.E}", "/events/KXGONE-1",
+                                         "/events/KXOTHER-26DEC12"])
+        self.assertIs(self.bot._event_exclusive(self.E), True)
+        self.assertIsNone(self.bot._event_exclusive("KXOTHER-26DEC12"))   # unread
+        self.assertEqual(set(imm.load_event_excl(path)), {self.E})
+        self.assertEqual((self.bot._keep_st["excl_reads"], self.bot._keep_st["excl_failed"]),
+                         (2, 1))
+        reads.clear()
+        self.bot._refresh_event_excl(self.now + 60)     # read once; failures wait 6 h
+        self.assertEqual(reads, [])
+        self.bot._refresh_event_excl(self.now + imm.EVENT_EXCL_RETRY_SECS + 1)
+        self.assertEqual(sorted(reads), ["/events/KXGONE-1", "/events/KXOTHER-26DEC12"])
+        bot2 = IncentiveMarketMaker(client=FakeClient(), live=False)
+        self.assertIs(bot2._event_exclusive(self.E), True)    # loaded at start
+        with mock.patch.object(imm, "EVENT_EXCL_READS", 1):
+            reads.clear()
+            self.bot._event_excl_retry.clear()
+            self.bot._refresh_event_excl(self.now + 2 * imm.EVENT_EXCL_RETRY_SECS)
+            self.assertEqual(len(reads), 1)
+        with mock.patch.object(imm, "BREAKER_KEEP_SIDE", "off"):
+            reads.clear()
+            self.bot._event_excl_retry.clear()
+            self.bot._refresh_event_excl(self.now + 3 * imm.EVENT_EXCL_RETRY_SECS)
+            self.assertEqual(reads, [])
