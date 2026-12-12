@@ -46977,6 +46977,46 @@ class TestAlertSubjects(unittest.TestCase):
         self.assertEqual(len(sent), 1)
 
 
+class TestNoRestartEmail(unittest.TestCase):
+    """NO RESTART EMAIL (Jack 2026-12-11, of "IMM shutdown alert: restart, 5,582
+    resting orders handed to the relaunch": "why so many emails?" ... "Yes, build
+    both"): 8 on 12/11 ET, one per landing of bot code. A handoff restart logs its
+    line and emails nothing; a stop that cancels the book still emails."""
+
+    def setUp(self):
+        _clean_persist()
+        self.bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        a = imm.Alerter("IMM", live=True)
+        a.enabled = True
+        self.sent = []
+        a.send_message = lambda body, subject="", html=None: self.sent.append(subject) or True
+        self.bot.alerter = a
+
+    def _stop(self, keep, kept=0, live=True):
+        self.bot._handoff_keep, self.bot._handoff_kept, self.bot.live = keep, kept, live
+        with mock.patch.object(imm, "log") as lg:
+            self.bot._shutdown_alert()
+        return [c[0][0] for c in lg.call_args_list]
+
+    def test_a_handoff_restart_logs_and_emails_nothing(self):
+        lines = self._stop(True, 5582)
+        self.assertEqual(self.sent, [])
+        self.assertTrue(any("ALERT [shutdown]" in s and "handed over to the relaunch (5582 kept)" in s
+                            for s in lines), lines)
+        self.assertEqual(self.bot.alerter.today[-1][0], "shutdown")    # the daily summary keeps it
+
+    def test_a_stop_that_cancels_the_book_still_emails(self):
+        self._stop(False)
+        self.assertEqual(self.sent, ["IMM shutdown alert: bot STOPPED, its resting orders cancelled"])
+
+    def test_the_knob_emails_a_restart_again(self):
+        self.assertEqual(imm.RESTART_EMAIL, 0)
+        with mock.patch.object(imm, "RESTART_EMAIL", 1):
+            self._stop(True, 4555)
+        self.assertEqual(self.sent, ["IMM shutdown alert: restart, 4,555 resting orders handed to "
+                                     "the relaunch"])
+
+
 class TestRateLimitWatch(unittest.TestCase):
     """Jack 2026-10-17: "Raise to 24/s ... Email alert me if rate limit
     rejections occur" -- any 429 rejection, ours or the crypto bots', sends an
