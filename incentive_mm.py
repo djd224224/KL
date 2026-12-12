@@ -4231,6 +4231,26 @@ def _event_cap_static(event_ticker: str) -> Tuple[float, bool]:
 #                    "exactly N" brackets left out), the party x CPI / S&P combos
 #   person:<YYYY>:<CODE>  one candidate's primaries, delegate counts, nomination
 #                    and presidency markets (+1)
+#   und:<NAME>       ONE UNDERLYING's strike ladder (Jack 2026-12-12: "build A at $3k",
+#                    after "is there global risk protection that doesnt allow too much
+#                    exposure in one direction on any crypto coin, fx, metal"): every
+#                    "above K" strike (T segment) of a crypto coin's *EVENT series
+#                    (_CRYPTO_EVENT_RE: und:BTC, und:ETH...) and of FX_EVENT_SERIES (six FX
+#                    pairs, gold / silver / copper, the S&P 500: und:EURUSD, und:GOLD,
+#                    und:INX), every event and date of it (+1: YES rides the price up).
+#                    Its shock is in DAILY SIGMAS, not cents: each member moves what its
+#                    live fair says a CORR_KINDS["und"][0]-sigma day does to it --
+#                    |N(N^-1(p) +/- z) - p|, z = shock x one day's vol / the log sd to its
+#                    measurement (corr_und_move_c; the crypto event fair's p / sigma /
+#                    t_days, fx_event_fair's "risk" view, cut strikes included). Book mids
+#                    are no mark there: a thin wave book read EUR/USD 1.1075 at 89c on
+#                    12/03 while its fair was 0c (it settled NO). With no read for a strike
+#                    it moves CORR_UND_FALLBACK_C cents, clipped like the others. Replay
+#                    11/13-12/12 (35 wave fills, all Kalshi's): at $3,000 it never bound
+#                    and cut nothing ($0); at $1,000 it would have cost ~$105 net, at $500
+#                    ~$297. It caps what is HELD, not what rests: 17 strikes each may still
+#                    add the room left (12/11's BTC sweep passed whole at $1,000+), the
+#                    sweep breaker and the $2,500 market cap stay the sweep's guard.
 # Its STRESS is the bot's own book (self.pnl.pos, as the event cap counts it)
 # under the factor moving each way: every member moves the kind's shock
 # (CORR_KINDS, cents, clipped at 0 / 100 from its mark) in its sign's direction,
@@ -4270,7 +4290,12 @@ CORR_KINDS: Dict[str, Tuple[float, float]] = {
     k: (_env_float(f"IMM_CORR_{k.upper()}_SHOCK_C", s), _env_float(f"IMM_CORR_{k.upper()}_CAP", c))
     for k, (s, c) in (("rain", (20.0, 1000.0)), ("snow", (20.0, 1000.0)),
                       ("precip", (20.0, 2000.0)),     # $1,000 until 2026-11-30 (Jack: "2000 correlated-group cap")
-                      ("party", (20.0, 5000.0)), ("person", (100.0, 7500.0)))}
+                      ("party", (20.0, 5000.0)), ("person", (100.0, 7500.0)),
+                      # und: the shock is 2 DAILY SIGMAS (not cents), $3,000 a side
+                      # (Jack 2026-12-12: "build A at $3k")
+                      ("und", (2.0, 3000.0)))}
+# an underlying's strike with no live read moves this many cents (clipped at 0 / 100)
+CORR_UND_FALLBACK_C = _env_float("IMM_CORR_UND_FALLBACK_C", 20.0)
 
 
 def _parse_corr_group_caps(spec: str) -> Dict[str, float]:
@@ -4425,7 +4450,83 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
             return ()
         mo = _corr_wx_month(p[1])
         return ((f"snow:{mo}", 1),) if mo else ()
+    if corr_und_series(s):               # KXBTCEVENT-18DEC260330-T4700000: one underlying
+        if len(p) == 3 and p[2][:1] == "T" and len(p[2]) > 1:
+            return ((f"und:{s[2:-5]}", 1),)
+        return ()
     return ()
+
+
+def corr_und_series(series: str) -> bool:
+    """A series whose "above K" strikes form one underlying's group (und:<NAME>): a crypto
+    coin's *EVENT ladder or an FX / metals / S&P one (FX_EVENT_SERIES)."""
+    rx = globals().get("_CRYPTO_EVENT_RE")
+    return bool(series) and (series in globals().get("FX_EVENT_SERIES", ())
+                             or bool(rx is not None and rx.match(series)))
+
+
+def corr_und_view(ticker: str) -> Optional[Tuple[float, float, float]]:
+    """(p, sd, sig_d) for an underlying's strike from its live read: the fair's YES
+    probability, the log sd to its measurement and one day's vol; None with no read. The
+    crypto event fair's sigma x sqrt(t_days) (crypto_event_fair's own); fx_event_fair's
+    "risk" view, which cut strikes carry too."""
+    s = series_of(ticker)
+    rx = globals().get("_CRYPTO_EVENT_RE")
+    try:
+        if rx is not None and rx.match(s or ""):
+            snap = (globals().get("_crypto_event_state") or {}).get("snap") or {}
+            e = (snap.get("markets") or {}).get(ticker) or {}
+            if e.get("p") is None or not e.get("sigma"):
+                return None
+            sig = float(e["sigma"])
+            sd = sig * math.sqrt(max(float(e.get("t_days") or 0.0), 1.0 / 48.0))
+            return (float(e["p"]), sd, sig) if sig > 0 and sd > 0 else None
+        snap = (globals().get("_fx_event_state") or {}).get("snap") or {}
+        r = ((snap.get("markets") or {}).get(ticker) or {}).get("risk") or {}
+        if r.get("p") is None or not r.get("sd") or not r.get("sig_d"):
+            return None
+        return float(r["p"]), float(r["sd"]), float(r["sig_d"])
+    except (TypeError, ValueError):
+        return None
+
+
+_CORR_ND = None
+
+
+def corr_und_move_c(ticker: str, direction: int, shock_sd: float) -> Optional[float]:
+    """Cents an underlying's strike moves when its price moves `shock_sd` daily sigmas
+    `direction` (+1 up / -1 down), off its live fair (corr_und_view); None with no read."""
+    global _CORR_ND
+    v = corr_und_view(ticker)
+    if v is None:
+        return None
+    p, sd, sig = v
+    if _CORR_ND is None:
+        from statistics import NormalDist
+        _CORR_ND = NormalDist()
+    pc = min(max(p, 1e-6), 1.0 - 1e-6)
+    x = _CORR_ND.inv_cdf(pc)
+    z = shock_sd * sig / sd
+    return abs(_CORR_ND.cdf(x + (1 if direction > 0 else -1) * z) - pc) * 100.0
+
+
+def corr_member_move_c(key: str, ticker: str, sign: int, direction: int, mark_c: float) -> float:
+    """How many cents a member moves when its group's factor moves `direction`: the kind's
+    flat shock clipped at the ends (corr_move_c), or for an underlying (und) its live
+    fair's move under the sigma shock -- the flat fallback when it has no read."""
+    shock = corr_shock_c(key)
+    if corr_kind(key) == "und":
+        mv = corr_und_move_c(ticker, sign * direction, shock)
+        if mv is not None:
+            return mv
+        shock = CORR_UND_FALLBACK_C
+    return corr_move_c(sign, direction, mark_c, shock)
+
+
+def corr_shock_desc(key: str) -> str:
+    """A group's shock in words, for the logs: cents, or daily sigmas for an underlying."""
+    s = corr_shock_c(key)
+    return f"{s:g} daily sigmas" if corr_kind(key) == "und" else f"{s:g}c"
 
 
 def corr_kind(key: str) -> str:
@@ -4473,10 +4574,9 @@ def corr_group_stress(pos: Dict[str, float], mark) -> Dict[str, dict]:
         for key, s in gs:
             if not _corr_kind_on(key):
                 continue
-            shock = corr_shock_c(key)
             g = out.setdefault(key, {"up": 0.0, "down": 0.0, "net": 0.0, "n": 0})
-            g["up"] += q * s * corr_move_c(s, 1, mk, shock) / 100.0
-            g["down"] -= q * s * corr_move_c(s, -1, mk, shock) / 100.0
+            g["up"] += q * s * corr_member_move_c(key, t, s, 1, mk) / 100.0
+            g["down"] -= q * s * corr_member_move_c(key, t, s, -1, mk) / 100.0
             g["net"] += q * s
             g["n"] += 1
     return out
@@ -4498,12 +4598,12 @@ def corr_side_rooms(ticker: str, mark_c: float, stress: Dict[str, dict]
     the direction its YES rises with, a buy in the other."""
     buy = sell = math.inf
     for key, s in corr_groups(ticker):
-        cap, shock = corr_cap(key), corr_shock_c(key)
+        cap = corr_cap(key)
         if cap <= 0 or not _corr_kind_on(key):
             continue
         g = stress.get(key) or {}
         for d in (1, -1):
-            mv = corr_move_c(s, d, mark_c, shock)
+            mv = corr_member_move_c(key, ticker, s, d, mark_c)
             if mv <= 0:
                 continue
             n = max(0.0, cap + g.get("up" if d > 0 else "down", 0.0)) / (mv / 100.0)
@@ -4528,6 +4628,9 @@ def corr_dir_label(key: str, direction: int) -> str:
     if k == "person":
         code = key.rsplit(":", 1)[-1]
         return f"{code} rises" if direction > 0 else f"{code} fades"
+    if k == "und":
+        name = key.split(":", 1)[-1]
+        return f"{name} up" if direction > 0 else f"{name} down"
     return "up" if direction > 0 else "down"
 
 
@@ -4536,7 +4639,8 @@ def corr_groups_desc() -> str:
     if CORR_GROUPS_MODE == "off":
         return "OFF (IMM_CORR_GROUPS=off)"
     kinds = "; ".join(
-        f"{k} {s:g}c ${c:,.0f}" if c > 0 and s > 0 else f"{k} off"
+        f"{k} {s:g}{' daily sigmas' if k == 'und' else 'c'} ${c:,.0f}" if c > 0 and s > 0
+        else f"{k} off"
         for k, (s, c) in CORR_KINDS.items())
     extra = (", groups " + ",".join(f"{k}=${v:,.0f}" for k, v in sorted(CORR_GROUP_CAPS.items()))
              if CORR_GROUP_CAPS else "")
@@ -40481,7 +40585,7 @@ class IncentiveMarketMaker:
             g = stress[k]
             loss = -g["up" if d > 0 else "down"]
             log(f"{self.tag} corr group {k}: {corr_dir_label(k, d)} by "
-                f"{corr_shock_c(k):g}c would lose ${loss:,.0f}, at or over its "
+                f"{corr_shock_desc(k)} would lose ${loss:,.0f}, at or over its "
                 f"${corr_cap(k):,.0f} cap ({g['n']} markets held, net "
                 f"{g['net']:+,.0f} signed) -- the side that adds to it "
                 + ("rests nothing in the group" if CORR_GROUPS_MODE == "on"

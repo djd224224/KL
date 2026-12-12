@@ -234,6 +234,28 @@ class Watch(unittest.TestCase):
         self.assertIn("p", snap["markets"]["KXGOLDEVENT-18NOV262000-T388000"])   # 70 open-market h out
         self.assertIn("not an 'above' strike", snap["markets"]["KXGOLDEVENT-23NOV261500-B388000"]["err"])
 
+    def test_every_strike_carries_a_risk_view_cut_ones_too(self):
+        """Jack 2026-12-12: "build A at $3k" -- the bot's per-underlying group (und:GOLD) prices a
+        held strike's move off its fair, a cut strike's too: a position held into the last 12 h
+        still rides the price. The gate never reads it: the cut strike keeps its err, no p."""
+        t = "KXGOLDEVENT-22NOV261950-T388000"
+        self.mk.append(market(t, 3888.0, U(2026, 11, 23, 0, 50)))          # Sun 11/22 19:50 ET
+        snap = self.watch().refresh(U(2026, 11, 20, 17).timestamp())       # Fri noon ET: cut
+        spot = snap["series"]["KXGOLDEVENT"]["spot"]
+        cut = snap["markets"][t]
+        self.assertTrue(cut.get("cut"))
+        self.assertNotIn("p", cut)
+        r = cut["risk"]
+        self.assertEqual(r["sig_d"], fx.VOL_D["KXGOLDEVENT"])
+        self.assertLess(r["sd"], fx.sigma("KXGOLDEVENT", 1.0))              # under a day to go
+        self.assertAlmostEqual(r["p"], 0.5 * (1 + math.erf(math.log(spot / 3888.0) / r["sd"] / math.sqrt(2))),
+                               places=5)
+        # a priced strike's view is its own fair and sigma
+        e = snap["markets"]["KXGOLDEVENT-23NOV261500-T388000"]             # Mon 10:00 ET: priced
+        self.assertIn("p", e)
+        self.assertAlmostEqual(e["risk"]["p"], e["p"], places=4)
+        self.assertAlmostEqual(e["risk"]["sd"], fx.sigma(e["series"], e["t_days"]), places=5)
+
     def test_the_cutoff_counts_open_market_hours(self):
         """Jack 2026-12-09: "pre-event cutoff shouldnt count when markets are shut". A strike
         measured Sunday 19:50 ET (USD/JPY's 13DEC shape): out from Friday 07:50 ET, all weekend."""
