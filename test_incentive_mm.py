@@ -63213,6 +63213,22 @@ class TestOrderGroups(unittest.TestCase):
                 IncentiveMarketMaker(client=client, live=False)._ws_start()
         self.assertEqual([kw["want_order_groups"] for kw in made], [True, False])
 
+    def test_a_fill_on_a_grouped_order_is_logged_at_the_feed_millisecond(self):
+        bot = self._bot()
+        self._place(bot, self.A)
+        oid = next(iter(bot._og_members))
+        bot._sweep_note_fill({"order_id": oid, "market_ticker": self.A, "count_fp": "4.00",
+                              "ts_ms": 1797070000123, "trade_id": "tr-1",
+                              "is_taker": False}, time.time())
+        bot._sweep_note_fill({"order_id": "not-ours", "market_ticker": self.A,
+                              "count_fp": "4.00", "ts_ms": 1797070000999,
+                              "is_taker": False}, time.time())
+        fills = [r for r in self._sink_rows() if r["ev"] == "fill"]
+        self.assertEqual(len(fills), 1)
+        r = fills[0]
+        self.assertEqual((r["group"], r["order_id"], r["fill_ts"], r["count"], r["trade_id"]),
+                         ("og-1", oid, 1797070000.123, 4.0, "tr-1"))
+
     def test_a_failed_delete_is_tried_three_times(self):
         client = _OGClient()
         bot = self._bot(client)

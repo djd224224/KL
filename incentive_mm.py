@@ -44922,6 +44922,13 @@ class IncentiveMarketMaker:
                     self._ws_trade_seen = {k: v for k, v in self._ws_trade_seen.items()
                                            if v >= cut}
             maker = bool(oid and t and n > 0 and not body.get("is_taker"))
+            if maker and oid in self._og_members:
+                # ORDER GROUPS' readout: every fill on a grouped order, at the
+                # feed's millisecond time, beside its group's trigger (ts_ms)
+                self._sink("ws_ogroup", {
+                    "ev": "fill", "ts": round(now_ts, 3), "fill_ts": round(fts, 3),
+                    "group": self._og_members[oid], "order_id": oid, "ticker": t,
+                    "count": n, "trade_id": tid or None})
             mine = next((o for o in self._resting_view.get(t, ())
                          if o["order_id"] == oid), None) \
                 if maker and gap is None else None
