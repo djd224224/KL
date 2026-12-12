@@ -79,7 +79,8 @@ class ScanBudget(unittest.TestCase):
         _cmd, env = pw.scan_cmd(w, write=False)
         self.assertEqual(env["PVD_SCAN_OWN_BUDGET"], "50000")
         self.assertEqual(env["PVD_SCAN_OWN_SERIES"], "KXFOO,KXBAR")
-        self.assertEqual(env["PVD_SCAN_BUDGET"], str(int(pw.GLOBAL_BUDGET + 50000)))
+        self.assertEqual(env["PVD_SCAN_BUDGET"], "50000")    # no shared $300k on top (2026-12-12)
+        self.assertFalse(hasattr(pw, "GLOBAL_BUDGET"))
 
     def test_scan_max_mult_passes_the_bank_max_and_the_multiples_file(self):
         # Jack 2026-11-18 "1.5-3x the size": the FX wave lists an under-bar strike at up to
@@ -107,14 +108,17 @@ class ScanBudget(unittest.TestCase):
             pw._set(argparse.Namespace(name="wm", key="scan_max_mult", value="2"))
         self.assertEqual(pw.load()["waves"]["wm"]["scan_max_mult"], 2.0)
 
-    def test_room_is_the_larger_of_the_shared_and_own_rules(self):
+    def test_room_is_the_waves_own(self):
+        # NO SHARED SCAN BUDGET (2026-12-12): other waves' listings neither add nor take room
         L = {"KXFOO-1": {"added": "scan 2026-11-14T10:00Z", "stop": LATER, "coll_usd": 10_000},
              "KXOTHER-1": {"added": "scan 2026-11-14T10:00Z", "stop": LATER, "coll_usd": 681_453}}
         r = pw.scan_budget_room(_wave(budget=50000.0), L=L, now=NOW)
         self.assertEqual(r["live_all"], 691_453)
         self.assertEqual(r["live_own"], 10_000)
-        self.assertLess(r["shared_room"], 0)
+        self.assertNotIn("shared_room", r)
         self.assertEqual(r["room"], 40_000)
+        L.pop("KXOTHER-1")
+        self.assertEqual(pw.scan_budget_room(_wave(budget=50000.0), L=L, now=NOW)["room"], 40_000)
 
 
 class PassLock(unittest.TestCase):

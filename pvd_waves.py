@@ -34,8 +34,11 @@ PASS LOCK (2026-11-14): `run --write` holds run-logs/pvd-scan/wave_pass_NAME.loc
 reading a wave's args through its tune; setarg / set / stop wait for it, the task's pass
 skips a wave another pass holds, `run --only NAME` waits (--wait-lock SECS). A setarg can
 no longer be written back over by a pass that started before it (FX 04:02Z 11/14).
-SCAN BUDGET (2026-11-14): a wave's scan may always use its own `budget` against its own
-live listings, besides the shared PVD_SCAN_BUDGET + budget across every wave.
+SCAN BUDGET (2026-11-14): a wave's scan uses its own `budget` against its own live
+listings. The shared PVD_SCAN_BUDGET ($300k + the wave's budget, against EVERY wave's live
+listings) is gone since 2026-12-12 (NO SHARED SCAN BUDGET (Jack 2026-12-12: "why not just remove the 300k budget then", after "should i raise the 300k scan budget? what is its purpose since i have other budgets")): every wave's listings had held it full
+since 11/23 ($2.37M on 12/12), so it admitted nothing; it last let a wave past its own budget
+on 11/23 (5 of 3,207 passes since 11/14).
 
 DARK CHECK (Jack 2026-11-11: "ELI5 why market-wave didnt autoquote last night, and
 what needs to be fixed so that never happens again" -> "yes build all 3. make no
@@ -105,7 +108,6 @@ PY = sys.executable
 REGISTRY = os.environ.get("PVD_WAVES_REGISTRY") or os.path.join(HERE, "run-logs", "pvd-scan", "waves.json")
 LIST = os.path.join(HERE, "run-logs", "incentive-mm", "post_vote_dead_books.json")
 BOT_LOG_DIR = os.path.join(HERE, "run-logs", "incentive-mm")
-GLOBAL_BUDGET = float(os.environ.get("PVD_SCAN_BUDGET", "300000"))
 USED_PORTS = {8765, 8766, 8771, 8772, 8773, 8774}      # ENS page, political, combo_dash, 2028, 11/04
 INC = os.path.join(HERE, "run-logs", "incentive-mm")
 STATE_FILE = os.path.join(INC, "imm_state.json")
@@ -386,10 +388,10 @@ def scan_cmd(w: dict, write: bool, group: str = "main") -> tuple:
         env.pop("PVD_SCAN_DECIDED_SIZE", None)
         if size > SCAN_DECIDED_SIZE:
             env["PVD_SCAN_DECIDED_SIZE"] = str(size)
-    env["PVD_SCAN_BUDGET"] = str(int(GLOBAL_BUDGET + float(w["budget"])))
-    # ...and the wave's OWN budget against its own live listings (2026-11-14: with $691k of
-    # other waves' listings live, the shared rule alone listed 0 for a new wave)
-    env["PVD_SCAN_OWN_BUDGET"] = str(int(float(w["budget"])))
+    # the wave's OWN budget against its own live listings (2026-11-14), the only budget since
+    # NO SHARED SCAN BUDGET (2026-12-12): PVD_SCAN_BUDGET carries the same number, for the scan's
+    # log line and the relight alerts' "(budget $N)"
+    env["PVD_SCAN_BUDGET"] = env["PVD_SCAN_OWN_BUDGET"] = str(int(float(w["budget"])))
     env["PVD_SCAN_OWN_SERIES"] = ",".join(all_series(w))
     # CHEAP SIDES AT THE WAVE'S SIZE (Jack 2026-11-11: "should quote larger size if <=5c,
     # otherwise if still under the $1.1 bar then yes dont quote it"): the scan judges a
@@ -981,8 +983,7 @@ def param_table(name: str, w: dict) -> list:
       f"its series' ended median by side cost (x5 at most), judged for the bar at that size (Jack 2026-11-23) | "
       f"`set {name} relight_carry on|off` | you |")
     _room = scan_budget_room(w)
-    r(f"| budget | ${float(w.get('budget') or 0):,.0f} of its own listings (now ${_room['live_own']:,.0f}), or the "
-      f"shared ${GLOBAL_BUDGET:,.0f} + it across every wave (now ${_room['live_all']:,.0f}); room "
+    r(f"| budget | ${float(w.get('budget') or 0):,.0f} of its own listings (now ${_room['live_own']:,.0f}); room "
       f"${max(_room['room'], 0):,.0f} | caps new collateral, counted at the listing size (multiplied sides make the "
       f"real exposure larger) | `set {name} budget N` | you; over +$100k your yes (auto: +$50k at most) |")
     r(f"| enabled | {'yes' if w.get('enabled', True) else 'no'} | the relight task's pass 7 rescans and retunes "
@@ -1238,8 +1239,7 @@ def cmd_report(a) -> int:
     p(f"- Programs since {w['since']}; go-live {w['go_live']}; listed now **{len(live)}** markets "
       f"(of {len(mine)} on the list), stops {', '.join(s[:16] for s in stops[:4])}{' ...' if len(stops) > 4 else ''}")
     p(f"- Scan: {w['scan_size']} a side at listing, bar $1.10 by the stop, budget ${float(w['budget']):,.0f} of its "
-      f"own listings or the shared ${GLOBAL_BUDGET:,.0f} + it across every wave (PVD_SCAN_BUDGET), whichever has "
-      f"more room; stop cap {w.get('stop_cap') or 'none (program end)'}"
+      f"own listings; stop cap {w.get('stop_cap') or 'none (program end)'}"
       + (f"; window {w['window']} (now {effective_stop_cap(w) or 'no cap'})" if w.get("window") else ""))
     p(f"- Sizes now: {', '.join(f'{n} at {s}' for s, n in sorted(sizes.items()))}; {capped} markets with a 90c+ side capped")
     p("")
@@ -1860,9 +1860,8 @@ PLACE_CAP_MARK = "placement cap "
 
 
 def scan_budget_room(w: dict, L: "dict | None" = None, now: "datetime | None" = None) -> dict:
-    """The listing room a wave's next scan has: the shared rule (every wave's live scan
-    adds against PVD_SCAN_BUDGET + its budget) or its own (its own live adds against its
-    budget), whichever is larger -- pvd_scan's pick_within_budget."""
+    """The listing room a wave's next scan has: its budget less its own live scan adds --
+    pvd_scan's pick_within_budget (NO SHARED SCAN BUDGET, 2026-12-12). live_all: every wave's."""
     now = now or datetime.now(timezone.utc)
     if L is None:
         try:
@@ -1884,10 +1883,8 @@ def scan_budget_room(w: dict, L: "dict | None" = None, now: "datetime | None" = 
         if mine and t.split("-")[0].startswith(mine):
             live_own += c
     wb = float(w.get("budget") or 0)
-    shared = GLOBAL_BUDGET + wb - live_all
     own = wb - live_own
-    return {"live_all": live_all, "live_own": live_own, "budget": wb, "shared_room": shared,
-            "own_room": own, "room": max(shared, own)}
+    return {"live_all": live_all, "live_own": live_own, "budget": wb, "own_room": own, "room": own}
 
 
 def _shards_of(tickers) -> dict:
@@ -2021,8 +2018,7 @@ def capacity_checks(waves: list, auto: bool = False, detect=None, now=None) -> l
         r = scan_budget_room(w, now=now)
         st = PASS if r["room"] >= 5000 else WARN
         out.append((st, f"{name} scan budget", f"${max(r['room'], 0):,.0f} of listing room: its own "
-                    f"${r['live_own']:,.0f} of its ${r['budget']:,.0f}; every wave's ${r['live_all']:,.0f} of "
-                    f"${GLOBAL_BUDGET + r['budget']:,.0f} shared (the larger room applies)"))
+                    f"${r['live_own']:,.0f} of its ${r['budget']:,.0f}"))
         if cash is None:
             continue
         sample = _sample_tickers(all_series(w), detect)
