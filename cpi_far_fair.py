@@ -86,8 +86,12 @@ rung, an exit included, at or under floor(fair) / at or over ceil(fair)
 traded against us.
 YEAR OVER YEAR: KXCPIYOY (Jack 2026-12-11, of the 11 KXCPIYOY events -- the
 12-month change to January ... November 2027 -- the wave check held for him:
-"yes quote nov'27"). Only the events in YOY_EVENTS (IMM_CPI_FAR_YOY_EVENTS,
-default KXCPIYOY-27NOV) are priced; the other ten stay blocked. KXCPIYOY-<YYMON>-
+"yes quote nov'27"; then, the same evening: "yes quote the whole upcoming family
+that is 3M+ out, as part of the CPI far-out family"). Every KXCPIYOY event is
+priced as KXCPI is: its data month FAR_DAYS (90) or more from close, and 1-12
+months still unprinted (no fair past 12: the error fit stops there). YOY_EVENTS
+(IMM_CPI_FAR_YOY_EVENTS, default ALL) can narrow it to named events; "" prices
+none. KXCPIYOY-<YYMON>-
 T<K> settles on the BLS UNADJUSTED 12-month change for YYMON, published to one
 decimal ("more than K%": the print P > K iff the unrounded Y >= K + 0.05, as
 KXCPI). With L the latest print and n = YYMON - L months still unprinted (1-12):
@@ -140,11 +144,17 @@ HEADLINE_SA = "CUSR0000SA0"
 HEADLINE_NSA = "CUUR0000SA0"         # the unadjusted index: KXCPIYOY settles on its 12-month change
 # series -> how a market settles on the change
 SERIES = {"KXCPI": "greater", "KXECONSTATCPI": "exact"}
-# YEAR OVER YEAR (Jack 2026-12-11: "yes quote nov'27"; the docstring). The events priced; an
-# empty IMM_CPI_FAR_YOY_EVENTS prices none.
+# YEAR OVER YEAR (Jack 2026-12-11: "yes quote nov'27", then "yes quote the whole upcoming
+# family that is 3M+ out, as part of the CPI far-out family"; the docstring). "ALL" (the
+# default) = every KXCPIYOY event, the far rule deciding; or named events; "" prices none.
 YOY_SERIES = "KXCPIYOY"
 YOY_EVENTS = tuple(sorted({e.strip().upper() for e in os.environ.get(
-    "IMM_CPI_FAR_YOY_EVENTS", "KXCPIYOY-27NOV").split(",") if e.strip()}))
+    "IMM_CPI_FAR_YOY_EVENTS", "ALL").split(",") if e.strip()}))
+
+
+def yoy_event_on(event: str) -> bool:
+    """A KXCPIYOY event is priced (the far rule then decides): ALL, or named."""
+    return "ALL" in YOY_EVENTS or "*" in YOY_EVENTS or event.upper() in YOY_EVENTS
 YOY_DF = 4.0
 # n months unprinted -> (LOC, SCALE) in points, the t(4) fit 2000-2026 (cpi_far_fair docstring)
 YOY_ERR = {1: (0.014, 0.221), 2: (0.028, 0.380), 3: (0.037, 0.494), 4: (0.045, 0.600),
@@ -399,7 +409,7 @@ def fetch_events(get_all: Callable) -> Dict[str, dict]:
                                     "close": m.get("close_time"), "strikes": {}})
             e["strikes"][t] = k
     if YOY_EVENTS:
-        # the year over year: YOY_EVENTS only; a failed read leaves them out, never the rest
+        # the year over year (yoy_event_on); a failed read leaves them out, never the rest
         try:
             rows = get_all("/markets", {"series_ticker": YOY_SERIES, "status": "open"}) or []
         except Exception as e:  # noqa: BLE001
@@ -408,7 +418,7 @@ def fetch_events(get_all: Callable) -> Dict[str, dict]:
         for m in rows:
             ev = str(m.get("event_ticker") or "")
             t = str(m.get("ticker") or "")
-            if ev.upper() not in YOY_EVENTS or str(m.get("strike_type") or "") != "greater":
+            if not yoy_event_on(ev) or str(m.get("strike_type") or "") != "greater":
                 continue
             try:
                 k = float(m.get("floor_strike"))

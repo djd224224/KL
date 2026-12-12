@@ -17356,8 +17356,8 @@ class TestCpiFar(unittest.TestCase):
         imm.load_pvd_markets()
 
     def test_wiring(self):
-        # KXCPIYOY since 2026-12-11 (Jack: "yes quote nov'27"; cpi_far_fair prices only
-        # its YOY_EVENTS)
+        # KXCPIYOY since 2026-12-11 (Jack: "yes quote nov'27", then the whole family 3M+
+        # out; cpi_far_fair prices it)
         self.assertEqual(imm.CPI_FAR_SERIES, ("KXCPI", "KXCPIYOY", "KXECONSTATCPI"))
         for s in ("KXCPI", "KXCPIYOY", "KXECONSTATCPI"):
             self.assertTrue(imm.cpi_far_series(s))

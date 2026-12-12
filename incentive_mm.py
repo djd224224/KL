@@ -23942,9 +23942,10 @@ def cpi_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 # and the clamp below keeps every rung within CPI_FAR_REACH_CENTS of the fair
 # (10c since 2026-12-09: TEN CENTS below). Not in fair_gate_of.
 # KXCPIYOY (Jack 2026-12-11, of the 11 KXCPIYOY events the wave check held for him:
-# "yes quote nov'27"): the year over year joins on the same path; cpi_far_fair prices
-# only the events in its YOY_EVENTS (IMM_CPI_FAR_YOY_EVENTS, default KXCPIYOY-27NOV), so
-# every other KXCPIYOY market stays blocked (no fair, no admission).
+# "yes quote nov'27", then "yes quote the whole upcoming family that is 3M+ out, as part of
+# the CPI far-out family"): the year over year joins on the same path; cpi_far_fair prices
+# every KXCPIYOY event 90+ days from close with 1-12 months unprinted (IMM_CPI_FAR_YOY_EVENTS,
+# default ALL), and a market it does not price stays blocked (no fair, no admission).
 # Off: IMM_CPI_FAR_SERIES="" (env = task restart).
 CPI_FAR_SERIES = tuple(sorted({s.strip() for s in os.environ.get(
     "IMM_CPI_FAR_SERIES", "KXCPI,KXCPIYOY,KXECONSTATCPI").split(",") if s.strip()}))
