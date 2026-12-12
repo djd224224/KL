@@ -76,6 +76,17 @@ placed at or before that write, and (3) where the write recorded the sizes it re
 the write still breaches. The write: the newest stamp among the entry fields the tuner
 stamps when it changes sizes (STAMP_DICTS / STAMP_STRS), else the list file's mtime.
 
+JOINT WRITE (Jack 2026-12-11, of 11 "IMM LIMITS" emails that day: "Yes, build both").
+Check (3) skipped every race where one tuner run changed sizes in two steps. A run stamps
+every step with the same time, and the $ cap's "pre" holds the sizes after the run's
+cheap pass, not before it. So when the cheap pass turned an ask OFF (its 90c-a-contract
+cap, the Dem-primary asks flipping at a 9c/10c touch) and the $ cap re-sized the bid in
+the same run, the ask was 0 in "pre" too: the finding "stood at the old sizes" and
+counted. 10 of the 11 emails were this, seen 14-49 s after a :01/:16/:31/:46 pass and
+gone by the next run. Now a "pre" whose write shares its time with another size stamp
+is dropped (entry_written), and (1) + (2) judge the race. A breach the bot does not fix
+still shows 5 minutes later, past the grace.
+
 EXCHANGE CLOSED (Jack 2026-12-10, of four "IMM LIMITS: ... breaches confirmed" emails at
 03:12-03:32 ET: "Yes, build it"). Kalshi closes 03:00-05:00 ET every Thursday (its standard
 hours). While it is closed it refuses every place and amend (trading_is_paused) -- cancels
@@ -468,24 +479,40 @@ def _lead_ts(v: Any) -> Optional[float]:
 def entry_written(raw: dict, file_mtime: Optional[float] = None
                   ) -> Tuple[Optional[float], Optional[dict]]:
     """WRITE RACE: (the entry's last size write, the sizes that write replaced or None).
-    The newest of its own stamps (STAMP_DICTS, STAMP_STRS), else the list file's mtime."""
+    The newest of its own stamps (STAMP_DICTS, STAMP_STRS), else the list file's mtime.
+
+    JOINT WRITE (2026-12-11): one tuner run stamps every step it takes with the same time,
+    and a usd_cap / pace_off "pre" holds the sizes just before ITS OWN step -- after that
+    run's earlier steps (the cheap pass, the bank, the $ cap before pace off). When another
+    size stamp carries the newest write's time, "pre" is not what the write replaced, so it
+    is None and the race is judged on the time and the order ages alone."""
     best: Optional[float] = None
     pre: Optional[dict] = None
+    src: Optional[str] = None
+    stamps: List[Tuple[str, float]] = []
     for key in STAMP_DICTS:
         rec = raw.get(key)
         if not isinstance(rec, dict):
             continue
         for ts in (_lead_ts(rec.get("since")), _lead_ts(rec.get("released")), _lead_ts(rec.get("why"))):
-            if ts is not None and (best is None or ts > best):
-                best = ts
+            if ts is None:
+                continue
+            stamps.append((key, ts))
+            if best is None or ts > best:
+                best, src = ts, key
                 p = rec.get("pre") if key in PRE_DICTS and not rec.get("released") else None
                 pre = dict(p) if isinstance(p, dict) and p else None
     for key in STAMP_STRS:
         ts = _lead_ts(raw.get(key))
-        if ts is not None and (best is None or ts > best):
-            best, pre = ts, None
+        if ts is None:
+            continue
+        stamps.append((key, ts))
+        if best is None or ts > best:
+            best, pre, src = ts, None, key
     if best is None:
         return file_mtime, None
+    if pre is not None and any(key != src and ts == best for key, ts in stamps):
+        pre = None                       # JOINT WRITE: the run changed more than its "pre" saw
     return best, pre
 
 
