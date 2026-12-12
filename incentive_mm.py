@@ -6630,7 +6630,8 @@ def pull_prio(pull: List[Tuple[str, dict]], hit_ticker: str) -> List[Tuple[str, 
 # batching off for the run (single cancels, as before), and so does the
 # audit: a batch-cancelled order still listed by a resting read that began
 # BATCH_AUDIT_SECS+ after the cancel (logged and emailed). The tape trigger
-# keeps the fast-cancel budget. IMM_PULL_BATCH=1: one by one everywhere.
+# joined it 2026-12-12 (BATCHED TAPE PULL, TAPE_PULL_BATCH). IMM_PULL_BATCH=1:
+# one by one everywhere.
 PULL_BATCH = max(1, min(20, _env_int("IMM_PULL_BATCH", 20)))
 PULL_TOKENS_PER_SEC = max(10.0, _env_float("IMM_PULL_TOKENS_PER_SEC", 200.0))
 PULL_BURST_TOKENS = max(40.0, _env_float("IMM_PULL_BURST_TOKENS", 300.0))
@@ -6726,6 +6727,48 @@ TAPE_AB_MIN_CT = max(0.0, _env_float("IMM_TAPE_AB_MIN_CT", 100.0))
 # event pause on any 100+ burst ... make that 200+")
 TAPE_WAVE_MIN_CT = max(0.0, _env_float("IMM_TAPE_WAVE_MIN_CT", 200.0))
 TAPE_AB_CANCEL_RESERVE = max(0, _env_int("IMM_TAPE_AB_CANCEL_RESERVE", 40))
+# BATCHED TAPE PULL (Jack 2026-12-12: "Yes, batch it"). A tape pull went out one
+# cancel_order at a time on the WS fast-cancel budget (WS_FAST_MAX_CANCELS_PER_MIN,
+# shared with the stale-quote cancels) when every other breaker had pulled through
+# FAST PULL since 11/15. On 12/11 its cancels ran a median 45 ms apart: a pull of
+# 8+ orders took 0.97 s to finish at the median, 3.3 s at p90, 8.7 s at most (171
+# such pulls 00:00-07:14Z), and in run 15736aaa 81 of ~780 tape cancels were over
+# the budget and waited for the cycle (2.5-5.5 min). Over 11/12-12/11, 111 of our
+# fills landed 0-2 s after a live tape trip, -$553 at the 4-hour marks: the most a
+# faster pull can win (fills before the trip, 195 / -$297, are the burst itself).
+# Now the pull goes out through _ws_pull (cancel_orders_fast: batches of PULL_BATCH,
+# paced to the write tokens, at most PULL_MAX_SECS, the rest left to the cycle under
+# the hold) in tape_pull_prio's order, most at risk first: the hit market's side the
+# taker is taking, then that side on the event's other markets nearest the burst's
+# last price, then the hit market's other side, then the rest. It no longer draws on
+# the fast-cancel budget, so TAPE_AB_CANCEL_RESERVE only applies with the switch off.
+#    IMM_TAPE_PULL_BATCH=0 -- the old pull: one cancel at a time on the budget.
+TAPE_PULL_BATCH = os.environ.get("IMM_TAPE_PULL_BATCH", "1").strip() != "0"
+
+
+def tape_pull_prio(pull: List[Tuple[str, dict]], hit_ticker: str, hits: str,
+                   px_last: Optional[float] = None) -> List[Tuple[str, dict]]:
+    """A tape trip's pull, most at risk first (BATCHED TAPE PULL): the hit
+    market's `hits` side (the side of the book the taker is taking: "ask" when
+    it buys YES), then that side on the event's other markets -- nearest
+    `px_last` (the burst's last YES price) first, so a ladder's neighbouring
+    strikes go before its far ones -- then the hit market's other side, then the
+    rest; the order kept inside each tier (a stable sort)."""
+    def key(p: Tuple[str, dict]) -> Tuple[int, float]:
+        tk, o = p
+        same_side = str(o.get("side") or "") == hits
+        if tk == hit_ticker:
+            tier = 0 if same_side else 2
+        else:
+            tier = 1 if same_side else 3
+        dist = 0.0
+        if tier == 1 and px_last is not None:
+            try:
+                dist = abs(float(o.get("px") or 0.0) - float(px_last))
+            except (TypeError, ValueError):
+                dist = 0.0
+        return tier, dist
+    return sorted(pull, key=key)
 
 
 def tape_burst_trips(ct: float, levels: int, series: str = "") -> bool:
@@ -20272,6 +20315,7 @@ _CONFIG_CODE_KNOBS = (
     "TAPE_BURST_GAP_SECS", "TAPE_LOG_MIN_CT",
     # ...and its live A/B (2026-11-02)
     "TAPE_AB_FRAC", "TAPE_HOLD_SECS", "TAPE_AB_MIN_CT", "TAPE_AB_CANCEL_RESERVE",
+    "TAPE_PULL_BATCH",
     # ...the narrow fast-cancel gate and the candidate books (2026-10-08)
     "WS_FAST_MIN_GAP_C", "WS_FAST_EXEMPT", "WS_CANDIDATES", "WS_CAND_WARM_SECS",
     # hang watchdog: wedge stacks, its handoff, the main-thread network
@@ -44271,8 +44315,14 @@ class IncentiveMarketMaker:
         self._tape_hold[key] = max(self._tape_hold.get(key, 0.0), until)
         if ab_win is None:
             st["trips_live"] += 1
-        # the A/B's pauses leave TAPE_AB_CANCEL_RESERVE of the budget to the
-        # sweep breaker's own pulls
+        if TAPE_PULL_BATCH:
+            # BATCHED TAPE PULL: at once, batched, most at risk first; what the
+            # write tokens or PULL_MAX_SECS leave, the cycle pulls under the hold
+            self._ws_pull(tape_pull_prio(pull, t, rec["hits"], b.get("px_last")),
+                          "tape_trigger", now_ts, st, "tape")
+            return
+        # IMM_TAPE_PULL_BATCH=0: one at a time on the fast-cancel budget; the
+        # A/B's pauses leave TAPE_AB_CANCEL_RESERVE of it to the sweep breaker
         budget = WS_FAST_MAX_CANCELS_PER_MIN - (
             TAPE_AB_CANCEL_RESERVE if ab_arm is not None else 0)
         for _tk, o in pull:
@@ -61586,9 +61636,12 @@ class IncentiveMarketMaker:
                 f"print draws its arm: {TAPE_AB_FRAC:.0%} PAUSE (every quote we "
                 f"have there pulled and held {TAPE_HOLD_SECS:g}s), the rest "
                 f"CONTROL (logged only); a later trip inside a window extends it; "
-                f"pulls leave {TAPE_AB_CANCEL_RESERVE} of the "
-                f"{WS_FAST_MAX_CANCELS_PER_MIN}/min fast-cancel budget to the "
-                f"sweep breaker; ws_tape_<date>.jsonl, scored by "
+                + (f"pulls go out batched, most at risk first (BATCHED TAPE PULL, "
+                 f"2026-12-12; IMM_TAPE_PULL_BATCH=0 one by one); " if TAPE_PULL_BATCH else
+                 f"pulls leave {TAPE_AB_CANCEL_RESERVE} of the "
+                 f"{WS_FAST_MAX_CANCELS_PER_MIN}/min fast-cancel budget to the "
+                 f"sweep breaker; ")
+                + f"ws_tape_<date>.jsonl, scored by "
                 f"imm_tape_ab_report.py"
                 + ("" if SWEEP_BREAKER == "on" else
                    f" -- the pause arm runs DRY: it needs IMM_SWEEP_BREAKER=on "

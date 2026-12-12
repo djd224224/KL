@@ -48681,6 +48681,8 @@ class TestTapeTrigger(unittest.TestCase):
         self.assertAlmostEqual(self.bot._sweep_hold[self.E], self.now + 300.0)
 
     def test_on_respects_the_fast_cancel_budget(self):
+        # IMM_TAPE_PULL_BATCH=0: the old one-by-one pull on the budget
+        self.enterContext(mock.patch.object(imm, "TAPE_PULL_BATCH", False))
         with mock.patch.object(imm, "TAPE_TRIGGER", "on"), \
                 mock.patch.object(imm, "WS_FAST_MAX_CANCELS_PER_MIN", 1):
             self._print(self.S, "yes", 60, 20, 0.0)
@@ -48909,6 +48911,7 @@ class TestTapeTrigger(unittest.TestCase):
 
     def test_ab_pulls_leave_a_reserve_of_the_cancel_budget(self):
         self._ab(1.0)
+        self.enterContext(mock.patch.object(imm, "TAPE_PULL_BATCH", False))   # the old pull
         self.enterContext(mock.patch.object(imm, "WS_FAST_MAX_CANCELS_PER_MIN", 42))
         self._print(self.S, "no", 40, 100, 0.0)          # 40 of 42 kept back
         self.assertEqual((len(self.cancelled), self.bot._tape_st["skipped_budget"]), (2, 1))
@@ -48926,6 +48929,7 @@ class TestTapeTrigger(unittest.TestCase):
         # tape pause neither swallows its trip nor counts as an earlier hold
         self._ab(1.0)
         self.enterContext(mock.patch.object(imm, "SWEEP_ESCALATE", "on"))
+        self.enterContext(mock.patch.object(imm, "TAPE_PULL_BATCH", False))   # leaves o3 resting
         self.enterContext(mock.patch.object(imm, "WS_FAST_MAX_CANCELS_PER_MIN", 41))
         self._print(self.S, "no", 40, 100, 0.0)          # 1 pulled, 2 left to the cycle
         self.assertEqual(self.cancelled, [("o1", "tape_trigger")])
@@ -48934,6 +48938,107 @@ class TestTapeTrigger(unittest.TestCase):
         self.assertEqual((sweep["mode"], sweep["hold_s"], sweep["trip_n"]), ("on", 600.0, 1))
         self.assertAlmostEqual(self.bot._sweep_hold[self.E], self.now + 605.0, places=1)
         self.assertTrue(self.bot.sweep_held(self.E, self.now + 300))
+
+    # ---- BATCHED TAPE PULL (Jack 2026-12-12: "Yes, batch it") ----------------
+
+    def _capture_fast(self, left=()):
+        """cancel_orders_fast recorded: (oids in order, reason, budget_s); it
+        answers every id done but `left`."""
+        calls = []
+
+        def fast(oids, reason, budget_s=None, tick=False):
+            oids = list(oids)
+            calls.append((oids, reason, budget_s))
+            return {o for o in oids if o not in left}, set(), [o for o in oids if o in left]
+        self.bot.cancel_orders_fast = fast
+        return calls
+
+    def test_tape_pull_prio_takes_the_hit_side_first_nearest_strike_next(self):
+        def o(oid, side, px):
+            return {"order_id": oid, "side": side, "px": px, "rem": 10.0}
+        pull = [("K-B", o("b_bid", "bid", 30.0)), ("K-A", o("a_bid", "bid", 40.0)),
+                ("K-C", o("c_ask", "ask", 70.0)), ("K-A", o("a_ask", "ask", 45.0)),
+                ("K-D", o("d_ask", "ask", 52.0)), ("K-E", o("e_bid", "bid", 20.0))]
+        # a YES buyer on K-A takes asks: K-A's ask, then the other asks nearest
+        # the burst's 50c, then K-A's bid, then the rest as they came
+        got = [p[1]["order_id"] for p in imm.tape_pull_prio(pull, "K-A", "ask", 50.0)]
+        self.assertEqual(got, ["a_ask", "d_ask", "c_ask", "a_bid", "b_bid", "e_bid"])
+        # no price: the hit side's other markets keep their order
+        got = [p[1]["order_id"] for p in imm.tape_pull_prio(pull, "K-A", "ask")]
+        self.assertEqual(got, ["a_ask", "c_ask", "d_ask", "a_bid", "b_bid", "e_bid"])
+
+    def test_batched_pull_goes_out_at_once_most_at_risk_first(self):
+        self._ab(1.0)
+        calls = self._capture_fast()
+        self._print(self.S, "no", 40, 60, 0.0)
+        self._print(self.S, "no", 39, 50, 0.3)          # a NO buyer takes our bids
+        (oids, reason, budget_s), = calls
+        # o1 (bid 40c, 1c from 39c) before o3 (bid 30c), then the ask o2
+        self.assertEqual((oids, reason, budget_s),
+                         (["o1", "o3", "o2"], "tape_trigger", imm.PULL_MAX_SECS))
+        st = self.bot._tape_st
+        self.assertEqual((st["cancels"], st["skipped_budget"], st["trips_live"]), (3, 0, 1))
+        self.assertEqual([o["rem"] for lst in (self.bot._resting_view[self.A],
+                                               self.bot._resting_view[self.B]) for o in lst],
+                         [0.0, 0.0, 0.0])
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 30))
+        self.assertEqual(self.cancelled, [])            # no one-by-one cancel_order
+        self.assertEqual(len(self.bot._ws_cancel_times), 0)   # the budget untouched
+
+    def test_batched_pull_the_hit_market_first(self):
+        self._ab(1.0)
+        calls = self._capture_fast()
+        self._print(self.A, "yes", 45, 120, 0.0)        # a YES buyer on A: asks
+        (oids, _r, _b), = calls
+        self.assertEqual(oids, ["o2", "o1", "o3"])
+
+    def test_batched_pull_leaves_what_it_could_not_send_to_the_cycle(self):
+        self._ab(1.0)
+        self._capture_fast(left={"o2"})
+        self._print(self.S, "no", 40, 100, 0.0)
+        st = self.bot._tape_st
+        self.assertEqual((st["cancels"], st["skipped_budget"]), (2, 1))
+        self.assertEqual(self.bot._pull_st["left_for_cycle"], 1)
+        self.assertEqual(self.bot._resting_view[self.A][1]["rem"], 20.0)   # o2 still there
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 30))       # the hold keeps it dark
+
+    def test_batched_pull_ignores_the_fast_cancel_budget(self):
+        # the real fast pull (dry client: one cancel_order each), with a budget
+        # that let the old pull send one: all three go
+        self._ab(1.0)
+        self.enterContext(mock.patch.object(imm, "WS_FAST_MAX_CANCELS_PER_MIN", 1))
+        self._print(self.S, "no", 40, 100, 0.0)
+        self.assertEqual(sorted(self.cancelled), [("o1", "tape_trigger"),
+                                                  ("o2", "tape_trigger"),
+                                                  ("o3", "tape_trigger")])
+        self.assertEqual(self.bot._tape_st["skipped_budget"], 0)
+
+    def test_batched_pull_one_delete_when_live(self):
+        self._ab(1.0)
+        client = _BatchClient()
+        self.bot.client, self.bot.live = client, True
+        self.bot._pull_bucket = imm.CancelBucket(200.0, 300.0, clock=lambda: 0.0,
+                                                 sleep=lambda s: None)
+        self.bot._log_order = lambda *a, **kw: None
+        for oid, t, side in (("o1", self.A, "bid"), ("o2", self.A, "ask"),
+                             ("o3", self.B, "bid"), ("o4", self.C, "bid")):
+            self.bot.state.ledger[oid] = {"ticker": t, "book_side": side,
+                                          "yes_price": 40, "remaining_count": 20.0}
+        self._print(self.S, "no", 40, 100, 0.0)
+        self.assertEqual(client.batches, [[("o1", self.A), ("o3", self.B), ("o2", self.A)]])
+        self.assertEqual((client.singles, self.cancelled), ([], []))
+        self.assertEqual(self.bot._tape_st["cancels"], 3)
+
+    def test_batched_pull_off_switch_is_the_old_pull(self):
+        self._ab(1.0)
+        self.enterContext(mock.patch.object(imm, "TAPE_PULL_BATCH", False))
+        calls = self._capture_fast()
+        self._print(self.S, "no", 40, 100, 0.0)
+        self.assertEqual(calls, [])
+        self.assertEqual(sorted(self.cancelled), [("o1", "tape_trigger"),
+                                                  ("o2", "tape_trigger"),
+                                                  ("o3", "tape_trigger")])
+        self.assertEqual(len(self.bot._ws_cancel_times), 3)
 
     def test_ab_status_block(self):
         self._ab(1.0)
