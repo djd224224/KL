@@ -167,7 +167,15 @@ button { font: inherit; color: inherit; }
   .acctbox { order: -1; width: 100%; flex-direction: row; flex-wrap: wrap; column-gap: 14px; margin: 0; padding: 3px 10px; }
   main section { scroll-margin-top: 150px; }
 }
-@media (max-width: 640px) { .acctbox { display: none; } .nav-row { flex-wrap: wrap; } }
+/* on a phone the header's box is hidden and a copy (.acctm) sits above the sticky header instead: it is the first thing
+   on the page and scrolls away, so the header stays its size (Jack 2026-12-12: "this part of the dash should show up at
+   the top of the tailscale view") */
+.acctm { display: none; }
+@media (max-width: 640px) {
+  .acctbox { display: none; }
+  .nav-row { flex-wrap: wrap; }
+  .acctbox.acctm:not([hidden]) { display: flex; flex-direction: column; width: auto; margin: 8px 16px 0; padding: 5px 10px; white-space: normal; }
+}
 .brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .brand h1 { font-size: 17px; font-weight: 600; margin: 0; letter-spacing: -0.01em; white-space: nowrap; }
 .asof { color: var(--ink-2); font-size: 12.5px; white-space: nowrap; }
@@ -434,6 +442,7 @@ footer { color: var(--muted); font-size: 12px; }
 }
 </style>
 
+<a class="acctbox acctm" id="acctBoxM" href="#health" hidden></a>
 <header class="bar">
   <div class="bar-in">
     <div class="bar-main">
@@ -3287,24 +3296,38 @@ function renderAcctBox(S, L, why) {
   const at = L ? "since " + dtET(L.since) : "7am " + dET(S.since) + " to " + dET(S.until);
   const usd = (c) => c ? '<span class="' + cls(c.v, 0.5) + '">' + fmtUSD(c.v, { sign: true, dp: 0 }) + "</span>" : '<span class="muted">—</span>';
   const dd = acctCell(S, "day");
-  const box = $("acctBox");
   // each shard's total, short; the tooltip and the Health tab carry the whole
   // ladder (Jack 2026-11-06: "include how much $ is in each shard and how it ladders to the total account value")
   const lad = S.ladder || [], shards = lad.filter((r) => r.k === "shard");
   const k$ = (v) => Math.abs(v) >= 1000 ? fmtUSD(v / 1000, { dp: 1 }) + "k" : fmtUSD(v, { dp: 0 });
-  box.innerHTML = '<div><span class="abk">Account</span> <b class="abv">' + fmtUSD(S.value, { dp: 0 }) + "</b>" +
+  const nw = (s) => '<span class="nowrap">' + s + "</span>";
+  // the cash (Jack 2026-12-12: "show total cash, and in each shard"): the
+  // main account's, every shard together, then each shard's, so the parts add
+  // up to the total. The perps' and the subaccounts' cash are in the tooltip
+  // and the Health table: a line listing them too widened the header's box
+  // past its 245px and pushed Health off the tab row even at 1920px.
+  const cashOf = (rows) => rows.reduce((t, r) => t + num(r.cash), 0);
+  const perps = lad.filter((r) => r.k === "perps"), subs = lad.filter((r) => r.k === "sub");
+  const cashParts = shards.map((r) => [shardNum(r), num(r.cash)]);
+  const cashTot = cashOf(shards);
+  const html = '<div><span class="abk">Account</span> <b class="abv">' + fmtUSD(S.value, { dp: 0 }) + "</b>" +
     (dd ? " " + usd(dd) + ' <span class="abk">' + esc(at) + "</span>" : "") + "</div>" +
-    "<div>" + ["Crypto", "Weather", "Other"].map((b) => b + " " + usd(acctCell(S, b))).join(" · ") + "</div>" +
-    (shards.length ? '<div><span class="abk">Shards</span> ' + shards.map((r) => shardNum(r) + " " + k$(r.total)).join(" · ") + "</div>" : "");
+    "<div>" + ["Crypto", "Weather", "Other"].map((b) => nw(b + " " + usd(acctCell(S, b)))).join(" · ") + "</div>" +
+    (shards.length ? '<div><span class="abk">Shards</span> ' + shards.map((r) => nw(shardNum(r) + " " + k$(r.total))).join(" · ") + "</div>" : "") +
+    (shards.length ? '<div><span class="abk">Cash</span> <b>' + fmtUSD(cashTot, { dp: 0 }) + "</b>: " + cashParts.map((p) => nw(esc(p[0]) + " " + k$(p[1]))).join(" · ") + "</div>" : "");
   const lines = ACCT_ROWS.map(([k, lbl]) => [lbl, acctCell(S, k)]).filter((x) => x[1]);
-  box.title = "Account value " + fmtUSD(S.value, { dp: 2 }) + (S.app != null ? " (Kalshi app " + fmtUSD(S.app, { dp: 2 }) + ", no subaccounts)" : "") +
+  const tip = "Account value " + fmtUSD(S.value, { dp: 2 }) + (S.app != null ? " (Kalshi app " + fmtUSD(S.app, { dp: 2 }) + ", no subaccounts)" : "") +
     " · total profit " + fmtUSD(S.profit, { sign: true }) + "\n" + (L ? "Since " + dtET(L.since) : at) + ": " +
     lines.map((x) => x[0] + " " + fmtUSD(x[1].v, { sign: true, dp: 2 })).join(", ") +
     (dd ? " = " + fmtUSD(dd.v, { sign: true, dp: 2 }) : "") + "\n" + (L ? "read " + dtET(L.until) : "the 7am email's") +
     (why ? " · " + why : "") +
     (lad.length ? "\n\nBy shard (cash + open positions):\n" + lad.map((r) => (LADDER_SIGN[r.k] || " ") + " " + r.lbl + "  " + fmtUSD(r.total, { dp: 2 })).join("\n") : "") +
+    (shards.length ? "\n\nCash " + fmtUSD(cashTot, { dp: 2 }) + " (main account):\n" + shards.map((r) => "  " + r.lbl + "  " + fmtUSD(num(r.cash), { dp: 2 })).join("\n") +
+      (perps.length || subs.length ? "\nand outside it:\n" + perps.concat(subs).map((r) => "  " + r.lbl + "  " + fmtUSD(num(r.cash), { dp: 2 })).join("\n") +
+        "\nall cash " + fmtUSD(cashTot + cashOf(perps) + cashOf(subs), { dp: 2 }) : "") : "") +
     "\nClick for the full split and each bot's events (Health)";
-  box.hidden = false;
+  // the header's box, and the phone's copy above the header
+  for (const box of [$("acctBox"), $("acctBoxM")]) { box.innerHTML = html; box.title = tip; box.hidden = false; }
 }
 function renderAccount() {
   const a = D.acct || {}, L = a.live, E = a.email || [], last = E.length ? E[E.length - 1] : null;
@@ -3316,6 +3339,7 @@ function renderAccount() {
     $("acctShards").innerHTML = "";
     $("acctNote").textContent = "";
     $("acctBox").hidden = true;
+    $("acctBoxM").hidden = true;
     return;
   }
   renderAcctBox(S, L, why);
@@ -3597,11 +3621,13 @@ if (!D) {
     secs.forEach((s, i) => { if (s && s.getBoundingClientRect().top < 140) cur = i; });
     links.forEach((a, i) => a.classList.toggle("on", i === cur && scrollY > 200));
   }, { passive: true });
-  // keep the "as of" age honest while the page sits open; a local copy
-  // (file:// or the localhost preview) reloads every 10 minutes to pick up
-  // the scheduled rebuild -- never while a market's detail is open
+  // keep the "as of" age honest while the page sits open; a copy the box
+  // serves (file://, the localhost preview, or the tailnet address
+  // imm_dashboard_serve.py publishes: Jack 2026-12-12 "tailscale view should
+  // refresh as the dash refreshes") reloads every 10 minutes to pick up the
+  // scheduled rebuild -- never while a market's detail is open
   setInterval(renderHeader, 60000);
-  const local = location.protocol === "file:" || /^(127\.0\.0\.1|localhost)$/.test(location.hostname);
+  const local = location.protocol === "file:" || /^(127\.0\.0\.1|localhost)$/.test(location.hostname) || /\.ts\.net$/.test(location.hostname);
   if (local) setInterval(() => { if (!$("drawer").hidden) return; saveOpen(); location.reload(); }, 10 * 60000);
   // charts take their colours from the theme when drawn: redraw on a switch
   try { matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => renderAll()); } catch (e) { /* old engines */ }
