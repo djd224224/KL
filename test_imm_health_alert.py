@@ -57,6 +57,11 @@ class _ProbeFixture(unittest.TestCase):
         # at paths that do not exist, or a real restart on the trading box
         # would excuse the DOWN cases below
         d = tempfile.mkdtemp(prefix="imm_health_")
+        self.log_dir = d                  # THE PROCESS READ IS CONFIRMED: the bot logs, none yet
+        for name, val in (("STATUS_DIR", d), ("PID_RETRY_SECS", 0.0)):
+            pv = mock.patch.object(ha, name, val)
+            pv.start()
+            self.addCleanup(pv.stop)
         for name, fn in (("RESTART_REQUEST_PATH", "restart_handoff_request.json"),
                          ("RESTART_HANDOFF_PATH", "restart_handoff.json"),
                          ("RESTART_HOLD_PATH", "restart_in_progress.json")):
@@ -139,6 +144,102 @@ class ProbeReadRetry(_ProbeFixture):
             ok, headline, _ = ha.probe()
         self.assertFalse(ok)
         self.assertEqual(headline, "PROCESS GONE")
+
+
+class ProbeProcessReadConfirmed(_ProbeFixture):
+    """THE PROCESS READ IS CONFIRMED (Jack 2026-12-12: "fix the false DOWN alert
+    too"): 12/12 04:37:11Z "DOWN -- PROCESS GONE -- pid=NONE task=Running
+    heartbeat=3.4m" while the bot logged every minute and placed orders at
+    04:37:00Z. One empty process read is read again, then checked against the
+    bot's own log, before it pages."""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write(_status(age_min=3.4))       # past the restart grace: no excuse there
+
+    def _log(self, *lines, name="incentive-mm-2026-12-11.log"):
+        path = os.path.join(self.log_dir, name)
+        with open(path, "a", encoding="utf-8", newline="\r\n") as f:
+            for age_s, text in lines:
+                ts = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+                f.write(ts.strftime("%Y-%m-%d %H:%M:%SZ ") + text + "\n")
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def _ps_pids(self, *pids):
+        seq = list(pids)
+        calls = {"n": 0}
+
+        def ps(c):
+            if "Win32_Process" not in c:
+                return "Running"
+            calls["n"] += 1
+            return seq.pop(0) if seq else ""
+        return mock.patch.object(ha, "_ps", side_effect=ps), calls
+
+    def test_the_04_37_shape_reads_alive_on_the_bots_own_log(self):
+        self._log((300, "[IMM] cycle"), (14, "[IMM] placed KXRPRESPRIMARY-28AL-TMAS BID"),
+                  (5, "launcher: still running"))
+        patch, calls = self._ps_pids("", "")
+        with patch:
+            ok, headline, detail = ha.probe()
+        self.assertTrue(ok, detail)
+        self.assertEqual(headline, "alive")
+        self.assertRegex(detail, r"process list read empty 2x; the bot logged 1[45]s ago")
+        self.assertEqual(calls["n"], 2)
+
+    def test_one_empty_process_read_is_read_again(self):
+        patch, calls = self._ps_pids("", "10972")
+        with patch:
+            ok, headline, detail = ha.probe()
+        self.assertTrue(ok)
+        self.assertEqual(headline, "alive")
+        self.assertIn("pid=10972", detail)
+        self.assertEqual(calls["n"], 2)
+
+    def test_a_bot_that_stopped_logging_still_pages(self):
+        self._log((ha.LOG_ALIVE_SECS + 60, "[IMM] last words"))
+        patch, _ = self._ps_pids("", "")
+        with patch:
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "PROCESS GONE")
+
+    def test_the_launchers_own_lines_are_not_the_bot(self):
+        self._log((ha.LOG_ALIVE_SECS + 60, "[IMM] last words"), (3, "launcher: bot exited 1"))
+        patch, _ = self._ps_pids("", "")
+        with patch:
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "PROCESS GONE")
+
+    def test_no_bot_log_still_pages(self):
+        patch, _ = self._ps_pids("", "")
+        with patch:
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "PROCESS GONE")
+
+    def test_the_newest_log_is_the_one_read(self):
+        old = self._log((5, "[IMM] old run"), name="incentive-mm-2026-12-10.log")
+        os.utime(old, (time.time() - 3600, time.time() - 3600))
+        self._log((ha.LOG_ALIVE_SECS + 60, "[IMM] new run, gone quiet"))
+        patch, _ = self._ps_pids("", "")
+        with patch:
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "PROCESS GONE")
+
+    def test_the_kill_switches_page_as_before(self):
+        self._log((5, "[IMM] fine"))
+        patch, calls = self._ps_pids("", "10972")
+        with patch, mock.patch.object(ha, "LOG_ALIVE_SECS", 0.0), \
+                mock.patch.object(ha, "PID_TRIES", 1):
+            ok, headline, _ = ha.probe()
+        self.assertFalse(ok)
+        self.assertEqual(headline, "PROCESS GONE")
+        self.assertEqual(calls["n"], 1)
 
 
 class ProbeRestartWindow(_ProbeFixture):
