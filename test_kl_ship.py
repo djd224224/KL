@@ -149,6 +149,65 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(kl_ship.in_window(summer))
 
 
+class BatchPlanTests(unittest.TestCase):
+    """THE BATCH PLAN: the start minute and what fits, from each module's measured time."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.ship = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def t(self, hh, mm, ss=0):
+        return datetime(2026, 12, 6, hh, mm, ss, tzinfo=timezone.utc)
+
+    def test_the_times_keep_the_last_runs(self):
+        for secs in (10, 20, 30, 40, 50, 60):
+            kl_ship.note_test_time(self.ship, "test_a", secs)
+        self.assertEqual(kl_ship.test_times(self.ship), {"test_a": [20.0, 30.0, 40.0, 50.0, 60.0]})
+        with open(os.path.join(self.ship, kl_ship.TEST_TIMES_FILE), "w", encoding="utf-8") as f:
+            f.write("{not json")
+        self.assertEqual(kl_ship.test_times(self.ship), {})          # unread: the seeds plan it
+
+    def test_a_module_is_planned_at_its_longest_recent_run(self):
+        times = {"test_a": [100.0, 400.0, 200.0]}
+        self.assertEqual(kl_ship.module_secs(times, "test_a"), 400.0)
+        self.assertEqual(kl_ship.module_secs({}, "test_incentive_mm"),
+                         kl_ship.TEST_S_SEED["test_incentive_mm"])
+        self.assertEqual(kl_ship.module_secs({}, "test_never_run"), kl_ship.TEST_S_DEFAULT)
+        self.assertEqual(kl_ship.batch_modules([{"tests": ["a", "b"]}, {"tests": ["b", "c"]}]),
+                         ["a", "b", "c"])
+        self.assertEqual(kl_ship.plan_secs(["test_a"], times),
+                         kl_ship.BATCH_OVERHEAD_S + kl_ship.BATCH_MARGIN * 400.0)
+
+    def test_the_start_is_as_early_as_the_queue_needs(self):
+        e = lambda *m: {"tests": list(m)}                                   # noqa: E731
+        times = {"test_a": [120.0], "test_b": [600.0], "test_c": [3000.0]}
+        self.assertEqual(kl_ship.batch_start_min([], times), 45)            # nothing: the latest
+        self.assertEqual(kl_ship.batch_start_min([e("test_a")], times), 45) # 3.5 min: minute 45
+        # 60 + 1.25 x 720 = 960 s = 16 min: done by minute 50 from minute 34
+        self.assertEqual(kl_ship.batch_start_min([e("test_a"), e("test_b", "test_a")], times), 34)
+        self.assertEqual(kl_ship.batch_start_min([e("test_c")], times), 25)  # never before 25
+        self.assertTrue(kl_ship.in_batch_phase(self.t(23, 34), 34))
+        self.assertFalse(kl_ship.in_batch_phase(self.t(23, 33, 59), 34))
+        self.assertFalse(kl_ship.in_batch_phase(self.t(23, 55), 34))
+        self.assertEqual(kl_ship.next_batch_start(self.t(23, 10), 34), self.t(23, 34))
+        self.assertEqual(kl_ship.next_batch_start(self.t(23, 56), 34),
+                         datetime(2026, 12, 7, 0, 34, tzinfo=timezone.utc))
+
+    def test_what_fits_is_taken_oldest_first(self):
+        times = {"test_big": [600.0], "test_a": [60.0], "test_b": [60.0]}
+        q = [{"sha": "1", "tests": ["test_a"]}, {"sha": "2", "tests": ["test_big"]},
+             {"sha": "3", "tests": ["test_b", "test_a"]}]
+        take, wait = kl_ship.fit_batch(q, 600.0, times)        # 60 + 1.25 x 120 = 210 s fits
+        self.assertEqual([x["sha"] for x in take], ["1", "3"])
+        self.assertEqual([x["sha"] for x in wait], ["2"])        # first in line next hour
+        take, wait = kl_ship.fit_batch(q, 1200.0, times)
+        self.assertEqual([x["sha"] for x in take], ["1", "2", "3"])
+        self.assertEqual(wait, [])
+
+
 class BotModulesTests(Base):
     def test_imports_found_top_level_and_lazy(self):
         mods = kl_ship.bot_modules(self.repo.live, "HEAD")
@@ -796,6 +855,11 @@ class BatchTests(Base):
     def queue(self):
         return kl_ship.queue_read(self.ship)
 
+    def set_times(self, times):
+        os.makedirs(self.ship, exist_ok=True)
+        with open(os.path.join(self.ship, kl_ship.TEST_TIMES_FILE), "w", encoding="utf-8") as f:
+            json.dump(times, f)
+
     def rows(self):
         return kl_ship.read_rows(self.ship)
 
@@ -966,11 +1030,71 @@ class BatchTests(Base):
     def test_never_landing_gives_up_after_the_max_windows(self):
         a = self.repo.change({"imm_helper.py": "Y = 3\n"})
         self.repo.commit_on_live("tool.py", "Z = 9\n")
-        self.test_minutes = 11
+        self.test_minutes = 31              # longer than any window, even one built from minute 25
         self.assertEqual(self.land(a), kl_ship.EXIT_REFUSED, self.text())
         self.assertFalse(self.contains(a))
+        self.assertEqual(len(self.ran), 1)  # the next windows plan the measured 31 min: no run
+        self.assertIn("more than any window has: land it with --now", self.text())
         self.assertIn(f"not landed in {kl_ship.BATCH_MAX_WINDOWS} windows", self.text())
         self.assertEqual(self.queue()["entries"], [])
+
+    # ------------------------------------------------------------ the batch plan
+
+    def test_a_heavy_queue_starts_the_batch_early_and_lands_in_its_hour(self):
+        """12/12: 6 changes, ~11+ min of tests one by one, and a batch fixed at minute 45: out of
+        time at 07:50 and 08:50 ET, nothing landed. Planned on the measured times it starts in
+        time."""
+        b = self.repo.change({"imm_lazy.py": "def g():\n    return 2\n"})
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.other_waiter(b, tests=("test_b",))
+        self.set_times({"test_a": [540.0], "test_b": [360.0]})     # 15 min one by one
+        self.clock.t = datetime(2026, 12, 6, 23, 10, tzinfo=timezone.utc)
+        self.test_minutes = 7.5
+        starts = []
+
+        def runner(wt, m):
+            starts.append(self.clock.t)
+            return self.fake_tests(wt, m)
+        self.assertEqual(self.land(a, tests="test_a test_b", test_runner=runner), kl_ship.EXIT_OK,
+                         self.text())
+        # 60 + 1.25 x 900 = 1,185 s: 20 min, so the batch starts at minute 30
+        self.assertEqual(starts[0], datetime(2026, 12, 6, 23, 30, tzinfo=timezone.utc))
+        self.assertEqual(self.clock.t.hour, 23)                       # landed in its own hour
+        self.assertTrue(kl_ship.in_window(self.clock.t))
+        self.assertTrue(self.contains(a) and self.contains(b))
+        self.assertIn("built from ET minute 30", self.text())
+        self.assertIn("window batch plan: 2 module(s), ~20 min planned, 25 min left", self.text())
+        self.assertEqual(kl_ship.test_times(self.ship),
+                         {"test_a": [540.0, 450.0], "test_b": [360.0, 450.0]})
+
+    def test_what_doesnt_fit_waits_and_is_first_in_the_next_window(self):
+        b = self.repo.change({"imm_lazy.py": "def g():\n    return 2\n"})
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.other_waiter(b, tests=("test_b",))
+        self.set_times({"test_a": [900.0], "test_b": [900.0]})     # 30 min together: no window
+        self.assertEqual(self.land(a, tests="test_a"), kl_ship.EXIT_OK, self.text())
+        q = self.queue()
+        self.assertTrue(q["outcomes"][b]["ok"])                    # the older one, this hour
+        self.assertEqual(q["windows"]["2026-12-06T23"]["landed"], [b])
+        self.assertIn(f"{a[:7]} waits for the next window", self.text())
+        self.assertTrue(self.contains(a) and self.contains(b))     # the newer one, next hour
+        self.assertEqual(self.clock.t.hour, 0)
+        self.assertEqual(q["windows"]["2026-12-07T00"]["landed"], [self.repo.head()])
+        self.assertEqual([m for m, _ in self.ran], ["test_a"])
+
+    def test_a_late_joiner_that_doesnt_fit_waits_for_the_next_hour(self):
+        a = self.repo.change({"imm_helper.py": "Y = 3\n"})
+        self.repo.commit_on_live("tool.py", "Z = 9\n")            # not alone on main: tested
+        self.set_times({"test_a": [300.0]})                         # 60 + 375 s > 4 min left
+        wid = "2026-12-06T23"
+        self.clock.t = datetime(2026, 12, 6, 23, 51, tzinfo=timezone.utc)
+        kl_ship.queue_update(self.ship, lambda q: q["windows"].__setitem__(
+            wid, {"landed": ["0" * 40], "late": False, "at": "2026-12-06T23:50:00+00:00"}), self.clock.t)
+        self.assertEqual(self.land(a), kl_ship.EXIT_OK, self.text())
+        self.assertEqual(len(self.ran), 1)                          # never started past its time
+        self.assertEqual(self.clock.t.hour, 0)
+        self.assertTrue(self.contains(a))
+        self.assertTrue(self.queue()["windows"][wid]["late"])
 
     def test_a_waiter_whose_kl_ship_has_gone_is_dropped(self):
         b = self.repo.change({"tool.py": "Z = 5\n", "imm_helper.py": "Y = 9\n"})
@@ -1139,7 +1263,9 @@ class BatchTests(Base):
         printed = []
         self.assertEqual(kl_ship.show_queue(ship, out=printed.append), kl_ship.EXIT_OK)
         self.assertIn("queued for the window's batch: 1", printed[0])
-        self.assertIn("its kl_ship has gone", printed[1])
+        self.assertIn("plan: 1 module(s), ~2 min", printed[1])
+        self.assertIn("the batch starts at ET minute 45", printed[1])
+        self.assertIn("its kl_ship has gone", printed[2])
         with contextlib.redirect_stdout(io.StringIO()) as buf:
             self.assertEqual(kl_ship.main(["--repo", self.repo.live, "queue"]), kl_ship.EXIT_OK)
         self.assertIn("queued for the window's batch: 1", buf.getvalue())

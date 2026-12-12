@@ -39,14 +39,22 @@ everything landed that hour, from every session. Then:
 
 THE WINDOW BATCH (Jack 2026-12-10: "Yes, build C"). A bot change landed with --tests
 "MODULES" (the test modules P7 runs for it) joins the window's queue instead of racing the
-hour's other changes. From ET minute 45 one waiting kl_ship merges every queued change onto
-live main in a temporary worktree, runs the union of their test modules on the merged commit,
-and at minute 50 fast-forwards live main to it: one landing and one restart for all of them.
-A change whose merge conflicts, whose own modules fail there, or whose files are hand-edited in
-the live tree is held (exit 2, the reason printed); the rest land. One alone on top of main
-lands as its own sha, not re-tested; out of time by minute 54, all wait for the next window.
-Every other landing waits while a batch holds the landing lock, so main can't move under it.
-Without --tests a bot change waits and races as before.
+hour's other changes. One waiting kl_ship merges every queued change onto live main in a
+temporary worktree, runs the union of their test modules on the merged commit, and at minute 50
+fast-forwards live main to it: one landing and one restart for all of them. A change whose merge
+conflicts, whose own modules fail there, or whose files are hand-edited in the live tree is held
+(exit 2, the reason printed); the rest land. One alone on top of main lands as its own sha, not
+re-tested. Every other landing waits while a batch holds the landing lock, so main can't move
+under it. Without --tests a bot change waits and races as before.
+
+THE BATCH PLAN (Jack 2026-12-12: "Do this task here: Fix kl_ship window batches running out of
+time"). The batch starts as early as the queue's tests need -- each module's longest of its last
+5 batch runs (test_times.json in the ship folder), x1.25, plus a minute -- from minute 45 back to
+minute 25 at the earliest, so it is done by minute 50; and it takes the queued changes oldest
+first while they fit before minute 54: one that doesn't waits for the next window, first in
+line there. Fixed at minute 45 the batch had 10 minutes, and the 07:50 and 08:50 ET batches of
+12/12 (6 changes, 14-18 modules, ~11+ min run one by one) ran out of time and landed nothing,
+twice, while the queue only grew: three --now landings that day got the changes out.
 
 THE SCAN. The repo is PUBLIC (github.com, origin). Before any push the range GitHub
 lacks is scanned: added lines for private-key blocks, cloud/API token shapes, long
@@ -600,15 +608,32 @@ def _fast_forward(repo: str, p: Dict, *, waited: float, now: bool, reason: str, 
 #   exits 2 with the reason, and the rest land. A failing module's output tail is in the ship
 #   folder as batch_test_MODULE.txt.
 # - A change that alone sits on top of live main lands as its own sha, not re-tested.
-# - Out of time by minute 54: everything waits for the next window (BATCH_MAX_WINDOWS at most).
+# - THE BATCH PLAN (12/12): it starts as early as its queue's tests need (BATCH_EARLIEST_MIN at
+#   the earliest, BATCH_START_MIN at the latest), planned on each module's measured time; and it
+#   takes the changes oldest first while their tests fit before minute 54 -- the rest wait for
+#   the next window, first in line there. Still out of time by minute 54 (a plan short of the
+#   run: the run's times are kept, so the next plan is longer): everything waits for the next
+#   window (BATCH_MAX_WINDOWS at most).
 # - While the batch is built and landed, every other landing waits for the batch lock, so main
 #   cannot move under it; a change waiting in the queue whose kl_ship process has gone is
 #   dropped, never landed unwatched.
 # - The locks are OS locks (msvcrt / flock) held by an open file: they go the moment their
 #   process dies, so there is never a stale lock to clear.
-BATCH_START_MIN = 45
+BATCH_START_MIN = 45          # the latest the batch starts; earlier when its queue's tests need it
+BATCH_EARLIEST_MIN = 25       # ... but never before this minute
+BATCH_MARGIN = 1.25           # each module's planned time = its longest recent run x this
+BATCH_OVERHEAD_S = 60.0       # the batch's worktree, merges and landing checks
+TEST_TIMES_FILE = "test_times.json"     # {module: [seconds of its last batch runs]}
+TEST_TIMES_KEEP = 5
+TEST_S_DEFAULT = 60.0         # a module no batch has run yet
+# a module no batch has run yet: the longest of its runs on the box 2026-12-12 (one at a time,
+# the box short of RAM), rounded up; the batch's own runs replace these
+TEST_S_SEED = {"test_incentive_mm": 270.0, "test_imm_test_sandbox": 170.0, "test_imm_dashboard": 80.0,
+               "test_risk_daemon": 40.0, "test_pvd_scan_budget": 40.0, "test_pvd_scan_left_out": 40.0,
+               "test_imm_quote_gaps": 40.0, "test_pvd_scan_held": 30.0,
+               "test_imm_earnings_overrides": 30.0}
 BATCH_POLL_S = 20.0
-BATCH_LOCK_WAIT_S = 25 * 60
+BATCH_LOCK_WAIT_S = 35 * 60   # a batch from minute 25 holds the landing lock until it lands (50-54)
 BATCH_MAX_WINDOWS = 3
 TEST_TIMEOUT_S = 600          # the window's whole budget (:45-:54): past it the batch is late
 QUEUE_FILE, QUEUE_LOCK, BATCH_LOCK, WAIT_DIR = "queue.json", "queue.lock", "batch.lock", "wait"
@@ -684,18 +709,94 @@ def window_end(t: datetime) -> datetime:
     return t.replace(minute=WINDOW_LAST_MIN, second=59, microsecond=0)
 
 
-def in_batch_phase(t: datetime) -> bool:
-    return BATCH_START_MIN <= t.astimezone(timezone.utc).minute <= WINDOW_LAST_MIN
+def in_batch_phase(t: datetime, start_min: int = BATCH_START_MIN) -> bool:
+    return start_min <= t.astimezone(timezone.utc).minute <= WINDOW_LAST_MIN
 
 
-def next_batch_start(t: datetime) -> datetime:
+def next_batch_start(t: datetime, start_min: int = BATCH_START_MIN) -> datetime:
     t = t.astimezone(timezone.utc)
-    if in_batch_phase(t):
+    if in_batch_phase(t, start_min):
         return t
-    start = t.replace(minute=BATCH_START_MIN, second=0, microsecond=0)
+    start = t.replace(minute=start_min, second=0, microsecond=0)
     if t.minute > WINDOW_LAST_MIN:
         start += timedelta(hours=1)
     return start
+
+
+# ---------------------------------------------------------------- the batch plan
+
+def test_times(ship_dir: str) -> Dict[str, List[float]]:
+    """{module: [seconds of its last batch runs]}; {} when unread."""
+    d = _read_json(os.path.join(ship_dir, TEST_TIMES_FILE), {})
+    if not isinstance(d, dict):
+        return {}
+    out: Dict[str, List[float]] = {}
+    for m, v in d.items():
+        if isinstance(v, list):
+            secs = [float(x) for x in v if isinstance(x, (int, float)) and x >= 0]
+            if secs:
+                out[str(m)] = secs[-TEST_TIMES_KEEP:]
+    return out
+
+
+def note_test_time(ship_dir: str, module: str, secs: float) -> None:
+    """Keep a batch run's time (only the batch, under the batch lock, writes the file)."""
+    d = test_times(ship_dir)
+    d[module] = (d.get(module, []) + [round(max(0.0, secs), 1)])[-TEST_TIMES_KEEP:]
+    os.makedirs(ship_dir, exist_ok=True)
+    p = os.path.join(ship_dir, TEST_TIMES_FILE)
+    tmp = p + f".{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, indent=1, sort_keys=True)
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def module_secs(times: Dict[str, List[float]], module: str) -> float:
+    """A module's planned run: its longest of the last runs kept; else the seed, else default."""
+    runs = times.get(module) or []
+    return max(runs) if runs else TEST_S_SEED.get(module, TEST_S_DEFAULT)
+
+
+def batch_modules(entries: Sequence[Dict]) -> List[str]:
+    """The union of the entries' test modules, in queue order."""
+    mods: List[str] = []
+    for e in entries:
+        for m in e.get("tests") or []:
+            if m not in mods:
+                mods.append(m)
+    return mods
+
+
+def plan_secs(modules: Sequence[str], times: Dict[str, List[float]]) -> float:
+    return BATCH_OVERHEAD_S + BATCH_MARGIN * sum(module_secs(times, m) for m in modules)
+
+
+def batch_start_min(entries: Sequence[Dict], times: Dict[str, List[float]]) -> int:
+    """The minute the batch starts so its planned tests are done by minute 50: minute 45 at the
+    latest, BATCH_EARLIEST_MIN at the earliest."""
+    need_min = -(-plan_secs(batch_modules(entries), times) // 60)       # ceil
+    return int(max(BATCH_EARLIEST_MIN, min(BATCH_START_MIN, WINDOW_FIRST_MIN - need_min)))
+
+
+def fit_batch(entries: Sequence[Dict], budget_s: float,
+              times: Dict[str, List[float]]) -> Tuple[List[Dict], List[Dict]]:
+    """(the entries the batch takes, the ones that wait): oldest first, each taken while the
+    union of the taken ones' modules is planned to run inside budget_s; one that doesn't fit
+    waits (a later one whose modules do still fits)."""
+    take: List[Dict] = []
+    wait: List[Dict] = []
+    for e in entries:
+        if plan_secs(batch_modules(take + [e]), times) <= budget_s:
+            take.append(e)
+        else:
+            wait.append(e)
+    return take, wait
 
 
 def _read_json(path: str, default):
@@ -953,13 +1054,40 @@ def run_window_batch(repo: str, *, clock: Callable[[], datetime], sleep: Callabl
         return
     out(f"window batch {wid}: {len(entries)} change(s) queued: "
         f"{', '.join(e['sha'][:7] for e in entries)}")
+    # THE BATCH PLAN: oldest first while the tests fit before minute 54; the rest wait
+    times = test_times(ship_dir)
+    budget = (window_end(t0) - clock()).total_seconds()
+    take, wait = fit_batch(entries, budget, times)
+    if not take and head and is_ancestor(repo, head, entries[0]["sha"]):
+        take, wait = [entries[0]], entries[1:]          # alone on main it lands untested
+    for e in wait:
+        own = plan_secs(e.get("tests") or [], times)
+        out(f"window batch: {e['sha'][:7]} waits for the next window: its tests would run past "
+            f"minute {WINDOW_LAST_MIN} (planned ~{plan_secs(batch_modules(take + [e]), times) / 60:.0f}"
+            f" min with the rest, {budget / 60:.0f} min left)"
+            + (f"; on its own they need ~{own / 60:.0f} min, more than any window has: land it with "
+               f"--now and a reason" if own > (WINDOW_LAST_MIN + 1 - BATCH_EARLIEST_MIN) * 60 else ""))
+    if not take:
+        mark_window(late=True)
+        return
+    if wait:
+        entries = take
+    out(f"window batch plan: {len(batch_modules(entries))} module(s), ~"
+        f"{plan_secs(batch_modules(entries), times) / 60:.0f} min planned, {budget / 60:.0f} min "
+        f"left before minute {WINDOW_LAST_MIN}")
+
+    def timed_runner(wt: str, module: str) -> int:
+        t1 = clock()
+        rc = test_runner(wt, module)
+        note_test_time(ship_dir, module, (clock() - t1).total_seconds())
+        return rc
     pre: Dict[str, str] = {}
     for e in entries:
         bad = live_tree_problems(repo, change_files(repo, e["sha"]), head)
         if bad:
             pre[e["sha"]] = "; ".join(bad) + ": commit or undo that edit, then land again"
     rest = [e for e in entries if e["sha"] not in pre]
-    res = (build_batch(repo, rest, clock=clock, deadline=window_end(t0), test_runner=test_runner,
+    res = (build_batch(repo, rest, clock=clock, deadline=window_end(t0), test_runner=timed_runner,
                        out=out) if rest else
            {"sha": None, "base": head, "included": [], "held": {}, "late": False, "tested": []})
     held = {**pre, **res["held"]}
@@ -1038,9 +1166,11 @@ def _land_queued(repo: str, p: Dict, ch: Dict, tests: List[str], *, clock, sleep
                                  "at": t0.isoformat(timespec="seconds")})
             q["outcomes"].pop(full, None)
         queue_update(ship_dir, put, t0)
+        q0 = queue_read(ship_dir)
         out(f"queued for the landing window's batch with {len(tests)} test module(s): "
-            f"{' '.join(tests)}; the batch is built from ET minute {BATCH_START_MIN} and lands at "
-            f"{WINDOW_FIRST_MIN}")
+            f"{' '.join(tests)}; the batch is built from ET minute "
+            f"{batch_start_min(q0['entries'], test_times(ship_dir))} (as early as the queue's tests "
+            f"need, from {BATCH_EARLIEST_MIN} to {BATCH_START_MIN}) and lands at {WINDOW_FIRST_MIN}")
         seen, ran = set(), set()        # windows waited through; batches this process ran
         while True:
             q = queue_read(ship_dir)
@@ -1063,7 +1193,8 @@ def _land_queued(repo: str, p: Dict, ch: Dict, tests: List[str], *, clock, sleep
                 out(f"{full[:7]} is on live main ({head[:7]}): landed outside the queue")
                 return EXIT_OK
             t = clock()
-            if in_batch_phase(t):
+            start_min = batch_start_min(q["entries"], test_times(ship_dir))
+            if in_batch_phase(t, start_min):
                 wid = window_id(t)
                 seen.add(wid)
                 if len(seen) > BATCH_MAX_WINDOWS:
@@ -1083,8 +1214,12 @@ def _land_queued(repo: str, p: Dict, ch: Dict, tests: List[str], *, clock, sleep
                         finally:
                             bl.release()
                         continue
-            rem = (next_batch_start(clock()) - clock()).total_seconds()
-            sleep(BATCH_POLL_S if rem <= 0 else max(1.0, min(300.0, rem)))
+            t = clock()
+            rem = (next_batch_start(t, start_min) - t).total_seconds()
+            # past the earliest start the queue can grow and move the start earlier: look each minute
+            cap = 60.0 if BATCH_EARLIEST_MIN <= t.astimezone(timezone.utc).minute <= WINDOW_LAST_MIN \
+                else 300.0
+            sleep(BATCH_POLL_S if rem <= 0 else max(1.0, min(cap, rem)))
     finally:
         try:
             queue_update(ship_dir, lambda q: q.__setitem__(
@@ -1116,6 +1251,12 @@ def hold_landing_lock(ship_dir: str, clock, sleep, out: Out) -> Optional[FileLoc
 def show_queue(ship_dir: str, out: Out = print) -> int:
     q = queue_read(ship_dir)
     out(f"queued for the window's batch: {len(q['entries'])}")
+    if q["entries"]:
+        times = test_times(ship_dir)
+        mods = batch_modules(q["entries"])
+        out(f"  plan: {len(mods)} module(s), ~{plan_secs(mods, times) / 60:.0f} min "
+            f"(each module's longest recent run x{BATCH_MARGIN}); the batch starts at ET minute "
+            f"{batch_start_min(q['entries'], times)}")
     for e in q["entries"]:
         alive = wait_lock(ship_dir, e["sha"]).held_elsewhere()
         out(f"  {e['sha'][:7]} since {e.get('at')}: {' '.join(e.get('tests') or [])}"
