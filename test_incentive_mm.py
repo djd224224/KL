@@ -5,6 +5,7 @@ import contextlib
 import csv
 import glob
 import json
+import math
 import os
 import tempfile
 import time
@@ -27252,6 +27253,121 @@ class TestCorrGroups(unittest.TestCase):
             self.assertEqual(imm.corr_side_rooms("KXRAINLAXM-26DEC-4", 50.0, st),
                              (float("inf"), float("inf")))
 
+    # ONE UNDERLYING (Jack 2026-12-12: "build A at $3k", after "is there global risk
+    # protection that doesnt allow too much exposure in one direction on any crypto coin,
+    # fx, metal"; then "set it at $5k"): every "above K" strike of a coin's / an FX pair's /
+    # a metal's / the S&P's *EVENT ladder, all events and dates, is one group; 2 daily
+    # sigmas, $5,000.
+    BTC = "KXBTCEVENT-18DEC260330-T4700000"
+
+    @staticmethod
+    def _n(x):
+        return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+    def test_underlying_membership(self):
+        g = imm.corr_groups
+        self.assertEqual(imm.CORR_KINDS["und"], (2.0, 5000.0))
+        for t, k in ((self.BTC, "und:BTC"), ("KXBTCEVENT-04FEB270915-T4750000", "und:BTC"),
+                     ("KXETHEVENT-18NOV261430-T200000", "und:ETH"),
+                     ("KXHYPEEVENT-04FEB270915-T6700", "und:HYPE"),
+                     ("KXEURUSDEVENT-03DEC260930-T11075", "und:EURUSD"),
+                     ("KXUSDMXNEVENT-27JAN271500-T201500", "und:USDMXN"),
+                     ("KXGOLDEVENT-26NOV1517-T390000", "und:GOLD"),
+                     ("KXSILVEREVENT-23DEC260930-T54500", "und:SILVER"),
+                     ("KXINXEVENT-30DEC261415-T780000", "und:INX")):
+            self.assertEqual(g(t), ((k, 1),), t)
+        # not an "above K" strike, not a strike at all, or another series of the coin
+        for t in ("KXBTCEVENT-18DEC260330", "KXBTCEVENT-18DEC260330-B4700000",
+                  "KXBTCEVENT-18DEC260330-T", "KXBTCD-26DEC1117-T47000", "KXBTCPRICE-26DEC31-T50000",
+                  "KXEURUSD-26DEC11-T1.08"):
+            self.assertEqual(g(t), (), t)
+        # an FX series taken off FX_EVENT_SERIES is no group's
+        with mock.patch.object(imm, "FX_EVENT_SERIES", frozenset({"KXGOLDEVENT"})):
+            self.assertEqual(g("KXEURUSDEVENT-03DEC260930-T11075"), ())
+            self.assertEqual(g("KXGOLDEVENT-26NOV1517-T390000"), (("und:GOLD", 1),))
+
+    def test_underlying_move_is_the_live_fairs_sigma_move(self):
+        # p 0.5, 6 days at 2.76%/day: z = 2 x 0.0276 / (0.0276 x sqrt 6) = 0.8165 -> 29.29c
+        snap = {"markets": {self.BTC: {"p": 0.5, "sigma": 0.0276, "t_days": 6.0}}}
+        z = 2.0 / math.sqrt(6.0)
+        with mock.patch.dict(imm._crypto_event_state, {"snap": snap}):
+            up = imm.corr_und_move_c(self.BTC, 1, 2.0)
+            self.assertAlmostEqual(up, 100 * (self._n(z) - 0.5), places=6)
+            self.assertAlmostEqual(imm.corr_und_move_c(self.BTC, -1, 2.0), up, places=6)
+            self.assertAlmostEqual(up, 29.29, places=2)
+            # the stress: short 2,000 loses $585.8 if BTC rises 2 sigmas, gains it if it falls
+            g = imm.corr_group_stress({self.BTC: -2000.0}, lambda t: 50.0)["und:BTC"]
+            self.assertAlmostEqual(g["up"], -2000 * up / 100.0, places=4)
+            self.assertAlmostEqual(g["down"], 2000 * up / 100.0, places=4)
+            # ...and the book's mid does not enter it: a thin book reading 89c changes nothing
+            g89 = imm.corr_group_stress({self.BTC: -2000.0}, lambda t: 89.0)["und:BTC"]
+            self.assertAlmostEqual(g89["up"], g["up"], places=6)
+        # a deep strike barely moves: p 0.99, a day out
+        snap = {"markets": {self.BTC: {"p": 0.99, "sigma": 0.0276, "t_days": 1.0}}}
+        with mock.patch.dict(imm._crypto_event_state, {"snap": snap}):
+            x = 2.3263478740408408               # N^-1(0.99)
+            self.assertAlmostEqual(imm.corr_und_move_c(self.BTC, 1, 2.0),
+                                   100 * (self._n(x + 2.0) - 0.99), places=4)
+            self.assertAlmostEqual(imm.corr_und_move_c(self.BTC, -1, 2.0),
+                                   100 * (0.99 - self._n(x - 2.0)), places=4)
+
+    def test_underlying_cap_holds_back_the_adding_side_only(self):
+        snap = {"markets": {self.BTC: {"p": 0.5, "sigma": 0.0276, "t_days": 6.0},
+                            "KXBTCEVENT-18DEC260330-T4800000": {"p": 0.5, "sigma": 0.0276, "t_days": 6.0}}}
+        other = "KXBTCEVENT-18DEC260330-T4800000"
+        mv = 100 * (self._n(2.0 / math.sqrt(6.0)) - 0.5)
+        with mock.patch.dict(imm._crypto_event_state, {"snap": snap}), \
+                mock.patch.object(imm, "CORR_GROUP_CAPS", {}):
+            # 12/12's book: short BTC, -$2,086 if it rises -> $2,914 of room for more asks
+            st = {"und:BTC": {"up": -2086.0, "down": 2400.0, "net": -8358.0, "n": 4}}
+            b, s = imm.corr_side_rooms(other, 50.0, st)
+            self.assertAlmostEqual(s, 2914.0 / (mv / 100.0), places=3)
+            self.assertAlmostEqual(b, (5000.0 + 2400.0) / (mv / 100.0), places=3)
+            # at the cap: asks rest nothing anywhere on BTC; bids (they close the short) go on
+            st = {"und:BTC": {"up": -5100.0, "down": 3500.0, "net": -12000.0, "n": 5}}
+            b, s = imm.corr_side_rooms(other, 50.0, st)
+            self.assertEqual(s, 0.0)
+            self.assertGreater(b, 20000.0)
+            self.assertEqual(imm.corr_blocked_dirs("und:BTC", st["und:BTC"]), (1,))
+            self.assertEqual(imm.corr_dir_label("und:BTC", 1), "BTC up")
+            self.assertEqual(imm.corr_dir_label("und:BTC", -1), "BTC down")
+            self.assertEqual(imm.corr_shock_desc("und:BTC"), "2 daily sigmas")
+            # another coin's room is its own: ETH has no read here -> 20c, $5,000 / 20c a side
+            for r in imm.corr_side_rooms("KXETHEVENT-18DEC260330-T150000", 50.0, st):
+                self.assertAlmostEqual(r, 25000.0)
+        # IMM_CORR_UND_CAP=0 turns the kind off
+        with mock.patch.dict(imm.CORR_KINDS, {"und": (2.0, 0.0)}):
+            self.assertEqual(imm.corr_side_rooms(other, 50.0, st), (math.inf, math.inf))
+
+    def test_fx_strike_moves_off_its_risk_view_cut_ones_too(self):
+        t = "KXUSDJPYEVENT-17DEC261930-T16000"
+        r = {"p": 0.8, "sd": 0.01, "sig_d": 0.0042}
+        snap = {"markets": {t: {"series": "KXUSDJPYEVENT", "cut": True,
+                                "err": "within 12 h of its measurement", "risk": r}},
+                "series": {}}
+        x = 0.8416212335729143                    # N^-1(0.8)
+        with mock.patch.dict(imm._fx_event_state, {"snap": snap}):
+            self.assertAlmostEqual(imm.corr_und_move_c(t, 1, 2.0),
+                                   100 * (self._n(x + 0.84) - 0.8), places=4)
+            self.assertEqual(imm.corr_groups(t), (("und:USDJPY", 1),))
+            why, _inp, caps = imm.fx_event_gate(t, time.time())
+            self.assertTrue(why)                  # the cut strike still stands aside
+            self.assertIsNone(caps)
+
+    def test_underlying_with_no_read_moves_the_flat_fallback(self):
+        with mock.patch.dict(imm._crypto_event_state, {"snap": None}), \
+                mock.patch.dict(imm._fx_event_state, {"snap": None}):
+            self.assertIsNone(imm.corr_und_move_c(self.BTC, 1, 2.0))
+            self.assertEqual(imm.corr_member_move_c("und:BTC", self.BTC, 1, 1, 50.0), 20.0)
+            self.assertEqual(imm.corr_member_move_c("und:BTC", self.BTC, 1, 1, 95.0), 5.0)
+            self.assertEqual(imm.corr_member_move_c("und:BTC", self.BTC, 1, -1, 95.0), 20.0)
+            # a strike missing from a live read, or one the read could not price, too
+        with mock.patch.dict(imm._crypto_event_state, {"snap": {"markets": {self.BTC: {"err": "x"}}}}):
+            self.assertEqual(imm.corr_member_move_c("und:BTC", self.BTC, 1, 1, 50.0), 20.0)
+        # the other kinds are untouched: rain still moves its flat 20c
+        self.assertEqual(imm.corr_member_move_c("rain:2026-12", "KXRAINLAXM-26DEC-4", 1, 1, 50.0),
+                         imm.corr_move_c(1, 1, 50.0, imm.CORR_KINDS["rain"][0]))
+
     def test_at_a_red_cap_the_blue_adding_sides_stop(self):
         # long blue to the red cap: no D bid, no R ask; the D ask and R bid quote
         st = {"party:2028": {"up": 300.0, "down": -5000.0, "net": 30000.0, "n": 80}}
@@ -27364,6 +27480,7 @@ class TestCorrGroups(unittest.TestCase):
             d = imm.corr_groups_desc()
         self.assertIn("ON", d)
         self.assertIn("person 100c $7,500", d)          # Jack 2026-12-04: 1.5x ($5k before)
+        self.assertIn("und 2 daily sigmas $5,000", d)   # Jack 2026-12-12: "set it at $5k"
         with mock.patch.object(imm, "CORR_GROUPS_MODE", "off"):
             self.assertIn("OFF", imm.corr_groups_desc())
 
@@ -27372,7 +27489,9 @@ class TestCorrGroups(unittest.TestCase):
         self.assertEqual(imm.CORR_KINDS, {"rain": (20.0, 1000.0), "snow": (20.0, 1000.0),
                                           "precip": (20.0, 2000.0),
                                           "party": (20.0, 5000.0), "person": (100.0, 7500.0),
-                                          "home": (20.0, 1000.0)})     # Jack 2026-12-11
+                                          "home": (20.0, 1000.0),     # Jack 2026-12-11
+                                          "und": (2.0, 5000.0)})
+        self.assertEqual(imm.CORR_UND_FALLBACK_C, 20.0)
 
 
 class TestVercelOssStop(unittest.TestCase):
@@ -47887,6 +48006,28 @@ class TestRiskGroups(unittest.TestCase):
                 self.assertIsNone(imm.risk_group(t), t)
         with mock.patch.object(imm, "election_series", lambda s: False):
             self.assertIsNone(imm.risk_group("KXSENATEMEG-26-D"))
+
+    def test_local_races_are_out_of_the_general_group(self):
+        # Jack 2026-12-12 "Yes take it out": a KXDPRESPRIMARY bid sweep held the Enid mayor's bids
+        tags = {"KXFULTONCHAIR": ["Local", "US Elections"],
+                "KXLACITYATTY": ["Mayors & local", "US Elections"],
+                "KXVOTEPRIMARY": ["Mayors & local", "US Elections"],
+                "KXDPRESPRIMARY": ["2028", "Democratic primaries", "US Elections"]}
+        cache = {"series": {s: {"t": t} for s, t in tags.items()}}
+        with mock.patch.object(imm, "election_series", lambda s: True), \
+                mock.patch.object(imm, "dash_cache", lambda name: cache):
+            for t in ("KXLOCALOK-27ENIDMAYOR-DFOR",          # office in the event only
+                      "KXLOCALLA-26CENTRALMAYOR-AMOA",
+                      "KXLOCALUT-27SLC-X",                    # KXLOCAL*, untagged
+                      "KXCHIMAYORADVANCE-27-BJOH",            # MAYOR mid-series
+                      "KXFULTONCHAIR-26-X",                   # tag "Local"
+                      "KXLACITYATTY-26-X",                    # tag "Mayors & local"
+                      "KXVOTEPRIMARY-CHIMAYOR1R27SMEN-T20"):  # a mixed series' mayor event
+                self.assertIsNone(imm.risk_group(t), t)
+            # the mixed series' Senate primary event stays with the general races
+            self.assertEqual(imm.risk_group("KXVOTEPRIMARY-SENATENYD28AOCA-T50"), "US general elections")
+            self.assertEqual(imm.risk_group("KXDPRESPRIMARY-28NV-JTAL"), "US general elections")
+            self.assertEqual(imm.risk_group("KXLOCALOK-27ENIDMAYOR"), None)   # by event ticker too
 
 
 class TestRiskWorstCase(unittest.TestCase):

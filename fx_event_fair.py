@@ -322,6 +322,17 @@ def strike_fair(series: str, spot: float, strike: float, t_days: float, weekday:
     return p, m, bid_max, ask_min
 
 
+def risk_view(series: str, spot: float, strike: float, t_days: float) -> dict:
+    """{"p", "sd", "sig_d"}: the model's YES probability, the log sd to the measurement and
+    one day's vol -- what the bot's per-underlying group (incentive_mm CORRELATED EXPOSURE
+    GROUPS, und:<NAME>; Jack 2026-12-12: "build A at $3k") prices a held strike's move with.
+    Cut strikes carry it too: a position held into the last 12 h still rides the price. The
+    gate never reads it (a cut strike keeps its err and stands aside)."""
+    sd = sigma(series, t_days)
+    return {"p": round(_N(math.log(spot / strike) / sd), 6), "sd": round(sd, 6),
+            "sig_d": VOL_D[series]}
+
+
 def _close_dt(market: dict) -> Optional[datetime]:
     s = market.get("close_time") or market.get("expected_expiration_time")
     if not s:
@@ -458,6 +469,11 @@ class FxEventWatch:
             if (weekday or OPEN_HOURS_CUTOFF) and hours_to_measurement(now, T) < CUTOFF_H:
                 mk[t] = {"series": s, "err": f"within {CUTOFF_H:g} h of its measurement"
                          + (" (open-market hours)" if OPEN_HOURS_CUTOFF else ""), "cut": True}
+                try:
+                    mk[t]["risk"] = risk_view(s, ser[s]["spot"], float(k),
+                                              trading_days(T, t0, weekday_from=now if weekday else None))
+                except Exception:  # noqa: BLE001 -- the risk view is extra; the cut stands
+                    pass
                 continue
             try:
                 td = trading_days(T, t0, weekday_from=now if weekday else None)
@@ -468,7 +484,8 @@ class FxEventWatch:
             mk[t] = {"series": s, "strike": float(k), "close_ts": T.timestamp(), "t_days": round(td, 4),
                      "p": round(p, 5), "margin": round(mg, 2), "bid_max": bmax, "ask_min": amin,
                      "spot": ser[s]["spot"], "spot_ts": ser[s]["mid_ts"],
-                     "hold_until": self.hold_until.get(s)}
+                     "hold_until": self.hold_until.get(s),
+                     "risk": risk_view(s, ser[s]["spot"], float(k), td)}
         self.snap = {
             "checked_ts": now_ts, "mode": "weekday" if weekday else "weekend",
             "close_at": t0.strftime("%Y-%m-%dT%H:%MZ"), "reopen": reopen.strftime("%Y-%m-%dT%H:%MZ"),

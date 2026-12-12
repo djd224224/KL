@@ -237,8 +237,19 @@ MARK_KEEP_S = 3 * 86400.0
 # logged as cap drift in each line). Limit 7's lines are 1.5x / 2x these caps.
 CORR_KINDS: Dict[str, Tuple[float, float]] = {
     "rain": (20.0, 1000.0), "snow": (20.0, 1000.0), "precip": (20.0, 2000.0),
-    "party": (20.0, 5000.0), "person": (100.0, 7500.0), "home": (20.0, 1000.0)}
+    "party": (20.0, 5000.0), "person": (100.0, 7500.0), "home": (20.0, 1000.0),
+    # und: one underlying's strike ladder (2026-12-12); its shock is 2 DAILY SIGMAS priced off
+    # the bot's live fairs, which the daemon does not read -- its own stand-in stress moves
+    # each member CORR_UND_FALLBACK_C cents (the bot's no-read fallback); the bot's fresh
+    # corr_groups.json carries the real one
+    "und": (2.0, 5000.0)}
 CORR_GROUP_CAPS: Dict[str, float] = {}
+CORR_UND_FALLBACK_C = 20.0
+# the bot's FX_EVENT_SERIES default and its crypto *EVENT pattern (_CRYPTO_ASSETS)
+FX_EVENT_SERIES = frozenset((
+    "KXGOLDEVENT,KXSILVEREVENT,KXCOPPEREVENT,KXUSDJPYEVENT,KXEURUSDEVENT,KXAUDUSDEVENT,"
+    "KXUSDMXNEVENT,KXUSDCADEVENT,KXGBPUSDEVENT,KXINXEVENT").split(","))
+_CRYPTO_EVENT_RE = re.compile(r"^KX(SOL|ETH|BTC|XRP|ZEC|HYPE|DOGE|BNB)EVENT$")
 _CORR_PARTY_RACE = frozenset({"KXHOUSERACE", "KXPRESSTATE", "KXSENATERACE", "KXGOVRACE"})
 _CORR_PARTY_CONTROL = frozenset({"CONTROLH", "CONTROLS", "KXPRESPARTY"})
 _CORR_SEATS_AT_LEAST = {"KXSENATESEATSD": 1, "KXSENATESEATSR": -1,
@@ -385,6 +396,10 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
             return ()
         mo = _corr_wx_month(p[1])
         return ((f"snow:{mo}", 1),) if mo else ()
+    if s in FX_EVENT_SERIES or _CRYPTO_EVENT_RE.match(s):
+        if len(p) == 3 and p[2][:1] == "T" and len(p[2]) > 1:
+            return ((f"und:{s[2:-5]}", 1),)
+        return ()
     if "HOME" in s:
         if not corr_home_series(s):
             return ()
@@ -437,7 +452,7 @@ def corr_group_stress(pos: Dict[str, float], mark) -> Dict[str, dict]:
         for key, s in gs:
             if not _corr_kind_on(key):
                 continue
-            shock = corr_shock_c(key)
+            shock = CORR_UND_FALLBACK_C if corr_kind(key) == "und" else corr_shock_c(key)
             g = out.setdefault(key, {"up": 0.0, "down": 0.0, "net": 0.0, "n": 0})
             g["up"] += q * s * corr_move_c(s, 1, mk, shock) / 100.0
             g["down"] -= q * s * corr_move_c(s, -1, mk, shock) / 100.0
@@ -459,6 +474,9 @@ def corr_dir_label(key: str, direction: int) -> str:
     if k == "person":
         code = key.rsplit(":", 1)[-1]
         return f"{code} rises" if direction > 0 else f"{code} fades"
+    if k == "und":
+        name = key.split(":", 1)[-1]
+        return f"{name} up" if direction > 0 else f"{name} down"
     if k == "home":
         return "home values up" if direction > 0 else "home values down"
     return "up" if direction > 0 else "down"

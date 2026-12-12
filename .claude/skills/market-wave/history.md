@@ -334,6 +334,12 @@ KXCONTROLS + KXCONTROLH 2030 (4 markets) were quoting 120 as Elections members; 
 - Jack: "yes lift, but keep the 3 per-strike pins. that should be the general rule not just for this instance". The series pin was lifted 01:38Z 12/12 (`setarg w1114-cryptoev pin-series KXBTCEVENT:200 --unset` + `run --only --write`); the three strikes keep their 200 pins.
 - Rule (pvd_waves.py `cmd_pickoffs`): a series trip is still detected, reported and texted, and each flagged market is pinned at base as before, but `--act` never adds `--pin-series`. A whole-series stand-down is a hand `setarg`, Jack's word. Same shape as KXSENATENOM on 11/14.
 
+## 12/12: one underlying's ladder is one group (\$5,000 a side)
+
+- Jack 12/11: "is there global risk protection that doesnt allow too much exposure in one direction on any crypto coin, fx, metal". There was none: the per-market side cap, the \$2,500 market cap, the sweep and group breakers and the account halts all work per market, per event or per account. At ~04:00Z 12/12 the bot held 8,358 YES short on four BTC 18DEC strikes (-\$3.4k if BTC ended above all four) and rested \$133k of BTC asks across 7 events.
+- Replay 11/13-12/12 (every *EVENT cycle row, 35 wave fills, all on Kalshi's list too; strikes priced at the model fair from hourly spot, since thin books' mids misread: EUR/USD T11075 read 89c on 12/03, fair 0c): a cap on the FILLED book's 2-sigma loss, per underlying, costs \$105 net at \$1,000 and \$0 at \$3,000 (it never bound). Capping what RESTS instead cost \$462-8,280 net at the levels tried (\$813-10,373 of reward given up).
+- Jack: "build A at \$3k", then, before it landed, "set it at \$5k" (shown that at \$3,000 a BTC drift down into the 45-48k short strikes would stop every BTC ask: -1% with 1.5 days left read \$3,051; at \$5,000 that takes about -4% with half a day left). Built as a correlated-groups kind (`und:<NAME>`), each strike's move off its live fair; see SKILL.md's MARKET \$ CAP list and the Correlated groups row.
+
 ## Open questions closed since 11/08
 
 - 11/15 ("Yes, commit"): the 11/14-11/15 wave tools and this runbook committed from KL (09225c9).
