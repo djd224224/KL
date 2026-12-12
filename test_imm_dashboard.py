@@ -2220,5 +2220,195 @@ class DarkListTests(unittest.TestCase):
         self.assertEqual(got, (None, "incentive_mm did not import"))
 
 
+
+class LiveResumeTests(unittest.TestCase):
+    """Jack 2026-12-12: "make the build faster so it doesn't take 20 min". A
+    growing day file is read on from where the last build stopped (a
+    LiveCheckpoints): the result must be the whole parse's, exactly, at any
+    cut (mid-line too), with the cut-off time and fine_from moving on."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self._old = dash.CACHE_DIR
+        dash.CACHE_DIR = os.path.join(self.dir, "cache")
+
+    def tearDown(self):
+        dash.CACHE_DIR = self._old
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _cycle_bytes(self):
+        lines = [",".join(dash._CYCLE_FIELDS)]
+        t0 = _ts("2026-09-28T04:00:00Z")
+        k = 0
+        for c in range(60):
+            ts = t0 + 30 * c + (1200 if c >= 40 else 0)       # one gap past MAX_DT
+            stamp = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for j, t in enumerate(("KXA-1", "KXB-1", "KXC-1", "KXD-1")):
+                if (c + j) % 7 == 0:
+                    continue                                  # not quoted this cycle
+                k += 1
+                r = CycleParseTests._row(stamp, t, 0.05 * (1 + (k % 5)), 864,
+                                         10 * (k % 3), 5 * (k % 2), 40, 45 if k % 2 else "")
+                r[32] = "run1" if c < 25 else "run2"
+                lines.append(",".join(str(x) for x in r))
+        return ("\n".join(lines) + "\n").encode("utf-8"), t0
+
+    def _write(self, path, data):
+        with open(path, "wb") as f:
+            f.write(data)
+
+    def test_cycle_resume_matches_the_whole_parse(self):
+        data, t0 = self._cycle_bytes()
+        path = os.path.join(self.dir, "cycle_log_2026-09-28.csv")
+        ref_path = os.path.join(self.dir, "ref", "cycle_log_2026-09-28.csv")
+        os.makedirs(os.path.dirname(ref_path))
+        n = len(data)
+        cuts = [n // 9 + 3, n // 5, n // 3 - 7, n // 2, 2 * n // 3 + 11, 5 * n // 6, n]
+        for i, cut in enumerate(cuts):
+            mt = t0 + 3000 * (i + 1) / len(cuts) + (600 if cut == n else 0)
+            ff = t0 + 300 * i
+            self._write(path, data[:cut])
+            live = dash.LiveCheckpoints("cyc")                # from disk each time
+            got = dash.parse_cycle_file(path, keep_last=True, max_ts=mt, fine_from=ff,
+                                        live=live, whole=True)
+            live.save()
+            # the whole parse of the same complete lines
+            self._write(ref_path, data[:data.rfind(b"\n", 0, cut) + 1])
+            want = dash.parse_cycle_file(ref_path, keep_last=True, max_ts=mt, fine_from=ff)
+            self.assertEqual(repr(got), repr(want), f"cut {i} at byte {cut}")
+            self.assertTrue(want["hourly"] and want["cycles"])
+        # read on to the end, no cut-off: the plain whole parse
+        got = dash.parse_cycle_file(path, keep_last=True, fine_from=t0 + 1800,
+                                    live=dash.LiveCheckpoints("cyc"), whole=True)
+        want = dash.parse_cycle_file(path, keep_last=True, fine_from=t0 + 1800)
+        self.assertEqual(repr(got), repr(want))
+        self.assertTrue(want["fine"] and want["last"] and want["rest"])
+
+    def test_cycle_checkpoint_is_not_used_when_it_does_not_fit(self):
+        data, t0 = self._cycle_bytes()
+        path = os.path.join(self.dir, "cycle_log_2026-09-28.csv")
+        self._write(path, data[:len(data) // 2])
+        live = dash.LiveCheckpoints("cyc")
+        dash.parse_cycle_file(path, keep_last=True, max_ts=t0 + 900, fine_from=t0,
+                              live=live, whole=True)
+        live.save()
+        self.assertIsNotNone(dash.LiveCheckpoints("cyc").get(path, t0 + 900))
+        # an earlier cut-off than the one read to
+        self.assertIsNone(dash.LiveCheckpoints("cyc").get(path, t0 + 600))
+        # the same file rewritten (same length, other bytes before the offset)
+        self._write(path, data[:len(data) // 2].replace(b"KXA-1", b"KXZ-1", 1))
+        self.assertIsNone(dash.LiveCheckpoints("cyc").get(path, t0 + 900))
+        # cut shorter than the offset
+        self._write(path, data[:100])
+        self.assertIsNone(dash.LiveCheckpoints("cyc").get(path, t0 + 900))
+        # and a parse that cannot use it still gives the whole parse
+        self._write(path, data)
+        got = dash.parse_cycle_file(path, keep_last=True, max_ts=t0 + 900, fine_from=t0,
+                                    live=dash.LiveCheckpoints("cyc"), whole=True)
+        self.assertEqual(repr(got), repr(dash.parse_cycle_file(
+            path, keep_last=True, max_ts=t0 + 900, fine_from=t0)))
+
+    def test_marks_resume_matches_the_whole_parse(self):
+        t0 = _ts("2026-09-28T04:00:00Z")
+        lines = []
+        for c in range(40):
+            stamp = datetime.fromtimestamp(t0 + 300 * c, timezone.utc).isoformat()
+            for j, t in enumerate(("KXA-1", "KXB-1", "KXC-1")):
+                if (c + 2 * j) % 9 == 0:
+                    continue                      # out of the book for a snapshot
+                lines.append(json.dumps({"ts": stamp, "ticker": t, "pos": 5 + j, "avg_cents": 40,
+                                         "mark_cents": 40 + (c + j) % 6}))
+        data = ("\n".join(lines) + "\n").encode("utf-8")
+        path = os.path.join(self.dir, "marks_2026-09-28.jsonl")
+        ref_path = os.path.join(self.dir, "ref", "marks_2026-09-28.jsonl")
+        os.makedirs(os.path.dirname(ref_path))
+
+        def queries():
+            return {f"q{i}": (t, t0 + 170 * i, 300) for i, t in
+                    enumerate(("KXA-1", "KXB-1", "KXC-1") * 8)}
+        n = len(data)
+        cuts = [n // 7 + 5, n // 3, n // 2 - 3, 3 * n // 4, n]
+        for i, cut in enumerate(cuts):
+            mt = t0 + 12000 * (i + 1) / len(cuts) - 1
+            self._write(path, data[:cut])
+            live = dash.LiveCheckpoints("mk")
+            qa, qb = queries(), queries()
+            got = dash.parse_marks_file(path, keep_hours=True, queries=qa, max_ts=mt,
+                                        fine_from=t0 + 3600, live=live, whole=True)
+            live.save()
+            self._write(ref_path, data[:data.rfind(b"\n", 0, cut) + 1])
+            want = dash.parse_marks_file(ref_path, keep_hours=True, queries=qb, max_ts=mt,
+                                         fine_from=t0 + 3600)
+            self.assertEqual(repr(got), repr(want), f"cut {i} at byte {cut}")
+            self.assertEqual(qa, qb)
+            self.assertTrue(want["totals"] and want["gone"])
+        self.assertTrue(any(v[0] == "ok" for v in qa.values()))
+
+
+class StuckMarkoutTests(unittest.TestCase):
+    """A fill minutes before 00:00 UTC whose market then leaves the book: its
+    mark-out window ends in the next day's file with no mark. Once a file's
+    snapshots are past the window it is final (no mark); it was held open
+    until the next day's file completed, and the day before's whole marks
+    file was re-read in every build meanwhile (2026-12-12)."""
+
+    NOW = _ts("2026-10-30T20:00:00Z")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self._old = (dash.STATUS_DIR, dash.DASH_DIR, dash.CACHE_DIR)
+        dash.STATUS_DIR = self.dir
+        dash.DASH_DIR = os.path.join(self.dir, "dashboard")
+        dash.CACHE_DIR = os.path.join(dash.DASH_DIR, "cache")
+        for d in ("2026-10-29", "2026-10-30"):
+            with open(os.path.join(self.dir, f"cycle_log_{d}.csv"), "w", encoding="utf-8",
+                      newline="") as f:
+                f.write(",".join(dash._CYCLE_FIELDS) + "\n")
+                for ts in (f"{d}T04:00:00Z", f"{d}T04:00:30Z"):
+                    f.write(",".join(str(x) for x in CycleParseTests._row(
+                        ts, "KXA-1", 0.1, 864, 10, 10, 50, 52)) + "\n")
+        # KXB-1 is in the book to 23:50, then gone; KXA-1 stays
+        self._marks("2026-10-29", [("23:45", ("KXA-1", "KXB-1")), ("23:50", ("KXA-1", "KXB-1")),
+                                   ("23:59", ("KXA-1",))])
+        self._marks("2026-10-30", [("00:04", ("KXA-1",)), ("04:00", ("KXA-1",)),
+                                   ("19:58", ("KXA-1",))])
+        fill = {"ts": _ts("2026-10-29T23:52:00Z"), "fill_id": "f1", "ticker": "KXB-1",
+                "event_ticker": "KXB", "side": "yes", "action": "buy", "count": 1,
+                "yes_price_cents": 48, "is_taker": False, "our_book_side": "bid",
+                "is_pad": False, "pos_before": 0, "pos_after": 1}
+        with open(os.path.join(self.dir, "fills_2026-10-29.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps(fill) + "\n")
+        with open(os.path.join(self.dir, "imm_state.json"), "w", encoding="utf-8") as f:
+            json.dump({"selected_tickers": ["KXA-1"], "own_pos": {"KXA-1": 10},
+                       "own_avg": {"KXA-1": 40}}, f)
+        with open(os.path.join(self.dir, "status_incentive_mm.json"), "w", encoding="utf-8") as f:
+            json.dump({"updated_at": "2026-10-30T19:59:00Z", "mode": "LIVE"}, f)
+        old = self.NOW - 12 * 3600                 # 10/29's files sat still: complete
+        for name in ("cycle_log_2026-10-29.csv", "marks_2026-10-29.jsonl", "fills_2026-10-29.jsonl"):
+            os.utime(os.path.join(self.dir, name), (old, old))
+
+    def tearDown(self):
+        dash.STATUS_DIR, dash.DASH_DIR, dash.CACHE_DIR = self._old
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _marks(self, day, snaps):
+        with open(os.path.join(self.dir, f"marks_{day}.jsonl"), "w", encoding="utf-8") as f:
+            for hm, tickers in snaps:
+                for t in tickers:
+                    f.write(json.dumps({"ts": f"{day}T{hm}:00+00:00", "ticker": t, "pos": 10,
+                                        "avg_cents": 40, "mark_cents": 50}) + "\n")
+
+    def test_a_query_past_its_window_is_final_and_the_day_before_is_not_re_read(self):
+        dash.Builder(self.NOW, api=False, api_force=False).load()
+        mk = dash.load_json(os.path.join(dash.CACHE_DIR, "markouts_h.json"), {})
+        fid = [k for k in mk if "f1" in k]
+        self.assertEqual(len(fid), 1)
+        self.assertEqual(mk[fid[0]], {"m5": None, "mk": None, "m4": None})
+        with mock.patch.object(dash, "parse_marks_file", wraps=dash.parse_marks_file) as pm:
+            dash.Builder(self.NOW + 600, api=False, api_force=False).load()
+        read = [os.path.basename(c.args[0]) for c in pm.call_args_list]
+        self.assertEqual(read, ["marks_2026-10-30.jsonl"])
+
+
 if __name__ == "__main__":
     unittest.main()

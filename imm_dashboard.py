@@ -77,6 +77,7 @@ import argparse
 import bisect
 import csv
 import glob
+import hashlib
 import html as _html
 import json
 import math
@@ -1539,6 +1540,119 @@ class FileCache:
         os.replace(tmp, self.path)
 
 
+LIVE_CKPT_VERSION = 1
+LIVE_SIG_BYTES = 65536
+
+
+def _offset_sig(path: str, offset: int):
+    """(head, before) sha1 digests of `path`: its first 64 KB and the 64 KB
+    before `offset` (both stop at the offset). A live checkpoint is resumed
+    only when both still match, so a file replaced, truncated or rewritten
+    is parsed again from the start."""
+    with open(path, "rb") as f:
+        head = f.read(min(LIVE_SIG_BYTES, offset))
+        start = max(0, offset - LIVE_SIG_BYTES)
+        f.seek(start)
+        before = f.read(offset - start)
+    return hashlib.sha1(head).hexdigest(), hashlib.sha1(before).hexdigest()
+
+
+class LiveCheckpoints:
+    """Where the parse of a day file that is still growing stopped: the
+    parser's state and the byte offset it had read to, per file. The next
+    build reads only what the bot wrote since (Jack 2026-12-12: "make the
+    build faster so it doesn't take 20 min"). Today's cycle log grows to
+    650-750 MB and its marks file to ~135 MB; the builds re-read them whole
+    every 10 minutes, which took a median 56 s + 37 s and up to 370 s + 193 s
+    with the box short of RAM. FileCache still keeps the completed days."""
+
+    def __init__(self, name: str):
+        self.path = os.path.join(CACHE_DIR, f"{name}.pkl")
+        self.data = {}
+        self.dirty = False
+        self.resumed = {}               # {file name: the offset a get() resumed at}
+        try:
+            with open(self.path, "rb") as f:
+                blob = pickle.load(f)
+            if blob.get("v") == LIVE_CKPT_VERSION:
+                self.data = blob.get("files") or {}
+        except Exception:
+            self.data = {}
+
+    def get(self, path: str, max_ts=None):
+        """(state, offset) saved for `path`, or None when there is none, the
+        file is not the one it was read from, grown, or the state holds rows
+        past max_ts (it was read to a later time, or to the end)."""
+        e = self.data.get(os.path.basename(path))
+        if not e:
+            return None
+        saved = e.get("max_ts")
+        if max_ts is not None and (saved is None or saved > max_ts):
+            return None
+        try:
+            off = e["offset"]
+            if os.path.getsize(path) < off or _offset_sig(path, off) != e["sig"]:
+                return None
+        except (OSError, KeyError):
+            return None
+        try:
+            state = pickle.loads(e["blob"])
+        except Exception:
+            return None
+        self.resumed[os.path.basename(path)] = off
+        return state, off
+
+    def put(self, path: str, state, offset: int, max_ts=None) -> None:
+        """Saves a copy of `state` as it is now (pickled here: the parse's
+        output shares objects with it, and the build goes on using those)."""
+        self.data[os.path.basename(path)] = {
+            "offset": offset, "sig": _offset_sig(path, offset), "max_ts": max_ts,
+            "blob": pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL)}
+        self.dirty = True
+
+    def drop(self, path: str) -> None:
+        if self.data.pop(os.path.basename(path), None) is not None:
+            self.dirty = True
+
+    def prune(self, keep_names) -> None:
+        for k in list(self.data):
+            if k not in keep_names:
+                del self.data[k]
+                self.dirty = True
+
+    def save(self) -> None:
+        if not self.dirty:
+            return
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump({"v": LIVE_CKPT_VERSION, "files": self.data}, f,
+                        protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, self.path)
+
+
+class _Lines:
+    """A plain day file's lines from byte `offset`, decoded, with the offsets
+    of the line last handed out: `start` (where it begins) and `end` (where
+    the next one does). whole: stop before a last line the writer has not
+    finished (no newline yet), so a checkpoint never holds half a row."""
+
+    def __init__(self, path: str, offset: int, whole: bool):
+        self.path, self.offset, self.whole = path, offset, whole
+        self.start = self.end = offset
+
+    def __iter__(self):
+        with open(self.path, "rb") as f:
+            f.seek(self.offset)
+            pos = self.offset
+            for raw in f:
+                if self.whole and not raw.endswith(b"\n"):
+                    break
+                self.start, pos = pos, pos + len(raw)
+                self.end = pos
+                yield raw.decode("utf-8", "replace")
+
+
 def day_files(prefix: str, ext: str, first_day: str):
     """[(utc_day, path)] for STATUS_DIR/<prefix>_<YYYY-MM-DD>.<ext>, or its
     .gz once imm_log_retention compressed it, sorted, from `first_day` on."""
@@ -1603,8 +1717,170 @@ _CYCLE_FIELDS = ("ts", "ticker", "ext_bid", "ext_ask", "yes_depth", "no_depth", 
                  "is_sticky", "reduce_only", "fast", "run_id", "config_hash")
 
 
+class _CycleScan:
+    """parse_cycle_file's running state: the accruals of every cycle closed
+    so far, the cycle being read (`batch`, not yet credited: its gap is
+    known only once the next one starts) and the one before it. It pickles,
+    so a growing file is read on from where the last build stopped.
+
+    The per-cycle accrual is kept as a list of cycles in file order and
+    turned into `fine` per call: a build's fine_from is later than the last
+    one's, and building the dict from the cycles at or after it gives the
+    tickers the order a whole-file parse gives them (the Movers' sums
+    iterate it)."""
+
+    def __init__(self, keep_last: bool, max_dt: float, fine_from):
+        self.keep_last, self.max_dt = keep_last, max_dt
+        self.fine_floor = fine_from        # None: no per-cycle accrual kept
+        self.hourly, self.rest, self.rs = {}, {}, {}
+        self.fine_cycles = []              # [(cycle epoch, [(ticker, est $)])]
+        self.cycles, self.runs = [], {}
+        self.prev_ts = self.cur_ts = self.cur_str = None
+        self.batch, self.prev_batch = [], []
+
+    @classmethod
+    def from_state(cls, state: dict):
+        """A scan from the plain dict a checkpoint holds (vars(scan): a dict,
+        not the class, so the scheduled run, as __main__, and an import read
+        the same checkpoint)."""
+        scan = cls.__new__(cls)
+        scan.__dict__.update(state)
+        return scan
+
+    def fits(self, keep_last: bool, max_dt: float, fine_from) -> bool:
+        """Can this state go on for a parse with these settings?"""
+        if self.max_dt != max_dt or (keep_last and not self.keep_last):
+            return False
+        if fine_from is None:
+            return True
+        return self.fine_floor is not None and self.fine_floor <= fine_from
+
+    def flush(self, ts, rows, dt, hourly, rest, rs, fine_cycles):
+        hour = int(ts // 3600)
+        fc = [] if self.fine_floor is not None and ts >= self.fine_floor else None
+        for tkr, frac, pool, rc, _row in rows:
+            v = frac * pool * dt / 86400.0
+            if v:
+                d = hourly.get(tkr)
+                if d is None:
+                    hourly[tkr] = d = {}
+                d[hour] = d.get(hour, 0.0) + v
+                if fc is not None:
+                    fc.append((tkr, v))
+            if rc:
+                d = rest.get(tkr)
+                if d is None:
+                    rest[tkr] = d = {}
+                d[hour] = d.get(hour, 0.0) + rc / 100.0 * dt
+                d = rs.get(tkr)
+                if d is None:
+                    rs[tkr] = d = {}
+                d.setdefault(hour, int(ts))
+        if fc:
+            fine_cycles.append((ts, fc))
+
+    def feed(self, rows, max_str) -> bool:
+        """Reads csv rows until the end or the first row stamped after
+        max_str. True if it stopped at such a row (left unread)."""
+        keep_last = self.keep_last
+        for row in rows:
+            if len(row) < 13 or row[0] == "ts":
+                continue
+            if max_str and row[0] > max_str:
+                return True
+            s = row[0]
+            if s != self.cur_str:
+                try:
+                    ts = datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(
+                        tzinfo=timezone.utc).timestamp()
+                except ValueError:
+                    continue
+                cur_ts = self.cur_ts
+                if cur_ts is not None and ts != cur_ts:
+                    if self.prev_ts is not None:
+                        dt = min(cur_ts - self.prev_ts, self.max_dt)
+                        if dt > 0:
+                            self.flush(cur_ts, self.batch, dt, self.hourly, self.rest, self.rs,
+                                       self.fine_cycles)
+                    self.prev_ts = cur_ts
+                    self.prev_batch = self.batch
+                    self.batch = []
+                    self.cycles.append(ts)
+                elif cur_ts is None:
+                    self.cycles.append(ts)
+                self.cur_ts, self.cur_str = ts, s
+            try:
+                frac, pool = float(row[7]), float(row[11])
+            except (ValueError, IndexError):
+                continue
+            rc = _row_resting_cents(row)
+            self.batch.append((row[1], frac, pool, rc, row if keep_last else None))
+            if len(row) >= 33:
+                rid = row[32]
+                r = self.runs.get(rid)
+                if r is None:
+                    self.runs[rid] = [self.cur_ts, self.cur_ts, 0]
+                else:
+                    r[1] = self.cur_ts
+        return False
+
+    def result(self, keep_last: bool, fine_from) -> dict:
+        """parse_cycle_file's output for the rows read so far: the cycle being
+        read is credited as if the file ended here, on copies, so the state
+        can go on reading."""
+        hourly, rest, rs, fine_cycles = self.hourly, self.rest, self.rs, self.fine_cycles
+        batch, prev_ts, cur_ts = self.batch, self.prev_ts, self.cur_ts
+        if batch and prev_ts is not None:
+            dt = min(cur_ts - prev_ts, self.max_dt)
+            if dt > 0:
+                hourly, rest, rs = dict(hourly), dict(rest), dict(rs)
+                for tkr in {r[0] for r in batch}:
+                    for dd in (hourly, rest, rs):
+                        if tkr in dd:
+                            dd[tkr] = dict(dd[tkr])
+                fine_cycles = list(fine_cycles)
+                self.flush(cur_ts, batch, dt, hourly, rest, rs, fine_cycles)
+        fine = {}
+        if fine_from is not None:
+            for ts, fc in fine_cycles:
+                if ts < fine_from:
+                    continue
+                key = int(ts)
+                for tkr, v in fc:
+                    d = fine.get(tkr)
+                    if d is None:
+                        fine[tkr] = d = {}
+                    d[key] = d.get(key, 0.0) + v
+        last = {}
+        if keep_last:
+            # the newest batch may still be half-written: fall back to the one
+            # before it when it is clearly short
+            prev_batch = self.prev_batch
+            use = batch if (not prev_batch or len(batch) >= 0.9 * len(prev_batch)) else prev_batch
+            use_ts = cur_ts if use is batch else prev_ts
+            for tkr, frac, pool, rc, row in use:
+                if row is None:
+                    continue
+                d = {k: (row[i] if i < len(row) else "") for i, k in enumerate(_CYCLE_FIELDS)}
+                d["_ts"] = use_ts
+                d["_resting_usd"] = rc / 100.0
+                last[tkr] = d
+        return {"hourly": {t: dict(h) for t, h in hourly.items()},
+                "rest": {t: dict(h) for t, h in rest.items()},
+                "cycles": list(self.cycles), "runs": {k: list(v) for k, v in self.runs.items()},
+                "last": last, "fine": fine, "rs": {t: dict(h) for t, h in rs.items()}}
+
+    def trim(self, fine_from) -> None:
+        """Drops the per-cycle accrual before fine_from (no later build asks
+        for it: fine_from only moves on)."""
+        if fine_from is not None and self.fine_floor is not None and fine_from > self.fine_floor:
+            self.fine_cycles = [c for c in self.fine_cycles if c[0] >= fine_from]
+            self.fine_floor = fine_from
+
+
 def parse_cycle_file(path: str, keep_last: bool = False, max_dt: float = MAX_DT,
-                     max_ts: float = None, fine_from: float = None) -> dict:
+                     max_ts: float = None, fine_from: float = None, live=None,
+                     whole: bool = False) -> dict:
     """One cycle_log day file ->
          hourly  {ticker: {utc_hour: est $}}       reward accrual
          rest    {ticker: {utc_hour: $-seconds}}   resting-dollar time
@@ -1618,100 +1894,74 @@ def parse_cycle_file(path: str, keep_last: bool = False, max_dt: float = MAX_DT,
                  cached before 2026-11-14 lack it)
     The accrual reproduces imm_reward_recon._scan_cycle_log: each cycle is
     credited with est_frac x pool_per_day over the gap since the previous
-    cycle, capped at max_dt, and lands in the UTC hour of its own timestamp."""
-    hourly = defaultdict(lambda: defaultdict(float))
-    rest = defaultdict(lambda: defaultdict(float))
-    rs = defaultdict(dict)
-    fine = defaultdict(dict)
-    cycles, runs = [], {}
-    prev_ts = cur_ts = None
-    cur_str = None
-    batch, prev_batch = [], []
+    cycle, capped at max_dt, and lands in the UTC hour of its own timestamp.
 
-    def flush(ts, rows, dt):
-        hour = int(ts // 3600)
-        key = int(ts) if fine_from is not None and ts >= fine_from else None
-        for tkr, frac, pool, rc, _row in rows:
-            v = frac * pool * dt / 86400.0
-            if v:
-                hourly[tkr][hour] += v
-                if key is not None:
-                    d = fine[tkr]
-                    d[key] = d.get(key, 0.0) + v
-            if rc:
-                rest[tkr][hour] += rc / 100.0 * dt
-                rs[tkr].setdefault(hour, int(ts))
+    live (a LiveCheckpoints): read a plain file on from the state the last
+    call saved for it, when it fits, and save the state reached for the next
+    call. Only whole lines are read then (`whole`, set for a file that is
+    still growing): a row the bot is half-way through writing waits for the
+    next build. Without `live` the file is read whole, as always."""
+    # rows the bot writes while this build runs are after the build's "now":
+    # leave them for the next build, or windows ending "now" disagree
+    max_str = (datetime.fromtimestamp(max_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+               if max_ts else None)
+    resumable = live is not None and not imm_logfiles.is_gz(path)
+    scan, offset = None, 0
+    if resumable:
+        e = live.get(path, max_ts)
+        if e is not None:
+            try:
+                scan, offset = _CycleScan.from_state(e[0]), e[1]
+                if not scan.fits(keep_last, max_dt, fine_from):
+                    scan = None
+            except Exception:
+                scan = None
+    if scan is None:
+        scan, offset = _CycleScan(keep_last, max_dt, fine_from), 0
+    if not resumable:
+        try:
+            f = imm_logfiles.open_text(path, newline="", encoding="utf-8", errors="replace")
+        except OSError:
+            return {"hourly": {}, "rest": {}, "cycles": [], "runs": {}, "last": {}, "fine": {},
+                    "rs": {}}
+        with f:
+            scan.feed(csv.reader(f), max_str)
+        return scan.result(keep_last, fine_from)
+    lines = _Lines(path, offset, whole)
+    it = iter(lines)
+    rdr = csv.reader(it)
+    one_line_rows = True
 
+    def rows():
+        # a checkpoint needs each row to be one line (a quoted field with a
+        # newline in it would put the offsets out): say so, then go on
+        nonlocal one_line_rows
+        n = rdr.line_num
+        for row in rdr:
+            if rdr.line_num != n + 1:
+                one_line_rows = False
+            n = rdr.line_num
+            yield row
     try:
-        f = imm_logfiles.open_text(path, newline="", encoding="utf-8", errors="replace")
+        stopped = scan.feed(rows(), max_str)
     except OSError:
         return {"hourly": {}, "rest": {}, "cycles": [], "runs": {}, "last": {}, "fine": {},
                 "rs": {}}
-    with f:
-        rdr = csv.reader(f)
-        # rows the bot writes while this build runs are after the build's "now":
-        # leave them for the next build, or windows ending "now" disagree
-        max_str = (datetime.fromtimestamp(max_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                   if max_ts else None)
-        for row in rdr:
-            if len(row) < 13 or row[0] == "ts":
-                continue
-            if max_str and row[0] > max_str:
-                break
-            s = row[0]
-            if s != cur_str:
-                try:
-                    ts = datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(
-                        tzinfo=timezone.utc).timestamp()
-                except ValueError:
-                    continue
-                if cur_ts is not None and ts != cur_ts:
-                    if prev_ts is not None:
-                        dt = min(cur_ts - prev_ts, max_dt)
-                        if dt > 0:
-                            flush(cur_ts, batch, dt)
-                    prev_ts = cur_ts
-                    prev_batch = batch
-                    batch = []
-                    cycles.append(ts)
-                elif cur_ts is None:
-                    cycles.append(ts)
-                cur_ts, cur_str = ts, s
-            try:
-                frac, pool = float(row[7]), float(row[11])
-            except (ValueError, IndexError):
-                continue
-            rc = _row_resting_cents(row)
-            batch.append((row[1], frac, pool, rc, row if keep_last else None))
-            if len(row) >= 33:
-                rid = row[32]
-                r = runs.get(rid)
-                if r is None:
-                    runs[rid] = [cur_ts, cur_ts, 0]
-                else:
-                    r[1] = cur_ts
-    if batch and prev_ts is not None:
-        dt = min(cur_ts - prev_ts, max_dt)
-        if dt > 0:
-            flush(cur_ts, batch, dt)
-    # run cycle counts
-    last = {}
-    if keep_last:
-        # the newest batch may still be half-written: fall back to the one
-        # before it when it is clearly short
-        use = batch if (not prev_batch or len(batch) >= 0.9 * len(prev_batch)) else prev_batch
-        use_ts = cur_ts if use is batch else prev_ts
-        for tkr, frac, pool, rc, row in use:
-            if row is None:
-                continue
-            d = {k: (row[i] if i < len(row) else "") for i, k in enumerate(_CYCLE_FIELDS)}
-            d["_ts"] = use_ts
-            d["_resting_usd"] = rc / 100.0
-            last[tkr] = d
-    return {"hourly": {t: dict(h) for t, h in hourly.items()},
-            "rest": {t: dict(h) for t, h in rest.items()},
-            "cycles": cycles, "runs": runs, "last": last, "fine": dict(fine),
-            "rs": dict(rs)}
+    except csv.Error:
+        # a line the byte-wise reader splits otherwise than the text one
+        # (a lone carriage return): read the file whole, as always
+        live.drop(path)
+        return parse_cycle_file(path, keep_last, max_dt, max_ts, fine_from)
+    finally:
+        it.close()
+    out = scan.result(keep_last, fine_from)
+    if one_line_rows:
+        scan.trim(fine_from)
+        # stopped at a row after max_str: it is read again next time
+        live.put(path, vars(scan), lines.start if stopped else lines.end, max_ts)
+    else:
+        live.drop(path)
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -1780,8 +2030,67 @@ def project_rest_of_day(rows, now: float, mult_at=None, end: float = None) -> fl
 # marks: 5-minute snapshots of every open own-book position
 # ----------------------------------------------------------------------------
 
+def _marks_rows(r, max_ts, snaps, mids, on_last) -> bool:
+    """One marks row into the snapshot dicts. False if it is stamped after
+    max_ts (left out)."""
+    ts = iso_ts(r.get("ts"))
+    t = r.get("ticker")
+    if not ts or not t:
+        return True
+    if max_ts and ts > max_ts:
+        return False
+    pos = _f(r.get("pos"))
+    if abs(pos) <= 1e-9:
+        return True
+    mk = r.get("mark_cents")
+    mk = float(mk) if mk is not None else None
+    val = mk
+    if "last_cents" in r and ts >= LAST_TRADE_FROM:
+        on_last.add(ts)
+        if r["last_cents"] is not None:
+            val = float(r["last_cents"])
+    snaps[ts][t] = (pos, _f(r.get("avg_cents")), val)
+    mids[ts][t] = mk
+    return True
+
+
+def _read_marks_live(path: str, max_ts, live, whole: bool):
+    """parse_marks_file's rows for a plain file, read on from the state the
+    last call saved in `live` (a LiveCheckpoints): (snaps, mids, on_last).
+    The state saved is every row up to the first one stamped after max_ts;
+    a later row that is not (the file is in time order, so there is none
+    in practice) is read too, and then nothing is saved: the next call reads
+    the file whole."""
+    e = live.get(path, max_ts)
+    if e is not None:
+        (snaps, mids, on_last), offset = e
+    else:
+        snaps, mids, on_last, offset = defaultdict(dict), defaultdict(dict), set(), 0
+    lines = _Lines(path, offset, whole)
+    stop = None                  # the offset of the first row after max_ts
+    late_rows = False
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if stop is None:
+            if not _marks_rows(r, max_ts, snaps, mids, on_last):
+                stop = lines.start
+        elif _marks_rows(r, max_ts, snaps, mids, on_last):
+            late_rows = True
+    if late_rows:
+        live.drop(path)
+    else:
+        live.put(path, (snaps, mids, on_last), lines.end if stop is None else stop, max_ts)
+    return snaps, mids, on_last
+
+
 def parse_marks_file(path: str, keep_hours: bool, queries=None, max_ts: float = None,
-                     fine_from: float = None):
+                     fine_from: float = None, live=None, whole: bool = False):
     """One marks day file ->
          totals  [(snap_ts, unrealized $, n_positions, gross $ at risk)]
          hours   {utc_hour: (snap_ts, {ticker: (pos, avg_c, mark_c)})} -- the FIRST
@@ -1810,27 +2119,19 @@ def parse_marks_file(path: str, keep_hours: bool, queries=None, max_ts: float = 
     the bot's own mark of the first snapshot at or after target_ts (within
     max_lag, default MARKOUT_MAX_LAG): the fill mark-outs, which measure the
     book moving against a fill and stay on the mark. They are resolved while
-    the rows are in memory."""
-    snaps = defaultdict(dict)
-    mids = defaultdict(dict)        # the bot's own marks, for the mark-outs
-    on_last = set()                 # snapshots whose rows carry last_cents
-    for r in iter_jsonl(path):
-        ts = iso_ts(r.get("ts"))
-        t = r.get("ticker")
-        if not ts or not t or (max_ts and ts > max_ts):
-            continue
-        pos = _f(r.get("pos"))
-        if abs(pos) <= 1e-9:
-            continue
-        mk = r.get("mark_cents")
-        mk = float(mk) if mk is not None else None
-        val = mk
-        if "last_cents" in r and ts >= LAST_TRADE_FROM:
-            on_last.add(ts)
-            if r["last_cents"] is not None:
-                val = float(r["last_cents"])
-        snaps[ts][t] = (pos, _f(r.get("avg_cents")), val)
-        mids[ts][t] = mk
+    the rows are in memory.
+
+    live (a LiveCheckpoints): read a plain file's rows on from where the last
+    call stopped (_read_marks_live); everything below runs on all of them,
+    as for a whole read. whole: a last line with no newline yet waits."""
+    if live is not None and not imm_logfiles.is_gz(path):
+        snaps, mids, on_last = _read_marks_live(path, max_ts, live, whole)
+    else:
+        snaps = defaultdict(dict)
+        mids = defaultdict(dict)        # the bot's own marks, for the mark-outs
+        on_last = set()                 # snapshots whose rows carry last_cents
+        for r in iter_jsonl(path):
+            _marks_rows(r, max_ts, snaps, mids, on_last)
     order = sorted(snaps)
 
     def rebase(ts):
@@ -2150,9 +2451,16 @@ def _api_cache_path(name: str) -> str:
     return os.path.join(CACHE_DIR, f"api_{name}.pkl")
 
 
-def _api_cached(name: str, ttl_min: float, force: bool, fn):
+def _api_cached(name: str, ttl_min: float, force: bool, fn, later=None):
     """(value, fetched_at, error). Serves the cache inside its TTL; on a
-    failed refresh serves the stale value with the error attached."""
+    failed refresh serves the stale value with the error attached.
+
+    later (a list): past the TTL, serve the stale value and add (name, fn)
+    to the list instead of refreshing here; the build refreshes them after
+    the page is written (Builder.refresh_later), so the next build has
+    them. These refreshes took 7-190 s (unquoted 424 s) inside the build
+    (Jack 2026-12-12: "make the build faster so it doesn't take 20 min").
+    With no cache yet, or force, it refreshes here as before."""
     path = _api_cache_path(name)
     old = None
     try:
@@ -2161,6 +2469,9 @@ def _api_cached(name: str, ttl_min: float, force: bool, fn):
     except Exception:
         old = None
     if old and not force and time.time() - old["at"] < ttl_min * 60:
+        return old["val"], old["at"], None
+    if old and not force and later is not None:
+        later.append((name, fn))
         return old["val"], old["at"], None
     try:
         t0 = time.time()
@@ -2571,9 +2882,17 @@ class Builder:
         self.cash_live = None         # the account read's cash extras (cash_extras)
         self.progs = None             # the programs feed, once _opportunities read it
         self.upcoming_fn = None       # tests inject () -> fetch_upcoming's payload
+        self.api_later = []           # [(name, fn)]: stale API reads to refresh after the page
 
     def _t(self, name, t0):
         self.timing[name] = round(time.time() - t0, 2)
+
+    def refresh_later(self) -> None:
+        """The API reads this build served stale (_api_cached's `later`),
+        refreshed now that the page is out: the next build serves them."""
+        for name, fn in self.api_later:
+            _api_cached(name, 0, True, fn)
+        self.api_later = []
 
     # ---- raw loads --------------------------------------------------------
     def load(self):
@@ -2593,6 +2912,8 @@ class Builder:
         self.last_cycle = {}
         files = day_files("cycle_log", "csv", self.first_day)
         live_path = files[-1][1] if files else None
+        live = LiveCheckpoints("cycle_live")
+        growing = set()
         for day, path in files:
             complete = file_complete(day, path, self.now)
             # a file the short windows reach into keeps its per-cycle tail (in
@@ -2602,14 +2923,22 @@ class Builder:
             if val is not None and want_fine and "fine" not in val:
                 val = None            # cached before the per-cycle tail was kept: re-parse
             if val is None:
+                # a growing file is read on from where the last build stopped;
+                # a just-completed one too, once, before it goes to the cache
                 val = parse_cycle_file(path, keep_last=(path == live_path),
                                        max_ts=None if complete else self.now,
-                                       fine_from=fine_from if want_fine else None)
+                                       fine_from=fine_from if want_fine else None,
+                                       live=live, whole=not complete)
                 if complete:
                     val = dict(val, last={})
                     cache.put(path, val)
+                    live.drop(path)
+                else:
+                    growing.add(os.path.basename(path))
+                off = live.resumed.get(os.path.basename(path))
                 log(f"parsed {os.path.basename(path)}"
-                    f" ({os.path.getsize(path) / 1e6:.0f} MB){'' if complete else ' [live]'}")
+                    f" ({os.path.getsize(path) / 1e6:.0f} MB){'' if complete else ' [live]'}"
+                    + (f" from {off / 1e6:.0f} MB" if off else ""))
             elif not want_fine and val.get("fine"):
                 cache.put(path, dict(val, fine={}))
             if want_fine:
@@ -2639,6 +2968,8 @@ class Builder:
                 self.last_cycle = val.get("last") or {}
         cache.prune({os.path.basename(p) for _d, p in files})
         cache.save()
+        live.prune(growing)
+        live.save()
         self._t("cycle_log", t0)
 
         t0 = time.time()
@@ -2701,6 +3032,8 @@ class Builder:
         files = day_files("marks", "jsonl", self.first_day)
         live_path = files[-1][1] if files else None
         keep_names = set()
+        live = LiveCheckpoints("marks_live")
+        growing = set()
         for day, path in files:
             keep_names.add(os.path.basename(path))
             dt_day = _utc_day_start(day)
@@ -2718,12 +3051,31 @@ class Builder:
             if val is not None and any(v[1] < dt_day + 86400 for v in q.values()):
                 val = None            # a completed file still owes mark-outs (a new horizon)
             if val is None:
+                # a growing file's rows are read on from where the last build
+                # stopped (a just-completed one too, once)
                 val = parse_marks_file(path, keep_hours=True, queries=q,
                                        max_ts=None if complete else self.now,
-                                       fine_from=fine_from if want_fine else None)
+                                       fine_from=fine_from if want_fine else None,
+                                       live=live, whole=not complete)
+                if complete:
+                    live.drop(path)
+                else:
+                    growing.add(os.path.basename(path))
                 for k, v in q.items():
                     if isinstance(v, tuple) and v and v[0] == "ok":
                         store(k, [round(v[1], 3), round(v[2], 1)])
+                        queries.pop(k, None)
+                # a query whose window ends before this file's newest snapshot
+                # has seen every snapshot that could answer it (this file and
+                # the day before, both read in this build): no mark, final now.
+                # It waited for the next day's file to complete, or 36 h: a fill
+                # in the last minutes before 00:00 UTC whose market then left
+                # the book re-read the day before's whole marks file (137 MB,
+                # 20-100 s) in every build for a day (2026-12-12)
+                newest = (val.get("last") or (0.0, {}))[0]
+                for k, v in q.items():
+                    if k in queries and not (v and v[0] == "ok") and v[1] + v[2] < newest:
+                        store(k, None)
                         queries.pop(k, None)
                 if complete:
                     # every query this completed file was the last chance for is final
@@ -2733,7 +3085,9 @@ class Builder:
                             queries.pop(k, None)
                     stored = val if keep_hours else dict(val, hours={})
                     cache.put(path, stored)
+                off = live.resumed.get(os.path.basename(path))
                 log(f"parsed {os.path.basename(path)}{'' if complete else ' [live]'}"
+                    + (f" from {off / 1e6:.0f} MB" if off else "")
                     + (f" ({len(q)} mark-out queries)" if q else ""))
             else:
                 trim = {}
@@ -2780,6 +3134,8 @@ class Builder:
                         t: v[2] for t, v in val["last"][1].items()}
         cache.prune(keep_names)
         cache.save()
+        live.prune(growing)
+        live.save()
         # a query no file answered (the bot was down for its whole day) is
         # final once it is well past
         for k, v in list(queries.items()):
@@ -4364,7 +4720,7 @@ class Builder:
             active = {t for rec in progs.values() for t in rec.get("tickers") or []}
             up, out["up_at"], out["up_err"] = _api_cached(
                 "upcoming", UPCOMING_TTL_MIN, self.api_force,
-                lambda: fetch_upcoming(gaps, imm, now_utc, active))
+                lambda: fetch_upcoming(gaps, imm, now_utc, active), later=self.api_later)
         else:
             return out
         if up:
@@ -4731,7 +5087,8 @@ class Builder:
             return {"error": "incentive_mm import failed"}
         now_utc = datetime.fromtimestamp(self.now, timezone.utc)
         progs, p_at, p_err = _api_cached("programs", PROGRAMS_TTL_MIN, self.api_force,
-                                         lambda: fetch_programs(gaps, imm, now_utc))
+                                         lambda: fetch_programs(gaps, imm, now_utc),
+                                         later=self.api_later)
         self.progs = progs                  # the Events section's titles and windows
         if progs:                           # a new launch's series files by its category too
             self.refresh_series_meta({r["series"] for r in progs.values()})
@@ -4765,12 +5122,14 @@ class Builder:
                 out_[ev] = rec["tickers"]
             return out_
         gap, g_at, g_err = _api_cached("gaps", API_TTL_MIN, self.api_force,
-                                       lambda: fetch_gaps(gaps, imm, now_utc, _extra()))
+                                       lambda: fetch_gaps(gaps, imm, now_utc, _extra()),
+                                       later=self.api_later)
         # the pick-off windows table was taken off the page (Jack 2026-11-23:
         # "remove 'Pick-off windows' from daily email digest and dashboard")
         unq, u_at, u_err = _api_cached(
             "unquoted", UNQUOTED_TTL_MIN, self.api_force,
-            lambda: fetch_unquoted(gaps, imm, now_utc, (gap or {}).get("rows") or []))
+            lambda: fetch_unquoted(gaps, imm, now_utc, (gap or {}).get("rows") or []),
+            later=self.api_later)
         out = {"programs_at": p_at, "gaps_at": g_at, "unquoted_at": u_at,
                "errors": {k: v for k, v in (("programs", p_err), ("gaps", g_err),
                                             ("unquoted", u_err)) if v}}
@@ -5100,6 +5459,15 @@ def main(argv=None) -> int:
             os.startfile(args.out)       # type: ignore[attr-defined]
         except Exception as e:
             log(f"! open failed: {e!r}")
+    if b.api_later:
+        t1 = time.time()
+        names = ", ".join(n for n, _fn in b.api_later)
+        del page, model             # the box is short of RAM
+        try:
+            b.refresh_later()
+        except Exception:
+            log("! refresh after the page failed:\n" + traceback.format_exc())
+        log(f"refreshed {names} after the page in {time.time() - t1:.1f}s")
     return 0
 
 
