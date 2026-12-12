@@ -6561,7 +6561,11 @@ WAVE_GROUPS = os.environ.get("IMM_WAVE_GROUPS", "on").strip().lower() != "off"
 # HOME_BREAKER_MIN_CITIES (2) different CITIES -- series, not events: two strikes
 # or two months of one city are one city -- within HOME_BREAKER_WINDOW_SECS (10
 # min), any size (HOME_BREAKER_MIN_CT 0), hold that side of every Zillow market
-# HOME_BREAKER_HOLD_SECS (60 min) and pull it at once; the other side quotes on.
+# HOME_BREAKER_HOLD_SECS (10 min) and pull it at once; the other side quotes on.
+# 10 MIN since 2026-12-12 (Jack: "hold it out for 10 minutes"; 60 min at the
+# 05:56Z build). The 12/12 morning: three 60-min holds (06:36, 07:45, 09:01Z),
+# and the seller hit our bids again 2-12 min after each ended -- the hold
+# only moved the next hit, while every Zillow bid sat out the whole hour.
 # Why: 12/11-12/12 a seller worked our Zillow bids a city at a time, 68-250 lots,
 # minutes apart (34 of 38 fills from 13:55 ET, -$519 at the 04:30Z mids), and
 # every guard was per event or per market (the sweep breaker, the toxic halts)
@@ -6575,7 +6579,7 @@ WAVE_GROUPS = os.environ.get("IMM_WAVE_GROUPS", "on").strip().lower() != "off"
 HOME_CITY_BREAKER = os.environ.get("IMM_HOME_CITY_BREAKER", "1") != "0"
 HOME_BREAKER_GROUP = "Zillow home values"
 HOME_BREAKER_WINDOW_SECS = max(0.0, _env_float("IMM_HOME_BREAKER_WINDOW_MIN", 10.0)) * 60.0
-HOME_BREAKER_HOLD_SECS = max(0.0, _env_float("IMM_HOME_BREAKER_HOLD_MIN", 60.0)) * 60.0
+HOME_BREAKER_HOLD_SECS = max(0.0, _env_float("IMM_HOME_BREAKER_HOLD_MIN", 10.0)) * 60.0
 HOME_BREAKER_MIN_CT = max(0.0, _env_float("IMM_HOME_BREAKER_MIN_CT", 0.0))
 HOME_BREAKER_MIN_CITIES = max(2, _env_int("IMM_HOME_BREAKER_MIN_CITIES", 2))
 

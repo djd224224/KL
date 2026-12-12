@@ -58645,7 +58645,8 @@ class TestHomeCityBreaker(unittest.TestCase):
     """THE CITY BREAKER (Jack 2026-12-11: "cross-city breaker -- 2 fills within
     10min, not 30min"): the group breaker's Zillow group -- maker fills on one
     side in 2 different Zillow CITIES within 10 min, any size, hold that side of
-    every Zillow market 60 min. Two strikes or two months of one city are one
+    every Zillow market 10 min (60 until Jack 12/12: "hold it out for 10
+    minutes"). Two strikes or two months of one city are one
     city. TestGroupBreaker's fixture."""
     A = "KXSEAHOME-31DEC26-GT870000"
     B = "KXSEAHOME-30JUN27-GT882500"        # Seattle again, another month
@@ -58658,7 +58659,7 @@ class TestHomeCityBreaker(unittest.TestCase):
         TestGroupBreaker.setUp(self)
         for name, v in (("HOME_ENABLE", True), ("HOME_CITY_BREAKER", True),
                         ("HOME_SERIES", frozenset({"KXSEAHOME", "KXLAHOME", "KXNYCHOME"})),
-                        ("HOME_BREAKER_WINDOW_SECS", 600.0), ("HOME_BREAKER_HOLD_SECS", 3600.0),
+                        ("HOME_BREAKER_WINDOW_SECS", 600.0), ("HOME_BREAKER_HOLD_SECS", 600.0),
                         ("HOME_BREAKER_MIN_CT", 0.0), ("HOME_BREAKER_MIN_CITIES", 2),
                         ("SWEEP_GROUP_MIN_CT", 200.0)):   # the other groups' floor, not Zillow's
             p = mock.patch.object(imm, name, v)
@@ -58673,7 +58674,7 @@ class TestHomeCityBreaker(unittest.TestCase):
         with open(imm.__file__, encoding="utf-8") as fh:
             src = fh.read()
         for s in ('_env_float("IMM_HOME_BREAKER_WINDOW_MIN", 10.0)',
-                  '_env_float("IMM_HOME_BREAKER_HOLD_MIN", 60.0)',
+                  '_env_float("IMM_HOME_BREAKER_HOLD_MIN", 10.0)',
                   '_env_float("IMM_HOME_BREAKER_MIN_CT", 0.0)',
                   '_env_int("IMM_HOME_BREAKER_MIN_CITIES", 2)',
                   'os.environ.get("IMM_HOME_CITY_BREAKER", "1") != "0"'):
@@ -58682,14 +58683,14 @@ class TestHomeCityBreaker(unittest.TestCase):
                   "HOME_BREAKER_MIN_CT", "HOME_BREAKER_MIN_CITIES"):
             self.assertIn(k, imm._CONFIG_CODE_KNOBS, k)
 
-    def test_two_cities_in_10_min_hold_every_zillow_market_60_min(self):
+    def test_two_cities_in_10_min_hold_every_zillow_market_10_min(self):
         with mock.patch.object(imm, "SWEEP_GROUP", "on"):
             self._fill(0, self.A, count=1.0)            # any size counts
             self.assertEqual(self._lines("trip"), [])
             self._fill(300, self.C, count=1.0)
             trip, = self._lines("trip")
             self.assertEqual((trip["mode"], trip["group"], trip["side"], trip["hold_s"]),
-                             ("on", self.G, "bid", 3600.0))
+                             ("on", self.G, "bid", 600.0))
             self.assertEqual(trip["events"], ["KXSEAHOME", "KXLAHOME"])
             self.assertEqual((trip["first"]["ticker"], trip["second"]["ticker"]), (self.A, self.C))
             # every Zillow market's bid is pulled at once, the asks stay
@@ -58699,8 +58700,8 @@ class TestHomeCityBreaker(unittest.TestCase):
             for t in (self.A, self.B, self.C, self.D):
                 self.assertTrue(self.bot.group_held(t, "bid", self.now + 301), t)
                 self.assertFalse(self.bot.group_held(t, "ask", self.now + 301), t)
-                self.assertTrue(self.bot.group_held(t, "bid", self.now + 300 + 3599), t)
-                self.assertFalse(self.bot.group_held(t, "bid", self.now + 300 + 3601), t)
+                self.assertTrue(self.bot.group_held(t, "bid", self.now + 300 + 599), t)
+                self.assertFalse(self.bot.group_held(t, "bid", self.now + 300 + 601), t)
 
     def test_one_city_never_trips_and_the_window_is_10_min(self):
         self._fill(0, self.A)
@@ -58714,7 +58715,7 @@ class TestHomeCityBreaker(unittest.TestCase):
         self.assertEqual(self.cancelled, [])        # dry pulls nothing
 
     def test_the_other_groups_keep_their_clock_and_the_switch(self):
-        self.assertEqual(imm.group_breaker_params(self.G), (600.0, 3600.0, 0.0, 2))
+        self.assertEqual(imm.group_breaker_params(self.G), (600.0, 600.0, 0.0, 2))
         self.assertEqual(imm.group_breaker_params("NFL game 26OCT19DALWSH"),
                          (imm.SWEEP_GROUP_WINDOW_SECS, imm.SWEEP_GROUP_HOLD_SECS, 200.0, 2))
         self.assertEqual(imm.breaker_group_of(self.A), self.G)
