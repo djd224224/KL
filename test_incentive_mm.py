@@ -31065,6 +31065,139 @@ class TestHomeNearMonths(unittest.TestCase):
         self.assertEqual({px for s, px in q if s == "ask"}, {90, 91, 92}, lines[-30:])
         self.assertIn(self.T, bot._home_edges)
 
+class TestHomeClosePastCheck(unittest.TestCase):
+    """THE CLOSE PAST THE CHECK (Jack 2026-12-12: "1. do this", of "why do
+    some zillow markets have open fills but arent quoting to offset/unwind?
+    KXSDHOME-31DEC26-GT1120000"): a held Zillow market whose book breaches the
+    fair check on the side that closes the position rests that side at the
+    book, up to the position; the adding side keeps its cap."""
+
+    T, EV, CLOSE = TestZillowHomeGate.T, TestZillowHomeGate.EV, TestZillowHomeGate.CLOSE
+    setUp, tearDown = TestZillowHomeGate.setUp, TestZillowHomeGate.tearDown
+    _snap = TestZillowHomeGate._snap
+
+    def test_the_knob(self):
+        self.assertTrue(imm.HOME_CLOSE_PAST_CHECK)
+        with open(imm.__file__, encoding="utf-8") as fh:
+            self.assertIn('os.environ.get("IMM_HOME_CLOSE_PAST_CHECK", "1") == "1"', fh.read())
+        self.assertIn("HOME_CLOSE_PAST_CHECK", imm._CONFIG_CODE_KNOBS)
+
+    def test_the_close_side(self):
+        ask_bad = {"edges_only": True, "ask_bad": True, "bid_bad": False}
+        bid_bad = {"edges_only": True, "ask_bad": False, "bid_bad": True}
+        self.assertEqual(imm.home_close_side(ask_bad, 204.0), ("ask", 204.0))
+        self.assertIsNone(imm.home_close_side(ask_bad, -204.0))     # the ask adds to a short
+        self.assertIsNone(imm.home_close_side(ask_bad, 0.0))        # flat: nothing to close
+        self.assertIsNone(imm.home_close_side(ask_bad, 0.4))
+        self.assertEqual(imm.home_close_side(bid_bad, -150.0), ("bid", 150.0))
+        self.assertIsNone(imm.home_close_side(bid_bad, 150.0))
+        self.assertIsNone(imm.home_close_side(dict(ask_bad, edges_only=False), 204.0))
+        self.assertIsNone(imm.home_close_side({}, 204.0))
+        with mock.patch.object(imm, "HOME_CLOSE_PAST_CHECK", False):
+            self.assertIsNone(imm.home_close_side(ask_bad, 204.0))
+
+    def test_the_quotes(self):
+        Q = imm.Quote
+        qs = [Q(self.T, "bid", 9, 300), Q(self.T, "bid", 8, 300),
+              Q(self.T, "ask", 20, 150), Q(self.T, "ask", 19, 150),
+              Q(self.T, "ask", 21, 150), Q(self.T, "ask", 99, 500, is_pad=True)]
+        caps = (85, 99)
+        # no close: every quote takes the caps (the asks to 99, the pad dropped)
+        plain = imm.home_close_quotes(qs, caps, None)
+        self.assertEqual(sorted((q.book_side, q.price_cents, q.count) for q in plain),
+                         sorted((q.book_side, q.price_cents, q.count)
+                                for q in imm.mort_cap_quotes(qs, *caps)))
+        # a long of 204: the asks at their own prices, best first, up to 204;
+        # the bids keep their cap
+        out = imm.home_close_quotes(qs, caps, ("ask", 204.0))
+        asks = [(q.price_cents, q.count) for q in out if q.book_side == "ask"]
+        self.assertEqual(asks, [(19, 150), (20, 54)])
+        self.assertFalse(any(q.is_pad for q in out))
+        self.assertEqual(sorted((q.price_cents, q.count) for q in out if q.book_side == "bid"),
+                         [(8, 300), (9, 300)])
+        # the adding side still takes its cap
+        out = imm.home_close_quotes([Q(self.T, "bid", 90, 300), Q(self.T, "ask", 19, 300)],
+                                    caps, ("ask", 204.0))
+        self.assertEqual(sorted((q.book_side, q.price_cents, q.count) for q in out),
+                         [("ask", 19, 204), ("bid", 85, 300)])
+        # a short: the bids, best (highest) first, up to the short
+        out = imm.home_close_quotes([Q(self.T, "bid", 60, 100), Q(self.T, "bid", 61, 100),
+                                     Q(self.T, "ask", 70, 300)], (1, 15), ("bid", 150.0))
+        self.assertEqual(sorted((q.book_side, q.price_cents, q.count) for q in out),
+                         [("ask", 70, 300), ("bid", 60, 50), ("bid", 61, 100)])
+
+    def _held(self, pos, fair, yes_px, no_px, close_on=True):
+        """Three cycles of a near month holding `pos` against `fair` on a
+        book whose YES bid is yes_px and NO bid no_px (700 a level)."""
+        self._snap(p=fair)
+        client = FakeClient()
+        client.programs.append(
+            {"market_ticker": self.T, "incentive_type": "liquidity",
+             "period_reward": 900000, "target_size_fp": "1000.00",
+             "discount_factor_bps": 5000, "paid_out": False,
+             "start_date": client.programs[0]["start_date"],
+             "end_date": client.programs[0]["end_date"]})
+        client.markets[self.T] = {
+            "ticker": self.T, "event_ticker": self.EV, "status": "active",
+            "close_time": self.CLOSE.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "yes_bid_dollars": f"{yes_px / 100:.4f}",
+            "yes_ask_dollars": f"{(100 - no_px) / 100:.4f}", "volume_fp": "500.00"}
+        client.books[self.T] = {"orderbook_fp": {
+            "yes_dollars": [[f"{(yes_px - 2) / 100:.2f}", "700"], [f"{yes_px / 100:.2f}", "700"]],
+            "no_dollars": [[f"{(no_px - 2) / 100:.2f}", "700"], [f"{no_px / 100:.2f}", "700"]]}}
+        client.positions[self.T] = float(pos)
+        with mock.patch.object(imm, "home_far_month", lambda *a, **k: False), \
+                mock.patch.object(imm, "HOME_NEAR_FOLLOW_BOOK", True), \
+                mock.patch.object(imm, "HOME_CLOSE_PAST_CHECK", close_on), \
+                mock.patch.object(imm, "HOME_FAIR_CLOSE", False), \
+                mock.patch.object(imm, "MAX_JOIN_SPREAD_CENTS", 99), \
+                mock.patch.object(imm, "JOIN_AHEAD_MODE", "off"):
+            bot = IncentiveMarketMaker(client=client, live=False)
+            bot.pnl.pos[self.T], bot.pnl.avg[self.T] = float(pos), 50.0
+            lines = []
+            with mock.patch.object(imm, "log", lines.append):
+                bot.run_cycle()
+                self._snap(p=fair)
+                bot.state.universe_at = time.time()
+                bot.run_cycle()
+                bot.run_cycle()
+        rest = [(o["book_side"], o["yes_price"], o["remaining_count"])
+                for o in bot.state.sim_orders.values() if o["ticker"] == self.T]
+        return bot, rest, [s for s in lines if "close past the check" in s]
+
+    def test_a_held_long_rests_its_close_at_the_book(self):
+        # KXSDHOME-31DEC26-GT1120000 at 12:26Z 12/12: long 204, book 9x19, fair 35c
+        # (here: fair 70c, book 9x19 -- the ask touch 51c under it)
+        bot, rest, notes = self._held(204, 0.70, 9, 81)
+        asks = [(p, n) for s, p, n in rest if s == "ask"]
+        self.assertTrue(asks, rest)
+        self.assertLessEqual(sum(n for _p, n in asks), 204)
+        self.assertTrue(all(19 <= p < 55 for p, _n in asks), asks)    # at the book, past the check
+        self.assertTrue(all(p <= 85 for s, p, _n in rest if s == "bid"), rest)
+        self.assertTrue(any(f"close past the check {self.T}: ask up to 204" in s for s in notes), notes)
+        # off: the closing ask is at its 99c edge or gone
+        bot, rest, notes = self._held(204, 0.70, 9, 81, close_on=False)
+        self.assertTrue(all(p == 99 for s, p, _n in rest if s == "ask"), rest)
+        self.assertEqual(notes, [])
+
+    def test_a_held_short_rests_its_close_at_the_book(self):
+        # fair 30c, book 60x70: the bid touch 30c over it; short 150
+        bot, rest, notes = self._held(-150, 0.30, 60, 30)
+        bids = [(p, n) for s, p, n in rest if s == "bid"]
+        self.assertTrue(bids, rest)
+        self.assertLessEqual(sum(n for _p, n in bids), 150)
+        self.assertTrue(all(45 < p <= 60 for p, _n in bids), bids)
+        self.assertTrue(all(p >= 15 for s, p, _n in rest if s == "ask"), rest)
+        self.assertTrue(any(f"close past the check {self.T}: bid up to 150" in s for s in notes), notes)
+
+    def test_flat_changes_nothing(self):
+        # flat on the breached book: the ask at its edge, as before (a short on an
+        # ask breach: test_the_close_side)
+        _bot, rest, notes = self._held(0, 0.70, 9, 81)
+        self.assertTrue(all(p == 99 for s, p, _n in rest if s == "ask"), rest)
+        self.assertEqual(notes, [])
+
+
 class TestHomeNewMonthHold(unittest.TestCase):
     """THE NEW MONTH'S FIRST HOURS (Jack 2026-12-11: "if it's the first time the
     event comes out for that month ... don't quote it for the first 12 hours if

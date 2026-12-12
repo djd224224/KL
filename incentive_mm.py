@@ -20273,6 +20273,7 @@ _CONFIG_CODE_KNOBS = (
     "HOME_QUOTE_THROUGH_DAY",     # home cutoff = end of the 3rd of next month (2026-11-25)
     "HOME_NEAR_SIZE_MULT", "HOME_NEAR_FOLLOW_BOOK", "HOME_NEAR_BOOK_TOL_CENTS",  # (2026-11-26)
     "HOME_NEW_MONTH_HOLD_H",      # THE NEW MONTH'S FIRST HOURS (2026-12-11)
+    "HOME_CLOSE_PAST_CHECK",      # THE CLOSE PAST THE CHECK (2026-12-12)
     "HOME_AUTO", "HOME_AUTO_PATTERN",
     # placement queue priority (2026-11-14)
     "PLACE_PRIORITY", "RENEW_URGENT_SECS",
@@ -30438,6 +30439,23 @@ HOME_XMONTH_MIN_QTY = _env_float("IMM_HOME_XMONTH_MIN_QTY", 20.0)
 # cap (fair -/+ HOME_FAIR_TOL_CENTS) and rests at the book's reference, no
 # lead. IMM_HOME_ONE_SIDE_BREACH=0: both sides to the edges again.
 HOME_ONE_SIDE_BREACH = os.environ.get("IMM_HOME_ONE_SIDE_BREACH", "1") == "1"
+# THE CLOSE PAST THE CHECK (Jack 2026-12-12: "1. do this", of "why do some
+# zillow markets have open fills but arent quoting to offset/unwind?
+# KXSDHOME-31DEC26-GT1120000"). A breach sent the side fighting the fair to
+# its 1c / 99c edge, where earn-only dropped it -- and when that side was the
+# one that closes our position, the position had no closing order at all.
+# 12/12 12:28Z: 50 of 102 held Zillow markets rested none; 21 were December
+# longs bought from the 12/11-12 seller whose books had fallen 15c+ under the
+# fair (GT1120000: long 204, book 9x19, fair 35c, the ask floor 20c). Now the
+# side that REDUCES a held position keeps its rungs at their own price -- the
+# book; no lead -- up to the position (best price first, no pads), and the
+# rest of that side, which would add the other way, is dropped. The side that
+# adds keeps its cap. Applies wherever the gate breaches (near months' fair
+# check, the band); a stand-aside still takes everything off. At the 12:28Z
+# books those 21 longs were worth ~$1,200 more at the (unscored) fair than at
+# the mid: the close gives that up for less exposure. IMM_HOME_CLOSE_PAST_CHECK=0:
+# the closing side to its edge again.
+HOME_CLOSE_PAST_CHECK = os.environ.get("IMM_HOME_CLOSE_PAST_CHECK", "1") == "1"
 # THE 1c / 99c EDGES (Jack 2026-11-13: "why not quote 1c side on the Zillow
 # markets? expand range to 1-99c"). A 1c bid or a 99c ask risks at most 1c a
 # contract, so the gate never takes a side off the book for sitting too close
@@ -30922,6 +30940,41 @@ def home_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
         return (f"no side {HOME_FAIR_TOL_CENTS}c clear of fair {fair:.0f}c",
                 dict(inputs, reason="decided"), None)
     return "", dict(inputs, bid_cap=caps[0], ask_floor=caps[1]), caps
+
+
+def home_close_side(inputs: dict, pos: float) -> Optional[Tuple[str, float]]:
+    """(side, contracts) THE CLOSE PAST THE CHECK rests for a held position
+    whose closing side the gate's breach sent to its edge (inputs from
+    home_gate: edges_only, bid_bad / ask_bad), else None."""
+    if not HOME_CLOSE_PAST_CHECK or not inputs.get("edges_only"):
+        return None
+    if pos >= 1 and inputs.get("ask_bad"):
+        return ("ask", float(abs(pos)))
+    if pos <= -1 and inputs.get("bid_bad"):
+        return ("bid", float(abs(pos)))
+    return None
+
+
+def home_close_quotes(quotes: List["Quote"], caps: Tuple[Optional[int], Optional[int]],
+                      close: Optional[Tuple[str, float]]) -> List["Quote"]:
+    """The home gate's caps (mort_cap_quotes), with THE CLOSE PAST THE CHECK:
+    `close` = (side, n) keeps that side's rungs at their own price, best
+    first, up to n contracts (no pads; the rest dropped); every other quote
+    takes the caps."""
+    if close is None:
+        return mort_cap_quotes(quotes, *caps)
+    side, n = close
+    out = mort_cap_quotes([q for q in quotes if q.book_side != side], *caps)
+    px = lambda q: q.price_exact if q.price_exact is not None else q.price_cents
+    left = float(n)
+    for q in sorted((q for q in quotes if q.book_side == side and not q.is_pad),
+                    key=px, reverse=(side == "bid")):
+        k = int(min(float(q.count), left))
+        if k < 1:
+            break
+        out.append(q if k >= q.count else replace(q, count=k))
+        left -= k
+    return out
 
 
 def home_fair_c(ticker: str, now_ts: float) -> Optional[float]:
@@ -39774,6 +39827,7 @@ class IncentiveMarketMaker:
         self._mort_stood: Set[str] = set()        # mortgage gate stand-asides
         self._home_stood: Set[str] = set()        # zillow home gate stand-asides
         self._home_edges: Set[str] = set()        # ...and its edges-only markets
+        self._home_close_note: Dict[str, Tuple[str, int]] = {}   # THE CLOSE PAST THE CHECK
         self._home_xmonth_note: Dict[str, str] = {}   # ...and its cross-month bounds
         self._home_join_note: Dict[str, str] = {}     # ...and the sides joining the reference
         self._home_pre_x1 = False                      # ...and its pre-release window
@@ -55551,6 +55605,7 @@ class IncentiveMarketMaker:
             # no lead (HOME_EDGES: home_edges_only).
             home_caps: Optional[Tuple[Optional[int], Optional[int]]] = None
             home_edges_only = False
+            home_close: Optional[Tuple[str, float]] = None
             if home_series(meta.series):
                 # (THE PRE-RELEASE WINDOW: logged as it opens and closes)
                 _pre = home_pre_release(now_ts)
@@ -55587,6 +55642,20 @@ class IncentiveMarketMaker:
                         else:
                             self._home_join_note.pop(t, None)
                 home_edges_only = bool(hg_why) and home_caps is not None
+                # THE CLOSE PAST THE CHECK: the breached side, if it closes us
+                home_close = (home_close_side(hg_in, own_pos)
+                              if home_edges_only else None)
+                _hc_k = None if home_close is None else (home_close[0], int(home_close[1]))
+                if _hc_k != self._home_close_note.get(t):
+                    if _hc_k is not None:
+                        log(f"{self.tag} home-value close past the check {t}: {_hc_k[0]} up "
+                            f"to {_hc_k[1]} at the book ({hg_why}) -- closing a "
+                            f"{'long' if _hc_k[0] == 'ask' else 'short'} of {_hc_k[1]}; the "
+                            f"adding side keeps its cap")
+                        self._home_close_note[t] = _hc_k
+                    else:
+                        log(f"{self.tag} home-value close past the check {t}: ended")
+                        self._home_close_note.pop(t, None)
                 if home_edges_only != (t in self._home_edges):
                     if home_edges_only:
                         self._home_edges.add(t)
@@ -56673,7 +56742,7 @@ class IncentiveMarketMaker:
                 mq = mort_cap_quotes(mq, *mort_caps)
             # Zillow home gate: likewise last, HOME_FAIR_TOL_CENTS clear
             if home_caps is not None:
-                mq = mort_cap_quotes(mq, *home_caps)
+                mq = home_close_quotes(mq, home_caps, home_close)
             # crypto event gate: likewise last, outside the band by the tolerance
             if cev_caps is not None:
                 mq = mort_cap_quotes(mq, *cev_caps)
@@ -61672,6 +61741,8 @@ class IncentiveMarketMaker:
                 + ", a touch fighting the fair by more "
                 + ("sends that side to its 1c / 99c edge (the other keeps its cap)"
                    if HOME_ONE_SIDE_BREACH else "rests the 1c / 99c edges alone")
+                + (" -- but the side that closes a held position rests at the book, up to "
+                   "the position (THE CLOSE PAST THE CHECK)" if HOME_CLOSE_PAST_CHECK else "")
                 + f", {HOME_RELEASE_HOLD_MIN}m out after a Zillow release"
                 + (f", {'x1' if HOME_PRE_RELEASE_MODE == 'x1' else 'out'} from the "
                    f"{max(1, HOME_EXPECTED_RELEASE_DAY - HOME_PRE_RELEASE_DAYS)}th "
