@@ -237,7 +237,7 @@ MARK_KEEP_S = 3 * 86400.0
 # logged as cap drift in each line). Limit 7's lines are 1.5x / 2x these caps.
 CORR_KINDS: Dict[str, Tuple[float, float]] = {
     "rain": (20.0, 1000.0), "snow": (20.0, 1000.0), "precip": (20.0, 2000.0),
-    "party": (20.0, 5000.0), "person": (100.0, 7500.0)}
+    "party": (20.0, 5000.0), "person": (100.0, 7500.0), "home": (20.0, 1000.0)}
 CORR_GROUP_CAPS: Dict[str, float] = {}
 _CORR_PARTY_RACE = frozenset({"KXHOUSERACE", "KXPRESSTATE", "KXSENATERACE", "KXGOVRACE"})
 _CORR_PARTY_CONTROL = frozenset({"CONTROLH", "CONTROLS", "KXPRESPARTY"})
@@ -270,7 +270,19 @@ SNOW_MONTHLY_SERIES = frozenset((
     "KXBOSSNOWM,KXCHISNOWM,KXDCSNOWM,KXDENSNOWM,KXDETSNOWM,KXMKESNOWM,"
     "KXMSPSNOWM,KXNYCSNOWM,KXPHILSNOWM,KXPITSNOWM").split(","))
 SNOW_MONTHLY_SERIES_RE = re.compile(r"KX[A-Z]{2,6}SNOWM")
-_WX: Dict[str, Any] = {"precip_auto": frozenset(), "snow_days_auto": frozenset(), "mtimes": {}}
+# the bot's hand-named Zillow series (incentive_mm._DEFAULT_HOME_SERIES; the launcher sets
+# no IMM_HOME_SERIES) and the ones its refresher confirmed (home_value_fair.json
+# "auto_series", load_wx_series): the home group (2026-12-12)
+HOME_SERIES = frozenset((
+    "KXSEAHOME,KXVENICEHOME,KXAUSHOME,KXCHIHOME,KXDALHOME,KXHOBHOME,KXJCHOME,"
+    "KXLAHOME,KXMIAHOME,KXNYCHOME,KXPALISADESHOME,KXPALOHOME,KXPHLHOME,KXPHXHOME,"
+    "KXSANTAMONICAHOME,KXSDHOME").split(","))
+_WX: Dict[str, Any] = {"precip_auto": frozenset(), "snow_days_auto": frozenset(),
+                       "home_auto": frozenset(), "mtimes": {}}
+
+
+def corr_home_series(series: str) -> bool:
+    return series in HOME_SERIES or series in _WX["home_auto"]
 
 
 def precip_days_series(series: str) -> bool:
@@ -373,6 +385,15 @@ def corr_groups(ticker: str) -> Tuple[Tuple[str, int], ...]:
             return ()
         mo = _corr_wx_month(p[1])
         return ((f"snow:{mo}", 1),) if mo else ()
+    if "HOME" in s:
+        if not corr_home_series(s):
+            return ()
+        seg = p[2] if len(p) > 2 else ""
+        if seg.startswith("GT") and seg[2:3].isdigit():
+            return (("home:zillow", 1),)
+        if seg.startswith("LT") and seg[2:3].isdigit():
+            return (("home:zillow", -1),)
+        return ()
     return ()
 
 
@@ -438,6 +459,8 @@ def corr_dir_label(key: str, direction: int) -> str:
     if k == "person":
         code = key.rsplit(":", 1)[-1]
         return f"{code} rises" if direction > 0 else f"{code} fades"
+    if k == "home":
+        return "home values up" if direction > 0 else "home values down"
     return "up" if direction > 0 else "down"
 
 
@@ -488,6 +511,24 @@ def load_wx_series(imm_dir: str) -> bool:
         if new != _WX[slot]:
             _WX[slot] = new
             changed = True
+    # the Zillow series the bot's refresher confirmed (a list under "auto_series")
+    p = os.path.join(imm_dir, "home_value_fair.json")
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        mt = None
+    if mt is not None and _WX["mtimes"].get("home_value_fair.json") != mt:
+        try:
+            with open(p, encoding="utf-8") as fh:
+                got = (json.load(fh) or {}).get("auto_series") or []
+        except (OSError, ValueError, AttributeError):
+            got = None
+        if isinstance(got, list):
+            _WX["mtimes"]["home_value_fair.json"] = mt
+            new = frozenset(str(s) for s in got if isinstance(s, str))
+            if new != _WX["home_auto"]:
+                _WX["home_auto"] = new
+                changed = True
     return changed
 
 
