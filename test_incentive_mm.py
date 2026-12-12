@@ -17587,8 +17587,9 @@ class TestCpiFar(unittest.TestCase):
             with self._x1_band_5_90():
                 self.assertEqual((imm.series_price_min(s), imm.series_price_max(s)), (5, 90))
                 self.assertAlmostEqual(x2, 2.0 * imm.applied_mention_mult(s))
-        # other CPI series (blocked) and the CPI pilot's are untouched
-        for s in ("KXCPIYOY", "KXCPICORE", "KXCPICOREYOY", "KXECONSTATCPIYOY"):
+        # other CPI series (blocked) and the CPI pilot's are untouched (KXCPIYOY is a far
+        # series since 2026-12-11: in the loop above)
+        for s in ("KXCPICORE", "KXCPICOREYOY", "KXECONSTATCPIYOY"):
             ov = imm.SERIES_OVERRIDES.get(s)
             self.assertTrue(ov is None or ov.size_mult is None, s)
             self.assertEqual(imm.series_price_min(s), imm.PRICE_MIN_CENTS, s)
