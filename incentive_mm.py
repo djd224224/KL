@@ -20361,6 +20361,14 @@ ALERT_DEDUPE_SECS = 6 * 3600
 # stopped and cancelled it. The subject now carries the alert's own words,
 # cut to this many characters at a word.
 ALERT_SUBJECT_CHARS = 140
+# NO RESTART EMAIL (Jack 2026-12-11, of "IMM shutdown alert: restart, 5,582
+# resting orders handed to the relaunch": "why so many emails?" ... "Yes, build
+# both"). Every landing of bot code restarts the bot, and the restart hands
+# its book to the relaunch: 8 such emails on 12/11 ET, none needing anything.
+# A handoff restart now logs its line only. A stop that cancels the book
+# still emails, and a relaunch that never comes back is imm_health_alert's
+# DOWN email (it never excuses a stale heartbeat). 1 = email them again.
+RESTART_EMAIL = _env_int("IMM_RESTART_EMAIL", 0)
 SMS_MAX_CHARS = 300
 SUMMARY_HOUR_CT = _env_int("IMM_SUMMARY_HOUR_CT", 5)   # counters roll 6am ET
 
@@ -62368,24 +62376,29 @@ class IncentiveMarketMaker:
             # live orders on shutdown. Catches the final partial cycle.
             self._book_log_flush()
             if not once:
-                # the subject says which stop it was (2026-12-09): a restart
-                # that handed its book to the relaunch (every deploy), or a
-                # stop that cancelled it
-                self.alerter.alert("shutdown",
-                                   f"bot stopped (run {RUN_ID}); resting orders "
-                                   + (f"handed over to the relaunch "
-                                      f"({self._handoff_kept} kept)"
-                                      if self._handoff_keep else
-                                      'cancelled' if self.live
-                                      else 'were simulated'),
-                                   key="shutdown",
-                                   subject=(f"restart, {self._handoff_kept:,} resting "
-                                            f"orders handed to the relaunch"
-                                            if self._handoff_keep else
-                                            "bot STOPPED, its resting orders cancelled"
-                                            if self.live else
-                                            "bot stopped (simulated orders)"))
+                self._shutdown_alert()
         log("=== done ===")
+
+    def _shutdown_alert(self) -> None:
+        """The stop's alert. The subject says which stop it was (2026-12-09): a
+        restart that handed its book to the relaunch (every deploy), or a stop
+        that cancelled it. NO RESTART EMAIL (2026-12-11): the handoff restart
+        logs its line only, unless IMM_RESTART_EMAIL=1."""
+        self.alerter.alert("shutdown",
+                           f"bot stopped (run {RUN_ID}); resting orders "
+                           + (f"handed over to the relaunch "
+                              f"({self._handoff_kept} kept)"
+                              if self._handoff_keep else
+                              'cancelled' if self.live
+                              else 'were simulated'),
+                           key="shutdown",
+                           urgent=bool(RESTART_EMAIL or not self._handoff_keep),
+                           subject=(f"restart, {self._handoff_kept:,} resting "
+                                    f"orders handed to the relaunch"
+                                    if self._handoff_keep else
+                                    "bot STOPPED, its resting orders cancelled"
+                                    if self.live else
+                                    "bot stopped (simulated orders)"))
 
     # ---- --status: selection preview (read-only) -----------------------------
 
