@@ -204,6 +204,14 @@ LIMITS: Dict[str, Dict[str, Any]] = {
         "basis": "nothing goes through a dead venue; the 30-min expiry is the control"},
 }
 CONFIRM_MIN_GAP_S = 30.0          # two consecutive breaching reads at least this far apart
+# THE BALANCE LAG (Jack 2026-12-11, of the 15:49 ET "down $2,072" WARN: "what are these emails?").
+# Limits 1 and 2 read Kalshi's balance, where a fill moves the cash at once and the position
+# value only later: at 15:49:51 cash fell $3,785 (a buy) while the position value had not moved,
+# so the account read $3,867 low for ONE read (the next, 15:54:51, had it back). So these two
+# confirm a WARN, like a TRIP, on two reads at least BALANCE_CONFIRM_GAP_S apart (the next
+# 5-min read; a pending trip re-reads every CONFIRM_REREAD_S until then).
+BALANCE_LAG_LIMITS = ("1_account_drop", "2_resting_ratio")
+BALANCE_CONFIRM_GAP_S = 240.0
 CONFIRM_REREAD_S = 60.0           # the loop re-reads this soon after a first TRIP read
 INTERVAL_S = 300.0
 BLIND_ALERT_READS = 3             # reads in a row with a blind limit -> RISK DAEMON BLIND
@@ -1668,12 +1676,15 @@ class Daemon:
                 warn_keys = ["*"] if m.get("state") == "warn" else []
             if m.get("state") == "blind":
                 any_blind = True
-            # two consecutive breaching reads at least CONFIRM_MIN_GAP_S apart
+            # two consecutive breaching reads at least CONFIRM_MIN_GAP_S apart (limits 1 and 2:
+            # BALANCE_CONFIRM_GAP_S, the balance lag)
+            lag = name in BALANCE_LAG_LIMITS
+            gap = BALANCE_CONFIRM_GAP_S if lag else CONFIRM_MIN_GAP_S
             prev = ls.get("trip_seen") or {}
             seen, confirmed, pending = {}, [], []
             for kk in trip_keys:
                 first = prev.get(kk)
-                if first is not None and now - float(first) >= CONFIRM_MIN_GAP_S:
+                if first is not None and now - float(first) >= gap:
                     confirmed.append(kk)
                     seen[kk] = first
                 else:
@@ -1699,18 +1710,36 @@ class Daemon:
                 for kk in [kk for kk, d_ in tripped.items() if d_ != et_day]:
                     del tripped[kk]
             elif pending:
-                m["would"] = "re-read to confirm (a trip needs 2 consecutive reads >= 30 s apart)"
+                m["would"] = f"re-read to confirm (a trip needs 2 consecutive reads >= {gap:.0f} s apart)"
             # a WARN email on a FRESH crossing (the key was not over on the last read), at most
             # once per ET day per key: a key that stays over mails once, not every day. The
             # first read on this rule counts what already mailed today as over.
+            # Limits 1 and 2 count a key as over once two reads >= gap apart saw it (the balance
+            # lag): "pend" holds the first read of a key not yet confirmed.
             warned = ls.setdefault("warned", {})
             prev_over = set(ls["over"]) if "over" in ls else {kk for kk, d_ in warned.items() if d_ == et_day}
+            pend = ls.get("pend") or {}
             if m.get("state") in ("blind", "no_key"):
                 over_now = set(prev_over)                 # a blind read changes nothing
             else:
-                over_now = set(warn_keys or []) | set(trip_keys or [])
+                raw_over = set(warn_keys or []) | set(trip_keys or [])
+                over_now, new_pend = set(), {}
+                for kk in raw_over:
+                    if not lag or kk in prev_over or (kk in pend and now - float(pend[kk]) >= gap):
+                        over_now.add(kk)
+                    else:
+                        new_pend[kk] = pend.get(kk, now)
+                pend = new_pend
+            if pend:
+                ls["pend"] = pend
+            else:
+                ls.pop("pend", None)
             ls["over"] = sorted(over_now)
-            fresh = [kk for kk in (warn_keys or []) if kk not in prev_over and warned.get(kk) != et_day]
+            fresh = [kk for kk in (warn_keys or []) if kk in over_now and kk not in prev_over
+                     and warned.get(kk) != et_day]
+            if lag and pend and not confirmed and not fresh and set(pend) & set(warn_keys or []):
+                m["would"] = (m["would"] + "; " if isinstance(m["would"], str) else "") + \
+                    f"re-read to confirm the WARN (the balance lag: 2 reads >= {gap:.0f} s apart)"
             for kk in fresh:
                 warned[kk] = et_day
             if fresh and not confirmed:
@@ -1807,7 +1836,7 @@ def read_str(name: str, m: dict) -> str:
     if not isinstance(v, (int, float)) or isinstance(v, bool):
         return "n/a" if v is None else str(v)
     if name.startswith("1_"):
-        return (f"down {_usd(v)}" if v > 0 else f"up {_usd(-v)}") + " since the 5am-CT roll"
+        return f"down {_usd(v)}" if v > 0 else f"up {_usd(-v)}"     # the label says since when
     if name.startswith("2_"):
         return f"{v:.2f}x: {_usd(m.get('resting_usd'))} resting on a {_usd(m.get('account_usd'))} account"
     if name.startswith("3_"):

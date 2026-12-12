@@ -586,6 +586,37 @@ class DaemonTests(unittest.TestCase):
         b.now += 300
         self.assertIsNone(d.read()["limits"]["5_name_bids"]["would"])
 
+    def test_one_lagging_balance_read_mails_nothing(self):
+        """12/11 15:49:51 ET: a fill took $3,785 of cash and Kalshi's position value caught up
+        only on the next read: limit 1 read 'down $2,072' once. It now mails nothing; a drop
+        that holds for the next read mails once, with no duplicated 'since the 5am-CT roll'."""
+        b = self.box
+        b.now = datetime(2026, 12, 9, 5, 5, tzinfo=CT).timestamp()
+        b.heartbeat(b.now - 5)
+        k = FakeKalshi()
+        d = b.daemon(getter=k, key="ok")
+        self.assertEqual(D.run_once(d)["limits"]["1_account_drop"]["state"], "ok")   # $110,000 at the roll
+        for cash, pv, want in (("7500.00", "100000", "warn"),     # cash -$2,500, the position value not yet
+                               ("7500.00", "102500", "ok")):      # the next read: it caught up
+            b.now += 300
+            b.heartbeat(b.now - 5)
+            k.resp["/portfolio/balance"] = {"balance_dollars": cash, "portfolio_value_dollars": pv}
+            line = D.run_once(d)
+            self.assertEqual(line["limits"]["1_account_drop"]["state"], want)
+            self.assertIsNone(line["email"])
+        self.assertEqual(b.sent, [])
+        for _ in range(2):                                 # a real drop: over on two reads
+            b.now += 300
+            b.heartbeat(b.now - 5)
+            k.resp["/portfolio/balance"] = {"balance_dollars": "7500.00", "portfolio_value_dollars": "100000"}
+            line = D.run_once(d)
+        self.assertEqual(len(b.sent), 1)
+        self.assertEqual(b.sent[0][0], "RISK DAEMON WARN: 1. Account drop since the 5am-CT roll: down $2,500")
+        b.now += 300
+        b.heartbeat(b.now - 5)
+        D.run_once(d)
+        self.assertEqual(len(b.sent), 1)                   # still over: no second email
+
     def test_the_first_read_on_the_rule_counts_what_mailed_today_as_over(self):
         b = self.box
         b.sink("orders", [place(b.now - 60, "n1", "KXDPRESPRIMARY-28AL-WMOO", "bid", 50, 220000)])
@@ -765,6 +796,8 @@ class DaemonTests(unittest.TestCase):
         self.assertEqual((lim["4_dead_bot"]["orders_resting"], lim["4_dead_bot"]["orders_src"]), (2, "kalshi"))
         self.assertEqual((lim["5_name_bids"]["state"], lim["5_name_bids"]["value"]), ("warn", 115000.0))
         self.assertEqual(lim["8_venue"]["state"], "ok")
+        self.assertEqual(lim["2_resting_ratio"]["would"],
+                         "re-read to confirm the WARN (the balance lag: 2 reads >= 240 s apart)")
         # the account falls $2,500 and $1,000 is deposited: the drop is net of it
         b.now += 300
         k.resp["/portfolio/balance"] = {"balance_dollars": "9500.00", "portfolio_value_dollars": "99000"}
@@ -776,7 +809,9 @@ class DaemonTests(unittest.TestCase):
         b.now += 300
         k.resp["/portfolio/balance"] = {"balance_dollars": "8000.00", "portfolio_value_dollars": "99000"}
         self.assertEqual(d.read()["limits"]["1_account_drop"]["state"], "trip_pending")
-        b.now += 40
+        b.now += 40                                        # the balance lag: 40 s is not enough
+        self.assertEqual(d.read()["limits"]["1_account_drop"]["state"], "trip_pending")
+        b.now += 200
         m1 = d.read()["limits"]["1_account_drop"]
         self.assertEqual((m1["state"], m1["would"]), ("trip", ["TRIP email (read 4000.0)"]))
         # the venue stops trading: one alert
