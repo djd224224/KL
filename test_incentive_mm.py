@@ -30731,7 +30731,8 @@ class TestHomeFarSize(unittest.TestCase):
 
 
 class TestHomeNearMonths(unittest.TestCase):
-    """THE NEAR MONTHS, x3 (Jack 2026-11-26: "size near months x3") and THE
+    """THE NEAR MONTHS, x2 since 2026-12-11 (Jack: "take down near-term
+    zillow to 2x down from 3x"; x3 from 11/26, "size near months x3") and THE
     NEAR MONTHS FOLLOW THE BOOK, INSIDE A FAIR CHECK (the same day: "let
     follow the book but have a check it's not too far from fair"): a Zillow
     market under HOME_FAR_DAYS from its cutoff rests x HOME_NEAR_SIZE_MULT,
@@ -30756,7 +30757,7 @@ class TestHomeNearMonths(unittest.TestCase):
         # the code defaults (the test module pins the first two off)
         with open(imm.__file__, encoding="utf-8") as fh:
             src = fh.read()
-        self.assertIn('_env_float("IMM_HOME_NEAR_SIZE_MULT", 3.0)', src)
+        self.assertIn('_env_float("IMM_HOME_NEAR_SIZE_MULT", 2.0)', src)   # x2 (12/11)
         self.assertIn('os.environ.get("IMM_HOME_NEAR_FOLLOW_BOOK", "1") == "1"', src)
         self.assertIn('_env_int("IMM_HOME_NEAR_BOOK_TOL_CENTS", 15)', src)
 

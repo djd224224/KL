@@ -30091,7 +30091,8 @@ HOME_QUOTE_THROUGH_DAY = max(0, min(27, _env_int("IMM_HOME_QUOTE_THROUGH_DAY", 3
 # ever. IMM_HOME_FAR_SIZE_MULT=1 turns it off.
 HOME_FAR_SIZE_MULT = _env_float("IMM_HOME_FAR_SIZE_MULT", 5.0)
 HOME_FAR_DAYS = _env_float("IMM_HOME_FAR_DAYS", 90.0)
-# THE NEAR MONTHS, x3 (Jack 2026-11-26: "size near months x3", on that day's
+# THE NEAR MONTHS, x2 (Jack 2026-12-11: "take down near-term zillow to 2x
+# down from 3x"). x3 from 2026-11-26 ("size near months x3", on that day's
 # read of the family: $6.65/day of a $971/day pool, 15-lot bids and 30-lot
 # asks against 8-56k-contract books, 19 of 89 markets projected under the $1
 # floor). A Zillow market under HOME_FAR_DAYS from its cutoff rests
@@ -30099,7 +30100,7 @@ HOME_FAR_DAYS = _env_float("IMM_HOME_FAR_DAYS", 90.0)
 # x5 (home_far_mult: the rungs, the per-market position cap, the event cap,
 # the skew knees); x1 inside THE PRE-RELEASE WINDOW's x1 mode as ever.
 # IMM_HOME_NEAR_SIZE_MULT=1: off.
-HOME_NEAR_SIZE_MULT = _env_float("IMM_HOME_NEAR_SIZE_MULT", 3.0)
+HOME_NEAR_SIZE_MULT = _env_float("IMM_HOME_NEAR_SIZE_MULT", 2.0)
 # THE FAR MONTHS FOLLOW THE BOOK (Jack 2026-11-18: "on Zillow far out
 # markets, still not placing asks" -> "Yes, follow the book"). Past
 # HOME_FAR_DAYS the fair is mostly the re-anchor drift (-0.5% a release
@@ -30454,8 +30455,9 @@ def home_far_month(ticker: str, now_ts: Optional[float] = None) -> bool:
 def home_far_mult(ticker: str, now_ts: Optional[float] = None) -> float:
     """A Zillow market's (or event's) month size: HOME_FAR_SIZE_MULT for a
     far month (home_far_month: THE FAR MONTHS, x5), HOME_NEAR_SIZE_MULT for a
-    near one (THE NEAR MONTHS, x3), 1.0 for anything else -- not Zillow, an
-    unparseable date -- and inside THE PRE-RELEASE WINDOW's x1 mode."""
+    near one (THE NEAR MONTHS, x2 since 12/11), 1.0 for anything else --
+    not Zillow, an unparseable date -- and inside THE PRE-RELEASE WINDOW's x1
+    mode."""
     if all(m_ == 1.0 or m_ <= 0 for m_ in (HOME_FAR_SIZE_MULT, HOME_NEAR_SIZE_MULT)):
         return 1.0
     if not home_series(series_of(ticker)) or \
