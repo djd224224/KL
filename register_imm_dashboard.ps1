@@ -14,6 +14,13 @@
 # (no cache) parses 30 days of logs, ~2 min, once. IgnoreNew stops a slow
 # run from stacking.
 #
+# TIME LIMIT 60 min (was 20, Jack 2026-12-12: "raise the build time limit so
+# it finishes"). Builds now read a ~300 MB cycle log: the 52 in the log ran
+# median 205 s, p90 483 s, max 782 s. On 12/12, with 290-742 MB of RAM free,
+# every build from 08:25 ET ran past 20 min and Windows killed it (0x41306)
+# before it wrote the page, so the page froze at 08:18. The limit only stops
+# a hung build from holding the 10-minute schedule for good.
+#
 # Started once on registration so the page exists immediately.
 $Repo = "C:\Users\jackd\Documents\KL"
 $TaskName = "KL imm dashboard"
@@ -42,7 +49,7 @@ $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
     -RepetitionInterval (New-TimeSpan -Minutes 10)
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 20)
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 60)
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 
 Register-ScheduledTask -TaskName $TaskName -Force -Action $action -Trigger $trigger `
