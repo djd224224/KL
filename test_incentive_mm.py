@@ -58938,6 +58938,153 @@ class TestHomeCityBreaker(unittest.TestCase):
         self.assertEqual(self._lines("trip"), [])
 
 
+class TestHomeSizeLadder(unittest.TestCase):
+    """THE SIZE LADDER (Jack 2026-12-12: "yes build the family-wide ladder"):
+    each live city-breaker trip steps that side of every Zillow market down
+    x0.75 -> x0.5 -> x0.25; each 2 h with no trip, counted from the hold's end,
+    steps it back up one; the part of a side that closes a held position keeps
+    its size. TestHomeCityBreaker's fixture."""
+    A, B, C, D, G = (TestHomeCityBreaker.A, TestHomeCityBreaker.B, TestHomeCityBreaker.C,
+                     TestHomeCityBreaker.D, TestHomeCityBreaker.G)
+    _fill, _lines = TestGroupBreaker._fill, TestGroupBreaker._lines
+    setUp = TestHomeCityBreaker.setUp
+    Q = 7200.0
+
+    def test_the_defaults(self):
+        self.assertEqual(imm.HOME_LADDER, "on")
+        self.assertEqual(imm.HOME_LADDER_STEPS, (0.75, 0.5, 0.25))
+        self.assertEqual(imm.HOME_LADDER_QUIET_SECS, 7200.0)
+        with open(imm.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        for s in ('os.environ.get("IMM_HOME_LADDER", "on")',
+                  'os.environ.get("IMM_HOME_LADDER_STEPS", "0.75,0.5,0.25")',
+                  '_env_float("IMM_HOME_LADDER_QUIET_H", 2.0)'):
+            self.assertIn(s, src)
+        for k in ("HOME_LADDER", "HOME_LADDER_STEPS", "HOME_LADDER_QUIET_SECS"):
+            self.assertIn(k, imm._CONFIG_CODE_KNOBS, k)
+        steps = imm._home_ladder_steps
+        self.assertEqual(steps("0.5"), (0.5,))
+        self.assertEqual(steps("0.8, 0.4"), (0.8, 0.4))
+        for bad in ("", "x", "0", "1.5", "0.5,0.75", "-0.2"):
+            self.assertEqual(steps(bad), (0.75, 0.5, 0.25), bad)
+
+    def test_trip_and_walk(self):
+        Q = self.Q
+        trip, walk, fac = imm.home_ladder_trip, imm.home_ladder_walk, imm.home_ladder_factor
+        self.assertEqual([fac(i) for i in range(5)], [1.0, 0.75, 0.5, 0.25, 0.25])
+        lv, at = trip(0, 0.0, 0.0, 600.0)                  # the first trip: x0.75
+        self.assertEqual((lv, at), (1, 600.0 + Q))
+        self.assertEqual(walk(lv, at, 600.0 + Q - 1)[0], 1)
+        self.assertEqual(walk(lv, at, 600.0 + Q)[0], 0)    # 2 h quiet after the hold: full
+        lv, at = trip(lv, at, 1000.0, 1600.0)              # the next trip inside it: x0.5
+        self.assertEqual((lv, at), (2, 1600.0 + Q))
+        lv, at = trip(lv, at, 2000.0, 2600.0)              # x0.25
+        self.assertEqual(lv, 3)
+        self.assertEqual(trip(lv, at, 3000.0, 3600.0)[0], 3)   # the floor
+        # one rung back per quiet period
+        self.assertEqual(walk(3, 2600.0 + Q, 2600.0 + Q)[0], 2)
+        self.assertEqual(walk(3, 2600.0 + Q, 2600.0 + 2 * Q)[0], 1)
+        self.assertEqual(walk(3, 2600.0 + Q, 2600.0 + 3 * Q)[0], 0)
+        # a trip after a partial step back goes one down from where it stood
+        lv, at = trip(3, 2600.0 + Q, 2600.0 + Q + 10, 2600.0 + Q + 610)
+        self.assertEqual(lv, 3)                             # 3 -> 2 (walk) -> 3 (trip)
+        self.assertEqual(trip(3, 2600.0 + Q, 2600.0 + 2 * Q + 10, 99999.0)[0], 2)
+
+    def test_the_quotes(self):
+        Q_ = imm.Quote
+        A, D = self.A, self.D
+        qs = [Q_(A, "bid", 20, 400), Q_(A, "bid", 19, 100), Q_(A, "ask", 30, 400),
+              Q_(D, "bid", 10, 3), Q_("KXGOOD-99DEC31-A", "bid", 49, 400)]
+        out, cut = imm.home_ladder_quotes(qs, {"bid": 0.5}, {})
+        got = sorted((q.ticker, q.book_side, q.price_cents, q.count, q.keep_max) for q in out)
+        self.assertEqual(got, sorted([(A, "bid", 20, 200, 200.0), (A, "bid", 19, 50, 50.0),
+                                      (A, "ask", 30, 400, None), (D, "bid", 10, 1, 1.0),
+                                      ("KXGOOD-99DEC31-A", "bid", 49, 400, None)]))
+        self.assertEqual(cut, {"bid": 252.0, "ask": 0.0})
+        # x0.25: a 3-lot goes to 0 and is dropped
+        out, _ = imm.home_ladder_quotes(qs, {"bid": 0.25}, {})
+        self.assertNotIn(D, {q.ticker for q in out})
+        # a short of 150: its bids close it -- 150 at the best price keep their size
+        out, _ = imm.home_ladder_quotes(qs, {"bid": 0.5}, {A: -150.0})
+        self.assertEqual(sorted((q.price_cents, q.count) for q in out
+                                if q.ticker == A and q.book_side == "bid"),
+                         [(19, 50), (20, 150 + 125)])
+        # a long's bids add: cut as flat
+        out, _ = imm.home_ladder_quotes(qs, {"bid": 0.5}, {A: 150.0})
+        self.assertEqual(sorted((q.price_cents, q.count) for q in out
+                                if q.ticker == A and q.book_side == "bid"), [(19, 50), (20, 200)])
+        # nothing under 1: the list as it was
+        self.assertIs(imm.home_ladder_quotes(qs, {"bid": 1.0}, {})[0], qs)
+
+    def _trip_bids(self, t0):
+        self._fill(t0, self.A, count=1.0)
+        self._fill(t0 + 60, self.C, count=1.0)
+
+    def test_trips_step_the_family_and_quiet_steps_it_back(self):
+        Q_ = imm.Quote
+        want = [Q_(self.A, "bid", 20, 400), Q_(self.D, "bid", 30, 200),
+                Q_(self.D, "ask", 40, 200), Q_("KXGOOD-99DEC31-A", "bid", 49, 400)]
+        sizes = lambda out: sorted((q.ticker, q.book_side, q.count) for q in out)
+        lines = []
+        with mock.patch.object(imm, "SWEEP_GROUP", "on"), \
+                mock.patch.object(imm, "log", lines.append):
+            self._trip_bids(0)                                   # trip 1 at +60
+            self.assertEqual(self.bot._home_ladder["bid"], (1, self.now + 60 + 600 + self.Q))
+            self.assertNotIn("ask", self.bot._home_ladder)
+            lad, = self._lines("ladder")
+            self.assertEqual((lad["side"], lad["level"], lad["factor"], lad["mode"]),
+                             ("bid", 1, 0.75, "on"))
+            out = self.bot._home_ladder_size(list(want), self.now + 700)
+            self.assertEqual(sizes(out), sorted([(self.A, "bid", 300), (self.D, "bid", 150),
+                                                 (self.D, "ask", 200),
+                                                 ("KXGOOD-99DEC31-A", "bid", 400)]))
+            self._trip_bids(1000)                                # trip 2 at +1060: x0.5
+            self._trip_bids(2000)                                # trip 3 at +2060: x0.25
+            self.assertEqual(self.bot._home_ladder["bid"][0], 3)
+            out = self.bot._home_ladder_size(list(want), self.now + 2700)
+            self.assertEqual(dict(((q.ticker, q.book_side), q.count) for q in out)[(self.A, "bid")], 100)
+            # 2 h after the last hold: back to x0.5, then x0.75, then full
+            end = self.now + 2060 + 600
+            out = self.bot._home_ladder_size(list(want), end + self.Q)
+            self.assertEqual(dict(((q.ticker, q.book_side), q.count) for q in out)[(self.A, "bid")], 200)
+            out = self.bot._home_ladder_size(list(want), end + 2 * self.Q)
+            self.assertEqual(dict(((q.ticker, q.book_side), q.count) for q in out)[(self.A, "bid")], 300)
+            out = self.bot._home_ladder_size(list(want), end + 3 * self.Q)
+            self.assertEqual(sizes(out), sizes(want))
+            self.assertEqual(self.bot._home_ladder, {})
+        text = "\n".join(str(s) for s in lines)
+        self.assertIn("zillow size ladder: BIDs of every Zillow market x1 -> x0.75", text)
+        self.assertIn("zillow size ladder: BIDs back to x1 (full size)", text)
+
+    def test_dry_steps_and_logs_but_resizes_nothing_and_off_never_steps(self):
+        Q_ = imm.Quote
+        want = [Q_(self.A, "bid", 20, 400)]
+        with mock.patch.object(imm, "SWEEP_GROUP", "on"), \
+                mock.patch.object(imm, "HOME_LADDER", "dry"):
+            self._trip_bids(0)
+            self.assertEqual(self.bot._home_ladder["bid"][0], 1)
+            self.assertEqual([q.count for q in self.bot._home_ladder_size(list(want), self.now + 700)], [400])
+        self.bot._home_ladder.clear()
+        with mock.patch.object(imm, "SWEEP_GROUP", "on"), \
+                mock.patch.object(imm, "HOME_LADDER", "off"):
+            self._trip_bids(5000)
+            self.assertEqual(self.bot._home_ladder, {})
+        # a dry group breaker holds nothing and steps nothing
+        self._trip_bids(9000)
+        self.assertEqual(self.bot._home_ladder, {})
+
+    def test_the_ladder_survives_a_restart(self):
+        _clean_persist()
+        self.addCleanup(_clean_persist)
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        now = time.time()
+        bot._home_ladder["bid"] = (2, now + 3600)
+        bot._home_ladder["ask"] = (1, now - 10)           # spent: back to full by now
+        bot._save_persist()
+        bot2 = IncentiveMarketMaker(client=FakeClient(), live=False)
+        self.assertEqual(bot2._home_ladder, {"bid": (2, round(now + 3600, 1))})
+
+
 class TestWaveSeriesGroups(unittest.TestCase):
     """WAVE SERIES GROUPS (Jack 2026-11-15: "build these to generalize into the market-wave
     skill"): a wave series no risk_group covers -- a crypto coin's strike ladder here -- is

@@ -6598,6 +6598,80 @@ HOME_BREAKER_WINDOW_SECS = max(0.0, _env_float("IMM_HOME_BREAKER_WINDOW_MIN", 10
 HOME_BREAKER_HOLD_SECS = max(0.0, _env_float("IMM_HOME_BREAKER_HOLD_MIN", 10.0)) * 60.0
 HOME_BREAKER_MIN_CT = max(0.0, _env_float("IMM_HOME_BREAKER_MIN_CT", 0.0))
 HOME_BREAKER_MIN_CITIES = max(2, _env_int("IMM_HOME_BREAKER_MIN_CITIES", 2))
+# THE SIZE LADDER (Jack 2026-12-12: "yes build the family-wide ladder", after
+# "what about that side at .75x for 30min until next hold? or 1 hr? what about
+# it scaling down at subsequent hits to .5x and .25x? should it only size down
+# that event or all events in the family?"). Each live trip of THE CITY
+# BREAKER steps that side of EVERY Zillow market one rung down
+# HOME_LADDER_STEPS -- x0.75 after a trip, x0.5 after the next, x0.25 after
+# the one after -- and every HOME_LADDER_QUIET_SECS (2 h) with no trip,
+# counted from the hold's end, steps it back up one. The part of a side that
+# closes a held position (up to the position) keeps its size; each cut order
+# carries keep_max, so the diff never keeps a bigger one resting.
+# Replay (scratch replay_zillow3.py: the 134 Zillow fills 11/12-12/12, 20
+# trips; MODELLED -- fills marked three ways, the bot's own reward estimate,
+# a fill at x f = min(fill, f x the side it took: 100 of 114 took the whole
+# side), 30 s to react). Against the 10-min hold alone: +$1,040 vs +$487 at
+# today's mids, +$635 vs +$254 marked an hour after each fill, -$392 vs -$66
+# if the model's fair is right (the December fills +$145 at the fair); about
+# $370 of reward given up over the 29 days to avoid ~$920 of fills.
+# Family-wide, not the hit event: 34 of 35 repeat hits on one event came
+# within 1 s (one sweep of its strikes; nothing resizes that fast) and 58 of 94
+# next hits within the hour were in another city -- event-only added $10-63.
+# 2 h, not 30-60 min: same-side trips came back a median 131 min apart (x0.75
+# for 30 min added $36, for 1 h $49). Deeper and longer scored higher at
+# today's mids (out 6 h: +$1,653) and worse if the fair is right; the ladder
+# starts gentle, so one false alarm costs little, and keeps earning.
+# IMM_HOME_LADDER=off, or dry (stepped and logged, nothing resized);
+# IMM_HOME_LADDER_STEPS / IMM_HOME_LADDER_QUIET_H.
+HOME_LADDER = os.environ.get("IMM_HOME_LADDER", "on").strip().lower()
+if HOME_LADDER not in ("on", "dry", "off"):
+    HOME_LADDER = "off"
+
+
+def _home_ladder_steps(raw: str) -> Tuple[float, ...]:
+    """IMM_HOME_LADDER_STEPS: comma-separated factors in (0, 1], each no
+    bigger than the last; anything else -> the default (0.75, 0.5, 0.25)."""
+    try:
+        out = tuple(float(x) for x in raw.split(",") if x.strip())
+    except ValueError:
+        out = ()
+    if not out or any(not (0.0 < f <= 1.0) for f in out) or \
+            any(b > a for a, b in zip(out, out[1:])):
+        return (0.75, 0.5, 0.25)
+    return out
+
+
+HOME_LADDER_STEPS = _home_ladder_steps(os.environ.get("IMM_HOME_LADDER_STEPS", "0.75,0.5,0.25"))
+HOME_LADDER_QUIET_SECS = max(60.0, _env_float("IMM_HOME_LADDER_QUIET_H", 2.0) * 3600.0)
+
+
+def home_ladder_walk(level: int, step_at: float, now_ts: float,
+                    quiet_s: Optional[float] = None) -> Tuple[int, float]:
+    """THE SIZE LADDER's (level, next step-back time) at now_ts: one level
+    back up for each quiet period passed."""
+    q = HOME_LADDER_QUIET_SECS if quiet_s is None else quiet_s
+    while level > 0 and now_ts >= step_at:
+        level -= 1
+        step_at += q
+    return level, step_at
+
+
+def home_ladder_trip(level: int, step_at: float, now_ts: float, hold_until: float,
+                    quiet_s: Optional[float] = None) -> Tuple[int, float]:
+    """The ladder after a trip at now_ts whose hold ends at hold_until: one
+    rung down (at most the last), the next step back one quiet period after
+    the hold."""
+    q = HOME_LADDER_QUIET_SECS if quiet_s is None else quiet_s
+    level, _ = home_ladder_walk(level, step_at, now_ts, q)
+    return min(level + 1, len(HOME_LADDER_STEPS)), hold_until + q
+
+
+def home_ladder_factor(level: int) -> float:
+    """The size factor at a ladder level (0 = full size)."""
+    if level <= 0:
+        return 1.0
+    return HOME_LADDER_STEPS[min(level, len(HOME_LADDER_STEPS)) - 1]
 
 
 def breaker_group_of(ticker: str) -> Optional[str]:
@@ -20560,6 +20634,7 @@ _CONFIG_CODE_KNOBS = (
     # the Zillow city breaker (2026-12-12)
     "HOME_CITY_BREAKER", "HOME_BREAKER_WINDOW_SECS", "HOME_BREAKER_HOLD_SECS",
     "HOME_BREAKER_MIN_CT", "HOME_BREAKER_MIN_CITIES",
+    "HOME_LADDER", "HOME_LADDER_STEPS", "HOME_LADDER_QUIET_SECS",   # THE SIZE LADDER (2026-12-12)
     "RISK_GROUP_FLOOR", "RISK_GROUP_DAYS", "RISK_SKEW_FROM", "RISK_SLICE_SECS",
     "RISK_PASS_EVERY_SECS", "RISK_SUMMARY_SECS", "RISK_REWARD_TAU_SECS",
     "RISK_EXEMPT",
@@ -30992,6 +31067,43 @@ def home_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
     return "", dict(inputs, bid_cap=caps[0], ask_floor=caps[1]), caps
 
 
+def home_ladder_quotes(quotes: List["Quote"], factors: Dict[str, float],
+                      positions: Dict[str, float]) -> Tuple[List["Quote"], Dict[str, float]]:
+    """THE SIZE LADDER on a cycle's quotes: each Zillow quote on a side whose
+    factor is under 1 keeps the part that closes its market's position (up
+    to the position, best price first) and floor(factor x) of the rest;
+    a quote left under 1 contract is dropped, a cut one carries keep_max.
+    Returns (quotes, {side: contracts cut})."""
+    cut = {"bid": 0.0, "ask": 0.0}
+    if not any(f < 1.0 for f in factors.values()):
+        return quotes, cut
+    px = lambda q: q.price_exact if q.price_exact is not None else q.price_cents
+    hs = globals().get("home_series", lambda s: False)
+    pick = [i for i, q in enumerate(quotes)
+            if factors.get(q.book_side, 1.0) < 1.0 and hs(series_of(q.ticker))]
+    # best first within each (ticker, side): the close takes the best prices
+    pick.sort(key=lambda i: (quotes[i].ticker, quotes[i].book_side,
+                             -px(quotes[i]) if quotes[i].book_side == "bid" else px(quotes[i])))
+    free: Dict[Tuple[str, str], float] = {}
+    out: List[Optional["Quote"]] = list(quotes)
+    for i in pick:
+        q = quotes[i]
+        k = (q.ticker, q.book_side)
+        if k not in free:
+            pos = float(positions.get(q.ticker, 0.0) or 0.0)
+            closes = (pos > 0 and q.book_side == "ask") or (pos < 0 and q.book_side == "bid")
+            free[k] = abs(pos) if closes else 0.0
+        n_close = int(min(float(q.count), free[k]))
+        free[k] -= n_close
+        n_add = int(q.count) - n_close
+        new = n_close + int(math.floor(n_add * factors[q.book_side] + 1e-9))
+        if new >= q.count:
+            continue
+        cut[q.book_side] += q.count - new
+        out[i] = replace(q, count=new, keep_max=float(new)) if new >= 1 else None
+    return [q for q in out if q is not None], cut
+
+
 def home_close_side(inputs: dict, pos: float) -> Optional[Tuple[str, float]]:
     """(side, contracts) THE CLOSE PAST THE CHECK rests for a held position
     whose closing side the gate's breach sent to its edge (inputs from
@@ -40266,6 +40378,9 @@ class IncentiveMarketMaker:
         self._grp_last: Dict[Tuple[str, str], List[dict]] = {}
         self._grp_win: Dict[Tuple[str, str], dict] = {}
         self._grp_hold: Dict[Tuple[str, str], float] = {}
+        # THE SIZE LADDER (2026-12-12): Zillow side -> (level, next step back)
+        self._home_ladder: Dict[str, Tuple[int, float]] = {}
+        self._home_ladder_noted: Dict[str, Tuple[float, float]] = {}
         # wave breaker (2026-11-07, WAVE_BREAKER): (series, side) -> the last
         # fill that could start a trip; -> a trip's window end (dry or on);
         # -> a LIVE hold's end
@@ -42099,6 +42214,9 @@ class IncentiveMarketMaker:
                           for k, s in self._sweep_esc.items() if float(s["reset_at"]) > now},
             "grp_hold": {"\t".join(k): round(float(v), 1)
                          for k, v in self._grp_hold.items() if float(v) > now},
+            "home_ladder": {s: [int(lv), round(float(at), 1)]
+                            for s, (lv, at) in self._home_ladder.items()
+                            if home_ladder_walk(int(lv), float(at), now)[0] > 0},
             "cand_hold": {"\t".join(k): round(float(v), 1)
                           for k, v in self._cand_hold.items() if float(v) > now},
             "fair_moved_at": {name: {str(k): round(float(v), 1)
@@ -42131,6 +42249,14 @@ class IncentiveMarketMaker:
                     n["sweep_esc"] = n.get("sweep_esc", 0) + 1
             except (KeyError, TypeError, ValueError):
                 log(f"{self.tag} ! state file: bad sweep_esc entry {k!r}: {s!r}")
+        for k, v in (data.get("home_ladder") or {}).items():
+            try:
+                lv, at = home_ladder_walk(int(v[0]), float(v[1]), now)
+                if k in ("bid", "ask") and lv > 0:
+                    self._home_ladder[k] = (lv, at)
+                    n["home_ladder"] = n.get("home_ladder", 0) + 1
+            except (TypeError, ValueError, IndexError):
+                log(f"{self.tag} ! state file: bad home_ladder entry {k!r}: {v!r}")
         for k, v in (data.get("grp_hold") or {}).items():
             try:
                 if float(v) > now and "\t" in k:
@@ -44392,6 +44518,54 @@ class IncentiveMarketMaker:
                 return f"a bait stop holds its {side} side"
         return None
 
+    def _home_ladder_step(self, side: str, now_ts: float, hold_until: float) -> None:
+        """THE SIZE LADDER: a live city-breaker trip on `side` steps that side
+        of every Zillow market one rung down from the hold's end."""
+        lv0, at0 = self._home_ladder.get(side, (0, 0.0))
+        lv0, _ = home_ladder_walk(lv0, at0, now_ts)
+        lv, at = home_ladder_trip(lv0, at0, now_ts, hold_until)
+        self._home_ladder[side] = (lv, at)
+        f0, f = home_ladder_factor(lv0), home_ladder_factor(lv)
+        back = datetime.fromtimestamp(at, timezone.utc).astimezone(ET)
+        log(f"{self.tag} zillow size ladder{' (dry)' if HOME_LADDER == 'dry' else ''}: "
+            f"{side.upper()}s of every Zillow market x{f0:g} -> x{f:g} (rung {lv} of "
+            f"{len(HOME_LADDER_STEPS)}) once the hold ends; back up one rung each "
+            f"{HOME_LADDER_QUIET_SECS / 3600:g} h with no trip (the first at {back:%H:%M} ET); "
+            f"closes of a held position keep their size")
+        self._sink("ws_group", {"ev": "ladder", "ts": round(now_ts, 3), "mode": HOME_LADDER,
+                                "group": HOME_BREAKER_GROUP, "side": side,
+                                "level": lv, "factor": f, "prev_factor": f0,
+                                "hold_until": round(hold_until, 1), "step_back_at": round(at, 1)})
+
+    def _home_ladder_size(self, desired: List["Quote"], now_ts: float) -> List["Quote"]:
+        """THE SIZE LADDER on the cycle's quotes (on: resized; dry: logged)."""
+        factors: Dict[str, float] = {}
+        for side, (lv0, at0) in list(self._home_ladder.items()):
+            lv, at = home_ladder_walk(lv0, at0, now_ts)
+            if lv <= 0:
+                del self._home_ladder[side]
+            else:
+                self._home_ladder[side] = (lv, at)
+                factors[side] = home_ladder_factor(lv)
+            if lv != lv0:
+                log(f"{self.tag} zillow size ladder: {side.upper()}s back to "
+                    f"x{home_ladder_factor(lv):g}" + (" (full size)" if lv <= 0 else
+                    f" (rung {lv}); the next rung back at "
+                    f"{datetime.fromtimestamp(at, timezone.utc).astimezone(ET):%H:%M} ET"))
+        if not factors:
+            self._home_ladder_noted.clear()
+            return desired
+        out, cut = home_ladder_quotes(desired, factors, self.pnl.pos)
+        for side, f in factors.items():
+            f_was, t_was = self._home_ladder_noted.get(side, (None, 0.0))
+            if f_was != f or now_ts - t_was >= 1800.0:
+                self._home_ladder_noted[side] = (f, now_ts)
+                log(f"{self.tag} zillow size ladder{' (dry)' if HOME_LADDER == 'dry' else ''}: "
+                    f"{side.upper()}s at x{f:g}: {int(cut[side]):,} contracts "
+                    f"{'would be ' if HOME_LADDER == 'dry' else ''}cut this cycle "
+                    f"(closes kept)")
+        return desired if HOME_LADDER == "dry" else out
+
     def _group_note_fill(self, t: str, oid: str, side: str, px: float,
                          n: float, fts: float, now_ts: float,
                          trade_id: Any) -> None:
@@ -44460,6 +44634,8 @@ class IncentiveMarketMaker:
         if live:
             self._grp_hold[key] = until
             st["trips_live"] += 1
+            if g == HOME_BREAKER_GROUP and HOME_LADDER != "off":
+                self._home_ladder_step(side, now_ts, until)
         # the group's markets we quote, their reward a day (holding one side
         # gives up about half), and that side's orders -- the cycle's view,
         # plus what was placed since, which only the ledger holds yet
@@ -58237,6 +58413,10 @@ class IncentiveMarketMaker:
         if SWEEP_GROUP == "on" and self._grp_hold:
             desired = [q for q in desired
                        if not self.group_held(q.ticker, q.book_side, now_ts)]
+        # ...and THE SIZE LADDER (2026-12-12): a Zillow side the city breaker
+        # tripped rests x0.75 / x0.5 / x0.25 of its size, closes kept
+        if HOME_LADDER != "off" and self._home_ladder:
+            desired = self._home_ladder_size(desired, now_ts)
         # ...and the candidate breaker's held names (on, 2026-11-15, see
         # CAND_BREAKER): that name's side in no state until the hold ends
         if CAND_BREAKER == "on" and self._cand_hold:
@@ -62259,7 +62439,12 @@ class IncentiveMarketMaker:
                    f"{HOME_BREAKER_MIN_CITIES} Zillow cities within "
                    f"{HOME_BREAKER_WINDOW_SECS / 60:g} min"
                    + (f" ({HOME_BREAKER_MIN_CT:g}+)" if HOME_BREAKER_MIN_CT > 0 else ", any size")
-                   + f" hold that side of every Zillow market {HOME_BREAKER_HOLD_SECS / 60:g} min")
+                   + f" hold that side of every Zillow market {HOME_BREAKER_HOLD_SECS / 60:g} min"
+                   + (f", then THE SIZE LADDER{' (dry)' if HOME_LADDER == 'dry' else ''}: "
+                      f"that side x" + " / x".join(f"{f:g}" for f in HOME_LADDER_STEPS)
+                      + f" at each trip, back one rung per {HOME_LADDER_QUIET_SECS / 3600:g} h "
+                      f"with no trip (closes kept)" if HOME_LADDER != "off" else
+                      ", the size ladder OFF (IMM_HOME_LADDER=off)"))
                   if HOME_CITY_BREAKER else "; the Zillow city breaker OFF (IMM_HOME_CITY_BREAKER=0)")
                + ("" if SWEEP_BREAKER != "off" else
                   " (inactive: it reads the sweep breaker's fills, which is off)")))
