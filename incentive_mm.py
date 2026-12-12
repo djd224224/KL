@@ -6464,6 +6464,18 @@ _RISK_NOT_GENERAL = ("JUDGE", "TURNOUT", "EARLYVOTE", "MAILVOTE", "MAILREQ",
                      "MAILMARGIN", "EXIT", "REFS", "REFERENDUM", "BALLOTMEASURE",
                      "OUTPERFORM")
 _RISK_EXIT_POLL_RE = re.compile(r"KX(DEM|GOP)[A-Z]*VOTE(RS)?")
+# LOCAL RACES OUT OF THE GENERAL GROUP (Jack 2026-12-12: "Yes take it out", after "why does
+# KXLOCALOK-27ENIDMAYOR quote one side": bid fills in two KXDPRESPRIMARY states, NV 04:59Z and
+# SC 05:05Z, tripped the group breaker on "US general elections" and held every bid of the
+# group for 20 min, the Oklahoma mayor races' too). Only a series ENDING in MAYOR was out before;
+# KXLOCALOK / KXLOCALLA / KXLOCALIN ... name the office in the EVENT, and the county / city
+# offices name it nowhere. A city or county race is not the national environment the group
+# stands for. Out now: a series Kalshi tags "Mayors & local" or "Local" (dash cache), one named
+# KXLOCAL* or with MAYOR anywhere in it, and any event with MAYOR in its ticker. A series in
+# _RISK_LOCAL_TAG_MIXED carries the local tag over non-local events too (KXVOTEPRIMARY: Chicago
+# mayor vote shares beside AOC's NY Senate primary): only its mayor events leave.
+_RISK_LOCAL_TAGS = frozenset(("Mayors & local", "Local"))
+_RISK_LOCAL_TAG_MIXED = frozenset(("KXVOTEPRIMARY",))
 _RISK_NFL_GAME_RE = re.compile(r"\d{2}[A-Z]{3}\d{2}[A-Z]{4,6}")   # 26OCT19DALWSH
 _dash_cache: Dict[str, dict] = {}
 
@@ -6511,8 +6523,10 @@ def risk_group(ticker: str) -> Optional[str]:
     if election_series(s):
         if s.startswith("KXSTATELEG") or s in RISK_STATE_LEG_SERIES or "SUPERMAJ" in s:
             return "State legislatures"
-        if any(k in s for k in _RISK_NOT_GENERAL) or s.endswith(("MAYOR", "HOUSE1R")) \
-                or s.startswith(("KXATTYGEN", "KXHOUSE")) \
+        ev = ticker.split("-")[1].upper() if "-" in ticker else ""
+        if any(k in s for k in _RISK_NOT_GENERAL) or s.endswith("HOUSE1R") \
+                or "MAYOR" in s or "MAYOR" in ev \
+                or s.startswith(("KXATTYGEN", "KXHOUSE", "KXLOCAL")) \
                 or s in ("KXCAATTORNEYGENERAL", "KXUNDERHARRIS") \
                 or _RISK_EXIT_POLL_RE.fullmatch(s):
             return None
@@ -6520,6 +6534,8 @@ def risk_group(ticker: str) -> Optional[str]:
                      .get(s) or {}).get("t") or ()))
         if tags & {"Referendums", "International elections", "Foreign Elections"}:
             return None
+        if tags & _RISK_LOCAL_TAGS and s not in _RISK_LOCAL_TAG_MIXED:
+            return None                                    # LOCAL RACES OUT (above)
         return "US general elections"
     return None
 

@@ -554,8 +554,12 @@ def election_series(series: str) -> bool:
 def _election_group(series: str, tags=frozenset()) -> str:
     if "JUDGE" in series:
         return "County judges"
-    if series.endswith("MAYOR"):
-        return "Mayors"
+    # mayors and every local race (Jack 2026-12-12: "Yes take it out", of local races in the
+    # "US general elections" breaker group; incentive_mm risk_group keeps the same line, and
+    # also takes a mixed series' mayor EVENTS out, which a series-level family can't)
+    if "MAYOR" in series or series.startswith("KXLOCAL") \
+            or (tags & {"Mayors & local", "Local"} and series not in ("KXVOTEPRIMARY",)):
+        return "Mayors & local"
     if series.startswith("KXATTYGEN") or series == "KXCAATTORNEYGENERAL":
         return "Attorneys general"
     if series.startswith("KXHOUSE") or series.endswith("HOUSE1R"):

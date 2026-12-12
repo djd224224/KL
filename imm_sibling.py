@@ -108,6 +108,7 @@ INPUT_FILES: Tuple[str, ...] = (
     "quote_trials.json", "shape_auto_series.json",
     "post_vote_dead_books.json",
     "cheap_side_books.json",
+    "ca_cheap_trial.json",          # ca_ft_trial.py, every 15 min (the CA cheap trial)
     "astest_picks.json",
     "event_start_overrides.json",
     "extra_allow_series.json", "finecon_extra_series.json",
@@ -149,6 +150,9 @@ OWN_FILES: Tuple[str, ...] = (
     # every such event anew -- MIRROR_RUNBOOK seeds it from the primary's) and
     # its programmed counts (the 7am digest reads the primary's)
     "cutoff_fallback_seen.json", "event_programmed_n.json",
+    # its Zillow new-month clock (each month's first program start, from its own
+    # programs read; a later first start only holds a new month longer)
+    "home_month_first.json",
     # P5: its new-series registry (imm_defense.REGISTRY_FILE; seeded on its first
     # cycle on or after IMM_P5_FROM, so MIRROR_RUNBOOK seeds a later mirror's from
     # the primary's), and its own fills sink, which the P5 loss halt reads back
@@ -160,7 +164,7 @@ OWN_FILES: Tuple[str, ...] = (
     "book_depth", "wedge_", "ca_shadow_",
     # the fairs and states the instance's own refreshers write
     "approval_fair.json", "bway_fair.json", "cpi_fair.json", "cpi_far_fair.json",
-    "crypto_event_fair.json", "datacenter_fair.json", "ercot_fair.json",
+    "crypto_event_fair.json", "datacenter_fair.json", "drought_fair.json", "ercot_fair.json",
     "fx_event_fair.json", "home_value_fair.json", "index_touch_fair.json",
     "listed_combo_fair.json", "mortgage_fair.json", "nfl_prop_fair.json",
     "openrouter_share_fair.json", "pokemon_fair.json", "precip_days_fair.json",

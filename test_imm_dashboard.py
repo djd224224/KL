@@ -62,7 +62,12 @@ class FamilyTests(unittest.TestCase):
 
     def test_elections(self):
         self.assertEqual(dash.family_of("KXBEXARCOUNTYJUDGE"), ("Elections", "County judges"))
-        self.assertEqual(dash.family_of("KXLEXMAYOR"), ("Elections", "Mayors"))
+        self.assertEqual(dash.family_of("KXLEXMAYOR"), ("Elections", "Mayors & local"))
+        # local races by name or Kalshi's tag; a mixed series stays general (2026-12-12)
+        self.assertEqual(dash._election_group("KXLOCALOK"), "Mayors & local")
+        self.assertEqual(dash._election_group("KXFULTONCHAIR", {"Local", "US Elections"}), "Mayors & local")
+        self.assertEqual(dash._election_group("KXSFD8", {"Mayors & local"}), "Mayors & local")
+        self.assertEqual(dash._election_group("KXVOTEPRIMARY", {"Mayors & local"}), "General elections")
         self.assertEqual(dash.family_of("KXHOUSEWINSTATE"), ("Elections", "US House"))
         self.assertEqual(dash.family_of("KXATTYGENTX"), ("Elections", "Attorneys general"))
         self.assertEqual(dash.family_of("KXSAARLAND"), ("Elections", "General elections"))

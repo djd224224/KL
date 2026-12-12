@@ -48007,6 +48007,28 @@ class TestRiskGroups(unittest.TestCase):
         with mock.patch.object(imm, "election_series", lambda s: False):
             self.assertIsNone(imm.risk_group("KXSENATEMEG-26-D"))
 
+    def test_local_races_are_out_of_the_general_group(self):
+        # Jack 2026-12-12 "Yes take it out": a KXDPRESPRIMARY bid sweep held the Enid mayor's bids
+        tags = {"KXFULTONCHAIR": ["Local", "US Elections"],
+                "KXLACITYATTY": ["Mayors & local", "US Elections"],
+                "KXVOTEPRIMARY": ["Mayors & local", "US Elections"],
+                "KXDPRESPRIMARY": ["2028", "Democratic primaries", "US Elections"]}
+        cache = {"series": {s: {"t": t} for s, t in tags.items()}}
+        with mock.patch.object(imm, "election_series", lambda s: True), \
+                mock.patch.object(imm, "dash_cache", lambda name: cache):
+            for t in ("KXLOCALOK-27ENIDMAYOR-DFOR",          # office in the event only
+                      "KXLOCALLA-26CENTRALMAYOR-AMOA",
+                      "KXLOCALUT-27SLC-X",                    # KXLOCAL*, untagged
+                      "KXCHIMAYORADVANCE-27-BJOH",            # MAYOR mid-series
+                      "KXFULTONCHAIR-26-X",                   # tag "Local"
+                      "KXLACITYATTY-26-X",                    # tag "Mayors & local"
+                      "KXVOTEPRIMARY-CHIMAYOR1R27SMEN-T20"):  # a mixed series' mayor event
+                self.assertIsNone(imm.risk_group(t), t)
+            # the mixed series' Senate primary event stays with the general races
+            self.assertEqual(imm.risk_group("KXVOTEPRIMARY-SENATENYD28AOCA-T50"), "US general elections")
+            self.assertEqual(imm.risk_group("KXDPRESPRIMARY-28NV-JTAL"), "US general elections")
+            self.assertEqual(imm.risk_group("KXLOCALOK-27ENIDMAYOR"), None)   # by event ticker too
+
 
 class TestRiskWorstCase(unittest.TestCase):
     """An event's worst case to settlement from its marks (the dashboard's
