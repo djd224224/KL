@@ -52934,14 +52934,33 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertEqual(imm.apply_series_cutoff_adjustments(
             "KXGOOD", "KXGOOD-99DEC31", past, market={"ticker": self.T2}), past)
 
-    def test_stop_replaces_an_election_series_cutoff(self):
-        """The 11/04 case: the list lifts the voting-day stand-down."""
+    def test_no_post_vote_quoting_the_stop_keeps_the_voting_day(self):
+        """Jack 2026-12-12 "no more post-vote quoting": an election entry's stop no longer
+        lifts the voting-day stand-down ("override_cutoff" neither); it only shortens it.
+        IMM_PVD_POST_VOTE=1 brings back the 11/04 lift."""
+        f = imm.apply_series_cutoff_adjustments
         stop = datetime(2099, 11, 5, 10, 0, tzinfo=timezone.utc)
-        self._write({self.T: {"bid_max": 30, "ask_min": 70}}, stop=stop)
-        past = datetime(2026, 11, 3, 5, 0, tzinfo=timezone.utc)
-        with mock.patch.object(imm, "election_series", lambda s: s == "KXGOOD"):
-            self.assertEqual(imm.apply_series_cutoff_adjustments(
-                "KXGOOD", "KXGOOD-99DEC31", past, market={"ticker": self.T}), stop)
+        past = datetime(2026, 11, 3, 5, 0, tzinfo=timezone.utc)      # its voting day has begun
+        ahead = datetime(2099, 11, 7, 5, 0, tzinfo=timezone.utc)     # a vote after the list stop
+        day = {"d": past}                                             # the verified voting day
+        with mock.patch.object(imm, "election_series", lambda s: s == "KXGOOD"), \
+                mock.patch.object(imm, "election_cutoff_utc", lambda ev, m=None: day["d"]):
+            for raw in ({"bid_max": 30, "ask_min": 70},
+                        {"bid_max": 30, "ask_min": 70, "override_cutoff": True}):
+                self._write({self.T: raw}, stop=stop)
+                day["d"] = past
+                self.assertEqual(f("KXGOOD", "KXGOOD-99DEC31", None, market={"ticker": self.T}), past)
+                with mock.patch.object(imm, "PVD_POST_VOTE", True):     # the switch back
+                    self.assertEqual(f("KXGOOD", "KXGOOD-99DEC31", None, market={"ticker": self.T}),
+                                     stop)
+                day["d"] = ahead                                          # pre-vote: the list's stop
+                self.assertEqual(f("KXGOOD", "KXGOOD-99DEC31", None, market={"ticker": self.T}), stop)
+            # no verified voting day: stood down (fail closed), as the family's markets are
+            day["d"] = None
+            self.assertLessEqual(f("KXGOOD", "KXGOOD-99DEC31", None, market={"ticker": self.T}),
+                                 datetime.now(timezone.utc))
+            with mock.patch.object(imm, "PVD_POST_VOTE", True):
+                self.assertEqual(f("KXGOOD", "KXGOOD-99DEC31", None, market={"ticker": self.T}), stop)
 
     def test_other_waves_stop_only_shortens_the_cutoff(self):
         """Jack 2026-11-05 "Yes, close the gaps": outside elections a list

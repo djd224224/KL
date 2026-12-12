@@ -92,6 +92,14 @@ SIM_HOURS = float(os.environ.get("PVD_SCAN_SIM_HOURS", "0") or 0)
 # flags; the defaults are the election behavior the "KL pvd-scan" task runs.
 SERIES_PREFIXES = None   # --series KXFOO,KXBAR: membership by series prefix, not election_series
 VOTE_CHECK = True        # --no-vote-check: don't require a verified voting day in the past
+# NO POST-VOTE QUOTING (Jack 2026-12-12: "Yes fix it. no more post-vote quoting", after this
+# election mode held two local races as "past their voting day" from midnight ET ON that day,
+# polls still open: Laredo's mayor runoff and Central, LA's mayor). The election mode -- no
+# --series, no --no-vote-check: the "KL pvd-scan" task -- listed markets AFTER their vote for the
+# post-vote dead books (2026-11-05); it now lists nothing and exits at once. The bot holds the same
+# line (incentive_mm PVD_POST_VOTE: no list entry quotes an election market past its voting-day
+# cutoff). PVD_SCAN_POST_VOTE=1 restores this mode.
+POST_VOTE = os.environ.get("PVD_SCAN_POST_VOTE", "0").strip() == "1"
 STOP_CAP = None          # --stop-cap ISO: no entry stops later than this (e.g. before a game / release)
 REPORT = None            # --report PATH: every scored market + skip counts, JSON + CSV
 # LEFT OUT, BY NAME (Jack 2026-12-08, of "RELIGHT: 1 event (2 mkts) listed (~$1/day), 43 mkts denied":
@@ -583,6 +591,11 @@ def subcent_ref(ob: dict, own_x: list, side: str, target: float):
     return px if 99.0 < px <= 100.0 - tick + 1e-9 else None
 
 
+def post_vote_off() -> bool:
+    """True: this run is the election (post-vote) mode and NO POST-VOTE QUOTING holds."""
+    return VOTE_CHECK and not POST_VOTE
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--write", action="store_true")
@@ -597,6 +610,10 @@ def main() -> int:
     if a.series:
         SERIES_PREFIXES = tuple(x.strip() for x in a.series.split(",") if x.strip())
     VOTE_CHECK = not a.no_vote_check
+    if post_vote_off():
+        log("post-vote listing is OFF (Jack 2026-12-12: \"no more post-vote quoting\"): the election "
+            "mode lists nothing; PVD_SCAN_POST_VOTE=1 restores it")
+        return 0
     if a.stop_cap:
         STOP_CAP = datetime.fromisoformat(a.stop_cap.replace("Z", "+00:00"))
     if a.new_since:

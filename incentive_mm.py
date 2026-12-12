@@ -13184,6 +13184,12 @@ FORCE_EVENTS = FORCE_EVENTS | ENS_EVENTS
 # IMM_PVD=0 turns it off (env => task-level restart); emptying the file
 # (or a past stop) ends it at the next refresh.
 PVD_ENABLE = os.environ.get("IMM_PVD", "1") == "1"
+# NO POST-VOTE QUOTING (Jack 2026-12-12: "Yes fix it. no more post-vote quoting", after the
+# election scan held two local races as past their vote from midnight ET on voting day, polls
+# open): a list entry's stop no longer replaces an election market's voting-day cutoff -- it only
+# shortens it (apply_series_cutoff_adjustments). On 12/12 none of the 1,169 live election entries
+# reached past its vote. IMM_PVD_POST_VOTE=1 restores the 11/04 post-vote dead books' lift.
+PVD_POST_VOTE = os.environ.get("IMM_PVD_POST_VOTE", "0") == "1"
 PVD_FILE = "post_vote_dead_books.json"      # in STATUS_DIR
 PVD_SIZE = _env_int("IMM_PVD_SIZE", 40)
 PVD_MAX_POSITION = _env_float("IMM_PVD_MAX_POSITION", 40)
@@ -14053,10 +14059,10 @@ def load_pvd_markets() -> int:
                     # "no_losing_side": once decided, the losing side rests
                     # nothing but a closing rung (Jack 2026-11-05: "Stop on the 21")
                     "no_losing": bool(raw.get("no_losing_side")),
-                    # "override_cutoff": the stop REPLACES the series cutoff,
-                    # as it always does for an election series (see
-                    # apply_series_cutoff_adjustments); otherwise it only
-                    # shortens it
+                    # "override_cutoff": the stop REPLACES the series cutoff
+                    # (never an election series' since 2026-12-12: NO
+                    # POST-VOTE QUOTING, see apply_series_cutoff_adjustments);
+                    # otherwise it only shortens it
                     "override_cutoff": bool(raw.get("override_cutoff")),
                     # "flip_through": the reducing side rests its size PLUS the
                     # position (pvd_side_sizes)
@@ -34276,18 +34282,24 @@ def apply_series_cutoff_adjustments(series: str, event_ticker: str,
         cutoff = ENS_END
     _moved("stop", "its election night session's end")
     # ...and a post-vote dead book at its listed stop, per MARKET (the event's
-    # other bands keep the voting-day cutoff). The stop REPLACES the cutoff only
-    # for an election series -- lifting the voting-day stand-down is what the
-    # list is for there -- or an entry marked "override_cutoff". Any other
+    # other bands keep the voting-day cutoff). The stop REPLACED the cutoff
+    # for an election series -- lifting the voting-day stand-down was what the
+    # list was for there, off since 2026-12-12 (PVD_POST_VOTE) -- and still does
+    # for a non-election entry marked "override_cutoff". Any other
     # wave's list can only SHORTEN the series' own cutoff (Jack 2026-11-05:
     # "Yes, close the gaps"): a late stop must not quote through a game start
     # or a release the family already stops for.
     # (pvd_stop=False: the market's own cutoff, its list stop left out -- the
     # held-wave unwind, whose list stop has passed: THE WAVES ALONE AT BREAKEVEN)
+    # NO POST-VOTE QUOTING (Jack 2026-12-12: "Yes fix it. no more post-vote quoting"): an
+    # election series' entry no longer lifts its voting-day cutoff ("override_cutoff" neither):
+    # its stop only shortens it, as every other wave's does. PVD_POST_VOTE restores the lift.
     _pvd = (PVD_MARKETS.get((market or {}).get("ticker") or "")
             if PVD_ENABLE and pvd_stop else None)
     if _pvd is not None:
-        if cutoff is None or election_series(series) or _pvd.get("override_cutoff"):
+        _elec = election_series(series)
+        _lift = (_elec or bool(_pvd.get("override_cutoff"))) and (PVD_POST_VOTE or not _elec)
+        if cutoff is None or _lift:
             cutoff = _pvd["stop"]
         else:
             cutoff = min(cutoff, _pvd["stop"])
