@@ -53081,6 +53081,63 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         self.assertIn(self.T, managed)
         self.assertTrue(b._unwinds(self.T))
 
+    def test_a_wave_market_skips_the_skew_under_the_unwind_line(self):
+        """Jack 2026-12-11: "let wave markets skip the skew below 300" -- a listed wave
+        market holding under WAVE_UNWIND_MIN_CONTRACTS rests its adding side as a flat
+        one does, past both skew knees (KXGOOD: 30 / 60); from 300 the skew pulls it
+        again; IMM_WAVE_SKEW_SKIP=0 puts the knees back under 300 too. The entry's own
+        position cap still bounds the adding side."""
+        self.assertTrue(imm.WAVE_SKEW_SKIP)
+        self.assertIn("WAVE_SKEW_SKIP", imm._CONFIG_CODE_KNOBS)
+        soft, hard = imm.skew_knees("KXGOOD", 1.0)
+        self.assertEqual((soft, hard), (30.0, 60.0))
+
+        def quotes(held, skip=True, max_position=1200):
+            _clean_persist()
+            # (size 200 a side; max_position 1200 = a long / short cap of 1,200,
+            # so the skew, not the entry's cap, is what binds from 30 to 300)
+            self._write({self.T: {"bid_max": 49, "ask_min": 51, "size": 200,
+                                  "max_position": max_position}})
+            b = IncentiveMarketMaker(client=FakeClient(), live=False)
+            if held:
+                b.pnl.pos[self.T], b.pnl.avg[self.T] = held, 44.0
+                b.client.positions[self.T] = held
+            logs = []
+            with mock.patch.object(imm, "WAVE_SKEW_SKIP", skip), \
+                    mock.patch.object(imm, "WAVE_UNWIND_FULL_COST_C", 0.0), \
+                    mock.patch.object(imm, "log", lambda *a: logs.append(" ".join(map(str, a)))):
+                b.run_cycle()
+            rest = {}
+            for o in b.state.sim_orders.values():
+                if o["ticker"] == self.T:
+                    rest[o["book_side"]] = rest.get(o["book_side"], 0) + o["remaining_count"]
+            return rest, [m for m in logs if "wave skew skip" in m]
+
+        flat, notes = quotes(0.0)
+        self.assertGreater(flat.get("bid", 0), 0)
+        self.assertGreater(flat.get("ask", 0), 0)
+        self.assertEqual(notes, [])            # nothing held: nothing for the skew to cut
+        for held, add in ((45.0, "bid"), (117.0, "bid"), (299.0, "bid"),
+                          (-45.0, "ask"), (-117.0, "ask"), (-299.0, "ask")):
+            rest, notes = quotes(held)
+            # the adding side rests exactly what a flat market's does
+            self.assertEqual(rest.get(add, 0), flat[add], held)
+            self.assertEqual(len(notes), 1, held)
+            self.assertIn(self.T, notes[0])
+            off, _n = quotes(held, skip=False)
+            if abs(held) >= hard:
+                self.assertEqual(off.get(add, 0), 0, held)        # past the hard knee
+            else:
+                self.assertLess(off.get(add, 0), flat[add], held)  # halved past the soft one
+        # from the line up the skew applies again (no UNWIND_ONLY_WAVES here: no unwind)
+        for held, add in ((300.0, "bid"), (-350.0, "ask")):
+            rest, notes = quotes(held)
+            self.assertEqual(rest.get(add, 0), 0, held)
+            self.assertEqual(notes, [], held)
+        # the entry's own position cap still binds: long cap 200 at max_position 200
+        rest, _n = quotes(150.0, max_position=200)
+        self.assertLessEqual(rest.get("bid", 0), 50)
+
     def test_lone_ref_guard_on_for_the_wave_list(self):
         """Jack 2026-11-08: "turn on lone ref guard for market-wave" -- a listed
         wave market runs the guard ON while the rest of the bot keeps its dry
@@ -53403,10 +53460,17 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         # long 200 = its long limit: no bid, and the ask sells the 200 back plus a 200 rung
         self.assertEqual(orders(flip, 200.0), [("ask", 400.0)])
         self.assertTrue(imm.PVD_MARKETS[self.T]["flip"])
-        # short 120: the bid buys the 120 back plus its 200 (the accumulating ask
-        # stands aside on the skew, as it does without the flag)
-        self.assertEqual(orders(flip, -120.0), [("bid", 320.0)])
-        self.assertEqual(orders({self.T: {"bid_max": 49, "ask_min": 51, "size": 200}}, -120.0), [("bid", 200.0)])
+        # short 120: the bid buys the 120 back plus its 200; the accumulating ask
+        # rests the 80 left under the short limit of 200 (a wave market under the
+        # 300 unwind line skips the inventory skew, WAVE_SKEW_SKIP, 2026-12-11) ...
+        self.assertEqual(orders(flip, -120.0), [("ask", 80.0), ("bid", 320.0)])
+        self.assertEqual(orders({self.T: {"bid_max": 49, "ask_min": 51, "size": 200}}, -120.0),
+                         [("ask", 80.0), ("bid", 200.0)])
+        # ...and with the skew on it stands aside, as it does without the flag
+        with mock.patch.object(imm, "WAVE_SKEW_SKIP", False):
+            self.assertEqual(orders(flip, -120.0), [("bid", 320.0)])
+            self.assertEqual(orders({self.T: {"bid_max": 49, "ask_min": 51, "size": 200}}, -120.0),
+                             [("bid", 200.0)])
 
         # flat: both sides at the size, as without the flag
         self.assertEqual(orders(flip, 0.0), [("ask", 200.0), ("bid", 200.0)])
@@ -53825,11 +53889,14 @@ class TestPostVoteDeadBooks(unittest.TestCase):
         flip = {"bid_max": 49, "ask_min": 51, "size": 200, "flip_through": True}
         self.assertEqual(run(150.0, 40.0, entry=flip)[0], [("ask", 51, 350.0)])
         self.assertEqual(run(150.0, 40.0, entry=dict(flip, flip_to_flat=True))[0], [("ask", 51, 200.0)])
-        # a newer wave's market (wave_added after the switch): from 100 held it unwinds, at
-        # the full size too; under 100 it quotes as usual (40 held: both sides)
+        # a newer wave's market (wave_added after the switch): from 300 held it unwinds, at
+        # the full size too (past the side's 200: the position); under 300 it quotes as
+        # usual, its adding side past the skew's knees (WAVE_SKEW_SKIP, 2026-12-11) up to
+        # its long limit of 200 (150 held: the bid rests the 50 left)
         later = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         newer = {"bid_max": 49, "ask_min": 51, "size": 200, "wave_added": later}
-        self.assertEqual(run(150.0, 40.0, entry=newer)[0], [("ask", 51, 200.0)])
+        self.assertEqual(run(300.0, 40.0, entry=newer)[0], [("ask", 51, 300.0)])
+        self.assertEqual(run(150.0, 40.0, entry=newer)[0], [("ask", 51, 200.0), ("bid", 49, 50.0)])
         self.assertEqual({s for s, _p, _n in run(40.0, 40.0, entry=newer)[0]}, {"bid", "ask"})
 
     def test_wave_unwind_full_size_reach(self):
