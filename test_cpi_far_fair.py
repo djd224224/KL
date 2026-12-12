@@ -452,11 +452,30 @@ class TestYearOverYear(unittest.TestCase):
         self.assertIsNone(c.yoy_centre("2026-11", self.sa, self.nsa, mu, last)[0])
         self.assertEqual(c.yoy_centre("2027-11", self.sa, {}, mu, last)[2], "no index for 2026-11")
 
-    def test_only_nov_27_and_its_own_ladder(self):
-        (n_ev, n_mk, why), d = self.run_at()
+    def test_the_whole_family_3m_out(self):
+        # Jack 2026-12-11: "yes quote the whole upcoming family that is 3M+ out, as part of the
+        # CPI far-out family": every KXCPIYOY event the far rule passes
+        self.assertEqual(c.YOY_EVENTS, ("ALL",))
+        far = dict(YOY, KXCPIYOY=YOY["KXCPIYOY"] + yoy_ladder("KXCPIYOY-27DEC", "2028-01-12T13:29:00Z"))
+        (n_ev, n_mk, why), d = self.run_at(markets=far)
         self.assertEqual(why, "")
-        self.assertEqual(c.YOY_EVENTS, ("KXCPIYOY-27NOV",))
-        # KXCPIYOY-27OCT (101 days out, 11 months unprinted) is not his pick; 27JAN is inside 90 days
+        # 27NOV (12 months unprinted) and 27OCT (11) price; 27JAN is inside 90 days of its
+        # close; 27DEC is 13 months unprinted (past the error fit): no fair, so not admitted
+        self.assertEqual(sorted(d["events"]), ["KXCPI-27NOV", "KXCPIYOY-27NOV", "KXCPIYOY-27OCT"])
+        self.assertEqual((d["events"]["KXCPIYOY-27OCT"]["n"], d["events"]["KXCPIYOY-27NOV"]["n"]), (11, 12))
+        self.assertEqual(d["model"]["yoy_events"], ["ALL"])
+        self.assertEqual(c.surface_check(d["markets"], d["events"]), [])
+        self.assertFalse(any(t.startswith(("KXCPIYOY-27JAN", "KXCPIYOY-27DEC")) for t in d["markets"]))
+        # one more month unprinted, a wider error
+        self.assertLess(d["events"]["KXCPIYOY-27OCT"]["scale"], d["events"]["KXCPIYOY-27NOV"]["scale"])
+        self.assertTrue(c.yoy_event_on("KXCPIYOY-29MAR"))
+
+    def test_only_nov_27_and_its_own_ladder(self):
+        with unittest.mock.patch.object(c, "YOY_EVENTS", ("KXCPIYOY-27NOV",)):
+            (n_ev, n_mk, why), d = self.run_at()
+            self.assertFalse(c.yoy_event_on("KXCPIYOY-27OCT"))
+        self.assertEqual(why, "")
+        # named events only: KXCPIYOY-27OCT is not named; 27JAN is inside 90 days
         self.assertEqual(sorted(d["events"]), ["KXCPI-27NOV", "KXCPIYOY-27NOV"])
         self.assertEqual(n_mk, 15 + 15)
         e = d["events"]["KXCPIYOY-27NOV"]
@@ -465,10 +484,9 @@ class TestYearOverYear(unittest.TestCase):
         self.assertTrue(all(a[1] >= b[1] for a, b in zip(ks, ks[1:])))
         self.assertAlmostEqual(dict(ks)[2.2], c.p_yoy(2.2, e["centre"], 12), places=4)
         self.assertEqual(d["bls_nsa"], self.nsa)
-        self.assertEqual(d["model"]["yoy_events"], ["KXCPIYOY-27NOV"])
         # the month's two ladders never mix (one "above" ladder at 1.8% would read rising)
         self.assertEqual(c.surface_check(d["markets"], d["events"]), [])
-        # the list widened by env: 27OCT prices with its 11 months
+        # the named list widened: 27OCT prices with its 11 months
         with unittest.mock.patch.object(c, "YOY_EVENTS", ("KXCPIYOY-27NOV", "KXCPIYOY-27OCT")):
             (n_ev, n_mk, why), d = self.run_at()
         self.assertEqual(d["events"]["KXCPIYOY-27OCT"]["n"], 11)
@@ -488,7 +506,7 @@ class TestYearOverYear(unittest.TestCase):
     def test_without_the_unadjusted_index_the_rest_still_prices(self):
         # an old file's read (adjusted only) and a reader that returns only that
         (n_ev, n_mk, why), d = self.run_at(bls=lambda now: self.sa)
-        self.assertEqual(sorted(d["events"]), ["KXCPI-27NOV"])
+        self.assertEqual(sorted(d["events"]), ["KXCPI-27NOV"])       # no YoY event at all
         self.assertEqual(why, "")
         # the next run wants the unadjusted read (BLS_RETRY_MIN later) and gets it
         (n_ev, n_mk, why), d = self.run_at(now=NOW_Y + timedelta(minutes=c.BLS_RETRY_MIN + 1))
