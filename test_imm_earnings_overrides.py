@@ -940,6 +940,40 @@ class TestMainSurvivesOneFailedStep(unittest.TestCase):
         self.assertFalse(any(s.startswith("series enrolled: KXFOOELECTION") for s in last["info"]))
         self.assertEqual(self._overrides(), {self.EV: self.ISO})
 
+    # THE ROW CHECK (Jack 2026-12-12: "Yes, fix it"): the 12/06-12/11 emails asked
+    # for a KXJEFFRIESDEFECT voting day whose row had been on file since 11/09
+    def _row_check_env(self, spec):
+        for p in (mock.patch.object(ieo.imm, "load_election_dates_extra", lambda: 0),
+                  mock.patch.object(ieo.imm, "ELECTION_DATES_EXTRA",
+                                    list(ieo.imm._parse_election_dates(spec)) if spec else []),
+                  mock.patch.object(ieo.imm, "ELECTION_TERM_ENDS", []),
+                  mock.patch.dict(ieo.LAST_PAYING, clear=True),
+                  mock.patch.object(ieo, "enroll_new_series",
+                                    lambda client, dry, join_failed=None:
+                                    ([("KXJEFF", ieo.ELECTION_ENROLL_WHY, "KXJEFF-27FEB01-AL10")],
+                                     []))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_an_election_series_with_its_row_is_not_asked(self):
+        self._row_check_env("KXJEFF-27FEB01=2027-01-03")
+        rc, last = self._run()
+        self.assertEqual(rc, 0)
+        self.assertFalse(any("ELECTION series" in a for a in last["action_lines"]),
+                         last["action_lines"])
+        self.assertIn("election series KXJEFF: every paying event has its voting-day row "
+                      "(nothing to add)", last["info"])
+        self.assertFalse(any("voting day" in subj for subj, _b in self.mails), self.mails)
+
+    def test_an_election_series_without_its_row_is_still_asked(self):
+        self._row_check_env("")
+        rc, last = self._run()
+        self.assertEqual(rc, 0)
+        self.assertIn("  KXJEFF  1 of 1 event(s) with no row, e.g. KXJEFF-27FEB01-AL10",
+                      last["action_lines"])
+        self.assertTrue(any("1 election series need a voting day: KXJEFF" in subj
+                            for subj, _b in self.mails), self.mails)
+
     def test_an_unreadable_overrides_file_is_left_as_it_is(self):
         with open(self.ov, "w", encoding="utf-8") as f:
             f.write('{"%s": "2026-12-01T07:00:00-05:00",' % self.OLD)   # a broken hand edit
@@ -1088,6 +1122,38 @@ class NightMemberReleaseWritten(unittest.TestCase):
         self.assertIn("AVGO", asked)
         self.assertEqual(self._overrides(), {"KXAVGOEPS-26Q4": "2026-12-09T16:00:00-05:00"})
         self.assertTrue(any(m.startswith("RELEASE resolved KXAVGOEPS-26Q4") for m in self.logs))
+
+
+class TestElectionRowCheck(unittest.TestCase):
+    """THE ROW CHECK (Jack 2026-12-12): an enrolled election series is asked
+    for only its events with no voting-day row the bot quotes to."""
+
+    def setUp(self):
+        rows = ieo.imm._parse_election_dates("KXJEFF-27FEB01=2027-01-03")
+        for p in (mock.patch.object(ieo.imm, "load_election_dates_extra", lambda: 0),
+                  mock.patch.object(ieo.imm, "ELECTION_DATES_EXTRA", list(rows)),
+                  mock.patch.object(ieo.imm, "ELECTION_TERM_ENDS", [])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_series_whose_event_has_its_row_is_not_asked(self):
+        self.assertEqual(ieo.election_asks([("KXJEFF", "KXJEFF-27FEB01-AL10")], paying={},
+                                           check=True), ([], ["KXJEFF"]))
+
+    def test_every_paying_event_is_checked_and_the_undated_one_named(self):
+        paying = {"KXJEFF": ["KXJEFF-27FEB01-AL10", "KXJEFF-27FEB01-AL3", "KXJEFF-27MAR01-AL3"]}
+        self.assertEqual(ieo.election_asks([("KXJEFF", "KXJEFF-27FEB01-AL10")], paying=paying,
+                                           check=True),
+                         ([("KXJEFF", "KXJEFF-27MAR01-AL3", 1, 2)], []))
+
+    def test_the_kill_switch_asks_every_series(self):
+        self.assertEqual(ieo.election_asks([("KXJEFF", "KXJEFF-27FEB01-AL10")], paying={},
+                                           check=False),
+                         ([("KXJEFF", "KXJEFF-27FEB01-AL10", 1, 1)], []))
+
+    def test_events_are_read_off_the_market_tickers(self):
+        self.assertEqual(ieo.election_events_without_row(
+            ["KXJEFF-27FEB01-AL1", "KXJEFF-27FEB01-AL2", "KXOTHER-28-X", ""]), ["KXOTHER-28"])
 
 
 if __name__ == "__main__":
