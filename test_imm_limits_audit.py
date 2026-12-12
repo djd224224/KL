@@ -600,6 +600,90 @@ class TestWriteRace(unittest.TestCase):
             self.assertEqual(A.write_grace_default(), 120.0)
 
 
+class TestJointWrite(unittest.TestCase):
+    """JOINT WRITE (Jack 2026-12-11, of 11 "IMM LIMITS" emails that day: "Yes, build both").
+    The live 12/12 03:17:02Z snapshot of KXDPRESPRIMARY-28TX-KHAR: the tuner's 03:16:25Z run
+    turned the ask OFF in its cheap pass (touch 7.9x9: 91c a contract) and re-sized the bid in
+    its $ cap step, both stamped 03:16:25Z; the $ cap's "pre" held only the bid (6750, the
+    size after the cheap pass). The bot's 490 ask from 03:00:39Z still rested 37 s later and
+    the bot cancelled it at 03:17:57Z, but the audit read a breach: the ask was 0 at "pre" too."""
+
+    T = "KXDPRESPRIMARY-28TX-KHAR"
+    NOW = datetime(2026, 12, 12, 3, 17, 2, tzinfo=timezone.utc)
+    RUN = "2026-12-12T03:16:25Z"
+
+    def entry(self, why_at=None):
+        why_at = why_at or self.RUN
+        return {"stop": "2026-12-18T05:00:00Z", "kind": "live", "wave_added": "2026-11-11T12:13:09Z",
+                "bid_max": 10, "ask_min": 6, "size": 250, "bid_size": 18987, "ask_size": 0,
+                "flip_through": True, "follow_book": True, "cheap_sides": ["ask_size", "bid_size"],
+                "anchored": f"{self.RUN}: touch 7.9x9 -> limits 10/6 (were 11/7)",
+                "cheap": f"{self.RUN}: touch 7.9x9 -> ask 0 (cap: 91c a contract), bid 6750 (x27) "
+                         "(wave w1111-elec2028)",
+                "scaled": "2026-12-11T05:07:01Z: sizes x1.25 (now x1.25) -> 250 a side (wave w1111-elec2028)",
+                "scaled_at": "2026-12-11T05:07:01Z",
+                "usd_cap": {"cap": 1500.0, "hard": True, "lvl": 1500.0, "period": "2026-12-11T05:00:00Z",
+                            "pre": {"bid_size": 6750}, "set": {"bid_size": 18987}, "rest_usd": 0.0,
+                            "since": "2026-12-11T05:07:01Z", "steps": 1, "usd": 533.25,
+                            "why": f"{why_at}: resting $0 on Kalshi; listed $533 by the touch (bid 6750 x "
+                                   "7.9c, ask 0 x 91c), pacing $3.73 -> $1,500: bid 18987 (wave w1111-elec2028)"}}
+
+    def setUp(self):
+        self.k = knobs(count_band=0.2, refresh_secs=1500, unwind_full_c=50.0)
+
+    def ask(self, made="2026-12-12T03:00:39.361978Z"):
+        o = order(self.T, "ask", 9, 490, "01a26832-07d8-72e2")
+        o["created"] = made
+        return [o]
+
+    def ev(self, os_, now=None, grace=120.0, raw=None):
+        c = cfg(waves={self.T: raw or self.entry()}, k=self.k)
+        return A.evaluate(now or self.NOW, c, self.k, os_, {}, write_grace=grace)
+
+    def test_the_stamps_of_a_joint_run(self):
+        ts, pre = A.entry_written(self.entry())
+        self.assertEqual((A.iso_z(ts), pre), (self.RUN, None))      # the cheap pass shares the time
+        # the $ cap alone re-stamping later (04:18:19Z, as the live list had it): its "pre" stands
+        ts, pre = A.entry_written(self.entry(why_at="2026-12-12T04:18:19Z"))
+        self.assertEqual((A.iso_z(ts), pre), ("2026-12-12T04:18:19Z", {"bid_size": 6750}))
+        # two stamps of the $ cap's own record ("since" and "why") are not a joint run
+        raw = self.entry()
+        raw["usd_cap"] = dict(raw["usd_cap"], since=self.RUN)
+        raw["cheap"] = "2026-12-12T03:01:31Z: touch 8x10 -> ask 491 (x1.25), bid 6750 (x27)"
+        self.assertEqual(A.entry_written(raw)[1], {"bid_size": 6750})
+        # pace off and the $ cap in one run: neither "pre" is what the run replaced
+        raw = self.entry()
+        raw["cheap"] = "2026-12-12T03:01:31Z: touch 8x10 -> ask 491"
+        raw["pace_off"] = {"pre": {"ask_size": 0, "bid_size": 18987}, "set": {"ask_size": 0, "bid_size": 0},
+                           "since": self.RUN, "why": f"{self.RUN}: pacing $0.40"}
+        self.assertEqual(A.entry_written(raw)[1], None)
+
+    def test_the_03_17_02_snapshot_is_a_race_not_a_breach(self):
+        b, w, _ = self.ev(self.ask())
+        self.assertEqual(b, [])
+        races = [x for x in w if x["rule"] == "write_race"]
+        self.assertEqual([(x["race_rule"], x["side"], x["written"]) for x in races],
+                         [("side_off", "ask", self.RUN)])
+        self.assertIn("37 s before this run", races[0]["detail"])
+        # the audit before the fix (no grace at all reads the same breach)
+        b, _, _ = self.ev(self.ask(), grace=0.0)
+        self.assertEqual(rules(b), [("side_off", "ask")])
+
+    def test_what_still_breaches(self):
+        # the bot has had its cycle: past the grace the same ask breaches
+        b, _, _ = self.ev(self.ask(), now=datetime(2026, 12, 12, 3, 18, 26, tzinfo=timezone.utc))
+        self.assertEqual(rules(b), [("side_off", "ask")])
+        # an ask placed after the run turned the side off breaches inside the grace
+        b, _, _ = self.ev(self.ask(made="2026-12-12T03:16:49Z"))
+        self.assertEqual(rules(b), [("side_off", "ask")])
+        # a later $ cap-only write keeps its "pre": an ask OFF since 03:16:25Z still resting
+        # at 04:19:00Z is the bot's, not the write's
+        b, w, _ = self.ev(self.ask(), now=datetime(2026, 12, 12, 4, 19, 0, tzinfo=timezone.utc),
+                          raw=self.entry(why_at="2026-12-12T04:18:19Z"))
+        self.assertEqual(rules(b), [("side_off", "ask")])
+        self.assertEqual([x for x in w if x["rule"] == "write_race"], [])
+
+
 class TestUnwindFullKnob(unittest.TestCase):
     """WAVE UNWIND AT FULL SIZE's cost line, as the running bot has it. The two 2026-12-05
     builds' definitions, verbatim."""
