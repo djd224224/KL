@@ -78,7 +78,7 @@ for _v in ("ALERT_EMAIL_FROM", "ALERT_EMAIL_PASSWORD"):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from incentive_mm import (STATUS_DIR, Alerter, log,  # noqa: E402
                           RESTART_HANDOFF_FILE, RESTART_HANDOFF_MAX_AGE_SECS,
-                          RESTART_REQUEST_FILE, INSTANCE)
+                          RESTART_REQUEST_FILE, INSTANCE, MARKET_USD_CAP)
 import imm_sibling  # noqa: E402
 
 STATUS_PATH = os.path.join(STATUS_DIR, "status_incentive_mm.json")
@@ -679,6 +679,14 @@ def check_shard_cash(alerter, state: dict, now: str, get=None,
 # Measured 12/09: shard 2 at $894 held 219 of the crypto wave's 272 sides to $805 an order (64%
 # of their listed contracts) and refused a $950 bid; shard 0's 2028 primary bids asked for
 # $6-15k orders and were fitted to $4.4-6.4k. IMM_WAVE_TRIM_ALERT=0 turns it off.
+# ASKED UP TO THE MARKET $ CAP (Jack 2026-12-12: "i thought the cap is $2.5k, so why is it
+# trimming?", then "yes fix the email"): the bot's MARKET $ CAP (MARKET_USD_CAP, $2,500 a
+# market) runs AFTER the cash fit, so a fit line's "asked" is the size before that cap. At 09:34Z
+# 12/12 a 2028 primary bid asked 121,473 contracts ($7,167) and the fit rested $2,428: the email
+# named a $7,167 ask and said shard 0 needed $7,963 free, when no order there rests over $2,500
+# and $2,778 would fund it; the all-clear waited for the same $7,963. Now a side asks at most
+# MARKET_USD_CAP here (its contracts scaled down by the same ratio), a fit that rests the cap or
+# more is no trim, and the cash needed and the all-clear are worked from the capped ask.
 WAVE_TRIM_ALERT = os.environ.get("IMM_WAVE_TRIM_ALERT", "1").strip() != "0"
 WAVE_TRIM_MIN_CUT = float(os.environ.get("IMM_WAVE_TRIM_MIN_CUT", "0.05"))
 WAVE_TRIM_WINDOW_HOURS = float(os.environ.get("IMM_WAVE_TRIM_WINDOW_HOURS", "6"))
@@ -778,6 +786,27 @@ def wave_list_tickers(status_dir: str):
         return None
 
 
+def capped_fit(f: dict) -> dict:
+    """A parsed fit with its ask cut to MARKET_USD_CAP (the bot's market $ cap, applied after the
+    cash fit): want_usd at most the cap, want scaled by the same ratio and never under got. The
+    bot's own ask stays in want_raw_usd. Unchanged at or under the cap or with the cap off;
+    applying it twice changes nothing."""
+    cap = float(MARKET_USD_CAP or 0.0)
+    w = float(f.get("want_usd") or 0.0)
+    if cap <= 0 or w <= cap:
+        return f
+    g = dict(f)
+    g["want"] = max(int(f.get("got") or 0), int(int(f["want"]) * cap / w))
+    g["want_usd"] = cap
+    g.setdefault("want_raw_usd", w)
+    return g
+
+
+def _is_trim(f: dict) -> bool:
+    """A (capped) fit that cut WAVE_TRIM_MIN_CUT or more of the contracts it asked for."""
+    return f["got"] <= (1.0 - WAVE_TRIM_MIN_CUT) * f["want"]
+
+
 def _trim_amount(gap: float) -> float:
     """A transfer that covers `gap`, rounded up to the next $100."""
     return max(100.0, 100.0 * int((gap + 99.99) // 100))
@@ -812,7 +841,9 @@ def _wave_trim_message(n: int, rec: dict, cash: dict, now: str) -> tuple:
         f"For all of them to rest at full size, shard {n} needs about ${need:,.0f} free (the "
         f"biggest order asked for, ${biggest:,.0f}, / {WAVE_TRIM_FIT_SHARE:.0%})"
         + (f"; it has ${v:,.0f} now." if v is not None else "."),
-        "Biggest trims (contracts asked -> rested, price, cost):"]
+        "Biggest trims (contracts asked -> rested, price, cost"
+        + (f"; an ask counts up to the ${MARKET_USD_CAP:,.0f} market cap, which the bot applies "
+           f"after this fit" if MARKET_USD_CAP > 0 else "") + "):"]
     rows = [f"  {s['ticker']} {s['side']} {s['want']:,} -> {s['got']:,} @ {s['px']:g}c "
             f"(${s['want_usd']:,.0f} -> ${s['got_usd']:,.0f})" for s in sides[:WAVE_TRIM_TOP]]
     if len(sides) > WAVE_TRIM_TOP:
@@ -861,7 +892,8 @@ def check_wave_trims(alerter, state: dict, now: str, get=None, status_dir: str =
                     f"{len(fits)} fit line(s) skipped")
                 fits = []
             for f in fits:
-                if f["ticker"] not in wave or f["got"] > (1.0 - WAVE_TRIM_MIN_CUT) * f["want"]:
+                f = capped_fit(f)
+                if f["ticker"] not in wave or not _is_trim(f):
                     continue
                 rec = shards.setdefault(str(f["shard"]), {"since": now, "sides": {}})
                 rec["sides"][f"{f['ticker']} {f['side']}"] = f
@@ -873,9 +905,13 @@ def check_wave_trims(alerter, state: dict, now: str, get=None, status_dir: str =
             rec = shards[key]
             n = int(key)
             cut = now_ts - WAVE_TRIM_WINDOW_HOURS * 3600
-            rec["sides"] = {k: s for k, s in rec["sides"].items() if s["ts"] >= cut}
+            # a side kept from before the market $ cap counted is capped (and judged) again
+            rec["sides"] = {k: c for k, c in ((k, capped_fit(s)) for k, s in rec["sides"].items())
+                            if c["ts"] >= cut and _is_trim(c)}
             if rec["sides"]:
                 rec["biggest"] = max(s["want_usd"] for s in rec["sides"].values())
+            if MARKET_USD_CAP > 0 and rec.get("biggest"):
+                rec["biggest"] = min(float(rec["biggest"]), float(MARKET_USD_CAP))
             if now_ts - float(rec.get("last_ts") or 0.0) >= WAVE_TRIM_FORGET_HOURS * 3600:
                 log(f"[IMM-HEALTH] wave trims: shard {n}'s alert (since {rec.get('since', '?')}) "
                     f"closed: no trim for {WAVE_TRIM_FORGET_HOURS:g} h")

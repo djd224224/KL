@@ -835,6 +835,11 @@ class TestWaveTrims(unittest.TestCase):
     T0 = datetime(2026, 12, 9, 13, 0, tzinfo=timezone.utc).timestamp()
 
     def setUp(self):
+        # these tests predate the market $ cap (12/10): they run with it off; the cap's own tests
+        # below stop this patch, so they run on the shipped default
+        self._cap_off = mock.patch.object(ha, "MARKET_USD_CAP", 0.0)
+        self._cap_off.start()
+        self.addCleanup(self._cap_off.stop)
         self.dir = tempfile.mkdtemp(prefix="imm_wave_trim_")
         self.cash = {0: 5565.05, 1: 0.0, 2: 1893.59, 3: 176.02}
         self.down = False
@@ -1040,6 +1045,139 @@ class TestWaveTrims(unittest.TestCase):
         out = self.run_check(hours=0.01, send=False)
         self.assertEqual(len(out), 1)
         self.assertEqual(self.sent, [])
+
+    # ASKED UP TO THE MARKET $ CAP (Jack 2026-12-12: "i thought the cap is $2.5k, so why is it
+    # trimming?", then "yes fix the email"). The bot's market $ cap runs after the cash fit, so
+    # a fit line's ask can be far over $2,500. The lines below are the bot's own, 12/12.
+    DE_KHAR = "KXDPRESPRIMARY-28DE-KHAR"
+    TX_TMAS = "KXRPRESPRIMARY-28TX-TMAS"
+
+    def live_cap(self):
+        """Back to the shipped default: the bot's own MARKET_USD_CAP, $2,500."""
+        self._cap_off.stop()
+        self.assertEqual(ha.MARKET_USD_CAP, 2500.0)
+        self.wave.update({self.DE_KHAR: {}, self.TX_TMAS: {}, "KXDPRESPRIMARY-28VA-MKEL": {},
+                          "KXDPRESPRIMARY-28PA-ABES": {}})
+        self.write_wave()
+        self.cash[0] = 2234.0
+
+    def test_cap_default_is_the_bots(self):
+        self._cap_off.stop()
+        import incentive_mm as imm
+        self.assertEqual(ha.MARKET_USD_CAP, imm.MARKET_USD_CAP)
+        self.assertEqual(ha.MARKET_USD_CAP, 2500.0)
+        f = ha.parse_fit_line(self.line(self.T0, self.DE_KHAR, "BID", 121473, 41152, "5.9",
+                                        shard=0, free=2698, cap=2428))
+        c = ha.capped_fit(f)
+        self.assertEqual((c["want"], c["want_usd"], c["got"], c["want_raw_usd"]),
+                         (42372, 2500.0, 41152, 7167.0))
+        self.assertEqual(ha.capped_fit(c), c)                  # twice changes nothing
+        small = ha.parse_fit_line(self.line(self.T0, self.TX_TMAS, "BID", 42960, 38493, "5.5",
+                                            shard=0, free=2352, cap=2117))
+        self.assertIs(ha.capped_fit(small), small)             # under the cap: as it was
+        va = ha.capped_fit(ha.parse_fit_line(self.line(self.T0, "KXDPRESPRIMARY-28VA-MKEL", "BID",
+                                                       65109, 46252, "6", 0, 3063, 2757)))
+        self.assertEqual((va["want"], va["got"]), (46252, 46252))  # rested past the cap: no cut
+        with mock.patch.object(ha, "MARKET_USD_CAP", 0.0):
+            self.assertIs(ha.capped_fit(f), f)                 # cap off: as it was
+
+    def test_cap_only_real_cash_trims_are_named(self):
+        """12/12: of these four 2028 primary bids only TX-TMAS was held under $2,500 by cash.
+        DE-KHAR asked $7,167 and rested $2,428 (3% under the cap); PA-ABES and VA-MKEL rested
+        over $2,500, so the cap cut them, not the cash."""
+        self.live_cap()
+        self.run_check()
+        self.append(
+            self.line(self.t + 1, self.DE_KHAR, "BID", 121473, 41152, "5.9", 0, 2698, 2428),
+            self.line(self.t + 2, "KXDPRESPRIMARY-28PA-ABES", "BID", 72187, 66323, "5.4", 0,
+                      4000, 3600),
+            self.line(self.t + 3, "KXDPRESPRIMARY-28VA-MKEL", "BID", 65109, 46252, "6", 0,
+                      3063, 2757),
+            self.line(self.t + 4, self.TX_TMAS, "BID", 42960, 38493, "5.5", 0, 2352, 2117))
+        out = self.run_check(hours=0.01)
+        self.assertEqual(len(out), 1)
+        subj, body = out[0]
+        self.assertEqual(subj, "Wave orders trimmed for cash: shard 0, 1 side ($2,234 free)")
+        self.assertIn("1 side on 1 wave market, 38,493 of 42,960 contracts (90%), $2,117 of "
+                      "$2,363.", body)
+        self.assertIn("shard 0 needs about $2,626 free (the biggest order asked for, $2,363, / "
+                      "90%); it has $2,234 now.", body)
+        self.assertIn("an ask counts up to the $2,500 market cap, which the bot applies after "
+                      "this fit):\n  KXRPRESPRIMARY-28TX-TMAS bid 42,960 -> 38,493 @ 5.5c "
+                      "($2,363 -> $2,117)", body)
+        self.assertNotIn(self.DE_KHAR, body)
+        self.assertNotIn("7,167", body)
+        self.assertIn("Shard 0 is the main pool: deposit", body)
+
+    def test_cap_fits_that_rest_the_cap_open_no_alert(self):
+        """Fits the cap would have cut anyway (DE-KHAR 3% under it, PA-ABES over it) open no
+        record: nothing waits on cash for them."""
+        self.live_cap()
+        self.run_check()
+        self.append(
+            self.line(self.t + 1, self.DE_KHAR, "BID", 121473, 41152, "5.9", 0, 2698, 2428),
+            self.line(self.t + 2, "KXDPRESPRIMARY-28PA-ABES", "BID", 72187, 66323, "5.4", 0,
+                      4000, 3600))
+        self.assertEqual(self.run_check(hours=0.01), [])
+        self.assertEqual(self.state["wave_trim"]["shards"], {})
+
+    def test_cap_big_ask_named_at_the_cap_and_cleared_by_its_cash(self):
+        """An ask over the cap that cash held well under it is named at $2,500, and the cash
+        that clears it is $2,500 / 90%, not the bot's $7,167 ask / 90% ($7,963)."""
+        self.live_cap()
+        self.cash[0] = 1667.0
+        self.run_check()
+        self.append(self.line(self.t + 1, self.DE_KHAR, "BID", 121473, 25423, "5.9", 0, 1667,
+                              1500))
+        out = self.run_check(hours=0.01)
+        self.assertEqual(len(out), 1)
+        body = out[0][1]
+        self.assertIn(f"  {self.DE_KHAR} bid 42,372 -> 25,423 @ 5.9c ($2,500 -> $1,500)", body)
+        self.assertIn("shard 0 needs about $2,778 free (the biggest order asked for, $2,500, / "
+                      "90%); it has $1,667 now.", body)
+        self.cash[0] = 2800.0                                  # funds $2,520 an order
+        out = self.run_check(hours=3)
+        self.assertEqual([s for s, _ in out], ["Wave orders funded again: shard 0 ($2,800 free)"])
+        self.assertIn("funds the biggest order trimmed ($2,500 at 90%)", out[0][1])
+        self.assertEqual(self.state["wave_trim"]["shards"], {})
+
+    def test_cap_sides_kept_from_before_the_fix_are_capped_again(self):
+        """A record written before this fix holds the bot's raw ask ($7,167, biggest $7,167): the
+        next run caps it, drops the side that is no trim under the cap, and clears on $2,800."""
+        self.live_cap()
+        self.run_check()
+        raw = ha.parse_fit_line(self.line(self.t - 3 * 3600, self.DE_KHAR, "BID", 121473, 41152,
+                                          "5.9", 0, 2698, 2428))
+        tx = ha.parse_fit_line(self.line(self.t - 3 * 3600, self.TX_TMAS, "BID", 42960, 38493,
+                                         "5.5", 0, 2352, 2117))
+        self.state["wave_trim"]["shards"] = {"0": {
+            "since": "2026-12-09T10:00:00Z", "last_ts": self.t - 3 * 3600,
+            "sent_ts": self.t - 3 * 3600, "biggest": 7167.0,
+            "sides": {f"{self.DE_KHAR} bid": raw, f"{self.TX_TMAS} bid": tx}}}
+        self.cash[0] = 2500.0                                  # funds $2,250: not the $2,363 ask
+        self.assertEqual(self.run_check(hours=0.01), [])
+        rec = self.state["wave_trim"]["shards"]["0"]
+        self.assertEqual(list(rec["sides"]), [f"{self.TX_TMAS} bid"])
+        self.assertEqual(rec["biggest"], 2363.0)
+        self.cash[0] = 2800.0
+        out = self.run_check(hours=0.01)
+        self.assertEqual([s for s, _ in out], ["Wave orders funded again: shard 0 ($2,800 free)"])
+
+    def test_cap_old_record_with_no_trim_left_clears_on_the_capped_cash(self):
+        """Every side of an old record falls away under the cap: its biggest ($7,167) is cut to
+        the cap too, so $2,800 free clears it (it used to wait for $7,963)."""
+        self.live_cap()
+        self.run_check()
+        raw = ha.parse_fit_line(self.line(self.t - 3 * 3600, self.DE_KHAR, "BID", 121473, 41152,
+                                          "5.9", 0, 2698, 2428))
+        self.state["wave_trim"]["shards"] = {"0": {
+            "since": "2026-12-09T10:00:00Z", "last_ts": self.t - 3 * 3600,
+            "sent_ts": self.t - 3 * 3600, "biggest": 7167.0,
+            "sides": {f"{self.DE_KHAR} bid": raw}}}
+        self.cash[0] = 2800.0
+        out = self.run_check(hours=0.01)
+        self.assertEqual([s for s, _ in out], ["Wave orders funded again: shard 0 ($2,800 free)"])
+        self.assertIn("funds the biggest order trimmed ($2,500 at 90%)", out[0][1])
 
 
 class CreditStalenessTests(unittest.TestCase):
