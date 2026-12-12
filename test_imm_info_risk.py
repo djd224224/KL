@@ -275,6 +275,67 @@ class TestClassify(unittest.TestCase):
                                  [mk("Shares traded above 5 billion?", strike="greater")]),
                          ("open", "measure"))
 
+    def test_one_members_vote_is_held(self):
+        # Jack 2026-12-11: "why is 'who will vote for the farm bill' quoting? that
+        # is determined by 1 person so should be off" -- Kalshi's own terms
+        def farm(name):
+            return mk(f"Will {name} vote for the farm bill?",
+                      f"If {name} votes for the farm bill in the Senate after Issuance and "
+                      f"before Jan 3, 2027 (ET), then the market resolves to Yes.",
+                      sub=name, strike="custom", custom={"Member": name})
+        self.assertEqual(verdict("Politics", "Farm bill vote Senate",
+                                 [farm("John Boozman"), farm("John Thune")],
+                                 ticker="KXVOTEFARMBILLS"),
+                         ("hold", "one member's vote"))
+        v = ir.classify({"title": "Farm bill vote Senate", "category": "Politics"},
+                        [farm("Mike Lee")], [], "KXVOTEFARMBILLS")
+        self.assertEqual((v["word"], v["source"]),
+                         ("Will X vote", "2026-12-11 one member's vote (KXVOTEFARMBILLS)"))
+        # a member on the Speaker ballot, though Kalshi files the strike as a number
+        self.assertEqual(verdict("Elections", "Democrats voting for Jeffries on the first floor ballot",
+                                 [mk("Will Chris Rabb vote for Jeffries on the first Speaker ballot?",
+                                     "If Chris Rabb votes for Hakeem Jeffries on the first roll "
+                                     "call for Speaker of the House at the opening of the 120th "
+                                     "Congress after Issuance and before Feb 1, 2027 (ET), then "
+                                     "the market resolves to Yes.", sub="Chris Rabb",
+                                     strike="greater_or_equal", custom={"Strike": "Chris Rabb"})],
+                                 ticker="KXVOTEJEFFRIES"),
+                         ("hold", "one member's vote"))
+        # an FOMC member's dissent, though the meeting is a set time
+        self.assertEqual(verdict("Economics", "Fed Dissent",
+                                 [mk("Who will dissent at the January 2027 FOMC meeting?",
+                                     "If Tom Barkin formally dissented at the January 2027 FOMC "
+                                     "meeting, then the market resolves to Yes.", sub="Tom Barkin")],
+                                 ticker="KXFEDDISSENT"),
+                         ("hold", "one member's vote"))
+
+    def test_many_peoples_votes_stay_open(self):
+        # a COUNT of the votes is a public tally (KXFARMBILLSENATEVOTES)
+        self.assertEqual(verdict("Politics", "Farm bill Senate votes",
+                                 [mk("Will the farm bill get above 60 Senate votes?",
+                                     "If the farm bill receives above 60 votes in the Senate "
+                                     "after Issuance and before Dec 10, 2026, then the market "
+                                     "resolves to Yes.", sub="Above 60", strike="greater")],
+                                 ticker="KXFARMBILLSENATEVOTES"),
+                         ("open", "measure"))
+        # a country's or a party's members' vote: the label is not the voter
+        self.assertEqual(verdict("Elections", "Will Switzerland vote to lift its ban on new nuclear plants?",
+                                 [mk("Will Switzerland vote to lift its ban on new nuclear plants?",
+                                     "If Swiss voters approve lifting the ban, then the market "
+                                     "resolves to Yes.", sub="Yes")]),
+                         ("open", "vote"))
+        self.assertEqual(verdict("Elections", "Likud chair vote",
+                                 [mk("Will Likud members vote in a ballot for Likud party chair "
+                                     "before Jan 1, 2028?",
+                                     "If Likud members vote in a ballot for chair of the Likud "
+                                     "party after Issuance and before Jan 1, 2028 (ET), then the "
+                                     "market resolves to Yes.", sub="Yes")]),
+                         ("open", "vote"))
+        # a bill through the chamber stays the legislature's process
+        self.assertEqual(verdict("Politics", "Will the House vote to pass the bill?",
+                                 [mk("Will the House pass the bill before 2027?")]),
+                         ("open", "legislature"))
+
     def test_the_verdict_carries_its_word_and_source(self):
         v = ir.classify({"title": "Will X run?", "category": "Elections"}, [RUN], [], "KXRUN")
         self.assertEqual((v["word"], v["source"], v["v"], v["rules"]),

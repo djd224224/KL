@@ -5,7 +5,8 @@ THE QUESTION. Who decides the outcome, and when? A market that ONE PERSON OR
 ONE OFFICE DECIDES, AT A TIME OF ITS OWN CHOOSING -- a run or a drop-out, an
 endorsement, a pick for a post, an executive act, a court's ruling, a
 regulator's approval, a company's launch, a player's next team, an
-appearance -- is known first by whoever decides it and lands as one jump the
+appearance, one named member's own vote (Jack 2026-12-11: "who will vote for
+the farm bill ... is determined by 1 person so should be off") -- is known first by whoever decides it and lands as one jump the
 bot cannot see coming. It is HELD out of automatic admission and goes on
 Jack's weekly list; his keep puts one back. Everything else stays open to the
 families that admit it: a number someone publishes (a statistic, a price, a
@@ -226,7 +227,17 @@ _WINDOW_RE = re.compile(
 _EVENT_OCCURS_RE = re.compile(r"\bif (?:this|the) event occurs|after the event occurs|"
                               r"if the \w+ (?:is|are) (?:enacted|signed|announced|named)", re.I)
 _SUB_BEFORE_RE = re.compile(r"^\s*(?:before|by|after listing)\b", re.I)
-_NUMERIC_STRIKES = frozenset({"greater", "greater_or_equal", "less", "less_or_equal", "between"})
+# ONE MEMBER'S VOTE (Jack 2026-12-11: "why is 'who will vote for the farm bill'
+# quoting? that is determined by 1 person so should be off"): a market whose
+# strike label is the one person whose own vote decides it -- "Will X vote for
+# the farm bill?", "If X votes for Hakeem Jeffries", "If X formally dissented".
+# Read on the markets' titles and rules with their labels taken out (_unlabel
+# writes " X "), so it is the label's own vote: a count of votes, a ballot
+# measure, a party's or a country's vote never has the label as the voter.
+_MEMBER_VOTE_RE = re.compile(
+    r"\b(?:will\s+(?-i:X)\s+(?:vote|dissent|abstain)|"
+    r"if\s+(?-i:X)\s+(?:formally\s+)?(?:votes?|voted|dissent\w*|abstain\w*))\b", re.I)
+_NUMERIC_STRIKES =frozenset({"greater", "greater_or_equal", "less", "less_or_equal", "between"})
 _WHO_STRIKE_KEYS = ("person", "company", "entity", "candidate", "nominee", "name", "player",
                     "team", "artist", "song", "album")
 # a WINDOWED mention (Jack 2026-10-13: "dont include things like KXTRUMPSAY /
@@ -350,6 +361,17 @@ def classify(series: dict, markets: List[dict], events: List[dict],
     if w and (numeric or re.search(r"bills\s+signed|signs?\s+\w+|special", w, re.I)):
         return out(HOLD, ex[0], f"one person or office decides it, when it chooses "
                    f"(\"{w}\")", w, ex[2])
+    # ONE MEMBER'S VOTE decides it (Jack 2026-12-11, _MEMBER_VOTE_RE): a senator
+    # on a bill (KXVOTEFARMBILLS), a member on the Speaker ballot
+    # (KXVOTEJEFFRIES), an FOMC member's dissent (KXFEDDISSENT). The member
+    # knows first and can say so any day before the roll call; a legislature's
+    # process, a set meeting or a numeric strike does not make it open. A COUNT
+    # of the votes (KXFARMBILLSENATEVOTES) is many people's: it stays open.
+    w = _first(_MEMBER_VOTE_RE, tx["titles"] + tx["rules"])
+    if w:
+        w = " ".join(w.split())                       # "Will X vote" (X: the member)
+        return out(HOLD, "one member's vote", f"one named person's own vote decides it "
+                   f"(\"{w}\")", w, "2026-12-11 one member's vote (KXVOTEFARMBILLS)")
     # A NUMBER someone publishes: a statistic, a price, a count, a vote tally
     if numeric:
         return out(OPEN, "measure", "a number someone publishes (a statistic, a price, a count)")
