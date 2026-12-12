@@ -17356,12 +17356,14 @@ class TestCpiFar(unittest.TestCase):
         imm.load_pvd_markets()
 
     def test_wiring(self):
-        self.assertEqual(imm.CPI_FAR_SERIES, ("KXCPI", "KXECONSTATCPI"))
-        for s in ("KXCPI", "KXECONSTATCPI"):
+        # KXCPIYOY since 2026-12-11 (Jack: "yes quote nov'27"; cpi_far_fair prices only
+        # its YOY_EVENTS)
+        self.assertEqual(imm.CPI_FAR_SERIES, ("KXCPI", "KXCPIYOY", "KXECONSTATCPI"))
+        for s in ("KXCPI", "KXCPIYOY", "KXECONSTATCPI"):
             self.assertTrue(imm.cpi_far_series(s))
             self.assertTrue(imm.series_pattern_blocked(s))      # the block itself stands
             self.assertEqual(imm.SERIES_OVERRIDES[s].cutoff_from_close_min, 90 * 1440)
-        for s in ("KXCPIYOY", "KXCPICORE", "KXECONSTATCPIYOY"):
+        for s in ("KXCPICOREYOY", "KXCPICORE", "KXECONSTATCPIYOY"):
             self.assertFalse(imm.cpi_far_series(s))
         self.assertEqual(imm.fair_file_gate("KXCPI", self.T, time.time(), 49, 51)[0], "cpi-far")
         for k in ("CPI_FAR_SERIES", "CPI_FAR_TTL_MIN", "CPI_FAR_TOL_CENTS",
@@ -17394,12 +17396,19 @@ class TestCpiFar(unittest.TestCase):
         for t in (self.EV, "KXCPI-X", "KXECONSTATCPI-68DEC10"):
             self.assertTrue(B(t), t)                       # never an event or the probe
         # another CPI series, in the file (and even listed), stays blocked
-        other = "KXCPIYOY-68NOV-T3.0"
+        other = "KXCPICOREYOY-68NOV-T3.0"
         self._fair([self.T, other])
         self._list([other])
         self.assertFalse(B(self.T))
         self.assertTrue(B(other))
         self.assertFalse(A(other))
+        # the year over year (2026-12-11): a KXCPIYOY market is in only while priced
+        yoy = "KXCPIYOY-68NOV-T3.0"
+        self.assertTrue(B(yoy))
+        self._fair([self.T, yoy])
+        self.assertFalse(B(yoy))
+        self.assertTrue(A(yoy))
+        self.assertEqual(IncentiveMarketMaker.admission_paths(yoy), ["far CPI (cpi_far_fair.json)"])
         # a stale file: blocked again (its quotes cancelled, a position rides)
         self._fair([self.T], age_secs=imm.CPI_FAR_TTL_MIN * 60 + 5)
         self.assertTrue(B(self.T))

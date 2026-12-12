@@ -381,5 +381,142 @@ class TestPaged(unittest.TestCase):
         self.assertEqual(got, [])
 
 
+
+# THE YEAR OVER YEAR (Jack 2026-12-11, of the 11 KXCPIYOY events the wave check held:
+# "yes quote nov'27"): KXCPIYOY-27NOV only, off the unadjusted index.
+NOW_Y = datetime(2026, 12, 11, 23, 0, tzinfo=timezone.utc)      # latest print November 2026
+
+
+def yoy_ladder(event, close="2027-12-10T13:29:00Z", ks=range(18, 33)):
+    return [mk(f"{event}-T{k / 10:.1f}", event, k / 10, close=close,
+               rules=f"If the CPI increases by more than {k / 10:.1f}% in the twelve months ending ...")
+            for k in ks]
+
+
+YOY = {
+    "KXCPI": ladder("KXCPI-27NOV", "2027-12-10T13:29:00Z"),
+    "KXCPIYOY": (yoy_ladder("KXCPIYOY-27NOV") + yoy_ladder("KXCPIYOY-27OCT", "2027-11-10T13:29:00Z")
+                 + yoy_ladder("KXCPIYOY-27JAN", "2027-02-10T13:29:00Z")),
+}
+
+
+def seasonal_nsa(end="2026-11", months=60, level=330.0, mom=0.25):
+    """An unadjusted index: the adjusted trend times a calendar-month pattern."""
+    sa = steady(end=end, months=months, level=level, mom=mom)
+    pat = {1: 0.996, 2: 0.998, 3: 1.001, 4: 1.002, 5: 1.003, 6: 1.003, 7: 1.002, 8: 1.001,
+           9: 1.000, 10: 0.999, 11: 0.998, 12: 0.997}
+    return sa, {m: round(v * pat[int(m[5:])], 3) for m, v in sa.items()}
+
+
+class TestYearOverYear(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.out = os.path.join(self.dir, "cpi_far_fair.json")
+        self.sa, self.nsa = seasonal_nsa()
+        self.calls = 0
+
+    def both(self, now):
+        self.calls += 1
+        return self.sa, self.nsa
+
+    def run_at(self, now=NOW_Y, markets=YOY, bls=None):
+        r = c.write_files(self.out, None, lambda path, params: markets.get(params["series_ticker"], []),
+                          now=now, bls_fn=bls or self.both)
+        with open(self.out) as f:
+            return r, json.load(f)
+
+    def test_the_centre_and_the_fairs(self):
+        last, mu = c.trend(self.sa)
+        self.assertEqual(last, "2026-11")
+        centre, n, why = c.yoy_centre("2027-11", self.sa, self.nsa, mu, last)
+        self.assertEqual((n, why), (12, ""))
+        self.assertAlmostEqual(centre, ((1 + mu / 100) ** 12 - 1) * 100, places=9)   # a whole year
+        self.assertAlmostEqual(centre, 3.0416, places=3)
+        loc, scale = c.YOY_ERR[12]
+        self.assertEqual((loc, scale, c.YOY_DF), (0.023, 1.429, 4.0))
+        p = c.p_yoy(2.2, centre, 12)
+        self.assertAlmostEqual(p, 1 - c.t_cdf((2.25 - centre - loc) / scale, 4.0), places=12)
+        self.assertAlmostEqual(p, 0.70, delta=0.01)           # not the naive model's 0.85
+        # fewer months unprinted: the printed part and last year's pattern over L -> T
+        sa2, nsa2 = seasonal_nsa(end="2027-01", months=62)
+        last2, mu2 = c.trend(sa2)
+        c10, n10, why10 = c.yoy_centre("2027-11", sa2, nsa2, mu2, last2)
+        self.assertEqual((n10, why10), (10, ""))
+        want = ((nsa2["2027-01"] / nsa2["2026-11"]) * (1 + mu2 / 100) ** 10
+                * (nsa2["2026-11"] / nsa2["2026-01"]) / (sa2["2026-11"] / sa2["2026-01"]) - 1) * 100
+        self.assertAlmostEqual(c10, want, places=9)
+        self.assertAlmostEqual(c10, 3.0416, delta=0.01)       # the pattern cancels on a steady index
+        self.assertLess(c.YOY_ERR[10][1], c.YOY_ERR[12][1])
+        # outside 1-12 months, or an index missing: no centre
+        self.assertIsNone(c.yoy_centre("2027-12", self.sa, self.nsa, mu, last)[0])
+        self.assertIsNone(c.yoy_centre("2026-11", self.sa, self.nsa, mu, last)[0])
+        self.assertEqual(c.yoy_centre("2027-11", self.sa, {}, mu, last)[2], "no index for 2026-11")
+
+    def test_only_nov_27_and_its_own_ladder(self):
+        (n_ev, n_mk, why), d = self.run_at()
+        self.assertEqual(why, "")
+        self.assertEqual(c.YOY_EVENTS, ("KXCPIYOY-27NOV",))
+        # KXCPIYOY-27OCT (101 days out, 11 months unprinted) is not his pick; 27JAN is inside 90 days
+        self.assertEqual(sorted(d["events"]), ["KXCPI-27NOV", "KXCPIYOY-27NOV"])
+        self.assertEqual(n_mk, 15 + 15)
+        e = d["events"]["KXCPIYOY-27NOV"]
+        self.assertEqual((e["kind"], e["month"], e["n"], e["scale"]), ("yoy", "2027-11", 12, 1.429))
+        ks = sorted((m["strike"], m["p"]) for m in d["markets"].values() if m["event"] == "KXCPIYOY-27NOV")
+        self.assertTrue(all(a[1] >= b[1] for a, b in zip(ks, ks[1:])))
+        self.assertAlmostEqual(dict(ks)[2.2], c.p_yoy(2.2, e["centre"], 12), places=4)
+        self.assertEqual(d["bls_nsa"], self.nsa)
+        self.assertEqual(d["model"]["yoy_events"], ["KXCPIYOY-27NOV"])
+        # the month's two ladders never mix (one "above" ladder at 1.8% would read rising)
+        self.assertEqual(c.surface_check(d["markets"], d["events"]), [])
+        # the list widened by env: 27OCT prices with its 11 months
+        with unittest.mock.patch.object(c, "YOY_EVENTS", ("KXCPIYOY-27NOV", "KXCPIYOY-27OCT")):
+            (n_ev, n_mk, why), d = self.run_at()
+        self.assertEqual(d["events"]["KXCPIYOY-27OCT"]["n"], 11)
+        # an empty list prices no year over year
+        with unittest.mock.patch.object(c, "YOY_EVENTS", ()):
+            (n_ev, n_mk, why), d = self.run_at()
+        self.assertEqual(sorted(d["events"]), ["KXCPI-27NOV"])
+
+    def test_a_rising_yoy_ladder_prices_nothing(self):
+        (n_ev, n_mk, why), d = self.run_at()
+        mk_ = dict(d["markets"])
+        mk_["KXCPIYOY-27NOV-T3.2"] = dict(mk_["KXCPIYOY-27NOV-T3.2"], p=0.99)
+        bad = c.surface_check(mk_, d["events"])
+        self.assertEqual(len(bad), 1)
+        self.assertIn("2027-11 yoy above 3.2", bad[0])
+
+    def test_without_the_unadjusted_index_the_rest_still_prices(self):
+        # an old file's read (adjusted only) and a reader that returns only that
+        (n_ev, n_mk, why), d = self.run_at(bls=lambda now: self.sa)
+        self.assertEqual(sorted(d["events"]), ["KXCPI-27NOV"])
+        self.assertEqual(why, "")
+        # the next run wants the unadjusted read (BLS_RETRY_MIN later) and gets it
+        (n_ev, n_mk, why), d = self.run_at(now=NOW_Y + timedelta(minutes=c.BLS_RETRY_MIN + 1))
+        self.assertEqual(self.calls, 1)
+        self.assertIn("KXCPIYOY-27NOV", d["events"])
+        # cached: an hour later, no read
+        self.run_at(now=NOW_Y + timedelta(minutes=c.BLS_RETRY_MIN + 61))
+        self.assertEqual(self.calls, 1)
+
+    def test_a_failed_yoy_read_leaves_the_month_over_month(self):
+        def ga(path, params):
+            if params["series_ticker"] == "KXCPIYOY":
+                raise RuntimeError("503")
+            return YOY.get(params["series_ticker"], [])
+        r = c.write_files(self.out, None, ga, now=NOW_Y, bls_fn=self.both)
+        with open(self.out) as f:
+            d = json.load(f)
+        self.assertEqual(sorted(d["events"]), ["KXCPI-27NOV"])
+        self.assertEqual(r[2], "")
+
+    def test_parse_both_series(self):
+        js = {"Results": {"series": [
+            {"seriesID": "CUSR0000SA0", "data": [{"year": "2026", "period": "M11", "value": "337.196"}]},
+            {"seriesID": "CUUR0000SA0", "data": [{"year": "2026", "period": "M11", "value": "336.040"},
+                                                 {"year": "2026", "period": "M13", "value": "1"}]}]}}
+        self.assertEqual(c.parse_bls(js), {"2026-11": 337.196})
+        self.assertEqual(c.parse_bls(js, c.HEADLINE_NSA), {"2026-11": 336.04})
+
+
 if __name__ == "__main__":
     unittest.main()

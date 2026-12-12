@@ -84,8 +84,33 @@ line for any later model that varies by month. The bot keeps every far CPI
 rung, an exit included, at or under floor(fair) / at or over ceil(fair)
 (incentive_mm CPI_FAR_CLAMP), so no mix of our own quotes on one month can be
 traded against us.
+YEAR OVER YEAR: KXCPIYOY (Jack 2026-12-11, of the 11 KXCPIYOY events -- the
+12-month change to January ... November 2027 -- the wave check held for him:
+"yes quote nov'27"). Only the events in YOY_EVENTS (IMM_CPI_FAR_YOY_EVENTS,
+default KXCPIYOY-27NOV) are priced; the other ten stay blocked. KXCPIYOY-<YYMON>-
+T<K> settles on the BLS UNADJUSTED 12-month change for YYMON, published to one
+decimal ("more than K%": the print P > K iff the unrounded Y >= K + 0.05, as
+KXCPI). With L the latest print and n = YYMON - L months still unprinted (1-12):
+    Y = (NSA_L / NSA_B) * (1 + MU36)^n * S - 1 + LOC_n + SCALE_n * t(4),
+    B = YYMON - 12 (the base), S = last year's seasonal pattern over L -> YYMON
+    = (NSA_B / NSA_L-12) / (SA_B / SA_L-12), 1 at n = 12 (a whole year).
+LOC_n / SCALE_n (YOY_ERR) are the Student-t (df 4) fit of this construction's
+errors, per n, on every target month 2000-01 to 2026-11 (FRED CPIAUCNS /
+CPIAUCSL, 2026-12-11; 319-321 a horizon; MEASURED in-sample: 8-11% of outcomes
+under the 10th percentile, 48-52% under the median, 90-92% under the 90th, at
+every n). SCALE_12 is 1.43 points: the monthly errors persist (2021-22), so the
+naive 12 independent monthly t's (sd 0.98) would be far too sure -- at 12 months
+it put 85% on "above 2.2" where the measured fit says 70%. Fit 2000-2017 and
+scored 2018-2026 the fit was still too narrow (the surge): its tails are a
+measurement of the past, not a bound. On 2026-12-11 (latest print November 2026,
+MU36 0.2509) the November 2027 centre is 3.05%; Kalshi's book sat near 2.85%.
+A YoY event joins its data month's scope (in or out as one, with KXCPI's month);
+its ladder is checked on its own (non-increasing), apart from the month-over-
+month ladder, and has no neighbor check (each month's window differs). n outside
+1-12 prices nothing. The read below then also carries CUUR0000SA0 (unadjusted).
+
 The BLS read (one keyless query, CUSR0000SA0 for this year and the three
-before) is cached in --out and refreshed every BLS_REFRESH_HOURS, or every
+before; CUUR0000SA0 too, in the same query, for the year over year) is cached in --out and refreshed every BLS_REFRESH_HOURS, or every
 BLS_RETRY_MIN once a release has passed without its month in the read
 (BLS allows 25 keyless queries a day per address; cpi_fair.py uses ~8).
 
@@ -112,8 +137,19 @@ DEFAULT_OUT = os.path.join(STATUS_DIR, "cpi_far_fair.json")
 BLS_URL = os.environ.get("IMM_CPI_BLS_URL",
                          "https://api.bls.gov/publicAPI/v2/timeseries/data/")
 HEADLINE_SA = "CUSR0000SA0"
+HEADLINE_NSA = "CUUR0000SA0"         # the unadjusted index: KXCPIYOY settles on its 12-month change
 # series -> how a market settles on the change
 SERIES = {"KXCPI": "greater", "KXECONSTATCPI": "exact"}
+# YEAR OVER YEAR (Jack 2026-12-11: "yes quote nov'27"; the docstring). The events priced; an
+# empty IMM_CPI_FAR_YOY_EVENTS prices none.
+YOY_SERIES = "KXCPIYOY"
+YOY_EVENTS = tuple(sorted({e.strip().upper() for e in os.environ.get(
+    "IMM_CPI_FAR_YOY_EVENTS", "KXCPIYOY-27NOV").split(",") if e.strip()}))
+YOY_DF = 4.0
+# n months unprinted -> (LOC, SCALE) in points, the t(4) fit 2000-2026 (cpi_far_fair docstring)
+YOY_ERR = {1: (0.014, 0.221), 2: (0.028, 0.380), 3: (0.037, 0.494), 4: (0.045, 0.600),
+           5: (0.056, 0.707), 6: (0.059, 0.814), 7: (0.052, 0.916), 8: (0.051, 1.019),
+           9: (0.046, 1.119), 10: (0.034, 1.218), 11: (0.023, 1.320), 12: (0.023, 1.429)}
 TREND_MONTHS = 36
 LOC, SCALE, DF = 0.016, 0.215, 4.7
 FAR_DAYS = float(os.environ.get("IMM_CPI_FAR_DAYS", "90"))
@@ -210,6 +246,35 @@ def cdf(x: float, mu: float) -> float:
     return t_cdf((x - mu - LOC) / SCALE, DF)
 
 
+def months_between(a: str, b: str) -> int:
+    """b - a in months ('2026-11', '2027-11' -> 12)."""
+    ya, ma = map(int, a.split("-"))
+    yb, mb = map(int, b.split("-"))
+    return (yb * 12 + mb) - (ya * 12 + ma)
+
+
+def yoy_centre(month: str, sa: Dict[str, float], nsa: Dict[str, float], mu: float,
+               last: str) -> Tuple[Optional[float], int, str]:
+    """(centre of the unadjusted 12-month change to `month`, n months unprinted, why none):
+    (NSA_L / NSA_B) * (1 + mu)^n * S - 1, the docstring's construction."""
+    n = months_between(last, month)
+    if not 1 <= n <= 12:
+        return None, n, f"{n} months unprinted (1-12 priced)"
+    base, lm12 = month_add(month, -12), month_add(last, -12)
+    need = sorted({last, base} | ({lm12} if n < 12 else set()))
+    miss = [m for m in need if not nsa.get(m) or (n < 12 and not sa.get(m))]
+    if miss:
+        return None, n, f"no index for {', '.join(miss)}"
+    s = 1.0 if n == 12 else (nsa[base] / nsa[lm12]) / (sa[base] / sa[lm12])
+    return ((nsa[last] / nsa[base]) * (1.0 + mu / 100.0) ** n * s - 1.0) * 100.0, n, ""
+
+
+def p_yoy(strike: float, centre: float, n: int) -> float:
+    """P(YES) of "more than K%" on the 12-month change: Y >= K + 0.05."""
+    loc, scale = YOY_ERR[n]
+    return 1.0 - t_cdf((strike + ROUND_HALF - centre - loc) / scale, YOY_DF)
+
+
 def p_market(kind: str, strike: float, mu: float) -> float:
     """P(YES): 'greater' K -> X >= K + 0.05; 'exact' K -> K - 0.05 <= X < K + 0.05."""
     if kind == "greater":
@@ -219,11 +284,11 @@ def p_market(kind: str, strike: float, mu: float) -> float:
 
 # ---- inputs -----------------------------------------------------------------
 
-def parse_bls(payload: dict) -> Dict[str, float]:
-    """{'YYYY-MM': index} of HEADLINE_SA from a BLS v2 response."""
+def parse_bls(payload: dict, series_id: str = HEADLINE_SA) -> Dict[str, float]:
+    """{'YYYY-MM': index} of one series (HEADLINE_SA) from a BLS v2 response."""
     out: Dict[str, float] = {}
     for s in ((payload or {}).get("Results") or {}).get("series") or []:
-        if str(s.get("seriesID") or "") != HEADLINE_SA:
+        if str(s.get("seriesID") or "") != series_id:
             continue
         for row in s.get("data") or []:
             per = str(row.get("period") or "")
@@ -249,6 +314,23 @@ def fetch_bls(now: datetime) -> Dict[str, float]:
     if len(out) < TREND_MONTHS + 1:
         raise RuntimeError(f"BLS: {HEADLINE_SA} came back with {len(out)} months")
     return out
+
+
+def fetch_bls_both(now: datetime) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """(adjusted, unadjusted) headline indexes in ONE keyless query (the year over year needs
+    the unadjusted one); a short adjusted read raises as fetch_bls."""
+    body = {"seriesid": [HEADLINE_SA, HEADLINE_NSA],
+            "startyear": str(now.year - 3), "endyear": str(now.year)}
+    r = requests.post(BLS_URL, json=body, timeout=HTTP_TIMEOUT,
+                      headers={"User-Agent": USER_AGENT})
+    r.raise_for_status()
+    js = r.json() or {}
+    if str(js.get("status") or "") != "REQUEST_SUCCEEDED":
+        raise RuntimeError(f"BLS: {js.get('status')} {js.get('message')}")
+    sa = parse_bls(js)
+    if len(sa) < TREND_MONTHS + 1:
+        raise RuntimeError(f"BLS: {HEADLINE_SA} came back with {len(sa)} months")
+    return sa, parse_bls(js, HEADLINE_NSA)
 
 
 def trend(sa: Dict[str, float]) -> Tuple[Optional[str], Optional[float]]:
@@ -314,6 +396,28 @@ def fetch_events(get_all: Callable) -> Dict[str, dict]:
             if not ev or not t or month is None or not m.get("close_time"):
                 continue
             e = out.setdefault(ev, {"series": s, "kind": kind, "month": month,
+                                    "close": m.get("close_time"), "strikes": {}})
+            e["strikes"][t] = k
+    if YOY_EVENTS:
+        # the year over year: YOY_EVENTS only; a failed read leaves them out, never the rest
+        try:
+            rows = get_all("/markets", {"series_ticker": YOY_SERIES, "status": "open"}) or []
+        except Exception as e:  # noqa: BLE001
+            _log(f"{YOY_SERIES} not read ({type(e).__name__}: {str(e)[:100]}); no year over year")
+            rows = []
+        for m in rows:
+            ev = str(m.get("event_ticker") or "")
+            t = str(m.get("ticker") or "")
+            if ev.upper() not in YOY_EVENTS or str(m.get("strike_type") or "") != "greater":
+                continue
+            try:
+                k = float(m.get("floor_strike"))
+            except (TypeError, ValueError):
+                continue
+            month = data_month(YOY_SERIES, ev, str(m.get("rules_primary") or ""))
+            if not t or month is None or not m.get("close_time"):
+                continue
+            e = out.setdefault(ev, {"series": YOY_SERIES, "kind": "yoy", "month": month,
                                     "close": m.get("close_time"), "strikes": {}})
             e["strikes"][t] = k
     return out
@@ -424,19 +528,22 @@ def surface_check(markets: Dict[str, dict], info: Dict[str, dict]) -> List[str]:
     bad: List[str] = []
     lad: Dict[str, Dict[float, float]] = {}
     bins: Dict[str, Dict[float, float]] = {}
+    yoy: Dict[str, Dict[float, float]] = {}       # the 12-month change: its own ladder per month
     for t, x in markets.items():
         i = info.get(x["event"]) or {}
         p, k, m = x["p"], round(float(x["strike"]), 1), i.get("month")
         if m is None or not 0.0 <= p <= 1.0:
             bad.append(f"{t} fair {p} / month {m}")
             continue
-        (lad if i.get("kind") == "greater" else bins).setdefault(m, {})[k] = p
+        kind = i.get("kind")
+        (lad if kind == "greater" else yoy if kind == "yoy" else bins).setdefault(m, {})[k] = p
     tol = SURFACE_TOL_C / 100.0
-    for m, L in sorted(lad.items()):
-        ks = sorted(L)
-        for a, b in zip(ks, ks[1:]):
-            if L[b] > L[a] + tol:
-                bad.append(f"{m} above {b:g} {L[b]:.4f} > above {a:g} {L[a]:.4f}")
+    for name, surf in (("above", lad), ("yoy above", yoy)):
+        for m, L in sorted(surf.items()):
+            ks = sorted(L)
+            for a, b in zip(ks, ks[1:]):
+                if L[b] > L[a] + tol:
+                    bad.append(f"{m} {name} {b:g} {L[b]:.4f} > {name} {a:g} {L[a]:.4f}")
     for m, B in sorted(bins.items()):
         if sum(B.values()) > 1.0 + tol:
             bad.append(f"{m} exact bins sum {sum(B.values()):.4f}")
@@ -459,9 +566,11 @@ def surface_check(markets: Dict[str, dict], info: Dict[str, dict]) -> List[str]:
 
 
 def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict],
-          known: Optional[Dict[float, str]] = None
+          known: Optional[Dict[float, str]] = None, nsa: Optional[Dict[str, float]] = None
           ) -> Tuple[Dict[str, dict], Dict[str, dict], str]:
-    """(markets, per-event info, why none) for the far events now."""
+    """(markets, per-event info, why none) for the far events now. A year-over-year event
+    needs `nsa` (the unadjusted index): without it, or outside 1-12 months unprinted, it
+    is left out (its info says why) and the rest prices as before."""
     stamp = now.isoformat()
     ts = now.timestamp()
     last, mu = trend(sa)
@@ -496,6 +605,19 @@ def build(now: datetime, sa: Dict[str, float], events: Dict[str, dict],
         mu_m = month_mu(m, mu)
         for ev in sorted(evs):
             e = events[ev]
+            if e["kind"] == "yoy":
+                centre, n, no = yoy_centre(m, sa, nsa or {}, mu_m, last)
+                if centre is None:
+                    _log(f"{ev}: no year-over-year fair ({no})")
+                    continue
+                info[ev] = {"series": e["series"], "kind": "yoy", "month": m,
+                            "close": e["close"], "days": round(days, 1), "last_print": last,
+                            "mu": round(mu_m, 4), "centre": round(centre, 4), "n": n,
+                            "loc": YOY_ERR[n][0], "scale": YOY_ERR[n][1]}
+                for t, k in e["strikes"].items():
+                    markets[t] = {"p": round(p_yoy(k, centre, n), 4), "event": ev,
+                                  "strike": k, "fetched_at": stamp}
+                continue
             info[ev] = {"series": e["series"], "kind": e["kind"], "month": m,
                         "close": e["close"], "days": round(days, 1), "last_print": last,
                         "mu": round(mu_m, 4)}
@@ -527,11 +649,15 @@ def _write_json(path: str, payload: dict) -> None:
 
 
 def need_bls(now_ts: float, sa: Dict[str, float], bls_at: float, bls_try: float,
-             events: Dict[str, dict], known: Optional[Dict[float, str]] = None) -> bool:
-    """A BLS read is due: none yet, the read is BLS_REFRESH_HOURS old, or the
-    latest past release's month is not in it -- each at most every BLS_RETRY_MIN."""
+             events: Dict[str, dict], known: Optional[Dict[float, str]] = None,
+             nsa: Optional[Dict[str, float]] = None) -> bool:
+    """A BLS read is due: none yet, the read is BLS_REFRESH_HOURS old, the latest past
+    release's month is not in it, or a year-over-year event wants the unadjusted index and
+    the read has none (nsa given and empty) -- each at most every BLS_RETRY_MIN."""
     retry_ok = now_ts - bls_try >= BLS_RETRY_MIN * 60
     if not sa or now_ts - bls_at >= BLS_REFRESH_HOURS * 3600:
+        return retry_ok
+    if nsa is not None and not nsa and any(e.get("kind") == "yoy" for e in events.values()):
         return retry_ok
     past = [r for r in release_times(events, known) if r <= now_ts]
     if past:
@@ -543,32 +669,40 @@ def need_bls(now_ts: float, sa: Dict[str, float], bls_at: float, bls_try: float,
 
 def write_files(out_path: str, wave_path: Optional[str], get_all: Callable,
                 now: Optional[datetime] = None,
-                bls_fn: Callable = fetch_bls) -> Tuple[int, int, str]:
-    """Build and write both files; (events priced, markets priced, why none)."""
+                bls_fn: Callable = fetch_bls_both) -> Tuple[int, int, str]:
+    """Build and write both files; (events priced, markets priced, why none). bls_fn(now)
+    returns the adjusted read, or (adjusted, unadjusted) -- fetch_bls_both."""
     now = now or datetime.now(timezone.utc)
     ts = now.timestamp()
     old = _read_json(out_path)
     sa = {k: float(v) for k, v in (old.get("bls") or {}).items()}
+    nsa = {k: float(v) for k, v in (old.get("bls_nsa") or {}).items()}
     bls_at = float(old.get("bls_at") or 0.0)
     bls_try = float(old.get("bls_try") or 0.0)
     events = fetch_events(get_all)          # a failed read raises: no new file
     known = release_calendar(old, events, get_all, ts)
-    if need_bls(ts, sa, bls_at, bls_try, events, known):
+    if need_bls(ts, sa, bls_at, bls_try, events, known, nsa):
         bls_try = ts
         try:
-            sa = bls_fn(now)
+            got = bls_fn(now)
+            if isinstance(got, tuple):
+                sa, nsa = got
+            else:
+                sa = got
             bls_at = ts
         except Exception as e:  # noqa: BLE001
             _log(f"BLS read failed ({type(e).__name__}: {str(e)[:100]}); "
                  + (f"keeping the {(ts - bls_at) / 3600:.1f}h-old read" if sa else "no read"))
-    markets, info, why = build(now, sa, events, known)
+    markets, info, why = build(now, sa, events, known, nsa)
     last, mu = trend(sa)
     payload = {"generated_at": now.isoformat(), "bls_at": bls_at, "bls_try": bls_try,
-               "bls": sa, "last_print": last, "mu36": None if mu is None else round(mu, 4),
+               "bls": sa, "bls_nsa": nsa, "last_print": last,
+               "mu36": None if mu is None else round(mu, 4),
                "model": {"trend_months": TREND_MONTHS, "loc": LOC, "scale": SCALE, "df": DF,
                          "far_days": FAR_DAYS, "pause_before_min": PAUSE_BEFORE_MIN,
                          "pause_after_min": PAUSE_AFTER_MIN, "surface_tol_c": SURFACE_TOL_C,
-                         "neighbor_max_c": NEIGHBOR_MAX_C},
+                         "neighbor_max_c": NEIGHBOR_MAX_C,
+                         "yoy_events": list(YOY_EVENTS), "yoy_df": YOY_DF},
                "months": sorted({i["month"] for i in info.values()}),
                "releases": [datetime.fromtimestamp(r, timezone.utc).isoformat()
                             for r in release_times(events, known)],

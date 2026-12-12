@@ -23924,9 +23924,13 @@ def cpi_fair_gate(ticker: str, now_ts: float, ext_bid: Optional[float],
 # touch is past the fair by more than CPI_FAR_TOL_CENTS at fair +/- that much,
 # and the clamp below keeps every rung within CPI_FAR_REACH_CENTS of the fair
 # (10c since 2026-12-09: TEN CENTS below). Not in fair_gate_of.
+# KXCPIYOY (Jack 2026-12-11, of the 11 KXCPIYOY events the wave check held for him:
+# "yes quote nov'27"): the year over year joins on the same path; cpi_far_fair prices
+# only the events in its YOY_EVENTS (IMM_CPI_FAR_YOY_EVENTS, default KXCPIYOY-27NOV), so
+# every other KXCPIYOY market stays blocked (no fair, no admission).
 # Off: IMM_CPI_FAR_SERIES="" (env = task restart).
 CPI_FAR_SERIES = tuple(sorted({s.strip() for s in os.environ.get(
-    "IMM_CPI_FAR_SERIES", "KXCPI,KXECONSTATCPI").split(",") if s.strip()}))
+    "IMM_CPI_FAR_SERIES", "KXCPI,KXCPIYOY,KXECONSTATCPI").split(",") if s.strip()}))
 CPI_FAR_TTL_MIN = _env_int("IMM_CPI_FAR_TTL_MIN", 90)
 CPI_FAR_TOL_CENTS = _env_int("IMM_CPI_FAR_TOL_CENTS", 10)  # 3 until 2026-12-09 (TEN CENTS)
 CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS = _env_float("IMM_CPI_FAR_CUTOFF_BEFORE_CLOSE_DAYS", 90.0)
