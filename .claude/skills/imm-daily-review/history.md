@@ -155,6 +155,7 @@ Standing decisions, then dated lessons, newest last. Sessions promote durable li
   - **Why, knowing the replay could not tell it from doing nothing:** the halt avoided trading losses and gave up rewards in about equal measure, and most of what it saved came from one series-day. On series in their first 14 days it moved about $0 either way. Jack keeps it as insurance on the series with no history.
   - **The review does not propose turning it off because a trip gave up rewards:** that is its expected cost. It raises the halt again only with new facts, such as trips far more often than the replay's, or trips that give up more than they stop over several weeks.
   - **Switches:** `IMM_P5_LOSS_HALT=0` turns it off and lifts a standing halt. The level is set by `IMM_P5_HALT_FLOOR`, `IMM_P5_HALT_FRAC` and `IMM_P5_HALT_CAP`.
+- **Personal mail is out of the review (12/13).** Jack 2026-12-13, of the review's "Two emails: an AXS email verification and one personal email from Saturday are still unanswered.": "remove anything in the review about personal emails". Section 6c reads only the box's own alerts, GitHub, Kalshi and texts from Jack's phone; nothing else from outside is counted, listed or flagged, and the review never mentions it.
 
 ## 2026-11-25: what the survey found before the first run (the baseline)
 
