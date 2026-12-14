@@ -166,6 +166,9 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
 - **The concentration table** (section 2b, since 11/29, R-261128-06) answers the sizing question while a program still pays: every event's net, cost, unrealized and the day's bought / sold, flagged past 1,000 net (the launcher's per-event cap, so only a family multiplier or a wave list's own cap lets an event past it) or 80%+ one way on 500+ contracts. A paying one-way build is the one to judge first: say whether its size was chosen (Jack) or came along with a size knob. On 11/28 monthly rain at x15 sold 12,508 of 13,147 contracts one way and four city events passed 1,000 net short (LA -1,611).
 - **The exit book** (section 2, since 11/28, R-261125-07) answers the exit question: every held market whose program no longer pays, with its position, cost, mark, the contracts the day closed and the days to flat at that pace. "None closed" means the bot's exit orders rest but nothing filled; "riding" means no orders at all. On 11/27 it held 1,029 such markets (140,970 contracts, -\$10,394 at the bot's marks) and closed 569 contracts. A position that will take months to flat at today's pace is a finding: the exit price or size, or a choice to ride to settlement, is Jack's call.
 - **The eve window** (section 3b, since 12/09, R-261207-10) reads each fill against its own market's clock: the cutoff the selection snapshot records, else the Vercel families' measured day. It shows the maker fills in the last 24 h before it, by family, with $ to date, the 5-min and 4-h mark-outs, hours to the clock and ET hours, and FLAGs a family at -5c a contract or worse on 50+ contracts (the day's or the 8 days'). A FLAG is the place to start a pick-off read: on 12/07 two losses in the hours before a decision took a hand pass over the fills sink. Read the flagged events' fills against the book before naming the cause.
+- **The kept sides** (section 3c, since 12/14; Jack 2026-12-13: "1, 2, 4") read the breakers' kept sides directly. Every live sweep or tape trip that left a side up (BREAKER_KEEP_SIDE; the sweep keeps every market's other side in an event not exclusive, BREAKER_KEEP_SWEEP_EVENT), our real fills on those orders (MEASURED, marked at 5 min, 4 h and to date) and their rewards (MODELLED), by slice (breaker, hit or other markets, Kalshi's exclusive flag) and family. The old pull had those orders dark, so their own net is the change's value; the net judged is rewards plus trading at 4 h.
+  - A slice or family negative at 4 h on 3+ of its 7 days AND in sum is a finding. The knobs: IMM_BREAKER_KEEP_SWEEP_EVENT (the sweep's other markets), IMM_BREAKER_KEEP_SIDE (all of it).
+  - Takes (a later trip pulling a kept side: keep_taken, a burst inside a tape pause, a sweep inside a tape hold) are the flow coming back for it. Many on one family is where to read its tape.
 - **Find the pattern:**
   - pick-off: a maker fill marked 5c+ against within 5 min (toxic_halts sink);
   - sweep, or a whole-level take;
@@ -395,6 +398,7 @@ A failed section ("Sections that failed") is itself a data-health finding. So is
   - `pnl` for a stand-down that gives up rewards to stop losses;
   - `rew` for a size-up or an enrolment;
   - `fills` and `rest` are directions, not money.
+  - `keep` (or `keep:sweep-other`, the sweep breaker's other markets) for a change to what the breakers leave up (9049cfe and its follow-ups): the kept sides' own net from section 3c, against zero. A before/after of the book cannot see a change that size.
 
   Add `expect`: one line on what should move, which way, and roughly how much ($/day). Write it now, when the change goes live: that is the pre-registration, and the readout shows whether it was written before the numbers. An expectation first written at the readout is marked as not pre-registered. Open the commit (`git show <sha> --stat`, then its body) only when the subject is unclear.
 
@@ -708,7 +712,7 @@ At most 5 new watches a run and 60 active. A missing input fires (the file is go
 
 **`changes`** (the change registry, evidence section 12; step 7). Each entry names one or more registry keys in `sha`, `key`, `keys` or `shas`: a short sha, or `env:IMM_X@<run_id>` for an env change, exactly as the Key column shows it. Then any of these fields:
 - `scope`: an object of `series`, `events`, `waves`, `families`, `groups` (lists), `pattern` (a regex on series and events), or `"book": true`;
-- `metric`: net, rew, pnl, fills, cts or rest;
+- `metric`: net, rew, pnl, fills, cts, rest, keep or keep:sweep-other;
 - `expect`: one line;
 - `expect_usd_day`: the expected move as a number, net $/day (section 14's gate reads it; a value that is not a number rejects the entry);
 - `skip`: the reason it cannot move P&L;

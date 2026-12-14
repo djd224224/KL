@@ -6999,5 +6999,82 @@ class CaptureTests(Base):
         self.assertEqual(ev["capture"]["missing"], ["reward_programs.json", "reward_est_hourly_cache.json"])
 
 
+class KeepSideTests(Base):
+    """3c. The breakers' kept sides read directly, and the change registry's keep metrics
+    (imm_keep_report; Jack 2026-12-13: "1, 2, 4")."""
+
+    def seed(self):
+        import imm_keep_report as kr
+        t0, _t1 = kr.et_bounds(DAY)
+        t = t0 + 10 * 3600
+        d = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
+        z = lambda x: datetime.fromtimestamp(x, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000+00:00")
+        with open(os.path.join(self.status, f"ws_tape_{d}.jsonl"), "w") as fh:
+            fh.write(json.dumps({"ev": "trip", "ts": t, "mode": "on", "ab": "pause", "event": "KXE-1",
+                                 "ticker": "KXE-1-A", "hits": "bid", "hold_s": 60.0,
+                                 "pull": [["KXE-1-A", "p1", "bid", 40.0, 10.0]],
+                                 "keep": {"side": "ask", "markets": "all"},
+                                 "kept": [["KXE-1-A", "k1", "ask", 45.0, 20.0]]}) + "\n")
+        with open(os.path.join(self.status, f"fills_{d}.jsonl"), "w") as fh:
+            fh.write(json.dumps({"ts": t + 10, "order_id": "k1", "ticker": "KXE-1-A", "our_book_side": "ask",
+                                 "our_price_cents": 45, "count": 20.0}) + "\n")
+        with open(os.path.join(self.status, f"cycle_log_{d}.csv"), "w") as fh:
+            fh.write("ts,ticker,ext_bid,ext_ask,yes_depth,no_depth,target,est_frac,pool_per_day,"
+                     "own_bid_ct,own_ask_ct\n")
+            for x, b, a in ((t - 60, 40, 46), (t + 320, 40, 44), (t + 4 * 3600 + 20, 48, 50)):
+                fh.write(f"{z(x)},KXE-1-A,{b},{a},1000,1000,100,0.5,86.4,100,100\n")
+        with open(os.path.join(self.status, "event_exclusive.json"), "w") as fh:
+            json.dump({"events": {"KXE-1": {"x": False, "at": 0}}}, fh)
+
+    def test_the_section_is_collected_and_rendered(self):
+        self.seed()
+        ev = rv.collect(DAY, bootstrap_days=0, only=["keep"])
+        kp = ev["keep"]
+        self.assertNotIn("error", kp)
+        self.assertEqual((kp["day"]["kept_orders"], kp["day"]["total"]["ct"]), (1, 20))
+        with open(os.path.join(self.review, DAY.isoformat(), "evidence.md"), encoding="utf-8") as fh:
+            md = fh.read()
+        self.assertIn("## 3c. Kept sides of the breakers", md)
+        self.assertIn("| tape / hit market / not exclusive |", md)
+        labels = [x[0] for x in rv.EV_SECTIONS]
+        self.assertEqual(labels.index("3c. Kept sides of the breakers"),
+                         labels.index("3b. Fills before the decision") + 1)
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_KEEP": "0"}):
+            self.assertNotIn("keep", rv.collect(DAY, bootstrap_days=0, only=["keep"]))
+
+    def _days(self, split, nets, metric="keep"):
+        import imm_keep_report as kr
+        for i, n in enumerate(nets, 1):
+            m = {"windows": 10, "kept_h": 1.0, "filled": 1, "ct": 5.0, "p5": 0.0, "p4": n - 1.0,
+                 "pnow": 0.0, "rew": 1.0, "net": n, "net_now": n}
+            kr.save_day(self.status, {"day": (split + timedelta(days=i)).isoformat(), "final": True,
+                                      "kept_orders": 3, "metrics": {metric: m}})
+
+    def test_a_keep_metric_reads_the_kept_sides_against_zero(self):
+        split = DAY - timedelta(days=8)
+        self._days(split, [20.0, 18.0, 25.0, 12.0, 30.0, 16.0, 22.0])
+        r = rv.change_readout({"book": True}, split, 7, DAY, "keep")
+        self.assertEqual((r["after_days"], r["before_days"], r["book"]), (7, 0, False))
+        self.assertAlmostEqual(r["delta"]["net"], 20.43, places=2)
+        self.assertEqual(r["delta"]["keep"], r["delta"]["net"])
+        self.assertEqual(r["p"], round(2 / 128, 4))
+        self.assertEqual(r["call"], "new, better")
+        self.assertEqual(r["scope_key"], rv.scope_key({"book": True}))
+        self.assertIn("kept sides", r["scope"])
+        self.assertEqual(rv.change_readout({"book": True}, split, 7, DAY, "keep:sweep-other")["call"],
+                         "no data")
+
+    def test_a_mixed_keep_readout_is_no_clear_change(self):
+        split = DAY - timedelta(days=8)
+        self._days(split, [20.0, -18.0, 25.0, -12.0, 3.0, -16.0, 2.0])
+        r = rv.change_readout({"book": True}, split, 7, DAY, "keep")
+        self.assertEqual(r["call"], "new, no clear change")
+        self.assertIsNotNone(r["mde"])
+
+    def test_keep_metrics_are_registry_metrics(self):
+        for m in rv.KEEP_METRICS:
+            self.assertIn(m, rv.CHANGE_METRICS)
+
+
 if __name__ == "__main__":
     unittest.main()

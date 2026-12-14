@@ -6621,7 +6621,14 @@ OTHER_BOT_PREFIXES = (("high_temp_", "the weather bots"), ("low_temp_", "the wea
                       ("lowtemp_", "the weather bots"), ("kxhigh_", "the weather bots"),
                       ("weather_pnl", "the weather bots"), ("send_portfolio_digest", "the portfolio digest"))
 CHANGE_VERDICTS = ("worked", "hurt", "no-effect", "inconclusive", "extend")
-CHANGE_METRICS = ("net", "rew", "pnl", "fills", "cts", "rest")
+CHANGE_METRICS = ("net", "rew", "pnl", "fills", "cts", "rest", "keep", "keep:sweep-other")
+# THE KEPT SIDES' OWN READOUT (Jack 2026-12-13: "1, 2, 4", item 1). A change to what
+# the breakers leave up is judged on the kept orders' own outcome, read every day by
+# imm_keep_report (evidence section 3c): the old pull had them dark, so the effect is
+# that outcome against zero. A before/after of the book could not see it (the book's
+# day swings ~100x the change). `keep` = every kept side; `keep:sweep-other` = the
+# sweep breaker's kept sides on other markets (BREAKER_KEEP_SWEEP_EVENT).
+KEEP_METRICS = ("keep", "keep:sweep-other")
 _MONEY = ("net", "rew", "pnl")
 _AGG_KEYS = ("rew", "pnl", "fills", "cts", "rest", "mt", "mt_cts", "m5", "m5_cts",   # append only: readers
              "cr", "cs")                                                            # index 0-4
@@ -7296,6 +7303,18 @@ def change_call(r: dict) -> str:
     false-discovery control (fdr_ok, set by sec_registry; a lone readout has it)."""
     if r.get("book"):
         return "book-wide"
+    if r.get("metric") in KEEP_METRICS:
+        # the kept sides against zero (keep_readout): new money by construction
+        a = r.get("after") or {}
+        if not r.get("after_days"):
+            return "no data"
+        if abs(_f(a.get("net"))) < 0.5 and _f(a.get("cts")) < 1:
+            return "no activity"
+        dv, p = (r.get("delta") or {}).get("net"), r.get("p")
+        if dv is not None and abs(dv) >= REGISTRY_MIN_USD and p is not None and p <= REGISTRY_P \
+                and r.get("fdr_ok", True):
+            return "new, better" if dv > 0 else "new, worse"
+        return "new, no clear change"
     if not r.get("before_days") or not r.get("after_days"):
         return "no data"
     b, d = r.get("before") or {}, r.get("delta") or {}
@@ -7317,11 +7336,49 @@ def change_call(r: dict) -> str:
     return "new, no clear change" if new else "no clear change"
 
 
+def keep_readout(sc: dict, split: date, horizon: int, day: date, metric: str) -> dict:
+    """A keep metric's readout (KEEP_METRICS): the kept sides' own day net (rewards MODELLED
+    + trading MEASURED at 4 h marks) on the ET days split+1..split+horizon from
+    imm_keep_report's day files, against zero (the old pull's outcome); p = an exact
+    sign-flip test over the days, mde = what those days can tell from zero."""
+    import imm_keep_report as kr
+    after = [split + timedelta(days=i) for i in range(1, horizon + 1) if split + timedelta(days=i) <= day]
+    vals = kr.daily_values(STATUS_DIR, after, metric)
+    ra = [dict(v, day=iso) for iso, v in vals.items() if v is not None]
+    keys = ("net", "rew", "pnl", "fills", "cts", "rest", "markets")
+    aft = {k: (_mean([_f(r.get(k)) for r in ra]) if ra else None) for k in keys}
+    net = [_f(r["net"]) for r in ra]
+    t_net = kr.t1(net)
+    out: dict = {"split": split.isoformat(), "horizon": horizon, "metric": metric,
+                 "scope": kr.METRICS.get(metric, metric), "scope_key": scope_key(sc), "book": False,
+                 "basis": "the kept sides' own outcome against zero (imm_keep_report)",
+                 "before_days": 0, "after_days": len(ra), "complete": len(ra) >= horizon,
+                 "not_final": [r["day"] for r in ra if not r.get("final")],
+                 "missing": [iso for iso, v in vals.items() if v is None],
+                 "series_hit": 0, "series_sample": [],
+                 "before": dict({k: 0.0 for k in keys}, **{metric: 0.0}),
+                 "after": dict(aft, **{metric: aft["net"]})}
+    out["delta"] = {k: (round(aft[k], 2) if aft[k] is not None else None) for k in keys}
+    out["delta"][metric] = out["delta"]["net"]
+    out["t"] = {"net": t_net, metric: t_net}
+    out["p"] = kr.sign_flip_p(net)
+    out["mde"] = kr.mde1(net)
+    out["net_sd"] = {"before": None, "after": round(statistics.pstdev(net), 2) if len(net) > 1 else None}
+    out["outside"] = {"before": None, "after": None, "delta": None, "t": None}
+    out["supply_ratio"] = None
+    out["net_per_1k"] = {"before": None, "after": None}
+    out["daily"] = {"before": [], "after": [[r["day"][5:], round(_f(r["net"]), 2)] for r in ra]}
+    out["call"] = change_call(out)
+    return out
+
+
 def change_readout(sc: Optional[dict], split: date, horizon: int, day: date, metric: str = "net",
                    universe: Optional[set] = None, wave_events: Optional[dict] = None) -> dict:
     """The scope's ET days split+1..split+horizon (to `day`) against
     split-horizon..split-1. Rewards MODELLED, trading MEASURED at the last trade."""
     sc = sc or {"book": True}
+    if metric in KEEP_METRICS:
+        return keep_readout(sc, split, horizon, day, metric)
     before = [(split - timedelta(days=i)).isoformat() for i in range(horizon, 0, -1)]
     after = [(split + timedelta(days=i)).isoformat() for i in range(1, horizon + 1)
              if split + timedelta(days=i) <= day]
@@ -12310,6 +12367,10 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # IMM_REVIEW_EVEFILLS=0 turns it off
     if want("eve_fills") and os.environ.get("IMM_REVIEW_EVEFILLS", "1") != "0":
         ev["eve_fills"] = _section("eve_fills", sec_eve_fills, day)
+    # 3c. the breakers' kept sides read directly (imm_keep_report; Jack 2026-12-13: "1, 2, 4");
+    # before the registry, whose keep metrics read its days; IMM_REVIEW_KEEP=0 turns it off
+    if want("keep") and os.environ.get("IMM_REVIEW_KEEP", "1") != "0":
+        ev["keep"] = _section("keep", sec_keep, day)
     if want("monitors"):
         ev["monitors"] = _section("monitors", sec_monitors, day)
     if want("exits"):         # the exit book (R-261125-07)
@@ -12892,6 +12953,21 @@ def sec_capture(day: date) -> dict:
     return imm_capture.run(day, STATUS_DIR, _fam_key)
 
 
+def sec_keep(day: date) -> dict:
+    """3c. The breakers' kept sides (BREAKER_KEEP_SIDE): every live sweep or tape trip
+    that left a side up, its real fills on those orders (MEASURED, marked 5 min / 4 h /
+    to date) and their modelled rewards, by slice and family; the review day fresh, the
+    six before from imm_keep_report's day files (the registry's keep metrics read them)."""
+    import imm_keep_report
+    return imm_keep_report.run(day, STATUS_DIR, _fam_key)
+
+
+def _ev_keep(ev: dict, a) -> None:
+    # 3c the breakers' kept sides (the change registry judges keep-metric changes on them)
+    import imm_keep_report
+    imm_keep_report.render(ev.get("keep") or {}, a)
+
+
 def _ev_capture(ev: dict, a) -> None:
     # 5b program capture speed (the skill's farming lever 5; the plan's imm/I6)
     import imm_capture
@@ -13233,6 +13309,7 @@ EV_SECTIONS = (
     ("2b. Concentration", _ev_concentration),
     ("3. Adverse selection", _ev_adverse),
     ("3b. Fills before the decision", _ev_eve_fills),
+    ("3c. Kept sides of the breakers", _ev_keep),
     ("4. Counterfactual", _ev_counterfactual),
     ("5. Coverage and uptime", _ev_coverage),
     ("5b. Program capture speed", _ev_capture),

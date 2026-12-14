@@ -438,11 +438,15 @@ def setUpModule():
 
 def _clean_persist():
     for p in (imm.IncentiveMarketMaker.PERSIST_PATH,
-              imm.IncentiveMarketMaker.ORDER_JOURNAL_PATH):
+              imm.IncentiveMarketMaker.ORDER_JOURNAL_PATH,
+              imm.market_event_path()):          # THE REAL EVENT's file (2026-12-13)
         try:
             os.remove(imm_test_sandbox.refuse_live(p))
         except FileNotFoundError:
             pass
+    # THE REAL EVENT: a market read in one test never names another's event
+    imm.MARKET_EVENT.clear()
+    imm.MARKET_EVENT_SEEN.clear()
 from incentive_mm import (
     Quote, MarketMeta, PnlTracker, IncentiveMarketMaker,
     parse_event_date, trade_cutoff_utc, dollars_to_cents, market_cents,
@@ -52702,6 +52706,109 @@ class TestAwardsRevealHalfSize(unittest.TestCase):
                 self.assertAlmostEqual(bot._market_size_mult(t), full)
 
 
+class TestRealEvent(unittest.TestCase):
+    """THE REAL EVENT (Jack 2026-12-13: "1, 2, 4", item 2): Kalshi's own
+    event_ticker names a market's event once the bot has read the market; a
+    market not read yet keeps the ticker cut at its last dash."""
+    NEG, POS = "KXCPI-27APR-T-0.1", "KXCPI-27APR-T0.3"
+    EV = "KXCPI-27APR"
+
+    def setUp(self):
+        _clean_persist()
+        self.addCleanup(_clean_persist)
+
+    def test_the_map_names_what_kalshi_names_and_keeps_only_the_differences(self):
+        self.assertEqual(imm.market_event_of(self.NEG), "KXCPI-27APR-T")      # not read: the cut
+        self.assertTrue(imm.note_market_event(self.NEG, self.EV, 1000.0))
+        self.assertFalse(imm.note_market_event(self.NEG, self.EV, 1001.0))    # unchanged
+        self.assertEqual(imm.MARKET_EVENT_SEEN[self.NEG], 1001.0)
+        self.assertFalse(imm.note_market_event(self.POS, self.EV))            # the cut is right
+        self.assertNotIn(self.POS, imm.MARKET_EVENT)
+        self.assertFalse(imm.note_market_event(self.POS, None))
+        self.assertFalse(imm.note_market_event("", self.EV))
+        self.assertEqual(imm.market_event_of(self.NEG), self.EV)
+        self.assertEqual(imm.event_ticker_of(self.NEG), self.EV)
+        self.assertEqual(IncentiveMarketMaker._event_of(self.NEG), self.EV)
+        self.assertEqual(IncentiveMarketMaker._event_of(self.POS), self.EV)
+        # a market that is its own event: one dash
+        t = "KXGAMEDICAIDEXP-28DEC31"
+        self.assertEqual(IncentiveMarketMaker._event_of(t), "KXGAMEDICAIDEXP")
+        self.assertTrue(imm.note_market_event(t, t))
+        self.assertEqual(IncentiveMarketMaker._event_of(t), t)
+        self.assertEqual(imm.event_ticker_of(t), t)
+        # Kalshi now names it as the cut does: the entry goes
+        self.assertTrue(imm.note_market_event(self.NEG, "KXCPI-27APR-T"))
+        self.assertNotIn(self.NEG, imm.MARKET_EVENT)
+
+    def test_the_file_round_trips_and_drops_what_was_not_seen(self):
+        path = imm.market_event_path()
+        self.assertEqual(imm.load_market_event(path), 0)                      # missing: nothing
+        now = 2_000_000_000.0
+        imm.note_market_event(self.NEG, self.EV, now)
+        imm.note_market_event("KXOLD-1-A-1", "KXOLD-1", now - imm.MARKET_EVENT_KEEP_SECS - 10)
+        imm.save_market_event(path, now)
+        self.assertNotIn("KXOLD-1-A-1", imm.MARKET_EVENT)
+        imm.MARKET_EVENT.clear()
+        imm.MARKET_EVENT_SEEN.clear()
+        self.assertEqual(imm.load_market_event(path), 1)
+        self.assertEqual(imm.MARKET_EVENT, {self.NEG: self.EV})
+        self.assertEqual(imm.MARKET_EVENT_SEEN[self.NEG], now)
+        with open(path, "w") as f:
+            f.write("{not json")
+        self.assertEqual(imm.load_market_event(path), 0)
+
+    def test_a_restart_names_the_event_before_its_first_market_read(self):
+        imm.note_market_event(self.NEG, self.EV, time.time())
+        imm.save_market_event(imm.market_event_path(), time.time())
+        imm.MARKET_EVENT.clear()
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        self.assertEqual(bot._event_of(self.NEG), self.EV)
+        self.assertFalse(bot._market_event_dirty)
+
+    def test_a_held_market_read_notes_its_event(self):
+        bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+        meta = bot._held_meta({"ticker": self.NEG, "event_ticker": self.EV,
+                               "close_time": "2027-05-12T12:30:00Z"})
+        self.assertEqual((meta.event_ticker, bot._event_of(self.NEG)), (self.EV, self.EV))
+        self.assertTrue(bot._market_event_dirty)
+
+    def test_a_sweep_on_a_positive_strike_holds_the_negative_ones(self):
+        now = time.time()
+        sinks = []
+        for name, v in (("WS_MODE", "shadow"), ("SWEEP_BREAKER", "on"),
+                        ("SWEEP_HOLD_SECS", 600.0), ("SWEEP_HOLDOUT", 0.0),
+                        ("SWEEP_ESCALATE", "off"), ("SWEEP_GROUP", "off"),
+                        ("TAPE_TRIGGER", "off"), ("BREAKER_KEEP_SIDE", "off")):
+            p = mock.patch.object(imm, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+        def run(mapped):
+            imm.MARKET_EVENT.clear()
+            if mapped:
+                imm.note_market_event(self.NEG, self.EV, now)
+            bot = IncentiveMarketMaker(client=FakeClient(), live=False)
+            feed = _FakeFeed()
+            bot._ws = feed
+            bot._event_excl = {}
+            bot._sink = lambda name, rec: sinks.append((name, dict(rec)))
+            pulled = []
+            bot.cancel_order = lambda oid, reason="": pulled.append(oid) or True
+
+            def o(oid, side, px, rem):
+                return {"order_id": oid, "side": side, "px": px, "rem": rem,
+                        "placed": now - 100.0, "pad": False}
+            bot._resting_view = {self.POS: [o("p1", "bid", 40.0, 20.0)],
+                                 self.NEG: [o("n1", "bid", 90.0, 10.0), o("n2", "ask", 93.0, 10.0)]}
+            bot._last_panel = {t: {"est_frac": 0.1, "pool_per_day": 20.0} for t in (self.POS, self.NEG)}
+            feed.events = [("fill", {"order_id": "p1", "market_ticker": self.POS, "count_fp": "20.00",
+                                     "is_taker": False, "ts_ms": int(now * 1000), "trade_id": "t-p1"})]
+            bot._ws_process_events(now)
+            return sorted(pulled)
+        self.assertEqual(run(False), [])                 # the cut: another event, left up
+        self.assertEqual(run(True), ["n1", "n2"])        # Kalshi's event: held with it
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -63916,3 +64023,101 @@ class TestBreakerKeepSide(unittest.TestCase):
             self.bot._event_excl_retry.clear()
             self.bot._refresh_event_excl(self.now + 3 * imm.EVENT_EXCL_RETRY_SECS)
             self.assertEqual(reads, [])
+
+    # THE SWEEP KEEPS THE EVENT TOO (BREAKER_KEEP_SWEEP_EVENT, Jack 2026-12-13:
+    # "1, 2, 4"): a live sweep trip in an event not exclusive leaves the filled
+    # order's other side up on every market, as the tape trigger does
+
+    def test_a_sweep_in_an_event_not_exclusive_keeps_the_other_side_everywhere(self):
+        self._flag(False)
+        self._fill("o1", 20, self.A)                    # A's bid filled out
+        self.assertEqual(self._pulled(), ["o3"])        # B's bid only
+        trip, = self._rows("ws_sweep", "trip")
+        self.assertEqual(trip["keep"], {"side": "ask", "markets": "all"})
+        self.assertEqual(sorted(k[1] for k in trip["kept"]), ["o2", "o5", "o6"])
+        t10 = self.now + 10
+        self.assertFalse(self.bot.sweep_held(self.E, t10, self.B, "ask"))
+        self.assertTrue(self.bot.sweep_held(self.E, t10, self.B, "bid"))
+        self.assertTrue(self.bot.sweep_held(self.E, t10, self.A, "bid"))
+        self.assertIn("its ask side stays up", self.bot.hold_reason(self.B, t10))
+
+    def test_the_sweep_keeps_the_hit_market_only_when_off(self):
+        self._flag(False)
+        with mock.patch.object(imm, "BREAKER_KEEP_SWEEP_EVENT", "off"):
+            self._fill("o1", 20, self.A)
+        self.assertEqual(self._pulled(), ["o3", "o5"])
+        trip, = self._rows("ws_sweep", "trip")
+        self.assertEqual(trip["keep"], {"side": "ask", "markets": [self.A]})
+
+    def test_the_sweep_keeps_the_hit_market_only_in_an_exclusive_or_linked_hold(self):
+        new = self.bot._breaker_keep_new
+        self._flag(True)
+        self.assertEqual(new(self.E, self.E, self.A, "bid", False),
+                         {"side": "ask", "tickers": frozenset({self.A})})
+        self._flag(False)
+        self.assertEqual(new(self.E, self.E, self.A, "bid", False),
+                         {"side": "ask", "tickers": None})
+        self.assertEqual(new("group:KXEVT,KXTWIN", self.E, self.A, "bid", False),
+                         {"side": "ask", "tickers": frozenset({self.A})})
+        self.bot._event_excl = {}                       # unread: the hit market
+        self.assertEqual(new(self.E, self.E, self.A, "bid", False),
+                         {"side": "ask", "tickers": frozenset({self.A})})
+
+    def test_a_full_fill_on_another_markets_kept_side_pulls_the_rest(self):
+        self._flag(False)
+        self._fill("o1", 20, self.A)                    # every ask stays up
+        self.cancelled.clear()
+        self._fill("o5", 10, self.B, dt=30.0)           # B's kept ask filled out
+        self.assertEqual(self._pulled(), ["o2", "o6"])
+        taken, = self._rows("ws_sweep", "keep_taken")
+        self.assertEqual((taken["ticker"], taken["hits"], taken["keep"]),
+                         (self.B, "ask", None))
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 40, self.A, "ask"))
+
+    # A TRIP THAT TAKES A KEPT SIDE COUNTS IT (Jack 2026-12-13: "1, 2, 4", item
+    # 1): a burst inside a live A/B pause, or a fresh sweep trip inside a tape
+    # hold, that drops what the hold had left up is counted in keep_side
+    # taken / taken_pulled and its row names what it took
+
+    def test_a_burst_inside_the_ab_pause_that_takes_the_kept_side_counts_it(self):
+        for name, v in (("TAPE_TRIGGER", "ab"), ("TAPE_AB_FRAC", 1.0),
+                        ("TAPE_AB_MIN_CT", 100.0)):
+            self.enterContext(mock.patch.object(imm, name, v))
+        self._flag(False)
+        self._print(self.S, "no", 40, 120)              # bids hit: every ask stays up
+        self.assertEqual(self._pulled(), ["o1", "o3"])
+        self.cancelled.clear()
+        self._print(self.A, "yes", 45, 120, dt=20.0)    # then a YES buyer takes the asks
+        first, second = self._rows("ws_tape", "trip")
+        self.assertEqual((first["mode"], first.get("took")), ("on", None))
+        self.assertEqual(second["mode"], "inside")
+        self.assertNotIn("keep", second)
+        self.assertEqual(sorted(x[1] for x in second["took"]), ["o2", "o5", "o6"])
+        self.assertEqual(second["was"], {"side": "ask", "markets": "all"})
+        self.assertEqual(self._pulled(), ["o2", "o5", "o6"])
+        self.assertEqual((self.bot._keep_st["taken"], self.bot._keep_st["taken_pulled"]),
+                         (1, 3))
+
+    def test_a_burst_inside_the_ab_pause_on_the_pulled_side_takes_nothing(self):
+        for name, v in (("TAPE_TRIGGER", "ab"), ("TAPE_AB_FRAC", 1.0),
+                        ("TAPE_AB_MIN_CT", 100.0)):
+            self.enterContext(mock.patch.object(imm, name, v))
+        self._flag(False)
+        self._print(self.S, "no", 40, 120)
+        self._print(self.B, "no", 30, 120, dt=20.0)     # the bids again
+        _first, second = self._rows("ws_tape", "trip")
+        self.assertNotIn("took", second)
+        self.assertEqual(self.bot._keep_st["taken"], 0)
+
+    def test_a_sweep_inside_a_tape_hold_that_takes_the_kept_side_counts_it(self):
+        self._flag(False)
+        self._print(self.S, "no", 40, 120)              # the tape keeps every ask
+        self.cancelled.clear()
+        self._fill("o2", 20, self.A, dt=5.0)            # A's kept ask filled out
+        trip, = self._rows("ws_sweep", "trip")
+        self.assertIs(trip["took_hit"], True)
+        self.assertEqual(sorted(x[1] for x in trip["took"]), ["o5", "o6"])
+        self.assertEqual(trip["was"], {"side": "ask", "markets": "all"})
+        self.assertEqual(self._pulled(), ["o5", "o6"])
+        self.assertEqual((self.bot._keep_st["taken"], self.bot._keep_st["taken_pulled"]),
+                         (1, 2))
