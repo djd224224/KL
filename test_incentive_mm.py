@@ -63916,3 +63916,53 @@ class TestBreakerKeepSide(unittest.TestCase):
             self.bot._event_excl_retry.clear()
             self.bot._refresh_event_excl(self.now + 3 * imm.EVENT_EXCL_RETRY_SECS)
             self.assertEqual(reads, [])
+
+    # THE SWEEP KEEPS THE EVENT TOO (BREAKER_KEEP_SWEEP_EVENT, Jack 2026-12-13:
+    # "1, 2, 4"): a live sweep trip in an event not exclusive leaves the filled
+    # order's other side up on every market, as the tape trigger does
+
+    def test_a_sweep_in_an_event_not_exclusive_keeps_the_other_side_everywhere(self):
+        self._flag(False)
+        self._fill("o1", 20, self.A)                    # A's bid filled out
+        self.assertEqual(self._pulled(), ["o3"])        # B's bid only
+        trip, = self._rows("ws_sweep", "trip")
+        self.assertEqual(trip["keep"], {"side": "ask", "markets": "all"})
+        self.assertEqual(sorted(k[1] for k in trip["kept"]), ["o2", "o5", "o6"])
+        t10 = self.now + 10
+        self.assertFalse(self.bot.sweep_held(self.E, t10, self.B, "ask"))
+        self.assertTrue(self.bot.sweep_held(self.E, t10, self.B, "bid"))
+        self.assertTrue(self.bot.sweep_held(self.E, t10, self.A, "bid"))
+        self.assertIn("its ask side stays up", self.bot.hold_reason(self.B, t10))
+
+    def test_the_sweep_keeps_the_hit_market_only_when_off(self):
+        self._flag(False)
+        with mock.patch.object(imm, "BREAKER_KEEP_SWEEP_EVENT", "off"):
+            self._fill("o1", 20, self.A)
+        self.assertEqual(self._pulled(), ["o3", "o5"])
+        trip, = self._rows("ws_sweep", "trip")
+        self.assertEqual(trip["keep"], {"side": "ask", "markets": [self.A]})
+
+    def test_the_sweep_keeps_the_hit_market_only_in_an_exclusive_or_linked_hold(self):
+        new = self.bot._breaker_keep_new
+        self._flag(True)
+        self.assertEqual(new(self.E, self.E, self.A, "bid", False),
+                         {"side": "ask", "tickers": frozenset({self.A})})
+        self._flag(False)
+        self.assertEqual(new(self.E, self.E, self.A, "bid", False),
+                         {"side": "ask", "tickers": None})
+        self.assertEqual(new("group:KXEVT,KXTWIN", self.E, self.A, "bid", False),
+                         {"side": "ask", "tickers": frozenset({self.A})})
+        self.bot._event_excl = {}                       # unread: the hit market
+        self.assertEqual(new(self.E, self.E, self.A, "bid", False),
+                         {"side": "ask", "tickers": frozenset({self.A})})
+
+    def test_a_full_fill_on_another_markets_kept_side_pulls_the_rest(self):
+        self._flag(False)
+        self._fill("o1", 20, self.A)                    # every ask stays up
+        self.cancelled.clear()
+        self._fill("o5", 10, self.B, dt=30.0)           # B's kept ask filled out
+        self.assertEqual(self._pulled(), ["o2", "o6"])
+        taken, = self._rows("ws_sweep", "keep_taken")
+        self.assertEqual((taken["ticker"], taken["hits"], taken["keep"]),
+                         (self.B, "ask", None))
+        self.assertTrue(self.bot.sweep_held(self.E, self.now + 40, self.A, "ask"))

@@ -6195,9 +6195,11 @@ SWEEP_HOLDOUT = min(1.0, max(0.0, _env_float("IMM_SWEEP_HOLDOUT", 0.0)))
 #   tape, hit market, every event            +1.63 / +3.73
 #   tape, other markets, not exclusive      +11.27 / +12.47 (11 of 12 days up)
 #   sweep, hit market, every event           +2.65 / +4.63
-#   -- about +15.5 / +20.8 a day. Left pulling both sides:
+#   -- about +15.5 / +20.8 a day. Kept too since 12/13 (THE SWEEP KEEPS THE
+#   EVENT TOO, below):
 #   sweep, other markets, not exclusive      -1.06 / +16.89 (one RT score
 #                                            reveal, 12/10, decides it)
+# Left pulling both sides:
 #   other markets, exclusive: sweep -5.16 / -6.35, tape -5.81 / -18.37
 # The strictly-through count matched the bot's own fills on the same orders
 # (688 vs 686 contracts, the 10 min before each sweep trip).
@@ -6213,6 +6215,23 @@ SWEEP_HOLDOUT = min(1.0, max(0.0, _env_float("IMM_SWEEP_HOLDOUT", 0.0)))
 BREAKER_KEEP_SIDE = os.environ.get("IMM_BREAKER_KEEP_SIDE", "on").strip().lower()
 if BREAKER_KEEP_SIDE not in ("on", "off"):
     BREAKER_KEEP_SIDE = "off"
+# THE SWEEP KEEPS THE EVENT TOO (Jack 2026-12-13: "1, 2, 4"; item 4 was "let
+# the sweep breaker keep the other side on other markets in non-exclusive
+# events"). A live sweep trip in an event Kalshi does NOT mark mutually
+# exclusive now leaves the filled order's other side up on EVERY market of
+# the event, as the tape trigger does. An exclusive or unread event, and a
+# linked group's hold, still keep the hit market only. The 12/01-12/11 replay
+# put this slice at -1.06 / +16.89 $/day (MODELLED, above). It was up on 10 of
+# 12 days; one RT score reveal (KXRT-DUNE, 12/10: -$64 that day) sets its sign.
+# The kept-side readout judges it (imm_keep_report.py; the change registry's
+# metric keep:sweep-other). Needs BREAKER_KEEP_SIDE on.
+#    IMM_BREAKER_KEEP_SWEEP_EVENT=on  -- THE DEFAULT, as above.
+#    IMM_BREAKER_KEEP_SWEEP_EVENT=off -- the sweep keeps the hit market's
+#                                        other side only (12/12-12/13).
+BREAKER_KEEP_SWEEP_EVENT = os.environ.get(
+    "IMM_BREAKER_KEEP_SWEEP_EVENT", "on").strip().lower()
+if BREAKER_KEEP_SWEEP_EVENT not in ("on", "off"):
+    BREAKER_KEEP_SWEEP_EVENT = "off"
 EVENT_EXCL_READS = max(0, _env_int("IMM_EVENT_EXCL_READS", 60))
 EVENT_EXCL_RETRY_SECS = 6 * 3600.0
 EVENT_EXCL_KEEP_SECS = 365 * 86400.0
@@ -20790,6 +20809,8 @@ _CONFIG_CODE_KNOBS = (
     "ORDER_GROUPS", "ORDER_GROUP_LIMIT", "ORDER_GROUP_AUDIT_SECS", "ORDER_GROUP_AUDIT_N",
     # ...the breakers pull the hit side only (2026-12-12)
     "BREAKER_KEEP_SIDE", "EVENT_EXCL_READS",
+    # ...and the sweep keeps every market's other side too (2026-12-13)
+    "BREAKER_KEEP_SWEEP_EVENT",
     # ...the narrow fast-cancel gate and the candidate books (2026-10-08)
     "WS_FAST_MIN_GAP_C", "WS_FAST_EXEMPT", "WS_CANDIDATES", "WS_CAND_WARM_SECS",
     # hang watchdog: wedge stacks, its handoff, the main-thread network
@@ -44225,12 +44246,14 @@ class IncentiveMarketMaker:
     def _breaker_keep_new(self, key: str, ev: str, t: str, hit: str,
                           tape: bool) -> Optional[dict]:
         """The side a live trip on `t`'s `hit` side ('bid' / 'ask') leaves up:
-        the hit market's other side, and -- the tape trigger, in an event
-        Kalshi does not mark mutually exclusive, not a linked group's hold --
-        that side of every market. None when BREAKER_KEEP_SIDE is off."""
+        the hit market's other side, and -- in an event Kalshi does not mark
+        mutually exclusive, not a linked group's hold: the tape trigger, and
+        the sweep breaker with BREAKER_KEEP_SWEEP_EVENT on -- that side of
+        every market. None when BREAKER_KEEP_SIDE is off."""
         if BREAKER_KEEP_SIDE != "on" or hit not in ("bid", "ask") or not t:
             return None
-        every = tape and key == ev and self._event_exclusive(ev) is False
+        every = (tape or BREAKER_KEEP_SWEEP_EVENT == "on") and key == ev \
+            and self._event_exclusive(ev) is False
         return {"side": "ask" if hit == "bid" else "bid",
                 "tickers": None if every else frozenset((t,))}
 
@@ -45683,6 +45706,8 @@ class IncentiveMarketMaker:
             keep = None
             if live:
                 # THE HIT SIDE ONLY: the filled market's other side stays up
+                # (every market's, in an event not exclusive:
+                # BREAKER_KEEP_SWEEP_EVENT)
                 keep = self._breaker_keep_apply(
                     key, self._breaker_keep_new(key, ev, t, side, False), now_ts)
                 self._sweep_hold[key] = now_ts + hold_s
@@ -45759,7 +45784,9 @@ class IncentiveMarketMaker:
                    if len(group) > 1 else "")
                 + f" for {hold_s:.0f}s" + esc_txt
                 + (f"; its {keep['side']} side stays up on "
-                   f"{', '.join(sorted(keep['tickers'] or ()))} ({len(kept)} order(s))"
+                   + ("every market" if keep["tickers"] is None
+                      else ", ".join(sorted(keep["tickers"])))
+                   + f" ({len(kept)} order(s))"
                    if keep is not None else ""))
             if not live:
                 return
