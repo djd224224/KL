@@ -36,7 +36,11 @@ INBAND = book([(60, 1500)], [(38, 1500)])
 
 
 def args(**kw):
-    a = {"write": True, "until": F.UNTIL, "max_usd": 50.0, "bar": 1.10}
+    # the trial's end 30 days past the real clock, never F.UNTIL: TestRun's fixture
+    # programs end 2 days past the real clock, so a fixed end made both run tests
+    # fail from 2 days before it (R-261213-02/03, the 12/14 clock sweep)
+    until = cs.zs(datetime.now(timezone.utc) + timedelta(days=30))
+    a = {"write": True, "until": until, "max_usd": 50.0, "bar": 1.10}
     a.update(kw)
     return SimpleNamespace(**a)
 
@@ -119,6 +123,26 @@ class _FakeClient:
     def get(self, path, params=None):
         assert path == "/incentive_programs", path
         return {"incentive_programs": self.rows, "next_cursor": None}
+
+
+class TestTheEnd(unittest.TestCase):
+    def test_the_trial_runs_to_12_31_et(self):
+        # Jack 2026-12-14 "yes do it", to "Extend the trial to 12/31 with the same
+        # 1-2c rungs, $50 a market and $300 stop": 12/31 24:00 ET
+        self.assertEqual(F.UNTIL, "2027-01-01T05:00:00Z")
+        self.assertEqual((imm.CA_TRIAL_MAX_USD, imm.CA_TRIAL_STOP_USD), (50.0, 300.0))
+
+    def test_the_tasks_outlast_the_end(self):
+        # register_ca_ft_trial.ps1: the lister runs to the trial's end, and the email
+        # runs one morning past it (its last day's report)
+        with open(os.path.join(os.path.dirname(os.path.abspath(F.__file__)), "register_ca_ft_trial.ps1"),
+                  encoding="utf-8") as fh:
+            ps = fh.read()
+        end = datetime.fromisoformat(F.UNTIL.replace("Z", "+00:00")).astimezone(imm.ET).replace(tzinfo=None)
+        lst = datetime.fromisoformat(ps.split('$listEnd = Get-Date "')[1].split('"')[0])
+        mail = datetime.fromisoformat(ps.split('$mailTrigger.EndBoundary = (Get-Date "')[1].split('"')[0])
+        self.assertTrue(timedelta(0) <= lst - end <= timedelta(hours=2), (lst, end))
+        self.assertTrue(timedelta(hours=8) <= mail - end <= timedelta(days=1), (mail, end))
 
 
 class TestScope(unittest.TestCase):
@@ -243,6 +267,21 @@ class TestRun(unittest.TestCase):
         # T's program ends 2 days out; a trial ending in 1 day lists nothing
         F.run(args(until=cs.zs(self.now + timedelta(days=1))))
         self.assertEqual(self.listed(), {})
+
+    def test_a_new_end_is_written_with_no_rung_moved(self):
+        # the trial moved its end (12/16 -> 12/31, Jack 2026-12-14): the file states the
+        # new end at the next run even though no rung changed (the trial email reads it)
+        a = args()
+        F.run(a)
+        mt = os.path.getmtime(self.path)
+        F.run(a)
+        self.assertEqual(os.path.getmtime(self.path), mt)          # same end, same rungs: left as is
+        later = cs.zs(self.now + timedelta(days=40))
+        self.assertEqual(F.run(args(until=later)), 0)
+        with open(self.path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        self.assertEqual((doc["stop"], sorted(doc["markets"])), (later, [T]))
+        self.assertIn(f"until {later}", doc["last_write"])
 
     def test_dry_writes_nothing(self):
         self.assertEqual(F.run(args(write=False)), 0)

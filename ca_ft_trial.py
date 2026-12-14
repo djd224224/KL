@@ -5,7 +5,8 @@ The 12/09 band study: 76 Carbon Arc foot traffic markets sat out as
 extreme_mid (mid outside the bot's 5-90c band) on $1,494/day of programs. A
 1-2c rung on the longshot side of 60 of them modelled ~$249/day; November's
 favourite-buying sweeps in those hours put break-even at ~5% of the pool
-(the model: ~30%). Both MODELLED. The trial measures it for one program period.
+(the model: ~30%). Both MODELLED. The trial measured it for one program period
+(to 12/16), then ran on to 12/31 (Jack 2026-12-14): every program period ending by then.
 
 Every 15 min (task "KL ca-ft-trial") this writes the bot's trial list,
 run-logs/incentive-mm/ca_cheap_trial.json (incentive_mm CA_TRIAL_FILE), in
@@ -58,7 +59,9 @@ import incentive_mm as imm                       # noqa: E402
 OUT_DIR = os.path.join(HERE, "run-logs", "ca-ft-trial")
 LOCK = os.path.join(OUT_DIR, "lister.lock")
 HISTORY = os.path.join(OUT_DIR, "list_history.jsonl")
-UNTIL = "2026-12-16T05:00:00Z"      # the trial's last program end (12/16 00:00 ET)
+UNTIL = "2027-01-01T05:00:00Z"      # the trial's end: 12/31 24:00 ET (Jack 2026-12-14: "yes do it",
+                                   # to "Extend the trial to 12/31 with the same 1-2c rungs, $50 a
+                                   # market and $300 stop"; it first ran one period, to 12/16 05:00Z)
 KEYS = ("side", "px", "size", "stop")
 
 
@@ -265,7 +268,9 @@ def run(a) -> int:
     if not a.write:
         print("dry run: nothing written")
         return 0
-    if before == after and os.path.exists(path):
+    # the end the file states (its "stop") moves with --until even when no rung moved:
+    # the trial email reads its end from it
+    if before == after and os.path.exists(path) and doc.get("stop") == a.until:
         log(f"no rung changed: {path} left as is ({len(L)} listed)")
         return 0
     doc = {"stop": a.until, "markets": L,

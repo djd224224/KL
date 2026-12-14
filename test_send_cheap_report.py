@@ -321,7 +321,7 @@ class TestTrialEmail(_Live):
         d = self.dir
         trial = {D44: {"side": "no", "px": 2, "size": 2500, "stop": "2026-12-06T05:00:00Z"}}
         with open(os.path.join(d, imm.CA_TRIAL_FILE), "w", encoding="utf-8") as fh:
-            json.dump({"markets": trial}, fh)
+            json.dump({"stop": "2027-01-01T05:00:00Z", "markets": trial}, fh)
         self.thist = os.path.join(d, "trial_history.jsonl")
         with open(self.thist, "w", encoding="utf-8") as fh:
             fh.write(json.dumps({"at": "2026-11-25T00:00:00Z", "markets": trial}) + "\n")
@@ -345,8 +345,17 @@ class TestTrialEmail(_Live):
         self.assertIn("The trial stop: the trial's fills hold $2.00 at cost; the bot stops every "
                       "trial rung at $300.", text)
         self.assertIn("run-logs/incentive-mm/ca_cheap_trial.json", text)
-        self.assertIn("(the trial lists this period only; from 12/16 05:00Z its list is empty).", text)
-        self.assertIn("the trial lists this period only (its list is empty from 12/16 05:00Z).", page)
+        # the trial's end is its list's own "stop" (ca_ft_trial.py --until), never a date in the email
+        self.assertIn("(the trial lists each program period ending by 12/31 ET; from 01/01 05:00Z its list "
+                      "is empty).", text)
+        self.assertIn("the trial lists each program period ending by 12/31 (its list is empty from "
+                      "01/01 05:00Z).", page)
+        self.assertIn("at most $50 a market, each program period ending by the trial's end (12/31). The bot "
+                      "stops every trial rung", rep.words()["intro"])
+        with open(imm.ca_trial_path(), "w", encoding="utf-8") as fh:     # no stop: said so, no date
+            json.dump({"markets": {}}, fh)
+        self.assertEqual(rep.trial_end(), (None, None))
+        self.assertIn("its end is unread", rep.trial_end_words())
         self.assertIn("Foot traffic longshot trial: Sat Nov 28 (ET)", page)
         self.assertIn("The trial stop: the trial", page)
         text.encode("ascii")

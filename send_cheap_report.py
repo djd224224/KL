@@ -91,7 +91,9 @@ HISTORY = os.path.join(HERE, "run-logs", "cheap-scan", "list_history.jsonl")
 # it at up to 5c, $50 a market, with the $300 trial stop?"): this same email over
 # the trial's own list (incentive_mm CA_TRIAL_FILE, written by ca_ft_trial.py), its
 # own list history, store and sent-marker; no new-series section. Task "KL imm
-# ca-trial-report" (register_ca_ft_trial.ps1), 08:45 local through 12/17.
+# ca-trial-report" (register_ca_ft_trial.ps1), 08:45 local through 01/01 (the trial ran
+# one period to 12/16, then to 12/31: Jack 2026-12-14). Its end is the list's own
+# "stop" (ca_ft_trial.py --until), read by trial_end(), never a date written here.
 TRIAL_STORE = os.path.join(imm.STATUS_DIR, "ca_trial_report.json")
 TRIAL_HISTORY = os.path.join(HERE, "run-logs", "ca-ft-trial", "list_history.jsonl")
 TRIAL = {"on": False}
@@ -99,6 +101,34 @@ TRIAL = {"on": False}
 # example trial markets): the trial email shows them first, every day, on or off the list.
 TRIAL_PINNED = ("KXNORDSTROMFT-06JAN27-T96", "KXFIVEGUYSFT-06JAN27-T108P5", "KXCANESFT-06JAN27-T93",
                 "KXMCDFT-06JAN27-T93P5", "KXBJFT-06JAN27-T106P5")
+
+
+def trial_end():
+    """THE TRIAL'S END, from its own list: the "stop" ca_ft_trial.py writes (its
+    --until). (the last ET day it lists, the end in UTC), or (None, None) when the
+    list or its stop is unread."""
+    try:
+        with open(imm.ca_trial_path(), encoding="utf-8") as fh:
+            raw = (json.load(fh) or {}).get("stop")
+        end = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None, None
+    if end.tzinfo is None:
+        return None, None
+    return (end - timedelta(seconds=1)).astimezone(imm.ET).date(), end.astimezone(timezone.utc)
+
+
+def trial_end_words(html: bool = False) -> str:
+    """Where the trial's list ends, for the "Now:" line: the text email's
+    parenthesis, or the page's sentence."""
+    last, end = trial_end()
+    if last is None:
+        return ("the trial lists each program period ending by its end (its end unread)." if html
+                else "(the trial lists each program period ending by its end; its end is unread).")
+    z = f"{end:%m/%d %H:%M}Z"
+    if html:
+        return f"the trial lists each program period ending by {last:%m/%d} (its list is empty from {z})."
+    return f"(the trial lists each program period ending by {last:%m/%d} ET; from {z} its list is empty)."
 
 
 def list_path():
@@ -109,11 +139,14 @@ def list_path():
 def words():
     """The email's names for what it reports."""
     if TRIAL["on"]:
+        last = trial_end()[0]
         return {"title": "Foot traffic longshot trial", "markets": "foot traffic trial markets",
                 "marker": "imm_ca_trial_report_sent_", "tag": "IMM-CA-TRIAL", "log": "foot traffic trial email",
                 "intro": ("One 1-2c rung on the longshot side of Carbon Arc foot traffic markets the bot "
                           "otherwise sits out (mid outside 5-90c), for the liquidity rewards, at most $50 a "
-                          "market, this program period only (to 12/16). The bot stops every trial rung once "
+                          "market, each program period ending by the trial's end"
+                          + (f" ({last:%m/%d})" if last else "")
+                          + ". The bot stops every trial rung once "
                           "the trial's markets hold $300 at cost."),
                 "list": ("run-logs\\incentive-mm\\ca_cheap_trial.json, rewritten every 15 min by ca_ft_trial.py "
                          "(task KL ca-ft-trial); IMM_CA_CHEAP_TRIAL=off or an empty list stops it, "
@@ -716,7 +749,7 @@ def render(c):
         f"Now: {c['listed_now']} listed, "
         + (f"{c['resting_now']} resting on Kalshi" if c["resting_now"] is not None else "resting orders unread")
         + f", ${c['risk']:,.0f} if every rung fills; programs end {', '.join(c['ends']) or '-'} "
-          + ("(the trial lists this period only; from 12/16 05:00Z its list is empty)." if TRIAL["on"]
+          + (trial_end_words() if TRIAL["on"]
              else "(the hourly re-scan lists the next periods)."),
     ]
     if c["why"]:
@@ -919,7 +952,7 @@ def render_html(c, now=None):
              + (f' ({", ".join(parts)})' if parts else "")
              + f'; at most {usd(c["risk"], False)} if every listed rung filled to its size. Their reward '
                f'periods end {ends_txt}; '
-             + ("the trial lists this period only (its list is empty from 12/16 05:00Z).</p>" if TRIAL["on"]
+             + (trial_end_words(html=True) + "</p>" if TRIAL["on"]
                 else "the hourly re-scan lists each market's next period.</p>"))
 
     # what to watch: what changed since the last email; what stands as it did
