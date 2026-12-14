@@ -35,6 +35,17 @@ run-summary file into the 7:20 combined email. The state file holds the
 CURRENT finding sets, so a fixed item drops out and a regression re-pings;
 not-allowed families ping once when they first cross NEW_FAMILY_MIN_DPD.
 
+ABSENT WAITS 72 H (2026-12-13, Jack forwarded the Sunday ACTION email "4
+enrolled families left the feed"): an enrolled family pings only once it has
+been out of the feed ABSENT_ALARM_H hours running (state: absent_since). The
+Vercel spend + ZAI ladders (KXGOOGVSPEND, KXOSSPEND, KXZAIVREQ, KXZAIVSPEND)
+have no programs from Sunday 00:00 ET to Monday or Tuesday 18:00Z every week:
+gaps of 37-61 h. Each Sunday since their 11/14 launch (11/15, 11/22, 11/29,
+12/06, 12/13) the 6:45 run sent that as "rewards ended", and the bot was
+quoting them again 90 s after the programs came back (12/07 18:02Z). A
+family whose rewards really end still pings, 72 h late against the 16 days
+the Aug-4 class went unseen.
+
 Usage:  python imm_feed_audit.py           # full report to stdout
 Output: one line per excluded-but-paying event; silence below the header means
         nothing is being missed.
@@ -54,6 +65,11 @@ STATE_FILE = os.path.join(imm.STATUS_DIR, "feed_audit_state.json")
 # $500-tier stations (~$745/day each) ping, the $200-tier (~$298) just miss —
 # any one ping surfaces its whole family, and the leaderboard shows the rest.
 NEW_FAMILY_MIN_DPD = float(os.environ.get("IMM_AUDIT_NEW_FAMILY_MIN_DPD", "300"))
+# An enrolled family pings "LEFT the feed" only after this many hours out of
+# it in a row (see the docstring): the longest weekly pause seen is 61 h
+# (Sunday 05:00Z to Tuesday 18:00Z), which the 3x-a-day runs see as 54 h.
+# 0 = ping on the first run that sees it gone (the old rule).
+ABSENT_ALARM_H = float(os.environ.get("IMM_AUDIT_ABSENT_ALARM_H", "72"))
 
 
 def fetch_active_programs(client) -> dict:
@@ -303,8 +319,32 @@ def render(a: dict) -> list:
     return out
 
 
+def _absent_hold(absent, st, now):
+    """(since, ping, pinged) for the absent-family check. `since` maps each
+    absent series to when the runs first saw it gone, `ping` lists the ones
+    out ABSENT_ALARM_H hours or more and not yet pinged, and `pinged` is the
+    set to save: those still absent that have pinged. A series back in the
+    feed drops out of both, so its next absence starts a fresh clock.
+
+    A state from before 2026-12-13 has no absent_since: every series in its
+    absent list already pinged under the old rule, so each counts as pinged
+    with its clock started at that state's timestamp."""
+    prev = st.get("absent_since")
+    if isinstance(prev, dict):
+        prev_pinged = set(st.get("absent_pinged") or [])
+    else:
+        legacy = list(st.get("absent") or [])
+        prev = {s: st.get("ts") for s in legacy}
+        prev_pinged = set(legacy)
+    since = {s: imm.parse_iso_utc(prev.get(s) or "") or now for s in absent}
+    ping = [s for s in absent if s not in prev_pinged
+            and (now - since[s]).total_seconds() >= ABSENT_ALARM_H * 3600]
+    pinged = (prev_pinged & set(absent)) | set(ping)
+    return since, ping, pinged
+
+
 def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
-                    save_state=True, found=None):
+                    save_state=True, found=None, now=None):
     """(action_lines, info_lines) for the sweeper task's email machinery:
     action = findings NEW since the saved state (needs Jack), info = one-line
     current state for the 7:20 combined email. State stores the CURRENT sets,
@@ -314,7 +354,11 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
     `found` (a dict, 2026-12-09) gets the NEW findings themselves --
     "unearnable" and "absent" series, "families" as (series, $/day) -- for
     the email's subject: it counted the action LINES ("audit 7 new" for four
-    findings) and named none."""
+    findings) and named none.
+
+    An absent family is NEW only once it has been out ABSENT_ALARM_H hours
+    (_absent_hold, 2026-12-13): Kalshi pauses some families every weekend."""
+    now = now or datetime.now(timezone.utc)
     a = run_audit(client=client, progs=progs)
     try:
         with open(state_path, encoding="utf-8") as f:
@@ -323,7 +367,8 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
         st = {}
 
     new_unearn = sorted(a["unearnable"] - set(st.get("unearnable", [])))
-    new_absent = [s for s in a["absent"] if s not in set(st.get("absent", []))]
+    absent_since, new_absent, absent_pinged = _absent_hold(a["absent"], st, now)
+    waiting = [s for s in a["absent"] if s not in absent_pinged]
     over = {s: d for s, d in a["not_allowed"].items()
             if d >= NEW_FAMILY_MIN_DPD}
     new_fams = sorted(set(over) - set(st.get("not_allowed", [])),
@@ -345,10 +390,13 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
                 act.append(f"  {l}")
         act.append("")
     if new_absent:
+        gone = ", ".join(f"{s} (gone since {absent_since[s]:%m/%d %H:%MZ})"
+                         for s in new_absent)
         act.append(f"FEED AUDIT — enrolled family's programs LEFT the feed "
-                   f"(the Aug-4 hourly-temp class; bot goes silently dark on "
-                   f"it): {', '.join(new_absent)}. Transient for hourly series "
-                   f"is possible — python imm_feed_audit.py to recheck.")
+                   f"{ABSENT_ALARM_H:.0f} h+ ago (the Aug-4 hourly-temp class; "
+                   f"bot goes silently dark on it): {gone}. Shorter gaps such "
+                   f"as Kalshi's weekend pauses never ping — python "
+                   f"imm_feed_audit.py to recheck.")
         act.append("")
     if new_fams:
         act.append(f"FEED AUDIT — new paying famil{'ies' if len(new_fams) > 1 else 'y'} "
@@ -358,7 +406,11 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
         act.append("")
 
     info = [f"feed-audit: {len(a['unearnable'])} unearnable / "
-            f"{len(a['absent'])} enrolled-absent / {len(over)} not-allowed "
+            f"{len(a['absent'])} enrolled-absent"
+            + (f" ({len(waiting)} under {ABSENT_ALARM_H:.0f} h: "
+               f"{', '.join(waiting[:4])}{' ...' if len(waiting) > 4 else ''})"
+               if waiting else "")
+            + f" / {len(over)} not-allowed "
             f"families >= ${NEW_FAMILY_MIN_DPD:,.0f}/day"
             + (f" (top: {max(over, key=over.get)} "
                f"${over[max(over, key=over.get)]:,.0f}/day)" if over else "")]
@@ -366,9 +418,12 @@ def delta_for_email(state_path=STATE_FILE, client=None, progs=None,
     if save_state:
         try:
             with open(state_path, "w", encoding="utf-8") as f:
-                json.dump({"ts": datetime.now(timezone.utc).isoformat(),
+                json.dump({"ts": now.isoformat(),
                            "unearnable": sorted(a["unearnable"]),
                            "absent": a["absent"],
+                           "absent_since": {s: absent_since[s].strftime("%Y-%m-%dT%H:%M:%SZ")
+                                            for s in a["absent"]},
+                           "absent_pinged": sorted(absent_pinged),
                            "not_allowed": sorted(over)}, f, indent=1)
         except OSError as e:
             info.append(f"feed-audit: state save FAILED ({e}) — "
