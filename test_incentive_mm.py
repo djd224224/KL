@@ -63966,3 +63966,51 @@ class TestBreakerKeepSide(unittest.TestCase):
         self.assertEqual((taken["ticker"], taken["hits"], taken["keep"]),
                          (self.B, "ask", None))
         self.assertTrue(self.bot.sweep_held(self.E, self.now + 40, self.A, "ask"))
+
+    # A TRIP THAT TAKES A KEPT SIDE COUNTS IT (Jack 2026-12-13: "1, 2, 4", item
+    # 1): a burst inside a live A/B pause, or a fresh sweep trip inside a tape
+    # hold, that drops what the hold had left up is counted in keep_side
+    # taken / taken_pulled and its row names what it took
+
+    def test_a_burst_inside_the_ab_pause_that_takes_the_kept_side_counts_it(self):
+        for name, v in (("TAPE_TRIGGER", "ab"), ("TAPE_AB_FRAC", 1.0),
+                        ("TAPE_AB_MIN_CT", 100.0)):
+            self.enterContext(mock.patch.object(imm, name, v))
+        self._flag(False)
+        self._print(self.S, "no", 40, 120)              # bids hit: every ask stays up
+        self.assertEqual(self._pulled(), ["o1", "o3"])
+        self.cancelled.clear()
+        self._print(self.A, "yes", 45, 120, dt=20.0)    # then a YES buyer takes the asks
+        first, second = self._rows("ws_tape", "trip")
+        self.assertEqual((first["mode"], first.get("took")), ("on", None))
+        self.assertEqual(second["mode"], "inside")
+        self.assertNotIn("keep", second)
+        self.assertEqual(sorted(x[1] for x in second["took"]), ["o2", "o5", "o6"])
+        self.assertEqual(second["was"], {"side": "ask", "markets": "all"})
+        self.assertEqual(self._pulled(), ["o2", "o5", "o6"])
+        self.assertEqual((self.bot._keep_st["taken"], self.bot._keep_st["taken_pulled"]),
+                         (1, 3))
+
+    def test_a_burst_inside_the_ab_pause_on_the_pulled_side_takes_nothing(self):
+        for name, v in (("TAPE_TRIGGER", "ab"), ("TAPE_AB_FRAC", 1.0),
+                        ("TAPE_AB_MIN_CT", 100.0)):
+            self.enterContext(mock.patch.object(imm, name, v))
+        self._flag(False)
+        self._print(self.S, "no", 40, 120)
+        self._print(self.B, "no", 30, 120, dt=20.0)     # the bids again
+        _first, second = self._rows("ws_tape", "trip")
+        self.assertNotIn("took", second)
+        self.assertEqual(self.bot._keep_st["taken"], 0)
+
+    def test_a_sweep_inside_a_tape_hold_that_takes_the_kept_side_counts_it(self):
+        self._flag(False)
+        self._print(self.S, "no", 40, 120)              # the tape keeps every ask
+        self.cancelled.clear()
+        self._fill("o2", 20, self.A, dt=5.0)            # A's kept ask filled out
+        trip, = self._rows("ws_sweep", "trip")
+        self.assertIs(trip["took_hit"], True)
+        self.assertEqual(sorted(x[1] for x in trip["took"]), ["o5", "o6"])
+        self.assertEqual(trip["was"], {"side": "ask", "markets": "all"})
+        self.assertEqual(self._pulled(), ["o5", "o6"])
+        self.assertEqual((self.bot._keep_st["taken"], self.bot._keep_st["taken_pulled"]),
+                         (1, 2))

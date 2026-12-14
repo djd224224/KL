@@ -7225,7 +7225,8 @@ def tape_pull_prio(pull: List[Tuple[str, dict]], hit_ticker: str, hits: str,
 # Groups made before the split (key "event|shard") keep the orders they hold
 # until those orders are replaced; no new order joins one, and the idle prune
 # deletes each once it holds nothing. The bot's own sweep breaker and tape
-# trigger still pull both sides of the event: unchanged here.
+# trigger pull what they pull (since 2026-12-12 the hit side only where it
+# pays: BREAKER_KEEP_SIDE): unchanged here.
 # A triggered group refuses new orders: the bot drops it, the side's next
 # order opens a fresh group, and the old one is deleted. No group for a series
 # the sweep breaker exempts (mentions, Jack 2026-10-05), a market whose shard
@@ -45411,8 +45412,13 @@ class IncentiveMarketMaker:
         # up the side the print did not hit, where it pays (THE HIT SIDE ONLY)
         pause = mode == "on" or (ab_win is not None and ab_win["ab"] == "pause"
                                  and ab_win["mode"] == "on")
-        keep, kept = None, []
+        keep, kept, was, took = None, [], None, []
         if pause:
+            # what the hold left up before this trip (THE HIT SIDE ONLY): a
+            # burst inside a live A/B window that drops it TAKES it, counted
+            # like _breaker_keep_taken's (its orders are in this trip's pull)
+            was = self._sweep_keep.get(key) \
+                if self._sweep_hold.get(key, 0.0) > now_ts else None
             keep = self._breaker_keep_apply(key, self._breaker_keep_new(
                 key, ev, t, "ask" if side == "yes" else "bid", True), now_ts)
             kept = [(tk, o) for tk, o in pull
@@ -45423,6 +45429,11 @@ class IncentiveMarketMaker:
             if keep is not None:
                 self._keep_st["keeps"] += 1
                 self._keep_st["kept_orders"] += len(kept)
+            took = [(tk, o) for tk, o in pull
+                    if breaker_keep_has(was, tk, o["side"])]
+            if took:
+                self._keep_st["taken"] += 1
+                self._keep_st["taken_pulled"] += len(took)
         rec = {"ev": "trip", "ts": round(now_ts, 3), "mode": mode, "event": ev,
                "ticker": t, "taker_side": side,
                "hits": "ask" if side == "yes" else "bid",
@@ -45442,6 +45453,10 @@ class IncentiveMarketMaker:
             rec["keep"] = breaker_keep_desc(keep)
             rec["kept"] = [[tk, o["order_id"], o["side"], o["px"], o["rem"]]
                            for tk, o in kept]
+        if took:
+            rec["was"] = breaker_keep_desc(was)
+            rec["took"] = [[tk, o["order_id"], o["side"], o["px"], o["rem"]]
+                           for tk, o in took]
         if ab_arm is not None:
             w = self._tape_win[key]
             rec.update(ab=ab_arm, ab_frac=TAPE_AB_FRAC, window_at=round(w["at"], 3),
@@ -45475,6 +45490,10 @@ class IncentiveMarketMaker:
                 f"{len(b['px'])} price(s) {b['px_first']:g}->{b['px_last']:g}c in "
                 f"{b['t1'] - b['t0']:.1f}s, seen {lag:.1f}s after its first print -> "
                 + what)
+        if took:
+            log(f"{self.tag} tape trigger: the burst on {t}'s {rec['hits']} side "
+                f"took what the hold had left up in {ev} -> pulling {len(took)} "
+                f"of those order(s)")
         if mode == "held" and key in self._sweep_keep and not tape_exempt(series) \
                 and (TAPE_TRIGGER in ("on", "ab") or twk_say_series(series)):
             # THE HIT SIDE ONLY: a burst inside a hold that left a side up
@@ -45703,8 +45722,11 @@ class IncentiveMarketMaker:
                 hold_s = esc_hold
                 self._sweep_until[key] = now_ts + hold_s
                 self._sweep["esc_live"] += 1
-            keep = None
+            keep, was = None, None
             if live:
+                # what a live hold (a tape pause) left up before this trip
+                was = self._sweep_keep.get(key) \
+                    if self._sweep_hold.get(key, 0.0) > now_ts else None
                 # THE HIT SIDE ONLY: the filled market's other side stays up
                 # (every market's, in an event not exclusive:
                 # BREAKER_KEEP_SWEEP_EVENT)
@@ -45741,6 +45763,13 @@ class IncentiveMarketMaker:
             if keep is not None:
                 self._keep_st["keeps"] += 1
                 self._keep_st["kept_orders"] += len(kept)
+            # ...and what this trip takes of it: the filled order itself, or
+            # the rest of the kept side the new keep drops
+            took = [(tk, o) for tk, o in pull if breaker_keep_has(was, tk, o["side"])]
+            took_hit = breaker_keep_has(was, t, side)
+            if took or took_hit:
+                self._keep_st["taken"] += 1
+                self._keep_st["taken_pulled"] += len(took)
             rec = {
                 "ev": "trip", "ts": round(now_ts, 3), "mode": mode,
                 "event": ev, "ticker": t, "order_id": oid, "side": side,
@@ -45756,6 +45785,11 @@ class IncentiveMarketMaker:
                 rec["keep"] = breaker_keep_desc(keep)
                 rec["kept"] = [[tk, o["order_id"], o["side"], o["px"], o["rem"]]
                                for tk, o in kept]
+            if took or took_hit:
+                rec["was"] = breaker_keep_desc(was)
+                rec["took"] = [[tk, o["order_id"], o["side"], o["px"], o["rem"]]
+                               for tk, o in took]
+                rec["took_hit"] = took_hit
             if esc_on:
                 rec.update(trip_n=esc_n, esc_hold_s=esc_hold, esc=SWEEP_ESCALATE,
                            esc_shadowed=shadowed)
@@ -45787,7 +45821,9 @@ class IncentiveMarketMaker:
                    + ("every market" if keep["tickers"] is None
                       else ", ".join(sorted(keep["tickers"])))
                    + f" ({len(kept)} order(s))"
-                   if keep is not None else ""))
+                   if keep is not None else "")
+                + (f"; the fill took what the hold had left up ({len(took)} more "
+                   f"order(s) of it pulled)" if took or took_hit else ""))
             if not live:
                 return
             # all of it at once (FAST PULL), batched and paced
