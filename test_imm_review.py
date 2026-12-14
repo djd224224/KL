@@ -7076,5 +7076,205 @@ class KeepSideTests(Base):
             self.assertIn(m, rv.CHANGE_METRICS)
 
 
+def _own_tests_only(cls):
+    """A test class that borrows another's fixture runs only its own tests."""
+    for n in dir(cls):
+        if n.startswith("test") and n not in cls.__dict__:
+            setattr(cls, n, None)
+    return cls
+
+
+@_own_tests_only
+class TrialRowAndEndingTests(BooksTests):
+    """Jack 2026-12-14: "cheap books / night books / Foot traffic longshot trial look to perform
+    well ... why arent these brought up in the daily review?". The trial gets its own 1b row,
+    and a strategy ending within 3 days is a section 0 flag."""
+
+    MCD, GONE, BK, LATER = ("KXMCDFT-06JAN27-T93P5", "KXGONEFT-06JAN27-T1", "KXBKFT-06JAN27-T5",
+                            "KXLATERFT-06JAN27-T1")
+
+    def setUp(self):
+        super().setUp()
+        e = {"side": "no", "px": 2, "size": 1000, "stop": "2026-11-27T05:00:00Z"}
+        self.jsonl(os.path.join("..", "ca-ft-trial", "list_history.jsonl"), [
+            {"at": "2026-11-23T14:00:00Z", "markets": {self.MCD: e, self.GONE: e}},     # in force at the day's start
+            {"at": "2026-11-24T10:00:00Z", "markets": {self.MCD: e, self.BK: e}},       # written in the day
+            {"at": "2026-11-25T12:00:00Z", "markets": {self.LATER: e}}])                # after the day
+        self.write("ca_cheap_trial.json", json.dumps({"stop": "2026-11-27T05:00:00Z", "markets": {self.BK: e}}))
+        self.write("ca_trial_report.json", json.dumps({"days": {DAY.isoformat(): {
+            "rewards": 1.9, "fill_cost": 0.0, "markets": 3}}}))
+        self.archive(DAY, dict(self.rows, **{self.MCD: _row(rew=1.5, pnl=0.2), self.BK: _row(rew=0.5),
+                                             self.LATER: _row(rew=0.3)}))
+        rv._BOOK_MEMO.clear()
+        self.lives = ({"KXBKFT": {"now": {"ends_last": rv._ts_of("2026-11-30T05:00:00Z")},
+                                  "history": {"programs": 9, "avg_day": 50.0, "share_paid": 0.8}},
+                       "KXMCDFT": {"history": {"programs": 4, "avg_day": 20.0, "share_paid": 0.5}}}, {"as_of": 0})
+
+    def test_the_trial_row_holds_what_its_list_held_in_the_day(self):
+        self.assertEqual(rv.trial_markets(DAY), {self.MCD, self.GONE, self.BK})
+        with mock.patch.object(rv, "program_lives", return_value=self.lives):
+            bk = self.books()
+        by = {r["key"]: r for r in bk["strategies"]}
+        t = by["ca-trial"]
+        self.assertEqual((t["kind"], t["status"], t["day"]["markets"], t["day"]["rew"], t["day"]["pnl"]),
+                         ("trial", "live", 2, 2.0, 0.2))
+        self.assertIn("1 listed now, to Nov 26 ET (11-27 05:00Z)", t["how"])
+        self.assertEqual(t["until"], rv._ts_of("2026-11-27T05:00:00Z"))
+        self.assertTrue(bk["tie"]["ok"])                                 # LATER stays in its family
+        self.assertEqual(bk["trial_report"], {"rewards": 1.9, "fill_cost": 0.0, "markets": 3})
+        pe = t["after_end"]
+        self.assertEqual((pe["series"], pe["past"], pe["past_sample"], pe["programs_90d"], pe["avg_day"]),
+                         (4, 1, ["KXBKFT"], 13, 70.0))
+        L = []
+        rv._ev_books({"books": bk}, L.append)
+        md = "\n".join(L)
+        self.assertIn("| Foot traffic trial | live |", md)
+        self.assertIn("Cross-check: the foot traffic trial's own email reads rewards +$1.90 over 3 markets", md)
+        self.assertIn("**Foot traffic trial ends Nov 26 ET (11-27 05:00Z)** (a flag in section 0): 1 of its 4 "
+                      "series have a program paying past", md)
+
+    def test_an_end_within_three_days_is_a_flag(self):
+        with mock.patch.object(rv, "program_lives", return_value=self.lives):
+            bk = self.books()
+        fl = {f["fingerprint"]: f for f in rv.book_flags(DAY, {"books": bk})}
+        f = fl["book:ending-ca-trial-20261127"]
+        self.assertEqual((f["kind"], f["severity"]), ("strategy", "P2"))
+        self.assertIn("Foot traffic trial ends Nov 26 ET (11-27 05:00Z), 2.0 days after the review day: extend "
+                      "it, change it or let it end", f["title"])
+        self.assertTrue(f["evidence"][0].startswith("since 2026-11-24: net +$2.20 = rewards +$2.00 MODELLED"),
+                        f["evidence"][0])
+        self.assertIn("paid on a median 80% of days", f["evidence"][1])
+        # an end further out, or already past: no flag
+        for stop in ("2026-11-29T05:00:00Z", "2026-11-24T04:00:00Z"):
+            self.write("ca_cheap_trial.json", json.dumps({"stop": stop, "markets": {self.BK: {}}}))
+            rv._BOOK_MEMO.clear()
+            with mock.patch.object(rv, "program_lives", return_value=self.lives):
+                bk = self.books()
+            self.assertFalse([x for x in rv.book_flags(DAY, {"books": bk}) if x["fingerprint"].startswith(
+                "book:ending")], stop)
+
+    def test_the_nights_pilot_ending_flags_too_and_the_row_can_be_off(self):
+        self.config(dict(self.CFG, **{"code:ASTEST_MLB_UNTIL": "2026-11-26 05:00:00+00:00"}))
+        self.write("ca_cheap_trial.json", json.dumps({"stop": "2026-12-31T05:00:00Z", "markets": {}}))
+        with mock.patch.object(rv, "program_lives", return_value=({}, {"error": "reward_programs.json missing"})):
+            bk = self.books()
+        fl = {f["fingerprint"]: f for f in rv.book_flags(DAY, {"books": bk})}
+        self.assertIn("book:ending-nights-20261126", fl)
+        self.assertIn("unread (reward_programs.json missing)", fl["book:ending-nights-20261126"]["evidence"][1])
+        with mock.patch.dict(os.environ, {"IMM_REVIEW_CA_TRIAL": "0"}):
+            rv._BOOK_MEMO.clear()
+            self.assertNotIn("ca-trial", [sp["key"] for sp in rv.book_specs(DAY)])
+
+
+@_own_tests_only
+class RunningTestsSectionTests(BooksTests):
+    """Section 1c (Jack 2026-12-14: "is the bot coming up with new ideas to test? and
+    suggestions on improving the existing test? it should")."""
+
+    def snap(self, utc, rows):
+        self.jsonl(f"selection_snapshot_{utc}.jsonl", rows)
+
+    def test_each_test_and_what_sat_out_on_price(self):
+        def r(ts, t, pool, mid=99.0, dec="extreme_mid", end="2026-11-26T05:00:00+00:00"):
+            return {"ts": ts, "ticker": t, "decision": dec, "series": t.split("-")[0], "dollars_per_day": pool,
+                    "mid_cents": mid, "program_end": end}
+        self.snap("2026-11-24", [
+            r("2026-11-24T12:00:00+00:00", "KXRT-X-45", 100.0),
+            r("2026-11-24T14:00:00+00:00", "KXRT-X-45", 80.0),            # its latest row of the day counts
+            r("2026-11-24T14:00:00+00:00", "KXRT-X-90", 50.0, mid=2.0),
+            r("2026-11-24T14:00:00+00:00", "KXCHEAP-29-A", 10.0),        # rests a cheap-side rung
+            r("2026-11-24T14:00:00+00:00", "KXEND-1-A", 70.0, end="2026-11-24T13:00:00+00:00"),   # program over
+            r("2026-11-24T14:00:00+00:00", "KXSEL-1-A", 70.0, dec="selected"),
+            r("2026-11-24T03:00:00+00:00", "KXEARLY-1-A", 70.0)])                                 # the day before
+        self.snap("2026-11-25", [r("2026-11-25T03:00:00+00:00", "KXLATE-1-A", 30.0, mid=1.0)])
+        ev = {"books": self.books()}
+        te = rv.sec_tests(DAY, ev)
+        keys = [x["key"] for x in te["tests"]]
+        self.assertIn("nights", keys)
+        self.assertIn("cheap", keys)
+        n = next(x for x in te["tests"] if x["key"] == "nights")
+        self.assertEqual((n["since"]["net"], n["per_day_7"], n["stop_rule"][:20]), (3.0, 1.5, "the family's $100/da"))
+        so = te["sat_out"]
+        self.assertEqual((so["markets"], so["n_series"], so["pool"], so["covered"], so["pool_covered"]),
+                         (4, 3, 170.0, 1, 10.0))
+        self.assertEqual([(b["series"], b["markets"], b["pool"], b["long"]) for b in so["series"]],
+                         [("KXRT", 2, 130.0, 1), ("KXLATE", 1, 30.0, 0), ("KXCHEAP", 1, 10.0, 1)])
+        ev["tests"] = te
+        L = []
+        rv._ev_tests(ev, L.append)
+        md = "\n".join(L)
+        self.assertIn("## 1c. Running tests: improve, extend or end, and what to test next", md)
+        self.assertIn("| Nights pilot | live |", md)
+        self.assertIn("4 markets in 3 series on $170.00/day of listed pool", md)
+        self.assertIn("| KXRT | Fam KXRT | 2 | $130.00 | 1 | 0 ($0.00) |", md)
+        self.assertEqual(rv.EV_SECTIONS[4][0], "1c. Running tests")
+
+    def test_no_snapshot_and_a_failed_1b(self):
+        te = rv.sec_tests(DAY, {"books": self.books()})
+        self.assertEqual(te["sat_out"], {"error": "no selection snapshot for the day"})
+        self.assertEqual(rv.sec_tests(DAY, {"books": {"error": "x"}}), {"error": "section 1b failed: x"})
+
+    def test_put_checks_every_test_has_a_call_and_a_next(self):
+        d = os.path.join(self.review, DAY.isoformat())
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "evidence.json"), "w", encoding="utf-8") as fh:
+            json.dump({"tests": {"tests": [{"key": "nights", "label": "Nights pilot"},
+                                           {"key": "ca-trial", "label": "Foot traffic trial"},
+                                           {"key": "cheap", "label": "Cheap-side books"}]}}, fh)
+        obj = {"tests": [{"key": "nights", "call": "keep", "why": "x"},
+                         {"key": "ca-trial", "call": "extend", "why": "y"}]}
+        got = {c["id"]: c["msg"] for c in rv.tests_checks(DAY, obj)}
+        self.assertEqual(sorted(got), ["tests:ca-trial", "tests:cheap", "tests:next"])
+        self.assertIn("file the change as an idea", got["tests:ca-trial"])
+        self.assertIn("no call", got["tests:cheap"])
+        obj = {"tests": [{"key": "nights", "call": "size-down", "why": "x", "idea": "Nights X6"},
+                         {"key": "ca-trial", "call": "extend", "why": "y", "idea": "ft-extend"},
+                         {"key": "cheap", "call": "keep", "why": "z"}],
+               "ideas": [{"fingerprint": "nights-x6"}, {"fingerprint": "ft-extend"}, {"fingerprint": "rt-rung"}],
+               "tests_next": {"idea": "rt-rung"}}
+        self.assertEqual(rv.tests_checks(DAY, obj), [])
+        obj["tests_next"] = {"idea": "not-filed"}
+        self.assertEqual([c["id"] for c in rv.tests_checks(DAY, obj)], ["tests:next"])
+        obj["tests_next"] = {"why_none": "lever by lever ..."}
+        obj["tests"][2]["call"] = "maybe"
+        self.assertEqual([c["id"] for c in rv.tests_checks(DAY, obj)], ["tests:cheap"])
+        os.remove(os.path.join(d, "evidence.json"))           # no section 1c that day: nothing to check
+        self.assertEqual(rv.tests_checks(DAY, {}), [])
+
+
+class SizeStepTests(Base):
+    """A size step is judged on its own readout, never inside its cluster (Jack 2026-12-14)."""
+
+    def test_what_is_a_size_step(self):
+        self.assertTrue(rv.is_size_step({"key": "env:IMM_ASTEST_MLB_SIZE_MULT@bcb19afa"}))
+        self.assertTrue(rv.is_size_step({"key": "env:IMM_SERIES_HOUR_MULT@1"}))
+        self.assertFalse(rv.is_size_step({"key": "env:IMM_ASTEST_MLB_SERIES@df127d18"}))
+        self.assertTrue(rv.is_size_step({"key": "2b6511a", "subject": "imm nights pilot x6 (was x4)",
+                                         "body": "IMM_ASTEST_MLB_SIZE_MULT=6 on the launcher's line"}))
+        self.assertTrue(rv.is_size_step({"key": "35cde2f", "subject": "imm: Pokemon family size x2 -> x3"}))
+        self.assertTrue(rv.is_size_step({"key": "a", "subject": "z", "expect": "goes x4 to x6 across members"}))
+        self.assertFalse(rv.is_size_step({"key": "b", "subject": "imm: the nights email reads the window"}))
+
+    def test_a_size_step_inside_a_cluster_is_flagged_with_its_own_numbers(self):
+        ro = [{"size_step": True, "same_money_as": ["ebda2e2"], "keys": ["2b6511a"], "split": "2026-12-06",
+               "scope": "29 series", "call": "no clear change", "metric": "net", "horizon": 7,
+               "delta": {"net": -20.56, "rew": 1.76, "pnl": -22.31}, "t": {"net": -1.6}, "p": 0.141, "mde": 36.04,
+               "expect_usd_day": 25.0, "subjects": ["imm nights pilot x6 (was x4)"]},
+              {"size_step": True, "keys": ["lead"], "metric": "net", "delta": {"net": 5.0}},       # its own lead, up
+              {"size_step": True, "keys": ["down"], "metric": "net", "delta": {"net": -3.0}, "horizon": 7},
+              {"size_step": False, "same_money_as": ["x"], "keys": ["other"], "delta": {"net": -9.0}}]
+        rows = rv.size_step_rows(ro)
+        self.assertEqual([r["keys"] for r in rows], [["2b6511a"], ["down"]])
+        fl = rv.registry_flags(DAY, {"registry": {"size_steps": rows}})
+        f = fl[0]
+        self.assertEqual((f["fingerprint"], f["kind"], f["severity"]), ("registry:size-step-2b6511a-7", "strategy", "P2"))
+        self.assertEqual(f["title"], "Size step 2b6511a reads -$20.56/day net on its own readout (rewards +$1.76, "
+                                     "trading -$22.31): judge it on its own")
+        self.assertIn("expected +$25.00/day when it went live", f["evidence"][1])
+        self.assertIn("SAME MONEY as ebda2e2", f["evidence"][2])
+        self.assertEqual(fl[1]["evidence"][2], "the lead of its own readout")
+        self.assertEqual(rv.registry_flags(DAY, {}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

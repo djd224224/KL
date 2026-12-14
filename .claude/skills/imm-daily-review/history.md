@@ -4,6 +4,10 @@ Standing decisions, then dated lessons, newest last. Sessions promote durable li
 
 ## Standing decisions (Jack)
 
+- **12/14, running tests reviewed every day (Jack: "is the bot coming up with new ideas to test? and suggestions on improving the existing test? it should"),** after he asked why the cheap-side books, the nights pilot and the foot traffic trial never came up in the review.
+  - **The gap:** the review offered 20 farming ideas 11/27-12/11 (most of them night-family members) and none on 12/12-12/13, and no lever looked at the tests already running. The trial had no 1b row (its markets fell into Carbon Arc consumer), no rule raised its 12/16 end, and the 12/13 review judged the nights x6 step inside a cluster and called it "worked" while its own readout read -\$20.56/day.
+  - **Built:** the trial's 1b row; a section 0 flag 3 days before any strategy's end; a size step's own verdict (section 0 flag, the SIZE STEP row note); section 1c (each running test, and what the bot sat out on price) with findings.json `tests` / `tests_next`, put's TESTS CHECK and the email's Running tests block.
+  - Jack extended the trial to 12/31 the same day ("yes do it": c346e63).
 - **2026-11-25, built.** Jack asked for a daily skill that reviews the IMM holistically and suggests fixes in a morning email: "the goal is a self-improving system that compounds on itself over time and maximizes risk-adjusted returns with minimal involvement".
 - **Autonomy: "Plan + your yes" (11/25).** Every fix goes to Jack as an exact plan. He approves with one text ("do R-...", through sms_inbox's PLAN + YES-code flow) or in any session. No code is written before his yes, and nothing auto-applies. Autopilot for bounded knobs is NOT on; raise it only once the ledger shows a kind of suggestion verifying reliably, as its own decision.
 - **Email: "Add it at ~6:30 AM" (11/25).** The review lands before the 07:00 cluster, and the existing IMM emails keep going. From 12/09 the weekly pass proposes which of them to retire, one decision each.

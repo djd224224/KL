@@ -738,6 +738,9 @@ _BOOK_CFG_EXTRA = frozenset((
 BOOK_SINCE_MAX_DAYS = 120         # the furthest back "since launch" partitions the archive
 BOOK_FAMILY_DAYS = 30             # the families' long window
 BOOK_SCAN_DAYS = 7                # the open-scan tier's markets are read for this many days back
+# A strategy that ends within this many days after the review day is an extend-or-end decision
+# (book_flags; Jack 2026-12-14, after the foot traffic trial's 12/16 end reached no review)
+BOOK_ENDING_DAYS = 3
 TOD_BLOCKS = (("00-07", 0, 7), ("07-12", 7, 12), ("12-17", 12, 17), ("17-24", 17, 24))   # imm_ideas.BLOCKS
 
 
@@ -972,6 +975,67 @@ def cheap_book() -> Tuple[Dict[str, set], Dict[str, Tuple[Optional[float], Optio
     return by_day, spans, _ts_of(rep.get("launch")), days
 
 
+# THE FOOT TRAFFIC LONGSHOT TRIAL in 1b (Jack 2026-12-14, of the trial's +$142 in four
+# days: "why arent these brought up in the daily review?"). It had no row: its markets fell
+# into the Carbon Arc consumer family (-$105 that day), and the reviews of 12/10-12/13 never
+# named it, nor its 12/16 end. Its row holds the markets its list held at any time in the ET
+# day: the list in force at the day's start (the last write before it) and every write in
+# the day (ca_ft_trial.py appends the whole list to list_history.jsonl at each write); a
+# market that left the list falls back to its family. Its end is the live list's "stop"
+# (the lister's --until). IMM_REVIEW_CA_TRIAL=0 leaves the row out.
+CA_TRIAL_LIST = "ca_cheap_trial.json"       # in STATUS_DIR (incentive_mm CA_TRIAL_FILE)
+CA_TRIAL_STORE = "ca_trial_report.json"     # in STATUS_DIR (send_cheap_report.py --trial's store)
+
+
+def trial_book() -> dict:
+    """The trial's list over time: {"writes": [(ts, {markets})] in order (its
+    list_history.jsonl), "launch" (the first write), "until" (the live list's
+    "stop"), "now" (the markets it lists now), "series" (every series it ever
+    listed)}. Empty when it never ran."""
+    memo = _BOOK_MEMO.get("ca_trial")
+    if memo is not None:
+        return memo
+    writes = []
+    for r in _iter_jsonl(os.path.join(RUN_LOGS, "ca-ft-trial", "list_history.jsonl")):
+        ts = _ts_of(r.get("at"))
+        mk = r.get("markets")
+        if ts is not None and isinstance(mk, dict):
+            writes.append((ts, set(mk)))
+    writes.sort(key=lambda x: x[0])
+    cur = _load_json(os.path.join(STATUS_DIR, CA_TRIAL_LIST), {}) or {}
+    cur = cur if isinstance(cur, dict) else {}
+    now_mk = set(cur.get("markets") or {}) if isinstance(cur.get("markets"), dict) else set()
+    ever = set(now_mk)
+    for _ts, mk in writes:
+        ever |= mk
+    out = {"writes": writes, "launch": writes[0][0] if writes else None, "until": _ts_of(cur.get("stop")),
+           "now": now_mk, "series": {series_of(t) for t in ever}}
+    _BOOK_MEMO["ca_trial"] = out
+    return out
+
+
+def trial_markets(day: date, tb: Optional[dict] = None) -> set:
+    """The markets the trial's list held at any time in the ET day."""
+    tb = trial_book() if tb is None else tb
+    s, e = et_bounds(day)
+    start: set = set()
+    seen: set = set()
+    for ts, mk in tb.get("writes") or []:
+        if ts <= s:
+            start = mk
+        elif ts < e:
+            seen |= mk
+        else:
+            break
+    return start | seen
+
+
+def _until_words(u: float) -> str:
+    """'Dec 31 ET (01-01 05:00Z)': the last ET day before an end, and the end in UTC."""
+    last = datetime.fromtimestamp(u - 1, ET)
+    return f"{last:%b} {last.day} ET ({datetime.fromtimestamp(u, timezone.utc):%m-%d %H:%M}Z)"
+
+
 def graduate_series() -> Dict[str, float]:
     """{series: since} the open scan graduated (graduate_auto_series.json)."""
     g = _load_json(os.path.join(STATUS_DIR, "graduate_auto_series.json"), {}) or {}
@@ -1067,7 +1131,7 @@ def book_specs(day: date, status: bool = False) -> List[dict]:
                 series = set()            # past its end: no member (positions fall to their family)
         skey = "code:ASTEST_GAS_STATES" if fam == "GAS" else f"code:ASTEST_{fam}_SERIES"
         sp = {"key": key, "kind": "pilot", "label": label, "series": series if enabled else set(),
-              "events": set(), "markets": set(),
+              "events": set(), "markets": set(), "until": until,
               "launch": _first_cfg_ts(skey, lambda c, k=skey: bool(_cfg_items(c.get(k)))) if fam != "PICK" else None}
         if status:
             win = _cfg_tuple(last.get(f"code:ASTEST_{fam}_WINDOW_ET"))
@@ -1091,6 +1155,7 @@ def book_specs(day: date, status: bool = False) -> List[dict]:
     cpi_s, cpi_e = union("code:CPI_PILOT_FAMILIES"), union("code:CPI_PILOT_EVENTS")
     sp = {"key": "cpi-pilot", "kind": "pilot", "label": "Core CPI pilot",
           "series": cpi_s if cpi_on else set(), "events": cpi_e if cpi_on else set(), "markets": set(),
+          "until": until if until is not None and until < 4.0e9 else None,
           "launch": _first_cfg_ts("cpi", lambda c: bool(_cfg_items(c.get("code:CPI_PILOT_FAMILIES"))))}
     if status:
         win = _cfg_tuple(last.get("code:CPI_PILOT_BLACKOUT_ET"))
@@ -1125,6 +1190,20 @@ def book_specs(day: date, status: bool = False) -> List[dict]:
         sp["how"] = f"{len(live_now)} markets in cheap_side_books.json"
         sp["status"] = "live" if live_now else "off"
     specs.append(sp)
+    # the foot traffic longshot trial: the markets its list held in the day (trial_book);
+    # after the cheap-side book, as the bot (a cheap-side entry wins a ticker on both)
+    if os.environ.get("IMM_REVIEW_CA_TRIAL", "1") != "0":
+        tb = trial_book()
+        sp = {"key": "ca-trial", "kind": "trial", "label": "Foot traffic trial", "series": set(),
+              "events": set(), "markets": trial_markets(day, tb), "launch": tb.get("launch"),
+              "until": tb.get("until"), "own_series": set(tb.get("series") or ())}
+        if status:
+            u = tb.get("until")
+            sp["how"] = ("one 1-2c longshot rung a market on Carbon Arc foot traffic markets the bot sits out, "
+                         f"{len(tb.get('now') or ())} listed now" + (f", to {_until_words(u)}" if u else ""))
+            sp["status"] = ("ended" if u is not None and u <= s else
+                            "live" if (tb.get("now") or sp["markets"]) else "off")
+        specs.append(sp)
     # the wave lists: each registry wave, then the post-vote list's own entries
     # A listed market is its wave's from the wave's go-live (or its own
     # earliest stamp, if earlier) to its last period's stop: a relight
@@ -1539,6 +1618,55 @@ def unmapped_book_keys(day: date) -> List[dict]:
     return out
 
 
+def past_end(series: Iterable[str], until: float, at: float) -> dict:
+    """A strategy's series against its end, from Kalshi's own program list
+    (imm_program_life over reward_programs.json; nothing modelled): how many have
+    a program paying past the end or posted to start later, the latest end now
+    on record, and their last 90 days (programs, the median share of days paid,
+    the listed $/day averaged)."""
+    ser = sorted(x for x in set(series) if x)
+    if not ser:
+        return {"series": 0}
+    lives, meta = program_lives(ser, at)
+    if meta.get("error"):
+        return {"series": len(ser), "error": meta["error"]}
+    past, ends, progs, avg, shares = [], [], 0, 0.0, []
+    for x in ser:
+        lf = lives.get(x) or {}
+        now = lf.get("now") or {}
+        if _f(now.get("ends_last")) > until or lf.get("next_start"):
+            past.append(x)
+        if now.get("ends_last"):
+            ends.append(_f(now.get("ends_last")))
+        h = lf.get("history") or {}
+        if h:
+            progs += int(h.get("programs") or 0)
+            avg += _f(h.get("avg_day"))
+            shares.append(_f(h.get("share_paid")))
+    shares.sort()
+    return {"series": len(ser), "past": len(past), "past_sample": past[:5],
+            "last_end": max(ends) if ends else None, "programs_90d": progs, "avg_day": round(avg, 2),
+            "share_paid_median": shares[len(shares) // 2] if shares else None}
+
+
+def past_end_words(pe: dict, until: float) -> str:
+    """One line on whether a strategy's programs outlive its end."""
+    if not pe:
+        return "its programs past the end: not read"
+    if pe.get("error"):
+        return f"its programs past the end: unread ({pe['error']})"
+    if not pe.get("series"):
+        return "its programs past the end: no series to read"
+    sm = pe.get("share_paid_median")
+    return (f"{pe.get('past', 0)} of its {pe['series']} series have a program paying past "
+            f"{_until_words(until)} or posted to start later"
+            + (f" (e.g. {', '.join(pe.get('past_sample') or [])})" if pe.get("past_sample") else "")
+            + (f"; the latest end on record {et_str(pe['last_end'])} ET" if pe.get("last_end") else "")
+            + f"; over 90 days they ran {pe.get('programs_90d', 0)} programs"
+            + (f", paid on a median {sm:.0%} of days" if sm is not None else "")
+            + f", ${_f(pe.get('avg_day')):,.2f}/day listed on average (Kalshi's list, not our share)")
+
+
 def sec_books(day: date) -> dict:
     """Every strategy the bot ran or held on the day, then every family for the
     rest: the day, 7 days and since launch (families: 30 days), each from the
@@ -1563,7 +1691,7 @@ def sec_books(day: date) -> dict:
         active = bool(today) or wk["days"] > 0
         if sp.get("status") not in ("live", "between periods", "frozen") and not active:
             rows.append({"key": k, "label": sp["label"], "kind": sp["kind"], "status": sp.get("status"),
-                         "how": sp.get("how"), "quiet": True})
+                         "how": sp.get("how"), "until": sp.get("until"), "quiet": True})
             continue
         # since launch: from its launch (or the first archive day it holds a market), up to BOOK_SINCE_MAX_DAYS
         lo = sp.get("launch")
@@ -1577,8 +1705,23 @@ def sec_books(day: date) -> dict:
         capped = (first is not None and len(days) > BOOK_SINCE_MAX_DAYS and first == window[0]
                   and (lo_iso is None or lo_iso < window[0]))
         rows.append({"key": k, "label": sp["label"], "kind": sp["kind"], "status": sp.get("status"),
-                     "how": sp.get("how"), "day": _book_round(today), "d7": wk, "since": since,
+                     "how": sp.get("how"), "until": sp.get("until"), "day": _book_round(today), "d7": wk,
+                     "since": since,
                      "since_from": first, "also_later": also.get(k, 0), "capped": capped})
+    # a strategy that ends within BOOK_ENDING_DAYS: whether its programs pay past the end
+    s_day, e_day = et_bounds(day)
+    spk = {sp["key"]: sp for sp in specs}
+    for r in rows:
+        u = r.get("until")
+        if u is None or not s_day < u <= e_day + BOOK_ENDING_DAYS * 86400:
+            continue
+        sp = spk.get(r["key"]) or {}
+        ser = set(sp.get("series") or ()) | set(sp.get("own_series") or ()) | {
+            series_of(t) for t in sp.get("markets") or ()}
+        try:
+            r["after_end"] = past_end(ser, u, e_day)
+        except Exception as ex:              # noqa: BLE001 -- a report line, never the section
+            r["after_end"] = {"error": f"{type(ex).__name__}: {ex}"}
     frows = []
     names = set(fams)
     for d in d30:
@@ -1611,6 +1754,10 @@ def sec_books(day: date) -> dict:
     crow = cdays.get(iso) if isinstance(cdays.get(iso), dict) else None
     cheap_check = ({"rewards": round(_f(crow.get("rewards")), 2), "fill_cost": round(_f(crow.get("fill_cost")), 2),
                     "markets": crow.get("markets")} if crow else None)
+    tdays = (_load_json(os.path.join(STATUS_DIR, CA_TRIAL_STORE), {}) or {}).get("days")
+    trow = tdays.get(iso) if isinstance(tdays, dict) and isinstance(tdays.get(iso), dict) else None
+    trial_check = ({"rewards": round(_f(trow.get("rewards")), 2), "fill_cost": round(_f(trow.get("fill_cost")), 2),
+                    "markets": trow.get("markets")} if trow else None)
     live = [r for r in rows if not r.get("quiet")]
     # the nights row in parts, beside the night's own email (Jack 2026-12-08)
     for r in live:
@@ -1621,7 +1768,7 @@ def sec_books(day: date) -> dict:
                 r["split"] = {"error": f"{type(ex).__name__}: {ex}"}
     dark = [r["key"] for r in live if r.get("status") == "live" and not (r.get("day") or {}).get("markets")]
     return {"day": iso, "strategies": live, "quiet": [r for r in rows if r.get("quiet")], "families": frows,
-            "tie": tie, "time_of_day": tod, "cheap_report": cheap_check, "dark": dark,
+            "tie": tie, "time_of_day": tod, "cheap_report": cheap_check, "trial_report": trial_check, "dark": dark,
             "unmapped": unmapped_book_keys(day), "windows": {"d7_from": d7[0] if d7 else None,
                                                              "d30_from": d30[0] if d30 else None},
             "basis": {"rew": "MODELLED (bot estimator, pre-floor)", "pnl": "MEASURED (MTM at last trade)"}}
@@ -1653,6 +1800,31 @@ def book_flags(day: date, ev: dict) -> List[dict]:
                          "like an AS family switch, a pilot's key, an end date or a quote window that it does not "
                          "know may be a strategy the email folds into its family unseen. Map it there: to a "
                          "strategy row, or to why it is not one.", [f"{u['key']} = {u.get('value')}"]))
+    # a strategy ending within BOOK_ENDING_DAYS (Jack 2026-12-14: the foot traffic trial ran +$142
+    # in four days and its 12/16 end reached no review): extend it, change it or let it end
+    s_day, e_day = et_bounds(day)
+    for r in (bk.get("strategies") or []) + (bk.get("quiet") or []):
+        u = r.get("until")
+        if u is None or r.get("status") == "off" or not s_day < u <= e_day + BOOK_ENDING_DAYS * 86400:
+            continue
+        left = (u - e_day) / 86400.0
+        si, w = r.get("since") or {}, r.get("d7") or {}
+        rec = (f"since {r['since_from']}: net {usd(si.get('net'))} = rewards {usd(si.get('rew'))} MODELLED and "
+               f"trading {usd(si.get('pnl'))} MEASURED over {si.get('days', 0)} days; last 7 days "
+               f"{usd(w.get('net'))} ({w.get('days', 0)}d)" if r.get("since_from") else
+               "no record yet (no market of it in the day archive)")
+        out.append(_flag(f"book:ending-{_slug(r['key'])}-{datetime.fromtimestamp(u, timezone.utc):%Y%m%d}",
+                         "strategy", "P2",
+                         f"{r['label']} ends {_until_words(u)}"
+                         + (f", {left:.1f} days after the review day" if left > 0 else ", inside the review day")
+                         + ": extend it, change it or let it end",
+                         "A test that ends within 3 days is a decision for Jack before it ends, never after (Jack "
+                         "2026-12-14, after the foot traffic trial's 12/16 end reached no review): give its record, "
+                         "say whether its programs pay past the end, and make one call with its reason (extend "
+                         "and to when, change what and why, or let it end), as a finding with a plan when it "
+                         "changes anything. Its tasks, list and tests carry the end too: name them in the plan.",
+                         [rec, past_end_words(r.get("after_end") or {}, u),
+                          f"{r['label']}: {r.get('how') or ''}"]))
     labels = {r["key"]: r for r in bk.get("strategies") or []}
     for k in bk.get("dark") or []:
         r = labels.get(k) or {}
@@ -1750,10 +1922,185 @@ def _ev_books(ev: dict, a) -> None:
           f"{cr.get('markets')} markets, fill cost {usd(cr.get('fill_cost'), False)}"
           + (f"; the row above holds {usd(rd.get('rew'))} over {rd.get('markets', 0)} markets with a row (the "
              "archive counts all of a market's quoting, the report the book's own orders)." if row else "."))
+    tr = bk.get("trial_report")
+    if tr:
+        row = next((r for r in bk.get("strategies") or [] if r["key"] == "ca-trial"), None)
+        rd = (row or {}).get("day") or {}
+        a(f"\nCross-check: the foot traffic trial's own email reads rewards {usd(tr.get('rewards'))} over "
+          f"{tr.get('markets')} markets, fill cost {usd(tr.get('fill_cost'), False)}"
+          + (f"; the row above holds {usd(rd.get('rew'))} over {rd.get('markets', 0)} markets with a row." if row
+             else "."))
+    s_day, e_day = et_bounds(date.fromisoformat(bk["day"])) if bk.get("day") else (0.0, 0.0)
+    for r in (bk.get("strategies") or []) + (bk.get("quiet") or []):
+        u = r.get("until")
+        if u is not None and r.get("status") != "off" and s_day < u <= e_day + BOOK_ENDING_DAYS * 86400:
+            a(f"\n**{r['label']} ends {_until_words(u)}** (a flag in section 0): "
+              + past_end_words(r.get("after_end") or {}, u) + ".")
     um = bk.get("unmapped") or []
     a("\nStrategy-shaped config keys the table does not map: "
       + ("none." if not um else "; ".join(f"`{u['key']}` = {u.get('value')}" for u in um)
          + " (each a flag in section 0)."))
+
+
+# ---------------------------------------------------------------------------
+# 1c. Running tests: improve, extend or end, and what to test next
+# ---------------------------------------------------------------------------
+# Jack 2026-12-14: "is the bot coming up with new ideas to test? and suggestions on
+# improving the existing test? it should". The review offered 20 farming ideas from 11/27
+# to 12/11 (most of them night-family members) and none on 12/12-12/13, and no lever ever
+# looked at the tests already running: the nights pilot stepped x4 -> x6 on 12/06 and its
+# margin fell from +$28.73/day to +$6.73/day with no suggestion; the foot traffic trial ran
+# +$142 in four days and nothing proposed extending it, or trying its mechanism elsewhere.
+# This section gives each running test (1b's pilots, trials and books) its record in one
+# row, its end and its stop rule, and the pools the bot sat out on price in the day (the
+# trial's mechanism, a 1-2c rung, fits there): the facts behind findings.json "tests", the
+# review's one call a test a day, and "tests_next", the new test it offers or why none.
+# IMM_REVIEW_TESTS=0 turns the section off.
+TEST_KINDS = ("pilot", "trial", "book")
+TEST_STOP_RULES = {
+    "nights": "the family's $100/day loss halt; a member ends on any night worse than -$15",
+    "ca-trial": "no trial rung rests once its markets hold $300 at cost (IMM_CA_TRIAL_STOP_USD)",
+    "cheap": "the $100 stop: a side holding $100 stops and unwinds at breakeven or better",
+    "cpi-pilot": "out on release days in its blackout window"}
+SAT_OUT_TOP = 12                  # the sat-out-on-price series listed
+
+
+def sat_out_on_price(day: date) -> dict:
+    """What the bot sat out on price in the ET day while a program paid: the
+    selection snapshot's extreme_mid rows (the mid outside the bot's 5-90c
+    band), each market at its latest such row of the day whose program had not
+    ended, by series: markets, the listed pool $/day (the program's own $/day,
+    not our share), how many sit long (mid 50c+, a NO rung is the cheap side)
+    and how many already rest a cheap-side or trial rung."""
+    s, e = et_bounds(day)
+    last: Dict[str, dict] = {}
+    pat = b'"extreme_mid"'
+    files = 0
+    for u in utc_dates(day):
+        p = imm_logfiles.resolve(os.path.join(STATUS_DIR, f"selection_snapshot_{u}.jsonl"))
+        try:
+            fh = imm_logfiles.open_bin(p)
+        except OSError:
+            continue
+        files += 1
+        with fh:
+            for line in fh:
+                if pat not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                t = r.get("ticker")
+                ts = _ts_of(r.get("ts"))
+                if r.get("decision") != "extreme_mid" or not t or ts is None or not s <= ts < e:
+                    continue
+                pe = _ts_of(r.get("program_end"))
+                if (pe is not None and pe <= ts) or _f(r.get("dollars_per_day")) <= 0:
+                    continue
+                if t not in last or ts >= last[t]["_ts"]:
+                    last[t] = {"_ts": ts, "series": r.get("series") or series_of(t),
+                               "pool": _f(r.get("dollars_per_day")), "mid": _f(r.get("mid_cents"), 50.0)}
+    if not files:
+        return {"error": "no selection snapshot for the day"}
+    books = _load_json(os.path.join(STATUS_DIR, "cheap_side_books.json"), {}) or {}
+    covered = set((books.get("markets") or {}) if isinstance(books, dict) else {}) | set(trial_book().get("now") or ())
+    by: Dict[str, dict] = {}
+    for t, r in last.items():
+        b = by.setdefault(r["series"], {"series": r["series"], "family": family_of(r["series"])[0], "markets": 0,
+                                        "pool": 0.0, "long": 0, "covered": 0, "pool_covered": 0.0})
+        b["markets"] += 1
+        b["pool"] += r["pool"]
+        b["long"] += 1 if r["mid"] >= 50 else 0
+        if t in covered:
+            b["covered"] += 1
+            b["pool_covered"] += r["pool"]
+    rows = sorted(by.values(), key=lambda b: -(b["pool"] - b["pool_covered"]))
+    for b in rows:
+        b["pool"], b["pool_covered"] = round(b["pool"], 2), round(b["pool_covered"], 2)
+    tot = sum(b["pool"] for b in rows)
+    cov = sum(b["pool_covered"] for b in rows)
+    return {"markets": len(last), "n_series": len(rows), "pool": round(tot, 2), "pool_covered": round(cov, 2),
+            "covered": sum(b["covered"] for b in rows), "series": rows[:SAT_OUT_TOP]}
+
+
+def sec_tests(day: date, ev: dict) -> dict:
+    """1c: each running test's record, end and stop rule (from section 1b), and
+    what the bot sat out on price (sat_out_on_price)."""
+    bk = ev.get("books") or {}
+    if bk.get("error"):
+        return {"error": f"section 1b failed: {bk['error']}"}
+    s_day, e_day = et_bounds(day)
+    rows = []
+    for r in bk.get("strategies") or []:
+        if r.get("kind") not in TEST_KINDS:
+            continue
+        si, w, d = r.get("since") or {}, r.get("d7") or {}, r.get("day") or {}
+        nd, n7 = int(si.get("days") or 0), int(w.get("days") or 0)
+        u = r.get("until")
+        rows.append({"key": r["key"], "label": r["label"], "kind": r["kind"], "status": r.get("status"),
+                     "how": r.get("how"), "until": u,
+                     "days_left": round((u - e_day) / 86400.0, 1) if u is not None and u > s_day else None,
+                     "since_from": r.get("since_from"),
+                     "day": {k: d.get(k) for k in ("net", "rew", "pnl", "markets")},
+                     "d7": {k: w.get(k) for k in ("net", "rew", "pnl", "days")},
+                     "since": {k: si.get(k) for k in ("net", "rew", "pnl", "days")},
+                     "per_day_7": round(_f(w.get("net")) / n7, 2) if n7 else None,
+                     "per_day_before": (round((_f(si.get("net")) - _f(w.get("net"))) / (nd - n7), 2)
+                                        if nd > n7 and n7 else None),
+                     "stop_rule": TEST_STOP_RULES.get(r["key"], "")})
+    try:
+        sat = sat_out_on_price(day)
+    except Exception as ex:                  # noqa: BLE001 -- a report line, never the section
+        sat = {"error": f"{type(ex).__name__}: {ex}"}
+    return {"tests": rows, "sat_out": sat}
+
+
+def _ev_tests(ev: dict, a) -> None:
+    te = ev.get("tests")
+    if te is None:
+        return
+    a("\n## 1c. Running tests: improve, extend or end, and what to test next")
+    if te.get("error"):
+        a(f"FAILED: {te['error']} -- a finding of kind review.")
+        return
+    a("Jack 2026-12-14: \"is the bot coming up with new ideas to test? and suggestions on improving the existing "
+      "test? it should\". Every test below gets ONE call in findings.json `tests` (keep / extend / widen / narrow / "
+      "size-up / size-down / change / end, with the suggestion and its numbers); a call that changes anything is "
+      "also an idea with a plan, its fingerprint in the call. And `tests_next` names the new test offered today "
+      "(an idea's fingerprint) or says, lever by lever, why none. Rewards MODELLED, trading MEASURED.")
+    a("")
+    a("| Test | Status | Ends | Since launch | Per day: last 7 / before | Today | Stop rule |")
+    a("|---|---|---|---:|---:|---:|---|")
+    for r in te.get("tests") or []:
+        si, d = r.get("since") or {}, r.get("day") or {}
+        ends = (_until_words(r["until"]) + (f", {r['days_left']:.1f}d left" if r.get("days_left") is not None else "")
+                if r.get("until") else "no end")
+        since = (f"{usd(si.get('net'))} over {si.get('days', 0)}d since {r['since_from'][5:]} (rewards "
+                 f"{usd(si.get('rew'))}, trading {usd(si.get('pnl'))})" if r.get("since_from") else "n/a")
+        pd = (f"{usd(r.get('per_day_7'))} / {usd(r.get('per_day_before')) if r.get('per_day_before') is not None else 'n/a'}"
+              if r.get("per_day_7") is not None else "n/a")
+        a(f"| {r['label']} | {r.get('status') or '?'} | {ends} | {since} | {pd} | {usd(d.get('net'))} | "
+          f"{_cell(r.get('stop_rule') or '', 70)} |")
+    if not te.get("tests"):
+        a("| none running | | | | | | |")
+    so = te.get("sat_out") or {}
+    a("\n### Sat out on price while a program paid (where a 1-2c rung could be the next test)")
+    if so.get("error"):
+        a(f"FAILED: {so['error']}")
+        return
+    a(f"The selection snapshot's extreme_mid rows (the mid outside the bot's 5-90c band): {so.get('markets', 0)} "
+      f"markets in {so.get('n_series', 0)} series on {usd(so.get('pool'), False)}/day of listed pool (each "
+      f"program's own $/day, an upper bound: not our share), {so.get('covered', 0)} of them already resting a "
+      f"cheap-side or trial rung ({usd(so.get('pool_covered'), False)}/day). The foot traffic trial's own record "
+      "(its row above) is the measured realisation to scale these by; a series a live feed settles, a one-person "
+      "decision or a near-term resolution needs the farming checks of step 5b first.")
+    a("")
+    a("| Series | Family | Markets | Pool $/day listed | Long (a NO rung) | With a rung |")
+    a("|---|---|---:|---:|---:|---:|")
+    for b in so.get("series") or []:
+        a(f"| {b['series']} | {b['family']} | {b['markets']} | {usd(b['pool'], False)} | {b['long']} | "
+          f"{b['covered']} ({usd(b['pool_covered'], False)}) |")
 
 
 # ---------------------------------------------------------------------------
@@ -7695,6 +8042,72 @@ def _recent_series(day: date, days: int = 30) -> List[str]:
 
 _CALLED = ("better", "worse", "up", "down")
 
+# A SIZE STEP is judged on its own readout, never inside its cluster (Jack 2026-12-14). A
+# cluster's call comes from its lead, the strongest call; a size step inside it asks another
+# question: did more size on the same markets pay? The 12/13 review judged the nights x4 -> x6
+# step (2b6511a) inside the night family's opening (ebda2e2 and its env line, the Bond add)
+# and called the cluster "worked" on the new members' rewards. The step's own readout was
+# -$20.56/day net (rewards +$1.76 against the +$15-25 it expected, trading -$22.31; t -1.6):
+# no clear change, read as a success. A size step: an env key with SIZE or _MULT in its name,
+# or a commit whose subject, body or expectation names a *SIZE_MULT knob, a KNOB_MULT= value or
+# an "xA to xB" step. Section 0 flags one that is SAME MONEY as another, or reads below zero.
+SIZE_STEP_RX = re.compile(r"\b[A-Z0-9_]*SIZE_MULT\b|\b[A-Z0-9_]+_MULT\s*=|\bx\d+(?:\.\d+)?\s*(?:->|to)\s*x\d+(?:\.\d+)?\b")
+
+
+def is_size_step(it: dict) -> bool:
+    """A registry change that steps a size multiple (SIZE_STEP_RX)."""
+    key = str(it.get("key") or "")
+    if key.startswith("env:"):
+        name = key[4:].split("@", 1)[0].upper()
+        if "SIZE" in name or name.endswith("_MULT") or "_MULT_" in name:
+            return True
+    text = " ".join(str(it.get(k) or "") for k in ("subject", "body", "expect"))
+    return bool(SIZE_STEP_RX.search(text))
+
+
+def size_step_rows(readouts: List[dict]) -> List[dict]:
+    """The size steps read out today that need their own verdict: SAME MONEY as
+    another readout (judged inside a cluster), or below zero on their own."""
+    out = []
+    for r in readouts:
+        if not r.get("size_step"):
+            continue
+        m = r.get("metric") or "net"
+        d = r.get("delta") or {}
+        if not (r.get("same_money_as") or _f(d.get("net", d.get(m))) < 0):
+            continue
+        out.append({"keys": r.get("keys") or [], "split": str(r.get("split") or ""), "scope": r.get("scope"),
+                    "call": r.get("call"), "net": d.get("net"), "rew": d.get("rew"), "pnl": d.get("pnl"),
+                    "t": (r.get("t") or {}).get("net"), "p": r.get("p"), "mde": r.get("mde"),
+                    "expect_usd_day": r.get("expect_usd_day"), "same_money_as": r.get("same_money_as") or [],
+                    "horizon": r.get("horizon"), "subject": ((r.get("subjects") or [""])[0])})
+    return out
+
+
+def registry_flags(day: date, ev: dict) -> List[dict]:
+    """Section 0's rule on section 12: a size step read out today that needs its
+    own verdict (size_step_rows) -- P2, strategy."""
+    rg = ev.get("registry") or {}
+    out = []
+    for x in rg.get("size_steps") or []:
+        k = (x.get("keys") or ["?"])[0]
+        exp = x.get("expect_usd_day")
+        out.append(_flag(f"registry:size-step-{_slug(k)}-{x.get('horizon') or 7}", "strategy", "P2",
+                         f"Size step {k} reads {usd(x.get('net'))}/day net on its own readout "
+                         f"(rewards {usd(x.get('rew'))}, trading {usd(x.get('pnl'))}): judge it on its own",
+                         "A size step gets its own verdict from its own readout, never its cluster's (Jack "
+                         "2026-12-14): did more size on the same markets pay? The 12/13 review called the nights "
+                         "x6 step 'worked' inside the night family's opening while its own readout read "
+                         "-$20.56/day. Give it its own `changes` entry; a step that did not pay is a size-down "
+                         "or hold finding, never a reason for the next step up.",
+                         [f"{', '.join(x.get('keys') or [])} live {x.get('split')}: {_cell(x.get('subject'), 90)}",
+                          f"own readout: net {usd(x.get('net'))}/day (t {_fmt(x.get('t'))}; p {_fmt(x.get('p'), 3)}; "
+                          f"can see +/-{usd(x.get('mde'), False)}), call {x.get('call')}"
+                          + (f"; expected {usd(exp)}/day when it went live" if exp is not None else ""),
+                          ("SAME MONEY as " + ", ".join(x["same_money_as"]) + ": the cluster's call is its lead's, "
+                           "not this step's") if x.get("same_money_as") else "the lead of its own readout"]))
+    return out
+
 
 def registry_clusters(readouts: List[dict]) -> None:
     """Readouts that measure the same money -- live the same ET day on
@@ -7844,6 +8257,10 @@ def sec_registry(day: date, now: Optional[float] = None) -> dict:
         later = [c for c in cf if c["side"] == "after"]
         exp_days = [st[k].get("expect_day") for k in g["keys"] if st[k].get("expect")]
         r["_fp"] = footprint(g["scope"])
+        exps = [_f(st[k].get("expect_usd_day")) for k in g["keys"]
+                if isinstance(st[k].get("expect_usd_day"), (int, float))]
+        r.update(size_step=any(is_size_step(st[k]) for k in g["keys"]),
+                 expect_usd_day=max(exps, key=abs) if exps else None)
         r.update(keys=g["keys"], group=gk, confounds=cf, book_changes_in_windows=nb,
                  clean_days=((date.fromisoformat(later[0]["split"]) - g["split"]).days - 1) if later else g["horizon"],
                  ids=sorted({i for k in g["keys"] for i in st[k].get("ids") or []}),
@@ -7870,6 +8287,7 @@ def sec_registry(day: date, now: Optional[float] = None) -> dict:
         registry_append({"op": "readout", "keys": r["keys"], "group": r["group"], "horizon": r["horizon"],
                          "day": iso, "result": r})
         r["subjects"] = [st[k].get("subject") or "" for k in r["keys"]][:6]
+    size_steps = size_step_rows(readouts)
     rank = {"worse": 0, "new, worse": 0, "better": 1, "new, better": 1, "down": 2, "up": 2}
     # called first (worse, then better); then the most suggestive by p, a big
     # delta at p 0.9 being noise; whole-book last
@@ -7915,7 +8333,7 @@ def sec_registry(day: date, now: Optional[float] = None) -> dict:
         nxt[(_split_day(live[k]) + timedelta(days=_horizon(live[k]))).isoformat()] += 1
     return {"sync": sync, "board": registry_board(registry_state()),
             "went_live": went_rows[:40], "n_went_live": len(went_rows), "went_live_other": went_other[:20],
-            "readouts": readouts[:REGISTRY_SHOW], "n_readouts": len(readouts),
+            "readouts": readouts[:REGISTRY_SHOW], "n_readouts": len(readouts), "size_steps": size_steps,
             # one call per cluster: a readout of the same money as another is listed, not counted
             "readout_calls": dict(Counter(r["call"] for r in readouts if not r.get("same_money_as"))),
             "n_merged": sum(1 for r in readouts if r.get("same_money_as")),
@@ -9971,6 +10389,7 @@ def sec_flags(day: date, ev: dict) -> dict:
     flags += memory_incident_flags(day, memory_notes(day))
     flags += code_flags(sy.get("git") or {})
     flags += book_flags(day, ev)           # section 1b: the tie-out, unmapped strategy keys, dark strategies
+    flags += registry_flags(day, ev)       # section 12: a size step judged inside a cluster, or below zero
     flags += limits_audit_flags(day, ev.get("limits_audit") or {}, sy.get("tasks") or {})   # 6b
     flags += risk_daemon_flags(day, ev.get("risk_daemon") or {}, sy.get("tasks") or {})     # 6e
     flags += payout_floor_flags(day, ev.get("payout_floor") or {}, sy.get("tasks") or {})   # 6f
@@ -12383,6 +12802,10 @@ def collect(day: date, bootstrap_days: int = 14, only: Optional[List[str]] = Non
     # hourly moat (its time is not this section's); IMM_REVIEW_BOOKS=0 turns it off
     if want("books") and os.environ.get("IMM_REVIEW_BOOKS", "1") != "0":
         ev["books"] = _section("books", sec_books, day)
+    # 1c. every running test and what to test next (Jack 2026-12-14: "is the bot coming up with new
+    # ideas to test? and suggestions on improving the existing test? it should"); after 1b, which it reads
+    if want("tests") and os.environ.get("IMM_REVIEW_TESTS", "1") != "0":
+        ev["tests"] = _section("tests", sec_tests, day, ev)
     if want("moat"):          # before the counterfactual: it nets estimates with the priors
         ev["moat"] = _section("moat", sec_moat, day)
     if want("counterfactual"):
@@ -13305,6 +13728,7 @@ EV_SECTIONS = (
     ("0b. North star", _ev_northstar),
     ("1. Scorecard", _ev_scorecard),
     ("1b. Every strategy", _ev_books),
+    ("1c. Running tests", _ev_tests),
     ("2. Attribution", _ev_attribution),
     ("2b. Concentration", _ev_concentration),
     ("3. Adverse selection", _ev_adverse),
@@ -14225,7 +14649,11 @@ def render_registry(rg: dict, a) -> None:
               f"{', '.join(r.get('series_sample') or [])[:80]}): {subj}{f' (+{more} more)' if more > 0 else ''}")
             extra = []
             if r.get("same_money_as"):
-                extra.append("SAME MONEY as " + ", ".join(r["same_money_as"]) + " (counted there; judge them together)")
+                extra.append("SAME MONEY as " + ", ".join(r["same_money_as"])
+                             + (" (counted there for the totals; a SIZE STEP: its verdict is its own, from this "
+                                "row)" if r.get("size_step") else " (counted there; judge them together)"))
+            elif r.get("size_step"):
+                extra.append("SIZE STEP: judge it on this row's own numbers")
             if r.get("ids"):
                 extra.append("ledger " + ", ".join(r["ids"]))
             if r.get("expect"):
@@ -14705,6 +15133,43 @@ def plan_checks(obj: dict) -> List[dict]:
     return out
 
 
+TEST_CALLS = ("keep", "extend", "widen", "narrow", "size-up", "size-down", "change", "end")
+
+
+def tests_checks(day: date, obj: dict) -> List[dict]:
+    """findings.json "tests" against evidence section 1c (Jack 2026-12-14: "is the bot coming
+    up with new ideas to test? and suggestions on improving the existing test? it should"):
+    every running test has one call from TEST_CALLS with a reason, and "tests_next" names the
+    new test offered today (an idea's fingerprint in "ideas") or why none. No section 1c in
+    the day's evidence: nothing to check."""
+    ev = _load_json(os.path.join(REVIEW_DIR, day.isoformat(), "evidence.json"), {}) or {}
+    te = ev.get("tests") if isinstance(ev, dict) else None
+    if not isinstance(te, dict) or te.get("error"):
+        return []
+    calls = {}
+    for c in (obj or {}).get("tests") or []:
+        if isinstance(c, dict) and c.get("key"):
+            calls[str(c["key"])] = c
+    out = []
+    for r in te.get("tests") or []:
+        c = calls.get(r["key"])
+        if c is None:
+            out.append({"id": f"tests:{r['key']}", "msg": f"{r['label']} has no call in findings.json tests: one of "
+                        f"{', '.join(TEST_CALLS)}, with the suggestion and its numbers"})
+        elif str(c.get("call") or "").lower() not in TEST_CALLS or not str(c.get("why") or "").strip():
+            out.append({"id": f"tests:{r['key']}", "msg": f"{r['label']}'s call needs one of {', '.join(TEST_CALLS)} "
+                        "and a why"})
+        elif str(c.get("call")).lower() not in ("keep", "end") and not c.get("idea"):
+            out.append({"id": f"tests:{r['key']}", "msg": f"{r['label']}'s call '{c.get('call')}' changes it: file "
+                        "the change as an idea with a plan and put its fingerprint in the call's idea"})
+    nxt = (obj or {}).get("tests_next")
+    ideas = {_slug(str(i.get("fingerprint") or "")) for i in (obj or {}).get("ideas") or [] if isinstance(i, dict)}
+    if not (isinstance(nxt, dict) and (nxt.get("why_none") or _slug(str(nxt.get("idea") or "")) in ideas - {""})):
+        out.append({"id": "tests:next", "msg": "tests_next needs the new test offered today ({\"idea\": <an idea's "
+                    "fingerprint in ideas>}) or {\"why_none\": lever by lever}"})
+    return out
+
+
 def plan_check_lines(day: date, name: str) -> List[str]:
     """What `put` prints after writing `name`, and `plancheck` for the day:
     one line a check. findings.json's are also kept in DIR/plan_checks.json,
@@ -14716,6 +15181,7 @@ def plan_check_lines(day: date, name: str) -> List[str]:
         checks = plan_checks(obj)
         _write_json(os.path.join(d, "plan_checks.json"), {"checks": checks})
         lines = [f"PLAN CHECK {c['fingerprint']} [{c['id']}]: {c['msg']}" for c in checks]
+        lines += [f"TESTS CHECK [{c['id']}]: {c['msg']}" for c in tests_checks(day, obj)]
     elif name == "review.md":
         try:
             with open(os.path.join(d, "review.md"), encoding="utf-8") as fh:

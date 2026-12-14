@@ -298,5 +298,46 @@ class NorthstarPoolLineTests(unittest.TestCase):
         self.assertNotIn("reward pool", page)
 
 
+class RunningTestsBlockTests(unittest.TestCase):
+    """The email's Running tests block (Jack 2026-12-14: "suggestions on improving the existing
+    test? it should"): every test with the review's call, NO CALL in red where there is none,
+    then the new test offered or why none."""
+
+    def ctx(self, findings):
+        tests = [{"key": "ca-trial", "label": "Foot traffic trial", "status": "live",
+                  "until": rv._ts_of("2027-01-01T05:00:00Z"), "since_from": "2026-12-10",
+                  "since": {"net": 143.1, "rew": 143.2, "pnl": -0.1, "days": 4}, "per_day_7": 35.77,
+                  "per_day_before": None},
+                 {"key": "nights", "label": "Nights pilot", "status": "live", "until": None,
+                  "since_from": "2026-11-27", "since": {"net": 331.46, "rew": 471.12, "pnl": -139.66, "days": 17},
+                  "per_day_7": 6.73, "per_day_before": 28.44}]
+        return {"ev": {"tests": {"tests": tests}}, "findings": findings,
+                "ideas": [{"fp": "ft-next-door", "id": "R-261215-04"}]}
+
+    def test_calls_missing_calls_and_the_next_test(self):
+        c = self.ctx({"tests": [{"key": "ca-trial", "call": "keep", "why": "pays; programs relist weekly",
+                                 "suggestion": "watch the crowding at 2c"}],
+                      "tests_next": {"idea": "ft-next-door"}})
+        h = sr.render_tests(c)
+        self.assertIn("Running tests", h)
+        self.assertIn("Foot traffic trial", h)
+        self.assertIn("ends Dec 31 ET (01-01 05:00Z)", h)
+        self.assertIn("+$143 over 4 days since 12-10", h)
+        self.assertIn("<b>KEEP:</b>", h)
+        self.assertIn("NO CALL by the review", h)                   # the nights pilot has none
+        self.assertIn("last 7 days +$7/day against +$28/day before", h)
+        self.assertIn("New test offered today: idea <b>R-261215-04</b>", h)
+        t = "\n".join(sr.tests_text(c))
+        self.assertIn("RUNNING TESTS (2)", t)
+        self.assertIn("   NO CALL by the review", t)
+        self.assertIn("New test offered today: idea R-261215-04", t)
+        h = sr.render_tests(self.ctx({"tests_next": {"why_none": "nothing cleared the bar"}}))
+        self.assertIn("No new test today: nothing cleared the bar", h)
+        h = sr.render_tests(self.ctx({}))
+        self.assertIn("The review offered no new test and did not say why.", h)
+        self.assertEqual(sr.render_tests({"ev": {}, "findings": {}}), "")
+        self.assertEqual(sr.tests_text({"ev": {}, "findings": {}}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

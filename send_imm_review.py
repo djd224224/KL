@@ -1417,6 +1417,86 @@ def render_ideas(ctx: dict) -> str:
     return "".join(P)
 
 
+def tests_view(ctx: dict) -> Tuple[List[dict], dict, Optional[str]]:
+    """The running tests (evidence section 1c) beside the review's call on each
+    (findings.json "tests"), and the new test it offers ("tests_next": the idea's
+    ledger id, or why none): (rows, next, the next idea's id or None)."""
+    te = (ctx.get("ev") or {}).get("tests") or {}
+    f = ctx.get("findings") or {}
+    calls = {str(c.get("key")): c for c in f.get("tests") or [] if isinstance(c, dict) and c.get("key")}
+    nxt = f.get("tests_next") if isinstance(f.get("tests_next"), dict) else {}
+    ids = {r["fp"]: r["id"] for r in ctx.get("ideas") or [] if r.get("fp")}
+    rows = []
+    for r in te.get("tests") or []:
+        si = r.get("since") or {}
+        rec = (f"{money(si.get('net'))} over {si.get('days', 0)} days since {str(r.get('since_from') or '')[5:]} "
+               f"(rewards {money(si.get('rew'))} modelled, trading {money(si.get('pnl'))} measured)"
+               if r.get("since_from") else "no record yet")
+        if r.get("per_day_7") is not None:
+            rec += f"; last 7 days {money(r['per_day_7'])}/day" + (
+                f" against {money(r['per_day_before'])}/day before" if r.get("per_day_before") is not None else "")
+        c = calls.get(r["key"])
+        idea = rv._slug(str((c or {}).get("idea") or ""))
+        rows.append({"label": r["label"], "status": r.get("status") or "?",
+                     "ends": rv._until_words(r["until"]) if r.get("until") else "no end date",
+                     "record": rec, "call": str((c or {}).get("call") or "").upper(),
+                     "why": str((c or {}).get("why") or ""), "suggestion": str((c or {}).get("suggestion") or ""),
+                     "idea_id": ids.get(idea) or (idea or None), "missing": c is None})
+    nid = ids.get(rv._slug(str(nxt.get("idea") or ""))) or (nxt.get("idea") or None)
+    return rows, nxt, nid
+
+
+def render_tests(ctx: dict) -> str:
+    """Every running test with the review's call on it, then the new test it
+    offers (evidence section 1c; Jack 2026-12-14: "is the bot coming up with new
+    ideas to test? and suggestions on improving the existing test? it should").
+    A running test with no call reads NO CALL in red, as a flag not raised does."""
+    rows, nxt, nid = tests_view(ctx)
+    if not rows and not nxt:
+        return ""
+    P = [_h2("Running tests", len(rows))]
+    for r in rows:
+        inner = [f'<div style="font-size:15px;font-weight:700;margin-bottom:4px">{esc(r["label"])} '
+                 f'<span style="font-weight:400;color:{MUTED}">({esc(r["status"])}; ends {esc(r["ends"])})</span>'
+                 f'</div><div style="margin-bottom:6px;font-size:13px">{esc(r["record"])}</div>']
+        if r["missing"]:
+            inner.append(f'<b style="color:{RED}">NO CALL by the review</b>')
+        else:
+            inner.append(f'<div><b>{esc(r["call"])}:</b> {inline(r["why"])}</div>')
+            if r["suggestion"]:
+                inner.append(f'<div style="margin-top:4px"><b>Suggestion:</b> {inline(r["suggestion"])}</div>')
+            if r["idea_id"]:
+                inner.append(f'<div style="font-size:14px;color:{BLUE};margin-top:6px">Its plan: idea '
+                             f'<b style="white-space:nowrap">{esc(r["idea_id"])}</b> under Farming ideas</div>')
+        P.append(_card("".join(inner), RED if r["missing"] else BLUE))
+    if nid:
+        P.append(f'<div style="margin:0 0 8px;font-size:13px">New test offered today: idea <b>{esc(nid)}</b> '
+                 'under Farming ideas.</div>')
+    elif nxt.get("why_none"):
+        P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{MUTED}">No new test today: '
+                 f'{inline(str(nxt["why_none"]))}</div>')
+    else:
+        P.append(f'<div style="margin:0 0 8px;font-size:13px;color:{RED}"><b>The review offered no new test and '
+                 'did not say why.</b></div>')
+    return "".join(P)
+
+
+def tests_text(ctx: dict) -> List[str]:
+    rows, nxt, nid = tests_view(ctx)
+    if not rows and not nxt:
+        return []
+    L = ["", f"RUNNING TESTS ({len(rows)})"]
+    for r in rows:
+        L.append(f"- {r['label']} ({r['status']}; ends {r['ends']}): {r['record']}")
+        L.append("   NO CALL by the review" if r["missing"] else f"   {r['call']}: {r['why']}"
+                 + (f" Suggestion: {r['suggestion']}" if r["suggestion"] else "")
+                 + (f" (idea {r['idea_id']})" if r["idea_id"] else ""))
+    L.append(f"New test offered today: idea {nid}" if nid else
+             f"No new test today: {nxt['why_none']}" if nxt.get("why_none") else
+             "The review offered no new test and did not say why.")
+    return L
+
+
 def _cheap_day(iso) -> str:
     """'Nov 7, 2028' from an ISO time; '?' when it does not parse."""
     try:
@@ -2020,6 +2100,9 @@ def render_html(ctx: dict, fallback_reason: str = "") -> str:
         # 2. every strategy, then every family, then the hours (evidence section 1b; Jack
         # 2026-11-29: "it should ideally capture the entire IMM bot")
         a(render_books(ctx))
+        # 2a. every running test and the review's call on it, then the new test it offers
+        # (evidence section 1c; Jack 2026-12-14: "suggestions on improving the existing test")
+        a(render_tests(ctx))
         # 2a. farming ideas from the data (evidence section 15, the skill's step 5b)
         a(render_ideas(ctx))
         # 2b. every bot change, read out at 7 days (evidence section 12)
@@ -2188,6 +2271,7 @@ def render_text(ctx: dict, fallback_reason: str = "") -> str:
                 L.append(f"- {r['title']} (live {_short_day(r['split'])}): net {money(r['before'])} -> "
                          f"{money(r['after'])}/day ({money(d.get('net'))}) [{r['call']}]"
                          + (f" review: {r['verdict']}" + (f" - {r['note']}" if r["note"] else "") if r["verdict"] else ""))
+        L += tests_text(ctx)
         ideas = ctx.get("ideas") or []
         L += ["", f"FARMING IDEAS ({len(ideas)})"]
         if ideas_line(ctx["ev"]):
