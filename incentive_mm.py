@@ -35082,8 +35082,28 @@ FALLBACK_STOOD_DOWN_SRC = "unknown:its ticker-date fallback, unverified past one
 # events and more than FALLBACK_BREAKER_SHARE of all of them read
 # uncorroborated is a data fault: the next refresh stands none down (the
 # ticker dates rule, as before P6) and says so, until the share falls back.
+# WHAT IT COUNTS (review R-261211-01; Jack 2026-12-13: "R-261211-01 do it"):
+# an event counts as uncorroborated only when the stand-down would act on it --
+# its cutoff is still the bare ticker date after the series rules, and it is in
+# no window Jack set by hand (gate() is where those meet). It counted every
+# ticker-dated event before the series rules, so on 12/11 21:01Z the Zillow
+# build's 85 home-value events (KXSDHOME-31DEC26: ticker date 12/31, Kalshi's
+# expiration 1/20, 20 days out; their own rule, "Zillow's stop after the 3rd",
+# dates them) tripped it at 97 of 329, and for 32 hours the stand-down was off
+# for the 3 events it would have acted on (KXTXINCOMETAX-30JAN01,
+# KXBOIPASSENGERS-27JAN22, KXFARMBILLSENATEVOTES-26DEC10). It reset at 05:01Z
+# 12/13 only because Zillow's December programs ended. An event a series rule
+# dates is in neither count; a field Kalshi drops still trips it, since every
+# event that lost its date then reaches the gate.
+# THE ALERT: the breaker keeps when it tripped (tripped_at) and the events it
+# counted, on its file; held FALLBACK_BREAKER_MAX_MIN minutes it logs an ALERT
+# line once an hour, and imm_health_alert emails it (check_fallback_breaker).
+# IMM_FALLBACK_BREAKER_MAX_MIN=0: no ALERT line.
 FALLBACK_BREAKER_SHARE = _env_float("IMM_FALLBACK_BREAKER_SHARE", 0.25)
 FALLBACK_BREAKER_MIN = int(_env_float("IMM_FALLBACK_BREAKER_MIN", 20))
+FALLBACK_BREAKER_MAX_MIN = _env_float("IMM_FALLBACK_BREAKER_MAX_MIN", 60.0)
+FALLBACK_BREAKER_NAMES = 10        # events named on its log lines
+FALLBACK_BREAKER_KEEP = 50         # ... and kept on its file
 _FALLBACK_FILE_IO = __name__ == "__main__"   # only the live bot reads and writes the file
 
 
@@ -35099,8 +35119,12 @@ class FallbackCutoffs:
         self.met: Set[str] = set()
         self.dirty = False
         self.dated: Set[str] = set()      # this refresh: events on a corroborated ticker date
-        self.undated: Set[str] = set()    # ... and on an uncorroborated one (THE BREAKER)
+        self.undated: Set[str] = set()    # ... and on an uncorroborated one the rule acts on
+        self.base_undated: Set[str] = set()   # every uncorroborated one, before the series rules
         self.tripped = False
+        self.tripped_at: Optional[float] = None   # when THE BREAKER tripped (epoch)
+        self._kept: Tuple = ()            # the counts and names last put on the file
+        self._alert_at = 0.0              # its last ALERT line
         self.rule_on = True               # the switch as the last refresh read it (its log)
         if path:
             data = _fallback_file_read(path)
@@ -35109,12 +35133,14 @@ class FallbackCutoffs:
             # 2026-12-05: a restart during a data fault cleared it, and the first
             # refresh stood down every event first met while it held)
             self.tripped = data["tripped"]
+            self.tripped_at = data["tripped_at"] if self.tripped else None
 
     def begin(self) -> None:
         """A universe refresh starts: no event met yet."""
         self.met.clear()
         self.dated.clear()
         self.undated.clear()
+        self.base_undated.clear()
         on = fallback_cutoff_rule_on()
         if on != self.rule_on:
             log(f"[IMM] FALLBACK CUTOFFS {'back ON: stand-downs resume' if on else 'OFF: none stands down'}"
@@ -35122,32 +35148,58 @@ class FallbackCutoffs:
             self.rule_on = on
 
     def saw(self, event_ticker: str, src: str) -> None:
-        """THE BREAKER's count: an event this refresh read on a ticker date,
-        corroborated (CUTOFF_SRC_TICKER) or not (CUTOFF_SRC_FALLBACK)."""
+        """An event this refresh read on a ticker date, corroborated
+        (CUTOFF_SRC_TICKER: THE BREAKER's dated count) or not
+        (CUTOFF_SRC_FALLBACK: base_undated, for the record only -- THE
+        BREAKER counts it when it reaches gate(), after the series rules)."""
         if src == CUTOFF_SRC_TICKER:
             self.dated.add(event_ticker)
         elif src == CUTOFF_SRC_FALLBACK:
-            self.undated.add(event_ticker)
+            self.base_undated.add(event_ticker)
 
-    def end(self, ok: bool) -> None:
+    def end(self, ok: bool, now: Optional[float] = None) -> None:
         """A refresh that built candidates is done: forget the events it did
         not meet on a fallback (dated since, or gone) and keep the rest on
         disk. A refresh that failed forgets nothing."""
         if not ok:
             return
+        now = time.time() if now is None else float(now)
         n_un = len(self.undated)
         n_all = len(self.dated | self.undated)
         trip = (n_un >= FALLBACK_BREAKER_MIN and n_all > 0
                 and n_un > FALLBACK_BREAKER_SHARE * n_all)
+        names = sorted(self.undated)
+        shown = ", ".join(names[:FALLBACK_BREAKER_NAMES]) + (
+            f" and {len(names) - FALLBACK_BREAKER_NAMES} more"
+            if len(names) > FALLBACK_BREAKER_NAMES else "")
         if trip:
             log(f"[IMM] ! FALLBACK CUTOFFS BREAKER: {n_un} of {n_all} ticker-dated events "
                 f"read no Kalshi expiration that backs their date -- a data fault, not "
-                f"{n_un} bad dates; none stands down while it lasts")
+                f"{n_un} bad dates; none stands down while it lasts ({shown})")
         elif self.tripped:
-            log(f"[IMM] FALLBACK CUTOFFS BREAKER reset: {n_un} of {n_all} uncorroborated")
+            log(f"[IMM] FALLBACK CUTOFFS BREAKER reset: {n_un} of {n_all} uncorroborated"
+                + (f" ({shown})" if names else ""))
         if trip != self.tripped:
             self.dirty = True             # kept on disk with the sightings
+        if trip and self.tripped_at is None:
+            self.tripped_at = now
+            self.dirty = True
+        elif not trip:
+            self.tripped_at = None
+            self._alert_at = 0.0
         self.tripped = trip
+        kept = (n_un, n_all, tuple(names[:FALLBACK_BREAKER_KEEP])) if trip else ()
+        if kept != self._kept:
+            self.dirty = True
+        if (trip and FALLBACK_BREAKER_MAX_MIN > 0
+                and now - self.tripped_at >= FALLBACK_BREAKER_MAX_MIN * 60.0
+                and now - self._alert_at >= 3600.0):
+            self._alert_at = now
+            log(f"[IMM] ! FALLBACK CUTOFFS BREAKER ALERT: held "
+                f"{(now - self.tripped_at) / 3600.0:.1f} h (since "
+                f"{datetime.fromtimestamp(self.tripped_at, timezone.utc):%Y-%m-%d %H:%MZ}): "
+                f"no event on an unconfirmed ticker date stands down while it holds; "
+                f"{n_un} of {n_all} counted ({shown})")
         for ev in [ev for ev in self.seen if ev not in self.met]:
             del self.seen[ev]
             self.dirty = True
@@ -35159,9 +35211,12 @@ class FallbackCutoffs:
                 json.dump({"updated_at": datetime.now(timezone.utc).strftime(
                                "%Y-%m-%dT%H:%M:%SZ"),
                            "tripped": self.tripped,
+                           "tripped_at": self.tripped_at,
+                           "counted": ([n_un, n_all, list(kept[2])] if kept else None),
                            "events": dict(sorted(self.seen.items()))}, f, indent=1)
             os.replace(tmp, self.path)
             self.dirty = False
+            self._kept = kept
         except OSError as e:
             log(f"[IMM] fallback cutoffs write failed: {e}")
 
@@ -35172,8 +35227,10 @@ class FallbackCutoffs:
         that started at `refresh_ts`: its own at the first refresh that meets
         it, RELEASE_GUARD_UNKNOWN (stood down) from the next while the rule is
         on (fallback_cutoff_rule_on) -- after recording the sighting and the
-        gap, which says whether it stands the event down."""
+        gap, which says whether it stands the event down. THE BREAKER
+        counts it here (undated): the stand-down acts on it."""
         self.met.add(event_ticker)
+        self.undated.add(event_ticker)
         first = self.seen.get(event_ticker)
         if first is None:
             first = self.seen[event_ticker] = float(refresh_ts)
@@ -35228,7 +35285,7 @@ def _fallback_file_read(path: str) -> dict:
     that is no time (NaN, inf, a typo, an int past a float) is none, and only
     it: gate() formats it, and a raise there would stop every refresh (landing
     review 2026-12-04; r4 2026-12-05: one bad entry dropped the rest)."""
-    out: dict = {"events": {}, "tripped": False}
+    out: dict = {"events": {}, "tripped": False, "tripped_at": None}
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -35239,6 +35296,12 @@ def _fallback_file_read(path: str) -> dict:
     out["tripped"] = data.get("tripped") is True
     evs = data.get("events")
     lo, hi = 1.5e9, time.time() + 86400.0
+    try:
+        at = float(data.get("tripped_at"))
+        if out["tripped"] and math.isfinite(at) and lo <= at <= hi:
+            out["tripped_at"] = at          # when THE BREAKER tripped (R-261211-01)
+    except (TypeError, ValueError, OverflowError):
+        pass
     for ev, ts in (evs.items() if isinstance(evs, dict) else ()):
         try:
             ts = float(ts)
