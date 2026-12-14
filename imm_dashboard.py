@@ -132,6 +132,10 @@ DETAIL_DAYS = 8           # per-market hourly detail kept this far back
 DAY_ARCHIVE_DIR = os.environ.get("IMM_DASH_DAY_ARCHIVE") or None   # None: CACHE_DIR/day_archive
 DAY_FILES_LAST = None     # the backfill reads the sinks only through this UTC day
 INC_CACHE = "inception_sum.pkl"
+# {iso: [size, mtime_ns, sha1 of the content]} of each day file archive_days
+# last wrote or read back, in CACHE_DIR: an unchanged day is confirmed from
+# the file's size and time, not by reading it again (~1 s a build)
+ARCHIVE_INDEX = "day_archive_index.json"
 # the sums kept per market over the archived days ("rest_s" = resting $ x seconds)
 INC_SUM = ("rew", "pnl", "real", "du", "xfer", "fills", "cts", "usd", "mk", "mk_n", "mk_cts",
            "rest_s", "fe", "fe_cts", "m5", "m5_cts", "m4", "m4_cts", "mt", "mt_cts")
@@ -1015,6 +1019,10 @@ def archive_days(days: dict, only=None) -> list:
     an exit's result, a market's value now). `only`: the days the caller may
     write (the backfill: the missing ones). Returns the days written."""
     root = day_archive_dir()
+    idx_path = os.path.join(CACHE_DIR, ARCHIVE_INDEX)
+    idx = load_json(idx_path, {})
+    idx = idx if isinstance(idx, dict) else {}
+    idx0 = dict(idx)
     out = []
     for iso in sorted(days):
         d = days[iso]
@@ -1023,10 +1031,19 @@ def archive_days(days: dict, only=None) -> list:
         blob = json.dumps({"v": 1, "s": d["s"], "e": d["e"], "ok": bool(d.get("ok")),
                            "f": list(DAY_FIELDS), "fx": list(FX_KEYS), "m": d["m"]},
                           separators=(",", ":"), sort_keys=True, default=str)
+        digest = hashlib.sha1(blob.encode("utf-8")).hexdigest()
         path = os.path.join(root, iso + ".json")
+        try:
+            st = os.stat(path)
+        except OSError:
+            st = None
+        if st is not None and idx.get(iso) == [st.st_size, st.st_mtime_ns, digest]:
+            continue                  # the file the index read back, and the same content
         try:
             with open(path, encoding="utf-8") as fh:
                 if fh.read() == blob:
+                    if st is not None:
+                        idx[iso] = [st.st_size, st.st_mtime_ns, digest]
                     continue
         except OSError:
             pass
@@ -1034,7 +1051,17 @@ def archive_days(days: dict, only=None) -> list:
         with open(path + ".tmp", "w", encoding="utf-8") as fh:
             fh.write(blob)
         os.replace(path + ".tmp", path)
+        st = os.stat(path)
+        idx[iso] = [st.st_size, st.st_mtime_ns, digest]
         out.append(iso)
+    if idx != idx0:
+        try:
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(idx_path + ".tmp", "w", encoding="utf-8") as fh:
+                json.dump(idx, fh, separators=(",", ":"), sort_keys=True)
+            os.replace(idx_path + ".tmp", idx_path)
+        except OSError as e:
+            log(f"! day archive index not saved ({e!r})")
     return out
 
 
@@ -1126,9 +1153,11 @@ def inception_base(before_iso: str):
 
 
 def _num(x, dp):
-    """A rounded number, as an int when whole (shorter on the page)."""
-    v = round(_f(x), dp)
-    return int(v) if v == int(v) else v
+    """A rounded number, as an int when whole (shorter on the page). A
+    finite float skips _f (the since-inception table makes ~460k of these)."""
+    v = round(x if type(x) is float and x - x == 0.0 else _f(x), dp)
+    i = int(v)
+    return i if v == i else v
 
 
 def backfill_plan(cycle_days, archived, today, keep: int = None, chunk: int = None) -> list:
@@ -2883,9 +2912,27 @@ class Builder:
         self.progs = None             # the programs feed, once _opportunities read it
         self.upcoming_fn = None       # tests inject () -> fetch_upcoming's payload
         self.api_later = []           # [(name, fn)]: stale API reads to refresh after the page
+        self._fam_memo = None         # (inputs, {series: (family, group)}): Builder.fam
 
     def _t(self, name, t0):
         self.timing[name] = round(time.time() - t0, 2)
+
+    def fam(self, series: str):
+        """family_of(series), remembered for this build: ~17k markets share a
+        few thousand series, and the page asked family_of ~41k times a build
+        (Jack 2026-12-13: "make the page assembly faster too"). The memo
+        starts over whenever one of family_of's inputs is a new object --
+        Kalshi's series records (a mid-build refresh re-reads them), the
+        bot's Elections-category file, the bot module -- so it answers
+        exactly what family_of would answer now."""
+        key = (series_meta(), election_extra_series(), _imm_mod)
+        m = getattr(self, "_fam_memo", None)
+        if m is None or any(a is not b for a, b in zip(m[0], key)):
+            m = self._fam_memo = (key, {})
+        v = m[1].get(series)
+        if v is None:
+            v = m[1][series] = family_of(series)
+        return v
 
     def refresh_later(self) -> None:
         """The API reads this build served stale (_api_cached's `later`),
@@ -3846,6 +3893,47 @@ class Builder:
             wins[key] = (mk, edges)
         return meta, wins
 
+    def hour_sums(self, spans=(), days=()):
+        """Rewards and resting $-seconds per ticker summed over each window in
+        `spans` [(w0, w1)] and each ET day in `days` [(iso, start, end)],
+        in ONE pass over the market-hours (~3.7M of them in 30 days). The
+        six windows and the day history walked them all again each (Jack
+        2026-12-13: "make the page assembly faster too").
+
+        Returns ([({ticker: rewards}, {ticker: resting $-seconds})] per
+        span, {iso: (rewards, resting)}) -- exactly what window_markets'
+        own loop sums for a span (the hours [w0 // 3600, ceil(w1 / 3600)),
+        a ticker only when its sum is not 0) and what daily_markets summed
+        for a day (every ticker with an hour in it; an hour two days reach
+        belongs to the later one). Each sum adds the same values in the same
+        order as those loops, so every float is the same, and each dict lists
+        its tickers in hourly / rest order."""
+        n = len(spans)
+        hix = defaultdict(list)
+        for i, (w0, w1) in enumerate(spans):
+            for h in range(int(w0 // 3600), int(math.ceil(w1 / 3600.0))):
+                hix[h].append(i)
+        hour_day = {}
+        for k, (_iso, a, b) in enumerate(days):
+            for h in range(int(a // 3600), int(math.ceil(b / 3600.0))):
+                hour_day[h] = n + k
+        for h, k in hour_day.items():
+            hix[h].append(k)
+        hix = {h: tuple(v) for h, v in hix.items()}
+        out = [({}, {}) for _ in range(n + len(days))]
+        for j, src in enumerate((self.hourly, self.rest)):
+            for t, hs in src.items():
+                acc = {}
+                for h, v in hs.items():
+                    ix = hix.get(h)
+                    if ix is not None:
+                        for i in ix:
+                            acc[i] = acc.get(i, 0.0) + v
+                for i, s_ in acc.items():
+                    if s_ or i >= n:
+                        out[i][j][t] = s_
+        return out[:n], {iso: out[n + k] for k, (iso, _a, _b) in enumerate(days)}
+
     def day_list(self):
         """[(iso day, start, end)] for every ET day the cycle history covers
         in full, oldest first; today ends at `now`."""
@@ -3861,27 +3949,19 @@ class Builder:
             out.append((d.isoformat(), a, b))
         return out
 
-    def daily_markets(self, detail: bool = True):
+    def daily_markets(self, detail: bool = True, day_sums=None):
         """{iso day: {"s", "e", "ok", "m": {ticker: [DAY_FIELDS...]}, "c": curve}}
         -- every history day computed exactly as a window, so a past day on
         the page reads the same as "Yesterday" did on the day after.
-        detail=False (the backfill): the rows alone, no curve or end-of-day book."""
+        detail=False (the backfill): the rows alone, no curve or end-of-day book.
+        day_sums: hour_sums' per-day sums for day_list's days, when the
+        caller summed them with its windows."""
         days = self.day_list()
-        hour_day = {}
-        for iso, a, b in days:
-            for h in range(int(a // 3600), int(math.ceil(b / 3600.0))):
-                hour_day[h] = iso
-        rew = defaultdict(lambda: defaultdict(float))
-        rest = defaultdict(lambda: defaultdict(float))
-        for src, dst in ((self.hourly, rew), (self.rest, rest)):
-            for t, hs in src.items():
-                for h, v in hs.items():
-                    k = hour_day.get(h)
-                    if k is not None:
-                        dst[k][t] += v
+        if day_sums is None:
+            day_sums = self.hour_sums(days=days)[1]
         out = {}
         for iso, a, b in days:
-            mk, (e0, e1, ok) = self.window_markets(a, b, sums=(rew.get(iso, {}), rest.get(iso, {})))
+            mk, (e0, e1, ok) = self.window_markets(a, b, sums=day_sums[iso])
             span = max(b - a, 1.0)
             rows = {}
             for t, v in mk.items():
@@ -4038,11 +4118,24 @@ class Builder:
             r = (getattr(self, "mrec", None) or {}).get(t) or {}
             groups[(event_of(t), r.get("ev") or event_of(t))].append((t, pos, mk))
         out = {}
+        # the history days hold many events unchanged from one day's end to
+        # the next: an event's answer is remembered, keyed by its exact
+        # holdings, while the market records and event flags it reads are
+        # the same objects (fetch_market_meta sets them once a build)
+        mrec, evmeta = getattr(self, "mrec", None), getattr(self, "evmeta", None)
+        m = getattr(self, "_wc_memo", None)
+        if m is None or m[0] is not mrec or m[1] is not evmeta:
+            m = self._wc_memo = (mrec, evmeta, {})
+        memo = m[2]
         for (ev, kev), hold in groups.items():
-            struct = {t: self.struct_of(t) for t, _p, _m in hold}
-            meta = (getattr(self, "evmeta", None) or {}).get(kev) or {}
-            w, g, how = event_worst_case(hold, {t: s for t, s in struct.items() if s},
-                                         meta.get("me"), meta.get("n"))
+            key = (kev, tuple(hold))
+            res = memo.get(key)
+            if res is None:
+                struct = {t: self.struct_of(t) for t, _p, _m in hold}
+                meta = (getattr(self, "evmeta", None) or {}).get(kev) or {}
+                res = memo[key] = event_worst_case(hold, {t: s for t, s in struct.items() if s},
+                                                   meta.get("me"), meta.get("n"))
+            w, g, how = res
             o = out.setdefault(ev, [0.0, 0.0, how])
             o[0] = round(o[0] + w, 2)
             o[1] = round(o[1] + g, 2)
@@ -4343,11 +4436,14 @@ class Builder:
         self.build_now_values()
         self._t("market_meta", t1)
 
-        # per window
+        # per window: the windows' and the history days' sums in one pass
         wins = {}
         market_union = set()
-        for key, w in self.windows.items():
-            mk, edges = self.window_markets(w["start"], w["end"])
+        day_spans = self.day_list()
+        win_sums, day_sums = self.hour_sums(
+            [(w["start"], w["end"]) for w in self.windows.values()], day_spans)
+        for (key, w), sums in zip(self.windows.items(), win_sums):
+            mk, edges = self.window_markets(w["start"], w["end"], sums=sums)
             wins[key] = (mk, edges)
             market_union |= set(mk)
         # the Movers' short windows: only what moved or earned goes on the page
@@ -4382,7 +4478,7 @@ class Builder:
         halts = self._halts(selected, cur)
         market_union |= set(cur) | set(own_pos) | set(self.guard_holds) | set(halts["by_market"])
         # every history day, drillable on the page
-        days = self.daily_markets()
+        days = self.daily_markets(day_sums=day_sums)
         for dd in days.values():
             market_union |= set(dd["m"])
         # since inception: the archived days before the 30-day window plus
@@ -4414,7 +4510,7 @@ class Builder:
         markets = {}
         for t in market_union:
             ser = series_of(t)
-            fam, grp = family_of(ser)
+            fam, grp = self.fam(ser)
             rec = {"t": t, "ev": event_of(t), "ser": ser, "fam": fam, "grp": grp,
                    "sel": t in selected, "scanm": t in scan_members,
                    "pos": round(own_pos.get(t, 0.0), 2), "avg": round(own_avg.get(t, 0.0), 2),
@@ -4509,7 +4605,7 @@ class Builder:
 
         def fam_of_t(tk):
             r = markets.get(tk)
-            return r["fam"] if r else family_of(series_of(tk))[0]
+            return r["fam"] if r else self.fam(series_of(tk))[0]
         fcurves = {k: self.family_curves(w["start"], w["end"], fam_of_t)
                    for k, w in self.windows.items() if k in ("today", "yesterday", "24h", "7d")}
         for dd in days.values():
@@ -4518,7 +4614,7 @@ class Builder:
                 if fc:
                     dd["fc"] = fc
         changes = self.load_changes(min(self.windows["7d"]["start"], self.detail_from))
-        realize = rollup_realization(self.calib, lambda s: family_of(s)[0])
+        realize = rollup_realization(self.calib, lambda s: self.fam(s)[0])
         self._t("drivers", t1)
 
         per_market_paths = self._market_paths(markets, wins)
@@ -4579,7 +4675,7 @@ class Builder:
         proj = self.projection(snap_by_t, cycle_ts)     # after the API import: the size schedule
         # fills through the day: resting $ per family per hour + the size schedule
         fday = fill_day_payload(
-            self.rest, lambda tk: family_of(series_of(tk))[0],
+            self.rest, lambda tk: self.fam(series_of(tk))[0],
             int((self.now - HISTORY_DAYS * 86400) // 3600), int(self.now // 3600) + 1,
             self.now,
             mult_of=(lambda d: long_dated_hour_mults(_imm_mod, d)) if _imm_mod is not None else None)
@@ -4695,7 +4791,7 @@ class Builder:
             p = progs.get(ev) or {}
             m0 = markets.get(ts[0]) or {}
             live.append({
-                "ev": ev, "fam": m0.get("fam") or family_of(series_of(ts[0]))[0],
+                "ev": ev, "fam": m0.get("fam") or self.fam(series_of(ts[0]))[0],
                 "grp": m0.get("grp"), "what": p.get("what") or "",
                 "since": round(r["since"]) if r else None, "ex": 1 if r.get("exact") else 0,
                 "first": round(r["first"]) if r else None, "older": 1 if r.get("older") else 0,
@@ -4726,7 +4822,7 @@ class Builder:
         if up:
             rows = [r for r in up["rows"] if r["end"] > self.now]
             for r in rows:
-                r["fam"], r["grp"] = family_of(r["series"])
+                r["fam"], r["grp"] = self.fam(r["series"])
             keep = [r for r in rows if r["kind"] in ("yes", "maybe")]
             no = [r for r in rows if r["kind"] == "no"]
             no.sort(key=lambda r: -r["est"])
@@ -4810,7 +4906,7 @@ class Builder:
 
             def fam(tk):
                 r = markets.get(tk)
-                return r["fam"] if r else family_of(series_of(tk))[0]
+                return r["fam"] if r else self.fam(series_of(tk))[0]
 
             def src_of(tk, kind, fid):
                 if (tk in imm_tks) if kind == "settle" else (fid in imm_fids):
@@ -4843,7 +4939,7 @@ class Builder:
         out = defaultdict(lambda: defaultdict(lambda: [0, 0.0]))
         for r in self.snapshot:
             s_ = r.get("series") or series_of(r.get("ticker") or "")
-            fam, _g = family_of(s_)
+            fam, _g = self.fam(s_)
             d = str(r.get("decision") or "?")
             cell = out[fam][d]
             cell[0] += 1
@@ -5183,7 +5279,7 @@ class Builder:
                 q_sel = sum(1 for t in rec["tickers"] if t in selected)
                 est_day = sum(cur[t]["est_day"] for t in rec["tickers"] if t in cur)
                 g = gap_by_ev.get(ev)
-                fam, grp = family_of(rec["series"])
+                fam, grp = self.fam(rec["series"])
                 row = {"ev": ev, "ser": rec["series"], "fam": fam, "grp": grp,
                        "what": rec["what"], "n": rec["n"], "pool": rec["pool_day"],
                        "pool_total": rec["pool_total"], "start": rec["start"], "end": rec["end"],
