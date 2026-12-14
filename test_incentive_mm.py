@@ -596,6 +596,90 @@ class TestParseEventDate(unittest.TestCase):
         self.assertEqual(trade_cutoff_utc("KXGRAMMYCOUNT-07FEB27ROS", None, exp).year, 2027)
 
 
+class TestTickerDateOrder(unittest.TestCase):
+    """TICKER DATE ORDER BY KALSHI'S DATE (2026-12-14): a date that reads both
+    ways (day 21-31) is settled by Kalshi's expected expiration."""
+
+    def setUp(self):
+        self._saved = dict(imm.TICKER_DATE_ORDER)
+        imm.TICKER_DATE_ORDER.clear()
+
+    def tearDown(self):
+        imm.TICKER_DATE_ORDER.clear()
+        imm.TICKER_DATE_ORDER.update(self._saved)
+
+    def _et(self, d):
+        d = d.astimezone(imm.ET)
+        return (d.year, d.month, d.day, d.hour)
+
+    def test_oscar_nominations_read_day_first_from_kalshis_date(self):
+        # the live case: the 99th Oscars' nominations, Jan 21 2027, read 2021-01-27
+        ev = "KXOSCARNOMSCOUNT-21JAN27ODY"
+        self.assertEqual(self._et(parse_event_date(ev)), (2021, 1, 27, 0))
+        self.assertEqual(self._et(imm.ticker_date_unsettled(ev + "-GT10")), (2027, 1, 21, 0))
+        exp = utc(2027, 1, 21, 13, 30)              # Kalshi's expected expiration
+        cut, src = imm.trade_cutoff_source(ev, exp, exp)
+        self.assertEqual(self._et(cut), (2027, 1, 21, 0))
+        self.assertEqual(src, imm.CUTOFF_SRC_TICKER)          # corroborated now
+        self.assertIs(imm.TICKER_DATE_ORDER["KXOSCARNOMSCOUNT-21JAN27"], True)
+        # every market and every event on the same date reads it, with no row of its own
+        for t in (ev + "-GT10", "KXOSCARNOMSCOUNT-21JAN27BLA", "KXOSCARNOMSCOUNT-21JAN27PRO-GT3"):
+            self.assertEqual(self._et(parse_event_date(t)), (2027, 1, 21, 0))
+            self.assertIsNone(imm.ticker_date_unsettled(t))
+
+    def test_both_directions_and_the_year_first_kept(self):
+        # read 2031-12-26, five years late: Kalshi expires it 2026-12-31 ET
+        ev = "KXTDOTEST-31DEC26LV"
+        cut, src = imm.trade_cutoff_source(ev, None, utc(2027, 1, 1, 4, 59))
+        self.assertEqual(self._et(cut), (2026, 12, 31, 0))
+        self.assertEqual(src, imm.CUTOFF_SRC_TICKER)
+        # a year-first date Kalshi corroborates stays year first
+        ev2 = "KXTDOTEST-26DEC27"
+        cut, src = imm.trade_cutoff_source(ev2, None, utc(2026, 12, 28, 4, 59))
+        self.assertEqual(self._et(cut), (2026, 12, 27, 0))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXTDOTEST-26DEC27"], False)
+        self.assertIsNone(imm.ticker_date_unsettled(ev2))
+
+    def test_nothing_corroborated_keeps_the_old_reading(self):
+        # neither reading near Kalshi's date: year first, the fallback as before
+        ev = "KXTDOTEST-24DEC26"
+        cut, src = imm.trade_cutoff_source(ev, None, utc(2027, 6, 30, 14))
+        self.assertEqual(self._et(cut), (2024, 12, 26, 0))
+        self.assertEqual(src, imm.CUTOFF_SRC_FALLBACK)
+        self.assertIs(imm.TICKER_DATE_ORDER["KXTDOTEST-24DEC26"], False)
+        # no expiration settles nothing: still unsettled
+        ev2 = "KXTDOTEST-25DEC26"
+        imm.trade_cutoff_source(ev2, None, None)
+        self.assertNotIn("KXTDOTEST-25DEC26", imm.TICKER_DATE_ORDER)
+        self.assertEqual(self._et(imm.ticker_date_unsettled(ev2)), (2026, 12, 25, 0))
+
+    def test_only_dates_that_read_both_ways(self):
+        for t in ("KXGRAMMYCOUNT-07FEB27ROS",      # the year chose it (DAY-FIRST BY THE YEAR)
+                  "KXAUDUSDEVENT-21DEC262030",     # a family reader chose it
+                  "KXFOO-05JAN07",                 # neither reading a Kalshi year
+                  "KXFOO-26DEC26",                 # one reading
+                  "KXFOO-31FEB26",                 # day first is no date
+                  "KXFOO-26OCTDELIV", "KXFOO"):
+            self.assertIsNone(imm.ticker_date_unsettled(t), t)
+        # the family reader's choice stands whatever Kalshi's date says
+        ev = "KXAUDUSDEVENT-21DEC262030"
+        before = parse_event_date(ev)
+        imm.learn_ticker_date_order(ev, utc(2021, 12, 27))
+        self.assertEqual(parse_event_date(ev), before)
+        self.assertEqual(imm.TICKER_DATE_ORDER, {})
+
+    def test_pre_filter_keeps_an_unsettled_date_until_both_readings_pass(self):
+        import imm_quote_gaps as iqg
+        now = utc(2026, 12, 15, 19, 0)
+        t = "KXOSCARNOMSCOUNT-21JAN27ODY-GT10"
+        self.assertFalse(iqg.ticker_day_over(t, now))          # was dropped: 2021-01-27
+        self.assertTrue(iqg.ticker_day_over(t, utc(2027, 1, 23)))
+        # settled year first: the old rule again
+        imm.learn_ticker_date_order("KXOSCARNOMSCOUNT-21JAN27ODY", utc(2021, 1, 27, 13))
+        self.assertIs(imm.TICKER_DATE_ORDER["KXOSCARNOMSCOUNT-21JAN27"], False)
+        self.assertTrue(iqg.ticker_day_over(t, now))
+
+
 class TestTradeCutoff(unittest.TestCase):
     def test_ticker_date_only(self):
         cut = trade_cutoff_utc("KXWCMENTION-26JUL11ARGSUI", None, None)

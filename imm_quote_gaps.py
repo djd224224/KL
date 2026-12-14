@@ -248,7 +248,12 @@ def ticker_day_over(t: str, now_utc: datetime) -> bool:
     if any(imm.series_of(t).endswith(suf) for suf in imm.ALLOW_SERIES_SUFFIXES):
         return False
     td = imm.parse_event_date(t)
-    return td is not None and now_utc >= td + timedelta(hours=24)
+    if td is None or now_utc < td + timedelta(hours=24):
+        return False
+    # TICKER DATE ORDER: a date that reads both ways and no row read yet is
+    # over only once its day-first reading is too. Mirrors incentive_mm.
+    alt = imm.ticker_date_unsettled(t)
+    return alt is None or now_utc >= alt + timedelta(hours=24)
 
 
 @contextlib.contextmanager

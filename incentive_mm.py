@@ -32185,24 +32185,80 @@ def rain_period_days(ticker: str) -> Optional[Tuple[date, date]]:
     return days[0], days[1]
 
 
+# TICKER DATE ORDER BY KALSHI'S DATE (2026-12-14; the IMM watch: "1 would start
+# dark ~$18/day (KXOSCARNOMSCOUNT) | FIX, THEN QUOTE 1"). DAY-FIRST BY THE YEAR
+# (below) reads a DDMONYY ticker right only for days 01-20; a day 21-31 reads
+# both ways, and the YYMONDD reading won. KXOSCARNOMSCOUNT-21JAN27ODY (the 99th
+# Oscars' nominations, Jan 21 2027) read 2021-01-27: the 24h pre-filter and the
+# cutoff had its 4 events (programs from 12/15 19:00Z) dark from their start,
+# and the award row research wrote for them (2027-01-21) could not lift it,
+# since the earlier date wins. The per-series swaps below caught each family
+# one at a time (the event ladders, resort snow, drought ...). Kalshi's own
+# expected expiration settles the order for every series:
+# learn_ticker_date_order, called by trade_cutoff_source on each market row it
+# reads, takes the day-first reading when ticker_date_source's test
+# (TICKER_DATE_CORROBORATE_DAYS) passes on it and fails on the year-first one,
+# and keeps the year-first reading on any other row. The verdict is per series
+# and date segment ("KXOSCARNOMSCOUNT-21JAN27", one for an event's every
+# market and every event sharing the date), in memory, from the first row with
+# an expiration. Until a row settles it, the 24h pre-filter keeps a ticker
+# whose day-first reading has not passed (ticker_date_unsettled), so the row is
+# read. A family reader or the year that already chose the order is left alone.
+TICKER_DATE_ORDER: Dict[str, bool] = {}     # "<series>-<DDMONYY>" -> True: day first
+
+
 def parse_event_date(event_ticker: str) -> Optional[datetime]:
     """Date embedded in an event ticker's second segment, as 00:00 ET that day
     (UTC). 'KXWCMENTION-26JUL11ARGSUI' -> 2026-07-11 00:00 ET. Segments like
     '26OCTDELIV' (no day), '26NL', '30' don't parse -> None. A KXRAIN period
     ticker reads its FIRST day (rain_period_days): the YYMONDD reading made
     KXRAINSNYC-03OCT26-04OCT26 start 2003-10-26, already past, so every
-    rainstorm span not starting on the 26th stood down unquoted."""
+    rainstorm span not starting on the 26th stood down unquoted. A date that
+    reads both ways reads as Kalshi's own date settled it (TICKER DATE ORDER)."""
+    return _event_date_read(event_ticker)[0]
+
+
+def ticker_date_unsettled(ticker: str) -> Optional[datetime]:
+    """The day-first reading of a ticker whose date reads both ways and that no
+    market row has settled yet (TICKER DATE ORDER), else None."""
+    amb = _event_date_read(ticker)[1]
+    return amb[2] if amb else None
+
+
+def learn_ticker_date_order(event_ticker: str,
+                            expected_expiration: Optional[datetime]) -> None:
+    """Settle the order of a ticker date that reads both ways from Kalshi's
+    expected expiration (TICKER DATE ORDER). No expiration settles nothing."""
+    amb = _event_date_read(event_ticker)[1]
+    if amb is None or expected_expiration is None:
+        return
+    key, ymd, dmy = amb
+    day_first = (ticker_date_source(dmy, expected_expiration) == CUTOFF_SRC_TICKER
+                 and ticker_date_source(ymd, expected_expiration) != CUTOFF_SRC_TICKER)
+    TICKER_DATE_ORDER[key] = day_first
+    if day_first:
+        log(f"[IMM] ticker date read day first: {key} -> {dmy.astimezone(ET):%Y-%m-%d} "
+            f"(Kalshi expects {event_ticker} to expire {expected_expiration:%Y-%m-%d %H:%MZ}; "
+            f"year first it read {ymd.astimezone(ET):%Y-%m-%d})")
+
+
+def _event_date_read(event_ticker: str
+                     ) -> Tuple[Optional[datetime], Optional[Tuple[str, datetime, datetime]]]:
+    """parse_event_date's date, and for a ticker whose date reads both ways with
+    nothing settling it yet -- no family reader, not the year, no market row
+    (TICKER DATE ORDER) -- (its key, the year-first reading, the day-first
+    reading); else None."""
     per = rain_period_days(event_ticker)
     if per is not None:
         return ET.localize(datetime(per[0].year, per[0].month, per[0].day)) \
-            .astimezone(timezone.utc)
+            .astimezone(timezone.utc), None
     # a weekday-precipitation count (2026-11-29) reads its window's LAST day:
     # it quotes in season, the gate standing it aside in each weekday's window
     if precip_days_series(event_ticker.split("-")[0]):
         pe = precip_days_event_end(event_ticker)
         if pe is None:
-            return None
-        return ET.localize(datetime(pe.year, pe.month, pe.day)).astimezone(timezone.utc)
+            return None, None
+        return ET.localize(datetime(pe.year, pe.month, pe.day)).astimezone(timezone.utc), None
     # a snow-day count (2026-11-14) reads its window's FIRST day too:
     # KXSNOWDAYS-01DEC26-01APR27 -> Dec 1, 2026 (YYMONDD: 2001-12-26) -- and
     # its LAST day in season (SNOW_DAYS_IN_SEASON, 2026-12-02: Apr 1, 2027)
@@ -32210,24 +32266,25 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
     if snow_days_series(event_ticker.split("-")[0]):
         sd = snow_days_stop_date(event_ticker)
         if sd is None:
-            return None
-        return ET.localize(datetime(sd.year, sd.month, sd.day)).astimezone(timezone.utc)
+            return None, None
+        return ET.localize(datetime(sd.year, sd.month, sd.day)).astimezone(timezone.utc), None
     # the per-city rain dailies' YYMMDD (KXRAINDNYC-261031) and the cold
     # thresholds' period end, written either way round (2026-10-30)
     day = rain_daily_city_date(event_ticker)
     if day is None and temp_threshold_series(event_ticker.split("-")[0]):
         day = temp_threshold_last_day(event_ticker)
         if day is None:
-            return None
+            return None, None
     if day is not None:
-        return ET.localize(datetime(day.year, day.month, day.day)).astimezone(timezone.utc)
+        return ET.localize(datetime(day.year, day.month, day.day)).astimezone(timezone.utc), None
     parts = event_ticker.split("-")
     if len(parts) < 2:
-        return None
+        return None, None
     m = _TICKER_DATE_RE.match(parts[1])
     if not m:
-        return None
+        return None, None
     yy, mon, dd = m.groups()
+    settled = False                 # a family reader or the year chose the order
     if parts[0].endswith("EVENT") and _EVENT_DDMONYY_RE.match(parts[1]):
         # THE AFTER-ECONOMIC-EVENTS LADDERS, DAY FIRST (2026-12-02, Jack: "Yes, fix it"): every
         # KX*EVENT series checked against Kalshi's close times writes DDMONYYHHMM (22 of 22, the
@@ -32236,6 +32293,7 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
         # past its cutoff, and a 27th-31st read 2027-2031, a cutoff years past the event. A
         # listed one took its event_start_overrides time; the held unwind does not read it.
         yy, dd = dd, yy
+        settled = True
     _rsm = globals().get("resort_snow_mapped")
     if _rsm is not None and _rsm(parts[0]):
         # the ski resorts' season snowfall (2026-10-22) writes the window's
@@ -32243,6 +32301,7 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
         # YYMONDD reading (2024-12-26) put every strike past its cutoff.
         # The six, and every resort series the writer has mapped since.
         yy, dd = dd, yy
+        settled = True
     _cos = globals().get("crypto_open_series")
     if _cos is not None and _cos(parts[0]):
         # CRYPTO OPEN FAMILY (2026-11-13): DDMMMYY(HHMM) on the price-by-date
@@ -32251,16 +32310,19 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
         _yy = datetime.now(timezone.utc).year % 100
         if abs(int(dd) - _yy) < abs(int(yy) - _yy):
             yy, dd = dd, yy
+        settled = True
     if _DROUGHT_RE.fullmatch(parts[0]):
         # the drought family (2026-12-10) writes its window DDMONYY-DDMONYY:
         # KXDROUGHTURBAN-01JUN27-31AUG27 opens June 1, 2027. DAY-FIRST BY THE YEAR
         # below catches days 1-20 only: a window opening on the 21st-31st read as
         # 2021-2031 (26DEC27 -> 2026-12-27)
         yy, dd = dd, yy
+        settled = True
     if parts[0] in RAIN_DAY_SERIES:
         # the election-day rain (2026-10-31) writes its day first too:
         # KXRAINELECTION-03NOV26 is November 3, 2026, not 2003-11-26
         yy, dd = dd, yy
+        settled = True
     _rds = globals().get("rain_day_series")
     if _rds is not None and _rds(parts[0]):
         # a rain-day series' window starts on the day the weekend writer read
@@ -32269,12 +32331,12 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
         _ev = _rain_wknd_state["open_events"].get("-".join(parts[:2])) or {}
         try:
             _d = date.fromisoformat(str(_ev.get("sat") or ""))
-            return ET.localize(datetime(_d.year, _d.month, _d.day)).astimezone(timezone.utc)
+            return ET.localize(datetime(_d.year, _d.month, _d.day)).astimezone(timezone.utc), None
         except ValueError:
             pass
     month = _MONTHS.get(mon)
     if month is None:
-        return None
+        return None, None
     if 2000 + int(yy) < TICKER_FIRST_YEAR <= 2000 + int(dd):
         # DAY-FIRST BY THE YEAR (2026-11-24, Jack: "Yes, enroll it"): no Kalshi
         # market is dated before TICKER_FIRST_YEAR, so a YYMONDD reading there
@@ -32283,13 +32345,30 @@ def parse_event_date(event_ticker: str) -> Optional[datetime]:
         # dropped all 59 of its programs unquoted. The per-series swaps above
         # caught each earlier family one at a time (rain spans 03OCT26 -> 2003,
         # snow days 01DEC26 -> 2001); this catches a new series whose day is
-        # 01-20. Day 21-31 still reads both ways (24DEC26) and needs its own.
+        # 01-20. Day 21-31 reads both ways (24DEC26): Kalshi's own date
+        # settles those (TICKER DATE ORDER, below).
         yy, dd = dd, yy
+        settled = True
+    amb = None
+    if not settled and yy != dd and 2000 + int(dd) >= TICKER_FIRST_YEAR:
+        # TICKER DATE ORDER: both readings are dates a Kalshi market can carry
+        try:
+            ymd = ET.localize(datetime(2000 + int(yy), month, int(dd))).astimezone(timezone.utc)
+            dmy = ET.localize(datetime(2000 + int(dd), month, int(yy))).astimezone(timezone.utc)
+        except ValueError:
+            ymd = dmy = None
+        if ymd is not None and dmy is not None:
+            key = f"{parts[0]}-{m.group(0)}"
+            day_first = TICKER_DATE_ORDER.get(key)
+            if day_first:
+                return dmy, None
+            if day_first is None:
+                amb = (key, ymd, dmy)
     try:
         naive = datetime(2000 + int(yy), month, int(dd))
     except ValueError:
-        return None
-    return ET.localize(naive).astimezone(timezone.utc)
+        return None, None
+    return ET.localize(naive).astimezone(timezone.utc), amb
 
 
 # Month-named event segment with NO day: '26SEPALBD', '28JANDELIV',
@@ -35048,6 +35127,8 @@ def trade_cutoff_source(event_ticker: str, occurrence: Optional[datetime],
     """trade_cutoff_utc's cutoff and where it came from (CUTOFF SOURCE):
     the candidate that wins the min() names it."""
     candidates: List[Tuple[datetime, str]] = []
+    # a date that reads both ways: Kalshi's own date settles it (TICKER DATE ORDER)
+    learn_ticker_date_order(event_ticker, expected_expiration)
     td = parse_event_date(event_ticker)
     td_src = ticker_date_source(td, expected_expiration) if td is not None else None
     _rule = ticker_date_rule(event_ticker) if td is not None else None
@@ -48544,7 +48625,14 @@ class IncentiveMarketMaker:
             if any(series_of(t).endswith(suf) for suf in ALLOW_SERIES_SUFFIXES):
                 return False
             td = parse_event_date(t)
-            return td is not None and now_utc >= td + timedelta(hours=24)
+            if td is None or now_utc < td + timedelta(hours=24):
+                return False
+            # TICKER DATE ORDER (2026-12-14): a date that reads both ways, no
+            # market row read yet -- over only once its day-first reading is
+            # too; until then it hydrates and trade_cutoff_source settles it
+            # (KXOSCARNOMSCOUNT-21JAN27 read 2021-01-27 was dropped right here)
+            alt = ticker_date_unsettled(t)
+            return alt is None or now_utc >= alt + timedelta(hours=24)
 
         # listed combo markets with a live program: the listed combo refresher reads their
         # events, and names any it has no leg map for (LISTED COMBO FAIR)
